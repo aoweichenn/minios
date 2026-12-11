@@ -135,8 +135,11 @@ class FdTable {
     }
 
     i32 alloc_fd(File *file);
+    i32 alloc_fd_from(File *file, i32 min_fd);
     File *get(i32 fd);
     bool close(i32 fd);
+    void close_all();
+    FdTable *clone();
     i32 dup(i32 old_fd);
     i32 dup2(i32 old_fd, i32 new_fd);
 

@@ -333,6 +333,37 @@ i32 FdTable::alloc_fd(File *file) {
     return -1;
 }
 
+i32 FdTable::alloc_fd_from(File *file, i32 min_fd) {
+    if (!file || min_fd < 0)
+        return -1;
+    sync::IrqLockGuard g(lock_);
+    for (usize i = static_cast<usize>(min_fd); i < MAX_FDS; ++i) {
+        if (files_[i] == nullptr) {
+            files_[i] = file;
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+void FdTable::close_all() {
+    for (usize i = 0; i < MAX_FDS; ++i) {
+        close(static_cast<i32>(i));
+    }
+}
+
+FdTable *FdTable::clone() {
+    auto *copy = new FdTable();
+    sync::IrqLockGuard g(lock_);
+    for (usize i = 0; i < MAX_FDS; ++i) {
+        if (files_[i] != nullptr) {
+            file_get(files_[i]);
+            copy->files_[i] = files_[i];
+        }
+    }
+    return copy;
+}
+
 File *FdTable::get(i32 fd) {
     if (fd < 0 || static_cast<usize>(fd) >= MAX_FDS)
         return nullptr;

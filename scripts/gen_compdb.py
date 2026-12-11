@@ -33,9 +33,11 @@ def main() -> None:
             "arguments": args,
         })
 
-    # Also include user-space ELF64 test program
-    user_src = os.path.join(root, "user", "phase5_test.cpp")
-    if os.path.exists(user_src):
+    # Also include all standalone user-space ELF64 programs
+    for uname in ("phase5_test.cpp", "ush.cpp", "hello.cpp", "crash.cpp"):
+        user_src = os.path.join(root, "user", uname)
+        if not os.path.exists(user_src):
+            continue
         user_args = [
             cxx,
             "--target=riscv64-unknown-none-elf",
@@ -47,6 +49,7 @@ def main() -> None:
             "-ffreestanding",
             "-nostdlib",
             "-nostdinc++",
+            "-fno-builtin",
             "-fno-exceptions",
             "-fno-rtti",
             "-fno-pie",
@@ -57,7 +60,7 @@ def main() -> None:
             "-c",
             user_src,
             "-o",
-            os.path.join(root, "build", "user_phase5.o"),
+            os.path.join(root, "build", "user_" + os.path.splitext(uname)[0] + ".o"),
         ]
         entries.append({
             "directory": root,

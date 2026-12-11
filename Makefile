@@ -128,6 +128,13 @@ CXX_SRCS := \
 	kernel/init/kmain.cpp
 
 USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
+USER_USH_ELF    := $(BUILD_DIR)/user_ush.elf
+USER_HELLO_ELF  := $(BUILD_DIR)/user_hello.elf
+USER_CRASH_ELF  := $(BUILD_DIR)/user_crash.elf
+USER_ELFS       := $(USER_PHASE5_ELF) $(USER_USH_ELF) $(USER_HELLO_ELF) $(USER_CRASH_ELF)
+
+USER_CXXFLAGS := $(TARGET_FLAGS) -Iuser -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+	-fno-builtin -fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -O2
 
 OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -152,13 +159,29 @@ build: $(KERNEL_ELF) $(KERNEL_BIN)
 
 $(USER_PHASE5_ELF): user/phase5_test.cpp user/syscall_user.hpp user/user.ld
 	@mkdir -p $(dir $@)
-	$(CXX) $(TARGET_FLAGS) -Iuser -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
-		-fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -O2 \
-		-c user/phase5_test.cpp -o $(BUILD_DIR)/user_phase5.o
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_phase5.o
 	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_phase5.o
 	@echo "[USR] Built $@"
 
-$(BUILD_DIR)/kernel/proc/user_embed.o: kernel/proc/user_embed.S $(USER_PHASE5_ELF)
+$(USER_USH_ELF): user/ush.cpp user/syscall_user.hpp user/user.ld
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_ush.o
+	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_ush.o
+	@echo "[USR] Built $@"
+
+$(USER_HELLO_ELF): user/hello.cpp user/syscall_user.hpp user/user.ld
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_hello.o
+	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_hello.o
+	@echo "[USR] Built $@"
+
+$(USER_CRASH_ELF): user/crash.cpp user/syscall_user.hpp user/user.ld
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_crash.o
+	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_crash.o
+	@echo "[USR] Built $@"
+
+$(BUILD_DIR)/kernel/proc/user_embed.o: kernel/proc/user_embed.S $(USER_ELFS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASFLAGS) -c $< -o $@
 

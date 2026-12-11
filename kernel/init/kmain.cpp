@@ -264,8 +264,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa,
     proc::syscall::run_phase5_selftest();
 
     // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs,
-    // OverlayFS & test
+    // OverlayFS, install /bin U-Mode ELF64 binaries & test
     fs::init();
+    proc::syscall::install_user_binaries();
     fs::run_phase6_selftests();
 
     // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD
@@ -278,13 +279,15 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa,
     fs::run_phase8_selftests();
 
     // Phase 9: io_uring (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier/VM +
-    // Shell
+    // Shell + U-Mode /bin/hello & /bin/crash SIGSEGV hardware isolation
     io::run_phase9_uring_tests();
     bpf::run_phase9_bpf_tests();
     shell::run_selftests();
+    proc::syscall::run_user_exec_selftest();
 
 #ifdef MINIOS_INTERACTIVE_SHELL
-    shell::run_interactive();
+    // Launch genuine U-Mode ELF64 Shell (/bin/ush) as isolated user process!
+    proc::syscall::launch_user_shell();
 #else
     kprintf("\n[minios] All Phases 0..9 self-checks PASSED! Shutting down via "
             "OpenSBI SRST...\n");

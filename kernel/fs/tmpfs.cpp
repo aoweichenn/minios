@@ -10,7 +10,7 @@ namespace fs {
 
 namespace {
 
-constexpr usize TMPFS_MAX_PAGES = 32; // Up to 128 KiB per tmpfs file
+constexpr usize TMPFS_MAX_PAGES = 64; // Up to 256 KiB per tmpfs file
 
 struct TmpDirEntry {
     char name[64];

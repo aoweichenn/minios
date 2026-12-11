@@ -1,17 +1,30 @@
 #include <proc/syscall.hpp>
 
 #include <arch/csr.hpp>
+#include <arch/sbi.hpp>
+#include <arch/smp.hpp>
+#include <arch/timer.hpp>
+#include <bpf/minibpf.hpp>
 #include <drivers/uart.hpp>
+#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/sv39.hpp>
 #include <mm/vma.hpp>
+#include <net/net.hpp>
 #include <proc/elf.hpp>
 #include <sched/sched.hpp>
 
 extern "C" {
 extern const u8 _binary_user_phase5_start[];
 extern const u8 _binary_user_phase5_end[];
+extern const u8 _binary_user_ush_start[];
+extern const u8 _binary_user_ush_end[];
+extern const u8 _binary_user_hello_start[];
+extern const u8 _binary_user_hello_end[];
+extern const u8 _binary_user_crash_start[];
+extern const u8 _binary_user_crash_end[];
 }
 
 namespace proc::syscall {
@@ -19,8 +32,7 @@ namespace proc::syscall {
 namespace {
 
 // RAII guard enabling RISC-V sstatus.SUM during controlled kernel accesses to
-// U-Mode memory. Analogous to Linux arch/riscv/include/asm/uaccess.h
-// (user_access_begin / user_access_end).
+// U-Mode memory.
 class UserAccessGuard {
   public:
     UserAccessGuard() {
@@ -40,6 +52,132 @@ bool user_range_valid(vaddr_t addr, usize len) {
         return false;
     if (addr + len < addr || addr + len > mm::USER_SPACE_END)
         return false;
+    return true;
+}
+
+fs::FdTable *ensure_fd_table(sched::Task *cur) {
+    if (!cur->fd_table) {
+        cur->fd_table = new fs::FdTable();
+    }
+    return cur->fd_table;
+}
+
+const char *path_basename(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' && p[1] != '\0')
+            base = p + 1;
+    }
+    return base;
+}
+
+bool write_embedded_bin(const char *vfs_path, const u8 *start, const u8 *end) {
+    usize sz = static_cast<usize>(end - start);
+    fs::File *f = fs::open(vfs_path, fs::O_RDWR | fs::O_CREAT | fs::O_TRUNC);
+    if (!f)
+        return false;
+    usize written = 0;
+    while (written < sz) {
+        usize chunk = (sz - written < 4096) ? (sz - written) : 4096;
+        isize n = fs::write(f, start + written, chunk);
+        if (n <= 0) {
+            fs::close(f);
+            return false;
+        }
+        written += static_cast<usize>(n);
+    }
+    fs::fsync(f);
+    fs::close(f);
+    return true;
+}
+
+// Perform in-place Linux-style execve: replace current task's MmStruct with
+// ELF64 from VFS
+bool do_execve(sched::Task *cur, arch::trap::TrapFrame *tf, const char *kpath,
+               char (*kargs)[128], usize kargc) {
+    fs::File *ef = fs::open(kpath, fs::O_RDONLY);
+    if (!ef)
+        return false;
+    usize elf_sz = static_cast<usize>(ef->inode ? ef->inode->size : 0);
+    if (elf_sz == 0 || elf_sz > 512ULL * 1024ULL) {
+        fs::close(ef);
+        return false;
+    }
+
+    auto *elf_buf = new u8[elf_sz];
+    usize got = 0;
+    while (got < elf_sz) {
+        isize n = fs::read(ef, elf_buf + got, elf_sz - got);
+        if (n <= 0)
+            break;
+        got += static_cast<usize>(n);
+    }
+    fs::close(ef);
+
+    if (got != elf_sz) {
+        delete[] elf_buf;
+        return false;
+    }
+
+    mm::MmStruct *new_mm = mm::mm_create();
+    if (!new_mm) {
+        delete[] elf_buf;
+        return false;
+    }
+
+    elf::LoadResult loaded = elf::load(new_mm, elf_buf, elf_sz);
+    delete[] elf_buf;
+    if (!loaded.ok) {
+        mm::mm_destroy(new_mm);
+        return false;
+    }
+
+    // Atomically swap address space and activate new user Sv39 page table
+    mm::MmStruct *old_mm = cur->mm;
+    cur->mm = new_mm;
+    arch::write_satp(mm::sv39::make_satp(new_mm->page_table));
+    arch::sfence_vma();
+    if (old_mm) {
+        mm::mm_destroy(old_mm);
+    }
+
+    // Update task name to basename of executable (visible in `ps`!)
+    const char *bname = path_basename(kpath);
+    memset(cur->name, 0, sizeof(cur->name));
+    strncpy(cur->name, bname, sizeof(cur->name) - 1);
+
+    // Push argv strings + argv[] pointer array onto top of new user stack (16B
+    // aligned)
+    vaddr_t sp = loaded.user_sp;
+    u64 arg_vas[16]{};
+    for (usize i = 0; i < kargc && i < 16; ++i) {
+        usize slen = strlen(kargs[i]) + 1;
+        sp -= slen;
+        if (!copy_to_user(sp, kargs[i], slen)) {
+            return false;
+        }
+        arg_vas[i] = sp;
+    }
+    sp &= ~0xFULL; // 16-byte align
+    usize ptr_bytes = (kargc + 1) * sizeof(u64);
+    sp -= ptr_bytes;
+    sp &= ~0xFULL;
+    vaddr_t argv_va = sp;
+    for (usize i = 0; i < kargc && i < 16; ++i) {
+        copy_to_user(argv_va + i * sizeof(u64), &arg_vas[i], sizeof(u64));
+    }
+    u64 null_ptr = 0;
+    copy_to_user(argv_va + kargc * sizeof(u64), &null_ptr, sizeof(u64));
+
+    // Reset TrapFrame to drop directly into new ELF64 _start(argc, argv) on
+    // sret!
+    memset(tf->regs, 0, sizeof(tf->regs));
+    tf->regs[2] = sp;       // sp
+    tf->regs[10] = kargc;   // a0 = argc
+    tf->regs[11] = argv_va; // a1 = argv
+    tf->sepc = loaded.entry_pc;
+    tf->sstatus =
+        arch::SSTATUS_SPIE; // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
     return true;
 }
 
@@ -63,6 +201,23 @@ bool copy_to_user(vaddr_t dst_user, const void *src_kernel, usize len) {
     return true;
 }
 
+bool copy_str_from_user(char *dst_kernel, vaddr_t src_user, usize max_len) {
+    if (max_len == 0 || !user_range_valid(src_user, 1))
+        return false;
+    UserAccessGuard sum;
+    const auto *p = reinterpret_cast<const char *>(src_user);
+    for (usize i = 0; i + 1 < max_len; ++i) {
+        if (!user_range_valid(src_user + i, 1))
+            return false;
+        char c = p[i];
+        dst_kernel[i] = c;
+        if (c == '\0')
+            return true;
+    }
+    dst_kernel[max_len - 1] = '\0';
+    return true;
+}
+
 void dispatch(arch::trap::TrapFrame *tf) {
     // Advance sepc past the 4-byte `ecall` instruction BEFORE potentially
     // forking or yielding
@@ -73,17 +228,19 @@ void dispatch(arch::trap::TrapFrame *tf) {
     u64 a1 = tf->regs[11];
     u64 a2 = tf->regs[12];
     u64 a3 = tf->regs[13];
-    (void)a3;
 
     sched::Task *cur = sched::current();
     i64 ret = -1;
 
     switch (nr) {
     case SYS_WRITE: {
-        u64 fd = a0;
+        i32 fd = static_cast<i32>(a0);
         vaddr_t ubuf = a1;
         usize len = static_cast<usize>(a2);
-        if ((fd == 1 || fd == 2) && len <= 4096) {
+        if (len > 65536)
+            len = 65536;
+
+        if (fd == 1 || fd == 2) {
             char kbuf[256];
             usize remaining = len;
             vaddr_t cur_va = ubuf;
@@ -103,9 +260,343 @@ void dispatch(arch::trap::TrapFrame *tf) {
                 written += chunk;
             }
             ret = static_cast<i64>(written);
+        } else if (cur->fd_table) {
+            fs::File *f = cur->fd_table->get(fd);
+            if (!f) {
+                ret = -1;
+                break;
+            }
+            char kbuf[512];
+            usize remaining = len;
+            vaddr_t cur_va = ubuf;
+            usize written = 0;
+            while (remaining > 0) {
+                usize chunk =
+                    remaining < sizeof(kbuf) ? remaining : sizeof(kbuf);
+                if (!copy_from_user(kbuf, cur_va, chunk)) {
+                    ret = -1;
+                    goto done;
+                }
+                isize n = fs::write(f, kbuf, chunk);
+                if (n <= 0)
+                    break;
+                cur_va += static_cast<usize>(n);
+                remaining -= static_cast<usize>(n);
+                written += static_cast<usize>(n);
+            }
+            ret = static_cast<i64>(written);
         }
         break;
     }
+
+    case SYS_READ: {
+        i32 fd = static_cast<i32>(a0);
+        vaddr_t ubuf = a1;
+        usize len = static_cast<usize>(a2);
+        if (len == 0) {
+            ret = 0;
+            break;
+        }
+        if (len > 65536)
+            len = 65536;
+
+        if (fd == 0) {
+            // Blocking read from interrupt-driven UART RX ring buffer
+            int ch = -1;
+            while ((ch = drivers::uart::getc()) < 0) {
+                sched::sleep_ticks(1);
+            }
+            char c = static_cast<char>(ch);
+            ret = copy_to_user(ubuf, &c, 1) ? 1 : -1;
+        } else if (cur->fd_table) {
+            fs::File *f = cur->fd_table->get(fd);
+            if (!f) {
+                ret = -1;
+                break;
+            }
+            char kbuf[512];
+            usize remaining = len;
+            vaddr_t cur_va = ubuf;
+            usize total_read = 0;
+            while (remaining > 0) {
+                usize chunk =
+                    remaining < sizeof(kbuf) ? remaining : sizeof(kbuf);
+                isize n = fs::read(f, kbuf, chunk);
+                if (n <= 0)
+                    break;
+                if (!copy_to_user(cur_va, kbuf, static_cast<usize>(n))) {
+                    ret = -1;
+                    goto done;
+                }
+                cur_va += static_cast<usize>(n);
+                remaining -= static_cast<usize>(n);
+                total_read += static_cast<usize>(n);
+                if (static_cast<usize>(n) < chunk)
+                    break;
+            }
+            ret = static_cast<i64>(total_read);
+        }
+        break;
+    }
+
+    case SYS_GETC_NB: {
+        ret = static_cast<i64>(drivers::uart::getc());
+        break;
+    }
+
+    case SYS_OPEN: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        fs::File *f = fs::open(kpath, static_cast<u32>(a1));
+        if (!f) {
+            ret = -1;
+            break;
+        }
+        fs::FdTable *fdt = ensure_fd_table(cur);
+        i32 fd =
+            fdt->alloc_fd_from(f, 3); // Reserve 0/1/2 for stdin/stdout/stderr
+        if (fd < 0) {
+            fs::close(f);
+            ret = -1;
+        } else {
+            ret = fd;
+        }
+        break;
+    }
+
+    case SYS_CLOSE: {
+        i32 fd = static_cast<i32>(a0);
+        if (cur->fd_table && cur->fd_table->close(fd)) {
+            ret = 0;
+        }
+        break;
+    }
+
+    case SYS_FSYNC: {
+        i32 fd = static_cast<i32>(a0);
+        fs::File *f = cur->fd_table ? cur->fd_table->get(fd) : nullptr;
+        ret = (f && fs::fsync(f)) ? 0 : -1;
+        break;
+    }
+
+    case SYS_SEEK: {
+        i32 fd = static_cast<i32>(a0);
+        i64 off = static_cast<i64>(a1);
+        i32 whence = static_cast<i32>(a2);
+        fs::File *f = cur->fd_table ? cur->fd_table->get(fd) : nullptr;
+        if (!f || !f->inode) {
+            ret = -1;
+            break;
+        }
+        i64 base = (whence == 0)   ? 0
+                   : (whence == 1) ? static_cast<i64>(f->offset)
+                                   : static_cast<i64>(f->inode->size);
+        i64 next = base + off;
+        if (next < 0) {
+            ret = -1;
+        } else {
+            f->offset = static_cast<u64>(next);
+            ret = next;
+        }
+        break;
+    }
+
+    case SYS_STAT: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        fs::Dentry *d = fs::path_lookup(kpath, false);
+        if (!d) {
+            ret = -1;
+            break;
+        }
+        fs::Inode *ino = d->inode.load(lib::MemoryOrder::Acquire);
+        if (!ino) {
+            ret = -1;
+            break;
+        }
+        UserStat st{};
+        st.ino = ino->ino;
+        st.size = ino->size;
+        st.nlink = ino->nlink;
+        st.type = static_cast<u32>(ino->type);
+        const char *fst =
+            (ino->sb && ino->sb->fs_type[0]) ? ino->sb->fs_type : "vfs";
+        strncpy(st.fs_type, fst, sizeof(st.fs_type) - 1);
+        ret = copy_to_user(a1, &st, sizeof(st)) ? 0 : -1;
+        break;
+    }
+
+    case SYS_MKDIR: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        ret = fs::mkdir(kpath) ? 0 : -1;
+        break;
+    }
+
+    case SYS_UNLINK: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        ret = fs::unlink(kpath) ? 0 : -1;
+        break;
+    }
+
+    case SYS_READDIR: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        usize max_ents = static_cast<usize>(a2);
+        if (max_ents > 64)
+            max_ents = 64;
+        if (max_ents == 0) {
+            ret = 0;
+            break;
+        }
+        auto *kents = new fs::DirEntryInfo[max_ents];
+        usize n = fs::readdir(kpath, kents, max_ents);
+        bool ok = true;
+        for (usize i = 0; i < n; ++i) {
+            UserDirEnt ue{};
+            ue.ino = kents[i].ino;
+            ue.size = kents[i].size;
+            ue.type = static_cast<u32>(kents[i].type);
+            strncpy(ue.name, kents[i].name, sizeof(ue.name) - 1);
+            if (!copy_to_user(a1 + i * sizeof(UserDirEnt), &ue, sizeof(ue))) {
+                ok = false;
+                break;
+            }
+        }
+        delete[] kents;
+        ret = ok ? static_cast<i64>(n) : -1;
+        break;
+    }
+
+    case SYS_EXECVE: {
+        char kpath[256];
+        if (!copy_str_from_user(kpath, a0, sizeof(kpath))) {
+            ret = -1;
+            break;
+        }
+        usize kargc = static_cast<usize>(a2);
+        if (kargc > 16)
+            kargc = 16;
+        auto *kargs = new char[16][128];
+        bool ok = true;
+        for (usize i = 0; i < kargc; ++i) {
+            u64 arg_va = 0;
+            if (!copy_from_user(&arg_va, a1 + i * sizeof(u64), sizeof(u64)) ||
+                !copy_str_from_user(kargs[i], arg_va, 128)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && do_execve(cur, tf, kpath, kargs, kargc)) {
+            delete[] kargs;
+            return; // TrapFrame already populated for new ELF64 _start(argc,
+                    // argv)!
+        }
+        delete[] kargs;
+        ret = -1;
+        break;
+    }
+
+    case SYS_SYSINFO: {
+        switch (a0) {
+        case SYSINFO_PS:
+            sched::dump_ps();
+            ret = 0;
+            break;
+        case SYSINFO_DF: {
+            fs::MiniFsStats st{};
+            if (fs::get_minifs_stats(st) && copy_to_user(a1, &st, sizeof(st))) {
+                ret = 0;
+            }
+            break;
+        }
+        case SYSINFO_IFCONFIG:
+            net::dump_ifconfig();
+            ret = 0;
+            break;
+        case SYSINFO_ARP:
+            net::dump_arp();
+            ret = 0;
+            break;
+        case SYSINFO_NETSTAT:
+            net::dump_netstat();
+            ret = 0;
+            break;
+        case SYSINFO_PING:
+            ret = net::ping(static_cast<u32>(a1), static_cast<u16>(a2),
+                            a3 ? a3 : 100ULL);
+            break;
+        case SYSINFO_DNS: {
+            char host[128];
+            u32 ip = 0;
+            if (copy_str_from_user(host, a1, sizeof(host)) &&
+                net::dns_resolve(host, ip, 300) &&
+                copy_to_user(a2, &ip, sizeof(ip))) {
+                ret = 0;
+            }
+            break;
+        }
+        case SYSINFO_HTTP_GET: {
+            char url[256];
+            char save[256];
+            const char *save_ptr = nullptr;
+            if (!copy_str_from_user(url, a1, sizeof(url))) {
+                ret = -1;
+                break;
+            }
+            if (a3 != 0) {
+                if (!copy_str_from_user(save, a3, sizeof(save))) {
+                    ret = -1;
+                    break;
+                }
+                save_ptr = save;
+            }
+            bool show_hdr = (a2 & 1U) != 0;
+            bool head_only = (a2 & 2U) != 0;
+            ret = net::http_get(url, show_hdr, head_only, save_ptr) ? 0 : -1;
+            break;
+        }
+        case SYSINFO_HTTPD:
+            ret = net::start_httpd(static_cast<u16>(a1 ? a1 : 8088)) ? 0 : -1;
+            break;
+        case SYSINFO_BPF_GET:
+            ret = static_cast<i64>(bpf::map_get(static_cast<u32>(a1)));
+            break;
+        case SYSINFO_UPTIME: {
+            UserUptime ut{};
+            ut.ticks = arch::timer::ticks();
+            ut.cpus = arch::smp::online_cpus();
+            ut.tasks = sched::total_tasks();
+            ret = copy_to_user(a1, &ut, sizeof(ut)) ? 0 : -1;
+            break;
+        }
+        case SYSINFO_POWEROFF:
+            sbi::shutdown(false);
+        case SYSINFO_REBOOT:
+            sbi::reboot();
+        default:
+            ret = -1;
+            break;
+        }
+        break;
+    }
+
     case SYS_EXIT: {
         sched::exit_current(static_cast<i32>(a0));
         break;
@@ -176,13 +667,6 @@ void run_phase5_selftest() {
         "phase5_user", mm, loaded.entry_pc, loaded.user_sp);
     KASSERT(user_task != nullptr, "spawn_user_task failed");
 
-    // Wait for U-Mode parent (which also forks and waits for its child) to exit
-    u64 demand_before = 0;
-    u64 cow_before = 0;
-    (void)demand_before;
-    (void)cow_before;
-
-    // Wait until zombie, inspect telemetry BEFORE wait_pid destroys MmStruct
     while (user_task->state != sched::TaskState::Zombie ||
            user_task->on_cpu.load(lib::MemoryOrder::Acquire)) {
         sched::yield();
@@ -200,6 +684,82 @@ void run_phase5_selftest() {
     kprintf("[phase5] U-Mode ELF64 + Demand Paging (faults=%lu) + COW fork "
             "(cow=%lu): PASS\n",
             parent_demand, parent_cow);
+}
+
+void install_user_binaries() {
+    fs::mkdir("/bin");
+    KASSERT(write_embedded_bin("/bin/ush", _binary_user_ush_start,
+                               _binary_user_ush_end),
+            "Failed to install /bin/ush");
+    KASSERT(write_embedded_bin("/bin/hello", _binary_user_hello_start,
+                               _binary_user_hello_end),
+            "Failed to install /bin/hello");
+    KASSERT(write_embedded_bin("/bin/crash", _binary_user_crash_start,
+                               _binary_user_crash_end),
+            "Failed to install /bin/crash");
+    kprintf(
+        "[init] Installed U-Mode ELF64 binaries into /bin: ush (%lu B), hello "
+        "(%lu B), crash (%lu B)\n",
+        static_cast<u64>(_binary_user_ush_end - _binary_user_ush_start),
+        static_cast<u64>(_binary_user_hello_end - _binary_user_hello_start),
+        static_cast<u64>(_binary_user_crash_end - _binary_user_crash_start));
+}
+
+void run_user_exec_selftest() {
+    // 1. Verify /bin/hello runs cleanly in U-Mode and exits 0
+    {
+        mm::MmStruct *mm = mm::mm_create();
+        usize sz = static_cast<usize>(_binary_user_hello_end -
+                                      _binary_user_hello_start);
+        elf::LoadResult loaded = elf::load(mm, _binary_user_hello_start, sz);
+        KASSERT(loaded.ok, "load /bin/hello failed");
+        sched::Task *t = sched::spawn_user_task("hello", mm, loaded.entry_pc,
+                                                loaded.user_sp);
+        KASSERT(sched::wait_pid(t->pid) == 0, "/bin/hello exited non-zero");
+    }
+    // 2. Verify /bin/crash triggers U-Mode SIGSEGV (-11) WITHOUT panicking
+    // kernel!
+    {
+        mm::MmStruct *mm = mm::mm_create();
+        usize sz = static_cast<usize>(_binary_user_crash_end -
+                                      _binary_user_crash_start);
+        elf::LoadResult loaded = elf::load(mm, _binary_user_crash_start, sz);
+        KASSERT(loaded.ok, "load /bin/crash failed");
+        sched::Task *t = sched::spawn_user_task("crash", mm, loaded.entry_pc,
+                                                loaded.user_sp);
+        i32 code = sched::wait_pid(t->pid);
+        KASSERT(code == -11,
+                "Expected /bin/crash to terminate with SIGSEGV (-11)!");
+    }
+    kprintf("[phase9] U-Mode /bin/hello + /bin/crash SIGSEGV hardware "
+            "isolation: PASS\n");
+}
+
+[[noreturn]] void launch_user_shell() {
+    drivers::uart::enable_rx_irq();
+
+    for (;;) {
+        usize sz =
+            static_cast<usize>(_binary_user_ush_end - _binary_user_ush_start);
+        mm::MmStruct *mm = mm::mm_create();
+        KASSERT(mm != nullptr, "ush mm_create failed");
+        elf::LoadResult loaded = elf::load(mm, _binary_user_ush_start, sz);
+        KASSERT(loaded.ok, "Failed to load /bin/ush ELF64");
+
+        sched::Task *ush =
+            sched::spawn_user_task("ush", mm, loaded.entry_pc, loaded.user_sp);
+        KASSERT(ush != nullptr, "Failed to spawn U-Mode ush");
+
+        i32 code = sched::wait_pid(ush->pid);
+        if (code == 0) {
+            kprintf("\n[init] U-Mode shell exited cleanly. Shutting down via "
+                    "OpenSBI SRST...\n");
+            sbi::shutdown(false);
+        }
+        kprintf("\n[init] U-Mode shell exited abnormally (code=%d); respawning "
+                "/bin/ush...\n",
+                code);
+    }
 }
 
 } // namespace proc::syscall

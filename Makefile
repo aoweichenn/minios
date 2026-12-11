@@ -105,6 +105,8 @@ CXX_SRCS := \
 	kernel/fs/procfs.cpp \
 	kernel/fs/minifs.cpp \
 	kernel/fs/overlayfs.cpp \
+	kernel/fs/pipe.cpp \
+	kernel/fs/epoll.cpp \
 	kernel/net/net.cpp \
 	kernel/net/tcp_socket.cpp \
 	kernel/init/kmain.cpp
@@ -126,7 +128,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 clean help
 
 all: build
 
@@ -199,7 +201,10 @@ test-p6: build
 test-p7: build
 	@bash scripts/test_phase7.sh
 
-test: test-p7
+test-p8: build
+	@bash scripts/test_phase8.sh
+
+test: test-p8
 
 clean:
 	rm -rf $(BUILD_DIR)

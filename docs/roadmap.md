@@ -43,7 +43,7 @@
 - [x] **Phase 7：网络协议栈与 BSD Socket**
   - **实现内容**：极简 VirtIO-Net 薄壳驱动、类 Linux `sk_buff` 零拷贝缓冲区、Ethernet / ARP / IPv4 / ICMP (`ping` 通宿主机)、UDP、核心 TCP 状态机（三次握手/滑动窗口/超时重传/四次挥手）、BSD Socket 接入 VFS `FileOps`。
   - **对应 Linux 源码**：`include/linux/skbuff.h`、`net/ipv4/ip_input.c`、`net/ipv4/tcp_input.c`、`net/socket.c`。
-- [ ] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
+- [x] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
 - [ ] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
@@ -77,7 +77,7 @@
 - [ ] **C3. 轻量级容器内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
-- [ ] **D1. TCP 拥塞控制（慢启动/Reno）+ `sendfile()` 零拷贝发送**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
+- [x] **D1. TCP 拥塞控制（慢启动/Reno）+ `sendfile()` 零拷贝发送**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
 - [ ] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
 - [ ] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`）
 

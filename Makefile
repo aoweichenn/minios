@@ -119,6 +119,7 @@ CXX_SRCS := \
 	kernel/fs/procfs.cpp \
 	kernel/fs/minifs.cpp \
 	kernel/fs/overlayfs.cpp \
+	kernel/fs/cowfs.cpp \
 	kernel/fs/pipe.cpp \
 	kernel/fs/epoll.cpp \
 	kernel/net/net.cpp \

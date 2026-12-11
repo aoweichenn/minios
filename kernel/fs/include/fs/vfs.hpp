@@ -17,6 +17,7 @@ constexpr u32 O_RDWR = 0x002;
 constexpr u32 O_CREAT = 0x040;
 constexpr u32 O_TRUNC = 0x200;
 constexpr u32 O_APPEND = 0x400;
+constexpr u32 O_DIRECT = 0x4000; // Bypass Page Cache directly to backing store
 
 // Poll / Epoll event masks
 constexpr u32 POLLIN = 0x001;
@@ -122,6 +123,9 @@ struct File {
     lib::Atomic<u32> refcount{1};
     const FileOps *fops = nullptr;
     void *priv = nullptr;
+    // Sequential readahead window state (Topic A4)
+    u64 ra_last_page = ~0ULL;
+    u32 ra_window = 0;
 };
 
 // Per-process File Descriptor Table (fd -> File*)

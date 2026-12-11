@@ -19,6 +19,7 @@ u64 g_hits = 0;
 u64 g_misses = 0;
 u64 g_evictions = 0;
 u64 g_writebacks = 0;
+u64 g_readahead_pages = 0;
 
 bool writeback_page_unlocked(CachedPage *cp) {
     if (!cp->dirty || !cp->inode || !cp->inode->iops ||
@@ -86,6 +87,7 @@ void init(usize max_pages) {
     g_misses = 0;
     g_evictions = 0;
     g_writebacks = 0;
+    g_readahead_pages = 0;
 }
 
 CachedPage *get_page(Inode *inode, u64 page_index, bool create_zero_if_eof) {
@@ -229,6 +231,44 @@ usize shrink_lru(usize target_pages) {
     return evicted;
 }
 
+usize readahead(Inode *inode, u64 start_page, usize nr_pages) {
+    if (!inode || !inode->iops || !inode->iops->read_page || nr_pages == 0)
+        return 0;
+    u64 max_pages = (inode->size + PAGE_SIZE - 1ULL) >> PAGE_SHIFT;
+    usize prefetched = 0;
+    for (usize i = 0; i < nr_pages; ++i) {
+        u64 idx = start_page + i;
+        if (idx >= max_pages)
+            break;
+        // Skip if already cached
+        bool exists = false;
+        {
+            sync::IrqLockGuard g(g_pc_lock);
+            for (lib::ListHead *cur = inode->cached_pages.next;
+                 cur != &inode->cached_pages; cur = cur->next) {
+                CachedPage *cp =
+                    lib::container_of(cur, &CachedPage::inode_link);
+                if (cp->page_index == idx) {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if (exists)
+            continue;
+        CachedPage *cp = get_page(inode, idx, /*create_zero_if_eof=*/false);
+        if (cp) {
+            release_page(cp);
+            {
+                sync::IrqLockGuard g(g_pc_lock);
+                ++g_readahead_pages;
+            }
+            ++prefetched;
+        }
+    }
+    return prefetched;
+}
+
 PageCacheStats stats() {
     sync::IrqLockGuard g(g_pc_lock);
     return PageCacheStats{
@@ -238,6 +278,7 @@ PageCacheStats stats() {
         .misses = g_misses,
         .evictions = g_evictions,
         .writebacks = g_writebacks,
+        .readahead_pages = g_readahead_pages,
     };
 }
 

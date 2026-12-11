@@ -28,6 +28,7 @@ struct PageCacheStats {
     u64 misses;
     u64 evictions;
     u64 writebacks;
+    u64 readahead_pages;
 };
 
 namespace page_cache {
@@ -52,6 +53,11 @@ void invalidate_inode(Inode *inode);
 // Shrink cache to <= target_pages by evicting least-recently-used pages
 // (writing back dirty ones)
 usize shrink_lru(usize target_pages);
+
+// Sequential readahead prefetch (Topic A4): pre-populate up to `nr_pages`
+// ahead of current sequential read position without blocking on already-cached
+// pages.
+usize readahead(Inode *inode, u64 start_page, usize nr_pages);
 
 PageCacheStats stats();
 

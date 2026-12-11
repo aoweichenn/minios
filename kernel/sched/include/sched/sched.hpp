@@ -1,43 +1,45 @@
 #pragma once
 
-#include "arch/trap.hpp"
-#include "lib/types.hpp"
-#include "sched/task.hpp"
+#include <arch/trap.hpp>
+#include <lib/types.hpp>
+#include <sched/task.hpp>
 
 namespace sched {
 
-// Initialize Per-CPU RunQueues, wrap boot hart as PID 1 ("init"), and enroll secondary CPUs.
+// Initialize Per-CPU RunQueues, wrap boot hart as PID 1 ("init"), and enroll
+// secondary CPUs.
 void init();
 
 // Return the Task* currently executing on this CPU (O(1) via PerCpu `tp`)
-Task* current();
+Task *current();
 
 // Spawn a new kernel thread and enqueue it on the least-loaded CPU's RunQueue
-Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
+Task *kthread_create(const char *name, ThreadEntryFn fn, void *arg = nullptr,
                      u64 weight = NICE_0_WEIGHT);
 
 // Spawn a U-Mode user process with prepared MmStruct, entry PC, and user SP
-Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
+Task *spawn_user_task(const char *name, mm::MmStruct *mm, vaddr_t entry_pc,
+                      vaddr_t user_sp);
 
-// Fork the current U-Mode process using Copy-on-Write (COW) address space cloning
-Task* fork_current_task(const arch::trap::TrapFrame* parent_tf);
+// Fork the current U-Mode process using Copy-on-Write (COW) address space
+// cloning
+Task *fork_current_task(const arch::trap::TrapFrame *parent_tf);
 
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
-void enqueue_task(Task* task, i32 preferred_cpu = -1);
+void enqueue_task(Task *task, i32 preferred_cpu = -1);
 
 // Core scheduling operations
 void yield();
 void sleep_ticks(u64 ticks);
-void sleep_on(WaitQueueHead& wq);
-void prepare_to_wait(WaitQueueHead& wq, WaitEntry* entry);
-void finish_wait(WaitQueueHead& wq, WaitEntry* entry);
+void sleep_on(WaitQueueHead &wq);
+void prepare_to_wait(WaitQueueHead &wq, WaitEntry *entry);
+void finish_wait(WaitQueueHead &wq, WaitEntry *entry);
 void schedule_sleep();
-void wake_up_task(Task* task);
+void wake_up_task(Task *task);
 [[noreturn]] void exit_current(i32 exit_code = 0);
 
 // Lost-wakeup-free condition wait (Linux wait_event() pattern)
-template <typename Pred>
-inline void sleep_until(WaitQueueHead& wq, Pred pred) {
+template <typename Pred> inline void sleep_until(WaitQueueHead &wq, Pred pred) {
     while (!pred()) {
         WaitEntry entry{};
         prepare_to_wait(wq, &entry);
@@ -50,7 +52,8 @@ inline void sleep_until(WaitQueueHead& wq, Pred pred) {
     }
 }
 
-// Wait for a specific child/thread PID to reach Zombie state and reap its stack/Task
+// Wait for a specific child/thread PID to reach Zombie state and reap its
+// stack/Task
 i32 wait_pid(u32 pid);
 
 // Timer tick hook (updates vruntime, wakes expired sleepers, sets need_resched)
@@ -67,4 +70,4 @@ void dump_ps();
 // Phase 4 multi-core EEVDF/CFS + WaitQueue + Work-Stealing verification suite
 void run_selftests();
 
-}  // namespace sched
+} // namespace sched

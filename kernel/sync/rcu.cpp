@@ -1,9 +1,9 @@
-#include "sync/rcu.hpp"
+#include <sync/rcu.hpp>
 
-#include "arch/csr.hpp"
-#include "arch/percpu.hpp"
-#include "arch/smp.hpp"
-#include "sync/spinlock.hpp"
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/smp.hpp>
+#include <sync/spinlock.hpp>
 
 namespace sync::rcu {
 
@@ -19,7 +19,7 @@ RcuCpuState g_cpu_states[MAX_CPUS];
 lib::Atomic<u64> g_global_epoch{1};
 IrqSpinLock g_sync_lock;
 
-}  // namespace
+} // namespace
 
 void init() {
     g_global_epoch.store(1, lib::MemoryOrder::Relaxed);
@@ -32,7 +32,7 @@ void init() {
 
 void read_lock() {
     u64 cpu = arch::current_cpu().cpu_index;
-    RcuCpuState& st = g_cpu_states[cpu];
+    RcuCpuState &st = g_cpu_states[cpu];
     u32 prev = st.nesting.load(lib::MemoryOrder::Relaxed);
     if (prev == 0) {
         // Prevent preemption/IRQ while inside RCU read-side critical section
@@ -46,7 +46,7 @@ void read_lock() {
 
 void read_unlock() {
     u64 cpu = arch::current_cpu().cpu_index;
-    RcuCpuState& st = g_cpu_states[cpu];
+    RcuCpuState &st = g_cpu_states[cpu];
     u32 cur = st.nesting.load(lib::MemoryOrder::Relaxed);
     if (cur > 0) {
         --cur;
@@ -63,7 +63,7 @@ void read_unlock() {
 
 void note_quiescent_state() {
     u64 cpu = arch::current_cpu().cpu_index;
-    RcuCpuState& st = g_cpu_states[cpu];
+    RcuCpuState &st = g_cpu_states[cpu];
     if (st.nesting.load(lib::MemoryOrder::Relaxed) == 0) {
         u64 ep = g_global_epoch.load(lib::MemoryOrder::Acquire);
         st.observed_epoch.store(ep, lib::MemoryOrder::Release);
@@ -74,18 +74,21 @@ void synchronize() {
     // Serialize writers advancing the grace-period epoch
     IrqLockGuard guard(g_sync_lock);
 
-    // Advance global epoch with full memory barrier so all prior pointer publications are visible
-    u64 target_epoch = g_global_epoch.fetch_add(1, lib::MemoryOrder::SeqCst) + 1;
+    // Advance global epoch with full memory barrier so all prior pointer
+    // publications are visible
+    u64 target_epoch =
+        g_global_epoch.fetch_add(1, lib::MemoryOrder::SeqCst) + 1;
     u64 self_cpu = arch::current_cpu().cpu_index;
     u32 num_cpus = arch::smp::online_cpus();
 
     // Wait until every other online CPU is either NOT in an RCU read section,
-    // OR has entered a newer read section with epoch >= target_epoch (thus cannot hold old ptr).
+    // OR has entered a newer read section with epoch >= target_epoch (thus
+    // cannot hold old ptr).
     for (u32 cpu = 0; cpu < num_cpus; ++cpu) {
         if (cpu == self_cpu || !arch::smp::is_online(cpu)) {
             continue;
         }
-        RcuCpuState& st = g_cpu_states[cpu];
+        RcuCpuState &st = g_cpu_states[cpu];
         while (true) {
             u32 nest = st.nesting.load(lib::MemoryOrder::SeqCst);
             if (nest == 0) {
@@ -100,4 +103,4 @@ void synchronize() {
     }
 }
 
-}  // namespace sync::rcu
+} // namespace sync::rcu

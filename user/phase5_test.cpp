@@ -1,4 +1,4 @@
-#include "syscall_user.hpp"
+#include <syscall_user.hpp>
 
 extern "C" [[noreturn]] void _start() {
     user::puts("[user] Hello from genuine RISC-V U-Mode ELF64 process!\n");
@@ -9,19 +9,21 @@ extern "C" [[noreturn]] void _start() {
         user::exit(1);
     }
 
-    // 1. Test lazy anonymous mmap (2 pages = 8 KiB, zero physical pages allocated initially)
-    auto* buf = static_cast<volatile uint64_t*>(
+    // 1. Test lazy anonymous mmap (2 pages = 8 KiB, zero physical pages
+    // allocated initially)
+    auto *buf = static_cast<volatile uint64_t *>(
         user::mmap(nullptr, 8192, user::PROT_READ | user::PROT_WRITE));
     if (!buf) {
         user::puts("[user] FAIL: mmap returned null\n");
         user::exit(2);
     }
 
-    // Touch page 0 and page 1 -> triggers 2 real Demand-Paging Store Page Faults!
+    // Touch page 0 and page 1 -> triggers 2 real Demand-Paging Store Page
+    // Faults!
     constexpr uint64_t PARENT_VAL = 0x1122334455667788ULL;
-    constexpr uint64_t CHILD_VAL  = 0xAAAABBBBCCCCDDDDULL;
+    constexpr uint64_t CHILD_VAL = 0xAAAABBBBCCCCDDDDULL;
     buf[0] = PARENT_VAL;
-    buf[512] = PARENT_VAL ^ 0xFFULL;  // Offset 4096 (second page)
+    buf[512] = PARENT_VAL ^ 0xFFULL; // Offset 4096 (second page)
 
     // 2. Fork a child process with Copy-on-Write (COW)!
     int64_t child_pid = user::fork();
@@ -42,7 +44,8 @@ extern "C" [[noreturn]] void _start() {
             user::puts("[user] FAIL: child COW write did not persist\n");
             user::exit(11);
         }
-        user::puts("[user-child] COW page split succeeded, exiting with code 55\n");
+        user::puts(
+            "[user-child] COW page split succeeded, exiting with code 55\n");
         user::exit(55);
     }
 
@@ -59,14 +62,16 @@ extern "C" [[noreturn]] void _start() {
         user::exit(21);
     }
 
-    // Parent now writes to page 0 (refcount == 1 -> in-place COW upgrade without copying!)
+    // Parent now writes to page 0 (refcount == 1 -> in-place COW upgrade
+    // without copying!)
     buf[0] = 0x9988776655443322ULL;
     if (buf[0] != 0x9988776655443322ULL) {
         user::puts("[user] FAIL: parent in-place COW write failed\n");
         user::exit(22);
     }
 
-    user::munmap(const_cast<uint64_t*>(buf), 8192);
-    user::puts("[user-parent] U-Mode + Demand Paging + COW fork + munmap: PASS\n");
+    user::munmap(const_cast<uint64_t *>(buf), 8192);
+    user::puts(
+        "[user-parent] U-Mode + Demand Paging + COW fork + munmap: PASS\n");
     user::exit(0);
 }

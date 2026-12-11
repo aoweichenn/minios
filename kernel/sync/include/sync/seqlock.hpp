@@ -1,27 +1,28 @@
 #pragma once
 
-#include "arch/csr.hpp"
-#include "lib/atomic.hpp"
-#include "lib/types.hpp"
-#include "sync/spinlock.hpp"
+#include <arch/csr.hpp>
+#include <lib/atomic.hpp>
+#include <lib/types.hpp>
+#include <sync/spinlock.hpp>
 
 namespace sync {
 
 // Linux-style Sequence Lock (include/linux/seqlock.h).
-// Readers never acquire any lock and never write to shared cache lines; if a concurrent
-// writer modifies the protected data, readers detect the sequence change and retry.
-// Used heavily in Linux timekeeping and VFS Dcache RCU-walk (`d_seq`).
+// Readers never acquire any lock and never write to shared cache lines; if a
+// concurrent writer modifies the protected data, readers detect the sequence
+// change and retry. Used heavily in Linux timekeeping and VFS Dcache RCU-walk
+// (`d_seq`).
 class SeqLock {
-public:
+  public:
     constexpr SeqLock() = default;
-    SeqLock(const SeqLock&) = delete;
-    SeqLock& operator=(const SeqLock&) = delete;
+    SeqLock(const SeqLock &) = delete;
+    SeqLock &operator=(const SeqLock &) = delete;
 
     // Writer side: mutually excluded by IrqSpinLock
     bool write_begin() {
         bool irq = lock_.lock_irqsave();
         u64 s = seq_.load(lib::MemoryOrder::Relaxed);
-        seq_.store(s + 1, lib::MemoryOrder::Release);  // Odd = write in progress
+        seq_.store(s + 1, lib::MemoryOrder::Release); // Odd = write in progress
         lib::atomic_thread_fence(lib::MemoryOrder::Release);
         return irq;
     }
@@ -29,7 +30,7 @@ public:
     void write_end(bool irq) {
         lib::atomic_thread_fence(lib::MemoryOrder::Release);
         u64 s = seq_.load(lib::MemoryOrder::Relaxed);
-        seq_.store(s + 1, lib::MemoryOrder::Release);  // Even = consistent
+        seq_.store(s + 1, lib::MemoryOrder::Release); // Even = consistent
         lock_.unlock_irqrestore(irq);
     }
 
@@ -49,22 +50,22 @@ public:
         return seq_.load(lib::MemoryOrder::Acquire) != start_seq;
     }
 
-private:
+  private:
     IrqSpinLock lock_;
     lib::Atomic<u64> seq_{0};
 };
 
 // RAII writer guard for SeqLock
 class SeqWriteGuard {
-public:
-    explicit SeqWriteGuard(SeqLock& sl) : sl_(sl), irq_(sl_.write_begin()) {}
+  public:
+    explicit SeqWriteGuard(SeqLock &sl) : sl_(sl), irq_(sl_.write_begin()) {}
     ~SeqWriteGuard() { sl_.write_end(irq_); }
-    SeqWriteGuard(const SeqWriteGuard&) = delete;
-    SeqWriteGuard& operator=(const SeqWriteGuard&) = delete;
+    SeqWriteGuard(const SeqWriteGuard &) = delete;
+    SeqWriteGuard &operator=(const SeqWriteGuard &) = delete;
 
-private:
-    SeqLock& sl_;
+  private:
+    SeqLock &sl_;
     bool irq_;
 };
 
-}  // namespace sync
+} // namespace sync

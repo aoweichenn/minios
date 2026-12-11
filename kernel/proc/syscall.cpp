@@ -1,13 +1,13 @@
-#include "proc/syscall.hpp"
+#include <proc/syscall.hpp>
 
-#include "arch/csr.hpp"
-#include "drivers/uart.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/panic.hpp"
-#include "lib/string.hpp"
-#include "mm/vma.hpp"
-#include "proc/elf.hpp"
-#include "sched/sched.hpp"
+#include <arch/csr.hpp>
+#include <drivers/uart.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/vma.hpp>
+#include <proc/elf.hpp>
+#include <sched/sched.hpp>
 
 extern "C" {
 extern const u8 _binary_user_phase5_start[];
@@ -18,153 +18,162 @@ namespace proc::syscall {
 
 namespace {
 
-// RAII guard enabling RISC-V sstatus.SUM during controlled kernel accesses to U-Mode memory.
-// Analogous to Linux arch/riscv/include/asm/uaccess.h (user_access_begin / user_access_end).
+// RAII guard enabling RISC-V sstatus.SUM during controlled kernel accesses to
+// U-Mode memory. Analogous to Linux arch/riscv/include/asm/uaccess.h
+// (user_access_begin / user_access_end).
 class UserAccessGuard {
-public:
+  public:
     UserAccessGuard() {
         asm volatile("csrs sstatus, %0" : : "r"(arch::SSTATUS_SUM) : "memory");
     }
     ~UserAccessGuard() {
         asm volatile("csrc sstatus, %0" : : "r"(arch::SSTATUS_SUM) : "memory");
     }
-    UserAccessGuard(const UserAccessGuard&) = delete;
-    UserAccessGuard& operator=(const UserAccessGuard&) = delete;
+    UserAccessGuard(const UserAccessGuard &) = delete;
+    UserAccessGuard &operator=(const UserAccessGuard &) = delete;
 };
 
 bool user_range_valid(vaddr_t addr, usize len) {
-    if (len == 0) return true;
-    if (addr < mm::USER_SPACE_START || addr >= mm::USER_SPACE_END) return false;
-    if (addr + len < addr || addr + len > mm::USER_SPACE_END) return false;
+    if (len == 0)
+        return true;
+    if (addr < mm::USER_SPACE_START || addr >= mm::USER_SPACE_END)
+        return false;
+    if (addr + len < addr || addr + len > mm::USER_SPACE_END)
+        return false;
     return true;
 }
 
-}  // namespace
+} // namespace
 
-bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len) {
+bool copy_from_user(void *dst_kernel, vaddr_t src_user, usize len) {
     if (!user_range_valid(src_user, len)) {
         return false;
     }
     UserAccessGuard sum;
-    memcpy(dst_kernel, reinterpret_cast<const void*>(src_user), len);
+    memcpy(dst_kernel, reinterpret_cast<const void *>(src_user), len);
     return true;
 }
 
-bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
+bool copy_to_user(vaddr_t dst_user, const void *src_kernel, usize len) {
     if (!user_range_valid(dst_user, len)) {
         return false;
     }
     UserAccessGuard sum;
-    memcpy(reinterpret_cast<void*>(dst_user), src_kernel, len);
+    memcpy(reinterpret_cast<void *>(dst_user), src_kernel, len);
     return true;
 }
 
-void dispatch(arch::trap::TrapFrame* tf) {
-    // Advance sepc past the 4-byte `ecall` instruction BEFORE potentially forking or yielding
+void dispatch(arch::trap::TrapFrame *tf) {
+    // Advance sepc past the 4-byte `ecall` instruction BEFORE potentially
+    // forking or yielding
     tf->sepc += 4ULL;
 
-    u64 nr = tf->regs[17];  // a7
+    u64 nr = tf->regs[17]; // a7
     u64 a0 = tf->regs[10];
     u64 a1 = tf->regs[11];
     u64 a2 = tf->regs[12];
     u64 a3 = tf->regs[13];
     (void)a3;
 
-    sched::Task* cur = sched::current();
+    sched::Task *cur = sched::current();
     i64 ret = -1;
 
     switch (nr) {
-        case SYS_WRITE: {
-            u64 fd = a0;
-            vaddr_t ubuf = a1;
-            usize len = static_cast<usize>(a2);
-            if ((fd == 1 || fd == 2) && len <= 4096) {
-                char kbuf[256];
-                usize remaining = len;
-                vaddr_t cur_va = ubuf;
-                usize written = 0;
-                while (remaining > 0) {
-                    usize chunk = remaining < sizeof(kbuf) ? remaining : sizeof(kbuf);
-                    if (!copy_from_user(kbuf, cur_va, chunk)) {
-                        ret = -1;
-                        goto done;
-                    }
-                    for (usize i = 0; i < chunk; ++i) {
-                        drivers::uart::putc(kbuf[i]);
-                    }
-                    cur_va += chunk;
-                    remaining -= chunk;
-                    written += chunk;
+    case SYS_WRITE: {
+        u64 fd = a0;
+        vaddr_t ubuf = a1;
+        usize len = static_cast<usize>(a2);
+        if ((fd == 1 || fd == 2) && len <= 4096) {
+            char kbuf[256];
+            usize remaining = len;
+            vaddr_t cur_va = ubuf;
+            usize written = 0;
+            while (remaining > 0) {
+                usize chunk =
+                    remaining < sizeof(kbuf) ? remaining : sizeof(kbuf);
+                if (!copy_from_user(kbuf, cur_va, chunk)) {
+                    ret = -1;
+                    goto done;
                 }
-                ret = static_cast<i64>(written);
+                for (usize i = 0; i < chunk; ++i) {
+                    drivers::uart::putc(kbuf[i]);
+                }
+                cur_va += chunk;
+                remaining -= chunk;
+                written += chunk;
             }
-            break;
+            ret = static_cast<i64>(written);
         }
-        case SYS_EXIT: {
-            sched::exit_current(static_cast<i32>(a0));
-            break;
-        }
-        case SYS_YIELD: {
-            sched::yield();
-            ret = 0;
-            break;
-        }
-        case SYS_GETPID: {
-            ret = static_cast<i64>(cur->pid);
-            break;
-        }
-        case SYS_FORK: {
-            sched::Task* child = sched::fork_current_task(tf);
-            ret = child ? static_cast<i64>(child->pid) : -1;
-            break;
-        }
-        case SYS_WAIT: {
-            ret = static_cast<i64>(sched::wait_pid(static_cast<u32>(a0)));
-            break;
-        }
-        case SYS_MMAP: {
-            vaddr_t hint = a0;
-            usize len = static_cast<usize>(a1);
-            u32 prot = static_cast<u32>(a2);
-            vaddr_t mapped = mm::mm_mmap_anon(cur->mm, hint, len, prot);
-            ret = mapped != 0 ? static_cast<i64>(mapped) : -1;
-            break;
-        }
-        case SYS_MUNMAP: {
-            ret = mm::mm_munmap(cur->mm, a0, static_cast<usize>(a1)) ? 0 : -1;
-            break;
-        }
-        case SYS_SLEEP: {
-            sched::sleep_ticks(a0);
-            ret = 0;
-            break;
-        }
-        default:
-            kprintf("[syscall] Unknown syscall nr=%lu from pid=%u\n", nr, cur->pid);
-            ret = -1;
-            break;
+        break;
+    }
+    case SYS_EXIT: {
+        sched::exit_current(static_cast<i32>(a0));
+        break;
+    }
+    case SYS_YIELD: {
+        sched::yield();
+        ret = 0;
+        break;
+    }
+    case SYS_GETPID: {
+        ret = static_cast<i64>(cur->pid);
+        break;
+    }
+    case SYS_FORK: {
+        sched::Task *child = sched::fork_current_task(tf);
+        ret = child ? static_cast<i64>(child->pid) : -1;
+        break;
+    }
+    case SYS_WAIT: {
+        ret = static_cast<i64>(sched::wait_pid(static_cast<u32>(a0)));
+        break;
+    }
+    case SYS_MMAP: {
+        vaddr_t hint = a0;
+        usize len = static_cast<usize>(a1);
+        u32 prot = static_cast<u32>(a2);
+        vaddr_t mapped = mm::mm_mmap_anon(cur->mm, hint, len, prot);
+        ret = mapped != 0 ? static_cast<i64>(mapped) : -1;
+        break;
+    }
+    case SYS_MUNMAP: {
+        ret = mm::mm_munmap(cur->mm, a0, static_cast<usize>(a1)) ? 0 : -1;
+        break;
+    }
+    case SYS_SLEEP: {
+        sched::sleep_ticks(a0);
+        ret = 0;
+        break;
+    }
+    default:
+        kprintf("[syscall] Unknown syscall nr=%lu from pid=%u\n", nr, cur->pid);
+        ret = -1;
+        break;
     }
 
 done:
-    tf->regs[10] = static_cast<u64>(ret);  // Return value in a0
+    tf->regs[10] = static_cast<u64>(ret); // Return value in a0
 }
 
 void run_phase5_selftest() {
     kprintf("\n------------------------------------------------------------\n");
-    kprintf("[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / mmap)\n");
+    kprintf("[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / "
+            "mmap)\n");
     kprintf("------------------------------------------------------------\n");
 
-    usize elf_size = static_cast<usize>(_binary_user_phase5_end - _binary_user_phase5_start);
-    mm::MmStruct* mm = mm::mm_create();
+    usize elf_size =
+        static_cast<usize>(_binary_user_phase5_end - _binary_user_phase5_start);
+    mm::MmStruct *mm = mm::mm_create();
     KASSERT(mm != nullptr, "mm_create failed");
 
     elf::LoadResult loaded = elf::load(mm, _binary_user_phase5_start, elf_size);
     KASSERT(loaded.ok, "ELF64 load failed");
-    kprintf("[phase5] ELF64 loaded (%lu bytes): entry=0x%016lx, user_sp=0x%016lx\n",
-            static_cast<u64>(elf_size), loaded.entry_pc, loaded.user_sp);
+    kprintf(
+        "[phase5] ELF64 loaded (%lu bytes): entry=0x%016lx, user_sp=0x%016lx\n",
+        static_cast<u64>(elf_size), loaded.entry_pc, loaded.user_sp);
 
-    sched::Task* user_task = sched::spawn_user_task("phase5_user", mm,
-                                                    loaded.entry_pc, loaded.user_sp);
+    sched::Task *user_task = sched::spawn_user_task(
+        "phase5_user", mm, loaded.entry_pc, loaded.user_sp);
     KASSERT(user_task != nullptr, "spawn_user_task failed");
 
     // Wait for U-Mode parent (which also forks and waits for its child) to exit
@@ -179,15 +188,18 @@ void run_phase5_selftest() {
         sched::yield();
     }
     u64 parent_demand = user_task->mm->demand_faults;
-    u64 parent_cow    = user_task->mm->cow_faults;
-    i32 exit_code     = sched::wait_pid(user_task->pid);
+    u64 parent_cow = user_task->mm->cow_faults;
+    i32 exit_code = sched::wait_pid(user_task->pid);
 
     KASSERT(exit_code == 0, "Phase 5 U-Mode test exited with non-zero status!");
-    KASSERT(parent_demand >= 2, "Expected >= 2 lazy demand page faults on mmap region!");
-    KASSERT(parent_cow >= 1, "Expected >= 1 COW page fault on parent write after fork!");
+    KASSERT(parent_demand >= 2,
+            "Expected >= 2 lazy demand page faults on mmap region!");
+    KASSERT(parent_cow >= 1,
+            "Expected >= 1 COW page fault on parent write after fork!");
 
-    kprintf("[phase5] U-Mode ELF64 + Demand Paging (faults=%lu) + COW fork (cow=%lu): PASS\n",
+    kprintf("[phase5] U-Mode ELF64 + Demand Paging (faults=%lu) + COW fork "
+            "(cow=%lu): PASS\n",
             parent_demand, parent_cow);
 }
 
-}  // namespace proc::syscall
+} // namespace proc::syscall

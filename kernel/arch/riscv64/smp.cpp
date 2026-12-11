@@ -1,20 +1,20 @@
-#include "arch/smp.hpp"
+#include <arch/smp.hpp>
 
-#include "arch/csr.hpp"
-#include "arch/percpu.hpp"
-#include "arch/sbi.hpp"
-#include "arch/timer.hpp"
-#include "arch/trap.hpp"
-#include "drivers/plic.hpp"
-#include "lib/atomic.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/panic.hpp"
-#include "mm/slub.hpp"
-#include "mm/sv39.hpp"
-#include "sync/percpu_counter.hpp"
-#include "sync/rcu.hpp"
-#include "sync/seqlock.hpp"
-#include "sync/spinlock.hpp"
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/sbi.hpp>
+#include <arch/timer.hpp>
+#include <arch/trap.hpp>
+#include <drivers/plic.hpp>
+#include <lib/atomic.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <mm/slub.hpp>
+#include <mm/sv39.hpp>
+#include <sync/percpu_counter.hpp>
+#include <sync/rcu.hpp>
+#include <sync/seqlock.hpp>
+#include <sync/spinlock.hpp>
 
 extern "C" void secondary_entry();
 
@@ -26,14 +26,16 @@ lib::Atomic<u32> g_online_count{1};
 lib::Atomic<bool> g_cpu_online[MAX_CPUS];
 lib::Atomic<u64> g_ipi_counts[MAX_CPUS];
 
-// Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler takes over
+// Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler
+// takes over
 lib::Atomic<CpuTaskFn> g_secondary_fn{nullptr};
 lib::Atomic<u64> g_dispatch_gen{0};
 lib::Atomic<u32> g_done_count{0};
 
-}  // namespace
+} // namespace
 
-extern "C" [[noreturn]] void secondary_main(u64 hartid, u64 cpu_index, u64 boot_stack_top) {
+extern "C" [[noreturn]] void secondary_main(u64 hartid, u64 cpu_index,
+                                            u64 boot_stack_top) {
     // 1. Bind this hart's PerCpu block to `tp`
     arch::init_percpu(hartid, cpu_index, boot_stack_top);
 
@@ -50,7 +52,8 @@ extern "C" [[noreturn]] void secondary_main(u64 hartid, u64 cpu_index, u64 boot_
     g_cpu_online[cpu_index].store(true, lib::MemoryOrder::Release);
     g_online_count.fetch_add(1, lib::MemoryOrder::AcqRel);
 
-    // 5. Secondary idle / work dispatch loop (in Phase 4, scheduler enters here)
+    // 5. Secondary idle / work dispatch loop (in Phase 4, scheduler enters
+    // here)
     u64 last_gen = 0;
     for (;;) {
         sync::rcu::note_quiescent_state();
@@ -86,7 +89,8 @@ void init(u32 cpu_count, u64 boot_hartid) {
     sync::rcu::init();
 
     kprintf("\n------------------------------------------------------------\n");
-    kprintf("[smp] Bringing up SMP cores via OpenSBI HSM (target=%u CPUs)\n", cpu_count);
+    kprintf("[smp] Bringing up SMP cores via OpenSBI HSM (target=%u CPUs)\n",
+            cpu_count);
     kprintf("------------------------------------------------------------\n");
 
     paddr_t entry_pa = reinterpret_cast<paddr_t>(&secondary_entry);
@@ -95,8 +99,10 @@ void init(u32 cpu_count, u64 boot_hartid) {
             continue;
         }
         sbi::Ret ret = sbi::hart_start(hart, entry_pa, hart);
-        if (ret.error != sbi::SUCCESS && ret.error != sbi::ERR_ALREADY_STARTED) {
-            kprintf("[smp] WARNING: sbi::hart_start(%u) failed (err=%ld)\n", hart, ret.error);
+        if (ret.error != sbi::SUCCESS &&
+            ret.error != sbi::ERR_ALREADY_STARTED) {
+            kprintf("[smp] WARNING: sbi::hart_start(%u) failed (err=%ld)\n",
+                    hart, ret.error);
         }
     }
 
@@ -108,19 +114,20 @@ void init(u32 cpu_count, u64 boot_hartid) {
     }
 
     kprintf("[smp] Online CPUs: %u / %u (boot hart=%lu)\n",
-            g_online_count.load(lib::MemoryOrder::Acquire), cpu_count, boot_hartid);
+            g_online_count.load(lib::MemoryOrder::Acquire), cpu_count,
+            boot_hartid);
 }
 
-u32 online_cpus() {
-    return g_online_count.load(lib::MemoryOrder::Acquire);
-}
+u32 online_cpus() { return g_online_count.load(lib::MemoryOrder::Acquire); }
 
 bool is_online(u32 cpu_index) {
-    return cpu_index < MAX_CPUS && g_cpu_online[cpu_index].load(lib::MemoryOrder::Acquire);
+    return cpu_index < MAX_CPUS &&
+           g_cpu_online[cpu_index].load(lib::MemoryOrder::Acquire);
 }
 
 void send_ipi(u32 target_cpu) {
-    if (target_cpu >= MAX_CPUS) return;
+    if (target_cpu >= MAX_CPUS)
+        return;
     sbi::send_ipi(1ULL << target_cpu, 0);
 }
 
@@ -162,7 +169,9 @@ void on_ipi() {
 }
 
 u64 ipi_count(u32 cpu_index) {
-    return cpu_index < MAX_CPUS ? g_ipi_counts[cpu_index].load(lib::MemoryOrder::Acquire) : 0;
+    return cpu_index < MAX_CPUS
+               ? g_ipi_counts[cpu_index].load(lib::MemoryOrder::Acquire)
+               : 0;
 }
 
 void dispatch_to_secondaries(CpuTaskFn fn) {
@@ -241,7 +250,7 @@ struct RcuConfig {
     u64 version;
     u64 checksum;
 };
-lib::Atomic<RcuConfig*> g_rcu_cfg{nullptr};
+lib::Atomic<RcuConfig *> g_rcu_cfg{nullptr};
 lib::Atomic<bool> g_rcu_stop{false};
 lib::Atomic<u64> g_rcu_reads{0};
 lib::Atomic<u64> g_rcu_corrupt{0};
@@ -250,7 +259,7 @@ void rcu_reader_worker(u64) {
     while (!g_rcu_stop.load(lib::MemoryOrder::Acquire)) {
         {
             sync::rcu::ReadGuard guard;
-            RcuConfig* cfg = sync::rcu::dereference(g_rcu_cfg);
+            RcuConfig *cfg = sync::rcu::dereference(g_rcu_cfg);
             if (cfg != nullptr) {
                 if (cfg->checksum != (cfg->version ^ 0xCAFE12345678ULL)) {
                     g_rcu_corrupt.fetch_add(1, lib::MemoryOrder::Relaxed);
@@ -262,13 +271,14 @@ void rcu_reader_worker(u64) {
     }
 }
 
-}  // namespace
+} // namespace
 
 void run_selftests() {
     u32 ncpus = online_cpus();
 
     // --- Test 1 & 2: TicketSpinLock & PerCpuCounter ---
-    // Scale contended spin iterations for >4 vCPUs so 8-core TCG boots stay snappy
+    // Scale contended spin iterations for >4 vCPUs so 8-core TCG boots stay
+    // snappy
     g_lock_iters = (ncpus <= 4) ? 10'000ULL : 1'000ULL;
     g_locked_counter = 0;
     g_pcpu_counter.init(0);
@@ -278,12 +288,14 @@ void run_selftests() {
 
     u64 expected_locked = static_cast<u64>(ncpus) * g_lock_iters;
     i64 expected_pcpu = static_cast<i64>(ncpus) * static_cast<i64>(PCPU_ITERS);
-    KASSERT(g_locked_counter == expected_locked, "TicketSpinLock lost updates!");
-    KASSERT(g_pcpu_counter.sum() == expected_pcpu, "PerCpuCounter sum mismatch!");
+    KASSERT(g_locked_counter == expected_locked,
+            "TicketSpinLock lost updates!");
+    KASSERT(g_pcpu_counter.sum() == expected_pcpu,
+            "PerCpuCounter sum mismatch!");
     kprintf("[phase3] TicketSpinLock (%u CPUs x %lu): PASS (total=%lu)\n",
             ncpus, g_lock_iters, g_locked_counter);
-    kprintf("[phase3] PerCpuCounter (%u CPUs x %lu): PASS (sum=%ld)\n",
-            ncpus, PCPU_ITERS, g_pcpu_counter.sum());
+    kprintf("[phase3] PerCpuCounter (%u CPUs x %lu): PASS (sum=%ld)\n", ncpus,
+            PCPU_ITERS, g_pcpu_counter.sum());
 
     // --- Test 3: SeqLock concurrent reader/writer ---
     g_seq_stop.store(false, lib::MemoryOrder::Release);
@@ -300,12 +312,13 @@ void run_selftests() {
     g_seq_stop.store(true, lib::MemoryOrder::Release);
     wait_secondaries_idle();
 
-    KASSERT(g_seq_torn.load(lib::MemoryOrder::Acquire) == 0, "SeqLock torn read detected!");
+    KASSERT(g_seq_torn.load(lib::MemoryOrder::Acquire) == 0,
+            "SeqLock torn read detected!");
     kprintf("[phase3] SeqLock concurrent R/W: PASS (reads=%lu, torn=0)\n",
             g_seq_reads.load(lib::MemoryOrder::Acquire));
 
     // --- Test 4: RCU concurrent reader + updater + synchronize_rcu() ---
-    auto* init_cfg = new RcuConfig{1, 1ULL ^ 0xCAFE12345678ULL};
+    auto *init_cfg = new RcuConfig{1, 1ULL ^ 0xCAFE12345678ULL};
     sync::rcu::assign_pointer(g_rcu_cfg, init_cfg);
     g_rcu_stop.store(false, lib::MemoryOrder::Release);
     g_rcu_reads.store(0, lib::MemoryOrder::Relaxed);
@@ -313,21 +326,24 @@ void run_selftests() {
     dispatch_to_secondaries(rcu_reader_worker);
 
     for (u64 ver = 2; ver <= 25; ++ver) {
-        auto* next_cfg = new RcuConfig{ver, ver ^ 0xCAFE12345678ULL};
-        RcuConfig* old_cfg = g_rcu_cfg.load(lib::MemoryOrder::Relaxed);
+        auto *next_cfg = new RcuConfig{ver, ver ^ 0xCAFE12345678ULL};
+        RcuConfig *old_cfg = g_rcu_cfg.load(lib::MemoryOrder::Relaxed);
         sync::rcu::assign_pointer(g_rcu_cfg, next_cfg);
         sync::rcu::synchronize();
-        delete old_cfg;  // SLUB poisons freed memory with 0x6B — any UAF fails checksum!
+        delete old_cfg; // SLUB poisons freed memory with 0x6B — any UAF fails
+                        // checksum!
     }
     g_rcu_stop.store(true, lib::MemoryOrder::Release);
     wait_secondaries_idle();
 
-    RcuConfig* final_cfg = g_rcu_cfg.load(lib::MemoryOrder::Relaxed);
+    RcuConfig *final_cfg = g_rcu_cfg.load(lib::MemoryOrder::Relaxed);
     sync::rcu::assign_pointer<RcuConfig>(g_rcu_cfg, nullptr);
     delete final_cfg;
 
-    KASSERT(g_rcu_corrupt.load(lib::MemoryOrder::Acquire) == 0, "RCU UAF/corruption detected!");
-    kprintf("[phase3] RCU concurrent R/W + synchronize(): PASS (reads=%lu, corrupt=0)\n",
+    KASSERT(g_rcu_corrupt.load(lib::MemoryOrder::Acquire) == 0,
+            "RCU UAF/corruption detected!");
+    kprintf("[phase3] RCU concurrent R/W + synchronize(): PASS (reads=%lu, "
+            "corrupt=0)\n",
             g_rcu_reads.load(lib::MemoryOrder::Acquire));
 
     // --- Test 5: Cross-CPU SBI IPI delivery ---
@@ -346,10 +362,13 @@ void run_selftests() {
             arch::cpu_relax();
         }
         KASSERT(all_received, "SBI IPI delivery timed out!");
-        kprintf("[phase3] Cross-CPU SBI IPI broadcast (%u peers): PASS\n", ncpus - 1);
+        kprintf("[phase3] Cross-CPU SBI IPI broadcast (%u peers): PASS\n",
+                ncpus - 1);
     } else {
-        kprintf("[phase3] Single-CPU mode (run with SMP=4 for full multi-core IPI test)\n");
+        kprintf(
+            "[phase3] Single-CPU mode (run with SMP=4 for full multi-core IPI "
+            "test)\n");
     }
 }
 
-}  // namespace arch::smp
+} // namespace arch::smp

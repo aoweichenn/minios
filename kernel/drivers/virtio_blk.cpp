@@ -1,55 +1,55 @@
-#include "drivers/virtio_blk.hpp"
+#include <drivers/virtio_blk.hpp>
 
-#include "arch/csr.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/panic.hpp"
-#include "lib/string.hpp"
-#include "mm/buddy.hpp"
-#include "mm/sv39.hpp"
-#include "sync/spinlock.hpp"
+#include <arch/csr.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <mm/sv39.hpp>
+#include <sync/spinlock.hpp>
 
 namespace drivers::virtio_blk {
 
 namespace {
 
 // VirtIO MMIO register offsets (v1 legacy & v2 modern)
-constexpr u64 REG_MAGIC          = 0x000;
-constexpr u64 REG_VERSION        = 0x004;
-constexpr u64 REG_DEVICE_ID      = 0x008;
-constexpr u64 REG_DEV_FEATURES   = 0x010;
-constexpr u64 REG_DRV_FEATURES   = 0x020;
-constexpr u64 REG_GUEST_PAGE_SZ  = 0x028;  // v1 only
-constexpr u64 REG_QUEUE_SEL      = 0x030;
-constexpr u64 REG_QUEUE_NUM_MAX  = 0x034;
-constexpr u64 REG_QUEUE_NUM      = 0x038;
-constexpr u64 REG_QUEUE_ALIGN    = 0x03C;  // v1 only
-constexpr u64 REG_QUEUE_PFN      = 0x040;  // v1 only
-constexpr u64 REG_QUEUE_READY    = 0x044;  // v2 only
-constexpr u64 REG_QUEUE_NOTIFY   = 0x050;
-constexpr u64 REG_INT_STATUS     = 0x060;
-constexpr u64 REG_INT_ACK        = 0x064;
-constexpr u64 REG_STATUS         = 0x070;
-constexpr u64 REG_QUEUE_DESC_LO  = 0x080;  // v2 only
-constexpr u64 REG_QUEUE_DESC_HI  = 0x084;
+constexpr u64 REG_MAGIC = 0x000;
+constexpr u64 REG_VERSION = 0x004;
+constexpr u64 REG_DEVICE_ID = 0x008;
+constexpr u64 REG_DEV_FEATURES = 0x010;
+constexpr u64 REG_DRV_FEATURES = 0x020;
+constexpr u64 REG_GUEST_PAGE_SZ = 0x028; // v1 only
+constexpr u64 REG_QUEUE_SEL = 0x030;
+constexpr u64 REG_QUEUE_NUM_MAX = 0x034;
+constexpr u64 REG_QUEUE_NUM = 0x038;
+constexpr u64 REG_QUEUE_ALIGN = 0x03C; // v1 only
+constexpr u64 REG_QUEUE_PFN = 0x040;   // v1 only
+constexpr u64 REG_QUEUE_READY = 0x044; // v2 only
+constexpr u64 REG_QUEUE_NOTIFY = 0x050;
+constexpr u64 REG_INT_STATUS = 0x060;
+constexpr u64 REG_INT_ACK = 0x064;
+constexpr u64 REG_STATUS = 0x070;
+constexpr u64 REG_QUEUE_DESC_LO = 0x080; // v2 only
+constexpr u64 REG_QUEUE_DESC_HI = 0x084;
 constexpr u64 REG_QUEUE_AVAIL_LO = 0x090;
 constexpr u64 REG_QUEUE_AVAIL_HI = 0x094;
-constexpr u64 REG_QUEUE_USED_LO  = 0x0A0;
-constexpr u64 REG_QUEUE_USED_HI  = 0x0A4;
-constexpr u64 REG_CONFIG_CAP_LO  = 0x100;
-constexpr u64 REG_CONFIG_CAP_HI  = 0x104;
+constexpr u64 REG_QUEUE_USED_LO = 0x0A0;
+constexpr u64 REG_QUEUE_USED_HI = 0x0A4;
+constexpr u64 REG_CONFIG_CAP_LO = 0x100;
+constexpr u64 REG_CONFIG_CAP_HI = 0x104;
 
-constexpr u32 VIRTIO_MAGIC      = 0x74726976U;  // "virt"
-constexpr u32 VIRTIO_DEV_BLK    = 2U;
-constexpr u32 STATUS_ACK        = 1U;
-constexpr u32 STATUS_DRIVER     = 2U;
-constexpr u32 STATUS_DRIVER_OK  = 4U;
+constexpr u32 VIRTIO_MAGIC = 0x74726976U; // "virt"
+constexpr u32 VIRTIO_DEV_BLK = 2U;
+constexpr u32 STATUS_ACK = 1U;
+constexpr u32 STATUS_DRIVER = 2U;
+constexpr u32 STATUS_DRIVER_OK = 4U;
 constexpr u32 STATUS_FEATURES_OK = 8U;
 
-constexpr u16 DESC_F_NEXT       = 1U;
-constexpr u16 DESC_F_WRITE      = 2U;
+constexpr u16 DESC_F_NEXT = 1U;
+constexpr u16 DESC_F_WRITE = 2U;
 
-constexpr u32 BLK_T_IN          = 0U;  // Read from device
-constexpr u32 BLK_T_OUT         = 1U;  // Write to device
+constexpr u32 BLK_T_IN = 0U;  // Read from device
+constexpr u32 BLK_T_OUT = 1U; // Write to device
 
 constexpr usize QSIZE = 8;
 
@@ -90,7 +90,8 @@ bool g_real_virtio = false;
 bool g_is_pci = false;
 u64 g_total_blocks = 0;
 
-// Modern VirtIO 1.0 PCI transport state (used by UTM's virtio-blk-pci & QEMU PCI)
+// Modern VirtIO 1.0 PCI transport state (used by UTM's virtio-blk-pci & QEMU
+// PCI)
 struct VirtioPciCommonCfg {
     volatile u32 device_feature_select;
     volatile u32 device_feature;
@@ -98,8 +99,8 @@ struct VirtioPciCommonCfg {
     volatile u32 driver_feature;
     volatile u16 msix_config;
     volatile u16 num_queues;
-    volatile u8  device_status;
-    volatile u8  config_generation;
+    volatile u8 device_status;
+    volatile u8 config_generation;
     volatile u16 queue_select;
     volatile u16 queue_size;
     volatile u16 queue_msix_vector;
@@ -113,37 +114,38 @@ struct VirtioPciCommonCfg {
     volatile u32 queue_device_hi;
 };
 
-VirtioPciCommonCfg* g_pci_common = nullptr;
+VirtioPciCommonCfg *g_pci_common = nullptr;
 vaddr_t g_pci_notify_base = 0;
 u32 g_pci_notify_mult = 0;
 u16 g_pci_q_notify_off = 0;
-volatile u8* g_pci_isr = nullptr;
+volatile u8 *g_pci_isr = nullptr;
 vaddr_t g_pci_dev_cfg = 0;
 
-// DMA Virtqueue memory (two contiguous 4 KiB pages for v1 compatibility & v2 simplicity)
-VirtqDesc*  g_desc  = nullptr;
-VirtqAvail* g_avail = nullptr;
-VirtqUsed*  g_used  = nullptr;
+// DMA Virtqueue memory (two contiguous 4 KiB pages for v1 compatibility & v2
+// simplicity)
+VirtqDesc *g_desc = nullptr;
+VirtqAvail *g_avail = nullptr;
+VirtqUsed *g_used = nullptr;
 u16 g_last_used_idx = 0;
 
 // DMA request header + bounce buffer (aligned in physical RAM)
-VirtioBlkReq* g_req_hdr = nullptr;
-u8* g_dma_buf = nullptr;
-volatile u8* g_req_status = nullptr;
+VirtioBlkReq *g_req_hdr = nullptr;
+u8 *g_dma_buf = nullptr;
+volatile u8 *g_req_status = nullptr;
 
 // Fallback RAM disk (when QEMU has no -drive attached)
-u8* g_ramdisk = nullptr;
-constexpr u64 RAMDISK_BLOCKS = 512;  // 2 MiB
+u8 *g_ramdisk = nullptr;
+constexpr u64 RAMDISK_BLOCKS = 512; // 2 MiB
 
 // Fault injection state for WAL crash testing
 u32 g_crash_countdown = 0;
 bool g_crashed = false;
 
-inline volatile u32& mmio32(u64 off) {
-    return *reinterpret_cast<volatile u32*>(g_mmio_base + off);
+inline volatile u32 &mmio32(u64 off) {
+    return *reinterpret_cast<volatile u32 *>(g_mmio_base + off);
 }
 
-bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
+bool do_virtio_io(u64 block_no, void *buf, bool is_write) {
     if (is_write) {
         memcpy(g_dma_buf, buf, BLOCK_SIZE);
     }
@@ -153,21 +155,22 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     g_req_hdr->sector = block_no * (BLOCK_SIZE / 512ULL);
     *g_req_status = 0xFF;
 
-    // 3-descriptor chain: [0] req header (RO) -> [1] 4 KiB data -> [2] 1B status (WO)
-    g_desc[0].addr  = reinterpret_cast<paddr_t>(g_req_hdr);
-    g_desc[0].len   = sizeof(VirtioBlkReq);
+    // 3-descriptor chain: [0] req header (RO) -> [1] 4 KiB data -> [2] 1B
+    // status (WO)
+    g_desc[0].addr = reinterpret_cast<paddr_t>(g_req_hdr);
+    g_desc[0].len = sizeof(VirtioBlkReq);
     g_desc[0].flags = DESC_F_NEXT;
-    g_desc[0].next  = 1;
+    g_desc[0].next = 1;
 
-    g_desc[1].addr  = reinterpret_cast<paddr_t>(g_dma_buf);
-    g_desc[1].len   = BLOCK_SIZE;
+    g_desc[1].addr = reinterpret_cast<paddr_t>(g_dma_buf);
+    g_desc[1].len = BLOCK_SIZE;
     g_desc[1].flags = DESC_F_NEXT | (is_write ? 0U : DESC_F_WRITE);
-    g_desc[1].next  = 2;
+    g_desc[1].next = 2;
 
-    g_desc[2].addr  = reinterpret_cast<paddr_t>(const_cast<u8*>(g_req_status));
-    g_desc[2].len   = 1;
+    g_desc[2].addr = reinterpret_cast<paddr_t>(const_cast<u8 *>(g_req_status));
+    g_desc[2].len = 1;
     g_desc[2].flags = DESC_F_WRITE;
-    g_desc[2].next  = 0;
+    g_desc[2].next = 0;
 
     g_avail->ring[g_avail->idx % QSIZE] = 0;
     arch::fence_iorw_iorw();
@@ -175,8 +178,9 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     arch::fence_iorw_iorw();
 
     if (g_is_pci) {
-        auto* notify = reinterpret_cast<volatile u16*>(
-            g_pci_notify_base + static_cast<u64>(g_pci_q_notify_off) * g_pci_notify_mult);
+        auto *notify = reinterpret_cast<volatile u16 *>(
+            g_pci_notify_base +
+            static_cast<u64>(g_pci_q_notify_off) * g_pci_notify_mult);
         *notify = 0;
     } else {
         mmio32(REG_QUEUE_NOTIFY) = 0;
@@ -213,29 +217,36 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
 void alloc_virtqueue_and_dma() {
     paddr_t q_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);
     KASSERT(q_pa != 0, "virtio_blk queue OOM");
-    g_desc  = reinterpret_cast<VirtqDesc*>(q_pa);
-    g_avail = reinterpret_cast<VirtqAvail*>(q_pa + QSIZE * sizeof(VirtqDesc));
-    g_used  = reinterpret_cast<VirtqUsed*>(q_pa + PAGE_SIZE);
+    g_desc = reinterpret_cast<VirtqDesc *>(q_pa);
+    g_avail = reinterpret_cast<VirtqAvail *>(q_pa + QSIZE * sizeof(VirtqDesc));
+    g_used = reinterpret_cast<VirtqUsed *>(q_pa + PAGE_SIZE);
     g_last_used_idx = 0;
 
     paddr_t dma_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);
     KASSERT(dma_pa != 0, "virtio_blk dma OOM");
-    g_dma_buf    = reinterpret_cast<u8*>(dma_pa);
-    g_req_hdr    = reinterpret_cast<VirtioBlkReq*>(dma_pa + PAGE_SIZE);
-    g_req_status = reinterpret_cast<volatile u8*>(dma_pa + PAGE_SIZE + 64);
+    g_dma_buf = reinterpret_cast<u8 *>(dma_pa);
+    g_req_hdr = reinterpret_cast<VirtioBlkReq *>(dma_pa + PAGE_SIZE);
+    g_req_status = reinterpret_cast<volatile u8 *>(dma_pa + PAGE_SIZE + 64);
 }
 
 bool probe_virtio_pci() {
-    u64 next_bar_pa = mm::sv39::PCI_MMIO_PA + 0x100000ULL;  // Start at +1 MiB in PCI MMIO window
+    u64 next_bar_pa = mm::sv39::PCI_MMIO_PA +
+                      0x100000ULL; // Start at +1 MiB in PCI MMIO window
 
     for (u32 dev = 0; dev < 32; ++dev) {
         vaddr_t cfg = mm::sv39::PCI_ECAM_VA + (static_cast<u64>(dev) << 15);
-        auto cfg8  = [&](u32 off) -> volatile u8&  { return *reinterpret_cast<volatile u8*>(cfg + off); };
-        auto cfg16 = [&](u32 off) -> volatile u16& { return *reinterpret_cast<volatile u16*>(cfg + off); };
-        auto cfg32 = [&](u32 off) -> volatile u32& { return *reinterpret_cast<volatile u32*>(cfg + off); };
+        auto cfg8 = [&](u32 off)->volatile u8 & {
+            return *reinterpret_cast<volatile u8 *>(cfg + off);
+        };
+        auto cfg16 = [&](u32 off)->volatile u16 & {
+            return *reinterpret_cast<volatile u16 *>(cfg + off);
+        };
+        auto cfg32 = [&](u32 off)->volatile u32 & {
+            return *reinterpret_cast<volatile u32 *>(cfg + off);
+        };
 
         u16 vendor = cfg16(0x00);
-        u16 devid  = cfg16(0x02);
+        u16 devid = cfg16(0x02);
         if (vendor != 0x1AF4U || (devid != 0x1001U && devid != 0x1042U)) {
             continue;
         }
@@ -246,26 +257,30 @@ bool probe_virtio_pci() {
             u32 off = 0x10U + b * 4U;
             u32 orig = cfg32(off);
             if ((orig & 1U) != 0U) {
-                continue;  // Skip legacy I/O BAR
+                continue; // Skip legacy I/O BAR
             }
             bool is64 = ((orig >> 1) & 3U) == 2U;
             cfg32(off) = 0xFFFFFFFFU;
             u32 mask = cfg32(off);
             if (mask == 0U || mask == 0xFFFFFFFFU) {
                 cfg32(off) = 0U;
-                if (is64) ++b;
+                if (is64)
+                    ++b;
                 continue;
             }
             u64 size = static_cast<u64>(~(mask & ~0xFU) + 1U);
-            if (size < 0x1000ULL) size = 0x1000ULL;
+            if (size < 0x1000ULL)
+                size = 0x1000ULL;
             next_bar_pa = (next_bar_pa + size - 1ULL) & ~(size - 1ULL);
             cfg32(off) = static_cast<u32>(next_bar_pa);
             if (is64) {
                 cfg32(off + 4U) = 0U;
             }
-            bar_va[b] = mm::sv39::PCI_MMIO_VA + (next_bar_pa - mm::sv39::PCI_MMIO_PA);
+            bar_va[b] =
+                mm::sv39::PCI_MMIO_VA + (next_bar_pa - mm::sv39::PCI_MMIO_PA);
             next_bar_pa += size;
-            if (is64) ++b;
+            if (is64)
+                ++b;
         }
 
         // Enable Memory Space (bit 1) + Bus Mastering (bit 2)
@@ -282,19 +297,20 @@ bool probe_virtio_pci() {
         for (u32 guard = 0; cap != 0 && guard < 64; ++guard) {
             u8 cap_id = cfg8(cap);
             u8 cap_next = static_cast<u8>(cfg8(cap + 1U) & ~3U);
-            if (cap_id == 0x09U) {  // Vendor-specific VirtIO capability
+            if (cap_id == 0x09U) { // Vendor-specific VirtIO capability
                 u8 cfg_type = cfg8(cap + 3U);
-                u8 bar_idx  = cfg8(cap + 4U);
+                u8 bar_idx = cfg8(cap + 4U);
                 u32 bar_off = cfg32(cap + 8U);
                 if (bar_idx < 6 && bar_va[bar_idx] != 0) {
                     vaddr_t addr = bar_va[bar_idx] + bar_off;
                     if (cfg_type == 1U && !g_pci_common) {
-                        g_pci_common = reinterpret_cast<VirtioPciCommonCfg*>(addr);
+                        g_pci_common =
+                            reinterpret_cast<VirtioPciCommonCfg *>(addr);
                     } else if (cfg_type == 2U && g_pci_notify_base == 0) {
                         g_pci_notify_base = addr;
                         g_pci_notify_mult = cfg32(cap + 16U);
                     } else if (cfg_type == 3U && !g_pci_isr) {
-                        g_pci_isr = reinterpret_cast<volatile u8*>(addr);
+                        g_pci_isr = reinterpret_cast<volatile u8 *>(addr);
                     } else if (cfg_type == 4U && g_pci_dev_cfg == 0) {
                         g_pci_dev_cfg = addr;
                     }
@@ -328,17 +344,20 @@ bool probe_virtio_pci() {
         alloc_virtqueue_and_dma();
 
         g_pci_common->queue_select = 0;
-        KASSERT(g_pci_common->queue_size >= QSIZE, "virtio_blk pci queue too small");
+        KASSERT(g_pci_common->queue_size >= QSIZE,
+                "virtio_blk pci queue too small");
         g_pci_common->queue_size = QSIZE;
 
-        paddr_t desc_pa  = reinterpret_cast<paddr_t>(g_desc);
+        paddr_t desc_pa = reinterpret_cast<paddr_t>(g_desc);
         paddr_t avail_pa = reinterpret_cast<paddr_t>(g_avail);
-        paddr_t used_pa  = reinterpret_cast<paddr_t>(g_used);
-        g_pci_common->queue_desc_lo   = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
-        g_pci_common->queue_desc_hi   = static_cast<u32>(desc_pa >> 32);
-        g_pci_common->queue_driver_lo = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
+        paddr_t used_pa = reinterpret_cast<paddr_t>(g_used);
+        g_pci_common->queue_desc_lo = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
+        g_pci_common->queue_desc_hi = static_cast<u32>(desc_pa >> 32);
+        g_pci_common->queue_driver_lo =
+            static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
         g_pci_common->queue_driver_hi = static_cast<u32>(avail_pa >> 32);
-        g_pci_common->queue_device_lo = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
+        g_pci_common->queue_device_lo =
+            static_cast<u32>(used_pa & 0xFFFFFFFFULL);
         g_pci_common->queue_device_hi = static_cast<u32>(used_pa >> 32);
         g_pci_q_notify_off = g_pci_common->queue_notify_off;
         g_pci_common->queue_enable = 1;
@@ -347,29 +366,34 @@ bool probe_virtio_pci() {
         g_pci_common->device_status = st;
         arch::fence_iorw_iorw();
 
-        auto* cap_regs = reinterpret_cast<volatile u32*>(g_pci_dev_cfg);
-        u64 sectors = static_cast<u64>(cap_regs[0]) | (static_cast<u64>(cap_regs[1]) << 32);
+        auto *cap_regs = reinterpret_cast<volatile u32 *>(g_pci_dev_cfg);
+        u64 sectors = static_cast<u64>(cap_regs[0]) |
+                      (static_cast<u64>(cap_regs[1]) << 32);
         g_total_blocks = sectors / (BLOCK_SIZE / 512ULL);
         g_real_virtio = true;
         g_is_pci = true;
 
-        kprintf("[virtio-blk] Found VirtIO-PCI 1.0 at bus 0 dev 0x%02x (%lu blocks = %lu KiB)\n",
-                dev, g_total_blocks, g_total_blocks * static_cast<u64>(4));
+        kprintf(
+            "[virtio-blk] Found VirtIO-PCI 1.0 at bus 0 dev 0x%02x (%lu blocks "
+            "= %lu KiB)\n",
+            dev, g_total_blocks, g_total_blocks * static_cast<u64>(4));
         return true;
     }
     return false;
 }
 
-}  // namespace
+} // namespace
 
 bool init() {
     // Scan QEMU virt VirtIO MMIO slots 0x10001000 .. 0x10008000
-    for (paddr_t base = 0x10001000ULL; base <= 0x10008000ULL; base += 0x1000ULL) {
-        auto* regs = reinterpret_cast<volatile u32*>(base);
+    for (paddr_t base = 0x10001000ULL; base <= 0x10008000ULL;
+         base += 0x1000ULL) {
+        auto *regs = reinterpret_cast<volatile u32 *>(base);
         u32 magic = regs[REG_MAGIC / 4];
-        u32 ver   = regs[REG_VERSION / 4];
+        u32 ver = regs[REG_VERSION / 4];
         u32 devid = regs[REG_DEVICE_ID / 4];
-        if (magic == VIRTIO_MAGIC && devid == VIRTIO_DEV_BLK && (ver == 1 || ver == 2)) {
+        if (magic == VIRTIO_MAGIC && devid == VIRTIO_DEV_BLK &&
+            (ver == 1 || ver == 2)) {
             g_mmio_base = base;
             g_version = ver;
             break;
@@ -383,7 +407,7 @@ bool init() {
         mmio32(REG_STATUS) = status;
 
         (void)mmio32(REG_DEV_FEATURES);
-        mmio32(REG_DRV_FEATURES) = 0;  // Request simplest baseline feature set
+        mmio32(REG_DRV_FEATURES) = 0; // Request simplest baseline feature set
 
         if (g_version == 2) {
             status |= STATUS_FEATURES_OK;
@@ -394,7 +418,8 @@ bool init() {
         paddr_t q_pa = reinterpret_cast<paddr_t>(g_desc);
 
         mmio32(REG_QUEUE_SEL) = 0;
-        KASSERT(mmio32(REG_QUEUE_NUM_MAX) >= QSIZE, "virtio_blk queue too small");
+        KASSERT(mmio32(REG_QUEUE_NUM_MAX) >= QSIZE,
+                "virtio_blk queue too small");
         mmio32(REG_QUEUE_NUM) = QSIZE;
 
         if (g_version == 1) {
@@ -402,16 +427,19 @@ bool init() {
             mmio32(REG_QUEUE_ALIGN) = PAGE_SIZE;
             mmio32(REG_QUEUE_PFN) = static_cast<u32>(q_pa >> PAGE_SHIFT);
         } else {
-            paddr_t desc_pa  = reinterpret_cast<paddr_t>(g_desc);
+            paddr_t desc_pa = reinterpret_cast<paddr_t>(g_desc);
             paddr_t avail_pa = reinterpret_cast<paddr_t>(g_avail);
-            paddr_t used_pa  = reinterpret_cast<paddr_t>(g_used);
-            mmio32(REG_QUEUE_DESC_LO)  = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
-            mmio32(REG_QUEUE_DESC_HI)  = static_cast<u32>(desc_pa >> 32);
-            mmio32(REG_QUEUE_AVAIL_LO) = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
+            paddr_t used_pa = reinterpret_cast<paddr_t>(g_used);
+            mmio32(REG_QUEUE_DESC_LO) =
+                static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
+            mmio32(REG_QUEUE_DESC_HI) = static_cast<u32>(desc_pa >> 32);
+            mmio32(REG_QUEUE_AVAIL_LO) =
+                static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
             mmio32(REG_QUEUE_AVAIL_HI) = static_cast<u32>(avail_pa >> 32);
-            mmio32(REG_QUEUE_USED_LO)  = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
-            mmio32(REG_QUEUE_USED_HI)  = static_cast<u32>(used_pa >> 32);
-            mmio32(REG_QUEUE_READY)    = 1;
+            mmio32(REG_QUEUE_USED_LO) =
+                static_cast<u32>(used_pa & 0xFFFFFFFFULL);
+            mmio32(REG_QUEUE_USED_HI) = static_cast<u32>(used_pa >> 32);
+            mmio32(REG_QUEUE_READY) = 1;
         }
 
         status |= STATUS_DRIVER_OK;
@@ -422,32 +450,40 @@ bool init() {
         g_total_blocks = sectors / (BLOCK_SIZE / 512ULL);
         g_real_virtio = true;
 
-        kprintf("[virtio-blk] Found VirtIO-MMIO v%u at 0x%016lx (%lu blocks = %lu KiB)\n",
-                g_version, g_mmio_base, g_total_blocks, g_total_blocks * static_cast<u64>(4));
+        kprintf(
+            "[virtio-blk] Found VirtIO-MMIO v%u at 0x%016lx (%lu blocks = %lu "
+            "KiB)\n",
+            g_version, g_mmio_base, g_total_blocks,
+            g_total_blocks * static_cast<u64>(4));
         return true;
     }
 
-    // Second: probe PCIe Bus 0 for VirtIO-Blk PCI (used natively by UTM and QEMU virtio-blk-pci)
+    // Second: probe PCIe Bus 0 for VirtIO-Blk PCI (used natively by UTM and
+    // QEMU virtio-blk-pci)
     if (probe_virtio_pci()) {
         return true;
     }
 
-    // Fallback: allocate a 2 MiB RAM disk (order 9 = 512 pages) so VFS/minifs works without -drive
+    // Fallback: allocate a 2 MiB RAM disk (order 9 = 512 pages) so VFS/minifs
+    // works without -drive
     paddr_t rd_pa = mm::buddy::alloc_pages(9, /*zeroed=*/true);
     KASSERT(rd_pa != 0, "ramdisk OOM");
-    g_ramdisk = reinterpret_cast<u8*>(rd_pa);
+    g_ramdisk = reinterpret_cast<u8 *>(rd_pa);
     g_total_blocks = RAMDISK_BLOCKS;
     g_real_virtio = false;
-    kprintf("[virtio-blk] No VirtIO disk attached; using 2 MiB RAM-disk fallback (%lu blocks)\n",
-            g_total_blocks);
+    kprintf(
+        "[virtio-blk] No VirtIO disk attached; using 2 MiB RAM-disk fallback "
+        "(%lu blocks)\n",
+        g_total_blocks);
     return true;
 }
 
 bool is_real_virtio() { return g_real_virtio; }
-u64 total_blocks()    { return g_total_blocks; }
+u64 total_blocks() { return g_total_blocks; }
 
-bool read_block(u64 block_no, void* buf) {
-    if (block_no >= g_total_blocks) return false;
+bool read_block(u64 block_no, void *buf) {
+    if (block_no >= g_total_blocks)
+        return false;
     sync::IrqLockGuard g(g_blk_lock);
     if (g_real_virtio) {
         return do_virtio_io(block_no, buf, /*is_write=*/false);
@@ -456,8 +492,9 @@ bool read_block(u64 block_no, void* buf) {
     return true;
 }
 
-bool write_block(u64 block_no, const void* buf) {
-    if (block_no >= g_total_blocks) return false;
+bool write_block(u64 block_no, const void *buf) {
+    if (block_no >= g_total_blocks)
+        return false;
     sync::IrqLockGuard g(g_blk_lock);
 
     if (g_crashed) {
@@ -467,12 +504,13 @@ bool write_block(u64 block_no, const void* buf) {
         --g_crash_countdown;
         if (g_crash_countdown == 0) {
             g_crashed = true;
-            return false;  // Simulated sudden power loss!
+            return false; // Simulated sudden power loss!
         }
     }
 
     if (g_real_virtio) {
-        return do_virtio_io(block_no, const_cast<void*>(buf), /*is_write=*/true);
+        return do_virtio_io(block_no, const_cast<void *>(buf),
+                            /*is_write=*/true);
     }
     memcpy(g_ramdisk + block_no * BLOCK_SIZE, buf, BLOCK_SIZE);
     return true;
@@ -490,4 +528,4 @@ void clear_crash_injection() {
     g_crashed = false;
 }
 
-}  // namespace drivers::virtio_blk
+} // namespace drivers::virtio_blk

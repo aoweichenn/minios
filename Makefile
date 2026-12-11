@@ -6,6 +6,7 @@ CXX      := $(LLVM_BIN)/clang++
 OBJCOPY  := $(LLVM_BIN)/llvm-objcopy
 OBJDUMP  := $(LLVM_BIN)/llvm-objdump
 READELF  := $(LLVM_BIN)/llvm-readelf
+FORMAT   := $(LLVM_BIN)/clang-format
 LD       := /opt/homebrew/bin/ld.lld
 QEMU     := qemu-system-riscv64
 
@@ -259,6 +260,13 @@ test-all: build
 
 test: test-p9
 
+compdb:
+	@python3 scripts/gen_compdb.py "$(CURDIR)" "$(CXX)" "$(CXXFLAGS)" $(CXX_SRCS)
+
+format:
+	@find kernel user -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
+	@echo "[FMT] Formatted all C++ sources with LLVM default clang-format"
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -272,6 +280,9 @@ help:
 	@echo "  make dump     - Disassemble kernel.elf to $(KERNEL_ASM)"
 	@echo "  make readelf  - Inspect ELF section & program headers"
 	@echo "  make debug    - Start QEMU paused for GDB/LLDB on port $(GDB_PORT)"
+	@echo "  make utm      - Build interactive kernel & generate UTM VM bundle"
+	@echo "  make compdb   - Generate compile_commands.json for VSCode/clangd"
+	@echo "  make format   - Format all C++ files with LLVM default clang-format"
 	@echo "  make clean    - Remove build artifacts"
 
 -include $(DEPS)

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "lib/types.hpp"
-#include "mm/vma.hpp"
+#include <lib/types.hpp>
+#include <mm/vma.hpp>
 
 namespace proc::elf {
 
@@ -12,8 +12,8 @@ struct LoadResult {
     vaddr_t brk = 0;
 };
 
-// Parse a 64-bit little-endian RISC-V ELF image in memory, map all PT_LOAD segments
-// into `mm` (recording VMAs), and map/register the U-Mode stack.
-LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size);
+// Parse a 64-bit little-endian RISC-V ELF image in memory, map all PT_LOAD
+// segments into `mm` (recording VMAs), and map/register the U-Mode stack.
+LoadResult load(mm::MmStruct *mm, const u8 *elf_data, usize elf_size);
 
-}  // namespace proc::elf
+} // namespace proc::elf

@@ -1,29 +1,31 @@
-#include "mm/slub.hpp"
+#include <mm/slub.hpp>
 
-#include "arch/csr.hpp"
-#include "arch/percpu.hpp"
-#include "lib/atomic.hpp"
-#include "lib/list.hpp"
-#include "lib/panic.hpp"
-#include "lib/string.hpp"
-#include "mm/buddy.hpp"
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
 
 namespace mm::slub {
 
 namespace {
 
 constexpr usize NUM_CLASSES = 8;
-constexpr usize CLASS_SIZES[NUM_CLASSES] = {16, 32, 64, 128, 256, 512, 1024, 2048};
+constexpr usize CLASS_SIZES[NUM_CLASSES] = {16,  32,  64,   128,
+                                            256, 512, 1024, 2048};
 
-// KASAN-lite poisoning byte written on kfree() to catch use-after-free bugs early
+// KASAN-lite poisoning byte written on kfree() to catch use-after-free bugs
+// early
 constexpr u8 POISON_FREE = 0x6B;
 
 struct FreeNode {
-    FreeNode* next;
+    FreeNode *next;
 };
 
 class SimpleSpinLock {
-public:
+  public:
     void lock() {
         while (flag_.exchange(1, lib::MemoryOrder::Acquire) != 0) {
             arch::cpu_relax();
@@ -31,22 +33,25 @@ public:
     }
     void unlock() { flag_.store(0, lib::MemoryOrder::Release); }
 
-private:
+  private:
     lib::Atomic<u32> flag_{0};
 };
 
-// Per-CPU active slab fast-path state (analogous to Linux `struct kmem_cache_cpu`).
-// Cache-line aligned to eliminate false sharing across SMP cores.
-// Invariant: while `page` is bound to a CPU, `live_objects == page->slab_inuse - free_count`.
+// Per-CPU active slab fast-path state (analogous to Linux `struct
+// kmem_cache_cpu`). Cache-line aligned to eliminate false sharing across SMP
+// cores. Invariant: while `page` is bound to a CPU, `live_objects ==
+// page->slab_inuse - free_count`.
 struct alignas(CACHE_LINE_SIZE) PerCpuSlab {
-    Page* page = nullptr;
-    FreeNode* freelist = nullptr;  // Owned exclusively by this CPU (IRQ-disabled, lock-free!)
+    Page *page = nullptr;
+    FreeNode *freelist =
+        nullptr; // Owned exclusively by this CPU (IRQ-disabled, lock-free!)
     u16 free_count = 0;
 };
 
-// SLUB object cache for a single size class (analogous to Linux `struct kmem_cache`)
+// SLUB object cache for a single size class (analogous to Linux `struct
+// kmem_cache`)
 class KmemCache {
-public:
+  public:
     void init(usize obj_size) {
         obj_size_ = obj_size;
         partial_list_.init();
@@ -59,44 +64,47 @@ public:
 
     usize obj_size() const { return obj_size_; }
 
-    void* alloc() {
+    void *alloc() {
         arch::IrqGuard irq_guard;
         u64 cpu_idx = arch::current_cpu().cpu_index;
-        PerCpuSlab& local = cpu_slabs_[cpu_idx];
+        PerCpuSlab &local = cpu_slabs_[cpu_idx];
 
         // 1. Lock-free Per-CPU fast path (zero cross-CPU atomics or locks!)
         if (local.freelist != nullptr) {
-            FreeNode* obj = local.freelist;
+            FreeNode *obj = local.freelist;
             local.freelist = obj->next;
             --local.free_count;
             return obj;
         }
 
-        // 2. Slow path: acquire cache lock to harvest remote frees or fetch a new slab
+        // 2. Slow path: acquire cache lock to harvest remote frees or fetch a
+        // new slab
         lock_.lock();
 
         if (local.page != nullptr) {
-            // Check if other CPUs remotely freed objects back into our active page
+            // Check if other CPUs remotely freed objects back into our active
+            // page
             if (local.page->slab_freelist != nullptr) {
                 steal_remote_freelist_locked(local, local.page);
                 lock_.unlock();
-                FreeNode* obj = local.freelist;
+                FreeNode *obj = local.freelist;
                 local.freelist = obj->next;
                 --local.free_count;
                 return obj;
             }
-            // Active page is genuinely full (free_count == 0 and no remote frees): detach it
+            // Active page is genuinely full (free_count == 0 and no remote
+            // frees): detach it
             local.page = nullptr;
         }
 
         // Try taking a partially-free slab from the shared partial list
         if (!partial_list_.empty()) {
-            lib::ListHead* node = partial_list_.pop_front();
-            Page* p = lib::container_of(node, &Page::link);
+            lib::ListHead *node = partial_list_.pop_front();
+            Page *p = lib::container_of(node, &Page::link);
             local.page = p;
             steal_remote_freelist_locked(local, p);
             lock_.unlock();
-            FreeNode* obj = local.freelist;
+            FreeNode *obj = local.freelist;
             local.freelist = obj->next;
             --local.free_count;
             return obj;
@@ -105,7 +113,7 @@ public:
         lock_.unlock();
 
         // 3. Allocate a brand new 4 KiB slab page from Buddy
-        Page* fresh = alloc_fresh_slab();
+        Page *fresh = alloc_fresh_slab();
         if (!fresh) {
             return nullptr;
         }
@@ -115,40 +123,41 @@ public:
         steal_remote_freelist_locked(local, fresh);
         lock_.unlock();
 
-        FreeNode* obj = local.freelist;
+        FreeNode *obj = local.freelist;
         local.freelist = obj->next;
         --local.free_count;
         return obj;
     }
 
-    void free(Page* page, void* obj) {
+    void free(Page *page, void *obj) {
         KASSERT(page->slab_cache == this, "SLUB free cache mismatch");
 
         // Poison payload bytes (after FreeNode header) to surface UAF quickly
         if (obj_size_ > sizeof(FreeNode)) {
-            memset(static_cast<u8*>(obj) + sizeof(FreeNode), POISON_FREE,
+            memset(static_cast<u8 *>(obj) + sizeof(FreeNode), POISON_FREE,
                    obj_size_ - sizeof(FreeNode));
         }
 
         arch::IrqGuard irq_guard;
         u64 cpu_idx = arch::current_cpu().cpu_index;
-        PerCpuSlab& local = cpu_slabs_[cpu_idx];
+        PerCpuSlab &local = cpu_slabs_[cpu_idx];
 
         // 1. Lock-free fast path: freeing into current CPU's own active slab
         if (local.page == page) {
-            auto* node = static_cast<FreeNode*>(obj);
+            auto *node = static_cast<FreeNode *>(obj);
             node->next = local.freelist;
             local.freelist = node;
             ++local.free_count;
             return;
         }
 
-        // 2. Remote/non-active slab free: push onto page's remote freelist under cache lock
+        // 2. Remote/non-active slab free: push onto page's remote freelist
+        // under cache lock
         lock_.lock();
 
         bool was_full = (page->slab_freelist == nullptr);
-        auto* node = static_cast<FreeNode*>(obj);
-        node->next = static_cast<FreeNode*>(page->slab_freelist);
+        auto *node = static_cast<FreeNode *>(obj);
+        node->next = static_cast<FreeNode *>(page->slab_freelist);
         page->slab_freelist = node;
         KASSERT(page->slab_inuse > 0, "SLUB double-free detected (inuse == 0)");
         --page->slab_inuse;
@@ -179,12 +188,12 @@ public:
         lock_.unlock();
     }
 
-private:
-    static void steal_remote_freelist_locked(PerCpuSlab& local, Page* page) {
-        auto* head = static_cast<FreeNode*>(page->slab_freelist);
+  private:
+    static void steal_remote_freelist_locked(PerCpuSlab &local, Page *page) {
+        auto *head = static_cast<FreeNode *>(page->slab_freelist);
         page->slab_freelist = nullptr;
         u16 count = 0;
-        for (FreeNode* cur = head; cur != nullptr; cur = cur->next) {
+        for (FreeNode *cur = head; cur != nullptr; cur = cur->next) {
             ++count;
         }
         page->slab_inuse = static_cast<u16>(page->slab_inuse + count);
@@ -192,22 +201,23 @@ private:
         local.free_count = count;
     }
 
-    Page* alloc_fresh_slab() {
+    Page *alloc_fresh_slab() {
         paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
         if (pa == 0) {
             return nullptr;
         }
-        Page* page = buddy::pa_to_page(pa);
+        Page *page = buddy::pa_to_page(pa);
         page->flags |= PAGE_FLAG_SLAB;
         page->slab_cache = this;
         page->slab_inuse = 0;
         page->slab_capacity = static_cast<u16>(PAGE_SIZE / obj_size_);
         page->link.init();
 
-        u8* base = reinterpret_cast<u8*>(pa);
-        FreeNode* head = nullptr;
+        u8 *base = reinterpret_cast<u8 *>(pa);
+        FreeNode *head = nullptr;
         for (u16 i = page->slab_capacity; i > 0; --i) {
-            auto* slot = reinterpret_cast<FreeNode*>(base + static_cast<usize>(i - 1) * obj_size_);
+            auto *slot = reinterpret_cast<FreeNode *>(
+                base + static_cast<usize>(i - 1) * obj_size_);
             slot->next = head;
             head = slot;
         }
@@ -221,7 +231,7 @@ private:
     lib::ListHead partial_list_;
     PerCpuSlab cpu_slabs_[MAX_CPUS];
 
-public:
+  public:
     static inline lib::Atomic<u64> g_active_slabs{0};
 };
 
@@ -247,7 +257,7 @@ usize bytes_to_order(usize size) {
     return order;
 }
 
-}  // namespace
+} // namespace
 
 void init() {
     for (usize i = 0; i < NUM_CLASSES; ++i) {
@@ -255,18 +265,19 @@ void init() {
     }
 }
 
-void* kmalloc(usize size) {
+void *kmalloc(usize size) {
     if (size == 0) {
         size = 1;
     }
 
     usize cls = size_to_class(size);
-    void* ptr = nullptr;
+    void *ptr = nullptr;
     if (cls < NUM_CLASSES) {
         ptr = g_caches[cls].alloc();
     } else {
         usize order = bytes_to_order(size);
-        ptr = reinterpret_cast<void*>(buddy::alloc_pages(order, /*zeroed=*/false));
+        ptr = reinterpret_cast<void *>(
+            buddy::alloc_pages(order, /*zeroed=*/false));
     }
 
     if (ptr) {
@@ -275,25 +286,25 @@ void* kmalloc(usize size) {
     return ptr;
 }
 
-void* kzalloc(usize size) {
-    void* ptr = kmalloc(size);
+void *kzalloc(usize size) {
+    void *ptr = kmalloc(size);
     if (ptr) {
         memset(ptr, 0, size);
     }
     return ptr;
 }
 
-void kfree(void* ptr) {
+void kfree(void *ptr) {
     if (!ptr) {
         return;
     }
 
     paddr_t pa = reinterpret_cast<paddr_t>(ptr) & ~(PAGE_SIZE - 1ULL);
-    Page* page = buddy::pa_to_page(pa);
+    Page *page = buddy::pa_to_page(pa);
     KASSERT(page != nullptr, "kfree: pointer outside physical RAM");
 
     if (page->is_slab()) {
-        auto* cache = static_cast<KmemCache*>(page->slab_cache);
+        auto *cache = static_cast<KmemCache *>(page->slab_cache);
         cache->free(page, ptr);
     } else {
         KASSERT((reinterpret_cast<paddr_t>(ptr) & (PAGE_SIZE - 1ULL)) == 0,
@@ -307,14 +318,15 @@ SlubStats stats() {
     u64 allocs = g_total_allocs.load(lib::MemoryOrder::Relaxed);
     u64 frees = g_total_frees.load(lib::MemoryOrder::Relaxed);
     return SlubStats{
-        .active_slabs = KmemCache::g_active_slabs.load(lib::MemoryOrder::Relaxed),
+        .active_slabs =
+            KmemCache::g_active_slabs.load(lib::MemoryOrder::Relaxed),
         .total_allocs = allocs,
-        .total_frees  = frees,
+        .total_frees = frees,
         .live_objects = allocs >= frees ? allocs - frees : 0,
     };
 }
 
-}  // namespace mm::slub
+} // namespace mm::slub
 
 // ---------------------------------------------------------------------------
 // Global Freestanding C++20 operator new / delete backed by SLUB + Buddy
@@ -324,52 +336,40 @@ namespace std {
 enum class align_val_t : usize {};
 }
 
-void* operator new(usize size) {
-    return mm::slub::kmalloc(size);
-}
+void *operator new(usize size) { return mm::slub::kmalloc(size); }
 
-void* operator new[](usize size) {
-    return mm::slub::kmalloc(size);
-}
+void *operator new[](usize size) { return mm::slub::kmalloc(size); }
 
-void* operator new(usize size, std::align_val_t align) {
+void *operator new(usize size, std::align_val_t align) {
     usize a = static_cast<usize>(align);
     return mm::slub::kmalloc(size < a ? a : size);
 }
 
-void* operator new[](usize size, std::align_val_t align) {
+void *operator new[](usize size, std::align_val_t align) {
     usize a = static_cast<usize>(align);
     return mm::slub::kmalloc(size < a ? a : size);
 }
 
-void operator delete(void* ptr) noexcept {
+void operator delete(void *ptr) noexcept { mm::slub::kfree(ptr); }
+
+void operator delete[](void *ptr) noexcept { mm::slub::kfree(ptr); }
+
+void operator delete(void *ptr, usize) noexcept { mm::slub::kfree(ptr); }
+
+void operator delete[](void *ptr, usize) noexcept { mm::slub::kfree(ptr); }
+
+void operator delete(void *ptr, std::align_val_t) noexcept {
     mm::slub::kfree(ptr);
 }
 
-void operator delete[](void* ptr) noexcept {
+void operator delete[](void *ptr, std::align_val_t) noexcept {
     mm::slub::kfree(ptr);
 }
 
-void operator delete(void* ptr, usize) noexcept {
+void operator delete(void *ptr, usize, std::align_val_t) noexcept {
     mm::slub::kfree(ptr);
 }
 
-void operator delete[](void* ptr, usize) noexcept {
-    mm::slub::kfree(ptr);
-}
-
-void operator delete(void* ptr, std::align_val_t) noexcept {
-    mm::slub::kfree(ptr);
-}
-
-void operator delete[](void* ptr, std::align_val_t) noexcept {
-    mm::slub::kfree(ptr);
-}
-
-void operator delete(void* ptr, usize, std::align_val_t) noexcept {
-    mm::slub::kfree(ptr);
-}
-
-void operator delete[](void* ptr, usize, std::align_val_t) noexcept {
+void operator delete[](void *ptr, usize, std::align_val_t) noexcept {
     mm::slub::kfree(ptr);
 }

@@ -1,9 +1,9 @@
-#include "mm/sv39.hpp"
+#include <mm/sv39.hpp>
 
-#include "arch/csr.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/panic.hpp"
-#include "mm/buddy.hpp"
+#include <arch/csr.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <mm/buddy.hpp>
 
 extern "C" {
 extern char __text_start[];
@@ -18,23 +18,24 @@ namespace mm::sv39 {
 
 namespace {
 
-PageTable* g_kernel_root = nullptr;
+PageTable *g_kernel_root = nullptr;
 u64 g_kernel_satp = 0;
 
 inline usize vpn(vaddr_t va, int level) {
     return (va >> (12 + 9 * level)) & 0x1FFULL;
 }
 
-// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB), allocating tables if `alloc`
-u64* walk(PageTable* root, vaddr_t va, int target_level, bool alloc) {
-    PageTable* pt = root;
+// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB),
+// allocating tables if `alloc`
+u64 *walk(PageTable *root, vaddr_t va, int target_level, bool alloc) {
+    PageTable *pt = root;
     for (int level = 2; level > target_level; --level) {
-        u64& pte = pt->entries[vpn(va, level)];
+        u64 &pte = pt->entries[vpn(va, level)];
         if ((pte & PTE_V) != 0) {
             if (pte_is_leaf(pte)) {
-                return &pte;  // Encountered a megapage/gigapage leaf early
+                return &pte; // Encountered a megapage/gigapage leaf early
             }
-            pt = reinterpret_cast<PageTable*>(pte_to_pa(pte));
+            pt = reinterpret_cast<PageTable *>(pte_to_pa(pte));
         } else {
             if (!alloc) {
                 return nullptr;
@@ -44,20 +45,23 @@ u64* walk(PageTable* root, vaddr_t va, int target_level, bool alloc) {
                 return nullptr;
             }
             pte = pa_to_pte(next_pa, PTE_V);
-            pt = reinterpret_cast<PageTable*>(next_pa);
+            pt = reinterpret_cast<PageTable *>(next_pa);
         }
     }
     return &pt->entries[vpn(va, target_level)];
 }
 
-void map_identity_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_large) {
+void map_identity_range(PageTable *root, paddr_t start, paddr_t end, u64 flags,
+                        bool allow_large) {
     paddr_t addr = start;
     while (addr < end) {
-        if (allow_large && (addr & (GIGAPAGE_SIZE - 1ULL)) == 0 && addr + GIGAPAGE_SIZE <= end) {
+        if (allow_large && (addr & (GIGAPAGE_SIZE - 1ULL)) == 0 &&
+            addr + GIGAPAGE_SIZE <= end) {
             bool ok = map_gigapage(root, addr, addr, flags);
             KASSERT(ok, "sv39::map_gigapage failed");
             addr += GIGAPAGE_SIZE;
-        } else if (allow_large && (addr & (MEGAPAGE_SIZE - 1ULL)) == 0 && addr + MEGAPAGE_SIZE <= end) {
+        } else if (allow_large && (addr & (MEGAPAGE_SIZE - 1ULL)) == 0 &&
+                   addr + MEGAPAGE_SIZE <= end) {
             bool ok = map_megapage(root, addr, addr, flags);
             KASSERT(ok, "sv39::map_megapage failed");
             addr += MEGAPAGE_SIZE;
@@ -69,22 +73,24 @@ void map_identity_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, 
     }
 }
 
-}  // namespace
+} // namespace
 
-PageTable* create_page_table() {
+PageTable *create_page_table() {
     paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
-    return reinterpret_cast<PageTable*>(pa);
+    return reinterpret_cast<PageTable *>(pa);
 }
 
-PageTable* create_user_page_table() {
-    PageTable* pt = create_page_table();
+PageTable *create_user_page_table() {
+    PageTable *pt = create_page_table();
     if (!pt) {
         return nullptr;
     }
-    // Copy kernel identity-map top-level entries (MMIO at index 0, RAM at index 2).
-    // Index 1 (0x4000_0000 .. 0x7FFF_FFFF) is strictly private per-process U-Mode space!
+    // Copy kernel identity-map top-level entries (MMIO at index 0, RAM at index
+    // 2). Index 1 (0x4000_0000 .. 0x7FFF_FFFF) is strictly private per-process
+    // U-Mode space!
     for (usize i = 0; i < 512; ++i) {
-        if (i == 1) continue;
+        if (i == 1)
+            continue;
         if (g_kernel_root->entries[i] & PTE_V) {
             pt->entries[i] = g_kernel_root->entries[i];
         }
@@ -92,7 +98,7 @@ PageTable* create_user_page_table() {
     return pt;
 }
 
-void destroy_user_page_table(PageTable* root) {
+void destroy_user_page_table(PageTable *root) {
     if (!root) {
         return;
     }
@@ -103,12 +109,13 @@ void destroy_user_page_table(PageTable* root) {
             continue;
         }
         if (!pte_is_leaf(pte2)) {
-            auto* l1 = reinterpret_cast<PageTable*>(pte_to_pa(pte2));
+            auto *l1 = reinterpret_cast<PageTable *>(pte_to_pa(pte2));
             for (usize i1 = 0; i1 < 512; ++i1) {
                 u64 pte1 = l1->entries[i1];
-                if ((pte1 & PTE_V) == 0) continue;
+                if ((pte1 & PTE_V) == 0)
+                    continue;
                 if (!pte_is_leaf(pte1)) {
-                    auto* l0 = reinterpret_cast<PageTable*>(pte_to_pa(pte1));
+                    auto *l0 = reinterpret_cast<PageTable *>(pte_to_pa(pte1));
                     for (usize i0 = 0; i0 < 512; ++i0) {
                         u64 pte0 = l0->entries[i0];
                         if ((pte0 & PTE_V) && (pte0 & PTE_U)) {
@@ -124,8 +131,8 @@ void destroy_user_page_table(PageTable* root) {
     buddy::free_page(reinterpret_cast<paddr_t>(root));
 }
 
-bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
-    u64* pte = walk(root, va, 0, /*alloc=*/true);
+bool map_page(PageTable *root, vaddr_t va, paddr_t pa, u64 flags) {
+    u64 *pte = walk(root, va, 0, /*alloc=*/true);
     if (!pte) {
         return false;
     }
@@ -133,10 +140,12 @@ bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     return true;
 }
 
-bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
-    KASSERT((va & (MEGAPAGE_SIZE - 1ULL)) == 0, "megapage VA must be 2 MiB aligned");
-    KASSERT((pa & (MEGAPAGE_SIZE - 1ULL)) == 0, "megapage PA must be 2 MiB aligned");
-    u64* pte = walk(root, va, 1, /*alloc=*/true);
+bool map_megapage(PageTable *root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (MEGAPAGE_SIZE - 1ULL)) == 0,
+            "megapage VA must be 2 MiB aligned");
+    KASSERT((pa & (MEGAPAGE_SIZE - 1ULL)) == 0,
+            "megapage PA must be 2 MiB aligned");
+    u64 *pte = walk(root, va, 1, /*alloc=*/true);
     if (!pte) {
         return false;
     }
@@ -144,15 +153,17 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     return true;
 }
 
-bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
-    KASSERT((va & (GIGAPAGE_SIZE - 1ULL)) == 0, "gigapage VA must be 1 GiB aligned");
-    KASSERT((pa & (GIGAPAGE_SIZE - 1ULL)) == 0, "gigapage PA must be 1 GiB aligned");
+bool map_gigapage(PageTable *root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (GIGAPAGE_SIZE - 1ULL)) == 0,
+            "gigapage VA must be 1 GiB aligned");
+    KASSERT((pa & (GIGAPAGE_SIZE - 1ULL)) == 0,
+            "gigapage PA must be 1 GiB aligned");
     root->entries[vpn(va, 2)] = pa_to_pte(pa, flags | PTE_V | PTE_A | PTE_D);
     return true;
 }
 
-paddr_t unmap_page(PageTable* root, vaddr_t va) {
-    u64* pte = walk(root, va, 0, /*alloc=*/false);
+paddr_t unmap_page(PageTable *root, vaddr_t va) {
+    u64 *pte = walk(root, va, 0, /*alloc=*/false);
     if (!pte || (*pte & PTE_V) == 0) {
         return 0;
     }
@@ -162,16 +173,17 @@ paddr_t unmap_page(PageTable* root, vaddr_t va) {
     return pa;
 }
 
-u64* lookup_pte(PageTable* root, vaddr_t va) {
-    u64* pte = walk(root, va, 0, /*alloc=*/false);
+u64 *lookup_pte(PageTable *root, vaddr_t va) {
+    u64 *pte = walk(root, va, 0, /*alloc=*/false);
     if (!pte || (*pte & PTE_V) == 0) {
         return nullptr;
     }
     return pte;
 }
 
-bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flags) {
-    const PageTable* pt = root;
+bool translate(const PageTable *root, vaddr_t va, paddr_t &out_pa,
+               u64 *out_flags) {
+    const PageTable *pt = root;
     for (int level = 2; level >= 0; --level) {
         u64 pte = pt->entries[vpn(va, level)];
         if ((pte & PTE_V) == 0) {
@@ -185,32 +197,35 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
             }
             return true;
         }
-        pt = reinterpret_cast<const PageTable*>(pte_to_pa(pte));
+        pt = reinterpret_cast<const PageTable *>(pte_to_pa(pte));
     }
     return false;
 }
 
-bool clone_user_cow(PageTable* dst, PageTable* src) {
+bool clone_user_cow(PageTable *dst, PageTable *src) {
     for (usize i2 = 0; i2 < 512; ++i2) {
         u64 pte2 = src->entries[i2];
         if ((pte2 & PTE_V) == 0 || pte2 == g_kernel_root->entries[i2]) {
             continue;
         }
-        if (pte_is_leaf(pte2)) continue;
+        if (pte_is_leaf(pte2))
+            continue;
 
-        auto* src_l1 = reinterpret_cast<PageTable*>(pte_to_pa(pte2));
+        auto *src_l1 = reinterpret_cast<PageTable *>(pte_to_pa(pte2));
         for (usize i1 = 0; i1 < 512; ++i1) {
             u64 pte1 = src_l1->entries[i1];
-            if ((pte1 & PTE_V) == 0 || pte_is_leaf(pte1)) continue;
+            if ((pte1 & PTE_V) == 0 || pte_is_leaf(pte1))
+                continue;
 
-            auto* src_l0 = reinterpret_cast<PageTable*>(pte_to_pa(pte1));
+            auto *src_l0 = reinterpret_cast<PageTable *>(pte_to_pa(pte1));
             for (usize i0 = 0; i0 < 512; ++i0) {
-                u64& src_pte = src_l0->entries[i0];
+                u64 &src_pte = src_l0->entries[i0];
                 if ((src_pte & PTE_V) == 0 || (src_pte & PTE_U) == 0) {
                     continue;
                 }
 
-                // Mark writable user page as read-only + PTE_COW in BOTH parent and child
+                // Mark writable user page as read-only + PTE_COW in BOTH parent
+                // and child
                 if ((src_pte & PTE_W) != 0) {
                     src_pte = (src_pte & ~PTE_W) | PTE_COW;
                 }
@@ -235,33 +250,43 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
 
 void init_kernel_mapping(paddr_t ram_base, u64 ram_size) {
     g_kernel_root = create_page_table();
-    KASSERT(g_kernel_root != nullptr, "Failed to allocate kernel root page table");
+    KASSERT(g_kernel_root != nullptr,
+            "Failed to allocate kernel root page table");
 
     // 1. MMIO Devices on QEMU virt:
     //    - PLIC: 0x0c00_0000 .. 0x0c60_0000 (3 x 2 MiB megapages)
     //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
-    //    - PCIe ECAM (16 MiB) & PCIe 32-bit MMIO (16 MiB) mapped to high kernel VAs
-    //      so PA 0x4000_0000 never collides with U-Mode ELF64 VA space (L2 index 1).
-    map_identity_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, PTE_R | PTE_W, true);
-    map_identity_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, PTE_R | PTE_W, false);
+    //    - PCIe ECAM (16 MiB) & PCIe 32-bit MMIO (16 MiB) mapped to high kernel
+    //    VAs
+    //      so PA 0x4000_0000 never collides with U-Mode ELF64 VA space (L2
+    //      index 1).
+    map_identity_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL,
+                       PTE_R | PTE_W, true);
+    map_identity_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL,
+                       PTE_R | PTE_W, false);
     for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += MEGAPAGE_SIZE) {
-        map_megapage(g_kernel_root, PCI_ECAM_VA + off, PCI_ECAM_PA + off, PTE_R | PTE_W);
-        map_megapage(g_kernel_root, PCI_MMIO_VA + off, PCI_MMIO_PA + off, PTE_R | PTE_W);
+        map_megapage(g_kernel_root, PCI_ECAM_VA + off, PCI_ECAM_PA + off,
+                     PTE_R | PTE_W);
+        map_megapage(g_kernel_root, PCI_MMIO_VA + off, PCI_MMIO_PA + off,
+                     PTE_R | PTE_W);
     }
 
     // 2. Kernel ELF sections with strict W^X permissions (4 KiB granularity):
-    paddr_t text_start   = reinterpret_cast<paddr_t>(__text_start);
-    paddr_t text_end     = reinterpret_cast<paddr_t>(__text_end);
+    paddr_t text_start = reinterpret_cast<paddr_t>(__text_start);
+    paddr_t text_end = reinterpret_cast<paddr_t>(__text_end);
     paddr_t rodata_start = reinterpret_cast<paddr_t>(__rodata_start);
-    paddr_t rodata_end   = reinterpret_cast<paddr_t>(__rodata_end);
-    paddr_t data_start   = reinterpret_cast<paddr_t>(__data_start);
-    paddr_t kernel_end   = reinterpret_cast<paddr_t>(__kernel_end);
+    paddr_t rodata_end = reinterpret_cast<paddr_t>(__rodata_end);
+    paddr_t data_start = reinterpret_cast<paddr_t>(__data_start);
+    paddr_t kernel_end = reinterpret_cast<paddr_t>(__kernel_end);
 
-    map_identity_range(g_kernel_root, text_start,   text_end,   PTE_R | PTE_X, false);
-    map_identity_range(g_kernel_root, rodata_start, rodata_end, PTE_R,         false);
-    map_identity_range(g_kernel_root, data_start,   kernel_end, PTE_R | PTE_W, false);
+    map_identity_range(g_kernel_root, text_start, text_end, PTE_R | PTE_X,
+                       false);
+    map_identity_range(g_kernel_root, rodata_start, rodata_end, PTE_R, false);
+    map_identity_range(g_kernel_root, data_start, kernel_end, PTE_R | PTE_W,
+                       false);
 
-    // 3. Remaining physical RAM [kernel_end, ram_base + ram_size) as R+W (uses 2 MiB megapages!)
+    // 3. Remaining physical RAM [kernel_end, ram_base + ram_size) as R+W (uses
+    // 2 MiB megapages!)
     paddr_t ram_end = ram_base + ram_size;
     map_identity_range(g_kernel_root, kernel_end, ram_end, PTE_R | PTE_W, true);
 
@@ -274,7 +299,7 @@ void enable_kernel_paging() {
     arch::sfence_vma();
 }
 
-PageTable* kernel_root() { return g_kernel_root; }
+PageTable *kernel_root() { return g_kernel_root; }
 u64 kernel_satp() { return g_kernel_satp; }
 
-}  // namespace mm::sv39
+} // namespace mm::sv39

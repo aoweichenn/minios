@@ -1,11 +1,11 @@
-#include "arch/timer.hpp"
+#include <arch/timer.hpp>
 
-#include "arch/csr.hpp"
-#include "arch/percpu.hpp"
-#include "arch/sbi.hpp"
-#include "lib/atomic.hpp"
-#include "lib/kprintf.hpp"
-#include "sched/sched.hpp"
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/sbi.hpp>
+#include <lib/atomic.hpp>
+#include <lib/kprintf.hpp>
+#include <sched/sched.hpp>
 
 namespace arch::timer {
 
@@ -14,11 +14,9 @@ namespace {
 lib::Atomic<u64> g_ticks{0};
 lib::Atomic<i64> g_timekeeper_cpu{-1};
 
-}  // namespace
+} // namespace
 
-u64 ticks() {
-    return g_ticks.load(lib::MemoryOrder::Acquire);
-}
+u64 ticks() { return g_ticks.load(lib::MemoryOrder::Acquire); }
 
 void init() {
     i64 expected = -1;
@@ -37,7 +35,8 @@ void init() {
 }
 
 void on_tick() {
-    // Only the designated timekeeper CPU advances global jiffies (like Linux tick_do_timer_cpu)
+    // Only the designated timekeeper CPU advances global jiffies (like Linux
+    // tick_do_timer_cpu)
     i64 self = static_cast<i64>(arch::current_cpu().cpu_index);
     if (self == g_timekeeper_cpu.load(lib::MemoryOrder::Relaxed)) {
         u64 now = g_ticks.fetch_add(1, lib::MemoryOrder::AcqRel) + 1;
@@ -53,4 +52,4 @@ void on_tick() {
     sched::on_timer_tick();
 }
 
-}  // namespace arch::timer
+} // namespace arch::timer

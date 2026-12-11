@@ -1,23 +1,24 @@
 #pragma once
 
-#include "lib/atomic.hpp"
-#include "lib/list.hpp"
-#include "lib/types.hpp"
-#include "sync/spinlock.hpp"
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/types.hpp>
+#include <sync/spinlock.hpp>
 
 namespace fs {
 
 struct Inode;
 
-// Cached 4 KiB file page (analogous to Linux Page Cache entry in struct address_space)
+// Cached 4 KiB file page (analogous to Linux Page Cache entry in struct
+// address_space)
 struct CachedPage {
-    Inode* inode = nullptr;
+    Inode *inode = nullptr;
     u64 page_index = 0;
-    paddr_t data_pa = 0;  // 4 KiB physical page from Buddy
+    paddr_t data_pa = 0; // 4 KiB physical page from Buddy
     bool dirty = false;
     u32 refcount = 0;
-    lib::ListHead inode_link{};  // Linked into inode->page_cache_list
-    lib::ListHead lru_link{};    // Linked into global LRU eviction list
+    lib::ListHead inode_link{}; // Linked into inode->page_cache_list
+    lib::ListHead lru_link{};   // Linked into global LRU eviction list
 };
 
 struct PageCacheStats {
@@ -33,22 +34,26 @@ namespace page_cache {
 
 void init(usize max_pages = 128);
 
-// Fetch page (inode, page_index) from cache or populate via inode->ops->read_page().
-// Increments page refcount; caller must call release_page() when done.
-CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof = false);
-void mark_dirty(CachedPage* cp);
-void release_page(CachedPage* cp);
+// Fetch page (inode, page_index) from cache or populate via
+// inode->ops->read_page(). Increments page refcount; caller must call
+// release_page() when done.
+CachedPage *get_page(Inode *inode, u64 page_index,
+                     bool create_zero_if_eof = false);
+void mark_dirty(CachedPage *cp);
+void release_page(CachedPage *cp);
 
-// Flush all dirty pages of `inode` to backing store via inode->ops->write_page()
-bool sync_inode(Inode* inode);
+// Flush all dirty pages of `inode` to backing store via
+// inode->ops->write_page()
+bool sync_inode(Inode *inode);
 
 // Evict all pages belonging to `inode` (on unlink/unmount/reload)
-void invalidate_inode(Inode* inode);
+void invalidate_inode(Inode *inode);
 
-// Shrink cache to <= target_pages by evicting least-recently-used pages (writing back dirty ones)
+// Shrink cache to <= target_pages by evicting least-recently-used pages
+// (writing back dirty ones)
 usize shrink_lru(usize target_pages);
 
 PageCacheStats stats();
 
-}  // namespace page_cache
-}  // namespace fs
+} // namespace page_cache
+} // namespace fs

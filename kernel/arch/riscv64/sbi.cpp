@@ -1,10 +1,11 @@
-#include "arch/sbi.hpp"
+#include <arch/sbi.hpp>
 
-#include "arch/csr.hpp"
+#include <arch/csr.hpp>
 
 namespace sbi {
 
-Ret call(u64 eid, u64 fid, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
+Ret call(u64 eid, u64 fid, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4,
+         u64 arg5) {
     register u64 a0 asm("a0") = arg0;
     register u64 a1 asm("a1") = arg1;
     register u64 a2 asm("a2") = arg2;
@@ -32,16 +33,24 @@ u64 get_impl_id() {
     return ret.error == SUCCESS ? static_cast<u64>(ret.value) : ~0ULL;
 }
 
-const char* impl_name(u64 impl_id) {
+const char *impl_name(u64 impl_id) {
     switch (impl_id) {
-        case 0: return "Berkeley Boot Loader (BBL)";
-        case 1: return "OpenSBI";
-        case 2: return "Xvisor";
-        case 3: return "KVM";
-        case 4: return "RustSBI";
-        case 5: return "Diosix";
-        case 6: return "Coffer";
-        default: return "Unknown SBI";
+    case 0:
+        return "Berkeley Boot Loader (BBL)";
+    case 1:
+        return "OpenSBI";
+    case 2:
+        return "Xvisor";
+    case 3:
+        return "KVM";
+    case 4:
+        return "RustSBI";
+    case 5:
+        return "Diosix";
+    case 6:
+        return "Coffer";
+    default:
+        return "Unknown SBI";
     }
 }
 
@@ -50,9 +59,7 @@ bool probe_extension(u64 eid) {
     return ret.error == SUCCESS && ret.value != 0;
 }
 
-Ret set_timer(u64 stime_value) {
-    return call(EID_TIME, 0, stime_value);
-}
+Ret set_timer(u64 stime_value) { return call(EID_TIME, 0, stime_value); }
 
 Ret hart_start(u64 hartid, paddr_t start_addr, u64 opaque) {
     return call(EID_HSM, 0, hartid, start_addr, opaque);
@@ -62,7 +69,8 @@ Ret send_ipi(u64 hart_mask, u64 hart_mask_base) {
     return call(EID_IPI, 0, hart_mask, hart_mask_base);
 }
 
-Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr, u64 size) {
+Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr,
+                      u64 size) {
     return call(EID_RFNC, 1, hart_mask, hart_mask_base, start_addr, size);
 }
 
@@ -85,4 +93,4 @@ Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr, u64
     }
 }
 
-}  // namespace sbi
+} // namespace sbi

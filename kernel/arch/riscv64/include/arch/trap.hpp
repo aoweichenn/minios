@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace arch::trap {
 
@@ -22,22 +22,24 @@ struct TrapFrame {
     u64 scause;
 };
 
-static_assert(sizeof(TrapFrame) == 36 * 8, "TrapFrame must be 288 bytes (16-byte aligned)");
+static_assert(sizeof(TrapFrame) == 36 * 8,
+              "TrapFrame must be 288 bytes (16-byte aligned)");
 static_assert(offsetof(TrapFrame, sstatus) == 32 * 8);
-static_assert(offsetof(TrapFrame, sepc)    == 33 * 8);
-static_assert(offsetof(TrapFrame, stval)   == 34 * 8);
-static_assert(offsetof(TrapFrame, scause)  == 35 * 8);
+static_assert(offsetof(TrapFrame, sepc) == 33 * 8);
+static_assert(offsetof(TrapFrame, stval) == 34 * 8);
+static_assert(offsetof(TrapFrame, scause) == 35 * 8);
 
 // Install S-Mode trap vector (stvec -> kernel_trap_entry in Direct mode).
 void init();
 
 // Return human-readable name for a given scause value.
-const char* cause_name(u64 scause);
+const char *cause_name(u64 scause);
 
-// Read how many breakpoint exceptions (ebreak) have been handled (for Phase 1 test).
+// Read how many breakpoint exceptions (ebreak) have been handled (for Phase 1
+// test).
 u64 breakpoint_count();
 
-}  // namespace arch::trap
+} // namespace arch::trap
 
 // C++ entry called by trap_entry.S with pointer to saved TrapFrame on stack.
-extern "C" void trap_dispatch(arch::trap::TrapFrame* tf);
+extern "C" void trap_dispatch(arch::trap::TrapFrame *tf);

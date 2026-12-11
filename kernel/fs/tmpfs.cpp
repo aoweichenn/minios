@@ -1,20 +1,20 @@
-#include "fs/vfs.hpp"
+#include <fs/vfs.hpp>
 
-#include "lib/atomic.hpp"
-#include "lib/list.hpp"
-#include "lib/string.hpp"
-#include "mm/buddy.hpp"
-#include "sync/spinlock.hpp"
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <sync/spinlock.hpp>
 
 namespace fs {
 
 namespace {
 
-constexpr usize TMPFS_MAX_PAGES = 32;  // Up to 128 KiB per tmpfs file
+constexpr usize TMPFS_MAX_PAGES = 32; // Up to 128 KiB per tmpfs file
 
 struct TmpDirEntry {
     char name[64];
-    Inode* inode;
+    Inode *inode;
     lib::ListHead link;
 };
 
@@ -32,8 +32,8 @@ lib::Atomic<u64> g_tmp_next_ino{1};
 
 extern const InodeOps g_tmpfs_iops;
 
-Inode* make_tmp_inode(Superblock* sb, InodeType type) {
-    auto* ino = new Inode();
+Inode *make_tmp_inode(Superblock *sb, InodeType type) {
+    auto *ino = new Inode();
     ino->ino = g_tmp_next_ino.fetch_add(1, lib::MemoryOrder::Relaxed);
     ino->type = type;
     ino->size = 0;
@@ -46,11 +46,12 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     return ino;
 }
 
-Inode* tmp_lookup(Inode* dir, const char* name) {
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
+Inode *tmp_lookup(Inode *dir, const char *name) {
+    auto *d = static_cast<TmpInodeData *>(dir->fs_priv);
     sync::IrqLockGuard g(d->lock);
-    for (lib::ListHead* cur = d->entries.next; cur != &d->entries; cur = cur->next) {
-        TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
+    for (lib::ListHead *cur = d->entries.next; cur != &d->entries;
+         cur = cur->next) {
+        TmpDirEntry *e = lib::container_of(cur, &TmpDirEntry::link);
         if (strcmp(e->name, name) == 0) {
             return e->inode;
         }
@@ -58,49 +59,52 @@ Inode* tmp_lookup(Inode* dir, const char* name) {
     return nullptr;
 }
 
-Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
-    if (tmp_lookup(dir, name) != nullptr) return nullptr;
-    Inode* child = make_tmp_inode(dir->sb, type);
-    auto* ent = new TmpDirEntry();
+Inode *tmp_create_common(Inode *dir, const char *name, InodeType type) {
+    if (tmp_lookup(dir, name) != nullptr)
+        return nullptr;
+    Inode *child = make_tmp_inode(dir->sb, type);
+    auto *ent = new TmpDirEntry();
     strncpy(ent->name, name, sizeof(ent->name) - 1);
     ent->inode = child;
     ent->link.init();
 
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
+    auto *d = static_cast<TmpInodeData *>(dir->fs_priv);
     sync::IrqLockGuard g(d->lock);
     d->entries.push_back(&ent->link);
     return child;
 }
 
-Inode* tmp_create(Inode* dir, const char* name) {
+Inode *tmp_create(Inode *dir, const char *name) {
     return tmp_create_common(dir, name, InodeType::Regular);
 }
 
-Inode* tmp_mkdir(Inode* dir, const char* name) {
+Inode *tmp_mkdir(Inode *dir, const char *name) {
     return tmp_create_common(dir, name, InodeType::Directory);
 }
 
-bool tmp_link(Inode* dir, const char* name, Inode* target) {
-    if (tmp_lookup(dir, name) != nullptr) return false;
-    auto* ent = new TmpDirEntry();
+bool tmp_link(Inode *dir, const char *name, Inode *target) {
+    if (tmp_lookup(dir, name) != nullptr)
+        return false;
+    auto *ent = new TmpDirEntry();
     strncpy(ent->name, name, sizeof(ent->name) - 1);
     ent->inode = target;
     ent->link.init();
     ++target->nlink;
 
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
+    auto *d = static_cast<TmpInodeData *>(dir->fs_priv);
     sync::IrqLockGuard g(d->lock);
     d->entries.push_back(&ent->link);
     return true;
 }
 
-bool tmp_unlink(Inode* dir, const char* name) {
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
-    TmpDirEntry* found = nullptr;
+bool tmp_unlink(Inode *dir, const char *name) {
+    auto *d = static_cast<TmpInodeData *>(dir->fs_priv);
+    TmpDirEntry *found = nullptr;
     {
         sync::IrqLockGuard g(d->lock);
-        for (lib::ListHead* cur = d->entries.next; cur != &d->entries; cur = cur->next) {
-            TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
+        for (lib::ListHead *cur = d->entries.next; cur != &d->entries;
+             cur = cur->next) {
+            TmpDirEntry *e = lib::container_of(cur, &TmpDirEntry::link);
             if (strcmp(e->name, name) == 0) {
                 e->link.unlink();
                 found = e;
@@ -108,7 +112,8 @@ bool tmp_unlink(Inode* dir, const char* name) {
             }
         }
     }
-    if (!found) return false;
+    if (!found)
+        return false;
     if (found->inode && found->inode->nlink > 0) {
         --found->inode->nlink;
     }
@@ -116,13 +121,13 @@ bool tmp_unlink(Inode* dir, const char* name) {
     return true;
 }
 
-usize tmp_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
+usize tmp_readdir(Inode *dir, DirEntryInfo *out, usize max_entries) {
+    auto *d = static_cast<TmpInodeData *>(dir->fs_priv);
     usize count = 0;
     sync::IrqLockGuard g(d->lock);
-    for (lib::ListHead* cur = d->entries.next;
+    for (lib::ListHead *cur = d->entries.next;
          cur != &d->entries && count < max_entries; cur = cur->next) {
-        TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
+        TmpDirEntry *e = lib::container_of(cur, &TmpDirEntry::link);
         strncpy(out[count].name, e->name, sizeof(out[count].name) - 1);
         out[count].ino = e->inode->ino;
         out[count].type = e->inode->type;
@@ -132,33 +137,37 @@ usize tmp_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
     return count;
 }
 
-bool tmp_read_page(Inode* ino, u64 page_idx, void* buf) {
-    if (page_idx >= TMPFS_MAX_PAGES) return false;
-    auto* d = static_cast<TmpInodeData*>(ino->fs_priv);
+bool tmp_read_page(Inode *ino, u64 page_idx, void *buf) {
+    if (page_idx >= TMPFS_MAX_PAGES)
+        return false;
+    auto *d = static_cast<TmpInodeData *>(ino->fs_priv);
     sync::IrqLockGuard g(d->lock);
     if (d->pages[page_idx] == 0) {
         memset(buf, 0, PAGE_SIZE);
     } else {
-        memcpy(buf, reinterpret_cast<const void*>(d->pages[page_idx]), PAGE_SIZE);
+        memcpy(buf, reinterpret_cast<const void *>(d->pages[page_idx]),
+               PAGE_SIZE);
     }
     return true;
 }
 
-bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
-    if (page_idx >= TMPFS_MAX_PAGES) return false;
-    auto* d = static_cast<TmpInodeData*>(ino->fs_priv);
+bool tmp_write_page(Inode *ino, u64 page_idx, const void *buf) {
+    if (page_idx >= TMPFS_MAX_PAGES)
+        return false;
+    auto *d = static_cast<TmpInodeData *>(ino->fs_priv);
     sync::IrqLockGuard g(d->lock);
     if (d->pages[page_idx] == 0) {
         d->pages[page_idx] = mm::buddy::alloc_page(/*zeroed=*/true);
-        if (d->pages[page_idx] == 0) return false;
+        if (d->pages[page_idx] == 0)
+            return false;
     }
-    memcpy(reinterpret_cast<void*>(d->pages[page_idx]), buf, PAGE_SIZE);
+    memcpy(reinterpret_cast<void *>(d->pages[page_idx]), buf, PAGE_SIZE);
     return true;
 }
 
-void tmp_truncate(Inode* ino, u64 new_size) {
+void tmp_truncate(Inode *ino, u64 new_size) {
     page_cache::invalidate_inode(ino);
-    auto* d = static_cast<TmpInodeData*>(ino->fs_priv);
+    auto *d = static_cast<TmpInodeData *>(ino->fs_priv);
     sync::IrqLockGuard g(d->lock);
     if (new_size == 0) {
         for (usize i = 0; i < TMPFS_MAX_PAGES; ++i) {
@@ -172,25 +181,25 @@ void tmp_truncate(Inode* ino, u64 new_size) {
 }
 
 const InodeOps g_tmpfs_iops = {
-    .lookup     = tmp_lookup,
-    .create     = tmp_create,
-    .mkdir      = tmp_mkdir,
-    .unlink     = tmp_unlink,
-    .link       = tmp_link,
-    .readdir    = tmp_readdir,
-    .read_page  = tmp_read_page,
+    .lookup = tmp_lookup,
+    .create = tmp_create,
+    .mkdir = tmp_mkdir,
+    .unlink = tmp_unlink,
+    .link = tmp_link,
+    .readdir = tmp_readdir,
+    .read_page = tmp_read_page,
     .write_page = tmp_write_page,
-    .truncate   = tmp_truncate,
+    .truncate = tmp_truncate,
 };
 
-}  // namespace
+} // namespace
 
-Superblock* create_tmpfs() {
-    auto* sb = new Superblock();
+Superblock *create_tmpfs() {
+    auto *sb = new Superblock();
     strncpy(sb->fs_type, "tmpfs", sizeof(sb->fs_type) - 1);
 
-    Inode* root_ino = make_tmp_inode(sb, InodeType::Directory);
-    auto* root_d = new Dentry();
+    Inode *root_ino = make_tmp_inode(sb, InodeType::Directory);
+    auto *root_d = new Dentry();
     strncpy(root_d->name, "/", sizeof(root_d->name) - 1);
     root_d->parent = root_d;
     root_d->inode.store(root_ino, lib::MemoryOrder::Release);
@@ -200,4 +209,4 @@ Superblock* create_tmpfs() {
     return sb;
 }
 
-}  // namespace fs
+} // namespace fs

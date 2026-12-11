@@ -1,24 +1,27 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace drivers::virtio_blk {
 
-constexpr usize BLOCK_SIZE = 4096;  // 8 x 512B sectors per filesystem block
+constexpr usize BLOCK_SIZE = 4096; // 8 x 512B sectors per filesystem block
 
-// Probe QEMU virt MMIO slots (0x10001000..0x10008000) for VirtIO-Blk (Device ID = 2).
-// If no VirtIO disk is attached, falls back to a 2 MiB in-memory RAM disk backend so tests still run.
+// Probe QEMU virt MMIO slots (0x10001000..0x10008000) for VirtIO-Blk (Device ID
+// = 2). If no VirtIO disk is attached, falls back to a 2 MiB in-memory RAM disk
+// backend so tests still run.
 bool init();
 bool is_real_virtio();
 u64 total_blocks();
 
-// Synchronous 4 KiB block read/write (returns false on I/O error or injected crash fault)
-bool read_block(u64 block_no, void* buf);
-bool write_block(u64 block_no, const void* buf);
+// Synchronous 4 KiB block read/write (returns false on I/O error or injected
+// crash fault)
+bool read_block(u64 block_no, void *buf);
+bool write_block(u64 block_no, const void *buf);
 
 // Fault injection for WAL crash-consistency testing:
-// `n == 0` disables injection; `n > 0` fails all writes after `n - 1` successful writes.
+// `n == 0` disables injection; `n > 0` fails all writes after `n - 1`
+// successful writes.
 void set_crash_after_writes(u32 n);
 void clear_crash_injection();
 
-}  // namespace drivers::virtio_blk
+} // namespace drivers::virtio_blk

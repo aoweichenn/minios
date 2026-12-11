@@ -1,19 +1,20 @@
 #pragma once
 
-#include "lib/atomic.hpp"
-#include "lib/list.hpp"
-#include "lib/types.hpp"
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/types.hpp>
 
 namespace mm {
 
-constexpr usize BUDDY_MAX_ORDER = 10;  // Up to 2^10 * 4 KiB = 4 MiB contiguous blocks
+constexpr usize BUDDY_MAX_ORDER =
+    10; // Up to 2^10 * 4 KiB = 4 MiB contiguous blocks
 
 // Page flags (stored in struct Page::flags)
-constexpr u8 PAGE_FLAG_FREE     = 1U << 0;
+constexpr u8 PAGE_FLAG_FREE = 1U << 0;
 constexpr u8 PAGE_FLAG_RESERVED = 1U << 1;
-constexpr u8 PAGE_FLAG_SLAB     = 1U << 2;
-constexpr u8 PAGE_FLAG_DIRTY    = 1U << 3;
-constexpr u8 PAGE_FLAG_PINNED   = 1U << 4;
+constexpr u8 PAGE_FLAG_SLAB = 1U << 2;
+constexpr u8 PAGE_FLAG_DIRTY = 1U << 3;
+constexpr u8 PAGE_FLAG_PINNED = 1U << 4;
 
 // Per-physical-page descriptor (analogous to Linux `struct page`).
 struct Page {
@@ -24,8 +25,8 @@ struct Page {
     u16 slab_inuse = 0;
     u16 slab_capacity = 0;
     u16 reserved_pad = 0;
-    void* slab_freelist = nullptr;
-    void* slab_cache = nullptr;
+    void *slab_freelist = nullptr;
+    void *slab_cache = nullptr;
 
     bool is_free() const { return (flags & PAGE_FLAG_FREE) != 0; }
     bool is_reserved() const { return (flags & PAGE_FLAG_RESERVED) != 0; }
@@ -42,14 +43,17 @@ struct BuddyStats {
 namespace buddy {
 
 // Initialize Buddy allocator over [ram_base, ram_base + ram_size),
-// reserving [ram_base, kernel_end) and the DTB region [dtb_pa, dtb_pa + dtb_size).
-void init(paddr_t ram_base, u64 ram_size, paddr_t kernel_end, paddr_t dtb_pa, u64 dtb_size);
+// reserving [ram_base, kernel_end) and the DTB region [dtb_pa, dtb_pa +
+// dtb_size).
+void init(paddr_t ram_base, u64 ram_size, paddr_t kernel_end, paddr_t dtb_pa,
+          u64 dtb_size);
 
 // Allocate 2^order contiguous physical pages (zero-initialized if zeroed=true).
 // Returns 0 on OOM.
 paddr_t alloc_pages(usize order = 0, bool zeroed = false);
 
-// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies recursively.
+// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies
+// recursively.
 void free_pages(paddr_t pa, usize order = 0);
 
 // Convenience single-page helpers
@@ -57,18 +61,19 @@ inline paddr_t alloc_page(bool zeroed = true) { return alloc_pages(0, zeroed); }
 inline void free_page(paddr_t pa) { free_pages(pa, 0); }
 
 // Physical address <-> struct Page descriptor conversion
-Page* pa_to_page(paddr_t pa);
-paddr_t page_to_pa(const Page* page);
+Page *pa_to_page(paddr_t pa);
+paddr_t page_to_pa(const Page *page);
 
 // Page reference counting (used by COW fork & Page Cache)
 u32 get_page(paddr_t pa);
-u32 put_page(paddr_t pa);  // Frees the page automatically when refcount drops to 0
+u32 put_page(
+    paddr_t pa); // Frees the page automatically when refcount drops to 0
 
 // Query physical RAM bounds and live allocator statistics
 paddr_t ram_base();
 u64 ram_size();
-paddr_t reserved_end();  // End of kernel + Page[] metadata array
+paddr_t reserved_end(); // End of kernel + Page[] metadata array
 BuddyStats stats();
 
-}  // namespace buddy
-}  // namespace mm
+} // namespace buddy
+} // namespace mm

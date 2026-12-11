@@ -1,16 +1,16 @@
-#include "fs/epoll.hpp"
+#include <fs/epoll.hpp>
 
-#include "arch/timer.hpp"
-#include "fs/page_cache.hpp"
-#include "fs/pipe.hpp"
-#include "lib/atomic.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/list.hpp"
-#include "lib/panic.hpp"
-#include "lib/string.hpp"
-#include "net/net.hpp"
-#include "sched/sched.hpp"
-#include "sync/spinlock.hpp"
+#include <arch/timer.hpp>
+#include <fs/page_cache.hpp>
+#include <fs/pipe.hpp>
+#include <lib/atomic.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/list.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <net/net.hpp>
+#include <sched/sched.hpp>
+#include <sync/spinlock.hpp>
 
 namespace fs {
 
@@ -18,24 +18,26 @@ namespace {
 
 struct EventPoll;
 
-// Monitored file entry inside an EventPoll instance (analogous to Linux `struct epitem`)
+// Monitored file entry inside an EventPoll instance (analogous to Linux `struct
+// epitem`)
 struct EpItem {
-    EventPoll* ep = nullptr;
-    File* target = nullptr;
-    u32 interest = 0;      // Event bits without EPOLLET
+    EventPoll *ep = nullptr;
+    File *target = nullptr;
+    u32 interest = 0; // Event bits without EPOLLET
     bool edge_triggered = false;
     u64 user_data = 0;
     bool in_ready_list = false;
     bool removed = false;
 
-    sched::WaitQueueHead* attached_wq = nullptr;
+    sched::WaitQueueHead *attached_wq = nullptr;
     sched::WaitEntry wait_entry{};
 
-    lib::ListHead item_link{};   // Linked into EventPoll::items
-    lib::ListHead ready_link{};  // Linked into EventPoll::ready_list
+    lib::ListHead item_link{};  // Linked into EventPoll::items
+    lib::ListHead ready_link{}; // Linked into EventPoll::ready_list
 };
 
-// Core epoll kernel object (analogous to Linux `struct eventpoll` in fs/eventpoll.c)
+// Core epoll kernel object (analogous to Linux `struct eventpoll` in
+// fs/eventpoll.c)
 struct EventPoll {
     sync::IrqSpinLock lock;
     lib::ListHead items;
@@ -49,17 +51,20 @@ struct EventPoll {
     }
 };
 
-// O(1) wakeup callback invoked directly from target file's WaitQueueHead::wake_all()!
-void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
-    auto* item = static_cast<EpItem*>(entry->priv);
-    if (!item || !item->ep) return;
+// O(1) wakeup callback invoked directly from target file's
+// WaitQueueHead::wake_all()!
+void ep_poll_callback(sched::WaitEntry *entry, u32 revents) {
+    auto *item = static_cast<EpItem *>(entry->priv);
+    if (!item || !item->ep)
+        return;
 
     // Ignore events outside caller's interest mask (always forward ERR/HUP)
-    if (revents != 0 && (revents & (item->interest | EPOLLERR | EPOLLHUP)) == 0) {
+    if (revents != 0 &&
+        (revents & (item->interest | EPOLLERR | EPOLLHUP)) == 0) {
         return;
     }
 
-    EventPoll* ep = item->ep;
+    EventPoll *ep = item->ep;
     bool notify = false;
     {
         sync::IrqLockGuard g(ep->lock);
@@ -74,13 +79,14 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     }
 }
 
-void ep_close(File* f) {
-    auto* ep = static_cast<EventPoll*>(f->priv);
-    if (!ep) return;
+void ep_close(File *f) {
+    auto *ep = static_cast<EventPoll *>(f->priv);
+    if (!ep)
+        return;
     f->priv = nullptr;
 
     for (;;) {
-        EpItem* item = nullptr;
+        EpItem *item = nullptr;
         {
             sync::IrqLockGuard g(ep->lock);
             if (!ep->items.empty()) {
@@ -93,7 +99,8 @@ void ep_close(File* f) {
                 item->item_link.unlink();
             }
         }
-        if (!item) break;
+        if (!item)
+            break;
         if (item->attached_wq) {
             item->attached_wq->remove(&item->wait_entry);
             item->attached_wq = nullptr;
@@ -104,27 +111,29 @@ void ep_close(File* f) {
 }
 
 const FileOps g_epoll_fops = {
-    .read  = nullptr,
+    .read = nullptr,
     .write = nullptr,
-    .poll  = nullptr,
-    .sync  = nullptr,
+    .poll = nullptr,
+    .sync = nullptr,
     .close = ep_close,
 };
 
-}  // namespace
+} // namespace
 
-File* epoll_create() {
-    auto* ep = new EventPoll();
+File *epoll_create() {
+    auto *ep = new EventPoll();
     return create_anon_file(InodeType::Epoll, &g_epoll_fops, ep);
 }
 
-bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
-    if (!ep_file || !ep_file->priv || !target_file) return false;
-    auto* ep = static_cast<EventPoll*>(ep_file->priv);
+bool epoll_ctl(File *ep_file, int op, File *target_file, const EpollEvent *ev) {
+    if (!ep_file || !ep_file->priv || !target_file)
+        return false;
+    auto *ep = static_cast<EventPoll *>(ep_file->priv);
 
     if (op == EPOLL_CTL_ADD) {
-        if (!ev) return false;
-        auto* item = new EpItem();
+        if (!ev)
+            return false;
+        auto *item = new EpItem();
         item->ep = ep;
         item->target = target_file;
         item->edge_triggered = (ev->events & EPOLLET) != 0;
@@ -138,7 +147,7 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
         item->wait_entry.priv = item;
 
         // Probe initial readiness AND attach callback to target's WaitQueueHead
-        sched::WaitQueueHead* target_wq = nullptr;
+        sched::WaitQueueHead *target_wq = nullptr;
         u32 revents = (target_file->fops && target_file->fops->poll)
                           ? target_file->fops->poll(target_file, &target_wq)
                           : 0;
@@ -159,18 +168,21 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
     }
 
     if (op == EPOLL_CTL_MOD) {
-        if (!ev) return false;
+        if (!ev)
+            return false;
         sync::IrqLockGuard g(ep->lock);
-        for (lib::ListHead* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
-            EpItem* item = lib::container_of(cur, &EpItem::item_link);
+        for (lib::ListHead *cur = ep->items.next; cur != &ep->items;
+             cur = cur->next) {
+            EpItem *item = lib::container_of(cur, &EpItem::item_link);
             if (item->target == target_file) {
                 item->edge_triggered = (ev->events & EPOLLET) != 0;
                 item->interest = ev->events & ~EPOLLET;
                 item->user_data = ev->data;
                 // Re-check current readiness after modification
-                u32 revents = (target_file->fops && target_file->fops->poll)
-                                  ? target_file->fops->poll(target_file, nullptr)
-                                  : 0;
+                u32 revents =
+                    (target_file->fops && target_file->fops->poll)
+                        ? target_file->fops->poll(target_file, nullptr)
+                        : 0;
                 if ((revents & (item->interest | EPOLLERR | EPOLLHUP)) != 0 &&
                     !item->in_ready_list) {
                     item->in_ready_list = true;
@@ -183,11 +195,12 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
     }
 
     if (op == EPOLL_CTL_DEL) {
-        EpItem* found = nullptr;
+        EpItem *found = nullptr;
         {
             sync::IrqLockGuard g(ep->lock);
-            for (lib::ListHead* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
-                EpItem* item = lib::container_of(cur, &EpItem::item_link);
+            for (lib::ListHead *cur = ep->items.next; cur != &ep->items;
+                 cur = cur->next) {
+                EpItem *item = lib::container_of(cur, &EpItem::item_link);
                 if (item->target == target_file) {
                     found = item;
                     break;
@@ -202,7 +215,8 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
                 found->item_link.unlink();
             }
         }
-        if (!found) return false;
+        if (!found)
+            return false;
         if (found->attached_wq) {
             found->attached_wq->remove(&found->wait_entry);
         }
@@ -213,34 +227,38 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
     return false;
 }
 
-isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 timeout_ticks) {
-    if (!ep_file || !ep_file->priv || !out_events || max_events == 0) return -1;
-    auto* ep = static_cast<EventPoll*>(ep_file->priv);
+isize epoll_wait(File *ep_file, EpollEvent *out_events, usize max_events,
+                 i64 timeout_ticks) {
+    if (!ep_file || !ep_file->priv || !out_events || max_events == 0)
+        return -1;
+    auto *ep = static_cast<EventPoll *>(ep_file->priv);
 
-    u64 deadline = (timeout_ticks > 0)
-                       ? (arch::timer::ticks() + static_cast<u64>(timeout_ticks))
-                       : 0;
+    u64 deadline =
+        (timeout_ticks > 0)
+            ? (arch::timer::ticks() + static_cast<u64>(timeout_ticks))
+            : 0;
 
     for (;;) {
         usize reported = 0;
 
-        // Pop candidate ready items into a local batch so we can re-check live readiness cleanly
-        EpItem* candidates[32];
+        // Pop candidate ready items into a local batch so we can re-check live
+        // readiness cleanly
+        EpItem *candidates[32];
         usize ncand = 0;
         usize limit = max_events < 32 ? max_events : 32;
 
         {
             sync::IrqLockGuard g(ep->lock);
             while (!ep->ready_list.empty() && ncand < limit) {
-                lib::ListHead* n = ep->ready_list.pop_front();
-                EpItem* item = lib::container_of(n, &EpItem::ready_link);
+                lib::ListHead *n = ep->ready_list.pop_front();
+                EpItem *item = lib::container_of(n, &EpItem::ready_link);
                 item->in_ready_list = false;
                 candidates[ncand++] = item;
             }
         }
 
         for (usize i = 0; i < ncand; ++i) {
-            EpItem* item = candidates[i];
+            EpItem *item = candidates[i];
             u32 revents = (item->target->fops && item->target->fops->poll)
                               ? item->target->fops->poll(item->target, nullptr)
                               : 0;
@@ -250,9 +268,12 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
                 out_events[reported].data = item->user_data;
                 ++reported;
 
-                // CRITICAL LT vs ET difference (identical to Linux ep_send_events):
-                //   - Level-Triggered (LT): re-queue onto ready_list so next epoll_wait re-checks!
-                //   - Edge-Triggered (ET): do NOT re-queue; wait for next ep_poll_callback edge!
+                // CRITICAL LT vs ET difference (identical to Linux
+                // ep_send_events):
+                //   - Level-Triggered (LT): re-queue onto ready_list so next
+                //   epoll_wait re-checks!
+                //   - Edge-Triggered (ET): do NOT re-queue; wait for next
+                //   ep_poll_callback edge!
                 if (!item->edge_triggered) {
                     sync::IrqLockGuard g(ep->lock);
                     if (!item->in_ready_list) {
@@ -274,7 +295,8 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return 0;
         }
 
-        // Sleep briefly on ep->wq or yield until a callback populates ready_list
+        // Sleep briefly on ep->wq or yield until a callback populates
+        // ready_list
         if (timeout_ticks > 0) {
             sched::sleep_ticks(1);
         } else {
@@ -287,12 +309,14 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 }
 
 // Zero-copy Page Cache -> Socket transfer (zero intermediate copy buffers!)
-isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
-    if (!out_sock || !in_file || !in_file->inode || !out_sock->fops || !out_sock->fops->write) {
+isize sendfile(File *out_sock, File *in_file, u64 *offset, usize count) {
+    if (!out_sock || !in_file || !in_file->inode || !out_sock->fops ||
+        !out_sock->fops->write) {
         return -1;
     }
     u64 pos = offset ? *offset : in_file->offset;
-    if (pos >= in_file->inode->size) return 0;
+    if (pos >= in_file->inode->size)
+        return 0;
 
     usize avail = static_cast<usize>(in_file->inode->size - pos);
     usize to_send = count < avail ? count : avail;
@@ -302,22 +326,29 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
         u64 page_idx = pos >> PAGE_SHIFT;
         usize page_off = static_cast<usize>(pos & (PAGE_SIZE - 1ULL));
         usize chunk = PAGE_SIZE - page_off;
-        if (chunk > to_send - sent) chunk = to_send - sent;
+        if (chunk > to_send - sent)
+            chunk = to_send - sent;
 
-        // Pull directly from VFS Page Cache physical page and feed straight into Socket!
-        CachedPage* cp = page_cache::get_page(in_file->inode, page_idx, false);
-        if (!cp) break;
-        const u8* page_ptr = reinterpret_cast<const u8*>(cp->data_pa) + page_off;
+        // Pull directly from VFS Page Cache physical page and feed straight
+        // into Socket!
+        CachedPage *cp = page_cache::get_page(in_file->inode, page_idx, false);
+        if (!cp)
+            break;
+        const u8 *page_ptr =
+            reinterpret_cast<const u8 *>(cp->data_pa) + page_off;
         isize w = out_sock->fops->write(out_sock, page_ptr, chunk);
         page_cache::release_page(cp);
 
-        if (w <= 0) break;
+        if (w <= 0)
+            break;
         pos += static_cast<u64>(w);
         sent += static_cast<usize>(w);
     }
 
-    if (offset) *offset = pos;
-    else in_file->offset = pos;
+    if (offset)
+        *offset = pos;
+    else
+        in_file->offset = pos;
     return static_cast<isize>(sent);
 }
 
@@ -331,12 +362,13 @@ constexpr usize EP_NUM_CLIENTS = 6;
 lib::Atomic<bool> g_ep_srv_ready{false};
 lib::Atomic<u32> g_ep_echoed_clients{0};
 
-void epoll_tcp_server(void*) {
-    File* lfd = net::sock_create(net::SOCK_STREAM);
-    KASSERT(net::sock_bind(lfd, net::SockAddr{net::IP_LOOPBACK, 9080}), "epoll srv bind failed");
+void epoll_tcp_server(void *) {
+    File *lfd = net::sock_create(net::SOCK_STREAM);
+    KASSERT(net::sock_bind(lfd, net::SockAddr{net::IP_LOOPBACK, 9080}),
+            "epoll srv bind failed");
     KASSERT(net::sock_listen(lfd, 16), "epoll srv listen failed");
 
-    File* ep = epoll_create();
+    File *ep = epoll_create();
     EpollEvent lev{EPOLLIN, reinterpret_cast<u64>(lfd)};
     KASSERT(epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &lev), "epoll add listen failed");
 
@@ -349,9 +381,9 @@ void epoll_tcp_server(void*) {
         KASSERT(n > 0, "epoll_wait timed out waiting for TCP clients");
 
         for (isize i = 0; i < n; ++i) {
-            auto* f = reinterpret_cast<File*>(evs[i].data);
+            auto *f = reinterpret_cast<File *>(evs[i].data);
             if (f == lfd) {
-                File* conn = net::sock_accept(lfd);
+                File *conn = net::sock_accept(lfd);
                 if (conn) {
                     EpollEvent cev{EPOLLIN, reinterpret_cast<u64>(conn)};
                     epoll_ctl(ep, EPOLL_CTL_ADD, conn, &cev);
@@ -375,18 +407,21 @@ void epoll_tcp_server(void*) {
     sched::exit_current(0);
 }
 
-void epoll_tcp_client(void* arg) {
+void epoll_tcp_client(void *arg) {
     u64 id = reinterpret_cast<u64>(arg);
-    File* c = net::sock_create(net::SOCK_STREAM);
-    KASSERT(net::sock_connect(c, net::SockAddr{net::IP_LOOPBACK, 9080}), "client connect failed");
+    File *c = net::sock_create(net::SOCK_STREAM);
+    KASSERT(net::sock_connect(c, net::SockAddr{net::IP_LOOPBACK, 9080}),
+            "client connect failed");
 
     char msg[32];
     usize mlen = ksnprintf(msg, sizeof(msg), "client-%lu-hello", id);
-    KASSERT(write(c, msg, mlen) == static_cast<isize>(mlen), "client send failed");
+    KASSERT(write(c, msg, mlen) == static_cast<isize>(mlen),
+            "client send failed");
 
     char rbuf[32]{};
     isize rn = read(c, rbuf, sizeof(rbuf) - 1);
-    KASSERT(rn == static_cast<isize>(mlen) && strcmp(rbuf, msg) == 0, "client echo mismatch");
+    KASSERT(rn == static_cast<isize>(mlen) && strcmp(rbuf, msg) == 0,
+            "client echo mismatch");
 
     g_ep_echoed_clients.fetch_add(1, lib::MemoryOrder::AcqRel);
     close(c);
@@ -394,24 +429,27 @@ void epoll_tcp_client(void* arg) {
 }
 
 lib::Atomic<bool> g_sf_ready{false};
-constexpr usize SF_SIZE = 6144;  // Spans 2 Page Cache pages (4096 + 2048)
+constexpr usize SF_SIZE = 6144; // Spans 2 Page Cache pages (4096 + 2048)
 
-void sendfile_receiver(void*) {
-    File* lfd = net::sock_create(net::SOCK_STREAM);
-    KASSERT(net::sock_bind(lfd, net::SockAddr{net::IP_LOOPBACK, 9081}), "sf bind failed");
+void sendfile_receiver(void *) {
+    File *lfd = net::sock_create(net::SOCK_STREAM);
+    KASSERT(net::sock_bind(lfd, net::SockAddr{net::IP_LOOPBACK, 9081}),
+            "sf bind failed");
     KASSERT(net::sock_listen(lfd, 4), "sf listen failed");
     g_sf_ready.store(true, lib::MemoryOrder::Release);
 
-    File* conn = net::sock_accept(lfd);
+    File *conn = net::sock_accept(lfd);
     KASSERT(conn != nullptr, "sf accept failed");
 
     usize total = 0;
     u8 chunk[512];
     while (total < SF_SIZE) {
         isize r = read(conn, chunk, sizeof(chunk));
-        if (r <= 0) break;
+        if (r <= 0)
+            break;
         for (isize i = 0; i < r; ++i) {
-            u8 expected = static_cast<u8>((total + static_cast<usize>(i)) & 0xFF);
+            u8 expected =
+                static_cast<u8>((total + static_cast<usize>(i)) & 0xFF);
             KASSERT(chunk[i] == expected, "sendfile received byte mismatch!");
         }
         total += static_cast<usize>(r);
@@ -422,7 +460,7 @@ void sendfile_receiver(void*) {
     sched::exit_current(0);
 }
 
-}  // namespace
+} // namespace
 
 void run_phase8_selftests() {
     kprintf("\n------------------------------------------------------------\n");
@@ -431,35 +469,42 @@ void run_phase8_selftests() {
 
     // --- Test 1: Pipe Level-Triggered vs Edge-Triggered epoll semantics ---
     {
-        File* pr = nullptr;
-        File* pw = nullptr;
+        File *pr = nullptr;
+        File *pw = nullptr;
         KASSERT(create_pipe(pr, pw), "create_pipe failed");
 
-        File* ep = epoll_create();
-        EpollEvent ev{EPOLLIN, 1001};  // Level-Triggered (LT)
-        KASSERT(epoll_ctl(ep, EPOLL_CTL_ADD, pr, &ev), "epoll add pipe LT failed");
+        File *ep = epoll_create();
+        EpollEvent ev{EPOLLIN, 1001}; // Level-Triggered (LT)
+        KASSERT(epoll_ctl(ep, EPOLL_CTL_ADD, pr, &ev),
+                "epoll add pipe LT failed");
 
         // Initially empty -> 0 ready events
         EpollEvent out[4];
-        KASSERT(epoll_wait(ep, out, 4, 0) == 0, "empty pipe should not be readable");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 0,
+                "empty pipe should not be readable");
 
         // Write 10 bytes -> LT fires EPOLLIN
         KASSERT(write(pw, "0123456789", 10) == 10, "pipe write failed");
-        KASSERT(epoll_wait(ep, out, 4, 0) == 1 && (out[0].events & EPOLLIN), "LT should fire");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 1 && (out[0].events & EPOLLIN),
+                "LT should fire");
 
         // Read only 4 bytes (6 left) -> LT MUST fire AGAIN!
         char tmp[16]{};
         KASSERT(read(pr, tmp, 4) == 4, "pipe partial read failed");
-        KASSERT(epoll_wait(ep, out, 4, 0) == 1, "LT must re-notify while bytes remain!");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 1,
+                "LT must re-notify while bytes remain!");
 
         // Switch to Edge-Triggered (EPOLLET)
         EpollEvent et_ev{EPOLLIN | EPOLLET, 1002};
-        KASSERT(epoll_ctl(ep, EPOLL_CTL_MOD, pr, &et_ev), "epoll mod ET failed");
+        KASSERT(epoll_ctl(ep, EPOLL_CTL_MOD, pr, &et_ev),
+                "epoll mod ET failed");
         KASSERT(epoll_wait(ep, out, 4, 0) == 1, "ET initial edge should fire");
 
-        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new write edge!
+        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new
+        // write edge!
         KASSERT(read(pr, tmp, 2) == 2, "pipe second partial read failed");
-        KASSERT(epoll_wait(ep, out, 4, 0) == 0, "ET must NOT re-notify without new edge!");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 0,
+                "ET must NOT re-notify without new edge!");
 
         // Write 2 new bytes -> new edge arrives -> ET MUST fire immediately!
         KASSERT(write(pw, "AB", 2) == 2, "pipe new edge write failed");
@@ -469,14 +514,17 @@ void run_phase8_selftests() {
         close(ep);
         close(pr);
         close(pw);
-        kprintf("[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): PASS\n");
+        kprintf(
+            "[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): "
+            "PASS\n");
     }
 
-    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4 SMP cores ---
+    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4
+    // SMP cores ---
     {
         g_ep_srv_ready.store(false, lib::MemoryOrder::Release);
         g_ep_echoed_clients.store(0, lib::MemoryOrder::Relaxed);
-        sched::Task* srv = sched::kthread_create("epoll-srv", epoll_tcp_server);
+        sched::Task *srv = sched::kthread_create("epoll-srv", epoll_tcp_server);
         while (!g_ep_srv_ready.load(lib::MemoryOrder::Acquire)) {
             sched::yield();
         }
@@ -484,47 +532,55 @@ void run_phase8_selftests() {
         u32 cpids[EP_NUM_CLIENTS]{};
         for (usize i = 0; i < EP_NUM_CLIENTS; ++i) {
             cpids[i] = sched::kthread_create("ep-cli", epoll_tcp_client,
-                                             reinterpret_cast<void*>(i))
+                                             reinterpret_cast<void *>(i))
                            ->pid;
         }
         for (usize i = 0; i < EP_NUM_CLIENTS; ++i) {
             KASSERT(sched::wait_pid(cpids[i]) == 0, "epoll tcp client failed");
         }
         KASSERT(sched::wait_pid(srv->pid) == 0, "epoll tcp server failed");
-        KASSERT(g_ep_echoed_clients.load(lib::MemoryOrder::Acquire) == EP_NUM_CLIENTS,
+        KASSERT(g_ep_echoed_clients.load(lib::MemoryOrder::Acquire) ==
+                    EP_NUM_CLIENTS,
                 "epoll client echo count mismatch");
-        kprintf("[phase8] epoll multi-client TCP Echo Server (%lu concurrent clients): PASS\n",
+        kprintf("[phase8] epoll multi-client TCP Echo Server (%lu concurrent "
+                "clients): PASS\n",
                 static_cast<u64>(EP_NUM_CLIENTS));
     }
 
     // --- Test 3: Zero-copy sendfile() from Page Cache to TCP Socket ---
     {
-        File* src = open("/tmp/sf_src.bin", O_RDWR | O_CREAT | O_TRUNC);
+        File *src = open("/tmp/sf_src.bin", O_RDWR | O_CREAT | O_TRUNC);
         KASSERT(src != nullptr, "open sf_src.bin failed");
-        auto* pattern = new u8[SF_SIZE];
-        for (usize i = 0; i < SF_SIZE; ++i) pattern[i] = static_cast<u8>(i & 0xFF);
-        KASSERT(write(src, pattern, SF_SIZE) == static_cast<isize>(SF_SIZE), "write sf_src failed");
+        auto *pattern = new u8[SF_SIZE];
+        for (usize i = 0; i < SF_SIZE; ++i)
+            pattern[i] = static_cast<u8>(i & 0xFF);
+        KASSERT(write(src, pattern, SF_SIZE) == static_cast<isize>(SF_SIZE),
+                "write sf_src failed");
         delete[] pattern;
         close(src);
 
         g_sf_ready.store(false, lib::MemoryOrder::Release);
-        sched::Task* rx = sched::kthread_create("sf-rx", sendfile_receiver);
-        while (!g_sf_ready.load(lib::MemoryOrder::Acquire)) sched::yield();
+        sched::Task *rx = sched::kthread_create("sf-rx", sendfile_receiver);
+        while (!g_sf_ready.load(lib::MemoryOrder::Acquire))
+            sched::yield();
 
-        File* sock = net::sock_create(net::SOCK_STREAM);
+        File *sock = net::sock_create(net::SOCK_STREAM);
         KASSERT(net::sock_connect(sock, net::SockAddr{net::IP_LOOPBACK, 9081}),
                 "sendfile connect failed");
-        File* in = open("/tmp/sf_src.bin", O_RDONLY);
+        File *in = open("/tmp/sf_src.bin", O_RDONLY);
         u64 off = 0;
         isize sent = sendfile(sock, in, &off, SF_SIZE);
-        KASSERT(sent == static_cast<isize>(SF_SIZE) && off == SF_SIZE, "sendfile size mismatch");
+        KASSERT(sent == static_cast<isize>(SF_SIZE) && off == SF_SIZE,
+                "sendfile size mismatch");
 
         close(in);
         close(sock);
         KASSERT(sched::wait_pid(rx->pid) == 0, "sendfile receiver failed");
-        kprintf("[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): PASS\n",
-                static_cast<u64>(SF_SIZE));
+        kprintf(
+            "[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): "
+            "PASS\n",
+            static_cast<u64>(SF_SIZE));
     }
 }
 
-}  // namespace fs
+} // namespace fs

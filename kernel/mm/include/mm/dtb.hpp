@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace mm::dtb {
 
@@ -17,4 +17,4 @@ SystemInfo parse(paddr_t dtb_pa);
 // Total DTB blob size in bytes (page-aligned up for reservation).
 u64 blob_size(paddr_t dtb_pa);
 
-}  // namespace mm::dtb
+} // namespace mm::dtb

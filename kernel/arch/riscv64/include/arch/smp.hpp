@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace arch::smp {
 
@@ -24,11 +24,13 @@ void tlb_shootdown_all(vaddr_t start_va = 0, u64 size = ~0ULL);
 void on_ipi();
 u64 ipi_count(u32 cpu_index);
 
-// Dispatch a function to run on all secondary CPUs in parallel (used for SMP stress tests & sched launch)
+// Dispatch a function to run on all secondary CPUs in parallel (used for SMP
+// stress tests & sched launch)
 void dispatch_to_secondaries(CpuTaskFn fn);
 void wait_secondaries_idle();
 
-// Run Phase 3 multi-core concurrency stress tests (TicketSpinLock, PerCpuCounter, SeqLock, RCU, IPI)
+// Run Phase 3 multi-core concurrency stress tests (TicketSpinLock,
+// PerCpuCounter, SeqLock, RCU, IPI)
 void run_selftests();
 
-}  // namespace arch::smp
+} // namespace arch::smp

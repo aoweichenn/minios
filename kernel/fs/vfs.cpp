@@ -727,6 +727,73 @@ void run_phase6_selftests() {
         kprintf("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS\n");
     }
 
+    // --- Test 4b: minifs v3 ext4 Extent Coalescing + Depth-0->1 Tree Split + Lazy BG ---
+    {
+        auto* page_buf = reinterpret_cast<u8*>(mm::buddy::alloc_page());
+        KASSERT(page_buf != nullptr, "ext4 test buf OOM");
+
+        // 1. Sequential 6-page write -> coalesces into 1 contiguous extent!
+        File* sf = open("/mnt/ext_seq.bin", O_RDWR | O_CREAT | O_TRUNC);
+        KASSERT(sf != nullptr, "create /mnt/ext_seq.bin failed");
+        for (u32 p = 0; p < 6; ++p) {
+            memset(page_buf, static_cast<int>(0x20 + p), PAGE_SIZE);
+            KASSERT(write(sf, page_buf, PAGE_SIZE) == static_cast<isize>(PAGE_SIZE),
+                    "ext_seq write failed");
+        }
+        KASSERT(fsync(sf), "ext_seq fsync failed");
+        close(sf);
+
+        // 2. Non-contiguous sparse writes (logical pages 0, 2, 4, 6, 8, 10) -> forces 6 extents
+        //    which overflows 4 inline extents and promotes Extent Tree from depth 0 -> depth 1!
+        File* ff = open("/mnt/ext_frag.bin", O_RDWR | O_CREAT | O_TRUNC);
+        KASSERT(ff != nullptr, "create /mnt/ext_frag.bin failed");
+        for (u32 k = 0; k < 6; ++k) {
+            ff->offset = static_cast<u64>(k * 2) * PAGE_SIZE;
+            memset(page_buf, static_cast<int>(0x60 + k), PAGE_SIZE);
+            KASSERT(write(ff, page_buf, PAGE_SIZE) == static_cast<isize>(PAGE_SIZE),
+                    "ext_frag write failed");
+        }
+        KASSERT(fsync(ff), "ext_frag fsync failed");
+        close(ff);
+
+        // Force disk read-back through depth-1 Extent Tree after full LRU eviction
+        page_cache::shrink_lru(0);
+        File* ff_rd = open("/mnt/ext_frag.bin", O_RDONLY);
+        KASSERT(ff_rd != nullptr, "reopen /mnt/ext_frag.bin failed");
+        for (u32 k = 0; k < 6; ++k) {
+            ff_rd->offset = static_cast<u64>(k * 2) * PAGE_SIZE;
+            memset(page_buf, 0, PAGE_SIZE);
+            KASSERT(read(ff_rd, page_buf, PAGE_SIZE) == static_cast<isize>(PAGE_SIZE),
+                    "ext_frag read failed");
+            KASSERT(page_buf[0] == static_cast<u8>(0x60 + k) &&
+                        page_buf[PAGE_SIZE - 1] == static_cast<u8>(0x60 + k),
+                    "ext_frag depth-1 extent readback mismatch");
+        }
+        close(ff_rd);
+
+        // 3. Test Orlov subdirectory creation (touches Group 1 lazy UNINIT on multi-group disks!)
+        KASSERT(mkdir("/mnt/ext4_sub"), "mkdir /mnt/ext4_sub failed");
+        File* subf = open("/mnt/ext4_sub/hello.txt", O_RDWR | O_CREAT | O_TRUNC);
+        KASSERT(subf != nullptr, "create /mnt/ext4_sub/hello.txt failed");
+        KASSERT(write(subf, "ok", 2) == 2 && fsync(subf), "write /mnt/ext4_sub/hello.txt failed");
+        close(subf);
+
+        MiniFsStats st{};
+        KASSERT(get_minifs_stats(st), "get_minifs_stats failed");
+        KASSERT(st.ext_coalesces >= 4 && st.ext_tree_splits >= 1,
+                "Expected extent coalescing & depth-0->1 tree split!");
+
+        // Clean up test files to verify extent & inode freeing too
+        KASSERT(unlink("/mnt/ext4_sub/hello.txt"), "unlink /mnt/ext4_sub/hello.txt failed");
+        KASSERT(unlink("/mnt/ext4_sub"), "unlink /mnt/ext4_sub failed");
+        KASSERT(unlink("/mnt/ext_seq.bin"), "unlink /mnt/ext_seq.bin failed");
+        KASSERT(unlink("/mnt/ext_frag.bin"), "unlink /mnt/ext_frag.bin failed");
+        mm::buddy::free_page(reinterpret_cast<paddr_t>(page_buf));
+
+        kprintf("[phase6] minifs v3 ext4 (groups=%u, inodes=%lu, coalesces=%lu, tree_splits=%lu): PASS\n",
+                st.num_groups, st.total_inodes, st.ext_coalesces, st.ext_tree_splits);
+    }
+
     // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
     {
         // Use the dedicated last block on disk (reserved from minifs data allocator)

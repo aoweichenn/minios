@@ -15,7 +15,7 @@ namespace fs::journal {
 constexpr u32 JOURNAL_MAGIC   = 0x4A424432U;  // "JBD2"
 constexpr u32 TX_HEADER_MAGIC = 0x54584844U;  // "TXHD"
 constexpr u32 TX_COMMIT_MAGIC = 0x5458434DU;  // "TXCM"
-constexpr usize MAX_TX_BLOCKS = 8;
+constexpr usize MAX_TX_BLOCKS = 16;
 
 struct JournalStats {
     u64 tx_committed;
@@ -29,6 +29,7 @@ bool init(u64 journal_start_block, u64 journal_num_blocks, bool format);
 // Begin an atomic metadata transaction, stage block writes, commit with 2-phase ordering + CRC32
 bool begin_tx();
 bool log_write(u64 target_block_no, const void* data_4k);
+bool read_staged(u64 target_block_no, void* out_4k);  // Returns latest tx-staged copy if active
 bool commit_tx();  // Writes log blocks -> Flush -> TxCommit -> Checkpoint to real blocks!
 void abort_tx();
 

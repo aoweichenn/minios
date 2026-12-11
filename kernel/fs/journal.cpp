@@ -121,6 +121,17 @@ bool log_write(u64 target_block_no, const void* data_4k) {
     return true;
 }
 
+bool read_staged(u64 target_block_no, void* out_4k) {
+    if (!g_tx_active) return false;
+    for (u32 i = 0; i < g_tx_count; ++i) {
+        if (g_tx_targets[i] == target_block_no) {
+            memcpy(out_4k, g_tx_bufs[i], drivers::virtio_blk::BLOCK_SIZE);
+            return true;
+        }
+    }
+    return false;
+}
+
 void abort_tx() {
     if (g_tx_active) {
         g_tx_active = false;

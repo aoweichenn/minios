@@ -50,10 +50,14 @@ u64* walk(PageTable* root, vaddr_t va, int target_level, bool alloc) {
     return &pt->entries[vpn(va, target_level)];
 }
 
-void map_identity_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_mega) {
+void map_identity_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_large) {
     paddr_t addr = start;
     while (addr < end) {
-        if (allow_mega && (addr & (MEGAPAGE_SIZE - 1ULL)) == 0 && addr + MEGAPAGE_SIZE <= end) {
+        if (allow_large && (addr & (GIGAPAGE_SIZE - 1ULL)) == 0 && addr + GIGAPAGE_SIZE <= end) {
+            bool ok = map_gigapage(root, addr, addr, flags);
+            KASSERT(ok, "sv39::map_gigapage failed");
+            addr += GIGAPAGE_SIZE;
+        } else if (allow_large && (addr & (MEGAPAGE_SIZE - 1ULL)) == 0 && addr + MEGAPAGE_SIZE <= end) {
             bool ok = map_megapage(root, addr, addr, flags);
             KASSERT(ok, "sv39::map_megapage failed");
             addr += MEGAPAGE_SIZE;
@@ -137,6 +141,13 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
         return false;
     }
     *pte = pa_to_pte(pa, flags | PTE_V | PTE_A | PTE_D);
+    return true;
+}
+
+bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (GIGAPAGE_SIZE - 1ULL)) == 0, "gigapage VA must be 1 GiB aligned");
+    KASSERT((pa & (GIGAPAGE_SIZE - 1ULL)) == 0, "gigapage PA must be 1 GiB aligned");
+    root->entries[vpn(va, 2)] = pa_to_pte(pa, flags | PTE_V | PTE_A | PTE_D);
     return true;
 }
 
@@ -229,8 +240,14 @@ void init_kernel_mapping(paddr_t ram_base, u64 ram_size) {
     // 1. MMIO Devices on QEMU virt:
     //    - PLIC: 0x0c00_0000 .. 0x0c60_0000 (3 x 2 MiB megapages)
     //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
+    //    - PCIe ECAM (16 MiB) & PCIe 32-bit MMIO (16 MiB) mapped to high kernel VAs
+    //      so PA 0x4000_0000 never collides with U-Mode ELF64 VA space (L2 index 1).
     map_identity_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, PTE_R | PTE_W, true);
     map_identity_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, PTE_R | PTE_W, false);
+    for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += MEGAPAGE_SIZE) {
+        map_megapage(g_kernel_root, PCI_ECAM_VA + off, PCI_ECAM_PA + off, PTE_R | PTE_W);
+        map_megapage(g_kernel_root, PCI_MMIO_VA + off, PCI_MMIO_PA + off, PTE_R | PTE_W);
+    }
 
     // 2. Kernel ELF sections with strict W^X permissions (4 KiB granularity):
     paddr_t text_start   = reinterpret_cast<paddr_t>(__text_start);

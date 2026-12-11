@@ -729,9 +729,9 @@ void run_phase6_selftests() {
 
     // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
     {
-        // Use a dedicated test scratch block near end of disk (block 200)
+        // Use the dedicated last block on disk (reserved from minifs data allocator)
         // Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays on kernel stack!)
-        constexpr u64 TEST_BLK = 200;
+        const u64 TEST_BLK = drivers::virtio_blk::total_blocks() - 1ULL;
         auto* old_blk    = reinterpret_cast<u8*>(mm::buddy::alloc_page());
         auto* new_blk    = reinterpret_cast<u8*>(mm::buddy::alloc_page());
         auto* verify_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());

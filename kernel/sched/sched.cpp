@@ -170,12 +170,20 @@ void finish_task_switch() {
     rq.prev_to_finish = nullptr;
 
     if (prev != nullptr) {
-        if (prev->state == TaskState::Runnable && !prev->is_idle) {
+        bool need_enqueue = false;
+        {
+            sync::IrqLockGuard g(prev->state_lock);
+            prev->on_cpu.store(false, lib::MemoryOrder::Release);
+            if (prev->state == TaskState::Runnable && !prev->is_idle && !prev->on_rq) {
+                prev->on_rq = true;
+                need_enqueue = true;
+            }
+        }
+        if (need_enqueue) {
             rq.lock.lock();
             enqueue_locked(rq, prev);
             rq.lock.unlock();
         }
-        prev->on_cpu.store(false, lib::MemoryOrder::Release);
     }
 
     sync::rcu::note_quiescent_state();
@@ -190,8 +198,11 @@ void schedule_irqoff(bool prev_stays_runnable) {
 
     pcpu.need_resched = false;
 
-    if (prev_stays_runnable && prev->state == TaskState::Running) {
-        prev->state = TaskState::Runnable;
+    if (prev_stays_runnable) {
+        sync::IrqLockGuard g(prev->state_lock);
+        if (prev->state == TaskState::Running) {
+            prev->state = TaskState::Runnable;
+        }
     }
 
     rq.lock.lock();
@@ -202,9 +213,16 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next = try_steal_task(cpu);
     }
     if (!next) {
-        // Stay on prev if it's still runnable and not idle; otherwise switch to idle_task
-        if (prev->state == TaskState::Runnable && !prev->is_idle) {
-            prev->state = TaskState::Running;
+        // Stay on prev if it's still runnable (or was just woken up!) and not idle
+        bool keep_prev = false;
+        if (!prev->is_idle) {
+            sync::IrqLockGuard g(prev->state_lock);
+            if (prev->state == TaskState::Runnable) {
+                prev->state = TaskState::Running;
+                keep_prev = true;
+            }
+        }
+        if (keep_prev) {
             prev->slice_remaining = prev->slice_ticks;
             return;
         }
@@ -212,7 +230,10 @@ void schedule_irqoff(bool prev_stays_runnable) {
     }
 
     if (next == prev) {
-        prev->state = TaskState::Running;
+        {
+            sync::IrqLockGuard g(prev->state_lock);
+            prev->state = TaskState::Running;
+        }
         prev->slice_remaining = prev->slice_ticks;
         return;
     }
@@ -222,8 +243,12 @@ void schedule_irqoff(bool prev_stays_runnable) {
         arch::cpu_relax();
     }
 
-    next->on_cpu.store(true, lib::MemoryOrder::Release);
-    next->state = TaskState::Running;
+    {
+        sync::IrqLockGuard g(next->state_lock);
+        next->on_rq = false;
+        next->on_cpu.store(true, lib::MemoryOrder::Release);
+        next->state = TaskState::Running;
+    }
     next->last_cpu = cpu;
     next->slice_remaining = next->slice_ticks;
 
@@ -480,6 +505,10 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
 
     task->last_cpu = target;
     {
+        sync::IrqLockGuard g(task->state_lock);
+        task->on_rq = true;
+    }
+    {
         arch::IrqGuard irq;
         g_rqs[target].lock.lock();
         enqueue_locked(g_rqs[target], task);
@@ -646,7 +675,10 @@ void sleep_ticks(u64 ticks) {
     {
         sync::IrqLockGuard g(g_sleep_lock);
         self->wake_tick = wake_at;
-        self->state = TaskState::Sleeping;
+        {
+            sync::IrqLockGuard sg(self->state_lock);
+            self->state = TaskState::Sleeping;
+        }
         g_sleep_list.push_back(&self->sleep_link);
     }
     schedule_irqoff(/*prev_stays_runnable=*/false);
@@ -665,7 +697,10 @@ void prepare_to_wait(WaitQueueHead& wq, WaitEntry* entry) {
     entry->callback = nullptr;
     entry->link.init();
     sync::IrqLockGuard g(wq.lock);
-    self->state = TaskState::Sleeping;
+    {
+        sync::IrqLockGuard sg(self->state_lock);
+        self->state = TaskState::Sleeping;
+    }
     wq.waiters.push_back(&entry->link);
 }
 
@@ -677,23 +712,63 @@ void finish_wait(WaitQueueHead& wq, WaitEntry* entry) {
             entry->link.unlink();
         }
     }
-    if (self->state == TaskState::Sleeping) {
-        self->state = TaskState::Running;
+    {
+        sync::IrqLockGuard sg(self->state_lock);
+        if (self->state == TaskState::Sleeping || self->state == TaskState::Runnable) {
+            self->state = TaskState::Running;
+        }
     }
 }
 
 void schedule_sleep() {
     arch::IrqGuard irq;
     Task* self = current();
-    if (self->state == TaskState::Sleeping) {
+    bool still_sleeping = false;
+    {
+        sync::IrqLockGuard sg(self->state_lock);
+        if (self->state == TaskState::Sleeping) {
+            still_sleeping = true;
+        } else {
+            self->state = TaskState::Running;
+        }
+    }
+    if (still_sleeping) {
         schedule_irqoff(/*prev_stays_runnable=*/false);
     }
 }
 
 void wake_up_task(Task* task) {
     if (!task) return;
-    if (task->state == TaskState::Sleeping) {
-        enqueue_task(task, static_cast<i32>(task->last_cpu));
+    bool should_enqueue = false;
+    {
+        sync::IrqLockGuard sg(task->state_lock);
+        if (task->state != TaskState::Sleeping) {
+            return;
+        }
+        task->state = TaskState::Runnable;
+        // If `task` is still on a CPU (hasn't finished context switching out yet),
+        // do NOT enqueue it here: either `schedule_sleep()` will notice `Runnable`
+        // and abort sleeping, or `finish_task_switch()` will enqueue it exactly once!
+        if (!task->on_cpu.load(lib::MemoryOrder::Acquire) && !task->on_rq) {
+            task->on_rq = true;
+            should_enqueue = true;
+        }
+    }
+    if (should_enqueue) {
+        u32 target = task->last_cpu;
+        u32 ncpus = arch::smp::online_cpus();
+        if (target >= ncpus || !arch::smp::is_online(target)) {
+            target = 0;
+        }
+        {
+            arch::IrqGuard irq;
+            g_rqs[target].lock.lock();
+            enqueue_locked(g_rqs[target], task);
+            g_rqs[target].lock.unlock();
+        }
+        if (target != arch::current_cpu().cpu_index) {
+            arch::smp::send_ipi(target);
+        }
     }
 }
 
@@ -701,7 +776,10 @@ void wake_up_task(Task* task) {
     Task* self = current();
     arch::disable_irq();
     self->exit_code = exit_code;
-    self->state = TaskState::Zombie;
+    {
+        sync::IrqLockGuard sg(self->state_lock);
+        self->state = TaskState::Zombie;
+    }
     schedule_irqoff(/*prev_stays_runnable=*/false);
     KPANIC("Zombie task unexpectedly resumed!");
 }

@@ -86,9 +86,9 @@ void run_selftests() {
     KASSERT(ok && (flags & sv39::PTE_R) && !(flags & sv39::PTE_W) && !(flags & sv39::PTE_X),
             ".rodata must be read-only");
 
-    // Dynamically map a kernel-only test VA (0xC000_0000, L2 index 3) to a fresh physical page
+    // Dynamically map a high kernel test VA (192 GiB, L2 index 192 — safe even with 64+ GiB RAM!)
     paddr_t test_pa = buddy::alloc_page(/*zeroed=*/true);
-    vaddr_t test_va = 0xC0000000ULL;
+    vaddr_t test_va = 0x3000000000ULL;
     KASSERT(sv39::map_page(sv39::kernel_root(), test_va, test_pa, sv39::PTE_R | sv39::PTE_W),
             "Dynamic Sv39 map_page failed");
     arch::sfence_vma_addr(test_va);
@@ -104,7 +104,7 @@ void run_selftests() {
 
     // --- Test 3: Per-CPU SLUB stress test + large allocation + C++20 new/delete ---
     constexpr usize N = 256;
-    void* ptrs[N]{};
+    static void* ptrs[N]{};
     for (usize i = 0; i < N; ++i) {
         usize sz = (i % 8 == 0) ? 16 : (i % 8 == 1) ? 48 : (i % 8 == 2) ? 120
                  : (i % 8 == 3) ? 250 : (i % 8 == 4) ? 500 : (i % 8 == 5) ? 1000

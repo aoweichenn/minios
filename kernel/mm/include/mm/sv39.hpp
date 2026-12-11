@@ -16,7 +16,15 @@ constexpr u64 PTE_D   = 1ULL << 7;  // Dirty
 constexpr u64 PTE_COW = 1ULL << 8;  // RSW bit 8: Copy-on-Write software marker
 
 constexpr u64 SATP_MODE_SV39 = 8ULL << 60;
-constexpr u64 MEGAPAGE_SIZE  = 2ULL * 1024ULL * 1024ULL;  // 2 MiB Sv39 Level-1 leaf
+constexpr u64 MEGAPAGE_SIZE  = 2ULL * 1024ULL * 1024ULL;       // 2 MiB Sv39 Level-1 leaf
+constexpr u64 GIGAPAGE_SIZE  = 1024ULL * 1024ULL * 1024ULL;    // 1 GiB Sv39 Level-2 leaf
+
+// High kernel virtual mappings for QEMU virt PCIe ECAM & 32-bit MMIO window
+// (kept strictly above U-Mode VA space 0x4000_0000..0x8000_0000 and RAM)
+constexpr paddr_t PCI_ECAM_PA = 0x30000000ULL;
+constexpr paddr_t PCI_MMIO_PA = 0x40000000ULL;
+constexpr vaddr_t PCI_ECAM_VA = 0x2030000000ULL;
+constexpr vaddr_t PCI_MMIO_VA = 0x2040000000ULL;
 
 inline u64 pte_to_pa(u64 pte) {
     return ((pte >> 10) & 0xFFFFFFFFFFFULL) << 12;
@@ -56,6 +64,9 @@ bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 
 // Map a 2 MiB Sv39 megapage (Level-1 leaf PTE): va and pa must be 2 MiB aligned
 bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
+
+// Map a 1 GiB Sv39 gigapage (Level-2 leaf PTE): va and pa must be 1 GiB aligned
+bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 
 // Unmap a 4 KiB page (returns the previously mapped physical address, or 0 if unmapped)
 paddr_t unmap_page(PageTable* root, vaddr_t va);

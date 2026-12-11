@@ -87,6 +87,10 @@ struct Task {
     lib::ListHead all_link{};    // Global task list link
     lib::ListHead sleep_link{};  // Timer sleep list link
 
+    // Leaf lock protecting `state`, `on_cpu`, and `on_rq` (analogous to Linux `task->pi_lock`)
+    // Eliminates SMP lost-wakeup and double-enqueue races between wake_up_task & finish_task_switch!
+    sync::IrqSpinLock state_lock{};
+    bool on_rq = false;
     lib::Atomic<bool> on_cpu{false};
 };
 

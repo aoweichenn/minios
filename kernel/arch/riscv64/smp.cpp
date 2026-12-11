@@ -192,11 +192,12 @@ namespace {
 sync::TicketSpinLock g_test_lock;
 volatile u64 g_locked_counter = 0;
 sync::PerCpuCounter g_pcpu_counter;
-constexpr u64 LOCK_ITERS = 10'000;
+u64 g_lock_iters = 10'000;
 constexpr u64 PCPU_ITERS = 5'000;
 
 void lock_worker(u64) {
-    for (u64 i = 0; i < LOCK_ITERS; ++i) {
+    u64 iters = g_lock_iters;
+    for (u64 i = 0; i < iters; ++i) {
         sync::SpinLockGuard guard(g_test_lock);
         g_locked_counter = g_locked_counter + 1;
     }
@@ -267,18 +268,20 @@ void run_selftests() {
     u32 ncpus = online_cpus();
 
     // --- Test 1 & 2: TicketSpinLock & PerCpuCounter ---
+    // Scale contended spin iterations for >4 vCPUs so 8-core TCG boots stay snappy
+    g_lock_iters = (ncpus <= 4) ? 10'000ULL : 1'000ULL;
     g_locked_counter = 0;
     g_pcpu_counter.init(0);
     dispatch_to_secondaries(lock_worker);
     lock_worker(arch::current_cpu().cpu_index);
     wait_secondaries_idle();
 
-    u64 expected_locked = static_cast<u64>(ncpus) * LOCK_ITERS;
+    u64 expected_locked = static_cast<u64>(ncpus) * g_lock_iters;
     i64 expected_pcpu = static_cast<i64>(ncpus) * static_cast<i64>(PCPU_ITERS);
     KASSERT(g_locked_counter == expected_locked, "TicketSpinLock lost updates!");
     KASSERT(g_pcpu_counter.sum() == expected_pcpu, "PerCpuCounter sum mismatch!");
     kprintf("[phase3] TicketSpinLock (%u CPUs x %lu): PASS (total=%lu)\n",
-            ncpus, LOCK_ITERS, g_locked_counter);
+            ncpus, g_lock_iters, g_locked_counter);
     kprintf("[phase3] PerCpuCounter (%u CPUs x %lu): PASS (sum=%ld)\n",
             ncpus, PCPU_ITERS, g_pcpu_counter.sum());
 

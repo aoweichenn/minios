@@ -15,9 +15,15 @@ constexpr u64 s_context(u64 hartid) {
 
 }  // namespace
 
+void set_priority(u32 irq, u32 prio) {
+    if (irq > 0 && irq < 128) {
+        reg32(irq * 4ULL) = prio;
+    }
+}
+
 void init_global() {
     // Give UART0 non-zero priority (1) so it can trigger external interrupts once enabled
-    reg32(IRQ_UART0 * 4ULL) = 1;
+    set_priority(IRQ_UART0, 1);
 }
 
 void init_hart(u64 hartid) {

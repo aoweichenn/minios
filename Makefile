@@ -120,6 +120,7 @@ CXX_SRCS := \
 	kernel/fs/epoll.cpp \
 	kernel/net/net.cpp \
 	kernel/net/tcp_socket.cpp \
+	kernel/net/dns_http.cpp \
 	kernel/io/io_uring.cpp \
 	kernel/bpf/minibpf.cpp \
 	kernel/shell/shell.cpp \

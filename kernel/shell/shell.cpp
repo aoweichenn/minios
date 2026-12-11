@@ -88,6 +88,13 @@ constexpr CmdMeta g_cmds[] = {
     {"history",  "history",                     "Show command history"},
     {"clear",    "clear",                       "Clear terminal screen (or Ctrl-L)"},
     {"ping",     "ping [lo|gw|a.b.c.d] [cnt]",  "Send ICMP Echo Request (default gw)"},
+    {"ifconfig", "ifconfig",                    "Show network interfaces, MAC, NAPI & TCP stats"},
+    {"arp",      "arp",                         "Show ARP neighbor cache table"},
+    {"netstat",  "netstat",                     "Show active TCP/UDP sockets, Cwnd & RTO"},
+    {"dns",      "dns <hostname>",              "Resolve domain name via UDP DNS (10.0.2.3:53)"},
+    {"nslookup", "nslookup <hostname>",         "Alias for dns"},
+    {"curl",     "curl [-i|-I] [-o f] <url>",   "Fetch HTTP/1.1 URL over reliable TCP"},
+    {"httpd",    "httpd [port]",                "Start built-in kernel HTTP status server"},
     {"bpf",      "bpf",                         "Show mini-eBPF histogram map with bar chart"},
     {"reboot",   "reboot",                      "Cold reboot via OpenSBI SRST"},
     {"poweroff", "poweroff",                    "Clean shutdown via OpenSBI SRST"},
@@ -946,6 +953,55 @@ bool exec_single(ParsedCmd& pc) {
             }
         }
         kprintf("--- %s ping statistics: %d transmitted, %d received ---\n", label, count, ok);
+    } else if (strcmp(cmd, "ifconfig") == 0) {
+        net::dump_ifconfig();
+    } else if (strcmp(cmd, "arp") == 0) {
+        net::dump_arp();
+    } else if (strcmp(cmd, "netstat") == 0) {
+        net::dump_netstat();
+    } else if (strcmp(cmd, "dns") == 0 || strcmp(cmd, "nslookup") == 0) {
+        if (pc.argc < 2) {
+            kprintf("usage: %s <hostname>\n", cmd);
+        } else {
+            u32 ip = 0;
+            if (net::dns_resolve(pc.argv[1], ip, 300)) {
+                char ip_str[20];
+                net::format_ipv4(ip, ip_str, sizeof(ip_str));
+                kprintf("Name:    %s\nAddress: %s%s%s\n", pc.argv[1], C_GREEN, ip_str, C_RESET);
+            } else {
+                kprintf("%s%s: failed to resolve '%s'%s\n", C_RED, cmd, pc.argv[1], C_RESET);
+            }
+        }
+    } else if (strcmp(cmd, "curl") == 0) {
+        bool show_hdr = false;
+        bool head_only = false;
+        const char* save_raw = nullptr;
+        const char* url = nullptr;
+        for (int i = 1; i < pc.argc; ++i) {
+            if (strcmp(pc.argv[i], "-i") == 0) {
+                show_hdr = true;
+            } else if (strcmp(pc.argv[i], "-I") == 0) {
+                head_only = true;
+            } else if (strcmp(pc.argv[i], "-o") == 0 && i + 1 < pc.argc) {
+                save_raw = pc.argv[++i];
+            } else {
+                url = pc.argv[i];
+            }
+        }
+        if (!url) {
+            kprintf("usage: curl [-i|-I] [-o <file>] <http://host[:port]/path>\n");
+        } else {
+            char save_resolved[MAX_PATH];
+            const char* save_ptr = nullptr;
+            if (save_raw) {
+                resolve_path(save_raw, save_resolved, sizeof(save_resolved));
+                save_ptr = save_resolved;
+            }
+            net::http_get(url, show_hdr, head_only, save_ptr);
+        }
+    } else if (strcmp(cmd, "httpd") == 0) {
+        int port = (pc.argc >= 2) ? parse_uint(pc.argv[1], 8088) : 8088;
+        net::start_httpd(static_cast<u16>(port));
     } else if (strcmp(cmd, "bpf") == 0) {
         cmd_bpf();
     } else if (strcmp(cmd, "reboot") == 0) {

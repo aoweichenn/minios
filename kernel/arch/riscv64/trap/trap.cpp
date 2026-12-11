@@ -6,6 +6,7 @@
 #include "arch/timer.hpp"
 #include "drivers/plic.hpp"
 #include "drivers/uart.hpp"
+#include "drivers/virtio_net.hpp"
 #include "lib/kprintf.hpp"
 #include "lib/panic.hpp"
 #include "mm/vma.hpp"
@@ -92,6 +93,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 if (irq != 0) {
                     if (irq == drivers::plic::IRQ_UART0) {
                         drivers::uart::on_irq();
+                    } else if (irq == drivers::virtio_net::irq_num() && irq != 0) {
+                        drivers::virtio_net::on_irq();
                     } else {
                         kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
                     }

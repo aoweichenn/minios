@@ -26,6 +26,7 @@ struct EpItem {
     bool edge_triggered = false;
     u64 user_data = 0;
     bool in_ready_list = false;
+    bool removed = false;
 
     sched::WaitQueueHead* attached_wq = nullptr;
     sched::WaitEntry wait_entry{};
@@ -62,7 +63,7 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     bool notify = false;
     {
         sync::IrqLockGuard g(ep->lock);
-        if (!item->in_ready_list) {
+        if (!item->removed && !item->in_ready_list) {
             item->in_ready_list = true;
             ep->ready_list.push_back(&item->ready_link);
             notify = true;
@@ -73,29 +74,30 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     }
 }
 
-void ep_detach_item(EpItem* item) {
-    if (item->attached_wq) {
-        item->attached_wq->remove(&item->wait_entry);
-        item->attached_wq = nullptr;
-    }
-    if (item->in_ready_list) {
-        item->ready_link.unlink();
-        item->in_ready_list = false;
-    }
-    if (!item->item_link.empty()) {
-        item->item_link.unlink();
-    }
-}
-
 void ep_close(File* f) {
     auto* ep = static_cast<EventPoll*>(f->priv);
     if (!ep) return;
     f->priv = nullptr;
 
-    while (!ep->items.empty()) {
-        lib::ListHead* n = ep->items.next;
-        EpItem* item = lib::container_of(n, &EpItem::item_link);
-        ep_detach_item(item);
+    for (;;) {
+        EpItem* item = nullptr;
+        {
+            sync::IrqLockGuard g(ep->lock);
+            if (!ep->items.empty()) {
+                item = lib::container_of(ep->items.next, &EpItem::item_link);
+                item->removed = true;
+                if (item->in_ready_list) {
+                    item->ready_link.unlink();
+                    item->in_ready_list = false;
+                }
+                item->item_link.unlink();
+            }
+        }
+        if (!item) break;
+        if (item->attached_wq) {
+            item->attached_wq->remove(&item->wait_entry);
+            item->attached_wq = nullptr;
+        }
         delete item;
     }
     delete ep;
@@ -192,6 +194,7 @@ bool epoll_ctl(File* ep_file, int op, File* target_file, const EpollEvent* ev) {
                 }
             }
             if (found) {
+                found->removed = true;
                 if (found->in_ready_list) {
                     found->ready_link.unlink();
                     found->in_ready_list = false;

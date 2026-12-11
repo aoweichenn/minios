@@ -36,7 +36,8 @@ void buf_emit(void* raw, char c) {
     ++ctx->pos;
 }
 
-void print_unsigned(Sink& sink, u64 value, u32 base, int min_width, char pad_char, bool uppercase) {
+void print_unsigned(Sink& sink, u64 value, u32 base, int min_width, char pad_char,
+                    bool uppercase, bool left_align) {
     const char* digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[32];
     int len = 0;
@@ -50,21 +51,29 @@ void print_unsigned(Sink& sink, u64 value, u32 base, int min_width, char pad_cha
         }
     }
 
-    for (int i = len; i < min_width; ++i) {
-        sink.emit(sink.ctx, pad_char);
+    if (!left_align) {
+        for (int i = len; i < min_width; ++i) {
+            sink.emit(sink.ctx, pad_char);
+        }
     }
+    int orig_len = len;
     while (len > 0) {
         sink.emit(sink.ctx, buf[--len]);
     }
+    if (left_align) {
+        for (int i = orig_len; i < min_width; ++i) {
+            sink.emit(sink.ctx, ' ');
+        }
+    }
 }
 
-void print_signed(Sink& sink, i64 value, int min_width, char pad_char) {
+void print_signed(Sink& sink, i64 value, int min_width, char pad_char, bool left_align) {
     if (value < 0) {
         sink.emit(sink.ctx, '-');
         u64 mag = static_cast<u64>(-(value + 1)) + 1ULL;
-        print_unsigned(sink, mag, 10, min_width > 0 ? min_width - 1 : 0, pad_char, false);
+        print_unsigned(sink, mag, 10, min_width > 0 ? min_width - 1 : 0, pad_char, false, left_align);
     } else {
-        print_unsigned(sink, static_cast<u64>(value), 10, min_width, pad_char, false);
+        print_unsigned(sink, static_cast<u64>(value), 10, min_width, pad_char, false, left_align);
     }
 }
 
@@ -78,11 +87,14 @@ void vformat(Sink& sink, const char* fmt, va_list args) {
         ++p;
         if (*p == '\0') break;
 
+        bool left_align = false;
         char pad_char = ' ';
-        if (*p == '0') {
-            pad_char = '0';
+        while (*p == '-' || *p == '0') {
+            if (*p == '-') left_align = true;
+            else if (*p == '0') pad_char = '0';
             ++p;
         }
+        if (left_align) pad_char = ' ';
 
         int width = 0;
         while (*p >= '0' && *p <= '9') {
@@ -104,35 +116,38 @@ void vformat(Sink& sink, const char* fmt, va_list args) {
             case 's': {
                 const char* s = va_arg(args, const char*);
                 if (!s) s = "(null)";
-                usize len = strlen(s);
-                for (int i = static_cast<int>(len); i < width; ++i) {
-                    sink.emit(sink.ctx, ' ');
+                int len = static_cast<int>(strlen(s));
+                if (!left_align) {
+                    for (int i = len; i < width; ++i) sink.emit(sink.ctx, ' ');
                 }
                 while (*s) sink.emit(sink.ctx, *s++);
+                if (left_align) {
+                    for (int i = len; i < width; ++i) sink.emit(sink.ctx, ' ');
+                }
                 break;
             }
             case 'd':
             case 'i': {
                 i64 val = is_long ? va_arg(args, i64) : static_cast<i64>(va_arg(args, i32));
-                print_signed(sink, val, width, pad_char);
+                print_signed(sink, val, width, pad_char, left_align);
                 break;
             }
             case 'u': {
                 u64 val = is_long ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
-                print_unsigned(sink, val, 10, width, pad_char, false);
+                print_unsigned(sink, val, 10, width, pad_char, false, left_align);
                 break;
             }
             case 'x':
             case 'X': {
                 u64 val = is_long ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
-                print_unsigned(sink, val, 16, width, pad_char, *p == 'X');
+                print_unsigned(sink, val, 16, width, pad_char, *p == 'X', left_align);
                 break;
             }
             case 'p': {
                 u64 val = reinterpret_cast<u64>(va_arg(args, void*));
                 sink.emit(sink.ctx, '0');
                 sink.emit(sink.ctx, 'x');
-                print_unsigned(sink, val, 16, 16, '0', false);
+                print_unsigned(sink, val, 16, 16, '0', false, false);
                 break;
             }
             case '%': {

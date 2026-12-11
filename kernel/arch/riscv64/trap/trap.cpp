@@ -5,6 +5,7 @@
 #include "arch/smp.hpp"
 #include "arch/timer.hpp"
 #include "drivers/plic.hpp"
+#include "drivers/uart.hpp"
 #include "lib/kprintf.hpp"
 #include "lib/panic.hpp"
 #include "mm/vma.hpp"
@@ -89,7 +90,11 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case IRQ_S_EXT: {
                 u32 irq = drivers::plic::claim(cpu.hartid);
                 if (irq != 0) {
-                    kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    if (irq == drivers::plic::IRQ_UART0) {
+                        drivers::uart::on_irq();
+                    } else {
+                        kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    }
                     drivers::plic::complete(cpu.hartid, irq);
                 }
                 break;

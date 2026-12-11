@@ -1,5 +1,10 @@
 #include "drivers/uart.hpp"
 
+#include "arch/csr.hpp"
+#include "arch/percpu.hpp"
+#include "drivers/plic.hpp"
+#include "sync/spinlock.hpp"
+
 namespace drivers::uart {
 
 namespace {
@@ -12,15 +17,35 @@ constexpr usize REG_FCR = 0x02;  // FIFO Control Register (write)
 constexpr usize REG_LCR = 0x03;  // Line Control Register
 constexpr usize REG_LSR = 0x05;  // Line Status Register
 
-constexpr u8 LCR_EIGHT_BITS = 0x03;
-constexpr u8 LCR_BAUD_LATCH = 0x80;
+constexpr u8 IER_RX_ENABLE   = 0x01;
+constexpr u8 LCR_EIGHT_BITS  = 0x03;
+constexpr u8 LCR_BAUD_LATCH  = 0x80;
 constexpr u8 FCR_FIFO_ENABLE = 0x01;
 constexpr u8 FCR_FIFO_CLEAR  = 0x06;
 constexpr u8 LSR_RX_READY    = 0x01;
 constexpr u8 LSR_TX_IDLE     = 0x20;
 
+// Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops on paste!)
+constexpr usize RX_RING_CAP = 1024;
+sync::IrqSpinLock g_rx_lock;
+u8    g_rx_ring[RX_RING_CAP];
+usize g_rx_head = 0;
+usize g_rx_tail = 0;
+usize g_rx_count = 0;
+
 inline volatile u8& reg(usize offset) {
     return *reinterpret_cast<volatile u8*>(BASE_ADDR + offset);
+}
+
+void drain_hw_fifo_locked() {
+    while ((reg(REG_LSR) & LSR_RX_READY) != 0) {
+        u8 ch = reg(REG_RBR);
+        if (g_rx_count < RX_RING_CAP) {
+            g_rx_ring[g_rx_tail] = ch;
+            g_rx_tail = (g_rx_tail + 1) % RX_RING_CAP;
+            ++g_rx_count;
+        }
+    }
 }
 
 }  // namespace
@@ -41,6 +66,23 @@ void init() {
     reg(REG_FCR) = FCR_FIFO_ENABLE | FCR_FIFO_CLEAR;
 }
 
+void enable_rx_irq() {
+    u64 hartid = arch::current_cpu().hartid;
+    plic::init_global();
+    plic::init_hart(hartid);
+    plic::enable_irq(hartid, plic::IRQ_UART0);
+    arch::write_sie(arch::read_sie() | arch::SIE_SEIE);
+
+    sync::IrqLockGuard g(g_rx_lock);
+    drain_hw_fifo_locked();
+    reg(REG_IER) = IER_RX_ENABLE;
+}
+
+void on_irq() {
+    sync::IrqLockGuard g(g_rx_lock);
+    drain_hw_fifo_locked();
+}
+
 void putc(char c) {
     if (c == '\n') {
         while ((reg(REG_LSR) & LSR_TX_IDLE) == 0) {}
@@ -57,10 +99,15 @@ void puts(const char* s) {
 }
 
 int getc() {
-    if ((reg(REG_LSR) & LSR_RX_READY) == 0) {
+    sync::IrqLockGuard g(g_rx_lock);
+    drain_hw_fifo_locked();
+    if (g_rx_count == 0) {
         return -1;
     }
-    return static_cast<int>(reg(REG_RBR));
+    u8 ch = g_rx_ring[g_rx_head];
+    g_rx_head = (g_rx_head + 1) % RX_RING_CAP;
+    --g_rx_count;
+    return static_cast<int>(ch);
 }
 
 }  // namespace drivers::uart

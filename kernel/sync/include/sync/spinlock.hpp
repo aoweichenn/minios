@@ -57,6 +57,18 @@ class IrqSpinLock {
         return was_enabled;
     }
 
+    bool try_lock_irqsave(bool &was_enabled) {
+        was_enabled = arch::irq_enabled();
+        arch::disable_irq();
+        if (lock_.try_lock()) {
+            return true;
+        }
+        if (was_enabled) {
+            arch::enable_irq();
+        }
+        return false;
+    }
+
     void unlock_irqrestore(bool was_enabled) {
         lock_.unlock();
         if (was_enabled) {

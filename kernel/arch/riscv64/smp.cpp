@@ -25,6 +25,10 @@ namespace {
 lib::Atomic<u32> g_online_count{1};
 lib::Atomic<bool> g_cpu_online[MAX_CPUS];
 lib::Atomic<u64> g_ipi_counts[MAX_CPUS];
+lib::Atomic<u64> g_tlb_total_shootdowns{0};
+lib::Atomic<u64> g_tlb_targeted_shootdowns{0};
+lib::Atomic<u64> g_tlb_remote_ipis_sent{0};
+lib::Atomic<u64> g_tlb_remote_ipis_saved{0};
 
 // Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler
 // takes over
@@ -146,18 +150,73 @@ void broadcast_ipi() {
 }
 
 void tlb_shootdown_all(vaddr_t start_va, u64 size) {
-    arch::sfence_vma();
+    if (size == PAGE_SIZE) {
+        arch::sfence_vma_addr(start_va);
+    } else {
+        arch::sfence_vma();
+    }
     u64 self = arch::current_cpu().cpu_index;
     u64 mask = 0;
+    u64 peers = 0;
     u32 n = online_cpus();
     for (u32 i = 0; i < n; ++i) {
         if (i != self && is_online(i)) {
             mask |= (1ULL << i);
+            ++peers;
         }
     }
+    g_tlb_total_shootdowns.fetch_add(1, lib::MemoryOrder::Relaxed);
     if (mask != 0) {
+        g_tlb_remote_ipis_sent.fetch_add(peers, lib::MemoryOrder::Relaxed);
         sbi::remote_sfence_vma(mask, 0, start_va, size);
     }
+}
+
+void tlb_shootdown_mask(u64 cpu_mask, vaddr_t start_va, u64 size) {
+    if (size == PAGE_SIZE) {
+        arch::sfence_vma_addr(start_va);
+    } else {
+        arch::sfence_vma();
+    }
+    u64 self = arch::current_cpu().cpu_index;
+    u64 target_mask = 0;
+    u64 all_peers = 0;
+    u64 targets = 0;
+    u32 n = online_cpus();
+    for (u32 i = 0; i < n; ++i) {
+        if (i != self && is_online(i)) {
+            ++all_peers;
+            if ((cpu_mask & (1ULL << i)) != 0) {
+                target_mask |= (1ULL << i);
+                ++targets;
+            }
+        }
+    }
+    g_tlb_total_shootdowns.fetch_add(1, lib::MemoryOrder::Relaxed);
+    g_tlb_targeted_shootdowns.fetch_add(1, lib::MemoryOrder::Relaxed);
+    if (targets > 0) {
+        g_tlb_remote_ipis_sent.fetch_add(targets, lib::MemoryOrder::Relaxed);
+    }
+    if (all_peers > targets) {
+        g_tlb_remote_ipis_saved.fetch_add(all_peers - targets,
+                                          lib::MemoryOrder::Relaxed);
+    }
+    if (target_mask != 0) {
+        sbi::remote_sfence_vma(target_mask, 0, start_va, size);
+    }
+}
+
+TlbStats tlb_stats() {
+    return TlbStats{
+        .total_shootdowns =
+            g_tlb_total_shootdowns.load(lib::MemoryOrder::Relaxed),
+        .targeted_shootdowns =
+            g_tlb_targeted_shootdowns.load(lib::MemoryOrder::Relaxed),
+        .remote_ipis_sent =
+            g_tlb_remote_ipis_sent.load(lib::MemoryOrder::Relaxed),
+        .remote_ipis_saved =
+            g_tlb_remote_ipis_saved.load(lib::MemoryOrder::Relaxed),
+    };
 }
 
 void on_ipi() {

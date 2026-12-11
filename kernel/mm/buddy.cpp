@@ -275,6 +275,37 @@ u32 put_page(paddr_t pa) {
     return prev - 1;
 }
 
+u32 put_huge_page(paddr_t pa) {
+    Page *page = pa_to_page(pa);
+    KASSERT(page != nullptr, "put_huge_page invalid physical address");
+    u32 prev = page->refcount.fetch_sub(1, lib::MemoryOrder::AcqRel);
+    KASSERT(prev > 0, "put_huge_page refcount underflow");
+    if (prev == 1) {
+        page->flags &= ~PAGE_FLAG_HUGE;
+        free_pages(pa, 9);
+        return 0;
+    }
+    return prev - 1;
+}
+
+void split_compound_huge_page(paddr_t pa) {
+    Page *head = pa_to_page(pa);
+    KASSERT(head != nullptr, "split_compound_huge_page invalid pa");
+    arch::IrqGuard irq_guard;
+    g_lock.lock();
+    u32 refs = head->refcount.load(lib::MemoryOrder::Acquire);
+    if (refs == 0) {
+        refs = 1;
+    }
+    for (usize i = 0; i < 512; ++i) {
+        Page *p = head + i;
+        p->order = 0;
+        p->flags &= ~PAGE_FLAG_HUGE;
+        p->refcount.store(refs, lib::MemoryOrder::Release);
+    }
+    g_lock.unlock();
+}
+
 paddr_t ram_base() { return g_ram_base; }
 u64 ram_size() { return g_ram_size; }
 paddr_t reserved_end() { return g_reserved_end; }

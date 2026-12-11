@@ -27,6 +27,10 @@ constexpr u64 SYS_UNLINK = 18;
 constexpr u64 SYS_READDIR = 19;
 constexpr u64 SYS_EXECVE = 20;
 constexpr u64 SYS_SYSINFO = 21;
+constexpr u64 SYS_MPROTECT = 22;
+constexpr u64 SYS_BRK = 23;
+constexpr u64 SYS_MMAP_FILE = 24;
+constexpr u64 SYS_MMAP_HUGE = 25;
 
 // SYS_SYSINFO sub-commands (a0 = op)
 constexpr u64 SYSINFO_PS = 0;

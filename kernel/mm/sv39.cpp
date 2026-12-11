@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <mm/buddy.hpp>
+#include <mm/vmscan.hpp>
 
 extern "C" {
 extern char __text_start[];
@@ -120,9 +121,14 @@ void destroy_user_page_table(PageTable *root) {
                         u64 pte0 = l0->entries[i0];
                         if ((pte0 & PTE_V) && (pte0 & PTE_U)) {
                             buddy::put_page(pte_to_pa(pte0));
+                        } else if (is_swap_pte(pte0)) {
+                            vmscan::swap_free_slot(swap_pte_slot(pte0));
                         }
                     }
                     buddy::free_page(reinterpret_cast<paddr_t>(l0));
+                } else if ((pte1 & PTE_U) != 0) {
+                    // User 2 MiB Level-1 HugePage
+                    buddy::put_huge_page(pte_to_pa(pte1));
                 }
             }
             buddy::free_page(reinterpret_cast<paddr_t>(l1));
@@ -181,6 +187,60 @@ u64 *lookup_pte(PageTable *root, vaddr_t va) {
     return pte;
 }
 
+u64 *lookup_pte_raw(PageTable *root, vaddr_t va, int *out_level) {
+    if (!root)
+        return nullptr;
+    PageTable *pt = root;
+    for (int level = 2; level > 0; --level) {
+        u64 &pte = pt->entries[vpn(va, level)];
+        if ((pte & PTE_V) == 0) {
+            return nullptr;
+        }
+        if (pte_is_leaf(pte)) {
+            if (out_level)
+                *out_level = level;
+            return &pte;
+        }
+        pt = reinterpret_cast<PageTable *>(pte_to_pa(pte));
+    }
+    if (out_level)
+        *out_level = 0;
+    return &pt->entries[vpn(va, 0)];
+}
+
+bool split_huge_page(PageTable *root, vaddr_t va) {
+    if (!root)
+        return false;
+    vaddr_t mega_va = va & ~(MEGAPAGE_SIZE - 1ULL);
+    int level = 0;
+    u64 *pte1 = lookup_pte_raw(root, mega_va, &level);
+    if (!pte1 || level != 1 || (*pte1 & PTE_V) == 0 || !pte_is_leaf(*pte1)) {
+        return false;
+    }
+
+    paddr_t l0_pa = buddy::alloc_page(/*zeroed=*/true);
+    if (l0_pa == 0) {
+        return false;
+    }
+
+    paddr_t base_pa = pte_to_pa(*pte1);
+    u64 flags = *pte1 & 0x3FFULL;
+
+    // Convert single compound order-9 HugePage into 512 independent order-0
+    // pages inheriting the head page's refcount!
+    buddy::split_compound_huge_page(base_pa);
+
+    auto *l0 = reinterpret_cast<PageTable *>(l0_pa);
+    for (usize i = 0; i < 512; ++i) {
+        l0->entries[i] = pa_to_pte(base_pa + i * PAGE_SIZE, flags);
+    }
+
+    // Atomically swap Level-1 leaf for non-leaf pointer to the new Level-0 PT
+    *pte1 = pa_to_pte(l0_pa, PTE_V);
+    arch::sfence_vma();
+    return true;
+}
+
 bool translate(const PageTable *root, vaddr_t va, paddr_t &out_pa,
                u64 *out_flags) {
     const PageTable *pt = root;
@@ -213,13 +273,47 @@ bool clone_user_cow(PageTable *dst, PageTable *src) {
 
         auto *src_l1 = reinterpret_cast<PageTable *>(pte_to_pa(pte2));
         for (usize i1 = 0; i1 < 512; ++i1) {
-            u64 pte1 = src_l1->entries[i1];
-            if ((pte1 & PTE_V) == 0 || pte_is_leaf(pte1))
+            u64 &pte1 = src_l1->entries[i1];
+            if ((pte1 & PTE_V) == 0)
                 continue;
+            if (pte_is_leaf(pte1)) {
+                if ((pte1 & PTE_U) == 0)
+                    continue;
+                // Share 2 MiB HugePage read-only + PTE_COW across fork!
+                if ((pte1 & PTE_W) != 0) {
+                    pte1 = (pte1 & ~PTE_W) | PTE_COW;
+                }
+                paddr_t mega_pa = pte_to_pa(pte1);
+                u64 flags = pte1 & 0x3FFULL;
+                vaddr_t mega_va =
+                    (static_cast<u64>(i2) << 30) | (static_cast<u64>(i1) << 21);
+                buddy::get_page(mega_pa);
+                if (!map_megapage(dst, mega_va, mega_pa, flags)) {
+                    buddy::put_huge_page(mega_pa);
+                    return false;
+                }
+                continue;
+            }
 
             auto *src_l0 = reinterpret_cast<PageTable *>(pte_to_pa(pte1));
             for (usize i0 = 0; i0 < 512; ++i0) {
                 u64 &src_pte = src_l0->entries[i0];
+                vaddr_t va = (static_cast<u64>(i2) << 30) |
+                             (static_cast<u64>(i1) << 21) |
+                             (static_cast<u64>(i0) << 12);
+                if (is_swap_pte(src_pte)) {
+                    // Preserve swapped-out cold pages across fork without
+                    // swapping in!
+                    u64 slot = swap_pte_slot(src_pte);
+                    vmscan::swap_dup_slot(slot);
+                    u64 *dst_pte = walk(dst, va, 0, /*alloc=*/true);
+                    if (!dst_pte) {
+                        vmscan::swap_free_slot(slot);
+                        return false;
+                    }
+                    *dst_pte = src_pte;
+                    continue;
+                }
                 if ((src_pte & PTE_V) == 0 || (src_pte & PTE_U) == 0) {
                     continue;
                 }
@@ -232,9 +326,6 @@ bool clone_user_cow(PageTable *dst, PageTable *src) {
 
                 paddr_t page_pa = pte_to_pa(src_pte);
                 u64 flags = src_pte & 0x3FFULL;
-                vaddr_t va = (static_cast<u64>(i2) << 30) |
-                             (static_cast<u64>(i1) << 21) |
-                             (static_cast<u64>(i0) << 12);
 
                 buddy::get_page(page_pa);
                 if (!map_page(dst, va, page_pa, flags)) {

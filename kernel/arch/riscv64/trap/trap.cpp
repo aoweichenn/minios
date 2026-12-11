@@ -176,6 +176,17 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame *tf) {
 
     --cpu.irq_depth;
 
+    // Deliver fatal OOM SIGKILL on return to U-Mode (Linux fatal_signal_pending
+    // check)
+    if ((tf->sstatus & SSTATUS_SPP) == 0 && cpu.irq_depth == 0) {
+        sched::Task *cur = sched::current();
+        if (cur && cur->oom_killed.load(lib::MemoryOrder::Acquire)) {
+            kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n",
+                    cur->pid, cur->name);
+            sched::exit_current(-9);
+        }
+    }
+
     // Preempt safely on exit of outermost interrupt if timer slice expired
     if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {
         sched::preempt_schedule();

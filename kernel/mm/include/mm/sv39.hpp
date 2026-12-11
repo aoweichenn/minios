@@ -5,15 +5,16 @@
 namespace mm::sv39 {
 
 // RISC-V Sv39 Page Table Entry (PTE) flags
-constexpr u64 PTE_V = 1ULL << 0;   // Valid
-constexpr u64 PTE_R = 1ULL << 1;   // Readable
-constexpr u64 PTE_W = 1ULL << 2;   // Writable
-constexpr u64 PTE_X = 1ULL << 3;   // Executable
-constexpr u64 PTE_U = 1ULL << 4;   // User-accessible (U-Mode)
-constexpr u64 PTE_G = 1ULL << 5;   // Global mapping
-constexpr u64 PTE_A = 1ULL << 6;   // Accessed
-constexpr u64 PTE_D = 1ULL << 7;   // Dirty
-constexpr u64 PTE_COW = 1ULL << 8; // RSW bit 8: Copy-on-Write software marker
+constexpr u64 PTE_V = 1ULL << 0;    // Valid
+constexpr u64 PTE_R = 1ULL << 1;    // Readable
+constexpr u64 PTE_W = 1ULL << 2;    // Writable
+constexpr u64 PTE_X = 1ULL << 3;    // Executable
+constexpr u64 PTE_U = 1ULL << 4;    // User-accessible (U-Mode)
+constexpr u64 PTE_G = 1ULL << 5;    // Global mapping
+constexpr u64 PTE_A = 1ULL << 6;    // Accessed
+constexpr u64 PTE_D = 1ULL << 7;    // Dirty
+constexpr u64 PTE_COW = 1ULL << 8;  // RSW bit 8: Copy-on-Write software marker
+constexpr u64 PTE_SWAP = 1ULL << 9; // RSW bit 9: Swapped-out PTE (PTE_V == 0)
 
 constexpr u64 SATP_MODE_SV39 = 8ULL << 60;
 constexpr u64 MEGAPAGE_SIZE =
@@ -37,6 +38,16 @@ inline u64 pa_to_pte(paddr_t pa, u64 flags) {
 inline bool pte_is_leaf(u64 pte) {
     return (pte & (PTE_R | PTE_W | PTE_X)) != 0;
 }
+
+inline u64 make_swap_pte(u64 swap_slot) {
+    return ((swap_slot + 1ULL) << 10) | PTE_SWAP;
+}
+
+inline bool is_swap_pte(u64 pte) {
+    return (pte & PTE_V) == 0 && (pte & PTE_SWAP) != 0;
+}
+
+inline u64 swap_pte_slot(u64 pte) { return (pte >> 10) - 1ULL; }
 
 struct alignas(PAGE_SIZE) PageTable {
     u64 entries[512];
@@ -77,6 +88,14 @@ paddr_t unmap_page(PageTable *root, vaddr_t va);
 
 // Look up the pointer to a leaf PTE for `va` (returns nullptr if not mapped)
 u64 *lookup_pte(PageTable *root, vaddr_t va);
+
+// Look up raw PTE pointer (including Swap PTEs with PTE_V == 0 and Level-1/2
+// huge leaves); sets *out_level to 0 (4 KiB), 1 (2 MiB), or 2 (1 GiB).
+u64 *lookup_pte_raw(PageTable *root, vaddr_t va, int *out_level = nullptr);
+
+// Split a 2 MiB Level-1 user megapage leaf at `va` into 512 x 4 KiB Level-0
+// PTEs (splitting the underlying order-9 compound page into 512 order-0 pages)
+bool split_huge_page(PageTable *root, vaddr_t va);
 
 // Software page-table walk: translate `va` -> `pa` (supports both 4 KiB and 2
 // MiB leaves)

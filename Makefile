@@ -104,6 +104,8 @@ CXX_SRCS := \
 	kernel/mm/buddy.cpp \
 	kernel/mm/sv39.cpp \
 	kernel/mm/slub.cpp \
+	kernel/mm/vmscan.cpp \
+	kernel/mm/kasan.cpp \
 	kernel/mm/vma.cpp \
 	kernel/mm/mm.cpp \
 	kernel/sync/rcu.cpp \

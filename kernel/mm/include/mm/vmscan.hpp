@@ -1,0 +1,133 @@
+#pragma once
+
+#include <lib/types.hpp>
+
+namespace sched {
+struct Task;
+}
+
+namespace mm {
+
+struct MmStruct;
+
+struct VmScanStats {
+    u64 active_pages;
+    u64 inactive_pages;
+    u64 rmap_entries;
+    u64 pte_a_refreshes;
+    u64 lru_demotions;
+    u64 lru_promotions;
+    u64 swap_outs;
+    u64 swap_ins;
+    u64 swap_used_slots;
+    u64 swap_total_slots;
+    u64 zswap_compressed_pages;
+    u64 zswap_total_compressed;
+    u64 zswap_stored_bytes;
+    u64 oom_kills;
+    u64 huge_allocs;
+    u64 huge_splits;
+    u64 file_mmap_faults;
+    u64 mprotect_calls;
+    u64 wmark_min;
+    u64 wmark_low;
+    u64 wmark_high;
+};
+
+struct OomCandidate {
+    sched::Task *task = nullptr;
+    u32 pid = 0;
+    u64 score = 0;
+};
+
+namespace vmscan {
+
+// Initialize Active/Inactive LRU, rmap hash table, zswap/swap backing pool,
+// and compute Linux-style memory watermarks (min/low/high).
+void init();
+
+// ---------------------------------------------------------------------------
+// Reverse Mapping (rmap) & Active/Inactive LRU Tracking
+// ---------------------------------------------------------------------------
+
+// Register a (mm, va) -> pa anonymous user page mapping into rmap & Active LRU
+void rmap_add(paddr_t pa, MmStruct *mm, vaddr_t va);
+
+// Remove a single (mm, va) mapping from rmap (drops TrackedPage when last
+// mapping disappears)
+void rmap_remove(paddr_t pa, MmStruct *mm, vaddr_t va);
+
+// Remove ALL rmap entries belonging to `mm` (must be called by mm_destroy
+// before freeing MmStruct)
+void rmap_remove_all_mm(MmStruct *mm);
+
+// ---------------------------------------------------------------------------
+// Swap-Out / Swap-In Subsystem (RLE zswap + pre-reserved Swap Arena)
+// ---------------------------------------------------------------------------
+
+// Allocate a free swap slot (returns -1 if swap space full)
+i64 swap_alloc_slot();
+
+// Increment reference count of a swap slot (used when COW-forking a swapped-out
+// PTE)
+void swap_dup_slot(u64 slot);
+
+// Decrement reference count of a swap slot (frees slot storage when refcount
+// hits 0)
+void swap_free_slot(u64 slot);
+
+// Write a 4 KiB physical page into `slot` (attempts RLE zswap compression
+// first, falling back to pre-reserved 4 KiB swap frame)
+bool swap_write(u64 slot, paddr_t src_pa);
+
+// Restore a 4 KiB physical page from `slot` into `dst_pa` (byte-exact)
+bool swap_read(u64 slot, paddr_t dst_pa);
+
+// Note a successful swap-in event for /proc/vmstat telemetry
+void note_swap_in();
+
+// ---------------------------------------------------------------------------
+// Active/Inactive Dual-List LRU Aging & Reclaim (kswapd / Direct Reclaim)
+// ---------------------------------------------------------------------------
+
+// Scan up to `max_scan` pages from Active LRU tail:
+// - If hardware PTE_A is set: clear PTE_A and rotate to Active head
+// - If PTE_A is clear: demote to Inactive LRU head
+usize shrink_active_list(usize max_scan = 32);
+
+// Scan Inactive LRU tail to reclaim up to `target_reclaim` pages:
+// - If PTE_A is set: promote back to Active LRU head
+// - Otherwise: swap out to Swap store, replace all rmap PTEs with Swap PTEs,
+//   shoot down TLBs via mm_cpumask, and release physical page to Buddy!
+usize shrink_inactive_list(usize target_reclaim = 16);
+
+// Combined reclaim entry point (shrinks Page Cache + Active/Inactive LRU)
+usize reclaim_pages(usize target_pages);
+
+// Watermark check: returns true if free pages < wmark_low
+bool below_low_watermark();
+
+// ---------------------------------------------------------------------------
+// OOM Killer (Linux oom_badness scoring)
+// ---------------------------------------------------------------------------
+
+// Score a task for OOM selection (0 = immune: idle, PID 1, kernel thread,
+// Zombie)
+u64 oom_badness(const sched::Task *task);
+
+// Select highest-badness user process across all live tasks
+OomCandidate select_oom_victim();
+
+// Mark selected victim with SIGKILL (`oom_killed = true`) and wake it up
+bool oom_kill_victim(OomCandidate *out_victim = nullptr);
+
+// Global Deep-MM telemetry hooks for /proc/vmstat
+void note_huge_alloc();
+void note_huge_split();
+void note_file_fault();
+void note_mprotect();
+
+VmScanStats stats();
+
+} // namespace vmscan
+} // namespace mm

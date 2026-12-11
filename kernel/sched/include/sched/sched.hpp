@@ -62,10 +62,11 @@ void on_timer_tick();
 // Preemption hook invoked at safe exit of outermost IRQ in trap_dispatch()
 void preempt_schedule();
 
-// Introspection helpers (used by /proc/stat & shell `ps`)
+// Introspection helpers (used by /proc/stat, shell `ps`, and OOM Killer)
 u64 total_tasks();
 u64 total_switches();
 void dump_ps();
+void for_each_task(void (*fn)(Task *task, void *ctx), void *ctx);
 
 // Phase 4 multi-core EEVDF/CFS + WaitQueue + Work-Stealing verification suite
 void run_selftests();

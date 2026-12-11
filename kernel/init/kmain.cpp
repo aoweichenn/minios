@@ -267,6 +267,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa,
     // OverlayFS, install /bin U-Mode ELF64 binaries & test
     fs::init();
     proc::syscall::install_user_binaries();
+    mm::run_deep_mm_selftests();
     fs::run_phase6_selftests();
 
     // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD

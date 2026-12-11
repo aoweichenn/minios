@@ -15,6 +15,7 @@ constexpr u8 PAGE_FLAG_RESERVED = 1U << 1;
 constexpr u8 PAGE_FLAG_SLAB = 1U << 2;
 constexpr u8 PAGE_FLAG_DIRTY = 1U << 3;
 constexpr u8 PAGE_FLAG_PINNED = 1U << 4;
+constexpr u8 PAGE_FLAG_HUGE = 1U << 5; // Head of a 2 MiB (order-9) HugePage
 
 // Per-physical-page descriptor (analogous to Linux `struct page`).
 struct Page {
@@ -64,10 +65,14 @@ inline void free_page(paddr_t pa) { free_pages(pa, 0); }
 Page *pa_to_page(paddr_t pa);
 paddr_t page_to_pa(const Page *page);
 
-// Page reference counting (used by COW fork & Page Cache)
+// Page reference counting (used by COW fork, Page Cache & HugePages)
 u32 get_page(paddr_t pa);
 u32 put_page(
     paddr_t pa); // Frees the page automatically when refcount drops to 0
+u32 put_huge_page(paddr_t pa); // Decrements order-9 2 MiB HugePage refcount
+// Convert a single order-9 compound 2 MiB HugePage into 512 independent order-0
+// 4 KiB pages (each inheriting the head page's refcount).
+void split_compound_huge_page(paddr_t pa);
 
 // Query physical RAM bounds and live allocator statistics
 paddr_t ram_base();

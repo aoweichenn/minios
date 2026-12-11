@@ -272,7 +272,11 @@ void schedule_irqoff(bool prev_stays_runnable) {
     rq.prev_to_finish = prev;
     ++rq.switches;
 
-    // Switch address space if moving between kernel/user tasks
+    // Switch address space if moving between kernel/user tasks & record
+    // mm_cpumask
+    if (next->mm != nullptr) {
+        next->mm->cpu_mask.fetch_or(1ULL << cpu, lib::MemoryOrder::AcqRel);
+    }
     u64 target_satp = (next->mm != nullptr)
                           ? mm::sv39::make_satp(next->mm->page_table)
                           : mm::sv39::kernel_satp();
@@ -945,6 +949,17 @@ void dump_ps() {
                                                              : "ZOMBIE  ";
         kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", t->pid, t->ppid,
                 t->last_cpu, st, t->weight, t->runtime_ticks, t->name);
+    }
+}
+
+void for_each_task(void (*fn)(Task *task, void *ctx), void *ctx) {
+    if (!fn)
+        return;
+    sync::IrqLockGuard g(g_all_tasks_lock);
+    for (lib::ListHead *cur = g_all_tasks.next; cur != &g_all_tasks;
+         cur = cur->next) {
+        Task *t = lib::container_of(cur, &Task::all_link);
+        fn(t, ctx);
     }
 }
 

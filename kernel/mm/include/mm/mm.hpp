@@ -13,4 +13,12 @@ dtb::SystemInfo init(paddr_t dtb_pa);
 // C++ new/delete)
 void run_selftests();
 
+// Run Topic B Deep Memory Management verification suite:
+//   B1: rmap + Active/Inactive PTE_A LRU + zswap/Swap-Out/In + OOM scoring
+//   B2: File-backed zero-copy mmap + 2 MiB HugePage + split_huge_page +
+//       mprotect (W^X) + brk + mm_cpumask targeted TLB shootdown
+//   B3: Mini-KASAN (Front/Rear OOB + Quarantine UAF + Double-Free) +
+//       /proc/vmstat
+void run_deep_mm_selftests();
+
 } // namespace mm

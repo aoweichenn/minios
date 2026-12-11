@@ -83,6 +83,8 @@ struct Task {
     // User-space resources (Phase 5 & Phase 6)
     mm::MmStruct *mm = nullptr;
     fs::FdTable *fd_table = nullptr;
+    i32 oom_score_adj = 0; // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    lib::Atomic<bool> oom_killed{false};
 
     // Intrusive list links
     lib::ListHead rq_link{};    // Per-CPU RunQueue link

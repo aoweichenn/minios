@@ -11,6 +11,11 @@ struct MmStruct;
 namespace fs {
 class FdTable;
 }
+namespace proc {
+struct PidNamespace;
+struct MountNamespace;
+struct Cgroup;
+} // namespace proc
 
 namespace sched {
 
@@ -63,6 +68,7 @@ struct Task {
     i32 exit_code = 0;
 
     // EEVDF / CFS scheduling attributes
+    u64 base_weight = NICE_0_WEIGHT;
     u64 weight = NICE_0_WEIGHT;
     u64 vruntime = 0;
     u64 vdeadline = 0;
@@ -80,9 +86,13 @@ struct Task {
     ThreadEntryFn entry_fn = nullptr;
     void *entry_arg = nullptr;
 
-    // User-space resources (Phase 5 & Phase 6)
+    // User-space resources (Phase 5 & Phase 6) & Container isolation (Topic C3)
     mm::MmStruct *mm = nullptr;
     fs::FdTable *fd_table = nullptr;
+    proc::PidNamespace *pid_ns = nullptr;
+    u32 ns_pid = 0;
+    proc::MountNamespace *mnt_ns = nullptr;
+    proc::Cgroup *cgroup = nullptr;
     i32 oom_score_adj = 0; // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
     lib::Atomic<bool> oom_killed{false};
 

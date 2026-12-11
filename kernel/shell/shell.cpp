@@ -10,6 +10,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <net/net.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 
 namespace shell {
@@ -101,6 +102,8 @@ constexpr CmdMeta g_cmds[] = {
      "Fetch HTTP/1.1 URL over reliable TCP"},
     {"httpd", "httpd [port]", "Start built-in kernel HTTP status server"},
     {"bpf", "bpf", "Show mini-eBPF histogram map with bar chart"},
+    {"run_container", "run_container [name]",
+     "Launch isolated container (PID NS=1 + OverlayFS + Cgroup v2)"},
     {"reboot", "reboot", "Cold reboot via OpenSBI SRST"},
     {"poweroff", "poweroff", "Clean shutdown via OpenSBI SRST"},
     {"exit", "exit", "Exit interactive shell & poweroff"},
@@ -1119,6 +1122,9 @@ bool exec_single(ParsedCmd &pc) {
         net::start_httpd(static_cast<u16>(port));
     } else if (strcmp(cmd, "bpf") == 0) {
         cmd_bpf();
+    } else if (strcmp(cmd, "run_container") == 0) {
+        const char *name = (pc.argc >= 2) ? pc.argv[1] : "box0";
+        proc::container::run_container_demo(name, 16, 20, true);
     } else if (strcmp(cmd, "reboot") == 0) {
         kprintf("%s[minios] Rebooting via OpenSBI SRST...%s\n", C_YELLOW,
                 C_RESET);

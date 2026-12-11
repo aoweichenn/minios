@@ -46,6 +46,7 @@ constexpr u64 SYSINFO_BPF_GET = 9;
 constexpr u64 SYSINFO_UPTIME = 10;
 constexpr u64 SYSINFO_POWEROFF = 11;
 constexpr u64 SYSINFO_REBOOT = 12;
+constexpr u64 SYSINFO_CONTAINER = 13;
 
 // ABI-shared structs between kernel and U-Mode user programs
 struct UserStat {

@@ -62,6 +62,7 @@ constexpr uint64_t SYSINFO_BPF_GET = 9;
 constexpr uint64_t SYSINFO_UPTIME = 10;
 constexpr uint64_t SYSINFO_POWEROFF = 11;
 constexpr uint64_t SYSINFO_REBOOT = 12;
+constexpr uint64_t SYSINFO_CONTAINER = 13;
 
 constexpr uint32_t PROT_READ = 1U << 0;
 constexpr uint32_t PROT_WRITE = 1U << 1;

@@ -11,6 +11,8 @@
 #include <lib/panic.hpp>
 #include <mm/slub.hpp>
 #include <mm/sv39.hpp>
+#include <sync/mcs_lock.hpp>
+#include <sync/mpmc_ring.hpp>
 #include <sync/percpu_counter.hpp>
 #include <sync/rcu.hpp>
 #include <sync/seqlock.hpp>
@@ -330,6 +332,50 @@ void rcu_reader_worker(u64) {
     }
 }
 
+// Test 5 state (Topic C2): MCS Queue SpinLock & Lock-Free MPMC Bounded Ring
+sync::McsSpinLock g_mcs_lock;
+volatile u64 g_mcs_counter = 0;
+u64 g_mcs_iters = 5'000;
+sync::MpmcRing<u64, 64> g_mpmc_ring;
+lib::Atomic<u64> g_mpmc_pushed_sum{0};
+lib::Atomic<u64> g_mpmc_popped_sum{0};
+lib::Atomic<u64> g_mpmc_popped_cnt{0};
+constexpr u64 MPMC_PER_CPU = 256;
+
+void mcs_worker(u64) {
+    u64 iters = g_mcs_iters;
+    for (u64 i = 0; i < iters; ++i) {
+        sync::McsLockGuard guard(g_mcs_lock);
+        g_mcs_counter = g_mcs_counter + 1;
+    }
+}
+
+void mpmc_worker(u64 cpu_idx) {
+    u64 base = (cpu_idx + 1ULL) * 10000ULL;
+    u64 pushed = 0;
+    u64 popped_sum = 0;
+    u64 popped_cnt = 0;
+    while (pushed < MPMC_PER_CPU) {
+        u64 val = base + pushed + 1ULL;
+        if (g_mpmc_ring.try_push(val)) {
+            g_mpmc_pushed_sum.fetch_add(val, lib::MemoryOrder::Relaxed);
+            ++pushed;
+        }
+        u64 out = 0;
+        if (g_mpmc_ring.try_pop(out)) {
+            popped_sum += out;
+            ++popped_cnt;
+        }
+    }
+    u64 out = 0;
+    while (g_mpmc_ring.try_pop(out)) {
+        popped_sum += out;
+        ++popped_cnt;
+    }
+    g_mpmc_popped_sum.fetch_add(popped_sum, lib::MemoryOrder::Relaxed);
+    g_mpmc_popped_cnt.fetch_add(popped_cnt, lib::MemoryOrder::Relaxed);
+}
+
 } // namespace
 
 void run_selftests() {
@@ -341,9 +387,11 @@ void run_selftests() {
     g_lock_iters = (ncpus <= 4) ? 10'000ULL : 1'000ULL;
     g_locked_counter = 0;
     g_pcpu_counter.init(0);
+    u64 ticket_t0 = arch::read_time();
     dispatch_to_secondaries(lock_worker);
     lock_worker(arch::current_cpu().cpu_index);
     wait_secondaries_idle();
+    u64 ticket_dt = arch::read_time() - ticket_t0;
 
     u64 expected_locked = static_cast<u64>(ncpus) * g_lock_iters;
     i64 expected_pcpu = static_cast<i64>(ncpus) * static_cast<i64>(PCPU_ITERS);
@@ -428,6 +476,43 @@ void run_selftests() {
             "[phase3] Single-CPU mode (run with SMP=4 for full multi-core IPI "
             "test)\n");
     }
+
+    // --- Topic C2: MCS Queue SpinLock vs TicketSpinLock Benchmark + Lock-Free
+    // MPMC Ring ---
+    g_mcs_iters = g_lock_iters;
+    g_mcs_counter = 0;
+    u64 mcs_t0 = arch::read_time();
+    dispatch_to_secondaries(mcs_worker);
+    mcs_worker(arch::current_cpu().cpu_index);
+    wait_secondaries_idle();
+    u64 mcs_dt = arch::read_time() - mcs_t0;
+
+    KASSERT(g_mcs_counter == static_cast<u64>(ncpus) * g_mcs_iters,
+            "MCS SpinLock lost updates!");
+
+    g_mpmc_ring.init();
+    g_mpmc_pushed_sum.store(0, lib::MemoryOrder::Relaxed);
+    g_mpmc_popped_sum.store(0, lib::MemoryOrder::Relaxed);
+    g_mpmc_popped_cnt.store(0, lib::MemoryOrder::Relaxed);
+    dispatch_to_secondaries(mpmc_worker);
+    mpmc_worker(arch::current_cpu().cpu_index);
+    wait_secondaries_idle();
+
+    u64 leftover = 0;
+    while (g_mpmc_ring.try_pop(leftover)) {
+        g_mpmc_popped_sum.fetch_add(leftover, lib::MemoryOrder::Relaxed);
+        g_mpmc_popped_cnt.fetch_add(1, lib::MemoryOrder::Relaxed);
+    }
+    u64 expect_items = static_cast<u64>(ncpus) * MPMC_PER_CPU;
+    KASSERT(g_mpmc_popped_cnt.load(lib::MemoryOrder::Acquire) == expect_items,
+            "MPMC Ring item count mismatch!");
+    KASSERT(g_mpmc_popped_sum.load(lib::MemoryOrder::Acquire) ==
+                g_mpmc_pushed_sum.load(lib::MemoryOrder::Acquire),
+            "MPMC Ring checksum mismatch!");
+
+    kprintf("[topic-c] C2 MCS Queue Lock (%lu ticks vs Ticket %lu ticks) + "
+            "Lock-Free MPMC Ring (%lu items, 0 loss): PASS\n",
+            mcs_dt, ticket_dt, expect_items);
 }
 
 } // namespace arch::smp

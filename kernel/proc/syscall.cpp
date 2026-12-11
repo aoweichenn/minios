@@ -14,6 +14,7 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <net/net.hpp>
+#include <proc/container.hpp>
 #include <proc/elf.hpp>
 #include <sched/sched.hpp>
 
@@ -593,6 +594,19 @@ void dispatch(arch::trap::TrapFrame *tf) {
             sbi::shutdown(false);
         case SYSINFO_REBOOT:
             sbi::reboot();
+        case SYSINFO_CONTAINER: {
+            char cname[32] = "box0";
+            if (a1 != 0) {
+                copy_str_from_user(cname, a1, sizeof(cname));
+            }
+            u64 mem_pg = a2 ? a2 : 16ULL;
+            u64 cpu_q = a3 ? a3 : 20ULL;
+            ret = proc::container::run_container_demo(cname, mem_pg, cpu_q,
+                                                      /*verbose=*/true)
+                      ? 0
+                      : -1;
+            break;
+        }
         default:
             ret = -1;
             break;

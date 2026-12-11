@@ -54,6 +54,18 @@ Ret set_timer(u64 stime_value) {
     return call(EID_TIME, 0, stime_value);
 }
 
+Ret hart_start(u64 hartid, paddr_t start_addr, u64 opaque) {
+    return call(EID_HSM, 0, hartid, start_addr, opaque);
+}
+
+Ret send_ipi(u64 hart_mask, u64 hart_mask_base) {
+    return call(EID_IPI, 0, hart_mask, hart_mask_base);
+}
+
+Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr, u64 size) {
+    return call(EID_RFNC, 1, hart_mask, hart_mask_base, start_addr, size);
+}
+
 [[noreturn]] void shutdown(bool system_failure) {
     u64 reason = system_failure ? SRST_REASON_SYSFAIL : SRST_REASON_NONE;
     call(EID_SRST, 0, SRST_TYPE_SHUTDOWN, reason);

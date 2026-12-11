@@ -26,7 +26,8 @@ INCLUDES := \
 	-Ikernel/arch/riscv64/include \
 	-Ikernel/drivers/include \
 	-Ikernel/lib/include \
-	-Ikernel/mm/include
+	-Ikernel/mm/include \
+	-Ikernel/sync/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -71,6 +72,7 @@ ASM_SRCS := \
 
 CXX_SRCS := \
 	kernel/arch/riscv64/sbi.cpp \
+	kernel/arch/riscv64/smp.cpp \
 	kernel/arch/riscv64/trap/trap.cpp \
 	kernel/arch/riscv64/trap/timer.cpp \
 	kernel/drivers/uart.cpp \
@@ -83,6 +85,7 @@ CXX_SRCS := \
 	kernel/mm/sv39.cpp \
 	kernel/mm/slub.cpp \
 	kernel/mm/mm.cpp \
+	kernel/sync/rcu.cpp \
 	kernel/init/kmain.cpp
 
 OBJS := \
@@ -100,7 +103,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 clean help
 
 all: build
 
@@ -146,7 +149,10 @@ test-p1: build
 test-p2: build
 	@bash scripts/test_phase2.sh
 
-test: test-p2
+test-p3: build
+	@bash scripts/test_phase3.sh
+
+test: test-p3
 
 clean:
 	rm -rf $(BUILD_DIR)

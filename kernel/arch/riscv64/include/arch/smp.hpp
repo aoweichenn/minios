@@ -1,0 +1,34 @@
+#pragma once
+
+#include "lib/types.hpp"
+
+namespace arch::smp {
+
+using CpuTaskFn = void (*)(u64 cpu_index);
+
+// Boot all secondary harts via OpenSBI HSM (0 .. cpu_count - 1).
+void init(u32 cpu_count, u64 boot_hartid);
+
+// Number of online CPUs (including boot hart)
+u32 online_cpus();
+bool is_online(u32 cpu_index);
+
+// Send Software Interrupt (IPI) to a specific CPU or all other online CPUs
+void send_ipi(u32 target_cpu);
+void broadcast_ipi();
+
+// Remote TLB shootdown across all other online CPUs
+void tlb_shootdown_all(vaddr_t start_va = 0, u64 size = ~0ULL);
+
+// Called by trap_dispatch() on IRQ_S_SOFT (IPI)
+void on_ipi();
+u64 ipi_count(u32 cpu_index);
+
+// Dispatch a function to run on all secondary CPUs in parallel (used for SMP stress tests & sched launch)
+void dispatch_to_secondaries(CpuTaskFn fn);
+void wait_secondaries_idle();
+
+// Run Phase 3 multi-core concurrency stress tests (TicketSpinLock, PerCpuCounter, SeqLock, RCU, IPI)
+void run_selftests();
+
+}  // namespace arch::smp

@@ -2,6 +2,7 @@
 
 #include "arch/csr.hpp"
 #include "arch/percpu.hpp"
+#include "arch/smp.hpp"
 #include "arch/timer.hpp"
 #include "drivers/plic.hpp"
 #include "lib/kprintf.hpp"
@@ -75,6 +76,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
 
     if (is_irq) {
         switch (code) {
+            case IRQ_S_SOFT:
+                arch::smp::on_ipi();
+                break;
             case IRQ_S_TIMER:
                 arch::timer::on_tick();
                 break;

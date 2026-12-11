@@ -62,6 +62,38 @@ _start:
     wfi
     j .Lpark
 
+/*
+ * Secondary hart entry point invoked via OpenSBI HSM `hart_start(hartid, secondary_entry, opaque)`:
+ *   a0 = hartid
+ *   a1 = opaque (cpu_index)
+ * Hardware starts in S-Mode with MMU off (satp = 0) and interrupts disabled.
+ */
+.global secondary_entry
+secondary_entry:
+    csrw sie, zero
+    csrw sip, zero
+
+    mv s1, a0
+    mv s2, a1
+
+    li t0, MAX_CPUS
+    bgeu s1, t0, .Lpark
+
+    /* Compute per-hart boot stack top: __boot_stack_bottom + (hartid + 1) * BOOT_STACK_SIZE */
+    la t0, __boot_stack_bottom
+    addi t1, s1, 1
+    li t2, BOOT_STACK_SIZE
+    mul t1, t1, t2
+    add sp, t0, t1
+
+    mv fp, zero
+
+    mv a0, s1
+    mv a1, s2
+    mv a2, sp
+    call secondary_main
+    j .Lpark
+
 /* Reserve per-hart boot stacks in NOBITS section */
 .section .boot_stack, "aw", @nobits
 .align 12

@@ -5,10 +5,13 @@
 #include "drivers/uart.hpp"
 #include "lib/string.hpp"
 #include "lib/types.hpp"
+#include "sync/spinlock.hpp"
 
 namespace lib {
 
 namespace {
+
+sync::IrqSpinLock g_console_lock;
 
 void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppercase) {
     const char* digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
@@ -46,6 +49,7 @@ void print_signed(i64 value, int min_width, char pad_char) {
 }  // namespace
 
 void kprintf(const char* fmt, ...) {
+    sync::IrqLockGuard lock(g_console_lock);
     va_list args;
     va_start(args, fmt);
 

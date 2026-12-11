@@ -53,6 +53,15 @@ bool probe_extension(u64 eid);
 // Also clears any currently pending Supervisor Timer Interrupt (STIP).
 Ret set_timer(u64 stime_value);
 
+// HSM: Start a stopped hart in S-Mode at `start_addr` with `a1 = opaque`.
+Ret hart_start(u64 hartid, paddr_t start_addr, u64 opaque);
+
+// sPI: Send Supervisor Software Interrupt (IPI) to harts specified by `hart_mask`.
+Ret send_ipi(u64 hart_mask, u64 hart_mask_base = 0);
+
+// RFNC: Remote SFENCE.VMA (TLB shootdown) across target harts.
+Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr, u64 size);
+
 [[noreturn]] void shutdown(bool system_failure = false);
 [[noreturn]] void reboot();
 

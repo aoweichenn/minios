@@ -1,6 +1,7 @@
 #include "arch/csr.hpp"
 #include "arch/percpu.hpp"
 #include "arch/sbi.hpp"
+#include "arch/smp.hpp"
 #include "arch/timer.hpp"
 #include "arch/trap.hpp"
 #include "drivers/plic.hpp"
@@ -196,11 +197,11 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // 2. Execute C++ static/global constructors from .init_array
     run_global_constructors();
 
-    // 3. Bind cache-line aligned PerCpu block to RISC-V `tp` register
-    arch::init_percpu(hartid, 0, boot_stack_top);
+    // 3. Bind cache-line aligned PerCpu block to RISC-V `tp` register (cpu_index == hartid)
+    arch::init_percpu(hartid, hartid, boot_stack_top);
 
     kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 2)\n");
+    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 3)\n");
     kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
@@ -223,8 +224,12 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     run_phase1_selftest(hartid);
 
     // Phase 2: Initialize DTB + Buddy + Sv39 Paging + Per-CPU SLUB & run self-tests
-    mm::init(dtb_pa);
+    mm::dtb::SystemInfo sys_info = mm::init(dtb_pa);
     mm::run_selftests();
+
+    // Phase 3: Bring up SMP cores via OpenSBI HSM & run multi-core concurrency stress tests
+    arch::smp::init(sys_info.cpu_count, hartid);
+    arch::smp::run_selftests();
 
     kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

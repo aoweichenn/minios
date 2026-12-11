@@ -1,0 +1,41 @@
+# Topic E: 真 Linux 6.x (RISC-V 64) 双轨源码对照实验室
+
+本目录独立于 `minios` 内核源码，提供同一套 **QEMU `virt` + OpenSBI + GDB/LLDB** 环境，让你将 `minios` 与真实 **Linux 6.x RISC-V 64 内核** 并排单步对照学习。
+
+## 一、双轨调试速查
+
+### 轨道 1：单步调试 `minios`
+```bash
+# 终端 1：启动 minios 并暂停在 0x80200000 等待调试器连接
+cd /Users/aoweichen/demos/stus/cpps/base/os
+make debug SMP=4
+
+# 终端 2：连接 GDB / LLDB 并加载预设对照断点
+cd linux-lab
+make gdb-minios
+```
+
+### 轨道 2：单步调试真实 Linux 6.x RISC-V 内核
+> 如已在 Docker / UTM Fedora VM (`fedora-kernel-lab`) 中编译好带 `CONFIG_DEBUG_INFO=y` 的 RISC-V 64 Linux 6.x `Image` 与 `vmlinux`：
+
+1. 将编译产物放到 `linux-lab/artifacts/`：
+   - `linux-lab/artifacts/Image`（压缩/未压缩 RISC-V 内核镜像）
+   - `linux-lab/artifacts/vmlinux`（带 DWARF 调试符号的 ELF）
+   - `linux-lab/artifacts/initramfs.cpio.gz`（最小 BusyBox 根文件系统）
+2. 启动双轨调试：
+```bash
+# 终端 1：在 QEMU virt 启动真 Linux 6.x 并挂起 GDB stub (tcp::1235)
+make debug-linux
+
+# 终端 2：挂载真 Linux vmlinux 符号并打上 5 大核心路径对照断点
+make gdb-linux
+```
+
+## 二、五大核心子系统对照指南
+
+所有单步对照路径、数据结构映射与源码差异已沉淀至 `docs/linux_compare/`：
+1. [01_boot_and_trap.md](../docs/linux_compare/01_boot_and_trap.md) — `start_kernel()` ↔ `kmain()`、陷入向量与 `TrapFrame`
+2. [02_mm_vmscan_and_fault.md](../docs/linux_compare/02_mm_vmscan_and_fault.md) — `do_page_fault()`、`mm/vmscan.c`、`mm/rmap.c`、`mm/slub.c`、KASAN
+3. [03_sched_sync_and_container.md](../docs/linux_compare/03_sched_sync_and_container.md) — EEVDF (`pick_eevdf`)、`qspinlock`/`MCS`、`rtmutex` (PI)、Namespace + Cgroup v2
+4. [04_vfs_fs_and_cow.md](../docs/linux_compare/04_vfs_fs_and_cow.md) — `path_lookupat` (RCU-walk)、`jbd2` WAL、`btrfs` CoW 快照、`overlayfs`、`O_DIRECT`/`readahead`
+5. [05_net_epoll_iouring_ebpf.md](../docs/linux_compare/05_net_epoll_iouring_ebpf.md) — `sk_buff` / TCP Reno、`eventpoll.c`、`io_uring` (Fixed Buffers / SQPOLL)、`kernel/bpf/verifier.c`

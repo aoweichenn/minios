@@ -79,9 +79,9 @@ fi
 check_contains "[phase1] stvec installed:"                  "Task 2: stvec configured"
 check_contains "[phase1] Synchronous ebreak trap: PASS"     "Task 1 & 2: trap_entry.S + ebreak handling"
 check_contains "[phase1] Periodic timer IRQ: PASS"          "Task 3: periodic S-Mode timer ticks (>= 5)"
-check_regex    "  #0: ra=0x000000008020[0-9a-f]{4} fp=0x"   "Task 4: backtrace frame #0 in kernel .text"
-check_regex    "  #1: ra=0x000000008020[0-9a-f]{4} fp=0x"   "Task 4: backtrace frame #1 in kernel .text"
-check_regex    "  #2: ra=0x000000008020[0-9a-f]{4} fp=0x"   "Task 4: backtrace frame #2 in kernel .text"
+check_regex    "  #0: ra=0x00000000802[0-9a-f]{5} fp=0x"    "Task 4: backtrace frame #0 in kernel .text"
+check_regex    "  #1: ra=0x00000000802[0-9a-f]{5} fp=0x"    "Task 4: backtrace frame #1 in kernel .text"
+check_regex    "  #2: ra=0x00000000802[0-9a-f]{5} fp=0x"    "Task 4: backtrace frame #2 in kernel .text"
 check_contains "Shutting down via OpenSBI SRST"             "Clean shutdown after Phase 1 checks"
 
 if [[ "${FAILURES}" -gt 0 ]]; then

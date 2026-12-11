@@ -4,10 +4,12 @@
 #include "arch/smp.hpp"
 #include "arch/timer.hpp"
 #include "arch/trap.hpp"
+#include "bpf/minibpf.hpp"
 #include "drivers/plic.hpp"
 #include "drivers/uart.hpp"
 #include "fs/epoll.hpp"
 #include "fs/vfs.hpp"
+#include "io/io_uring.hpp"
 #include "lib/kprintf.hpp"
 #include "lib/panic.hpp"
 #include "lib/types.hpp"
@@ -15,6 +17,7 @@
 #include "net/net.hpp"
 #include "proc/syscall.hpp"
 #include "sched/sched.hpp"
+#include "shell/shell.hpp"
 
 // Linker symbols exported by kernel/arch/riscv64/kernel.ld
 extern "C" {
@@ -206,7 +209,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 8)\n");
+    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 9 Complete)\n");
     kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
@@ -254,6 +257,15 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Phase 8: Pipe + epoll (LT & ET) multi-client TCP server + zero-copy sendfile()
     fs::run_phase8_selftests();
 
-    kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
+    // Phase 9: io_uring (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier/VM + Shell
+    io::run_phase9_uring_tests();
+    bpf::run_phase9_bpf_tests();
+    shell::run_selftests();
+
+#ifdef MINIOS_INTERACTIVE_SHELL
+    shell::run_interactive();
+#else
+    kprintf("\n[minios] All Phases 0..9 self-checks PASSED! Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();
+#endif
 }

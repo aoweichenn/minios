@@ -46,7 +46,7 @@
 - [x] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
-- [ ] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
+- [x] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
   - **实现内容**：用户/内核共享 `mmap` 环形队列 Submission Queue (SQ) 与 Completion Queue (CQ)、SPSC 无锁原子内存序、批量异步文件读写与 Socket 收发；最小交互式 Shell 与 `ps`/`free`/`ping`/`ls`/`cat` 串联演示。
   - **对应 Linux 源码**：`io_uring/io_uring.c`、`io_uring/rw.c`、`io_uring/net.c`。
 
@@ -78,8 +78,8 @@
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
 - [x] **D1. TCP 拥塞控制（慢启动/Reno）+ `sendfile()` 零拷贝发送**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
-- [ ] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
-- [ ] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`）
+- [x] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
+- [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`）
 
 ### 专题 E：真 Linux 双轨源码对照实验室
 - [ ] **E1. QEMU 运行真 Linux 6.x RISC-V 内核 + BusyBox，GDB 单步对照关键内核路径并沉淀 `docs/linux_compare/` 笔记**

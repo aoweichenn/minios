@@ -31,7 +31,17 @@ INCLUDES := \
 	-Ikernel/sched/include \
 	-Ikernel/proc/include \
 	-Ikernel/fs/include \
-	-Ikernel/net/include
+	-Ikernel/net/include \
+	-Ikernel/io/include \
+	-Ikernel/bpf/include \
+	-Ikernel/shell/include
+
+INTERACTIVE ?= 0
+ifeq ($(INTERACTIVE),1)
+EXTRA_DEFS := -DMINIOS_INTERACTIVE_SHELL=1
+else
+EXTRA_DEFS :=
+endif
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -44,6 +54,7 @@ TARGET_FLAGS := \
 CXXFLAGS := \
 	$(TARGET_FLAGS) \
 	$(INCLUDES) \
+	$(EXTRA_DEFS) \
 	-std=c++20 \
 	-ffreestanding \
 	-nostdlib \
@@ -109,6 +120,9 @@ CXX_SRCS := \
 	kernel/fs/epoll.cpp \
 	kernel/net/net.cpp \
 	kernel/net/tcp_socket.cpp \
+	kernel/io/io_uring.cpp \
+	kernel/bpf/minibpf.cpp \
+	kernel/shell/shell.cpp \
 	kernel/init/kmain.cpp
 
 USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
@@ -128,7 +142,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 clean help
+.PHONY: all build run shell debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
 
 all: build
 
@@ -165,6 +179,19 @@ $(BUILD_DIR)/%.o: %.cpp
 
 run: build
 	$(QEMU) $(QEMU_FLAGS)
+
+# Interactive full-system boot with 4 CPUs, VirtIO-Blk disk, VirtIO-Net SLIRP, and live Shell!
+shell:
+	@mkdir -p $(BUILD_DIR)
+	@test -f $(BUILD_DIR)/disk.img || dd if=/dev/zero of=$(BUILD_DIR)/disk.img bs=1M count=4 status=none
+	$(MAKE) clean
+	$(MAKE) build INTERACTIVE=1
+	$(QEMU) -machine virt -bios default -nographic -smp 4 -m 128M \
+		-drive file=$(BUILD_DIR)/disk.img,if=none,format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
+		-kernel $(KERNEL_ELF)
 
 debug: build
 	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT) (connect with gdb/lldb)..."
@@ -204,18 +231,37 @@ test-p7: build
 test-p8: build
 	@bash scripts/test_phase8.sh
 
-test: test-p8
+test-p9: build
+	@bash scripts/test_phase9.sh
+
+test-all: build
+	@bash scripts/test_phase0.sh
+	@bash scripts/test_phase1.sh
+	@bash scripts/test_phase2.sh
+	@bash scripts/test_phase3.sh
+	@bash scripts/test_phase4.sh
+	@bash scripts/test_phase5.sh
+	@bash scripts/test_phase6.sh
+	@bash scripts/test_phase7.sh
+	@bash scripts/test_phase8.sh
+	@bash scripts/test_phase9.sh
+	@echo ""
+	@echo "============================================================"
+	@echo "[ALL PASS] minios Phases 0 .. 9 full test suite PASSED!"
+	@echo "============================================================"
+
+test: test-p9
 
 clean:
 	rm -rf $(BUILD_DIR)
 
 help:
 	@echo "minios build targets:"
-	@echo "  make build    - Compile kernel.elf and kernel.bin"
-	@echo "  make run      - Boot minios in QEMU (SMP=$(SMP), MEM=$(MEM))"
-	@echo "  make test     - Run current phase Lab grader (Phase 1)"
-	@echo "  make test-p0  - Run Phase 0 smoke test"
-	@echo "  make test-p1  - Run Phase 1 Lab grader (Trap / Timer / Backtrace)"
+	@echo "  make build    - Compile kernel.elf, kernel.bin, and user ELF64 binary"
+	@echo "  make shell    - Boot full 4-core OS with Disk + Network + interactive Shell"
+	@echo "  make test-all - Run ALL automated QEMU tests (Phase 0 through Phase 9)"
+	@echo "  make test-pN  - Run Phase N automated QEMU test (N = 0..9)"
+	@echo "  make run      - Quick QEMU run (SMP=$(SMP), MEM=$(MEM))"
 	@echo "  make dump     - Disassemble kernel.elf to $(KERNEL_ASM)"
 	@echo "  make readelf  - Inspect ELF section & program headers"
 	@echo "  make debug    - Start QEMU paused for GDB/LLDB on port $(GDB_PORT)"

@@ -320,12 +320,26 @@ SlubStats stats() {
 // Global Freestanding C++20 operator new / delete backed by SLUB + Buddy
 // ---------------------------------------------------------------------------
 
+namespace std {
+enum class align_val_t : usize {};
+}
+
 void* operator new(usize size) {
     return mm::slub::kmalloc(size);
 }
 
 void* operator new[](usize size) {
     return mm::slub::kmalloc(size);
+}
+
+void* operator new(usize size, std::align_val_t align) {
+    usize a = static_cast<usize>(align);
+    return mm::slub::kmalloc(size < a ? a : size);
+}
+
+void* operator new[](usize size, std::align_val_t align) {
+    usize a = static_cast<usize>(align);
+    return mm::slub::kmalloc(size < a ? a : size);
 }
 
 void operator delete(void* ptr) noexcept {
@@ -341,5 +355,21 @@ void operator delete(void* ptr, usize) noexcept {
 }
 
 void operator delete[](void* ptr, usize) noexcept {
+    mm::slub::kfree(ptr);
+}
+
+void operator delete(void* ptr, std::align_val_t) noexcept {
+    mm::slub::kfree(ptr);
+}
+
+void operator delete[](void* ptr, std::align_val_t) noexcept {
+    mm::slub::kfree(ptr);
+}
+
+void operator delete(void* ptr, usize, std::align_val_t) noexcept {
+    mm::slub::kfree(ptr);
+}
+
+void operator delete[](void* ptr, usize, std::align_val_t) noexcept {
     mm::slub::kfree(ptr);
 }

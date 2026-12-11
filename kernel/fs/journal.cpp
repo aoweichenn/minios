@@ -1,0 +1,271 @@
+#include "fs/journal.hpp"
+
+#include "drivers/virtio_blk.hpp"
+#include "lib/kprintf.hpp"
+#include "lib/string.hpp"
+#include "sync/spinlock.hpp"
+
+namespace fs::journal {
+
+namespace {
+
+struct JournalSuperblock {
+    u32 magic;
+    u32 version;
+    u64 seq;
+    u64 start_block;
+    u64 num_blocks;
+};
+
+struct TxHeader {
+    u32 magic;
+    u32 block_count;
+    u64 seq;
+    u64 target_blocks[MAX_TX_BLOCKS];
+};
+
+struct TxCommit {
+    u32 magic;
+    u32 crc32;
+    u64 seq;
+    u32 block_count;
+    u32 reserved;
+};
+
+sync::IrqSpinLock g_jlock;
+bool g_saved_irq = false;
+u64 g_jstart = 0;
+u64 g_jblocks = 0;
+u64 g_next_seq = 1;
+
+bool g_tx_active = false;
+u32 g_tx_count = 0;
+u64 g_tx_targets[MAX_TX_BLOCKS];
+u8 g_tx_bufs[MAX_TX_BLOCKS][drivers::virtio_blk::BLOCK_SIZE];
+u8 g_scratch_blk[drivers::virtio_blk::BLOCK_SIZE];
+
+JournalStats g_stats{};
+
+u32 calc_crc32(const u8* data, usize len, u32 init_crc = 0xFFFFFFFFU) {
+    u32 crc = init_crc;
+    for (usize i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+        }
+    }
+    return crc;
+}
+
+}  // namespace
+
+bool init(u64 journal_start_block, u64 journal_num_blocks, bool format) {
+    g_jstart = journal_start_block;
+    g_jblocks = journal_num_blocks;
+    g_tx_active = false;
+    g_tx_count = 0;
+
+    if (format) {
+        memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+        auto* jsb = reinterpret_cast<JournalSuperblock*>(g_scratch_blk);
+        jsb->magic = JOURNAL_MAGIC;
+        jsb->version = 1;
+        jsb->seq = 1;
+        jsb->start_block = g_jstart;
+        jsb->num_blocks = g_jblocks;
+        if (!drivers::virtio_blk::write_block(g_jstart, g_scratch_blk)) {
+            return false;
+        }
+        // Clear first tx header slot
+        memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+        drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk);
+        g_next_seq = 1;
+        return true;
+    }
+
+    if (!drivers::virtio_blk::read_block(g_jstart, g_scratch_blk)) {
+        return false;
+    }
+    auto* jsb = reinterpret_cast<const JournalSuperblock*>(g_scratch_blk);
+    if (jsb->magic != JOURNAL_MAGIC) {
+        return init(journal_start_block, journal_num_blocks, /*format=*/true);
+    }
+    g_next_seq = jsb->seq;
+    return true;
+}
+
+bool begin_tx() {
+    g_saved_irq = g_jlock.lock_irqsave();
+    g_tx_active = true;
+    g_tx_count = 0;
+    return true;
+}
+
+bool log_write(u64 target_block_no, const void* data_4k) {
+    if (!g_tx_active) return false;
+
+    // Coalesce repeated writes to the same block within the same transaction!
+    for (u32 i = 0; i < g_tx_count; ++i) {
+        if (g_tx_targets[i] == target_block_no) {
+            memcpy(g_tx_bufs[i], data_4k, drivers::virtio_blk::BLOCK_SIZE);
+            return true;
+        }
+    }
+
+    if (g_tx_count >= MAX_TX_BLOCKS) {
+        return false;
+    }
+    g_tx_targets[g_tx_count] = target_block_no;
+    memcpy(g_tx_bufs[g_tx_count], data_4k, drivers::virtio_blk::BLOCK_SIZE);
+    ++g_tx_count;
+    return true;
+}
+
+void abort_tx() {
+    if (g_tx_active) {
+        g_tx_active = false;
+        g_tx_count = 0;
+        ++g_stats.tx_aborted;
+        g_jlock.unlock_irqrestore(g_saved_irq);
+    }
+}
+
+bool commit_tx() {
+    if (!g_tx_active) return false;
+    if (g_tx_count == 0) {
+        g_tx_active = false;
+        g_jlock.unlock_irqrestore(g_saved_irq);
+        return true;
+    }
+
+    u64 seq = g_next_seq;
+    u32 count = g_tx_count;
+
+    // Phase 1: Write TxHeader + all data blocks to the WAL area (slot starts at g_jstart + 1)
+    memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+    auto* hdr = reinterpret_cast<TxHeader*>(g_scratch_blk);
+    hdr->magic = TX_HEADER_MAGIC;
+    hdr->block_count = count;
+    hdr->seq = seq;
+    for (u32 i = 0; i < count; ++i) {
+        hdr->target_blocks[i] = g_tx_targets[i];
+    }
+
+    u32 crc = calc_crc32(reinterpret_cast<const u8*>(hdr), sizeof(TxHeader));
+    if (!drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk)) {
+        abort_tx();
+        return false;
+    }
+
+    for (u32 i = 0; i < count; ++i) {
+        crc = calc_crc32(g_tx_bufs[i], drivers::virtio_blk::BLOCK_SIZE, crc);
+        if (!drivers::virtio_blk::write_block(g_jstart + 2 + i, g_tx_bufs[i])) {
+            abort_tx();
+            return false;
+        }
+    }
+
+    // Phase 2: Write TxCommit block with CRC32 (atomic durability point!)
+    memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+    auto* commit = reinterpret_cast<TxCommit*>(g_scratch_blk);
+    commit->magic = TX_COMMIT_MAGIC;
+    commit->crc32 = ~crc;
+    commit->seq = seq;
+    commit->block_count = count;
+    if (!drivers::virtio_blk::write_block(g_jstart + 2 + count, g_scratch_blk)) {
+        abort_tx();
+        return false;
+    }
+
+    ++g_next_seq;
+    ++g_stats.tx_committed;
+    g_stats.blocks_logged += count;
+
+    // Phase 3: Checkpoint committed blocks to their home locations on disk
+    bool checkpoint_ok = true;
+    for (u32 i = 0; i < count; ++i) {
+        if (!drivers::virtio_blk::write_block(g_tx_targets[i], g_tx_bufs[i])) {
+            // Even if power fails HERE during checkpoint, replay() will recover it completely!
+            checkpoint_ok = false;
+            break;
+        }
+    }
+
+    if (checkpoint_ok) {
+        // Mark journal empty by zeroing TxHeader block and advancing JournalSuperblock seq
+        memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+        drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk);
+
+        auto* jsb = reinterpret_cast<JournalSuperblock*>(g_scratch_blk);
+        jsb->magic = JOURNAL_MAGIC;
+        jsb->version = 1;
+        jsb->seq = g_next_seq;
+        jsb->start_block = g_jstart;
+        jsb->num_blocks = g_jblocks;
+        drivers::virtio_blk::write_block(g_jstart, g_scratch_blk);
+    }
+
+    g_tx_active = false;
+    g_tx_count = 0;
+    g_jlock.unlock_irqrestore(g_saved_irq);
+    return checkpoint_ok;
+}
+
+u32 replay() {
+    sync::IrqLockGuard g(g_jlock);
+    if (!drivers::virtio_blk::read_block(g_jstart + 1, g_scratch_blk)) {
+        return 0;
+    }
+
+    TxHeader hdr{};
+    memcpy(&hdr, g_scratch_blk, sizeof(TxHeader));
+    if (hdr.magic != TX_HEADER_MAGIC || hdr.block_count == 0 || hdr.block_count > MAX_TX_BLOCKS) {
+        return 0;  // Clean journal — nothing to replay
+    }
+
+    // Read logged data blocks and compute CRC32
+    u32 crc = calc_crc32(reinterpret_cast<const u8*>(&hdr), sizeof(TxHeader));
+    for (u32 i = 0; i < hdr.block_count; ++i) {
+        if (!drivers::virtio_blk::read_block(g_jstart + 2 + i, g_tx_bufs[i])) {
+            return 0;
+        }
+        crc = calc_crc32(g_tx_bufs[i], drivers::virtio_blk::BLOCK_SIZE, crc);
+    }
+
+    // Verify TxCommit block magic, sequence, count, and CRC32
+    if (!drivers::virtio_blk::read_block(g_jstart + 2 + hdr.block_count, g_scratch_blk)) {
+        return 0;
+    }
+    TxCommit commit{};
+    memcpy(&commit, g_scratch_blk, sizeof(TxCommit));
+    if (commit.magic != TX_COMMIT_MAGIC ||
+        commit.seq != hdr.seq ||
+        commit.block_count != hdr.block_count ||
+        commit.crc32 != ~crc) {
+        // Incomplete/torn transaction before commit -> discard cleanly!
+        memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+        drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk);
+        return 0;
+    }
+
+    // Valid committed transaction found! Replay all blocks to their home locations
+    for (u32 i = 0; i < hdr.block_count; ++i) {
+        drivers::virtio_blk::write_block(hdr.target_blocks[i], g_tx_bufs[i]);
+    }
+
+    // Clear journal header after successful replay
+    memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+    drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk);
+
+    ++g_stats.tx_replayed;
+    if (hdr.seq >= g_next_seq) {
+        g_next_seq = hdr.seq + 1;
+    }
+    return 1;
+}
+
+JournalStats stats() {
+    return g_stats;
+}
+
+}  // namespace fs::journal

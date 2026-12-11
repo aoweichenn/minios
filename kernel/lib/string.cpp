@@ -54,4 +54,32 @@ usize strlen(const char* s) {
     return len;
 }
 
+int strcmp(const char* a, const char* b) {
+    while (*a && (*a == *b)) {
+        ++a;
+        ++b;
+    }
+    return static_cast<unsigned char>(*a) - static_cast<unsigned char>(*b);
+}
+
+int strncmp(const char* a, const char* b, usize n) {
+    for (usize i = 0; i < n; ++i) {
+        if (a[i] != b[i] || a[i] == '\0') {
+            return static_cast<unsigned char>(a[i]) - static_cast<unsigned char>(b[i]);
+        }
+    }
+    return 0;
+}
+
+char* strncpy(char* dst, const char* src, usize n) {
+    usize i = 0;
+    for (; i < n && src[i] != '\0'; ++i) {
+        dst[i] = src[i];
+    }
+    for (; i < n; ++i) {
+        dst[i] = '\0';
+    }
+    return dst;
+}
+
 }  // extern "C"

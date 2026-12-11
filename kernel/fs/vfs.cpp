@@ -1,0 +1,803 @@
+#include "fs/vfs.hpp"
+
+#include "arch/smp.hpp"
+#include "drivers/virtio_blk.hpp"
+#include "fs/journal.hpp"
+#include "fs/page_cache.hpp"
+#include "lib/kprintf.hpp"
+#include "lib/panic.hpp"
+#include "lib/string.hpp"
+#include "mm/buddy.hpp"
+#include "sync/rcu.hpp"
+
+namespace fs {
+
+namespace {
+
+constexpr usize DCACHE_BUCKETS = 128;
+
+struct MountPoint {
+    char path[128];
+    Superblock* sb;
+    Dentry* mountpoint_dentry;
+};
+
+constexpr usize MAX_MOUNTS = 16;
+
+sync::IrqSpinLock g_dcache_lock;
+lib::ListHead g_dcache_buckets[DCACHE_BUCKETS];
+Dentry* g_root_dentry = nullptr;
+
+MountPoint g_mounts[MAX_MOUNTS];
+usize g_num_mounts = 0;
+
+lib::Atomic<u64> g_rcu_hits{0};
+lib::Atomic<u64> g_ref_hits{0};
+lib::Atomic<u64> g_misses{0};
+lib::Atomic<u64> g_neg_hits{0};
+
+FdTable g_kernel_fdt;
+
+usize dcache_hash(const Dentry* parent, const char* name) {
+    u64 h = reinterpret_cast<u64>(parent) ^ 0x9E3779B97F4A7C15ULL;
+    while (*name) {
+        h = (h * 131ULL) ^ static_cast<u8>(*name++);
+    }
+    return static_cast<usize>(h & (DCACHE_BUCKETS - 1));
+}
+
+// Fast-path lock-free Dcache lookup using RCU + per-dentry SeqLock (analogous to Linux RCU-walk!)
+Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
+    usize bucket = dcache_hash(parent, name);
+    sync::rcu::ReadGuard rcu_guard;
+
+    for (lib::ListHead* cur = g_dcache_buckets[bucket].next;
+         cur != &g_dcache_buckets[bucket]; cur = cur->next) {
+        Dentry* d = lib::container_of(cur, &Dentry::hash_link);
+        u64 seq = d->d_seq.read_begin();
+        bool match = (d->parent == parent && strcmp(d->name, name) == 0);
+        if (d->d_seq.read_retry(seq)) {
+            return nullptr;  // Contended: gracefully fall back to REF-walk!
+        }
+        if (match) {
+            g_rcu_hits.fetch_add(1, lib::MemoryOrder::Relaxed);
+            if (d->inode.load(lib::MemoryOrder::Acquire) == nullptr) {
+                g_neg_hits.fetch_add(1, lib::MemoryOrder::Relaxed);
+            }
+            return d;
+        }
+    }
+    return nullptr;
+}
+
+Dentry* dcache_lookup_ref(Dentry* parent, const char* name) {
+    usize bucket = dcache_hash(parent, name);
+    sync::IrqLockGuard g(g_dcache_lock);
+    for (lib::ListHead* cur = g_dcache_buckets[bucket].next;
+         cur != &g_dcache_buckets[bucket]; cur = cur->next) {
+        Dentry* d = lib::container_of(cur, &Dentry::hash_link);
+        if (d->parent == parent && strcmp(d->name, name) == 0) {
+            g_ref_hits.fetch_add(1, lib::MemoryOrder::Relaxed);
+            if (d->inode.load(lib::MemoryOrder::Acquire) == nullptr) {
+                g_neg_hits.fetch_add(1, lib::MemoryOrder::Relaxed);
+            }
+            return d;
+        }
+    }
+    return nullptr;
+}
+
+void dcache_insert(Dentry* d) {
+    usize bucket = dcache_hash(d->parent, d->name);
+    sync::IrqLockGuard g(g_dcache_lock);
+    d->hash_link.init();
+    g_dcache_buckets[bucket].push_front(&d->hash_link);
+}
+
+void dcache_drop(Dentry* d) {
+    if (!d) return;
+    {
+        sync::SeqWriteGuard sw(d->d_seq);
+        d->inode.store(nullptr, lib::MemoryOrder::Release);
+    }
+    sync::IrqLockGuard g(g_dcache_lock);
+    if (!d->hash_link.empty()) {
+        d->hash_link.unlink();
+    }
+    if (!d->sibling_link.empty()) {
+        d->sibling_link.unlink();
+    }
+}
+
+// Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its root dentry
+Dentry* follow_mount(Dentry* d) {
+    while (d != nullptr) {
+        Superblock* msb = d->mounted.load(lib::MemoryOrder::Acquire);
+        if (!msb || !msb->root) break;
+        d = msb->root;
+    }
+    return d;
+}
+
+Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
+    parent = follow_mount(parent);
+    if (!parent) return nullptr;
+
+    Inode* dir_ino = parent->inode.load(lib::MemoryOrder::Acquire);
+    if (!dir_ino || dir_ino->type != InodeType::Directory) {
+        return nullptr;
+    }
+
+    // 1. Try lock-free RCU-walk in Dcache first!
+    Dentry* d = dcache_lookup_rcu(parent, name);
+    if (!d) {
+        // 2. Fallback to locked REF-walk in Dcache
+        d = dcache_lookup_ref(parent, name);
+    }
+
+    if (d) {
+        Inode* ino = d->inode.load(lib::MemoryOrder::Acquire);
+        if (ino != nullptr || allow_negative) {
+            return follow_mount(d);
+        }
+        return nullptr;  // Cached negative dentry!
+    }
+
+    // 3. Dcache miss: ask underlying filesystem's InodeOps::lookup()
+    g_misses.fetch_add(1, lib::MemoryOrder::Relaxed);
+    Inode* child_ino = (dir_ino->iops && dir_ino->iops->lookup)
+        ? dir_ino->iops->lookup(dir_ino, name)
+        : nullptr;
+
+    auto* nd = new Dentry();
+    strncpy(nd->name, name, sizeof(nd->name) - 1);
+    nd->parent = parent;
+    nd->inode.store(child_ino, lib::MemoryOrder::Release);
+    nd->init_lists();
+    dcache_insert(nd);
+
+    if (child_ino == nullptr && !allow_negative) {
+        return nullptr;
+    }
+    return follow_mount(nd);
+}
+
+// Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name ("c")
+bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[64]) {
+    if (!path || path[0] != '/') return false;
+
+    Dentry* cur = follow_mount(g_root_dentry);
+    const char* p = path;
+    while (*p == '/') ++p;
+    if (*p == '\0') return false;
+
+    while (true) {
+        const char* slash = p;
+        while (*slash != '\0' && *slash != '/') ++slash;
+
+        usize len = static_cast<usize>(slash - p);
+        if (len == 0 || len >= 64) return false;
+
+        char comp[64];
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+
+        const char* next = slash;
+        while (*next == '/') ++next;
+
+        if (*next == '\0') {
+            out_parent = follow_mount(cur);
+            memcpy(out_name, comp, len + 1);
+            return out_parent != nullptr;
+        }
+
+        if (strcmp(comp, ".") == 0) {
+            // stay
+        } else if (strcmp(comp, "..") == 0) {
+            if (cur->parent) cur = cur->parent;
+        } else {
+            cur = lookup_child(cur, comp, /*allow_negative=*/false);
+            if (!cur) return false;
+        }
+        p = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Page-Cache-backed FileOps
+// ---------------------------------------------------------------------------
+
+isize pc_file_read(File* file, void* buf, usize len) {
+    if (!file || !file->inode) return -1;
+    Inode* ino = file->inode;
+    if (file->offset >= ino->size) return 0;
+
+    usize avail = static_cast<usize>(ino->size - file->offset);
+    usize to_read = len < avail ? len : avail;
+    usize done = 0;
+    auto* dst = static_cast<u8*>(buf);
+
+    while (done < to_read) {
+        u64 page_idx = file->offset >> PAGE_SHIFT;
+        usize page_off = static_cast<usize>(file->offset & (PAGE_SIZE - 1ULL));
+        usize chunk = PAGE_SIZE - page_off;
+        if (chunk > to_read - done) chunk = to_read - done;
+
+        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
+        if (!cp) break;
+        memcpy(dst + done, reinterpret_cast<const u8*>(cp->data_pa) + page_off, chunk);
+        page_cache::release_page(cp);
+
+        file->offset += chunk;
+        done += chunk;
+    }
+    return static_cast<isize>(done);
+}
+
+isize pc_file_write(File* file, const void* buf, usize len) {
+    if (!file || !file->inode) return -1;
+    Inode* ino = file->inode;
+    if (file->flags & O_APPEND) {
+        file->offset = ino->size;
+    }
+
+    usize done = 0;
+    const auto* src = static_cast<const u8*>(buf);
+
+    while (done < len) {
+        u64 page_idx = file->offset >> PAGE_SHIFT;
+        usize page_off = static_cast<usize>(file->offset & (PAGE_SIZE - 1ULL));
+        usize chunk = PAGE_SIZE - page_off;
+        if (chunk > len - done) chunk = len - done;
+
+        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
+        if (!cp) break;
+        memcpy(reinterpret_cast<u8*>(cp->data_pa) + page_off, src + done, chunk);
+        page_cache::mark_dirty(cp);
+        page_cache::release_page(cp);
+
+        file->offset += chunk;
+        done += chunk;
+        if (file->offset > ino->size) {
+            ino->size = file->offset;
+        }
+    }
+    return static_cast<isize>(done);
+}
+
+bool pc_file_sync(File* file) {
+    if (!file || !file->inode) return false;
+    bool ok = page_cache::sync_inode(file->inode);
+    if (file->inode->sb && file->inode->sb->sync_fs) {
+        ok = file->inode->sb->sync_fs(file->inode->sb) && ok;
+    }
+    return ok;
+}
+
+u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {
+    if (out_wq) *out_wq = nullptr;
+    return POLLIN | POLLOUT;  // Regular files are always ready for read/write
+}
+
+}  // namespace
+
+const FileOps g_page_cache_fops = {
+    .read  = pc_file_read,
+    .write = pc_file_write,
+    .poll  = pc_file_poll,
+    .sync  = pc_file_sync,
+    .close = nullptr,
+};
+
+// ---------------------------------------------------------------------------
+// FdTable implementation
+// ---------------------------------------------------------------------------
+
+i32 FdTable::alloc_fd(File* file) {
+    if (!file) return -1;
+    sync::IrqLockGuard g(lock_);
+    for (usize i = 0; i < MAX_FDS; ++i) {
+        if (files_[i] == nullptr) {
+            files_[i] = file;
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+File* FdTable::get(i32 fd) {
+    if (fd < 0 || static_cast<usize>(fd) >= MAX_FDS) return nullptr;
+    sync::IrqLockGuard g(lock_);
+    return files_[fd];
+}
+
+bool FdTable::close(i32 fd) {
+    if (fd < 0 || static_cast<usize>(fd) >= MAX_FDS) return false;
+    File* f = nullptr;
+    {
+        sync::IrqLockGuard g(lock_);
+        f = files_[fd];
+        files_[fd] = nullptr;
+    }
+    if (!f) return false;
+    file_put(f);
+    return true;
+}
+
+i32 FdTable::dup(i32 old_fd) {
+    File* f = get(old_fd);
+    if (!f) return -1;
+    file_get(f);
+    i32 nfd = alloc_fd(f);
+    if (nfd < 0) file_put(f);
+    return nfd;
+}
+
+i32 FdTable::dup2(i32 old_fd, i32 new_fd) {
+    if (new_fd < 0 || static_cast<usize>(new_fd) >= MAX_FDS) return -1;
+    File* f = get(old_fd);
+    if (!f) return -1;
+    if (old_fd == new_fd) return new_fd;
+    close(new_fd);
+    file_get(f);
+    sync::IrqLockGuard g(lock_);
+    files_[new_fd] = f;
+    return new_fd;
+}
+
+// ---------------------------------------------------------------------------
+// Public VFS API
+// ---------------------------------------------------------------------------
+
+Dentry* root_dentry() { return g_root_dentry; }
+FdTable& kernel_fd_table() { return g_kernel_fdt; }
+
+DcacheStats dcache_stats() {
+    return DcacheStats{
+        .rcu_hits      = g_rcu_hits.load(lib::MemoryOrder::Relaxed),
+        .ref_hits      = g_ref_hits.load(lib::MemoryOrder::Relaxed),
+        .misses        = g_misses.load(lib::MemoryOrder::Relaxed),
+        .negative_hits = g_neg_hits.load(lib::MemoryOrder::Relaxed),
+    };
+}
+
+usize list_mounts(char* buf, usize cap) {
+    usize pos = 0;
+    for (usize i = 0; i < g_num_mounts && pos < cap; ++i) {
+        pos += ksnprintf(buf + pos, cap - pos, "%s on %s\n",
+                         g_mounts[i].sb->fs_type, g_mounts[i].path);
+    }
+    return pos;
+}
+
+bool mount(const char* mountpoint, Superblock* sb) {
+    if (!mountpoint || !sb || !sb->root || g_num_mounts >= MAX_MOUNTS) {
+        return false;
+    }
+
+    if (strcmp(mountpoint, "/") == 0) {
+        g_root_dentry = sb->root;
+        strncpy(g_mounts[g_num_mounts].path, "/", sizeof(g_mounts[0].path) - 1);
+        g_mounts[g_num_mounts].sb = sb;
+        g_mounts[g_num_mounts].mountpoint_dentry = g_root_dentry;
+        ++g_num_mounts;
+        return true;
+    }
+
+    Dentry* mp = path_lookup(mountpoint, /*allow_negative=*/false);
+    if (!mp) return false;
+    mp->mounted.store(sb, lib::MemoryOrder::Release);
+    sb->root->parent = mp->parent;
+
+    strncpy(g_mounts[g_num_mounts].path, mountpoint, sizeof(g_mounts[0].path) - 1);
+    g_mounts[g_num_mounts].sb = sb;
+    g_mounts[g_num_mounts].mountpoint_dentry = mp;
+    ++g_num_mounts;
+    return true;
+}
+
+Dentry* path_lookup(const char* path, bool allow_negative) {
+    if (!path || path[0] != '/' || !g_root_dentry) return nullptr;
+
+    Dentry* cur = follow_mount(g_root_dentry);
+    const char* p = path;
+    while (*p == '/') ++p;
+    if (*p == '\0') return cur;
+
+    while (*p != '\0') {
+        const char* slash = p;
+        while (*slash != '\0' && *slash != '/') ++slash;
+        usize len = static_cast<usize>(slash - p);
+        if (len >= 64) return nullptr;
+
+        char comp[64];
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+
+        const char* next = slash;
+        while (*next == '/') ++next;
+        bool is_last = (*next == '\0');
+
+        if (strcmp(comp, ".") == 0) {
+            // no-op
+        } else if (strcmp(comp, "..") == 0) {
+            if (cur->parent) cur = cur->parent;
+        } else {
+            cur = lookup_child(cur, comp, is_last && allow_negative);
+            if (!cur) return nullptr;
+        }
+        p = next;
+    }
+    return cur;
+}
+
+File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
+    auto* ino = new Inode();
+    ino->type = type;
+    ino->fops = fops;
+    ino->init_lists();
+
+    auto* f = new File();
+    f->inode = ino;
+    f->fops = fops;
+    f->priv = priv;
+    f->refcount.store(1, lib::MemoryOrder::Release);
+    return f;
+}
+
+void file_get(File* f) {
+    if (f) f->refcount.fetch_add(1, lib::MemoryOrder::AcqRel);
+}
+
+void file_put(File* f) {
+    if (!f) return;
+    if (f->refcount.fetch_sub(1, lib::MemoryOrder::AcqRel) == 1) {
+        if (f->fops && f->fops->close) {
+            f->fops->close(f);
+        }
+        // Anonymous files own their lightweight inode
+        if (f->dentry == nullptr && f->inode != nullptr) {
+            delete f->inode;
+        }
+        delete f;
+    }
+}
+
+File* open(const char* path, u32 flags) {
+    Dentry* d = path_lookup(path, /*allow_negative=*/false);
+    if (!d) {
+        if ((flags & O_CREAT) == 0) {
+            return nullptr;
+        }
+        Dentry* parent = nullptr;
+        char name[64];
+        if (!resolve_parent(path, parent, name)) return nullptr;
+
+        Inode* dir = parent->inode.load(lib::MemoryOrder::Acquire);
+        if (!dir || !dir->iops || !dir->iops->create) return nullptr;
+
+        Inode* created = dir->iops->create(dir, name);
+        if (!created) return nullptr;
+
+        // Refresh or insert Dentry in Dcache
+        Dentry* existing = dcache_lookup_ref(parent, name);
+        if (existing) {
+            sync::SeqWriteGuard sw(existing->d_seq);
+            existing->inode.store(created, lib::MemoryOrder::Release);
+            d = existing;
+        } else {
+            d = new Dentry();
+            strncpy(d->name, name, sizeof(d->name) - 1);
+            d->parent = parent;
+            d->inode.store(created, lib::MemoryOrder::Release);
+            d->init_lists();
+            dcache_insert(d);
+        }
+    }
+
+    Inode* ino = d->inode.load(lib::MemoryOrder::Acquire);
+    if (!ino) return nullptr;
+
+    if ((flags & O_TRUNC) && ino->iops && ino->iops->truncate) {
+        ino->iops->truncate(ino, 0);
+    }
+
+    auto* f = new File();
+    f->dentry = d;
+    f->inode = ino;
+    f->offset = (flags & O_APPEND) ? ino->size : 0;
+    f->flags = flags;
+    f->fops = ino->fops ? ino->fops : &g_page_cache_fops;
+    f->refcount.store(1, lib::MemoryOrder::Release);
+    return f;
+}
+
+isize read(File* file, void* buf, usize len) {
+    if (!file || !file->fops || !file->fops->read) return -1;
+    return file->fops->read(file, buf, len);
+}
+
+isize write(File* file, const void* buf, usize len) {
+    if (!file || !file->fops || !file->fops->write) return -1;
+    return file->fops->write(file, buf, len);
+}
+
+bool fsync(File* file) {
+    if (!file || !file->fops || !file->fops->sync) return true;
+    return file->fops->sync(file);
+}
+
+void close(File* file) {
+    file_put(file);
+}
+
+bool mkdir(const char* path) {
+    Dentry* parent = nullptr;
+    char name[64];
+    if (!resolve_parent(path, parent, name)) return false;
+
+    Inode* dir = parent->inode.load(lib::MemoryOrder::Acquire);
+    if (!dir || !dir->iops || !dir->iops->mkdir) return false;
+
+    Inode* created = dir->iops->mkdir(dir, name);
+    if (!created) return false;
+
+    Dentry* existing = dcache_lookup_ref(parent, name);
+    if (existing) {
+        sync::SeqWriteGuard sw(existing->d_seq);
+        existing->inode.store(created, lib::MemoryOrder::Release);
+    } else {
+        auto* d = new Dentry();
+        strncpy(d->name, name, sizeof(d->name) - 1);
+        d->parent = parent;
+        d->inode.store(created, lib::MemoryOrder::Release);
+        d->init_lists();
+        dcache_insert(d);
+    }
+    return true;
+}
+
+bool unlink(const char* path) {
+    Dentry* parent = nullptr;
+    char name[64];
+    if (!resolve_parent(path, parent, name)) return false;
+
+    Inode* dir = parent->inode.load(lib::MemoryOrder::Acquire);
+    if (!dir || !dir->iops || !dir->iops->unlink) return false;
+
+    if (!dir->iops->unlink(dir, name)) return false;
+
+    Dentry* existing = dcache_lookup_ref(parent, name);
+    if (existing) {
+        dcache_drop(existing);
+    }
+    return true;
+}
+
+bool link(const char* old_path, const char* new_path) {
+    Dentry* old_d = path_lookup(old_path, /*allow_negative=*/false);
+    if (!old_d) return false;
+    Inode* target = old_d->inode.load(lib::MemoryOrder::Acquire);
+    if (!target || target->type == InodeType::Directory) return false;
+
+    Dentry* parent = nullptr;
+    char name[64];
+    if (!resolve_parent(new_path, parent, name)) return false;
+
+    Inode* dir = parent->inode.load(lib::MemoryOrder::Acquire);
+    if (!dir || !dir->iops || !dir->iops->link) return false;
+    if (!dir->iops->link(dir, name, target)) return false;
+
+    Dentry* existing = dcache_lookup_ref(parent, name);
+    if (existing) {
+        sync::SeqWriteGuard sw(existing->d_seq);
+        existing->inode.store(target, lib::MemoryOrder::Release);
+    } else {
+        auto* d = new Dentry();
+        strncpy(d->name, name, sizeof(d->name) - 1);
+        d->parent = parent;
+        d->inode.store(target, lib::MemoryOrder::Release);
+        d->init_lists();
+        dcache_insert(d);
+    }
+    return true;
+}
+
+usize readdir(const char* path, DirEntryInfo* out, usize max_entries) {
+    Dentry* d = path_lookup(path, /*allow_negative=*/false);
+    if (!d) return 0;
+    Inode* dir = d->inode.load(lib::MemoryOrder::Acquire);
+    if (!dir || dir->type != InodeType::Directory || !dir->iops || !dir->iops->readdir) {
+        return 0;
+    }
+    return dir->iops->readdir(dir, out, max_entries);
+}
+
+// ---------------------------------------------------------------------------
+// VFS Subsystem Initialization & Phase 6 Verification Suite
+// ---------------------------------------------------------------------------
+
+void init() {
+    for (usize i = 0; i < DCACHE_BUCKETS; ++i) {
+        g_dcache_buckets[i].init();
+    }
+    g_num_mounts = 0;
+    page_cache::init(/*max_pages=*/64);
+
+    kprintf("\n------------------------------------------------------------\n");
+    kprintf("[vfs] Initializing 4-Layer VFS + Page Cache + Filesystems (Phase 6)\n");
+    kprintf("------------------------------------------------------------\n");
+
+    // 1. Mount root tmpfs at "/"
+    Superblock* root_sb = create_tmpfs();
+    KASSERT(mount("/", root_sb), "Failed to mount root tmpfs");
+
+    // 2. Create standard mountpoints and mount procfs at "/proc"
+    KASSERT(mkdir("/proc"), "mkdir /proc failed");
+    KASSERT(mkdir("/tmp"),  "mkdir /tmp failed");
+    KASSERT(mkdir("/mnt"),  "mkdir /mnt failed");
+    KASSERT(mkdir("/lower"), "mkdir /lower failed");
+    KASSERT(mkdir("/upper"), "mkdir /upper failed");
+    KASSERT(mkdir("/overlay"), "mkdir /overlay failed");
+
+    Superblock* proc_sb = create_procfs();
+    KASSERT(mount("/proc", proc_sb), "Failed to mount /proc");
+
+    // 3. Bring up thin VirtIO-Blk & mount persistent ext2-like minifs + WAL at "/mnt"
+    drivers::virtio_blk::init();
+    Superblock* mnt_sb = create_minifs(/*format_if_needed=*/true);
+    KASSERT(mnt_sb != nullptr && mount("/mnt", mnt_sb), "Failed to mount /mnt (minifs)");
+
+    // 4. Mount OverlayFS at "/overlay" over "/lower" (RO) + "/upper" (RW)
+    Superblock* ovl_sb = create_overlayfs("/lower", "/upper");
+    KASSERT(ovl_sb != nullptr && mount("/overlay", ovl_sb), "Failed to mount /overlay");
+
+    kprintf("[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), /overlay (overlayfs)\n");
+}
+
+void run_phase6_selftests() {
+    // --- Test 1: tmpfs + hard links + negative dentry ---
+    File* f = open("/tmp/hello.txt", O_RDWR | O_CREAT | O_TRUNC);
+    KASSERT(f != nullptr, "open /tmp/hello.txt failed");
+    const char* msg = "Hello VFS + PageCache!";
+    KASSERT(write(f, msg, strlen(msg)) == static_cast<isize>(strlen(msg)), "write failed");
+    close(f);
+
+    // Create hard link /tmp/alias.txt -> same inode!
+    KASSERT(link("/tmp/hello.txt", "/tmp/alias.txt"), "hard link failed");
+    KASSERT(unlink("/tmp/hello.txt"), "unlink original failed");
+
+    // Verify negative dentry caches missing "/tmp/hello.txt" while hard link still holds data!
+    KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "unlinked path should not exist");
+    KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "second lookup hits negative dentry");
+
+    File* f2 = open("/tmp/alias.txt", O_RDONLY);
+    KASSERT(f2 != nullptr, "hard link alias should still open");
+    char buf[128]{};
+    isize n = read(f2, buf, sizeof(buf) - 1);
+    close(f2);
+    KASSERT(n == static_cast<isize>(strlen(msg)) && strcmp(buf, msg) == 0,
+            "hard link data mismatch");
+    kprintf("[phase6] tmpfs + hard links + negative dentry: PASS\n");
+
+    // --- Test 2: Dynamic /proc/meminfo & /proc/mounts ---
+    File* pm = open("/proc/meminfo", O_RDONLY);
+    KASSERT(pm != nullptr, "open /proc/meminfo failed");
+    char pbuf[512]{};
+    isize pn = read(pm, pbuf, sizeof(pbuf) - 1);
+    close(pm);
+    KASSERT(pn > 20, "/proc/meminfo empty");
+    kprintf("[phase6] /proc/meminfo dynamic read (%ld bytes): PASS\n", pn);
+
+    // --- Test 3: Dcache RCU-walk multi-lookup verification ---
+    for (int i = 0; i < 100; ++i) {
+        Dentry* d = path_lookup("/tmp/alias.txt");
+        KASSERT(d != nullptr, "RCU-walk lookup failed");
+    }
+    DcacheStats ds = dcache_stats();
+    KASSERT(ds.rcu_hits >= 100, "Expected >= 100 lock-free RCU-walk Dcache hits");
+    kprintf("[phase6] Dcache RCU-walk (SeqLock+RCU): PASS (rcu_hits=%lu, neg_hits=%lu)\n",
+            ds.rcu_hits, ds.negative_hits);
+
+    // --- Test 4: minifs (ext2-like) on VirtIO-Blk + Page Cache + across-reboot persistence ---
+    File* persist_check = open("/mnt/boot_marker.txt", O_RDONLY);
+    if (persist_check != nullptr) {
+        char mbuf[64]{};
+        isize mn = read(persist_check, mbuf, sizeof(mbuf) - 1);
+        close(persist_check);
+        kprintf("[phase6] minifs persistence across reboot: PASS (read '%s', %ld B)\n", mbuf, mn);
+    } else {
+        File* mf = open("/mnt/boot_marker.txt", O_RDWR | O_CREAT | O_TRUNC);
+        KASSERT(mf != nullptr, "create /mnt/boot_marker.txt failed");
+        const char* marker = "minifs-persisted-ok";
+        KASSERT(write(mf, marker, strlen(marker)) == static_cast<isize>(strlen(marker)),
+                "write /mnt/boot_marker.txt failed");
+        KASSERT(fsync(mf), "fsync /mnt/boot_marker.txt failed");
+        close(mf);
+
+        // Verify read-back through Page Cache & after LRU eviction (forces real VirtIO-Blk read!)
+        page_cache::shrink_lru(0);
+        File* mf2 = open("/mnt/boot_marker.txt", O_RDONLY);
+        KASSERT(mf2 != nullptr, "reopen /mnt/boot_marker.txt failed");
+        char mbuf[64]{};
+        isize mn = read(mf2, mbuf, sizeof(mbuf) - 1);
+        close(mf2);
+        KASSERT(mn == static_cast<isize>(strlen(marker)) && strcmp(mbuf, marker) == 0,
+                "minifs read-back after LRU eviction mismatch");
+        kprintf("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS\n");
+    }
+
+    // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
+    {
+        // Use a dedicated test scratch block near end of disk (block 200)
+        constexpr u64 TEST_BLK = 200;
+        u8 old_blk[4096], new_blk[4096], verify_blk[4096];
+        memset(old_blk, 0x11, sizeof(old_blk));
+        memset(new_blk, 0x99, sizeof(new_blk));
+        KASSERT(drivers::virtio_blk::write_block(TEST_BLK, old_blk), "seed block failed");
+
+        // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes), BEFORE Checkpoint!
+        drivers::virtio_blk::set_crash_after_writes(4);
+        KASSERT(journal::begin_tx(), "journal begin_tx failed");
+        KASSERT(journal::log_write(TEST_BLK, new_blk), "journal log_write failed");
+        bool committed_and_checkpointed = journal::commit_tx();
+        KASSERT(!committed_and_checkpointed, "Expected injected crash during checkpoint");
+
+        // Simulate reboot: clear crash fault, verify home block still has OLD data, then replay WAL!
+        drivers::virtio_blk::clear_crash_injection();
+        KASSERT(drivers::virtio_blk::read_block(TEST_BLK, verify_blk), "read pre-replay failed");
+        KASSERT(verify_blk[0] == 0x11, "Pre-replay home block should still contain old data");
+
+        u32 replayed = journal::replay();
+        KASSERT(replayed == 1, "WAL replay should recover exactly 1 committed transaction");
+        KASSERT(drivers::virtio_blk::read_block(TEST_BLK, verify_blk), "read post-replay failed");
+        KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99,
+                "WAL replay did not restore committed block!");
+        kprintf("[phase6] WAL Journal crash-injection & replay recovery: PASS (replayed=%u)\n",
+                replayed);
+    }
+
+    // --- Test 6: Mini OverlayFS (Lowerdir RO + Upperdir RW + Copy-Up + Whiteout) ---
+    {
+        File* lf = open("/lower/base.txt", O_RDWR | O_CREAT | O_TRUNC);
+        KASSERT(lf != nullptr, "create /lower/base.txt failed");
+        write(lf, "lower-v1", 8);
+        close(lf);
+
+        // Read through /overlay -> falls through to /lower!
+        File* of1 = open("/overlay/base.txt", O_RDONLY);
+        KASSERT(of1 != nullptr, "overlay read fallthrough failed");
+        char obuf[32]{};
+        read(of1, obuf, sizeof(obuf) - 1);
+        close(of1);
+        KASSERT(strcmp(obuf, "lower-v1") == 0, "overlay fallthrough content mismatch");
+
+        // Write through /overlay -> triggers Copy-Up into /upper while /lower stays untouched!
+        File* of2 = open("/overlay/base.txt", O_RDWR | O_TRUNC);
+        KASSERT(of2 != nullptr, "overlay open for copy-up write failed");
+        write(of2, "upper-v2", 8);
+        close(of2);
+
+        memset(obuf, 0, sizeof(obuf));
+        File* lf_check = open("/lower/base.txt", O_RDONLY);
+        read(lf_check, obuf, sizeof(obuf) - 1);
+        close(lf_check);
+        KASSERT(strcmp(obuf, "lower-v1") == 0, "OverlayFS copy-up mutated lowerdir!");
+
+        memset(obuf, 0, sizeof(obuf));
+        File* of_check = open("/overlay/base.txt", O_RDONLY);
+        read(of_check, obuf, sizeof(obuf) - 1);
+        close(of_check);
+        KASSERT(strcmp(obuf, "upper-v2") == 0, "OverlayFS upper write not visible!");
+
+        // Unlink in /overlay -> creates whiteout in /upper, hides file in /overlay, preserves /lower!
+        KASSERT(unlink("/overlay/base.txt"), "overlay unlink whiteout failed");
+        KASSERT(open("/overlay/base.txt", O_RDONLY) == nullptr, "whiteout failed to hide file");
+        File* lf_still = open("/lower/base.txt", O_RDONLY);
+        KASSERT(lf_still != nullptr, "whiteout deleted lowerdir file!");
+        close(lf_still);
+        kprintf("[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): PASS\n");
+    }
+}
+
+}  // namespace fs

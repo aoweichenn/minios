@@ -13,7 +13,30 @@ namespace {
 
 sync::IrqSpinLock g_console_lock;
 
-void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppercase) {
+struct Sink {
+    void (*emit)(void* ctx, char c);
+    void* ctx;
+};
+
+void uart_emit(void*, char c) {
+    drivers::uart::putc(c);
+}
+
+struct BufCtx {
+    char* buf;
+    usize cap;
+    usize pos;
+};
+
+void buf_emit(void* raw, char c) {
+    auto* ctx = static_cast<BufCtx*>(raw);
+    if (ctx->pos + 1 < ctx->cap) {
+        ctx->buf[ctx->pos] = c;
+    }
+    ++ctx->pos;
+}
+
+void print_unsigned(Sink& sink, u64 value, u32 base, int min_width, char pad_char, bool uppercase) {
     const char* digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[32];
     int len = 0;
@@ -28,41 +51,32 @@ void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppe
     }
 
     for (int i = len; i < min_width; ++i) {
-        drivers::uart::putc(pad_char);
+        sink.emit(sink.ctx, pad_char);
     }
     while (len > 0) {
-        drivers::uart::putc(buf[--len]);
+        sink.emit(sink.ctx, buf[--len]);
     }
 }
 
-void print_signed(i64 value, int min_width, char pad_char) {
+void print_signed(Sink& sink, i64 value, int min_width, char pad_char) {
     if (value < 0) {
-        drivers::uart::putc('-');
-        // Handle INT64_MIN safely in unsigned arithmetic
+        sink.emit(sink.ctx, '-');
         u64 mag = static_cast<u64>(-(value + 1)) + 1ULL;
-        print_unsigned(mag, 10, min_width > 0 ? min_width - 1 : 0, pad_char, false);
+        print_unsigned(sink, mag, 10, min_width > 0 ? min_width - 1 : 0, pad_char, false);
     } else {
-        print_unsigned(static_cast<u64>(value), 10, min_width, pad_char, false);
+        print_unsigned(sink, static_cast<u64>(value), 10, min_width, pad_char, false);
     }
 }
 
-}  // namespace
-
-void kprintf(const char* fmt, ...) {
-    sync::IrqLockGuard lock(g_console_lock);
-    va_list args;
-    va_start(args, fmt);
-
+void vformat(Sink& sink, const char* fmt, va_list args) {
     for (const char* p = fmt; *p != '\0'; ++p) {
         if (*p != '%') {
-            drivers::uart::putc(*p);
+            sink.emit(sink.ctx, *p);
             continue;
         }
 
         ++p;
-        if (*p == '\0') {
-            break;
-        }
+        if (*p == '\0') break;
 
         char pad_char = ' ';
         if (*p == '0') {
@@ -84,58 +98,78 @@ void kprintf(const char* fmt, ...) {
 
         switch (*p) {
             case 'c': {
-                char c = static_cast<char>(va_arg(args, int));
-                drivers::uart::putc(c);
+                sink.emit(sink.ctx, static_cast<char>(va_arg(args, int)));
                 break;
             }
             case 's': {
                 const char* s = va_arg(args, const char*);
-                if (!s) {
-                    s = "(null)";
-                }
+                if (!s) s = "(null)";
                 usize len = strlen(s);
                 for (int i = static_cast<int>(len); i < width; ++i) {
-                    drivers::uart::putc(' ');
+                    sink.emit(sink.ctx, ' ');
                 }
-                drivers::uart::puts(s);
+                while (*s) sink.emit(sink.ctx, *s++);
                 break;
             }
             case 'd':
             case 'i': {
                 i64 val = is_long ? va_arg(args, i64) : static_cast<i64>(va_arg(args, i32));
-                print_signed(val, width, pad_char);
+                print_signed(sink, val, width, pad_char);
                 break;
             }
             case 'u': {
                 u64 val = is_long ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
-                print_unsigned(val, 10, width, pad_char, false);
+                print_unsigned(sink, val, 10, width, pad_char, false);
                 break;
             }
             case 'x':
             case 'X': {
                 u64 val = is_long ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
-                print_unsigned(val, 16, width, pad_char, *p == 'X');
+                print_unsigned(sink, val, 16, width, pad_char, *p == 'X');
                 break;
             }
             case 'p': {
                 u64 val = reinterpret_cast<u64>(va_arg(args, void*));
-                drivers::uart::puts("0x");
-                print_unsigned(val, 16, 16, '0', false);
+                sink.emit(sink.ctx, '0');
+                sink.emit(sink.ctx, 'x');
+                print_unsigned(sink, val, 16, 16, '0', false);
                 break;
             }
             case '%': {
-                drivers::uart::putc('%');
+                sink.emit(sink.ctx, '%');
                 break;
             }
             default: {
-                drivers::uart::putc('%');
-                drivers::uart::putc(*p);
+                sink.emit(sink.ctx, '%');
+                sink.emit(sink.ctx, *p);
                 break;
             }
         }
     }
+}
 
+}  // namespace
+
+void kprintf(const char* fmt, ...) {
+    sync::IrqLockGuard lock(g_console_lock);
+    Sink sink{uart_emit, nullptr};
+    va_list args;
+    va_start(args, fmt);
+    vformat(sink, fmt, args);
     va_end(args);
+}
+
+usize ksnprintf(char* buf, usize cap, const char* fmt, ...) {
+    if (!buf || cap == 0) return 0;
+    BufCtx ctx{buf, cap, 0};
+    Sink sink{buf_emit, &ctx};
+    va_list args;
+    va_start(args, fmt);
+    vformat(sink, fmt, args);
+    va_end(args);
+    usize written = ctx.pos < cap - 1 ? ctx.pos : cap - 1;
+    buf[written] = '\0';
+    return written;
 }
 
 }  // namespace lib

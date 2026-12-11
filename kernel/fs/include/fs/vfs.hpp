@@ -1,0 +1,197 @@
+#pragma once
+
+#include "fs/page_cache.hpp"
+#include "lib/atomic.hpp"
+#include "lib/list.hpp"
+#include "lib/types.hpp"
+#include "sched/task.hpp"
+#include "sync/seqlock.hpp"
+#include "sync/spinlock.hpp"
+
+namespace fs {
+
+// Open flags
+constexpr u32 O_RDONLY = 0x000;
+constexpr u32 O_WRONLY = 0x001;
+constexpr u32 O_RDWR   = 0x002;
+constexpr u32 O_CREAT  = 0x040;
+constexpr u32 O_TRUNC  = 0x200;
+constexpr u32 O_APPEND = 0x400;
+
+// Poll / Epoll event masks
+constexpr u32 POLLIN   = 0x001;
+constexpr u32 POLLOUT  = 0x004;
+constexpr u32 POLLERR  = 0x008;
+constexpr u32 POLLHUP  = 0x010;
+
+enum class InodeType : u8 {
+    Regular   = 1,
+    Directory = 2,
+    CharDev   = 3,
+    Pipe      = 4,
+    Socket    = 5,
+    Epoll     = 6,
+};
+
+struct Superblock;
+struct Inode;
+struct Dentry;
+struct File;
+
+struct DirEntryInfo {
+    char name[64];
+    u64 ino;
+    InodeType type;
+    u64 size;
+};
+
+struct InodeOps {
+    Inode* (*lookup)(Inode* dir, const char* name) = nullptr;
+    Inode* (*create)(Inode* dir, const char* name) = nullptr;
+    Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
+    bool   (*unlink)(Inode* dir, const char* name) = nullptr;
+    bool   (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
+    usize  (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries) = nullptr;
+    bool   (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
+    bool   (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
+    void   (*truncate)(Inode* inode, u64 new_size) = nullptr;
+};
+
+struct FileOps {
+    isize (*read)(File* file, void* buf, usize len) = nullptr;
+    isize (*write)(File* file, const void* buf, usize len) = nullptr;
+    u32   (*poll)(File* file, sched::WaitQueueHead** out_wq) = nullptr;
+    bool  (*sync)(File* file) = nullptr;
+    void  (*close)(File* file) = nullptr;
+};
+
+// Layer 4: Superblock (represents a mounted filesystem instance)
+struct Superblock {
+    char fs_type[24]{};
+    Dentry* root = nullptr;
+    bool (*sync_fs)(Superblock* sb) = nullptr;
+    void* fs_priv = nullptr;
+};
+
+// Layer 3: Inode (represents a unique file entity — no filename!)
+struct Inode {
+    u64 ino = 0;
+    InodeType type = InodeType::Regular;
+    u64 size = 0;
+    u32 nlink = 1;
+    lib::Atomic<u32> refcount{1};
+    Superblock* sb = nullptr;
+    const InodeOps* iops = nullptr;
+    const FileOps* fops = nullptr;
+    void* fs_priv = nullptr;
+
+    // Embedded Page Cache list head for this inode (AddressSpace)
+    lib::ListHead cached_pages{};
+
+    void init_lists() { cached_pages.init(); }
+};
+
+// Layer 2: Dentry (path component node cached in Dcache with SeqLock for RCU-walk!)
+struct Dentry {
+    char name[64]{};
+    Dentry* parent = nullptr;
+    lib::Atomic<Inode*> inode{nullptr};       // nullptr => Negative Dentry!
+    lib::Atomic<Superblock*> mounted{nullptr}; // Non-null if another FS is mounted here
+    sync::SeqLock d_seq;
+    lib::ListHead hash_link{};
+    lib::ListHead sibling_link{};
+    lib::ListHead children{};
+
+    void init_lists() {
+        hash_link.init();
+        sibling_link.init();
+        children.init();
+    }
+};
+
+// Layer 1: File (represents an open file description with independent offset & FileOps)
+struct File {
+    Dentry* dentry = nullptr;
+    Inode* inode = nullptr;
+    u64 offset = 0;
+    u32 flags = 0;
+    lib::Atomic<u32> refcount{1};
+    const FileOps* fops = nullptr;
+    void* priv = nullptr;
+};
+
+// Per-process File Descriptor Table (fd -> File*)
+class FdTable {
+public:
+    static constexpr usize MAX_FDS = 64;
+
+    FdTable() {
+        for (usize i = 0; i < MAX_FDS; ++i) files_[i] = nullptr;
+    }
+
+    i32 alloc_fd(File* file);
+    File* get(i32 fd);
+    bool close(i32 fd);
+    i32 dup(i32 old_fd);
+    i32 dup2(i32 old_fd, i32 new_fd);
+
+private:
+    sync::IrqSpinLock lock_;
+    File* files_[MAX_FDS];
+};
+
+struct DcacheStats {
+    u64 rcu_hits;
+    u64 ref_hits;
+    u64 misses;
+    u64 negative_hits;
+};
+
+// ---------------------------------------------------------------------------
+// Generic Page-Cache-backed FileOps (shared by filesystems using Page Cache)
+// ---------------------------------------------------------------------------
+extern const FileOps g_page_cache_fops;
+
+// ---------------------------------------------------------------------------
+// Core VFS API
+// ---------------------------------------------------------------------------
+
+void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt (minifs), /overlay
+
+bool mount(const char* mountpoint, Superblock* sb);
+Dentry* root_dentry();
+
+// Path resolution (uses lock-free RCU-walk fast path with SeqLock validation!)
+Dentry* path_lookup(const char* path, bool allow_negative = false);
+
+File* open(const char* path, u32 flags = O_RDONLY);
+File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
+void file_get(File* f);
+void file_put(File* f);
+
+isize read(File* file, void* buf, usize len);
+isize write(File* file, const void* buf, usize len);
+bool fsync(File* file);
+void close(File* file);
+
+bool mkdir(const char* path);
+bool unlink(const char* path);
+bool link(const char* old_path, const char* new_path);
+usize readdir(const char* path, DirEntryInfo* out, usize max_entries);
+
+// Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
+FdTable& kernel_fd_table();
+
+DcacheStats dcache_stats();
+usize list_mounts(char* buf, usize cap);
+
+// Built-in filesystem factories
+Superblock* create_tmpfs();
+Superblock* create_procfs();
+Superblock* create_minifs(bool format_if_needed = true);
+Superblock* create_overlayfs(const char* lower_path, const char* upper_path);
+
+// Phase 6 comprehensive VFS + Page Cache + minifs + WAL + RCU-walk + OverlayFS test suite
+void run_phase6_selftests();
+
+}  // namespace fs

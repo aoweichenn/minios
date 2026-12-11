@@ -6,6 +6,7 @@
 #include "arch/trap.hpp"
 #include "drivers/plic.hpp"
 #include "drivers/uart.hpp"
+#include "fs/vfs.hpp"
 #include "lib/kprintf.hpp"
 #include "lib/panic.hpp"
 #include "lib/types.hpp"
@@ -203,7 +204,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 5)\n");
+    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 6)\n");
     kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
@@ -239,6 +240,10 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 
     // Phase 5: Load real RISC-V ELF64 U-Mode program, test Syscalls / Demand Paging / COW fork
     proc::syscall::run_phase5_selftest();
+
+    // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs, OverlayFS & test
+    fs::init();
+    fs::run_phase6_selftests();
 
     kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

@@ -29,7 +29,8 @@ INCLUDES := \
 	-Ikernel/mm/include \
 	-Ikernel/sync/include \
 	-Ikernel/sched/include \
-	-Ikernel/proc/include
+	-Ikernel/proc/include \
+	-Ikernel/fs/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -81,6 +82,7 @@ CXX_SRCS := \
 	kernel/arch/riscv64/trap/timer.cpp \
 	kernel/drivers/uart.cpp \
 	kernel/drivers/plic.cpp \
+	kernel/drivers/virtio_blk.cpp \
 	kernel/lib/string.cpp \
 	kernel/lib/kprintf.cpp \
 	kernel/lib/panic.cpp \
@@ -94,6 +96,13 @@ CXX_SRCS := \
 	kernel/sched/sched.cpp \
 	kernel/proc/elf.cpp \
 	kernel/proc/syscall.cpp \
+	kernel/fs/page_cache.cpp \
+	kernel/fs/journal.cpp \
+	kernel/fs/vfs.cpp \
+	kernel/fs/tmpfs.cpp \
+	kernel/fs/procfs.cpp \
+	kernel/fs/minifs.cpp \
+	kernel/fs/overlayfs.cpp \
 	kernel/init/kmain.cpp
 
 USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
@@ -113,7 +122,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 clean help
 
 all: build
 
@@ -180,7 +189,10 @@ test-p4: build
 test-p5: build
 	@bash scripts/test_phase5.sh
 
-test: test-p5
+test-p6: build
+	@bash scripts/test_phase6.sh
+
+test: test-p6
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -22,7 +22,7 @@ void push_cqe(IoUring *ring, u64 user_data, i64 res, u32 flags = 0) {
     ring->cq_tail.store(tail + 1, lib::MemoryOrder::Release);
 }
 
-i64 execute_sqe(const Sqe &sqe) {
+i64 execute_sqe(IoUring *ring, const Sqe &sqe) {
     switch (sqe.opcode) {
     case IORING_OP_NOP:
         return 0;
@@ -38,6 +38,24 @@ i64 execute_sqe(const Sqe &sqe) {
         if (sqe.offset != ~0ULL)
             sqe.file->offset = sqe.offset;
         return static_cast<i64>(fs::write(sqe.file, sqe.buf, sqe.len));
+    case IORING_OP_READ_FIXED: {
+        if (!sqe.file || sqe.buf_index >= ring->num_fixed_bufs)
+            return -1;
+        FixedBuffer &fb = ring->fixed_bufs[sqe.buf_index];
+        usize n = sqe.len < fb.len ? sqe.len : fb.len;
+        if (sqe.offset != ~0ULL)
+            sqe.file->offset = sqe.offset;
+        return static_cast<i64>(fs::read(sqe.file, fb.base, n));
+    }
+    case IORING_OP_WRITE_FIXED: {
+        if (!sqe.file || sqe.buf_index >= ring->num_fixed_bufs)
+            return -1;
+        FixedBuffer &fb = ring->fixed_bufs[sqe.buf_index];
+        usize n = sqe.len < fb.len ? sqe.len : fb.len;
+        if (sqe.offset != ~0ULL)
+            sqe.file->offset = sqe.offset;
+        return static_cast<i64>(fs::write(sqe.file, fb.base, n));
+    }
     case IORING_OP_FSYNC:
         if (!sqe.file)
             return -1;
@@ -61,7 +79,7 @@ u32 process_sq(IoUring *ring) {
         Sqe sqe = ring->sqes[head & RING_MASK];
         ring->sq_head.store(head + 1, lib::MemoryOrder::Release);
 
-        i64 res = cancel_chain ? ECANCELED : execute_sqe(sqe);
+        i64 res = cancel_chain ? ECANCELED : execute_sqe(ring, sqe);
         push_cqe(ring, sqe.user_data, res);
         ++processed;
 
@@ -126,6 +144,19 @@ IoUring *uring_setup(u32 flags) {
         ring->sqpoll_pid = t->pid;
     }
     return ring;
+}
+
+bool uring_register_buffers(IoUring *ring, const FixedBuffer *bufs,
+                            usize count) {
+    if (!ring || !bufs || count == 0 || count > MAX_FIXED_BUFFERS)
+        return false;
+    for (usize i = 0; i < count; ++i) {
+        if (!bufs[i].base || bufs[i].len == 0)
+            return false;
+        ring->fixed_bufs[i] = bufs[i];
+    }
+    ring->num_fixed_bufs = count;
+    return true;
 }
 
 u32 uring_enter(IoUring *ring, u32 min_complete) {
@@ -256,6 +287,54 @@ void run_phase9_uring_tests() {
         fs::close(pw);
         uring_destroy(ring);
         kprintf("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS\n");
+    }
+
+    // --- Test 3 (Topic D2): IORING_REGISTER_BUFFERS (Fixed Buffers) ---
+    {
+        IoUring *ring = uring_setup(0);
+        fs::File *f = fs::open("/tmp/uring_fixed.txt",
+                               fs::O_RDWR | fs::O_CREAT | fs::O_TRUNC);
+        KASSERT(f != nullptr, "open uring_fixed.txt failed");
+
+        char wfixed[64] = "io-uring-fixed-buffer-zero-lookup!";
+        char rfixed[64]{};
+        FixedBuffer fbufs[2] = {
+            {wfixed, strlen(wfixed)},
+            {rfixed, sizeof(rfixed)},
+        };
+        KASSERT(uring_register_buffers(ring, fbufs, 2),
+                "uring_register_buffers failed");
+
+        Sqe wsqe{IORING_OP_WRITE_FIXED,
+                 IOSQE_IO_LINK,
+                 f,
+                 nullptr,
+                 strlen(wfixed),
+                 0,
+                 200,
+                 0};
+        Sqe rsqe{IORING_OP_READ_FIXED, 0, f,   nullptr,
+                 strlen(wfixed),       0, 201, 1};
+        KASSERT(ring->submit_sqe(wsqe) && ring->submit_sqe(rsqe),
+                "submit fixed SQEs failed");
+        KASSERT(uring_enter(ring, 2) == 2, "uring_enter fixed failed");
+
+        Cqe c1{}, c2{};
+        KASSERT(ring->peek_cqe(c1) && c1.user_data == 200 &&
+                    c1.res == static_cast<i64>(strlen(wfixed)),
+                "FIXED WRITE CQE failed");
+        KASSERT(ring->peek_cqe(c2) && c2.user_data == 201 &&
+                    c2.res == static_cast<i64>(strlen(wfixed)),
+                "FIXED READ CQE failed");
+        KASSERT(strcmp(rfixed, wfixed) == 0,
+                "io_uring fixed buffer content mismatch");
+
+        fs::close(f);
+        fs::unlink("/tmp/uring_fixed.txt");
+        uring_destroy(ring);
+        kprintf(
+            "[topic-d] D2 io_uring IORING_REGISTER_BUFFERS (Fixed Buffers): "
+            "PASS\n");
     }
 }
 

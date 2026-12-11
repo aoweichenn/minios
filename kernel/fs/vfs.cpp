@@ -1,6 +1,8 @@
 #include <fs/vfs.hpp>
 
+#include <arch/csr.hpp>
 #include <arch/smp.hpp>
+#include <bpf/minibpf.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <fs/cowfs.hpp>
 #include <fs/journal.hpp>
@@ -640,7 +642,10 @@ File *open(const char *path, u32 flags) {
 isize read(File *file, void *buf, usize len) {
     if (!file || !file->fops || !file->fops->read)
         return -1;
-    return file->fops->read(file, buf, len);
+    u64 t0 = arch::read_time();
+    isize r = file->fops->read(file, buf, len);
+    bpf::trace_event(bpf::TracePoint::VfsRead, arch::read_time() - t0);
+    return r;
 }
 
 isize write(File *file, const void *buf, usize len) {

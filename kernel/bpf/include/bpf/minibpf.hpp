@@ -48,7 +48,21 @@ u64 exec(const Insn *prog, usize len, u64 ctx_arg);
 void map_clear();
 u64 map_get(usize key);
 
-// Phase 9 mini-eBPF Verifier + VM + Latency Histogram Map self-test
+// Dynamic kernel Tracepoints (Topic D3)
+enum class TracePoint : u8 {
+    VfsRead = 0,
+    SchedSwitch = 1,
+    NetRx = 2,
+    Count = 3,
+};
+
+bool attach_tracepoint(TracePoint tp, const Insn *prog, usize len);
+void detach_tracepoint(TracePoint tp);
+void trace_event(TracePoint tp, u64 ctx_value);
+u64 tracepoint_hits(TracePoint tp);
+
+// Phase 9 mini-eBPF Verifier + VM + Latency Histogram Map + Dynamic Tracepoint
+// self-test
 void run_phase9_bpf_tests();
 
 } // namespace bpf

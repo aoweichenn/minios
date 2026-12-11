@@ -1,0 +1,41 @@
+#include "arch/timer.hpp"
+
+#include "arch/csr.hpp"
+#include "arch/sbi.hpp"
+#include "lib/kprintf.hpp"
+
+namespace arch::timer {
+
+namespace {
+
+volatile u64 g_ticks = 0;
+
+}  // namespace
+
+u64 ticks() {
+    return g_ticks;
+}
+
+void init() {
+    g_ticks = 0;
+
+    // Schedule first timer interrupt TICK_INTERVAL cycles from now
+    sbi::set_timer(arch::read_time() + TICK_INTERVAL);
+
+    // Enable Supervisor Timer Interrupt in `sie` (global enable is controlled by sstatus.SIE)
+    arch::write_sie(arch::read_sie() | arch::SIE_STIE);
+}
+
+void on_tick() {
+    u64 now = g_ticks + 1;
+    g_ticks = now;
+
+    // Rearm the next timer interrupt (also clears pending STIP)
+    sbi::set_timer(arch::read_time() + TICK_INTERVAL);
+
+    if (now <= 5) {
+        kprintf("[timer] tick #%lu (time=%lu)\n", now, arch::read_time());
+    }
+}
+
+}  // namespace arch::timer

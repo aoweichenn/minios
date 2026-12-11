@@ -65,13 +65,18 @@ LDFLAGS := \
 
 # Source files (ordered explicitly for clarity as phases grow)
 ASM_SRCS := \
-	kernel/arch/riscv64/boot/entry.S
+	kernel/arch/riscv64/boot/entry.S \
+	kernel/arch/riscv64/trap/trap_entry.S
 
 CXX_SRCS := \
 	kernel/arch/riscv64/sbi.cpp \
+	kernel/arch/riscv64/trap/trap.cpp \
+	kernel/arch/riscv64/trap/timer.cpp \
 	kernel/drivers/uart.cpp \
+	kernel/drivers/plic.cpp \
 	kernel/lib/string.cpp \
 	kernel/lib/kprintf.cpp \
+	kernel/lib/panic.cpp \
 	kernel/init/kmain.cpp
 
 OBJS := \
@@ -89,7 +94,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 clean help
 
 all: build
 
@@ -126,8 +131,13 @@ dump: $(KERNEL_ELF)
 readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $(KERNEL_ELF)
 
-test: build
+test-p0: build
 	@bash scripts/test_phase0.sh
+
+test-p1: build
+	@bash scripts/test_phase1.sh
+
+test: test-p1
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -136,7 +146,9 @@ help:
 	@echo "minios build targets:"
 	@echo "  make build    - Compile kernel.elf and kernel.bin"
 	@echo "  make run      - Boot minios in QEMU (SMP=$(SMP), MEM=$(MEM))"
-	@echo "  make test     - Run automated Phase 0 QEMU smoke test"
+	@echo "  make test     - Run current phase Lab grader (Phase 1)"
+	@echo "  make test-p0  - Run Phase 0 smoke test"
+	@echo "  make test-p1  - Run Phase 1 Lab grader (Trap / Timer / Backtrace)"
 	@echo "  make dump     - Disassemble kernel.elf to $(KERNEL_ASM)"
 	@echo "  make readelf  - Inspect ELF section & program headers"
 	@echo "  make debug    - Start QEMU paused for GDB/LLDB on port $(GDB_PORT)"

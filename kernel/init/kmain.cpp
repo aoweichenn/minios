@@ -1,8 +1,12 @@
 #include "arch/csr.hpp"
 #include "arch/percpu.hpp"
 #include "arch/sbi.hpp"
+#include "arch/timer.hpp"
+#include "arch/trap.hpp"
+#include "drivers/plic.hpp"
 #include "drivers/uart.hpp"
 #include "lib/kprintf.hpp"
+#include "lib/panic.hpp"
 #include "lib/types.hpp"
 
 // Linker symbols exported by kernel/arch/riscv64/kernel.ld
@@ -122,6 +126,66 @@ void inspect_dtb(paddr_t dtb_pa) {
     }
 }
 
+__attribute__((noinline)) void backtrace_probe_leaf() {
+    lib::dump_stack();
+}
+
+__attribute__((noinline)) void backtrace_probe_mid() {
+    backtrace_probe_leaf();
+    asm volatile("" : : : "memory");  // Prevent tail-call optimization so frame stays on stack
+}
+
+void run_phase1_selftest(u64 hartid) {
+    kprintf("\n------------------------------------------------------------\n");
+    kprintf("[phase1] Running Phase 1 self-tests (Trap / Timer / Backtrace)\n");
+    kprintf("------------------------------------------------------------\n");
+
+    // 1. Initialize PLIC thin wrapper & install S-Mode trap vector
+    drivers::plic::init_global();
+    drivers::plic::init_hart(hartid);
+
+    u64 old_stvec = arch::read_stvec();
+    arch::trap::init();
+    u64 new_stvec = arch::read_stvec();
+
+    if (new_stvec == 0 || new_stvec == old_stvec) {
+        kprintf("[phase1] [TODO] stvec not installed yet (stvec=0x%016lx)\n", new_stvec);
+        kprintf("[phase1] Complete Task 1 (trap_entry.S) & Task 2 (trap.cpp) to enable trap tests.\n");
+    } else {
+        kprintf("[phase1] stvec installed: 0x%016lx (PASS)\n", new_stvec);
+
+        // 2. Test synchronous exception handling via `ebreak`
+        asm volatile("ebreak");
+        if (arch::trap::breakpoint_count() == 1) {
+            kprintf("[phase1] Synchronous ebreak trap: PASS (count=%lu)\n",
+                    arch::trap::breakpoint_count());
+        } else {
+            kprintf("[phase1] Synchronous ebreak trap: FAIL (count=%lu)\n",
+                    arch::trap::breakpoint_count());
+        }
+
+        // 3. Test periodic S-Mode timer interrupts (wait up to ~200 ms for 5 ticks)
+        arch::timer::init();
+        arch::enable_irq();
+
+        u64 deadline = arch::read_time() + arch::timer::TIMEBASE_HZ / 5ULL;  // 200 ms
+        while (arch::timer::ticks() < 5 && arch::read_time() < deadline) {
+            arch::cpu_relax();
+        }
+        arch::disable_irq();
+
+        if (arch::timer::ticks() >= 5) {
+            kprintf("[phase1] Periodic timer IRQ: PASS (ticks=%lu)\n", arch::timer::ticks());
+        } else {
+            kprintf("[phase1] Periodic timer IRQ: TODO/FAIL (ticks=%lu, expected >= 5)\n",
+                    arch::timer::ticks());
+        }
+    }
+
+    // 4. Test frame-pointer stack backtrace (should print >= 3 frames: leaf -> mid -> selftest -> kmain)
+    backtrace_probe_mid();
+}
+
 }  // namespace
 
 extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_top) {
@@ -135,7 +199,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, 0, boot_stack_top);
 
     kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 0)\n");
+    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 1)\n");
     kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
@@ -154,6 +218,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     inspect_dtb(dtb_pa);
     print_memory_layout();
 
-    kprintf("\n[minios] Phase 0 self-checks complete. Shutting down via OpenSBI SRST...\n");
+    // Run Phase 1 Lab self-tests
+    run_phase1_selftest(hartid);
+
+    kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();
 }

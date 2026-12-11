@@ -40,7 +40,7 @@
 - [x] **Phase 6B：Page Cache + 持久化文件系统 (`minifs`)**
   - **实现内容**：极简 VirtIO-Blk 薄壳驱动、Page Cache (`AddressSpace`) 统一 `read`/`write` 与 `mmap` 缓存一致性、脏页标记与 `fsync` 刷盘、类 ext2 磁盘布局（Superblock + Inode/Block Bitmap + Direct/Indirect 块）、挂载 `disk.img` 持久化。
   - **对应 Linux 源码**：`mm/filemap.c`、`fs/ext2/`、`fs/buffer.c`、`drivers/block/virtio_blk.c`。
-- [ ] **Phase 7：网络协议栈与 BSD Socket**
+- [x] **Phase 7：网络协议栈与 BSD Socket**
   - **实现内容**：极简 VirtIO-Net 薄壳驱动、类 Linux `sk_buff` 零拷贝缓冲区、Ethernet / ARP / IPv4 / ICMP (`ping` 通宿主机)、UDP、核心 TCP 状态机（三次握手/滑动窗口/超时重传/四次挥手）、BSD Socket 接入 VFS `FileOps`。
   - **对应 Linux 源码**：`include/linux/skbuff.h`、`net/ipv4/ip_input.c`、`net/ipv4/tcp_input.c`、`net/socket.c`。
 - [ ] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**

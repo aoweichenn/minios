@@ -30,7 +30,8 @@ INCLUDES := \
 	-Ikernel/sync/include \
 	-Ikernel/sched/include \
 	-Ikernel/proc/include \
-	-Ikernel/fs/include
+	-Ikernel/fs/include \
+	-Ikernel/net/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -54,7 +55,7 @@ CXXFLAGS := \
 	-fno-pie \
 	-fno-stack-protector \
 	-fno-omit-frame-pointer \
-	-Wall -Wextra -Werror=return-type \
+	-Wall -Wextra -Werror=return-type -Wframe-larger-than=2048 \
 	-g -O2 \
 	-MMD -MP
 
@@ -83,6 +84,7 @@ CXX_SRCS := \
 	kernel/drivers/uart.cpp \
 	kernel/drivers/plic.cpp \
 	kernel/drivers/virtio_blk.cpp \
+	kernel/drivers/virtio_net.cpp \
 	kernel/lib/string.cpp \
 	kernel/lib/kprintf.cpp \
 	kernel/lib/panic.cpp \
@@ -103,6 +105,8 @@ CXX_SRCS := \
 	kernel/fs/procfs.cpp \
 	kernel/fs/minifs.cpp \
 	kernel/fs/overlayfs.cpp \
+	kernel/net/net.cpp \
+	kernel/net/tcp_socket.cpp \
 	kernel/init/kmain.cpp
 
 USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
@@ -122,7 +126,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 clean help
 
 all: build
 
@@ -192,7 +196,10 @@ test-p5: build
 test-p6: build
 	@bash scripts/test_phase6.sh
 
-test: test-p6
+test-p7: build
+	@bash scripts/test_phase7.sh
+
+test: test-p7
 
 clean:
 	rm -rf $(BUILD_DIR)

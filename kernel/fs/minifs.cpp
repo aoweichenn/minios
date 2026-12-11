@@ -74,6 +74,9 @@ Superblock* g_vfs_sb = nullptr;
 u8 g_blk_buf[drivers::virtio_blk::BLOCK_SIZE];
 u8 g_bmap_buf[drivers::virtio_blk::BLOCK_SIZE];
 u8 g_imap_buf[drivers::virtio_blk::BLOCK_SIZE];
+u8 g_dir_buf[drivers::virtio_blk::BLOCK_SIZE];
+u8 g_zero_blk[drivers::virtio_blk::BLOCK_SIZE];
+u32 g_indirect_buf[1024];
 
 extern const InodeOps g_minifs_iops;
 
@@ -83,10 +86,6 @@ bool bit_get(const u8* bm, u32 idx) {
 
 void bit_set(u8* bm, u32 idx) {
     bm[idx / 8] |= static_cast<u8>(1U << (idx % 8));
-}
-
-void bit_clear(u8* bm, u32 idx) {
-    bm[idx / 8] &= static_cast<u8>(~(1U << (idx % 8)));
 }
 
 bool read_disk_inode_locked(u32 ino, DiskInode& out) {
@@ -116,9 +115,8 @@ u32 alloc_block_wal_locked() {
         if (!bit_get(g_bmap_buf, b)) {
             bit_set(g_bmap_buf, b);
             journal::log_write(BLK_BBITMAP, g_bmap_buf);
-            u8 zero[drivers::virtio_blk::BLOCK_SIZE];
-            memset(zero, 0, sizeof(zero));
-            drivers::virtio_blk::write_block(b, zero);
+            memset(g_zero_blk, 0, sizeof(g_zero_blk));
+            drivers::virtio_blk::write_block(b, g_zero_blk);
             return b;
         }
     }
@@ -223,11 +221,10 @@ Inode* mini_lookup(Inode* dir, const char* name) {
     DiskInode ddi{};
     if (!read_disk_inode_locked(static_cast<u32>(dir->ino), ddi)) return nullptr;
 
-    u8 dir_blk[drivers::virtio_blk::BLOCK_SIZE];
     for (usize i = 0; i < DIRECT_BLOCKS; ++i) {
         if (ddi.direct[i] == 0) continue;
-        if (!drivers::virtio_blk::read_block(ddi.direct[i], dir_blk)) continue;
-        auto* ents = reinterpret_cast<const DiskDirEntry*>(dir_blk);
+        if (!drivers::virtio_blk::read_block(ddi.direct[i], g_dir_buf)) continue;
+        auto* ents = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < DENTS_PER_BLK; ++j) {
             if (ents[j].ino != 0 && strcmp(ents[j].name, name) == 0) {
                 return load_vfs_inode_locked(ents[j].ino);
@@ -262,7 +259,6 @@ Inode* mini_create_common(Inode* dir, const char* name, InodeType type) {
     write_disk_inode_wal_locked(child);
 
     // Find free directory entry slot in parent dir's direct blocks
-    u8 dir_blk[drivers::virtio_blk::BLOCK_SIZE];
     bool placed = false;
     for (usize i = 0; i < DIRECT_BLOCKS && !placed; ++i) {
         if (ddi.direct[i] == 0) {
@@ -270,15 +266,15 @@ Inode* mini_create_common(Inode* dir, const char* name, InodeType type) {
             if (ddi.direct[i] == 0) break;
             write_disk_inode_wal_locked(ddi);
         }
-        drivers::virtio_blk::read_block(ddi.direct[i], dir_blk);
-        auto* ents = reinterpret_cast<DiskDirEntry*>(dir_blk);
+        drivers::virtio_blk::read_block(ddi.direct[i], g_dir_buf);
+        auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < DENTS_PER_BLK; ++j) {
             if (ents[j].ino == 0) {
                 ents[j].ino = new_ino;
                 ents[j].type = static_cast<u8>(type);
                 ents[j].name_len = static_cast<u8>(strlen(name));
                 strncpy(ents[j].name, name, sizeof(ents[j].name) - 1);
-                journal::log_write(ddi.direct[i], dir_blk);
+                journal::log_write(ddi.direct[i], g_dir_buf);
                 placed = true;
                 break;
             }
@@ -304,17 +300,16 @@ bool mini_unlink(Inode* dir, const char* name) {
     DiskInode ddi{};
     if (!read_disk_inode_locked(static_cast<u32>(dir->ino), ddi)) return false;
 
-    u8 dir_blk[drivers::virtio_blk::BLOCK_SIZE];
     for (usize i = 0; i < DIRECT_BLOCKS; ++i) {
         if (ddi.direct[i] == 0) continue;
-        drivers::virtio_blk::read_block(ddi.direct[i], dir_blk);
-        auto* ents = reinterpret_cast<DiskDirEntry*>(dir_blk);
+        drivers::virtio_blk::read_block(ddi.direct[i], g_dir_buf);
+        auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < DENTS_PER_BLK; ++j) {
             if (ents[j].ino != 0 && strcmp(ents[j].name, name) == 0) {
                 journal::begin_tx();
                 ents[j].ino = 0;
                 ents[j].name[0] = '\0';
-                journal::log_write(ddi.direct[i], dir_blk);
+                journal::log_write(ddi.direct[i], g_dir_buf);
                 return journal::commit_tx();
             }
         }
@@ -328,11 +323,10 @@ usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
     if (!read_disk_inode_locked(static_cast<u32>(dir->ino), ddi)) return 0;
 
     usize count = 0;
-    u8 dir_blk[drivers::virtio_blk::BLOCK_SIZE];
     for (usize i = 0; i < DIRECT_BLOCKS && count < max_entries; ++i) {
         if (ddi.direct[i] == 0) continue;
-        drivers::virtio_blk::read_block(ddi.direct[i], dir_blk);
-        auto* ents = reinterpret_cast<const DiskDirEntry*>(dir_blk);
+        drivers::virtio_blk::read_block(ddi.direct[i], g_dir_buf);
+        auto* ents = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < DENTS_PER_BLK && count < max_entries; ++j) {
             if (ents[j].ino != 0) {
                 strncpy(out[count].name, ents[j].name, sizeof(out[count].name) - 1);
@@ -356,9 +350,8 @@ bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
     if (page_idx < DIRECT_BLOCKS) {
         blk_no = di.direct[page_idx];
     } else if (di.indirect != 0 && page_idx < DIRECT_BLOCKS + 1024) {
-        u32 ptrs[1024];
-        drivers::virtio_blk::read_block(di.indirect, ptrs);
-        blk_no = ptrs[page_idx - DIRECT_BLOCKS];
+        drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
+        blk_no = g_indirect_buf[page_idx - DIRECT_BLOCKS];
     }
 
     if (blk_no == 0) {
@@ -390,7 +383,6 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
         }
         blk_no = di.direct[page_idx];
     } else if (page_idx < DIRECT_BLOCKS + 1024) {
-        u32 ptrs[1024];
         if (di.indirect == 0) {
             journal::begin_tx();
             di.indirect = alloc_block_wal_locked();
@@ -401,16 +393,16 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             write_disk_inode_wal_locked(di);
             journal::commit_tx();
         }
-        drivers::virtio_blk::read_block(di.indirect, ptrs);
-        if (ptrs[page_idx - DIRECT_BLOCKS] == 0) {
+        drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
+        if (g_indirect_buf[page_idx - DIRECT_BLOCKS] == 0) {
             journal::begin_tx();
-            ptrs[page_idx - DIRECT_BLOCKS] = alloc_block_wal_locked();
-            journal::log_write(di.indirect, ptrs);
+            g_indirect_buf[page_idx - DIRECT_BLOCKS] = alloc_block_wal_locked();
+            journal::log_write(di.indirect, g_indirect_buf);
             di.size = ino->size;
             write_disk_inode_wal_locked(di);
             journal::commit_tx();
         }
-        blk_no = ptrs[page_idx - DIRECT_BLOCKS];
+        blk_no = g_indirect_buf[page_idx - DIRECT_BLOCKS];
     } else {
         return false;
     }

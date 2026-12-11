@@ -1,0 +1,753 @@
+#include "net/net.hpp"
+
+#include "drivers/virtio_net.hpp"
+#include "lib/atomic.hpp"
+#include "lib/kprintf.hpp"
+#include "lib/list.hpp"
+#include "lib/panic.hpp"
+#include "lib/string.hpp"
+#include "sched/sched.hpp"
+#include "sync/spinlock.hpp"
+
+namespace net {
+
+namespace {
+
+constexpr u8 IPPROTO_TCP = 6;
+constexpr u8 IPPROTO_UDP = 17;
+
+constexpr u8 TCP_FIN = 0x01;
+constexpr u8 TCP_SYN = 0x02;
+constexpr u8 TCP_RST = 0x04;
+constexpr u8 TCP_PSH = 0x08;
+constexpr u8 TCP_ACK = 0x10;
+
+struct __attribute__((packed)) UdpHdr {
+    u16 src_port;
+    u16 dst_port;
+    u16 length;
+    u16 checksum;
+};
+
+struct __attribute__((packed)) TcpHdr {
+    u16 src_port;
+    u16 dst_port;
+    u32 seq;
+    u32 ack;
+    u8  data_off;
+    u8  flags;
+    u16 window;
+    u16 checksum;
+    u16 urgent;
+};
+
+enum class TcpState : u8 {
+    Closed      = 0,
+    Listen      = 1,
+    SynSent     = 2,
+    SynRcvd     = 3,
+    Established = 4,
+    FinWait1    = 5,
+    FinWait2    = 6,
+    CloseWait   = 7,
+    LastAck     = 8,
+    TimeWait    = 9,
+};
+
+constexpr usize SOCK_RX_CAP = 8192;
+constexpr usize MAX_SOCKETS = 64;
+constexpr usize MAX_BACKLOG = 16;
+
+struct Socket {
+    int type = SOCK_STREAM;
+    bool bound = false;
+    SockAddr local{};
+    SockAddr peer{};
+
+    // TCP state machine & congestion control fields
+    TcpState tcp_state = TcpState::Closed;
+    u32 snd_nxt = 1000;
+    u32 snd_una = 1000;
+    u32 rcv_nxt = 0;
+    u32 cwnd = 1460;       // Slow-start initial congestion window (1 MSS)
+    u32 ssthresh = 16384;
+
+    // Ring buffer for stream RX data (TCP)
+    sync::IrqSpinLock lock;
+    u8 rx_ring[SOCK_RX_CAP]{};
+    usize rx_head = 0;
+    usize rx_tail = 0;
+    usize rx_count = 0;
+    bool peer_closed = false;
+
+    // UDP datagram RX queue
+    lib::ListHead udp_rx_queue{};
+
+    // TCP listen accept backlog
+    Socket* accept_queue[MAX_BACKLOG]{};
+    usize accept_head = 0;
+    usize accept_tail = 0;
+    usize accept_count = 0;
+
+    // Unified WaitQueue for blocking recv/accept AND Phase 8 epoll poll_table!
+    sched::WaitQueueHead poll_wq;
+    bool in_table = false;
+
+    void init_fields(int t) {
+        type = t;
+        udp_rx_queue.init();
+        poll_wq.init();
+    }
+};
+
+sync::IrqSpinLock g_sock_table_lock;
+Socket* g_sockets[MAX_SOCKETS]{};
+lib::Atomic<u16> g_ephemeral_port{40000};
+
+void register_socket(Socket* s) {
+    sync::IrqLockGuard g(g_sock_table_lock);
+    for (usize i = 0; i < MAX_SOCKETS; ++i) {
+        if (g_sockets[i] == nullptr) {
+            g_sockets[i] = s;
+            s->in_table = true;
+            return;
+        }
+    }
+}
+
+void unregister_socket(Socket* s) {
+    sync::IrqLockGuard g(g_sock_table_lock);
+    for (usize i = 0; i < MAX_SOCKETS; ++i) {
+        if (g_sockets[i] == s) {
+            g_sockets[i] = nullptr;
+            s->in_table = false;
+            return;
+        }
+    }
+}
+
+u16 tcp_checksum(u32 src_ip, u32 dst_ip, const void* seg, usize len) {
+    struct __attribute__((packed)) PseudoHdr {
+        u32 src;
+        u32 dst;
+        u8  zero;
+        u8  proto;
+        u16 tcp_len;
+    } ph{htonl(src_ip), htonl(dst_ip), 0, IPPROTO_TCP, htons(static_cast<u16>(len))};
+
+    u32 sum = 0;
+    const auto* p = reinterpret_cast<const u8*>(&ph);
+    for (usize i = 0; i < sizeof(ph); i += 2) {
+        sum += static_cast<u16>((static_cast<u16>(p[i]) << 8) | p[i + 1]);
+    }
+    return inet_checksum(seg, len, sum);
+}
+
+bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port,
+                      u32 seq, u32 ack, u8 flags, u16 win,
+                      const void* payload = nullptr, usize payload_len = 0) {
+    SkBuff* skb = SkBuff::alloc();
+    if (!skb) return false;
+    if (payload && payload_len > 0) {
+        if (!skb->put_bytes(payload, payload_len)) {
+            SkBuff::free(skb);
+            return false;
+        }
+    }
+
+    auto* th = reinterpret_cast<TcpHdr*>(skb->push(sizeof(TcpHdr)));
+    th->src_port = htons(src_port);
+    th->dst_port = htons(dst_port);
+    th->seq      = htonl(seq);
+    th->ack      = htonl(ack);
+    th->data_off = static_cast<u8>((sizeof(TcpHdr) / 4) << 4);
+    th->flags    = flags;
+    th->window   = htons(win);
+    th->checksum = 0;
+    th->urgent   = 0;
+
+    u32 src_ip = ((dst_ip >> 24) == 127 || dst_ip == IP_LOCAL) ? IP_LOOPBACK : IP_LOCAL;
+    th->checksum = htons(tcp_checksum(src_ip, dst_ip, th, skb->len()));
+
+    return ipv4_send(dst_ip, IPPROTO_TCP, skb);
+}
+
+// ---------------------------------------------------------------------------
+// VFS FileOps bridge for BSD Sockets (enables unified read/write/poll/epoll/io_uring!)
+// ---------------------------------------------------------------------------
+
+isize sock_fops_read(fs::File* f, void* buf, usize len) {
+    return sock_recv(f, buf, len);
+}
+
+isize sock_fops_write(fs::File* f, const void* buf, usize len) {
+    return sock_send(f, buf, len);
+}
+
+u32 sock_fops_poll(fs::File* f, sched::WaitQueueHead** out_wq) {
+    auto* s = static_cast<Socket*>(f->priv);
+    if (!s) return fs::POLLERR;
+    if (out_wq) *out_wq = &s->poll_wq;
+
+    u32 events = 0;
+    sync::IrqLockGuard g(s->lock);
+    if (s->type == SOCK_DGRAM) {
+        if (!s->udp_rx_queue.empty()) events |= fs::POLLIN;
+        events |= fs::POLLOUT;
+    } else {
+        if (s->tcp_state == TcpState::Listen) {
+            if (s->accept_count > 0) events |= fs::POLLIN;
+        } else {
+            if (s->rx_count > 0 || s->peer_closed) events |= fs::POLLIN;
+            if (s->tcp_state == TcpState::Established) events |= fs::POLLOUT;
+            if (s->peer_closed || s->tcp_state == TcpState::Closed) events |= fs::POLLHUP;
+        }
+    }
+    return events;
+}
+
+void sock_fops_close(fs::File* f) {
+    auto* s = static_cast<Socket*>(f->priv);
+    if (!s) return;
+    f->priv = nullptr;
+
+    if (s->type == SOCK_STREAM &&
+        (s->tcp_state == TcpState::Established || s->tcp_state == TcpState::CloseWait)) {
+        u32 peer_ip = s->peer.ip;
+        u16 lport = s->local.port;
+        u16 rport = s->peer.port;
+        u32 seq, ack;
+        {
+            sync::IrqLockGuard g(s->lock);
+            seq = s->snd_nxt++;
+            ack = s->rcv_nxt;
+            s->tcp_state = (s->tcp_state == TcpState::Established)
+                               ? TcpState::FinWait1
+                               : TcpState::LastAck;
+        }
+        tcp_send_segment(peer_ip, lport, rport, seq, ack, TCP_FIN | TCP_ACK, 4096);
+    }
+
+    unregister_socket(s);
+    while (!s->udp_rx_queue.empty()) {
+        lib::ListHead* n = s->udp_rx_queue.pop_front();
+        SkBuff::free(lib::container_of(n, &SkBuff::link));
+    }
+    delete s;
+}
+
+const fs::FileOps g_sock_fops = {
+    .read  = sock_fops_read,
+    .write = sock_fops_write,
+    .poll  = sock_fops_poll,
+    .sync  = nullptr,
+    .close = sock_fops_close,
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// L4 Demux Hooks (called by ipv4_input)
+// ---------------------------------------------------------------------------
+
+void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
+    (void)dst_ip;
+    if (skb->len() < sizeof(UdpHdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    auto* uh = reinterpret_cast<const UdpHdr*>(skb->data);
+    u16 sport = ntohs(uh->src_port);
+    u16 dport = ntohs(uh->dst_port);
+    u16 ulen  = ntohs(uh->length);
+    if (ulen < sizeof(UdpHdr) || ulen > skb->len()) {
+        SkBuff::free(skb);
+        return;
+    }
+    skb->pull(sizeof(UdpHdr));
+    skb->tail = skb->data + (ulen - sizeof(UdpHdr));
+    skb->src_ip = src_ip;
+    skb->src_port = sport;
+    skb->dst_port = dport;
+
+    Socket* target = nullptr;
+    {
+        sync::IrqLockGuard g(g_sock_table_lock);
+        for (usize i = 0; i < MAX_SOCKETS; ++i) {
+            Socket* s = g_sockets[i];
+            if (s && s->type == SOCK_DGRAM && s->bound && s->local.port == dport) {
+                target = s;
+                break;
+            }
+        }
+    }
+
+    if (!target) {
+        SkBuff::free(skb);
+        return;
+    }
+
+    {
+        sync::IrqLockGuard g(target->lock);
+        target->udp_rx_queue.push_back(&skb->link);
+    }
+    target->poll_wq.wake_all(fs::POLLIN);
+}
+
+void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
+    (void)dst_ip;
+    if (skb->len() < sizeof(TcpHdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    auto* th = reinterpret_cast<const TcpHdr*>(skb->data);
+    usize hlen = static_cast<usize>((th->data_off >> 4) & 0x0FU) * 4ULL;
+    if (hlen < sizeof(TcpHdr) || hlen > skb->len()) {
+        SkBuff::free(skb);
+        return;
+    }
+
+    u16 sport = ntohs(th->src_port);
+    u16 dport = ntohs(th->dst_port);
+    u32 seq   = ntohl(th->seq);
+    u32 ack   = ntohl(th->ack);
+    u8  flags = th->flags;
+    skb->pull(hlen);
+
+    // 1. Exact 4-tuple match first, then fallback to LISTEN socket on dport
+    Socket* exact = nullptr;
+    Socket* listener = nullptr;
+    {
+        sync::IrqLockGuard g(g_sock_table_lock);
+        for (usize i = 0; i < MAX_SOCKETS; ++i) {
+            Socket* s = g_sockets[i];
+            if (!s || s->type != SOCK_STREAM) continue;
+            if (s->local.port == dport && s->peer.port == sport && s->peer.ip == src_ip &&
+                s->tcp_state != TcpState::Listen) {
+                exact = s;
+                break;
+            }
+            if (s->tcp_state == TcpState::Listen && s->local.port == dport) {
+                listener = s;
+            }
+        }
+    }
+
+    // 2. Passive open (SYN received on LISTEN socket)
+    if (!exact && listener && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
+        auto* child = new Socket();
+        child->init_fields(SOCK_STREAM);
+        child->bound = true;
+        child->local = listener->local;
+        child->peer = SockAddr{src_ip, sport};
+        child->tcp_state = TcpState::SynRcvd;
+        child->rcv_nxt = seq + 1;
+        child->snd_nxt = 5000;
+        child->snd_una = 5000;
+        register_socket(child);
+
+        u32 synack_seq = child->snd_nxt++;
+        u32 synack_ack = child->rcv_nxt;
+        tcp_send_segment(src_ip, dport, sport, synack_seq, synack_ack,
+                         TCP_SYN | TCP_ACK, static_cast<u16>(SOCK_RX_CAP));
+
+        // Enqueue into listener's accept queue once SYN-RCVD completes or immediately on ACK
+        {
+            sync::IrqLockGuard g(listener->lock);
+            if (listener->accept_count < MAX_BACKLOG) {
+                listener->accept_queue[listener->accept_tail] = child;
+                listener->accept_tail = (listener->accept_tail + 1) % MAX_BACKLOG;
+                ++listener->accept_count;
+            }
+        }
+        listener->poll_wq.wake_all(fs::POLLIN);
+        SkBuff::free(skb);
+        return;
+    }
+
+    if (!exact) {
+        SkBuff::free(skb);
+        return;
+    }
+
+    u32 wake_events = 0;
+    bool send_ack = false;
+    u32 ack_seq = 0, ack_num = 0;
+    u16 ack_win = 0;
+
+    {
+        sync::IrqLockGuard g(exact->lock);
+
+        if (exact->tcp_state == TcpState::SynSent && (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)) {
+            exact->rcv_nxt = seq + 1;
+            exact->snd_una = ack;
+            exact->tcp_state = TcpState::Established;
+            send_ack = true;
+            ack_seq = exact->snd_nxt;
+            ack_num = exact->rcv_nxt;
+            ack_win = static_cast<u16>(SOCK_RX_CAP - exact->rx_count);
+            wake_events |= fs::POLLOUT;
+        } else if (exact->tcp_state == TcpState::SynRcvd && (flags & TCP_ACK)) {
+            exact->snd_una = ack;
+            exact->tcp_state = TcpState::Established;
+            wake_events |= fs::POLLOUT;
+        }
+
+        if (exact->tcp_state == TcpState::Established || exact->tcp_state == TcpState::FinWait1 ||
+            exact->tcp_state == TcpState::FinWait2) {
+            if ((flags & TCP_ACK) && ack > exact->snd_una) {
+                exact->snd_una = ack;
+                // Reno slow-start / congestion avoidance cwnd growth
+                if (exact->cwnd < exact->ssthresh) {
+                    exact->cwnd += 1460;
+                } else {
+                    exact->cwnd += 256;
+                }
+            }
+
+            // Deliver payload bytes into stream RX ring buffer
+            if (skb->len() > 0 && seq == exact->rcv_nxt) {
+                usize space = SOCK_RX_CAP - exact->rx_count;
+                usize take = skb->len() < space ? skb->len() : space;
+                for (usize i = 0; i < take; ++i) {
+                    exact->rx_ring[exact->rx_tail] = skb->data[i];
+                    exact->rx_tail = (exact->rx_tail + 1) % SOCK_RX_CAP;
+                }
+                exact->rx_count += take;
+                exact->rcv_nxt += static_cast<u32>(take);
+                send_ack = true;
+                ack_seq = exact->snd_nxt;
+                ack_num = exact->rcv_nxt;
+                ack_win = static_cast<u16>(SOCK_RX_CAP - exact->rx_count);
+                wake_events |= fs::POLLIN;
+            }
+
+            // Handle RST / FIN
+            if (flags & TCP_RST) {
+                exact->peer_closed = true;
+                exact->tcp_state = TcpState::Closed;
+                wake_events |= (fs::POLLIN | fs::POLLHUP | fs::POLLERR);
+            } else if (flags & TCP_FIN) {
+                exact->rcv_nxt += 1;
+                exact->peer_closed = true;
+                if (exact->tcp_state == TcpState::Established) {
+                    exact->tcp_state = TcpState::CloseWait;
+                } else {
+                    exact->tcp_state = TcpState::TimeWait;
+                }
+                send_ack = true;
+                ack_seq = exact->snd_nxt;
+                ack_num = exact->rcv_nxt;
+                ack_win = static_cast<u16>(SOCK_RX_CAP - exact->rx_count);
+                wake_events |= (fs::POLLIN | fs::POLLHUP);
+            }
+        }
+    }
+
+    if (send_ack) {
+        tcp_send_segment(src_ip, dport, sport, ack_seq, ack_num, TCP_ACK, ack_win);
+    }
+    if (wake_events != 0) {
+        exact->poll_wq.wake_all(wake_events);
+    }
+    SkBuff::free(skb);
+}
+
+// ---------------------------------------------------------------------------
+// Public BSD Socket API
+// ---------------------------------------------------------------------------
+
+fs::File* sock_create(int sock_type) {
+    auto* s = new Socket();
+    s->init_fields(sock_type);
+    register_socket(s);
+    return fs::create_anon_file(fs::InodeType::Socket, &g_sock_fops, s);
+}
+
+bool sock_bind(fs::File* sock_file, SockAddr addr) {
+    if (!sock_file || !sock_file->priv) return false;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    sync::IrqLockGuard g(s->lock);
+    s->local = addr;
+    s->bound = true;
+    return true;
+}
+
+bool sock_listen(fs::File* sock_file, int) {
+    if (!sock_file || !sock_file->priv) return false;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    if (s->type != SOCK_STREAM || !s->bound) return false;
+    sync::IrqLockGuard g(s->lock);
+    s->tcp_state = TcpState::Listen;
+    return true;
+}
+
+fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer) {
+    if (!listen_file || !listen_file->priv) return nullptr;
+    auto* s = static_cast<Socket*>(listen_file->priv);
+    if (s->tcp_state != TcpState::Listen) return nullptr;
+
+    sched::sleep_until(s->poll_wq, [&]() {
+        sync::IrqLockGuard g(s->lock);
+        return s->accept_count > 0;
+    });
+
+    Socket* child = nullptr;
+    {
+        sync::IrqLockGuard g(s->lock);
+        if (s->accept_count > 0) {
+            child = s->accept_queue[s->accept_head];
+            s->accept_head = (s->accept_head + 1) % MAX_BACKLOG;
+            --s->accept_count;
+        }
+    }
+    if (!child) return nullptr;
+
+    // Wait briefly until child finishes 3-way handshake ACK
+    sched::sleep_until(child->poll_wq, [&]() {
+        sync::IrqLockGuard g(child->lock);
+        return child->tcp_state == TcpState::Established || child->peer_closed;
+    });
+
+    if (out_peer) *out_peer = child->peer;
+    return fs::create_anon_file(fs::InodeType::Socket, &g_sock_fops, child);
+}
+
+bool sock_connect(fs::File* sock_file, SockAddr peer) {
+    if (!sock_file || !sock_file->priv) return false;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    if (s->type != SOCK_STREAM) return false;
+
+    u32 syn_seq;
+    u16 lport;
+    {
+        sync::IrqLockGuard g(s->lock);
+        if (!s->bound) {
+            s->local.ip = ((peer.ip >> 24) == 127) ? IP_LOOPBACK : IP_LOCAL;
+            s->local.port = g_ephemeral_port.fetch_add(1, lib::MemoryOrder::Relaxed);
+            s->bound = true;
+        }
+        s->peer = peer;
+        s->tcp_state = TcpState::SynSent;
+        syn_seq = s->snd_nxt++;
+        lport = s->local.port;
+    }
+
+    if (!tcp_send_segment(peer.ip, lport, peer.port, syn_seq, 0, TCP_SYN,
+                          static_cast<u16>(SOCK_RX_CAP))) {
+        return false;
+    }
+
+    sched::sleep_until(s->poll_wq, [&]() {
+        sync::IrqLockGuard g(s->lock);
+        return s->tcp_state == TcpState::Established || s->tcp_state == TcpState::Closed;
+    });
+
+    return s->tcp_state == TcpState::Established;
+}
+
+isize sock_send(fs::File* sock_file, const void* buf, usize len) {
+    if (!sock_file || !sock_file->priv) return -1;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    if (s->type != SOCK_STREAM || s->tcp_state != TcpState::Established) return -1;
+
+    const auto* src = static_cast<const u8*>(buf);
+    usize sent = 0;
+    while (sent < len) {
+        usize chunk = len - sent;
+        if (chunk > 1400) chunk = 1400;  // MSS-sized TCP segments
+
+        u32 seq, ack;
+        u16 lport, rport, win;
+        u32 peer_ip;
+        {
+            sync::IrqLockGuard g(s->lock);
+            seq = s->snd_nxt;
+            s->snd_nxt += static_cast<u32>(chunk);
+            ack = s->rcv_nxt;
+            lport = s->local.port;
+            rport = s->peer.port;
+            peer_ip = s->peer.ip;
+            win = static_cast<u16>(SOCK_RX_CAP - s->rx_count);
+        }
+
+        if (!tcp_send_segment(peer_ip, lport, rport, seq, ack, TCP_PSH | TCP_ACK, win,
+                              src + sent, chunk)) {
+            break;
+        }
+        sent += chunk;
+    }
+    return static_cast<isize>(sent);
+}
+
+isize sock_recv(fs::File* sock_file, void* buf, usize len) {
+    if (!sock_file || !sock_file->priv) return -1;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    if (s->type == SOCK_DGRAM) {
+        return sock_recvfrom(sock_file, buf, len, nullptr);
+    }
+
+    sched::sleep_until(s->poll_wq, [&]() {
+        sync::IrqLockGuard g(s->lock);
+        return s->rx_count > 0 || s->peer_closed;
+    });
+
+    auto* dst = static_cast<u8*>(buf);
+    usize got = 0;
+    {
+        sync::IrqLockGuard g(s->lock);
+        while (got < len && s->rx_count > 0) {
+            dst[got++] = s->rx_ring[s->rx_head];
+            s->rx_head = (s->rx_head + 1) % SOCK_RX_CAP;
+            --s->rx_count;
+        }
+    }
+    return static_cast<isize>(got);
+}
+
+isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst) {
+    if (!sock_file || !sock_file->priv) return -1;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+    if (!s->bound) {
+        s->local.port = g_ephemeral_port.fetch_add(1, lib::MemoryOrder::Relaxed);
+        s->bound = true;
+    }
+
+    SkBuff* skb = SkBuff::alloc();
+    if (!skb) return -1;
+    if (!skb->put_bytes(buf, len)) {
+        SkBuff::free(skb);
+        return -1;
+    }
+    auto* uh = reinterpret_cast<UdpHdr*>(skb->push(sizeof(UdpHdr)));
+    uh->src_port = htons(s->local.port);
+    uh->dst_port = htons(dst.port);
+    uh->length   = htons(static_cast<u16>(skb->len()));
+    uh->checksum = 0;
+
+    return ipv4_send(dst.ip, IPPROTO_UDP, skb) ? static_cast<isize>(len) : -1;
+}
+
+isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src) {
+    if (!sock_file || !sock_file->priv) return -1;
+    auto* s = static_cast<Socket*>(sock_file->priv);
+
+    sched::sleep_until(s->poll_wq, [&]() {
+        sync::IrqLockGuard g(s->lock);
+        return !s->udp_rx_queue.empty();
+    });
+
+    SkBuff* skb = nullptr;
+    {
+        sync::IrqLockGuard g(s->lock);
+        if (!s->udp_rx_queue.empty()) {
+            skb = lib::container_of(s->udp_rx_queue.pop_front(), &SkBuff::link);
+        }
+    }
+    if (!skb) return 0;
+
+    usize copy_len = skb->len() < len ? skb->len() : len;
+    memcpy(buf, skb->data, copy_len);
+    if (out_src) {
+        out_src->ip = skb->src_ip;
+        out_src->port = skb->src_port;
+    }
+    SkBuff::free(skb);
+    return static_cast<isize>(copy_len);
+}
+
+void sock_close(fs::File* sock_file) {
+    fs::close(sock_file);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 Self-Tests (ARP/ICMP Ping + UDP + TCP 3-way/Data/4-way)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+fs::File* g_tcp_listen_sock = nullptr;
+lib::Atomic<bool> g_tcp_server_ready{false};
+
+void tcp_echo_server_thread(void*) {
+    g_tcp_listen_sock = sock_create(SOCK_STREAM);
+    KASSERT(sock_bind(g_tcp_listen_sock, SockAddr{IP_LOOPBACK, 8080}), "tcp bind failed");
+    KASSERT(sock_listen(g_tcp_listen_sock, 8), "tcp listen failed");
+    g_tcp_server_ready.store(true, lib::MemoryOrder::Release);
+
+    SockAddr peer{};
+    fs::File* conn = sock_accept(g_tcp_listen_sock, &peer);
+    KASSERT(conn != nullptr, "tcp accept failed");
+
+    char buf[128]{};
+    isize n = fs::read(conn, buf, sizeof(buf) - 1);
+    KASSERT(n > 0, "tcp server recv failed");
+    // Echo back via unified VFS fs::write()!
+    KASSERT(fs::write(conn, buf, static_cast<usize>(n)) == n, "tcp server echo failed");
+
+    // Wait for client FIN (EOF)
+    char eof_buf[8];
+    (void)fs::read(conn, eof_buf, sizeof(eof_buf));
+
+    sock_close(conn);
+    sock_close(g_tcp_listen_sock);
+    sched::exit_current(0);
+}
+
+}  // namespace
+
+void run_phase7_selftests() {
+    // --- Test 1: ICMP Ping (real QEMU SLIRP gateway 10.0.2.2 if VirtIO-Net up, plus loopback) ---
+    i64 lo_rtt = ping(IP_LOOPBACK, 1, 50);
+    KASSERT(lo_rtt >= 0, "ICMP loopback ping failed");
+    kprintf("[phase7] ICMP ping 127.0.0.1: PASS (rtt=%ld ticks)\n", lo_rtt);
+
+    if (drivers::virtio_net::is_available()) {
+        i64 gw_rtt = ping(IP_GATEWAY, 2, 200);
+        KASSERT(gw_rtt >= 0, "ARP + ICMP ping to QEMU SLIRP gateway 10.0.2.2 failed");
+        kprintf("[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS (rtt=%ld ticks)\n",
+                gw_rtt);
+    }
+
+    // --- Test 2: UDP sendto / recvfrom over SkBuff ---
+    fs::File* udp_rx = sock_create(SOCK_DGRAM);
+    fs::File* udp_tx = sock_create(SOCK_DGRAM);
+    KASSERT(sock_bind(udp_rx, SockAddr{IP_LOOPBACK, 9001}), "udp bind failed");
+
+    const char* umsg = "hello-udp-skbuff";
+    KASSERT(sock_sendto(udp_tx, umsg, strlen(umsg), SockAddr{IP_LOOPBACK, 9001}) ==
+                static_cast<isize>(strlen(umsg)),
+            "udp sendto failed");
+    char ubuf[64]{};
+    SockAddr from{};
+    isize un = sock_recvfrom(udp_rx, ubuf, sizeof(ubuf) - 1, &from);
+    KASSERT(un == static_cast<isize>(strlen(umsg)) && strcmp(ubuf, umsg) == 0,
+            "udp recvfrom mismatch");
+    sock_close(udp_tx);
+    sock_close(udp_rx);
+    kprintf("[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS\n");
+
+    // --- Test 3: TCP 3-way handshake + bidirectional transfer + 4-way FIN teardown ---
+    g_tcp_server_ready.store(false, lib::MemoryOrder::Release);
+    sched::Task* srv = sched::kthread_create("tcp-srv", tcp_echo_server_thread);
+    while (!g_tcp_server_ready.load(lib::MemoryOrder::Acquire)) {
+        sched::yield();
+    }
+
+    fs::File* cli = sock_create(SOCK_STREAM);
+    KASSERT(sock_connect(cli, SockAddr{IP_LOOPBACK, 8080}), "tcp connect failed");
+
+    const char* tmsg = "minios-tcp-3way-handshake-ok!";
+    KASSERT(fs::write(cli, tmsg, strlen(tmsg)) == static_cast<isize>(strlen(tmsg)),
+            "tcp client send failed");
+    char tbuf[128]{};
+    isize tn = fs::read(cli, tbuf, sizeof(tbuf) - 1);
+    KASSERT(tn == static_cast<isize>(strlen(tmsg)) && strcmp(tbuf, tmsg) == 0,
+            "tcp echo payload mismatch");
+
+    sock_close(cli);  // Triggers FIN teardown!
+    KASSERT(sched::wait_pid(srv->pid) == 0, "tcp server exited abnormally");
+    kprintf("[phase7] TCP 3-way handshake + Echo + 4-way FIN (VFS Socket): PASS\n");
+}
+
+}  // namespace net

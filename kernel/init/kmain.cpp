@@ -11,6 +11,7 @@
 #include "lib/panic.hpp"
 #include "lib/types.hpp"
 #include "mm/mm.hpp"
+#include "net/net.hpp"
 #include "proc/syscall.hpp"
 #include "sched/sched.hpp"
 
@@ -204,7 +205,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 6)\n");
+    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 7)\n");
     kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
@@ -244,6 +245,10 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs, OverlayFS & test
     fs::init();
     fs::run_phase6_selftests();
+
+    // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD Sockets & test
+    net::init();
+    net::run_phase7_selftests();
 
     kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

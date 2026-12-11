@@ -1,0 +1,16 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.asm
+*.img
+
+# Editor / IDE / OS files
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json
+*.swp
+*~

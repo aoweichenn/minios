@@ -1,0 +1,85 @@
+# minios 学习路线图与 Linux 内核源码对照索引
+
+> 架构：**RISC-V 64 (`rv64gc` + `Sv39` + QEMU `virt`)**  
+> 语言：**Freestanding C++20 + 少量汇编**  
+> 定位：**驱动保持极简，均衡深挖现代 Linux 四大核心支柱（内存管理、多核并发与调度、VFS/存储、网络协议栈与高性能 I/O）**
+
+---
+
+## 一、主线 10 阶段进度追踪
+
+### Stage I：启动、中断与核心内存管理
+
+- [x] **Phase 0：SMP-Ready 裸机启动底座**
+  - **实现内容**：OpenSBI 引导进入 S-Mode (`0x80200000`)、多核启动栈布局、清 `.bss`、执行 `.init_array`、极简 NS16550A UART、`kprintf`、`PerCpu` (`tp`)、DTB 校验、OpenSBI SRST 关机、QEMU 自动化测试。
+  - **对应 Linux 源码**：`arch/riscv/kernel/head.S`、`init/main.c`、`drivers/tty/serial/8250/`、`arch/riscv/kernel/sbi.c`。
+- [ ] **Phase 1：陷入、中断与高精度时钟**
+  - **实现内容**：`stvec` 汇编入口、`TrapFrame` 保存恢复、同步异常/时钟中断/外部中断分发、SBI Timer & 极简 PLIC 封装、`panic` 与调用栈回溯。
+  - **对应 Linux 源码**：`arch/riscv/kernel/entry.S`、`kernel/irq/`、`drivers/clocksource/timer-riscv.c`。
+- [ ] **Phase 2：现代内存管理（上）— Buddy + Sv39 高半核 + Per-CPU SLUB**
+  - **实现内容**：解析 DTB 发现物理 RAM、Buddy System 物理页帧分配器、Sv39 三级页表与高半核映射、SLUB 风格 Per-CPU 对象缓存分配器 (`kmem_cache`)、`operator new/delete`。
+  - **对应 Linux 源码**：`mm/memblock.c`、`mm/page_alloc.c`、`mm/slub.c`、`arch/riscv/mm/init.c`。
+
+### Stage II：多核并发、调度与虚拟内存进阶
+
+- [ ] **Phase 3：SMP 多核与现代同步原语**
+  - **实现内容**：OpenSBI HSM 启动 4 核 (`-smp 4`)、`PerCpu` (`tp`)、Ticket SpinLock、SeqLock、简化版 RCU、RISC-V 弱内存模型 (`RVWMO` / `acquire`-`release`) 多核并发压测。
+  - **对应 Linux 源码**：`arch/riscv/kernel/smpboot.c`、`include/linux/percpu.h`、`kernel/locking/`、`kernel/rcu/`。
+- [ ] **Phase 4：多核抢占式调度器（Per-CPU RQ + 简化 CFS / EEVDF）**
+  - **实现内容**：`task_struct`、`switch_to` 汇编、每核独立就绪队列（消除全局大锁）、红黑树 + `vruntime`、IPI 跨核唤醒与工作窃取负载均衡。
+  - **对应 Linux 源码**：`include/linux/sched.h`、`kernel/sched/core.c`、`kernel/sched/fair.c`。
+- [ ] **Phase 5：现代内存管理（下）+ 用户态（ELF / VMA / COW / `mmap`）**
+  - **实现内容**：ELF64 加载、`sret` 降权进入 U-Mode、系统调用表、`mm_struct` + `vm_area_struct` (VMA)、缺页异常按需分配 (Demand Paging)、写时复制 (COW) `fork`、匿名与文件 `mmap`、跨核 TLB Shootdown、`copy_from_user`。
+  - **对应 Linux 源码**：`fs/binfmt_elf.c`、`mm/memory.c` (`do_wp_page`)、`mm/mmap.c`、`kernel/fork.c`。
+
+### Stage III：文件系统、网络协议栈与高性能 I/O
+
+- [ ] **Phase 6A：VFS 核心骨架 + Dcache + 挂载树 + `tmpfs` / `/proc`**
+  - **实现内容**：`Superblock` / `Inode` / `Dentry` / `File` / `Mount` 四层抽象与跨文件系统挂载树、路径解析 (`path_lookup`)、Dcache 哈希表与 Negative Dentry、硬链接/符号链接、进程 FD 表、`tmpfs`、动态 `/proc/meminfo` 与 `/proc/stat`。
+  - **对应 Linux 源码**：`fs/super.c`、`fs/inode.c`、`fs/dcache.c`、`fs/namei.c`、`fs/namespace.c`。
+- [ ] **Phase 6B：Page Cache + 持久化文件系统 (`minifs`)**
+  - **实现内容**：极简 VirtIO-Blk 薄壳驱动、Page Cache (`AddressSpace`) 统一 `read`/`write` 与 `mmap` 缓存一致性、脏页标记与 `fsync` 刷盘、类 ext2 磁盘布局（Superblock + Inode/Block Bitmap + Direct/Indirect 块）、挂载 `disk.img` 持久化。
+  - **对应 Linux 源码**：`mm/filemap.c`、`fs/ext2/`、`fs/buffer.c`、`drivers/block/virtio_blk.c`。
+- [ ] **Phase 7：网络协议栈与 BSD Socket**
+  - **实现内容**：极简 VirtIO-Net 薄壳驱动、类 Linux `sk_buff` 零拷贝缓冲区、Ethernet / ARP / IPv4 / ICMP (`ping` 通宿主机)、UDP、核心 TCP 状态机（三次握手/滑动窗口/超时重传/四次挥手）、BSD Socket 接入 VFS `FileOps`。
+  - **对应 Linux 源码**：`include/linux/skbuff.h`、`net/ipv4/ip_input.c`、`net/ipv4/tcp_input.c`、`net/socket.c`。
+- [ ] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
+  - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
+  - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
+- [ ] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
+  - **实现内容**：用户/内核共享 `mmap` 环形队列 Submission Queue (SQ) 与 Completion Queue (CQ)、SPSC 无锁原子内存序、批量异步文件读写与 Socket 收发；最小交互式 Shell 与 `ps`/`free`/`ping`/`ls`/`cat` 串联演示。
+  - **对应 Linux 源码**：`io_uring/io_uring.c`、`io_uring/rw.c`、`io_uring/net.c`。
+
+---
+
+## 二、五大领域高阶选修加餐模块库
+
+> 完成对应前置 Phase 后即可随时插拔实现，每项均配套量化 Benchmark 或故障注入验证。
+
+### 专题 A：文件系统与存储深水区
+- [ ] **A1. WAL 预写日志与崩溃一致性**（前置：Phase 6B | 对标 `fs/jbd2/`）
+  - 环形 Journal、事务合并、两阶段刷盘屏障 + CRC32 `TxCommit`、Checkpoint 与开机 Replay、断电故障注入器 + `fsck` 100% 校验。
+- [ ] **A2. Dcache RCU-walk 无锁路径查找**（前置：Phase 3 + 6A | 对标 `fs/namei.c`）
+  - `Dentry` `SeqLock` + RCU 哈希桶、无锁快速路径 `lookup_rcu_walk` + 退化 `unlazy_walk`、拓扑序目录锁消除 `rename` 死锁、4 核压测对比。
+- [ ] **A3. Copy-on-Write 文件系统与瞬时快照**（前置：Phase 6B | 对标 `fs/btrfs/`）
+  - 简化 CoW B-Tree、双槽原子切换 `RootBlock`、$O(1)$ 零拷贝快照 (`snapshot`)、克隆 (`reflink`) 与一键回滚。
+- [ ] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
+  - `lowerdir` + `upperdir` + Copy-Up + Whiteout（Docker 镜像分层底层原理）；Page Cache 预读窗口与 `O_DIRECT` 绕过缓存对比。
+
+### 专题 B：现代内存管理深水区
+- [ ] **B1. 反向映射 (`rmap`) + 双链表 LRU 页面回收 (`kswapd`) + Swap & OOM Killer**（前置：Phase 5 + 6B | 对标 `mm/vmscan.c`, `mm/rmap.c`, `mm/oom_kill.c`）
+- [ ] **B2. Sv39 2MiB 大页 (HugePage) + 批量跨核 TLB Shootdown**（前置：Phase 2 + 5 | 对标 `mm/huge_memory.c`, `arch/riscv/mm/tlbflush.c`）
+- [ ] **B3. 内核级内存安全检测器（迷你 KASAN / SLUB Redzone & Poisoning）**（前置：Phase 2 | 对标 `mm/slub.c`, `mm/kasan/`）
+
+### 专题 C：多核高并发、调度与容器隔离深水区
+- [ ] **C1. 完整 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
+- [ ] **C2. MCS 队列自旋锁 + `percpu_counter` + 无锁 MPMC Ring + 4 核争用 Benchmark**（前置：Phase 3 | 对标 `kernel/locking/qspinlock.c`, `lib/percpu_counter.c`）
+- [ ] **C3. 轻量级容器内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
+
+### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
+- [ ] **D1. TCP 拥塞控制（慢启动/Reno）+ `sendfile()` 零拷贝发送**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
+- [ ] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
+- [ ] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`）
+
+### 专题 E：真 Linux 双轨源码对照实验室
+- [ ] **E1. QEMU 运行真 Linux 6.x RISC-V 内核 + BusyBox，GDB 单步对照关键内核路径并沉淀 `docs/linux_compare/` 笔记**

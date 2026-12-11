@@ -11,12 +11,14 @@
 #include "mm/buddy.hpp"
 #include "mm/slub.hpp"
 #include "mm/sv39.hpp"
+#include "mm/vma.hpp"
 #include "sync/rcu.hpp"
 #include "sync/spinlock.hpp"
 
 extern "C" {
 void context_switch(sched::CalleeContext* prev, sched::CalleeContext* next);
 void kthread_trampoline();
+void ret_from_fork_trampoline();
 }
 
 namespace sched {
@@ -230,8 +232,14 @@ void schedule_irqoff(bool prev_stays_runnable) {
     rq.prev_to_finish = prev;
     ++rq.switches;
 
-    // Switch address space if moving between kernel/user tasks (Phase 5 hooks in here)
-    // (In Phase 4 all tasks share kernel_satp.)
+    // Switch address space if moving between kernel/user tasks
+    u64 target_satp = (next->mm != nullptr)
+        ? mm::sv39::make_satp(next->mm->page_table)
+        : mm::sv39::kernel_satp();
+    if (arch::read_satp() != target_satp) {
+        arch::write_satp(target_satp);
+        arch::sfence_vma();
+    }
 
     context_switch(&prev->ctx, &next->ctx);
 
@@ -273,6 +281,10 @@ void secondary_sched_loop(u64 cpu_index) {
 }
 
 }  // namespace
+
+extern "C" void finish_task_switch_c() {
+    finish_task_switch();
+}
 
 extern "C" void kthread_start_wrapper(Task* self) {
     // First thing every brand-new thread must do: finalize the switch from `prev` and enable IRQs!
@@ -515,6 +527,105 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     return task;
 }
 
+Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp) {
+    auto* task = new Task();
+    KASSERT(task != nullptr, "spawn_user_task OOM");
+
+    task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::Relaxed);
+    task->ppid = current() ? current()->pid : 0;
+    copy_name(task->name, name);
+    task->state = TaskState::Runnable;
+    task->is_user = true;
+    task->weight = NICE_0_WEIGHT;
+    task->slice_ticks = DEFAULT_SLICE;
+    task->slice_remaining = DEFAULT_SLICE;
+    task->mm = mm;
+
+    task->kstack_base = mm::buddy::alloc_pages(KSTACK_ORDER, /*zeroed=*/true);
+    KASSERT(task->kstack_base != 0, "spawn_user_task stack OOM");
+    task->kstack_top = task->kstack_base + KSTACK_SIZE;
+
+    // Place initial U-Mode TrapFrame at the top of the task's kernel stack
+    auto* tf = reinterpret_cast<arch::trap::TrapFrame*>(
+        task->kstack_top - sizeof(arch::trap::TrapFrame));
+    memset(tf, 0, sizeof(*tf));
+    tf->regs[2] = user_sp;          // U-Mode stack pointer
+    tf->sepc    = entry_pc;         // ELF entry point
+    tf->sstatus = arch::SSTATUS_SPIE;  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
+
+    task->ctx.ra = reinterpret_cast<u64>(&ret_from_fork_trampoline);
+    task->ctx.sp = reinterpret_cast<u64>(tf);
+
+    task->rq_link.init();
+    task->all_link.init();
+    task->sleep_link.init();
+
+    {
+        sync::IrqLockGuard g(g_all_tasks_lock);
+        g_all_tasks.push_back(&task->all_link);
+    }
+
+    enqueue_task(task);
+    return task;
+}
+
+Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
+    Task* parent = current();
+    if (!parent || !parent->mm) {
+        return nullptr;
+    }
+
+    mm::MmStruct* child_mm = mm::mm_clone_cow(parent->mm);
+    if (!child_mm) {
+        return nullptr;
+    }
+
+    auto* child = new Task();
+    if (!child) {
+        mm::mm_destroy(child_mm);
+        return nullptr;
+    }
+
+    child->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::Relaxed);
+    child->ppid = parent->pid;
+    copy_name(child->name, parent->name);
+    child->state = TaskState::Runnable;
+    child->is_user = true;
+    child->weight = parent->weight;
+    child->slice_ticks = parent->slice_ticks;
+    child->slice_remaining = parent->slice_ticks;
+    child->mm = child_mm;
+
+    child->kstack_base = mm::buddy::alloc_pages(KSTACK_ORDER, /*zeroed=*/true);
+    if (child->kstack_base == 0) {
+        mm::mm_destroy(child_mm);
+        delete child;
+        return nullptr;
+    }
+    child->kstack_top = child->kstack_base + KSTACK_SIZE;
+
+    // Duplicate parent's TrapFrame; fork() returns 0 in child (a0 = regs[10] = 0)
+    auto* child_tf = reinterpret_cast<arch::trap::TrapFrame*>(
+        child->kstack_top - sizeof(arch::trap::TrapFrame));
+    memcpy(child_tf, parent_tf, sizeof(*child_tf));
+    child_tf->regs[10] = 0;  // Child return value = 0
+
+    child->ctx.ra = reinterpret_cast<u64>(&ret_from_fork_trampoline);
+    child->ctx.sp = reinterpret_cast<u64>(child_tf);
+
+    child->rq_link.init();
+    child->all_link.init();
+    child->sleep_link.init();
+
+    {
+        sync::IrqLockGuard g(g_all_tasks_lock);
+        g_all_tasks.push_back(&child->all_link);
+    }
+
+    enqueue_task(child);
+    return child;
+}
+
 void yield() {
     if (!g_sched_ready.load(lib::MemoryOrder::Acquire)) {
         return;
@@ -618,6 +729,10 @@ i32 wait_pid(u32 pid) {
             {
                 sync::IrqLockGuard g(g_all_tasks_lock);
                 target->all_link.unlink();
+            }
+            if (target->mm != nullptr) {
+                mm::mm_destroy(target->mm);
+                target->mm = nullptr;
             }
             if (target->kstack_base != 0) {
                 mm::buddy::free_pages(target->kstack_base, KSTACK_ORDER);

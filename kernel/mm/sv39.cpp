@@ -77,10 +77,10 @@ PageTable* create_user_page_table() {
     if (!pt) {
         return nullptr;
     }
-    // Copy kernel identity-map top-level entries (e.g., MMIO at index 0, RAM at index 2).
-    // User virtual addresses live in index 1 (0x4000_0000 .. 0x7fff_ffff) or high user VAs,
-    // cleanly disjoint from kernel RAM (0x8000_0000+, index 2) and MMIO (0x0c00_0000..0x1000_8000, index 0).
+    // Copy kernel identity-map top-level entries (MMIO at index 0, RAM at index 2).
+    // Index 1 (0x4000_0000 .. 0x7FFF_FFFF) is strictly private per-process U-Mode space!
     for (usize i = 0; i < 512; ++i) {
+        if (i == 1) continue;
         if (g_kernel_root->entries[i] & PTE_V) {
             pt->entries[i] = g_kernel_root->entries[i];
         }

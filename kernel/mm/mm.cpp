@@ -86,9 +86,9 @@ void run_selftests() {
     KASSERT(ok && (flags & sv39::PTE_R) && !(flags & sv39::PTE_W) && !(flags & sv39::PTE_X),
             ".rodata must be read-only");
 
-    // Dynamically map a high test VA (0x4000_0000) to a fresh physical page, write via VA, read via PA
+    // Dynamically map a kernel-only test VA (0xC000_0000, L2 index 3) to a fresh physical page
     paddr_t test_pa = buddy::alloc_page(/*zeroed=*/true);
-    vaddr_t test_va = 0x40000000ULL;
+    vaddr_t test_va = 0xC0000000ULL;
     KASSERT(sv39::map_page(sv39::kernel_root(), test_va, test_pa, sv39::PTE_R | sv39::PTE_W),
             "Dynamic Sv39 map_page failed");
     arch::sfence_vma_addr(test_va);

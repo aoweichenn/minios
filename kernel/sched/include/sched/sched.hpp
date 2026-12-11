@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arch/trap.hpp"
 #include "lib/types.hpp"
 #include "sched/task.hpp"
 
@@ -14,6 +15,12 @@ Task* current();
 // Spawn a new kernel thread and enqueue it on the least-loaded CPU's RunQueue
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
                      u64 weight = NICE_0_WEIGHT);
+
+// Spawn a U-Mode user process with prepared MmStruct, entry PC, and user SP
+Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
+
+// Fork the current U-Mode process using Copy-on-Write (COW) address space cloning
+Task* fork_current_task(const arch::trap::TrapFrame* parent_tf);
 
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
 void enqueue_task(Task* task, i32 preferred_cpu = -1);

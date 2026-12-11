@@ -28,7 +28,7 @@
 - [x] **Phase 4：多核抢占式调度器（Per-CPU RQ + 简化 CFS / EEVDF）**
   - **实现内容**：`task_struct`、`switch_to` 汇编、每核独立就绪队列（消除全局大锁）、红黑树 + `vruntime`、IPI 跨核唤醒与工作窃取负载均衡。
   - **对应 Linux 源码**：`include/linux/sched.h`、`kernel/sched/core.c`、`kernel/sched/fair.c`。
-- [ ] **Phase 5：现代内存管理（下）+ 用户态（ELF / VMA / COW / `mmap`）**
+- [x] **Phase 5：现代内存管理（下）+ 用户态（ELF / VMA / COW / `mmap`）**
   - **实现内容**：ELF64 加载、`sret` 降权进入 U-Mode、系统调用表、`mm_struct` + `vm_area_struct` (VMA)、缺页异常按需分配 (Demand Paging)、写时复制 (COW) `fork`、匿名与文件 `mmap`、跨核 TLB Shootdown、`copy_from_user`。
   - **对应 Linux 源码**：`fs/binfmt_elf.c`、`mm/memory.c` (`do_wp_page`)、`mm/mmap.c`、`kernel/fork.c`。
 

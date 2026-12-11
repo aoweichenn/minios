@@ -9,9 +9,10 @@ namespace arch {
 // ---------------------------------------------------------------------------
 
 // sstatus bits
-constexpr u64 SSTATUS_SIE  = 1ULL << 1;  // Supervisor Interrupt Enable
-constexpr u64 SSTATUS_SPIE = 1ULL << 5;  // Supervisor Previous Interrupt Enable
-constexpr u64 SSTATUS_SPP  = 1ULL << 8;  // Supervisor Previous Privilege (0=U, 1=S)
+constexpr u64 SSTATUS_SIE  = 1ULL << 1;   // Supervisor Interrupt Enable
+constexpr u64 SSTATUS_SPIE = 1ULL << 5;   // Supervisor Previous Interrupt Enable
+constexpr u64 SSTATUS_SPP  = 1ULL << 8;   // Supervisor Previous Privilege (0=U, 1=S)
+constexpr u64 SSTATUS_SUM  = 1ULL << 18;  // Permit Supervisor User Memory access
 
 // sie / sip bits
 constexpr u64 SIE_SSIE = 1ULL << 1;  // Supervisor Software Interrupt (IPI)

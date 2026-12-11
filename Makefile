@@ -28,7 +28,8 @@ INCLUDES := \
 	-Ikernel/lib/include \
 	-Ikernel/mm/include \
 	-Ikernel/sync/include \
-	-Ikernel/sched/include
+	-Ikernel/sched/include \
+	-Ikernel/proc/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -70,7 +71,8 @@ LDFLAGS := \
 ASM_SRCS := \
 	kernel/arch/riscv64/boot/entry.S \
 	kernel/arch/riscv64/trap/trap_entry.S \
-	kernel/sched/switch.S
+	kernel/sched/switch.S \
+	kernel/proc/user_embed.S
 
 CXX_SRCS := \
 	kernel/arch/riscv64/sbi.cpp \
@@ -86,10 +88,15 @@ CXX_SRCS := \
 	kernel/mm/buddy.cpp \
 	kernel/mm/sv39.cpp \
 	kernel/mm/slub.cpp \
+	kernel/mm/vma.cpp \
 	kernel/mm/mm.cpp \
 	kernel/sync/rcu.cpp \
 	kernel/sched/sched.cpp \
+	kernel/proc/elf.cpp \
+	kernel/proc/syscall.cpp \
 	kernel/init/kmain.cpp
+
+USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
 
 OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -106,11 +113,23 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 clean help
 
 all: build
 
 build: $(KERNEL_ELF) $(KERNEL_BIN)
+
+$(USER_PHASE5_ELF): user/phase5_test.cpp user/syscall_user.hpp user/user.ld
+	@mkdir -p $(dir $@)
+	$(CXX) $(TARGET_FLAGS) -Iuser -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+		-fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -O2 \
+		-c user/phase5_test.cpp -o $(BUILD_DIR)/user_phase5.o
+	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_phase5.o
+	@echo "[USR] Built $@"
+
+$(BUILD_DIR)/kernel/proc/user_embed.o: kernel/proc/user_embed.S $(USER_PHASE5_ELF)
+	@mkdir -p $(dir $@)
+	$(CXX) $(ASFLAGS) -c $< -o $@
 
 $(KERNEL_ELF): $(OBJS) $(LINKER_SCRIPT)
 	@mkdir -p $(dir $@)
@@ -158,7 +177,10 @@ test-p3: build
 test-p4: build
 	@bash scripts/test_phase4.sh
 
-test: test-p4
+test-p5: build
+	@bash scripts/test_phase5.sh
+
+test: test-p5
 
 clean:
 	rm -rf $(BUILD_DIR)

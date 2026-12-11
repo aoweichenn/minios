@@ -13,6 +13,8 @@ struct alignas(CACHE_LINE_SIZE) PerCpu {
     u64 boot_stack_top = 0;
     u64 irq_depth = 0;
     void* current_task = nullptr;
+    u64 kernel_sp = 0;       // Top of current task's kernel stack (for Phase 5 U->S trap)
+    bool need_resched = false;
 };
 
 static_assert(alignof(PerCpu) == CACHE_LINE_SIZE, "PerCpu must be cache-line aligned");

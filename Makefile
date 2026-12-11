@@ -27,7 +27,8 @@ INCLUDES := \
 	-Ikernel/drivers/include \
 	-Ikernel/lib/include \
 	-Ikernel/mm/include \
-	-Ikernel/sync/include
+	-Ikernel/sync/include \
+	-Ikernel/sched/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -68,7 +69,8 @@ LDFLAGS := \
 # Source files (ordered explicitly for clarity as phases grow)
 ASM_SRCS := \
 	kernel/arch/riscv64/boot/entry.S \
-	kernel/arch/riscv64/trap/trap_entry.S
+	kernel/arch/riscv64/trap/trap_entry.S \
+	kernel/sched/switch.S
 
 CXX_SRCS := \
 	kernel/arch/riscv64/sbi.cpp \
@@ -86,6 +88,7 @@ CXX_SRCS := \
 	kernel/mm/slub.cpp \
 	kernel/mm/mm.cpp \
 	kernel/sync/rcu.cpp \
+	kernel/sched/sched.cpp \
 	kernel/init/kmain.cpp
 
 OBJS := \
@@ -103,7 +106,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 clean help
+.PHONY: all build run debug dump readelf test test-p0 test-p1 test-p2 test-p3 test-p4 clean help
 
 all: build
 
@@ -152,7 +155,10 @@ test-p2: build
 test-p3: build
 	@bash scripts/test_phase3.sh
 
-test: test-p3
+test-p4: build
+	@bash scripts/test_phase4.sh
+
+test: test-p4
 
 clean:
 	rm -rf $(BUILD_DIR)

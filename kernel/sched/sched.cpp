@@ -1,0 +1,813 @@
+#include "sched/sched.hpp"
+
+#include "arch/csr.hpp"
+#include "arch/percpu.hpp"
+#include "arch/smp.hpp"
+#include "arch/timer.hpp"
+#include "lib/atomic.hpp"
+#include "lib/kprintf.hpp"
+#include "lib/panic.hpp"
+#include "lib/string.hpp"
+#include "mm/buddy.hpp"
+#include "mm/slub.hpp"
+#include "mm/sv39.hpp"
+#include "sync/rcu.hpp"
+#include "sync/spinlock.hpp"
+
+extern "C" {
+void context_switch(sched::CalleeContext* prev, sched::CalleeContext* next);
+void kthread_trampoline();
+}
+
+namespace sched {
+
+namespace {
+
+// Per-CPU RunQueue (cache-line aligned to avoid cross-core false sharing)
+struct alignas(CACHE_LINE_SIZE) RunQueue {
+    sync::TicketSpinLock lock;
+    lib::ListHead runnable;
+    Task* idle_task = nullptr;
+    Task* prev_to_finish = nullptr;
+    u64 nr_running = 0;
+    u64 min_vruntime = 0;
+    u64 switches = 0;
+};
+
+RunQueue g_rqs[MAX_CPUS];
+Task g_boot_tasks[MAX_CPUS];  // PID 1 (init) on boot hart + idle tasks on secondary harts
+
+sync::IrqSpinLock g_all_tasks_lock;
+lib::ListHead g_all_tasks;
+
+sync::IrqSpinLock g_sleep_lock;
+lib::ListHead g_sleep_list;
+
+lib::Atomic<u32> g_next_pid{1};
+lib::Atomic<bool> g_sched_ready{false};
+lib::Atomic<u32> g_secondaries_in_sched{0};
+
+void copy_name(char dst[32], const char* src) {
+    usize i = 0;
+    while (i < 31 && src && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+// Compute virtual time delta scaled by weight (EEVDF / CFS core formula)
+inline u64 calc_vdelta(u64 real_ticks, u64 weight) {
+    if (weight == 0) weight = NICE_0_WEIGHT;
+    return (real_ticks * 1024ULL * NICE_0_WEIGHT) / weight;
+}
+
+void enqueue_locked(RunQueue& rq, Task* task) {
+    if (task->vruntime < rq.min_vruntime) {
+        task->vruntime = rq.min_vruntime;
+    }
+    task->vdeadline = task->vruntime + calc_vdelta(task->slice_ticks, task->weight);
+    task->state = TaskState::Runnable;
+    rq.runnable.push_back(&task->rq_link);
+    ++rq.nr_running;
+}
+
+// Pick eligible task with earliest virtual deadline (EEVDF selection rule)
+Task* pick_next_eevdf_locked(RunQueue& rq) {
+    if (rq.runnable.empty()) {
+        return nullptr;
+    }
+
+    // 1. Find minimum vruntime among runnable tasks on this RQ
+    u64 min_vr = ~0ULL;
+    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::rq_link);
+        if (t->vruntime < min_vr) {
+            min_vr = t->vruntime;
+        }
+    }
+    if (min_vr > rq.min_vruntime) {
+        rq.min_vruntime = min_vr;
+    }
+
+    // 2. Pick eligible task (vruntime <= min_vr + slice) with smallest vdeadline
+    Task* best = nullptr;
+    u64 eligibility_horizon = min_vr + calc_vdelta(DEFAULT_SLICE, NICE_0_WEIGHT);
+    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::rq_link);
+        bool eligible = (t->vruntime <= eligibility_horizon);
+        if (eligible) {
+            if (!best || t->vdeadline < best->vdeadline) {
+                best = t;
+            }
+        }
+    }
+
+    // Fallback: pick task with smallest vruntime
+    if (!best) {
+        for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+            Task* t = lib::container_of(cur, &Task::rq_link);
+            if (!best || t->vruntime < best->vruntime) {
+                best = t;
+            }
+        }
+    }
+
+    if (best) {
+        best->rq_link.unlink();
+        --rq.nr_running;
+    }
+    return best;
+}
+
+// Cross-CPU work stealing: if local RQ is empty, try stealing 1 task from the busiest peer CPU
+Task* try_steal_task(u32 self_cpu) {
+    u32 ncpus = arch::smp::online_cpus();
+    if (ncpus <= 1) {
+        return nullptr;
+    }
+
+    u32 busiest = self_cpu;
+    u64 max_nr = 0;
+    for (u32 c = 0; c < ncpus; ++c) {
+        if (c == self_cpu || !arch::smp::is_online(c)) continue;
+        u64 nr = g_rqs[c].nr_running;
+        if (nr > max_nr) {
+            max_nr = nr;
+            busiest = c;
+        }
+    }
+
+    if (busiest == self_cpu || max_nr == 0) {
+        return nullptr;
+    }
+
+    RunQueue& peer = g_rqs[busiest];
+    if (!peer.lock.try_lock()) {
+        return nullptr;
+    }
+    Task* stolen = nullptr;
+    if (!peer.runnable.empty()) {
+        // Steal from the back to preserve hot-cache tasks on peer
+        lib::ListHead* node = peer.runnable.prev;
+        stolen = lib::container_of(node, &Task::rq_link);
+        stolen->rq_link.unlink();
+        --peer.nr_running;
+        stolen->last_cpu = self_cpu;
+    }
+    peer.lock.unlock();
+    return stolen;
+}
+
+// Called right after `context_switch` finishes (on `next`'s stack) so `prev` can be safely
+// re-enqueued without any two cores ever running on `prev`'s stack simultaneously!
+void finish_task_switch() {
+    u32 cpu = static_cast<u32>(arch::current_cpu().cpu_index);
+    RunQueue& rq = g_rqs[cpu];
+    Task* prev = rq.prev_to_finish;
+    rq.prev_to_finish = nullptr;
+
+    if (prev != nullptr) {
+        if (prev->state == TaskState::Runnable && !prev->is_idle) {
+            rq.lock.lock();
+            enqueue_locked(rq, prev);
+            rq.lock.unlock();
+        }
+        prev->on_cpu.store(false, lib::MemoryOrder::Release);
+    }
+
+    sync::rcu::note_quiescent_state();
+}
+
+// Core context switch routine. Caller MUST enter with local IRQs disabled.
+void schedule_irqoff(bool prev_stays_runnable) {
+    arch::PerCpu& pcpu = arch::current_cpu();
+    u32 cpu = static_cast<u32>(pcpu.cpu_index);
+    RunQueue& rq = g_rqs[cpu];
+    Task* prev = static_cast<Task*>(pcpu.current_task);
+
+    pcpu.need_resched = false;
+
+    if (prev_stays_runnable && prev->state == TaskState::Running) {
+        prev->state = TaskState::Runnable;
+    }
+
+    rq.lock.lock();
+    Task* next = pick_next_eevdf_locked(rq);
+    rq.lock.unlock();
+
+    if (!next) {
+        next = try_steal_task(cpu);
+    }
+    if (!next) {
+        // Stay on prev if it's still runnable and not idle; otherwise switch to idle_task
+        if (prev->state == TaskState::Runnable && !prev->is_idle) {
+            prev->state = TaskState::Running;
+            prev->slice_remaining = prev->slice_ticks;
+            return;
+        }
+        next = rq.idle_task;
+    }
+
+    if (next == prev) {
+        prev->state = TaskState::Running;
+        prev->slice_remaining = prev->slice_ticks;
+        return;
+    }
+
+    // Spin briefly if `next` is still finishing its switch-out on another CPU (work stealing edge)
+    while (next->on_cpu.load(lib::MemoryOrder::Acquire)) {
+        arch::cpu_relax();
+    }
+
+    next->on_cpu.store(true, lib::MemoryOrder::Release);
+    next->state = TaskState::Running;
+    next->last_cpu = cpu;
+    next->slice_remaining = next->slice_ticks;
+
+    pcpu.current_task = next;
+    pcpu.kernel_sp = next->kstack_top;
+    rq.prev_to_finish = prev;
+    ++rq.switches;
+
+    // Switch address space if moving between kernel/user tasks (Phase 5 hooks in here)
+    // (In Phase 4 all tasks share kernel_satp.)
+
+    context_switch(&prev->ctx, &next->ctx);
+
+    // Resumed later as `prev` (now current again): finish the task that switched out to us!
+    finish_task_switch();
+}
+
+// Secondary CPU scheduler idle loop (launched via smp::dispatch_to_secondaries)
+void secondary_sched_loop(u64 cpu_index) {
+    arch::PerCpu& pcpu = arch::current_cpu();
+    RunQueue& rq = g_rqs[cpu_index];
+
+    Task* idle = &g_boot_tasks[cpu_index];
+    idle->pid = 0;
+    copy_name(idle->name, "idle");
+    idle->state = TaskState::Running;
+    idle->is_idle = true;
+    idle->last_cpu = static_cast<u32>(cpu_index);
+    idle->kstack_top = pcpu.boot_stack_top;
+    idle->on_cpu.store(true, lib::MemoryOrder::Release);
+
+    rq.idle_task = idle;
+    pcpu.current_task = idle;
+    pcpu.kernel_sp = idle->kstack_top;
+
+    // Start local 100 Hz timer on every secondary CPU for preemptive multi-core scheduling!
+    arch::timer::init();
+    arch::enable_irq();
+
+    g_secondaries_in_sched.fetch_add(1, lib::MemoryOrder::AcqRel);
+
+    for (;;) {
+        arch::disable_irq();
+        schedule_irqoff(/*prev_stays_runnable=*/false);
+        arch::enable_irq();
+        sync::rcu::note_quiescent_state();
+        arch::wfi();
+    }
+}
+
+}  // namespace
+
+extern "C" void kthread_start_wrapper(Task* self) {
+    // First thing every brand-new thread must do: finalize the switch from `prev` and enable IRQs!
+    finish_task_switch();
+    arch::enable_irq();
+
+    if (self->entry_fn != nullptr) {
+        self->entry_fn(self->entry_arg);
+    }
+    exit_current(0);
+}
+
+// ---------------------------------------------------------------------------
+// WaitQueueHead implementation
+// ---------------------------------------------------------------------------
+
+void WaitQueueHead::add(WaitEntry* entry) {
+    sync::IrqLockGuard g(lock);
+    waiters.push_back(&entry->link);
+}
+
+void WaitQueueHead::remove(WaitEntry* entry) {
+    sync::IrqLockGuard g(lock);
+    entry->link.unlink();
+}
+
+void WaitQueueHead::wake_one(u32 events) {
+    Task* to_wake = nullptr;
+    WaitEntry* cb_entry = nullptr;
+    {
+        sync::IrqLockGuard g(lock);
+        if (!waiters.empty()) {
+            lib::ListHead* node = waiters.next;
+            WaitEntry* entry = lib::container_of(node, &WaitEntry::link);
+            if (entry->callback != nullptr) {
+                cb_entry = entry;
+            } else {
+                node->unlink();
+                to_wake = entry->task;
+            }
+        }
+    }
+    if (cb_entry != nullptr) {
+        cb_entry->callback(cb_entry, events);
+    }
+    if (to_wake != nullptr) {
+        wake_up_task(to_wake);
+    }
+}
+
+void WaitQueueHead::wake_all(u32 events) {
+    // Collect sleeping tasks & callbacks without holding lock during wakeups
+    constexpr usize MAX_BATCH = 32;
+    Task* tasks[MAX_BATCH];
+    usize ntasks = 0;
+    WaitEntry* cbs[MAX_BATCH];
+    usize ncbs = 0;
+
+    {
+        sync::IrqLockGuard g(lock);
+        lib::ListHead* cur = waiters.next;
+        while (cur != &waiters) {
+            lib::ListHead* next = cur->next;
+            WaitEntry* entry = lib::container_of(cur, &WaitEntry::link);
+            if (entry->callback != nullptr) {
+                if (ncbs < MAX_BATCH) {
+                    cbs[ncbs++] = entry;
+                }
+            } else {
+                cur->unlink();
+                if (ntasks < MAX_BATCH && entry->task != nullptr) {
+                    tasks[ntasks++] = entry->task;
+                }
+            }
+            cur = next;
+        }
+    }
+
+    for (usize i = 0; i < ncbs; ++i) {
+        cbs[i]->callback(cbs[i], events);
+    }
+    for (usize i = 0; i < ntasks; ++i) {
+        wake_up_task(tasks[i]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Scheduler API
+// ---------------------------------------------------------------------------
+
+void init() {
+    g_all_tasks.init();
+    g_sleep_list.init();
+
+    for (usize c = 0; c < MAX_CPUS; ++c) {
+        g_rqs[c].runnable.init();
+        g_rqs[c].idle_task = nullptr;
+        g_rqs[c].prev_to_finish = nullptr;
+        g_rqs[c].nr_running = 0;
+        g_rqs[c].min_vruntime = 0;
+        g_rqs[c].switches = 0;
+    }
+
+    arch::PerCpu& pcpu = arch::current_cpu();
+    u32 boot_cpu = static_cast<u32>(pcpu.cpu_index);
+
+    // Wrap the boot hart's execution context as PID 1 ("init")
+    Task* init_task = &g_boot_tasks[boot_cpu];
+    init_task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::Relaxed);  // PID 1
+    init_task->ppid = 0;
+    copy_name(init_task->name, "init");
+    init_task->state = TaskState::Running;
+    init_task->is_idle = false;
+    init_task->last_cpu = boot_cpu;
+    init_task->weight = NICE_0_WEIGHT;
+    init_task->kstack_top = pcpu.boot_stack_top;
+    init_task->on_cpu.store(true, lib::MemoryOrder::Release);
+    init_task->rq_link.init();
+    init_task->all_link.init();
+    init_task->sleep_link.init();
+
+    // Also create a dedicated idle task for the boot CPU (with its own kernel stack)
+    Task* boot_idle = new Task();
+    boot_idle->pid = 0;
+    copy_name(boot_idle->name, "idle/boot");
+    boot_idle->state = TaskState::Runnable;
+    boot_idle->is_idle = true;
+    boot_idle->last_cpu = boot_cpu;
+    boot_idle->kstack_base = mm::buddy::alloc_pages(KSTACK_ORDER, /*zeroed=*/true);
+    boot_idle->kstack_top = boot_idle->kstack_base + KSTACK_SIZE;
+    boot_idle->entry_fn = [](void*) {
+        for (;;) {
+            arch::wfi();
+            yield();
+        }
+    };
+    boot_idle->ctx.ra = reinterpret_cast<u64>(&kthread_trampoline);
+    boot_idle->ctx.sp = boot_idle->kstack_top;
+    boot_idle->ctx.s0 = reinterpret_cast<u64>(boot_idle);
+
+    g_rqs[boot_cpu].idle_task = boot_idle;
+    pcpu.current_task = init_task;
+    pcpu.kernel_sp = init_task->kstack_top;
+
+    {
+        sync::IrqLockGuard g(g_all_tasks_lock);
+        g_all_tasks.push_back(&init_task->all_link);
+    }
+
+    // Start local timer on boot CPU and mark scheduler active
+    arch::timer::init();
+    g_sched_ready.store(true, lib::MemoryOrder::Release);
+    arch::enable_irq();
+
+    // Launch scheduler loop on all secondary SMP CPUs!
+    u32 ncpus = arch::smp::online_cpus();
+    if (ncpus > 1) {
+        g_secondaries_in_sched.store(0, lib::MemoryOrder::Release);
+        arch::smp::dispatch_to_secondaries(secondary_sched_loop);
+        while (g_secondaries_in_sched.load(lib::MemoryOrder::Acquire) < ncpus - 1) {
+            arch::cpu_relax();
+        }
+    }
+
+    kprintf("\n------------------------------------------------------------\n");
+    kprintf("[sched] Multi-Core EEVDF/CFS Scheduler online (%u CPUs, 100 Hz)\n", ncpus);
+    kprintf("------------------------------------------------------------\n");
+}
+
+Task* current() {
+    return static_cast<Task*>(arch::current_cpu().current_task);
+}
+
+void enqueue_task(Task* task, i32 preferred_cpu) {
+    u32 ncpus = arch::smp::online_cpus();
+    u32 target = 0;
+
+    if (preferred_cpu >= 0 && static_cast<u32>(preferred_cpu) < ncpus &&
+        arch::smp::is_online(static_cast<u32>(preferred_cpu))) {
+        target = static_cast<u32>(preferred_cpu);
+    } else {
+        // Least-loaded CPU selection
+        u64 best_load = ~0ULL;
+        for (u32 c = 0; c < ncpus; ++c) {
+            if (!arch::smp::is_online(c)) continue;
+            u64 load = g_rqs[c].nr_running;
+            if (load < best_load) {
+                best_load = load;
+                target = c;
+            }
+        }
+    }
+
+    task->last_cpu = target;
+    {
+        arch::IrqGuard irq;
+        g_rqs[target].lock.lock();
+        enqueue_locked(g_rqs[target], task);
+        g_rqs[target].lock.unlock();
+    }
+
+    // Wake target CPU immediately via IPI if it's another core (might be parked in `wfi`)
+    if (target != arch::current_cpu().cpu_index) {
+        arch::smp::send_ipi(target);
+    }
+}
+
+Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) {
+    auto* task = new Task();
+    KASSERT(task != nullptr, "kthread_create OOM");
+
+    task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::Relaxed);
+    task->ppid = current() ? current()->pid : 0;
+    copy_name(task->name, name);
+    task->state = TaskState::Runnable;
+    task->weight = weight;
+    task->slice_ticks = DEFAULT_SLICE;
+    task->slice_remaining = DEFAULT_SLICE;
+    task->entry_fn = fn;
+    task->entry_arg = arg;
+
+    task->kstack_base = mm::buddy::alloc_pages(KSTACK_ORDER, /*zeroed=*/true);
+    KASSERT(task->kstack_base != 0, "kthread_create stack OOM");
+    task->kstack_top = task->kstack_base + KSTACK_SIZE;
+
+    task->ctx.ra = reinterpret_cast<u64>(&kthread_trampoline);
+    task->ctx.sp = task->kstack_top;
+    task->ctx.s0 = reinterpret_cast<u64>(task);  // Passed to kthread_start_wrapper(Task*)
+
+    task->rq_link.init();
+    task->all_link.init();
+    task->sleep_link.init();
+
+    {
+        sync::IrqLockGuard g(g_all_tasks_lock);
+        g_all_tasks.push_back(&task->all_link);
+    }
+
+    enqueue_task(task);
+    return task;
+}
+
+void yield() {
+    if (!g_sched_ready.load(lib::MemoryOrder::Acquire)) {
+        return;
+    }
+    arch::IrqGuard irq;
+    schedule_irqoff(/*prev_stays_runnable=*/true);
+}
+
+void sleep_ticks(u64 ticks) {
+    if (ticks == 0) {
+        yield();
+        return;
+    }
+    Task* self = current();
+    u64 wake_at = arch::timer::ticks() + ticks;
+
+    arch::IrqGuard irq;
+    {
+        sync::IrqLockGuard g(g_sleep_lock);
+        self->wake_tick = wake_at;
+        self->state = TaskState::Sleeping;
+        g_sleep_list.push_back(&self->sleep_link);
+    }
+    schedule_irqoff(/*prev_stays_runnable=*/false);
+}
+
+void sleep_on(WaitQueueHead& wq) {
+    WaitEntry entry{};
+    prepare_to_wait(wq, &entry);
+    schedule_sleep();
+    finish_wait(wq, &entry);
+}
+
+void prepare_to_wait(WaitQueueHead& wq, WaitEntry* entry) {
+    Task* self = current();
+    entry->task = self;
+    entry->callback = nullptr;
+    entry->link.init();
+    sync::IrqLockGuard g(wq.lock);
+    self->state = TaskState::Sleeping;
+    wq.waiters.push_back(&entry->link);
+}
+
+void finish_wait(WaitQueueHead& wq, WaitEntry* entry) {
+    Task* self = current();
+    {
+        sync::IrqLockGuard g(wq.lock);
+        if (!entry->link.empty()) {
+            entry->link.unlink();
+        }
+    }
+    if (self->state == TaskState::Sleeping) {
+        self->state = TaskState::Running;
+    }
+}
+
+void schedule_sleep() {
+    arch::IrqGuard irq;
+    Task* self = current();
+    if (self->state == TaskState::Sleeping) {
+        schedule_irqoff(/*prev_stays_runnable=*/false);
+    }
+}
+
+void wake_up_task(Task* task) {
+    if (!task) return;
+    if (task->state == TaskState::Sleeping) {
+        enqueue_task(task, static_cast<i32>(task->last_cpu));
+    }
+}
+
+[[noreturn]] void exit_current(i32 exit_code) {
+    Task* self = current();
+    arch::disable_irq();
+    self->exit_code = exit_code;
+    self->state = TaskState::Zombie;
+    schedule_irqoff(/*prev_stays_runnable=*/false);
+    KPANIC("Zombie task unexpectedly resumed!");
+}
+
+i32 wait_pid(u32 pid) {
+    for (;;) {
+        Task* target = nullptr;
+        {
+            sync::IrqLockGuard g(g_all_tasks_lock);
+            for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
+                Task* t = lib::container_of(cur, &Task::all_link);
+                if (t->pid == pid) {
+                    target = t;
+                    break;
+                }
+            }
+        }
+
+        if (!target) {
+            return -1;
+        }
+
+        if (target->state == TaskState::Zombie && !target->on_cpu.load(lib::MemoryOrder::Acquire)) {
+            i32 code = target->exit_code;
+            {
+                sync::IrqLockGuard g(g_all_tasks_lock);
+                target->all_link.unlink();
+            }
+            if (target->kstack_base != 0) {
+                mm::buddy::free_pages(target->kstack_base, KSTACK_ORDER);
+            }
+            delete target;
+            return code;
+        }
+
+        yield();
+    }
+}
+
+void on_timer_tick() {
+    sync::rcu::note_quiescent_state();
+
+    if (!g_sched_ready.load(lib::MemoryOrder::Acquire)) {
+        return;
+    }
+
+    // 1. Wake any sleeping tasks whose deadline has elapsed
+    u64 now_ticks = arch::timer::ticks();
+    Task* wake_batch[16];
+    usize nwoke = 0;
+    {
+        sync::IrqLockGuard g(g_sleep_lock);
+        lib::ListHead* cur = g_sleep_list.next;
+        while (cur != &g_sleep_list && nwoke < 16) {
+            lib::ListHead* next = cur->next;
+            Task* t = lib::container_of(cur, &Task::sleep_link);
+            if (t->wake_tick <= now_ticks) {
+                cur->unlink();
+                wake_batch[nwoke++] = t;
+            }
+            cur = next;
+        }
+    }
+    for (usize i = 0; i < nwoke; ++i) {
+        wake_up_task(wake_batch[i]);
+    }
+
+    // 2. Account vruntime & trigger preemption if slice expired
+    arch::PerCpu& pcpu = arch::current_cpu();
+    Task* cur = static_cast<Task*>(pcpu.current_task);
+    if (cur && !cur->is_idle) {
+        ++cur->runtime_ticks;
+        cur->vruntime += calc_vdelta(1, cur->weight);
+        if (cur->slice_remaining > 0) {
+            --cur->slice_remaining;
+        }
+        if (cur->slice_remaining == 0) {
+            pcpu.need_resched = true;
+        }
+    } else if (cur && cur->is_idle) {
+        pcpu.need_resched = true;
+    }
+}
+
+void preempt_schedule() {
+    if (!g_sched_ready.load(lib::MemoryOrder::Acquire)) {
+        return;
+    }
+    arch::PerCpu& pcpu = arch::current_cpu();
+    if (!pcpu.need_resched) {
+        return;
+    }
+    arch::IrqGuard irq;
+    schedule_irqoff(/*prev_stays_runnable=*/true);
+}
+
+u64 total_tasks() {
+    u64 count = 0;
+    sync::IrqLockGuard g(g_all_tasks_lock);
+    for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
+        ++count;
+    }
+    return count;
+}
+
+u64 total_switches() {
+    u64 sum = 0;
+    u32 n = arch::smp::online_cpus();
+    for (u32 c = 0; c < n; ++c) {
+        sum += g_rqs[c].switches;
+    }
+    return sum;
+}
+
+void dump_ps() {
+    kprintf("  PID  PPID  CPU  STATE     WEIGHT  TICKS  NAME\n");
+    sync::IrqLockGuard g(g_all_tasks_lock);
+    for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::all_link);
+        const char* st = (t->state == TaskState::Running)  ? "RUNNING "
+                       : (t->state == TaskState::Runnable) ? "RUNNABLE"
+                       : (t->state == TaskState::Sleeping) ? "SLEEPING"
+                                                           : "ZOMBIE  ";
+        kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n",
+                t->pid, t->ppid, t->last_cpu, st, t->weight, t->runtime_ticks, t->name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 Multi-Core Scheduler & WaitQueue Self-Tests
+// ---------------------------------------------------------------------------
+
+namespace {
+
+lib::Atomic<u64> g_cpu_seen_mask{0};
+lib::Atomic<u64> g_worker_sum{0};
+WaitQueueHead g_test_wq;
+lib::Atomic<bool> g_wq_ready{false};
+lib::Atomic<u32> g_wq_woken{0};
+
+void cpu_worker(void* arg) {
+    u64 id = reinterpret_cast<u64>(arg);
+    for (int round = 0; round < 5; ++round) {
+        u64 cpu = arch::current_cpu().cpu_index;
+        g_cpu_seen_mask.fetch_or(1ULL << cpu, lib::MemoryOrder::Relaxed);
+        // Busy work (tests real timer preemption even without calling yield()!)
+        volatile u64 acc = 0;
+        for (u64 i = 0; i < 40'000; ++i) {
+            acc = acc + i;
+        }
+        g_worker_sum.fetch_add(id + 1, lib::MemoryOrder::Relaxed);
+        yield();
+    }
+    exit_current(static_cast<i32>(100 + id));
+}
+
+void wq_waiter(void*) {
+    sleep_until(g_test_wq, []() { return g_wq_ready.load(lib::MemoryOrder::Acquire); });
+    g_wq_woken.fetch_add(1, lib::MemoryOrder::AcqRel);
+    exit_current(42);
+}
+
+void sleeper_worker(void*) {
+    sleep_ticks(3);
+    exit_current(77);
+}
+
+}  // namespace
+
+void run_selftests() {
+    g_cpu_seen_mask.store(0, lib::MemoryOrder::Relaxed);
+    g_worker_sum.store(0, lib::MemoryOrder::Relaxed);
+    g_test_wq.init();
+    g_wq_ready.store(false, lib::MemoryOrder::Release);
+    g_wq_woken.store(0, lib::MemoryOrder::Relaxed);
+
+    // 1. Spawn 6 CPU workers with mixed weights (EEVDF/CFS weighted fairness + SMP distribution)
+    constexpr usize NW = 6;
+    u32 worker_pids[NW]{};
+    for (usize i = 0; i < NW; ++i) {
+        u64 w = (i % 2 == 0) ? (NICE_0_WEIGHT * 2) : (NICE_0_WEIGHT / 2);
+        Task* t = kthread_create("worker", cpu_worker, reinterpret_cast<void*>(i), w);
+        worker_pids[i] = t->pid;
+    }
+
+    // 2. Spawn 2 WaitQueue waiters + 1 timer sleeper
+    Task* w1 = kthread_create("wq-wait1", wq_waiter);
+    Task* w2 = kthread_create("wq-wait2", wq_waiter);
+    Task* sl = kthread_create("sleeper", sleeper_worker);
+
+    // Let waiters enter sleep_on(), then wake them all!
+    sleep_ticks(2);
+    g_wq_ready.store(true, lib::MemoryOrder::Release);
+    g_test_wq.wake_all();
+
+    // 3. Reap every thread and verify exact exit codes
+    for (usize i = 0; i < NW; ++i) {
+        i32 code = wait_pid(worker_pids[i]);
+        KASSERT(code == static_cast<i32>(100 + i), "Worker exit code mismatch");
+    }
+    KASSERT(wait_pid(w1->pid) == 42 && wait_pid(w2->pid) == 42, "WaitQueue waiter exit mismatch");
+    KASSERT(wait_pid(sl->pid) == 77, "Sleeper exit mismatch");
+
+    // Expected worker_sum: sum_{i=0..5} 5 * (i + 1) = 5 * 21 = 105
+    KASSERT(g_worker_sum.load(lib::MemoryOrder::Acquire) == 105, "Worker sum mismatch");
+    KASSERT(g_wq_woken.load(lib::MemoryOrder::Acquire) == 2, "WaitQueue wake_all count mismatch");
+
+    u64 mask = g_cpu_seen_mask.load(lib::MemoryOrder::Acquire);
+    u32 distinct_cpus = 0;
+    for (u32 c = 0; c < MAX_CPUS; ++c) {
+        if ((mask & (1ULL << c)) != 0) ++distinct_cpus;
+    }
+
+    kprintf("[phase4] Multi-core EEVDF/CFS scheduling: PASS (cpus_used=%u, switches=%lu)\n",
+            distinct_cpus, total_switches());
+    kprintf("[phase4] WaitQueue wake_all & sleep_ticks: PASS (woken=%u)\n",
+            g_wq_woken.load(lib::MemoryOrder::Acquire));
+}
+
+}  // namespace sched

@@ -7,6 +7,7 @@
 #include "drivers/plic.hpp"
 #include "lib/kprintf.hpp"
 #include "lib/panic.hpp"
+#include "sched/sched.hpp"
 
 extern "C" void kernel_trap_entry();
 
@@ -112,4 +113,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     }
 
     --cpu.irq_depth;
+
+    // Preempt safely on exit of outermost interrupt if timer slice expired
+    if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {
+        sched::preempt_schedule();
+    }
 }

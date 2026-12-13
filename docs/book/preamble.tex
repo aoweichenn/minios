@@ -1,0 +1,218 @@
+% ============================================================================
+% minios LaTeX Book Preamble (XeLaTeX + ctexbook + TikZ + tcolorbox + listings)
+% ============================================================================
+
+\usepackage[a4paper, top=22mm, bottom=22mm, left=20mm, right=20mm]{geometry}
+\usepackage{xcolor}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs, tabularx, longtable, array, multirow}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{caption}
+
+% Color Palette (Modern Technical Monograph)
+\definecolor{NavyDark}{HTML}{0F172A}
+\definecolor{NavyMid}{HTML}{1E3A8A}
+\definecolor{AccentBlue}{HTML}{2563EB}
+\definecolor{SoftBlue}{HTML}{EFF6FF}
+\definecolor{BorderBlue}{HTML}{93C5FD}
+\definecolor{SoftGreen}{HTML}{ECFDF5}
+\definecolor{BorderGreen}{HTML}{10B981}
+\definecolor{DarkGreen}{HTML}{065F46}
+\definecolor{SoftRed}{HTML}{FEF2F2}
+\definecolor{BorderRed}{HTML}{EF4444}
+\definecolor{DarkRed}{HTML}{991B1B}
+\definecolor{SoftAmber}{HTML}{FFFBEB}
+\definecolor{BorderAmber}{HTML}{F59E0B}
+\definecolor{DarkAmber}{HTML}{92400E}
+\definecolor{CodeBg}{HTML}{F8FAFC}
+\definecolor{CodeBorder}{HTML}{CBD5E1}
+\definecolor{CodeKw}{HTML}{1D4ED8}
+\definecolor{CodeCm}{HTML}{64748B}
+\definecolor{CodeStr}{HTML}{047857}
+\definecolor{SlateText}{HTML}{334155}
+
+% Fonts: crisp Chinese serif/sans + Maple Mono NF CN (supports Chinese in code!)
+\setmonofont{Maple Mono NF CN}[Scale=0.80]
+\linespread{1.32}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{3pt}
+
+% Chapter & Section Styling (ctex)
+\ctexset{
+    part = {
+        format = \Huge\bfseries\sffamily\color{NavyDark}\centering,
+        name = {第,篇},
+        number = \chinese{part},
+    },
+    chapter = {
+        format = \LARGE\bfseries\sffamily\color{NavyDark},
+        name = {第,章},
+        number = \arabic{chapter},
+        beforeskip = 10pt,
+        afterskip = 16pt,
+    },
+    section = {
+        format = \Large\bfseries\sffamily\color{NavyMid},
+        beforeskip = 14pt,
+        afterskip = 6pt,
+    },
+    subsection = {
+        format = \large\bfseries\sffamily\color{NavyDark},
+        beforeskip = 10pt,
+        afterskip = 4pt,
+    },
+}
+
+% Header & Footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{SlateText}\leftmark}
+\fancyhead[R]{\small\sffamily\color{SlateText}minios 现代操作系统内核实战}
+\fancyfoot[C]{\small\sffamily\color{SlateText}第 \thepage\ 页}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+\fancypagestyle{plain}{
+    \fancyhf{}
+    \fancyfoot[C]{\small\sffamily\color{SlateText}第 \thepage\ 页}
+    \renewcommand{\headrulewidth}{0pt}
+}
+
+% Hyperref (Clickable TOC & PDF Bookmarks)
+\usepackage[
+    colorlinks=true,
+    linkcolor=NavyMid,
+    urlcolor=AccentBlue,
+    bookmarks=true,
+    bookmarksnumbered=true,
+    pdftitle={minios 现代操作系统内核渐进式实战讲义（RISC-V 64 / C++20）},
+    pdfauthor={minios Project}
+]{hyperref}
+
+% TikZ Vector Graphics Setup
+\usepackage{tikz}
+\usetikzlibrary{
+    arrows.meta,
+    positioning,
+    shapes.geometric,
+    shapes.multipart,
+    fit,
+    backgrounds,
+    calc,
+    decorations.pathreplacing
+}
+
+\tikzset{
+    >=Stealth,
+    basebox/.style={
+        draw=NavyMid!70, line width=0.8pt, rounded corners=3pt,
+        font=\sffamily\small, align=center, inner sep=5pt
+    },
+    hwboxnode/.style={basebox, fill=SoftBlue, draw=AccentBlue!80},
+    kernnode/.style={basebox, fill=SoftGreen, draw=BorderGreen!80},
+    usernode/.style={basebox, fill=SoftAmber, draw=BorderAmber!90},
+    warnnode/.style={basebox, fill=SoftRed, draw=BorderRed!80},
+    graynode/.style={basebox, fill=CodeBg, draw=CodeBorder},
+    memcell/.style={
+        draw=NavyDark!60, line width=0.6pt, minimum height=6.5mm,
+        font=\ttfamily\scriptsize, align=center, inner sep=3pt
+    },
+    vecarrow/.style={-{Stealth[length=5pt]}, line width=0.9pt, draw=NavyMid},
+    dasharrow/.style={-{Stealth[length=5pt]}, line width=0.8pt, dashed, draw=SlateText},
+    redarrow/.style={-{Stealth[length=5pt]}, line width=0.9pt, draw=BorderRed},
+}
+
+% Pedagogical Callout Boxes (tcolorbox)
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{breakable, skins}
+
+\newtcolorbox{hwbox}[1]{
+    enhanced, breakable,
+    colback=SoftBlue, colframe=AccentBlue,
+    coltitle=white, fonttitle=\bfseries\sffamily\small,
+    title={硬件与体系结构零基础图解 · #1},
+    arc=3pt, boxrule=0.8pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+    before skip=8pt, after skip=8pt
+}
+
+\newtcolorbox{pitfallbox}[1]{
+    enhanced, breakable,
+    colback=SoftRed, colframe=BorderRed,
+    coltitle=white, fonttitle=\bfseries\sffamily\small,
+    title={真实工程踩坑复盘 · #1},
+    arc=3pt, boxrule=0.8pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+    before skip=8pt, after skip=8pt
+}
+
+\newtcolorbox{linuxbox}[1]{
+    enhanced, breakable,
+    colback=SoftGreen, colframe=BorderGreen,
+    coltitle=white, fonttitle=\bfseries\sffamily\small,
+    title={真实 Linux 6.x 内核源码对照 · #1},
+    arc=3pt, boxrule=0.8pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+    before skip=8pt, after skip=8pt
+}
+
+\newtcolorbox{labbox}[1]{
+    enhanced, breakable,
+    colback=SoftAmber, colframe=BorderAmber,
+    coltitle=DarkAmber, fonttitle=\bfseries\sffamily\small,
+    title={动手实验、GDB 观察与思考题 · #1},
+    arc=3pt, boxrule=0.8pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+    before skip=8pt, after skip=8pt
+}
+
+% Listings (C++20 & Custom RISC-V Assembly)
+\usepackage{listings}
+\lstdefinelanguage{RISCV}{
+    morekeywords={
+        li, la, mv, add, addi, sub, mul, and, andi, or, ori, xor, slli, srli,
+        ld, sd, lw, sw, lb, sb, beq, bne, bnez, beqz, bgeu, bltu, j, jr, call, ret,
+        csrr, csrw, csrs, csrc, csrrw, csrci, ecall, ebreak, sret, sfence, wfi, fence
+    },
+    morecomment=[l]{\#},
+    morecomment=[s]{/*}{*/},
+    morestring=[b]",
+    sensitive=false
+}
+
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    keywordstyle=\color{CodeKw}\bfseries,
+    commentstyle=\color{CodeCm},
+    stringstyle=\color{CodeStr},
+    backgroundcolor=\color{CodeBg},
+    frame=single,
+    rulecolor=\color{CodeBorder},
+    frameround=tttt,
+    breaklines=true,
+    breakatwhitespace=false,
+    columns=fullflexible,
+    keepspaces=true,
+    showstringspaces=false,
+    tabsize=4,
+    xleftmargin=4pt,
+    xrightmargin=4pt,
+    aboveskip=7pt,
+    belowskip=7pt,
+    numbers=none,
+    extendedchars=false
+}
+
+% List spacing & Captions
+\setlist[itemize]{itemsep=2pt, topsep=4pt, leftmargin=1.8em}
+\setlist[enumerate]{itemsep=2pt, topsep=4pt, leftmargin=1.8em}
+\captionsetup{font={small, sf}, labelfont={bf, color=NavyMid}}
+
+% Convenience macro for safe inline code
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\meta}[4]{%
+\begin{tcolorbox}[colback=CodeBg, colframe=NavyMid!45, arc=3pt, boxrule=0.6pt, left=8pt, right=8pt, top=5pt, bottom=5pt, before skip=4pt, after skip=10pt]
+\small
+\textbf{Git 课程标签}：\code{#1} \quad | \quad \textbf{本课验收命令}：\code{#4}\\
+\textbf{核心源码文件}：#2\\
+\textbf{对标 Linux 6.x}：#3
+\end{tcolorbox}
+}

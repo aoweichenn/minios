@@ -156,7 +156,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run shell utm pdf debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
+.PHONY: all build run shell utm pdf book debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
 
 all: build
 
@@ -297,6 +297,14 @@ format:
 
 pdf:
 	@python3 scripts/export_pdf.py
+
+book:
+	@cd docs/book && \
+		/Library/TeX/texbin/xelatex -interaction=nonstopmode -halt-on-error main.tex >/dev/null && \
+		/Library/TeX/texbin/xelatex -interaction=nonstopmode -halt-on-error main.tex >/dev/null && \
+		cp main.pdf ../minios-book.pdf && \
+		rm -f main.aux main.log main.out main.toc main.pdf
+	@echo "[BOOK] Built docs/minios-book.pdf (XeLaTeX + TikZ)"
 
 clean:
 	rm -rf $(BUILD_DIR)

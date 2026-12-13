@@ -1,0 +1,1203 @@
+% ============================================================================
+% 第一篇：零基础硬件先修与核心启动底座（第 1 章 ~ 第 5 章）
+% 对应课程：先修手册 + lesson-00 ~ lesson-03
+% ============================================================================
+
+\chapter{零基础硬件、开机启动、RISC-V 与汇编完全图解}
+\label{ch:prereq}
+
+写普通应用层程序（C++、Go、Java 或 Python）时，我们一上来就可以写 \code{int main()}、直接调用 \code{printf()} 和 \code{new}，甚至理所当然地认为“全局变量默认等于 0”“内存想申请就有”。然而，这一切舒适的体验全都是\textbf{操作系统与 C 运行时库（\code{crt0}/\code{libc}）}在背后悄悄铺好的红毯。
+
+当你自己动手编写操作系统内核 \code{minios}、代码直接运行在裸金属（或 QEMU 模拟的虚拟主板）上时，面对的是一片“四无”荒原：没有标准库、没有堆内存、没有函数调用栈、屏幕漆黑一片。本章专为\textbf{零硬件基础、零汇编基础、零 RISC-V 经验}的软件工程师编写，用最贴近日常编程的直觉与矢量图，带你一次打通硬件组成、二进制与页对齐、栈帧生长、上电 5 步启动时序以及全仓库仅需掌握的 15 条 RISC-V 汇编指令。
+
+\section{一台计算机在 CPU 眼里究竟长什么样？}
+
+抛开教科书里复杂的数字电路门，从操作系统内核的视角看，一台现代计算机主板上只有\textbf{四大核心硬件部件}挂载在一条共享的\textbf{系统总线（System Bus）}上，如图~\ref{fig:ch1-hw-bus} 所示。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}[node distance=0.8cm]
+    % CPU Chip Container
+    \node[draw=NavyDark!80, fill=CodeBg, rounded corners=6pt, line width=1pt,
+          minimum width=15.6cm, minimum height=4.1cm, anchor=north west] (cpu_chip) at (0,0) {};
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=north west] at (0.3,-0.15)
+        {多核 RISC-V 64 CPU 芯片（QEMU \texttt{virt} 最多支持 8 颗硬件核心 / Hart）};
+
+    % Hart 0
+    \node[hwboxnode, minimum width=4.6cm, minimum height=2.9cm, anchor=north west] (hart0) at (0.35,-0.8) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (2.65,-0.88) {核心 0（Hart 0 / BSP 主核）};
+    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-1.55) {32 个通用寄存器 \code{x0\textasciitilde{}x31} + \code{PC}};
+    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-2.22) {控制状态寄存器 CSR（\code{stvec/satp/...}）};
+    \node[kernnode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-2.90) {私有 L1/L2 缓存（64B 行）+ MMU/TLB};
+
+    % Hart 1
+    \node[hwboxnode, minimum width=4.6cm, minimum height=2.9cm, anchor=north west] (hart1) at (5.35,-0.8) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (7.65,-0.88) {核心 1（Hart 1 / AP 从核）};
+    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-1.55) {32 个通用寄存器 \code{x0\textasciitilde{}x31} + \code{PC}};
+    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-2.22) {控制状态寄存器 CSR（\code{stvec/satp/...}）};
+    \node[kernnode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-2.90) {私有 L1/L2 缓存（64B 行）+ MMU/TLB};
+
+    % Hart 2..N
+    \node[hwboxnode, dashed, minimum width=4.8cm, minimum height=2.9cm, anchor=north west] (hartn) at (10.35,-0.8) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (12.75,-0.88) {核心 2 $\sim$ 7（对称多处理 SMP）};
+    \node[font=\sffamily\scriptsize, text=SlateText, align=center] at (12.75,-2.25)
+        {每核独立执行指令流\\独立维护私有寄存器与 TLB\\通过 MESI 协议保持缓存一致};
+
+    % System Bus Bar
+    \node[draw=NavyMid, fill=NavyMid, text=white, rounded corners=3pt,
+          minimum width=15.6cm, minimum height=0.72cm, font=\sffamily\bfseries\small, anchor=north west]
+          (bus) at (0,-4.85) {系统互联总线（System Bus：物理地址线 PA + 64 位数据线 + 中断信号线）};
+
+    % Arrows CPU <-> Bus
+    \draw[vecarrow, <->] (2.65,-3.7) -- (2.65,-4.85);
+    \draw[vecarrow, <->] (7.65,-3.7) -- (7.65,-4.85);
+    \draw[vecarrow, <->] (12.75,-3.7) -- (12.75,-4.85);
+
+    % Bottom 4 Hardware Devices
+    \node[kernnode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (ram) at (0,-6.35) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (1.825,-6.45) {1. 物理内存 DRAM};
+    \node[font=\scriptsize, align=center, text=NavyDark] at (1.825,-7.6)
+        {\code{0x8000\_0000} 起\\128 MiB $\sim$ 8 GiB\\本质是巨大字节数组\\\code{uint8\_t mem[]}};
+
+    \node[usernode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (uart) at (3.98,-6.35) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (5.805,-6.45) {2. 串口 UART0 MMIO};
+    \node[font=\scriptsize, align=center, text=NavyDark] at (5.805,-7.6)
+        {\code{0x1000\_0000}\\NS16550A 寄存器窗\\写 1 字节即输出屏幕\\必须加 \code{volatile}};
+
+    \node[usernode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (virtio) at (7.96,-6.35) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (9.785,-6.45) {3. VirtIO 外设 MMIO};
+    \node[font=\scriptsize, align=center, text=NavyDark] at (9.785,-7.6)
+        {\code{0x1000\_1000} 起\\块设备磁盘 / 网卡\\通过 DMA 与内存\\高速批量交换数据};
+
+    \node[warnnode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (plic) at (11.95,-6.35) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (13.775,-6.45) {4. 中断控制器 PLIC};
+    \node[font=\scriptsize, align=center, text=NavyDark] at (13.775,-7.6)
+        {\code{0x0C00\_0000}\\汇聚串口/磁盘/网卡\\按优先级仲裁并拉响\\CPU 外部中断线};
+
+    % Bus <-> Devices
+    \draw[vecarrow, <->] (1.825,-5.57) -- (1.825,-6.35);
+    \draw[vecarrow, <->] (5.805,-5.57) -- (5.805,-6.35);
+    \draw[vecarrow, <->] (9.785,-5.57) -- (9.785,-6.35);
+    \draw[redarrow, <->] (13.775,-5.57) -- (13.775,-6.35);
+
+    % IRQ line from UART/VirtIO to PLIC
+    \draw[redarrow, dashed] (5.805,-8.7) -- (5.805,-9.15) -- (13.775,-9.15) -- (13.775,-8.7);
+    \draw[redarrow, dashed] (9.785,-8.7) -- (9.785,-9.15);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=2pt] at (9.785,-9.15)
+        {外设硬件中断请求线（如 UART0 = IRQ 10）};
+\end{tikzpicture}%
+}
+\caption{计算机主板四大硬件部件与系统总线拓扑图（QEMU RISC-V 64 \texttt{virt} 平台）}
+\label{fig:ch1-hw-bus}
+\end{figure}
+
+只要牢记以下四个核心硬件直觉，底层世界就会豁然开朗：
+
+\begin{enumerate}
+    \item \textbf{物理内存（RAM）就是巨大的字节数组}：每个字节都有唯一编号，称为\textbf{物理地址（Physical Address, PA）}。在 QEMU \code{virt} 主板上，真正的 DRAM 内存条并非从 \code{0x0} 开始，而是从 \code{0x8000\_0000}（2 GiB 处）开始；若配置 128 MiB 内存，其合法范围便是 \code{[0x8000\_0000, 0x8800\_0000)}。
+    \item \textbf{外设靠 MMIO（内存映射 I/O）控制}：CPU 与串口、硬盘、网卡对话不需要特殊的“硬件指令”，主板直接把外设内部的开关和状态寄存器“挂”到了特定物理地址窗口上。例如向 \code{0x1000\_0000} 写入字节 \code{'A'}，电信号直接驱动串口芯片把字符 \code{A} 打印到终端。
+    \item \textbf{寄存器是 CPU 内部的超高速“草稿格”}：访存通常耗时几十至上百纳秒，而读写通用寄存器仅需 1 个时钟周期（不足 1 纳秒）。RISC-V 属于经典的\textbf{加载-存储（Load-Store）架构}：CPU 不能直接把两块内存相加，必须先加载（\code{ld}）到寄存器，在寄存器里运算（\code{add}），再写回（\code{sd}）内存。
+    \item \textbf{中断控制器（PLIC）是硬件“电话总机”}：外设不能让 CPU 傻等（轮询浪费算力）。串口收到键盘输入或网卡收到数据包时，会向 PLIC 拉响中断线，PLIC 按优先级通知某颗空闲核心暂停当前任务，跳转至内核中断入口处理完毕后再无缝返回现场。
+\end{enumerate}
+
+\section{二进制直觉：十六进制、4 KiB 页对齐与大小端字节序}
+
+写内核时几乎天天要和地址、权限位、硬件头打交道，掌握以下三项小工具可以省去 90\% 的心算错误。
+
+\begin{hwbox}{十六进制、4 KiB 页对齐与大小端一次看懂}
+\begin{itemize}
+    \item \textbf{十六进制与 4 KiB 页（Page）}：1 位十六进制数字恰好对应 4 个二进制位（bit）。内存管理的基本单元是一页 \textbf{4 KiB = 4096 字节 = $2^{12}$ = \code{0x1000}}。因此，判断一个地址是否按 4 KiB 页对齐，只需看它十六进制的\textbf{最后 3 位是否全为 \code{0}}（例如 \code{0x8020\_0000} 对齐，\code{0x8020\_0010} 未对齐）。
+    \item \textbf{三个高频位运算公式}（设页大小 \code{PAGE\_SIZE = 4096 = 1ULL << 12}）：
+    \begin{itemize}
+        \item 向下取整到页首：\code{align\_down(a, 4096) = a \& \textasciitilde{}0xFFFULL}（把低 12 位清零）；
+        \item 向上取整到页首：\code{align\_up(a, 4096) = (a + 0xFFFULL) \& \textasciitilde{}0xFFFULL}；
+        \item 物理地址转物理页帧号（PFN）：\code{pfn = (pa - ram\_base) >> 12}（右移 12 位等价于除以 4096）。
+    \end{itemize}
+    \item \textbf{小端序（Little-Endian）与大端序（Big-Endian）}：以 32 位十六进制整数 \code{0xd00dfeed}（设备树 DTB 魔数）为例，它包含 4 个字节：\code{d0}（最高有效字节 MSB）、\code{0d}、\code{fe}、\code{ed}（最低有效字节 LSB）。
+    \begin{itemize}
+        \item \textbf{大端序（网络字节序 / DTB 协议）}：按人类阅读习惯存放，低地址存高位字节，内存中依次是 \code{[d0, 0d, fe, ed]}；
+        \item \textbf{小端序（RISC-V / x86 CPU 原生）}：低地址存低位字节，若直接把内存 \code{[d0, 0d, fe, ed]} 按小端 32 位整数读出来，CPU 会拼成 \code{0xfeed0dd0}！因此内核读取 DTB 或 TCP/IP 报文头时，必须调用字节翻转函数 \code{bswap32()} / \code{bswap64()}。
+    \end{itemize}
+\end{itemize}
+\end{hwbox}
+
+\section{函数调用栈与栈帧（Stack Frame）的生长真相}
+
+很多初学者在看到汇编里的 \code{addi sp, sp, -288} 时会疑惑：“明明是在栈上\emph{分配} 288 字节，为什么栈指针 \code{sp} 反而是\emph{做减法}？”答案在于：\textbf{RISC-V（以及 x86/ARM）的调用栈是从高地址向低地址向下生长的}。
+
+每当函数 \code{A} 调用函数 \code{B} 时，编译器在 \code{B} 的入口（Prologue）生成几条标准指令：先把 \code{sp} 向下压低一段空间（压栈），把返回地址 \code{ra} 存在新栈帧的顶部 \code{*(fp - 8)}，把调用者 \code{A} 的帧指针 \code{prev\_fp} 存在 \code{*(fp - 16)}，然后把当前帧指针 \code{fp}（即 \code{s0} 寄存器）指向本帧顶部。于是各级函数在内存里自动形成一条向高地址回溯的单向链表，如图~\ref{fig:ch1-stack-frame} 所示。第 3 章的无调试符号栈回溯 \code{dump\_stack()} 正是沿着这条 \code{fp} 链一直爬到 \code{entry.S} 埋下的终点 \code{fp == 0}。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % Address Axis
+    \draw[vecarrow, line width=1.1pt, draw=NavyDark] (-0.8, 0.2) -- (-0.8, 7.6);
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=south] at (-0.8, 7.65) {高地址};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (-0.8, 0.15) {低地址};
+    \draw[redarrow, line width=1.2pt] (-1.6, 7.2) -- (-1.6, 1.0);
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, rotate=90, anchor=south] at (-1.75, 4.1) {栈生长方向（压栈 \code{sp -= N}）};
+
+    % Stack Frame 0: _start / boot_stack_top
+    \node[graynode, minimum width=6.2cm, minimum height=0.8cm, anchor=south west] (top) at (0, 6.7)
+        {\code{\_\_boot\_stack\_top}（\code{entry.S} 初始化：\code{fp = 0} 哨兵）};
+
+    % Stack Frame 1: kmain()
+    \node[hwboxnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (km_ra) at (0, 5.98)
+        {\code{*(fp\_kmain - 8)} = 保存的返回地址 \code{ra}（指向 \code{\_start}）};
+    \node[hwboxnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (km_fp) at (0, 5.26)
+        {\code{*(fp\_kmain - 16)} = 保存的 \code{prev\_fp = 0x0}（回溯终点）};
+    \node[memcell, fill=SoftBlue!45, minimum width=6.2cm, minimum height=0.85cm, anchor=south west] (km_loc) at (0, 4.41)
+        {\code{kmain()} 局部变量与被调用者保存寄存器};
+
+    % Stack Frame 2: mid()
+    \node[kernnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (m_ra) at (0, 3.69)
+        {\code{*(fp\_mid - 8)} = 保存的返回地址 \code{ra}（指向 \code{kmain} 内）};
+    \node[kernnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (m_fp) at (0, 2.97)
+        {\code{*(fp\_mid - 16)} = 保存的 \code{prev\_fp = fp\_kmain}};
+    \node[memcell, fill=SoftGreen!45, minimum width=6.2cm, minimum height=0.75cm, anchor=south west] (m_loc) at (0, 2.22)
+        {\code{backtrace\_probe\_mid()} 局部变量};
+
+    % Stack Frame 3: leaf() / dump_stack()
+    \node[usernode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (l_ra) at (0, 1.50)
+        {\code{*(fp\_cur - 8)} = 保存的返回地址 \code{ra}（指向 \code{mid} 内）};
+    \node[usernode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (l_fp) at (0, 0.78)
+        {\code{*(fp\_cur - 16)} = 保存的 \code{prev\_fp = fp\_mid}};
+    \node[memcell, fill=SoftAmber!55, minimum width=6.2cm, minimum height=0.68cm, anchor=south west] (l_loc) at (0, 0.10)
+        {当前函数 \code{dump\_stack()} 栈帧（\code{sp} 16 字节对齐）};
+
+    % Right-side Register Pointers & Backtrace Chain
+    \node[warnnode, minimum width=2.4cm, minimum height=0.62cm, anchor=west] (reg_sp) at (7.3, 0.10) {\textbf{\code{sp}}（当前栈顶）};
+    \draw[redarrow] (reg_sp.west) -- (6.2, 0.10);
+
+    \node[hwboxnode, minimum width=2.4cm, minimum height=0.62cm, anchor=west] (reg_fp) at (7.3, 2.22) {\textbf{\code{fp / s0}}（当前帧）};
+    \draw[vecarrow] (reg_fp.west) -- (6.2, 2.22);
+
+    % Curved Frame Pointer Chain Arrows
+    \draw[vecarrow, line width=1.1pt, draw=DarkGreen] (6.2, 1.14) .. controls (7.1, 1.5) and (7.1, 3.8) .. (6.2, 4.41);
+    \node[font=\sffamily\scriptsize, text=DarkGreen, anchor=west] at (7.05, 3.15) {\textbf{第 1 跳}：取 \code{prev\_fp}};
+
+    \draw[vecarrow, line width=1.1pt, draw=NavyMid] (6.2, 3.33) .. controls (7.2, 4.0) and (7.2, 6.0) .. (6.2, 6.70);
+    \node[font=\sffamily\scriptsize, text=NavyMid, anchor=west] at (7.15, 5.25) {\textbf{第 2 跳}：沿链爬到 \code{kmain}};
+
+    \node[graynode, text width=4.6cm, font=\scriptsize, align=left, anchor=north west] at (10.3, 6.9)
+        {\textbf{编译选项保障（\code{Makefile}）}：\\
+        开启 \code{-fno-omit-frame-pointer} 后，编译器保证每层函数都按固定偏移保存 \code{ra} 与 \code{prev\_fp}。\\[4pt]
+        \textbf{弹栈恢复（Epilogue）}：\\
+        函数返回前只需从栈恢复 \code{ra}、\code{fp}，执行 \code{addi sp, sp, N} 并 \code{ret} 即可瞬间销毁本层栈帧。};
+\end{tikzpicture}%
+}
+\caption{RISC-V 函数调用栈向低地址生长与 \texttt{sp}/\texttt{fp}/\texttt{ra} 栈帧回溯链矢量图}
+\label{fig:ch1-stack-frame}
+\end{figure}
+
+\section{按下电源键到 \code{/bin/ush}：5 步启动与特权级阶梯}
+
+理解“一台计算机是怎么从冷冰冰的硅片启动到用户态 Shell 的”，最直观的方式是把\textbf{启动时序}与 RISC-V 的\textbf{三大特权级（M / S / U-Mode）}叠加成一座阶梯，如图~\ref{fig:ch1-boot-priv} 所示。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % Privilege horizontal bands (background)
+    \fill[SoftRed!55]   (0, 0.0) rectangle (15.4, 2.0);
+    \fill[SoftGreen!55] (0, 2.2) rectangle (15.4, 4.6);
+    \fill[SoftAmber!55] (0, 4.8) rectangle (15.4, 6.8);
+
+    \draw[BorderRed!70, dashed]   (0, 2.1) -- (15.4, 2.1);
+    \draw[BorderGreen!70, dashed] (0, 4.7) -- (15.4, 4.7);
+
+    % Left privilege labels
+    \node[font=\sffamily\bfseries\small, text=DarkRed, align=center, anchor=west] at (0.2, 1.0)
+        {\textbf{M-Mode}\\机器态\\（最高权限）};
+    \node[font=\sffamily\bfseries\small, text=DarkGreen, align=center, anchor=west] at (0.2, 3.4)
+        {\textbf{S-Mode}\\监管者态\\（内核权限）};
+    \node[font=\sffamily\bfseries\small, text=DarkAmber, align=center, anchor=west] at (0.2, 5.8)
+        {\textbf{U-Mode}\\用户态\\（最低权限）};
+
+    % Step 1: Reset
+    \node[warnnode, minimum width=2.55cm, minimum height=1.35cm] (s1) at (3.7, 1.0)
+        {\textbf{1. 上电 Reset}\\CPU 从 ROM 启动\\初始化硬件与内存};
+
+    % Step 2: OpenSBI
+    \node[warnnode, minimum width=3.15cm, minimum height=1.35cm] (s2) at (7.35, 1.0)
+        {\textbf{2. OpenSBI 固件}\\驻留 \code{0x8000\_0000}\\生成硬件清单 DTB\\加载内核至 \code{0x8020\_0000}};
+
+    % Step 3: entry.S
+    \node[kernnode, minimum width=3.15cm, minimum height=1.65cm] (s3) at (7.35, 3.4)
+        {\textbf{3. \code{entry.S} (\code{\_start})}\\关中断、清 \code{sscratch}\\清零 \code{.bss} 全局区\\划分每核 16 KiB 栈};
+
+    % Step 4: kmain
+    \node[kernnode, minimum width=3.55cm, minimum height=1.65cm] (s4) at (11.9, 3.4)
+        {\textbf{4. \code{kmain()} C++20 内核}\\UART $\to$ Trap $\to$ Buddy/Sv39\\SLUB $\to$ 4 核 SMP $\to$ 调度器\\VFS/ext4 $\to$ TCP 网络栈};
+
+    % Step 5: /bin/ush
+    \node[usernode, minimum width=3.55cm, minimum height=1.35cm] (s5) at (11.9, 5.8)
+        {\textbf{5. \code{/bin/ush} 用户进程}\\独立虚拟地址空间\\只能用 \code{ecall} 请求服务\\越界访存立遭硬件拦截};
+
+    % Arrows
+    \draw[vecarrow] (s1.east) -- (s2.west);
+    \draw[vecarrow] (s2.north) -- node[right, font=\scriptsize, text=NavyMid, align=left]
+        {降权切入 S-Mode\\\code{a0=hartid, a1=dtb\_pa}} (s3.south);
+    \draw[vecarrow] (s3.east) -- node[above, font=\scriptsize, text=DarkGreen] {\code{call kmain}} (s4.west);
+    \draw[vecarrow] (s4.north) -- node[right, font=\scriptsize, text=DarkAmber, align=left]
+        {\code{sret}（\code{SPP=0}）\\切入 U-Mode} (s5.south);
+
+    % Reverse ecall arrows
+    \draw[dasharrow, draw=BorderRed] ($(s5.west)+(0,-0.2)$) -| node[pos=0.25, above, font=\scriptsize, text=DarkRed]
+        {系统调用 \code{ecall} / 缺页陷入} ($(s4.north west)+(0.4,0)$);
+    \draw[dasharrow, draw=BorderRed] ($(s4.south)+(-0.6,0)$) |- node[pos=0.75, below, font=\scriptsize, text=DarkRed]
+        {S$\to$M 调 OpenSBI（时钟/关机/IPI）} ($(s2.east)+(0,-0.25)$);
+\end{tikzpicture}%
+}
+\caption{从上电复位到用户态 Shell 的 5 步启动时序与 RISC-V 三大特权级阶梯矢量图}
+\label{fig:ch1-boot-priv}
+\end{figure}
+
+把计算机比作一座管理严密的银行大楼，RISC-V 的三大特权级（见表~\ref{tab:ch1-priv}）就是用芯片电路焊死的门禁制度——操作系统之所以能让崩掉的应用程序拖不垮整个系统，靠的不是 C++ 的 \code{private} 关键字，而是硬件特权级与 MMU 的强制隔离。
+
+\begin{table}[H]
+\centering
+\caption{RISC-V 三大特权级及其在 \texttt{minios} 中的角色}
+\label{tab:ch1-priv}
+\small
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\textbf{特权级} & \textbf{英文全称} & \textbf{\code{minios} 运行载体} & \textbf{硬件权限与隔离边界} \\
+\midrule
+\textbf{M-Mode} & Machine Mode（机器态） & OpenSBI 固件 & 最高物理权限，可读写全部硬件配置与电源复位；常规内核通过 \code{ecall} 向其请求时钟、IPI 与关机服务。 \\
+\textbf{S-Mode} & Supervisor Mode（监管态） & \code{minios} 操作系统内核 & 可配置页表（\code{satp}）、开关中断、管理所有物理内存、驱动外设以及调度全部用户进程。 \\
+\textbf{U-Mode} & User Mode（用户态） & \code{/bin/ush}、\code{/bin/hello} 等 & 权限最低：禁止执行特权指令与修改页表；只能访问内核划给它的用户虚拟内存，一旦访问空指针或内核地址，MMU 立即触发缺页异常交由内核终止（\code{SIGSEGV}）。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{RISC-V 64 架构速通：32 个通用寄存器、8 个 CSR 与 15 条指令}
+
+相比拥有上千条历史包袱指令的 x86-64，RISC-V 64 极其规整干净。你只需查清下面三张核心参考表，就能通读本仓库全部不到 350 行汇编代码（分布在 \code{entry.S}、\code{trap\_entry.S} 和 \code{switch.S} 中）。
+
+\subsection{32 个通用寄存器（每个 64 位 = 8 字节）}
+
+RISC-V 共有 32 个整数通用寄存器 \code{x0\textasciitilde{}x31}，工程代码中几乎都使用其功能别名（ABI Name），见表~\ref{tab:ch1-gpr}。注意“调用者保存（Caller-Saved）”与“被调用者保存（Callee-Saved）”的约定：这直接解释了为什么第 6 章的进程上下文切换 \code{switch.S} 只需保存 \code{ra}、\code{sp} 与 \code{s0\textasciitilde{}s11} 这 14 个寄存器，而不必保存全部 32 个。
+
+\begin{table}[H]
+\centering
+\caption{RISC-V 64 全部 32 个通用寄存器（ABI 名称与内核约定）}
+\label{tab:ch1-gpr}
+\small
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\textbf{编号} & \textbf{ABI 别名} & \textbf{保存责任} & \textbf{核心作用与 \code{minios} 用途} \\
+\midrule
+\code{x0} & \code{zero} & 硬件常量 0 & 恒等于 0，写入被忽略；广泛用于清零内存（\code{sd zero, 0(t0)}）与丢弃返回值。 \\
+\code{x1} & \code{ra} & 调用者 & Return Address：函数返回地址，\code{call} 自动写入下一条指令地址，\code{ret} 跳回 \code{ra}。 \\
+\code{x2} & \code{sp} & 被调用者 & Stack Pointer：当前栈顶指针，RISC-V ABI 强制要求 16 字节对齐。 \\
+\code{x3} & \code{gp} & 平台保留 & Global Pointer：全局数据指针（裸机内核中仅需在陷入现场原样保存/恢复）。 \\
+\code{x4} & \code{tp} & 内核专属 & Thread Pointer：\code{minios} 永久用它存放当前核心的 \code{PerCpu*}，实现 $O(1)$ 无锁查核号。 \\
+\code{x5\textasciitilde{}x7} & \code{t0\textasciitilde{}t2} & 调用者 & Temporaries：临时草稿寄存器，函数内部可随意覆写，跨子函数调用不保证保留。 \\
+\code{x8} & \code{s0 / fp} & 被调用者 & Frame Pointer：栈帧指针，把嵌套调用串联成回溯链表（见图~\ref{fig:ch1-stack-frame}）。 \\
+\code{x9} & \code{s1} & 被调用者 & Saved Register：跨函数持久寄存器，子函数若使用则必须在返回前还原。 \\
+\code{x10\textasciitilde{}x11} & \code{a0\textasciitilde{}a1} & 调用者 & 第 1、2 个函数参数及返回值；开机时 OpenSBI 分别传入 \code{hartid} 与 \code{dtb\_pa}。 \\
+\code{x12\textasciitilde{}x17} & \code{a2\textasciitilde{}a7} & 调用者 & 第 3$\sim$8 个函数参数；发起系统调用或 SBI 调用时，\code{a7} 专门存放调用号/扩展号。 \\
+\code{x18\textasciitilde{}x27} & \code{s2\textasciitilde{}s11} & 被调用者 & Saved Registers：与 \code{s0/s1} 一并构成进程主动切换时的被调用者上下文。 \\
+\code{x28\textasciitilde{}x31} & \code{t3\textasciitilde{}t6} & 调用者 & 其余 4 个临时草稿寄存器。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{8 个核心 S-Mode 控制与状态寄存器（CSR）}
+
+如果说通用寄存器是 CPU 算术用的草稿纸，那么 \textbf{CSR（Control and Status Register）} 就是 CPU 芯片上的“仪表盘与硬件开关”，只能通过特权指令 \code{csrr}/\code{csrw}/\code{csrrw} 操作。贯穿整个 \code{minios} 的核心 CSR 共 8 个，见表~\ref{tab:ch1-csr}。
+
+\begin{table}[H]
+\centering
+\caption{\texttt{minios} 核心 S-Mode 控制与状态寄存器（CSR）一览表}
+\label{tab:ch1-csr}
+\small
+\begin{tabularx}{\linewidth}{@{} l X @{}}
+\toprule
+\textbf{CSR 名称} & \textbf{一句话讲透硬件功能与关键位域} \\
+\midrule
+\code{stvec} & \textbf{陷入总入口地址}：发生异常、中断或 \code{ecall} 时，硬件立即令 \code{pc = stvec}（Direct 模式要求低 2 位为 \code{00}，4 字节对齐）。 \\
+\code{sstatus} & \textbf{状态总开关}：bit 1 \code{SIE} 为全局中断开关；bit 5 \code{SPIE} 备份陷入前的 \code{SIE}；bit 8 \code{SPP} 记录陷入前特权级（\code{0}=U，\code{1}=S）；bit 18 \code{SUM} 允许内核临时访问用户页。 \\
+\code{sie / sip} & \textbf{分项中断使能 / 挂起标志}：bit 1 \code{SSIE}（软件 IPI）、bit 5 \code{STIE}（时钟）、bit 9 \code{SEIE}（PLIC 外部设备）。 \\
+\code{sepc} & \textbf{事故现场指令地址}：陷入时硬件自动记录被打断的指令地址；执行 \code{sret} 时硬件恢复 \code{pc = sepc}。 \\
+\code{scause} & \textbf{陷入原因码}：最高位 bit 63 为 \code{1} 表示异步中断，为 \code{0} 表示同步异常（如 \code{3}=\code{ebreak}，\code{8}=U-Mode \code{ecall}，\code{13/15}=读写缺页）。 \\
+\code{stval} & \textbf{案发现场证据}：发生缺页异常时硬件自动写入导致故障的虚拟地址；非法指令异常时写入指令字。 \\
+\code{sscratch} & \textbf{S-Mode 专用暂存槽}：\code{minios} 遵循 Linux 经典约定——内核态恒为 \code{0}，用户态存放 \code{PerCpu*}，陷入时一条 \code{csrrw tp, sscratch, tp} 即可零破坏区分来源。 \\
+\code{satp} & \textbf{MMU 页表总开关}：bit [63:60] \code{MODE=8} 开启 Sv39 三级分页，bit [43:0] 存放顶级页表物理页号 \code{root\_pa >> 12}。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{15 条核心 RISC-V 汇编指令对照表}
+
+表~\ref{tab:ch1-asm} 汇总了全仓库所有 \code{.S} 文件使用的全部 15 类核心指令及其等价 C 语言语义。顺便一提，你完全可以用这张表秒懂第 6 章的进程切换核心 \code{switch.S}：它不过是连续 14 条 \code{sd} 把旧任务的 \code{ra/sp/s0\textasciitilde{}s11} 存入内存，再连续 14 条 \code{ld} 装入新任务的这 14 个寄存器，最后执行一条 \code{ret} 跳向新任务的 \code{ra}——多任务切换的底层魔法，仅此而已！
+
+\begin{table}[H]
+\centering
+\caption{看懂全仓库汇编只需掌握的 15 类 RISC-V 64 核心指令}
+\label{tab:ch1-asm}
+\small
+\begin{tabularx}{\linewidth}{@{} l l X @{}}
+\toprule
+\textbf{汇编指令} & \textbf{等价 C 伪代码} & \textbf{典型示例与说明} \\
+\midrule
+\code{li rd, imm} & \code{rd = imm;} & \code{li t0, 8}（装入立即数常数） \\
+\code{la rd, sym} & \code{rd = \&sym;} & \code{la t0, \_\_bss\_start}（取链接符号地址，PC 相对寻址） \\
+\code{mv rd, rs} & \code{rd = rs;} & \code{mv s1, a0}（寄存器间拷贝） \\
+\code{addi rd, rs, imm} & \code{rd = rs + imm;} & \code{addi sp, sp, -288}（栈指针向下开辟 288 字节） \\
+\code{add / mul} & \code{rd = r1 + r2;} / \code{*} & \code{mul t1, t1, t2}（计算每核启动栈偏移） \\
+\code{andi rd, rs, imm} & \code{rd = rs \& imm;} & \code{andi t0, t0, 0x100}（检测 \code{sstatus.SPP} 位） \\
+\code{ld rd, off(base)} & \code{rd = *(u64*)(base+off);} & \code{ld ra, 1*8(sp)}（从内存读 8 字节双字） \\
+\code{sd rs, off(base)} & \code{*(u64*)(base+off) = rs;} & \code{sd zero, 0(t0)}（向内存写 8 字节双字） \\
+\code{bgeu / bnez} & \code{if (a >= b) goto L;} & 无符号大于等于跳转 / 非零跳转（循环与分支判断） \\
+\code{j label} & \code{goto label;} & \code{j .Lbss\_zero\_loop}（无条件跳转） \\
+\code{call fn / ret} & \code{fn();} / \code{return;} & \code{call kmain}（保存返回地址到 \code{ra} 并跳转） \\
+\code{csrr / csrw / csrrw} & 读 / 写 / 原子交换 CSR & \code{csrrw tp, sscratch, tp}（原子交换 \code{tp} 与 \code{sscratch}） \\
+\code{ecall} & 向上一级特权态发请求 & U$\to$S 发起系统调用；S$\to$M 调用 OpenSBI 服务 \\
+\code{sret} & 从 S-Mode 陷入原子返回 & 硬件自动按 \code{sstatus.SPP/SPIE} 恢复特权级与中断并跳 \code{sepc} \\
+\code{sfence.vma / wfi} & 刷 TLB / 低功耗休眠 & 修改页表后冲刷 TLB；空闲时暂停取指等待中断唤醒 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================================
+% Chapter 2: Lesson 00
+% ============================================================================
+\chapter{裸机启动底座：OpenSBI、链接脚本、串口与 DTB}
+\label{ch:lesson00}
+
+\meta{lesson-00}{\code{kernel/arch/riscv64/kernel.ld}、\code{boot/entry.S}、\code{sbi.cpp}、\code{include/arch/percpu.hpp}、\code{drivers/uart.cpp}、\code{lib/kprintf.cpp}、\code{init/kmain.cpp}}{\code{arch/riscv/kernel/head.S}、\code{vmlinux.lds.S}、\code{sbi.c}、\code{8250\_early.c}、\code{init/main.c}}{make clean \&\& make build \&\& make test-p0}
+
+带着第 1 章的硬件直觉，我们正式动工搭起 \code{minios} 的第一块基石：从 OpenSBI 手里接过 CPU 控制权，在没有任何标准库（\code{-ffreestanding -nostdlib -nostdinc++}）的环境下，铺好内存段布局、清零 \code{.bss}、建立每核 16 KiB 栈空间、点亮 NS16550A 串口芯片并打印出第一行日志、验证 C++20 全局构造与设备树 DTB，最后通过 OpenSBI 干净关机。
+
+\section{链接脚本 \code{kernel.ld} 与 4 KiB 段对齐平面图}
+
+普通用户程序的内存布局由操作系统的 ELF 加载器决定；但裸机内核直接躺在物理内存中，必须通过链接脚本 \code{kernel/arch/riscv64/kernel.ld} 精确命令 \code{ld.lld} 将入口符号 \code{\_start} 钉死在 OpenSBI 约定的起跳地址 \code{BASE\_ADDRESS = 0x80200000}，并且\textbf{强制每个大段按 4096 字节（4 KiB）页对齐}。之所以从第 0 课就严格 4 KiB 对齐，是为了给第 4 章开启 Sv39 页表保护铺路：不同权限（代码只读可执行、常量只读、数据可读写不可执行）绝不能混在同一张 4 KiB 物理页里！
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % Left: Physical Address Space Overview
+    \node[font=\sffamily\bfseries\small, text=NavyDark] at (2.8, 8.65) {QEMU \texttt{virt} 物理地址空间总览};
+
+    \node[warnnode, minimum width=5.0cm, minimum height=0.9cm, anchor=south west] (pa_plic) at (0.3, 0.3)
+        {\code{0x0C00\_0000}：PLIC 中断控制器 MMIO};
+    \node[usernode, minimum width=5.0cm, minimum height=0.9cm, anchor=south west] (pa_uart) at (0.3, 1.35)
+        {\code{0x1000\_0000}：UART0 / VirtIO MMIO};
+    \node[graynode, dashed, minimum width=5.0cm, minimum height=0.6cm, anchor=south west, font=\scriptsize] (pa_gap) at (0.3, 2.4)
+        {$\cdots\cdots$ 未映射 / PCIe 窗口 $\cdots\cdots$};
+    \node[warnnode, minimum width=5.0cm, minimum height=1.15cm, anchor=south west] (pa_sbi) at (0.3, 3.15)
+        {\textbf{OpenSBI M-Mode 固件保留区 (2 MiB)}\\\code{0x8000\_0000 .. 0x801F\_FFFF}（内核禁碰）};
+    \node[kernnode, line width=1.1pt, minimum width=5.0cm, minimum height=2.15cm, anchor=south west] (pa_kern) at (0.3, 4.45)
+        {\textbf{\code{minios} 内核镜像区}\\\code{0x8020\_0000} (\code{\_\_kernel\_start})\\$\downarrow$ 4 KiB 严格页对齐 $\downarrow$\\\code{\_\_kernel\_end}};
+    \node[hwboxnode, minimum width=5.0cm, minimum height=1.35cm, anchor=south west] (pa_free) at (0.3, 6.75)
+        {\textbf{剩余可用物理 DRAM + DTB}\\供第 4 章 \code{Page[]} 与 Buddy 托管\\直至 \code{ram\_base + ram\_size}};
+
+    % Zoom-in connector lines
+    \draw[dasharrow, draw=BorderGreen] (5.3, 4.45) -- (7.0, 0.35);
+    \draw[dasharrow, draw=BorderGreen] (5.3, 6.60) -- (7.0, 8.15);
+
+    % Right: Detailed kernel.ld Sections (Zoomed)
+    \node[font=\sffamily\bfseries\small, text=DarkGreen] at (11.3, 8.65) {\texttt{kernel.ld} 4 KiB 对齐段布局（放大图）};
+
+    \node[hwboxnode, minimum width=8.4cm, minimum height=1.25cm, anchor=south west, align=left, font=\scriptsize] (sec_text) at (7.0, 6.9)
+        {\textbf{\code{.text}（代码段）} \hfill \code{0x8020\_0000} $\to$ \code{\_\_text\_end}\\
+        \code{KEEP(*(.text.entry))} 锁死 \code{\_start} 于首字节 + \code{*(.text.*)}\\
+        \textbf{未来 Sv39 硬件权限}：\code{R + X}（只读可执行，防代码篡改）};
+
+    \node[graynode, minimum width=8.4cm, minimum height=1.35cm, anchor=south west, align=left, font=\scriptsize] (sec_ro) at (7.0, 5.35)
+        {\textbf{\code{.rodata}（只读数据段）} \hfill \code{\_\_rodata\_start} $\to$ \code{\_\_rodata\_end}\\
+        字符串常量 + 8B 对齐 \code{KEEP(*(.init\_array))} C++ 构造表\\
+        \textbf{未来 Sv39 硬件权限}：\code{R}（只读，不可写不可执行）};
+
+    \node[usernode, minimum width=8.4cm, minimum height=1.15cm, anchor=south west, align=left, font=\scriptsize] (sec_data) at (7.0, 4.0)
+        {\textbf{\code{.data}（已初始化读写数据段）} \hfill \code{\_\_data\_start} $\to$ \code{\_\_data\_end}\\
+        带非零初值的全局/静态变量（如 \code{int x = 42;}）\\
+        \textbf{未来 Sv39 硬件权限}：\code{R + W}（可读写，禁止执行）};
+
+    \node[kernnode, minimum width=8.4cm, minimum height=1.25cm, anchor=south west, align=left, font=\scriptsize] (sec_bss) at (7.0, 2.55)
+        {\textbf{\code{.bss}（零初始化数据段，NOBITS）} \hfill \code{\_\_bss\_start} $\to$ \code{\_\_bss\_end}\\
+        初值为 0 的全局变量，不占 ELF 体积，启动时由 \code{entry.S} 刷零\\
+        \textbf{未来 Sv39 硬件权限}：\code{R + W}（可读写，禁止执行）};
+
+    \node[kernnode, fill=SoftGreen!70, minimum width=8.4cm, minimum height=2.0cm, anchor=south west, align=left, font=\scriptsize] (sec_stk) at (7.0, 0.35)
+        {\textbf{\code{.boot\_stack}（8 核独立启动栈，共 128 KiB）} \hfill \code{\_\_boot\_stack\_bottom}\\
+        每颗 Hart 独占 16 KiB，杜绝多核互踩：\\
+        \code{sp(hartid) = \_\_boot\_stack\_bottom + (hartid + 1) * 16384}\\
+        \code{[Hart 0: 16K] | [Hart 1: 16K] | ... | [Hart 7: 16K]} $\to$ \code{\_\_kernel\_end}};
+\end{tikzpicture}%
+}
+\caption{QEMU \texttt{virt} 物理地址空间与 \texttt{kernel.ld} 4 KiB 严格页对齐段布局精细矢量图}
+\label{fig:ch2-memory-layout}
+\end{figure}
+
+注意 \code{kernel.ld} 末尾还配置了 \code{/DISCARD/} 段丢弃 \code{.eh\_frame*}、\code{.comment} 与 \code{.note.*}，避免无用的 C++ 异常展开表膨胀裸机镜像；同时用 \code{KEEP(*(.text.entry))} 与 \code{KEEP(*(.init\_array))} 保护入口代码与全局构造表不被链接器的 \code{--gc-sections} 误删。
+
+\section{\code{entry.S} 逐行精读：搭好 C++ 运行前的最后两块踏板}
+
+为什么 OpenSBI 跳转到 \code{0x80200000} 时不能直接进入 C++ 函数 \code{kmain()}？因为 C/C++ 语言标准依赖两个在通电瞬间尚未成立的前提：(1)~\textbf{合法的函数调用栈指针 \code{sp}}；(2)~\textbf{全部清零的 \code{.bss} 静态区}。下面逐行精读 \code{kernel/arch/riscv64/boot/entry.S} 的主核引导代码：
+
+\begin{lstlisting}[language=RISCV]
+.equ MAX_CPUS,        8       /* 最多支持 8 颗 CPU 核心 */
+.equ BOOT_STACK_SIZE, 16384   /* 每核独占 16 KiB (16384 字节) 启动栈 */
+
+.section .text.entry, "ax"    /* kernel.ld 保证本段位于 0x80200000 第 1 字节 */
+.global _start
+_start:
+    csrw sie, zero            /* 1. 关闭所有 S-Mode 分项中断开关 */
+    csrw sip, zero            /*    清除可能残留的中断挂起标志 */
+    csrw sscratch, zero       /*    建立内核态核心不变量：S-Mode 下 sscratch == 0 */
+
+    mv   s1, a0               /* 2. 备份 OpenSBI 传入的 a0 = hartid */
+    mv   s2, a1               /*    备份 OpenSBI 传入的 a1 = dtb_pa */
+    li   t0, MAX_CPUS
+    bgeu s1, t0, .Lpark       /*    越界核号直接停机休眠，防踩越栈数组 */
+
+    la   t0, __bss_start      /* 3. 手动把 .bss 段 [__bss_start, __bss_end) 清零 */
+    la   t1, __bss_end
+.Lbss_zero_loop:
+    bgeu t0, t1, .Lbss_zero_done
+    sd   zero, 0(t0)          /*    每次写入 8 字节全 0 */
+    addi t0, t0, 8
+    j    .Lbss_zero_loop
+.Lbss_zero_done:
+
+    la   t0, __boot_stack_bottom  /* 4. 计算本核栈顶（栈从高地址向低地址生长） */
+    addi t1, s1, 1                /*    t1 = hartid + 1 */
+    li   t2, BOOT_STACK_SIZE      /*    t2 = 16384 */
+    mul  t1, t1, t2               /*    t1 = (hartid + 1) * 16384 */
+    add  sp, t0, t1               /*    sp = 栈底 + 偏移 = 本核 16B 对齐栈顶！ */
+
+    mv   fp, zero             /* 5. 帧指针清零，作为未来调用栈回溯的终点哨兵 */
+    mv   a0, s1               /*    按 RISC-V 调用约定装填 kmain 的 3 个参数 */
+    mv   a1, s2
+    mv   a2, sp
+    call kmain                /* 正式跨入 Freestanding C++20 世界！ */
+
+.Lpark:
+    wfi                       /* Wait For Interrupt：低功耗停机 */
+    j    .Lpark
+\end{lstlisting}
+
+\section{OpenSBI \code{ecall} ABI、\code{PerCpu} 绑定、UART MMIO 与零堆 \code{kprintf}}
+
+\subsection{OpenSBI 固件接口（\code{kernel/arch/riscv64/sbi.cpp}）}
+
+S-Mode 内核没有权限直接触碰 M-Mode 电源控制器或底层时钟硬件，需要遵循 RISC-V SBI v0.2+ 规范向 OpenSBI 提“工单”：将扩展编号 \code{eid} 装入 \code{a7}、功能号 \code{fid} 装入 \code{a6}、最多 6 个参数装入 \code{a0\textasciitilde{}a5}，执行一条 \code{ecall} 陷入 M-Mode；OpenSBI 处理完毕后把错误码 \code{error} 放回 \code{a0}、返回值 \code{value} 放回 \code{a1}。全书用到的核心扩展包括：\code{EID\_BASE (0x10)}、\code{EID\_TIME}（时钟）、\code{EID\_IPI}（核间中断）、\code{EID\_RFNC}（远程 TLB 冲刷）、\code{EID\_HSM}（多核唤醒）以及 \code{EID\_SRST}（系统关机/重启，不可用时回退旧版 \code{0x08}）。
+
+\begin{lstlisting}[language=C++]
+Ret call(u64 eid, u64 fid, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
+    register u64 a0 asm("a0") = arg0;  register u64 a1 asm("a1") = arg1;
+    register u64 a2 asm("a2") = arg2;  register u64 a3 asm("a3") = arg3;
+    register u64 a4 asm("a4") = arg4;  register u64 a5 asm("a5") = arg5;
+    register u64 a6 asm("a6") = fid;   register u64 a7 asm("a7") = eid;
+    asm volatile("ecall"
+                 : "+r"(a0), "+r"(a1)
+                 : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
+                 : "memory");
+    return Ret{static_cast<i64>(a0), static_cast<i64>(a1)};
+}
+\end{lstlisting}
+
+\subsection{每核控制块 \code{PerCpu} 与 \code{tp} 寄存器绑定}
+
+在多核内核里，“我是几号 CPU、当前正在运行哪个线程、用户态陷入时该切到哪根内核栈”都是每秒被访问数百万次的热点信息。\code{kernel/arch/riscv64/include/arch/percpu.hpp} 定义了按 64 字节缓存行对齐的 \code{struct PerCpu}（包含 \code{hartid}、\code{cpu\_index}、\code{boot\_stack\_top}、\code{irq\_depth}、\code{current\_task}、偏移 40 的 \code{kernel\_sp} 与偏移 48 的 \code{user\_sp}），启动时由 \code{arch::init\_percpu()} 将本核 \code{\&g\_percpus[cpu\_index]} 写入 \code{tp} 寄存器。此后内核任意位置调用 \code{arch::current\_cpu()} 都会被编译为单条读 \code{tp} 指令，零加锁且 $O(1)$。
+
+\subsection{NS16550A 串口 MMIO（\code{0x1000\_0000}）与零堆 \code{kprintf}}
+
+QEMU \code{virt} 在物理地址 \code{0x10000000} 挂接了一颗经典的 NS16550A 串口芯片。驱动 \code{kernel/drivers/uart.cpp} 通过内联辅助函数 \code{reg(offset) = *reinterpret\_cast<volatile u8 *>(BASE\_ADDR + offset)} 操纵其内部字节寄存器：
+\begin{itemize}
+    \item \code{REG\_THR / REG\_RBR (0x00)}：发送保持寄存器（写）/ 接收缓冲寄存器（读）；
+    \item \code{REG\_IER (0x01)}：中断使能寄存器（初始化阶段先写 \code{0x00} 关闭中断）；
+    \item \code{REG\_FCR (0x02)}：FIFO 控制寄存器（写 \code{0x01 | 0x06} 开启并清空收发 FIFO）；
+    \item \code{REG\_LCR (0x03)}：线路控制寄存器（先置位 \code{0x80} 解锁波特率分频锁写入 38.4k 分频值，再写 \code{0x03} 设为 8N1 帧格式）；
+    \item \code{REG\_LSR (0x05)}：线路状态寄存器，发送每个字符前必须轮询 \code{LSR\_TX\_IDLE (0x20)} 位，确认串口硬件空闲后再写入 \code{REG\_THR}；且遇到 \code{'\textbackslash{}n'} 时自动补发 \code{'\textbackslash{}r'} 以适配串口终端光标复位。
+\end{itemize}
+
+有了串口单字符输出后，\code{kernel/lib/kprintf.cpp} 在\textbf{完全不依赖堆内存（\code{malloc}）}的前提下实现了 \code{kprintf()} 与 \code{ksnprintf()}：两者共用纯栈上格式化引擎 \code{vformat(Sink \&sink, ...)}，整数转字符串仅需 32 字节栈数组，对有符号最小值 \code{INT64\_MIN} 特意用 \code{static\_cast<u64>(-(value + 1)) + 1ULL} 避免取反溢出 UB，并用 \code{IrqSpinLock g\_console\_lock} 防止多核并发日志互相穿插。
+
+进入 \code{kmain()} 后的初始化顺序极有讲究：(1)~先调用 \code{drivers::uart::init()} 打通黑匣子串口；(2)~再执行 \code{run\_global\_constructors()}，遍历区间 \code{[\_\_init\_array\_start, \_\_init\_array\_end)} 触发所有 C++ 全局对象构造（探针 \code{g\_ctor\_probe} 写入 \code{0xC0FFEE20} 验明正身）；(3)~调用 \code{arch::init\_percpu()} 绑定本核 \code{tp}；(4)~校验 DTB 头部的大端魔数 \code{0xd00dfeed}（使用 \code{bswap32()} 翻转），打印 OpenSBI 版本与内核 4 段 4 KiB 布局后调用 \code{sbi::shutdown()} 干净退出。
+
+\begin{pitfallbox}{第 0 课最容易踩中的 4 个裸机工程大坑}
+\begin{enumerate}
+    \item \textbf{为什么必须指定 \code{-mcmodel=medany}？}默认代码模型 \code{medlow} 假设所有符号地址都落在 \code{0x0 .. 0x7FFF\_FFFF}（低 2 GiB 内），而内核被加载在 \code{0x8020\_0000}，恰好越过 2 GiB 边界导致链接重定位溢出。\code{medany} 改用 PC 相对寻址（\code{auipc + addi}），只要内核自身体积小于 2 GiB，放在 64 位任意地址都能正确链接。
+    \item \textbf{缺少 \code{KEEP()} 导致 C++ 全局构造凭空消失}：\code{Makefile} 开启了 \code{--gc-sections} 剔除死代码，而没有任何代码显式引用 \code{.init\_array} 中的单个函数指针；若不加 \code{KEEP(*(.init\_array))}，链接器会悄悄把所有全局构造函数删光。
+    \item \textbf{为什么要关掉异常与 RTTI，却强留 \code{-fno-omit-frame-pointer}？}裸机没有 \code{libstdc++} 异常展开运行时，且函数内 \code{static} 局部变量会引入未定义的 \code{\_\_cxa\_guard\_acquire}，故必须关闭 \code{-fno-exceptions -fno-rtti -fno-threadsafe-statics}；而保留帧指针 \code{fp} 是为了下一章无需符号表即可打印调用栈回溯。
+    \item \textbf{漏掉 \code{volatile} 导致串口死循环}：在 \code{-O2} 下，若 \code{reg(REG\_LSR)} 不是 \code{volatile}，编译器会认为该内存不会自行变化，把等待循环 \code{while ((reg(REG\_LSR) \& 0x20) == 0)} 提升成只读一次然后永久死循环！
+\end{enumerate}
+\end{pitfallbox}
+
+\begin{linuxbox}{裸机启动底座与 Linux 6.x (RISC-V) 对照}
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\textbf{子系统} & \textbf{\code{minios} 实现} & \textbf{Linux 6.x 源码} & \textbf{设计异同} \\
+\midrule
+裸机入口 & \code{boot/entry.S} (\code{\_start}) & \code{arch/riscv/kernel/head.S} & OpenSBI 传参契约 100\% 一致；Linux 在 \code{head.S} 即建早期页表跳高半核，\code{minios} 拆至第 4 章渐进呈现。 \\
+链接脚本 & \code{kernel.ld} & \code{vmlinux.lds.S} & 同为 4 KiB 段对齐服务 \code{W\textasciicircum{}X}；Linux 额外配备启动后可回收的 \code{.init.text} 段。 \\
+Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*} & 核心思路一致：独占 \code{tp} 寄存器换取 $O(1)$ 无锁访问。 \\
+串口与日志 & \code{uart.cpp} + \code{kprintf.cpp} & \code{8250\_early.c} + \code{printk.c} & 均采用零堆分配栈上格式化；Linux \code{printk} 另有无锁环形缓冲与异步刷盘线程。 \\
+\bottomrule
+\end{tabularx}
+\end{linuxbox}
+
+\begin{labbox}{Lesson 00 动手实验、GDB 观察与思考题}
+\textbf{实操验收}：执行 \code{git checkout lesson-00 \&\& make clean \&\& make build \&\& make test-p0}，并用 \code{make readelf} 核验 \code{.text} 确已钉死在 \code{0x80200000} 且 4 个主段均按 \code{0x1000} 对齐。
+
+\textbf{GDB 观察点}：终端 A 执行 \code{make debug}，终端 B 连接 \code{target remote :1234}，在 \code{\_start} 断住后执行 \code{info registers pc a0 a1 sp} 与 \code{x/4wx \$a1}，亲眼确认小端读出的魔数 \code{0xfeed0dd0}（即大端 \code{0xd00dfeed}）；继续运行到 \code{kmain} 验证 \code{sp} 与 \code{fp == 0}。
+
+\textbf{思考题}：(1) 如果偷懒把清零 \code{.bss} 放到 \code{kmain()} 开头而非 \code{entry.S} 里做，会踩中什么致命隐患？(2) 若某个全局对象的构造函数内部不小心调用了 \code{arch::current\_cpu()}，按当前 \code{kmain()} 三部曲的顺序会发生什么？如何调整？
+\end{labbox}
+
+% ============================================================================
+% Chapter 3: Lesson 01
+% ============================================================================
+\chapter{陷入、异常、外部中断与高精度时钟}
+\label{ch:lesson01}
+
+\meta{lesson-01}{\code{trap/trap\_entry.S}、\code{trap/trap.cpp}、\code{include/arch/trap.hpp}、\code{trap/timer.cpp}、\code{drivers/plic.cpp}、\code{lib/panic.cpp}}{\code{arch/riscv/kernel/entry.S}、\code{traps.c}、\code{timer-riscv.c}、\code{irq-sifive-plic.c}、\code{stacktrace.c}}{make clean \&\& make build \&\& make test-p1}
+
+完成第 2 章后，内核虽然能开口打印日志，但本质上仍是“聋子兼瞎子”：既感知不到键盘或网卡到达，也没有周期性时钟节拍驱动调度，代码出错时也抓不到事故现场。本章为内核装上完整的“神经反射弧”：陷入（Trap）全现场保护、PLIC 外部中断总机、100 Hz 节拍器以及无符号表栈回溯。
+
+\section{Trap = Exception 与 Interrupt：硬件原子完成的 5 个动作}
+
+在 RISC-V 体系结构里，所有打断正常控制流的事件统称为\textbf{陷入（Trap）}，分为两大类：
+\begin{itemize}
+    \item \textbf{异常（Exception，同步）}：由当前正在执行的指令自身触发（例如断点指令 \code{ebreak}、用户态系统调用 \code{ecall}、空指针引发的缺页异常），\code{scause} 最高位 bit 63 为 \code{0}。
+    \item \textbf{中断（Interrupt，异步）}：由外部时钟、串口/网卡或核间通信随时拉响，与当前指令无关，\code{scause} 最高位 bit 63 为 \code{1}（\code{IRQ\_S\_SOFT=1}、\code{IRQ\_S\_TIMER=5}、\code{IRQ\_S\_EXT=9}）。
+\end{itemize}
+
+无论哪种陷入发生，在任何一条内核指令执行之前，\textbf{CPU 硬件电路会在单个时钟周期内原子完成以下 5 件事}：
+\begin{enumerate}
+    \item 将被打断指令的地址存入 \code{sepc}；
+    \item 将原因编码写入 \code{scause}，并将出错虚拟地址或非法指令字写入 \code{stval}；
+    \item 把当前中断开关 \code{sstatus.SIE} 备份到 \code{sstatus.SPIE}，然后立刻把 \code{sstatus.SIE} 清零（\textbf{硬件自动关中断}，避免刚进门口又被二次打断）；
+    \item 把陷入前的特权级（\code{0}=U-Mode，\code{1}=S-Mode）记入 \code{sstatus.SPP}，并切换 CPU 至 S-Mode；
+    \item 强制将程序计数器 \code{pc} 跳转到 \code{stvec} 登记的统一入口 \code{kernel\_trap\_entry}。
+\end{enumerate}
+
+\section{288 字节 \code{TrapFrame} 布局与 PLIC 硬件握手流}
+
+硬件虽然保存了 4 个 CSR，但对 CPU 里正在使用的 32 个通用寄存器一概不管！因此 \code{trap\_entry.S} 必须在栈上开辟 \textbf{288 字节（$36 \times 8 = 18 \times 16$，严格 16 字节对齐）}的 \code{struct TrapFrame} 快照保存全部现场。与此同时，当外部设备（如 10 号线 UART0）拉响中断时，所有外设汇总到物理地址 \code{0x0C00\_0000} 的 \textbf{PLIC（平台级中断控制器）}，由内核按 \code{claim()} $\to$ 驱动处理 $\to$ \code{complete()} 状态机完成握手。图~\ref{fig:ch3-trap-plic} 并排展示了这两大核心机制的精确结构。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % ================= Left Panel: 288-byte TrapFrame =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark] at (3.25, 8.6) {(a) 288 字节 \texttt{TrapFrame} 栈内存精确布局};
+
+    % Stack pointer annotations
+    \node[font=\ttfamily\scriptsize, text=DarkRed, anchor=east] at (0.7, 0.45) {\code{sp}（新栈顶）};
+    \draw[redarrow] (0.75, 0.45) -- (1.2, 0.45);
+    \node[font=\ttfamily\scriptsize, text=NavyMid, anchor=east] at (0.7, 7.85) {\code{sp + 288}（原栈顶）};
+    \draw[vecarrow] (0.75, 7.85) -- (1.2, 7.85);
+
+    % Cells from bottom (low addr = offset 0) to top (high addr = offset 288)
+    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf0) at (1.2, 0.45)
+        {off \code{0} : \code{regs[0] (x0/zero)}};
+    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf1) at (1.2, 1.10)
+        {off \code{8} : \code{regs[1] (x1/ra)}};
+    \node[memcell, fill=SoftAmber!65, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf2) at (1.2, 1.75)
+        {off \code{16} : \code{regs[2] (原 sp)}};
+    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf3) at (1.2, 2.40)
+        {off \code{24} : \code{regs[3] (x3/gp)}};
+    \node[memcell, fill=SoftAmber!65, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf4) at (1.2, 3.05)
+        {off \code{32} : \code{regs[4] (原 tp)}};
+    \node[memcell, fill=SoftBlue!30, minimum width=4.6cm, minimum height=1.20cm, anchor=south west] (tf5) at (1.2, 3.70)
+        {off \code{40 .. 248} : \code{regs[5..31]}\\(\code{t0..t6, s0..s11, a0..a7}，共 216 B)};
+    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_st) at (1.2, 4.90)
+        {off \code{256 (32*8)} : \code{sstatus}};
+    \node[memcell, fill=SoftRed!55, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_pc) at (1.2, 5.62)
+        {off \code{264 (33*8)} : \code{sepc}（C++ 可改写！）};
+    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_tv) at (1.2, 6.34)
+        {off \code{272 (34*8)} : \code{stval}};
+    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.79cm, anchor=south west] (tf_sc) at (1.2, 7.06)
+        {off \code{280 (35*8)} : \code{scause}};
+
+    % Brace on right of TrapFrame
+    \draw[decorate, decoration={brace, amplitude=5pt}, thick, NavyMid] (5.95, 7.85) -- (5.95, 0.45)
+        node[midway, right=6pt, font=\sffamily\scriptsize, text=NavyMid, align=left]
+        {\textbf{288 B}\\$= 36 \times 8$\\16B 对齐\\传给 \code{a0}};
+
+    % ================= Right Panel: PLIC Hardware Flow =================
+    \node[font=\sffamily\bfseries\small, text=DarkRed] at (12.1, 8.6) {(b) PLIC 外部中断仲裁与 Claim/Complete 流};
+
+    % Devices
+    \node[usernode, minimum width=2.4cm, minimum height=0.85cm] (d_uart) at (8.7, 7.2) {\textbf{UART0}\\IRQ = 10};
+    \node[usernode, minimum width=2.4cm, minimum height=0.85cm] (d_vio)  at (11.7, 7.2) {\textbf{VirtIO Net/Blk}\\IRQ = 1$\sim$8};
+    \node[graynode, minimum width=2.2cm, minimum height=0.85cm] (d_oth)  at (14.5, 7.2) {\textbf{其他外设}\\IRQ $N$};
+
+    % PLIC Box
+    \node[warnnode, minimum width=8.1cm, minimum height=2.2cm] (plic_box) at (11.6, 4.75) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (11.6, 5.75)
+        {PLIC 中断控制器（MMIO 基址 \code{0x0C00\_0000}）};
+    \node[graynode, minimum width=2.3cm, minimum height=0.95cm, font=\scriptsize] (p_prio) at (8.95, 4.45)
+        {优先级表\\\code{+ irq*4}};
+    \node[graynode, minimum width=2.3cm, minimum height=0.95cm, font=\scriptsize] (p_en) at (11.6, 4.45)
+        {核使能位图\\\code{+0x2000+ctx*0x80}};
+    \node[hwboxnode, minimum width=2.55cm, minimum height=0.95cm, font=\scriptsize] (p_cc) at (14.25, 4.45)
+        {Claim / Complete\\\code{+0x200004+ctx*0x1000}};
+
+    % Arrows devices -> PLIC
+    \draw[redarrow] (d_uart.south) -- (8.7, 5.85);
+    \draw[redarrow] (d_vio.south)  -- (11.7, 5.85);
+    \draw[dasharrow] (d_oth.south) -- (14.5, 5.85);
+
+    % S-Mode Kernel Handler
+    \node[kernnode, minimum width=8.1cm, minimum height=2.55cm] (kern_box) at (11.6, 1.55) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (11.6, 2.73)
+        {S-Mode 核心（上下文 \code{ctx = 2 * hartid + 1}）\code{trap\_dispatch()}};
+    \node[font=\scriptsize, align=left, text=NavyDark] at (11.6, 1.35)
+        {\textbf{Step 1 认领}：\code{irq = plic::claim(hartid)}（读寄存即获最高优先级 IRQ，自动屏蔽同号重入）\\
+         \textbf{Step 2 判伪}：若 \code{irq == 0} 为多核竞态伪中断，直接跳过\\
+         \textbf{Step 3 分发}：调用对应驱动 \code{uart::on\_irq()} / \code{virtio\_net::on\_irq()}\\
+         \textbf{Step 4 完成}：\code{plic::complete(hartid, irq)}（写回同地址，PLIC 放行下一次中断）};
+
+    % Handshake arrows between PLIC and Kernel
+    \draw[redarrow, line width=1.0pt] (9.2, 3.65) -- node[left, font=\scriptsize, text=DarkRed] {拉响 \code{IRQ\_S\_EXT}} (9.2, 2.83);
+    \draw[vecarrow] (13.6, 2.83) -- node[left, font=\scriptsize, text=NavyMid] {1. 读 Claim} (13.6, 3.65);
+    \draw[vecarrow, draw=DarkGreen] (14.9, 2.83) -- node[right, font=\scriptsize, text=DarkGreen] {4. 写 Complete} (14.9, 3.65);
+\end{tikzpicture}%
+}
+\caption{288 字节 \texttt{TrapFrame} 栈内存精确布局与 PLIC 外部中断请求/认领/完成硬件流矢量图}
+\label{fig:ch3-trap-plic}
+\end{figure}
+
+\section{\code{trap\_entry.S} 逐行精读（S-Mode 路径）}
+
+\code{kernel/arch/riscv64/trap/trap\_entry.S} 利用内核态恒有 \code{sscratch == 0}、用户态恒有 \code{sscratch == PerCpu*} 的 Linux 经典约定，统一处理来自内核态与用户态的全部陷入。本章先聚焦 S-Mode 路径（U-Mode 路径将在第二篇展开）：
+
+\begin{lstlisting}[language=RISCV]
+.equ TF_SIZE,    288
+.equ TF_SSTATUS, 256
+.equ TF_SEPC,    264
+.equ TF_STVAL,   272
+.equ TF_SCAUSE,  280
+.equ SSTATUS_SPP_BIT, 0x100
+
+.align 2                        /* 4 字节对齐，满足 stvec Direct 模式硬件要求 */
+.global kernel_trap_entry
+kernel_trap_entry:
+    csrrw tp, sscratch, tp      /* 原子交换 tp 与 sscratch */
+    bnez  tp, .Lfrom_user       /* 非 0 说明来自用户态；内核态时换出 0，继续向下 */
+    csrrw tp, sscratch, tp      /* 换回 tp = PerCpu*，保持 sscratch = 0 */
+
+    addi  sp, sp, -TF_SIZE      /* 栈顶向下开辟 288 字节 TrapFrame */
+    sd    x5, 5*8(sp)           /* 先保存 t0 (x5)，腾出临时搬运寄存器 */
+    addi  x5, sp, TF_SIZE       /* 还原陷入发生前的原始栈顶 sp */
+    sd    x5, 2*8(sp)           /* 存入 TrapFrame->regs[2] */
+    sd    tp, 4*8(sp)           /* 存入 TrapFrame->regs[4] */
+    j     .Lsave_rest
+
+.Lsave_rest:
+    sd    x0, 0*8(sp)           /* 依次保存 x0, x1(ra), x3(gp), x6..x31 */
+    /* ... 省略 x1, x3, x6..x31 连续 sd ... */
+    csrr  t0, sstatus;  sd t0, TF_SSTATUS(sp)
+    csrr  t0, sepc;     sd t0, TF_SEPC(sp)
+    csrr  t0, stval;    sd t0, TF_STVAL(sp)
+    csrr  t0, scause;   sd t0, TF_SCAUSE(sp)
+
+    mv    a0, sp                /* 第 1 参数 a0 = TrapFrame* */
+    call  trap_dispatch         /* 进入 C++ 总控分发器！ */
+
+.global ret_from_trap
+ret_from_trap:
+    csrci sstatus, 2            /* 恢复现场前必须先关中断（清除 SIE bit 1）！ */
+    ld    t0, TF_SSTATUS(sp); csrw sstatus, t0
+    ld    t1, TF_SEPC(sp);    csrw sepc, t1    /* 若 C++ 修改了 sepc，此处生效 */
+    andi  t0, t0, SSTATUS_SPP_BIT
+    bnez  t0, .Lret_to_kernel   /* SPP == 1 返回内核态 */
+
+.Lret_to_kernel:
+    csrw  sscratch, zero        /* 维护 S-Mode 不变量 */
+    /* ... 依次 ld 恢复 x1, x3, x5..x31（保留内核 tp 不动）... */
+    addi  sp, sp, TF_SIZE       /* 回收 288 字节栈帧 */
+    sret                        /* 硬件原子恢复 PC = sepc 与 SIE = SPIE！ */
+\end{lstlisting}
+
+\section{RVC 压缩指令陷阱、100 Hz 高精度时钟与 \code{fp} 栈回溯}
+
+\subsection{2 字节 \code{c.ebreak} vs 4 字节 \code{ebreak}}
+
+为了验证同步异常路径，\code{kmain} 会主动触发一条 \code{ebreak} 断点指令，交由 \code{trap\_dispatch()} 捕获并跳过它。这里藏着一个极隐蔽的 RISC-V 架构细节：由于编译参数使用了 \code{-march=rv64gc}（其中 \code{c} 代表 16 位压缩指令扩展 RVC），汇编器会把 \code{ebreak} 编码为\textbf{仅占 2 字节的 \code{c.ebreak}（机器码 \code{0x9002}）}！如果处理函数想当然地写 \code{tf->sepc += 4}，\code{sret} 就会跳进下一条指令的半截字节中引发非法指令崩盘。正确做法是按 RISC-V 指令编码规范检查低 2 位：
+
+\begin{lstlisting}[language=C++]
+inline u64 riscv_insn_len(vaddr_t pc) {
+    u16 half = *reinterpret_cast<const u16 *>(pc);
+    return (half & 0x3U) == 0x3U ? 4ULL : 2ULL;  // 低 2 位全 1 为 32 位标准指令，否则为 16 位 RVC
+}
+\end{lstlisting}
+
+\subsection{100 Hz OpenSBI 时钟与单核记账}
+
+QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}（10 MHz），要实现 \code{TICK\_HZ = 100ULL}（每 10 ms 响铃一次），间隔便是 \code{TICK\_INTERVAL = 100,000}。在 \code{kernel/arch/riscv64/trap/timer.cpp} 中：
+\begin{itemize}
+    \item \code{arch::timer::init()} 利用原子 CAS 选出全局唯一的记账核心 \code{g\_timekeeper\_cpu}（对标 Linux \code{tick\_do\_timer\_cpu}），避免多核同时重复累加全局滴答计数 \code{g\_ticks}；
+    \item 每核各自调用 \code{sbi::set\_timer(arch::read\_time() + TICK\_INTERVAL)} 预约首次闹钟并置位 \code{sie.STIE}；
+    \item 每次响铃 \code{on\_tick()} 必须再次调用 \code{sbi::set\_timer()} 重设下一次闹钟——\textbf{因为 S-Mode 无权直接清零 \code{sip.STIP}，只有重装下一次闹钟，OpenSBI 才会帮你熄灭当前的时钟挂起灯！}
+\end{itemize}
+
+\subsection{带三道保险丝的 \code{dump\_stack()} 与 RAII \code{IrqGuard}}
+
+发生内核 \code{panic} 时，\code{kernel/lib/panic.cpp} 中的 \code{lib::dump\_stack()} 读取当前帧指针 \code{fp} 并沿 \code{*(fp - 8)}（返回地址）与 \code{*(fp - 16)}（上层帧指针）一路回溯，同时加了三道防二次崩溃保险丝：(1)~8 字节对齐检查 \code{(fp \& 7) == 0}；(2)~落在合法栈区间内 \code{[stack\_low + 16, stack\_high]}；(3)~严格单调递增 \code{prev\_fp > fp}（因为栈向下生长，调用者必在高地址，绝不会陷入循环）。此外，临界区关中断统一使用 RAII 封装 \code{arch::IrqGuard}：构造时保存原 \code{SIE} 状态并关中断，析构时按原样恢复，彻底消除嵌套函数误开中断的隐患。
+
+\begin{pitfallbox}{第 1 课真实踩坑复盘}
+\begin{enumerate}
+    \item \textbf{忘记重设闹钟引发“中断风暴”}：若 \code{on\_tick()} 漏掉 \code{sbi::set\_timer()}，\code{sip.STIP} 会永远保持为 1，\code{sret} 刚恢复中断的下一纳秒就会再次被拖进时钟中断，系统彻底卡死。
+    \item \textbf{PLIC 漏写 \code{complete()} 与伪中断 \code{irq == 0}}：未写回 \code{complete(hartid, irq)} 前，PLIC 会永久封锁该号外设中断，导致键盘从此失灵；多核竞争同一中断时，落败核心的 \code{claim()} 会合法返回 \code{0}，必须判零忽略。
+    \item \textbf{尾调用优化吃掉栈帧}：\code{-O2} 下若函数末尾直接调用子函数，编译器会复用当前栈帧而不压栈；因此在自测函数 \code{backtrace\_probe\_mid()} 末尾需加一条 \code{asm volatile("" ::: "memory")} 阻止尾调用优化，确保回溯链完整可见。
+\end{enumerate}
+\end{pitfallbox}
+
+\begin{linuxbox}{陷入、PLIC 与时钟子系统与 Linux 6.x 对照}
+\code{kernel\_trap\_entry} 与 \code{TrapFrame} 直接对标 Linux \code{arch/riscv/kernel/entry.S} 的 \code{handle\_exception} 与 \code{struct pt\_regs}；PLIC 偏移公式及 \code{claim}/\code{complete} 协议与 \code{drivers/irqchip/irq-sifive-plic.c} 完全一致；时钟驱动对标 \code{drivers/clocksource/timer-riscv.c}（Linux 6.x 在支持硬件 \code{Sstc} 扩展的芯片上可直接写 \code{stimecmp} CSR，免去每次滴答陷入 M-Mode OpenSBI 的开销）。
+\end{linuxbox}
+
+\begin{labbox}{Lesson 01 动手实验、GDB 观察与思考题}
+\textbf{实操验收}：执行 \code{git checkout lesson-01 \&\& make clean \&\& make build \&\& make test-p1}，验证 \code{ebreak} 断点、5 次 100 Hz 时钟滴答与 3 层调用栈回溯全部通过。
+
+\textbf{GDB 观察点}：在 \code{trap\_dispatch} 设断点；第一次命中时执行 \code{p/x *(unsigned short*)(tf->sepc)} 亲眼验证 2 字节压缩指令 \code{0x9002}；第二次命中时钟中断时检查 \code{tf->scause == 0x8000000000000005} 以及 \code{tf->sstatus} 中的 \code{SPIE=1, SIE=0, SPP=1}。
+
+\textbf{思考题}：(1) \code{ret\_from\_trap} 为什么必须在恢复 \code{sepc} 与通用寄存器之前执行 \code{csrci sstatus, 2} 关中断？(2) 多核模式下为什么只让 1 颗核累加全局 \code{g\_ticks}，却必须让所有 4 颗核各自重装自己的时钟闹钟？
+\end{labbox}
+
+% ============================================================================
+% Chapter 4: Lesson 02
+% ============================================================================
+\chapter{物理与内核内存管理：DTB、Buddy、Sv39 与 SLUB}
+\label{ch:lesson02}
+
+\meta{lesson-02}{\code{mm/dtb.cpp}、\code{mm/buddy.cpp}、\code{mm/sv39.cpp}、\code{mm/slub.cpp}、\code{mm/mm.cpp}}{\code{drivers/of/fdt.c}、\code{mm/page\_alloc.c}、\code{arch/riscv/mm/init.c}、\code{mm/slub.c}}{make clean \&\& make build \&\& make test-p2}
+
+截至上一章，内核甚至不知道主板插了多少内存、有几颗 CPU 核心，且硬件内存保护单元（MMU）尚未开启——任何一个野指针都能把内核自己的代码段 \code{.text} 当场改烂，更无法使用 \code{kmalloc} 或 C++20 \code{new}/\code{delete}。本章由 \code{mm::init(dtb\_pa)} 严格按四层顺序筑起现代操作系统最核心的内存管理引擎：\textbf{DTB 硬件发现 $\to$ Buddy 整页批发 $\to$ Sv39 硬件分页与 \code{W\textasciicircum{}X} 保护 $\to$ Per-CPU 无锁 SLUB 零售}。
+
+\section{零基础理解虚拟内存与两层分配器}
+
+\begin{hwbox}{物理地址 vs 虚拟地址、MMU 与批发/零售双层架构}
+\begin{itemize}
+    \item \textbf{物理内存（PA）vs 虚拟内存（VA）}：把 128 MiB 内存条想象成一栋拥有 32768 个 4 KiB 房间的大酒店。关着 MMU 时，代码直接拿着真实房号（PA）乱串门；打开 CPU 内部的硬件翻译官 \textbf{MMU（Memory Management Unit）} 后，代码只能看到前台发放的逻辑门牌号（VA），每次访存都由 MMU 自动查\textbf{页表（Page Table）}翻译成真实 PA，并顺手稽查房卡权限：只读区敢写、数据区敢执行，MMU 瞬间拉响 Page Fault 警报——这便是安全基石 \textbf{\code{W\textasciicircum{}X}（可写与可执行互斥）}。
+    \item \textbf{为什么需要 Buddy + SLUB 两层分配器？}
+    \begin{itemize}
+        \item \textbf{Buddy System（伙伴系统）} 是“整套批发房东”：最小按 1 页（4 KiB）起租，支持 $2^0 \sim 2^{10}$ 页（4 KiB $\sim$ 4 MiB）连续物理块，退房时把相邻伙伴自动拼回大块，消灭外部碎片；
+        \item \textbf{SLUB 分配器} 是“合租二房东”：内核频繁需要 32 B 或 64 B 的小结构体，直接给整页太浪费。SLUB 向 Buddy 批发 4 KiB 页，按固定档位切成小槽，并在每核建立独占缓存实现无锁极速 \code{kmalloc} / \code{new}。
+    \end{itemize}
+\end{itemize}
+\end{hwbox}
+
+\section{DTB FDT 状态机与 \code{struct Page[]} 物理页账本}
+
+\code{kernel/mm/dtb.cpp} 解析 OpenSBI 传入的设备树二进制流：校验大端魔数 \code{0xd00dfeed} 后，按 4 字节对齐（\code{align4()}）顺序扫描结构块中的 4 种令牌——\code{FDT\_BEGIN\_NODE (1)}、\code{FDT\_END\_NODE (2)}、\code{FDT\_PROP (3)} 与 \code{FDT\_END (9)}。状态机追踪当前节点路径：在 \code{/memory*} 节点的 \code{reg} 属性中用 \code{bswap64()} 提取出 \code{(ram\_base, ram\_size)}；在 \code{/cpus/cpu@*} 节点统计 \code{device\_type == "cpu"} 的数量得到 \code{cpu\_count}。
+
+随后 \code{buddy::init()} 紧跟在 \code{\_\_kernel\_end} 之后按页对齐划出线性数组 \code{Page g\_pages[g\_total\_pages]}，为内存条上的每一个 4 KiB 物理页发一张“身份证”（含侵入式链表 \code{link}、原子引用计数 \code{refcount}、Buddy 阶数 \code{order}、标志位 \code{flags} 以及 SLUB 反向字段 \code{slab\_inuse}/\code{slab\_freelist}/\code{slab\_cache}）。地址与页描述符之间实现 $O(1)$ 互查：
+\[
+\text{pa\_to\_page}(\text{pa}) = \code{\&g\_pages[(pa - g\_ram\_base) >> 12]}
+\]
+启动保留区 \code{[ram\_base, g\_reserved\_end)}（涵盖 OpenSBI、内核镜像与 \code{Page[]} 自身）以及 DTB 所在页均标为 \code{PAGE\_FLAG\_RESERVED} 永不外借；其余可用内存按满足自然对齐的最大块（最高 Order 10 = 4 MiB）贪心批量入链——即使管理 8 GiB RAM 也仅需约 2048 次操作即可毫秒级完成。
+
+\section{RISC-V Sv39 三级页表逐位翻译、\code{satp} 与 TLB}
+
+如果用一张扁平数组把 39 位虚拟空间（512 GiB）全部映射一遍，光页表本身就会吃掉 1 GiB 内存！RISC-V \textbf{Sv39} 采用类似“省 $\to$ 市 $\to$ 街道 $\to$ 门牌号”的\textbf{三级稀疏页表}：每一级页表恰好占 1 页（512 项 $\times$ 8 字节 = 4 KiB），按需分配。
+
+图~\ref{fig:ch4-sv39} 精确呈现了 39 位虚拟地址如何被拆成 \code{VPN[2]}（bit 38:30）、\code{VPN[1]}（bit 29:21）、\code{VPN[0]}（bit 20:12）与 12 位页内偏移 \code{Offset}（bit 11:0），从硬件开关 \code{satp} 出发逐级查表，以及在 L1 层直接命中 \textbf{2 MiB Megapage 大页}的硬件捷径。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % ==================== Top: 39-bit Virtual Address ====================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 9.55) {1. 39 位虚拟地址（VA）位域拆解（高 25 位 bit [63:39] 必须与 bit 38 符号扩展一致）};
+
+    \node[memcell, fill=CodeBg, minimum width=2.1cm, minimum height=0.85cm, anchor=south west] (va_sext) at (0, 8.4)
+        {Sign Ext\\bit [63:39]};
+    \node[memcell, fill=SoftBlue, draw=AccentBlue, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn2) at (2.1, 8.4)
+        {\textbf{VPN[2]} (9 bits)\\bit [38:30] (0$\sim$511)};
+    \node[memcell, fill=SoftGreen, draw=BorderGreen, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn1) at (5.0, 8.4)
+        {\textbf{VPN[1]} (9 bits)\\bit [29:21] (0$\sim$511)};
+    \node[memcell, fill=SoftAmber, draw=BorderAmber, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn0) at (7.9, 8.4)
+        {\textbf{VPN[0]} (9 bits)\\bit [20:12] (0$\sim$511)};
+    \node[memcell, fill=SoftRed!70, draw=BorderRed, minimum width=4.6cm, minimum height=0.85cm, anchor=south west] (va_off) at (10.8, 8.4)
+        {\textbf{Page Offset} (12 bits)\\bit [11:0] (0$\sim$4095 字节，原样拼接)};
+
+    % ==================== satp CSR ====================
+    \node[warnnode, minimum width=2.5cm, minimum height=1.25cm, anchor=north west, font=\scriptsize] (satp) at (0, 7.2)
+        {\textbf{\code{satp} CSR}\\MODE = \code{8} (Sv39)\\ASID (16b)\\\textbf{Root PPN} (44b)};
+
+    % ==================== L2, L1, L0 Page Tables ====================
+    % L2 Table
+    \node[hwboxnode, minimum width=2.6cm, minimum height=2.5cm, anchor=north west] (l2) at (3.2, 7.2) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=north] at (4.5, 7.12) {L2 顶级页表 (4 KiB)};
+    \node[font=\tiny, text=SlateText] at (4.5, 6.6) {512 项，每项管 1 GiB};
+    \node[memcell, fill=AccentBlue!25, minimum width=2.25cm, minimum height=0.52cm] (l2_e) at (4.5, 5.75) {PTE[\code{VPN[2]}]};
+    \node[font=\tiny, text=NavyDark] at (4.5, 5.05) {\code{V=1, R=W=X=0} $\to$ 指针};
+
+    % L1 Table
+    \node[kernnode, minimum width=2.75cm, minimum height=2.5cm, anchor=north west] (l1) at (6.7, 7.2) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (8.075, 7.12) {L1 二级页表 (4 KiB)};
+    \node[font=\tiny, text=SlateText] at (8.075, 6.6) {512 项，每项管 2 MiB};
+    \node[memcell, fill=BorderGreen!25, minimum width=2.35cm, minimum height=0.52cm] (l1_e) at (8.075, 5.75) {PTE[\code{VPN[1]}]};
+    \node[memcell, fill=SoftRed!60, minimum width=2.35cm, minimum height=0.45cm, font=\tiny] (l1_mega) at (8.075, 5.08) {若 R/W/X$\neq$0：2M 大页！};
+
+    % L0 Table
+    \node[usernode, minimum width=2.75cm, minimum height=2.5cm, anchor=north west] (l0) at (10.35, 7.2) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=north] at (11.725, 7.12) {L0 叶级页表 (4 KiB)};
+    \node[font=\tiny, text=SlateText] at (11.725, 6.6) {512 项，每项管 4 KiB};
+    \node[memcell, fill=BorderAmber!35, minimum width=2.35cm, minimum height=0.52cm] (l0_e) at (11.725, 5.75) {PTE[\code{VPN[0]}]};
+    \node[font=\tiny, text=DarkAmber] at (11.725, 5.05) {叶表项：PPN + R/W/X/U};
+
+    % Physical Page (4 KiB)
+    \node[graynode, draw=NavyDark, minimum width=1.85cm, minimum height=2.5cm, anchor=north west] (phys) at (13.65, 7.2) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (14.575, 7.12) {4 KiB 物理页};
+    \node[memcell, fill=SoftRed!45, minimum width=1.55cm, minimum height=0.55cm, font=\tiny] (phys_b) at (14.575, 5.6) {目标字节 PA};
+    \node[font=\tiny, text=SlateText, align=center] at (14.575, 4.95) {\code{(PPN<<12)}\\ \code{| Offset}};
+
+    % Arrows: satp -> L2 -> L1 -> L0 -> Phys
+    \draw[vecarrow] (satp.east) -- node[above, font=\tiny] {根表基址} (3.2, 6.57);
+    \draw[vecarrow] (va_vpn2.south) -- (3.55, 7.8) -- (4.5, 7.8) -- (4.5, 7.2);
+    \draw[vecarrow] (va_vpn1.south) -- (6.45, 7.8) -- (8.075, 7.8) -- (8.075, 7.2);
+    \draw[vecarrow] (va_vpn0.south) -- (9.35, 7.8) -- (11.725, 7.8) -- (11.725, 7.2);
+    \draw[redarrow] (va_off.south) -- (13.1, 7.8) -- (14.575, 7.8) -- (14.575, 7.2);
+
+    \draw[vecarrow] (l2_e.east) -- node[above, font=\tiny] {PPN$\ll$12} (l1_e.west);
+    \draw[vecarrow] (l1_e.east) -- node[above, font=\tiny] {PPN$\ll$12} (l0_e.west);
+    \draw[vecarrow] (l0_e.east) -- (phys_b.west);
+
+    % 2 MiB Megapage Shortcut Arrow!
+    \draw[redarrow, line width=1.1pt] (l1_mega.south) -- (8.075, 3.85) --
+        node[above, font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=2pt]
+        {\textbf{2 MiB Megapage 捷径}：跳过 L0，直接拼 \code{VA[20:0]}（21 位偏移）$\to$ 物理大页！}
+        (14.575, 3.85) -- (14.575, 4.7);
+
+    % ==================== Bottom: 64-bit PTE Bitfields ====================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 3.05) {2. 64 位页表项（PTE）位域详解与硬件权限检查};
+
+    \node[memcell, fill=CodeBg, minimum width=1.8cm, minimum height=0.82cm, anchor=south west] at (0, 2.0) {Reserved\\{[63:54]}};
+    \node[memcell, fill=SoftBlue, minimum width=5.6cm, minimum height=0.82cm, anchor=south west] at (1.8, 2.0) {\textbf{PPN}（44 位物理页号 = \code{pa >> 12}）\\bit [53:10]};
+    \node[memcell, fill=SoftAmber, minimum width=1.7cm, minimum height=0.82cm, anchor=south west] at (7.4, 2.0) {RSW [9:8]\\SWAP/COW};
+    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (9.1, 2.0) {\textbf{D}\\7};
+    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (9.88, 2.0) {\textbf{A}\\6};
+    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (10.66, 2.0) {\textbf{G}\\5};
+    \node[memcell, fill=SoftAmber, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (11.44, 2.0) {\textbf{U}\\4};
+    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (12.22, 2.0) {\textbf{X}\\3};
+    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (13.0, 2.0) {\textbf{W}\\2};
+    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (13.78, 2.0) {\textbf{R}\\1};
+    \node[memcell, fill=NavyMid!25, minimum width=0.92cm, minimum height=0.82cm, anchor=south west] at (14.56, 2.0) {\textbf{V}\\0};
+
+    \node[graynode, minimum width=15.48cm, minimum height=0.88cm, anchor=south west, font=\scriptsize, align=left] at (0, 0.85)
+        {\textbf{关键规则}：\code{V=1} 有效；\code{R/W/X} 全 0 表示中间页表指针，任一非 0 即为叶子页；\code{U=1} 允许用户态访问；\code{A/D} 硬件或软件置位已访问/脏页；\\
+         \textbf{TLB 缓存一致性}：CPU 内部的 TLB 会缓存 \code{VA$\to$PA} 翻译结果，修改/撤销任何 PTE 后\textbf{必须执行 \code{sfence.vma}} 刷新 TLB！};
+\end{tikzpicture}%
+}
+\caption{RISC-V Sv39 39 位虚拟地址三级页表硬件翻译过程（含 2 MiB Megapage 捷径与 64 位 PTE 位域）}
+\label{fig:ch4-sv39}
+\end{figure}
+
+在 \code{kernel/mm/sv39.cpp} 中，\code{init\_kernel\_mapping()} 按 3 大区域构建内核恒等映射（\code{VA == PA}）并写入 \code{satp} 激活 MMU：
+\begin{enumerate}
+    \item \textbf{MMIO 外设窗口}：PLIC（\code{0x0C00\_0000 .. 0x0C60\_0000}，3 个 2 MiB 大页）、UART0 与 VirtIO（\code{0x1000\_0000 .. 0x1000\_9000}，4 KiB 页），以及将 PCIe ECAM/MMIO 重映射至高位 \code{0x20\_3000\_0000} / \code{0x20\_4000\_0000}；
+    \item \textbf{内核 ELF 段（严格 4 KiB 粒度 \code{W\textasciicircum{}X}）}：\code{.text} 仅设 \code{PTE\_R | PTE\_X}，\code{.rodata} 仅设 \code{PTE\_R}，\code{.data .. \_\_kernel\_end} 仅设 \code{PTE\_R | PTE\_W}；
+    \item \textbf{剩余物理 RAM}：开启 \code{allow\_large = true} 自动优先使用 1 GiB / 2 MiB 大页映射。同时，\code{create\_user\_page\_table()} 在复制根页表 L2 全部 512 项时，\textbf{唯独跳过索引 \code{i == 1}（\code{0x4000\_0000 .. 0x7FFF\_FFFF}）}，把整整 1 GiB 战略留白专供未来用户进程私有。
+\end{enumerate}
+
+\section{Buddy 伙伴异或合并与 Per-CPU 无锁 SLUB}
+
+Buddy 系统管理 Order \code{0 .. 10}（1 页至 1024 页 = 4 MiB）共 11 条双向空闲链表。分配 \code{alloc\_pages(order)} 时向上寻找最小非空阶 \code{cur}，循环将其对半劈裂并把高半块 \code{pfn + (1ULL << cur)} 挂回低一阶；释放时则利用一行绝妙的位运算 \code{buddy\_pfn = pfn \^{} (1ULL << order)}（翻转第 \code{order} 位）瞬间算出相邻伙伴页号，若伙伴同样空闲且同阶，即从链表摘下合并升阶！
+
+\begin{lstlisting}[language=C++]
+// kernel/mm/buddy.cpp: 伙伴系统异或合并核心循环
+while (order < BUDDY_MAX_ORDER) {
+    u64 buddy_pfn = pfn ^ (1ULL << order);      // 翻转第 order 位直接定位唯一伙伴！
+    if (buddy_pfn >= g_total_pages) break;
+    Page *buddy = &g_pages[buddy_pfn];
+    if (!buddy->is_free() || buddy->order != order) break;
+    buddy->link.unlink();
+    buddy->flags &= ~PAGE_FLAG_FREE;
+    --g_free_counts[order];
+    g_free_pages -= (1ULL << order);
+    if (buddy_pfn < pfn) pfn = buddy_pfn;       // 合并后的大块首地址取二者较小者
+    ++order;
+}
+add_free_block_locked(pfn, order);
+\end{lstlisting}
+
+在 Buddy 之上，\code{kernel/mm/slub.cpp} 为 8 档小对象尺寸 \code{\{16, 32, 64, 128, 256, 512, 1024, 2048\}} 建立独立的 \code{KmemCache}（大于 2048 B 直接透传给 Buddy），每核独占 64 字节对齐的 \code{PerCpuSlab} 实现\textbf{关中断无锁快路径}；同时在 \code{kfree()} 时用毒化字节 \code{POISON\_FREE = 0x6B} 覆写释放后的内存，第一时间暴露 Use-After-Free 漏洞，并重载全局 \code{operator new} / \code{operator delete} 全面赋能 C++20 动态对象。图~\ref{fig:ch4-buddy-slub} 直观呈现了 Buddy 的分裂/合并树与 SLUB 的三级快慢路径。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % ================= Left Panel: Buddy Split & XOR Coalesce =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark] at (3.65, 8.35) {(a) Buddy 伙伴分裂与 XOR 合并树（示例：Order 2 $\leftrightarrow$ 0）};
+
+    % Level Order 2
+    \node[hwboxnode, minimum width=6.6cm, minimum height=0.88cm] (o2) at (3.65, 7.25)
+        {\textbf{Order 2（4 页 = 16 KiB）}：PFN \code{0..3}（二进制首址 \code{0b00}）};
+
+    % Level Order 1
+    \node[kernnode, minimum width=3.1cm, minimum height=0.88cm, font=\scriptsize] (o1_l) at (1.95, 5.5)
+        {\textbf{Order 1（2 页）}\\PFN \code{0..1} (\code{0b00})};
+    \node[graynode, minimum width=3.1cm, minimum height=0.88cm, font=\scriptsize] (o1_r) at (5.35, 5.5)
+        {\textbf{Order 1 空闲伙伴}\\PFN \code{2..3} (\code{0b10}) $\to$ 挂入链表};
+
+    % Level Order 0
+    \node[warnnode, minimum width=1.5cm, minimum height=0.95cm, font=\scriptsize] (o0_0) at (1.1, 3.65)
+        {\textbf{已借出}\\PFN \code{0}\\(\code{0b00})};
+    \node[graynode, minimum width=1.5cm, minimum height=0.95cm, font=\scriptsize] (o0_1) at (2.8, 3.65)
+        {\textbf{空闲伙伴}\\PFN \code{1}\\(\code{0b01})};
+
+    % Split arrows
+    \draw[vecarrow] (o2.south) -- (o1_l.north);
+    \draw[vecarrow] (o2.south) -- (o1_r.north);
+    \draw[vecarrow] (o1_l.south) -- (o0_0.north);
+    \draw[vecarrow] (o1_l.south) -- (o0_1.north);
+
+    % XOR Coalesce annotations
+    \draw[redarrow, <->, dashed] (o0_0.east) -- node[below, font=\tiny, text=DarkRed] {\code{0\textasciicircum{}1 = 1}} (o0_1.west);
+    \draw[redarrow, <->, dashed] (o1_l.east) -- node[above, font=\tiny, text=DarkRed] {\code{0\textasciicircum{}2 = 2}} (o1_r.west);
+
+    % Formula explanation box
+    \node[graynode, minimum width=6.6cm, minimum height=1.75cm, font=\scriptsize, align=left] at (3.65, 1.55)
+        {\textbf{伙伴异或公式}：\code{buddy\_pfn = pfn \textasciicircum{} (1ULL << order)}\\
+         \textbullet\ 释放 PFN \code{0} (Order 0) $\to$ 查伙伴 \code{0 \textasciicircum{} 1 = 1} 空闲 $\to$ 合并为 Order 1 (\code{0..1})；\\
+         \textbullet\ 继续查伙伴 \code{0 \textasciicircum{} 2 = 2} 空闲 $\to$ 合并回 Order 2 (\code{0..3})！\\
+         \textbullet\ \textbf{铁律}：块首 \code{pfn} 必须按 $2^{\text{order}}$ 自然对齐（1 与 2 绝非伙伴）。};
+
+    % ================= Right Panel: Per-CPU SLUB Fast/Slow Path =================
+    \node[font=\sffamily\bfseries\small, text=DarkGreen] at (11.7, 8.35) {(b) Per-CPU 无锁 SLUB 分配快慢路径（\code{KmemCache}）};
+
+    \node[hwboxnode, minimum width=6.8cm, minimum height=0.72cm] (req) at (11.7, 7.4)
+        {\code{kmalloc(size)} / \code{new T} $\to$ 匹配 8 档 \code{16B..2048B} 缓存};
+
+    % Fast Path
+    \node[kernnode, line width=1.1pt, minimum width=6.8cm, minimum height=1.5cm, align=left, font=\scriptsize] (fast) at (11.7, 5.75)
+        {\textbf{路径 1：Per-CPU 无锁快路径（99\% 命中）}\\
+         关本地中断（\code{IrqGuard}），直接从 \code{cpu\_slabs\_[cpu].freelist}\\
+         弹出头节点返回 $\to$ \textbf{零自旋锁、零跨核原子指令！}};
+
+    % Slow Path 1: Remote harvest / partial_list
+    \node[usernode, minimum width=6.8cm, minimum height=1.65cm, align=left, font=\scriptsize] (slow1) at (11.7, 3.65)
+        {\textbf{路径 2：加 \code{lock\_} 慢路径调剂}\\
+         (1) 优先收割他核归还到本页的远端链表 \code{page->slab\_freelist}；\\
+         (2) 否则从共享半满链表 \code{partial\_list\_} 取出可用页绑定至本核。};
+
+    % Slow Path 2: Buddy fresh page
+    \node[warnnode, minimum width=6.8cm, minimum height=1.55cm, align=left, font=\scriptsize] (slow2) at (11.7, 1.55)
+        {\textbf{路径 3：向 Buddy 批发新 4 KiB 物理页}\\
+         调 \code{buddy::alloc\_page()} 切为嵌入式 \code{FreeNode} 链表；\\
+         \textbf{释放毒化}：\code{kfree()} 刷满 \code{POISON\_FREE (0x6B)} 捕获 UAF！};
+
+    \draw[vecarrow] (req.south) -- (fast.north);
+    \draw[vecarrow] (fast.south) -- node[right, font=\tiny, text=DarkAmber] {本地 \code{freelist} 空} (slow1.north);
+    \draw[vecarrow] (slow1.south) -- node[right, font=\tiny, text=DarkRed] {\code{partial\_list\_} 也空} (slow2.north);
+\end{tikzpicture}%
+}
+\caption{Buddy System 伙伴分裂与 XOR 合并树（左）与 Per-CPU 无锁 SLUB 三级快慢路径（右）}
+\label{fig:ch4-buddy-slub}
+\end{figure}
+
+\begin{pitfallbox}{第 2 课内存管理常见陷阱}
+\begin{enumerate}
+    \item \textbf{写 \code{satp} 瞬间为何不会“踩空摔死”？}修改 \code{satp} 后下一条取指立即走 MMU 翻译；因为内核对自身代码段、数据段与栈采用\textbf{恒等映射（\code{VA == PA}）}，开启分页前后 PC 与栈指针无缝衔接，同时遍历页表得到的物理地址可直接解引用。
+    \item \textbf{修改页表忘掉 \code{sfence.vma} 的幽灵 Bug}：撤销映射清零 PTE 后若不刷新 TLB，CPU 仍会命中旧 TLB 项继续读写已被释放的物理页，直到很久后 TLB 被逐出才随机崩溃。
+    \item \textbf{SLUB 提前计入 \code{slab\_inuse} 防误回收}：某核把一整条远端空闲链表“偷”进自己的无锁 \code{PerCpuSlab} 时，必须先将其全部计入 \code{page->slab\_inuse}，防止其他核误以为该页已空而提前还给 Buddy。
+\end{enumerate}
+\end{pitfallbox}
+
+\begin{linuxbox}{内存子系统与 Linux 6.x 对照}
+DTB 扫描对标 \code{drivers/of/fdt.c}；Buddy 的 Order \code{0..10} 与 \code{struct page} 对标 \code{mm/page\_alloc.c}（Linux 另增 Zone 与每核页缓存 \code{pcp}）；Sv39 页表与 2 MiB/1 GiB 大页完全遵循硬件规范（Linux 将内核线性区映射在高半核 \code{PAGE\_OFFSET}）；SLUB 的 \code{KmemCache}/\code{PerCpuSlab} 与 \code{0x6B} 毒化忠实还原 \code{mm/slub.c} 的核心设计。
+\end{linuxbox}
+
+\begin{labbox}{Lesson 02 动手实验、GDB 观察与思考题}
+\textbf{实操验收}：执行 \code{git checkout lesson-02 \&\& make clean \&\& make build \&\& make test-p2}，验证 DTB 解析、Buddy 0$\sim$6 阶零泄漏、Sv39 \code{W\textasciicircum{}X} 动态别名映射与 SLUB \code{new/delete}。
+
+\textbf{GDB 观察点}：在 \code{mm::sv39::enable\_kernel\_paging} 处停住，观察 \code{g\_kernel\_satp} 最高 4 位为 \code{8}（Sv39 模式）；随后在动态映射自测处执行 \code{x/gx 0x3000000000} 与 \code{x/gx test\_pa}，亲眼见证 192 GiB 高位虚拟地址与 128 MiB 物理页指向完全相同的 \code{0xdeadbeefcafebabe}！
+
+\textbf{思考题}：(1) 若有漏洞让攻击者往内核栈数组写入机器码并跳转执行，Sv39 的 \code{W\textasciicircum{}X} 会触发哪种异常码？(2) 仅分配 128 MiB 物理内存的虚拟机，为何能合法读写虚拟地址 \code{0x3000000000}？
+\end{labbox}
+
+% ============================================================================
+% Chapter 5: Lesson 03
+% ============================================================================
+\chapter{4 核 SMP 启动与现代无锁并发原语}
+\label{ch:lesson03}
+
+\meta{lesson-03}{\code{boot/entry.S} (\code{secondary\_entry})、\code{arch/riscv64/smp.cpp}、\code{lib/atomic.hpp}、\code{sync/spinlock.hpp}、\code{sync/percpu\_counter.hpp}、\code{sync/seqlock.hpp}、\code{sync/rcu.cpp}}{\code{arch/riscv/kernel/smpboot.c}、\code{qspinlock.h}、\code{percpu\_counter.c}、\code{seqlock.h}、\code{kernel/rcu/tree.c}}{make clean \&\& make build \&\& make test-p3}
+
+单核时代，只要关掉中断，整个世界同一时刻就只有一行代码在执行。但一旦启动 4 颗核心（\code{-smp 4}），4 颗 CPU 会在同一纳秒并发改写同一张页表、同一个计数器或同一个指针！本章完成从单核到 4 核对称多处理（SMP）的跨越，并深入剖析现代内核必备的四大并发武器：\code{TicketSpinLock}、\code{PerCpuCounter}、\code{SeqLock} 与 \code{RCU}。
+
+\section{OpenSBI HSM 从核引导：\code{secondary\_entry} 逐行精读}
+
+即使 QEMU 参数指定了 \code{-smp 4}，通电后 OpenSBI 也只放行 1 颗主核（Boot Hart，通常为 Hart 0）进入 \code{\_start}，其余 3 颗从核（Secondary Harts）全都在固件里休眠。待主核建好 Buddy 与 Sv39 页表后，由 \code{arch::smp::init()} 循环调用 OpenSBI \textbf{HSM（Hart State Management，\code{EID\_HSM = 0x0048534D}）} 接口 \code{sbi::hart\_start(hart, \&secondary\_entry, cpu\_index)} 逐一唤醒从核。
+
+\textbf{为什么从核绝不能复用主核的 \code{\_start}？}因为 \code{\_start} 会把 \code{.bss} 全部清零，这会瞬间摧毁主核刚刚辛苦初始化好的 Buddy 链表和页表全局变量！因此 \code{kernel/arch/riscv64/boot/entry.S} 专门编写了不碰 \code{.bss} 的独立入口 \code{secondary\_entry}：
+
+\begin{lstlisting}[language=RISCV]
+.global secondary_entry
+secondary_entry:
+    csrw sie, zero            /* 从核初始处于 S-Mode、MMU=关闭、中断关闭 */
+    csrw sip, zero
+    csrw sscratch, zero       /* 建立 S-Mode 不变量 */
+
+    mv   s1, a0               /* OpenSBI HSM 传入：a0 = hartid */
+    mv   s2, a1               /* a1 = opaque（主核传入的逻辑 cpu_index） */
+    li   t0, MAX_CPUS
+    bgeu s1, t0, .Lpark
+
+    la   t0, __boot_stack_bottom  /* 按各自 hartid 领取专属 16 KiB 栈，互不踩踏！ */
+    addi t1, s1, 1
+    li   t2, BOOT_STACK_SIZE
+    mul  t1, t1, t2
+    add  sp, t0, t1
+
+    mv   fp, zero             /* 帧指针封底 */
+    mv   a0, s1               /* 参数 1: hartid */
+    mv   a1, s2               /* 参数 2: cpu_index */
+    mv   a2, sp               /* 参数 3: boot_stack_top */
+    call secondary_main       /* 进入 C++ 从核热身函数 */
+    j    .Lpark
+\end{lstlisting}
+
+进入 \code{secondary\_main()} 后，每颗从核按 4 步完成热身：(1)~调用 \code{init\_percpu()} 绑定自己的 \code{tp}；(2)~调用 \code{enable\_kernel\_paging()} 写入主核建好的共享 \code{g\_kernel\_satp} 页表；(3)~挂载 \code{stvec}、初始化本核 PLIC 与 \code{SIE\_SSIE}（核间软中断）并开中断；(4)~以 \code{Release} 语义发布上线标志 \code{g\_cpu\_online[i] = true}，随后进入工作派发循环并定期上报 \code{rcu::note\_quiescent\_state()}。主核还可调用 \code{sbi::send\_ipi()}（\code{EID\_IPI}）向从核发送核间软中断 \code{IRQ\_S\_SOFT}（从核在 \code{on\_ipi()} 中用 \code{csrc sip, SIE\_SSIE} 清灯），或调用 \code{sbi::remote\_sfence\_vma()}（\code{EID\_RFNC}）实施跨核 TLB Shootdown。
+
+\section{硬件真相：64 字节缓存行伪共享与 RISC-V RVWMO 弱内存序}
+
+\begin{hwbox}{多核并发为什么比想象中更微妙？}
+\begin{itemize}
+    \item \textbf{64 字节缓存行与 MESI 伪共享（False Sharing）}：每颗核心都有私有 L1/L2 缓存，硬件一致性协议（MESI）以\textbf{64 字节（1 个 Cache Line）}为最小同步单元。如果 CPU 0 频繁修改变量 \code{cnt[0]}、CPU 1 频繁修改相邻的 \code{cnt[1]}，两者恰好挤在同一块 64 字节中，两核就会像“合用同一页纸写字的两位编辑”，每次写入都要把对方的整行缓存作废（Invalidate），总线疯狂“缓存行乒乓”，多核性能不升反降！工程解法是在每核数据结构（\code{PerCpu}、\code{LocalSlot}、\code{RcuCpuState}）上强制加 \code{alignas(64)} 物理隔离。
+    \item \textbf{RISC-V RVWMO 弱内存模型与为什么 \code{volatile} 必败}：现代 RISC-V CPU 内部有乱序执行流水线与写缓冲（Store Buffer），没有数据依赖的读写在硬件层面完全可能被重排！C/C++ 的 \code{volatile} 只约束编译器别优化掉访存，\textbf{在 RISC-V 上不生成任何硬件 \code{fence} 屏障指令}。因此多核共享状态必须使用 \code{lib::Atomic<T>}（封装 \code{\_\_atomic\_*}，编译为 \code{amoadd}/\code{lr.d}/\code{sc.d} 与 \code{fence}），利用 \textbf{\code{Release}}（保证此前的普通写入全部对其他核可见后再发布标志）与 \textbf{\code{Acquire}}（看到标志后再读取后续普通数据）建立严格的 Happens-Before 顺序。
+\end{itemize}
+\end{hwbox}
+
+\section{四大现代同步原语：\code{TicketLock}、\code{PerCpuCounter}、\code{SeqLock} 与 \code{RCU}}
+
+全内核如果都只靠一把粗暴自旋锁，4 核以上扩展性便会迅速雪崩。\code{minios} 按“写冲突度”与“读多写少比例”梯度实现了 4 种工业级原语：
+
+\begin{enumerate}
+    \item \textbf{\code{TicketSpinLock} 与 \code{IrqSpinLock}（\code{sync/spinlock.hpp}）}：类似银行叫号机。加锁时 \code{next\_ticket\_.fetch\_add(1, Relaxed)} 抽号，随后 \code{Acquire} 轮询 \code{serving\_ticket\_ == my\_ticket}；解锁时以 \code{Release} 将 \code{serving\_ticket\_} 加 1，保证 FIFO 严格公平不饿死。\code{IrqSpinLock} 严格遵守\textbf{“先关中断再加锁，先解锁再恢复中断”}，防止持有自旋锁期间本核被中断打断去抢同一把锁造成单核自锁。
+    \item \textbf{\code{PerCpuCounter}（\code{sync/percpu\_counter.hpp}）}：每核各记一个小账本 \code{alignas(64) LocalSlot locals\_[8]}，本地增减绝对不碰全局原子变量；仅当本地累计达到阈值 \code{BATCH = 32} 时才一次性 \code{fetch\_add} 折叠进 \code{global\_}。高频查询可用 $O(1)$ 的 \code{read\_approx()}，需要精确总数时调用 \code{sum()} 汇总各核。
+    \item \textbf{\code{SeqLock}（\code{sync/seqlock.hpp}）}：专为“多字段小结构读多写少”打造，消除\textbf{撕裂读（Torn Read）}。写者持 \code{IrqSpinLock} 进入时先把偶数版本号 \code{seq\_} 加 1 变为奇数（标记“正在修改”），写完所有字段再加 1 变回偶数；读者完全零加锁、零写入共享缓存行，只需套一个重试循环：
+\begin{lstlisting}[language=C++]
+do {
+    s = g_seqlock.read_begin();     // 若为奇数说明正在写，原地等至偶数快照号
+    snap.a = data.a; snap.b = data.b; snap.c = data.c;
+} while (g_seqlock.read_retry(s));  // 核对版本号：若变过则说明可能抄花了，重试！
+\end{lstlisting}
+    \item \textbf{Epoch/静默态 \code{RCU}（\code{sync/rcu.cpp}）}：解决“动态指针热替换与安全内存回收”的终极利器。读者进入 \code{rcu::read\_lock()} 时在最外层关中断（防被抢占无限拖长宽限期），以 \code{Acquire} 记录当前全局纪元 \code{observed\_epoch = g\_global\_epoch}，再以 \textbf{\code{SeqCst}} 将本核 \code{nesting} 置 1，读侧全程不碰任何锁与共享写！写者先造好新对象、用 \code{Release} 发布新指针，然后调用 \code{rcu::synchronize()} 将 \code{g\_global\_epoch} 以 \code{SeqCst} 加 1 得到 \code{target\_epoch}，等待其余所有在线核均满足 \code{nesting == 0} 或 \code{observed\_epoch >= target\_epoch}（即宽限期 Grace Period 结束），此时再 \code{delete old\_cfg} 绝对安全！
+\end{enumerate}
+
+图~\ref{fig:ch5-false-rcu} 直观对比了 64 B 缓存行伪共享的优化效果，并用完整时间轴演示了 RCU 零锁读与宽限期安全回收的协同过程。
+
+\begin{figure}[H]
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}
+    % ================= Top Panel: False Sharing vs alignas(64) =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 8.65)
+        {(a) 64 字节 CPU 缓存行伪共享（False Sharing）与 \texttt{alignas(64)} 隔离对比};
+
+    % Left: Bad (False Sharing)
+    \node[warnnode, minimum width=7.1cm, minimum height=2.55cm, anchor=north west] (fs_bad) at (0, 8.25) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, anchor=north] at (3.55, 8.15)
+        {错误布局：紧密排布在同一 64 B Cache Line 内};
+    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c0_b) at (1.5, 7.3) {CPU 0 写};
+    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c1_b) at (5.6, 7.3) {CPU 1 写};
+    \node[memcell, fill=SoftRed!70, minimum width=2.4cm, minimum height=0.65cm] (var_a) at (2.15, 6.22) {\code{locals[0]} (8B)};
+    \node[memcell, fill=SoftRed!70, minimum width=2.4cm, minimum height=0.65cm] (var_b) at (4.55, 6.22) {\code{locals[1]} (8B)};
+    \draw[redarrow] (c0_b.south) -- (var_a.north);
+    \draw[redarrow] (c1_b.south) -- (var_b.north);
+    \draw[redarrow, <->, thick] (2.4, 7.3) -- node[above, font=\tiny, text=DarkRed] {MESI 频繁作废（乒乓）} (4.7, 7.3);
+
+    % Right: Good (alignas(64))
+    \node[kernnode, minimum width=7.5cm, minimum height=2.55cm, anchor=north west] (fs_ok) at (7.85, 8.25) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (11.6, 8.15)
+        {正确布局：\code{alignas(64)} 每核独占独立 64 B 缓存行};
+    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c0_g) at (9.65, 7.3) {CPU 0 写};
+    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c1_g) at (13.55, 7.3) {CPU 1 写};
+    \node[memcell, fill=SoftGreen!70, minimum width=3.1cm, minimum height=0.65cm] (cl0) at (9.65, 6.22) {CL \#0: \code{locals[0]} + Pad};
+    \node[memcell, fill=SoftGreen!70, minimum width=3.1cm, minimum height=0.65cm] (cl1) at (13.55, 6.22) {CL \#1: \code{locals[1]} + Pad};
+    \draw[vecarrow, draw=DarkGreen] (c0_g.south) -- (cl0.north);
+    \draw[vecarrow, draw=DarkGreen] (c1_g.south) -- (cl1.north);
+    \node[font=\tiny\bfseries, text=DarkGreen] at (11.6, 7.3) {零干扰！独立独占 (M)};
+
+    % ================= Bottom Panel: RCU Grace Period Timeline =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 5.1)
+        {(b) Epoch / 静默态 RCU 零锁读与宽限期（Grace Period）安全回收时间轴};
+
+    % Time Axis
+    \draw[vecarrow, line width=1pt, draw=NavyDark] (2.2, 0.55) -- (15.3, 0.55) node[right, font=\scriptsize] {时间 $t$};
+
+    % CPU Tracks
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=east] at (2.05, 4.15) {CPU 0（写者）};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=east] at (2.05, 2.85) {CPU 1（旧读者）};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=east] at (2.05, 1.55) {CPU 2（新读者）};
+
+    \draw[CodeBorder, line width=0.8pt] (2.2, 4.15) -- (15.1, 4.15);
+    \draw[CodeBorder, line width=0.8pt] (2.2, 2.85) -- (15.1, 2.85);
+    \draw[CodeBorder, line width=0.8pt] (2.2, 1.55) -- (15.1, 1.55);
+
+    % Grace Period Shaded Band
+    \fill[SoftAmber!55, opacity=0.75] (5.5, 0.65) rectangle (10.8, 4.65);
+    \draw[BorderAmber, dashed, line width=0.9pt] (5.5, 0.65) -- (5.5, 4.65);
+    \draw[BorderAmber, dashed, line width=0.9pt] (10.8, 0.65) -- (10.8, 4.65);
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, fill=SoftAmber, inner sep=2pt] at (8.15, 4.78)
+        {宽限期（Grace Period）：等待全部旧读者离开};
+
+    % Writer events (CPU 0)
+    \node[hwboxnode, minimum width=2.7cm, minimum height=0.68cm, font=\tiny] (w1) at (3.95, 4.15)
+        {构造 \code{new\_cfg}\\Release 发布新指针};
+    \node[warnnode, minimum width=5.1cm, minimum height=0.68cm, font=\tiny] (w2) at (8.15, 4.15)
+        {\code{synchronize()}：\code{epoch++} (\code{SeqCst})\\轮询各核 \code{nesting==0} 或 \code{obs >= target}};
+    \node[kernnode, minimum width=3.5cm, minimum height=0.68cm, font=\tiny] (w3) at (13.0, 4.15)
+        {安全 \code{delete old\_cfg}\\（SLUB 立即刷满 \code{0x6B} 毒化）};
+
+    % Reader 1 (CPU 1) - Old Reader spanning into GP
+    \node[kernnode, minimum width=6.5cm, minimum height=0.65cm, font=\tiny] (r1) at (6.7, 2.85)
+        {\code{read\_lock()} (\code{obs=1, nest=1}) $\cdots$ 无锁读 \code{old\_cfg} $\cdots$ \code{read\_unlock()} (\code{nest=0})};
+    \node[font=\tiny\bfseries, text=DarkGreen, anchor=west] at (10.95, 2.85) {已进入静默态 (QS)};
+
+    % Reader 2 (CPU 2) - New Reader starting after publish
+    \node[usernode, minimum width=5.3cm, minimum height=0.65cm, font=\tiny] (r2) at (9.95, 1.55)
+        {\code{read\_lock()} (\code{obs=2 >= target}) $\to$ 必见 \code{new\_cfg}，永不持旧指针！};
+
+    % Arrows showing GP termination
+    \draw[redarrow, dashed] (9.95, 3.18) -- (10.8, 3.81);
+    \draw[vecarrow, draw=DarkAmber, dashed] (7.5, 1.88) -- (7.5, 3.81);
+\end{tikzpicture}%
+}
+\caption{多核 64 B 缓存行伪共享隔离对比（上）与 RCU 零锁读/宽限期安全回收时间轴（下）}
+\label{fig:ch5-false-rcu}
+\end{figure}
+
+\begin{pitfallbox}{第 3 课多核并发最隐蔽的 4 个深水坑}
+\begin{enumerate}
+    \item \textbf{RCU 的 Dekker Store-Load 重排与 \code{SeqCst} 必要性}：读者先写 \code{st.nesting = 1} 再读全局指针；写者先发布新指针与递增 \code{g\_global\_epoch} 再读 \code{st.nesting}。若两侧只用 \code{Release}/\code{Acquire}，CPU 写缓冲允许将 Store 推迟到 Load 之后——写者可能误判 \code{nesting == 0} 提前 \code{delete old\_cfg}，而此时读者正拿着 \code{old\_cfg}！双侧必须升级为 \code{SeqCst}（发射全内存屏障 \code{fence rw, rw}）彻底封堵该窗口。
+    \item \textbf{\code{SeqLock} 读者临界区内严禁解引用指针}：遇到并发写时，读者可能拼出高 32 位新、低 32 位旧的畸形指针；若在 \code{read\_retry()} 之前解引用它，会立刻触发缺页异常崩盘。\code{SeqLock} 只适合纯数值结构体，指针热更新必须交给 RCU。
+    \item \textbf{SLUB \code{0x6B} 毒化是检验 RCU 的最佳照妖镜}：4 核 RCU 压测中，主核 \code{synchronize()} 一返回就立刻 \code{delete old\_cfg}，SLUB 会瞬间将释放页刷满 \code{0x6B}；只要宽限期逻辑有丝毫竞态漏网，其余 3 核的并发读者立刻会算错 \code{checksum} 触发断言失败。
+    \item \textbf{\code{IrqSpinLock} 加解锁顺序绝不可颠倒}：先拿锁再关中断，中间若来中断并重入抢同一把锁，本核将永久死锁。
+\end{enumerate}
+\end{pitfallbox}
+
+\begin{linuxbox}{SMP 与无锁并发原语与 Linux 6.x 对照}
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\textbf{原语} & \textbf{\code{minios} 实现} & \textbf{Linux 6.x 源码} & \textbf{设计对照} \\
+\midrule
+SMP 引导 & \code{arch::smp::init()} & \code{arch/riscv/kernel/smpboot.c} & 同为 OpenSBI HSM \code{hart\_start} 唤醒从核，共享同一份内核页表。 \\
+公平锁 & \code{TicketSpinLock} & 经典 \code{ticket\_spinlock} / \code{qspinlock} & 保障 FIFO 防饿死；本书第四篇将进一步实现 64B 对齐 \code{McsSpinLock} 对标 \code{qspinlock}。 \\
+每核计数 & \code{PerCpuCounter} & \code{lib/percpu\_counter.c} & \code{BATCH = 32} 折叠与 \code{read\_approx()}/\code{sum()} 双接口完全同构。 \\
+顺序锁 & \code{SeqLock} & \code{include/linux/seqlock.h} & 奇偶版本号 + 写互斥 + 读零锁重试语义 100\% 一致。 \\
+RCU & \code{sync::rcu} & \code{kernel/rcu/tree.c} & 忠实呈现零锁读、\code{Release} 发布与宽限期回收；Linux Tree RCU 另有树状分组支持数千核。 \\
+\bottomrule
+\end{tabularx}
+\end{linuxbox}
+
+\begin{labbox}{Lesson 03 动手实验、GDB 观察与思考题}
+\textbf{实操验收}：执行 \code{git checkout lesson-03 \&\& make clean \&\& make build \&\& make test-p3}，在 4 核 QEMU（\code{-smp 4}）上跑满 \code{TicketLock}、\code{PerCpuCounter}、\code{SeqLock}、\code{RCU} 与 SBI IPI 并发压测。
+
+\textbf{GDB 观察点}：执行 \code{make debug SMP=4} 并连接 GDB，在 \code{secondary\_main} 与 \code{arch::smp::on\_ipi} 设断点；用 \code{info threads} 与 \code{thread 2} 切换至从核，检查 \code{info registers tp sp satp}，验证从核拥有独立的 \code{tp} 与栈指针 \code{sp}，却与主核共享完全相同的 \code{satp} 页表值！
+
+\textbf{思考题}：(1) 若把 \code{TicketSpinLock::lock()} 里的 \code{Acquire} 错写成 \code{Relaxed}，在弱内存序 RISC-V 真机上可能发生什么隐蔽错误？(2) 若在 4 核压测中注释掉 \code{sync::rcu::synchronize()} 而保留 \code{delete old\_cfg}，SLUB 的 \code{0x6B} 毒化机制会让你立刻看到什么现象？(3) 4 核并发更新 \code{PerCpuCounter}（\code{BATCH = 32}）时，\code{read\_approx()} 与精确值最大可能相差多少？
+\end{labbox}

@@ -1,0 +1,102 @@
+\documentclass[a4paper,10.5pt,oneside]{ctexbook}
+
+\input{preamble.tex}
+
+\begin{document}
+
+% ============================================================================
+% Vector TikZ Cover Page
+% ============================================================================
+\begin{titlepage}
+\begin{tikzpicture}[remember picture, overlay]
+    % Deep Navy Gradient Background
+    \fill[NavyDark] (current page.south west) rectangle (current page.north east);
+    \fill[NavyMid, opacity=0.45] (current page.south west) -- (current page.south east) --
+        ($(current page.north east)-(0,12cm)$) -- ($(current page.north west)-(0,18cm)$) -- cycle;
+    % Subtle Architectural Grid Accent
+    \draw[white, opacity=0.06, step=1.2cm] (current page.south west) grid (current page.north east);
+    % Accent Bar
+    \fill[AccentBlue] ($(current page.north west)+(1.8cm,-3.2cm)$) rectangle ($(current page.north west)+(2.1cm,-12.5cm)$);
+
+    % Decorative RISC-V Kernel Stack Vector Diagram on Cover
+    \begin{scope}[shift={($(current page.south west)+(2.4cm,4.2cm)$)}]
+        \node[draw=BorderBlue!80, fill=AccentBlue, fill opacity=0.28, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=16cm, minimum height=1.15cm, font=\sffamily\bfseries\small, anchor=south west]
+              (u) at (0,3.9) {U-Mode 用户态沙盒：/bin/ush · /bin/hello · /bin/crash（硬件 SIGSEGV 隔离）};
+        \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
+              (p1) at (0,1.95) {\textbf{现代内存管理}\\Buddy · Sv39 大页\\SLUB · rmap/zswap\\OOM · Mini-KASAN};
+        \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
+              (p2) at (4.07,1.95) {\textbf{多核高并发与容器}\\4 核 SMP · RVWMO\\EEVDF+PI · MCS\\NS + Cgroup v2};
+        \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
+              (p3) at (8.14,1.95) {\textbf{VFS 与存储深水区}\\RCU-walk · PageCache\\ext4 Extent · WAL\\CoW 快照 · Overlay};
+        \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
+              (p4) at (12.2,1.95) {\textbf{网络与异步 I/O}\\NAPI TCP Reno\\DNS/HTTP · epoll\\io\_uring · eBPF};
+        \node[draw=BorderAmber!85, fill=BorderAmber, fill opacity=0.25, text opacity=1, text=white, rounded corners=4pt,
+              minimum width=16cm, minimum height=1.15cm, font=\sffamily\bfseries\small, anchor=south west]
+              (hw) at (0,0.45) {M-Mode OpenSBI 固件 · RISC-V 64 (rv64gc + Sv39) · QEMU virt / UTM 8C·8G·64G};
+    \end{scope}
+\end{tikzpicture}
+
+\vspace*{2.2cm}
+\hspace*{0.8cm}
+\begin{minipage}{16.2cm}
+    {\color{BorderBlue}\sffamily\bfseries\large RISC-V 64 · Freestanding C++20 · 真 Linux 6.x 源码对照}\\[14pt]
+    {\color{white}\sffamily\bfseries\fontsize{25}{34}\selectfont 深入理解 minios 现代操作系统内核}\\[12pt]
+    {\color{BorderBlue!40!white}\sffamily\Large 零硬件基础到五大内核深水区的 21 课渐进式实战教材}\\[26pt]
+    {\color{white!80!NavyDark}\normalsize
+    专为\textbf{零计算机硬件基础、零汇编基础、零 RISC-V 基础、零开机启动经验}的软件工程师编写。\\
+    从计算机上电后的第一条指令出发，逐行拆解汇编、页表、中断、多核缓存一致性、EEVDF 调度、\\
+    ext4/CoW 文件系统、NAPI 可靠 TCP、epoll/io\_uring、Mini-eBPF、KASAN 与容器隔离。}
+\end{minipage}
+
+\vfill
+\begin{center}
+    {\color{white!65!NavyDark}\small\sffamily
+    完整源码与 21 课渐进 Git 标签（\texttt{lesson-00} $\sim$ \texttt{lesson-20}）：\texttt{github.com/aoweichenn/minios}\\
+    XeLaTeX + ctexbook + 全矢量 TikZ 架构图精排教材版}
+\end{center}
+\vspace*{0.5cm}
+\end{titlepage}
+
+% ============================================================================
+% Front Matter & Table of Contents
+% ============================================================================
+\frontmatter
+\chapter*{致读者：如何零门槛读完本书}
+\addcontentsline{toc}{chapter}{致读者：如何零门槛读完本书}
+
+如果你平时写的是应用层代码（C++ / Go / Java / Python / Rust），从未碰过硬件电路、从未写过一行汇编、也没学过 RISC-V 指令集——\textbf{这本书正是为你而写的}。
+
+我们刻意避免把硬件术语当成“常识”直接抛出。每当遇到一个新的底层概念（例如 MMIO、特权级、CSR 寄存器、栈帧、页表、TLB、缓存行、DMA、中断控制器 PLIC、弱内存序 RVWMO），书中都会先用蓝色的\textbf{「硬件与体系结构零基础图解」}专栏配全矢量 TikZ 插图讲清“它是什么、硬件电路为什么要这么设计”，再带你逐行精读 \code{minios} 的真实源码，并用绿色的\textbf{「真实 Linux 6.x 内核源码对照」}把它直接映射到工业级 Linux 源码。
+
+\paragraph{推荐三步阅读法}
+\begin{enumerate}
+    \item \textbf{通读先修篇（第 1 章）}：花 30 分钟建立硬件四大件、二进制/对齐、栈帧生长、上电 5 步启动流与 15 条 RISC-V 核心汇编的直观心智模型。
+    \item \textbf{按篇渐进 + 对照 Git 标签}：全书 18 章与仓库里的 21 个独立可编译标签 \code{lesson-00} $\sim$ \code{lesson-20} 一一对应。每学一章，在终端执行 \code{git diff lesson-0X..lesson-0Y} 就能看到这一课的纯净增量代码，再跑 \code{make test-pN} 亲眼看 QEMU 实测通过。
+    \item \textbf{带着问题查 Linux 6.x}：读完第 18 章后，使用仓库里的 \code{linux-lab/} 双轨 GDB 脚手架，将 \code{minios} 与真 Linux 6.x 内核并排单步调试，完成从“自己能写”到“读懂真 Linux”的闭环。
+\end{enumerate}
+
+\tableofcontents
+
+% ============================================================================
+% Main Book Body (4 Modular Parts, 18 Chapters, 25+ Native TikZ Vector Figures)
+% ============================================================================
+\mainmatter
+
+\part{零基础硬件先修与核心启动底座}
+\input{chapters/part1_prereq_boot_mm_smp.tex}
+
+\part{多核调度、用户态进程、VFS 与网络协议栈}
+\input{chapters/part2_sched_user_vfs_net.tex}
+
+\part{高性能 I/O、工程扩容与独立用户态 Shell}
+\input{chapters/part3_io_scale_umode.tex}
+
+\part{现代 Linux 五大领域深水区专题}
+\input{chapters/part4_deep_topics.tex}
+
+\end{document}

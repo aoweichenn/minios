@@ -156,7 +156,7 @@ QEMU_FLAGS := \
 	-m $(MEM) \
 	-kernel $(KERNEL_ELF)
 
-.PHONY: all build run shell utm debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
+.PHONY: all build run shell utm pdf debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
 
 all: build
 
@@ -294,6 +294,9 @@ compdb:
 format:
 	@find kernel user -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
 	@echo "[FMT] Formatted all C++ sources with LLVM default clang-format"
+
+pdf:
+	@python3 scripts/export_pdf.py
 
 clean:
 	rm -rf $(BUILD_DIR)

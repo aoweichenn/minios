@@ -9,6 +9,7 @@
 \usepackage{enumitem}
 \usepackage{fancyhdr}
 \usepackage{graphicx}
+\usepackage{adjustbox}
 \usepackage{float}
 \usepackage{caption}
 
@@ -146,8 +147,9 @@
 \tikzset{
     >=Stealth,
     basebox/.style={
-        draw=NavyMid!70, line width=0.8pt, rounded corners=3pt,
-        font=\sffamily\small, align=center, inner sep=5pt
+        draw=NavyMid!70, line width=0.85pt, rounded corners=4pt,
+        font=\sffamily\footnotesize, align=center,
+        inner xsep=8pt, inner ysep=6pt
     },
     hwboxnode/.style={basebox, fill=SoftBlue, draw=AccentBlue!80},
     kernnode/.style={basebox, fill=SoftGreen, draw=BorderGreen!80},
@@ -155,12 +157,13 @@
     warnnode/.style={basebox, fill=SoftRed, draw=BorderRed!80},
     graynode/.style={basebox, fill=CodeBg, draw=CodeBorder},
     memcell/.style={
-        draw=NavyDark!60, line width=0.6pt, minimum height=6.5mm,
-        font=\ttfamily\scriptsize, align=center, inner sep=3pt
+        draw=NavyDark!60, line width=0.65pt, minimum height=7.5mm,
+        font=\ttfamily\scriptsize, align=center,
+        inner xsep=6pt, inner ysep=4pt
     },
-    vecarrow/.style={-{Stealth[length=5pt]}, line width=0.9pt, draw=NavyMid},
-    dasharrow/.style={-{Stealth[length=5pt]}, line width=0.8pt, dashed, draw=SlateText},
-    redarrow/.style={-{Stealth[length=5pt]}, line width=0.9pt, draw=BorderRed},
+    vecarrow/.style={-{Stealth[length=5.5pt]}, line width=0.95pt, draw=NavyMid},
+    dasharrow/.style={-{Stealth[length=5.5pt]}, line width=0.85pt, dashed, draw=SlateText},
+    redarrow/.style={-{Stealth[length=5.5pt]}, line width=0.95pt, draw=BorderRed},
 }
 
 % Pedagogical Callout Boxes (tcolorbox)

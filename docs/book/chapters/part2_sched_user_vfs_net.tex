@@ -67,26 +67,34 @@ kthread_trampoline:
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=4mm]
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6pt},
+    memrow/.style={
+        memcell, minimum width=3.5cm, minimum height=0.80cm,
+        inner xsep=6pt, inner ysep=4pt
+    }
+]
     % Left: prev Task
-    \node[font=\sffamily\bfseries\small, color=NavyMid] (phead) at (0, 5.4) {旧线程 \code{prev} (\code{a0})};
-    \node[memcell, fill=SoftBlue, minimum width=3.4cm] (p0) at (0, 4.5) {\code{0*8: ra} (返回点)};
-    \node[memcell, fill=SoftBlue, minimum width=3.4cm] (p1) at (0, 3.85) {\code{1*8: sp} (旧栈顶)};
-    \node[memcell, fill=SoftBlue, minimum width=3.4cm] (p2) at (0, 3.2) {\code{2*8: s0 (fp)}};
-    \node[memcell, fill=CodeBg, minimum width=3.4cm] (pd) at (0, 2.55) {$\vdots$ (\code{s1..s10})};
-    \node[memcell, fill=SoftBlue, minimum width=3.4cm] (p13) at (0, 1.9) {\code{13*8: s11}};
-    \node[draw=AccentBlue, dashed, rounded corners=3pt, fit=(p0)(p13), inner sep=3pt, label={[font=\scriptsize\sffamily, color=AccentBlue]below:\code{prev->ctx} (112 B)}] (pctx) {};
+    \node[font=\sffamily\bfseries\small, color=NavyMid] (phead) at (0, 6.25) {旧线程 \code{prev} (\code{a0})};
+    \node[memrow, fill=SoftBlue] (p0) at (0, 5.30) {\code{0*8: ra} (返回点)};
+    \node[memrow, fill=SoftBlue, below=-0.65pt of p0] (p1) {\code{1*8: sp} (旧栈顶)};
+    \node[memrow, fill=SoftBlue, below=-0.65pt of p1] (p2) {\code{2*8: s0 (fp)}};
+    \node[memrow, fill=CodeBg, below=-0.65pt of p2] (pd) {$\vdots$ (\code{s1..s10})};
+    \node[memrow, fill=SoftBlue, below=-0.65pt of pd] (p13) {\code{13*8: s11}};
+    \node[draw=AccentBlue, dashed, line width=0.8pt, rounded corners=4pt, fit=(p0)(p13), inner sep=5pt,
+          label={[font=\scriptsize\sffamily, color=AccentBlue, yshift=-2pt]below:\code{prev->ctx} (112 B)}] (pctx) {};
 
-    \node[graynode, minimum width=3.5cm, minimum height=1.8cm, align=center] (pstack) at (0, -0.5) {%
-        \textbf{\code{prev} 16 KiB 内核栈}\\
+    \node[graynode, minimum width=3.8cm, minimum height=1.85cm, align=center] (pstack) at (0, -0.75) {%
+        \textbf{\code{prev} 16 KiB 内核栈}\\[2pt]
         {\scriptsize \code{schedule\_irqoff()} 栈帧}\\
-        {\scriptsize (Caller-saved 已由编译器保存)}};
+        {\scriptsize (Caller-saved 编译器保存)}};
 
     % Center: CPU Core
-    \node[hwboxnode, minimum width=4.2cm, minimum height=4.1cm, align=center] (cpu) at (7.0, 3.1) {%
-        \textbf{RISC-V CPU 物理核}\\[4pt]
-        \begin{tabular}{ll}
+    \node[hwboxnode, minimum width=4.3cm, minimum height=4.3cm, align=center] (cpu) at (6.75, 3.65) {%
+        \textbf{RISC-V CPU 物理核}\\[6pt]
+        \renewcommand{\arraystretch}{1.2}
+        \begin{tabular}{@{}ll@{}}
         \code{pc} & 当前指令地址 \\
         \code{ra} & 返回地址寄存器 \\
         \code{sp} & 当前活跃栈指针 \\
@@ -94,33 +102,34 @@ kthread_trampoline:
         \end{tabular}\\[6pt]
         {\scriptsize 执行 \code{ret} $\Rightarrow$ \code{pc $\leftarrow$ ra}}};
 
-    \node[warnnode, minimum width=4.2cm, align=center] (retbox) at (7.0, -0.5) {%
-        \textbf{切后落点 (\code{ret})}\\
+    \node[warnnode, minimum width=4.3cm, minimum height=1.85cm, align=center] (retbox) at (6.75, -0.75) {%
+        \textbf{切后落点 (\code{ret})}\\[2pt]
         {\scriptsize 老线程：回到 \code{finish\_task\_switch()}}\\
         {\scriptsize 新线程：跳入 \code{kthread\_trampoline}}};
 
     % Right: next Task
-    \node[font=\sffamily\bfseries\small, color=DarkGreen] (nhead) at (14.0, 5.4) {新线程 \code{next} (\code{a1})};
-    \node[memcell, fill=SoftGreen, minimum width=3.4cm] (n0) at (14.0, 4.5) {\code{0*8: ra} (恢复/跳板)};
-    \node[memcell, fill=SoftGreen, minimum width=3.4cm] (n1) at (14.0, 3.85) {\code{1*8: sp} (新栈顶)};
-    \node[memcell, fill=SoftGreen, minimum width=3.4cm] (n2) at (14.0, 3.2) {\code{2*8: s0} (\code{Task*})};
-    \node[memcell, fill=CodeBg, minimum width=3.4cm] (nd) at (14.0, 2.55) {$\vdots$ (\code{s1..s10})};
-    \node[memcell, fill=SoftGreen, minimum width=3.4cm] (n13) at (14.0, 1.9) {\code{13*8: s11}};
-    \node[draw=BorderGreen, dashed, rounded corners=3pt, fit=(n0)(n13), inner sep=3pt, label={[font=\scriptsize\sffamily, color=DarkGreen]below:\code{next->ctx} (112 B)}] (nctx) {};
+    \node[font=\sffamily\bfseries\small, color=DarkGreen] (nhead) at (13.5, 6.25) {新线程 \code{next} (\code{a1})};
+    \node[memrow, fill=SoftGreen] (n0) at (13.5, 5.30) {\code{0*8: ra} (恢复/跳板)};
+    \node[memrow, fill=SoftGreen, below=-0.65pt of n0] (n1) {\code{1*8: sp} (新栈顶)};
+    \node[memrow, fill=SoftGreen, below=-0.65pt of n1] (n2) {\code{2*8: s0} (\code{Task*})};
+    \node[memrow, fill=CodeBg, below=-0.65pt of n2] (nd) {$\vdots$ (\code{s1..s10})};
+    \node[memrow, fill=SoftGreen, below=-0.65pt of nd] (n13) {\code{13*8: s11}};
+    \node[draw=BorderGreen, dashed, line width=0.8pt, rounded corners=4pt, fit=(n0)(n13), inner sep=5pt,
+          label={[font=\scriptsize\sffamily, color=DarkGreen, yshift=-2pt]below:\code{next->ctx} (112 B)}] (nctx) {};
 
-    \node[kernnode, minimum width=3.5cm, minimum height=1.8cm, align=center] (nstack) at (14.0, -0.5) {%
-        \textbf{\code{next} 16 KiB 内核栈}\\
+    \node[kernnode, minimum width=3.8cm, minimum height=1.85cm, align=center] (nstack) at (13.5, -0.75) {%
+        \textbf{\code{next} 16 KiB 内核栈}\\[2pt]
         {\scriptsize \code{KSTACK\_ORDER = 2}}\\
         {\scriptsize (\code{ld sp} 后 CPU 切换至此栈)}};
 
-    % Arrows
-    \draw[vecarrow] ([yshift=6mm]cpu.west) -- node[above, font=\scriptsize\sffamily, align=center] {\textbf{(1) \code{sd}}\\保存 14 寄存器} ([yshift=6mm]pctx.east);
-    \draw[vecarrow, draw=DarkGreen] ([yshift=6mm]nctx.west) -- node[above, font=\scriptsize\sffamily, color=DarkGreen, align=center] {\textbf{(2) \code{ld}}\\恢复 14 寄存器} ([yshift=6mm]cpu.east);
-    \draw[redarrow] (cpu.south) -- node[right, font=\scriptsize\sffamily, color=DarkRed] {\textbf{(3) \code{ret}} 跳转新 \code{ra}} (retbox.north);
-    \draw[dasharrow] (pstack.east) to[out=10, in=210] node[below, font=\scriptsize\sffamily, sloped] {旧 \code{sp} 冻结} ([yshift=-11mm]cpu.west);
-    \draw[redarrow] ([yshift=-11mm]cpu.east) to[out=-30, in=170] node[below, font=\scriptsize\sffamily, sloped, color=DarkRed] {\code{sp} 瞬间切入新栈} (nstack.west);
+    % Arrows with crisp white-backed labels
+    \draw[vecarrow] ([yshift=7mm]cpu.west) -- node[above=3pt, font=\scriptsize\sffamily, align=center, fill=white, inner sep=2pt] {\textbf{(1) \code{sd}}\\保存 14 寄存器} ([yshift=7mm]pctx.east);
+    \draw[vecarrow, draw=DarkGreen] ([yshift=7mm]nctx.west) -- node[above=3pt, font=\scriptsize\sffamily, color=DarkGreen, align=center, fill=white, inner sep=2pt] {\textbf{(2) \code{ld}}\\恢复 14 寄存器} ([yshift=7mm]cpu.east);
+    \draw[redarrow] (cpu.south) -- node[right=4pt, font=\scriptsize\sffamily, color=DarkRed, fill=white, inner sep=2pt] {\textbf{(3) \code{ret}} 跳转新 \code{ra}} (retbox.north);
+    \draw[dasharrow] (pstack.east) to[out=8, in=205] node[midway, font=\scriptsize\sffamily, sloped, fill=white, inner sep=2pt] {旧 \code{sp} 冻结} ([yshift=-12mm]cpu.west);
+    \draw[redarrow] ([yshift=-12mm]cpu.east) to[out=-25, in=172] node[midway, font=\scriptsize\sffamily, sloped, color=DarkRed, fill=white, inner sep=2pt] {\code{sp} 切入新栈} (nstack.west);
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{\code{context\_switch(prev, next)} 的 14 个 Callee-saved 寄存器保存/恢复与双 16 KiB 内核栈切换}
 \label{fig:context-switch}
 \end{figure}
@@ -154,43 +163,49 @@ v_{\text{deadline}} = v_{\text{runtime}} + \text{calc\_vdelta}(\text{slice\_tick
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=8mm]
-    % Top panel: 4-state FSM
-    \node[kernnode, minimum width=2.4cm, minimum height=0.95cm] (runnable) at (0.2, 4.5) {\textbf{Runnable}\\{\scriptsize 就绪排队}};
-    \node[hwboxnode, minimum width=2.5cm, minimum height=0.95cm] (running) at (5.6, 4.5) {\textbf{Running}\\{\scriptsize \code{on\_cpu=true}}};
-    \node[usernode, minimum width=2.5cm, minimum height=0.95cm] (sleeping) at (5.6, 2.35) {\textbf{Sleeping}\\{\scriptsize 挂入 \code{WaitQueue}}};
-    \node[warnnode, minimum width=2.5cm, minimum height=0.95cm] (zombie) at (11.0, 4.5) {\textbf{Zombie}\\{\scriptsize 等待 \code{wait\_pid}}};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[basebox/.append style={inner xsep=10pt, inner ysep=7pt}]
+    % ================= Panel (a): 4-State FSM =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (-0.4, 5.45) rectangle (15.8, 11.45);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (-0.1, 11.25) {(a) \code{Task} 四态状态机（由 \code{state\_lock} 原子保护）};
 
-    \draw[vecarrow] ([yshift=2mm]runnable.east) -- node[above, font=\scriptsize\sffamily] {\code{pick\_next\_eevdf}} ([yshift=2mm]running.west);
-    \draw[vecarrow] ([yshift=-2mm]running.west) -- node[below, font=\scriptsize\sffamily] {时间片耗尽/\code{yield}} ([yshift=-2mm]runnable.east);
-    \draw[vecarrow] (running.south) -- node[right, font=\scriptsize\sffamily] {\code{schedule\_sleep()}} (sleeping.north);
-    \draw[vecarrow] (sleeping.west) -| node[below, pos=0.25, font=\scriptsize\sffamily] {\code{wake\_up\_task()} (\code{state\_lock})} (runnable.south);
-    \draw[redarrow] (running.east) -- node[above, font=\scriptsize\sffamily] {\code{exit\_current()}} (zombie.west);
-    \node[font=\scriptsize\sffamily, color=DarkRed, align=center] at (11.0, 3.25) {回收前提：\\ \code{!target->on\_cpu}};
+    \node[kernnode, minimum width=2.9cm, minimum height=1.25cm] (runnable) at (1.8, 9.35) {\textbf{Runnable}\\[2pt]{\scriptsize 就绪排队}};
+    \node[hwboxnode, minimum width=3.1cm, minimum height=1.25cm] (running) at (7.7, 9.35) {\textbf{Running}\\[2pt]{\scriptsize \code{on\_cpu = true}}};
+    \node[warnnode, minimum width=2.9cm, minimum height=1.25cm] (zombie) at (13.6, 9.35) {\textbf{Zombie}\\[2pt]{\scriptsize 等待 \code{wait\_pid}}};
+    \node[usernode, minimum width=3.3cm, minimum height=1.25cm] (sleeping) at (7.7, 6.75) {\textbf{Sleeping}\\[2pt]{\scriptsize 挂入 \code{WaitQueue}}};
 
-    \draw[CodeBorder, dashed, rounded corners=4pt] (-1.6, 1.65) rectangle (12.8, 5.85);
-    \node[font=\scriptsize\sffamily\bfseries, color=SlateText, anchor=north west] at (-1.4, 5.75) {A. \code{Task} 四态状态机（由 \code{state\_lock} 原子保护）};
+    \draw[vecarrow] ([yshift=2.5mm]runnable.east) -- node[above=3pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{pick\_next\_eevdf}} ([yshift=2.5mm]running.west);
+    \draw[vecarrow] ([yshift=-2.5mm]running.west) -- node[below=3pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {时间片耗尽 / \code{yield}} ([yshift=-2.5mm]runnable.east);
+    \draw[vecarrow] (running.south) -- node[right=4pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{schedule\_sleep()}} (sleeping.north);
+    \draw[vecarrow] (sleeping.west) -| node[below=4pt, pos=0.28, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{wake\_up\_task()} (\code{state\_lock})} (runnable.south);
+    \draw[redarrow] (running.east) -- node[above=3pt, font=\scriptsize\sffamily, color=DarkRed, fill=CodeBg!25, inner sep=2pt] {\code{exit\_current()}} (zombie.west);
+    \node[font=\scriptsize\sffamily, color=DarkRed, align=center, draw=BorderRed!55, dashed, rounded corners=3pt, fill=SoftRed!70, inner sep=5pt] at (13.6, 7.15) {回收前提：\\ \code{!target->on\_cpu}};
 
-    % Bottom panel: Per-CPU RunQueues & Work-Stealing
-    \node[graynode, minimum width=5.8cm, minimum height=2.75cm, anchor=north west] (rq0) at (-1.6, 1.15) {};
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=north west] at (-1.45, 1.05) {CPU 0 · \code{RunQueue[0]} (64B 对齐, \code{nr=3})};
-    \node[kernnode, minimum width=1.45cm, font=\scriptsize\sffamily] (t1) at (-0.6, -0.15) {Task A\\{\tiny $v_d=12$}};
-    \node[kernnode, minimum width=1.45cm, font=\scriptsize\sffamily] (t2) at (1.25, -0.15) {Task B\\{\tiny $v_d=20$}};
-    \node[usernode, minimum width=1.45cm, font=\scriptsize\sffamily] (t3) at (3.1, -0.15) {Task C\\{\tiny 尾部最冷}};
+    % ================= Panel (b): Per-CPU RunQueues & Work-Stealing =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (-0.4, -1.55) rectangle (15.8, 4.15);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (-0.1, 3.95) {(b) Per-CPU \code{RunQueue}（64B 缓存行对齐）与跨核工作窃取};
+
+    % Left card: CPU 0
+    \node[draw=NavyMid!50, line width=0.8pt, rounded corners=4pt, fill=white, minimum width=7.2cm, minimum height=3.15cm, anchor=north west] (rq0) at (0.0, 3.15) {};
+    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=north west] at (0.2, 3.00) {CPU 0 · \code{RunQueue[0]} (\code{nr = 3})};
+    \node[kernnode, minimum width=1.85cm, inner xsep=5pt, inner ysep=5pt, font=\scriptsize\sffamily] (t1) at (1.25, 1.65) {\textbf{Task A}\\{\scriptsize $v_d=12$}};
+    \node[kernnode, minimum width=1.85cm, inner xsep=5pt, inner ysep=5pt, font=\scriptsize\sffamily] (t2) at (3.60, 1.65) {\textbf{Task B}\\{\scriptsize $v_d=20$}};
+    \node[usernode, minimum width=1.85cm, inner xsep=5pt, inner ysep=5pt, font=\scriptsize\sffamily] (t3) at (5.95, 1.65) {\textbf{Task C}\\{\scriptsize 尾部最冷}};
     \draw[vecarrow] (t1.east) -- (t2.west);
     \draw[vecarrow] (t2.east) -- (t3.west);
-    \node[font=\tiny\sffamily, color=DarkGreen] at (-0.45, -1.0) {EEVDF 优先选队头};
+    \node[font=\scriptsize\sffamily, color=DarkGreen] at (3.60, 0.42) {EEVDF 优先选队头最紧迫任务};
 
-    \node[graynode, minimum width=5.8cm, minimum height=2.75cm, anchor=north west] (rq1) at (7.0, 1.15) {};
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=north west] at (7.15, 1.05) {CPU 1 · \code{RunQueue[1]} (空闲 \code{nr=0})};
-    \node[hwboxnode, minimum width=4.9cm, font=\scriptsize\sffamily] (steal) at (9.9, -0.05) {\code{try\_steal\_task(1)}\\{\tiny 仅用 \code{peer.lock.try\_lock()} 防死锁}};
-    \node[font=\tiny\sffamily, color=SlateText, align=center] at (9.9, -1.1) {全核均空则切 \code{idle\_task} 执行 \code{wfi}\\跨核唤醒发送 \code{sbi::send\_ipi}};
+    % Right card: CPU 1
+    \node[draw=NavyMid!50, line width=0.8pt, rounded corners=4pt, fill=white, minimum width=6.1cm, minimum height=3.15cm, anchor=north west] (rq1) at (9.3, 3.15) {};
+    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=north west] at (9.55, 3.00) {CPU 1 · \code{RunQueue[1]} (空闲 \code{nr = 0})};
+    \node[hwboxnode, minimum width=5.3cm, inner xsep=7pt, inner ysep=5pt, font=\scriptsize\sffamily] (steal) at (12.35, 1.72) {\textbf{\code{try\_steal\_task(1)}}\\{\scriptsize 仅用 \code{peer.lock.try\_lock()} 防死锁}};
+    \node[font=\scriptsize\sffamily, color=SlateText, align=center] at (12.35, 0.55) {全核均空则切 \code{idle\_task} 执行 \code{wfi}\\跨核唤醒发送 \code{sbi::send\_ipi}};
 
-    \draw[redarrow, bend left=20] (t3.north east) to node[above, font=\scriptsize\sffamily, color=DarkRed] {工作窃取尾部冷任务} (steal.north west);
-    \draw[dasharrow] (rq1.south) -- ++(0,-0.45) -| node[below, pos=0.25, font=\scriptsize\sffamily, color=SlateText] {窃取前先 \code{while(next->on\_cpu)} 自旋等旧核安全离栈} (rq0.south);
+    % Work-stealing & on_cpu arrows
+    \draw[redarrow] (t3.east) -- node[above=4pt, font=\scriptsize\sffamily\bfseries, color=DarkRed, align=center, fill=CodeBg!25, inner sep=2pt] {工作窃取\\尾部冷任务} (steal.west);
+    \draw[dasharrow] (rq1.south) -- ++(0, -0.82) -| node[midway, pos=0.25, font=\scriptsize\sffamily, color=SlateText, fill=CodeBg!25, inner sep=3pt] {窃取前先 \code{while(next->on\_cpu)} 自旋，等旧核安全离栈} (rq0.south);
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{\code{Task} 四态状态机与多核 Per-CPU \code{RunQueue} 工作窃取（Work-Stealing）架构}
 \label{fig:sched-smp}
 \end{figure}
@@ -295,44 +310,61 @@ ret_from_fork_trampoline:            # 新进程/fork 子进程首次上核跳�
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Left: Virtual Address Space Map
-    \node[font=\sffamily\bfseries\small, color=NavyMid] at (2.8, 7.15) {进程 Sv39 虚拟地址空间地图};
-    \node[memcell, fill=SoftRed, minimum width=5.3cm, minimum height=0.75cm] (mtop) at (2.8, 6.3) {\code{>= 0x8000\_0000} 内核/RAM (\code{PTE\_U=0})};
-    \node[memcell, fill=SoftAmber, minimum width=5.3cm, minimum height=0.85cm] (ustk) at (2.8, 5.45) {\textbf{User Stack} (\code{0x7FFF\_F000} $\downarrow$ 128 KiB)\\{\tiny 预映顶 2 页，深层按需缺页}};
-    \node[memcell, fill=CodeBg, minimum width=5.3cm, minimum height=0.6cm] (gap) at (2.8, 4.65) {$\vdots$ 未映射地址洞 (访问触发 \code{SIGSEGV})};
-    \node[memcell, fill=SoftBlue, minimum width=5.3cm, minimum height=0.8cm] (mmap) at (2.8, 3.85) {\textbf{\code{mmap()} 区} (\code{0x5000\_0000} $\uparrow$)\\{\tiny Demand Paging 懒分配}};
-    \node[memcell, fill=SoftGreen, minimum width=5.3cm, minimum height=0.7cm] (heap) at (2.8, 3.0) {\textbf{Heap \code{brk()}} (\code{0x4800\_0000} $\uparrow$)};
-    \node[memcell, fill=SoftGreen, minimum width=5.3cm, minimum height=0.95cm] (elf) at (2.8, 2.1) {\textbf{ELF64 \code{PT\_LOAD}} (\code{0x4000\_0000})\\{\tiny \code{.text} (RX) / \code{.rodata} (R) / \code{.data+.bss} (RW)}};
-    \node[memcell, fill=SoftRed, minimum width=5.3cm, minimum height=0.75cm] (mmio) at (2.8, 1.15) {\code{0x0000\_0000} MMIO 外设 (\code{PTE\_U=0})};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=10pt, inner ysep=7pt},
+    vamap/.style={
+        memcell, minimum width=7.4cm, align=center,
+        font=\sffamily\footnotesize, inner xsep=8pt, inner ysep=5pt
+    }
+]
+    % ================= Panel (a): Sv39 Virtual Address Map =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 7.75) rectangle (15.6, 15.25);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 15.05) {(a) 进程 Sv39 虚拟地址空间地图（独占 L2 Index 1，1 GiB 私有）};
 
-    \draw[decorate, decoration={brace, amplitude=5pt, mirror}, thick, NavyMid] (-0.05, 1.65) -- (-0.05, 5.85)
-        node[midway, left=6pt, align=center, font=\scriptsize\sffamily, color=NavyMid] {独占 Sv39\\L2 Index 1\\(1 GiB 私有)};
+    \node[vamap, fill=SoftRed, minimum height=0.80cm] (mtop) at (7.6, 13.85) {\textbf{内核代码与物理 RAM}（共享，\code{PTE\_U = 0}）};
+    \node[vamap, fill=SoftAmber, minimum height=0.98cm, below=-0.65pt of mtop] (ustk) {\textbf{User Stack}（128 KiB $\downarrow$ 向下增长）\\{\scriptsize 预映顶 2 页，深层按需缺页}};
+    \node[vamap, fill=CodeBg, minimum height=0.72cm, below=-0.65pt of ustk] (gap) {$\vdots$ 未映射地址洞（越界访问触发 \code{SIGSEGV}）};
+    \node[vamap, fill=SoftBlue, minimum height=0.94cm, below=-0.65pt of gap] (mmap) {\textbf{\code{mmap()} 匿名映射区}（$\uparrow$ 向上增长）\\{\scriptsize Demand Paging 懒分配}};
+    \node[vamap, fill=SoftGreen, minimum height=0.74cm, below=-0.65pt of mmap] (heap) {\textbf{Heap \code{brk()}}（$\uparrow$ 向上增长）};
+    \node[vamap, fill=SoftGreen, minimum height=0.98cm, below=-0.65pt of heap] (elf) {\textbf{ELF64 \code{PT\_LOAD}}（代码与数据段）\\{\scriptsize \code{.text} (RX) / \code{.rodata} (R) / \code{.data+.bss} (RW)}};
+    \node[vamap, fill=SoftRed, minimum height=0.80cm, below=-0.65pt of elf] (mmio) {\textbf{MMIO 外设寄存器}（共享，\code{PTE\_U = 0}）};
 
-    % Right: sscratch <-> tp stack switch
-    \node[font=\sffamily\bfseries\small, color=NavyMid] at (10.3, 7.15) {\code{sscratch} $\leftrightarrow$ \code{tp} 双态不变量与跨态切栈};
-    \node[usernode, minimum width=5.8cm, minimum height=1.25cm] (umode) at (10.3, 5.95) {%
-        \textbf{U-Mode 用户态执行}\\
-        {\scriptsize \code{sscratch == PerCpu*} \quad | \quad \code{tp == user\_tp}}\\
-        {\scriptsize \code{sp == user\_sp} (位于 \code{0x7FFF\_Exxx})}};
+    % Address labels on the left
+    \node[font=\ttfamily\scriptsize, color=DarkRed, anchor=east] at ([xshift=-8pt]mtop.west) {>= 0x8000\_0000};
+    \node[font=\ttfamily\scriptsize, color=DarkAmber, anchor=east] at ([xshift=-8pt]ustk.west) {0x7FFF\_F000};
+    \node[font=\ttfamily\scriptsize, color=NavyMid, anchor=east] at ([xshift=-8pt]mmap.west) {0x5000\_0000};
+    \node[font=\ttfamily\scriptsize, color=DarkGreen, anchor=east] at ([xshift=-8pt]heap.west) {0x4800\_0000};
+    \node[font=\ttfamily\scriptsize, color=DarkGreen, anchor=east] at ([xshift=-8pt]elf.west) {0x4000\_0000};
+    \node[font=\ttfamily\scriptsize, color=DarkRed, anchor=east] at ([xshift=-8pt]mmio.west) {0x0000\_0000};
 
-    \node[hwboxnode, minimum width=5.8cm, minimum height=1.15cm] (swap) at (10.3, 3.85) {%
-        \textbf{陷入入口 \code{kernel\_trap\_entry}}\\
-        {\scriptsize \code{csrrw tp, sscratch, tp} $\Rightarrow$ \code{tp != 0} 确认来自 U-Mode!}\\
-        {\scriptsize 存 \code{user\_sp}，切 \code{sp = PerCpu->kernel\_sp}}};
+    % Right brace for L2 Index 1
+    \draw[decorate, decoration={brace, amplitude=6pt}, thick, NavyMid] ([xshift=10pt]ustk.north east) -- ([xshift=10pt]elf.south east)
+        node[midway, right=10pt, align=left, font=\scriptsize\sffamily, color=NavyMid] {\textbf{独占 Sv39}\\ \textbf{L2 Index 1}\\ 1 GiB 私有\\ \code{PTE\_U = 1}};
 
-    \node[kernnode, minimum width=5.8cm, minimum height=1.35cm] (smode) at (10.3, 1.55) {%
-        \textbf{S-Mode 内核态处理 (\code{trap\_dispatch})}\\
+    % ================= Panel (b): sscratch <-> tp Stack Switch =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, -0.75) rectangle (15.6, 6.45);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 6.25) {(b) \code{sscratch} $\leftrightarrow$ \code{tp} 双态不变量与跨态安全切栈};
+
+    \node[usernode, minimum width=9.6cm, minimum height=1.25cm] (umode) at (5.3, 4.95) {%
+        \textbf{1. U-Mode 用户态执行}\\[2pt]
+        {\scriptsize \code{sscratch == PerCpu*} \quad | \quad \code{tp == user\_tp} \quad | \quad \code{sp == user\_sp}}};
+
+    \node[hwboxnode, minimum width=9.6cm, minimum height=1.35cm] (swap) at (5.3, 2.65) {%
+        \textbf{2. 陷入入口 \code{kernel\_trap\_entry}}\\[2pt]
+        {\scriptsize \code{csrrw tp, sscratch, tp} $\Rightarrow$ \code{tp != 0} 确认来自 U-Mode}\\
+        {\scriptsize 暂存 \code{user\_sp}，安全切栈 \code{sp = PerCpu->kernel\_sp}}};
+
+    \node[kernnode, minimum width=9.6cm, minimum height=1.40cm] (smode) at (5.3, 0.30) {%
+        \textbf{3. S-Mode 内核态处理 (\code{trap\_dispatch})}\\[2pt]
         {\scriptsize \code{sscratch == 0} \quad | \quad \code{tp == PerCpu*}}\\
-        {\scriptsize 内核栈压 288B \code{TrapFrame}；开中断分发 \code{ecall}/缺页}\\
-        {\scriptsize 返回前：\code{sscratch = tp}，恢复 \code{user\_sp}，执行 \code{sret}}};
+        {\scriptsize 压 288 B \code{TrapFrame} 分发 \code{ecall}/缺页；返回前恢复 \code{sscratch = tp}}};
 
-    \draw[vecarrow] (umode.south) -- node[right, font=\scriptsize\sffamily] {\code{ecall} / 缺页陷入} (swap.north);
-    \draw[vecarrow] (swap.south) -- node[right, font=\scriptsize\sffamily] {\code{sscratch $\leftarrow$ 0} 建立内核态不变量} (smode.north);
-    \draw[redarrow] (smode.east) -- ++(0.85, 0) |- node[pos=0.25, right, font=\scriptsize\sffamily, color=DarkRed, align=left] {\code{ret\_from\_trap}\\ \code{SPP==0} $\Rightarrow$ \code{sret}\\ 原子降权回 U-Mode} (umode.east);
+    \draw[vecarrow] (umode.south) -- node[right=6pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{ecall} / 缺页异常陷入} (swap.north);
+    \draw[vecarrow] (swap.south) -- node[right=6pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{sscratch $\leftarrow$ 0} 建立内核态不变量} (smode.north);
+    \draw[redarrow] (smode.east) -- ++(1.15, 0) |- node[pos=0.25, right=6pt, font=\scriptsize\sffamily, color=DarkRed, align=left, draw=BorderRed!50, rounded corners=3pt, fill=SoftRed!70, inner sep=5pt] {\textbf{\code{ret\_from\_trap}}\\ \code{SPP == 0} $\Rightarrow$ \code{sret}\\ 恢复 \code{user\_sp}\\ 原子降权回 U-Mode} (umode.east);
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{U-Mode 进程 Sv39 虚拟地址空间地图（L2 Index 1）与 \code{sscratch} $\leftrightarrow$ \code{tp} 跨态切栈机制}
 \label{fig:umode-trap}
 \end{figure}
@@ -368,34 +400,42 @@ arch::sfence_vma_addr(page_va);
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Left: Shared COW after fork()
-    \node[font=\sffamily\bfseries\small, color=NavyMid] at (2.4, 5.2) {(1) \code{fork()} 后：父子零拷贝共享只读页};
-    \node[hwboxnode, minimum width=2.3cm] (ppt1) at (0.8, 3.8) {父进程 PTE\\{\scriptsize \code{V|U|R|\textbf{COW}, W=0}}};
-    \node[usernode, minimum width=2.3cm] (cpt1) at (4.0, 3.8) {子进程 PTE\\{\scriptsize \code{V|U|R|\textbf{COW}, W=0}}};
-    \node[kernnode, minimum width=3.8cm, minimum height=1.1cm] (pa1) at (2.4, 1.5) {\textbf{物理页 \code{PA\_old} (4 KiB)}\\{\scriptsize \code{refcount = 2} (数据共享)}};
-    \draw[vecarrow] (ppt1.south) -- (pa1.north west);
-    \draw[vecarrow] (cpt1.south) -- (pa1.north east);
-    \node[font=\scriptsize\sffamily, color=SlateText, align=center] at (2.4, 0.3) {\code{tlb\_shootdown\_mask()} 清除多核旧可写 TLB};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[basebox/.append style={inner xsep=10pt, inner ysep=7pt}]
+    % ================= Top Panel: (1) Shared COW after fork() =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 6.95) rectangle (15.4, 12.15);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 11.95) {(1) \code{fork()} 后：父子零拷贝共享只读页};
 
-    % Middle trigger
-    \node[warnnode, minimum width=2.8cm, align=center] (fault) at (7.3, 2.8) {\textbf{子进程写入}\\{\scriptsize Store Page Fault}\\{\scriptsize (\code{scause=15})}\\{\scriptsize \code{refs == 2 > 1}}};
-    \draw[redarrow] (5.3, 2.8) -- (fault.west);
-    \draw[redarrow] (fault.east) -- (9.1, 2.8);
+    \node[hwboxnode, minimum width=4.8cm, minimum height=1.15cm] (ppt1) at (3.5, 10.60) {\textbf{父进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
+    \node[usernode, minimum width=4.8cm, minimum height=1.15cm] (cpt1) at (11.9, 10.60) {\textbf{子进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
+    \node[kernnode, minimum width=6.6cm, minimum height=1.20cm] (pa1) at (7.7, 8.20) {\textbf{共享物理页 \code{PA\_old}（4 KiB）}\\[2pt]{\scriptsize \code{refcount = 2}（数据零拷贝共享）}};
 
-    % Right: After Split + Sole Owner
-    \node[font=\sffamily\bfseries\small, color=DarkGreen] at (12.4, 5.2) {(2) 分裂新页 + 父进程独享原地升级};
-    \node[hwboxnode, minimum width=2.5cm] (ppt2) at (10.5, 3.8) {父进程 PTE\\{\scriptsize 后续写见 \code{ref==1}}\\ {\scriptsize \textbf{原地置 \code{W=1}, 零拷贝}}};
-    \node[usernode, minimum width=2.5cm] (cpt2) at (14.3, 3.8) {子进程 PTE\\{\scriptsize \code{V|U|R|\textbf{W}, COW=0}}};
-    \node[kernnode, minimum width=2.5cm, minimum height=1.1cm] (pa2a) at (10.5, 1.5) {\textbf{\code{PA\_old}}\\ {\scriptsize \code{refcount: 2 $\to$ 1}}};
-    \node[hwboxnode, minimum width=2.5cm, minimum height=1.1cm] (pa2b) at (14.3, 1.5) {\textbf{\code{PA\_new}}\\ {\scriptsize \code{memcpy} 4 KiB}\\{\scriptsize \code{refcount = 1}}};
+    \draw[vecarrow] (ppt1.south) -- ([xshift=-1.7cm]pa1.north);
+    \draw[vecarrow, draw=BorderAmber!90!black] (cpt1.south) -- ([xshift=1.7cm]pa1.north);
+    \node[font=\scriptsize\sffamily, color=SlateText] at (7.7, 7.28) {\code{tlb\_shootdown\_mask()} 清除多核旧可写 TLB};
+
+    % ================= Middle Trigger =================
+    \node[warnnode, minimum width=10.6cm, minimum height=1.15cm, align=center] (fault) at (7.7, 5.80) {%
+        \textbf{子进程写入触发 Store Page Fault（\code{scause = 15}）}\\[2pt]
+        {\scriptsize 检测到 \code{old\_page->refcount == 2 > 1} $\Rightarrow$ 执行写时复制（COW）分裂}};
+    \draw[redarrow] (7.7, 6.95) -- (fault.north);
+    \draw[redarrow] (fault.south) -- (7.7, 4.70);
+
+    % ================= Bottom Panel: (2) Split + Sole-Owner Fast Path =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, -0.55) rectangle (15.4, 4.70);
+    \node[font=\sffamily\bfseries\small, color=DarkGreen, anchor=north west] at (0.3, 4.50) {(2) 缺页分裂新页 + 父进程独享原地升级};
+
+    \node[hwboxnode, minimum width=5.6cm, minimum height=1.25cm] (ppt2) at (3.5, 3.15) {\textbf{父进程 PTE}\\[2pt]{\scriptsize 后续写见 \code{ref == 1}：\textbf{原地置 \code{W=1}，零拷贝}}};
+    \node[usernode, minimum width=5.6cm, minimum height=1.25cm] (cpt2) at (11.9, 3.15) {\textbf{子进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{W}, COW = 0}（改指新页）}};
+    \node[kernnode, minimum width=4.6cm, minimum height=1.25cm] (pa2a) at (3.5, 0.85) {\textbf{原物理页 \code{PA\_old}}\\[2pt]{\scriptsize \code{refcount: 2 $\to$ 1}}};
+    \node[hwboxnode, minimum width=4.6cm, minimum height=1.25cm] (pa2b) at (11.9, 0.85) {\textbf{新物理页 \code{PA\_new}}\\[2pt]{\scriptsize \code{memcpy} 4 KiB，\code{refcount = 1}}};
+
     \draw[vecarrow] (ppt2.south) -- (pa2a.north);
     \draw[vecarrow, draw=BorderAmber!90!black] (cpt2.south) -- (pa2b.north);
-    \draw[dasharrow] (pa2a.east) -- node[above, font=\scriptsize\sffamily] {复制} (pa2b.west);
-    \node[font=\scriptsize\sffamily, color=DarkGreen] at (12.4, 0.3) {先改子 \code{*pte} 指向 \code{PA\_new}，再 \code{put\_page(PA\_old)}};
+    \draw[dasharrow] (pa2a.east) -- node[above=3pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{memcpy} 4 KiB 整页复制} (pa2b.west);
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen] at (7.7, -0.18) {安全顺序：先改子 \code{*pte} 指向 \code{PA\_new}，再 \code{put\_page(PA\_old)}};
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{写时复制（COW \code{fork}）从共享只读页到缺页分裂与 \code{refcount==1} 独享快路径的演化}
 \label{fig:cow-fork}
 \end{figure}
@@ -487,32 +527,48 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Top: 4-Layer VFS chain
-    \node[usernode, minimum width=2.3cm] (fdt) at (0, 4.35) {\textbf{\code{FdTable}}\\ {\scriptsize \code{fd[0..63]}}};
-    \node[hwboxnode, minimum width=2.8cm] (file) at (3.2, 4.35) {\textbf{Layer 1: \code{File}}\\ {\scriptsize \code{offset / flags / fops}}};
-    \node[kernnode, minimum width=3.5cm] (dentry) at (7.0, 4.35) {\textbf{Layer 2: \code{Dentry}}\\ {\scriptsize \code{d\_seq} (RCU-walk) / \code{mounted}}\\ {\scriptsize \code{inode==null} $\Rightarrow$ 负缓存}};
-    \node[hwboxnode, minimum width=3.2cm] (inode) at (12.1, 4.35) {\textbf{Layer 3: \code{Inode}}\\ {\scriptsize \code{ino / nlink / iops}}\\ {\scriptsize \code{cached\_pages}}};
-    \node[graynode, minimum width=3.2cm] (pc) at (12.1, 2.2) {\textbf{Unified Page Cache}\\ {\scriptsize 4 KiB \code{CachedPage}}\\ {\scriptsize 全局 LRU + 脏页回写}};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[basebox/.append style={inner xsep=9pt, inner ysep=6pt}]
+    % ================= Row 1: 4-Layer VFS Object Chain =================
+    \node[usernode, minimum width=2.2cm, minimum height=1.45cm] (fdt) at (1.1, 6.2) {%
+        \textbf{\code{FdTable}}\\[2pt]{\scriptsize \code{fd[0..63]}}};
+    \node[hwboxnode, minimum width=3.1cm, minimum height=1.45cm] (file) at (4.55, 6.2) {%
+        \textbf{Layer 1: \code{File}}\\[2pt]{\scriptsize \code{offset / flags}}\\ {\scriptsize \code{fops}}};
+    \node[kernnode, minimum width=4.0cm, minimum height=1.45cm] (dentry) at (9.00, 6.2) {%
+        \textbf{Layer 2: \code{Dentry}}\\[2pt]{\scriptsize \code{d\_seq} (RCU) / \code{mounted}}\\ {\scriptsize \code{inode==null} $\Rightarrow$ 负缓存}};
+    \node[hwboxnode, minimum width=3.4cm, minimum height=1.45cm] (inode) at (14.45, 6.2) {%
+        \textbf{Layer 3: \code{Inode}}\\[2pt]{\scriptsize \code{ino / nlink / iops}}\\ {\scriptsize \code{cached\_pages}}};
 
     \draw[vecarrow] (fdt.east) -- (file.west);
     \draw[vecarrow] (file.east) -- (dentry.west);
-    \draw[vecarrow] (dentry.east) -- node[above, font=\scriptsize\sffamily] {128 桶 Dcache} (inode.west);
-    \draw[vecarrow] (inode.south) -- node[right, font=\scriptsize\sffamily] {\code{g\_page\_cache\_fops}} (pc.north);
+    \draw[vecarrow] (dentry.east) -- node[above=3pt, font=\scriptsize\sffamily, align=center, fill=white, inner sep=2pt] {128 桶\\Dcache} (inode.west);
 
-    % Bottom: Mount Tree (Layer 4 Superblocks)
-    \node[kernnode, minimum width=3.4cm] (root) at (4.5, 2.25) {\textbf{Layer 4: \code{Superblock} \code{/}}\\ {\scriptsize \code{tmpfs} 根内存文件系统}};
-    \node[hwboxnode, minimum width=2.7cm] (proc) at (0.4, 0.25) {\textbf{\code{/proc}}\\ {\scriptsize \code{procfs} 动态状态}};
-    \node[usernode, minimum width=3.4cm] (mnt) at (4.5, 0.25) {\textbf{\code{/mnt}}\\ {\scriptsize \code{minifs} + JBD2 WAL}\\ {\scriptsize $\to$ VirtIO-Blk DMA}};
-    \node[warnnode, minimum width=3.9cm] (ovl) at (9.3, 0.25) {\textbf{\code{/overlay}}\\ {\scriptsize \code{overlayfs}}\\ {\scriptsize \code{/lower} (RO) + \code{/upper} (RW)}};
+    % ================= Row 2: Superblock & Page Cache =================
+    \node[kernnode, minimum width=4.6cm, minimum height=1.30cm] (root) at (6.0, 3.15) {%
+        \textbf{Layer 4: \code{Superblock} \code{/}}\\[2pt]{\scriptsize \code{tmpfs} 根内存文件系统}};
+    \node[graynode, minimum width=3.4cm, minimum height=1.45cm] (pc) at (14.45, 3.15) {%
+        \textbf{Unified Page Cache}\\[2pt]{\scriptsize 4 KiB \code{CachedPage}}\\ {\scriptsize 全局 LRU + 脏页回写}};
 
-    \draw[vecarrow] (dentry.south) -- node[right, font=\scriptsize\sffamily] {\code{follow\_mount()}} (root.north);
-    \draw[vecarrow] (root.south west) -- node[above left, font=\tiny\sffamily] {\code{mounted}} (proc.north);
-    \draw[vecarrow] (root.south) -- node[right, font=\tiny\sffamily] {\code{mounted}} (mnt.north);
-    \draw[vecarrow] (root.south east) -- node[above right, font=\tiny\sffamily] {\code{mounted}} (ovl.north);
+    \draw[vecarrow] (dentry.south) -- (9.00, 4.65) -- node[above=2pt, font=\scriptsize\sffamily, fill=white, inner sep=2pt] {\code{follow\_mount()}} (6.0, 4.65) -- (root.north);
+    \draw[vecarrow] (inode.south) -- node[left=4pt, font=\scriptsize\sffamily, fill=white, inner sep=2pt] {\code{g\_page\_cache\_fops}} (pc.north);
+
+    % ================= Row 3: Mount Tree Leaves =================
+    \node[hwboxnode, minimum width=3.4cm, minimum height=1.35cm] (proc) at (1.7, 0.20) {%
+        \textbf{\code{/proc}}\\[2pt]{\scriptsize \code{procfs} 动态状态}};
+    \node[usernode, minimum width=4.1cm, minimum height=1.35cm] (mnt) at (6.0, 0.20) {%
+        \textbf{\code{/mnt}}\\[2pt]{\scriptsize \code{minifs} + JBD2 WAL}\\ {\scriptsize $\to$ VirtIO-Blk DMA}};
+    \node[warnnode, minimum width=4.7cm, minimum height=1.35cm] (ovl) at (11.3, 0.20) {%
+        \textbf{\code{/overlay}}\\[2pt]{\scriptsize \code{overlayfs}}\\ {\scriptsize \code{/lower} (RO) + \code{/upper} (RW)}};
+
+    % Orthogonal mount bus
+    \draw[NavyMid, line width=0.95pt] (root.south) -- (6.0, 1.72);
+    \draw[vecarrow] (6.0, 1.72) -| (proc.north);
+    \draw[vecarrow] (6.0, 1.72) -- (mnt.north);
+    \draw[vecarrow] (6.0, 1.72) -| (ovl.north);
+    \node[font=\scriptsize\sffamily, color=NavyMid, fill=white, inner sep=2pt] at (3.85, 1.72) {\code{d->mounted}};
+    \node[font=\scriptsize\sffamily, color=NavyMid, fill=white, inner sep=2pt] at (8.65, 1.72) {\code{d->mounted}};
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{四层 VFS 对象解耦、统一 Page Cache 与多文件系统挂载树（\code{follow\_mount} 跨界穿越）}
 \label{fig:vfs-mount}
 \end{figure}
@@ -537,36 +593,57 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Top: VirtIO-Blk 3-descriptor DMA chain
-    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=west] at (-0.2, 5.65) {A. VirtIO-Blk 三描述符 DMA 链与硬件内存屏障};
-    \node[hwboxnode, minimum width=2.8cm] (d0) at (1.3, 4.6) {\code{desc[0]} Header\\{\scriptsize \code{VirtioBlkReq} 16B}\\{\scriptsize \code{FLAGS = NEXT}}};
-    \node[kernnode, minimum width=3.2cm] (d1) at (5.2, 4.6) {\code{desc[1]} Data\\{\scriptsize 4 KiB \code{g\_dma\_buf}}\\{\scriptsize \code{NEXT | (READ? WRITE)}}};
-    \node[usernode, minimum width=2.7cm] (d2) at (9.1, 4.6) {\code{desc[2]} Status\\{\scriptsize 1B \code{g\_req\_status}}\\{\scriptsize \code{WRITE} (0=OK)}};
-    \node[warnnode, minimum width=2.9cm] (bell) at (13.8, 4.6) {\code{REG\_QUEUE\_NOTIFY}\\{\scriptsize 敲门铃启动 DMA}\\{\scriptsize 轮询 \code{Used} 环}};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[basebox/.append style={inner xsep=9pt, inner ysep=6pt}]
+    % ================= Panel (a): VirtIO-Blk 3-Descriptor DMA Chain =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 11.15) rectangle (16.5, 14.25);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 14.05) {(a) VirtIO-Blk 三描述符 DMA 链与硬件内存屏障};
+
+    \node[hwboxnode, minimum width=3.1cm, minimum height=1.55cm] (d0) at (1.90, 12.35) {\textbf{\code{desc[0]} Header}\\[2pt]{\scriptsize \code{VirtioBlkReq} 16 B}\\{\scriptsize \code{FLAGS = NEXT}}};
+    \node[kernnode, minimum width=3.5cm, minimum height=1.55cm] (d1) at (5.80, 12.35) {\textbf{\code{desc[1]} Data}\\[2pt]{\scriptsize 4 KiB \code{g\_dma\_buf}}\\{\scriptsize \code{NEXT | (READ? WRITE)}}};
+    \node[usernode, minimum width=3.0cm, minimum height=1.55cm] (d2) at (9.65, 12.35) {\textbf{\code{desc[2]} Status}\\[2pt]{\scriptsize 1 B \code{g\_req\_status}}\\{\scriptsize \code{WRITE} (0=OK)}};
+    \node[warnnode, minimum width=3.2cm, minimum height=1.55cm] (bell) at (14.55, 12.35) {\textbf{\code{REG\_QUEUE\_NOTIFY}}\\[2pt]{\scriptsize 敲门铃启动 DMA}\\{\scriptsize 轮询 \code{Used} 环}};
     \draw[vecarrow] (d0.east) -- (d1.west);
     \draw[vecarrow] (d1.east) -- (d2.west);
-    \draw[redarrow] (d2.east) -- node[above, font=\scriptsize\sffamily, color=DarkRed, align=center] {\code{fence\_iorw}\\\code{\_iorw()}} (bell.west);
+    \draw[redarrow] (d2.east) -- node[above=3pt, font=\scriptsize\sffamily, color=DarkRed, align=center, fill=CodeBg!25, inner sep=2pt] {\code{fence\_iorw}\\\code{\_iorw()}} (bell.west);
 
-    % Bottom-left: WAL 3-Phase Commit
-    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=west] at (-0.2, 3.15) {B. WAL 原子提交点与 \code{crash\_after\_writes(4)} 重放};
-    \node[hwboxnode, minimum width=2.0cm, minimum height=1.25cm] (w1) at (0.9, 1.9) {\textbf{Phase 1}\\{\scriptsize Write 1: \code{TxHdr}}\\{\scriptsize Write 2: \code{Data}}};
-    \node[kernnode, minimum width=2.15cm, minimum height=1.25cm] (w2) at (3.65, 1.9) {\textbf{Phase 2}\\{\scriptsize Write 3: \code{TxCommit}}\\{\scriptsize + \textbf{CRC32}}};
-    \node[graynode, minimum width=2.3cm, minimum height=1.25cm] (w3) at (6.6, 1.9) {\textbf{Phase 3}\\{\scriptsize Write 4: Checkpoint}\\{\scriptsize 目标块 \code{200} $\leftarrow$ \code{0x99}}};
+    % ================= Panel (b): WAL 3-Phase Commit & Crash Injection =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 5.35) rectangle (16.5, 10.05);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 9.85) {(b) WAL 三阶段原子提交点与 \code{crash\_after\_writes(4)} 故障注入重放};
+
+    \node[hwboxnode, minimum width=3.8cm, minimum height=1.55cm] (w1) at (2.35, 7.60) {\textbf{Phase 1（顺序写日志）}\\[2pt]{\scriptsize Write 1: \code{TxHeader}}\\{\scriptsize Write 2: \code{Data} 镜像}};
+    \node[kernnode, minimum width=3.8cm, minimum height=1.55cm] (w2) at (7.40, 7.60) {\textbf{Phase 2（原子提交点）}\\[2pt]{\scriptsize Write 3: \code{TxCommit}}\\{\scriptsize 含校验 \textbf{CRC32}}};
+    \node[graynode, minimum width=4.2cm, minimum height=1.55cm] (w3) at (13.85, 7.60) {\textbf{Phase 3（Checkpoint）}\\[2pt]{\scriptsize Write 4: 写回真实块}\\{\scriptsize 目标块 \code{200} $\leftarrow$ \code{0x99}}};
     \draw[vecarrow] (w1.east) -- (w2.west);
     \draw[vecarrow] (w2.east) -- (w3.west);
-    \draw[BorderRed, line width=1.1pt, dashed] (5.05, 0.75) -- (5.05, 2.95);
-    \node[font=\scriptsize\sffamily\bfseries, color=DarkRed, align=center] at (3.85, 0.25) {第 4 次写掉电注入！Commit 已落盘\\开机 \code{journal::replay()} 幂等恢复 \code{0x99}};
 
-    % Bottom-right: OverlayFS
-    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=west] at (8.7, 3.15) {C. OverlayFS Copy-Up 与 Whiteout};
-    \node[graynode, minimum width=2.45cm, minimum height=1.45cm, align=left] (low) at (10.0, 1.85) {\textbf{\code{/lower} (RO)}\\{\scriptsize \code{base.txt} ("v1")}\\{\scriptsize \code{old.txt} ("bye")}};
-    \node[usernode, minimum width=2.75cm, minimum height=1.45cm, align=left] (upp) at (13.9, 1.85) {\textbf{\code{/upper} (RW)}\\{\scriptsize \code{base.txt} ("v2")}\\{\scriptsize \code{.wh.old.txt} (白化)}};
-    \draw[redarrow] ([yshift=2mm]low.east) -- node[above, font=\scriptsize\sffamily, color=DarkRed] {\code{copy\_up}} ([yshift=2mm]upp.west);
-    \node[kernnode, minimum width=6.4cm, font=\scriptsize\sffamily, align=center] (ovlview) at (12.0, 0.25) {\textbf{\code{/overlay} 联合视图}：\code{base.txt}="v2"（可写），\\ \code{old.txt} 已白化隐藏，只读 \code{/lower} 纤尘不染};
+    % Spacious crash injection line in the 2.45cm gap between w2 (east=9.3) and w3 (west=11.75)
+    \draw[BorderRed, line width=1.2pt, dashed] (10.52, 6.45) -- (10.52, 8.75);
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkRed, fill=SoftRed, draw=BorderRed!70, rounded corners=3pt, inner xsep=5pt, inner ysep=2pt] at (10.52, 8.95) {第 4 次写掉电注入};
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkRed] at (8.25, 5.85) {Commit 已持久化落盘 $\Rightarrow$ 开机 \code{journal::replay()} 校验 CRC32 后幂等恢复 \code{0x99}};
+
+    % ================= Panel (c): OverlayFS Copy-Up & Whiteout =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, -0.55) rectangle (16.5, 4.25);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 4.05) {(c) OverlayFS Copy-Up 与 Whiteout 联合视图};
+
+    \node[graynode, minimum width=5.2cm, minimum height=1.60cm, align=left] (low) at (3.15, 2.50) {%
+        \textbf{\code{/lower}（只读基础层 RO）}\\[2pt]
+        {\scriptsize \code{base.txt} = "v1"}\\
+        {\scriptsize \code{old.txt} \ = "bye"}};
+    \node[usernode, minimum width=5.2cm, minimum height=1.60cm, align=left] (upp) at (13.35, 2.50) {%
+        \textbf{\code{/upper}（可写叠加层 RW）}\\[2pt]
+        {\scriptsize \code{base.txt} = "v2"（覆写）}\\
+        {\scriptsize \code{.wh.old.txt}（Whiteout 白化）}};
+
+    \draw[redarrow] ([yshift=4mm]low.east) -- node[above=2pt, font=\scriptsize\sffamily, color=DarkRed, fill=CodeBg!25, inner sep=2pt] {写入触发 \code{copy\_up()}} ([yshift=4mm]upp.west);
+    \draw[dasharrow] ([yshift=-4mm]low.east) -- node[below=2pt, font=\scriptsize\sffamily, color=SlateText, fill=CodeBg!25, inner sep=2pt] {删除生成 \code{.wh.<name>}} ([yshift=-4mm]upp.west);
+
+    \node[kernnode, minimum width=15.5cm, minimum height=1.05cm, align=center] (ovlview) at (8.25, 0.30) {%
+        \textbf{\code{/overlay} 联合视图}：\code{base.txt} = "v2"（可写，来自 upper），\code{old.txt} 已白化隐藏，只读 \code{/lower} 纤尘不染};
+    \draw[vecarrow] (low.south) -- (low.south |- ovlview.north);
+    \draw[vecarrow] (upp.south) -- (upp.south |- ovlview.north);
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{VirtIO-Blk 三描述符 DMA、WAL 原子提交故障注入点与 OverlayFS Copy-Up/Whiteout 机制}
 \label{fig:vfs-wal-ovl}
 \end{figure}
@@ -632,47 +709,53 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Stage 0: App Payload
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.2, 4.2) {App \code{put\_bytes()}};
-    \node[memcell, fill=CodeBg, minimum width=5.0cm, anchor=west] (s0h) at (0, 4.2) {\code{headroom = 128 B} (\code{0..127})};
-    \node[memcell, fill=SoftAmber, minimum width=4.6cm, anchor=west] (s0p) at (5.0, 4.2) {Application Payload ($N$ B)};
-    \node[memcell, fill=CodeBg, minimum width=2.6cm, anchor=west] (s0t) at (9.6, 4.2) {\code{tailroom}};
-    \draw[redarrow] (5.0, 4.95) node[above, font=\scriptsize\ttfamily, color=DarkRed] {data} -- (5.0, 4.55);
-    \draw[vecarrow] (9.6, 4.95) node[above, font=\scriptsize\ttfamily, color=NavyMid] {tail} -- (9.6, 4.55);
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    skcell/.style={
+        memcell, minimum height=0.84cm, inner xsep=4pt, inner ysep=4pt,
+        font=\ttfamily\scriptsize, anchor=west
+    }
+]
+    % Stage 0: App Payload (y = 6.0)
+    \node[font=\footnotesize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.35, 6.0) {App \code{put\_bytes()}};
+    \node[skcell, fill=CodeBg, minimum width=6.4cm] at (0, 6.0) {\code{headroom = 128 B} (\code{0..127})};
+    \node[skcell, fill=SoftAmber, minimum width=4.4cm] at (6.4, 6.0) {Application Payload ($N$ B)};
+    \node[skcell, fill=CodeBg, minimum width=2.2cm] at (10.8, 6.0) {\code{tailroom}};
+    \draw[redarrow] (6.4, 7.08) node[above=2pt, font=\scriptsize\ttfamily\bfseries, color=DarkRed] {data} -- (6.4, 6.45);
+    \draw[vecarrow] (10.8, 7.08) node[above=2pt, font=\scriptsize\ttfamily\bfseries, color=NavyMid] {tail} -- (10.8, 6.45);
 
-    % Stage 1: L4 TCP/UDP push
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.2, 3.0) {L4 \code{push(20 / 8)}};
-    \node[memcell, fill=CodeBg, minimum width=3.6cm, anchor=west] at (0, 3.0) {\code{108 B}};
-    \node[memcell, fill=SoftGreen, minimum width=1.4cm, anchor=west] at (3.6, 3.0) {\textbf{TCP 20B}};
-    \node[memcell, fill=SoftAmber, minimum width=4.6cm, anchor=west] at (5.0, 3.0) {Application Payload ($N$ B)};
-    \node[memcell, fill=CodeBg, minimum width=2.6cm, anchor=west] at (9.6, 3.0) {\code{tailroom}};
-    \draw[redarrow] (5.0, 3.85) -- node[below right, font=\tiny\sffamily, color=DarkRed] {\code{data-=20}} (3.6, 3.35);
+    % Stage 1: L4 TCP/UDP push (y = 4.1)
+    \node[font=\footnotesize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.35, 4.1) {L4 \code{push(20 / 8)}};
+    \node[skcell, fill=CodeBg, minimum width=4.6cm] at (0, 4.1) {\code{108 B}};
+    \node[skcell, fill=SoftGreen, minimum width=1.8cm] at (4.6, 4.1) {\textbf{TCP 20B}};
+    \node[skcell, fill=SoftAmber, minimum width=4.4cm] at (6.4, 4.1) {Application Payload ($N$ B)};
+    \node[skcell, fill=CodeBg, minimum width=2.2cm] at (10.8, 4.1) {\code{tailroom}};
+    \draw[redarrow] (6.4, 5.55) -- node[midway, font=\scriptsize\ttfamily, color=DarkRed, fill=white, inner sep=2pt] {data -= 20} (4.6, 4.55);
 
-    % Stage 2: L3 IPv4 push
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.2, 1.8) {L3 \code{push(20)}};
-    \node[memcell, fill=CodeBg, minimum width=2.2cm, anchor=west] at (0, 1.8) {\code{88 B}};
-    \node[memcell, fill=SoftBlue, minimum width=1.4cm, anchor=west] at (2.2, 1.8) {\textbf{IPv4 20B}};
-    \node[memcell, fill=SoftGreen, minimum width=1.4cm, anchor=west] at (3.6, 1.8) {\textbf{TCP 20B}};
-    \node[memcell, fill=SoftAmber, minimum width=4.6cm, anchor=west] at (5.0, 1.8) {Application Payload ($N$ B)};
-    \node[memcell, fill=CodeBg, minimum width=2.6cm, anchor=west] at (9.6, 1.8) {\code{tailroom}};
-    \draw[redarrow] (3.6, 2.65) -- node[below right, font=\tiny\sffamily, color=DarkRed] {\code{data-=20}} (2.2, 2.15);
+    % Stage 2: L3 IPv4 push (y = 2.2)
+    \node[font=\footnotesize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.35, 2.2) {L3 \code{push(20)}};
+    \node[skcell, fill=CodeBg, minimum width=2.8cm] at (0, 2.2) {\code{88 B}};
+    \node[skcell, fill=SoftBlue, minimum width=1.8cm] at (2.8, 2.2) {\textbf{IPv4 20B}};
+    \node[skcell, fill=SoftGreen, minimum width=1.8cm] at (4.6, 2.2) {\textbf{TCP 20B}};
+    \node[skcell, fill=SoftAmber, minimum width=4.4cm] at (6.4, 2.2) {Application Payload ($N$ B)};
+    \node[skcell, fill=CodeBg, minimum width=2.2cm] at (10.8, 2.2) {\code{tailroom}};
+    \draw[redarrow] (4.6, 3.65) -- node[midway, font=\scriptsize\ttfamily, color=DarkRed, fill=white, inner sep=2pt] {data -= 20} (2.8, 2.65);
 
-    % Stage 3: L2 Ethernet push
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.2, 0.6) {L2 \code{push(14)}};
-    \node[memcell, fill=CodeBg, minimum width=1.0cm, anchor=west] at (0, 0.6) {\code{74B}};
-    \node[memcell, fill=SoftRed, minimum width=1.2cm, anchor=west] at (1.0, 0.6) {\textbf{Eth 14B}};
-    \node[memcell, fill=SoftBlue, minimum width=1.4cm, anchor=west] at (2.2, 0.6) {\textbf{IPv4 20B}};
-    \node[memcell, fill=SoftGreen, minimum width=1.4cm, anchor=west] at (3.6, 0.6) {\textbf{TCP 20B}};
-    \node[memcell, fill=SoftAmber, minimum width=4.6cm, anchor=west] at (5.0, 0.6) {Application Payload ($N$ B)};
-    \node[memcell, fill=CodeBg, minimum width=2.6cm, anchor=west] at (9.6, 0.6) {\code{tailroom}};
-    \draw[redarrow] (2.2, 1.45) -- node[below right, font=\tiny\sffamily, color=DarkRed] {\code{data-=14}} (1.0, 0.95);
+    % Stage 3: L2 Ethernet push (y = 0.3)
+    \node[font=\footnotesize\sffamily\bfseries, color=NavyMid, anchor=east] at (-0.35, 0.3) {L2 \code{push(14)}};
+    \node[skcell, fill=CodeBg, minimum width=1.2cm] at (0, 0.3) {\code{74 B}};
+    \node[skcell, fill=SoftRed, minimum width=1.6cm] at (1.2, 0.3) {\textbf{Eth 14B}};
+    \node[skcell, fill=SoftBlue, minimum width=1.8cm] at (2.8, 0.3) {\textbf{IPv4 20B}};
+    \node[skcell, fill=SoftGreen, minimum width=1.8cm] at (4.6, 0.3) {\textbf{TCP 20B}};
+    \node[skcell, fill=SoftAmber, minimum width=4.4cm] at (6.4, 0.3) {Application Payload ($N$ B)};
+    \node[skcell, fill=CodeBg, minimum width=2.2cm] at (10.8, 0.3) {\code{tailroom}};
+    \draw[redarrow] (2.8, 1.75) -- node[midway, font=\scriptsize\ttfamily, color=DarkRed, fill=white, inner sep=2pt] {data -= 14} (1.2, 0.75);
 
     % RX reverse arrow
-    \draw[vecarrow, line width=1.1pt, draw=DarkGreen] (1.0, -0.25) -- node[below, font=\scriptsize\sffamily\bfseries, color=DarkGreen] {RX 接收逆向路径：\code{eth\_input} \code{pull(14)} $\to$ \code{ipv4\_input} \code{pull(ihl)} $\to$ \code{tcp/udp\_input} \code{pull(20/8)}（全程 $O(1)$ 零拷贝）} (5.0, -0.25);
+    \draw[vecarrow, line width=1.15pt, draw=DarkGreen] (1.2, -0.75) -- (6.4, -0.75);
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen, anchor=north] at (5.4, -0.95) {RX 接收逆向路径：\code{eth\_input} \code{pull(14)} $\to$ \code{ipv4\_input} \code{pull(ihl)} $\to$ \code{tcp/udp\_input} \code{pull(20/8)}（全程 $O(1)$ 零拷贝）};
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{\code{SkBuff}（\code{CAPACITY=1800}, \code{HEADROOM=128}）零拷贝逐层封装（\code{push}）与剥离（\code{pull}）}
 \label{fig:skbuff}
 \end{figure}
@@ -689,55 +772,58 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}
-    % Background phase bands
-    \fill[SoftBlue!70, rounded corners=3pt] (-1.6, 5.0) rectangle (14.2, 7.65);
-    \fill[SoftGreen!70, rounded corners=3pt] (-1.6, 2.75) rectangle (14.2, 4.88);
-    \fill[SoftAmber!75, rounded corners=3pt] (-1.6, -0.35) rectangle (14.2, 2.6);
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=8pt, inner ysep=5pt},
+    statepill/.style={font=\scriptsize\sffamily, inner xsep=6pt, inner ysep=3.5pt, rounded corners=3.5pt, align=center}
+]
+    % Background phase bands (wide enough to enclose all state pills cleanly!)
+    \fill[SoftBlue!65, rounded corners=4pt] (-2.2, 8.35) rectangle (13.6, 12.25);
+    \fill[SoftGreen!65, rounded corners=4pt] (-2.2, 5.05) rectangle (13.6, 8.15);
+    \fill[SoftAmber!70, rounded corners=4pt] (-2.2, -0.45) rectangle (13.6, 4.85);
 
-    \node[font=\scriptsize\sffamily\bfseries, color=NavyMid, rotate=90] at (-1.2, 6.32) {三次握手};
-    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen, rotate=90] at (-1.2, 3.82) {流式传输};
-    \node[font=\scriptsize\sffamily\bfseries, color=DarkAmber, rotate=90] at (-1.2, 1.12) {四次挥手};
+    \node[font=\footnotesize\sffamily\bfseries, color=NavyMid, rotate=90] at (-1.70, 10.30) {三次握手};
+    \node[font=\footnotesize\sffamily\bfseries, color=DarkGreen, rotate=90] at (-1.70, 6.60) {流式传输};
+    \node[font=\footnotesize\sffamily\bfseries, color=DarkAmber, rotate=90] at (-1.70, 2.20) {四次挥手};
 
     % Lifelines
-    \node[hwboxnode, minimum width=3.0cm] (cl) at (2.2, 8.3) {\textbf{客户端 Socket}\\{\scriptsize 初始 \code{CLOSED}}};
-    \node[kernnode, minimum width=3.0cm] (sv) at (9.4, 8.3) {\textbf{服务端 Socket}\\{\scriptsize 初始 \code{LISTEN}}};
-    \draw[NavyMid, line width=1pt] (2.2, 7.75) -- (2.2, -0.2);
-    \draw[DarkGreen, line width=1pt] (9.4, 7.75) -- (9.4, -0.2);
+    \node[hwboxnode, minimum width=3.4cm, minimum height=1.1cm] (cl) at (2.4, 13.15) {\textbf{客户端 Socket}\\[2pt]{\scriptsize 初始 \code{CLOSED}}};
+    \node[kernnode, minimum width=3.4cm, minimum height=1.1cm] (sv) at (9.4, 13.15) {\textbf{服务端 Socket}\\[2pt]{\scriptsize 初始 \code{LISTEN}}};
+    \draw[NavyMid, line width=1.1pt] (2.4, 12.55) -- (2.4, -0.25);
+    \draw[DarkGreen, line width=1.1pt] (9.4, 12.55) -- (9.4, -0.25);
 
-    % Phase 1: 3-Way Handshake
-    \node[usernode, font=\tiny\sffamily, anchor=east] at (1.9, 7.2) {\code{SYN\_SENT}};
-    \draw[vecarrow] (2.2, 7.2) -- node[above, font=\scriptsize\ttfamily, sloped] {1. SYN (seq=1000)} (9.4, 6.65);
-    \node[kernnode, font=\tiny\sffamily, anchor=west] at (9.7, 6.65) {\code{SYN\_RCVD} (新建 child)};
+    % ================= Phase 1: 3-Way Handshake =================
+    \node[usernode, statepill, anchor=east] at (2.05, 11.70) {\code{SYN\_SENT}};
+    \draw[vecarrow] (2.4, 11.70) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {1. SYN (seq=1000)} (9.4, 11.10);
+    \node[kernnode, statepill, anchor=west] at (9.75, 11.15) {\code{SYN\_RCVD}\\{\scriptsize (新建 child)}};
 
-    \draw[vecarrow, draw=DarkGreen] (9.4, 6.35) -- node[above, font=\scriptsize\ttfamily, sloped] {2. SYN+ACK (seq=5000, ack=1001)} (2.2, 5.8);
-    \node[hwboxnode, font=\tiny\sffamily, anchor=east] at (1.9, 5.75) {\code{ESTABLISHED}};
+    \draw[vecarrow, draw=DarkGreen] (9.4, 10.35) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {2. SYN+ACK (seq=5000, ack=1001)} (2.4, 9.75);
+    \node[hwboxnode, statepill, anchor=east] at (2.05, 9.75) {\code{ESTABLISHED}};
 
-    \draw[vecarrow] (2.2, 5.6) -- node[above, font=\scriptsize\ttfamily, sloped] {3. ACK (seq=1001, ack=5001)} (9.4, 5.2);
-    \node[kernnode, font=\tiny\sffamily, anchor=west] at (9.7, 5.2) {\code{ESTABLISHED} (入 \code{accept\_queue})};
+    \draw[vecarrow] (2.4, 9.20) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {3. ACK (seq=1001, ack=5001)} (9.4, 8.70);
+    \node[kernnode, statepill, anchor=west] at (9.75, 8.95) {\code{ESTABLISHED}\\{\scriptsize (入 \code{accept\_queue})}};
 
-    % Phase 2: Data Transfer & Reno
-    \draw[vecarrow, line width=1.1pt] (2.2, 4.45) -- node[above, font=\scriptsize\sffamily] {\code{PSH+ACK} (写 \code{rx\_ring}, 唤醒 \code{poll\_wq})} (9.4, 4.15);
-    \draw[vecarrow, draw=DarkGreen, line width=1.1pt] (9.4, 3.65) -- node[above, font=\scriptsize\sffamily] {\code{ACK} (推进 \code{snd\_una}, Reno 增长 \code{cwnd}, 窗口通告)} (2.2, 3.3);
-    \node[font=\tiny\sffamily, color=DarkGreen] at (5.8, 2.95) {解锁 \code{s->lock} 后才发回 \code{ACK}，防 \code{127.0.0.1} 环回递归自死锁};
+    % ================= Phase 2: Data Transfer & Reno =================
+    \draw[vecarrow, line width=1.1pt] (2.4, 7.65) -- node[above=3pt, font=\scriptsize\sffamily] {\code{PSH+ACK}（写 \code{rx\_ring}，唤醒 \code{poll\_wq}）} (9.4, 7.25);
+    \draw[vecarrow, draw=DarkGreen, line width=1.1pt] (9.4, 6.45) -- node[above=3pt, font=\scriptsize\sffamily] {\code{ACK}（推进 \code{snd\_una}，Reno 增长 \code{cwnd}）} (2.4, 6.05);
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen, fill=white, rounded corners=3pt, inner xsep=6pt, inner ysep=2.5pt] at (5.9, 5.45) {解锁 \code{s->lock} 后才发回 \code{ACK}，防 \code{127.0.0.1} 环回递归自死锁};
 
-    % Phase 3: 4-Way Teardown
-    \node[warnnode, font=\tiny\sffamily, anchor=east] at (1.9, 2.25) {\code{FIN\_WAIT\_1}};
-    \draw[redarrow] (2.2, 2.25) -- node[above, font=\scriptsize\ttfamily, sloped] {1. FIN+ACK (FIN 消耗 1 序号)} (9.4, 1.8);
-    \node[usernode, font=\tiny\sffamily, anchor=west] at (9.7, 1.8) {\code{CLOSE\_WAIT} (\code{POLLHUP})};
+    % ================= Phase 3: 4-Way Teardown =================
+    \node[warnnode, statepill, anchor=east] at (2.05, 4.30) {\code{FIN\_WAIT\_1}};
+    \draw[redarrow] (2.4, 4.30) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {1. FIN+ACK (FIN 消耗 1 序号)} (9.4, 3.70);
+    \node[usernode, statepill, anchor=west] at (9.75, 3.75) {\code{CLOSE\_WAIT}\\{\scriptsize (\code{POLLHUP})}};
 
-    \draw[vecarrow, draw=DarkGreen] (9.4, 1.55) -- node[above, font=\scriptsize\ttfamily, sloped] {2. ACK (ack=fin\_seq+1)} (2.2, 1.15);
-    \node[usernode, font=\tiny\sffamily, anchor=east] at (1.9, 1.1) {\code{FIN\_WAIT\_2}};
+    \draw[vecarrow, draw=DarkGreen] (9.4, 2.95) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {2. ACK (ack=fin\_seq+1)} (2.4, 2.35);
+    \node[usernode, statepill, anchor=east] at (2.05, 2.40) {\code{FIN\_WAIT\_2}};
 
-    \node[warnnode, font=\tiny\sffamily, anchor=west] at (9.7, 0.85) {\code{LAST\_ACK}};
-    \draw[redarrow] (9.4, 0.85) -- node[above, font=\scriptsize\ttfamily, sloped] {3. FIN+ACK (服务端 \code{close})} (2.2, 0.4);
-    \node[hwboxnode, font=\tiny\sffamily, anchor=east] at (1.9, 0.35) {\code{TIME\_WAIT} $\to$ \code{CLOSED}};
+    \node[warnnode, statepill, anchor=west] at (9.75, 1.85) {\code{LAST\_ACK}};
+    \draw[redarrow] (9.4, 1.85) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {3. FIN+ACK (服务端 \code{close})} (2.4, 1.25);
+    \node[hwboxnode, statepill, anchor=east] at (2.05, 1.05) {\code{TIME\_WAIT}\\$\to$ \code{CLOSED}};
 
-    \draw[vecarrow] (2.2, 0.25) -- node[above, font=\scriptsize\ttfamily, sloped] {4. ACK} (9.4, -0.05);
-    \node[graynode, font=\tiny\sffamily, anchor=west] at (9.7, -0.05) {\code{CLOSED}};
+    \draw[vecarrow] (2.4, 0.50) -- node[above=2pt, font=\scriptsize\ttfamily, sloped] {4. ACK} (9.4, 0.00);
+    \node[graynode, statepill, anchor=west] at (9.75, 0.15) {\code{CLOSED}};
 \end{tikzpicture}%
-}
+\end{adjustbox}
 \caption{TCP 三次握手、滑动窗口流式传输与四次挥手完整 10 态状态机时序图}
 \label{fig:tcp-fsm}
 \end{figure}

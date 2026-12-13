@@ -46,37 +46,54 @@ struct PipeBuf {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=10mm]
-    % Left: Producers & WaitQueue
-    \node[hwboxnode, minimum width=3.5cm, minimum height=1.3cm] (src)
-        {\textbf{数据生产者}\\Pipe 写入 / TCP \code{tcp\_input}};
-    \node[kernnode, below=9mm of src, minimum width=3.5cm, minimum height=1.6cm] (wq)
-        {\textbf{目标 \code{WaitQueueHead}}\\\code{poll\_wq.wake\_all(POLLIN)}\\保留 \code{WaitEntry} 不摘除};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6.5pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2.5pt}
+]
+    % Tier 1: Producer -> Target WaitQueue -> O(1) Callback
+    \node[hwboxnode, minimum width=4.0cm, minimum height=1.35cm] (src) at (2.0, 0)
+        {\textbf{数据生产者}\\[2pt]Pipe 写入 / TCP \code{tcp\_input}};
+    \node[kernnode, minimum width=4.5cm, minimum height=1.55cm] (wq) at (7.9, 0)
+        {\textbf{目标 \code{WaitQueueHead}}\\[2pt]\code{poll\_wq.wake\_all(POLLIN)}\\保留 \code{WaitEntry} 不摘除};
+    \node[kernnode, minimum width=4.6cm, minimum height=1.55cm] (cb) at (14.1, 0)
+        {\textbf{\code{ep\_poll\_callback()}}\\[2pt]过滤 \code{interest | ERR | HUP}\\持 \code{ep->lock} 入队 \code{ready\_list}};
 
-    % Middle: Callback & EventPoll
-    \node[kernnode, right=14mm of wq, minimum width=3.8cm, minimum height=1.6cm] (cb)
-        {\textbf{\code{ep\_poll\_callback()}}\\过滤 \code{interest | ERR | HUP}\\持 \code{ep->lock} 入队 \code{ready\_list}};
-    \node[kernnode, above=9mm of cb, minimum width=3.8cm, minimum height=1.3cm] (rlist)
-        {\textbf{\code{EventPoll::ready\_list}}\\仅存放活跃 \code{EpItem}（$O(\text{ready})$）\\并唤醒 \code{ep->wq}};
+    % Tier 2: Ready List -> epoll_wait batch dispatch
+    \node[kernnode, minimum width=5.6cm, minimum height=1.5cm] (rlist) at (3.6, -3.5)
+        {\textbf{\code{EventPoll::ready\_list}}\\[2pt]仅存放活跃 \code{EpItem}（$O(\text{ready})$）\\并唤醒 \code{ep->wq}};
+    \node[usernode, minimum width=5.6cm, minimum height=1.5cm] (wait) at (13.0, -3.5)
+        {\textbf{\code{epoll\_wait()} 批量弹出}\\[2pt]解锁后调用 \code{fops->poll()}\\复查实时 \code{matched} 掩码};
 
-    % Right: epoll_wait & LT vs ET split
-    \node[usernode, right=14mm of rlist, minimum width=4.0cm, minimum height=1.5cm] (wait)
-        {\textbf{\code{epoll\_wait()} 批量弹出}\\解锁后调用 \code{fops->poll()}\\复查实时 \code{matched} 掩码};
-    \node[hwboxnode, below left=10mm and -16mm of wait, minimum width=3.2cm, minimum height=1.4cm] (lt)
-        {\textbf{LT（水平触发 · 闹钟）}\\只要仍有未读数据\\立即\textbf{重新插回} \code{ready\_list}};
-    \node[warnnode, below right=10mm and -16mm of wait, minimum width=3.2cm, minimum height=1.4cm] (et)
-        {\textbf{ET（边缘触发 · 门铃）}\\\textbf{绝不插回} \code{ready\_list}\\须等下次新边沿回调};
+    % Tier 3: LT vs ET split
+    \node[hwboxnode, minimum width=5.6cm, minimum height=1.55cm] (lt) at (3.6, -7.0)
+        {\textbf{LT（水平触发 · 闹钟模式）}\\[2pt]只要仍有未读数据\\立即\textbf{重新插回} \code{ready\_list}};
+    \node[warnnode, minimum width=5.6cm, minimum height=1.55cm] (et) at (13.0, -7.0)
+        {\textbf{ET（边缘触发 · 门铃模式）}\\[2pt]\textbf{绝不插回} \code{ready\_list}\\须等下次新数据触发边沿回调};
 
-    \draw[vecarrow] (src) -- node[right, font=\scriptsize\sffamily]{数据到达} (wq);
-    \draw[vecarrow] (wq) -- node[above, font=\scriptsize\sffamily]{$O(1)$ 回调} (cb);
-    \draw[vecarrow] (cb) -- node[right, font=\scriptsize\sffamily]{\code{push\_back}} (rlist);
-    \draw[vecarrow] (rlist) -- node[above, font=\scriptsize\sffamily]{拷贝至 \code{candidates[32]}} (wait);
-    \draw[vecarrow] (wait.south west) -- (lt.north);
-    \draw[redarrow] (wait.south east) -- (et.north);
-    \draw[dasharrow, bend left=22] (lt.west) to node[below, font=\scriptsize\sffamily]{下轮继续汇报} (rlist.south east);
-\end{tikzpicture}%
-}
+    % Tier 1 horizontal arrows
+    \draw[vecarrow] (src.east) -- node[above=3pt, lbl]{数据到达} (wq.west);
+    \draw[vecarrow] (wq.east) -- node[above=3pt, lbl]{$O(1)$ 回调} (cb.west);
+
+    % Tier 1 -> Tier 2 clean orthogonal routing
+    \draw[vecarrow, rounded corners=6pt]
+        (cb.south) -- ++(0, -0.95) -| node[pos=0.25, lbl]{\code{push\_back} 入就绪链} (rlist.north);
+
+    % Tier 2 horizontal arrow (3.8 cm gap!)
+    \draw[vecarrow] (rlist.east) -- node[above=3pt, lbl]{拷贝至 \code{candidates[32]}} (wait.west);
+
+    % Tier 2 -> Tier 3 branches (routed cleanly through center corridor, zero overlap!)
+    \draw[vecarrow, rounded corners=6pt]
+        ([xshift=-1.4cm]wait.south) -- ++(0, -0.95) -| (8.3, -7.0) -- (lt.east);
+    \node[lbl] at (9.4, -5.2) {默认水平触发（非 \code{EPOLLET}）};
+    \draw[redarrow]
+        ([xshift=0.6cm]wait.south) -- node[pos=0.5, lbl, text=DarkRed]{设 \code{EPOLLET}} ([xshift=0.6cm]et.north);
+
+    % LT re-enqueue feedback straight up to ready_list
+    \draw[dasharrow, line width=1.0pt]
+        (lt.north) -- node[pos=0.5, lbl]{下轮继续汇报（重插回）} (rlist.south);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{\code{epoll} 回调唤醒机制与 LT（闹钟模式）/ ET（门铃模式）重入队分水岭}
 \label{fig:epoll-callback}
 \end{figure}
@@ -131,33 +148,67 @@ for (usize i = 0; i < ncand; ++i) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=8mm]
-    % Top row: Traditional read + write
-    \node[graynode, minimum width=2.4cm, minimum height=1.1cm] (d1) {磁盘文件\\(\code{VirtIO-Blk})};
-    \node[kernnode, right=10mm of d1, minimum width=2.6cm, minimum height=1.1cm] (pc1) {内核 Page Cache\\(物理页缓存)};
-    \node[usernode, above right=8mm and 9mm of pc1, minimum width=2.8cm, minimum height=1.1cm] (ubuf) {用户态缓冲区\\(\code{read}/\code{write} 兜圈)};
-    \node[kernnode, right=38mm of pc1, minimum width=2.6cm, minimum height=1.1cm] (skb1) {TCP Socket\\(\code{SkBuff} 缓冲)};
-    \node[hwboxnode, right=10mm of skb1, minimum width=2.4cm, minimum height=1.1cm] (nic1) {网卡发送\\(\code{VirtIO-Net})};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=8pt, inner ysep=6pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=CodeBg!45, inner sep=2pt},
+    panel/.style={draw=CodeBorder, rounded corners=6pt, fill=CodeBg!45, line width=0.7pt}
+]
+    % ---- Panel (a): Traditional read + write ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=DarkRed] (ta) at (0, 4.35)
+        {(a) 传统 \code{read()} + \code{write()} 模式：4 次数据拷贝 + 4 次特权级切换};
 
-    \draw[vecarrow] (d1) -- node[above, font=\scriptsize]{DMA (1)} (pc1);
-    \draw[redarrow] (pc1.north) |- node[above left, font=\scriptsize, color=DarkRed]{CPU 拷贝 (2) + 态切换} (ubuf.west);
-    \draw[redarrow] (ubuf.east) -| node[above right, font=\scriptsize, color=DarkRed]{CPU 拷贝 (3) + 态切换} (skb1.north);
-    \draw[vecarrow] (skb1) -- node[above, font=\scriptsize]{DMA (4)} (nic1);
-    \node[font=\sffamily\bfseries\small, color=DarkRed, align=center, left=3mm of d1] (t1) {传统模式\\4 拷贝 + 4 切换};
+    \node[usernode, minimum width=4.0cm, minimum height=1.15cm] (ubuf) at (8.3, 2.85)
+        {\textbf{用户态缓冲区}\\(\code{read}/\code{write} 兜圈中转)};
 
-    % Bottom row: Zero-copy sendfile
-    \node[graynode, below=18mm of d1, minimum width=2.4cm, minimum height=1.1cm] (d2) {磁盘文件\\(\code{VirtIO-Blk})};
-    \node[kernnode, right=10mm of d2, minimum width=2.6cm, minimum height=1.1cm] (pc2) {内核 Page Cache\\(\code{cp->data\_pa})};
-    \node[kernnode, right=38mm of pc2, minimum width=2.6cm, minimum height=1.1cm] (skb2) {TCP Socket\\(\code{SkBuff} 缓冲)};
-    \node[hwboxnode, right=10mm of skb2, minimum width=2.4cm, minimum height=1.1cm] (nic2) {网卡发送\\(\code{VirtIO-Net})};
+    % User/Kernel separator inside Panel (a)
+    \draw[dashed, draw=SlateText!60, line width=0.75pt] (-0.05, 1.55) -- (16.65, 1.55);
+    \node[anchor=west, font=\scriptsize\sffamily, text=SlateText, fill=CodeBg!45, inner sep=2pt] at (0.0, 1.55) {用户态 / 内核态边界};
 
-    \draw[vecarrow] (d2) -- node[above, font=\scriptsize]{DMA (1)} (pc2);
-    \draw[vecarrow, line width=1.4pt, draw=DarkGreen] (pc2) -- node[above, font=\scriptsize\bfseries, color=DarkGreen]{\code{fs::sendfile()} 内核直通} node[below, font=\scriptsize, color=DarkGreen]{零用户态拷贝 · 仅 2 次态切换} (skb2);
-    \draw[vecarrow] (skb2) -- node[above, font=\scriptsize]{DMA (2)} (nic2);
-    \node[font=\sffamily\bfseries\small, color=DarkGreen, align=center, left=3mm of d2] (t2) {零拷贝模式\\免用户态中转};
-\end{tikzpicture}%
-}
+    \node[graynode, minimum width=2.35cm, minimum height=1.2cm] (d1) at (1.2, 0.25)
+        {\textbf{磁盘文件}\\(\code{VirtIO-Blk})};
+    \node[kernnode, minimum width=2.65cm, minimum height=1.2cm] (pc1) at (4.85, 0.25)
+        {\textbf{Page Cache}\\(物理页缓存)};
+    \node[kernnode, minimum width=2.65cm, minimum height=1.2cm] (skb1) at (11.75, 0.25)
+        {\textbf{TCP Socket}\\(\code{SkBuff} 缓冲)};
+    \node[hwboxnode, minimum width=2.35cm, minimum height=1.2cm] (nic1) at (15.4, 0.25)
+        {\textbf{网卡发送}\\(\code{VirtIO-Net})};
+
+    \draw[vecarrow] (d1.east) -- node[above=2pt, lbl]{DMA (1)} (pc1.west);
+    \draw[redarrow, rounded corners=5pt] (pc1.north) |- (ubuf.west);
+    \node[anchor=south east, lbl, text=DarkRed] at (5.95, 2.95) {CPU 拷贝 (2) + 态切换};
+    \draw[redarrow, rounded corners=5pt] (ubuf.east) -| (skb1.north);
+    \node[anchor=south west, lbl, text=DarkRed] at (10.65, 2.95) {CPU 拷贝 (3) + 态切换};
+    \draw[vecarrow] (skb1.east) -- node[above=2pt, lbl]{DMA (4)} (nic1.west);
+
+    \begin{scope}[on background layer]
+        \node[panel, fit=(ta)(ubuf)(d1)(nic1), inner xsep=10pt, inner ysep=10pt] (pa) {};
+    \end{scope}
+
+    % ---- Panel (b): Zero-copy sendfile ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=DarkGreen] (tb) at (0, -2.35)
+        {(b) 零拷贝 \code{fs::sendfile()} 模式：内核页直通 · 免用户态拷贝 · 仅 2 次特权级切换};
+
+    \node[graynode, minimum width=2.35cm, minimum height=1.2cm] (d2) at (1.2, -3.85)
+        {\textbf{磁盘文件}\\(\code{VirtIO-Blk})};
+    \node[kernnode, minimum width=2.65cm, minimum height=1.2cm] (pc2) at (4.85, -3.85)
+        {\textbf{Page Cache}\\(\code{cp->data\_pa})};
+    \node[kernnode, minimum width=2.65cm, minimum height=1.2cm] (skb2) at (11.75, -3.85)
+        {\textbf{TCP Socket}\\(\code{SkBuff} 缓冲)};
+    \node[hwboxnode, minimum width=2.35cm, minimum height=1.2cm] (nic2) at (15.4, -3.85)
+        {\textbf{网卡发送}\\(\code{VirtIO-Net})};
+
+    \draw[vecarrow] (d2.east) -- node[above=2pt, lbl]{DMA (1)} (pc2.west);
+    \draw[vecarrow, line width=1.45pt, draw=DarkGreen] (pc2.east) --
+        node[above=4pt, lbl, font=\scriptsize\sffamily\bfseries, text=DarkGreen]{\code{fs::sendfile()} 内核直通}
+        node[below=4pt, lbl, text=DarkGreen]{零用户态拷贝 · 仅 2 次态切换} (skb2.west);
+    \draw[vecarrow] (skb2.east) -- node[above=2pt, lbl]{DMA (2)} (nic2.west);
+
+    \begin{scope}[on background layer]
+        \node[panel, fit=(tb)(d2)(nic2), inner xsep=10pt, inner ysep=10pt] (pb) {};
+    \end{scope}
+\end{tikzpicture}
+\end{adjustbox}
 \caption{传统 \code{read()}+\code{write()}（4 次拷贝 + 4 次态切换）与零拷贝 \code{sendfile()} 路径对比}
 \label{fig:sendfile}
 \end{figure}
@@ -238,41 +289,66 @@ struct IoUring {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=8mm]
-    % Left: User/Producer
-    \node[usernode, minimum width=3.6cm, minimum height=1.3cm] (prod)
-        {\textbf{提交端（用户/调用方）}\\\code{submit\_sqe()} 写入槽位\\\code{sq\_tail.store(..., Release)}};
-    \node[usernode, below=16mm of prod, minimum width=3.6cm, minimum height=1.3cm] (cons)
-        {\textbf{收割端（用户/调用方）}\\\code{peek\_cqe()} 读取结果\\\code{cq\_head.store(..., Release)}};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6.5pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2.5pt},
+    band/.style={rounded corners=6pt, line width=0.65pt}
+]
+    % Band 1: User / Caller
+    \node[usernode, minimum width=6.4cm, minimum height=1.45cm] (prod) at (3.4, 0)
+        {\textbf{提交端（用户 / 调用方）}\\[2pt]
+         \code{submit\_sqe()} 写入槽位\\
+         \code{sq\_tail.store(..., Release)}};
+    \node[usernode, minimum width=6.4cm, minimum height=1.45cm] (cons) at (12.2, 0)
+        {\textbf{收割端（用户 / 调用方）}\\[2pt]
+         \code{peek\_cqe()} 无锁读取完成事件\\
+         \code{cq\_head.store(..., Release)}};
 
-    % Middle: Shared Ring with 64B cache-line boxes
-    \node[hwboxnode, right=15mm of prod, minimum width=5.0cm, minimum height=1.55cm] (sq)
-        {\textbf{SQ 环形队列（32 槽，无锁 SPSC）}\\[2pt]
+    % Band 2: Shared Lock-Free Ring Memory (64B Cache-Line Isolated)
+    \node[font=\scriptsize\sffamily\bfseries, text=NavyMid] (ringtitle) at (7.8, -2.35)
+        {共享内存双环 · 四游标各占独立 64 B 缓存行（无伪共享）};
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.65cm] (sq) at (3.4, -3.65)
+        {\textbf{SQ 提交环（32 槽 · 无锁 SPSC）}\\[2pt]
          \code{[64B: sq\_head] | [64B: sq\_tail]}\\
          \code{sqes[0..31]}（支持 \code{IOSQE\_IO\_LINK}）};
-    \node[hwboxnode, right=15mm of cons, minimum width=5.0cm, minimum height=1.55cm] (cq)
-        {\textbf{CQ 环形队列（32 槽，无锁 SPSC）}\\[2pt]
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.65cm] (cq) at (12.2, -3.65)
+        {\textbf{CQ 完成环（32 槽 · 无锁 SPSC）}\\[2pt]
          \code{[64B: cq\_head] | [64B: cq\_tail]}\\
          \code{cqes[0..31]}（\code{user\_data, res}）};
 
-    % Right: Kernel execution & SQPOLL
-    \node[kernnode, right=15mm of sq, minimum width=4.0cm, minimum height=1.55cm] (kexec)
-        {\textbf{内核 \code{process\_sq()}}\\逐槽执行 + 依赖链级联取消\\失败后继返回 \code{ECANCELED (-125)}};
-    \node[warnnode, below=7mm of kexec, minimum width=4.0cm, minimum height=1.3cm] (sqp)
-        {\textbf{\code{IORING\_SETUP\_SQPOLL}}\\后台线程 \code{iou-sqpoll} 自动轮询\\提交端\textbf{零次 \code{uring\_enter}}！};
-    \node[graynode, below=7mm of sqp, minimum width=4.0cm, minimum height=1.0cm] (vfs)
-        {VFS / Page Cache / Pipe / Socket};
+    % Band 3: Kernel Execution Engine & Subsystems
+    \node[kernnode, minimum width=6.4cm, minimum height=1.6cm] (kexec) at (3.4, -6.85)
+        {\textbf{内核 \code{process\_sq()} 执行引擎}\\[2pt]
+         逐槽执行 + 依赖链级联取消\\
+         前驱失败后继返回 \code{ECANCELED (-125)}};
+    \node[graynode, minimum width=6.4cm, minimum height=1.6cm] (vfs) at (12.2, -6.85)
+        {\textbf{底层内核 I/O 子系统}\\[2pt]
+         VFS / Page Cache / Pipe / Socket\\
+         执行完毕 \code{push\_cqe()} 回填结果};
 
-    \draw[vecarrow] (prod) -- node[above, font=\scriptsize]{Release} (sq);
-    \draw[vecarrow] (sq) -- node[above, font=\scriptsize]{Acquire} (kexec);
-    \draw[vecarrow] (kexec.south) -- (sqp.north);
-    \draw[vecarrow] (sqp.south) -- (vfs.north);
-    \draw[vecarrow] (vfs.west) -| ([xshift=6mm]cq.east) -- node[above, font=\scriptsize]{Release} (cq.east);
-    \draw[vecarrow] (cq) -- node[above, font=\scriptsize]{Acquire} (cons);
-    \draw[dasharrow, bend left=14] (sqp.west) to node[above, font=\scriptsize\sffamily]{0-Syscall 持续收割} (sq.south east);
-\end{tikzpicture}%
-}
+    % Band 4: SQPOLL Zero-Syscall Daemon
+    \node[warnnode, minimum width=10.8cm, minimum height=1.25cm] (sqp) at (7.8, -9.65)
+        {\textbf{\code{IORING\_SETUP\_SQPOLL} 零系统调用加速模式}\\[2pt]
+         独立内核线程 \code{iou-sqpoll} 持续轮询 \code{process\_sq()}，提交端\textbf{零次 \code{uring\_enter()}} 即可收割！};
+
+    % Subtle layer background labels
+    \begin{scope}[on background layer]
+        \node[band, fill=SoftBlue!45, draw=BorderBlue!60, fit=(ringtitle)(sq)(cq), inner xsep=12pt, inner ysep=9pt] (ringbg) {};
+    \end{scope}
+
+    % Clean clockwise dataflow arrows
+    \draw[vecarrow] (prod.south) -- node[pos=0.42, lbl]{Release 写入} (sq.north);
+    \draw[vecarrow] (sq.south) -- node[pos=0.52, lbl]{Acquire 消费} (kexec.north);
+    \draw[vecarrow] (kexec.east) -- node[above=3pt, lbl]{异步派发} (vfs.west);
+    \draw[vecarrow] (vfs.north) -- node[pos=0.52, lbl]{Release 回写} (cq.south);
+    \draw[vecarrow] (cq.north) -- node[pos=0.42, lbl]{Acquire 收割} (cons.south);
+
+    % SQPOLL dashed control arrow
+    \draw[dasharrow, draw=BorderRed, line width=1.0pt, rounded corners=6pt]
+        ([xshift=-4.4cm]sqp.north) -- node[pos=0.5, lbl, text=DarkRed]{0-Syscall 持续轮询} (kexec.south);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{\code{io\_uring} 共享无锁 SQ/CQ 双环（64 B 缓存行隔离与 \code{SQPOLL} 零系统调用路径）}
 \label{fig:io-uring}
 \end{figure}
@@ -304,29 +380,38 @@ if (sqe.flags & IOSQE_IO_LINK) {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=7mm]
-    \node[usernode, minimum width=2.8cm, minimum height=1.2cm] (prog)
-        {\textbf{Mini-eBPF 字节码}\\11 种 Opcode\\上限 64 条指令};
-    \node[kernnode, right=10mm of prog, minimum width=4.0cm, minimum height=2.2cm] (ver)
-        {\textbf{\code{bpf::verify()} 静态验证器}\\[3pt]
-         1. 末尾必须为 \code{EXIT (0xFF)}\\
-         2. 寄存器号 $< 8$ 且已初始化\\
-         3. 跳转 \code{off > 0}（严格 DAG 无环）\\
-         4. 目标不越界};
-    \node[warnnode, below=9mm of ver, minimum width=4.0cm, minimum height=1.1cm] (rej)
-        {\textbf{拒绝加载（\code{ok = false}）}\\拦截死循环 \code{off=-1} 与未初始化 \code{R5}};
-    \node[hwboxnode, right=12mm of ver, minimum width=3.5cm, minimum height=1.4cm] (vm)
-        {\textbf{\code{bpf::exec()} 沙箱 VM}\\入口 \code{R1 = ctx\_arg}\\执行 \code{(R1 >> 4) \& 3}};
-    \node[kernnode, right=11mm of vm, minimum width=3.2cm, minimum height=1.8cm] (map)
-        {\textbf{无锁直方图 Map}\\\code{g\_bpf\_map[64]}\\\code{fetch\_add(1, Relaxed)}\\Shell \code{bpf} 命令实时绘柱状图};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6.5pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2.5pt}
+]
+    % Row 1: Bytecode Input -> Static Verifier
+    \node[usernode, minimum width=4.5cm, minimum height=1.5cm] (prog) at (2.25, 0)
+        {\textbf{Mini-eBPF 字节码}\\[2pt]11 种精简 Opcode\\单程序上限 64 条指令};
+    \node[kernnode, minimum width=8.2cm, minimum height=2.35cm] (ver) at (10.9, 0)
+        {\textbf{\code{bpf::verify()} 静态安全验证器}\\[4pt]
+         1. 末尾必须为 \code{EXIT (0xFF)}，且 \code{R0} 已初始化\\
+         2. 寄存器号 $< 8$，禁止读未初始化源寄存器\\
+         3. 跳转偏移 \code{off > 0}（严格 DAG 无环，必停机）\\
+         4. 跳转目标不越界（\code{pc + 1 + off < len}）};
 
-    \draw[vecarrow] (prog) -- (ver);
-    \draw[redarrow] (ver) -- node[right, font=\scriptsize, color=DarkRed]{不安全} (rej);
-    \draw[vecarrow] (ver) -- node[above, font=\scriptsize, color=DarkGreen]{安全通过} (vm);
-    \draw[vecarrow] (vm) -- node[above, font=\scriptsize]{\code{MAP\_INC}} (map);
-\end{tikzpicture}%
-}
+    % Row 2: Rejected vs Sandbox VM -> Lock-Free Map
+    \node[warnnode, minimum width=4.5cm, minimum height=1.65cm] (rej) at (2.25, -4.15)
+        {\textbf{拒绝加载（\code{ok = false}）}\\[2pt]拦截死循环 \code{off = -1}\\拦截未初始化 \code{R5}};
+    \node[hwboxnode, minimum width=4.2cm, minimum height=1.65cm] (vm) at (8.1, -4.15)
+        {\textbf{\code{bpf::exec()} 沙箱 VM}\\[2pt]入口 \code{R1 = ctx\_arg}\\执行 \code{(R1 >> 4) \& 3}};
+    \node[kernnode, minimum width=4.4cm, minimum height=1.75cm] (map) at (14.4, -4.15)
+        {\textbf{无锁直方图 Map}\\[2pt]\code{g\_bpf\_map[64]}\\\code{fetch\_add(1, Relaxed)}\\Shell \code{bpf} 绘柱状图};
+
+    % Arrows
+    \draw[vecarrow] (prog.east) -- node[above=3pt, lbl]{提交安检} (ver.west);
+    \draw[redarrow, rounded corners=6pt]
+        ([xshift=-3.6cm]ver.south) -- ++(0, -0.95) -| node[pos=0.25, lbl, text=DarkRed]{不安全（拒载）} (rej.north);
+    \draw[vecarrow, draw=DarkGreen]
+        ([xshift=-2.8cm]ver.south) -- node[pos=0.52, right=4pt, lbl, text=DarkGreen]{安全通过} (vm.north);
+    \draw[vecarrow] (vm.east) -- node[above=3pt, lbl]{\code{MAP\_INC}} (map.west);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{Mini-eBPF 静态安全验证器（DAG 无环与寄存器初始化追踪）及直方图 BPF Map 数据流}
 \label{fig:minibpf}
 \end{figure}
@@ -392,29 +477,54 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=6mm]
-    % Left column: Physical Address Space
-    \node[font=\sffamily\bfseries\small, color=NavyDark] (pat) at (0, 5.2) {物理地址空间 (PA)};
-    \node[graynode, minimum width=4.4cm, minimum height=0.8cm] (pa0) at (0, 4.3) {\code{0x00\_1000\_0000}\\UART / PLIC / VirtIO-MMIO};
-    \node[hwboxnode, minimum width=4.4cm, minimum height=0.85cm] (pa1) at (0, 3.2) {\code{0x00\_3000\_0000} (16 MiB)\\\textbf{PCIe ECAM 配置空间}};
-    \node[warnnode, minimum width=4.4cm, minimum height=0.85cm] (pa2) at (0, 2.05) {\code{0x00\_4000\_0000} (16 MiB)\\\textbf{PCIe BAR MMIO 窗口}};
-    \node[kernnode, minimum width=4.4cm, minimum height=1.25cm] (pa3) at (0, 0.7) {\code{0x00\_8000\_0000 .. 0x02\_7FFF\_FFFF}\\\textbf{8 GiB 物理 RAM}（Gigapage）};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2pt}
+]
+    % Left column: Physical Address Space (centered at x=2.6, width=5.2cm -> 0..5.2)
+    \node[font=\sffamily\bfseries\small, text=NavyDark] (pat) at (2.6, 8.15) {物理地址空间 (PA)};
+    \node[graynode, minimum width=5.2cm, minimum height=1.15cm] (pa0) at (2.6, 6.9)
+        {\code{0x00\_1000\_0000}\\UART / PLIC / VirtIO-MMIO};
+    \node[hwboxnode, minimum width=5.2cm, minimum height=1.15cm] (pa1) at (2.6, 5.2)
+        {\code{0x00\_3000\_0000} (16 MiB)\\\textbf{PCIe ECAM 配置空间}};
+    \node[warnnode, minimum width=5.2cm, minimum height=1.15cm] (pa2) at (2.6, 3.3)
+        {\code{0x00\_4000\_0000} (16 MiB)\\\textbf{PCIe BAR MMIO 窗口}};
+    \node[kernnode, minimum width=5.2cm, minimum height=1.35cm] (pa3) at (2.6, 1.2)
+        {\code{0x00\_8000\_0000 .. 0x02\_7FFF\_FFFF}\\\textbf{8 GiB 物理 RAM}（1 GiB Gigapage）};
 
-    % Right column: Sv39 Virtual Address Space
-    \node[font=\sffamily\bfseries\small, color=NavyDark] (vat) at (9.4, 5.2) {Sv39 虚拟地址空间 (VA / L2 索引)};
-    \node[graynode, minimum width=5.6cm, minimum height=0.75cm] (va0) at (9.4, 4.35) {\textbf{L2[0]} \code{0x00\_0000\_0000}：低端 MMIO 恒等映射};
-    \node[usernode, minimum width=5.6cm, minimum height=0.95cm] (va1) at (9.4, 3.25) {\textbf{L2[1]} \code{0x00\_4000\_0000 .. 0x00\_7FFF\_FFFF}\\\textbf{完整留空给 U-Mode ELF64（绝不冲突！）}};
-    \node[kernnode, minimum width=5.6cm, minimum height=0.85cm] (va2) at (9.4, 2.1) {\textbf{L2[2..9]} \code{0x00\_8000\_0000}：8 GiB 恒等 Gigapage};
-    \node[hwboxnode, minimum width=5.6cm, minimum height=0.8cm] (va3) at (9.4, 1.05) {\textbf{L2[128]} \code{0x20\_3000\_0000}：PCIe ECAM 高位映射};
-    \node[hwboxnode, minimum width=5.6cm, minimum height=0.8cm] (va4) at (9.4, 0.05) {\textbf{L2[129]} \code{0x20\_4000\_0000}：PCIe BAR 高位映射};
+    % Right column: Sv39 Virtual Address Space (centered at x=12.6, width=6.4cm -> 9.4..15.8)
+    \node[font=\sffamily\bfseries\small, text=NavyDark] (vat) at (12.6, 8.15) {Sv39 虚拟地址空间 (VA / L2 索引)};
+    \node[graynode, minimum width=6.4cm, minimum height=1.05cm] (va0) at (12.6, 6.9)
+        {\textbf{L2[0]} \code{0x00\_0000\_0000}\\低端 MMIO 恒等映射};
+    \node[usernode, minimum width=6.4cm, minimum height=1.15cm] (va1) at (12.6, 5.25)
+        {\textbf{L2[1]} \code{0x00\_4000\_0000 .. 0x00\_7FFF\_FFFF}\\\textbf{完整留空给 U-Mode ELF64（绝不冲突！）}};
+    \node[kernnode, minimum width=6.4cm, minimum height=1.05cm] (va2) at (12.6, 3.65)
+        {\textbf{L2[2..9]} \code{0x00\_8000\_0000 ..}\\8 GiB 恒等 Gigapage 映射};
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.05cm] (va3) at (12.6, 2.05)
+        {\textbf{L2[128]} \code{0x20\_3000\_0000}\\PCIe ECAM 高位内核映射};
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.05cm] (va4) at (12.6, 0.45)
+        {\textbf{L2[129]} \code{0x20\_4000\_0000}\\PCIe BAR 高位内核映射};
 
-    \draw[vecarrow] (pa0.east) -- (va0.west);
-    \draw[vecarrow, draw=AccentBlue, line width=1.1pt] (pa1.east) .. controls (3.8,3.2) and (4.4,1.05) .. node[above, sloped, font=\scriptsize\sffamily, pos=0.65]{高位重映射} (va3.west);
-    \draw[vecarrow, draw=BorderRed, line width=1.1pt] (pa2.east) .. controls (3.5,1.8) and (4.3,0.05) .. node[below, sloped, font=\scriptsize\sffamily, pos=0.55]{避开 L2[1]} (va4.west);
-    \draw[vecarrow, draw=DarkGreen] (pa3.east) .. controls (3.8,0.8) and (4.6,2.1) .. (va2.west);
-\end{tikzpicture}%
-}
+    % Clean orthogonal routing lanes inside x=5.2..9.4 (4.2 cm open corridor)
+    \draw[vecarrow] (pa0.east) -- node[lbl]{恒等映射} (va0.west);
+
+    % Lane 1 (x=5.9): 8 GiB RAM -> L2[2..9]
+    \draw[vecarrow, draw=DarkGreen, line width=1.1pt, rounded corners=5pt]
+        (pa3.east) -- (5.9, 1.2) -- (5.9, 3.65) -- (va2.west);
+    \node[lbl, text=DarkGreen] at (8.55, 3.65) {Gigapage};
+
+    % Lane 2 (x=7.7): ECAM -> L2[128]
+    \draw[vecarrow, draw=AccentBlue, line width=1.1pt, rounded corners=5pt]
+        (pa1.east) -- (7.7, 5.2) -- (7.7, 2.05) -- (va3.west);
+    \node[lbl, text=AccentBlue] at (6.45, 5.2) {高位重映射};
+
+    % Lane 3 (x=6.8): BAR -> L2[129]
+    \draw[vecarrow, draw=BorderRed, line width=1.1pt, rounded corners=5pt]
+        (pa2.east) -- (6.8, 3.3) -- (6.8, 0.45) -- (va4.west);
+    \node[lbl, text=DarkRed] at (8.1, 0.45) {绕开 L2[1]};
+\end{tikzpicture}
+\end{adjustbox}
 \caption{PCIe ECAM/BAR 高位内核虚拟映射（\code{0x20\_3000\_0000} / \code{0x20\_4000\_0000}）避开 U-Mode L2[1] 冲突}
 \label{fig:pci-highva}
 \end{figure}
@@ -441,37 +551,65 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=6mm]
-    % Top bar: Disk layout
-    \node[graynode, minimum width=2.0cm, minimum height=0.95cm] (sb) {\textbf{Blk 0}\\Superblock\\v3};
-    \node[warnnode, right=2mm of sb, minimum width=2.4cm, minimum height=0.95cm] (wal) {\textbf{Blk 1..32}\\WAL 日志\\128 KiB};
-    \node[hwboxnode, right=2mm of wal, minimum width=2.5cm, minimum height=0.95cm] (gdt) {\textbf{Blk 33..}\\GDT 描述符表\\64 组/块};
-    \node[kernnode, right=2mm of gdt, minimum width=3.5cm, minimum height=0.95cm] (g0) {\textbf{Group 0 (已初始化)}\\位图 + Inode 表 + 数据};
-    \node[graynode, right=2mm of g0, minimum width=3.9cm, minimum height=0.95cm, dashed] (gn) {\textbf{Group 1..511 (128 MiB/组)}\\\code{BG\_BLOCK|INODE\_UNINIT} 懒清零};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=8pt, inner ysep=6pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=CodeBg!40, inner sep=2.5pt},
+    panel/.style={draw=CodeBorder, rounded corners=6pt, fill=CodeBg!40, line width=0.7pt}
+]
+    % ---- Panel (a): 64 GiB Disk Block Group Layout ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=NavyDark] (ta) at (0, 2.05)
+        {(a) 64 GiB 磁盘布局：512 个 128 MiB 块组与毫秒级 \code{UNINIT} 懒初始化};
 
-    % Bottom: Extent Tree depth 0 -> depth 1 split
-    \node[usernode, below=14mm of wal, xshift=4mm, minimum width=4.4cm, minimum height=1.85cm] (d0)
-        {\textbf{\code{DiskInode} (128 B, \code{depth=0})}\\[2pt]
+    \node[graynode, minimum width=2.15cm, minimum height=1.25cm] (sb) at (1.1, 0.7)
+        {\textbf{Blk 0}\\Superblock\\v3};
+    \node[warnnode, right=2.5mm of sb, minimum width=2.45cm, minimum height=1.25cm] (wal)
+        {\textbf{Blk 1..32}\\WAL 日志\\128 KiB};
+    \node[hwboxnode, right=2.5mm of wal, minimum width=2.7cm, minimum height=1.25cm] (gdt)
+        {\textbf{Blk 33..}\\GDT 描述符表\\64 组/块};
+    \node[kernnode, right=2.5mm of gdt, minimum width=3.55cm, minimum height=1.25cm] (g0)
+        {\textbf{Group 0（已初始化）}\\位图 + Inode 表\\+ 数据块区};
+    \node[graynode, right=2.5mm of g0, minimum width=3.95cm, minimum height=1.25cm, dashed] (gn)
+        {\textbf{Group 1..511（128 MiB/组）}\\\code{BG\_BLOCK|INODE\_UNINIT}\\首次分配时透明懒清零};
+
+    \begin{scope}[on background layer]
+        \node[panel, fit=(ta)(sb)(gn), inner xsep=10pt, inner ysep=10pt] (pa) {};
+    \end{scope}
+
+    % ---- Panel (b): Extent Tree depth=0 -> depth=1 Split ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=NavyDark] (tb) at (0, -1.6)
+        {(b) Extent Tree（\code{EXT\_MAGIC = 0xF30A}）\code{depth = 0 $\rightarrow$ depth = 1} 自动树分裂};
+
+    \node[usernode, minimum width=6.1cm, minimum height=2.15cm] (d0) at (3.1, -3.5)
+        {\textbf{\code{DiskInode}（128 B，\code{depth = 0}）}\\[3pt]
          \code{ExtentHeader \{magic=0xF30A, depth=0\}}\\
          内联 4 条 \code{MiniExtent}（每条 $\le$ 128 MiB）\\
-         顺序写自动合并 \code{++prev.len}};
-    \node[kernnode, right=18mm of d0, minimum width=4.4cm, minimum height=1.85cm] (d1)
-        {\textbf{\code{DiskInode} 提升为 \code{depth=1}}\\[2pt]
+         顺序写 $O(1)$ 自动合并 \code{++prev.len}};
+    \node[kernnode, minimum width=6.1cm, minimum height=2.15cm] (d1) at (12.85, -3.5)
+        {\textbf{\code{DiskInode} 提升为 \code{depth = 1}}\\[3pt]
          \code{ExtentHeader \{magic=0xF30A, depth=1\}}\\
-         内联 4 条 \code{MiniExtentIdx}\\
-         \code{idx[0] -> leaf0}, \code{idx[1] -> leaf1}};
-    \node[hwboxnode, right=10mm of d1, yshift=9mm, minimum width=3.4cm, minimum height=0.9cm] (l0)
-        {\textbf{4 KiB \code{ExtentBlock} 0}\\最多 255 条 \code{MiniExtent}};
-    \node[hwboxnode, right=10mm of d1, yshift=-9mm, minimum width=3.4cm, minimum height=0.9cm] (l1)
-        {\textbf{4 KiB \code{ExtentBlock} 1}\\满 255 条时按 \code{mid} 对半分裂};
+         内联 4 条 \code{MiniExtentIdx} 根索引\\
+         \code{idx[0] $\rightarrow$ leaf0}，\code{idx[1] $\rightarrow$ leaf1}};
 
-    \draw[dasharrow] (g0.south) -- ++(0,-4mm) -| (d0.north);
-    \draw[redarrow, line width=1.1pt] (d0) -- node[above, font=\scriptsize\bfseries, color=DarkRed]{第 5 条碎片区间} node[below, font=\scriptsize]{自动分裂升级} (d1);
-    \draw[vecarrow] (d1.east) -- (l0.west);
-    \draw[vecarrow] (d1.east) -- (l1.west);
-\end{tikzpicture}%
-}
+    \node[hwboxnode, minimum width=5.6cm, minimum height=1.25cm] (l0) at (6.0, -6.55)
+        {\textbf{4 KiB \code{ExtentBlock} 0（叶子节点）}\\[2pt]最多容纳 255 条 \code{MiniExtent}};
+    \node[hwboxnode, minimum width=5.6cm, minimum height=1.25cm] (l1) at (13.1, -6.55)
+        {\textbf{4 KiB \code{ExtentBlock} 1（对半分裂）}\\[2pt]满 255 条时按 \code{mid} 拆分为二};
+
+    \draw[redarrow, line width=1.15pt] (d0.east) --
+        node[above=4pt, lbl, font=\scriptsize\sffamily\bfseries, text=DarkRed]{第 5 条碎片区间}
+        node[below=4pt, lbl, text=SlateText]{自动分裂升级} (d1.west);
+
+    \draw[vecarrow, rounded corners=6pt]
+        ([xshift=-1.6cm]d1.south) -- ++(0, -0.65) -| node[pos=0.25, lbl]{\code{idx[0]}} (l0.north);
+    \draw[vecarrow]
+        ([xshift=0.25cm]d1.south) -- node[pos=0.5, right=3pt, lbl]{\code{idx[1]}} (l1.north);
+
+    \begin{scope}[on background layer]
+        \node[panel, fit=(tb)(d0)(d1)(l0)(l1)(gn.east |- d1), inner xsep=10pt, inner ysep=10pt] (pb) {};
+    \end{scope}
+\end{tikzpicture}
+\end{adjustbox}
 \caption{\code{minifs-v3} ext4 128 MiB 块组懒初始化布局与 Extent Tree（\code{0xF30A}）\code{depth 0 $\rightarrow$ 1} 树分裂}
 \label{fig:minifs-ext4}
 \end{figure}
@@ -532,38 +670,60 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=8mm]
-    % Top lane: UART IRQ path
-    \node[hwboxnode, minimum width=3.2cm, minimum height=1.25cm] (uart)
-        {\textbf{NS16550A 串口}\\16 B 硬件 RX FIFO\\(\code{0x1000\_0000})};
-    \node[warnnode, right=11mm of uart, minimum width=3.1cm, minimum height=1.25cm] (plic1)
-        {\textbf{PLIC 控制器}\\\code{IRQ\_UART0 = 10}\\\code{claim} $\rightarrow$ \code{complete}};
-    \node[kernnode, right=11mm of plic1, minimum width=3.5cm, minimum height=1.25cm] (uring)
-        {\textbf{\code{g\_rx\_ring[1024]}}\\\code{IrqSpinLock} 防自死锁\\粘贴百字节零丢字};
-    \node[usernode, right=11mm of uring, minimum width=3.3cm, minimum height=1.25cm] (ansi)
-        {\textbf{ANSI/VT100 引擎}\\方向键防撕裂 + Tab\\命令/VFS 双向补全};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=6.5pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=CodeBg!40, inner sep=2.5pt},
+    panel/.style={draw=CodeBorder, rounded corners=6pt, fill=CodeBg!40, line width=0.7pt}
+]
+    % ---- Panel (a): UART0 Interrupt Path (2x2 U-flow) ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=NavyDark] (ta) at (0, 1.35)
+        {(a) 串口零丢字中断通道：NS16550A 16 B FIFO $\rightarrow$ PLIC IRQ 10 $\rightarrow$ 1024 B 软件环};
 
-    \draw[vecarrow] (uart) -- node[above, font=\scriptsize]{IRQ 10} (plic1);
-    \draw[vecarrow] (plic1) -- node[above, font=\scriptsize]{\code{uart::on\_irq()}} (uring);
-    \draw[vecarrow] (uring) -- node[above, font=\scriptsize]{\code{uart::getc()}} (ansi);
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.4cm] (uart) at (3.2, 0)
+        {\textbf{NS16550A 串口芯片}\\[2pt]16 B 硬件 RX FIFO（\code{0x1000\_0000}）};
+    \node[warnnode, minimum width=6.4cm, minimum height=1.4cm] (plic1) at (12.6, 0)
+        {\textbf{PLIC 外部中断控制器}\\[2pt]\code{IRQ\_UART0 = 10}（\code{claim} $\rightarrow$ \code{complete}）};
+    \node[kernnode, minimum width=6.4cm, minimum height=1.4cm] (uring) at (12.6, -2.75)
+        {\textbf{内存软件环 \code{g\_rx\_ring[1024]}}\\[2pt]\code{IrqSpinLock} 防自死锁 · 粘贴零丢字};
+    \node[usernode, minimum width=6.4cm, minimum height=1.4cm] (ansi) at (3.2, -2.75)
+        {\textbf{ANSI/VT100 终端引擎}\\[2pt]方向键防撕裂 + Tab 命令/VFS 补全};
 
-    % Bottom lane: VirtIO-Net NAPI path
-    \node[hwboxnode, below=14mm of uart, minimum width=3.2cm, minimum height=1.35cm] (nic)
-        {\textbf{VirtIO-Net 网卡}\\64 $\times$ 2 KiB DMA 环\\(128 KiB 连续物理页)};
-    \node[warnnode, right=11mm of nic, minimum width=3.1cm, minimum height=1.35cm] (plic2)
-        {\textbf{PLIC IRQ 1..8}\\首包触发后立刻写\\\code{AVAIL\_F\_NO\_INTERRUPT}};
-    \node[kernnode, right=11mm of plic2, minimum width=3.5cm, minimum height=1.35cm] (napi)
-        {\textbf{\code{net-napi} 后台线程}\\批量轮询 \code{Budget=64}\\50 ms \code{tcp\_timer\_tick}};
-    \node[kernnode, right=11mm of napi, minimum width=3.3cm, minimum height=1.35cm] (proto)
-        {\textbf{协议栈分发}\\ARP / ICMP / UDP DNS\\可靠 TCP / HTTP 1.1};
+    \draw[vecarrow] (uart.east) -- node[above=3pt, lbl]{触发 IRQ 10} (plic1.west);
+    \draw[vecarrow] (plic1.south) -- node[pos=0.5, lbl]{\code{uart::on\_irq()}} (uring.north);
+    \draw[vecarrow] (uring.west) -- node[above=3pt, lbl]{\code{uart::getc()}} (ansi.east);
 
-    \draw[vecarrow] (nic) -- node[above, font=\scriptsize]{首包门铃} (plic2);
-    \draw[vecarrow] (plic2) -- node[above, font=\scriptsize]{静音并唤醒} (napi);
-    \draw[vecarrow] (napi) -- node[above, font=\scriptsize]{\code{eth\_input()}} (proto);
-    \draw[dasharrow, bend left=20] (napi.south) to node[below, font=\scriptsize\sffamily]{队列搬空 $\rightarrow$ 开中断 + 二次检查防漏包} (nic.south east);
-\end{tikzpicture}%
-}
+    \begin{scope}[on background layer]
+        \node[panel, fit=(ta)(uart)(plic1)(uring)(ansi), inner xsep=10pt, inner ysep=10pt] (pa) {};
+    \end{scope}
+
+    % ---- Panel (b): VirtIO-Net NAPI Batch Path (2x2 U-flow + center feedback) ----
+    \node[anchor=west, font=\sffamily\bfseries\small, text=NavyDark] (tb) at (0, -4.95)
+        {(b) 网卡 NAPI 抗中断风暴通道：首包静音 $\rightarrow$ 预算制批处理 $\rightarrow$ 无竞态重开门铃};
+
+    \node[hwboxnode, minimum width=6.4cm, minimum height=1.45cm] (nic) at (3.2, -6.35)
+        {\textbf{VirtIO-Net 虚拟网卡}\\[2pt]64 $\times$ 2 KiB DMA 环（128 KiB 连续页）};
+    \node[warnnode, minimum width=6.4cm, minimum height=1.45cm] (plic2) at (12.6, -6.35)
+        {\textbf{PLIC IRQ 1..8（首包门铃）}\\[2pt]首包触发后立即写 \code{AVAIL\_F\_NO\_INTERRUPT}};
+    \node[kernnode, minimum width=6.4cm, minimum height=1.45cm] (napi) at (12.6, -9.85)
+        {\textbf{\code{net-napi} 后台轮询线程}\\[2pt]批量轮询 \code{Budget = 64} · 50 ms \code{tcp\_timer\_tick}};
+    \node[kernnode, minimum width=6.4cm, minimum height=1.45cm] (proto) at (3.2, -9.85)
+        {\textbf{内核网络协议栈分发}\\[2pt]ARP / ICMP / UDP DNS / 可靠 TCP / HTTP 1.1};
+
+    \draw[vecarrow] (nic.east) -- node[above=3pt, lbl]{首包按响门铃} (plic2.west);
+    \draw[vecarrow] ([xshift=1.4cm]plic2.south) -- node[pos=0.5, lbl]{静音并唤醒} ([xshift=1.4cm]napi.north);
+    \draw[vecarrow] (napi.west) -- node[above=3pt, lbl]{\code{eth\_input()}} (proto.east);
+
+    % Clean NAPI feedback corridor right through the wide middle gap (zero crossings!)
+    \draw[dasharrow, draw=AccentBlue, line width=1.0pt, rounded corners=6pt]
+        ([xshift=-1.6cm]napi.north) -- ++(0, 1.02) -|
+        node[pos=0.25, lbl, text=NavyMid]{队列搬空 $\rightarrow$ 重开中断 + 二次检查防漏包} (nic.south);
+
+    \begin{scope}[on background layer]
+        \node[panel, fit=(tb)(nic)(plic2)(napi)(proto), inner xsep=10pt, inner ysep=10pt] (pb) {};
+    \end{scope}
+\end{tikzpicture}
+\end{adjustbox}
 \caption{NS16550A 16 B FIFO $\rightarrow$ PLIC IRQ 10 $\rightarrow$ 1024 B 软件环与 VirtIO-Net NAPI 批处理收包双通道}
 \label{fig:uart-napi}
 \end{figure}
@@ -592,40 +752,79 @@ if (drivers::virtio_net::has_pending_rx() ||
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[x=0.88cm, y=0.38cm]
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    x=0.80cm, y=0.58cm,
+    basebox/.append style={inner xsep=8pt, inner ysep=5.5pt}
+]
+    % Subtle horizontal guide lines
+    \foreach \y in {2, 4, 6, 8, 10, 12} {
+        \draw[draw=CodeBorder!45, line width=0.45pt] (0, \y) -- (15.2, \y);
+    }
+
+    % Subtle phase shading along bottom axis
+    \fill[SoftBlue!70] (0, 0) rectangle (2.4, 0.55);
+    \fill[SoftGreen!70] (2.4, 0) rectangle (7.4, 0.55);
+    \fill[SoftAmber!80] (7.4, 0) rectangle (11.6, 0.55);
+    \fill[SoftRed!65] (11.6, 0) rectangle (15.0, 0.55);
+
+    \node[font=\scriptsize\sffamily, text=NavyMid] at (1.2, -0.75) {慢启动};
+    \node[font=\scriptsize\sffamily, text=DarkGreen] at (4.9, -0.75) {拥塞避免 (AIMD)};
+    \node[font=\scriptsize\sffamily, text=DarkAmber] at (9.5, -0.75) {快恢复};
+    \node[font=\scriptsize\sffamily, text=DarkRed] at (13.3, -0.75) {RTO 重启};
+
     % Axes
-    \draw[vecarrow] (0,0) -- (15.2,0) node[right, font=\sffamily\small]{传输轮次 (RTT)};
-    \draw[vecarrow] (0,0) -- (0,12.5) node[above, font=\sffamily\small]{拥塞窗口 \code{cwnd} (MSS)};
+    \draw[vecarrow, line width=1.0pt] (0, 0) -- (15.6, 0) node[right=2pt, font=\sffamily\footnotesize, text=NavyDark]{传输轮次 (RTT)};
+    \draw[vecarrow, line width=1.0pt] (0, 0) -- (0, 13.8) node[above=2pt, font=\sffamily\footnotesize, text=NavyDark]{拥塞窗口 \code{cwnd} (MSS)};
 
-    % Grid & thresholds
-    \draw[dashed, color=BorderAmber, line width=0.8pt] (0,8) -- (8.0,8);
-    \node[left, font=\scriptsize\sffamily, color=DarkAmber] at (0,8) {初始 \code{ssthresh}};
-    \draw[dashed, color=BorderRed, line width=0.8pt] (8.0,5.5) -- (11.5,5.5);
-    \node[above, font=\scriptsize\sffamily, color=DarkRed] at (9.6,5.5) {新 \code{ssthresh}=\code{cwnd}/2};
+    % Y-axis threshold markers & dashed lines
+    \draw[dashed, draw=BorderAmber, line width=0.95pt] (0, 8.0) -- (7.4, 8.0);
+    \node[left=4pt, font=\scriptsize\sffamily, text=DarkAmber, align=right] at (0, 8.0) {初始\\\code{ssthresh}};
 
-    % Slow start: exponential (0,2) -> (1,4) -> (2,8)
-    \draw[line width=1.4pt, color=AccentBlue] (0,2) -- (1.2,4) -- (2.4,8);
-    % Congestion avoidance: linear (2.4,8) -> (8.0,11)
-    \draw[line width=1.4pt, color=DarkGreen] (2.4,8) -- (8.0,11);
-    % 3 Dup ACKs -> Fast Retransmit / Fast Recovery drop to ssthresh+3 -> linear
-    \draw[line width=1.3pt, color=BorderRed, dashed] (8.0,11) -- (8.0,6.5);
-    \draw[line width=1.4pt, color=DarkGreen] (8.0,6.5) -- (11.5,9.0);
-    % RTO timeout -> drop to 1 MSS & slow start again
-    \draw[line width=1.3pt, color=BorderRed] (11.5,9.0) -- (11.5,1.0);
-    \draw[line width=1.4pt, color=AccentBlue] (11.5,1.0) -- (12.7,2.2) -- (13.8,4.5);
-    \draw[line width=1.4pt, color=DarkGreen] (13.8,4.5) -- (14.8,5.3);
+    \draw[dashed, draw=BorderRed, line width=0.95pt] (7.4, 5.5) -- (11.6, 5.5);
+    \node[below=3pt, font=\scriptsize\sffamily, text=DarkRed, fill=white, inner sep=2pt] at (9.5, 5.35)
+        {新 \code{ssthresh} = \code{cwnd}/2};
 
-    % Annotations
-    \node[hwboxnode, font=\scriptsize\sffamily, inner sep=3pt] at (1.5,10.5) {\textbf{慢启动}\\指数翻倍 \code{+=MSS}};
-    \draw[dasharrow] (1.5,9.5) -- (1.6,6.0);
-    \node[kernnode, font=\scriptsize\sffamily, inner sep=3pt] at (5.2,11.6) {\textbf{拥塞避免 (AIMD)}\\每 RTT 线性 \code{+1 MSS}};
-    \node[warnnode, font=\scriptsize\sffamily, inner sep=3pt] at (9.8,11.2) {\textbf{3 次重复 ACK}\\快重传 + 窗口减半};
-    \draw[redarrow] (8.6,10.8) -- (8.1,10.9);
-    \node[warnnode, font=\scriptsize\sffamily, inner sep=3pt] at (13.3,8.8) {\textbf{RTO 超时退避}\\200 ms $\rightarrow$ 400 ms $\rightarrow$ \dots\\\code{cwnd} 重置为 \code{1 MSS}};
-    \draw[redarrow] (12.1,7.4) -- (11.6,5.2);
-\end{tikzpicture}%
-}
+    \node[left=4pt, font=\scriptsize\sffamily, text=SlateText] at (0, 1.0) {1 MSS};
+
+    % Sawtooth curve
+    % 1. Slow start: exponential
+    \draw[line width=1.65pt, draw=AccentBlue] (0, 1.5) -- (1.2, 3.6) -- (2.4, 8.0);
+    % 2. Congestion avoidance: linear AIMD
+    \draw[line width=1.65pt, draw=DarkGreen] (2.4, 8.0) -- (7.4, 11.2);
+    % 3. 3 Dup ACKs -> Fast Retransmit / Fast Recovery
+    \draw[line width=1.4pt, draw=BorderRed, dashed] (7.4, 11.2) -- (7.4, 6.6);
+    \draw[line width=1.65pt, draw=DarkGreen] (7.4, 6.6) -- (11.6, 9.2);
+    % 4. RTO timeout -> drop to 1 MSS & slow start again
+    \draw[line width=1.5pt, draw=BorderRed] (11.6, 9.2) -- (11.6, 1.0);
+    \draw[line width=1.65pt, draw=AccentBlue] (11.6, 1.0) -- (12.7, 2.3) -- (13.8, 4.6);
+    \draw[line width=1.65pt, draw=DarkGreen] (13.8, 4.6) -- (15.0, 5.5);
+
+    % Key inflection dots
+    \fill[AccentBlue] (2.4, 8.0) circle (2.2pt);
+    \fill[BorderRed] (7.4, 11.2) circle (2.2pt);
+    \fill[DarkGreen] (7.4, 6.6) circle (2.2pt);
+    \fill[BorderRed] (11.6, 9.2) circle (2.2pt);
+    \fill[BorderRed] (11.6, 1.0) circle (2.2pt);
+
+    % Spacious callout annotations with clean leader arrows
+    \node[hwboxnode, font=\scriptsize\sffamily] (c1) at (2.25, 11.5)
+        {\textbf{慢启动}\\每 ACK 翻倍 \code{+= MSS}};
+    \draw[dasharrow] (c1.south) -- (1.65, 5.55);
+
+    \node[kernnode, font=\scriptsize\sffamily] (c2) at (5.5, 12.9)
+        {\textbf{拥塞避免 (AIMD)}\\每 RTT 线性 \code{+1 MSS}};
+    \draw[dasharrow, draw=DarkGreen] (c2.south) -- (5.05, 9.8);
+
+    \node[warnnode, font=\scriptsize\sffamily] (c3) at (10.35, 12.35)
+        {\textbf{3 次重复 ACK}\\快重传 + 窗口减半};
+    \draw[redarrow] (c3.west) -- (7.65, 11.28);
+
+    \node[warnnode, font=\scriptsize\sffamily] (c4) at (14.4, 9.6)
+        {\textbf{RTO 超时退避}\\200 ms $\rightarrow$ 400 ms $\rightarrow$ \dots\\\code{cwnd} 重置为 \code{1 MSS}};
+    \draw[redarrow] (c4.west) -- (11.85, 5.6);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{TCP Reno 拥塞窗口 \code{cwnd} 演化锯齿图（慢启动 $\rightarrow$ 拥塞避免 $\rightarrow$ 快重传减半 $\rightarrow$ RTO 退避）}
 \label{fig:tcp-reno}
 \end{figure}
@@ -725,31 +924,57 @@ if (drivers::virtio_net::has_pending_rx() ||
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=8mm]
-    % U-Mode layer box
-    \node[usernode, minimum width=4.0cm, minimum height=1.6cm] (ush)
-        {\textbf{\code{/bin/ush}（U-Mode, \code{SPP=0}）}\\独立页表 \code{satp\_A} + \code{FdTable}\\收命令 \code{crash} $\rightarrow$ \code{fork()}+\code{wait()}};
-    \node[warnnode, right=30mm of ush, minimum width=4.2cm, minimum height=1.6cm] (crash)
-        {\textbf{\code{/bin/crash}（子进程 U-Mode）}\\独立页表 \code{satp\_B}（\code{do\_execve}）\\执行 \code{*(u64*)0x0 = 0xDEADBEEF...}};
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=9pt, inner ysep=7pt},
+    lbl/.style={font=\scriptsize\sffamily, fill=white, inner sep=2.5pt}
+]
+    % Top layer: U-Mode processes (3.8 cm open center gap!)
+    \node[usernode, minimum width=5.8cm, minimum height=1.8cm] (ush) at (2.9, 0)
+        {\textbf{\code{/bin/ush}（父进程 · U-Mode, \code{SPP=0}）}\\[3pt]
+         独立页表 \code{satp\_A} + \code{FdTable}\\
+         收命令 \code{crash} $\rightarrow$ \code{fork() + wait()}};
+    \node[warnnode, minimum width=5.8cm, minimum height=1.8cm] (crash) at (12.5, 0)
+        {\textbf{\code{/bin/crash}（子进程 · U-Mode）}\\[3pt]
+         独立页表 \code{satp\_B}（\code{do\_execve}）\\
+         执行 \code{*(u64*)0x0 = 0xDEADBEEF...}};
 
-    % Hardware boundary line
-    \draw[dashed, line width=1.1pt, color=NavyMid] (-2.8, -1.6) -- (11.2, -1.6);
-    \node[fill=white, font=\sffamily\bfseries\scriptsize, color=NavyMid] at (4.2, -1.6)
+    % Hardware Privilege Boundary (wide vertical separation!)
+    \draw[dashed, line width=1.15pt, draw=NavyMid] (-0.2, -2.55) -- (15.6, -2.55);
+    \node[fill=white, draw=NavyMid!55, rounded corners=3pt, line width=0.65pt,
+          font=\sffamily\bfseries\scriptsize, text=NavyMid, inner xsep=8pt, inner ysep=3.5pt]
+        at (7.7, -2.55)
         {RISC-V 硅片特权级硬件边界（U-Mode \code{SPP=0} $\leftrightarrow$ S-Mode \code{SPP=1}）};
 
-    % S-Mode / Hardware layer
-    \node[kernnode, below=17mm of ush, minimum width=4.0cm, minimum height=1.65cm] (sys)
-        {\textbf{\code{proc::syscall::dispatch()}}\\校验 \code{user\_range\_valid()}\\开 \code{sstatus.SUM} 安全拷参\\执行 \code{fork} / \code{do\_execve} / \code{wait}};
-    \node[hwboxnode, below=17mm of crash, minimum width=4.2cm, minimum height=1.65cm] (mmu)
-        {\textbf{MMU 硬件页错拦截 + \code{trap\_dispatch}}\\\code{scause=15}（Store Page Fault）, \code{stval=0x0}\\查验 \code{sstatus.SPP == 0}（来自 U-Mode）\\$\Rightarrow$ \code{exit\_current(-11)}（绝不 \code{KPANIC}！）};
+    % Bottom layer: S-Mode kernel & MMU hardware trap
+    \node[kernnode, minimum width=5.8cm, minimum height=2.1cm] (sys) at (2.9, -5.2)
+        {\textbf{\code{proc::syscall::dispatch()}}\\[3pt]
+         校验 \code{user\_range\_valid()}\\
+         开 \code{sstatus.SUM} 安全拷参\\
+         执行 \code{fork} / \code{do\_execve} / \code{wait}};
+    \node[hwboxnode, minimum width=5.8cm, minimum height=2.1cm] (mmu) at (12.5, -5.2)
+        {\textbf{MMU 页错拦截 + \code{trap\_dispatch}}\\[3pt]
+         \code{scause=15}（Store PF），\code{stval=0x0}\\
+         查验 \code{sstatus.SPP == 0}（来自 U-Mode）\\
+         $\Rightarrow$ \code{exit\_current(-11)}（绝不 \code{KPANIC}！）};
 
-    \draw[vecarrow] (ush) -- node[above, font=\scriptsize\sffamily]{\code{fork} + \code{execve}} (crash);
-    \draw[vecarrow] (ush.south) -- node[left, font=\scriptsize]{\code{ecall} / \code{sret}} (sys.north);
-    \draw[redarrow, line width=1.2pt] (crash.south) -- node[right, font=\scriptsize\bfseries, color=DarkRed]{硬件陷入异常} (mmu.north);
-    \draw[vecarrow, draw=DarkGreen, line width=1.1pt] (mmu.west) -- node[above, font=\scriptsize\sffamily, color=DarkGreen]{唤醒父进程回收} node[below, font=\scriptsize, color=DarkGreen]{返回 \code{SIGSEGV (-11)}} (sys.east);
-\end{tikzpicture}%
-}
+    % Clean arrows with non-colliding white-filled labels
+    \draw[vecarrow] (ush.east) -- node[above=3pt, lbl]{\code{fork()} + \code{execve()}} (crash.west);
+
+    % Left vertical bidirectional syscall path (label cleanly ABOVE dashed boundary)
+    \draw[vecarrow] ([xshift=-0.5cm]ush.south) --
+        node[pos=0.28, lbl]{\code{ecall} / \code{sret}} ([xshift=-0.5cm]sys.north);
+
+    % Right vertical hardware fault trap (label cleanly ABOVE dashed boundary)
+    \draw[redarrow, line width=1.25pt] ([xshift=0.5cm]crash.south) --
+        node[pos=0.28, lbl, font=\scriptsize\sffamily\bfseries, text=DarkRed]{硬件陷入异常} ([xshift=0.5cm]mmu.north);
+
+    % Bottom horizontal return path (3.8 cm gap!)
+    \draw[vecarrow, draw=DarkGreen, line width=1.15pt] (mmu.west) --
+        node[above=4pt, lbl, text=DarkGreen]{唤醒父进程回收}
+        node[below=4pt, lbl, text=DarkGreen]{返回 \code{SIGSEGV (-11)}} (sys.east);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{独立 U-Mode ELF64 \code{/bin/ush} $\rightarrow$ \code{fork}+\code{execve("/bin/crash")} $\rightarrow$ MMU 硬件拦截与 \code{SIGSEGV (-11)} 隔离架构}
 \label{fig:umode-isolation}
 \end{figure}

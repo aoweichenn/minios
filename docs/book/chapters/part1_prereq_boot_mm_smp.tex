@@ -16,78 +16,86 @@
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
-\begin{tikzpicture}[node distance=0.8cm]
-    % CPU Chip Container
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    every node/.style={inner xsep=8pt, inner ysep=5pt}
+]
+    % CPU Chip Container (0 .. 15.8, height 4.7cm)
     \node[draw=NavyDark!80, fill=CodeBg, rounded corners=6pt, line width=1pt,
-          minimum width=15.6cm, minimum height=4.1cm, anchor=north west] (cpu_chip) at (0,0) {};
-    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=north west] at (0.3,-0.15)
+          minimum width=15.8cm, minimum height=4.7cm, anchor=north west, inner sep=0pt] (cpu_chip) at (0, 0) {};
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=north west] at (0.35, -0.18)
         {多核 RISC-V 64 CPU 芯片（QEMU \texttt{virt} 最多支持 8 颗硬件核心 / Hart）};
 
-    % Hart 0
-    \node[hwboxnode, minimum width=4.6cm, minimum height=2.9cm, anchor=north west] (hart0) at (0.35,-0.8) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (2.65,-0.88) {核心 0（Hart 0 / BSP 主核）};
-    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-1.55) {32 个通用寄存器 \code{x0\textasciitilde{}x31} + \code{PC}};
-    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-2.22) {控制状态寄存器 CSR（\code{stvec/satp/...}）};
-    \node[kernnode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (2.65,-2.90) {私有 L1/L2 缓存（64B 行）+ MMU/TLB};
+    % Hart 0 (x = 0.35 .. 5.15, center = 2.75)
+    \node[hwboxnode, minimum width=4.8cm, minimum height=3.45cm, anchor=north west, inner sep=0pt] (hart0) at (0.35, -0.9) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (2.75, -0.98) {核心 0（Hart 0 / BSP 主核）};
+    \node[graynode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (2.75, -1.85)
+        {32 个通用寄存器 \texttt{x0\textasciitilde{}x31} + \texttt{PC}};
+    \node[graynode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (2.75, -2.72)
+        {控制状态 CSR (\texttt{stvec/satp/...})};
+    \node[kernnode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (2.75, -3.59)
+        {私有 L1/L2 缓存 (64B) + MMU/TLB};
 
-    % Hart 1
-    \node[hwboxnode, minimum width=4.6cm, minimum height=2.9cm, anchor=north west] (hart1) at (5.35,-0.8) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (7.65,-0.88) {核心 1（Hart 1 / AP 从核）};
-    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-1.55) {32 个通用寄存器 \code{x0\textasciitilde{}x31} + \code{PC}};
-    \node[graynode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-2.22) {控制状态寄存器 CSR（\code{stvec/satp/...}）};
-    \node[kernnode, minimum width=4.1cm, minimum height=0.52cm, font=\scriptsize] at (7.65,-2.90) {私有 L1/L2 缓存（64B 行）+ MMU/TLB};
+    % Hart 1 (x = 5.50 .. 10.30, center = 7.90)
+    \node[hwboxnode, minimum width=4.8cm, minimum height=3.45cm, anchor=north west, inner sep=0pt] (hart1) at (5.50, -0.9) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (7.90, -0.98) {核心 1（Hart 1 / AP 从核）};
+    \node[graynode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (7.90, -1.85)
+        {32 个通用寄存器 \texttt{x0\textasciitilde{}x31} + \texttt{PC}};
+    \node[graynode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (7.90, -2.72)
+        {控制状态 CSR (\texttt{stvec/satp/...})};
+    \node[kernnode, minimum width=4.35cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] at (7.90, -3.59)
+        {私有 L1/L2 缓存 (64B) + MMU/TLB};
 
-    % Hart 2..N
-    \node[hwboxnode, dashed, minimum width=4.8cm, minimum height=2.9cm, anchor=north west] (hartn) at (10.35,-0.8) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (12.75,-0.88) {核心 2 $\sim$ 7（对称多处理 SMP）};
-    \node[font=\sffamily\scriptsize, text=SlateText, align=center] at (12.75,-2.25)
-        {每核独立执行指令流\\独立维护私有寄存器与 TLB\\通过 MESI 协议保持缓存一致};
+    % Hart 2..7 (x = 10.65 .. 15.45, center = 13.05)
+    \node[hwboxnode, dashed, minimum width=4.8cm, minimum height=3.45cm, anchor=north west, inner sep=0pt] (hartn) at (10.65, -0.9) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=NavyMid, anchor=north] at (13.05, -0.98) {核心 2 $\sim$ 7（对称多处理 SMP）};
+    \node[font=\sffamily\scriptsize, text=SlateText, align=center] at (13.05, -2.68)
+        {每核独立执行指令流\\[4pt]独立维护私有寄存器与 TLB\\[4pt]通过 MESI 协议保持缓存一致};
 
-    % System Bus Bar
-    \node[draw=NavyMid, fill=NavyMid, text=white, rounded corners=3pt,
-          minimum width=15.6cm, minimum height=0.72cm, font=\sffamily\bfseries\small, anchor=north west]
-          (bus) at (0,-4.85) {系统互联总线（System Bus：物理地址线 PA + 64 位数据线 + 中断信号线）};
+    % System Bus Bar (0 .. 15.8, y = -5.65 .. -6.45)
+    \node[draw=NavyMid, fill=NavyMid, text=white, rounded corners=4pt,
+          minimum width=15.8cm, minimum height=0.82cm, font=\sffamily\bfseries\small, anchor=north west]
+          (bus) at (0, -5.65) {系统互联总线（System Bus：物理地址线 PA + 64 位数据线 + 中断信号线）};
 
     % Arrows CPU <-> Bus
-    \draw[vecarrow, <->] (2.65,-3.7) -- (2.65,-4.85);
-    \draw[vecarrow, <->] (7.65,-3.7) -- (7.65,-4.85);
-    \draw[vecarrow, <->] (12.75,-3.7) -- (12.75,-4.85);
+    \draw[vecarrow, <->, line width=1.05pt] (2.75, -4.35) -- (2.75, -5.65);
+    \draw[vecarrow, <->, line width=1.05pt] (7.90, -4.35) -- (7.90, -5.65);
+    \draw[vecarrow, <->, line width=1.05pt] (13.05, -4.35) -- (13.05, -5.65);
 
-    % Bottom 4 Hardware Devices
-    \node[kernnode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (ram) at (0,-6.35) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (1.825,-6.45) {1. 物理内存 DRAM};
-    \node[font=\scriptsize, align=center, text=NavyDark] at (1.825,-7.6)
-        {\code{0x8000\_0000} 起\\128 MiB $\sim$ 8 GiB\\本质是巨大字节数组\\\code{uint8\_t mem[]}};
+    % Bottom 4 Hardware Devices (4 * 3.65 + 3 * 0.40 = 15.80cm)
+    \node[kernnode, minimum width=3.65cm, minimum height=2.75cm, anchor=north west, inner sep=0pt] (ram) at (0, -7.45) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (1.825, -7.58) {1. 物理内存 DRAM};
+    \node[font=\sffamily\scriptsize, align=center, text=NavyDark] at (1.825, -8.98)
+        {\texttt{0x8000\_0000} 起\\[3pt]128 MiB $\sim$ 8 GiB\\[3pt]本质是巨大字节数组\\[2pt]\texttt{uint8\_t mem[]}};
 
-    \node[usernode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (uart) at (3.98,-6.35) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (5.805,-6.45) {2. 串口 UART0 MMIO};
-    \node[font=\scriptsize, align=center, text=NavyDark] at (5.805,-7.6)
-        {\code{0x1000\_0000}\\NS16550A 寄存器窗\\写 1 字节即输出屏幕\\必须加 \code{volatile}};
+    \node[usernode, minimum width=3.65cm, minimum height=2.75cm, anchor=north west, inner sep=0pt] (uart) at (4.05, -7.45) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (5.875, -7.58) {2. 串口 UART0 MMIO};
+    \node[font=\sffamily\scriptsize, align=center, text=NavyDark] at (5.875, -8.98)
+        {\texttt{0x1000\_0000}\\[3pt]NS16550A 寄存器窗\\[3pt]写 1 字节即输出屏幕\\[2pt]必须加 \texttt{volatile}};
 
-    \node[usernode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (virtio) at (7.96,-6.35) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (9.785,-6.45) {3. VirtIO 外设 MMIO};
-    \node[font=\scriptsize, align=center, text=NavyDark] at (9.785,-7.6)
-        {\code{0x1000\_1000} 起\\块设备磁盘 / 网卡\\通过 DMA 与内存\\高速批量交换数据};
+    \node[usernode, minimum width=3.65cm, minimum height=2.75cm, anchor=north west, inner sep=0pt] (virtio) at (8.10, -7.45) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, anchor=north] at (9.925, -7.58) {3. VirtIO 外设 MMIO};
+    \node[font=\sffamily\scriptsize, align=center, text=NavyDark] at (9.925, -8.98)
+        {\texttt{0x1000\_1000} 起\\[3pt]块设备磁盘 / 网卡\\[3pt]通过 DMA 与内存\\[2pt]高速批量交换数据};
 
-    \node[warnnode, minimum width=3.65cm, minimum height=2.35cm, anchor=north west] (plic) at (11.95,-6.35) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (13.775,-6.45) {4. 中断控制器 PLIC};
-    \node[font=\scriptsize, align=center, text=NavyDark] at (13.775,-7.6)
-        {\code{0x0C00\_0000}\\汇聚串口/磁盘/网卡\\按优先级仲裁并拉响\\CPU 外部中断线};
+    \node[warnnode, minimum width=3.65cm, minimum height=2.75cm, anchor=north west, inner sep=0pt] (plic) at (12.15, -7.45) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (13.975, -7.58) {4. 中断控制器 PLIC};
+    \node[font=\sffamily\scriptsize, align=center, text=NavyDark] at (13.975, -8.98)
+        {\texttt{0x0C00\_0000}\\[3pt]汇聚串口 / 磁盘 / 网卡\\[3pt]按优先级仲裁并拉响\\[2pt]CPU 外部中断线};
 
     % Bus <-> Devices
-    \draw[vecarrow, <->] (1.825,-5.57) -- (1.825,-6.35);
-    \draw[vecarrow, <->] (5.805,-5.57) -- (5.805,-6.35);
-    \draw[vecarrow, <->] (9.785,-5.57) -- (9.785,-6.35);
-    \draw[redarrow, <->] (13.775,-5.57) -- (13.775,-6.35);
+    \draw[vecarrow, <->, line width=1.05pt] (1.825, -6.47) -- (1.825, -7.45);
+    \draw[vecarrow, <->, line width=1.05pt] (5.875, -6.47) -- (5.875, -7.45);
+    \draw[vecarrow, <->, line width=1.05pt] (9.925, -6.47) -- (9.925, -7.45);
+    \draw[redarrow, <->, line width=1.05pt] (13.975, -6.47) -- (13.975, -7.45);
 
     % IRQ line from UART/VirtIO to PLIC
-    \draw[redarrow, dashed] (5.805,-8.7) -- (5.805,-9.15) -- (13.775,-9.15) -- (13.775,-8.7);
-    \draw[redarrow, dashed] (9.785,-8.7) -- (9.785,-9.15);
-    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=2pt] at (9.785,-9.15)
+    \draw[redarrow, dashed, line width=0.95pt] (5.875, -10.20) -- (5.875, -10.95) -- (13.975, -10.95) -- (13.975, -10.20);
+    \draw[redarrow, dashed, line width=0.95pt] (9.925, -10.20) -- (9.925, -10.95);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt] at (9.925, -10.95)
         {外设硬件中断请求线（如 UART0 = IRQ 10）};
-\end{tikzpicture}%
-}
+\end{tikzpicture}
+\end{adjustbox}
 \caption{计算机主板四大硬件部件与系统总线拓扑图（QEMU RISC-V 64 \texttt{virt} 平台）}
 \label{fig:ch1-hw-bus}
 \end{figure}
@@ -130,64 +138,80 @@
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % Address Axis
-    \draw[vecarrow, line width=1.1pt, draw=NavyDark] (-0.8, 0.2) -- (-0.8, 7.6);
-    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=south] at (-0.8, 7.65) {高地址};
-    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (-0.8, 0.15) {低地址};
-    \draw[redarrow, line width=1.2pt] (-1.6, 7.2) -- (-1.6, 1.0);
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, rotate=90, anchor=south] at (-1.75, 4.1) {栈生长方向（压栈 \code{sp -= N}）};
+    % Left Address & Growth Axis (x = 0.0 and x = 0.95)
+    \draw[redarrow, line width=1.2pt] (0.2, 7.8) -- (0.2, 0.5);
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, rotate=90, anchor=south] at (0.05, 4.15)
+        {栈生长方向（压栈 \texttt{sp -= N}）};
 
-    % Stack Frame 0: _start / boot_stack_top
-    \node[graynode, minimum width=6.2cm, minimum height=0.8cm, anchor=south west] (top) at (0, 6.7)
-        {\code{\_\_boot\_stack\_top}（\code{entry.S} 初始化：\code{fp = 0} 哨兵）};
+    \draw[vecarrow, line width=1.1pt, draw=NavyDark] (1.05, 0.25) -- (1.05, 8.15);
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=south] at (1.05, 8.20) {高地址};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (1.05, 0.20) {低地址};
 
-    % Stack Frame 1: kmain()
-    \node[hwboxnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (km_ra) at (0, 5.98)
-        {\code{*(fp\_kmain - 8)} = 保存的返回地址 \code{ra}（指向 \code{\_start}）};
-    \node[hwboxnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (km_fp) at (0, 5.26)
-        {\code{*(fp\_kmain - 16)} = 保存的 \code{prev\_fp = 0x0}（回溯终点）};
-    \node[memcell, fill=SoftBlue!45, minimum width=6.2cm, minimum height=0.85cm, anchor=south west] (km_loc) at (0, 4.41)
-        {\code{kmain()} 局部变量与被调用者保存寄存器};
+    % Left Register Pointers pointing cleanly into stack west edge (x = 4.3)
+    \node[hwboxnode, minimum width=2.35cm, minimum height=0.68cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (reg_fp) at (2.65, 2.52)
+        {\textbf{\texttt{fp / s0}}（当前帧）};
+    \draw[vecarrow, line width=1.05pt] (reg_fp.east) -- (4.30, 2.52);
 
-    % Stack Frame 2: mid()
-    \node[kernnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (m_ra) at (0, 3.69)
-        {\code{*(fp\_mid - 8)} = 保存的返回地址 \code{ra}（指向 \code{kmain} 内）};
-    \node[kernnode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (m_fp) at (0, 2.97)
-        {\code{*(fp\_mid - 16)} = 保存的 \code{prev\_fp = fp\_kmain}};
-    \node[memcell, fill=SoftGreen!45, minimum width=6.2cm, minimum height=0.75cm, anchor=south west] (m_loc) at (0, 2.22)
-        {\code{backtrace\_probe\_mid()} 局部变量};
+    \node[warnnode, minimum width=2.35cm, minimum height=0.68cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (reg_sp) at (2.65, 0.25)
+        {\textbf{\texttt{sp}}（当前栈顶）};
+    \draw[redarrow, line width=1.05pt] (reg_sp.east) -- (4.30, 0.25);
 
-    % Stack Frame 3: leaf() / dump_stack()
-    \node[usernode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (l_ra) at (0, 1.50)
-        {\code{*(fp\_cur - 8)} = 保存的返回地址 \code{ra}（指向 \code{mid} 内）};
-    \node[usernode, minimum width=6.2cm, minimum height=0.72cm, anchor=south west] (l_fp) at (0, 0.78)
-        {\code{*(fp\_cur - 16)} = 保存的 \code{prev\_fp = fp\_mid}};
-    \node[memcell, fill=SoftAmber!55, minimum width=6.2cm, minimum height=0.68cm, anchor=south west] (l_loc) at (0, 0.10)
-        {当前函数 \code{dump\_stack()} 栈帧（\code{sp} 16 字节对齐）};
+    % Stack Column (x = 4.3 .. 11.4, width = 7.1cm)
+    % Frame 0: boot_stack_top
+    \node[graynode, minimum width=7.1cm, minimum height=0.80cm, font=\sffamily\scriptsize, anchor=south west] (top) at (4.3, 7.35)
+        {\texttt{\_\_boot\_stack\_top}（\texttt{entry.S} 初始化：\texttt{fp = 0} 哨兵）};
 
-    % Right-side Register Pointers & Backtrace Chain
-    \node[warnnode, minimum width=2.4cm, minimum height=0.62cm, anchor=west] (reg_sp) at (7.3, 0.10) {\textbf{\code{sp}}（当前栈顶）};
-    \draw[redarrow] (reg_sp.west) -- (6.2, 0.10);
+    % Frame 1: kmain()
+    \node[hwboxnode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (km_ra) at (4.3, 6.59)
+        {\texttt{*(fp\_kmain - 8)} = 保存的返回地址 \texttt{ra}（指向 \texttt{\_start}）};
+    \node[hwboxnode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (km_fp) at (4.3, 5.83)
+        {\texttt{*(fp\_kmain - 16)} = 保存的 \texttt{prev\_fp = 0x0}（回溯终点）};
+    \node[memcell, fill=SoftBlue!45, minimum width=7.1cm, minimum height=0.84cm, font=\sffamily\scriptsize, anchor=south west] (km_loc) at (4.3, 4.99)
+        {\texttt{kmain()} 局部变量与被调用者保存寄存器};
 
-    \node[hwboxnode, minimum width=2.4cm, minimum height=0.62cm, anchor=west] (reg_fp) at (7.3, 2.22) {\textbf{\code{fp / s0}}（当前帧）};
-    \draw[vecarrow] (reg_fp.west) -- (6.2, 2.22);
+    % Frame 2: mid()
+    \node[kernnode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (m_ra) at (4.3, 4.23)
+        {\texttt{*(fp\_mid - 8)} = 保存的返回地址 \texttt{ra}（指向 \texttt{kmain} 内）};
+    \node[kernnode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (m_fp) at (4.3, 3.47)
+        {\texttt{*(fp\_mid - 16)} = 保存的 \texttt{prev\_fp = fp\_kmain}};
+    \node[memcell, fill=SoftGreen!45, minimum width=7.1cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] (m_loc) at (4.3, 2.52)
+        {\texttt{backtrace\_probe\_mid()} 局部变量};
 
-    % Curved Frame Pointer Chain Arrows
-    \draw[vecarrow, line width=1.1pt, draw=DarkGreen] (6.2, 1.14) .. controls (7.1, 1.5) and (7.1, 3.8) .. (6.2, 4.41);
-    \node[font=\sffamily\scriptsize, text=DarkGreen, anchor=west] at (7.05, 3.15) {\textbf{第 1 跳}：取 \code{prev\_fp}};
+    % Frame 3: leaf() / dump_stack()
+    \node[usernode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (l_ra) at (4.3, 1.76)
+        {\texttt{*(fp\_cur - 8)} = 保存的返回地址 \texttt{ra}（指向 \texttt{mid} 内）};
+    \node[usernode, minimum width=7.1cm, minimum height=0.76cm, font=\sffamily\scriptsize, anchor=south west] (l_fp) at (4.3, 1.00)
+        {\texttt{*(fp\_cur - 16)} = 保存的 \texttt{prev\_fp = fp\_mid}};
+    \node[memcell, fill=SoftAmber!55, minimum width=7.1cm, minimum height=0.75cm, font=\sffamily\scriptsize, anchor=south west] (l_loc) at (4.3, 0.25)
+        {当前函数 \texttt{dump\_stack()} 栈帧（\texttt{sp} 16 字节对齐）};
 
-    \draw[vecarrow, line width=1.1pt, draw=NavyMid] (6.2, 3.33) .. controls (7.2, 4.0) and (7.2, 6.0) .. (6.2, 6.70);
-    \node[font=\sffamily\scriptsize, text=NavyMid, anchor=west] at (7.15, 5.25) {\textbf{第 2 跳}：沿链爬到 \code{kmain}};
+    % Right-side Unobstructed Backtrace Chain Arrows (x = 11.4 .. 15.8)
+    % Jump 1: l_fp.east -> top of mid() frame (y = 4.99)
+    \draw[vecarrow, line width=1.15pt, draw=DarkGreen, rounded corners=8pt]
+        (11.4, 1.38) -- (12.25, 1.38) -- (12.25, 4.99) -- (11.4, 4.99);
+    \node[font=\sffamily\scriptsize, text=DarkGreen, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (12.40, 2.85) {\textbf{第 1 跳}：取 \texttt{prev\_fp}};
 
-    \node[graynode, text width=4.6cm, font=\scriptsize, align=left, anchor=north west] at (10.3, 6.9)
-        {\textbf{编译选项保障（\code{Makefile}）}：\\
-        开启 \code{-fno-omit-frame-pointer} 后，编译器保证每层函数都按固定偏移保存 \code{ra} 与 \code{prev\_fp}。\\[4pt]
-        \textbf{弹栈恢复（Epilogue）}：\\
-        函数返回前只需从栈恢复 \code{ra}、\code{fp}，执行 \code{addi sp, sp, N} 并 \code{ret} 即可瞬间销毁本层栈帧。};
-\end{tikzpicture}%
-}
+    % Jump 2: m_fp.east -> top of kmain() frame (y = 7.35)
+    \draw[vecarrow, line width=1.15pt, draw=NavyMid, rounded corners=8pt]
+        (11.4, 3.85) -- (12.85, 3.85) -- (12.85, 7.35) -- (11.4, 7.35);
+    \node[font=\sffamily\scriptsize, text=NavyMid, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (13.00, 5.75) {\textbf{第 2 跳}：沿链爬到 \texttt{kmain}};
+
+    % Bottom Two-Column Explanation Footer (y = -1.95 .. -0.45, full width)
+    \node[graynode, minimum width=7.55cm, text width=7.05cm, minimum height=1.55cm,
+          font=\sffamily\scriptsize, align=left, anchor=north west, inner xsep=9pt, inner ysep=6pt] at (0.0, -0.45)
+        {\textbf{编译选项保障（\texttt{Makefile}）}：\\[3pt]
+         开启 \texttt{-fno-omit-frame-pointer} 后，编译器保证每层函数都按固定偏移保存 \texttt{ra} 与 \texttt{prev\_fp}。};
+
+    \node[graynode, minimum width=7.55cm, text width=7.05cm, minimum height=1.55cm,
+          font=\sffamily\scriptsize, align=left, anchor=north west, inner xsep=9pt, inner ysep=6pt] at (8.05, -0.45)
+        {\textbf{弹栈恢复（Epilogue）}：\\[3pt]
+         函数返回前只需从栈恢复 \texttt{ra}、\texttt{fp}，执行 \texttt{addi sp, sp, N} 并 \texttt{ret} 即可瞬间销毁本层栈帧。};
+\end{tikzpicture}
+\end{adjustbox}
 \caption{RISC-V 函数调用栈向低地址生长与 \texttt{sp}/\texttt{fp}/\texttt{ra} 栈帧回溯链矢量图}
 \label{fig:ch1-stack-frame}
 \end{figure}
@@ -198,59 +222,72 @@
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % Privilege horizontal bands (background)
-    \fill[SoftRed!55]   (0, 0.0) rectangle (15.4, 2.0);
-    \fill[SoftGreen!55] (0, 2.2) rectangle (15.4, 4.6);
-    \fill[SoftAmber!55] (0, 4.8) rectangle (15.4, 6.8);
+    % Privilege horizontal bands with clean 1.0cm white gutters for transition arrows
+    \fill[SoftRed!55, rounded corners=4pt]   (0, 0.0) rectangle (15.8, 2.45);
+    \fill[SoftGreen!55, rounded corners=4pt] (0, 3.55) rectangle (15.8, 6.15);
+    \fill[SoftAmber!55, rounded corners=4pt] (0, 7.25) rectangle (15.8, 9.65);
 
-    \draw[BorderRed!70, dashed]   (0, 2.1) -- (15.4, 2.1);
-    \draw[BorderGreen!70, dashed] (0, 4.7) -- (15.4, 4.7);
+    \draw[BorderRed!70, dashed, line width=0.85pt]   (0, 3.00) -- (15.8, 3.00);
+    \draw[BorderGreen!70, dashed, line width=0.85pt] (0, 6.70) -- (15.8, 6.70);
 
-    % Left privilege labels
-    \node[font=\sffamily\bfseries\small, text=DarkRed, align=center, anchor=west] at (0.2, 1.0)
-        {\textbf{M-Mode}\\机器态\\（最高权限）};
-    \node[font=\sffamily\bfseries\small, text=DarkGreen, align=center, anchor=west] at (0.2, 3.4)
-        {\textbf{S-Mode}\\监管者态\\（内核权限）};
-    \node[font=\sffamily\bfseries\small, text=DarkAmber, align=center, anchor=west] at (0.2, 5.8)
-        {\textbf{U-Mode}\\用户态\\（最低权限）};
+    % Left privilege labels (x = 0.0 .. 2.3)
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, align=center] at (1.18, 1.225)
+        {\textbf{M-Mode}\\[2pt]机器态\\[1pt]（最高权限）};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, align=center] at (1.18, 4.85)
+        {\textbf{S-Mode}\\[2pt]监管者态\\[1pt]（内核权限）};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkAmber, align=center] at (1.18, 8.45)
+        {\textbf{U-Mode}\\[2pt]用户态\\[1pt]（最低权限）};
 
-    % Step 1: Reset
-    \node[warnnode, minimum width=2.55cm, minimum height=1.35cm] (s1) at (3.7, 1.0)
-        {\textbf{1. 上电 Reset}\\CPU 从 ROM 启动\\初始化硬件与内存};
+    % Step 1: Reset (x = 2.55 .. 5.45)
+    \node[warnnode, minimum width=2.85cm, minimum height=1.75cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s1) at (3.98, 1.225)
+        {\textbf{1. 上电 Reset}\\[3pt]CPU 从 ROM 启动\\[2pt]初始化硬件与内存};
 
-    % Step 2: OpenSBI
-    \node[warnnode, minimum width=3.15cm, minimum height=1.35cm] (s2) at (7.35, 1.0)
-        {\textbf{2. OpenSBI 固件}\\驻留 \code{0x8000\_0000}\\生成硬件清单 DTB\\加载内核至 \code{0x8020\_0000}};
+    % Step 2: OpenSBI (x = 6.20 .. 9.95)
+    \node[warnnode, minimum width=3.75cm, minimum height=1.85cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s2) at (8.08, 1.225)
+        {\textbf{2. OpenSBI 固件}\\[3pt]驻留 \texttt{0x8000\_0000}\\[2pt]生成硬件清单 DTB\\[2pt]加载内核至 \texttt{0x8020\_0000}};
 
-    % Step 3: entry.S
-    \node[kernnode, minimum width=3.15cm, minimum height=1.65cm] (s3) at (7.35, 3.4)
-        {\textbf{3. \code{entry.S} (\code{\_start})}\\关中断、清 \code{sscratch}\\清零 \code{.bss} 全局区\\划分每核 16 KiB 栈};
+    % Step 3: entry.S (x = 6.20 .. 9.95)
+    \node[kernnode, minimum width=3.75cm, minimum height=1.95cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s3) at (8.08, 4.85)
+        {\textbf{3. \texttt{entry.S} (\texttt{\_start})}\\[3pt]关中断、清 \texttt{sscratch}\\[2pt]清零 \texttt{.bss} 全局区\\[2pt]划分每核 16 KiB 栈};
 
-    % Step 4: kmain
-    \node[kernnode, minimum width=3.55cm, minimum height=1.65cm] (s4) at (11.9, 3.4)
-        {\textbf{4. \code{kmain()} C++20 内核}\\UART $\to$ Trap $\to$ Buddy/Sv39\\SLUB $\to$ 4 核 SMP $\to$ 调度器\\VFS/ext4 $\to$ TCP 网络栈};
+    % Step 4: kmain (x = 11.80 .. 15.55, 1.85cm gap from s3!)
+    \node[kernnode, minimum width=3.75cm, minimum height=1.95cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s4) at (13.68, 4.85)
+        {\textbf{4. \texttt{kmain()} C++20 内核}\\[3pt]UART $\to$ Trap $\to$ Buddy/Sv39\\[2pt]SLUB $\to$ 4 核 SMP $\to$ 调度器\\[2pt]VFS/ext4 $\to$ TCP 网络栈};
 
-    % Step 5: /bin/ush
-    \node[usernode, minimum width=3.55cm, minimum height=1.35cm] (s5) at (11.9, 5.8)
-        {\textbf{5. \code{/bin/ush} 用户进程}\\独立虚拟地址空间\\只能用 \code{ecall} 请求服务\\越界访存立遭硬件拦截};
+    % Step 5: /bin/ush (x = 11.80 .. 15.55)
+    \node[usernode, minimum width=3.75cm, minimum height=1.85cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s5) at (13.68, 8.45)
+        {\textbf{5. \texttt{/bin/ush} 用户进程}\\[3pt]独立虚拟地址空间\\[2pt]只能用 \texttt{ecall} 请求服务\\[2pt]越界访存立遭硬件拦截};
 
-    % Arrows
-    \draw[vecarrow] (s1.east) -- (s2.west);
-    \draw[vecarrow] (s2.north) -- node[right, font=\scriptsize, text=NavyMid, align=left]
-        {降权切入 S-Mode\\\code{a0=hartid, a1=dtb\_pa}} (s3.south);
-    \draw[vecarrow] (s3.east) -- node[above, font=\scriptsize, text=DarkGreen] {\code{call kmain}} (s4.west);
-    \draw[vecarrow] (s4.north) -- node[right, font=\scriptsize, text=DarkAmber, align=left]
-        {\code{sret}（\code{SPP=0}）\\切入 U-Mode} (s5.south);
+    % Forward Boot Arrows
+    \draw[vecarrow, line width=1.05pt] (s1.east) -- (s2.west);
 
-    % Reverse ecall arrows
-    \draw[dasharrow, draw=BorderRed] ($(s5.west)+(0,-0.2)$) -| node[pos=0.25, above, font=\scriptsize, text=DarkRed]
-        {系统调用 \code{ecall} / 缺页陷入} ($(s4.north west)+(0.4,0)$);
-    \draw[dasharrow, draw=BorderRed] ($(s4.south)+(-0.6,0)$) |- node[pos=0.75, below, font=\scriptsize, text=DarkRed]
-        {S$\to$M 调 OpenSBI（时钟/关机/IPI）} ($(s2.east)+(0,-0.25)$);
-\end{tikzpicture}%
-}
+    \draw[vecarrow, line width=1.05pt] (s2.north) -- (s3.south);
+    \node[font=\sffamily\scriptsize, text=NavyMid, align=left, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (8.28, 3.00) {降权切入 S-Mode\\\texttt{a0=hartid, a1=dtb\_pa}};
+
+    \draw[vecarrow, line width=1.05pt] (s3.east) -- (s4.west);
+    \node[font=\sffamily\scriptsize, text=DarkGreen, fill=SoftGreen!55, inner sep=2.5pt, anchor=south]
+        at (10.88, 5.02) {\texttt{call kmain}};
+
+    % Upward sret arrow (right lane, kept cleanly inside x = 15.8)
+    \draw[vecarrow, line width=1.05pt, draw=DarkAmber] (13.80, 5.825) -- (13.80, 7.525);
+    \node[font=\sffamily\scriptsize, text=DarkAmber, align=left, fill=white, inner sep=2.5pt, rounded corners=2pt, anchor=west]
+        at (13.95, 6.70) {\texttt{sret (SPP=0)}\\切入 U-Mode};
+
+    % Reverse ecall / page fault arrow (left lane, cleanly separated)
+    \draw[dasharrow, line width=0.95pt, draw=BorderRed] (12.60, 7.525) -- (12.60, 5.825);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt, anchor=east]
+        at (12.42, 6.70) {系统调用 \texttt{ecall} / 缺页陷入};
+
+    % Reverse S->M OpenSBI call arrow (routes cleanly through empty right M-Mode zone)
+    \draw[dasharrow, line width=0.95pt, draw=BorderRed, rounded corners=6pt]
+        (13.68, 3.875) -- (13.68, 1.225) -- (s2.east);
+    \node[font=\sffamily\scriptsize, text=DarkRed, align=center, fill=SoftRed!55, inner sep=3pt, rounded corners=2pt]
+        at (12.05, 1.80) {S$\to$M 调 OpenSBI\\（时钟 / 关机 / IPI）};
+\end{tikzpicture}
+\end{adjustbox}
 \caption{从上电复位到用户态 Shell 的 5 步启动时序与 RISC-V 三大特权级阶梯矢量图}
 \label{fig:ch1-boot-priv}
 \end{figure}
@@ -379,58 +416,64 @@ RISC-V 共有 32 个整数通用寄存器 \code{x0\textasciitilde{}x31}，工程
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % Left: Physical Address Space Overview
-    \node[font=\sffamily\bfseries\small, text=NavyDark] at (2.8, 8.65) {QEMU \texttt{virt} 物理地址空间总览};
+    % Left: Physical Address Space Overview (x = 0.0 .. 5.2)
+    \node[font=\sffamily\bfseries\small, text=NavyDark] at (2.6, 9.75) {QEMU \texttt{virt} 物理地址空间总览};
 
-    \node[warnnode, minimum width=5.0cm, minimum height=0.9cm, anchor=south west] (pa_plic) at (0.3, 0.3)
-        {\code{0x0C00\_0000}：PLIC 中断控制器 MMIO};
-    \node[usernode, minimum width=5.0cm, minimum height=0.9cm, anchor=south west] (pa_uart) at (0.3, 1.35)
-        {\code{0x1000\_0000}：UART0 / VirtIO MMIO};
-    \node[graynode, dashed, minimum width=5.0cm, minimum height=0.6cm, anchor=south west, font=\scriptsize] (pa_gap) at (0.3, 2.4)
+    \node[warnnode, minimum width=5.2cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] (pa_plic) at (0.0, 0.0)
+        {\texttt{0x0C00\_0000}：PLIC 中断控制器 MMIO};
+    \node[usernode, minimum width=5.2cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] (pa_uart) at (0.0, 1.25)
+        {\texttt{0x1000\_0000}：UART0 / VirtIO MMIO};
+    \node[graynode, dashed, minimum width=5.2cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (pa_gap) at (0.0, 2.50)
         {$\cdots\cdots$ 未映射 / PCIe 窗口 $\cdots\cdots$};
-    \node[warnnode, minimum width=5.0cm, minimum height=1.15cm, anchor=south west] (pa_sbi) at (0.3, 3.15)
-        {\textbf{OpenSBI M-Mode 固件保留区 (2 MiB)}\\\code{0x8000\_0000 .. 0x801F\_FFFF}（内核禁碰）};
-    \node[kernnode, line width=1.1pt, minimum width=5.0cm, minimum height=2.15cm, anchor=south west] (pa_kern) at (0.3, 4.45)
-        {\textbf{\code{minios} 内核镜像区}\\\code{0x8020\_0000} (\code{\_\_kernel\_start})\\$\downarrow$ 4 KiB 严格页对齐 $\downarrow$\\\code{\_\_kernel\_end}};
-    \node[hwboxnode, minimum width=5.0cm, minimum height=1.35cm, anchor=south west] (pa_free) at (0.3, 6.75)
-        {\textbf{剩余可用物理 DRAM + DTB}\\供第 4 章 \code{Page[]} 与 Buddy 托管\\直至 \code{ram\_base + ram\_size}};
+    \node[warnnode, minimum width=5.2cm, minimum height=1.25cm, font=\sffamily\scriptsize, anchor=south west] (pa_sbi) at (0.0, 3.50)
+        {\textbf{OpenSBI M-Mode 固件保留区 (2 MiB)}\\[2pt]\texttt{0x8000\_0000 .. 0x801F\_FFFF}（内核禁碰）};
+    \node[kernnode, line width=1.15pt, minimum width=5.2cm, minimum height=2.35cm, font=\sffamily\scriptsize, anchor=south west] (pa_kern) at (0.0, 5.05)
+        {\textbf{\texttt{minios} 内核镜像区}\\[3pt]\texttt{0x8020\_0000} (\texttt{\_\_kernel\_start})\\[3pt]$\downarrow$ 4 KiB 严格页对齐 $\downarrow$\\[3pt]\texttt{\_\_kernel\_end}};
+    \node[hwboxnode, minimum width=5.2cm, minimum height=1.55cm, font=\sffamily\scriptsize, anchor=south west] (pa_free) at (0.0, 7.70)
+        {\textbf{剩余可用物理 DRAM + DTB}\\[2pt]供第 4 章 \texttt{Page[]} 与 Buddy 托管\\[2pt]直至 \texttt{ram\_base + ram\_size}};
 
-    % Zoom-in connector lines
-    \draw[dasharrow, draw=BorderGreen] (5.3, 4.45) -- (7.0, 0.35);
-    \draw[dasharrow, draw=BorderGreen] (5.3, 6.60) -- (7.0, 8.15);
+    % Zoom-in shaded trapezoid + crisp dashed connector lines (x = 5.2 .. 7.0)
+    \fill[SoftGreen!40, opacity=0.55] (5.2, 5.05) -- (7.0, 0.0) -- (7.0, 9.25) -- (5.2, 7.40) -- cycle;
+    \draw[dasharrow, draw=BorderGreen, line width=0.95pt] (5.2, 5.05) -- (7.0, 0.05);
+    \draw[dasharrow, draw=BorderGreen, line width=0.95pt] (5.2, 7.40) -- (7.0, 9.20);
 
-    % Right: Detailed kernel.ld Sections (Zoomed)
-    \node[font=\sffamily\bfseries\small, text=DarkGreen] at (11.3, 8.65) {\texttt{kernel.ld} 4 KiB 对齐段布局（放大图）};
+    % Right: Detailed kernel.ld Sections (Zoomed, uniform width 8.8cm, x = 7.0 .. 15.8)
+    \node[font=\sffamily\bfseries\small, text=DarkGreen] at (11.4, 9.75) {\texttt{kernel.ld} 4 KiB 对齐段布局（放大图）};
 
-    \node[hwboxnode, minimum width=8.4cm, minimum height=1.25cm, anchor=south west, align=left, font=\scriptsize] (sec_text) at (7.0, 6.9)
-        {\textbf{\code{.text}（代码段）} \hfill \code{0x8020\_0000} $\to$ \code{\_\_text\_end}\\
-        \code{KEEP(*(.text.entry))} 锁死 \code{\_start} 于首字节 + \code{*(.text.*)}\\
-        \textbf{未来 Sv39 硬件权限}：\code{R + X}（只读可执行，防代码篡改）};
+    \node[hwboxnode, minimum width=8.8cm, text width=8.15cm, minimum height=1.45cm, anchor=south west,
+          align=left, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (sec_text) at (7.0, 7.80)
+        {\textbf{\texttt{.text}（代码段）} \hfill \texttt{0x8020\_0000} $\to$ \texttt{\_\_text\_end}\\[2pt]
+         \texttt{KEEP(*(.text.entry))} 锁死 \texttt{\_start} 于首字节 + \texttt{*(.text.*)}\\[2pt]
+         \textbf{未来 Sv39 硬件权限}：\texttt{R + X}（只读可执行，防代码篡改）};
 
-    \node[graynode, minimum width=8.4cm, minimum height=1.35cm, anchor=south west, align=left, font=\scriptsize] (sec_ro) at (7.0, 5.35)
-        {\textbf{\code{.rodata}（只读数据段）} \hfill \code{\_\_rodata\_start} $\to$ \code{\_\_rodata\_end}\\
-        字符串常量 + 8B 对齐 \code{KEEP(*(.init\_array))} C++ 构造表\\
-        \textbf{未来 Sv39 硬件权限}：\code{R}（只读，不可写不可执行）};
+    \node[graynode, minimum width=8.8cm, text width=8.15cm, minimum height=1.45cm, anchor=south west,
+          align=left, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (sec_ro) at (7.0, 6.00)
+        {\textbf{\texttt{.rodata}（只读数据段）} \hfill \texttt{\_\_rodata\_start} $\to$ \texttt{\_\_rodata\_end}\\[2pt]
+         字符串常量 + 8B 对齐 \texttt{KEEP(*(.init\_array))} C++ 构造表\\[2pt]
+         \textbf{未来 Sv39 硬件权限}：\texttt{R}（只读，不可写不可执行）};
 
-    \node[usernode, minimum width=8.4cm, minimum height=1.15cm, anchor=south west, align=left, font=\scriptsize] (sec_data) at (7.0, 4.0)
-        {\textbf{\code{.data}（已初始化读写数据段）} \hfill \code{\_\_data\_start} $\to$ \code{\_\_data\_end}\\
-        带非零初值的全局/静态变量（如 \code{int x = 42;}）\\
-        \textbf{未来 Sv39 硬件权限}：\code{R + W}（可读写，禁止执行）};
+    \node[usernode, minimum width=8.8cm, text width=8.15cm, minimum height=1.45cm, anchor=south west,
+          align=left, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (sec_data) at (7.0, 4.20)
+        {\textbf{\texttt{.data}（已初始化读写数据段）} \hfill \texttt{\_\_data\_start} $\to$ \texttt{\_\_data\_end}\\[2pt]
+         带非零初值的全局 / 静态变量（如 \texttt{int x = 42;}）\\[2pt]
+         \textbf{未来 Sv39 硬件权限}：\texttt{R + W}（可读写，禁止执行）};
 
-    \node[kernnode, minimum width=8.4cm, minimum height=1.25cm, anchor=south west, align=left, font=\scriptsize] (sec_bss) at (7.0, 2.55)
-        {\textbf{\code{.bss}（零初始化数据段，NOBITS）} \hfill \code{\_\_bss\_start} $\to$ \code{\_\_bss\_end}\\
-        初值为 0 的全局变量，不占 ELF 体积，启动时由 \code{entry.S} 刷零\\
-        \textbf{未来 Sv39 硬件权限}：\code{R + W}（可读写，禁止执行）};
+    \node[kernnode, minimum width=8.8cm, text width=8.15cm, minimum height=1.45cm, anchor=south west,
+          align=left, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (sec_bss) at (7.0, 2.40)
+        {\textbf{\texttt{.bss}（零初始化数据段，NOBITS）} \hfill \texttt{\_\_bss\_start} $\to$ \texttt{\_\_bss\_end}\\[2pt]
+         初值为 0 的全局变量，不占 ELF 体积，启动时由 \texttt{entry.S} 刷零\\[2pt]
+         \textbf{未来 Sv39 硬件权限}：\texttt{R + W}（可读写，禁止执行）};
 
-    \node[kernnode, fill=SoftGreen!70, minimum width=8.4cm, minimum height=2.0cm, anchor=south west, align=left, font=\scriptsize] (sec_stk) at (7.0, 0.35)
-        {\textbf{\code{.boot\_stack}（8 核独立启动栈，共 128 KiB）} \hfill \code{\_\_boot\_stack\_bottom}\\
-        每颗 Hart 独占 16 KiB，杜绝多核互踩：\\
-        \code{sp(hartid) = \_\_boot\_stack\_bottom + (hartid + 1) * 16384}\\
-        \code{[Hart 0: 16K] | [Hart 1: 16K] | ... | [Hart 7: 16K]} $\to$ \code{\_\_kernel\_end}};
-\end{tikzpicture}%
-}
+    \node[kernnode, fill=SoftGreen!70, minimum width=8.8cm, text width=8.15cm, minimum height=2.05cm, anchor=south west,
+          align=left, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (sec_stk) at (7.0, 0.0)
+        {\textbf{\texttt{.boot\_stack}（8 核独立启动栈，共 128 KiB）} \hfill \texttt{\_\_boot\_stack\_bottom}\\[2pt]
+         每颗 Hart 独占 16 KiB，杜绝多核互踩：\\[2pt]
+         \texttt{sp(hartid) = \_\_boot\_stack\_bottom + (hartid + 1) * 16384}\\[2pt]
+         \texttt{[Hart 0: 16K] | [Hart 1: 16K] | ... | [Hart 7: 16K]} $\to$ \texttt{\_\_kernel\_end}};
+\end{tikzpicture}
+\end{adjustbox}
 \caption{QEMU \texttt{virt} 物理地址空间与 \texttt{kernel.ld} 4 KiB 严格页对齐段布局精细矢量图}
 \label{fig:ch2-memory-layout}
 \end{figure}
@@ -581,90 +624,117 @@ Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*
 
 \section{288 字节 \code{TrapFrame} 布局与 PLIC 硬件握手流}
 
-硬件虽然保存了 4 个 CSR，但对 CPU 里正在使用的 32 个通用寄存器一概不管！因此 \code{trap\_entry.S} 必须在栈上开辟 \textbf{288 字节（$36 \times 8 = 18 \times 16$，严格 16 字节对齐）}的 \code{struct TrapFrame} 快照保存全部现场。与此同时，当外部设备（如 10 号线 UART0）拉响中断时，所有外设汇总到物理地址 \code{0x0C00\_0000} 的 \textbf{PLIC（平台级中断控制器）}，由内核按 \code{claim()} $\to$ 驱动处理 $\to$ \code{complete()} 状态机完成握手。图~\ref{fig:ch3-trap-plic} 并排展示了这两大核心机制的精确结构。
+硬件虽然保存了 4 个 CSR，但对 CPU 里正在使用的 32 个通用寄存器一概不管！因此 \code{trap\_entry.S} 必须在栈上开辟 \textbf{288 字节（$36 \times 8 = 18 \times 16$，严格 16 字节对齐）}的 \code{struct TrapFrame} 快照保存全部现场。与此同时，当外部设备（如 10 号线 UART0）拉响中断时，所有外设汇总到物理地址 \code{0x0C00\_0000} 的 \textbf{PLIC（平台级中断控制器）}，由内核按 \code{claim()} $\to$ 驱动处理 $\to$ \code{complete()} 状态机完成握手。图~\ref{fig:ch3-trapframe} 与图~\ref{fig:ch3-plic} 分别展示了这两大核心机制的精确结构。
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % ================= Left Panel: 288-byte TrapFrame =================
-    \node[font=\sffamily\bfseries\small, text=NavyDark] at (3.25, 8.6) {(a) 288 字节 \texttt{TrapFrame} 栈内存精确布局};
+    % Left stack pointer annotations (x = 0.0 .. 2.8)
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=east] at (2.25, 8.10) {\texttt{sp + 288}（原栈顶）};
+    \draw[vecarrow, line width=1.05pt] (2.32, 8.10) -- (2.95, 8.10);
 
-    % Stack pointer annotations
-    \node[font=\ttfamily\scriptsize, text=DarkRed, anchor=east] at (0.7, 0.45) {\code{sp}（新栈顶）};
-    \draw[redarrow] (0.75, 0.45) -- (1.2, 0.45);
-    \node[font=\ttfamily\scriptsize, text=NavyMid, anchor=east] at (0.7, 7.85) {\code{sp + 288}（原栈顶）};
-    \draw[vecarrow] (0.75, 7.85) -- (1.2, 7.85);
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, anchor=east] at (2.25, 0.20) {\texttt{sp}（新栈顶）};
+    \draw[redarrow, line width=1.05pt] (2.32, 0.20) -- (2.95, 0.20);
 
-    % Cells from bottom (low addr = offset 0) to top (high addr = offset 288)
-    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf0) at (1.2, 0.45)
-        {off \code{0} : \code{regs[0] (x0/zero)}};
-    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf1) at (1.2, 1.10)
-        {off \code{8} : \code{regs[1] (x1/ra)}};
-    \node[memcell, fill=SoftAmber!65, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf2) at (1.2, 1.75)
-        {off \code{16} : \code{regs[2] (原 sp)}};
-    \node[memcell, fill=SoftBlue!45, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf3) at (1.2, 2.40)
-        {off \code{24} : \code{regs[3] (x3/gp)}};
-    \node[memcell, fill=SoftAmber!65, minimum width=4.6cm, minimum height=0.65cm, anchor=south west] (tf4) at (1.2, 3.05)
-        {off \code{32} : \code{regs[4] (原 tp)}};
-    \node[memcell, fill=SoftBlue!30, minimum width=4.6cm, minimum height=1.20cm, anchor=south west] (tf5) at (1.2, 3.70)
-        {off \code{40 .. 248} : \code{regs[5..31]}\\(\code{t0..t6, s0..s11, a0..a7}，共 216 B)};
-    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_st) at (1.2, 4.90)
-        {off \code{256 (32*8)} : \code{sstatus}};
-    \node[memcell, fill=SoftRed!55, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_pc) at (1.2, 5.62)
-        {off \code{264 (33*8)} : \code{sepc}（C++ 可改写！）};
-    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.72cm, anchor=south west] (tf_tv) at (1.2, 6.34)
-        {off \code{272 (34*8)} : \code{stval}};
-    \node[memcell, fill=SoftGreen!60, minimum width=4.6cm, minimum height=0.79cm, anchor=south west] (tf_sc) at (1.2, 7.06)
-        {off \code{280 (35*8)} : \code{scause}};
+    % Center: 288-byte TrapFrame cells (x = 2.95 .. 9.85, width = 6.9cm)
+    \node[memcell, fill=SoftBlue!45, minimum width=6.9cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (tf0) at (2.95, 0.20)
+        {off \texttt{0} : \texttt{regs[0] (x0 / zero)}};
+    \node[memcell, fill=SoftBlue!45, minimum width=6.9cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (tf1) at (2.95, 0.90)
+        {off \texttt{8} : \texttt{regs[1] (x1 / ra)}};
+    \node[memcell, fill=SoftAmber!65, minimum width=6.9cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (tf2) at (2.95, 1.60)
+        {off \texttt{16} : \texttt{regs[2] (陷入前原 sp)}};
+    \node[memcell, fill=SoftBlue!45, minimum width=6.9cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (tf3) at (2.95, 2.30)
+        {off \texttt{24} : \texttt{regs[3] (x3 / gp)}};
+    \node[memcell, fill=SoftAmber!65, minimum width=6.9cm, minimum height=0.70cm, font=\sffamily\scriptsize, anchor=south west] (tf4) at (2.95, 3.00)
+        {off \texttt{32} : \texttt{regs[4] (陷入前原 tp)}};
+    \node[memcell, fill=SoftBlue!30, minimum width=6.9cm, minimum height=1.40cm, font=\sffamily\scriptsize, anchor=south west] (tf5) at (2.95, 3.70)
+        {off \texttt{40 .. 248} : \texttt{regs[5..31]}\\[2pt](\texttt{t0..t6, s0..s11, a0..a7}，共 216 B)};
+    \node[memcell, fill=SoftGreen!60, minimum width=6.9cm, minimum height=0.75cm, font=\sffamily\scriptsize, anchor=south west] (tf_st) at (2.95, 5.10)
+        {off \texttt{256 (32*8)} : \texttt{sstatus}};
+    \node[memcell, fill=SoftRed!55, minimum width=6.9cm, minimum height=0.75cm, font=\sffamily\scriptsize, anchor=south west] (tf_pc) at (2.95, 5.85)
+        {off \texttt{264 (33*8)} : \texttt{sepc}（C++ 可改写！）};
+    \node[memcell, fill=SoftGreen!60, minimum width=6.9cm, minimum height=0.75cm, font=\sffamily\scriptsize, anchor=south west] (tf_tv) at (2.95, 6.60)
+        {off \texttt{272 (34*8)} : \texttt{stval}};
+    \node[memcell, fill=SoftGreen!60, minimum width=6.9cm, minimum height=0.75cm, font=\sffamily\scriptsize, anchor=south west] (tf_sc) at (2.95, 7.35)
+        {off \texttt{280 (35*8)} : \texttt{scause}};
 
-    % Brace on right of TrapFrame
-    \draw[decorate, decoration={brace, amplitude=5pt}, thick, NavyMid] (5.95, 7.85) -- (5.95, 0.45)
-        node[midway, right=6pt, font=\sffamily\scriptsize, text=NavyMid, align=left]
-        {\textbf{288 B}\\$= 36 \times 8$\\16B 对齐\\传给 \code{a0}};
+    % Curly Brace (x = 10.10)
+    \draw[decorate, decoration={brace, amplitude=6pt}, thick, NavyMid] (10.10, 8.10) -- (10.10, 0.20)
+        node[midway, right=8pt, font=\sffamily\scriptsize, text=NavyMid, align=left]
+        {\textbf{288 B}\\[2pt]$= 36 \times 8$\\[2pt]16B 对齐\\[2pt]指针传 \texttt{a0}};
 
-    % ================= Right Panel: PLIC Hardware Flow =================
-    \node[font=\sffamily\bfseries\small, text=DarkRed] at (12.1, 8.6) {(b) PLIC 外部中断仲裁与 Claim/Complete 流};
+    % Right-side concise engineering callouts (x = 12.15 .. 15.80)
+    \node[warnnode, minimum width=3.75cm, text width=3.25cm, font=\sffamily\scriptsize, align=left,
+          inner xsep=8pt, inner ysep=6pt, anchor=west] (note_csr) at (12.05, 6.60)
+        {\textbf{4 个硬件 CSR 快照}\\[3pt]
+         进入 C++ 后可改写 \texttt{sepc}（如 \texttt{ecall}/\texttt{ebreak} 时令 \texttt{sepc += 4}），返回时 \texttt{sret} 立即生效。};
 
-    % Devices
-    \node[usernode, minimum width=2.4cm, minimum height=0.85cm] (d_uart) at (8.7, 7.2) {\textbf{UART0}\\IRQ = 10};
-    \node[usernode, minimum width=2.4cm, minimum height=0.85cm] (d_vio)  at (11.7, 7.2) {\textbf{VirtIO Net/Blk}\\IRQ = 1$\sim$8};
-    \node[graynode, minimum width=2.2cm, minimum height=0.85cm] (d_oth)  at (14.5, 7.2) {\textbf{其他外设}\\IRQ $N$};
+    \node[usernode, minimum width=3.75cm, text width=3.25cm, font=\sffamily\scriptsize, align=left,
+          inner xsep=8pt, inner ysep=6pt, anchor=west] (note_sp) at (12.05, 2.35)
+        {\textbf{\texttt{sp} 与 \texttt{tp} 特殊保存}\\[3pt]
+         \texttt{sscratch} 原子交换保护原 \texttt{tp}；原 \texttt{sp} 在开辟帧后先加回 \texttt{288} 再存入 \texttt{regs[2]}。};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{288 字节 \texttt{TrapFrame} 栈内存精确布局矢量图（严格 16 字节对齐）}
+\label{fig:ch3-trapframe}
+\end{figure}
 
-    % PLIC Box
-    \node[warnnode, minimum width=8.1cm, minimum height=2.2cm] (plic_box) at (11.6, 4.75) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (11.6, 5.75)
-        {PLIC 中断控制器（MMIO 基址 \code{0x0C00\_0000}）};
-    \node[graynode, minimum width=2.3cm, minimum height=0.95cm, font=\scriptsize] (p_prio) at (8.95, 4.45)
-        {优先级表\\\code{+ irq*4}};
-    \node[graynode, minimum width=2.3cm, minimum height=0.95cm, font=\scriptsize] (p_en) at (11.6, 4.45)
-        {核使能位图\\\code{+0x2000+ctx*0x80}};
-    \node[hwboxnode, minimum width=2.55cm, minimum height=0.95cm, font=\scriptsize] (p_cc) at (14.25, 4.45)
-        {Claim / Complete\\\code{+0x200004+ctx*0x1000}};
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}
+    % Top Row: External Devices (x = 0.0 .. 15.6)
+    \node[usernode, minimum width=4.2cm, minimum height=1.05cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (d_uart) at (2.40, 8.10)
+        {\textbf{串口 UART0}\\[2pt]\texttt{IRQ = 10}};
+    \node[usernode, minimum width=4.2cm, minimum height=1.05cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (d_vio) at (7.80, 8.10)
+        {\textbf{VirtIO Net / Blk}\\[2pt]\texttt{IRQ = 1 $\sim$ 8}};
+    \node[graynode, minimum width=4.2cm, minimum height=1.05cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (d_oth) at (13.20, 8.10)
+        {\textbf{其他外部外设}\\[2pt]\texttt{IRQ} $N$};
 
-    % Arrows devices -> PLIC
-    \draw[redarrow] (d_uart.south) -- (8.7, 5.85);
-    \draw[redarrow] (d_vio.south)  -- (11.7, 5.85);
-    \draw[dasharrow] (d_oth.south) -- (14.5, 5.85);
+    % Middle: PLIC Controller Container (x = 0.0 .. 15.6, y = 4.05 .. 6.55)
+    \node[warnnode, minimum width=15.6cm, minimum height=2.50cm, anchor=south west, inner sep=0pt] (plic_box) at (0.0, 4.05) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkRed, anchor=north] at (7.80, 6.42)
+        {PLIC 平台级中断控制器（MMIO 基址 \texttt{0x0C00\_0000}）};
 
-    % S-Mode Kernel Handler
-    \node[kernnode, minimum width=8.1cm, minimum height=2.55cm] (kern_box) at (11.6, 1.55) {};
-    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (11.6, 2.73)
-        {S-Mode 核心（上下文 \code{ctx = 2 * hartid + 1}）\code{trap\_dispatch()}};
-    \node[font=\scriptsize, align=left, text=NavyDark] at (11.6, 1.35)
-        {\textbf{Step 1 认领}：\code{irq = plic::claim(hartid)}（读寄存即获最高优先级 IRQ，自动屏蔽同号重入）\\
-         \textbf{Step 2 判伪}：若 \code{irq == 0} 为多核竞态伪中断，直接跳过\\
-         \textbf{Step 3 分发}：调用对应驱动 \code{uart::on\_irq()} / \code{virtio\_net::on\_irq()}\\
-         \textbf{Step 4 完成}：\code{plic::complete(hartid, irq)}（写回同地址，PLIC 放行下一次中断）};
+    \node[graynode, minimum width=4.55cm, minimum height=1.18cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=5pt] (p_prio) at (2.65, 4.92)
+        {\textbf{优先级表}\\[2pt]\texttt{+ irq * 4}};
+    \node[graynode, minimum width=4.55cm, minimum height=1.18cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=5pt] (p_en) at (7.80, 4.92)
+        {\textbf{核使能位图}\\[2pt]\texttt{+0x2000 + ctx * 0x80}};
+    \node[hwboxnode, minimum width=4.55cm, minimum height=1.18cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=5pt] (p_cc) at (12.95, 4.92)
+        {\textbf{Claim / Complete 寄存器}\\[2pt]\texttt{+0x200004 + ctx * 0x1000}};
 
-    % Handshake arrows between PLIC and Kernel
-    \draw[redarrow, line width=1.0pt] (9.2, 3.65) -- node[left, font=\scriptsize, text=DarkRed] {拉响 \code{IRQ\_S\_EXT}} (9.2, 2.83);
-    \draw[vecarrow] (13.6, 2.83) -- node[left, font=\scriptsize, text=NavyMid] {1. 读 Claim} (13.6, 3.65);
-    \draw[vecarrow, draw=DarkGreen] (14.9, 2.83) -- node[right, font=\scriptsize, text=DarkGreen] {4. 写 Complete} (14.9, 3.65);
-\end{tikzpicture}%
-}
-\caption{288 字节 \texttt{TrapFrame} 栈内存精确布局与 PLIC 外部中断请求/认领/完成硬件流矢量图}
-\label{fig:ch3-trap-plic}
+    % Arrows: Devices -> PLIC
+    \draw[redarrow, line width=1.05pt] (d_uart.south) -- (2.40, 6.55);
+    \draw[redarrow, line width=1.05pt] (d_vio.south)  -- (7.80, 6.55);
+    \draw[dasharrow, line width=0.95pt] (d_oth.south) -- (13.20, 6.55);
+
+    % Bottom: S-Mode Kernel Handler (x = 0.0 .. 15.6, y = 0.0 .. 2.75)
+    \node[kernnode, minimum width=15.6cm, minimum height=2.75cm, anchor=south west, inner sep=0pt] (kern_box) at (0.0, 0.0) {};
+    \node[font=\sffamily\bfseries\footnotesize, text=DarkGreen, anchor=north] at (7.80, 2.62)
+        {S-Mode 核心中断分发（上下文 \texttt{ctx = 2 * hartid + 1}）\texttt{trap\_dispatch()}};
+    \node[font=\sffamily\scriptsize, align=left, text=NavyDark, text width=14.6cm] at (7.80, 1.15)
+        {\textbf{Step 1 认领}：\texttt{irq = plic::claim(hartid)}（读寄存器即获最高优先级 IRQ，硬件自动屏蔽同号重入）\\[3pt]
+         \textbf{Step 2 判伪}：若 \texttt{irq == 0} 为多核竞态伪中断，直接跳过返回\\[3pt]
+         \textbf{Step 3 分发}：调用对应外设驱动处理函数 \texttt{uart::on\_irq()} / \texttt{virtio\_net::on\_irq()}\\[3pt]
+         \textbf{Step 4 完成}：\texttt{plic::complete(hartid, irq)}（写回同一地址，通知 PLIC 放行下一次中断）};
+
+    % Handshake arrows between PLIC (y = 4.05) and Kernel (y = 2.75) — 1.30cm tall gap!
+    \draw[redarrow, line width=1.1pt] (2.65, 4.05) -- (2.65, 2.75);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (2.82, 3.40) {硬件拉响 \texttt{IRQ\_S\_EXT}};
+
+    \draw[vecarrow, line width=1.05pt] (11.55, 2.75) -- (11.55, 4.05);
+    \node[font=\sffamily\scriptsize, text=NavyMid, fill=white, inner sep=3pt, rounded corners=2pt, anchor=east]
+        at (11.38, 3.40) {1. 读 Claim};
+
+    \draw[vecarrow, line width=1.05pt, draw=DarkGreen] (13.65, 2.75) -- (13.65, 4.05);
+    \node[font=\sffamily\scriptsize, text=DarkGreen, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (13.82, 3.40) {4. 写 Complete};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{PLIC 外部中断请求、优先级仲裁与 \texttt{claim}/\texttt{complete} 硬件握手流矢量图}
+\label{fig:ch3-plic}
 \end{figure}
 
 \section{\code{trap\_entry.S} 逐行精读（S-Mode 路径）}
@@ -806,91 +876,109 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % ==================== Top: 39-bit Virtual Address ====================
-    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 9.55) {1. 39 位虚拟地址（VA）位域拆解（高 25 位 bit [63:39] 必须与 bit 38 符号扩展一致）};
+    % ==================== Top: 39-bit Virtual Address (width = 16.0cm) ====================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 11.35)
+        {1. 39 位虚拟地址（VA）位域拆解（高 25 位 bit [63:39] 必须与 bit 38 符号扩展一致）};
 
-    \node[memcell, fill=CodeBg, minimum width=2.1cm, minimum height=0.85cm, anchor=south west] (va_sext) at (0, 8.4)
-        {Sign Ext\\bit [63:39]};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn2) at (2.1, 8.4)
-        {\textbf{VPN[2]} (9 bits)\\bit [38:30] (0$\sim$511)};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn1) at (5.0, 8.4)
-        {\textbf{VPN[1]} (9 bits)\\bit [29:21] (0$\sim$511)};
-    \node[memcell, fill=SoftAmber, draw=BorderAmber, minimum width=2.9cm, minimum height=0.85cm, anchor=south west] (va_vpn0) at (7.9, 8.4)
-        {\textbf{VPN[0]} (9 bits)\\bit [20:12] (0$\sim$511)};
-    \node[memcell, fill=SoftRed!70, draw=BorderRed, minimum width=4.6cm, minimum height=0.85cm, anchor=south west] (va_off) at (10.8, 8.4)
-        {\textbf{Page Offset} (12 bits)\\bit [11:0] (0$\sim$4095 字节，原样拼接)};
+    \node[memcell, fill=CodeBg, minimum width=2.2cm, minimum height=1.02cm, font=\sffamily\scriptsize, anchor=south west] (va_sext) at (0.0, 9.95)
+        {Sign Ext\\[2pt]\texttt{bit [63:39]}};
+    \node[memcell, fill=SoftBlue, draw=AccentBlue, minimum width=3.0cm, minimum height=1.02cm, font=\sffamily\scriptsize, anchor=south west] (va_vpn2) at (2.2, 9.95)
+        {\textbf{VPN[2]} (9 bits)\\[2pt]\texttt{[38:30]} (0$\sim$511)};
+    \node[memcell, fill=SoftGreen, draw=BorderGreen, minimum width=3.0cm, minimum height=1.02cm, font=\sffamily\scriptsize, anchor=south west] (va_vpn1) at (5.2, 9.95)
+        {\textbf{VPN[1]} (9 bits)\\[2pt]\texttt{[29:21]} (0$\sim$511)};
+    \node[memcell, fill=SoftAmber, draw=BorderAmber, minimum width=3.0cm, minimum height=1.02cm, font=\sffamily\scriptsize, anchor=south west] (va_vpn0) at (8.2, 9.95)
+        {\textbf{VPN[0]} (9 bits)\\[2pt]\texttt{[20:12]} (0$\sim$511)};
+    \node[memcell, fill=SoftRed!70, draw=BorderRed, minimum width=4.8cm, minimum height=1.02cm, font=\sffamily\scriptsize, anchor=south west] (va_off) at (11.2, 9.95)
+        {\textbf{Page Offset} (12 bits)\\[2pt]\texttt{[11:0]} (0$\sim$4095 字节，原样拼接)};
 
-    % ==================== satp CSR ====================
-    \node[warnnode, minimum width=2.5cm, minimum height=1.25cm, anchor=north west, font=\scriptsize] (satp) at (0, 7.2)
-        {\textbf{\code{satp} CSR}\\MODE = \code{8} (Sv39)\\ASID (16b)\\\textbf{Root PPN} (44b)};
+    % ==================== Middle: satp + L2 + L1 + L0 + Phys Page (y = 5.60 .. 8.70) ====================
+    % satp CSR (x = 0.00 .. 2.25)
+    \node[warnnode, minimum width=2.25cm, minimum height=1.75cm, anchor=north west, font=\sffamily\scriptsize,
+          inner xsep=5pt, inner ysep=6pt] (satp) at (0.0, 8.70)
+        {\textbf{\texttt{satp} CSR}\\[3pt]MODE = \texttt{8}\\[2pt]ASID (16b)\\[2pt]\textbf{Root PPN}};
 
-    % ==================== L2, L1, L0 Page Tables ====================
-    % L2 Table
-    \node[hwboxnode, minimum width=2.6cm, minimum height=2.5cm, anchor=north west] (l2) at (3.2, 7.2) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=north] at (4.5, 7.12) {L2 顶级页表 (4 KiB)};
-    \node[font=\tiny, text=SlateText] at (4.5, 6.6) {512 项，每项管 1 GiB};
-    \node[memcell, fill=AccentBlue!25, minimum width=2.25cm, minimum height=0.52cm] (l2_e) at (4.5, 5.75) {PTE[\code{VPN[2]}]};
-    \node[font=\tiny, text=NavyDark] at (4.5, 5.05) {\code{V=1, R=W=X=0} $\to$ 指针};
+    % L2 Table (x = 3.15 .. 5.95, center = 4.55)
+    \node[hwboxnode, minimum width=2.80cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (l2) at (3.15, 8.70) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=north] at (4.55, 8.58) {L2 顶级页表 (4K)};
+    \node[font=\sffamily\tiny, text=SlateText] at (4.55, 8.05) {512 项，每项管 1 GiB};
+    \node[memcell, fill=AccentBlue!25, minimum width=2.38cm, minimum height=0.60cm, font=\sffamily\scriptsize] (l2_e) at (4.55, 7.15)
+        {PTE[\texttt{VPN[2]}]};
+    \node[font=\sffamily\tiny, text=NavyDark, align=center] at (4.55, 6.18)
+        {\texttt{V=1, R=W=X=0}\\[1pt]$\to$ 指向下级页表};
 
-    % L1 Table
-    \node[kernnode, minimum width=2.75cm, minimum height=2.5cm, anchor=north west] (l1) at (6.7, 7.2) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (8.075, 7.12) {L1 二级页表 (4 KiB)};
-    \node[font=\tiny, text=SlateText] at (8.075, 6.6) {512 项，每项管 2 MiB};
-    \node[memcell, fill=BorderGreen!25, minimum width=2.35cm, minimum height=0.52cm] (l1_e) at (8.075, 5.75) {PTE[\code{VPN[1]}]};
-    \node[memcell, fill=SoftRed!60, minimum width=2.35cm, minimum height=0.45cm, font=\tiny] (l1_mega) at (8.075, 5.08) {若 R/W/X$\neq$0：2M 大页！};
+    % L1 Table (x = 6.80 .. 9.60, center = 8.20)
+    \node[kernnode, minimum width=2.80cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (l1) at (6.80, 8.70) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (8.20, 8.58) {L1 二级页表 (4K)};
+    \node[font=\sffamily\tiny, text=SlateText] at (8.20, 8.05) {512 项，每项管 2 MiB};
+    \node[memcell, fill=BorderGreen!25, minimum width=2.38cm, minimum height=0.60cm, font=\sffamily\scriptsize] (l1_e) at (8.20, 7.15)
+        {PTE[\texttt{VPN[1]}]};
+    \node[memcell, fill=SoftRed!60, minimum width=2.42cm, minimum height=0.58cm, font=\sffamily\tiny, inner xsep=3pt] (l1_mega) at (8.20, 6.18)
+        {若 \texttt{R/W/X}$\neq$0：2M 大页!};
 
-    % L0 Table
-    \node[usernode, minimum width=2.75cm, minimum height=2.5cm, anchor=north west] (l0) at (10.35, 7.2) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=north] at (11.725, 7.12) {L0 叶级页表 (4 KiB)};
-    \node[font=\tiny, text=SlateText] at (11.725, 6.6) {512 项，每项管 4 KiB};
-    \node[memcell, fill=BorderAmber!35, minimum width=2.35cm, minimum height=0.52cm] (l0_e) at (11.725, 5.75) {PTE[\code{VPN[0]}]};
-    \node[font=\tiny, text=DarkAmber] at (11.725, 5.05) {叶表项：PPN + R/W/X/U};
+    % L0 Table (x = 10.45 .. 13.25, center = 11.85)
+    \node[usernode, minimum width=2.80cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (l0) at (10.45, 8.70) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=north] at (11.85, 8.58) {L0 叶级页表 (4K)};
+    \node[font=\sffamily\tiny, text=SlateText] at (11.85, 8.05) {512 项，每项管 4 KiB};
+    \node[memcell, fill=BorderAmber!35, minimum width=2.38cm, minimum height=0.60cm, font=\sffamily\scriptsize] (l0_e) at (11.85, 7.15)
+        {PTE[\texttt{VPN[0]}]};
+    \node[font=\sffamily\tiny, text=DarkAmber, align=center] at (11.85, 6.18)
+        {叶子表项\\[1pt]\texttt{PPN + R/W/X/U}};
 
-    % Physical Page (4 KiB)
-    \node[graynode, draw=NavyDark, minimum width=1.85cm, minimum height=2.5cm, anchor=north west] (phys) at (13.65, 7.2) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (14.575, 7.12) {4 KiB 物理页};
-    \node[memcell, fill=SoftRed!45, minimum width=1.55cm, minimum height=0.55cm, font=\tiny] (phys_b) at (14.575, 5.6) {目标字节 PA};
-    \node[font=\tiny, text=SlateText, align=center] at (14.575, 4.95) {\code{(PPN<<12)}\\ \code{| Offset}};
+    % Physical Page (x = 13.90 .. 16.00, center = 14.95)
+    \node[graynode, draw=NavyDark, minimum width=2.10cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (phys) at (13.90, 8.70) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyDark, anchor=north] at (14.95, 8.58) {4 KiB 物理页};
+    \node[memcell, fill=SoftRed!45, minimum width=1.78cm, minimum height=0.64cm, font=\sffamily\tiny, inner xsep=3pt] (phys_b) at (14.95, 7.15)
+        {目标字节 PA};
+    \node[font=\sffamily\tiny, text=SlateText, align=center] at (14.95, 6.18)
+        {\texttt{(PPN<<12)}\\[1pt]\texttt{| Offset}};
 
-    % Arrows: satp -> L2 -> L1 -> L0 -> Phys
-    \draw[vecarrow] (satp.east) -- node[above, font=\tiny] {根表基址} (3.2, 6.57);
-    \draw[vecarrow] (va_vpn2.south) -- (3.55, 7.8) -- (4.5, 7.8) -- (4.5, 7.2);
-    \draw[vecarrow] (va_vpn1.south) -- (6.45, 7.8) -- (8.075, 7.8) -- (8.075, 7.2);
-    \draw[vecarrow] (va_vpn0.south) -- (9.35, 7.8) -- (11.725, 7.8) -- (11.725, 7.2);
-    \draw[redarrow] (va_off.south) -- (13.1, 7.8) -- (14.575, 7.8) -- (14.575, 7.2);
+    % Orthogonal Routing from VA fields into L2, L1, L0, Phys (y = 8.70 .. 9.95)
+    \draw[vecarrow, rounded corners=4pt] (va_vpn2.south) -- (3.70, 9.35) -- (4.55, 9.35) -- (4.55, 8.70);
+    \draw[vecarrow, rounded corners=4pt] (va_vpn1.south) -- (6.70, 9.35) -- (8.20, 9.35) -- (8.20, 8.70);
+    \draw[vecarrow, rounded corners=4pt] (va_vpn0.south) -- (9.70, 9.35) -- (11.85, 9.35) -- (11.85, 8.70);
+    \draw[redarrow, rounded corners=4pt] (va_off.south)  -- (13.60, 9.35) -- (14.95, 9.35) -- (14.95, 8.70);
 
-    \draw[vecarrow] (l2_e.east) -- node[above, font=\tiny] {PPN$\ll$12} (l1_e.west);
-    \draw[vecarrow] (l1_e.east) -- node[above, font=\tiny] {PPN$\ll$12} (l0_e.west);
-    \draw[vecarrow] (l0_e.east) -- (phys_b.west);
+    % Horizontal Page Table Walk Arrows with clean white-filled labels
+    \draw[vecarrow, line width=1.0pt] (satp.east) -- node[midway, above=2pt, font=\sffamily\tiny, text=NavyMid, fill=white, inner sep=1.5pt] {根表基址} (satp.east -| l2.west);
 
-    % 2 MiB Megapage Shortcut Arrow!
-    \draw[redarrow, line width=1.1pt] (l1_mega.south) -- (8.075, 3.85) --
-        node[above, font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=2pt]
-        {\textbf{2 MiB Megapage 捷径}：跳过 L0，直接拼 \code{VA[20:0]}（21 位偏移）$\to$ 物理大页！}
-        (14.575, 3.85) -- (14.575, 4.7);
+    \draw[vecarrow, line width=1.0pt] (l2_e.east) -- (l1_e.west);
+    \node[font=\sffamily\tiny, text=NavyMid, fill=white, inner sep=1.5pt, anchor=south] at (6.375, 7.26) {\texttt{PPN<<12}};
 
-    % ==================== Bottom: 64-bit PTE Bitfields ====================
-    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 3.05) {2. 64 位页表项（PTE）位域详解与硬件权限检查};
+    \draw[vecarrow, line width=1.0pt] (l1_e.east) -- (l0_e.west);
+    \node[font=\sffamily\tiny, text=NavyMid, fill=white, inner sep=1.5pt, anchor=south] at (10.025, 7.26) {\texttt{PPN<<12}};
 
-    \node[memcell, fill=CodeBg, minimum width=1.8cm, minimum height=0.82cm, anchor=south west] at (0, 2.0) {Reserved\\{[63:54]}};
-    \node[memcell, fill=SoftBlue, minimum width=5.6cm, minimum height=0.82cm, anchor=south west] at (1.8, 2.0) {\textbf{PPN}（44 位物理页号 = \code{pa >> 12}）\\bit [53:10]};
-    \node[memcell, fill=SoftAmber, minimum width=1.7cm, minimum height=0.82cm, anchor=south west] at (7.4, 2.0) {RSW [9:8]\\SWAP/COW};
-    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (9.1, 2.0) {\textbf{D}\\7};
-    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (9.88, 2.0) {\textbf{A}\\6};
-    \node[memcell, fill=SoftGreen, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (10.66, 2.0) {\textbf{G}\\5};
-    \node[memcell, fill=SoftAmber, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (11.44, 2.0) {\textbf{U}\\4};
-    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (12.22, 2.0) {\textbf{X}\\3};
-    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (13.0, 2.0) {\textbf{W}\\2};
-    \node[memcell, fill=SoftRed!55, minimum width=0.78cm, minimum height=0.82cm, anchor=south west] at (13.78, 2.0) {\textbf{R}\\1};
-    \node[memcell, fill=NavyMid!25, minimum width=0.92cm, minimum height=0.82cm, anchor=south west] at (14.56, 2.0) {\textbf{V}\\0};
+    \draw[vecarrow, line width=1.0pt] (l0_e.east) -- (phys_b.west);
 
-    \node[graynode, minimum width=15.48cm, minimum height=0.88cm, anchor=south west, font=\scriptsize, align=left] at (0, 0.85)
-        {\textbf{关键规则}：\code{V=1} 有效；\code{R/W/X} 全 0 表示中间页表指针，任一非 0 即为叶子页；\code{U=1} 允许用户态访问；\code{A/D} 硬件或软件置位已访问/脏页；\\
-         \textbf{TLB 缓存一致性}：CPU 内部的 TLB 会缓存 \code{VA$\to$PA} 翻译结果，修改/撤销任何 PTE 后\textbf{必须执行 \code{sfence.vma}} 刷新 TLB！};
-\end{tikzpicture}%
-}
+    % 2 MiB Megapage Shortcut Arrow (generous drop to y = 4.50)
+    \draw[redarrow, line width=1.15pt, rounded corners=5pt]
+        (l1_mega.south) -- (8.20, 4.50) -- (14.95, 4.50) -- (14.95, 5.60);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt]
+        at (11.35, 4.50) {\textbf{2 MiB Megapage 捷径}：跳过 L0，直拼 \texttt{VA[20:0]} $\to$ 物理大页};
+
+    % ==================== Bottom: 64-bit PTE Bitfields (width = 16.0cm) ====================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 3.60)
+        {2. 64 位页表项（PTE）位域详解与硬件权限检查};
+
+    \node[memcell, fill=CodeBg, minimum width=1.90cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (0.00, 2.35) {Reserved\\[1pt]\texttt{[63:54]}};
+    \node[memcell, fill=SoftBlue, minimum width=5.90cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (1.90, 2.35) {\textbf{PPN}（44 位物理页号 = \texttt{pa >> 12}）\\[1pt]\texttt{bit [53:10]}};
+    \node[memcell, fill=SoftAmber, minimum width=1.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (7.80, 2.35) {RSW \texttt{[9:8]}\\[1pt]SWAP/COW};
+    \node[memcell, fill=SoftGreen, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (9.60, 2.35) {\textbf{D}\\[1pt]7};
+    \node[memcell, fill=SoftGreen, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (10.40, 2.35) {\textbf{A}\\[1pt]6};
+    \node[memcell, fill=SoftGreen, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (11.20, 2.35) {\textbf{G}\\[1pt]5};
+    \node[memcell, fill=SoftAmber, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (12.00, 2.35) {\textbf{U}\\[1pt]4};
+    \node[memcell, fill=SoftRed!55, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (12.80, 2.35) {\textbf{X}\\[1pt]3};
+    \node[memcell, fill=SoftRed!55, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (13.60, 2.35) {\textbf{W}\\[1pt]2};
+    \node[memcell, fill=SoftRed!55, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (14.40, 2.35) {\textbf{R}\\[1pt]1};
+    \node[memcell, fill=NavyMid!25, minimum width=0.80cm, minimum height=0.95cm, font=\sffamily\scriptsize, anchor=south west] at (15.20, 2.35) {\textbf{V}\\[1pt]0};
+
+    \node[graynode, minimum width=16.0cm, text width=15.2cm, minimum height=1.25cm, anchor=south west,
+          font=\sffamily\scriptsize, align=left, inner xsep=10pt, inner ysep=7pt] at (0, 0.70)
+        {\textbf{关键规则}：\texttt{V=1} 有效；\texttt{R/W/X} 全 0 表示中间页表指针，任一非 0 即为叶子页；\texttt{U=1} 允许用户态访问；\texttt{A/D} 硬件或软件置位已访问 / 脏页；\\[3pt]
+         \textbf{TLB 缓存一致性}：CPU 内部的 TLB 会缓存 \texttt{VA$\to$PA} 翻译结果，修改 / 撤销任何 PTE 后\textbf{必须执行 \texttt{sfence.vma}} 刷新 TLB！};
+\end{tikzpicture}
+\end{adjustbox}
 \caption{RISC-V Sv39 39 位虚拟地址三级页表硬件翻译过程（含 2 MiB Megapage 捷径与 64 位 PTE 位域）}
 \label{fig:ch4-sv39}
 \end{figure}
@@ -927,74 +1015,93 @@ add_free_block_locked(pfn, order);
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % ================= Left Panel: Buddy Split & XOR Coalesce =================
-    \node[font=\sffamily\bfseries\small, text=NavyDark] at (3.65, 8.35) {(a) Buddy 伙伴分裂与 XOR 合并树（示例：Order 2 $\leftrightarrow$ 0）};
+    % ================= Top Panel (a): Buddy Split & XOR Coalesce (y = 9.4 .. 16.3) =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0.0, 16.25)
+        {(a) Buddy 伙伴分裂与 XOR 合并树（示例：Order 2 $\leftrightarrow$ Order 0）};
 
-    % Level Order 2
-    \node[hwboxnode, minimum width=6.6cm, minimum height=0.88cm] (o2) at (3.65, 7.25)
-        {\textbf{Order 2（4 页 = 16 KiB）}：PFN \code{0..3}（二进制首址 \code{0b00}）};
+    % Level Order 2 (centered at x = 7.8)
+    \node[hwboxnode, minimum width=10.6cm, minimum height=0.92cm, font=\sffamily\scriptsize, inner xsep=9pt, inner ysep=6pt] (o2) at (7.80, 15.15)
+        {\textbf{Order 2（4 页 = 16 KiB）}：PFN \texttt{0..3}（二进制首址 \texttt{0b00}）};
 
-    % Level Order 1
-    \node[kernnode, minimum width=3.1cm, minimum height=0.88cm, font=\scriptsize] (o1_l) at (1.95, 5.5)
-        {\textbf{Order 1（2 页）}\\PFN \code{0..1} (\code{0b00})};
-    \node[graynode, minimum width=3.1cm, minimum height=0.88cm, font=\scriptsize] (o1_r) at (5.35, 5.5)
-        {\textbf{Order 1 空闲伙伴}\\PFN \code{2..3} (\code{0b10}) $\to$ 挂入链表};
+    % Level Order 1 (wide 2.6cm horizontal gap between siblings!)
+    \node[kernnode, minimum width=5.0cm, minimum height=1.00cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (o1_l) at (3.90, 13.15)
+        {\textbf{Order 1（2 页 = 8 KiB）}\\[2pt]PFN \texttt{0..1}（\texttt{0b00}）};
+    \node[graynode, minimum width=5.0cm, minimum height=1.00cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (o1_r) at (11.70, 13.15)
+        {\textbf{Order 1 空闲伙伴}\\[2pt]PFN \texttt{2..3}（\texttt{0b10}）$\to$ 挂入链表};
 
-    % Level Order 0
-    \node[warnnode, minimum width=1.5cm, minimum height=0.95cm, font=\scriptsize] (o0_0) at (1.1, 3.65)
-        {\textbf{已借出}\\PFN \code{0}\\(\code{0b00})};
-    \node[graynode, minimum width=1.5cm, minimum height=0.95cm, font=\scriptsize] (o0_1) at (2.8, 3.65)
-        {\textbf{空闲伙伴}\\PFN \code{1}\\(\code{0b01})};
+    % Level Order 0 (left half, 1.8cm gap between PFN 0 and PFN 1!)
+    \node[warnnode, minimum width=2.85cm, minimum height=1.18cm, font=\sffamily\scriptsize, inner xsep=7pt, inner ysep=5pt] (o0_0) at (1.55, 10.65)
+        {\textbf{已借出}\\[2pt]PFN \texttt{0}\\[1pt]（\texttt{0b00}）};
+    \node[graynode, minimum width=2.85cm, minimum height=1.18cm, font=\sffamily\scriptsize, inner xsep=7pt, inner ysep=5pt] (o0_1) at (6.25, 10.65)
+        {\textbf{空闲伙伴}\\[2pt]PFN \texttt{1}\\[1pt]（\texttt{0b01}）};
 
-    % Split arrows
-    \draw[vecarrow] (o2.south) -- (o1_l.north);
-    \draw[vecarrow] (o2.south) -- (o1_r.north);
-    \draw[vecarrow] (o1_l.south) -- (o0_0.north);
-    \draw[vecarrow] (o1_l.south) -- (o0_1.north);
+    % Formula explanation box neatly positioned under Order 1 right (x = 8.45 .. 15.60)
+    \node[graynode, minimum width=7.15cm, text width=6.60cm, minimum height=2.05cm,
+          font=\sffamily\scriptsize, align=left, inner xsep=9pt, inner ysep=6pt, anchor=west] (buddy_note) at (8.45, 10.65)
+        {\textbf{伙伴异或公式}：\texttt{buddy\_pfn = pfn \textasciicircum{} (1ULL << order)}\\[3pt]
+         \textbullet\ 释放 PFN \texttt{0} $\to$ 查伙伴 \texttt{0 \textasciicircum{} 1 = 1} 空闲 $\to$ 合并为 Order 1 (\texttt{0..1})；\\[2pt]
+         \textbullet\ 继续查伙伴 \texttt{0 \textasciicircum{} 2 = 2} 空闲 $\to$ 合并回 Order 2 (\texttt{0..3})！\\[2pt]
+         \textbullet\ \textbf{对齐铁律}：块首 \texttt{pfn} 必须按 $2^{\text{order}}$ 自然对齐（1 与 2 绝非伙伴）。};
 
-    % XOR Coalesce annotations
-    \draw[redarrow, <->, dashed] (o0_0.east) -- node[below, font=\tiny, text=DarkRed] {\code{0\textasciicircum{}1 = 1}} (o0_1.west);
-    \draw[redarrow, <->, dashed] (o1_l.east) -- node[above, font=\tiny, text=DarkRed] {\code{0\textasciicircum{}2 = 2}} (o1_r.west);
+    % Split arrows (clean vertical-diagonal geometry)
+    \draw[vecarrow, line width=1.0pt] (o2.south) -- (o1_l.north);
+    \draw[vecarrow, line width=1.0pt] (o2.south) -- (o1_r.north);
+    \draw[vecarrow, line width=1.0pt] (o1_l.south) -- (o0_0.north);
+    \draw[vecarrow, line width=1.0pt] (o1_l.south) -- (o0_1.north);
 
-    % Formula explanation box
-    \node[graynode, minimum width=6.6cm, minimum height=1.75cm, font=\scriptsize, align=left] at (3.65, 1.55)
-        {\textbf{伙伴异或公式}：\code{buddy\_pfn = pfn \textasciicircum{} (1ULL << order)}\\
-         \textbullet\ 释放 PFN \code{0} (Order 0) $\to$ 查伙伴 \code{0 \textasciicircum{} 1 = 1} 空闲 $\to$ 合并为 Order 1 (\code{0..1})；\\
-         \textbullet\ 继续查伙伴 \code{0 \textasciicircum{} 2 = 2} 空闲 $\to$ 合并回 Order 2 (\code{0..3})！\\
-         \textbullet\ \textbf{铁律}：块首 \code{pfn} 必须按 $2^{\text{order}}$ 自然对齐（1 与 2 绝非伙伴）。};
+    % XOR Coalesce double-arrows with generous whitespace + white-filled badges!
+    \draw[redarrow, <->, dashed, line width=1.0pt] (o1_l.east) -- (o1_r.west);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt]
+        at (7.80, 13.15) {\texttt{0 \textasciicircum{} 2 = 2}};
 
-    % ================= Right Panel: Per-CPU SLUB Fast/Slow Path =================
-    \node[font=\sffamily\bfseries\small, text=DarkGreen] at (11.7, 8.35) {(b) Per-CPU 无锁 SLUB 分配快慢路径（\code{KmemCache}）};
+    \draw[redarrow, <->, dashed, line width=1.0pt] (o0_0.east) -- (o0_1.west);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt]
+        at (3.90, 10.65) {\texttt{0 \textasciicircum{} 1 = 1}};
 
-    \node[hwboxnode, minimum width=6.8cm, minimum height=0.72cm] (req) at (11.7, 7.4)
-        {\code{kmalloc(size)} / \code{new T} $\to$ 匹配 8 档 \code{16B..2048B} 缓存};
+    % Generous 1.4cm Vertical Separator between (a) and (b)
+    \draw[CodeBorder, dashed, line width=0.8pt] (0.0, 8.85) -- (15.6, 8.85);
 
-    % Fast Path
-    \node[kernnode, line width=1.1pt, minimum width=6.8cm, minimum height=1.5cm, align=left, font=\scriptsize] (fast) at (11.7, 5.75)
-        {\textbf{路径 1：Per-CPU 无锁快路径（99\% 命中）}\\
-         关本地中断（\code{IrqGuard}），直接从 \code{cpu\_slabs\_[cpu].freelist}\\
-         弹出头节点返回 $\to$ \textbf{零自旋锁、零跨核原子指令！}};
+    % ================= Bottom Panel (b): Per-CPU SLUB Fast/Slow Path (y = 0.0 .. 8.2) =================
+    \node[font=\sffamily\bfseries\small, text=DarkGreen, anchor=west] at (0.0, 8.25)
+        {(b) Per-CPU 无锁 SLUB 三级分配快慢路径（\texttt{KmemCache}）};
 
-    % Slow Path 1: Remote harvest / partial_list
-    \node[usernode, minimum width=6.8cm, minimum height=1.65cm, align=left, font=\scriptsize] (slow1) at (11.7, 3.65)
-        {\textbf{路径 2：加 \code{lock\_} 慢路径调剂}\\
-         (1) 优先收割他核归还到本页的远端链表 \code{page->slab\_freelist}；\\
-         (2) 否则从共享半满链表 \code{partial\_list\_} 取出可用页绑定至本核。};
+    \node[hwboxnode, minimum width=15.6cm, minimum height=0.85cm, font=\sffamily\scriptsize,
+          inner xsep=9pt, inner ysep=6pt, anchor=north west] (req) at (0.0, 7.80)
+        {\texttt{kmalloc(size)} / \texttt{new T} $\longrightarrow$ 按对象尺寸匹配 8 档 \texttt{16B .. 2048B} 专属 \texttt{KmemCache}（$> 2048$ B 直接透传 Buddy）};
 
-    % Slow Path 2: Buddy fresh page
-    \node[warnnode, minimum width=6.8cm, minimum height=1.55cm, align=left, font=\scriptsize] (slow2) at (11.7, 1.55)
-        {\textbf{路径 3：向 Buddy 批发新 4 KiB 物理页}\\
-         调 \code{buddy::alloc\_page()} 切为嵌入式 \code{FreeNode} 链表；\\
-         \textbf{释放毒化}：\code{kfree()} 刷满 \code{POISON\_FREE (0x6B)} 捕获 UAF！};
+    % Tier 1: Fast Path
+    \node[kernnode, line width=1.15pt, minimum width=15.6cm, text width=14.9cm, minimum height=1.40cm,
+          align=left, font=\sffamily\scriptsize, inner xsep=10pt, inner ysep=7pt, anchor=north west] (fast) at (0.0, 6.25)
+        {\textbf{路径 1：Per-CPU 无锁快路径（99\% 命中）}\\[3pt]
+         关本地中断（\texttt{IrqGuard}），直接从本核独占缓存行 \texttt{cpu\_slabs\_[cpu].freelist} 弹出头节点返回 $\longrightarrow$ \textbf{零自旋锁、零跨核原子指令！}};
 
-    \draw[vecarrow] (req.south) -- (fast.north);
-    \draw[vecarrow] (fast.south) -- node[right, font=\tiny, text=DarkAmber] {本地 \code{freelist} 空} (slow1.north);
-    \draw[vecarrow] (slow1.south) -- node[right, font=\tiny, text=DarkRed] {\code{partial\_list\_} 也空} (slow2.north);
-\end{tikzpicture}%
-}
-\caption{Buddy System 伙伴分裂与 XOR 合并树（左）与 Per-CPU 无锁 SLUB 三级快慢路径（右）}
+    % Tier 2: Slow Path 1
+    \node[usernode, minimum width=15.6cm, text width=14.9cm, minimum height=1.50cm,
+          align=left, font=\sffamily\scriptsize, inner xsep=10pt, inner ysep=7pt, anchor=north west] (slow1) at (0.0, 4.05)
+        {\textbf{路径 2：加 \texttt{lock\_} 慢路径调剂}\\[3pt]
+         (1) 优先一次性收割他核归还到本页的远端空闲链表 \texttt{page->slab\_freelist}；\\[2pt]
+         (2) 否则从共享半满链表 \texttt{partial\_list\_} 取出可用页绑定至本核 \texttt{PerCpuSlab}。};
+
+    % Tier 3: Slow Path 2
+    \node[warnnode, minimum width=15.6cm, text width=14.9cm, minimum height=1.40cm,
+          align=left, font=\sffamily\scriptsize, inner xsep=10pt, inner ysep=7pt, anchor=north west] (slow2) at (0.0, 1.75)
+        {\textbf{路径 3：向 Buddy 批发新 4 KiB 物理页}\\[3pt]
+         调用 \texttt{buddy::alloc\_page()} 将新页切为嵌入式 \texttt{FreeNode} 链表；\textbf{释放毒化}：\texttt{kfree()} 刷满 \texttt{POISON\_FREE (0x6B)} 立即捕获 UAF！};
+
+    % Clean Vertical Flow Arrows with generous 0.75cm..0.80cm vertical gaps
+    \draw[vecarrow, line width=1.05pt] (req.south) -- (fast.north);
+    \draw[vecarrow, line width=1.05pt] (fast.south) -- (slow1.north);
+    \node[font=\sffamily\scriptsize, text=DarkAmber, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (8.05, 4.45) {本地 \texttt{freelist} 空};
+
+    \draw[vecarrow, line width=1.05pt] (slow1.south) -- (slow2.north);
+    \node[font=\sffamily\scriptsize, text=DarkRed, fill=white, inner sep=3pt, rounded corners=2pt, anchor=west]
+        at (8.05, 2.15) {\texttt{partial\_list\_} 也空};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Buddy System 伙伴分裂与 XOR 合并树（上）与 Per-CPU 无锁 SLUB 三级快慢路径（下）}
 \label{fig:ch4-buddy-slub}
 \end{figure}
 
@@ -1092,81 +1199,95 @@ do {
 
 \begin{figure}[H]
 \centering
-\resizebox{0.96\linewidth}{!}{%
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}
-    % ================= Top Panel: False Sharing vs alignas(64) =================
-    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 8.65)
+    % ================= Top Panel (a): False Sharing vs alignas(64) (y = 7.4 .. 11.2) =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0.0, 11.15)
         {(a) 64 字节 CPU 缓存行伪共享（False Sharing）与 \texttt{alignas(64)} 隔离对比};
 
-    % Left: Bad (False Sharing)
-    \node[warnnode, minimum width=7.1cm, minimum height=2.55cm, anchor=north west] (fs_bad) at (0, 8.25) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, anchor=north] at (3.55, 8.15)
+    % Left: Bad (False Sharing) (x = 0.0 .. 7.50)
+    \node[warnnode, minimum width=7.50cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (fs_bad) at (0.0, 10.65) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkRed, anchor=north] at (3.75, 10.50)
         {错误布局：紧密排布在同一 64 B Cache Line 内};
-    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c0_b) at (1.5, 7.3) {CPU 0 写};
-    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c1_b) at (5.6, 7.3) {CPU 1 写};
-    \node[memcell, fill=SoftRed!70, minimum width=2.4cm, minimum height=0.65cm] (var_a) at (2.15, 6.22) {\code{locals[0]} (8B)};
-    \node[memcell, fill=SoftRed!70, minimum width=2.4cm, minimum height=0.65cm] (var_b) at (4.55, 6.22) {\code{locals[1]} (8B)};
-    \draw[redarrow] (c0_b.south) -- (var_a.north);
-    \draw[redarrow] (c1_b.south) -- (var_b.north);
-    \draw[redarrow, <->, thick] (2.4, 7.3) -- node[above, font=\tiny, text=DarkRed] {MESI 频繁作废（乒乓）} (4.7, 7.3);
+    \node[hwboxnode, minimum width=1.80cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (c0_b) at (1.55, 9.48) {CPU 0 写};
+    \node[hwboxnode, minimum width=1.80cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (c1_b) at (5.95, 9.48) {CPU 1 写};
+    \node[memcell, fill=SoftRed!70, minimum width=2.85cm, minimum height=0.72cm, font=\sffamily\scriptsize] (var_a) at (2.325, 8.20) {\texttt{locals[0]} (8B)};
+    \node[memcell, fill=SoftRed!70, minimum width=2.85cm, minimum height=0.72cm, font=\sffamily\scriptsize] (var_b) at (5.175, 8.20) {\texttt{locals[1]} (8B)};
+    \draw[redarrow, line width=1.0pt] (c0_b.south) -- (var_a.north);
+    \draw[redarrow, line width=1.0pt] (c1_b.south) -- (var_b.north);
+    \draw[redarrow, <->, line width=1.05pt] (c0_b.east) -- (c1_b.west);
+    \node[font=\sffamily\tiny\bfseries, text=DarkRed, fill=SoftRed, inner sep=2pt, anchor=south] at (3.75, 9.58)
+        {MESI 频繁作废（乒乓）};
 
-    % Right: Good (alignas(64))
-    \node[kernnode, minimum width=7.5cm, minimum height=2.55cm, anchor=north west] (fs_ok) at (7.85, 8.25) {};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (11.6, 8.15)
-        {正确布局：\code{alignas(64)} 每核独占独立 64 B 缓存行};
-    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c0_g) at (9.65, 7.3) {CPU 0 写};
-    \node[hwboxnode, minimum width=1.6cm, minimum height=0.58cm, font=\scriptsize] (c1_g) at (13.55, 7.3) {CPU 1 写};
-    \node[memcell, fill=SoftGreen!70, minimum width=3.1cm, minimum height=0.65cm] (cl0) at (9.65, 6.22) {CL \#0: \code{locals[0]} + Pad};
-    \node[memcell, fill=SoftGreen!70, minimum width=3.1cm, minimum height=0.65cm] (cl1) at (13.55, 6.22) {CL \#1: \code{locals[1]} + Pad};
-    \draw[vecarrow, draw=DarkGreen] (c0_g.south) -- (cl0.north);
-    \draw[vecarrow, draw=DarkGreen] (c1_g.south) -- (cl1.north);
-    \node[font=\tiny\bfseries, text=DarkGreen] at (11.6, 7.3) {零干扰！独立独占 (M)};
+    % Right: Good (alignas(64)) (x = 8.30 .. 15.80)
+    \node[kernnode, minimum width=7.50cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (fs_ok) at (8.30, 10.65) {};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=north] at (12.05, 10.50)
+        {正确布局：\texttt{alignas(64)} 每核独占独立 64 B 缓存行};
+    \node[hwboxnode, minimum width=1.80cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (c0_g) at (10.22, 9.48) {CPU 0 写};
+    \node[hwboxnode, minimum width=1.80cm, minimum height=0.66cm, font=\sffamily\scriptsize, inner xsep=6pt, inner ysep=4pt] (c1_g) at (13.88, 9.48) {CPU 1 写};
+    \node[memcell, fill=SoftGreen!70, minimum width=3.15cm, minimum height=0.72cm, font=\sffamily\scriptsize, inner xsep=5pt] (cl0) at (10.22, 8.20) {CL \#0: \texttt{locals[0]} + Pad};
+    \node[memcell, fill=SoftGreen!70, minimum width=3.15cm, minimum height=0.72cm, font=\sffamily\scriptsize, inner xsep=5pt] (cl1) at (13.88, 8.20) {CL \#1: \texttt{locals[1]} + Pad};
+    \draw[vecarrow, draw=DarkGreen, line width=1.0pt] (c0_g.south) -- (cl0.north);
+    \draw[vecarrow, draw=DarkGreen, line width=1.0pt] (c1_g.south) -- (cl1.north);
+    \node[font=\sffamily\tiny\bfseries, text=DarkGreen, align=center] at (12.05, 9.48) {零干扰！\\独立独占 (M)};
 
-    % ================= Bottom Panel: RCU Grace Period Timeline =================
-    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0, 5.1)
+    % ================= Bottom Panel (b): RCU Grace Period Timeline (y = 0.0 .. 6.25) =================
+    \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=west] at (0.0, 6.25)
         {(b) Epoch / 静默态 RCU 零锁读与宽限期（Grace Period）安全回收时间轴};
 
-    % Time Axis
-    \draw[vecarrow, line width=1pt, draw=NavyDark] (2.2, 0.55) -- (15.3, 0.55) node[right, font=\scriptsize] {时间 $t$};
+    % Time Axis (x = 2.85 .. 15.65)
+    \draw[vecarrow, line width=1.05pt, draw=NavyDark] (2.85, 0.35) -- (15.10, 0.35)
+        node[right=4pt, font=\sffamily\scriptsize, text=NavyDark] {时间 $t$};
 
-    % CPU Tracks
-    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=east] at (2.05, 4.15) {CPU 0（写者）};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=east] at (2.05, 2.85) {CPU 1（旧读者）};
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=east] at (2.05, 1.55) {CPU 2（新读者）};
+    % Dedicated Left CPU Track Labels (x = 0.0 .. 2.70, ZERO overlap with timeline bars!)
+    \node[font=\sffamily\bfseries\scriptsize, text=NavyMid, anchor=east]   at (2.65, 4.60) {CPU 0（写者）};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkGreen, anchor=east] at (2.65, 3.00) {CPU 1（旧读者）};
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, anchor=east] at (2.65, 1.40) {CPU 2（新读者）};
 
-    \draw[CodeBorder, line width=0.8pt] (2.2, 4.15) -- (15.1, 4.15);
-    \draw[CodeBorder, line width=0.8pt] (2.2, 2.85) -- (15.1, 2.85);
-    \draw[CodeBorder, line width=0.8pt] (2.2, 1.55) -- (15.1, 1.55);
+    \draw[CodeBorder, line width=0.85pt] (2.85, 4.60) -- (15.65, 4.60);
+    \draw[CodeBorder, line width=0.85pt] (2.85, 3.00) -- (15.65, 3.00);
+    \draw[CodeBorder, line width=0.85pt] (2.85, 1.40) -- (15.65, 1.40);
 
-    % Grace Period Shaded Band
-    \fill[SoftAmber!55, opacity=0.75] (5.5, 0.65) rectangle (10.8, 4.65);
-    \draw[BorderAmber, dashed, line width=0.9pt] (5.5, 0.65) -- (5.5, 4.65);
-    \draw[BorderAmber, dashed, line width=0.9pt] (10.8, 0.65) -- (10.8, 4.65);
-    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, fill=SoftAmber, inner sep=2pt] at (8.15, 4.78)
+    % Grace Period Shaded Band (x = 6.25 .. 11.55)
+    \fill[SoftAmber!55, opacity=0.75] (6.25, 0.50) rectangle (11.55, 5.30);
+    \draw[BorderAmber, dashed, line width=0.95pt] (6.25, 0.50) -- (6.25, 5.30);
+    \draw[BorderAmber, dashed, line width=0.95pt] (11.55, 0.50) -- (11.55, 5.30);
+    \node[font=\sffamily\bfseries\scriptsize, text=DarkAmber, fill=SoftAmber, draw=BorderAmber!70,
+          rounded corners=3pt, inner xsep=6pt, inner ysep=3pt] at (8.90, 5.55)
         {宽限期（Grace Period）：等待全部旧读者离开};
 
-    % Writer events (CPU 0)
-    \node[hwboxnode, minimum width=2.7cm, minimum height=0.68cm, font=\tiny] (w1) at (3.95, 4.15)
-        {构造 \code{new\_cfg}\\Release 发布新指针};
-    \node[warnnode, minimum width=5.1cm, minimum height=0.68cm, font=\tiny] (w2) at (8.15, 4.15)
-        {\code{synchronize()}：\code{epoch++} (\code{SeqCst})\\轮询各核 \code{nesting==0} 或 \code{obs >= target}};
-    \node[kernnode, minimum width=3.5cm, minimum height=0.68cm, font=\tiny] (w3) at (13.0, 4.15)
-        {安全 \code{delete old\_cfg}\\（SLUB 立即刷满 \code{0x6B} 毒化）};
+    % Writer events (CPU 0, y = 4.60)
+    \node[hwboxnode, minimum width=2.95cm, minimum height=0.92cm, font=\sffamily\scriptsize,
+          inner xsep=6pt, inner ysep=5pt] (w1) at (4.55, 4.60)
+        {构造 \texttt{new\_cfg}\\[2pt]\texttt{Release} 发布新指针};
+    \node[warnnode, minimum width=5.00cm, minimum height=0.92cm, font=\sffamily\scriptsize,
+          inner xsep=6pt, inner ysep=5pt] (w2) at (8.90, 4.60)
+        {\texttt{synchronize()}：\texttt{epoch++ (SeqCst)}\\[2pt]轮询 \texttt{nesting==0} 或 \texttt{obs >= target}};
+    \node[kernnode, minimum width=3.75cm, minimum height=0.92cm, font=\sffamily\scriptsize,
+          inner xsep=6pt, inner ysep=5pt] (w3) at (13.75, 4.60)
+        {安全 \texttt{delete old\_cfg}\\[2pt]（SLUB 刷满 \texttt{0x6B} 毒化）};
 
-    % Reader 1 (CPU 1) - Old Reader spanning into GP
-    \node[kernnode, minimum width=6.5cm, minimum height=0.65cm, font=\tiny] (r1) at (6.7, 2.85)
-        {\code{read\_lock()} (\code{obs=1, nest=1}) $\cdots$ 无锁读 \code{old\_cfg} $\cdots$ \code{read\_unlock()} (\code{nest=0})};
-    \node[font=\tiny\bfseries, text=DarkGreen, anchor=west] at (10.95, 2.85) {已进入静默态 (QS)};
+    % Reader 1 (CPU 1, y = 3.00) — cleanly right of x = 2.85 and ends at x = 10.95
+    \node[kernnode, minimum width=7.60cm, minimum height=0.92cm, font=\sffamily\scriptsize,
+          inner xsep=8pt, inner ysep=5pt] (r1) at (7.05, 3.00)
+        {\texttt{read\_lock() (obs=1, nest=1)} $\longrightarrow$ 无锁读 \texttt{old\_cfg}\\[2pt]
+         \texttt{read\_unlock() (nest=0)}（安全离开临界区）};
 
-    % Reader 2 (CPU 2) - New Reader starting after publish
-    \node[usernode, minimum width=5.3cm, minimum height=0.65cm, font=\tiny] (r2) at (9.95, 1.55)
-        {\code{read\_lock()} (\code{obs=2 >= target}) $\to$ 必见 \code{new\_cfg}，永不持旧指针！};
+    % Quiescent State pill cleanly outside Grace Period band (x = 12.10 .. 15.60)
+    \node[kernnode, fill=SoftGreen!75, minimum width=3.30cm, minimum height=0.68cm, font=\sffamily\bfseries\scriptsize,
+          text=DarkGreen, inner xsep=7pt, inner ysep=4pt] (qs1) at (13.75, 3.00)
+        {已进入静默态 (QS)};
 
-    % Arrows showing GP termination
-    \draw[redarrow, dashed] (9.95, 3.18) -- (10.8, 3.81);
-    \draw[vecarrow, draw=DarkAmber, dashed] (7.5, 1.88) -- (7.5, 3.81);
-\end{tikzpicture}%
-}
+    % Reader 2 (CPU 2, y = 1.40) — starts after publish (x = 6.60 .. 15.40)
+    \node[usernode, minimum width=8.60cm, minimum height=0.84cm, font=\sffamily\scriptsize,
+          inner xsep=8pt, inner ysep=5pt] (r2) at (10.95, 1.40)
+        {\texttt{read\_lock() (obs=2 >= target)} $\longrightarrow$ 必见 \texttt{new\_cfg}，永不持旧指针！};
+
+    % Non-crossing vertical verification arrows into synchronize()
+    \draw[redarrow, dashed, line width=1.0pt] (10.55, 3.46) -- (10.55, 4.14);
+    \draw[vecarrow, draw=DarkAmber, dashed, line width=1.0pt] (11.20, 1.82) -- (11.20, 4.14);
+\end{tikzpicture}
+\end{adjustbox}
 \caption{多核 64 B 缓存行伪共享隔离对比（上）与 RCU 零锁读/宽限期安全回收时间轴（下）}
 \label{fig:ch5-false-rcu}
 \end{figure}

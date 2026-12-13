@@ -38,7 +38,7 @@ RISC-V 64 整数寄存器组共有 32 个 64 位寄存器（\code{x0..x31}），
 
 RISC-V 汇编仅需认识 4 条指令即可读懂全部 18 行切换代码：\code{sd reg, off(base)} 把 8 字节寄存器写入内存；\code{ld reg, off(base)} 从内存读回寄存器；\code{mv dst, src} 复制寄存器；\code{ret} 跳转到 \code{ra} 指向的地址。
 
-\begin{lstlisting}[language=RISCV]
+\begin{lstlisting}[language=RISCV, title={\scriptsize\sffamily 代码来源：\code{lesson-04} 标签 \code{kernel/sched/switch.S}}]
 # void context_switch(CalleeContext* prev [a0], CalleeContext* next [a1]);
 .global context_switch
 context_switch:
@@ -134,24 +134,161 @@ kthread_trampoline:
 \label{fig:context-switch}
 \end{figure}
 
+\subsection{把“时钟中断”与“线程切换”画在同一条时间线上}
+
+初学者读完上节常会产生一个直觉冲突：\textbf{“既然 \code{context\_switch} 只保存 14 个寄存器，如果任务 A 正在算一段没做函数调用的循环，被时钟中断在半道强行打断、切去跑了任务 B，切回 A 时它剩下的 \code{t0..t6}、\code{a0..a7} 岂不丢光了？”}
+
+答案藏在\textbf{两层现场的嵌套关系}里（见图~\ref{fig:irq-and-switch}）：时钟中断到来那一刻，\code{kernel\_trap\_entry} 早已把任务 A 的\textbf{全部 32 个通用寄存器 + 4 个 CSR} 压入了任务 A 自己的 16 KiB 内核栈（288 字节 \code{TrapFrame}）；之后内核一路以普通 C++ 函数调用进入 \code{preempt\_schedule()} $\rightarrow$ \code{schedule\_irqoff()} $\rightarrow$ \code{context\_switch(A, B)}——此时只需保存/恢复 \textbf{14 个 Callee-saved 寄存器}把 CPU 脚下的栈从任务 A 换成任务 B；随后任务 B 从自己上次的 \code{schedule\_irqoff()} 返回到 \code{ret\_from\_trap}，从\textbf{任务 B 自己的内核栈}弹出 B 的 288 字节 \code{TrapFrame}，\code{sret} 一瞬间还原 B 的全部 32 个寄存器！
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    basebox/.append style={inner xsep=6pt, inner ysep=5pt},
+    tbox/.style={basebox, minimum height=2.25cm, font=\sffamily\scriptsize, align=center}
+]
+    % Outer frame & horizontal timeline axis (natural width = 15.8cm <= 16.0cm)
+    \draw[NavyMid, line width=1.1pt, -{Stealth[length=6pt]}] (0.0, 6.45) -- (15.8, 6.45);
+    \node[font=\sffamily\bfseries\scriptsize, color=NavyMid, anchor=west] at (0.0, 6.75) {同一颗物理 CPU 的统一执行时间线（$t_0 \to t_5$）};
+    \node[font=\sffamily\scriptsize, color=SlateText, anchor=east] at (15.75, 6.75) {时间推移 $\longrightarrow$};
+
+    % Outer nesting background band: TrapFrame (32 GPR + 4 CSR)
+    \draw[BorderBlue!80, dashed, line width=0.85pt, rounded corners=5pt, fill=SoftBlue!30]
+        (2.35, 1.85) rectangle (13.45, 6.05);
+    \node[font=\sffamily\bfseries\scriptsize, color=NavyMid, anchor=north west] at (2.55, 5.92)
+        {外层硬件中断现场：\code{TrapFrame}（288 B = \textbf{32 GPR + 4 CSR}，各自压在各自内核栈）};
+
+    % Inner nesting background band: CalleeContext (14 GPR)
+    \draw[BorderRed!80, dashed, line width=0.9pt, rounded corners=4pt, fill=SoftRed!45]
+        (5.65, 2.08) rectangle (10.15, 5.26);
+    \node[font=\sffamily\bfseries\scriptsize, color=DarkRed, fill=white, inner xsep=4pt, inner ysep=1.5pt, rounded corners=2pt] at (7.90, 5.26)
+        {内层切换：\code{CalleeContext}（仅 14 寄存器）};
+
+    % 5 timeline stages along y = 3.40
+    \node[usernode, tbox, minimum width=2.05cm] (s1) at (1.08, 3.40) {%
+        \textbf{1. Task A 运行}\\[3pt]
+        持有完整\\
+        \textbf{32 个 GPR}\\
+        （算术循环中）};
+
+    \node[hwboxnode, tbox, minimum width=2.85cm] (s2) at (4.00, 3.40) {%
+        \textbf{2. 时钟中断打断}\\[2pt]
+        \code{kernel\_trap\_entry}\\
+        向 \textbf{A 内核栈}压入\\
+        \code{TrapFrame (32+4)}\\
+        置 \code{need\_resched}};
+
+    \node[warnnode, tbox, minimum width=4.05cm] (s3) at (7.90, 3.40) {%
+        \textbf{3. \code{context\_switch(A, B)}}\\[2pt]
+        \code{preempt\_schedule()}\\
+        保存 A 的 \code{ra,sp,s0..s11}\\
+        \textbf{\code{ld sp}} 切入 \textbf{B 内核栈}\\
+        恢复 B 的 14 寄存器并 \code{ret}};
+
+    \node[kernnode, tbox, minimum width=2.85cm] (s4) at (11.80, 3.40) {%
+        \textbf{4. \code{ret\_from\_trap}}\\[2pt]
+        从 \textbf{B 内核栈}弹出\\
+        B 的 \code{TrapFrame}\\
+        完整恢复 \textbf{32+4}\\
+        执行 \code{sret} 返回};
+
+    \node[kernnode, tbox, minimum width=2.05cm, fill=SoftGreen!90] (s5) at (14.72, 3.40) {%
+        \textbf{5. Task B 恢复}\\[3pt]
+        被打断时的\\
+        \textbf{32 个 GPR}\\
+        分毫不差继续};
+
+    % Flow arrows between stages
+    \draw[vecarrow] (s1.east) -- (s2.west);
+    \draw[redarrow] (s2.east) -- (s3.west);
+    \draw[redarrow] (s3.east) -- (s4.west);
+    \draw[vecarrow, draw=DarkGreen] (s4.east) -- (s5.west);
+
+    % Stack ownership indicator bar below
+    \draw[AccentBlue, line width=1.1pt] (0.05, 1.35) -- (7.75, 1.35);
+    \node[font=\sffamily\scriptsize\bfseries, color=NavyMid, fill=white, inner sep=2pt] at (3.90, 1.35)
+        {CPU 当前踩在 Task A 的 16 KiB 内核栈};
+    \draw[BorderGreen!90!black, line width=1.1pt] (8.05, 1.35) -- (15.75, 1.35);
+    \node[font=\sffamily\scriptsize\bfseries, color=DarkGreen, fill=white, inner sep=2pt] at (11.90, 1.35)
+        {\code{ld sp} 后 CPU 稳踩在 Task B 的 16 KiB 内核栈};
+    \draw[BorderRed, line width=1.1pt, dashed] (7.90, 1.05) -- (7.90, 2.10);
+
+    % Bottom takeaway banner
+    \node[graynode, minimum width=15.7cm, minimum height=0.82cm, font=\sffamily\scriptsize, align=center] at (7.90, 0.35) {%
+        \textbf{核心解惑}：外层 \code{TrapFrame} 保住“被硬件强行打断时的全部 32 个寄存器”；内层 \code{context\_switch} 是标准 C 函数调用，\\
+        只需用 14 个寄存器把内核栈从 A 换到 B，后续 \code{ret\_from\_trap} 自然从 B 的栈恢复 B 的 32 个寄存器！};
+\end{tikzpicture}%
+\end{adjustbox}
+\caption{时钟中断（32+4 寄存器 \code{TrapFrame}）嵌套线程切换（14 寄存器 \code{CalleeContext}）的统一时间线}
+\label{fig:irq-and-switch}
+\end{figure}
+
 \section{\code{Task} 四态状态机、每核 \code{RunQueue} 与 EEVDF 公平调度}
 
 在 \code{kernel/sched/include/sched/task.hpp} 中，线程控制块 \code{struct Task} 对标 Linux \code{task\_struct}：除 \code{pid/ppid/name}、16 KiB 独立内核栈（\code{kstack\_base}/\code{kstack\_top}）与 \code{CalleeContext ctx} 外，核心包含四态生命周期 \code{TaskState}（\code{Runnable}、\code{Running}、\code{Sleeping}、\code{Zombie}）、保护状态转移的细粒度叶子锁 \code{state\_lock}（对标 Linux \code{pi\_lock}）以及跨核防共栈标志 \code{Atomic<bool> on\_cpu}。
 
 为消除多核竞争全局就绪队列锁，每颗 CPU 拥有按 64 字节缓存行（\code{CACHE\_LINE\_SIZE}）对齐的私有 \code{RunQueue}（防伪共享），内含 \code{TicketSpinLock lock}、侵入式双向链表 \code{runnable}、本核 \code{idle\_task}、\code{prev\_to\_finish} 与单调递增水位线 \code{min\_vruntime}。
 
-\subsection{EEVDF 公平与低延迟调度公式}
+\subsection{EEVDF 公平与低延迟调度（\code{lesson-04} 实现与 3 任务手算推演）}
 
-老一代 CFS 单纯挑选 \code{vruntime} 最小的任务，容易让短交互任务排在长计算任务后面。Linux 6.6 起默认采用的 \textbf{EEVDF（Earliest Eligible Virtual Deadline First）}在 \code{pick\_next\_eevdf\_locked()} 中引入虚拟截止时间，兼顾长期吞吐公平与短任务低延迟：
+老一代 CFS 单纯挑选 \code{vruntime} 最小的任务，容易让短交互任务排在长计算任务后面。Linux 6.6 起默认采用的 \textbf{EEVDF（Earliest Eligible Virtual Deadline First）}引入虚拟截止时间，兼顾长期吞吐公平与短任务低延迟：
 \begin{equation}
 \Delta v = \text{calc\_vdelta}(\Delta t, w) = \frac{\Delta t \times 1024 \times 1024}{w}, \qquad
 v_{\text{deadline}} = v_{\text{runtime}} + \text{calc\_vdelta}(\text{slice\_ticks}, w)
 \end{equation}
-其中基准权重 \code{NICE\_0\_WEIGHT = 1024}，默认时间片 \code{DEFAULT\_SLICE = 2} ticks（20 ms）。权重加倍（$w=2048$）的任务虚拟时间增速减半，从而自然获得 2 倍物理 CPU 份额。选人时分两步：
-\begin{enumerate}
-    \item 计算本地队列所有就绪任务的加权平均虚拟时间 $\bar{v} = \frac{\sum w_i \cdot v_i}{\sum w_i}$；
-    \item 凡满足 $v_{\text{runtime}} \le \bar{v}$（即滞后量 $\text{lag} \ge 0$，表示当前“吃亏”了）的任务具备\textbf{调度资格（Eligible）}；在所有有资格任务中，直接选中 $v_{\text{deadline}}$ 最小者立即上核运行。
-\end{enumerate}
+其中基准权重 \code{NICE\_0\_WEIGHT = 1024}，默认时间片 \code{DEFAULT\_SLICE = 2} ticks（20 ms）。权重加倍（$w=2048$）的任务虚拟时间增速减半，因此理论上倾向获得 2 倍物理 CPU 份额。
+
+需要注意版本演进边界：在\textbf{本课（\code{lesson-04}）}中，\code{pick\_next\_eevdf\_locked()} 采用简洁直观的\textbf{基准窗口资格判定}——以队列最小虚拟时间 \code{min\_vr} 加上一个基准时间片（\code{eligibility\_horizon} = \code{min\_vr} + \code{calc\_vdelta(DEFAULT\_SLICE, NICE\_0\_WEIGHT)}）作为资格上限，而非直接计算加权平均虚拟时间 \code{avg\_vruntime}（真正的 Linux 6.6+ 加权平均 \code{avg\_vruntime} 与滞后量 \code{lag >= 0} 判定将在第 17 章 \code{lesson-18} 引入）。
+
+\begin{lstlisting}[language=C++, title={\scriptsize\sffamily 代码来源：\code{lesson-04} 标签 \code{kernel/sched/sched.cpp}}]
+inline u64 calc_vdelta(u64 real_ticks, u64 weight) {
+    if (weight == 0) weight = NICE_0_WEIGHT;
+    return (real_ticks * 1024ULL * NICE_0_WEIGHT) / weight;
+}
+
+Task* pick_next_eevdf_locked(RunQueue& rq) {
+    if (rq.runnable.empty()) return nullptr;
+    // 1. 找出本核就绪队列中的最小 vruntime
+    u64 min_vr = ~0ULL;
+    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::rq_link);
+        if (t->vruntime < min_vr) min_vr = t->vruntime;
+    }
+    if (min_vr > rq.min_vruntime) rq.min_vruntime = min_vr;
+
+    // 2. 在资格窗口 (vruntime <= min_vr + calc_vdelta(DEFAULT_SLICE, NICE_0_WEIGHT)) 内挑最小 vdeadline
+    Task* best = nullptr;
+    u64 eligibility_horizon = min_vr + calc_vdelta(DEFAULT_SLICE, NICE_0_WEIGHT);
+    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::rq_link);
+        if (t->vruntime <= eligibility_horizon) {
+            if (!best || t->vdeadline < best->vdeadline) best = t;
+        }
+    }
+    // ... 若全无资格则回退选 vruntime 最小者，摘链返回 best
+}
+\end{lstlisting}
+
+\textbf{3 任务完整手算推演（\code{lesson-04} 规则）}：假设同一颗核的就绪队列中此时有 3 个可运行任务，基准参数 \code{DEFAULT\_SLICE = 2}、\code{NICE\_0\_WEIGHT = 1024}，因此 $\text{calc\_vdelta}(2, 1024) = (2 \times 1024 \times 1024)/1024 = 2048$：
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l c c c X c c@{}}
+\toprule
+\textbf{任务} & \textbf{\code{weight}} & \textbf{\code{vruntime}} & \textbf{\code{slice}} & \textbf{\code{vdeadline} 计算公式} & \textbf{资格判定（$\le 3048$）} & \textbf{结果} \\
+\midrule
+\textbf{Task A} & 2048 & 1000 & 4 & $1000 + \frac{4 \times 1024 \times 1024}{2048} = 1000 + 2048 = 3048$ & $1000 \le 3048$（合格） & 候选 \\
+\textbf{Task B} & 2048 & 2200 & 1 & $2200 + \frac{1 \times 1024 \times 1024}{2048} = 2200 + 512 = \mathbf{2712}$ & $2200 \le 3048$（合格） & \textbf{胜出} \\
+\textbf{Task C} & 512  & 2200 & 2 & $2200 + \frac{2 \times 1024 \times 1024}{512} = 2200 + 4096 = 6296$ & $2200 \le 3048$（合格） & 候选 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+推演过程一目了然：第 1 步扫出 $\text{min\_vr} = \min(1000, 2200, 2200) = 1000$，由此得到资格窗口上限 $1000 + 2048 = 3048$；第 2 步检验 \code{vruntime <= 3048}，\textbf{Task A、B、C 全部具备资格}；第 3 步比较三者的 \code{vdeadline}（$2712 < 3048 < 6296$），最终 \code{lesson-04} 选中虚拟截止时间最早的 \textbf{Task B}！
+
+\begin{quote}
+\textbf{留给第 17 章的对照伏笔}：请记住这 3 个任务的数值！在第 17 章（\code{lesson-18}）升级为 Linux 6.6+ 加权平均 \code{avg\_vruntime} 后，我们会用\textbf{完全相同的 3 个任务}重新计算——届时加权平均 $\bar{v} = 1666$ 会让已经超前的 Task B（$2200 > 1666$）失去调度资格，最终改选 \textbf{Task A}！到那时你会直观看到为什么两种资格判定会选出不同的任务。
+\end{quote}
 
 \subsection{100 Hz 两阶段抢占、工作窃取与无丢唤醒}
 
@@ -219,19 +356,20 @@ v_{\text{deadline}} = v_{\text{runtime}} + \text{calc\_vdelta}(\text{slice\_tick
 \begin{linuxbox}{Linux 6.x 调度器核心源码对照}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{机制} & \textbf{Linux 6.x 源码位置} & \textbf{忠实度与教学简化} \\
+\textbf{机制} & \textbf{Linux 6.x 源码位置} & \textbf{实现对齐与教学简化} \\
 \midrule
 底层汇编切换 & \code{arch/riscv/kernel/entry.S} (\code{\_\_switch\_to}) & 同样保存/恢复 14 个 Callee-saved 寄存器；Linux 额外处理 FPU/Vector 懒保存与 \code{tp}。 \\
-切后收尾协议 & \code{kernel/sched/core.c} (\code{finish\_task\_switch}) & \code{prev\_to\_finish} + \code{on\_cpu} + \code{state\_lock}（对标 \code{pi\_lock}）完全同构。 \\
-EEVDF 算法 & \code{kernel/sched/fair.c} (\code{pick\_eevdf}) & 忠实实现加权 \code{avg\_vruntime}、\code{lag>=0} 与最早 \code{vdeadline}；Linux 用增强红黑树做到 $O(\log N)$。 \\
-条件等待队列 & \code{kernel/sched/wait.c} (\code{wait\_event}) & 三步无丢唤醒与回调钩子（为第 8 课 \code{epoll} 复用）与 Linux 一致。 \\
+切后收尾协议 & \code{kernel/sched/core.c} (\code{finish\_task\_switch}) & 沿用 \code{prev\_to\_finish} + \code{on\_cpu} + \code{state\_lock}（对标 \code{pi\_lock}）的核心防共栈协议；省略了调度类多态封装。 \\
+EEVDF 算法 & \code{kernel/sched/fair.c} (\code{pick\_eevdf}) & 本课（\code{lesson-04}）先用 \code{min\_vr + slice} 窗口判定资格；第 17 章（\code{lesson-18}）升级为加权 \code{avg\_vruntime}；Linux 用增强红黑树做到 $O(\log N)$。 \\
+条件等待队列 & \code{kernel/sched/wait.c} (\code{wait\_event}) & 遵循“入队 $\to$ 二次检查 $\to$ 休眠”三步无丢唤醒范式与回调钩子（供第 8 课 \code{epoll} 复用）。 \\
 \bottomrule
 \end{tabularx}
 \end{linuxbox}
 
 \begin{labbox}{Lesson 04 动手验证、GDB 观察与思考题}
 \begin{enumerate}
-    \item \textbf{构建验收}：执行 \code{git checkout lesson-04 \&\& make clean \&\& make build \&\& make test-p4}，观察 4 核 QEMU 下抢占调度、权重 2048 vs 512 的 4 倍配额分配及 \code{WaitQueue} 唤醒测试全部通过。
+    \item \textbf{构建验收与实测边界}：执行 \code{git checkout lesson-04 \&\& make clean \&\& make build \&\& make test-p4}。需要如实说明 \code{sched::run\_selftests()} 的验收内容：它启动 6 个分别赋予权重 \code{2048} 与 \code{512} 的工作线程、2 个 \code{WaitQueue} 等待线程和 1 个定时休眠线程，严格断言全部退出码（\code{100..105}、\code{42}、\code{77}）、累计工作总和 \code{g\_worker\_sum == 105}、唤醒计数 \code{g\_wq\_woken == 2}，并输出多核分布 \code{distinct\_cpus}（\code{cpus\_used}）与切换次数 \code{total\_switches()}。\textbf{注意：本自测并未断言权重 2048 与 512 的实际 CPU 时间比达到 4:1}（因 4 核并行且工作线程工作量固定、每轮主动 \code{yield()}）。
+    \item \textbf{进阶实测：如何真正测量 4:1 权重配额与误差？}：若想验证加权配额，可在独立副本中以单核运行（\code{make test-p4 SMP=1}），新建 2 个\textbf{持续可运行且不调用 \code{yield()}} 的纯计算线程（权重分别设为 \code{2048} 与 \code{512}），用 \code{arch::timer::ticks()} 固定观测窗口（例如 200 ticks = 2 秒），结束后分别打印两者的 \code{runtime\_ticks} 或循环迭代计数，即可测出真实运行时间比值及与理论值 4:1 的误差。
     \item \textbf{GDB 单步切栈}：运行 \code{make debug SMP=4}，在 \code{b context\_switch} 断下后执行 \code{p *(sched::CalleeContext*)\$a0} 与 \code{p *(sched::CalleeContext*)\$a1}，再单步 \code{si} 跨过 \code{ld sp, 1*8(a1)} 与 \code{ret}，亲眼见证 \code{sp} 与 \code{pc} 切入新线程。
     \item \textbf{思考题}：若 \code{kthread\_start\_wrapper()} 忘记调用 \code{arch::enable\_irq()}，新线程跑起来后会出现什么现象？为什么 \code{try\_steal\_task()} 用阻塞 \code{lock()} 会造成多核死锁？
 \end{enumerate}
@@ -259,26 +397,39 @@ EEVDF 算法 & \code{kernel/sched/fair.c} (\code{pick\_eevdf}) & 忠实实现加
 \end{itemize}
 \end{hwbox}
 
-\section{\code{sscratch} $\leftrightarrow$ \code{tp} 双态不变量与 \code{trap\_entry.S} 逐行精读}
+\section{从第 3 章演进到用户态：\code{sscratch} $\leftrightarrow$ \code{tp} 双态不变量}
 
-CPU 只有一个陷入入口 \code{kernel\_trap\_entry}，既要承接 U-Mode 系统调用/缺页，又要承接 S-Mode 时钟中断。而且绝不能信任用户态的栈指针 \code{user\_sp}（恶意程序可能故意把 \code{sp} 设为 0 再发 \code{ecall}）。Linux RISC-V 用一条精妙的\textbf{双态不变量}一箭双雕解决“辨别来源”和“立刻找到内核栈”两个难题：
+在写出用户态陷入汇编前，先向自己提一个直击安全命门的问题：\textbf{“如果用户态程序恶意（或因 bug）把栈指针 \code{sp} 设成 \code{0}，第 3 章（\code{lesson-01}）那版直接在当前栈上 \code{addi sp, sp, -288} 的入口还能工作吗？”}
+
+对照第 3 章与本课两版 \code{kernel\_trap\_entry} 开头就能瞬间看穿后果：
+\begin{itemize}
+    \item \textbf{第 3 章（\code{lesson-01}）纯内核态入口}：进入 \code{kernel\_trap\_entry} 后第一条指令就是 \code{addi sp, sp, -TF\_SIZE}，紧接着 \code{sd x0, 0*8(sp)}。当时所有代码都在 S-Mode 下运行，\code{sp} 永远指向合法内核栈。但一旦允许 U-Mode 程序陷入，若用户态把 \code{sp} 置为 \code{0} 再执行 \code{ecall}，\code{addi sp, sp, -288} 会把 \code{sp} 回绕成非法地址 \code{0xFFFFFFFFFFFFFEE0}，紧接着 \code{sd x0, 0*8(sp)} 在 S-Mode 入口第一行就触发缺页异常，再次跳回 \code{kernel\_trap\_entry} 并继续递减坏掉的 \code{sp}——\textbf{瞬间引发内核嵌套崩溃（Triple Fault）}！
+    \item \textbf{本课（\code{lesson-05}）双态安全切栈入口}：CPU 只有一个陷入入口 \code{kernel\_trap\_entry}，既要承接 U-Mode 系统调用/缺页，又要承接 S-Mode 时钟中断，且\textbf{绝不能信任用户态传入的 \code{sp}}。Linux RISC-V 用一条精妙的\textbf{双态不变量}一箭双雕解决“辨别陷入来源”与“零寄存器破坏找到安全内核栈”两个难题：
+\end{itemize}
+
 \begin{itemize}
     \item \textbf{在 S-Mode（内核态）时}：\code{sscratch == 0}，\code{tp == PerCpu*}；
     \item \textbf{在 U-Mode（用户态）时}：\code{sscratch == PerCpu*}，\code{tp == user\_tp}。
 \end{itemize}
 
-陷入入口第一条指令执行原子交换 \code{csrrw tp, sscratch, tp}：如果换回来的 \code{tp != 0}，则 100\% 来自 U-Mode，且此时已经免费拿到了 \code{PerCpu*}，立刻把 \code{sp} 切到安全的 \code{PerCpu->kernel\_sp}！
+陷入入口第一条指令执行原子交换 \code{csrrw tp, sscratch, tp}：如果换回来的 \code{tp != 0}，则必然来自 U-Mode，且此时已经免费拿到了 \code{PerCpu*}，立刻把 \code{sp} 切到本线程专属的安全内核栈 \code{PerCpu->kernel\_sp}，丝毫不碰用户态的 \code{sp}！
 
-\begin{lstlisting}[language=RISCV]
+\begin{lstlisting}[language=RISCV, title={\scriptsize\sffamily 代码来源：第 3 章 \code{lesson-01}（上）与第 7 章 \code{lesson-05}（下）\code{kernel/arch/riscv64/trap/trap\_entry.S} 演进对照}]
+# --- [lesson-01] 纯内核态入口：直接信任当前 sp，若用户态 sp==0 将当场在 S-Mode 触发写缺页崩溃！---
+kernel_trap_entry:                   # (lesson-01 版本，仅适用于纯内核态)
+    addi  sp, sp, -TF_SIZE           # 若 user_sp==0 -> sp=0xFFFFFFFFFFFFFEE0 (非法地址!)
+    sd    x0, 0*8(sp)                # Store Page Fault -> 嵌套跳回入口 -> 崩溃!
+
+# --- [lesson-05] 升级后的 U/S 双态安全入口：先用 sscratch 辨别来源，U-Mode 立刻切入内核栈 ---
 .global kernel_trap_entry
 kernel_trap_entry:
     csrrw tp, sscratch, tp           # 原子交换: U-Mode 进来则 tp=PerCpu*(非0), sscratch=user_tp
     bnez  tp, .Lfrom_user            # 非 0 -> 走用户态安全切栈分支
     # (S-Mode 嵌套陷入分支：再 csrrw 换回 tp=PerCpu*, sscratch=0，直接用当前内核栈)
 .Lfrom_user:
-    sd    sp, PERCPU_USER_SP(tp)     # 1. 暂存不可信的 user_sp (偏移 48)
+    sd    sp, PERCPU_USER_SP(tp)     # 1. 暂存不可信的 user_sp (偏移 48)，绝不向它压栈！
     ld    sp, PERCPU_KERNEL_SP(tp)   # 2. 切到本线程专属 16 KiB 安全内核栈顶 (偏移 40)
-    addi  sp, sp, -TF_SIZE           # 3. 压出 288 字节 TrapFrame
+    addi  sp, sp, -TF_SIZE           # 3. 在安全内核栈上压出 288 字节 TrapFrame
     sd    x5, 5*8(sp)                # 4. 腾出 t0(x5) 作搬运寄存器
     ld    x5, PERCPU_USER_SP(tp)
     sd    x5, 2*8(sp)                # 5. 保存 user_sp 到 TrapFrame->regs[2]
@@ -323,7 +474,7 @@ ret_from_fork_trampoline:            # 新进程/fork 子进程首次上核跳�
     \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 15.05) {(a) 进程 Sv39 虚拟地址空间地图（独占 L2 Index 1，1 GiB 私有）};
 
     \node[vamap, fill=SoftRed, minimum height=0.80cm] (mtop) at (7.6, 13.85) {\textbf{内核代码与物理 RAM}（共享，\code{PTE\_U = 0}）};
-    \node[vamap, fill=SoftAmber, minimum height=0.98cm, below=-0.65pt of mtop] (ustk) {\textbf{User Stack}（128 KiB $\downarrow$ 向下增长）\\{\scriptsize 预映顶 2 页，深层按需缺页}};
+    \node[vamap, fill=SoftAmber, minimum height=0.98cm, below=-0.65pt of mtop] (ustk) {\textbf{User Stack}（64 KiB $\downarrow$ 向下增长）\\{\scriptsize 预映顶 2 页，深层按需缺页}};
     \node[vamap, fill=CodeBg, minimum height=0.72cm, below=-0.65pt of ustk] (gap) {$\vdots$ 未映射地址洞（越界访问触发 \code{SIGSEGV}）};
     \node[vamap, fill=SoftBlue, minimum height=0.94cm, below=-0.65pt of gap] (mmap) {\textbf{\code{mmap()} 匿名映射区}（$\uparrow$ 向上增长）\\{\scriptsize Demand Paging 懒分配}};
     \node[vamap, fill=SoftGreen, minimum height=0.74cm, below=-0.65pt of mmap] (heap) {\textbf{Heap \code{brk()}}（$\uparrow$ 向上增长）};
@@ -375,14 +526,28 @@ ret_from_fork_trampoline:            # 新进程/fork 子进程首次上核跳�
 \code{proc::elf::load()} 解析由独立链接脚本 \code{user/user.ld} 链接在 \code{0x40000000} 的 ELF64 镜像：先校验魔数 \code{\textbackslash x7FELF}、\code{ELFCLASS64 (2)} 与 \code{EM\_RISCV (243)}，再遍历每个 \code{PT\_LOAD} 程序头，按 \code{PF\_R/W/X} 登记 \code{VmArea} 并映射带 \code{PTE\_U} 的物理页；\code{p\_filesz} 拷贝自镜像，超出至 \code{p\_memsz} 的 \code{.bss} 段因 \code{alloc\_page(true)} 自动为零。随后 \code{sched::spawn\_user\_task()} 在新任务内核栈顶伪造初始 \code{TrapFrame}（\code{sepc = entry\_pc}、\code{regs[2] = user\_sp}、\code{sstatus = SSTATUS\_SPIE} 即 \code{SPP=0, SPIE=1}），把 \code{ctx.ra} 指向 \code{ret\_from\_fork\_trampoline}，调度器首次选中它便直接 \code{sret} 空降用户态 \code{\_start()}。
 
 \subsection{\code{MmStruct}/\code{VmArea} 懒分配与 COW 写时复制}
-每个进程持有独立的地址空间账本 \code{mm::MmStruct}（含专属 \code{sv39::PageTable*}、\code{VmArea} 链表与记录运行过核集合的 \code{cpu\_mask}）。当用户调用 \code{SYS\_MMAP} 时，\code{mm\_mmap\_anon()} 仅在链表记一笔 \code{VmArea} 欠条，\textbf{一页物理内存都不分配}；直到程序真正访存触发缺页异常（\code{scause = 12/13/15}），\code{mm::do\_page\_fault()} 才介入：
+每个进程持有独立的地址空间账本 \code{mm::MmStruct}（在 \code{lesson-05} 中包含专属 \code{sv39::PageTable*}、\code{VmArea} 链表、\code{mmap\_cursor/brk} 以及 \code{demand\_faults/cow\_faults} 计数）。当用户调用 \code{SYS\_MMAP} 时，\code{mm\_mmap\_anon()} 仅在链表记一笔 \code{VmArea} 欠条，\textbf{一页物理内存都不分配}；直到程序真正访存触发缺页异常（\code{scause = 12/13/15}），\code{mm::do\_page\_fault()} 才介入：
 \begin{enumerate}
     \item \textbf{合法性审计}：查 \code{mm\_find\_vma(mm, page\_va)}，地址不在任何 VMA 或写只读 VMA 则返回 \code{false}，内核打印 \code{[sigsegv]} 并 \code{exit\_current(-11)} 处决该进程。
     \item \textbf{匿名按需分页（Demand Paging）}：PTE 尚未有效时，当场 \code{buddy::alloc\_page(true)} 分配零页并建立映射、执行 \code{sfence\_vma\_addr(page\_va)}，\code{sret} 返回后 CPU 自动重放刚才那条指令，用户态浑然不觉。
-    \item \textbf{写时复制（COW \code{fork}）}：\code{mm\_clone\_cow()} 绝不逐页拷贝父进程内存，而是把父子可写页的 PTE 统统剥掉 \code{PTE\_W}、置上 \code{PTE\_COW}（RSW bit 8），并调用 \code{buddy::get\_page(pa)} 递增物理页引用计数，再通过 \code{tlb\_shootdown\_mask()} 按 \code{src\_cpu\_mask} 刷新多核旧 TLB。任一方写入触发 Store Page Fault 时：
+    \item \textbf{写时复制（COW \code{fork}）与全核 TLB 广播刷新}：\code{mm\_clone\_cow()} 绝不逐页拷贝父进程内存，而是直接借助页表接口 \code{sv39::clone\_user\_cow()} 把父子可写页的 PTE 统统剥掉 \code{PTE\_W}、置上 \code{PTE\_COW}（RSW bit 8），并调用 \code{buddy::get\_page(pa)} 递增物理页引用计数，随后调用 \textbf{\code{tlb\_shootdown\_all()}}（位于 \code{arch::smp}）向全部核心广播刷新 TLB。
 \end{enumerate}
 
-\begin{lstlisting}[language=C++]
+\textbf{为什么 \code{fork()} 后必须立刻刷新其他核的 TLB？}设想父进程刚在核 1 上运行过，核 1 的硬件 TLB 里仍缓存着旧的\textbf{可写（\code{W=1}）}表项；此时核 0 执行 \code{mm\_clone\_cow()} 仅修改了内存里的页表项（清掉 \code{PTE\_W}）。若不给其他核发送 TLB Shootdown，核 1 随后继续运行父进程线程时就会命中旧的 \code{W=1} TLB，\textbf{完全不触发缺页异常、直接把新数据静默写进与子进程共享的物理页 \code{PA\_old}}，彻底击穿父子内存隔离！
+
+\begin{quote}
+\textbf{留给第 15 章的优化追问}：在 \code{lesson-05} 中 \code{mm\_clone\_cow()} 调用 \code{tlb\_shootdown\_all()} 通知了全部在线核。但请思考：\textbf{如果一个进程从头到尾只在核 0 和核 1 上跑过，真的有必要给从未运行过它的核 2、核 3 发核间中断（IPI）吗？}第 15 章（\code{lesson-16}）我们将为 \code{MmStruct} 引入 \code{cpu\_mask}（对标 Linux \code{mm\_cpumask}），把全核广播精确收窄为定向 \code{tlb\_shootdown\_mask()}。
+\end{quote}
+
+\begin{lstlisting}[language=C++, title={\scriptsize\sffamily 代码来源：\code{lesson-05} 标签 \code{kernel/mm/vma.cpp}（\code{mm\_clone\_cow} 与 \code{do\_page\_fault} COW 核心分支）}]
+// 1. mm_clone_cow(): 共享只读 COW 页后，在 lesson-05 中执行全核 TLB 广播刷新
+if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
+    mm_destroy(dst);
+    return nullptr;
+}
+arch::smp::tlb_shootdown_all(); // 清除其余核心上残留的旧 W=1 TLB（第 15 章升级为按掩码定向刷新）
+
+// 2. do_page_fault(): 任一方写入带 PTE_COW 的只读页触发 Store Page Fault (scause=15)
 u32 refs = old_page->refcount.load(lib::MemoryOrder::Acquire);
 if (refs > 1) {
     // 仍有多进程共享：分配新物理页、整页拷贝、先改 PTE 再释放旧页引用！
@@ -392,53 +557,122 @@ if (refs > 1) {
     *pte = sv39::pa_to_pte(new_pa, new_flags);
     buddy::put_page(old_pa);
 } else {
-    // 独享快路径 (Sole-Owner Fast Path)：对方已退出或已拆走，零拷贝原地恢复 PTE_W！
+    // 独享快路径 (Sole-Owner Fast Path)：refcount == 1，零拷贝原地恢复 PTE_W！
     *pte = (*pte & ~sv39::PTE_COW) | sv39::PTE_W | sv39::PTE_D;
 }
 arch::sfence_vma_addr(page_va);
+++mm->cow_faults;
 \end{lstlisting}
 
 \begin{figure}[H]
 \centering
 \begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[basebox/.append style={inner xsep=10pt, inner ysep=7pt}]
+\begin{tikzpicture}[basebox/.append style={inner xsep=9pt, inner ysep=6pt}]
     % ================= Top Panel: (1) Shared COW after fork() =================
-    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 6.95) rectangle (15.4, 12.15);
-    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 11.95) {(1) \code{fork()} 后：父子零拷贝共享只读页};
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, 7.65) rectangle (15.6, 12.85);
+    \node[font=\sffamily\bfseries\small, color=NavyMid, anchor=north west] at (0.3, 12.65) {(1) \code{fork()} 后：父子零拷贝共享只读页（\code{tlb\_shootdown\_all()} 清全核旧可写 TLB）};
 
-    \node[hwboxnode, minimum width=4.8cm, minimum height=1.15cm] (ppt1) at (3.5, 10.60) {\textbf{父进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
-    \node[usernode, minimum width=4.8cm, minimum height=1.15cm] (cpt1) at (11.9, 10.60) {\textbf{子进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
-    \node[kernnode, minimum width=6.6cm, minimum height=1.20cm] (pa1) at (7.7, 8.20) {\textbf{共享物理页 \code{PA\_old}（4 KiB）}\\[2pt]{\scriptsize \code{refcount = 2}（数据零拷贝共享）}};
+    \node[hwboxnode, minimum width=5.0cm, minimum height=1.15cm] (ppt1) at (3.5, 11.25) {\textbf{父进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
+    \node[usernode, minimum width=5.0cm, minimum height=1.15cm] (cpt1) at (12.1, 11.25) {\textbf{子进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{COW}, W = 0}}};
+    \node[kernnode, minimum width=7.0cm, minimum height=1.20cm] (pa1) at (7.8, 8.80) {\textbf{共享物理页 \code{PA\_old}（4 KiB）}\\[2pt]{\scriptsize \code{refcount = 2}（父子只读共享，数据零拷贝）}};
 
-    \draw[vecarrow] (ppt1.south) -- ([xshift=-1.7cm]pa1.north);
-    \draw[vecarrow, draw=BorderAmber!90!black] (cpt1.south) -- ([xshift=1.7cm]pa1.north);
-    \node[font=\scriptsize\sffamily, color=SlateText] at (7.7, 7.28) {\code{tlb\_shootdown\_mask()} 清除多核旧可写 TLB};
+    \draw[vecarrow] (ppt1.south) -- ([xshift=-1.8cm]pa1.north);
+    \draw[vecarrow, draw=BorderAmber!90!black] (cpt1.south) -- ([xshift=1.8cm]pa1.north);
+    \node[font=\scriptsize\sffamily, color=SlateText] at (7.8, 7.94) {\code{arch::smp::tlb\_shootdown\_all()} 保证其他核不再命中旧的 \code{W=1} TLB};
 
-    % ================= Middle Trigger =================
-    \node[warnnode, minimum width=10.6cm, minimum height=1.15cm, align=center] (fault) at (7.7, 5.80) {%
-        \textbf{子进程写入触发 Store Page Fault（\code{scause = 15}）}\\[2pt]
-        {\scriptsize 检测到 \code{old\_page->refcount == 2 > 1} $\Rightarrow$ 执行写时复制（COW）分裂}};
-    \draw[redarrow] (7.7, 6.95) -- (fault.north);
-    \draw[redarrow] (fault.south) -- (7.7, 4.70);
+    % ================= Middle Trigger: TWO distinct COW faults =================
+    \node[warnnode, minimum width=7.1cm, minimum height=1.40cm, align=center] (fault1) at (11.95, 6.20) {%
+        \textbf{异常 \#1：子进程写 \code{buf[0]}（\code{scause = 15}）}\\[2pt]
+        {\scriptsize \code{refcount == 2 > 1} $\Rightarrow$ \textbf{唯一 1 次 4 KiB 复制}}\\
+        {\scriptsize 子 PTE 改指 \code{PA\_new}（PA 改变），\code{PA\_old} 减至 1}};
 
-    % ================= Bottom Panel: (2) Split + Sole-Owner Fast Path =================
-    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, -0.55) rectangle (15.4, 4.70);
-    \node[font=\sffamily\bfseries\small, color=DarkGreen, anchor=north west] at (0.3, 4.50) {(2) 缺页分裂新页 + 父进程独享原地升级};
+    \node[hwboxnode, minimum width=7.1cm, minimum height=1.40cm, align=center] (fault2) at (3.65, 6.20) {%
+        \textbf{异常 \#2：父进程随后写 \code{buf[0]}（\code{scause = 15}）}\\[2pt]
+        {\scriptsize \code{refcount == 1} $\Rightarrow$ \textbf{独享快路径，0 次复制！}}\\
+        {\scriptsize 父 PTE 原地置 \code{W=1, COW=0}（\code{PA\_old} 不变）}};
 
-    \node[hwboxnode, minimum width=5.6cm, minimum height=1.25cm] (ppt2) at (3.5, 3.15) {\textbf{父进程 PTE}\\[2pt]{\scriptsize 后续写见 \code{ref == 1}：\textbf{原地置 \code{W=1}，零拷贝}}};
-    \node[usernode, minimum width=5.6cm, minimum height=1.25cm] (cpt2) at (11.9, 3.15) {\textbf{子进程 PTE}\\[2pt]{\scriptsize \code{V|U|R|\textbf{W}, COW = 0}（改指新页）}};
-    \node[kernnode, minimum width=4.6cm, minimum height=1.25cm] (pa2a) at (3.5, 0.85) {\textbf{原物理页 \code{PA\_old}}\\[2pt]{\scriptsize \code{refcount: 2 $\to$ 1}}};
-    \node[hwboxnode, minimum width=4.6cm, minimum height=1.25cm] (pa2b) at (11.9, 0.85) {\textbf{新物理页 \code{PA\_new}}\\[2pt]{\scriptsize \code{memcpy} 4 KiB，\code{refcount = 1}}};
+    \draw[redarrow] (11.95, 7.65) -- (fault1.north);
+    \draw[redarrow] (fault1.south) -- (11.95, 4.75);
+    \draw[vecarrow] (3.65, 7.65) -- (fault2.north);
+    \draw[vecarrow] (fault2.south) -- (3.65, 4.75);
+    \draw[dasharrow] (fault1.west) -- node[above=2pt, font=\scriptsize\sffamily, color=SlateText] {随后} (fault2.east);
+
+    % ================= Bottom Panel: (2) Final Isolated State =================
+    \draw[CodeBorder, dashed, line width=0.8pt, rounded corners=5pt, fill=CodeBg!25] (0, -0.55) rectangle (15.6, 4.75);
+    \node[font=\sffamily\bfseries\small, color=DarkGreen, anchor=north west] at (0.3, 4.55) {(2) 最终状态：2 次 COW 写缺页异常（\code{scause=15}），合计仅发生 1 次物理页拷贝};
+
+    \node[hwboxnode, minimum width=5.9cm, minimum height=1.25cm] (ppt2) at (3.65, 3.20) {\textbf{父进程 PTE（异常 \#2 后）}\\[2pt]{\scriptsize \code{V|U|R|\textbf{W}, COW = 0}（仍指 \code{PA\_old}，零拷贝）}};
+    \node[usernode, minimum width=5.9cm, minimum height=1.25cm] (cpt2) at (11.95, 3.20) {\textbf{子进程 PTE（异常 \#1 后）}\\[2pt]{\scriptsize \code{V|U|R|\textbf{W}, COW = 0}（改指 \code{PA\_new}）}};
+    \node[kernnode, minimum width=4.8cm, minimum height=1.25cm] (pa2a) at (3.65, 0.90) {\textbf{原物理页 \code{PA\_old}}\\[2pt]{\scriptsize \code{refcount: 2 $\to$ 1}（PA 不变）}};
+    \node[hwboxnode, minimum width=4.8cm, minimum height=1.25cm] (pa2b) at (11.95, 0.90) {\textbf{新物理页 \code{PA\_new}}\\[2pt]{\scriptsize \code{memcpy} 4 KiB，\code{refcount = 1}}};
 
     \draw[vecarrow] (ppt2.south) -- (pa2a.north);
     \draw[vecarrow, draw=BorderAmber!90!black] (cpt2.south) -- (pa2b.north);
-    \draw[dasharrow] (pa2a.east) -- node[above=3pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{memcpy} 4 KiB 整页复制} (pa2b.west);
-    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen] at (7.7, -0.18) {安全顺序：先改子 \code{*pte} 指向 \code{PA\_new}，再 \code{put\_page(PA\_old)}};
+    \draw[dasharrow] (pa2a.east) -- node[above=3pt, font=\scriptsize\sffamily, fill=CodeBg!25, inner sep=2pt] {\code{memcpy} 仅此 1 次复制} (pa2b.west);
+    \node[font=\scriptsize\sffamily\bfseries, color=DarkGreen] at (7.8, -0.18) {安全顺序：先改子 \code{*pte} 指向 \code{PA\_new}，再 \code{put\_page(PA\_old)} 释放旧页引用};
 \end{tikzpicture}%
 \end{adjustbox}
-\caption{写时复制（COW \code{fork}）从共享只读页到缺页分裂与 \code{refcount==1} 独享快路径的演化}
+\caption{写时复制（COW \code{fork}）：\code{tlb\_shootdown\_all()} 广播与“2 次 \code{scause=15} 异常、1 次物理页复制”全过程}
 \label{fig:cow-fork}
 \end{figure}
+
+\section{预测驱动实验课：改一个数组下标，缺页会少一次吗？}
+\label{sec:p5-lab}
+
+要真正掌握按需分页与写时复制，光背流程远远不够——必须能在运行代码之前\textbf{预测}硬件与内核的行为，再动手验证并解释差异。请先停下来，在纸上写下你的答案：
+
+\begin{quote}
+\textbf{预测题}：把 \code{user/phase5\_test.cpp} 里的数组下标从 \code{buf[512]} 改成 \code{buf[511]}，内核会少处理一次按需缺页吗？请先写下你的预测（假设两次运行均从全新进程开始，\code{mmap} 缓冲区按 4096 字节页对齐，元素类型为 8 字节 \code{uint64\_t}）。
+\end{quote}
+
+\subsection{第一步：从熟悉的用户代码与页内偏移算起}
+
+在 \code{lesson-05} 的 \code{user/phase5\_test.cpp} 中，进程先调用 \code{user::mmap(nullptr, 8192, PROT\_READ | PROT\_WRITE)} 申请 8192 字节（2 页）匿名内存。此时内核仅在 \code{mm->vmas} 链表里记了一笔 \code{VmArea}，\textbf{两页都没有分配物理内存}。紧接着，程序先写 \code{buf[0]}，再写第二个位置：
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l X c@{}}
+\toprule
+\textbf{第二次写入} & \textbf{相对起点的字节偏移} & \textbf{落在哪一页} & \textbf{两次写入合计触发的按需缺页} \\
+\midrule
+\code{buf[511]} & $511 \times 8 = 4088$ 字节 & 第 1 页（Page 0，\code{[0, 4096)}）的最后 8 字节 & \textbf{1 次} \\
+\code{buf[512]} & $512 \times 8 = 4096$ 字节 & 第 2 页（Page 1，\code{[4096, 8192)}）的最初 8 字节 & \textbf{2 次} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+写 \code{buf[0]} 时，Page 0 首次映射完成；若第二次写 \code{buf[511]}（偏移 4088..4095），它仍落在刚刚建好映射的 Page 0 内，硬件 MMU 直接翻译放行；而写 \code{buf[512]}（偏移 4096..4103）恰好跨过 4 KiB 边界踏入尚未映射的 Page 1，于是触发第 2 次按需缺页！
+
+\subsection{第二步：逐指令跟踪一条尚未完成的写指令}
+
+以本次运行 \code{mmap} 返回的起始地址 \code{0x50000000} 为例，看清 CPU 执行 \code{buf[512] = PARENT\_VAL \textasciicircum{} 0xFFULL} 时的每一步：
+\begin{enumerate}
+    \item \textbf{硬件中止写指令并陷入}：CPU 尝试向虚拟地址 \code{0x50001000} 执行 8 字节存储（\code{sd}），Sv39 页表项尚未有效，硬件立刻中止本次访存，将 \code{scause = 15}（Store/AMO Page Fault）、\code{stval = 0x50001000}（故障地址）、\code{sepc}（指向这条\textbf{尚未完成的 \code{sd} 指令本身}）写入 CSR，并跳转 \code{kernel\_trap\_entry}。
+    \item \textbf{内核补页并刷新本核 TLB}：\code{mm::do\_page\_fault()} 确认 \code{0x50001000} 位于合法可写 VMA 内后，调用 \code{alloc\_page(true)} 分配 4 KiB 零页、在页表建立映射、执行 \code{sfence\_vma\_addr(0x50001000)} 并递增 \code{mm->demand\_faults}。
+    \item \textbf{保留原 \code{sepc} 重试写指令}：返回时\textbf{绝不修改 \code{tf->sepc}}，\code{sret} 降权回 U-Mode 后，CPU 重新执行刚才停住的那条 \code{sd} 指令——这一次页表已经就绪，数据才真正写入物理内存！
+\end{enumerate}
+
+\begin{pitfallbox}{回看第 3 章：为什么断点异常要 \code{sepc += insn\_len}，缺页却必须原地重试？}
+第 3 章（\code{lesson-01}）处理测试断点 \code{ebreak} 时，内核刻意执行了 \code{tf->sepc += insn\_len} 跳过断点指令，否则返回后会无限死循环踩中断点。但缺页异常时，\code{sepc} 指向的写指令根本还没把数据写进内存！\textbf{如果修复缺页后也像断点那样把 \code{sepc} 往后挪 4 字节，会发生什么？}——那条 \code{sd} 写指令将被彻底跳过，用户程序下一次读取 \code{buf[512]} 时，看到的只会是 \code{alloc\_page(true)} 清零出来的 \code{0}，写入操作凭空蒸发！
+\end{pitfallbox}
+
+\subsection{第三步：在独立副本中复现，并解释一次“预期中的失败”}
+
+\begin{enumerate}
+    \item \textbf{基线验证}：在独立的 \code{lesson-05} 副本中执行 \code{make clean \&\& make build \&\& make test-p5}，观察原版输出：
+    \code{[phase5] U-Mode ELF64 + Demand Paging (faults=2) + COW fork (cow=1): PASS}。
+    \item \textbf{修改下标并触发预期失败}：打开 \code{user/phase5\_test.cpp}，把全部 \textbf{3 处 \code{buf[512]}}（父进程首次写入、子进程共享校验、父进程隔离校验）全部改为 \code{buf[511]}，保持读写一致。再次运行 \code{make build \&\& make test-p5}，内核会在 \code{kernel/proc/syscall.cpp} 第 186 行触发断言失败：\code{KASSERT(parent\_demand >= 2, ...)}！
+    \item \textbf{解释失败并更新实验断言}：这次 Panic 不是 bug，恰恰证明了我们的预测——\code{buf[0]} 与 \code{buf[511]} 同处 Page 0，真实按需缺页次数确实从 2 降为了 1（\code{parent\_demand == 1}）。仅在实验副本中将 \code{kernel/proc/syscall.cpp} 第 186 行的预期改为 \code{KASSERT(parent\_demand == 1, ...)} 并更新提示字符串，重新运行即可看到实测输出 \code{faults=1} 且测试通过！（注意：\code{demand\_faults} 与 \code{cow\_faults} 在 \code{MmStruct} 中分开计数。）
+\end{enumerate}
+
+\subsection{延伸题：同一地址再写两次，为何只复制一次物理页？}
+
+回到 \code{user/phase5\_test.cpp} 的 \code{fork()} 之后：父子进程共享 Page 0（\code{buf[0]}），且双方 PTE 均为 \code{PTE\_COW=1, PTE\_W=0}，物理页 \code{PA\_old} 的引用计数 \code{refcount = 2}。随后发生两次写入：
+\begin{itemize}
+    \item \textbf{第 1 次写入（子进程写 \code{buf[0] = CHILD\_VAL}）}：触发第 1 次 Store Page Fault（\code{scause = 15}）。\code{do\_page\_fault()} 读到 \code{old\_page->refcount == 2 > 1}，于是分配新物理页 \code{PA\_new}、\code{memcpy} 整页数据、改子进程 PTE 指向 \code{PA\_new}（物理页号\textbf{改变}），最后 \code{put\_page(PA\_old)} 把旧页引用计数降为 \code{1}。
+    \item \textbf{第 2 次写入（父进程等子进程退出后写 \code{buf[0]}）}：父进程 PTE 仍是只读 COW，因此\textbf{再次}触发 Store Page Fault（\code{scause = 15}）。但这次 \code{do\_page\_fault()} 读到 \code{old\_page->refcount == 1}，命中独享快路径——\textbf{直接原地置 \code{PTE\_W=1}、清 \code{PTE\_COW}}，物理页号\textbf{保持 \code{PA\_old} 不变}，零拷贝！
+\end{itemize}
+对照图~\ref{fig:cow-fork} 上标注的\textbf{异常 \#1} 与\textbf{异常 \#2}，你可以清晰印证：\textbf{两次写时复制缺页异常（\code{scause = 15}），总共只触发了 1 次物理页复制！}
 
 \begin{pitfallbox}{用户态与系统调用四大经典安全红线}
 \begin{enumerate}
@@ -452,11 +686,11 @@ arch::sfence_vma_addr(page_va);
 \begin{linuxbox}{Linux 6.x RISC-V 用户态与虚拟内存对照}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{机制} & \textbf{Linux 6.x 源码位置} & \textbf{忠实度与教学简化} \\
+\textbf{机制} & \textbf{Linux 6.x 源码位置} & \textbf{实现对齐与教学简化} \\
 \midrule
-U/S 陷入切栈 & \code{arch/riscv/kernel/entry.S} & 100\% 遵循 \code{sscratch} $\leftrightarrow$ \code{tp} 不变量与 \code{SPP} 双路返回。 \\
+U/S 陷入切栈 & \code{arch/riscv/kernel/entry.S} & 沿用与 Linux 相同的 \code{sscratch} $\leftrightarrow$ \code{tp} 双态不变量与 \code{SPP} 双路返回；暂不含内核栈溢出检测与 FPU 懒保存。 \\
 VMA 与地址空间 & \code{mm/mmap.c} (\code{mm\_struct}/\code{vm\_area\_struct}) & Linux 6.1+ 用 Maple Tree 索引海量 VMA；本内核用链表保持精炼。 \\
-缺页与 COW & \code{mm/memory.c} (\code{handle\_mm\_fault}, \code{do\_wp\_page}) & 完整涵盖权限审计、Demand Paging、COW 拷贝、\code{ref==1} 原地升级与定向 Shootdown。 \\
+缺页与 COW & \code{mm/memory.c} (\code{handle\_mm\_fault}, \code{do\_wp\_page}) & 涵盖权限审计、Demand Paging、COW 拷贝、\code{ref==1} 原地升级与全核 TLB Shootdown（第 15 章升级为按 \code{mm\_cpumask} 定向刷新）。 \\
 安全用户拷贝 & \code{arch/riscv/lib/uaccess.S} & 均最小化 \code{sstatus.SUM} 窗口；Linux 额外配 \code{\_\_ex\_table} 捕获拷贝中途缺页。 \\
 \bottomrule
 \end{tabularx}
@@ -464,8 +698,8 @@ VMA 与地址空间 & \code{mm/mmap.c} (\code{mm\_struct}/\code{vm\_area\_struct
 
 \begin{labbox}{Lesson 05 动手验证、GDB 观察与思考题}
 \begin{enumerate}
-    \item \textbf{构建验收}：执行 \code{git checkout lesson-05 \&\& make clean \&\& make build \&\& make test-p5}，并用 \code{llvm-readelf -l build/user\_phase5.elf} 检查 \code{PT\_LOAD} 起始虚拟地址为 \code{0x40000000}。
-    \item \textbf{GDB 观察点}：在 \code{b proc::syscall::dispatch} 与 \code{b mm::do\_page\_fault} 下断点，打印 \code{p/x tf->sstatus}（确认 bit 8 \code{SPP == 0}）、\code{p mm->demand\_faults} 与 \code{p mm->cow\_faults}。
+    \item \textbf{构建与 ELF 段检查}：执行 \code{git checkout lesson-05 \&\& make clean \&\& make build \&\& make test-p5}，并用 \code{llvm-readelf -l build/user\_phase5.elf} 检查 \code{PT\_LOAD} 起始虚拟地址为 \code{0x40000000}。
+    \item \textbf{GDB 观察点}：在 \code{b proc::syscall::dispatch} 与 \code{b mm::do\_page\_fault} 下断点，打印 \code{p/x tf->sstatus}（确认 bit 8 \code{SPP == 0}）、\code{p/x tf->sepc}、\code{p/x tf->stval}、\code{p mm->demand\_faults} 与 \code{p mm->cow\_faults}，也可在 \code{do\_page\_fault} 中打印 COW 前后的物理页号与 \code{refcount} 印证第~\ref{sec:p5-lab} 节延伸题。
     \item \textbf{思考题}：若用户 \code{mmap()} 申请 100 MiB（25600 页）却只写入前 4 字节，Buddy 实际分配了几页？若恶意用户程序尝试执行 \code{csrw satp, zero}，硬件会在哪一刻触发哪种 \code{scause} 异常？
 \end{enumerate}
 \end{labbox}
@@ -504,7 +738,7 @@ VMA 与地址空间 & \code{mm/mmap.c} (\code{mm\_struct}/\code{vm\_area\_struct
 
 路径解析是全内核最热路径之一。\code{lookup\_child()} 走三级流水线：\textbf{无锁 \code{dcache\_lookup\_rcu()}} $\rightarrow$ 冲突或未命中退化到持 \code{g\_dcache\_lock} 的 \code{dcache\_lookup\_ref()} $\rightarrow$ 穿透底层 \code{iops->lookup()} 并缓存（含负缓存）。每步调用 \code{follow\_mount(d)} 检查 \code{d->mounted.load(Acquire)}，从而无缝穿越 \code{/} (\code{tmpfs}) $\rightarrow$ \code{/proc}、\code{/mnt}、\code{/overlay} 挂载边界。
 
-\begin{lstlisting}[language=C++]
+\begin{lstlisting}[language=C++, title={\scriptsize\sffamily 代码来源：\code{lesson-06} 标签 \code{kernel/fs/vfs.cpp}}]
 Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
     usize bucket = dcache_hash(parent, name);
     sync::rcu::ReadGuard rcu_guard; // 零锁、零原子写引用计数，仅禁抢占保护对象不被回收
@@ -575,8 +809,8 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 
 \section{Page Cache、\code{minifs}+WAL 崩溃恢复与 OverlayFS}
 
-\subsection{统一 Page Cache 与无锁阻塞 LRU 回写}
-\code{tmpfs} 与 \code{minifs} 共用 \code{g\_page\_cache\_fops}：按 \code{page\_idx = offset >> PAGE\_SHIFT} 调用 \code{page\_cache::get\_page()}，命中即移至全局 \code{g\_lru\_list} 头部（MRU），未命中则由 Buddy 分配 4 KiB 零页并经 \code{iops->read\_page()} 载入。当缓存页达到上限（默认 64 页）时，\code{evict\_one\_lru\_locked()} 从尾部寻找首个 \code{refcount == 0} 页面；若是脏页，\textbf{先摘链并释放 \code{g\_pc\_lock} 再执行慢速块设备写盘}，绝不持关中断自旋锁做磁盘 I/O。
+\subsection{统一 Page Cache 与解锁读盘/回写路径}
+\code{tmpfs} 与 \code{minifs} 共用 \code{g\_page\_cache\_fops}：按 \code{page\_idx = offset >> PAGE\_SHIFT} 调用 \code{page\_cache::get\_page()}，命中即移至全局 \code{g\_lru\_list} 头部（MRU）；\textbf{缓存未命中（Page Cache Miss）时}，必须先释放 \code{g\_pc\_lock} 再分配 4 KiB 零页并经 \code{iops->read\_page()} $\rightarrow$ \code{virtio\_blk::read\_block()} 发起块设备读盘（在 \code{lesson-06} 中通过轮询 \code{Used} 环等待 DMA 完成；第 12 章 \code{lesson-13} 与 Linux 真实内核则在此挂入块设备等待队列进入 \code{Sleeping} 阻塞让核，等磁盘中断唤醒后于 \code{while} 循环中重新核验页就绪位以防多核并发 miss 重复读盘）。当缓存页达到上限（默认 64 页）时，\code{evict\_one\_lru\_locked()} 从尾部寻找首个 \code{refcount == 0} 页面；若是脏页，同样\textbf{先摘链并释放 \code{g\_pc\_lock} 再执行慢速块设备写盘}，绝不持关中断自旋锁做磁盘 I/O。
 
 \subsection{\code{minifs} 磁盘布局与 WAL 原子提交}
 \code{minifs} 以 4 KiB 为单位划分磁盘：Block 0 为 \code{MiniSuperblock}（魔数 \code{"MINI"}）；\textbf{Blocks 1..32（128 KiB）为 WAL 日志区}（Block 1 存 \code{"JBD2"} 超级块）；Block 33/34 分别为 Inode 位图与块位图；Blocks 35..42 存放 256 个 128B \code{DiskInode}（12 个直接块 + 1 个一级间接块，单文件最大 4144 KiB）；Blocks 43+ 为数据块。
@@ -659,11 +893,11 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 \begin{linuxbox}{Linux 6.x 存储与 VFS 源码对照}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码位置} & \textbf{核心一致性与教学简化} \\
+\textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码位置} & \textbf{实现对齐与教学简化} \\
 \midrule
-\code{dcache\_lookup\_rcu()} + \code{d\_seq} & \code{fs/dcache.c} (\code{\_\_d\_lookup\_rcu}) & RCU 读临界区 + 每 dentry SeqLock + 冲突退化 REF-walk 完全一致。 \\
-\code{page\_cache::get\_page/shrink\_lru} & \code{mm/filemap.c} / \code{mm/vmscan.c} & 用链表替代 XArray，完整保留统一 Page Cache 与解锁刷盘策略。 \\
-\code{journal::commit\_tx/replay} & \code{fs/jbd2/\{commit,recovery\}.c} & 同为 \code{JBD2} 预写日志、CRC32 Commit Block 与开机幂等重放。 \\
+\code{dcache\_lookup\_rcu()} + \code{d\_seq} & \code{fs/dcache.c} (\code{\_\_d\_lookup\_rcu}) & 沿用 RCU 读临界区、每 dentry SeqLock 与冲突退化 REF-walk 的核心机制；未实现路径分量批量查找与完整挂载命名空间细节。 \\
+\code{page\_cache::get\_page/shrink\_lru} & \code{mm/filemap.c} / \code{mm/vmscan.c} & 用链表替代 XArray，保留统一 Page Cache 与解锁刷盘策略；Linux 额外用 \code{folio\_lock} 阻塞化解多核同页并发 miss。 \\
+\code{journal::commit\_tx/replay} & \code{fs/jbd2/\{commit,recovery\}.c} & 同为 \code{JBD2} 预写日志、CRC32 Commit Block 与开机幂等重放；本课省略多事务并发流水线。 \\
 \code{overlayfs.cpp} (\code{copy\_up}, \code{.wh.}) & \code{fs/overlayfs/\{copy\_up,namei\}.c} & Linux 用 0/0 字符设备白化节点；本课用 \code{.wh.} 前缀文件便于直观测查。 \\
 \bottomrule
 \end{tabularx}
@@ -828,6 +1062,28 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 \label{fig:tcp-fsm}
 \end{figure}
 
+\begin{hwbox}{一条读取/就绪链路的阻塞、唤醒与二次检查闭环（贯穿第 8、9 章）}
+无论是第 8 章的\textbf{文件读取}还是第 9 章的\textbf{套接字接收/就绪通知}，只要把一条完整的端到端读取链路摊开，核心都可以归结为三个必答问题：
+\begin{enumerate}
+    \item \textbf{哪一步会阻塞？}
+    \begin{itemize}
+        \item \textbf{存储路径（Page Cache Miss）}：读文件命中 Page Cache 时直接拷贝返回；未命中则释放 \code{g\_pc\_lock} 走 \code{iops->read\_page()} $\rightarrow$ VirtIO-Blk 读盘。本课 \code{lesson-06} 在驱动内轮询 \code{Used} 环，第 12 章（\code{lesson-13}）与 Linux 则在此挂入等待队列切至 \code{Sleeping} 让出 CPU。
+        \item \textbf{网络路径（Socket \code{rx\_ring} 为空）}：调用 \code{fs::read()} $\rightarrow$ \code{sock\_fops\_read()} $\rightarrow$ \code{sock\_recv()} 时，若 TCP \code{s->rx\_count == 0 \&\& !s->peer\_closed}（或 UDP \code{s->udp\_rx\_queue.empty()}），立即执行 \code{sched::sleep\_until(s->poll\_wq, pred)}，把当前任务挂入 \code{s->poll\_wq} 并调用 \code{schedule\_sleep()} 让核。
+    \end{itemize}
+    \item \textbf{谁在什么上下文唤醒它？}
+    \begin{itemize}
+        \item \textbf{存储路径}：磁盘 DMA 写回 \code{Used} 环后触发 PLIC 外部中断，中断处理函数标记页数据就绪并唤醒等待该页的任务。
+        \item \textbf{网络路径}：\code{net-rx} 轮询线程（第 12 章升级为 NAPI 中断/软中断上下文）调用 \code{virtio\_net::poll\_rx()}，或 \code{127.0.0.1} 本机环回同步进入 \code{tcp\_input()} / \code{udp\_input()}：持 \code{s->lock} 将载荷写入 \code{s->rx\_ring}（或挂入 \code{udp\_rx\_queue}）、释放 \code{s->lock} 后，调用 \textbf{\code{s->poll\_wq.wake\_all(wake\_events)}} 将阻塞读线程改回 \code{Runnable} 送入就绪队列。
+    \end{itemize}
+    \item \textbf{醒来后为什么必须在 \code{while} 循环里重新检查条件？}
+    回看第 6 章 \code{sched::sleep\_until()} 的实现，外层严格包裹着 \code{while (!pred())}：
+    \begin{itemize}
+        \item \textbf{多核并发消费者抢空队列}：\code{poll\_wq.wake\_all()} 可能同时唤醒多个等待同一 Socket 的读线程——核 0 抢先拿到 \code{s->lock} 把 \code{rx\_ring} 读空后，核 1 随后醒来拿锁时 \code{s->rx\_count} 已重新变回 \code{0}！同样地，Page Cache 并发未命中时也需在循环里重验页是否已被他核加载完成。
+        \item \textbf{虚假唤醒或非目标事件}：同队列上可能因 \code{POLLOUT}、连接状态变更或其他事件触发唤醒。只有在 \code{while (!pred())} 内重新持锁核对条件（且真正拷数据时再次确认 \code{s->rx\_count > 0}），才能保证多核竞争下既不丢唤醒、也不读出空缓冲或脏数据！
+    \end{itemize}
+\end{enumerate}
+\end{hwbox}
+
 \begin{pitfallbox}{网络协议栈三大工程陷阱：\code{-Wframe-larger-than=2048}、v1/v2 错位与环回自死锁}
 \begin{enumerate}
     \item \textbf{16 KiB 内核栈防爆规范（\code{-Wframe-larger-than=2048}）}：网络收发调用链极深（\code{net\_rx\_thread} $\rightarrow$ \code{poll\_rx} $\rightarrow$ \code{eth\_input} $\rightarrow$ \code{ipv4\_input} $\rightarrow$ \code{tcp\_input} $\rightarrow$ \code{tcp\_send\_segment} $\rightarrow$ \code{ipv4\_send} $\rightarrow$ \code{virtio\_net::send\_frame}，多达 8 层）。只要任意两三个函数在栈上放 4 KiB 局部缓冲就会写穿 16 KiB 栈！自第 7 课起在 \code{Makefile} 全局启用 \code{-Wframe-larger-than=2048} 硬约束，强制所有超过 2 KiB 的栈帧在编译期报错并迁出栈外。
@@ -839,11 +1095,11 @@ Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
 \begin{linuxbox}{Linux 6.x 网络协议栈与 Socket 源码对照}
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码位置} & \textbf{核心一致性与教学简化} \\
+\textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码位置} & \textbf{实现对齐与教学简化} \\
 \midrule
-\code{net::SkBuff} (\code{push/pull/put}) & \code{include/linux/skbuff.h} & 完全一致的 headroom 零拷贝头尾指针操作；暂不含非线性分片。 \\
+\code{net::SkBuff} (\code{push/pull/put}) & \code{include/linux/skbuff.h} & 复现 headroom 零拷贝头尾指针（\code{push/pull/put}）模型；暂不含非线性分片（\code{skb\_shared\_info}）与校验和硬件卸载。 \\
 \code{drivers::virtio\_net} (RX/TX) & \code{drivers/net/virtio\_net.c} & 兼容 v1/v2 头部长度与双 Virtqueue；第 13 课升级为 PLIC 中断 NAPI。 \\
-\code{tcp\_input} / \code{cwnd} & \code{net/ipv4/tcp\_\{input,output,cong\}.c} & 完整 10 态 FSM、伪首部校验和与 Reno 拥塞控制；乱序重组与 RTO 将在后续深化。 \\
+\code{tcp\_input} / \code{cwnd} & \code{net/ipv4/tcp\_\{input,output,cong\}.c} & 涵盖 10 态 FSM、伪首部校验和与 Reno 拥塞控制；乱序重组与 RTO 将在后续深化。 \\
 \code{g\_sock\_fops} + \code{sock\_create()} & \code{net/socket.c} (\code{sock\_alloc\_file}) & 将 Socket 封装为匿名 VFS \code{File*}，无缝对接 \code{read/write/poll}。 \\
 \bottomrule
 \end{tabularx}

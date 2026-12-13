@@ -23,7 +23,7 @@
 \section{匿名管道 \code{PipeBuf} 与可挂钩的 \code{WaitQueueHead}}
 
 匿名管道是进程间通信（IPC）最简洁的流式载体。在 \code{kernel/fs/pipe.cpp} 中，\code{PipeBuf} 直接向 Buddy 分配器申请 1 个 4 KiB 物理页（\code{PAGE\_SIZE}）作为字节环形队列，并携带读者/写者引用计数与统一等待队列 \code{poll\_wq}：
-\begin{lstlisting}[language=C++]
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-08} 标签（\texttt{kernel/fs/pipe.cpp}）}]
 struct PipeBuf {
     sync::IrqSpinLock lock;
     u8 *data = nullptr;               // 1 个 Buddy 4 KiB 环形缓冲页
@@ -98,8 +98,8 @@ struct PipeBuf {
 \label{fig:epoll-callback}
 \end{figure}
 
-如图~\ref{fig:epoll-callback} 所示，整个回调热路径与 LT/ET 语义在 \code{kernel/fs/epoll.cpp} 中仅用几十行便精确还原了 Linux \code{fs/eventpoll.c}：
-\begin{lstlisting}[language=C++]
+如图~\ref{fig:epoll-callback} 所示，整个回调热路径与 LT/ET 语义在 \code{kernel/fs/epoll.cpp} 中仅用几十行便实现了 Linux \code{fs/eventpoll.c} 的核心事件分发模型（省去了红黑树监控集、嵌套 \code{epoll} 环路检测与细粒度唤醒锁等生产级复杂度）：
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-08} 标签（\texttt{kernel/fs/epoll.cpp} 初版；\texttt{lesson-13} 增补 \texttt{item->removed} 守卫，详见第 13 章）}]
 void ep_poll_callback(sched::WaitEntry *entry, u32 revents) {
     auto *item = static_cast<EpItem *>(entry->priv);
     if (!item || !item->ep) return;
@@ -109,7 +109,7 @@ void ep_poll_callback(sched::WaitEntry *entry, u32 revents) {
     bool notify = false;
     {
         sync::IrqLockGuard g(ep->lock);
-        if (!item->removed && !item->in_ready_list) {
+        if (!item->in_ready_list) { // lesson-13 加固为 !item->removed && !item->in_ready_list
             item->in_ready_list = true;
             ep->ready_list.push_back(&item->ready_link);
             notify = true;
@@ -120,7 +120,7 @@ void ep_poll_callback(sched::WaitEntry *entry, u32 revents) {
 \end{lstlisting}
 
 而在 \code{epoll\_wait()} 中，\textbf{LT（Level-Triggered，水平触发）与 ET（Edge-Triggered，边缘触发）的本质差别就凝聚在以下 6 行代码里}：
-\begin{lstlisting}[language=C++]
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-08} 标签（\texttt{kernel/fs/epoll.cpp}，\texttt{epoll\_wait()} 派发循环节选）}]
 for (usize i = 0; i < ncand; ++i) {
     EpItem *item = candidates[i];
     u32 revents = item->target->fops->poll(item->target, nullptr);
@@ -141,6 +141,31 @@ for (usize i = 0; i < ncand; ++i) {
     \item \textbf{LT（闹钟模式，默认）}：就像“信箱里只要还有未读信件就一直响的闹钟”。用户若只读走 10 字节中的 4 字节，下次 \code{epoll\_wait()} 依然立刻返回 \code{EPOLLIN}，直到缓冲区读空（\code{matched == 0}）才停止回队。
     \item \textbf{ET（门铃模式，\code{EPOLLET}）}：就像“只在邮递员塞入新信那一瞬响一次的门铃”。就算还剩 6 字节未读，\code{epoll\_wait()} 也不会再提醒，要求调用方收到通知后必须配合非阻塞 I/O 一口气读到空，以此换取最少的无效唤醒次数。
 \end{itemize}
+
+\begin{tcolorbox}[
+    enhanced, breakable,
+    colback=CodeBg, colframe=NavyMid,
+    coltitle=white, fonttitle=\bfseries\sffamily\small,
+    title={端到端执行推演 · 空缓冲阻塞、并发竞态与唤醒复查（Pipe / TCP + \code{epoll}）},
+    arc=3pt, boxrule=0.8pt, left=8pt, right=8pt, top=6pt, bottom=6pt,
+    before skip=8pt, after skip=8pt
+]
+设初始时管道 \code{PipeBuf::count == 0}（或 TCP 套接字接收环 \code{rx\_count == 0}），且其读端已通过 \code{epoll\_ctl(ADD)} 挂入 \code{ep}。现在追踪多核并发下两条消费者线程（核 0 的线程 A 调 \code{epoll\_wait(ep, out, 4, -1)}，核 2 的线程 B 并发调 \code{read()}）与核 1 生产者（写 10 字节）的完整交错：
+\begin{enumerate}
+    \item \textbf{\code{t0}（空缓冲入睡）}：线程 A 进入 \code{epoll\_wait()} 的 \code{for (;;)} 主循环，持 \code{ep->lock} 发现 \code{ep->ready\_list} 为空（\code{ncand == 0}，\code{reported == 0}），随即调用 \code{sched::sleep\_until(ep->wq, ...)}。该辅助函数先调 \code{prepare\_to\_wait()} 把自身挂上 \code{ep->wq}，\textbf{再持 \code{ep->lock} 复查一次 \code{!ep->ready\_list.empty()}} 确认为假，才调用 \code{schedule\_sleep()} 让出 CPU。
+    \item \textbf{\code{t1}（数据入环与解锁唤醒）}：核 1 生产者进入 \code{pipe\_write()}（或网络路径进入 \code{tcp\_input()}），先持底层对象锁 \code{p->lock}（或 \code{exact->lock}）将 10 字节写入环形缓冲、推进 \code{count}/\code{rx\_count}，\textbf{释放底层锁后}再调用 \code{poll\_wq.wake\_all(POLLIN)}。
+    \item \textbf{\code{t2}（二级回调接力）}：\code{poll\_wq.wake\_all(POLLIN)} 扫描到 \code{entry->callback != nullptr} 的持久节点，保留节点不摘除并调用 \code{ep\_poll\_callback()}；后者持 \code{ep->lock} 将该 \code{EpItem} 推入 \code{ep->ready\_list}、释放 \code{ep->lock}，再调用 \code{ep->wq.wake\_all(POLLIN)} 唤醒沉睡的线程 A。
+    \item \textbf{\code{t3}（竞态抢空窗口）}：线程 A 醒来退出 \code{sleep\_until()}，回到 \code{epoll\_wait()} 主循环，持 \code{ep->lock} 把 \code{EpItem} 弹出到局部数组 \code{candidates[32]} 并释放 \code{ep->lock}。恰在此时，核 2 上的线程 B 抢先调用 \code{read()} 拿到 \code{p->lock} 把 10 字节全部读空（\code{count} 归零）！
+    \item \textbf{\code{t4}（醒后二次复查）}：线程 A 随后调用 \code{item->target->fops->poll(item->target, nullptr)} 实时探测缓冲区，发现 \code{revents} 已不含 \code{POLLIN}（\code{matched == 0}），于是放弃汇报（\code{reported == 0}），自动回到 \code{for (;;)} 末尾再次进入 \code{sleep\_until()} 睡眠，避免把“空壳事件”误报给上层。
+\end{enumerate}
+
+\noindent\textbf{对照三条核心判据收束}：
+\begin{itemize}
+    \item \textbf{哪一步可能阻塞？} \code{epoll\_wait()} 在 \code{ready\_list} 为空（或二次复查后 \code{reported == 0}）且 \code{timeout\_ticks < 0} 时，于 \code{sleep\_until(ep->wq, ...)} 内部的 \code{schedule\_sleep()} 处挂起（\code{timeout\_ticks > 0} 时则按 1 tick 短睡轮询至超时）；普通阻塞 \code{pipe\_read()} 同理挂起在 \code{p->poll\_wq} 上。
+    \item \textbf{谁在什么上下文唤醒等待者？} 管道由写线程在 \code{pipe\_write()} 解锁 \code{p->lock} 后调用 \code{p->poll\_wq.wake\_all(POLLIN)}，TCP 由收包路径（\code{lesson-13} 起为 \code{net-napi} 后台线程）在 \code{tcp\_input()} 解锁 \code{exact->lock} 后调用 \code{exact->poll\_wq.wake\_all(POLLIN)}，经由 \code{ep\_poll\_callback()} 将 \code{EpItem} 挂入 \code{ep->ready\_list} 并由 \code{ep->wq.wake\_all(POLLIN)} 唤醒 \code{epoll\_wait()} 线程。
+    \item \textbf{醒来后为什么还得再检查一次？} 内核侧在 \code{epoll\_wait()} 弹出 \code{candidates} 后必须重调 \code{fops->poll()}，防止收到通知前数据已被并发线程抢光或掩码已被 \code{EPOLL\_CTL\_MOD} 改动；业务侧从 \code{epoll\_wait()} 返回后（尤其是 \code{EPOLLET} 门铃模式下），同样要在 \code{while} 循环中持续读取并复查剩余状态直到缓冲区读空，否则既可能遭遇“读到 0 字节/被抢空”竞态，也会在 ET 模式下遗留未读字节而不再触发二次通知。
+\end{itemize}
+\end{tcolorbox}
 
 \section{零拷贝 \code{sendfile()}：消除用户态兜圈}
 
@@ -214,7 +239,7 @@ for (usize i = 0; i < ncand; ++i) {
 \end{figure}
 
 核心循环在 \code{kernel/fs/epoll.cpp} 中干净利落：
-\begin{lstlisting}[language=C++]
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-08} 标签（\texttt{kernel/fs/epoll.cpp}，\texttt{fs::sendfile()} 核心循环节选）}]
 CachedPage *cp = page_cache::get_page(in_file->inode, page_idx, false);
 const u8 *page_ptr = reinterpret_cast<const u8 *>(cp->data_pa) + page_off;
 isize w = out_sock->fops->write(out_sock, page_ptr, chunk);
@@ -223,9 +248,9 @@ page_cache::release_page(cp);
 
 \begin{pitfallbox}{\code{epoll\_wait()} 二次探测、锁序与前瞻性 UAF 防护}
 \begin{enumerate}
-    \item \textbf{为什么弹出 \code{ready\_list} 后还要再次调用 \code{target->fops->poll()}？} 从回调入队到线程被调度之间，数据可能已被其他核读走，或者 \code{EPOLL\_CTL\_MOD} 修改了事件掩码。二次实时探测能过滤虚假唤醒，并补全最新到达的 \code{POLLHUP}/\code{POLLERR}。
+    \item \textbf{二次 \code{poll()} 的双重兜底}：除了抵御上文推演中的“并发抢空”竞态外，若其他线程在等待期间调用 \code{EPOLL\_CTL\_MOD} 修改了事件掩码，或对端刚发来 \code{FIN}/\code{RST}，二次实时探测可精准过滤陈旧事件并补全最新的 \code{POLLHUP}/\code{POLLERR}。
     \item \textbf{单向锁层级防死锁}：回调路径的锁序是 \code{target\_wq.lock} $\rightarrow$ \code{ep->lock}；因此 \code{epoll\_wait()} 绝不能在持有 \code{ep->lock} 时调用 \code{target->fops->poll()}，必须先批量搬入局部数组 \code{EpItem *candidates[32]}（仅占 256 B 栈帧，远低于 2048 B 红线），\textbf{释放 \code{ep->lock} 后}再逐个探测。
-    \item \textbf{前瞻警告}：如果 \code{WaitQueueHead::wake\_all()} 先解锁再执行回调，多核并发 \code{EPOLL\_CTL\_DEL} 释放 \code{EpItem} 时会诱发 UAF——第 13 章将展示 SLUB \code{0x6B} 毒化如何捕获它，并按 Linux \code{\_\_wake\_up\_common} 彻底根治。
+    \item \textbf{版本演进与前瞻警告（\code{lesson-08} $\rightarrow$ \code{lesson-13}）}：在 \code{lesson-08} 初版中，\code{WaitQueueHead::wake\_all()} 先拷贝回调指针、解锁后再执行回调，且 \code{EpItem} 尚未引入 \code{removed} 标记；在多核并发 \code{EPOLL\_CTL\_DEL} 释放 \code{EpItem} 时存在 UAF 窗口——第 13 章（\code{lesson-13}）将展示 SLUB \code{0x6B} 毒化如何捕获该漏洞，并参照 Linux \code{\_\_wake\_up\_common} 改为持锁回调与 \code{removed} 守卫加以修复。
 \end{enumerate}
 \end{pitfallbox}
 
@@ -234,10 +259,10 @@ page_cache::release_page(cp);
 \toprule
 \textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码与符号} & \textbf{核心一致性与教学简化} \\
 \midrule
-\code{EventPoll} / \code{EpItem} & \code{fs/eventpoll.c}（\code{eventpoll}, \code{epitem}） & 监控集 + 就绪链 \code{rdllist} + 等待队列一致（Linux 用红黑树存监控集） \\
-\code{ep\_poll\_callback()} & \code{fs/eventpoll.c}（\code{ep\_poll\_callback}） & 挂入目标等待队列的 $O(1)$ 回调，过滤掩码后唤醒 \code{ep->wq} \\
-\code{epoll\_wait()} LT 重入队 & \code{fs/eventpoll.c}（\code{ep\_send\_events}） & 非 \code{EPOLLET} 汇报后立即回队，与 Linux 逐行同构 \\
-\code{fs::sendfile()} & \code{fs/splice.c}（\code{do\_sendfile}） & 直接复用 Page Cache 物理页免用户态拷贝（Linux 进一步结合网卡 SG-DMA） \\
+\code{EventPoll} / \code{EpItem} & \code{fs/eventpoll.c}（\code{eventpoll}, \code{epitem}） & 核心结构分工对应（监控集 + 就绪链 + 等待队列）；教学版用链表存监控集，Linux 用红黑树支持大规模 \code{fd} 检索 \\
+\code{ep\_poll\_callback()} & \code{fs/eventpoll.c}（\code{ep\_poll\_callback}） & 挂入目标等待队列的 $O(1)$ 回调，过滤掩码后唤醒 \code{ep->wq}（未实现嵌套 \code{epoll} 环路检测） \\
+\code{epoll\_wait()} LT 重入队 & \code{fs/eventpoll.c}（\code{ep\_send\_events}） & 非 \code{EPOLLET} 汇报后立即回队、\code{EPOLLET} 不回队的核心判定一致；简化了 Linux 的 \code{EPOLLONESHOT}/\code{EPOLLEXCLUSIVE} 语义 \\
+\code{fs::sendfile()} & \code{fs/splice.c}（\code{do\_sendfile}） & 直接复用 Page Cache 物理页免用户态拷贝（Linux 进一步结合网卡 SG-DMA，免除内核态向 \code{sk\_buff} 的内存拷贝） \\
 \bottomrule
 \end{tabularx}
 \end{linuxbox}
@@ -272,7 +297,7 @@ page_cache::release_page(cp);
 \section{\code{io\_uring} 无锁双环、\code{IOSQE\_IO\_LINK} 与 \code{SQPOLL}}
 
 \code{io\_uring} 的核心思想是在提交端与内核执行端之间放置两条共享内存环形队列：\textbf{提交队列 SQ（Submission Queue）}与\textbf{完成队列 CQ（Completion Queue）}。在 \code{kernel/io/include/io/io\_uring.hpp} 中，4 个原子游标各自用 \code{alignas(CACHE\_LINE\_SIZE)} 独占一条 64 字节缓存行，彻底消除多核伪共享：
-\begin{lstlisting}[language=C++]
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-09} 标签（\texttt{kernel/io/include/io/io\_uring.hpp}；\texttt{lesson-19} 起追加 \texttt{fixed\_bufs}）}]
 struct IoUring {
     alignas(CACHE_LINE_SIZE) lib::Atomic<u32> sq_head{0}; // 内核推进
     alignas(CACHE_LINE_SIZE) lib::Atomic<u32> sq_tail{0}; // 提交端推进
@@ -280,7 +305,7 @@ struct IoUring {
     alignas(CACHE_LINE_SIZE) lib::Atomic<u32> cq_tail{0}; // 内核推进
     Sqe sqes[RING_ENTRIES]{}; // RING_ENTRIES = 32, RING_MASK = 31
     Cqe cqes[RING_ENTRIES]{};
-    FixedBuffer fixed_bufs[MAX_FIXED_BUFFERS]{};
+    // lesson-19 起追加 FixedBuffer fixed_bufs[MAX_FIXED_BUFFERS]{};
     bool sqpoll_enabled = false;
     lib::Atomic<bool> sqpoll_stop{false};
     u32 sqpoll_pid = 0;
@@ -356,8 +381,8 @@ struct IoUring {
 \subsection{串行依赖链 \code{IOSQE\_IO\_LINK} 与 \code{ECANCELED (-125)}}
 
 在 \code{kernel/io/io\_uring.cpp} 中，调用方可以把多个异步请求（如 \code{NOP} $\rightarrow$ \code{WRITE} $\rightarrow$ \code{READ}）带上 \code{IOSQE\_IO\_LINK} 标志一次性推入 SQ 环。内核函数 \code{process\_sq()} 维护局部状态 \code{cancel\_chain}：一旦链中某个前驱失败（返回负值），后续带链任务不会被误执行，而是立即向 CQ 环写入 \code{ECANCELED = -125}：
-\begin{lstlisting}[language=C++]
-i64 res = cancel_chain ? ECANCELED : execute_sqe(ring, sqe);
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-09} 标签（\texttt{kernel/io/io\_uring.cpp}，\texttt{process\_sq()} 节选；\texttt{lesson-19} 扩展为 \texttt{execute\_sqe(ring, sqe)}）}]
+i64 res = cancel_chain ? ECANCELED : execute_sqe(sqe);
 push_cqe(ring, sqe.user_data, res);
 if (sqe.flags & IOSQE_IO_LINK) {
     if (res < 0) cancel_chain = true; // 前驱失败，级联取消整条后续链！
@@ -427,8 +452,8 @@ if (sqe.flags & IOSQE_IO_LINK) {
 \toprule
 \textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码与符号} & \textbf{核心一致性与教学简化} \\
 \midrule
-\code{IoUring} 四游标缓存行隔离 & \code{include/linux/io\_uring\_types.h} & 同样以无锁 SPSC 双环 + \code{smp\_store\_release}/\code{smp\_load\_acquire} 通信 \\
-\code{IOSQE\_IO\_LINK} / \code{ECANCELED} & \code{io\_uring/io\_uring.c}（\code{io\_fail\_links}） & 完整复刻串行依赖链与前驱失败级联取消语义 \\
+\code{IoUring} 四游标缓存行隔离 & \code{include/linux/io\_uring\_types.h} & 同样以无锁 SPSC 双环 + \code{Release}/\code{Acquire} 通信（简化为固定 32 槽内核内存对象，未实现用户态 \code{mmap} 映射与间接 SQ 索引数组） \\
+\code{IOSQE\_IO\_LINK} / \code{ECANCELED} & \code{io\_uring/io\_uring.c}（\code{io\_fail\_links}） & 实现了串行依赖链与前驱失败级联返回 \code{ECANCELED}（简化了 Linux 的 \code{IOSQE\_IO\_HARDLINK} 与异步工作池重派发） \\
 \code{sqpoll\_worker()}（\code{iou-sqpoll}） & \code{io\_uring/sqpoll.c}（\code{io\_sq\_thread}） & 独立内核线程零系统调用收割 SQ（Linux 另有空闲休眠与唤醒标志） \\
 \code{bpf::verify()} + \code{g\_bpf\_map} & \code{kernel/bpf/\{verifier,core\}.c} & 核心安全模型同源；Linux 额外做 DFS 分支探索、值域分析与 RISC-V JIT \\
 \bottomrule
@@ -540,7 +565,7 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 
 \section{\code{minifs-v3} 现代 ext4 存储引擎}
 
-面对 64 GiB 磁盘，\code{lesson-11} 在 \code{kernel/fs/minifs.cpp} 中直接复刻现代 Linux \textbf{ext4} 的四大支柱：
+面对 64 GiB 磁盘，\code{lesson-11} 在 \code{kernel/fs/minifs.cpp} 中参照现代 Linux \textbf{ext4} 实现了四项核心存储机制：
 
 \begin{enumerate}
     \item \textbf{128 MiB 块组（Block Group）}：每个 4 KiB 数据块位图正好映射 $4096 \times 8 = 32,768$ 个块（128 MiB），整块 64 GiB 磁盘被划分为 512 个独立自治块组，每组自带数据位图、Inode 位图与 Inode 表，总账本存放在 Block 33 起的 \code{GroupDesc} 表（每 64 B 一个，每块存 64 个描述符）。
@@ -627,9 +652,9 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 \toprule
 \textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码与符号} & \textbf{核心一致性与教学简化} \\
 \midrule
-\code{sv39::map\_gigapage()} & \code{arch/riscv/mm/init.c}（\code{PUD\_SIZE}） & 一致的 Sv39 1 GiB 顶层叶子大页策略 \\
-\code{probe\_virtio\_pci()} & \code{drivers/virtio/virtio\_pci\_modern.c} & 完整复刻 ECAM、BAR 探测与 VirtIO 1.0 能力链 \\
-\code{Task::state\_lock} + \code{on\_rq} & \code{kernel/sched/core.c}（\code{pi\_lock}, \code{ttwu}） & 精确还原每任务叶子锁串行化 \code{on\_cpu}/\code{on\_rq} 状态机 \\
+\code{sv39::map\_gigapage()} & \code{arch/riscv/mm/init.c}（\code{PUD\_SIZE}） & 均利用 Sv39 L2 叶子页表项映射 1 GiB 大页（教学版用于恒等线性区，未做 2 MiB 大页动态拆分） \\
+\code{probe\_virtio\_pci()} & \code{drivers/virtio/virtio\_pci\_modern.c} & 实现了 ECAM 枚举、BAR 窗口分配与 VirtIO 1.0 能力链解析（省略多队列 MSI-X 中断与热插拔） \\
+\code{Task::state\_lock} + \code{on\_rq} & \code{kernel/sched/core.c}（\code{pi\_lock}, \code{ttwu}） & 同样以每任务叶子锁串行化 \code{on\_cpu}/\code{on\_rq} 状态转换（省略 Linux \code{ttwu} 的 NUMA 选核与唤醒队列） \\
 \code{BG\_*\_UNINIT} + \code{0xF30A} Extent & \code{fs/ext4/\{ialloc,extents\}.c} & 128 MiB 几何、魔数与懒初始化同源（Linux 支持 5 层树与 CRC32C） \\
 \code{g\_inode\_ht[256]} / Orlov & \code{fs/inode.c}, \code{fs/ext4/ialloc.c} & 均按活跃文件动态缓存并跨块组扩散子目录 \\
 \bottomrule
@@ -728,12 +753,12 @@ QEMU \code{virt} 将 PCIe BAR 物理窗口放在 \code{0x4000\_0000}（1 GiB 处
 \label{fig:uart-napi}
 \end{figure}
 
-基于零丢字串口，终端引擎实现了完整的 ANSI/VT100 控制序列解析：收到 \code{0x1B}（ESC）后通过 \code{read\_byte\_timeout} 短时自旋 20,000 次以防三字节方向键（\code{ESC [ A/B/C/D}）撕裂；行中编辑通过 \code{\textbackslash r\textbackslash 033[K} 与 \code{\textbackslash 033[<N>D} 整体重绘并精准回位光标；按下 Tab 键实时扫描内置命令表与 VFS 目录，支持最长公共前缀补全与彩色多列候选；还增加了 \code{resolve\_path()} 归一化防护，拦截 \code{cp a.txt ./a.txt} 类自覆盖惨案。
+基于零丢字串口，终端引擎实现了常用的 ANSI/VT100 控制序列解析：收到 \code{0x1B}（ESC）后通过 \code{read\_byte\_timeout} 短时自旋 20,000 次以防三字节方向键（\code{ESC [ A/B/C/D}）撕裂；行中编辑通过 \code{\textbackslash r\textbackslash 033[K} 与 \code{\textbackslash 033[<N>D} 整体重绘并精准回位光标；按下 Tab 键实时扫描内置命令表与 VFS 目录，支持最长公共前缀补全与彩色多列候选；还增加了 \code{resolve\_path()} 归一化防护，拦截 \code{cp a.txt ./a.txt} 类自覆盖惨案。
 
 \section{NAPI、互联网级可靠 TCP Reno 与 DNS / HTTP 1.1}
 
-\code{kernel/drivers/virtio\_net.cpp} 将接收环扩容至 \code{QSIZE = 64}（$64 \times 2\text{ KiB} = 128\text{ KiB}$），并按 MMIO 基址自动映射 PLIC IRQ 1..8。\code{net\_napi\_thread()}（\code{kernel/net/net.cpp}）在重开网卡中断后严格执行 Linux \code{napi\_complete\_done()} 同款无竞态二次检查：
-\begin{lstlisting}[language=C++]
+\code{kernel/drivers/virtio\_net.cpp} 将接收环扩容至 \code{QSIZE = 64}（$64 \times 2\text{ KiB} = 128\text{ KiB}$），并按 MMIO 基址自动映射 PLIC IRQ 1..8。\code{net\_napi\_thread()}（\code{kernel/net/net.cpp}）在重开网卡中断后参照 Linux \code{napi\_complete\_done()} 执行无竞态二次检查（教学版以独立内核线程替代软中断 \code{NET\_RX\_SOFTIRQ}，暂未实现多队列 RSS）：
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-13} 标签（\texttt{kernel/net/net.cpp}，\texttt{net\_napi\_thread()} 节选）}]
 drivers::virtio_net::set_rx_irq_enabled(true);
 if (drivers::virtio_net::has_pending_rx() ||
     g_napi_scheduled.load(lib::MemoryOrder::Acquire)) {
@@ -742,7 +767,7 @@ if (drivers::virtio_net::has_pending_rx() ||
 }
 \end{lstlisting}
 
-在传输层 \code{kernel/net/tcp\_socket.cpp} 中，我们补齐了连通真实互联网所需的全套 TCP 可靠性机制：
+在传输层 \code{kernel/net/tcp\_socket.cpp} 中，我们补齐了连通真实互联网所需的核心 TCP 可靠性机制（保留基本 RFC 793/5681 路径，暂未实现 SACK、时间戳选项与窗口缩放）：
 \begin{itemize}
     \item \textbf{RFC 793 模数序列号}：\code{seq\_lt(a, b)} 定义为 \code{static\_cast<i32>(a - b) < 0}，正确跨越 32 位序列号回绕；SYN 包附带 4 B MSS 选项（\code{TCP\_MSS = 1460}），每套接字配备 32 KiB 接收环 \code{rx\_ring}。
     \item \textbf{RTO 指数退避重传}：所有未确认发包挂入 \code{retrans\_queue}；每 50 ms 由 \code{tcp\_timer\_tick()} 巡检，超时（初始 \code{INITIAL\_RTO\_TICKS = 20} 即 200 ms）后按 \code{rto\_ticks = min(rto\_ticks * 2, 300)} 退避并将 \code{cwnd} 重置为 \code{1 MSS}（最多重传 6 次），先拷出至局部 \code{PendingRetrans batch[8]} \textbf{释放全部锁后}再重发以防自回环死锁。
@@ -836,8 +861,22 @@ if (drivers::virtio_net::has_pending_rx() ||
 \begin{enumerate}
     \item \textbf{战例一：Socket 关闭 vs \code{tcp\_input()} 并发 UAF}：核 A 上 \code{net-napi} 查表拿到 \code{Socket *exact} 并释放 \code{g\_sock\_table\_lock} 后，核 B 恰好执行 \code{sock\_fops\_close()} 摘表并 \code{delete s}，核 A 随即踩入 \code{0x6B} 毒化区。\\
     \textbf{根治}：为 \code{Socket} 引入原子引用计数 \code{refcnt\{1\}}（\code{sock\_get()} / \code{sock\_put()}，对标 Linux \code{sock\_hold/put}）。凡查表路径必须在\textbf{持有 \code{g\_sock\_table\_lock} 期间}递增引用计数，由最后归零者安全 \code{delete}。
-    \item \textbf{战例二：\code{EPOLL\_CTL\_DEL} vs \code{WaitQueueHead::wake\_all()} 并发 UAF}：旧版 \code{wake\_all()} 先拷贝回调指针到局部数组、\textbf{解锁 \code{wq.lock} 后}再逐个执行；就在放锁后的几百纳秒内，另一核执行 \code{EPOLL\_CTL\_DEL} $\rightarrow$ \code{remove()} $\rightarrow$ \code{delete found}，导致 \code{ep\_poll\_callback()} 解引用已释放的 \code{EpItem}！\\
-    \textbf{根治}：严格复刻 Linux \code{kernel/sched/wait.c} 的 \code{\_\_wake\_up\_common}——\code{wake\_all()} 在\textbf{持有 \code{wq.lock} 临界区内直接同步执行 \code{entry->callback()}}，与抢同一把锁的 \code{remove()} 绝对互斥！为杜绝 AB-BA 死锁（回调锁序为 \code{wq.lock} $\rightarrow$ \code{ep->lock}），\code{EPOLL\_CTL\_DEL} 先在 \code{ep->lock} 内置位 \code{EpItem::removed = true} 并摘链，\textbf{释放 \code{ep->lock} 后}再调用 \code{attached\_wq->remove()} 与 \code{delete}！
+    \item \textbf{战例二：\code{EPOLL\_CTL\_DEL} vs \code{WaitQueueHead::wake\_all()} 并发 UAF}：在 \code{lesson-08} 初版中，\code{wake\_all()} 先把回调指针拷贝到局部数组、\textbf{解锁 \code{wq.lock} 后}再逐个执行；就在放锁后的几百纳秒内，另一核执行 \code{EPOLL\_CTL\_DEL} $\rightarrow$ \code{remove()} $\rightarrow$ \code{delete found}，导致 \code{ep\_poll\_callback()} 解引用已释放的 \code{EpItem}！\\
+    \textbf{根治（\code{lesson-13} 加固）}：参照 Linux \code{kernel/sched/wait.c} 的 \code{\_\_wake\_up\_common} 原则，\code{wake\_all()} 改为在\textbf{持有 \code{wq.lock} 临界区内同步执行 \code{entry->callback()}}，与争抢同一把锁的 \code{remove()} 形成互斥；同时为杜绝 AB-BA 死锁（回调锁序为 \code{wq.lock} $\rightarrow$ \code{ep->lock}），\code{EPOLL\_CTL\_DEL} 先在 \code{ep->lock} 内置位 \code{EpItem::removed = true} 并摘链，\textbf{释放 \code{ep->lock} 后}再调用 \code{attached\_wq->remove()} 与 \code{delete}：
+\begin{lstlisting}[language=C++, title={\footnotesize\sffamily\color{SlateText}代码来源：\texttt{lesson-13} 标签（\texttt{kernel/sched/sched.cpp} 与 \texttt{kernel/fs/epoll.cpp}，对比 \texttt{lesson-08} 初版）}]
+// WaitQueueHead::wake_all()（kernel/sched/sched.cpp）：持 wq.lock 直接同步回调
+sync::IrqLockGuard g(lock);
+if (entry->callback != nullptr) {
+    entry->callback(entry, events); // 与 remove() 争抢同一把 wq.lock，消除 UAF 窗口
+}
+// ep_poll_callback()（kernel/fs/epoll.cpp）：配合 removed 标记拒收待删项
+sync::IrqLockGuard g(ep->lock);
+if (!item->removed && !item->in_ready_list) {
+    item->in_ready_list = true;
+    ep->ready_list.push_back(&item->ready_link);
+    notify = true;
+}
+\end{lstlisting}
 \end{enumerate}
 \end{pitfallbox}
 
@@ -847,9 +886,9 @@ if (drivers::virtio_net::has_pending_rx() ||
 \textbf{\code{minios} 符号} & \textbf{Linux 6.x 源码与符号} & \textbf{核心一致性与教学简化} \\
 \midrule
 \code{uart::on\_irq()} / \code{plic::claim()} & \code{8250\_port.c}、\code{irq-sifive-plic.c} & 相同 FIFO 排空循环与 PLIC S-Mode context 映射 \code{2*hartid+1} \\
-\code{net\_napi\_thread()} & \code{net/core/dev.c}（\code{\_\_napi\_poll}） & 中断静音 $\rightarrow$ 预算制轮询 $\rightarrow$ 开中断二次检查闭环完全一致 \\
-\code{tcp\_input()} / \code{tcp\_timer\_tick()} & \code{net/ipv4/tcp\_\{input,timer,cong\}.c} & 同源乱序重组、快重传、RTO 退避与 Reno（Linux 默认 CUBIC+SACK） \\
-\code{sock\_get/put} / \code{wake\_all()} & \code{include/net/sock.h}、\code{kernel/sched/wait.c} & 精确还原引用计数与 \code{\_\_wake\_up\_common} 锁内回调铁律 \\
+\code{net\_napi\_thread()} & \code{net/core/dev.c}（\code{\_\_napi\_poll}） & 均采用“中断静音 $\rightarrow$ 预算制轮询 $\rightarrow$ 开中断二次检查”闭环（教学版用内核线程替代软中断，未实现多队列 NAPI） \\
+\code{tcp\_input()} / \code{tcp\_timer\_tick()} & \code{net/ipv4/tcp\_\{input,timer,cong\}.c} & 同源乱序重组、快重传、RTO 退避与 Reno（Linux 默认 CUBIC+SACK，并支持时间戳与窗口缩放） \\
+\code{sock\_get/put} / \code{wake\_all()} & \code{include/net/sock.h}、\code{kernel/sched/wait.c} & 均以原子引用计数与持 \code{wq.lock} 同步回调防护 UAF（简化了 Linux 的 RCU 查表与 \code{WQ\_FLAG\_BOOKMARK} 分批唤醒） \\
 \bottomrule
 \end{tabularx}
 \end{linuxbox}
@@ -876,7 +915,7 @@ if (drivers::virtio_net::has_pending_rx() ||
 \begin{hwbox}{Freestanding 裸机工具链与 RISC-V 硅片级特权级隔离}
 \begin{itemize}
     \item \textbf{为什么需要 \code{-ffreestanding -nostdlib -nostdinc++}？} 我们在自己编写操作系统，脚下没有宿主机操作系统也没有 \code{libc}/\code{libstdc++}。这三个标志配合 \code{--target=riscv64-unknown-none-elf} 彻底切断宿主机头文件路径与默认启动库，同时用 \code{-fno-exceptions -fno-rtti} 去掉裸机无法支撑的运行时，再以 \code{-fno-omit-frame-pointer -Wframe-larger-than=2048} 保住崩溃栈回溯与 16 KiB 内核栈底线。
-    \item \textbf{为什么裸机内核坚持 \code{Make + compile\_commands.json + clangd}？} CMake 默认假设存在宿主机 \code{libc}，在自定义链接脚本 \code{kernel.ld} 与汇编 \code{.incbin} 嵌入 ELF 的场景下阻力重重；而传统 IDE 私有解析器面对 RISC-V 交叉编译满屏假报错。以 \code{Makefile} 为单一事实源，经 \code{scripts/gen\_compdb.py} 同步生成 \code{compile\_commands.json} 喂给同源 LLVM 前端的 \code{clangd}，即可做到 100\% 与真实编译一致的跨子系统秒级跳转。
+    \item \textbf{为什么裸机内核坚持 \code{Make + compile\_commands.json + clangd}？} CMake 默认假设存在宿主机 \code{libc}，在自定义链接脚本 \code{kernel.ld} 与汇编 \code{.incbin} 嵌入 ELF 的场景下阻力重重；而传统 IDE 私有解析器面对 RISC-V 交叉编译满屏假报错。以 \code{Makefile} 为单一事实源，经 \code{scripts/gen\_compdb.py} 同步生成 \code{compile\_commands.json} 喂给同源 LLVM 前端的 \code{clangd}，即可让 IDE 前端解析参数与真实交叉编译保持对齐，消除跨子系统假报错并支持秒级跳转。
     \item \textbf{U-Mode 硬件隔离四件套}：RISC-V 在芯片电路中硬性区分 M-Mode（OpenSBI）、S-Mode（内核）与 U-Mode（用户程序）。用户进程只能通过 \code{ecall}（\code{a7} 传号、\code{a0..a3} 传参）陷入内核，硬件自动将 \code{sstatus.SPP} 记为 \code{0}（标识来自 U-Mode）；内核办完事执行 \code{sret} 降权返回。硬件安全栓 \code{sstatus.SUM} 默认关闭，防止 S-Mode 代码误触用户内存；切换 \code{satp} 页表即可把进程瞬间隔离在各自独立的 \code{0x4000\_0000..0x8000\_0000} 虚拟公寓中！
 \end{itemize}
 \end{hwbox}
@@ -910,7 +949,7 @@ if (drivers::virtio_net::has_pending_rx() ||
 \code{21} & \code{SYS\_SYSINFO} & \code{op, a1..a3} & 系统观测（\code{PS}/\code{DF}/\code{IFCONFIG}/\code{DNS}/\code{HTTP}/\code{BPF}） \\
 \bottomrule
 \end{tabularx}
-\caption{RISC-V U-Mode 完整 POSIX 系统调用 ABI（\code{a7} 传号、\code{a0} 返回）}
+\caption{RISC-V U-Mode 教学版 POSIX 风格系统调用 ABI（\code{a7} 传号、\code{a0} 返回，共 21 项）}
 \label{tab:posix-abi}
 \end{table}
 
@@ -994,8 +1033,8 @@ if (drivers::virtio_net::has_pending_rx() ||
 \midrule
 \code{scripts/gen\_compdb.py} & \code{scripts/clang-tools/gen\_compile\_commands.py} & 同样以 Makefile 为事实源产出标准 \code{compile\_commands.json} \\
 \code{do\_execve()} + \code{elf::load()} & \code{fs/exec.c}、\code{fs/binfmt\_elf.c} & 均先建新 \code{mm\_struct} 验证装载成功后再切换 \code{satp} 销毁旧空间 \\
-\code{UserAccessGuard}（\code{SUM}） & \code{arch/riscv/include/asm/uaccess.h} & 精确开关 \code{sstatus.SUM}（Linux 额外用 \code{\_\_ex\_table} 捕获非法缺页） \\
-\code{FdTable}（\code{clone/close\_all}） & \code{fs/file.c}（\code{alloc\_fd}, \code{dup\_fd}） & 完全一致的 \code{fork} 引用计数共享与退出统一清理模型 \\
+\code{UserAccessGuard}（\code{SUM}） & \code{arch/riscv/include/asm/uaccess.h} & 按临界区开关 \code{sstatus.SUM}（Linux 额外用 \code{\_\_ex\_table} 捕获未映射用户地址缺页） \\
+\code{FdTable}（\code{clone/close\_all}） & \code{fs/file.c}（\code{alloc\_fd}, \code{dup\_fd}） & 同样在 \code{fork} 时共享底层文件引用计数并在退出时统一清理（简化为固定 64 槽位数组，省略 Linux 的 RCU 动态扩容表与 \code{O\_CLOEXEC} 位图） \\
 \code{from\_user} $\rightarrow$ \code{exit\_current(-11)} & \code{arch/riscv/mm/fault.c}（\code{force\_sig\_fault}） & 均凭硬件 \code{sstatus.SPP==0} 裁决只杀用户进程不伤内核 \\
 \bottomrule
 \end{tabularx}

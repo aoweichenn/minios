@@ -73,11 +73,43 @@
 
 我们刻意避免把硬件术语当成“常识”直接抛出。每当遇到一个新的底层概念（例如 MMIO、特权级、CSR 寄存器、栈帧、页表、TLB、缓存行、DMA、中断控制器 PLIC、弱内存序 RVWMO），书中都会先用蓝色的\textbf{「硬件与体系结构零基础图解」}专栏配全矢量 TikZ 插图讲清“它是什么、硬件电路为什么要这么设计”，再带你逐行精读 \code{minios} 的真实源码，并用绿色的\textbf{「真实 Linux 6.x 内核源码对照」}把它直接映射到工业级 Linux 源码。
 
+\paragraph{代码版本标注与全书章号—Git 标签—验收命令对照}
+本书共 18 章（含第 1 章零基础硬件先修，且部分工程演进章节合并了两节相关课程），与仓库中的 21 个渐进式标签（\code{lesson-00} $\sim$ \code{lesson-20}）对应关系见下表。\textbf{正文中每一段核心代码均明确标注其来源标签}（当课原始实现、后续演进版本或教学推导示例），确保你在对应标签下一定能找到书中讨论的函数并复现所述实验现象。
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\textbf{章号} & \textbf{对应 Git 标签} & \textbf{该标签验收命令} & \textbf{核心主题} \\
+\midrule
+第 1 章 & 先修（无独立标签） & — & 零基础硬件、字节地址栈图、启动、RISC-V 与 15 条汇编 \\
+第 2 章 & \code{lesson-00} & \code{make test} & 裸机启动底座（OpenSBI/\code{entry.S}/UART/DTB） \\
+第 3 章 & \code{lesson-01} & \code{make test-p1} & 内核态陷入、\code{ebreak}、100 Hz 时钟、PLIC 与栈回溯 \\
+第 4 章 & \code{lesson-02} & \code{make test-p2} & DTB 解析、Buddy 二进制伙伴、Sv39 手算与 Per-CPU SLUB \\
+第 5 章 & \code{lesson-03} & \code{make test-p3} & 4 核 SMP、64 B 缓存行、RVWMO、SeqLock 与 RCU \\
+第 6 章 & \code{lesson-04} & \code{make test-p4} & \code{switch.S}、Per-CPU RQ、早期 EEVDF 与 WaitQueue \\
+第 7 章 & \code{lesson-05} & \code{make test-p5} & U-Mode 切栈、\code{buf[512]}/\code{buf[511]} 缺页实验与 COW \code{fork} \\
+第 8 章 & \code{lesson-06} & \code{make test-p6} & 四层 VFS、RCU-walk、Page Cache、WAL 与 OverlayFS \\
+第 9 章 & \code{lesson-07} & \code{make test-p7} & VirtIO-Net、\code{SkBuff}、ARP/IPv4/UDP/TCP 与 Socket \\
+第 10 章 & \code{lesson-08} & \code{make test-p8} & \code{pipe}、\code{epoll} (LT/ET) 与零拷贝 \code{sendfile()} \\
+第 11 章 & \code{lesson-09} & \code{make test-all} & \code{io\_uring} (SQ/CQ/SQPOLL)、Mini-eBPF 与 Shell \\
+第 12 章 & \code{lesson-10}, \code{11} & \code{make test-p6} / \code{make utm} & 8 GiB RAM、64 GiB VirtIO-PCI 与 ext4 \code{minifs-v3} \\
+第 13 章 & \code{lesson-12}, \code{13} & \code{make test-p7} \&\& \code{test-p8} & PLIC UART0 环形缓冲、NAPI TCP Reno 与两处 UAF 复盘 \\
+第 14 章 & \code{lesson-14}, \code{15} & \code{make test-p9} & \code{clangd} 规范与独立 U-Mode ELF64 Shell (\code{/bin/ush}) \\
+第 15 章 & \code{lesson-16} & \code{make test-all} & 专题 B：\code{rmap}、双链表 LRU、\code{zswap}、大页拆分与 KASAN \\
+第 16 章 & \code{lesson-17} & \code{make test-p6} & 专题 A：\code{/cow} 快照/\code{reflink}/回滚与 \code{O\_DIRECT}/预读 \\
+第 17 章 & \code{lesson-18} & \code{make test-p3} \&\& \code{test-p4} & 专题 C：完整 EEVDF+PI 锁、MCS/MPMC 与容器机制演示 \\
+第 18 章 & \code{lesson-19}, \code{20} & \code{make test-all} & 专题 D/E：Fixed Buffers、eBPF Tracepoint 与真 Linux 6.6 对照 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
 \paragraph{推荐三步阅读法}
 \begin{enumerate}
-    \item \textbf{通读先修篇（第 1 章）}：花 30 分钟建立硬件四大件、二进制/对齐、栈帧生长、上电 5 步启动流与 15 条 RISC-V 核心汇编的直观心智模型。
-    \item \textbf{按篇渐进 + 对照 Git 标签}：全书 18 章与仓库里的 21 个独立可编译标签 \code{lesson-00} $\sim$ \code{lesson-20} 一一对应。每学一章，在终端执行 \code{git diff lesson-0X..lesson-0Y} 就能看到这一课的纯净增量代码，再跑 \code{make test-pN} 亲眼看 QEMU 实测通过。
-    \item \textbf{带着问题查 Linux 6.x}：读完第 18 章后，使用仓库里的 \code{linux-lab/} 双轨 GDB 脚手架，将 \code{minios} 与真 Linux 6.x 内核并排单步调试，完成从“自己能写”到“读懂真 Linux”的闭环。
+    \item \textbf{通读先修章（第 1 章）}：花 30 分钟建立硬件四大件、字节地址与指针、栈帧压栈弹栈、上电 5 步启动流与 15 条 RISC-V 汇编的直观心智模型。
+    \item \textbf{按章预测 $\to$ 动手复现 $\to$ 解释差异}：切到当课标签（如 \code{git checkout lesson-05}），先预测修改一个输入后的结果，再跑当课验收命令对照真实输出，最后用 \code{git diff} 看系统如何向后续版本演进。
+    \item \textbf{从头跟完一条真实 Linux 路径}：学完第 18 章后，对照书中给出的 Linux 6.6 LTS“匿名页首次写入”完整调用栈，用 \code{linux-lab/} 亲自在 QEMU + GDB 中单步验证。
 \end{enumerate}
 
 \tableofcontents

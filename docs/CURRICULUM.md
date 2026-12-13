@@ -31,7 +31,7 @@ git checkout main
 
 | 课程标签 | 深度教学讲义 | 核心知识点 | 验收命令 |
 | :--- | :--- | :--- | :--- |
-| `lesson-00` | [第 00 课：裸机启动底座](lessons/lesson-00.md) | OpenSBI v3.0 进 S-Mode、`entry.S` 逐行精读、`kernel.ld`、每核栈、`.init_array`、UART、`kprintf`、DTB | `make test-p0` |
+| `lesson-00` | [第 00 课：裸机启动底座](lessons/lesson-00.md) | OpenSBI v3.0 进 S-Mode、`entry.S` 逐行精读、`kernel.ld`、每核栈、`.init_array`、UART、`kprintf`、DTB | `make test`（后续标签为 `make test-p0`） |
 | `lesson-01` | [第 01 课：陷入、中断与高精度时钟](lessons/lesson-01.md) | `stvec`、`TrapFrame` 全现场保存、`trap_entry.S`、`ebreak` 动态指令长、100 Hz Timer、PLIC、帧指针栈回溯 | `make test-p1` |
 | `lesson-02` | [第 02 课：物理与内核内存管理](lessons/lesson-02.md) | DTB 解析、Buddy System (Order 0..10)、Sv39 三级页表 (`W^X` + 2 MiB 大页)、Per-CPU SLUB | `make test-p2` |
 | `lesson-03` | [第 03 课：4 核 SMP 与无锁同步原语](lessons/lesson-03.md) | OpenSBI HSM 拉起 4 核、RISC-V RVWMO、TicketLock、`PerCpuCounter`、SeqLock、RCU、SBI IPI | `make test-p3` |

@@ -296,7 +296,7 @@ while (!tp->rmap_list.empty()) {
 
 \begin{pitfallbox}{专题 B 五个极具代表性的真实工程深坑}
 \begin{enumerate}
-    \item \textbf{AB-BA 锁顺序死锁（\code{mm->lock} $\leftrightarrow$ \code{g\_vmscan\_lock}）}：缺页路径先锁 \code{mm->lock} 再调 \code{rmap\_add()} 锁 \code{g\_vmscan\_lock}；内存回收则相反。两核并发必死锁！解法完全对标 Linux \code{mm/rmap.c}：回收路径一律使用非阻塞 \code{try\_lock\_irqsave(irq)}，拿不到锁立即跳过本页转回链表头。
+    \item \textbf{AB-BA 锁顺序死锁（\code{mm->lock} $\leftrightarrow$ \code{g\_vmscan\_lock}）}：缺页路径先锁 \code{mm->lock} 再调 \code{rmap\_add()} 锁 \code{g\_vmscan\_lock}；内存回收则相反。两核并发必死锁！解法借鉴 Linux \code{mm/rmap.c} 的同一避锁原则：回收路径一律使用非阻塞 \code{try\_lock\_irqsave(irq)}，拿不到锁立即跳过本页转回链表头。
     \item \textbf{\code{page\_cache.cpp} 必须全量从 \code{free\_page} 改为 \code{put\_page}}：引入零拷贝 \code{MAP\_SHARED} 后，同一物理页同时被 Page Cache 与进程页表引用。若缓存淘汰或 \code{invalidate\_inode()} 仍调用无视引用计数的 \code{buddy::free\_page()}，会把用户正在读写的物理页强行释放！改为 \code{buddy::put\_page()} 后，只有最后一位持有者撤出才归还 Buddy。
     \item \textbf{大页拆分的 512 个尾页引用计数分发}：忘记调用 \code{split\_compound\_huge\_page()} 会导致后 511 页 \code{refcount} 仍为 0，进程退出逐页 \code{put\_page()} 时在第 2 页立刻下溢崩溃。
     \item \textbf{\code{shrink\_active\_list()} 扫描上限陷阱}：若 Active 链表只有 2 页而传入 \code{max\_scan=64}，不加 \code{limit = min(max\_scan, g\_active\_pages)} 封顶就会把同一页连转 32 圈——第 1 圈清掉 \code{PTE\_A}，第 2 圈立刻误判为冷页降级，彻底毁掉二次机会时钟算法。
@@ -304,7 +304,7 @@ while (!tp->rmap_list.empty()) {
 \end{enumerate}
 \end{pitfallbox}
 
-\begin{linuxbox}{现代内存管理深水区与 Linux 6.x 源码一一映射}
+\begin{linuxbox}{现代内存管理深水区与 Linux 6.x 核心机制对照}
 \begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.8cm} >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X}
 \toprule
 \textbf{\texttt{minios} 符号 / 文件} & \textbf{Linux 6.x 对应位置} & \textbf{核心共性与生产扩展} \\
@@ -312,7 +312,7 @@ while (!tp->rmap_list.empty()) {
 \code{rmap\_add/remove} (\code{vmscan.cpp}) & \code{mm/rmap.c} (\code{try\_to\_unmap}) & 同样靠反向索引 + \code{trylock} 防 AB-BA 死锁；Linux 用 \code{anon\_vma} 区间树省内存 \\
 \code{shrink\_active/inactive\_list} & \code{mm/vmscan.c} & 相同的双链表 + 硬件 \code{PTE\_A} 老化；Linux 6.1+ 还支持多代 MGLRU \\
 \code{rle\_compress} / \code{SwapSlot} & \code{mm/zswap.c} + \code{swapfile.c} & 内存压缩前置缓存 + 原始帧回退；Linux 支持 LZ4/ZSTD 与 \code{zsmalloc} \\
-\code{oom\_badness} / \code{oom\_kill\_victim} & \code{mm/oom\_kill.c} & 相同 \code{rss + swap + adj} 评分与 PID 1 豁免 \\
+\code{oom\_badness} / \code{oom\_kill\_victim} & \code{mm/oom\_kill.c} & 相似的 \code{rss + swap + adj} 评分思路与 PID 1 豁免；Linux 还会纳入页表页与内存 cgroup 约束 \\
 \code{split\_huge\_page} + \code{split\_compound\_*} & \code{mm/huge\_memory.c} & 同为 L1 大页拆 512 项 L0 页表并分发复合页 \code{refcount} \\
 \code{tlb\_shootdown\_mask} (\code{smp.cpp}) & \code{arch/riscv/mm/tlbflush.c} & 均按 \code{mm\_cpumask} 精准发送 \code{sbi\_remote\_sfence\_vma} \\
 \code{kasan::alloc/free} (\code{kasan.cpp}) & \code{mm/kasan/\{common,quarantine\}.c} & 同为 Redzone + FIFO 隔离区；真 KASAN 另有 1:8 Shadow Memory 实时插桩 \\
@@ -596,18 +596,53 @@ if (page_idx != file->ra_last_page) {
 
 \section{完整 EEVDF 调度公式与 \code{PiMutex} 破解优先级反转}
 
-传统 CFS 只选已消耗虚拟时间 \code{vruntime} 最小的任务，长计算任务容易拖慢短交互任务。Linux 6.6 正式切换为 \textbf{EEVDF（Earliest Eligible Virtual Deadline First）}，在 \code{kernel/sched/sched.cpp} 中我们精确实现了其三大核心公式（默认 \code{NICE\_0\_WEIGHT = 1024}，默认时间片 \code{slice\_ticks = 2} 即 20 ms）：
+传统 CFS 只选已消耗虚拟时间 \code{vruntime} 最小的任务，长计算任务容易拖慢短交互任务。Linux 6.6 正式切换为 \textbf{EEVDF（Earliest Eligible Virtual Deadline First）}。在 \code{lesson-18} 的 \code{kernel/sched/sched.cpp} 中，我们把第~\ref{ch:sched}~章（\code{lesson-04}）的早期近似资格线升级为加权平均虚拟时间模型（默认 \code{NICE\_0\_WEIGHT = 1024}，默认时间片 \code{DEFAULT\_SLICE = 2} 即 20 ms；为便于阅读仍采用线性扫描就绪链表，而 Linux 6.6 通过增强红黑树实现 $O(\log N)$ 查找）：
 \begin{enumerate}
     \item \textbf{权重折算的虚拟时间与虚拟截止期}（权重越高，虚拟时间走得越慢，获得更多真实 CPU）：
     \[
-        \Delta v = \frac{\Delta t \times 1024 \times 1024}{\text{weight}}, \qquad v_{\text{deadline}} = v_{\text{runtime}} + \Delta v(\text{slice\_ticks},\; \text{weight})
+        \Delta v = \text{calc\_vdelta}(\Delta t,\; w) = \frac{\Delta t \times 1024 \times 1024}{w}, \qquad v_{\text{deadline}} = v_{\text{runtime}} + \Delta v(\text{slice\_ticks},\; w)
     \]
     \item \textbf{就绪队列加权平均虚拟时间}（先减去队内最小 $v_{\min}$ 防止 64 位乘法溢出）：
     \[
-        \bar{v} = v_{\min} + \frac{\sum_{i} (v_i - v_{\min}) \cdot w_i}{\sum_{i} w_i}
+        \bar{v} = v_{\min} + \left\lfloor \frac{\sum_{i} (v_i - v_{\min}) \cdot w_i}{\sum_{i} w_i} \right\rfloor
     \]
     \item \textbf{资格过滤（Lag 约束）}：滞后量 $\text{lag}_i = \bar{v} - v_i$。仅满足 $\text{lag}_i \ge 0$（即 $v_i \le \bar{v}$，未透支应得份额）的任务具备调度资格，\code{pick\_next\_eevdf\_locked()} 在所有合格任务中挑选\textbf{最早的 $v_{\text{deadline}}$} 立刻投入运行。
 \end{enumerate}
+
+\subsection{同一组 3 任务重算：\code{lesson-04} 近似窗口 vs \code{lesson-18} 加权平均}
+
+为什么 \code{lesson-18} 一定要把第~\ref{ch:sched}~章（\code{lesson-04}）里的资格线从固定偏移 \code{eligibility\_horizon = min\_vr + calc\_vdelta(DEFAULT\_SLICE, NICE\_0\_WEIGHT)} 升级为加权平均 \code{avg\_vruntime}？用同一组 3 个就绪任务亲手算一遍，立刻能看到两种规则\textbf{选出截然不同的任务}（按 \code{DEFAULT\_SLICE = 2}，基准增量 $\text{calc\_vdelta}(2, 1024) = (2 \times 1024 \times 1024)/1024 = 2048$）：
+
+\begin{table}[H]
+\centering
+\small
+\caption{同一组 3 个就绪任务在 \code{lesson-04} 与 \code{lesson-18} 调度规则下的资格与选人对比}
+\label{tab:eevdf-recalc}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{1.45cm} c c c c >{\raggedright\arraybackslash}p{2.9cm} >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{任务} & \textbf{权重 $w$} & \textbf{$v_{\text{runtime}}$} & \textbf{\texttt{slice}} & \textbf{$v_{\text{deadline}}$} & \textbf{\texttt{lesson-04}（阈值 $3048$）} & \textbf{\texttt{lesson-18}（阈值 $\bar{v}=1666$）} \\
+\midrule
+\textbf{Task A} & 2048 & 1000 & 4 & $1000 + 2048 = 3048$ & 合格（$1000 \le 3048$） & \textbf{合格（$\text{lag}=+666 \ge 0$）$\Rightarrow$ 选中} \\
+\textbf{Task B} & 2048 & 2200 & 1 & $2200 + 512 = 2712$ & \textbf{合格 $\Rightarrow$ 选中（最小 $v_d$）} & 不合格（$\text{lag}=-534 < 0$，已透支） \\
+\textbf{Task C} & 512 & 2200 & 2 & $2200 + 4096 = 6296$ & 合格（$2200 \le 3048$） & 不合格（$\text{lag}=-534 < 0$，已透支） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+逐行核对两种算法的计算过程：
+\begin{itemize}
+    \item \textbf{\code{lesson-04}（早期近似窗口）}：队内最小 $v_{\min} = 1000$，资格上限 $\text{horizon} = 1000 + 2048 = \mathbf{3048}$。Task A（1000）、Task B（2200）、Task C（2200）全部落在 $3048$ 以内而同时获得资格；算法比较三者的 $v_{\text{deadline}}$（3048、2712、6296），最终选中 \textbf{Task B（$v_{\text{deadline}} = 2712$）}——尽管 Task B 的虚拟时间已经大幅超前于 Task A，却仅凭极短的 \code{slice = 1} 反复插队。
+    \item \textbf{\code{lesson-18}（加权平均 \code{avg\_vruntime}）}：严格按 \code{kernel/sched/sched.cpp} 第 102--112 行累加：
+    \begin{align*}
+        \text{weighted\_delta\_sum}
+            &= (1000-1000)\times 2048 + (2200-1000)\times 2048 + (2200-1000)\times 512 \\
+            &= 0 + 2{,}457{,}600 + 614{,}400 = 3{,}072{,}000 \\
+        \text{total\_weight}
+            &= 2048 + 2048 + 512 = 4608, \qquad
+        \bar{v} = 1000 + \lfloor 3{,}072{,}000 / 4608 \rfloor = 1000 + 666 = \mathbf{1666}
+    \end{align*}
+    按 $\text{lag}_i = \bar{v} - v_i \ge 0$ 过滤后，Task B 与 Task C（$v_i = 2200 > 1666$）均呈负滞后而被判为不合格；全队只有 \textbf{Task A（$1000 \le 1666$）} 合格，因此稳稳选中 \textbf{Task A}！这一差异揭示了完整 EEVDF 的真正精髓：短时间片只能帮助\textbf{未透支份额（$\text{lag} \ge 0$）}的交互任务抢占先机，绝不允许已超前透支的任务借短片饿死落后任务。
+\end{itemize}
 
 但仅有高权重调度器仍会被锁破坏——著名的\textbf{优先级反转}（1997 年火星探路者号曾因此反复重启）：低权重任务 L 持有互斥锁，高权重任务 H 等锁睡眠，中等权重任务 M 却抢占了 L 的 CPU，导致高优的 H 被中优的 M 无限期饿死！\code{kernel/sync/pi\_mutex.cpp} 实现的 \code{PiMutex} 让高权重等待者阻塞时\textbf{临时把持锁者的运行权重 \code{owner\_->weight} 拔高到与自己一致}（实测自检中 \code{pi-low} 权重从 \code{256 -> 4096}），帮其快速跑完临界区放锁，并在 \code{unlock()} 瞬间归位为 \code{self->base\_weight}（\code{4096 -> 256}）：
 
@@ -760,11 +795,13 @@ void unlock(McsNode &node) {
 
 \section{轻量级容器三大内核支柱：Namespace 与 Cgroup v2}
 
-\code{kernel/proc/container.cpp} 用不到 240 行清晰代码还原了 Docker 容器的全部内核本质，其三大支柱协同架构如图~\ref{fig:container-arch} 所示：
+本例演示容器内外的进程号（\code{ns\_pid=1} vs 全局 \code{pid}）、独立根路径（\code{/overlay}）与资源配额记账机制。演示线程 \code{container\_init\_entry()}（\code{kernel/proc/container.cpp} 第 88--95 行）主动调用 \code{try\_charge\_memory()} 与 \code{account\_cpu()}，验证超额时会被拒绝或记录节流次数。要让任意普通用户进程也透明地受配额约束，还需将这些检查接入实际的 \code{mm::do\_page\_fault()} / \code{buddy::alloc\_pages()} 内存分配路径与 \code{sched::on\_timer\_tick()} 调度节流路径。
+
+在明确上述实现边界的前提下，\code{kernel/proc/container.cpp} 用不到 240 行代码清晰勾勒出容器三大内核数据结构原型，其协同架构如图~\ref{fig:container-arch} 所示：
 \begin{enumerate}
-    \item \textbf{PID Namespace（\code{PidNamespace}）}：内置原子计数器 \code{next\_pid\{1\}}。首个进入容器的初始进程取号后 \code{task->ns\_pid == 1}，而宿主机全局 \code{task->pid > 1} 保持唯一，内核调度器与 \code{wait\_pid()} 全程认全局 \code{pid}，容器内则只见 \code{ns\_pid}。
-    \item \textbf{Mount Namespace（\code{MountNamespace}）}：为容器指定独立根目录 \code{root\_path = "/overlay"}。容器写入新文件全部落入 OverlayFS 可写层 \code{upperdir}，宿主机只读镜像层 \code{/lower} 丝毫不受污染。
-    \item \textbf{Cgroup v2（\code{Cgroup}）}：统一管制 \code{memory.max}（\code{try\_charge\_memory()} 超额即拒并计入 \code{memory\_oom\_rejects}）与 \code{cpu.max}（\code{account\_cpu()} 超出配额触发 \code{cpu\_throttles}），全部容器实时汇总至 \code{/proc/cgroups}。
+    \item \textbf{PID Namespace（\code{PidNamespace}）}：内置原子计数器 \code{next\_pid\{1\}}。首个进入容器的初始进程取号后 \code{task->ns\_pid == 1}，而宿主机全局 \code{task->pid > 1} 保持唯一，内核调度器与 \code{wait\_pid()} 全程认全局 \code{pid}，容器内则观测独立的 \code{ns\_pid}。
+    \item \textbf{Mount Namespace（\code{MountNamespace}）}：为容器记录独立根路径 \code{root\_path = "/overlay"}。演示线程向该路径写入新文件时落入 OverlayFS 可写层 \code{upperdir}，并显式校验宿主机只读镜像层 \code{/lower} 未被污染。
+    \item \textbf{Cgroup v2（\code{Cgroup}）}：定义 \code{memory.max}（\code{try\_charge\_memory()} 超额返回 \code{false} 并递增 \code{memory\_oom\_rejects}）与 \code{cpu.max}（\code{account\_cpu()} 超额返回 \code{false} 并递增 \code{cpu\_throttles}）记账接口，当前由 \code{container\_init\_entry()} 主动调用验证，全部容器的配额账本实时汇总至 \code{/proc/cgroups}。
 \end{enumerate}
 
 \begin{figure}[H]
@@ -780,7 +817,7 @@ void unlock(McsNode &node) {
     \node[draw=AccentBlue, dashed, line width=1.0pt, rounded corners=6pt, fill=SoftBlue!38,
           minimum width=15.8cm, minimum height=4.95cm] (ct) at (7.9, 4.35) {};
     \node[anchor=west, font=\sffamily\small\bfseries, text=NavyMid] at (0.45, 6.38)
-        {轻量级容器边界（\texttt{run\_container mybox}）—— 进程共享宿主内核，受三大内核原语隔离与约束};
+        {轻量级容器演示边界（\texttt{run\_container mybox}）—— 共享宿主内核，验证三大隔离与记账原型};
 
     % Pillar 1: PID NS
     \node[usernode, minimum width=4.55cm, minimum height=3.15cm, font=\sffamily\scriptsize] (p1) at (2.75, 4.15)
@@ -800,9 +837,9 @@ void unlock(McsNode &node) {
 
     % Pillar 3: Cgroup v2
     \node[warnnode, minimum width=4.55cm, minimum height=3.15cm, font=\sffamily\scriptsize] (p3) at (13.05, 4.15)
-        {\textbf{支柱 3：\texttt{Cgroup v2}}\\[4pt]
+        {\textbf{支柱 3：\texttt{Cgroup v2} 记账器}\\[4pt]
          \texttt{memory.max = 16 pages}\\
-         超额申请 $\Rightarrow$ \texttt{oom\_rejects++}\\
+         超额记账 $\Rightarrow$ \texttt{oom\_rejects++}\\
          \texttt{cpu.max = 20 ticks}\\
          超额记账 $\Rightarrow$ \texttt{cpu\_throttles++}};
 
@@ -812,10 +849,10 @@ void unlock(McsNode &node) {
     \draw[vecarrow, line width=1.05pt] (p2.south) -- (7.9, 0.63)
         node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkGreen] {OverlayFS 挂载};
     \draw[vecarrow, line width=1.05pt] (p3.south) -- (13.05, 0.63)
-        node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {配额实时拦截};
+        node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {主动记账验证};
 \end{tikzpicture}
 \end{adjustbox}
-\caption{轻量级容器三大内核支柱（PID Namespace + Mount Namespace/OverlayFS + Cgroup v2）}
+\caption{轻量级容器三大内核原型（PID Namespace + Mount Namespace/OverlayFS + Cgroup v2 记账器）}
 \label{fig:container-arch}
 \end{figure}
 
@@ -837,7 +874,7 @@ void unlock(McsNode &node) {
 \code{sync::PiMutex} & \code{kernel/locking/rtmutex.c} & 高优等待者提权持锁者；Linux 进一步支持多层锁链（PI Chain）传递与死锁检测 \\
 \code{sync::McsSpinLock} & \code{kernel/locking/qspinlock.c}、\code{mcs\_spinlock.h} & 相同的私有 64B 节点自旋；Linux 结合 4B 快速路径构成 \code{qspinlock} \\
 \code{sync::MpmcRing} & \code{include/linux/kfifo.h} / DPDK \code{rte\_ring} & 2 次幂位掩码 + 64B 对齐 + 序列号无锁设计 \\
-\code{PidNamespace} / \code{Cgroup} & \code{kernel/pid\_namespace.c}、\code{cgroup/cgroup.c} & 相同的进程级命名空间挂载与 Cgroup v2 \code{memory.max}/\code{cpu.max} 限额 \\
+\code{PidNamespace} / \code{Cgroup} & \code{kernel/pid\_namespace.c}、\code{cgroup/cgroup.c} & 均在任务上挂载命名空间与 Cgroup 对象；当前 \code{minios} 由演示线程显式调用记账函数，真 Linux 则在页分配与 CFS 带宽控制路径中自动拦截 \\
 \bottomrule
 \end{tabularx}
 \end{linuxbox}
@@ -846,14 +883,14 @@ void unlock(McsNode &node) {
 \begin{itemize}
     \item \textbf{1 核 vs 4 核锁基准对比}：分别运行 \code{make run SMP=1} 与 \code{make test-p3}，亲眼对比 \code{TicketSpinLock} 与 \code{McsSpinLock} 的真实耗时翻转（\code{5,260 vs 4,370} $\to$ \code{28,850 vs 63,090}）。
     \item \textbf{交互式拉起迷你容器}：进入 \code{make shell} 执行 \code{run\_container mybox}，观察 \code{ns\_pid=1 (host\_pid=...)}、\code{isolated=yes} 与 \code{rejects=1, throttles=1}，再执行 \code{cat /proc/cgroups} 查看实时账本。
-    \item \textbf{思考题}：(1) 若删掉 \code{MpmcRing} 中 \code{Cell} 与索引上的 \code{alignas(CACHE\_LINE\_SIZE)}，4 核并发吞吐为何会断崖式暴跌？(2) 若任务 A 持锁 $M_1$、任务 B 持 $M_2$ 等 $M_1$、高优任务 C 等 $M_2$，单层 \code{PiMutex} 应如何顺着 \code{owner} 指针做链式传递？
+    \item \textbf{思考题}：(1) 若删掉 \code{MpmcRing} 中 \code{Cell} 与索引上的 \code{alignas(CACHE\_LINE\_SIZE)}，4 核并发吞吐为何会断崖式暴跌？(2) 若任务 A 持锁 $M_1$、任务 B 持 $M_2$ 等 $M_1$、高优任务 C 等 $M_2$，单层 \code{PiMutex} 应如何顺着 \code{owner} 指针做链式传递？(3) \textbf{边界检验题}：如果删除 \code{container\_init\_entry()} 中主动调用 \code{try\_charge\_memory()} 和 \code{account\_cpu()} 的代码，一个普通线程持续分配内存或死循环占用 CPU 时，当前内核里哪一行代码还会限制它？如果要补齐强制拦截，应该把钩子插在 \code{vma.cpp} 和 \code{sched.cpp} 的哪两个函数里？
 \end{itemize}
 \end{labbox}
 
 % ============================================================================
 % Chapter 18 (Lessons 19 & 20): Topic D/E - io_uring, eBPF & Linux 6.x Dual-Track Lab
 % ============================================================================
-\chapter{专题 D/E：io\_uring 固定缓冲区、eBPF 动态追踪与真 Linux 6.x 双轨实验}
+\chapter[专题 D/E：io\_uring、eBPF 与真 Linux 6.x 对照]{专题 D/E：io\_uring 固定缓冲区、eBPF 动态追踪与真 Linux 6.x 双轨实验}
 \label{ch:iouring-ebpf-linuxlab}
 
 \meta{lesson-19 / lesson-20}{\code{kernel/io/io\_uring.cpp}、\code{kernel/bpf/minibpf.cpp}、\code{kernel/fs/vfs.cpp}、\code{linux-lab/\{Makefile,gdb\_compare.gdb,gdb\_linux.gdb\}}}{\code{io\_uring/\{rsrc,rw,sqpoll\}.c}、\code{kernel/bpf/\{verifier,core\}.c}、\code{kernel/trace/bpf\_trace.c}、全套 Linux 6.x 五大子系统}{make test-p9 \&\& cd linux-lab \&\& make help}
@@ -916,7 +953,7 @@ void trace_event(TracePoint tp, u64 ctx_value) {
 
 \begin{hwbox}{零基础看懂双轨实验室的 4 个核心角色与 3 个 Linux 产物文件}
 \begin{enumerate}
-    \item \textbf{QEMU \code{virt} 与 OpenSBI}：QEMU 在本机软件模拟一台 4 核 RISC-V 64 机器；开机保姆固件 \textbf{OpenSBI} 将内核加载到 \code{0x80200000}，并通过寄存器 \code{a0} 递交当前核号 \code{hartid}、通过 \code{a1} 递交硬件设备树地址 \code{dtb\_pa}。\code{minios} 与真 Linux 6.x 以\textbf{一模一样的方式}接棒！
+    \item \textbf{QEMU \code{virt} 与 OpenSBI}：QEMU 在本机软件模拟一台 4 核 RISC-V 64 机器；开机保姆固件 \textbf{OpenSBI} 将内核加载到 \code{0x80200000}，并通过寄存器 \code{a0} 递交当前核号 \code{hartid}、通过 \code{a1} 递交硬件设备树地址 \code{dtb\_pa}。\code{minios} 与真 Linux 6.x 沿用\textbf{相同的 OpenSBI 交接约定}接棒（随后各自的早期页表与设备初始化规模则有明显差异）。
     \item \textbf{为什么需要双终端 Remote GDB？} 操作系统本身掌管硬件，无法在自己内部调试自己。终端 1 给 QEMU 加上 \code{-gdb tcp::1234 -S}（\code{-S} 把 CPU 冻结在开机第 0 条指令，打开端口做遥控接口）；终端 2 用 GDB/LLDB 加载带 DWARF 行号表的 ELF 符号地图连上该端口，就能像遥控电视一样单步解剖内核。
     \item \textbf{真 Linux 三个产物文件}：\code{Image} 是喂给 QEMU 启动的精简内核二进制；\code{vmlinux}（开启 \code{CONFIG\_DEBUG\_INFO=y}）是喂给 GDB 还原函数名与结构体的完整源码地图；\code{initramfs.cpio.gz} 是开机载入内存的 BusyBox 微型根文件系统。启动真 Linux 务必传入 \code{-append "console=ttyS0 earlycon=sbi nokaslr"}：\code{nokaslr} 关闭内核地址随机化以保证 \code{vmlinux} 断点百发百中，\code{earlycon=sbi} 则借 OpenSBI 打印早期启动日志。
 \end{enumerate}
@@ -975,7 +1012,7 @@ void trace_event(TracePoint tp, u64 ctx_value) {
     % Bottom Footer Banner (2 clean lines)
     \node[graynode, minimum width=15.8cm, minimum height=1.15cm, font=\sffamily\scriptsize] (foot) at (7.9, -3.1)
         {\textbf{双窗口同步敲 \texttt{c} / \texttt{bt} / \texttt{info reg scause stval satp tp}}\\[2pt]
-         亲眼验证 \texttt{minios} 与真 Linux 6.x 的硬件现场与算法骨架高度同构！};
+         亲眼对照 \texttt{minios} 与真 Linux 6.x 相同的硬件陷入现场，以及各自软件处理链的层次差异};
 \end{tikzpicture}
 \end{adjustbox}
 \caption{\texttt{minios}（\texttt{tcp::1234}）vs 真 Linux 6.x（\texttt{tcp::1235}）双轨 QEMU + GDB/LLDB 对照拓扑}
@@ -1007,7 +1044,7 @@ macOS 默认自动回落到 \code{lldb}，Linux 或安装了 \code{riscv64-elf-g
 
 \subsection{五大核心子系统 12 组对称断点与全书总对照表}
 
-\code{linux-lab/gdb\_compare.gdb} 与 \code{linux-lab/gdb\_linux.gdb} 预装了覆盖全书五大领域的 12 组对称断点（见表~\ref{tab:master-compare}）。首次在 \code{mm::do\_page\_fault} 停住时，只需输入 \code{bt} 与 \code{info reg scause stval sepc}，再到真 Linux 窗口做完全相同的操作，就会震撼地发现两者陷入内核的硬件寄存器现场完全一致！
+\code{linux-lab/gdb\_compare.gdb} 与 \code{linux-lab/gdb\_linux.gdb} 预装了覆盖全书五大领域的 12 组对称断点（见表~\ref{tab:master-compare}）。首次在 \code{mm::do\_page\_fault} 停住时，输入 \code{bt} 与 \code{info reg scause stval sepc}，再到真 Linux 窗口做相同操作，就能直观看到：同一颗 RISC-V CPU 写入的硬件陷入现场（例如写缺页 \code{scause=15}、故障地址 \code{stval} 与原指令地址 \code{sepc}）遵循相同的体系结构语义，而随后的软件调用链则展示出教学内核与生产内核在锁粒度、分页层次与优化分支上的真实差异。
 
 \begin{table}[H]
 \centering
@@ -1018,7 +1055,7 @@ macOS 默认自动回落到 \code{lldb}，Linux 或安装了 \code{riscv64-elf-g
 \toprule
 \textbf{核心领域} & \textbf{\texttt{minios} 断点与实现} & \textbf{Linux 6.x 对称断点与源码} & \textbf{核心对照观察点} \\
 \midrule
-\textbf{1. 启动陷入} & \code{kmain}、\code{trap\_dispatch}（\code{entry.S}、\code{plic.cpp}） & \code{start\_kernel}、\code{do\_trap\_load\_fault}（\code{head.S}、\code{init/main.c}） & 查 \code{a0/a1/tp} 印证 OpenSBI 接棒与同构初始化流水线 \\
+\textbf{1. 启动陷入} & \code{kmain}、\code{trap\_dispatch}（\code{entry.S}、\code{plic.cpp}） & \code{start\_kernel}、\code{do\_trap\_load\_fault}（\code{head.S}、\code{init/main.c}） & 查 \code{a0/a1/tp} 印证 OpenSBI 交接约定与早期陷入分发路径 \\
 \textbf{2. 深水内存} & \code{mm::do\_page\_fault}、\code{shrink\_active\_list}、\code{shrink\_inactive\_list}、\code{split\_huge\_page} & \code{do\_page\_fault}、\code{shrink\_active\_list}、\code{shrink\_inactive\_list}、\texttt{\footnotesize split\_huge\_page\_to\_list\_to\_order} & 对比五路径缺页分发、\code{PTE\_A} 双链表老化与大页拆 512 项 L0 \\
 \textbf{3. 调度容器} & \code{sched::run\_selftests}（\code{pick\_next\_eevdf\_locked}）、\code{run\_container\_demo} & \code{pick\_eevdf}（\code{fair.c}）、\code{copy\_namespaces}（\code{pid\_namespace.c}） & 打印 \code{cfs\_rq->avg\_vruntime} 与 \code{se->deadline} 印证 EEVDF 公式 \\
 \textbf{4. VFS 存储} & \code{fs::path\_lookup}、\code{cowfs::create\_snapshot}（\code{vfs.cpp}、\code{cowfs.cpp}） & \code{path\_lookupat}（\code{namei.c}）、\texttt{\footnotesize jbd2\_journal\_commit\_transaction}（\code{btrfs/ext4}） & 追踪 \code{LOOKUP\_RCU} 与 \code{d\_seq} 印证无锁 RCU+SeqLock 快路径 \\
@@ -1026,6 +1063,131 @@ macOS 默认自动回落到 \code{lldb}，Linux 或安装了 \code{riscv64-elf-g
 \bottomrule
 \end{tabularx}
 \end{table}
+
+\section{端到端真 Linux 6.6 对照实战：匿名页首次写入}
+
+只看函数名对照表，还不足以把调试能力真正迁移到真实 Linux 上。本节选取全书最贴近应用开发者的执行路径——\textbf{用户态匿名 \code{mmap} 后的首次写入缺页}（与第~\ref{ch:user-mm}~章 \code{user/phase5\_test.cpp} 中写入 \code{buf[512]} 的场景完全对应），带你从第一条用户态写指令一直追到 \code{sret} 返回重执行，并排剖析 \code{minios} 与 \textbf{Linux 6.6 LTS（RISC-V 64）}的每一层调用栈与真实生产分支。
+
+\subsection{实验环境、最小触发用例与镜像断点准备}
+
+本对照以 \textbf{Linux 6.6 LTS（RISC-V 64）}为目标基线，核心配置要求如下：
+\begin{itemize}
+    \item \textbf{内核架构与调试符号}：\code{ARCH=riscv defconfig}，开启 \code{CONFIG\_DEBUG\_INFO\_DWARF5=y}（或 \code{CONFIG\_DEBUG\_INFO=y}）保留完整行号与结构体符号，确保未裁剪 \code{vmlinux}；
+    \item \textbf{启动参数}：在 QEMU 中务必追加 \code{nokaslr}（\code{linux-lab/Makefile} 已内置 \code{-append "console=ttyS0 earlycon=sbi nokaslr"}），关闭内核地址随机化以保证 \code{vmlinux} 中的断点地址直接命中。
+\end{itemize}
+
+编写一份仅 12 行的最小 C 触发程序 \code{anon\_fault.c}，申请 2 页（8192 B）可读可写匿名内存，先后写入第 1 页（\code{buf[0]}）与第 2 页起始位置（\code{buf[512]}，相对起点偏移 $512 \times 8 = 4096$ B）：
+
+\begin{lstlisting}[language=C, caption={anon\_fault.c：触发匿名页首次写缺页（scause=15）的最小用户态用例}]
+#include <stdint.h>
+#include <sys/mman.h>
+
+int main(void) {
+    uint64_t *buf = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) return 1;
+    buf[0]   = 0xAABBCCDDEEFF0011ULL;  // 第 1 页 (+0) 首次写缺页
+    buf[512] = 0x1122334455667788ULL;  // 第 2 页 (+4096) 首次写缺页（目标观测点）
+    return (buf[512] == 0x1122334455667788ULL) ? 0 : 2;
+}
+\end{lstlisting}
+
+在 Linux 交叉编译主机（或容器/VM）中编译 Linux 6.6 LTS 与静态测试程序，并将产物拷贝至 \code{linux-lab/artifacts/} 目录，随后即可启动双轨调试：
+
+\begin{lstlisting}[language=bash, caption={Linux 6.6 LTS 镜像准备与 linux-lab 断点调试命令}]
+# 1. 交叉编译 Linux 6.6 LTS (RISC-V 64) 并开启 DWARF5 调试符号
+make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- defconfig
+./scripts/config --enable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+                 --enable DEBUG_INFO_DWARF5 --disable DEBUG_INFO_NONE
+make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- olddefconfig
+make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc) Image vmlinux
+
+# 2. 静态编译触发用例并打入 BusyBox initramfs，拷贝产物到 linux-lab/artifacts/
+riscv64-linux-gnu-gcc -O2 -static -o initramfs_root/bin/anon_fault anon_fault.c
+cp arch/riscv/boot/Image vmlinux /path/to/minios/linux-lab/artifacts/
+
+# 3. 在 linux-lab/ 中启动真 Linux 轨道并挂载断点（终端 3 / 终端 4）
+cd linux-lab && make debug-linux        # 终端 3：挂起在 tcp::1235
+cd linux-lab && make gdb-linux          # 终端 4：连接 vmlinux，随后在 GDB 中执行：
+# (gdb) b do_page_fault if ($scause == 15)
+# (gdb) b do_anonymous_page
+# (gdb) c                               # 在 BusyBox 串口执行 /bin/anon_fault，命中断点后敲 bt
+\end{lstlisting}
+
+\subsection{并排调用栈五阶段全链路对照（\code{minios} vs Linux 6.6 LTS）}
+
+当用户程序执行写入 \code{buf[512]} 的 RISC-V 存储指令（例如 \code{sd a5, 0(a4)}）时，MMU 发现对应 Level-0 PTE 为空（\code{PTE\_V = 0}），硬件自动把 \code{scause} 设为 \code{15}（\code{EXC\_STORE\_PAGE\_FAULT}）、把故障虚拟地址写入 \code{stval}、把当前尚未完成的 \code{sd} 指令地址写入 \code{sepc}，随后跳入 S-Mode 异常处理入口。表~\ref{tab:linux66-anon-write} 将两侧内核从硬件陷入到 \code{sret} 返回重执行的完整路径逐层对齐。
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{匿名页首次写入（\code{buf[512]}，\code{scause=15}）：\code{minios} vs Linux 6.6 LTS 五阶段调用栈对照}
+\label{tab:linux66-anon-write}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.05cm} >{\raggedright\arraybackslash}p{6.0cm} >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{执行阶段} & \textbf{\texttt{minios} 调用链与关键动作} & \textbf{Linux 6.6 LTS（RISC-V 64）调用链与关键动作} \\
+\midrule
+\textbf{1. 硬件陷入入口} &
+\texttt{kernel\_trap\_entry}（\texttt{trap\_entry.S}）\newline
+\texttt{csrrw tp, sscratch, tp} 辨识 U-Mode 陷入，切内核栈保存 288 B \texttt{TrapFrame}，调 \texttt{trap\_dispatch(tf)}。 &
+\texttt{handle\_exception}（\texttt{arch/riscv/kernel/entry.S}）\newline
+同样用 \texttt{csrrw tp, CSR\_SCRATCH, tp} 换出 \texttt{task\_struct*}，保存 \texttt{pt\_regs}，按 \texttt{scause=15} 查 \texttt{excp\_vect\_table} 调 \texttt{do\_page\_fault(regs)}。 \\
+\midrule
+\textbf{2. 缺页分发与 VMA 权限校验} &
+\texttt{trap\_dispatch} $\to$ \texttt{mm::do\_page\_fault}（\texttt{vma.cpp}）\newline
+获取 \texttt{mm->lock}，线性查找 \texttt{mm\_find\_vma(mm, page\_va)}，校验 \texttt{is\_write \&\& (vma->flags \& VM\_WRITE)}。 &
+\texttt{do\_page\_fault}（\texttt{arch/riscv/mm/fault.c}）\newline
+先尝试 RCU 快路径 \texttt{lock\_vma\_under\_rcu()}；失败则退化为 \texttt{mmap\_read\_lock(mm)} + Maple Tree \texttt{find\_vma()}，再以 \texttt{access\_error()} 校验写权限。 \\
+\midrule
+\textbf{3. 分配清零物理页} &
+\texttt{do\_page\_fault} Case 5 $\to$ \texttt{buddy::alloc\_page(true)}（\texttt{buddy.cpp}）\newline
+直接向 Buddy 申请 1 张 4 KiB 物理页并清零（防信息泄露）。 &
+\texttt{handle\_mm\_fault} $\to$ \texttt{\_\_handle\_mm\_fault} $\to$ \texttt{handle\_pte\_fault} $\to$ \texttt{do\_anonymous\_page}（\texttt{mm/memory.c}）\newline
+补齐多级页表目录后调 \texttt{vma\_alloc\_zeroed\_movable\_folio()} 分配并清零匿名 Folio。 \\
+\midrule
+\textbf{4. 安装 PTE、反向映射与刷快表} &
+\texttt{sv39::map\_page} $\to$ \texttt{vmscan::rmap\_add} $\to$ \texttt{sfence\_vma\_addr(page\_va)}\newline
+写入有效可写 PTE，登记进 Active LRU，刷新本核单页 TLB 并累加 \texttt{mm->demand\_faults}。 &
+\texttt{mk\_pte} + \texttt{pte\_mkwrite} $\to$ \texttt{pte\_offset\_map\_lock} $\to$ \texttt{folio\_add\_new\_anon\_rmap} $\to$ \texttt{folio\_add\_lru\_vma} $\to$ \texttt{set\_ptes(..., 1)} $\to$ \texttt{update\_mmu\_cache()}\newline
+细粒度锁住单个页表页，登记匿名 rmap/LRU，安装 PTE 并触发本核 \texttt{sfence.vma}。 \\
+\midrule
+\textbf{5. 原指令返回重执行} &
+\texttt{ret\_from\_trap} $\to$ \texttt{sret}（\texttt{trap\_entry.S}）\newline
+\textbf{保留原 \texttt{tf->sepc} 不变}，恢复用户寄存器并写回 \texttt{sscratch = PerCpu*}；\texttt{sret} 后 CPU 重新执行 \texttt{sd} 指令完成写入。 &
+\texttt{irqentry\_exit\_to\_user\_mode} $\to$ \texttt{ret\_from\_exception} $\to$ \texttt{sret}（\texttt{entry.S}）\newline
+解锁 VMA/mmap 锁，\textbf{保留原 \texttt{regs->epc} 不变}，处理挂起信号与抢占后 \texttt{sret} 重执行同一条 \texttt{sd} 指令。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在两边的 GDB 窗口中执行 \code{bt}，可以看到极其清晰的镜像层次（上方是当前最深帧，下方是陷入汇编入口）：
+
+\begin{lstlisting}[language=bash, caption={双轨 GDB 窗口预期回溯（bt）核心栈帧并排对照}]
+# [轨道 1: minios] (gdb) bt                       # [轨道 2: Linux 6.6 LTS] (gdb) bt
+#0  mm::buddy::alloc_page (zeroed=true)           #0  vma_alloc_zeroed_movable_folio ()
+#1  mm::do_page_fault (mm=..., scause=15)         #1  do_anonymous_page (vmf=...) at mm/memory.c
+#2  trap_dispatch (tf=...)                        #2  handle_pte_fault (vmf=...)  at mm/memory.c
+#3  kernel_trap_entry () at trap_entry.S          #3  __handle_mm_fault (...)     at mm/memory.c
+                                                  #4  handle_mm_fault (...)       at mm/memory.c
+                                                  #5  do_page_fault (regs=...)    at arch/riscv/mm/fault.c
+                                                  #6  handle_exception ()         at arch/riscv/kernel/entry.S
+\end{lstlisting}
+
+\subsection{Linux 6.6 额外处理的两个关键生产分支}
+
+对比上述调用栈，Linux 6.6 在“匿名页首次访问”路径上比 \code{minios} 多出了不少代码。这些代码并非冗余仪式，而是为了解决大规模多核与大内存场景下的真实工程痛点。最值得细读的两个分支如下：
+
+\begin{enumerate}
+    \item \textbf{分支 A：Per-VMA Lock（\code{lock\_vma\_under\_rcu()}，Linux 6.4+ 引入）与 \code{mmap\_lock} 退化}\\
+    在 \code{minios} 中，整个进程共用一把 \code{mm->lock} 保护 VMA 链表与页表；传统 Linux 的进程级读写信号量 \code{mmap\_lock} 也面临同样瓶颈——当一个 64 线程的数据库或 Java 进程在多核上并发触发大量匿名缺页（或者一个后台线程正在执行 \code{mmap}/\code{munmap} 抢写锁）时，所有线程都会在进程级 \code{mmap\_lock} 的原子计数器上产生剧烈缓存行争用。Linux 6.6 在 \code{arch/riscv/mm/fault.c} 的 \code{do\_page\_fault()} 入口优先走\textbf{每 VMA 细粒度锁快路径}：先在 RCU 读临界区内查找目标 VMA 并调用 \code{lock\_vma\_under\_rcu(mm, addr)}，如果该 VMA 恰好没有并发结构修改，直接只锁住这一个 VMA 完成缺页分配（全程不碰进程级 \code{mmap\_lock}）；只有遇到跨 VMA 变更、锁争用或需重试的复杂情况时，才干净地退化回 \code{mmap\_read\_lock(mm)} + \code{find\_vma()} 慢路径。
+    \item \textbf{分支 B：首次读缺页共享全局零页（\code{my\_zero\_pfn()} + 只读映射）}\\
+    请把触发程序里的 \code{buf[512] = 0x1122...} 改成\textbf{仅读取} \code{uint64\_t v = buf[512];}（触发 \code{scause = 13} 读缺页而非写缺页）。在 \code{minios} 中，\code{do\_page\_fault()} Case 5 不区分首次读还是首次写，都会立刻向 Buddy 申请一张 4 KiB 清零物理页；如果应用用 \code{mmap} 申请了 1 GiB 稀疏大数组却只遍历检查是否全零，就会白白吃掉 1 GiB 物理内存。而在 Linux 6.6 的 \code{do\_anonymous\_page()} 开头，若检测到 \code{!(vmf->flags \& FAULT\_FLAG\_WRITE)}，内核\textbf{根本不分配新物理页}，而是直接构造指向全局唯一只读零页 \code{my\_zero\_pfn(vmf->address)} 的只读 PTE（无写权限）；直到程序将来真正向该页写入数据时，硬件触发写缺页，才经由写时复制（\code{do\_wp\_page()}）按需分配独立物理页。
+\end{enumerate}
+
+\begin{tcolorbox}[colback=CodeBg, colframe=NavyMid!50, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=6pt, bottom=6pt, before skip=6pt, after skip=8pt]
+\small
+\textbf{对照范围与实测边界说明}：本节的五阶段调用栈、符号名与两个生产分支均依据 \textbf{Linux 6.6 LTS（RISC-V 64）}官方源码（\code{arch/riscv/kernel/entry.S}、\code{arch/riscv/mm/fault.c}、\code{mm/memory.c}）逐层核对整理；由于仓库不随源码分发数百 MiB 的预编译 Linux 二进制产物，请读者按上文命令交叉编译（或从 \code{fedora-kernel-lab} 拷贝）\code{Image}、\code{vmlinux} 与 \code{initramfs.cpio.gz} 放入 \code{linux-lab/artifacts/} 后，在双轨 GDB 窗口中亲手验证上述断点与调用栈。
+\end{tcolorbox}
 
 \begin{pitfallbox}{专题 D/E 工程边界与阅读真 Linux 源码的“三步剥洋葱法”}
 \begin{enumerate}

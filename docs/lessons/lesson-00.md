@@ -3,7 +3,7 @@
 > - **Git 标签**：`lesson-00`
 > - **核心文件**：`kernel/arch/riscv64/boot/entry.S`、`kernel/arch/riscv64/kernel.ld`、`kernel/arch/riscv64/include/arch/csr.hpp`、`kernel/arch/riscv64/include/arch/percpu.hpp`、`kernel/arch/riscv64/sbi.cpp`、`kernel/drivers/uart.cpp`、`kernel/lib/kprintf.cpp`、`kernel/init/kmain.cpp`
 > - **对标 Linux 6.x 源码**：`arch/riscv/kernel/head.S`、`arch/riscv/kernel/vmlinux.lds.S`、`arch/riscv/kernel/sbi.c`、`drivers/tty/serial/8250/8250_early.c`、`init/main.c`
-> - **本课验收命令**：`make clean && make build && make test-p0`
+> - **本课验收命令**：`make clean && make build && make test`（注：在 `lesson-00` 标签下 `Makefile` 的验收目标为 `make test`；从 `lesson-01` 起新增了分阶段目标 `make test-p0`）
 
 ---
 
@@ -181,9 +181,9 @@ _start:
 ### 动手实验
 
 ```bash
-# 1. 切换到第 0 课标签，体验从裸机启动到干净关机
+# 1. 切换到第 0 课标签，体验从裸机启动到干净关机（注：lesson-00 目标名为 test，lesson-01 起引入 test-p0）
 git checkout lesson-00
-make clean && make build && make test-p0
+make clean && make build && make test
 
 # 2. 查看内核 ELF 的 4 个段布局（确认 .text 起始于 0x80200000 且 4 KiB 对齐）
 make readelf

@@ -1,11 +1,17 @@
 # minios 21 课渐进式现代操作系统内核课程导览
 
-> 本仓库的 Git 提交历史已按 **从 0 到 1、由浅入深、每一课都可独立编译运行与自动化验收** 的教学节奏完整整理为 **`lesson-00` ~ `lesson-20`** 共 **21 节渐进式课程**。
+> 本仓库的 Git 提交历史已按 **从 0 到 1、由浅入深、每一课都可独立编译运行与自动化验收** 的教学节奏完整整理为 **`lesson-00` ~ `lesson-20`** 共 **21 节渐进式课程**，并配套 **22 篇零硬件基础也能读懂的完整中文教学讲义（共 4,180+ 行）**。
+
+## 零基础必读先修课（无硬件 / 汇编 / RISC-V 背景请先看这篇！）
+
+- **[00-prereq-hardware-riscv-asm.md](lessons/00-prereq-hardware-riscv-asm.md)** — 《零基础先修手册：计算机硬件、开机启动、RISC-V 架构与汇编完全入门》
+  - 彻底讲透：CPU/RAM/MMIO/PLIC 四大件、上电到 `kmain()` 的 5 步启动流、`M/S/U` 三大特权级、32 个通用寄存器与 8 个核心 CSR、看懂全仓库全部汇编只需记住的 **15 条指令速查表**（附 `entry.S`/`switch.S` 逐行中文翻译）、5 分钟看懂 Sv39 页表与 TLB Shootdown。
 
 ## 推荐学习方式
 
 ```bash
-# 1. 切换到任意一课（例如第 2 课：物理与内核内存管理）
+# 1. 在 main 分支即可直接打开 docs/lessons/ 阅读全部 22 篇讲义！
+#    需要逐课对照纯净增量代码时，再按课程标签切换或 diff：
 git checkout lesson-02
 
 # 2. 查看本课相对上一课的纯净增量代码（无无关噪音）
@@ -23,40 +29,40 @@ git checkout main
 
 ## 第一部分：核心内核主线（Lessons 00 – 09，从零构建完整类 Linux 内核）
 
-| 课程标签 | 主题 | 核心知识点 | 配套文档 | 验收命令 |
-| :--- | :--- | :--- | :--- | :--- |
-| `lesson-00` | **裸机启动底座** | OpenSBI v3.0 进 S-Mode、`entry.S`、`kernel.ld`、每核栈、`.init_array`、UART、`kprintf`、DTB | [roadmap.md](roadmap.md) | `make test-p0` |
-| `lesson-01` | **陷入、中断与高精度时钟** | `stvec`、`TrapFrame` 全现场保存、`ebreak` 动态指令长、100 Hz Timer、PLIC、帧指针栈回溯 | [phase1_trap_timer.md](labs/phase1_trap_timer.md) | `make test-p1` |
-| `lesson-02` | **物理与内核内存管理** | DTB 解析、Buddy System (Order 0..10)、Sv39 三级页表 (`W^X` + 2 MiB 大页)、Per-CPU SLUB | [phase2_mm.md](phases/phase2_mm.md) | `make test-p2` |
-| `lesson-03` | **4 核 SMP 与无锁同步原语** | OpenSBI HSM 拉起 4 核、RISC-V RVWMO、TicketLock、`PerCpuCounter`、SeqLock、RCU、SBI IPI | [phase3_smp_sync.md](phases/phase3_smp_sync.md) | `make test-p3` |
-| `lesson-04` | **多核抢占式调度器** | `switch.S`、Per-CPU RunQueue、简化 EEVDF/CFS、跨核工作窃取、无丢唤醒 `WaitQueue` | [phase4_sched.md](phases/phase4_sched.md) | `make test-p4` |
-| `lesson-05` | **用户态 ELF64 与现代虚拟内存** | 独立 ELF64 加载、`sret` 进 U-Mode、`sscratch` 切栈、Syscall、VMA、Demand Paging、COW `fork`、`mmap` | [phase5_user_vm.md](phases/phase5_user_vm.md) | `make test-p5` |
-| `lesson-06` | **四层 VFS 与持久化文件系统** | `Superblock`/`Inode`/`Dentry`/`File`、RCU-walk、Page Cache LRU、VirtIO-Blk、`minifs`+WAL、OverlayFS | [phase6_vfs_fs.md](phases/phase6_vfs_fs.md) | `make test-p6` |
-| `lesson-07` | **网络协议栈与 BSD Socket** | VirtIO-Net、零拷贝 `SkBuff`、Ethernet/ARP/IPv4/ICMP/UDP/TCP、VFS Socket、`-Wframe-larger-than=2048` | [phase7_net.md](phases/phase7_net.md) | `make test-p7` |
-| `lesson-08` | **高并发事件驱动 I/O** | 匿名 `pipe`、回调驱动 `epoll` (LT & ET) 多连接 TCP 压测、Page Cache → TCP 零拷贝 `sendfile()` | [phase8_epoll.md](phases/phase8_epoll.md) | `make test-p8` |
-| `lesson-09` | **异步 I/O (`io_uring`)、Mini-eBPF 与 Shell** | 无锁 SQ/CQ 环、`IOSQE_IO_LINK`、SQPOLL 零系统调用、Mini-eBPF Verifier + VM、交互式 Shell | [phase9_iouring_shell.md](phases/phase9_iouring_shell.md) | `make test-all` |
+| 课程标签 | 深度教学讲义 | 核心知识点 | 验收命令 |
+| :--- | :--- | :--- | :--- |
+| `lesson-00` | [第 00 课：裸机启动底座](lessons/lesson-00.md) | OpenSBI v3.0 进 S-Mode、`entry.S` 逐行精读、`kernel.ld`、每核栈、`.init_array`、UART、`kprintf`、DTB | `make test-p0` |
+| `lesson-01` | [第 01 课：陷入、中断与高精度时钟](lessons/lesson-01.md) | `stvec`、`TrapFrame` 全现场保存、`trap_entry.S`、`ebreak` 动态指令长、100 Hz Timer、PLIC、帧指针栈回溯 | `make test-p1` |
+| `lesson-02` | [第 02 课：物理与内核内存管理](lessons/lesson-02.md) | DTB 解析、Buddy System (Order 0..10)、Sv39 三级页表 (`W^X` + 2 MiB 大页)、Per-CPU SLUB | `make test-p2` |
+| `lesson-03` | [第 03 课：4 核 SMP 与无锁同步原语](lessons/lesson-03.md) | OpenSBI HSM 拉起 4 核、RISC-V RVWMO、TicketLock、`PerCpuCounter`、SeqLock、RCU、SBI IPI | `make test-p3` |
+| `lesson-04` | [第 04 课：多核抢占式调度器](lessons/lesson-04.md) | `switch.S` 逐行精读、Per-CPU RunQueue、简化 EEVDF/CFS、跨核工作窃取、无丢唤醒 `WaitQueue` | `make test-p4` |
+| `lesson-05` | [第 05 课：用户态 ELF64 与现代虚拟内存](lessons/lesson-05.md) | 独立 ELF64 加载、`sret` 进 U-Mode、`sscratch` 切栈、Syscall、VMA、Demand Paging、COW `fork`、`mmap` | `make test-p5` |
+| `lesson-06` | [第 06 课：四层 VFS 与持久化文件系统](lessons/lesson-06.md) | `Superblock`/`Inode`/`Dentry`/`File`、RCU-walk、Page Cache LRU、VirtIO-Blk、`minifs`+WAL、OverlayFS | `make test-p6` |
+| `lesson-07` | [第 07 课：网络协议栈与 BSD Socket](lessons/lesson-07.md) | VirtIO-Net、零拷贝 `SkBuff`、Ethernet/ARP/IPv4/ICMP/UDP/TCP、VFS Socket、`-Wframe-larger-than=2048` | `make test-p7` |
+| `lesson-08` | [第 08 课：高并发事件驱动 I/O](lessons/lesson-08.md) | 匿名 `pipe`、回调驱动 `epoll` (LT & ET) 多连接 TCP 压测、Page Cache → TCP 零拷贝 `sendfile()` | `make test-p8` |
+| `lesson-09` | [第 09 课：异步 I/O (`io_uring`)、Mini-eBPF 与 Shell](lessons/lesson-09.md) | 无锁 SQ/CQ 环、`IOSQE_IO_LINK`、SQPOLL 零系统调用、Mini-eBPF Verifier + VM、交互式 Shell | `make test-all` |
 
 ---
 
 ## 第二部分：现代生产级工程演进（Lessons 10 – 15，贴近真实 Linux 生产内核）
 
-| 课程标签 | 主题 | 核心知识点 | 验收命令 |
+| 课程标签 | 深度教学讲义 | 核心知识点 | 验收命令 |
 | :--- | :--- | :--- | :--- |
-| `lesson-10` | **突破容量上限与 UTM 实机部署** | Sv39 1 GiB Gigapage + Buddy 批量初始化支持 **8 GiB+ RAM**、Modern VirtIO-PCI 1.0 支持 **64 GiB+ 磁盘**、Per-Task `state_lock` SMP 防竞态、`make utm` | `make utm && make test-all` |
-| `lesson-11` | **现代 ext4 存储引擎 (`minifs-v3`)** | 128 MiB Block Groups、`BG_*_UNINIT` 懒初始化（64 GiB 盘 419 万 Inode 秒级格式化）、Extent Tree (`0xF30A`) 合并与分裂、`inode_hashtable`、`df` | `make test-p6` |
-| `lesson-12` | **中断驱动 UART 与现代终端体验** | PLIC `IRQ_UART0` 1024 B 环形缓冲零丢字粘贴、ANSI/VT100 行编辑、命令与 VFS 路径 Tab 补全、历史与重定向 | `make shell` |
-| `lesson-13` | **互联网级可靠网络栈** | 64 描述符 PLIC NAPI 收包、TCP RTO 指数退避 / 乱序重组 / 快速重传 / Reno 拥塞控制、UDP DNS、HTTP/1.1 `curl`/`httpd`、`__wake_up_common` 防 `epoll` UAF | `make test-p7 && make test-p8` |
-| `lesson-14` | **内核工程规范与现代 IDE 支持** | 全项目统一 `#include <...>` 尖括号风格、LLVM 4 空格 `.clang-format`、`make compdb` + `.clangd` 实现 VSCode 零报错开发 | `make format && make compdb && make build` |
-| `lesson-15` | **硬件隔离的用户态 Shell (`/bin/ush`)** | 独立 U-Mode ELF64 `/bin/ush` / `/bin/hello` / `/bin/crash`、完整 POSIX 系统调用 ABI、`fork`+`execve`、每进程 `FdTable`、`SIGSEGV (-11)` 硬件隔离 | `make test-p9` |
+| `lesson-10` | [第 10 课：突破容量上限与 UTM 实机部署](lessons/lesson-10.md) | Sv39 1 GiB Gigapage + Buddy 批量初始化支持 **8 GiB+ RAM**、Modern VirtIO-PCI 1.0 支持 **64 GiB+ 磁盘**、Per-Task `state_lock` SMP 防竞态、`make utm` | `make utm && make test-all` |
+| `lesson-11` | [第 11 课：现代 ext4 存储引擎 (`minifs-v3`)](lessons/lesson-11.md) | 128 MiB Block Groups、`BG_*_UNINIT` 懒初始化（64 GiB 盘 419 万 Inode 秒级格式化）、Extent Tree (`0xF30A`) 合并与分裂、`inode_hashtable`、`df` | `make test-p6` |
+| `lesson-12` | [第 12 课：中断驱动 UART 与现代终端体验](lessons/lesson-12.md) | PLIC `IRQ_UART0` 1024 B 环形缓冲零丢字粘贴、ANSI/VT100 行编辑、命令与 VFS 路径 Tab 补全、历史与重定向 | `make shell` |
+| `lesson-13` | [第 13 课：互联网级可靠网络栈](lessons/lesson-13.md) | 64 描述符 PLIC NAPI 收包、TCP RTO 指数退避 / 乱序重组 / 快速重传 / Reno 拥塞控制、UDP DNS、HTTP/1.1 `curl`/`httpd`、`__wake_up_common` 防 `epoll` UAF | `make test-p7 && make test-p8` |
+| `lesson-14` | [第 14 课：内核工程规范与现代 IDE 支持](lessons/lesson-14.md) | 全项目统一 `#include <...>` 尖括号风格、LLVM 4 空格 `.clang-format`、`make compdb` + `.clangd` 实现 VSCode 零报错开发 | `make format && make compdb && make build` |
+| `lesson-15` | [第 15 课：硬件隔离的用户态 Shell (`/bin/ush`)](lessons/lesson-15.md) | 独立 U-Mode ELF64 `/bin/ush` / `/bin/hello` / `/bin/crash`、完整 POSIX 系统调用 ABI、`fork`+`execve`、每进程 `FdTable`、`SIGSEGV (-11)` 硬件隔离 | `make test-p9` |
 
 ---
 
 ## 第三部分：五大领域深水区专题（Lessons 16 – 20，直击现代 Linux 内核深水区）
 
-| 课程标签 | 对应专题 | 主题与核心机制 | Linux 源码对照笔记 | 验收命令 |
+| 课程标签 | 对应专题 | 深度教学讲义 | Linux 源码对照 | 验收命令 |
 | :--- | :--- | :--- | :--- | :--- |
-| `lesson-16` | **专题 B** | **现代内存管理深水区**：`rmap` + Active/Inactive 双链表 LRU + RLE `zswap`/Swap + OOM Killer + 文件 `mmap` + 2 MiB 大页拆分 + `mprotect(W^X)`/`brk` + `mm_cpumask` 定向 TLB Shootdown + Mini-KASAN + `/proc/vmstat` | [02_mm_vmscan_and_fault.md](linux_compare/02_mm_vmscan_and_fault.md) | `make test-all` |
-| `lesson-17` | **专题 A 深化** | **CoW 文件系统与 I/O 精细控制**：`/cow` B-Tree 双槽原子根切换 + `O(1)` 瞬时快照 + `reflink` 零拷贝克隆 + 一键回滚；`O_DIRECT` 零缓存污染 + `1->2->4` 页顺序预读 | [04_vfs_fs_and_cow.md](linux_compare/04_vfs_fs_and_cow.md) | `make test-p6` |
-| `lesson-18` | **专题 C** | **高并发调度与迷你容器内核**：完整 EEVDF（加权 `avg_vruntime` 资格判定）+ `PiMutex` 优先级继承、64B 对齐 MCS 队列锁（4 核比 Ticket 快 2x+）、无锁 MPMC Ring、PID/Mount Namespace + Cgroup v2 + `run_container` | [03_sched_sync_and_container.md](linux_compare/03_sched_sync_and_container.md) | `make test-p3 && make test-p4` |
-| `lesson-19` | **专题 D 深化** | **异步 I/O 与动态可观测性**：`io_uring` 预注册固定缓冲区 (`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED`)、Mini-eBPF 动态挂载内核 `VfsRead` Tracepoint 实时采集 | [05_net_epoll_iouring_ebpf.md](linux_compare/05_net_epoll_iouring_ebpf.md) | `make test-p9` |
-| `lesson-20` | **专题 E** | **真 Linux 6.x 双轨源码对照实验室**：`linux-lab/` QEMU + GDB/LLDB 双轨断点脚手架、五大子系统逐行 Linux 6.x 源码对照笔记与本课程导览 | [01_boot_and_trap.md](linux_compare/01_boot_and_trap.md) / [linux-lab](../linux-lab/README.md) | `make test-all` |
+| `lesson-16` | **专题 B** | [第 16 课：现代内存管理深水区](lessons/lesson-16.md)（`rmap`/双链表 LRU/RLE `zswap`/OOM/文件 `mmap`/2 MiB 大页拆分/`mprotect`+`brk`/`mm_cpumask`/Mini-KASAN） | [02_mm_vmscan_and_fault.md](linux_compare/02_mm_vmscan_and_fault.md) | `make test-all` |
+| `lesson-17` | **专题 A 深化** | [第 17 课：CoW 文件系统与 I/O 精细控制](lessons/lesson-17.md)（`/cow` 双槽原子根切换/`O(1)` 瞬时快照/`reflink`/回滚 + `O_DIRECT` 与顺序预读） | [04_vfs_fs_and_cow.md](linux_compare/04_vfs_fs_and_cow.md) | `make test-p6` |
+| `lesson-18` | **专题 C** | [第 18 课：高并发调度与迷你容器内核](lessons/lesson-18.md)（完整 EEVDF + `PiMutex`、MCS 队列锁 4 核 2x+ 加速、无锁 MPMC Ring、PID/Mount NS + Cgroup v2） | [03_sched_sync_and_container.md](linux_compare/03_sched_sync_and_container.md) | `make test-p3 && make test-p4` |
+| `lesson-19` | **专题 D 深化** | [第 19 课：异步 I/O 与动态可观测性](lessons/lesson-19.md)（`io_uring` `IORING_REGISTER_BUFFERS` 固定缓冲区 + Mini-eBPF 动态内核 Tracepoint） | [05_net_epoll_iouring_ebpf.md](linux_compare/05_net_epoll_iouring_ebpf.md) | `make test-p9` |
+| `lesson-20` | **专题 E** | [第 20 课：真 Linux 6.x 双轨源码对照实验室](lessons/lesson-20.md)（`linux-lab/` QEMU + GDB/LLDB 零基础单步调试与五大核心子系统源码映射实战） | [linux-lab/README.md](../linux-lab/README.md) | `make test-all` |

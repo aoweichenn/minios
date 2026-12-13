@@ -1,0 +1,37 @@
+\section{同一个 a0 如何先后装下路径、数量和 PID}
+
+成功分支在 \code{do\_execve} 的末尾清空通用寄存器槽，给栈指针、两个参数、状态和入口赋新值。结合 \code{stack} 的数据，从陷入帧基地址算起即可核查它们。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l l X@{}}
+\toprule
+偏移 & 名称 & 本次值 & 谁将使用它 \\
+\midrule
+16 & \code{regs[2]} & \code{7fffefb0} & 返回汇编最后恢复的用户栈指针 \\
+80 & \code{regs[10]} & 3 & 新程序第一参数 \code{argc} \\
+88 & \code{regs[11]} & \code{7fffefb0} & 新程序第二参数 \code{argv} \\
+256 & \code{sstatus} & \code{20}（十六进制） & SPIE 置一，SPP 为零，返回用户态 \\
+264 & \code{sepc} & \code{40000000} & 替换旧程序的 \code{40003832} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+回到外层 \code{dispatch}。它在入口把局部变量 \code{ret} 初始化为 $-1$。成功路径释放 \code{kargs} 之后直接 \code{return}。如果把这里改成跳转到通用的 \code{done}，那个位置会按普通系统调用的规则把 \code{ret} 存进偏移 80。这样 \code{argc} 会变成无符号 64 位全一。若改成先设 \code{ret=0} 再经过出口，参数个数又会错误地变成零。正确做法是保留刚准备好的寄存器值。
+
+\subsection{新程序第一件事就是再次使用 a0}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+4000000c: 842e       mv    s0, a1
+4000000e: 84aa       mv    s1, a0
+40000010: 4895       li    a7, 5
+40000012: 4581       li    a1, 0
+40000014: 4601       li    a2, 0
+40000016: 4681       li    a3, 0
+40000018: 4501       li    a0, 0
+4000001a: 00000073   ecall
+4000001e: 85aa       mv    a1, a0
+\end{lstlisting}
+\end{minipage}\par
+
+在系统调用之前，\code{s0} 和 \code{s1} 已经留住了向量和个数。\code{getpid} 返回后，\code{a0} 变为 28。移到 \code{a1} 是为普通的可变参数函数调用做准备。接着本章前面推导的那对地址指令把格式串放进 \code{a0}，\code{a2} 从 \code{s1} 取回 3。同一个寄存器贯穿了几套不同约定。观察寄存器时若不同时记录 PC，单看数值无法判断语义。

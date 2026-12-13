@@ -1,0 +1,26 @@
+\subsection{一条访问怎样走到两个不同的加锁位置}
+在 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/fault.c\#L271}{架构缺页处理函数}中搜索 \code{handle\_mm\_fault}。能找到两处调用。第一处尝试在允许的用户态路径上用 \code{lock\_vma\_under\_rcu} 找到并稳定目标 VMA，成功后检查访问权限，再把 \code{FAULT\_FLAG\_VMA\_LOCK} 传给通用层。具体能否成功依赖构建配置和运行时竞争。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {尝试锁定 VMA};
+\node[usernode] (b) at (5,0) {带 VMA 标志处理};
+\node[graynode] (c) at (0,-2.1) {重新查区间并加锁};
+\node[kernnode] (d) at (5,-2.1) {通常的读锁路径};
+\node[hwboxnode] (e) at (10,-1.05) {检查处理结果};
+\draw[vecarrow] (a)--node[above]{可用}(b);
+\draw[redarrow] (a)--node[left]{未取得}(c);
+\draw[dasharrow] (b)--node[above,sloped]{需要重试}(c);
+\draw[vecarrow] (c)--node[below]{允许访问}(d);
+\draw[vecarrow] (b)--(e);
+\draw[vecarrow] (d)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+图中略去了信号与错误出口。第一处没拿到目标 VMA 时，不能把一次乐观查询失败直接报告给用户。代码转到 \code{lock\_mm\_and\_find\_vma}，重新检查区间和权限。即使第一处找到区间，权限检查没有通过也会走后面的复核路径。第二处确认没有有效区间和确认区间禁止访问，会给出不同的错误原因。
+
+
+\begin{labbox}{在函数入口下断点，怎样知道从哪儿来}
+在 \code{handle\_mm\_fault} 记录 \code{flags}。先按本次内核的头文件解码 \code{FAULT\_FLAG\_VMA\_LOCK}，再结合调用点定位。不能只数 \code{bt} 中出现了几层锁函数。锁可能早在调用前就已取得，加锁函数自然已经退栈。若只有第二条路径命中，先查内核配置与触发上下文。
+\end{labbox}

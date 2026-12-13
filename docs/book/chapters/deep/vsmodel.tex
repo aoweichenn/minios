@@ -1,0 +1,36 @@
+\section{写一个独立预测器，检查每一行是否可信}
+
+\code{scripts/book\_versions.py} 中的 \code{replay} 用普通 Python 列表描述页缓存。列表首项最旧，尾项最新，与内核链表采用的绘图方向不同。对当前需要的页，若已存在就移到最新端，若缺失就加入并在必要时淘汰最旧项。对提前尝试的候选，已经存在只跳过，绝不能顺手提升它的位置。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+hit = int(i in lru)
+if hit:
+    lru.remove(i)
+lru.append(i)
+if len(lru) > capacity:
+    lru.pop(0)
+\end{lstlisting}
+\end{minipage}\par
+
+给定预测范围和容量，后续只需对每个候选应用另一段规则。这里略去窗口计算和部分计数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+for j in range(i+1, min(8, i+1+min(window, limit))):
+    if j in lru:
+        continue
+    ahead += 1
+    lru.append(j)
+    if len(lru) > capacity:
+        lru.pop(0)
+\end{lstlisting}
+\end{minipage}\par
+
+重建结果时，当前页贡献 $1-\text{hit}$ 次填充，候选贡献 \code{ahead} 次。八页文件的缓存位图等于 $\sum_{p\in\mathrm{LRU}}2^p$。本轮布局下后端块读应为填充数的两倍。脚本把页号、窗口、命中、未命中、预取、页回调、块读、淘汰量和位图组成一整行，逐行按顺序比较。
+
+\subsection{为什么既比较位图又比较淘汰量}
+
+位图只反映结束时哪些页仍在。一页可以先被移走又重新取回。若结束时恰好仍是同一组页，位图单独看不到这些额外搬运。调用次数和淘汰计数可以把它们暴露出来。
+
+模型只处理本实验的八页文件，假设成功取页、没有并发填充、没有额外借用者，且已知初始缓存为空。它不用于验证取页失败或所有页都被借用的实验。把这些条件明确写出来，才能在模型与来宾不一致时分辨是实现、观测还是模型出了问题。

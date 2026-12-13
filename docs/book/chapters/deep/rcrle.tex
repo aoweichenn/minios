@@ -1,0 +1,31 @@
+\section{把 4096 字节写成 38 字节}
+
+先不用任何压缩库。设读到连续十个 \code{5a}，用两个字节 \code{0a 5a} 表示“重复十次”。为了让第二个字节可以取任意值，格式始终是长度在前、值在后。第一个字节最长表示 255。若恰有 256 个相同字节，必须分成 255 和 1 两条记录。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[memcell,fill=SoftAmber,minimum width=2.2cm] (a) at (0,0) {aa};
+\node[memcell,fill=SoftBlue,minimum width=7.8cm,right=-.7pt of a] (b) {5a x 4094};
+\node[memcell,fill=SoftAmber,minimum width=2.2cm,right=-.7pt of b] (c) {55};
+\node[memcell,fill=SoftGreen,minimum width=2.2cm,below=1.25cm of a] (d) {01 aa};
+\node[memcell,fill=SoftGreen,minimum width=7.8cm,below=1.25cm of b] (e) {16 x (ff 5a) + (0e 5a)};
+\node[memcell,fill=SoftGreen,minimum width=2.2cm,below=1.25cm of c] (f) {01 55};
+\draw[vecarrow](a)--(d);
+\draw[vecarrow](b)--node[right]{4094 = 16 $\times$ 255 + 14}(e);
+\draw[vecarrow](c)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+中间那段需要 17 条记录，两端各一条，完整输出为 $2(1+17+1)=38$ 字节。若整页完全相同，同样要写 17 条记录，因为 $4096=16\times255+16$。压缩到 34 字节已经是这套定长记录格式对一张完整页能达到的最小值。
+
+\subsection{在写入每一段之前先验证容量}
+
+\code{rle\_compress} 一边数相同字节一边检查游程是否到达 255。下一条记录需要两个输出字节。若 \code{out+2 > max\_out}，函数返回零。这个零表示调用者应改走原样保存路径，不表示压缩结果是空文件。临时缓冲里可能已经有大量完整记录，缺最后一段也不能使用。
+
+解码时保留另一个进度 $o$。每次读出长度 $n$，要求 $o+n\le4096$，然后从 $o$ 处连续写 $n$ 个值，令 $o$ 前进。解码循环结束还要比较 $o$ 是否恰好等于目标长度。只有上界判断，输入少一条记录也不会越界，却会留下未恢复的尾部。
+
+\begin{labbox}{压缩率可以证明内容正确吗}
+两个常量页分别用 \code{00} 与 \code{ff} 填充。它们的压缩长度都会是 34，解码长度都是 4096。若交换槽编号弄反，长度检查不能发现。\code{runs} 将 128 个槽分别写入不同字节，再逐槽检查整页内容，从而把槽的身份也纳入验收。
+\end{labbox}

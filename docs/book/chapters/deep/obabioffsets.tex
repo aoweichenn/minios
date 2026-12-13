@@ -1,0 +1,18 @@
+\subsection{只打包一份用户程序和一个文件}
+配套代码在 \code{docs/labs/observability/linux\_fixed.c}。读取这份代码时，可以先绕开输出数字的辅助函数，直接从 \code{\_start} 开始。脚本以 freestanding 模式编译，链接时借用项目的用户态链接脚本，把程序放到 \code{0x40000000} 附近。Linux 根据 ELF 程序头装载它。相同的链接地址并不意味着系统调用编号相同。
+
+初始文件系统采用 newc 格式。\code{book\_touch.py} 的 \code{initrd} 函数为每个条目写一个 110 字节的 ASCII 头，再写以零结尾的名字，补齐到四字节边界，写内容，再次补齐。最后写归档结束条目并补齐到 512 字节。文件集合足够小，可以逐项核对。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+名字 & 类型 & 用途 \\
+\midrule
+\code{dev} & 目录 & 容纳初始控制台节点 \\
+\code{dev/console} & 字符设备 5,1 & 让初始进程能向串口打印结果 \\
+\code{proof} & 只读普通文件 & 十四个大写字母，没有换行符 \\
+\code{init} & RV64 可执行 ELF & 直接执行读实验，完成后关闭本次客体 \\
+\code{TRAILER!!!} & 归档结束标记 & 指示上述内容已结束 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+因此这里读到的是真实 Linux 文件系统中的文件，但它位于内存根文件系统。实验没有向真实块设备发出五字节磁盘命令。后面检查一次正确的 CQE，也不能据此算出 SSD 延迟或判断哪个驱动做了 DMA。

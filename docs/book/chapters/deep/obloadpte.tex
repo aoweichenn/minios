@@ -1,0 +1,22 @@
+\subsection{用三次整数运算找到第一个空槽}
+从 \code{paired.txt} 的第一行取出 \code{satp=0x800000000009fe44} 和 \code{A=0x50000000}。RV64 把控制字分成三段。最高四位是 MODE，这里为 8，选择 Sv39。接下来的 16 位是 ASID，这里为 0。最低 44 位为根页表的物理页号。先做掩码再左移 12 位，得到 \code{0x9fe44000}。
+
+一页 4096 字节，每项 8 字节，正好容纳 512 项，编号需要九位。跳过 VA 最低 12 位，从右到左每九位切一段。纸上容易把最高层和最低层写反，建议在解释器里先按层号算出数组，再从最高层开始访问。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+va = 0x50000000
+satp = 0x800000000009fe44
+mask = (1 << 44) - 1
+table = (satp & mask) << 12
+vpn = [(va >> (12 + 9*i)) & 511 for i in range(3)]
+print(vpn)                    # [0, 128, 1]
+print(hex(table + 8*vpn[2]))  # 0x9fe44008
+\end{lstlisting}
+\end{minipage}\par
+读取该槽得到 \code{0x20228001}。最低位为 1，接下来的读、写、执行三位都为 0，沿它往下一层走。表项的页号从第 10 位开始，与 \code{satp} 的布局不同。
+\[
+ ((\mathtt{0x20228001}\gg10)\mathbin{\&}(2^{44}-1))\ll12
+ =\mathtt{0x808a0000}.
+\]
+加上 $128\times8$ 字节，得到 \code{0x808a0400}。这里读到 0。整条查找在 L1 终止，此时根本没有可以读取的 L0 槽。若打印“L0 项值等于零”，就给日志添加了一次从未发生的内存读取。

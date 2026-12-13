@@ -1,0 +1,28 @@
+\section{从固定目录换成多层树，写入量如何估算}
+
+为了把版本图推广到真正的树，先做一个明确限定的纸上模型。设一棵三层索引树由根、一层内部节点、叶节点组成。每个节点单独占一页，叶节点中的记录指向文件数据。旧根已被快照固定，所有原有页面都需要保留。暂不考虑分裂、合并、校验和树、空间分配树与日志。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=1.5cm] (r) at (5.1,2.8) {根};
+\node[kernnode,text width=1.6cm] (l) at (1.7,1.4) {内部 L};
+\node[graynode,text width=1.6cm] (h) at (8.5,1.4) {内部 R};
+\node[usernode,text width=1.5cm] (a) at (0,0) {叶 A};
+\node[graynode,text width=1.5cm] (b) at (3.4,0) {叶 B};
+\node[graynode,text width=1.5cm] (c) at (6.8,0) {叶 C};
+\node[graynode,text width=1.5cm] (d) at (10.2,0) {叶 D};
+\draw[vecarrow](r)--(l);\draw[vecarrow](r)--(h);
+\draw[vecarrow](l)--(a);\draw[vecarrow](l)--(b);
+\draw[vecarrow](h)--(c);\draw[vecarrow](h)--(d);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+只改叶 A 中一条记录，必须让新叶有地方挂接，再让新的内部 L 有地方挂接。需要准备新叶 A、新内部 L 和新根，另计被改写的数据。右半棵树可以沿用原来的指针。
+
+若同一事务又改叶 B，已经准备的新内部 L 和新根仍然属于这个未发布版本，可以继续修改。两条路径合起来只需四个新元数据节点。若第二次改的是叶 D，则要另取内部 R 和叶 D，两条路径的并集变成五个节点。分开提交且两代都固定时，又可能各自付出三次复制。
+
+\begin{linuxbox}{沿实际源码检查这个估算的假设}
+在 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/ctree.c\#L1025}{树块写时复制调用点}追踪父块、子块和槽位，再从 \href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/reflink.c\#L316}{文件范围克隆}追踪源偏移、目标偏移、长度与范围锁。课堂的三个、四个、五个节点是给定假设下的路径并集，不能拿它们当作真实设备写请求数。
+\end{linuxbox}

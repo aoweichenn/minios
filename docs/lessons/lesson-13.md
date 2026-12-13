@@ -1,173 +1,137 @@
-# Lesson 13：互联网级可靠网络栈（PLIC NAPI、TCP RTO/乱序重组/快重传/Reno、UDP DNS、HTTP/1.1 `curl` 与并发 UAF 防护）
+# 第 13 课　网卡通知、TCP 恢复与 HTTP 消息边界
 
-> - **Git 标签**：`lesson-13`（增量对比：`git diff lesson-12..lesson-13`）
-> - **核心文件**：`kernel/drivers/virtio_net.cpp`、`kernel/net/net.cpp`、`kernel/net/tcp_socket.cpp`、`kernel/net/dns_http.cpp`、`kernel/fs/epoll.cpp`、`kernel/sched/sched.cpp`
-> - **对标 Linux 6.x 源码**：`net/core/dev.c`、`drivers/net/virtio_net.c`、`net/ipv4/tcp_input.c`、`net/ipv4/tcp_timer.c`、`net/ipv4/tcp_cong.c`、`fs/eventpoll.c`、`kernel/sched/wait.c`
-> - **本课验收命令**：`make clean && make build && make test-p7 && make test-p8`
+> 配套教材第 13 章后半，基线为 `lesson-13`。从设备的完成环向上跟踪，依次确认哪些帧已被领取、哪些字节可以交付、哪些内容仍需重传，以及应用拿到的消息是否完整。
 
----
+## 1. 先取得原版验收和两组队列记录
 
-## 1. 为什么需要这一层？（问题与架构）
+本版仓库根目录需要 Git 课程标签、Python 3.9+、项目 LLVM 工具链和 QEMU。脚本在临时副本中运行，原始内核和个人镜像保持原样。实验参数与探针见[实验索引](../labs/terminal/README.md)。
 
-### 零基础先修：网卡收包、中断风暴、NAPI 与多核 UAF 毒化
-对纯应用开发者来说，调用 `curl http://example.com` 看似只有一行代码，但在操作系统内核和硬件之间其实在同时上演三场硬仗：
-1. **网卡怎么把数据交给内存？（DMA 环形传送带）**：`VirtIO-Net` 虚拟网卡和 CPU 之间不需要 CPU 一个字节一个字节去搬数据，而是在内存里摆了一条有 **64 个车位（每个车位 2 KiB，共 128 KiB）** 的环形传送带（`VirtqDesc` / `Avail` / `Used` Ring）。网卡收到以太网帧后直接通过 DMA（直接内存访问）塞进空闲车位，再拉响 PLIC 门铃（QEMU `virt` 上 VirtIO-MMIO 对应 **PLIC IRQ 1..8**）。
-2. **什么是「中断风暴」？为什么现代 Linux 发明了 NAPI？**：下载一个网页可能瞬间涌来几十个甚至上万个数据包。如果**每来 1 个包就按 1 次 PLIC 门铃**，CPU 会把 100% 精力全耗在反复进出中断上，业务代码寸步难行（称为「接收活锁」）。Linux 的经典解法叫 **NAPI（New API）**：平时开着门铃；**第 1 个包按响门铃时立刻把门铃静音（`AVAIL_F_NO_INTERRUPT`）**，唤醒后台专职收包线程 `net-napi` 一口气以轮询模式批量收走最多 **64 个包（`NAPI_BUDGET`）**；等传送带搬空了再重新打开门铃！高负载零风暴、低负载低延迟两全其美。
-3. **为什么 4 核并发下会出现「幽灵崩溃」与 `0x6B` 毒化？**：在 4 核 SMP 上，两颗核心真正地在同一纳秒并行执行。如果核心 B 释放（`delete`）了一个对象，而核心 A 还握着旧指针继续读写，这就是内核最臭名昭著的 **UAF（Use-After-Free，释放后使用）**。`minios` 的内存分配器 SLUB 在 `kfree()` 时会故意把释放的内存全部涂满 **`0x6B`**（毒化字节）——只要有隐藏 UAF，程序会立刻解引用 `0x6B6B6B6B6B6B6B6B` 暴露现形，而不是悄悄篡改别的数据！
-
-```mermaid
-flowchart LR
-    NIC["VirtIO-Net 网卡 (64x2KiB DMA 接收环)"] -->|"第1个包拉响 PLIC IRQ 1..8"| IRQ["virtio_net::on_irq() (静音门铃 AVAIL_F_NO_INTERRUPT)"]
-    IRQ -->|"napi_irq_callback()"| NAPI["后台线程 net-napi (批量Budget=64 + 50ms tcp_timer_tick)"]
-    NAPI -->|"eth_input -> ipv4_input"| L4{"四层协议分发"}
-    L4 -->|"ICMP"| ICMP["ping / Echo Reply"]
-    L4 -->|"UDP"| UDP["udp_input -> DNS 10.0.2.3:53"]
-    L4 -->|"TCP"| TCP["tcp_input (校验和 + OOO乱序重组 + 快重传 + Reno)"]
-    TCP -->|"sock_get / sock_put 引用计数"| SOCK["Socket (32KiB 接收环 + poll_wq)"]
-    SOCK -->|"__wake_up_common (持 wq.lock 回调)"| EP["epoll (ep_poll_callback) / curl / httpd"]
-```
-
----
-
-## 2. 核心数据结构与协议/ABI 设计
-
-### 2.1 VirtIO-Net PLIC NAPI 参数（`kernel/drivers/virtio_net.cpp`）
-- **环形队列升级**：`QSIZE = 64`、`RX_BUF_SIZE = 2048`（由 Buddy 分配 `order = 5` 共 32 页 = 128 KiB 连续物理内存，轻松应对网页突发下行流量）。
-- **PLIC IRQ 映射**：MMIO 基址 `0x10001000 .. 0x10008000` 一一对应 `g_plic_irq = (base - 0x10001000) / 0x1000 + 1`（IRQ 1..8）。
-- **中断抑制位**：`AVAIL_F_NO_INTERRUPT = 1U` 写入 `g_rxq.avail->flags` 即可告知硬件「暂时别按门铃」。
-
-### 2.2 可靠 TCP 状态机与核心队列（`kernel/net/tcp_socket.cpp`）
-
-| 常量 / 结构体 | 定义与取值 | 职责 |
-| :--- | :--- | :--- |
-| `TCP_MSS` / `SOCK_RX_CAP` | `1460` B / `32768` B | 标准 MSS（SYN 包附带 4 B MSS 选项 `Kind=2, Len=4`）与 32 KiB 接收流环 |
-| `INITIAL_RTO_TICKS` / `MAX_RTO_TICKS` | `20` (200 ms) / `300` (3 s) | 重传超时初值与指数退避上限；`MAX_TCP_RETRIES = 6` 超限中止连接 |
-| `seq_lt` / `seq_le` / `seq_gt` | `static_cast<i32>(a - b) < 0` | RFC 793 32 位模数序列号比较，正确处理 4 GiB 序列号回绕 |
-| `TcpRetransSeg` | `seq`, `seq_len`, `flags`, `sent_tick`, `retries`, `payload` | 挂在 `Socket::retrans_queue`，保存所有尚未被对方 ACK 的在途段 |
-| `TcpOooSeg` | `seq`, `len`, `data`（上限 `MAX_OOO_SEGS = 16`） | 按序挂在 `Socket::ooo_queue`，暂存「跳号先到」的乱序数据段 |
-| `Socket` 关键保护字段 | `cwnd = 2*MSS`, `ssthresh = 32768`, `dup_ack_cnt`, `refcnt{1}` | Reno 拥塞控制参数 + 原子引用计数 `sock_get`/`sock_put` |
-| `NetStats` | `rx_irqs`, `napi_polls`, `tcp_rto_retrans`, `tcp_fast_retrans`, `tcp_ooo_reassembled`, `tcp_bad_checksum` | 通过 `ifconfig` 与 `netstat` 实时监控协议栈健康度 |
-
-### 2.3 应用层协议结构（`kernel/net/dns_http.cpp`）
-- **RFC 1035 UDP DNS**：12 字节 `DnsHdr`（`flags = 0x0100` 递归查询），16 槽 `g_dns_cache[]`；优先查询 QEMU SLIRP 内置转发器 `10.0.2.3:53`，超时自动回退公网 `8.8.8.8:53`，支持 `0xC0` 域名指针压缩跳过（`dns_skip_name()`）。
-- **流式 HTTP/1.1 `ChunkDecoder`**：五态机（`SizeLine → Data → DataCr → DataLf → Done`）实时解码真实网站普遍使用的 `Transfer-Encoding: chunked` 分块响应，以及内置多路由 `httpd`（`/`、`/meminfo`、`/df`）。
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 NAPI 无丢包重开中断闭环（`net_napi_thread`）
-
-`net-napi` 线程每轮排空最多 `NAPI_BUDGET = 64` 帧，每 5 ticks（50 ms）顺便驱动一次 `tcp_timer_tick()`。在收完包准备重新打开网卡门铃时，必须执行**无竞态二次检查**（完全对标 Linux `napi_complete_done()`）：
-
-```cpp
-drivers::virtio_net::set_rx_irq_enabled(true);
-if (drivers::virtio_net::has_pending_rx() ||
-    g_napi_scheduled.load(lib::MemoryOrder::Acquire)) {
-    drivers::virtio_net::set_rx_irq_enabled(false);
-    continue; // 若在开中断前的一瞬间又落入新包，立刻切回轮询绝不漏收！
-}
-```
-
-### 3.2 TCP 累计 ACK、快重传、乱序重组与延迟 FIN（`tcp_input`）
-
-1. **校验和与引用计数保护**：先调用 `l4_checksum()` 检验伪首部 TCP 校验和，坏包丢弃并递增 `g_tcp_bad_csum`；再在 `g_sock_table_lock` 内匹配四元组或 `LISTEN` 套接字，并**在解锁前**调用 `sock_get()` 锁住生命期。
-2. **Reno 拥塞控制与快重传**：收到推进 `snd_una` 的累计 ACK 时，剔除 `retrans_queue` 中所有已确认段，重置 `rto_ticks` 与 `dup_ack_cnt`，按慢启动（`cwnd += MSS`）或拥塞避免（`cwnd += MSS*MSS/cwnd`）增长窗口。连续收到 3 次纯重复 ACK（`ack == snd_una && skb->len() == 0`）时触发**快速重传**：`ssthresh = max(cwnd/2, 2*MSS)`、`cwnd = ssthresh + 3*MSS`，将队头段拷贝出锁外立刻重发。
-3. **乱序重组与延迟 FIN**：若 `seq > rcv_nxt`，调用 `insert_ooo_segment_locked()` 按序号缓存并立即回发 Dup ACK 催促对端；等缺口段补齐推进 `rcv_nxt` 后，`drain_ooo_queue_locked()` 自动把后续已连续的乱序段按序灌入 `rx_ring`。若 `FIN` 比前面某些数据包先到，仅记下 `fin_rcvd = true; fin_seq = seq + payload_len;`，直到 `rcv_nxt == fin_seq` 才交付 EOF，绝不提前截断数据！
-
-### 3.3 RTO 指数退避重传（`tcp_timer_tick`）与 `WaitQueueHead` 锁内回调改造
-
-每 50 ms 扫描全局 Socket 表：若队头段超时（`now - head->sent_tick >= s->rto_ticks`），执行退避 `rto_ticks = min(rto_ticks * 2, MAX_RTO_TICKS)` 并重置 `cwnd = TCP_MSS`。为防止持锁发包引发自回环重入死锁，所有待重传段先拷进局部 `PendingRetrans batch[8]`，**彻底释放表锁与 Socket 锁后**再统一调用 `tcp_send_segment()`。
-
-而在 `kernel/sched/sched.cpp` 中，为了彻底消灭并发 `epoll` 回调 UAF，`WaitQueueHead::wake_all()` 改为在 `wq.lock` 临界区内直接触发回调（普通休眠线程依然收集到局部数组、放锁后再 `wake_up_task` 避免嵌套调度锁）：
-
-```cpp
-{
-    sync::IrqLockGuard g(lock);
-    for (lib::ListHead *cur = waiters.next; cur != &waiters; ) {
-        lib::ListHead *next = cur->next;
-        WaitEntry *entry = lib::container_of(cur, &WaitEntry::link);
-        if (entry->callback != nullptr) {
-            // 对齐 Linux __wake_up_common：在 wq.lock 内同步执行回调，
-            // 阻止另一核心并发 remove() + delete EpItem！
-            entry->callback(entry, events);
-        } else {
-            cur->unlink();
-            if (ntasks < MAX_BATCH && entry->task != nullptr)
-                tasks[ntasks++] = entry->task;
-        }
-        cur = next;
-    }
-}
-```
-
-### 3.4 零标准库 UDP DNS 与流式 HTTP/1.1 `curl`（`kernel/net/dns_http.cpp`）
-
-`dns_resolve()` 先查 16 槽缓存 `g_dns_cache[]`，未命中则按 RFC 1035 把 `"example.com"` 编码为长度前缀标签 `[7]example[3]com[0]` + `QTYPE=A (1)` + `QCLASS=IN (1)` 发往 `10.0.2.3:53`（超时自动回退 `8.8.8.8:53`）。`http_get()` 建立 TCP 连接发送 `Connection: close` 请求后，在响应流中定位 `\r\n\r\n` 切分头部与正文，若检测到 `Transfer-Encoding: chunked`（大小写不敏感匹配 `contains_ci`），自动切入 `ChunkDecoder` 边收边解码并支持 `-o <file>` 直接落盘至 `minifs`！
-
----
-
-## 4. 工程踩坑与设计权衡
-
-本课在 4 核 SMP 下跑 `make test-p7 && make test-p8` 时，SLUB 分配器的 **`POISON_FREE = 0x6B`** 毒化机制实打实抓出了两处教科书级并发 UAF：
-
-### 踩坑 1：Socket 关闭 vs `tcp_input()` / `tcp_timer_tick()` 并发 UAF
-- **现象**：4 核并发压测偶发在 `tcp_input()` 唤醒等待队列时解引用 `0x6B6B6B6B6B6B6B6B` 崩溃。
-- **根因**：核心 A 上 `net-napi` 查表拿到 `Socket *exact` 并释放 `g_sock_table_lock` 后，核心 B 上业务线程刚好 `sock_fops_close()` 摘表并直接 `delete s`！核心 A 下一行代码就踩进已释放内存。
-- **根治**：引入 Linux 风格的原子引用计数 `Socket::refcnt{1}`（`sock_get()` / `sock_put()`）。所有收包与定时器路径必须在**持有 `g_sock_table_lock` 期间**调用 `sock_get()`，用完再 `sock_put()`；关闭路径摘表后只做 `sock_put()`，由最后归零者安全析构。
-
-### 踩坑 2：`EPOLL_CTL_DEL` vs `WaitQueueHead::wake_all()` 并发 UAF
-- **现象**：6 客户端并发 `epoll` 测试偶发在 `ep_poll_callback()` 读取 `item->ep` 时踩中 `0x6B` 毒化内存。
-- **根因**：旧版 `WaitQueueHead::wake_all()` 先把 `WaitEntry *cbs[]` 拷到局部数组、**释放 `wq.lock` 后**再逐个调用回调。就在放锁后的几百纳秒窗口里，另一颗核心上的 `epoll-srv` 收到 EOF 执行 `EPOLL_CTL_DEL` → `attached_wq->remove()` → `delete found`！随后 `wake_all()` 回调了已被销毁的 `EpItem`！
-- **根治**：严格复刻 Linux `kernel/sched/wait.c` 的 **`__wake_up_common`** 设计：
-  1. `WaitQueueHead::wake_all()` 与 `wake_one()` 在**持有 `wq.lock` 期间直接同步执行 `entry->callback()`**，与 `WaitQueueHead::remove()`（同抢 `wq.lock`）形成绝对互斥——只要回调在跑，`remove()` 必被挡在门外，`EpItem` 绝不会被提前 `delete`！
-  2. 为防止死锁（`wake_all` 锁序是 `wq.lock → ep->lock`），`EpItem` 新增 `bool removed = false`：`EPOLL_CTL_DEL` 与 `ep_close()` 在 `ep->lock` 内先标 `removed = true` 并摘链，**释放 `ep->lock` 后**再调 `attached_wq->remove()` 与 `delete`，彻底杜绝 AB-BA 死锁！
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 符号 / 机制 | Linux 6.x 对应源码与符号 | 核心异同 |
-| :--- | :--- | :--- |
-| `virtio_net::on_irq()` + `net_napi_thread` | `drivers/net/virtio_net.c` (`virtnet_poll`)、`net/core/dev.c` (`__napi_poll`, `napi_complete_done`) | 同样采用「中断静音 → 预算制轮询 → 开中断二次检查」闭环；Linux 跑在 `NET_RX_SOFTIRQ` |
-| `tcp_input()` + `insert_ooo_segment_locked()` | `net/ipv4/tcp_input.c` (`tcp_v4_rcv`, `tcp_data_queue_ofo`) | Linux 用红黑树存乱序段并支持 SACK，`minios` 用有序链表（16 段）清晰呈现核心语义 |
-| `tcp_timer_tick()` + Reno `cwnd`/`ssthresh` | `net/ipv4/tcp_timer.c` (`tcp_retransmit_timer`)、`net/ipv4/tcp_cong.c` (`tcp_reno_cong_avoid`) | Linux 默认 CUBIC + Jacobson SRTT 估算 RTO，`minios` 用固定初值 200 ms + 指数退避 + 经典 Reno |
-| `sock_get()` / `sock_put()` | `include/net/sock.h` (`sock_hold`, `sock_put`) | 完全一致的原子引用计数防并发释放模型 |
-| `WaitQueueHead::wake_all()` + `EpItem::removed` | `kernel/sched/wait.c` (`__wake_up_common`)、`fs/eventpoll.c` (`ep_poll_callback`, `ep_remove`) | 同样坚守「`wq.lock` 内回调」+「`ep->lock` 绝不嵌套 `wq.lock`」两大铁律 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
-
-### 动手实验
 ```bash
-git checkout lesson-13
-git diff --stat lesson-12..lesson-13
-make clean && make build && make test-p7 && make test-p8
+git diff --stat lesson-12 lesson-13
+python3 scripts/book_terminal.py baseline
+python3 scripts/book_terminal.py watch
+python3 scripts/book_terminal.py napi
+python3 scripts/book_terminal.py worker
+python3 scripts/book_terminal.py assembly
 ```
-观察 `test-p7` 的故障注入测试：`g_drop_next_tx_data = 1` 故意丢包触发 RTO 重传恢复 `"DROPPED-RTO-OK!!"`，再刻意先发 `"WORLD"`（`seq+5`）后发 `"HELLO"`（`seq`）触发乱序重组，服务端完整收到 26 字节。进入 `make shell` 还能真联网：
+
+原版四核 `make test-p9` 会经过 Phase 7。在本次记录中，原版丢一段导致超时重传一次，先送 WORLD、后送 HELLO 导致乱序重组一次。后续实验把两种机制分开，还会检查三个重复确认触发的快速重传。
+
+## 2. 为什么要用 33 个 epoll 实例
+
+`watch` 在第 12 和 13 课分别创建一根管道，用 33 个独立的 epoll 实例各登记一次读端。确认起初为空，写入 q，轮询所有实例，最后才读走 q。删除第一个实例的注册，重新写入和查询。
+
+| 标签 | 首轮登记 | 首轮就绪 | 次轮登记 | 次轮就绪 |
+| --- | ---: | ---: | ---: | ---: |
+| `lesson-12` | 33 | 32 | 32 | 32 |
+| `lesson-13` | 33 | 33 | 32 | 32 |
+
+每个实例只有一个候选项，不会填满 `epoll_wait` 的 32 个候选槽。旧版 `WaitQueueHead::wake_all` 却需要把同一个目标队列上的回调指针收进 32 项局部数组。第 13 课改为持等待队列锁直接执行回调，普通睡眠任务仍走另一条有界分支。
+
+记等待队列锁为 W，实例锁为 E。通知时持 W 进入 `ep_poll_callback`，再取 E 检查 `removed` 和就绪状态。删除时先在 E 内做标记并摘链，释放 E 后再取 W 移除目标上的等待项。这样回调可以在删除者等待 W 时取得 E、看见标记并退出。回调执行时长也因此计入持有 W 的时间。这个实验验证回调送达与退出，未穷举并发交错。
+
+## 3. 网卡的三个进度数
+
+打开 `kernel/drivers/virtio_net.cpp`。第 13 课四核基线同时有磁盘和网卡。网卡在 `0x10007000`，按本机型的 MMIO 槽位公式换算为 PLIC 源 7。其他配置要核对实际探测输出。
+
+一张接收队列有 64 个 16 字节描述符，可用环从队列基址加 1,024 开始，完成环从下一张物理页开始。另向 Buddy 申请阶 5 的连续块，共 32 张页，切为 64 个 2,048 字节缓冲区。硬件把完成编号和长度写进完成环，驱动用完成记录的 id 找到实际缓冲，跳过设备头，把帧复制到 SkBuff，再重新交出该编号。
+
+`napi` 不创建后台线程，保留真实网卡与中断，主动选择原版 `napi_poll` 的预算。先让一帧到达但不给预算，再让另外 63 帧进入，随后重新开放通知，再送五个请求。
+
+| 预算 | 工作量 | 设备完成 U | 驱动领取 L | 累计发布 A | 非空轮询数 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0 | 0 | 0 | 64 | 0 |
+| 0 | 0 | 1 | 0 | 64 | 0 |
+| 64 | 64 | 64 | 64 | 128 | 1 |
+| 64 | 0 | 64 | 64 | 128 | 1 |
+| 2 | 2 | 69 | 66 | 130 | 2 |
+| 2 | 2 | 69 | 68 | 132 | 3 |
+| 2 | 1 | 69 | 69 | 133 | 4 |
+| 2 | 0 | 69 | 69 | 133 | 4 |
+
+U−L 是已经完成但还未消费的数量。每轮完整归还描述符后 A−L 等于 64。八次调用中只有四次计入 `napi_polls`。主机独立核对了 69 份 ARP 请求和 69 份反向应答。原始帧来自 QEMU 虚拟网关，抓包不涉及外部主机。
+
+## 4. 调度标志与真正的唤醒路径
+
+`kernel/net/net.cpp` 中 `net_napi_thread` 每轮清标志、处理最多 64 帧，再检查距上次 TCP 扫描是否已经过五个节拍。预算用满就让出 CPU 继续轮询。未满时开放通知，重查设备完成环和软件标志，发现工作便再次抑制通知。如果都为空，线程调用 `sleep_ticks(1)`。
+
+`worker` 在最后一次检查之后发一份本地 ARP 请求，等待中断回调完成，随后仍然执行原来的睡眠。
+
 ```text
-root@minios:/# ping gw 2
-root@minios:/# dns example.com
-root@minios:/# curl -I http://example.com
-root@minios:/# httpd 8088
-root@minios:/# curl http://127.0.0.1:8088/df
-root@minios:/# ifconfig
+before scheduled=1 pending=1 empty=1
+after work=1 ticks=1 pending=0
 ```
 
-### GDB 观察点
-```gdb
-b net::tcp_timer_tick
-b net::(anonymous namespace)::drain_ooo_queue_locked
-b fs::(anonymous namespace)::ep_poll_callback
-c
-# 命中 tcp_timer_tick 时观察指数退避与拥塞窗口重置：
-p s->rto_ticks
-p s->cwnd
-p s->ssthresh
+第一行最后一项表示 `g_napi_wq.waiters` 为空。回调确实调用了 `wake_all`，线程却通过 `g_sleep_list` 和 `wake_tick` 定时睡眠。实测下一轮经过一格，调度压力可能让间隔更长。若改成永久等待，还得保证没有新包时 TCP 超时扫描仍能运行。
+
+**对照指令。** `assembly` 打印原版 ELF。本次 `auipc s4,0x34` 的 PC 为 `0x80211e68`，随后 `sb zero,-0x218(s4)` 写到 `0x80245c50`，与标志符号一致。空环分支中 `lb` 后可见 `fence r,rw`。清标志的源码将 AcqRel 传给单向 store，超出 [原子内建函数规定的合法 store 顺序](https://gcc.gnu.org/onlinedocs/gcc/_005f_005fatomic-Builtins.html)。应先确定是单纯写提示还是要用读改写取走旧值，不能依赖某一版编译器恰好生成的指令。
+
+## 5. 序号回绕、重叠区间和 FIN
+
+```bash
+python3 scripts/book_terminal.py tcp
+python3 scripts/book_terminal.py reserve
 ```
 
-### 思考题
-1. 既然 `ep_poll_callback()` 在持有 `wq.lock` 时会去抢 `ep->lock`，如果 `EPOLL_CTL_DEL` 没有先释放 `ep->lock` 就直接调用 `found->attached_wq->remove()`，请画出两颗 CPU 核心之间如何一步步走入 AB-BA 死锁。
-2. 如果删掉 `net_napi_thread` 中「重开中断后再检查一次 `has_pending_rx()`」的几行代码，在什么时间交错下网卡会「永久睡死」再也不收包？
-3. 当前 `sock_send()` 尚未限制在途未确认字节数（`snd_nxt - snd_una <= min(cwnd, peer_win)`）。如果要把 Reno 拥塞控制真正接入发送限流，当窗口满时发送线程应该睡在哪个等待队列上？又该由 `tcp_input()` 的哪一处代码唤醒？
+`tcp` 先通过回环完成握手。主动端的 `snd_nxt` 和 `snd_una` 都等于被动端的 `rcv_nxt`，双方重传链为空。第一组把这个共同起点移到 `0xfffffffa`，为十二个字母和 FIN 预留 13 个序号，直接安排四次组段。其他组使用正常发送接口。
+
+| 相对偏移 | 内容 | 乱序项 | 可读 | 原始期待序号 |
+| ---: | --- | ---: | ---: | --- |
+| 8 | ijkl 和 FIN | 1 | 0 | `fffffffa` |
+| 4 | efghij | 2 | 0 | `fffffffa` |
+| 4 | 再发 efghij | 2 | 0 | `fffffffa` |
+| 0 | abcdef | 0 | 12 | `00000007` |
+
+先做无符号 32 位减法，再解释有符号差。最后一段送来六个字节后，期待序号恰好为零。第一项从 `fffffffe` 开始，跳过 e、f，交付 ghij。下一项跳过 i、j，交付 kl。随后期待位置到达 FIN 序号 6，再推进到 7。接收端分两次读到 5 和 7 字节，第三次正长度请求才返回零。
+
+## 6. 快速重传和拥塞窗口
+
+一条新连接送四次各 1,400 字节，丢第一段。三个后续段分别触发不前进的确认。第三次重复 ACK 会使发送端在锁内复制重传参数，锁外送出队头段。回环路径同步递送，第四次发送返回前，累计确认已越过全部 5,600 字节。
+
+| 累计提交 | 未确认 | 重复确认 | 拥塞窗口 | 重传链项 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,400 | 1,400 | 0 | 2,920 | 1 |
+| 2,800 | 2,800 | 1 | 2,920 | 2 |
+| 4,200 | 4,200 | 2 | 2,920 | 3 |
+| 5,600 | 0 | 0 | 7,592 | 0 |
+
+MSS 常量为 1,460。第三次重复确认令阈值至少为两个 MSS，得到 2,920。临时窗口为 7,300。下一次前进的 ACK 再增加 `1460 × 1460 / 7300 = 292`。因此最后读到 7,592。实现没有单独按完整 Reno 快速恢复逻辑退出。
+
+第三行未确认数超过窗口。查看 `sock_send`，每段限制为 1,400 字节，但预留序号前没有用 `cwnd` 或 `peer_win` 限制新增数据。对照 [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.html) 和 Linux 6.6 的 [tcp_cwnd_test](https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp_output.c#L1900)，区分维护数值与实际控制发送。
+
+## 7. 超时和批量扫描
+
+探针屏蔽定时器中断，显式给 `tcp_timer_tick` 传入相对时间，保留原来的到期判断。先发 first，随后把调用者数组改成 XXXXX。初发和第一次重传均被实验计数器丢弃。
+
+```text
+t=19 rto=20 cwnd=2920 retry=0 flight=5 ready=0
+t=20 rto=40 cwnd=1460 retry=1 flight=5 ready=0
+t=59 rto=40 cwnd=1460 retry=1 flight=5 ready=0
+t=60 rto=20 cwnd=2920 retry=2 flight=0 ready=5
+```
+
+时刻 60 的扫描先把间隔从 40 加到 80，随后确认到来又重置为 20。接收结果仍是 first，证明重传记录保存了独立副本。另一组把首发和六次重传全部丢弃，重传时刻为 20、60、140、300、600、900，时刻 1,200 才宣告放弃。间隔上限为 300。与 [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298.html) 的 RTT 估算分开理解。
+
+**九条连接同时到期。** 锁内批次数组最多放八条，但原版在判断余量之前就增加尝试次数、修改发送时间、把 RTO 从 20 增到 40。时刻 20 只有八条真正被选发，第九条等到 60 才交付。`reserve` 在更新之前增加容量判断，第九条保持到期，下一次显式扫描时刻 21 就可交付。这组实验没有验证长期公平性或真实时间延迟。
+
+## 8. HTTP 收到了多少，文件又写入多少
+
+```bash
+python3 scripts/book_terminal.py application
+python3 scripts/book_terminal.py complete
+```
+
+实验禁用网卡，在回环地址提供 UDP 53 和 TCP 80。`os.test` 的 DNS 查询由 12 字节头、9 字节名字和 4 字节类型及类别组成。响应追加 16 字节，名字用 `c0 0c` 指向原问题区。第二轮直接命中缓存。服务端核对两次请求路径都是 `/read`。
+
+```text
+3;x=1\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n
+```
+
+完整分块编码部分有 32 字节，正文为 13 字节。对这份固定输入选择两个切点，允许相等和空片段，共 `33 × 34 / 2 = 561` 组。每组在三次调用间保留同一解码器状态，逐字节检查输出和终态。随后用真实套接字走两次文件保存路径。
+
+| 输入 | 原始接收 | 文件读回 | 原版返回 | 对照返回 |
+| --- | ---: | --- | --- | --- |
+| 正常结束 | 79 | `abc0123456789` | 真 | 真 |
+| 第二块只送五个数字 | 67 | `abc01234` | 真 | 假 |
+
+原版只看累计收到过多少字节。第二轮仍停在 Data，剩五字节。`complete` 要求已识别的分块正文进入 Done，却仍留下八字节部分文件。要保存上次成功结果，就得在截断原文件之前设计临时写入和发布流程。实验使用 tmpfs，没有验证掉电持久化。参阅 [RFC 9112 的不完整消息处理](https://www.rfc-editor.org/rfc/rfc9112.html#section-8) 和 [Linux 6.6 NAPI 文档](https://docs.kernel.org/6.6/networking/napi.html)。

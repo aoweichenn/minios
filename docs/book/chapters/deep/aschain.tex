@@ -1,0 +1,84 @@
+\section{一条链在哪儿断开，失败会传多远}
+
+给请求 1 设置 \code{IOSQE\_IO\_LINK}，表示它和\textbf{下一条}有关。要把 1、2、3 串在一起，应当标记 1 和 2，让 3 清掉标记。在本课单个执行者本来就按取出顺序逐条执行。仅凭串行输出无法说明链接标志起了作用。想观察差异，可以让链中间的一条请求确定失败，再检查后面的副作用和完成编号。
+
+\subsection{把八个结果还原成一次循环}
+
+运行 \code{python3 scripts/book\_async.py chain}。输入是一个空文件和四字节数组。起初数组的前两个字节为 \code{ok}。操作 2 特意传入空文件指针，走 \code{execute\_sqe} 的显式错误返回。操作 3 本来要把相同的两个字节追加到位置 2。如果执行了它，文件就会长到 4 字节。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r X c c r c@{}}
+\toprule
+编号 & 操作 & 链接下一条 & 入时取消 & 结果 & 出时取消 \\
+\midrule
+1 & 从 0 写两个字节 & 是 & 否 & 2 & 否 \\
+2 & 对空文件指针写 & 是 & 否 & $-1$ & 是 \\
+3 & 从 2 写两个字节 & 是 & 是 & $-125$ & 是 \\
+4 & 空操作 & 否 & 是 & $-125$ & 否 \\
+5 & 空操作 & 否 & 否 & 0 & 否 \\
+6 & 从 0 请求四个字节 & 是 & 否 & 2 & 否 \\
+7 & 继续请求四个字节 & 是 & 否 & 0 & 否 \\
+8 & 同步文件 & 否 & 否 & 0 & 否 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第 4 行最容易填错。它自己的链接位为零，仍然被取消。当前项是否执行由上一轮留下的状态决定，当前项的标记只影响下一轮。第 5 行也没有链接位，却能正常执行。把这两行同时解释通，才算读清了处理顺序。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+i64 res = cancel_chain ? ECANCELED : execute_sqe(sqe);
+push_cqe(ring, sqe.user_data, res);
+++processed;
+if (sqe.flags & IOSQE_IO_LINK) {
+    if (res < 0) cancel_chain = true;
+} else {
+    cancel_chain = false;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+把取消状态记为 $C_i$，把当前链接位记为 $L_i$。当 $C_i$ 为真，\code{res} 必定是负的。于是本课循环可以等价地写成
+\[
+  C_{i+1}=L_i\land(\mathit{res}_i<0),\qquad C_1=\text{假}.
+\]
+失败的那条操作保留原始错误。后面受影响的操作每条都有编号，每条都产生 \code{-125}，并且仍然占用完成队列空间。\code{chain done=8 size=2} 的两个数字分别表明处理量包含取消项，先前写成的两个字节也还在。若调用者另外维护在途请求表，看到取消项也得逐一销账。
+
+\subsection{有数据依赖时，链接位能保证什么}
+
+第 6 条要读四字节，只得到两个。第 7 条读到文件尾，返回零。下一条同步依然执行。这里唯一的失败谓词是 \code{res < 0}。若服务需要“读满四个字节再把整个数组写给另一个文件”，一开始就链接一个长度四的写入请求，可能连同数组里没有被更新的余下两个字节一起送走。后一个请求拥有自己预填的 \code{len}，执行者不会拿前一个返回值去重写它。
+
+可以分两段提交。先收读结果，负数记录错误，零按当前操作的文件尾语义处理，正数则把这一段的实际长度填入新请求。如果应用协议要求恰好四字节，还要保留已经读到的字节，继续读到够长或确认提前结束。这个决策依赖数据，单靠一个布尔链接位表达不了。
+
+\subsection{同样两条请求，只改发布时机}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py split
+split=0 last=2 res=-1/-125
+split=1 last=1 res=-1/0
+\end{lstlisting}
+\end{minipage}\par
+
+两次都先提交带链接位的无效读，再提交一个普通 NOP。第一轮把两条都放好再进入处理。第二轮插入一次 \code{uring\_enter}，让第一条单独跑完。两轮都把结果留在 CQ，最后一次调用都等到两条记录。第二轮的 NOP 为什么没有收到取消？
+
+\code{cancel\_chain} 是 \code{process\_sq} 的栈上变量，初值为假。每次循环尾部都会重新观察 SQ，一旦发现空队列便返回。第二轮的第一次调用带着尚未传递的取消状态结束，后一次调用重新初始化。因此同一张环、相邻的两个编号、甚至同时留在 CQ 中的两条记录，都不能证明它们在同一轮处理。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (a) at (0,1.5) {发 A，带链接};
+\node[usernode] (b) at (8.8,1.5) {发 B};
+\node[kernnode] (c) at (2.8,0) {A 失败};
+\node[hwboxnode] (d) at (5.8,0) {见空，返回};
+\node[kernnode] (e) at (11.6,0) {B 执行};
+\draw[vecarrow] (a)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--node[below]{新的处理循环}(e);
+\draw[vecarrow] (b)--(e);
+\draw[dasharrow] (a)--node[above]{两次发布之间可调度}(b);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+开启 SQPOLL 后，哪怕调用方连写两个 \code{submit\_sqe}，也存在图中这段间隔。每次提交都会发布一次尾，执行者有机会在第二次发布前看见空队列。若要让这一组请求共享一次发布，可以设计批量接口，先检查整组空间，写完各槽，再一次释放存储最终尾。这个改动解决组内可见性，还要为整组的完成记录预留空间，并定义组尾的链接位含义。

@@ -1,0 +1,20 @@
+\subsection{两个线程都分配了一页，谁能把它放进页表}
+通用层的 \code{\_\_handle\_mm\_fault} 逐层准备页表。对于普通 4 KiB 页，沿 \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L4655}{\code{handle\_pte\_fault}} 找到 \code{do\_pte\_missing}。匿名区域会进入 \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L3832}{\code{do\_anonymous\_page}}。这里有两个不同的保护对象。VMA 描述整段地址的用途，页表锁保护眼前要修改的表项。拿到区域的读权限，仍然允许其他线程同时处理缺页。
+
+设同一进程的两个线程同时首次写 A，忽略大页和用户态缺页代理。下面按源码允许的顺序推演，单核样本并没有制造这场竞争。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c X X}
+\toprule
+时刻 & 线程甲 & 线程乙 \\
+\midrule
+1 & 发现 A 缺项，准备分配 & 也发现 A 缺项 \\
+2 & 得到清零页 P，完成计费 & 得到清零页 Q，完成计费 \\
+3 & 取得页表锁，再次确认槽为空 & 还没有进入提交区间 \\
+4 & 为 P 建立反向映射并安装 PTE，解锁 & 等待同一个页表锁 \\
+5 & 可以返回用户态重试 & 取得锁，发现原先的空槽已经变了 \\
+6 & 使用 P & 在释放路径放下 Q 的引用，保留当前映射 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+第 5 步可直接对照 \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L3898}{\code{vmf\_pte\_changed} 检查}。假设删掉复核，乙可能把 P 替换成刚清零的 Q，丢掉甲已写入的数据，还会给反向映射和计数留下错误。复核必须和随后安装处在同一个受保护区间。只在申请物理页前检查一次，无法约束等待期间发生的变化。

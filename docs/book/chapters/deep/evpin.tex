@@ -1,0 +1,59 @@
+\section{把页内指针交给输出函数，谁保证这张页还在}
+
+如果 \code{page\_ptr} 指向页缓存，发送期间系统又要释放内存，这张页能被选中吗？先别用“已经加锁”作答。\code{get\_page} 返回时，保护缓存链表的锁已经释放。若它一直不放，写端只要也要访问页缓存，就可能在同一个调用栈里等自己。
+
+\subsection{用地址相等和引用计数交叉验证}
+
+上一节 \code{offsets} 的输出函数知道本轮起始偏移。它在写操作内部用同一份 inode 和页号重新执行一次 \code{get\_page}，临时多拿一个引用。把取得的物理页首地址加上页内偏移，与输出参数 \code{src} 逐位比较。
+
+\begin{lstlisting}[language=C++]
+auto* cp = page_cache::get_page(&node, cursor >> 12, false);
+KASSERT(cp && data == reinterpret_cast<const u8*>(cp->data_pa)
+                       + (cursor & 4095)
+           && cp->refcount == 2, "borrowed pointer");
+page_cache::release_page(cp);
+\end{lstlisting}
+
+这一次第二个引用由实验自己带来。把临时引用还掉之后，\code{sendfile} 仍保留一个引用，直到写回调返回。每次 \code{sendfile} 完成后，实验再沿这个 inode 的页链检查所有缓存页的引用都已经恢复到零。即便底层写返回零或负数也一样，因为 \code{release\_page} 放在检查写结果之前。
+
+地址比较和字节比较各有用处。把内容复制到一张新分配的页，字节相同但地址不同。仍然给出原页的地址，却把偏移多加一，页号相同而内容错位。这里既核对了地址来源，也检查写回调拿到的每一个字节。
+
+\subsection{在最需要这张页时主动收缩缓存}
+
+\code{pin} 实验改用两张干净的模拟文件页。后端读取第 0 页时填满十进制 11，读取第 1 页时填满 12，每次加载都给 \code{loads} 加一。准备阶段先取出两页，分别放回引用。此时两页均在缓存里，\code{loads=2}。
+
+每次进入输出回调都执行 \code{page\_cache::shrink\_lru(0)}。这相当于要求当前内核尽可能回收缓存页。实验随后只统计模拟 inode 链表上的成员，因为系统初始化可能还带来了其他文件的缓存页。接下来确认唯一幸存的页确实是写回调正在读的那一张。
+
+\begin{lstlisting}
+python3 scripts/book_events.py pin
+[pin] page=0 ref=1 cached=1 byte=11 loads=2
+[pin] page=1 ref=1 cached=1 byte=12 loads=3
+[pin] cached=0 loads=3
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l l r@{}}
+\toprule
+观察点 & 文件页 0 & 文件页 1 & 累计装入 \\
+\midrule
+预热完成 & 在，引用 0 & 在，引用 0 & 2 \\
+发送第 0 页时收缩 & 在，引用 1 & 已回收 & 2 \\
+第一次输出返回并放回页 & 在，引用 0 & 已回收 & 2 \\
+下一轮取第 1 页 & 在，引用 0 & 重新装入，引用 1 & 3 \\
+发送第 1 页时收缩 & 已回收 & 在，引用 1 & 3 \\
+最后放回页，再收缩 & 已回收 & 已回收 & 3 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第一次回调的 \code{loads} 没有增加，说明发送者用到了预热的第 0 页。第二次却增加到 3，因为第一次收缩已经把第 1 页回收了。整个 8 KiB 请求没有事先把两张页都保留下来。一次取一张降低了同时占用的页数，后续区间的缓存命中则没有保证。
+
+\subsection{引用能阻止什么，不能阻止什么}
+
+在 \code{kernel/fs/page\_cache.cpp} 中，\code{evict\_one\_lru\_locked} 从最久未使用的一端逆向检查节点，遇到 \code{refcount>0} 就跳过。若一轮下来缓存数量不变，\code{shrink\_lru} 会终止。所以传入的 0 是希望达到的目标。它没有无条件释放正在使用的页，也不会为了达到 0 而等当前写函数返回。
+
+不要把这次结论扩大到所有操作。查看同一标签的 \code{invalidate\_inode}，它遍历该 inode 的缓存页时没有相同的引用计数筛选。即便暂时不讨论失效路径，普通引用本身也没有把页内容变成不可修改的快照。并发截断、写入、失效各自需要和读取方协调。本次实验在所有引用都归还以后才主动使模拟文件的缓存失效。
+
+\begin{pitfallbox}{下一步若要异步发送}
+假设写函数只把 \code{page\_ptr} 保存到一个发送队列就返回。随后 \code{sendfile} 释放本次引用，设备是否已经读完仍未确定。要保留这种异步用法，需要在提交前把有效的页引用交给后续执行者，在完成、取消或错误清理时恰好归还一次，同时规定这段内容在此期间能否改写。这会改变接口的所有权约定。
+\end{pitfallbox}

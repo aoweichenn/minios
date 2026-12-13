@@ -1,0 +1,72 @@
+\section{第 33 条已经改了文件，完成记录却还没写出来}
+
+把管道换成普通文件。本次没有外部读者，操作只写两个字节。出现迟迟收不到结果的情况时，先看执行路径中还有哪一个循环会主动让出 CPU。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u32 tail = ring->cq_tail.load(lib::MemoryOrder::Relaxed);
+while (tail - ring->cq_head.load(lib::MemoryOrder::Acquire)
+       >= RING_ENTRIES) {
+    sched::yield();
+}
+ring->cqes[tail & RING_MASK] = Cqe{user_data, res, flags};
+ring->cq_tail.store(tail + 1, lib::MemoryOrder::Release);
+\end{lstlisting}
+\end{minipage}\par
+
+这段在 \code{push\_cqe} 里面。调用前已经执行完文件操作，\code{res} 已经有了数值。函数只在循环外加载一次尾，因为这个环只有它一个完成生产者。反复加载的是可以由另一方改变的头。若消费者不取记录，工作线程就只能让出再重试。
+
+\subsection{把所有可以存放请求的地方填满}
+
+运行 \code{python3 scripts/book\_async.py pressure}。先让轮询线程执行编号 0 到 31 的 NOP，等 \code{cq\_ready} 达到 32，暂不取结果。现在 SQ 空了。提交编号 32 的文件写，等待执行者取走它。接着再放入编号 33 到 64，最后尝试编号 65。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+saturated sq=33/65 cq=0/32
+pressure size=2 accept=0
+after-one sq=34/65 cq=1/33
+finished sq=65/65 cq=65/65
+\end{lstlisting}
+\end{minipage}\par
+
+先看第一行。尾 65 减头 33 等于 32，说明 SQ 正好满了。CQ 里也是 32 条。编号从零算，成功接受过 65 条请求，消费者一条都没取。两个数组加起来只能解释 64 条。还有一条在哪里？
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=4cm,minimum height=1.7cm,align=center] (s) at (0,1.4) {SQ 满\\33 至 64};
+\node[hwboxnode,minimum width=4cm,minimum height=1.7cm,align=center] (w) at (5.6,1.4) {执行线程\\32，结果 2};
+\node[usernode,minimum width=4cm,minimum height=1.7cm,align=center] (c) at (11.2,1.4) {CQ 满\\0 至 31};
+\draw[vecarrow] (s)--(w);
+\draw[redarrow] (w)--node[above]{等空位}(c);
+\node[kernnode,minimum width=4cm,minimum height=1.7cm,align=center] (s2) at (0,-1.8) {SQ 剩 31 条\\34 至 64};
+\node[hwboxnode,minimum width=4cm,minimum height=1.7cm,align=center] (w2) at (5.6,-1.8) {执行线程\\33，结果 0};
+\node[usernode,minimum width=4cm,minimum height=1.7cm,align=center] (c2) at (11.2,-1.8) {CQ 又满\\1 至 32};
+\draw[vecarrow] (s2)--(w2);
+\draw[redarrow] (w2)--(c2);
+\draw[dasharrow] (c)--node[right]{取走 0}(c2);
+\draw[dasharrow] (w)--node[right]{发布 32，取 33}(w2);
+\draw[dasharrow] (s)--node[right]{交出 33}(s2);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+编号 32 在执行者手里。文件长度已经变成 2，说明执行跨过了文件写的副作用。完成尾仍在 32，说明这条写的结果没有发布。测试在这个受控的单核停点读取 inode 长度。若换成多核，发现 SQ 头推进并不保证写文件已经结束，不能据此无同步地查看另一核正在修改的普通字段。
+
+现在只取走编号 0 并让出。工作线程终于可以把编号 32 的结果写到 CQ 的零号槽，发布尾 33。接着它又从 SQ 取出编号 33，执行完 NOP，再次遇到满的 CQ。第三行 \code{after-one} 里，两个头和完成尾各增加了 1，提交尾完全没变。最后循环领取剩下 64 条，按编号独立断言只有 32 的结果为 2。
+
+\subsection{用四个整数核对谁还欠谁多少结果}
+
+把已经接受的请求数记为 $A$，取出 SQ 的累计数为 $D$，发布到 CQ 的累计数为 $P$，已领结果数为 $R$。在本课一个请求一份结果、无丢弃、单一执行者的稳态下，有
+\[
+    A-R=\underbrace{A-D}_{\text{还在 SQ}}
+       +\underbrace{D-P}_{\text{执行中或待发布}}
+       +\underbrace{P-R}_{\text{还在 CQ}} .
+\]
+其中 $D-P$ 只能是 0 或 1。第一行得到 $65=32+1+32$，第三行得到 $64=31+1+32$。在 \code{blocked} 的等待窗口里则是 $2=1+1+0$。两个例子的中项相同，所等的外部条件完全不同。看见一条在途中，下一步应当检查执行者停在哪里。
+
+这个恒等式有两个边界。先用同一逻辑起点计算累计数，若只有 32 位游标就用前面的模减法。还要让四个观测属于同一个稳定状态。在线监控按顺序读四个原子变量时，执行者可能已经走了好几步。一个不相等的采样值得复核，尚不足以宣布内核丢了请求。
+
+\begin{labbox}{收不到结果时要不要重发}
+假定编号 32 是向文件尾追加一条计费记录。到第一行时，业务副作用已经发生。若调用者只按等待时间判断失败，重新提交一次就可能形成两条业务记录。\code{user\_data} 只让人认得某次请求，环没有根据编号去重。能先取结果就先取结果，需要重试的业务还要独立设计幂等条件。
+\end{labbox}

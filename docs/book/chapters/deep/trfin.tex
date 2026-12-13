@@ -1,0 +1,49 @@
+\section{收到 FIN，还有十二个字节可读}
+
+在应用接口上，关闭的含义经常被简化为一次 \code{read} 返回零。上一组实验在终端记录里却有 \code{ready=12 eof=1}。要看懂这两个同时为真的数，先把关闭拆成三个条件。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+条件 & 对应判断 & 尚不能推出的结论 \\
+\midrule
+已经看见 FIN & \code{fin\_rcvd} 为真，记录 \code{fin\_seq} & 此前所有数据已经抵达 \\
+序号连续到 FIN & \code{fin\_delivered} 与 \code{peer\_closed} 置真 & 应用已经读空接收环 \\
+这次读到末尾 & 正长度读取，关闭已到达且环中无字节 & 所有本地文件引用也已经释放 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在第一段 \code{ijkl} 进入时，它的序号为 2，长度为 4，\code{fin\_seq=6}。当前期待位置仍在 \code{0xfffffffa}，所以只记录，不交付。直到最后一段补齐，乱序链排空，\code{rcv\_nxt} 达到 6，才命中下列条件。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (exact->fin_rcvd && !exact->fin_delivered &&
+    exact->rcv_nxt == exact->fin_seq) {
+    exact->fin_delivered = true;
+    exact->rcv_nxt += 1;
+    exact->peer_closed = true;
+    // state transition, ACK and notification follow
+}
+\end{lstlisting}
+\end{minipage}\par
+
+这个判断放在当前报文的 FIN 记录逻辑之外，因此最后到达的纯数据报文也能让先前的 FIN 生效。\code{fin\_delivered} 防止同一事件多消耗一次序号。原来状态为 Established 时，这一端进入 CloseWait。实验打印的 \code{eof} 取自 \code{peer\_closed}，确切含义是对端关闭条件已经可见。
+
+\subsection{沿着 poll、read 和接收环各看一次}
+
+\code{sock\_fops\_poll} 对已连接套接字检查 \code{rx\_count > 0 || peer\_closed}，满足时报告可读。关闭条件还会让它报告挂断。于是事件循环收到挂断时立刻丢掉文件，可能会放弃仍然排在接收环里的最后一段内容。
+
+\code{sock\_recv} 用同样的条件结束等待，随后在锁内逐字节从环里取数据。第一次请求五个字节，返回 \code{abcde}，未读从 12 变成 7。第二次请求七个字节，返回 \code{fghijkl}，未读变为零。第三次故意给它一个长度为一的请求。虽然没有剩余内容，\code{peer\_closed} 使等待条件仍为真，复制循环不执行，返回零。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[seq] body=abcdefghijkl count=2 fin_seq=6
+\end{lstlisting}
+\end{minipage}\par
+
+本轮分两次有内容的读取，原始数据却经过四个接收动作。乱序链和接收环之间还有一道容量边界。\code{deliver\_rx\_bytes\_locked} 最多接收剩余空位允许的字节，\code{rcv\_nxt} 也仅推进实际接收的数量。乱序节点出链后会被销毁，若仅有一部分能进入接收环，未交付的尾部仍需要发送端保留并再次发送。
+
+\begin{labbox}{只读这份样本能得到哪些结论}
+本组固定了少量一致的重叠数据和充足的接收空间，证明原始序号跨零时，这个输入能按次序交付并在数据之后报告结束。实现把乱序队列上限设为 16 项，超过时直接返回。本课的通告窗口按接收环空位计算，不会把所有乱序副本的占用自动折算进去。不能拿 32 KiB 环容量直接当套接字接收侧的全部内存预算。
+\end{labbox}

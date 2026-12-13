@@ -1,0 +1,35 @@
+\section{编辑器选中的分支会被编进内核吗}
+
+打开 \code{kernel/init/kmain.cpp} 的末尾。条件编译决定了自测结束后的两个去向。交互分支进入用户态 Shell，另一支打印全部阶段通过并关机。这里没有在启动时读取用户偏好的代码。预处理结束时，其中一支就已从这个翻译单元消失。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+#ifdef MINIOS_INTERACTIVE_SHELL
+    proc::syscall::launch_user_shell();
+#else
+    // Print the self-check completion message.
+    sbi::shutdown();
+#endif
+\end{lstlisting}
+\end{minipage}\par
+
+一个翻译单元大致相当于一个源文件按本次命令展开头文件后的编译输入。同一份头文件被两份源文件包含，可能看到不同的宏。故排查 IDE 里变灰的代码时，第一份证据应当是该源文件的完整命令。
+
+\subsection{从 41 条记录中取出真正有影响的差异}
+
+运行 \code{python3 scripts/book\_exec.py database}。它在尚无目标文件的副本中分别执行 \code{make compdb} 和 \code{make -n build}。后者列出将要执行的命令。按源文件配对，把绝对路径与相对路径还原到同一目录，去掉只供依赖生成的 \code{-MMD -MP}，保留其余选项的顺序。输出文件名单独核对。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c c X@{}}
+\toprule
+标签 & 内核 C++ & 用户 C++ & 条目数 & 与普通构建相比 \\
+\midrule
+\code{lesson-14} & 37 & 1 & 38 & 37 条内核命令多一个交互宏 \\
+\code{lesson-15} & 37 & 4 & 41 & 同一宏差异，另有一个目标文件名不同 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+找到 \code{scripts/gen\_compdb.py} 的 \code{clean\_flags}。若编译参数里没有交互宏，它主动补上。37 是受这个参数影响的命令数。再搜索宏的使用处，本标签内核中真正按这个名字切换分支的是 \code{kmain.cpp}。这两种计数回答不同的问题。
+
+第 15 课脚本又从文件名推导 \code{user\_phase5\_test.o}，而 Make 规则显式指定 \code{user\_phase5.o}。这个差异对语法分析影响很小，若拿数据库当作实际生成物清单，后续查文件就会走错路。可对照 \href{https://clangd.llvm.org/design/compile-commands}{clangd 的编译命令说明}和 Linux 6.6 的\href{https://github.com/torvalds/linux/blob/v6.6/scripts/clang-tools/gen_compile_commands.py\#L20}{数据库生成脚本}，后者会解析构建时保存的命令。最后实验让 clangd 单独检查两课的 \code{kmain.cpp} 和第 15 课的 \code{hello.cpp}，核对确实加载了数据库。这三次检查都是零错误。仍需让整机跑到预期分支，才能证明交互内核真的建好了。

@@ -1,0 +1,22 @@
+\subsection{按五个阶段配对，允许一个阶段包含多帧}
+\begin{table}[htbp]
+\centering\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+阶段 & miniOS 第 20 课 & RISC-V Linux v6.6 源码 \\
+\midrule
+保存 & \code{trap\_entry.S} 切栈保存帧，进入 \code{trap\_dispatch} & \code{handle\_exception} 保存 \code{pt\_regs}，交给 \code{do\_page\_fault} \\
+定位 & 从当前任务取 \code{mm}，将 \code{stval} 与原因传给 \code{mm::do\_page\_fault} & \code{handle\_page\_fault} 从帧取地址与原因，构造访问标志 \\
+授权 & 持地址空间锁查 \code{mm\_find\_vma}，检查区域写权限 & 尝试稳定 VMA，必要时退到地址空间读锁路径，检查访问类型 \\
+建立 & 普通匿名 Case 5 分配清零页并映射，补反向映射与统计 & \code{handle\_mm\_fault} 向下处理，缺项时经 \code{do\_pte\_missing} 进入匿名路径，复核后安装 \\
+恢复 & 地址级翻译同步后按原 \code{sepc} 返回 & 检查结果位与解锁责任，经异常退出路径恢复用户现场 \\
+\bottomrule
+\end{tabularx}
+\caption{匿名私有映射直接首次写入。假定普通基页、已有合法区域且分配成功。}
+\label{tab:linux66-anon-write}
+\end{table}
+
+\paragraph{怎样用自己的栈核对这张表}
+在架构入口、通用入口和建表附近分别停一次，记下同一条用户指令地址与数据地址。到第三处时未必还能看见入口的 \code{regs} 变量，可以先在入口用 GDB 便利变量保存两个整数，再在后面的停点核对 \code{vmf->address}。这里用户地址恰好页对齐。若写在页内偏移 24，比较时要容许下层已把地址向下对齐。
+
+若 \code{do\_pte\_missing} 被内联，改用源码行和调用者反汇编确认。若实际已经有只读叶项，改追 \code{do\_wp\_page}。如果 Linux 侧只出现一处 VMA 查找，回想上节两条加锁路线。把每个不匹配都解释清楚，比要求两边的栈帧数相等更有用。

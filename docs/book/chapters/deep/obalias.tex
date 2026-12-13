@@ -1,0 +1,24 @@
+\section{成功完成的两次读取，会留下几份数据}
+\subsection{两个编号指向重叠区间}
+\code{alias} 用八个点号作为初始内容，登记两个长度四的区间。0 号从下标 1 开始，1 号从下标 3 开始。把读 ABCD 的请求与读 GHIJ 的请求串起来，分别使用这两个编号。先把每个字节展开。
+\begin{center}\small
+\begin{tabular}{lcccccccc}
+\toprule
+数组下标 & 0 & 1 & 2 & 3 & 4 & 5 & 6 & 7\\
+\midrule
+初始 & . & . & . & . & . & . & . & .\\
+第一次返回 & . & A & B & C & D & . & . & .\\
+第二次返回 & . & A & B & G & H & I & J & .\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py alias
+first=4 second=4 merged=.ABGHIJ.
+\end{lstlisting}
+\end{minipage}\par
+两个结果都是四。这里没有乱序执行，甚至没有两个 CPU 同时写数据。只因两个区间共享下标 3 和 4，第一次写进去的 C、D 已经消失。若把“每个槽只允许一个请求”作为缓冲池规则，还得证明不同槽背后的可写区间不重叠。
+
+检查半开区间 $[a,b)$ 与 $[c,d)$ 的交集，可以用 $\max(a,c)<\min(b,d)$。本例为 $3<5$，交集长度二。两个区间端点恰好相接时严格小于不成立，允许相邻区间共享一块大内存。实现时应先把地址换成同一分配对象内的偏移，验证长度与端点可表示。对属于不同地址空间的指针，单纯比较数值没有这里的含义。

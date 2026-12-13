@@ -1,0 +1,29 @@
+\section{沿驱动描述符，把四次块读逐一解释清楚}
+
+先看一次成功的 \code{mini\_read\_page}。它持有 minifs 的锁，调用 \code{read\_disk\_inode\_locked}。后者用编号减一得到从零起算的索引，按每组 inode 数分组，再用每块可放的 inode 数计算组内表块和槽位。需要的往往只是一个小结构，读入的仍是包含它的整个块。
+
+\code{read\_meta\_blk} 会先询问当前日志事务里有没有暂存的元数据。本轮文件已经同步，没有命中暂存副本。小文件的区段描述可以在磁盘 inode 中查到，不用再读外部索引页。于是每次成功的页读取包含一次 inode 表块读取和一次数据块读取。两个页回调重新走了这条路径两遍，合计四次。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+读请求描述符 & 驱动放进去的东西 & 设备按什么方向访问 \\
+\midrule
+0 & 操作类型与起始扇区等请求头 & 设备读取请求头 \\
+1 & \code{g\_dma\_buf} 的地址与 4096 字节长度 & 设备向该缓冲区写入读到的块 \\
+2 & 一个字节的状态位置 & 设备写回执行结果 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+读请求为什么在数据描述符上出现 \code{DESC\_F\_WRITE}？这个方向从设备看。来宾要求读取磁盘，设备要写来宾内存。代码随后填写可用环、更新索引、通知设备，轮询已用环的索引变化。观察到完成以后还会检查状态字节，成功才执行下面这次复制。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (!is_write) {
+    memcpy(buf, g_dma_buf, BLOCK_SIZE);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\code{direct} 在这次复制之后计数，要求复制次数等于本次块读入口次数。这里同时包括元数据和数据。若读取的是空洞，数据块那次读可能消失。若查找多层区段索引，中间反而可能多出块读。后面的八页实验沿用同样的小文件布局，才可以把每次成功的文件页填充折算成两次块读取。

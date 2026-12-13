@@ -1,0 +1,45 @@
+\section{把 69 个应答拆成四轮有效工作}
+
+运行 \code{python3 scripts/book\_terminal.py napi}。这一组只建立接收队列、配置外部中断和登记回调，暂时不创建后台工作线程。前台决定什么时候调用原版 \code{napi\_poll}，所以每一行记录之间到底消费过多少帧可以算清楚。定时器中断被屏蔽，外部中断仍然开放。
+
+\subsection{第一帧只领取通知，先不领取内容}
+
+主机给 QEMU 配置隔离的用户网络，并对虚拟网卡记录原始帧。客户机发一条请求查询虚拟网关 \code{10.0.2.2}。等待设备完成索引增加，再等回调发布的 \code{g\_napi\_scheduled} 为真。\code{virtio\_net::on\_irq} 读设备中断状态，必要时写设备确认寄存器，把接收可用环的 \code{flags} 改为 1，执行屏障，然后更新计数并调用回调。外层处理程序还会向 PLIC 写完成。
+
+这里有三个动作。设备确认针对本次通知，环标志请求设备抑制后续完成通知，PLIC 完成针对先前领取的中断源。三者都没有从完成环里消费任何一项。抑制通知也不等于停止 DMA，设备仍然能使用已经给它的缓冲。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+work=0  used=0  last=0  avail=64  mask=0 polls=0
+work=0  used=1  last=0  avail=64  mask=1 polls=0
+work=64 used=64 last=64 avail=128 mask=1 polls=1
+work=0  used=64 last=64 avail=128 mask=1 polls=1
+\end{lstlisting}
+\end{minipage}\par
+
+第二行特意调用 \code{napi\_poll(0)}。预算是本轮最多领取多少帧。零预算连循环体也不会进入，所以第一个应答仍然等在完成环中。再发 63 次相同的合法 ARP 请求，等 63 个新应答都到达。此时接收端恰有 64 帧，接下来一次调用给它预算 64。
+
+令 $U$ 为设备的 \code{used.idx}，$L$ 为软件已消费的位置，$A$ 为 \code{avail.idx}。本轮没有发生十六位回绕，且每次都收到有效编号。于是
+\[
+     U-L=\text{已完成待处理数},\qquad A-L=64 .
+\]
+后一条等式在每个完整回收操作之后成立。每消费一项就把一个缓冲交还设备，$L$ 与 $A$ 同步前进。处理完 64 帧，$A=128$ 仍然只有 64 块不同的接收缓冲。再调用一次返回零，前一次恰好用满预算也可能已经把队列排空。
+
+\subsection{让剩余工作跨越两个预算边界}
+
+重新开放通知，清除实验中的调度标志，发五条请求，等五个应答就位。预算改成 2，连续调用四次。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+work=2 used=69 last=66 avail=130 mask=1 polls=2
+work=2 used=69 last=68 avail=132 mask=1 polls=3
+work=1 used=69 last=69 avail=133 mask=1 polls=4
+work=0 used=69 last=69 avail=133 mask=1 polls=4
+\end{lstlisting}
+\end{minipage}\par
+
+第一行消费完成槽 0 和 1，因为上轮的 $L$ 已经是 64。此后待处理项依次为 3、1、0、0。\code{polls} 只在 \code{work > 0} 时增加，前后共八次调用，四次做了实际工作。某次运行报告两个中断，主机则记录到 138 帧。它们分别数的是进入设备处理函数的次数、收发两个方向的以太网帧数。
+
+\begin{labbox}{让主机从另一个方向核账}
+脚本读取 QEMU 的 PCAP 记录，逐条检查捕获长度与原长。以太网类型在帧偏移 12，ARP 操作码在偏移 20，发送方和目标 IPv4 地址在 28、38。69 份请求的源为 \code{10.0.2.15}，目的为 \code{10.0.2.2}，69 份应答方向相反。这个对照检查了驱动外的帧和驱动内的计数。ARP 应答本身相同，所以还不能靠内容重建每帧的唯一身份。
+\end{labbox}

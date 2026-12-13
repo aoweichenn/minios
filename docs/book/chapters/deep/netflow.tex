@@ -1,0 +1,118 @@
+\section{从 29 字节回显到第 8,193 个字节}
+
+握手后 C 的第一份数据从 1001 起，S 的第一份数据从 5001 起。先沿 \code{trace} 里的四段数据与确认走一遍。每个确认号都可以不用运行程序而算出。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r r r r X@{}}
+\toprule
+方向 & seq & ack & 数据长度 & 窗口 & 接收端处理 \\
+\midrule
+C 到 S & 1001 & 5001 & 29 & 8192 & S 收到 $[1001,1030)$ \\
+S 到 C & 5001 & 1030 & 0 & 8163 & C 确认发出的 29 字节已接纳 \\
+S 到 C & 5001 & 1030 & 29 & 8192 & C 收到 $[5001,5030)$ \\
+C 到 S & 1030 & 5030 & 0 & 8163 & S 获知对端接收边界 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第二、三行的 seq 和 ack 完全相同，窗口却变了。第二行是协议处理函数在放入 29 字节后立即生成的 ACK，接收环还剩 $8192-29=8163$ 个位置。随后服务线程从环里取走这 29 字节，经 \code{fs::write} 发送回显。它在准备第三行时重新计算本地剩余空间，已经恢复到 8,192。
+
+纯 ACK 不占序号，因此第三行仍从 5001 开始。客户端看见第二行时也不能断言服务端应用已处理数据。确认发出时，服务线程可能还没有被调度到。
+
+\subsection{接收环用第三个数字区分空与满}
+
+在 \code{Socket} 里找 \code{rx\_ring[SOCK\_RX\_CAP]}。本课 \code{SOCK\_RX\_CAP=8192}。\code{rx\_head} 指向下一字节读取位置，\code{rx\_tail} 指向下一次写入位置，\code{rx\_count} 是现有数据量。以容量 $C$ 表示，有
+\[
+ 0\leq\mathrm{count}\leq C,\quad
+ \mathrm{tail}=(\mathrm{head}+\mathrm{count})\bmod C.
+\]
+把容量临时缩为八，依次写 ABCDEF、读五字节、写 GHIJKLM。下面三行按数组下标排列，浅色空位表示逻辑上已不可读，即使旧字节仍在内存里。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \i in {0,...,7}{
+\node at (\i*1.12+.56,1.15) {\i};
+\foreach \y in {0,-1.15,-2.3}
+\draw[draw=NavyMid,fill=CodeBg] (\i*1.12,\y-.38) rectangle ++(1.12,.76);
+}
+\foreach \i/\s in {0/A,1/B,2/C,3/D,4/E,5/F}{
+\draw[draw=NavyMid,fill=SoftBlue] (\i*1.12,-.38) rectangle ++(1.12,.76);
+\node at (\i*1.12+.56,0) {\s};
+}
+\draw[draw=NavyMid,fill=SoftBlue] (5.6,-1.53) rectangle ++(1.12,.76);
+\node at (6.16,-1.15) {F};
+\foreach \i/\s in {0/I,1/J,2/K,3/L,4/M,5/F,6/G,7/H}{
+\draw[draw=NavyMid,fill=SoftGreen] (\i*1.12,-2.68) rectangle ++(1.12,.76);
+\node at (\i*1.12+.56,-2.3) {\s};
+}
+\node[anchor=west] at (9.4,0) {head 0，tail 6，count 6};
+\node[anchor=west] at (9.4,-1.15) {head 5，tail 6，count 1};
+\node[anchor=west] at (9.4,-2.3) {head 5，tail 5，count 8};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+最后一行从下标 5 读起，得到 FGHIJKLM。此时头尾相等。若再把八个字节全部读出，头尾仍都在 5，只有 count 从 8 变成 0。另一种常见设计永久空出一格来区分满与空。本课额外存储计数，可以用满全部位置。
+
+\subsection{构造只差一个字节的两条连接}
+
+\code{python3 scripts/book\_net.py window} 先后建立两条新连接。调用者写完才允许对端应用读取，保证实验中途没有消费者腾出空间。第一条写 8,192 字节，第二条写 8,193 字节。返回之后，先核对接收环内容和计数，再读出前 8,192 字节并比对每一字节，最后都试写一个 Z。
+
+\begin{lstlisting}
+[ring] sent=8192 h=0 t=0 count=8192 nxt=9193 una=9193 rcv=9193 cwnd=10220
+[ring] after=1 nxt=9194 una=9194 rcv=9194 events=5
+[ring] sent=8193 h=0 t=0 count=8192 nxt=9194 una=9193 rcv=9193 cwnd=10220
+[ring] after=0 nxt=9195 una=9193 rcv=9193 events=4
+\end{lstlisting}
+
+\code{nxt} 和 \code{una} 来自发送方，\code{rcv} 和 \code{count} 来自接收方。\code{after} 是读空之后再发 Z 时接收环内的字节数。不要把三个序号当成同一结构体上的字段。若只看第一列 \code{sent}，两次请求都像是完整成功。
+
+\subsection{逐段推导最后一段的两个长度}
+
+\code{sock\_send} 每轮最多取 1,400 字节。这是代码写定的分段大小。前五段都能被完整接纳，此时 $5\times1400=7000$，还剩 1,192 个位置。第六段的处理决定两条连接之后的命运。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r r r X@{}}
+\toprule
+段 & 起始号 & 发出 & 接纳 & 新确认号 & 空间 & 备注 \\
+\midrule
+1 & 1001 & 1400 & 1400 & 2401 & 6792 & 两条相同 \\
+2 & 2401 & 1400 & 1400 & 3801 & 5392 & \\
+3 & 3801 & 1400 & 1400 & 5201 & 3992 & \\
+4 & 5201 & 1400 & 1400 & 6601 & 2592 & \\
+5 & 6601 & 1400 & 1400 & 8001 & 1192 & \\
+\rowcolor{SoftGreen}6 & 8001 & 1192 & 1192 & 9193 & 0 & 第一条 \\
+\rowcolor{SoftAmber}6 & 8001 & 1193 & 1192 & 9193 & 0 & 第二条 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在 \code{tcp\_input} 的内容接收分支中，要求 \code{seq == exact->rcv\_nxt}，然后选择本段长度与剩余空间的较小值。只有接纳的字节会推进 \code{rcv\_nxt}。第六段处理结束，原来的 \code{SkBuff} 被释放。第二条连接中，编号 9193 的那个字节没有进环。
+
+发送端却在调用下层之前就把 \code{snd\_nxt} 按整个 chunk 增大。回环路径完成调用后返回 true，\code{sent} 也按整个 chunk 增大。标签没有保留一份可供重传的未确认内容。连接留下了序号缺口，却没有自动补缺口的路径。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\draw[draw=NavyMid,fill=SoftGreen] (0,0) rectangle (7,1);
+\draw[draw=DarkRed,fill=SoftRed] (7,0) rectangle (10,1);
+\draw[draw=NavyMid,fill=SoftAmber] (10,0) rectangle (13,1);
+\node at (3.5,.5) {已确认的 8192 字节};
+\node at (8.5,.5) {缺失一字节};
+\node at (11.5,.5) {新发的 Z};
+\foreach \x/\t in {0/1001,7/9193,10/9194,13/9195}
+\node at (\x,1.35) {\t};
+\draw[redarrow] (7,-1)--(7,-.1);
+\node[anchor=east] at (6.9,-.85) {接收方还在等这里};
+\draw[vecarrow] (10,-1)--(10,-.1);
+\node[anchor=west] at (10.1,-.85) {Z 从这里开始};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+读出接收环全部内容只能释放空间，不会让 \code{rcv\_nxt} 从 9193 跳到 9194。第一条连接的 Z 刚好从 9193 开始，正常接收。第二条的 Z 从 9194 开始，连顺序判断都无法通过。这一轮没有网卡，没有丢帧，没有并发读写，仍能让调用者报告的字节数和对端可读的字节数永久分开。
+
+\begin{pitfallbox}{不能把返回成功改成“对端已经确认”}
+真正的流接口允许先在本地接受数据，随后才由对端确认。要做出这个承诺，发送方必须持有尚未完成交付的数据，并在必要时重传或报告失败。本课既没有这样的发送队列，也没有让窗口限制本次发送量。下一节先在受控的同步回环里实现短写，再讨论它距离完整发送协议还有多远。
+\end{pitfallbox}

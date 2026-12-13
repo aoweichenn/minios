@@ -1,0 +1,69 @@
+\section{把正文提前，哪些结果会变}
+
+原版第六轮出现了一个值得单独测试的性质。设 $M$ 表示重启后的 inode 已经把逻辑页零映射到 52，$D$ 表示块 52 已经存入这次的 4,096 个字节。希望对本次新增映射有 $M\Rightarrow D$。在目前的顺序里，第 5 次写足以让重放产生 $M$，产生 $D$ 却要等到第 11 次写。两者之间的间隔可以直接从代码中划出来。
+
+\subsection{只改一个分支做对照}
+
+\code{ordered} 重新解出同一个标签，仍然用 \code{checkpoint.hpp} 驱动同样的十二轮。只改 \code{mini\_write\_page} 中找不到原映射的分支。在内存里完成位图、描述符、inode 的暂存后，把之前结尾的提交调用替换成下面几行。映射已经存在时，仍然沿用原来的覆盖路径。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (!drivers::virtio_blk::write_block(pblk, buf)) {
+    journal::abort_tx();
+    return false;
+}
+return journal::commit_tx();
+\end{lstlisting}
+\end{minipage}\par
+
+注意最后的直接返回。落回分支外面的共用写入语句会让正文写两次，也会改变实验的操作总数。这次改动把一笔设备 I/O 移到了日志锁保护的区间之内。等待设备时有更多工作被挡在锁外，后面讨论顺序保证时也要把这部分代价算进去。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node at (-1.6,1.6) {原版};
+\node at (-1.6,0) {对照};
+\foreach \i/\v in {1/2,2/3,3/4,4/5,5/6,6/34,7/33,8/36,9/2,10/1,11/52}{
+\node at (\i*1.15,2.65) {\i};
+\node[draw,rounded corners,fill=SoftBlue,minimum width=1cm,minimum height=0.8cm] at (\i*1.15,1.6) {\v};}
+\foreach \i/\v in {1/52,2/2,3/3,4/4,5/5,6/6,7/34,8/33,9/36,10/2,11/1}{
+\node[draw,rounded corners,fill=SoftBlue,minimum width=1cm,minimum height=0.8cm] at (\i*1.15,0) {\v};}
+\foreach \x/\y in {5/1.6,6/0}{
+\node[draw,rounded corners,fill=SoftAmber,minimum width=1cm,minimum height=0.8cm] at (\x*1.15,\y) {6};}
+\foreach \x/\y in {11/1.6,1/0}{
+\node[draw,rounded corners,fill=SoftGreen,minimum width=1cm,minimum height=0.8cm] at (\x*1.15,\y) {52};}
+\node at (-1.6,2.65) {次序};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+每个方框写物理块号。黄色的 6 是提交记录，绿色的 52 是正文。对照组中，任何到达黄色格子并成功写完的执行，必定先成功经过绿色格子。在这个实验的模型里，失败后没有第二次机会绕过第一次写。于是能按前缀长度讨论全部情况。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r r r r X@{}}
+\toprule
+首拒序号 & 同步成功 & 重放 & 原始字节 & 文件长度 & 从文件读出的结果 \\
+\midrule
+1 & 0 & 0 & 0 & 0 & 无内容 \\
+2 至 6 & 0 & 0 & 85 & 0 & 无内容 \\
+7 至 9 & 0 & 1 & 85 & 4,096 & 全部为 85 \\
+10 & 1 & 1 & 85 & 4,096 & 全部为 85 \\
+11 至 12 & 1 & 0 & 85 & 4,096 & 全部为 85 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{第二轮，盘上有数据，文件仍然为空}
+读块 52 已能得到 \code{0x55}。但对外公布映射的日志尚未写入，位图没有为它置位，目录仍指向原来的零长度 inode。一次裸盘读取与一次按路径打开文件回答了不同的问题。检查这个性质时，允许 $D$ 已经成立但 $M$ 不成立。
+
+\paragraph{第十轮，返回成功，重启却还重放}
+对照组第 9 次已经写完块 36。同步函数接下来清除头失败，又尝试写日志超级块，也失败。\code{checkpoint\_ok} 仍然为真，调用者直接返回成功。重启依然有一份有效的提交可以重放。对比原版第 9 次，那里相同的清理失败之后还要写正文，后者会把错误传回上层。仅凭返回值，无法分辨所有阶段的进度。
+
+\paragraph{第十一轮，为什么不再重放}
+块 2 已经写成零，只有推进日志超级块序号的写失败。新内核找不到有效事务头，三个正式位置又已经更新，文件内容正确。这个读回结果没有检查下一笔事务的序号分配。若要验证日志能否连续复用，应当继续写一笔不同内容的事务，记录新序号、提交校验和再次启动时的选择。
+
+\begin{pitfallbox}{这里证明的是哪一种次序}
+两组共 24 张新盘、48 次启动。实验把成功写完的整块当作可在下一个进程中观察到，拒绝的写完全不改变镜像。它没有切断宿主机的电源，没有制造半块写，也没有让两个成功请求在持久介质上颠倒次序。CPU 的内存屏障不能替设备清空易失写缓存。要把这个推理推广到真实掉电，需要再确定设备的完成、刷新、错误和持久化语义。
+
+这里还限定只有一张新增页。若一次写三页，第一张就把内存中整个文件的新长度填进磁盘 inode，其余两张可能尚未建立映射。若覆盖已有块，读者还要考虑旧内容能否保留。单页对照程序只用于解释因果关系，未合入原始内核。
+\end{pitfallbox}

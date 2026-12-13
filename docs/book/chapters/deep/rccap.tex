@@ -1,0 +1,31 @@
+\section{还有 96 个空槽，为什么回收已经停了}
+
+\code{vmscan::init} 同时初始化两种不同资源。第一种是 128 个 \code{SwapSlot} 结构，记录是否使用、引用数、内容类型与存放位置。第二种是在启动时尝试预留的 32 张 4 KiB 原样页，共 128 KiB。实验开始前先确认启动日志确实报告了 32 张。若物理分配提前失败，可用数量还会下降。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=3cm] (s) at (0,0) {128 个逻辑槽\\每个有独立引用数};
+\node[kernnode,text width=3.4cm] (c) at (5.3,1.2) {压缩成功且有缓冲\\保存指针与长度};
+\node[hwboxnode,text width=3.4cm] (r) at (5.3,-1.2) {原样保存\\记录预留页编号};
+\node[usernode,text width=2.85cm] (heap) at (10.5,1.2) {SLUB 对象\\随使用量变化};
+\node[usernode,text width=2.85cm] (pool) at (10.5,-1.2) {32 个原样页框\\启动时已经扣除};
+\draw[vecarrow](s.east)--(c.west);
+\draw[vecarrow](s.east)--(r.west);
+\draw[vecarrow](c)--(heap);
+\draw[vecarrow](r)--(pool);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+设使用压缩缓冲的页数为 $c$，原样页数为 $r$。在这次完整预留的运行中，有 $c+r\le128$ 和 $r\le32$。两式只是必要条件。若后续没有适合的堆对象，逻辑上允许压缩也未必能安置它。
+
+\subsection{两种接近上限的填法}
+
+先看 \code{runs} 的后半。把第 $i$ 个槽存为全部由字节 $i$ 填充的页，128 个槽全部成功。压缩负载总计 $128\times34=4352$ 字节，此时再申请槽得到 $-1$。日志里累计压缩次数却为 133。前半实验已经有五次压缩成功，逐次读回后释放。当前存量可以回落，累计次数不会跟着减少。
+
+再看 \code{capacity}。它依次创建 34 张匿名页，前 33 页的相邻字节总是不同，末页全零。页 0 至 31 用完了全部原样页框。页 32 仍能取得逻辑槽，但 \code{swap\_write} 找不到可容纳它的地方，刚借来的槽又被释放。页 33 全零，理论上只需 34 字节，结果却仍留在非活动队列。这就要继续看扫描循环在哪里结束。
+
+\begin{linuxbox}{这些内容会写到哪块盘}
+Linux 6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/Documentation/admin-guide/mm/zswap.rst}{zswap 文档}说明了压缩缓存与后备交换设备的关系。这里的两种存放位置全部是客户机内存。连运行 \code{capacity} 这台客户机的命令行都没有接入磁盘。实验说明了预留和压缩怎样改变可复用页框数，不涉及写盘或重启恢复。
+\end{linuxbox}

@@ -1,0 +1,35 @@
+\section{一次换出，两次换入，页面总数守恒吗}
+
+先在日志中找出 \code{share} 的最后两行。A 恢复内容后，实验将它的第一个字节从 \code{35} 改为 \code{36}，随后才让 B 恢复。观察 B 能否得到原始版本。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+first slot_refs=1 rmap=1 rss=1/0
+both separate=1 first=36 second=35 out=1 in=2 slots=0 rmap=2
+\end{lstlisting}
+\end{minipage}\par
+
+B 的所有字节仍为 \code{35}。把两份叶项改成交换项时丢掉了原来的 COW 位，为什么两个地址空间仍能各自写入而不会相互影响？
+
+\subsection{重建叶项的权限来自哪儿}
+
+从 \code{do\_page\_fault} 的交换项分支倒着读。函数按当前 VMA 计算 R、W、X，再加上 U、V、A、D。它没有从交换项里解出 COW，也没有从已经换入的 A 页重新建立共享。每次成功换入都向伙伴系统单独申请一页，从同一份槽内容读取。因此 A 在其可写 VMA 下直接得到可写页，B 的后续读取不受这次修改影响。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+计量对象 & 它在数什么 & 本次实验结束时 \\
+\midrule
+\code{swap\_outs} & 本轮成功转换至少一项的跟踪页累计数 & 1，一页原内容被保存一次 \\
+\code{swap\_ins} & 从槽恢复到常驻页的成功次数 & 2，A 和 B 分别恢复 \\
+\code{swap\_used\_slots} & 实际仍有引用的槽数 & 0，最后一份引用已释放 \\
+\code{rmap\_entries} & 当前登记的映射关系数 & 2，两张新页各一条 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+所以 \code{swap\_outs - swap\_ins} 在这里是 $-1$。把它当作正在使用的槽数量，监控曲线就会出现负值。相反，若最后一个持有交换项的地址空间直接退出，槽归还时根本没有换入事件，两个累计量的差值又会偏大。
+
+\begin{labbox}{把顺序倒过来验证}
+设 A、B、C 都持有槽 S，B 先销毁，C 换入，A 最后解除映射。逐行写出引用数应为 3、2、1、0。期间恰好有一次实际换入。若要保证实现满足这个推导，要同时检查 \code{destroy\_user\_page\_table} 和 \code{unmap\_range\_locked} 处理无效交换项的位置，不能只审换入分支。
+\end{labbox}

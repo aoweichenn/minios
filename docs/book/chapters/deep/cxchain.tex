@@ -1,0 +1,25 @@
+\subsection{沿等待关系再多走一条边}
+把 Y 交给中间线程 M。L 先持有 X，M 拿到 Y 再等待 X，H 最后请求 Y。箭头从等待者指向能让它前进的人。
+\begin{center}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (a) at (0,0) {H，4096};
+\node[kernnode] (b) at (4.3,0) {M，1024};
+\node[warnnode] (c) at (8.6,0) {L，256};
+\draw[vecarrow] (a)--node[above]{等 Y}(b);
+\draw[vecarrow] (b)--node[above]{等 X}(c);
+\node at (0,-.85) {睡眠};
+\node at (4.3,-.85) {睡眠，持有 Y};
+\node at (8.6,-.85) {可运行，持有 X};
+\end{tikzpicture}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py chain
+weights=1024/4096/4096 owners=1/1 boosts=1/1
+chain end=256 completed=1
+\end{lstlisting}
+\end{minipage}\par
+日志按 L、M、H 的顺序打印。M 请求 X 时把 L 提到 1024。后来 H 把 M 提到 4096，M 正睡在 X 上，不能重新执行 X 的加锁循环。Y 的代码也没有沿着 M 再访问 X。所以真正能立即推动整条链的 L 仍为 1024。两把锁各自都记录了一次成功提权，却没能把最大要求传到链尾。
+
+这个排列需要 H 最后出现。若先让 H 在 Y 上等待，再让提权后的 M 竞争 X，M 在第一次比较时就可能把 4096 传给 L。只测后一种到达顺序，会以为链式传播已经具备。选择测试顺序时，应让被更新者先阻塞，再从它背后改变条件。

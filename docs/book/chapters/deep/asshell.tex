@@ -1,0 +1,91 @@
+\section{从串口的一次退格追到 VFS 的三字节文件}
+
+要验证刚才的显示路径，调用 \code{exec\_line} 就够了。要验证敲键、回显、删除、换行和下一次提示符，还得把输入真正送进 QEMU。运行 \code{python3 scripts/book\_async.py serial}。这次使用原版交互构建，四个 hart、128 MiB 内存、一份临时 4 MiB 磁盘和用户模式网卡。主机等到 \code{minios>} 出现，再逐条送命令，每次都检查回显或输出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+minios> bpf
+Mini-eBPF Map buckets: b0=4 b1=3 b2=5 b3=0
+minios> write /tmp/cli abc def
+minios> cat /tmp/cli
+abc
+minios> cat
+usage: cat <path>
+minios> exit
+[minios] Powering off via OpenSBI SRST...
+\end{lstlisting}
+\end{minipage}\par
+
+这是按屏幕效果整理的输出。实际第二行命令里，主机发的是 \code{abx}、字节 \code{0x7f}、\code{c def} 和回车。与前一节不同，原版启动先跑直方图自测，当前 Map 里是 4、3、5、0。前一节的临时内核已经关机，两个 QEMU 进程没有共用内存。
+
+\subsection{第一个分支发生在串口寄存器上}
+
+从 \code{kernel/drivers/uart.cpp} 的 \code{getc} 读起。初始化退出分频锁存访问模式后，本课串口基址是 \code{0x10000000}。\code{reg} 把基址加字节偏移转换成一个 \code{volatile u8} 引用。\code{getc} 先读偏移 5 的行状态寄存器，检查最低位。没有可读数据就返回整数 $-1$，有数据才读偏移零的接收寄存器。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+int ch = drivers::uart::getc();
+if (ch < 0) {
+    sched::sleep_ticks(1);
+    continue;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+这里 \code{int} 能同时表示所有输入字节和无数据的返回值。没有数据就睡一个 tick 再回来查，键入时刻与下一次检查之间有等待。若照搬单核实验里屏蔽定时器的办法，睡眠到期就失去了依赖的时钟推进。交互测试因此保留时钟。这条路径读输入靠轮询，后面章节再追接收中断。
+
+回显走相反方向。\code{putc} 等待状态寄存器的 \code{0x20} 位，再写偏移零的发送寄存器。同一个偏移，读和写对应不同操作。输出换行时函数还会先发送回车。主机端校验文本时去掉回车，仍保留退格序列。这也解释了为什么整段串口日志的字节数通常与屏幕上看见的字数不同。
+
+\subsection{退格改变了内存的哪一个字节}
+
+\code{run\_interactive} 有一个 256 字节数组 \code{line}。变量 \code{pos} 指向下一次可以写入的位置。记下前缀 \code{write /tmp/cli } 之后的下标为 $k$。只看从 $k$ 开始的几个字节，就能把删除过程完整复原。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+收到 & 新位置 & 数组局部内容 & 屏幕上的变化 \\
+\midrule
+\code{abx} & $k+3$ & \code{abx} & 依次回显三个字符 \\
+\code{0x7f} & $k+2$ & \code{abx} & 退一格、输出空格、再退一格 \\
+\code{c} & $k+3$ & \code{abc} & 覆盖刚才的 x \\
+空格和 \code{def} & $k+7$ & \code{abc def} & 正常回显，包括空格 \\
+回车 & $k+7$ & 末尾另写零 & 输出换行，结束本轮输入 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+退格时数组里的 x 暂时仍在。下一次可打印输入会覆盖它，若立刻回车则会把零写到它的位置。屏幕输出的三个字节是 \code{08 20 08}，测试专门匹配了这一串。输入循环只收 32 到 126 之间的可打印 ASCII，并保留一个位置给末尾零。因此直接传给 \code{exec\_line} 的制表符能被解析，交互输入阶段却不会把制表符原样留进 \code{line}。
+
+\subsection{为什么命令行里有两个词，文件里只有一个}
+
+\code{exec\_line} 再复制一份到自己的 \code{buf[256]}，强制把最后一个位置写成零。\code{tokenize} 在副本上跳过空白，记下每个词的指针，再把分隔位置改成零。\code{argv} 最多留八个指针，指向本次函数调用的栈内存。沿 \code{write} 分支可以看到如下参数。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+地址项 & 对应文字 & 使用方式 \\
+\midrule
+\code{argv[0]} & \code{write} & 和各条内建命令名比较 \\
+\code{argv[1]} & \code{/tmp/cli} & 送给 \code{fs::open}，带创建与截断标志 \\
+\code{argv[2]} & \code{abc} & 以 \code{strlen} 得到 3，作为写入长度 \\
+\code{argv[3]} & \code{def} & 已被识别，当前写分支没有使用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+命令接着调用 \code{fs::fsync} 和 \code{fs::close}。它没有把写返回值与请求长度比较，也没有根据同步结果报告失败。\code{cat} 会重新打开路径，以每次至多 255 字节读取，在返回长度处补零再用字符串格式打印。它适合查这三个 ASCII 字符。文件中间若有零字节，屏幕显示会提前截断，即便本次读出的长度更大。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py dispatch
+dispatch text=red keep=1/1/1/0
+\end{lstlisting}
+\end{minipage}\par
+
+这组实验直接传入 \code{write}、制表符、路径和 \code{red blue}，再从 VFS 读回三字节 \code{red}。接着调用缺参数的 \code{cat}、不存在的命令 \code{missing} 和 \code{poweroff}。四个返回值依次是真、真、真、假。这个布尔值控制交互循环要不要继续。光靠断言它为真，甚至分不出合法命令和拼错的命令。
+
+\begin{pitfallbox}{在临时副本里构建交互内核}
+\code{lesson-09} 的 \code{make shell} 先创建 \code{build/disk.img}，随后执行 \code{make clean}，清理目标会删除整个 \code{build}。等 QEMU 打开镜像时，刚创建的文件可能已经不存在。\code{serial} 在隔离副本中先完成带 \code{INTERACTIVE=1} 的构建，再创建磁盘，最后使用同样的设备参数启动。这样也避免误删自己工作目录里的实验盘。
+\end{pitfallbox}
+
+按 \code{exit} 后，\code{exec\_line} 返回假，外面的交互循环才调用 \code{sbi::shutdown}。原版自测能够先用 \code{poweroff} 检查这个布尔结果，然后继续运行，也是因为关机动作在外层。此时所有命令仍在内核中用函数调用实现。将来搬进独立用户进程，路径字符串、结果缓冲区和退出动作都要重新定义跨边界的传递办法。

@@ -1,0 +1,26 @@
+\subsection{一条慢读究竟慢在哪段}
+给文件对象安装一个受控回调。它记下进入时刻，反复读平台时间直到差值至少 1000，然后返回零。外层在调用 \code{fs::read} 前后各采一次，临时插桩在 \code{trace\_event} 内记录传给解释器的原始数。此时有三段可以互相校验的区间。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\draw[vecarrow] (0,0)--(12.6,0);
+\draw[fill=SoftBlue] (.3,.25) rectangle (11.9,.91);
+\draw[fill=SoftGreen] (1.7,1.22) rectangle (9.3,1.88);
+\draw[fill=SoftAmber] (2.5,2.19) rectangle (8.5,2.85);
+\node at (6,.58) {外层调用，包含事件处理};
+\node at (5.5,1.55) {传给程序的差值};
+\node at (5.5,2.52) {回调内部等待};
+\node at (10.6,1.55) {解释执行};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py boundary
+inner=1000 ctx=1090 outer=1770 hits=1
+\end{lstlisting}
+\end{minipage}\par
+本次内部等待恰好 1000，回调周边的计时覆盖 1090，调用者观察到 1770。三者满足 $1000\le T_{\rm inner}\le T_{\rm ctx}\le T_{\rm outer}$。脚本检查这个包含关系，不要求每次重现具体差值。
+
+$1770-1090=680$ 能否作为解释器开销？这部分还包含前置校验、进入与返回、采样本身、事件槽选择和计数等工作。要估算程序增量开销，需在相同输入下对比未挂接、最短返回程序、一次计数与多次计数，改变运行顺序并报告波动。单个差值不能拆掉这些贡献。

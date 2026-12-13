@@ -1,0 +1,25 @@
+\subsection{六个调用，为什么只有四个事件}
+\code{coverage} 向 VFS 读事件挂一个每次增加一次键 10 的小程序。依次执行下表中的六个动作。错误回调是实验构造的 \code{FileOps}，它合法地返回负七，目的是让“进入前被拒”和“回调自身失败”各出现一次。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X r c}
+\toprule
+序号 & 调用 & 返回 & 经过事件点 \\
+\midrule
+1 & 空文件指针传入 \code{fs::read} & $-1$ & 否 \\
+2 & 普通文件从头读十四字节 & 14 & 是 \\
+3 & 已在文件末尾再读一字节 & 0 & 是 \\
+4 & 仍在末尾，请求长度零 & 0 & 是 \\
+5 & 经合法文件对象调用测试错误回调 & $-7$ & 是 \\
+6 & 重置位置后直接调用文件读回调 & 1 & 否 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+null=-1 ok=14 eof=0 empty=0 error=-7 direct=1 hits=4 map=4
+\end{lstlisting}
+\end{minipage}\par
+若问题是“有多少次读返回正数”，答案为二。若问题是“有多少次回调真正执行”，答案为五。若问“有多少次经封装并在回调后到达事件点”，答案才是四。三个数字对应三种采样总体。
+
+最后一个直接调用用于控制覆盖范围。它让同一份文件数据在同一个内核里被读出，但没有经过那一行 \code{trace\_event}。同理，在另一个子系统观察到数据流动时，得先确认它是否经过你装探针的那层。事件数为零只能先说明这个观测点没有留下记录。

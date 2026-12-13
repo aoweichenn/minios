@@ -1,0 +1,32 @@
+\section{一个程序读过数据，页何时才回到活动队列}
+
+若你曾用带容量限制的哈希表实现 LRU，可能习惯于每次命中都把节点移到表头。普通用户指令命中有效翻译后，程序甚至没有进入内核，维护队列的 C++ 函数从哪里获得执行机会？
+
+本课让页表留下一点证据，再由扫描者集中处理。新登记的匿名物理页进入活动队列头。扫描从尾部开始。读者可以在纸上画两列，每列上面为头、下面为尾，把一个纸片按下面的规则移动。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=2.85cm] (active) at (0,0) {活动队列\\\code{active=true}};
+\node[hwboxnode,text width=2.85cm] (cold) at (5.55,0) {非活动队列\\\code{active=false}};
+\node[usernode,text width=2.85cm] (swap) at (11.1,0) {交换槽\\无常驻叶项};
+\draw[vecarrow] (active.north) to[out=53,in=127] node[above,xshift=0.35cm]{未访问，降级}(cold.north);
+\draw[vecarrow] (cold.south) to[out=233,in=307] node[below]{见到访问，清位晋升}(active.south);
+\draw[vecarrow] (cold)--node[above]{冷且可保存}(swap);
+\draw[vecarrow] (swap.south) -- ++(0,-2.2) -| node[pos=.22,below]{换入新物理页，重新登记}(active.south);
+\node[graynode,text width=2.85cm] (keep) at (-0.5,2.75) {见到访问，清位\\放回活动队首};
+\draw[vecarrow] (keep.south)--([xshift=-0.5cm]active.north);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{队列移动集中发生在登记、扫描和换入路径中}
+\label{fig:vmscan-loop}
+\end{figure}
+
+\code{read2} 是最适合检验直觉的停点。用户完成访问后 A 已为一，活动队列仍是空的。扫描器随后才有机会观察这个变化。\code{shrink\_inactive\_list(1)} 处理它，才把页移回活动头，增加 \code{lru\_promotions}。这次返回零，因为调用者要求的目标是回收一页，实际没有任何页被换出。
+
+\subsection{一次扫描不能在同一页上转圈}
+
+\code{shrink\_active\_list} 先把本轮上限固定为预算和起始活动页数中的较小值。设活动队列只有一页，A 为一，而预算是 64。若只用预算限制循环，第一页清位回到表头后立刻又成了表尾，下一步就会被降级。现在第一轮只检查一次，想观察清位以后是否有人再读，必须启动下一轮。
+
+这项限制只在一次调用内有效。外层 \code{reclaim\_pages} 在目标不足时允许紧接着再调用一次。两轮之间如果没有任何用户执行的时间，所谓第二次机会在实际时间上可能非常短。下一组实验把这个差别变成可以核对的数字。

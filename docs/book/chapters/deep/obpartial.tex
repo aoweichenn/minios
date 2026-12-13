@@ -1,0 +1,25 @@
+\subsection{失败返回后继续用旧表，能看到什么}
+新配置校验失败时，能否继续使用旧配置？打开 \code{uring\_register\_buffers}，检查每一处写。先登记 A、B，随后尝试用 C 和一个空基址替换。三个真实数组始终存活，且各有四个可打印字符。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+old      slot 0 -> aaaa    slot 1 -> bbbb
+request  slot 0 -> cccc    slot 1 -> null
+\end{lstlisting}
+\end{minipage}\par
+第二次调用返回假。马上用索引 0 从文件读 AB，再用索引 1 读 CD。若失败保留旧表，预期是 \code{ABaa}、\code{CDbb}、\code{cccc}。实际运行如下。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py partial
+accepted=0 count=2 old=aaaa/CDbb candidate=ABcc
+\end{lstlisting}
+\end{minipage}\par
+进入循环后第零项合法，于是新基址立即写入环。第一项不合法，函数提前返回。更新数量的赋值还没有发生，旧数量二仍有效，所以现役表前半来自新配置，后半来自旧配置。这段执行甚至没有并发参与。
+
+
+\begin{pitfallbox}{最容易漏掉的是重试调用者}
+若这是第一次登记且旧数量为零，第零项即使已被写入，也不会被固定请求选中。只测“空表加一个非法描述”看不到故障。要验证失败后保持原状态，先建立有效旧状态，再在更新中途失败，最后通过公开接口读取每个旧槽。不要只检查返回值和数量。
+\end{pitfallbox}
+
+本例让三个数组都保持有效，因此可以直接核对写入去向。在真实接口设计中，失败后新输入究竟由谁继续持有也必须明确，否则调用者无法决定何时回收。

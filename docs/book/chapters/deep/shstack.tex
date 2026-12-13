@@ -1,0 +1,41 @@
+\section{在纸上把三个字符串压进新栈}
+
+装载器给出的初值 \code{0x7fffeff0} 已经比栈顶低 16 字节。现在按 $i=0,1,2$ 顺序写入，每个字符串都包括最后的零。为看清末尾几位，下面省去共同的高 16 位 \code{7fff}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r l X@{}}
+\toprule
+动作 & 减少的字节 & 新位置 & 要保留的结果 \\
+\midrule
+存 \code{hello} & 6 & \code{efea} & \code{arg\_vas[0]} 指向下标 0 的字母 \\
+存 \code{red blue} & 9 & \code{efe1} & 中间空格是一字节，引号已去掉 \\
+存 \code{42} & 3 & \code{efde} & 数字作为两个字符保存 \\
+向下对齐 & 14 & \code{efd0} & 去掉低四位 \\
+存四个地址 & 32 & \code{efb0} & 三个字符串地址和一个零指针 \\
+再向下对齐 & 0 & \code{efb0} & 最终 \code{sp} 与 \code{argv} 数值相同 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \i/\addr/\val in {0/efb0/efea,1/efb8/efe1,2/efc0/efde,3/efc8/0000}{
+\node[memcell,fill=SoftBlue,minimum width=3.3cm] (p\i) at (0,-\i*1.02) {\addr\quad [\i] = \val};
+}
+\node[memcell,fill=SoftGreen,minimum width=3.7cm] (s0) at (6.7,0) {efea: hello 00};
+\node[memcell,fill=SoftGreen,minimum width=3.7cm] (s1) at (6.7,-1.02) {efe1: red blue 00};
+\node[memcell,fill=SoftGreen,minimum width=3.7cm] (s2) at (6.7,-2.04) {efde: 42 00};
+\foreach \i in {0,1,2}{\draw[vecarrow] (p\i)--(s\i);}
+\node[right=1cm of p3] {完整的 64 位零，没有目标字符串};
+\node[above=3pt of p0] {指针数组，地址递增};
+\node[above=3pt of s0] {字符串，起点递减};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+按小端读 \code{0x7fffefb8} 的八个字节，应该依次看到 \code{e1 ef ff 7f 00 00 00 00}。把它们合成的数作为地址，再读九个字节才是 \code{red blue} 和终止零。若误把指针区本身当字符串，读到的第一字节就不是 \code{r}。
+
+\begin{labbox}{回到开头的预测}
+\code{/bin/hello} 多出五个字节。三个起点都下移五字节，分别到 \code{efe5}、\code{efdc}、\code{efd9}。第一次向下对齐仍得到 \code{efd0}，指针数组的长度也没有变。两轮最后的 \code{sp} 都是 \code{0x7fffefb0}。\code{stack} 同时检查这两轮向量中的每一项和用户程序打印的文字。只看 \code{sp} 会漏掉全部字符串地址的变化。
+\end{labbox}

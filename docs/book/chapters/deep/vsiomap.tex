@@ -1,0 +1,29 @@
+\section{换到 minifs，先确定数据经过哪些缓冲区}
+
+接下来的实验在 \code{/mnt/sample} 上进行。准备阶段逐页写入 A、B、C 等重复字节，完成同步，再使该 inode 的缓存失效。读者可以从任意一个字节判断它来自哪张逻辑页。探针还会核对重开的文件确实使用同一个 inode，避免把两个缓存键误当成同一个。
+
+\begin{figure}[H]\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[hwboxnode,text width=2.4cm] (a) at (0,0) {VirtIO 块设备\\读 4 KiB};
+\node[kernnode,text width=2.2cm] (d) at (3.9,0) {驱动缓冲\\\code{g\_dma\_buf}};
+\node[usernode,text width=2.65cm] (m) at (8,1.25) {缓存页\\可再次命中};
+\node[graynode,text width=2.65cm] (s) at (8,-1.25) {临时页\\本次调用复用};
+\node[kernnode,text width=2.35cm] (z) at (12.2,0) {调用方缓冲区\\只取请求区间};
+\draw[vecarrow](a)--node[above]{DMA}(d);
+\draw[vecarrow](d)--node[above,sloped]{普通读}(m);
+\draw[vecarrow](d)--node[below,sloped]{直接读}(s);
+\draw[vecarrow](m)--(z);\draw[vecarrow](s)--(z);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{仅画出成功读取一个已有数据块的去向。查找磁盘 inode 的元数据读取另计}
+\label{fig:odirect-ra}
+\end{figure}
+
+DMA 指设备按驱动准备的地址与内存交换数据。图中设备收到的目标地址是驱动自己配置的缓冲区。读请求完成后，驱动还要把一整块内容复制给文件系统提供的目的地址。最后通用读函数才把其中需要的片段交给调用者。
+
+普通读缓存未命中时，中间目的地址是一张准备加入页缓存的页。直接读时，目的地址是这一次调用申请的临时页。两条路径在命中缓存时差异更明显。普通读命中后可以从缓存直接复制，图的左半边都不必执行。
+
+\subsection{怎样证明自己确实走了图中的路径}
+
+每次启动先检查真实的 VirtIO 设备模型已经被探测到，排除课程里的 RAM 盘后备路径。下文把 \code{mini\_read\_page} 的入口次数、\code{read\_block} 的入口次数和驱动成功复制的字节数分开记录。探针在来宾内核中调用 VFS，最后一层缓冲区也在内核中，这里没有另外测量用户地址检查或系统调用开销。

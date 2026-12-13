@@ -1,0 +1,51 @@
+\section{第二次检查之后，线程会在哪里睡着}
+
+把消费工作还给 \code{net\_napi\_thread}。\code{net::init} 创建这个内核线程，即使没有网卡，它也要承担 TCP 定时扫描。线程体内有三条回到循环开头的路。每条路都会改变下一次接收的延迟。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=5.5cm] (a) at (0,6) {清调度标志，轮询至多 64 帧};
+\node[graynode,minimum width=5.5cm] (b) at (0,4.4) {检查定时器，判断工作量};
+\node[hwboxnode,minimum width=5.5cm] (c) at (0,2.8) {允许通知，重读完成环和标志};
+\node[usernode,minimum width=5.5cm] (d) at (0,1.2) {sleep\_ticks(1)};
+\node[usernode,minimum width=4.5cm] (e) at (8,4.4) {yield};
+\node[hwboxnode,minimum width=4.5cm] (f) at (8,2.8) {再次抑制通知};
+\node[kernnode,minimum width=4.5cm] (g) at (8,1.2) {下一轮};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--node[right]{不足 64}(c);
+\draw[vecarrow] (b)--node[above]{达到 64}(e);
+\draw[vecarrow] (c)--node[above]{有工作}(f);
+\draw[vecarrow] (c)--node[right]{看起来为空}(d);
+\draw[vecarrow] (d)--(g);
+\draw[vecarrow] (f)--(g);
+\draw[vecarrow] (e.east)--++(.8,0)|-(g.east);
+\draw[dasharrow] (g.south)--++(0,-.5)-|(-3.5,6)--(a.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{先开通知再重读的理由}
+
+假设上一次轮询最后一次查环时没有工作。代码还没有把可用环的标志重新写为零，此时又来一帧。设备仍按先前的请求抑制通知，软件若立即睡眠，就要靠别的机会再来检查。先允许通知，再读 \code{used.idx} 与 \code{last\_used\_idx}，就有机会看见这一帧。若中断已经把软件标志置真，另一条检查也能使循环继续。
+
+\code{has\_pending\_rx} 检查的是设备已经写出的事实，\code{g\_napi\_scheduled} 记录的是通知路径曾经运行。两者不能彼此替代。一个中断可以对应多个完成项，一个完成项也可能已经被另一处主动调用的 \code{poll\_rx} 领取。前台的 \code{poll\_rx} 同样调用 \code{napi\_poll}，它的预算是 32。
+
+\subsection{构造最后一次检查之后的到达}
+
+\code{worker} 在单核副本里保留真实的工作线程和定时器。第一次走到即将调用 \code{sleep\_ticks(1)} 的位置时，探针只在这里多发一个 ARP 请求，再等待外部中断把调度标志置为真。此时尚未调用睡眠函数。我们刻意拉宽了这段时间，因而实验可以说明顺序，不提供这段时间自然出现的概率。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[worker] before scheduled=1 pending=1 empty=1
+[worker] after work=1 ticks=1 pending=0
+\end{lstlisting}
+\end{minipage}\par
+
+前一行 \code{pending=1} 表示完成索引不等。\code{empty=1} 却是说 \code{g\_napi\_wq.waiters} 没有登记任何条目。两者并不矛盾。把 \code{g\_napi\_wq} 的全部使用点找出来，可以找到定义、初始化和回调中的 \code{wake\_all}，找不到工作线程把自己挂到这条等待队列上的操作。
+
+再跟到 \code{sched.cpp}。\code{sleep\_ticks} 计算 \code{wake\_tick}，在 \code{g\_sleep\_lock} 保护下把当前任务放进 \code{g\_sleep\_list}，交给时钟路径处理。设备回调没有把钟表向前拨一格，也没有把已经完成的通知积攒成下次睡眠的通行证。下一轮实测经过一个节拍，取走一帧。调度延迟可能让等待跨越更多节拍，脚本要求至少一格。
+
+\begin{pitfallbox}{把定时睡眠直接改成永久等待，会丢掉哪项服务}
+同一线程还要在距离上次扫描至少五个节拍时调用 \code{tcp\_timer\_tick}。若发出的数据在网络中丢失，又再也没有入站包，永久等待会让重传停下。若要用事件减少空轮询，必须同时设计等待登记、条件重查、最早超时和退出等待的清理。也可以把重传服务拆给另一个独立运行的定时器。
+\end{pitfallbox}

@@ -1,0 +1,94 @@
+\section{调用者给了 65 个位置，为什么先返回 32 个}
+\label{sec:evbatch}
+
+申请一个含 65 项的输出数组。准备 65 根管道，每根都登记一个 ET 读端，标签就是创建顺序 0 至 64。各写入一个字节，谁也不读。用同一个数组反复查询，超时为零。先把 \code{epoll\_wait} 中两个名字相近的计数标出来。
+
+\begin{lstlisting}[language=C++]
+EpItem* candidates[32];
+usize ncand = 0;
+usize limit = max_events < 32 ? max_events : 32;
+\end{lstlisting}
+
+\code{max\_events} 是调用者允许写入的结果项数。\code{ncand} 是本轮已经搬到内核栈上的候选指针数。\code{reported} 才是经过重查后写进结果数组的项数。它们满足
+\[
+0\leq\mathrm{reported}\leq\mathrm{ncand}
+\leq\min(\mathrm{max\_events},32).
+\]
+若一轮取得任何有效项就立即返回。只看这个限制，便知道第一个返回值不会是 65。
+
+\begin{lstlisting}
+python3 scripts/book_events.py batch
+[batch] n=32 first=0 last=31 left=33
+[batch] n=32 first=32 last=63 left=1
+[batch] n=1 first=64 last=64 left=0
+\end{lstlisting}
+
+这三轮全部候选都有效。第四次返回零，事件循环已拿过 65 个标签，管道里的 65 个字节却还一个都没动。\code{candidates} 占 $32\times8=256$ 字节，调用者的数组占 $65\times16=1040$ 字节，实验将后者放在静态区。不能用 256 直接断言整个函数栈帧大小。栈帧还包括其他变量、保存区和编译器对齐。
+
+\subsection{三项持续可读，每次只交付两项}
+
+实验保留相同的管道和登记。从中选取 0、1、2，逐个用 MOD 改成 LT。重查时三根管道都还有内容，初始队列为 $[0,1,2]$。现在把 \code{max\_events} 改为 2。第一步先把 0 和 1 都取到局部数组，队列仅剩 2。两项重查都成功，按原顺序回到队尾。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X X@{}}
+\toprule
+轮次 & 调用前 & 局部批次 & 报告并回队后 \\
+\midrule
+一 & [0, 1, 2] & [0, 1] & [2, 0, 1] \\
+二 & [2, 0, 1] & [2, 0] & [1, 2, 0] \\
+三 & [1, 2, 0] & [1, 2] & [0, 1, 2] \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+运行记录中的 \code{pair=01}、\code{pair=20}、\code{pair=12} 正是这三行。把取出和回队拆成两个阶段还有个好处。若队列里只有一个一直可读的目标，调用者给了 32 个位置，同一批不会因为刚放回去就又拿出它，向应用连续交还 32 次。
+
+在这三轮里，每项都出现了两次，但无法据此证明每个连接获得相同的 CPU 时间。假设第一项需要解析一万个请求，第二项只需读一个字节。处理线程若不限制每个目标的工作量，轮到第二项前仍可能等待很久。队列的轮转和应用的工作预算各自解决一层问题。
+
+\subsection{有一个候选已经被别人读空}
+
+保持超时为零，把输入缩小为两个文件 A、B。按次序写入，等两个候选都出现。现在先用普通 \code{read} 取走 A 的全部字节。读 A 只会发送可写通知，旧的可读候选仍在队列头。B 的字节保持不动。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,minimum width=3.4cm] (a) at (0,1) {A，已读空};
+\node[usernode,minimum width=3.4cm] (b) at (0,-.8) {B，仍可读};
+\node[hwboxnode,minimum width=3.6cm] (c) at (5,1) {第一批只有 A};
+\node[warnnode,minimum width=3.6cm] (d) at (10.5,1) {重查为零，返回 0};
+\node[hwboxnode,minimum width=3.6cm] (e) at (5,-.8) {第二次才取 B};
+\node[usernode,minimum width=3.6cm] (f) at (10.5,-.8) {重查成功，返回 1};
+\draw[vecarrow] (a)--(c);
+\draw[redarrow] (c)--(d);
+\draw[vecarrow] (b)--(e);
+\draw[vecarrow] (e)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+问题发生在第一批结尾。代码只知道本轮的 \code{reported==0}，随即因 \code{timeout\_ticks==0} 返回。它没有再次检查候选表后面是否还有 B。把 \code{max\_events} 从 1 改为 2，第一批能同时看到 B，行为就会改变。第二次试验里 B 的状态与第一次完全相同。
+
+\begin{lstlisting}
+python3 scripts/book_events.py stale
+[stale] start=2 max=1 first=0 left=1 second=1 id=2
+[stale] start=2 max=2 first=1 left=0 second=0 id=2
+[stale] start=33 max=33 first=0 left=1 second=1 id=33
+[stale] start=34 max=32 first=0 left=2 second=1 id=34
+\end{lstlisting}
+
+第三行专门排除了“调用者给的数组太小”这个解释。明明有 33 个位置，前 32 个候选全部失效，最后一个仍然留在下一批。第四行在下一批又放了一个过期项，说明重查时确实可以跳过前面的失效登记。
+
+\subsection{改动一行以后，最坏要查多少次}
+
+在单核、遍历期间没有新生产者的对照版中，只有本轮取过候选、却没有得到任何结果时，才立即进入下一轮。如果连一个候选也没取到，就按原约定返回零。这个分支仍在有结果就返回的判断之后。
+
+\begin{lstlisting}[language=C++]
+if (timeout_ticks == 0) {
+    if (ncand) continue;
+    return 0;
+}
+\end{lstlisting}
+
+四组对照都得到 \code{first=1 left=0 second=0}。当所有候选都过期时，这段循环是否会永远转下去？在给定前提下，一项重查失败就不会回队。每次继续之前至少取走一项，初始长度 $K$ 是严格下降量的上界。令 $b=\min(\mathrm{max\_events},32)>0$，全部过期时最多检查 $K$ 个目标，进入 $\lceil K/b\rceil$ 个非空批次，再检查一次空表。
+
+若有并发生产者不断补入新候选，上面的下降条件就消失了。更一般的方案可以给本轮处理划出一份有限集合，让新通知留到下一轮，同时保证本轮仍有效的项不会被忘掉。还要处理正在处理的项又收到通知的情况。这个问题正是后文阅读 Linux 的临时扫描链表时需要带上的。

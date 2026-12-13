@@ -1,0 +1,18 @@
+\subsection{补一份文件引用，谁负责最后归还}
+\code{lifetime} 专门测试提交时没有被自动接管的一种对象。应用先显式调用 \code{fs::file\_get}，再提交固定读。马上用 \code{fs::close} 归还原来的一份持有权，留下额外那份，随后才处理请求。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py lifetime
+queued=2 remaining=1 after=1 text=CDEFG
+\end{lstlisting}
+\end{minipage}\par
+提交后仍为二，关闭原持有权后为一。收到完成记录后仍为一，说明本次处理没有自动消费那份额外引用。先销毁环，再由持有者归还最后一份。实验全程保留合法引用，没有用失效指针碰运气。
+
+\paragraph{若要让环自动持有引用}
+在 SQE 对其他执行者可见之前取得文件引用。入队失败时由提交方撤销。入队成功后，正常执行、负返回、因前项失败而跳过执行三条路径，都应由请求处理方在不再需要文件时释放。若销毁过程允许仍有未取的 SQE，就需要专门的清理循环。不能只在 \code{execute\_sqe} 的成功分支里放一个 \code{file\_put}。
+
+
+\begin{labbox}{故意让不同阶段失败}
+用四条请求测上述设计。第一条正常，第二条执行失败，第三条因连接取消，第四条从未被处理就进入关闭流程。让四条都使用同一个始终另有持有者的测试文件。记录发布次数、撤销次数和最终计数。每个成功转交的引用都应恰好归还一次。再测提交时队列已满的情况，确认失败不会平白增加引用。
+\end{labbox}

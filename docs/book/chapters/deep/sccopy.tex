@@ -1,0 +1,55 @@
+\section{清零 96 MiB 时，一条循环能处理几个字节}
+
+在 \code{kernel/lib/string.cpp} 里找 \code{memset}。本课每次处理一个八字节整数之前，先用单字节写把地址移到八字节边界。中间按整字写，最后再处理不足八字节的部分。页描述符数组恰好页对齐，长度也向页的倍数取整，头尾两段都不需要执行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u64 word = static_cast<u64>(byte);
+word |= word << 8;
+word |= word << 16;
+word |= word << 32;
+auto* p64 = reinterpret_cast<u64*>(p);
+usize words = count >> 3;
+for (usize i = 0; i < words; ++i) {
+    p64[i] = word;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+若 \code{byte} 为 \code{0x5c}，经过三步扩展，低位依次变成 \code{5c5c}、\code{5c5c5c5c}，最后整个双字的每个位置都是同一种图案。对 96 MiB，循环体处理 $100{,}663{,}296/8=12{,}582{,}912$ 个整字。写入量仍然是 96 MiB。这条算式能说明源代码中循环次数的变化，不能直接换算为八倍的启动速度。
+
+\subsection{两个指针怎样一起对齐}
+
+\code{memcpy} 同时读和写，遇到一个新问题。若源地址最低三位为 3，目标为 5，每处理一个字节两者都增加一，差值模 8 始终是 2。目标刚好对齐时源地址仍然不对齐。只有它们开始时对 8 的余数相同，才有机会一起对齐。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r X@{}}
+\toprule
+源余数 & 目标余数 & 长度 & 本课对 27 字节及短输入的处理 \\
+\midrule
+0 & 0 & 27 & 直接复制三个双字，剩三个字节 \\
+3 & 3 & 27 & 先移五个字节，再复制两个双字，最后六字节 \\
+3 & 5 & 27 & 两端不能同时对齐，全部留给单字节路径 \\
+7 & 7 & 1 & 对齐前就已处理完毕，整字次数为零 \\
+6 & 6 & 0 & 不应触碰任一目标字节 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+判断式把两个地址异或再与 7 做按位与。结果为零，恰好意味着低三位相同。这个判断不要求二者最初就已对齐，也不改变 \code{memcpy} 对源和目标范围不重叠的要求。
+
+\subsection{如何检验没有多写尾巴}
+
+\code{docs/labs/scale/ram.hpp} 里准备了两个按八字节对齐的 64 字节数组。源数组预先依次填入 1 到 64，每轮先把目标全部设成 \code{0xaa}。源起点和目标起点分别遍历 0 到 7，长度遍历 0 到 48。对每一种组合，复制后检查全部 64 个位置，随后把同一目标区间改填 \code{0x5c} 再查一遍。两个操作的区间之外都必须仍是 \code{0xaa}。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+copy+fill cases=3136
+\end{lstlisting}
+\end{minipage}\par
+
+$8\times8\times49=3{,}136$。故意包含长度零、刚好八字节和只差一个字节的样本，可以检验对齐循环、整字循环和尾循环之间的边界。若测试只检查目标区间中的内容，即便某轮额外写出一个双字也可能过关。
+
+\begin{pitfallbox}{这份验证覆盖的是本次构建的结果}
+指针对齐只解决一类问题。把任意对象的存储转换成 \code{u64*} 再解引用，还要考虑 C++ 的对象生命期、类型访问规则和编译器采用的别名假设。通过这些输入并不等于得到了可移植的标准库实现。若更换优化选项，值得把探针和最终机器码一起重查。
+\end{pitfallbox}

@@ -1,0 +1,93 @@
+\section{一次写四个字节，缓存为什么要取两页}
+
+令空文件的偏移为 49,150，然后写入 \code{ABCD}。先把它当作数组下标题。若页大小是 4,096，数组中的位置 $x$ 属于第 $\lfloor x/4096\rfloor$ 页，页内下标是 $x\bmod4096$。两者从零开始。每次只拷贝到当前页的末尾，剩余的交给下一次循环。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c r c r c c X@{}}
+\toprule
+轮 & 进入偏移 & 页号 & 页内偏移 & 剩余 & 本轮 & 退出偏移 \\
+\midrule
+1 & 49,150 & 11 & 4,094 & 4 & AB & 49,152 \\
+2 & 49,152 & 12 & 0 & 2 & CD & 49,154 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在 \code{pc\_file\_write} 里，\code{chunk} 取本页剩余长度与调用者剩余长度的较小者。每轮 \code{get\_page} 成功以后，数据先拷入 \code{data\_pa} 指向的 RAM，再标脏、放引用、推进偏移、按需增大内存 inode 的 \code{size}。假设第二轮分配页失败，循环里的 \code{break} 会让它返回 2。调用者要从 C 继续，重发整个字符串会把 AB 再写一次。
+
+\begin{hwbox}{页号相同，身份也相同吗}
+缓存用“内存 inode 对象与文件页号”识别一页。程序的地址空间、File 的偏移、磁盘物理块号都不在这个键里。同一个文件由硬链接打开，两个游标可以独立前进，写入仍可通过同一缓存页被另一个打开者看到。不同文件系统里数值同为 2 的 inode 也不会因为数字相同就共享一页。
+\end{hwbox}
+
+\subsection{一个对象为什么要嵌两根链}
+
+在 \code{CachedPage} 定义里找到 \code{inode\_link} 和 \code{lru\_link}。一个回答“文件里有哪些页”，一个回答“内存紧张时先问哪一页”。下面把缓存临时缩成三页，按顺序读 A0、A1、B0，每次都立即释放引用，再去命中 A0。左端是全局最近使用的一端。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \y/\a/\b/\c in {0/B0/A1/A0,-1.3/A0/B0/A1,-2.6/B1/A0/B0}{
+\node[kernnode,minimum width=2cm] (a) at (4,\y) {\a};
+\node[kernnode,minimum width=2cm] (b) at (7,\y) {\b};
+\node[kernnode,minimum width=2cm] (c) at (10,\y) {\c};
+\draw[vecarrow] (a.east)--(b.west);
+\draw[vecarrow] (b.east)--(c.west);
+}
+\node[anchor=east] at (2.5,0) {三次未命中};
+\node[anchor=east] at (2.5,-1.3) {再读 A0};
+\node[anchor=east] at (2.5,-2.6) {再读 B1};
+\node[anchor=west] at (11.4,0) {A 的页链为 0、1};
+\node[anchor=west] at (11.4,-1.3) {A 的页链仍为 0、1};
+\node[anchor=west] at (11.4,-2.6) {A 的页链只剩 0};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+命中只调整全局链。新页插入时，文件链用 \code{push\_back}，全局链用 \code{push\_front}。这解释了后面两个容易混淆的顺序。回写一个文件按该文件缓存页的插入顺序挑选，内存回收从全局链尾往前找。若 A1 仍被持有，最后一轮会跳过 A1，选择 B0。
+
+查找本身也有成本。在同一文件中依次读入 $n$ 个新页且没有淘汰时，第 $j$ 次未中会检查已有的 $j-1$ 项，总比较次数为 $n(n-1)/2$。即使后端很快，64 次也有 2,016 次页号比较。只用 LRU 命中率评估这条路径会忽略持锁扫描所花的时间。
+
+\subsection{把设备换成只会计数的回调}
+
+如果直接跑一次 \code{fsync}，看到它返回成功，很难知道写了多少页。\code{docs/labs/storage/cache.hpp} 给合成 inode 装上两个函数。读回调允许使用已经清零的内存，写回调每次加一并按实验开关返回成功或失败。仍由真实 \code{page\_cache.cpp} 决定选谁、何时释放。这组实验没有把文件内容写入磁盘。
+
+\begin{lstlisting}
+python3 scripts/book_storage.py cache
+[pin] cached=65 dirty=65 reclaimed=0
+[batch] ok=1 calls=64 dirty=1
+[batch] ok=1 calls=65 dirty=0
+[fail] calls=67 counted=66 cached=0 dirty=0
+[miss] cached=2 outer=9 next=0
+\end{lstlisting}
+
+先只看前三行。把目标容量设成与 \code{fs::init} 一致的 64，依次取得 65 页，一直持有所有引用。每页标脏两次。\code{mark\_dirty} 只在状态由干净转为脏时加一，所以统计是 65。插入第 65 页之前，淘汰循环找不到 \code{refcount == 0} 的候选。比较淘汰前后的总数，发现没有进展就退出循环，随后仍然插入新页。此时即使请求收缩到零，也只能回收零页。
+
+放掉全部引用，执行两次 \code{sync\_inode}。每次在锁内只收集最多 64 个脏页，加引用，然后到锁外逐页调用写回调。循环走完就返回这批的结果。第一次 64 次调用全部成功，第 65 页仍脏。第二次才清完。正常小文件例子中，缓存目标和单批长度碰巧一样，容易掩盖这个差别。
+
+\begin{labbox}{为什么不直接把 64 提到 128}
+把实验中的页数换成 129 就会重新遇到同一个问题。另一种做法是开始时界定本次同步负责的页集合，分批推进游标，同时记录失败。若总从头扫描，第一页反复失败会占用批次，持续写入也可能使同步永不结束。请先写清返回成功要满足的条件，再设计一轮结束的判断。
+\end{labbox}
+
+\subsection{回写失败后，谁还持有唯一的新版本}
+
+现在缓存仅剩一个脏页，后端强制返回失败。先请求显式同步，再要求把缓存缩到零。把两条分支各自对元数据的修改按顺序画下来。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+时点 & \code{sync\_inode} & \code{evict\_one\_lru\_locked} \\
+\midrule
+选择时 & 增加引用，页仍挂在两条链上 & 两条链都摘除，缓存数减一 \\
+调用前 & 脏位仍为真 & 清脏位，减少脏页数，回写计数加一 \\
+回调失败 & 保留脏位，汇总为失败 & 丢弃返回值，释放物理页和对象 \\
+调用后 & 降低引用，原页还可重试 & 缓存已找不到原页 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+前一节已有 65 次成功。第 66 次是显式同步，失败后 \code{writebacks} 还是 65。第 67 次来自淘汰，回调同样失败，计数却变成了 66。此时 \code{dirty\_pages == 0}。如果这个脏页上恰好存着尚未写出的订单记录，磁盘上依旧没有那条记录。监控图只显示脏页数下降，会把数据丢失画成成功。
+
+\paragraph{如何把错误带到调用者}
+写回期间继续以原键保留这个页，在锁内标记正在写回并持有引用。成功后才允许回收。失败要留下能重试的数据和可查询的错误，回收器要能跳过这一页或报告本轮没有进展。只给回调结果加一个断言就把一次可恢复的设备错误升级成了整机停机。
+
+还有一个容易忽略的上下文变化。淘汰路径用 \code{unlock\_irqrestore(true)} 临时放锁。若上层进入时关着中断，常数 true 可能在 I/O 期间改变这个前提。返回外层最终恢复了原状，也无法消除中途的窗口。检查时要标出每层保存的中断状态、是否持有别的锁，以及下层会不会再进入缓存。

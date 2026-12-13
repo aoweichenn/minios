@@ -1,0 +1,199 @@
+\section{跟着 miniOS 走完一次分离与一次复用}
+\subsection{开始时有几份地址空间，几份数据}
+\code{mm\_clone\_cow} 先创建新的 \code{MmStruct}。持有源地址空间锁时，复制映射游标、堆边界、常驻页和换出页的账本，并记下需要考虑的 CPU 掩码。之后按区域逐一建立新的 \code{VmArea}，保持原来的起点、终点和标志。父子以后可以各自改变区域，而不用改同一个区域对象。
+
+现在进入 \code{kernel/mm/sv39.cpp} 的 \code{clone\_user\_cow}。只跟普通 4 KiB 用户叶项。对原先可写的项，先清除源 W 并设置软件 COW 位。由更新后的源项提取物理地址和标志，给共享页增加引用，再把它映射到目标地址空间。同一个物理页在两边都暂时只读。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (pa) at (0,1.6) {父 A，只读};
+\node[kernnode] (pb) at (0,-1.6) {父 B，只读};
+\node[usernode] (ca) at (11,1.6) {子 A，只读};
+\node[usernode] (cb) at (11,-1.6) {子 B，只读};
+\node[graynode] (a) at (5.5,1.6) {\code{0x808bb000}};
+\node[graynode] (b) at (5.5,-1.6) {\code{0x808a2000}};
+\draw[vecarrow] (pa)--(a);
+\draw[vecarrow] (pb)--(b);
+\draw[vecarrow] (ca)--(a);
+\draw[vecarrow] (cb)--(b);
+\node at (5.5,.65) {17，85};
+\node at (5.5,-.65) {34};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+图里有两个地址空间、四条有效用户映射、两张数据页。若父子各自用常驻页数描述这段区域，两者都能见到两张页。把两个数直接相加得到四，物理数据页却只占两张。页表自身和内核栈还要另外计费。
+
+\subsection{哪一步把新的共享者告诉了回收器}
+在 \code{mm\_clone\_cow} 里继续向后读。完成页表克隆后，它再次遍历目的地址空间的区域，只处理这里关心的普通匿名区域。逐页寻找有效的 L0 项，调用 \code{vmscan::rmap\_add} 登记页、目的地址空间和虚拟地址之间的关系。
+
+为什么已经有 \code{buddy::get\_page} 还要做这件事？引用数回答“这张页还能不能归还”，反向映射回答“想回收这张页时要去哪些地方找表项”。即使引用数非常准确，也不能从整数 2 还原出两个 \code{mm} 指针和各自的 VA。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+关联方向 & 已知输入 & 此时可以找到的结果 \\
+\midrule
+父页表 & 父根和 A 的 VA & 原页 P 的物理页号 \\
+子页表 & 子根和 A 的 VA & 同一张 P \\
+引用记录 & P 的页描述符 & 缺页路径稍后读取到的引用数 \\
+反向映射 & P 和回收管理结构 & 应当检查的父、子两处映射 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{一个可以继续测的成本}
+若区域非常稀疏，逐个 \code{PAGE\_SIZE} 增加 VA 的循环可能走过许多空洞。设一个合法区域长 64 MiB，只有首尾两页实际驻留。按本段逐页查找的算法，要考察 $64\times256=16384$ 个位置，尽管最后只为两个有效项增加反向映射。不要将“只共享两张物理数据页”误读成“创建过程只做两次常数时间操作”。这是对该循环的推算，未包括建表、CPU 同步和调度。
+
+\subsection{修改了父表，谁负责撤掉旧写权限}
+父进程在创建子进程之前确实写过 A，处理器可能已经缓存可写翻译。现在内存中的父表改成只读。若 CPU 仍沿用原来的写权限，父进程下一次写就可能绕开写保护异常，直接改动双方共享的内容。
+
+在 \code{clone\_user\_cow} 的成功尾部，课程内核执行本地 \code{sfence\_vma}。回到 \code{mm\_clone\_cow} 后，再沿 \code{tlb\_shootdown\_mask} 检查此前留存的父地址空间 CPU 掩码。把这两处动作放在同一条时序上，才能说明旧权限何时失去效力。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {收紧源 PTE};
+\node[kernnode] (b) at (4,0) {本核翻译同步};
+\node[graynode] (c) at (8,0) {处理相关 CPU};
+\node[usernode] (d) at (12,0) {返回子地址空间};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+
+\begin{labbox}{为什么只读子进程那一轮尤其有用}
+写版本中，子进程在父进程恢复执行以前已经脱离了原页。只读版本则始终共享到退出。两轮父进程都要在 \code{parent\_write} 处触发一次写保护异常。若某轮看不到这次异常，先查写前 PTE，再查此前有没有执行权限升级或翻译同步，最后核对 PC 过滤。父进程最终写入 68 并不能独立说明它走过了写保护路径。
+\end{labbox}
+
+
+限于单核和固定等待顺序，本轮没有实际展示一个远端 CPU 在收紧权限期间继续运行。要验证远端同步需要把第 5 章的跨核实验与这里的权限变化组合起来，并清楚地区分发送、远端执行和确认。
+
+\subsection{子进程第一次写，旧引用数为二}
+现在对照 \code{pairs.txt} 的第一组。子进程目标指令地址 \code{0x400000a0}，故障数据地址 \code{0x50000000}。有效叶项带有课程内核的 COW 位，因此在 \code{mm::do\_page\_fault} 走 Case 2。临时副本在读取引用数后打印一行，在实际完成整页复制后再打印新页地址。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[cow] va=50000000 old=808bb000 refs=2
+[cow] copied=80898000
+\end{lstlisting}
+\end{minipage}\par
+此处代码读取旧页描述符的 \code{refcount}。大于一时申请新页。它没有要求分配器先清零，因为下一步要用 \code{memcpy} 覆盖全部 \code{PAGE\_SIZE} 字节。复制期间旧页还有效，子页表也尚未改到新位置。复制完成后，根据旧标志清掉 COW，加入 W 和 D，再替换叶项。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+阶段 & 父 A & 子 A \\
+\midrule
+进入缺页 & P，只读，17 与 85 & P，只读，17 与 85 \\
+页复制完成，尚未改表 & P，内容不变 & 仍指向 P，另有新页等待安装 \\
+改表后，存储尚未重试 & P，内容不变 & 新页可写，仍为 17 与 85 \\
+\code{child\_done} & P，内容不变 & 新页可写，变为 51 与 85 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+中间两行是根据源码顺序推导的瞬间。实验直接暂停在首尾两侧，另有两行内核打印。代码还会从旧页撤销子反向映射、归还这个旧引用、给新页加反向映射，并完成本地翻译同步。父表没有跟着变回可写。我们在同一窗口重走父根，读到的仍是 \code{0x2022edd3}。
+
+\subsection{为什么引用数是二却不能推论全局映射数量}
+在这次受控运行里，A 刚由父进程分配，随后给子进程共享，引用变化与两处映射对应。把相同推理推广到其他内核对象之前，先找所有能够取得引用的路径。文件缓存、临时持有和被登记的缓冲区都可能有自己的寿命。一个计数器未必只为用户页表服务。
+
+为看清这一点，先给课程内核画一份局部的引用收支表。只列本轮 A 的旧页 P 和子进程新页 C。每行记当前状态，分配带来的初始引用也算在内。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c X}
+\toprule
+时刻 & P & C & 持有者变化 \\
+\midrule
+创建前 & 1 & 无 & 父映射使用刚分配的 P \\
+复制用户映射后 & 2 & 无 & 子映射增加 P 的引用 \\
+分配 C，尚未换页 & 2 & 1 & 新页已经取得，P 仍为复制源 \\
+撤掉子对 P 的引用 & 1 & 1 & 父保留 P，子使用 C \\
+等待回收完成 & 1 & 释放 & 子地址空间退出使用 C \\
+父写入后 & 1 & 无 & 父仍使用 P \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这里直接读到的是两个写故障时的 2 和 1。其他行靠分配、\code{get\_page}、\code{put\_page} 和销毁路径核算。若要证明每一个过渡值，应在这些位置增加按页号和分配代次过滤的记录。物理页被释放后可能立刻重新分配，直接在后面读一个相同页号的引用数，可能读到的是新对象。
+
+\subsection{子进程退出，父进程如何知道可以继续}
+父进程曾把子 PID 交给 \code{wait\_pid}。在第 20 课的 \code{kernel/sched/sched.cpp} 中，等待者检查目标任务是否处于 Zombie，且 \code{on\_cpu} 已经为假。为什么要有两个条件？任务已经决定退出，仍可能正在使用自己的内核栈收尾。只有退出状态，不能证明那个执行流已经离开栈。
+
+本实验只有一个等待者。它取得退出码，从全局任务链移除目标，清理描述符表、地址空间和内核栈，释放任务对象，再把状态交还给用户程序。若还没满足条件，它会让出 CPU 并重试。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+用户看到的事件 & 写版本 & 只读版本 \\
+\midrule
+子进程准备退出 & A 已经换为 C & A 仍在使用 P \\
+等待者清理子地址空间 & 归还 C 的引用 & 归还 P 的子引用 \\
+父进程重新执行用户代码 & P 只剩父进程持有 & P 同样只剩父进程持有 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这个差异很重要。写版本中，P 变成只有父引用的时刻，早在子进程写保护处理内部就已经发生。只读版本则要等到子进程的这份映射被清理。两条路径在 \code{parent\_write} 收敛，父进程看到同一份旧数据、同样的只读权限和同样的引用数。
+
+
+\begin{pitfallbox}{等待成功与改表是两件事}
+清掉某个共享者的引用，不等于主动回到其余每张页表去恢复 W。实验中的 B 也只剩父进程持有，但到最后仍然只读。下一次确实有人写它时，才需要再决定能不能恢复权限。
+\end{pitfallbox}
+
+
+\subsection{父进程也缺页，为何没有第二次复制}
+回到样本，父进程的 \code{parent\_write} 停在 \code{0x4000006c}。同一条用户存储重试成功后，\code{parent\_done} 位于 \code{0x40000070}。只隔一条指令，中间却可能执行了整条内核缺页路径。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+parent_write   A=0x808bb000/0x2022edd3   data=(17,85,34)
+[cow] va=50000000 old=808bb000 refs=1
+parent_done    A=0x808bb000/0x2022ecd7   data=(68,85,34)
+\end{lstlisting}
+\end{minipage}\par
+以上把串口打印放回对应的停点之间，省略了 B 的原始叶项。实际脚本先输出停点，再统一读串口。不能按两个输出文件拼接后的行号判断事件发生顺序。
+
+读到引用数为一后，Case 2 的另一条分支直接在原有表项上撤掉软件标志，恢复 W 和 D。新旧页号均为 \code{0x808bb}。因为物理对象没换，不需要给新页增加反向映射，也不用归还旧页引用。两条分支最终都会做翻译同步并递增 \code{cow\_faults}。
+
+\begin{center}\small
+\begin{tabular}{l r r r}
+\toprule
+写版本，限目标 A & 写保护异常 & 整页复制 & 用户写入字节 \\
+\midrule
+子进程 & 1 & 1 & 8 \\
+父进程 & 1 & 0 & 8 \\
+合计 & 2 & 1 & 16 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+把“发生了两次 COW 异常”换算成“复制了 8192 字节”，在这次实验中就多算了一倍。把最末一行 \code{cow=1} 当成全系统的复制次数，也只是恰巧撞上同一个数字。
+
+\subsection{交叉核对三种计数}
+打开 \code{kernel/proc/syscall.cpp}，找到 \code{parent\_cow} 的赋值位置。内核在等待用户父任务退出并离开 CPU 后，从该用户任务的 \code{mm} 中取得统计，然后才回收这个任务。被统计的是运行本实验的父地址空间。子地址空间中的 \code{cow\_faults} 没有在这里累加进来。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c X}
+\toprule
+记录 & 子写 & 子只读 & 统计范围 \\
+\midrule
+\code{demand\_faults} & 2 & 2 & 父进程最早写 A、B 的匿名分配 \\
+\code{parent\_cow} & 1 & 1 & 父进程等待之后对 A 的写保护处理 \\
+子目标存储缺页 & 1 & 0 & 当前用户 ELF 的 \code{child\_write} 位置 \\
+父目标存储缺页 & 1 & 1 & 当前用户 ELF 的 \code{parent\_write} 位置 \\
+\code{copied} 打印 & 1 & 0 & 临时插桩所覆盖的整页复制分支 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+
+\begin{labbox}{只给出一行 PASS，能回答什么}
+拿到“父按需缺页为二，父写时复制故障为一”的结果。能否确认子进程做过写入？不能。表中两次运行的这两项完全相同。补一条按子 PC 过滤的异常日志，可以在本例中区分这两个版本。若再把范围扩大到下文仍在登记的 Linux 页，子进程即使写也可以没有这个异常，到时必须检查指令与写后数据。
+\end{labbox}
+
+
+回头看第 7 章的首次 COW 实验。先记录异常，再对比旧页和新页，最后回到计数器归属。三个角度在这里互相核对，也说明为什么内核实验很少能靠最后一行输出完成。

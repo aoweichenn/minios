@@ -1,0 +1,21 @@
+\section{沿 Linux 6.6 追踪同一次程序替换}
+
+读 Linux 源码时不妨把窗口分成两列。左列固定本课的 \code{do\_execve}，右列按问题换文件。两边都要安排新程序第一次执行的位置，却未必在同一函数、同一阶段完成。
+
+\subsection{何处开始承担不可恢复的失败}
+
+先看 \href{https://github.com/torvalds/linux/blob/v6.6/fs/exec.c\#L1185}{fs/exec.c 的 begin\_new\_exec}。在 \code{linux\_binprm} 上寻找 \code{point\_of\_no\_return}。它被置位后，后续步骤还有可能出错。例如整理线程组、取消异步活动、处理文件表共享。这说明不可恢复的边界可以早于实际的页表切换。分析时应问“现在还能否回到原进程原先的执行状态”，而非只查有没有写硬件寄存器。
+
+\subsection{新程序得到哪些文件}
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/kernel/fork.c\#L1683}{copy\_files} 看创建任务时如何决定共享文件表或复制文件表。再到 \href{https://github.com/torvalds/linux/blob/v6.6/fs/file.c\#L358}{dup\_fd} 看已有文件如何增加引用。对应本课前一节，两张独立表完全可以指向相同的打开文件对象。
+
+接着回到 \href{https://github.com/torvalds/linux/blob/v6.6/fs/exec.c\#L1256}{do\_close\_on\_exec 的调用点}。程序替换时还有按描述符选择关闭的步骤。如果在前面的共享偏移实验里引入这个机制，并给 fd 3 标上执行时关闭，读者程序就不再能依赖原来的槽 3。本课不会自动执行这一步。
+
+\subsection{谁把 argc 放到哪里}
+
+看 \href{https://github.com/torvalds/linux/blob/v6.6/fs/binfmt_elf.c\#L312}{create\_elf\_tables}，沿着向初始栈写入个数、参数指针、结束零和环境指针的代码前进。继续向下还有辅助向量。再打开 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/kernel/process.c\#L107}{RISC-V 的 start\_thread}，找保存状态、入口 PC 与用户栈指针的赋值。不要把普通 C 函数的传参规则直接当作任意 ELF 的进程入口规则。minios 在内核与自编译的入口函数之间另约定了 \code{a0}、\code{a1}。
+
+\subsection{两个线程都在等，谁可以取走结果}
+
+在 \href{https://github.com/torvalds/linux/blob/v6.6/kernel/exit.c\#L1033}{wait\_task\_zombie} 中先找 \code{WNOWAIT} 分支，它允许取得信息并保留后续等待机会。再找普通回收路径中的 \code{cmpxchg}，观察它要求对象原来处于哪种状态。要使任务状态转换只有一个获胜者，和要使读者在访问期间持有有效引用，是两项不同的协议。把它们逐一对照本课的全局任务链、状态锁与离核标记。

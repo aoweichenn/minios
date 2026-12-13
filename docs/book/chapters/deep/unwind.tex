@@ -1,0 +1,82 @@
+\section{栈回溯里消失的一次调用}
+\label{sec:unwind}
+同一个测试在两次构建里分别打印三行和四行回溯。两次构建都开了 \code{-fno-omit-frame-pointer}，两个探针函数也都加了 \code{noinline}。先别急着查越界写。读一眼函数的最后三条指令，就能做出有根据的预测。
+
+\subsection{先给返回地址找一个主人}
+在 \code{lesson-01} 里，\code{kmain} 调用中间探针 \code{backtrace\_probe\_mid}，中间探针调用 \code{backtrace\_probe\_leaf}，后者调用 \code{lib::dump\_stack}。以下简写为 \code{mid}、\code{leaf}、\code{dump}。按源码，一共有三次调用。再往上，启动汇编还调用了 \code{kmain}。如果每一次都建立并保留常规帧，\code{dump} 开始回溯时应当读到四个返回地址。
+
+注意第 0 行的含义。回溯从 \code{dump} 自己的帧指针起步。这个帧顶部的 \code{ra} 表示 \code{dump} 将来返回的位置，因此它指向调用者的代码。把这个数当成 \code{dump} 的入口地址，会让每一行的归属都错一层。
+\begin{lstlisting}
+tail allowed
+  #0: ra=0x000000008020135c fp=0x0000000080208fb0
+  #1: ra=0x0000000080200ee2 fp=0x0000000080208fc0
+  #2: ra=0x0000000080200050 fp=0x0000000080209000
+\end{lstlisting}
+从低地址向高地址检查，帧指针分别增加了 16 和 64 字节。最后一行的返回地址恰好对应第 2 章学过的启动调用。哪次调用不见了？
+
+\subsection{一条不写 ra 的跳转}
+下面是脚本截取的第一份 \code{leaf} 反汇编，省略机器码和符号修饰。
+\begin{lstlisting}
+80201364   addi sp, sp, -16
+80201366   sd   ra, 8(sp)
+80201368   sd   s0, 0(sp)
+8020136a   addi s0, sp, 16
+8020136c   li   a0, 16
+8020136e   ld   ra, 8(sp)
+80201370   ld   s0, 0(sp)
+80201372   addi sp, sp, 16
+80201374   j    0x80200bc2
+\end{lstlisting}
+序言的确建立了帧。\code{li a0,16} 准备的是 \code{dump} 的最大回溯层数。紧接着三条指令把 \code{ra}、\code{s0}、\code{sp} 都恢复成刚进 \code{leaf} 时的值。最后的无条件跳转没有写入新的链接地址。于是 \code{dump} 开始时 \code{ra} 已经指向 \code{mid}，\code{dump} 结束时直接回到 \code{mid} 中继续执行。
+
+编译器能这样做，是因为 \code{leaf} 调用 \code{dump} 之后就可以立即返回。\code{noinline} 限制的是把函数体展开到调用位置的优化。这里仍然保留独立的 \code{leaf} 入口，发生的是尾调用优化。把断点设在 \code{0x8020136c} 和 \code{dump} 入口，两个位置都可能命中，但只有第一个位置还保留着 \code{leaf} 的帧。
+
+\subsection{改变一行源码，先预测多出来的两个数}
+脚本第二次构建在 \code{leaf} 的 \code{dump\_stack()} 后加一行空的扩展汇编。这个写法用于观察当前编译器的代码生成结果。不同工具链下应直接检查产物。
+\begin{lstlisting}[language=C++]
+lib::dump_stack();
+asm volatile("" ::: "memory");
+\end{lstlisting}
+空模板本身没有产生机器指令。这次编译器保留了调用后的控制流，关键差异如下。
+\begin{lstlisting}
+8020136e   855ff0ef   jal  0x80200bc2
+80201372   60a2       ld   ra, 8(sp)
+80201374   6402       ld   s0, 0(sp)
+80201376   0141       addi sp, sp, 16
+80201378   8082       ret
+\end{lstlisting}
+先遮住下表。第一，\code{jal} 是四字节指令，写入链接寄存器的地址为 \code{0x8020136e + 4}。第二，进入 \code{dump} 时 \code{leaf} 多占 16 个字节，新的帧指针比上一次第 0 行小 \code{0x10}。把这两个预测与输出比较。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r l l X}
+\toprule
+深度 & \code{ra} & \code{fp} & 从该帧返回后会去哪里 \\
+\midrule
+0 & \code{80201372} & \code{80208fa0} & \code{leaf} 中恢复 \code{ra} 的指令 \\
+1 & \code{8020135c} & \code{80208fb0} & \code{mid} 中调用 \code{leaf} 之后 \\
+2 & \code{80200ee2} & \code{80208fc0} & \code{kmain} 中调用 \code{mid} 之后 \\
+3 & \code{80200050} & \code{80209000} & 启动汇编中调用 \code{kmain} 之后 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+旧的三行原样保留，只在最前面多出一行。这种局部变化与反汇编一致。如果更换工具链导致整段代码地址移动，应按函数和偏移重新对应。不要把所有返回地址一律减四去找调用指令。启用压缩指令后，写链接寄存器的指令也可能只有两字节。应从已知指令边界反汇编，找到结束位置正好等于这个返回地址的调用。
+
+\subsection{用四个坏指针检验回溯器}
+本轮启动栈的合法字节区间为 \code{0x80205000} 到 \code{0x80209000}，右端不含。\code{dump\_stack} 每次解引用的是 $fp-16$ 和 $fp-8$，各读 8 字节。为什么代码允许 $fp$ 等于右端点？最上面一帧的两次读取正好覆盖最后 16 字节。若检查条件改成 $fp<high$，上表最后一行就会消失。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+试验值 & 没有保护时会怎样 & 对应停止条件 \\
+\midrule
+\code{fp=80205008} & 读上一帧指针时越过栈底 & 必须至少为 \code{low+16} \\
+\code{fp=80209008} & 读返回地址从栈顶外开始 & 不得大于 \code{high} \\
+\code{fp=80208fa4} & 两个 64 位槽均未按 8 字节对齐 & 检查低三位 \\
+\code{prev\_fp=fp} & 一直重复打印同一条记录 & 要求上一帧地址严格增加 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+再造一个能过所有检查的错误。当前帧指针为 \code{0x80208fa0}，把上一帧指针从 \code{0x80208fb0} 改为 \code{0x80208fc0}。它对齐、范围合法、严格增加，却会跳过一层。若只看行数，它与尾调用同样能让四行变成三行。区别在于尾调用有恢复栈顶和无链接跳转作证，而这里的二进制明明仍含一条应当返回的 \code{jal}。栈边界检查保护的是读取过程，无法独立证明栈链完整。
+
+\begin{labbox}{把中断现场接回普通调用链}
+假设在中断处理程序里触发回溯。先找当前处理链的返回地址，遇到汇编入口时单列这一层。入口通过陷入获得控制权，被打断处没有为它执行普通调用。应从陷入帧取 \code{sepc} 作为恢复位置，取 \code{regs[8]} 作为原 \code{s0}，再核对原 \code{sp} 所属的栈区间。若原代码正处于序言中途，或来自用户态，还需结合对应的反汇编和地址空间。当前课的 \code{dump\_stack} 只沿启动栈的帧链走，没有实现这种跨边界展开。
+\end{labbox}

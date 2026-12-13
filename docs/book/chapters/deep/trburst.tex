@@ -1,0 +1,48 @@
+\section{暂停消费者，定位九个丢失的字节}
+
+执行 \code{python3 scripts/book\_terminal.py uart}。这一组不启动 Shell，单核探针先关闭普通中断，屏蔽定时器中断，然后在前台反复调用 \code{getc}。主机等到串口发出就绪标记，才送一个数值为 64 的字符。前台直接读到它，确认下一次读取返回 $-1$，中断计数依旧为零。
+
+现在 $h=t=1$，环中没有未读数据。调用 \code{enable\_rx\_irq} 并开放本地中断。主机收到第二个就绪标记后发送 1,033 个大写字母，按 A 至 Z 循环。前台只读取硬件取字节总数的计数器，一直不调用 \code{getc}。直到计数达到 1,034，才检查环的内容。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[term] irq=1032 bytes=1034 head=1 tail=1 count=1024 dropped=9
+[term] resume head=1001 tail=1 count=24
+[term] refill head=1001 tail=36 count=59
+[term] empty head=36 tail=36 count=0 last=255
+\end{lstlisting}
+\end{minipage}\par
+
+\code{bytes} 在读取 RBR 后递增，包含第一轮前台读走的那个字节。\code{irq} 在 \code{on\_irq} 入口递增。第一行说明本轮字母有 1,033 个已经越过硬件接口，环里只有 1,024 个，前台还没读走任何一个，差额 $1033-1024=9$。本次看到 1,032 次中断，脚本只要求计数大于零。一次中断带走几个字节会受设备和主机调度影响。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \y/\name in {3/满环,1.5/取走一千,0/又来三十五}{
+\node[anchor=east] at (-.3,\y+.4) {\name};
+\draw[fill=SoftBlue] (0,\y) rectangle (12,\y+.8);
+}
+\draw[fill=SoftGreen] (0,3) rectangle (12,3.8);
+\draw[fill=SoftGreen] (0,1.5) rectangle (.7,2.3);
+\draw[fill=SoftGreen] (9.8,1.5) rectangle (12,2.3);
+\draw[fill=SoftGreen] (0,0) rectangle (.7,.8);
+\draw[fill=SoftAmber] (.7,0) rectangle (3.8,.8);
+\draw[fill=SoftGreen] (9.8,0) rectangle (12,.8);
+\node at (6,3.4) {从槽 1 到 1023 再到槽 0};
+\node at (5.3,1.9) {可用 1,000};
+\node at (2.25,.4) {新 35};
+\node at (6.8,.4) {可用 965};
+\foreach \y in {1.9,.4}{\node at (10.9,\y) {旧 23};\node at (.35,\y) {1};}
+\foreach \x/\name in {0/0,.7/1,3.8/36,9.8/1001,12/1024}{
+\draw (\x,0)--(\x,-.16) node[below]{\name};}
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图按槽号展开，刻度间距为说明边界而放大。先取走 1,000 个字节，读位置到达 1,001，尾部剩 23 个，槽零另有一个。再让主机发送 0 至 33 和 255 共 35 个字节。写位置从 1 走到 36。此时若只看数组的物理顺序，会以为槽零的旧字节排在最前面。真正的出队顺序要从 1,001 起步。
+
+探针对前一批的全部 1,024 个字符按原下标验证，接着逐个检查新增的 35 个值。最后成功返回的是 255，再调用一次才得到 $-1$。这比只数读出来多少个字符更严格，写指针绕回时覆盖一个旧字符、再重复一个新字符的错误也能被发现。
+
+\begin{pitfallbox}{从哪个观察点开始，才能归因}
+只在主机记录发送长度，无法确定差额出现在主机通道、虚拟设备、软件环还是编辑器。本轮把计数放在读出 RBR 之后，等待全部测试字节都经过该点，才让消费者继续。因此可以把这九个字节定位在软件环的容量判断上。这个结果不提供任意主机、任意输入速率下的无损保证。
+\end{pitfallbox}

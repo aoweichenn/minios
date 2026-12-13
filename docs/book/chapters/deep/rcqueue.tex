@@ -1,0 +1,30 @@
+\section{只有 65 个对象，为什么通过了 259 次检查}
+
+\code{quarantine} 从空队列开始。每次申请十七字节，恰好写满十七字节，显式检查一次，随即交回对象。整个实验使用正常的对象生命周期。第 65 次交回是关键停点，隔离队列只有 64 个位置。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+n=1  q=1  checks=2
+n=64 q=64 checks=128
+n=65 q=64 checks=131
+audited checks=195
+flush q=0 checks=259 allocated=65 retired=65 errors=0
+\end{lstlisting}
+\end{minipage}\par
+
+前六十四轮各有一次主动检查和一次交回时的检查，总数为 128。第六十五轮照常增加二。为了腾出位置，\code{pop\_oldest\_quarantine\_locked} 再验证队首对象的隔离模式，通过后才移出，于是来到 131。新对象入队后，数量仍是 64。
+
+此时 \code{check\_quarantine} 从队首开始按环形下标走一遍，只检查，不消费，故增加 64 到 195。最后 \code{flush\_quarantine} 逐个取出，取出时还会验证一次，又增加 64。把每个对象的经历相加也可独立验算
+\[
+ 65\times2+1+64+64=259 .
+\]
+
+\subsection{返回给谁，决定了释放的含义}
+
+交回第一个对象后，使用者已经失去所有权。下层分配器却要等到它被挤出隔离区，才收到 \code{slub::kfree}。代码把被挤出的指针暂存在局部变量，离开隔离锁保护的区域后才调下层释放。这缩短了两层分配逻辑需要互相等待的路径。
+
+若队列里全是本例对象，仅按大小类别计算就会留住 $64\times128=8192$ 字节的对象槽位。不能据此推断清空后伙伴系统马上多出两张页，因为这些槽位可能分散在还有其他存活对象的多个 slab 中。
+
+\begin{linuxbox}{比较检查点的密度}
+对照 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/Documentation/dev-tools/kasan.rst\#L252}{Generic KASAN 说明}和\href{https://github.com/torvalds/linux/blob/v6.6/mm/kasan/quarantine.c\#L229}{隔离实现}。编译器为受检测访问插入检查，影子内存表达字节的可访问性，隔离机制推迟部分对象的复用。三者分别影响发现时刻、描述精度和有效观察期。
+\end{linuxbox}

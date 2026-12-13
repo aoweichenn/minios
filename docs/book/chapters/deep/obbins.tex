@@ -1,0 +1,21 @@
+\section{一段七条指令的观测程序}
+\subsection{让最后一个桶接住长尾}
+原始直方图对上下文先右移四位再与 3 做按位与。这相当于取 $\lfloor x/16\rfloor\bmod4$。从 0 到 63 看起来分布正确，到了 64 就回到第零桶。若要统计慢请求，最后一个桶应覆盖所有不小于 48 的数。目标是 $\min(\lfloor x/16\rfloor,3)$。
+
+\code{bins.hpp} 的七条指令以 R1 取上下文，R0 同时作为桶号与返回值。表里把目标写成实际程序计数器，方便逐条跟踪。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r l X l}
+\toprule
+PC & 指令 & 作用 & 下一 PC \\
+\midrule
+0 & \code{MOV\_REG} & R0 取 R1 & 1 \\
+1 & \code{RSH\_IMM} & R0 逻辑右移四位 & 2 \\
+2 & \code{JGT\_IMM} & 若 R0 大于三则转去封顶 & 4 或 3 \\
+3 & \code{JMP} & 原值已经合法，跳过赋值 & 5 \\
+4 & \code{MOV\_IMM} & R0 改成三 & 5 \\
+5 & \code{MAP\_INC} & 按 R0 选择桶并加一 & 6 \\
+6 & \code{EXIT} & 返回 R0 & 结束 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+两处跳转的偏移都填 1。解释器在跳转分支里把 \code{off} 加到 \code{pc}，外层循环尾还会自动加一，所以实际目标为 $pc+1+off$。若按“偏移一就是下一条”去填，会把路径推错一个位置。这个程序的两条路线都先初始化 R0，并在汇合后恰好执行一次加法。

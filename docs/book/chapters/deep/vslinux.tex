@@ -1,0 +1,21 @@
+\section{读 Linux 时，从事务提交的两个返回值开始}
+
+现在转向 Linux v6.6。不要把刚刚的两个内存槽直接代入 Btrfs 的磁盘布局。合适的对照问题是，事务什么时候已经准备好，哪些先前写入必须完成，发布入口失败时能否继续告知调用者成功。
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/transaction.c\#L2012}{btrfs\_commit\_transaction} 进入，先跳到\href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/transaction.c\#L2342}{写出并等待事务的调用点}。沿控制流确认两件事。等待阶段若返回错误，会进入错误处理，不能直接顺序执行下一步。成功时才调用 \code{write\_all\_supers}，该函数的返回值也要继续检查。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+阅读位置 & 要找的证据 & 回到课堂模型怎么问 \\
+\midrule
+事务状态转换 & 多个提交者之间如何分工，哪些阶段要等待其他参与者 & 课内一把大锁省去了哪些交接 \\
+事务写出与等待 & 哪些对象还没有完成写入，错误如何终止正常路径 & 数据和根都准备好以前能否发布槽 \\
+超级块写出 & 参与设备、备份根、屏障条件和失败处理 & 单个模拟扇区无法覆盖哪些设备状态 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+继续打开 \href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/disk-io.c\#L3782}{write\_all\_supers}。找到 \code{do\_barriers} 的条件，再沿 \code{barrier\_all\_devices} 的返回分支往回走。这里涉及设备集合和写入顺序。CPU 票号锁的释放只能约束并发观察，不能替代设备完成与持久化顺序的处理。
+
+快照还要沿另一条线查。从 \href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/ioctl.c\#L1225}{快照请求入口}出发，在事务中定位\href{https://github.com/torvalds/linux/blob/v6.6/fs/btrfs/transaction.c\#L1529}{待创建快照的处理}，再回到提交过程找到处理这些待办对象的位置。分别圈出“提出请求”“把新版本纳入事务”“事务完成”。本课 \code{create\_snapshot} 在内存里返回时只保留了根引用，没有经历这一整条磁盘事务路径。

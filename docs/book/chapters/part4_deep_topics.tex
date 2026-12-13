@@ -6,1214 +6,559 @@
 % ============================================================================
 % Chapter 15 (Lesson 16): Topic B - Modern Deep Memory Management
 % ============================================================================
-\chapter{专题 B：现代内存管理深水区（rmap、LRU/zswap、大页拆分与 KASAN）}
+\chapter{一张物理页的一生，缺页、回收与重新映射}
 \label{ch:deep-mm}
 
-\meta{lesson-16}{\code{kernel/mm/\{vmscan,vma,sv39,buddy,kasan,mm\}.cpp}、\code{kernel/fs/\{page\_cache,procfs\}.cpp}、\code{kernel/arch/riscv64/smp.cpp}}{\code{mm/\{rmap,vmscan,zswap,oom\_kill,memory,huge\_memory,mprotect\}.c}、\code{mm/kasan/quarantine.c}、\code{arch/riscv/mm/tlbflush.c}}{make test-p6 / make test-p9}
+\meta{lesson-16}
+     {\code{kernel/mm/\{vma,vmscan,sv39,buddy,kasan,mm\}.cpp}、\\\code{kernel/fs/\{page\_cache,procfs\}.cpp}、\code{kernel/arch/riscv64/smp.cpp}}
+     {\code{mm/\{memory,rmap,vmscan,zswap,huge\_memory,oom\_kill\}.c}、\\\code{mm/kasan/quarantine.c}、\code{arch/riscv/mm/tlbflush.c}}
+     {python3 scripts/book\_reclaim.py}
 
-在前面章节中，我们已经搭建起了 Buddy 物理页帧分配器、每核 SLUB 小对象分配器以及基础按需缺页（Demand Paging）。但如果只停留在这一层，操作系统依然只是“只借不还”的初级阶段：物理内存耗尽时系统只能直接宕机，无法把冷数据换出到交换区；大内存场景下 4 KiB 页表会迅速填满 CPU 的快表（TLB）；内核堆上一旦出现 1 字节越界写或释放后使用（UAF），错误可能在数百万条指令之后才随机爆发。本章将带你深入现代 Linux 内存管理的深水区，打通反向映射、双链表 LRU、RLE \code{zswap}、OOM Killer、文件映射、2 MiB 大页动态拆分与 Mini-KASAN 全链路。
+\input{chapters/deep/rcintro.tex}
 
-\section{零基础硬件前置：PTE 位域、TLB Shootdown 与 2 MiB 大页}
+\input{chapters/deep/rctrace.tex}
 
-\begin{hwbox}{MMU、Sv39 64 位 PTE、TLB 刷新与 2 MiB 大页}
-即便你从未接触过硬件电路，只需要抓住 CPU 内存管理单元（\textbf{MMU}）的三个核心机制，就能彻底看懂本章所有内核代码：
-\begin{enumerate}
-    \item \textbf{PTE 就是硬件与操作系统共用的“64 位门禁卡”}：程序里看到的指针是虚拟地址（VA），内存条上的真实地址是物理地址（PA）。RISC-V Sv39 采用三级页表（Level 2 $\to$ Level 1 $\to$ Level 0），每张页表正好 4 KiB，装 512 条 64 位页表项（\textbf{PTE}）。当 CPU 访存时，MMU 硬件自动检查最低位 \code{PTE\_V}：若 \code{V=0}，硬件立刻触发\textbf{缺页异常（Page Fault）}，把控制权交给操作系统；若 \code{V=1}，硬件核对 \code{R/W/X/U} 权限，并\textbf{由硬件自动把 \code{PTE\_A}（访问位）置 1}（写入时还会把 \code{PTE\_D} 脏位置 1）。软件只需周期性把 \code{PTE\_A} 清零再回头观察，就能零开销地分辨哪些页面“最近刚被访问过”。
-    \item \textbf{为什么多核改页表必须做 TLB Shootdown？} 每次访存都查 3 级页表需要额外读 3 次内存，太慢了，因此每个 CPU 核心内部都配有一块高速硬件小本子——\textbf{TLB（快表）}，缓存最近翻译过的“VA $\to$ PA”。但多核硬件\textbf{不会}在核心 0 修改页表时自动通知核心 1/2/3！如果核心 0 已经把某页换出并把物理页借给了别的进程，核心 1 的 TLB 里仍留着过期映射，就会酿成跨进程写坏内存的灾难。因此修改页表后，必须通过核间中断 IPI（\code{sbi::remote\_sfence\_vma}）通知其他核立刻执行 \code{sfence.vma} 刷新快表，这就是 \textbf{TLB Shootdown}。借助进程位图 \code{mm->cpu\_mask}，我们只打断真正运行过该进程的核心，实测单轮自检即可省下 \code{saved\_ipis=24} 次冗余核间中断。
-    \item \textbf{2 MiB 大页（Megapage）的红利与代价}：TLB 硬件表项极其珍贵（通常仅几十项）。映射 2 MiB 内存若用 4 KiB 标准页需要 512 条 TLB；若直接把 Sv39 第 1 级页表项设为叶子节点（\code{R/W/X} 不全为 0），\textbf{1 条 TLB} 就能覆盖整整 2 MiB（对应 Buddy \code{order=9}，连续 512 页）。代价是当程序只修改其中 4 KiB 的权限（\code{mprotect}）或触发局部写时复制时，内核必须将其无损拆回 512 个 4 KiB 页。
-\end{enumerate}
-\end{hwbox}
+\input{chapters/deep/rcpte.tex}
 
-为了把“有效映射”与“已换出页面”巧妙地复用在同一条 64 位表项中，RISC-V 规范特意在 \code{bit 9..8} 留出了两位硬件完全忽略的软件便签位（\textbf{RSW}）。\code{minios} 在 \code{kernel/mm/include/mm/sv39.hpp} 中精确定义了 \code{PTE\_COW = 1ULL << 8} 与 \code{PTE\_SWAP = 1ULL << 9}，其位域布局如图~\ref{fig:sv39-pte} 所示。
+\input{chapters/deep/rcfault.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Panel (a): Valid PTE
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyDark] at (0, 4.45)
-        {(a) 有效 Sv39 叶子 PTE（\texttt{PTE\_V = 1}，硬件 MMU 直接翻译 \texttt{VA -> PA}）};
+\input{chapters/deep/rcaccess.tex}
 
-    % Bit indices for Row 1
-    \node[anchor=south] at (0.9, 3.68) {63 \dots\ 54};
-    \node[anchor=south] at (3.9, 3.68) {53 \dots\ 10};
-    \node[anchor=south] at (6.5, 3.68) {9};
-    \node[anchor=south] at (7.5, 3.68) {8};
-    \node[anchor=south] at (8.5, 3.68) {7};
-    \node[anchor=south] at (9.5, 3.68) {6};
-    \node[anchor=south] at (10.5, 3.68) {5};
-    \node[anchor=south] at (11.5, 3.68) {4};
-    \node[anchor=south] at (12.5, 3.68) {3};
-    \node[anchor=south] at (13.5, 3.68) {2};
-    \node[anchor=south] at (14.5, 3.68) {1};
-    \node[anchor=south] at (15.5, 3.68) {0};
+\input{chapters/deep/rclru.tex}
 
-    % Boxes Row 1 (total width = 16.0 cm)
-    \node[memcell, fill=CodeBg, inner xsep=3pt, minimum width=1.8cm, minimum height=1.1cm] (v_res) at (0.9, 3.1) {Reserved\\(0)};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, inner xsep=4pt, minimum width=4.2cm, minimum height=1.1cm] (v_ppn) at (3.9, 3.1) {\textbf{PPN[2:0]}（44 位页号）\\\texttt{PA = PPN << 12}};
-    \node[memcell, fill=SoftAmber, draw=BorderAmber, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b9) at (6.5, 3.1) {RSW\\0};
-    \node[memcell, fill=SoftAmber, draw=BorderAmber, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b8) at (7.5, 3.1) {\textbf{COW}\\1<<8};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b7) at (8.5, 3.1) {\textbf{D}\\脏位};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b6) at (9.5, 3.1) {\textbf{A}\\访问};
-    \node[memcell, fill=CodeBg, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b5) at (10.5, 3.1) {G\\全局};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b4) at (11.5, 3.1) {\textbf{U}\\用户};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b3) at (12.5, 3.1) {\textbf{X}\\执行};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b2) at (13.5, 3.1) {\textbf{W}\\写};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b1) at (14.5, 3.1) {\textbf{R}\\读};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (v_b0) at (15.5, 3.1) {\textbf{V=1}\\有效};
+\input{chapters/deep/rcbudget.tex}
 
-    % Braces Row 1
-    \draw[decorate, decoration={brace, amplitude=4.5pt, mirror}, draw=BorderAmber!95, thick]
-        (6.05, 2.45) -- (7.95, 2.45) node[midway, below=5pt, text=DarkAmber] {RSW 便签};
-    \draw[decorate, decoration={brace, amplitude=4.5pt, mirror}, draw=BorderGreen!95, thick]
-        (8.05, 2.45) -- (9.95, 2.45) node[midway, below=5pt, text=DarkGreen] {硬件置位};
-    \draw[decorate, decoration={brace, amplitude=4.5pt, mirror}, draw=AccentBlue, thick]
-        (11.05, 2.45) -- (14.95, 2.45) node[midway, below=5pt, text=NavyMid] {MMU 权限检查（R/W/X 全 0 = 非叶）};
+\input{chapters/deep/rcrmap.tex}
 
-    % Divider
-    \draw[dashed, draw=CodeBorder, thick] (0, 1.32) -- (16.0, 1.32);
+\input{chapters/deep/rcbusy.tex}
 
-    % Panel (b): Swap PTE
-    \node[anchor=west, font=\sffamily\small\bfseries, text=DarkRed] at (0, 0.72)
-        {(b) 换出态 Swap PTE（\texttt{PTE\_V = 0 \&\& PTE\_SWAP = 1}，再次访问自动陷入 \texttt{do\_page\_fault()}）};
+\input{chapters/deep/rcswap.tex}
 
-    % Bit indices for Row 2
-    \node[anchor=south] at (0.9, -0.05) {63 \dots\ 54};
-    \node[anchor=south] at (3.9, -0.05) {53 \dots\ 10};
-    \node[anchor=south] at (6.5, -0.05) {9};
-    \node[anchor=south] at (11.0, -0.05) {8 \dots\ 1};
-    \node[anchor=south] at (15.5, -0.05) {0};
+\input{chapters/deep/rcrle.tex}
 
-    % Boxes Row 2 (total width = 16.0 cm)
-    \node[memcell, fill=CodeBg, inner xsep=3pt, minimum width=1.8cm, minimum height=1.1cm] (s_res) at (0.9, -0.62) {Reserved\\(0)};
-    \node[memcell, fill=SoftRed, draw=BorderRed, inner xsep=4pt, minimum width=4.2cm, minimum height=1.1cm] (s_slot) at (3.9, -0.62) {\textbf{\texttt{(swap\_slot + 1) << 10}}\\+1 避免槽位 0 与全 0 混淆};
-    \node[memcell, fill=SoftRed, draw=BorderRed, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (s_b9) at (6.5, -0.62) {\textbf{SWAP}\\1<<9};
-    \node[memcell, fill=CodeBg, inner xsep=4pt, minimum width=8.0cm, minimum height=1.1cm] (s_mid) at (11.0, -0.62) {全 0（硬件忽略，\texttt{V=0} 时 MMU 不查权限位）};
-    \node[memcell, fill=SoftRed, draw=BorderRed, inner xsep=2pt, minimum width=1.0cm, minimum height=1.1cm] (s_b0) at (15.5, -0.62) {\textbf{V=0}\\缺页};
+\input{chapters/deep/rcruns.tex}
 
-    % Bottom explanatory callout neatly inside [0, 16.0]
-    \node[warnnode, minimum width=13.4cm, minimum height=0.85cm, font=\sffamily\scriptsize\bfseries, text=DarkRed] (s_note) at (6.7, -2.25)
-        {CPU 再次读写该 VA $\Rightarrow$ MMU 见 \texttt{V=0} 报缺页 $\Rightarrow$ Case 1 识别 \texttt{is\_swap\_pte()} 解码 \texttt{slot=(pte>>10)-1} 换入};
-    \draw[redarrow, line width=1.05pt] (s_b0.south) |- (s_note.east);
-\end{tikzpicture}
-\end{adjustbox}
-\caption{RISC-V Sv39 64 位有效 PTE 与 Swap PTE 精确位域结构矢量图}
-\label{fig:sv39-pte}
-\end{figure}
+\input{chapters/deep/rccap.tex}
 
-注意 \code{make\_swap\_pte(slot)} 的细节：它将槽位编码为 \code{((swap\_slot + 1ULL) << 10) | PTE\_SWAP}。之所以刻意加 1，是因为 0 号 Swap 槽位若直接编码为 0，在页表扫描逻辑中极易与未映射的全零表项混淆；同时将 \code{PTE\_V} 置 0，就可以借硬件 MMU 之手实现“进程毫不知情，再次触碰冷页时自动触发缺页换入”的透明体验。
+\input{chapters/deep/rcrotate.tex}
 
-\section{缺页五路径分发、反向映射（rmap）、双链表 LRU 与 RLE zswap}
+\input{chapters/deep/rcshare.tex}
 
-\subsection{\code{do\_page\_fault()} 五路径精密分发}
+\input{chapters/deep/rcrestore.tex}
 
-当用户态访问触发指令、读或写缺页异常（\code{scause = 12 / 13 / 15}）时，\code{kernel/mm/vma.cpp} 中的 \code{do\_page\_fault()} 先查当前进程的 VMA 链表并做权限检查（若无覆盖 VMA 或越权写/执行，直接返回 \code{false} 投递 \code{SIGSEGV}），随后按严格优先级进入 5 条分发路径：
-\begin{enumerate}
-    \item \textbf{Case 1（Swap-In 换入）}：若 \code{lookup\_pte\_raw()} 发现 \code{is\_swap\_pte(*pte)}，向 Buddy 申请新 4 KiB 帧，调用 \code{vmscan::swap\_read(slot, pa)} 从 RLE \code{zswap} 解压或从 Raw 交换帧还原数据，恢复有效 PTE 并重新调用 \code{rmap\_add()} 登记进热链表。
-    \item \textbf{Case 2（COW 写时复制）}：若写缺页命中带 \code{PTE\_COW} 的只读页，若该页是共享的 2 MiB 大页（\code{level == 1}），必须先调用 \code{sv39::split\_huge\_page()} 将其拆成 512 个 4 KiB 页；再检查底层物理页引用计数：若 \code{refcount > 1} 则分配新页拷贝 4 KiB 并减旧页引用，若只剩自己引用（\code{refcount == 1}）则直接原地去掉 \code{PTE\_COW}、加上 \code{PTE\_W}，零拷贝复用。
-    \item \textbf{Case 3（文件映射 \code{VM\_FILE}）}：这是极易踩死锁坑的路径——\code{do\_page\_fault()} 先在锁内提取 \code{(file\_inode, file\_pgoff, file\_vma\_flags)}，随即\textbf{主动释放 \code{mm->lock}}，在锁外调用可能触发磁盘 I/O 的 \code{fs::page\_cache::get\_page()}，拿到缓存页后再重新加锁安装 PTE。\code{MAP\_SHARED} 直接调用 \code{buddy::get\_page(cp->data\_pa)} 零拷贝直映 Page Cache 物理页，进程内存修改立刻对 \code{fs::read()} 可见；\code{MAP\_PRIVATE} 读时零拷贝共享并标 \code{PTE\_COW}，写时才分裂私有副本，绝不污染共享页缓存。
-    \item \textbf{Case 4（2 MiB \code{VM\_HUGEPAGE} 懒分配）}：向 Buddy 申请 \code{order=9} 连续 2 MiB 物理内存，安装 Sv39 Level-1 叶子 PTE（1 条 TLB 覆盖 512 页）。
-    \item \textbf{Case 5（4 KiB 匿名页按需分配）}：分配零页、建立 Level-0 映射，并调用 \code{vmscan::rmap\_add(pa, mm, page\_va)} 纳入全局反向映射与 Active LRU 监管。
-\end{enumerate}
+\input{chapters/deep/rccow.tex}
 
-\subsection{反向映射、双链表二次机会老化、RLE zswap 与 OOM Killer}
+\input{chapters/deep/rclock.tex}
 
-页表是“进程 VA $\to$ 物理页 PA”的正向索引，但内存回收器拿到的是物理页 \code{pa}——它必须反查所有映射了该页的进程（例如 \code{fork} 后的父子进程），才能把它们的 PTE 全部改成 Swap PTE。为此 \code{kernel/mm/vmscan.cpp} 为每个匿名物理页维护一个 \code{TrackedPage}（挂在 128 桶哈希表 \code{g\_page\_hash[128]} 与 Active/Inactive 两条双链表之一），其内部链表 \code{rmap\_list} 串起所有映射者的 \code{RmapEntry\{ MmStruct *mm; vaddr\_t va; \}}。
+\input{chapters/deep/rcfile.tex}
 
-内存回收由三级水线触发：\code{wmark\_min = clamp(managed\_pages / 128, 64, 4096)}，\code{wmark\_low = 2 * wmark\_min}，\code{wmark\_high = 4 * wmark\_min}。整体老化、压缩换出与透明换入闭环如图~\ref{fig:vmscan-loop} 所示。
+\input{chapters/deep/rcflags.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Left column: TrackedPage + rmap (x = 0..4.0)
-    \node[kernnode, minimum width=4.0cm, minimum height=1.5cm, font=\sffamily\scriptsize] (tp) at (2.0, 5.1)
-        {\textbf{TrackedPage (\texttt{pa})}\\哈希表 \texttt{g\_page\_hash[128]}\\挂接 \texttt{rmap\_list}};
-    \node[usernode, minimum width=4.0cm, minimum height=1.15cm, font=\sffamily\scriptsize] (rm1) at (2.0, 2.75)
-        {\texttt{RmapEntry 1}: \texttt{(mm\_A, va\_1)}\\父进程页表 PTE};
-    \node[usernode, minimum width=4.0cm, minimum height=1.15cm, font=\sffamily\scriptsize] (rm2) at (2.0, 0.75)
-        {\texttt{RmapEntry 2}: \texttt{(mm\_B, va\_2)}\\子进程共享 PTE};
+\input{chapters/deep/rccache.tex}
 
-    \draw[vecarrow] (tp.south) -- (rm1.north);
-    \draw[vecarrow] (rm1.south) -- (rm2.north);
+\input{chapters/deep/rcorder.tex}
 
-    \node[warnnode, minimum width=4.0cm, minimum height=0.95cm, font=\sffamily\scriptsize, text=DarkRed] (locknote) at (2.0, -0.9)
-        {反向加锁用 \texttt{try\_lock\_irqsave}\\杜绝与缺页路径 AB-BA 死锁};
+\input{chapters/deep/rcrecheck.tex}
 
-    % Center column: Active & Inactive LRU (x = 5.55..9.75)
-    \node[hwboxnode, minimum width=4.2cm, minimum height=1.55cm, font=\sffamily\scriptsize] (act) at (7.65, 5.1)
-        {\textbf{Active LRU（热页双链表）}\\\texttt{shrink\_active\_list()}\\扫描上限 \texttt{min(max\_scan, active)}};
-    \node[warnnode, minimum width=4.2cm, minimum height=1.55cm, font=\sffamily\scriptsize] (inact) at (7.65, 1.35)
-        {\textbf{Inactive LRU（冷页双链表）}\\\texttt{shrink\_inactive\_list()}\\Pass 1 复查 \texttt{PTE\_A} $\to$ Pass 2/3 换出};
+\input{chapters/deep/rcheap.tex}
 
-    % Arrows between Left & Center
-    \draw[vecarrow] (tp.east) -- (act.west)
-        node[midway, above=3pt, fill=white, inner sep=2pt, font=\sffamily\scriptsize] {\texttt{rmap\_add}};
+\input{chapters/deep/rchuge.tex}
 
-    % Opposing arrows between Active & Inactive (2.2cm clear vertical gap)
-    \draw[vecarrow, draw=BorderRed] ($(act.south)+(-0.85,0)$) -- ($(inact.north)+(-0.85,0)$)
-        node[midway, left=4pt, align=right, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {\texttt{PTE\_A == 0}\\降级入冷表};
-    \draw[vecarrow, draw=BorderGreen!90] ($(inact.north)+(0.85,0)$) -- ($(act.south)+(0.85,0)$)
-        node[midway, right=4pt, align=left, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkGreen] {\texttt{PTE\_A == 1}\\变热晋升};
+\input{chapters/deep/rcsplit.tex}
 
-    % Self-loop on Active for PTE_A=1
-    \draw[vecarrow, draw=AccentBlue, line width=1.0pt] ($(act.north)+(-0.8,0)$) .. controls +(0,1.25) and +(0,1.25) .. ($(act.north)+(0.8,0)$)
-        node[midway, above=3pt, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=NavyMid]
-        {\texttt{PTE\_A == 1}：清 0 + 刷 TLB + 放回队头（二次机会）};
+\input{chapters/deep/rchole.tex}
 
-    % Right column: zswap + Raw Swap + Buddy (uniform 4.6cm width, x = 11.3..15.9)
-    \node[kernnode, minimum width=4.6cm, minimum height=1.5cm, font=\sffamily\scriptsize] (zswap) at (13.6, 5.2)
-        {\textbf{RLE \texttt{zswap} 内存压缩前端}\\压缩后 $\le 1024$ B $\to$ \texttt{slub::kmalloc}\\实测 \texttt{4096 B -> 38 B}（省 99\%）};
-    \node[graynode, minimum width=4.6cm, minimum height=1.5cm, font=\sffamily\scriptsize] (raw) at (13.6, 2.7)
-        {\textbf{32 帧预留 Raw Swap 回退}\\不可压缩随机页拷入 128 KiB 预留帧\\确保每次换出严格归还 Buddy 页};
-    \node[hwboxnode, minimum width=4.6cm, minimum height=1.5cm, font=\sffamily\scriptsize] (buddy) at (13.6, 0.2)
-        {\textbf{写 Swap PTE + \texttt{buddy::put\_page}}\\物理页归还 Buddy 空闲链表\\水位回升；缺页 \texttt{swap\_read()} 换入};
+\input{chapters/deep/rcbuddy.tex}
 
-    % Routing arrows Center -> Right (clean vertical spine at x=10.15, labels on horizontal legs)
-    \draw[line width=0.95pt, draw=NavyMid] (inact.east) -- (10.15, 1.35) -- (10.15, 5.2);
-    \draw[vecarrow] (10.15, 5.2) -- (zswap.west)
-        node[midway, above=3pt, font=\sffamily\scriptsize] {可压缩};
-    \draw[vecarrow] (10.15, 2.7) -- (raw.west)
-        node[midway, above=3pt, font=\sffamily\scriptsize] {随机页};
+\input{chapters/deep/rcfallback.tex}
 
-    % Collector arrows Right -> Buddy
-    \draw[vecarrow] (zswap.east) -- ++(0.45,0) |- (buddy.east);
-    \draw[vecarrow] (raw.east) -- ++(0.45,0) |- (buddy.east);
+\input{chapters/deep/rchugecow.tex}
 
-    % Bottom transparent swap-in loop cleanly routed around locknote into rm2.east
-    \draw[dasharrow, draw=AccentBlue, line width=1.0pt] (buddy.south) -- (13.6, -1.95) -- (4.7, -1.95) |- (rm2.east);
-    \node[fill=white, inner sep=2.5pt, font=\sffamily\scriptsize\bfseries, text=NavyMid] at (9.15, -1.95)
-        {再次访问 \texttt{PTE\_V=0} $\Rightarrow$ \texttt{do\_page\_fault()} Case 1 解压/拷贝换入};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{\texttt{rmap} 反向映射、Active/Inactive 双链表硬件 \texttt{PTE\_A} 老化与 RLE \texttt{zswap}/Swap 换出换入闭环}
-\label{fig:vmscan-loop}
-\end{figure}
+\input{chapters/deep/rctarget.tex}
 
-压缩策略极具工程美感：\code{rle\_compress()} 将连续相同字节编码为 \code{[次数(1..255), 字节值]} 对。在 \code{kernel/mm/mm.cpp} 的自检中，Page 0 被填入 \code{0xAA} + 4094 字节 \code{0x5A} + \code{0x55}，经 RLE 压缩后仅占 $2 + 17 \times 2 + 2 = \mathbf{38\text{ 字节}}$（压缩率 99.07\%），直接用 \code{slub::kmalloc(38)} 存入小对象堆；而伪随机填充的 Page 1 无法压缩到 1024 B 以内，则自动回退到启动阶段预留的 \code{RESERVED\_RAW\_FRAMES = 32} 个 4 KiB 交换帧中。以下是 \code{shrink\_inactive\_list()} 中 Pass 3 的核心反向解映射代码：
+\input{chapters/deep/rcshoot.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/mm/vmscan.cpp：try\_to\_unmap 安装 Swap PTE 与精准 TLB Shootdown}]
-u64 swap_pte = sv39::make_swap_pte(static_cast<u64>(slot));
-while (!tp->rmap_list.empty()) {
-    RmapEntry *ent = lib::container_of(tp->rmap_list.pop_front(), &RmapEntry::page_link);
-    bool irq = false;
-    if (ent->mm->lock.try_lock_irqsave(irq)) {           // 非阻塞尝试加锁，彻底杜绝 AB-BA 死锁
-        int level = 0;
-        u64 *pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-        if (pte && level == 0 && (*pte & sv39::PTE_V) && sv39::pte_to_pa(*pte) == pa) {
-            if (unmapped > 0) swap_dup_slot(static_cast<u64>(slot)); // 多进程共享时递增槽位引用
-            *pte = swap_pte;                             // 安装 Swap PTE (PTE_V=0, PTE_SWAP=1)
-            --ent->mm->rss_pages; ++ent->mm->swap_pages;
-            arch::smp::tlb_shootdown_mask(               // 仅向运行过该 mm 的核心发远程刷新
-                ent->mm->cpu_mask.load(lib::MemoryOrder::Acquire), ent->va, PAGE_SIZE);
-            buddy::put_page(pa);                         // 引用归零即刻归还 Buddy 空闲页
-            ++unmapped;
-        }
-        ent->mm->lock.unlock_irqrestore(irq);
-    }
-    delete ent;
-}
-\end{lstlisting}
+\input{chapters/deep/rcwater.tex}
 
-当干净的 Page Cache 与匿名 Swap 空间均已耗尽时，内核触发最后一道防线——\textbf{OOM Killer}。\code{oom\_badness(task)} 严格豁免 \code{idle}、\code{pid <= 1}（init 进程）、内核线程（\code{mm == nullptr}）、僵尸进程以及 \code{oom\_score\_adj <= -1000} 的受保护服务（一律返回 0 分）；其余用户进程按 $\text{score} = \max(1,\; \text{rss\_pages} + \text{swap\_pages} + \text{oom\_score\_adj})$ 评分，\code{oom\_kill\_victim()} 选中最高分者置位 \code{oom\_killed = true} 并唤醒它，在其返回用户态前由 \code{trap.cpp} 强制投递 \code{SIGKILL (-9)} 释放全部内存。
+\input{chapters/deep/rcoom.tex}
 
-\section{2 MiB 大页拆分、\code{mprotect}(\code{W\^{}X})、\code{brk()} 与 Mini-KASAN}
+\input{chapters/deep/rcdelivery.tex}
 
-当用户程序对一个已映射的 2 MiB 大页仅修改前 4 KiB 权限——例如调用 \code{mm\_mprotect(mm, huge\_va, 4096, VM\_READ)}——或对 \code{fork} 共享的大页发起写操作时，Level-1 大页无法表达细粒度权限，必须触发\textbf{大页拆分}：
-\begin{enumerate}
-    \item \code{sv39::split\_huge\_page(root, va)} 分配一张新的 4 KiB Level-0 页表，读取原 Level-1 叶子基址 \code{base\_pa} 与低 10 位权限 \code{flags}；
-    \item 调用 \code{buddy::split\_compound\_huge\_page(base\_pa)}：将原本只在首页保存引用计数的复合大页（\code{order=9}）拆成 512 个独立的 \code{order=0} 物理页，清除 \code{PAGE\_FLAG\_HUGE}，并将首页的 \code{refcount} 原样分发到全部 512 个 \code{struct Page}；
-    \item 将 512 条保留原权限的 4 KiB PTE 填入新 L0 页表，最后一步把 Level-1 叶子原子替换为指向 L0 的非叶指针（仅置 \code{PTE\_V}）并执行 \code{sfence.vma}。
-\end{enumerate}
+\input{chapters/deep/rcproc.tex}
 
-在此之上，\code{mm\_mprotect()} 强制执行安全基石 \textbf{\code{W\^{}X}（Write XOR Execute）}——任何同时申请 \code{VM\_WRITE | VM\_EXEC} 的调用一律拒绝，自动完成三段 VMA 分裂，并在改写 PTE 时专门保留 \code{PTE\_COW} 的只读约束（\code{if (*pte \& PTE\_COW) rw\_apply \&= \textasciitilde{}PTE\_W}），防止子进程通过 \code{mprotect} 绕过写时复制污染父进程内存。堆伸缩接口 \code{mm\_brk()} 则管理从 \code{USER\_HEAP\_BASE} 起始的堆 VMA，扩张时懒分配，收缩时调用 \code{unmap\_range\_locked()} 回收物理页并按 \code{mm->cpu\_mask} 发起精准 TLB Shootdown。
+\input{chapters/deep/rckasan.tex}
 
-针对内核堆最隐蔽的三类内存漏洞——上溢/下溢越界写（OOB）、释放后使用（UAF）与重复释放（Double-Free），\code{kernel/mm/kasan.cpp} 实现了零编译器插桩依赖的 \textbf{Mini-KASAN}：每次 \code{kasan::alloc(req)} 在用户载荷前后各塞入 16 字节哨兵围栏（前红区 \code{0xCC}、后红区 \code{0xBB}），释放时先校验红区是否被踩脏、再将载荷全部涂满毒化字节 \code{0x6B} 并推入 64 槽 FIFO 隔离区（\code{QUARANTINE\_CAPACITY = 64}），直到挤出隔离区时再次全量巡检 \code{0x6B}。大页拆分与 Mini-KASAN 布局合绘如图~\ref{fig:huge-kasan} 所示。
+\input{chapters/deep/rcqueue.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Panel (a): 2 MiB HugePage Split
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyDark] at (0, 7.35)
-        {(a) 局部 \texttt{mprotect(huge\_va, 4 KiB, VM\_READ)} 触发 2 MiB 大页无损拆分};
+\input{chapters/deep/rclinux.tex}
 
-    \node[hwboxnode, minimum width=4.1cm, minimum height=1.45cm, font=\sffamily\scriptsize] (l1_old) at (2.05, 5.85)
-        {\textbf{拆分前 Level-1 叶子}\\1 条 PTE 覆盖 2 MiB\\权限 \texttt{R+W}（仅占 1 条 TLB）};
-    \node[kernnode, minimum width=4.1cm, minimum height=1.45cm, font=\sffamily\scriptsize] (phys_old) at (2.05, 3.35)
-        {\textbf{Buddy 复合大页 (\texttt{order=9})}\\仅首页 \texttt{head.refcount = N}\\其余 511 尾页 \texttt{refcount = 0}};
-    \draw[vecarrow] (l1_old.south) -- (phys_old.north);
+\input{chapters/deep/rcdesign.tex}
 
-    \draw[redarrow, line width=1.25pt] (4.35, 4.6) -- (7.45, 4.6)
-        node[midway, above=4pt, align=center, fill=white, inner sep=2pt, font=\sffamily\scriptsize\bfseries, text=DarkRed]
-        {\texttt{split\_huge\_page()}\\+ \texttt{split\_compound\_*}};
-
-    \node[hwboxnode, minimum width=3.1cm, minimum height=1.45cm, font=\sffamily\scriptsize] (l1_new) at (9.1, 4.6)
-        {\textbf{拆分后 Level-1 非叶}\\仅 \texttt{PTE\_V=1}\\指向新分配 L0 页表};
-    \node[usernode, minimum width=4.2cm, minimum height=1.3cm, font=\sffamily\scriptsize] (l0_0) at (13.7, 5.85)
-        {\texttt{L0[0]}（前 4 KiB）：\textbf{仅 \texttt{PTE\_R}}\\物理页 0 (\texttt{order=0, ref=N})};
-    \node[kernnode, minimum width=4.2cm, minimum height=1.3cm, font=\sffamily\scriptsize] (l0_1) at (13.7, 3.55)
-        {\texttt{L0[1..511]}（余 2044 KiB）：\textbf{\texttt{R+W}}\\物理页 1..511 (\texttt{order=0, ref=N})};
-
-    \draw[vecarrow] (l1_new.east) -- ++(0.45,0) |- (l0_0.west);
-    \draw[vecarrow] (l1_new.east) -- ++(0.45,0) |- (l0_1.west);
-    \node[font=\sffamily\scriptsize\bfseries, text=DarkGreen] at (13.7, 2.35)
-        {数据 \texttt{0x1122..88 / 0x8877..11} 零拷贝原位保留！};
-
-    % Divider (generous vertical separation)
-    \draw[dashed, draw=CodeBorder, thick] (0, 1.55) -- (15.8, 1.55);
-
-    % Panel (b): Mini-KASAN Layout + Quarantine (two airy rows)
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyDark] at (0, 0.92)
-        {(b) Mini-KASAN 堆对象“前后 16B 红区围栏 + 64 槽 FIFO 毒化隔离区”布局};
-
-    % Row 1: Heap object layout spanning 15.8cm
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, minimum width=3.4cm, minimum height=1.3cm] (kh) at (1.7, -0.35)
-        {\textbf{KasanHeader (16B)}\\\texttt{magic / req / total}};
-    \node[memcell, fill=SoftRed, draw=BorderRed, minimum width=3.5cm, minimum height=1.3cm] (frz) at (5.15, -0.35)
-        {\textbf{Front Redzone (16B)}\\\texttt{0xCC * 16}（抓下溢）};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, minimum width=5.4cm, minimum height=1.3cm] (pl) at (9.6, -0.35)
-        {\textbf{User Payload (\texttt{req} B)}\\free 后全涂 \texttt{0x6B}（抓释放后使用 UAF）};
-    \node[memcell, fill=SoftRed, draw=BorderRed, minimum width=3.5cm, minimum height=1.3cm] (rrz) at (14.05, -0.35)
-        {\textbf{Rear Redzone (16B)}\\\texttt{0xBB * 16}（抓上溢）};
-
-    % Row 2: State machine (left, flush with x=0) + FIFO Quarantine (right, flush with x=15.8)
-    \node[graynode, minimum width=9.6cm, minimum height=1.35cm, font=\sffamily\scriptsize] (fsm) at (4.8, -2.85)
-        {\textbf{对象生命周期状态机（\texttt{header->magic}）}\\[3pt]
-         \texttt{0x4B415341}（KASA 活跃）$\to$ \texttt{0x4B415351}（KASQ 隔离）$\to$ \texttt{0xDEAD4B41}（归还 SLUB）};
-    \node[warnnode, minimum width=5.4cm, minimum height=1.35cm, font=\sffamily\scriptsize] (q) at (13.1, -2.85)
-        {\textbf{64 槽 FIFO Quarantine 隔离区}\\先查红区 + 全涂 \texttt{0x6B}，\texttt{KASA -> KASQ}\\重复 \texttt{free} $\Rightarrow$ 拦截 Double-Free};
-
-    \draw[redarrow, line width=1.05pt] (pl.south) -- (9.6, -1.62) -| (q.north)
-        node[pos=0.25, fill=white, inner sep=2.5pt, font=\sffamily\scriptsize\bfseries, text=DarkRed] {\texttt{kasan::free()}};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{2 MiB 大页动态拆分与 Mini-KASAN 前后红区/FIFO 隔离区内存布局}
-\label{fig:huge-kasan}
-\end{figure}
-
-上述全部子系统的实时运行指标——包括 \code{nr\_active\_anon}、\code{nr\_inactive\_anon}、\code{pswpout}、\code{pswpin}、\code{zswap\_compressed}、\code{hugepages\_2m\_split}、\code{tlb\_shootdowns} 与 \code{kasan\_checks}——统一汇总暴露到伪文件 \code{/proc/vmstat}，在交互式 Shell 中敲 \code{vmstat} 即可实时透视内核内存健康度。
-
-\begin{pitfallbox}{专题 B 五个极具代表性的真实工程深坑}
-\begin{enumerate}
-    \item \textbf{AB-BA 锁顺序死锁（\code{mm->lock} $\leftrightarrow$ \code{g\_vmscan\_lock}）}：缺页路径先锁 \code{mm->lock} 再调 \code{rmap\_add()} 锁 \code{g\_vmscan\_lock}；内存回收则相反。两核并发必死锁！解法借鉴 Linux \code{mm/rmap.c} 的同一避锁原则：回收路径一律使用非阻塞 \code{try\_lock\_irqsave(irq)}，拿不到锁立即跳过本页转回链表头。
-    \item \textbf{\code{page\_cache.cpp} 必须全量从 \code{free\_page} 改为 \code{put\_page}}：引入零拷贝 \code{MAP\_SHARED} 后，同一物理页同时被 Page Cache 与进程页表引用。若缓存淘汰或 \code{invalidate\_inode()} 仍调用无视引用计数的 \code{buddy::free\_page()}，会把用户正在读写的物理页强行释放！改为 \code{buddy::put\_page()} 后，只有最后一位持有者撤出才归还 Buddy。
-    \item \textbf{大页拆分的 512 个尾页引用计数分发}：忘记调用 \code{split\_compound\_huge\_page()} 会导致后 511 页 \code{refcount} 仍为 0，进程退出逐页 \code{put\_page()} 时在第 2 页立刻下溢崩溃。
-    \item \textbf{\code{shrink\_active\_list()} 扫描上限陷阱}：若 Active 链表只有 2 页而传入 \code{max\_scan=64}，不加 \code{limit = min(max\_scan, g\_active\_pages)} 封顶就会把同一页连转 32 圈——第 1 圈清掉 \code{PTE\_A}，第 2 圈立刻误判为冷页降级，彻底毁掉二次机会时钟算法。
-    \item \textbf{\code{proc\_read} 单栈帧 2048 B 上限保护}：扩充 \code{/proc/vmstat} 20 余项指标时，栈上大数组触发编译选项 \code{-Wframe-larger-than=2048} 告警；改为堆分配 \code{new char[1536]} 并在所有出口释放，守住 16 KiB 内核栈底线。
-\end{enumerate}
-\end{pitfallbox}
-
-\begin{linuxbox}{现代内存管理深水区与 Linux 6.x 核心机制对照}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.8cm} >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{\texttt{minios} 符号 / 文件} & \textbf{Linux 6.x 对应位置} & \textbf{核心共性与生产扩展} \\
-\midrule
-\code{rmap\_add/remove} (\code{vmscan.cpp}) & \code{mm/rmap.c} (\code{try\_to\_unmap}) & 同样靠反向索引 + \code{trylock} 防 AB-BA 死锁；Linux 用 \code{anon\_vma} 区间树省内存 \\
-\code{shrink\_active/inactive\_list} & \code{mm/vmscan.c} & 相同的双链表 + 硬件 \code{PTE\_A} 老化；Linux 6.1+ 还支持多代 MGLRU \\
-\code{rle\_compress} / \code{SwapSlot} & \code{mm/zswap.c} + \code{swapfile.c} & 内存压缩前置缓存 + 原始帧回退；Linux 支持 LZ4/ZSTD 与 \code{zsmalloc} \\
-\code{oom\_badness} / \code{oom\_kill\_victim} & \code{mm/oom\_kill.c} & 相似的 \code{rss + swap + adj} 评分思路与 PID 1 豁免；Linux 还会纳入页表页与内存 cgroup 约束 \\
-\code{split\_huge\_page} + \code{split\_compound\_*} & \code{mm/huge\_memory.c} & 同为 L1 大页拆 512 项 L0 页表并分发复合页 \code{refcount} \\
-\code{tlb\_shootdown\_mask} (\code{smp.cpp}) & \code{arch/riscv/mm/tlbflush.c} & 均按 \code{mm\_cpumask} 精准发送 \code{sbi\_remote\_sfence\_vma} \\
-\code{kasan::alloc/free} (\code{kasan.cpp}) & \code{mm/kasan/\{common,quarantine\}.c} & 同为 Redzone + FIFO 隔离区；真 KASAN 另有 1:8 Shadow Memory 实时插桩 \\
-\bottomrule
-\end{tabularx}
-\end{linuxbox}
-
-\begin{labbox}{实测验收、GDB 断点与思考题}
-\begin{itemize}
-    \item \textbf{运行验收}：执行 \code{make test-p6} 或 \code{make test-p9}，观察 \code{[deep-mm] B1/B2/B3} 输出中的 \code{zswap=4096B->38B}、\code{saved\_ipis=24} 以及 Mini-KASAN 故障注入拦截统计；进入 \code{make shell} 后运行 \code{vmstat} 查看实时指标。
-    \item \textbf{GDB 观察点}：\code{b mm::vmscan::shrink\_inactive\_list}、\code{b mm::sv39::split\_huge\_page}、\code{b mm::do\_page\_fault}，在 \code{split\_huge\_page} 前后打印 \code{*pte1} 与 \code{l0->entries[0..1]} 亲眼见证 L1 叶子拆成 L0。
-    \item \textbf{思考题}：(1) 若进程曾在核 1 运行后迁移回核 0，\code{mm->cpu\_mask} 的第 1 位为何必须持续保持置位？(2) 在 \code{sv39::clone\_user\_cow()} 中遇到已换出的 Swap PTE，为何直接 \code{swap\_dup\_slot()} 共享槽位而不先换入内存？
-\end{itemize}
-\end{labbox}
+\input{chapters/deep/rcexam.tex}
 
 % ============================================================================
 % Chapter 16 (Lesson 17): Topic A Deep Dive - CoW FS, O_DIRECT & Readahead
 % ============================================================================
-\chapter{专题 A 深化：CoW 写时复制文件系统与 O\_DIRECT / 顺序预读}
+\chapter{文件的过去与现在，快照、直接读取和预读}
 \label{ch:cowfs-directio}
 
-\meta{lesson-17}{\code{kernel/fs/cowfs.cpp}、\code{kernel/fs/include/fs/cowfs.hpp}、\code{kernel/fs/vfs.cpp}、\code{kernel/fs/page\_cache.cpp}}{\code{fs/btrfs/\{ctree,transaction,reflink\}.c}、\code{fs/iomap/direct-io.c}、\code{mm/readahead.c}}{make test-p6}
+\meta{lesson-17}
+     {\code{kernel/fs/\{cowfs,vfs,page\_cache,minifs\}.cpp}、\\\code{kernel/drivers/virtio\_blk.cpp}}
+     {\code{fs/btrfs/\{transaction,disk-io,reflink,ctree\}.c}、\\\code{fs/iomap/direct-io.c}、\code{mm/\{filemap,readahead\}.c}}
+     {python3 scripts/book\_versions.py}
 
-传统文件系统（如 ext4）采用\textbf{原地覆写（In-Place Update）}模型：修改文件第 0 块时，直接把新字节覆盖回原磁盘扇区。这种设计有两个天生短板：一是写到一半断电就会把旧数据劈成两半，必须依赖 WAL 日志（JBD2）写两遍来兜底；二是无法零拷贝地拍出整卷瞬时快照。本章介绍现代 Btrfs / ZFS / APFS 背后的\textbf{写时复制（Copy-on-Write，CoW）}范式，并在 VFS 层补全高性能存储的两大法宝：\code{O\_DIRECT} 零缓存污染直通与自适应顺序预读。
+\input{chapters/deep/vsintro.tex}
 
-\section{零基础存储直觉：Page Cache、DMA、\code{O\_DIRECT} 与 CoW 范式}
+\input{chapters/deep/vssplit.tex}
 
-\begin{hwbox}{磁盘延迟、DMA 搬运、为什么数据库偏偏要绕过 Page Cache？}
-如果你此前只在应用层调用过 \code{fopen/fread}，先记住三条底层存储的物理真相：
-\begin{enumerate}
-    \item \textbf{为什么默认都有 Page Cache？} CPU 读内存只需几十纳秒，读硬盘/SSD 却要几十微秒到几毫秒，相差上万倍。操作系统因此在内存里开辟\textbf{页缓存（Page Cache）}，按 4 KiB 为单位缓存热点文件块，让绝大多数 \code{read()/write()} 直接在内存命中。
-    \item \textbf{什么是 DMA？为什么数据库反而要求 \code{O\_DIRECT}？} 磁盘把数据搬入内存时，无需 CPU 逐字节拷贝，而是由硬件控制器直接写入物理内存——这叫 \textbf{DMA（直接内存访问）}。普通缓冲读会经历“磁盘 $\xrightarrow{\text{DMA}}$ Page Cache $\xrightarrow{\text{memcpy}}$ 用户缓冲”的二次拷贝；而像 MySQL InnoDB / RocksDB 这类数据库自己在用户态维护了精调缓冲池，再走 Page Cache 不但一份数据占双倍内存，大表扫描还会把系统里其他热文件全部挤出缓存！\code{O\_DIRECT} 标志允许程序\textbf{直接绕过 Page Cache 直通底层块设备}，做到零缓存污染。
-    \item \textbf{CoW 的核心哲学：“修书绝不在原页涂改”}：每当修改数据时，CoW 文件系统永远把改动写进\textbf{全新空闲块}，沿树路径向上克隆新的元数据节点，最后仅用\textbf{一步原子操作翻转双槽总书签（Dual-Slot Superblock）}。翻转前断电，旧树 100\% 完好；想拍整卷快照？把当前总书签的引用计数加 1 钉住即可，耗时 $O(1)$、新增物理块严格为 \textbf{0}！
-\end{enumerate}
-\end{hwbox}
+\input{chapters/deep/vsroute.tex}
 
-\section{\code{cowfs} 不可变三层引用计数模型与双槽原子提交}
+\input{chapters/deep/vslayout.tex}
 
-挂载在 \code{/cow} 的 \code{cowfs}（\code{kernel/fs/cowfs.cpp}）由严格不可变的三层结构构成（\code{MAX\_COW\_BLOCKS=256}、\code{MAX\_FILE\_BLOCKS=16}、\code{MAX\_FILES\_PER\_ROOT=32}、\code{MAX\_SNAPSHOTS=16}）：
-\begin{itemize}
-    \item \textbf{\code{CowBlock}}：池化管理的 4 KiB Buddy 物理页帧，带引用计数 \code{refcount}；\textbf{一旦提交永不原地改写}，引用归零时自动归还 Buddy。
-    \item \textbf{\code{CowFileNode}}：不可变文件元数据节点，存文件名、\code{ino}（从 \code{g\_next\_ino = 5000} 递增）、大小与 16 个块索引 \code{blocks[]}（\code{-1} 表示稀疏空洞），可被活跃根与多个历史快照共同引用。
-    \item \textbf{\code{CowRoot}}：不可变整卷树根，携带单调递增事务代际号 \code{generation}（对标 Btrfs \code{transid} / ZFS \code{txg}）以及文件指针数组 \code{files[]}。
-    \item \textbf{双槽交替超级块 \code{g\_sb\_slots[2]}}：配合 \code{g\_active\_slot}（\code{0} 或 \code{1}），每次事务先在备用槽 \code{next\_slot = 1 - g\_active\_slot} 备妥新根，最后单步翻转 \code{g\_active\_slot} 完成原子提交。
-\end{itemize}
+\input{chapters/deep/vsedge.tex}
 
-整个双槽切换、$O(1)$ 零拷贝快照、\code{reflink} 文件克隆与局部覆写（精确 +1 增量块）的拓扑关系如图~\ref{fig:cowfs-tree} 所示。
+\input{chapters/deep/vsgraph.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Tier 1: Dual-slot superblock
-    \node[hwboxnode, minimum width=9.4cm, minimum height=0.95cm, font=\sffamily\footnotesize] (sb) at (8.7, 8.65)
-        {\textbf{Dual-Slot Superblock 双槽交替总书签 \texttt{g\_sb\_slots[2]}}};
-    \node[memcell, fill=CodeBg, minimum width=4.7cm, minimum height=0.82cm] (slot0) at (6.35, 7.55)
-        {\texttt{slot[0]}（旧槽位，被 \texttt{snap1} 钉住）};
-    \node[memcell, fill=SoftGreen, draw=BorderGreen, minimum width=4.7cm, minimum height=0.82cm] (slot1) at (11.05, 7.55)
-        {\textbf{\texttt{slot[1]}（\texttt{g\_active\_slot=1} 活跃）}};
+\input{chapters/deep/vsaudit.tex}
 
-    % Tier 2: Snapshot + Roots (generous 1.35cm gap below slots)
-    \node[usernode, minimum width=3.0cm, minimum height=1.45cm, font=\sffamily\scriptsize] (snap) at (1.5, 5.25)
-        {\textbf{快照 \texttt{snap1}}\\$O(1)$ 钉住根\\额外块 \textbf{+0}};
-    \node[graynode, minimum width=4.1cm, minimum height=1.45cm, font=\sffamily\scriptsize] (r0) at (6.35, 5.25)
-        {\textbf{\texttt{CowRoot} gen=2}\\\texttt{refcount = 2}\\（\texttt{slot[0]} + \texttt{snap1}）};
-    \node[kernnode, minimum width=4.1cm, minimum height=1.45cm, font=\sffamily\scriptsize] (r1) at (12.35, 5.25)
-        {\textbf{\texttt{CowRoot} gen=3}\\\texttt{refcount = 1}\\原子翻转后生效};
+\input{chapters/deep/vspin.tex}
 
-    % Tier 3: FileNodes (generous 1.4cm gap below Roots)
-    \node[graynode, minimum width=4.3cm, minimum height=1.45cm, font=\sffamily\scriptsize] (fn0) at (2.55, 2.4)
-        {\textbf{\texttt{CowFileNode v1}}\\\texttt{data.bin}（历史完好）\\\texttt{blocks=[B0, B1]}};
-    \node[kernnode, minimum width=4.3cm, minimum height=1.45cm, font=\sffamily\scriptsize] (fn1) at (7.95, 2.4)
-        {\textbf{\texttt{CowFileNode v2}}\\\texttt{data.bin}（改前 19B）\\\texttt{blocks=[B2, B1]}};
-    \node[usernode, minimum width=4.3cm, minimum height=1.45cm, font=\sffamily\scriptsize] (fn2) at (13.35, 2.4)
-        {\textbf{\texttt{CowFileNode clone}}\\\texttt{clone.bin}（\texttt{reflink} +0 块）\\\texttt{blocks=[B2, B1]}};
+\input{chapters/deep/vsclone.tex}
 
-    % Tier 4: Physical CowBlocks (generous 1.5cm gap below FileNodes for clean diagonals)
-    \node[memcell, fill=CodeBg, minimum width=4.3cm, minimum height=1.15cm] (b0) at (2.55, -0.45)
-        {\textbf{Block 0 (\texttt{ref=1})}\\\texttt{"AAAA..."}（快照独占保留）};
-    \node[memcell, fill=SoftBlue, draw=AccentBlue, minimum width=4.3cm, minimum height=1.15cm] (b1) at (7.95, -0.45)
-        {\textbf{Block 1 (\texttt{ref=3} 三方共享)}\\\texttt{"BBBB..."}（未改写，零拷贝）};
-    \node[memcell, fill=SoftRed, draw=BorderRed, minimum width=4.3cm, minimum height=1.15cm] (b2) at (13.35, -0.45)
-        {\textbf{Block 2 (\texttt{ref=2} 唯一新增 +1 块)}\\\texttt{"COW\_..."}（覆写分裂产生）};
+\input{chapters/deep/vspatch.tex}
 
-    % Edges
-    \draw[vecarrow] (slot0.south) -- (r0.north);
-    \draw[vecarrow, draw=BorderGreen!90, line width=1.15pt] (slot1.south) -- (r1.north);
-    \draw[vecarrow, draw=BorderAmber!95, line width=1.05pt] (snap.east) -- (r0.west);
-    \draw[dasharrow] (r0.east) -- (r1.west)
-        node[midway, above=3pt, fill=white, inner sep=2pt, font=\sffamily\scriptsize] {\texttt{clone\_root}};
+\input{chapters/deep/vsbranch.tex}
 
-    \draw[vecarrow] (r0.south) -- (fn0.north);
-    \draw[vecarrow] (r1.south) -- (fn1.north);
-    \draw[vecarrow] (r1.south east) -- (fn2.north);
+\input{chapters/deep/vsback.tex}
 
-    \draw[vecarrow] (fn0.south) -- (b0.north);
-    \draw[vecarrow] (fn0.south east) -- (b1.north west);
-    \draw[vecarrow, draw=BorderRed] (fn1.south east) -- (b2.north west);
-    \draw[vecarrow] (fn1.south) -- (b1.north);
-    \draw[vecarrow, draw=BorderRed] (fn2.south) -- (b2.north);
-    \draw[vecarrow] (fn2.south west) -- (b1.north east);
+\input{chapters/deep/vsrecycle.tex}
 
-    % Bottom rollback callout neatly routed outside all boxes
-    \node[usernode, minimum width=14.6cm, minimum height=0.85cm, font=\sffamily\scriptsize\bfseries, text=DarkAmber] (rb) at (8.2, -2.2)
-        {一键 \texttt{rollback\_snapshot("snap1")}：克隆 \texttt{gen=2} 生成 \texttt{gen=4} 并原子翻转活跃槽，\texttt{B2} 引用归零自动释放！};
-    \draw[dasharrow, draw=BorderAmber!95, line width=1.0pt] (snap.west) -- ++(-0.45, 0) |- (rb.west);
-\end{tikzpicture}
-\end{adjustbox}
-\caption{CoW B-Tree 双槽 Superblock 原子切换、$O(1)$ 快照、\texttt{reflink} 与局部写入（+1 增量块）}
-\label{fig:cowfs-tree}
-\end{figure}
+\input{chapters/deep/vspeak.tex}
 
-四种核心操作如何保持严格的不变量？
-\begin{enumerate}
-    \item \textbf{写时复制写入 \code{cow\_file\_write()}}：先克隆整卷树根 \code{clone\_root\_locked()} 与目标文件节点 \code{clone\_file\_node\_locked()}，再为被改写的块分配全新 \code{fresh\_blk}（先拷旧块内容再打补丁），原块调用 \code{put\_block\_locked()}，最后调用 \code{commit\_new\_root\_locked(new\_root)} 翻转槽位。
-    \item \textbf{$O(1)$ 瞬时快照 \code{create\_snapshot(name)}}：仅仅执行 \code{++cur->refcount} 并将 \code{cur} 存入 \code{g\_snapshots[i].root}，额外数据块分配严格为 0。
-    \item \textbf{零拷贝文件克隆 \code{reflink(src, dst)}}：为 \code{dst} 分配新 inode，直接复制 \code{blocks[]} 数组并对每一块递增 \code{refcount}（0 字节拷贝），直到任一方被写入才对改动的那一块触发 CoW 分裂。
-    \item \textbf{一键原子回滚 \code{rollback\_snapshot(name)}}：刻意调用 \code{clone\_root\_locked(g\_snapshots[i].root)} 生成新的更高代际根（如 \code{gen=4}）再翻转 \code{g\_active\_slot}，既保证 \code{generation} 严格单调递增，又确保快照对象本身永远只读不可变。
-\end{enumerate}
+\input{chapters/deep/vscross.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/fs/cowfs.cpp：永不原地改写的 CoW 事务与双槽提交}]
-CowRoot *new_root = clone_root_locked(old_root);         // generation = g_generation + 1
-CowFileNode *new_fn = clone_file_node_locked(old_root->files[idx]);
-put_file_node_locked(new_root->files[idx]);
-new_root->files[idx] = new_fn;
+\input{chapters/deep/vswhole.tex}
 
-while (done < len) {
-    i32 old_blk = new_fn->blocks[blk_idx];
-    const void *init_src = (old_blk >= 0 && g_blocks[old_blk].pa != 0)
-                               ? reinterpret_cast<const void *>(g_blocks[old_blk].pa)
-                               : nullptr;
-    i32 fresh_blk = alloc_block_locked(init_src);        // 永远分配新块，绝不原地写旧块！
-    if (old_blk >= 0) {
-        ++g_cow_splits;
-        put_block_locked(old_blk);                       // 若快照/reflink仍在引用则完好保留
-    }
-    new_fn->blocks[blk_idx] = fresh_blk;
-    memcpy(reinterpret_cast<u8 *>(g_blocks[fresh_blk].pa) + blk_off, src + done, chunk);
-    ...
-}
-commit_new_root_locked(new_root);                        // 写备用槽后单步翻转 g_active_slot
-\end{lstlisting}
+\input{chapters/deep/vsholes.tex}
 
-\section{\code{O\_DIRECT} 零缓存污染旁路与自适应 \code{1 -> 2 -> 4} 顺序预读}
+\input{chapters/deep/vsappend.tex}
 
-在 VFS 层（\code{kernel/fs/vfs.cpp} 与 \code{kernel/fs/page\_cache.cpp}），我们为文件读路径引入了双轨策略：
-\begin{itemize}
-    \item \textbf{\code{O\_DIRECT = 0x4000} 直通路径}：打开文件带有 \code{O\_DIRECT} 时，\code{pc\_file\_read()} 完全跳过 \code{page\_cache::get\_page()}，申请临时物理页直接调用底层 \code{ino->iops->read\_page()} 读取并拷贝给调用方，随后立刻释放临时页。自检验证执行后 Page Cache 的 \code{misses} 与 \code{cached\_pages} 增量严格为 \textbf{0}。
-    \item \textbf{常规缓冲读 + 自适应 \code{1 -> 2 -> 4} 顺序预读}：每个打开文件句柄 \code{struct File} 记录上一次命中的页号 \code{ra\_last\_page} 与当前预读窗口 \code{ra\_window}。首次读取第 0 页时不盲目预读；一旦检测到连续顺序读（\code{page\_idx == ra\_last\_page + 1}），窗口按 \code{0 -> 1 -> 2 -> 4} 指数倍增，调用 \code{page\_cache::readahead(ino, page\_idx + 1, ra\_window)} 提前装载后续页（自动以文件总页数 \code{max\_pages} 封顶并跳过已缓存页）；若发生随机跳读，\code{ra\_window} 立刻归零，绝不浪费磁盘带宽。
-\end{itemize}
+\input{chapters/deep/vsstale.tex}
 
-两条路径的数据流与缓存影响对比如图~\ref{fig:odirect-ra} 所示。
+\input{chapters/deep/vspos.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Top lane card: Buffered Read + Readahead
-    \node[draw=AccentBlue!55, line width=0.8pt, rounded corners=5pt, fill=SoftBlue!28,
-          minimum width=16.5cm, minimum height=3.1cm] (laneA) at (8.25, 3.65) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyMid] at (0.35, 4.78)
-        {路径 A：常规缓冲读（\texttt{O\_RDONLY}）—— 自适应 \texttt{1 -> 2 -> 4} 顺序预读窗口};
+\input{chapters/deep/vsneg.tex}
 
-    \node[usernode, minimum width=2.55cm, minimum height=1.45cm, font=\sffamily\scriptsize] (app1) at (1.6, 3.25)
-        {\textbf{应用/调用方}\\顺序读 Page 0,1,2};
-    \node[kernnode, minimum width=3.45cm, minimum height=1.45cm, font=\sffamily\scriptsize] (ra) at (5.85, 3.25)
-        {\textbf{顺序检测状态机}\\\texttt{page\_idx == last + 1}\\窗口倍增 \texttt{0->1->2->4}};
-    \node[hwboxnode, minimum width=3.45cm, minimum height=1.45cm, font=\sffamily\scriptsize] (pc) at (10.65, 3.25)
-        {\textbf{Page Cache (4 KiB)}\\命中直接 \texttt{memcpy} 返回\\预取 Page 2 / 3..4};
-    \node[graynode, minimum width=2.55cm, minimum height=1.45cm, font=\sffamily\scriptsize] (blk1) at (14.9, 3.25)
-        {\textbf{底层块驱动}\\\texttt{iops->read\_page}\\按文件尾封顶};
+\input{chapters/deep/vstrunc.tex}
 
-    \draw[vecarrow] (app1.east) -- (ra.west)
-        node[midway, above=3pt, fill=SoftBlue!28, inner sep=1.5pt, font=\sffamily\scriptsize] {\texttt{fs::read}};
-    \draw[vecarrow] (ra.east) -- (pc.west)
-        node[midway, above=3pt, fill=SoftBlue!28, inner sep=1.5pt, font=\sffamily\scriptsize] {\texttt{readahead}};
-    \draw[vecarrow] (pc.east) -- (blk1.west)
-        node[midway, above=3pt, fill=SoftBlue!28, inner sep=1.5pt, font=\sffamily\scriptsize] {Miss/预取};
+\input{chapters/deep/vswire.tex}
 
-    % Divider (generous vertical separation)
-    \draw[dashed, draw=CodeBorder, thick] (0, 1.48) -- (16.5, 1.48);
+\input{chapters/deep/vslimit.tex}
 
-    % Bottom lane card: O_DIRECT
-    \node[draw=BorderRed!55, line width=0.8pt, rounded corners=5pt, fill=SoftRed!22,
-          minimum width=16.5cm, minimum height=3.85cm] (laneB) at (8.25, -1.05) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=DarkRed] at (0.35, 0.45)
-        {路径 B：直通读（\texttt{O\_RDONLY | O\_DIRECT}）—— 完全绕过 Page Cache，零缓存污染};
+\input{chapters/deep/vspool.tex}
 
-    \node[usernode, minimum width=2.55cm, minimum height=1.45cm, font=\sffamily\scriptsize] (app2) at (1.6, -0.95)
-        {\textbf{数据库/大流}\\\texttt{O\_DIRECT=0x4000}};
-    \node[warnnode, minimum width=3.45cm, minimum height=1.45cm, font=\sffamily\scriptsize] (bypass) at (5.85, -0.95)
-        {\textbf{旁路分支直通}\\不查/不写 Page Cache\\临时 4 KiB 帧即用即释};
-    \node[memcell, fill=CodeBg, draw=CodeBorder, dashed, minimum width=3.45cm, minimum height=1.45cm] (pc_skip) at (10.65, -0.95)
-        {\textbf{Page Cache 完全跳过}\\\texttt{misses +0, cached +0}\\零热点驱逐污染};
-    \node[graynode, minimum width=2.55cm, minimum height=1.45cm, font=\sffamily\scriptsize] (blk2) at (14.9, -0.95)
-        {\textbf{底层块驱动}\\\texttt{iops->read\_page}\\直接搬运原始数据};
+\input{chapters/deep/vsretry.tex}
 
-    \draw[redarrow] (app2.east) -- (bypass.west);
-    \draw[redarrow, line width=1.15pt] (bypass.south) -- (5.85, -2.42) -- (14.9, -2.42) -- (blk2.south);
-    \node[fill=SoftRed!22, inner sep=2.5pt, font=\sffamily\scriptsize\bfseries, text=DarkRed] at (10.38, -2.42)
-        {完全绕过 Page Cache，直通底层存储（0 缓存污染）};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{常规缓冲读（自适应 \texttt{1->2->4} 预读）与 \texttt{O\_DIRECT} 绕过 Page Cache 对比}
-\label{fig:odirect-ra}
-\end{figure}
+\input{chapters/deep/vscost.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/fs/vfs.cpp：pc\_file\_read() 的 O\_DIRECT 旁路与自适应预读逻辑}]
-if ((file->flags & O_DIRECT) != 0 && ino->iops && ino->iops->read_page) {
-    paddr_t tmp_pa = mm::buddy::alloc_page(/*zeroed=*/true);
-    while (done < to_read) {
-        ino->iops->read_page(ino, page_idx, reinterpret_cast<void *>(tmp_pa));
-        memcpy(dst + done, reinterpret_cast<const u8 *>(tmp_pa) + page_off, chunk);
-        ...
-    }
-    mm::buddy::free_page(tmp_pa);
-    return static_cast<isize>(done);
-}
-// 常规缓冲读路径：检测到连续顺序访问后，按 0->1->2->4 倍增预读窗口
-if (page_idx != file->ra_last_page) {
-    if (file->ra_last_page != ~0ULL && page_idx == file->ra_last_page + 1) {
-        file->ra_window = (file->ra_window < 4)
-                              ? (file->ra_window == 0 ? 1 : file->ra_window * 2) : 4;
-        page_cache::readahead(ino, page_idx + 1, file->ra_window);
-    } else {
-        file->ra_window = 0;                             // 随机跳读立即复位，不浪费带宽
-    }
-    file->ra_last_page = page_idx;
-}
-\end{lstlisting}
+\input{chapters/deep/vspublish.tex}
 
-\begin{pitfallbox}{专题 A 工程权衡：为什么 \code{refcount == 1} 也不原地写？}
-\begin{enumerate}
-    \item \textbf{唯一引用块的掉电原子性陷阱}：初学者常问“如果某个 \code{CowBlock} 的 \code{refcount == 1}，是不是可以直接原地覆写省一次分配？”绝对不行！因为该块仍属于当前已提交的活跃槽位；一旦原地覆写中途掉电，旧超级块指向的数据已被破坏。唯有坚持“已提交块永不原地改写”，双槽切换才具备真正的掉电原子性。
-    \item \textbf{物理块精确账本校验}：\code{cowfs::run\_selftests()} 严格校验全生命周期无泄漏：写 8 KiB（2 块）$\to$ 快照 \code{snap1}（\textbf{+0 块}）$\to$ 仅覆写 Block 0 前 19 B（\textbf{+1 增量块}，总量 3 块，快照仍读出原始 \code{'A'}）$\to$ \code{reflink}（\textbf{+0 块}）$\to$ 回滚 \code{snap1} 后废弃块级联归零释放。
-    \item \textbf{缓冲写与 \code{O\_DIRECT} 读的一致性}：若进程 A 刚通过 Page Cache 写入脏页尚未刷盘，进程 B 用 \code{O\_DIRECT} 直读磁盘就会看到陈旧数据；生产级 Linux \code{iomap\_dio\_rw()} 会在发起直通 I/O 前强制调用 \code{filemap\_write\_and\_wait\_range()} 刷出重叠区间的脏缓存。
-\end{enumerate}
-\end{pitfallbox}
+\input{chapters/deep/vsreboot.tex}
 
-\begin{linuxbox}{CoW 与 Direct I/O 对应 Linux 6.x 源码}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.0cm} >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{\texttt{minios} 符号 / 文件} & \textbf{Linux 6.x 对应位置} & \textbf{设计共性与演进} \\
-\midrule
-\code{CowRoot} / \code{g\_sb\_slots[2]} & \code{fs/btrfs/\{ctree.h,transaction.c\}} & CoW 树 + 新代际根原子提交；真 Btrfs 多副本落盘并带 CRC32C 校验 \\
-\code{cowfs::create\_snapshot} & \code{fs/btrfs/ioctl.c} & 同为 $O(1)$ 钉住根指针实现瞬时只读/可写快照 \\
-\code{cowfs::reflink} & \code{fs/btrfs/reflink.c} (\code{FICLONE}) & 共享块引用计数零拷贝克隆，写时按块分裂 \\
-\code{pc\_file\_read} (\code{O\_DIRECT}) & \code{fs/iomap/direct-io.c} & 旁路 Page Cache；Linux 直接固定用户物理页组 DMA 散列表实现零临时拷贝 \\
-\code{ra\_window} + \code{readahead} & \code{mm/readahead.c} & 按文件句柄检测顺序流并指数放大窗口；Linux 异步发起后台预读 \\
-\bottomrule
-\end{tabularx}
-\end{linuxbox}
+\input{chapters/deep/vspersist.tex}
 
-\begin{labbox}{实测验收、GDB 断点与思考题}
-\begin{itemize}
-    \item \textbf{运行验收}：执行 \code{make test-p6}，确认 \code{[topic-a] A3 CoW FS} 与 \code{[topic-a] A4 O\_DIRECT (0 cache pollution) + Sequential Readahead} 全部 \code{PASS}；进入 \code{make shell} 执行 \code{mounts} 与 \code{ls /cow}。
-    \item \textbf{GDB 观察点}：\code{b fs::cowfs::cow\_file\_write} 与 \code{b fs::page\_cache::readahead}，单步越过 \code{commit\_new\_root\_locked} 观察 \code{g\_active\_slot} 在 \code{0 <-> 1} 间翻转。
-    \item \textbf{思考题}：(1) 对频繁做 4 KiB 随机覆写的数据库文件，CoW 文件系统相比原地写为何容易出现碎片化与写放大？(2) 真实磁盘上的 \code{O\_DIRECT} 为何通常要求用户缓冲地址与长度按 512 B 或 4096 B 对齐？
-\end{itemize}
-\end{labbox}
+\input{chapters/deep/vsrecover.tex}
+
+\input{chapters/deep/vsdamage.tex}
+
+\input{chapters/deep/vslinux.tex}
+
+\input{chapters/deep/vstree.tex}
+
+\input{chapters/deep/vsiomap.tex}
+
+\input{chapters/deep/vspath.tex}
+
+\input{chapters/deep/vsdirect.tex}
+
+\input{chapters/deep/vscallback.tex}
+
+\input{chapters/deep/vsdirty.tex}
+
+\input{chapters/deep/vsflagged.tex}
+
+\input{chapters/deep/vsfail.tex}
+
+\input{chapters/deep/vsstrict.tex}
+
+\input{chapters/deep/vsprefix.tex}
+
+\input{chapters/deep/vsra.tex}
+
+\input{chapters/deep/vswarm.tex}
+
+\input{chapters/deep/vsstream.tex}
+
+\input{chapters/deep/vsmodel.tex}
+
+\input{chapters/deep/vsskip.tex}
+
+\input{chapters/deep/vsstride.tex}
+
+\input{chapters/deep/vsfiles.tex}
+
+\input{chapters/deep/vssmall.tex}
+
+\input{chapters/deep/vscap.tex}
+
+\input{chapters/deep/vspins.tex}
+
+\input{chapters/deep/vsdrain.tex}
+
+\input{chapters/deep/vslinuxra.tex}
+
+\input{chapters/deep/vstest.tex}
+
+\input{chapters/deep/vsexam.tex}
 
 % ============================================================================
 % Chapter 17 (Lesson 18): Topic C - EEVDF+PI, MCS/MPMC & Lightweight Container
 % ============================================================================
-\chapter{专题 C：完整 EEVDF+PI 锁、MCS/MPMC 原语与轻量级容器}
+\chapter{谁能继续运行，调度、锁、并发队列与容器}
 \label{ch:sched-sync-container}
 
-\meta{lesson-18}{\code{kernel/sched/sched.cpp}、\code{kernel/sync/pi\_mutex.cpp}、\code{kernel/sync/include/sync/\{mcs\_lock,mpmc\_ring\}.hpp}、\code{kernel/arch/riscv64/smp.cpp}、\code{kernel/proc/container.cpp}}{\code{kernel/sched/fair.c} (\code{pick\_eevdf})、\code{kernel/locking/\{rtmutex,qspinlock\}.c}、\code{kernel/pid\_namespace.c}、\code{fs/namespace.c}、\code{kernel/cgroup/cgroup.c}}{make test-p3 / make test-p4 / make test-p9}
+\meta{lesson-18}
+     {\code{kernel/sched/sched.cpp}、\code{kernel/sync/pi\_mutex.cpp}、\\\code{kernel/sync/include/sync/\{mcs\_lock,mpmc\_ring\}.hpp}、\\\code{kernel/arch/riscv64/smp.cpp}、\code{kernel/proc/container.cpp}}
+     {\code{kernel/sched/fair.c}、\code{kernel/locking/\{rtmutex,qspinlock\}.c}、\\\code{kernel/pid.c}、\code{fs/namespace.c}、\code{kernel/cgroup/cgroup.c}}
+     {python3 scripts/book\_concurrency.py}
 
-在多核处理器时代，决定操作系统性能与稳定性的往往不是算法的大 $O$ 复杂度，而是\textbf{调度延迟确定性}、\textbf{64 字节 CPU 缓存行上的硬件物理博弈}，以及\textbf{进程资源隔离的精细度}。本章将完整剖析 Linux 6.6+ 默认调度器 EEVDF 与防优先级反转的 PI 互斥锁，揭示为何 MCS 队列锁在 4 核上比 Ticket 锁暴涨 2.18 倍，剖析 Vyukov 无锁 MPMC 环的 RVWMO 内存序，最后亲手拆解轻量级容器的三大内核支柱。
+\input{chapters/deep/cxintro.tex}
 
-\section{零基础硬件直觉：64B 缓存行乒乓、RVWMO 内存序与容器本质}
+\input{chapters/deep/cxlab.tex}
 
-\begin{hwbox}{L1 缓存行 MESI 一致性风暴、弱内存序与“容器不是虚拟机”}
-\begin{enumerate}
-    \item \textbf{64 字节缓存行（Cache Line）与 MESI 缓存行乒乓}：CPU 算一次加法不到 1 纳秒，读内存条却要近 100 纳秒，因此每个核心都有极快的私家 \textbf{L1 缓存}。硬件从不按 1 字节同步内存，而是按 \textbf{64 字节一块（Cache Line）}整块搬运，并靠 \textbf{MESI 协议}维护多核一致：只要核心 0 修改了某块 64 字节内存，硬件就会立刻通过互联总线向其他所有核心广播 \textbf{Invalid（作废）} 消息！如果两个互不相关的变量不小心挤在同一条 64 字节缓存行里，两个核各改各的也会疯狂互相作废对方缓存——这叫\textbf{伪共享（False Sharing）}，因此高频原子变量必须加 \code{alignas(64)} 独占整条缓存行。
-    \item \textbf{RISC-V 弱内存模型（RVWMO）与 \code{Acquire / Release}}：为了加速执行，RISC-V CPU 会对互不依赖的内存读写做硬件重排。若生产者先立起“数据就绪”标志、后写入数据，消费者在另一核看到标志时就会读到旧垃圾！我们用 C++20 内存序精准约束硬件：\textbf{\code{Release} 写}保证“此前所有数据写完再公开标志”，\textbf{\code{Acquire} 读}保证“看到标志后再读数据”，既确保多核正确性，又避免滥用最重的全局屏障 \code{SeqCst}。
-    \item \textbf{容器不是虚拟机}：虚拟机模拟整套硬件跑第二个内核；容器里所有进程\textbf{共享同一个宿主机内核}，只是内核给进程戴上了三副面具——\textbf{PID Namespace}（进程号隔离，以为自己是 PID 1）、\textbf{Mount Namespace + OverlayFS}（独立根目录写隔离）与 \textbf{Cgroup v2}（内存与 CPU 硬件配额紧箍咒）。
-\end{enumerate}
-\end{hwbox}
+\input{chapters/deep/cxcost.tex}
 
-\section{完整 EEVDF 调度公式与 \code{PiMutex} 破解优先级反转}
+\input{chapters/deep/cxselect.tex}
 
-传统 CFS 只选已消耗虚拟时间 \code{vruntime} 最小的任务，长计算任务容易拖慢短交互任务。Linux 6.6 正式切换为 \textbf{EEVDF（Earliest Eligible Virtual Deadline First）}。在 \code{lesson-18} 的 \code{kernel/sched/sched.cpp} 中，我们把第~\ref{ch:sched}~章（\code{lesson-04}）的早期近似资格线升级为加权平均虚拟时间模型（默认 \code{NICE\_0\_WEIGHT = 1024}，默认时间片 \code{DEFAULT\_SLICE = 2} 即 20 ms；为便于阅读仍采用线性扫描就绪链表，而 Linux 6.6 通过增强红黑树实现 $O(\log N)$ 查找）：
-\begin{enumerate}
-    \item \textbf{权重折算的虚拟时间与虚拟截止期}（权重越高，虚拟时间走得越慢，获得更多真实 CPU）：
-    \[
-        \Delta v = \text{calc\_vdelta}(\Delta t,\; w) = \frac{\Delta t \times 1024 \times 1024}{w}, \qquad v_{\text{deadline}} = v_{\text{runtime}} + \Delta v(\text{slice\_ticks},\; w)
-    \]
-    \item \textbf{就绪队列加权平均虚拟时间}（先减去队内最小 $v_{\min}$ 防止 64 位乘法溢出）：
-    \[
-        \bar{v} = v_{\min} + \left\lfloor \frac{\sum_{i} (v_i - v_{\min}) \cdot w_i}{\sum_{i} w_i} \right\rfloor
-    \]
-    \item \textbf{资格过滤（Lag 约束）}：滞后量 $\text{lag}_i = \bar{v} - v_i$。仅满足 $\text{lag}_i \ge 0$（即 $v_i \le \bar{v}$，未透支应得份额）的任务具备调度资格，\code{pick\_next\_eevdf\_locked()} 在所有合格任务中挑选\textbf{最早的 $v_{\text{deadline}}$} 立刻投入运行。
-\end{enumerate}
+\input{chapters/deep/cxcompare.tex}
 
-\subsection{同一组 3 任务重算：\code{lesson-04} 近似窗口 vs \code{lesson-18} 加权平均}
+\input{chapters/deep/cxenumerate.tex}
 
-为什么 \code{lesson-18} 一定要把第~\ref{ch:sched}~章（\code{lesson-04}）里的资格线从固定偏移 \code{eligibility\_horizon = min\_vr + calc\_vdelta(DEFAULT\_SLICE, NICE\_0\_WEIGHT)} 升级为加权平均 \code{avg\_vruntime}？用同一组 3 个就绪任务亲手算一遍，立刻能看到两种规则\textbf{选出截然不同的任务}（按 \code{DEFAULT\_SLICE = 2}，基准增量 $\text{calc\_vdelta}(2, 1024) = (2 \times 1024 \times 1024)/1024 = 2048$）：
+\input{chapters/deep/cxbounds.tex}
 
-\begin{table}[H]
-\centering
-\small
-\caption{同一组 3 个就绪任务在 \code{lesson-04} 与 \code{lesson-18} 调度规则下的资格与选人对比}
-\label{tab:eevdf-recalc}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{1.45cm} c c c c >{\raggedright\arraybackslash}p{2.9cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{任务} & \textbf{权重 $w$} & \textbf{$v_{\text{runtime}}$} & \textbf{\texttt{slice}} & \textbf{$v_{\text{deadline}}$} & \textbf{\texttt{lesson-04}（阈值 $3048$）} & \textbf{\texttt{lesson-18}（阈值 $\bar{v}=1666$）} \\
-\midrule
-\textbf{Task A} & 2048 & 1000 & 4 & $1000 + 2048 = 3048$ & 合格（$1000 \le 3048$） & \textbf{合格（$\text{lag}=+666 \ge 0$）$\Rightarrow$ 选中} \\
-\textbf{Task B} & 2048 & 2200 & 1 & $2200 + 512 = 2712$ & \textbf{合格 $\Rightarrow$ 选中（最小 $v_d$）} & 不合格（$\text{lag}=-534 < 0$，已透支） \\
-\textbf{Task C} & 512 & 2200 & 2 & $2200 + 4096 = 6296$ & 合格（$2200 \le 3048$） & 不合格（$\text{lag}=-534 < 0$，已透支） \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\input{chapters/deep/cxwrap.tex}
 
-逐行核对两种算法的计算过程：
-\begin{itemize}
-    \item \textbf{\code{lesson-04}（早期近似窗口）}：队内最小 $v_{\min} = 1000$，资格上限 $\text{horizon} = 1000 + 2048 = \mathbf{3048}$。Task A（1000）、Task B（2200）、Task C（2200）全部落在 $3048$ 以内而同时获得资格；算法比较三者的 $v_{\text{deadline}}$（3048、2712、6296），最终选中 \textbf{Task B（$v_{\text{deadline}} = 2712$）}——尽管 Task B 的虚拟时间已经大幅超前于 Task A，却仅凭极短的 \code{slice = 1} 反复插队。
-    \item \textbf{\code{lesson-18}（加权平均 \code{avg\_vruntime}）}：严格按 \code{kernel/sched/sched.cpp} 第 102--112 行累加：
-    \begin{align*}
-        \text{weighted\_delta\_sum}
-            &= (1000-1000)\times 2048 + (2200-1000)\times 2048 + (2200-1000)\times 512 \\
-            &= 0 + 2{,}457{,}600 + 614{,}400 = 3{,}072{,}000 \\
-        \text{total\_weight}
-            &= 2048 + 2048 + 512 = 4608, \qquad
-        \bar{v} = 1000 + \lfloor 3{,}072{,}000 / 4608 \rfloor = 1000 + 666 = \mathbf{1666}
-    \end{align*}
-    按 $\text{lag}_i = \bar{v} - v_i \ge 0$ 过滤后，Task B 与 Task C（$v_i = 2200 > 1666$）均呈负滞后而被判为不合格；全队只有 \textbf{Task A（$1000 \le 1666$）} 合格，因此稳稳选中 \textbf{Task A}！这一差异揭示了完整 EEVDF 的真正精髓：短时间片只能帮助\textbf{未透支份额（$\text{lag} \ge 0$）}的交互任务抢占先机，绝不允许已超前透支的任务借短片饿死落后任务。
-\end{itemize}
+\input{chapters/deep/revisit.tex}
 
-但仅有高权重调度器仍会被锁破坏——著名的\textbf{优先级反转}（1997 年火星探路者号曾因此反复重启）：低权重任务 L 持有互斥锁，高权重任务 H 等锁睡眠，中等权重任务 M 却抢占了 L 的 CPU，导致高优的 H 被中优的 M 无限期饿死！\code{kernel/sync/pi\_mutex.cpp} 实现的 \code{PiMutex} 让高权重等待者阻塞时\textbf{临时把持锁者的运行权重 \code{owner\_->weight} 拔高到与自己一致}（实测自检中 \code{pi-low} 权重从 \code{256 -> 4096}），帮其快速跑完临界区放锁，并在 \code{unlock()} 瞬间归位为 \code{self->base\_weight}（\code{4096 -> 256}）：
+\input{chapters/deep/cxfloor.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/sync/pi\_mutex.cpp：优先级继承提权、防丢唤醒双检与解锁复原}]
-void PiMutex::lock() {
-    sched::Task *self = sched::current();
-    for (;;) {
-        {
-            IrqLockGuard g(lock_);
-            if (owner_ == nullptr) { owner_ = self; return; }
-            if (self->weight > owner_->weight) {         // 高权重阻塞 -> 动态提权持锁者！
-                owner_->weight = self->weight;
-                ++pi_boosts_;
-            }
-        }
-        sched::WaitEntry entry{};
-        sched::prepare_to_wait(waiters_, &entry);
-        // 双重检查：防止 prepare_to_wait 之前持锁者恰好 unlock 导致永久丢失唤醒
-        bool acquired = false;
-        {
-            IrqLockGuard g(lock_);
-            if (owner_ == nullptr) { owner_ = self; acquired = true; }
-            else if (self->weight > owner_->weight) { owner_->weight = self->weight; ++pi_boosts_; }
-        }
-        if (acquired) { sched::finish_wait(waiters_, &entry); return; }
-        sched::schedule_sleep();
-        sched::finish_wait(waiters_, &entry);
-    }
-}
-void PiMutex::unlock() {
-    sched::Task *self = sched::current();
-    {
-        IrqLockGuard g(lock_);
-        self->weight = self->base_weight;                // 恢复原始 base_weight，绝不泄露特权
-        owner_ = nullptr;
-    }
-    waiters_.wake_all();
-}
-\end{lstlisting}
+\input{chapters/deep/cxtrace.tex}
 
-\section{MCS 队列自旋锁（4 核快 2.18 倍）与 Vyukov 无锁 \code{MpmcRing}}
+\input{chapters/deep/cxtrio.tex}
 
-在 4 核高争用基准测试（\code{smp.cpp}，4 核 $\times$ 10,000 次临界区）中，\code{McsSpinLock} 仅耗时 \textbf{28,850 ticks}，而经典 \code{TicketSpinLock} 耗时 \textbf{63,090 ticks}（\textbf{MCS 快 2.18 倍}）；但在单核无争用（\code{SMP=1}）下，MCS 反而以 \code{5,260 ticks} 略慢于 Ticket 的 \code{4,370 ticks}。这一“1 核略慢、4 核暴涨”的反差，正是多核缓存一致性的最佳教材，其硬件物理机制对比如图~\ref{fig:ticket-vs-mcs} 所示。
+\input{chapters/deep/cxlinux.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Panel (a): TicketSpinLock Bus Storm (TOP, full 15.8cm width)
-    \node[draw=BorderRed!55, line width=0.8pt, rounded corners=5pt, fill=SoftRed!18,
-          minimum width=15.8cm, minimum height=5.85cm] (cardA) at (7.9, 5.2) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=DarkRed] at (0.4, 7.68)
-        {(a) \texttt{TicketSpinLock}：全核抢同一 64B 缓存行（4 核实测 \texttt{63,090 ticks}）};
+\input{chapters/deep/cxsteal.tex}
 
-    \node[warnnode, minimum width=13.2cm, minimum height=1.25cm, font=\sffamily\footnotesize] (t_line) at (7.9, 6.45)
-        {\textbf{共享 64B 缓存行：\texttt{\{ next\_ticket, serving \}}}\\持锁核解锁修改 \texttt{serving++} $\Rightarrow$ 总线向全核广播 Cache 作废！};
+\input{chapters/deep/cxpi.tex}
 
-    \node[graynode, minimum width=3.1cm, minimum height=1.15cm, font=\sffamily\scriptsize] (tc0) at (2.05, 3.85) {\textbf{Core 0}\\持锁执行 / 解锁};
-    \node[warnnode, minimum width=3.1cm, minimum height=1.15cm, font=\sffamily\scriptsize] (tc1) at (5.95, 3.85) {\textbf{Core 1}\\Cache 失效重拉};
-    \node[warnnode, minimum width=3.1cm, minimum height=1.15cm, font=\sffamily\scriptsize] (tc2) at (9.85, 3.85) {\textbf{Core 2}\\Cache 失效重拉};
-    \node[warnnode, minimum width=3.1cm, minimum height=1.15cm, font=\sffamily\scriptsize] (tc3) at (13.75, 3.85) {\textbf{Core 3}\\Cache 失效重拉};
+\input{chapters/deep/cxdonate.tex}
 
-    \draw[redarrow, line width=1.05pt] (tc0.north) -- (2.05, 5.82)
-        node[midway, fill=SoftRed!18, inner sep=2pt, font=\sffamily\scriptsize\bfseries, text=DarkRed] {写 \texttt{serving++}};
-    \draw[redarrow, <->, line width=1.0pt] (tc1.north) -- (5.95, 5.82)
-        node[midway, fill=SoftRed!18, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {MESI 作废};
-    \draw[redarrow, <->, line width=1.0pt] (tc2.north) -- (9.85, 5.82)
-        node[midway, fill=SoftRed!18, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {总线乒乓};
-    \draw[redarrow, <->, line width=1.0pt] (tc3.north) -- (13.75, 5.82)
-        node[midway, fill=SoftRed!18, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {缓存风暴};
+\input{chapters/deep/cxbefore.tex}
 
-    \node[font=\sffamily\scriptsize, text=DarkRed] at (7.9, 2.75)
-        {每次解锁触发 $O(N)$ 次全核缓存失效与总线重拉；核心数越多，互联总线带宽越快饱和};
+\input{chapters/deep/cxearly.tex}
 
-    % Horizontal divider (1.4cm clear gap between cards)
-    \draw[dashed, draw=CodeBorder, thick] (0, 1.58) -- (15.8, 1.58);
+\input{chapters/deep/cxswitch.tex}
 
-    % Panel (b): MCS Queue SpinLock (BOTTOM, full 15.8cm width)
-    \node[draw=BorderGreen!60, line width=0.8pt, rounded corners=5pt, fill=SoftGreen!22,
-          minimum width=15.8cm, minimum height=6.15cm] (cardB) at (7.9, -2.2) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=DarkGreen] at (0.4, 0.42)
-        {(b) \texttt{McsSpinLock}：每核私有 L1 本地自旋（4 核实测 \texttt{28,850 ticks}，快 \textbf{2.18x}）};
+\input{chapters/deep/cxbatch.tex}
 
-    \node[kernnode, minimum width=3.9cm, minimum height=1.4cm, font=\sffamily\scriptsize] (mn0) at (2.55, -0.95)
-        {\textbf{\texttt{McsNode 0}}\\Core 0 栈上独立缓存行\\\texttt{alignas(64)}};
-    \node[hwboxnode, minimum width=3.9cm, minimum height=1.4cm, font=\sffamily\scriptsize] (mn1) at (7.9, -0.95)
-        {\textbf{\texttt{McsNode 1}}\\Core 1 私有 L1 缓存行\\\texttt{locked = true}};
-    \node[hwboxnode, minimum width=3.9cm, minimum height=1.4cm, font=\sffamily\scriptsize] (mn2) at (13.25, -0.95)
-        {\textbf{\texttt{McsNode 2}}\\Core 2 私有 L1 缓存行\\\texttt{locked = true}};
+\input{chapters/deep/cxbroadcast.tex}
 
-    \draw[vecarrow, line width=1.05pt] (mn0.east) -- (mn1.west)
-        node[midway, above=3pt, fill=SoftGreen!22, inner sep=2pt, font=\sffamily\scriptsize] {\texttt{next}};
-    \draw[vecarrow, line width=1.05pt] (mn1.east) -- (mn2.west)
-        node[midway, above=3pt, fill=SoftGreen!22, inner sep=2pt, font=\sffamily\scriptsize] {\texttt{next}};
+\input{chapters/deep/cxnested.tex}
 
-    \node[kernnode, minimum width=3.9cm, minimum height=1.15cm, font=\sffamily\scriptsize] (mc0) at (2.55, -3.7)
-        {\textbf{Core 0}\\持锁执行临界区};
-    \node[hwboxnode, minimum width=3.9cm, minimum height=1.15cm, font=\sffamily\scriptsize] (mc1) at (7.9, -3.7)
-        {\textbf{Core 1}\\纯本地 L1 自旋};
-    \node[hwboxnode, minimum width=3.9cm, minimum height=1.15cm, font=\sffamily\scriptsize] (mc2) at (13.25, -3.7)
-        {\textbf{Core 2}\\纯本地 L1 自旋};
+\input{chapters/deep/cxchain.tex}
 
-    \draw[vecarrow, draw=BorderGreen!95, line width=1.2pt] (mc0.north east) -- (mn1.south west)
-        node[midway, fill=SoftGreen!22, inner sep=2.5pt, font=\sffamily\scriptsize\bfseries, text=DarkGreen] {点对点写 \texttt{locked=false}};
-    \draw[vecarrow, draw=AccentBlue, line width=1.0pt] (mc1.north) -- (mn1.south)
-        node[midway, right=4pt, fill=SoftGreen!22, inner sep=2pt, font=\sffamily\scriptsize, text=NavyMid] {L1 命中};
-    \draw[vecarrow, draw=AccentBlue, line width=1.0pt] (mc2.north) -- (mn2.south)
-        node[midway, right=4pt, fill=SoftGreen!22, inner sep=2pt, font=\sffamily\scriptsize, text=NavyMid] {L1 命中};
+\input{chapters/deep/cxgraph.tex}
 
-    \node[font=\sffamily\scriptsize, text=DarkGreen] at (7.9, -4.8)
-        {解锁仅精准改写后继 1 人的缓存行（$O(1)$ 点对点单播），Core 2 零打扰；单核仅多 1 次解锁 CAS（5,260 vs 4,370）};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{\texttt{TicketSpinLock} 全局缓存行总线风暴 vs \texttt{McsSpinLock} 每核私有 L1 本地自旋矢量对比}
-\label{fig:ticket-vs-mcs}
-\end{figure}
+\input{chapters/deep/cxrestore.tex}
 
-\code{McsSpinLock} 将栈上的 \code{alignas(64) McsNode} 封装在 RAII 守卫 \code{McsLockGuard} 内，做到零堆分配、零跨核共享自旋：
+\input{chapters/deep/cxticket.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/sync/include/sync/mcs\_lock.hpp：MCS 入队自旋与精准单播交棒}]
-void lock(McsNode &node) {
-    node.next.store(nullptr, lib::MemoryOrder::Relaxed);
-    node.locked.store(true, lib::MemoryOrder::Relaxed);
-    McsNode *prev = tail_.exchange(&node, lib::MemoryOrder::AcqRel);
-    if (prev != nullptr) {
-        prev->next.store(&node, lib::MemoryOrder::Release); // 挂接前驱，告知后继地址
-        while (node.locked.load(lib::MemoryOrder::Acquire)) // 只轮询自己私有 L1 缓存行！
-            arch::cpu_relax();
-    }
-}
-void unlock(McsNode &node) {
-    McsNode *succ = node.next.load(lib::MemoryOrder::Acquire);
-    if (succ == nullptr) {
-        McsNode *expected = &node;
-        if (tail_.compare_exchange_strong(expected, nullptr,
-                lib::MemoryOrder::Release, lib::MemoryOrder::Relaxed))
-            return;                                      // 确实无人排队，直接释放
-        while ((succ = node.next.load(lib::MemoryOrder::Acquire)) == nullptr)
-            arch::cpu_relax();                           // 等待刚抢走 tail_ 的后继填完 next
-    }
-    succ->locked.store(false, lib::MemoryOrder::Release);// 点对点唤醒唯一后继，零总线风暴
-}
-\end{lstlisting}
+\input{chapters/deep/cxmcs.tex}
 
-在多核消息传递层面，\code{kernel/sync/include/sync/mpmc\_ring.hpp} 实现了经典的 \textbf{Dmitry Vyukov 有界无锁 \code{MpmcRing<u64, 64>}}。\code{enqueue\_pos\_}、\code{dequeue\_pos\_} 以及 64 个 \code{Cell\{ Atomic<u64> seq; T data; \}} 全部 64 字节对齐防伪共享。初始时 \code{cells\_[i].seq = i}：
-\begin{itemize}
-    \item \textbf{入队 \code{try\_push()}}：用 \code{Acquire} 读槽位 \code{seq}，若 \code{diff = seq - pos == 0} 说明槽位空闲，用 \code{Relaxed} CAS 抢占 \code{enqueue\_pos\_}（\code{pos -> pos + 1}），写入 \code{data} 后用 \code{Release} 发布 \code{seq = pos + 1}；若 \code{diff < 0} 则环满。
-    \item \textbf{出队 \code{try\_pop()}}：用 \code{Acquire} 读 \code{seq}，若 \code{diff = seq - (pos + 1) == 0} 说明数据已由生产者 \code{Release} 发布，CAS 抢占 \code{dequeue\_pos\_} 后安全读出 \code{data}，再用 \code{Release} 将 \code{seq} 设为 \code{pos + Capacity} 交还给下一圈生产者复用。
-\end{itemize}
+\input{chapters/deep/cxlink.tex}
 
-\section{轻量级容器三大内核支柱：Namespace 与 Cgroup v2}
+\input{chapters/deep/cxcase.tex}
 
-本例演示容器内外的进程号（\code{ns\_pid=1} vs 全局 \code{pid}）、独立根路径（\code{/overlay}）与资源配额记账机制。演示线程 \code{container\_init\_entry()}（\code{kernel/proc/container.cpp} 第 88--95 行）主动调用 \code{try\_charge\_memory()} 与 \code{account\_cpu()}，验证超额时会被拒绝或记录节流次数。要让任意普通用户进程也透明地受配额约束，还需将这些检查接入实际的 \code{mm::do\_page\_fault()} / \code{buddy::alloc\_pages()} 内存分配路径与 \code{sched::on\_timer\_tick()} 调度节流路径。
+\input{chapters/deep/cxrelease.tex}
 
-在明确上述实现边界的前提下，\code{kernel/proc/container.cpp} 用不到 240 行代码清晰勾勒出容器三大内核数据结构原型，其协同架构如图~\ref{fig:container-arch} 所示：
-\begin{enumerate}
-    \item \textbf{PID Namespace（\code{PidNamespace}）}：内置原子计数器 \code{next\_pid\{1\}}。首个进入容器的初始进程取号后 \code{task->ns\_pid == 1}，而宿主机全局 \code{task->pid > 1} 保持唯一，内核调度器与 \code{wait\_pid()} 全程认全局 \code{pid}，容器内则观测独立的 \code{ns\_pid}。
-    \item \textbf{Mount Namespace（\code{MountNamespace}）}：为容器记录独立根路径 \code{root\_path = "/overlay"}。演示线程向该路径写入新文件时落入 OverlayFS 可写层 \code{upperdir}，并显式校验宿主机只读镜像层 \code{/lower} 未被污染。
-    \item \textbf{Cgroup v2（\code{Cgroup}）}：定义 \code{memory.max}（\code{try\_charge\_memory()} 超额返回 \code{false} 并递增 \code{memory\_oom\_rejects}）与 \code{cpu.max}（\code{account\_cpu()} 超额返回 \code{false} 并递增 \code{cpu\_throttles}）记账接口，当前由 \code{container\_init\_entry()} 主动调用验证，全部容器的配额账本实时汇总至 \code{/proc/cgroups}。
-\end{enumerate}
+\input{chapters/deep/cxlifetime.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Host Kernel Base (2 clean lines, generous padding)
-    \node[graynode, minimum width=15.8cm, minimum height=1.25cm, font=\sffamily\scriptsize] (kernel) at (7.9, 0.0)
-        {\textbf{共享宿主机 \texttt{minios} 内核}\\[2pt]
-         EEVDF 调度器认全局 \texttt{task->pid} \;\textbar\; 同一套 Buddy / VFS / OverlayFS \;\textbar\; \texttt{/proc/cgroups} 统一账本};
+\input{chapters/deep/cxrelay.tex}
 
-    % Container Boundary Box (generous padding above and below pillars)
-    \node[draw=AccentBlue, dashed, line width=1.0pt, rounded corners=6pt, fill=SoftBlue!38,
-          minimum width=15.8cm, minimum height=4.95cm] (ct) at (7.9, 4.35) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyMid] at (0.45, 6.38)
-        {轻量级容器演示边界（\texttt{run\_container mybox}）—— 共享宿主内核，验证三大隔离与记账原型};
+\input{chapters/deep/cxunfair.tex}
 
-    % Pillar 1: PID NS
-    \node[usernode, minimum width=4.55cm, minimum height=3.15cm, font=\sffamily\scriptsize] (p1) at (2.75, 4.15)
-        {\textbf{支柱 1：\texttt{PidNamespace}}\\[4pt]
-         \texttt{next\_pid.fetch\_add(1)}\\
-         容器视角：\textbf{\texttt{ns\_pid = 1}}\\
-         宿主视角：\texttt{host\_pid > 1}\\[3pt]
-         双视图解耦，多容器并存};
+\input{chapters/deep/cxfold.tex}
 
-    % Pillar 2: Mount NS + OverlayFS
-    \node[kernnode, minimum width=4.55cm, minimum height=3.15cm, font=\sffamily\scriptsize] (p2) at (7.9, 4.15)
-        {\textbf{支柱 2：\texttt{MountNamespace}}\\[4pt]
-         独立根路径：\textbf{\texttt{/overlay}}\\
-         写操作落入 \texttt{upperdir}\\
-         只读底包 \texttt{/lower} 零污染\\[3pt]
-         \texttt{isolated = yes} 自动验证};
+\input{chapters/deep/cxfold2.tex}
 
-    % Pillar 3: Cgroup v2
-    \node[warnnode, minimum width=4.55cm, minimum height=3.15cm, font=\sffamily\scriptsize] (p3) at (13.05, 4.15)
-        {\textbf{支柱 3：\texttt{Cgroup v2} 记账器}\\[4pt]
-         \texttt{memory.max = 16 pages}\\
-         超额记账 $\Rightarrow$ \texttt{oom\_rejects++}\\
-         \texttt{cpu.max = 20 ticks}\\
-         超额记账 $\Rightarrow$ \texttt{cpu\_throttles++}};
+\input{chapters/deep/cxmatched.tex}
 
-    % Connecting arrows across the 1.25cm white gap between container and kernel
-    \draw[vecarrow, line width=1.05pt] (p1.south) -- (2.75, 0.63)
-        node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkAmber] {全局 \texttt{pid} 映射};
-    \draw[vecarrow, line width=1.05pt] (p2.south) -- (7.9, 0.63)
-        node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkGreen] {OverlayFS 挂载};
-    \draw[vecarrow, line width=1.05pt] (p3.south) -- (13.05, 0.63)
-        node[pos=0.66, fill=white, inner sep=2pt, font=\sffamily\scriptsize, text=DarkRed] {主动记账验证};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{轻量级容器三大内核原型（PID Namespace + Mount Namespace/OverlayFS + Cgroup v2 记账器）}
-\label{fig:container-arch}
-\end{figure}
+\input{chapters/deep/cxnumbers.tex}
 
-\begin{pitfallbox}{专题 C 并发与调度四个关键工程细节}
-\begin{enumerate}
-    \item \textbf{MCS 解锁的微小时序竞态}：在 \code{McsSpinLock::unlock()} 中，当 \code{tail\_} CAS 失败时，说明已有新核刚刚原子换走了 \code{tail\_}、但还没来得及执行 \code{prev->next.store(\&node, Release)}。此时必须保留 \code{while ((succ = node.next.load(Acquire)) == nullptr) arch::cpu\_relax();} 耐心等待几拍，绝不能跳过，否则后继将永久死等在 \code{node.locked} 上。
-    \item \textbf{为何 \code{MpmcRing} 中 CAS 仅需 \code{Relaxed}？} CAS 仅仅是在竞争槽位所有权；真正建立“写完 \code{data} $\to$ 读到 \code{data}”跨核 Happens-Before 关系的，是生产者对 \code{cell->seq} 的 \code{Release} 写与消费者对 \code{cell->seq} 的 \code{Acquire} 读。
-    \item \textbf{必须分离 \code{base\_weight} 与运行态 \code{weight}}：\code{PiMutex} 临时把持锁者从 \code{256} 提权到 \code{4096} 后，若没有独立的 \code{base\_weight} 备份，解锁时便无法精确复原，造成永久特权泄露。
-    \item \textbf{单核 MCS 略慢的原因}：无争用解锁时 Ticket 锁只需一次普通 \code{Release} 存储，而 MCS 锁需执行一次 \code{compare\_exchange\_strong}，因此 1 核实测 \code{5,260 vs 4,370 ticks}；而 Linux \code{qspinlock} 通过“无争用压缩为 4B 整数、仅争用时退化为 MCS 队列”完美兼得两者之长。
-\end{enumerate}
-\end{pitfallbox}
+\input{chapters/deep/cxprotocol.tex}
 
-\begin{linuxbox}{高并发原语、EEVDF 与容器对应 Linux 6.x 源码}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.0cm} >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{\texttt{minios} 符号 / 文件} & \textbf{Linux 6.x 对应位置} & \textbf{设计共性与生产增强} \\
-\midrule
-\code{pick\_next\_eevdf\_locked} & \code{kernel/sched/fair.c} (\code{pick\_eevdf}) & 同为 \code{avg\_vruntime} + \code{lag>=0} + 最早 \code{vdeadline}；Linux 用增强红黑树做 $O(\log N)$ 查找 \\
-\code{sync::PiMutex} & \code{kernel/locking/rtmutex.c} & 高优等待者提权持锁者；Linux 进一步支持多层锁链（PI Chain）传递与死锁检测 \\
-\code{sync::McsSpinLock} & \code{kernel/locking/qspinlock.c}、\code{mcs\_spinlock.h} & 相同的私有 64B 节点自旋；Linux 结合 4B 快速路径构成 \code{qspinlock} \\
-\code{sync::MpmcRing} & \code{include/linux/kfifo.h} / DPDK \code{rte\_ring} & 2 次幂位掩码 + 64B 对齐 + 序列号无锁设计 \\
-\code{PidNamespace} / \code{Cgroup} & \code{kernel/pid\_namespace.c}、\code{cgroup/cgroup.c} & 均在任务上挂载命名空间与 Cgroup 对象；当前 \code{minios} 由演示线程显式调用记账函数，真 Linux 则在页分配与 CFS 带宽控制路径中自动拦截 \\
-\bottomrule
-\end{tabularx}
-\end{linuxbox}
+\input{chapters/deep/cxring.tex}
 
-\begin{labbox}{实测验收、容器体验与思考题}
-\begin{itemize}
-    \item \textbf{1 核 vs 4 核锁基准对比}：分别运行 \code{make run SMP=1} 与 \code{make test-p3}，亲眼对比 \code{TicketSpinLock} 与 \code{McsSpinLock} 的真实耗时翻转（\code{5,260 vs 4,370} $\to$ \code{28,850 vs 63,090}）。
-    \item \textbf{交互式拉起迷你容器}：进入 \code{make shell} 执行 \code{run\_container mybox}，观察 \code{ns\_pid=1 (host\_pid=...)}、\code{isolated=yes} 与 \code{rejects=1, throttles=1}，再执行 \code{cat /proc/cgroups} 查看实时账本。
-    \item \textbf{思考题}：(1) 若删掉 \code{MpmcRing} 中 \code{Cell} 与索引上的 \code{alignas(CACHE\_LINE\_SIZE)}，4 核并发吞吐为何会断崖式暴跌？(2) 若任务 A 持锁 $M_1$、任务 B 持 $M_2$ 等 $M_1$、高优任务 C 等 $M_2$，单层 \code{PiMutex} 应如何顺着 \code{owner} 指针做链式传递？(3) \textbf{边界检验题}：如果删除 \code{container\_init\_entry()} 中主动调用 \code{try\_charge\_memory()} 和 \code{account\_cpu()} 的代码，一个普通线程持续分配内存或死循环占用 CPU 时，当前内核里哪一行代码还会限制它？如果要补齐强制拦截，应该把钩子插在 \code{vma.cpp} 和 \code{sched.cpp} 的哪两个函数里？
-\end{itemize}
-\end{labbox}
+\input{chapters/deep/cxslots.tex}
+
+\input{chapters/deep/cxloop.tex}
+
+\input{chapters/deep/cxpub.tex}
+
+\input{chapters/deep/cxgap.tex}
+
+\input{chapters/deep/cxretire.tex}
+
+\input{chapters/deep/cxhistory.tex}
+
+\input{chapters/deep/cxreuse.tex}
+
+\input{chapters/deep/cxmodel.tex}
+
+\input{chapters/deep/cxmodel2.tex}
+
+\input{chapters/deep/cxatomic.tex}
+
+\input{chapters/deep/cxlower.tex}
+
+\input{chapters/deep/cxidentity.tex}
+
+\input{chapters/deep/cxendqueue.tex}
+
+\input{chapters/deep/cxcontainer.tex}
+
+\input{chapters/deep/cxns.tex}
+
+\input{chapters/deep/cxobserve.tex}
+
+\input{chapters/deep/cxmount.tex}
+
+\input{chapters/deep/cxdemo.tex}
+
+\input{chapters/deep/cxledger.tex}
+
+\input{chapters/deep/cxcharged.tex}
+
+\input{chapters/deep/cxbudget.tex}
+
+\input{chapters/deep/cxregistry.tex}
+
+\input{chapters/deep/cxsplit.tex}
+
+\input{chapters/deep/cxsplit2.tex}
+
+\input{chapters/deep/cxview.tex}
+
+\input{chapters/deep/cxlinuxcg.tex}
+
+\input{chapters/deep/cxdesign.tex}
+
+\input{chapters/deep/cxcases.tex}
+
+\input{chapters/deep/cxfinish.tex}
 
 % ============================================================================
 % Chapter 18 (Lessons 19 & 20): Topic D/E - io_uring, eBPF & Linux 6.x Dual-Track Lab
 % ============================================================================
-\chapter[专题 D/E：io\_uring、eBPF 与真 Linux 6.x 对照]{专题 D/E：io\_uring 固定缓冲区、eBPF 动态追踪与真 Linux 6.x 双轨实验}
+\chapter{请求从哪里来，异步 I/O、动态跟踪与 Linux 对照实验}
 \label{ch:iouring-ebpf-linuxlab}
 
-\meta{lesson-19 / lesson-20}{\code{kernel/io/io\_uring.cpp}、\code{kernel/bpf/minibpf.cpp}、\code{kernel/fs/vfs.cpp}、\code{linux-lab/\{Makefile,gdb\_compare.gdb,gdb\_linux.gdb\}}}{\code{io\_uring/\{rsrc,rw,sqpoll\}.c}、\code{kernel/bpf/\{verifier,core\}.c}、\code{kernel/trace/bpf\_trace.c}、全套 Linux 6.x 五大子系统}{make test-p9 \&\& cd linux-lab \&\& make help}
+\meta{lesson-19 / lesson-20}
+     {\code{kernel/io/io\_uring.cpp}、\code{kernel/bpf/minibpf.cpp}、\\\code{kernel/fs/vfs.cpp}、\code{kernel/mm/vma.cpp}}
+     {\code{io\_uring/\{io\_uring,rsrc,rw\}.c}、\code{include/linux/tracepoint.h}、\\\code{arch/riscv/mm/fault.c}、\code{mm/memory.c}}
+     {python3 scripts/book\_observe.py}
 
-作为全书的收官之章，我们将完成最后两块拼图：一方面将高性能异步 I/O（\code{io\_uring} 固定缓冲区）与动态内核可观测性（Mini-eBPF Tracepoint）推向完整闭环；另一方面手把手带你搭建\textbf{零基础双轨 QEMU + GDB/LLDB 源码对照实验室}，把亲手构建的 \code{minios} 与真实的 Linux 6.x（RISC-V 64）并排单步运行，完成从“教学内核开发者”到“真实 Linux 6.x 阅读者”的终极跃迁。
+\input{chapters/deep/obintro.tex}
 
-\section{零基础直觉：系统调用开销、页固定与动态内核探针}
+\input{chapters/deep/obmap.tex}
 
-\begin{hwbox}{为什么需要固定缓冲区（Pinning）与热插拔 eBPF 探针？}
-\begin{enumerate}
-    \item \textbf{\code{ecall} 切换开销与 \code{io\_uring} 双环传送带}：用户态（U-Mode）每次调用传统 \code{read()/write()}，都要执行 \code{ecall} 陷入内核态（S-Mode），保存和恢复几十个寄存器。在百万级 IOPS 下，光“敲门”就耗尽 CPU。\code{io\_uring} 在用户与内核间架设共享的提交环（SQ）与完成环（CQ），配合内核后台轮询线程 \code{SQPOLL}，做到一次批量提交甚至\textbf{零系统调用异步 I/O}。
-    \item \textbf{页固定（Page Pinning）与 \code{IORING\_REGISTER\_BUFFERS}}：异步 DMA 正在往用户缓冲区搬数据时，如果后台 \code{vmscan}（第~\ref{ch:deep-mm}~章！）把那页内存换出到了 Swap，硬盘就会把数据写进别人的物理页！因此普通异步请求每次都要临时查页表、钉死物理页（Pin）、完事再拔钉子（Unpin）。调用 \code{uring\_register\_buffers()} 提前把常用缓冲区一次性登记钉牢后，每张工单只需填一个短下标 \code{buf\_index}，彻底消除逐请求查表与钉页开销。
-    \item \textbf{生产环境不能停机改代码 $\Rightarrow$ eBPF 动态 Tracepoint}：线上内核突发 \code{fs::read()} 延迟抖动时，不可能重编译重启内核。eBPF 在关键内核路径预留热插拔探针插槽，加载前由内核\textbf{静态验证器（Verifier）}从数学上证明“绝无死循环、绝不越界读未初始化内存”，验证通过即毫秒级热挂载，将实时指标写入 \code{BPF Map}，查完随时卸载。
-\end{enumerate}
-\end{hwbox}
+\input{chapters/deep/obwork.tex}
 
-\section{\code{io\_uring} 固定缓冲区与 Mini-eBPF 动态 Tracepoint}
+\input{chapters/deep/obroute.tex}
 
-在 \code{kernel/io/io\_uring.cpp} 中，\code{IoUring} 将 \code{sq\_head/sq\_tail/cq\_head/cq\_tail} 全部按 64 字节独立对齐消除与 \code{SQPOLL} 线程的伪共享，并扩展了最多 \code{MAX\_FIXED\_BUFFERS = 8} 项固定缓冲表 \code{fixed\_bufs[]} 以及 \code{IORING\_OP\_READ\_FIXED (4)} / \code{IORING\_OP\_WRITE\_FIXED (5)} 操作码：
-\begin{itemize}
-    \item 注册期由 \code{uring\_register\_buffers(ring, bufs, count)} 校验非空指针与长度后固化进 \code{ring->fixed\_bufs[]}；
-    \item 执行期 \code{execute\_sqe()} 以 $O(1)$ 索引 \code{ring->fixed\_bufs[sqe.buf\_index]}，强制把读写长度安全夹紧为 \code{min(sqe.len, fb.len)} 杜绝越界；
-    \item 配合 \code{IOSQE\_IO\_LINK} 链式依赖，单次 \code{uring\_enter(ring, 2)} 即可原子串联“从固定缓冲 0 写文件 $\to$ 读回固定缓冲 1 校验”；前驱若失败（返回值 $< 0$），\code{process\_sq()} 置位 \code{cancel\_chain} 自动对后续链上工单短路返回 \code{ECANCELED (-125)}。
-\end{itemize}
+\input{chapters/deep/oblayout.tex}
 
-在 \code{kernel/bpf/minibpf.cpp} 中，Mini-eBPF 虚拟机提供 8 个 64 位寄存器（\code{R0} 存返回值，\code{R1} 接收内核上下文参数 \code{ctx\_arg}）、上限 \code{MAX\_INSNS = 64} 条指令及 64 项原子数组 \code{g\_bpf\_map[64]}（下标统一按 \code{\& 63} 硬件级防越界）。加载前 \code{bpf::verify()} 强制实施三大铁律：(1) 必须以 \code{EXIT} 结尾且 \code{R0} 已初始化；(2) 禁止读取任何未初始化寄存器（防内核栈残留机密泄露）；(3) 所有跳转偏移必须严格满足 \code{in.off > 0}（\textbf{有向无环图 DAG 不变量}），从而在数学上保证任何合法程序最坏执行不超过 64 条指令，绝无死循环卡死内核的可能！
+\input{chapters/deep/obcache.tex}
 
-\begin{lstlisting}[language=C++, caption={kernel/fs/vfs.cpp 与 kernel/bpf/minibpf.cpp：fs::read() 出口埋点与 RVWMO 热插拔}]
-// 1. VFS 热路径埋点（kernel/fs/vfs.cpp）
-isize read(File *file, void *buf, usize len) {
-    if (!file || !file->fops || !file->fops->read) return -1;
-    u64 t0 = arch::read_time();
-    isize r = file->fops->read(file, buf, len);
-    bpf::trace_event(bpf::TracePoint::VfsRead, arch::read_time() - t0);
-    return r;
-}
+\input{chapters/deep/obreg.tex}
 
-// 2. 动态挂载与低开销触发（kernel/bpf/minibpf.cpp）
-bool attach_tracepoint(TracePoint tp, const Insn *prog, usize len) {
-    if (!verify(prog, len).ok) return false;             // 静态安检未过直接拒绝！
-    AttachedProg &slot = g_tracepoints[static_cast<usize>(tp)];
-    slot.active.store(false, lib::MemoryOrder::Release); // 先关开关
-    memcpy(slot.insns, prog, len * sizeof(Insn));        // 写入新字节码
-    slot.len = len;
-    slot.hits.store(0, lib::MemoryOrder::Relaxed);
-    slot.active.store(true, lib::MemoryOrder::Release);  // Release 发布可见性
-    return true;
-}
-void trace_event(TracePoint tp, u64 ctx_value) {
-    AttachedProg &slot = g_tracepoints[static_cast<usize>(tp)];
-    if (!slot.active.load(lib::MemoryOrder::Acquire)) return; // 未挂探针仅 1 次原子读即返
-    slot.hits.fetch_add(1, lib::MemoryOrder::Relaxed);
-    exec(slot.insns, slot.len, ctx_value);
-}
-\end{lstlisting}
+\input{chapters/deep/obown.tex}
 
-\section{专题 E：零基础真 Linux 6.x 双轨 QEMU + GDB/LLDB 对照实验}
+\input{chapters/deep/obsubrange.tex}
 
-面对超过 3,000 万行的真实 Linux 6.x 源码，最有效的破冰方式不是枯燥背书，而是借助 \code{linux-lab/} 脚手架，把 \code{minios}（\code{tcp::1234}）与真实 Linux 6.x（\code{tcp::1235}）并排运行在两个冻结启动的 QEMU 虚拟机里，用两个调试器窗口同步单步对照！
+\input{chapters/deep/obspan.tex}
 
-\begin{hwbox}{零基础看懂双轨实验室的 4 个核心角色与 3 个 Linux 产物文件}
-\begin{enumerate}
-    \item \textbf{QEMU \code{virt} 与 OpenSBI}：QEMU 在本机软件模拟一台 4 核 RISC-V 64 机器；开机保姆固件 \textbf{OpenSBI} 将内核加载到 \code{0x80200000}，并通过寄存器 \code{a0} 递交当前核号 \code{hartid}、通过 \code{a1} 递交硬件设备树地址 \code{dtb\_pa}。\code{minios} 与真 Linux 6.x 沿用\textbf{相同的 OpenSBI 交接约定}接棒（随后各自的早期页表与设备初始化规模则有明显差异）。
-    \item \textbf{为什么需要双终端 Remote GDB？} 操作系统本身掌管硬件，无法在自己内部调试自己。终端 1 给 QEMU 加上 \code{-gdb tcp::1234 -S}（\code{-S} 把 CPU 冻结在开机第 0 条指令，打开端口做遥控接口）；终端 2 用 GDB/LLDB 加载带 DWARF 行号表的 ELF 符号地图连上该端口，就能像遥控电视一样单步解剖内核。
-    \item \textbf{真 Linux 三个产物文件}：\code{Image} 是喂给 QEMU 启动的精简内核二进制；\code{vmlinux}（开启 \code{CONFIG\_DEBUG\_INFO=y}）是喂给 GDB 还原函数名与结构体的完整源码地图；\code{initramfs.cpio.gz} 是开机载入内存的 BusyBox 微型根文件系统。启动真 Linux 务必传入 \code{-append "console=ttyS0 earlycon=sbi nokaslr"}：\code{nokaslr} 关闭内核地址随机化以保证 \code{vmlinux} 断点百发百中，\code{earlycon=sbi} 则借 OpenSBI 打印早期启动日志。
-\end{enumerate}
-\end{hwbox}
+\input{chapters/deep/obtable.tex}
 
-双轨四终端并排单步对照实验的完整网络与调试拓扑如图~\ref{fig:dual-track-lab} 所示。
+\input{chapters/deep/obpartial.tex}
 
-\begin{figure}[H]
-\centering
-\begin{adjustbox}{max width=\linewidth}
-\begin{tikzpicture}[font=\sffamily\scriptsize]
-    % Track 1 Card (TOP, full 15.8cm width)
-    \node[draw=AccentBlue, line width=0.95pt, rounded corners=6pt, fill=SoftBlue!35,
-          minimum width=15.8cm, minimum height=3.55cm] (t1) at (7.9, 4.95) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=NavyMid] at (0.4, 6.32)
-        {轨道 1：\texttt{minios} 教学内核（端口 \texttt{tcp::1234}）};
+\input{chapters/deep/obstaged.tex}
 
-    \node[hwboxnode, minimum width=6.2cm, minimum height=1.9cm, font=\sffamily\scriptsize] (q1) at (3.55, 4.55)
-        {\textbf{终端 1：\texttt{cd linux-lab \&\& make debug-minios}}\\[2pt]
-         QEMU \texttt{virt} + OpenSBI（\texttt{-smp 4 -m 128M}）\\
-         \texttt{-gdb tcp::1234 -S}（上电冻结等待遥控）};
-    \node[usernode, minimum width=6.1cm, minimum height=1.9cm, font=\sffamily\scriptsize] (g1) at (12.3, 4.55)
-        {\textbf{终端 2：\texttt{cd linux-lab \&\& make gdb-minios}}\\[2pt]
-         加载 \texttt{../build/kernel.elf} + \texttt{gdb\_compare.gdb}\\
-         自动预装 5 大子系统 12 组对照断点};
+\input{chapters/deep/obswap.tex}
 
-    \draw[vecarrow, <->, draw=AccentBlue, line width=1.15pt] (q1.east) -- (g1.west)
-        node[midway, above=3pt, fill=SoftBlue!35, inner sep=2pt, font=\sffamily\scriptsize\bfseries, text=NavyMid] {Remote GDB/LLDB}
-        node[midway, below=3pt, fill=SoftBlue!35, inner sep=2pt, font=\sffamily\scriptsize, text=NavyMid] {\texttt{tcp::1234}};
+\input{chapters/deep/obalias.tex}
 
-    % Track 2 Card (BOTTOM, 1.55cm clear vertical separation)
-    \node[draw=BorderGreen, line width=0.95pt, rounded corners=6pt, fill=SoftGreen!40,
-          minimum width=15.8cm, minimum height=3.55cm] (t2) at (7.9, -0.15) {};
-    \node[anchor=west, font=\sffamily\small\bfseries, text=DarkGreen] at (0.4, 1.22)
-        {轨道 2：真 Linux 6.x RISC-V（端口 \texttt{tcp::1235}）};
+\input{chapters/deep/oboverwrite.tex}
 
-    \node[kernnode, minimum width=6.2cm, minimum height=1.9cm, font=\sffamily\scriptsize] (q2) at (3.55, -0.55)
-        {\textbf{终端 3：\texttt{cd linux-lab \&\& make debug-linux}}\\[2pt]
-         运行 \texttt{artifacts/Image} + \texttt{initramfs.cpio.gz}\\
-         \texttt{-append "earlycon=sbi nokaslr" -gdb :1235 -S}};
-    \node[usernode, minimum width=6.1cm, minimum height=1.9cm, font=\sffamily\scriptsize] (g2) at (12.3, -0.55)
-        {\textbf{终端 4：\texttt{cd linux-lab \&\& make gdb-linux}}\\[2pt]
-         加载 \texttt{artifacts/vmlinux} + \texttt{gdb\_linux.gdb}\\
-         自动预装 12 组真 Linux 6.x 对称断点};
+\input{chapters/deep/obclip.tex}
 
-    \draw[vecarrow, <->, draw=BorderGreen!95, line width=1.15pt] (q2.east) -- (g2.west)
-        node[midway, above=3pt, fill=SoftGreen!40, inner sep=2pt, font=\sffamily\scriptsize\bfseries, text=DarkGreen] {Remote GDB/LLDB}
-        node[midway, below=3pt, fill=SoftGreen!40, inner sep=2pt, font=\sffamily\scriptsize, text=DarkGreen] {\texttt{tcp::1235}};
+\input{chapters/deep/obmatrix.tex}
 
-    % Vertical alignment & sync comparison arrows in the 1.55cm middle gap
-    \draw[dasharrow, <->, draw=SlateText, line width=1.0pt] (3.55, 3.17) -- (3.55, 1.63)
-        node[midway, fill=white, inner sep=2.5pt, font=\sffamily\scriptsize, text=SlateText] {相同 OpenSBI 入口（\texttt{0x80200000, a0/a1}）};
-    \draw[redarrow, <->, line width=1.35pt] (12.3, 3.17) -- (12.3, 1.63)
-        node[midway, fill=white, inner sep=2.5pt, font=\sffamily\scriptsize\bfseries, text=DarkRed] {并排单步 · 源码与寄存器同步对照};
+\input{chapters/deep/oblinks.tex}
 
-    % Bottom Footer Banner (2 clean lines)
-    \node[graynode, minimum width=15.8cm, minimum height=1.15cm, font=\sffamily\scriptsize] (foot) at (7.9, -3.1)
-        {\textbf{双窗口同步敲 \texttt{c} / \texttt{bt} / \texttt{info reg scause stval satp tp}}\\[2pt]
-         亲眼对照 \texttt{minios} 与真 Linux 6.x 相同的硬件陷入现场，以及各自软件处理链的层次差异};
-\end{tikzpicture}
-\end{adjustbox}
-\caption{\texttt{minios}（\texttt{tcp::1234}）vs 真 Linux 6.x（\texttt{tcp::1235}）双轨 QEMU + GDB/LLDB 对照拓扑}
-\label{fig:dual-track-lab}
-\end{figure}
+\input{chapters/deep/obboundary.tex}
 
-\subsection{零基础 GDB / LLDB 速查与 8 个核心 RISC-V 寄存器}
+\input{chapters/deep/obworker.tex}
 
-macOS 默认自动回落到 \code{lldb}，Linux 或安装了 \code{riscv64-elf-gdb} 的环境则自动加载 \code{.gdb} 脚本。掌握表~\ref{tab:gdb-cheat} 中的 7 条命令与 8 个核心寄存器（\code{a0/a1} 传参 \code{hartid/dtb\_pa}、\code{sp} 内核栈顶、\code{tp} 每核 \code{PerCpu}/\code{current} 指针、\code{satp} Sv39 页表总开关、\code{sstatus} 特权级与中断开关、\code{scause/sepc} 异常编号与出事指令地址），即可自由解剖任意内核。
+\input{chapters/deep/obblocked.tex}
 
-\begin{table}[H]
-\centering
-\small
-\caption{零基础 GDB / LLDB 核心调试指令对照速查表}
-\label{tab:gdb-cheat}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.2cm} >{\raggedright\arraybackslash}p{3.6cm} >{\raggedright\arraybackslash}p{3.8cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{调试动作} & \textbf{GDB 命令} & \textbf{LLDB 对应命令} & \textbf{大白话解释} \\
-\midrule
-插断点 & \code{b mm::do\_page\_fault} & \code{b mm::do\_page\_fault} & 在函数入口插旗，跑到此处自动暂停 \\
-继续运行 & \code{c} & \code{c} & 松开暂停键，全速跑到下一个断点 \\
-步过 / 步入 & \code{n} / \code{s} & \code{n} / \code{s} & 执行完当前行不进子函数 / 钻进子函数 \\
-看调用栈 & \code{bt} & \code{bt} & 打印完整“谁调用了谁”的函数调用链 \\
-打印变量 & \code{p *mm} / \code{p/x *pte} & \code{p *mm} / \code{p/x *pte} & 十六进制查看页表项或结构体字段 \\
-看寄存器 & \code{info reg a0 a1 tp satp} & \code{register read a0 a1 tp} & 直接窥视芯片内部硬件现场 \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\input{chapters/deep/obbacklog.tex}
 
-\subsection{五大核心子系统 12 组对称断点与全书总对照表}
+\input{chapters/deep/oblifetime.tex}
 
-\code{linux-lab/gdb\_compare.gdb} 与 \code{linux-lab/gdb\_linux.gdb} 预装了覆盖全书五大领域的 12 组对称断点（见表~\ref{tab:master-compare}）。首次在 \code{mm::do\_page\_fault} 停住时，输入 \code{bt} 与 \code{info reg scause stval sepc}，再到真 Linux 窗口做相同操作，就能直观看到：同一颗 RISC-V CPU 写入的硬件陷入现场（例如写缺页 \code{scause=15}、故障地址 \code{stval} 与原指令地址 \code{sepc}）遵循相同的体系结构语义，而随后的软件调用链则展示出教学内核与生产内核在锁粒度、分页层次与优化分支上的真实差异。
+\input{chapters/deep/obtransfer.tex}
 
-\begin{table}[H]
-\centering
-\small
-\caption{全书五大核心子系统：\texttt{minios} vs 真 Linux 6.x 源码与 12 组对称断点总表}
-\label{tab:master-compare}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.0cm} >{\raggedright\arraybackslash}p{3.9cm} >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{核心领域} & \textbf{\texttt{minios} 断点与实现} & \textbf{Linux 6.x 对称断点与源码} & \textbf{核心对照观察点} \\
-\midrule
-\textbf{1. 启动陷入} & \code{kmain}、\code{trap\_dispatch}（\code{entry.S}、\code{plic.cpp}） & \code{start\_kernel}、\code{do\_trap\_load\_fault}（\code{head.S}、\code{init/main.c}） & 查 \code{a0/a1/tp} 印证 OpenSBI 交接约定与早期陷入分发路径 \\
-\textbf{2. 深水内存} & \code{mm::do\_page\_fault}、\code{shrink\_active\_list}、\code{shrink\_inactive\_list}、\code{split\_huge\_page} & \code{do\_page\_fault}、\code{shrink\_active\_list}、\code{shrink\_inactive\_list}、\texttt{\footnotesize split\_huge\_page\_to\_list\_to\_order} & 对比五路径缺页分发、\code{PTE\_A} 双链表老化与大页拆 512 项 L0 \\
-\textbf{3. 调度容器} & \code{sched::run\_selftests}（\code{pick\_next\_eevdf\_locked}）、\code{run\_container\_demo} & \code{pick\_eevdf}（\code{fair.c}）、\code{copy\_namespaces}（\code{pid\_namespace.c}） & 打印 \code{cfs\_rq->avg\_vruntime} 与 \code{se->deadline} 印证 EEVDF 公式 \\
-\textbf{4. VFS 存储} & \code{fs::path\_lookup}、\code{cowfs::create\_snapshot}（\code{vfs.cpp}、\code{cowfs.cpp}） & \code{path\_lookupat}（\code{namei.c}）、\texttt{\footnotesize jbd2\_journal\_commit\_transaction}（\code{btrfs/ext4}） & 追踪 \code{LOOKUP\_RCU} 与 \code{d\_seq} 印证无锁 RCU+SeqLock 快路径 \\
-\textbf{5. I/O与eBPF} & \code{io::uring\_enter}、\code{bpf::verify}、\code{fs::epoll\_wait}（\code{tcp\_socket.cpp}） & \code{\_\_riscv\_sys\_io\_uring\_enter}、\code{bpf\_check}、\code{ep\_poll}（\code{eventpoll.c}） & 观察固定缓冲、DAG 验证器与异步事件驱动生产骨架 \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\input{chapters/deep/obtokens.tex}
 
-\section{端到端真 Linux 6.6 对照实战：匿名页首次写入}
+\input{chapters/deep/obfinishio.tex}
 
-只看函数名对照表，还不足以把调试能力真正迁移到真实 Linux 上。本节选取全书最贴近应用开发者的执行路径——\textbf{用户态匿名 \code{mmap} 后的首次写入缺页}（与第~\ref{ch:user-mm}~章 \code{user/phase5\_test.cpp} 中写入 \code{buf[512]} 的场景完全对应），带你从第一条用户态写指令一直追到 \code{sret} 返回重执行，并排剖析 \code{minios} 与 \textbf{Linux 6.6 LTS（RISC-V 64）}的每一层调用栈与真实生产分支。
+\input{chapters/deep/obrealsetup.tex}
 
-\subsection{实验环境、最小触发用例与镜像断点准备}
+\input{chapters/deep/obabioffsets.tex}
 
-本对照以 \textbf{Linux 6.6 LTS（RISC-V 64）}为目标基线，核心配置要求如下：
-\begin{itemize}
-    \item \textbf{内核架构与调试符号}：\code{ARCH=riscv defconfig}，开启 \code{CONFIG\_DEBUG\_INFO\_DWARF5=y}（或 \code{CONFIG\_DEBUG\_INFO=y}）保留完整行号与结构体符号，确保未裁剪 \code{vmlinux}；
-    \item \textbf{启动参数}：在 QEMU 中务必追加 \code{nokaslr}（\code{linux-lab/Makefile} 已内置 \code{-append "console=ttyS0 earlycon=sbi nokaslr"}），关闭内核地址随机化以保证 \code{vmlinux} 中的断点地址直接命中。
-\end{itemize}
+\input{chapters/deep/obuapi.tex}
 
-编写一份仅 12 行的最小 C 触发程序 \code{anon\_fault.c}，申请 2 页（8192 B）可读可写匿名内存，先后写入第 1 页（\code{buf[0]}）与第 2 页起始位置（\code{buf[512]}，相对起点偏移 $512 \times 8 = 4096$ B）：
+\input{chapters/deep/obmmaps.tex}
 
-\begin{lstlisting}[language=C, caption={anon\_fault.c：触发匿名页首次写缺页（scause=15）的最小用户态用例}]
-#include <stdint.h>
-#include <sys/mman.h>
+\input{chapters/deep/obsqe.tex}
 
-int main(void) {
-    uint64_t *buf = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (buf == MAP_FAILED) return 1;
-    buf[0]   = 0xAABBCCDDEEFF0011ULL;  // 第 1 页 (+0) 首次写缺页
-    buf[512] = 0x1122334455667788ULL;  // 第 2 页 (+4096) 首次写缺页（目标观测点）
-    return (buf[512] == 0x1122334455667788ULL) ? 0 : 2;
-}
-\end{lstlisting}
+\input{chapters/deep/obfill.tex}
 
-在 Linux 交叉编译主机（或容器/VM）中编译 Linux 6.6 LTS 与静态测试程序，并将产物拷贝至 \code{linux-lab/artifacts/} 目录，随后即可启动双轨调试：
+\input{chapters/deep/obpublish.tex}
 
-\begin{lstlisting}[language=bash, caption={Linux 6.6 LTS 镜像准备与 linux-lab 断点调试命令}]
-# 1. 交叉编译 Linux 6.6 LTS (RISC-V 64) 并开启 DWARF5 调试符号
-make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- defconfig
-./scripts/config --enable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
-                 --enable DEBUG_INFO_DWARF5 --disable DEBUG_INFO_NONE
-make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- olddefconfig
-make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc) Image vmlinux
+\input{chapters/deep/obreadfixed.tex}
 
-# 2. 静态编译触发用例并打入 BusyBox initramfs，拷贝产物到 linux-lab/artifacts/
-riscv64-linux-gnu-gcc -O2 -static -o initramfs_root/bin/anon_fault anon_fault.c
-cp arch/riscv/boot/Image vmlinux /path/to/minios/linux-lab/artifacts/
+\input{chapters/deep/obrecord.tex}
 
-# 3. 在 linux-lab/ 中启动真 Linux 轨道并挂载断点（终端 3 / 终端 4）
-cd linux-lab && make debug-linux        # 终端 3：挂起在 tcp::1235
-cd linux-lab && make gdb-linux          # 终端 4：连接 vmlinux，随后在 GDB 中执行：
-# (gdb) b do_page_fault if ($scause == 15)
-# (gdb) b do_anonymous_page
-# (gdb) c                               # 在 BusyBox 串口执行 /bin/anon_fault，命中断点后敲 bt
-\end{lstlisting}
+\input{chapters/deep/obfixedpte.tex}
 
-\subsection{并排调用栈五阶段全链路对照（\code{minios} vs Linux 6.6 LTS）}
+\input{chapters/deep/obpinned.tex}
 
-当用户程序执行写入 \code{buf[512]} 的 RISC-V 存储指令（例如 \code{sd a5, 0(a4)}）时，MMU 发现对应 Level-0 PTE 为空（\code{PTE\_V = 0}），硬件自动把 \code{scause} 设为 \code{15}（\code{EXC\_STORE\_PAGE\_FAULT}）、把故障虚拟地址写入 \code{stval}、把当前尚未完成的 \code{sd} 指令地址写入 \code{sepc}，随后跳入 S-Mode 异常处理入口。表~\ref{tab:linux66-anon-write} 将两侧内核从硬件陷入到 \code{sret} 返回重执行的完整路径逐层对齐。
+\input{chapters/deep/obimports.tex}
 
-\begin{table}[H]
-\centering
-\footnotesize
-\caption{匿名页首次写入（\code{buf[512]}，\code{scause=15}）：\code{minios} vs Linux 6.6 LTS 五阶段调用栈对照}
-\label{tab:linux66-anon-write}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.05cm} >{\raggedright\arraybackslash}p{6.0cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{执行阶段} & \textbf{\texttt{minios} 调用链与关键动作} & \textbf{Linux 6.6 LTS（RISC-V 64）调用链与关键动作} \\
-\midrule
-\textbf{1. 硬件陷入入口} &
-\texttt{kernel\_trap\_entry}（\texttt{trap\_entry.S}）\newline
-\texttt{csrrw tp, sscratch, tp} 辨识 U-Mode 陷入，切内核栈保存 288 B \texttt{TrapFrame}，调 \texttt{trap\_dispatch(tf)}。 &
-\texttt{handle\_exception}（\texttt{arch/riscv/kernel/entry.S}）\newline
-同样用 \texttt{csrrw tp, CSR\_SCRATCH, tp} 换出 \texttt{task\_struct*}，保存 \texttt{pt\_regs}，按 \texttt{scause=15} 查 \texttt{excp\_vect\_table} 调 \texttt{do\_page\_fault(regs)}。 \\
-\midrule
-\textbf{2. 缺页分发与 VMA 权限校验} &
-\texttt{trap\_dispatch} $\to$ \texttt{mm::do\_page\_fault}（\texttt{vma.cpp}）\newline
-获取 \texttt{mm->lock}，线性查找 \texttt{mm\_find\_vma(mm, page\_va)}，校验 \texttt{is\_write \&\& (vma->flags \& VM\_WRITE)}。 &
-\texttt{do\_page\_fault}（\texttt{arch/riscv/mm/fault.c}）\newline
-先尝试 RCU 快路径 \texttt{lock\_vma\_under\_rcu()}；失败则退化为 \texttt{mmap\_read\_lock(mm)} + Maple Tree \texttt{find\_vma()}，再以 \texttt{access\_error()} 校验写权限。 \\
-\midrule
-\textbf{3. 分配清零物理页} &
-\texttt{do\_page\_fault} Case 5 $\to$ \texttt{buddy::alloc\_page(true)}（\texttt{buddy.cpp}）\newline
-直接向 Buddy 申请 1 张 4 KiB 物理页并清零（防信息泄露）。 &
-\texttt{handle\_mm\_fault} $\to$ \texttt{\_\_handle\_mm\_fault} $\to$ \texttt{handle\_pte\_fault} $\to$ \texttt{do\_anonymous\_page}（\texttt{mm/memory.c}）\newline
-补齐多级页表目录后调 \texttt{vma\_alloc\_zeroed\_movable\_folio()} 分配并清零匿名 Folio。 \\
-\midrule
-\textbf{4. 安装 PTE、反向映射与刷快表} &
-\texttt{sv39::map\_page} $\to$ \texttt{vmscan::rmap\_add} $\to$ \texttt{sfence\_vma\_addr(page\_va)}\newline
-写入有效可写 PTE，登记进 Active LRU，刷新本核单页 TLB 并累加 \texttt{mm->demand\_faults}。 &
-\texttt{mk\_pte} + \texttt{pte\_mkwrite} $\to$ \texttt{pte\_offset\_map\_lock} $\to$ \texttt{folio\_add\_new\_anon\_rmap} $\to$ \texttt{folio\_add\_lru\_vma} $\to$ \texttt{set\_ptes(..., 1)} $\to$ \texttt{update\_mmu\_cache()}\newline
-细粒度锁住单个页表页，登记匿名 rmap/LRU，安装 PTE 并触发本核 \texttt{sfence.vma}。 \\
-\midrule
-\textbf{5. 原指令返回重执行} &
-\texttt{ret\_from\_trap} $\to$ \texttt{sret}（\texttt{trap\_entry.S}）\newline
-\textbf{保留原 \texttt{tf->sepc} 不变}，恢复用户寄存器并写回 \texttt{sscratch = PerCpu*}；\texttt{sret} 后 CPU 重新执行 \texttt{sd} 指令完成写入。 &
-\texttt{irqentry\_exit\_to\_user\_mode} $\to$ \texttt{ret\_from\_exception} $\to$ \texttt{sret}（\texttt{entry.S}）\newline
-解锁 VMA/mmap 锁，\textbf{保留原 \texttt{regs->epc} 不变}，处理挂起信号与抢占后 \texttt{sret} 重执行同一条 \texttt{sd} 指令。 \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\input{chapters/deep/obreleases.tex}
 
-在两边的 GDB 窗口中执行 \code{bt}，可以看到极其清晰的镜像层次（上方是当前最深帧，下方是陷入汇编入口）：
+\input{chapters/deep/oblinuxlinks.tex}
 
-\begin{lstlisting}[language=bash, caption={双轨 GDB 窗口预期回溯（bt）核心栈帧并排对照}]
-# [轨道 1: minios] (gdb) bt                       # [轨道 2: Linux 6.6 LTS] (gdb) bt
-#0  mm::buddy::alloc_page (zeroed=true)           #0  vma_alloc_zeroed_movable_folio ()
-#1  mm::do_page_fault (mm=..., scause=15)         #1  do_anonymous_page (vmf=...) at mm/memory.c
-#2  trap_dispatch (tf=...)                        #2  handle_pte_fault (vmf=...)  at mm/memory.c
-#3  kernel_trap_entry () at trap_entry.S          #3  __handle_mm_fault (...)     at mm/memory.c
-                                                  #4  handle_mm_fault (...)       at mm/memory.c
-                                                  #5  do_page_fault (regs=...)    at arch/riscv/mm/fault.c
-                                                  #6  handle_exception ()         at arch/riscv/kernel/entry.S
-\end{lstlisting}
+\input{chapters/deep/obtrace.tex}
 
-\subsection{Linux 6.6 额外处理的两个关键生产分支}
+\input{chapters/deep/obhook.tex}
 
-对比上述调用栈，Linux 6.6 在“匿名页首次访问”路径上比 \code{minios} 多出了不少代码。这些代码并非冗余仪式，而是为了解决大规模多核与大内存场景下的真实工程痛点。最值得细读的两个分支如下：
+\input{chapters/deep/obcoverage.tex}
 
-\begin{enumerate}
-    \item \textbf{分支 A：Per-VMA Lock（\code{lock\_vma\_under\_rcu()}，Linux 6.4+ 引入）与 \code{mmap\_lock} 退化}\\
-    在 \code{minios} 中，整个进程共用一把 \code{mm->lock} 保护 VMA 链表与页表；传统 Linux 的进程级读写信号量 \code{mmap\_lock} 也面临同样瓶颈——当一个 64 线程的数据库或 Java 进程在多核上并发触发大量匿名缺页（或者一个后台线程正在执行 \code{mmap}/\code{munmap} 抢写锁）时，所有线程都会在进程级 \code{mmap\_lock} 的原子计数器上产生剧烈缓存行争用。Linux 6.6 在 \code{arch/riscv/mm/fault.c} 的 \code{do\_page\_fault()} 入口优先走\textbf{每 VMA 细粒度锁快路径}：先在 RCU 读临界区内查找目标 VMA 并调用 \code{lock\_vma\_under\_rcu(mm, addr)}，如果该 VMA 恰好没有并发结构修改，直接只锁住这一个 VMA 完成缺页分配（全程不碰进程级 \code{mmap\_lock}）；只有遇到跨 VMA 变更、锁争用或需重试的复杂情况时，才干净地退化回 \code{mmap\_read\_lock(mm)} + \code{find\_vma()} 慢路径。
-    \item \textbf{分支 B：首次读缺页共享全局零页（\code{my\_zero\_pfn()} + 只读映射）}\\
-    请把触发程序里的 \code{buf[512] = 0x1122...} 改成\textbf{仅读取} \code{uint64\_t v = buf[512];}（触发 \code{scause = 13} 读缺页而非写缺页）。在 \code{minios} 中，\code{do\_page\_fault()} Case 5 不区分首次读还是首次写，都会立刻向 Buddy 申请一张 4 KiB 清零物理页；如果应用用 \code{mmap} 申请了 1 GiB 稀疏大数组却只遍历检查是否全零，就会白白吃掉 1 GiB 物理内存。而在 Linux 6.6 的 \code{do\_anonymous\_page()} 开头，若检测到 \code{!(vmf->flags \& FAULT\_FLAG\_WRITE)}，内核\textbf{根本不分配新物理页}，而是直接构造指向全局唯一只读零页 \code{my\_zero\_pfn(vmf->address)} 的只读 PTE（无写权限）；直到程序将来真正向该页写入数据时，硬件触发写缺页，才经由写时复制（\code{do\_wp\_page()}）按需分配独立物理页。
-\end{enumerate}
+\input{chapters/deep/obevents.tex}
 
-\begin{tcolorbox}[colback=CodeBg, colframe=NavyMid!50, arc=3pt, boxrule=0.7pt, left=8pt, right=8pt, top=6pt, bottom=6pt, before skip=6pt, after skip=8pt]
-\small
-\textbf{对照范围与实测边界说明}：本节的五阶段调用栈、符号名与两个生产分支均依据 \textbf{Linux 6.6 LTS（RISC-V 64）}官方源码（\code{arch/riscv/kernel/entry.S}、\code{arch/riscv/mm/fault.c}、\code{mm/memory.c}）逐层核对整理；由于仓库不随源码分发数百 MiB 的预编译 Linux 二进制产物，请读者按上文命令交叉编译（或从 \code{fedora-kernel-lab} 拷贝）\code{Image}、\code{vmlinux} 与 \code{initramfs.cpio.gz} 放入 \code{linux-lab/artifacts/} 后，在双轨 GDB 窗口中亲手验证上述断点与调用栈。
-\end{tcolorbox}
+\input{chapters/deep/obtimer.tex}
 
-\begin{pitfallbox}{专题 D/E 工程边界与阅读真 Linux 源码的“三步剥洋葱法”}
-\begin{enumerate}
-    \item \textbf{固定缓冲区长度夹紧与 DAG 必停机}：\code{execute\_sqe()} 必须取 \code{min(sqe.len, fb.len)} 防止越界；eBPF 验证器依靠 \code{off > 0} 静态 DAG 证明必停机，而不是靠运行时数指令强杀（持自旋锁或中断上下文绝不能半路强杀）。当前单遍直线扫描未追踪多分支路径，真 Linux \code{verifier.c} 通过 DFS 路径敏感搜索与 \code{tnum} 值域追踪弥补这一教学简化。
-    \item \textbf{热替换探针的 RCU 宽限期}：\code{attach\_tracepoint()} 用 \code{Release/Acquire} 保证新字节码完整可见；若要在高频并发热替换中确保无其他核正在执行旧字节码，生产内核还需加一层 \code{synchronize\_rcu()} 宽限期。
-    \item \textbf{阅读真 Linux 6.x 的“三步剥洋葱法”}：第一层先在 \code{minios} 牢记核心不变量（为何 \code{trylock}、为何 \code{d\_seq} 校验）；第二层打开 Linux \code{.c} 文件时\textbf{第一遍刻意跳过} \code{trace\_*}、\code{lockdep\_*}、\code{CONFIG\_NUMA}、\code{might\_sleep()} 等护栏宏，核心骨架立现；第三层再把护栏放回，追问它们解决了什么大规模生产痛点。
-\end{enumerate}
-\end{pitfallbox}
+\input{chapters/deep/obunits.tex}
 
-\begin{linuxbox}{Linux 6.x 的极致演进：JIT 编译与 \code{static\_key} 代码热补丁}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.0cm} >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}X}
-\toprule
-\textbf{\texttt{minios} 实现} & \textbf{Linux 6.x 生产级进化} & \textbf{性能飞跃原理} \\
-\midrule
-\code{uring\_register\_buffers} & \code{io\_uring/rsrc.c} (\code{pin\_user\_pages}) & 长期钉死物理页并受 \code{RLIMIT\_MEMLOCK} 限额保护 \\
-\code{bpf::exec} 解释器 & \texttt{\footnotesize arch/riscv/net/bpf\_jit\_comp64.c} & 加载时直接把 eBPF 字节码 JIT 编译成原生 RISC-V 机器码 \\
-\code{active.load(Acquire)} 埋点 & \code{static\_branch\_unlikely()} & 运行时热修改内核代码段机器指令（\code{nop} $\leftrightarrow$ \code{jal}），未挂探针时真正\textbf{零分支零开销} \\
-\bottomrule
-\end{tabularx}
-\end{linuxbox}
+\input{chapters/deep/obbins.tex}
 
-\begin{labbox}{收官实战：双轨单步调试、全仓总验收与终极思考}
-\begin{itemize}
-    \item \textbf{专题 D 验收}：执行 \code{make test-p9} 验证 \code{[topic-d] D2 IORING\_REGISTER\_BUFFERS} 与 \code{D3 Dynamic eBPF Tracepoint (vfs\_read hits=2, map[10]=2)} 通过；进入 \code{make shell} 敲 \code{bpf} 查看实时柱状图。
-    \item \textbf{专题 E 双轨实战}：终端 1 跑 \code{cd linux-lab \&\& make debug-minios}，终端 2 跑 \code{make gdb-minios}，敲 \code{c} 命中 \code{kmain} 与 \code{mm::do\_page\_fault}；准备好交叉编译的 Linux \code{Image/vmlinux/initramfs.cpio.gz} 放入 \code{linux-lab/artifacts/} 后，在终端 3/4 并排启动 \code{make debug-linux} 与 \code{make gdb-linux} 对照全部 12 组断点！
-    \item \textbf{全书结课总验收}：回到仓库根目录运行 \code{make test-all}，见证从 Phase 0 裸机上电到 Phase 9 与五大深水区专题全绿通过。
-    \item \textbf{终极思考题}：(1) 为何 \code{io\_uring} 的 SQ/CQ 只需 SPSC 内存序而无需 \code{MpmcRing} 的 CAS 循环？多线程场景为何推荐每线程独占一个环？(2) 调试真 Linux 若忘了传 \code{nokaslr} 会发生什么现象？(3) 如果为 \code{minios} 开启下一代里程碑（例如给 \code{cowfs} 增加 VirtIO-Blk 持久化落盘，或为 \code{minibpf} 编写 RISC-V 64 原生 JIT），你会如何设计数据结构与自动化自检？
-\end{itemize}
-\end{labbox}
+\input{chapters/deep/obmanual.tex}
+
+\input{chapters/deep/obhist.tex}
+
+\input{chapters/deep/obcollision.tex}
+
+\input{chapters/deep/obfilter.tex}
+
+\input{chapters/deep/obclear.tex}
+
+\input{chapters/deep/obepochs.tex}
+
+\input{chapters/deep/obdetach.tex}
+
+\input{chapters/deep/oblifetimeprog.tex}
+
+\input{chapters/deep/obreplacement.tex}
+
+\input{chapters/deep/obproducer.tex}
+
+\input{chapters/deep/obmeasure.tex}
+
+\input{chapters/deep/obdual.tex}
+
+\input{chapters/deep/obartifacts.tex}
+
+\input{chapters/deep/obuser.tex}
+
+\input{chapters/deep/obabi.tex}
+
+\input{chapters/deep/obqemu.tex}
+
+\input{chapters/deep/obstops.tex}
+
+\input{chapters/deep/obloadpte.tex}
+
+\input{chapters/deep/obphysical.tex}
+
+\input{chapters/deep/obcomparepages.tex}
+
+\input{chapters/deep/obinspect.tex}
+
+\input{chapters/deep/obsv57.tex}
+
+\input{chapters/deep/obreadfirst.tex}
+
+\input{chapters/deep/obzeros.tex}
+
+\input{chapters/deep/obpteflags.tex}
+
+\input{chapters/deep/obfaultflow.tex}
+
+\input{chapters/deep/obreturn.tex}
+
+\input{chapters/deep/obfaultlinux.tex}
+
+\input{chapters/deep/oblock.tex}
+
+\input{chapters/deep/obrace.tex}
+
+\input{chapters/deep/obretry.tex}
+
+\input{chapters/deep/obmemory.tex}
+
+\input{chapters/deep/obreclaim.tex}
+
+\input{chapters/deep/obhowbuild.tex}
+
+\input{chapters/deep/linux.tex}
+
+\input{chapters/deep/obsymbols.tex}
+
+\input{chapters/deep/obcondition.tex}
+
+\input{chapters/deep/obpairtable.tex}
+
+\input{chapters/deep/obbreakpoints.tex}
+
+\input{chapters/deep/obcomparepaths.tex}
+
+\input{chapters/deep/obcrossdiagram.tex}
+
+\input{chapters/deep/obreconcile.tex}
+
+\input{chapters/deep/obreview.tex}
+
+\input{chapters/deep/obclosing.tex}

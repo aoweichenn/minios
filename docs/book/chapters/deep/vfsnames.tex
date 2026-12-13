@@ -1,0 +1,84 @@
+\section{把两个名字、三张描述符和一个文件画在一起}
+
+先建一个有五个字节的文件 \code{/tmp/s}，内容为 \code{ABCDE}。用 \code{link} 再给它取一个名字 \code{/tmp/t}。现在同事说“我们打开的是同一个文件，你读两字节，我接着就能读到 C”。要判断这句话，需要知道第二个描述符是怎么来的。
+
+\begin{lstlisting}[language=C++]
+FdTable table;
+i32 a = table.alloc_fd(open("/tmp/s", O_RDONLY));
+i32 b = table.dup(a);
+i32 c = table.alloc_fd(open("/tmp/t", O_RDONLY));
+\end{lstlisting}
+
+在这个独立的空表中，三个整数依次是 0、1、2。这里没有预先安装终端。\code{open} 创建对象，\code{alloc\_fd} 找空位并接收这个指针，\code{dup} 则在安装同一指针前增加引用计数。跟着以下箭头走一遍，读偏移时停在第二列，找数据时走到最右边。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \n/\y in {0/0,1/-1.2,2/-2.7}
+  \node[graynode,minimum width=1.6cm] (d\n) at (0,\y) {fd \n};
+\node[kernnode,minimum width=3cm] (f) at (3.6,-.6) {File F\\offset 3，refs 2};
+\node[kernnode,minimum width=3cm] (g) at (3.6,-2.7) {File G\\offset 1，refs 1};
+\node[usernode,minimum width=2.7cm] (s) at (7.7,-.6) {Dentry s};
+\node[usernode,minimum width=2.7cm] (t) at (7.7,-2.7) {Dentry t};
+\node[hwboxnode,minimum width=3cm] (i) at (11.8,-1.65) {Inode I\\nlink 2，size 5};
+\foreach \a/\b in {d0/f,d1/f,d2/g,f/s,g/t,s/i,t/i} \draw[vecarrow] (\a.east)--(\b.west);
+\end{tikzpicture}
+\end{adjustbox}
+
+{\small 三次读取后的对象关系。为便于阅读，省略了 File 直接指向 Inode 的另一根指针。}
+\end{center}
+
+\subsection{不看输出，先填游标}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c c X@{}}
+\toprule
+操作 & 得到 & F 偏移 & G 偏移 & 依据 \\
+\midrule
+打开完成 & — & 0 & 0 & 两次打开都没有请求追加 \\
+从 a 读 2 字节 & AB & 2 & 0 & 查表得到 F \\
+从 b 读 1 字节 & C & 3 & 0 & b 也指向 F \\
+从 c 读 1 字节 & A & 3 & 1 & 通过 G 访问同一缓存页 \\
+关闭 a & — & 3 & 1 & F 还有一份引用 \\
+从 b 读 2 字节 & DE & 5 & 1 & F 从偏移 3 接着读 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+实验故意在关闭 a 前删掉 s，在最后一次读前再删掉 t。执行 \code{python3 scripts/book\_storage.py names}，把两次输出里的 \code{refs} 和 \code{links} 分开读。
+
+\begin{lstlisting}
+[fd] text=ABCA offsets=3/3/1 refs=2 links=2
+[unlink] text=ABCADE refs=1 links=0
+\end{lstlisting}
+
+第一次两个数恰好相同，很容易把它们当成同一种计数。若再复制一次 a，\code{links} 没理由变化。若只再建一个硬链接，F 上也没有多出持有者。数值相同纯属巧合。\code{pc\_file\_read} 从 \code{file->inode} 取数据，删掉名字没有抹去 F 内的这个指针。
+
+\begin{pitfallbox}{最后一次读取成功留下了一个问题}
+在 \code{tmpfs.cpp} 中，\code{tmp\_unlink} 减少链接数并删除目录记录。再查 \code{file\_put}，这条路径会在最终引用消失时删除 File，里面直接删除 inode 的分支要求 \code{dentry == nullptr}，用于匿名文件。这两处没有组成具名文件的完整回收协议。要证明资源回收，还应检查空闲页数、缓存挂链和 inode 存量能否在重复创建与删除后回到基线。
+\end{pitfallbox}
+
+\subsection{借用指针与持有指针差一个临界区}
+
+按顺序执行时，\code{dup} 的失败回滚相当周到。分配槽位失败就 \code{file\_put}，抵消刚才增加的一次引用。把调用改为两个核共享同一张表，会出现另一个容易漏掉的时间段。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c X X@{}}
+\toprule
+步 & CPU 0 复制唯一指向 F 的描述符 & CPU 1 关闭同一描述符 \\
+\midrule
+1 & \code{get} 持表锁取到 F，返回时释放锁 & \\
+2 & 保存着一个裸指针 & 持表锁清空槽位，释放表锁 \\
+3 & 尚未执行 \code{file\_get} & \code{file\_put} 发现原计数为 1，释放 F \\
+4 & 预定的加引用动作已经来不及 & \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这是一条由源码推出的交错。上面的实验是单核顺序执行，无法测出这个窗口。设计新接口时，明确地把“取得可独立持有的一份引用”放在表锁覆盖的范围内，让每个成功调用的退出路径都交还一次。还需留意 \code{alloc\_fd} 自身会拿表锁，不能简单在整个 \code{dup} 外再套同一把锁。
+
+\code{dup2} 多一个约束。目标槽位从旧文件换成新文件，对其他分配者应表现为一次替换。如果先调用 \code{close}，释放锁后再安装，第三个线程可能已经占用那个空槽。可以在锁内保留源引用并交换目标槽位，把可能引起回调的旧文件释放移到锁外。再检查源和目标编号相同、两个编号已指向同一对象、源编号无效这三个分支。
+
+\begin{linuxbox}{沿着 Linux 6.6 的描述符表复核设计}
+打开 \href{https://github.com/torvalds/linux/blob/v6.6/fs/file.c}{fs/file.c}，搜索 \code{do\_dup2}。标出查找被替换对象、给新对象加引用、发布槽位、解锁、关闭原对象的位置。另开一列记录表锁保护的数据与文件引用保护的生命周期。把两列合并成一句“这里有锁”会漏掉解锁后的最后一步。
+\end{linuxbox}

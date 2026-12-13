@@ -1,0 +1,33 @@
+\section{目录回到三字节，句柄为什么还停在五}
+
+沿用上节的三个打开对象。此刻调用 \code{rollback\_snapshot("s")}，恢复到文件仅含 ABC 的版本。回滚只替换根上的一组文件指针，没有遍历所有打开对象，也没有主动重设它们的偏移。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+cached=5 returned=0 offset=5 refreshed=3
+current=ABC! offset=4
+\end{lstlisting}
+\end{minipage}\par
+
+第一行看似在同一时刻报告了两种文件长度。\code{cached} 是开始下一次读取以前，从 f 所持 VFS inode 上取到的大小。\code{refreshed} 是读函数返回以后再看同一字段。沿 \code{cow\_file\_read} 顺着四步看这次读。
+
+\begin{enumerate}
+\item 从句柄拿到编号 5000。用编号查当前根，能找到原文件。恢复前后文件编号保持不变。
+\item 把当前版本长度三写回 \code{file->inode->size}。这时其他共享此 inode 的句柄读到的大小也改变了。
+\item 比较偏移五与文件长度三。偏移已在末尾以外，本次返回零字节，偏移没有前进也没有倒退。
+\item 用 b 追加一个感叹号。写函数再次采用当前文件节点长度三，覆盖位置从三开始，完成后 b 的偏移变成四。f 从头重读得到 ABC!。
+\end{enumerate}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+状态保存处 & 它回答的问题 & 何时可能改变 \\
+\midrule
+\code{CowFileNode} & 指定版本里有多少有效字节 & 生成另一份文件节点时 \\
+\code{Inode} & VFS 最近记录的文件大小 & 创建、读取或写入更新时 \\
+\code{File} & 这个打开对象下一次从何处开始 & 已完成读写或显式改变位置时 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+设计新接口时要写清旧句柄是否跟随恢复后的同一编号，还是继续固定打开时的版本。前一种做法要处理缓存字段落后和编号消失，后一种做法要为固定的文件版本增加明确引用，并定义旧版本上是否允许再写。

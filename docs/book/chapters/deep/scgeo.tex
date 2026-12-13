@@ -1,0 +1,70 @@
+\section{用 80 个字节算出 64 GiB 盘的布局}
+
+\code{MiniSuperblock} 放在第零块开头。先把它当作一小段定长协议。下面是大盘第一次格式化后的值。偏移从零开始，块号都以 4 KiB 为单位。读完一行再核对下一行，比只在文件头寻找几个眼熟的数字可靠得多。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l l X@{}}
+\toprule
+偏移 & 类型 & 大盘值 & 如何解释 \\
+\midrule
+0、4 & 两个 \code{u32} & \code{4d494e49}、3 & 魔数和版本 \\
+8 & \code{u64} & 16,777,215 & 可用总块范围的上界，不包含测试保留块 \\
+16 & \code{u64} & 4,194,304 & 所有组的 inode 名额之和 \\
+24 & \code{u32} & 32,768 & 一个完整块组的跨度 \\
+28 & \code{u32} & 8,192 & 每组 inode 数 \\
+32 & \code{u32} & 256 & 每组 inode 表块数 \\
+36 & \code{u32} & 512 & 组数 \\
+40、48 & 两个 \code{u64} & 33、8 & 组描述符表起点与块数 \\
+56、64 & 两个 \code{u64} & 1、32 & 日志起点与保留块数 \\
+72、76 & 两个 \code{u32} & 1、0 & 根 inode 号和保留字 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在脚本里能看到格式串 \code{<IIQQIIIIQQQQII}。总共八个四字节整数和六个八字节整数，$8\times4+6\times8=80$。如果把偏移 8 的整数错当成 32 位，数值看上去依旧在合理范围内，后面所有字段却会错位。先查总长、再查字段间的关系，能尽早发现这种解析错误。
+
+\subsection{组数为什么是 512}
+
+一个 4 KiB 的块位图可以表示 $4096\times8=32768$ 个位置，由此选择完整组的跨度为 128 MiB。磁盘最后一块专供日志自测，先从原始块数中扣掉它。组数向上取整。
+\[
+ G=\left\lceil\frac{16{,}777{,}216-1}{32{,}768}\right\rceil=512 .
+\]
+一条组描述符 64 字节，每块放 64 条。全盘组描述符表简称 GDT，共占八块。第零块和第 1 到 32 块已经留给超级块和日志，所以 GDT 在 33 到 40 块。第一个组的位图从块 41 开始。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (a) at (0,2) {0 超级块};
+\node[hwboxnode] (b) at (3.8,2) {1 至 32 日志};
+\node[kernnode] (c) at (8,2) {33 至 40 GDT};
+\node[usernode] (d) at (12,2) {41 块位图};
+\node[usernode] (e) at (12,0) {42 inode 位图};
+\node[kernnode] (f) at (7.2,0) {43 至 298 inode 表};
+\node[hwboxnode] (g) at (1.5,0) {299 至 32767 数据区};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);\draw[vecarrow] (e)--(f);\draw[vecarrow] (f)--(g);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{三个组足以查出两处边界差异}
+
+取出组首块号后，按顺序安排块位图、inode 位图、inode 表和数据。零号组要让出前面的全局区域。后续组按 $32768g$ 起步。最后一组还要避开磁盘末尾那一块测试区。把结束位置统一视为不含在内的上界，数据块数就等于上界减数据起点。
+
+\begin{center}\small
+\begin{tabular}{@{}r r r r r r@{}}
+\toprule
+组 & 块位图 & inode 表 & 数据起点 & 结束上界 & 数据块数 \\
+\midrule
+0 & 41 & 43 & 299 & 32,768 & 32,469 \\
+1 & 32,768 & 32,770 & 33,026 & 65,536 & 32,510 \\
+511 & 16,744,448 & 16,744,450 & 16,744,706 & 16,777,215 & 32,509 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+第一组比中间组少 41 块，最后一组比中间组少 1 块。格式化时数据区合计 $512\times32510-41-1=16{,}645{,}078$ 个块。原版自测清理临时文件后，根目录和启动标记各留一块，还剩 16,645,076 块。按每 256 块一 MiB 取整，就是命令输出中可见的 65,019 MiB。这里还没有把 inode 是否耗尽考虑进来。
+
+\begin{labbox}{同一公式如何回到 4 MiB 小盘}
+小盘只有 1,024 块，扣除最后一块后是 1,023。只有一个组，GDT 只占块 33。对于不足一个完整组的容量，表长按可用块数除以 64 向下取整，再限制在 8 到 256 之间。本次得 15。一个 128 字节 inode 使每块能放 32 个，合计 480 个。两张位图在 34 和 35，表在 36 至 50，数据从 51 开始。
+\end{labbox}

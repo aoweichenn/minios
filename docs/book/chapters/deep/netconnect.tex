@@ -1,0 +1,99 @@
+\section{一次 connect 还没返回，握手已经走了三层栈}
+
+现在运行 \code{python3 scripts/book\_net.py trace}。这次没有网卡。脚本保留标签原来的 \code{run\_phase7\_selftests}，在构造每个 TCP 段以后、交给 IP 层以前记录字段。端口 40000 已经给了先运行的 UDP 发送者，因此客户端拿到 40001。单独运行 \code{pending} 时没有这一步，临时端口会从 40000 开始。
+
+\subsection{先把三张套接字分开}
+
+服务端先调用 \code{sock\_create}，经 \code{sock\_bind}、\code{sock\_listen} 把套接字 L 置为 Listen。客户端的 \code{sock\_connect} 使用另一张套接字 C。SYN 到来时，服务端新建第三张套接字 S，保存这个客户端的地址、端口和序号。L 继续接下一位客户，S 只处理这一条连接。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=4cm] (c) at (0,0) {C，主动端\\40001 到 8080};
+\node[usernode,minimum width=4cm] (l) at (9.4,1.1) {L，监听者\\本地端口 8080};
+\node[hwboxnode,minimum width=4cm] (s) at (9.4,-1.1) {S，子连接\\8080 到 40001};
+\draw[vecarrow] (c.east)--node[above,sloped]{首个 SYN}(l.west);
+\draw[vecarrow] (l.south)--node[right]{新建并登记}(s.north);
+\draw[vecarrow] (s.west)--node[below,sloped]{SYN 与 ACK}(c.east);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+收到一段 TCP 数据时，\code{tcp\_input} 先把网络序的源端口与目的端口取出来。在 \code{g\_sockets} 中，寻找本地端口等于目的端口、对端端口等于源端口、对端 IP 等于源 IP 的非监听套接字。扫描中还记下目的端口相符的监听者。若没有现成连接而收到初始 SYN，就从监听者创建子连接。
+
+这里要亲手核对一次源码注释。注释说按四元组精确匹配，函数开头却有 \code{(void)dst\_ip}。本地目的 IP 没有进入上述条件。对于本课固定地址、固定端口的演示，三项已经能区分这些对象。若同一个端口需要分别绑定多个本地地址，就必须重新规定匹配和冲突规则。\code{sock\_bind} 在这份标签中只记录本地地址并置位。
+
+\subsection{让每个序号都有归属}
+
+把一条全双工连接看成两条编号独立的字节流。每一端都要维护三个值。在一端的纸面记录里，前两个值针对本端发送方向，第三个值针对反方向。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+字段 & 对应问题 & 如何改变 \\
+\midrule
+\code{snd\_una} & 先前发出的序号中，哪个最早还没有被确认 & 接到推进确认边界的 ACK \\
+\code{snd\_nxt} & 下一个准备发送的序号是多少 & 为新内容或 SYN、FIN 分配序号 \\
+\code{rcv\_nxt} & 希望对端接下来交来什么序号 & 顺序接收后跨过已经接纳的部分 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+一份确认号 $a$ 的含义是，对端已经按序接收了 $a$ 以前的部分，下一份希望从 $a$ 开始。确认号不是最后一个已收到的字节下标。SYN 和 FIN 各占一个序号，单独的 ACK 不占。第一份 SYN 中的 ACK 标志为零，字段里的零没有“已确认到 0”的含义。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] at (0,0) {客户端 C};
+\node[usernode] at (9,0) {监听者 L 与子连接 S};
+\draw[dashed,NavyMid] (0,-.5)--(0,-5.9);
+\draw[dashed,NavyMid] (9,-.5)--(9,-5.9);
+\draw[vecarrow] (0,-.85)--node[above,sloped,fill=white]{SYN，seq 1000}(9,-1.7);
+\draw[vecarrow] (9,-2.35)--node[above,sloped,fill=white]{SYN + ACK，seq 5000，ack 1001}(0,-3.2);
+\draw[vecarrow] (0,-4)--node[above,sloped,fill=white]{ACK，seq 1001，ack 5001}(9,-4.85);
+\node[anchor=east] at (-.15,-.85) {SynSent};
+\node[anchor=west] at (9.15,-1.7) {S 进入 SynRcvd};
+\node[anchor=east] at (-.15,-3.2) {Established};
+\node[anchor=west] at (9.15,-4.85) {S 进入 Established};
+\node[anchor=west] at (9.15,-5.55) {S 进入 L 的队列};
+\end{tikzpicture}
+\end{adjustbox}
+
+{\small 本机直接调用的实际顺序。拥有独立发送队列的异步网络不必按图中最后两步的顺序执行。}
+\end{center}
+
+以 C 的初值 1000 和 S 的初值 5000 开始。\code{syn\_seq = s->snd\_nxt++} 保留旧值填段，下一号已变成 1001。S 看到 SYN 后，\code{rcv\_nxt} 设为 1001。这就给了第二份段一个确认号。同时 S 把自己的 5000 用于 SYN。C 收到它后，把 \code{rcv\_nxt} 设为 5001，发送纯确认。握手在本轮的字段记录如下，flags 与 sum 为十六进制，其他列为十进制。
+
+\begin{lstlisting}
+depth  from   to     flags   seq    ack    win    len   sum
+1      40001  8080   02      1000   0      8192   0     d226
+2      8080   40001  12      5000   1001   8192   0     be8d
+3      40001  8080   10      1001   5001   8192   0     be8e
+\end{lstlisting}
+
+\subsection{为什么 depth 恰好是 1、2、3}
+
+探针只在进入 \code{tcp\_send\_segment} 的末尾、即将调用 \code{ipv4\_send} 之前增加深度，返回立即减一。深度 3 表示同一执行过程中有三次段发送仍未返回，整条 C++ 调用栈还要深得多。
+
+\begin{lstlisting}
+sock_connect(C)
+  send SYN
+    ipv4_send -> ipv4_input -> tcp_input(L)
+      send SYN+ACK
+        ipv4_send -> ipv4_input -> tcp_input(C)
+          send ACK
+            ipv4_send -> ipv4_input -> tcp_input(S)
+          return
+      return
+      enqueue S on L
+  return
+  sleep_until(C is established or closed)
+\end{lstlisting}
+
+上面最后一行看起来会睡眠。打开 \code{sleep\_until}，最先执行的是条件判断。本机调用走到这里时，C 早就在第二层处理完 SYN 与 ACK，条件立即成立，本次等待不需要真的挂入队列。
+
+这条路径也解释了一个常见的自锁错误。若 \code{sock\_connect} 从准备 SYN 开始一直持有 C 的自旋锁，第二层回到 C 时又要获取同一把锁。等待者和未来的释放者在同一条栈上，外层只有等内层返回才能放锁，内层却正等外层放锁。代码在锁内准备序号与端口，离开作用域后再调用发包函数。处理段时也先在锁内准备 \code{ack\_seq}、\code{ack\_num} 和 \code{ack\_win}，退出后才发送。
+
+\begin{pitfallbox}{为什么网卡路径和回环路径都要跟}
+把发包函数当成一个只向设备提交任务的异步接口，会漏掉同步回调的可能。相反，若只在回环里调试，又会把“发送函数返回时对端已处理”当成普遍前提。下一项实验只延迟一份合法的回环报文，就足以改变队列里的状态。
+\end{pitfallbox}

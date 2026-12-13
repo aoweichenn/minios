@@ -1,0 +1,70 @@
+\section{轮询线程睡着了，谁来执行后面的 NOP}
+
+在上一章的管道实验中，读者可能因为没有数据而在等待队列里睡下。现在把同一个读操作塞给 SQPOLL。提交者可以继续做别的工作，管道读仍然要等数据。把睡着的线程找出来，就知道后面不相关的请求为什么也迟迟没有结果。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+void sqpoll_worker(void* arg) {
+    auto* ring = static_cast<IoUring*>(arg);
+    while (!ring->sqpoll_stop.load(lib::MemoryOrder::Acquire)) {
+        if (process_sq(ring) == 0) {
+            sched::yield();
+        }
+    }
+    sched::exit_current(0);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+如果这轮没做任何工作，线程调用 \code{yield}。调度器用 \code{prev\_stays\_runnable=true} 处理它，意味着它仍然有资格被选中。若这轮做了一件事，下一轮会先检查停止条件，再试一次。这个循环只在两次 \code{process\_sq} 调用之间看到停止请求。
+
+\subsection{在没有定时器抢占的条件下定格}
+
+\code{blocked} 新建一根空管道，保留写端不关。对读端提交编号 10 的一字节读，再提交编号 11 的 NOP，两者均未设置链接位。测试线程只要看见 \code{sq\_head} 仍为零就调用 \code{yield}。先在纸上标出哪一次上下文切换后能观察到第二行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+posted sq=0/2 cq=0/0
+waiting sq=1/2 cq=0/0
+released sq=2/2 cq=0/2
+blocked enter=0 res=1/0 text=Q
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=4cm] (p) at (0,0) {提交 10 和 11};
+\node[kernnode,minimum width=4cm] (q) at (6,-1.2) {取 10，头推进到 1};
+\node[hwboxnode,minimum width=3.8cm] (r) at (11.5,-2.4) {管道空，写端仍在};
+\node[kernnode,minimum width=4cm] (s) at (6,-3.6) {登记等待，切出};
+\node[usernode,minimum width=4cm] (t) at (0,-3.6) {观察 waiting};
+\node[usernode,minimum width=4cm] (u) at (0,-4.95) {直接写入 Q};
+\node[hwboxnode,minimum width=3.8cm] (v) at (11.5,-4.95) {可读，唤醒等待者};
+\node[kernnode,minimum width=4cm] (w) at (6,-6.3) {取 Q，发布 10 和 11};
+\node[usernode,minimum width=4cm] (x) at (0,-6.3) {领取两个结果};
+\draw[vecarrow] (p)--(q);
+\draw[vecarrow] (q)--(r);
+\draw[vecarrow] (r)--(s);
+\draw[vecarrow] (s)--(t);
+\draw[vecarrow] (t)--(u);
+\draw[vecarrow] (u)--node[above]{绕过当前 SQ}(v);
+\draw[vecarrow] (v)--(w);
+\draw[vecarrow] (w)--(x);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+在协作调度的这个单核窗口，执行者从发布头到进入空管道的等待之间没有主动切换。调用者重新运行时，执行者已经让出了 CPU。结合 \code{pipe\_read} 的谓词，读端计数为零，写者数为一，因此能在等待路径里找到它。若只给出四核上偶然读到的 \code{1/2} 和 \code{0/0}，同样几个数字也可能来自执行者刚复制完，还没有进入管道的瞬间。时序约束给这份记录增加了信息。
+
+\subsection{沿内核栈找到等候条件}
+
+从 \code{sqpoll\_worker} 经 \code{process\_sq}、\code{execute\_sqe} 到 \code{fs::read}，文件操作表把控制权交给 \code{pipe\_read}。\code{sleep\_until} 第一次检查谓词，失败就构造一个栈上 \code{WaitEntry}，把它登记到 \code{poll\_wq}。登记后再检查一次，若仍然不能读才调度出去。这与第 6 章处理漏唤醒的顺序相同。
+
+这时栈里还保有请求的局部副本。管道得到数据后，原来那条栈从 \code{schedule\_sleep} 返回，清理等待项，重新检查谓词，进入持锁的复制循环。读到字符 Q 后还要唤醒可能等待空间的写者。最终 \code{execute\_sqe} 才向外层交回 1。编号 11 的 NOP 在这之后才有机会被取出来。
+
+\begin{pitfallbox}{把唤醒自己的写请求排在自己身后}
+若唯一写者也把写操作提交到同一张环，并且再没有别的线程负责写入或关掉写端，执行者要先完成当前读才能取写，当前读又要等写。把写移到同一批、更换链接位、扩大环都不改变这两个等待条件。实验让提交线程直接调用 \code{fs::write}，从这条依赖关系之外提供数据。
+\end{pitfallbox}
+
+原版测试用的是另一种有效顺序。在空管道上先写短消息，再读回，写入长度没有超过当前可用空间。要把它推广到任意长度，还得考虑写满后等待读者的方向。因此评价一个异步接口，除了问提交者会不会等待，还要问一次阻塞能占住多少执行资源，以及解除它的工作能否在别处运行。

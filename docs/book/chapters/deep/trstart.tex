@@ -1,0 +1,36 @@
+在终端里输入 \code{echo ac}，按一次左箭头，补上 \code{b}，再按回车。屏幕上出现 \code{abc}。如果你写过文本编辑器，应该能想起光标后的字符要向右移一格。接下来要问的三个问题只能到编辑器下面找答案。
+
+\begin{enumerate}
+\item 左箭头占用几个字节？如果它们分两次到达，中断处理程序要不要等到这枚按键完整？
+\item 如果一个 CPU 正在把字节搬出设备，另一个 CPU 又调用了 \code{getc}，两边有没有可能各自读走同一个按键的一半？
+\item 如果关掉回显，改由网卡接收一个文件，系统拿什么证明收到了全部内容？
+\end{enumerate}
+
+这三个问题都要求把接收过程划出边界。串口芯片看见字节，行编辑器看见按键，命令解释器看见参数。网卡交出帧，TCP 向上提供连续字节，HTTP 解释消息长度。每向上走一层，判断工作是否完成的条件就变了。下面给每个条件安排一个可以观测的时刻。
+
+\begin{labbox}{从一个可重复的按键开始}
+在本版仓库根目录运行 \code{python3 scripts/book\_terminal.py editor}。它在临时目录解出 \code{lesson-12}，启用交互模式，以四个 hart、128 MiB 内存和全新小盘启动，主机经真实的 QEMU 串口输入按键。观察第一行结果中的 \code{len=11} 和 \code{bytes=3}，它们分别记录回车之前的输入字节数与命令的输出长度，不计输出换行。
+
+想先看协议部分，可运行 \code{tcp} 或 \code{application}。这两组均禁用虚拟网卡，通信在客户机内部完成。\code{napi} 另开一台有网卡的客户机，只访问 QEMU 用户网络中的虚拟网关。各组使用独立的源码副本。
+\end{labbox}
+
+\section{一行自测通过，能把结论推到哪里}
+
+原始标签的 \code{make test-p9} 会断言 Shell 分发测试通过。到 \code{kernel/shell/shell.cpp} 搜索 \code{run\_selftests}。它直接传入已经组装好的字符串，在同一个调用栈上检查若干命令和关机返回值。再打开 \code{kernel/init/kmain.cpp}，交互入口受 \code{MINIOS\_INTERACTIVE\_SHELL} 控制，普通验收路径在自测后直接关机。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+实验 & 原始标签 & 额外观察点 \\
+\midrule
+\code{baseline} & 12、13 & 两个原版四核系统的 Phase 9 最终验收 \\
+\code{uart}、\code{editor} & 12 & 硬件读取计数、软件环、回显和执行结果 \\
+\code{watch} & 12、13 & 一个管道，33 个独立的事件观察者 \\
+\code{napi}、\code{worker}、\code{assembly} & 13 & 真实网卡完成环、主机抓包、原版工作线程反汇编 \\
+\code{tcp}、\code{reserve} & 13 & 两端内部状态、九个定时器共同到期时的对照 \\
+\code{application}、\code{complete} & 13 & 本地 DNS、分块传输、文件读回和返回值 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{assembly} 需要 LLVM 工具，单独运行。省略实验名会执行其余十组。这里有一条读实验代码的捷径。先到脚本里找 \code{install}，确定探针是在调度器初始化之后替换了哪一段，再看它附到哪个编译单元。这样就能分清直接观察的私有变量与通过公开接口到达的结果。

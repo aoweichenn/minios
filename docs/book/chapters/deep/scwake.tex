@@ -1,0 +1,76 @@
+\section{八核启动还改变了一条调度不变量}
+
+块设备本身在本课里同步轮询。与此同时，管道等待、定时睡眠和网络工作线程仍在不断发生睡眠与唤醒。把虚拟处理器增加到八个，改变的是可能发生的交错。若两颗核都认为自己负责把同一个任务放回运行队列，链表里的单个 \code{rq\_link} 无法同时表示两份成员关系。
+
+打开 \code{kernel/sched/sched.cpp}，把 \code{wake\_up\_task} 和 \code{finish\_task\_switch} 放在左右两栏。两段都可能把同一任务变成能被挑选的候选。为了看清它们如何分工，先把“正在运行”分解成四个问题。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+字段 & 它描述什么 & 它没有单独说明什么 \\
+\midrule
+\code{state} & 运行、可运行、睡眠或退出 & 旧栈是否已经让出 \\
+\code{on\_cpu} & 处理器是否仍持有这条执行上下文 & 程序是否仍有意继续运行 \\
+\code{on\_rq} & 是否已经有人承担入队或排队责任 & 链接的指针是否已经全部写好 \\
+\code{rq\_link} & 在运行队列中的实际链结 & 其他线程是否刚取得入队资格 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{prepare\_to\_wait} 在任务还使用自己内核栈时就将状态改为 \code{Sleeping}。这个动作必须足够早，让刚刚到来的唤醒者能看见它。到旧线程真正从 CPU 上切走，还有一段时间。\code{finish\_task\_switch} 是切到新栈后才负责收尾的函数。把时间轴拉开，就会出现“逻辑上已经睡眠，物理上仍在执行”的窗口。
+
+\subsection{用三个观察点固定同一个唤醒}
+
+\code{python3 scripts/book\_scale.py wake} 在单核副本中创建一个测试线程，使用原版的登记、唤醒、切换和等待清理函数。三轮分别把唤醒放在准备睡眠之后、刚换到另一条栈之后、清除旧任务 \code{on\_cpu} 之后。后两轮的调用点由脚本插进临时 \code{finish\_task\_switch}。每次在释放任务状态锁之后取样，避免在同一把锁内再次进入唤醒。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+0 wake          state=0 cpu=1 rq=0 linked=0
+1 wake          state=0 cpu=1 rq=0 linked=0
+1 finish        state=0 cpu=0 rq=1 linked=0
+1 finish-linked state=0 cpu=0 rq=1 linked=1
+2 finish        state=2 cpu=0 rq=0 linked=0
+2 wake          state=0 cpu=0 rq=1 linked=0
+2 wake-linked   state=0 cpu=0 rq=1 linked=1
+\end{lstlisting}
+\end{minipage}\par
+
+首列为轮次，\code{cpu} 和 \code{rq} 是两个布尔值。\code{linked} 由实际链结是否为空得到。状态 0 是 \code{Runnable}，2 是 \code{Sleeping}。先看头两行，四个观测值完全相同，后续经历却不同。第一轮尚未进入调度，第二轮已经换栈。若只做一次任务状态快照，这两种现场很难区分。
+
+\paragraph{第一轮，尚可取消睡眠}
+调用 \code{wake\_up\_task} 时任务还持有 CPU，唤醒者在 \code{state\_lock} 内只把睡眠改为可运行。\code{schedule\_sleep} 随后重查，发现不需要睡眠，将状态还原为 \code{Running}，没有理由再把当前任务放进运行队列。测试线程直接继续。
+
+\paragraph{第二轮，旧栈已经切走，由收尾者入队}
+在新栈上，\code{finish\_task\_switch} 已拿到 \code{prev}，尚未清除旧的 \code{on\_cpu}。唤醒者看见它为真，仍然只改任务状态。随后收尾者在同一把状态锁里清除 \code{on\_cpu}，发现任务可运行、不是空闲任务且未认领，于是把 \code{on\_rq} 置真，并记下本地的 \code{need\_enqueue}。
+
+\paragraph{第三轮，收尾已经完成，由唤醒者入队}
+收尾者先看到睡眠状态，清除 \code{on\_cpu} 后不申请入队。唤醒随后到来，旧栈已经释放使用权，\code{on\_rq} 也是假，于是唤醒者取得入队责任。它根据目标上次运行的位置选择运行队列，必要时再给远端发送处理器间中断。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=4cm] (a) at (0,2) {任务已登记睡眠};
+\node[graynode,minimum width=4cm] (b) at (5.7,2) {切换到新栈};
+\node[graynode,minimum width=4cm] (c) at (11.4,2) {清除 on\_cpu};
+\node[kernnode,minimum width=4cm] (u) at (0,.1) {重查后继续执行};
+\node[kernnode,minimum width=4cm] (v) at (5.7,.1) {收尾者认领};
+\node[kernnode,minimum width=4cm] (w) at (11.4,.1) {唤醒者认领};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);
+\draw[dasharrow] (a)--node[right]{唤醒 0}(u);
+\draw[dasharrow] (b)--node[right]{唤醒 1}(v);
+\draw[dasharrow] (c)--node[right]{唤醒 2}(w);
+\node[hwboxnode] (l) at (8.55,-1.6) {持运行队列锁完成实际挂链};
+\draw[vecarrow] (v)--(l);\draw[vecarrow] (w)--(l);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{为什么先把 on\_rq 置真，再去拿队列锁}
+
+第二、三轮都有一行 \code{rq=1 linked=0}。修改任务状态和真正链接分属两个临界区。先在任务锁里记录已经认领，离开锁后再拿目标队列锁完成操作。若把认领推迟到挂链后，另外一个观察者就可能在中间看到“已经离开 CPU，同时没有人认领”的状态。读这段代码时，要区分决定由谁负责的时刻和节点能被调度器看见的时刻。
+
+反过来看出队。\code{pick\_next\_eevdf\_locked} 先在队列锁下拿出下一个任务。进入 \code{next->state\_lock} 的临界区之后才看到 \code{on\_rq=false}、\code{on\_cpu=true} 和 \code{Running} 的组合。持队列锁只能保护链表，任务跨队列、跨 CPU 的生命期还要看状态协议。调试器在两段临界区之间停下，并不一定能看到布尔值与链结形状完全相等。
+
+\begin{labbox}{为什么还要跑八核版本}
+单核探针强制三种顺序，便于解释控制分支。它不能复现两个硬件线程同时争锁的全部交错。\code{large} 的八核集成启动另有意义，但同样不能穷举。比较两课启动时间还要注意 \code{kernel/arch/riscv64/smp.cpp} 改变了负载。超过四核时自旋锁计数测试每核从 10,000 次改为 1,000 次。八核的期望总数为 8,000，每核计数器测试仍为 $8\times5{,}000=40{,}000$。
+\end{labbox}

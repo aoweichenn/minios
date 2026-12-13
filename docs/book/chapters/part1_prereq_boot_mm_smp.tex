@@ -24,7 +24,7 @@
     \node[draw=NavyDark!80, fill=CodeBg, rounded corners=6pt, line width=1pt,
           minimum width=15.8cm, minimum height=4.7cm, anchor=north west, inner sep=0pt] (cpu_chip) at (0, 0) {};
     \node[font=\sffamily\bfseries\small, text=NavyDark, anchor=north west] at (0.35, -0.18)
-        {多核 RISC-V 64 CPU 芯片（QEMU \texttt{virt} 最多支持 8 颗硬件核心 / Hart）};
+        {多核 RISC-V 64 CPU 芯片（本课 \texttt{MAX\_CPUS} 配置为 8 颗硬件核心 / Hart）};
 
     % Hart 0 (x = 0.35 .. 5.15, center = 2.75)
     \node[hwboxnode, minimum width=4.8cm, minimum height=3.45cm, anchor=north west, inner sep=0pt] (hart0) at (0.35, -0.9) {};
@@ -105,8 +105,8 @@
 \begin{enumerate}
     \item \textbf{物理内存（RAM）就是巨大的字节数组}：每个字节都有唯一编号，称为\textbf{物理地址（Physical Address, PA）}。在 QEMU \code{virt} 主板上，真正的 DRAM 内存条并非从 \code{0x0} 开始，而是从 \code{0x8000\_0000}（2 GiB 处）开始；若配置 128 MiB 内存，其合法范围便是 \code{[0x8000\_0000, 0x8800\_0000)}。
     \item \textbf{外设靠 MMIO（内存映射 I/O）控制}：CPU 与串口、硬盘、网卡对话不需要特殊的“硬件指令”，主板直接把外设内部的开关和状态寄存器“挂”到了特定物理地址窗口上。例如向 \code{0x1000\_0000} 写入字节 \code{'A'}，电信号直接驱动串口芯片把字符 \code{A} 打印到终端。
-    \item \textbf{寄存器是 CPU 内部的超高速“草稿格”}：访存通常耗时几十至上百纳秒，而读写通用寄存器仅需 1 个时钟周期（不足 1 纳秒）。RISC-V 属于经典的\textbf{加载-存储（Load-Store）架构}：CPU 不能直接把两块内存相加，必须先加载（\code{ld}）到寄存器，在寄存器里运算（\code{add}），再写回（\code{sd}）内存。
-    \item \textbf{中断控制器（PLIC）是硬件“电话总机”}：外设不能让 CPU 傻等（轮询浪费算力）。串口收到键盘输入或网卡收到数据包时，会向 PLIC 拉响中断线，PLIC 按优先级通知某颗空闲核心暂停当前任务，跳转至内核中断入口处理完毕后再无缝返回现场。
+    \item \textbf{寄存器是 CPU 内部的超高速“草稿格”}：寄存器通常比主存访问快，实际延迟取决于实现和缓存命中情况。RISC-V 属于经典的\textbf{加载-存储（Load-Store）架构}：CPU 不能直接把两块内存相加，必须先加载（\code{ld}）到寄存器，在寄存器里运算（\code{add}），再写回（\code{sd}）内存。
+    \item \textbf{外部中断控制器（PLIC）} 汇总设备请求，根据优先级、目标使能和门限通知相应上下文。目标核可能正忙，能否进入处理函数还要查看处理器的中断设置。
 \end{enumerate}
 
 \section{二进制直觉：十六进制、4 KiB 页对齐与大小端字节序}
@@ -125,7 +125,7 @@
     \item \textbf{小端序（Little-Endian）与大端序（Big-Endian）}：以 32 位十六进制整数 \code{0xd00dfeed}（设备树 DTB 魔数）为例，它包含 4 个字节：\code{d0}（最高有效字节 MSB）、\code{0d}、\code{fe}、\code{ed}（最低有效字节 LSB）。
     \begin{itemize}
         \item \textbf{大端序（网络字节序 / DTB 协议）}：按人类阅读习惯存放，低地址存高位字节，内存中依次是 \code{[d0, 0d, fe, ed]}；
-        \item \textbf{小端序（RISC-V / x86 CPU 原生）}：低地址存低位字节，若直接把内存 \code{[d0, 0d, fe, ed]} 按小端 32 位整数读出来，CPU 会拼成 \code{0xfeed0dd0}！因此内核读取 DTB 或 TCP/IP 报文头时，必须调用字节翻转函数 \code{bswap32()} / \code{bswap64()}。
+        \item \textbf{小端序（RISC-V / x86 CPU 原生）}：低地址存低位字节，若直接把内存 \code{[d0, 0d, fe, ed]} 按小端 32 位整数读出来，CPU 会拼成 \code{0xedfe0dd0}！因此内核读取 DTB 或 TCP/IP 报文头时，必须调用字节翻转函数 \code{bswap32()} / \code{bswap64()}。
     \end{itemize}
 \end{itemize}
 \end{hwbox}
@@ -255,6 +255,8 @@
 \end{tabularx}
 \end{table}
 
+\input{chapters/deep/bytes.tex}
+
 \section{按下电源键到 \code{/bin/ush}：5 步启动与特权级阶梯}
 
 理解“一台计算机是怎么从冷冰冰的硅片启动到用户态 Shell 的”，最直观的方式是把\textbf{启动时序}与 RISC-V 的\textbf{三大特权级（M / S / U-Mode）}叠加成一座阶梯，如图~\ref{fig:ch1-boot-priv} 所示。
@@ -289,7 +291,7 @@
 
     % Step 3: entry.S (x = 6.20 .. 9.95)
     \node[kernnode, minimum width=3.75cm, minimum height=1.95cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s3) at (8.08, 4.85)
-        {\textbf{3. \texttt{entry.S} (\texttt{\_start})}\\[3pt]关中断、清 \texttt{sscratch}\\[2pt]清零 \texttt{.bss} 全局区\\[2pt]划分每核 16 KiB 栈};
+        {\textbf{3. \texttt{entry.S} (\texttt{\_start})}\\[3pt]屏蔽 S 态中断\\[2pt]清零 \texttt{.bss} 全局区\\[2pt]划分每核 16 KiB 栈};
 
     % Step 4: kmain (x = 11.80 .. 15.55, 1.85cm gap from s3!)
     \node[kernnode, minimum width=3.75cm, minimum height=1.95cm, font=\sffamily\scriptsize, inner xsep=8pt, inner ysep=6pt] (s4) at (13.68, 4.85)
@@ -440,6 +442,12 @@ RISC-V 共有 32 个整数通用寄存器 \code{x0\textasciitilde{}x31}，工程
 \end{table}
 
 % ============================================================================
+% Chapter 1, applied
+\input{chapters/deep/charge.tex}
+\input{chapters/deep/abi.tex}
+\input{chapters/deep/pipeline.tex}
+\input{chapters/deep/locality.tex}
+
 % Chapter 2: Lesson 00
 % ============================================================================
 \chapter{裸机启动底座：OpenSBI、链接脚本、串口与 DTB}
@@ -532,7 +540,7 @@ RISC-V 共有 32 个整数通用寄存器 \code{x0\textasciitilde{}x31}，工程
 .global _start
 _start:
     csrw sie, zero            /* 1. 关闭所有 S-Mode 分项中断开关 */
-    csrw sip, zero            /*    清除可能残留的中断挂起标志 */
+    csrw sip, zero            /*    尝试清除可写的挂起位 */
 
     mv   s1, a0               /* 2. 备份 OpenSBI 传入的 a0 = hartid */
     mv   s2, a1               /*    备份 OpenSBI 传入的 a1 = dtb_pa */
@@ -596,20 +604,26 @@ QEMU \code{virt} 在物理地址 \code{0x10000000} 挂接了一颗经典的 NS16
     \item \code{REG\_THR / REG\_RBR (0x00)}：发送保持寄存器（写）/ 接收缓冲寄存器（读）；
     \item \code{REG\_IER (0x01)}：中断使能寄存器（初始化阶段先写 \code{0x00} 关闭中断）；
     \item \code{REG\_FCR (0x02)}：FIFO 控制寄存器（写 \code{0x01 | 0x06} 开启并清空收发 FIFO）；
-    \item \code{REG\_LCR (0x03)}：线路控制寄存器（先置位 \code{0x80} 解锁波特率分频锁写入 38.4k 分频值，再写 \code{0x03} 设为 8N1 帧格式）；
-    \item \code{REG\_LSR (0x05)}：线路状态寄存器，发送每个字符前必须轮询 \code{LSR\_TX\_IDLE (0x20)} 位，确认串口硬件空闲后再写入 \code{REG\_THR}；且遇到 \code{'\textbackslash{}n'} 时自动补发 \code{'\textbackslash{}r'} 以适配串口终端光标复位。
+    \item \code{REG\_LCR (0x03)}：线路控制寄存器（先写 \code{0x80} 选择分频寄存器，写入分频值 3，再写 \code{0x03} 设为 8N1 帧格式）；
+    \item \code{REG\_LSR (0x05)}：线路状态寄存器，发送每个字符前必须轮询 \code{LSR\_TX\_IDLE (0x20)} 位，确认发送保持寄存器空后再写入 \code{REG\_THR}；且遇到 \code{'\textbackslash{}n'} 时自动补发 \code{'\textbackslash{}r'} 以适配串口终端光标复位。
 \end{itemize}
 
-有了串口单字符输出后，\code{kernel/lib/kprintf.cpp} 在\textbf{完全不依赖堆内存（\code{malloc}）}的前提下实现了 \code{kprintf()} 与 \code{ksnprintf()}：两者共用纯栈上格式化引擎 \code{vformat(Sink \&sink, ...)}，整数转字符串仅需 32 字节栈数组，对有符号最小值 \code{INT64\_MIN} 特意用 \code{static\_cast<u64>(-(value + 1)) + 1ULL} 避免取反溢出 UB，并用 \code{IrqSpinLock g\_console\_lock} 防止多核并发日志互相穿插。
+在 \code{lesson-00} 中，\code{kernel/lib/kprintf.cpp} 的 \code{kprintf} 直接向串口输出，整数转换使用 32 字节的局部数组。这一版还没有缓冲区格式化接口和多核控制台锁。下文从反汇编追踪一个字符，检查格式解析、可变实参和设备写入各自依赖的约定。
 
 进入 \code{kmain()} 后的初始化顺序极有讲究：(1)~先调用 \code{drivers::uart::init()} 打通黑匣子串口；(2)~再执行 \code{run\_global\_constructors()}，遍历区间 \code{[\_\_init\_array\_start, \_\_init\_array\_end)} 触发所有 C++ 全局对象构造（探针 \code{g\_ctor\_probe} 写入 \code{0xC0FFEE20} 验明正身）；(3)~调用 \code{arch::init\_percpu()} 绑定本核 \code{tp}；(4)~校验 DTB 头部的大端魔数 \code{0xd00dfeed}（使用 \code{bswap32()} 翻转），打印 OpenSBI 版本与内核 4 段 4 KiB 布局后调用 \code{sbi::shutdown()} 干净退出。
 
+\input{chapters/deep/boot.tex}
+\input{chapters/deep/elf.tex}
+\input{chapters/deep/lifetime.tex}
+\input{chapters/deep/dtb.tex}
+\input{chapters/deep/console.tex}
+
 \begin{pitfallbox}{第 0 课最容易踩中的 4 个裸机工程大坑}
 \begin{enumerate}
-    \item \textbf{为什么必须指定 \code{-mcmodel=medany}？}默认代码模型 \code{medlow} 假设所有符号地址都落在 \code{0x0 .. 0x7FFF\_FFFF}（低 2 GiB 内），而内核被加载在 \code{0x8020\_0000}，恰好越过 2 GiB 边界导致链接重定位溢出。\code{medany} 改用 PC 相对寻址（\code{auipc + addi}），只要内核自身体积小于 2 GiB，放在 64 位任意地址都能正确链接。
-    \item \textbf{缺少 \code{KEEP()} 导致 C++ 全局构造凭空消失}：\code{Makefile} 开启了 \code{--gc-sections} 剔除死代码，而没有任何代码显式引用 \code{.init\_array} 中的单个函数指针；若不加 \code{KEEP(*(.init\_array))}，链接器会悄悄把所有全局构造函数删光。
-    \item \textbf{为什么要关掉异常与 RTTI，却强留 \code{-fno-omit-frame-pointer}？}裸机没有 \code{libstdc++} 异常展开运行时，且函数内 \code{static} 局部变量会引入未定义的 \code{\_\_cxa\_guard\_acquire}，故必须关闭 \code{-fno-exceptions -fno-rtti -fno-threadsafe-statics}；而保留帧指针 \code{fp} 是为了下一章无需符号表即可打印调用栈回溯。
-    \item \textbf{漏掉 \code{volatile} 导致串口死循环}：在 \code{-O2} 下，若 \code{reg(REG\_LSR)} 不是 \code{volatile}，编译器会认为该内存不会自行变化，把等待循环 \code{while ((reg(REG\_LSR) \& 0x20) == 0)} 提升成只读一次然后永久死循环！
+    \item \textbf{为什么选择 \code{medany}？} RV64 下 \code{medlow} 常用符号扩展的绝对地址序列。本课的 \code{0x80200000} 不在它能表示的正地址段内。\code{medany} 使用 PC 相对序列，需逐处保证目标相对于引用位置的距离可编码。
+    \item \textbf{谁保留构造表？} 本课显式用 \code{KEEP} 表达保留意图。具体链接器也可能对构造表提供默认保留规则。核查链接结果时同时检查表的起止符号、内容与运行时构造标志。
+    \item \textbf{运行时由谁提供？} 本课禁用 C++ 异常、RTTI 和局部静态对象的线程安全初始化，以减少对运行时的依赖。动态初始化的函数内静态对象可能需要 guard 函数。保留帧指针便于回溯，但尾调用仍可能消去一帧。
+    \item \textbf{轮询是否真的重读？} 普通指针访问可能被优化。用与平台匹配的 \code{volatile} 访问并检查反汇编，确认等待循环每次都重新读状态。
 \end{enumerate}
 \end{pitfallbox}
 
@@ -621,7 +635,7 @@ QEMU \code{virt} 在物理地址 \code{0x10000000} 挂接了一颗经典的 NS16
 裸机入口 & \code{boot/entry.S} (\code{\_start}) & \code{arch/riscv/kernel/head.S} & 同样遵循 OpenSBI 的 \code{a0=hartid, a1=dtb\_pa} 传参契约；Linux 在 \code{head.S} 即建早期页表跳高半核，\code{minios} 拆至第 4 章渐进呈现。 \\
 链接脚本 & \code{kernel.ld} & \code{vmlinux.lds.S} & 同为 4 KiB 段对齐服务 \code{W\textasciicircum{}X}；Linux 额外配备启动后可回收的 \code{.init.text} 段。 \\
 Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*} & 核心思路一致：独占 \code{tp} 寄存器换取 $O(1)$ 无锁访问。 \\
-串口与日志 & \code{uart.cpp} + \code{kprintf.cpp} & \code{8250\_early.c} + \code{printk.c} & 均采用零堆分配栈上格式化；Linux \code{printk} 另有无锁环形缓冲与异步刷盘线程。 \\
+串口与日志 & \code{uart.cpp} + \code{kprintf.cpp} & \code{8250\_early.c} + \code{printk.c} & 本课轮询串口。Linux 把保存日志记录与控制台输出分开。 \\
 \bottomrule
 \end{tabularx}
 \end{linuxbox}
@@ -629,7 +643,7 @@ Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*
 \begin{labbox}{Lesson 00 动手实验、GDB 观察与思考题}
 \textbf{实操验收}：执行 \code{git checkout lesson-00 \&\& make clean \&\& make build \&\& make test}（注意：\code{lesson-00} 的 \code{Makefile} 第 129 行定义的验收目标名为 \code{test}，分课别名 \code{test-p0}、\code{test-p1} 等从 \code{lesson-01} 起才引入），并用 \code{make readelf} 核验 \code{.text} 确已钉死在 \code{0x80200000} 且 4 个主段均按 \code{0x1000} 对齐。
 
-\textbf{GDB 观察点}：终端 A 执行 \code{make debug}，终端 B 连接 \code{target remote :1234}，在 \code{\_start} 断住后执行 \code{info registers pc a0 a1 sp} 与 \code{x/4wx \$a1}，亲眼确认小端读出的魔数 \code{0xfeed0dd0}（即大端 \code{0xd00dfeed}）；继续运行到 \code{kmain} 验证 \code{sp} 与 \code{fp == 0}。
+\textbf{GDB 观察点}：终端 A 执行 \code{make debug}，终端 B 连接 \code{target remote :1234}，在 \code{\_start} 断住后执行 \code{info registers pc a0 a1 sp} 与 \code{x/4wx \$a1}，亲眼确认小端读出的魔数 \code{0xedfe0dd0}（即大端 \code{0xd00dfeed}）；继续运行到 \code{kmain} 验证 \code{sp} 与 \code{fp == 0}。
 
 \textbf{思考题}：(1) 如果偷懒把清零 \code{.bss} 放到 \code{kmain()} 开头而非 \code{entry.S} 里做，会踩中什么致命隐患？(2) 若某个全局对象的构造函数内部不小心调用了 \code{arch::current\_cpu()}，按当前 \code{kmain()} 三部曲的顺序会发生什么？如何调整？
 \end{labbox}
@@ -652,13 +666,13 @@ Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*
     \item \textbf{中断（Interrupt，异步）}：由外部时钟、串口/网卡或核间通信随时拉响，与当前指令无关，\code{scause} 最高位 bit 63 为 \code{1}（\code{IRQ\_S\_SOFT=1}、\code{IRQ\_S\_TIMER=5}、\code{IRQ\_S\_EXT=9}）。
 \end{itemize}
 
-无论哪种陷入发生，在任何一条内核指令执行之前，\textbf{CPU 硬件电路会在单个时钟周期内原子完成以下 5 件事}：
+对本课由 S 态接收的陷入，在入口第一条指令执行之前，\textbf{从架构上可以观察到以下 5 项变化，所需周期由实现决定}：
 \begin{enumerate}
     \item 将被打断指令的地址存入 \code{sepc}；
-    \item 将原因编码写入 \code{scause}，并将出错虚拟地址或非法指令字写入 \code{stval}；
-    \item 把当前中断开关 \code{sstatus.SIE} 备份到 \code{sstatus.SPIE}，然后立刻把 \code{sstatus.SIE} 清零（\textbf{硬件自动关中断}，避免刚进门口又被二次打断）；
+    \item 将原因编码写入 \code{scause}，并按原因和实现将附加信息或零写入 \code{stval}；
+    \item 把当前中断开关 \code{sstatus.SIE} 备份到 \code{sstatus.SPIE}，然后立刻把 \code{sstatus.SIE} 清零（\textbf{屏蔽本级中断}，避免刚进门口又被二次打断）；
     \item 把陷入前的特权级（\code{0}=U-Mode，\code{1}=S-Mode）记入 \code{sstatus.SPP}，并切换 CPU 至 S-Mode；
-    \item 强制将程序计数器 \code{pc} 跳转到 \code{stvec} 登记的统一入口 \code{kernel\_trap\_entry}。
+    \item 本课使用 Direct 模式，将程序计数器 \code{pc} 跳转到 \code{stvec} 登记的统一入口 \code{kernel\_trap\_entry}。
 \end{enumerate}
 
 \section{288 字节 \code{TrapFrame} 布局与 PLIC 硬件握手流}
@@ -707,7 +721,7 @@ Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*
     \node[warnnode, minimum width=3.75cm, text width=3.25cm, font=\sffamily\scriptsize, align=left,
           inner xsep=8pt, inner ysep=6pt, anchor=west] (note_csr) at (12.05, 6.60)
         {\textbf{4 个硬件 CSR 快照}\\[3pt]
-         进入 C++ 后可改写 \texttt{sepc}（如 \texttt{ecall}/\texttt{ebreak} 时令 \texttt{sepc += 4}），返回时 \texttt{sret} 立即生效。};
+         进入 C++ 后可改写 \texttt{sepc}（\texttt{ecall} 加 4，断点按长度加 2 或 4），返回时 \texttt{sret} 立即生效。};
 
     \node[usernode, minimum width=3.75cm, text width=3.25cm, font=\sffamily\scriptsize, align=left,
           inner xsep=8pt, inner ysep=6pt, anchor=west] (note_sp) at (12.05, 2.35)
@@ -754,8 +768,8 @@ Per-CPU & \code{tp} 存 \code{PerCpu*} & \code{tp} 存当前 \code{task\_struct*
         {S-Mode 核心中断分发（上下文 \texttt{ctx = 2 * hartid + 1}）\texttt{trap\_dispatch()}};
     \node[font=\sffamily\scriptsize, align=left, text=NavyDark, text width=14.6cm] at (7.80, 1.15)
         {\textbf{Step 1 认领}：\texttt{irq = plic::claim(hartid)}（读寄存器即获最高优先级 IRQ，硬件自动屏蔽同号重入）\\[3pt]
-         \textbf{Step 2 判伪}：若 \texttt{irq == 0} 为多核竞态伪中断，直接跳过返回\\[3pt]
-         \textbf{Step 3 分发}：调用对应外设驱动处理函数 \texttt{uart::on\_irq()} / \texttt{virtio\_net::on\_irq()}\\[3pt]
+         \textbf{Step 2 判零}：若 \texttt{irq == 0}，当前无可认领的源，直接返回\\[3pt]
+         \textbf{Step 3 处理}：原课记录非零中断号，回环实验增加读取串口数据的步骤\\[3pt]
          \textbf{Step 4 完成}：\texttt{plic::complete(hartid, irq)}（写回同一地址，通知 PLIC 放行下一次中断）};
 
     % Handshake arrows between PLIC (y = 4.05) and Kernel (y = 2.75) — 1.30cm tall gap!
@@ -865,7 +879,7 @@ kernel_trap_entry:
 \multirow{5}{*}{\textbf{CPU 硬件电路}} & \code{sepc} & \code{0x80221410} & 记录被打断指令地址；时钟中断不改 \code{sepc}，\code{ebreak} 异常会由 C++ 加 2 或 4 跳过断点 \\
  & \code{scause} & \code{0x80000000\_00000005} & bit 63 = 1 表示异步中断，低位 code = 5 表示 S-Mode 时钟中断 \\
  & \code{stval} & \code{0} & 时钟中断无附加故障地址（缺页异常时此处存放故障虚拟地址） \\
- & \code{sstatus} & \code{SPIE$\leftarrow$1, SIE$\leftarrow$0, SPP$\leftarrow$1} & 硬件自动关中断防门口重入，并记住陷入前为 S-Mode 且开着中断 \\
+ & \code{sstatus} & \code{SPIE$\leftarrow$1, SIE$\leftarrow$0, SPP$\leftarrow$1} & 屏蔽本级中断防门口重入，并记住陷入前为 S-Mode 且开着中断 \\
  & \code{pc} & \code{\&kernel\_trap\_entry} & 按 \code{stvec} 强行切换控制流进入内核汇编入口 \\
 \midrule
 \multirow{3}{*}{\textbf{\code{trap\_entry.S} 汇编}} & \code{x0, x1, x3..x31} & \code{TrapFrame->regs[i]} & 硬件不替你保存通用寄存器；C++ 处理函数随时可能破坏调用者保存寄存器，故全部压栈 \\
@@ -879,7 +893,7 @@ kernel_trap_entry:
 
 \subsection{2 字节 \code{c.ebreak} vs 4 字节 \code{ebreak}}
 
-为了验证同步异常路径，\code{kmain} 会主动触发一条 \code{ebreak} 断点指令，交由 \code{trap\_dispatch()} 捕获并跳过它。这里藏着一个极隐蔽的 RISC-V 架构细节：由于编译参数使用了 \code{-march=rv64gc}（其中 \code{c} 代表 16 位压缩指令扩展 RVC），汇编器会把 \code{ebreak} 编码为\textbf{仅占 2 字节的 \code{c.ebreak}（机器码 \code{0x9002}）}！如果处理函数想当然地写 \code{tf->sepc += 4}，\code{sret} 就会跳进下一条指令的半截字节中引发非法指令崩盘。正确做法是按 RISC-V 指令编码规范检查低 2 位：
+本课主动执行 \code{ebreak}。启用 \code{rv64gc} 的构建可能使用两字节的 \code{c.ebreak}，机器码为 \code{0x9002}。此时固定加 4 可能落入一条长指令的中间，也可能恰好跳过下一条短指令。后者更难从崩溃日志发现。对本课的两种断点编码，先读首个半字，再检查低两位。
 
 \begin{lstlisting}[language=C++]
 inline u64 riscv_insn_len(vaddr_t pc) {
@@ -892,20 +906,27 @@ inline u64 riscv_insn_len(vaddr_t pc) {
 
 QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}（10 MHz），要实现 \code{TICK\_HZ = 100ULL}（每 10 ms 响铃一次），间隔便是 \code{TICK\_INTERVAL = 100,000}。在 \code{kernel/arch/riscv64/trap/timer.cpp} 中：
 \begin{itemize}
-    \item \code{arch::timer::init()} 通过原子 CAS 选出全局唯一记账核心 \code{g\_timekeeper\_cpu}（对标 Linux 的 \code{tick\_do\_timer\_cpu}），避免多核同时重复累加全局滴答计数 \code{g\_ticks}；
-    \item 每核各自调用 \code{sbi::set\_timer(arch::read\_time() + TICK\_INTERVAL)} 预约首次闹钟并置位 \code{sie.STIE}；
-    \item 每次响铃 \code{on\_tick()} 必须再次调用 \code{sbi::set\_timer()} 重设下一次闹钟——\textbf{因为 S-Mode 无权直接清零 \code{sip.STIP}，只有重装下一次闹钟，OpenSBI 才会帮你熄灭当前的时钟挂起灯！}
+    \item \code{lesson-01} 只在启动核上初始化时钟，\code{on\_tick()} 递增 \code{g\_ticks}。多核启动后才要考虑如何避免全局时间被重复累加。
+    \item 启动核调用 \code{sbi::set\_timer(arch::read\_time() + TICK\_INTERVAL)} 预约首次闹钟并置位 \code{sie.STIE}；
+    \item \code{on\_tick()} 通过 \code{sbi::set\_timer()} 预约下一次截止值，处理本次挂起条件。S 态无法直接向 \code{sip.STIP} 写零来完成这一操作。
 \end{itemize}
 
 \subsection{带三道保险丝的 \code{dump\_stack()} 与 RAII \code{IrqGuard}}
 
 发生内核 \code{panic} 时，\code{kernel/lib/panic.cpp} 中的 \code{lib::dump\_stack()} 读取当前帧指针 \code{fp} 并沿 \code{*(fp - 8)}（返回地址）与 \code{*(fp - 16)}（上层帧指针）一路回溯，同时加了三道防二次崩溃保险丝：(1)~8 字节对齐检查 \code{(fp \& 7) == 0}；(2)~落在合法栈区间内 \code{[stack\_low + 16, stack\_high]}；(3)~严格单调递增 \code{prev\_fp > fp}（因为栈向下生长，调用者必在高地址，绝不会陷入循环）。此外，临界区关中断统一使用 RAII 封装 \code{arch::IrqGuard}：构造时保存原 \code{SIE} 状态并关中断，析构时按原样恢复，彻底消除嵌套函数误开中断的隐患。
 
+\input{chapters/deep/trap.tex}
+\input{chapters/deep/frame.tex}
+\input{chapters/deep/pending.tex}
+\input{chapters/deep/loopback.tex}
+\input{chapters/deep/unwind.tex}
+\input{chapters/deep/split.tex}
+
 \begin{pitfallbox}{第 1 课真实踩坑复盘}
 \begin{enumerate}
-    \item \textbf{忘记重设闹钟引发“中断风暴”}：若 \code{on\_tick()} 漏掉 \code{sbi::set\_timer()}，\code{sip.STIP} 会永远保持为 1，\code{sret} 刚恢复中断的下一纳秒就会再次被拖进时钟中断，系统彻底卡死。
-    \item \textbf{PLIC 漏写 \code{complete()} 与伪中断 \code{irq == 0}}：未写回 \code{complete(hartid, irq)} 前，PLIC 会永久封锁该号外设中断，导致键盘从此失灵；多核竞争同一中断时，落败核心的 \code{claim()} 会合法返回 \code{0}，必须判零忽略。
-    \item \textbf{尾调用优化吃掉栈帧}：\code{-O2} 下若函数末尾直接调用子函数，编译器会复用当前栈帧而不压栈；因此在自测函数 \code{backtrace\_probe\_mid()} 末尾需加一条 \code{asm volatile("" ::: "memory")} 阻止尾调用优化，确保回溯链完整可见。
+    \item \textbf{忘记重设闹钟}。本课若未将截止值推进到未来，恢复中断后可能反复进入时钟处理路径，普通代码几乎无法推进。
+    \item \textbf{外部中断只到一次}。检查是否处理了设备条件，并对非零认领执行了 \code{complete}。认领返回零时无需写回。
+    \item \textbf{回溯少一层}。先查函数末尾是否在跳转前已撤销栈帧。原课的 \code{mid} 在调用后保留一条空汇编，\code{leaf} 仍可能发生尾调用。检查实物时以反汇编为准。
 \end{enumerate}
 \end{pitfallbox}
 
@@ -914,7 +935,7 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 \end{linuxbox}
 
 \begin{labbox}{Lesson 01 动手实验、GDB 观察与思考题}
-\textbf{实操验收}：执行 \code{git checkout lesson-01 \&\& make clean \&\& make build \&\& make test-p1}，验证 \code{ebreak} 断点、5 次 100 Hz 时钟滴答与 3 层调用栈回溯全部通过。
+\textbf{实操验收}。在独立的 \code{lesson-01} 副本执行 \code{make clean \&\& make test-p1}。检查脚本要求有断点成功标志、至少 5 次时钟记账和前三行回溯。它不检查两次滴答之间是否恰好相隔 10 毫秒，也未逐条验证被打断的计算。
 
 \textbf{GDB 观察点}：在 \code{trap\_dispatch} 设断点；第一次命中时执行 \code{p/x *(unsigned short*)(tf->sepc)} 亲眼验证 2 字节压缩指令 \code{0x9002}；第二次命中时钟中断时检查 \code{tf->scause == 0x8000000000000005} 以及 \code{tf->sstatus} 中的 \code{SPIE=1, SIE=0, SPP=1}。
 
@@ -929,7 +950,7 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 
 \meta{lesson-02}{\code{mm/dtb.cpp}、\code{mm/buddy.cpp}、\code{mm/sv39.cpp}、\code{mm/slub.cpp}、\code{mm/mm.cpp}}{\code{drivers/of/fdt.c}、\code{mm/page\_alloc.c}、\code{arch/riscv/mm/init.c}、\code{mm/slub.c}}{make clean \&\& make build \&\& make test-p2}
 
-截至上一章，内核甚至不知道主板插了多少内存、有几颗 CPU 核心，且硬件内存保护单元（MMU）尚未开启——任何一个野指针都能把内核自己的代码段 \code{.text} 当场改烂，更无法使用 \code{kmalloc} 或 C++20 \code{new}/\code{delete}。本章由 \code{mm::init(dtb\_pa)} 严格按四层顺序筑起现代操作系统最核心的内存管理引擎：\textbf{DTB 硬件发现 $\to$ Buddy 整页批发 $\to$ Sv39 硬件分页与 \code{W\textasciicircum{}X} 保护 $\to$ Per-CPU 无锁 SLUB 零售}。
+截至上一章，内核甚至不知道主板插了多少内存、有几颗 CPU 核心，且硬件内存保护单元（MMU）尚未开启——任何一个野指针都能把内核自己的代码段 \code{.text} 当场改烂，更无法使用 \code{kmalloc} 或 C++20 \code{new}/\code{delete}。本章由 \code{mm::init(dtb\_pa)} 严格按四层顺序筑起现代操作系统最核心的内存管理引擎：\textbf{DTB 硬件发现 $\to$ Buddy 整页批发 $\to$ Sv39 硬件分页与 \code{W\textasciicircum{}X} 保护 $\to$ Per-CPU SLUB 零售}。
 
 \section{零基础理解虚拟内存与两层分配器}
 
@@ -955,22 +976,24 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 \toprule
 \textbf{子机制} & \textbf{CPU 硬件电路执行} & \textbf{操作系统内核软件执行} & \textbf{\code{minios} 的教学简化选择} \\
 \midrule
-\textbf{地址翻译（Sv39 + TLB）} & 按 \code{satp} 硬件走三级页表、查/填 TLB、稽查 \code{V/R/W/X/U}；违规或 \code{V=0} 时触发 Page Fault 并填 \code{scause/stval/sepc} & 在内存中分配页表页、填写或修改 64 位 PTE、修改后发射 \code{sfence.vma} 刷 TLB、在缺页处理中决定是否补建映射 & 内核采用 \code{VA == PA} 恒等映射（省去早期高半核跳板，而 Linux 映射到高半核 \code{PAGE\_OFFSET}） \\
+\textbf{地址翻译（Sv39 + TLB）} & 按 \code{satp} 硬件走三级页表、查/填 TLB、稽查 \code{V/R/W/X/U}；违规或 \code{V=0} 时触发 Page Fault 并填 \code{scause/stval/sepc} & 在内存中分配页表页、填写或修改 64 位 PTE、按需进行地址翻译同步、在缺页处理中决定是否补建映射 & 内核采用 \code{VA == PA} 恒等映射（省去早期高半核跳板，而 Linux 映射到高半核 \code{PAGE\_OFFSET}） \\
 \textbf{物理页分配（Buddy）} & 硬件\textbf{完全不管}哪些物理页空闲、也不认识 \code{struct Page} & 扫描 DTB 得知内存范围，建立 \code{Page[]} 账本，用 Buddy 分裂/合并管理 4 KiB$\sim$4 MiB 连续物理页 & 仅维护单一物理内存区（Order \code{0..10}），省略 Linux 的 DMA/Normal Zone 与每核页缓存 \code{pcp} \\
-\textbf{小对象分配（SLUB）} & 硬件只执行普通 \code{ld}/\code{sd} 访存，不感知对象大小或 \code{kmalloc} & 向 Buddy 批发 4 KiB 页切成小槽，维护 Per-CPU 无锁链表与 \code{operator new/delete} & 固定 8 档尺寸（\code{16..2048 B}）且默认全量 \code{0x6B} 释放毒化，省略 NUMA 节点与复杂回收策略 \\
+\textbf{小对象分配（SLUB）} & 硬件执行普通访存与原子操作，不感知对象大小或 \code{kmalloc} & 向 Buddy 批发 4 KiB 页切成小槽，维护每核空闲链表与 \code{operator new/delete} & 固定 8 档尺寸（\code{16..2048 B}），释放时覆写空槽的载荷区，省略 NUMA 节点与复杂回收策略 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \section{DTB FDT 状态机与 \code{struct Page[]} 物理页账本}
 
-\code{kernel/mm/dtb.cpp} 解析 OpenSBI 传入的设备树二进制流：校验大端魔数 \code{0xd00dfeed} 后，按 4 字节对齐（\code{align4()}）顺序扫描结构块中的 4 种令牌——\code{FDT\_BEGIN\_NODE (1)}、\code{FDT\_END\_NODE (2)}、\code{FDT\_PROP (3)} 与 \code{FDT\_END (9)}。状态机追踪当前节点路径：在 \code{/memory*} 节点的 \code{reg} 属性中用 \code{bswap64()} 提取出 \code{(ram\_base, ram\_size)}；在 \code{/cpus/cpu@*} 节点统计 \code{device\_type == "cpu"} 的数量得到 \code{cpu\_count}。
+\code{kernel/mm/dtb.cpp} 解析 OpenSBI 传入的设备树二进制流：校验大端魔数 \code{0xd00dfeed} 后，按 4 字节对齐（\code{align4()}）顺序扫描结构块，跳过 \code{FDT\_NOP}，处理 4 种主要令牌——\code{FDT\_BEGIN\_NODE (1)}、\code{FDT\_END\_NODE (2)}、\code{FDT\_PROP (3)} 与 \code{FDT\_END (9)}。状态机追踪当前节点路径：在 \code{/memory*} 节点的 \code{reg} 属性中用 \code{bswap64()} 提取出 \code{(ram\_base, ram\_size)}；在 \code{/cpus/cpu@*} 节点统计 \code{device\_type == "cpu"} 的数量得到 \code{cpu\_count}。
 
 随后 \code{buddy::init()} 紧跟在 \code{\_\_kernel\_end} 之后按页对齐划出线性数组 \code{Page g\_pages[g\_total\_pages]}，为内存条上的每一个 4 KiB 物理页发一张“身份证”（含侵入式链表 \code{link}、原子引用计数 \code{refcount}、Buddy 阶数 \code{order}、标志位 \code{flags} 以及 SLUB 反向字段 \code{slab\_inuse}/\code{slab\_freelist}/\code{slab\_cache}）。地址与页描述符之间实现 $O(1)$ 互查：
 \[
 \text{pa\_to\_page}(\text{pa}) = \code{\&g\_pages[(pa - g\_ram\_base) >> 12]}
 \]
-启动保留区 \code{[ram\_base, g\_reserved\_end)}（涵盖 OpenSBI、内核镜像与 \code{Page[]} 自身）以及 DTB 所在页均标为 \code{PAGE\_FLAG\_RESERVED} 永不外借；其余可用内存按满足自然对齐的最大块（最高 Order 10 = 4 MiB）贪心批量入链——即使管理 8 GiB RAM 也仅需约 2048 次操作即可毫秒级完成。
+本课将内核与元数据所在的前缀、设备树覆盖的整页保留，其余页逐页加入并尝试向上合并，最大为第 10 阶。
+
+\input{chapters/deep/inventory.tex}
 
 \section{RISC-V Sv39 三级页表逐位翻译、\code{satp} 与 TLB}
 
@@ -1019,7 +1042,7 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
     \node[memcell, fill=BorderGreen!25, minimum width=2.38cm, minimum height=0.60cm, font=\sffamily\scriptsize] (l1_e) at (8.20, 7.15)
         {PTE[\texttt{VPN[1]}]};
     \node[memcell, fill=SoftRed!60, minimum width=2.42cm, minimum height=0.58cm, font=\sffamily\tiny, inner xsep=3pt] (l1_mega) at (8.20, 6.18)
-        {若 \texttt{R/W/X}$\neq$0：2M 大页!};
+        {合法且 R 或 X 置位：2M 大页!};
 
     % L0 Table (x = 10.45 .. 13.25, center = 11.85)
     \node[usernode, minimum width=2.80cm, minimum height=3.10cm, anchor=north west, inner sep=0pt] (l0) at (10.45, 8.70) {};
@@ -1079,8 +1102,8 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 
     \node[graynode, minimum width=16.0cm, text width=15.2cm, minimum height=1.25cm, anchor=south west,
           font=\sffamily\scriptsize, align=left, inner xsep=10pt, inner ysep=7pt] at (0, 0.70)
-        {\textbf{关键规则}：\texttt{V=1} 有效；\texttt{R/W/X} 全 0 表示中间页表指针，任一非 0 即为叶子页；\texttt{U=1} 允许用户态访问；\texttt{A/D} 硬件或软件置位已访问 / 脏页；\\[3pt]
-         \textbf{TLB 缓存一致性}：CPU 内部的 TLB 会缓存 \texttt{VA$\to$PA} 翻译结果，修改 / 撤销任何 PTE 后\textbf{必须执行 \texttt{sfence.vma}} 刷新 TLB！};
+        {\textbf{关键规则}：\texttt{V=1} 有效；排除 \texttt{W=1,R=0} 等非法编码后，\texttt{R} 或 \texttt{X} 置位为叶子；\texttt{U=1} 允许用户态访问；\texttt{A/D} 硬件或软件置位已访问 / 脏页；\\[3pt]
+         \textbf{翻译同步}：已缓存的翻译可能继续有效。按修改层次、地址空间和涉及的核确定 \texttt{sfence.vma} 的范围。};
 \end{tikzpicture}
 \end{adjustbox}
 \caption{RISC-V Sv39 39 位虚拟地址三级页表硬件翻译过程（含 2 MiB Megapage 捷径与 64 位 PTE 位域）}
@@ -1091,7 +1114,7 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 \begin{enumerate}
     \item \textbf{MMIO 外设窗口}：PLIC（\code{0x0C00\_0000 .. 0x0C60\_0000}，3 个 2 MiB 大页）、UART0 与 VirtIO 槽位（\code{0x1000\_0000 .. 0x1000\_9000}，4 KiB 页；后续 PCIe 章节再追加 ECAM/MMIO 高位映射）；
     \item \textbf{内核 ELF 段（严格 4 KiB 粒度 \code{W\textasciicircum{}X}）}：\code{.text} 仅设 \code{PTE\_R | PTE\_X}，\code{.rodata} 仅设 \code{PTE\_R}，\code{.data .. \_\_kernel\_end} 仅设 \code{PTE\_R | PTE\_W}；
-    \item \textbf{剩余物理 RAM}：开启 \code{allow\_mega = true} 自动优先使用 2 MiB 大页映射。同时，\code{create\_user\_page\_table()} 在复制根页表 L2 中已有的有效内核表项（索引 0 管 MMIO、索引 2 管内核 RAM）时，\textbf{索引 1（\code{0x4000\_0000 .. 0x7FFF\_FFFF}）天然保持为空}，把整整 1 GiB 战略留白专供未来用户进程私有。
+    \item \textbf{剩余物理 RAM} 在对齐且长度允许时优先使用 2 MiB 大页。初始根表的索引 0 覆盖 MMIO，索引 2 覆盖内核 RAM，索引 1 暂空。本课自测会临时借用索引 1 下的一页。撤销这张映射后，沿途的表页是否还在？请在本章后面的实验中核对。
 \end{enumerate}
 
 \subsection{手算实战：拆解虚拟地址 \code{0x5000\_1008} 与“何时才分配物理页”}
@@ -1105,7 +1128,7 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 \]
 用十六进制心算验证每一级偏移之和，恰好分毫不差：
 \begin{itemize}
-    \item \code{VPN[2] = (VA >> 30) \& 0x1FF = 1} $\longrightarrow$ 落在 L2 顶级页表第 1 项，管辖 $1 \times 1\text{ GiB} = \code{0x4000\_0000 .. 0x7FFF\_FFFF}$（用户私有 1 GiB 槽位）；
+    \item \code{VPN[2] = (VA >> 30) \& 0x1FF = 1} $\longrightarrow$ 进入 L2 第 1 项，覆盖 $1 \times 1\text{ GiB} = \code{0x4000\_0000 .. 0x7FFF\_FFFF}$（用户私有 1 GiB 槽位）；
     \item \code{VPN[1] = (VA >> 21) \& 0x1FF = 128 (0x80)} $\longrightarrow$ 落在 L1 页表第 128 项，加偏移 $128 \times 2\text{ MiB} = \code{0x1000\_0000}$，到达 \code{0x5000\_0000}；
     \item \code{VPN[0] = (VA >> 12) \& 0x1FF = 1} $\longrightarrow$ 落在 L0 叶级页表第 1 项，加偏移 $1 \times 4\text{ KiB} = \code{0x1000}$，到达 \code{0x5000\_1000}；
     \item \code{Offset = VA \& 0xFFF = 0x008 = 8} $\longrightarrow$ 物理页内部第 8 字节；四级偏移相加：\code{0x4000\_0000} + \code{0x1000\_0000} + \code{0x1000} + \code{0x8} = \code{0x5000\_1008}。
@@ -1113,11 +1136,13 @@ QEMU \code{virt} 的硬件时钟源频率为 \code{TIMEBASE\_HZ = 10'000'000ULL}
 
 有了这套手算模型，就能一句话答清初学者最核心的困惑：\textbf{“访问一个虚拟地址时，什么时候直接硬件翻译无需分配物理页，什么时候会触发缺页才由内核分配物理页？”}
 \begin{itemize}
-    \item \textbf{无需分配物理页（纯硬件直通）}：当 CPU 按 \code{satp} $\to$ \code{L2[1]} $\to$ \code{L1[128]} $\to$ \code{L0[1]} 查到的各级表项均有效（\code{V == 1}），且叶子项权限满足当前操作（读需 \code{R=1}、写需 \code{W=1}、用户态需 \code{U=1}）时，MMU 硬件直接拼出 \code{(PPN << 12) | 0x008} 访问内存（若命中 TLB 连三级查表都省掉），\textbf{全程不进入内核，也不调用 Buddy 分配任何新物理页}。本课内核恒等映射区的所有访存均属此类。
-    \item \textbf{触发缺页后才由内核分配物理页（软硬件协作）}：当某一级 PTE 的 \code{V == 0}（例如第 7 章 \code{mmap} 只在软件账本里登记了合法地址区间，尚未分配物理页），或写操作命中了写时复制只读页（\code{W == 0, COW == 1}）时，硬件 MMU 无法完成翻译，立刻拉响 Page Fault 异常（\code{scause = 13/15}，\code{stval = 0x5000\_1008}）交由内核接管；内核核对地址合法后，才向 Buddy 申请一张新 4 KiB 物理页、填好 \code{L0[1]}、执行 \code{sfence.vma}，再通过 \code{sret} 回到原 \code{sepc} 重新执行刚才那条访存指令。
+    \item \textbf{无需分配物理页（纯硬件直通）}：当 CPU 按 \code{satp} $\to$ \code{L2[1]} $\to$ \code{L1[128]} $\to$ \code{L0[1]} 查到的各级表项均有效（\code{V == 1}），且叶子项权限满足当前操作（读需 \code{R=1}、写需 \code{W=1}、用户态需 \code{U=1}）时，MMU 硬件直接拼出 \code{(PPN << 12) | 0x008} 访问内存（若命中 TLB 连三级查表都省掉），\textbf{全程不进入内核，也不调用 Buddy 分配任何新物理页}。这里假设地址和表项编码合法，硬件能完成所需的 A/D 处理，且没有其他访问限制。
+    \item \textbf{硬件无法完成访问时}，读写缺页的异常码分别为 13、15。第 7 章的用户态路径会先核对 VMA 与权限。本课原版还没有这条完整路径。合法匿名空页可能需要新分配，而 COW 页还要看引用计数，独占时可原地恢复写权限。成功修复后，返回原 \code{sepc} 重试。若地址非法则不能无条件返回原指令。
 \end{itemize}
 
-\section{Buddy 伙伴异或合并推导与 Per-CPU 无锁 SLUB}
+\input{chapters/deep/identity.tex}
+
+\section{Buddy 伙伴异或合并推导与 Per-CPU SLUB}
 
 Buddy 系统管理 Order \code{0 .. 10}（$2^0 = 1$ 页至 $2^{10} = 1024$ 页 = 4 MiB）共 11 条双向空闲链表。很多读者第一次看到释放合并公式 \code{buddy\_pfn = pfn \^{} (1ULL << order)} 时会觉得像“天降魔术”。其实只要把 0 到 7 号物理页写成 3 位二进制，公式就会自己浮出水面（见表~\ref{tab:ch4-buddy-binary}）：
 
@@ -1164,7 +1189,7 @@ while (order < BUDDY_MAX_ORDER) {
 add_free_block_locked(pfn, order);
 \end{lstlisting}
 
-在 Buddy 之上，\code{kernel/mm/slub.cpp} 为 8 档小对象尺寸 \code{\{16, 32, 64, 128, 256, 512, 1024, 2048\}} 建立独立的 \code{KmemCache}（大于 2048 B 直接透传给 Buddy），每核独占 64 字节对齐的 \code{PerCpuSlab} 实现\textbf{关中断无锁快路径}；同时在 \code{kfree()} 时用毒化字节 \code{POISON\_FREE = 0x6B} 覆写释放后的内存，第一时间暴露 Use-After-Free 漏洞，并重载全局 \code{operator new} / \code{operator delete} 全面赋能 C++20 动态对象。图~\ref{fig:ch4-buddy-slub} 直观呈现了 Buddy 的分裂/合并树与 SLUB 的三级快慢路径。
+在 Buddy 之上，\code{slub.cpp} 为 16 至 2048 字节的八档尺寸各建一个 \code{KmemCache}。更大的请求直接交给 Buddy。每核的本地空闲链通过 \code{IrqGuard} 保护。普通小对象归还时，分配器把链指针以后的数据区写成 \code{0x6B}，便于在调试器中辨认。单独写入这个值不会自动检测后续访问。全局 \code{new} 和 \code{delete} 也接入这条路径。见图~\ref{fig:ch4-buddy-slub}。
 
 \begin{figure}[H]
 \centering
@@ -1218,7 +1243,7 @@ add_free_block_locked(pfn, order);
 
     % ================= Bottom Panel (b): Per-CPU SLUB Fast/Slow Path (y = 0.0 .. 8.2) =================
     \node[font=\sffamily\bfseries\small, text=DarkGreen, anchor=west] at (0.0, 8.25)
-        {(b) Per-CPU 无锁 SLUB 三级分配快慢路径（\texttt{KmemCache}）};
+        {(b) Per-CPU SLUB 三级分配快慢路径（\texttt{KmemCache}）};
 
     \node[hwboxnode, minimum width=15.6cm, minimum height=0.85cm, font=\sffamily\scriptsize,
           inner xsep=9pt, inner ysep=6pt, anchor=north west] (req) at (0.0, 7.80)
@@ -1227,8 +1252,8 @@ add_free_block_locked(pfn, order);
     % Tier 1: Fast Path
     \node[kernnode, line width=1.15pt, minimum width=15.6cm, text width=14.9cm, minimum height=1.40cm,
           align=left, font=\sffamily\scriptsize, inner xsep=10pt, inner ysep=7pt, anchor=north west] (fast) at (0.0, 6.25)
-        {\textbf{路径 1：Per-CPU 无锁快路径（99\% 命中）}\\[3pt]
-         关本地中断（\texttt{IrqGuard}），直接从本核独占缓存行 \texttt{cpu\_slabs\_[cpu].freelist} 弹出头节点返回 $\longrightarrow$ \textbf{零自旋锁、零跨核原子指令！}};
+        {\textbf{路径 1：Per-CPU 本地快路径（本核有余量时）}\\[3pt]
+        在 \texttt{IrqGuard} 保护下弹出本核 \texttt{freelist} 头节点。外围 \texttt{kmalloc} 仍会更新共享统计。};
 
     % Tier 2: Slow Path 1
     \node[usernode, minimum width=15.6cm, text width=14.9cm, minimum height=1.50cm,
@@ -1241,7 +1266,7 @@ add_free_block_locked(pfn, order);
     \node[warnnode, minimum width=15.6cm, text width=14.9cm, minimum height=1.40cm,
           align=left, font=\sffamily\scriptsize, inner xsep=10pt, inner ysep=7pt, anchor=north west] (slow2) at (0.0, 1.75)
         {\textbf{路径 3：向 Buddy 批发新 4 KiB 物理页}\\[3pt]
-         调用 \texttt{buddy::alloc\_page()} 将新页切为嵌入式 \texttt{FreeNode} 链表；\textbf{释放毒化}：\texttt{kfree()} 刷满 \texttt{POISON\_FREE (0x6B)} 立即捕获 UAF！};
+         \texttt{buddy::alloc\_page(false)} 提供新页。归还小对象时用 \texttt{0x6B} 覆写链指针后的载荷，方便调试。};
 
     % Clean Vertical Flow Arrows with generous 0.75cm..0.80cm vertical gaps
     \draw[vecarrow, line width=1.05pt] (req.south) -- (fast.north);
@@ -1254,14 +1279,22 @@ add_free_block_locked(pfn, order);
         at (8.05, 2.15) {\texttt{partial\_list\_} 也空};
 \end{tikzpicture}
 \end{adjustbox}
-\caption{Buddy System 伙伴分裂与 XOR 合并树（上）与 Per-CPU 无锁 SLUB 三级快慢路径（下）}
+\caption{Buddy System 伙伴分裂与 XOR 合并树（上）与 Per-CPU SLUB 三级快慢路径（下）}
 \label{fig:ch4-buddy-slub}
 \end{figure}
+
+\input{chapters/deep/fragment.tex}
+\input{chapters/deep/walk.tex}
+\input{chapters/deep/slabs.tex}
+\input{chapters/deep/density.tex}
+\input{chapters/deep/dirty.tex}
+\input{chapters/deep/retry.tex}
+\input{chapters/deep/rollback.tex}
 
 \begin{pitfallbox}{第 2 课内存管理常见陷阱}
 \begin{enumerate}
     \item \textbf{写 \code{satp} 瞬间为何不会“踩空摔死”？}修改 \code{satp} 后下一条取指立即走 MMU 翻译；因为内核对自身代码段、数据段与栈采用\textbf{恒等映射（\code{VA == PA}）}，开启分页前后 PC 与栈指针无缝衔接，同时遍历页表得到的物理地址可直接解引用。
-    \item \textbf{修改页表忘掉 \code{sfence.vma} 的幽灵 Bug}：撤销映射清零 PTE 后若不刷新 TLB，CPU 仍会命中旧 TLB 项继续读写已被释放的物理页，直到很久后 TLB 被逐出才随机崩溃。
+    \item \textbf{撤销映射的生效范围}。仅修改 PTE 后，本核可能仍使用旧翻译。其他核若也使用这张表，需要单独完成同步。
     \item \textbf{SLUB 提前计入 \code{slab\_inuse} 防误回收}：某核把一整条远端空闲链表“偷”进自己的无锁 \code{PerCpuSlab} 时，必须先将其全部计入 \code{page->slab\_inuse}，防止其他核误以为该页已空而提前还给 Buddy。
 \end{enumerate}
 \end{pitfallbox}
@@ -1273,26 +1306,26 @@ DTB 扫描对标 \code{drivers/of/fdt.c}；Buddy 的 Order \code{0..10} 与 \cod
 \begin{labbox}{Lesson 02 动手实验、GDB 观察与思考题}
 \textbf{实操验收}：执行 \code{git checkout lesson-02 \&\& make clean \&\& make build \&\& make test-p2}，验证 DTB 解析、Buddy 0$\sim$6 阶零泄漏、Sv39 \code{W\textasciicircum{}X} 动态别名映射与 SLUB \code{new/delete}。
 
-\textbf{GDB 观察点}：在 \code{mm::sv39::enable\_kernel\_paging} 处停住，观察 \code{g\_kernel\_satp} 最高 4 位为 \code{8}（Sv39 模式）；随后在动态映射自测处执行 \code{x/gx 0x3000000000} 与 \code{x/gx test\_pa}，亲眼见证 192 GiB 高位虚拟地址与 128 MiB 物理页指向完全相同的 \code{0xdeadbeefcafebabe}！
+\textbf{GDB 观察点}：在 \code{mm::sv39::enable\_kernel\_paging} 处停住，观察 \code{g\_kernel\_satp} 最高 4 位为 \code{8}（Sv39 模式）；随后在动态映射自测处执行 \code{x/gx 0x40000000} 与 \code{x/gx test\_pa}，亲眼见证 1 GiB 处的虚拟地址与分配所得物理页指向完全相同的 \code{0xdeadbeefcafebabe}！
 
-\textbf{思考题}：(1) 若有漏洞让攻击者往内核栈数组写入机器码并跳转执行，Sv39 的 \code{W\textasciicircum{}X} 会触发哪种异常码？(2) 仅分配 128 MiB 物理内存的虚拟机，为何能合法读写虚拟地址 \code{0x3000000000}？
+\textbf{思考题}：(1) 若有漏洞让攻击者往内核栈数组写入机器码并跳转执行，Sv39 的 \code{W\textasciicircum{}X} 会触发哪种异常码？(2) 仅分配 128 MiB 物理内存的虚拟机，为何能合法读写虚拟地址 \code{0x40000000}？
 \end{labbox}
 
 % ============================================================================
 % Chapter 5: Lesson 03
 % ============================================================================
-\chapter{4 核 SMP 启动与现代无锁并发原语}
+\chapter{多核启动、共享页表与并发同步}
 \label{ch:lesson03}
 
 \meta{lesson-03}{\code{boot/entry.S} (\code{secondary\_entry})、\code{arch/riscv64/smp.cpp}、\code{lib/atomic.hpp}、\code{sync/spinlock.hpp}、\code{sync/percpu\_counter.hpp}、\code{sync/seqlock.hpp}、\code{sync/rcu.cpp}}{\code{arch/riscv/kernel/smpboot.c}、\code{qspinlock.h}、\code{percpu\_counter.c}、\code{seqlock.h}、\code{kernel/rcu/tree.c}}{make clean \&\& make build \&\& make test-p3}
 
-单核时代，只要关掉中断，整个世界同一时刻就只有一行代码在执行。但一旦启动 4 颗核心（\code{-smp 4}），4 颗 CPU 会在同一纳秒并发改写同一张页表、同一个计数器或同一个指针！本章完成从单核到 4 核对称多处理（SMP）的跨越，并深入剖析现代内核必备的四大并发武器：\code{TicketSpinLock}、\code{PerCpuCounter}、\code{SeqLock} 与 \code{RCU}。
+上一章的存储在一个 hart 上引发了两次缺页。若另一颗核还在使用旧页表，它会遇到相同的写保护吗？本章从各核独立的栈和共享的根表出发，跟踪一次任务发布、一次跨核翻译同步，以及计数、快照和指针回收的不同要求。
 
 \section{OpenSBI HSM 从核引导：\code{secondary\_entry} 逐行精读}
 
 即使 QEMU 参数指定了 \code{-smp 4}，通电后 OpenSBI 也只放行 1 颗主核（Boot Hart，通常为 Hart 0）进入 \code{\_start}，其余 3 颗从核（Secondary Harts）全都在固件里休眠。待主核建好 Buddy 与 Sv39 页表后，由 \code{arch::smp::init()} 循环调用 OpenSBI \textbf{HSM（Hart State Management，\code{EID\_HSM = 0x0048534D}）} 接口 \code{sbi::hart\_start(hart, \&secondary\_entry, cpu\_index)} 逐一唤醒从核。
 
-\textbf{为什么从核绝不能复用主核的 \code{\_start}？}因为 \code{\_start} 会把 \code{.bss} 全部清零，这会瞬间摧毁主核刚刚辛苦初始化好的 Buddy 链表和页表全局变量！因此 \code{kernel/arch/riscv64/boot/entry.S} 专门编写了不碰 \code{.bss} 的独立入口 \code{secondary\_entry}：
+\textbf{为什么从核绝不能复用主核的 \code{\_start}？}因为 \code{\_start} 会把 \code{.bss} 中的全局区清零，这会瞬间摧毁主核刚刚辛苦初始化好的 Buddy 链表和页表全局变量！因此 \code{kernel/arch/riscv64/boot/entry.S} 专门编写了不碰 \code{.bss} 的独立入口 \code{secondary\_entry}：
 
 \begin{lstlisting}[language=RISCV]
 /* 代码来源：lesson-03 标签 kernel/arch/riscv64/boot/entry.S */
@@ -1322,35 +1355,38 @@ secondary_entry:
 
 进入 \code{secondary\_main()} 后，每颗从核按 4 步完成热身：(1)~调用 \code{init\_percpu()} 绑定自己的 \code{tp}；(2)~调用 \code{enable\_kernel\_paging()} 写入主核建好的共享 \code{g\_kernel\_satp} 页表；(3)~挂载 \code{stvec}、初始化本核 PLIC 与 \code{SIE\_SSIE}（核间软中断）并开中断；(4)~以 \code{Release} 语义发布上线标志 \code{g\_cpu\_online[i] = true}，随后进入工作派发循环并定期上报 \code{rcu::note\_quiescent\_state()}。主核还可调用 \code{sbi::send\_ipi()}（\code{EID\_IPI}）向从核发送核间软中断 \code{IRQ\_S\_SOFT}（从核在 \code{on\_ipi()} 中用 \code{csrc sip, SIE\_SSIE} 清灯），或调用 \code{sbi::remote\_sfence\_vma()}（\code{EID\_RFNC}）实施跨核 TLB Shootdown。
 
-\section{硬件真相：64 字节缓存行伪共享与 RISC-V RVWMO 弱内存序}
+\input{chapters/deep/harts.tex}
+\input{chapters/deep/notify.tex}
+
+\section{从共享缓存行到 RVWMO 弱内存序}
 
 \begin{hwbox}{多核并发为什么比想象中更微妙？}
 \begin{itemize}
-    \item \textbf{64 字节缓存行与 MESI 伪共享（False Sharing）}：每颗核心都有私有 L1/L2 缓存，硬件一致性协议（MESI）以\textbf{64 字节（1 个 Cache Line）}为最小同步单元。如果 CPU 0 频繁修改变量 \code{cnt[0]}、CPU 1 频繁修改相邻的 \code{cnt[1]}，两者恰好挤在同一块 64 字节中，两核就会像“合用同一页纸写字的两位编辑”，每次写入都要把对方的整行缓存作废（Invalidate），总线疯狂“缓存行乒乓”，多核性能不升反降！工程解法是在每核数据结构（\code{PerCpu}、\code{LocalSlot}、\code{RcuCpuState}）上强制加 \code{alignas(64)} 物理隔离。
-    \item \textbf{RISC-V RVWMO 弱内存模型与为什么 \code{volatile} 必败}：现代 RISC-V CPU 内部有乱序执行流水线与写缓冲（Store Buffer），没有数据依赖的读写在硬件层面完全可能被重排！C/C++ 的 \code{volatile} 只约束编译器别优化掉访存，\textbf{在 RISC-V 上不生成任何硬件 \code{fence} 屏障指令}。因此多核共享状态必须使用 \code{lib::Atomic<T>}（封装 \code{\_\_atomic\_*}，编译为 \code{amoadd}/\code{lr.d}/\code{sc.d} 与 \code{fence}），利用 \textbf{\code{Release}}（保证此前的普通写入全部对其他核可见后再发布标志）与 \textbf{\code{Acquire}}（看到标志后再读取后续普通数据）建立严格的 Happens-Before 顺序。
+    \item \textbf{伪共享}。以 64 字节为一致性粒度的写失效缓存为例，两个核频繁改写同一行内的不同计数，也可能反复转移该行的写权限。本课用 \code{alignas(64)} 分隔每核槽。实际行长、缓存层次和协议由具体实现决定，性能影响要实测。
+    \item \textbf{RISC-V 弱内存序 RVWMO} 允许某些访存的全局顺序不同于程序顺序。普通 \code{volatile} 不能提供线程间原子性或同步。内核使用封装编译器原子操作的 \code{lib::Atomic<T>}。获取操作读到对应发布时，才可以沿这条同步边推导此前写入的可见性。
 \end{itemize}
 \end{hwbox}
 
 \section{四大现代同步原语：\code{TicketLock}、\code{PerCpuCounter}、\code{SeqLock} 与 \code{RCU}}
 
-全内核如果都只靠一把粗暴自旋锁，4 核以上扩展性便会迅速雪崩。\code{minios} 按“写冲突度”与“读多写少比例”梯度实现了 4 种工业级原语：
+以下四种原语分别面向互斥、统计、一致快照与对象生命周期。先辨认各自的共享状态，再逐一检查其保证成立的条件。
 
 \begin{enumerate}
-    \item \textbf{\code{TicketSpinLock} 与 \code{IrqSpinLock}（\code{sync/spinlock.hpp}）}：类似银行叫号机。加锁时 \code{next\_ticket\_.fetch\_add(1, Relaxed)} 抽号，随后 \code{Acquire} 轮询 \code{serving\_ticket\_ == my\_ticket}；解锁时以 \code{Release} 将 \code{serving\_ticket\_} 加 1，保证 FIFO 严格公平不饿死。\code{IrqSpinLock} 严格遵守\textbf{“先关中断再加锁，先解锁再恢复中断”}，防止持有自旋锁期间本核被中断打断去抢同一把锁造成单核自锁。
-    \item \textbf{\code{PerCpuCounter}（\code{sync/percpu\_counter.hpp}）}：每核各记一个小账本 \code{alignas(64) LocalSlot locals\_[8]}，本地增减绝对不碰全局原子变量；仅当本地累计达到阈值 \code{BATCH = 32} 时才一次性 \code{fetch\_add} 折叠进 \code{global\_}。高频查询可用 $O(1)$ 的 \code{read\_approx()}，需要精确总数时调用 \code{sum()} 汇总各核。
-    \item \textbf{\code{SeqLock}（\code{sync/seqlock.hpp}）}：专为“多字段小结构读多写少”打造，消除\textbf{撕裂读（Torn Read）}。写者持 \code{IrqSpinLock} 进入时先把偶数版本号 \code{seq\_} 加 1 变为奇数（标记“正在修改”），写完所有字段再加 1 变回偶数；读者完全零加锁、零写入共享缓存行，只需套一个重试循环：
+    \item \textbf{\code{TicketSpinLock} 与 \code{IrqSpinLock}（\code{sync/spinlock.hpp}）}：类似银行叫号机。加锁时 \code{next\_ticket\_.fetch\_add(1, Relaxed)} 抽号，随后 \code{Acquire} 轮询 \code{serving\_ticket\_ == my\_ticket}；解锁时以 \code{Release} 将 \code{serving\_ticket\_} 加 1，在票号不发生歧义且各持票者持续取得执行机会时，按取票顺序交接。\code{IrqSpinLock} 严格遵守\textbf{“先关中断再加锁，先解锁再恢复中断”}，防止持有自旋锁期间本核被中断打断去抢同一把锁造成单核自锁。
+    \item \textbf{\code{PerCpuCounter}（\code{sync/percpu\_counter.hpp}）}：每核各记一个小账本 \code{alignas(64) LocalSlot locals\_[8]}，本地增减绝对不碰全局原子变量；仅当本地累计达到阈值 \code{BATCH = 32} 时才一次性 \code{fetch\_add} 折叠进 \code{global\_}。高频查询可用 $O(1)$ 的 \code{read\_approx()}，待写者全部完成后，可用 \code{sum()} 准确汇总各核。
+    \item \textbf{\code{SeqLock}（\code{sync/seqlock.hpp}）}：专为“多字段小结构读多写少”打造，消除\textbf{撕裂读（Torn Read）}。写者持 \code{IrqSpinLock} 进入时先把偶数版本号 \code{seq\_} 加 1 变为奇数（标记“正在修改”），写完所有字段再加 1 变回偶数；读者复查序号。以下是原课读法，载荷为普通字段时还需单独审查 C++ 数据竞争，后文实验使用原子字段。
 \begin{lstlisting}[language=C++]
 do {
     s = g_seqlock.read_begin();     // 若为奇数说明正在写，原地等至偶数快照号
     snap.a = data.a; snap.b = data.b; snap.c = data.c;
 } while (g_seqlock.read_retry(s));  // 核对版本号：若变过则说明可能抄花了，重试！
 \end{lstlisting}
-    \item \textbf{Epoch/静默态 \code{RCU}（\code{sync/rcu.cpp}）}：解决“动态指针热替换与安全内存回收”的终极利器。读者进入 \code{rcu::read\_lock()} 时在最外层关中断（防被抢占无限拖长宽限期），以 \code{Acquire} 读取全局纪元 \code{g\_global\_epoch} 记入 \code{observed\_epoch}，再以 \textbf{\code{SeqCst}} 将本核 \code{nesting} 置 1，读侧全程不碰任何锁与共享写！写者先造好新对象并用 \code{Release} 发布新指针，然后调用 \code{rcu::synchronize()} 以 \code{SeqCst} 将 \code{g\_global\_epoch} 加 1 得到 \code{target\_epoch}，等待其余在线核均满足 \code{nesting == 0} 或 \code{observed\_epoch} $\ge$ \code{target\_epoch}（宽限期结束），此时再 \code{delete old\_cfg} 绝对安全！
+    \item \textbf{读者何时放下旧指针？} \code{sync/rcu.cpp} 为每个核保存读侧嵌套深度与观察到的纪元。读者进入最外层时关本地中断，记录当前纪元，再发布活动标记。写者先发布新指针，随后调用 \code{rcu::synchronize()} 推进纪元并扫描各核。在读者遵守借用期限的前提下，等宽限期结束后才可回收旧对象。
 \end{enumerate}
 
-\subsection{双核事故推演：写者提前释放旧对象为何必然炸穿读者？}
+\subsection{双核事故推演：写者提前释放旧对象怎样影响读者？}
 
-为了真正读懂 RCU 为什么离不开 \code{synchronize()}，不妨把 \code{lesson-03} 中 \code{kernel/arch/riscv64/smp.cpp} 的并发测试拆成 CPU 0（读者）与 CPU 1（写者）两条并行时间线。共享配置对象为 16 字节的 \code{struct RcuConfig \{ u64 version; u64 checksum; \}}，满足不变量 \code{checksum == (version \^{} 0xCAFE12345678ULL)}。假设写者在发布新指针后\textbf{省掉了 \code{rcu::synchronize()}}、直接调用 \code{delete old\_cfg}，表~\ref{tab:ch5-rcu-uaf} 展示的 UAF 崩溃会瞬间发生：
+为了真正读懂 RCU 为什么离不开 \code{synchronize()}，不妨把 \code{lesson-03} 中 \code{kernel/arch/riscv64/smp.cpp} 的并发测试拆成 CPU 0（读者）与 CPU 1（写者）两条并行时间线。共享配置对象为 16 字节的 \code{struct RcuConfig \{ u64 version; u64 checksum; \}}，满足不变量 \code{checksum == (version \^{} 0xCAFE12345678ULL)}。假设写者在发布新指针后\textbf{省掉了 \code{rcu::synchronize()}}、直接调用 \code{delete old\_cfg}，表~\ref{tab:ch5-rcu-uaf} 展示了一种可能的释放后访问：
 
 \begin{table}[H]
 \centering
@@ -1371,7 +1407,7 @@ $t_4$ & 读出 \code{cfg->checksum == 0x6B6B6B6B6B6B6B6B}，校验 \code{cfg->ch
 
 由此可以精准回答最关键的问题：\textbf{“读者已经拿到旧指针时，写者究竟要等到什么精确时刻才能安全释放它？”}
 
-在时刻 $t_2$ 写者以 \code{Release} 将全局指针切换为 \code{new\_cfg} 之后，任何\textbf{此后新进入}读临界区的核心都只能看到 \code{new\_cfg}，再也不可能拿到 \code{old\_cfg}。全系统里唯一可能仍持有 \code{old\_cfg} 的，只剩下\textbf{在 $t_2$ 之前就已经进入 \code{rcu::read\_lock()} 的旧读者}。因此，写者必须等到\textbf{每一颗其他在线核心都至少经历一次静默状态（Quiescent State）}——落到 \code{minios} 的 \code{sync/rcu.cpp} 源码中，就是 \code{synchronize()} 以 \code{SeqCst} 递增 \code{g\_global\_epoch} 得到 \code{target\_epoch} 后，对所有其他在线核 \code{cpu} 逐一确认满足以下两个条件之一：
+在图示的交错里，读者可以跨越指针替换一直握着旧对象。发布新地址与证明旧对象无人使用是两个不同的步骤。写者推进 \code{g\_global\_epoch} 得到目标纪元，逐核检查下列条件，任一成立便通过该核。后文将检查这些判断依赖的内存序。
 \begin{enumerate}
     \item \code{st.nesting == 0}：该核心此刻不在任何 RCU 读临界区内（旧读临界区必已结束，手中不可能再保留 \code{old\_cfg}）；
     \item \code{st.observed\_epoch >= target\_epoch}：该核心即便正在读临界区内，也是在 \code{target\_epoch} 发布之后才新进入的，只可能拿到 \code{new\_cfg}，绝不可能持有 \code{old\_cfg}。
@@ -1475,11 +1511,15 @@ $t_4$ & 读出 \code{cfg->checksum == 0x6B6B6B6B6B6B6B6B}，校验 \code{cfg->ch
 \label{fig:ch5-false-rcu}
 \end{figure}
 
+\input{chapters/deep/order.tex}
+\input{chapters/deep/fold.tex}
+\input{chapters/deep/guards.tex}
+
 \begin{pitfallbox}{第 3 课多核并发最隐蔽的 4 个深水坑}
 \begin{enumerate}
-    \item \textbf{RCU 的 Dekker Store-Load 重排与 \code{SeqCst} 必要性}：读者先写 \code{st.nesting = 1} 再读全局指针；写者先发布新指针与递增 \code{g\_global\_epoch} 再读 \code{st.nesting}。若两侧只用 \code{Release}/\code{Acquire}，CPU 写缓冲允许将 Store 推迟到 Load 之后——写者可能误判 \code{nesting == 0} 提前 \code{delete old\_cfg}，而此时读者正拿着 \code{old\_cfg}！双侧必须升级为 \code{SeqCst}（发射全内存屏障 \code{fence rw, rw}）彻底封堵该窗口。
-    \item \textbf{\code{SeqLock} 读者临界区内严禁解引用指针}：遇到并发写时，读者可能拼出高 32 位新、低 32 位旧的畸形指针；若在 \code{read\_retry()} 之前解引用它，会立刻触发缺页异常崩盘。\code{SeqLock} 只适合纯数值结构体，指针热更新必须交给 RCU。
-    \item \textbf{SLUB \code{0x6B} 毒化是检验 RCU 的最佳照妖镜}：4 核 RCU 压测中，主核 \code{synchronize()} 一返回就立刻 \code{delete old\_cfg}，SLUB 会瞬间将释放页刷满 \code{0x6B}；只要宽限期逻辑有丝毫竞态漏网，其余 3 核的并发读者立刻会算错 \code{checksum} 触发断言失败。
+    \item \textbf{RCU 的 Store-Load 顺序}。若读者漏看新指针，同时写者漏看读者的活动标记，旧对象就可能被过早回收。请结合本章反汇编，分辨指针发布与纪元协议的作用。
+    \item \textbf{序号与生命周期}。即使一次读到的指针完全正确，目标也可能在解引用前被回收。复查序号无法撤销之前的访问，需额外保证对象存活。
+    \item \textbf{校验与回收}。SLUB 归还小对象时会改写空闲链指针并覆写载荷，可能帮助暴露误用。未触发校验错误不能证明回收协议没有竞态。
     \item \textbf{\code{IrqSpinLock} 加解锁顺序绝不可颠倒}：先拿锁再关中断，中间若来中断并重入抢同一把锁，本核将永久死锁。
 \end{enumerate}
 \end{pitfallbox}
@@ -1490,8 +1530,8 @@ $t_4$ & 读出 \code{cfg->checksum == 0x6B6B6B6B6B6B6B6B}，校验 \code{cfg->ch
 \textbf{原语} & \textbf{\code{minios} 实现} & \textbf{Linux 6.x 源码} & \textbf{设计对照} \\
 \midrule
 SMP 引导 & \code{arch::smp::init()} & \code{arch/riscv/kernel/smpboot.c} & 同为 OpenSBI HSM \code{hart\_start} 唤醒从核，共享同一份内核页表。 \\
-公平锁 & \code{TicketSpinLock} & 经典 \code{ticket\_spinlock} / \code{qspinlock} & 保障 FIFO 防饿死；本书第四篇将进一步实现 64B 对齐 \code{McsSpinLock} 对标 \code{qspinlock}。 \\
-每核计数 & \code{PerCpuCounter} & \code{lib/percpu\_counter.c} & 采用相同的每核分桶折叠与近似/精确双读接口设计（Linux 另支持热插拔与自适应批量阈值）。 \\
+公平锁 & \code{TicketSpinLock} & 经典 \code{ticket\_spinlock} / \code{qspinlock} & 本课按票号交接。第四篇将进一步实现 64B 对齐 \code{McsSpinLock} 对标 \code{qspinlock}。 \\
+每核计数 & \code{PerCpuCounter} & \code{lib/percpu\_counter.c} & 均有批量合并。请对比汇总操作与合并操作之间的保护范围。 \\
 顺序锁 & \code{SeqLock} & \code{include/linux/seqlock.h} & 采用相同的奇偶版本号写互斥与零锁读重试协议。 \\
 RCU & \code{sync::rcu} & \code{kernel/rcu/tree.c} & 保留零锁读、\code{Release} 发布与宽限期回收的核心模型；Linux Tree RCU 另有树状分组支持数千核。 \\
 \bottomrule
@@ -1501,7 +1541,7 @@ RCU & \code{sync::rcu} & \code{kernel/rcu/tree.c} & 保留零锁读、\code{Rele
 \begin{labbox}{Lesson 03 动手实验、GDB 观察与思考题}
 \textbf{实操验收}：执行 \code{git checkout lesson-03 \&\& make clean \&\& make build \&\& make test-p3}，在 4 核 QEMU（\code{-smp 4}）上跑满 \code{TicketLock}、\code{PerCpuCounter}、\code{SeqLock}、\code{RCU} 与 SBI IPI 并发压测。
 
-\textbf{GDB 观察点}：执行 \code{make debug SMP=4} 并连接 GDB，在 \code{secondary\_main} 与 \code{arch::smp::on\_ipi} 设断点；用 \code{info threads} 与 \code{thread 2} 切换至从核，检查 \code{info registers tp sp satp}，验证从核拥有独立的 \code{tp} 与栈指针 \code{sp}，却与主核共享完全相同的 \code{satp} 页表值！
+\textbf{GDB 观察点}：执行 \code{make debug SMP=4} 并连接 GDB，在 \code{secondary\_main} 与 \code{arch::smp::on\_ipi} 设断点；用 \code{info threads} 确认当前 hart 编号，再切换至从核，检查 \code{info registers tp sp satp}，验证从核拥有独立的 \code{tp} 与栈指针 \code{sp}，却与主核共享完全相同的 \code{satp} 页表值！
 
-\textbf{思考题}：(1) 若把 \code{TicketSpinLock::lock()} 里的 \code{Acquire} 错写成 \code{Relaxed}，在弱内存序 RISC-V 真机上可能发生什么隐蔽错误？(2) 若在 4 核压测中注释掉 \code{sync::rcu::synchronize()} 而保留 \code{delete old\_cfg}，SLUB 的 \code{0x6B} 毒化机制会让你立刻看到什么现象？(3) 4 核并发更新 \code{PerCpuCounter}（\code{BATCH = 32}）时，\code{read\_approx()} 与精确值最大可能相差多少？
+\textbf{思考题}：(1) 若把 \code{TicketSpinLock::lock()} 里的 \code{Acquire} 错写成 \code{Relaxed}，在弱内存序 RISC-V 真机上可能发生什么隐蔽错误？(2) 若在 4 核压测中注释掉 \code{sync::rcu::synchronize()} 而保留 \code{delete old\_cfg}，SLUB 的 \code{0x6B} 毒化机制可能暴露什么现象？为什么无法保证每次重现？(3) 4 核并发更新 \code{PerCpuCounter}（\code{BATCH = 32}）时，\code{read\_approx()} 与精确值最大可能相差多少？
 \end{labbox}

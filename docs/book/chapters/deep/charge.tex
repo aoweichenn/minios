@@ -1,0 +1,139 @@
+\section{跟踪一个请求，直到处理器写回最后一个字节}
+\label{sec:charge}
+设你维护一个服务，每处理一次请求，就给相应客户的计数器加一，再把本次流量记到账上。线上有一条奇怪的记录，流量多了 24 字节，次数却从四十多亿变成了零。程序没崩，检查汇编还发现，编译器居然给无符号数选了一条有符号加载。究竟哪一步出了问题？
+
+这里把请求缩小成一个可编译的函数。读者只需知道数组、判断和加法。最后我们会回答三个问题，处理器究竟碰了哪些地址？怎样从指令本身核对分支方向？若中断恰好夹在两次写入之间，另一个观察者会读到什么？
+
+\subsection{先把对象画到纸上}
+实验源文件是 \code{docs/labs/machine/records.cpp}。\code{u8}、\code{u32}、\code{u64} 分别是宽度为 1、4、8 字节的无符号整数。为便于对照，摘录中省略链接与内联属性。这里假设下标有效，而且只有一个执行者访问这组记录。
+
+\begin{lstlisting}[language=C++]
+struct Slot {
+    u8 kind;
+    u32 count;
+    u64 bytes;
+};
+
+u64 charge(Slot* slots, u64 i, u64 n) {
+    Slot& s = slots[i];
+    if (s.kind != 1) return 0;
+    ++s.count;
+    s.bytes += n;
+    return s.bytes;
+}
+\end{lstlisting}
+
+若把三个字段的宽度直接相加，会得出每个对象占 13 字节。然而下一项的 \code{bytes} 又需要自然对齐。对本课采用的 RV64 ABI，结构体按最大成员的对齐要求放置。编译器把 \code{kind} 放在偏移 0，随后跳到下一个 4 的倍数放 \code{count}。走到偏移 8 时，恰好能放 \code{bytes}。总长 16，下一项仍能满足所有对齐要求。编译期用 \code{static\_assert} 分别检查总长与两个偏移。换一套 ABI 或人为打包结构时，请重新测量。
+
+\begin{center}
+\begin{tikzpicture}[x=.92cm,y=1cm]
+\foreach \pos in {0,...,15} {
+  \node[font=\ttfamily\scriptsize,text=SlateText] at (\pos+.5,1.08) {\pos};
+}
+\foreach \a/\b/\col/\t in {0/1/SoftAmber/K,1/4/CodeBg/填充,4/8/SoftBlue/count,8/16/SoftGreen/bytes}{
+  \draw[fill=\col,draw=NavyMid] (\a,0) rectangle (\b,.8);
+  \node[font=\small] at ({(\a+\b)/2},.4) {\t};
+}
+\foreach \i in {1,...,15} {\draw[draw=SlateText!40] (\i,0)--(\i,.12);}
+\node[anchor=north west,font=\footnotesize] at (0,-.09) {K 为 kind。格子上方的数是相对对象起点的字节偏移。};
+\end{tikzpicture}
+\end{center}
+
+执行 \code{python3 scripts/book\_machine.py records}。脚本在 \code{lesson-00} 临时副本里把这段程序作为独立编译单元链接进去。下面是一轮运行的结果。前两个数是十六进制地址，后四个数均为十进制。
+\begin{lstlisting}
+[slots] base=80206f40 field=80206f78 count=0 bytes=1024 bill=1084 reject=0
+\end{lstlisting}
+
+数组有四项，基址 $B$ 按 64 字节对齐。第 3 号对象是第四项。把数组下标映射到字节地址的公式是
+\[
+ \operatorname{addr}(i,f)=B+i\cdot\operatorname{sizeof}(\texttt{Slot})
+      +\operatorname{offsetof}(\texttt{Slot},f).
+\]
+本例先加 $3\times16=48=\texttt{0x30}$ 得 \code{0x80206F70}，再加 8 得 \code{0x80206F78}。它与串口给出的 \code{field} 相符。若按 13 字节步长走，算出的对象起点会是 \code{0x80206F67}。这不是端序能纠正的误差。端序决定同一字段内部各个字节的权重，步长决定现在究竟在读哪个对象。
+
+\begin{labbox}{一个经常写错的序列化约定}
+假设网络报文规定三个字段紧密相邻，依次占 1、4、8 字节。收到 13 字节后，即使字节序与本机一样，也不能按上图直接解释。报文的计数从偏移 1 开始，流量从偏移 5 开始。把报文指针强制转换成结构体指针，还可能违反对齐和对象生命周期要求。逐字段按协议偏移取字节，转换到本机数值后再填对象。反方向发送时也不要连同填充区直接复制整个结构体。
+\end{labbox}
+
+\subsection{追踪一次成功更新和一次提前返回}
+\code{charge} 刚进函数时，\code{a0} 是基址，\code{a1} 是下标 3，\code{a2} 是要增加的 24。下面保留本次的地址和编码。先用纸遮住注释，对每条指令分别说出它读什么、改什么。开头和末尾的栈操作暂时省略。
+\begin{lstlisting}[language=RISCV]
+8020006e: 0592       slli a1, a1, 4
+80200070: 95aa       add  a1, a1, a0
+80200072: 0005c503   lbu  a0, 0(a1)
+80200076: 4685       li   a3, 1
+80200078: 00d51963   bne  a0, a3, 0x8020008a
+8020007c: 41d4       lw   a3, 4(a1)
+8020007e: 6588       ld   a0, 8(a1)
+80200080: 9532       add  a0, a0, a2
+80200082: 0685       addi a3, a3, 1
+80200084: c1d4       sw   a3, 4(a1)
+80200086: e588       sd   a0, 8(a1)
+80200088: a011       j    0x8020008c
+8020008a: 4501       li   a0, 0
+\end{lstlisting}
+第一行把下标左移四位。乘以 16 只需要在低位补四个零。第二行将偏移加到基址上，结果覆盖了原来的下标。第三行尤其值得停一下。\code{a0} 从此不再保存数组基址了。为什么还能找到数组？因为要访问的那一项已由 \code{a1} 指着。源码里的变量和机器寄存器只在特定指令区间内对应。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+执行到哪一行之后 & \code{a0} 的含义 & \code{a3} 的含义 & 内存中第 3 项的状态 \\
+\midrule
+\code{0072} & 类型 1 & 未使用 & 次数 $2^{32}-1$，流量 1000 \\
+\code{0078} & 类型 1 & 比较值 1 & 不跳转，仍是旧记录 \\
+\code{007e} & 旧流量 1000 & 扩展后的旧次数 & 两次加载都没有修改对象 \\
+\code{0082} & 新流量 1024 & 新次数 0 & 新值只在寄存器中 \\
+\code{0084} & 1024 & 0 & 次数已写回，流量仍为 1000 \\
+\code{0086} & 返回值 1024 & 0 & 次数为 0，流量为 1024 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+现在换成 0 号项。它被初始化为零，\code{lbu} 取得 0，与 1 不等，分支直接把 PC 改成 \code{0x8020008A}。本次执行没有写两个字段。返回值为 0，来自一条明确执行的 \code{li}。如果只观察函数返回值，会把“拒绝请求”和“接受请求后流量恰好回绕到零”混淆。接口若要区分两种情况，应分开表示状态与结果。
+
+\subsection{无符号字段为什么可以用带符号的加载}
+\code{lw} 取出 32 位，并把位 31 复制到上半部。本例取得 \code{0xFFFFFFFF} 后寄存器为 \code{0xFFFFFFFFFFFFFFFF}。接下来的 64 位加一得到零。假设改成 \code{lwu}，寄存器会从 \code{0x00000000FFFFFFFF} 变到 \code{0x0000000100000000}。两个寄存器相差 $2^{32}$，可下一条 \code{sw} 只把低 32 位写到内存，写回的四个字节完全相同。
+
+这与源码中的无符号回绕吻合。令 $x$ 是任意一个 32 位无符号值，$s$ 表示它的符号扩展，按数学整数解释为 $x$ 或 $x-2^{32}$。有
+\[
+ (s+1)\bmod 2^{32}=(x+1)\bmod 2^{32}.
+\]
+所以在只观察低 32 位的路径上，二者可以等价。若把最后一行改成用 64 位返回旧的无符号次数，调用者就能观察高位。例如旧次数为 \code{0x80000000} 时，应返回十进制 2147483648，此时直接返回符号扩展结果就错了。编译器可以选择 \code{lwu}，也可以在后面另做零扩展。判断代码对错，要一直追到第一个能区分两种扩展的使用点。
+
+\begin{pitfallbox}{在两条存储之间按下暂停键}
+假设同一个 hart 在 \code{0084} 完成后、\code{0086} 执行前接收中断。若处理函数按本机约定访问这份内存，就可能观察到表中倒数第二行。恢复完整寄存器能让原计算继续，不能让两个独立的写自动变成一笔不可分割的更新。第~\ref{sec:split}~节将用断点重放这段更新。若改成两个 C++ 线程并发读写普通字段，还会有语言层面的数据竞争。第 5 章将分别讨论原子字段、整组数据的一致性和对象何时可以回收。
+\end{pitfallbox}
+
+\subsection{不用反汇编器，验算分支究竟跳多远}
+取上面的 \code{0x00D51963}。若从地址低处开始逐字节读，得到 \code{63 19 D5 00}。先按小端序拼成指令字 $I$，再从低位开始编号。以下位号均属于拼好的整数。编码规则见\href{https://docs.riscv.org/reference/isa/unpriv/rv32.html}{RISC-V 基本整数指令集的分支格式}。
+
+\begin{center}
+\begin{tikzpicture}[x=.485cm,y=1cm]
+\foreach \a/\b/\name/\val/\co in {0/1/12/0/SoftAmber,1/7/10:5/0/SoftAmber,7/12/rs2/13/SoftBlue,12/17/rs1/10/SoftBlue,17/20/f3/1/SoftGreen,20/24/4:1/9/SoftAmber,24/25/11/0/SoftAmber,25/32/op/0x63/CodeBg}{
+  \draw[draw=NavyMid,fill=\co] (\a,0) rectangle (\b,.8);
+  \node[font=\ttfamily\scriptsize] at ({(\a+\b)/2},.4) {\val};
+  \node[font=\ttfamily\tiny] at ({(\a+\b)/2},1.06) {\name};
+}
+\node[font=\footnotesize] at (16,-.36) {从位 31 到位 0。黄色上标给出目标位移中的位置，蓝色是两个源寄存器号。};
+\end{tikzpicture}
+\end{center}
+
+低 7 位 \code{0x63} 表明这是条件分支。位 14 至 12 的值为 1，选择不相等时跳转。位 19 至 15 给出 10，对应 \code{a0}，位 24 至 20 给出 13，对应 \code{a3}。剩下的几段拼成立即数，最低位补 0。可以在 Python 解释器中逐项验证。
+
+\begin{lstlisting}[language=Python]
+I = 0x00d51963
+disp = (((I >> 31) & 1) << 12 |
+        ((I >> 7) & 1) << 11 |
+        ((I >> 25) & 63) << 5 |
+        ((I >> 8) & 15) << 1)
+if disp & 0x1000:
+    disp -= 0x2000
+print((I >> 15) & 31, (I >> 20) & 31, disp)
+print(hex(0x80200078 + disp))
+\end{lstlisting}
+本例唯一非零的一段是 $9\ll1=18$，十六进制为 \code{0x12}。分支目标以该指令自己的地址为基准，\code{0x78 + 0x12 = 0x8A}。不跳转时则按指令长度到 \code{0x7C}。如果以顺序下一条的地址加位移，会错到 \code{0x8E}，那里已经开始恢复寄存器。
+
+\paragraph{反向练习}
+保持寄存器和比较条件不变，把目标改为 \code{0x8020006E}。位移是多少？能否用一条同类分支到达？先算位移再看答案。
+
+目标比当前地址小 10 字节，其 13 位补码是 $8192-10=8182$，即 \code{0x1FF6}。位 12 和 11 都是 1，位 10 至 5 全为 1，位 4 至 1 为 11。把四段放回原来的指令槽，得到 \code{0xFED51BE3}。将它代回上面的解码程序应得到 $-10$。这种编码能表示的偶数位移从 $-4096$ 到 $4094$。地址可表示还要满足取指对齐，本课启用了压缩指令，允许半字对齐。

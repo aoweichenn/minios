@@ -1,0 +1,66 @@
+\section{提交量、完成量、成功量分别在哪儿读}
+
+服务循环里最容易写错的一行可能是 \code{n = uring\_enter(r, 1)}。变量名 \code{n} 给的信息很少。它是本轮执行的请求数、现在可以取走的记录数，还是已经成功的读写次数？先预测下面三次调用的结果。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+模式 & 调用前的状态 & 调用 \\
+\midrule
+普通 & SQ 有两条请求，CQ 空 & \code{uring\_enter(r, 1)} \\
+普通 & SQ 空，CQ 有上次留下的一条记录 & \code{uring\_enter(r, 1)} \\
+轮询 & SQ 有两条可完成的请求，CQ 空 & \code{uring\_enter(r, 2)} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在 \code{kernel/io/io\_uring.cpp} 里找到这个函数。下面保留了决定答案的全部分支。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u32 uring_enter(IoUring* ring, u32 min_complete) {
+    if (!ring) return 0;
+    u32 done = 0;
+    if (!ring->sqpoll_enabled) {
+        done = process_sq(ring);
+    }
+    while (ring->cq_ready() < min_complete) {
+        sched::yield();
+    }
+    return done;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+普通模式先处理请求，直到本轮看见 SQ 为空。阈值只出现在后面的等待条件里。假设两条操作都能返回、CQ 有空间，第一行的返回值就是 2，\code{borrow} 已经得到这个结果。第二行执行者没有取到新请求，直接返回 0。第三行调用者跳过处理，等轮询线程发布两条结果后，也返回 0。局部变量 \code{done} 所代表的量只与本次调用亲自处理了几条有关。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py ready
+ready first=1 second=0 cq=1
+ready after=0 peek=0
+\end{lstlisting}
+\end{minipage}\par
+
+实验先提交编号 8 的 NOP，连续两次要求至少一条结果。两次调用之间没有取走第一条记录。第二次调用返回时，调用者仍然能完整取走编号 8。接着再试一次 \code{peek\_cqe} 才返回假。若应用等待的是“编号 9 已经完成”，只等可读记录数达到一条会被旧记录提前满足。
+
+\subsection{写出四个可检查的问题}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+观察点 & 能回答什么 & 容易推得太远的地方 \\
+\midrule
+\code{submit\_sqe} & 这条描述符是否进入 SQ & 不知道文件操作是否已经执行 \\
+\code{uring\_enter} & 本次调用亲自处理了多少条 & 失败和被取消的请求也计入 \\
+\code{cq\_ready} & 消费者所见还有多少条记录 & 不筛选编号，也不区分成功失败 \\
+\code{peek\_cqe} & 是否取到一条记录，取到的是谁 & 成功取到记录后还要检查有符号的 \code{res} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{cq\_ready} 读尾再减头。放在唯一消费者的线程里，读期间自己不会同时推进头，另一端至多又发布了新记录。若把函数直接交给第三方监控线程，却可能在读到旧尾之后，遇到消费者取走新发布的若干项，再读到更新的头。两个原子加载合起来并不提供同一瞬间的快照。诊断代码也要说明它由哪一侧执行。
+
+\begin{pitfallbox}{让出处理器不能增加完成量}
+空环上调用 \code{uring\_enter(r, 1)}，若没有其他执行者，\code{process\_sq} 已经返回，后面无论让出多少次也没有人再检查 SQ。再如要求 33 条结果，本课 CQ 的容量只有 32，等待者又没有在等待中取走结果。这两种等待都缺少能使条件成立的路径。实验用已有结果验证阈值语义，避免靠超时猜测原因。
+\end{pitfallbox}

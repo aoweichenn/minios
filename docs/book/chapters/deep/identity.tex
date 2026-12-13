@@ -1,0 +1,76 @@
+\section{给内核画出一张能开机的页表}
+\label{sec:identity}
+接着前面的五页差额。假如目标是映射 128 MiB RAM，按每张末级表覆盖 2 MiB 估算，单是末级表就要 64 张。为什么内核只借走五页？要从 \code{init\_kernel\_mapping} 发出的各次调用倒推树的形状，尤其要看每条路径在第几层停止。
+
+\subsection{先找根表中不为空的槽}
+每个 L2 槽覆盖 1 GiB。PLIC、UART 和 VirtIO 在第 0 个窗口，第一张子表用于设备。RAM 起点 \code{0x80000000} 恰好在第 2 个窗口起点，另一张子表用于 RAM。这时已经用掉一张根表和两张 L1 表。还没有分配 L0。
+
+PLIC 的区间从 \code{0x0c000000} 到 \code{0x0c600000}，长度 6 MiB，起点按 2 MiB 对齐。它只需 L1 的三个槽，索引分别为 96、97、98。每个槽都是叶子。UART 与 VirtIO 所占的区间从 \code{0x10000000} 到 \code{0x10009000}，一共九个 4 KiB 页，落在 L1 的第 128 号槽内。该槽指向一张 L0，只填其中的前九项。这是第四张表。
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[hwboxnode,minimum width=2.4cm] (r) at (1.35,0) {根表\\L2};
+\node[kernnode,minimum width=2.9cm] (m0) at (5.3,1.35) {设备窗口\\L1};
+\node[kernnode,minimum width=2.9cm] (m2) at (5.3,-1.35) {RAM 窗口\\L1};
+\node[usernode,minimum width=4.1cm] (p) at (11.3,2.1) {三个 L1 叶子\\PLIC};
+\node[kernnode,minimum width=4.1cm] (u) at (11.3,.7) {一张 L0\\九个设备映射};
+\node[kernnode,minimum width=4.1cm] (k) at (11.3,-.7) {一张 L0\\内核及紧随其后的 RAM};
+\node[usernode,minimum width=4.1cm] (d) at (11.3,-2.1) {62 个 L1 叶子\\余下 124 MiB};
+\draw[vecarrow] (r)--node[above,sloped,font=\small]{0}(m0);
+\draw[vecarrow] (r)--node[below,sloped,font=\small]{2}(m2);
+\draw[vecarrow] (m0)--node[above,sloped,font=\small]{96 至 98}(p);
+\draw[vecarrow] (m0)--node[below,sloped,font=\small]{128}(u);
+\draw[vecarrow] (m2)--node[above,sloped,font=\small]{1}(k);
+\draw[vecarrow] (m2)--node[below,sloped,font=\small]{2 至 63}(d);
+\end{tikzpicture}
+\end{center}
+\noindent 绿色框表示已经抵达叶子。统计表页时，每张包含这些叶子的 L1 表只算一次。
+
+再看 RAM。固件所在的前 2 MiB 没有在本函数建立恒等映射。\code{0x80200000} 开始的下一个 2 MiB 里同时有代码、只读数据、可写数据和栈。不可能用同一个权限组合表达，因此 L1 的第 1 个槽指向第五张表。内核镜像在 \code{0x80229000} 结束，接下来离 \code{0x80400000} 尚有 471 页。\code{map\_identity\_range} 继续按 4 KiB 填满这张 L0，直到遇到新的 2 MiB 对齐点。
+
+剩余的 $128-4=124$ MiB 可以用 62 个 L1 叶子。此处即使页内恰好包含 DTB 或某个分配器的元数据，也不会单独为它们创建页表。分配器区分用途，页表在这段范围采用共同的读写权限。把两条分支合起来核对脚本的真实遍历结果。
+\begin{lstlisting}
+[map] tables=5 small=521 large=65
+[map] tables=5 small=521 large=129
+\end{lstlisting}
+第一行对应 128 MiB。小页数 $9+512=521$，大页数 $3+62=65$。第二行对应 256 MiB。多出的 128 MiB 只多填了同一张 L1 中的 64 个槽。若把 \code{large} 直接乘 2 MiB 当成 RAM 用量，会多算设备区，还会把“可以访问的地址范围”误解成“已经分配给程序的数据”。
+
+\subsection{沿地址做一次权限审计}
+脚本在每个分界处调用 \code{translate}。下表把本次返回的低十位拆开。这里的 \code{valid} 表示软件能沿当前树找到叶子。脚本没有通过执行一条非法写入来测试每条权限。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+虚拟地址 & 低位 & 允许的 S 态访问 & 解释 \\
+\midrule
+\code{80000000} & 无 & 无此映射 & 位于 RAM 内，固件前缀未映射 \\
+\code{80200000} & \code{cb} & 读、执行 & 代码页，W 为零 \\
+\code{80204000} & \code{c3} & 读 & 只读常量所在页 \\
+\code{80206000} & \code{c7} & 读、写 & 可写数据，X 为零 \\
+\code{80229000} & \code{c7} & 读、写 & 页描述符数组的开头 \\
+\code{87e00000} & \code{c7} & 读、写 & 设备树被保留，仍有映射 \\
+\code{87e03000} & \code{c7} & 读、写 & 根表所在物理页的恒等别名 \\
+\code{87ffffff} & \code{c7} & 读、写 & 最后一个 RAM 字节 \\
+\code{88000000} & 无 & 无此映射 & 从右端点开始不再属于这段 RAM \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\code{0xcb} 可以拆成 \code{0xc0 + 0x08 + 0x02 + 0x01}。其中 \code{0xc0} 是 A 和 D 两位。一个只读代码页怎么也有 D？查看 \code{map\_page} 与 \code{map\_megapage}，它们都预置了这两位。D 不能授予写权限。这里也不能用 D 推断处理器最近写过这张代码页。
+
+现在试着扩大代码段。若末条指令与第一个可写全局变量落在同一页，给代码所在的页去掉 W，写全局变量就会失败。给全局变量所在的页去掉 X，取指又会失败。两个符号的字节区间即使完全不相交也没有用。第 2 章链接脚本里的段对齐正是上面这张权限表能够成立的前提。
+
+\subsection{切换 satp 的那几条指令要靠谁取出来}
+在开启分页之前，\code{g\_kernel\_root} 指向刚刚清零并填好的物理页。把它右移 12 位得到 \code{0x87e03}。\code{make\_satp} 把模式 8 放到最高四位，本课 ASID 取 0，最后得到 \code{0x8000000000087e03}。写入这个值后，处理器能从根表物理地址发起页表读取，不需要先在新根表里找到一条映射才能读根表。否则第一次查表就会无限递归。
+
+容易混淆的是软件自己读表。\code{walk} 把下一张表的物理地址强制转换成 C++ 指针。开启翻译后，该指针代表一个虚拟地址。它之所以还能读到那张表，依赖 RAM 上相应的恒等映射。取消根表物理页的这个别名，硬件走表与软件解引用可能出现不同结果。
+
+\begin{enumerate}
+\item 从切换点的当前 PC 出发，确认写 \code{satp} 后仍能取到下一条指令，还能取到调用者返回位置的指令。代码页必须有效且可执行。
+\item 从 \code{sp} 出发，查当前栈帧和接下来会保存寄存器的空间，包括向低地址扩展的部分。仅检查栈顶符号可能碰巧检查到下一页。
+\item 检查 \code{tp} 所指的每核数据、全局变量、\code{stvec} 入口以及异常路径会用到的栈。若希望失败时打印日志，还要覆盖 UART 和日志常量所在页。
+\item 确认页表写入的可见性和旧翻译的失效范围。写 \code{satp} 本身没有承诺清掉所有旧翻译，也不能替代页表更新所需的排序。
+\end{enumerate}
+\code{lesson-02} 的 \code{enable\_kernel\_paging} 在写 \code{satp} 之后执行全范围 \code{sfence.vma}。这是本课初次启用时的实际代码。后面的切根实验在写入前也执行一次全范围同步，以便在切换前先完成本核对新表的准备。复用地址空间标识、切换到已有翻译缓存的根或让其他核并行运行时，必须重新检查前提。
+
+\begin{labbox}{在程序入口消失前留下可判断的信号}
+设最后一条串口消息为“准备开分页”。不能据此判断下一条指令取不到。也可能是取指正常、恢复栈正常，第一次读日志常量失败，或最后一次访问 UART 失败。用调试器依次检查写 \code{satp} 后的 PC、首个栈读取地址、格式串指针和设备基址。每次从同一份根表按访问类型独立推导应当成功的那条路径。这样即使日志通道也受故障影响，仍能逐层缩小范围。
+\end{labbox}

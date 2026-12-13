@@ -1,0 +1,23 @@
+\subsection{让完成事件驱动下一步}
+核心循环中每次领取一条结果，都验证该槽记录的 \code{owner} 偏移与 CQE 的编号相符，且 \code{writing} 阶段匹配。下面省略参数校验和失败处理，完整版本见同名探针。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+pos = c.user_data / 2;
+i = (pos / span) % 2;
+n = min(bytes - pos, span);
+assert(owner[i] == pos && c.res == n);
+if (!writing[i]) {
+    writing[i] = true;
+    submit_write(i, pos, n);
+} else {
+    writing[i] = false;
+    done += n;
+    if (pos + 2*span < bytes)
+        submit_read(i, pos + 2*span);
+}
+\end{lstlisting}
+\end{minipage}\par
+剩余长度只在已知有效偏移上做减法。当前代码的断言把“短于预期”作为试验失败。它没有实现一般文件复制器面对短写的全部重试逻辑。遇到短写时需要同时前移文件位置和缓冲区读取起点，而本课固定写总是从登记基址读。可保留原槽，用普通写提交剩余子区间，或者把未完成部分移到槽首后再发固定写。两种办法都要等原写完成，且防止零进展时无限重试。
+
+为什么不把读与写预先做成一条链接？最后一次只读到 21 字节。若按 61 预先提交写，读的正短结果不会触发取消，尾部就会多出 40 个旧字节。本例已预先知道文件长度，也可以算出尾块长，但对长度变化或输入流，只有拿到读结果才能确认下一次可写多少。

@@ -1,188 +1,141 @@
-# Lesson 18 · 专题 C：多核高并发与容器内核原理（EEVDF + PI 锁 / MCS / MPMC / 容器隔离）
+# 第 18 课　谁能继续运行
 
-> - **Git 标签**：`lesson-18`
-> - **核心文件**：`kernel/sched/sched.cpp`、`kernel/sched/include/sched/task.hpp`、`kernel/sync/pi_mutex.cpp`、`kernel/sync/include/sync/mcs_lock.hpp`、`kernel/sync/include/sync/mpmc_ring.hpp`、`kernel/arch/riscv64/smp.cpp`、`kernel/proc/container.cpp`、`kernel/fs/procfs.cpp`
-> - **对标 Linux 6.x 源码**：`kernel/sched/fair.c` (`pick_eevdf`)、`kernel/locking/rtmutex.c`、`kernel/locking/qspinlock.c`、`kernel/locking/mcs_spinlock.h`、`kernel/pid_namespace.c`、`fs/namespace.c`、`kernel/cgroup/cgroup.c`
-> - **本课验收命令**：`make test-p3` / `make test-p4` / `make test-p9`（对比 1 核 vs 4 核 MCS 吞吐）；`make shell` 后执行 `run_container` 与 `cat /proc/cgroups`
+> 配套教材第 17 章。用 `lesson-18` 检验四件事。调度器在谁之间做选择，互斥锁把权重传给谁，环形队列何时交付数据，容器对象在哪一步真正改变程序的行为。完整的 30 组命令见[实验索引](../labs/concurrency/README.md)。
 
----
+## 1. 先跑未插桩的回归
 
-## 1. 为什么需要这一层？（从零看懂 CPU 缓存行、乱序内存序与容器本质）
+在本版教材仓库根目录执行。需要 Git 标签、Python 3、项目工具链、QEMU RV64 和 LLVM。脚本在临时目录展开各版本，完成后删除临时内核和镜像。
 
-没有硬件背景也没关系，先用三个生活类比把多核 CPU 底层最核心的物理现象彻底讲透：
-
-1. **L1 缓存、64 字节缓存行（Cache Line）与“缓存行乒乓”**：CPU 算一次加法只需不到 1 纳秒，去内存条拿一次数据却要近 100 纳秒。为了不让 CPU 干等，每个核心内部都配了一块极小的超高速 **L1 缓存**。而且硬件从不按 1 字节同步内存，而是按一块 **64 字节的“缓存行（Cache Line）”** 整块搬运。多核之间靠 **MESI 缓存一致性协议**保证数据不打架：只要**核心 0 改写了某块 64 字节内存，硬件就会立刻向总线上所有其他核心广播“你们手里的那份缓存作废了（Invalid）”**！
-   - 于是老式的 **TicketLock** 在 4 核抢锁时就酿成灾难：4 个核全都盯着**同一块 64 字节里的 `serving` 计数器**死命轮询，持锁核一解锁修改 `serving`，另外 3 个核的缓存瞬间集体作废，大家同时跨总线重新抢着拉取这块内存——就像 4 个人围着同一张便签纸互相抢着看，总线彻底堵死（**缓存行乒乓，Cache-Line Bouncing**）。
-   - **MCS 队列锁**的天才之处在于：每个排队等锁的核心在**自己栈上单独划出一张 64 字节对齐的私家便签纸（`McsNode`）**，大家排成一条链表，**每个核只盯着自己的 L1 缓存安静自旋**；持锁核解锁时，只精准修改排在自己后面那一个人的便签纸——总线风暴瞬间消失！
-2. **弱内存模型（RISC-V RVWMO）与 `Acquire / Release`**：为了跑得快，现代 CPU 像聪明的厨师一样会自动**重排互不依赖的读写顺序**（比如先把“做好了”的旗子立起来，再把菜端上桌）。单核看不出问题，但在多核下，核心 1 看到旗子立起来就去端菜，可能端到一只空盘子！在无锁队列中，我们必须用 C++20 内存序约束硬件：**`Release` 写**保证“在此之前的菜一定先摆好，再立旗子”，**`Acquire` 读**保证“确认看到旗子之后，再去读盘子里的菜”。同时把不相关的热点计数器用 `alignas(64)` 分开放进不同的 64 字节缓存行，避免两个核明明各改各的变量却互相拖累（**伪共享 False Sharing**）。
-3. **容器不是虚拟机！** 虚拟机是在软件里模拟一整套硬件跑第二个操作系统；而 Docker 容器里所有进程**共享同一个宿主机内核**，只是内核给它戴上了三件装备：**PID Namespace**（眼罩：让容器内第一个进程以为自己是 PID 1）、**Mount Namespace + OverlayFS**（独立根目录：改文件只落在写层，不污染底层镜像）和 **Cgroup v2**（紧箍咒：强行卡死内存上限与 CPU 配额）。
-
-```mermaid
-flowchart LR
-    subgraph Sched["C1: EEVDF 调度与防优先级反转"]
-        EEVDF["EEVDF: 加权 avg_vruntime -> 筛 lag>=0 -> 挑最早 vdeadline"]
-        PI["PiMutex: 高权重等待 -> 临时提权持锁者 -> 解锁恢复 base_weight"]
-    end
-    subgraph LockFree["C2: 缓存友好多核原语"]
-        MCS["McsSpinLock (每核自旋私有64B L1缓存行, 4核快2.18x)"]
-        MPMC["MpmcRing<T,64> (Vyukov 序列号 + RVWMO Acq/Rel)"]
-    end
-    subgraph Container["C3: 迷你容器引擎"]
-        PIDNS["PidNamespace (容器内 ns_pid=1)"]
-        MNTNS["MountNamespace (/overlay 隔离写)"]
-        CG["Cgroup v2 (memory.max + cpu.max 强拦截)"]
-    end
-    PI --- EEVDF
-    EEVDF --- Container
+```bash
+python3 scripts/book_concurrency.py baseline
+python3 scripts/book_concurrency.py selection
+python3 scripts/book_concurrency.py pair
 ```
 
----
+原版 C1 检验一把锁上的提权与恢复，C2 验证计数、数量和总和，C3 检验固定参数下的演示。记录三个 PASS 后，分别改变输入。只复现同一条成功路径，回答不了边界问题。
 
-## 2. 核心数据结构与算法设计
+## 2. 一次选对与长期份额
 
-### 2.1 Linux 6.6+ 完整 EEVDF 调度公式（`kernel/sched/sched.cpp`）
+读 `kernel/sched/sched.cpp` 的 `calc_vdelta`、`enqueue_locked` 和 `pick_next_eevdf_locked`。单拍的虚拟增量是 1048576 除以权重后向下取整。入队先把虚拟时间补到队列下界，再加上整片虚拟增量生成截止值。
 
-传统 CFS 只选已用虚拟时间 `vruntime` 最小的任务，交互型短任务容易被长任务拖慢；Linux 6.6 引入的 **EEVDF（Earliest Eligible Virtual Deadline First）** 同时兼顾吞吐公平与低延迟。每个 `Task` 维护 `base_weight`、`weight`（默认 `NICE_0_WEIGHT = 1024`）、`vruntime`、`slice_ticks = 2`（20 ms）和 `vdeadline`：
+| 任务 | 虚拟时间 | 权重 | 片长 | 截止值 |
+| --- | --- | --- | --- | --- |
+| A | 1000 | 2048 | 4 | 3048 |
+| B | 2200 | 2048 | 1 | 2712 |
+| C | 2200 | 512 | 2 | 6296 |
 
-1. **权重折算的虚拟时间与虚拟截止期**（权重越高，虚拟时间走得越慢，分到的真实 CPU 时间越多）：
-   $$\Delta v = \frac{\Delta t \times 1024 \times 1024}{\text{weight}}, \qquad v_{\text{deadline}} = v_{\text{runtime}} + \Delta v(\text{slice\_ticks}, \text{weight})$$
-2. **就绪队列加权平均虚拟时间**（先减去 `min_vr` 防止 64 位整数乘法溢出）：
-   $$\bar{v} = v_{\min} + \frac{\sum_{i} (v_i - v_{\min}) \cdot w_i}{\sum_{i} w_i}$$
-3. **资格判定（Lag 约束）**：滞后量 $\text{lag}_i = \bar{v} - v_i$。只有 $\text{lag}_i \ge 0$（即 $v_i \le \bar{v}$，没透支份额）的任务才有资格被选中，然后在合格任务里挑 **`vdeadline` 最早者**立刻运行。
+早期 `lesson-04` 的资格线为 3048，三人合格，B 胜。新版先算虚拟时间的加权平均，向下取整为 1666，只有 A 合格。两次都先判断虚拟时间，再在合格者中选截止值最早的人。
 
-### 2.2 MCS 队列锁与 Vyukov 无锁 MPMC 环
+`selection` 另测 1728 组三任务输入。两版有 186 组选人不同。客体给出每个胜者，主机用任意精度整数和直接加权表达式核对。`wrap` 把跨度拉到 2 的 52 次方，64 位乘积回绕使本应获胜的 B 落选。这个输入用于算术边界审查。
 
-- **`McsNode`（`kernel/sync/include/sync/mcs_lock.hpp`）**：`alignas(64)` 独占一整条缓存行，含 `Atomic<McsNode*> next` 与 `Atomic<bool> locked`，直接放进 RAII 类 `McsLockGuard` 的栈变量（零堆分配）。
-- **`MpmcRing<T, 64>`（`kernel/sync/include/sync/mpmc_ring.hpp`）**：`enqueue_pos_`、`dequeue_pos_` 及每个 `Cell{ Atomic<u64> seq; T data; }` 全部 64B 对齐防伪共享。初始 `cells_[i].seq = i`：
-  - 入队：检查 `seq == pos`（`diff == 0`）后用 CAS 抢占 `enqueue_pos_`，写完 `data` 后用 `Release` 写 `seq = pos + 1`；若 `diff < 0` 则环满。
-  - 出队：检查 `seq == pos + 1`（`diff == 0`）后用 CAS 抢占 `dequeue_pos_`，读完 `data` 后用 `Release` 写 `seq = pos + Capacity` 交还下一圈复用；若 `diff < 0` 则环空。
-
-### 2.3 容器内核三原语（`kernel/proc/include/proc/container.hpp`）
-
-- **`PidNamespace`**：维护 `Atomic<u32> next_pid{1}`，首个进入容器的任务原子取号即得 `ns_pid = 1`，宿主机全局 `task->pid` 保持不变。
-- **`MountNamespace`**：指向隔离根目录 `root_path = "/overlay"`，所有写文件均落入 OverlayFS `upperdir`。
-- **`Cgroup`**：维护 `memory_max_pages` / `memory_current_pages` / `memory_oom_rejects` 与 `cpu_quota_ticks` / `cpu_used_ticks` / `cpu_throttles`，实时汇总到 `/proc/cgroups`。
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 `PiMutex` 破解优先级反转（`kernel/sync/pi_mutex.cpp`）
-
-什么是**优先级反转**？（1997 年火星探路者号曾因此反复重启！）低优先级任务 L 拿着锁，高优先级任务 H 等这把锁进入睡眠；这时一个中等优先级任务 M 抢占了 L 的 CPU，结果高优先级的 H 反而被中优先级的 M 无限期拖死！`PiMutex` 的解法直截了当：**当高权重等待者阻塞时，临时把持锁者的调度权重提升到和自己一样高，帮它赶紧干完活放锁**：
-
-```cpp
-void PiMutex::lock() {
-    sched::Task *self = sched::current();
-    for (;;) {
-        {
-            IrqLockGuard g(lock_);
-            if (owner_ == nullptr) { owner_ = self; return; }
-            if (self->weight > owner_->weight) {
-                owner_->weight = self->weight; // 临时优先级继承！
-                ++pi_boosts_;
-            }
-        }
-        sched::WaitEntry entry{};
-        sched::prepare_to_wait(waiters_, &entry);
-        // 双重检查：避免 prepare_to_wait 前恰好解锁导致永久睡死
-        ...
-        sched::schedule_sleep();
-        sched::finish_wait(waiters_, &entry);
-    }
-}
-void PiMutex::unlock() {
-    sched::Task *self = sched::current();
-    {
-        IrqLockGuard g(lock_);
-        self->weight = self->base_weight; // 解锁瞬间恢复原始 base_weight
-        owner_ = nullptr;
-    }
-    waiters_.wake_all();
-}
+```bash
+python3 scripts/book_concurrency.py floor
+python3 scripts/book_concurrency.py wrap
+python3 scripts/book_concurrency.py long
+python3 scripts/book_concurrency.py trio
 ```
 
-### 3.2 `McsSpinLock` 的排队与精准交棒（`mcs_lock.hpp`）
+| 一核工作线程 | 一次 200 拍结果 | 阅读重点 |
+| --- | --- | --- |
+| 两人权重 2048、512，各两拍 | 100、100 | 当前任务暂不在候选链表上，另一人每次都能赢 |
+| A 改八拍，B 仍两拍 | 160、40 | 仍然交替执行，每次占用时间改变 |
+| 加 C，权重 1024，全部两拍 | 100、34、66 | 每轮总有别人等待，单人不能连续占有完整两片 |
 
-```cpp
-void lock(McsNode &node) {
-    node.next.store(nullptr, Relaxed);
-    node.locked.store(true, Relaxed);
-    McsNode *prev = tail_.exchange(&node, AcqRel); // 原子把队尾指针换成自己，拿到前驱
-    if (prev != nullptr) {
-        prev->next.store(&node, Release);          // 通知前驱：“我排在你后面”
-        while (node.locked.load(Acquire))          // 只读自己私有的 L1 缓存行，零总线风暴！
-            arch::cpu_relax();
-    }
-}
-void unlock(McsNode &node) {
-    McsNode *succ = node.next.load(Acquire);
-    if (succ == nullptr) {
-        McsNode *expected = &node;
-        if (tail_.compare_exchange_strong(expected, nullptr, Release, Relaxed))
-            return; // 确认确实没人排队
-        while ((succ = node.next.load(Acquire)) == nullptr) // 后继刚换走 tail_ 还没填 next
-            arch::cpu_relax();
-    }
-    succ->locked.store(false, Release); // 点对点改写下一跳的缓存行，精准交棒！
-}
+看 `pair` 的第三条记录。A 实际跑四拍，本应累计 2048，此时 B 已把下界推进至 4096，A 被补了 2048。之后多轮补 3072。实际运行时间和虚拟时间要分列。去读 `schedule_irqoff` 和 `finish_task_switch`，画出旧栈何时才能重新挂回队列。最后查 Linux v6.6 `fair.c` 中的 `curr` 如何参与比较。
+
+## 3. 等待登记、提权和重新竞争
+
+```bash
+python3 scripts/book_concurrency.py donate
+python3 scripts/book_concurrency.py before
+python3 scripts/book_concurrency.py early
+python3 scripts/book_concurrency.py broadcast
+python3 scripts/book_concurrency.py nested
+python3 scripts/book_concurrency.py chain
 ```
 
-### 3.3 `container_init_entry()` 完整容器隔离流（`kernel/proc/container.cpp`）
+`kernel/sync/pi_mutex.cpp` 对空锁直接设所有者。竞争者先提高持有者的有效权重，登记等待节点，再检查条件。若释放发生在登记前，复查可以直接拿锁。若登记后尚在核上就收到唤醒，`schedule_sleep` 可以取消睡眠，`early` 的切换数为零。若换栈已经开始，唤醒和换栈收尾要在任务状态锁下决定谁负责重新入队。
 
-容器初始进程启动后依次完成三项硬核验证：① 绑定 `PidNamespace`，断言容器视角 `ns_pid == 1` 而宿主机视角 `pid > 1`；② 绑定 `Cgroup`，验证正常申请 8 页内存成功、超额申请 `memory_max_pages + 4` 被拒并计入 `memory_oom_rejects`，超额 CPU 记账触发 `cpu_throttles`；③ 向 `/overlay` 写入容器专属文件，验证宿主机只读 `/lower` 完全看不到该文件。
+`donate` 让基础权重为 256 的 L 得到 4096 的权重，手动调用一次时钟处理后虚拟时间增加 256，释放后再调用增加 4096。之前按旧权重入队的截止增量仍是 8192。`broadcast` 则让三个真实等待者全部进入运行队列。此时完成数仍为零，L 可以先一步重新拿到锁。
 
----
+把下列两种排列分别画成等待关系图。
 
-## 4. 工程踩坑与设计权衡
+- L 同持 X、Y，H 等 X。释放 Y 后，L 仍持 X，但权重已经从 4096 回到 256。要正确撤销，需要汇总仍持有的各把锁的等待者。
+- L 持 X，M 持 Y 并先等 X，随后 H 等 Y。L、M、H 分别为 1024、4096、4096。M 已睡着，不会因为权重变化自动重跑 X 上的比较。
 
-1. **为什么 MCS 锁在 1 核反而略慢，在 4 核却暴涨 2.18 倍？** `smp.cpp` 基准测试给出了教科书级实测数据：
-   - **单核 (`SMP=1`)**：MCS `5,260 ticks` vs Ticket `4,370 ticks`——无争用时 MCS 解锁多一次 `compare_exchange_strong`，比 Ticket 简单原子加 1 略重。
-   - **4 核高争用 (`SMP=4`, 4 核 × 10,000 次临界区)**：MCS **`28,850 ticks`** vs Ticket **`63,090 ticks`**（**快 2.18 倍**）！原因就是前文讲的 64B 缓存行乒乓：Ticket 每次解锁让其他 3 核的 `serving` 缓存全部作废，而 MCS 把通信从广播降为点对点单播。
-2. **PI 锁的 `base_weight` 与运行态 `weight` 分离**：`sched.cpp` 自检构造 `pi-low`（`weight=256`）先持锁、再由 `pi-high`（`weight=4096`）阻塞等待，实测验证持锁者在临界区内权重准确跃升 **`256 → 4096`**，释放锁后立刻归位 **`256`**。若不单独保存 `base_weight`，提权就会永久泄露成特权任务。
-3. **容器 `ns_pid=1` 与宿主机 `global_pid` 双视图解耦**：内核调度器与 `wait_pid()` 全程认全局唯一 `task->pid`，避免多个容器同时拥有 `ns_pid=1` 引起混淆；容器内部只读 `ns_pid` 与隔离 `/overlay` 根路径，实现低开销隔离。
-4. **RVWMO 精准内存序**：`MpmcRing` 中 CAS 抢占索引本身只需 `Relaxed`，真正保证数据可见性的是 `cell->seq.store(..., Release)` 与对端 `cell->seq.load(Acquire)`，在 RISC-V 上生成最小化内存屏障，绝不滥用最重的 `SeqCst`。
+另跑 `batch`。33 个合成普通节点在第一次广播后全部摘链，只有 32 个被纳入唤醒数组，第二次广播无法找回末项。这项只测队列原语，不需要真的在单核上同时运行 33 个线程。
 
----
+## 4. 三个核走过一次 MCS 解锁
 
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 符号 / 文件 | Linux 6.x 对应文件与符号 | 设计共性与教学简化 |
-| :--- | :--- | :--- |
-| `pick_next_eevdf_locked` (`sched.cpp`) | `kernel/sched/fair.c` (`avg_vruntime`, `entity_eligible`, `pick_eevdf`) | 同为加权平均 `avg_vruntime` + `lag >= 0` + 最小 `vdeadline`；Linux 用增强红黑树做 $O(\log N)$ 查找 |
-| `sync::PiMutex` (`pi_mutex.cpp`) | `kernel/locking/rtmutex.c` (`rt_mutex_adjust_prio`) | 同为高优等待者提权持锁者；Linux 还支持多层锁链（PI Chain）传递与死锁检测 |
-| `sync::McsSpinLock` (`mcs_lock.hpp`) | `kernel/locking/qspinlock.c`, `mcs_spinlock.h` | 相同的本地 `McsNode` 队列自旋；Linux `qspinlock` 将无争用态压缩为 4B 整数，争用时才借用每核静态 MCS 节点 |
-| `sync::MpmcRing` (`mpmc_ring.hpp`) | `include/linux/kfifo.h` / DPDK `rte_ring` | 相同的 2 次幂位掩码 + 64B 对齐 + 序列号无锁设计 |
-| `PidNamespace` / `MountNamespace` (`container.cpp`) | `kernel/pid_namespace.c`, `fs/namespace.c` | 同为进程级指针挂接命名空间；Linux 支持多层嵌套 PID 空间与 `pivot_root` |
-| `proc::Cgroup` + `/proc/cgroups` | `kernel/cgroup/cgroup.c`, `mm/memcontrol.c`, CFS bandwidth | 同为 Cgroup v2 统一控制 `memory.max` 与 `cpu.max` |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
-
-### 动手实验与实时容器体验
-1. 对比 1 核 vs 4 核下 MCS 锁与 Ticket 锁的实测耗时：
-   ```bash
-   make run SMP=1   # 单核无争用：Ticket 略快于 MCS
-   make test-p3     # 4 核高争用：观察 [topic-c] C2 MCS 耗时大幅领先 Ticket (~2x+)
-   ```
-2. 进入交互式 Shell 实时拉起迷你容器并查看 Cgroup v2 账本：
-   ```bash
-   make shell
-   minios> run_container mybox
-   # 输出：[container:mybox] ns_pid=1 (host_pid=...), rootfs=/overlay (isolated=yes), cgroup(mem_max=16 pg, rejects=1, cpu_quota=20, throttles=1)
-   minios> cat /proc/cgroups
-   ```
-
-### GDB 单步观察点
-```gdb
-b sched::pick_next_eevdf_locked
-b sync::PiMutex::lock
-b proc::container::run_container_demo
-# 在 PiMutex::lock 命中时打印 self->weight 与 owner_->weight，亲眼见证 256 -> 4096 提权过程
+```bash
+python3 scripts/book_concurrency.py link
+python3 scripts/book_concurrency.py relay
+python3 scripts/book_concurrency.py fold
+python3 scripts/book_concurrency.py matched
 ```
 
-### 思考题
-1. 为什么在 `MpmcRing` 里把 `enqueue_pos_`、`dequeue_pos_` 和每个 `Cell` 都加上 `alignas(CACHE_LINE_SIZE)`（64 字节对齐）？如果删掉这些对齐，4 核并发 `try_push` / `try_pop` 会发生什么硬件现象？
-2. 如果任务 A（低优）持锁 $M_1$、任务 B（中优）持锁 $M_2$ 且在等 $M_1$、任务 C（高优）阻塞在 $M_2$ 上，当前单层继承的 `PiMutex` 为什么还不够？需要如何顺着 `owner` 指针传递继承？
-3. 在 `McsSpinLock::unlock()` 中，如果把 `while ((succ = node.next.load(Acquire)) == nullptr)` 这一小段等待删掉，在 4 核并发下会出现什么严重后果？
+在 `mcs_lock.hpp` 把尾交换与写入前驱的 `next` 分成两步。A 持锁，B 换尾之后暂停，C 先连到 B。A 此时看见自己的后继为空，尝试清尾却发现尾已经是 C。它仍须等 B 写完链接，才知道应清除谁的等待标志。
+
+```text
+a_next_empty=1 b_next_c=1 cas_saw_c=1 order=123 flags=1/0
+```
+
+`relay` 让四核共执行 16384 次操作，每次取得锁时核对两项普通数据，镜像终值为 606208。`link` 有额外阶段信号，`relay` 用于观察不安排每次顺序的交接。
+
+原版 Ticket 计时区间还包含每核 5000 次每核计数器加法。`fold` 在第 32 次合并时暂停写者，观察全量求和依次为 31、0、32。对照教材第 5 章暂停读者的实验，解释两个零分别来自哪里。
+
+`matched` 把两侧统一为每核 5000 次同样的临界区。十对交替顺序，去掉前两对预热。一轮测得 Ticket 中位数 18895，MCS 为 15560，MCS 八对赢六对。另一轮八对全赢。时钟读数来自 `arch::read_time`，不能作为调度拍数，也没有测量真实硬件的缓存一致性事件。
+
+## 5. 生产者已经返回，为何队首仍不能读
+
+```bash
+python3 scripts/book_concurrency.py slots
+python3 scripts/book_concurrency.py publish
+python3 scripts/book_concurrency.py retire
+python3 scripts/book_concurrency.py model
+python3 scripts/book_concurrency.py assembly
+python3 scripts/book_concurrency.py identity
+```
+
+`mpmc_ring.hpp` 的同一个物理槽轮流服务 p、p+N、p+2N。游标上的比较交换分配位置。槽序号 p 允许竞争写入，p+1 表示数据已发布，p+N 表示空间已归还。两条跨核交接都通过同一槽上的 Release 和 Acquire 完成。
+
+| 强制暂停位置 | 另一核已完成 | 接下来仍做不到的事 |
+| --- | --- | --- |
+| 写者已取得位置零，尚未发布 10 | 放入 20 并返回 | 弹出队首，或用位置 2 覆盖槽 0 |
+| 读者已取得位置零，尚未取走 10 | 取走 20 并归还槽 1 | 用位置 2 覆盖槽 0 |
+
+先抓住两个互不重叠的操作。乙成功放入 20 后才尝试弹出，期间没有其他消费者。如果失败只能代表全局空，就无法把这段历史排成合法的顺序队列操作。调用者要能处理暂时无法取得下一个位置的情况。
+
+`model` 对容量 2、4、8 各展开三圈，访问 65、549、6873 个状态。容量二的最短读缺口为 W0、W1、P1，表示连续两次认领，第二位先发布。模型不覆盖指令重排。接下来读真实的 `book_push` 与 `book_pop` 反汇编。四槽版本中序号偏移 128，载荷偏移 136，槽距 64。把两道栅栏与普通数据读写一一对应。
+
+`identity` 给每个核独立的消费直方图。结束后逐项检查 16384 个编号出现一次。数量与总和可能同时漏掉重复和丢失，逐项检查仍然无法证明返回次序。
+
+## 6. 局部编号、覆盖挂载和组账本
+
+```bash
+python3 scripts/book_concurrency.py observe
+python3 scripts/book_concurrency.py demo
+python3 scripts/book_concurrency.py quota
+python3 scripts/book_concurrency.py charged
+python3 scripts/book_concurrency.py registry
+python3 scripts/book_concurrency.py split
+```
+
+原版用户 shell 的 `run_container alpha 16` 调用 `SYSINFO_CONTAINER`，由内核创建演示线程并等待退出。CPU 参数固定为 20。系统调用把零参数替换为默认值，直接调用底层函数时零代表不限量。
+
+`observe` 依次复用编号对象 a、a、b，局部号为 1、2、1，全局号各不相同。`SYS_GETPID` 仍返回全局号。线程自己拼接 `/overlay` 路径。临时保留写入文件后，父线程可以从覆盖路径读到原文，下层仍没有同名文件。要查挂载视图，需追到通用路径解析选择哪个根。
+
+| 页限与拍限 | 内存拒绝数 | CPU 触线数 | 综合演示 |
+| --- | --- | --- | --- |
+| 16、20 | 1 | 1 | 通过 |
+| 7、20 | 2 | 1 | 第一次请求八页即失败 |
+| 8、5 | 1 | 2 | 第一次五拍已经触线 |
+| 0、0 | 0 | 0 | 无上限，固定的超额拒绝预期不成立 |
+
+`charged` 的线程挂上限额一页、两拍的组，在新地址空间上直接调用两次写缺页处理，再运行约七拍。实际缺页与运行计数增长，组账本仍是 0 和 0。显式调用记账 API 后才出现拒绝与触线。要证明限额真正生效，还需找到失败回滚、任务暂停与预算恢复的执行路径。
+
+`registry` 验证根组占一个注册槽。`split` 在同一文件两次读取之间改变一列宽度，旧表长度 295，新表 296。前 287 字节来自旧表，后九字节来自新表，拼接后两份都不匹配。
+
+## 7. 交一份能由同伴复核的报告
+
+挑一个能稳定构造的窗口，保留版本、命令、核数与关键输出。写出原始源码中停点前后的两次操作，说明插桩增加了哪些顺序。最后给出一个仅凭本次输出不能成立的结论，并说明还要补哪一个观测。对照[Linux v6.6 阅读表](../linux_compare/03_sched_sync_and_container.md)核对不同实现的假设。

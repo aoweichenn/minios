@@ -1,0 +1,21 @@
+\subsection{为什么 Linux 日志里多了两层}
+在 \code{paired.txt} 搜索第二个 \code{first}。本轮 \code{satp} 等于 \code{0xa000100000082e60}。MODE 是十进制 10，选择 Sv57，ASID 为 1。地址空间标识不属于页号。若只清除最高四位再左移，可能会把 ASID 带入物理地址计算。
+
+取 \code{A=0x7fffa4edb000}，把原先 Python 片段中的 \code{range(3)} 改成 \code{range(5)}。得到从低到高的索引 $219,295,510,255,0$。以下按访存顺序排列，右侧两列分别在第一次存储之前和之后采得。
+
+\begin{center}\small
+\begin{tabular}{l r l l l}
+\toprule
+层 & 索引 & 槽地址 & 写前 & 写后 \\
+\midrule
+L4 & 0   & \code{0x82e60000} & \code{0x20b8ec01} & \code{0x20b8ec01} \\
+L3 & 255 & \code{0x82e3b7f8} & \code{0x20b8e801} & \code{0x20b8e801} \\
+L2 & 510 & \code{0x82e3aff0} & 0 & \code{0x20b98401} \\
+L1 & 295 & \code{0x82e61938} & 未到达 & \code{0x20b97401} \\
+L0 & 219 & \code{0x82e5d6d8} & 未到达 & \code{0x204278d7} \\
+\bottomrule
+\end{tabular}
+\end{center}
+一次用户缺页让原先缺失的路径延伸了两张下级表，最后指向 \code{0x8109e000}。用户异常一条，新增可达的表页两张，用户数据页一张。这些数量回答三个问题。若换一个地址，已有的高层路径更长，新增表页数量就会变。
+
+不要据此断言每条普通载入都要从内存依次读取五项。脚本在重建页表树。实际执行还受 TLB 命中、硬件页表遍历缓存等因素影响。下面限制两边都只使用 Sv39，进一步排除层数差异。

@@ -1,0 +1,27 @@
+\subsection{走到汇编，找到那两道栅栏}
+运行 \code{assembly}。脚本保留两个不可内联的外层函数，内部仍由编译器优化。\code{book\_push} 的第一个参数 \code{a0} 指向环，第二个 \code{a1} 是一个 64 位值。下面从一次构建摘出同一条成功路径，把跳转目标换成名字。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+ld     a2, 0(a0)
+andi   a3, a2, 3
+slli   a3, a3, 6
+add    a4, a0, a3
+ld     a3, 0x80(a4)
+fence  r, rw
+bne    a3, a2, mismatch
+addi   a5, a2, 1
+\end{lstlisting}
+\end{minipage}\par
+掩码 3 对应容量四，左移六位对应 64 字节槽距。跳过两个游标所在的 128 字节，\code{0x80(a4)} 正好是序号。第一道栅栏约束前面的读与后续读写。它没有等待另一颗核把值改成期望值，下一条分支仍需比较。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+retry:
+lr.d   a6, (a0)
+bne    a6, a2, changed
+sc.d   a7, a5, (a0)
+bnez   a7, retry
+\end{lstlisting}
+\end{minipage}\par
+这里的地址回到 \code{a0}，故保留和条件写针对写游标。\code{lr.d} 读并建立保留，实际值不符就离开。\code{sc.d} 成功时结果寄存器为零，失败则回到局部重试。保留失效与逻辑位置已经变化走的是不同分支。本次编译允许在机器代码里先自行重试，源代码的 weak 并不要求每次失去保留都返回给 C++ 循环。参见\href{https://docs.riscv.org/reference/isa/v20240411/unpriv/a-st-ext.html}{RISC-V A 扩展中的 LR 与 SC}。

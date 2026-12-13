@@ -1,0 +1,94 @@
+一次 \code{write} 返回 8,193。对端把接收区读到空，总共只有 8,192 字节。于是发送方再写一个字节，返回 1，接收者仍然没有数据。两端就在同一台机器、同一个内核里，甚至没有经过网卡。那一个字节在哪里消失了？
+
+这道题的答案散在四处。要看懂它，先追一份能在虚拟网卡外侧看见的报文，再回到内核，跟踪一份根本不会出现在网卡上的数据。最后给本课的 TCP 加一小段实验代码，检查第一次写少返回一个字节，能否让接收者最终收到完整内容。
+
+\begin{labbox}{从仓库根目录运行本章实验}
+命令为 \code{python3 scripts/book\_net.py}，后接下表中的一个参数。不加参数时最后跑四核原版。用 \code{single} 单独运行全部十二组单核实验。读者可以先跑 \code{datagram} 和 \code{stream}，熟悉应用接口后再读设备部分。
+
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+参数 & 这一轮改变什么，记录什么 \\
+\midrule
+\code{baseline} & 原样运行四核 \code{make test-p7}，确定标签能通过哪些断言 \\
+\code{wire} & 先发两次本机回显，再访问 QEMU 虚拟网关，核对抓包与驱动计数 \\
+\code{buffers} & 追踪两根指针，交叉计算 1,673 种长度的校验和 \\
+\code{datagram}、\code{stream} & 同样两次写入，比较短读、零长度消息与对端关闭 \\
+\code{trace} & 禁用虚拟网卡，给原有 TCP 回显的每个发送段编序 \\
+\code{pending} & 暂存握手最后一段，检查监听队列的实际入队时机 \\
+\code{window} & 多写一个字节，观察已发送、已确认和已收取的差别 \\
+\code{credit} & 在独立副本中限制发送量，通知窗口重开，再测序号回绕 \\
+\code{flight} & 暂存一批确认报文，量出拥塞窗口是否实际约束在途数据 \\
+\code{linger} & 短暂保留主动关闭方，核对最后一份确认是否能送回 \\
+\code{readers} & 让两个内核线程同时等待同一个套接字上的数据报 \\
+\code{handoff} & 在切换之前触发唤醒，比较两版任务交接，另需 \code{lesson-13} \\
+\bottomrule
+\end{tabularx}
+\end{labbox}
+
+实验从 \code{lesson-07} 导出独立副本，代码在 \code{docs/labs/net/} 和 \code{scripts/book\_net.py}。除原版测试外均使用单核。\code{wire} 给 QEMU 启用受限的用户态网络，只访问内置网关。其余单核实验关闭网卡和本核的定时器中断，必要时显式让出 CPU。这使关键交错可复现，也限定了结论。它们不衡量多核吞吐量，不检验实际公网中的丢包恢复。
+
+\section{看完四行 PASS，先画两条路线}
+
+\begin{lstlisting}
+[phase7] ICMP ping 127.0.0.1: PASS (rtt=0 ticks)
+[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS (rtt=1 ticks)
+[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS
+[phase7] TCP 3-way handshake + Echo + 4-way FIN (VFS Socket): PASS
+\end{lstlisting}
+
+一个纯软件工程师可以把网卡想成另一个只接受约定字节布局的组件。你不能把 C++ 对象的地址写在网络报文里，指望对方知道如何解引用。双方得约定字段的顺序、长度、单位和解释规则。程序交给网络栈的字符串会被几层这样的字段包起来。每一层回答一个不同的问题。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+从里向外 & 该层知道什么 & 本章能在代码中找到的证据 \\
+\midrule
+应用数据 & 内容与本次调用长度 & 29 字节回显字符串 \\
+TCP 或 UDP & 交给哪个端口，如何看待数据边界 & 端口 8080 或 9001 \\
+IPv4 & 源和目的主机，交给哪种上层协议 & 协议号 6 是 TCP，17 是 UDP \\
+以太网 & 这一跳送给哪块接口 & 目的 MAC 和帧内协议类型 \\
+VirtIO & 从哪片客户机内存取一份帧 & 描述符中的地址与长度 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+ICMP 是一个很好的起点。它直接放在 IPv4 里面，省去了端口、连接状态、发送窗口和应用读写的干扰。回显请求随身带一对标识和序号，回包保留它们。可以沿路追问这次请求在哪一层被回答。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=2.8cm] (tx) at (0,0) {\code{ipv4\_send}};
+\node[hwboxnode,minimum width=3.6cm] (dec) at (4.7,0) {目的为本机？};
+\node[usernode,minimum width=3.2cm] (rx) at (11,0) {\code{ipv4\_input}};
+\node[kernnode,minimum width=3cm] (arp) at (4.7,-1.9) {下一跳与 ARP};
+\node[graynode,minimum width=3cm] (eth) at (11,-1.9) {去掉以太网头};
+\node[hwboxnode,minimum width=3cm] (out) at (4.7,-3.6) {TX 队列 1};
+\node[hwboxnode,minimum width=3cm] (in) at (11,-3.6) {RX 队列 0};
+\draw[vecarrow] (tx)--(dec);
+\draw[vecarrow] (dec)--node[above]{是，同一对象}(rx);
+\draw[vecarrow] (dec)--node[left]{否}(arp);
+\draw[vecarrow] (arp)--(out);
+\draw[vecarrow] (out)--node[above]{虚拟网关回包}(in);
+\draw[vecarrow] (in)--(eth);
+\draw[vecarrow] (eth)--(rx);
+\node[anchor=east,align=right] at (2.4,-2.85) {抓包点在下方\\虚拟网络后端};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{把“本机”还原成一个布尔表达式}
+
+\begin{lstlisting}[language=C++]
+bool is_loopback = ((dst_ip >> 24) == 127) || (dst_ip == IP_LOCAL);
+u32 src_ip = is_loopback ? IP_LOOPBACK : IP_LOCAL;
+\end{lstlisting}
+
+\code{make\_ipv4(10,0,2,15)} 返回整数 \code{0x0a00020f}。右移 24 位得到十进制 10，第一项为假，第二项却为真。发送给本机以太网接口所配置的 IPv4 地址也会直接调用 \code{ipv4\_input}。这条分支还把源地址选成 \code{127.0.0.1}。本章描述的是这份实现的选址规则，不能把它当成所有系统的路由规则。
+
+判断时机也很重要。无论最后走哪条路，代码都会先构造 IP 头，并对全局 \code{g\_ip\_id} 做一次原子加。只有决定走设备路径以后，才去检查网卡是否可用。把网卡关闭仍能跑本机 TCP 回显，完全符合这段控制流。
+
+\subsection{四条成功记录各覆盖哪一步}
+
+\code{run\_phase7\_selftests} 先对回环发一次请求。如果网卡存在，再对网关发一次请求。UDP 的接收端绑定回环地址的 9001 端口。TCP 的监听端和客户端也都使用回环地址。四项中只有访问网关的那一项要求虚拟网卡工作。标签测试脚本额外要求串口出现发现设备与网关成功两条消息，所以不能把只运行回环的结果当作原测试全部通过。
+
+最后一项的断言检查了 \code{connect} 的返回值、双方的写入、客户端读回的内容和服务线程的退出码。服务线程最后的 \code{read} 甚至把返回值丢弃。测试名字里出现了“四次挥手”，但若要数报文，就必须把观测点放在每一次构造段的位置。这件事留到关闭连接时再做。

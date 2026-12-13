@@ -1,0 +1,68 @@
+\section{创建 65 个文件，迫使三个边界依次出现}
+
+直接在一组只有两个有效 inode 的镜像上看不到延迟初始化。要让第二组第一次被使用，只需给 \code{groups} 一张 256 MiB 的盘，在根目录下建一个子目录。再在里面依次创建 \code{f00} 到 \code{f64}。前 65 个文件都为空，这样能把目录增长造成的块分配与文件正文造成的块分配分开。
+
+\subsection{为什么子目录的编号从 8,193 开始}
+
+\code{mini\_create\_entry} 先从父目录 inode 计算父组号。为普通文件选择父组，为新目录优先选择下一组，超过末组就回到零。这个选择只给出起点，实际分配还要检查剩余空间。本次父目录在组零，有两个组，所以 \code{/mnt/sub} 优先落在组一。该组首个 inode 编号是 $1\times8192+1=8193$。
+
+\code{alloc\_inode\_wal\_locked} 依次检查组内位图的 64 位字。一个字全为一就跳过，否则对它取反，在原来的零位中寻找第一个可以分配的位置。设找到第 $w$ 个字的第 $j$ 位，组内编号是 $64w+j$，还要小于每组实际允许的 inode 数。虽然位图有 32,768 位，大盘每组只使用前 8,192 位，小盘可用的更少。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+start flags=3 zero=0
+mkdir flags=1 zero=1 blocks=32509 inodes=8191
+i=0 ino=8194 flags=0 zero=1 dirblocks=1
+\end{lstlisting}
+\end{minipage}\par
+
+初始 \code{flags=3} 表示块位图和 inode 位图都没准备好。创建子目录时先初始化 inode 位图，清掉位值 2，剩下位值 1。新目录还没有孩子，因此尚不需要本组的数据块。挂到父目录中的名字 \code{sub} 存在组零的目录块里。写出子目录 inode 时，组一的第一块 inode 表第一次有了有效内容，前缀计数从零变成一。
+
+创建 \code{f00} 时还要给 \code{sub} 增长第一块目录内容，才会初始化组一块位图，清掉最后一位。\code{dirblocks} 是本组数据块数减去空闲块数。在本轮所有文件都还为空时，差值确实只来自目录内容。加上文件正文以后，不能继续用这个口径单独统计目录。
+
+\subsection{第二个边界由每块 32 个 inode 决定}
+
+\code{read\_disk\_inode\_locked} 和 \code{write\_disk\_inode\_wal\_locked} 都会计算 inode 表内块号。设表前缀长度为 $z$，小于 $z$ 的表块可以按已有内容读改写。若要读的块还在前缀之外，读取函数直接构造全零的结果。第一次写到新表块时，写入路径先为跳过的中间块安排清零，再在全零缓冲里填当前槽，把前缀更新到当前块号加一。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+i=30 ino=8224 flags=0 zero=1 dirblocks=1
+i=31 ino=8225 flags=0 zero=2 dirblocks=1
+i=62 ino=8256 flags=0 zero=2 dirblocks=1
+i=63 ino=8257 flags=0 zero=3 dirblocks=1
+i=64 ino=8258 flags=0 zero=3 dirblocks=2
+\end{lstlisting}
+\end{minipage}\par
+
+新的子目录自己已经占去第一个 inode，所以第一个表块只够再容纳 31 个普通文件。\code{f30} 的组内下标 31，正好是第一块的最后一个。\code{f31} 进入下一块。\code{f63} 已经使第三个表块生效，这时目录仍只用一块。这里两个数值都以 4 KiB 为单位，承载的对象大小却不同。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,minimum width=2.7cm] (l) at (0,1.5) {inode 表};
+\node[kernnode,minimum width=3.5cm] (a) at (3.6,1.5) {sub、f00 至 f30};
+\node[kernnode,minimum width=3.5cm] (b) at (7.5,1.5) {f31 至 f62};
+\node[kernnode,minimum width=3.5cm] (c) at (11.4,1.5) {f63、f64};
+\node[graynode,minimum width=2.7cm] (m) at (0,-.4) {目录数据块};
+\node[hwboxnode,minimum width=7.4cm] (d) at (5.55,-.4) {第 0 块，f00 至 f63 共 64 个名字};
+\node[hwboxnode,minimum width=3.5cm] (e) at (11.4,-.4) {第 1 块，f64};
+\draw[dasharrow] (c.south west)--node[left]{f63}(d.north east);
+\draw[dasharrow] (c.south)--node[right]{f64}(e.north);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{第三个边界是目录第一次扩展}
+
+每条目录记录固定 64 字节，一块 64 条。第 65 个名字找不到空槽，\code{mini\_create\_entry} 才申请新数据块，并向父目录的 extent 表插入一条映射。主机读回目录 inode，长度为 8,192。两个连续物理块 33,026、33,027 被合成一条长度 2 的记录。文件名多了一条，目录长度多一整页，extent 项数却没增加。
+
+最后删除 \code{f12}，创建 \code{reuse} 并写入两个字节。原编号 $8194+12=8206$ 被重新分配，新名字也能使用目录中的空位。主机核对 65 个名字全部对应预期编号，旧名消失，新文件内容是 \code{ok}。再检查两张位图和剩余容量。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+reuse free=32506/8126
+sub=8193 entries=65 inode=8206 data=ok
+\end{lstlisting}
+\end{minipage}\par
+
+本组最初有 32,509 个数据块。目录两块，正文一块，余 32,506。块位图首字节为 \code{07}。组内共有一个子目录和 65 个文件，$8192-66=8126$。inode 位图前八个字节都是 \code{ff}，第九个为 \code{03}。这一组检查同时涉及名字、编号、内容、计数器和位图，能区分“目录还能查到”与“释放和再分配也一致”。

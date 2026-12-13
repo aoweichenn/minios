@@ -1,0 +1,91 @@
+\section{第一次进入用户态，为何走的是返回路径}
+\label{sec:firstuser}
+
+\code{\_start} 从来没有陷入过内核，但进入它的最后一条内核指令是 \code{sret}。可以把这里当作一次调试逆向推导。先写出想看见的用户现场，再沿恢复指令倒推每个字段应该放在哪里。第一批证据来自 \code{entry} 实验。
+
+\begin{lstlisting}
+[image] root=87e53000 brk=40006000
+[launch] pid=2 top=87e58000 frame=87e57ee0 jump=802001c8
+         sepc=40000000 status=20 usp=7fffeff0
+[root] 1>2 8000000000087e03>8000000000087e53
+\end{lstlisting}
+
+\subsection{为什么两个栈指针都正确}
+
+\code{spawn\_user\_task} 给进程分配一张 16 KiB 内核栈，把 \code{kstack\_top} 减去 \code{sizeof(TrapFrame)}。代入日志得到
+\[
+  \mathtt{0x87e58000}-\mathtt{0x120}=\mathtt{0x87e57ee0}.
+\]
+这个地址既是第一份陷入帧的起点，也是新任务 \code{ctx.sp} 的初值。调度器切到这张栈时，仍在 S 态。把用户栈地址写到这里，就会让内核包装代码失去自己的栈。
+
+真正的用户栈指针存在帧内偏移 16，也就是 \code{0x87e57ef0} 这个槽位。里面的值为 \code{0x7fffeff0}。用户栈的上界是 \code{0x7ffff000}，装载器减去 16 并保持 16 字节对齐。区间 $[\mathtt{0x7ffff000},\mathtt{0x80000000})$ 位于用户地址窗口之内，却没有包含在栈 VMA 里。地址窗口、栈区间、已经存在的栈页是三层不同的限制。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=4cm,align=center] (a) at (0,0) {任务描述符\\\code{ctx.sp=87e57ee0}\\\code{ctx.ra=802001c8}};
+\node[memcell,fill=SoftBlue,minimum width=5cm,minimum height=1cm] (b) at (5.8,1) {内核栈上界 \code{87e58000}};
+\node[memcell,fill=SoftAmber,minimum width=5cm,minimum height=1.6cm,below=0pt of b,align=center] (c) {288 字节初始帧\\\code{sepc=40000000}\\\code{regs[2]=7fffeff0}};
+\node[memcell,fill=SoftBlue,minimum width=5cm,minimum height=1cm,below=0pt of c] (d) {收尾调用向低地址用栈};
+\node[usernode,minimum width=4.2cm,align=center] (e) at (12,1) {U 态第一条指令\\\code{40000000}};
+\node[usernode,minimum width=4.2cm,align=center] (f) at (12,-1.4) {U 态初始栈指针\\\code{7fffeff0}};
+\draw[vecarrow] (a.east)--(c.south west);
+\draw[redarrow] (c.east)--node[above,sloped,font=\scriptsize]{\code{sret}}(e.west);
+\draw[vecarrow] (c.east)--node[below,sloped,font=\scriptsize]{\code{ld sp}}(f.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\code{ctx.ra} 指向 \code{ret\_from\_fork\_trampoline}，新建用户进程和随后克隆的子进程共用它。跳板先调用 \code{finish\_task\_switch\_c}。函数在当前 \code{sp} 以下建立和撤销自己的栈帧，返回时 \code{sp} 必须重新指向那 288 字节的起点。随后跳转到 \code{ret\_from\_trap}。进入用户态之前至少发生了两种不同的控制转移，切换汇编的 \code{ret} 根据 \code{ra} 到达跳板，陷入汇编的 \code{sret} 根据 \code{sepc} 和状态字段进入目标特权级。两者没有共用一个返回地址。
+
+\subsection{先换页表，为什么还可以继续执行旧栈上的代码}
+
+看 \code{schedule\_irqoff} 的指令顺序。它先判断目标任务有没有 \code{mm}，算出目标 \code{satp}。发现值不同时，先写 \code{satp} 并执行本地 \code{sfence.vma}，之后才调用 \code{context\_switch}。这意味着在一个短暂窗口内，正在运行的调度器代码、旧任务的栈和两份上下文对象，全都必须能被新页表访问。
+
+把根地址 \code{0x87e53000} 右移 12 位，得到页号 \code{0x87e53}。这里 ASID 取零，Sv39 模式号 8 放到最高四位，合成 \code{0x8000000000087e53}，正是日志右边的数。\code{create\_user\_page\_table} 新建根页，跳过索引 1，把内核根中其他有效项目复制过来。复制的是顶层条目，其中的物理页号仍指向原来的下级表。因此换根之后，内核区仍指向同一批页。它们没有用户访问许可，用户态不能据此直接读写内核栈。
+
+要判断一次系统调用有没有换地址空间，可以把 \code{root} 与 \code{in}、\code{out} 三类日志放在一起。第一个 \code{getpid} 进出之间没有 \code{root} 行。进入 S 态改变的是执行权限，并没有自动切到内核根表。等到调度器选中没有 \code{mm} 的初始线程，才出现从用户根返回内核根的记录。生产内核可能有不同的页表隔离策略，不能把这条观察推广到所有系统调用。
+
+\subsection{从状态字的一个置位开始}
+
+新帧先整块清零，再填入 \code{regs[2]}、\code{sepc} 和 \code{sstatus}。日志中 \code{status=20} 用的是十六进制，即只设置了第 5 位 SPIE。SPP 为零，指定目标为 U 态。恢复汇编先在 S 态写回状态和程序计数器，按 SPP 选择用户返回分支。\code{sret} 执行时将 SIE 设为原 SPIE 的值。这与本实验是否允许某种具体中断送达是两个问题。此处定时器仍由 \code{sie.STIE} 单独屏蔽。可对照 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{RISC-V 特权架构中的 sstatus 与 sscratch}。
+
+为什么把 \code{sp} 留到最后才恢复？在所有 \code{ld xN, N*8(sp)} 中，基址都是当前内核栈上的陷入帧。若先把 \code{x2} 改成用户栈，下一条加载就不再访问那份帧。恢复 \code{tp} 也有类似的约束。在恢复用户 \code{tp} 之前，必须完成最后一次使用内核 \code{tp} 的操作，包括记录内核栈顶和写入 \code{sscratch}。
+
+\begin{linuxbox}{同样从入口地址开始，谁给 main 准备参数}
+在 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/fs/binfmt_elf.c}{fs/binfmt\_elf.c} 中对照 \code{load\_elf\_binary} 和 \code{create\_elf\_tables}，追踪参数、环境变量及辅助向量在初始用户栈上的布置。再看本实验，用户程序以无参数的 \code{\_start} 入口运行，没有动态解释器，也没有用 C 运行时去解析初始栈。把一个需要运行时初始化的应用改名为相同的入口函数，不能自动满足这些启动约定。验证“能加载 ELF”时，应把具体支持的程序类型写在测试名称里。
+\end{linuxbox}
+
+\subsection{让用户线程指针真的带着一个值回来}
+
+很多最小程序不使用线程局部存储，用户 \code{tp} 从头到尾是零。只测零值，可能漏掉保存或恢复错误。实验为此使用一个不依赖线程局部存储的独立汇编入口，主动给 \code{tp} 设置记号。这个动作只用于自定义启动环境，有现成运行时的应用应遵守它的线程指针约定。
+
+\begin{lstlisting}[language=RISCV]
+_start:
+    li   tp, 0x345
+    li   a7, 5
+    li   a0, 0
+    ecall
+    li   t0, 8192
+    sub  sp, sp, t0
+    sd   a0, 0(sp)
+    ld   a1, 0(sp)
+    add  sp, sp, t0
+    mv   a2, tp
+    tail probe
+\end{lstlisting}
+
+第一个 \code{ecall} 的地址为 \code{0x40000008}。内核读到 \code{a7=5} 并返回当前 PID 2。后续写入栈的正是这个返回值。读回后作为第二个参数，用 \code{a2} 传回用户 \code{tp}，最后通过尾跳转进入 \code{probe}。它检查两个 PID 一致且第三个参数仍为 \code{0x345}。这样既检查了帧里保存的值，又检查了返回用户态之后真正使用的值。
+
+\begin{lstlisting}
+[in]   pid=2 nr=5 pc=40000008 a0=0 fp=87e57ee0 depth=1
+[swap] tp=80211000 saved=345 scratch=0 usp=7fffeff0
+       ksp=87e58000 satp=8000000000087e53
+[out]  pid=2 nr=5 pc=4000000c ret=2 depth=1
+\end{lstlisting}
+
+把 \code{tp} 记作硬件寄存器，\code{saved} 记作 \code{tf->regs[4]}。在 \code{trap\_dispatch} 入口前，第一条 \code{csrrw} 使 \code{tp} 变成 \code{0x80211000}，原来的 \code{0x345} 暂时进入 \code{sscratch}。入口汇编用每核偏移 48 临时存放用户 \code{sp}，从偏移 40 读取内核栈顶。随后用 \code{csrrw x5,sscratch,zero} 取走记号并清空 CSR。前一节见过的 \code{0x87e57ee0} 又出现了。这一次内存里是新捕获的用户现场，初始帧早在第一次 \code{sret} 时就用完了。
+
+\begin{labbox}{第一条写栈指令为什么会缺页}
+初始 \code{sp} 减 \code{0x2000} 得到 \code{0x7fffcff0}，距页末 16 字节。原有两张栈页覆盖 \code{0x7fffd000} 到 \code{0x7ffff000} 之前。8 字节写入整个落在下一张尚未映射的页中。日志中 \code{scause=15}、\code{stval=7fffcff0}、\code{sepc=40000012}，反汇编为编码 \code{e02a} 的压缩存储。处理成功后 \code{sepc} 不变，指令重试。把减数换成 8176，目标会恰好落在已映射的下界。用 \code{boundary} 组实际复测，用户栈的这次缺页消失。
+\end{labbox}

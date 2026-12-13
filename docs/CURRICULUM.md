@@ -1,6 +1,6 @@
 # minios 21 课渐进式现代操作系统内核课程导览
 
-> 本仓库的 Git 提交历史已按 **从 0 到 1、由浅入深、每一课都可独立编译运行与自动化验收** 的教学节奏完整整理为 **`lesson-00` ~ `lesson-20`** 共 **21 节渐进式课程**，并配套 **22 篇零硬件基础也能读懂的完整中文教学讲义（共 4,180+ 行）**。
+[教材](minios-book.pdf)共 19 章，[配套讲义](minios-curriculum.pdf)含硬件先修和 21 课。课号与章号不同，教材前言列出每章的标签与入口。原版内核按标签阅读，教材脚本从本版仓库运行。
 
 ## 零基础必读先修课（无硬件 / 汇编 / RISC-V 背景请先看这篇！）
 
@@ -9,23 +9,17 @@
 
 ## 推荐学习方式
 
-```bash
-# 1. 在 main 分支即可直接打开 docs/lessons/ 阅读全部 22 篇讲义！
-#    需要逐课对照纯净增量代码时，再按课程标签切换或 diff：
-git checkout lesson-02
+先在本版仓库查看差异，运行教材提供的实验脚本。脚本会自行导出课程标签。若要手动修改某个标签的内核，用独立工作树，避免切换正在阅读和运行脚本的目录。
 
-# 2. 查看本课相对上一课的纯净增量代码（无无关噪音）
+```sh
 git diff --stat lesson-01..lesson-02
-git diff lesson-01..lesson-02
-
-# 3. 编译并运行本课的自动化 QEMU 验收测试
-make clean && make build && make test-p2
-
-# 4. 学完后切回主线最新完整版
-git checkout main
+python3 scripts/book_memory.py fault
+git worktree add --detach ../minios-02 lesson-02
+cd ../minios-02
+make build && make test-p2
 ```
 
----
+以下 `make` 命令在对应标签的副本中执行，`python3 scripts/...` 命令在含本版教材的仓库根目录执行。
 
 ## 第一部分：核心内核主线（Lessons 00 – 09，从零构建完整类 Linux 内核）
 
@@ -40,7 +34,7 @@ git checkout main
 | `lesson-06` | [第 06 课：四层 VFS 与持久化文件系统](lessons/lesson-06.md) | `Superblock`/`Inode`/`Dentry`/`File`、RCU-walk、Page Cache LRU、VirtIO-Blk、`minifs`+WAL、OverlayFS | `make test-p6` |
 | `lesson-07` | [第 07 课：网络协议栈与 BSD Socket](lessons/lesson-07.md) | VirtIO-Net、零拷贝 `SkBuff`、Ethernet/ARP/IPv4/ICMP/UDP/TCP、VFS Socket、`-Wframe-larger-than=2048` | `make test-p7` |
 | `lesson-08` | [第 08 课：高并发事件驱动 I/O](lessons/lesson-08.md) | 匿名 `pipe`、回调驱动 `epoll` (LT & ET) 多连接 TCP 压测、Page Cache → TCP 零拷贝 `sendfile()` | `make test-p8` |
-| `lesson-09` | [第 09 课：异步 I/O (`io_uring`)、Mini-eBPF 与 Shell](lessons/lesson-09.md) | 无锁 SQ/CQ 环、`IOSQE_IO_LINK`、SQPOLL 零系统调用、Mini-eBPF Verifier + VM、交互式 Shell | `make test-all` |
+| `lesson-09` | [第 09 课：异步 I/O (`io_uring`)、Mini-eBPF 与 Shell](lessons/lesson-09.md) | 内核内的 SQ/CQ 环、请求链接、轮询线程、Mini-eBPF Verifier + VM、交互式 Shell | `make test-all` |
 
 ---
 
@@ -62,7 +56,9 @@ git checkout main
 | 课程标签 | 对应专题 | 深度教学讲义 | Linux 源码对照 | 验收命令 |
 | :--- | :--- | :--- | :--- | :--- |
 | `lesson-16` | **专题 B** | [第 16 课：现代内存管理深水区](lessons/lesson-16.md)（`rmap`/双链表 LRU/RLE `zswap`/OOM/文件 `mmap`/2 MiB 大页拆分/`mprotect`+`brk`/`mm_cpumask`/Mini-KASAN） | [02_mm_vmscan_and_fault.md](linux_compare/02_mm_vmscan_and_fault.md) | `make test-all` |
-| `lesson-17` | **专题 A 深化** | [第 17 课：CoW 文件系统与 I/O 精细控制](lessons/lesson-17.md)（`/cow` 双槽原子根切换/`O(1)` 瞬时快照/`reflink`/回滚 + `O_DIRECT` 与顺序预读） | [04_vfs_fs_and_cow.md](linux_compare/04_vfs_fs_and_cow.md) | `make test-p6` |
-| `lesson-18` | **专题 C** | [第 18 课：高并发调度与迷你容器内核](lessons/lesson-18.md)（完整 EEVDF + `PiMutex`、MCS 队列锁 4 核 2x+ 加速、无锁 MPMC Ring、PID/Mount NS + Cgroup v2） | [03_sched_sync_and_container.md](linux_compare/03_sched_sync_and_container.md) | `make test-p3 && make test-p4` |
-| `lesson-19` | **专题 D 深化** | [第 19 课：异步 I/O 与动态可观测性](lessons/lesson-19.md)（`io_uring` `IORING_REGISTER_BUFFERS` 固定缓冲区 + Mini-eBPF 动态内核 Tracepoint） | [05_net_epoll_iouring_ebpf.md](linux_compare/05_net_epoll_iouring_ebpf.md) | `make test-p9` |
-| `lesson-20` | **专题 E** | [第 20 课：真 Linux 6.x 双轨源码对照实验室](lessons/lesson-20.md)（`linux-lab/` QEMU + GDB/LLDB 零基础单步调试与五大核心子系统源码映射实战） | [linux-lab/README.md](../linux-lab/README.md) | `make test-all` |
+| `lesson-17` | **专题 A 深化** | [第 17 课：CoW 文件系统与 I/O 精细控制](lessons/lesson-17.md)（双槽恢复、快照引用、范围克隆、直接读取与顺序预读） | [04_vfs_fs_and_cow.md](linux_compare/04_vfs_fs_and_cow.md) | `make test-p6` |
+| `lesson-18` | **专题 C** | [第 18 课：高并发调度与迷你容器内核](lessons/lesson-18.md)（两版调度器差分、PI 等待链、MCS 交接与配对计时、MPMC 发布、局部编号与手动记账） | [03_sched_sync_and_container.md](linux_compare/03_sched_sync_and_container.md) | `python3 scripts/book_concurrency.py` |
+| `lesson-19` | **专题 D** | [第 19 课](lessons/lesson-19.md)　固定缓冲区、读事件和在途回调 | [I/O 对照](linux_compare/05_net_epoll_iouring_ebpf.md) | `python3 scripts/book_observe.py` |
+| `lesson-20` | **专题 E** | [第 20 课](lessons/lesson-20.md)　匿名缺页、双内核调试和创建子进程 | [手动调试](../linux-lab/README.md) | `python3 scripts/book_touch.py --walk` |
+
+最后两章提供[固定读与双内核页表](labs/observability/)和[写时复制与页固定](labs/fork/)两份实验说明。只有 Python 时先运行 `python3 scripts/book_fork_audit.py`。

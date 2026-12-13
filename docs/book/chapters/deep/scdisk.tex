@@ -1,0 +1,76 @@
+\section{独立找回那十九个字节}
+
+现在可以回答开头的问题。名字和数据之间至少还隔着两份 inode 和一块目录内容。下面完全在主机上操作已经关机的 \code{large} 镜像，使用 \code{Image} 类定义的读法。这里给出可独立核对的字节位置，读者可以从任意一层往下追。
+
+\subsection{第一跳，从组号定位一条描述符}
+
+GDT 从块 33 开始。第 $g$ 组的描述符在块 $33+\lfloor g/64\rfloor$，块内偏移 $(g\bmod64)\times64$。例如最后一组 511 位于块 40 的字节 4,032，占据最后 64 个字节。根 inode 号为 1，属于第零组，在块 33 的最开头就能读到组零的描述符。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+table = self.block(self.gdt + g // 64)
+fields = struct.unpack_from("<4Q6IQ", table, (g % 64) * 64)
+\end{lstlisting}
+\end{minipage}\par
+
+前四个 64 位数给出块位图、inode 位图、inode 表和数据起点，分别为 41、42、43、299。接下来的 32 位数记录数据容量、空闲块、空闲 inode、初始化标志与表前缀长度等信息。先取 inode 表起点 43，暂时不要假定数据一定在 299。
+
+\subsection{第二跳，根 inode 和第一条 extent}
+
+inode 编号从 1 开始，表下标从 0 开始。先算 $i=\mathit{ino}-1$。用 $i$ 除以每组 inode 数，商为组号，余数为组内编号。余数再除以 32，商为表内块序号，余数为块内槽号。槽号乘 128 才是字节偏移。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r l X@{}}
+\toprule
+相对起点 & 长度 & 字段 & 这次根 inode 中的内容 \\
+\midrule
+0 & 4 & \code{ino} & 1 \\
+4 & 1 & \code{type} & 2，目录 \\
+8 & 4 & \code{nlink} & 2 \\
+16 & 8 & \code{size} & 4,096，一个目录块 \\
+24 & 24 & 三个 \code{u64} & 创建时刻、修改时刻与保留字段 \\
+48 & 16 & \code{ExtentHeader} & 魔数、有效项 1、容量 4、深度 0 \\
+64 & 64 & 内联区 & 第一项描述从逻辑块 0 开始的一块数据 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在文件偏移 \code{0x2b000} 处找到根 inode。它的第 48 字节起是下面两行。第一行是头，第二行是第一条映射。为了便于辨认，按照字段宽度分组。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+0a f3   01 00   04 00   00 00   00 00 00 00 00 00 00 00
+00 00 00 00   01 00   00 00   2b 01 00 00 00 00 00 00
+\end{lstlisting}
+\end{minipage}\par
+
+最后八个字节表示起始物理块 \code{0x012b}，换成十进制才是 299。现在可以去读这个块了。即使以后目录数据被分配到更远的位置，这个步骤仍然有效。
+
+\subsection{第三跳，从有效目录项找到第二份 inode}
+
+块 299 的起始字节位置为 $299\times4096$，即 \code{0x12b000}。每个 \code{DiskDirEntry} 占 64 字节，首四字节是 inode 号，再一个字节是类型，剩下 59 字节存放名字。脚本用 \code{<IB59s} 对整块执行 \code{struct.iter\_unpack}。忽略 inode 号为零的槽，名字在第一个零字节处结束。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+02 00 00 00   01   62 6f 6f 74 5f 6d 61 72 6b 65 72 2e 74 78 74 00
+\end{lstlisting}
+\end{minipage}\par
+
+这一项指向 inode 2，类型 1，名字为 \code{boot\_marker.txt}。在别的槽里还可能看到曾用过的名字片段。\code{mini\_unlink} 把编号和名字第一个字符清零，剩下的字节不参与有效目录判断。对着整张盘搜索字符串，可能找到旧目录项、日志副本或已经释放的内容。读文件必须从仍然有效的命名关系出发。
+
+\subsection{第四跳，按长度取回内容}
+
+inode 2 与根 inode 同在块 43，槽号 1，因此文件偏移为 \code{0x2b080}。按相同布局读出长度 19，第一条 extent 指向块 300。到偏移 \code{0x12c000} 取前 19 字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+6d 69 6e 69 66 73 2d 70 65 72 73 69 73 74 65 64 2d 6f 6b
+ m  i  n  i  f  s  -  p  e  r  s  i  s  t  e  d  -  o  k
+\end{lstlisting}
+\end{minipage}\par
+
+文件长度决定在哪儿停下。盘上用于存储它的整块是 4,096 字节，后面的零不属于正文。再检查两张位图的首字节，它们都是 \code{03}。inode 位图表示编号 1 和 2 被占用，块位图表示相对\textbf{数据区起点}的第 0、1 块被占用。把块位图里的 1 直接当绝对物理块号，会误读到日志超级块。
+
+\begin{labbox}{把同一条查找路径搬到小盘}
+小盘的表起点为 36，根和文件分别在 \code{0x24000} 和 \code{0x24080}。对应目录块和数据块为 51、52，偏移 \code{0x33000} 和 \code{0x34000}。这些值是 \code{baseline} 的主机读盘器从 v3 镜像中实际读出的。比较两张盘，文件名、inode 编号和内容相同，定位过程相同，物理地址全部改变。
+\end{labbox}

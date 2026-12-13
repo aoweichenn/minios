@@ -1,0 +1,25 @@
+\subsection{让第一位生产者停在半路}
+\code{publish} 用容量二的环，初始状态 $E=D=0$，两个序号为 0、1。在临时头文件中只加一个调用点，写者对位置零的 CAS 成功后、执行 \code{cell->data = val} 前停下。另一个核等这个阶段出现后才开始。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X cc cc}
+\toprule
+步 & 已完成的动作 & $E$ & $D$ & 槽 0 & 槽 1 \\
+\midrule
+1 & 甲为 10 取得位置零，暂停 & 1 & 0 & 0 & 1 \\
+2 & 乙成功放入 20 并返回 & 2 & 0 & 0 & 2 \\
+3 & 乙尝试弹出，期望 1，失败 & 2 & 0 & 0 & 2 \\
+4 & 乙尝试放 30，期望 2，失败 & 2 & 0 & 0 & 2 \\
+5 & 甲写完 10 并发布 & 2 & 0 & 1 & 2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py publish
+consumer=0 done=1 blocked=1 values=10/20/30
+\end{lstlisting}
+\end{minipage}\par
+\code{done} 表示乙的入队已经成功返回。\code{blocked} 在这里要求后续读和写都返回假，且失败的读不能改变输出哨兵 99。表里后两列是序号，载荷仍然是 10 和 20。等甲完成，两次弹出依次读到 10、20，再放入 30 又能取出。
+
+如果队列用于提交磁盘请求，第二份请求已经写好，并不意味着设备线程能从队首拿到它。此时把一次失败解释为“全局没有工作，直到下一次生产者到达才需要检查”，就漏掉了甲稍后完成发布的事件。睡眠协议必须与使队首重新可读的事件匹配。

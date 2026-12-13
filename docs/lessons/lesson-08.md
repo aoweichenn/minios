@@ -1,181 +1,168 @@
-# 第 08 课：高并发事件驱动 I/O（`pipe` / 回调式 `epoll` LT & ET / 零拷贝 `sendfile`）
+# 第 08 课：管道、epoll 事件交付与跨页文件发送
 
-> - **Git 标签**：`lesson-08`（基准对比：`git diff lesson-07..lesson-08`）
-> - **核心文件**：`kernel/fs/include/fs/{pipe,epoll}.hpp`、`kernel/fs/{pipe,epoll}.cpp`、`kernel/sched/sched.cpp`（`WaitQueueHead` 回调机制）、`scripts/test_phase8.sh`
-> - **对标 Linux 6.x 源码**：`fs/pipe.c`、`fs/eventpoll.c`（`ep_poll_callback`, `ep_send_events`, `do_epoll_ctl`）、`fs/splice.c`（`do_sendfile`）
-> - **本课验收命令**：`make test-p8`（4 核 SMP 下验证 Pipe LT vs ET 语义、单 `epoll` 线程并发服务 6 个 TCP 客户端、Page Cache → TCP 零拷贝 `sendfile()` 6144 B 校验）
+> 配套教材第 10 章，实验基线为 `lesson-08`。主线问题有两个。文件已经可读，为什么等待仍返回 0？发送函数已经返回成功，怎样证明对端实际收到了全部内容？
 
----
+## 1. 先复现，再解释
 
-## 1. 为什么需要这一层？（问题与架构）
-
-传统多路复用 `select`/`poll` 在面对成千上万条并发连接（经典 **C10K 问题**）时存在两个根本性瓶颈：
-1. 每次调用都要把全部 $N$ 个 fd 集合重新传入内核，并线性 $O(N)$ 逐个调用 `fops->poll()` 扫描；
-2. 即使只有 1 条连接收到数据，内核也要唤醒并重新遍历其余 9,999 条休眠连接。
-
-Linux `epoll` 的革命性突破在于**把“主动轮询”反转成“中断/协议栈驱动的事件回调”**：只在 `epoll_ctl(EPOLL_CTL_ADD)` 时向目标文件的等待队列注册一次回调函数 `ep_poll_callback`；此后每次数据到达，底层直接在 $O(1)$ 时间内把对应的 `EpItem` 推入 `ready_list`，`epoll_wait()` 只需 $O(\text{ready})$ 弹出就绪项！
-
-```mermaid
-sequenceDiagram
-    participant App as "用户/服务线程"
-    participant EP as "EventPoll (epoll.cpp)"
-    participant WQ as "目标文件 WaitQueueHead (Pipe/Socket)"
-    participant Net as "写入端 / TCP tcp_input"
-
-    App->>EP: "epoll_ctl(EPOLL_CTL_ADD, target, EPOLLIN|EPOLLET)"
-    EP->>WQ: "target->fops->poll(target, &target_wq)"
-    EP->>WQ: "target_wq->add(&item->wait_entry [cb=ep_poll_callback])"
-    App->>EP: "epoll_wait(ep, out_events, max, timeout)"
-    Note over App,EP: "ready_list 为空 -> 在 ep->wq 上睡眠"
-    Net->>WQ: "数据到达 -> poll_wq.wake_all(POLLIN)"
-    WQ->>EP: "O(1) 回调 ep_poll_callback(entry, POLLIN)"
-    EP->>EP: "将 EpItem 推入 ep->ready_list"
-    EP-->>App: "ep->wq.wake_all(POLLIN) 唤醒"
-    App->>EP: "O(ready) 弹出并复查 live revents，LT 回队 / ET 不回队"
-```
-
-与此同时，当高并发服务器（如 Nginx、Kafka）把磁盘静态文件发往网络套接字时，传统 `read()` + `write()` 需要经过 4 趟搬运和两次特权级切换：“硬盘 → 内核 Page Cache → 拷贝到用户态内存 → 再拷贝回内核 Socket 缓冲 → 网卡”，明明数据根本不需要修改却在用户态兜了一大圈！本课同步落地 **`fs::sendfile()`**，直接在内核里把 **Page Cache 物理页指针**交给 **TCP `SkBuff`**，跳过用户态和临时缓冲，实现存储、内存、网络三大子系统的大合龙！
-
----
-
-## 2. 核心数据结构与事件模型
-
-### 2.1 匿名管道 `PipeBuf`（`kernel/fs/pipe.cpp`）
-
-```cpp
-struct PipeBuf {
-    sync::IrqSpinLock lock;
-    u8 *data = nullptr; // 1 个 Buddy 4 KiB 环形缓冲页 (PAGE_SIZE)
-    usize head = 0, tail = 0, count = 0;
-    u32 readers = 1, writers = 1;
-    sched::WaitQueueHead poll_wq;
-};
-```
-
-`create_pipe(out_read, out_write)` 分配 1 页 `PipeBuf` 和两个 `PipeEnd{pb, is_write}`，分别封装为标准 VFS 匿名文件（`InodeType::Pipe`, `&g_pipe_fops`）。写端关闭（`writers == 0`）广播 `POLLIN | POLLHUP` 通知读端 EOF；读端关闭（`readers == 0`）广播 `POLLERR` 触发写端 Broken Pipe。
-
-### 2.2 `EventPoll` 与 `EpItem`（`kernel/fs/epoll.cpp`）
-
-- **事件位掩码（`epoll.hpp`）**：与 Linux `uapi/linux/eventpoll.h` 对齐：`EPOLLIN = POLLIN (0x001)`、`EPOLLOUT = POLLOUT (0x004)`、`EPOLLERR = POLLERR (0x008)`、`EPOLLHUP = POLLHUP (0x010)`、`EPOLLET = 1U << 31`。
-- **`EpItem`**（对标 Linux `struct epitem`）：保存 `ep`、`target`、`interest`（剥离 `EPOLLET` 后的关注位）、`edge_triggered`、`user_data`、`in_ready_list`、`removed`、`attached_wq`、`sched::WaitEntry wait_entry`（其 `callback = ep_poll_callback`, `priv = item`），以及侵入式链表节点 `item_link` 与 `ready_link`。
-- **`EventPoll`**（对标 Linux `struct eventpoll`）：本身也被封装为匿名 VFS `File*`（`InodeType::Epoll`, `&g_epoll_fops`），内置 `sync::IrqSpinLock lock`、全部监控项链表 `items`、**就绪队列 `ready_list`** 与自身等待队列 `sched::WaitQueueHead wq`。
-
-### 2.3 支持自定义回调的 `WaitQueueHead`（`kernel/sched/sched.cpp`）
-
-这是 `epoll` 得以解耦的核心基座：`sched::WaitEntry` 除常规睡眠线程指针 `Task *task` 外，还包含钩子 `void (*callback)(WaitEntry *entry, u32 events)`。当 `WaitQueueHead::wake_all(events)` 被触发时：
-- 普通睡眠者（`callback == nullptr`）：从链表摘除并调用 `wake_up_task(task)`；
-- 持久回调项（`callback != nullptr`，即 `epoll`）：**保留在等待队列中不摘除**，直接调用 `entry->callback(entry, events)`！
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 `epoll_ctl(EPOLL_CTL_ADD)` 的首次探测与回调挂接
-
-`epoll_ctl` 添加监控文件时，必须同时完成两件事：**注册回调**与**检查当前是否已经就绪**。调用 `target_file->fops->poll(target_file, &target_wq)` 一石二鸟：既拿回目标的等待队列指针 `target_wq` 并把 `item->wait_entry` 挂上去，又取得当前瞬时就绪掩码 `revents`。若 `(revents & (interest | EPOLLERR | EPOLLHUP)) != 0`，立即把 `item` 塞进 `ep->ready_list`，确保“先有数据到达、后调用 `epoll_ctl(ADD)`”不会丢事件。
-
-### 3.2 `ep_poll_callback()` 回调热路径（`kernel/fs/epoll.cpp`）
-
-```cpp
-void ep_poll_callback(sched::WaitEntry *entry, u32 revents) {
-    auto *item = static_cast<EpItem *>(entry->priv);
-    if (!item || !item->ep) return;
-    if (revents != 0 && (revents & (item->interest | EPOLLERR | EPOLLHUP)) == 0)
-        return; // 过滤无关事件，但始终放行 ERR/HUP
-
-    EventPoll *ep = item->ep;
-    bool notify = false;
-    {
-        sync::IrqLockGuard g(ep->lock);
-        if (!item->removed && !item->in_ready_list) {
-            item->in_ready_list = true;
-            ep->ready_list.push_back(&item->ready_link);
-            notify = true;
-        }
-    }
-    if (notify) ep->wq.wake_all(POLLIN);
-}
-```
-
-### 3.3 `epoll_wait()` 中 LT 与 ET 的 6 行本质分水岭
-
-```cpp
-for (usize i = 0; i < ncand; ++i) {
-    EpItem *item = candidates[i];
-    u32 revents = item->target->fops->poll(item->target, nullptr);
-    u32 matched = revents & (item->interest | EPOLLERR | EPOLLHUP);
-    if (matched != 0) {
-        out_events[reported++] = {matched, item->user_data};
-        // LT vs ET 核心差异（对标 Linux ep_send_events）：
-        if (!item->edge_triggered) {
-            sync::IrqLockGuard g(ep->lock);
-            if (!item->in_ready_list) {
-                item->in_ready_list = true;
-                ep->ready_list.push_back(&item->ready_link);
-            }
-        }
-    }
-}
-```
-
-- **LT（水平触发，默认）**：就像**“只要信箱里还有未读信件就一直响的闹钟”**——只要当前 `revents` 仍满足关注条件，汇报完**立刻把 `item` 重新插回 `ready_list`**；因此用户若只读走 10 字节中的 4 字节，下次 `epoll_wait()` 依然立刻返回 `EPOLLIN`（直到读空、`matched == 0` 才停止回队）。
-- **ET（边缘触发，`EPOLLET`）**：就像**“只在邮递员塞进新信那一瞬间响一次的门铃”**——汇报完**绝不插回 `ready_list`**，哪怕缓冲区里还剩 6 字节未读，也必须等到对端再次写入、触发新的 `ep_poll_callback()` 边沿跳变才会再次通知。这要求 ET 使用者收到通知后必须一口气循环读空缓冲区，换来极少的无效唤醒。
-
-### 3.4 零拷贝 `sendfile()`（`kernel/fs/epoll.cpp`）
-
-```cpp
-CachedPage *cp = page_cache::get_page(in_file->inode, page_idx, false);
-const u8 *page_ptr = reinterpret_cast<const u8 *>(cp->data_pa) + page_off;
-isize w = out_sock->fops->write(out_sock, page_ptr, chunk);
-page_cache::release_page(cp);
-```
-
-`sendfile()` 按 4 KiB 页边界切片，直接从 VFS Page Cache 拿到物理页地址 `cp->data_pa`，**不分配任何临时中转缓冲区，也不经用户态内存**，直接交给 `out_sock->fops->write()` 装填进 `SkBuff` 经 TCP 发出。`run_phase8_selftests()` 构造跨越 2 个物理页的 6144 B 文件，逐字节校验对端收到的全部字节。
-
----
-
-## 4. 工程踩坑与设计权衡
-
-1. **为什么 `epoll_wait()` 弹出 `ready_list` 后还要再次调用 `target->fops->poll()`？**：因为从回调入队到 `epoll_wait()` 被调度执行之间，数据可能已被其他线程读走，或者 `EPOLL_CTL_MOD` 修改了关注掩码。二次实时探测（re-poll）既能过滤虚假唤醒，又能把最新的完整事件位（例如新到达的 `POLLHUP`）一并汇报给调用方。
-2. **多连接并发下的锁层级与死锁规避**：锁的嵌套方向严格单向：`target->poll_wq.lock`（回调外或锁内）→ `ep->lock`；绝不允许在持有 `ep->lock` 时调用 `target->fops->poll()` 去拿 `target` 的锁（注意 `epoll_wait()` 先在 `ep->lock` 下把就绪项批量搬进局部数组 `candidates[32]`，**释放 `ep->lock` 后**再逐个调用 `target->fops->poll()`）。
-3. **关于 `EPOLL_CTL_DEL` 与并发 `wake_all()` 的 UAF 隐患（前瞻）**：在 `lesson-08` 中，`WaitQueueHead::wake_all()` 先解锁收集 `cbs[]` 再执行回调，若另一核恰好在此时执行 `EPOLL_CTL_DEL` 并 `delete found`，极小概率会产生回调 UAF。本课先用 `item->removed` 标记兜底，并在第 13 课将其彻底升级为 Linux 风格的 `__wake_up_common`（在持有 `wq.lock` 内直接调用回调，保证 `remove()` 返回后绝不再有任何核访问该 `EpItem`）。
-4. **`epoll_wait()` 中 `candidates[32]` 批量弹出的栈空间控制**：32 个指针仅占 256 B，完全符合 `-Wframe-larger-than=2048` 规范；同时单次事件循环若超过 32 个就绪项，未弹出的项保留在 `ready_list` 中供下一次 `epoll_wait()` 立即取走，不会丢失。
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 模块与符号 | 真实 Linux 6.x 对应源码与符号 | 核心一致性与教学简化 |
-| :--- | :--- | :--- |
-| `EventPoll` / `EpItem` (`epoll.cpp`) | `struct eventpoll` / `struct epitem` (`fs/eventpoll.c`) | 监控集合 + 独立就绪链表 `rdllist` + 自带等待队列的双层结构完全一致（Linux 用红黑树存 `items`，本课用双向链表） |
-| `ep_poll_callback()` | `fs/eventpoll.c` (`ep_poll_callback`) | 挂入目标等待队列的 $O(1)$ 回调，过滤事件掩码并唤醒 `ep->wq` |
-| `epoll_wait()` LT 重插回 `ready_list` | `fs/eventpoll.c` (`ep_send_events`) | LT 模式下汇报后若非 `EPOLLET` 即重新入队，与 Linux 逐行同构 |
-| `PipeBuf` + `g_pipe_fops` (`pipe.cpp`) | `fs/pipe.c` (`pipe_inode_info`, `pipe_read`, `pipe_write`) | 环形页缓冲 + 读写端计数 + EOF/EPIPE 唤醒语义一致（Linux 支持多页 `pipe_buffer` 环） |
-| `fs::sendfile()` (`epoll.cpp`) | `fs/splice.c` (`do_sendfile`, `splice_direct_to_actor`) | 均直接复用 Page Cache 物理页免用户态拷贝；Linux 进一步支持网卡 SG-DMA 零拷贝 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
+从本版仓库根目录执行。需要本地 Git 课程标签、Python 3.9+、项目 LLVM 工具链与 QEMU。构建在独立临时副本中完成。实验代码放在 `docs/labs/events/`，本课的几个对照版本只改变临时文件。
 
 ```bash
-# 1. 检出本课并查看相对第 7 课的完整增量
-git checkout lesson-08
-git diff --stat lesson-07..lesson-08
-
-# 2. 运行 4 核 Pipe LT/ET + 6 并发 TCP Echo + sendfile 验收测试
-make clean && make build && make test-p8
-
-# 3. 用 GDB 对比 LT 与 ET 下 ready_list 的变化
-make debug
-# 另一终端：
-riscv64-unknown-elf-gdb build/kernel.elf -ex "target remote :1234" \
-  -ex "b fs::ep_poll_callback" \
-  -ex "b fs::epoll_wait" \
-  -ex "b fs::sendfile" \
-  -ex "c"
+git diff --stat lesson-07 lesson-08
+python3 scripts/book_events.py baseline
+python3 scripts/book_events.py single
 ```
 
-**思考题**：
-1. 在 `epoll_ctl(EPOLL_CTL_ADD)` 中，如果把 `target_file->fops->poll()` 查就绪状态放在 `target_wq->add()` 之前，在多核并发写入下可能发生什么“事件丢失”竞态？
-2. 假设一个 `epoll` 监听的 TCP 连接使用 `EPOLLET` 模式，对端一次性发来 8 KiB 数据，应用线程只调用了一次 `read(fd, buf, 4096)` 就回去继续 `epoll_wait()`，接下来会发生什么？为什么生产级 ET 服务器必须配合非阻塞 I/O？
-3. 本课中 `EventPoll` 本身也是一个 `fs::File*`，那么把一个 `epoll` 实例（`ep1`）通过 `epoll_ctl(ADD)` 加入另一个 `epoll` 实例（`ep2`）即“嵌套 epoll”需要补齐哪一个 `FileOps` 回调？如何防止 `ep1 -> ep2 -> ep1` 死循环？
+`baseline` 跑原版四核 `make test-p8`。外层脚本检查管道 LT/ET、六个并发客户端回显、6,144 字节文件传输和关机记录。示例直接操作内核中的 `File*`，没有经过用户态文件描述符和系统调用。测试名称里的 zero-copy 需要用第 7 节的分层计数来限定。
+
+`single` 连跑十五组单核实验，关闭网卡，依靠本机路径交付 TCP 数据。默认屏蔽时钟抢占，最后一个定时等待用例会恢复时钟。省略参数则先运行单核组再跑四核原版。原始标签在本次 Clang 23.1.7 下有两处告警，分别涉及块驱动的格式参数和 `mm::run_selftests` 的 2,224 字节栈帧。可在实验目录的 README 中核对版本。
+
+## 2. 一根管道承接两位写者
+
+```bash
+python3 scripts/book_events.py ring
+python3 scripts/book_events.py pressure
+```
+
+打开 `kernel/fs/pipe.cpp`。`create_pipe` 创建两个匿名文件，各有自己的 inode 和端点。二者共用一个 `PipeBuf`、一张 4 KiB 页和一条等待队列。先写 4,094 字节，再读 4,092，最后写 ABCD。画出页尾四格和页首两格。剩下的两个旧字节是 LM，按读取顺序应得到 LMABCD。
+
+| 取样时刻 | head | tail | count |
+| --- | --- | --- | --- |
+| 第一次写入后 | 0 | 4094 | 4094 |
+| 只留下两个旧字节 | 4092 | 4094 | 2 |
+| 写入 ABCD 后 | 4092 | 2 | 6 |
+| 读完六字节 | 2 | 2 | 0 |
+| 再写满一页 | 2 | 2 | 4096 |
+
+先增加写端文件引用，再关一次，读端掩码还是 1。释放最后一个写端引用，读端掩码变成 17。在读完残留数据之前挂断位已经出现。反过来，空管道先关读端，写端掩码为 12，既有可写位也有错误位，写一个字节返回 -1。
+
+### 一次调用可能分两次持锁
+
+`pressure` 先填 4,095 字节。甲写 XY，写完 X 就没有空间。主线程读走一页，趁甲尚未恢复运行写 Z。甲醒来后写 Y，最终返回 2。去掉填充数据后读到 XZY。若在甲阻塞时关闭读端，它会返回 1。
+
+对照版为不超过一页的请求等待整段空间，在实际复制的锁内复查。相同调度次序得到 ZXY。若中途关读端，甲一字节也没写入，返回 -1。用 [pipe(7)](https://man7.org/linux/man-pages/man7/pipe.7.html) 区分容量与小写入原子性。
+
+## 3. 三条链和两次检查
+
+```mermaid
+flowchart LR
+  A[管道等待队列] --> B[文件回调]
+  B --> C{已是候选}
+  C -->|否| D[挂入候选表]
+  C -->|是| E[合并提示]
+  D --> F[通知实例等待者]
+```
+
+```bash
+python3 scripts/book_events.py modes
+python3 scripts/book_events.py identity
+python3 scripts/book_events.py cost
+```
+
+`kernel/fs/epoll.cpp` 的 `EpItem` 在本次 RV64 构建中占 120 字节。偏移 48 的等待项挂在目标队列，偏移 88 的 `item_link` 属于监控集合，偏移 104 的 `ready_link` 只在成为候选时挂接。一次写通知到来后，回调先用兴趣位过滤，已在候选表的项不会重复挂入。`epoll_wait` 取出候选后再询问文件，符合条件才写结果。
+
+| 操作次序 | 目标是否可读 | 交付结果 | 查询结束后还在候选表吗 |
+| --- | --- | --- | --- |
+| LT 下分别写 A、B | 是 | 一项，标签 71 | 在 |
+| 只取走 A | 是 | 一项，标签 71 | 在 |
+| MOD 改 ET | 是 | 一项，标签 72 | 不在 |
+| 再等一次 | 是 | 零项 | 不在 |
+| 尚有 B，再写 C | 是 | 一项，标签 72 | 不在 |
+
+ET 在本课指报告后不主动回队。管道只要写入新字节就会再通知，即使可读位一直为 1。反过来，没有新候选时，文件可读也可能返回零项。
+
+`identity` 两次加入同一个目标。监控集合与回调项各有两个，文件引用数仍为 1。MOD 和 DEL 都只匹配第一项。第一次结果标签为 103、102，删除一次后再写，仍有 102。实验先解除登记再关目标。不能把该行为外推为 Linux 对重复文件描述符的规则。
+
+`cost` 依次建立 1、16、128 个登记，连续写最后一个目标四次。每轮都得到四次回调、一次新增候选、一次交付重查。修改和删除末项分别要走过 1、16、128 个节点。计数描述了查找工作量，不能据此推断机器吞吐量。
+
+## 4. 已经有数据，为什么没人醒来
+
+```bash
+python3 scripts/book_events.py gap
+python3 scripts/book_events.py blocking
+```
+
+`gap` 在 ADD 首次查询和挂入回调之间写 A。目标直接查询可读，候选数为 0。MOD 再次查询才拿到结果。对照版在挂接后补一次查询，同时在实例锁内检查是否已经入队。A 仍在，第一次等待就能报告。
+
+`blocking` 先等另一个线程进入 Sleeping，再让主线程制造事件。表中四行都有一个候选，线程的等待位置并不相同。
+
+| 方式 | 事件到达前 | 事件到达后的原版状态 |
+| --- | --- | --- |
+| 无限等待，已登记目标发生写入 | 实例队列 | Runnable |
+| 无限等待，ADD 已经可读的目标 | 实例队列 | 仍在实例队列 |
+| 无限等待，MOD 开始关心读事件 | 实例队列 | 仍在实例队列 |
+| 正数超时，已登记目标发生写入 | 定时表 | 仍在定时表 |
+
+原版在记录完成后才补发通知，确保实验能回收等待线程。对照版给 ADD 和 MOD 增加锁外唤醒，中间两行也变为 Runnable。最后一行由 `sleep_ticks(1)` 等下一拍，目标回调没有直接把它唤醒。
+
+## 5. 同样是 32，先确定是哪一批
+
+```bash
+python3 scripts/book_events.py batch
+python3 scripts/book_events.py stale
+python3 scripts/book_events.py fanout
+```
+
+- `batch` 用一个实例监控 65 根管道。三个 ET 批次分别交付 32、32、1 项。选前三根改 LT，每次取两项，顺序为 01、20、12。
+- `stale` 让先到的目标在等待前被读空。结果容量为 1 时，第一个过期候选耗尽批次，第一次返回 0，第二次才拿到 B。即便给出 33 个位置，32 个过期项仍能挡住最后一项。静止集合中的对照版在有候选却无结果时继续取下一批。
+- `fanout` 让 33 个实例监听同一根管道。`WaitQueueHead::wake_all` 最多收集 32 个回调，未收集的项根本没有进候选表。关闭最早的实例后，最后一个才得到通知。仅把回调数组加长一个指针也能改变结果，但上限随之移到下一项。
+
+## 6. 从六条字节流还原十二条消息
+
+```bash
+python3 scripts/book_events.py reactor
+```
+
+六条回环连接先握手，再各写一个字节。第一次 ET 返回一个监听事件。反复接受已建立的连接，登记六个子连接，全部立即成为候选。每条输入由两条带两字节大端长度的消息组成。第一个客户端的九字节按服务端读取次序分组如下。
+
+```text
+00  |  03 61 30  |  63 00 02  |  64 65
+```
+
+第一次留下半个头。第二次形成总长度 5 的第一条记录，还差一个字节。此时六个接收环都可读，再等一次却返回零项。应用把没有完成的目标留在自己的位图里。第三次读先完成第一条，再取得第二条的头。第四次读完成第二条。实验检查 24 次服务端读、12 条记录和 54 字节回显。
+
+本实验固定单一读者和已完成的握手。真实 Linux ET 循环还需处理非阻塞操作暂时无法继续、连接关闭与部分写入。参照 [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html) 的 ET 用法。
+
+## 7. 一次文件发送到底复制几遍
+
+```bash
+python3 scripts/book_events.py offsets
+python3 scripts/book_events.py pin
+python3 scripts/book_events.py copies
+python3 scripts/book_events.py resume
+```
+
+`offsets` 从 4,093 开始发送 4,102 字节，页内片段为 3、4,096、3。若第一次只接收 2，第二次就要从 4,095 开始重试。给出独立偏移指针时，输入文件自身的位置不变。文件结束、第一次写失败、第一页装入失败都可能得到返回值 0。
+
+`pin` 在输出回调内部调用 `shrink_lru(0)`。正在使用的页保持一个引用，另一页先被回收。第二页随后需要重新装入，两页一共装入三次。最后引用归还后可以全部回收。该结论只针对本课的 LRU 路径。
+
+| 路径 | 文件到数组 | 进入 SkBuff | 进入接收环 | 进入读者数组 |
+| --- | --- | --- | --- | --- |
+| 普通读写 6,144 | 6,144 | 6,144 | 6,144 | 6,144 |
+| sendfile 6,144 | 0 | 6,144 | 6,144 | 6,144 |
+| sendfile 8,193 | 0 | 8,193 | 8,192 | 8,192 |
+
+`copies` 只统计正文搬运，忽略协议头和校验和读取。原版到第 8,193 字节时再现第 9 章的接收窗口问题。文件偏移已经推进，最后一字节却没进接收环。
+
+### 20,003 字节如何继续发送
+
+`resume` 移入上一章的窗口对照代码。先限制实际发送量，再同步修正 `poll` 可写条件，最后补上接收窗口从零重开的通知。前两版都只交付 8,192 字节。第三版依次发送 8,192、3,000、3,000、3,000、2,811 字节，接收方最终逐字节验证整份文件。它依赖单核、同步确认和无丢包条件。
+
+## 8. 源码复核
+
+若要设置断点，使用与正在运行的 `lesson-08` 客机相同的 ELF。在本标签上可用 `break kernel/fs/epoll.cpp:52` 检查回调参数，`break kernel/fs/epoll.cpp:244` 检查二次匹配，`break kernel/fs/epoll.cpp:308` 检查传给输出函数的页内地址。优化构建下源码行可能映射到邻近指令。
+
+- 对照 [Linux 6.6 的事件投递](https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c)，追踪 `ep_start_scan`、`ep_send_events`、`ep_done_scan` 如何处理扫描期间的新通知。
+- 文件发送从 [fs/read_write.c](https://github.com/torvalds/linux/blob/v6.6/fs/read_write.c) 的 `do_sendfile` 开始，进入 [fs/splice.c](https://github.com/torvalds/linux/blob/v6.6/fs/splice.c) 的内部管道和套接字输出路径。在 [mm/filemap.c](https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c) 找到保存页、偏移和长度并增加引用的地方。
+
+## 9. 用记录判定停在何处
+
+按下面的顺序分别采三次样。先直接查目标，再看实例候选数，最后看线程挂在什么队列。采样本身要避开另一个读者正在消费的时刻。
+
+| 可疑现象 | 下一处证据 | 能排除什么 |
+| --- | --- | --- |
+| ET 下读端有数据，实例无候选 | 上次事件报告后是否读到暂时不可用，应用是否保留待处理集合 | 单看接收环非空不能断言回调遗漏 |
+| 实例有候选，线程仍在实例队列 | 最近一次入队来自目标回调、ADD 还是 MOD | 如果是控制操作，先查锁外通知 |
+| 实例有候选，线程在定时表 | 对照 `timeout_ticks` 和 `wake_tick` | 未到预定唤醒刻度时不能推断调度死锁 |
+| 已提交量与已读量不等 | 同时读取接收环占用量和发送端确认位置 | 仍留在环里的内容不应算作丢失 |
+
+**复算题**　将 `resume` 的每次接收量改为 2,048，保持起始可用空间 8,192 和文件长度 20,003。程序的五次循环上限也需要修改。第一轮后还差 11,811 字节，接下来五次各发 2,048，最后一次发 1,571。共需七次发送，最后一轮结束时尚有 7,715 字节等待读取。

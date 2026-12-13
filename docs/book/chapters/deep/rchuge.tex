@@ -1,0 +1,33 @@
+\section{只请求一个字节，为什么 RSS 跳到 512}
+
+把前面堆实验的第一步换成 \code{mm\_mmap\_huge(m,1,RW)}。\code{huge} 得到基址 $B=$ \code{0x50000000}，区域长度按 2 MiB 向上取整。选择一个远离起点的地址 \code{0x50123456} 模拟写缺页，检查翻译结果相对于物理基址的差。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+huge level=1 bits=d7 offset=123456 rss=512 rmap=0
+all bits=d3 splits=0
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{不靠模拟器，自己走一遍页表}
+
+Sv39 的普通低地址可按三个九位索引和十二位页内偏移分解。先按普通页计算，稍后就能看见硬件提前停下来的位置。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+字段 & 位号 & 取值 & 在本次翻译中如何使用 \\
+\midrule
+VPN[2] & 38 至 30 & \code{0x001} & 根表第 1 项指向中间表 \\
+VPN[1] & 29 至 21 & \code{0x080} & 中间表第 128 项已经是叶项 \\
+VPN[0] & 20 至 12 & \code{0x123} & 不再查表，作为大页偏移高九位 \\
+页内偏移 & 11 至 0 & \code{0x456} & 保留低十二位 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+若物理基址为 $P$，结果就是 $P+291\times4096+$ \code{0x456}，恰好比 $P$ 大 \code{0x123456}。低二十一位都来自原地址，物理基址也必须按 2 MiB 对齐。伙伴系统分配九阶块，一次得到 $2^9$ 张连续基本页。RSS 按基本页数增加，即使只触碰了一个位置。
+
+大页路径没有为这 512 张页逐个登记匿名反向映射，因而 \code{rmap=0}。先前的小页回收实验不能直接外推到这段区域。看见常驻量很大时，还要问当前扫描器能找到其中多少页。
+
+探针先断言同时请求写和执行会被拒绝，再把完整 2 MiB 改成只读。\code{d7} 变为 \code{d3}，异或结果是 \code{0x04}，只去掉 W 位。一项权限足以覆盖整个请求，所以拆分计数仍为零。

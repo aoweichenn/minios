@@ -1,0 +1,49 @@
+\section{从内存快照反推一条指令}
+\label{sec:bytes}
+如果调试器只能显示十六进制，怎样知道程序刚才读到了什么？先做一次逆向推算。沿用上文的 \code{leaf}，把一个 64 位数放在栈上，再让三条指令读取同一段内存。以下地址是手算示例，下一章再用编译器生成的指令验证这套方法。
+
+\begin{center}
+\begin{tikzpicture}[x=1.81cm,y=1cm]
+\foreach \i/\addr/\data in {0/98/5C,1/99/13,2/9A/22,3/9B/80,4/9C/00,5/9D/00,6/9E/00,7/9F/00}{
+  \node[font=\ttfamily\footnotesize,text=SlateText] at (\i,.62) {DF\addr};
+  \node[memcell,minimum width=1.81cm,fill=SoftBlue] at (\i,0) {\large\data};
+}
+\draw[draw=AccentBlue,very thick] (-.48,-.50) -- (3.48,-.50);
+\node[anchor=west,font=\small] at (3.55,-.50) {低 32 位，位 31 为 1};
+\draw[draw=DarkGreen,very thick] (-.48,-1) -- (7.48,-1);
+\node[font=\small] at (3.5,-1.36) {完整 64 位，位 63 为 0。地址上半部均为 \texttt{0x8026}};
+\end{tikzpicture}
+\end{center}
+
+\textbf{先算地址，再解释内容。} \code{fp} 为 \code{0x8026DFA0}，所以 \code{-8(fp)} 指向左边第一个格子。低地址放低位，四字节的数值为
+\[
+  \texttt{0x5C}+2^8\cdot\texttt{0x13}+2^{16}\cdot\texttt{0x22}
+  +2^{24}\cdot\texttt{0x80}=\texttt{0x8022135C}.
+\]
+此时还不能把结果写进 64 位寄存器。需要知道是哪一条加载指令。请先盖住下表右边两列，试着写出结果的高八位十六进制数。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{lclX}
+\toprule
+指令 & 读取字节数 & 目标寄存器的完整值 & 高位从哪里来 \\
+\midrule
+\code{lw t0,-8(fp)} & 4 & \code{0xFFFFFFFF8022135C} & 复制位 31，称为符号扩展 \\
+\code{lwu t0,-8(fp)} & 4 & \code{0x000000008022135C} & 高 32 位补零 \\
+\code{ld t0,-8(fp)} & 8 & \code{0x000000008022135C} & 直接读入后四个字节 \\
+\bottomrule
+\end{tabularx}\end{center}
+
+后两次读出的结果一样，能用 \code{lwu} 恢复返回地址吗？把地址 \code{0x8026DF9C} 中的字节改成 \code{01}，\code{ld} 的结果就变成 \code{0x000000018022135C}，\code{lwu} 的结果不变。用一次相等来推断两条指令等价，会让程序在搬到另一个地址区间后才暴露错误。
+
+\subsection{同样写着减八，为什么会差 56 字节？}
+汇编的偏移量按字节计。下面两种写法只计算地址。假设 \code{p} 指向一个足够大的 \code{uint64\_t} 数组内部，\code{raw} 存着相同的数值地址。
+\begin{lstlisting}[language=C++]
+uintptr_t raw = reinterpret_cast<uintptr_t>(p);
+auto a = raw - 8;                        // 0x8026DF98
+auto b = reinterpret_cast<uintptr_t>(p - 8); // 0x8026DF60
+\end{lstlisting}
+整数减法减去 8，指针减法跳过 8 个元素。两者相差 $8(8-1)=56$ 字节。读栈回溯代码时，先找 \code{fp} 的声明。若它是数值地址，\code{fp - 8} 指前一个八字节槽。若先转成 \code{u64*}，退一个槽就应写 \code{p - 1}。真实栈内存还受对齐、对象生命周期和平台 ABI 约束，上例只用于说明缩放规则。
+
+\begin{labbox}{用三种宽度检查一个槽位}
+在下一章的 \code{kmain} 建好栈帧后暂停。用 \code{x/8bx \$s0-8}、\code{x/2wx \$s0-8} 和 \code{x/gx \$s0-8} 观察同一地址。先从八个字节拼回返回地址，再用 \code{x/i} 查看该地址的指令。若调试器停在函数第一条指令上，先找出哪条指令才把本帧地址写进 \code{s0}。到那一刻之前，\code{s0} 还是调用者的值。
+\end{labbox}

@@ -1,0 +1,31 @@
+\section{同一段大页映射里，为什么同时出现 L0 和 L1}
+
+\code{fallback} 改变操作顺序。先申请连续 4 MiB 的大页区域，在任何缺页发生前把第二张基本页改为只读。此时存在三个区域，尚无数据页。记 $M=2$ MiB，$p=4096$ 字节。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+相对基址的范围 & 权限 & 能否独自容纳一个对齐的大页 \\
+\midrule
+$[0,p)$ & 可读写 & 长度只有一页 \\
+$[p,2p)$ & 只读 & 长度也只有一页 \\
+$[2p,2M)$ & 可读写 & 起点不对齐，但后半段 $[M,2M)$ 完整落在区域里 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+按 $0,p,2p,M$ 的顺序访问。对每个地址 $v$，内核先把它向下取整到大页边界 $g$。只有当 $g\ge\text{start}$ 且 $g+M\le\text{end}$ 时，才会尝试申请九阶块。这两个条件必须由包含当前地址的同一个 VMA 满足。
+
+第三次最容易误判。右侧区域足够长，\code{VM\_HUGEPAGE} 也确实还在，可是向下对齐的结果落在左侧区域。若把整个大页映成可写，就会把中间那一页刚设置的只读权限也覆盖掉。到第四次访问时，候选范围完全落在右侧区域内，大页分配才有机会成功。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+levels=0/0/0/1 bits=d7/d3/d7/d7 hint=1 demand=3 huge=1 splits=0 rss=515 rmap=3
+\end{lstlisting}
+\end{minipage}\par
+
+前三次分别从 L0 取到叶项，最后一次从 L1 取到叶项。没有任何已经存在的大页被拆掉，故拆分数为零。三张普通页走匿名登记路径，加上一张大页，恰好得到 $3+512=515$ 张常驻基本页。
+
+\begin{labbox}{区分两类退回小页的原因}
+先检查候选区间是否被当前 VMA 完整包含，再检查九阶分配是否成功。前者不满足时，即便伙伴系统还有六十个大页单位也无济于事。本实验故意制造的是范围限制，没有模拟物理内存碎片导致的分配失败。
+\end{labbox}

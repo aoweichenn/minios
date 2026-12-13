@@ -1,0 +1,103 @@
+\section{让一个 20,003 字节的文件在五次通知里发完}
+\label{sec:resumeio}
+
+把三个问题连起来。文件发送循环要记住下一次从哪里取，TCP 要限制本轮还能收下多少，事件循环要知道何时重新尝试。前面分别验证过每一层，现在看三层的约定能否衔接起来。
+
+本实验使用第九章 \code{credit} 的窗口实验代码。可以先运行 \code{git diff lesson-07 lesson-08 -- kernel/net}，两个标签的该目录没有差异。脚本复用 \code{book\_net.py} 中的 \code{install\_credit}，再对其中两份副本分别改变轮询和通知路径。没有把这些改动写进原始课程标签。
+
+\subsection{一个可以随时暂停的发送循环}
+
+文件长度刻意取为 20,003，既不是页大小的倍数，也不是每次读取量的倍数。先将内容写入文件，文件自身偏移停在 20,003。另设一个从零开始的发送位置 \code{pos}。发送套接字登记 \code{EPOLLOUT | EPOLLET}，标签 91。对端每次取走 3,000 字节，最后才读走剩余部分。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u64 pos = 0;
+usize consumed = 0;
+// When tag 91 is reported:
+isize sent = sendfile(c, src, &pos, sizeof(bytes) - pos);
+if (pos < sizeof(bytes)) {
+    // Controlled peer makes room after the sender stops.
+    read(s, received + consumed, 3000);
+    consumed += 3000;
+}
+\end{lstlisting}
+\end{minipage}
+
+上面压缩了控制流。实际程序每轮检查发送进度，结束后逐字节核对内容。若尚未到末尾，还会立刻试写一字节，要求返回零且 \code{pos} 不动，随后才让接收者读。这样可以判断发送为何停止。每次只在收到新的事件后继续，不靠忙等不断重试。
+
+\subsection{第一轮只限制实际发送量}
+
+\begin{lstlisting}
+python3 scripts/book_events.py resume
+[resume] sent=8192 pos=8192 buffered=8192 mask=4
+[resume] stalled pos=8192 mask=4 ready=0
+[resume] read=8192 pending=11811 file=20003
+\end{lstlisting}
+
+初始的可写位来自 ADD 的第一次探测。发送 8,192 字节后，对端窗口为零，试写确实不再有进度。\code{mask=4} 却宣称可写。回看第九章的 \code{sock\_fops\_poll}，它只检查状态是不是 Established，根本没有检查窗口。
+
+接收者随后取走 3,000 字节，带新窗口的 ACK 同步回到发送者。此刻它确实又能写，可候选表还是空的。第一次 ET 报告之后没有主动回队。程序记录 \code{stalled} 后退出发送循环，先核对接收者已取走的前缀和环里剩余内容合起来正好 8,192 字节。\code{pending=11811} 表示尚未发送的文件尾部。文件自身的偏移仍在最初写完文件时的 20,003。
+
+\subsection{第二轮让查询返回真实的可写条件}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (s->tcp_state == TcpState::Established) {
+    const u32 flight = s->snd_nxt - s->snd_una;
+    if (flight < s->cwnd && flight < s->peer_win)
+        events |= fs::POLLOUT;
+}
+\end{lstlisting}
+\end{minipage}
+
+比较第九章发送前的检查。只要在途量已经达到任一个上限，\code{sock\_send} 就要停下。轮询函数现在使用同样的条件，回答至少还能不能接受一个正文字节。对照结果第一行的 \code{mask} 变成了 0，第二行仍然停下。
+
+\begin{lstlisting}
+[resume] sent=8192 pos=8192 buffered=8192 mask=0
+[resume] stalled pos=8192 mask=4 ready=0
+[resume] read=8192 pending=11811 file=20003
+\end{lstlisting}
+
+这次可写布尔值确实完成了 $0\to1$ 的变化。\code{epoll\_wait} 却不遍历所有文件寻找这个变化。\code{poll} 的计算写得再准确，也只有等到有人调用它才起作用。这条输出与前面的 \code{modes} 实验恰好互补。管道的可读位没有从 0 变成 1 也能收到通知，套接字的可写位从 0 变成 1 却可以没有通知。
+
+\subsection{第三轮在窗口重新打开时发出通知}
+
+在确认号可以接受的分支，先记下旧的对端窗口，保存新窗口。如果它刚从零变成了非零，就给 \code{wake\_events} 增加可写位。沿用原有 \code{tcp\_input} 在锁外执行通知的路径。这里窗口更新可能与上一份 ACK 具有完全相同的确认号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (acceptable) {
+    const bool was_zero = exact->peer_win == 0;
+    exact->peer_win = ntohs(th->window);
+    if (was_zero && exact->peer_win != 0)
+        wake_events |= fs::POLLOUT;
+}
+\end{lstlisting}
+\end{minipage}
+
+接收者读走 3,000 字节没有接收新的网络字节，\code{rcv\_nxt} 自然不动。若把整个更新逻辑藏在“确认号严格推进”的判断内，这条通知仍然不会发生。回调只是把发送者登记放回候选队列，真正交付前还要用第二轮的 \code{poll} 再查一遍。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r r r X@{}}
+\toprule
+次数 & 发送前已读 & 本次发送 & 新位置 & 环占用 & 可写位 & 停下原因 \\
+\midrule
+1 & 0 & 8192 & 8192 & 8192 & 0 & 接收环满 \\
+2 & 3000 & 3000 & 11192 & 8192 & 0 & 接收环满 \\
+3 & 6000 & 3000 & 14192 & 8192 & 0 & 接收环满 \\
+4 & 9000 & 3000 & 17192 & 8192 & 0 & 接收环满 \\
+5 & 12000 & 2811 & 20003 & 8003 & 4 & 文件已到末尾 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+最后一行可以从两个方向验算。第四轮之后又腾出 3,000 个位置，但只剩 $20003-17192=2811$ 字节可发，因此剩下 189 个空位。收端还未读的量为 $20003-12000=8003$，也等于 $8192-189$。取走这 8,003 字节后，脚本把全部内容与输入数组逐字节比较。
+
+\begin{lstlisting}
+[resume] sent=2811 pos=20003 buffered=8003 mask=4
+[resume] read=20003 pending=0 file=20003
+\end{lstlisting}
+
+\begin{pitfallbox}{为什么不能据此宣称任意 TCP 连接都能恢复}
+本例是单核、单写者、按序即时确认的本机传输，在途量会及时回到零。一般网络上还可能因为拥塞窗口、发送缓冲区或未确认量的变化而从不可写转为可写，对端窗口并不一定经过零。通用实现要检查整个可写谓词的变化，还要处理丢失、重传、取消和并发关闭。三份副本只用来分离流量限制、当前状态与通知这三个责任。
+\end{pitfallbox}

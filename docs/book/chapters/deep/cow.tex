@@ -1,0 +1,77 @@
+\section{用两条写指令追到跨核失效}
+\label{sec:cowtrace}
+把程序停在第二次写入前。如果只给你 \code{a7=6}、\code{sepc=0x4000006e} 和 \code{stval=0x50001000}，能断定正在调用 \code{fork} 吗？本节把寄存器、页表和物理页放在同一条时间线上，再把时间线拆成两颗核，看看哪些结论还能成立。
+
+\subsection{从机器码恢复陷入现场}
+在 \code{lesson-05} 构建后用 \code{llvm-objdump -d build/user\_phase5.elf} 查看程序。下面保留原始下标 512，省略无关指令。重新编译后请按指令定位。
+\begin{lstlisting}
+4000004c: 00000073  ecall              # mmap
+40000054:           mv   a3, a0
+40000066:           lui  a6, 0x1
+40000068:           li   a7, 0x6
+4000006a:           add  a6, a6, a3
+4000006c:     e29c  sd   a5, 0(a3)
+4000006e: 00e83023  sd   a4, 0(a6)
+40000078: 00000073  ecall              # fork
+4000007c:           bltz a0, ...
+\end{lstlisting}
+\code{a3} 保存映射起点。\code{lui} 把 1 移到第 12 位，故 \code{a6} 比 \code{a3} 多 4096。第一条写的编码末两位是 00，反汇编器把压缩指令也显示成 \code{sd}。第二条末两位是 11，这里为四字节指令。编译器早已把下一次调用号装进 \code{a7}。区分陷入原因要先读 \code{scause}。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+\code{sepc} & 原因码 & 要核对的值 & 成功处理后，下一条用户指令在哪里 \\
+\midrule
+\code{4000006c} & 15 & \code{stval=50000000} & 同址。重试后才到 \code{4000006e}。\\
+\code{4000006e} & 15 & \code{stval=50001000} & 同址。重试后才到 \code{40000072}。\\
+\code{40000078} & 8 & \code{a7=6} & 父子均从 \code{4000007c} 继续。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+注意最后一行的顺序。\code{kernel/proc/syscall.cpp} 先把帧内 \code{sepc} 加 4，\code{fork\_current\_task} 再把这份帧复制到子栈。子帧 \code{regs[10]} 置零，父帧由分发器写入子 PID。若把加 4 挪到复制之后且只改父帧，子进程一返回就会重新执行 \code{ecall}。试着只根据这两份栈内存解释，为什么一次调用能有两次返回。
+
+\subsection{把首页的每个引用和每一位都记到账上}
+执行 \code{python3 scripts/book\_labs.py 05}。补丁在成功建立映射后记录需求分页，在 COW 分支记录修改前的引用计数与替换前后的物理地址。这里摘取原下标的一次运行。
+\begin{lstlisting}
+[lab] demand va=50000000 pa=87e44000
+[lab] demand va=50001000 pa=87e2c000
+[lab] refs=2 pa=87e44000 -> 803b8000 copy flags=d7
+[lab] refs=1 pa=87e44000 -> 87e44000 reuse flags=d7
+\end{lstlisting}
+给首页原物理页起名 $P$，复制所得页叫 $Q$。假设只有父子进程持有这页。在 \code{user/phase5\_test.cpp} 里父进程调用 \code{wait(child\_pid)}。子进程先写，父进程等子进程退出并回收其地址空间后才写。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{X l l c c}
+\toprule
+稳定点 & 子进程叶项 & 父进程叶项 & $P$ 引用 & $Q$ 引用 \\
+\midrule
+父进程首次成功写入 & \multicolumn{2}{l}{仅父进程有 $P$，低位 \code{0xd7}} & 1 & 0\\
+克隆成功，尚未写入 & $P$ \code{0x1d3} & $P$ \code{0x1d3} & 2 & 0\\
+子进程写，故障处理完成 & $Q$ \code{0xd7} & $P$ \code{0x1d3} & 1 & 1\\
+父进程回收子地址空间 & 已销毁 & $P$ \code{0x1d3} & 1 & 0\\
+父进程再写，故障处理完成 & 已销毁 & $P$ \code{0xd7} & 1 & 0\\
+\bottomrule
+\end{tabularx}
+\end{center}
+按第 4 章的方法，$P$ 的页号为 \code{0x87e44}，左移 10 位是 \code{0x21f91000}。原始叶项 \code{0x21f910d7} 的低位是 V、R、W、U、A、D。\code{clone\_user\_cow} 清掉第 2 位 W，设置第 8 位软件标记 COW，结果是 \code{0x21f911d3}。CPU 只根据被撤销的写权限引发异常。内核还要核对 VMA 允许写且 PTE 带 COW，才可以恢复写权。若原来映射的是只读代码，克隆时本来就没有 W，自然也不会获得这个升级凭证。
+
+沿 \code{kernel/mm/vma.cpp} 的 \code{do\_page\_fault} 再算一遍。子进程拿到新页时可以省掉清零，因为 \code{memcpy} 将覆盖整页。在拷贝完成前，必须让旧页仍有引用。安装新页后才交还子进程对旧页的引用。父进程随后看到 1，无须再搬 4096 字节。两次写保护异常只产生一次数据复制。父进程的 \code{cow=1} 只统计父进程。把下标改为 511 后，第二条写落在页内偏移 \code{0xff8}，恰好写到 \code{0xfff} 为止，父进程 \code{faults} 从 2 变 1，\code{cow} 仍为 1。
+
+\subsection{换一种交错，能否复制两次}
+原程序有 \code{wait}，排除了这种执行。现在做一次思想实验，让父进程把写移到等待之前。父子各有自己的 \code{mm->lock}。子进程读到 2 后尚未归还引用，父进程也可能读到 2。两方各自分配、复制并替换叶项，最后两次 \code{put\_page} 令旧页计数从 2 变 1 再变 0。在这个交错中，峰值同时出现三张数据页。前表只描述串行次序。\code{Acquire} 加载计数能读到一个值，无法替读者预订“从此独占”的权利。要让就地升级成立，还须解释谁能够再取得引用，以及该路径与升级路径如何互斥。本实验的父子各自单线程，克隆持源地址空间锁，未引入额外的共享映射接口。
+
+\subsection{撤掉 W 之后，另一颗核还能写吗}
+设核 1 缓存着 \code{VA -> P, W=1}。核 0 已经在内存中把父子两份 PTE 都改成只读。如果核 1 在旧翻译上命中，它不需要再走页表，甚至不会进入缺页处理函数。于是子进程可以在没写过的情况下看见父进程后来的修改。引用计数全对，隔离仍然失败。
+
+按照\href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{RISC-V 特权架构的 SFENCE.VMA 规则}，这条指令只约束执行它的 hart。把协议拆成四步，分别检查具体实现。
+\begin{enumerate}
+\item 在页表锁保护下完成 PTE 修改，使这些写入在远端重新遍历之前可见。普通数据访问的排序与地址翻译缓存的失效各有职责。
+\item 让本核放弃过期翻译。\code{clone\_user\_cow} 成功返回前执行本地刷新。修改非叶项时，失效范围须覆盖整个受影响子树，规范建议地址操作数取 \code{x0}。
+\item 找全可能仍使用旧翻译的 hart。\code{mm\_clone\_cow} 调用 \code{tlb\_shootdown\_all}，后者再次刷新本地，遍历其他在线核构造掩码，交给 SBI 的 \code{remote\_sfence\_vma}。本课未按地址空间维护活跃核集合。
+\item 必须确认远端完成后，才能依赖旧权限已经消失。这里调用点未检查远程操作的返回结果。单页 COW 故障分支也只做了本地 \code{sfence\_vma\_addr}。若扩展到多个线程同时运行同一地址空间，还得让其他核放弃指向旧物理页的翻译。
+\end{enumerate}
+降权漏刷新会放行本应异常的写。原页原址升权漏刷新可能多报一次异常。换物理页漏刷新则连读到的内容都可能出错。三者在日志里未必都表现为缺页，统计缺页次数不足以判断协议是否正确。
+
+\begin{labbox}{用失败路径检查三张账}
+假设克隆第十页时 \code{map\_page} 失败。当前页刚做的 \code{get\_page} 由紧随其后的 \code{put\_page} 抵消。前九页由 \code{mm\_destroy(dst)} 经销毁子页表归还引用。父页上已经写入的 COW 标记不会沿原路全部撤销。父进程以后若遇到独占写故障，可以走就地升级。失败分支还绕过了成功尾部的刷新，审查时要把父页残留状态一并列出。
+
+第~\ref{sec:holes}~节再检查撤销映射的顺序。试着列出三种可以分别验证的证据，证明区间已撤销、叶项已摘除、旧物理页可以安全复用。
+\end{labbox}

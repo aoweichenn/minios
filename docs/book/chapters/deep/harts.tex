@@ -1,0 +1,113 @@
+\section{四个正在执行的处理器，哪一个是主核}
+\label{sec:harts}
+前几章里，寄存器窗口只有一组，看到 \code{sp} 就知道去哪里找栈。现在调试器里同时出现四条执行流，四个 PC 可能停在同一个循环。若有人递给你四份寄存器快照，你能指出它们是否共享一份页表，各自的栈有没有重叠，以及哪个 hart 正在负责派发任务吗？
+
+在本版仓库根目录执行以下命令。第一条按顺序启动双核和四核副本。第二条只跑四核，连续启动四次。脚本在 \code{lesson-03} 临时副本中编译，观测代码见 \code{docs/labs/smp/}。
+\begin{lstlisting}
+python3 scripts/book_smp.py
+python3 scripts/book_smp.py --harts 4 --repeat 4
+\end{lstlisting}
+探针运行在 \code{arch::smp::init} 之后、原课的并发自测之前。每个 hart 往专属记录里填数，主核等全部返回后才统一打印。这样既能避免字符相互穿插，也减少了由于争用控制台而发生的额外串行化。
+
+\subsection{先认清三种容易混用的编号}
+\code{hartid} 是硬件执行单元的标识。\code{cpu\_index} 是用来访问内核数组的下标。\code{boot} 是首先进入内核、负责初始化的那个执行者在本次启动中的编号。这里前两个数值相等，第三个却没有规定必须等于零。先看本机一次四核实验，地址采用十六进制。
+\begin{lstlisting}
+[start] boot=3 cpus=4 bottom=8020c000
+[cpu] i=0 tp=8020b000 sp=8020ffc0 top=80210000 satp=8000000000087e04 runs=3
+[cpu] i=1 tp=8020b040 sp=80213fc0 top=80214000 satp=8000000000087e04 runs=3
+[cpu] i=2 tp=8020b080 sp=80217fc0 top=80218000 satp=8000000000087e04 runs=3
+[cpu] i=3 tp=8020b0c0 sp=8021bf10 top=8021c000 satp=8000000000087e04 runs=3
+\end{lstlisting}
+这次先进入 \code{kmain} 的是 hart 3。若在发广播时写死“跳过编号 0”，就会漏掉一名真正的从核，同时错误地把自己算进去。重复实验中也出现过 hart 0 首先进入的情况。主核身份要从入口参数取得。碰到每次结果相同的机器，也只能说明那套环境的启动行为稳定。
+
+从 \code{kmain} 找到 \code{init\_percpu(hartid,hartid,boot\_stack\_top)}。再看 \code{smp::init}，它根据 DTB 解析出的 CPU 数目遍历 \code{0} 至 \code{cpu\_count-1}，跳过自己的 \code{boot\_hartid}，将目标 hart 的编号同时作为 \code{hart\_start} 的第一个参数和第三个参数。对照\href{https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-hsm.adoc}{SBI HSM 规范}，第一个选目标，第三个是传到目标 \code{a1} 的不透明值。此处选择让二者相等，是内核自己的决定。
+
+想象设备树里有四个 hart，编号为 0、2、4、6。若只记住总数 4，然后枚举 0 到 3，就会错误尝试 1 和 3，遗漏 4 和 6。即使改成按 ID 列表启动，还要查每个使用该值作为数组下标和栈偏移的地方。把硬件编号映射到紧凑的逻辑下标，是移植时应显式解决的问题。实验脚本只支持本课编号连续的配置。
+
+\subsection{逐个验证栈的起止地址}
+从日志读出 \code{\_\_boot\_stack\_bottom=0x8020c000}。设 $B$ 为这个起点，$S=16384$，第 $i$ 个 hart 的栈可用字节区间和初始栈顶分别为
+\[
+ [B+iS,\ B+(i+1)S),\qquad sp_{\rm initial}=B+(i+1)S.
+\]
+这次 \code{sp} 是执行 \code{sample} 时采到的值，位于已进入函数若干次之后。将各个 \code{top} 减去 \code{sp}，可以计算当前栈顶相对初值的位移。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r l l l r X}
+\toprule
+hart & 最低地址 & 初始栈顶 & 当前 \code{sp} & 位移 & 路径 \\
+\midrule
+0 & \code{8020c000} & \code{80210000} & \code{8020ffc0} & 64 & 从核 \\
+1 & \code{80210000} & \code{80214000} & \code{80213fc0} & 64 & 从核 \\
+2 & \code{80214000} & \code{80218000} & \code{80217fc0} & 64 & 从核 \\
+3 & \code{80218000} & \code{8021c000} & \code{8021bf10} & 240 & 主核 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+主核通过 \code{kmain} 进入实验，从核通过 \code{secondary\_main} 的工作循环执行同一函数。两条调用路径不同，故栈深可以不同。若更换编译器、内联选项或增加一个局部数组，表中数字就可能变化。不要用“栈深 240”识别主核。也不要拿当前位移当作最坏栈用量。一次陷入还要增加至少一个 288 字节的整数寄存器帧和处理路径自己的函数帧。
+
+注意核 0 的初始栈顶恰好等于核 1 的最低地址。栈顶作为半开区间右端点，第一次压栈要先向下移动。若某段手写汇编在入口先把值写到 \code{0(sp)} 再减 \code{sp}，这个错误可能暂时不会影响本核，另一个核却已经失去对那几个字节的独占权。
+
+\subsection{相邻 64 字节的 tp 指向哪里}
+\code{current\_cpu()} 读取 \code{tp} 并将数值解释为 \code{PerCpu*}。本课的控制块包含四个 64 位整数和一个指针，实际字段共 40 字节。结构体的对齐约束为 64，数组中相邻元素的间距为 64。核 3 的指针可由第一个地址独立推出。
+\[
+ \mathtt{0x8020b000}+3\times64=\mathtt{0x8020b0c0}.
+\]
+从寄存器能定位控制块，从控制块又能取到该核的栈顶、嵌套深度与当前任务指针。软件调试时把这三项交叉核对。若 \code{tp} 指向 1 号槽而 \code{sp} 落在 2 号栈，程序甚至可能继续运行，但随后取本核状态、统计中断嵌套和寻找当前任务都可能落到另一个执行者身上。
+
+最后核对四个 \code{satp}。它们的模式、ASID 和根页号都一致，根表地址为 \code{0x87e04000}。共享根表意味着其中一核修改叶子时，其他核下次重新走表也会遇到那个修改。它不意味着四个执行者共享同一份地址翻译缓存。稍后的跨核翻译实验就建立在这个区别上。
+
+\begin{labbox}{双核根表为什么可能比四核低一页}
+双核和四核两次启动的 DTB 都从 \code{0x87e00000} 开始，长度分别为 10319 与 12383 字节。三整页能容纳 12288 字节，四核版恰好多出 95 字节，因此分别保留三页和四页。两次 \code{satp} 的低位分别为 \code{0x87e03} 和 \code{0x87e04}，对应保留区之后的第一张页。变化来自启动内存布局。四个核仍在共享同一张根表。
+\end{labbox}
+
+\section{从核怎么知道有一轮新工作}
+\label{sec:dispatch}
+\code{hart\_start} 返回成功只说明启动请求成功发起。目标核从哪一刻开始能接收任务，取决于它自己的入口执行到哪里。把“已发启动请求”“已经具备工作环境”“完成这轮任务”分别放在时间线上，才不会把几个名字相似的计数混成一件事。
+
+\subsection{先发布上线状态，再汇总人数}
+\code{secondary\_main} 先绑定 \code{tp}、启用共享页表、安装陷入向量、初始化中断上下文，然后用 Release 存储写 \code{g\_cpu\_online[cpu\_index]}，再用 AcqRel 递增 \code{g\_online\_count}。主核在一段有期限的等待中用 Acquire 读取人数。若只关心某一核，仍然可以检查它的单独状态位。
+
+考虑一个确定的反例。四核机器上 0、1、3 已上线，2 迟迟没有上线。总数等于 3。若循环上界是 \code{online\_cpus()}，遍历 0、1、2，并对每个编号检查 \code{is\_online}，即使成功跳过了 2，也仍然漏掉 3。这是集合被错误还原的问题，给计数使用更强的内存序也不会改变遍历范围。原课多个函数假定全部目标都成功启动且编号连续。探针在进入实验之前检查实到人数，避免拿不完整的集合做证明。
+
+\subsection{一个函数指针不够，为什么还要一代一代地编号}
+任务派发用三个共享字段。\code{g\_secondary\_fn} 说明调用谁，\code{g\_dispatch\_gen} 标识第几轮，\code{g\_done\_count} 表示有多少个从核完成。下面略去无从核时的分支，保留原课的内存序。
+\begin{lstlisting}
+boot:
+    done.store(0, Release)
+    fn.store(sample, Release)
+    gen.fetch_add(1, SeqCst)
+
+secondary:
+    g = gen.load(Acquire)
+    if g != last_gen:
+        last_gen = g
+        f = fn.load(Acquire)
+        if f != nullptr: f(cpu_index)
+        done.fetch_add(1, AcqRel)
+\end{lstlisting}
+设主核连续三轮都要求执行 \code{sample}。若只在函数指针改变时执行，第二、第三轮将被当成同一份工作。引入代数后，读到 1、2、3 分别说明发生了三次发布。每颗从核保留自己的 \code{last\_gen}，避免在轮询中重复执行同一轮。
+
+脚本的 \code{all(sample)} 先发布给从核，再由主核直接执行一次，最后等待从核全部完成。四核时，\code{done} 达到 3 就够，不能等到 4。从核各写自己的 \code{rows[i]}，每次只把自己的 \code{runs} 加一。最后每行都应是 3。若只看到总数 12，就无法排除某核执行四次、另一核只执行两次的情况。
+
+\subsection{最后一个完成者怎样替前两个传递结果}
+每个从核写 \code{rows[i]} 时没有给所有字段加原子标记。读写正确性依赖于主核等到本轮所有从核完成。设三次完成操作按 \code{done} 的修改顺序依次为 $D_1,D_2,D_3$。参与的核号不一定是 1、2、3。
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\foreach \i/\x in {1/1.5,2/5.1,3/8.7}{
+ \node[kernnode,minimum width=2.7cm] (w\i) at (\x,1.35) {写专属记录};
+ \node[hwboxnode,minimum width=2.7cm] (d\i) at (\x,0) {$D_{\i}$\\AcqRel};
+ \draw[vecarrow] (w\i)--(d\i);
+}
+\node[usernode,minimum width=2.8cm] (end) at (12.6,0) {主核读到 3\\Acquire};
+\draw[vecarrow] (d1)--(d2);
+\draw[vecarrow] (d2)--(d3);
+\draw[vecarrow] (d3)--(end);
+\end{tikzpicture}
+\end{center}
+一次原子读改写从同一原子对象的前一项修改取值。$D_2$ 取到 $D_1$ 写的 1，再写 2。它的获取部分接住 $D_1$ 的发布，发布部分又可被 $D_3$ 接住。主核最后读到 3，能够沿这条链回到三份普通记录的写入。每个从核都只写自己那份记录，同一轮的写者之间没有争夺同一个普通字段。
+
+另一方向也要成立。若主核要在下一轮复用这些槽，就必须先完成本轮读取，之后再发布新代数。从核读到新代数再写下一轮结果，才不会踩上仍在读取上一轮的主核。相关规则可对照\href{https://eel.is/c++draft/atomics.order}{C++ 原子操作顺序}中的读改写与发布获取语义。
+
+\begin{pitfallbox}{这个派发器没有排队能力}
+假设主核发第 7 轮后未等待就发第 8 轮。一个慢核的 \code{last\_gen} 仍是 6，下一次读到 8，只会调用一次当前函数。一个快核刚做完第 7 轮，却可能在主核清零之后才递增 \code{done}，使第 8 轮看似提前完成。把所有操作都改成最强内存序仍允许这个顺序。要允许多轮同时在途，必须让每条工作与对应的完成标识建立配对，或提供真正的队列。本课调用者用“一轮完成后才发布下一轮”来维持约束。
+\end{pitfallbox}

@@ -1,0 +1,196 @@
+\section{只多登记一个字节，子进程多一张页吗}
+\subsection{让预测落在一个具体的边界上}
+把映射扩大到八张连续虚拟页，从第零页编到第七页。登记起点取相对映射基址的第 4095 字节，恰好落在第零页最后一个位置。第一轮长度为一，第二轮长度为二。两轮分别保留登记和提前注销，合起来是四次独立启动。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork_span.py --linux "$IMAGE" --range 4095 1
+python3 scripts/book_fork_span.py --linux "$IMAGE" --range 4095 2
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\name in {0/4093,2/4094,4/4095,6/4096,8/4097,10/4098}{
+\node at (\x+1,1.55) {\name};
+\draw[NavyMid] (\x,0) rectangle +(2,1);
+\draw[NavyMid] (\x,-1.6) rectangle +(2,1);}
+\fill[SoftAmber] (4.04,.04) rectangle (5.96,.96);
+\fill[SoftAmber] (4.04,-1.56) rectangle (5.96,-.64);
+\fill[SoftGreen] (6.04,-1.56) rectangle (7.96,-.64);
+\node at (5,.5) {登记};
+\node at (5,-1.1) {登记};
+\node at (7,-1.1) {多一字节};
+\draw[DarkRed,very thick] (6,1.15)--(6,-1.85);
+\node[anchor=east] at (-.3,.5) {长度 1};
+\node[anchor=east] at (-.3,-1.1) {长度 2};
+\node at (3,-2.15) {第零页};
+\node at (9,-2.15) {第一页};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中每个方框只有一个字节。长度一的区间是 $[4095,4096)$，右端点不属于区间。长度二的区间是 $[4095,4097)$，两侧各有一个字节。如果内核按被触及的基页判断，前者多一张子页，后者多两张。若它只看向量起点，两者应该完全相同。
+
+若没有 Linux 镜像，直接打开 \code{docs/labs/fork/span.txt}。每四行是一份记录，依次列出实验参数与掩码、父页数组、子页数组和数据校验。先遮住第一行的结果字段，从两行物理地址自己推导答案。
+
+\subsection{在子进程的第一条分支目标指令前停下}
+两页实验曾在子进程读过 A 之后才做第一次观察。\code{span.S} 把停止位置提前，选在区分父子的 \code{beqz} 指向的第一条指令。该程序的子进程从此处开始只读。断点在指令执行前命中，此时它还没有遍历任何一张目标页。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=46,lastline=67,caption={相同的退出码协议，父进程只有等待完成后才能到 parent\_back}]{../labs/fork/span.S}
+\end{minipage}\par
+
+
+第一次在 \code{before\_fork} 暂停，记录父页数组与可写位。第二次在 \code{child\_scan} 暂停，读子根以及先前保留的父根。最后一次在 \code{parent\_back} 暂停，再确认父进程仍映射最初那八张页。在保留登记的版本里，注销发生在这个停点之后。
+
+新版本把 \code{s1} 用作整段区域的尾后地址。脚本相应地检查 $s1-s0=32768$。沿用上一组 \code{s1=s0+4096} 的断言会把正确运行误报为失败。读汇编时，\code{s1} 是一个被保存的通用寄存器，它代表哪一个业务对象取决于当前程序给它赋了什么值。
+
+\subsection{用每个字的序号检查整片内存}
+主程序从 \code{s0} 开始，以八个字节为步长向前写，第一个字为 1，最后一个字为 4096。没有使用全零、全一或各页相同的重复花纹。这样才能在页内和页间都发现错位。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=15,lastline=24,caption={填满整个 32 KiB 区间}]{../labs/fork/span.S}
+\end{minipage}\par
+
+
+设页号 $i$ 从零开始，页内第 $j$ 个八字节也从零开始。每页有 512 个位置，所以期望值为
+\[
+    v(i,j)=512i+j+1,\qquad 0\le i<8,\quad 0\le j<512.
+\]
+
+\begin{center}\small
+\begin{tabular}{r r r r r}
+\toprule
+页号 & 页首字节偏移 & 第一个字 & 最后一个字 & 下一页首值 \\
+\midrule
+0 & 0 & 1 & 512 & 513 \\
+1 & 4096 & 513 & 1024 & 1025 \\
+2 & 8192 & 1025 & 1536 & 1537 \\
+5 & 20480 & 2561 & 3072 & 3073 \\
+7 & 28672 & 3585 & 4096 & 无 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+登记偏移 4095、长度二时，覆盖的是第 512 个字的最后一个字节和第 513 个字的第一个字节。登记本身没有改变这两个字。把页分离时需要保留整页中已经存在的所有内容。子进程从第一个字一直核对到最后一个字，远远超过登记范围。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=78,lastline=90,caption={每个值都必须匹配对应的位置}]{../labs/fork/span.S}
+\end{minipage}\par
+
+
+子进程检查的是内容。脚本检查的是开始检查内容之前的映射。即使内核给八页都创建了内容正确的私有副本，用户比较也会全部通过，页表比较却能指出额外工作。若页表关系正确而复制内容残缺，则会由退出状态暴露问题。
+
+\subsection{把八张页压成四个可独立校验的数}
+八张页的状态正好可以用一个八位掩码表示。约定最低位对应第零页，第七位对应最高地址那一页。日志中按两位十六进制输出。看到 \code{03}，先读成“第零、第一页”，不要直接当成三张页。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+字段 & 第 $i$ 位何时置一 & 数据来源 \\
+\midrule
+\code{cover} & 登记字节区间与第 $i$ 页有交集 & 由起点和长度计算 \\
+\code{diff} & 父子第 $i$ 项指向不同物理页 & 同一暂停窗口的两组地址 \\
+\code{child\_w} & 子进程第 $i$ 项允许写 & 子页表的 W 位 \\
+\code{parent\_w} & 父进程第 $i$ 项允许写 & 父页表的 W 位 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+当前样本的工作假设是，保留登记时四个掩码相等。提前注销时，\code{cover} 仍然描述原来的登记区间，其余三个应为零。把四者分开计算和输出，可以区分区间选错、数据页已经分离但权限不对，以及仍在共享却意外保留写权限等情况。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=Python,firstline=21,lastline=29,caption={遍历八次，保留逐页物理地址和可写位}]{../../scripts/book_fork_span.py}
+\end{minipage}\par
+
+
+\code{len(set(pages))} 的检查利用本程序已经给八张页写过不同数据的前提。若把它照搬到第 18 章先读未写的匿名区，共享零页会使同一进程的多个目标地址指向同一物理页，那时这条断言就错了。
+
+\subsection{先不看掩码，逐行算出两页差异}
+以下只取 \code{span.txt} 中 \code{start=4095 len=2} 的保留登记组。物理页号为方便核对，仍按页首物理地址显示。横向看每一行，纵向保持虚拟页顺序。切勿先给物理页排序，排序会把决定区间位置的下标关系破坏掉。
+
+\begin{center}\small
+\begin{tabular}{r l l l}
+\toprule
+虚拟页 & 父进程 PA & 子进程 PA & 对 \code{diff} 的贡献 \\
+\midrule
+0 & \code{0x8109e000} & \code{0x81095000} & \code{0x01} \\
+1 & \code{0x8109d000} & \code{0x81094000} & \code{0x02} \\
+2 & \code{0x8109c000} & \code{0x8109c000} & 0 \\
+3 & \code{0x8109b000} & \code{0x8109b000} & 0 \\
+4 & \code{0x8109a000} & \code{0x8109a000} & 0 \\
+5 & \code{0x81099000} & \code{0x81099000} & 0 \\
+6 & \code{0x81098000} & \code{0x81098000} & 0 \\
+7 & \code{0x81097000} & \code{0x81097000} & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+按位或得到 \code{0x03}。父进程与子进程分别有八张可达数据页，合并去重后是十张。六张共享，四张只属于一方。增加的两张正好对应登记涉及的两页。额外数据页容量为 $2\times4096=8192$ 字节。
+
+现在翻到下一份提前注销的记录。仍然是 \code{cover=03}，其余三个字段全部为零。两边对应位置的页号相等，联合后只有八张不同物理页。此时子进程还没有开始核对 4096 个字。用这一份相邻对照，就能把“单纯有过登记”和“创建时仍维持登记”分开。
+
+
+\begin{pitfallbox}{同一行不同，是否一定多了一张页}
+如果子进程的第零项误指向父进程的第三页，第零项比较也会不同，但系统没有因此多一张数据页。脚本还检查每个新地址都不在完整父数组中，并要求子数组内部无重复。这样 \code{diff} 的置位数才可以用作本组额外数据页数。
+\end{pitfallbox}
+
+
+\subsection{手工推导区间的通式}
+设页大小为 $P$，登记起点距对齐区域开头 $s$ 字节，长度 $n>0$。从半开区间 $[s,s+n)$ 推导。第 $i$ 页的范围是 $[iP,(i+1)P)$。两个半开区间有公共字节，等价于双方的起点各自小于对方的终点。
+\[
+             s < (i+1)P \quad\land\quad iP < s+n .
+\]
+这就是在线脚本遍历八页时采用的判断。注意两个关系都是严格小于。若把后者改为小于等于，右端点恰好落在下一页开头时，就会错误地把下一页算进来。
+
+还可以完全不遍历，直接求出最后一个被覆盖的字节。由此得到首尾页和总页数。
+\[
+ i_0=\left\lfloor s/P\right\rfloor,\quad
+ i_1=\left\lfloor(s+n-1)/P\right\rfloor,\quad
+ m=i_1-i_0+1.
+\]
+从最低位开始造出连续 $m$ 个 1，再向左移动 $i_0$ 位，就得到覆盖掩码。以 $s=8200,n=12280$ 为例，末字节是 20479，首尾页为 2 和 4，得到二进制 \code{00011100}。若长度再多一，末字节变成 20480，第五页第一次进入，掩码变成 \code{00111100}。
+
+
+\begin{labbox}{把纸面公式搬回 C++}
+先验证起点没有越过区域末端，再检查长度是否为零、是否超过“总长度减起点”。这样可以在做加法之前排除越界。构造固定位宽的掩码时，如果连续位数恰为整数宽度，不能直接把 1 左移整个宽度。可以对全覆盖单独处理，或选用足够宽的中间类型。当前脚本使用 Python 整数。
+\end{labbox}
+
+
+\subsection{十个区间与二十次独立启动}
+运行完整扫描。下表汇总保存的二十份记录，每行配对一次保留和一次提前注销。\code{diff} 列使用十六进制，页数列用十进制。每一次在子进程第一条分支目标指令之前都核对父子两份页表，随后核对完整内容与退出状态。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork_span.py --linux "$IMAGE"
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabular}{r r l c c r}
+\toprule
+起点 & 长度 & 覆盖页号 & 保留时差异 & 注销后差异 & 多出的页数（保留） \\
+\midrule
+0 & 1 & 0 & \code{01} & \code{00} & 1 \\
+4095 & 1 & 0 & \code{01} & \code{00} & 1 \\
+4095 & 2 & 0、1 & \code{03} & \code{00} & 2 \\
+4096 & 4096 & 1 & \code{02} & \code{00} & 1 \\
+4097 & 4096 & 1、2 & \code{06} & \code{00} & 2 \\
+8200 & 12280 & 2 至 4 & \code{1c} & \code{00} & 3 \\
+8200 & 12281 & 2 至 5 & \code{3c} & \code{00} & 4 \\
+28671 & 4097 & 6、7 & \code{c0} & \code{00} & 2 \\
+32767 & 1 & 7 & \code{80} & \code{00} & 1 \\
+0 & 32768 & 全部 & \code{ff} & \code{00} & 8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+第四与第五行只移动了起点。相同的 4096 字节，一次正好在一页内，另一次横跨两页。第八行长度超过一页，最末字节却恰好留在整个区域的最后一页。第九行专门检查第七位有没有被舍掉。最后一行验证所有位同时置一时，掩码和页数仍然被正确区分。
+
+本例核对的是普通私有匿名映射、4 KiB 基页和当前 Linux 实现。向量覆盖页数计算在几何上仍然成立，但物理对象的实际拆分策略可能随大页、共享映射、特殊设备映射或内核版本变化。换了这些前提，就需要重新定义预期结果。

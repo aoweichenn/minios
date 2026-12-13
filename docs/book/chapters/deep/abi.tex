@@ -1,0 +1,77 @@
+\section{第九个参数去哪了}
+\label{sec:abi9}
+在调试器里单步进入 \code{sum9}。函数有九个参数，寄存器窗口中却只能找到八个整数参数寄存器。少的那个是谁来放？当函数自己又移动了一次栈顶，怎样才能取对？
+
+\begin{lstlisting}[language=C++]
+u64 bill(Slot* slots, u64 i, u64 n) {
+    u64 value = charge(slots, i, n);
+    return sum9(1, 2, 3, 4, 5, 6, 7, 8, value) + n;
+}
+\end{lstlisting}
+这个函数有意同时制造两件事，\code{value} 要从一个调用的返回值变成另一个调用的参数，\code{n} 要跨过两次调用保持原值。\code{sum9} 仅将九个 \code{u64} 相加。先代入前面那条成功请求。\code{value=1024}，前八个整数之和是 36，故 \code{sum9} 返回 1060，\code{bill} 最终返回 1084。
+
+\subsection{ABI 是两份独立编译的代码之间的约定}
+假设调用者用一套编译器，库作者用另一套。库作者不知道调用者把 \code{n} 当成了账单、长度还是时间。双方只需同意参数放在哪里、结果放在哪里、谁负责保存什么。在\href{https://riscv-non-isa.github.io/riscv-elf-psabi-doc/}{RISC-V psABI} 的标准整数调用约定下，这九个单字长整数依次占用 \code{a0} 至 \code{a7} 和入口栈顶的第一个槽。更大的聚合体、可变参数和浮点参数各有规则，不要把这个表推广到所有函数签名。
+
+下面是 \code{records} 实验中 \code{bill} 的关键片段，连续装入 2 到 7 的几行略去。按行阅读时维护三个变量，当前 \code{sp}、谁还需要原来的 \code{n}、当前 \code{ra} 指向哪里。
+\begin{lstlisting}[language=RISCV]
+802000b6:  addi sp, sp, -32
+802000b8:  sd   ra, 24(sp)
+802000ba:  sd   s0, 16(sp)
+802000bc:  sd   s1, 8(sp)
+802000be:  addi s0, sp, 32
+802000c0:  mv   s1, a2
+802000c2:  jal  0x80200066           # charge
+802000c6:  mv   t0, a0
+802000c8:  li   a0, 1
+           # a1 ... a6 = 2 ... 7
+802000d6:  li   a7, 8
+802000d8:  sd   t0, 0(sp)
+802000da:  jal  0x80200094           # sum9
+802000de:  add  a0, a0, s1
+802000e0:  ld   ra, 24(sp)
+802000e2:  ld   s0, 16(sp)
+802000e4:  ld   s1, 8(sp)
+802000e6:  addi sp, sp, 32
+802000e8:  ret
+\end{lstlisting}
+\code{bill} 在第一次调用前把 \code{a2} 搬到了 \code{s1}。如果选择保留在 \code{a2}，即使 \code{charge} 碰巧没改它，稍后装入第三个参数 3 时也要覆盖它。选择 \code{s1} 可以让两名被调用者都负有保留这个值的义务。代价是 \code{bill} 自己也承担同样义务，进入时要先保存旧 \code{s1}，离开前恢复。
+
+\subsection{用两个坐标系找到同一槽位}
+设 \code{bill} 入口的 \code{sp} 为 $B$。它减掉 32 后的值记作 $C$。调用 \code{sum9} 时，\code{jal} 只把下一条的地址写入 \code{ra}，不会自动在栈上压一份返回地址。因此 \code{sum9} 一进门就看见 \code{sp} 等于 $C$。它的序言如下。
+\begin{lstlisting}[language=RISCV]
+80200094: addi sp, sp, -16
+80200096: sd   ra, 8(sp)
+80200098: sd   s0, 0(sp)
+8020009a: addi s0, sp, 16
+8020009c: ld   t0, 16(sp)
+\end{lstlisting}
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=.9cm]
+\foreach \y/\pos/\what/\cl in {5/8/调用者的返回地址/SoftBlue,4/16/调用者的 s0/SoftBlue,3/24/调用者的 s1/SoftBlue,2/32/第九个参数 1024/SoftAmber,1/40/返回 bill 的地址 0x802000DE/SoftGreen,0/48/保存下来的 bill 帧指针/SoftGreen}{
+ \draw[draw=NavyMid,fill=\cl] (3.8,\y) rectangle (10.5,\y+1);
+ \node[font=\small] at (7.15,\y+.5) {\what};
+ \node[font=\small,anchor=east] at (3.62,\y+.5) {$B-\pos$};
+}
+\node[anchor=west,font=\footnotesize] at (10.8,4.5) {蓝色由 bill 保存};
+\draw[redarrow] (11.5,2.5)--(10.51,2.5);
+\node[anchor=west,font=\footnotesize] at (11.5,2.5) {$C=B-32$};
+\node[anchor=west,font=\footnotesize] at (10.8,1.48) {绿色由 sum9 保存};
+\node[anchor=west,font=\footnotesize] at (10.8,.45) {\code{sp} 等于 $C-16$};
+\end{tikzpicture}
+\end{center}
+第九个参数由调用者写到 $C+0$，被调用者从 $(C-16)+16$ 取出。两边的立即数不同，物理上读写的是同一处。若在 \code{8020009C} 断下，看 \code{0(sp)} 得到的是旧帧指针。把入口处的偏移直接带过序言会让一个很大的栈地址混进求和结果。
+
+\paragraph{把一次返回拆成两次}
+执行 \code{sum9} 的 \code{ret} 时，\code{ra} 应为 \code{0x802000DE}，\code{sp} 回到 $C$，\code{a0} 是 1060。\code{s1} 仍为 24。再走 \code{bill} 的尾声，\code{a0} 加上 24 后，\code{ra} 从 $B-8$ 恢复，\code{sp} 恢复成 $B$，\code{s1} 恢复成调用 \code{bill} 之前的值。最终的 \code{ret} 才把执行权交给 \code{run\_records}。两条相同的 \code{ret} 能去不同地址，全靠这两段代码管理同一个寄存器的生命周期。
+
+\begin{labbox}{闭卷还原三个地址}
+设 $B=\texttt{0x80401000}$。在 \code{sum9} 完成序言时，\code{sp}、第九个参数地址和 \code{sum9} 保存的返回地址槽分别是多少？若此刻只保留 \code{s0}，如何找到它们？
+
+先减 \code{0x20} 得 $C=\texttt{0x80400FE0}$，再减 \code{0x10} 得 \code{sp=0x80400FD0}。第九个参数就在 \code{0x80400FE0}，返回地址槽在 \code{0x80400FD8}。序言已把 \code{s0} 设置为 $C$，所以相对 \code{s0} 的偏移依次为 $-16,0,-8$。把时刻提前到第一条指令之前，\code{s0} 仍指向上一帧，这个答案就不适用。
+\end{labbox}
+
+\subsection{内核入口为什么还需要另一套保存规则}
+正常调用点是编译器自己产生的。它知道 \code{jal} 会覆盖 \code{ra}，也知道参数和临时寄存器可能被被调用者修改。它有机会先保存活跃的值。异步中断就不同。假设在 \code{802000C6} 已经把 1024 搬到 \code{t0}，\code{802000D8} 还没把它存到栈里，时钟响了。中断处理函数完全有权按普通 ABI 使用 \code{t0}。如果入口只保存普通被调用者负责的寄存器，恢复后第九个参数会是什么？
+
+这个例子给出了第 3 章必须保存临时寄存器的直接理由。它还可以解释第 6 章为什么只切换一套较小的上下文。当调度器在一个正常调用点切栈时，最外层的陷入入口早就替被打断的代码保存了另一份更大的现场。请把“谁有机会事先保存活跃值”当成区分这两种切换的判断题。

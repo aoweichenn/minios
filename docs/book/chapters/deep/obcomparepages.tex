@@ -1,0 +1,25 @@
+\subsection{相隔 4096 字节的两页，表项只差八字节}
+在本轮 miniOS 里，A 的末级索引为零。加 4096 后，B 的末级索引为一，较高的两段索引不变。两张数据页共用同一张末级页表。写 A 时新分配的末级表一次容纳 512 个槽，检查 B 所用的第二个槽就知道它有没有一起获得数据页。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,1) {A，索引 0};
+\node[kernnode] (b) at (0,-1) {B，索引 1};
+\node[graynode] (x) at (5,1) {\code{0x80896000}};
+\node[graynode] (y) at (5,-1) {\code{0x80896008}};
+\node[usernode] (p) at (10,1) {\code{0x808bb000}};
+\node[usernode] (q) at (10,-1) {\code{0x808a2000}};
+\draw[vecarrow] (a)--(x);
+\draw[vecarrow] (b)--(y);
+\draw[vecarrow] (x)--node[above]{先建立}(p);
+\draw[dasharrow] (y)--node[below]{后建立}(q);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+在 \code{second} 处，\code{0x80896008} 中的数仍为 0。到 \code{check\_data} 才变成 \code{0x202288d7}。算出数据页基址，B 的物理地址比 A 小 \code{0x19000}。两张虚拟页按序紧挨，物理页相距 25 个基页，顺序还相反。第 18 章开头的跨页缓冲区现在有了一个具体例子。若从 A 页末尾取八字节，再取 B 页开头八字节，第二段就必须重新定位。
+
+
+\begin{pitfallbox}{把 A 换到末级表的最后一项}
+若 A 的末级索引等于 511，下一页发生进位，B 的索引回到零。此时给 A 的槽地址加八会越过这一张页表的边界。下一张表页未必存在，即使存在也可以放在物理内存的其他位置。脚本对两个 VA 都从根重走一遍。
+\end{pitfallbox}

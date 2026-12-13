@@ -1,0 +1,31 @@
+\section{只给普通文件接通截断回调}
+
+\code{wired} 使用与 \code{trunc} 同一份实验程序。在临时副本里为普通文件另建一张 inode 操作表，只填写截断回调，避免把目录查找和创建等操作也放到普通文件上。操作表存放在静态存储期的对象中，不能是函数返回就消失的局部变量。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+void cow_truncate(Inode *, u64);
+const InodeOps file_ops = {.truncate = cow_truncate};
+// Inside make_vfs_inode(), next to node->fops:
+node->iops = &file_ops;
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r l r@{}}
+\toprule
+版本 & 回调可达 & 打开时新增代数 & 打开后长度 & 写后读回 & 末代 \\
+\midrule
+原版 & 0 & 0 & 3 & xbc & 4 \\
+副本 & 1 & 1 & 0 & x & 5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+为什么副本最终也占两块？原始 abc 所在的旧节点还由快照持有。截断生成长度为零的新节点，放掉这个新节点临时继承的所有数据引用，块下标全部改为负一。再写 x 时填充一个空洞，分配新的块。原版写 x 走已有块的替换分支，副本写 x 走空洞分支，因此累计替换分别为一和零。两轮快照都读回 abc。
+
+\subsection{这次对照没有验证任意长度截断}
+
+\code{cow\_truncate} 只在目标长度为零时逐一撤销全部块引用。通用截断还要处理保留若干完整块、最后一块只留部分字节，以及以后再次扩展可能暴露的尾部内容。若最后一块与快照共享，还不能直接在原块上改写尾部。
+
+例如把 8192 字节缩到 4100。第一块完整保留，第二块只应保留开头四字节。若将来扩回原来的长度，应规定新暴露的部分读回什么，且原快照仍须返回旧内容。要证明这个更强的性质，应在缩短后、再次扩大后和读取快照时分别做字节比较。此处只验证打开时截到零的分支。

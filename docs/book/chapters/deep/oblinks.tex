@@ -1,0 +1,24 @@
+\subsection{负结果为什么只取消一段}
+\code{cancel} 只登记 0 号。先提交对不存在的 1 号的读取，随后三张都是合法的 0 号。第一和第二张带连接标志，第三张为链尾，第四张独立。给真实 VFS 读路径挂一个事件计数器，一起核对执行次数。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X c r r}
+\toprule
+项 & 请求 & 连下项 & 一次处理 & 分两次处理 \\
+\midrule
+1 & 索引 1，无对应项 & 是 & $-1$ & $-1$ \\
+2 & 索引 0，读取 ABCD & 是 & $-125$ & 4 \\
+3 & 索引 0，读取 E & 否 & $-125$ & 1 \\
+4 & 索引 0，读取 N & 否 & 1 & 1 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+split=0 results=-1/-125/-125/1 events=1 text=N....
+split=1 results=-1/4/1/1 events=3 text=NBCD.
+\end{lstlisting}
+\end{minipage}\par
+一次处理中，第一个错误在调用文件系统之前返回。第二和第三张因取消直接得到 \code{ECANCELED}，数值为负 125。第三张没有连接标志，处理结束后清除取消状态。第四张才实际读取一次。最后只改了首字节。
+
+第二次在第一张之后立即调用 \code{uring\_enter}，当时后续三张还没提交。第一张仍然失败，却只有本次 \code{process\_sq} 的局部变量记得取消状态。下一次处理从新建的假值开始。于是后来三张都有真正的 VFS 事件。即使两个批次的结果一直留在同一个 CQ 里，也不能恢复已经离开栈的取消状态。

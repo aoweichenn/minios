@@ -1,0 +1,39 @@
+\section{参数向量有两层指针，内核应当先保存哪一层}
+
+用上一节的第二行记录画一张图。\code{path=7fffeae0} 指向一个字符串。\code{argv=7fffece8} 指向一个由八字节地址组成的数组。这两个数字来自原先运行 \code{ush} 的子进程。即将启用的 \code{hello} 地址空间在同一段虚拟地址也有一张栈页，但里面还没有这些参数。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.8cm] (v) at (0,0) {旧用户栈\\\code{argv}};
+\node[memcell,fill=SoftBlue] (p0) at (3.5,1.15) {argv[0]};
+\node[memcell,fill=SoftBlue] (p1) at (3.5,0) {argv[1]};
+\node[memcell,fill=SoftBlue] (p2) at (3.5,-1.15) {argv[2]};
+\node[usernode,text width=1.9cm] (s0) at (6.5,1.15) {\code{hello}};
+\node[usernode,text width=1.9cm] (s1) at (6.5,0) {\code{red blue}};
+\node[usernode,text width=1.9cm] (s2) at (6.5,-1.15) {\code{42}};
+\node[kernnode,text width=2.55cm] (k) at (10.5,0) {内核暂存区\\16 行\\每行 128 字节};
+\foreach \i in {0,1,2}{
+\draw[vecarrow] (v.east)--(p\i.west);
+\draw[vecarrow] (p\i.east)--(s\i.west);
+\draw[vecarrow] (s\i.east)--(k.west);
+}
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第 20 号案例先把路径读入内核的 \code{kpath[256]}。再把传入个数限制到 16，动态申请 2048 字节的二维字符数组。对第 $i$ 项执行两次不同的复制。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+u64 arg_va = 0;
+copy_from_user(&arg_va, a1 + i * sizeof(u64), sizeof(u64));
+copy_str_from_user(kargs[i], arg_va, 128);
+\end{lstlisting}
+\end{minipage}\par
+
+这里只保留成功路径。原函数用短路判断，第一步失败就不会拿尚未取得的地址去做第二步。以 $i=1$ 为例，读指针的地址是 \code{0x7fffecf0}，从那里得到的数才是字母 \code{r} 的地址。若只复制数组，地址空间替换后仍得解引用旧指针，地址值落在合法范围也不能保证读到原内容。
+
+\subsection{为什么要单独传个数}
+
+\code{ParsedCmd} 在用户侧有 16 个指针槽。16 项全满时，没有第 17 个位置可写结尾空指针。这里明确传入 \code{argc}，内核只取前几个已有槽。随后构建新程序的向量时，会额外分配一项写零。传进系统调用的数组和交给新程序的数组遵守两份不同约定。

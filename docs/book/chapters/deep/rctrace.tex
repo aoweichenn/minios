@@ -1,0 +1,34 @@
+\section{第一次停在存储指令，第二次停在加载指令}
+
+打开 \code{docs/labs/reclaim/access.cpp}。程序只申请一张可读可写的匿名页。它没有调用文件系统，也没有显式把数组序列化。为了让编译器真正发出每次访存，实验用指向易变字节的指针。下面只留下影响数据的几行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+auto *p = static_cast<volatile uint8_t *>(
+    mmap(nullptr, 4096, PROT_READ | PROT_WRITE));
+for (size_t i = 0; i < 4096; ++i)
+    p[i] = i == 0 ? 0xaa : (i == 4095 ? 0x55 : 0x5a);
+// Five observation points, including a forced reclaim step.
+\end{lstlisting}
+\end{minipage}\par
+
+第一个字节是 \code{aa}，中间有 4094 个 \code{5a}，末尾为 \code{55}。用户程序在几个关键动作之间发出本实验临时增加的 80 号请求。内核用它读取当前任务的页表、推进一次指定扫描并打印结果。原始标签没有这个请求。换出由实验主动触发，内核在这台机器上并没有等到物理内存耗尽。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l l X@{}}
+\toprule
+发生时刻 & \code{scause} & \code{stval} & \code{sepc} & 本次构建的指令 \\
+\midrule
+首次写下标 0 & 15 & \code{50000000} & \code{40000020} & \code{sb a2, 0(a4)} \\
+回收后核对下标 0 & 13 & \code{50000000} & \code{40000090} & \code{lbu a0, 0(a4)} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+为什么要记录两个地址？若只存 \code{stval}，两次都指向同一个用户数组。若只存 \code{sepc}，只能定位触发访问的指令。把两列与原因码配在一起，才知道第一次是存一个字节、第二次是加载一个无符号字节。两次保存的 SPP 都为零。脚本在用户程序自己的反汇编里查找记录中的 PC，若工具链不同，请使用你自己的输出。
+
+\subsection{让同一条指令再试一次}
+
+进入 \code{trap\_dispatch} 后，三个页故障原因共用一条处理路径。若 \code{do\_page\_fault} 成功，陷入出口会恢复原来的 \code{sepc}。第一次重试时新页已能接收那个 \code{aa}。第二次重试时，加载指令应当取得刚从交换槽还原的 \code{aa}。两次都不能像处理 \code{ecall} 时那样直接越过指令。
+
+实验结束时还核对了两个事实。这个虚拟页范围内的陷入先后恰为 15、13。程序又逐字节比较了 4096 项后才以零退出。原始自测对压缩页抽查四个位置，对另一张原样保存的页逐字节核对。本章在压缩页也作了全量比较。

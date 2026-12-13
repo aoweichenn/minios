@@ -1,0 +1,21 @@
+\subsection{两种映射系统调用的寄存器实参}
+RISC-V 约定了如何通过异常进入更高特权级，操作系统各自约定了调用号和参数的含义。观察 \code{touch.S} 中 \code{ecall} 之前的寄存器。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+寄存器 & miniOS 用户接口 & Linux RV64 用户接口 \\
+\midrule
+\code{a7} & 8，匿名映射 & 222，\code{mmap} \\
+\code{a0} & 零，交给内核选起点 & 零，交给内核选起点 \\
+\code{a1} & 8192 & 8192 \\
+\code{a2} & 3，读写 & 3，读写 \\
+\code{a3} & 本调用未使用 & \code{0x22}，私有匿名 \\
+\code{a4} & 本调用未使用 & $-1$，没有后备文件 \\
+\code{a5} & 本调用未使用 & 零偏移 \\
+返回 \code{a0} & 本次得到 \code{0x50000000} & 本次由用户映射布局选择 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+把 Linux 的返回地址称为 $A$。计算 $B$ 时先把常数 4096 装入寄存器，再做加法。若直接把 4096 填进普通 \code{sd} 的立即数偏移，超出了有符号十二位范围。黑板上简写的 \code{buf[512]} 在这里要换算为 $512\times8=4096$ 字节。
+
+miniOS 用户程序在三条待测存储之后还会做一次 fork。子进程写第一页后退出，父进程检查原值，再次写入，保留原版第五阶段对 COW 的检查。Linux 客体则由最小 \code{/init} 直接检查数据后关机。只比较共同的三个存储及可选的两个载入。若把整个运行期的异常数加在一起，额外的 COW 和系统启动异常都会混进答案。

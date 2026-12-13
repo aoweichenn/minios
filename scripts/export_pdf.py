@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Export minios 22-chapter teaching curriculum (docs/lessons/*.md) into a
+Export minios 22-part teaching curriculum (docs/lessons/*.md) into a
 publication-grade PDF with PingFang SC Chinese typography, Pygments syntax
 highlighting, rendered Mermaid SVG diagrams, cover page, and Table of Contents.
 """
@@ -107,10 +107,12 @@ def build_html() -> str:
 
     toc_items = []
     chapters_html = []
+    resources = {}
 
     for idx, path in enumerate(md_files):
         raw = path.read_text(encoding="utf-8")
         title = extract_title(raw, path.stem)
+        title = re.sub(r"^(?:Lesson\s+\d+|第\s*\d+\s*课)\s*[：:·]?\s*", "", title)
         anchor = f"ch-{idx:02d}"
         badge = "先修" if idx == 0 else f"第 {idx - 1:02d} 课"
         toc_items.append(
@@ -118,17 +120,39 @@ def build_html() -> str:
             f'<span class="toc-title">{html.escape(title)}</span></a></li>'
         )
 
-        # Rewrite internal relative links to other lesson files into internal PDF anchors
+        # Keep local navigation inside the PDF. Chrome would otherwise resolve
+        # relative links against a temporary HTML directory removed after print.
         def rewrite_link(m):
             label, target = m.group(1), m.group(2)
-            for j, p2 in enumerate(md_files):
-                if target.endswith(p2.name):
-                    return f"[{label}](#ch-{j:02d})"
-            return m.group(0)
+            if target.startswith(("#", "https://", "http://", "mailto:")):
+                return m.group(0)
+            local = (path.parent / target.partition("#")[0]).resolve(strict=True)
+            if local in md_files:
+                return f"[{label}](#ch-{md_files.index(local):02d})"
+            rel = local.relative_to(ROOT).as_posix()
+            if rel not in resources:
+                resources[rel] = (f"resource-{len(resources)+1}", label, anchor, badge)
+            return f"[{label}](#{resources[rel][0]})"
 
-        cleaned = re.sub(r"\[([^\]]+)\]\(([^)]+\.md)\)", rewrite_link, raw)
+        cleaned = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", rewrite_link, raw)
         body = render_markdown_to_html(md, cleaned)
         chapters_html.append(f'<section class="chapter" id="{anchor}">\n{body}\n</section>')
+
+    if resources:
+        rows = "".join(
+            f'<tr id="{key}"><td><a href="#{parent}">{badge}</a></td>'
+            f'<td>{html.escape(label.strip(chr(96)))}</td><td><code>{html.escape(rel)}</code></td></tr>'
+            for rel, (key, label, parent, badge) in resources.items()
+        )
+        chapters_html.append(
+            '<section class="chapter" id="resources"><h1>实验与源码文件索引</h1>'
+            '<p>以下路径相对于教材仓库根目录。点击课号可返回首次引用该文件的讲义。'
+            '运行教材脚本时保留本版目录，由脚本自行提取对应课程标签。</p>'
+            '<table><thead><tr><th>课号</th><th>内容</th><th>仓库路径</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></section>'
+        )
+        toc_items.append('<li><a href="#resources"><span class="toc-badge">附录</span>'
+                         '<span class="toc-title">实验与源码文件索引</span></a></li>')
 
     toc_html = "\n".join(toc_items)
     all_chapters = "\n".join(chapters_html)
@@ -430,6 +454,7 @@ a {{
 
 .mermaid svg {{
     max-width: 100% !important;
+    max-height: 200mm !important;
     height: auto !important;
 }}
 
@@ -443,7 +468,7 @@ a {{
     <h1>minios 现代操作系统内核<br/>21 课渐进式实战讲义</h1>
     <div class="cover-sub">
         面向零硬件基础、零汇编基础、零 RISC-V 基础的软件工程师，<br/>
-        从按下电源键第一条指令出发，亲手构建具备现代 Linux 四大核心支柱的 64 位多核操作系统内核。
+        从启动指令读到进程、存储和网络，再用 Linux 客体核对页表与固定缓冲区。
     </div>
     <div class="cover-grid">
         <div class="cover-card">
@@ -456,11 +481,11 @@ a {{
         </div>
         <div class="cover-card">
             <strong>多核高并发、调度与容器</strong>
-            <span>4 核 SMP / RVWMO / EEVDF + PI 锁 / MCS 队列锁 / 无锁 MPMC Ring / PID+Mount NS &amp; Cgroup v2</span>
+            <span>4 核 SMP / RVWMO / EEVDF + PI 锁 / MCS 队列锁 / 有界 MPMC 环 / 局部编号与资源记账</span>
         </div>
         <div class="cover-card">
-            <strong>VFS、ext4/CoW、网络与异步 I/O</strong>
-            <span>RCU-walk / ext4 块组与 Extent / WAL / CoW 快照 / NAPI 可靠 TCP / epoll / io_uring / eBPF</span>
+            <strong>VFS、写时复制、网络与异步 I/O</strong>
+            <span>RCU-walk / minifs 与 Extent / WAL / CoW 快照 / NAPI 与 TCP / epoll / io_uring / eBPF</span>
         </div>
     </div>
     <div class="cover-footer">
@@ -507,17 +532,18 @@ def main():
         tmp_html = tf.name
 
     try:
-        cmd = [
-            CHROME,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--virtual-time-budget=15000",
-            "--print-to-pdf-no-header",
-            f"--print-to-pdf={OUT_PDF}",
-            f"file://{tmp_html}",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory(prefix="minios-print-") as profile:
+            cmd = [
+                CHROME,
+                "--headless=new",
+                "--disable-gpu",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=15000",
+                "--no-pdf-header-footer",
+                f"--print-to-pdf={OUT_PDF}",
+                f"file://{tmp_html}",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             print(res.stderr, file=sys.stderr)
             sys.exit(res.returncode)

@@ -1,0 +1,85 @@
+\section{不用抓包分析器，算出头里的两个字节}
+
+第一份网关请求的 IPv4 头里有 \code{22 bc}，ICMP 里有 \code{b9 aa}。这些值来自同一个反码求和函数。为了能独立检查它，我们先在纸上算出第一个值，随后用宿主的另一份实现检查抓到的全部请求和应答。
+
+\subsection{内存中的两个字节与寄存器中的一个值}
+
+设我们要把端口号 8080 写入 TCP 头。十进制 8080 对应 \code{0x1f90}，网络上先放 \code{1f}，再放 \code{90}。本课的 RV64 目标按小端存放多字节整数。把数值 \code{0x1f90} 直接按 16 位存储会得到 \code{90 1f}。\code{htons} 先把寄存器里的数值换成 \code{0x901f}，小端存储于是得到所需的 \code{1f 90}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+问题 & 观察结果 & 为什么 \\
+\midrule
+以字节查看已发送的端口 & \code{1f 90} & 低地址保存高位字节 \\
+在本机把这两字节作为 \code{u16} 读出 & \code{0x901f} & 小端加载把低地址字节放到低八位 \\
+再执行 \code{ntohs} & \code{0x1f90} & 恢复本机用于算术和比较的值 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{packed} 影响编译器放置字段时的填充，不能完成字节序转换。\code{inet\_checksum} 逐字节取值，显式用 \code{(p[0] << 8) | p[1]} 拼成一个词，已经给出了高低位关系。若再对每个词做一次 \code{ntohs}，等于多换了一次。返回的 16 位结果写入头字段时则要经过 \code{htons}。
+
+\subsection{从十个十六位词得到 22 bc}
+
+先把校验字段置零，只取 20 字节 IP 头。所有数均以十六进制书写。逐行相加，等最后再折叠进位。
+
+\begin{lstlisting}
+4500  002c  0005  4000  4001
+0000  0a00  020f  0a00  0202
+
+4500 + 002c + 0005 + 4000 + 4001 = c532
+0a00 + 020f + 0a00 + 0202        = 1811
+c532 + 1811                      = dd43
+ffff - dd43                      = 22bc
+\end{lstlisting}
+
+把 \code{22bc} 填回原来的零位，十个词的和为 \code{ffff}。接收者若再调用同一个包含最终取反的函数，返回值就是 0。计算 ICMP 字段时，区间从类型字节开始，包括 8 字节 ICMP 头与 16 字节负载，排除 IP 头。两套校验保护的区间不同。
+
+拿抓到的应答做一项心算。请求类型和代码构成 \code{0800}，应答变成 \code{0000}，标识、序号和数据在这个例子中不变。请求校验值 \code{b9aa} 加回 \code{0800} 得到 \code{c1aa}，与应答吻合。这个简便算法只针对当前数字。任意替换字段时，还要处理进位和反码中两种零，参见 \href{https://www.rfc-editor.org/rfc/rfc1624.html}{RFC 1624}。
+
+\subsection{奇数长度与第二次进位}
+
+把 \code{HELLO} 写成字节 \code{48 45 4c 4c 4f}。最后一字节应占高八位，低八位补零参与计算。补位只发生在求和器里，不计入协议长度。
+\[
+ \mathtt{4845}+\mathtt{4c4c}+\mathtt{4f00}=\mathtt{e391},
+ \qquad \mathtt{ffff}-\mathtt{e391}=\mathtt{1c6e}.
+\]
+
+再给函数三个词 \code{ffff ffff 0001}。用宽寄存器累加得到 \code{1ffff}。若只折叠一次，上面的 1 加到 \code{ffff} 得 \code{10000}，仍有一位进位。再折叠一次才得到 1，最终取反是 \code{fffe}。这解释了源代码末尾为什么用循环。
+
+\begin{lstlisting}[language=C++]
+while (sum >> 16) {
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+}
+return static_cast<u16>(~sum);
+\end{lstlisting}
+
+还有一个长度陷阱。把字符串拆为 H 与 ELLO 两段，各自当作独立消息补零，会得到 \code{4800}、\code{454c}、\code{4c4f}。它们和正确的分组不同。流式计算时要保留悬空的高字节，等下一段的首字节补齐。若前一段长度为偶数，则可以直接把未取反的部分和传给下一段。TCP 伪首部恰好是这种情形。
+
+\subsection{TCP 首个 SYN 的校验和为什么是 d226}
+
+\code{trace} 中主动端获得端口 40001，服务端为 8080，源和目的均为 127.0.0.1。首段没有内容，TCP 头 20 字节。先在纸上造出一个 12 字节的伪首部，包含源地址、目的地址、一个零字节、协议号 6、TCP 长度。它只进入校验计算。PCAP 里不会在 IP 与 TCP 之间多出这 12 字节。
+
+\begin{lstlisting}
+pseudo   7f00 0001 7f00 0001 0006 0014
+TCP      9c41 1f90 0000 03e8 0000 0000 5002 2000 0000 0000
+sum      22dd7
+fold     2dd7 + 0002 = 2dd9
+result   ffff - 2dd9 = d226
+\end{lstlisting}
+
+\code{5002} 的高半字节 5 表示 TCP 头占五个四字节词，低字节 2 是 SYN。\code{2000} 是十进制 8,192 的接收窗口。把上述任意一个字段错按主机的存储字节序相加，都很难再得到相同结果。后面的 29 字节回显段会再次用到奇数长度规则。
+
+\begin{labbox}{如何交叉验证一个很容易自证正确的函数}
+\code{buffers} 让客户机对同一确定性字节数组的长度 0 到 1,672 的所有前缀计算校验和。宿主用 Python 的 \code{struct.iter\_unpack} 按大端词重新分组，把所有结果依次折入一个 32 位摘要。双方得到 \code{c862967b}，另核对 \code{1c6e}、\code{fffe} 两个特例。摘要可能碰撞，故 \code{wire} 对抓包逐份验证，\code{trace} 也按预期字段独立重建每个 TCP 段并逐个比较校验值。
+\end{labbox}
+
+\subsection{检查接收者究竟验证了什么}
+
+\code{ipv4\_input} 在读固定头前检查至少有 20 字节，随后要求 $20\le\mathrm{IHL}\le\mathrm{total\_len}\le\mathrm{len}$。\code{udp\_input} 继续检查 UDP 长度，\code{tcp\_input} 检查数据偏移表示的头长。这几次比较解决的是能否在当前内存区间内拆头的问题。它们没有调用前面的校验函数来验证接收到的校验值。只读发送代码很容易漏掉这一半。
+
+\code{tcp\_send\_segment} 计算伪首部与段的校验。\code{sock\_sendto} 给 IPv4 UDP 的校验字段直接赋零。\href{https://www.rfc-editor.org/rfc/rfc768.html}{RFC 768} 区分了未提供校验和与计算结果恰好为零两种情况。后者需要在线上编码为全一。本课 UDP 走前一种。不能说这里已经对两种传输协议都做了端到端校验。
+
+\paragraph{校验通过时能推出什么}
+交换两个对齐的十六位词，加法结果不变。所以即使接收端真正执行了校验，返回零也不保证内容逐字节相同。应把长度验证、校验、报文归属和序号处理分别列为接收条件。求和规则可对照 \href{https://www.rfc-editor.org/rfc/rfc1071.html}{RFC 1071}，IP 长度定义见 \href{https://www.rfc-editor.org/rfc/rfc791.html}{RFC 791}。

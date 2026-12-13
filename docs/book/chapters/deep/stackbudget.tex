@@ -1,0 +1,76 @@
+\section{从最后一行成功日志查起}
+
+写一个文件只要几行代码。这里先让内核创建 \code{/mnt/boot\_marker.txt}，写入 19 字节，清空页缓存再读，最后让另一台刚启动的虚拟机读同一张盘。要是第一次打开文件就挂住，应该先去查磁盘吗？
+
+在这次复现中，串口能看到设备容量、格式化成功、挂载成功，还能看到目录项缓存的测试结果。接下来长时间没有新行，外层脚本报超时。把最后三行抄到纸上，给每一行标出它能排除的故障。
+
+\begin{lstlisting}
+[phase6] tmpfs + hard links + negative dentry: PASS
+[phase6] /proc/meminfo dynamic read (129 bytes): PASS
+[phase6] Dcache RCU-walk (SeqLock+RCU): PASS (rcu_hits=215, neg_hits=2)
+\end{lstlisting}
+
+第一行走的是内存文件系统，第二行让内核即时生成一段文字，第三行反复查找已有名字。这三步都不需要读取 \code{minifs} 的根目录。前面的格式化成功说明设备已能接受一些请求，不能保证读目录的路径也正确。下一条语句是 \code{open}，从此处向下找第一次出现的大对象。
+
+\subsection{算同时存活的帧}
+
+\code{entry.S} 给每个 hart 留了 16,384 字节。自测从 \code{kmain} 调入，切去运行其他任务再回来，仍要接着使用原来那段栈。此处要算的是一次调用到底的最深处，不能把所有先后执行过的函数的栈帧相加。
+
+\noindent\begin{minipage}{\linewidth}\begin{lstlisting}
+kmain
+  fs::run_phase6_selftests       old_blk, new_blk, verify_blk
+    fs::open("/mnt/boot_marker.txt", O_RDONLY)
+      path_lookup -> lookup_child
+        dir_ino->iops->lookup
+          mini_lookup            dir_blk
+            read_block
+\end{lstlisting}
+\end{minipage}
+
+翻到自测的第五组，才会看见三个 4 KiB 局部数组。它们在源码里属于另一个花括号，为什么第四组就可能出事？编译器可以在函数入口一次性移动 \code{sp}，在函数内为不同生存期安排槽位。执行到哪个花括号与此刻 \code{sp} 偏移了多少没有一一对应关系。打开编译器的 \code{-fstack-usage}，让它报告实际采用的布局。
+
+\begin{lstlisting}
+python3 scripts/book_storage.py frames
+original caller=12992 lookup=4320 subtotal=17312 budget=16384
+static caller=752 lookup=4320 subtotal=5072 budget=16384
+\end{lstlisting}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[x=.85cm,y=1cm,font=\small]
+\draw[fill=SoftBlue,draw=NavyMid] (0,0) rectangle (12.6875,.8);
+\draw[fill=SoftAmber,draw=NavyMid] (12.6875,0) rectangle (16,.8);
+\draw[fill=SoftRed,draw=DarkRed] (16,0) rectangle (16.90625,.8);
+\node at (6.34,.4) {自测帧 12,992 B};
+\node at (14.36,.4) {查目录};
+\draw[fill=SoftBlue,draw=NavyMid] (0,-1.4) rectangle (.734375,-.6);
+\draw[fill=SoftAmber,draw=NavyMid] (.734375,-1.4) rectangle (4.953125,-.6);
+\node at (2.84,-1) {查目录 4,320 B};
+\draw[DarkRed,dashed,thick] (16,-1.6)--(16,1);
+\node[anchor=east,text=DarkRed] at (16,1.35) {启动栈边界，偏移 16 KiB};
+\node[anchor=west] at (5.15,-1) {两帧小计 5,072 B，仍须计入中间各帧};
+\node[anchor=west] at (0,1.35) {自栈顶向低地址计算};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+上图只拼接两段栈帧，连 \code{open}、\code{kmain} 和陷入现场都没有画。两段小计已超出 928 字节。栈指针越界与哪条指令首次写坏有用数据是两个问题。栈底如果仍映射着可写的 RAM，越界可以静静地发生。某次运行没有发生页故障，不能反推出栈够用。
+
+\subsection{只动一个声明，重新编译}
+
+脚本从 \code{lesson-06} 导出两次构建所需的同一套源码。先编译原样版本并保留报告，再把下面的声明放回原来的位置，清理产物重新编译。只有第二版运行标签原有的双启动验收。这样平时上课无须等第一次超时。
+
+\begin{lstlisting}[language=C++]
+static u8 old_blk[4096], new_blk[4096], verify_blk[4096];
+\end{lstlisting}
+
+Homebrew Clang 23.1.7 在这次构建给出的差值为 $12992-752=12240$ 字节，和三个数组大小之和差 48 字节。局部变量的槽位复用、保存的寄存器和对齐都可能变化，仅凭这张表不能把 48 字节逐一归因。换工具链时也应重新算两帧之和。若找不到独立的 \code{mini\_lookup}，先检查内联和符号名。
+
+调整后，两次启动都通过，第二次实际读到 \code{minifs-persisted-ok}。这组证据足以让我们优先修改栈预算。若要断定某个特定变量被谁覆盖，还须在入口记下栈界，结合反汇编找到越界写入并观察相邻对象。只看一次超时无法恢复那条写指令。
+
+\begin{pitfallbox}{怎样把一次性测试的办法带入正式代码}
+自测只由一个执行者调用。把数组改成静态对象后，两个并发调用会共用内容，即使各自的栈都安全，也可能互相覆盖。先确认缓冲区从何时借出，到最后一次设备访问何时归还。可重入路径应让请求持有自己的缓冲区，或从池中独占借用。若打算加锁，还要检查下层分配、回写、等待完成是否会再次请求该锁。
+\end{pitfallbox}
+
+\paragraph{同样的检查再做一次}
+\code{mini\_create\_common} 的报告是 4,464 字节，分配目录块时它会调用 4,144 字节的 \code{alloc\_block\_wal\_locked}。这条分支与前面查找已有文件的分支不同。请先画调用树，把每个叶子的路径和写在旁边，再取最大值。把整份报告按大小排序只能找到最大的单帧，找不到最深的一条路径。

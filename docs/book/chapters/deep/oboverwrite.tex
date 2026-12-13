@@ -1,0 +1,29 @@
+\subsection{队列保存的是结果，数据留在哪里}
+这次只登记一个槽。先读五字节 ABCDE，确认已经执行，暂不领取完成记录。再读两个字节 IJ 到同一块内存的开头。第二次也完成之后，开始领取第一条 CQE。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py overwrite
+before=ABCDE ready=2 first=5 now=IJCDE second=2
+\end{lstlisting}
+\end{minipage}\par
+\code{before} 是实验主动额外复制出来的旧正文。\code{ready=2} 说明两条结果都在，第一条的返回值仍为五。此刻若依第一条的长度取五个字节，得到的却是两次请求混合的 \code{IJCDE}。第一条结果记录并没有保存过去的正文。
+
+由此可以得到一个可执行的缓冲区协议。对读取目标，提交后由处理者独占写入。对应结果到达后由消费者独占解释。消费者用完才可复用。若消费者还把视图借给了解码器或下游写请求，复用时间继续推迟。对写入来源，相反方向的约束是从提交到处理结束之前，调用者不能随意改变待写字节。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (a) at (0,0) {可用};
+\node[kernnode] (b) at (3.6,0) {读取中};
+\node[usernode] (c) at (7.2,0) {解释数据};
+\node[warnnode] (d) at (10.8,0) {下游写入中};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d.south)--++(0,-.8)-| (a.south);
+\node[fill=white] at (5.4,-1.14) {写结果已领取，且无人继续持有};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+一个实用检查是给每槽维护代次，CQE 里带上提交时的代次。若记录迟到，消费者能先报错，避免用旧长度解释新数据。代次校验只能发现过早复用，不能恢复被覆盖的 C、D。

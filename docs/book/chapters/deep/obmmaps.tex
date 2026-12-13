@@ -1,0 +1,24 @@
+\subsection{从返回参数计算映射长度}
+\code{io\_uring\_setup} 的参数结构先清零，本次不请求特殊设置。成功后内核填回实际容量、功能位和两组偏移量。需要先读回这些字段才能知道用户应该映射多大的区间。本次输出为
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[fixed] sq=4 cq=8 shared=1 array=192 cqes=64
+\end{lstlisting}
+\end{minipage}\par
+按普通 64 字节 SQE、16 字节 CQE 和 32 位索引计算。SQ 索引数组从偏移 192 开始，四项要 16 字节，末尾后一字节在 208。CQE 区从偏移 64 开始，八项要 128 字节，末尾后一字节在 192。
+
+\code{shared=1} 表示返回功能位里设置了 \code{IORING\_FEAT\_SINGLE\_MMAP}。于是控制区和完成项共用一个映射，长度取 208 与 192 的较大者。若没有这项功能，就分别为 SQ 和 CQ 建立共享映射。SQE 描述符数组仍要另映射 $4\times64=256$ 字节。
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+区域 & 传给映射调用的文件偏移 & 本例使用的逻辑长度 \\
+\midrule
+共享环 & \code{0} & 208 \\
+单独的 CQ，仅分离时 & \code{0x08000000} & 192 \\
+SQE 区 & \code{0x10000000} & 256 \\
+匿名注册区 & 匿名映射 & 4096 \\
+\bottomrule
+\end{tabular}
+\end{center}
+这些文件偏移用于向内核选择不同映射对象。不能用它们相减来计算各区之间的虚拟距离。实际虚拟基址由每次 \code{mmap} 返回，内核按页管理覆盖范围，程序仍须按接口给出的合法偏移访问。

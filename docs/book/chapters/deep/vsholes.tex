@@ -1,0 +1,36 @@
+\section{读到的零来自磁盘、内存还是一个负数}
+
+\code{sparse} 创建空文件，直接把课内文件对象的偏移设到 $2\times4096+3$，只写下一个 Z。这是为了固定起点，未通过用户态定位系统调用。写完后从头读到末尾，再读一个字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+size=8196 zeros=8195 blocks=1 eof=0
+\end{lstlisting}
+\end{minipage}\par
+
+看见 8195 个零，至少要区分两种来源。前两个逻辑块的下标仍为负一。读循环遇到空洞，直接给输出缓冲区对应范围填零，根本没有这两张数据页。第三个逻辑块确实分配了一张清零的页，前三字节保持零，第四字节被覆盖为 Z。其余字节虽然在这张物理页中，却在文件长度以外。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+文件字节范围 & 块下标 & 读取行为 \\
+\midrule
+0 至 4095 & $-1$ & 生成 4096 个零 \\
+4096 至 8191 & $-1$ & 再生成 4096 个零 \\
+8192 至 8194 & 0 & 从分配的页复制三个零 \\
+8195 & 0 & 复制一个 Z \\
+8196 开始 & 超出长度 & 本次读返回零字节，不向缓冲区再填数据 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+接着固定快照，从偏移 4095 写入相邻的 x 和 y。两张原先的空洞各得到一个新块。新文件拥有三块，快照仍只拥有包含 Z 的一块。两者从偏移 4095 各读两字节，前者得到 xy，后者仍返回两个零字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+cross gen=4 slot=1 roots=2 nodes=2 blocks=3 shared=1 splits=0
+live=xy old=00 size=8196
+\end{lstlisting}
+\end{minipage}\par
+
+本次同样跨过块边界，替换计数却是零。\code{g\_cow\_splits} 只在旧下标非负且成功分配新块以后增加。这个量不等于触及的逻辑块数，也不等于新增物理块数。

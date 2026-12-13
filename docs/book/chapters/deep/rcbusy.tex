@@ -1,0 +1,35 @@
+\section{拿着回收锁，能不能等待第二把锁}
+
+从普通匿名缺页向下读，线程先持有 \code{mm->lock}，建立叶项后进入 \code{rmap\_add}，还要取得 \code{g\_vmscan\_lock}。扫描者走相反方向，先持有全局扫描锁才能稳定地找到被跟踪的页，再沿反向映射去看每个 mm 的页表。若两个方向都在第二把锁上无限自旋，怎样才能继续？
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c X X@{}}
+\toprule
+时序 & 核 0，处理一次缺页 & 核 1，处理扫描队列 \\
+\midrule
+1 & 在目标 mm 的锁内 & 持有扫描锁，取得候选物理页 \\
+2 & 需要登记新的映射，等扫描锁 & 需要目标 mm 的锁，尝试取得 \\
+3 & 尚不能完成登记 & 尝试失败，跳过忙页，最终释放扫描锁 \\
+4 & 完成登记并离开 mm 锁 & 下一轮有机会再看这个地址空间 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{try\_lock\_irqsave} 先记录本核中断使能状态，再关本核中断并尝试加锁。若失败，只在原来开中断时才恢复开启。进入这一层时外面可能还有另一把关中断的锁，不能把内层失败等同于“现在可以打开中断”。
+
+\subsection{一次没有计入命中的清位}
+
+\code{busy} 在单核中暂时持有第二个 mm 的锁，确定性地让扫描者的非阻塞尝试失败。这是对返回分支的控制，不需要让两颗核争抢时序。两个 mm 起初共享一页，父映射登记在前。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+start  done=0 A=1/1 active=1 cold=0 refreshed=0
+held   done=0 A=0/1 active=1 cold=0 refreshed=0
+retry  done=0 A=0/0 active=1 cold=0 refreshed=1
+next   done=1 A=0/0 active=0 cold=1 refreshed=1
+\end{lstlisting}
+\end{minipage}\par
+
+留意 \code{held}。检查第一条映射时已经清掉父 A 位，尝试第二把 mm 锁失败后，整页被放回活动头。这条路径没有回滚第一项的清位，也没有走到增加命中计数的语句。松锁后的下一轮又发现子 A 为一，才给 \code{pte\_a\_refreshes} 加一。
+
+所以这项统计不能解释为所有叶项访问位的清除次数。它记录的是活动扫描完整走到“观察到访问而保留这张页”的次数。若你在分析剖面时发现局部地址刷新次数多于命中数，先查一页多映射、锁忙与非活动晋升这三个因素。

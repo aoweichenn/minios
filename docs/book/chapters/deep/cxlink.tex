@@ -1,0 +1,32 @@
+\subsection{尾部已经是 C，A 却还看不见 B}
+最容易写错的是解锁的慢路径。A 读到 \code{next} 为空，有两种可能。真没人排队，或者有人已经换掉尾指针但还没来得及给 A 写后继。用一次比较交换把这两个世界分开。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+succ = node.next.load(Acquire);
+if (!succ) {
+    expected = &node;
+    if (tail.compare_exchange_strong(expected, nullptr,
+                                     Release, Relaxed))
+        return;
+    do { succ = node.next.load(Acquire); } while (!succ);
+}
+succ->locked.store(false, Release);
+\end{lstlisting}
+\end{minipage}\par
+若尾仍是 A，清空成功，后来的申请者交换到空，自己进入。若在 A 读空之后 B 先交换，A 的比较失败，\code{expected} 被更新成观察到的尾。这只说明有人排在 A 后面。再多来一个 C，\code{expected} 就可能是 C，A 的直接后继却一定是 B。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {A 持有};
+\node[warnnode] (b) at (4,0) {B 暂停};
+\node[graynode] (c) at (8,0) {C 等待};
+\node[usernode] (t) at (11.3,0) {尾指针};
+\draw[dasharrow] (a)--node[above]{尚未写入}(b);
+\draw[vecarrow] (b)--node[above]{next}(c);
+\draw[vecarrow] (t)--(c);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+所以失败后必须等自己的 \code{next}。一个看似节省读取的改写，直接把 \code{expected} 当后继，会越过 B。另一个改写，看见空就直接返回，会让 B 连好之后一直等不到放行。这里使用强比较交换也有理由。若允许在实际无人排队时伪失败，却无条件转入等待后继的循环，就没有人来填这个空指针。

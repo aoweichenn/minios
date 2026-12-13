@@ -1,0 +1,40 @@
+\section{同一根管道，为什么第 33 个观察者看不到事件}
+
+第 10 章中，一个可读事件最终经等待队列回调进入 epoll 的就绪链。现在让一个管道的读端同时被 33 个不同的 epoll 实例关注。每个实例只登记一个 \code{EPOLLIN | EPOLLET}，用户数据从 100 依次递增。管道最初为空，登记全部结束后才写入一个字符。先查询所有实例，最后才读走这一个字符。
+
+选择这个顺序可以消除两种干扰。若先写后登记，加入时的主动就绪检测就能发现数据。若每查一次就去读一遍，最先得到事件的观察者会改变后续观察者看到的条件。现在每次查询都用 \code{max\_events=1} 和超时零，33 个观察者面对同一份可读状态。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+lesson-12
+[watch] pass=0 registered=33 ready=32
+[watch] pass=1 registered=32 ready=32
+lesson-13
+[watch] pass=0 registered=33 ready=33
+[watch] pass=1 registered=32 ready=32
+\end{lstlisting}
+\end{minipage}\par
+
+这四行来自 \code{watch}。第一轮结束后读空管道，再删除第一个实例对它的关注。第二轮重写一个字节，仍然查询全部 33 个实例。脚本还逐个核对返回的用户数据，最后关闭全部 epoll，再从读端取得目标等待队列，检查没有剩下回调。
+
+\subsection{两个不同的 32，要查哪一个}
+
+先看 \code{epoll\_wait}。它用 \code{candidates[32]} 暂存一个实例取下来的候选项。本例每个实例至多只有一项，所以这个上限根本没有触及。再从 \code{pipe.cpp} 的写入路径跟到 \code{poll\_wq.wake\_all(POLLIN)}。这次访问的是读端关联的同一个等待队列，里面确实同时有 33 个回调条目。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+步骤 & \code{lesson-12} & \code{lesson-13} \\
+\midrule
+持目标队列锁遍历 & 把回调指针收集到容量 32 的局部数组 & 遇到回调就直接执行 \\
+发现第 33 个回调 & 数组已满，本轮没有记录它 & 仍然会进入回调 \\
+释放目标队列锁后 & 逐个执行已收集的回调，再唤醒任务 & 回调已经完成，处理收集到的普通任务 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+旧版在遍历中没有移除回调本身。第二轮删去一个较早的条目，先前落在批量上限外的观察者就进入可收集的范围。因此它能看到第二轮的可读事件。新版每个回调的执行时间都算在持锁时间里，回调越多，临界区就越长。要评估这一变化，既要数一次通知送达几个对象，又要考虑持锁期间还能执行哪些操作。
+
+\begin{pitfallbox}{不要把回调的结果推广到普通睡眠任务}
+第 13 课的 \code{wake\_all} 仍有 \code{Task* tasks[MAX\_BATCH]}。普通任务所在的分支先把等待项摘链，再在数组尚有空间时记录任务。\code{watch} 只有回调，没有启动 33 个阻塞读者。第 6 章对睡眠任务数量的实验依然有独立意义。
+\end{pitfallbox}

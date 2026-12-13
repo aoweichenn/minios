@@ -1,0 +1,91 @@
+\section{追到最后一份 ACK，检查四次挥手是否真的发生}
+
+还记得本章开头那条 \code{4-way FIN} 的成功日志吗？把 \code{trace} 记录中的数据和确认去掉，只留下从第一次 \code{sock\_close} 开始的事件。为了让顺序一目了然，下表保留实际发生的销毁动作。\code{11} 表示十六进制的 FIN 与 ACK 同时置位，\code{10} 表示纯 ACK。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l r r X@{}}
+\toprule
+步 & 方向与标志 & seq & ack & 发出或处理的结果 \\
+\midrule
+1 & C 到 S，11 & 1030 & 5030 & S 把下一接收序号推进到 1031，转入 CloseWait \\
+2 & S 到 C，10 & 5030 & 1031 & C 记住确认号，仍在 FinWait1 \\
+3 & C 删除本地对象 & & & \code{unregister\_socket} 把 C 从表里移除 \\
+4 & S 到 C，11 & 5030 & 1031 & 查表找不到对应的 C，输入函数释放这一段 \\
+5 & S 删除本地对象 & & & 删除前仍处于 LastAck，最后一份 ACK 没有发出 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{两个不同的结束条件}
+
+应用关闭一个描述符，最终释放 File，这一层的工作可以结束。TCP 对端却可能还没有发完自己的内容，也可能有段需要确认或重传。若协议处理所依赖的对象和最后一个 File 同时消失，对端后续的报文就找不到处理者。
+
+跟进 \code{sock\_fops\_close}。它先清掉 \code{f->priv}，从 Established 进入 FinWait1，或从 CloseWait 进入 LastAck。锁内执行 \code{seq = s->snd\_nxt++}，锁外发送 FIN 与 ACK。紧接着执行下列动作。
+
+\begin{lstlisting}[language=C++]
+unregister_socket(s);
+while (!s->udp_rx_queue.empty()) {
+    lib::ListHead* n = s->udp_rx_queue.pop_front();
+    SkBuff::free(lib::container_of(n, &SkBuff::link));
+}
+delete s;
+\end{lstlisting}
+
+发送函数返回意味着这一段在本机路径中完成了交付。它无法替对端应用决定何时结束另一方向。第一个 FIN 同步引出的 ACK 在 C 尚未注销时返回，C 能看到它。但服务端应用要等线程恢复运行，读到 EOF 才会关闭自己的 File。那时 C 已经不存在。
+
+\begin{lstlisting}
+[drop] port=40001 state=5 una=1031 nxt=1031 rcv=5030
+[unmatched] sport=8080 dport=40001 flags=11
+[drop] port=8080 state=8 una=5030 nxt=5031 rcv=1031
+[drop] port=8080 state=1 una=1000 nxt=1000 rcv=0
+\end{lstlisting}
+
+最后两行端口都是 8080。第一行 8080 是子连接，第二行 8080 是监听者。若只把端口作为对象标识，会误以为同一个对象删了两次。监听者没有经历内容传输，序号保持在初始值。结合状态和序号就能把它们分开。
+
+\subsection{画出标签真的执行过的状态边}
+
+读状态机时，先把枚举里定义过的值写在纸边。看见赋值语句时才画实线，只有在测试确实观察到时再给它标上这一次的序号。\code{FinWait2} 出现在判断中，不能据此推断本课已有进入它的路径。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] at (0,0) {主动端，C};
+\node[usernode] at (9,0) {被动端，S};
+\draw[NavyMid,thick] (0,-.55)--(0,-3.05);
+\draw[NavyMid,thick] (9,-.55)--(9,-5.65);
+\draw[vecarrow] (0,-.8)--node[above,sloped]{FIN + ACK，1030 / 5030}(9,-1.5);
+\draw[vecarrow] (9,-2.05)--node[above,sloped]{ACK，5030 / 1031}(0,-2.75);
+\node[anchor=east] at (-.1,-.8) {FinWait1};
+\node[anchor=west] at (9.1,-1.5) {CloseWait};
+\node[warnnode] at (0,-3.4) {原版注销 C};
+\draw[dashed,DarkRed] (0,-3.85)--(0,-6.1);
+\draw[redarrow] (9,-4)--node[above,sloped]{FIN + ACK，5030 / 1031}(0,-4.7);
+\node[anchor=west] at (9.1,-4) {LastAck};
+\node[anchor=east,text=DarkRed] at (-.1,-4.7) {查找失败};
+\draw[dasharrow] (0,-5.35)--node[above,sloped]{仅对照版发出 ACK，1031 / 5031}(9,-6.05);
+\node[anchor=west] at (9.1,-6.05) {对照版 Closed};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{只把生命周期延长到这次回显结束}
+
+\code{python3 scripts/book\_net.py linger} 使用同样的回显线程、数据和单核交付规则。它在临时副本里补上三项动作。第一，主动端的 FIN 被完整确认后，让状态从 FinWait1 进入 FinWait2。第二，关闭回调遇到 FinWait2 时保留连接对象与表中登记。第三，LastAck 收到确认本端 FIN 的 ACK 时更新 \code{snd\_una} 并进入 Closed。
+
+此时第一份 FIN 的确认已在返回前到达，可以把 C 留在表里。待服务线程关闭并发回 FIN，C 能在原有的 FIN 处理分支进入 TimeWait，生成最后一份确认。该 ACK 又同步进入仍在关闭调用栈里的 S，后者现在能处理 LastAck。
+
+\begin{lstlisting}
+[kept] state=6
+[tcp] depth=2 sport=40001 dport=8080 flags=10 seq=1031 ack=5031 win=8192 len=0 sum=be52
+[drop] port=8080 state=0 una=5031 nxt=5031 rcv=1031
+[kept] final=9 una=1031 rcv=5031
+\end{lstlisting}
+
+上面摘录了关键字段。脚本还比较从第一份 SYN 到最后一份 ACK 的全部段。原版共十段，改造版十一段。两边都有三段握手、两段数据和两段纯数据确认。差异集中在关闭阶段，从三段变为四段。这次关闭采用分别确认的顺序。其他 TCP 轨迹允许把确认和 FIN 合在一段中，判断正确性仍应检查序号、双方状态和清理时机。
+
+\begin{pitfallbox}{为什么不能把这个实验命名为完整的 TIME\_WAIT 实现}
+对照版只用一个全局指针持有这一条连接，服务线程结束后由实验入口显式注销并释放，没有按计时器等待，没有处理 FIN 重传，也没有多连接并发回收。它甚至依赖第一份 ACK 同步到达。真实异步关闭需要在最后一个文件引用释放时仍为协议状态保留独立所有者，直到协议允许回收。
+\end{pitfallbox}
+
+\paragraph{再追一步，锁和引用保护的范围一样吗}
+\code{tcp\_input} 在全局表锁内找到 \code{exact}，释放表锁以后才拿对象锁。另一核若恰好关闭并释放该对象，原有指针的生命周期由谁保障？设计并发版本时，需要在可查到对象的保护区间内取得有效引用，处理结束后再释放。注销操作应阻止新查找，并允许已有处理者走完。这是从源码提出的设计要求，单核关闭对照没有验证这一并发场景。

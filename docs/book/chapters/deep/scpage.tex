@@ -1,0 +1,64 @@
+\section{内存扩大 64 倍，两次启动为什么都只用七张页表}
+
+\code{memory} 还做了另一件事。它从 \code{sv39::kernel\_root()} 出发，递归遍历有效的页表项。每遇到一个有效项就问，当前项已经有读、写、执行权限中的任意一种吗？如果有，就算一个叶子。否则沿物理页号找到下一张页表。遍历时分别统计三个层次的叶子，再数真正走过多少张表。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+leaves=0/81/521 tables=7
+leaves=7/529/521 tables=7
+\end{lstlisting}
+\end{minipage}\par
+
+三个数字依次表示 1 GiB、2 MiB 和 4 KiB 的叶子数。为什么 8 GiB 中只有七个 1 GiB 叶子？为什么两行都有 521 个最小粒度叶子？先画 RAM 所在的那一段，别急着把设备算进去。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.2cm] (a) at (0,2.8) {根项 2};
+\node[hwboxnode,minimum width=3.2cm] (b) at (5.1,2.8) {根项 3 至 9};
+\node[kernnode,minimum width=3.2cm] (c) at (0,1.3) {一张 L1 表};
+\node[graynode,minimum width=3.2cm] (d) at (-4.6,-.3) {第 0 项为空};
+\node[usernode,minimum width=3.2cm] (e) at (0,-.3) {第 1 项指向 L0};
+\node[hwboxnode,minimum width=3.2cm] (f) at (5.1,-.3) {第 2 至 511 项};
+\node[graynode] (g) at (-4.6,-1.85) {最初 2 MiB};
+\node[usernode] (h) at (0,-1.85) {512 张 4 KiB 页};
+\node[hwboxnode] (i) at (5.1,-1.85) {510 个 2 MiB 叶子};
+\draw[vecarrow] (a)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (c)--(e);
+\draw[vecarrow] (c)--(f);
+\draw[dasharrow] (d)--(g);
+\draw[vecarrow] (e)--(h);
+\draw[vecarrow] (f)--(i);
+\node[align=center] at (5.1,1.5) {七个根项本身就是叶子\\不再分配下级表};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+根项 2 覆盖从 \code{0x80000000} 起的第一个 GiB。内核从 \code{0x80200000} 开始映射，最初 2 MiB 不在这段恒等映射内。接下来的 2 MiB 同时容纳代码、只读数据、可写数据和内核末尾以后的普通 RAM。前几段要设置不同权限，后面一小段到达下一个 2 MiB 边界之前又不满足大页对齐，于是用同一张 L0 表的 512 个小页描述它们。
+
+从 \code{0x80400000} 到 \code{0xc0000000}，正好用 510 个 2 MiB 叶子。接下来的区间从 3 GiB 的地址起步，到 10 GiB 为止。这段在 \code{map\_identity\_range} 里同时满足地址按 1 GiB 对齐、剩余长度至少 1 GiB、允许大页三个条件，连续命中七次 \code{map\_gigapage}。
+
+\subsection{把外围设备也加进来}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r r r X@{}}
+\toprule
+区间 & 1 GiB & 2 MiB & 4 KiB & 依据 \\
+\midrule
+大内存 RAM & 7 & 510 & 512 & 第一段有权限边界和保留空洞 \\
+PLIC & 0 & 3 & 0 & 总长 6 MiB \\
+UART 与 VirtIO 插槽 & 0 & 0 & 9 & 从 \code{0x10000000} 开始的九页 \\
+PCI 配置与设备窗口 & 0 & 16 & 0 & 两段各 16 MiB \\
+合计 & 7 & 529 & 521 & 含设备地址，不能直接拿来当物理页数 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+小内存只有 128 MiB，RAM 部分减掉开头 4 MiB 后剩下 62 个 2 MiB 叶子。再加相同的 19 个设备大页，得到 81。这个例子能把“物理页”“页表项”和“放页表项的物理页”三个计数分开。它们的单位都容易被口头简称成页，数值却相差几个数量级。
+
+真正的页表页只有一张根表，根项 0、2、128、129 分别需要一张 L1 表，再为串口附近和内核分段附近各放一张 L0 表。$1+4+2=7$。新增的七个 GiB 叶子直接填进已有根表，各占八字节。因此两次都是 $7\times4096=28{,}672$ 字节。
+
+\begin{labbox}{去掉最大粒度会增加多少页表内存}
+把后七个 GiB 全部改成 2 MiB 叶子。每个 GiB 需要 512 个 L1 项，恰好一张表，额外七张。若对这同一段进一步全部改成 4 KiB 叶子，还要额外 $7\times512$ 张 L0 表。页表遍历深度也从在根部命中，变成经过 L1 再到 L0。能否使用大页首先取决于整段地址及权限是否允许合在一起。
+\end{labbox}

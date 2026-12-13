@@ -1,0 +1,19 @@
+\subsection{有名字的事件，在哪里被触发}
+\code{TracePoint} 声明了 VfsRead、SchedSwitch、NetRx 三个枚举值。\code{g\_tracepoints} 为每个值分配一个槽，所以三个挂接动作都能成功。接下来在标签中查谁实际调用事件函数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+git grep -n 'trace_event(' lesson-19 -- kernel
+python3 scripts/book_observe.py events
+switched=1 live=1/0/0
+manual=1/1/1 buckets=1/1/1
+\end{lstlisting}
+\end{minipage}\par
+脚本让一个真实内核线程启动并退出，确认调度器的切换总数已经增加。再做一次真正经过 VFS 的读。三个计数按上述枚举顺序打印。这个实验没有实际网络接收，因此第一行不足以判断网络埋点。回到搜索结果，排除声明与定义，才能看见当前接入的生产路径。
+
+第二行在实验里直接向后两个槽各发一条事件。三份程序的键分别为 10、11、12，最终各为一。表明槽、挂接和解释器对这三个编号都能工作，差别在于实际业务路径是否提供触发者。若把这两条人工事件也写成“系统收到一个网络包，发生一次调度”，就把实验输入误当成了系统观测。
+
+
+\begin{labbox}{给新事件选择一个精确位置}
+若想统计调度，先决定记录每次请求调度、每次选人还是每次真的换栈。同一任务保留当前 CPU 时三种数值不相等。若想统计收包，决定在驱动收到帧、协议检验通过还是套接字收下数据时增加。一个可读的事件名还应有一份触发条件说明。
+\end{labbox}

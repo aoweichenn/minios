@@ -1,0 +1,30 @@
+\subsection{只用五行代码确定观测边界}
+打开 \code{kernel/fs/vfs.cpp} 的 \code{fs::read}。下面保留影响观察的全部判断，把时间变量和返回值单独列出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (!file || !file->fops || !file->fops->read)
+    return -1;
+u64 t0 = arch::read_time();
+isize r = file->fops->read(file, buf, len);
+bpf::trace_event(bpf::TracePoint::VfsRead,
+                 arch::read_time() - t0);
+return r;
+\end{lstlisting}
+\end{minipage}\par
+进入 \code{fs::read} 与进入 \code{FileOps::read} 之间隔着检查。读函数指针为空时，根本没有读取起止时间。若真正调用了回调，即使回调返回零或负值，仍然进入事件函数。事件的唯一上下文参数是时间差，里面没有文件名、编号、请求长度、实际返回值或调用者身份。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+问题 & 仅用当前上下文能否回答 \\
+\midrule
+这次回调持续多少计数单位 & 可以，R1 初值正是传入的差值 \\
+是否超过设定阈值 & 可以，根据 R1 分支后更新桶 \\
+成功读出了多少字节 & 缺少有符号返回值 \\
+哪笔 SQE 导致了本事件 & 缺少跨层关联标识 \\
+多少时间花在排队 & 计时开始时已经走到了回调入口附近 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+若回调在空管道里睡了三十毫秒，计数器在睡眠期间仍向前走，这段等待会进入时间差。一个很长的读事件不一定表示当前核执行了同样长的计算。要区分运行时间与阻塞时间，需要调度事件或额外的线程运行量记录。

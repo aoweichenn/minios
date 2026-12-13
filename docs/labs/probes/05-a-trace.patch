@@ -1,0 +1,25 @@
+--- a/kernel/mm/vma.cpp
++++ b/kernel/mm/vma.cpp
+@@ -205,6 +205,12 @@
+             }
+             arch::sfence_vma_addr(page_va);
+             ++mm->cow_faults;
++            if (page_va == 0x50000000ULL) {
++                const u64 after = sv39::pte_to_pa(*pte);
++                kprintf("[lab] refs=%u pa=%lx -> %lx %s flags=%lx\n",
++                        refs, old_pa, after, old_pa == after ? "reuse" : "copy",
++                        u64(*pte & 1023));
++            }
+             return true;
+         }
+         return false;
+--- a/kernel/mm/vma.cpp
++++ b/kernel/mm/vma.cpp
+@@ -227,6 +227,7 @@
+     }
+     arch::sfence_vma_addr(page_va);
+     ++mm->demand_faults;
++    kprintf("[lab] demand va=%lx pa=%lx\n", page_va, pa);
+     return true;
+ }
+ 

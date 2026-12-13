@@ -1,0 +1,63 @@
+\section{亲手改一次陷入返回后的寄存器}
+\label{sec:editframe}
+应用程序里，一个函数能用返回值改变调用者接下来的计算。中断发生时，被打断的代码甚至没有执行过 \code{call}。处理函数拿到一个指针，凭什么还能改变那段代码接下来读到的寄存器？
+
+在本版仓库运行 \code{python3 scripts/book\_machine.py events}。脚本在 \code{lesson-01} 的副本中引入两个文件。观测代码 \code{events.hpp} 与补丁 \code{events.patch} 都在 \code{docs/labs/machine/} 下。所有实验只启用一个 hart。先看第一处改动，把单独的断点换成三条连在一起的汇编。
+\begin{lstlisting}[language=C++]
+u64 after;
+asm volatile("li t0, 41\n ebreak\n mv %0, t0"
+             : "=r"(after) :: "t0", "memory");
+\end{lstlisting}
+断点前将十进制 41 写入 \code{t0}。断点后第一件事就是把 \code{t0} 复制给输出操作数。三条指令写在同一个模板里，避免中间插入编译器生成的普通运算。破坏列表中的 \code{t0} 告诉编译器，不能指望原来占用这个寄存器的值在这段代码之后仍然存在。
+
+\begin{lstlisting}
+[frame] sp=80208f90 tf=80208e70 gap=288 ra=8020120a t0=29 S=100 cause=3
+[resume] t0=42 SIE=0->0
+\end{lstlisting}
+先核对进制。第一行的 \code{gap} 为十进制，其余数按十六进制打印。\code{0x29} 正好是十进制 41。第二行的 42 按十进制打印。多出来的一发生在 C++ 分发器处理断点时。
+\begin{lstlisting}[language=C++]
+tf->regs[5] += 1;
+\end{lstlisting}
+
+\subsection{把 C++ 左值换算成一个确切地址}
+设 $F$ 为传给分发器的指针。入口先移动栈顶，故 $F=\mathtt{0x80208f90}-\mathtt{0x120}=\mathtt{0x80208e70}$。传给 C++ 时，$F$ 同时满足两个约束。它是帧的最低地址，而且其低四位为零，普通函数序言可以按 16 字节对齐继续向下分配。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+字段 & 偏移 & 存放位置 & 退出时的用途 \\
+\midrule
+\code{regs[1]} & 8 & \code{80208e78} & 恢复原 \code{ra}，覆盖调用分发器时的返回地址 \\
+\code{regs[2]} & 16 & \code{80208e80} & 记录原 \code{sp}，供检查 \\
+\code{regs[5]} & 40 & \code{80208e98} & \code{ld x5,40(sp)} 取走改过的值 \\
+\code{sstatus} & 256 & \code{80208f70} & 写回状态，决定 \code{sret} 的行为 \\
+\code{sepc} & 264 & \code{80208f78} & 写回恢复执行的位置 \\
+\code{stval} & 272 & \code{80208f80} & 交给处理程序诊断 \\
+\code{scause} & 280 & \code{80208f88} & 分发时决定走哪条路径 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+沿最后一个槽再向上走 8 字节，地址恰好回到原 \code{sp}。这项验算可以发现结构体新增字段但汇编常量未同步的错误。反过来，只校验 \code{sizeof} 无法发现两个等宽字段被调换。本课的 \code{trap.hpp} 已逐项检查四个 CSR 偏移和总大小。下面用编译器内建操作重写，并补上寄存器数组的起点。
+\begin{lstlisting}[language=C++]
+using TF = arch::trap::TrapFrame;
+static_assert(sizeof(TF) == 288);
+static_assert(__builtin_offsetof(TF, regs) == 0);
+static_assert(__builtin_offsetof(TF, sstatus) == 256);
+static_assert(__builtin_offsetof(TF, sepc) == 264);
+static_assert(__builtin_offsetof(TF, stval) == 272);
+static_assert(__builtin_offsetof(TF, scause) == 280);
+\end{lstlisting}
+这些断言把 C++ 的布局钉住。若汇编里仍然手写另一组偏移，还需要核对两边，或者从同一份定义生成汇编常量。
+
+\subsection{快照里的每个值都能改写现场吗}
+先在纸上把 \code{regs[5]} 换成 \code{regs[2]}。沿 \code{kernel\_trap\_entry} 的退出半段找哪个 \code{ld} 读了偏移 16。找不到。恢复栈顶用的是 \code{addi sp,sp,288}。所以改这一个槽只会改变读这份快照的人所见的数值。另一个极端是 \code{regs[0]}，即使安排加载到 \code{x0}，结果也会被丢弃。还可以查 \code{scause} 和 \code{stval}，这条返回路径没有把它们重新写入 CSR。
+
+再看 \code{ra} 与 \code{sepc}。断点前最后一次调用留下的 \code{ra} 是 \code{0x8020120a}，这次断点本身在 \code{0x80201212}。处理器不靠 \code{ra} 寻找被中断处。分发器根据本次两字节编码把保存的 \code{sepc} 推到 \code{0x80201214}。假若误把 \code{ra} 填给 \code{sepc}，控制流会退回已经执行过的代码。即使所有通用寄存器都恢复正确，程序也可能重复产生副作用。
+
+\begin{labbox}{把寄存器当作有先后顺序的资源}
+入口第一次改写 \code{t0} 之前，必须先把原值放到 \code{F+40}。随后可以拿它反算旧栈顶，再依次读取 CSR。出口恰好相反，先借 \code{t0} 恢复两个 CSR，最后才加载 \code{F+40}。若把 \code{ld x5,40(sp)} 提前到写 \code{sepc} 之前，恢复后可能得到一个代码地址。仅检查断点次数和打印 PASS 都发现不了这个错误，而 \code{after == 42} 可以。
+\end{labbox}
+
+\subsection{嵌套陷入会覆盖哪份记录}
+想象入口刚保存好原 \code{t0}，还没有读出 \code{sepc}。此时下一条存储触发同步异常，并且新异常也进入 S 态。每个 hart 的 \code{sepc} 只有一份，新值会指向出错的存储。即使第二次入口能顺利保存所有寄存器，第一次被打断的位置也可能已经找不回来了。\code{SIE=0} 约束的是中断，不能让一条无效的访存变得合法。
+
+这个例子解释了为什么入口汇编在建立可靠栈和保存关键状态之前尽量少做事。就算两次都能分配帧，两个 288 字节的帧也已经用掉 576 字节，分发器和日志函数各自还有额外开销。换成用户态进入时还要先取得可信的内核栈，不能让应用随意提供这 288 字节的写入地址。到第 7 章再读一次切栈代码，先找第一次写内存，再倒推这条存储使用的地址从哪里来。

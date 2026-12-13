@@ -1,0 +1,68 @@
+\section{把读到的字节数交给一个小程序}
+
+我们现在能逐条取得请求编号和结果。服务运行一天后，想知道多数读请求只得到了几个字节，还是几乎每次都读满。直接在取结果的循环里加四个计数器就能回答。若想把分桶规则独立出来，允许换一张指令表就换一种统计方法，需要约定这张表能读取什么、能修改什么，以及执行多久会结束。
+
+\code{kernel/bpf/include/bpf/minibpf.hpp} 定义了这里使用的微型指令集。\code{exec} 接收一张 \code{Insn} 表、条目数和一个 64 位上下文参数。输入放进 R1，返回值从 R0 取。其余六个虚拟寄存器做临时变量。唯一能跨多次调用保留下来的统计结果存在全局 Map 里。本课把程序直接编进内核，原版给它喂的是十二个常量。稍后再由实验代码把 CQE 的结果喂进去。
+
+\subsection{先按一种熟悉的语言读指令表}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+指令 & 借用 C++ 表达含义 & 执行前要知道的值 \\
+\midrule
+\code{MOV\_IMM} & \code{R[d] = imm} & 无须读取旧目的寄存器 \\
+\code{MOV\_REG} & \code{R[d] = R[s]} & 源寄存器 \\
+\code{ADD\_IMM} & \code{R[d] += imm} & 目的寄存器的旧值 \\
+\code{ADD\_REG}、\code{SUB\_REG} & 加或减 \code{R[s]} & 目的与源的旧值 \\
+\code{RSH\_IMM} & \code{R[d] >>= (imm \& 63)} & 无符号的 64 位旧值 \\
+\code{AND\_IMM} & \code{R[d] \&= imm} & 目的寄存器的旧值 \\
+\code{MAP\_INC} & 以低六位选桶并加一 & 用作索引的寄存器 \\
+\code{JGT\_IMM} & 大于立即数则跳转 & 做无符号比较的寄存器 \\
+\code{JMP} & 总是跳转 & 无寄存器输入 \\
+\code{EXIT} & \code{return R[0]} & 返回寄存器 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这里的 \code{d}、\code{s} 分别来自 \code{dst} 和 \code{src}，\code{imm} 是指令中的立即数。寄存器是 \code{u64}，加减按 $2^{64}$ 取模。\code{RSH\_IMM} 先取移位量的低六位，因而写 64 会得到零位移。\code{MAP\_INC} 只对 Map 做更新，不会把桶内的新计数写回索引寄存器。要知道 \code{exec} 返回的是计数还是桶号，需要查看 \code{EXIT} 前最后一次向 R0 写入的操作。
+
+\subsection{同一张表在 RV64 上长什么样}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+struct Insn {
+    u8 op;
+    u8 dst;
+    u8 src;
+    i16 off;
+    u64 imm;
+};
+\end{lstlisting}
+\end{minipage}\par
+
+前三个字段各一个字节，偏移 3 处留空，偏移 4 处放有符号的两字节位移，偏移 6 和 7 留空，偏移 8 处放立即数。于是表中相邻两项的首地址相差 16。虚拟机的一条指令与 CPU 的一条指令有不同的编码、不同的 PC 和不同的寄存器文件。
+
+在 \code{asm} 输出的 \code{bpf::exec} 里找到这几段。这里保留原寄存器名，略去为常量和地址装载服务的指令。入口的 \code{a0} 指向程序，\code{a1} 是表长，\code{a2} 最初是上下文。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+addi   sp, sp, -0x50
+# ...
+sd     zero, 0x0(sp)
+sd     a2,   0x8(sp)
+# ...
+li     a2, 0
+mv     a6, sp
+# ...
+slli   t1, a2, 0x4
+add    t1, t1, a0
+lbu    t2, 0x0(t1)
+\end{lstlisting}
+\end{minipage}\par
+
+原上下文被保存到 \code{sp+8}，也就是 R1。接下来 \code{a2} 改作虚拟 PC，循环里左移 4 得到字节偏移，\code{t1} 指向当前项。\code{a6} 保存虚拟寄存器数组的起点。假设当前项在编号 5，\code{dst=2}，这次取指地址是程序首地址加 80，目的寄存器的地址则是 \code{sp+16}。一边乘 16，另一边乘 8。把两处比例算对，调试器里的内存就能直接读成程序状态。
+
+\begin{hwbox}{解释器里的间接跳转}
+这次编译中，取出操作码后先减一，比较是否超出一张跳转表的索引范围。在范围内，按八字节步长从表中取出地址，再用 \code{jr} 进入某个操作的宿主代码。这里跳的是 RV64 指令地址。稍后 \code{JGT\_IMM} 修改的是虚拟 PC，下一次仍回到同一个分派循环。两种跳转同时出现在反汇编里，区分它们的办法是看更新的是哪一个程序计数器。
+\end{hwbox}

@@ -1,0 +1,33 @@
+\section{跨过低水位的那一次分配}
+
+\code{water} 在一台独立的 QEMU 客户机里保留一张已访问的匿名页，逐页向伙伴系统借用内存，把每张页的物理地址记入预留数组。实验只走到低水位以下一页，立即按记录归还所有借页，并断言空闲页数回到实验前的值。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+managed=31678 low=494 held=31127
+delta=0  below=0 out=0 rss=1
+delta=-1 below=1 out=0 rss=1
+returned=31128 below=0 out=0
+\end{lstlisting}
+\end{minipage}\par
+
+水位按伙伴系统管理的页数 $N$ 计算。先做整数除法得到 $\lfloor N/128\rfloor$，把结果限制在 64 到 4096 之间得到最低水位。低水位取其两倍，高水位取其四倍。本次依次是 247、494、988。预留数组等静态数据改变了内核镜像占用，所以实验中的 $N$ 和原版启动日志可能不同。
+
+由第一行还可以反推采样开始时的空闲量。借走 31127 页后恰好剩 494 页，原先便有 31621 页空闲。再借一页才使 \code{below\_low\_watermark} 成立，因为实现用了严格小于。此时匿名页仍然常驻，换出计数没有增加。
+
+\subsection{从函数定义追到调用者}
+
+在 \code{lesson-16} 快照根目录检查三个接口，分清声明、定义与调用。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+git grep -nE 'below_low_watermark\(|reclaim_pages\(|oom_kill_victim\(' \
+    lesson-16 -- kernel
+\end{lstlisting}
+\end{minipage}\par
+
+在该标签里找不到把低水位判断、主动回收和最终处置串起来的生产调用链。本章前面的多次 \code{reclaim\_pages} 都是探针显式调用。只检查某一时刻的布尔返回值，不会让一个负责后台回收的线程自动开始工作。
+
+\begin{linuxbox}{给分配请求补上上下文}
+在 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/mm/page_alloc.c\#L3397}{分配慢路径附近}寻找唤醒后台回收和允许直接回收的条件，再看\href{https://github.com/torvalds/linux/blob/v6.6/mm/page_alloc.c\#L5259}{分区水位设置}。记录申请的阶数、可用分区和调用者能否进入回收。一个全局空闲页总数不足以决定这三件事。
+\end{linuxbox}

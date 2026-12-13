@@ -1,0 +1,66 @@
+\section{保证下一批总能交出结果}
+
+把上面的实验换到普通模式里。调用者自己运行 \code{process\_sq}，也只有它自己会在 \code{uring\_enter} 返回后取结果。假设上次有 30 条结果没取，这一轮又提交了 3 条 NOP。前两条填满 CQ，第三条在 \code{push\_cqe} 里让出处理器。需要取结果的那几行代码还在调用栈下方，只有 \code{uring\_enter} 返回才会执行。现在应当修改的是提交策略。
+
+\subsection{从一次调用的前置条件推导算法}
+
+设进入处理前有 $q$ 条未领记录，已有 $s$ 条待处理请求。没有其他生产者追加，也没有独立完成消费者。若每条请求都返回一条记录，处理这一批需要
+\[
+                    s\le 32-q .
+\]
+这条式子不必等到进入调用前才检查。每次提交成功先记一笔，每次真正取到一条结果再减一笔，把未结算数限制在 32 以内。这样处理线程就算把全部剩余请求都做完，CQ 也有足够空间。在执行者可能独立活动的情形，记账要包含已从 SQ 取走而未发布的那一条。
+
+实验 \code{credit} 把上限设为 24。留下八格是这个实验的选择，便于读者尝试其他值。不存在紧急请求暗中占用那八格。连续投递 257 条 NOP，每次领结果只允许取 7 条，模拟上层解析能力有限的服务循环。下面是 \code{worker.hpp} 的主体，\code{reap} 会同时校验 CQE 的编号和标志。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+while (got < count) {
+    while (sent < count && sent - got < limit) {
+        post(r, nop(sent));
+        ++sent;
+    }
+    uring_enter(r);
+    ++calls;
+    if (r->cq_ready() > high) high = r->cq_ready();
+    for (u32 i = 0; i < 7 && got < count; ++i) {
+        KASSERT(reap(r, got) == 0, "credit");
+        ++got;
+    }
+}
+\end{lstlisting}
+\end{minipage}\par
+
+为什么这里可以不先判 \code{cq\_ready} 是否为零，就调用 \code{reap}？普通模式下，每个 \code{uring\_enter} 返回时已处理完本批 NOP。只要后面还够七条，总有至少七条已经投递且尚未取走。收尾时 \code{got < count} 挡住多取的部分。这一性质来自输入、循环和执行模式，不能直接套到有独立线程的轮询模式。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r r X@{}}
+\toprule
+轮次 & 新提交 & 累计提交 & 取前 CQ & 累计领走 & 轮末还欠的记录 \\
+\midrule
+1 & 24 & 24 & 24 & 7 & 17 \\
+2 & 7 & 31 & 24 & 14 & 17 \\
+3 & 7 & 38 & 24 & 21 & 17 \\
+34 & 7 & 255 & 24 & 238 & 17 \\
+35 & 2 & 257 & 19 & 245 & 12 \\
+36 & 0 & 257 & 12 & 252 & 5 \\
+37 & 0 & 257 & 5 & 257 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+credit sent=257 got=257 high=24 calls=37
+credit sq=257/257 cq=257/257
+\end{lstlisting}
+\end{minipage}\par
+
+从第 2 轮起，已经占用的 17 个名额只允许新添 7 条。第 34 轮末累计提交 $24+33\times7=255$，还差两条。最后两轮没有新工作，依然调用了 \code{uring\_enter}。可以在新提交数为零时省去这两次调用，保持收取循环不变。优化前应当预测，调用数变成 35，峰值和四个最终游标都不变。
+
+\subsection{把 NOP 换回写请求}
+
+把领到记录与完成整个业务分开。若一个长消息分成三次写，前两次短写都要先对旧的 SQE 销账，再根据已写字节数构造新的 SQE。整个消息的正文还不能还给内存池。若 \code{res} 为负，也要归还这一次提交所占用的名额。否则每次文件错误都让上限永久缩小一格。
+
+\begin{labbox}{把等待条件也写入证明}
+限制在途数解决了因 CQ 空间不足而无法发布的问题。要保证循环最终结束，还需要每个文件操作能返回、执行者有机会被调度、结果消费者继续工作。把 \code{blocked} 的管道读换进第一批，即便上限改成一，仍然要有人写入或关闭最后一个写端。容量证明和进度证明需要分别完成。
+\end{labbox}

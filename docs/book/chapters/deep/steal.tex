@@ -1,0 +1,62 @@
+\section{迁移一条被打断的线程，需要带走哪些现场}
+\label{sec:steal}
+
+单核实验能确定 \code{sp} 和 \code{sepc} 的含义。现在只改一个前提。A 在 CPU 0 上被打断，把陷入帧留在自己的栈上。等它重新运行时，执行者变成 CPU 1。此时 \code{sp} 应该指向 A 的栈，\code{tp} 该指向谁？沿着允许这次迁移的代码走，最后再回答。
+
+\subsection{先核对所谓的负载}
+
+\code{lesson-04} 把每核等待链表中的任务数记在 \code{nr\_running}。在 \code{enqueue\_locked} 中加一，在本地选出或被其他核摘走时减一，正在执行的任务已经不在其中。考虑一台双核机器。CPU 0 正独占执行一个计算线程，CPU 1 正在空闲循环中，二者的计数都是零。这时从 CPU 0 创建一个普通工作线程，未指定首选核。目标选择从编号 0 开始，仅在发现严格更小的计数时替换当前最佳目标。因此，在上述静止快照中会选 CPU 0。新线程进入本地队列，没有跨核入队的 IPI，空闲核要等到下次检查才能来取。
+
+把例子再改一次。CPU 0 的等待链表按入队先后为 A、B、C，CPU 1 等待链表为空。CPU 1 调用 \code{try\_steal\_task}，扫描在线核，选择等待数最大的候选。它不持有自己的队列锁，尝试获取对端锁，失败就结束本次尝试。成功后必须再看链表是否为空。本核看到“3”的时刻与真正拿到锁的时刻之间，CPU 0 完全可能已经在运行 C。拿到锁后，若仍是 A、B、C，就直接取 \code{peer.runnable.prev} 指向的 C。这里没有调用本地虚拟截止期比较器。
+
+因此，队尾意味着最后链入。假设 C 刚在 CPU 0 上用完一片，刚刚回队，它反而可能是最后接触过缓存的任务。队列中没有最近访存时间或缓存命中记录。把队尾称作“最冷任务”需要额外的证据。类似地，迁走的 C 带着来源队列的虚拟时间，窃取路径并未先调用目的队列的 \code{enqueue\_locked}。若两核下界分别是 9000、1000，C 的虚拟时间为 9500，源核相对差值只有 500，到了目的核却成为 8500。它本次已经获选，差异要到下一次参与比较时才有机会体现。
+
+\subsection{尝试加锁时，获取操作落在哪个地址}
+
+第~\ref{sec:handoff}~节的交接图假设锁提供了预期的可见性。现在用第 5 章的方法验证这个前提。先把 \code{kernel/sync/include/sync/spinlock.hpp} 中两个原子对象缩写为 \code{next} 与 \code{serving}。考虑上一位拿到票 7，发号器已经指向 8，并且没有其他候选的情形。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r X X@{}}
+\toprule
+步骤 & CPU 0 正常释放 & CPU 1 尝试获取\\
+\midrule
+1 & 持票 7，修改队列的两个链表指针 & \\
+2 & 对 \code{serving} 做 Release 写 8 & \\
+3 & & 对 \code{serving} 做 Relaxed 读，得到 8\\
+4 & & 在 \code{next} 上做成功的 Acquire CAS，把 8 改成 9\\
+5 & & 开始读取链表指针\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+读到 8 说明什么？若不考虑票号绕回，CAS 成功说明本次发号权没有被其他候选抢先取得。但第四步取得的是 \code{next} 的值，第二步发布的是 \code{serving} 的值。只有第三步实际读取了这次释放，它用的却是 Relaxed。正常 \code{lock} 路径轮询 \code{serving} 时用的是 Acquire。两条路径都能判断是否轮到自己，能否继承上一位写入的链表内容却要分别证明。
+
+按 \href{https://eel.is/c++draft/atomics.order}{C++ 原子顺序规则}，要靠释放与获取直接建立同步，获取操作必须读到相应原子对象上的发布值或对应释放序列中的值。这里不能拿另一个对象上的 Acquire 来补这条边。对这一条路径，一个局部的修正思路是把第三步改成 Acquire，仍要求发号 CAS 成功才进入临界区。在没有绕回歧义的前提下，成功者既观察到交接，又取得唯一票号。还要检验锁的初始化、失败分支和长时间停顿引起的票号复用。
+
+还有独立的一处问题。\code{try\_steal\_task} 与 \code{enqueue\_task} 扫描别核负载时，读取的是普通 \code{u64} 字段，更新方在队列锁内写它。只给写者上锁不能保护锁外读者。按 \href{https://eel.is/c++draft/intro.races}{C++ 数据竞争规则}，无先行关系的冲突访问不能简单解释成“允许读旧值”。一种做法是让所有读写都使用原子计数，扫描使用 Relaxed 只选目标，拿到有正确同步语义的队列锁后再检查链表。即使如此，逐核读取也不能提供同一瞬间的全机快照。前述负载例子是在无并发修改时做的推演。
+
+\subsection{跨核返回要穿过两份恢复代码}
+
+暂时假定队列已正确交接。设 \code{P0} 与 \code{P1} 分别是两核的 \code{PerCpu} 地址。只根据源码推演跨核返回，不要求单核脚本制造迁移。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+位置 & 硬件 \code{tp} & 同一时刻保存了什么\\
+\midrule
+A 在核 0 陷入 & P0 & \code{sd x4,4*8(sp)} 把 P0 留在 A 的陷入帧。\\
+A 在核 0 切出 & P0 & \code{CalleeContext} 没有 \code{tp} 槽位。\\
+核 1 恢复 A & P1 & 栈换成 A 的，\code{tp} 仍指向目的核。\\
+核 1 执行收尾 & P1 & 通过本核的 \code{prev\_to\_finish} 找刚刚切走的任务。\\
+第 04 课陷入返回 & P0 & \code{ld x4,4*8(sp)} 又从 A 的旧帧载入 P0。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+如果这条路径真的跨核走完，最后一次恢复就会把 CPU 1 上的 \code{current\_cpu()} 引向 CPU 0 的块。只看 \code{switch.S} 会漏掉这个问题。只测主动 \code{yield} 也未必能发现，因为普通主动切换没有这层定时器陷入返回。一个合适的迁移测试要能独立辨认执行核，不能让“预期核号”和“实际核号”同时来自同一个待检验的 \code{tp}。
+
+把 \code{lesson-04} 与 \code{lesson-05} 的 \code{trap\_entry.S} 对照，重点找 \code{.Lret\_to\_kernel}。第 05 课返回 S 态时不再从陷入帧中加载 \code{x4}。返回 U 态时则必须装入用户的 \code{tp}，同时把目的核的内核指针交给 \code{sscratch}。现在问题有了两个答案。内核每核指针跟着执行核，用户线程指针跟着用户线程。只按寄存器编号机械地保存和恢复，无法表达这个区别。
+
+\begin{labbox}{IPI 到达就一定换人吗}
+读 \code{kernel/arch/riscv64/smp.cpp} 的 \code{on\_ipi}。它清除软件中断待决位，增加本核计数并报告静默状态，未直接设置 \code{need\_resched}。从核若在 \code{wfi} 等待，返回空闲循环后有机会再次检查队列。若正在执行普通计算线程且原先没有重调度请求，退出软件中断时可能直接回到原线程。测量从远端入队到真正执行的延迟，需要分别记录入队、处理 IPI、选中任务和入口首次执行四个时间点。
+\end{labbox}

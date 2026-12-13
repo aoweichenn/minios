@@ -1,0 +1,37 @@
+\section{文件页在进程中改了位置，文件偏移还对吗}
+
+一个文件由五页组成，按页填满字母 A 到 E。把其中 B、C、D 三张从虚拟地址 \code{0x50000000} 开始映射到一个进程。用户要求只把中间一页改为只读。内核要做的第一项工作是修改区域记录。等以后真正访问这三页时，如何确保中间一页读到的仍然是 C？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_reclaim.py files
+i=0 pgoff=1 bits=d7 byte=B
+i=1 pgoff=2 bits=d3 byte=C
+i=2 pgoff=3 bits=d7 byte=D
+\end{lstlisting}
+\end{minipage}\par
+
+\code{mm\_mmap\_file} 取得的是文件字节偏移。本例从 4096 开始，它检查页对齐之后右移 12 位，存入 \code{vm\_pgoff} 的数是 1。若偏移为 7，本版本直接拒绝。进入缺页分支后，用页首 $P$、区域起点 $S$、每页 4096 字节计算
+\[
+ \text{文件页号}=\texttt{vm\_pgoff}+(P-S)/4096.
+\]
+对任一没有被解除的页，改变 VMA 的边界不能改变这个式子的结果。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l c X@{}}
+\toprule
+区域 & 起点 & 终点，不含 & 起始页号 & 计算文件页 C 时 \\
+\midrule
+切分前 & \code{50000000} & \code{50003000} & 1 & $1+1=2$ \\
+左段 & \code{50000000} & \code{50001000} & 1 & 不覆盖 C \\
+中段 & \code{50001000} & \code{50002000} & 2 & $2+0=2$ \\
+右段 & \code{50002000} & \code{50003000} & 3 & 不覆盖 C \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{先切左边，再切右边}
+
+\code{mm\_mprotect} 新建左段，把最初的起始页号留给它。中段沿用原区域对象，把文件起始页号增加一，再把虚拟起点前移一页。随后切右段时，从这个已经更新的基准开始加一，得到 3。若混用新文件偏移与旧虚拟起点，右段就会被多加一页。
+
+本实验是先切分才触发文件页缺页。若先把三页全部映好，再只改区域元数据，即使文件偏移算错，已有的 PTE 也可能让读取继续得到旧内容。安排测试顺序时要确保被检查的字段确实参与了后续计算。

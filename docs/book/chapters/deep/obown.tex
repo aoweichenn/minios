@@ -1,0 +1,25 @@
+\subsection{实验一，修改描述、数据与备用指针}
+\code{borrow} 准备两个数组 A 和 B，初始内容分别是 \code{12345}、\code{67890}。先登记 A，长度五。然后把调用者自己保存的那份描述改成 B、长度三。提交一张固定写，描述符的普通 \code{buf} 也故意指向 B。等提交成功后，再把 A 的第三个字符改为小写 x，最后才进入处理函数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py borrow
+data=12x45 original=1 len=5 free_delta=0 refs=1/1
+\end{lstlisting}
+\end{minipage}\par
+若环里保存的是调用者那份描述的地址，结果可能与 B 的前三字节有关。若登记时复制了正文，预期仍是 \code{12345}。实际上写入的是 A 在执行时的五个字符。\code{original} 检查环内基址仍指向 A，\code{len} 检查长度仍为五。普通字段中的 B 没有被使用。
+
+读者可以把时间点排成一张所有权表。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+时间 & 已复制的内容 & 仍由外部维持的对象 \\
+\midrule
+登记返回 & 基址和长度进入环内表 & 数据数组 A \\
+提交返回 & 一张 SQE 进入提交数组 & A、文件和将被查询的表项 \\
+处理者复制 SQE & 局部变量中有操作参数 & 尚未完成读写所用的内存与文件 \\
+拿到结果 & CQE 的编号、结果、标志 & 应用若还要读数据，仍需保留相应数组 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+登记前后空闲页数之差为零，提交前后文件引用均为一。前者本身不能证明没有对已有页取引用。后者提醒我们检查提交代码是否真的替请求延长了文件寿命。两者都要和源码里的具体写操作对照。

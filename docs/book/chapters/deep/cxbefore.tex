@@ -1,0 +1,24 @@
+\subsection{第一个危险窗口，准备睡时锁已经空了}
+从普通软件的条件变量经验出发，为何不能写成“拿不到锁就去睡”？假设 H 在第一次检查后离开短锁，L 此时解锁并广播，等待链表还空着。H 随后登记并睡下，X 已经空闲，也许很久都没有下一次广播。问题出在它依据一个已过时的条件入睡。
+
+\code{before} 在第一次失败和创建栈上 \code{WaitEntry} 之间插入一次 \code{yield}。L 等到这处标记出现后才解锁。H 重新得到 CPU 时，按原代码登记，拿短锁第二次检查，看到所有者为空，直接取得 X，再用 \code{finish\_wait} 清理登记。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X X}
+\toprule
+顺序 & H 所在路径 & L 所见 \\
+\midrule
+1 & 第一次检查，提升 L，临时让出 & H 还没进入互斥锁等待链表 \\
+2 & 已回到运行队列 & L 权重 4096，释放 X，广播无人 \\
+3 & 标记 Sleeping，挂等待节点 & 此时 X 空闲 \\
+4 & 复查成功，撤销等待，完成 & 回收 H，核对复查分支的标记 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+gap weight=4096 high_queued=1 completed=0
+recheck=2 completed=1
+\end{lstlisting}
+\end{minipage}\par
+第一行 \code{high\_queued} 读的是运行队列标志。把它当成 X 上已有等待节点，就会误以为是广播救了 H。第二行的 2 是人为插入的路径标记，表明走过登记后的获锁分支。只测最终 \code{completed=1} 无法确认走过哪一条路。

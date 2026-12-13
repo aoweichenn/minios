@@ -1,0 +1,49 @@
+\section{文件指针相同，下一次读会从哪里开始}
+
+日志写对了。现在要从同一份文件中取出一段固定格式的头部，再恢复顺序扫描。应用开发者很自然地想，既然请求已经带了偏移量，读头部应该不影响扫描位置。在本课先做一个六字节的实验。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py cursor
+cursor 0 res=3 text=cde f=5 other=0
+cursor 1 res=1 text=f f=6 other=0
+cursor 2 res=3 text=abc f=6 other=3
+cursor 3 res=3 text=abc f=3 other=3
+\end{lstlisting}
+\end{minipage}\par
+
+实验先用 \code{f} 写出 \code{abcdef}，此时 \code{f->offset} 为 6。再打开同一路径得到 \code{other}，断言两者指向同一 inode。两次打开各自得到一个 \code{File}，位置分别是 6 和 0。每次读申请三个字节，每次都等上一条完成再复用小数组。先读执行分支中的两句。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (sqe.offset != ~0ULL) sqe.file->offset = sqe.offset;
+return static_cast<i64>(fs::read(sqe.file, sqe.buf, sqe.len));
+\end{lstlisting}
+\end{minipage}\par
+
+\code{offset} 有 64 位。全一是保留值，告诉执行者跳过第一句里的赋值。零有具体含义，要求把当前位置改回文件开头。尤其要留心没有写全的聚合初始化。这个成员的默认值是零，漏填它会改变语义。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l l r r X@{}}
+\toprule
+次序 & 句柄 & 请求位置 & 读前 & 读后 & 能提供的数据 \\
+\midrule
+0 & \code{f} & 2 & 2 & 5 & $6-2=4$ 字节可用，取前三个 \\
+1 & \code{f} & 全一 & 5 & 6 & 只剩字符 f，申请量仍是 3 \\
+2 & \code{other} & 全一 & 0 & 3 & 从独立打开的位置取出 abc \\
+3 & \code{f} & 0 & 0 & 3 & 先重设位置，再取出 abc \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{从偏移量推到页内地址}
+
+\code{fs::read} 检查 \code{FileOps} 后调用具体的读函数。沿 \code{kernel/fs/vfs.cpp} 里的普通文件路径，先比较位置和 inode 长度，再用位置的高位算页号，低 12 位算页内偏移。每轮能复制的字节数同时受剩余请求量、离文件尾的距离和离页尾的距离约束。每复制完一段就推进 \code{file->offset}。
+
+把实验纸上放大一点。文件长 4,098，位置 4,094，申请 8。第一轮在页 0 的末尾取 2，第二轮在页 1 的开头取 2。余下的 4 个地址仍属于调用者的缓冲区，却没有本次文件数据。若要把结果送进解析器，传递完成记录里的 4。把原申请量 8 也传下去，解析器会连上次留下的尾巴一起读。
+
+\begin{labbox}{为什么保存位置再恢复仍有问题}
+扫描者甲读到 200。乙保存 200 并把位置改成 0。甲这时再顺序读，就可能先取到头部。即使甲碰巧在乙改位置之前又读到了 300，乙最后恢复 200 也会丢掉甲的推进。只在赋值的瞬间加锁保护不了这一串操作。在本课可以像实验那样另开一个文件，或让所有共享者统一串行地接触位置。设计新接口时，还可以把位置留在请求内，让底层读函数接收它。
+\end{labbox}
+
+还要检查写分支。它同样先设置位置，普通文件写路径若带 \code{O\_APPEND} 又会从 inode 长度出发。因而只盯着 SQE 上的数字不能确定最终写入点。管道则依据自己的读写游标工作，给 \code{File} 上的整数赋值并不能让一段已经读走的管道数据回来。

@@ -1,0 +1,198 @@
+\section{在 Linux 源码里找出提前复制的决定}
+\subsection{沿两个方向读同一张物理页}
+这一节用上游 v6.12 作为阅读版本，与本章发行版镜像所在的系列一致。发行版补丁仍可能改变实现。下面给出的调用点能解释样本现象，没有把它们当作从发行版内核捕获的栈。若手头只有上一章的 v6.6 源码，后面另列了两个关键函数名的差别。
+
+先在一张纸上画两条线。一条从进程创建走到页表复制，另一条从缓冲区登记走到页固定。两条线并不会在某个名为“处理 io\_uring 的 fork”的函数里相遇。它们共同读写的状态在地址空间和物理内存管理对象中。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,1.2) {登记向量};
+\node[kernnode] (b) at (4.7,1.2) {\code{io\_pin\_pages}};
+\node[graynode] (c) at (10,1.2) {页固定状态};
+\node[usernode] (d) at (0,-1.2) {复制地址空间};
+\node[usernode] (e) at (4.7,-1.2) {\code{copy\_page\_range}};
+\node[warnnode] (f) at (10,-1.2) {能否继续共享};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (e)--(f);
+\draw[dasharrow] (c)--node[right]{检查}(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+向上读，从 \href{https://github.com/torvalds/linux/blob/v6.12/io_uring/rsrc.c\#L913}{登记向量的页获取处}记录起始地址、长度和返回页数。向下读，从 \href{https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c\#L704}{复制 VMA 后对页表的处理}进入 \code{copy\_page\_range}。对本章这类已经写过的私有匿名页，跟到存在的普通叶项。先不要分心去读未出现的换出、大页或特殊设备映射分支。
+
+\subsection{若把两边都改成只读，会遇到什么矛盾}
+先假定一个更简单的内核，登记操作长期保留 P 的物理引用。创建子进程时一律让父子页表都指向 P，撤销双方的写权限。单看两张页表，这似乎足以保护子进程的旧版本。
+
+现在让父进程向先前登记的缓冲区发起一次文件读取。设数据路径已经持有 P 的引用，可以把结果写进 P，根本无需通过父进程当前的用户虚拟映射执行那条受保护的 \code{sd}。此时 P 的内容发生变化，子进程的只读映射也会看到变化。用户页表的 W 位约束通过那条翻译进行的存储，无法代替所有持有页引用的写入者建立版本边界。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+假设的处理方式 & 对父进程的影响 & 对子进程的影响 \\
+\midrule
+仍共同引用 P & 登记引用还能指向 P & 经其他路径改写 P 时，旧版本可能变化 \\
+只给父进程换页 & 用户 VA 看到新页，旧登记引用仍可能指向 P & 子保留的 P 仍可能被修改 \\
+把新副本交给子进程 & 父 VA 与原登记引用继续指向 P & 子拥有创建时的数据，之后与 P 分离 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这张表是用假想后续写入推导设计约束。本章的程序没有实际提交一次这样的文件读取。它专门让所有传输缺席，观察内核是否会在此之前就做出保守选择。第三行与两张真实页表的方向一致，留下原页的是父进程。
+
+\subsection{从反向映射处进入分支}
+从 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L976}{普通匿名页尝试增加子映射的位置}开始读。此时内核已经知道源 PTE 指向哪个数据页。它打算让这张匿名页再多一个用户映射。\code{folio\_try\_dup\_anon\_rmap\_pte} 的名字里有 try，重要之处就在于这次尝试可能不能安全完成。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+existing private anonymous page
+    |
+    +-- can add another mapping
+    |       retain data page
+    |       protect the writable source and the child entry
+    |
+    +-- cannot safely share this page
+            drop the temporary reference
+            copy_present_page(...)
+\end{lstlisting}
+\end{minipage}\par
+
+若走复制分支，先处理先前为共享取得的临时引用，再转入 \code{copy\_present\_page}。不要把这里的 \code{folio\_put} 解读为父进程放弃了自己的页。整个过程还要从它读取旧内容，父进程的有效映射依然存在。
+
+普通共享分支也有精细的工作。对于本例原先可写的私有区域，需要收紧源表的权限，再生成只读的子项。给子项设置旧状态解释了前面看到的 A 位差异。最后把条目安装进子表。源表和目的表的职责不对称，不能拿一条无条件的内存复制语句概括这一段。
+
+
+\begin{labbox}{如何验证读到了正确的分支}
+在源码旁边写出两组输入。对 A，\code{held} 预言复制路径，\code{released} 预言普通共享。对 B，两组都预言普通共享。只在 \code{copy\_page\_range} 入口下断点可以确认正在复制某段 VMA，却区分不了这三种结果。应把观察点继续移到具体地址的处理分支。
+\end{labbox}
+
+
+\subsection{地址空间级提示与逐页判断}
+再到 \href{https://github.com/torvalds/linux/blob/v6.12/include/linux/rmap.h\#L382}{匿名反向映射的约束}和 \href{https://github.com/torvalds/linux/blob/v6.12/include/linux/mm.h\#L1825}{\code{folio\_needs\_cow\_for\_dma}}。对当前讨论的路径，先有地址空间一级的 \code{MMF\_HAS\_PINNED} 检查，之后才可能查询具体 folio 的固定状态。
+
+假如你只读到第一个条件，可能会预言“这个进程登记过一次，所有页都会提前复制”。但 A 与 B 属于同一地址空间，甚至来自同一段匿名映射。\code{held} 里的 B 仍然共享。任何仅依赖进程级布尔值的规则都无法解释同一时刻的这一差异。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+观察层次 & 可以筛掉什么 & 还不够回答什么 \\
+\midrule
+地址空间标记 & 无需继续按该理由检查的地址空间 & 哪一张页实际需要特殊处理 \\
+单个 folio 的可能固定状态 & 当前对象能否排除固定影响 & 哪个业务请求正在使用它 \\
+叶项安装 & 这次进入子表的是原页还是新页 & 过去何时取得固定引用，有没有待处理 I/O \\
+\bottomrule
+\end{tabularx}
+\end{center}
+同理，观察到 \code{released} 重新得到共享页，不能据此推断某个地址空间标记一定在注销时被清掉。即使第一层仍允许继续检查，第二层也可能判定当前页无需因此复制。不同层次的状态必须分别观测。
+
+这里函数名中含有 DMA。它表达的是页可能被需要稳定物理身份的使用者持有。本次客体没有提交磁盘 I/O，当然也没有证据说某个设备正在向这一页发起 DMA。名字不能替代实际事件。
+
+\subsection{为什么测试函数里有一个“可能”}
+上游 v6.12 的 \href{https://github.com/torvalds/linux/blob/v6.12/include/linux/mm.h\#L1804}{\code{folio\_maybe\_dma\_pinned}}对不同大小的 folio 采用不同判断。大 folio 读取独立固定计数。对普通小 folio，判断引用值是否达到 \code{GUP\_PIN\_COUNTING\_BIAS} 这一阈值。这个机制允许在普通引用计数中体现固定引用，也带来需要理解的近似性。
+
+把偏置记为 $G$，暂时不考虑并发变化和计数范围。想象一个只持有普通引用的页，普通引用数恰好是 $G+2$。再想象一个普通引用数为 2，另有一次按偏置计入的固定操作的页。两者都可能显示为 $G+2$。单凭这个数，无法把两种历史唯一解码。
+
+\begin{center}\small
+\begin{tabular}{l c c c}
+\toprule
+说明模型 & 普通引用 & 固定贡献 & 达到阈值 \\
+\midrule
+少量普通持有者 & 2 & 0 & 否 \\
+一次固定 & 2 & $G$ & 是 \\
+大量普通持有者 & $G+2$ & 0 & 是 \\
+\bottomrule
+\end{tabular}
+\end{center}
+这里关心的是哪种误判代价更高。把安全共享的页保守地复制一次，浪费时间和空间。把需要保持独占的页错误地共享，可能破坏数据版本关系。工程设计可以在前一种方向保守，但不能把测试函数的肯定结果当成某个硬件传输正在发生的诊断。
+
+这也解释了为什么实验脚本判断的是最终关系，没有尝试从 PTE 的软件位中“读出固定次数”。固定引用、页表权限和具体完成请求分别有自己的记录位置。
+
+\subsection{拿着页表锁时缺少一张新页怎么办}
+沿 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L862}{\code{copy\_present\_page}} 进入复制分支。函数开头先看调用者有没有预先准备好的 folio。没有可用对象时，返回内部使用的 \code{-EAGAIN}。第一次看到这里，读者很容易以为用户需要重新发起创建进程的系统调用。
+
+向上找到 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L1121}{页表遍历循环的收尾段}。源、目标页表锁有各自的释放动作。之后才处理需要预分配的返回值，调用 \code{folio\_prealloc}。若能得到新对象，循环可以回到尚未完成的地址继续尝试。申请失败则转入内存不足的错误处理。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,1.3) {检查当前项};
+\node[warnnode] (b) at (5,1.3) {要复制但缺新页};
+\node[graynode] (c) at (10,1.3) {释放页表锁};
+\node[usernode] (d) at (10,-1.2) {尝试预分配};
+\node[kernnode] (e) at (5,-1.2) {带候选页重访};
+\node[usernode] (f) at (0,-1.2) {复制并安装};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (e)--node[above]{仍需复制}(f);
+\draw[dasharrow] (e)--node[above,sloped]{重新判断}(a);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+把分配动作移出紧密的页表锁区间，允许处理可能阻塞的内存申请。代价是需要重新确认原先的判断是否还成立。代码也得考虑备用对象没有被消费时由谁释放。若只盯住成功路径末尾的 \code{set\_pte\_at}，这一段成本和资源归属很容易被忽略。
+
+\subsection{把一个新副本安全地交给子进程}
+预分配成功后，回到同一个函数。把局部变量 \code{new\_folio} 当成一份必须交代去向的资源。复制旧内容成功后，代码清空调用者保存的预分配指针，再完成新页的状态、反向映射、LRU 和计数处理，构造子 PTE，最后将它装到子页表。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+要观察的动作 & 它保护的约束 \\
+\midrule
+从源页复制到备用对象 & 子进程能看见原先已经存在的内容，包括未登记的页内字节 \\
+清空已消费的备用指针 & 外层循环不能再把同一份资源当成尚未用掉的预分配页 \\
+为子地址空间建立反向映射 & 以后从新页出发能够找到使用它的映射 \\
+构造目的表项 & 可写性须服从目的 VMA，额外写保护机制也可能改变结果 \\
+安装到目标页表 & 子进程获得自己的翻译，父进程继续使用原登记对象 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+现在再看实验中父 A 的 \code{0x204278d7} 和子 A 的 \code{0x20426cd7}。两者的权限相同，页号不同。B 则走普通共享路径，父子页号相同，子 B 的 A 位尚未置位。一个进程创建操作可以按页选用两套策略，尽管它们最初来自同一次匿名映射。
+
+\paragraph{再核对一次失败出口}
+若复制源内容本身失败，这一行不能继续按成功交接处理。沿 \code{copy\_mc\_user\_highpage} 的非零返回值看上层怎样离开循环。注意备用指针在成功以后才被清空。这里分析错误控制流，并未在物理内存中人为制造硬件错误。
+
+\subsection{普通父页后来为何能够复用}
+现在回头解释 \code{plain} 的最后一次存储。源页已经是只读。子进程曾经拥有一条相同的映射，当前是否仍然有其他共享者？Linux 的决策比 miniOS 的单个引用数判断多了几层。
+
+读 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L3507}{私有写保护路径的复用条件}。对于匿名对象，已经有独占标志是一种情况，否则还可以尝试证明允许复用。进入 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L3376}{\code{wp\_can\_reuse\_anon\_folio}}，先看大 folio、相同页合并状态、引用数和 LRU 相关处理。早期排除条件能减少无望的尝试，它们并不是一套只看引用值就能证明独占的充分条件。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+阶段 & \code{plain} & \code{held} \\
+\midrule
+创建子进程时 & 对本例 A 尝试共享并收紧写权限 & 子得到独立副本，父继续可写 \\
+父进程写入时 & 从只读项触发写保护，最终保留原页号 & 用户存储可以直接完成 \\
+在哪儿检查策略 & 既要看创建时的共享，也要看后续写保护分支 & 优先看创建时无法安全共享的分支 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+若实际调试器没有在 \code{held} 那次父写命中 \code{do\_wp\_page}，先拿出写前的 PTE。只要已经可写，没有写保护异常就是合理观察。不要为了命中一个熟悉的函数而把实验程序改到另一条路径上。
+
+\subsection{同一份问题怎样带回 v6.6}
+把 Linux 阅读版本换回上游 v6.6，先按职责搜索。时间相隔几个版本，同一个判断可能改用另一套对象接口。最稳定的定位方法是从“准备让子进程共享一个普通匿名页”的位置出发，沿失败分支追到替代动作。
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+问题 & 上游 v6.6 & 上游 v6.12 \\
+\midrule
+尝试复制匿名映射 & \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L891}{\code{page\_try\_dup\_anon\_rmap}} & \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L976}{\code{folio\_try\_dup\_anon\_rmap\_pte}} \\
+判断页固定影响 & \href{https://github.com/torvalds/linux/blob/v6.6/include/linux/rmap.h\#L247}{\code{page\_needs\_cow\_for\_dma}} & \href{https://github.com/torvalds/linux/blob/v6.12/include/linux/mm.h\#L1825}{\code{folio\_needs\_cow\_for\_dma}} \\
+给子进程独立副本 & \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L837}{\code{copy\_present\_page}} & \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L862}{\code{copy\_present\_page}} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+先看调用者如何解释返回值，再看函数内部。若一个 try 函数返回非零时走向复制路径，就不能把非零随手解释成“共享成功”。继续查看函数对应的声明、注释和具体返回分支。最后检查复制函数写的是父 PTE 还是子 PTE，带入本章保留原物理页的一方。
+
+
+\begin{labbox}{用自己的构建再做一次核验}
+若已经按第 18 章准备好同版 \code{Image} 和 \code{vmlinux}，先让无调试符号依赖的脚本检查本章数据关系。在源码调试这一轮，将停点对应的 VA 与源、目的 VMA 所在的 \code{mm} 一起记录。编译器可能内联静态函数，此时对准拥有该段机器码的调用者。需要注明内核配置是否启用 \code{io\_uring}。文中的版本表来自源码核对。
+\end{labbox}

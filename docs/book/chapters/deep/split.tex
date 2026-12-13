@@ -1,0 +1,57 @@
+\section{回到第一个请求，断点测试通过了，为什么账却少了 24 字节}
+\label{sec:split}
+回到第~\ref{sec:charge}~节。成功路径最后把次数和流量写回两个字段。假如恰好在两次写入之间停下，内存里会有一份看起来不合理的账。我们要区分两种情况。一种是处理器还没执行完，继续运行就会得到正确结果。另一种是恢复位置错了，永远少做一次更新。它们能给出完全一样的断点现场。
+
+\subsection{用同步断点固定观察位置}
+\code{events} 的最后两次启动重新提取 \code{lesson-01}，不加载回环探针。\code{docs/labs/machine/split.hpp} 按第一章的字段布局重放更新。用明确的指令把断点放在两个存储之间，保证每轮都能看到同一处。下标运算和类型判断已经完成，\code{a1} 指向要处理的对象。初始 \code{count} 为 \code{0xffffffff}，\code{bytes} 为 1000。
+\begin{lstlisting}
+lw       a3, 4(a1)
+ld       a0, 8(a1)
+addi     a0, a0, 24
+addi     a3, a3, 1
+c.sw     a3, 4(a1)
+c.ebreak
+c.sd     a0, 8(a1)
+\end{lstlisting}
+这是重放实验，能确定地检验恢复路径。它没有测量异步时钟恰好击中这个位置的概率。断点到来时，\code{a1} 仍指向被打断函数的局部对象。怎样在 C++ 分发器中找到它？此时用来传递帧指针的那个 \code{a0} 已被入口改写，当前活寄存器不能直接当作旧值。要从帧里的 \code{regs[11]} 取回原 \code{a1}，用它读内存，再将 \code{regs[10]}、\code{regs[13]} 与对象的两个字段对照。
+\begin{lstlisting}
+[split] pc=8020121a insn=9002 next=e588 count=0 bytes=1000 a0=1024 a3=0
+\end{lstlisting}
+断点处理器重新从内存读取次数，得到 0。再读流量，仍为 1000。\code{a0} 却已经等于 1024。差额 24 在这个时刻确实有据可查，它存在于尚未执行的存储指令所需的源寄存器中。不要据此把寄存器总是看成内存的更新版本。要先确定下一条指令会取哪个寄存器、写到哪个字段。
+
+\subsection{把两条可能的返回路径算到底}
+这里 \code{pc} 是保存的 \code{sepc}。从该地址开始，连续四个字节按地址递增为 \code{02 90 88 E5}。小端解释得两个半字 \code{0x9002}、\code{0xe588}。前者是压缩断点，后者恰好与第 1 章反汇编的最后一次存储编码相同。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+返回位置 & 第一条执行的操作 & 能否把新流量写回 \\
+\midrule
+\code{8020121a} & 再次遇到断点 & 无法越过断点，这一行只做推演 \\
+\code{8020121c} & \code{c.sd a0,8(a1)} & 可以，写入的八字节值为 1024 \\
+\code{8020121e} & 从存储之后继续 & 跳过流量写入，旧值留在对象里 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+脚本先验证两个半字，再分别运行表里的后两行。第二轮故意多跳过两字节。两轮都等待原课的断点计数检查，并在恢复后重新读取对象。
+\begin{lstlisting}
+[split-return] skip=0 count=0 bytes=1024
+[phase1] Synchronous ebreak trap: PASS (count=1)
+[split-return] skip=1 count=0 bytes=1000
+[phase1] Synchronous ebreak trap: PASS (count=1)
+\end{lstlisting}
+这里有两个 \code{count}。\code{split-return} 的计数是客户请求次数，发生无符号回绕。\code{phase1} 的计数是处理过的断点次数。第二轮断点只处理一次，下一条被执行的指令仍在合法边界上，所以程序还能正常启动、打印和退出。漏记 24 字节没有产生新的异常。实验脚本明确要求负对照暴露这个差额，正常产品测试则必须把这份结果判为错误。
+
+\subsection{把故障移到两次写之间，恢复策略会怎样变}
+现在拿掉人工断点，仍保留这两个相邻存储。分三种情况判断该怎样恢复。
+\begin{enumerate}
+\item 计时中断被接收时，下一条尚未执行的指令正是 \code{sd}。硬件给出的恢复点已指向它。时钟处理完后保持 \code{sepc} 原值即可。
+\item 假设把对象移到页尾，使 \code{count} 位于已映射页，\code{bytes} 位于只读的写时复制页。两页都允许读，所以前面的 \code{ld} 可以成功。写流量时产生写缺页。如果内核能建立私有可写映射，就应重试这条 \code{sd}。跳过它会重现刚才的差额。
+\item 若第二页根本不可读，第一次触及它的是前面的 \code{ld}。这时连 \code{sw} 都还没有发生。查看现场若只知道“访问了第二页”，就无法确定次数是否已改变，还要看故障类别与 \code{sepc}。
+\end{enumerate}
+最后两种是地址翻译启用后的推演。要满足布局，令页边界为 $P$，对象起点为 $P-8$。此时 \code{kind} 在 $P-8$，\code{count} 在 $P-4$，\code{bytes} 从 $P$ 开始。各字段仍满足自然对齐。第 1 章原数组按 64 字节对齐，不能原封不动地拿来重现这种跨页条件。
+
+\begin{labbox}{交给下一章的故障记录}
+设第二页从 \code{0x50001000} 开始，现场显示 \code{scause=15}，\code{stval=0x50001000}，\code{sepc} 指向上述 \code{sd}。请先算出对象起点和 \code{count} 的地址，再决定能否直接给页表项加写权限。
+
+前两项是 \code{0x50000ff8} 与 \code{0x50000ffc}。仅凭故障号无法决定最后一项。合法的写时复制映射、真正的只读数据和根本不存在的映射都可能产生写缺页。还需查所属地址区间、页表项和共享关系。第 4 章解决如何找到那一项，第 7 章再判断谁有权拥有一份可写副本。
+\end{labbox}

@@ -1,0 +1,29 @@
+\subsection{选调试器，先学会区分符号断点和指令断点}
+在另一个独立的调试会话中，若使用支持 RISC-V 的 LLDB，可用 \code{lldb artifacts/vmlinux} 打开符号，再用 \code{gdb-remote 127.0.0.1:1235} 连接。一个客体同时只接一位调试者。下表列的是交互操作，前面的条件表达式按 GDB 编写。
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+动作 & GDB & LLDB \\
+\midrule
+查看符号 & \code{info address kmain} & \code{image lookup -n kmain} \\
+停在入口附近 & \code{break kmain} & \code{breakpoint set -n kmain} \\
+继续和回溯 & \code{continue}，\code{bt} & \code{continue}，\code{bt} \\
+按行步入、步过 & \code{step}，\code{next} & \code{step}，\code{next} \\
+按指令步入 & \code{stepi} & \code{thread step-inst} \\
+查看当前指令 & \code{x/4i \$pc} & \code{disassemble -p -c 4} \\
+读实参寄存器 & \code{info reg a0 a1 tp} & \code{register read a0 a1 tp} \\
+十六进制打印 & \code{p/x *regs} & \code{expression -f x -- *regs} \\
+\bottomrule
+\end{tabularx}
+\caption{用同一个问题查命令。\code{kmain} 用于 miniOS，Linux 可换成 \code{start\_kernel}。}
+\label{tab:gdb-cheat}
+\end{table}
+
+普通函数名断点可能跳过序言。若想依据 ABI 判断入口时 \code{a0} 保存什么，要核对反汇编并停到第一条指令。若想读源码变量，则应停到该变量有有效调试位置的范围。两种目标的理想停止位置未必相同。
+
+
+\begin{pitfallbox}{无法打印变量时}
+先试 \code{bt}、选择正确栈帧、查看当前指令与寄存器。优化可能把变量合并、常量传播或完全消去。观察调用前最后一次给实参赋值的指令通常更直接。切换到上层帧可以改变调试器解释局部变量的上下文，却不能让已被覆盖的所有临时寄存器恢复旧值。
+\end{pitfallbox}

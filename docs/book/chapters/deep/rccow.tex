@@ -1,0 +1,37 @@
+\section{同样两次 COW 故障，为什么只复制一张页}
+
+运行 \code{python3 scripts/book\_reclaim.py cow}。这一组故意避开交换路径，测试两份原本可写的匿名映射在派生之后的变化。实验让子地址空间先改成只读，再恢复为读写。若只看最后一次系统调用，似乎应该立即写入 W。先查表再下结论。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+before refs=2 bits=1d3/1d3 writable_vma=1
+child copied=1 old_refs=1 new_refs=1 active=2 rmap=2
+parent original=1 first=39 bits=d7/d7 faults=1/1
+\end{lstlisting}
+\end{minipage}\par
+
+在 \code{mm\_mprotect} 处理已映射页的循环中，代码先根据参数求 \code{new\_rwx}，若原项带 COW，再把这次应用的 W 清掉。因此 \code{writable\_vma=1} 与 \code{bits=1d3} 可以同时成立。用户请求在语义上允许写，而第一次实际写入前还需要拆开共享关系。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.25cm] (a) at (0,1.05) {父：只读 COW};
+\node[usernode,text width=2.25cm] (b) at (0,-1.05) {子：只读 COW};
+\node[hwboxnode,text width=2.4cm] (f) at (3.6,0) {页 F\\两份引用};
+\draw[vecarrow](a.east)--(f.west);
+\draw[vecarrow](b.east)--(f.west);
+\node[kernnode,text width=2.45cm] (act) at (7.25,0) {子先写\\复制 4096 字节};
+\draw[vecarrow] (f)--(act);
+\node[hwboxnode,text width=3.05cm] (g) at (11.25,1.05) {F 仅剩父持有\\父写时原地升级};
+\node[hwboxnode,text width=3.05cm] (h) at (11.25,-1.05) {新页 G 归子持有\\子修改第一个字节};
+\draw[vecarrow](act.east)--(g.west);
+\draw[vecarrow](act.east)--(h.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{两次进入同一段代码时，条件发生了什么变化}
+
+第一次读取旧页引用数得到 2。新页分配成功后，内核复制整页，替换子叶项，移除旧页上属于子 mm 的反向记录，放下旧页引用，再把新页登记进索引。实验先核对全部 4096 个 \code{39}，再把子页首字节改成 \code{40}。父页首字节仍应为 \code{39}。
+
+第二次读取旧页引用数得到 1。在本实验限定的普通匿名页情形下，父已独占旧页。内核只需去掉 COW 标志，设置 W 和 D，再同步相应地址。两个分支都增加 \code{cow\_faults}。要统计真实内存复制带宽，应当在实际复制分支累计字节，并另计原地升级次数。把缺页次数乘以 4096 会在本例高估一倍。

@@ -1,199 +1,145 @@
-# Lesson 19 · 专题 D 深化：`io_uring` 固定缓冲区与 Mini-eBPF 动态内核 Tracepoint
+# 第 19 课　读五个字节，追踪一次异步请求
 
-> - **Git 标签**：`lesson-19`
-> - **核心文件**：`kernel/io/io_uring.cpp`、`kernel/io/include/io/io_uring.hpp`、`kernel/bpf/minibpf.cpp`、`kernel/bpf/include/bpf/minibpf.hpp`、`kernel/fs/vfs.cpp`、`kernel/shell/shell.cpp`
-> - **对标 Linux 6.x 源码**：`io_uring/rsrc.c`、`io_uring/rw.c`、`io_uring/sqpoll.c`、`kernel/bpf/verifier.c`、`kernel/bpf/core.c`、`kernel/trace/bpf_trace.c`
-> - **本课验收命令**：`make test-p9`（观察 `[topic-d] D2 io_uring IORING_REGISTER_BUFFERS` 与 `[topic-d] D3 Dynamic eBPF Tracepoint` 通过）；`make shell` 后执行 `bpf`
+对应教材第 18 章前半部分，内核标签 `lesson-19`。建议读过第 09 课的提交队列、完成队列和解释器，再做本课。用 [27 组实验](../labs/observability/README.md)区分几件容易混淆的事。请求何时取走，文件何时读完，何时可以复用缓冲区，跟踪程序看见了哪一个时刻。
 
----
+## 1. 从可以手算的文件开始
 
-## 1. 为什么需要这一层？（从零看懂系统调用开销、页固定与动态内核探针）
+从本版仓库根目录运行。脚本导出临时副本。第一条在第 19、20 课各跑一次原版回归，第二条在第 19 课插入受控读请求。
 
-同样先不预设任何底层背景，把这一课背后的三个硬件/内核直觉讲透：
-
-1. **为什么传统 `read()/write()` 系统调用很贵？** 为了防止普通程序搞崩系统，CPU 把运行权限分成了低权限的 **U-Mode（用户态）** 和高权限的 **S-Mode（内核态）**。普通程序想读硬盘，必须执行一条特殊指令（RISC-V 里叫 `ecall`）“敲门”进入内核：CPU 要瞬间把几十个寄存器的现场存到内核栈、切换权限、跑完内核代码再恢复现场回来——每次 I/O 敲一次门，百万级 IOPS 下光敲门就把 CPU 吃干抹净！**`io_uring`** 的破局思路是：**在用户和内核之间摆两条共享环形传送带——提交环 SQ 和完成环 CQ**，用户一次往传送带摆几十张工单，甚至启动内核后台轮询线程 **`SQPOLL`** 自动盯传送带收工单，做到**零系统调用异步 I/O**。
-2. **什么是“页固定（Pinning）”？为什么需要 `IORING_REGISTER_BUFFERS`（固定缓冲区）？** 异步 I/O 期间，硬盘 DMA 正在往你的用户缓冲区里搬数据，如果这时操作系统后台把那页内存换出到 Swap（回想 Lesson 16！），硬盘就会把数据写进已经被别人领走的物理内存，瞬间毁掉系统！因此普通异步请求每次都要临时把缓冲区物理页“钉死在内存里（Pin）”，做完 I/O 再“拔钉子（Unpin）”，每次都要查页表、加引用计数。**固定缓冲区**让程序提前调用 `uring_register_buffers()` 把几块常用缓冲一次性登记并钉好，以后每张工单（SQE）只需填一个短编号 **`buf_index`**，彻底省掉每请求重复查表与钉页！
-3. **为什么需要 Mini-eBPF 动态 Tracepoint？** 想象一条正在满负荷运转的高速工厂流水线（生产环境的 Linux 内核），你突然想知道“为什么 `vfs::read()` 变慢了？”。你不可能停机改代码、重编译内核再重启！**eBPF** 相当于在流水线关键工位（**Tracepoint 埋点**，比如 `fs::read` 出口）预留一个**热插拔检测插槽**：平时不插探针时几乎零开销；想排查问题时，动态送入一小段沙盒字节码，先由内核里的**静态安检员（Verifier）**做数学证明（绝无死循环、绝不越界读未初始化内存），通过后瞬间挂载生效，把每次耗时实时统计进 **BPF Map**，查完随时热卸载！
-
-```mermaid
-sequenceDiagram
-    participant App as "调用方 / Shell"
-    participant Ring as "IoUring (固定缓冲表 + SQ/CQ 传送带)"
-    participant VFS as "fs::read() 内核热路径"
-    participant BPF as "Mini-eBPF VM + Verifier + Map"
-
-    App->>Ring: uring_register_buffers([wfixed, rfixed]) 一次性登记
-    App->>Ring: submit_sqe(WRITE_FIXED idx=0 | IO_LINK) + submit_sqe(READ_FIXED idx=1)
-    Ring->>VFS: execute_sqe() O(1) 查 fixed_bufs[buf_index]
-    VFS->>BPF: trace_event(TracePoint::VfsRead, dt_cycles)
-    BPF->>BPF: active.load(Acquire) -> exec(insns, dt) -> g_bpf_map[bucket]++
-    VFS-->>Ring: push_cqe() (Release)
-    App->>BPF: map_get(key) / Shell 'bpf' 柱状图查看
+```sh
+python3 scripts/book_observe.py baseline
+python3 scripts/book_observe.py subrange
 ```
 
----
+文件是 `ABCDEFGHIJKLMN`。编号 701 的请求从偏移 2 开始读 5 字节，写到数组下标 3。先在纸上写出预期结果，包括区间左右的加号。
 
-## 2. 核心数据结构与算法设计
-
-### 2.1 `io_uring` 固定缓冲表与无锁 SPSC 环（`kernel/io/include/io/io_uring.hpp`）
-
-`IoUring` 把 `sq_head`、`sq_tail`、`cq_head`、`cq_tail` 全部按 64 字节（`CACHE_LINE_SIZE`）独立对齐，杜绝提交端与 `SQPOLL` 内核线程之间的缓存行伪共享：
-
-```cpp
-constexpr u8 IORING_OP_READ_FIXED  = 4;
-constexpr u8 IORING_OP_WRITE_FIXED = 5;
-constexpr usize MAX_FIXED_BUFFERS  = 8;
-
-struct FixedBuffer {
-    void *base = nullptr;
-    usize len = 0;
-};
-
-struct Sqe {
-    u8 opcode; u8 flags;          // IOSQE_IO_LINK 支持串行链式执行
-    fs::File *file; void *buf;    // *_FIXED 操作时无需传 buf 指针
-    usize len; u64 offset;
-    u64 user_data;
-    u16 buf_index = 0;            // O(1) 直接索引 ring->fixed_bufs[buf_index]
-};
+```text
+processed=1 result=5 text=..+CDEFG+.. pos=7
 ```
 
-- **链式依赖与级联取消**：`process_sq()` 维护 `bool cancel_chain`——若带有 `IOSQE_IO_LINK` 的前驱请求失败（返回值 `< 0`），链上后续 SQE 自动短路返回 `ECANCELED (-125)`，避免后一步在错误前提下继续写坏文件。
+| 数字 | 从哪里取 | 表达什么 |
+| --- | --- | --- |
+| 701 | `user_data` | 调用者给请求的标识，会回到 CQE |
+| 2 | 文件偏移 | 从字母 C 开始，成功读后本版文件位置为 7 |
+| 3 | 登记基址 `area+3` | 目标数组中的起点 |
+| 0 | 固定表索引 | 选择第零项，和文件偏移无关 |
+| 1 | 判断本次处理数 | 普通模式下处理了一份描述符 |
+| 5 | `CQE.res` | 成功读到的字节数 |
 
-### 2.2 Mini-eBPF 虚拟指令集与动态 Tracepoint（`kernel/bpf/include/bpf/minibpf.hpp`）
+打开 `kernel/io/io_uring.cpp`。沿 `uring_register_buffers` 找到数组地址与长度的复制，再沿固定读分支查实际使用的基址。第 19 课的调用者是内核代码。登记保存一份描述，调用者仍须让底层内存持续有效。`borrow` 在登记后改变原内容，观察传输和页引用。`spanning` 用两页之间的边界检验写入和哨兵。
 
-- **极简精巧的沙盒环境**：8 个 64 位虚拟寄存器（`R0` 存放返回值，`R1` 接收内核传入的上下文参数 `ctx_arg` 如本次读操作耗时）、程序长度上限 `MAX_INSNS = 64`、全局原子数组 `g_bpf_map[64]`（所有下标统一 `& (MAP_SIZE - 1)` 硬件级防越界）。
-- **指令集 `Op`**：`MOV_IMM/MOV_REG`、`ADD_IMM/ADD_REG/SUB_REG/RSH_IMM/AND_IMM`、`MAP_INC`（原子递增 `g_bpf_map[R[dst] & 63]`）、仅允许向后跳的 `JGT_IMM`/`JMP` 与 `EXIT`。
-- **动态埋点表**：枚举 `TracePoint::{VfsRead, SchedSwitch, NetRx}`，每个埋点对应一个 `AttachedProg{ Atomic<bool> active; usize len; Insn insns[64]; Atomic<u64> hits; }`。
+## 2. 更新失败以后，还有哪些旧条目可用
 
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 `uring_register_buffers()` 与 `IORING_OP_*_FIXED`（`kernel/io/io_uring.cpp`）
-
-```cpp
-bool uring_register_buffers(IoUring *ring, const FixedBuffer *bufs, usize count) {
-    if (!ring || !bufs || count == 0 || count > MAX_FIXED_BUFFERS) return false;
-    for (usize i = 0; i < count; ++i) {
-        if (!bufs[i].base || bufs[i].len == 0) return false;
-        ring->fixed_bufs[i] = bufs[i];
-    }
-    ring->num_fixed_bufs = count;
-    return true;
-}
+```sh
+python3 scripts/book_observe.py partial
+python3 scripts/book_observe.py staged
 ```
 
-执行 `IORING_OP_READ_FIXED / WRITE_FIXED` 时，内核只需校验 `sqe.buf_index < ring->num_fixed_bufs`，取出 `FixedBuffer &fb`，将操作长度安全夹紧为 `min(sqe.len, fb.len)` 后直接读写 `fb.base`。配合 `IOSQE_IO_LINK`，一次 `uring_enter(ring, 2)` 就能把“从固定缓冲 0 写文件 → 读回固定缓冲 1 校验”连续跑完。
+旧表的两个目标起初是 `aaaa` 和 `bbbb`，新表第一项指向 `cccc`，第二项非法。更新返回失败。接着按索引 0 和 1 各读两个字节，先取 AB，再取 CD。
 
-### 3.2 静态安全验证器 `bpf::verify()`（`kernel/bpf/minibpf.cpp`）
+| 版本 | 旧目标一 | 旧目标二 | 候选目标 | 解释 |
+| --- | --- | --- | --- | --- |
+| 原版 `partial` | aaaa | CDbb | ABcc | 前一项已被覆盖，表长仍是 2 |
+| 实验 `staged` | ABaa | CDbb | cccc | 验证所有项后再整体写回 |
 
-```cpp
-bool reg_init[NUM_REGS]{};
-reg_init[1] = true; // 入口时仅 R1 (ctx_arg) 已初始化，其余寄存器全未初始化
+`staged.hpp` 只在调用者独占普通环并确认静止时替换表。它拒绝轮询模式、有提交未处理或有结果未领取的状态。后台处理者可能已经把请求存在局部变量中，所以只判断头尾是否相等不足以证明静止。
 
-for (usize pc = 0; pc < len; ++pc) {
-    const Insn &in = prog[pc];
-    if (in.op == Op::EXIT) {
-        if (!reg_init[0]) return {false, "EXIT reads uninitialized R0"};
-        continue;
-    }
-    if (in.dst >= NUM_REGS || in.src >= NUM_REGS)
-        return {false, "register index out of range"};
-    ...
-    case Op::JGT_IMM:
-    case Op::JMP:
-        if (in.off <= 0)
-            return {false, "backward jump/loop forbidden (must be DAG)"};
-        if (pc + 1 + static_cast<usize>(in.off) >= len)
-            return {false, "jump target out of bounds"};
-        break;
-}
+`swap` 给出另一组对照。提交后、执行前替换第零项，写入会落在新目标。若已经完成处理，替换表项不会搬走旧目标里的数据。`alias` 和 `overwrite` 则说明两个槽可以部分重叠，旧 CQE 只保留请求结果，无法替调用者冻结字节。
+
+## 3. 用 1360 次读取找边界
+
+```sh
+python3 scripts/book_observe.py matrix
+python3 scripts/book_observe.py cancel
+python3 scripts/book_observe.py transfer
 ```
 
-验证器在加载期就把所有危险代码拦在门外：禁止任何向回跳（`in.off <= 0`）、禁止跳出程序末尾、禁止读取未赋值寄存器（防止把内核栈残留机密数据泄露给用户）、强制最后一条指令是 `EXIT` 且 `R0` 已初始化。
+固定表容量 C 从 1 到 8，请求长度 L 从 0 到 9，文件位置 p 从 0 到 16。总数为 8 × 10 × 17。当前普通文件长度 14。先按表容量裁剪，再按剩余文件长度限制。
 
-### 3.3 动态 Tracepoint 的热插拔与低开销触发（`minibpf.cpp` & `vfs.cpp`）
-
-```cpp
-// kernel/fs/vfs.cpp: fs::read() 出口埋点
-isize read(File *file, void *buf, usize len) {
-    if (!file || !file->fops || !file->fops->read) return -1;
-    u64 t0 = arch::read_time();
-    isize r = file->fops->read(file, buf, len);
-    bpf::trace_event(bpf::TracePoint::VfsRead, arch::read_time() - t0);
-    return r;
-}
-
-// kernel/bpf/minibpf.cpp: 先关开关 -> 拷字节码 -> Release 开开关
-bool attach_tracepoint(TracePoint tp, const Insn *prog, usize len) {
-    if (!verify(prog, len).ok) return false;
-    slot.active.store(false, MemoryOrder::Release);
-    memcpy(slot.insns, prog, len * sizeof(Insn));
-    slot.len = len;
-    slot.hits.store(0, MemoryOrder::Relaxed);
-    slot.active.store(true, MemoryOrder::Release);
-    return true;
-}
-void trace_event(TracePoint tp, u64 ctx_value) {
-    AttachedProg &slot = g_tracepoints[static_cast<usize>(tp)];
-    if (!slot.active.load(MemoryOrder::Acquire)) return; // 未挂探针时仅 1 次原子读即返回
-    slot.hits.fetch_add(1, MemoryOrder::Relaxed);
-    exec(slot.insns, slot.len, ctx_value);
-}
+```text
+n = min(C, L)
+r = min(n, max(14 - p, 0))
+new_pos = p + r
 ```
 
----
+实现时先判断 p 是否超过文件长度，避免无符号减法回绕。长度为零时每种容量有 17 个起点返回零。正长度在 14、15、16 三个起点都读不到内容。合起来是 8 × (17 + 9 × 3) = 352 个零返回。完整结果还有全长 420、只因登记长度裁短 420、文件剩余字节不足 168。
 
-## 4. 工程踩坑与设计权衡
+链接取消取决于处理时看到的结果和边界。`cancel` 同批处理的四项得到 `-1/-125/-125/1`，拆开处理变成 `-1/4/1/1`。不要在这个版本里依赖跨批次保留的取消状态。正的短读还可能继续推进后续操作。
 
-1. **固定缓冲区的安全长度夹紧**：如果 `execute_sqe()` 盲目信任 `sqe.len` 而不取 `min(sqe.len, fb.len)`，有 Bug 的提交方只要把 `sqe.len` 填大，就能借预注册缓冲触发越界读写。在注册期固化 `(base, len)`、执行期强制截断，兼顾零重复查表与绝对内存安全。
-2. **DAG 前向跳转不变量 = 数学级必停机保证**：因为验证器严格要求每次跳转 `off > 0` 且不越界，指令执行流是一个**有向无环图（DAG）**，`pc` 每一步都严格前进，任何通过验证的程序最坏也**绝不会执行超过 64 条指令**，从数学上杜绝“一段用户观测脚本把整个操作系统死循环卡死”的灾难。
-3. **动态挂载的原子开关与 RVWMO 内存序**：`attach_tracepoint()` 严格遵循“先 `active = false` → 拷贝字节码和长度 → `Release` 写 `active = true`”，对应 `trace_event()` 开头用 `Acquire` 读 `active`，确保在弱内存序的多核 RISC-V 上，只要某核看到探针开启，它读到的字节码必然是完整写入的。而在生产级高频热替换中，还需再加一层 **RCU 宽限期（`synchronize_rcu()`）**，确保旧探针正在其他核上执行完后才覆写槽位。
-4. **单遍扫描验证器的教学边界**：当前 `verify()` 按直线扫描跟踪 `reg_init[]`。如果有人写条件跳转绕过某条赋值指令再读取该寄存器，直线扫描会误放行；真实 Linux `verifier.c` 采用 **DFS 多分支路径探索 + 状态剪枝**，彻底做到路径敏感。
+`transfer` 用两个 61 字节的缓冲区拷贝 8195 字节。先等读完成，才能知道后续写应提交多少字节。134 个整块加 21 字节，合计 135 读、135 写。用编号和读写阶段确认归属，写完成以后才复用槽。验收时先卸下读事件，再读取目标文件逐字节比较，否则验证读本身还会增加一次事件。
 
----
+## 4. 同样没有新结果，等待的对象不同
 
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 符号 / 文件 | Linux 6.x 对应文件与符号 | 设计共性与教学简化 |
-| :--- | :--- | :--- |
-| `uring_register_buffers` (`io_uring.cpp`) | `io_uring/rsrc.c` (`io_sqe_buffers_register`) | 同为预登记固定缓冲消除逐请求开销；Linux 会用 `pin_user_pages()` 长期钉死物理页并受 `RLIMIT_MEMLOCK` 限额约束 |
-| `IORING_OP_READ/WRITE_FIXED` | `io_uring/rw.c` (`io_import_fixed`, `io_read`/`io_write`) | 同用 `sqe.buf_index` $O(1)$ 索引已固定缓冲区 |
-| `sqpoll_worker` (`IORING_SETUP_SQPOLL`) | `io_uring/sqpoll.c` (`io_sq_thread`) | 同为内核线程轮询共享 SQ 环实现零系统调用 I/O；Linux 还支持空闲自动休眠并在需要时由用户态唤醒 |
-| `bpf::verify` (`minibpf.cpp`) | `kernel/bpf/verifier.c` (`bpf_check`, `do_check`) | 同为加载期静态安全验证；Linux 还支持有界循环、指针类型/值域（`tnum`）追踪与 BTF 调试信息 |
-| `bpf::exec` (`minibpf.cpp`) | `kernel/bpf/core.c` (`___bpf_prog_run`) + `arch/riscv/net/bpf_jit_comp64.c` | `minios` 用解释器逐条执行；Linux 在 RISC-V 上默认通过 JIT 把 eBPF 字节码编译为原生机器码 |
-| `attach_tracepoint` / `trace_event` | `kernel/trace/bpf_trace.c` + `include/linux/tracepoint.h` | 同为静态埋点 + 动态挂载；Linux 利用 `static_key` 运行时把机器指令直接热改成空指令 `nop`，未挂载时真正 0 开销 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
-
-### 动手实验
-1. 运行 Phase 9 全系统回归，验证固定缓冲区与动态 Tracepoint：
-   ```bash
-   make test-p9
-   # 预期日志：
-   # [topic-d] D2 io_uring IORING_REGISTER_BUFFERS (Fixed Buffers): PASS
-   # [topic-d] D3 Dynamic eBPF Tracepoint (vfs_read hits=2, map[10]=2): PASS
-   ```
-2. 进入交互式 Shell 查看实时 eBPF 直方图：
-   ```bash
-   make shell
-   minios> bpf
-   # 打印 g_bpf_map[0..3] 的实时计数与 ASCII 柱状图
-   ```
-
-### GDB 单步观察点
-```gdb
-b io::uring_register_buffers
-b io::uring_enter
-b bpf::verify
-b bpf::trace_event
-# 在 bpf::verify 连续命中 3 次时，观察 bad_loop / bad_uninit 被拒绝以及 hist_prog 通过的全过程
+```sh
+python3 scripts/book_observe.py polling
+python3 scripts/book_observe.py backlog
 ```
 
-### 思考题
-1. 为什么 `io_uring` 的提交环 SQ 和完成环 CQ 只需要 **SPSC（单生产单消费）** 内存序，而不需要像 Lesson 18 的 `MpmcRing` 那样做 CAS 循环？如果有 4 个用户线程想同时用 `io_uring`，工业界更推荐“共享一个环加锁”还是“每线程独占一个 `IoUring` 实例”？
-2. 为什么 eBPF 的静态验证器不能简单地靠“运行时数指令条数，超过 1000 条就强行中止”来代替静态 DAG 验证？（提示：思考内核态正在持自旋锁或处于中断上下文时，强行中止对延迟和确定性的影响。）
-3. 在 `vfs.cpp` 中，即使没挂任何 eBPF 探针，`fs::read()` 依然会执行一次 `arch::read_time()` 和一次 `active.load(Acquire)`。了解 Linux 的 **`static_branch_unlikely()`（代码热补丁 `nop` ↔ `jal`）** 后，说说它如何做到未启用时连分支预测器都不打扰？
+`polling` 让第一张请求阻塞在空管道。提交头已前移，完成记录和事件计数仍为零。处理线程已经取得旧地址。控制线程在单核停顿处换表，然后写入 ABCD。第一张使用旧数组取得 AB，第二张取新表得到 CD。两块数组始终存活。这是受控顺序，不能作为多核并发换表的安全证明。
+
+`backlog` 把方向反过来。先让 32 项填满 CQ，再做一次真实文件读。工作线程已经读到五字节，VFS 事件出现一次，第 33 条完成却放不下。
+
+```text
+head=33 cq_tail=32 cq_ready=32 hits=1 bytes=CDEFG
+resumed tail=33 result=5
+```
+
+先领取一条旧结果，给处理者一个槽。若应用只等待第 33 条通知才开始消费，就可能一直等下去。提交头、文件读事件、完成尾三者有各自的含义。
+
+## 5. 让跟踪点告诉你它究竟观察到什么
+
+```sh
+git grep -n 'trace_event(' lesson-19 -- kernel
+python3 scripts/book_observe.py coverage
+python3 scripts/book_observe.py events
+python3 scripts/book_observe.py boundary
+```
+
+`fs::read` 通过参数检查后计时，调用文件回调，采集差值，再触发 `VfsRead`。实验逐项核对六种输入。
+
+| 输入 | 返回 | 到达跟踪点 |
+| --- | --- | --- |
+| 空对象被提前拒绝 | -1 | 否 |
+| 正常读 | 14 | 是 |
+| 文件末尾 | 0 | 是 |
+| 长度为零 | 0 | 是 |
+| 测试回调返回错误 | -7 | 是 |
+| 绕过包装直接调用回调 | 1 | 否 |
+
+返回正数两次，回调执行五次，到达跟踪点四次。`events` 在真实切换和读后看到 `1/0/0`，再人工补发调度与网络事件得到 `1/1/1`。请把人工调用和真实触发分别记账。事件枚举值存在并不保证业务路径会发出它。
+
+`boundary` 在回调内等待至少 1000 个时间计数，检查 `1000 <= inner <= ctx <= outer`。外层还包含事件解释等工作。报告微秒数以前，先核对设备树的 timebase。`bins` 对固定输入检查精确分桶，对实际运行只要求桶总数与 128 个事件相符。
+
+## 6. 卸下以后还能不能多出一次命中
+
+```sh
+python3 scripts/book_observe.py epochs
+python3 scripts/book_observe.py admitted
+python3 scripts/book_observe.py serial
+```
+
+`kernel/bpf/minibpf.cpp` 在安装程序前调用 `verify`。沿用第 09 课的方法，画出每个跳转目标和路径上确实已初始化的寄存器。加载后操作的是指令副本。槽命中数、桶和程序代次要分开读。
+
+```text
+detached=2 a=2 b=0
+replaced=1 a=2 b=1
+cleared=2 a=0 b=1
+```
+
+卸下没有清空旧桶，重新安装会重新计算槽命中数，单独清空 Map 又不重置命中数。`filter` 给七个测试值，四个严格大于 100，每个执行两次增加，总增量八。`collision` 使两个写入索引折到同一桶。计数器相等要有额外前提。
+
+`admitted` 在一条已通过活动检查的路径上先执行卸下，再继续执行原事件。卸下返回时为零，最后命中一次。后续新的读不再命中。若要回收旧程序，必须另外处理已经进入的执行者。这个实验通过回调安排先后关系，没有同时改写运行中的指令数组。
+
+原版串口的两次 `bpf` 之间执行 `cat /proc/meminfo`，仍显示 `4/3/5/0`。检查原版自测何时卸下程序、Shell 显示的是哪些键，再解释为什么这个输出不能代表实时的全系统读取分布。
+
+## 7. 用真正的 Linux 接手 701
+
+按[镜像说明](../labs/observability/README.md)设置 `IMAGE` 后运行。
+
+```sh
+python3 scripts/book_linux_fixed.py --linux "$IMAGE" --walk
+```
+
+Linux 客体使用实际系统调用，登记整页，在固定请求中指定页内地址加 3。SQ 数组第零项指向第 2 份 SQE。核对 `tag=701 res=5`、`CDEFG` 和两侧零哨兵。对照[四个停点](../labs/observability/samples/fixedlog.txt)，登记之前缺项，登记后映射可写，注销后仍能访问。单凭 PTE 无法读出固定引用的数量。
+
+**作业**　在一张时间线上标出取走请求、取表项、回调返回、事件增加、发布 CQE 和调用者复用六个位置。再给出两条会让复用过早的执行顺序。下一课把这张时间线延伸到创建子进程时的两张页表。

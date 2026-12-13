@@ -1,0 +1,36 @@
+\section{只改两处返回值，再跑一遍恢复}
+
+找到了错误还要证明修订能改变磁盘上的结果。先只处理“发现一份有效事务，某次恢复写失败”这一条路径。给恢复函数规定一个可以在宿主机上检查的条件。若有任一原位写失败，日志头必须仍可读，下一次启动能从同一张镜像重新恢复。若原位全写好、最后的清头失败，也应让调用者知道本次清理尚未完成。
+
+\subsection{先让测试调用者认识第三种结果}
+
+原函数返回重放的事务数，只有一个槽位，正常只可能返回 0 或 1。实验在临时副本中让 2 专门表示写失败，只有实验入口解释它，不调用原挂载逻辑。下面是校验通过后的修订片段。
+
+\begin{lstlisting}[language=C++]
+for (u32 i = 0; i < hdr.block_count; ++i) {
+    if (!drivers::virtio_blk::write_block(
+            hdr.target_blocks[i], g_tx_bufs[i])) return 2;
+}
+memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
+if (!drivers::virtio_blk::write_block(g_jstart + 1,
+                                      g_scratch_blk)) return 2;
+++g_stats.tx_replayed;
+\end{lstlisting}
+
+第一处提前返回让清头语句只能在所有目标写成功后执行。第二处提前返回避免把清头失败计成完成。\code{replay} 函数起点的 \code{IrqLockGuard} 在这两条返回路径上都会析构。对照 \code{begin\_tx} 与 \code{commit\_tx} 手工持有并释放日志锁的代码，不能把同一条提前返回原样搬过去。
+
+\subsection{把相同的起点复用三次}
+
+运行 \code{python3 scripts/book\_storage.py retry}。脚本先创建一张提交记录有效、两个原位仍旧的镜像。每一轮都从它重新复制，分别只拒绝恢复中的第 1、2、3 次写。故障启动后检查头的全部目标字段和两块内容，再进行两次无故障启动。
+
+\begin{lstlisting}
+failed write=1 stopped=11/22 header=1 retry=99/aa next=0
+failed write=2 stopped=99/22 header=1 retry=99/aa next=0
+failed write=3 stopped=99/aa header=1 retry=99/aa next=0
+\end{lstlisting}
+
+第二行可以与修订前逐字节比较。故障启动后两边都是 \code{99/22}，差异在块 2。保留头的版本能在下一次启动重放两块，清掉头的版本再启动只能接受不一致的状态。第三行则验证清头本身失败时，再做一次覆盖也不会破坏已经更新的内容。最后一次启动都返回 0，排除了每次开机都把同一事务重做的情况。
+
+\begin{pitfallbox}{还不能把 2 交给原来的挂载代码}
+\code{create\_minifs} 把返回值当作笔数打印，随后加载根 inode。原样接上去会打印“重放两笔”并继续挂载。正式接口应把错误状态与完成笔数分开，挂载者遇到无法确认的恢复结果时应停止发布可写实例。还要分别处理读取日志失败、校验异常与介质持久化。本次对照只验证有效记录进入恢复后的写错误。
+\end{pitfallbox}

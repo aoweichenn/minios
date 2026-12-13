@@ -1,0 +1,30 @@
+\subsection{填一张真实的 64 字节描述符}
+本例使用默认大小的 SQE。完整接口有多组联合字段，不同操作码会给同一段字节不同的意义。配套程序只定义固定读取需要的那部分，未用尾部保留字节，并用静态断言检查参数区 120、SQE 64、CQE 16 三个大小。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+struct Sqe *e = &entries[2];
+e->op = 4;
+e->fd = file;
+e->off = 2;
+e->addr = (unsigned long)(page + 3);
+e->len = 5;
+e->tag = 701;
+e->index = 0;
+\end{lstlisting}
+\end{minipage}\par
+\code{tag} 与 \code{index} 是示例结构里的短名字，在用户接口中对应 \code{user\_data} 和 \code{buf\_index}。此处取的是新建环中还未使用的一项。若将它改成循环提交，复用前还要清理前一个操作遗留的字段。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+字段 & miniOS 练习 & Linux 练习 \\
+\midrule
+被读文件 & 内核文件指针 & 文件描述符 \\
+已登记的范围 & \code{area+3}，五字节 & \code{page}，4096 字节 \\
+本次目标位置 & 登记的起点 & SQE 指出的 \code{page+3} \\
+本次文件位置 & 2，会更新共享偏移字段 & 2，显式请求位置 \\
+返回编号与长度 & 701，5 & 701，5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+两种表示都能写到预期的五个字节，内存模型却不同。把一边的结构强制转换成另一边的结构，即便操作码恰好相同，文件、长度和编号的字节偏移也对不上。

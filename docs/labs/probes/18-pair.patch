@@ -1,0 +1,37 @@
+--- a/kernel/sched/sched.cpp
++++ b/kernel/sched/sched.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <arch/csr.hpp>
+ #include <arch/percpu.hpp>
++#include <arch/sbi.hpp>
+ #include <arch/smp.hpp>
+ #include <arch/timer.hpp>
+ #include <fs/vfs.hpp>
+@@ -1050,7 +1051,26 @@
+ 
+ } // namespace
+ 
++static u64 stop_at;
++static void spin_until_deadline(void*) {
++    while (arch::timer::ticks() < stop_at) arch::cpu_relax();
++    exit_current(0);
++}
++
+ void run_selftests() {
++    Task *a, *b;
++    {
++        arch::IrqGuard guard;
++        a = kthread_create("A", spin_until_deadline, nullptr, 2048);
++        b = kthread_create("B", spin_until_deadline, nullptr, 512);
++        stop_at = arch::timer::ticks() + 200;
++        sleep_ticks(201);
++    }
++    kprintf("[lab] ticks A=%lu B=%lu C=%lu\n", a->runtime_ticks,
++            b->runtime_ticks, u64{0});
++    wait_pid(a->pid);
++    wait_pid(b->pid);
++    sbi::shutdown();
+     g_cpu_seen_mask.store(0, lib::MemoryOrder::Relaxed);
+     g_worker_sum.store(0, lib::MemoryOrder::Relaxed);
+     g_test_wq.init();

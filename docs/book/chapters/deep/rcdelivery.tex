@@ -1,0 +1,24 @@
+\section{标记任务之后，谁让它真正退出}
+
+打分实验没有把任务放入系统任务表。要验证处置路径，还得让一条真实的用户控制流抵达返回边界。\code{delivery} 在单核临时客户机里启动一份专用小程序，当前只有它符合候选资格。程序申请一张可读写匿名页，向首字节写入 9，经实验专用系统调用进入内核，下一步原本计划以 42 退出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[vm] trap code=15 addr=50000000 pc=4000001a spp=0
+[vm] selected_self=1 score=1 marked=1 count=1 return_pending=1
+[oom-killer] Terminating pid=2 (phase5_user) with SIGKILL (-9)
+[vm] exit=-9 demand=1 cow=0
+\end{lstlisting}
+\end{minipage}\par
+
+第一行证明写入来自用户态。实验入口先用 \code{select\_oom\_victim} 检查当前任务就是唯一候选，再显式调用 \code{oom\_kill\_victim}。后者内部重新选择一次，然后以释放语义写入 \code{oom\_killed}，尝试唤醒任务并增加统计。第二行打印时这条执行流仍然在系统调用中。\code{return\_pending} 是探针给停点起的名字。
+
+\subsection{把条件写在返回路径旁边}
+
+到 \code{kernel/arch/riscv64/trap/trap.cpp} 的陷入处理尾部，先将当前 CPU 的嵌套深度减一。只有保存的 SPP 为零且深度已回到零，才取当前任务，以获取语义读取标志，命中后调用 \code{exit\_current(-9)}。若还要先回到外层内核处理函数，就不在这一次返回时退出。
+
+最后一行来自等待方。它收到 $-9$，没有收到 42。打印处置消息只能说明分支走到那里，等待方看到的退出值才把用户程序未按原计划继续这一点也纳入了验收。
+
+\begin{pitfallbox}{三个容易过度解读的数字}
+一分反映本课该地址空间的计数，不能据此断言整个用户映像只有一张物理页。一次处置来自实验的显式调用，客户机没有耗尽内存。日志中的 SIGKILL 描述本课的终止效果，实际走的是返回路径检测标志并退出，不能据此推出已实现完整的 POSIX 信号投递。
+\end{pitfallbox}

@@ -1,0 +1,32 @@
+\section{三个句柄追加同一个文件，谁掌握末尾}
+
+\code{handles} 先用普通句柄 f 写入 ABC，保存快照 s。接着以 \code{O\_APPEND} 各打开一次同一个名字，得到 a 和 b。两次打开时文件长度都为三，两个句柄初始偏移也都为三。此时没有人能够在打开阶段就准确预测 b 将来要写入的起点。
+
+实验助手有意在每次调用前把相应句柄的偏移改成零。先经 a 写 D，再经 b 写 E。回到 f，把偏移调到零并读取五字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+appended=ABCDE offsets=5/4/5 same_inode=1
+\end{lstlisting}
+\end{minipage}\par
+
+把 \code{cow\_file\_write} 中检查 \code{O\_APPEND} 的位置圈出来。此时锁已经取得，新文件节点也已经从刚刚选定的活动版本复制而来。代码用这个节点的长度重新设置写偏移。第一次得到三，完成后新长度四。第二次重新找版本，得到四，E 才能落在 D 的右边。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+停点 & f 偏移 & a 偏移 & b 偏移 & 活动长度 \\
+\midrule
+写完 ABC 并打开 a、b & 3 & 3 & 3 & 3 \\
+经 a 追加 D 后 & 3 & 4 & 3 & 4 \\
+经 b 追加 E 后 & 3 & 4 & 5 & 5 \\
+经 f 从头读取五字节后 & 5 & 4 & 5 & 5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+前面的中间行根据顺序推演，最后一行由探针直接读取。\code{same\_inode=1} 确认三份句柄共享同一个 VFS inode。每次独立打开仍有自己的 \code{File}，只有被操作的那份偏移在前进。
+
+\subsection{这能证明并发追加正确吗}
+
+实验固定了调用顺序，说明追加位置在实际写入时重新确定。若要声称并发追加满足更强的保证，还需检查整条写路径是否在同一把锁下选末端、准备数据和发布，以及一次跨块写中途返回短计数时，调用者的重试是否还能与原来的前缀保持连续。

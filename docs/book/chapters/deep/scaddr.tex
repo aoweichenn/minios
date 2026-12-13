@@ -1,0 +1,55 @@
+\section{物理地址 0x40000000 怎么也出现在用户程序里}
+
+打开 \code{user/user.ld}，程序链接起点是 \code{0x40000000}。再看 \code{kernel/mm/include/mm/sv39.hpp}，配置给 PCI 内存窗口的物理基址也是 \code{0x40000000}。这两行分别描述用户程序的虚拟地址和设备能响应的物理地址。数字相同本身完全可以工作。需要解决的是，如果把设备也按相同的虚拟地址映射进来，该由谁使用这段虚拟空间？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+for (usize i = 0; i < 512; ++i) {
+    if (i == 1) continue;
+    if (g_kernel_root->entries[i] & PTE_V) {
+        pt->entries[i] = g_kernel_root->entries[i];
+    }
+}
+\end{lstlisting}
+\end{minipage}\par
+
+这是 \code{create\_user\_page\_table} 中复制根项的循环。它复制的是指向下级页表的入口或根级叶子。索引 1 特意留给每个进程自行建表。若内核的设备虚拟地址也依赖这一项，切到用户页表后那套地址就失去了稳定含义。本课把设备虚拟地址整体提高 \code{0x2000000000}，即 128 GiB，同时保持物理窗口不动。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=4.5cm] (a) at (0,3) {用户 VA 0x40000000};
+\node[kernnode,minimum width=4.5cm] (b) at (0,1.4) {内核 VA 0x2030000000};
+\node[kernnode,minimum width=4.5cm] (c) at (0,-.2) {内核 VA 0x2040000000};
+\node[graynode] (x) at (5,3) {根项 1};
+\node[graynode] (y) at (5,1.4) {根项 128};
+\node[graynode] (z) at (5,-.2) {根项 129};
+\node[usernode,minimum width=4.9cm] (u) at (10,3) {进程的程序页};
+\node[hwboxnode,minimum width=4.9cm] (v) at (10,1.4) {ECAM PA 0x30000000};
+\node[hwboxnode,minimum width=4.9cm] (w) at (10,-.2) {MMIO PA 0x40000000};
+\draw[vecarrow] (a)--(x);\draw[vecarrow] (x)--(u);
+\draw[vecarrow] (b)--(y);\draw[vecarrow] (y)--(v);
+\draw[vecarrow] (c)--(z);\draw[vecarrow] (z)--(w);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+Sv39 根索引取虚拟地址的位 38 到 30。换算到 GiB 向下取整，就能快速检查图中三个值。ECAM 起点是 $128+3/4$ GiB，仍在根项 128。MMIO 起点是 129 GiB。两者都在 Sv39 的低半规范地址范围内。本书这里说的“高地址”只表示相对本课用户窗口和 RAM 更高，数值本身没有赋予特权。内核映射没有设置 \code{PTE\_U} 才是硬件权限检查的一部分。
+
+\subsection{走到 L1 就要停下}
+
+对于一个 2 MiB 叶子，页内偏移占 21 位。软件翻译函数 \code{translate} 在第 $l$ 级遇到叶子时取 $12+9l$ 位的偏移。硬件映射还要求叶子物理基址满足对应对齐。实验既用 \code{translate} 核对几个样本，又单独遍历每个叶子检查实际基址和权限，避免翻译时掩掉低位后看不出原项的对齐问题。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+va=2030008010 root=128 pa=30008010
+va=2040104020 root=129 pa=40104020
+va=27fffffff root=9 pa=27fffffff
+\end{lstlisting}
+\end{minipage}\par
+
+第一行是设备 1 的配置空间加 16。第二行是设备窗口加 \code{0x104020}。第三行落在 RAM 最后一个字节，根项 9 的一个 GiB 叶子直接提供基址。这三个例子按十六进制打印地址，根索引为十进制。探针还检查在内核原始根表中，虚拟地址 \code{0x40000000} 没有被设备占用。
+
+\begin{pitfallbox}{扩大内存后，原来空着的测试地址也要重选}
+128 MiB RAM 的末尾是 \code{0x88000000}，而 8 GiB RAM 的末尾是 \code{0x280000000}，都按开区间理解。旧测试地址 \code{0xc0000000} 现在正落在一张 GiB 叶子上。\code{walk} 遇到现存大叶子会提前返回，调用者不能把它当作一条空的 4 KiB 项。新标签在 \code{mm.cpp} 里选择了 \code{0x3000000000} 作为动态映射试验点。
+\end{pitfallbox}

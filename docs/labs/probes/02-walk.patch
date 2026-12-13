@@ -1,0 +1,33 @@
+--- a/kernel/mm/mm.cpp
++++ b/kernel/mm/mm.cpp
+@@ -99,6 +99,9 @@
+ 
+     paddr_t unmapped = sv39::unmap_page(sv39::kernel_root(), test_va);
+     KASSERT(unmapped == test_pa, "Sv39 unmap_page returned wrong PA");
++    KASSERT(!sv39::translate(sv39::kernel_root(), test_va, pa), "alias still mapped");
++    kprintf("[lab] alias unmapped, remaining table cost=%lu pages\n",
++            free_before - buddy::stats().free_pages - 1);
+     buddy::free_page(test_pa);
+     kprintf("[phase2] Sv39 W^X & dynamic VA/PA mapping: PASS\n");
+ 
+--- a/kernel/mm/mm.cpp
++++ b/kernel/mm/mm.cpp
+@@ -97,6 +97,18 @@
+     KASSERT(*reinterpret_cast<volatile u64*>(test_pa) == 0xDEADBEEFCAFEBABEULL,
+             "Sv39 VA->PA alias write verification failed");
+ 
++    auto *table = sv39::kernel_root();
++    for (int level = 2; level >= 0; --level) {
++        u64 index = (test_va >> (12 + 9 * level)) & 511;
++        u64 entry = table->entries[index];
++        u64 base = sv39::pte_to_pa(entry);
++        kprintf("[lab] L%d slot=%lx pte=%lx base=%lx\n",
++                level, reinterpret_cast<u64>(&table->entries[index]), entry, base);
++        KASSERT((entry & sv39::PTE_V) && sv39::pte_is_leaf(entry) == (level == 0),
++                "unexpected page table shape");
++        if (level == 0) KASSERT(base == test_pa, "wrong leaf");
++        else table = reinterpret_cast<sv39::PageTable*>(base);
++    }
+     paddr_t unmapped = sv39::unmap_page(sv39::kernel_root(), test_va);
+     KASSERT(unmapped == test_pa, "Sv39 unmap_page returned wrong PA");
+     KASSERT(!sv39::translate(sv39::kernel_root(), test_va, pa), "alias still mapped");

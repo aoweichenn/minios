@@ -1,0 +1,20 @@
+\subsection{沿链表走三遍}
+EEVDF 的全称是 Earliest Eligible Virtual Deadline First。读代码时把“有资格”和“截止值小”分成两次判断。第一遍只找等待链表上的最小虚拟时间 $m$，并用它推进队列保存的下界 \code{min\_vruntime}。空链表直接返回空指针。第二遍求
+\[
+ W=\sum_i w_i,\quad S=\sum_i (v_i-m)w_i,\quad
+ V=m+\lfloor S/W\rfloor .
+\]
+第三遍只保留 $v_i\le V$ 的任务，其中 $d_i$ 最小者胜。相等时保留先遇见的节点，因为替换条件用严格小于。最后摘掉胜者的 \code{rq\_link}，把 \code{nr\_running} 减一。下面是只保留判定的等价写法。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (v > cutoff) continue;
+if (!best || deadline < best->vdeadline)
+    best = t;
+\end{lstlisting}
+\end{minipage}\par
+为什么可以减去 $m$？把 $v_i=m+(v_i-m)$ 代回原平均值，第一项的分子恰为 $mW$，除法没有余数。用任意精度整数计算时，资格也可以写成 $(v_i-m)W\le S$。若要计算服务欠账，常用 $w_i(V-v_i)$ 描述方向与大小。本课只看方向，直接比较两个无符号数，避免把负差算成巨大的正值。
+
+\begin{pitfallbox}{最小值任务能否落选}
+在精确计算且权重为正时，$m\le V$，最小值任务至少有资格。它仍然能输给另一条同样合格、请求更短的任务。源码在没有合格者时再扫一遍取最小值。进入这个分支值得查算术和队列一致性。反过来，即使从未进入这个分支，算术也可能已经出错。
+\end{pitfallbox}

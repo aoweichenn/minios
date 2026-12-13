@@ -1,0 +1,20 @@
+\section{沿着一次缺页追到返回现场}
+\subsection{从三份寄存器值恢复 miniOS 的分支选择}
+把 \code{paired.txt} 中第一次存储的异常现场写成三元组。\code{scause=15} 告诉我们失败的操作，\code{stval=0x50000000} 给出数据地址，\code{sepc=0x4000002c} 给出打算重新执行的指令。用 \code{sepc} 查数据 VMA 会误入代码段，用 \code{stval} 下执行断点则等不到想看的指令。
+
+打开 \code{kernel/arch/riscv64/trap/trap\_entry.S}。首条 \code{csrrw} 交换 \code{tp} 和 \code{sscratch}。从用户态进入时，处理器此前保存的每核指针进入 \code{tp}，入口代码暂存用户栈顶，换到内核栈，把用户寄存器及异常信息保存在 288 字节的帧内。\code{trap\_dispatch} 根据原因进入缺页分支，用当前任务的 \code{mm} 和刚才的故障地址调用 \code{mm::do\_page\_fault}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+在 \code{kernel/mm/vma.cpp} 发问 & 本次写 A 的答案 \\
+\midrule
+地址有合法用途吗 & 在用户范围，页对齐后命中匿名区，区域允许写 \\
+有可换入的槽号吗 & L1 已经为空，取不到末级换出记录 \\
+已有写保护的共享页吗 & 没有有效叶项，无法进入该函数的 COW 分支 \\
+需要文件或大页吗 & 无文件后备，8192 字节的区域也放不下完整 2 MiB 页 \\
+到达 Case 5 后做什么 & 申请清零基页，按区域属性建表，加入反向映射，刷新本核翻译并记账 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+换成先读程序，第一次进入的原因变为 13。最后一行建表时，\code{vma\_to\_pte\_flags} 仍然根据整个区域决定权限。这就解释了为何用户尚未存储，A 已经可写。再看 \code{sv39::map\_page}，它给新项一并加上 V、A、D，正好解释了上一节的低位。

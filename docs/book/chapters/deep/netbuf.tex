@@ -1,0 +1,96 @@
+\section{给五个字节加三层头，要移动多少次数据}
+
+读完网卡的中转缓冲，再来看网络栈自己的缓冲。\code{kernel/net/include/net/skbuff.hpp} 中的 \code{SkBuff} 内嵌一个 \code{storage[1800]}。把它想成一块已经分配好的字节数组。眼下参与处理的部分是半开区间 $[d,t)$，$d$ 与 $t$ 分别是 \code{data} 和 \code{tail} 相对于数组起点的偏移。即使有效内容只有五个字节，数组的总容量也保持不变。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \y/\x/\t in {0/7/写入 HELLO,-1.25/5/加 TCP 头,-2.5/3/加 IPv4 头,-3.75/1.6/加以太网头}{
+\node[anchor=east] at (-.3,\y) {\t};
+\draw[draw=NavyMid,fill=CodeBg] (0,\y-.39) rectangle (\x,\y+.39);
+\draw[draw=NavyMid,fill=SoftAmber] (7,\y-.39) rectangle (10,\y+.39);
+\node at (8.5,\y) {\code{HELLO}};
+\draw[draw=NavyMid,fill=CodeBg] (10,\y-.39) rectangle (13,\y+.39);
+\node at (11.5,\y) {尾部余量};
+}
+\foreach \y in {-1.25,-2.5,-3.75}{
+\draw[draw=NavyMid,fill=SoftGreen] (5,\y-.39) rectangle (7,\y+.39);
+\node at (6,\y) {TCP};
+}
+\foreach \y in {-2.5,-3.75}{
+\draw[draw=NavyMid,fill=SoftBlue] (3,\y-.39) rectangle (5,\y+.39);
+\node at (4,\y) {IPv4};
+}
+\draw[draw=NavyMid,fill=SoftRed] (1.6,-4.14) rectangle (3,-3.36);
+\node at (2.3,-3.75) {Eth};
+\foreach \x/\t in {1.6/74,3/88,5/108,7/128,10/133}{
+\node at (\x,-4.62) {\t};
+}
+\draw[dashed,DarkRed] (7,.65)--(7,-4.3);
+\draw[dashed,DarkRed] (10,.65)--(10,-4.3);
+\end{tikzpicture}
+\end{adjustbox}
+
+{\small 按用途示意，各段宽度未按比例。红虚线框住同一份五字节内容。}
+\end{center}
+
+\subsection{先写不变量，再读三个成员函数}
+
+只要初始预留量合法，每一次操作都必须保持
+\[
+ 0\leq d\leq t\leq 1800,\qquad d+(t-d)+(1800-t)=1800.
+\]
+左侧三个加数就是 \code{headroom()}、\code{len()} 和 \code{tailroom()}。纸上始终保留这一行，读指针运算时就能看出某个分支借用的是哪一段空间。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c l X@{}}
+\toprule
+操作 & 成功条件 & 新区间 & 返回给调用者的地址 \\
+\midrule
+\code{put(n)} & $n\le1800-t$ & $[d,t+n)$ & 旧 tail，供调用者填充新增尾部 \\
+\code{push(n)} & $n\le d$ & $[d-n,t)$ & 新 data，供调用者填写头部 \\
+\code{pull(n)} & $n\le t-d$ & $[d+n,t)$ & 旧 data，指向刚移出有效区间的头 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{pull} 只改指针，刚才的头部字节仍在数组里。但如果接下来再 \code{push} 生成回复，旧地址可能已经装入新头。若要跨越这个操作保留旧字段，应提前取出值。尤其不要在把对象交给下层后再解引用它，下层有权在返回之前释放整个对象。
+
+\subsection{把越界前后两次采样并排读}
+
+\begin{lstlisting}
+python3 scripts/book_net.py buffers
+[buf] data=128 tail=128 size=0 room=1672
+[buf] data=128 tail=133 size=5 room=1667
+[buf] data=108 tail=133 size=25 room=1667
+[buf] data=88 tail=133 size=45 room=1667
+[buf] data=74 tail=133 size=59 room=1667
+[buf] data=74 tail=133 size=59 room=1667
+[buf] data=128 tail=133 size=5 room=1667
+\end{lstlisting}
+
+第 5 行和第 6 行之间，探针连续尝试 \code{push(75)}、\code{pull(60)}、\code{put(1668)}。三个请求恰好都比当前能提供的量多 1，各自返回空指针。由于每个函数都先检查再移动，三次失败后仍可倒序去掉 14、20、20 字节的头，回到最初五字节。探针还比较了原来的 payload 指针和五个字符，以防单凭长度误判。
+
+这里仅按层模拟头部所占空间，没有向外发送五字节的 TCP 帧。上一节抓包是真正的 ICMP，它没有 TCP 头。本章预留 128 是实现的选择。若要在同一缓冲前面继续加头，应对所有可能同时存在的头求和，含选项、对齐和封装，再决定预留空间是否够用。设备头在这份实现中写在别的数组，不能也从这 128 里扣。
+
+\subsection{从应用到应用，按内容经过的地址计数}
+
+假设上层请求写入的区域是 A，接收者提供的区域是 B。以 \code{put\_bytes} 为第一个实际复制点。读取代码时只统计消息内容发生的显式复制，不把协议头字段赋值和校验和读取算进去。这样“复制了几次”就有了可以核实的定义。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X c@{}}
+\toprule
+路径 & 内容经过的内存位置 & 复制次数 \\
+\midrule
+UDP 本机 & A 到 SkBuff，收端保留原对象，读出时到 B & 2 \\
+TCP 本机 & A 到 SkBuff，按字节进入 Socket 接收环，再读到 B & 3 \\
+走网卡的发送段 & A 到 SkBuff，再到 \code{g\_tx\_buf}，到设备交接处为止 & 2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+TCP 接收使用逐字节循环，即使全文搜索 \code{memcpy} 也会漏掉两次搬运。反过来，给已在缓冲里的内容加三层头，三个 \code{push} 没有搬动任何一个内容字节。这里省下的是层间重新拼包的成本。校验仍需遍历字节，驱动和应用之间仍有数据传递。
+
+\begin{linuxbox}{在 Linux 的 sk\_buff 中找同样的四个边界}
+读 \href{https://docs.kernel.org/6.6/networking/skbuff.html}{Linux 6.6 的 sk\_buff 文档}，标出 head、data、tail、end 与共享信息的位置。再看页片段和克隆。若两个元数据对象共享底层数据区，修改头部之前应先证明有权独占要修改的范围。这里的 \code{SkBuff} 内嵌连续数组，没有那套数据共享协议。
+\end{linuxbox}

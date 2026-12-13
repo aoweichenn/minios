@@ -1,0 +1,43 @@
+\section{从总线 0 的第 5 个设备号找到一块磁盘}
+
+前面的主机脚本 只靠文件路径就能让 QEMU 得到一块虚拟盘。内核看不到主机的这个路径。它需要先找到一个能接收磁盘命令的设备，再找到设备公布的寄存器。打开 \code{kernel/drivers/virtio\_blk.cpp} 的 \code{init}。它先查固定 MMIO 插槽，没有找到块设备才进入 \code{probe\_virtio\_pci}。两条路都没找到还可以退回内存盘。
+
+\begin{labbox}{用同一个测试区分三种解释}
+运行 \code{python3 scripts/book\_scale.py pci}。第一轮接 MMIO 块设备，第二轮把 PCI 设备放到总线 0 的设备号 1，第三轮改成 5 并扩大内存和盘。第四轮用设备号 6，专门检查高地址 DMA。每轮主机先核对发现的传输类型，内核再检查 \code{g\_real\_virtio}，最后主机到临时镜像中的预期位置读数据。
+\end{labbox}
+
+\subsection{把配置空间看成一组可以按地址读取的记录}
+
+ECAM 为 PCI 配置空间提供内存映射访问。先限定在这一台 QEMU \code{virt} 机器。每个功能的配置区域按 4 KiB 排列，一个设备号留八个功能，设备号之间相差 $8\times4096=32768$ 字节。总线号为零，功能号也为零，本课循环就只需要改变设备号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+for (u32 dev = 0; dev < 32; ++dev) {
+    vaddr_t cfg = mm::sv39::PCI_ECAM_VA
+                + (static_cast<u64>(dev) << 15);
+    // read vendor at cfg + 0, device at cfg + 2
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\code{cfg} 是 CPU 能用的虚拟地址。访问时，Sv39 会把它翻译到物理配置窗口。每个位置由一个寄存器偏移指定，读取宽度也要匹配。这里先读两个 16 位值，分别是厂商号和设备标识。循环接受厂商 \code{0x1af4}，设备标识为 \code{0x1001} 或 \code{0x1042}。同一厂家的其他种类设备仍然会被跳过。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l l l X@{}}
+\toprule
+设备号 & 相对偏移 & 虚拟基址 & 物理基址 & 读回的两个值 \\
+\midrule
+1 & \code{0x8000} & \code{2030008000} & \code{30008000} & \code{1af4 / 1001} \\
+5 & \code{0x28000} & \code{2030028000} & \code{30028000} & \code{1af4 / 1001} \\
+6 & \code{0x30000} & \code{2030030000} & \code{30030000} & \code{1af4 / 1001} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+表中基址和标识均为十六进制。设备号从 1 改到 5，配置虚拟地址增加 \code{0x20000}。在这个单盘实验中，下面分配出来的寄存器地址却没有跟着增加。配置空间的位置由总线拓扑决定，设备寄存器窗口的地址要由资源分配过程决定。
+
+\begin{hwbox}{为什么找到配置头后还不能发起读写}
+配置头能告诉驱动这是哪种设备，并提供描述其他区域的字段。它没有给出当前请求要读的磁盘扇区，也不是传送文件内容的缓冲区。接下来要用它安排一段地址范围，再到这个范围内找到配置队列、读取容量和通知设备的入口。
+\end{hwbox}
+
+把搜索范围也记下来。循环只枚举总线零的 32 个设备号，每个只读功能零。映射 16 MiB 的配置空间不代表扫描了这整个范围。这里没有遍历任意桥下的总线，也没有扫描多功能设备的其他功能。换一个虚拟硬件布局时，先核对这条假设。

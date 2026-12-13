@@ -1,0 +1,70 @@
+\section{六个客户端只交来一个监听事件}
+
+打开 \code{kernel/fs/epoll.cpp} 中的 \code{epoll\_tcp\_server}。第一件事是在本机端口 9080 上监听，第二件事是登记监听文件，第三件事才是向创建者发布 \code{g\_ep\_srv\_ready}。这三个动作的先后是有意安排的。创建者用 Acquire 读取就绪标志，看到服务器用 Release 发布的真值后，才启动六个客户端线程。
+
+\subsection{一个服务线程怎样区分七个文件}
+
+\begin{lstlisting}[language=C++]
+EpollEvent lev{EPOLLIN, reinterpret_cast<u64>(lfd)};
+epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &lev);
+// ...
+isize n = epoll_wait(ep, evs, 16, 200);
+for (isize i = 0; i < n; ++i) {
+    auto* f = reinterpret_cast<File*>(evs[i].data);
+    if (f == lfd) {
+        // accept one connection, register the new file
+    } else {
+        // read once, echo bytes or remove the finished connection
+    }
+}
+\end{lstlisting}
+
+监听文件的 \code{EPOLLIN} 来自 \code{accept\_count>0}。子连接的同一位却来自接收环非空或对端已经关闭。两个来源都可以给出 1，要靠标签恢复文件身份。程序把监听文件指针与返回的指针比较，然后才决定走 \code{accept} 还是 \code{read}。
+
+原版没有设置 ET，按 LT 工作。每次监听项报告时只取一个连接。若其余五个已经排队，这次等待在返回前已经把监听项挂到候选队尾，下一轮还能发现它。若此时只有一个连接，取走之后下一轮重查也可以发现队列已经变空。重新检查这个步骤使同一份循环能处理两种情况。
+
+\paragraph{一次回显至少有哪三种进度}
+客户端 \code{write} 接受了短串。服务端读到后执行 \code{write}。客户端读回完整短串并逐字节对照成功。前两者都不能替代最后一次检查。原版客户端匹配后增加 \code{g\_ep\_echoed\_clients}，服务端在读取返回非正数并移除连接后才增加自己的 \code{completed}。一个记录成功回显，另一个记录处理完毕。它们即使最终都为 6，中途也未必相等。
+
+\subsection{把自测里隐含的条件写出来}
+
+每个客户端一次写入 \code{client-0-hello} 这种短串，又用一次读接收全部回显。服务端读缓冲区有 128 字节，实际请求 127。这样的小输入很容易在同步回环中一次拿全。服务端没有检查写回的返回值，读到负数时与 EOF 走同一条收尾路径。六个短串通过不代表它已经解决了分帧、输出积压和错误分类。
+
+还有一个前提来自第九章。\code{sock\_accept} 在取出子连接以后，仍可能等待握手结束。监听者给出可读位，并不能保证子连接已经可以立即收发。若后一次等待阻塞，这个单线程就暂停处理其他连接。下一组实验让每个握手完整返回，再去接受它，排除这个干扰。
+
+\subsection{把六条连接的进度固定下来}
+
+运行 \code{python3 scripts/book\_events.py reactor}。这个实验改用端口 9300，用一个执行流分阶段操作六对真实的回环套接字。所有客户端都先完成 \code{connect}，再各送一个字节，随后才开始第一次等待。监听者采用 ET，登记标签为 100，子连接也采用 ET，标签为 0 至 5。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x in {0,...,5}{
+\node[graynode,minimum width=1.65cm] (c\x) at (2.35*\x,0) {客户端 \x};
+\node[usernode,minimum width=1.65cm] (s\x) at (2.35*\x,-1.5) {子项 \x};
+\draw[vecarrow] (c\x)--node[right]{1 B}(s\x);
+}
+\draw[draw=NavyMid,rounded corners=3pt] (-1.1,-2.17) rectangle (12.85,-.85);
+\node[hwboxnode,minimum width=5.7cm] (l) at (5.875,-3.45) {监听者，accept\_count = 6};
+\node[kernnode,minimum width=4.5cm] (e) at (5.875,-5.1) {候选表中只有 100};
+\draw[vecarrow] (5.875,-2.17)--(l);
+\draw[vecarrow] (l)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+六次握手可以通知六次，监听登记只有一根候选链结。第一次等待拿到一项 100。若服务线程只接受一个连接就等下一次 ET 通知，剩余五个连接已经排队，客户端又没有发起第七次连接，线程便可能不再前进。实验在这个时刻直接查询监听文件，反复取出所有可接受的连接。
+
+\begin{lstlisting}[language=C++]
+while (mask(listener) & POLLIN) {
+    Peer& p = peers[count];
+    p.server = net::sock_accept(listener);
+    add(ep, p.server, EPOLLIN | EPOLLET, count++);
+}
+\end{lstlisting}
+
+每个子连接在登记前已经收到一个字节。所以它们不需要新的回调，ADD 首次探测就能让六个登记依次进入候选队列。第一份记录为 \code{listener=1 accepted=6 ready=6}。三个数分别属于返回数组、监听队列和新产生的候选队列。
+
+\begin{pitfallbox}{为何本次可以先查状态再执行阻塞接口}
+一个执行流、单个消费者、没有定时抢占，且握手已经返回。实验按这些条件固定了查询之后的状态。如果第二个消费者可以同时取走目标，查询与使用之间的间隔就重新出现。真实事件循环通常让可能等待的接口以非阻塞方式工作，并对暂时不可用的结果单独处理。
+\end{pitfallbox}

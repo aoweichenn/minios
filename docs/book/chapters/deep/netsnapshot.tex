@@ -1,0 +1,94 @@
+\section{四核现场，回显已经到达，程序却回不来}
+\label{sec:netstall}
+
+前面的实验反复强调单核。现在让定时器和四个 hart 全部工作。使用同一份 \code{lesson-07} 镜像连续八次运行原有 \code{make test-p7}，本次有六次完成，两次被脚本在 20 秒后终止。两次都能看到 UDP 测试通过，没有看到 TCP 的最后一行。若直接在 \code{tcp\_input} 的每个分支打印，执行时序会改变。先尝试在不改内核的情况下保留现场。
+
+\subsection{最后一行日志只划出搜索范围}
+
+第一次超时可能发生在监听线程还未就绪、连接尚未建立、回显没有入队、读者尚未运行、关闭等待或回收线程等多个位置。串口在这段路径中间没有输出。要缩小范围，可以同时询问三组互不依赖的状态。
+
+\begin{enumerate}
+\item 套接字表中的连接状态、收发序号和接收字节数。用它们判断数据走到哪里。
+\item 各核的 PC、栈帧和 \code{tp} 指向的 \code{current\_task}。用它们判断 CPU 在做什么。
+\item 任务的 \code{state}、\code{on\_cpu} 和运行队列成员关系。用它们判断这项工作该由谁接着做。
+\end{enumerate}
+
+\begin{lstlisting}
+python3 scripts/book_net_snapshot.py --boots 12 --seconds 20
+\end{lstlisting}
+
+脚本单独构建一次四核镜像，使用与原测试相同的网络设备和启动参数，额外在临时目录创建一条本地 QMP 控制连接。每次顺利退出就进入下一轮。若到达观察时刻进程仍在运行，脚本暂停这台虚拟机，逐核获取寄存器，再读取这一份客户机 RAM。暂停使各核寄存器与内存可在同一静止状态下对照。检查结束后退出虚拟机并清理临时文件。所需额外工具为 \code{llvm-nm}、\code{llvm-dwarfdump}、\code{llvm-addr2line} 和 \code{llvm-objdump}。
+
+如果十二次都结束，得到的是这一批没有捕获到长时间运行的样本。时间阈值只能决定何时观察。判定停滞还需要下面的证据。QEMU 操作可查 \href{https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html}{QMP 命令参考}和\href{https://www.qemu.org/docs/master/system/monitor.html}{Monitor 命令说明}。
+
+\subsection{先用应用语义辨认三个套接字}
+
+以下来自另一次四核实验第六次启动的 20 秒现场。省去了本轮无关字段。\code{state} 是 TCP 状态枚举，不能用任务状态的表去解码。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l r r r r X@{}}
+\toprule
+槽 & 状态 & 发送下一号 & 最早未确认 & 期望收到 & 已缓存 & 身份依据 \\
+\midrule
+0 & Listen & 1000 & 1000 & 0 & 0 & 监听者，待取连接数为 0 \\
+1 & Established & 1030 & 1030 & 5030 & 29 & 客户端，起始号 1000 \\
+2 & Established & 5030 & 5030 & 1030 & 0 & 服务端子连接，起始号 5000 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+握手消耗一个序号，再各自发送 29 字节，正好到 1,030 和 5,030。两端已确认到各自的下一发送位置，客户端环里还排着完整长度的回显，双方的 \code{peer\_closed} 都为假。这使“回显根本没送到接收环”与现场矛盾。也暂时不必去查最后一个 FIN，因为这份现场的客户端还没有读走数据。
+
+表中的字段从哪里来？\code{llvm-nm -C} 给出全局 \code{g\_sockets} 的地址。在 RV64 上第 $i$ 个指针的地址为表首加 $8i$。先读这个指针，再加上同一份 ELF 的 DWARF 成员偏移，才能读 \code{rx\_count}。它位于 8 KiB 数组之后，不能把结构体开头的几个字节当成计数。脚本分别解析 Task 和 Socket 的布局，不依赖当前书页上的绝对地址。
+
+\subsection{同一个 PC，有没有可能只是两核都在空闲}
+
+\begin{lstlisting}
+hart  PC          s1          s2          tp          current_task
+0     802065ac    803eb000    802195d0    8021b000    802195d0
+1     802065ac    802195d0    803eb000    8021b040    803eb000
+\end{lstlisting}
+
+两核的 PC 相同。地址解析工具只报告内联的 \code{arch::cpu\_relax}，内核很多地方都在调用它。要识别究竟等待什么，向前看几条指令。下列是同一标签在本次工具链下的反汇编，省略机器码列。
+
+\begin{lstlisting}
+802065a2   lb      a0, 0x140(s1)
+802065a6   fence   r, rw
+802065aa   beqz    a0, 0x802065ae
+802065ac   j       0x802065a2
+802065ae   li      a1, 1
+...
+802065fc   addi    a0, s2, 0x70
+80206600   addi    a1, s1, 0x70
+80206604   jal     0x802001d0 <context_switch>
+\end{lstlisting}
+
+先不猜寄存器含义。\code{0x140} 在这份 DWARF 中恰好是 \code{Task::on\_cpu}，\code{0x70} 是 \code{Task::ctx}。回到第六章，切换函数的两个参数依次是旧上下文、新上下文。所以这里 \code{s2} 是 prev，\code{s1} 是 next。再用 \code{tp} 加 32 读本核当前任务，实测与 \code{s2} 一致。每个含义都找到了独立佐证。
+
+\begin{pitfallbox}{地址和寄存器分配都随构建变化}
+不要在另一份 ELF 中直接给 \code{0x802065ac} 设断点。先用本轮 PC 找到向后跳转，查出循环中加载的基址寄存器和偏移，再找后面的切换参数。本课 \code{tp} 属于内核每核结构；如果停在用户态，要按第七章的规则重新确认 \code{tp} 的用途。
+\end{pitfallbox}
+
+\subsection{把两个循环拼成等待环}
+
+任务链显示 \code{init} 在 \code{0x802195d0}，\code{tcp-srv} 在 \code{0x803eb000}，两者的 \code{on\_cpu} 都为 1。两个核选中的 next 刚好是对方还在使用的任务。把四个十六进制地址替换成两个名字，现场就变成一张很小的图。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=4.9cm,minimum height=1.55cm] (a) at (0,0) {核 0 正在使用 init 的栈\\\code{init.on\_cpu = 1}};
+\node[hwboxnode,minimum width=4.9cm,minimum height=1.55cm] (b) at (9,0) {核 1 正在使用 tcp-srv 的栈\\\code{srv.on\_cpu = 1}};
+\draw[redarrow] (a.north)--++(0,1.05)-| (b.north);
+\draw[redarrow] (b.south)--++(0,-1.05)-| (a.south);
+\node[fill=white] at (4.5,1.82) {核 0 等待 srv 离开 CPU};
+\node[fill=white] at (4.5,-1.82) {核 1 等待 init 离开 CPU};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+清除旧任务 \code{on\_cpu} 的代码在 \code{finish\_task\_switch} 中，要先切到新栈才能执行。两边都在 \code{context\_switch} 之前等待，无法替对方执行到清除动作。这里即使每次加载都看见最新的值，两个值也不会自行变成零。再加一道内存栅栏不能让尚未执行的存储发生。
+
+沿两个正在使用的栈回溯，核 0 对应 \code{tcp\_socket.cpp} 第 744 行的客户端读，核 1 对应第 690 行的服务端等待 EOF。两边都经过 \code{sock\_recv} 的等待条件，停在 \code{schedule\_sleep} 发起的切换里。客户端此时标为 Runnable，服务端标为 Sleeping。一个字段说明调度意图，另一个字段才说明旧栈是否已经交出。挂起的任务可以在完成切换前短暂地同时处于 Sleeping 与 \code{on\_cpu=1}。
+
+\paragraph{怎样区分现场事实与历史推演}
+两核互等和 29 字节待收都是这个暂停时刻能直接读到的。至于每一方此前在哪个时间点入了错误的队列，单张快照没有保留完整历史。下一节构造一条允许提前入队的最短路径，并单独检验它。不要用后来构造的时序冒充这一次现场的逐指令录像。

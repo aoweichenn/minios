@@ -1,0 +1,26 @@
+\subsection{关掉活动标志之后还会有一次命中吗}
+\code{admitted} 在私有副本中增加一个回调，放在事件函数确认活动标志为真之后、增加命中数之前。它立即卸下同一槽，读取统计，然后返回到刚才的事件函数继续执行。接着做第二次真正的文件读。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py admitted
+detached hits=0 bucket=0
+finished hits=1 bucket=1 pos=2
+\end{lstlisting}
+\end{minipage}\par
+第一次读经过活动检查，回调打印时还没有执行自增。返回后该路径不再检查活动标志，继续增加命中数并解释一次程序。第二次读的文件偏移仍然推进，调用事件函数时看到不活动，直接返回。两次读取最终位置二，命中只有一次，并且这次增量发生在卸下返回之后。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {读到真};
+\node[warnnode] (b) at (3.5,0) {卸下返回};
+\node[kernnode] (c) at (7,0) {已进入者加一};
+\node[graynode] (d) at (11,0) {下一次读到假};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+这里的回调在同一条控制流上安排交错，没有运行两个同时写指令数组的核。它检验的是“停止接纳”和“所有在途工作已经结束”这两条承诺是否等价。若调用者准备在卸下后读取最终结果，第二条才是它真正需要的条件。

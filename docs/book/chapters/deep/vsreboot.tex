@@ -1,0 +1,32 @@
+\section{做一次真正的关机，再检查两个文件}
+
+\code{restart} 在同一临时目录中启动两次 QEMU。两次使用同一个内核映像和同一个 4 MiB 空白起步的磁盘文件。脚本核对启动日志中的 VirtIO 设备探测，第一台客户机关机后才启动第二台。第二次启动没有沿用上一台的 RAM。
+
+第一轮分别向 \code{/mnt/marker} 和 \code{/cow/marker} 写一个字节，内容为 M 和 C。在 cowfs 保存快照 s。两个 \code{fsync} 都要返回真。再分别读回字节，确认本轮确实看到了预期内容。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+first disk=M cow=C cow_sync_callback=0 gen=3 snaps=1
+second disk=M cow_present=0 gen=1 snaps=0
+\end{lstlisting}
+\end{minipage}\par
+
+第二轮从 minifs 的标记读到 M，证明临时磁盘的内容跨过了这两次启动。cowfs 的文件已找不到，活动代号重新从一开始，快照数量归零。沿 \code{create\_cowfs} 阅读，可以看到创建初始根、把指针放到槽零、清空另一槽的过程，没有从磁盘重建旧图的步骤。
+
+\subsection{两个同步请求为什么都能返回真}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+bool fsync(File *file) {
+    if (!file || !file->fops || !file->fops->sync)
+        return true;
+    return file->fops->sync(file);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+对 minifs 普通文件，\code{pc\_file\_sync} 会处理脏页，还会查看超级块是否提供文件系统同步函数。cowfs 专用文件操作表的 \code{sync} 为空，因此这次直接从第一条返回语句结束。两次得到相同的布尔值，实际执行的工作却不同。
+
+\begin{pitfallbox}{这次重启验收的边界}
+实验验证的是有序关机以后再启动相同磁盘。它能区分依赖来宾内存的版本表和确实写进临时盘的标记。它没有切断宿主机电源，也没有在设备仍有待写数据时停止系统。若要讨论任意时刻掉电，还需要把允许持久化的写入顺序和恢复规则写清楚。
+\end{pitfallbox}

@@ -1,0 +1,22 @@
+\subsection{画出当前栈，才能找全候选人}
+在 \code{schedule\_irqoff} 入口，本地中断已关。A 的状态可以先改为 Runnable，但栈上仍有调度函数的返回地址、局部变量和保存的寄存器。若其他核此时就能取走 A，它可能与正在切出的核同时使用这个栈。为此内核把“本轮还能运行”与“已挂到可取链表”分开。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {A 栈上选人};
+\node[graynode] (b) at (4,0) {摘掉 B};
+\node[usernode] (c) at (8,0) {切到 B 栈};
+\node[kernnode] (d) at (12,0) {把 A 放回};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\node at (0,-.9) {链表 [B]};
+\node at (4,-.9) {链表空};
+\node at (8,-.9) {链表空};
+\node at (12,-.9) {链表 [A]};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+看 \code{prev\_to\_finish} 的写入和 \code{finish\_task\_switch} 的读取。接手的 B 先在 A 的状态锁下清 \code{on\_cpu}，检查 A 仍可运行、非 idle、还没人负责入队，就置 \code{on\_rq}。离开状态锁之后才拿队列锁追加。这个窗口内按标志查能看见入队责任，遍历链表却还找不到 A。另一个唤醒者据此避免重复挂接。
+
+若本地链表为空，调度器还会尝试从别核取任务。都没有时，只要 A 仍可运行且非 idle，就能恢复 Running，重新装入片长，原栈返回。这个保留当前任务的分支有一个严格的前提，前面没有找到别的候选者。给 B 再低的正权重也不能让一条非空链表变空。

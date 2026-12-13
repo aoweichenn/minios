@@ -1,0 +1,59 @@
+\section{用 RV64 指令复核调度标志}
+
+运行 \code{python3 scripts/book\_terminal.py assembly}。它解出未加入探针的第 13 课，打印 \code{llvm-nm} 中的标志地址和工作线程的反汇编。先找一次对该变量的写和一次读，再回到高层代码判断屏障的含义。下面只截取本次构建中的相关指令，省略中间的定时器检查和部分跳转。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+80211e68: auipc s4, 0x34
+80211e6c: li    s5, 0x40
+80211e70: li    s6, 0x5
+80211e72: j     0x80211e78
+80211e74: jal   sched::yield
+80211e78: sb    zero, -0x218(s4)
+80211e7c: li    a0, 0x40
+80211e80: jal   napi_poll
+80211e84: mv    s2, a0
+\end{lstlisting}
+\end{minipage}\par
+
+\code{auipc} 取的是它自己所在位置的 PC。$s4$ 先得到 \code{0x80211e68} 加 \code{0x34000}，等于 \code{0x80245e68}。再减 \code{0x218} 得 \code{0x80245c50}。这正是符号表给 \code{g\_napi\_scheduled} 的地址，大小为一字节。\code{sb zero} 写零。\code{a0} 在调用前是 64，返回后放实际帧数，移入 \code{s2} 是为了让它跨越后面的其他函数调用。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+80211e98: bge   s2, s5, 0x80211e74
+80211ea2: li    a0, 1
+80211ea4: jal   set_rx_irq_enabled
+80211ea8: jal   has_pending_rx
+80211eac: bnez  a0, 0x80211eb8
+80211eae: lb    a0, -0x218(s4)
+80211eb2: fence r, rw
+80211eb6: beqz  a0, 0x80211ec0
+80211eb8: li    a0, 0
+80211eba: jal   set_rx_irq_enabled
+80211ebe: j     0x80211e78
+80211ec0: li    a0, 1
+80211ec2: jal   sched::sleep_ticks
+\end{lstlisting}
+\end{minipage}\par
+
+从 \code{bnez} 开始手指沿纸面走一遍。完成环有工作时，直接跳过标志读取，去关闭通知。只有环看起来为空，才执行 \code{lb} 和随后的 \code{fence r, rw}。这就是源代码中的逻辑或短路。两条路径都会在下一次轮询前重新执行清零。
+
+\subsection{为什么不能给一次单向写入指定 AcqRel}
+
+清零处的源代码传了 \code{lib::MemoryOrder::AcqRel}。进入 \code{kernel/lib/include/lib/atomic.hpp}，\code{store} 直接封装 \code{\_\_atomic\_store\_n}。看\href{https://gcc.gnu.org/onlinedocs/gcc/_005f_005fatomic-Builtins.html}{原子内建操作的内存序约束}，单独 store 可以使用 Relaxed、Release 或 SeqCst。AcqRel 可以用在合适的读改写操作上，一次单纯写入没有读回旧值这一半。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+void probe(bool* p) {
+    __atomic_store_n(p, false, __ATOMIC_ACQ_REL);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+Clang 23.1.7 在 RV64 下用 \code{-Wall -fsyntax-only}，得到 \code{-Watomic-memory-ordering} 诊断。模板封装下的整机构建通过了，生成的清零处可以看见普通字节存储。这两个观察都不能替无效的内存序参数提供一个可依赖的语义。
+
+若目的只是清掉一位提示，先确定是否要发布此前的其他内存写，再选合法的 store 顺序。若必须知道本轮清掉的旧值是否为真，应检查 \code{exchange} 及它返回的旧值。即使改用最强的合法顺序，若没有把自己登记到正确的等待队列上，上一节的睡眠时序依然存在。设备环的访问次序还要单独看驱动中的 I/O 屏障。
+
+\begin{linuxbox}{恰好用满预算的最后一帧}
+对照 Linux 6.6 的\href{https://docs.kernel.org/6.6/networking/napi.html}{NAPI 文档}。一次返回恰好等于预算时，上层很难仅凭返回值判断是否还有工作。把前面 64 个应答一次收完、下一次得到零的记录放在旁边，就能理解为什么完成轮询和重新开放设备通知需要成套约定。minios 用内核线程和单个接收队列演示这个问题。
+\end{linuxbox}

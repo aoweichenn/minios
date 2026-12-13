@@ -1,0 +1,20 @@
+\subsection{同一位在两颗内核里表示两件事}
+把 Linux 的两个原始叶项各自与 \code{0x3ff} 做按位与。得到 \code{0x153} 与 \code{0xd7}。前者的置位集合为 $\{8,6,4,1,0\}$，后者为 $\{7,6,4,2,1,0\}$。位号从零开始。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+位 & 读后 & 写后 & 读法 \\
+\midrule
+0、1、4 & 1 & 1 & V、R、U。两次都允许用户读 \\
+2 & 0 & 1 & W。首次写前不允许直接写 \\
+3 & 0 & 0 & X。两次都不允许从该页取指 \\
+6 & 1 & 1 & A。快照时已经标为访问过 \\
+7 & 0 & 1 & D。写后快照中置位，可能由内核预置 \\
+8 & 1 & 0 & 软件保留位，要查各自的定义 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+miniOS 的 \code{kernel/mm/include/mm/sv39.hpp} 用位 8 表示 \code{PTE\_COW}。上游 Linux 的 \href{https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/asm/pgtable-bits.h\#L18}{RISC-V 页表位定义}用这个位置表示 \code{\_PAGE\_SPECIAL}。在 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L4470}{匿名读缺页的零页分支}，可以看到安装特殊映射的动作。不能把课程内核的解码表套在 Linux 上，更不能单凭这一位推断发生过 fork。
+
+还有一个更隐蔽的错误。D 位置位可以来自建表策略。miniOS 先读的那一轮，尚未执行 \code{first}，A 的叶项已经以 \code{d7} 结尾。要验证一次用户写入确实完成，应检查前后数据或指令执行记录。单个脏位不记录写入者、被写的字节和写入时刻。

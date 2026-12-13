@@ -1,0 +1,22 @@
+\subsection{为什么特意不用第零张 SQE}
+打开\href{https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/io_uring.h\#L450-L478}{Linux v6.12 的两组偏移定义}。SQ 与 CQ 的头、尾、掩码、容量四个字段看起来完全平行。继续读就会发现 SQ 一侧随后是 flags、dropped、array，CQ 一侧却是 overflow、cqes、flags。若把两个结构都写成一样，取到的索引区偏移就可能来自另一个字段。
+
+本实验有意把第一张请求写在 SQE 数组的下标 2，再把提交索引数组第零项写成 2。若错误地以为第一张请求总在下标零，程序会读到仍未填过的区域。下面按实测参数画出地址路径。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {SQ 逻辑位置 0};
+\node[graynode] (b) at (4.6,0) {环基址 $+192$};
+\node[usernode] (c) at (9.2,0) {索引值 2};
+\node[kernnode] (d) at (9.2,-1.75) {SQE 基址 $+128$};
+\node[graynode] (e) at (4.6,-1.75) {注册索引 0};
+\node[usernode] (f) at (0,-1.75) {页内偏移 3};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (e)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+这里有四种互不替代的数字。逻辑位置决定下一个提交顺序，数组值决定取哪张 SQE，登记索引决定本次引用哪份已注册的资源，\code{user\_data=701} 只供调用者把完成结果和原请求配起来。改最后一个数，不应改变读出的正文。

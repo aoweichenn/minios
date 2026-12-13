@@ -1,0 +1,30 @@
+\subsection{一个节点里为什么既有 next 又有 locked}
+打开 \code{kernel/sync/include/sync/mcs\_lock.hpp}。每次申请都带一个寿命覆盖整个持锁过程的 \code{McsNode}，其中 \code{next} 由后继来填写，\code{locked} 由前驱来清除。锁自身只保留 \code{tail\_}。先从空队列执行以下步骤，省略内存序参数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+node.next.store(nullptr);
+node.locked.store(true);
+prev = tail.exchange(&node);
+if (prev) {
+    prev->next.store(&node);
+    while (node.locked.load()) cpu_relax();
+}
+\end{lstlisting}
+\end{minipage}\par
+A 的交换取回空指针，直接进入。此刻 A 的 \code{locked} 仍然为真。这个字段只在有前驱时决定是否要继续等，不能拿它判断当前谁是所有者。B 的交换拿到 A，给 A 的 \code{next} 填上 B，在自己的标志上等待。C 同理，给 B 填 C。
+
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+时刻 & 尾 & A.next & B.next & 正在轮询者 \\
+\midrule
+A 交换后 & A & 空 & 无 & 无 \\
+B 交换后，尚未连边 & B & 空 & 空 & 无 \\
+B 连完 & B & B & 空 & B \\
+C 连完 & C & B & C & B、C \\
+A 放行 B 后 & C & B & C & C \\
+\bottomrule
+\end{tabular}
+\end{center}
+最后一行只描述 A 的节点尚未复用时的值。所有者不会在交接时把队首写到锁对象里。前驱知道直接后继是谁就足够了。旧节点里的 \code{next} 可能暂时还指向别人，下次入队之前重新初始化。把所有节点打印出来找一根从尾部反向追到队首的链，在这份代码中做不到。

@@ -1,0 +1,49 @@
+\section{网卡也走 PLIC，为什么没有在中断里收完包}
+
+假设 UART 和网卡同时有数据。UART 处理函数取了几个字节，既不执行命令，也不访问文件系统。网卡收到一帧后却可能需要解析 ARP、构造应答、查 TCP 套接字、分配缓冲、重组乱序字节并通知多个观察者。要缩短陷入上下文里完成的工作，先要决定哪些状态足以让另一段代码接手。
+
+\subsection{先从启动日志恢复设备地址}
+
+\code{lesson-13} 原版四核验收同时挂载块设备和网卡，本次网卡地址为 \code{0x10007000}，传输版本 1。\code{virtio\_net::init} 扫描 \code{0x10001000} 到 \code{0x10008000}，每次增加 \code{0x1000}。由槽号得到本次 PLIC 源
+\[
+       (\texttt{0x10007000}-\texttt{0x10001000})/\texttt{0x1000}+1=7 .
+\]
+这个值只说明该次启动的设备布局。单独挂一块网卡时，应重读地址。陷入分派用 \code{irq\_num()} 取得探测结果，不能把每一台实验机的来源都写成 7。
+
+\subsection{给接收侧的三片内存标上主人}
+
+与上一章的块设备比较，接收队列里已经有一批空缓冲等待设备使用。为这一条队列分配的两张连续物理页首地址记为 $Q$，另有一段从 $R$ 开始的接收缓冲池。先用代码中的元素大小计算范围，所有结束位置按不含在内理解。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l r X@{}}
+\toprule
+对象 & 地址 & 字节数 & 谁提供下一条可用信息 \\
+\midrule
+描述符表 & $Q$ & 1,024 & 驱动给 64 个描述符填目标地址、长度和可写位 \\
+可用环 & $Q+1024$ & 132 & 驱动提供描述符编号并增加 \code{avail.idx} \\
+完成环 & $Q+4096$ & 516 & 设备报告编号、写入长度并增加 \code{used.idx} \\
+数据缓冲池 & $R$ & 131,072 & 设备写入，驱动在归还对应编号前取走数据 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{alloc\_pages(5)} 得到 $2^5$ 张连续页，恰好可供 64 个 2,048 字节缓冲使用。描述符 $i$ 指向 $R+2048i$。初始化把 0 至 63 写入可用环，在 I/O 屏障之后把可用索引发布为 64。此时没有任何帧到达。\code{avail.idx=64} 表示已经交出 64 次接收机会。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.9cm] (a) at (0,2) {发布编号 $i$};
+\node[hwboxnode,minimum width=3.9cm] (b) at (5.4,2) {写入缓冲 $R+2048i$};
+\node[hwboxnode,minimum width=3.9cm] (c) at (10.8,2) {完成项给出 id 和 len};
+\node[graynode,minimum width=3.9cm] (d) at (10.8,0) {驱动按 id 找到缓冲};
+\node[kernnode,minimum width=3.9cm] (e) at (5.4,0) {复制帧到 SkBuff};
+\node[kernnode,minimum width=3.9cm] (f) at (0,0) {重新发布编号 $i$};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);\draw[vecarrow] (e)--(f);\draw[dasharrow] (f)--(a);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\code{recv\_frame} 用软件的 \code{last\_used\_idx} 对 64 取模定位完成槽，再从槽中读取 \code{id}。槽号描述按什么顺序完成，编号描述实际用了哪块缓冲。即使在某次记录里二者刚好相同，也不能把这个巧合当作设备契约。
+
+版本 1 下，驱动从写入总长扣掉 10 字节 VirtIO 头，复制剩余帧到调用者给出的存储区，再把描述符归还可用环。\code{eth\_input} 后续能继续使用数据，依靠的是这次拷贝。若要让协议栈直接借用设备缓冲，归还描述符的时刻就必须延后，或立刻给设备换上一块新的接收缓冲。

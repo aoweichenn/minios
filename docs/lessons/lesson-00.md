@@ -92,10 +92,9 @@ struct alignas(CACHE_LINE_SIZE) PerCpu { // 64 字节对齐，防多核缓存互
 .section .text.entry, "ax"   # 放进 .text.entry 段，链接脚本保证它在 0x80200000 第 1 字节
 .global _start
 _start:
-    # 1. 启动初期什么都没准备好，先把 S-Mode 中断开关全关掉，sscratch 清零（标记在内核态）
+    # 1. 屏蔽 S-Mode 中断
     csrw sie, zero           # 关闭所有 S-Mode 中断使能
-    csrw sip, zero           # 清除挂起的中断标志
-    csrw sscratch, zero      # sscratch = 0 是贯穿全内核的“正在内核态运行”不变量
+    csrw sip, zero           # 尝试清除可写的挂起位
 
     # 2. OpenSBI 把核号放在 a0、DTB 地址放在 a1；赶紧挪到 s1/s2 备份免得后面被覆盖
     mv   s1, a0              # s1 = hartid
@@ -103,7 +102,7 @@ _start:
     li   t0, MAX_CPUS        # t0 = 8
     bgeu s1, t0, .Lpark      # 若 hartid >= 8，直接去 .Lpark 死循环休眠（防御越界）
 
-    # 3. 手动把 .bss 段全部刷成 0（C++ 规范要求未显式初始化的全局变量必须为 0！）
+    # 3. 手动把 链接符号之间的全局区刷成 0（C++ 规范要求未显式初始化的全局变量必须为 0！）
     la   t0, __bss_start     # t0 = .bss 起始地址（由 kernel.ld 导出）
     la   t1, __bss_end       # t1 = .bss 结束地址
 .Lbss_zero_loop:
@@ -137,7 +136,7 @@ _start:
 ### 3.2 `kmain.cpp`：启动初始化三部曲与 `.init_array` 探针
 
 进入 `kmain()` 后的前三步顺序极其讲究：
-1. **`drivers::uart::init()`**：先配置 NS16550A 串口芯片（关中断 → 写 38.4k 波特率分频值 → 设 8N1 帧格式 → 清空并开启 FIFO），第一时间打通"黑匣子"日志通道；
+1. **`drivers::uart::init()`**：先配置 NS16550A 串口芯片（关中断 → 设置分频值 3 → 设 8N1 帧格式 → 清空并开启 FIFO），第一时间打通"黑匣子"日志通道；
 2. **`run_global_constructors()`**：遍历链接脚本收集的函数指针表 `[__init_array_start, __init_array_end)`，手动调用所有 C++ 全局对象的构造函数。`GlobalCtorProbe g_ctor_probe` 会在构造时写入 `magic = 0xC0FFEE20ULL` 并用 `rdtime` 记录启动时钟滴答，用来向我们证明全局构造真的跑通了；
 3. **`arch::init_percpu(hartid, hartid, boot_stack_top)`**：把本核 `PerCpu` 绑定到 `tp`。
 
@@ -145,22 +144,22 @@ _start:
 
 ### 3.3 `kprintf.cpp`：不依赖 `malloc` 的内核格式化输出
 
-由于此时连堆内存（`kmalloc`/`new`）都还没写，`lib::kprintf()` 与 `lib::ksnprintf()` 共享一套纯栈上实现的 `vformat(Sink &sink, ...)`：通过 `Sink` 函数指针区分"往串口发（`uart_emit`）"和"往内存缓冲写（`buf_emit`）"，整数转字符串仅用 32 字节栈数组，对 `INT64_MIN` 专门采用 `static_cast<u64>(-(value + 1)) + 1ULL` 防有符号溢出 UB，并用 `IrqSpinLock g_console_lock` 保护串口不乱序。
+在 `lesson-00` 中，`lib::kprintf()` 解析格式串，调用串口函数直接发送字符。整数转换用 32 字节局部数组，处理最小负数时先用 `-(value + 1)` 得到可表示的有符号数，再转到无符号域加一。本课还未引入多核日志锁。
 
 ---
 
 ## 4. 工程踩坑与设计权衡
 
-1. **为什么编译必须指定 `-mcmodel=medany`，用默认 `medlow` 会链接失败？**
-   `medlow` 假定程序所有地址都在 `0x00000000 .. 0x7fffffff`（2 GiB 以内），而我们的内核被 OpenSBI 加载在 `0x80200000`，刚好跨过 2 GiB 边界！`-mcmodel=medany` 改用相对于当前指令地址 `PC` 的偏移寻址（`auipc + addi`），只要内核自身不超过 2 GiB，无论加载在 64 位地址空间的哪儿都能完美运行。
-2. **为什么链接脚本必须写 `KEEP(*(.text.entry))` 和 `KEEP(*(.init_array))`？**
-   `Makefile` 开启了 `--gc-sections`（自动剔除死代码）。链接器如果发现 C++ 代码里没人直接调用 `.init_array` 里的表项，就会好心把所有全局构造函数全部删光！加上 `KEEP()` 就是告诉链接器："这块地盘禁止清理"。
+1. **为什么本课选用 `-mcmodel=medany`，用默认 `medlow` 会链接失败？**
+   本课的 RV64 正地址 `0x80200000` 超出常见 `medlow` 绝对寻址序列能表示的正地址范围。`medany` 改用 PC 相对寻址，仍需检查每一处引用距离。
+2. **为什么链接脚本写 `KEEP(*(.text.entry))` 和 `KEEP(*(.init_array))`？**
+   `KEEP` 显式要求在链接垃圾回收时保留入口和构造表。链接器也可能有默认保留规则。可比较程序头、表中指针和运行时构造探针。
 3. **为什么要关掉一堆 C++ 特性（`-fno-exceptions -fno-rtti -fno-threadsafe-statics`）却保留 `-fno-omit-frame-pointer`？**
    - 异常和 RTTI 依赖庞大的标准库运行时，裸机内核里没有它，甚至在 `/DISCARD/` 里直接扔掉了 `.eh_frame*` 异常展开表；
-   - 函数里的 `static` 局部对象默认会生成线程安全锁 `__cxa_guard_acquire`，裸机没有这个符号，必须用 `-fno-threadsafe-statics` 关掉；
-   - 保留 `-fno-omit-frame-pointer` 是为了强制每个函数在栈上维护 `fp` 链，让第 1 课不需要任何调试符号就能打印出崩溃调用栈！
+   - 需要动态初始化的函数内静态对象可能依赖 `__cxa_guard_acquire` 等运行时函数。本课禁用线程安全静态初始化。
+   - 保留帧指针便于第 1 课沿帧链回溯，尾调用仍可能消除一帧。
 4. **为什么操作 UART 硬件地址时必须加 `volatile`？**
-   观察 `uart.cpp`：`*reinterpret_cast<volatile u8 *>(BASE_ADDR + offset)`。编译器默认认为"内存里的数字只要我没改，就不会自己变"，在 `-O2` 优化下会把 `while ((reg(REG_LSR) & LSR_TX_IDLE) == 0)` 优化成只读一次然后永久死循环！`volatile` 就是警告编译器："这是硬件芯片，它的值随时会自己变化，每次都老老实实去读硬件！"
+   `reg` 返回指向设备字节的 `volatile` 引用。普通读可能被移出轮询循环。用 `make dump` 检查 `putc` 的回跳目标是否包含重新读取偏移 5 的 `lbu`。bit 5 表示发送保持寄存器空。
 
 ---
 
@@ -172,7 +171,7 @@ _start:
 | **链接脚本** | `kernel/arch/riscv64/kernel.ld` | `arch/riscv/kernel/vmlinux.lds.S` | 均强制 4 KiB 段对齐服务于 `W^X`；Linux 额外提供 `.init.text` 段在开机完成后回收内存。 |
 | **Per-CPU 绑定** | `PerCpu` + `tp` (`arch/percpu.hpp`) | `tp` 指向当前 `task_struct` | 思路同源：将 `tp` 寄存器专供内核上下文实现 $O(1)$ 无锁访问。 |
 | **SBI 封装** | `sbi::call()` (`arch/riscv64/sbi.cpp`) | `arch/riscv/kernel/sbi.c` (`sbi_ecall`) | 寄存器约定（`a0-a7`）与 `Ret` 返回结构完全遵循 RISC-V SBI v0.2+ 规范。 |
-| **串口与日志** | `drivers::uart` + `lib::kprintf` | `8250_early.c` + `kernel/printk/printk.c` | 同为零堆分配格式化 + 锁串行化；Linux `printk` 额外配备无锁环形缓冲与异步刷盘线程。 |
+| **串口与日志** | `drivers::uart` + `lib::kprintf` | `8250_early.c` + `kernel/printk/printk.c` | 本课直接轮询串口。Linux 将保存日志记录与控制台输出分开。 |
 
 ---
 
@@ -201,7 +200,7 @@ b kmain
 c
 # 1) 停在 _start：亲眼看看 OpenSBI 递过来的硬件参数
 info registers pc a0 a1 sp sstatus
-x/4wx $a1                 # 检查 DTB 头部：应看到 0xfeed0dd0（大端魔数 0xd00dfeed）
+x/4wx $a1                 # 检查 DTB 头部：应看到 0xedfe0dd0（大端魔数 0xd00dfeed）
 
 # 2) 继续运行到 kmain：验证每核 16 KiB 栈指针 sp 已就位且 fp == 0
 c
@@ -215,3 +214,13 @@ p/x __init_array_start
 1. 在 `entry.S` 里，为什么必须**先用汇编把 `.bss` 清零并设好 `sp`，再调用 `kmain()`**？如果偷懒放到 `kmain()` 开头再清零 `.bss`，可能会踩中什么坑？
 2. 观察 `kmain.cpp` 开头的三步：`uart::init()` → `run_global_constructors()` → `init_percpu()`。如果某个 C++ 全局对象的构造函数里不小心调用了 `arch::current_cpu()`，会发生什么现象？调整哪两行顺序可以避免？
 3. 为什么 NS16550A 串口芯片发送字符 `\n`（换行）时，`uart::putc()` 要自动在前面多发一个 `\r`（回车）？试着从老式打字机/串口终端光标移动的原理来解释。
+
+### 对照实验
+
+在含本版教材的仓库根目录运行下列命令。脚本在临时目录提取标签，保留当前工作区。
+
+| 命令 | 先预测，再检查输出 |
+| --- | --- |
+| `python3 scripts/book_machine.py records` | 清零前写入 0x5a。漏掉目标字后，为什么全局变量的值变了？ |
+| `python3 scripts/book_machine.py image` | 先看入口地址，再找调用 kmain 的指令。关闭链接松弛后返回地址改变了多少？ |
+| `python3 scripts/book_machine.py tree` | 比较 1 核与 4 核的设备树。从大端 reg 字段计算物理内存的右端点。 |

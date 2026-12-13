@@ -1,0 +1,51 @@
+\section{返回到哪里？把异常处理写成状态变换}
+\label{sec:traptrace}
+把 \code{sret} 理解成“恢复寄存器”还不够。它会让处理器从 \code{sepc} 指定的位置继续，以 \code{SPP} 选择返回特权级，把 \code{SPIE} 恢复到 \code{SIE}。哪些寄存器要从内存取回、哪条指令要重做，都要靠前面的软件。我们可以拿同一段入口汇编，推导出三种不同的返回策略。
+
+\subsection{同一个返回地址，三种不同的处理}
+设陷入时保存的地址为 $P$。下面的断点是内核自测主动放置的，系统调用和写缺页取自 \code{lesson-05}。最后一列是内核对 \emph{内存里}那份 \code{TrapFrame} 的处理。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X X}
+\toprule
+事件 & \code{scause} & 处理器交给内核的状态 & 分发函数应留下什么 \\
+\midrule
+测试断点 & 3 & $P$ 指向断点指令 & 消费这次事件，保存 $P+2$ 或 $P+4$ \\
+用户系统调用 & 8 & $P$ 指向 \code{ecall}，参数仍在保存区 & 服务已由内核执行，保存 $P+4$，结果放入 \code{regs[10]} \\
+可修复的写缺页 & 15 & $P$ 指向未完成的存储指令 & 建立映射，保持 $P$，让原寄存器再次参与寻址 \\
+时钟中断 & 最高位为 1，低位为 5 & $P$ 是恢复执行的位置 & 保持 $P$，即使另一个任务先获得 CPU \\
+\bottomrule
+\end{tabularx}\end{center}
+
+这里有三份容易混淆的状态。第一份是硬件 CSR。第二份是栈上 \code{tf->sepc}。第三份是 \code{trap\_dispatch} 自己的返回地址 \code{ra}。C++ 的 \code{ret} 先回到汇编的 \code{call trap\_dispatch} 之后；随后 \code{ld} 和 \code{csrw} 把栈上的值写回 CSR，最后才执行 \code{sret}。如果只用调试器改硬件 \code{sepc}，它还可能被原封不动的栈中副本覆盖。
+
+\subsection{按偏移验证一份现场}
+沿用上文 \code{sp=0x8026DF80}。把 \code{addi sp,sp,-288} 执行后的地址记为 $F$。从 $F$ 起按每槽 8 字节展开，不需要依赖 GDB 能否在优化后找到局部变量。
+\begin{lstlisting}
+F = 0x8026DF80 - 0x120 = 0x8026DE60
+F +  2*8 = 0x8026DE70     # original sp, value = 0x8026DF80
+F + 10*8 = 0x8026DEB0     # saved a0
+F + 32*8 = 0x8026DF60     # sstatus
+F + 33*8 = 0x8026DF68     # sepc
+F + 34*8 = 0x8026DF70     # stval
+F + 35*8 = 0x8026DF78     # scause
+\end{lstlisting}
+最后一个槽覆盖到 \code{0x8026DF7F}，与旧栈顶相邻。若忘记把旧 \code{sp} 单独算回去，槽 2 会错误地指向 $F$。在纯 S 态入口，返回恰好通过 \code{addi sp,sp,288} 回收空间，错误可能被掩盖。第 7 章的用户态返回却要从这个槽装回用户栈，因此同一错误会在另一条路径上暴露。
+
+\begin{labbox}{让断点宽度成为唯一变量}
+在主分支执行 \code{python3 scripts/book\_labs.py 01}。脚本先测试原始标签，再局部关闭压缩指令，重新构建。修改只包住 \code{kmain.cpp} 里的一处测试断点。
+\begin{lstlisting}[language=C++]
+asm volatile(".option push\n.option norvc\nebreak\n.option pop");
+\end{lstlisting}
+本次两次输出中，\code{sepc} 都为 \code{0x80201188}，\code{insn\_len} 分别是 2 和 4。因而返回地址应分别为 \code{0x8020118A} 和 \code{0x8020118C}。可在独立副本执行 \code{make dump}，以实际打印地址在反汇编里找下一条指令。这里用低两位判长只覆盖本实验的 16/32 位编码。
+\end{labbox}
+
+\subsection{时钟已经到期，为什么还没有换线程？}
+把一次时钟拆成四个时刻。$D$ 为预约截止值，$E$ 为实际进入入口的时间，$R$ 为读取计数器并重设闹钟的时间，$S$ 为可能切栈的时间。前两者之间若本核关中断，$E$ 可以明显晚于 $D$。从 \code{lesson-04} 起，时间片尚有余额时，本次可能根本没有 $S$。
+
+在 \code{lesson-01} 中，下一次截止值取 $D_{n+1}=R_n+100000$，所以两个预约值的距离为
+\[
+ D_{n+1}-D_n=100000+(R_n-D_n).
+\]
+假设每次晚 3000 个计数才重装，10 MHz 计数器下每次多出 0.3 ms。连续 100 轮就多出约 30 ms。这里的 100 Hz 是目标频率，用节拍数乘 10 ms 估算墙钟时间会累积偏差。打印五次日志的耗时也可能改变下一次观察。
+
+另一种做法是从上一个截止值递推。如果处理器恢复运行时已错过三个周期，简单地加一次间隔仍会把时钟设在过去。应先决定是否补记丢失的时间，再把截止值推进到未来。以 $R\ge D$ 为例，令 $k=\lfloor(R-D)/I\rfloor+1$，则 $D+kI$ 是原时间网格上严格大于 $R$ 的第一个点。取 $I=100000$、$D=500000$、$R=750001$，新截止值是 800000。一次中断只记一次、记三个周期、按实耗时间计费，会给调度器三种不同的输入。后面分析公平性时要先问清计量单位。

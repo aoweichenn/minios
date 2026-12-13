@@ -1,0 +1,38 @@
+\section{两张文件表，为什么只有一个读取位置}
+
+设文件 \code{/tmp/alphabet} 中依次写入 \code{ABCDEF}。父程序打开它，读掉 \code{A}，随后派生子任务。子任务换成另一份 ELF，使用原来的 fd 3 读两个字节，随即退出。等到它退出以后，父程序从自己的 fd 3 读取两个字节。先预测父程序读到 \code{BC} 还是 \code{DE}。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.8cm] (p) at (0,1.2) {父任务\\fd 3};
+\node[usernode,text width=2.8cm] (c) at (0,-1.2) {子任务\\fd 3};
+\node[hwboxnode,text width=2.6cm] (a) at (3.8,1.2) {表 A 的槽 3\\\code{File*}};
+\node[hwboxnode,text width=2.6cm] (b) at (3.8,-1.2) {表 B 的槽 3\\\code{File*}};
+\node[kernnode,text width=2.6cm] (f) at (7.8,0) {打开文件对象\\\code{offset=1}\\\code{refs=2}};
+\node[graynode,text width=2.05cm] (i) at (11.4,0) {inode\\\code{ABCDEF}};
+\draw[vecarrow] (p)--(a);
+\draw[vecarrow] (c)--(b);
+\draw[vecarrow] (a.east)--(f.west);
+\draw[vecarrow] (b.east)--(f.west);
+\draw[vecarrow] (f)--(i);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+打开文件时，内核先得到 \code{fs::File*}，需要时才给当前任务建立 \code{FdTable}。本标签共 64 个槽，\code{alloc\_fd\_from(f,3)} 从下标 3 起找空位。若没有空槽，调用者应当关掉刚取得的文件引用。fd 只是在当前表里找指针的索引。两张表有相同的整数下标不代表一定指向同一对象。
+
+\subsection{复制操作究竟复制了什么}
+
+\code{FdTable::clone} 申请一个新表，持原表的锁遍历 64 个槽。每遇到非空元素就给同一文件对象增加一次引用，再把这个指针放到新表的相同下标。文件位置是 \code{File::offset}。因此两次读取若按照题目的顺序发生，父程序应该看到 \code{DE}。子任务的 \code{do\_execve} 换了 mm，没有清空 \code{fd\_table}。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (files_[i] != nullptr) {
+    file_get(files_[i]);
+    copy->files_[i] = files_[i];
+}
+\end{lstlisting}
+\end{minipage}\par
+
+再想一个变化。子任务先关闭自己的 fd 3，重新打开同一文件，又得到 3。此时路径、inode 和下标都可以不变，但第二次打开产生了一个新的文件对象。它有自己的偏移。把两个偏移先调整到相同的值，再让子进程读，才能把“起点不同”和“后续是否联动”两种原因分开。

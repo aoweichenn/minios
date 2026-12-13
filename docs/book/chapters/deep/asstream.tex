@@ -1,0 +1,77 @@
+\section{把三段代码接起来，统计七条真实读结果}
+
+现在把原来靠常量驱动的小程序接到完成队列。目标是统计普通文件\textbf{每次正数返回的字节数}。先把分母写清楚，申请了多少次、成功拿到多少段数据、总共读到多少字节和文件里有多少个不同的字节位置，都是合理的业务问题，答案各不相同。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=3.7cm] (a) at (0,0) {七条 CQE};
+\node[kernnode,minimum width=3.7cm] (b) at (5.5,0) {按有符号结果分流};
+\node[hwboxnode,minimum width=3.7cm] (c) at (11.2,1.5) {小于零，错误 1};
+\node[graynode,minimum width=3.7cm] (d) at (11.2,0) {等于零，EOF 1};
+\node[kernnode,minimum width=3.7cm] (e) at (11.2,-1.5) {大于零，样本 5};
+\node[kernnode,minimum width=3.7cm] (f) at (5.5,-1.5) {exec 运行 clamp};
+\node[usernode,minimum width=3.7cm] (g) at (0,-1.5) {bpf 打印四个桶};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (b)--(d);
+\draw[vecarrow] (b)--(e);
+\draw[vecarrow] (e)--(f);
+\draw[vecarrow] (f)--(g);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+运行 \code{python3 scripts/book\_async.py stream}。打开 \code{/tmp/stream}，写出 97 字节。准备六个互不重叠的 64 字节目标数组，每条都请求 64 字节，显式设置文件偏移。第七条保持读请求的类型但不给文件，检查错误分支。下表把文件范围写成左闭右开的区间。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r l r X@{}}
+\toprule
+编号 & 起点 & 实际范围 & 结果 & 对统计的影响 \\
+\midrule
+0 & 0 & $[0,64)$ & 64 & 桶 3 加一 \\
+1 & 32 & $[32,96)$ & 64 & 桶 3 再加一 \\
+2 & 64 & $[64,97)$ & 33 & 桶 2 加一 \\
+3 & 81 & $[81,97)$ & 16 & 桶 1 加一 \\
+4 & 96 & $[96,97)$ & 1 & 桶 0 加一 \\
+5 & 97 & 空 & 0 & 文件尾计数加一 \\
+6 & 无 & 没有文件 & $-1$ & 错误计数加一 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+i64 n = reap(r, i);
+if (n < 0) ++errors;
+else if (!n) ++eof;
+else exec(clamp, 6, static_cast<u64>(n));
+\end{lstlisting}
+\end{minipage}\par
+
+先分流，再转换。若提前转为 \code{u64}，$-1$ 会变成 $2^{64}-1$，大于 47，制造出一条大块读取成功的假象。若把零直接算作短读，桶 0 又会多出一次。本例全部是普通文件、非零长度读，才可以在这个位置给零标上 EOF。混入 NOP 或同步请求后，要先按 \code{user\_data} 找回原操作类型。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+stream id=0 res=64
+stream id=1 res=64
+stream id=2 res=33
+stream id=3 res=16
+stream id=4 res=1
+stream id=5 res=0
+stream id=6 res=-1
+stream eof=1 errors=1
+bytes 1/1/1/2
+Mini-eBPF Map buckets: b0=1 b1=1 b2=1 b3=2
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{三种校验分别能发现什么}
+
+第一种是请求守恒。四桶加起来为 5，再加文件尾和错误各一次，得到 7。第二种是长度守恒。按返回值累加得到 $64+64+33+16+1=178$，大于文件长度 97。查看实际范围就能确认，位置 96 被第 2、3、4 条分别读过。测读取流量时应该累计 178，测覆盖范围时应该对区间求并。只看四桶无法重建确切的总字节数，若要显示带宽还得另存总量和时间。
+
+第三种是检查展示路径。探针从 \code{map\_get} 直接读四个数，再调用 \code{shell::exec\_line("bpf")} 让原版命令读取同一张表。主机脚本分别核对这两行，避免只测了内核中的桶，却没有发现命令读错了位置。把 \code{clamp} 换回原始掩码程序，两个 64 都会掉进第零桶，预测结果是 3、1、1、0。
+
+\begin{hwbox}{这一段代码装在什么位置}
+打开 \code{docs/labs/async/observe.hpp} 的 \code{stream}。调用 \code{exec} 的是实验里的完成消费者。原版 \code{process\_sq} 没有自动统计所有请求，原版 Shell 也不会因为运行过 \code{cat} 就把这次读取记入直方图。后续专题再把观测点放到内核路径内部。比较两种做法时，首先确认它们采到的是同一批事件。
+\end{hwbox}

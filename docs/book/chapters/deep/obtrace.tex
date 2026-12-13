@@ -1,0 +1,24 @@
+\section{读事件到底记录了什么}
+\subsection{先在串口做一次不改变内核的实验}
+第 11 章让实验消费者把读结果交给解释器。现在换成 \code{lesson-19}，它已经在内核里安装了一处真实事件调用点。先试着用原版的 \code{bpf} 命令观察刚刚发生的读。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py serial
+\end{lstlisting}
+\end{minipage}\par
+这组实验保留启动自测，启动四核、独立磁盘和交互式用户 shell，脚本在收到提示符后发送命令。省略条形图和中间几行内存统计，两次输出如下。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+bpf
+Mini-eBPF Map buckets: b0=4 b1=3 b2=5 b3=0
+cat /proc/meminfo
+MemTotal:   131072 kB
+bpf
+Mini-eBPF Map buckets: b0=4 b1=3 b2=5 b3=0
+\end{lstlisting}
+\end{minipage}\par
+为何没有任何增加？沿 \code{user/ush.cpp} 的 \code{cmd\_bpf} 找到四次 \code{SYSINFO\_BPF\_GET}，每次只查 0 到 3 之间的一个键。启动时的直方图测试曾用十二个固定样本填入这四项。跟踪自测则把 VFS 读计到键 10，检查完两次读取就卸下程序。打开串口时，柱状图展示的是早先留下的数字。
+
+若只把 shell 的显示范围扩大到键 10，可以多看到启动时留下的记录，却不能恢复持续采集。若只让原来的计数程序保持挂接，它仍写键 10，原来四根柱子还是不会动。要让观察结果随新输入变化，两端必须同时对齐事件来源、程序寿命、统计键和读取时刻。

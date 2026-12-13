@@ -1,0 +1,24 @@
+\section{为何算对了资格线，两个线程仍各跑一半}
+\label{sec:cxpair}
+第~\ref{sec:shares}~节留下了一道题。两条计算线程 A、B 从零开始，权重 2048 和 512，都申请两拍，唯一一颗核上没有第三个可运行的普通任务。若调度器每次都算加权平均，它能把 200 拍分成 160 和 40 吗？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_labs.py 18
+python3 scripts/book_concurrency.py pair
+\end{lstlisting}
+\end{minipage}\par
+第一条命令保留第 6 章配套实验的版本对照，\code{18-pair.patch} 在调度器启动后创建线程。第二条在新版入队函数开头再留十二笔记录。父线程睡 201 拍，两个工作线程到共同的第 200 拍结束，输出后再回收。这里采用时钟中断驱动的真实切换。下表列出一次结果。
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+版本与条件 & A 实跑 & B 实跑 & 总拍数 \\
+\midrule
+\code{lesson-04}，原两拍对照 & 100 & 100 & 200 \\
+\code{lesson-18}，相同条件 & 100 & 100 & 200 \\
+\code{lesson-18}，A 改八拍 & 160 & 40 & 200 \\
+\bottomrule
+\end{tabular}
+\end{center}
+先不要把最后一行解读成对调度器的修复。把题目改成“当 A 用尽时间片时，选择函数能看见谁？”只要答案是 B 一人，不论怎么调整 A 的截止值，B 都会赢。相同的推理也适用于 B 用尽时间片时。最后一行改变了每次获选后实际能跑多久。两条线程仍然轮流上场。

@@ -1,0 +1,84 @@
+\section{开机的第一个零，是谁写进去的}
+\label{sec:zerolab}
+\code{kernel.ld} 留出一片内存，CPU 执行一串 \code{sd zero}。然而删除其中一次写入，测试也可能照常通过。因为在启动入口之前，装载器或模拟器就可能已经让那些字节为零。若只在 C++ 中断言全局变量等于零，就分不清它经历了什么。
+
+\subsection{做一个能区分两种解释的实验}
+回到 \code{python3 scripts/book\_machine.py records}。它在独立编译单元里定义一个静态存储期、没有显式初值的 \code{volatile u64 zero\_probe}。链接器给这个符号分配了一个八字节槽。实验在开始清零之前，专门给这一个槽写入 \code{0x5A}。下列三条指令都不依赖有效的栈。
+\begin{lstlisting}[language=RISCV]
+la  t2, zero_probe
+li  t3, 0x5a
+sd  t3, 0(t2)
+\end{lstlisting}
+第一轮保留原来的清零循环。第二轮只在即将执行 \code{sd zero,0(t0)} 前增加比较，遇到探针的地址便跳过这一次写入，随后依旧把 \code{t0} 加 8。其余全局对象照常初始化。
+\begin{lstlisting}[language=RISCV]
+.Lbss_zero_loop:
+    bgeu t0, t1, .Lbss_zero_done
+    beq  t0, t2, 1f
+    sd   zero, 0(t0)
+1:  addi t0, t0, 8
+    j    .Lbss_zero_loop
+\end{lstlisting}
+\code{1f} 代表向前寻找下一个编号 1 的局部标号。跳过存储后仍然经过 \code{addi}，保证循环能够终止。若改成直接跳到循环头，\code{t0} 永远等于 \code{t2}，这个版本会在 UART 初始化之前就停住。
+
+\begin{lstlisting}
+[boot] zero_probe=0
+[one word skipped] [boot] zero_probe=5a
+\end{lstlisting}
+为什么要在两轮都先写非零模式？同一位置若一开始就是零，即使清零循环从未经过它，断言也能通过。这里第二轮保留了 \code{0x5A}，说明没有一个更晚的步骤总会把它改回零。第一轮读到零就为这次清零操作提供了反事实对照。负对照有意破坏了一项启动约定，只用于观察这个标记，不能把该镜像当作满足 C++ 初始化条件的正常运行环境。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c c X}
+\toprule
+正常循环 & 跳过一次 & 接下来要先查什么 \\
+\midrule
+0 & 5A & 得到期望差异。再用映射文件检查探针是否在规定区间内。\\
+0 & 0 & 检查种子写入是否真的执行，探针地址是否在两处一致，后面是否有其他写入者。\\
+5A & 5A & 检查链接符号边界、每步增量和比较条件。可能两次都没有覆盖探针。\\
+5A & 0 & 核对镜像身份、标签顺序和分支方向，先排除把两轮日志贴反。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{给清零循环写一个可以逐步检查的不变量}
+令 $B$ 为 \code{\_\_bss\_start}，$E$ 为 \code{\_\_bss\_end}。先核对 $E\ge B$，$B$ 按八字节对齐，$E-B$ 是 8 的倍数。迭代 $k$ 次后的循环头应满足
+\[
+ t0=B+8k,\qquad B\le t0\le E,\qquad [B,t0)\text{ 已清零} .
+\]
+刚进入时 $k=0$，已清零区间为空，命题成立。若 \code{t0} 小于 \code{t1}，根据对齐条件，本轮写入的最后一个字节至多是 $E-1$。前进八字节后不变量依旧成立。剩余字节数 $E-t0$ 每轮减少 8，直到零。原版的 528 字节正好是 66 次。加了探针后，不能继续假定同样的轮数，要重新从本次 ELF 读取边界。
+
+现在故意放松一个条件，假设链接器把 $E$ 放在 $B+13$。第一轮写偏移 0 到 7，第二轮写 8 到 15，最后三字节已经越界。循环头的无符号比较保证的是首地址还在区间内，不能单独保证整次写都在区间内。如果实现要支持任意末端，需要拆出尾部处理，或者让链接器显式满足对齐前提。
+
+\subsection{找到构造函数指针，再找到它写的对象}
+C++ 在 \code{kmain} 前后有三类容易混淆的动作。已知非零常量可以在镜像中带上初始字节。零初始化的静态存储区需要得到全零内容。还需要执行代码才能确定初值的对象，要等运行时执行初始化函数。以 \code{g\_ctor\_probe} 的 \code{boot\_time\_tick} 为例，构建时不可能知道将来启动瞬间的时间计数。
+
+回到未加实验代码、默认链接的 \code{lesson-00}。把上节学会的地址反查用于 \code{\_\_init\_array\_start}。
+\begin{enumerate}
+\item 符号表给出数组区间 \code{0x802019C0} 至 \code{0x802019C8}，相差 8 字节，按本 ABI 恰容纳一个函数指针。
+\item 地址位于第二个 \code{LOAD} 的文件部分。文件偏移为 \code{0x2000 + 0x9C0 = 0x29C0}。执行 \code{xxd -g1 -l8 -s0x29c0 build/kernel.elf}，本次取得 \code{34 0b 20 80 00 00 00 00}。
+\item 还原为小端地址 \code{0x80200B34}。查 \code{llvm-nm -nC}，该处名为 \code{\_GLOBAL\_\_sub\_I\_kmain.cpp}。它是一段编译器生成的初始化入口。继续反汇编可以看到它最后跳到 \code{0x8020079E} 的 \code{GlobalCtorProbe} 构造函数。
+\item 再查对象本身，两个八字节字段位于 \code{0x80202200} 和 \code{0x80202208}。它们落在清零区间的最后 16 个字节。函数指针、执行代码和被写入的数据分别在三处。
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[hwboxnode,minimum width=4.2cm] (ptr) at (2.2,0) {常量区中的槽\\\code{802019C0}\\内容 \code{80200B34}};
+\node[kernnode,minimum width=4.2cm] (stub) at (7.75,0) {初始化入口\\\code{80200B34}\\跳到 \code{8020079E}};
+\node[usernode,minimum width=4.2cm] (obj) at (13.3,0) {对象存储区\\\code{80202200} 写魔数\\\code{80202208} 写时间};
+\draw[vecarrow] (ptr)--node[above,font=\scriptsize]{调用}(stub);
+\draw[vecarrow] (stub)--node[above,font=\scriptsize]{写入}(obj);
+\end{tikzpicture}
+\end{center}
+这也解释了为什么数组长度为一，并不保证整个程序恰好有一个需动态初始化的对象。入口可以替一个编译单元完成多项初始化。反过来，某个源文件写了构造函数，也不保证它一定在数组中占一个独立位置。以实际镜像的重定位、符号和反汇编为准。
+
+\subsection{初始化顺序是一个依赖关系问题}
+在 \code{kernel/init/kmain.cpp} 中，先初始化 UART，再调用构造数组，接着才执行 \code{arch::init\_percpu}。这个顺序足以支持只执行 \code{read\_time} 的探针。若以后有人在一个全局构造函数里记录“正在运行的 CPU 编号”，会发生什么？
+
+\code{current\_cpu()} 通过 \code{read\_tp()} 得到数值，再把它解释成 \code{PerCpu*}。数组 \code{g\_percpus} 的存储内容已经清零，和 \code{tp} 已经指向其中合法的一项，是两个不同条件。前者由清零循环提供，后者由 \code{init\_percpu} 最后的 \code{write\_tp} 建立。构造函数执行时第二个条件还没有建立。不要尝试通过提前解引用来猜固件恰好在 \code{tp} 里留下了什么。
+
+一种设计是限制早期构造函数只能使用明确就绪的设施，把需要每核状态的操作移到后续显式初始化阶段。另一种设计是重新安排每核状态初始化，但需要先保证用于保存状态的对象自身不依赖尚未执行的构造函数。对每个步骤列出“执行之前需要什么”和“执行之后保证什么”，能在编译通过之后继续找出这类循环依赖。
+
+\begin{labbox}{若第二颗核也进入同一个清零循环}
+核 0 已写入 \code{g\_percpus[0].boot\_stack\_top} 并进入 C++，核 1 此时从 \code{\_start} 重新执行。哪块字节最先失去保证？核 0 当前栈帧会不会也被直接清掉？
+
+原版的栈区在 \code{\_\_bss\_end} 之后，因此这段清零代码不会直接擦除活动栈帧。它会覆盖共享全局区中的每核记录和构造探针，核 0 即便保有正确的 \code{tp} 地址，也可能读到零栈顶。到第 5 章再检查从核专用入口，确认谁负责一次性全局初始化，谁只准备本核状态。
+\end{labbox}

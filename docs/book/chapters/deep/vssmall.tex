@@ -1,0 +1,33 @@
+\section{缓存只有三页时，预读怎样把自己赶出去}
+
+\code{small} 只把初始化时的缓存目标从 64 页改成三页，负载与 \code{stream} 相同。先看页 2 结束时的 \code{mask=1c}，表示页 2、3、4 在缓存里。为了预测下一步，还要知道它们的先后顺序。以下列表最左边代表最早可淘汰的页。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l l l@{}}
+\toprule
+动作 & 开始时 & 淘汰 & 结束时 \\
+\midrule
+正式读 3，命中并提升 & 2、3、4 & 无 & 2、4、3 \\
+预测 4，已存在，跳过 & 2、4、3 & 无 & 2、4、3 \\
+预测 5 & 2、4、3 & 2 & 4、3、5 \\
+预测 6 & 4、3、5 & 4 & 3、5、6 \\
+预测 7 & 3、5、6 & 3 & 5、6、7 \\
+\midrule
+正式读 4，缺失 & 5、6、7 & 5 & 6、7、4 \\
+预测 5 & 6、7、4 & 6 & 7、4、5 \\
+预测 6 & 7、4、5 & 7 & 4、5、6 \\
+预测 7 & 4、5、6 & 4 & 5、6、7 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+读页 3 结束时最可能马上要用的页 4 已经消失。紧接着需求读 4 会挤掉页 5，预取页 5 又会挤掉页 6。连锁结束时，缓存恰好又回到了 5、6、7，位图两次都是 \code{e0}。第二次为了回到同一状态，发生了四次填充与四次淘汰。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+i=3 window=4 hit=1 miss=3 ahead=3 pages=3 reads=6 evict=3 mask=e0
+i=4 window=4 hit=0 miss=4 ahead=3 pages=4 reads=8 evict=4 mask=e0
+\end{lstlisting}
+\end{minipage}\par
+
+全程只有八个不同的逻辑页，合计却成功预取九次，填充十二次，块读二十四次。预取次数大于文件总页数在这里完全可以成立。计数器记录每次成功取得候选的动作，同一页被逐出再取会重复贡献。

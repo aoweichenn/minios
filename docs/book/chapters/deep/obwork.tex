@@ -1,0 +1,24 @@
+\subsection{三套实验使用什么版本}
+从本版仓库根目录执行。旧标签保存每课源码，脚本与实验材料留在本版。第一条命令分别运行两个原始标签的全阶段测试，第二条在第 19 课的私有副本里创建一笔固定读取，第三条在第 20 课的用户态执行几条确定的访存指令。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py baseline
+python3 scripts/book_observe.py subrange
+python3 scripts/book_touch.py --walk
+\end{lstlisting}
+\end{minipage}\par
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+材料 & 实际使用的版本 & 能回答的问题 \\
+\midrule
+miniOS & \code{lesson-19}，\code{lesson-20} & 如何保存缓冲区、执行请求、记录事件，如何处理匿名缺页 \\
+Linux 客体 & Debian 的 RV64 6.12.117 内核，单核 QEMU & 真实系统调用结果、故障指令和停机时的页表 \\
+Linux 源码 & 上游 v6.6，必要处另列 v6.12 & 如何取得页引用、怎样安装映射、怎样处理并发 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+上游 v6.6 便于与前面各章对照。运行使用的发行版内核有自己的配置和补丁。除非有匹配的带符号映像和实际栈帧，不能把上游代码中的一条可能路径写成某一趟发行版软件的实测回溯。
+
+\code{book\_observe.py} 不带参数共 27 组。除原版回归和四核串口会话外，单项实验在单核上初始化调度器和文件系统，使用独立临时盘。探针在本地中断受控的区间操作，涉及工作线程的交错由等待与主动让出推动。额外的 Linux 运行需要传入自己的内核镜像，只有读取实验日志和手算页表时无需下载它。

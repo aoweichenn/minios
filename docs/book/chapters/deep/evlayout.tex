@@ -1,0 +1,84 @@
+\section{一份登记为什么要同时挂入三条链}
+
+从调用者视角看，\code{epoll\_ctl(ADD)} 为一个文件保存掩码和标签。从内核视角看，它要回答三个查询。控制操作要能按目标找到登记，目标产生变化时要能找到订阅者，事件循环要能找到可能有工作的登记。每种查询从不同的对象出发。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.4cm] (ep) at (0,2) {EventPoll};
+\node[graynode,minimum width=3.4cm] (all) at (0,.45) {items};
+\node[graynode,minimum width=3.4cm] (ready) at (0,-1) {ready\_list};
+\node[graynode,minimum width=3.4cm] (wq) at (0,-2.45) {wq};
+\node[hwboxnode,minimum width=3.8cm] (item) at (6,2) {EpItem};
+\node[usernode,minimum width=3.8cm] (il) at (6,.45) {item\_link};
+\node[usernode,minimum width=3.8cm] (rl) at (6,-1) {ready\_link};
+\node[usernode,minimum width=3.8cm] (wl) at (6,-2.45) {wait\_entry.link};
+\node[kernnode,minimum width=3.6cm] (f) at (12,2) {目标 File};
+\node[hwboxnode,minimum width=3.6cm] (p) at (12,.45) {PipeEnd};
+\node[hwboxnode,minimum width=3.6cm] (pb) at (12,-1) {PipeBuf};
+\node[graynode,minimum width=3.6cm] (q) at (12,-2.45) {poll\_wq};
+\draw[vecarrow] (item)--node[above]{ep}(ep);
+\draw[vecarrow] (item)--node[above]{target}(f);
+\draw[vecarrow] (f)--(p);
+\draw[vecarrow] (p)--(pb);
+\draw[vecarrow] (pb)--(q);
+\draw[vecarrow] (all)--node[above]{登记期间}(il);
+\draw[dasharrow] (ready)--node[above]{候选期间}(rl);
+\draw[vecarrow] (q)--node[above]{回调项}(wl);
+\node[hwboxnode] (t) at (0,-4) {等事件的线程};
+\draw[vecarrow] (wq)--(t);
+\node[align=left,anchor=west] at (3.5,-4) {左下角的线程等待项和右侧的文件回调项\\属于不同队列，持续时间也不同。};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+以一个读端为例。\code{items} 上的登记从成功加入一直保留到删除。\code{ready\_list} 上的同一个对象可以进出许多次。\code{poll\_wq} 上的回调项会在写端送来数据时得到调用，即使此刻还没有线程执行 \code{epoll\_wait}。左边 \code{ep->wq} 上的普通任务等待项只在有人真正需要睡眠时才出现。
+
+\subsection{在内存里定位三根链结}
+
+\code{lib::ListHead} 只有前后两根指针。一个节点必须记住自己相对于前后邻居的位置。若让两张表共用一根 \code{link}，把它接到第二张表时会覆盖第一张表需要的邻居指针。这里把三对指针直接嵌入同一个对象。一次分配就够，每张表仍能独立摘挂它。
+
+运行 \code{python3 scripts/book\_events.py cost}。输出中 \code{items\_off} 和 \code{ready\_off} 分别是两个链结在登记对象里的偏移。下面按本次 RV64 编译的布局逐个核算。
+
+\begin{lstlisting}
+[layout] item=120 wait=40 ep=64 event=16 items_off=88 ready_off=104
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r l X@{}}
+\toprule
+起点 & 字节数 & 成员 & 如何追踪 \\
+\midrule
+0 & 16 & ep，target & 回到管理实例，或前往目标文件 \\
+16 & 4 & interest & 不含 ET 高位的兴趣位 \\
+20 & 1 & edge\_triggered & 本轮报告后要不要放回队尾 \\
+21 & 3 & 填充 & 下个字段从八的倍数开始 \\
+24 & 8 & user\_data & 回交给应用的整数 \\
+32 & 1 & in\_ready\_list & 这根候选链结是否已挂入 \\
+33 & 7 & 填充 & 为后续指针对齐 \\
+40 & 8 & attached\_wq & 删除时找到目标等待队列 \\
+48 & 40 & wait\_entry & 两个链指针、task、callback、priv \\
+88 & 16 & item\_link & 属于监控集合 \\
+104 & 16 & ready\_link & 属于候选集合 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+若对象从示意地址 \code{0x9000} 开始，\code{items} 中看到的节点指针是 \code{0x9058}，候选链中的为 \code{0x9068}。读到后一地址后，减 104 得到 \code{0x9000}。若误减了 88，会把 \code{0x9010} 当成对象起点。那是 \code{interest} 所在之处。看到同一种链表类型时，务必同时读出所用的成员名。
+
+\begin{lstlisting}[language=C++]
+auto* n = ep->ready_list.pop_front();
+auto* item = lib::container_of(n, &EpItem::ready_link);
+\end{lstlisting}
+
+回调入口又走了另一条路。登记时把 \code{wait\_entry.priv} 设为 \code{item}。回调函数拿到 \code{WaitEntry*}，直接读取 \code{priv} 即可。普通等待项的 \code{task} 有值，回调项的 \code{task} 为空。这也是 \code{wake\_all} 需要分别收集任务和回调的原因。
+
+\subsection{控制对象、登记和结果的空间开销}
+
+\code{EventPoll} 自身的 64 字节可以拆成一把 8 字节锁、两组各 16 字节的表头和一份 24 字节等待队列。队列又含一把锁与一组表头。空表本身不需要预留一块按目标数扩展的数组。随着每次登记增加的是 120 字节的 \code{EpItem}，另有分配器开销。128 次登记的对象净大小为 $128\times120=15360$ 字节。
+
+另一个 16 字节是输出用的 \code{EpollEvent}。掩码占前四字节，后有四字节填充，标签占八字节。若写程序按 12 字节步幅读取本课结果数组，第一项掩码可能恰好正确，到第二项就读错了。本章使用编译器为本地 C++ 类型选择的布局，不能把这张表当成任意平台的系统调用 ABI。
+
+\begin{pitfallbox}{文件形式相同，操作集合不同}
+\code{epoll\_create} 也返回匿名文件，但 \code{g\_epoll\_fops} 只有关闭函数，\code{read}、\code{write} 和 \code{poll} 都为空。因而本课无法依靠同一机制递归监听另一个 epoll 实例。读者可以在 ADD 路径查一下，缺少 \code{poll} 时函数能否仍返回成功，以及谁还有能力让这份登记产生候选。
+\end{pitfallbox}

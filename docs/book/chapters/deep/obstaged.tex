@@ -1,0 +1,27 @@
+\subsection{一份能运行的对照实现}
+\code{staged.hpp} 给出一个范围受限的替代函数。调用者独占普通环，先等待已提交工作处理完并领取所有结果。函数拒绝轮询模式，因为下面的检查无法确认后台线程手里有没有一份已经摘下的局部请求。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+FixedBuffer next[MAX_FIXED_BUFFERS]{};
+for (usize i = 0; i < n; ++i) {
+    if (!v[i].base || !v[i].len) return false;
+    next[i] = v[i];
+}
+for (usize i = 0; i < MAX_FIXED_BUFFERS; ++i)
+    r->fixed_bufs[i] = next[i];
+r->num_fixed_bufs = n;
+\end{lstlisting}
+\end{minipage}\par
+进入这段之前已经检查地址、数量、SQ 空且 CQ 空。临时数组占 $8\times16=128$ 字节。逐项校验只写临时数组，遇到错误直接丢弃。成功时复制全部槽，让未使用的尾部归零。提交阶段没有分配内存或调用可失败的外部函数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py staged
+old=ABaa/CDbb candidate=cccc update=0/0/1 count=1 cleared=1
+\end{lstlisting}
+\end{minipage}\par
+先重复上一节失败用例，这次 A、B 都收到自己的数据。然后用合法的一项更新分别试三次。请求仍在 SQ 时被拒绝，执行完但结果没领时也被拒绝，全部领取后成功。数量变一，第二个槽也已经清空。
+
+\paragraph{它提供了哪种原子性}
+这里保证独占调用时，校验失败不会改变原表。最后的八次写和一次改数量仍是多个机器操作，并发读者可以看到中间状态。若允许后台线程同时访问，需要共同的锁或不可变版本发布协议，还要给离开旧版本的请求安排寿命保护。

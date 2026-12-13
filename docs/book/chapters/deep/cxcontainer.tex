@@ -1,0 +1,32 @@
+\section{容器演示，沿实际调用者查隔离与限额}
+\subsection{在 shell 里输入命令后，谁在运行}
+切回没有插桩的 \code{lesson-18}。如果已经进入本课的用户态 shell，可以执行下面两行。实验脚本的 \code{baseline} 运行原版启动自测，\code{demo} 则在另一个副本里直接调用同一内核入口，方便精确控制参数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+run_container alpha 16
+cat /proc/cgroups
+\end{lstlisting}
+\end{minipage}\par
+\code{user/ush.cpp} 从命令行取名字和内存页数，把 CPU 参数固定为 20。系统调用经过 \code{kernel/proc/syscall.cpp} 的 \code{SYSINFO\_CONTAINER} 分支，复制名字，页数参数为零时选 16，CPU 参数为零时选 20。随后进入 \code{run\_container\_demo}。用户态命令等待内核函数返回一个成功或失败值。
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (u) at (0,0) {ush};
+\node[kernnode] (d) at (4,0) {创建演示对象};
+\node[kernnode] (t) at (8.4,0) {启动内核线程};
+\node[graynode] (w) at (12.4,0) {等待并回收};
+\node[graynode] (p) at (2.3,-2) {局部编号};
+\node[graynode] (m) at (6.5,-2) {路径前缀};
+\node[graynode] (c) at (10.7,-2) {资源账本};
+\draw[vecarrow] (u)--(d);
+\draw[vecarrow] (d)--(t);
+\draw[vecarrow] (t)--(w);
+\foreach \n in {p,m,c}{\draw[vecarrow] (t)--(\n);}
+\end{tikzpicture}
+\end{adjustbox}
+\caption{演示线程使用三个对象。图中的父子关系都在同一个 miniOS 客体内部。}
+\label{fig:container-arch}
+\end{figure}
+顺着 \code{kthread\_create} 的入口走，实际执行的是 \code{container\_init\_entry}。里面没有加载另一个用户程序，也没有把发起命令的 shell 移进新环境。输出的 \code{host\_pid} 指 miniOS 全局任务号，与宿主操作系统中 QEMU 进程的 PID 无关。区分这几层之后，才知道应该在哪一层验证可见性。

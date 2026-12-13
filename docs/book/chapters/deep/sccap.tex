@@ -1,0 +1,53 @@
+\section{配置寄存器在 BAR 内的哪个位置}
+
+现在只知道有一块 16 KiB 空间。若直接往开头写队列号，很可能碰到的是完全不同的字段。驱动还要读取一串能力描述，查出每个子区域所属的 BAR 和相对偏移。配置空间提供目录，BAR 提供实际寄存器。
+
+在 \code{probe\_virtio\_pci} 中找 \code{cfg8(0x34)}。这里读到第一项能力的偏移并清除最低两位。每步从当前项取标识和下一项偏移。标识为 \code{0x09} 时，按厂商扩展格式取类型、BAR 编号与相对偏移。循环在下一项为零或访问 64 次后退出。探针打印的是其中引用了有效已分配 BAR 的项目。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r r l l X@{}}
+\toprule
+配置偏移 & 类型 & BAR & 区内偏移 & 虚拟地址 & 本课用途 \\
+\midrule
+\code{70} & 2 & 4 & \code{3000} & \code{2040107000} & 通知队列 \\
+\code{60} & 4 & 4 & \code{2000} & \code{2040106000} & 读取磁盘容量 \\
+\code{50} & 3 & 4 & \code{1000} & \code{2040105000} & 读取中断状态 \\
+\code{40} & 1 & 4 & \code{0000} & \code{2040104000} & 公共配置 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+表里地址和偏移用十六进制。第一列在配置空间内，第四列在 BAR 内。以通知项为例，配置记录在 \code{cfg + 0x70}，读取相对偏移的动作发生在 \code{cfg + 0x78}，读到的数为 \code{0x3000}。真正用于通知的区域从 \code{bar\_va[4] + 0x3000} 开始。若把两个偏移放到同一个基址上算，就会把设备目录当成设备本身。
+
+\subsection{公共配置怎样把设备推进到可用状态}
+
+在配置头的命令字段里，驱动置位 \code{0x0006}，允许内存访问和设备作为总线主设备发起访问。接下来的状态变化发生在 VirtIO 的公共配置里。两个寄存器位置不同，数值也没有继承关系。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+状态值 & 本步新增的标志 & 驱动实际执行的操作 \\
+\midrule
+0 & 复位 & 写零并执行 I/O 屏障 \\
+3 & ACK 和 DRIVER & 表明已识别设备，准备协商功能 \\
+11 & FEATURES\_OK & 只声明第 32 位功能，再读回状态确认此位仍为一 \\
+15 & DRIVER\_OK & 队列 0 的大小、地址及启用状态已经配置 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+所谓第 32 位，在这里是从零编号。选择功能字 0 时写零，选择功能字 1 时写一。两个寄存器写入都只有 32 位宽，后者的最低位对应整个功能集合的位 32，即 \code{VIRTIO\_F\_VERSION\_1}。原版在这个固定设备模型上采取最小功能集，不能据此假定已经启用了其他可选能力。
+
+\subsection{为什么通知地址还要乘一次}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+status=15 queue=8 off=0 mult=4 notify=2040107000
+\end{lstlisting}
+\end{minipage}\par
+
+公共配置选择队列 0 后读到 \code{queue\_notify\_off=0}。乘数 4 来自类型 2 的能力记录。将二者相乘，再加到前面算出的通知区域起点。这里结果恰好不变。若另一条队列给出偏移 3，保持相同乘数，通知地址就比区域起点多 12 字节，不能直接加 3。最后写入门铃的值又是队列编号，本次为零。
+
+\begin{linuxbox}{用规范把三个来源对齐}
+对照 \href{https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html}{VirtIO 1.2 的 PCI 通知配置小节} 和 \href{https://github.com/torvalds/linux/blob/v6.6/drivers/virtio/virtio_pci_modern_dev.c\#L19}{Linux v6.6 的 vp\_modern\_map\_capability}。前者给出偏移和乘数的关系，后者可以看到先检查 BAR 资源和区域长度再映射的步骤。本课算得出地址，仍要在推广时验证从该偏移起剩下的空间容得下要访问的寄存器。
+\end{linuxbox}

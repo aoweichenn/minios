@@ -1,0 +1,127 @@
+\section{连续 fork 两次，第二个孩子从谁那里继承页}
+\label{sec:lineage}
+
+原版实验只产生一个子进程。若第二次克隆时父页已经处于写保护状态，代码还会共享它吗？再把分配了地址、却从未触碰的第二页也放进实验。两页属于同一个 VMA，经过完全相同的两次 \code{fork}，最后走的是两条不同的物理内存路径。
+
+\subsection{让两次克隆先于第一次子进程写入}
+
+执行 \code{python3 scripts/book\_user.py family}。这是另一份独立用户程序，入口仍在 \code{0x40000000}，但指令布局与 \code{entry} 和原标签示例都不同。下面只保留决定进程关系的语句，完整代码在 \code{docs/labs/user/family.cpp}。
+
+\begin{lstlisting}[language=C++]
+p[0] = 41;
+long b = user::fork();
+if (b == 0) {
+    // Check p[0] == 41 and p[512] == 0.
+    p[0] = 71;
+    p[512] = 81;
+    user::exit(11);
+}
+long c = user::fork();
+if (c == 0) {
+    // Check p[0] == 41 and p[512] == 0.
+    p[0] = 72;
+    p[512] = 82;
+    user::exit(12);
+}
+user::wait(b);
+user::wait(c);
+// Check p[0] == 41 and p[512] == 0.
+p[0] = 99;
+\end{lstlisting}
+
+第一名孩子 B 在自己的分支里退出，不会执行第二个 \code{fork}。第二名孩子 C 同样由父进程 A 创建。两次创建之间没有主动让出，只有一颗核，定时器尚未放开。两次克隆都在子进程实际写数据前完成。若直接在多核应用里照抄这段代码，B 可能在 C 创建之前就已经写过第一页，下面的引用计数不一定重现。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l l X@{}}
+\toprule
+进程 & 根页地址 & 内核陷入帧 & 首次恢复点 & 首次恢复的来源\\
+\midrule
+A，PID 2 & \code{87e51000} & \code{87e2bee0} & \code{40000000} & 装载器创建的初始帧。\\
+B，PID 3 & \code{87e46000} & \code{87e5bee0} & \code{40000024} & A 的第一次 \code{fork} 返回点。\\
+C，PID 4 & \code{87e0f000} & \code{87e4bee0} & \code{40000038} & A 的第二次 \code{fork} 返回点。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第一次 \code{ecall} 位于 \code{0x40000020}，父帧先改到 \code{0x40000024}，再复制给 B。第二次位于 \code{0x40000034}，同理复制给 C。子帧 \code{a0} 都置零，父帧分别得到 3 和 4。若把日志按进程分栏，能看到两行 \code{fork}，两行父进程 \code{out}，却没有两行子进程对应的 \code{out}。子进程从准备好的帧直接恢复到用户态，并没有在内核里再走一遍 \code{dispatch} 末尾。
+
+\subsection{已经没有 W 的页仍然会被克隆}
+
+\code{clone\_user\_cow} 中决定是否撤销写权限的条件和决定是否复制映射的条件，缩进层次不同。下面只显示它们的相对位置。
+
+\begin{lstlisting}[language=C++]
+if (!(src_pte & PTE_V) || !(src_pte & PTE_U)) continue;
+if (src_pte & PTE_W)
+    src_pte = (src_pte & ~PTE_W) | PTE_COW;
+
+auto pa = pte_to_pa(src_pte);
+buddy::get_page(pa);
+// Map pa in child with the low bits of the updated entry.
+\end{lstlisting}
+
+A 首次写完时叶项为 \code{0x21f948d7}。做一次掩码运算，页号是 \code{0x87e52}，页框 P 为 \code{0x87e52000}。第一次克隆把叶项变为 \code{0x21f949d3}，B 和 A 指向同一个 P，引用数为 2。第二次进入循环时 W 已经为零。它跳过的是修改标志的分支，仍然取页引用、建立映射。C 继承的仍是带 COW 标记的只读叶项，引用数成为 3。
+
+有另一类 W 为零的页需要区分。原本只读的代码页同样被共享，原来没有 COW 标记，克隆也不会替它加上。\code{W=0} 可以表示长期只读，也可以表示等待第一次私有写入。解释这两种状态，要把 VMA 的允许权限与 PTE 的软件位共同读出。
+
+\subsection{从页表项本身验证究竟复制了几次}
+
+第一列是这次运行中真实进入缺页处理的顺序。\code{pf0} 在处理前采样，\code{pf1} 在处理成功返回后采样。脚本检查成对记录中的进程、异常现场和故障地址一致。对已有叶项的写保护故障，还会计算两个物理页号是否相等。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l r l X@{}}
+\toprule
+动作 & 原 PTE & 旧引用 & 新 PTE & 物理变化\\
+\midrule
+A 建立首页 & \code{0} & 0 & \code{21f948d7} & 新建 P，写入 41。\\
+B 写 71 & \code{21f949d3} & 3 & \code{21f934d7} & 复制到 \code{87e4d000}。\\
+C 写 72 & \code{21f949d3} & 2 & \code{21f93cd7} & 复制到 \code{87e4f000}。\\
+A 写 99 & \code{21f949d3} & 1 & \code{21f948d7} & 原 P 恢复可写。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+本章每次 \code{pf1} 的观察点都在恢复执行那条用户指令之前。比如 B 行的“复制到新页”已经完成，值 71 此刻还没有写进去。只有回到原指令，存储才生效。因此实验在用户态读回并检查值，再用不同退出码让父进程知道检查是否通过。若只看内核计数器增长，无法证明重试指令真的完成了要求的写操作。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\id in {0/A,5/B,10/C}{
+\node[kernnode,minimum width=3.6cm] (\id) at (\x,0) {进程 \id 的首页};
+}
+\node[hwboxnode,minimum width=4.5cm] (p) at (5,-1.65) {原页 P，最初值 41};
+\node[usernode,minimum width=3.7cm] (b) at (5,-3.5) {B 的副本，写后为 71};
+\node[usernode,minimum width=3.7cm] (c) at (10,-3.5) {C 的副本，写后为 72};
+\node[graynode,minimum width=3.7cm] (a) at (0,-3.5) {A 留在 P，写后为 99};
+\draw[vecarrow] (A.south)--(p.north west);
+\draw[vecarrow] (B.south)--(p.north);
+\draw[vecarrow] (C.south)--(p.north east);
+\draw[redarrow] (p.south)--node[right,font=\scriptsize]{复制 4096 B}(b.north);
+\draw[redarrow] (p.south east)--node[right,sloped,font=\scriptsize]{复制 4096 B}(c.north);
+\draw[dasharrow] (p.south west)--node[left,sloped,font=\scriptsize]{原地升级}(a.north);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+这张图是事件顺序的汇总，三个最终值不要求在同一时刻都还驻留。等 A 的两个 \code{wait} 都成功返回，两个子地址空间已经销毁。要做峰值分析必须保留回收的时间点。
+
+\subsection{第二页为什么只出现读取缺页}
+
+两次 \code{fork} 日志中都有 \code{second=0}。这是检查子进程在 \code{0x50001000} 处的页表结果。A 已经登记了该虚拟区间，克隆也复制了这条 VMA，可是还没有为第二页建立叶项。此时没有可以共享的物理页。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+首次读取者 & 读取指令地址 & 修复后的 PTE & 后续写入\\
+\midrule
+B & \code{400000ae} & \code{21f930d7} & 读到零，在自己的页里写 81。\\
+C & \code{400000ea} & \code{21f938d7} & 读到零，在自己的页里写 82。\\
+A & \code{40000072} & \code{21f838d7} & 两次等待后仍读到零。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这三次都是原因码 13。处理前没有叶项，修复时根据整个 VMA 的读写权限直接安装可写的清零页。B、C 再写第二页时不会触发 COW。即使恰好有一次物理页框在前一个进程退出后被重新分配，新的分配也必须重新满足清零约定。不能只凭两次出现相同页号就断定二者曾共享。
+
+\begin{labbox}{把父进程计数器和全家总账对上}
+父进程报告 \code{demand=2 cow=1}。两次按需分配分别来自最初写首页和等待后读第二页，写保护处理来自最后一次写首页。两个子进程各有一次第二页按需分配和一次首页复制。只算这两页，全家共四次按需分配、三次写保护处理、两次整页复制。七次异常中有六次各自申请了一张数据页，最后一次只改标志。若把首次读取第二页移到两次克隆之前，试推演第二页在 B、C 写入时走的分支。提示，按本课的安装策略，即使首次访问是读，读写 VMA 对应的新叶项也已带 W。
+\end{labbox}

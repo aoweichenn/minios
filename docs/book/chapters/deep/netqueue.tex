@@ -1,0 +1,109 @@
+\section{网卡收完的 70 字节，为什么只交给 ICMP 24 字节}
+
+把第八章的块设备和网卡摆在一起。两者都用描述符指定客户机中的一段内存。块设备读需要调用者先给出块号。网卡接收时，下一份帧何时到达、长多少，事先并不知道。驱动必须先给设备一批可以填写的缓冲区。收完一份，还得记得再还一份。
+
+\subsection{开机时先核算物理页}
+
+读 \code{virtio\_net.cpp}，先找到 \code{setup\_queue(0, g\_rxq)} 与 \code{setup\_queue(1, g\_txq)}。每次建立一套与第八章相近的分离环，用两张连续页放描述符表、可用环与完成环。然后按下面的分配式核算额外成本。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c X@{}}
+\toprule
+用途 & Buddy 阶 & 页数 & 设备看到的内容 \\
+\midrule
+RX 队列 & 1 & 2 & 队列 0 的表和环 \\
+TX 队列 & 1 & 2 & 队列 1 的表和环 \\
+RX 缓冲池 & 2 & 4 & 八段各 2,048 字节的接收空间 \\
+TX 缓冲区 & 0 & 1 & 一份待发送数据，重复使用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+总共九张物理页，36 KiB，尚未计入临时 \code{SkBuff} 与套接字。若接收池起点为 $P$，描述符 $i$ 的地址是 $P+2048i$。0 和 1 共用第一张页，6 和 7 共用第四张。描述符可以独立交给设备，回收 Buddy 分配时却不能把地址 $P+2048$ 当成一张页单独归还。
+
+\subsection{发布八份空缓冲}
+
+初始化时，编号 0 到 7 的描述符都设置 \code{DESC\_F\_WRITE}。读这个位仍要站在设备一侧。设备获准向这些地址写入。驱动把编号依次写入可用环，经栅栏之后把 \code{avail->idx} 置为 8。此刻收到的帧数是零。8 表示有八次提交可供消费。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \i in {0,...,7}{
+\draw[draw=NavyMid,fill=SoftBlue] (1.5*\i,0) rectangle ++(1.5,.9);
+\node at (1.5*\i+.75,.45) {id \i};
+\draw[draw=NavyMid,fill=SoftGreen] (1.5*\i,-1.6) rectangle ++(1.5,.9);
+\node at (1.5*\i+.75,-1.15) {2 KiB};
+\draw[vecarrow] (1.5*\i+.75,-.05)--(1.5*\i+.75,-.65);
+}
+\foreach \j in {0,...,3}{
+\draw[thick,NavyMid] (3*\j,-1.8)--++(0,-.23)--++(3,0)--++(0,.23);
+\node at (3*\j+1.5,-2.45) {页 \j};
+}
+\node[anchor=east] at (-.15,.45) {可用环};
+\node[anchor=east] at (-.15,-1.15) {接收池};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+设备完成一份接收，在完成环写入 id 和实际写入长度。驱动按自己的 \code{last\_used\_idx} 找完成项，用完成项中的 id 选择接收缓冲，复制后再把这个 id 填回可用环。一个简化的记账式为
+\[
+ \text{已发布数}-\text{驱动已取回数}=8.
+\]
+它在本次每一轮完成重投后成立。右边可能既含设备还可使用的缓冲，也含设备已写完、驱动尚未取走的缓冲。若要计算设备还有多少空位，还需要设备已经消费的数量。只看这个差恒为 8，不能断言网卡从来没排队。
+
+\subsection{把三种长度放在同一行}
+
+下面摘录 \code{wire} 的实际记录。\code{desc} 来自发送描述符，\code{total} 来自接收完成项，\code{frame} 是驱动看见的以太网帧长度。这里用的是 QEMU 报告的 v1 设备。
+
+\begin{lstlisting}
+[tx] n=1 desc=52 frame=42
+[rx] n=1 slot=0 id=0 total=74 frame=64 avail=9
+[tx] n=2 desc=68 frame=58
+[rx] n=2 slot=1 id=1 total=70 frame=60 avail=10
+[tx] n=9 desc=68 frame=58
+[rx] n=9 slot=0 id=0 total=70 frame=60 avail=17
+\end{lstlisting}
+
+第 1 对是 ARP，第 2 对是第一份回显及其应答。\code{g\_hdr\_len} 在这台设备上是 10。发送驱动把十字节设备头清零，不申请额外卸载，然后把完整以太网帧拷到它后面。发出时 $10+58=68$。在 QEMU 的虚拟网络后端只能看到 58 字节，设备头已由设备处理。
+
+本次回包比请求多两字节。核对抓包末尾是 \code{00 00}，IP 总长仍为 44。以接收池中这段内存的起点为偏移 0，可以把整个处理过程写成区间变换。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c X@{}}
+\toprule
+站点 & 按原接收区折算的区间 & 长度 & 作用 \\
+\midrule
+完成项 & $[0,70)$ & 70 & 设备头、帧和尾部填充都在内 \\
+\code{recv\_frame} & $[10,70)$ & 60 & 略过设备头，复制到新对象 \\
+\code{eth\_input} & $[24,70)$ & 46 & 剥离以太网头 \\
+\code{ipv4\_input} 限尾 & $[24,68)$ & 44 & 用 IP 总长排除末尾两字节 \\
+\code{ipv4\_input} 去头 & $[44,68)$ & 24 & 移过 20 字节 IP 头 \\
+ICMP 内容 & $[52,68)$ & 16 & 跳过类型、代码、校验、标识与序号 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{recv\_frame} 已经把 60 字节复制到 \code{skb->storage} 开头。因此在真正的接收对象里，ICMP 头的起点是 $44-10=34$。始终声明使用哪一段内存作为坐标原点，就不会在去掉设备头后又减一次 10。这里的填充长度属于本次后端输出，解析逻辑依赖 IP 自己声明的总长。
+
+\subsection{第九份接收检验了哪一行}
+
+\code{slot} 是待取完成记录的环槽，$8\bmod8=0$。\code{id} 是该槽内存放的描述符编号。两者这次恰好相等。可用计数此时是 $8+9=17$，说明已经完成九次归还。如果程序重投时写入 slot 而非 id，顺序完成的实验也可能通过。设计更严格的测试时可以让一个内存队列模型第一项就返回 id 5，要求读取缓冲 5 并归还同一个编号。
+
+\begin{lstlisting}[language=C++]
+u16 slot = g_rxq.last_used_idx % QSIZE;
+u32 desc_id = g_rxq.used->ring[slot].id;
+u32 total_len = g_rxq.used->ring[slot].len;
+++g_rxq.last_used_idx;
+\end{lstlisting}
+
+接下来要决定何时归还。若省去接收路径上的 \code{memcpy}，直接把 \code{g\_rx\_bufs[desc\_id]} 挂进套接字，设备可能在应用读取之前重写它。可选择给设备换一段新缓冲，等最后一个上层引用释放以后才回收原缓冲。还需回答慢消费者占住全部八段时，驱动能否继续补充。省去复制需要额外的生命周期管理。
+
+\subsection{预算 16 和队列 8 并不冲突}
+
+\code{net::poll\_rx} 每轮最多尝试 16 次，遇到分配失败或暂时没有帧就提前退出。由于每取一份都会重投，设备可在这轮处理尚未结束时再填入已归还的缓冲。队列容量约束同一时刻在途的数量，循环预算约束一次调用愿意处理的工作量。二者都不表示每次必收的包数。
+
+\code{net-rx} 线程调用这个函数后睡一拍，前台在 ARP 与回显等待期间也能主动调用它。收发驱动共用 \code{g\_net\_lock}，发送期间还会在锁内轮询 TX 完成。即使收与发各有一条环，在这里它们仍可能相互等待。若要降低收包尾延迟，应分别测空轮询、等待锁、设备完成和协议处理所用时间。
+
+\begin{linuxbox}{在另一份驱动里找缓冲归还点}
+对照 \href{https://github.com/torvalds/linux/blob/v6.6/drivers/net/virtio_net.c}{Linux 6.6 virtio\_net.c}，从 \code{receive\_buf} 和补充接收缓冲的分支找出对象交接位置。再读 \href{https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/net/description.tex}{VirtIO 网络设备规范}中 legacy 接口与可合并接收缓冲的约定。本课代码按版本选 10 或 12 字节，只协商 MAC 相关特性。仅更改长度并不能证明现代接口所需的全部特性协商已经完成。
+\end{linuxbox}

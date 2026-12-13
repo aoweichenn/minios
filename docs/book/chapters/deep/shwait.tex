@@ -1,0 +1,29 @@
+\section{任务已经退出，谁还在用它的内核栈}
+
+\code{hello reader} 调用 \code{exit(23)}，往后将不会再执行一条用户指令。此时内核正在处理这个任务的系统调用。若就在 \code{exit\_current} 里把自己的栈页归还伙伴系统，下一次函数调用压栈会写到哪里？
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=3.25cm] (a) at (0,0) {退出任务的内核栈\\写 \code{exit\_code}};
+\node[warnnode,text width=3.25cm] (b) at (0,-1.65) {\code{state = Zombie}\\仍可能在旧栈上};
+\node[kernnode,text width=3.25cm] (c) at (5.1,-1.65) {换到下一个任务的栈\\\code{finish\_task\_switch}};
+\node[kernnode,text width=3.25cm] (d) at (5.1,-3.3) {发布离核标记\\\code{on\_cpu = false}};
+\node[usernode,text width=3.25cm] (e) at (10.2,-3.3) {等待者检查条件\\摘链并回收};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--node[above]{切换}(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+阅读 \code{kernel/sched/sched.cpp}。退出者先关本核中断，填退出码，在状态锁内改为 Zombie，随后调度出去。下一位执行者在自己的栈上通过本核运行队列取得 \code{prev\_to\_finish}，再对前任任务以 release 方式写入离核标记。等待方在全局任务表中按 PID 搜索，检查状态和 \code{on\_cpu}，条件未齐时让出 CPU，再从头查一次。
+
+在这条路径中，等待者先保存退出码、从全局表摘除任务，然后关全部描述符、回收文件表和 mm，归还内核栈，最后删除任务对象。因此前一节第一轮中父程序稍后再去读时，同一个文件对象的引用已经降至 1。不要把用户程序最后一次执行的时刻当作所有资源都已释放的时刻。
+
+\subsection{两个布尔条件能否证明并发回收正确}
+
+不能。要分开检查三个问题。其一，旧栈是否已经停用。其二，另一个 CPU 是否还在访问任务对象。其三，谁拥有唯一回收权。离核标记首先解决第一问。执行 \code{finish\_task\_switch} 时，写完标记后仍要检查前任状态并退出锁作用域。要论证第二问还须覆盖这些访问。
+
+本课 \code{wait\_pid} 在全局锁下找到指针，离开锁后读普通状态字段，之后才取得离核标记。单凭后一个 acquire，不能替前面那次普通读取建立同步。搜索条件也只比较 PID。若将它扩展成多等待者接口，还应限定等待关系，保护目标的生存期，并使从可回收到已认领的转换具有唯一获胜者。实验采用一个明确的等待者，不检验这些扩展承诺。

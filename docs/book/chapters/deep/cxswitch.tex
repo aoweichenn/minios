@@ -1,0 +1,26 @@
+\subsection{第三个窗口，已决定睡下却尚未换完栈}
+现在把唤醒移到 \code{schedule\_sleep} 判定仍需睡眠之后。它已经放开状态锁，局部变量 \code{still\_sleeping} 不会被唤醒者改写。只说“睡之前复查一次”已经不足以解释这个时序。接力点在 \code{finish\_task\_switch}。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (a) at (0,0) {睡眠决定已作出};
+\node[kernnode] (b) at (4,1) {先唤醒，仍在核上};
+\node[usernode] (c) at (8,1) {换栈后补入队};
+\node[kernnode] (d) at (4,-1) {先换栈，仍在睡眠};
+\node[usernode] (e) at (8,-1) {唤醒者负责入队};
+\node[graynode] (f) at (12,0) {一个入队者};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (a)--(d);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (c)--(f);
+\draw[vecarrow] (e)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+上路先在状态锁下把状态改为 Runnable，此时仍在核上。切到新栈后，收尾代码清 \code{on\_cpu} 并看见 Runnable，认领入队。下路收尾先清 \code{on\_cpu}，看见 Sleeping 就离开。稍后的唤醒者改为 Runnable，看到无人运行也没人认领，于是自己负责。
+
+这个论证只涉及一次等待和一次有效唤醒。它依赖两边拿的是同一个任务的状态锁，检查与认领不能拆成两次独立操作。还要补一个旁路，如果没有别的候选人，调度器发现原任务已可运行，可以不切栈直接保留它。此时正确的追加次数为零。
+
+\paragraph{给调试器的观察顺序}
+同时记状态、\code{on\_cpu}、\code{on\_rq}、当前栈所有者和等待节点是否已摘。只保存任务状态的单张快照，无法区分“正在撤销睡眠”和“正在等待别人把我放回去”。上图是源码分支推演，前一组零切换日志只覆盖较早的窗口。

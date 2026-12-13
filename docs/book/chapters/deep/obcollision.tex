@@ -1,0 +1,23 @@
+\subsection{同一个键到底由谁更新}
+本课只有一个全局数组 \code{g\_bpf\_map}，共 64 个原子计数器。不同跟踪槽有各自的命中数，但 \code{MAP\_INC} 最终都访问同一张表。写入时先用 \code{MAP\_SIZE-1} 掩码处理寄存器值，读取接口 \code{map\_get} 则先做范围检查，越界直接返回零。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py collision
+events=1/2 key10=3 key74=0
+\end{lstlisting}
+\end{minipage}\par
+一个 VFS 事件给键 10 加一，另外两条人工 NetRx 事件让寄存器取 74。因为 $74\mathbin{\&}63=10$，两次也都落在第 10 项。读 74 却不会自动折回 10。若只查每个程序源代码里写着的那个键，就会误以为后一个程序从未执行。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+对象 & 身份由什么决定 & 如何核对 \\
+\midrule
+跟踪槽 & 枚举编号 & 读每个槽自己的命中数 \\
+程序 & 本次挂接复制的指令和长度 & 检查当前挂接代次和更新时机 \\
+统计项 & 掩码之后的真实下标 & 列出所有可能写入该下标的路径 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+若想同时跟踪三个来源各四个区间，最简单的布局是 $4i+j$，其中来源 $i$ 为 0 到 2，桶号 $j$ 为 0 到 3。这十二个位置互不重叠。若仍保留原来键 10 的全局测试，就要把它移走，或在启动阶段和运行阶段之间明确清空并停用旧程序。

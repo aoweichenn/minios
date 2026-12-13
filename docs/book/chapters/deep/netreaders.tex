@@ -1,0 +1,132 @@
+\section{两个线程都被唤醒，一条消息归谁}
+
+回到最短的接收路径。把一个 UDP 套接字交给两个线程，每个线程只读一次，每次提供一个字节的空间。发送者只写入一个 A。现在有三件可能发生的事。套接字变为可读，等待的线程被唤醒，有人拿走了 A。它们各自发生在哪条语句，分别发生几次？
+
+\subsection{一张操作表给出两个答案}
+
+\code{rx->fops->poll(rx, \&wq)} 把接收对象的等待队列地址写到 \code{wq}，并返回一组按位或起来的标志。等待队列告诉调用者去哪里登记，返回值告诉调用者在取样时刻能做什么。本课约定 \code{POLLIN} 为 1，\code{POLLOUT} 为 4，\code{POLLERR} 为 8，\code{POLLHUP} 为 16。先独立算一次前文表中的数值。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X c@{}}
+\toprule
+对象 & 取样时的条件 & 掩码 \\
+\midrule
+数据报 & 发送位始终置位，接收链表为空 & 4 \\
+数据报 & 即使队首内容长度为零，只要有节点就可读 & 5 \\
+监听者 & 没有待取连接，随后增加一个子连接 & 0，1 \\
+已建立的流 & 接收环为空，随后收到数据 & 4，5 \\
+已收到 FIN 的流 & 处于 CloseWait，先读走剩余内容，随后读到 EOF & 17，17 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+最后一行中，读操作能立即给出结果，结果可以是零。第一行中，写位为真也没有检查目的端口、分配能否成功或本次消息长度。就绪掩码中没有哪一位承诺下一次任意大小的写都能成功。
+
+\subsection{检查条件，登记，再检查一次}
+
+从 \code{fs::read} 跟到 \code{sock\_recvfrom}。它把一个匿名函数交给 \code{sleep\_until}，函数每次在套接字锁内检查链表是否非空。下面保留了调度器模板中最重要的控制流。
+
+\begin{lstlisting}[language=C++]
+while (!pred()) {
+    WaitEntry entry{};
+    prepare_to_wait(wq, &entry);
+    if (pred()) {
+        finish_wait(wq, &entry);
+        break;
+    }
+    schedule_sleep();
+    finish_wait(wq, &entry);
+}
+\end{lstlisting}
+
+把第一行改成一次性的 \code{if}，唤醒后就不再检查条件。两个读者都可以从这段代码出来，哪怕其中一个已经取空了队列。把中间的第二次检查删掉又怎样？若消息在外层检查之后、登记之前到来，生产者看不到等待项。没有下一条消息时，读者可能带着一条已经在队列里的消息睡下。两次检查分别覆盖了不同的时间区间。
+
+生产者先持 \code{target->lock} 把节点挂到数据报队尾，解锁后才对 \code{poll\_wq} 调用 \code{wake\_all}。后者在等待队列锁内摘下普通等待项，记住相应任务，释放锁再执行唤醒。回调项走另一条分支，下一章跟踪它。第六章的批量限制在这个标签仍然存在，两个读者均在 32 项的上限之内。
+
+\subsection{先不允许两个读者在取包中途切换}
+
+运行 \code{python3 scripts/book\_net.py readers}。实验入口关闭定时抢占，\code{readers.hpp} 用 \code{yield} 控制何时换人。发送者在两次发送之间等到一个读者完成、另一个重新登记。下表按采样先后列出结果。可运行列只统计那两个读者中状态为 Runnable 的个数。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+采样时刻 & 等待项 & 可运行 & 读已返回 & 掩码 \\
+\midrule
+两个读者均已登记 & 2 & 0 & 0 & 4 \\
+刚送入 A，尚未让出 CPU & 0 & 2 & 0 & 5 \\
+一人拿到 A，另一人再次睡下 & 1 & 0 & 1 & 4 \\
+刚送入 B & 0 & 1 & 1 & 5 \\
+两个读者都已完成 & 0 & 0 & 2 & 4 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第二行最有用。队列里是一条数据报，运行队列中却有两个可运行的读者。\code{wake\_all} 没给任何线程预留节点。哪个线程先运行都可以，实验只检查最终两人分别拿到 A 和 B。若把线程编号写死在断言里，就把调度次序变成了接口要求。
+
+\subsection{把切换点往后挪到两次加锁之间}
+
+刚才重检条件起了作用。现在看下一行。\code{pred()} 的锁守卫在匿名函数返回时析构。真正取节点要重新加锁。下面两段临界区之间，线程有机会被切走。
+
+\begin{lstlisting}[language=C++]
+sched::sleep_until(s->poll_wq, [&]() {
+    sync::IrqLockGuard g(s->lock);
+    return !s->udp_rx_queue.empty();
+});
+// book_gap() is inserted here in the experiment.
+SkBuff* skb = nullptr;
+{
+    sync::IrqLockGuard g(s->lock);
+    if (!s->udp_rx_queue.empty())
+        skb = lib::container_of(s->udp_rx_queue.pop_front(), &SkBuff::link);
+}
+if (!skb) return 0;
+\end{lstlisting}
+
+\code{readers} 的第二个实验只送入一字节消息 A，随后启动读者甲。在上述注释处插入一个主动交出 CPU 的函数。甲已确认链表非空，尚未把节点摘下。主线程乙这时调用相同的 \code{read}，完整取走 A，再允许甲继续。这个安排没有在持有自旋锁时切换，也没有篡改接收链表。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.4cm] at (0,0) {甲};
+\node[hwboxnode,minimum width=3.4cm] at (5.3,0) {接收链表};
+\node[usernode,minimum width=3.4cm] at (10.6,0) {乙};
+\draw[NavyMid] (0,-.45)--(0,-5.1) (5.3,-.45)--(5.3,-5.1) (10.6,-.45)--(10.6,-5.1);
+\draw[vecarrow] (0,-1)--node[above]{检查非空}(5.3,-1);
+\node[fill=SoftAmber] at (5.3,-1.42) {[A]};
+\draw[dasharrow] (0,-1.95)--node[above,fill=white]{甲解锁并让出 CPU}(10.6,-1.95);
+\draw[vecarrow] (10.6,-2.7)--node[above]{检查，再摘取}(5.3,-2.7);
+\draw[vecarrow] (5.3,-3.37)--node[above]{交付 A}(10.6,-3.37);
+\node[fill=SoftAmber] at (5.3,-3.79) {空};
+\draw[redarrow] (0,-4.43)--node[above]{甲重新加锁}(5.3,-4.43);
+\node[fill=white,text=DarkRed] at (0,-5.1) {没有节点};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+实验等待甲返回或重新入睡，再送 B，等甲退出，查一次掩码，最后读走遗留内容。\code{first} 的斜线前是甲的返回值，斜线后是缓冲区首字节。初始值为短横线。两行分别来自原逻辑和加入重试的版本。
+
+\begin{lstlisting}
+[contest] requeued=0 first=0/- second=A mask=5 rest=B
+[contest] requeued=1 first=1/B second=A mask=4 rest=-
+\end{lstlisting}
+
+第一行的零尤其值得警惕。直到此时发送的两条消息都有一个字节。甲看到的零来自 \code{if (!skb) return 0}，它根本没有取得消息。B 还留在队列里。这个返回值和前面读到零长度数据报时一模一样，调用者无法依据数值区分。
+
+\subsection{重试的判断应该放在哪里}
+
+只有在持锁摘下节点之后，读者才获得独占这条消息的权利。对照版把“等待条件成立、尝试摘取”放在一个循环中，直到拿到非空的 \code{SkBuff*} 才执行原来的长度计算、拷贝与释放。用伪代码表达如下。
+
+\begin{lstlisting}[language=C++]
+SkBuff* skb = nullptr;
+while (!skb) {
+    sched::sleep_until(s->poll_wq, has_message);
+    sync::IrqLockGuard guard(s->lock);
+    skb = try_pop_locked(s);  // nullptr if another reader won
+}                             // unlock before any new wait
+\end{lstlisting}
+
+对照结果是甲重新排队一次，等到 B，返回 1。若改为在最外层写 \code{while (read(...) == 0)}，合法的空消息也会被吞掉。实验最后特意再发一条真正的空消息，要求一次读取返回零并把掩码恢复为 4。失败重试的条件应当是未取得节点，不能使用内容长度。
+
+\begin{pitfallbox}{实验改变了哪个前提}
+这是一种强制交错。它验证了给定切换位置时的结果，无法测出真实抢占的频率。整个实验让 File 一直存活到两个读者都退出，也没有解决另一线程并发关闭、等待取消或超时的问题。进一步设计时，每一种退出理由都需要单独定义。
+\end{pitfallbox}

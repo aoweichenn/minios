@@ -1,0 +1,31 @@
+\section{一次链接生成程序，另一次链接把它当数据}
+
+假定你已能看懂普通项目里从 \code{.cpp} 到 \code{.o} 的过程。这里再增加一问。如果内核要启动一个完全独立的用户程序，为什么不把 \code{user/hello.cpp} 编译出的目标文件和内核对象一同链接？
+
+普通函数调用沿用调用者的特权级、栈和当前地址翻译。我们需要一份带有入口地址、各段布局和权限的独立映像，并在进入它之前建立用户上下文。于是用户链接器先把这份布局固定下来。内核链接器只需给整份文件留出空间。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.7cm] (o) at (0,0) {\code{user\_hello.o}\\尚有重定位};
+\node[usernode,text width=3.2cm] (elf) at (5,0) {\code{user\_hello.elf}\\独立的程序头与入口};
+\node[graynode,text width=3.2cm] (ld) at (5,1.5) {\code{user/user.ld}};
+\node[kernnode,text width=3.1cm] (emb) at (5,-1.85) {\code{user\_embed.o}\\只读数据和边界符号};
+\node[kernnode,text width=2.7cm] (k) at (10,-1.85) {\code{kernel.elf}\\内核入口};
+\node[graynode,text width=2.7cm] (ko) at (10,0) {内核其他对象\\与内核链接脚本};
+\draw[vecarrow] (o)--node[above]{链接}(elf);
+\draw[vecarrow] (ld)--(elf);
+\draw[vecarrow] (elf)--node[right]{\code{.incbin}}(emb);
+\draw[vecarrow] (emb)--node[above]{链接}(k);
+\draw[vecarrow] (ko)--(k);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+运行 \code{python3 scripts/book\_exec.py segments}，先核实边界。\code{\_binary\_user\_hello\_end} 减去 对应的起点 所得到的长度，在本次构建中为 13,800 字节。脚本还在完整内核文件中搜索这段字节串，要求整份用户 ELF 原样出现一次。两个符号跨度正确只能证明长度相同，逐字节相等才能排除打包的是同长度旧文件。
+
+\subsection{四个构建产物，三个目录项}
+
+\code{user\_embed.S} 的四段输入各自有起止符号。除 \code{ush}、\code{hello}、\code{crash}，还有第 7 章的 \code{phase5} 演示。\code{install\_user\_binaries} 只将前三者写到 \code{/bin}。因此在目录里数文件无法推算内核包含多少份用户程序。
+
+依赖关系也可以反向验证。在全新副本完成构建后只改动 \code{hello.cpp}。根据 Make 规则，用户对象与其 ELF 需要重建，依赖全部用户 ELF 的汇编对象也要更新，最后内核重链接。\code{ush.cpp} 无需重新编译。若省掉汇编对象对用户产物的依赖，增量构建可能把旧程序继续带入新内核。此时应当同时核查独立 ELF、内嵌字节和运行中的程序。

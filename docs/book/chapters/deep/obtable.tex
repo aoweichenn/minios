@@ -1,0 +1,25 @@
+\section{更换登记表，旧请求属于哪一代}
+\subsection{先找表的实际边界}
+表有八个物理槽，当前可用范围由 \code{num\_fixed\_bufs} 决定。\code{registers} 先构造九个各一字节的描述，分别尝试登记零项、九项和八项。随后对索引 7 与 8 各发一笔五字节读。最后把登记缩到一项，再访问原来的 7 号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+zero=0 nine=0 eight=1 results=1/-1 last=C shrink=1 old=-1
+\end{lstlisting}
+\end{minipage}\par
+零项与九项都在进入循环之前失败。八项成功后，索引 7 的长度只有一，文件偏移二读到 C。索引 8 的结果为负一。两张提交本身都能入队。最后登记一项成功，旧索引 7 即使对应的物理存储没有被清除，也不再位于授权的索引范围。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+返回点 & 成功能说明什么 & 失败时下一步查哪里 \\
+\midrule
+登记 & 本轮描述循环走完，更新数量 & 参数、数量、各项合法性，旧表是否仍完整 \\
+提交 & 一张描述符已经发布 & SQ 剩余容量，何时可重试 \\
+进入 & 当前调用处理了多少请求 & 区分轮询、空队列和逐项错误 \\
+取出 & 已把下一条结果复制给调用者 & 尚无结果时保留未完成请求的关联信息 \\
+查看 \code{res} & 这项操作自己的执行结果 & 短读、失败、取消需要分别解释 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+建议把表中的五个状态都画在接口测试里。若只写“读失败”，下一位维护者甚至不能确定请求有没有离开提交者。

@@ -1,0 +1,32 @@
+\section{写入之前，先造一个尚未发布的版本}
+
+现在执行 \code{put(f,0,"X",1)}。实验助手先把文件偏移设为零，再经 VFS 写一个字节。停在 \code{cow\_file\_write} 的第一个循环之前。为了追踪指针，把第三代根记为 $R_3$，原文件节点记为 $F_3$，即将发布的根和新文件节点记为 $R_4$、$F_4$。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+CowRoot *new_root = clone_root_locked(old_root);
+CowFileNode *old_fn = old_root->files[idx];
+CowFileNode *new_fn = clone_file_node_locked(old_fn);
+put_file_node_locked(new_root->files[idx]);
+new_root->files[idx] = new_fn;
+\end{lstlisting}
+\end{minipage}\par
+
+先看根。\code{clone\_root\_locked} 为新根分配对象，写入下一代号，复制 \code{num\_files} 个文件指针，每复制一个就增加那份文件节点的引用。现在 $R_3$ 和 $R_4$ 暂时共享 $F_3$。快照 s 虽然也能看见 $F_3$，自己持有的却是 $R_3$。
+
+再看文件。\code{clone\_file\_node\_locked} 新建 $F_4$，复制名字、编号、长度和全部十六个下标。每遇到非负下标，就给对应块增加一次引用。最后替换新根上的那条边，撤回刚刚给 $F_3$ 增加的一份引用。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+完成的动作 & $F_3$ 引用 & $F_4$ 引用 & 块 0 & 块 1 \\
+\midrule
+原版本已固定 & 1 & 尚无 & 1 & 1 \\
+复制根 & 2 & 尚无 & 1 & 1 \\
+复制文件节点 & 2 & 1 & 2 & 2 \\
+新根改用新节点 & 1 & 1 & 2 & 2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这张表按语句推演，列出了公共操作尚未返回时的临时状态。新分配对象初始的一份引用先由构建者持有，接入目标位置后转交。若忘记第四行的 \code{put}，新的指针赋值仍然能让读者看到正确内容，但 $F_3$ 会多出一份找不到来源的引用。前面的独立检查器正好可以识别这种差额。

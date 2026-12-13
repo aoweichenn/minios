@@ -1,0 +1,74 @@
+\section{从就绪队列到最后一次释放，谁还持有任务}
+\label{sec:handoff}
+
+读调度器时很容易在四态图里打转。先试着回答一个更具体的问题。要在一颗空闲核上恢复任务 P，观察到 \code{P.state == Runnable} 就够了吗？还要知道谁能摘走它的链表节点、谁还在写它的保存区、它的栈是否已经归还给分配器。这些问题各有独立的答案。
+
+\subsection{沿一次主动让出逐项记账}
+
+假定 A 正在 CPU 0 上执行，队列里只有 B。以下只研究普通可运行任务，排除同时唤醒、退出和中断嵌套。表中“队中”指节点在某条 \code{runnable} 链表中，未计入刚摘下而仍在等待交接的任务。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l c c l@{}}
+\toprule
+观察点 & A 的状态 & A 队中 & A 忙 & 当前使用的栈\\
+\midrule
+进入 \code{yield} & Running & 否 & 是 & A\\
+决定继续参与调度 & Runnable & 否 & 是 & A\\
+取下 B，写 \code{current\_task=B} & Runnable & 否 & 是 & A\\
+\code{ld sp} 后，尚未收尾 & Runnable & 否 & 是 & B\\
+把 A 放回本核并释放队列锁 & Runnable & 是 & 是 & B\\
+向外发布 \code{on\_cpu=false} & Runnable & 是 & 否 & B\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+表的最后一行假设没有窃取。若 CPU 1 在倒数两行之间拿到了队列锁，它就能提前摘下 A。CPU 1 必须先释放队列锁，再等 A 的 \code{on\_cpu} 变成假。此时两核的队列里都可能找不到 A，CPU 1 的局部变量却持有 A。这就是为什么只数链表节点，可能少算一个马上要运行的任务。
+
+第三行则解释了一类断点错觉。\code{current()} 已经指向 B，硬件 \code{sp} 仍落在 A 的栈上。\code{pcpu.kernel\_sp} 只是软件维护的栈上界，给这个字段赋值不会修改硬件寄存器。这个短窗口里本地可屏蔽中断关闭。若调试器在此停住，先按实际 \code{sp} 定位调用栈，再看 \code{current\_task} 指向谁。
+
+\subsection{把队列锁与发布标志分开证明}
+
+先假设所有加锁路径都满足互斥与同步要求，第~\ref{sec:steal}~节再核查这个假设。\code{rq.lock} 保证两个消费者不能通过同一次链入各自取走同一个节点。设 CPU 0 先完成保存，再在锁内插入，CPU 1 之后获取同一把锁再摘下。这个交接已经能传递入队前的写入。但 \code{lesson-04} 还有一个发生在解锁\emph{之后}的动作，即清除旧任务的 \code{on\_cpu}。只凭队列锁，不能断言这个动作已经结束。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=5.2cm] (a) at (0,0) {CPU 0 保存 A，换到 B 的栈};
+\node[kernnode,minimum width=5.2cm] (b) at (0,-1.35) {A 回队，释放队列锁};
+\node[kernnode,minimum width=5.2cm] (c) at (0,-2.7) {Release 写入 A 不忙};
+\node[usernode,minimum width=5.2cm] (d) at (8.4,-1.35) {CPU 1 加锁摘 A，解锁};
+\node[usernode,minimum width=5.2cm] (e) at (8.4,-2.7) {Acquire 读到本轮的不忙};
+\node[usernode,minimum width=5.2cm] (f) at (8.4,-4.05) {认领 A，再恢复 A 的栈};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (d)--(e);\draw[vecarrow] (e)--(f);
+\draw[vecarrow] (b)--node[above,font=\scriptsize]{队列锁}(d);
+\draw[redarrow] (c)--node[above,font=\scriptsize]{忙标志}(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+假如 CPU 1 摘下 A 后立即把标志写成真并运行，CPU 0 迟到的清零就可能把正在运行的 A 标成空闲。等待这次发布还防止前一轮收尾覆盖下一轮认领。反过来，若两个消费者都持有指向 A 的独立引用，分别执行一次 Acquire 读假和一次 Release 写真，并不能选出唯一胜者。两个读都可以发生在两个写之前。这里的唯一性要靠节点只入队一次、摘链操作串行化和其他路径遵守同一协议。
+
+\begin{labbox}{没有发生切换的调度}
+实验在创建 B 之前先读 \code{total\_switches()}，执行一次 \code{yield}，再确认数字没有改变。找不到本地候选，也没有其他核可窃取时，仍可运行的普通任务恢复 Running，补满 \code{slice\_remaining} 并直接返回。它没有经过汇编，因而不能把每次调用调度器都记成一次上下文切换。思考连续让出的独占线程，剩余片不断复位，运行拍数是否也会清零？沿 \code{on\_timer\_tick} 检查，累计拍数没有这条复位路径。
+\end{labbox}
+
+\subsection{退出发生两次，回收只允许一次}
+
+从控制流看，B 在调用 \code{exit\_current(73)} 后就不再执行普通业务。从资源所有权看，它还必须运行一段代码。先写退出码，再写 Zombie，再用自己的栈执行最后一次调度。实验第四次 \code{land} 看到 \code{old\_state=3} 且旧任务仍忙，正好截住这个间隔。等 A 在另一张栈上完成收尾，才可以回收 B。
+
+\begin{lstlisting}
+[join] switches=4 code=73 again=-1 tasks=1
+\end{lstlisting}
+
+实验提前把 PID 复制到一个整数里。第一次 \code{wait\_pid} 搜索全局链表，在满足条件时读取退出码、摘除 \code{all\_link}、归还四个栈页，再删除任务对象。第二次只允许用保存的 PID 查询。若为了打印编号又访问 \code{b->pid}，就已经越过了对象寿命。\code{tasks=1} 统计的是全局任务链表，启动核的专用空闲线程没有登记在其中。不能据此推出系统内只剩一张栈。
+
+这个顺序在单个回收者、单核实验中容易验证。扩大到多核，要再审查三个条件。
+
+\begin{enumerate}
+\item \code{g\_all\_tasks\_lock} 保护搜索时的链表，搜索完成后却把裸指针带出了临界区。第二个等待者是否可以同时找到同一个对象？查阅 \code{wait\_pid}，它没有在搜索时检查父子关系，也没有在锁内预留唯一的回收权。
+\item 源码先读普通字段 \code{state}，再读取原子 \code{on\_cpu}。如果前者与另一核写状态并发，后面的 Acquire 不能追溯保护先前的普通读取。把退出码写在释放操作之前、在读到对应发布之后读取，可以解释退出码的可见性，但还要单独证明状态判断合法。
+\item 等待者不满足条件时调用 \code{yield} 重试。若目标在别核上运行，本地又没有其他候选，前面验证过的快速返回会让它反复扫描全局链表。它没有把自己登记在一个“目标已退出”的等待队列里。
+\end{enumerate}
+
+一种设计练习是把目标的生命期引用、退出完成通知和唯一回收权分开。锁内搜索并取得引用，锁外等待目标发布完成，回到锁内确认身份及回收权，摘链后释放资源，最后一个引用离开时才销毁仍被读者使用的描述符。需要在设计图中回答，谁唤醒等待者？若退出者自己发通知，那一刻还在它的栈上。若等待条件包含“已经离栈”，就应让切后收尾参与最终通知。仅把轮询换成睡眠会把这个缺口放大。

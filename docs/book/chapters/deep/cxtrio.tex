@@ -1,0 +1,17 @@
+\subsection{分别改变片长和人数}
+\code{long} 仍然只开两条线程。在它们首次上场前，把 A 的 \code{slice\_ticks} 设为八，并重算这次已经排好的截止值。调度器选中它时按新片长装入 \code{slice\_remaining}。B 维持两拍。此时两人每轮虚拟增量恰好都是 4096。在十拍的完整周期里，A 得八拍，B 得两拍。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py long
+slice=8 ticks=160/40/0 vr=81920/81920/0
+python3 scripts/book_concurrency.py trio
+slice=2 ticks=100/34/66 vr=67584/69632/67584
+\end{lstlisting}
+\end{minipage}\par
+\code{trio} 恢复两拍，增加权重 1024 的 C。父线程仍睡眠。A 运行时，B 和 C 都在链表上。起初两人的虚拟时间为零，C 的 2048 早于 B 的 4096，所以切给 C。此后 C 选人时 A 已在 1024，B 仍为零，资格线位于二者之间，于是 B 有资格。对应的回队前缀是 A、C、B、A、C、A。第六笔中 A 的 3072 被补到 4096。
+
+还有一条完全不依赖截止值的上界。所有任务都跑满相同片长、且总有别的任务在等时，同一任务无法连续获得两片。在 $k$ 个完整片中，它最多占 $\lceil k/2\rceil$ 个。三人权重比例为 $4:1:2$，A 的目标 $4/7$ 已经超过二分之一。哪怕把平均数算到无限精度，保持这个候选规则也达不到目标。
+
+\paragraph{如何推翻这条上界}
+使其余任务恰好都在睡眠，或者让任务主动提前让出 CPU，或让不同任务使用不同片长。第一种破坏候选假设，后两种让片数比例与时间比例脱钩。写结论时要把假设放在数字旁边。

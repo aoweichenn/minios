@@ -1,0 +1,38 @@
+\section{为什么装载器补了 22,112 个零字节}
+
+从 \code{ush} 的第三条记录相减，$M-F=\mathtt{0x5860}-\mathtt{0x200}=\mathtt{0x5660}$。再查节表，\code{.bss} 长 \code{0x4860}。两个结果相差 \code{0xe00}，即 3584 字节。先别急着归因于链接器填错了尺寸。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[memcell,fill=SoftGreen,minimum width=2.3cm] (d) at (0,0) {.data};
+\node[memcell,fill=SoftAmber,minimum width=2.65cm,right=-.8pt of d] (gap) {alignment};
+\node[memcell,fill=SoftBlue,minimum width=4.7cm,right=-.8pt of gap] (b) {.bss};
+\node[memcell,fill=CodeBg,minimum width=2.3cm,right=-.8pt of b] (pad) {page tail};
+\node[above=4pt of d.north west,anchor=south west] {\code{40007000}};
+\node[above=4pt of gap.north west,anchor=south west] {\code{40007200}};
+\node[above=4pt of b.north west,anchor=south west] {\code{40008000}};
+\node[above=4pt of pad.north west,anchor=south west] {\code{4000c860}};
+\node[below=4pt of d] {512};
+\node[below=4pt of gap] {3584};
+\node[below=4pt of b] {18,528};
+\node[below=4pt of pad] {1952};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中宽度不按比例，下排为十进制字节数。链接脚本把 \code{.bss} 起点对齐到新页，前面留下了一个空隙。段的内存长度横跨空隙和 \code{.bss}，所以 $3584+18528=22112$。段在 \code{0x4000c860} 已结束，页却一直覆盖到 \code{0x4000d000}。最后的 1952 字节又属于另一种空白。
+
+\subsection{让内核逐字节检查，而非只看布局}
+
+运行 \code{python3 scripts/book\_exec.py pages}。在临时副本中，\code{compare.hpp} 插到每个段装载完成之后。检查循环令 $j$ 从零走到 $M-1$。它按刚建好的页表翻译 $V+j$，读出物理地址处的字节。前 $F$ 个与文件中 $O+j$ 的内容逐项比较，剩下的必须为零。检查完成才打印计数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[checked] va=40000000 copied=18164 zero=0
+[checked] va=40005000 copied=7886 zero=0
+[checked] va=40007000 copied=512 zero=22112
+\end{lstlisting}
+\end{minipage}\par
+
+这里没有为每个段尾单独跑一次清零循环。装载器向伙伴分配器请求预先清零的物理页，再写入交集。所以未覆盖的位置保留了零。探针只检查段内字节，对最后那 1952 字节没有作运行时断言。若未来允许两个段共用页框，先前写入同一页的内容也要纳入分析，不能未经证明地沿用新页假设。

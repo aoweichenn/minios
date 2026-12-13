@@ -1,0 +1,59 @@
+[first] pc=0x4000002c va=0x50000000/0x50001000 satp=0x800000000009fe44
+ L2 index=1 addr=0x9fe44008 pte=0x20228001
+ L1 index=128 addr=0x808a0400 pte=0x0
+ A=absent B=absent
+[repeat] pc=0x40000030 va=0x50000000/0x50001000 satp=0x800000000009fe44
+ L2 index=1 addr=0x9fe44008 pte=0x20228001
+ L1 index=128 addr=0x808a0400 pte=0x20225801
+ L0 index=0 addr=0x80896000 pte=0x2022ecd7
+ A=0x808bb000/rw/17 B=absent
+ page=0x808bb000 writable=1
+[second] pc=0x40000034 va=0x50000000/0x50001000 satp=0x800000000009fe44
+ L2 index=1 addr=0x9fe44008 pte=0x20228001
+ L1 index=128 addr=0x808a0400 pte=0x20225801
+ L0 index=1 addr=0x80896008 pte=0x0
+ A=0x808bb000/rw/34 B=absent
+[check_data] pc=0x40000038 va=0x50000000/0x50001000 satp=0x800000000009fe44
+ L2 index=1 addr=0x9fe44008 pte=0x20228001
+ L1 index=128 addr=0x808a0400 pte=0x20225801
+ L0 index=1 addr=0x80896008 pte=0x202288d7
+ A=0x808bb000/rw/34 B=0x808a2000/rw/17
+ page=0x808a2000 writable=1
+[touch] values OK
+[phase5] U-Mode ELF64 + Demand Paging (faults=2) + COW fork (cow=1): PASS
+first  pc=0x4000002c faults=1 va=0x50000000
+repeat pc=0x40000030 faults=0 va=
+second pc=0x40000034 faults=1 va=0x50001000
+[first] pc=0x40000038 va=0x7fffa4edb000/0x7fffa4edc000 satp=0xa000100000082e60
+ L4 index=0 addr=0x82e60000 pte=0x20b8ec01
+ L3 index=255 addr=0x82e3b7f8 pte=0x20b8e801
+ L2 index=510 addr=0x82e3aff0 pte=0x0
+ A=absent B=absent
+[repeat] pc=0x4000003c va=0x7fffa4edb000/0x7fffa4edc000 satp=0xa000100000082e60
+ L4 index=0 addr=0x82e60000 pte=0x20b8ec01
+ L3 index=255 addr=0x82e3b7f8 pte=0x20b8e801
+ L2 index=510 addr=0x82e3aff0 pte=0x20b98401
+ L1 index=295 addr=0x82e61938 pte=0x20b97401
+ L0 index=219 addr=0x82e5d6d8 pte=0x204278d7
+ A=0x8109e000/rw/17 B=absent
+ page=0x8109e000 writable=1
+[second] pc=0x40000040 va=0x7fffa4edb000/0x7fffa4edc000 satp=0xa000100000082e60
+ L4 index=0 addr=0x82e60000 pte=0x20b8ec01
+ L3 index=255 addr=0x82e3b7f8 pte=0x20b8e801
+ L2 index=510 addr=0x82e3aff0 pte=0x20b98401
+ L1 index=295 addr=0x82e61938 pte=0x20b97401
+ L0 index=220 addr=0x82e5d6e0 pte=0x0
+ A=0x8109e000/rw/34 B=absent
+[check_data] pc=0x40000044 va=0x7fffa4edb000/0x7fffa4edc000 satp=0xa000100000082e60
+ L4 index=0 addr=0x82e60000 pte=0x20b8ec01
+ L3 index=255 addr=0x82e3b7f8 pte=0x20b8e801
+ L2 index=510 addr=0x82e3aff0 pte=0x20b98401
+ L1 index=295 addr=0x82e61938 pte=0x20b97401
+ L0 index=220 addr=0x82e5d6e0 pte=0x204274d7
+ A=0x8109e000/rw/34 B=0x8109d000/rw/17
+ page=0x8109d000 writable=1
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[touch] values OK
+first  pc=0x40000038 faults=1 va=0x7fffa4edb000
+repeat pc=0x4000003c faults=0 va=
+second pc=0x40000040 faults=1 va=0x7fffa4edc000

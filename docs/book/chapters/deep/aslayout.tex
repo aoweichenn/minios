@@ -1,0 +1,69 @@
+\section{拆开一块 2,560 字节的内存}
+
+四个游标每个都写了 \code{alignas(CACHE\_LINE\_SIZE)}。有人据此画了四个互不相干的 64 字节方框，然后把数组画在第 256 字节。这幅图会让后面的反汇编很难读。执行 \code{python3 scripts/book\_async.py layout}，直接用成员地址减对象首地址。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+layout sqe=48 cqe=24 bytes=2560 align=64 page_off=0
+offsets 0 64 128 192 200 1736 2504
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{先在纸上排一次结构体}
+
+\code{Sqe} 开头的 \code{opcode}、\code{flags} 各占 1 字节。在本次 RV64 构建里，接下来的指针从 8 字节边界开始。因此偏移 2 到 7 留空。再往后依次是文件指针、数据地址、长度、位置和编号，各占 8，恰好到 48。只要知道元素大小，就能从任意一条 \code{sd} 反推它覆盖哪个成员。
+
+\code{Cqe} 由一个无符号 64 位编号、一个有符号 64 位结果和一个 32 位标志组成。成员合计 20 字节。为了让下一个元素仍从 8 的倍数开始，步长是 24。最后 4 字节不能算作返回值的一部分。若要把结果写入日志文件，应该挑出有定义的字段逐项编码。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r l X@{}}
+\toprule
+首字节 & 末字节 & 内容 & 由谁写，或为什么留空 \\
+\midrule
+0 & 3 & \code{sq\_head} & 执行者释放 SQ 槽 \\
+64 & 67 & \code{sq\_tail} & 提交者发布 SQE \\
+128 & 131 & \code{cq\_head} & 结果领取者归还 CQ 槽 \\
+192 & 195 & \code{cq\_tail} & 执行者发布 CQE \\
+196 & 199 & 填充 & 让下一根 64 位成员所在结构按 8 对齐 \\
+200 & 1,735 & \code{sqes} & $32\times48=1{,}536$，提交者填入 \\
+1,736 & 2,503 & \code{cqes} & $32\times24=768$，执行者填入 \\
+2,504 & 2,511 & 线程配置 & 开关、停止标志、对齐空隙和 PID \\
+2,512 & 2,559 & 尾部填充 & 整个对象大小向 64 对齐 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+前三个游标各自与下一个游标之间有 60 字节空隙，表中省掉了这三行。第四个游标后面只要再跳过 4 个字节，数组就可以开始。成员声明上的对齐要求约束这个成员的起点。要给它保留一整行，需要继续约束后继对象的位置。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[x=.21cm,y=1cm,font=\small]
+\fill[SoftAmber] (0,0) rectangle (4,1);
+\fill[SoftBlue] (8,0) rectangle (56,1);
+\fill[SoftGreen] (56,0) rectangle (64,1);
+\draw[NavyMid] (0,0) rectangle (64,1);
+\foreach \x/\a in {0/192,4/196,8/200,56/248,64/256}{
+\draw[NavyMid] (\x,0)--(\x,1.1);
+\node[above,font=\scriptsize] at (\x,1.1) {\a};}
+\node at (32,.5) {SQE 0 的全部 48 字节};
+\node at (60,.5) {1};
+\node[anchor=west] (tail) at (0,-.8) {执行者写 cq\_tail};
+\draw[vecarrow] (tail.north) -- (2,0);
+\node (caller) at (43,-.8) {提交者写 SQE 0 和 SQE 1 的开头};
+\draw[vecarrow] (caller.north) -- (36,0);
+\draw[vecarrow] (caller.north east) -- (60,0);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+取本课假设的 64 字节一致性粒度，偏移 192 到 255 这一行同时被两个角色写。在不同核心上运行时，写不同字段仍可能使对方的副本失效。再算一次 1,736 附近的边界。$1{,}736\bmod64=8$，所以同一行的开头 8 字节属于最后一条 SQE，余下部分已经是 CQ。四个游标彼此错开，并没有隔离所有写者。
+
+\subsection{对象从哪一级分配器回来}
+
+回到 \code{new IoUring()}。在 \code{kernel/mm/slub.cpp} 末尾找带 \code{std::align\_val\_t} 参数的重载，传下去的大小取原大小与要求对齐量的较大者。这里是 2,560。最大的 SLUB 大小类只到 2,048，\code{kmalloc} 于是执行 \code{bytes\_to\_order}，用 Buddy 取一张 4 KiB 页。输出 \code{page\_off=0} 与此相符。
+
+做个容量预算。只算这条分配路径，同时持有 1,024 个环，结构体合计 2.5 MiB，页面合计 4 MiB。差额不包括轮询线程的任务结构和内核栈。反过来，若把两张数组的首地址都对齐到 64，让它们起于 256 和 1,792，数组之后的控制字段从 2,560 开始。预计总大小上调到 2,624，仍然只占一页。这是一个可以低成本做的布局对照。
+
+\begin{pitfallbox}{从布局推不出加速倍数}
+上述推导只指出可能共享的地址范围。要评价改变的收益，需要记录实际并发的写者、跨核缓存行为、负载里的批大小和吞吐。单核 QEMU 的串口日志无法替代这些观测。也不要从本例推断只要把分配大小增到对齐量，任意分配器就一定能返回相应对齐的地址。这里还利用了 Buddy 返回页首这一事实。
+\end{pitfallbox}

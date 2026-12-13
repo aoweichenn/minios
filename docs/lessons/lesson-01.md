@@ -34,8 +34,8 @@ sequenceDiagram
     ASM->>CPP: "call trap_dispatch(TrapFrame *tf)"
     CPP->>DEV: "看 scause 最高位区分中断/异常, 路由给对应处理函数"
     DEV-->>CPP: "重装下一次 Timer / 通知 PLIC 完成 / ebreak 跳过指令"
-    CPP-->>ASM: "返回到 ret_from_trap"
-    ASM->>ASM: "关中断, 逐一恢复 sstatus/sepc 与 32 个通用寄存器"
+    CPP-->>ASM: "返回到 call 后一条指令"
+    ASM->>ASM: "恢复 sstatus、sepc 与执行所需的通用寄存器"
     ASM->>CPU: "执行 sret (硬件恢复 PC 与中断开关, 现场毫发无损!)"
 ```
 
@@ -48,14 +48,14 @@ sequenceDiagram
 | 硬件 CSR | 白话作用 | 关键位与常量 |
 | :--- | :--- | :--- |
 | **`stvec`** | **前台接待处地址**（Trap Vector） | 低 2 位为 `00`（Direct 模式），其余 62 位存 `&kernel_trap_entry`（必须 4 字节对齐） |
-| **`sstatus`** | **状态总开关与存档格** | `SIE (bit 1)` 当前全局中断开关；`SPIE (bit 5)` 陷入前的中断开关备份；`SPP (bit 8)` 陷入前的特权级（`1=S内核, 0=U用户`） |
+| **`sstatus`** | **状态总开关与存档格** | `SIE (bit 1)` 控制当前在 S 态时的 S 态中断；`SPIE (bit 5)` 陷入前的中断开关备份；`SPP (bit 8)` 陷入前的特权级（`1=S内核, 0=U用户`） |
 | **`sie` / `sip`** | **分项中断开关 / 挂起灯** | `SIE_SSIE (bit 1)` 核间软件中断；`SIE_STIE (bit 5)` 时钟中断；`SIE_SEIE (bit 9)` 外部设备中断 |
 | **`scause`** | **事发原因代码** | **最高位 bit 63 = 1 代表异步中断**（`IRQ_S_SOFT=1`, `IRQ_S_TIMER=5`, `IRQ_S_EXT=9`）；**bit 63 = 0 代表同步异常**（`EXC_BREAKPOINT=3` 等） |
-| **`sepc` / `stval`** | **案发坐标与涉案地址** | `sepc` 存被打断指令的地址（`sret` 就跳回这里）；`stval` 存出错内存地址或非法指令字 |
+| **`sepc` / `stval`** | **案发坐标与涉案地址** | `sepc` 存被打断指令的地址（`sret` 就跳回这里）；`stval` 按异常种类和实现提供故障地址、指令信息或零 |
 
 ### 2.2 288 字节现场快照 `TrapFrame`（`kernel/arch/riscv64/include/arch/trap.hpp`）
 
-为了满足 RISC-V 栈指针必须 **16 字节对齐**的硬件约定，快照大小刚好是 `36 × 8 = 288` 字节（`18 × 16`），并用 `static_assert` 锁死与汇编偏移完全一致：
+为了满足 RISC-V 栈指针必须 **16 字节对齐**的 ABI 约定，快照大小刚好是 `36 × 8 = 288` 字节（`18 × 16`），并用 `static_assert` 锁死与汇编偏移完全一致：
 
 ```text
 低地址 (sp)  +--------------------------------------------------+
@@ -69,16 +69,16 @@ sequenceDiagram
 
 ### 2.3 PLIC 外部中断总机（`kernel/drivers/plic.cpp`）
 
-外设有很多（键盘串口 UART0=10 号、网卡、磁盘），但 CPU 只有一根"外部中断线"（`IRQ_S_EXT`）。**PLIC（Platform-Level Interrupt Controller，位于 MMIO `0x0c000000`）** 就像公司的**电话总机**：汇总所有外设的来电，按优先级（`set_priority`）和各核的接听阈值（`init_hart` 设为 0）转发给 S-Mode 上下文（QEMU `virt` 中编号为 `2 * hartid + 1`）。内核收到来电后按固定礼仪走两步：
-1. **接听（`claim(hartid)`）**：读寄存器 `0x200004 + ctx * 0x1000`，总机告诉你"是 10 号线 UART0 找你"；
+本课 QEMU virt 的 UART0 对应 PLIC 源 10。PLIC 基址为 `0x0c000000`，S 态上下文号为 `ctx = 2 * hartid + 1`。当源已使能且满足通知条件时，CPU 看到监督态外部中断。以串口为例，进入分发器后需要以下操作。
+1. **接听（`claim(hartid)`）**：读寄存器 `0x0c000000 + 0x200004 + ctx * 0x1000`，总机告诉你"是 10 号线 UART0 找你"；
 2. **挂机（`complete(hartid, irq)`）**：处理完毕后把 `10` 写回同一个寄存器，总机才会放行下一次中断。
 
 ### 2.4 无调试信息的调用栈回溯原理（Frame Pointer 链）
 
-因为我们开启了 `-fno-omit-frame-pointer`，每个函数开头都会把调用者的返回地址 `ra` 和上一帧指针 `prev_fp` 固定存在当前帧指针 `fp` 的下方：
+对保留常规帧记录的函数，下面的偏移以字节为单位。
 - `*(fp - 8)` = 本函数返回地址 `ra`
 - `*(fp - 16)` = 上一层函数的 `prev_fp`
-顺着 `fp -> prev_fp -> ... -> 0`（第 0 课 `entry.S` 埋下的 `mv fp, zero` 哨兵）一路爬上去，就能像 Java/Go 打印 StackTrace 一样还原出完整调用链！
+沿保存的帧指针向上回溯。内联、尾调用和汇编入口都可能使这条链与源码调用层次不同。
 
 ---
 
@@ -90,63 +90,40 @@ sequenceDiagram
 .align 2                        # 2^2 = 4 字节对齐（RISC-V 硬件对 stvec 的强制要求）
 .global kernel_trap_entry
 kernel_trap_entry:
-    # 1. 先检查是从内核态还是用户态陷入（第 5 课详解；在内核态时 sscratch 恒为 0）
-    csrrw tp, sscratch, tp      # 原子交换 tp 和 sscratch
-    bnez  tp, .Lfrom_user       # 如果换出来非 0，说明来自用户态（本课停留在内核态，不跳转）
-    csrrw tp, sscratch, tp      # 再换回来：恢复 tp = PerCpu*，sscratch = 0
-
-    # 2. 在当前内核栈上向下开辟 288 字节 (TF_SIZE) 空间存放 TrapFrame
-    addi  sp, sp, -TF_SIZE      # sp = sp - 288
-    sd    x5, 5*8(sp)           # 先把 t0 (x5) 存进快照，这样 x5 就空出来当临时搬运工了
-    addi  x5, sp, TF_SIZE       # 算出陷入发生前的原始栈指针 sp
-    sd    x5, 2*8(sp)           # 存进 TrapFrame->regs[2] (x2 就是 sp)
-    sd    tp, 4*8(sp)           # 存进 TrapFrame->regs[4] (x4 就是 tp)
-    j     .Lsave_rest           # 跳去保存剩下的 29 个通用寄存器与 4 个 CSR
-
-.Lsave_rest:
-    sd    x0, 0*8(sp)           # 保存 x0, x1(ra), x3(gp), x6..x31 到对应槽位
-    ...
-    csrr  t0, sstatus           # 读取硬件便利贴 sstatus 并存入偏移 256
-    sd    t0, TF_SSTATUS(sp)
-    csrr  t0, sepc              # 读取被打断的指令地址 sepc 并存入偏移 264
-    sd    t0, TF_SEPC(sp)
-    csrr  t0, stval             # 读取出错地址/值 stval 并存入偏移 272
-    sd    t0, TF_STVAL(sp)
-    csrr  t0, scause            # 读取原因码 scause 并存入偏移 280
-    sd    t0, TF_SCAUSE(sp)
-
-    mv    a0, sp                # 把栈顶指针（即 TrapFrame*）放进第 1 参数寄存器 a0
-    call  trap_dispatch         # 交给 C++ 分发函数处理！
-
-.global ret_from_trap
-ret_from_trap:
-    csrci sstatus, 2            # 立刻关中断（清除 bit 1 SIE），防止恢复一半被二次打断
-    ld    t0, TF_SSTATUS(sp)    # 从快照读回 sstatus
-    csrw  sstatus, t0           # 写回硬件 sstatus
-    ld    t1, TF_SEPC(sp)       # 从快照读回 sepc（可能已被 C++ 代码修改推进！）
-    csrw  sepc, t1              # 写回硬件 sepc
-    andi  t0, t0, SSTATUS_SPP_BIT  # 检查 SPP 位 (bit 8)：1=回内核态，0=回用户态
-    bnez  t0, .Lret_to_kernel
-
-.Lret_to_kernel:
-    csrw  sscratch, zero        # 保持 S-Mode 不变量 sscratch == 0
-    ld    x1, 1*8(sp)           # 逐一恢复 x1, x3, x5..x31（保留内核 tp 不动）
-    ...
-    addi  sp, sp, TF_SIZE       # 回收 288 字节栈帧，恢复原始内核栈顶
-    sret                        # 硬件原子返回：PC = sepc，SIE = SPIE，继续执行！
+    # lesson-01 只有内核态路径。省略部分成组存取，偏移按字节计。
+    addi sp, sp, -288
+    sd   x1, 8(sp)
+    sd   x5, 40(sp)        # 先保存 t0，随后才可拿它计算原 sp
+    # ... 保存其余通用寄存器
+    addi t0, sp, 288
+    sd   t0, 16(sp)
+    csrr t0, sstatus
+    sd   t0, 256(sp)
+    csrr t0, sepc
+    sd   t0, 264(sp)
+    # ... stval 与 scause 保存在 272 与 280
+    mv   a0, sp
+    call trap_dispatch
+    ld   t0, 256(sp)
+    csrw sstatus, t0
+    ld   t0, 264(sp)
+    csrw sepc, t0
+    # ... 恢复 x1 和 x3 至 x31
+    addi sp, sp, 288
+    sret
 ```
 
 ### 3.2 `trap.cpp`：分发路由与 `ebreak` 断点指令自测
 
 `arch::trap::init()` 把 `&kernel_trap_entry` 写入 `stvec`。进入 `trap_dispatch(TrapFrame *tf)` 后先递增 `cpu.irq_depth`：
-- **异步中断**：`IRQ_S_SOFT` → `smp::on_ipi()`，`IRQ_S_TIMER` → `timer::on_tick()`，`IRQ_S_EXT` → PLIC `claim()` → 按号派发（如 `IRQ_UART0`）→ `complete()`；
+- **异步中断**：`IRQ_S_TIMER` → `timer::on_tick()`，`IRQ_S_EXT` → PLIC `claim()` → 记录非零认领号→ `complete()`；
 - **同步异常 `EXC_BREAKPOINT (3)`**：用 `riscv_insn_len(tf->sepc)` 动态检测当前指令是 2 字节还是 4 字节，执行 `tf->sepc += insn_len` 跳过断点指令并递增 `g_breakpoint_count`。
 
 ### 3.3 `timer.cpp`：100 Hz 高精度节拍器
 
 QEMU `virt` 硬件时钟频率为 `TIMEBASE_HZ = 10'000'000ULL`（10 MHz，每微秒 10 拍）。要实现 `TICK_HZ = 100ULL`（每 10 毫秒响一次），间隔就是 `TICK_INTERVAL = 100,000`：
-- `arch::timer::init()` 通过原子 CAS 选出唯一负责推进全局 `g_ticks`（类似 Linux `jiffies`）的 `g_timekeeper_cpu`，随后调用 `sbi::set_timer(arch::read_time() + TICK_INTERVAL)` 预约第一次闹钟，并置位 `sie.STIE`；
-- 每次响铃 `on_tick()` 中，先更新 `g_ticks`，再立刻预约下一个 10 ms 闹钟（**同时自动熄灭本次挂起灯 `STIP`**），并驱动未来的调度器记账 `sched::on_timer_tick()`。
+- `arch::timer::init()` 清零计数，使用 `sbi::set_timer` 预约第一次时钟中断并置位 `sie.STIE`。
+- `on_tick()` 推进计数并预约下一次闹钟。调度器记账要到第 04 课。
 
 ### 3.4 `panic.cpp`：防崩溃的 `dump_stack()`
 
@@ -157,15 +134,15 @@ QEMU `virt` 硬件时钟频率为 `TIMEBASE_HZ = 10'000'000ULL`（10 MHz，每�
 ## 4. 工程踩坑与设计权衡
 
 1. **大坑：为什么处理 `ebreak` 不能直接 `tf->sepc += 4`？**
-   虽然标准 RISC-V 指令是 4 字节，但本内核编译选项 `-march=rv64gc` 中的 `c` 代表 **Compressed（压缩指令集）**，汇编器会把 `asm volatile("ebreak")` 压缩成 **2 字节的 `c.ebreak` (`0x9002`)**！如果硬编码 `+4`，`sret` 就会跳进下一条指令的半截字节里，直接触发非法指令异常宕机。按 RISC-V 编码规则判断低 2 位 `(half & 0x3) == 0x3 ? 4 : 2` 才是铁律。
+   在本课的 16 位和 32 位编码范围内，读首个半字并检查低两位。`c.ebreak` 长 2 字节，普通 `ebreak` 长 4 字节。固定加 4 可能跳过下一条短指令，或落入一条长指令的中间。
 2. **忘记重设闹钟引发"中断风暴"**：
-   RISC-V 硬件不允许 S-Mode 代码直接清零 `sip.STIP`（时钟挂起灯）。在 `on_tick()` 里如果漏掉 `sbi::set_timer(now + TICK_INTERVAL)`，挂起灯就会一直亮着——`sret` 刚打开中断，下一纳秒 CPU 就又被拖回时钟中断，系统彻底假死。
+   本课通过 SBI 重新预约将来的时刻。若旧截止条件持续成立，恢复中断后可能反复进入时钟处理程序。
 3. **PLIC 忘记 `complete()` 与伪中断（Spurious IRQ = 0）**：
-   PLIC 遵循状态机：一旦 `claim()` 拿走 10 号中断，在软件写回 `complete(hartid, 10)` 前，硬件会永远屏蔽 10 号中断，键盘就会从此失灵；而多核竞抢同一中断时，晚一步的核 `claim()` 会合法返回 `0`，必须加 `if (irq != 0)` 过滤。
+   对非零认领号写回完成之前，后续同源请求可能无法递交。另一核抢先取走请求后，本核可能读到 0。此时无须写回。
 4. **嵌套临界区为什么要用 RAII `arch::IrqGuard` 而不是裸调 `disable_irq()`/`enable_irq()`？**
    假设函数 A 关了中断，内部调用了函数 B；如果函数 B 结尾无脑 `enable_irq()`，就会把 A 原本精心保护的关中断状态意外破坏！`IrqGuard` 构造时记住之前是不是开着的（`was_enabled_`），析构时按原样还原，与 C++ `std::lock_guard` 一样优雅防漏。
 5. **为什么 `kmain.cpp` 里 `backtrace_probe_mid()` 末尾加了一行看似无用的 `asm volatile("" ::: "memory")`？**
-   在 `-O2` 优化下，编译器发现 `mid()` 结尾直接调用 `leaf()`，会做**尾调用优化（Tail-Call Optimization）**，复用同一个栈帧而不压栈，导致回溯测试里少了一层调用帧。加一条空屏障即可礼貌劝阻编译器保留完整栈帧。
+   函数末尾直接调用另一个函数时，编译器可以先恢复原栈顶，再跳到目标。原课在 mid 调用后放了空汇编。本次构建的 leaf 仍发生尾调用，具体以反汇编为准。
 
 ---
 
@@ -173,10 +150,10 @@ QEMU `virt` 硬件时钟频率为 `TIMEBASE_HZ = 10'000'000ULL`（10 MHz，每�
 
 | 机制 | `minios` 实现 | Linux 6.x (RISC-V) 对应源码 | 忠实度与教学简化 |
 | :--- | :--- | :--- | :--- |
-| **陷入汇编入口** | `kernel_trap_entry` (`trap_entry.S`) | `handle_exception` (`arch/riscv/kernel/entry.S`) | 现场快照 `TrapFrame` 对应 `struct pt_regs`，双路径返回机制完全同构。 |
+| **陷入汇编入口** | `kernel_trap_entry` (`trap_entry.S`) | `handle_exception` (`arch/riscv/kernel/entry.S`) | 现场快照 `TrapFrame` 对应 `struct pt_regs`，本课只处理从 S 态进入的情况。 |
 | **中断/异常分发** | `trap_dispatch()` (`trap.cpp`) | `traps.c` / `handle_arch_irq()` | Linux 使用 `excp_vect_table` 和通用 `irq_domain` 抽象多平台，`minios` 用清晰 `switch` 直达核心。 |
-| **时钟驱动** | `arch::timer` (`timer.cpp`) | `drivers/clocksource/timer-riscv.c` | 同为 `rdtime` + SBI `set_timer` + 单核 `tick_do_timer_cpu` 记账；Linux 6.x 支持硬件 `Sstc` 扩展直接写 `stimecmp` 省去 M-Mode 切换。 |
-| **PLIC 驱动** | `drivers::plic` (`plic.cpp`) | `drivers/irqchip/irq-sifive-plic.c` | 偏移地址公式与 `claim`/`complete` 握手协议 100% 一致。 |
+| **时钟驱动** | `arch::timer` (`timer.cpp`) | `drivers/clocksource/timer-riscv.c` | 本课用时间计数器和 SBI `set_timer` 预约下一次闹钟；Linux 6.x 支持硬件 `Sstc` 扩展直接写 `stimecmp` 省去 M-Mode 切换。 |
+| **PLIC 驱动** | `drivers::plic` (`plic.cpp`) | `drivers/irqchip/irq-sifive-plic.c` | 均需认领与完成。Linux 还通过中断域派发并循环认领。 |
 | **栈回溯** | `lib::dump_stack()` (`panic.cpp`) | `arch/riscv/kernel/stacktrace.c` (`walk_stackframe`) | 同为 `fp (s0)` 链回溯 + 边界检查；Linux 还能用 `kallsyms` 把地址翻译为函数名。 |
 
 ---
@@ -190,7 +167,7 @@ QEMU `virt` 硬件时钟频率为 `TIMEBASE_HZ = 10'000'000ULL`（10 MHz，每�
 git checkout lesson-01
 git diff --stat lesson-00..lesson-01
 
-# 2. 编译并运行 Phase 1 验收（检验 stvec、ebreak 断点、5 次 100Hz 时钟滴答、3 层栈回溯）
+# 2. 编译并运行 Phase 1 验收（检验 stvec、ebreak 断点、5 次 100Hz 时钟滴答、至少 3 行栈回溯）
 make clean && make build && make test-p1
 ```
 
@@ -213,6 +190,16 @@ p/x tf->sstatus                    # 观察 SPIE=1(原来开着中断), SIE=0(�
 
 ### 思考题
 
-1. 在 `trap_entry.S` 的 `ret_from_trap` 中，为什么要先执行 `csrci sstatus, 2`（关中断）再去加载寄存器？如果恢复到一半突然又来了一个外部中断，为什么会导致灾难性现场错乱？
-2. 观察 `timer.cpp` 中的 `g_timekeeper_cpu`：当未来开启 4 颗 CPU 核心（`-smp 4`）并且每颗核都有自己的 100 Hz 闹钟时，为什么只让 1 颗核去递增全局 `g_ticks`，而所有 4 颗核却都要各自调用 `sbi::set_timer()`？
+1. 为什么要在借用 t0 计算原 sp 前先保存 t0？运行 `python3 scripts/book_labs.py 01`，用日志中的两个指令长度分别计算返回地址。
+2. 将来四颗核各有 100 Hz 时钟，如果每核都累加同一个全局时钟，一秒钟会记几拍？
 3. 在 `lib::dump_stack()` 中，为什么仅凭"栈向低地址生长"这一条特性，就能用 `if (prev_fp <= fp) break;` 防止损坏的栈指针造成无限循环打印？
+
+### 对照实验
+
+原课初始化 PLIC 的优先级和门限，没有开启完整的 UART 接收路径。在本版仓库根目录运行 `python3 scripts/book_machine.py events`。临时副本加入回环接收和寄存器观测。按顺序核查以下四组证据。
+
+1. 陷入前的栈顶与帧首相差 288 字节。保存的 t0 为十六进制 29，处理程序加一后，返回读到十进制 42。
+2. 关中断等待至少 35 毫秒。STIP 已置位，此时 ticks 仍为 0。
+3. 正常轮的 SEIP 从 0 变为十六进制 200。延迟第一次完成时，第二个字节已到串口，但降低门限仍无通知。补写后应读到 B。
+4. 比较两份反汇编末尾的 j 和 jal。找出哪次调用消去了栈帧，核对保留该帧时增加的返回地址。
+5. 最后两次启动在计数与流量的写入之间插入压缩断点。两轮断点计数都为 1。额外跳过两字节的那一轮，流量仍是 1000，正常轮则是 1024。用这两个值判断原计算是否完整恢复。

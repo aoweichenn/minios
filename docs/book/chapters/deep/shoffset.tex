@@ -1,0 +1,37 @@
+\section{把偏移实验做成两轮受控比较}
+
+运行 \code{python3 scripts/book\_exec.py offset}。临时副本在 \code{hello.cpp} 的入口加入 \code{docs/labs/exec/offset.hpp}。仅有两个参数时才走新分支，故开机时零参数的自测仍可按原来的方式完成。Shell 随后先后输入 \code{hello shared} 与 \code{hello reopen}。每轮都有两代进程，外层 Shell 还会再等待发起实验的那个程序。
+
+\subsection{先固定子进程看到的内容}
+
+两轮都先建文件、写入六字节并关闭，再只读打开、读掉一个字节，使父对象的偏移为 1。第二轮在子任务中先关闭继承的 fd 3，再重新打开同一路径，读去一个字节，令新对象的偏移也为 1。随后两轮子任务都用 \code{execve} 启动 \code{hello reader}，从 fd 3 读取两个字节并退出。用 23 作为这次读取成功的特定退出码。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l c c c c X@{}}
+\toprule
+轮次 & 读取者 & 表 & 文件对象 & 读前偏移 & 引用 & 读到 \\
+\midrule
+共享 & 父 & A & F & 0 & 1 & \code{A} \\
+ & 子，新程序 & B & F & 1 & 2 & \code{BC} \\
+ & 父，等待后 & A & F & 3 & 1 & \code{DE} \\
+\midrule
+重开 & 父 & C & G & 0 & 1 & \code{A} \\
+ & 子，换映像前 & D & H & 0 & 1 & \code{A} \\
+ & 子，新程序 & D & H & 1 & 1 & \code{BC} \\
+ & 父，等待后 & C & G & 1 & 1 & \code{BC} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+表中的字母代表同一轮日志里的对象地址。记录点在 \code{SYS\_READ} 调用 VFS 之前。直接查看打印内容，第一轮子表地址与父表地址不同，文件地址相同，第二轮两个文件地址不同。还要留意第二轮表 D 的两行，它们横跨一次成功的程序替换。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[child] inherited n=2 data=BC
+[parent] mode=shared status=23 data=DE
+[child] inherited n=2 data=BC
+[parent] mode=reopen status=23 data=BC
+\end{lstlisting}
+\end{minipage}\par
+
+如果省去 \code{wait}，父子都从偏移 1 开始竞争，哪个调用先读取、偏移更新是否受保护就成为新的变量。这里通过等待明确建立了先后顺序。因此可以由实验推出继承和重开的差异，无法据此声称并发读同一个对象时偏移更新是原子的。

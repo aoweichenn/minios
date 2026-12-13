@@ -1,0 +1,11 @@
+--- a/kernel/init/kmain.cpp
++++ b/kernel/init/kmain.cpp
+@@ -155,7 +155,7 @@
+         kprintf("[phase1] stvec installed: 0x%016lx (PASS)\n", new_stvec);
+ 
+         // 2. Test synchronous exception handling via `ebreak`
+-        asm volatile("ebreak");
++        asm volatile(".option push\n.option norvc\nebreak\n.option pop");
+         if (arch::trap::breakpoint_count() == 1) {
+             kprintf("[phase1] Synchronous ebreak trap: PASS (count=%lu)\n",
+                     arch::trap::breakpoint_count());

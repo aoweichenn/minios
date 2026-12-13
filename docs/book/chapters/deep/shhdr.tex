@@ -1,0 +1,33 @@
+\section{用文件头找到三张真正需要装载的记录}
+
+从一个字节数组开始读 ELF，先给自己规定单位。所有文件位置都用距文件开头的字节数表示。虚拟地址则要带上所属的进程。一个段可能在文件和内存中长短不同。下面改读更大的 \code{ush}，它包含可写的全局数据。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l l X@{}}
+\toprule
+偏移 & 字段 & 本例值 & 取值后的动作 \\
+\midrule
+0 & \code{e\_ident} 开头 & \code{7f 45 4c 46 02 01} & 识别 ELF、64 位、小端编码 \\
+18 & \code{e\_machine} & 243 & 对应 RISC-V \\
+24 & \code{e\_entry} & \code{0x40000000} & 装载成功后写入待恢复的 PC \\
+32 & \code{e\_phoff} & 64 & 从文件位置 64 起读程序头表 \\
+54 & \code{e\_phentsize} & 56 & 读完一条记录后前进 56 字节 \\
+56 & \code{e\_phnum} & 5 & 遍历五条，按类型挑出要映射的段 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+因此第三条记录的位置为 $64+2\times56=176$。它开头有两个四字节量，类型和标志。再往后依次是八字节的文件偏移、虚拟地址、物理地址字段、文件长度、内存长度、对齐要求。课程内核为每页自行分配物理页，不能把文件内的物理地址字段直接交给处理器。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+kind, flags, off, va, pa, file_n, mem_n, align = \
+    struct.unpack_from("<II6Q", data, 176)
+\end{lstlisting}
+\end{minipage}\par
+
+这里的 \code{<} 指定小端和标准宽度。两份四字节加六份八字节正好为 56。\code{kernel/proc/elf.cpp} 用 C++ 结构体访问对应位置，读者可为这两份结构分别加 64、56 字节的编译期断言。\code{segments} 只在主机上处理刚建好的本课程序。
+
+\subsection{链接器与装载器各自读哪一张表}
+
+\code{llvm-readelf -S} 列出节。节名使你能在链接脚本里把入口节放到最前，把字符串集中到只读区。\code{llvm-readelf -l} 列出面向装载的程序头。一个装载段可覆盖多个节，例如本例的 \code{.data} 与 \code{.bss}。在五条程序头里，三条为 \code{PT\_LOAD}，另两条描述栈属性和 RISC-V 属性。\code{elf::load} 只处理有非零内存长度的装载段，用户栈由代码另行建立。格式定义见 \href{https://gabi.xinuos.com/elf/07-pheader.html}{ELF 通用 ABI 的程序头章节}。

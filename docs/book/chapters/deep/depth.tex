@@ -1,0 +1,101 @@
+\section{三个进程都正常退出，为什么时钟不再触发调度}
+\label{sec:depth}
+
+如果只检查父子读回的内容、退出码和页引用数量，上节实验已经可以结束。现在再要求一个更强的条件，用户进程全部回收后，内核初始线程应能像以前一样响应时间片耗尽。把实验末尾原先没有展开的两行拿出来。
+
+\begin{lstlisting}
+[done]  code=0 demand=2 cow=1 depth=3
+[clock] charged=3 left=0 need=1 depth=3
+\end{lstlisting}
+
+读第一行时，初始线程已经执行完 \code{wait\_pid}，CPU 上只剩这个普通内核线程和备用的空闲任务。没有哪次用户系统调用还要返回。为什么每核块中的 \code{irq\_depth} 仍为 3？它与用户进程数相等，是巧合吗？
+
+\subsection{给每个加一寻找唯一的减一}
+
+从 \code{kernel/arch/riscv64/trap/trap.cpp} 中摘出本题所需的控制流。中间省略成功处理后正常返回的其他分支。
+
+\begin{lstlisting}[language=C++]
+PerCpu& cpu = current_cpu();
+++cpu.irq_depth;
+if (is_irq) {
+    // timer: charge current and possibly request a reschedule
+} else if (code == EXC_ECALL_U) {
+    arch::enable_irq();
+    proc::syscall::dispatch(tf);
+    arch::disable_irq();
+}
+--cpu.irq_depth;
+if (is_irq && cpu.irq_depth == 0 && cpu.need_resched)
+    sched::preempt_schedule();
+\end{lstlisting}
+
+字段名中虽然带有 IRQ，实际增加发生在区分中断和同步异常之前。普通 \code{getpid} 加一再减一，净变化为零。上节在 \code{write} 中嵌入的读取缺页使计数短暂达到 2，两层都返回时又回到零。有始有终的嵌套完全符合这个模型。接下来寻找不返回的调用。
+
+\code{SYS\_EXIT} 进入 \code{sched::exit\_current}。它关中断、写退出码、把任务状态改为 Zombie、调度到其他栈。它的函数声明带有 \code{[[noreturn]]}。按正常语义，执行者此后不再回到 \code{dispatch}，更不会经过外层的减一。任务的栈可以被另一个执行者回收，\code{irq\_depth} 却在每核块里，与栈的寿命无关。每走一次这种路径就会留下一个计数。
+
+\subsection{为什么父进程仍然能等到两个孩子}
+
+父进程执行 \code{wait} 时，进入了另一次尚未返回的系统调用。\code{wait\_pid} 查找目标，在未满足回收条件时主动调用 \code{yield}。这条调度路径并不经过上面最后一行的中断退出判断。因而即使深度已经偏大，子进程仍有机会运行，父进程最终也可能正常拿到两个退出码。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l c X@{}}
+\toprule
+顺序 & 观察位置 & 深度 & 这次为什么会停在这里\\
+\midrule
+1 & A 第一次 \code{wait} 入口 & 1 & 尚未回到用户态，主动切出。\\
+2 & B 第二页缺页入口 & 2 & 继承本核现有的 1，缺页完成后退回 1。\\
+3 & B 执行 \code{exit(11)} & 2 & 调用不再返回，留下一个计数。\\
+4 & C 第二页缺页入口 & 3 & 从 2 加到 3，缺页完成后退回 2。\\
+5 & C 执行 \code{exit(12)} & 3 & 又留下一个计数。\\
+6 & A 第一次 \code{wait} 的 \code{out} & 3 & 日志打印在公共减一之前，随后降到 2。\\
+7 & A 第二次 \code{wait} & 3 & 这次调用正常返回，净变化为零。\\
+8 & A 执行 \code{exit(0)} & 3 & 初始线程重新取得控制时仍为 3。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第 2 步尤其值得注意。从 B 的执行栈往上回溯，找不到父进程那一层 \code{wait}。它在另一张栈上。计数为 2 并不意味着 B 的栈上嵌着两个陷入帧。这与第~\ref{sec:sysbuffer}~节确实有两个陷入帧的现场恰好构成对照。要解释一个计数值，先查清它属于核、任务还是栈。
+
+\subsection{如何证明损失发生在时钟出口}
+
+只看最后一个非零值还不够。可能时钟根本没有重新启动，也可能没有别的任务，所以调度器决定继续原任务。实验固定初始线程的剩余片为 2，将 \code{need\_resched} 清零，重新设置下一次定时器，放开 \code{sie.STIE}，让当前核经历三次真实定时器中断。此时只有一个普通任务。使用第 6 章已验证的快速返回路径，就算不换栈，正常调用调度器也会清除请求并重新装满时间片。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+事件 & 深度基线为 0 时的推导 & 深度基线为 3 时的推导\\
+\midrule
+第一拍 & 剩余 $2\to1$，无请求。 & 剩余 $2\to1$，无请求。\\
+第二拍 & 剩余降到 0，提出请求。出口降到 0，调度后留任，补满 2。 & 剩余降到 0，提出请求。出口降到 3，跳过抢占判断中的调用。\\
+第三拍 & 剩余 $2\to1$，请求已清。 & 剩余为 0 时不会下溢，请求保持。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{charged=3} 直接来自初始线程 \code{runtime\_ticks} 的差值，表明记账已发生。\code{left=0 need=1} 则符合右栏。把进程数量减少到一个，\code{entry} 实验结束时深度留在 1，同样阻断这次重调度。可见它不需要多核交错就能复现。
+
+\subsection{做一份只改计数范围的对照}
+
+执行 \code{python3 scripts/book\_user.py balanced}。脚本再次使用 \code{family.cpp}，只在临时副本的陷入分发器中改变谁参与计数。前后两处共用同一个布尔条件，避免在返回时根据已经被处理器或软件改变的现场重新判断。
+
+\begin{lstlisting}[language=C++]
+const bool counted = tf->scause != EXC_ECALL_U;
+if (counted) ++cpu.irq_depth;
+// original dispatch
+if (counted) --cpu.irq_depth;
+\end{lstlisting}
+
+\begin{lstlisting}
+[done]  code=0 demand=2 cow=1 depth=0
+[clock] charged=3 left=1 need=0 depth=0
+\end{lstlisting}
+
+同一用户程序、相同的读写结果和退出码、同样的三拍计费。改变计数范围后，最后的剩余片和重调度标志都按预测变化。脚本在用户执行期间屏蔽了定时器，因此这个对照只检验“调用结束后遗留的计数能否解释这次时钟出口差异”。它没有证明放开所有抢占点后整个调度器都正确。
+
+\begin{pitfallbox}{为什么不能直接把这个对照提交为通用修复}
+把系统调用从计数器中剔除会改变系统调用期间允许抢占的位置。必须重新检查自旋锁、用户复制窗口和每核引用的有效期。还有另一条不返回的路径，无法处理的用户缺页也会调用 \code{exit\_current}。仅排除 \code{ecall} 不会覆盖它。可靠设计应分别定义硬中断嵌套、可调度的任务上下文和禁止抢占的范围。逐条列出会阻塞、可能迁移或终止的路径，再确定何时退出每一个计数域。普通局部对象的析构也不能替永不返回的调用执行栈展开。
+\end{pitfallbox}
+
+\begin{labbox}{换核后，局部引用还指向哪里}
+沿开头代码检查 \code{PerCpu\& cpu}。若一个可阻塞的系统调用在另一颗核上继续执行，旧局部引用仍绑定原先的对象。把所有减一机械地改成获取当前核又会让两个核各自的加减不平。请先画出一条“进入、主动切出、在另一核恢复、正常返回”的时间线，分别记录原核和目的核的值。合理的设计要把必须在原核配对的操作放在不可迁移的区间内，将随任务移动的状态放在任务自己的上下文中。
+\end{labbox}

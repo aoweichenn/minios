@@ -1,0 +1,96 @@
+\section{带着四个反例读 Linux 6.6}
+
+已经有了四个能改变输出的条件。登记期间发生写入，控制操作发现早已就绪的目标，候选队头过期，发送跨过一张页。以下固定到上游 \code{v6.6}，做源码层的对照。前面的测量全部来自 minios。读 Linux 时需要重新确认每个等待队列、锁和计数单位，尤其不能沿用教学内核的结构偏移。
+
+\subsection{从 ADD 找到管道真正登记的位置}
+
+打开 \href{https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c\#L1380}{fs/eventpoll.c 的 ep\_insert}。Linux 用索引维护监控关系，登记时需要构造 \code{epitem}。沿函数往下走，先找初始化轮询表的地方，再看 \code{ep\_item\_poll}。参数里有一个能在被监控文件内部调用的登记函数，名为 \code{ep\_ptable\_queue\_proc}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+观察位置 & 把它改写成一个问题 \\
+\midrule
+\code{ep\_insert} & 谁准备轮询表，把本次登记对象交给后面的回调？\\
+\code{ep\_item\_poll} & 哪一层最终调用目标文件的轮询函数？\\
+\code{pipe\_poll} & 这一端要向读等待队列还是写等待队列登记？什么时候采样？\\
+\code{ep\_ptable\_queue\_proc} & 怎样保存后续通知所需的等待项及其关联对象？\\
+回到 \code{ep\_insert} & 若已可读，如何避免重复挂接并唤醒正在等结果的人？\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+到 \href{https://github.com/torvalds/linux/blob/v6.6/fs/pipe.c\#L608}{fs/pipe.c 的 pipe\_poll} 观察 \code{poll\_wait}。这个名字容易让人以为它在这里睡眠。沿当前调用链，它借传入的表安排登记，接着轮询函数还要返回当前掩码。真正代表应用等待事件的线程稍后才可能在另一条队列上睡下。一个文件的轮询过程也可以登记到不止一个等待队列，这与本课用单个输出指针交回一条队列的接口不同。
+
+把第 \ref{sec:addgap} 节的 A 放回图中。若它在管道登记之前已经写完，后续取样可以看见仍在管道里的字节。若它在登记之后写入，回调就有了对应的等待项。两种途径都发现它时，\code{ep\_insert} 还检查该项是否已经在链上。最后看 1476 行附近，新增就绪项之后还会检查等待者并安排唤醒。把这一步与 \code{blocking} 的模式 1 对照。
+
+\subsection{MOD 为什么在重查前出现内存屏障}
+
+读 \href{https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c\#L1499}{ep\_modify} 时，先在纸上画两列。左列是修改兴趣的控制线程，右列是使文件变为可读的生产者。假定过去只关心可写，现在开始关心可读。最坏情形是控制线程重查时仍看到旧的空状态，生产者发出通知时又只看见旧的兴趣位。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X X@{}}
+\toprule
+控制线程希望建立的次序 & 生产者路径需要提供的配合 \\
+\midrule
+先发布新的兴趣，再检查文件状态 & 先改变文件状态，再判断是否需要通知及通知谁 \\
+重查发现就绪，检查成员关系并入队 & 回调读取兴趣。匹配时尝试记录候选 \\
+发现有等待者，还要安排唤醒 & 即使两个途径都观察到变化，也只保留所需的候选 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+把这张表与第五章的“各自先写再读”联系起来。仅用源码中的先后位置，不能对另一核何时看到写入作充分保证。Linux 在这个位置使用 \code{smp\_mb()}，邻近注释还指向等待者检查路径里的配对约束。分析时应找齐双方的访问和同步。这个屏障既不能替已经遗漏的登记补造回调，也不能唤醒一条从未收到通知的等待队列。把一条屏障孤立地抄到教学版 MOD 路径上，不足以完成这种同步设计。
+
+\subsection{扫描中的新通知放在哪里}
+
+回到第 \ref{sec:evbatch} 节，A 过期而 B 有效，调用者的结果容量是 1。阅读 \href{https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c\#L1567}{ep\_send\_events}。注意退出条件比较的是已经交付的结果数与 \code{maxevents}。重新询问 A 没有事件时，遍历可以继续处理 B。这与先按输出容量截取候选指针的做法有直接区别。
+
+这里还有两个同步层次。较长的扫描在 \code{ep->mtx} 保护下进行，避免控制操作在处理时移走登记。由于把结果交给用户空间可能涉及缺页等情况，不能在整个复制期间一直持有保护就绪链表的短期自旋锁。于是有了 \code{ep\_start\_scan}、\code{txlist} 和 \code{ep\_done\_scan}。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.8cm] (rd) at (0,0) {rdllist\\待检查项};
+\node[usernode,minimum width=3.8cm] (tx) at (6,0) {txlist\\本轮扫描};
+\node[graynode,minimum width=3.8cm] (u) at (12,0) {结果数组\\只计成功交付};
+\node[hwboxnode,minimum width=3.8cm] (ov) at (6,-2.6) {ovflist\\扫描中新通知};
+\node[kernnode,minimum width=3.8cm] (cb) at (12,-2.6) {文件回调};
+\draw[vecarrow] (rd)--node[above]{转移}(tx);
+\draw[vecarrow] (tx)--node[above]{重查}(u);
+\draw[vecarrow] (cb)--node[above]{扫描中}(ov);
+\draw[dasharrow] (ov.west)-|node[pos=.25,above]{合并}(rd.south);
+\draw[dasharrow] (tx.north)--++(0,1.1)-|node[pos=.25,above]{未处理完的项}(rd.north);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+读 \href{https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c\#L575}{扫描起止函数}，可以用三个值追踪 \code{ovflist}。平时是 \code{EP\_UNACTIVE\_PTR}，说明特殊收集阶段未开启。扫描一开始设为 \code{NULL}，表示已开启、尚无新项。收到新通知后，它可以指向已串起的登记。结束时汇合新通知，恢复未开启标记，并把临时链上剩余的项接回。
+
+假设 C 在本轮扫描期间收到通知。若把它直接追加到正在遍历的集合，扫描边界会随生产者而改变。单独收集使它有地方等待。若 C 原来已经在本轮尚未处理的那部分，合并前还要检查链结状态。可以沿 \code{ep\_poll\_callback} 的 \code{chain\_epi\_lockless} 分支追踪另一根链接，再核对收尾阶段是否重复挂入。
+
+\subsection{从页内地址走到一组带引用的页片段}
+
+在 Linux 源码中搜索 \code{do\_sendfile}，入口在 \href{https://github.com/torvalds/linux/blob/v6.6/fs/read_write.c\#L1113}{fs/read\_write.c}。下面选择普通缓存文件到 TCP 套接字、输入支持页缓存拼接读取的路径。若换了文件系统、输出类型或设备能力，实际分支可以不同。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+源码位置 & 继续跟踪的对象与操作 \\
+\midrule
+\href{https://github.com/torvalds/linux/blob/v6.6/fs/splice.c\#L1109}{fs/splice.c} & \code{do\_splice\_direct} 经 \code{splice\_direct\_to\_actor} 使用内部管道，在源文件与目标操作间传递一组片段 \\
+\href{https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c\#L2665}{mm/filemap.c} & \code{filemap\_splice\_read} 取得缓存内容。\code{splice\_folio\_into\_pipe} 为每个片段记录页、偏移、长度，并增加 folio 引用 \\
+\href{https://github.com/torvalds/linux/blob/v6.6/net/socket.c\#L161}{net/socket.c} & 套接字的 \code{splice\_write} 操作指向 \code{splice\_to\_socket} \\
+\href{https://github.com/torvalds/linux/blob/v6.6/fs/splice.c\#L750}{fs/splice.c} & \code{splice\_to\_socket} 组织页片段向量，设置 \code{MSG\_SPLICE\_PAGES}，经 \code{sock\_sendmsg} 发送 \\
+\href{https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp.c\#L1016}{net/ipv4/tcp.c} & 检查散布聚集能力 \code{NETIF\_F\_SG}。沿相应分支查看 \code{skb\_splice\_from\_iter} 如何被调用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这里的 folio 是内核按一组连续页管理缓存内容时使用的对象，可以只包含一张基页。看 \code{splice\_folio\_into\_pipe} 时，把页、起点和长度当成三元组。对第 \ref{sec:sendoffset} 节的请求，若基页大小为 4 KiB，三个片段可以描述成 $(P_0,4093,3)$、$(P_1,0,4096)$、$(P_2,0,3)$。内部管道传递这些描述和相应引用，无需先把三张页合并到一段连续的应用数组。
+
+再假设下游一次只接收 1,000 字节。第一项的三个字节全部用完，第二项消耗 997，尚余 $4096-997=3099$。第三项保持原状。去 \code{splice\_to\_socket} 的发送返回处核对 \code{buf->offset} 和 \code{buf->len} 怎样随实际消耗变化。教学版维护的是一个文件偏移，向量版还要说明哪些页片段已用完、哪些引用仍需保留。
+
+\begin{linuxbox}{怎样判断“省了一次拷贝”的证据够不够}
+若只知道调用了 \href{https://man7.org/linux/man-pages/man2/sendfile.2.html}{sendfile(2)}，能说明应用选择了哪种文件传输接口。再看到页片段和引用传递，才能说明具体实现如何避免中间缓冲。要把结论继续延伸到设备，仍需验证实际协议、路由能力、驱动与硬件路径。本章没有测量 Linux 物理网卡。
+\end{linuxbox}

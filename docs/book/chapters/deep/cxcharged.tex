@@ -1,0 +1,22 @@
+\subsection{让挂上账本的任务真的处理两次缺页}
+如果限额已经接入执行路径，把页限设成一、拍限设成二，接着使用两页并运行七拍，应该能在账本上看到什么？\code{charged} 先把当前内核线程的 \code{cgroup} 指针设到这个组上。创建一个新的 \code{MmStruct}，登记 8192 字节可读写匿名区，针对两页分别调用真实的 \code{do\_page\_fault}，异常原因取 15。随后轮询时间，允许真实时钟中断推进。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py charged
+faults=2 runtime=7 auto=0/0
+manual=1/0/0 now=1/7 rejects=1 throttles=1
+\end{lstlisting}
+\end{minipage}\par
+第一行同时读三个来源。地址空间自己的 \code{demand\_faults} 增加两次，任务的 \code{runtime\_ticks} 增加七，组内存与 CPU 字段都仍是零。这里直接调用缺页处理函数，测试的是处理路径，未让用户指令实际触发陷入。这个地址空间也没有代替内核线程当前使用的页表。
+
+第二行紧接着用同一个组显式请求一页、再一页，接着报告七拍。第一次成功，第二次失败，CPU 报告也触线，字段变成 1 和 7。线程把手动记的一页归还，再销毁地址空间。这个阳性对照证明读取到了能正常改变的对象。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+git grep -nE 'try_charge_memory|account_cpu|uncharge_memory' \
+    lesson-18 -- kernel
+git grep -n 'cpu_period_ticks' lesson-18 -- kernel
+\end{lstlisting}
+\end{minipage}\par
+将命中按声明、定义和调用分组。实际记账调用集中在演示入口。匿名缺页处理和调度时钟没有相应调用。于是两条证据可以互相校验，函数确实能改变计数，被测的真实工作却不会自动经过它。

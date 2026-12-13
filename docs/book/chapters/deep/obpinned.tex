@@ -1,0 +1,17 @@
+\subsection{页引用到底固定了什么}
+从 Linux v6.6 的\href{https://github.com/torvalds/linux/blob/v6.6/io_uring/rsrc.c\#L980-L1010}{用户页固定路径}向前追索。先根据起点与长度确定页数，再准备保存页指针的空间，调用 \code{pin\_user\_pages}，请求带 \code{FOLL\_WRITE} 和 \code{FOLL\_LONGTERM}。成功与否要看实际取得的页数是否与需要的页数相等。
+
+为何连一次读文件也要求可写页？动作的命名以文件为中心。文件读取的目标是内存，内核将要向目标区写入。面对私有映射和写时复制，内核必须准备能承接这些写入的页。较长寿命的固定还会影响内存迁移等操作，内核对可接受的页有额外限制。可对照\href{https://github.com/torvalds/linux/blob/v6.6/Documentation/core-api/pin_user_pages.rst}{用户页固定接口说明}中的分类。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+保存的东西 & 可以用来做什么 & 仍缺的条件 \\
+\midrule
+用户虚拟地址 & 指定进程里的一段位置 & 映射存在、权限正确、引用仍有效 \\
+有寿命的页引用 & 在操作期间维持相应内存对象 & 当前请求用哪部分、何时释放 \\
+页向量和迭代器 & 描述一个可能跨页的传输范围 & 文件系统和设备采用什么实际数据路径 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+固定页不会让用户自动失去通过原映射改动数据的能力。若窗口同时借给解码器和未完成写请求，即使物理页一直没有变化，同一页里的字节也可能变化。第 701 号请求的所有权时序仍然需要由应用维护。

@@ -1,0 +1,25 @@
+\subsection{把搜索到的路径翻译回四核客体}
+每种容量允许写三圈，最多两个未发布的写者和两个未归还的读者。读写者按占用位置区分，没有再对线程身份做排列。每条边只完成一步。脚本还检查 $0\le E-D\le N$，并要求没有后继的终点已经完成全部读写且所有槽都已归还。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py model
+N=2 states=65 edges=104 read=W0 W1 P1 write=W0 W1 P0 R0 P1 R1 F1
+\end{lstlisting}
+\end{minipage}\par
+\begin{center}\small
+\begin{tabular}{rrrrr}
+\toprule
+容量 & 访问状态数 & 转移数 & 首个读缺口步数 & 首个写缺口步数 \\
+\midrule
+2 & 65 & 104 & 3 & 7 \\
+4 & 549 & 1344 & 3 & 9 \\
+8 & 6873 & 21824 & 3 & 17 \\
+\bottomrule
+\end{tabular}
+\end{center}
+第一条路径 W0、W1、P1 正好对应 \code{publish} 的两次认领和第二位先发布。第二条把 R0 放在 P1 前，\code{retire} 却先填满再让甲认领。两步操作涉及不同的槽，交换它们，最终仍得到相同的写缺口。把抽象反例移到真实代码时，允许选择更容易安排、又保留决定性依赖的等价顺序。
+
+为什么容量八的写反例需要更多步骤？要让写位置绕回尚未归还的槽，至少先认领一圈，并让另一个槽提前归还。模型最多允许两个写者停在 W，所以大部分槽在继续认领之前还必须发布。去掉在途人数限制，最短路径也会改变。
+
+这是一个顺序一致的有限模型。它把槽归还和载荷读取合成一步，省略 CAS 失败、自旋、寄存器旧值、弱内存和回绕。它适合找协议允许的停顿，不证明实际指令实现，也没有证明无限运行总能取得进展。

@@ -1,0 +1,21 @@
+\section{miniOS 保存了什么}
+\subsection{从原版 D2 逆向找调用者}
+打开 \code{kernel/io/io\_uring.cpp}，从 \code{run\_phase9\_uring\_tests} 最后一段开始。局部数组 \code{wfixed} 放着一串文字，\code{rfixed} 初始清零。登记表的第 0 项指向前者，长度取字符串长度，第 1 项指向后者，长度取数组容量。写操作编号 200，读操作编号 201，后者显式从文件偏移零读回。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+register [0] = { wfixed, strlen(wfixed) }
+         [1] = { rfixed, sizeof(rfixed) }
+submit   200   WRITE_FIXED   index 0    link
+submit   201   READ_FIXED    index 1
+enter    wait for 2
+reap     200, 201
+compare  rfixed, wfixed
+\end{lstlisting}
+\end{minipage}\par
+这段示意中有三个容易混淆的编号。200 和 201 是调用者自己选择的 \code{user\_data}，用来关联结果。0 和 1 是注册表下标。SQ 中这两张描述符也恰好位于物理槽 0 和 1，完全可以换成第 31 和第 0 槽而不改变注册表下标。
+
+沿调用栈向上找，发起者是启动自测里的 C++ 内核代码。这里直接持有 \code{fs::File*}，数组也在内核地址空间。再查系统调用分发函数，有读统计桶的命令，找不到把这套 \code{IoUring} 对象映射给普通用户程序的同构 Linux ABI。因此下面讲提交时节省了哪些操作，要以实际调用边界为准。
+
+\paragraph{为什么原版适合作为起点}
+它把两个数组都留在同一栈帧中，直到两条完成记录核对完才离开。文件也一直打开。这个样本满足了大部分存活条件，读写结果成立。若把登记函数抽到一个提前返回的辅助函数里，就要重新问谁拥有数组。

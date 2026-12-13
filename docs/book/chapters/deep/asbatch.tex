@@ -1,0 +1,51 @@
+\section{改造实验一，把一条链放在一次发布里}
+
+\code{split} 暴露出一个具体的接口问题。想交给工作线程的是一组请求，原版却每填好一项就把它公开。现在在 \code{docs/labs/async/transfer.hpp} 中增加 \code{publish}，保持原版 \code{process\_sq} 不变。先给这个辅助函数写一个可以检验的约定。
+
+\begin{itemize}
+\item 保留唯一生产者。将传入的数组视为一组完整请求，最后一项不允许再链接到未知的下一项。
+\item 空间不足就拒绝整组，提交尾不动，也不修改任何槽。调用者仍持有全部对象。
+\item 成功时先复制整组，唯一一次尾更新才把它交给执行者。完成结果仍然是一条请求对应一条记录。
+\end{itemize}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (!entries || !n || n > RING_ENTRIES ||
+    (entries[n - 1].flags & link)) return false;
+u32 t = r->sq_tail.load(lib::MemoryOrder::Relaxed);
+u32 h = r->sq_head.load(lib::MemoryOrder::Acquire);
+if (t - h > RING_ENTRIES - n) return false;
+for (u32 i = 0; i < n; ++i) {
+    r->sqes[(t + i) & RING_MASK] = entries[i];
+    // optional midpoint probe
+}
+r->sq_tail.store(t + n, lib::MemoryOrder::Release);
+return true;
+\end{lstlisting}
+\end{minipage}\par
+
+先限制 $1\le n\le32$，容量减法才不会因无符号下溢而产生假空间。再令 $u=t-h$，可用空间条件 $n\le32-u$ 等价于 $u\le32-n$。用这个顺序，拒绝分支既不需要回滚，也不会留下半条链。若对方恰在此时又归还一格，拿旧头算出来的空间偏小，调用者稍后可以重试。
+
+\subsection{让填到一半的数组接受一次真实检查}
+
+实验先塞 31 条 NOP，尝试把两条请求整组放进去。此时只剩一格，必须失败。接着尝试只交第一条，它带链接位，也应失败。处理并收回这 31 条后，头尾同在 31。现在放入这对请求，刚好横跨数组的最后一格和第一格。
+
+组内第一条刚写好时，测试钩子在\textbf{空的普通环}上调用一次 \code{uring\_enter}。如果这时执行者可以看到第一条，探针就会把组切断。下面是 \code{python3 scripts/book\_async.py batch} 的记录。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+rejected sq=0/31 cq=0/0
+midpoint done=0 ready=0
+published sq=31/33 cq=31/31
+batch res=-1/-125
+polled sq=128/128 cq=128/128
+\end{lstlisting}
+\end{minipage}\par
+
+原始内存中的 31 号槽已经改变，但对执行协议而言，尾和头仍然相同。\code{midpoint} 观察到 0。等第二条写完，发布的尾一次前进到 33。编号 31 的读操作如期失败，编号 32 的 NOP 被取消。最后换成轮询环，连续发布 64 对，每轮领完两个结果才开始下一轮。最终游标全是 128，循环内也逐对验证了 $-1$ 和 $-125$。
+
+\subsection{这个改动能够保证的边界}
+
+当执行者看到这次尾更新时，至少能看见整组描述符。执行者仍然按一次一条处理。处理组内第一条时，它可以阻塞，也可以在发布第一条结果后被调度出去。领结果的人可能先看到一条，过一会儿才看到第二条。第一条写过的文件也不会因为第二条失败自动恢复原状。
+
+另一个前提是组与组之间的约定要一致。若另一个接口先发布了一条尾部还带链接位的请求，\code{publish} 固然能保证自己交出的组尾完整，却无法阻止前一条在同一轮处理里把取消传入组首。所以调用方若要建立清楚的链边界，应让所有入口都遵守组尾规则。

@@ -1,0 +1,19 @@
+\subsection{发布提交、领取完成}
+准备好 SQE 后还要填写提交索引，然后才发布尾。实验只有一位提交者，队列全新，旧尾为零。以下片段按操作顺序摘录，\code{release} 和 \code{acquire} 分别使用编译器的原子存储与加载内建函数。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+*(D *)(sq + p.s.array) = 2;
+release(sq, p.s.tail, 1);
+S sent = call(426, ring, 1, 1, 1, 0, 0);
+D ready = acquire(cq, p.c.tail);
+struct Cqe done = *(struct Cqe *)(cq + p.c.cqes);
+release(cq, p.c.head, 1);
+\end{lstlisting}
+\end{minipage}\par
+进入调用里连续三个 1 分别表示准备交出一项、等待至少一项和设置获取事件的标志。程序检查提交数为一，也检查读回的 CQ 尾为一，才复制第一张 CQE。复制完成后前推头。若把最后两行颠倒，内核可能以为该槽已归还，从而在用户读取旧内容之前复用它。
+
+本例 CQ 头仍为零，所以打印的 \code{ready} 恰等于可读数量。扩展到多轮时，应该用逻辑尾减逻辑头得到未消费数，再用掩码选择物理槽。若直接把不断增长的尾当成未读数，第二轮就可能把已经消费的条目再解释一次。
+
+\paragraph{一次进入是否说明同步完成}
+等待一个结果会让这个程序在进入系统调用后等到条件成立。它没有采样执行请求的具体内核线程。要回答操作在调用线程里立即完成还是被转交，需要额外跟踪真实分派路径。SQ 与 CQ 描述的是通信接口，不能单凭一次返回的数值还原所有执行上下文。

@@ -1,0 +1,25 @@
+\subsection{用三种不同的现场回答问题}
+从仓库根目录启动。先跑原版，保留一次未经插桩的结果。后面的单项命令会在临时目录解出标签，插入观测代码，编译 RV64 内核，再启动 QEMU。所有组的入口都在 \code{scripts/book\_concurrency.py}，不传参数依次跑完 30 组。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py baseline
+python3 scripts/book_concurrency.py selection
+python3 scripts/book_concurrency.py link
+python3 scripts/book_concurrency.py charged
+\end{lstlisting}
+\end{minipage}\par
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+入口 & 此时能控制什么 & 应该排除的解释 \\
+\midrule
+调度器初始化后，一核 & 构造私有就绪链表，或启动真线程并等待时钟 & 私有链表没有换栈，线程实验才有 \\
+多核上线后，四核 & 给各核派同一函数，用原子变量截住交接 & 此时没有按权重抢占的四个用户进程 \\
+文件系统初始化后，一核 & 临时块设备、覆盖挂载、真实内核线程 & 在这个副本中没有启动用户 shell \\
+\bottomrule
+\end{tabularx}
+\end{center}
+原版 C1 检查一次提高和恢复权重，C2 检查临界区最终值与 1024 个元素的数量和总和，C3 创建一个演示任务。三个 PASS 都保留作回归基线。接下来特意改变它们没有变化过的条件，包括候选集合、持锁数、发布先后和限额边界。
+
+读实验代码时，优先看 \code{docs/labs/concurrency/} 下同名文件，再查脚本里的 \code{prepare}。例如 \code{link} 暂停在两句现有代码之间，\code{observe} 把删除临时文件的责任交给父线程。它们改变了时序或文件寿命。解释结果时要把改动也写进实验条件。

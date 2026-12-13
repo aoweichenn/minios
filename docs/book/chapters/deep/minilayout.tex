@@ -1,0 +1,99 @@
+\section{从磁盘镜像里找出 ABCD}
+
+现在只给你一张 4 MiB 的裸镜像，不启动内核，能否回答三个问题？\code{/mnt/note} 到底有多长？前 49,150 字节占了多少块？CD 的第一个字节位于镜像中哪个偏移？
+
+\begin{lstlisting}
+python3 scripts/book_storage.py layout
+[layout] size=49154 dirty=0
+disk inode 2 pointers [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 45]
+[read] prefix=0 data=ABCD offset=49154
+\end{lstlisting}
+
+实验在空盘创建 \code{note}，直接设置内核 File 的偏移，写入并同步。这个赋值借用了内核接口，不需要用户态已经实现 \code{lseek}。QEMU 退出后，宿主脚本直接按字节解释镜像。第二次启动只允许打开已有文件。中间如果忘了写回目录项或文件长度，第二次就不能靠第一次启动的缓存蒙混过关。
+
+\subsection{先找到根，再找文件号}
+
+磁盘块从 0 编号，每块 4,096 字节。读块 $b$ 中第 $i$ 个字节就是取镜像下标 $4096b+i$。对照 \code{kernel/fs/minifs.cpp} 中的 \code{format\_disk}，把只写一次的布局字段与会变化的分配状态分开。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+块号 & 用途 & 在这张镜像里需要解出的信息 \\
+\midrule
+0 & 文件系统超级块 & 魔数 \code{0x4d494e49}，总块数 1,024，根 inode 号 1 \\
+1 到 32 & 日志保留区 & 起始块与保留长度来自块 0，恢复后才能信任元数据 \\
+33 & inode 位图 & 低三位为 1，0 保留，1 为根，2 是 note \\
+34 & 块位图 & 位 0 到 46 为 1，后面都为 0 \\
+35 到 42 & inode 表 & 每块 32 个槽位，每个槽位 128 字节 \\
+43 & 根目录数据 & 第 0 项记录名字 note 与 inode 号 2 \\
+44 到 46 & 为 note 新分配 & 两块装内容，一块装块号 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这里把结构体直接拷到磁盘。脚本用小端整数和显式偏移解释这个 RV64 构建。以超级块为例，\code{struct.unpack\_from} 的格式 \code{<IIQIIQQQ} 指明两个 32 位字段、一个 64 位字段、两个 32 位字段、三个 64 位字段。若在十六进制查看器中找字符串 MINI，你会看到字节 \code{49 4e 49 4d}。整数写法中的字符顺序与内存地址递增的顺序相反。
+
+给定 inode 号 $i$，表块号为 $35+\lfloor i/32\rfloor$，块内偏移为 $128(i\bmod32)$。注意槽 0 留空，因此这里不减一。根 inode 在块 35 偏移 128，\code{direct[0]} 距结构体开头 24 字节，读出值 43。目录项每个 64 字节，依次是四字节 inode 号、一字节类型、一字节名字长度和 58 字节名字数组。
+
+\begin{lstlisting}[language=Python]
+root = 35 * 4096 + 128
+directory, = struct.unpack_from("<I", image, root + 24)
+entry = struct.unpack_from("<IBB58s", image, directory * 4096)
+ino, kind, count, name = entry
+assert (ino, count, name[:count]) == (2, 4, b"note")
+\end{lstlisting}
+
+有个很容易做错的快捷办法，直接从根目录 inode 的 \code{size} 推出该扫描几项。标签格式化时把这个值设为 0，插入第一项也没有按 64 字节递增它。\code{mini\_lookup} 实际上遍历非零直接块，再逐槽看 \code{ino} 是否为零。以通用文件读取规则替代目录实现，会误判为空目录。
+
+\subsection{用偏移表读出一层间接寻址}
+
+note 的 inode 起点为 $35\times4096+2\times128=143616$。把下面表格的相对偏移加到这个地址，逐一核对。即便读者第一次接触 inode，也可以用普通数组访问复原文件。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+相对偏移 & 字段 & 实测或计算 \\
+\midrule
+0 & \code{ino} & 2，和目录项互相印证 \\
+16 & \code{size} & 49,154，最后一个有效下标为 49,153 \\
+24 到 67 & \code{direct[0..10]} & 十一个零，没有为这些整页分配物理块 \\
+68 & \code{direct[11]} & 44，包含 AB 前面的 4,094 个零 \\
+72 & \code{indirect} & 45，里面存 1,024 个 32 位块号 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3.4cm] (a) at (0,0) {文件页 11\\direct[11] = 44};
+\node[kernnode,minimum width=3.4cm] (b) at (0,-2) {文件页 12\\indirect = 45};
+\node[hwboxnode,minimum width=3.6cm] (p) at (5.2,-2) {块 45\\ptrs[0] = 46};
+\node[usernode,minimum width=4.5cm] (u) at (10.8,0) {块 44 的末两字节\\偏移 4094、4095 为 AB};
+\node[usernode,minimum width=4.5cm] (v) at (10.8,-2) {块 46 的头两字节\\偏移 0、1 为 CD};
+\draw[vecarrow] (a.east)--node[above]{一次取块号}(u.west);
+\draw[vecarrow] (b.east)--(p.west);
+\draw[vecarrow] (p.east)--(v.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第 12 页减去 12 才是间接表中的下标。于是 A 位于 $44\times4096+4094=184318$，B 紧跟其后。若直接顺着镜像读四个字节，后两字节来自块 45 的指针值 46，小端字节是 \code{2e 00}。C 实际位于 $46\times4096=188416$。文件中连续与镜像中连续是两种关系。
+
+\begin{labbox}{前 49,150 个零占多少空间}
+前 11 页的 45,056 个零由读路径在发现块号为 0 时合成。余下 4,094 个零与 AB 共用块 44。两类零对读取者没有区别，磁盘账目却不同。若把间接表也算上，本次新增三块，合计 12 KiB。位图、目录和 inode 表在格式化时已经占位，此处只算新增分配。
+\end{labbox}
+
+\subsection{为什么不能用 4,144 KiB 预测能写多大}
+
+寻址结构可以描述 $(12+1024)\times4096$ 字节。最后一个可寻址页号为 1,035。\code{mini\_write\_page} 对第 1,036 页返回失败。\code{mini\_read\_page} 在超出寻址分支时局部块号仍为零，会走填零分支。上层通常先按文件长度截断读取，不能把读到零当作写入成功的证据。
+
+现在换个约束。在实验盘上，总共只有 1,024 块。格式化先用掉 0 到 43，分配器还主动跳过自测块 200。若根目录已足够、没有别的文件，剩下 979 个可分配块。其中一块要做间接表，最多 978 个内容块可供一个连续写满的文件使用。这个上界是 3,912 KiB。稀疏文件只在远处写一个字节，可以有更长的逻辑长度。
+
+再把镜像容量放大十倍，单文件指针数量并不会随它增加。把镜像放大到超过 32,768 块，块分配器又会受单块位图限制。把“逻辑长度上限”“可寻址块总数”“当前还有多少可分配空间”分列记录，才能解释同一个写入为什么在不同磁盘上会停在不同地方。
+
+\subsection{重启后反向读回五个字节}
+
+第二次从 49,149 开始请求六字节。先算文件剩余量 $49154-49149=5$，再拆成第一页三字节与第二页两字节。得到 \code{00 41 42 43 44}，游标恰好停在 49,154。第六个字节在 EOF 外，不能用零替代并把返回值写成 6。这个边界同时检查长度字段、跨页复制和间接块寻址。
+
+若磁盘解析正确而第二次启动读错，先比较重启时读到的 inode、索引和页内偏移。若第一次启动从缓存能读对，宿主解析已经不对，就把观察点前移到 \code{mini\_write\_page}，分别记下它何时提交块号、何时才写真正的文件内容。后面的失败实验专门把这两步分开。

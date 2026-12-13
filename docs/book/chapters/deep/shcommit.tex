@@ -1,0 +1,36 @@
+\section{在换页表的瞬间，旧程序还有没有退路}
+
+\code{lifetime} 继续在销毁旧页表之前停下来取样。此刻机器仍然执行内核指令。我们以两棵不同的页表根为参数，分别让 \code{sv39::translate} 在软件中走两遍，查入口页和最高一张栈页。以下是一轮四核运行截取的物理页首地址，每次分配的数字可能不同。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+虚拟页首 & 旧根下的物理页 & 新根下的物理页 & 各自的内容 \\
+\midrule
+\code{40000000} & \code{87e8f000} & \code{87e76000} & 原 Shell 与新 hello 各自的第一段指令 \\
+\code{7fffe000} & \code{87e6e000} & \code{87e7a000} & 旧调用现场与等待填充的新用户栈 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+两个根都可以查询。读取当前核的 \code{satp}，它与旧根编码相同。接下来保留源码中的顺序。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+mm::MmStruct *old_mm = cur->mm;
+cur->mm = new_mm;
+arch::write_satp(mm::sv39::make_satp(new_mm->page_table));
+arch::sfence_vma();
+if (old_mm) {
+    mm::mm_destroy(old_mm);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+探针在栅栏之后、最后一个条件之前再次检查，\code{current\_new=1} 表示任务记录指向新 mm，\code{hardware\_new=1} 表示此刻实际寄存器也指向新根。前者供调度器今后再次选中本任务时使用，后者影响当前核。内核代码和这条执行流的内核栈在两边都可访问，因此函数能继续走下去。
+
+\subsection{标出资源所有权真正发生变化的位置}
+
+这几条语句并非一条不可分割的机器指令。上面的两个采样点能证明开始和结束时的状态，无法证明任何中断时刻都同时满足两个等式。尤其在本标签中，处理用户系统调用时已允许中断。若改变调度或引入共享地址空间的用户线程，必须一起审查切换路径、旧根的引用和远端核的地址翻译。
+
+一旦旧 mm 被销毁，恢复到旧用户 PC 就失去了前提。可此时参数仍没有写完。字符串复制有返回失败的分支，写各指针时又没有逐次检查布尔值。下一节之后我们会算出为什么原有上限令正常参数都落在首批栈页中。这个算术保证可以解释实验成功，但不能代替一般的失败恢复设计。

@@ -1,0 +1,29 @@
+\section{双内核实验，同一条存储指令缺几次页}
+\label{sec:two-guests}
+\subsection{只改变操作系统，保留访存任务}
+从第 7 章开始，我们一直在 miniOS 里问一件事，匿名映射何时得到真正的物理页？现在已经有了可以启动的第二颗内核。把目标缩小到三个用户态操作。向地址 A 写 17，向同一地址再写 34，然后向 $B=A+4096$ 写 17。在两个客体上都申请新的、私有的、可读写的匿名区，长度 8192。
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (s) at (0,0) {同一份 touch.S};
+\node[usernode] (a) at (4.6,1) {miniOS 调用约定};
+\node[usernode] (b) at (4.6,-1) {Linux 调用约定};
+\node[kernnode] (c) at (9.1,1) {课程内核与用户 ELF};
+\node[kernnode] (d) at (9.1,-1) {发行版内核与 /init};
+\node[warnnode] (e) at (13.7,0) {按指令核对};
+\draw[vecarrow] (s)--(a);
+\draw[vecarrow] (s)--(b);
+\draw[vecarrow] (a)--(c);
+\draw[vecarrow] (b)--(d);
+\draw[vecarrow] (c)--(e);
+\draw[vecarrow] (d)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{两次独立启动，按用户符号、故障类型和页内偏移配对。}
+\label{fig:dual-track-lab}
+\end{figure}
+两个内核的地址空间布局不需要相同，用户程序做系统调用的前置指令也不同。不能期待故障地址、指令地址或物理页号逐字节相同。可比的是同一条逻辑操作是否引起异常，异常所指的 VA 与本次映射基址相差多少，异常前后叶项怎样变化，返回后数据是否正确。
+
+实验再增加一个开关，先把两页的第一个整数各读一次，要求两处都读到零，再执行三个存储。若认为“读到相同的零意味着已经有两张独立的页”，这一轮最适合检验这个猜想。

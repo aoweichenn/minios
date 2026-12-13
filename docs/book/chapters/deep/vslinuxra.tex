@@ -1,0 +1,19 @@
+\section{沿 Linux 的读取位置找到预读触发点}
+
+打开 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c\#L2459}{filemap\_read}。先标记用户请求的起点、剩余长度和推进位置的语句。往下追批量获取 folio 的逻辑时，分别跟踪缓存中找不到目标和已经找到带预读标记对象的路径。
+
+\subsection{先区分急需部分和预计将来使用的部分}
+
+在 \href{https://github.com/torvalds/linux/blob/v6.6/mm/readahead.c\#L524}{ondemand\_readahead} 中查找 \code{start}、\code{size}、\code{async\_size}。用一条数轴表示窗口起点、总长度和尾部长度。假设以基本页为单位，起点为 8、长度为 8、尾部为 3。按这三个数算出的尾部起点就是 $8+8-3=13$，整个窗口的排他末端为 16。
+
+阅读实际判断时，还要把边界取整和 folio 粒度放回去。源码会检测访问是否来到预计的触发位置或原窗口之后，并处理访问历史不足的情况。课内只用上次页号与当前页号的差，无法表达在本轮预计尾部刚开始时就准备下一轮的含义。
+
+\subsection{再追真正提交工作的位置}
+
+比较\href{https://github.com/torvalds/linux/blob/v6.6/mm/readahead.c\#L343}{下一窗口大小计算}与\href{https://github.com/torvalds/linux/blob/v6.6/mm/readahead.c\#L661}{异步预读入口}。先找允许的最大量、已有窗口和本次请求大小，再看标记如何触发后续动作。沿文件系统的操作表往下追，直到看见预读请求由具体后端接收。
+
+\begin{linuxbox}{准备四条不同的时间线}
+一条记录应用需要的字节，一条记录缓存里已经存在的页，一条记录已经提交但尚未完成的工作，最后一条记录实际完成。页已经进入某个数据结构与内容已经能够被读者消费是不同的时刻。若要证明 I/O 与计算有重叠，必须找到第三条时间线与应用执行同时存在的区间。
+\end{linuxbox}
+
+最后回看 \code{stream}。课内的预读量只在拿到页并归还借用后增加。没有独立的在途队列，也没有给每个候选设置后续触发标记。这个差别决定了哪些课程计数可以作为阅读 Linux 源码时的线索，哪些还必须重新布置观测点。

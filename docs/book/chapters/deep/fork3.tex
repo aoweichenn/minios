@@ -1,0 +1,118 @@
+\section{在子进程里同时看两张页表}
+\subsection{怎样在不调度父进程的情况下读父页}
+常见的调试方式是在父进程打一次断点，在子进程再打一次，两边各打印一个地址。这样做有两个局限。其一，两次暂停之间映射可能变化。其二，打印同一个虚拟地址只能说明两边用相同的编号访问，仍然不知道下面的物理页。
+
+第~\ref{sec:two-guests}~节已经把 \code{satp} 拆成翻译模式、地址空间标识和根页号。这次把 \code{before\_fork} 处的整个 \code{satp} 保留下来。子进程停住时读取它自己的 \code{satp}。对同一个 \code{s0}，分别从两个根走一遍。所有查表都通过客体物理读取完成，完全不需要把父进程调上 CPU，也不需要改写任何一份页表。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (v) at (0,0) {同一个用户 VA};
+\node[kernnode] (a) at (4,1.2) {先前记录的父根};
+\node[usernode] (b) at (4,-1.2) {当前寄存器的子根};
+\node[kernnode] (c) at (9,1.2) {父表的 L0 项};
+\node[usernode] (d) at (9,-1.2) {子表的 L0 项};
+\node[warnnode] (e) at (13.2,0) {比较页号与权限};
+\draw[vecarrow] (v)--(a);
+\draw[vecarrow] (v)--(b);
+\draw[vecarrow] (a)--node[above]{三级读取}(c);
+\draw[vecarrow] (b)--node[below]{三级读取}(d);
+\draw[vecarrow] (c)--(e);
+\draw[vecarrow] (d)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+
+\begin{pitfallbox}{保存一个整数不会让根页表一直存活}
+这里知道父进程只会等待、核对和写入，没有在观测中途退出或替换地址空间。子进程的两个停点也都在它退出以前。待父进程回到用户态，脚本只核对父根，不再读取先前的子根。被回收的表页可能已经变成别的内核对象。即使原来的物理地址还能读，也不再有原来的含义。
+\end{pitfallbox}
+
+
+\subsection{把脚本当成一次小型代码评审}
+读 \code{scripts/book\_fork.py} 的 \code{observe}。先看循环头。\code{symbols} 来自当前这次构建。每轮用目标 PC 请求一个执行断点，确认停止响应，再从监视器检查 PC、两处用户地址和翻译模式。即使调试通道报告“停住了”，也必须确认停的是我们想看的地方。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=Python,firstline=84,lastline=107,caption={两份根的使用窗口由等待关系保证}]{../../scripts/book_fork.py}
+\end{minipage}\par
+
+
+\code{parent} 保存的是整份控制字。检查两根不同的表达式先异或再取低 44 位。若只比较整份 \code{satp}，两个 ASID 不同就可以通过检查，即使它们错误地使用了同一棵树。反过来，即使两根真的不同，也还要检查叶项。独立的页表完全可以合法地指向同一数据页。
+
+\code{child\_write\_other} 和 \code{child\_done\_other} 是脚本在两个子进程停点额外记下的父视图。只在 \code{is\_child} 时读取另一个根，避免业务已经结束后继续追踪旧地址。脚本限制单核，读取两份映射时客体处于同一次暂停中。若改成在运行中的多核内核里遍历页表，还需要解决表页释放、锁定、并发改写等问题。
+
+\subsection{从一个输出行恢复五个判断}
+\code{inspect} 在每张页表上做两次遍历，读取三处物理数据。返回元组把页号、权限和第一个整数留给后续跨阶段比较。另外两个整数当场检查，不等到最后才查。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=Python,firstline=53,lastline=60,caption={把完整的原始叶项和精简后的断言分开保存}]{../../scripts/book_fork.py}
+\end{minipage}\par
+
+
+读下面一行。斜线左侧是物理页首，右侧是完整叶项。注意 \code{data} 顺序是 A 的两个字和 B 的第一个字。原始地址一律用十六进制，括号内的数据则按十进制打印。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+A=0x80898000/0x202260d7 B=0x808a2000/0x202289d3 data=(51, 85, 34)
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+从本行提取 & 可以独立复核的判断 \\
+\midrule
+A 物理页 & 将 \code{0x202260d7} 的页号移回地址位置，应得到 \code{0x80898000} \\
+A 写权限 & 低十位 \code{0xd7} 含位 2，可以写 \\
+B 物理页 & 将 \code{0x202289d3} 右移十位后左移十二位，得到 \code{0x808a2000} \\
+B 写权限 & 低十位 \code{0x1d3} 不含位 2，当前不能直接写 \\
+目标结果 & 子进程读回 51，同页哨兵 85 和邻页 34 都保留 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+“B 仍然共享”不能只看本行得出。还要从同一停点以 parent 开头的记录确认 B 指向同一物理地址。若两处都只读却指向不同的物理页，那是另一个状态。
+
+\subsection{手算一次父子根和叶项}
+打开样本第一组。父进程进入创建路径之前，控制字为 \code{0x800000000009fe44}。子进程停下时为 \code{0x80000000000808a3}。两者都在 Sv39 下，ASID 都是零。根页首分别为 \code{0x9fe44000} 和 \code{0x808a3000}。同一个 A 仍取 \code{0x50000000}。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+roots = [0x800000000009fe44, 0x80000000000808a3]
+va = 0x50000000
+vpn2 = (va >> 30) & 511
+for r in roots:
+    root = (r & ((1 << 44)-1)) << 12
+    print(hex(root + 8*vpn2))
+# 0x9fe44008
+# 0x808a3008
+\end{lstlisting}
+\end{minipage}\par
+两个数是各自的首个槽。想自己抄出每张表的完整路径，可在实验副本中把 \code{inspect} 调用 \code{walk} 时的第四个参数改为 \code{True}。先让脚本只跑 \code{--child write}，对照第一组中两个根的各次物理读取。走到 L0 时，两边对 A 都读到 \code{0x2022edd3}。
+
+
+\begin{labbox}{一次容易忽略的十六进制进位}
+初值 \code{0x2022ecd7} 变为 \code{0x2022edd3}。两个数的差为 \code{0xfc}。若只盯最后两个十六进制数字，会认为只是 \code{d7} 变成 \code{d3}，忽略了上一位从 c 变 d。实际操作是清除 W，减 4，再加上第 8 位的 256。两者的页号完全相同。
+\end{labbox}
+
+
+\subsection{何时该比较完整表项，何时只比较页号}
+本章有三种相等关系。第一种比较完整原值，用于解释某个标志如何变化。第二种只取页号，用于判断同时活着的两个虚拟地址是否指向同一物理基页。第三种比较内容，检验写入结果。读到相同内容既可能因为两边共享，也可能因为已经复制完毕。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+问题 & 最小比较 & 用错比较方式的后果 \\
+\midrule
+是否同页 & 两边同一时刻的 PPN & 一边已访问、一边未访问，完整 PTE 可能不同 \\
+当前能否直接写 & 核对有效用户叶及 W 等权限 & 页号相同并不保证权限相同 \\
+是否保留原值 & 按位读出具体的数据字 & 页号变了仍然可能保留所有原值 \\
+父页有没有被替掉 & 父进程各停点的 PPN 与存活条件 & 只比较父子最终数值，看不见多余的复制 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+当我们说“原地恢复写权限”，指的是本实验中相邻两个停点看到同一页号，后一项 W 从零变为一。对 miniOS 还取得了实际分支里的引用数和复制打印。对发行版 Linux，页号关系与结果支持原地恢复的解释，无法单靠两个快照排除中间又换回原页的假想路径。要精确断定执行了哪条内核分支，需要同版符号或额外的内核观察点。
+
+从现在起，每次看到“复制”二字，先问复制的是什么。复制一份任务保存帧，复制一条页表记录，复制一张数据页，三者在本例里都有独立的位置和成本。

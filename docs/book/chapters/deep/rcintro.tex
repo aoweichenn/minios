@@ -1,0 +1,35 @@
+你在一个数组的首尾各写下一个数字，过了一会儿再读，两个数字都还在。怎样证明这段时间里，操作系统曾把保存它们的物理页交还给分配器？读出的数没有变，指针也没有变，甚至前后两次查到的物理页框号都可能碰巧相同。
+
+本章为这个问题增加三个观察点。第一个放在用户程序读取数组之前，第二个放在内核修改页表的位置，第三个放在分配器归还与再次分配页框的地方。读完这章，应该能拿一份这样的记录判断发生了几次缺页、几次换出，谁仍对旧内容持有引用，何时才有资格重用物理页。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.55cm] (u) at (0,0) {同一用户地址\\\code{0x50000000}};
+\node[hwboxnode,text width=2.6cm] (p) at (4.4,0) {有效叶项\\映射物理页 A};
+\node[kernnode,text width=2.6cm] (s) at (8.8,0) {无效项中的标记\\指向槽 0};
+\node[hwboxnode,text width=2.6cm] (q) at (8.8,-2) {有效叶项\\映射新申请的页};
+\node[usernode,text width=2.6cm] (v) at (4.4,-2) {重试读指令\\核对 4096 字节};
+\node[graynode,text width=2.55cm] (a) at (0,-2) {程序继续\\无须修改指针};
+\draw[vecarrow] (u)--node[above]{写缺页}(p);
+\draw[vecarrow] (p)--node[above]{回收}(s);
+\draw[vecarrow] (s)--node[right]{读缺页}(q);
+\draw[vecarrow] (q)--(v);
+\draw[vecarrow] (v)--(a);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{labbox}{把原始实验与新增观察分开运行}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_reclaim.py baseline
+python3 scripts/book_reclaim.py access
+python3 scripts/book_reclaim.py share
+\end{lstlisting}
+\end{minipage}\par
+在本版教材仓库根目录运行。第一组把 \code{lesson-16} 导出到临时目录，原样执行 \code{make test-all}。第二组用本章的小程序替换副本中的第 5 阶段测试程序，真实执行用户态加载与存储。第三组在内核中主动构造两个共享地址空间内容的任务视图，能精确控制访问次序。后文提到的单词都是同一脚本接受的实验参数。
+\end{labbox}
+
+原课的深度内存自测也做换出和换入。打开 \code{mm.cpp}，会发现它直接调用 \code{do\_page\_fault}，随后通过内核可访问的物理地址写数据。这适合验证分支及计数。若要证明用户指令确实曾停下来，在修复后又得到原字节，则需要第二组实验。两种取证方式在本章会交替使用。

@@ -1,0 +1,111 @@
+\chapter{综合实验，固定一个字节会改变多少页的写时复制}
+\label{ch:fork-pin}
+\meta{lesson-20 与独立 Linux 客体}
+     {\code{kernel/sched/sched.cpp}、\code{kernel/mm/sv39.cpp}、\\\code{kernel/mm/vma.cpp}、\code{docs/labs/fork/}}
+     {\code{mm/memory.c}、\code{include/linux/rmap.h}、\\\code{include/linux/mm.h}、\code{io\_uring/rsrc.c}}
+     {python3 scripts/book\_fork.py}
+
+\section{把前面两次实验放进同一个进程}
+\subsection{备份进程为什么有时比想象中贵}
+设想你在维护一个内存数据库。服务进程持续接收请求，把数据写进私有匿名内存。需要备份时创建一个子进程。子进程只读创建时的数据，父进程继续服务。第 7 章给出的直觉是，只要两边都不写某一页，这张页就可以共享。于是你把备份期间多出来的内存估成“这段时间被写过的页数乘以页大小”。
+
+现在给服务加一个优化。把数据区中的几个接收窗口登记给 \code{io\_uring}，希望重复利用同一批缓冲区。恰好在所有请求都已完成、下一批还没到达时开始备份。子进程也还没有发起任何写入。此时额外的数据页数一定为零吗？
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (a) at (0,0) {填好数据};
+\node[kernnode] (b) at (4,0) {登记接收窗口};
+\node[warnnode] (c) at (8,0) {创建子进程};
+\node[usernode] (d) at (12,1) {父进程等待};
+\node[usernode] (e) at (12,-1) {子进程读备份};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (c)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+我们会把这个问题缩小到两张 4 KiB 页。为了把登记与实际传输分开，整个实验甚至不提交一张 SQE。接着把区域扩成八页，登记跨页的两个字节。最后重新估算一次备份需要多少数据页，找出旧估算漏掉的项。
+
+\subsection{先写下三个互相竞争的解释}
+拿出纸，给第一张数据页起名 A，第二张起名 B。两张都已经写过，确保旧数据确实存在。先只登记 A。登记一直保留到子进程退出之后。假设子进程尚未执行目标写入，父进程在等待。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+猜想 & 预期能观察到的事 & 哪个结果足以排除它 \\
+\midrule
+一律延迟复制 & A 和 B 在两张页表中各自指向同一页，双方写权限均撤销 & 子进程第一次写之前就有一页已经分离 \\
+整段映射都改变 & 因为整个区域来自同一次映射，A 和 B 都会被提前复制 & 同一停点下 A 已分离而 B 仍共享 \\
+按实际涉及的页处理 & 登记覆盖 A，A 分离，B 仍共享 & 固定第二页的一小段也使完全没被覆盖的第一页分离 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+还要防止把另一个因素当成登记效果。建立一个环本身会分配内核对象。若只比较“完全不用环”和“创建环并登记”，两种变化会一起出现。加一组只建环的对照。再加一组先登记、创建子进程前注销的对照，检验过去做过登记与当前仍持有固定引用之间的差异。
+
+
+\begin{labbox}{写下要观察的时刻}
+要求在同一个暂停窗口里，同时给出父子两张页表对 A、B 的翻译。还要记录 A 的第二个字，它不被测试存储覆盖。把以上记录做两次，分别放在子进程目标操作之前和之后。若只能看到父进程等到子进程退出后的结果，就很难区分暂时的共享和提前的分离。
+\end{labbox}
+
+
+\subsection{从最小命令开始}
+运行目录仍为含本版教材的仓库根目录。先使用 miniOS，脚本会从 \code{lesson-20} 导出临时副本，换入专门编译的用户 ELF，在缺页路径添加两处打印。它不要求本机有 Linux 镜像。第一条只让子进程修改 A，第二条增加子进程只读的版本。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork.py --child write
+python3 scripts/book_fork.py
+\end{lstlisting}
+\end{minipage}\par
+接着按第~\ref{sec:real-fixed}~节准备 \code{IMAGE}，使用同一份可启动的 RV64 Linux 镜像。先比较两边都不创建环的情形，再用一条命令做完两个 miniOS 版本与八个 Linux 版本。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork.py --linux "$IMAGE" --mode plain
+python3 scripts/book_fork.py --linux "$IMAGE"
+\end{lstlisting}
+\end{minipage}\par
+脚本每次启动新的单核 QEMU，使用 512 MiB 内存，只开放 Sv39，Linux 关闭透明大页。\code{docs/labs/fork/pairs.txt} 保存本章用到的十份连续记录。没有镜像时，可以先在文件中找到以三个短横线开头的组名，做完后面的页表运算。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+文件 & 从哪里开始读 & 看完应当能回答 \\
+\midrule
+\code{fork.S} & \code{seed}、\code{before\_fork} & 哪些存储发生在两个地址空间产生之前 \\
+\code{book\_fork.py} & \code{observe}、\code{validate} & 怎样在子进程停下时读取父进程的映射 \\
+\code{book\_touch\_walk.py} & \code{walk}、\code{physical\_word} & 怎样从根页号走到物理数据 \\
+\code{pairs.txt} & \code{miniOS plain write} & 何时只改权限，何时确实换了页 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+工具命令不必都记住。先在日志里圈出一张页的原始地址，然后只跟踪这一张，最后才看程序是怎样取得它的。
+
+\subsection{为一次写保留两个独立证人}
+这次在 A 的前两个八字节放 17 和 85，在 B 的第一个八字节放 34。十六进制分别为 \code{11}、\code{55}、\code{22}。低字节容易辨认，高字节全部为零。子进程若写，就将 A 的第一个字改为 51。父进程等子进程退出后再把自己的第一个字改成 68。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=19,lastline=31,caption={同一份源码给两颗内核的匿名映射填入初值}]{../labs/fork/fork.S}
+\end{minipage}\par
+
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+位置 & 预期变化 & 为什么留下它 \\
+\midrule
+\code{A+0} & $17\to51$ 或 $17\to68$ & 识别写入者，检查父子是否互相污染 \\
+\code{A+8} & 始终为 85 & 若给子进程一张全零新页，只写第一个字，这个值会丢失 \\
+\code{B+0} & 始终为 34 & 比较同一区域内没登记也没改写的另一张页 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A 的第二个字用于判断数据继承，B 用于判断处理粒度。它们不能互相替代。假设内核总是提前复制整个区域，B 的内容仍然正确，只有检查 B 的物理地址才能识别额外复制。反过来，若内核给 A 更换了物理页，单看地址也无法确认新页上保留了 85。
+
+这三个整数依然只是抽样。一个只复制十六字节的错误实现也能通过 A 的检查。所以在本章后半段，我们会给八页中的每一个八字节都写入不同的序号，并由子进程逐一核对。

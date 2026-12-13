@@ -1,0 +1,56 @@
+\section{从两个掩码算出 BAR 的大小和落点}
+
+PCI 配置头里的基址寄存器常缩写为 BAR。对这里的内存型 BAR，可以先把它理解为设备需要的一段连续地址的起点。长度不同的设备窗口需要不同的对齐。驱动要知道多大的范围由设备响应，才能把它安排进事先映射好的 16 MiB 窗口中。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+bar=1 mask=fffff000 size=4096 pa=40100000 va=2040100000
+bar=4 mask=ffffc00c size=16384 pa=40104000 va=2040104000
+\end{lstlisting}
+\end{minipage}\par
+
+本次命中的两项是 BAR 1 和 BAR 4。循环从配置偏移 \code{0x10} 开始，每项间隔四字节。先看原值最低位，遇到 I/O 型就跳过。再从类型位判断是否占据连续两个位置。本课设置的物理地址在 4 GiB 以下，给 64 位 BAR 的高半写零。下面按这个特定的实现来复算。
+
+\subsection{第一步，读回值中哪些位描述地址}
+
+驱动向低 32 位探测写入全一，再读回。内存型 BAR 的低四位含有属性，算大小时先清掉。其他低位没有保留所写入的一，反映了基址的对齐粒度。对本轮设备，在 32 位宽度内按位取反再加一。
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+BAR 1   fffff000 & fffffff0 = fffff000
+        ~fffff000 + 1       = 00001000
+BAR 4   ffffc00c & fffffff0 = ffffc000
+        ~ffffc000 + 1       = 00004000
+\end{lstlisting}
+\end{minipage}\par
+
+第二个掩码的低四位是 \code{0xc}，若直接对整个读回值求补码就会得到 \code{0x3ff4}，连二的幂都不是。再看源码，\code{mask} 的类型是 \code{u32}，取反加一之后才转为 \code{u64}。若先把 32 位数零扩展再做 64 位取反，结果的上半部会全是一。操作数宽度和环形计数器回绕一样重要。
+
+\subsection{第二步，前一个窗口的末尾不一定能安放下一个}
+
+\code{next\_bar\_pa} 初始值为 \code{PCI\_MMIO\_PA + 0x100000}。第一个窗口从 \code{0x40100000} 开始，占 \code{0x1000}。紧接着的 \code{0x40101000} 能被 4 KiB 整除，却没有按 16 KiB 对齐。对齐函数把地址向上取到 \code{0x40104000}，与前一个窗口之间留下 12 KiB 的空隙。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[x=1.55cm,font=\small]
+\fill[SoftBlue] (0,0) rectangle (1,1);
+\fill[SoftAmber] (1,0) rectangle (4,1);
+\fill[SoftGreen] (4,0) rectangle (8,1);
+\foreach \x in {0,1,2,3,4,5,6,7,8}{\draw[NavyMid] (\x,0)--(\x,1);}
+\draw[NavyMid] (0,0) rectangle (8,1);
+\node at (.5,.5) {1};
+\node[fill=SoftAmber] at (2.5,.5) {对齐间隔};
+\node[fill=SoftGreen] at (6,.5) {BAR 4};
+\node[above] at (0,1) {40100000};
+\node[below] at (1,0) {40101000};
+\node[above] at (4,1) {40104000};
+\node[above] at (8,1) {40108000};
+\node[below] at (5.6,0) {十六进制物理地址，每格 4 KiB};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+下一步计算 CPU 使用的虚拟地址。取 BAR 4 的物理起点减去 \code{0x40000000}，得到窗口内偏移 \code{0x104000}，再加 \code{0x2040000000}，得到 \code{0x2040104000}。这也解释了前面页表实验为什么选 \code{0x2040104020} 做样本。它就在 BAR 4 起点之后 32 字节。
+
+\begin{pitfallbox}{小系统对设备布局的假设}
+本驱动只用低 32 位探测大小，分配地址时还把不足 4 KiB 的窗口提高到 4 KiB。它没有为整棵 PCI 总线建立资源分配树，也没有在每次分配后核对所有窗口的末端。在本次 QEMU 设备上，最大末端 \code{0x40108000} 仍低于映射上界 \code{0x41000000}。这组数值不能替任意设备证明窗口足够。
+\end{pitfallbox}

@@ -1,0 +1,32 @@
+\section{同一张文件页的三种写入路径}
+
+\code{files} 继续对文件中的 C 页做实验。中间一张共享映射刚刚被改为只读。现在另外创建两份允许读写的私有映射，都指定文件偏移 8192。第一次访问方式不同，能观察到三条路径。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+访问顺序 & 第一次缺页后得到什么 & 随后写入时发生什么 \\
+\midrule
+只读共享 & 直接映射 \code{CachedPage::data\_pa}，叶项 \code{d3} & 写权限检查不通过，实验保留这份内容作为参照 \\
+私有先读 & 同一缓存页，叶项 \code{1d3}，允许以后 COW & 再进写缺页，复制成私有页，增加一次 COW 计数 \\
+私有先写 & 第一次进入文件缺页就分配、复制、登记私有页 & 叶项已可写，无须为了第一次修改再进一次 COW 分支 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在共享映射和第一份私有映射都只读过时，实验核对它们与缓存中的物理地址相同。\code{cache\_refs=0} 表示取缓存对象的临时借用已经结束。\code{frame\_refs=3} 则包括缓存自身和两份映射。没有人在调用 \code{get\_page} 与 \code{release\_page} 之间，并不妨碍两个用户地址仍能读到这张物理页。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+common private=1d3 cache_refs=0 frame_refs=3 dirty=0
+private file=C first=x second=y refs=2 file_faults=5 cow=1 rss=5 rmap=2
+\end{lstlisting}
+\end{minipage}\par
+
+两份私有写入分别把首字节改成小写 \code{x} 和 \code{y}。记录在完成对应缺页后，通过各自物理页内的首字节构造对照。缓存那份内容仍为 C，页框引用剩下缓存与共享映射两份。
+
+\subsection{逐个解释最后四个计数}
+
+先前 B、C、D 三张共享映射贡献三次文件缺页。私有先读、私有先写各贡献一次，得到五次文件缺页。私有先读随后再写，额外贡献一次 COW 故障，却没有增加常驻虚拟页数，因为它替换了已经存在的映射。两份私有拷贝才进入这套匿名页反向跟踪，所以最后的反向条目数是 2。
+
+本例的共享区域在保存文件后才创建，且本次没有跨 \code{fork} 继续写。若要讨论多个进程之间的共享写入，还得追踪克隆页表时对共享映射的处理、脏状态与同步协议。两份私有页内容互不干扰只能证明本次选择的两条复制路径。

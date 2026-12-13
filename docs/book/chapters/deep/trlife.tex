@@ -1,0 +1,54 @@
+\section{让回调退出和让对象继续存在}
+
+一个文件关闭时，有两种常用办法保证另一段代码仍能完成手上的工作。其一，约定删除者必须等当前访问退出。其二，在离开查找结构之前取得一份能让对象继续存在的引用。第 13 课把两种办法放在不同位置。读代码时请先写出要保护的对象，再画锁的嵌套关系。
+
+\subsection{回调条目内嵌在 EpItem 里}
+
+\code{epoll\_ctl} 在处理 ADD 时建立 \code{EpItem}。其中的 \code{wait\_entry} 直接作为成员存在，\code{wait\_entry.priv} 又指回宿主对象。目标的等待链上虽然只挂了一个节点，执行回调时仍然需要完整的 \code{EpItem}，以及它所指向的 \code{EventPoll}。把一个节点指针从链表复制到数组里，并不会自动延长这两个对象的寿命。
+
+记目标等待队列锁为 $W$，epoll 实例锁为 $E$。新版 \code{wake\_all} 持 $W$ 调用 \code{ep\_poll\_callback}。回调筛选事件后取 $E$，只有 \code{removed} 和 \code{in\_ready\_list} 都为假才允许入就绪链。写完标志与链结后释放 $E$，必要时另行通知等待这个实例的任务。整个回调返回后，外层遍历才可能释放 $W$。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[anchor=east] at (-.2,2.5) {通知};
+\node[anchor=east] at (-.2,.4) {删除};
+\node[kernnode,minimum width=3.6cm] (a) at (2,2.5) {持 W 找到条目};
+\node[kernnode,minimum width=4.1cm] (b) at (7,2.5) {持 W 和 E 检查标志};
+\node[kernnode,minimum width=3.8cm] (c) at (12,2.5) {退回后释放 W};
+\node[usernode,minimum width=3.6cm] (d) at (2,.4) {持 E 标记并摘链};
+\node[usernode,minimum width=4.1cm] (e) at (7,.4) {释放 E 再等 W};
+\node[usernode,minimum width=3.8cm] (f) at (12,.4) {移除等待项再释放};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (d)--(e);\draw[vecarrow] (e)--(f);
+\draw[dasharrow] (c)--node[right]{交出 W}(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+删除路径有意分为两段。在 $E$ 内标记 \code{removed}，从就绪链和注册链移除，离开该临界区后才调用 \code{attached\_wq->remove}。若删除者先在 $E$ 内完成标记，稍后取得 $E$ 的回调看见标记就不会再把条目排回去。若回调先完成入链，删除者能在同一把锁下看见并拆掉这次入链。随后取得 $W$，就能与还在执行的回调会合。
+
+如果一直拿着 $E$ 等待 $W$，通知者却在持 $W$ 等待 $E$，两个线程就都无法退出。这里释放 $E$ 会留下一个时间间隔，\code{removed} 恰好在这个间隔中保留删除决定。这个推理只覆盖回调与摘除，不能据此推断所有从就绪链取出的局部候选指针都已获得独立引用。
+
+\subsection{套接字查表只持锁到哪一步}
+
+\code{tcp\_input} 的表锁保护 \code{g\_sockets}。本版实际的已连接匹配条件检查本地端口、对端端口、对端地址和非监听状态。不要仅凭注释把本地 IP 也算入这段条件。找到对象后，代码在释放表锁之前调用 \code{sock\_get}，接着单独获取套接字自己的锁处理数据，最后 \code{sock\_put}。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (s && s->refcnt.fetch_sub(1, lib::MemoryOrder::AcqRel) == 1) {
+    delete s;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\code{fetch\_sub} 返回减之前的值。旧值为 1，才意味着当前这次归还让计数降到零。查表阶段的增量使用 Relaxed，因为查找者已经在表锁的保护下得到有效对象。引用计数负责生存期，收发队列和状态字段仍然由各自的锁保护。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[life] held=2 table=1
+[life] closed=1 table=0 eof=1
+\end{lstlisting}
+\end{minipage}\par
+
+\code{tcp} 的最后一组在表锁内模拟一次临时借用。关闭客户端文件时，关闭路径先发送 FIN，随后取消登记并放掉自身的引用。探针依靠手中那一份引用读到 \code{in\_table=false}，对端也已经记录关闭。最后归还临时引用，此后不再读取对象。关闭其余两个文件后，再从表本身检查所有槽都为空。

@@ -1,0 +1,54 @@
+\section{把验证器的承诺拆成三个独立命题}
+
+第一，执行会不会结束。第二，读一个虚拟寄存器前，是否已经在经过的路径上给它赋过值。第三，结束时返回的结果是否符合需求。\code{verify} 返回一个布尔值和一段原因，读它的实现时要把这三个问题分开。下面的实验只执行已经检查过且逐条核对过的教学程序。对拒绝的样本只取诊断。
+
+\subsection{从指令编号给出一个终止上界}
+
+先看最外面的三项检查。程序指针需有效，长度在 1 到 64 之间，末条操作必须是 \code{EXIT}。再看 \code{JMP} 与 \code{JGT\_IMM} 的分支，位移必须严格大于零，目标 $pc+1+off$ 必须小于长度。对于不改变 PC 的普通指令，下一次迭代去 $pc+1$。对于跳转，目标至少为 $pc+2$。遇到退出则立即返回。
+
+设剩余量 $V=\mathit{len}-pc$。每执行一条尚未退出的指令，$V$ 都严格减小。验证后执行同一份不再变化的表，合法路径不会越过表尾，走到最后一项也一定退出。因此一次解释至多访问 \code{len} 个指令位置。这里的上界针对解释循环的迭代次数，不把一次指令解释当成一条 RV64 指令，更没有给操作系统调度延迟设上界。
+
+\begin{labbox}{零位移为什么也被拒绝}
+若只按解释器的加法，位移零仍会经过 \code{for} 的递增表达式，到达下一条。原版检查写的是 \code{off <= 0}，使用了更严格的规则。读错误消息里的“向后跳转”容易忽略这个边界。下面将零和负一分别送进 \code{verify}，可以看到相同诊断。
+\end{labbox}
+
+\subsection{从错误发生的顺序还原验证顺序}
+
+\code{verify\_only} 以一张四项表开始。编号 0 把 R0 置成 3，编号 1 比较 R1 和 8，编号 2 把 R1 复制到 R0，编号 3 退出。每次只改变表中一处，或者改变告诉验证器的长度。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+verify off=-1 ok=0 backward jump/loop forbidden (must be DAG)
+verify off=0 ok=0 backward jump/loop forbidden (must be DAG)
+verify off=1 ok=1 verified
+verify off=2 ok=0 jump target out of bounds
+verify src=5 read of uninitialized src register
+verify len=3 program must terminate with EXIT
+\end{lstlisting}
+\end{minipage}\par
+
+第四行的目标是 4，只比最大合法下标多一。第五行恢复位移 1，却令编号 2 从未定义的 R5 读。第六行仍保留这个源寄存器，只把表长改成 3。此时最先报的是末项不对，因为逐条检查之前就已经查看了 \code{prog[len-1]}。若要据诊断定位一张手写表，可以先恢复它的结构，再排查操作数。
+
+\subsection{零初始化和程序赋值是两种事实}
+
+\code{exec} 开头的 \code{u64 regs[NUM\_REGS]{}} 使宿主数组里的数值初始为零。原版验证器却只把 \code{reg\_init[1]} 设为真。前者描述存储里有什么，后者规定小程序能依赖哪些输入。把一个从未赋值的寄存器默认为业务上的零，会让拼错寄存器号的程序得到看似合理的结果。显式的读前检查能帮助作者更早发现这种错误。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+操作 & 先读什么 & 检查通过后，哪些寄存器已赋值 \\
+\midrule
+\code{MOV\_IMM} & 无 & 在原集合里加上目的寄存器 \\
+\code{MOV\_REG} & 源 & 加上目的寄存器 \\
+二元寄存器算术 & 源和目的 & 集合不变，已有目的值被更新 \\
+移位与立即数运算 & 目的 & 集合不变 \\
+条件跳转和记桶 & 目的 & 集合不变，跳转有两条可能的出边 \\
+无条件跳转 & 无 & 集合不变，只有目标边 \\
+\code{EXIT} & R0 & 没有后继 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在没有跳转的程序里，逐项更新同一份 \code{reg\_init} 就能回答读前是否赋值。有跳转时，原版仍按数组次序扫描，并没有给每条边保存一份状态。它能够证明跳转方向和目标范围，也会拒绝实验中的简单未赋值读取。要证明某个寄存器在到达此处的每一条路径上都已赋值，需要补上合流步骤。
+
+还要看调用约定。\code{exec} 直接接收指令指针和长度，入口没有自动调用 \code{verify}，也没有绑定一份不可变的已验证副本。本课实验把要执行的表声明成常量，先核对验证结果，再对同一张表执行。将来若要让内核之外的调用者提供表，程序的所有权、长度和验证后是否还可改变都要重新设计。

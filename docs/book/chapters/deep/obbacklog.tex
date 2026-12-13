@@ -1,0 +1,23 @@
+\subsection{让文件读完，却迟迟没有完成记录}
+这次反过来。文件有足够数据，工作线程能读完，但 CQ 没地方。\code{backlog} 先让 32 个无操作请求填满 CQ，一项也不领。随后提交一笔读五字节的固定请求，等 VFS 事件计数增加。控制权回来时检查四个位置。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+head=33 cq_tail=32 cq_ready=32 hits=1 bytes=CDEFG
+resumed tail=33 result=5
+\end{lstlisting}
+\end{minipage}\par
+已有 33 项离开 SQ，但只有前 32 项发布了结果，$S=0,I=1,C=32$。\code{push\_cqe} 在检查容量的循环中让出。探针在这个单核停点能看见缓冲区已有数据，按接口却还领不到第 33 项。先取走编号零的一条记录，工作线程才能复用物理槽零。随后按序领取到编号 32 的结果五。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+读者现在采取的动作 & 处理者在等什么 & 后果 \\
+\midrule
+先等第 33 条通知再开始收 & 等至少一个 CQ 空位 & 双方都不推进 \\
+先消费已到达的结果 & 看到 CQ 头前进 & 能发布最后的结果 \\
+只看事件数就复用内存 & 尚未履行 CQ 发布协议 & 调用者失去按完成通知同步的依据 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+普通模式下更要警惕。若调用者自己在 \code{process\_sq} 里把 CQ 填满，接着又必须由同一线程从 \code{uring\_enter} 返回后才能消费，就没有独立执行者可以腾出空位。第 11 章的信用额度限制可以在提交前防止这种状态到达。一次等待的 \code{min\_complete} 也不能超过队列能同时容纳的结果数。

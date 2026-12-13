@@ -1,0 +1,35 @@
+\section{同一个文件，两次运行，为什么一次报告格式错误}
+
+先在 \code{lifetime} 中限制每轮读取的请求长度。这里明确改变了临时副本中 \code{do\_execve} 对 VFS 的请求，仍通过真实文件对象读取，文件内容和装载器保持原样。命令为 \code{hello proof}。最后一轮只剩 $13800-3\times4096=1512$ 字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[part] at=0     want=4096 got=4096
+[part] at=4096  want=4096 got=4096
+[part] at=8192  want=4096 got=4096
+[part] at=12288 want=1512 got=1512
+[read] bytes=13800 need=13800
+\end{lstlisting}
+\end{minipage}\par
+
+再运行 \code{shortread}。这次第一次请求 4096 字节，第二次由探针直接提供零返回值，模拟已经读不到剩余数据。这个零是人为条件，没有破坏磁盘上的程序。两次运行的第一块数据相同。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[partial] was=0 n=4096
+[partial] was=4096 n=0
+[failed] pid=28 old_root=1 next=40003832
+ush: execve('/bin/hello') failed (not a valid RISC-V ELF64?)
+[wait] p=27 c=28 status=127
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{为什么不能只靠最后一句诊断原因}
+
+第一块里已经包含 ELF 头和完整的程序头表。若你先用主机工具检查文件，会得到看似矛盾的结论，文件完全合法，Shell 却怀疑格式。沿 \code{got != elf\_sz} 往后看，代码直接释放缓冲并返回，连 \code{mm\_create} 都还没调用。所谓格式问题只是用户程序对统一失败返回值的一种猜测。
+
+拿 \code{shell} 中运行 \code{/tmp/log} 的例子比较。该文件含 \code{prior} 和换行，总共六字节。六字节可以完整读入，长度却小于 ELF 头。这里确实进入了 \code{elf::load}，随后还要销毁已创建的新 mm。两次都回到旧程序、退出 127。若在读完文件与进入装载器的位置各放一个计数器，前一例的值为 1、0，后一例为 1、1。这里第一个计数点放在关闭文件后、判断总量之前。
+
+\begin{labbox}{把可诊断性当成接口的一部分}
+设计一个不改变成功返回路径的扩展。把路径不存在、输入提前结束、头部不合要求和内存不足分别编码，在子程序里把错误转换为短消息，仍让父进程取得 127。验收时分别核对内核最后到达的位置、子进程拿到的错误和父进程看到的状态。后两项可以不同，不能把 127 当成内核返回的错误号。
+\end{labbox}

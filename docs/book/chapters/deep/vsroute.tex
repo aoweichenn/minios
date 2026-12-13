@@ -1,0 +1,35 @@
+\section{同一个 read，为什么会走到两个文件系统}
+
+第一个断点放在 \code{fs::open} 返回之前。拿到名字对应的 inode 后，系统创建一个 \code{File}，设置偏移、标志与操作表。决定后面读函数的是这一行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+f->fops = ino->fops ? ino->fops : &g_page_cache_fops;
+\end{lstlisting}
+\end{minipage}\par
+
+在 C++ 里可以把它理解为对一组函数指针作一次选择。随后的 \code{fs::read} 只检查对象和回调是否存在，接着调用 \code{file->fops->read}。这条路径由打开阶段选好的函数表决定。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,text width=2.55cm] (r) at (0,0) {\code{fs::read}\\从 File 取操作表};
+\node[kernnode,text width=3.2cm] (c) at (5,1) {\code{/cow/a}\\\code{cow\_file\_read}};
+\node[kernnode,text width=3.2cm] (m) at (5,-1) {\code{/mnt/sample}\\\code{pc\_file\_read}};
+\node[hwboxnode,text width=3.2cm] (p) at (10.1,1) {按编号查活动根\\读内存块或补零};
+\node[hwboxnode,text width=3.2cm] (q) at (10.1,-1) {检查直接读标志\\或走缓存与预读};
+\draw[vecarrow](r)--node[above,sloped]{专用}(c);
+\draw[vecarrow](r)--node[below,sloped]{通用}(m);
+\draw[vecarrow](c)--(p);
+\draw[vecarrow](m)--(q);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\code{make\_vfs\_inode} 给普通 cowfs 文件安装 \code{g\_cow\_fops}。该读函数进入全局锁，取当前根，再去找与 \code{file->inode->ino} 相等的节点。这里的名字只在打开阶段参与了查找。一个早已打开的句柄可以在稍后一次读操作中看到另一个版本的数据。
+
+\code{/mnt} 上的普通 minifs 文件使用通用读函数。它借助 inode 的 \code{read\_page} 回调知道如何取得一张文件页，至于是否把这张页留在缓存中，由更上层决定。本章的直接读和预读实验都选这条路径。
+
+\begin{pitfallbox}{标志保存在文件对象里，效果取决于谁读它}
+若用 \code{/cow/a} 来验证 \code{O\_DIRECT}，即便缓存增量为零，也不能说明通用读函数中的旁路已经执行。先找到操作表，再定位检查这个标志的语句，最后才选择统计项。
+\end{pitfallbox}

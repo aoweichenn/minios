@@ -1,0 +1,38 @@
+\section{为什么换了构建参数，机器仍然自动关机}
+
+假设刚运行过 \code{make test-p9}，所有目标文件都是新的。接着编译交互内核。先回答一个有关时间戳的问题。\code{kmain.o} 依赖的源文件、头文件中，有哪一个因为你在命令行上键入 \code{INTERACTIVE=1} 而变新了？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_exec.py rebuild
+changing only INTERACTIVE: same kmain.o
+forcing rebuild: shutdown banner gone
+make shell: temporary disk missing before guest launch
+\end{lstlisting}
+\end{minipage}\par
+
+第一行观察来自两份目标文件的逐字节比较。内核编译使用 \code{-MMD -MP} 生成依赖，Make 读入这些文件后能跟踪所包含的工程头文件。预处理选项没有作为本课这条规则的文件依赖出现。把新值传给 Make 会改变若要编译时的命令，却未触发这次编译。第二轮用 \code{make -B build INTERACTIVE=1} 强制更新，原先 \code{kmain.o} 中的 \code{All Phases} 字符串消失了。
+
+\subsection{先画目录的生存期}
+
+再读第 15 课 \code{shell} 目标。它先确保 \code{build/disk.img} 存在，再递归调用 \code{clean}，而 \code{clean} 删除整个构建目录。后续编译会建回 ELF 所在的目录，不会建回已被删除的磁盘。实验在临时目录写一份无用的小文件充当原盘，把 QEMU 换成检查文件是否存在的命令，验证启动点看不到它。不要拿已有实验数据重复这一轮。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=2.4cm] (a) at (0,0) {准备磁盘\\存在};
+\node[warnnode,text width=2.4cm] (b) at (3.55,0) {清理构建树\\磁盘消失};
+\node[kernnode,text width=2.4cm] (c) at (7.1,0) {重新构建\\只有程序};
+\node[warnnode,text width=2.4cm] (d) at (10.65,0) {启动前检查\\找不到磁盘};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{怎样让构建自动响应配置变化}
+
+一个可行的改造是把内核对象和依赖文件分到自测、交互两个目录，磁盘另存到构建树外。改造前先搜索 \code{user\_embed.S}。汇编里有字面路径 \code{build/user\_hello.elf}，只改 \code{BUILD\_DIR} 会令依赖表与实际读文件的位置分离。也可以保持路径，按命令内容生成签名文件，只有内容改变时才更新签名时间，并把它加入目标依赖。
+
+验收要覆盖两个方向。依次构建自测、交互、自测三次，每轮观察关机串或提示符。再原样重复第三次，检查不会无端重编。另建一块有标记的临时盘，在清理后读回标记。这三项分别验证配置切换、增量构建和数据保留。随书的 \code{live} 直接用新副本和独立临时盘，退出即丢弃，适合只关注本章执行路径的读者。

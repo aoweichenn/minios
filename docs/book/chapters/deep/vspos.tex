@@ -1,0 +1,29 @@
+\section{目录中已经没有这个名字，为什么还能打开}
+
+\code{names} 先创建 \code{base}，写入 A 并固定快照 s。随后克隆两个名字 \code{negative} 和 \code{positive}。本节只看 \code{positive}。它在克隆后第一次打开成功，读到 A。保留这份句柄，回滚到仅含 \code{base} 的快照。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+listed=1 cached_open=1 held_read=0 held_write=-1
+\end{lstlisting}
+\end{minipage}\par
+
+\code{readdir("/cow",...)} 报告目录只剩一个名字。紧接着以只读方式打开 \code{/cow/positive}，仍然得到非空句柄。最初那份句柄即使把偏移调回零，也读不到任何字节，写入一个字节则返回负一。四个结果来自三个不同的查找入口。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+入口 & 查找的依据 & 这一轮看见什么 \\
+\midrule
+枚举目录 & \code{cow\_readdir} 取活动根，遍历当前文件指针 & 克隆文件已经不在列表 \\
+重新打开 & \code{lookup\_child} 先查目录项缓存，已有正项直接返回 & 仍能拿到原先缓存的 inode \\
+使用旧句柄 & 读写函数按 inode 编号查活动根 & 找不到编号，读写各走自己的提前返回 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+“名字存在”“拿到了句柄”“这个编号在活动根中存在”在这里并不同步。特别是读函数在找不到编号时也返回零，与普通文件末尾的返回值相同。因此诊断时只记录返回值不足以确定原因，至少还要记录偏移、当前根代号和按编号查找的结果。
+
+\subsection{哪一层应该知道版本已经切换}
+
+目录项缓存记住了父目录和名字对应的结果。回滚让一批名字同时发生变化。若每次都按名字逐个修正，先得知道旧根和新根之间的差集。另一种设计是给目录加命名空间版本，缓存命中时验证版本。下一节用同一次实验的另一个名字检验这个设计是否也覆盖了查找失败的结果。

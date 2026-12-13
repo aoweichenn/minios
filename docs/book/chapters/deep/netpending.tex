@@ -1,0 +1,57 @@
+\section{监听者已经可读，accept 还能等待吗}
+
+\code{stream} 实验里，监听者最初的掩码为 0，连接完成后为 1，取走连接后回到 0。这一轨迹与“可读就能立即获得已建立连接”相容。但也可能有另一种解释，监听者只知道自己的队列非空。要区分这两种说法，得制造队列非空、握手尚未完成的时刻。
+
+\subsection{在发送与接收之间暂存第三段}
+
+\code{pending} 在临时 \code{net.cpp} 的本机交付分支加一个开关。识别第一份头长固定、无内容、仅 ACK 标志置位的 TCP 段。IP 头为 20 字节，TCP 头的 flags 位于偏移 13，所以当前 \code{skb->data[33]} 恰好是 flags。这个固定偏移只用于本试验自己构造的无选项报文。
+
+\begin{lstlisting}[language=C++]
+if (hold && proto == IPPROTO_TCP && skb->len() == 40 &&
+    skb->data[33] == 0x10) {
+    book_ack = skb;
+    hold = false;
+    return true;
+}
+ipv4_input(skb);
+\end{lstlisting}
+
+暂存时把对象交给 \code{book\_ack}，原调用者仍按发送成功处理。之后 \code{book\_deliver\_ack} 先清除这个全局指针，再把原对象交给 \code{ipv4\_input}。只延迟，不修改、不复制这份段。若暂存者既不交付又不释放，实验本身就会漏掉一个对象。
+
+\begin{lstlisting}
+python3 scripts/book_net.py pending
+[pending] queued=1 listener=1 child=3 client=4
+[pending] queued=2 first=4 second=4
+[pending] peer=40000/40001 queued=0 listener=0
+\end{lstlisting}
+
+第一行的 \code{child=3} 是 SynRcvd，\code{client=4} 是 Established。C 处理完第二份报文，发出第三份后就有条件完成连接调用。但第三份还在探针手里，S 没有看到它。L 为什么已经有一个待取项？
+
+回到被动打开分支。它先登记子连接，再调用 \code{tcp\_send\_segment} 送出 SYN 与 ACK。发送函数返回后直接检查 \code{accept\_count < MAX\_BACKLOG}，满足就入队。这条分支没有再看一次子连接的状态。在普通回环中，递归恰巧让握手先走完。暂存第三段以后，代码的真正条件才显现出来。
+
+\subsection{两个不同的等待对象}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+步骤 & 等待队列所属者 & 满足什么条件才能继续 \\
+\midrule
+\code{sock\_accept} 第一次等待 & L & \code{accept\_count > 0} \\
+取出队首 & L & 持锁重新检查还有没有可取的子连接 \\
+第二次等待 & S & 子连接已建立或 \code{peer\_closed} 为真 \\
+构造 File & S & 把子连接放进匿名文件的私有字段 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+如果在第一行采样后立刻在同一线程调用 \code{accept}，这个线程就可能停在第二个等待条件，连释放暂存 ACK 的机会都没有。实验只读取监听者的 \code{poll} 结果，再主动交付 ACK，最后才调用 \code{accept}。第一行是实际状态，若提前调用会在哪里等待则由控制流推出。
+
+\subsection{请求 backlog 为 1，为什么排进了两个}
+
+这次 \code{sock\_listen(ls, 1)} 请求长度为 1。交付暂存 ACK 后，保持第一个子连接未被取走，马上建立第二条连接。第二行记录两个子连接都已建立，队列长度为 2。第三行显示依次取到端口 40000、40001。
+
+打开函数定义会发现，第二个参数只有 \code{int} 类型，没有参数名。实现只检查类型、是否已绑定，再进入 Listen。真正控制入队的是常数 \code{MAX\_BACKLOG=16}。套接字登记表又有另一个限额 \code{MAX\_SOCKETS=64}。把并发上限简单写成 16 或 64 都会漏掉另一个资源，监听者和每个客户端本身也占表项。
+
+\begin{labbox}{在提交前先问失败时由谁收拾}
+沿着被动打开路径把“分配子对象、登记、送出应答、插入待取队列”写成四行。若最后一步发现队列已满，用什么途径能把这个子对象交给应用？谁负责移除它在全局表里的登记？标签在入队失败分支没有给出完整回滚。设计修订时可以先预约队列空间，随后再创建连接，并为每个提前返回写出撤销动作。
+\end{labbox}

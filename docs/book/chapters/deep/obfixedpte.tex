@@ -1,0 +1,20 @@
+\subsection{在注册操作的前后读同一枚 PTE}
+\code{linux\_fixed.c} 里的 \code{STOP} 宏在四处声明符号并发出空操作，要求目标缓冲区基址位于 \code{a0}。调试脚本从用户 ELF 的符号表取地址，依次停在这些指令上。没有挂调试器时，空操作直接通过。下表来自 \code{samples/fixedlog.txt} 中的一趟运行。
+\begin{center}\small
+\begin{tabular}{l l l}
+\toprule
+停点 & 用户 PC & 叶表项原值 \\
+\midrule
+\code{before\_register} & \code{0x40000458} & \code{0} \\
+\code{after\_register} & \code{0x40000490} & \code{0x20b8ccd7} \\
+\code{after\_io} & \code{0x4000053a} & \code{0x20b8ccd7} \\
+\code{after\_unregister} & \code{0x40000798} & \code{0x20b8ccd7} \\
+\bottomrule
+\end{tabular}
+\end{center}
+本次页起点 \code{0x7fff9b64e000}，末级页表页起点 \code{0x82e5b000}。取 $((VA\gg12)\mathbin{\&}511)=78$，表项物理地址是 \code{0x82e5b270}。登记之前该处为零，登记返回后已经有可写映射。将 \code{0x20b8ccd7} 右移十位取物理页号，再左移十二位，得到 \code{0x82e33000}。文件读结束与注销完成后，物理页号都没有改变。
+
+
+\begin{pitfallbox}{从 PTE 看不到的东西}
+一枚有效表项说明有地址翻译。表项里的 W 位说明本级允许写，D 位记录脏状态。这里没有一个位能告诉你 io\_uring 还剩几个页引用。登记前后 PTE 变化是运行证据，按哪种方式取得和放下页引用则要回到实现检查。
+\end{pitfallbox}

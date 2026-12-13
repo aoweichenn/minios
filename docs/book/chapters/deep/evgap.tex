@@ -1,0 +1,85 @@
+\section{登记返回成功，一条早到的消息却没有通知}
+\label{sec:addgap}
+
+先做一道次序题。目标起初没有数据，随后只写入一个字节 A，之后不再有写者。ADD 首次查询和挂入回调是两件事。把写入放在这两件事之前、之间、之后，分别能走哪一条通知路径？
+
+\begin{lstlisting}[language=C++]
+sched::WaitQueueHead* target_wq = nullptr;
+u32 revents = target_file->fops->poll(target_file, &target_wq);
+// Could the producer run here?
+if (target_wq) {
+    item->attached_wq = target_wq;
+    target_wq->add(&item->wait_entry);
+}
+\end{lstlisting}
+
+这里省略了空函数指针分支，保持 \code{lesson-08} 的实际执行顺序。\code{pipe\_poll} 在管道锁内读取数据量，随后返回。\code{add} 在等待队列锁内把节点挂到尾部。两个函数各自在锁内完成工作，整个过程仍然没有一个共同的瞬间，能同时宣告“我已经订阅”和“我知道当前状态”。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] at (0,0) {登记者};
+\node[hwboxnode] at (6,0) {管道};
+\node[usernode] at (12,0) {写入者};
+\draw[NavyMid] (0,-.55)--(0,-6.5) (6,-.55)--(6,-6.5) (12,-.55)--(12,-6.5);
+\draw[vecarrow] (0,-1.05)--node[above]{查询状态与队列地址}(6,-1.05);
+\draw[vecarrow] (6,-1.85)--node[above]{空，返回 0 和队列地址}(0,-1.85);
+\draw[redarrow] (12,-2.65)--node[above]{放入 A}(6,-2.65);
+\node[warnnode,minimum width=4cm] at (6,-3.43) {通知时回调数为零};
+\draw[vecarrow] (0,-4.25)--node[above]{登记回调}(6,-4.25);
+\node[fill=SoftBlue] at (0,-5.1) {用旧结果 0 决定不入队};
+\node[fill=SoftAmber] at (6,-5.1) {当前可读};
+\node[fill=SoftGreen] at (12,-5.1) {没有后续写入};
+\node[fill=SoftRed] at (0,-6) {等待时没有候选};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{让写操作恰好落进这个间隔}
+
+\code{gap} 在上述注释处从同一执行流调用 \code{write}。此时任何一把相关锁都未被登记者持有。它准确制造了先看到空、再完成写、最后才挂入回调的先后顺序，省去了两个核同时碰到这几条指令的偶然性。
+
+\begin{lstlisting}
+python3 scripts/book_events.py gap
+[gap] mask=1 queued=0 first=0 mod=1 tag=18
+[gap] mask=1 queued=1 first=1 mod=1 tag=18
+\end{lstlisting}
+
+第一行有三个不同来源的数。\code{mask} 是直接查管道的结果，\code{queued} 是第一次等待前的候选数，\code{first} 才是等待返回的项数。A 确实在管道里，登记也在监控表里，两者之间没有待处理的通知。
+
+保持 A 不动，执行 MOD，把原标签 17 改成 18。这个操作重新查询目标，不依赖下一条写入。两份实现都能在紧随其后的等待中拿到 18，最后从管道读到 A。这个额外步骤区分了三种猜测。数据没有丢，目标文件没有失效，失败的地方是首次登记时没把可读状态变成候选。
+
+\subsection{第二次查询为什么放在挂入之后}
+
+本课的 \code{poll} 接口同时负责给出等待队列的地址。第一次调用之前还不知道该挂在哪里。对照版保留首次查询，拿到地址后先挂入，再重新读一次状态，用后一次结果决定是否主动入队。回调也可能已经入队，因而在锁内同时检查成员标志。
+
+\begin{lstlisting}[language=C++]
+target_wq->add(&item->wait_entry);
+revents = target_file->fops->poll(target_file, nullptr);
+// Later, with ep->lock held:
+if (!item->in_ready_list &&
+    (revents & (item->interest | EPOLLERR | EPOLLHUP)) != 0) {
+    item->in_ready_list = true;
+    ep->ready_list.push_back(&item->ready_link);
+}
+\end{lstlisting}
+
+在目标和等待队列保持有效、没有其他读者、写入持续可见、相应回调能得到执行的前提下，可以对一个写操作做分类讨论。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X X X@{}}
+\toprule
+写入完成的位置 & 谁能发现 A & 是什么避免了重复挂入 \\
+\midrule
+挂入回调之前 & 后一次查询 & 只有主动检查需要入队 \\
+挂入之后、第二次查询之前 & 回调和后一次查询都有机会 & 同一实例锁内检查同一成员标志 \\
+第二次查询之后 & 已登记的回调 & 已存在候选时不再追加 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这个论证只保证持续可读的变化有发现途径。若另一个线程中途读空，等待者到场再查可能得零。还有另一条前提必须单独检查。如果等待者原本就睡在实例上，主动把目标放进候选表，谁会负责唤醒它？这件事不在刚才的分类证明里。
+
+\begin{linuxbox}{一次调用中怎样把登记放到取样之前}
+打开 \href{https://github.com/torvalds/linux/blob/v6.6/fs/eventpoll.c}{Linux 6.6 的 fs/eventpoll.c}。从 \code{ep\_insert} 沿 \code{ep\_item\_poll} 进入目标的轮询操作，注意传入的轮询表里装有 \code{ep\_ptable\_queue\_proc}。再看 \href{https://github.com/torvalds/linux/blob/v6.6/fs/pipe.c}{fs/pipe.c} 的 \code{pipe\_poll}。它先按方向调用 \code{poll\_wait} 登记，再读取管道状态。把登记逻辑交给知道等待队列的对象，接口便无需等目标返回一个地址后才开始挂入。
+\end{linuxbox}

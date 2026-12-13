@@ -1,0 +1,175 @@
+\section{同一条请求，两次写缺页，究竟要复制几张页}
+\label{sec:doublefault}
+回到第 3 章末尾的客户记录。上次用断点停在两条存储之间，留下一个问题。假如计数与流量分属两个页面，两页都曾经与另一个地址空间共享，那么哪一条指令会先失败？如果另一个地址空间在第一次写入之前退出，这两次故障还会发生吗？
+
+运行 \code{python3 scripts/book\_memory.py fault}。实验直接使用 \code{lesson-02} 已有的建表、\code{clone\_user\_cow}、引用计数和销毁函数。在副本里补入一条仅能处理这两次特定写缺页的路径。原课还没有完整的用户进程。两轮都在一个 hart 上，以 S 态执行这段汇编。用两个独立页表根表示两个观察者，其中一方不运行。第 7 章才会看到真正的用户态入口和进程复制。
+
+\subsection{把对象放在两个页之间}
+为使两次写都自然对齐，把两页的边界记为 $E=\mathtt{0x50001000}$，取对象起点 $E-8$。这一段只有两个字段参与计算。第一章的类型检查已经通过，实验直接给出起始地址。
+\begin{center}
+\begin{tikzpicture}[x=.88cm,y=1cm]
+\draw[fill=CodeBg,draw=NavyMid] (0,0) rectangle (4,.85);
+\draw[fill=SoftAmber,draw=NavyMid] (4,0) rectangle (8,.85);
+\draw[fill=SoftGreen,draw=NavyMid] (8,0) rectangle (16,.85);
+\foreach \x in {1,...,15} {\draw[gray!60] (\x,0)--(\x,.12);}
+\node[font=\small] at (2,.44) {前四字节};
+\node[font=\small] at (6,.44) {\texttt{count}};
+\node[font=\small] at (12,.44) {\texttt{bytes}};
+\draw[redarrow] (8,1.7)--(8,.88);
+\node[anchor=west,font=\small] at (8,1.51) {页边界 $E$};
+\node[anchor=east,font=\small] at (7.7,1.31) {前页最后八字节};
+\foreach \x/\addr in {0/50000ff8,4/50000ffc,8/50001000,16/50001008}{
+ \node[font=\scriptsize\ttfamily] at (\x,-.32) {\addr};
+}
+\end{tikzpicture}
+\end{center}
+两个虚拟页的索引依次为 $(1,128,0)$ 和 $(1,128,1)$，只相差最后一级的槽号。两张数据页由 Buddy 分别分配，不依赖物理上相邻。第一次写覆盖前页偏移 4092 至 4095，第二次写覆盖后页偏移 0 至 7。这里不会发生单条指令跨页，也没有未对齐问题。这样能把异常精确归因到一条存储。
+
+\subsection{在动手写之前先画清谁拥有哪张页}
+\code{fault.hpp} 开始时检查内核根的第 1 个槽为空。建两个用户根，称为 W 和 P。W 是待写者，P 是保留旧值的观察者。先把两张数据页映射给 W，给它们设置 U、R、W。然后调用原课的 \code{clone\_user\_cow(P,W)}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l r r r X}
+\toprule
+动作 & 根表 & 下级表 & 数据页 & 物理持有关系 \\
+\midrule
+创建 W 与 P & 2 & 0 & 0 & 内核映射复用原有子树 \\
+为 W 映射两页 & 2 & 2 & 2 & 两页各有一份引用 \\
+复制到 P & 2 & 4 & 2 & 新增两张表，每张数据页有两份引用 \\
+若立即销毁 P & 1 & 2 & 2 & 归还 P 的三张表，数据页各剩一份引用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+具体看复制函数。它先把源页上可写的叶子改成不可写，并置 \code{PTE\_COW}。然后取得原物理页号，增加引用，把相同标志和物理地址装到目标地址空间。W 和 P 的末级表物理地址不同，两个表里的叶项可以各自改变。两张表的内容暂时相同，所指的数据页也确实相同。
+
+这里有两个容易误用的接口。\code{map\_page} 只建立翻译，没有自动替调用者增加数据页引用。\code{clone\_user\_cow} 需要在创建第二条持有关系时显式调用 \code{get\_page}。反过来，\code{unmap\_page} 返回旧物理地址，调用者还要负责释放相应的所有权。页表中有几条通向某页的路径、引用计数记录了几份所有权，要根据调用约定逐一对上。内核的恒等映射覆盖整个分配区，不能为每个这种别名都额外加一份永久引用。
+
+\subsection{为什么要临时设置 SUM}
+实验切换到 W 的页表根。内核代码、栈、每核数据仍由复制过来的内核映射覆盖。两个目标叶子带 U。通常的 S 态访问不能直接读这些页。为使读操作先成功，探针仅在这段访问窗口置 \code{sstatus.SUM}，在最后一条存储成功后清掉它。
+\begin{lstlisting}
+csrs     sstatus, sum_mask
+mv       a1, object_address
+lw       a3, 4(a1)
+ld       a0, 8(a1)
+addi     a0, a0, 24
+addi     a3, a3, 1
+c.sw     a3, 4(a1)
+c.sd     a0, 8(a1)
+csrc     sstatus, sum_mask
+\end{lstlisting}
+这里 \code{sum\_mask} 和 \code{object\_address} 表示编译器选出的输入寄存器。SUM 的作用限于监督态对用户页的数据访问。它不能越过叶子的 W 检查，也不允许 S 态直接从带 U 的页取指。本轮保留 SUM 时会经过两次受控陷入，处理函数检查当前根、故障地址、原因、标志和指令编码。通用内核还需在异常和抢占路径妥善管理用户访问权限，不能把这个窄实验直接当成任意用户指针的访问接口。
+
+若忘记设置 SUM，第一条 \code{lw} 就可能触发读缺页。即使最终仍看到了地址 \code{0x50000ffc}，异常码也会变成 13，\code{a0} 还没完成流量计算。只比对故障地址看不出这两条执行路径的区别。
+
+\subsection{第一轮保留副本，逐条复原故障时刻}
+以下日志保留原始编码。为便于比较，把同一行的部分字段折到下一行。两次原因码都由处理入口检查为 15。
+\begin{lstlisting}
+[fault] n=0 pc=80203908 op=c1d4 va=50000ffc
+        count=4294967295 bytes=1000 a0=1024 refs=2
+[pte] before=200eb1d3 after=21f828d7
+
+[fault] n=1 pc=8020390a op=e588 va=50001000
+        count=0 bytes=1000 a0=1024 refs=2
+[pte] before=200eb5d3 after=21f82cd7
+\end{lstlisting}
+第一次现场里的 \code{pc} 是将要写 \code{count} 的 \code{c.sw}。它无法写原来的只读叶子，所以内存里的次数仍为 $2^{32}-1$。但寄存器 \code{a3} 里已经算出了零，\code{a0} 也已经算出了 1024。现场里的 \code{count} 和 \code{bytes} 由处理函数沿 W 的页表查到物理页，再经内核恒等别名读取，\code{a0} 来自陷入帧。这两种观测读的是两个位置。
+
+第一次修复后，\code{sepc} 仍为 \code{0x80203908}。回到原处执行 \code{c.sw}，这次写入成功。下一条 \code{c.sd} 紧接着又陷入。第二个现场里的次数已经是零，流量尚未改变。这和第 3 章断点制造的中间状态吻合。两次保存的 PC 相差两字节，是因为第一条重试成功后顺序执行到了下一条，处理函数自己没有给 \code{sepc} 加二。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+写入目标 & 旧页基址 & 新页基址 & 如何从日志核对 \\
+\midrule
+次数 & \code{803ac000} & \code{87e0a000} & \code{200eb1d3} 与 \code{21f828d7} 分别右移 10 位，再左移 12 位 \\
+流量 & \code{803ad000} & \code{87e0b000} & \code{200eb5d3} 与 \code{21f82cd7} 做同样转换 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+把第一条的页内偏移也带上。故障前目标字节地址为 \code{0x803acffc}，重试成功时实际写到了 \code{0x87e0affc}。程序里 \code{a1} 的数值从始至终没有发生变化。修改的是地址解释方式。
+
+\subsection{为什么先复制，再装表，再放下引用}
+取第一项的低十位 \code{0x1d3}。它含有 V、R、U、A、D 和软件位 COW，W 为零。处理程序要求这些核心条件符合预期，并检查引用数恰为 2。把临时副本中最重要的几行抽出来，略去记录和断言。
+\begin{lstlisting}[language=C++]
+paddr_t target = old;
+if (refs == 2) {
+    target = data_page();
+    memcpy(reinterpret_cast<void*>(target),
+           reinterpret_cast<void*>(old), PAGE_SIZE);
+}
+u64 flags = ((*slot & 0x3ff) & ~PTE_COW) | PTE_W;
+*slot = pa_to_pte(target, flags);
+arch::sfence_vma_addr(tf->stval);
+if (target != old) buddy::put_page(old);
+\end{lstlisting}
+新页来自单页分配，初始引用为一。复制时旧页仍然有两份持有关系。复制整页保留了将来可能被读到的其他 4092 或 4088 字节。新表项准备好后，W 才从旧页改指新页。把 \code{0x1d3} 去掉 \code{0x100}，再加 \code{0x04}，得到 \code{0xd7}。完成本核翻译同步，随后释放 W 对旧页的那一份引用。旧页还属于 P，引用数应从 2 变为 1。
+
+把任意两步交换，试着指出前提会在哪里被破坏。若先发布可写的新映射再复制，在能并发访问的场景中，另一执行者可能读到未初始化的内容，或者它的新写入被稍后的复制覆盖。若本来就只剩一份引用，先把旧页释放再读取，复制源已经可能被分配给别的用途。若只改 PTE 就返回，旧翻译可能继续影响同一地址的重试。
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[kernnode,minimum width=3cm] (w) at (1.8,1.25) {W 的两个叶子\\可写};
+\node[kernnode,minimum width=3cm] (p) at (1.8,-1.25) {P 的两个叶子\\只读、COW};
+\foreach \y/\t/\v in {1.95/新左页/次数 0,.55/新右页/流量 1024,-.85/旧左页/次数 4294967295,-2.25/旧右页/流量 1000}{
+ \node[usernode,minimum width=3.1cm] (q) at (8,\y) {\t\\引用数 1};
+ \node[anchor=west,font=\small] at (10.1,\y) {\v};
+ \ifdim\y pt>0pt \draw[vecarrow] (w)--(q);\else \draw[vecarrow] (p)--(q);\fi
+}
+\end{tikzpicture}
+\end{center}
+\noindent 两次重试完成后的所有权。探针回到内核根后分别遍历两棵树，断言 W 的结果是 0 和 1024，同时断言 P 仍为原来的最大计数和 1000。只检查 W 成功还不能证明 P 的数据没有被覆盖。
+
+\section{副本已经退出，为什么仍然会缺页}
+\label{sec:reuse}
+第二轮只改一个条件。在复制好地址空间之后，立即销毁 P，再让 W 执行完全相同的汇编。销毁函数遍历 P 中的用户叶子，依次 \code{put\_page}，使两张数据页的引用数各从 2 变回 1。释放 P 的两张下级表和根表。没有任何一步反向查找 W 并替它恢复写权限。
+\begin{lstlisting}
+[fault] n=0 pc=80203908 op=c1d4 va=50000ffc
+        count=4294967295 bytes=1000 a0=1024 refs=1
+[pte] before=200eb1d3 after=200eb0d7
+[fault] n=1 pc=8020390a op=e588 va=50001000
+        count=0 bytes=1000 a0=1024 refs=1
+[pte] before=200eb5d3 after=200eb4d7
+\end{lstlisting}
+对比第一轮，故障指令地址和访问地址完全相同。两个新 PTE 的高位现在与各自的旧值相同。W 仍然被硬件挡住，进入内核后才发现两页已经各自独占。在本实验有限的所有权模型里，可以直接清 COW 并恢复 W，保留原物理页。因此两次故障都不需要复制。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{X r r r r}
+\toprule
+在什么时候取样 & 持有副本 & 提前销毁 & 差额 & 单位 \\
+\midrule
+刚复制好地址空间 & 8 & 8 & 0 & 页 \\
+执行汇编前 \code{setup} & 8 & 5 & 3 & 页 \\
+两次写结束 \code{peak} & 10 & 5 & 5 & 页 \\
+两轮各自销毁剩余根后 & 0 & 0 & 0 & 页 \\
+进入写缺页处理 & 2 & 2 & 0 & 次 \\
+真正复制的数据量 & 8192 & 0 & 8192 & 字节 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+这里的 \code{peak} 是脚本从启动空闲数减去写入完成时的空闲数。它表示本轮写入阶段的占用高点。若统计从创建两个根起的完整生命周期，提前销毁那一轮在刚完成克隆时已经达到 8 页，不能把它的全程峰值写成 5 页。
+
+第一轮两条指令合计只更新 12 字节，却触发了 8192 字节的页面复制，比例为 $8192/12\approx682.7$。这不是总内存带宽的测量。复制动作本身还要读源页、写目标页，本探针申请的目标页还经过清零。把两个字段放回同一页通常能减少本例中需要私有化的页数，但如果不同进程只写同一页内各自独立的数据，按页共享又可能产生原本不想要的复制。数据结构布局会改变页级行为。
+
+\subsection{单核证明里藏了哪些假设}
+有位同事据此建议把所有写保护缺页都改成“引用计数为一就开写”。请逐项检查以下前提。
+\begin{enumerate}
+\item \textbf{这条映射本来有资格写吗？} 代码段或真正的只读文件映射也会产生写保护异常。引用计数为一并不构成写授权。本实验只接受已知的两个私有页和预期的软件标志。
+\item \textbf{数的是哪类引用？} 本轮只有两棵树各自的一条叶映射，没有第三个别名拥有独立生命周期，没有额外固定页或共享文件缓存的持有关系。复杂内核的引用数与映射数并不等价。
+\item \textbf{检查后还能改变吗？} 如果另一个线程能在本核读到 1 之后建立新映射，就必须用合适的锁或其他协议保证独占判断仍然成立。给计数器本身换成原子操作只解决一次读改写，不能覆盖整个判断到装表的区间。
+\item \textbf{复制期间 PTE 还能变吗？} 若分配新页时释放了页表锁，回来后必须确认原槽仍指向相同对象并处于待处理状态。若另一线程已经修好该页，需要丢弃多余副本并正确归还临时引用。
+\end{enumerate}
+
+\subsection{分配失败时，谁来撤销已经完成的工作}
+再读 \code{clone\_user\_cow} 的失败返回。设第一页已成功复制映射，在后续某个新窗口创建下级表失败。为当前数据页刚取得的引用会通过 \code{put\_page} 归还。但已经建立的目标子树、前面已获得的引用，以及源表中已经收紧的写权限仍需要调用方考虑。返回 \code{false} 表示任务未完成，不能由此推断内存状态与入口时完全相同。
+
+试设计一条恢复路径。不要把尚未完成的目标根交给调度器。释放已建立的私有子树与相应引用。源地址空间可以在满足协议的前提下保留只读 COW 状态，下次由独占路径恢复，也可以受保护地恢复原本可写且确定不再共享的项。两种方案都需要考虑已经改变的权限和地址翻译缓存，不能把原本只读的项一概打开。这段推演可以用故障注入核对。下一节分别让目标根下的三次建表申请返回失败。
+
+\begin{linuxbox}{带着两份日志读 Linux 的写保护缺页}
+在 \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c}{Linux v6.6 的 mm/memory.c} 中，先定位 \code{do\_wp\_page} 对共享映射和私有映射的区分，再分别追踪 \code{wp\_page\_reuse} 与 \code{wp\_page\_copy}。对照本节四个问题，标记匿名页独占条件、复制期间页面的持有方式、重新取得页表锁后的原项检查，以及不再需要新页时谁来释放它。把每个条件写在对应的内存状态旁边，比照抄一棵调用树更容易看出为何“计数等于一”不够。
+\end{linuxbox}
+
+\begin{labbox}{用一份新故障现场检验自己的判断}
+已知流量所在页在克隆后仍共享，计数所在页此前已被当前进程私有化且恢复了写权限。重新从 1000 字节和最大计数开始，两条存储执行完会有几次异常、复制几页？第一次异常时次数是什么？
+
+计数所在页能直接写，所以第一次也是唯一一次异常来自后面的 \code{c.sd}。此时时钟若没有另行打断，计数已经回绕成零。流量页仍需复制一页，然后在相同 \code{sepc} 重试。若只在故障处理入口打断点，这次看不到第一条存储，但仍可由内存值和第二条存储的地址推断它已经完成。
+\end{labbox}

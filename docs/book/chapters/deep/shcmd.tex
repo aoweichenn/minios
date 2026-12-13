@@ -1,0 +1,34 @@
+\section{一行输入怎样变成路径和参数向量}
+
+在交互版本中再敲一次 \code{hello "red blue" 42}。\code{exec\_line} 先把原始行复制到局部缓冲，跟踪单引号、双引号状态，在引号之外按分号切分。\code{parse\_single\_cmd} 再用两个游标在缓冲内部去掉引号并分词。把起始地址记为 $B$，可得到下面的相对位置。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l l X@{}}
+\toprule
+下标 & 原串位置 & 去引号后 & 接下来读取的位置 \\
+\midrule
+0 & $B+0$ & \code{hello} & 下标 5 处的空格被写成零，读游标移到 6 \\
+1 & $B+6$ & \code{red blue} & 写游标落在下标 14，读游标越过引号和空格到 17 \\
+2 & $B+17$ & \code{42} & 下标 19 处为结尾零 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+下标从零计。第二项的第一个字节原来是双引号。读游标跳过它，写游标留在原处，所以 \code{r} 会被写到下标 6。内层循环允许引号内的空格通过。缓冲中没有必要把下一个词挪到前一个词的结束位置，只要各项指针正确，两个字符串之间就可以留有废弃字节。
+
+\subsection{路径从哪里来}
+
+\code{exec\_single} 先判断内建命令，例如 \code{cd} 必须改变当前 Shell 进程保存的目录。走到 \code{try\_exec\_external} 后，若命令名中没有斜杠，就在另一块缓冲拼出 \code{/bin/hello}。有斜杠则走路径解析。两种写法都可以落到同一文件，但 \code{pc.argv[0]} 保留了用户写下的词。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+hello red
+/bin/hello red
+\end{lstlisting}
+\end{minipage}\par
+
+对两行分别执行 \code{stat} 确认候选是普通文件，才会 \code{fork}。因此“命令不存在”可以在没有子进程时出现，而把已经存在的文本文件当程序执行，会进入子进程的装载失败分支。它们在屏幕上都表现为没运行目标程序，失败位置却相差很远。
+
+\begin{pitfallbox}{解析结果还要找到使用者}
+\code{echo prior > /tmp/log} 会让内建 \code{echo} 打开文件写入。换成 \code{hello solo > /tmp/log}，分词器照样能拿到重定向目标，外部执行分支却没把它接到标准输出。\code{shell} 看到终端上仍有问候，再用 \code{cat} 读出原来那行 \code{prior}。要实现通用重定向，还须改造文件描述符和标准输出的分派。
+\end{pitfallbox}

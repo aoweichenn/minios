@@ -1,0 +1,62 @@
+\section{第五条不连续映射放在哪里}
+
+文件越大，映射项不一定越多。一个 40 MiB 连续文件可以由一条 extent 描述。相反，一个只有五张实际数据页的文件，只要每两张之间都隔一个洞，就需要五条。现在回到 inode 的最后 64 字节。里面只放得下四个 16 字节项。第五个不能合并的项到来时，原版需要改变这 64 字节的解释方式。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+struct MiniExtent {
+    u32 logical_blk;
+    u16 len;
+    u16 flags;
+    u64 phys_blk;
+};
+struct MiniExtentIdx {
+    u32 logical_blk;
+    u32 pad;
+    u64 leaf_blk;
+};
+\end{lstlisting}
+\end{minipage}\par
+
+两种结构都是 16 字节，最后八字节都像一根磁盘地址。第一种指向正文，第二种指向一块\textbf{还要继续解析的元数据}。要先读 \code{ExtentHeader.depth} 才能解释这些字节。若忽略这个字段，读者可能会把装着地址的表当成用户文件内容。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=5.4cm] (a) at (0,3) {inode，深度 0，四项};
+\node[kernnode,minimum width=5.4cm] (b) at (8.1,3) {inode，深度 1，一项索引};
+\node[usernode,minimum width=5.4cm] (c) at (0,1.6) {四条内联 extent};
+\node[hwboxnode,minimum width=5.4cm] (d) at (8.1,1.6) {索引键 0，指向块 57};
+\node[graynode,minimum width=5.4cm] (e) at (0,-1.6) {正文块 52、53、54、55};
+\node[usernode,minimum width=5.4cm] (f) at (8.1,0) {叶子中的五条 extent};
+\node[graynode,minimum width=5.4cm] (g) at (8.1,-1.6) {正文块 52 至 56};
+\draw[vecarrow] (a)--(c);\draw[vecarrow] (c)--(e);
+\draw[vecarrow] (b)--(d);\draw[vecarrow] (d)--(f);\draw[vecarrow] (f)--(g);
+\draw[dasharrow] (a)--node[above]{新增一项}(b);
+\draw[dasharrow] (c)--node[above,sloped]{复制旧项}(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{沿第五次写入逐步恢复分配顺序}
+
+在 \code{python3 scripts/book\_scale.py extent} 中，新建文件 \code{/mnt/stride}。第 $i$ 次从零开始编号，定位到 $2i\times4096$，整页写同一个非零字节，然后立即同步。顺序由文件偏移控制，无须依赖空间碎片碰巧出现。即使分配器连续交出相邻物理页，逻辑号 0、2、4、6、8 之间也保持空洞。
+
+4 MiB 盘的根目录先占了块 51。这次实验不运行会创建启动标记的原版自测，所以 \code{stride} 取得 inode 2，前四张正文页在块 52 至 55。第五次同步进 \code{mini\_write\_page}，先分到正文块 56。接下来 \code{extent\_insert\_wal\_locked} 尝试把映射放进四项数组，既不能合并也没有余量，才另外申请块 57。
+
+新叶子开头 16 字节是头，剩下 $4096-16=4080$ 字节，能放 255 个 16 字节的映射。先复制原来的四项，再把逻辑 8 到物理 56 的新项插进去。叶子整体送入日志，inode 深度改为 1，有效项数改为 1，原来四个内联槽现在只需一个索引，键是叶子最小逻辑号 0，目标是块 57。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+n=4 depth=0 entries=4 splits=0
+n=5 depth=1 entries=1 splits=1
+n=255 depth=1 entries=1 splits=1
+n=256 depth=1 entries=2 splits=2
+\end{lstlisting}
+\end{minipage}\par
+
+第二行 \code{entries=1} 只描述根节点。把它当作数据 extent 总数，会误以为第五次写让四条变成了一条。统计计数 \code{g\_ext\_tree\_splits} 也要结合分支读，它在从内联区升为外部叶子时就加了一次。原版只写六个间隔页，能证明走到了这个分支，还不能证明一个已满叶子能正确拆成两个。
+
+\begin{labbox}{为什么要每页单独同步}
+本课的 \code{page\_cache::sync\_inode} 每次收集脏页的局部数组最多放 64 个指针。收集、写回、释放之后就返回。若一次把全部页写完才发一次同步，还会混入页缓存淘汰和分批写回顺序。这里固定每次只新增一张脏页，让第几次同步和第几个新映射有清楚的对应关系。
+\end{labbox}

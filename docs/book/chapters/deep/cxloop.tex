@@ -1,0 +1,23 @@
+\subsection{比较交换失败后，下一次用哪个位置}
+把两条路径并排看。生产者计算 $q=p$，消费者计算 $q=p+1$。从目标槽以 Acquire 读到 $s$，再比较 $s$ 和 $q$。先假定所有数都在安全的有符号差值范围内。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+pos = cursor.load(Relaxed);
+for (;;) {
+    cell = &cells[pos & mask];
+    seq = cell->seq.load(Acquire);
+    diff = seq - expected_sequence(pos);
+    if (diff < 0) return false;
+    if (diff > 0) { pos = cursor.load(Relaxed); continue; }
+    if (cursor.compare_exchange_weak(pos, pos + 1,
+                                      Relaxed, Relaxed)) break;
+}
+\end{lstlisting}
+\end{minipage}\par
+这是结构化伪码。\code{diff<0} 说明预期代次还没就绪。\code{diff>0} 表示这次瞄准的逻辑位置已落后，需要重读游标。等于零只表示这个槽处于期望阶段，还有可能和同行竞争同一个位置。
+
+设两个生产者都读到写位置 7，两者都看到序号 7。甲先把游标从 7 改到 8。乙的比较交换比较失败，预期参数 \code{pos} 会收到观察到的游标值。下一圈循环要重新计算槽指针，不能拿位置 8 继续写先前指向的槽 7。弱比较交换还允许伪失败，因此要在循环中重新判断。
+
+\paragraph{两个看似多余的操作}
+比较交换既然能确认逻辑位置，为什么还要先查槽？下一代可能已经轮到申请，却仍有上一代读者使用载荷。反过来，序号既然对了，为什么还要比较交换？同一序号可以被几十个生产者同时观察到。前者控制槽的复用时机，后者决定同一批竞争者谁得到唯一位置。

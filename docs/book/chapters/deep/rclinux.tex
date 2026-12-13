@@ -1,0 +1,19 @@
+\section{沿着同一张页读 Linux 6.6}
+
+打开 Linux 源码时，先把本章的观测记录摆在旁边。只追踪一个已经写过、随后变冷、又被访问的匿名页。第一次阅读跳过文件页和大页，把注意力集中到四处决定上。
+
+\subsection{谁决定它还年轻}
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/mm/vmscan.c\#L2535}{传统活动链表扫描}向下找检查引用情况的调用，再去 \href{https://github.com/torvalds/linux/blob/v6.6/mm/rmap.c\#L841}{folio 的访问采样}。这里的 folio 是内存管理中作为一个整体处理的一组基本页，也可以只含一页。沿反向遍历回调找具体的页表项，分清被扫描的对象数和为它查过的映射数。回忆 \code{busy} 中一页两项的情形。
+
+如果使用\href{https://github.com/torvalds/linux/blob/v6.6/Documentation/mm/multigen_lru.rst}{多代 LRU}，把笔记改成按代记录。老化过程建立较新的代，发现最近访问过的页后更新其归属。淘汰过程从较老的代选取候选。关注最年轻代与匿名、文件两类最老代的序号如何推进，以及重新缺页的反馈如何参与选择。把代号直接翻译成访问次数会弄错含义。
+
+\subsection{谁保证下一次能找到内容}
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/Documentation/admin-guide/mm/zswap.rst}{zswap 说明}画出交换项、压缩池、后端交换设备三者的关系。课内原始页缓冲满时，某些候选无法保存。Linux 中压缩缓存拒绝一个条目和后端交换空间已经用尽是两个不同的事件。看见压缩存储失败时，要沿调用者继续查找后备路径。
+
+\subsection{回来以后谁得到写权限}
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L3510}{do\_swap\_page} 找到重新持有页表锁、核对原交换项的地方，再看\href{https://github.com/torvalds/linux/blob/v6.6/mm/memory.c\#L3151}{写保护缺页处理}。把“数据就绪”“仍然是原来的映射请求”“现在允许独占写入”分成三列。读取完成只填满第一列。
+
+最后回到 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/tlbflush.c\#L98}{RISC-V 翻译刷新实现}。按地址空间、地址范围和参与 CPU 记录刷新条件。回到应用看到一次慢读时，才有办法区分重新获取内容、重新安装翻译和等待其他 CPU 这几笔费用。

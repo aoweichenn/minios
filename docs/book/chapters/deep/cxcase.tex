@@ -1,0 +1,24 @@
+\subsection{把偶发交错改成一次能复现的实验}
+\code{link} 让四个核都上线，按相对启动核的次序分配 A、B、C，另一个核直接返回。临时副本分别在交换之后、连边之后、清尾失败之后插入一个回调。用一个独立的原子阶段号限定下面的先后关系。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c X X X}
+\toprule
+阶段 & A & B & C \\
+\midrule
+1 & 已入临界区，允许 B 加入 & 开始交换尾 & 等 B \\
+2 & 仍持锁 & 已得前驱 A，停在写边前 & 开始交换尾 \\
+3 & 看见自身无后继、B 已指向 C，尝试解锁 & 仍暂停 & 已连到 B，等自己的标志 \\
+4 & 清尾失败，记录观察值，等待后继 & 继续填 A.next & 仍然等待 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py link
+a_next_empty=1 b_next_c=1 cas_saw_c=1 order=123 flags=1/0
+\end{lstlisting}
+\end{minipage}\par
+三个核真正进入临界区时，把顺序数乘十再加自己的编号。\code{123} 验证 A 交给 B，B 再交给 C。末尾两位分别取自无前驱的 A 和等过前驱的 B，前者持锁时标志为真，后者持锁时标志已清。若只把编号相加，132 也会得到六，无法检查交接顺序。
+
+阶段号本身使用 Release 和 Acquire，足以让观察者看见被安排过的中间状态，也会额外建立跨核顺序。这个实验适合验证控制流，无法单独证明原锁在没有额外同步时仍能传递临界区内的数据。接下来拆掉阶段号，重新找数据经过的那条边。

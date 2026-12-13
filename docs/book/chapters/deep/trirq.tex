@@ -1,0 +1,59 @@
+\section{从 UART 的一个状态位到陷入分派}
+
+回忆第 2 章的早期串口。发送字符时，CPU 在地址 \code{0x10000005} 读取一个字节，等待掩码 \code{0x20} 对应的位变为一，随后把数据写到基址 \code{0x10000000}。接收时也要访问这两个地址，操作方向和所看的位却变了。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+偏移 & 代码名 & 在本课配置中的含义 \\
+\midrule
+0 & RBR、THR & 正常接收时读这里取走一个字节，发送时写这里交出一个字节 \\
+1 & IER & 正常模式下置最低位，允许接收中断 \\
+2 & FCR & 初始化写入 7，启用 FIFO 并清理收发队列 \\
+3 & LCR & 初始化期间先写 \code{0x80} 选择除数寄存器，完成后写 3 回到八位数据配置 \\
+5 & LSR & 读取最低位判断接收数据可用，读取第 5 位判断能否继续发送 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+只记住一个地址不足以判断副作用。初始化时 LCR 的最高位为一，随后给偏移 0 写 3、偏移 1 写 0，配置的是除数。这时不会向终端输出字符 3。回到正常模式后，读取偏移 0 可能消耗接收队列中的数据。想在调试器里反复查看串口积压，宜在软件已经取到的变量处观察，避免额外读设备数据寄存器。
+
+\subsection{给一颗具体的 hart 算出 PLIC 地址}
+
+\code{enable\_rx\_irq} 先取当前 hart 编号，调用 \code{init\_global}、\code{init\_hart} 和 \code{enable\_irq}。在本课 QEMU 机型上，S 态上下文索引为 $c=2h+1$。用单核实验的 $h=0$，得到 $c=1$。UART0 对应中断源 10，PLIC 基址 $B$ 为 \code{0x0c000000}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+用途 & 地址计算 & 地址 & 写入或读取 \\
+\midrule
+优先级 & $B+4\times10$ & \code{0x0c000028} & 写 1 \\
+使能字 & $B+\texttt{0x2000}+128c$ & \code{0x0c002080} & 读改写，置位 \code{0x400} \\
+阈值 & $B+\texttt{0x200000}+4096c$ & \code{0x0c201000} & 写 0 \\
+领取与完成 & 阈值寄存器地址加 4 & \code{0x0c201004} & 读出源号，处理后写回源号 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+编号 10 除以 32，商为零，余数为 10。商选择使能字，余数选择字内的位。若换成 hart 3，上下文为 7，使能字比表中向后 $6\times128$ 字节，领取地址向后 $6\times4096$ 字节。优先级地址仍然相同，因为优先级按源设置。
+
+再读 \code{arch::write\_sie}。本课置位 \code{SIE\_SEIE}，允许监督态外部中断。在 S 态执行这段内核代码时，仍需当前 hart 的全局中断条件满足。驱动拿接收锁，先搬走已有数据，再开放 UART 的接收中断。打开设备、中断控制器和 CPU 三处的状态要分别核对。
+
+\subsection{领取一次中断，可能取走多个字节}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[hwboxnode,minimum width=3.8cm] (a) at (0,2) {UART 有数据};
+\node[hwboxnode,minimum width=3.8cm] (b) at (5.3,2) {PLIC 源 10};
+\node[kernnode,minimum width=3.8cm] (c) at (10.6,2) {S 态外部中断};
+\node[kernnode,minimum width=3.8cm] (d) at (10.6,0) {claim 返回 10};
+\node[kernnode,minimum width=3.8cm] (e) at (5.3,0) {on\_irq 持锁搬运};
+\node[graynode,minimum width=3.8cm] (f) at (0,0) {complete 写回 10};
+\draw[vecarrow] (a)--(b);\draw[vecarrow] (b)--(c);\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);\draw[vecarrow] (e)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\code{trap.cpp} 先按陷入原因选择 \code{IRQ\_S\_EXT}，再读 \code{plic::claim} 得到具体外设。这里有两个编号空间。CPU 报告陷入类别，控制器报告设备来源。若领取结果为零，本课不会进入处理与完成分支。若为 10，\code{uart::on\_irq} 会一直检查 LSR，直到没有可读字节。因此接收字节数与设备中断次数不必相等。

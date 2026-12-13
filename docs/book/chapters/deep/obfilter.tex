@@ -1,0 +1,29 @@
+\subsection{七个事件为什么能产生八次加法}
+\code{filter} 安装下面的人工阈值程序。它在 R0 放键 7，R1 是原始时间差。比较严格大于一百，超过时连续加两次。未超过的路径直接退出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+0  R0 = 7
+1  if R1 > 100 goto 3
+2  exit
+3  map_inc(R0)
+4  map_inc(R0)
+5  exit
+\end{lstlisting}
+\end{minipage}\par
+输入 0、99、100、101、200、201、202。前三项包括等于 100 的边界，都经过 PC 2。其余四项各做两次加法。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+calls=7 increments=8
+\end{lstlisting}
+\end{minipage}\par
+设一次被接纳的事件 $e$ 对第 $j$ 个桶执行 $k_j(e)$ 次加法。若窗口内没有清空、计数未回绕、没有其他写入者，则
+\[
+ \Delta M_j=\sum_{e}k_j(e),\qquad
+ \sum_j\Delta M_j=\sum_e\sum_j k_j(e).
+\]
+因此想用所有桶的和代替事件数，需要先证明每个可能执行的路径都恰好做一次落在本组桶中的加法。前面的七条指令分类器满足这个条件。当前程序并不满足。
+
+\paragraph{反过来是否能推出每次都加一次}
+总数刚好相等也不够。两次调用分别加零次与两次，合计仍是二。若要发现这样的偏差，可以对每个分支用已知输入单独运行，计算前后计数差，检查对应路径的贡献。再用一批真实输入核对整体守恒。两种测试各自定位不同的问题。

@@ -1,0 +1,37 @@
+\section{一份交换内容为什么可以服务三个地址空间}
+
+运行 \code{python3 scripts/book\_reclaim.py share}。这一次故意让派生分别发生在换出之前和之后。初始地址空间 A 的一页全部填为 \code{0x35}。先克隆得到 B，两者共享一个物理页。随后把共享内容换出，再以 B 为源克隆得到 C。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+fork   physical=1 rmap=2 refs=2 bits=1d3/1d3
+second hit=1 active=1 A=0/0
+cold   pte=600 slot_refs=2 out=1 swap=1/1
+third  slot_refs=3 slots=1
+\end{lstlisting}
+\end{minipage}\par
+
+第一行的两个 \code{1d3} 来自同一个物理页号下的两个只读 COW 叶项。实验仅把父映射的访问位清零，模拟本轮只有子映射还留下了访问记录。扫描会检查完整的反向链，因此留在活动队列。下一轮两个 A 都为零，降级和保存才会发生。
+
+\subsection{克隆时为什么要在有效位判断之前检查交换项}
+
+在 \code{sv39::clone\_user\_cow} 的 L0 循环里，先计算虚拟页首，再判断 \code{is\_swap\_pte}。遇到交换项时给槽增加一次引用，在新页表中分配到 L0 的路径，并把原值写进孩子的槽位。如果创建页表路径失败，刚增加的槽引用也要撤销。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c c c X@{}}
+\toprule
+动作 & A & B & C & 槽引用 & 物理页与索引 \\
+\midrule
+A 派生 B & F & F & — & 0 & 两个反向记录指向一张页 \\
+换出 & S & S & — & 2 & 旧页两份引用已放下 \\
+B 派生 C & S & S & S & 3 & 新分配的是页表层次，无须读取交换内容 \\
+销毁 C & S & S & — & 2 & 遍历 C 的页表释放一个槽引用 \\
+A 换入 & G & S & — & 1 & A 有常驻页，B 仍使用原槽 \\
+B 换入 & G & H & — & 0 & 两张常驻页，各有一条反向记录 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+F、G、H 表示各阶段的页框身份，S 表示同一交换槽。G 和 H 同时存在，物理地址必须不同。已经释放的 F 的地址则可能再次被分配。比较数字是否相同之前，先确定两个对象的生存期是否重叠。
+
+若先按 V 位跳过所有无效项，C 就会拿到空表项。以后第一次访问时，VMA 仍然存在，普通按需路径甚至可能成功交回一张零页。流程顺利结束，内容却已改变。因此测试克隆必须比较数据，不能只核对返回值。

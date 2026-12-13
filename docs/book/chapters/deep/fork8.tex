@@ -1,0 +1,97 @@
+\section{在没有镜像的机器上复核实验}
+\subsection{独立重算，不能只搜索通过字样}
+即使手边没有交叉编译器，只要有 Python 3，就可以读 \code{span.txt}，从原始页号重算上一节整张表。脚本只用 Python 标准库，不调用 QEMU，也不依赖本机 CPU 的页大小。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork_audit.py
+\end{lstlisting}
+\end{minipage}\par
+在线实验用两个半开区间相交的条件逐页检查。离线复核特意改用首尾页公式。若两份代码共用同一段错误的边界计算，重新执行一遍原函数并不会增加多少可信度。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=Python,firstline=11,lastline=16,caption={离线检查根据最后一个实际覆盖的字节计算页号}]{../../scripts/book_fork_audit.py}
+\end{minipage}\par
+
+
+以 \code{offset=4097}、\code{length=4096} 为例。\code{first} 是 1，\code{last} 是 2，连续位数为二。\code{1 << 2} 得到四，减一得到三，再向左移一位得到六。查前表，恰好是 \code{06}。如果你习惯把地址右移十二位，注意在这里先做完减一再移位。
+
+
+\begin{labbox}{校验另一轮采集}
+在仓库根目录执行以下命令。将文件名换成一个新的临时文件，避免覆盖保留的样本。可以只收集一个区间，但两种登记状态必须齐全。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+log=$(mktemp)
+python3 scripts/book_fork_span.py --linux "$IMAGE" \
+    --range 8191 2 > "$log" &&
+python3 scripts/book_fork_audit.py "$log"
+\end{lstlisting}
+\end{minipage}\par
+预期触及第一页和第二页，保留时掩码为 \code{06}。命令成功结束后再把这份记录与同样长度、起点为 8192 的结果相比较。
+\end{labbox}
+
+
+\subsection{把原始页号还原成集合}
+先把两排地址当成有顺序的数组，随后才用集合去重。设父数组为 $P_i$，子数组为 $C_i$。我们已要求每个数组各有八个不同地址。令 $D$ 为对应位置不同的下标集合，再要求这些位置的新地址没有出现在任何一个父位置。于是可以直接算出
+\[
+\left|\{P_i\}\cup\{C_i\}\right|=8+|D|.
+\]
+左边是本次暂停时目标区域由父子共同可达的不同物理页数。右边的第一项来自父进程已存在的页，第二项是子进程另有的页。这个等式依赖刚才的互异性检查，单有八次对应位置比较还不够。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=Python,firstline=44,lastline=56,caption={从地址数组重算实际差异，再核对摘要字段}]{../../scripts/book_fork_audit.py}
+\end{minipage}\par
+
+
+\paragraph{给等式找一个反例}
+设父数组只有 $[P,Q]$，子数组为 $[Q,P]$。对应位置都不等，$|D|=2$。然而联合集合只有两张物理页。错误估算会说一共四页。离线检查在遇到子进程第一个新地址 Q 时，就能从完整父数组找到 Q 并指出交叉别名。放大回八页，若两个位置的内容恰好相同，用户读取甚至可能没有发现这个错误。
+
+\subsection{故意改坏四份记录}
+稳定输出总是成功的检查器也可能形同虚设。让它面对已经知道有问题的材料，确认它真的会拒绝，并且拒绝的理由正确。默认对随书文件运行时，脚本在内存中复制文本并分别做四次改动，源文件保持原样。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+改动 & 制造的矛盾 & 预期首先报错的位置 \\
+\midrule
+还原子进程第一页 & 把首个已分离的地址换回对应父地址，却保留 \code{diff=01} & 按地址重算的差异与记录不同 \\
+交换两个子地址 & 每个地址仍对齐，数量不变，却有一项指向父进程其他位置 & 交叉别名检查 \\
+清掉子 W 掩码 & 数据页确实分离，记录却声称子页全只读 & 两份写权限与观测差异不符 \\
+把长度一改成 4097 & 起点仍为零，旧 \code{cover} 不能覆盖第二张页 & 离线首尾页计算 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+rejected 4 inconsistent records
+10 pairs OK
+\end{lstlisting}
+\end{minipage}\par
+如果程序只是发现任意解析异常就把这项测试记成成功，文本格式写错也可能蒙混过关。因此每个负例还要检查错误原因。第二项要保留子数组内部八个不同的物理地址，才能真正走到交叉别名检查。若只复制一个地址而不交换，往往会先因子数组内部重复而失败。
+
+\paragraph{为何保留完整行}
+一份精简报表只存 \code{diff}，不存两行原始地址，就做不了前两项反例。反过来，若只存地址而不留下权限和使用的内核版本，读者也无法判断是否存在两个可写的共享映射。决定实验日志格式时，先想以后准备用哪些反例检验它。
+
+\subsection{知道这份记录没有证明什么}
+离线脚本有意只消费每组四行记录。它可以重新计算覆盖掩码、地址集合和两组之间的关系。\code{child\_w} 与 \code{parent\_w} 则是在线脚本从 PTE 提取后的值。文件里没有全部原始页表项，离线检查只能核对这两列与页号差异是否一致。完整的双页原始叶项另见 \code{pairs.txt}。
+
+同样，\code{words=4096 OK} 表明在线脚本看到了客体程序的成功输出。离线脚本并没有再读取那 4096 个字。若要检查这条结论，还应该审阅 \code{span.S} 中的循环终止条件、状态字判断、错误分支和串口标记。需要独立验证实际执行时，应重新启动客体。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+主张 & 直接材料 & 要提高把握可以补什么 \\
+\midrule
+哪些页分离 & 同一窗口的两排物理地址 & 加入完整逐级遍历记录，独立重走 \\
+哪些页可写 & 在线记录的两个掩码 & 额外落盘每个原始叶项并离线解码 \\
+哪些数据保留 & 测试程序逐字核对并用状态码报告 & 在另一版用户程序里改用不同数据花纹 \\
+哪个内核函数执行 & 目前有可解释样本的源码分支 & 在匹配镜像中对准 VA 捕获栈和参数 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+程序、配置、镜像摘要、输入与输出一起保存，才能大致重建一次实验。只有截图时，即使屏幕上所有数字都正确，也很难判断哪些字段来自不同时间的观察。

@@ -1,0 +1,33 @@
+\section{设计练习，把构造初始栈提前到切换之前}
+
+按本章的观察，原程序在切换后才写参数。若要求“新程序的参数准备失败时，旧程序仍能报告具体错误”，首先要把哪些步骤调到前面？这里给出一个纸面方案，与第 15 课原始实现分开讨论。
+
+\subsection{第一步，先在内核中算好所有将来的地址}
+
+向纯计算函数传入字符串长度数组和栈区边界。每次扣减之前检查可用字节数，扣完数组再检查对齐。输出每个字符串的用户地址、向量地址和最终 \code{sp}。此时还没有修改当前任务。不能把内核暂存区指针写进向量，向量中只能放新地址空间可见的用户地址。
+
+\subsection{第二步，通过候选页表填写尚未启用的栈}
+
+\code{copy\_to\_user} 依赖当前硬件翻译，仍在用旧根时调用它会写错地址空间。回想 \code{pages} 实验如何读取候选根下的每个字节。反过来，构造器可以在自己独占的新栈区域内逐页验证归属、权限和映射，再通过内核可用的页框映射填入数据。下面的伪代码只表达分块关系。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+while bytes_left:
+    page, offset = split_at_page_boundary(user_address)
+    destination = writable_private_stack_page(candidate, page)
+    if destination is absent:
+        discard_candidate_and_return_error()
+    count = min(bytes_left, 4096 - offset)
+    copy_bytes(destination + offset, source, count)
+    advance_both_cursors(count)
+    bytes_left -= count
+\end{lstlisting}
+\end{minipage}\par
+
+例如指针数组的一次批量写入从页内偏移 4080 开始，共 32 字节。第一轮只能写 16 字节，第二轮要重新取得另一页。若第二页无法准备，第一轮的改动仅存在于未发布的候选映像中。放弃它后，旧栈应该逐字节不变。
+
+\subsection{第三步，集中交接所有权}
+
+先准备一份将要恢复的寄存器值，把剩余可能失败的分配、参数复制与映像检查移到交接前。交接时必须明确当前任务是否可迁移，哪些代码能读取任务的 mm，何时更新本核翻译和同步指令，以及旧 mm 的最后引用由谁释放。成功后直接使用新上下文返回。若必须引入不可恢复的操作，就应单独规定失败时如何终止任务。
+
+验收可从三张快照开始。第一张记录旧根、入口、栈页内容和文件位置。第二张在候选栈写到一半时人为返回准备失败，核对第一张记录及分配余额。第三张让相同输入成功，核对所有新指针只落在新栈、旧根不再被当前任务引用。随书 \code{shortread} 只覆盖实际实现的早期失败，没有执行这个设计方案。

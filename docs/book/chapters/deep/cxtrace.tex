@@ -1,0 +1,21 @@
+\subsection{日志里凭空多出的 3072}
+在 \code{enqueue\_locked} 修正数值之前，记录任务名、累计实跑拍数、修正前的虚拟时间、队列下界以及本次需要补多少。这里列出 \code{pair} 的前七次回队。为避免在队列锁内打印，探针先写定长数组，等父线程醒来再输出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+put=A ticks=2 prior=1024 floor=0 clip=0
+put=B ticks=2 prior=4096 floor=1024 clip=0
+put=A ticks=4 prior=2048 floor=4096 clip=2048
+put=B ticks=4 prior=8192 floor=4096 clip=0
+put=A ticks=6 prior=5120 floor=8192 clip=3072
+put=B ticks=6 prior=12288 floor=8192 clip=0
+put=A ticks=8 prior=9216 floor=12288 clip=3072
+\end{lstlisting}
+\end{minipage}\par
+第三行之前刚选中的 B 是唯一候选人，它以 4096 把下界推进到 4096。A 刚实跑了第二个两拍，总计 $4\times512=2048$，只好再补 2048。第五行前，A 上次回队已经被补到 4096，这次加 1024 得 5120，B 却已把下界推到 8192，差额 3072。
+
+可以用末值做一次独立验算。这趟 A 实跑 100 拍，按权重贡献 51200，另有一次 2048 和 48 次 3072 的修正，正好得到 200704。B 的 $100\times2048=204800$ 全来自执行。两者的虚拟时间只差 4096，若只观察末值很容易误以为负载分配完全符合权重。
+
+\begin{pitfallbox}{这条等式能说明什么}
+前十二次回队有直接记录。其余次数由稳定交替和每轮增量推导，再用终值核对。若中途阻塞、迁移或临近结束有残片，需要重新记下每轮的真实增量，不能把推导值充当一次完整的追踪。
+\end{pitfallbox}

@@ -1,0 +1,16 @@
+\subsection{让两个对象都发出 1，再复用其中一个}
+\code{observe} 使用原来的 \code{container\_init\_entry}。准备两个编号对象 a 和 b，共用一个指向 \code{/overlay} 的挂载对象和一份资源账本。依次创建三个内核线程，前两个使用 a，第三个使用 b。每次都等线程退出后再观察并启动下一位。临时副本把原来线程末尾的删除操作延后到父线程读完文件为止。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py observe
+ns=a local=1 global=2 left=0 lower_absent=1 parent=isolated-container-rootfs
+ns=a local=2 global=3 left=0 lower_absent=1 parent=isolated-container-rootfs
+ns=b local=1 global=4 left=0 lower_absent=1 parent=isolated-container-rootfs
+\end{lstlisting}
+\end{minipage}\par
+左边三列回答编号问题。a 的活跃计数已经回到零，第二次仍取到 2。b 从 1 开始。全局编号在这次精简启动里是 2、3、4。换一个启动环境可能早已有别的线程，所以脚本只核对三者互异以及已知局部序列。这个实验展示两个分配器可以给出同一局部号码，并未安排两个编号为 1 的任务同时存活。
+
+第二个线程还暴露了演示判定的先决条件。原函数把 \code{self->ns\_pid == 1} 当作成功的一部分。普通成员拿到 2 完全符合分配规则，却不满足这份专门为首个线程准备的断言。\code{observe} 检查分配、退出和文件内容，不要求三次综合自测都通过。
+
+右边两列同样重要。每次下层查找都报告没有同名文件，父线程却能从覆盖路径读回完整内容。两个观察可以同时成立。接下来沿路径解析解释它们分别证明了什么。

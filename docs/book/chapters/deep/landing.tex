@@ -1,0 +1,66 @@
+\section{同一个返回地址，四次切换，两张栈}
+\label{sec:landing}
+
+给读过协程代码的读者一个调试任务。线程 A 创建 B，随后 A 调两次 \code{yield()}。B 的入口只做三件事，给局部变量写入 56，调用一次 \code{yield()}，确认这个变量仍为 56 后以 73 退出。如果你在 \code{context\_switch} 的 \code{ret} 处停四次，预计会有几个不同的跳转目标？先在纸上写下答案。特别留意，\textbf{调用方刚存下的返回地址和这一轮即将跳过去的地址，可能属于不同的人}。
+
+探针位于 \code{docs/labs/sched/}。在本版仓库根目录运行 \code{python3 scripts/book\_sched.py}。脚本从 \code{lesson-04} 导出临时源码，把 \code{dispatch.hpp} 等探针编进内核。初始线程 A 是启动核的 \code{init}，实验只开一个 hart。先屏蔽 \code{sie.STIE}，以便把切换全部归因于主动操作。只关一次全局中断并不稳妥，新建线程的入口会主动打开 \code{sstatus.SIE}。两级开关分开的好处，此时就能看见。
+
+\subsection{读懂第一次进入之前的三个数}
+
+\code{kthread\_create} 先向伙伴分配器申请四个连续页，再设置 B 的初始上下文。一次构建得到如下数据。本章日志中的地址和寄存器值用十六进制，任务编号、拍数和退出码用十进制。换编译器或增减打印语句都会改变地址。
+
+\begin{lstlisting}
+[fresh] a=1 b=2 base=87e44000 end=87e48000 ra=802001a8 s0=87e42c00
+\end{lstlisting}
+
+先检查减法。\code{0x87e48000} 减 \code{0x87e44000} 得 \code{0x4000}，正好 16 KiB。把初始 \code{sp} 设为上界是安全的，栈向低地址增长，函数先减小 \code{sp} 再存储。上界本身不在这段可写区间内。\code{0x87e42c00} 比栈底还低，它指向单独分配的 \code{Task}。因此启动时 \code{s0} 还不能当作栈帧链来回溯。跳板用 \code{mv a0,s0} 把它转换成包装函数的第一个参数。包装函数再通过对象里的 \code{entry\_fn} 和 \code{entry\_arg} 进入业务代码。
+
+最后查 \code{0x802001a8}。脚本用同一次构建的 ELF 符号表核实它恰好是 \code{kthread\_trampoline}。以前从未运行过的 B 没有历史调用者，内核只需为恢复汇编构造一组合法输入，就让一次 \code{ret} 完成了首次进入。若 B 的入口正常返回，包装函数会执行 \code{exit\_current(0)}。本实验主动给出 73，让我们可以区分这两条结束路径。
+
+\subsection{先在新栈上观察尚未收尾的旧任务}
+
+探针插在 \code{finish\_task\_switch} 读取 \code{prev\_to\_finish} 之后、清空它之前。这里没有在两排 \code{ld} 之间插一次打印调用。那时栈已经换过，部分被保存寄存器还没有恢复，贸然调用 C++ 函数会改变正在研究的现场。在安全的观察点，旧任务的 \code{ctx} 已经写好，当前 \code{sp} 则由一条内联汇编读出。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l l X@{}}
+\toprule
+方向 & 旧 \code{ctx.sp} & 旧 \code{ctx.ra} & 此刻 \code{sp} & 旧状态\\
+\midrule
+A 到 B & \code{80211ec0} & \code{80204bae} & \code{87e47fb0} & 可运行\\
+B 到 A & \code{87e47f40} & \code{80204bae} & \code{80211f00} & 可运行\\
+A 到 B & \code{80211ec0} & \code{80204bae} & \code{87e47f80} & 可运行\\
+B 到 A & \code{87e47f30} & \code{80204bae} & \code{80211f00} & 已退出\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+把第一、第三行连起来。两次都到 B，第一次从跳板进入，第二次从 B 没走完的 \code{yield} 里回来。两次观察到的 \code{sp} 相差 \code{0x30}，合理，因为进入收尾函数的调用链不同。只有第二次需要让一次历史调用继续返回。表内 \code{ctx.ra} 全部相同，因为四次\emph{保存}都经过调度器中同一个汇编调用点。四次\emph{恢复}中，第一轮读的是预置入口，后三轮读的是过去保存的调用点。开头问题的答案在这次构建里是两个。
+
+第二行还有一条独立证据。B 的局部变量地址为 \code{0x87e47fb8}，位于 \code{0x87e47f40} 与 \code{0x87e48000} 之间。切走时它比保存的 \code{sp} 高 120 字节。A 在另一张栈上运行，其函数序言不会自然覆盖这个地址。B 再次运行后，探针对这个 \code{volatile} 局部量重新取值并断言仍为 56。这里用 \code{volatile} 是为了要求实际访问这个局部量，跨线程同步仍由调度协议负责。
+
+\begin{pitfallbox}{两个任务的 on\_cpu 同时为真}
+在四行记录的观察点，探针都验证了这两个标志同时为真。新任务已被认领，旧任务还没有对外发布“可以重新使用”的消息。这段重叠是有意保留的。把 \code{on\_cpu} 当作精确的硬件执行计数器，就会从单核实验推导出两条指令流在同时执行。真正要守住的约束是每张活跃内核栈至多有一个执行者。
+\end{pitfallbox}
+
+\subsection{反汇编里嵌套的两次返回}
+
+把表中的 \code{0x80204bae} 交给反汇编器。这个地址与 \code{finish\_task\_switch} 的入口相差很远。下面保留首尾几条指令，中间的加载依次恢复 \code{s1} 到 \code{s10}。
+
+\begin{lstlisting}[language=RISCV]
+80204bae: ld   ra,  0x68(sp)
+80204bb0: ld   s0,  0x60(sp)
+          # ...
+80204bc6: ld   s11, 0x08(sp)
+80204bc8: addi sp, sp, 0x70
+80204bca: j    0x80203f54   # finish_task_switch
+\end{lstlisting}
+
+第一层返回已经由 \code{switch.S} 的 \code{ret} 完成。现在执行的是 \code{schedule\_irqoff} 自己的函数尾声。用第二行 B 的 \code{ctx.sp} 代入，第一条加载从 \code{0x87e47fa8} 读取更外层调用者的返回地址。原本用来跳回 \code{0x80204bae} 的 \code{ra} 已经完成使命，可以被覆盖。此时若单步执行到 \code{addi} 之后，\code{sp} 应为 \code{0x87e47fb0}。这仍低于那个值为 56 的局部量。
+
+最后的 \code{j} 没有写入新的链接地址。编译器把源代码末尾的收尾调用优化成了尾调用。收尾函数最终返回时，可以直接去更外层的调用点。在调试器中如果指定“跳出本函数”，看见 \code{schedule\_irqoff} 先从回溯中消失也就不奇怪了。调试时应按本次 ELF 检查，关闭优化后调用链可能有所不同。
+
+这里正好出现一个数字巧合。\code{0x70} 也是 112 字节，和 \code{sizeof(CalleeContext)} 相同。试着把两块存储当成同一块，矛盾立刻出现。结构体偏移 0 存 \code{ra}，栈帧偏移 \code{0x68} 才存另一个 \code{ra}。前者以 \code{a0} 或 \code{a1} 中的对象地址为基准，后者以恢复后的 \code{sp} 为基准。结构体还存了 \code{sp} 本身，函数尾声却用加法撤销栈帧。换一种寄存器分配方案，栈帧大小可以变，汇编约定的结构体布局仍须保持。
+
+\begin{labbox}{怎样检测一个能通过 sizeof 检查的错误}
+把 \code{s0} 和 \code{sp} 的声明在纸上对调，结构体仍有 112 字节。哪条指令最先拿到不该有的值？按首次进入 B 的路径，\code{ld sp,8(a1)} 将取得对象指针，\code{ld s0,16(a1)} 将取得栈上界。探针为四个关键成员另加了 \code{offsetof} 静态断言。完整工程还可由构建工具从 C++ 布局生成汇编偏移，避免两份手写数字独立演变。
+\end{labbox}

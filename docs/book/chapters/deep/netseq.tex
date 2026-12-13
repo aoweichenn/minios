@@ -1,0 +1,104 @@
+\section{确认号从 fffffffc 走到 4，究竟是前进还是后退}
+
+把一条已经建立且没有在途数据的连接暂停在发送之前。\code{window} 的最后一轮让发送方的 \code{snd\_una}、\code{snd\_nxt} 与接收方的 \code{rcv\_nxt} 同时取值 \code{0xfffffffc}。这只是把双方序号的起点移到接近边界的位置，节省真的发送四十多亿字节的时间。现在发送八个字节。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+内容 & 占用的 32 位序号 \\
+\midrule
+第 1 到第 4 字节 & \code{fffffffc}，\code{fffffffd}，\code{fffffffe}，\code{ffffffff} \\
+第 5 到第 8 字节 & \code{00000000}，\code{00000001}，\code{00000002}，\code{00000003} \\
+下一个期望字节 & \code{00000004} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}
+[wrap] nxt=00000004 una=fffffffc rcv=00000004 cwnd=1460
+[credit] wrap=00000004/00000004/00000004
+\end{lstlisting}
+
+第一行的接收端已经正确读回并比对八字节。发送端的下一序号也已经是 4，偏偏 \code{snd\_una} 留在原处。问题出在判断 \code{ack > exact->snd\_una}。把无符号整数按从零开始的大小排序，4 确实小于 4,294,967,292。要回答传输中的问题，则应问从当前确认边界向前走了多远。
+
+\subsection{把环上的一小段展开成普通整数}
+
+令 $U$ 为已确认前缀的右端，$N$ 为下一发送序号，$a$ 为这次收到的确认号。用 32 位无符号减法计算
+\[
+ d=(a-U)\bmod 2^{32},\qquad f=(N-U)\bmod 2^{32}.
+\]
+本例 $U=2^{32}-4$，$N=4$，所以 $f=8$。把所有候选确认都放到以 $U$ 为零点的坐标上。我们只讨论一个很短的已发送区间，同一数值没有在本轮跨越整个序号空间重复使用。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r X@{}}
+\toprule
+收到的 ack & $d$ & 在本轮的判断 \\
+\midrule
+\code{fffffffb} & 4,294,967,295 & 在旧边界之前，不推进 \\
+\code{fffffffc} & 0 & 没有新增确认，可能有窗口更新 \\
+\code{ffffffff} & 3 & 新确认前三字节 \\
+\code{00000000} & 4 & 确认跨到零的位置 \\
+\code{00000004} & 8 & 全部八字节已确认 \\
+\code{00000005} & 9 & 超过本端已发送的末尾 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+每一行都从相同的初始 U 出发，不能把它们当作一串连续状态更新。\code{credit} 的临时改动使用以下判断。先验证 ACK 标志和距离，再把零距离的窗口通知与真正推动左边界的 ACK 分开。
+
+\begin{lstlisting}[language=C++]
+const u32 delta = ack - exact->snd_una;
+const u32 outstanding = exact->snd_nxt - exact->snd_una;
+const bool acceptable = (flags & TCP_ACK) && delta <= outstanding;
+if (acceptable) exact->peer_win = ntohs(th->window);
+if (acceptable && delta > 0) {
+    exact->snd_una = ack;
+    // Window growth follows in this lesson.
+}
+\end{lstlisting}
+
+把 \code{ack} 与 \code{snd\_una} 提升成 64 位后再相减，会在负差时得到另一种模数，结果就变了。这里利用的是 32 位无符号运算的回绕。若想用两点之间的差来定义顺序，还必须限制同时比较的序号跨度。恰隔一半序号空间的两个点，往两个方向走距离相同，无法仅靠这两个数字选出更新的一个。实际协议还需限制旧段的寿命和接受范围。
+
+\subsection{字段叫 cwnd，是否真的限制了发送}
+
+再看 \code{window} 的第三轮。每次只发送一个字节，确认后接收应用立刻读走，重复十二次。把发送量与窗口值放在两列里，很容易发现这个例子里二者的增长并不成比例。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r X@{}}
+\toprule
+累计确认字节 & 更新前 & 更新后 & 本次使用的分支 \\
+\midrule
+1 & 1460 & 2920 & 小于 16,384，加 1,460 \\
+2 & 2920 & 4380 & 同上 \\
+10 & 14600 & 16060 & 尚未越过阈值 \\
+11 & 16060 & 17520 & 更新前仍低于阈值 \\
+12 & 17520 & 17776 & 更新前已达到阈值，改加 256 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+本课发送分段上限是 1,400，增长常数却是 1,460。每一份推进确认号的 ACK 都会触发一次固定增量。再去搜 \code{cwnd} 的读取位置，原始 \code{sock\_send} 没有拿它做任何发送决策。\code{credit} 实验才把它作为上限的一部分。第一条实验结论是数字会变，第二条是原发送路径不读它。这两点都可以从源码独立核实。
+
+\begin{linuxbox}{把增长量与准许发送量分开读}
+对照 \href{https://www.rfc-editor.org/rfc/rfc5681.html}{RFC 5681} 中的慢启动和拥塞避免，再打开 \href{https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp_cong.c}{Linux 6.6 的 tcp\_cong.c}。从 \code{tcp\_reno\_cong\_avoid} 先看 \code{tcp\_is\_cwnd\_limited} 的早退条件，再找慢启动与加性增长如何使用已确认的量。最后看丢失反馈时的阈值调整。只有一个按 ACK 增长的变量，无法构成完整的 Reno。
+\end{linuxbox}
+
+\subsection{暂存三份确认，量一次真正的在途量}
+
+同步回环中，正常每次进入发送函数都会立即得到对端确认，下一轮在途量又是零。只看大文件的发送计数，未必能判断拥塞窗口有没有起作用。现在运行 \code{python3 scripts/book\_net.py flight}。客户端只写一次 4,200 字节，服务器有 8,192 字节空闲。握手完成后，暂存服务端生成的纯 ACK，数据照常交给接收者。读者可以先算一下，假设初始窗口 1,460 生效，除了第一段 1,400，还能再送多少？
+
+\begin{lstlisting}
+[flight] first=4200 held=3 flight=4200 received=4200 cwnd=1460
+[flight] released una=5201 flight=0 cwnd=5840
+[flight] rest=0 received=4200 una=5201
+
+[flight] first=1460 held=2 flight=1460 received=1460 cwnd=1460
+[flight] released una=2461 flight=0 cwnd=4380
+[flight] rest=2740 received=4200 una=5201
+\end{lstlisting}
+
+第一组只改交付时机。没有一份新的确认到达，原版仍连发三段，在途量已经达到 4,200，超过它自己记录的 1,460。第二组再加入上一节的发送限制。第一段以后只剩 60 字节额度，第二段用完，第三次准备发送时停下。此时两份确认已经由对端生成，但都还没有交给发送方。
+
+把暂存的确认按原顺序释放。确认号推进到 $1001+1460=2461$，在途量回到零。因为本课按推进确认的次数增加窗口，哪怕第二段只有 60 字节，窗口也会增长到 $1460+2\times1460=4380$。这已经容得下剩余的 2,740 字节。第二次写从上次返回的位置继续，最后双方都确认到 5,201。脚本逐字节比对 4,200 字节的内容。
+
+同一接收容量、同一消息、同一确认交付规则，两份实现分别在 4,200 和 1,460 停下。这个实验把“窗口值会变化”和“窗口会限制在途数据”分成了两项独立、可重现的观察。没有制造丢包，因而不能据此判断重传与拥塞恢复是否正确。

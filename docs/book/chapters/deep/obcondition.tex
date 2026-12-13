@@ -1,0 +1,22 @@
+\subsection{现场有两套 PC，八个位置各自回答什么}
+第一次看到停止画面，最容易把调试器箭头指向的内核代码行当成触发错误的位置。处理器正在执行异常处理代码，触发异常的那条用户指令地址则躺在保存帧里。下面按 Linux 的 \code{handle\_page\_fault} 入口整理。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+观察位置 & 回答的问题 & 何时值得怀疑 \\
+\midrule
+\code{\$pc} & 当前停在哪条内核指令 & 停在函数中段却按入口解释参数 \\
+\code{\$a0} & 函数第一条指令时传入的帧指针 & 已调用其他函数或已经执行寄存器搬移 \\
+\code{\$tp} & 完成内核入口切换后指向哪个任务 & 仍在用户态或切换尚未完成 \\
+\code{regs->epc} & 失败的用户指令在哪里 & 与用户程序的目标存储无关 \\
+\code{regs->badaddr} & 访问哪一个数据地址 & 既非 first 也非 second \\
+\code{regs->cause} & 存储页故障还是其他异常 & 原因不是 15 \\
+\code{regs->status} & 陷入前处于什么权限级 & SPP 显示来自监督态 \\
+\code{satp} & 当前翻译模式与根页号 & 跨进程套用了上一次停机的根 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+若调试器未列出 \code{satp}，可尝试通过 QEMU 的 \code{monitor info registers} 查看本次暂停的寄存器。用 GDB 读 \code{regs} 是按客体地址空间访问内核变量，前面监视器的 \code{xp} 则是按客体物理地址读取。先把手里的数标成用户 VA、内核 VA 或 PA，再选择命令。
+
+miniOS 使用同一套指令集，入口约定仍有差别。进 \code{trap\_dispatch} 时可以追 \code{TrapFrame}，进 \code{mm::do\_page\_fault} 时前三个参数已经是地址空间、故障地址和异常原因。若在那里把 \code{a0} 强转为保存帧，打印出来的每一个字段都值得怀疑。

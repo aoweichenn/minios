@@ -1,0 +1,62 @@
+--- a/kernel/init/kmain.cpp
++++ b/kernel/init/kmain.cpp
+@@ -1,3 +1,4 @@
++#include "events.hpp"
+ #include "arch/csr.hpp"
+ #include "arch/percpu.hpp"
+ #include "arch/sbi.hpp"
+@@ -155,7 +156,7 @@
+         kprintf("[phase1] stvec installed: 0x%016lx (PASS)\n", new_stvec);
+ 
+         // 2. Test synchronous exception handling via `ebreak`
+-        asm volatile("ebreak");
++        lab::check_frame();
+         if (arch::trap::breakpoint_count() == 1) {
+             kprintf("[phase1] Synchronous ebreak trap: PASS (count=%lu)\n",
+                     arch::trap::breakpoint_count());
+@@ -166,6 +167,7 @@
+ 
+         // 3. Test periodic S-Mode timer interrupts (wait up to ~200 ms for 5 ticks)
+         arch::timer::init();
++        lab::hold_timer();
+         arch::enable_irq();
+ 
+         u64 deadline = arch::read_time() + arch::timer::TIMEBASE_HZ / 5ULL;  // 200 ms
+@@ -173,6 +175,7 @@
+             arch::cpu_relax();
+         }
+         arch::disable_irq();
++        lab::loopback(hartid);
+ 
+         if (arch::timer::ticks() >= 5) {
+             kprintf("[phase1] Periodic timer IRQ: PASS (ticks=%lu)\n", arch::timer::ticks());
+--- a/kernel/arch/riscv64/trap/trap.cpp
++++ b/kernel/arch/riscv64/trap/trap.cpp
+@@ -1,3 +1,4 @@
++#include "events.hpp"
+ #include "arch/trap.hpp"
+ 
+ #include "arch/csr.hpp"
+@@ -76,12 +77,13 @@
+     if (is_irq) {
+         switch (code) {
+             case IRQ_S_TIMER:
++                lab::timer(tf);
+                 arch::timer::on_tick();
+                 break;
+             case IRQ_S_EXT: {
+                 u32 irq = drivers::plic::claim(cpu.hartid);
+                 if (irq != 0) {
+-                    kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
++                    lab::receive(tf, irq);
+                     drivers::plic::complete(cpu.hartid, irq);
+                 }
+                 break;
+@@ -94,6 +96,7 @@
+     } else {
+         switch (code) {
+             case EXC_BREAKPOINT: {
++                lab::breakpoint(tf);
+                 u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
+                 kprintf("[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu bytes)\n",
+                         tf->sepc, insn_len);

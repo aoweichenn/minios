@@ -1,0 +1,80 @@
+\section{给两个磁盘块做一次能重放的更新}
+\label{sec:walslot}
+
+设目录块 A 要指向新 inode，而块 B 负责记录这个 inode。两次普通写，无论先写哪一块，都能在中间停下来。下次启动若只知道其中一个块已改，无法凭空补出另一个块的新内容。预写日志（WAL）的做法是先把重建更新所需的信息放到另一个位置，再逐一搬回原位。为了看清它能保证什么，先拿两块完全可控的图案代替目录与 inode。
+
+\subsection{一份事务在内存里有几份副本}
+
+\code{begin\_tx} 取得全局日志锁，保存原中断状态，清零本次目标数。每次 \code{log\_write} 都把完整的 4,096 字节拷进日志自己的数组。实验重复使用同一个输入缓冲区，依次向块 70 登记 \code{0x33}、向块 71 登记 \code{0xaa}、向块 70 登记 \code{0x99}。如果这里只是保存指针，最后两个目标都会变成 \code{0x99}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c c X@{}}
+\toprule
+调用完成后 & 目标数 & 槽 0 & 槽 1 & 镜像内容的来历 \\
+\midrule
+第一次 A & 1 & 70 / 33 & 空 & 首次插入 \\
+第一次 B & 2 & 70 / 33 & 71 / aa & 新建第二份拷贝 \\
+第二次 A & 2 & 70 / 99 & 71 / aa & 找到相同目标，覆盖槽 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{MAX\_TX\_BLOCKS} 在 \code{fs/journal.hpp} 中是 8。先搜索相同目标，再检查容量。脚本另起一轮，先装满八个不同目标，登记第九个新目标得到失败，再覆盖第一个得到成功，最后主动 \code{abort\_tx}。如果调用者漏查第九个返回值，再执行提交，日志层没有依据知道上层原本需要九个块。
+
+\begin{lstlisting}
+[full] distinct=8 ninth=0 overwrite=1
+\end{lstlisting}
+
+\paragraph{整块覆盖的隐藏条件}
+假设块 35 里有两个 inode。第一次读出原块，修改槽 2 后登记。第二次又从原盘读块 35，修改槽 3 后登记。虽然事务里两次都登记成功，后一个完整镜像里只有槽 3 的变化。真正需要的是第二次从事务已经修改的副本继续编辑。去 \code{write\_disk\_inode\_wal\_locked} 看它从哪里取输入，再看 \code{mini\_create\_common} 在父目录需要扩充时会登记哪两个 inode。即使校验完全正确，也检测不出提交前就已经遗失的更新。
+
+\subsection{画出唯一一个日志槽}
+
+块 1 是日志自己的超级块。看 \code{commit\_tx} 里每一次 \code{write\_block} 的第一实参。事务头总在 $J+1$，数据从 $J+2$ 开始，提交记录在 $J+2+k$，其中 $J=1$，$k$ 为去重后的目标数。此处没有根据序号移动的写指针。本课保留了 32 块空间，但每次使用同一个起点。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\n/\v/\col in {0/1/超级块/SoftBlue,3/2/事务头/SoftBlue,6/3/A 镜像/SoftGreen,9/4/B 镜像/SoftGreen,12/5/提交记录/SoftAmber}{
+\draw[fill=\col,draw=NavyMid] (\x,0) rectangle ++(3,1);
+\node at (\x+1.5,.5) {\v};
+\node at (\x+1.5,1.38) {块 \n};
+}
+\node[kernnode,minimum width=2.9cm] (a) at (7.5,-1.9) {块 70，A};
+\node[kernnode,minimum width=2.9cm] (b) at (10.5,-1.9) {块 71，B};
+\draw[vecarrow] (7.5,0)--(a.north);
+\draw[vecarrow] (10.5,0)--(b.north);
+\node[align=right,anchor=east] at (5.5,-1.9) {检查点或重放\\均按头中目标号复制};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+最大事务会写到块 11。保留区有剩余不等于可以同时容纳另一份待恢复事务。如果提交记录已经可读、回填原位置失败，此时开始下一笔事务，下一次写头就可能毁掉上一笔的恢复入口。锁能阻止两笔事务同时改内存数组，却不能替上层决定失败之后能否继续接受更新。
+
+\subsection{不用内核代码，独立验一次 CRC}
+
+\code{TxHeader} 的前八个字节是两个 \code{u32}，然后是 64 位序号和八个 64 位目标号，合计 80 字节。实际只有两个目标，另外六个零仍然参加校验。头所在的 4 KiB 块剩下的 4,016 个字节不参加。接下来依次处理两份完整的数据镜像。\code{TxCommit} 本身不在这个输入串里。
+
+\begin{lstlisting}[language=Python]
+head = block(image, 2)
+a, b = block(image, 3), block(image, 4)
+magic, count, seq, *targets = struct.unpack_from("<IIQ8Q", head)
+record = struct.unpack_from("<IIQII", block(image, 5))
+crc = zlib.crc32(head[:80] + a + b)
+assert record == (0x5458434d, crc, seq, count, 0)
+\end{lstlisting}
+
+这张镜像取自第 5 次写失败后。头魔数为 \code{0x54584844}，序号 1，目标号依次为 70 和 71，校验输入恰好 8,272 字节，宿主算出 \code{0x7bc4a131}。读者可以只用 Python 拼出这份输入，不需要保存实验的临时磁盘。
+
+\begin{lstlisting}[language=Python]
+import struct, zlib
+h = struct.pack("<IIQ8Q", 0x54584844, 2, 1, 70, 71, *([0]*6))
+a, b = bytes([0x99])*4096, bytes([0xaa])*4096
+assert zlib.crc32(h+a+b) == 0x7bc4a131
+\end{lstlisting}
+
+内核按字节异或进寄存器，每个字节做八次右移，移出的低位为 1 时再异或 \code{0xedb88320}。初态全一，只有写入提交块时才整体取反。Python 的 \href{https://docs.python.org/3/library/zlib.html\#zlib.crc32}{zlib.crc32} 暴露的是可以继续传给下一次调用的校验结果。不能把内核中间未取反的寄存器值直接当成该接口的初值。
+
+\begin{labbox}{把坏数据与旧数据分开}
+脚本复制第 5 次写失败的镜像，翻转日志块 3 中偏移 123 的最低位，不修改头和提交记录。新启动中校验失败，返回 0、清头，两块原位仍为旧值。此例的原位都还没动。再对第 6 次失败的镜像做相同修改，实际读到 \code{99/22}。A 已经更新，拒绝重放没有办法恢复 A 的旧值。这里只保存新镜像，没有保存撤销信息。
+\end{labbox}

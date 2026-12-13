@@ -1,0 +1,83 @@
+\section{亲手算一次控制流合并}
+
+取一张八条指令的表，在两条路径上都计算出能送去右移的数。小输入经过 R2 再写到 R0，大输入直接把 R0 设成 48。多用一个临时寄存器，是为了让两条路径拥有不同的已赋值集合。先读图，再跑 \code{python3 scripts/book\_async.py meet}。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=5cm] (a) at (0,0) {0\quad R1 大于 47？};
+\node[usernode,minimum width=4.8cm] (b) at (-3.8,-1.6) {1\quad R2 取 R1};
+\node[usernode,minimum width=4.8cm] (c) at (-3.8,-2.95) {2\quad R0 取 R2};
+\node[usernode,minimum width=4.8cm] (d) at (-3.8,-4.3) {3\quad 跳过 4};
+\node[hwboxnode,minimum width=4.8cm] (e) at (3.8,-2.95) {4\quad R0 取 48};
+\node[kernnode,minimum width=5cm] (f) at (0,-5.9) {5\quad R0 右移四位};
+\node[kernnode,minimum width=5cm] (g) at (0,-7.25) {6\quad 选桶加一};
+\node[graynode,minimum width=5cm] (h) at (0,-8.6) {7\quad 返回 R0};
+\draw[vecarrow] (a)--node[above left]{否}(b);
+\draw[vecarrow] (a)--node[above right]{是，位移 3}(e);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--node[below left]{R0、R1、R2}(f);
+\draw[vecarrow] (e)--node[below right]{R0、R1}(f);
+\draw[vecarrow] (f)--(g);
+\draw[vecarrow] (g)--(h);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{每个位置都要有自己的入口状态}
+
+用一个整数表示寄存器集合，第 $i$ 位为一表示对应的 Ri 已确定赋值。入口只有 R1，掩码为二进制 010，十进制 2。到达编号 3 的路径已经定义 R0、R1、R2，掩码为 7。编号 4 直接从 0 过来，入口仍是 2，出口是 3。两条路径都能到 5，但只有一条定义过 R2。
+
+若问题是“有哪条路径可能赋过值”，取并集，得到 7。若要允许在编号 5 安全使用某个值，必须在每一条到达路径上都有定义，取交集，$7\mathbin{\&}3=3$。对于这里的 R0，虽然两边算出的数不同，两边都赋过值已经足够。这个分析只追踪是否定义，不企图证明数值相同。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u32 in[8]{2};
+bool seen[8]{true};
+auto edge = [&](usize to, u32 mask) {
+    KASSERT(to < 8, "target");
+    in[to] = seen[to] ? (in[to] & mask) : mask;
+    seen[to] = true;
+};
+\end{lstlisting}
+\end{minipage}\par
+
+\code{seen} 解决了一个很小却决定成败的问题。“还没有前驱送来过状态”和“已有可达前驱，但没有任何寄存器能确定赋值”是两种状态。若所有 \code{in} 一开始都是零，对第一条边也直接求交，所有信息都会被零抹去。第一条到达边负责初始化集合，以后再逐条取交。入口的 \code{seen[0]} 要单独置真。
+
+\subsection{怎样用一趟正向扫描得到正确的交集}
+
+这里所有边都由小编号指向大编号，因此按指令编号从小到大就是拓扑顺序。扫描到位置 $i$ 时，它的所有可达前驱都已处理过。不需要反复迭代。对已到达的位置，先检查所读的寄存器，再更新输出集合，最后向后继传播。条件分支送两份，无条件分支只送目标，退出不送任何一份。若以后允许向后跳转，这个一次扫描的理由就消失了。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r l X@{}}
+\toprule
+PC & 入 & 出 & 发往 & 逐行复算 \\
+\midrule
+0 & 2 & 2 & 4、1 & 两条路径都继承输入 R1 \\
+1 & 2 & 6 & 2 & 新增 R2，即加上位值 4 \\
+2 & 6 & 7 & 3 & 读取 R2，定义 R0 \\
+3 & 7 & 7 & 5 & 第一次送到 5，暂存 7 \\
+4 & 2 & 3 & 5 & 第二次送到 5，用 3 更新交集 \\
+5 & 3 & 3 & 6 & R0 确定有值，可右移 \\
+6 & 3 & 3 & 7 & 读取 R0，对应桶加一 \\
+7 & 3 & 3 & 无 & 返回 R0，结束路径 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+探针为这张表用到的指令子集实现了上述检查，结构约束仍先交给原版 \code{verify}。它把八行入口、出口掩码逐一输出，主机端与表格逐项比较。它没有替换内核的验证器，也没有覆盖全套算术指令。若要推广到全部操作，首先要补齐上节读写集合表，再讨论整数范围等更细的属性。
+
+\subsection{通过所有赋值检查，为什么还会分错桶}
+
+这张表第一版在编号 4 写的是 47。这个数正好是上一个区间的最大值，写下它很容易。控制流、寄存器定义、跳转范围和退出条件全部正确，实际执行时却有 $47\mathbin{\mathrm{div}}16=2$。输入从 48 开始应当进桶 3，走这条路径的却全进了桶 2。
+
+实验额外遍历 0 到 255，每次把 \code{exec} 的返回值同独立表达式 \code{x > 47 ? 3 : x / 16} 比较。把第 4 项改成 48 后，每次比较通过，最终记录是下面这行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+diamond 16/16/16/208
+\end{lstlisting}
+\end{minipage}\par
+
+对前 48 个值，三个桶各收 16 个。余下 $256-48=208$ 个值只到最后一桶。穷举覆盖了一个字节能表示的全部输入。要把结论推广到整个 64 位无符号范围，还要看分支谓词。大于 47 的任何数都先被替换成同一个 48，后面的计算不再依赖原数。这个额外推理使得对长尾的论证不依赖抽到多大的样本。

@@ -1,0 +1,22 @@
+\section{让处理线程在文件系统里睡一会儿}
+\subsection{队列空闲和处理者空闲}
+\code{sqpoll\_worker} 的循环不长。先检查停止标志，再调用 \code{process\_sq}。如果没有处理任何请求，就主动让出 CPU。有请求时，它会顺着普通文件操作继续执行。若文件操作需要等待，整个工作线程也会在里面睡眠。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+head = sq_head.load(Relaxed);
+tail = sq_tail.load(Acquire);
+if (head == tail) break;
+local = sqes[head & mask];
+sq_head.store(head + 1, Release);
+result = execute_sqe(ring, local);
+push_cqe(ring, local.user_data, result);
+\end{lstlisting}
+\end{minipage}\par
+这里只保留一张未被取消的请求。直到第四行才把描述复制完整。第五行就归还了 SQ 槽。若此后处理者阻塞，SQ 可能已经空，CQ 也还是空，处理者的栈上却握着一个活请求。盯着两个队列的长度无法区分它与完全空闲。
+
+把正常运行中的已接收而未领取总数记为 $U$，当前 SQ 中的项数记为 $S$，CQ 项数记为 $C$。单个串行处理者从推进 SQ 头到公布 CQ 尾之间，最多藏着一份请求，记为 $I\in\{0,1\}$。在同一个停点没有别的状态转移时，
+\[
+ U=S+I+C.
+\]
+这条式子把取消项也当作要产生结果的请求。若引入多工作线程、跳过成功通知、批量摘取或销毁时丢弃，就必须分别修改中间项和计数口径。即使只用一条工作线程，跨时刻读取三个变量也不自动构成同一瞬间的快照。

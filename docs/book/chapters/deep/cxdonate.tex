@@ -1,0 +1,16 @@
+\subsection{捐赠的第一拍到底改变什么}
+\code{donate} 用一个真实的等待者。单核上，启动线程 L 把基础和当前权重都设为 256，拿 X，创建权重 4096 的 H，然后主动让出。切到 H 的栈后，L 被放回就绪队列。H 到达 \code{lock} 才发现 X 已被占用。请在读输出前猜一次，L 此刻的截止增量是 8192 还是 512？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py donate
+queued_deadline_delta=8192 boosted_tick=256 normal_tick=4096 base=256
+\end{lstlisting}
+\end{minipage}\par
+L 入队时使用的仍是 256，故两拍增量为 $2K/256=8192$。H 随后改变了 L 的权重，却没有回到 \code{enqueue\_locked} 重算已经保存的截止值。等 H 睡下、L 再次上场，读出的 \code{vdeadline-vruntime} 还停在 8192。
+
+探针在关本地中断的控制段内，先直接调用一次 \code{on\_timer\_tick}，释放 X，再直接调用一次。第一次 $K/4096=256$，第二次 $K/256=4096$。这两拍用于检查调度记账函数采用哪个字段，不能用来推断硬件定时器过了多长时间。H 要等 L 让出后才能运行，随后由 L 回收。
+
+\begin{pitfallbox}{同一任务可以同时携带新旧两套信息}
+若 L 还在队列中，第二遍扫描加权平均时读到的可能是新权重，第三遍比较的却是按旧权重保存的截止值。写出“提权后立刻提前被选中”之前，需要再证明它合格、截止值也更早，并且调度器有机会重新选人。这个单等待者实验没有测到那些条件。
+\end{pitfallbox}

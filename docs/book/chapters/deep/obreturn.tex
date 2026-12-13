@@ -1,0 +1,22 @@
+\subsection{返回原 PC 与跳到下一条有什么区别}
+本例中的匿名路径持有 \code{mm->lock}。分配失败时直接返回失败。若拿到了数据页，建映射却失败，代码先归还这张数据页。只有建表成功，才调用 \code{vmscan::rmap\_add}，执行 \code{sfence\_vma\_addr}，递增 \code{demand\_faults} 和 \code{rss\_pages}，再返回成功。这里能确认的是数据页释放点。若还想证明多级页表分配中途失败没有留下空表，需要另查 \code{sv39} 的分配与销毁路径。
+
+成功返回时，\code{trap\_dispatch} 的缺页分支直接跳出，不给帧中的 \code{sepc} 加四。汇编从帧恢复 \code{sepc}、用户栈和通用寄存器，按来自用户态的路径重设 \code{sscratch}，最终 \code{sret}。此时第一条 \code{sd} 再次以原有地址和原有操作数执行。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+ & \code{ecall} 请求映射 & 首次 \code{sd} 遇到缺页 \\
+\midrule
+陷入时还缺什么 & 需要内核承办用户请求 & 缺少允许此次存储的翻译 \\
+内核成功做了什么 & 返回映射起点，已完成调用 & 准备物理页和权限，存储仍待执行 \\
+恢复目标 & \code{syscall.cpp} 中前进四字节 & 恢复原 PC，允许指令重试 \\
+若做反了 & 可能再次申请新区域 & 该次存储被悄悄跳过 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+
+\begin{pitfallbox}{为什么强调本核}
+本次客体只有一个 hart。改变 PTE、在本核执行地址级翻译同步、让另一核停止使用旧权限，是三个可以分开验证的动作。若讨论共享地址空间的权限收紧，回到前面的跨核实验，重新核对目标 CPU 集合、通知与确认。这个单核样本无从给出远端确认的证据。
+\end{pitfallbox}

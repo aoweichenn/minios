@@ -1,0 +1,117 @@
+\section{块 70 的一次往返，谁在改哪段内存}
+
+刚才的文件访问可能同时引出目录读、位图写和日志更新。要观察设备协议，暂时绕开文件系统。\code{dma} 实验只对一张空的 4 MiB 镜像发五组写后读。每轮把块 70 的所有字节填成轮号，写完清空调用者的数组，再请求读回，逐字节核对。没有挂载文件系统，实验盘上的 70 没有别的主人。
+
+\subsection{先分清三套地址}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+地址所在的空间 & 例子 & 解释者 \\
+\midrule
+磁盘 & 块号 70，起始扇区 560 & 设备请求头中的 sector 以 512 字节为单位 \\
+客户机内存 & 数据区基地址 $D$ & 描述符告诉设备到何处读取或写入 4,096 字节 \\
+外设寄存器 & \code{g\_mmio\_base + 0x50} & 处理器执行一次 MMIO 写，通知 0 号队列 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+$70\times4096=286720$ 是宿主镜像文件的字节偏移。它不是设备要访问的 RAM 地址。\code{g\_desc[1].addr} 放的是内存地址 $D$，\code{g\_req\_hdr->sector} 放的是 560，通知寄存器里写的值却是 0。若调试时只看到一次写零，回头去读队列，那里才有这次请求的内容。
+
+\code{init} 每隔 \code{0x1000} 扫描一个 MMIO 槽，核对 magic、设备号 2 和支持的版本。本次测试中 QEMU 报告 v1。找不到设备时标签还会分配 512 个内存块作为替代。那条路径只需 \code{memcpy}，可以让简单文件访问成功。实验同时检查发现消息、真实 VirtIO 标志与 1,024 块容量，避免把替代路径当成队列实验。
+
+\subsection{从两次 Buddy 分配还原队列}
+
+第一次 \code{alloc\_pages(1)} 返回两页连续内存，记起点为 $Q$。第二次同样分配两页，记为 $D$。这里的参数 1 是阶数，对应 $2^1$ 页。队列与数据区不要求彼此相邻。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\y/\w/\col/\lab in {
+0/0/3.4/SoftBlue/描述符表 128 B,
+3.4/0/3.6/SoftGreen/可用环 20 B,
+7/0/6.8/SoftAmber/完成环 68 B,
+0/-2.1/7/SoftGreen/数据区 4096 B,
+7/-2.1/3.4/SoftBlue/请求头 16 B,
+10.4/-2.1/3.4/SoftAmber/状态字节}{
+\draw[draw=NavyMid,fill=\col] (\x,\y) rectangle ++(\w,.85);
+\node at (\x+\w/2,\y+.425) {\lab};
+}
+\node[anchor=west] at (0,-.36) {$Q$};
+\node[anchor=west] at (3.4,-.36) {$Q+128$};
+\node[anchor=west] at (7,-.36) {$Q+4096$};
+\node[anchor=west] at (0,-2.46) {$D$};
+\node[anchor=west] at (7,-2.46) {$D+4096$};
+\node[anchor=west] at (10.4,-2.46) {$D+4160$};
+\end{tikzpicture}
+\end{adjustbox}
+
+{\small 按本课结构体计算。各段按用途画出，省略空隙，位置以标注的字节偏移为准。}
+\end{center}
+
+一个描述符包含 8 字节地址、4 字节长度、2 字节标志和 2 字节后继编号。队列长度为 8，所以表长 $8\times16=128$。可用环有两个 16 位字段和八个 16 位槽，完成环有两个 16 位字段和八对 32 位的 id、len。v1 驱动把队列页号 $Q\gg12$ 写给设备，并用 4 KiB 对齐把完成环放到第二页。
+
+在这条使用恒等映射的路径中，代码把指针直接转成 \code{paddr\_t}。若地址空间改变，内核能解引用的地址是否仍是设备可使用的地址，需要重新回答。仅给一个整数换类型不会建立映射。
+
+\subsection{读盘时，为什么要把数据段标成 WRITE}
+
+从设备的方向读 \code{DESC\_F\_WRITE}。它为 1 表示设备可以向该段写入。\code{NEXT} 的位值为 1，\code{WRITE} 的位值为 2。把每次 I/O 都画成三段，先填方向，再把位值相加。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l c c X@{}}
+\toprule
+描述符 & 指向 & 写盘 flags & 读盘 flags & 原因 \\
+\midrule
+0 & 请求头 & 1 & 1 & 设备读取命令和扇区，继续到 1 \\
+1 & 4 KiB 数据 & 1 & 3 & 写盘时设备读取 RAM，读盘时设备写 RAM，继续到 2 \\
+2 & 状态 & 2 & 2 & 设备回填结果，无后继 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+写盘前，CPU 已从调用者数组拷贝一份到 \code{g\_dma\_buf}。读盘成功后，CPU 又要从这块中转区拷回调用者数组。设备能通过 DMA 访问内存并不自动消除这些拷贝。固定中转区让请求的地址与生命周期很容易管理，代价是每次都多搬一页，而且全局只有一套请求头、数据和状态。
+
+\subsection{用第九个请求区分槽位、计数和链头}
+
+\begin{lstlisting}
+python3 scripts/book_storage.py dma
+[ring] avail=1 slot=0 head=0 flags=1 sector=560 used=1 id=0 status=0
+[ring] avail=2 slot=1 head=0 flags=3 sector=560 used=2 id=0 status=0
+...
+[ring] avail=8 slot=7 head=0 flags=3 sector=560 used=8 id=0 status=0
+[ring] avail=9 slot=0 head=0 flags=1 sector=560 used=9 id=0 status=0
+[ring] avail=10 slot=1 head=0 flags=3 sector=560 used=10 id=0 status=0
+\end{lstlisting}
+
+探针在观察到完成之后打印。第九次请求发出之前，可用计数为 8，因此驱动用 $8\bmod8=0$ 选槽，向槽内填入链头编号 0，然后才把计数改为 9。完成项中的 id 又是 0，指回同一条链。第八次的槽号是 7，链头却同样是 0，正适合用来检查自己是否混淆了这两个量。
+
+\code{idx} 本身是 16 位无符号数，走完 65,536 次才回到同一数值。环槽每 8 次就重用。本实验观察到的是槽位复用。驱动每次都等到前一请求完成才允许下一次进入，所以它能只比较新旧完成计数是否相等，直接认领那一份状态。若同时提交两条链，一次轮询可能看到计数推进两格，简单地用最新计数覆盖旧计数会漏掉中间的一项。
+
+\paragraph{最后一个没有出现在队列里的请求}
+五轮后再读块 1,024。总块数为 1,024，合法范围到 1,023。\code{read\_block} 在进队列前拒绝它，完成计数仍为 10。宿主程序还会检查整块 70 都为 5。前一个断言检查边界，后一个检查设备确实把最后一份数据写到了预定的镜像位置。
+
+\subsection{在汇编和设备协议之间标出三道边界}
+
+\begin{lstlisting}[language=C++]
+g_avail->ring[g_avail->idx % QSIZE] = 0;
+arch::fence_iorw_iorw();
+g_avail->idx = static_cast<u16>(g_avail->idx + 1);
+arch::fence_iorw_iorw();
+mmio32(REG_QUEUE_NOTIFY) = 0;
+
+while (g_used->idx == g_last_used_idx) {
+    arch::cpu_relax();
+}
+arch::fence_iorw_iorw();
+g_last_used_idx = g_used->idx;
+\end{lstlisting}
+
+第一道边界分隔“填好描述符和环槽”与“公开新计数”。设备即使已经在观察队列，也要先有完整内容可以消费。第二道边界分隔“公开新计数”与“通知设备”。否则设备受通知后看见旧计数，可能以为没有工作。完成方向上，驱动先观察设备推进的计数，再检查状态、读取数据。这个顺序依赖双方都按协议发布。
+
+把 \code{arch/csr.hpp} 和这段代码并排读。\code{cpu\_relax} 是带 memory 破坏描述的空内联汇编，会影响编译器对内存访问的安排，自己并没有发出一条等待设备的硬件指令。\code{fence\_iorw\_iorw} 则包含实际的 \code{fence iorw, iorw}。两者都不能让磁盘中的易失缓存变成非易失介质。
+
+\begin{pitfallbox}{把队列长度改大能增加并发吗}
+\code{read\_block} 与 \code{write\_block} 在持有 \code{g\_blk\_lock} 时一路轮询到完成。单份请求状态、固定链和锁都没有变化，仅增加环槽不会多出第二个在途请求。要支持并发，至少要有独立请求存储、描述符分配与归还、从完成 id 到等待者的映射，以及设备超时后的处理。现有轮询没有超时，设备停滞时持锁的 CPU 也无法向前走。
+\end{pitfallbox}
+
+协议核对可直接读 OASIS 的 \href{https://github.com/oasis-tcs/virtio-spec/blob/master/split-ring.tex}{Split Virtqueues} 与 \href{https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/blk/description.tex}{Block Device}。前者规定队列内的信息交换，后者给出命令、扇区与状态的含义。本次只实测 QEMU 报告的设备配置。

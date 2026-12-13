@@ -1,0 +1,25 @@
+\subsection{第二个窗口，登记好了却还在运行}
+把释放时刻向后移。H 已经挂好节点，第二次检查仍发现 X 忙。就在它准备执行 \code{schedule\_sleep} 时，L 释放 X。若唤醒者无条件向调度器追加 H，可能让别的 CPU 接手一条还在运行的栈。若什么都不做，H 又会按旧状态睡去。
+
+\code{early} 直接使用同一套调度原语，在当前栈上依次调用它们，检查这个特定排列。它没有创建第二个互斥锁持有者。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+prepare_to_wait(wq, &e);
+wq.wake_all();
+schedule_sleep();
+finish_wait(wq, &e);
+\end{lstlisting}
+\end{minipage}\par
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+registered=1 wake_state=0 on_cpu=1 on_rq=0 detached=1
+running=1 switches=0
+\end{lstlisting}
+\end{minipage}\par
+\code{prepare\_to\_wait} 先建立“若条件仍不成立，我打算睡”的状态。\code{wake\_all} 将普通节点摘掉，在等待队列锁外唤醒。\code{wake\_up\_task} 在状态锁下把 Sleeping 改成 Runnable，枚举值恰为零。它发现 \code{on\_cpu} 仍为真，于是没有追加。随后 \code{schedule\_sleep} 再查，发现已经无须睡眠，把状态恢复为 Running，切换总数不变。
+
+\begin{labbox}{为什么还需要最后一句}
+在第一种排列中，复查获锁时可能根本没发生对自己节点的摘除。第二种排列中，唤醒者已经摘完。\code{finish\_wait} 先检查节点是否仍挂着，再恢复任务状态。两种路径最终都要确保，函数返回后没有队列还保存着这个局部变量的地址。
+\end{labbox}

@@ -1,0 +1,67 @@
+\section{销毁环时，工作线程停在哪一句}
+
+服务停止接收新请求，最后一条日志已提交。此时调用 \code{uring\_destroy}，最后那条日志一定在文件里吗？沿着函数里三步操作读下去，先写停止标志，再按 PID 等待轮询线程，最后 \code{delete ring}。普通模式没有工作线程，前两步都跳过。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (ring->sqpoll_enabled) {
+    ring->sqpoll_stop.store(true, lib::MemoryOrder::Release);
+    sched::wait_pid(ring->sqpoll_pid);
+}
+delete ring;
+\end{lstlisting}
+\end{minipage}\par
+
+实验 \code{stop} 每轮都先截断同一路径，提交 \code{ok} 两个字节。让 \code{File} 的持有者活到销毁之后，检查 inode 长度，再关闭文件。正在被写的数组也一直留在测试栈上。这样能把“请求是否执行”与“所指对象是否还活着”分开。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+stop mode=0 size=0
+stop mode=1 size=0
+stop mode=2 size=2
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+模式 & 关闭前动作 & 文件长度的由来 \\
+\midrule
+0 & 普通环直接销毁 & 还没调用 \code{process\_sq}，描述符跟着数组一起释放 \\
+1 & 轮询环直接销毁 & 在这次单核调度顺序下，工作线程首次检查时已经看见停止标志 \\
+2 & 轮询环等到并领取结果 & 领取编号 90 且结果为 2 后再销毁，执行已经结束 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+模式 1 最能说明测试前提的重要性。创建线程之后，在本次无时钟抢占的窗口里，测试线程连续提交并设置停止标志。轮询线程等到 \code{wait\_pid} 让出时才运行。四核上它可能已经执行完写入，或者正在处理队列。此时观察到文件长度 2 同样符合代码。对使用者有意义的保证来自模式 2 里的完成确认。
+
+\subsection{为什么写了停止位还要等 PID}
+
+回看 \code{kernel/sched/sched.cpp} 里的 \code{wait\_pid}。在任务链上找到目标之后，回收路径同时检查状态为 \code{Zombie} 和 \code{on\_cpu} 已经清零。线程标记退出时仍可能在当前 CPU 上运行最后几条切换指令，它需要自己的栈。等到调度路径确认离开，才可以摘链、释放内核栈、删除任务结构。环的内存又要活得比最后一次工作线程访问更久。
+
+停止标志的 Release/Acquire 让线程在检查时能够接收停止请求。它没有向管道的 \code{poll\_wq} 发出一次唤醒，也没有替 CQ 消费者推进头。若轮询线程正卡在这两处，等待线程反复 \code{yield} 并不能让它执行到下一次检查。关闭顺序需要从阻塞条件倒推。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (a) at (0,1.5) {停止新提交};
+\node[hwboxnode] (b) at (5.3,1.5) {维持读写对端的进度};
+\node[kernnode] (c) at (11,1.5) {继续领取 CQE};
+\node[kernnode] (d) at (11,-.6) {在途数归零};
+\node[hwboxnode] (e) at (5.3,-.6) {停止并等待线程};
+\node[usernode] (f) at (0,-.6) {释放环与资源};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (e)--(f);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+这是一种等待已提交工作全部结束的关闭协议。若服务允许丢弃部分工作，接口还要明确哪些已接收请求会收到取消结果、谁负责卸下文件引用、哪些写入已经发生。实验没有提供抢占任意文件操作的取消机制。
+
+\begin{pitfallbox}{读到文件长度 2，能否拔掉电源}
+实验观察的是内存中的 inode，并且路径在 \code{/tmp} 下。\code{IORING\_OP\_FSYNC} 也只是把 \code{fs::fsync} 的布尔返回转换为 0 或 $-1$。本课 VFS 对缺少同步回调的情况直接返回成功。判断掉电后能读到什么，必须继续检查实际文件系统、块设备和恢复过程。第 12 章要把这些条件一项项落到盘面上。
+\end{pitfallbox}

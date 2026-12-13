@@ -1,0 +1,31 @@
+\section{从两条指令找回问候语的第一个字节}
+
+读 \code{hello.cpp} 可以看到第一次 \code{uprintf} 的格式串。现在合上源码，只给你下面四条指令。第三条在准备一个参数，第四条调用格式化函数。前两条从哪里取得第一个参数？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+40000020: 00001517   auipc a0, 0x1
+40000024: 3ad50513   addi  a0, a0, 0x3ad
+40000028: 8626       mv    a2, s1
+4000002a: 066000ef   jal   0x40000090
+\end{lstlisting}
+\end{minipage}\par
+
+\code{auipc} 以自身地址为基准，给它加上左移 12 位的立即数。先得到 \code{0x40001020}。后继 \code{addi} 再加有符号的低 12 位，本例为正的 \code{0x3ad}。于是 \code{a0} 等于 \code{0x400013cd}。若第一步错用下一条指令的 PC，结果会多四个字节。
+
+\subsection{转换为真正可以读取的文件偏移}
+
+在 \code{segments} 输出中找 \code{hello} 的第二个装载段。它从虚拟地址 \code{0x40001000} 开始，文件起点为 \code{0x2000}，文件数据长 \code{0x443}。目标在段内的偏移为 \code{0x3cd}，小于 \code{0x443}。所以可以直接读 ELF 的 \code{0x23cd}。脚本还从另一方向搜索完整的字符串前缀，给出同一偏移。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+1b 5b 31 3b 33 36 6d 5b 68 65 6c 6c 6f 2e 65 6c
+\end{lstlisting}
+\end{minipage}\par
+前七字节是设置终端颜色的转义序列，接下来才是左方括号和 \code{hello.el}。串口上第一个可见字符与内存中的第一个字节不同。把这个结果和第 13 章的终端重绘放在一起看。
+
+\subsection{还没有链接时，那两个立即数在哪儿}
+
+打开 \code{user\_hello.o} 的带重定位反汇编。\code{.text.entry} 偏移 \code{0x20} 的 \code{R\_RISCV\_PCREL\_HI20} 指向字符串符号，\code{0x24} 的 \code{R\_RISCV\_PCREL\_LO12\_I} 指回标记高位指令的位置。低位项需要知道它与哪一条 PC 相对计算配对。未修补的低位为零，反汇编器甚至会把这条加零指令显示成 \code{mv}。
+
+再算一个负低位的例子。若目标相对高位指令的距离为 \code{0x1f80}，低 12 位 \code{0xf80} 在有符号加法中代表 $-128$。高位必须取 2，才能得到 $8192-128=8064$。先将距离加 \code{0x800} 再算术右移 12 位可以实现这种进位。对照\href{https://riscv-non-isa.github.io/riscv-elf-psabi-doc/}{RISC-V ELF ABI 的 PC 相对重定位说明}。本例还可看到目标文件里的一对调用指令在最终程序中缩成一条 \code{jal}，后续指令偏移也随之改变。

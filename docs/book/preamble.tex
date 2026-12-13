@@ -3,7 +3,7 @@
 % ============================================================================
 
 \usepackage[a4paper, top=22mm, bottom=22mm, left=20mm, right=20mm]{geometry}
-\usepackage{xcolor}
+\usepackage[table]{xcolor}
 \usepackage{amsmath, amssymb}
 \usepackage{booktabs, tabularx, longtable, array, multirow}
 \usepackage{enumitem}
@@ -12,6 +12,8 @@
 \usepackage{adjustbox}
 \usepackage{float}
 \usepackage{caption}
+% Permit an extra line break around long identifiers in bilingual paragraphs.
+\setlength{\emergencystretch}{3em}
 
 % Color Palette (Modern Technical Monograph)
 \definecolor{NavyDark}{HTML}{0F172A}
@@ -127,7 +129,7 @@
     urlcolor=AccentBlue,
     bookmarks=true,
     bookmarksnumbered=true,
-    pdftitle={minios 现代操作系统内核渐进式实战讲义（RISC-V 64 / C++20）},
+    pdftitle={深入理解 minios 现代操作系统内核},
     pdfauthor={minios Project}
 ]{hyperref}
 
@@ -169,9 +171,10 @@
 % Pedagogical Callout Boxes (tcolorbox)
 \usepackage[most]{tcolorbox}
 \tcbuselibrary{breakable, skins}
+\tcbset{bookflow/.style={breakable}}
 
 \newtcolorbox{hwbox}[1]{
-    enhanced, breakable,
+    enhanced, bookflow,
     colback=SoftBlue, colframe=AccentBlue,
     coltitle=white, fonttitle=\bfseries\sffamily\small,
     title={硬件与体系结构零基础图解 · #1},
@@ -180,7 +183,7 @@
 }
 
 \newtcolorbox{pitfallbox}[1]{
-    enhanced, breakable,
+    enhanced, bookflow,
     colback=SoftRed, colframe=BorderRed,
     coltitle=white, fonttitle=\bfseries\sffamily\small,
     title={真实工程踩坑复盘 · #1},
@@ -189,7 +192,7 @@
 }
 
 \newtcolorbox{linuxbox}[1]{
-    enhanced, breakable,
+    enhanced, bookflow,
     colback=SoftGreen, colframe=BorderGreen,
     coltitle=white, fonttitle=\bfseries\sffamily\small,
     title={真实 Linux 6.x 内核源码对照 · #1},
@@ -198,7 +201,7 @@
 }
 
 \newtcolorbox{labbox}[1]{
-    enhanced, breakable,
+    enhanced, bookflow,
     colback=SoftAmber, colframe=BorderAmber,
     coltitle=DarkAmber, fonttitle=\bfseries\sffamily\small,
     title={动手实验、GDB 观察与思考题 · #1},

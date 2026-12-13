@@ -1,0 +1,40 @@
+\section{一份打包产物和两次可核验的启动}
+
+到这里，内存和传输路径已经分别试过。把它们合在一起时，要区分“准备让虚拟机使用的配置”和“这次启动真正发现的设备”。前者可以读配置文件，后者需要看启动日志和盘上留下的内容。
+
+\subsection{UTM 包里装了什么}
+
+在装有本项目打包工具的 macOS 环境中，可以单独运行 \code{python3 scripts/book\_scale.py bundle}。脚本在临时的 \code{lesson-10} 副本里执行 \code{make utm}，构建启用交互模式的内核，再调用 \code{scripts/make\_utm.sh}。它逐项读取生成的 \code{config.plist}，并把包里内核的所有字节与刚构建的 ELF 比较。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+检查对象 & 期望看到的结果 \\
+\midrule
+系统配置 & 架构 \code{riscv64}，目标 \code{virt}，8 个虚拟处理器，内存字段 8,192 MiB \\
+驱动器列表 & 先列出内核 \code{kernel.elf}，再列出 \code{disk.img} \\
+\code{Data/kernel.elf} & 与本次生成的 \code{build/kernel.elf} 一致 \\
+\code{Data/disk.img} & 逻辑长度为 68,719,476,736 字节 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+原打包脚本会重建指定目录，构建目标会清理 \code{build}。不要把运行中要长期保留的数据只留在这个目录里。这里仅检查包内容，没有通过 UTM 图形界面导入或启动它。下面直接使用 QEMU，让主机脚本能够在第一次退出以后读盘，再把原盘交给第二次启动。
+
+\subsection{读两份来自不同内存实例的记录}
+
+\code{python3 scripts/book\_scale.py large} 选择 \code{lesson-11} 的原版非交互内核，启用 8 核、8 GiB 和 \code{virtio-blk-pci}。两次都要求八个 hart 上线、发现 16,777,216 个块、完成系统自测并退出。第一次由空盘开始，第二次不再截断文件。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[mm] Buddy ready: total=2097152 pages, managed=2071965 pages (8093 MiB free)
+[smp] Online CPUs: 8 / 8 (boot hart=4)
+[virtio-blk] Found VirtIO-PCI 1.0 at bus 0 dev 0x01 (16777216 blocks = 67108864 KiB)
+root=43:0 dir=299 marker=43:128 data=300 bytes=19
+host allocated bytes 2375680
+\end{lstlisting}
+\end{minipage}\par
+
+最后两行由主机端生成。启动 hart 编号并不固定，第二次可能换成另外一个。磁盘统计里 \code{st\_size} 是应用可寻址的长度，实验用 \code{st\_blocks} 乘 512 估算这次主机文件实际分配的空间。这里是 2,375,680 字节，会受宿主文件系统和已写范围影响。稀疏镜像中尚未实际分配空间的区域也可以读出零。日后写满整个虚拟盘，仍然需要相应的宿主存储预算。
+
+第二次挂载报告 \code{replayed 0 WAL tx}，并从 \code{/mnt/boot\_marker.txt} 读回 \code{minifs-persisted-ok}。这组实验通过完整重启排除了第一轮页缓存碰巧命中的解释。它还没有模拟未完成的事务。先把盘面读懂，后面才能解释在哪些写入之间停止会改变重启结果。

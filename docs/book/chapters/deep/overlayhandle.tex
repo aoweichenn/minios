@@ -1,0 +1,81 @@
+\section{从联合目录打开的旧文件，会读到后来创建的新文件吗}
+
+在 \code{names} 实验的前半段，两个名字都删掉了，已经打开的 File 还能读到 DE。现在换一个文件系统，重复相同的问题。\code{/lower} 与 \code{/upper} 都在根 \code{tmpfs} 上。只有从 \code{/overlay} 进入时才应用联合视图规则。实验直接向 \code{/lower/test} 写入初始内容，这也说明所谓只读下层是这条访问路径的约定。
+
+\subsection{用一个字节检验整份复制}
+
+下层文件共 513 字节，最后一个是 z，其余为 x。从 \code{/overlay/test} 先打开一个读者，再打开一个编辑者，两个 File 都指向同一个联合视图 inode。此刻上层还没有同名文件。编辑者只把偏移 511 的一个字节改成 Y，不传 \code{O\_TRUNC}。比较两层以及旧读者从偏移 510 开始的三个字节。
+
+\begin{lstlisting}
+[copy] lower=xxz upper=xYz prior=xYz
+\end{lstlisting}
+
+为什么选 513？\code{copy\_up} 的栈缓冲区只有 512 字节。第一次读满 512，第二次只读一个 z，第三次遇到 EOF。编辑者覆盖的是第一次复制的最后一个字节。若代码忘了处理短读，z 会消失。若写入落在下层，第一个结果就会变化。若读者始终绑定原来的下层对象，最后一个结果就会是 xxz。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X X@{}}
+\toprule
+时点 & 下层 test & 上层目录 & 从联合视图重新查找 \\
+\midrule
+初始 & 末尾 xxz & 空 & 回退下层 \\
+改一个字节 & 末尾 xxz & test 末尾 xYz & 采用上层 \\
+删除 & 末尾 xxz & 只有 \code{.wh.test} & 白化标记使查找失败 \\
+同名创建 & 末尾 xxz & 删除标记，创建内容为 Q 的 test & 采用新上层文件 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+查找过程先看白化标记，再看上层，最后回退下层。删除时如果下层仍有这个名字，只删除上层会使旧内容重新出现。\code{ovl\_unlink} 因此创建标记，\code{ovl\_create} 在同名新建时再移除标记。这一套过程管理的是名字在联合视图里是否可见。
+
+\subsection{跟踪第一次打开的读者}
+
+不要关闭最早的读者。删除完成后把它的偏移归零，再读一字节。随后在联合目录中同名创建新文件、写入 Q，把旧读者偏移再归零，重读。两次读取留下这样的记录。
+
+\begin{lstlisting}
+[whiteout] prior_after_delete=-1 prior_after_recreate=Q
+\end{lstlisting}
+
+最早的 File 仍在，偏移也受它自己控制。要解释它为什么能读到一个出生得更晚的文件，需打开 \code{ovl\_file\_read}。下面保留了决定对象身份的几行。
+
+\begin{lstlisting}[language=C++]
+build_path(path, oip->is_upper ? oip->ovl->upper_root
+                               : oip->ovl->lower_root, oip->rel_name);
+File* bf = open(path, O_RDONLY);
+if (!bf) return -1;
+bf->offset = file->offset;
+isize n = read(bf, buf, len);
+\end{lstlisting}
+
+\code{copy\_up} 修改共享的 \code{is\_upper}。之后旧读者每次读都重新拼出 \code{/upper/test} 并打开它。删除后只剩白化标记，按上层原名打开失败。重建后同一路径指向另一个文件，旧读者便读到了 Q。结构体里虽然还有 \code{backing}，这次读没有直接拿它来选择文件。
+
+\begin{labbox}{把对象身份写进接口约定}
+假设希望打开者在删除、同名重建后仍读到打开时的对象。可以在打开阶段获取后端文件的持久引用，在最后关闭时归还。接着要明确首次复制时已有读者是否切换到上层。如果需要切换，约定切换的原子边界并保留仍有在途读的旧对象。如果不切换，已有读者应继续看到原始的 xxz。两种设计的测试预期不同。
+\end{labbox}
+
+\subsection{复制和发布之间还缺哪一步}
+
+\code{copy\_up} 直接用最终名字打开上层文件，边读边写，没有逐次检查写入长度，读到非正数就退出循环。若第二轮读失败，它仍可能把上层标为可用。修订时可以先复制到尚未对读者发布的对象，检查每一次短写与返回值，完成后再切换名字和所持引用。标签还缺少支撑完整原子替换的操作，不能只靠在循环尾加一次赋值解决。
+
+再检查目录枚举。\code{ovl\_readdir} 为上下层分别预留 32 项，在已取得的集合里过滤白化、消除重名。调用者即使给出更长的输出数组，每层也只先取 32 项。逐名查找可见与单次枚举可见是两条不同路径。若准备扩展为分页列目录，游标必须能表示扫描到哪一层、哪一个位置，以及如何避免重复。
+
+\begin{linuxbox}{对照时分清三种问题}
+阅读 \href{https://docs.kernel.org/6.6/filesystems/overlayfs.html}{Linux 6.6 OverlayFS 文档}的 upper/lower、whiteouts、readdir 与 copy up 各节。分别列出名字遮蔽、对象身份、目录遍历的规则。教学实现采用普通 \code{.wh.} 前缀文件，不能直接拿它推断 Linux 挂载中的磁盘编码。上面的旧读者输出仅描述 \code{lesson-06} 的实现。
+\end{linuxbox}
+
+\section{章末排错练习}
+
+以下三张故障单各留下一个容易误导人的成功信号。先遮住右栏，给出能把两种解释区分开的最小实验。只增加一行相同的成功日志没有帮助。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X X X@{}}
+\toprule
+现象 & 下一项观察 & 本章的实测参照 \\
+\midrule
+同名重建后旧读者拿到了新内容 & 读路径使用已持有的对象还是按名字重开？把第一次打开的句柄一直保留 & \code{names} 对照普通 tmpfs 与联合视图 \\
+同步成功后文件仍有脏页 & 同时记录成功回调次数与未处理的脏页数，再执行一次同步 & \code{cache} 的 65 页跨过单批边界 \\
+重启报告重放一笔，文件仍有旧数据 & 核对所有目标块和事务头，再给回填阶段注入一次短暂写失败 & \code{wal} 区分持续失败与单次失败 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+最后独立解释 \code{layout} 中的四个零。一个完整答案需要同时指出第一次写零的函数、事务头里两个目标的块号、第一次失败的写序号、失去缓存后长度字段为何仍为 4。若能在原始镜像中指出这些证据，便可以从一次应用层读取反向追到具体的块设备请求。

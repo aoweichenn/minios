@@ -1,0 +1,26 @@
+\subsection{不依赖带符号内核也能做哪些观察}
+不提供镜像时只启动 miniOS。提供镜像后，脚本先跑 miniOS，确认数据与异常次数符合预期，再启动 Linux。下列命令分别得到普通运行、带停点运行，以及限制相同翻译层数的先读后写运行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_touch.py
+python3 scripts/book_touch.py --linux "$IMAGE"
+python3 scripts/book_touch.py --linux "$IMAGE" --walk
+python3 scripts/book_touch.py --linux "$IMAGE" --walk \
+    --sv39 --read-first
+\end{lstlisting}
+\end{minipage}\par
+\code{--walk} 使用的断点地址来自自己编译的两个用户 ELF。\code{--sv39} 给两边的 QEMU 都关闭 Sv48 和 Sv57 支持，脚本核对停机时 \code{satp} 的模式确实为 8。\code{--read-first} 在访存代码之前增加两次载入与内容检查。两边都使用单核和 512 MiB 客体内存。Linux 启动参数关闭透明大页，以便逐张核对 4 KiB 叶项。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+留存文件 & 可以从中复算什么 \\
+\midrule
+\code{samples/paired.txt} & 默认处理器能力，两边首次写入前后的页表与异常计数 \\
+\code{samples/read39.txt} & 限制到 Sv39，增加两次读取后，页号和可写位如何分化 \\
+\code{samples/fixedlog.txt} & 真实 Linux 缓冲区登记、传输、注销的四个停点 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+文件在 \code{docs/labs/observability/} 下。想先练手算，先把每个样本中以 page 开头的答案遮住，只保留虚拟地址、\code{satp} 和表项。取纸逐级计算后再核对。绝对页号可能随构建、启动顺序和内存大小变化。

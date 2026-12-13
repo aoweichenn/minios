@@ -1,0 +1,49 @@
+上一章的文件复制器已经核对过每个字节。现在关掉虚拟机，把磁盘文件交给一段没有链接内核代码的 Python 程序。给它一个名字 \code{boot\_marker.txt}，让它找出文件内容。它需要从磁盘的哪个字节开始读？如果内核声称已经重放了日志，我们用什么判断它恢复的是文件长度，还是连同内容也恢复了？
+
+先给出两个看似矛盾的现场。第一次启动，内核说它刚刚格式化了一张 64 GiB 的盘。主机查到镜像实际占用的空间只有几 MiB。另一次启动，内核把一个文件的长度正确地恢复为 4,096，读出来却没有一个字节是写入时的值。本章会把这两个现场逐层拆开，直到能在主机端列出被写过的块号。
+
+\begin{labbox}{第一次运行先选哪组}
+从本版仓库根目录运行 \code{python3 scripts/book\_scale.py baseline}，只用四核、128 MiB 内存和临时小盘。想直接看同一文件在大盘上的位置，可以运行 \code{large}，它需要主机能运行 8 个虚拟处理器、8 GiB 客户机内存和一个 64 GiB 的稀疏镜像。若只想追踪崩溃恢复，\code{checkpoint} 和 \code{ordered} 都只用单核和 4 MiB 的临时盘。
+
+所有命令在新解出的标签副本中工作，不读写个人镜像。不要把自己的盘替换进去。第 10 课的 v2 和第 11 课的 v3 格式不同，默认挂载路径允许重新格式化。\code{version} 会用单独的副本复现这一点。
+\end{labbox}
+
+\section{先证明这次测试实际经过了哪条路径}
+
+\code{lesson-10} 改变了内存初始化、页表、调度切换和块设备传输。\code{lesson-11} 在这套设备接口之上改造了文件系统。两课都可以跑 \code{make test-p6}。打开 \code{scripts/test\_phase6.sh}，先找给 QEMU 的参数，再读断言的内容。测试每次创建 4 MiB 的新盘，连接的是 \code{virtio-blk-device}，而且明确检查了输出中出现 MMIO。它会在同一张盘上启动第二次。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+运行入口 & 标签与内存 & 磁盘通路 & 能从这一轮直接核对的内容 \\
+\midrule
+\code{baseline} & 10、11，128 MiB & MMIO，4 MiB & 各自原版两次启动，v3 盘另由主机定位标记 \\
+\code{memory} & 10，128 MiB 与 8 GiB & 不接磁盘 & 初始空闲链、页表实物、对齐拷贝 \\
+\code{pci} & 10，两种容量 & MMIO 与 PCI & 地址窗口、设备能力、队列和最后一个块 \\
+\code{large} & 11，8 GiB & PCI，64 GiB & 八核两次完整启动，复查文件和三个组 \\
+\code{bundle} & 10，交互构建 & UTM 配置 & 构建产物、内核字节和盘长，不启动图形应用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+所以若刚读到原版的 Phase 6 成功记录，只能说这一份小盘按该路径完成了测试。要把结论推广到 PCI，至少应当拿到设备发现记录和一对实际读写结果。要推广到大容量，还得选一个小盘容不下的位置做读写。若要证明 DMA 地址真的使用了高 32 位，甚至要去检查实际分给队列的物理页。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=3.6cm] (f) at (0,2) {文件内字节偏移};
+\node[kernnode,minimum width=3.6cm] (l) at (5.4,2) {逻辑页号};
+\node[hwboxnode,minimum width=3.6cm] (b) at (10.8,2) {文件系统物理块};
+\node[usernode,minimum width=3.6cm] (d) at (10.8,0) {磁盘扇区};
+\node[kernnode,minimum width=3.6cm] (q) at (5.4,0) {请求头与描述符};
+\node[graynode,minimum width=3.6cm] (r) at (0,0) {客户机物理内存};
+\draw[vecarrow] (f)--node[above]{除以 4096}(l);
+\draw[vecarrow] (l)--node[above]{查 extent}(b);
+\draw[vecarrow] (b)--node[right]{乘 8}(d);
+\draw[vecarrow] (d)--node[above]{填 sector}(q);
+\draw[vecarrow] (q)--node[above]{缓冲地址}(r);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中同一次读操作有两套完全不同的位置。磁盘扇区回答从哪里取数据。描述符中的内存地址回答把数据放到哪里。再加上 CPU 用来访问设备寄存器的虚拟地址，一共三套。贯穿本章的做法是给每个数字附上单位和所属对象。

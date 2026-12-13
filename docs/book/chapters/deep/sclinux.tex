@@ -1,0 +1,44 @@
+\section{把同一张纸上的推导带到 Linux 6.6}
+
+\subsection{从字段宽度识别两种盘面}
+
+有人看到启动行中的 \code{v3-ext4}，又从磁盘中找到了 \code{0xf30a}，就想拿 ext4 工具解释这张盘。先做一个纸面实验。把前面块 43 处根 inode 的 extent 头首地址记为 $h$。如果两个格式能共用一段解析代码，第一条数据映射应该从相同的偏移开始，下一条也要有相同的步长。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+比较位置 & minifs v3 & ext4 的 extent 格式 \\
+\midrule
+超级块魔数 & \code{0x4d494e49} & 超级块内部偏移 \code{0x38} 的两字节 \code{0xef53} \\
+树根空间 & 80 字节 & inode 的 \code{i\_block} 共 60 字节 \\
+第一项 & $h+16$ & $h+12$ \\
+第二项 & $h+32$ & $h+24$ \\
+物理块号 & 一段 64 位 & 以高 16 位和低 32 位合成 \\
+长度 & 本课允许 1 至 32,768 & 还可编码未初始化的 extent \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+两边的根都容纳四项，因为 $(80-16)/16$ 与 $(60-12)/12$ 都是 4。巧合到这里为止。错用 ext4 的起点去读本章根目录，逻辑号先读到 minifs 头末尾的四个零，看起来完全正确。下一字段就会读到真正逻辑号的低半，长度变成零。只核对魔数和首个逻辑号，错误会被连续掩盖两次。
+
+再看长度字段。把 \code{0x8001} 当作无符号整数，得到 32,769。ext4 读到这个数，要减去 32,768，解释为一块未初始化的 extent。\code{0x8000} 恰好仍表示 32,768 个已初始化块。若写成简单的“掩掉最高位”，会误把这个边界解释为零长度。本章主机工具只接受本课实际生成的长度和标志。
+
+\begin{linuxbox}{对照阅读}
+打开 Linux 6.6 的\href{https://docs.kernel.org/6.6/filesystems/ext4/globals.html}{超级块与块组格式}和\href{https://docs.kernel.org/6.6/filesystems/ext4/dynamic.html}{inode 与 extent 格式}，分别找到 \code{s\_magic}、\code{eh\_depth}、\code{ee\_len}。记录每个偏移是相对磁盘、超级块、inode、树节点还是数组元素。换基址前先把上一层的单位写在纸上。
+\end{linuxbox}
+
+\subsection{三个数据模式回答三个不同的问题}
+
+Linux 6.6 的\href{https://docs.kernel.org/6.6/admin-guide/ext4.html}{ext4 挂载说明}把数据模式和写屏障分开讨论。带着前面的实验重读，可以先画出正文、元数据提交、正式位置三个时刻，检查哪些先后关系属于接口保证。
+
+\begin{description}
+\item[\code{data=writeback}] 元数据可以先于有关的正文提交。原版第六轮呈现了允许这种次序时需要考虑的情形。不能从这一次 minios 的结果倒推出某次 Linux 运行必然选择这种次序。
+\item[\code{data=ordered}] 相关正文先写到正式位置，再允许相应的元数据提交。前面的单页对照把这种依赖简化为连续的同步调用。真正实现还要把分散在不同时间形成的脏数据归入正确的事务。
+\item[\code{data=journal}] 正文也进入日志。若在本章的简化布局里尝试这一设计，块 52 也应出现在目标数组中。恢复才能从日志本身取回那一页。代价包括多占一个事务名额，正文先写到日志、再写到正式位置。
+\end{description}
+
+\subsection{向下走两层，重新看映射与通知}
+
+从 Linux 的\href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/init.c\#L595}{RISC-V 启动映射函数}开始读，先定位函数参数中的虚拟地址、物理地址、映射粒度和保护位。遇到下一层页表分配时，问当前层为什么不能直接写叶子。把参数与前面的第一段 RAM 对照。两个实现的实际虚拟地址布局可以不同，能否合并仍取决于整段是否能共享同一组属性。
+
+随后对照\href{https://github.com/torvalds/linux/blob/v6.6/drivers/virtio/virtio_pci_modern_dev.c}{现代 VirtIO PCI 设备代码}与\href{https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html}{VirtIO 1.2 规范}。沿公共配置定位队列，再看通知区偏移与乘数。把读到的每个数填回三个栏位，分别是 CPU 访问寄存器的位置、设备访问描述符的位置和块请求的扇区号。换一台机器时，三栏数字即使都变了，它们在请求中的用途仍然可以辨认。

@@ -72,7 +72,7 @@ flowchart LR
      1. **没有栈（Stack）**：C++ 函数调用、局部变量全都要压栈，但刚启动时栈指针寄存器 `sp` 是空的/垃圾值！必须用汇编把 `sp` 指向我们预留好的 16 KiB 栈顶。
      2. **`.bss` 没清零**：C/C++ 标准规定，未初始化的全局变量（如 `int g_count;`）默认必须是 `0`，但物理内存刚上电里面可能是随机脏数据！必须用汇编把 `.bss` 段全部刷成 `0`。
 3. **为什么需要链接脚本 `kernel.ld`？**
-   - 普通程序由系统加载器决定放内存哪里；裸机内核必须由我们通过 [kernel.ld](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/arch/riscv64/kernel.ld) 精确命令链接器（`ld.lld`）把代码和数据摆在指定物理地址，并且**全部按 4096 字节（4 KiB，一页内存）对齐**：
+   - 普通程序由系统加载器决定放内存哪里；裸机内核必须由我们通过 [kernel.ld](../../kernel/arch/riscv64/kernel.ld) 精确命令链接器（`ld.lld`）把代码和数据摆在指定物理地址，并且**全部按 4096 字节（4 KiB，一页内存）对齐**：
      - **`.text`（代码段，始于 `0x80200000`）**：存放所有机器指令，将来开启页表后设为 **可读+可执行、不可写**（防止代码被篡改）。
      - **`.rodata`（只读数据段）**：存放字符串常量（如 `"hello"`）和 `.init_array`（C++ 全局对象构造函数列表），将来设为 **只读**。
      - **`.data`（已初始化数据段）**：存放有初始值的全局变量（如 `int x = 42;`），设为 **可读+可写、不可执行**。
@@ -150,7 +150,7 @@ RISC-V 只有 32 个通用寄存器，编号 `x0` ~ `x31`。为了让代码好�
 
 ### 实战逐行精读 1：`entry.S` 是怎么把内核扶起来的？
 
-现在你再看 [entry.S](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/arch/riscv64/boot/entry.S) 的核心代码，是不是像看普通 C 代码一样清晰？
+现在你再看 [entry.S](../../kernel/arch/riscv64/boot/entry.S) 的核心代码，是不是像看普通 C 代码一样清晰？
 
 ```asm
 _start:
@@ -185,7 +185,7 @@ _start:
 
 ### 实战逐行精读 2：`switch.S` 进程切换其实只有 30 行！
 
-很多人觉得“操作系统多任务切换”深不可测，其实在 [switch.S](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/sched/switch.S) 里，**把 CPU 从进程 A 切换到进程 B，本质上就是把 A 的 14 个寄存器存进内存，把 B 的 14 个寄存器读回 CPU，然后 `ret`！**
+很多人觉得“操作系统多任务切换”深不可测，其实在 [switch.S](../../kernel/sched/switch.S) 里，**把 CPU 从进程 A 切换到进程 B，本质上就是把 A 的 14 个寄存器存进内存，把 B 的 14 个寄存器读回 CPU，然后 `ret`！**
 
 ```asm
 # C++ 声明：void context_switch(CalleeContext* prev [a0], CalleeContext* next [a1]);
@@ -259,4 +259,4 @@ RISC-V 64 常用的 **Sv39** 模式使用 **39 位虚拟地址**（最大 512 Gi
 
 1. 先从 **[lesson-00.md](lesson-00.md)** 开始，亲眼看看 `entry.S`、`kernel.ld` 和 `kmain.cpp` 是怎样跑出第一行串口输出的。
 2. 遇到任何一课，打开对应的 `docs/lessons/lesson-XX.md`，同时在终端里用 `git diff lesson-0X..lesson-0Y` 对照着读真实源码，并跑一遍 `make test-pN` 亲自验收！
-3. 全部 21 课目录见 **[../CURRICULUM.md](../CURRICULUM.md)**。
+3. 全部 21 课目录见 **[课程导览](../CURRICULUM.md)**。

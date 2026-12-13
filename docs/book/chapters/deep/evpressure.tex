@@ -1,0 +1,73 @@
+\section{两字节的写入能不能被另一位写者拆开}
+
+给同一根管道两个写者。甲写 XY，乙写 Z。读者已经同意先把之前的填充数据丢掉。读者接下来会读到 XYZ、ZXY，还是 XZY？先假设所有写入都成功。若只看 \code{pipe\_write} 中间的自旋锁，很容易排除第三种结果。
+
+\subsection{锁一次保护多长的写入}
+
+\begin{lstlisting}[language=C++]
+while (written < len) {
+    sched::sleep_until(p->poll_wq, [&]() {
+        sync::IrqLockGuard g(p->lock);
+        return p->count < PAGE_SIZE || p->readers == 0;
+    });
+    // Lock again, copy as many bytes as fit, then unlock.
+    // Update written and notify the read side for this chunk.
+}
+\end{lstlisting}
+
+最外层循环在锁外。只要还空着一个字节，等待条件就为真。锁内复制直到当次请求完成，或者这一页被写满。后者意味着函数要释放锁、发出通知，再次进入条件等待。锁保证本次填入的一段内容不会与另一个写者交错。一个调用可以包含多段。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l X r l@{}}
+\toprule
+次序 & 运行者 & 操作 & 占用字节 & 甲的局部变量 \\
+\midrule
+1 & 主线程 & 写入 4,095 个点号 & 4095 & 尚未启动 \\
+2 & 甲 & 写入 X，发出可读通知 & 4096 & written = 1 \\
+3 & 甲 & 等待空位，切走 & 4096 & 保存在甲的执行现场 \\
+4 & 主线程 & 读满一页，最后一个字节为 X & 0 & 已被唤醒 \\
+5 & 主线程 & 充当乙，写一个 Z & 1 & 尚未恢复执行 \\
+6 & 甲 & 接着写 Y，返回 2 & 2 & written = 2 \\
+7 & 主线程 & 读两个字节，依次为 Z 和 Y & 0 & 已退出 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这项安排只需要两个线程。主线程先读，再代表第二位写者调用写接口。甲阻塞时使用的源字节来自字符串常量，跨越切栈仍然有效。步骤 4 返回后实验断言甲已经是 Runnable，管道上已没有等待项。此时主线程还在执行，甲没有获得任何保留空间。先写 Z 再等甲退出，便固定了这次顺序。
+
+\begin{lstlisting}
+python3 scripts/book_events.py pressure
+[pressure] first=2 stream=XZY
+[pressure] closed first=1 mask=8 next=-1
+[pressure] first=2 stream=ZXY
+[pressure] closed first=-1 mask=12 next=-1
+\end{lstlisting}
+
+第一行的 \code{first=2} 是甲那一次调用的最终返回值。读者已经在这个调用返回之前取走了 X。即便以后把写函数的返回值和请求长度逐项比较，也无法据此证明两个字节在流里相邻。
+
+\subsection{换一个等待条件，先算会不会永久睡下}
+
+试着把条件改为剩余空间至少等于本次请求长度。对 XY 有效，对 4,097 字节的请求却永远不成立。若采用一个页以内的小写入整段提交、大写入允许分段的约定，就需要分两种情况计算最小需求。
+
+\begin{lstlisting}[language=C++]
+const usize need = len <= PAGE_SIZE ? len : 1;
+// In the predicate:
+return PAGE_SIZE - p->count >= need || p->readers == 0;
+// In the locked copy section, after checking for a broken pipe:
+if (PAGE_SIZE - p->count < need) continue;
+\end{lstlisting}
+
+还要在真正写入的临界区重复检查。如果另一个写者在条件检查通过、重新加锁之前占用了一部分空间，第一次检查给出的保证已经过期。\code{continue} 离开锁守卫的作用域后重新等待。不能持着同一把锁睡下，因为读者也要拿锁才能腾出空间。
+
+第三行输出来自这个对照版。甲在空间只有 1 时连 X 都没写就挂起。主线程只能读到 4,095 个点号，写入 Z 后才让甲运行。这一次 XY 紧挨在一起。对照实验不保证先写者先完成，也没有解决大请求长期竞争的问题。
+
+\subsection{阻塞时最后一个读者离开}
+
+另一个分支在步骤 4 关闭读端。原版已经接收 X，下一轮看见没有读者，执行 \code{return written > 0 ? written : -1}。于是甲获得短写结果 1。写端此时还指着满页，掩码只有错误位 8。对照版一个字节也没放进去，甲返回 $-1$，还空着一个字节，掩码为 12。两版随后再写 Z 都返回 $-1$。
+
+\begin{linuxbox}{别把一张页的容量当成接口承诺}
+在 \href{https://man7.org/linux/man-pages/man7/pipe.7.html}{Linux 的 pipe(7)} 中分开查找管道容量和 \code{PIPE\_BUF}。阻塞方式、写入长度与可用空间一起决定操作结果。Linux 上不超过 \code{PIPE\_BUF} 的小写入有原子性要求，本课原版的 XZY 恰好揭示了差距。对照版只重现这个长度条件下的整段提交，没有实现完整的信号与非阻塞返回语义。
+\end{linuxbox}
+
+\paragraph{留给事件循环的问题}
+在对照版中还空着一个位置时，\code{poll} 依旧宣告可写。甲却要等两个位置。即使完全没有其他写者，仅凭可写位也不能保证一个任意长度的阻塞写立即结束。事件循环中，一个阻塞调用会让这个线程暂时无法处理其他来源。

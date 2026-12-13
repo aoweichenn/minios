@@ -1,0 +1,162 @@
+\section{从文件偏移 24 追到第一条指令}
+\label{sec:elfread}
+设构建产物没有源码，只剩 \code{kernel.elf}、\code{kernel.bin} 和一段启动日志。你得告诉同事，哪一份文件可以回答“从哪里开始执行”，哪个位置真的存着第一条指令，又有多少内存需要在启动时留给内核。先独立写出三个数字。它们很容易被混成一个“内核大小”。
+
+\subsection{读一遍装载程序会使用的表}
+运行 \code{python3 scripts/book\_machine.py image}。脚本先按 \code{lesson-00} 的默认设置构建，再关闭链接松弛重建，分别启动。它直接从 ELF 文件取字段。下面来自第一轮，\code{phoff}、\code{entsize}、\code{count} 为十进制，\code{LOAD} 的地址、长度和对齐量为十六进制。
+\begin{lstlisting}
+entry=80200000 phoff=64 entsize=56 count=4
+LOAD off=1000 va=80200000 pa=80200000 file=1000 mem=1000 flags=5 align=1000
+LOAD off=2000 va=80201000 pa=80201000 file=1000 mem=22000 flags=6 align=1000
+\end{lstlisting}
+先在文件偏移 0 处核对六个字节。\code{7f 45 4c 46} 是 ELF 标记，后面 \code{02} 表示 64 位类型，\code{01} 表示小端编码。下面只解释此类文件。把 Python 当成一把能按指定宽度读整数的尺子，在已构建的课目录运行以下片段。
+\begin{lstlisting}[language=Python]
+from pathlib import Path
+from struct import unpack_from
+b = Path("build/kernel.elf").read_bytes()
+assert b[:6] == b"\x7fELF\x02\x01"
+entry, off = unpack_from("<QQ", b, 24)
+step, count = unpack_from("<HH", b, 54)
+print(hex(entry), off, step, count)
+for i in range(count):
+    ph = unpack_from("<IIQQQQQQ", b, off + i * step)
+    print(i, tuple(hex(v) for v in ph))
+\end{lstlisting}
+\code{<} 指定小端，\code{H}、\code{I}、\code{Q} 分别取 2、4、8 字节。所有偏移从零算。\code{off} 是程序头表在文件中的起点，\code{step} 是表项大小，\code{count} 是项数。表的最后一个字节在 $64+4\times56-1=287$。即使程序头有四项，也只有类型为 \code{PT\_LOAD} 的两项要求按下述方式装入。其余两项在本次文件中分别是 \code{GNU\_STACK} 和 RISC-V 属性。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r l l X}
+\toprule
+项内偏移 & 字段 & 第二个 LOAD & 要回答的问题 \\
+\midrule
+0 & \code{p\_type} & 1 & 是不是一段需要映射的内容？\\
+4 & \code{p\_flags} & 6 & 对这段的读写执行意图是什么？\\
+8 & \code{p\_offset} & \code{0x2000} & 文件里到哪里拿数据？\\
+16 & \code{p\_vaddr} & \code{0x80201000} & 在执行视图中从哪里出现？\\
+24 & \code{p\_paddr} & \code{0x80201000} & 本镜像给出的物理地址是什么？\\
+32 & \code{p\_filesz} & \code{0x1000} & 有多少字节来自文件？\\
+40 & \code{p\_memsz} & \code{0x22000} & 装入后覆盖多大范围？\\
+48 & \code{p\_align} & \code{0x1000} & 文件偏移与地址须按多大粒度同余？\\
+\bottomrule
+\end{tabularx}
+\end{center}
+有的环境不使用 \code{p\_paddr}。这里两个地址恰好相同，不能据此把这两个字段当同义词。具体定义见\href{https://gabi.xinuos.com/elf/07-pheader.html}{ELF 通用 ABI 的程序装载章节}。
+
+\subsection{反查一个地址究竟有没有文件字节}
+设地址为 $V$，段基址为 $B$，文件偏移为 $O$。先判断 $V\ge B$，再做 $d=V-B$。为什么要先比较？若以无符号数计算负差，结果会变成一个很大的正数。现在分三种情况。
+\begin{enumerate}
+\item $d\ge\texttt{p\_memsz}$。这段没有覆盖它，应继续检查其他段。
+\item $\texttt{p\_filesz}\le d<\texttt{p\_memsz}$。执行视图里有它，装载语义规定这部分初值为零。不能用 $O+d$ 去文件里寻找它的初值。
+\item $0\le d<\texttt{p\_filesz}$。对应文件字节在 $O+d$。若要连续取八字节，还得确认剩余的文件数据不少于八字节。
+\end{enumerate}
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[anchor=east,font=\small] at (2,2.5) {文件};
+\node[anchor=east,font=\small] at (2,0) {执行视图};
+\foreach \a/\b/\t/\c in {2.1/4.5/头表等/CodeBg,4.5/7.6/代码/SoftBlue,7.6/10.7/常量与指针/SoftGreen,10.7/15.3/属性及调试信息等/CodeBg}{
+\draw[fill=\c,draw=SlateText] (\a,2.07) rectangle (\b,2.93);
+\node[font=\footnotesize] at ({(\a+\b)/2},2.5) {\t};}
+\foreach \a/\b/\t/\c in {4.5/7.6/首个 LOAD/SoftBlue,7.6/10.7/第二段文件部分/SoftGreen,10.7/15.3/第二段零初始化部分/SoftAmber}{
+\draw[fill=\c,draw=SlateText] (\a,-.43) rectangle (\b,.43);
+\node[font=\footnotesize] at ({(\a+\b)/2},0) {\t};}
+\foreach \x/\f/\v in {4.5/1000/80200000,7.6/2000/80201000,10.7/3000/80202000}{
+\node[font=\ttfamily\scriptsize] at (\x,3.24) {\f};
+\node[font=\ttfamily\scriptsize] at (\x,-.78) {\v};}
+\foreach \x in {6.05,9.15}{\draw[vecarrow] (\x,2.02)--(\x,.49);}
+\draw[redarrow] (13,1.94)--(13,1.55);
+\node[font=\scriptsize,text=DarkRed] at (13,1.22) {这里不再复制};
+\node[font=\ttfamily\scriptsize] at (15.3,-.78) {80223000};
+\end{tikzpicture}
+\end{center}
+图按边界分段，长度没有等比缩放。入口 \code{0x80200000} 对应文件 \code{0x1000}。而 \code{0x80202000} 相对第二段的差恰为 \code{0x1000}，等于文件长度，已经跨过最后一个文件字节。即使文件偏移 \code{0x3000} 还能读到非零值，也不意味着 \code{.bss} 在运行中该有这些数据。
+
+两段合计从文件贡献 \code{0x2000} 字节，执行视图的连续范围却有 \code{0x23000} 字节，即 140 KiB。完整 ELF 还含有符号和调试信息。\code{llvm-objcopy -O binary} 生成的裸镜像则不再带有上述 ELF 头表。用 \code{ls -l}、计算 \code{p\_filesz} 之和和计算执行区间，得到的是三种不同的量。
+
+\begin{labbox}{检查一个极短的装载器}
+某人准备把第一段开始处的 \code{p\_memsz} 个字节全部从文件复制到内存。用第二段的数字找出第一个错误的目标地址。然后考虑一个文件给出 \code{p\_offset} 接近 64 位最大值的情况，如何避免校验本身加法溢出？
+
+第一个错误目标是 \code{0x80202000}。对长度为 $N$ 的文件，先检查 $O\le N$，再检查 $\texttt{p\_filesz}\le N-O$。还要检验文件长度不大于内存长度、目标范围在授权区域内、地址对齐与段重叠策略。书中脚本只解析自己刚编译的镜像，没有实现通用 ELF 加载器。
+\end{labbox}
+
+\subsection{为什么只读常量会出现在可写 LOAD 里}
+检查 \code{make readelf} 的输出，代码段标志为 5，即读和执行。第二段标志为 6，即读和写，里面却有名为 \code{.rodata} 的节。看起来违反了前面的图。解决疑问需要把三个阶段分开。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+阶段 & 可以从哪里看见 & 这一层不能替谁做决定 \\
+\midrule
+链接布局 & \code{kernel.ld} 把常量和构造指针放入同一个输出节 & 节名无法启用 MMU 或阻止 CPU 写入。\\
+装载描述 & 本次 ELF 把 \code{.rodata} 和 \code{.bss} 放入同一个 RW 段 & 段权限描述不能当作当前硬件正在使用的 PTE。\\
+地址翻译 & 第 02 课按链接符号分别给不同页设置 R、W、X & 此时还要考虑当前特权级和平台上的其他物理访问限制。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+在本次 ELF 的节表中，\code{.rodata} 甚至带有 W 标志。回头检查输入节和链接脚本中 \code{.init\_array} 落入哪个输出节。让代码和数据边界按页对齐的好处要到真正安装页表时才能兑现。若某个常量与必须修改的变量共用一页，只给这页一个普通的叶子 PTE，就不能同时做到前半只读、后半可写。
+
+\section{关掉一次链接优化，为什么返回地址多了四}
+\label{sec:relax}
+先把 \code{make dump} 的最终反汇编放在一边。去看汇编器生成的 \code{entry.o}。它知道目标叫 \code{kmain}，却不一定知道链接后目标到这里有多远。它会留下重定位记录，让链接器在地址确定后补齐编码。
+
+\begin{lstlisting}
+llvm-objdump -dr build/kernel/arch/riscv64/boot/entry.o
+llvm-objdump -d build/kernel.elf
+\end{lstlisting}
+第一条命令显示指令及重定位，第二条显示最终编码。若本机工具不在 PATH，使用本章前面的 LLVM 目录。下面左列是输入节内偏移。
+\begin{lstlisting}
+12: 00000297  auipc t0,0
+    R_RISCV_PCREL_HI20    __bss_start
+16: 00028293  mv    t0,t0
+    R_RISCV_PCREL_LO12_I  .Lpcrel_hi0
+
+4c: 00000097  auipc ra,0
+    R_RISCV_CALL_PLT      kmain
+    R_RISCV_RELAX
+50: 000080e7  jalr  ra
+\end{lstlisting}
+\code{mv t0,t0} 看似多余。它是立即数还为零的 \code{addi t0,t0,0} 的别名。链接器写入低位以后，这条指令就有了实际作用。低位记录指向 \code{.Lpcrel\_hi0}，即高位操作所在的标号。这样链接器才能知道应与哪一次 \code{auipc} 配对，计算位移时应该减去哪个 PC。若把第二条的地址当成基准，结果会差 4 字节。
+
+\subsection{同一个调用的两份最终编码}
+远调用可以先用 \code{auipc} 产生高位基准，再以 \code{jalr} 加低位并跳转。若位移落在较短编码能表示的范围，且对象文件允许链接松弛，链接器有机会用一条 \code{jal} 代替这对指令。这里比较的是同一课、同一套编译参数，第二轮只给链接器加 \code{--no-relax}。
+\begin{lstlisting}[language=RISCV]
+# Default
+8020004c: 776000ef    jal   0x802007c2
+
+# --no-relax
+8020004c: 00000097    auipc ra, 0
+80200050: 7be080e7    jalr  0x7be(ra)
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+核对点 & 默认链接 & 禁止松弛 \\
+\midrule
+目标从哪里算起 & \code{0x8020004C} & \code{auipc} 所在的 \code{0x8020004C} \\
+目标位移 & \code{0x776} & \code{0x7BE} \\
+最终 \code{kmain} & \code{0x802007C2} & \code{0x8020080A} \\
+写入 \code{ra} 的地址 & \code{0x80200050} & \code{0x80200054} \\
+第一份启动栈顶 & \code{0x80207000} & \code{0x80207000} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+第二组的 \code{ra} 有两个身份。执行 \code{jalr} 前，它是 \code{auipc} 留下的基准。执行 \code{jalr} 时，硬件用旧值算目标，清除目标最低位，并把 \code{jalr} 自己的下一条地址写回同一个寄存器。算目标要用 \code{0x4C}，算返回地址要用 \code{0x50} 加 4。把这两个计算混在一起，容易以为目标也只移动了四个字节。
+
+为什么目标其实移动了 \code{0x48}？关掉的是整次链接的松弛，排在 \code{kmain} 前的其他代码也会变化。为什么栈顶没移动？本轮变化尚未越过段末的对齐边界，增长的机器码消耗了原本的填充。若再加入足够的代码，跨过边界时后续段可能一次整体移动一页。可以用两轮的 \code{LOAD} 大小核对这个解释。
+
+\paragraph{再手解一次 J 型编码}
+\code{jal} 的立即数分布不同于第 1 章的 B 型。把指令字记作 $I$，重建有符号的 21 位位移。
+\begin{lstlisting}[language=Python]
+I = 0x776000ef
+d = (((I >> 31) & 1) << 20 |
+     ((I >> 12) & 255) << 12 |
+     ((I >> 20) & 1) << 11 |
+     ((I >> 21) & 1023) << 1)
+if d & (1 << 20):
+    d -= 1 << 21
+print((I >> 7) & 31, hex(d), hex(0x8020004c + d))
+\end{lstlisting}
+结果为目的寄存器 1、位移 \code{0x776}、目标 \code{0x802007C2}。把 \code{0x80200050} 当作崩溃回溯里的返回地址时，能否机械地减 4 找调用者？本例可以。若调用由 16 位 \code{c.jalr} 发出，返回地址距离调用点只有 2 字节。混合指令流要从已知边界向前反汇编，单看返回地址前一个半字也可能误把长指令后半部当成一条短指令。
+
+\begin{pitfallbox}{地址对不上时先校验身份}
+启动镜像、调试符号、反汇编清单三者应来自同一次链接。若 GDB 在正确的地址显示了一条显然无关的指令，先比较当前内存的字节与 ELF 中对应的文件字节。再对比编译选项、链接松弛和输入对象顺序。两个镜像即使有相同的入口地址、相同的栈顶和相同的符号名，也可能在函数体内对应不同位置。
+\end{pitfallbox}

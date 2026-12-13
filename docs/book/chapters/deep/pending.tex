@@ -1,0 +1,68 @@
+\section{关中断 35 毫秒，究竟积了几次滴答}
+\label{sec:holdtimer}
+一个服务的监控线程每 10 毫秒采一次样。如果日志中间空了 35 毫秒，恢复之后要不要补三条记录？从应用迁移到内核后，这个问题变得更具体。时钟硬件还走吗？硬件保存了几份请求？调度器最终收到的是几次记账？
+
+\subsection{把时间、预约和计数器分开}
+打开 \code{lesson-01} 的 \code{timer::init}。它把软件计数清零，读取时间，预约第一个截止值，并开启 \code{sie.STIE}。一般路径接着开 S 态中断。实验在两步之间插入一段忙等。
+\begin{lstlisting}[language=C++]
+u64 start = arch::read_time();
+while (arch::read_time() - start < 7 * TICK_INTERVAL / 2)
+    arch::cpu_relax();
+\end{lstlisting}
+第 2 章设备树给出每秒 1000 万个时间单位。每个单位 100 纳秒，等待 350000 个单位等于至少 35 毫秒的客体计时。\code{rdtime} 给出时间基准的读数。它不能直接告诉你执行了多少指令，或主机用了多少 CPU 周期。循环结束时检查四个量。
+\begin{lstlisting}
+[masked] SIE=0 STIE=20 STIP=20 ticks=0
+[timer-frame] cause=8000000000000005 S=120 gap=288
+\end{lstlisting}
+第一行后两个控制位都以掩码后的十六进制数显示。\code{0x20} 是 $1\ll5$。一个来自 \code{sie}，表示允许这类中断。另一个来自 \code{sip}，表示这类中断已经挂起。此刻程序还能继续执行并打印日志，说明“到期”和“进入处理函数”之间确实存在一段可观察的时间。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l l X}
+\toprule
+时刻 & \code{SIE} & \code{STIP} & \code{ticks} & 此刻谁能推进状态 \\
+\midrule
+刚预约 & 0 & 通常为 0 & 0 & 时间继续前进，第一次截止值已设定 \\
+忙等结束 & 0 & 1 & 0 & 本核仍在执行被测的普通代码 \\
+允许中断 & 1 & 1 & 0 & 满足递送条件，可能来不及执行下一条普通指令 \\
+进入处理 & 0 & 1 & 0 & 汇编已保存现场，补丁先记录首帧 \\
+完成记账 & 0 & 待重装 & 1 & 处理器执行设置下一次截止值的代码 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+表里只有忙等结束时的四元组和首帧字段由日志采样，其余是按代码顺序推演的状态。特别是开中断那一行，不能强求插入一条普通打印来证明它。
+
+第一次预约到期后，没有人替这段程序自动设置第二、第三次预约。挂起位只有一位，无法编码 35 毫秒里经过的周期数。若 \code{start} 为 1000000，结束读数为 1350000，按固定网格可知跨过了三个完整周期，还剩半个周期。对应的 \code{on\_tick} 第一次只加 1。若要给线程按消耗时间收费，应保存上次读数并计算差值。若要按周期唤醒任务，则要单独决定错过的期限如何处理。补写三条完全相同的性能样本也恢复不了过去的程序状态。
+
+\subsection{从两帧中还原状态位}
+实验里的 \code{S} 只保留 \code{sstatus} 中的 \code{SPP}、\code{SPIE} 和 \code{SIE}，掩码为 \code{0x122}。把上一节的 \code{0x100} 与本节的 \code{0x120} 逐位异或，差异恰为 bit 5。为什么变化落在备份位上？
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c c X}
+\toprule
+入口 & \code{SPP} & \code{SPIE} & \code{SIE} & 这三位告诉我们的事 \\
+\midrule
+断点 & 1 & 0 & 0 & 来自 S 态，原来就关着中断，同步异常仍能进入 \\
+时钟 & 1 & 1 & 0 & 同样来自 S 态，进入前允许中断，入口关掉了它 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+执行 \code{sret} 时，返回级别来自 \code{SPP}，\code{SIE} 取得 \code{SPIE} 的值，\code{SPIE} 随后置 1，本平台的 \code{SPP} 清零。实验里断点前后的 \code{SIE=0->0} 因此完全合理。若在 C++ 里直接把保存的 \code{SIE} 置一，希望“返回后开中断”，汇编却会先写回整份 \code{sstatus}。这可能在通用寄存器尚未复原时就允许中断，最后 \code{sret} 仍从 \code{SPIE} 取值。要先区分准备返回时的状态与返回后的状态。
+
+\subsection{用户态能靠清 SIE 挡住内核吗}
+先固定讨论范围。假设中断已经委托给 S 态，对应的 \code{sip} 与 \code{sie} 位均为一，忽略虚拟化及其他扩展。根据\href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{RISC-V 特权架构的监督态中断规则}，还要查看当前特权级。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c X}
+\toprule
+当前执行级 & \code{SIE} & 是否允许这次 S 态中断 \\
+\midrule
+M & 任意 & 否，低特权级的中断不能抢占正在执行的 M 态代码 \\
+S & 0 & 否，当前级的全局开关有效 \\
+S & 1 & 是，还要经过优先级选择 \\
+U & 任意 & 是，相对于 U 态，目标级别更高 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+U 态没有权限随意写 \code{sstatus}。更关键的是，即便内核返回用户态时留下 \code{SIE=0}，也不能据此认定用户态收不到时钟抢占。相反，内核若忘了打开 \code{sie.STIE}，表格的前提已经不成立。这个差异在调试第一个永不主动让出 CPU 的用户程序时尤其有用。
+
+\begin{linuxbox}{沿着下一次截止值找 Linux 的时钟驱动}
+对照 \href{https://github.com/torvalds/linux/blob/v6.6/drivers/clocksource/timer-riscv.c}{Linux v6.6 的 timer-riscv.c}。先找读取时间的代码，再找 \code{riscv\_clock\_next\_event}。后者把相对间隔变成绝对时间，按 Sstc 支持情况选择写比较寄存器或调用 SBI。当前实验走\href{https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-time.adoc}{SBI TIME} 接口。两个系统都需要预约将来的事件，但 Linux 在何时选择多长的间隔，还要继续向通用时钟事件层追踪，单读驱动推不出固定的调度频率。
+\end{linuxbox}

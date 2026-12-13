@@ -1,0 +1,32 @@
+\section{底层取页失败，为什么调用者读到一个零字节}
+
+\code{failure} 先把三页 A、B、C 写好并完成同步。临时探针只在选定逻辑页进入 \code{mini\_read\_page} 时让回调提前返回假，模拟一次取页失败。存储内容没有被修改。读缓冲区首字节事先设为 \code{0x7e}，用来判断返回零时是否真的动过输出。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+direct returned=0 byte=7e pages=1 reads=0 mask=0
+demand returned=1 byte=0 pages=1 reads=0 mask=2
+retry  returned=1 byte=0 pages=0 reads=0 mask=2
+reload returned=1 byte=42 pages=1 reads=2 mask=2
+\end{lstlisting}
+\end{minipage}\par
+
+四次都读第二页开头。\code{byte} 按十六进制打印，\code{42} 对应 B。\code{pages} 数的是进入文件系统回调的次数，\code{reads} 数的是进入块设备读取接口的次数。注入位置在回调开头，前两行都还没有发起任何块读取。
+
+直接读发现回调失败，跳出循环并返回已完成的长度。首轮尚未复制，因此返回零，目标仍为 \code{7e}。普通需求读则进入缓存路径。分配来的页本来就已清零。要判断底层返回假的影响，需要把调用方传参和被调方条件写在一起。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+// pc_file_read
+page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
+// get_page, after calling read_page()
+if (!ok && !create_zero_if_eof) {
+    mm::buddy::free_page(pa);
+    return nullptr;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+布尔选项为真，这个提前返回分支不成立。实验中回调没有写入任何字节，零页随后成为缓存项。第三次已经关闭故障注入，仍命中这张页，连回调都没有再进入。最后使该 inode 的缓存失效，再读才得到 B。
+
+这里需要区分三种现象。返回零字节、成功取得一个值为零的字节、文件系统明确识别空洞并给出零页。它们从输出缓冲区、返回长度和底层结果三个维度才能分开。

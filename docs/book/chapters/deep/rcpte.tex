@@ -1,0 +1,44 @@
+\section{用一个 64 位数表示页的三种状态}
+
+在第 4 章中，走到 L0 时读者已经会从 PTE 中提取物理页号。这次先停一下。若一个表项的有效位为零，立刻丢掉它的其余 63 位，内核将怎样知道数据在哪里？
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[memcell,minimum width=4.2cm,fill=SoftBlue] (ppn) at (0,0) {PPN [53:10]};
+\foreach \i/\k/\nm in {0/9/S,1/8/C,2/7/D,3/6/A,4/5/G,5/4/U,6/3/X,7/2/W,8/1/R,9/0/V}{
+\node[memcell,minimum width=.84cm,inner xsep=1pt,fill=SoftGreen] (b\i) at (2.52+.84*\i,0) {\nm};
+\node[above=3pt of b\i] {\scriptsize \k};
+}
+\node[memcell,minimum width=4.2cm,fill=SoftAmber] (slot) at (0,-1.25) {slot + 1};
+\foreach \i/\bit in {0/1,1/0,2/0,3/0,4/0,5/0,6/0,7/0,8/0,9/0}{
+\node[memcell,minimum width=.84cm,inner xsep=1pt,fill=SoftAmber] at (2.52+.84*\i,-1.25) {\bit};
+}
+\node[left=3pt of ppn] {常驻};
+\node[left=3pt of slot] {换出};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{只画本标签使用的低 54 位。S 和 C 是软件给两个 RSW 位取的简称}
+\label{fig:sv39-pte}
+\end{figure}
+
+先在纸上把一个匿名可写页的低十位相加。有效、可读、可写、用户这四位给出 $1+2+4+16=23$。\code{map\_page} 还主动置访问位和脏位，合计再加 $64+128$，得到 215，即 \code{0xd7}。清掉访问位后变成 \code{0x97}。两者的页框号完全相同。
+
+遇到 \code{fork}，同一叶项可变为 \code{0x1d3}。这是把 \code{0xd7} 的写位 4 去掉，再加上位 8 的 \code{0x100}。VMA 仍允许写，硬件叶项却暂时禁止写。内核需要这次写缺页，才能判断是否要复制。
+
+\subsection{无效项的解码顺序}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+swap_entry = ((slot + 1) << 10) | 0x200;
+is_swap    = !(entry & 1) && (entry & 0x200);
+slot       = (entry >> 10) - 1;   // only after is_swap
+\end{lstlisting}
+\end{minipage}\par
+
+槽 0 编成 \code{0x600}，槽 1 为 \code{0xa00}，槽 127 为 \code{0x20200}。若直接对 \code{0x600} 调用有效叶项的物理地址换算，能算出 \code{0x1000}，却不能用这个数去读原数组。此时有效位为零，页号位置承载的是软件编号。
+
+\begin{pitfallbox}{日志里为什么会见到两种长度的数}
+\code{access} 对有效项只打印低十位，以免页框分配差异影响比较。对交换项打印完整值。因此 \code{bits=600} 里包含了位 10。只抄低十位会令全部交换槽看上去都是 \code{0x200}。空表项则全为零，须回到 VMA 去判断该地址能否按需建立映射。
+\end{pitfallbox}

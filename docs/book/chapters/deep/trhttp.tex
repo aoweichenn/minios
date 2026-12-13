@@ -1,0 +1,49 @@
+\section{让同一份正文经过 561 种切分}
+
+测试线程安排四次发送，操作系统却可以合并读取。要确认解码器在任意两个切分点上都能继续处理，可以独立调用 \code{ChunkDecoder::feed}。读这个源文件时先注意，标签的 \code{dns\_http.cpp} 中有两个同名的 \code{ChunkDecoder} 定义。客户端定义时只看得见前面匿名命名空间中的那份。测试脚本在 \code{http\_get} 定义之前就为它声明别名 \code{BookDecoder}，以免在文件末尾引用到不同定义。
+
+\subsection{读一张跨调用的状态表}
+
+\code{feed} 的输入指针和长度属于本次调用。\code{state}、\code{chunk\_rem}、\code{saw\_hex} 和 \code{skip\_ext} 保存在同一个解码器对象上。即使每个字符单独调用一次，也要能保留一行中已经读到的十六进制数字和是否已进入扩展字段。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+状态 & 本例输入 & 这一步留下什么 \\
+\midrule
+\code{SizeLine} & 3 & 剩余数为 3，已经读到数字 \\
+\code{SizeLine} & 分号和 x=1 & 开始跳过扩展，后面的数字 1 不参与长度计算 \\
+\code{SizeLine} & CR、LF & 切到 Data，清掉长度行的两个布尔状态 \\
+\code{Data} & a、b、c & 各交给输出函数一次，剩余数归零时切到 DataCr \\
+\code{DataCr} 与 \code{DataLf} & CR、LF & 跨过分隔字节，重新准备读下一行长度 \\
+\code{SizeLine} & A、CR、LF & 解出十进制 10，再次进入 Data \\
+\code{Data} & 0 至 9 & 输出十个字节，随后再跨过 CR、LF \\
+\code{SizeLine} & 0、CR、LF & 本课解码器进入 Done \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+长度逐个数字累积，把当前值左移四位，再按位或入新数字。若完整行是 \code{1A}，读完第一个字符时保存一，下一轮读到 A 才得到 $1\times16+10=26$。若每次调用都重新构造对象，无论状态表内部写得多准确，都无法解释拆在两个数字之间的输入。
+
+\subsection{用两个切分点覆盖同一条输入}
+
+长度为 32，令 $0\le i\le j\le32$。分别把区间 $[0,i)$、$[i,j)$、$[j,32)$ 传给同一个对象。两点可以相等，也可以落在开头或末尾。固定 $i$ 后有 $33-i$ 种 $j$，总计
+\[
+                    33+32+\cdots+1=561 .
+\]
+每一组重新构造一个解码器，组内只构造一次。输出回调先检查写入下标，再保存字节，最后检查终态、输出长度和完整内容。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+BookDecoder d;
+d.feed(wire, i, emit);
+d.feed(wire + i, j - i, emit);
+d.feed(wire + j, n - j, emit);
+KASSERT(d.state == BookDecoder::Done && len == 13 &&
+        !strcmp(result, "abc0123456789"), "decode");
+\end{lstlisting}
+\end{minipage}\par
+
+输出 \code{wire=32 cuts=561 decoded=13}。这个覆盖范围精确到“这份固定输入切成三个可能为空的片段”。若改成任意多段，只考虑非空片段，内部 31 处间隙各自可切可不切，总数就变成 $2^{31}$。因此不宜把 561 组写成已经穷举任意网络分段。
+
+还有一个容易遗漏的终点。本课在读完零长度行时就把状态改为 Done，之后的空尾部不会交给正文回调。若协议需要使用尾部字段，就还要有专门解析尾部的状态。这里验证的是本例的正文和该实现自己的终态。

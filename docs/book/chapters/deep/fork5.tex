@@ -1,0 +1,152 @@
+\section{让真实 Linux 运行四组对照}
+\subsection{先取没有登记时的样本}
+在 \code{pairs.txt} 找到 \code{Linux plain write}。这一组和上一组共用填页、数据检查和写入顺序，系统调用部分已经切换到 Linux。母程序是初始用户进程，子进程使用独立地址空间。父进程记录的 \code{satp} 为 \code{0x8000100000082e8c}，子进程记录的为 \code{0x8000200000082f2b}。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+停点与视图 & A 物理页 & 低十位 & 页首与哨兵 \\
+\midrule
+创建前的父进程 & \code{0x8109e000} & \code{0xd7} & 17，85 \\
+子写前看子表 & \code{0x8109e000} & \code{0xd3} & 17，85 \\
+子写前看父表 & \code{0x8109e000} & \code{0xd3} & 17，85 \\
+子写后看子表 & \code{0x8109c000} & \code{0xd7} & 51，85 \\
+子写后看父表 & \code{0x8109e000} & \code{0xd3} & 17，85 \\
+父写前看父表 & \code{0x8109e000} & \code{0xd3} & 17，85 \\
+父写后看父表 & \code{0x8109e000} & \code{0xd7} & 68，85 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+与 miniOS 一样，父页没有更换，子写后多了一张物理页。两次目标存储各产生一次异常。不同之处在于写前两边的低十位都是 \code{0xd3}，没有课程内核的 \code{0x100} 标记。如果我们把 miniOS 缺页处理函数中检查 \code{PTE\_COW} 的条件原样套到 Linux，就会错过这里的写保护处理。
+
+这张表还揭示了上一章两种只读映射的区别。共享零页样本的低位为 \code{0x153}，这里则为 \code{0xd3}。前者已有特殊零页的解释，后者的页首明明有 17 和 85。都能触发写保护异常，应该保留的旧内容却不同。
+
+\subsection{同一张 B，为什么完整表项不同}
+在 \code{child\_write} 停住。把这次的 B 单独拿出来。它既没有被候选存储改写，也还没有被子进程的用户代码读过。两个表项来自同一个暂停窗口。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+child   B=0x8109d000/0x20427493
+parent  B=0x8109d000/0x204274d3
+\end{lstlisting}
+\end{minipage}\par
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+c, p = 0x20427493, 0x204274d3
+print(hex(c ^ p))       # 0x40
+print(c >> 10 == p >> 10)
+print(bool(c & 4), bool(p & 4))
+\end{lstlisting}
+\end{minipage}\par
+按位异或只剩 \code{0x40}，也就是第六位 A。页号、用户位、读权限、写权限全都一样。父进程最初确实写过 B。上游 v6.12 的 \href{https://github.com/torvalds/linux/blob/v6.12/mm/memory.c\#L894}{普通存在页表项复制路径}在生成子项时调用 \code{pte\_mkold}。即使父表显示最近访问过，子表也可以从未访问状态开始。
+
+为什么子进程的 A 却是 \code{0xd3}？先回读 \code{child} 到 \code{child\_write} 之间的那条 \code{ld}。这两个目标地址在子进程中的访存历史不同。QEMU 监视器为了给我们打印 B 的数值而访问客体物理内存，不会代替子进程通过它的页表加载 B。
+
+
+\begin{labbox}{再加一个停点能测什么}
+若想确认这条解释，在子进程核对 B 的 \code{ld} 后、正常退出前增加单独标签。分别拿 \code{child\_done} 和新停点的 B 项作异或。预期页号不变，访问位可能从零变为一。给出你的 QEMU 处理器配置和 A/D 位管理方式。这里展示的样本只记录了该次用户读取以前的状态。
+\end{labbox}
+
+
+\subsection{先建环，把“使用 io\_uring”拆成三个动作}
+回到 \code{fork.S} 的 \code{RING} 分支。创建一个深度为四的环，内核参数区来自零初始化的数据段。程序没有映射队列，也没有提交读写请求。建立环以后，登记调用只需要环描述符和一段向量。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=32,lastline=53,caption={通过三个编译开关选择建立、登记和提前注销}]{../labs/fork/fork.S}
+\end{minipage}\par
+
+
+\code{a0} 在第一次 \code{ecall} 成功后已经保存环描述符。将它留一份在 \code{s2}，后面的登记仍直接使用 \code{a0}。\code{vec} 中先写 A 的地址，再写长度 4096。\code{a1} 为零，表示登记缓冲区，\code{a3} 为一，表示向量中只有一个元素。注销则把操作号改成一，地址和数量置零。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c c X}
+\toprule
+运行组 & 建环 & 登记 & 提前注销 & 创建子进程时的状态 \\
+\midrule
+\code{plain} & 否 & 否 & 否 & 只有匿名数据页 \\
+\code{ring} & 是 & 否 & 否 & 有环，未登记数据页 \\
+\code{released} & 是 & 是 & 是 & 先前登记过，现已注销 \\
+\code{held} & 是 & 是 & 否 & A 的登记持续有效 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{held} 仍然会清理。它等子进程退出、父进程完成写入与数据检查后才注销。父进程最后关闭环描述符。四组用相同的用户数据初值。把创建与撤销的位置作为实验变量，就不需要猜文件 I/O 的时间是否恰好与进程创建重叠。
+
+\subsection{在相邻两组中定位真正变化的时刻}
+请先比较 \code{released write} 和 \code{held write}，暂时不要看故障统计。它们在 \code{before\_fork} 处的父 A 叶项都为 \code{0x204278d7}。内容相同，地址相同，权限也相同。由于它们是两次独立启动，物理页号相等仅是数值巧合。能比较的是各自进程创建前后同一地址的关系。
+
+\begin{center}\small
+\begin{tabular}{l l l}
+\toprule
+\code{child\_write} 处 & 已提前注销 & 仍在登记 \\
+\midrule
+父 A & \code{0x8109e000}，只读 & \code{0x8109e000}，可写 \\
+子 A & \code{0x8109e000}，只读 & \code{0x8109b000}，可写 \\
+父 B & \code{0x8109d000}，只读 & \code{0x8109d000}，只读 \\
+子 B & \code{0x8109d000}，只读 & \code{0x8109d000}，只读 \\
+\bottomrule
+\end{tabular}
+\end{center}
+第三列中，父子 A 已是两张不同的可写页，双方的前两个字仍为 17 和 85。B 保持共享。第一个解释预言所有页都共享，与 A 冲突。第二个解释预言整个映射一起分离，与 B 冲突。第三个解释暂时留下。但一页对齐、整页登记还不能区分“只处理完整包含的页”和“只要碰到一个字节就处理整页”。
+
+
+\begin{pitfallbox}{不要只截取写后的那一行}
+这两个样本在 \code{child\_done} 处恰好都得到父 A 为 \code{0x8109e000}、子 A 为 \code{0x8109b000}。这两个物理页号甚至连数值都一样。只保留最后一张图，很容易误以为它们在同一步产生了新页。写前快照和按 PC 筛选的异常，恰好能把两条历史拆开。
+\end{pitfallbox}
+
+
+\subsection{零次目标缺页的两种含义}
+一共四种登记状态，各用子写和子只读执行一次。表中每个二元组的第一项是子目标指令的页故障次数，第二项是父进程等待后目标写入的次数。两次 \code{seed} 初始化异常单独核对，不算进表格。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c X}
+\toprule
+Linux 组 & 子写，父写 & 子读，父写 & 子目标操作前的 A \\
+\midrule
+\code{plain} & $(1,1)$ & $(0,1)$ & 共享，只读 \\
+\code{ring} & $(1,1)$ & $(0,1)$ & 共享，只读 \\
+\code{released} & $(1,1)$ & $(0,1)$ & 共享，只读 \\
+\code{held} & $(0,0)$ & $(0,0)$ & 分离，双方可写 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+左边三组改成只读后，子进程不再需要突破写保护，故障数从一降为零。父进程仍面对那条只读映射。最后一组即使子进程真的把 17 写成 51，也不会在该条指令产生写保护异常，它开始时已经有自己的可写页。
+
+若把“目标缺页次数减少”直接写成“节约了复制成本”，最后一行的只读对照会给出反例。子进程一次也没写，A 却已经有两份物理存储。对于只读备份，额外数据页的代价从原来的零变成一。对于确实写入的子进程，两组最终都需要各自的一份，最明显的差异是成本发生的时刻。
+
+\paragraph{两个不能相加的数}
+一次 Linux 进程运行期间，系统可能还会处理指令页、状态字、内核启动路径产生的异常。表中的零只对应目标符号。若用全系统缺页总量减去表中的次数，得不到“创建进程时主动复制的页数”。主动复制本来就可能完全不经过用户写故障路径。
+
+\subsection{为什么要加上只读子进程}
+前一组两次写入之间仍需回答一个挑剔的问题。调试停点确实在子存储之前，但用户程序靠近这个停点，这段代码会不会还有别的写入？查看汇编可见 \code{child} 分支此前只读 A。进一步，用 \code{--child read} 从源头删除子目标存储，也仍能观察到创建后的分离。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_fork.py --linux "$IMAGE" \
+    --mode held --child read
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (a) at (0,0) {父 A 初始为 17};
+\node[kernnode] (b) at (5,1.2) {父页 P，17};
+\node[usernode] (c) at (5,-1.2) {子页 C，17};
+\node[kernnode] (d) at (10,1.2) {父页 P，68};
+\node[graynode] (e) at (10,-1.2) {子进程验证后退出};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (a)--node[below,sloped]{已经分离}(c);
+\draw[vecarrow] (c)--node[below]{仅载入}(e);
+\draw[vecarrow] (b)--node[above]{等待后写入}(d);
+\draw[dasharrow] (e)--(d);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+这时我们已经能把分离时刻缩小到创建前的停点与子目标操作前的停点之间。要进一步排除子进程早先那条普通载入造成的影响，下一组八页实验会在子进程分支的第一条指令就停下。在那之前，先进入 Linux 源码，定位到底是谁愿意在创建过程中承担复制。

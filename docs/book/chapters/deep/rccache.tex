@@ -1,0 +1,36 @@
+\section{缓存已经清空，进程为什么还能读到 R}
+
+\code{cache} 创建一个只有首字节 R 的文件，先同步，随后建立允许读写的共享映射。探针只触发一次读缺页。再用 \code{get\_page} 取出同一缓存条目，核对页表翻译与条目记录的物理地址。下面用 P、Q 代替每次启动可能变化的页框地址。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l l l@{}}
+\toprule
+操作结束时 & 缓存条目及借用数 & 用户叶项 & P 的物理引用 \\
+\midrule
+读缺页完成，探针另借一次 & 指向 P，1 & 指向 P & 2 \\
+要求把缓存缩到零 & 指向 P，1 & 指向 P & 2 \\
+结束借用，再缩到零 & 条目已移除 & 指向 P & 1 \\
+按相同文件页号重新取页 & 指向 Q，1 & 指向 P & 1 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第一次收缩时缓存条目仍被借用，扫描器跳过它。第二次收缩撤掉缓存持有的那一份物理引用，剩下的一份由用户映射持有。此时去查缓存会未命中。回填用的是另一张页，所以实验打印 \code{separate=1 mapped=R cache=R}。两个 R 是从两个物理地址分别读出的。
+
+\subsection{读缺页为何带来一次写回}
+
+\code{dirty\_after\_read=1} 看似与准备阶段的同步矛盾。沿 \code{do\_page\_fault} 的共享分支向下读，在成功安装 PTE 后可以看到如下判断。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (is_write || (file_vma_flags & VM_WRITE)) {
+    fs::page_cache::mark_dirty(cp);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+右半边判断区域是否允许写。本次读入时就开放了写权限，将来用户直接写这张页未必再次陷入内核。提前标脏可以覆盖一部分这样的写入，也意味着只读过一次就可能承担写回开销。若同步把脏标志清掉，还需解释下一次写入由谁重新发现。
+
+\begin{pitfallbox}{把同一个文件页的身份也纳入验收}
+这次实测停在重新装入后，没有继续改写。它确认旧页仍然有效，同时确认再次查缓存已得到另一页。要保证活跃共享映射始终看到一致内容，设计者还需要在淘汰时协调已有映射，或在存在映射时保留可查到的唯一缓存身份。只检查页框有无被过早归还会漏掉这一层要求。
+\end{pitfallbox}

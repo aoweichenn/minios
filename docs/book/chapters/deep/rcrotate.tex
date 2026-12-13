@@ -1,0 +1,43 @@
+\section{只改一处停止条件，多回收了哪一页}
+
+重看 \code{shrink\_inactive\_list}。原版对“没有可用槽”和“已经分到槽，内容仍放不下”都选择结束本轮。第一种情况下队列后面也需要新的槽。第二种情况下，后面可能恰好有能压缩的页面。为了只改变第二种行为，运行以下对照。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_reclaim.py capacity
+python3 scripts/book_reclaim.py rotate
+\end{lstlisting}
+\end{minipage}\par
+
+两轮各在一台新客户机中完成。\code{rotate} 只修改临时副本中写槽失败的分支，释放槽后把当前候选移到非活动头，继续处理尾部。原有迭代上限保持为进入循环时非活动数加一。没有这个上限，一列全都装不下的页面可以反复旋转。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (!swap_write(slot, tp->pa)) {
+    swap_free_slot(slot);
+    tp->lru_link.unlink();
+    g_inactive_lru.push_front(&tp->lru_link);
+    continue;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X r r r r c@{}}
+\toprule
+版本 & 动作 & 本轮回收 & 常驻 & 非活动 & 已用槽 & 页 32、33 已换出 \\
+\midrule
+原版 & 首次 & 32 & 2 & 2 & 32 & 0、0 \\
+ & 立即重试 & 0 & 2 & 2 & 32 & 0、0 \\
+ & 读回页 0 后再扫 & 2 & 1 & 0 & 33 & 1、1 \\
+\midrule
+对照 & 首次 & 33 & 1 & 1 & 33 & 0、1 \\
+ & 立即重试 & 0 & 1 & 1 & 33 & 0、1 \\
+ & 读回页 0 后再扫 & 1 & 1 & 0 & 33 & 1、1 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+原版重试仍遇到页 32。对照第一次就越过它，先保存页 33。随后两轮都读回页 0，逐字节确认原数据正确。这一步释放了一个原样位置，也释放了槽 0 的最后一份引用。下一次扫描页 32 时，两轮都复用了槽 0。新回来的页 0 在活动队列，没有被本次只扫非活动队列的命令再次换出。
+
+这个改动改善的是一类输入的进度。它需要额外遍历，可能重复尝试压缩不能存放的页面。若要评价吞吐，还要记录每轮处理的字节、失败次数、锁内时长和每个候选的等待轮数。只凭 33 大于 32 无法得出普遍更快的结论。

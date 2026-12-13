@@ -1,0 +1,25 @@
+\subsection{从 QEMU 日志里筛出五条指令}
+脚本用 \code{-d int} 记录异常。先从本次用户 ELF 得到目标 PC 集合，再按异常原因和 PC 过滤。下面节录一次 miniOS 运行的关键字段，略去重复的 Hart 和文字说明。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+cause=0xf epc=0x4000002c tval=0x50000000
+cause=0xf epc=0x40000034 tval=0x50001000
+cause=0xf epc=0x400000ac tval=0x50000000
+cause=0xf epc=0x40000070 tval=0x50000000
+\end{lstlisting}
+\end{minipage}\par
+四行都是存储缺页，后三行里有两行重复指向 A。若按地址计数，会得到 A 三次、B 一次。按待测符号过滤，只有前两行属于目标的三条存储。另两处是后续 COW 阶段的指令。再次确认同一地址可以在不同指令和不同地址空间下触发不同缺页。
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+符号 & miniOS PC & Linux PC & 两边各自的存储缺页数 \\
+\midrule
+\code{first} & \code{0x4000002c} & \code{0x40000038} & 1 \\
+\code{repeat} & \code{0x40000030} & \code{0x4000003c} & 0 \\
+\code{second} & \code{0x40000034} & \code{0x40000040} & 1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+这里靠最小客体与固定用户程序消除同 PC 的其他进程干扰。若搬到多进程环境，两个不同任务完全可能运行同一个程序并使用相同 PC。还要给事件加地址空间、任务身份与采样起止条件。页面访问成功与否需要结合串口的 \code{values OK}，异常日志本身没有保存用户级的最终比较结果。

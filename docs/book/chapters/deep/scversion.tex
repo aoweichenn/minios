@@ -1,0 +1,45 @@
+\section{先读版本号，再决定能不能挂载}
+
+在日志里搜索 \code{ext4}，会看到 \code{Formatted v3-ext4 disk}。这个字符串很容易让人以为拿到了一张能由标准 ext4 工具直接读写的镜像。先从二进制格式入手。\code{kernel/fs/minifs.cpp} 用自己的 \code{MiniSuperblock}、\code{DiskInode}、\code{DiskDirEntry} 和单槽日志。本文统一称它为 minifs-v3。它借鉴了 ext4 的块组、延迟初始化和连续区间映射。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+# first eight bytes, little-endian
+49 4e 49 4d   03 00 00 00
+\end{lstlisting}
+\end{minipage}\par
+
+\code{MINIFS\_MAGIC} 的常量是 \code{0x4d494e49}。小端机器把最低字节 \code{49} 放在最前，因此按屏幕上的字符顺序寻找 \code{MINI} 可能找不到这份超级块。接下来四字节是版本号。最初八个字节就能决定本课挂载流程会走到哪一个分支。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (g_sb_disk.magic != MINIFS_MAGIC ||
+    g_sb_disk.version != MINIFS_VERSION) {
+    if (!format_if_needed || !format_disk()) {
+        return nullptr;
+    }
+} else {
+    // initialize the journal, replay, then reload group descriptors
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\code{fs::init} 传入的 \code{format\_if\_needed} 为真。仅仅版本变了，也会进入格式化分支。运行 \code{python3 scripts/book\_scale.py version}。先用 \code{lesson-10} 原版两次启动产生一张带文件的 4 MiB v2 盘。主机读取开头，确认魔数和版本 2，保留原文件，再将字节复制到另一份 \code{lesson-11} 临时目录。第二个内核只走到文件系统初始化，不再创建新的启动标记。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+source v2 unchanged, v3 root in disposable copy is empty
+\end{lstlisting}
+\end{minipage}\par
+
+测试逐字节核对 v2 原件没有变化。副本已经能读出版本 3，根目录没有有效条目。即便磁盘某个位置仍保留旧的正文片段，也没有通过原来的名字找回文件。这条路径做的是重新初始化。迁移数据需要先由理解旧格式的实现读出文件，再在新盘上重建并核对它们。
+
+\begin{pitfallbox}{为什么这里不用原版全部自测观察转换}
+完整自测会在看不到标记时创建一个同名文件，内容也是固定短串。于是格式化一张旧盘，再写同样的标记，下一次启动依旧可能读到“正确答案”。只运行到挂载结束，才能把格式切换与测试程序重新创建样本的行为分离。
+\end{pitfallbox}
+
+\subsection{主机读盘器信任什么}
+
+打开 \code{scripts/book\_scale.py} 中的 \code{Image}。它以只读方式打开实验产生的原始镜像，按 $4096b$ 定位第 $b$ 块。每次只取一块，检查是否取得完整的 4,096 字节。64 GiB 镜像无需整个读到内存。\code{struct.unpack\_from} 的格式前缀 \code{<} 明确指定小端，所有字段的宽度和填充都在格式串里给出。
+
+主机程序知道这两课使用的文件系统结构，和内核不共用查找、分配或校验函数。它可以检验本章生成的已知样本是否符合预期。它不尝试修复文件系统，也不需要把镜像挂到宿主机器上。

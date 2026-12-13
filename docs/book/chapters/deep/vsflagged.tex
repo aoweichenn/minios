@@ -1,0 +1,27 @@
+\section{带直接读标志的句柄写 Y，为什么仍然标脏}
+
+现在解释 \code{mixed} 的第四行。跟随 \code{fs::write} 到 \code{pc\_file\_write}，能看到对追加标志的检查。进入按页循环后，它对每个片段调用 \code{get\_page}、复制、标脏、释放借用，再更新位置和长度。普通文件这条写路径没有与读取对应的 \code{O\_DIRECT} 分支。
+
+因此，用 d 自己刚写下的 Y，随即用 d 读同一偏移，仍可能得到 X。它的写落在缓存里，读绕开缓存。普通读者 c 倒是已经能看到 Y。最后一次 \code{fsync(d)} 让两者都读到 Y。
+
+\subsection{若要让两条路径可以混用}
+
+先定义一个简化的串行语义。已经返回成功的写请求，后续通过任意一个句柄读其覆盖范围，都应能看见它。假设不处理并发映射写，至少需要以下协议。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+切换方向 & 进入新路径之前 & 容易漏掉的结果 \\
+\midrule
+缓存写后直接读 & 查找重叠的脏页，完成必要写回并等待 & 写回失败时不能继续把旧后端内容当作新的成功结果 \\
+缓存读后直接写 & 协调重叠的缓存页，阻止旧副本遮住新内容 & 若仍有人借用或映射该页，失效操作可能无法立即完成 \\
+直接写后缓存读 & 确保后续填充看到完成后的数据 & 正在进行的旧预读可能晚到并重新填入旧内容 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+一旦允许并发访问，还要保证“处理重叠范围”和“发起底层 I/O”之间不被新的冲突写入穿过。只在函数开头无条件清空全部缓存，会引入不必要的等待，也没有说明如何处理脏数据。
+
+\begin{linuxbox}{沿 iomap 找到两条不同的准备路径}
+在 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/fs/iomap/direct-io.c\#L556}{直接读准备}和\href{https://github.com/torvalds/linux/blob/v6.6/fs/iomap/direct-io.c\#L598}{直接写准备}中分别查找等待写回和失效处理。再进 \href{https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c\#L2560}{filemap 辅助函数}检查范围与不能等待时的返回。具体文件系统还需决定重试、退回缓存路径或向上报告错误。
+\end{linuxbox}

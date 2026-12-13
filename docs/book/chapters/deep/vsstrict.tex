@@ -1,0 +1,33 @@
+\section{只收紧一个条件，还缺少哪种返回值}
+
+\code{strict} 只修改临时副本中 \code{pc\_file\_read} 调用 \code{get\_page} 的实参，把 \code{create\_zero\_if\_eof} 设为假。普通写路径的同名选项保留原样。读请求的起点仍在一个已经同步、有确定内容的文件内部。注入时机与上一轮完全一致。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+direct returned=0 byte=7e pages=1 reads=0 mask=0
+demand returned=0 byte=7e pages=1 reads=0 mask=0
+retry  returned=1 byte=42 pages=1 reads=2 mask=2
+reload returned=1 byte=42 pages=1 reads=2 mask=2
+\end{lstlisting}
+\end{minipage}\par
+
+这次第二行没有把尚未取得内容的页发布到缓存。第三行移除故障以后，首次重试就能从磁盘重新读出 B。两版在第四行都正确，所以只检查最终读回内容会漏掉此前的差异。
+
+\subsection{接口中还混在一起的状态}
+
+第二行的零长度仍然有歧义。应用面对普通文件可能以为已经到了末尾，实际起点还在文件内部。\code{get\_page} 返回空指针时也没有携带区分分配失败、底层失败、需要重试的信息。要把这些状态可靠传上去，需要沿调用链逐层保留原因。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+条件 & 对缓存的要求 & 对调用者的建议语义 \\
+\midrule
+位置已在末尾 & 无须构造缓存项 & 正常返回零字节 \\
+逻辑空洞 & 后端明确确认后可提供零页 & 按有效范围返回读出的零字节数据 \\
+第一张页读取失败 & 不发布未就绪内容 & 返回可区分的错误 \\
+先成功一部分再失败 & 已完成的有效页可以保留 & 返回有效前缀，位置只前进实际复制的长度 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这张表描述拟议的接口。副本只验证了阻止错误填充的效果。要把它作为通用改动，还应检查其他后端如何表示空洞，读取中途长度变化时如何重新判断末端，以及调用者是否能处理新的失败语义。

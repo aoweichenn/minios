@@ -1,0 +1,9 @@
+\subsection{对照 Linux 6.6，找负责做决定的函数}
+读大系统不必从整个目录开始。先挑一个能从用户态观察的动作，查它到达哪一层才开始依赖调用者的上下文。以下链接固定在 v6.6。
+\begin{description}
+\item[编号] 从\href{https://github.com/torvalds/linux/blob/v6.6/kernel/sys.c\#L904-L915}{获取进程号}进入 \code{task\_tgid\_vnr}，再读\href{https://github.com/torvalds/linux/blob/v6.6/kernel/pid.c\#L440-L477}{按命名空间翻译编号}。先分清线程组号与线程号，再看目标层级超出范围或者层级上的命名空间不匹配时返回什么。不能把输出的 PID 永久当作对象引用。
+\item[挂载] 在\href{https://github.com/torvalds/linux/blob/v6.6/kernel/nsproxy.c\#L141}{命名空间复制入口}和\href{https://github.com/torvalds/linux/blob/v6.6/fs/namespace.c\#L3544}{挂载命名空间复制}中沿标志位阅读。找复用已有对象的分支，再找创建新树时怎样处理根和工作目录。挂载关系与底层文件内容是两份不同的状态。
+\item[CPU] 从\href{https://github.com/torvalds/linux/blob/v6.6/Documentation/admin-guide/cgroup-v2.rst\#L977-L988}{带宽接口}查最大用量和周期两个参数，再到\href{https://github.com/torvalds/linux/blob/v6.6/kernel/sched/fair.c}{公平调度器}搜索 \code{throttle\_cfs\_rq}、\code{unthrottle\_cfs\_rq}。分别追踪耗尽时如何退出竞争、补充后如何恢复。
+\item[内存] 从\href{https://github.com/torvalds/linux/blob/v6.6/Documentation/admin-guide/cgroup-v2.rst\#L1116-L1126}{内存硬上限}读到回收和组内内存不足处理，再在\href{https://github.com/torvalds/linux/blob/v6.6/mm/memcontrol.c}{内存控制器}查 \code{try\_charge\_memcg}。达到限制后的处理包含回收与失败政策，不能把一个拒绝计数等同于已有进程被终止。
+\end{description}
+对照完成后，把本课 \code{/proc/cgroups} 视为专门为演示编排的报告。这里按组打印页数、拍数和任务数。Linux 的控制文件有自己的接口和单位，不能把本课这一行直接输入 Linux 监控工具。

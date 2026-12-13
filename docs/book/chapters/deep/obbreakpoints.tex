@@ -1,0 +1,28 @@
+\subsection{五个领域的十二组后续观察}
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabularx}{\linewidth}{r l l X}
+\toprule
+ & miniOS 搜索词 & Linux v6.6 搜索词 & 本轮要带走的数据 \\
+\midrule
+1 & \code{kmain} & \code{start\_kernel} & 内核主函数开始时哪部分启动已经结束 \\
+2 & \code{trap\_dispatch} & \code{do\_page\_fault} & 同一类用户异常的入口保存帧 \\
+3 & \code{mm::do\_page\_fault} & \code{handle\_mm\_fault} & 地址、访问方向与允许权限 \\
+4 & \code{shrink\_active\_list} & \code{shrink\_active\_list} & 扫描对象、保留和降级数量 \\
+5 & \code{split\_huge\_page} & \code{split\_huge\_page\_to\_list} & 改的是页表层次还是物理页管理粒度 \\
+6 & \code{pick\_next\_eevdf\_locked} & \code{pick\_eevdf} & 候选资格与截止值 \\
+7 & \code{run\_container\_demo} & \code{copy\_namespaces} & 哪个对象真正持有隔离状态 \\
+8 & \code{fs::path\_lookup} & \code{path\_lookupat} & 路径何时需要重新查找 \\
+9 & \code{create\_snapshot} & \code{btrfs\_mksubvol} & 新根引用与共享数据何时分离 \\
+10 & \code{fs::epoll\_wait} & \code{ep\_poll} & 就绪队列、唤醒与实际返回数 \\
+11 & \code{io::uring\_enter} & \code{io\_uring\_enter} & 已提交数与已完成数的差异 \\
+12 & \code{bpf::verify} & \code{bpf\_check} & 当前验证状态如何分叉和合并 \\
+\bottomrule
+\end{tabularx}
+\caption{跨内核源码索引。搜索词可能是宏参数或被内联的函数，需查询本次构建的符号表。}
+\label{tab:master-compare}
+\end{table}
+
+沿表向下，前两项对应启动与异常，接着三项是内存，再往下是调度和隔离、路径和存储、事件与异步处理。一次只选一行。从该行右侧提出问题，准备能走到那段代码的工作负载，然后才决定断点。精简 \code{/init} 只做匿名访问，不能拿它等待 Btrfs 快照或程序验证器。
+
+两边函数的职责可能只部分重合。例如 Linux 拆分一个大页映射和拆分它背后的物理大页属于两个层次。先看 \code{split\_huge\_pmd} 一侧如何改变页表，再看物理页拆分函数。miniOS 的一次调用也要分开记录叶项变化和引用处理。

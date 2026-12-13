@@ -1,0 +1,20 @@
+\section{让真正的 Linux 完成第 701 号请求}
+\label{sec:real-fixed}
+\subsection{准备一颗能启动的 RISC-V 内核}
+这个实验只需要可由 QEMU 加载的 RV64 Linux \code{Image}。脚本用本机 LLVM 交叉编译一个很小的用户程序，再生成只含必要文件的内存根文件系统。无需为这一步安装客体发行版或准备带符号的 \code{vmlinux}。运行中不挂载宿主目录，不给客体配置网卡。
+
+本次实测镜像来自\href{https://deb.debian.org/debian/dists/trixie/main/installer-riscv64/current/images/netboot/}{Debian trixie 的 RISC-V 网络引导目录}，相对路径为 \code{debian-installer/riscv64/linux}。启动日志报告 \code{6.12.117+deb13-riscv64}。下载页的 current 会更新。实验目录的说明给出取文件及对照发布方摘要的方法。以下命令假定已在仓库根目录把本机镜像的路径赋给变量。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+IMAGE=/path/to/rv64/Image
+python3 scripts/book_linux_fixed.py --linux "$IMAGE"
+python3 scripts/book_linux_fixed.py --linux "$IMAGE" --walk
+\end{lstlisting}
+\end{minipage}\par
+两条命令都执行真的系统调用。带 \code{--walk} 的版本还在客体的四个用户指令地址暂停，取寄存器并读取客体物理内存。第二条不会调用交互式调试器。脚本通过临时目录内两个 Unix 套接字控制自己启动的 QEMU。
+
+
+\begin{pitfallbox}{把三种地址材料分开}
+启动镜像提供机器指令，客体用户 ELF 提供探针位置，带符号内核 ELF 才用于按内核函数名和源码行停机。本节只用前两项。即使拿到另一份 v6.6 的完整调试符号，也不能把那些地址套到这颗发行版内核上。
+\end{pitfallbox}

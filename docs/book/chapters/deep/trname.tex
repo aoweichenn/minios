@@ -1,0 +1,49 @@
+\section{应答里那两个字节为什么能表示完整的名字}
+
+本地服务端核对全部 25 个查询字节后，保留查询编号和问题，将标志改为 \code{0x8180}、回答数改为一，再追加 16 字节。下面的偏移相对 DNS 消息起点，不包括 IP 或 UDP 头。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+偏移 & 字节 & 字段 & 解释 \\
+\midrule
+25 至 26 & \code{c0 0c} & NAME & 引用问题区中偏移 12 的名字 \\
+27 至 28 & \code{00 01} & TYPE & IPv4 地址记录 \\
+29 至 30 & \code{00 01} & CLASS & IN \\
+31 至 34 & \code{00 00 00 3c} & TTL & 60 秒 \\
+35 至 36 & \code{00 04} & RDLENGTH & 后续数据占四字节 \\
+37 至 40 & \code{7f 00 00 01} & RDATA & 127.0.0.1 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+按照 \href{https://www.rfc-editor.org/rfc/rfc1035.html\#section-4.1.4}{RFC 1035 的名字压缩格式}，指针前两位为一，余下 14 位是相对整份消息开头的偏移。\code{0xc00c} 去掉最高两位就是 12，恰好是问题里 \code{02 6f 73} 的位置。这种编码允许回答区只用两个字节，再次表示一个占九字节的名字。
+
+\subsection{跳过名字和展开名字是两个任务}
+
+\code{dns\_skip\_name} 收到一个可修改的 \code{off}。遇到普通长度时，前进一个字节加标签长度。遇到终止零再前进一步。遇到压缩指针时，检查现场是否还容得下两个字节，把 \code{off} 向后移动二，直接返回。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+question   12 -> 15 -> 20 -> 21 -> 25
+answer     25 -> 27 -> 37 -> 41
+\end{lstlisting}
+\end{minipage}\par
+
+问题区最后的四步长来自 QTYPE 与 QCLASS。回答区的十步长来自类型、类别、TTL 和数据长度。代码还检查剩余范围、应答位、查询编号、返回码与回答数量，遇到第一条符合 A、IN 和四字节长度的记录便组合地址返回。表中最后从 37 到 41 表示消耗的地址范围，成功分支读出后直接退出。
+
+若任务是打印完整名字，就需要跟到指针指向的位置继续解释，同时保留下一字段所在的游标 27。当前函数只负责移动到下一字段。它没有构造完整的名字，也没有验证一条别名链所表达的最终映射。讲解这个区别时，把“名字指向哪里”和“读取类型从哪里开始”分别记录，能避免把两个游标混在一起。
+
+\subsection{第二个请求为什么没有第二份查询}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[app] dns=25/41 id=1200 peer=40000
+[app] run=0 ok=1 n=13 data=abc0123456789 queries=1
+[app] run=1 ok=1 n=8 data=abc01234 queries=1
+\end{lstlisting}
+\end{minipage}\par
+
+同一份实验内核里，\code{DnsCacheEntry} 包含 64 字节名字、地址和有效标志。解析器缓存第一轮结果，第二轮在查表阶段直接命中。探针用查询编号相对初值的增量计数，服务端也只接收一次 UDP 请求。两个 TCP 请求却分别经过创建连接、发送请求、接收响应和关闭。
+
+应答明确携带 60 秒 TTL，当前缓存项没有存入过期时刻。查表还使用原始名字的字符串比较。满 16 项之后，插入新名字的后备分支选择槽零。这个缓存说明怎样复用一次解析的结果，不能用来推断已经具备按 TTL 更新的名字服务。

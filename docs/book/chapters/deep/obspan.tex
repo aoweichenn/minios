@@ -1,0 +1,22 @@
+\subsection{实验三，长度七为什么可能涉及两张页}
+\code{spanning} 把一个静态数组按 4096 对齐，容量 8192。从偏移 4093 起登记七字节。请求从文件偏移三读九字节，前后各保留一个点号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py spanning
+spans=2 pages_delta=0 result=7 guard=.DEFGHIJ.
+\end{lstlisting}
+\end{minipage}\par
+第一页最后三个位置写 D、E、F。第二页开头四个位置写 G、H、I、J。设页大小 $P$、起点 $a$、非零长度 $n$，且末地址可以表示。覆盖页数为
+\[
+ 1+\left\lfloor\frac{a+n-1}{P}\right\rfloor
+    -\left\lfloor\frac{a}{P}\right\rfloor .
+\]
+写成首尾闭区间避免把恰在下一页边界结束的区间多算一页。零长度需在计算前单独处理。若起点很大，先用 $n-1\le\mathrm{MAX}-a$ 检查末地址，再做加法。
+
+
+\begin{hwbox}{虚拟区间、物理页与设备段}
+这个数组早已作为内核静态数据存在，登记前还做了填充。日志里的零表示在该次登记前后，伙伴系统的空闲页数没有净变化。页覆盖数二是根据地址对齐和长度算出来的。即使换成有页引用的实现，两张相邻虚拟页的物理页号也未必相邻。设备能处理几段还取决于映射与合并规则。
+\end{hwbox}
+
+换成长度三，最后一字节落在第一页的 4095，只涉及一页。长度四就到了第二页。用这两个相邻输入测试按页计费，往往比把缓冲区放大一倍更容易暴露边界错误。

@@ -1,0 +1,74 @@
+服务器里有六条连接，每条连接都还有五个字节可读。事件循环刚刚调用 \code{epoll\_wait}，返回零。没有断网，没有超时，也没有另一个线程抢先把数据读走。下一次应该把等待时间设得长一些，还是直接再读？
+
+这一章从一根管道开始，把“有数据”“有人通知”“有人接到通知”逐一分开。读到六连接服务器时，可以亲手造出开头的情况。最后把事件循环里的回复换成文件内容，追踪一次发送从哪张物理页取数，到底复制了几遍。
+
+\begin{labbox}{先选一条适合自己的入口}
+只熟悉应用开发的读者可以先跑 \code{modes}，把一次 \code{write}、一次 \code{read} 和一次查询分别写成三行。想直接读内核的读者可从 \code{gap} 与 \code{blocking} 开始，分别找一条被遗漏的通知和一个没有被叫醒的线程。对照数据路径时，建议把第八章的页缓存和第九章的 TCP 接收环放在手边。
+\end{labbox}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+参数 & 可以用输出回答的问题 \\
+\midrule
+\code{ring}、\code{pressure} & 4 KiB 用满后，一次两字节写入能否被另一个写者插入？\\
+\code{modes}、\code{identity} & ET 通知能否合并？两次登记同一对象，改掉的是哪一个？\\
+\code{gap}、\code{blocking} & 一条消息在登记期间到达会怎样？有候选就一定能叫醒线程吗？\\
+\code{batch}、\code{stale} & 为什么一次只返回 32 项？第一个过期的候选会挡住谁？\\
+\code{fanout}、\code{cost} & 一个对象通知许多人，与许多对象中只有一个活跃，代价一样吗？\\
+\code{reactor} & 六个客户端分两次发送，怎样逐条恢复十二条消息？\\
+\code{offsets}、\code{pin} & 跨三页的请求如何切片？输出回调中收缩缓存会留下哪一页？\\
+\code{copies} & 页边界怎样改变 TCP 分段？文件位置等于实际交付量吗？\\
+\code{resume} & 文件长于接收环，窗口重开后谁来触发下一次发送？\\
+\code{baseline} & 原版四核测试到底断言了什么？\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}
+python3 scripts/book_events.py modes
+python3 scripts/book_events.py single
+python3 scripts/book_events.py baseline
+\end{lstlisting}
+
+在当前仓库根目录运行。\code{single} 连跑十五组，省略参数则在最后追加四核原版。实验代码在 \code{docs/labs/events/}。脚本从 \code{lesson-08} 为每组和对照版分别导出临时源文件，启动 128 MiB 的 QEMU 虚拟机。单核实验关闭虚拟网卡，初始化调度器和文件系统后屏蔽本核时钟中断。\code{blocking} 最后一轮会恢复时钟。管道竞争依靠主动让出 CPU 安排执行次序。数据量与代码路径可复核，不能用这样的运行条件测算多核吞吐量。
+
+\section{读事件循环前，先分清四种返回值}
+
+想象一个日志采集程序。有一个线程向管道写日志，另一个线程等待读取。两者共用内核中的一页内存。开始时，消费端可以直接调用阻塞的读操作。若采集线程还要照顾另五个来源，它就需要一种办法，在任一来源可以处理时醒来。下面是一段故意省去错误处理的教学代码。
+
+\begin{lstlisting}[language=C++]
+fs::File *r, *w;
+fs::create_pipe(r, w);
+auto* ep = fs::epoll_create();
+fs::EpollEvent interest{fs::EPOLLIN, 71};
+fs::epoll_ctl(ep, fs::EPOLL_CTL_ADD, r, &interest);
+fs::write(w, "AB", 2);
+fs::EpollEvent out[4]{};
+auto n = fs::epoll_wait(ep, out, 4, 0);
+\end{lstlisting}
+
+写成功后答案是 2。最后一行的答案是 1。再查 \code{out[0].events} 也得到 1。若此时读一个字节，又得到一个 1。四个返回量分别用字节、事件项、位集合、字节计量。把多个 1 写在一起，反而很容易忘记它们的单位。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+表达式 & 本次的值 & 它没有回答什么 \\
+\midrule
+\code{write(w, "AB", 2)} & 2 字节 & 读者运行了吗？\\
+\code{epoll\_wait(...)} & 1 项 & 每项可以读几个字节？\\
+\code{out[0].events} & 1，即可读位 & 有几次写调用？\\
+\code{out[0].data} & 71，登记时的标签 & 这块文件对象是否还有有效引用？\\
+\code{read(r, buf, 1)} & 1 字节 & 下次读是否还会有通知？\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+代码中的 71 完全由调用者选定。假设程序把六条连接保存在数组里，可以用 0 至 5 标识各槽，并为监听者另选 100。也可以像本课自测一样，把指针转成整数存入。后者要求调用者自己保证指针的有效期。内核这里只负责把一个整数随事件交还。
+
+\paragraph{和第七章的文件描述符区分开}
+这几个接口直接接受内核 \code{File*}。没有从整数描述符表中查找文件，没有进入陷阱，也没有把结果复制到用户地址空间。后面看到 128 个被监控目标时，不要拿本课 \code{FdTable} 的 64 个槽来反驳。实验从未把这 128 个指针装入那张表。
+
+\begin{hwbox}{四核原版留下的三条记录}
+第一组用十个字节检查两种通知模式，中途改一次注册。第二组让一个服务线程为六个 TCP 客户端回显短串。第三组把 6,144 字节从临时文件发给逐字节校验的接收者。\code{scripts/test\_phase8.sh} 检查三条成功记录和正常关机。它没有测量执行时间、缓存命中次数或拷贝次数。本章会单独测量代码走过的分支和搬运的字节数。
+\end{hwbox}

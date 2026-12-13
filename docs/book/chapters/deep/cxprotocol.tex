@@ -1,0 +1,20 @@
+\subsection{下一次实验怎样区分缓存流量与调度停顿}
+先决定要推翻哪一种解释。若猜测争用越强，集中轮询的代价越大，可以在真实目标机固定核与频率，改变同时参与的核数，保持每核工作量不变。再单独做一组固定总工作量的实验，避免把扩展吞吐和完成固定任务混作同一条曲线。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+改变一项 & 保持一致 & 还应保存的观测 \\
+\midrule
+临界区长度 & 共享对象布局和进入次数 & 持锁时间、排队时间分别采样 \\
+节点间距 & 同一批任务、同一放行次序 & 可用时采样机器相关的一致性事件 \\
+工作线程数 & 核绑定方式和测试时长 & 实际上场时间、迁移、上下文切换 \\
+采样频率 & 相同输入和随机种子 & 无采样基线，估计读时钟的扰动 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+测尾延迟时，给每核预留独立数组，按预定间隔记录申请、获锁、释放三个时间戳。退出后合并，分别求等待和持有的分位数。不要在最热的临界区里再拿一把全局统计锁。前面那张表只能讨论整个批次，没有逐次等待样本，不能从它计算第 99 百分位的加锁延迟。
+
+\begin{linuxbox}{Linux 的两条对照路径}
+在 v6.6 \href{https://github.com/torvalds/linux/blob/v6.6/kernel/locking/mcs_spinlock.h\#L94}{MCS 解锁}里找同样的空后继、清尾与等待连边。再读\href{https://github.com/torvalds/linux/blob/v6.6/kernel/locking/qspinlock.c\#L293}{排队自旋锁慢路径}的 pending、尾编码与每核节点。后者还要照顾锁字大小和不同竞争程度，不能直接拿本课 64 字节的锁对象替代它做空间估算。
+\end{linuxbox}

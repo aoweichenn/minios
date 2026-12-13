@@ -1,161 +1,134 @@
-# Lesson 11：现代 ext4 存储引擎（`minifs-v3` 块组、懒初始化、Extent Tree 与 Inode 哈希表）
+# 第 11 课　从原始磁盘恢复一个文件
 
-> - **Git 标签**：`lesson-11`（增量对比：`git diff lesson-10..lesson-11`）
-> - **核心文件**：`kernel/fs/minifs.cpp`、`kernel/fs/journal.cpp`、`kernel/fs/include/fs/vfs.hpp`、`kernel/fs/vfs.cpp`、`kernel/shell/shell.cpp`
-> - **对标 Linux 6.x 源码**：`fs/ext4/extents.c`、`fs/ext4/balloc.c`、`fs/ext4/ialloc.c`、`fs/ext4/super.c`、`fs/inode.c`
-> - **本课验收命令**：`make clean && make build && make test-p6`
+> 配套教材第 12 章后半，基线为 `lesson-11`。本课要用一段独立的 Python 程序找到启动标记，预测一棵小型 extent 树会在哪里长满，再判断一笔被中断的同步到底留下了什么。
 
----
+## 1. 先辨别格式
 
-## 1. 为什么需要这一层？（问题与架构）
+从本版仓库根目录运行。需要 Git 课程标签、Python 3.9+、项目 LLVM 工具链和 QEMU。下面三组只用临时小盘。全部实验的资源要求见[实验索引](../labs/scale/README.md)。
 
-### 零基础先修：硬盘在操作系统眼里长什么样？
-写业务代码时我们习惯了「文件夹」和「文件名」，但在底层硬件眼里，**磁盘里根本没有文件和目录**——磁盘（以及本仓库用到的虚拟硬盘驱动 `VirtIO-Blk`）只是一条巨大的、按固定 **4 KiB（4096 字节）** 切成一格一格的「储物柜数组」：`Block 0, Block 1, Block 2, ...`。驱动只提供两个最原始的能力：「读第 `N` 号块」和「写第 `N` 号块」。**文件系统（Filesystem）的全部使命，就是在这条光秃秃的 4 KiB 块数组上，自己设计数据结构来组织目录、文件、空闲空间和断电恢复。**
-
-在 `lesson-10` 支持 64 GiB+ 大磁盘后，早期教学文件系统（单块位图 + 固定数组 `inode_cache[]` + 逐块指针）会立刻撞上三堵硬墙：
-1. **容量墙**：用一个 4 KiB 块当「空闲位图」（Bitmap，1 个 bit 表示 1 个块是否被占用），最多只能表达 $4096 \times 8 = 32768$ 个块（128 MiB），根本管不了 64 GiB 磁盘。
-2. **格式化墙**：64 GiB 磁盘按 ext4 经典比例共有 **512 个块组、约 419 万个文件元数据槽位（Inode）**，光 Inode 表就占 **512 MiB（131,072 个块）**。若格式化时傻傻地把 13 万个块全写 0 清空，虚拟机开机就会卡死几十秒！
-3. **寻址与内存墙**：逐块记录「文件第 0 页在块 X、第 1 页在块 Y…」对大文件元数据开销巨大；静态缓存数组 `inode_cache[MAX_INODES]` 也会随磁盘变大直接撑爆内存。
-
-`minifs-v3` 直接复刻了现代 Linux **ext4** 的四大支柱：
-- **块组（Block Group）**：把整块硬盘按每 **128 MiB（32768 块）** 切成一个独立自治的「小区」，每个小区自带一套位图和 Inode 表，容量可无限横向扩展。
-- **懒初始化（Lazy BG Init）**：格式化时只真正初始化 0 号小区，其余 511 个小区只在总账本上打一个「未初始化（`UNINIT`）」标签，**几毫秒就能格式化 64 GiB 磁盘**！
-- **区间树（Extent Tree）**：不再逐块记账，而是把连续物理块压缩成一句话——「逻辑第 0 块起，连续 500 块，物理起点在 1024」，相邻写入自动合并，碎片过多时自动升级为 B-Tree。
-- **Inode 哈希表（`inode_hashtable`）**：内存只缓存**当前真正打开过的文件**，彻底与磁盘总容量解耦。
-
-```mermaid
-flowchart TD
-    SB["Block 0: MiniSuperblock (version=3, magic=MINI)"] --> WAL["Blocks 1..32: WAL Journal (128 KiB 断电恢复日志)"]
-    WAL --> GDT["Blocks 33..33+gdt_blocks-1: GroupDesc Table (每块64个块组描述符)"]
-    GDT --> G0["Group 0 (立即初始化, 存放根目录 root_ino=1)"]
-    GDT --> GN["Group 1..N-1 (标记 BG_BLOCK_UNINIT | BG_INODE_UNINIT, 懒清零)"]
-    G0 --> GLayout["+0 数据块位图 | +1 Inode位图 | +2..+257 Inode表 | 剩余数据/目录块"]
-    GLayout --> DI["DiskInode (128 B): 含 ExtentHeader (0xF30A)"]
-    DI --> D0["depth=0: 4条内联 MiniExtent (每条最长覆盖128 MiB)"]
-    DI --> D1["depth=1: 4条 MiniExtentIdx -> 4 KiB ExtentBlock (每叶255条)"]
-```
-
----
-
-## 2. 核心数据结构与协议/ABI 设计
-
-所有写入磁盘的 C++ 结构体都像网络协议报文一样，通过 `static_assert` 锁死字节数，防止编译器插入隐形填充破坏磁盘布局（定义于 `kernel/fs/minifs.cpp`）：
-
-| 结构体 | 大小 | 盘上密度 | 关键字段与常量（白话释义） |
-| :--- | :---: | :---: | :--- |
-| `MiniSuperblock` | 88 B | Block 0 | 整盘总览：`magic = 0x4D494E49 ("MINI")`、`version = 3`、`blocks_per_group = 32768`、`inodes_per_group`、`num_groups`、`gdt_start = 33`、`root_ino = 1` |
-| `GroupDesc` | 64 B | 64 / 块 | 块组总账：`block_bitmap_blk`、`inode_bitmap_blk`、`inode_table_blk`、`data_start_blk`、`free_blocks_cnt`、`free_inodes_cnt`、`flags`、`itable_zeroed_blks` |
-| `ExtentHeader` | 16 B | 节点首部 | 区间树头：`magic = 0xF30A`（与 Linux `EXT4_EXT_MAGIC` 一字不差）、`entries`、`max_entries`（`4` 或 `255`）、`depth`（`0` 叶子 / `1` 索引） |
-| `MiniExtent` | 16 B | 4 内联 / 255 叶子 | 连续区间：`logical_blk`（文件内页号）、`len`（连续块数 `1..32768`）、`phys_blk`（64 位物理块号） |
-| `MiniExtentIdx` | 16 B | 4 内联索引 | 树索引项：`logical_blk`（子叶子最小逻辑块号）→ `leaf_blk`（指向 4 KiB 叶子块） |
-| `DiskInode` | 128 B | 32 / 块 | 文件身份证：`ino`、`type`、`nlink`、`size`、`ctime_tick`/`mtime_tick` + `ExtentHeader eh` + `union { extents[4]; indices[4]; }` |
-| `ExtentBlock` | 4096 B | 1 块 | 外部叶子块：`ExtentHeader` (16 B) + `MiniExtent extents[255]` (4080 B) |
-| `DiskDirEntry` | 64 B | 64 / 块 | 目录项（名字→身份证号映射）：`ino` (`u32`)、`type` (`u8`)、`name[59]` |
-
-关键标志位与内存结构：
-- **懒初始化标志**：`BG_BLOCK_UNINIT = 1U << 0`（数据块位图尚未清零）、`BG_INODE_UNINIT = 1U << 1`（Inode 位图尚未清零），配合 `itable_zeroed_blks` 记录本组 Inode 表已经清零的前缀块数。
-- **内存 Inode 哈希表**：`InodeHashNode *g_inode_ht[256]`，以 `ino & 255` 哈希分桶，支持数百万盘上 Inode 下 `O(1)` 查找。
-- **统计结构**：`fs::MiniFsStats`（`kernel/fs/include/fs/vfs.hpp`）供 Shell `df` 命令实时展示 `Groups`、`Inodes`、`ExtMerge` 与 `ExtSplit`。
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 毫秒级格式化与按需懒清零（`format_disk` / `ensure_group_*` / `write_disk_inode_wal_locked`）
-
-`format_disk()` 将最后 1 块留作 WAL 崩溃注入测试区（`usable_total = raw_blocks - 1`），把 Group 0 设为已初始化（`flags = 0`, `itable_zeroed_blks = 1`），其余 `1..num_groups-1` 全部打上 `BG_BLOCK_UNINIT | BG_INODE_UNINIT`。格式化阶段只需写入 Superblock（1 块）+ WAL 头部（1 块）+ Group 0 位图与首个 Inode 表块（3 块）+ GDT（64 GiB 盘仅 `512 / 64 = 8` 块），**全程仅写 ~14 块（< 5 ms）**！
-
-当某天第一次向未初始化的块组 `g` 申请块或 Inode 时，内核在 WAL 事务内透明补清位图并摘掉 `UNINIT` 标签：
-
-```cpp
-void ensure_group_block_bitmap_wal_locked(u32 group) {
-    if ((g_gdt[group].flags & BG_BLOCK_UNINIT) != 0) {
-        journal::log_write(g_gdt[group].block_bitmap_blk, g_zero_blk);
-        g_gdt[group].flags &= ~BG_BLOCK_UNINIT;
-        flush_group_desc_wal_locked(group);
-    }
-}
-```
-
-Inode 表同理：读取未清零区域时 `read_disk_inode_locked()` 直接内存清零返回（零磁盘 I/O）；写入时 `write_disk_inode_wal_locked()` 把 `[itable_zeroed_blks, tbl_blk_off)` 之间的前导块写入全零并推进 `itable_zeroed_blks`。
-
-### 3.2 WAL 事务内的「读己所写」（`read_meta_blk` + `journal::read_staged`）
-
-WAL（Write-Ahead Logging，与数据库事务日志完全同源）会把一个操作涉及的多次元数据修改（改位图、写 Inode、改目录块）先暂存到日志缓冲区，最后原子提交（`journal::commit_tx()`），防止中途断电把文件系统写坏。但同一事务内可能连续分配两块：第二次读位图若直接去读硬盘，会读到尚未刷盘的旧位图导致重复分配！因此 `lesson-11` 在 `kernel/fs/journal.cpp` 增加 `journal::read_staged()`，由 `read_meta_blk()` 优先命中当前事务暂存副本，保证事务内强一致。
-
-### 3.3 Extent Tree 查找、相邻合并与 `depth 0 -> 1` 树分裂
-
-`extent_array_lookup()` 在有序区间数组上二分查找物理块；`extent_array_insert()` 在插入 `(logical_blk, phys_blk)` 时优先尝试与前/后相邻区间合并：
-
-```cpp
-// 顺序写最常见路径：逻辑块号与物理块号都恰好衔接，且未超 32768 块上限 -> O(1) 合并！
-if (pos > 0) {
-    MiniExtent &prev = exts[pos - 1];
-    if (prev.logical_blk + prev.len == logical_blk &&
-        prev.phys_blk + prev.len == phys_blk && prev.len < MAX_EXTENT_LEN) {
-        ++prev.len;
-        ++g_ext_coalesces;
-        return true;
-    }
-}
-```
-
-当随机/稀疏写入把 `DiskInode` 内联的 4 条 `MiniExtent` 填满时，`extent_insert_wal_locked()` 自动向块分配器要一块 4 KiB `ExtentBlock` 作为叶子，把 4 条内联区间搬进叶子（容量瞬间暴涨到 `255` 条），将 `di.eh.depth` 从 `0` 升为 `1` 并在根节点改存 `MiniExtentIdx`。若叶子再被填满 255 条，则按 `mid = entries / 2` 对半分裂成左右两叶，把右叶索引插回根部，最大可容纳 $4 \times 255$ 段高度碎片化区间。
-
-### 3.4 局部性聚合与 Orlov 子目录扩散
-
-在 `alloc_block_wal_locked()` 中，扫描位图时按 **64 位整数（`u64`）** 一次跳过 64 个已满块（`if (words[w] == ~0ULL) continue;`）。创建普通文件时优先留在父目录所在块组（`pref_grp = parent_grp`）以最大化连续分配与 Extent 合并；创建子目录时则采用 Linux **Orlov 策略**（`pref_grp = (parent_grp + 1) % num_groups`）把不同目录树打散到不同块组，避免 0 号块组拥挤。
-
----
-
-## 4. 工程踩坑与设计权衡
-
-1. **64 GiB 磁盘 419 万 Inode 格式化 30 秒卡顿**：最初同步清零所有块组时，向虚拟盘连续写 13 万个零块导致启动直接假死。引入 `BG_BLOCK_UNINIT | BG_INODE_UNINIT` + `itable_zeroed_blks` 水位线后，格式化写入从 13 万+ 块锐减至 **~14 块**，耗时降至 < 5 ms。
-2. **2~4 MiB 迷你测试盘的元数据比例自适应**：自动化测试 `make test-p6` 只建 2~4 MiB 小镜像，若死板地每组划 256 块（1 MiB）当 Inode 表会吃光可用空间。`format_disk()` 在磁盘不足一个块组时自动按 `usable_total / 64` 缩放 `itable_blks`（最低 8 块 = 256 Inode），一套代码同时通吃 2 MiB 测试盘与 64 GiB 生产盘。
-3. **为什么不直接在函数里定义 `u8 buf[4096]`？（内核栈陷阱）**：普通应用程序每个线程有 8 MiB 栈空间，随手在栈上开几个 4 KiB 数组毫无压力；但操作系统内核每个线程栈只有固定 **16 KiB**，放两三个 4 KiB 缓冲就会直接溢出踩坏相邻内核内存！因此 `minifs.cpp` 把 6 个 4 KiB 临时缓冲（`g_blk_buf`、`g_ext_buf` 等）全部放到静态全局区，由 `g_fs_lock` 串行保护，严格通过 `-Wframe-larger-than=2048` 检查。
-4. **目录同样接入 Extent Tree**：早期目录限制只能占 1 块（最多 64 个文件），本课改为统一走 `dir_block_count(di)` + `extent_lookup_locked()`，目录可随文件数自动按需扩展。
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 符号 / 机制 | Linux 6.x 对应源码与符号 | 核心异同 |
-| :--- | :--- | :--- |
-| `MiniSuperblock` / `GroupDesc` | `fs/ext4/ext4.h` (`ext4_super_block`, `ext4_group_desc`) | 同为 128 MiB/组几何（4 KiB 块）；Linux 额外提供元数据 CRC32C 校验和与 `flex_bg` |
-| `BG_BLOCK_UNINIT \| BG_INODE_UNINIT` + `itable_zeroed_blks` | `EXT4_BG_BLOCK_UNINIT \| EXT4_BG_INODE_UNINIT` + `bg_itable_unused` (`fs/ext4/ialloc.c`) | Linux 还有 `ext4lazyinit` 后台线程慢慢清零，`minifs-v3` 在首次写时按需清零 |
-| `ExtentHeader (0xF30A)` / `extent_insert_wal_locked()` | `fs/ext4/extents.c` (`ext4_ext_header`, `ext4_ext_insert_extent`, `ext4_ext_split`) | 魔数完全一致；Linux 支持最深 5 层树与 48 位物理块号，`minifs-v3` 为 depth 0/1 与 64 位块号 |
-| `alloc_block_wal_locked()` / Orlov 子目录扩散 | `fs/ext4/mballoc.c`、`fs/ext4/ialloc.c` (`find_group_orlov`) | Linux 采用多块 Buddy 预分配与复杂负载均衡，`minifs-v3` 用简洁轮转呈现核心思想 |
-| `g_inode_ht[256]` / `load_vfs_inode_locked()` | `fs/inode.c` (`inode_hashtable`, `iget_locked`) | 均按活跃文件数动态缓存；Linux 配合 RCU 与内存回收器（shrinker）自动淘汰冷 Inode |
-| `read_meta_blk()` + `journal::read_staged()` | `fs/jbd2/transaction.c`（统一 `buffer_head` 缓存） | 目的完全相同：保证同一日志事务内后续读取能看到未提交的最新元数据 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
-
-### 动手实验
 ```bash
-git checkout lesson-11
-git diff --stat lesson-10..lesson-11
-make clean && make build && make test-p6
-```
-观察 `test-p6` 中两个核心验证用例：
-- `ext_seq.bin` 顺序写入 6 页 → 自动合并为 1 条 `MiniExtent`（`ExtMerge >= 5`）；
-- `ext_frag.bin` 在逻辑页 `0, 2, 4, 6, 8, 10` 稀疏写入 → 撑爆 4 条内联槽位触发 `depth 0 -> 1` 树分裂（`ExtSplit >= 1`），清空全部 Page Cache 后从磁盘精准回读。
-进入 `make shell` 执行 `df`，可直观看见 `Groups`、`Inodes`、`ExtMerge` 与 `ExtSplit`。
-
-### GDB 观察点
-```gdb
-# 终端 1 运行 make debug，终端 2 连接 target remote :1234
-b fs::(anonymous namespace)::format_disk
-b fs::(anonymous namespace)::extent_insert_wal_locked
-c
-# 在 ext_frag.bin 触发 depth 0 -> 1 提升时查看 Extent 树头与计数器：
-p di.eh
-p g_ext_coalesces
-p g_ext_tree_splits
+git diff --stat lesson-10 lesson-11
+python3 scripts/book_scale.py baseline
+python3 scripts/book_scale.py version
+python3 scripts/book_scale.py extent
 ```
 
-### 思考题
-1. 如果在 `extent_insert_wal_locked()` 执行 `depth 0 -> 1` 提升时，新叶子块 `leaf_blk` 刚写进 WAL 缓冲区，事务还未 `commit_tx()` 机器就突然断电，重启后 `journal::replay()` 如何确保 `DiskInode` 不会指向半初始化的脏块？
-2. `minifs-v3` 当前最高支持 `depth = 1`（4 个根索引 × 255 条叶子区间）。试计算在「最坏全碎片（每条 `len = 1`）」与「最佳全连续（每条 `len = 32768`）」两种极端下，单个文件最大分别能存多大？
-3. 在 `write_disk_inode_wal_locked()` 中，为什么必须顺手把 `[itable_zeroed_blks, tbl_blk_off)` 区间内的所有前导块也补零，而不能只清零当前 `tbl_blk_off` 这一块？
+**不同标签不要共用个人磁盘。** `kernel/fs/minifs.cpp` 里的 `create_minifs` 先读块零。若魔数或版本不匹配且调用方允许格式化，会重新建盘。`version` 先跑第 10 课的原版测试，再复制一份 v2 盘给第 11 课挂载。源文件逐字节未变，副本已经成为根目录为空的 v3 盘。这个操作没有迁移旧数据。
+
+盘首八字节为 `49 4e 49 4d 03 00 00 00`。按小端读出魔数 `0x4d494e49` 和版本 3。日志中的 `v3-ext4` 表示教材内核实现的 minifs v3。用它生成的镜像有自己的超级块、目录项和日志布局。
+
+## 2. 格式化 64 GiB 需要写多少块
+
+```bash
+python3 scripts/book_scale.py format_io
+python3 scripts/book_scale.py large
+```
+
+`format_io` 只运行到挂载结束。每张盘先格式化，再把同一镜像交给一个新内核，检查第二次挂载没有额外写入。需要稀疏文件支持。`large` 另外需要 8 个虚拟处理器和 8 GiB 客户机内存。
+
+| 盘长 | 块组数 | 组描述符表块数 | 写入调用 | 不同块号 | 数据起点 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB | 1 | 1 | 9 | 7 | 51 |
+| 128 MiB | 1 | 1 | 9 | 7 | 292 |
+| 256 MiB | 2 | 1 | 9 | 7 | 292 |
+| 8 GiB | 64 | 1 | 9 | 7 | 292 |
+| 9 GiB | 72 | 2 | 10 | 8 | 293 |
+| 64 GiB | 512 | 8 | 16 | 14 | 299 |
+
+一块 4 KiB 位图有 32,768 位。全盘共 16,777,216 块，末块单独留给测试。余下块数按每组 32,768 向上取整为 512。一条组描述符占 64 字节，所以组描述符表 GDT 共八块。
+
+```text
+0 | 1 2 | 41 42 43 | 42 43 | 33 34 35 36 37 38 39 40
+```
+
+记录从左向右。超级块、日志超级块和空事务头先写。第零组先清两张位图和首块 inode 表，再登记根 inode，重复触及 42 和 43。最后写八块 GDT。这些数字来自驱动入口计数，没有测量启动耗时。此时根目录尚为空，长度为零，目录数据块要等出现第一个名字才分配。
+
+## 3. 从一个名字找到 19 字节正文
+
+`large` 跑完整自测后，启动标记是根目录唯一保留的文件。阅读 [book_scale.py](../../scripts/book_scale.py) 的 `Image`。每次调用 `block` 都重新定位到镜像中的文件偏移。先在纸上算出下列位置，再看输出。
+
+1. GDT 在 33 至 40，组零描述符开头四个 64 位整数为 41、42、43、299。前两个是位图，随后是 inode 表和数据区的起点。
+2. inode 从 1 编号，大小 128 字节，一块放 32 个。根 inode 位于块 43 偏移 0。其内部偏移 48 是 extent 头，深度为零，偏移 64 的第一项指向块 299。
+3. 目录每项占 64 字节，按 `<IB59s` 解出编号、类型和名字。跳过编号为零的槽。找到 `boot_marker.txt` 对应编号 2。
+4. 回到块 43 偏移 128，第二个 inode 报长度 19，逻辑块零映射到 300。文件偏移 `0x12c000` 开始的 19 字节应为 `minifs-persisted-ok`。
+5. 两张位图首字节都为 `03`。块位图从本组数据起点编号。把全部组的空闲块数相加，得到 16,645,076。最后一组因保留测试块而少一块。
+
+**回到小盘。** 4 MiB 盘扣掉测试块后剩 1,023 块，inode 表缩至 15 块，共 480 个名额。上述路径改为块 36 偏移 0、目录块 51、块 36 偏移 128、正文块 52。文件内容仍是同样的 19 字节。
+
+## 4. 让块组第一次变得可用
+
+运行 `python3 scripts/book_scale.py groups`。256 MiB 盘有两个组。创建普通文件优先选父目录所在组，创建子目录优先试下一组。新建 `/mnt/sub` 取得编号 8,193，随后建空文件 `f00` 到 `f64`。
+
+| 时刻 | 未初始化标志 | 已准备的表块 | 子目录数据块 |
+| --- | ---: | ---: | ---: |
+| 还没有 `sub` | 3 | 0 | 0 |
+| 刚建 `sub` | 1 | 1 | 0 |
+| 新建 `f00` | 0 | 1 | 1 |
+| 新建 `f31` | 0 | 2 | 1 |
+| 新建 `f63` | 0 | 3 | 1 |
+| 新建 `f64` | 0 | 3 | 2 |
+
+`sub` 自己先用掉一个 inode，首块表只剩 31 个孩子的位置。目录块却能容纳 64 个名字。这两个增长点相差一项。删除 `f12` 后添加 `reuse`，新文件拿到原来的编号 8,206，写入两个字节 `ok`。主机解析全部 65 个有效名字，确认目录的两个数据块合并成一项，连同新文件正文共占三个块。
+
+**暂存区为何参与读取？** 第一次使用一张位图时，事务里可能先清零、再改某一位。`read_meta_blk` 优先通过 `journal::read_staged` 取得刚改过的版本。`log_write` 再次遇到同一目标会替换已有镜像。只有写入去重却没有读取暂存，后一次修改仍可能从旧盘面开始。
+
+## 5. 推到根节点确实装不下
+
+运行 `python3 scripts/book_scale.py merge`。用三元组表示逻辑起点、长度、物理起点。把 `(0,2,900)` 和 `(3,1,903)` 中间补上 `2→902`。结果为 `(0,3,900)` 和 `(3,1,903)`。数组算法扩展前驱后立即返回，没有再吸收后继。逐个逻辑号查询仍然正确。
+
+`extent` 让第 i 次写落在逻辑页 `2i`，从零计，每次只写一页并立即同步。遇到空洞时返回一整页零，读到文件末尾才返回零字节。即使物理上连续，间隔写入也无法合并。
+
+| 成功段数 | 深度 | 根有效项 | 发生的操作 |
+| ---: | ---: | ---: | --- |
+| 4 | 0 | 4 | 内联区满 |
+| 5 | 1 | 1 | 另取块 57，四项搬出再插入 |
+| 255 | 1 | 1 | 第一片叶子满 |
+| 256 | 1 | 2 | 先将旧项分成 127 和 128，再将新项放入右叶 |
+| 383 | 1 | 3 | 最右叶再次分裂 |
+| 510 | 1 | 4 | 根索引用完 |
+| 636 | 1 | 4 | 叶子分别有 127、127、127、255 项 |
+
+每个叶子容量是 `(4096−16)/16=255`。4 个叶子的总槽位为 1,020，按递增顺序插入时前三个叶子各留了 128 个空位。算法没有向左调整已有记录，因而下一次插入已经需要第五片叶子。
+
+```text
+rejected=637 free=331->330 memory=1273 disk=1271
+reboot verified=636 holes=635
+```
+
+第 637 次 `write` 更新缓存和内存长度，随后 `fsync` 失败。分配器在插入失败前已修改内存的组计数。`abort_tx` 没有恢复这份内存，盘上计数仍为 331。停止实验后主机核对位图和内容，重启后内核逐字节检查 1,271 页。这次没有在失败的同一次启动里重试。
+
+## 6. 在每一次写前停止
+
+```bash
+python3 scripts/book_scale.py checkpoint
+python3 scripts/book_scale.py ordered
+```
+
+两组各用十二张新盘。先建空文件，再写一页 `0x55`。从同步阶段的第 n 次块写起持续拒绝，第一次关机后主机读取正式位置、日志和正文。第二个内核正常挂载恢复，不再拒绝写。
+
+```text
+checkpoint     2  3  4  5  6 34 33 36  2  1 52
+ordered       52  2  3  4  5  6 34 33 36  2  1
+```
+
+块 2 是事务头，3 至 5 保存位图、GDT、inode 的镜像，6 是提交记录。块 34、33、36 分别是这三份镜像的正式位置。最后再清空块 2、推进块 1 的序号。块 52 存正文。对照组只在新建映射的分支把正文移到提交之前。
+
+| 首次拒绝 n | 原版重启结果 | 对照组重启结果 |
+| --- | --- | --- |
+| 1 | 空文件 | 空文件 |
+| 2 至 5 | 空文件 | 空文件，原始块已有正文 |
+| 6 | 重放，读到一页零 | 空文件，原始块已有正文 |
+| 7 至 9 | 重放，读到一页零 | 重放，读到一页 85 |
+| 10 | 无重放，一页零 | 重放，一页 85 |
+| 11 | 无重放，一页零 | 无重放，一页 85 |
+| 12 | 无重放，一页 85 | 无重放，一页 85 |
+
+**分别检查校验值与返回值。** 事务头按 `<IIQ16Q` 解出，序号 2，三个有效目标为 34、33、36。CRC 覆盖完整 144 字节头和三块镜像，共 12,432 字节，不包括块 52。对照组第 10 轮清头失败，`commit_tx` 忽略这一步的失败，`fsync` 返回成功，随后仍有一次重放。
+
+这组观察限定为按调用次序保留整块的同步失败模型。未验证设备缓存乱序、部分块写、多页扩展、已有映射覆盖或主机掉电。原版内核没有被对照实验修改。
+
+## 7. 复盘
+
+**为什么不能从 `replayed 0` 推出从未发生失败？** 原版第 5 轮没有有效提交，重启清除未完成事务。第 11 轮已清头却未写正文。第 12 轮正常完成。三轮的重放数相同，按路径读文件分别得到零字节、4,096 个零和 4,096 个 85。
+
+**换到 Linux 要重查什么？** 阅读 Linux 6.6 的 [ext4 格式](https://docs.kernel.org/6.6/filesystems/ext4/dynamic.html)和[数据模式](https://docs.kernel.org/6.6/admin-guide/ext4.html)。ext4 的 extent 头和条目均为 12 字节，本课两者均为 16 字节。可以对照 `data=ordered` 研究写入顺序，不能用同一段二进制解析代码读这两种盘。

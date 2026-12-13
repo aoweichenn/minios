@@ -1,0 +1,32 @@
+\section{从一张物理页找到所有映射它的进程}
+
+第 7 章从一个虚拟地址向下走三层页表。现在方向换了。分配器想收回一张物理页，只知道页框号。它必须找到指向该页的全部用户映射，决定哪些访问位需要检查，哪些地址翻译需要失效。遍历每个任务的整棵页表也能做这件事，但开销会跟所有进程拥有的页表数量一起增长。
+
+\code{vmscan.cpp} 使用 128 个哈希桶，以物理页首地址为键。先右移 12 位取得页框号，乘 2654435761，再取低七位。桶内用完整物理地址比较。乘数是奇数，对低七位而言乘法只会重排 128 种余数。所以两个页框号相差 128 时仍会碰撞。能从同一桶找出两个对象，是因为查找最后还会逐项比较。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=2.6cm] (bucket) at (0,1.35) {哈希桶\\\code{hash\_link}};
+\node[graynode,text width=2.6cm] (list) at (0,-1.35) {活动队列\\\code{lru\_link}};
+\node[kernnode,text width=3.15cm] (tp) at (4.25,0) {\code{TrackedPage}\\同一物理页\\\code{rmap\_count=2}};
+\node[hwboxnode,text width=2.7cm] (a) at (8.5,1.35) {父 mm\\\code{50000000}};
+\node[hwboxnode,text width=2.7cm] (b) at (8.5,-1.35) {子 mm\\\code{50000000}};
+\node[usernode,text width=2.1cm] (p) at (12.25,0) {同一页框\\引用数 2};
+\draw[vecarrow] (bucket.east)--(tp.west);
+\draw[vecarrow] (list.east)--(tp.west);
+\draw[vecarrow] (tp.east)--(a.west);
+\draw[vecarrow] (tp.east)--(b.west);
+\draw[vecarrow] (a.east)--(p.west);
+\draw[vecarrow] (b.east)--(p.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{为什么需要三套链表指针}
+
+\code{TrackedPage} 通过 \code{hash\_link} 参与按物理地址查找，通过 \code{lru\_link} 参与老化顺序，再以 \code{rmap\_list} 为表头串起多份 \code{RmapEntry}。若两个用途共用一个链表节点，移动队列位置就会破坏哈希索引。图中左侧两条连线指向同一对象，表示这两套组织方式可以独立更新。
+
+运行 \code{share}。实验先对同一 mm、同一页内偏移 77 的地址再登记一次。\code{rmap\_add} 把虚拟地址向下对齐，在相同物理页的链上查找相同的二元组，发现重复就丢弃新记录。随后调用 \code{mm\_clone\_cow}。孩子虚拟地址的数值仍然相同，mm 已不同，必须新增反向映射。
+
+实测结果为一张活动物理页、两个反向映射条目、页框引用数 2。最后两个数碰巧相等。\code{rmap\_add} 只登记查找关系，额外的物理引用由克隆页表时的 \code{buddy::get\_page} 取得。文件缓存的例子会展示两者相差很大的情况。

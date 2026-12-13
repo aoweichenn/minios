@@ -1,0 +1,27 @@
+\subsection{让同一张请求在两个时刻处理}
+\code{swap} 取消所有非法参数。旧表 0 号指向五个减号，新表 0 号指向五个点。两轮都在提交之后、领取之前换表。唯一的区别是处理函数在换表之前还是之后运行。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c X X}
+\toprule
+步 & 第一轮 & 第二轮 \\
+\midrule
+1 & 登记旧表，提交固定读 & 登记旧表，提交固定读 \\
+2 & 新表覆盖 0 号 & 调用进入函数，发布结果 \\
+3 & 调用进入函数，发布结果 & 新表覆盖 0 号 \\
+4 & 领取记录，再读两个数组 & 领取记录，再读两个数组 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+early=0 old=----- new=CDEFG res=5
+early=1 old=CDEFG new=..... res=5
+\end{lstlisting}
+\end{minipage}\par
+两次都返回五。若编号在提交时绑定到对象，两次都应写旧数组。若在领取时才绑定，都应写新数组。实际的分界点在两者之间。沿 \code{process\_sq} 读，它把 SQE 复制到局部，接着前推 SQ 头，然后才调用 \code{execute\_sqe}。真正读取表项发生在固定操作分支中。
+
+
+\begin{labbox}{另一个可选的 API}
+若希望提交者只要拿到“已接收”就可以更新表，可以把请求绑定到不可变的登记版本。提交代码取得该版本引用，失败入队时撤销。处理或取消后释放。新表的发布只决定后续请求用哪个版本。旧缓冲区本身也要跟着版本存活。给索引附一个代号能检测过期，单靠代号不能延长对象寿命。
+\end{labbox}

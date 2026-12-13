@@ -1,0 +1,19 @@
+\subsection{在 Linux 源树里从异常号找到通用内存管理}
+下面固定读上游 v6.6。前一节实测的是 Debian 6.12 系列。先用这一版的源码练习定位边界，后面再说明怎样在自己编译的同版内核上记录栈。不要把源码上的行号当成已采集到的栈帧。
+
+从 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/kernel/entry.S\#L15}{RISC-V 异常入口}的 \code{handle\_exception} 读起。留意保存用户现场后怎样按异常号从向量表取函数。存储页故障的入口是 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/kernel/traps.c\#L315}{\code{do\_page\_fault}}，它包装进出异常的处理，再调用 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/fault.c\#L209}{\code{handle\_page\_fault}}。相邻的访问故障和未对齐访问各有处理入口。只看名称中带有 load 或 store 的函数，容易停错。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+pt_regs.cause    = 15          -> store page fault
+pt_regs.badaddr  = A           -> lookup within current mm
+pt_regs.epc      = first       -> retry point in user code
+
+user context                   -> FAULT_FLAG_USER
+store page fault               -> FAULT_FLAG_WRITE
+valid mapping and permissions  -> handle_mm_fault(...)
+\end{lstlisting}
+\end{minipage}\par
+前两项标志来自此次访问的上下文。\code{VM\_WRITE} 描述区域的授权，\code{FAULT\_FLAG\_WRITE} 描述这一次要完成的动作，PTE 的 W 则描述处理器当前能直接做的动作。读共享零页之后，三个判断依次为真、真、假，完全一致。
+
+到 \code{handle\_mm\_fault} 时做一次交接记录，写下 VMA 的半开区间、触发地址、访问标志与 \code{regs} 的用户 PC。这里已经足够回答内核在替谁处理哪一次访问。接下来跟随通用内存管理代码，暂时不用再翻处理器手册。

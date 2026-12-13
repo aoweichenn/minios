@@ -1,0 +1,28 @@
+\subsection{综合自测失败，有时恰好说明拒绝成功}
+\code{demo} 使用四组参数。每个组都新建编号和挂载对象，线程退出后从 \code{/proc/cgroups} 读一次报告，并在同一静止时刻打印组内字段。为便于复算，把每个线程亲自调用的资源操作写成五行。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+small = try_charge_memory(8);
+over  = !try_charge_memory(limit + 4);
+uncharge_memory(8);
+first = account_cpu(5);
+hit   = !account_cpu(quota);
+\end{lstlisting}
+\end{minipage}\par
+综合判定要求四个布尔量全真，另需首个编号和文件检查成立。只在固定样本下才有这个组合。请先遮住最后一列手算。
+\begin{center}\small
+\begin{tabular}{lrrrrrrc}
+\toprule
+组 & 页限 & 拍限 & 余页 & 拒绝 & 已记拍 & 触线 & 通过 \\
+\midrule
+regular & 16 & 20 & 0 & 1 & 25 & 1 & 是 \\
+narrow & 7 & 20 & 0 & 2 & 25 & 1 & 否 \\
+equal & 8 & 5 & 0 & 1 & 10 & 2 & 否 \\
+free & 0 & 0 & 4 & 0 & 5 & 0 & 否 \\
+\bottomrule
+\end{tabular}
+\end{center}
+narrow 连第一次八页都拒绝，随后再拒绝一次，综合测试失败。equal 内存刚好够，第一次五拍就触线。free 的零在底层代表不限量，所以八页和额外四页都记入，只扣回八页，余四页。这个数来自演示记账，不能据此判断物理页泄漏。零参数是脚本直接传入内核函数的，shell 经过系统调用时会用默认值替换零。
+
+四行都能打印局部编号 1 和下层未出现同名文件。原线程还会以退出码零结束。父线程同时检查退出码和 \code{passed} 才得到 \code{1/0/0/0}。若只查退出码，这四种情况完全不可区分。

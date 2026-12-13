@@ -1,0 +1,62 @@
+\section{一次扩展文件到底发出几次块写}
+
+现在可以把目录和 extent 的知识用于恢复实验。准备一张 4 MiB 的新盘，在 \code{/mnt} 建立空文件 \code{once}，先让建文件的事务正常完成。随后用 \code{0x55} 填满一页，调用 \code{write}，再对 \code{fsync} 期间的写入逐一编号。每次实验只中断这一页的同步，避免混入建文件时的事务。
+
+\subsection{先找谁会改动哪些元数据}
+
+调用链从 \code{fs::fsync} 到 \code{pc\_file\_sync}、\code{page\_cache::sync\_inode}，再经 inode 操作表到达 \code{mini\_write\_page}。新文件的第零页还没有映射，\code{extent\_lookup\_locked} 返回零。这一次要给它分配一个真实的物理块，并把分配结果记入 inode。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+目标块 & 名称 & 为什么要改变 \\
+\midrule
+34 & 零号组的块位图 & 根目录占用数据块 51，新增位置 52 使最低字节从 1 变为 3 \\
+33 & GDT 的第一块 & 零号组的可用数据块计数减少一 \\
+36 & inode 表的第一块 & 第二个槽的文件长度变为 4,096，新增到物理块 52 的映射 \\
+52 & 正文 & 这里才是要写的 4,096 个 \code{0x55} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+没有改变的是 inode 位图和目录项。空文件在开始计数之前已经存在。前三项经 \code{journal::log\_write} 暂存，最后一项从正常的数据写路径送出。为了判断一次日志重放能恢复什么，最直接的办法就是打开目标块数组，检查那里到底列了哪几个位置。
+
+\subsection{为什么事务里的第二次读取要优先看暂存区}
+
+一个事务中可能多次改变同一块。以 \code{groups} 里第一次分配为例，先为未初始化的位图安排全零内容，再在其中设置一个位。如果第二步从磁盘读取尚未被覆盖的旧块，第一步的清零就不会参与新的计算。\code{read\_meta\_blk} 先调用 \code{journal::read\_staged}，找到该目标就复制正在修改的版本，找不到才读设备。
+
+同样，\code{log\_write} 在加入新目标之前先遍历本事务已记录的目标号。若已经存在，就把对应缓冲替换为最新整块，目标数不变。一次事务改动同一张位图十次，最终可以只需要它的一份镜像。这两个操作一起，分别解决事务内看见上一次修改和提交时保留最后一次修改的问题。
+
+\subsection{用第 8 章的办法重新算一遍校验范围}
+
+这里的 \code{MAX\_TX\_BLOCKS} 是 16。\code{TxHeader} 有魔数和数量两个 32 位字段、一个 64 位序号以及 16 个 64 位目标位置，大小 $4+4+8+16\times8=144$ 字节。与第 8 章相比，目标数组变长了。若主机读盘器沿用当时的 80 字节头，就会把一份正常提交判断成校验失败。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+hdr = image.block(2)[:144]
+magic, count, seq, *targets = struct.unpack("<IIQ16Q", hdr)
+payload = b"".join(image.block(i) for i in (3, 4, 5))
+crc = zlib.crc32(hdr + payload)
+commit = struct.unpack_from("<IIQI", image.block(6))
+\end{lstlisting}
+\end{minipage}\par
+
+本轮序号为 2，三个目标按实际登记顺序为 34、33、36。剩余十三个位置虽然都为零，也在校验输入里。紧接着是三块完整镜像。合计 $144+3\times4096=12{,}432$ 字节。提交记录中的魔数为 \code{0x5458434d}，还必须核对序号、块数与 CRC。具体 CRC 会受 inode 时间字段影响，主机每轮从实际字节计算，不用事先写死的常量。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l X@{}}
+\toprule
+尝试序号 & 块号 & 写入时刻 \\
+\midrule
+1 & 2 & 事务头，声明三个目标 \\
+2 至 4 & 3、4、5 & 按顺序写入三个目标的新镜像 \\
+5 & 6 & 事务提交记录 \\
+6 至 8 & 34、33、36 & 依次把镜像写回各自的正式位置 \\
+9 & 2 & 以零覆盖头，表示没有待重放事务 \\
+10 & 1 & 推进日志超级块序号 \\
+11 & 52 & 文件正文，这一步在提交函数返回之后 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+看到最后一行，已经可以预测开头留下的那个现场。若第五次写成功，第六次写开始被拒绝，那么日志具备恢复前三项的条件。第 52 块却从来没有装进过这份事务。

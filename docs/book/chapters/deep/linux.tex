@@ -1,0 +1,44 @@
+\subsection{先让断点只停在目标进程的两次写入上}
+对照版本固定为上游 Linux \code{v6.6}，RISC-V 64，4 KiB 基页。miniOS 一侧取 \code{lesson-20}，其匿名缺页分支已包含反向映射。若只看第 7 章的 \code{lesson-05}，就找不到这一层。
+
+\lstinputlisting[language=C,caption={定位两次匿名写缺页的用户程序}]{../../linux-lab/anon_fault.c}
+这里给数组元素加 \code{volatile}，是为了让编译器实际发出访问。若测试只写常量，再把已知常量比较后退出，优化器可能消除我们准备捕捉的访存。\code{getchar} 把“拿到映射地址”和“首次访问”分开，给调试器一个稳定停点。
+
+\paragraph{先在 Linux 构建主机上打包}
+需要 RISC-V GNU 交叉编译器及其静态 C 库、可运行 \code{sh} 的静态 RISC-V 64 BusyBox，以及上游 \code{v6.6} 的独立源码目录。以下假设内核在源码树内构建，路径不含空白。请把前两处路径改成本机实际目录。若已有内核配置，请在独立副本中执行 \code{defconfig}。
+\begin{lstlisting}[language=bash,caption={从教材仓库根目录出发，构建并检查三个产物}]
+K=/path/to/linux-v6.6
+BB=/path/to/riscv64-static-busybox
+export ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
+make -C "$K" defconfig
+"$K/scripts/config" --file "$K/.config" -e DEBUG_KERNEL \
+    -d DEBUG_INFO_NONE -e DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+    -e BLK_DEV_INITRD -e RD_GZIP -e BINFMT_SCRIPT -d TRANSPARENT_HUGEPAGE
+make -C "$K" olddefconfig
+grep -E '^CONFIG_(DEBUG_INFO|BLK_DEV_INITRD|RD_GZIP)=y' "$K/.config"
+make -C "$K" -j"$(nproc)" Image vmlinux
+file "$BB"
+bash linux-lab/pack-anon.sh "$K" "$BB"
+cd linux-lab
+gzip -dc artifacts/initramfs.cpio.gz | cpio -it
+qemu-system-riscv64 -machine virt -bios default -nographic \
+    -smp 1 -m 512M -nic none -kernel artifacts/Image \
+    -initrd artifacts/initramfs.cpio.gz \
+    -append "console=ttyS0 nokaslr rdinit=/init" \
+    -gdb tcp:127.0.0.1:1235 -S
+\end{lstlisting}
+脚本调用内核构建产物 \code{usr/gen\_init\_cpio}，在归档中放入控制台设备节点、BusyBox、\code{/bin/sh} 链接、可执行 \code{/init} 和 \code{/bin/anon\_fault}，并复制 \code{Image} 与未剥离的 \code{vmlinux}。检查清单里这几项是否齐全。若构建机与调试机不同，将三个产物一起复制到调试机的 \code{linux-lab/artifacts/}，在该机的 \code{linux-lab} 目录执行最后一条 QEMU 命令。QEMU 将在本机回环地址的 1235 端口等候，启动参数包含 \code{nokaslr}。
+
+\paragraph{再取得本轮地址，安装断点}
+另一终端进入 \code{linux-lab}，运行 \code{gdb-multiarch artifacts/vmlinux}，输入 \code{target remote 127.0.0.1:1235} 和 \code{continue}。本次不加载整套预置断点。在串口 shell 输入 \code{/bin/anon\_fault}。记下输出，先别按第二次回车。在 GDB 终端按 Ctrl+C，以下前三行的数字仅为格式示例，必须换成本轮的 PID、first、second。
+\begin{lstlisting}
+set $who = 37
+set $lo = 0x3ff7abc000
+set $hi = 0x3ff7abd000
+break handle_page_fault
+condition $bpnum regs->cause == 15 && \
+    (regs->badaddr == $lo || regs->badaddr == $hi) && \
+    ((struct task_struct *)$tp)->pid == $who
+continue
+\end{lstlisting}
+现在回到串口按回车。命中时执行 \code{p/x regs->badaddr}、\code{p/x regs->epc} 和 \code{bt}。再 \code{continue} 一次，对比两个地址，预期相差 \code{0x1000}。在 RISC-V Linux 的内核入口完成后，\code{tp} 指向当前任务。若优化使形参不可见，可以在 \code{break *handle\_page\_fault} 的函数第一条指令处，依调用约定用 \code{set \$r = (struct pt\_regs *)\$a0} 取参数，再打印 \code{\$r->cause} 与 \code{\$r->badaddr}，逐个核对进程和地址。不要把首次停下的任意写异常当成目标事件。

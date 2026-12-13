@@ -1,0 +1,43 @@
+\section{会更新拥塞窗口，发送时就遵守窗口吗}
+
+上一张表有两处需要复核的数字。第一，窗口为什么恰好变成 7,592。第二，窗口还是 2,920 时，为什么能有 4,200 个字节没有得到确认。前一个问题要求跟踪 ACK 路径，后一个要回到发送入口。
+
+\subsection{把半个窗口、两个 MSS 和三个 MSS 分开}
+
+代码中 \code{TCP\_MSS=1460}。握手携带的 MSS 选项使用这个值。\code{sock\_send} 单次组段却把 \code{chunk} 限制在 1,400。计算窗口时不要把这两个常量混用。初始 \code{cwnd} 为两个 MSS，即 2,920，初始 \code{ssthresh} 为 32,768。前三次发送没有任何累积确认前进，窗口仍为初值。
+
+第三个重复 ACK 到来后，按该标签的公式计算
+\[
+   \texttt{ssthresh}=\max(2920/2,2\times1460)=2920 ,
+\qquad
+   \texttt{cwnd}=2920+3\times1460=7300 .
+\]
+重传后出现一个前进的 ACK。这时窗口已经大于阈值，走整数运算的拥塞避免分支。窗口增加
+\[
+  \left\lfloor\frac{1460^2}{7300}\right\rfloor=292,\qquad
+  7300+292=7592 .
+\]
+这里没有一个单独的恢复退出分支在该 ACK 上先把临时膨胀的窗口收回到阈值。7,592 是本课实际代码的结果。若凭一幅标准 Reno 示意图推测读数，很可能画出另一个答案。
+
+\subsection{再看发送入口，谁批准了第三段}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+usize chunk = len - sent;
+if (chunk > 1400) chunk = 1400;
+// inside the socket lock
+seq = s->snd_nxt;
+s->snd_nxt += static_cast<u32>(chunk);
+ack = s->rcv_nxt;
+\end{lstlisting}
+\end{minipage}\par
+
+继续顺着原函数读，后面还有端口、地址、通告窗口和重传记录的准备。\code{advertised\_window\_locked(s)} 取的是本端接收空间，要填到发出的 TCP 头里。它与对端报告给自己的 \code{peer\_win} 方向相反。这个发送循环在预留序号之前没有把 \code{cwnd} 或 \code{peer\_win} 用作准入上限。
+
+若想在这份短样本里限制新增数据，可以先手算一个按字节的简化条件。记 $F$ 为当前尚未确认的字节数，$W=\min(\texttt{cwnd},\texttt{peer\_win})$。若 $F\ge W$，可新增数为零，否则为 $W-F$。先比较再做减法，避免无符号下溢。
+
+第二次发送后 $F=2800$，接收方还在等第一段，给出的窗口足够大。所以第三次最多再放行 120 字节。实测直接多发了 1,400 字节。更重要的是，若真的按余量发送，本轮就很难凑齐三个后续段引发的重复确认。发送限制改变了恢复路径，不能只在循环中插入一个等待条件，同时照搬原实验的期望值。
+
+\begin{linuxbox}{从状态变量一路追到决定是否发包的位置}
+阅读 \href{https://www.rfc-editor.org/rfc/rfc5681.html}{RFC 5681} 中对在途数据和快速恢复的讨论。标准算法计算阈值时要考虑实际在途数据量。再到 Linux 6.6 的\href{https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp_output.c\#L1900}{发送窗口检查}，看 \code{tcp\_cwnd\_test} 如何把在途包数与窗口比较，以及它在发送循环中怎样被调用。Linux 此处的计量单位与本课的字节数不同。先确认单位，再比较判断式。
+\end{linuxbox}

@@ -1,0 +1,21 @@
+\subsection{“重试”究竟重做哪一步}
+把上述竞争和处理器重新执行指令放到同一张时间线上。乙发现槽变了，可以丢掉多余的候选页。通用层也可能要求上层再次查找 VMA。即使这两个动作都没有发生，处理器仍要重试原始用户指令。调试时用同一个词描述三件事，很容易把断点次数与用户异常次数混为一谈。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+位置 & 旧信息为什么失效 & 接下来谁做什么 \\
+\midrule
+持锁复核 PTE & 未加页表锁期间，别人可能已建好映射 & 本例放下多余引用，不能覆盖赢家 \\
+\code{VM\_FAULT\_RETRY} & 本轮处理不能沿原持锁条件继续 & 架构层检查信号并按相应路径重新取锁、查区间 \\
+返回用户态 & 原始写操作还未执行成功 & 由处理器从保存的 PC 执行原指令 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+再看 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/fault.c\#L320}{第二处调用的返回区间}。在普通读锁路径，若收到 \code{VM\_FAULT\_COMPLETED}，这里直接返回。若需要重试，设置 \code{FAULT\_FLAG\_TRIED} 再回到查找处。两条路径都要尊重下层已经释放锁的约定。正常路径才在此执行 \code{mmap\_read\_unlock}。在 VMA 锁路径，相应地也要检查返回位再决定是否调用 \code{vma\_end\_read}。
+
+
+\begin{pitfallbox}{把返回值当作普通 errno 会漏掉什么}
+\code{vm\_fault\_t} 的位还传递了清理责任。若调用者在每个出口无条件解锁，遇到下层已经放锁的情况就会重复释放。给源码加观察点时，也不要在释放后继续解引用原来的 VMA。先在对象有效时记录地址上下界，退出时只打印已复制的数值与返回位。
+\end{pitfallbox}

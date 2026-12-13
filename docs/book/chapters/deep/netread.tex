@@ -1,0 +1,104 @@
+\section{两次写、两次读，UDP 和 TCP 会留下什么}
+
+把应用放回调用链。发送方依次交出 \code{ABCDE} 和 \code{XYZ}，读者先提供一个三字节的数组，再提供一个七字节的数组。发送都在第一次读取之前完成。第二次 \code{read} 返回几个字节？答案取决于文件对象最终调用的那一张操作表。
+
+\subsection{套接字为什么能传给文件读取接口}
+
+\code{net::sock\_create} 先创建 Socket，初始化数据报链表和等待队列，登记到 \code{g\_sockets}，再调用第八章出现过的 \code{fs::create\_anon\_file}。它给 Socket 配置一个匿名 inode 与 File。这里没有需要沿目录树解析的名字。最重要的两根指针，一根选择行为，另一根找到数据。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (r) at (0,0) {\code{fs::read(f, ... )}};
+\node[kernnode,minimum width=3cm] (f) at (4,0) {File\\fops 与 priv};
+\node[usernode,minimum width=3.8cm] (op) at (9,1.1) {\code{g\_sock\_fops.read}\\\code{sock\_fops\_read}};
+\node[hwboxnode,minimum width=3.8cm] (s) at (9,-1.1) {Socket\\接收队列与等待队列};
+\node[kernnode] (call) at (13.6,0) {\code{sock\_recv}};
+\draw[vecarrow] (r)--(f);
+\draw[vecarrow] (f.east)--node[above,sloped]{fops}(op.west);
+\draw[vecarrow] (f.east)--node[below,sloped]{priv}(s.west);
+\draw[vecarrow] (op.east)--(call.west);
+\draw[vecarrow] (call.south)|-(s.east);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\code{fs::read} 只检查是否有可调用的读函数。\code{sock\_fops\_read} 把请求交给 \code{sock\_recv}，后者根据 \code{type} 决定读取数据报还是字节流。上层拿的是内核 \code{File*}，这些测试都在内核里调用，尚未从用户态传入整数描述符，也未检验用户缓冲区的复制过程。
+
+写方向要多看一层。\code{sock\_fops\_write} 调用 \code{sock\_send}，它要求已建立的流连接。本课给 UDP 发消息时显式调用 \code{sock\_sendto} 传入目的地址。不能从“二者都能通过 \code{fs::read} 接收”推断发送端也完全对称。
+
+\subsection{数据报先排队，读取时一次取走一项}
+
+在发送端第一次调用 \code{sock\_sendto} 时，未绑定的发送者从 40000 开始领取临时端口。接收端事先绑定 9001。头部的 UDP 长度是 8 加内容长度，第一份填 13，第二份填 11。两份都经过 IP 本机分支，进入 \code{udp\_input}。后者去掉 UDP 头，把源地址与端口存进 \code{SkBuff} 的元数据，再借内嵌的 \code{link} 接到接收队列尾部。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l l c@{}}
+\toprule
+步骤 & 接收队列，从头到尾 & 本次返回 & poll 掩码 \\
+\midrule
+刚绑定完成 & 空 & — & 4 \\
+完成两次发送 & [ABCDE] [XYZ] & — & 5 \\
+第一次读，容量 3 & [XYZ] & ABC & 5 \\
+第二次读，容量 7 & 空 & XYZ & 4 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{pop\_front} 把整项摘下来，\code{copy\_len} 取内容长度与接收容量中较小的数。拷贝之后立即释放这份 \code{SkBuff}。剩下的 DE 没有排回去，第二次读自然从下一条消息开始。若需要知道原消息是否比数组长，只看返回 3 还不能区分“刚好三字节”与“被截到三字节”。本课的接口没有额外返回原长度或截断标志。
+
+\begin{lstlisting}
+python3 scripts/book_net.py datagram
+[udp] first=ABC second=XYZ from=7f000001/40000 events=4/5/5/4
+[udp] empty=0 after=4 fits=1672 larger=-1 absent=1 ready=4
+\end{lstlisting}
+
+第二行包含三次边界检查。先发送一条长度为零的消息。队列非空，\code{poll} 报可读，读走它时返回 0。紧接着还能收到 Z。空消息与空队列有不同的状态，即使读者得到的内容字节数都是零。队列真的空了，再调用阻塞读就得等待。
+
+再发送 1,672 字节，正好用尽 \code{1800-128} 的尾部余量，头可以继续从前方预留区借。多一字节就由 \code{put\_bytes} 拒绝。这是在本机路径上量得的单个对象容量上限，不能拿去当作外部链路的 MTU。
+
+最后给没有监听者的本机端口 9002 发送一个字节。发送返回 1。\code{udp\_input} 找不到接收者就释放对象，返回上层的 \code{ipv4\_send} 在完成本机调用后返回 true。发送者拿到的是本次调用接受的长度，没有得到接收程序取走消息的证明。
+
+\subsection{把同样的字节交给流连接}
+
+\code{stream} 让 TCP 在本机完成握手，服务端从监听者接受一条连接，再写相同两段内容。这里先假设对端接收环空间充足。接收路径把两段内容按序排到同一个环里，没有为每次写入留下独立的队列节点。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\letter in {0/A,1/B,2/C,3/D,4/E,5/X,6/Y,7/Z}{
+\draw[draw=NavyMid,fill=SoftBlue] (\x*1.3,0) rectangle ++(1.3,.9);
+\node at (\x*1.3+.65,.45) {\letter};
+}
+\draw[NavyMid,thick] (0,1)--(0,1.27)--(6.4,1.27)--(6.4,1);
+\draw[NavyMid,thick] (6.6,1)--(6.6,1.27)--(10.4,1.27)--(10.4,1);
+\node at (3.2,1.65) {发送 5 字节};
+\node at (8.5,1.65) {发送 3 字节};
+\draw[DarkRed,thick] (0,-.1)--(0,-.37)--(3.8,-.37)--(3.8,-.1);
+\draw[DarkRed,thick] (4,-.1)--(4,-.37)--(10.4,-.37)--(10.4,-.1);
+\node at (1.9,-.8) {读 3 字节};
+\node at (7.2,-.8) {再读 5 字节};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{lstlisting}
+python3 scripts/book_net.py stream
+[stream] listen=0/1/0 client=4 server=4
+[stream] data=ABC/DEXYZ/END events=17/17 eof=0 reply=-1
+\end{lstlisting}
+
+这次第二次读拿到了 DEXYZ。若应用约定每条请求都由长度和正文组成，不能用写入次数恢复请求边界。接收者必须记住还差多少个长度字节、该长度是否在允许范围内，以及正文还欠哪些字节。这段状态跨越任意多次 \code{read}。
+
+\begin{labbox}{给应用层设计一份可以拆开的输入}
+假设长度头占两个大端字节，两条消息为 ABC 和 DE。让三次读取依次返回 \code{00}、\code{03 41 42 43 00}、\code{02 44 45}。第二次读取同时完成第一条，又留下下一条的首字节。若每次处理完一条就清空全部输入区，第三次会把 \code{02 44} 错看成新长度。正确处理只消耗已经解析的前缀。
+\end{labbox}
+
+\subsection{读到 END 后的下一次读}
+
+测试最后再发三字节 END，在读者开始取这三个字节前关闭主动端。对端进入 \code{CloseWait}，接收环里仍有三字节，\code{peer\_closed} 已为真。\code{sock\_recv} 的条件是“有数据或者对端已关闭”。因此第一次取走 END，下一次立即返回 0，表示这个方向已经结束。两次采样的掩码都是 17，读者不能只凭挂断标志跳过尚未取完的内容。
+
+还可以在这里看见简化的代价。服务端收到 FIN 后试着再写 Z，返回 $-1$，因为 \code{sock\_send} 只接受 Established 状态。TCP 规范区分两个方向的关闭，接收方向结束后仍可能有本端内容要交付。本课路径没有完整支持这种半关闭用法。
+
+\begin{linuxbox}{从文件操作跳到传输层}
+读 \href{https://github.com/torvalds/linux/blob/v6.6/net/socket.c}{Linux 6.6 的 net/socket.c}，先找 \code{sock\_alloc\_file} 如何把文件与套接字连接，再分别打开 \href{https://github.com/torvalds/linux/blob/v6.6/net/ipv4/udp.c}{udp.c} 的 \code{udp\_recvmsg} 与 \href{https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp.c}{tcp.c} 的 \code{tcp\_recvmsg\_locked}。标出前者处理消息长度的位置，后者推进已复制序号的位置。用同一份 ABCDE、XYZ 输入去解释两种消费单位。
+\end{linuxbox}

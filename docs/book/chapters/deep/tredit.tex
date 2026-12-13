@@ -1,0 +1,51 @@
+\section{按一次左箭头，为什么屏幕上会出现两次命令}
+
+回到本章开头的 \code{editor}。它使用原版交互内核，主机把 QEMU 的串口接到标准输入输出，并关闭监视器。这样可以直接发送二进制按键序列。每次收到新的命令提示符再发下一行。这个同步条件需要小心，因为重新绘制一条尚未执行的指令也会输出提示符。
+
+\subsection{先把输入和回显分成两条记录}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+65 63 68 6f 20 61 63   1b 5b 44   62   0d
+ e  c  h  o     a  c   ESC [  D    b   CR
+\end{lstlisting}
+\end{minipage}\par
+
+输入由七个普通字符、三个方向键字节、一个插入字符和回车组成。主机记录的 \code{len=11} 不包含最后的回车。\code{run\_interactive} 在没有数据时调用 \code{sched::sleep\_ticks(1)}。接收中断会帮忙保存输入，\code{uart::on\_irq} 本身没有对这个睡眠执行任务唤醒。因此不要把“收到第一个字节”和“编辑器立刻开始处理”合并成一个时刻。
+
+读到 \code{0x1b} 后，循环改用 \code{read\_byte\_timeout(20000)} 请求后续字节。遇到左方括号或字母 O 再取一个，若为 D 且光标不在行首，就把光标左移一列，并向终端发送左移序列。这里的 20,000 是尝试次数，循环中含 \code{getc} 和 \code{cpu\_relax}。它没有读取时钟，不能据此承诺毫秒数。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l r r X@{}}
+\toprule
+动作 & 内存中的行 & 长度 & 光标 & 新增输出 \\
+\midrule
+输入七字节 & \code{echo ac} & 7 & 7 & 各字符依次回显 \\
+左移 & \code{echo ac} & 7 & 6 & \code{ESC [ D}，缓冲区内容不动 \\
+插入 b & \code{echo abc} & 8 & 7 & 回到行首，清除、重画，向左一列 \\
+回车 & \code{echo abc} & 8 & 7 & 换行，执行后打印 \code{abc} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+插入前，\code{g\_line[6]} 是 c，\code{g\_cursor=6} 表示下一次插入发生在它前面。\code{insert\_str\_at\_cursor} 先从右向左搬动尾部，把 c 放到下标 7，再把 b 放到下标 6，最后给下标 8 写终止零。如果把移动方向反过来，考虑尾部是 \code{cde}，第一步把 c 写到原来 d 的位置，第二步就再也读不到 d 了。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+for (usize i = g_len; i > g_cursor; --i) {
+    g_line[i + slen - 1] = g_line[i - 1];
+}
+for (usize i = 0; i < slen; ++i) {
+    g_line[g_cursor + i] = s[i];
+}
+g_len += slen;
+g_cursor += slen;
+g_line[g_len] = '\0';
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{为什么主机检查回车后还要等换行}
+
+\code{redraw\_line} 先发 \code{CR} 和 \code{ESC [ K}，把当前行从光标起擦掉，重画提示符和整行。此时终端光标在新行内容末尾，软件光标却可能在中间。还要发送 \code{ESC [ 1 D} 回退 $8-7=1$ 列。脚本要求在原始字节流中同时看到清行和 \code{echo abc} 后面的回退序列。
+
+单独搜索提示符会在重画时提前返回。测试要求换行后紧跟完整的彩色根目录提示符，同时检查两次换行之间的命令输出。取消当前输入的 Ctrl-C 也是一个独立同步点，它自己就会换行并打印提示符，所以要先等这一次，再进行补全测试。

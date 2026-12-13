@@ -1,0 +1,33 @@
+你正在给一个构建服务加“从上一次成功版本继续”的功能。每个任务开始前保存工作目录，再克隆一份大文件给新任务。新任务只覆写两个字节。如果构建失败，要让读者重新看到旧内容。如果机器重启，还希望能找回最后一次成功的版本。
+
+把这几句需求交给不同的人，会得到不同的验收记录。有人读旧文件的首字节，有人比较两次目录列表，有人只看可用空间，有人把机器关掉再开。要把需求落到代码上，先约定哪份状态构成一个版本，谁还在使用它，怎样判断它已经生效。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=2.3cm] (a) at (0,0) {文件 a\\A、B};
+\node[usernode,text width=2.3cm] (b) at (4.7,1.05) {快照 s 中的 a\\A、B};
+\node[kernnode,text width=2.3cm] (c) at (4.7,-1.05) {当前的 a\\X、B};
+\node[hwboxnode,text width=2.3cm] (d) at (9.4,-1.05) {克隆出的 b\\Y、B};
+\node[kernnode,text width=2.3cm] (e) at (9.4,1.05) {恢复后的 a\\A、B};
+\draw[vecarrow](a)--node[above,sloped]{固定旧根}(b);
+\draw[vecarrow](a)--node[below,sloped]{改首字节}(c);
+\draw[vecarrow](c)--node[above]{克隆再写}(d);
+\draw[vecarrow](b)--node[above]{回滚}(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中每一对字母只标出两个数据块的首字节。实际文件有 8192 字节。先猜一猜，第一次回滚完成时，还需要为这几个版本保留几张数据页？答案会涉及一个从未出现在目录里的持有者。
+
+\begin{labbox}{先沿两条路径各走一次}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_versions.py baseline
+python3 scripts/book_versions.py graph
+python3 scripts/book_versions.py stream
+\end{lstlisting}
+\end{minipage}\par
+在本版教材根目录执行。第一组导出 \code{lesson-17} 原样执行全阶段测试。后两组各启动独立的单核来宾，使用一块新的临时磁盘。\code{graph} 追踪版本，\code{stream} 追踪读请求。本章的改造实验仅改各自副本，源码和运行说明见 \code{docs/labs/versions/}。
+\end{labbox}

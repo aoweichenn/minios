@@ -46,9 +46,8 @@
 - [x] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
-- [x] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
-  - **实现内容**：用户/内核共享 `mmap` 环形队列 Submission Queue (SQ) 与 Completion Queue (CQ)、SPSC 无锁原子内存序、批量异步文件读写与 Socket 收发；最小交互式 Shell 与 `ps`/`free`/`ping`/`ls`/`cat` 串联演示。
-  - **对应 Linux 源码**：`io_uring/io_uring.c`、`io_uring/rw.c`、`io_uring/net.c`。
+- [x] **Phase 9　异步 I/O 与交互式 Shell**
+  - `kernel/io/io_uring.cpp` 在内核中演示提交、消费和完成协议。第 11 章检查环容量、链接和取消。第 18 章另用真正的 Linux 用户程序验证映射环与系统调用。
 
 ---
 
@@ -74,22 +73,19 @@
 - [x] **B3. 内核级内存安全检测器（Mini-KASAN Redzone + Quarantine + Double-Free）+ `/proc/vmstat`**（前置：Phase 2 | 对标 `mm/slub.c`, `mm/kasan/`）
   - 前后 16B Redzone (`0xCC`/`0xBB`) 拦截堆越界、64 槽 FIFO 隔离区 (`0x6B` 毒化) 拦截 UAF、Header Magic 拦截 Double-Free，及 `/proc/vmstat` 与 U-Mode `vmstat` 命令（`kernel/mm/kasan.cpp`, `kernel/fs/procfs.cpp`, `user/ush.cpp`）。
 
-### 专题 C：多核高并发、调度与容器隔离深水区
-- [x] **C1. 完整 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
-  - Per-CPU RunQueue 加权 `avg_vruntime` + `lag >= 0` 资格判定 + 最早 `vdeadline` 调度（`kernel/sched/sched.cpp`）；`sync::PiMutex` 动态提升低优先级持锁者权重防止优先级反转并在解锁后还原 `base_weight`（`kernel/sync/pi_mutex.cpp`）。
-- [x] **C2. MCS 队列自旋锁 + `percpu_counter` + 无锁 MPMC Ring + 多核争用 Benchmark**（前置：Phase 3 | 对标 `kernel/locking/qspinlock.c`, `lib/percpu_counter.c`）
-  - 64B 缓存行对齐 `sync::McsSpinLock` 本地自旋队列锁、Vyukov 有界无锁 `sync::MpmcRing`（显式 C++20 `Acquire`/`Release` 内存序）与多核实测对比（`kernel/sync/include/sync/mcs_lock.hpp`, `mpmc_ring.hpp`, `kernel/arch/riscv64/smp.cpp`）。
-- [x] **C3. 轻量级容器内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
-  - `PidNamespace`（容器内 `ns_pid = 1` vs 宿主机全局 PID）、`MountNamespace` (`/overlay` 独立可写层)、`Cgroup` v2 (`memory.max` + `cpu.max` 强制限额)、`/proc/cgroups` 与 U-Mode Shell `run_container` 命令（`kernel/proc/container.cpp`）。
+### 专题 C　调度、同步与容器原理
 
-### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
-- [x] **D1. TCP 拥塞控制（慢启动/Reno + RTO/OOO）+ `sendfile()` 零拷贝发送 + 公网 DNS/HTTP**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
-  - 完整可靠 TCP（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 零拷贝 `sendfile()`（`kernel/net/tcp_socket.cpp`, `dns_http.cpp`, `kernel/fs/epoll.cpp`）。
-- [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
-  - 共享无锁 SQ/CQ 环、`IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 零系统调用内核轮询线程、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/io/io_uring.cpp`）。
-- [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`, `kernel/trace/bpf_trace.c`）
-  - 静态 DAG 安全验证器（拒绝循环/未初始化寄存器）+ 延迟直方图 BPF Map + 动态挂载到 `VfsRead` 等内核 Tracepoint 实时采集（`kernel/bpf/minibpf.cpp`, `kernel/fs/vfs.cpp`）。
+- [x] **C1. 加权资格筛选与直接优先级继承**。`kernel/sched/sched.cpp` 在等待链表上按加权平均筛选，再比较截止值。`kernel/sync/pi_mutex.cpp` 演示单锁提权与恢复。多锁撤销和依赖链传播见 `nested`、`chain`。
+- [x] **C2. MCS 队列自旋锁、每核计数器与有界 MPMC 环**。`kernel/sync/include/sync/` 下的实现配有三核连边、合并窗口、按槽发布、成对基准和 RV64 指令对照。
+- [x] **C3. 局部编号、覆盖挂载与资源记账**。`kernel/proc/container.cpp` 由内核线程演示。`run_container` 和 `/proc/cgroups` 可观察样本，真实缺页与时钟尚未接入限额执行。参见[第 18 课](lessons/lesson-18.md)及[30 组实验](labs/concurrency/)。
 
-### 专题 E：真 Linux 双轨源码对照实验室
-- [x] **E1. QEMU 双轨 GDB/LLDB 调试脚手架 (`linux-lab/`) + 五大子系统逐行源码对照笔记 (`docs/linux_compare/`)**
-  - 提供独立双轨实验目录 `linux-lab/`（`Makefile`、`gdb_compare.gdb`、`gdb_linux.gdb`）与 5 篇深度源码对照文档 `docs/linux_compare/01..05_*.md`，将 `minios` 与真 Linux 6.x RISC-V 源码一对一映射。
+### 专题 D　网络、异步读写和动态跟踪
+
+- [x] **D1. TCP 与传输路径**。从 `kernel/net/tcp_socket.cpp` 和 `kernel/fs/epoll.cpp` 跟踪收发、重传、唤醒与文件发送。第 9 至 11 章区分原版能力、受控改造和真实传输中的复制。
+- [x] **D2. 固定缓冲区与两条队列**。第 19 课演示登记内核地址、处理时查表、链接取消和完成背压。第 18 章在独立 Linux 客体中使用真实固定读，比较登记、传输与注销。
+- [x] **D3. 迷你 eBPF 与跟踪点**。挂接 `VfsRead`、核对长度与时间分桶、验证卸下后已进入的回调。[27 组实验](labs/observability/)分别检查真实生产路径与人工事件。
+
+### 专题 E　两颗内核上的同一段访存
+
+- [x] **E1. 匿名页与页表**。在用户指令处暂停，按客体物理地址重走 Sv39 或 Sv57 页表，比较先写、先读后写。实测镜像和自编 v6.6 调试步骤分列在[第 20 课](lessons/lesson-20.md)与[调试说明](../linux-lab/README.md)。
+- [x] **E2. 写时复制和固定页**。[第 19 章综合实验](labs/fork/)保留父、子两张页表的同步观察，比较十次双页实验和十对跨页登记实验，另附离线复核脚本。

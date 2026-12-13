@@ -1,173 +1,143 @@
-# Lesson 16 · 专题 B：现代内存管理深水区（rmap / 双链表 LRU / RLE zswap / 大页拆分 / KASAN）
+# 第 16 课　一张物理页的一生
 
-> - **Git 标签**：`lesson-16`
-> - **核心文件**：`kernel/mm/vmscan.cpp`、`kernel/mm/vma.cpp`、`kernel/mm/sv39.cpp`、`kernel/mm/buddy.cpp`、`kernel/mm/kasan.cpp`、`kernel/mm/mm.cpp`、`kernel/fs/page_cache.cpp`、`kernel/fs/procfs.cpp`、`kernel/arch/riscv64/smp.cpp`
-> - **对标 Linux 6.x 源码**：`mm/rmap.c`、`mm/vmscan.c`、`mm/zswap.c`、`mm/oom_kill.c`、`mm/memory.c`、`mm/huge_memory.c`、`mm/mprotect.c`、`mm/kasan/quarantine.c`、`arch/riscv/mm/tlbflush.c`
-> - **本课验收命令**：`make test-p6` / `make test-p9`（观察 `[deep-mm] B1/B2/B3` 全套自检通过）；`make shell` 后执行 `vmstat` / `cat /proc/vmstat`
+> 配套教材第 15 章。用 `lesson-16` 追踪一张匿名页从第一次写入到换出、重新读回的过程，再对照文件缓存、大页拆分和内核对象隔离。把用户指令、内核分支、计数变化分三列记录。
 
----
+## 1. 第一次写到哪里去了
 
-## 1. 为什么需要这一层？（从零看懂硬件与内存深水区）
+在本版教材仓库根目录运行。脚本逐组导出课程标签，在临时目录构建。以下选取部分停点，完整 23 组见[实验索引](../labs/reclaim/README.md)。
 
-在写完物理页分配器（Buddy）、小对象分配器（SLUB）与基础缺页分配之后，操作系统还只是“借钱不还”的初级阶段。要理解现代内存管理，先用大白话搞懂三个**硬件前置概念**：
-
-1. **MMU 与页表项（PTE）**：程序里看到的指针地址叫**虚拟地址（VA）**，内存条上的真实地址叫**物理地址（PA）**。CPU 内部有一个硬件翻译官叫 **MMU（内存管理单元）**，每次读写内存都会把 4 KiB 为一页的虚拟地址查“三级电话簿（RISC-V 叫 **Sv39 三级页表**）”翻成物理地址；电话簿里的每一条记录就是一个 64 位的 **PTE（页表项）**。如果某条 PTE 的有效位 `V=0`，MMU 翻译失败，就会拉响硬件警报（**缺页异常 Page Fault**），把 CPU 交给操作系统去补救。
-2. **TLB 与多核 TLB Shootdown（核间同步刷新）**：每次访存都查 3 级页表需要多读 3 次内存，太慢了！所以每个 CPU 核心内部都自带一块极快的硬件小本子——**TLB（快表）**，专门背下最近翻译过的“VA → PA”。但在多核 CPU 上这会带来一个致命隐患：**核心 0 改了页表（比如把某页收回了），核心 1/2/3 内部 TLB 不会自动同步**，它们还会拿着过期的“旧钥匙”去写已经给别人的物理内存！因此修改页表后，必须给其他核发一封硬件加急信——**核间中断 IPI（`sbi::remote_sfence_vma`）**，逼对方立刻执行 `sfence.vma` 清空过期快表，这叫 **TLB Shootdown**。如果用 `mm_cpumask` 记下“这个进程只在哪些核上跑过”，就只需通知相关核心，省掉大量无效打断。
-3. **2 MiB 大页 vs 4 KiB 标准页**：TLB 容量非常小（通常几十条）。覆盖 2 MiB 内存若用 4 KiB 标准页，要占 512 条 TLB；如果直接把 Sv39 第 1 级页表项设为终点（**2 MiB 大页 Megapage**），只需 **1 条 TLB** 就能覆盖整整 2 MiB！但代价是：一旦程序只把其中 4 KiB 改成只读（`mprotect`）或只释放其中 4 KiB，就必须把它动态拆回 512 个 4 KiB 页。
-
-有了这些硬件基础，现代内存深水区的三大使命就一目了然：
-- **内存快耗尽时如何优雅换出与兜底？** 靠 **反向映射（rmap）** 找到共享同一物理页的所有进程页表，靠 **Active/Inactive 双链表 LRU + 硬件 `PTE_A` 访问位** 区分冷热页，冷页经 **RLE zswap** 压缩换出并写回 **Swap PTE**；实在无页可收时由 **OOM Killer** 精准牺牲最耗内存的进程。
-- **文件映射、大页与权限控制**：实现 `MAP_SHARED` 零拷贝直映 Page Cache、`MAP_PRIVATE` 写时复制、2 MiB 大页按需分配与局部拆分、`mprotect`（严格执行 W^X：绝不同时可写又可执行）与 `brk` 堆伸缩。
-- **内核堆安全自检与可观测性**：内置 **Mini-KASAN** 拦截越界写/UAF/重复释放，并通过 `/proc/vmstat` 实时透视全局内存脉搏。
-
-```mermaid
-flowchart LR
-    PF["do_page_fault() 五路径分发"] --> C1["Case 1: Swap-In (PTE_SWAP)"]
-    PF --> C2["Case 2: COW (2MiB大页先split)"]
-    PF --> C3["Case 3: File mmap (SHARED/PRIVATE)"]
-    PF --> C4["Case 4: 2MiB HugePage (order=9)"]
-    PF --> C5["Case 5: 4KiB 匿名页 -> rmap_add()"]
-
-    C5 --> ACT["Active LRU (热页双链表)"]
-    ACT -->|"shrink_active_list(): PTE_A=1清零续命 / PTE_A=0降级"| INACT["Inactive LRU (待回收链表)"]
-    INACT -->|"shrink_inactive_list(): PTE_A=1重新变热 -> 晋升"| ACT
-    INACT -->|"冷页 try_to_unmap + RLE zswap 压缩"| SWAP["SwapSlot (<=1KiB SLUB压缩 / 32 Raw帧)"]
-    SWAP -->|"页表写入 PTE_SWAP + put_page()"| BUDDY["Buddy 空闲物理页增加"]
-    SWAP -.->|"再次访问触发缺页 -> swap_read()"| C1
+```bash
+python3 scripts/book_reclaim.py baseline
+python3 scripts/book_reclaim.py access
 ```
 
----
+第一组原样运行全阶段测试。B1 自测在内核主动调用缺页处理函数。第二组改用用户态测试程序。先看 `docs/labs/reclaim/access.cpp`，程序申请 4096 字节，首尾写入 `aa` 和 `55`，中间填 `5a`。在临时系统调用 80 的五次往返中，内核控制扫描时机，用户程序负责验证数据。
 
-## 2. 核心数据结构与算法设计
+| 停点 | PTE 标志或交换编码，十六进制 | 活动 / 非活动 | 本次应观察的事 |
+| --- | --- | --- | --- |
+| `filled` | d7 | 1 / 0 | 第一次存储陷入，原因码 15 |
+| `clear` | 97 | 1 / 0 | 活动扫描清 A，D 仍在 |
+| `read` | d7 | 1 / 0 | 普通加载后 A 又出现 |
+| `demote` | 97 | 0 / 1 | 清位后再扫，页被降级 |
+| `read2` | d7 | 0 / 1 | 访问已发生，队列尚未改变 |
+| `promote` | 97 | 1 / 0 | 扫描确认访问并晋升 |
+| `evict` | 600 | 0 / 0 | 叶项失效，槽 0 保存内容 |
+| `restored` | d7 | 1 / 0 | 读缺页原因码 13，程序校验全部字节 |
 
-### 2.1 RISC-V Sv39 PTE 每一位的硬件含义（`kernel/mm/include/mm/sv39.hpp`）
+对照 `kernel/mm/include/mm/sv39.hpp`。有效叶项的 V、R、W、X、U 分别占位 0 到 4，A、D 位于 6 和 7，位 8 用于 COW。`d7` 与 `97` 只差位 6。这里内核安装时已预置 A 和 D，不能用第一次采样推断硬件刚执行过哪种访问。清位后再读才有区分力。
 
-把一个 64 位 PTE 想象成一张“门禁卡”，硬件 MMU 和操作系统各看各的字段：
+换出时 V 为零，位 9 是软件交换标志，高位放入槽号加一。对 `0x600` 右移十位得到一，减一才得到槽 0。先辨别条目类型，再解释高位。脚本会按两个陷入 PC 在本次 ELF 反汇编中找到原指令，地址会随编译结果变化。
 
-| 位区间 | 宏名 | 谁来设置 / 含义说明 |
-| :--- | :--- | :--- |
-| `bit 0` | `PTE_V` | **Valid 有效位**：`1` 表示映射有效；**Swap PTE 刻意把 `PTE_V` 置 `0`**，迫使 CPU 再次访问时自动触发缺页陷入内核 |
-| `bit 1..3` | `PTE_R / W / X` | 读 / 写 / 执行权限；若 `R/W/X` 全为 `0`，表示它指向下一级页表，否则是终点“叶子页” |
-| `bit 4` | `PTE_U` | **User 用户位**：`1` 表示用户态程序可访问，`0` 表示仅内核可访问（防用户偷看内核） |
-| `bit 6` | `PTE_A` | **Accessed 访问位**：CPU 每次读写该页时**由硬件自动置 `1`**！操作系统定期清 `0` 再观察它有没有被硬件重新置 `1`，就能零开销知道“这页最近热不热” |
-| `bit 7` | `PTE_D` | **Dirty 脏位**：CPU 往该页写入数据时由硬件自动置 `1` |
-| `bit 8` | `PTE_COW` | **RSW（保留给软件的便签位 8）**：硬件完全忽略它，`minios` 用它标记“这是写时复制共享页” |
-| `bit 9` | `PTE_SWAP` | **RSW（便签位 9）**：当 `PTE_V == 0 && PTE_SWAP != 0` 时，说明这页已被换出到 Swap 槽位 |
-| `bit 53..10` | `PPN` / `slot+1` | 有效页存物理页号；Swap PTE 编码 `(swap_slot + 1ULL) << 10`（+1 避免槽位 0 与全 0 空表项混淆） |
+## 2. 一张页、两个地址空间和三份槽引用
 
-### 2.2 反向映射（rmap）、双链表 LRU 与 RLE zswap（`kernel/mm/vmscan.cpp`）
-
-为什么需要**反向映射**？因为页表是“进程 VA → 物理页 PA”的单向映射；但内存回收手里拿的是一个冷物理页 `pa`，如果不知道哪些进程映射了它，就无法把那些进程的 PTE 改成 Swap PTE。因此我们建立反向索引：
-- **`TrackedPage`**：每个被追踪的匿名物理页对应一个节点，挂在 128 桶哈希表 `g_page_hash[128]` 与两条链表之一（`g_active_lru` / `g_inactive_lru`），内部链表 `rmap_list` 挂着所有映射它的 **`RmapEntry{ MmStruct *mm; vaddr_t va; }`**。
-- **三级内存水线（Watermarks）**：`wmark_min = clamp(managed_pages / 128, 64, 4096)`，`wmark_low = 2 * wmark_min`，`wmark_high = 4 * wmark_min`；空闲页跌破 `wmark_low` 即触发回收。
-- **RLE zswap + 预留 Raw 帧**：共 `MAX_SWAP_SLOTS = 128` 槽位。换出 4096B 页时先做极简游程压缩（连续相同字节编码为 `[次数(1..255), 字节值]`）：若压缩后 `<= ZSWAP_MAX_BYTES (1024 B)`，直接用 `slub::kmalloc(clen)` 存进小对象内存（高重复页如全 `0x5A` 仅占几十字节，省下 98%+ 内存！）；若数据随机无法压缩，则拷入启动时预留的 `RESERVED_RAW_FRAMES = 32` 个 4 KiB 交换帧，保证每次换出都**严格释放 Buddy 空闲页**。
-
-### 2.3 OOM Killer 评分与 Mini-KASAN“围栏+停尸房”布局
-
-- **`oom_badness(task)`**：`idle`、`pid <= 1`、内核线程（`mm == nullptr`）、僵尸进程、或 `oom_score_adj <= -1000` 一律得 `0` 分（绝对免疫）；其余用户进程按 $\text{score} = \max(1,\; \text{rss\_pages} + \text{swap\_pages} + \text{oom\_score\_adj})$ 排序，选中最高分者标 `oom_killed = true`，在其返回用户态前（`trap.cpp`）强制投递 `SIGKILL (-9)`。
-- **Mini-KASAN（`kernel/mm/kasan.cpp`）**：把每次堆分配的前后各装 16 字节“围栏哨兵”（Redzone），释放时不马上借给别人，而是全身涂上荧光漆 `0x6B`（毒化）送进 64 槽 FIFO“隔离停尸房”（Quarantine）：一旦旧指针偷偷写入，出隔离区时荧光漆被破坏立刻抓出 **UAF（释放后使用）**！
-
-```text
-+-------------------+---------------------+----------------------+--------------------+
-| KasanHeader (16B) | Front Redzone (16B) | User Payload (req B) | Rear Redzone (16B) |
-| magic/req/total   | 0xCC * 16 (防下溢)   | free后涂 0x6B (抓UAF) | 0xBB * 16 (防上溢)  |
-+-------------------+---------------------+----------------------+--------------------+
-  magic 状态机: 0x4B415341 ("KASA" 活跃) -> 0x4B415351 ("KASQ" 隔离区) -> 0xDEAD4B41 (已回收)
+```bash
+python3 scripts/book_reclaim.py share
+python3 scripts/book_reclaim.py busy
+python3 scripts/book_reclaim.py cow
 ```
 
----
+先在纸上写四列，分别表示常驻映射、被跟踪的物理页、交换槽和槽引用。`share` 把同一物理页映入父子地址空间，常驻映射有两份，活动队列只有一个节点。仅清父映射的 A 不足以证明整页已经冷却。
 
-## 3. 关键代码逐段精读
+共同换出后两份 PTE 都是 `600`，一个槽持有两份引用。此时再克隆一次，引用变为三，销毁第三个地址空间又降为二。第一次换入后还剩一份引用，第二次读回后才释放槽。探针把先换回那页的首字节从 `35` 改成 `36`，另一份换入后全部字节仍为 `35`。最终累计换出一次、换入两次。
 
-### 3.1 二次机会老化与 `try_to_unmap` 换出（`kernel/mm/vmscan.cpp`）
+`busy` 让第二个地址空间的锁暂时不可得。第一次扫描可以清掉第一项的 A，但没有完成对整页的检查，命中数仍为零。查 `vmscan.cpp` 的非阻塞取锁与 `vma.cpp` 的反向登记，画出两把锁的相反获取顺序。
 
-`shrink_active_list()` 从热链表尾部（最久没检查的页）取出页面，顺着 `rmap_list` 查每个进程的 PTE：只要硬件曾把 `PTE_A` 标成 1，说明这页近期还活着——清零 `PTE_A`、按 `mm->cpu_mask` 刷新相关核心 TLB，放回热链表头部再给它一次机会；若 `PTE_A` 已经为 0，说明一整个周期都没人碰过它，降级到 `g_inactive_lru`。
+`cow` 保持两份映射常驻。子进程先写时引用为二，分配新页并复制。父进程随后写时原页只剩一份引用，可以原地恢复写权限。分别核对故障次数和物理页是否改变。
 
-`shrink_inactive_list()` 分三步把冷页真正换出（Pass 1 复查 `PTE_A`，若在冷链表期间又被访问则晋升回热链表 → Pass 2 分配 SwapSlot 并调用 `swap_write()` 压缩保存 → Pass 3 改写所有共享该页的进程页表）：
+## 3. 内容分布会改变回收结果
 
-```cpp
-u64 swap_pte = sv39::make_swap_pte(static_cast<u64>(slot));
-while (!tp->rmap_list.empty()) {
-    RmapEntry *ent = lib::container_of(tp->rmap_list.pop_front(), &RmapEntry::page_link);
-    bool irq = false;
-    if (ent->mm->lock.try_lock_irqsave(irq)) {
-        u64 *pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-        if (pte && level == 0 && (*pte & sv39::PTE_V) && sv39::pte_to_pa(*pte) == pa) {
-            if (unmapped > 0) swap_dup_slot(static_cast<u64>(slot)); // 多进程共享该页时递增槽位引用
-            *pte = swap_pte;                                         // 安装 Swap PTE (PTE_V=0)
-            --ent->mm->rss_pages; ++ent->mm->swap_pages;
-            arch::smp::tlb_shootdown_mask(ent->mm->cpu_mask.load(Acquire), ent->va, PAGE_SIZE);
-            buddy::put_page(pa);                                     // 物理页引用归零即归还 Buddy
-            ++unmapped;
-        }
-        ent->mm->lock.unlock_irqrestore(irq);
-    }
-    delete ent;
-}
+```bash
+python3 scripts/book_reclaim.py runs
+python3 scripts/book_reclaim.py capacity
+python3 scripts/book_reclaim.py rotate
 ```
 
-### 3.2 `do_page_fault()` 五路径与锁外文件 I/O（`kernel/mm/vma.cpp`）
+游程编码每段最多 255 字节，用一对计数和值表示。整页相同要拆成十七段，花 34 字节。访问实验中间 4094 个相同字节也要十七段，首尾各多一段，合计 38 字节。每八字节变一次的输入需要 1024 字节，能放进压缩区。每七字节变一次就改用原始缓冲。
 
-当 CPU 访问未映射、只读 COW 或已换出的虚拟地址触发缺页异常时，`do_page_fault()` 像分诊台一样按 5 条路径精准处理：
-- **Case 1（Swap-In）**：识别 `is_swap_pte(*pte)` → 申请新物理页 → `swap_read()` 解压/还原 4 KiB 原始字节 → 恢复有效 PTE 并重新登记 `rmap_add`。
-- **Case 2（COW 写故障）**：若写入命中共享 2 MiB 大页，先调用 `sv39::split_huge_page()` 拆成 4 KiB，再根据 `old_page->refcount > 1` 决定拷贝新页还是直接就地去掉 `PTE_COW` 恢复可写。
-- **Case 3（文件映射 `VM_FILE`）**：刻意先提取 `(file_inode, file_pgoff, file_vma_flags)` 并**释放 `mm->lock`**，在锁外调用 `fs::page_cache::get_page()` 读磁盘，拿到缓存页后再加锁安装 PTE：`MAP_SHARED` 直接调用 `buddy::get_page(cp->data_pa)` 零拷贝映射 Page Cache 物理页，改内存立即同步到 `fs::read()`；`MAP_PRIVATE` 读时零拷贝共享并打 `PTE_COW`，写时才拷贝出私有副本。
-- **Case 4 & 5（大页 / 4 KiB 懒分配）**：`VM_HUGEPAGE` 申请 order=9（512 页 = 2 MiB）连续物理页写 Level-1 叶子；普通匿名页分配 1 个 4 KiB 零页并挂入 `rmap` 与 Active LRU。
+| 同样的 34 张候选页 | 首轮回收 | 留在冷队列 | 已用槽 | 其中压缩页 |
+| --- | --- | --- | --- | --- |
+| 原版 `capacity` | 32 | 2 | 32 | 0 |
+| 副本 `rotate` | 33 | 1 | 33 | 1 |
 
-### 3.3 2 MiB 大页拆分与 `mprotect()`（`sv39.cpp` / `vma.cpp` / `buddy.cpp`）
+原始缓冲只有 32 份，逻辑槽有 128 个。原版遇到保存失败结束本轮。副本把该候选移到队首，继续检查后面的可压缩页。比较两轮最终读回结果，还应记录额外扫描量，不能用多回收一页推断吞吐提升。
 
-当局部 `mm_mprotect()` 或 `mm_munmap()` 只触及 2 MiB 大页里的一部分（例如前 4 KiB）时，`sv39::split_huge_page()` 分配一张 4 KiB Level-0 子页表，调用 `buddy::split_compound_huge_page(base_pa)` 拆分底层物理页元数据，填入 512 条保留原权限的 4 KiB PTE，最后一步将 Level-1 叶子改写为指向 L0 的非叶指针并 `sfence.vma`。`mm_mprotect()` 同时强制 **W^X 策略**（拒绝 `VM_WRITE | VM_EXEC`）、自动三段分裂 VMA，并在修改权限时保护已有 `PTE_COW` 页不被误加 `PTE_W`。
+## 4. 文件缓存和物理引用各自何时结束
 
----
-
-## 4. 工程踩坑与设计权衡
-
-1. **AB-BA 锁顺序死锁（`mm->lock` ↔ `g_vmscan_lock`）**：缺页路径的加锁顺序是 `mm->lock → g_vmscan_lock`（调用 `rmap_add`），而内存回收路径持有 `g_vmscan_lock` 后需要反向去锁各个进程的 `ent->mm->lock`。两个核同时跑这两个路径必然互等死锁！完全对标 Linux `mm/rmap.c` 的解法是：**回收路径只用非阻塞 `try_lock_irqsave(irq)`**，拿不到锁立刻放弃本页、把它转回链表头继续扫下一页，彻底根除死锁。
-2. **`page_cache.cpp` 必须从 `free_page` 改为 `put_page`**：引入零拷贝 `MAP_SHARED` 后，同一物理页帧同时被 Page Cache（引用 +1）和用户进程页表（`buddy::get_page`，引用 +1）引用。若缓存淘汰或 `invalidate_inode()` 仍用无视引用计数的 `buddy::free_page()`，会把用户正在读写的物理页强行释放给别人！全量切换为 `buddy::put_page(cp->data_pa)` 后，物理页只在最后一个持有者撤出时才归还 Buddy。
-3. **大页拆分时的 512 个尾页引用计数分发（`split_compound_huge_page`）**：2 MiB 大页由 `buddy::alloc_pages(9)` 分配时，只有首页 `head->refcount = N`（`fork` 后为 2），其余 511 个尾页 `refcount = 0`。拆成 512 个 4 KiB PTE 后，释放进程页表时会逐一对每一页调 `put_page()`。`split_compound_huge_page()` 必须在锁内把 512 个 `struct Page` 全部设为 `order = 0`、清 `PAGE_FLAG_HUGE` 并继承 `refcount = refs`，否则释放第 2 个 4 KiB 页就会立刻触发引用计数下溢崩溃。
-4. **`shrink_active_list` 扫描上限陷阱**：若 Active 链表只有 2 页而参数 `max_scan = 64`，若不封顶，单次调用会把同一页转 32 圈——第 1 圈清掉 `PTE_A`，第 2 圈马上误以为是冷页直接降级，彻底破坏二次机会算法！截断为 `limit = min(max_scan, g_active_pages)` 后，每轮最多扫链表一圈。
-5. **`proc_read` 栈帧超限（`-Wframe-larger-than=2048`）**：新增 `/proc/vmstat` 20+ 项指标后，原栈上 `char tmp[...]` 触发编译器 2048B 单帧上限保护；改为堆分配 `new char[1536]` 并在所有返回路径释放，守住 16 KiB 内核栈安全底线。
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 符号 / 文件 | Linux 6.x 对应文件与符号 | 设计共性与教学简化 |
-| :--- | :--- | :--- |
-| `mm::vmscan::rmap_add/remove` (`vmscan.cpp`) | `mm/rmap.c` (`page_add_anon_rmap`, `try_to_unmap`) | 同样通过反向映射 + `trylock` 规避与 `mmap_lock` 的 AB-BA 死锁；Linux 用 `anon_vma` 区间树进一步省内存 |
-| `shrink_active_list` / `shrink_inactive_list` | `mm/vmscan.c` (`shrink_active_list`, `shrink_inactive_list`) | 相同的双链表老化与硬件 `PTE_A` 二次机会；Linux 6.1+ 还支持多代 MGLRU |
-| `rle_compress` / `SwapSlot` (`vmscan.cpp`) | `mm/zswap.c` (`zswap_store`, `zswap_load`) + `mm/swapfile.c` | 同为内存压缩前置缓存 + 原始槽位回退；Linux 支持 LZ4/ZSTD 与 zsmalloc |
-| `oom_badness` / `oom_kill_victim` | `mm/oom_kill.c` (`oom_badness`, `oom_kill_process`) | 相同的 `rss + swap + oom_score_adj` 评分与 PID 1 免疫策略 |
-| `sv39::split_huge_page` + `split_compound_huge_page` | `mm/huge_memory.c` (`__split_huge_pmd`, `split_huge_page_to_list_to_order`) | 相同的 Level-1 大页拆 512 项 Level-0 页表及复合页 `refcount` 分发 |
-| `arch::smp::tlb_shootdown_mask` (`smp.cpp`) | `arch/riscv/mm/tlbflush.c` (`flush_tlb_mm`, `mm_cpumask`) | 均按 `mm->cpu_mask` 仅向运行过该地址空间的核发 `sbi_remote_sfence_vma` |
-| `mm::kasan::alloc/free` (`kasan.cpp`) | `mm/kasan/common.c`, `mm/kasan/quarantine.c` | 相同的 Redzone 围栏 + FIFO 隔离区抓 UAF；真实 KASAN 还用 1:8 Shadow Memory 做每次访存实时插桩 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
-
-### 动手实验与实时观测
-1. 运行自动化测试观察 `[deep-mm] B1/B2/B3` 全套验证：
-   ```bash
-   make test-p6   # 或 make test-p9
-   # 观察 zswap 4096B -> ~36B 压缩比、HugePage 拆分前后数据完整、saved_ipis 计数及 KASAN 故障注入拦截
-   ```
-2. 启动交互式 Shell 实时查看 `/proc/vmstat`：
-   ```bash
-   make shell
-   minios> vmstat             # 等价于 cat /proc/vmstat
-   # 查看 nr_active_anon / pswpout / pswpin / zswap_compressed / hugepages_2m_split / tlb_shootdowns / kasan_checks
-   ```
-
-### GDB 单步观察点
-```gdb
-b mm::vmscan::shrink_inactive_list
-b mm::sv39::split_huge_page
-b mm::do_page_fault
-# 在 split_huge_page 处打印 *pte1（拆分前 Level-1 大页叶子），再单步执行后查看 l0->entries[0..1]
+```bash
+python3 scripts/book_reclaim.py files
+python3 scripts/book_reclaim.py cache
+python3 scripts/book_reclaim.py order
 ```
 
-### 思考题
-1. 如果一个进程在 4 核 CPU 上一直只跑在核心 0，当它调用 `mprotect()` 把某页改成只读时，`tlb_shootdown_mask()` 为什么可以发 **0 个远程 IPI**？如果它曾经在核心 1 跑过、后来迁移回核心 0，`mm->cpu_mask` 的第 1 位为什么必须保持置位，直到进程销毁或全量刷新？
-2. `mm_mprotect()` 更新已映射 PTE 时，为什么必须加上 `if ((*pte & sv39::PTE_COW) != 0) rw_apply &= ~sv39::PTE_W;`？如果删掉这一行，`fork()` 后的子进程调用 `mprotect(addr, 4096, PROT_READ|PROT_WRITE)` 会造成什么越权破坏？
-3. 在 `sv39::clone_user_cow()` 中，如果父进程某页已经被换出（是 Swap PTE），为什么不先把它换入内存再拷贝，而是直接调用 `swap_dup_slot(slot)` 共享同一份 Swap PTE？
+文件缺页按“区域起始文件页号 + 区域内页偏移”索引。把 B、C、D 三页的中间页改为只读，重新查找时应分别得到页号 1、2、3。对 C 页的私有映射，先读再写需要一次 COW，第一次就写则直接复制一份私有页。
+
+`cache` 在同步后只触发共享读缺页，区域允许写，所以本课仍会标脏。借用缓存对象时收缩失败。解除借用再收缩，缓存条目消失，页框仍由用户映射持有。按原偏移重取，两个页框都含 R，地址不同。应把共享内容一致性与对象存活分开验收。
+
+`order` 从二十个脏缓存页和一张匿名页开始。连续两次要求回收八页，返回八和一。缓存数先从二十降到十二，随后跳过缓存阶段。到 `reclaim_pages` 检查比较条件，常量 16 在入口控制是否进入缓存阶段，不能当作任何情况下都保留的下限。
+
+## 5. 只写一个字节，为什么可能占用 512 页
+
+```bash
+python3 scripts/book_reclaim.py heap
+python3 scripts/book_reclaim.py huge
+python3 scripts/book_reclaim.py blocks
+python3 scripts/book_reclaim.py fallback
+```
+
+`heap` 从新地址空间开始。逻辑堆末端增加 4097 字节，VMA 向上取整覆盖两页，RSS 仍为零。分别触碰两页后才变为二。缩回 4096 字节，第二页可解除映射。申请达到映射区起点会返回旧末端。
+
+`huge` 请求长度一，实际保留 2 MiB 区域。访问 `0x50123456` 时，L1 已经是叶项，偏移是 `0x123456`。整段改只读不用拆。只把第 291 页改回可写，需要 L0 表页。逐项验收原有 512 个物理地址不变，只有这一项可写。随后解除它，检查两侧映射、引用和权限。
+
+`blocks` 先移除一张大页中的后 511 页。拆分消耗一张表页，所以空闲页净增 510。最后一页归还才使可分配的大页单位增加一。`fallback` 在缺页前切开区域，先得到三张普通页，再得到一张完整大页。此时 RSS 为 515，实际拆分计数为零。
+
+## 6. 谁收到翻译刷新，谁决定回收
+
+```bash
+python3 scripts/book_reclaim.py targets
+python3 scripts/book_reclaim.py history
+python3 scripts/book_reclaim.py water
+python3 scripts/book_reclaim.py score
+python3 scripts/book_reclaim.py delivery
+```
+
+四核上每次掩码刷新先处理本地，再从在线同伴中选目标。发送目标与省去目标之和应为三。`history` 按原版路径累计八次，包括用户程序两次、B1 四次、B2 两次。每次都没有远端目标时累计省去 24，实际以掩码为准。
+
+`water` 借页到空闲量等于低水位，再多借一页，判断才变为真。换出量维持零。原标签定义了水位、主动回收和处置接口，没有把三者串成自动回收流程。
+
+`score` 验证三张常驻页和一张常驻加两张交换页都得三分。先排除免选任务，再把常驻与交换之和至少取一，加调整值后再次至少取一。`delivery` 在临时单核来宾里主动标记唯一符合条件的测试任务。最外层陷入准备返回用户态时检查标志，等待方应收到 −9，用户程序预定的 42 没有执行。
+
+## 7. 用两份独立记录验收
+
+```bash
+python3 scripts/book_reclaim.py proc
+python3 scripts/book_reclaim.py quarantine
+```
+
+`proc` 在换出两张全零页前后和换入后读全 `/proc/vmstat`。在用压缩量依次为 0、68、0 字节，累计压缩次数为 0、2、2。按阶把十一列空闲块数分别乘以 1、2、4，直到 1024，再相加，应与同次读取的空闲页数相等。
+
+`quarantine` 每次申请十七字节，前后各十六字节检查区，另有十六字节头部，总计 65 字节，进入 128 字节大小类别。正常检查并交回 65 次产生 130 次检查。第 65 次交回时挤出队首，多一次检查，再审计和清空各 64 次，合计 259。隔离延迟了复用，检查只发生在特定位置。
+
+## 8. 独立练习，用四行记录复盘扫描预算
+
+```bash
+python3 scripts/book_reclaim.py budget
+```
+
+五张匿名页按编号 0 至 4 的顺序触碰，全都进入活动队列。每次仅要求回收一张。先遮住后面三行，预测第二次调用会从哪一张页开始扫描。位图的最低位代表页 0，数字使用十六进制。
+
+| 调用 | 本次回收 | 活动 | 非活动 | 累计命中 | A 位图 | 交换项位图 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 第一次 | 0 | 5 | 0 | 4 | 10 | 0 |
+| 第二次 | 1 | 4 | 0 | 5 | 0 | 1 |
+| 第三次 | 1 | 2 | 1 | 5 | 0 | 3 |
+| 第四次 | 1 | 0 | 2 | 5 | 0 | 7 |
+
+**推导**　每趟活动扫描预算为请求量的两倍。首次调用最多两趟，页 0 至 3 依次被清位移回队首，没有页降级。此时 A 的 `10` 表示只有页 4 还带访问记录。第二次先检查页 4，再检查已清位的页 0。页 0 进入非活动队列，接着被换出。
+
+第三次和第四次分别能降级两页，但每次只须保存一页。因此最后两张页留在非活动队列。验证时数一数位图 `7` 中有几个一，再与常驻的两页相加。若有人把交换项位图读成七次换出，就会超过最初的五页。
+
+**再做一次反向核对**　把首次调用的 `n=0` 与 `capacity` 中紧接着重试的零回收放在一起。前者清除了访问记录，后者缺少原始缓冲。排查时分别看 A 位图和队尾候选状态，才能决定下一步是继续观察还是等待可用存储。
+
+## 9. Linux 源码对读
+
+固定 v6.6。沿 [rmap](https://github.com/torvalds/linux/blob/v6.6/mm/rmap.c#L841) 找到采样的映射，沿 [memory.c](https://github.com/torvalds/linux/blob/v6.6/mm/memory.c#L3510) 查换入时何时重验页表，再看[透明大页](https://github.com/torvalds/linux/blob/v6.6/Documentation/mm/transhuge.rst)如何区分拆映射和拆物理页。最后对照 [Generic KASAN](https://github.com/torvalds/linux/blob/v6.6/Documentation/dev-tools/kasan.rst)，指出编译期插桩会在哪些时刻比本课的显式检查更早发现异常。

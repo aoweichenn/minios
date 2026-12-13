@@ -1,0 +1,115 @@
+\section{谁还拿着最后一张对象页}
+\label{sec:slabs}
+现在把诊断目标换成一个 C++ 服务。程序分配了 65 个 48 字节对象，逐一释放。对象计数为零，Buddy 却比最开始少了一页。上一节给出 $U+L+F=64$，这里用一段真实执行轨迹把每个量对应到源码。
+
+\subsection{从尺寸分派算到槽地址}
+运行 \code{python3 scripts/book\_memory.py objects}。每次启动在所有小对象缓存都冷的时候进入测试。\code{size\_to\_class} 从小到大遍历 16、32、64、128、256、512、1024、2048。48 第一次满足“小于等于”是在 64。于是 \code{alloc\_fresh\_slab} 申请 4096 字节，再以 64 字节为步长建立 64 个槽。
+
+设页基址为 $P$，第 $i$ 个槽地址为 $P+64i$。函数从第 63 个槽倒序往前走，用每个空槽的开头放一个指针，把当前槽插到链头。最后几个步骤如下。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+处理完哪个槽 & 链头 & 从链头开始的链接 \\
+\midrule
+63 & $P+4032$ & 最后一个槽的 \code{next} 为空 \\
+62 & $P+3968$ & 第 62 个槽指向第 63 个槽 \\
+1 & $P+64$ & 余下 63 个槽都已串好 \\
+0 & $P$ & 沿指针可以到达全页 64 个槽 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\code{FreeNode} 只有一根指针。空闲时它占用槽开头的八字节，交付后同一位置可以存用户对象的字段。分配器无需为每个活对象再扣除一个八字节头。对应的代价是归还后原对象的前八字节会被下一根链接改写。若跟踪一次分配时看到原指针留在新对象中，这符合 \code{kmalloc} 没有承诺清零的接口。要读初始化后的零值应使用 \code{kzalloc} 或显式初始化。
+
+\subsection{把第 65 次分配放到显微镜下}
+跟着 \code{objects.hpp} 的 \code{report} 读日志。\code{live} 是所有尺寸档和大对象路径的净分配次数，此时只有一类对象。\code{slabs} 表示还没有交回 Buddy 的对象页数。\code{inuse} 和 \code{shared} 属于本行选择的那一张页，后者只表示共享空闲链表是否非空。最后两行观测对象已经从 A 页切换到 B 页。
+\begin{lstlisting}
+[slab] first live=1 slabs=1 inuse=64 shared=0
+[slab] spill live=65 slabs=2 inuse=64 shared=0
+[slab] inactive live=64 slabs=2 inuse=63 shared=1
+[slab] retired live=1 slabs=1 inuse=64 shared=0
+[slab] empty live=0 slabs=1 inuse=64 shared=0
+\end{lstlisting}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c X}
+\toprule
+时刻 & A 的 $(U,L,F)$ & B 的 $(U,L,F)$ & 该走哪条路径 \\
+\midrule
+第 1 次返回 & $(1,63,0)$ & 尚无 & A 的空链转为本核私有，取一槽 \\
+第 64 次返回 & $(64,0,0)$ & 尚无 & 弹出本地最后一槽 \\
+第 65 次返回 & $(64,0,0)$ & $(1,63,0)$ & A 无槽可取，解绑 A 并分配 B \\
+归还第 1 件 & $(63,0,1)$ & $(1,63,0)$ & A 进入共享的部分空闲页链表 \\
+归还第 64 件 & 已交回 & $(1,63,0)$ & A 的最后一件归还，释放 A 页 \\
+归还第 65 件 & 已交回 & $(0,64,0)$ & B 仍绑定本核，本地链有 64 槽 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+表中 $L$ 的值由操作顺序和容量推算。脚本还核对页地址、容量、共享计数、第一件归还后的链头以及最终空闲页差额。表里有两个有意放在一起的反例。A 在 \code{spill} 行的 \code{inuse=64} 表示 64 个活对象。B 在 \code{empty} 行的相同数值对应零个活对象。若把每张页的 \code{slab\_inuse} 相加当成内存泄漏指标，应用已经退出的对象也可能被算进去。
+
+第 65 次请求之前，A 正好满，仍然挂在 \code{local.page}。下一次申请发现 \code{local.freelist} 为空，才加缓存锁检查 A 上有无其他执行者归还的槽。如果两处都空，才解除绑定。因此在第 64 次和第 65 次之间插入一次归还，就可能把整个轨迹改掉。
+
+\begin{labbox}{把一次释放向前移动}
+先分配 64 件，归还第 1 件，接着再分配一件。预测这时 \code{slabs} 和新地址。由于 A 仍是本核活动页，归还的槽插到本地链头，下一次直接弹出同一槽。若没有其他插入操作，地址相同，\code{slabs} 仍为 1。地址再次相同并不延长前一个 C++ 对象的生命周期。判断地址能否继续使用，还需要追踪它属于哪一次分配。
+\end{labbox}
+
+\subsection{同一颗核也能走到远端归还分支}
+\code{KmemCache::free} 先比较 \code{local.page == page}。第 65 件分配以后，本核的活动页是 B，而第 1 件在 A。虽然分配和释放都发生在 hart 0，比对仍然失败。这个分支更准确的条件是“要还的对象不在当前活动页”。接着在缓存锁下发生以下操作。
+\begin{enumerate}
+\item 记录 \code{page->slab\_freelist} 原本是否为空。将对象的 \code{next} 指向旧链头，再把对象放到共享链头，并将 \code{slab\_inuse} 减一。
+\item 遍历该尺寸档的各个 \code{cpu\_slabs\_[i].page}。若 A 还挂在某个核上，就把刚刚归还的槽留给那个活动页，不能同时把 A 交给另一个核。
+\item 本轮 A 已经解绑。第一次归还后它还有 63 个活对象，需要将 A 加进 \code{partial\_list\_}。此后每次归还仍要更新对象链，却不能把同一页重复插入页链。
+\item 最后一件归还时，A 的 \code{slab\_inuse} 降到 0。把 A 从部分空闲页链表摘下，减少对象页计数，释放缓存锁，再把物理页交还 Buddy。
+\end{enumerate}
+这里同时出现两种链表。第一种链表的节点嵌在槽里，走一步到达下一个空对象。第二种用 \code{Page::link} 串起整张页，走一步到达另一张部分空闲页。它们的头指针类型、步长、所有者都不同。释放 A 以后，原来的页描述符可能马上被 Buddy 复用，探针改为观察 B，避免把 A 的旧字段解读成当前对象缓存状态。
+
+\subsection{超过 2048 字节，为什么反而不再留页}
+同一轮启动继续申请不同尺寸，每次只保留一件，随即归还。\code{borrowed} 为申请前后的空闲页差，\code{left} 为本次释放后相对本次申请前的差额。开始时 64 字节档已有 B 页。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r r r r X}
+\toprule
+请求字节 & 槽或块字节 & \code{borrowed} & \code{left} & 主要原因 \\
+\midrule
+1 & 16 & 1 & 1 & 首次进入最小档 \\
+16 & 16 & 0 & 0 & 复用上次留下的页 \\
+17 & 32 & 1 & 1 & 切到另一档 \\
+48 & 64 & 0 & 0 & B 页已有空槽 \\
+64 & 64 & 0 & 0 & 同上 \\
+65 & 128 & 1 & 1 & 跨过一个尺寸边界 \\
+2048 & 2048 & 1 & 1 & 一页恰好两槽 \\
+2049 & 4096 & 1 & 0 & 直接向 Buddy 借一页 \\
+4096 & 4096 & 1 & 0 & 仍是单页 \\
+4097 & 8192 & 2 & 0 & 向上取到第 1 阶 \\
+8193 & 16384 & 4 & 0 & 三页需求取到第 2 阶 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+末行 8193 字节只比 8 KiB 多一个字节，却需要 16 KiB。内部未用空间为 8191 字节。这是一个分配块内部的浪费，和上一节许多块拼不出一个大块的外部碎片成因不同。处理它们的办法也不同。调整对象尺寸档可改变前者，无法让已分散的物理页变成一个连续范围。
+
+这轮共计 $65+1+11=77$ 次成功分配。额外的一次是 \code{kzalloc(48)}，实验检查交付给调用者的 48 字节全为零。结束时 77 次释放，仍有五张对象页，占 $5\times4096=20480$ 字节。按尺寸档点名是 16、32、64、128 和 2048。若看到的是六页，请先确定是否在测量前调用过其他 \code{new}，再去追查真正的失联页。
+
+\subsection{把“无锁”追到最后一条机器指令}
+本地链表弹出无需争抢缓存锁。但外层的 \code{kmalloc} 在 \code{ptr} 非空时执行 一次 \code{fetch\_add}，以 \code{Relaxed} 顺序更新 \code{g\_total\_allocs}。脚本还导出了同一份 ELF 中的符号和原子更新。以下两段都来自 \code{kmalloc}，只看指令名称不能知道它改了哪个统计量。
+\begin{lstlisting}
+80202676   auipc    a0, 0x7
+8020267a   addi     a2, a0, -0x5ae
+8020267e   li       a0, 1
+80202680   amoadd.d zero, a0, (a2)
+
+802026da   auipc    a1, 0x7
+802026de   addi     a1, a1, -0x622
+802026e2   li       a2, 1
+802026e4   amoadd.d zero, a2, (a1)
+\end{lstlisting}
+回忆第 2 章的 PC 相对寻址。第一处目标地址是 \code{0x80202676} 加 \code{0x7000} 再减 \code{0x5ae}，结果为 \code{0x802090c8}。第二处得到 \code{0x802090b8}。用脚本中 \code{llvm-nm} 的输出作独立核对。
+\begin{lstlisting}
+802090b8  g_total_allocs
+802090c0  g_total_frees
+802090c8  KmemCache::g_active_slabs
+\end{lstlisting}
+第一条原子加统计新对象页，只有需要新页时才走到。第二条统计成功分配，即使刚从本地链表弹出，也要经过它。目的寄存器为 \code{zero} 表示丢弃旧值，内存更新仍然发生。\code{Relaxed} 没有取消读改写的原子性。
+
+按 64 字节行模型，上述三个地址分别位于行内偏移 56、0、8。前一个与后两个分属相邻行，后两个共享同一行。两个核同时分配时，都会写第一项，发生对同一个计数的竞争。若一个核频繁释放，另一个频繁创建新页，两者访问逻辑上不同的计数，却可能争用相同的缓存行。要区分这两种现象，先画出实际地址，再用第 5 章的并发模型分析。在单核 QEMU 中确认了指令与布局，还没有测得真实多核争用开销。
+
+\begin{linuxbox}{换到 Linux 时重新找同步边界}
+阅读 \href{https://github.com/torvalds/linux/blob/v6.6/mm/slub.c}{Linux v6.6 的 mm/slub.c}，从文件开头关于 \code{frozen} 和 \code{tid} 的注释进入。先找每核空闲链何时能直接操作，再找 \code{deactivate\_slab} 如何交回一张页，最后检查抢占或迁移如何影响一次更新。minios 用本地关中断和缓存锁把这些交接缩短到课堂里可逐行跟踪的范围。Linux 的路径还受到配置、调试选项和硬件原子操作支持影响。
+\end{linuxbox}

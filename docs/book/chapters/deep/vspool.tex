@@ -1,0 +1,37 @@
+\section{只剩一张空闲块，写两页会发生什么}
+
+\code{pool} 专门制造数据池紧张的情形。前十五个文件各写十六页，第十六个文件写十五页。所有文件都只在创建后写一笔，数据互不共享。总计 $15\times16+15=255$ 块，池中恰好还剩一个位置。
+
+第十六个文件的开头两页原本为 A 和 B。现在请求把它们全部改成 Z。第一轮复制原 A 页并覆盖成功，第二轮申请新块失败。此时已经有 4096 字节写入候选版本。沿循环退出的位置继续向下读。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if (fresh_blk < 0)
+    break;
+// ... successful chunks advance offset and done ...
+file->inode->size = new_fn->size;
+commit_new_root_locked(new_root);
+return static_cast<isize>(done);
+\end{lstlisting}
+\end{minipage}\par
+
+这里摘出决定控制流的语句。跳出循环后发布已经准备好的前缀。第一笔调用返回 4096，活动文件前两页的首字节变成 ZB，偏移停在第二页起点。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+步骤 & 代号 & 已占块 & 共享块 & 累计替换 \\
+\midrule
+准备结束 & 33 & 255 & 0 & 0 \\
+覆盖第一张页以后 & 34 & 256 & 14 & 1 \\
+再次尝试剩余一页 & 35 & 255 & 15 & 1 \\
+第三次调用完成 & 36 & 256 & 14 & 2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+先解释第二行的十四。第十六个文件共有十五张数据页，新旧节点的第一块不同，后面十四块相同。前十五个文件虽然在两个根中都能查到，却各自仍然只有一个文件节点，不能算作共享块。
+
+\begin{pitfallbox}{用返回值决定下一段从哪里开始}
+一次发布可以让转换前或转换后的整份根对读者可见，但新根里能够只包含请求的一部分。应用要根据实际返回值移动输入指针和剩余长度。若把根的一次切换理解成整笔 8192 字节请求全成或全败，就会遗漏这里的短写。
+\end{pitfallbox}

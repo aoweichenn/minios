@@ -1,0 +1,24 @@
+\subsection{写入上层和拥有独立的挂载视图}
+\code{MountNamespace} 在本课保存名字和一个 \code{root\_path} 字符数组。新建对象时把路径设成 \code{/overlay}。演示线程自己把这个字符串与 \code{container\_}、名字和后缀拼成绝对路径，再调用 \code{fs::open}。用名字 a 展开，实际访问的是下面这对路径。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+/overlay/container_a.txt
+/lower/container_a.txt
+\end{lstlisting}
+\end{minipage}\par
+第一条经覆盖文件系统创建，第二条直接查下层。这个测试检查新写入没有在下层创建同名文件。为验证原有文件的写时复制，还应回到 \code{kernel/fs/vfs.cpp} 的 \code{base.txt} 自测，先在下层放一个已有内容的文件，再改覆盖视图，分别核对下层旧内容与上层新内容，最后验证删除标记对两边查找的影响。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+要验证的属性 & 最小实验 & 本次已有的证据 \\
+\midrule
+分层写入 & 修改上层后从下层读取 & 新文件在下层找不到，原版另测已有文件 \\
+父线程可见性 & 保留文件到父线程读取 & 父线程从共同路径读到原文 \\
+独立挂载拓扑 & 两个视图分别改变挂载，再用同一名字解析 & 本例没有两套挂载树 \\
+相同路径的写入分离 & 为两个视图提供不同写层，分别写同名文件 & 本例共用覆盖挂载 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+即使在更完整的系统中，独立挂载视图也可能指向同一个文件系统，父线程读到文件本身不足以判定有无命名空间。这里的决定性证据是调用链。搜索 \code{mnt\_ns}，核对通用路径查找是否从当前任务选择挂载根。现有演示直接构造了带前缀的名字，通用解析没有据此建立每任务挂载树。

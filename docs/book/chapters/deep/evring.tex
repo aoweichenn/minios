@@ -1,0 +1,93 @@
+\section{一根管道为什么有两个 inode、一个缓冲区}
+
+回到 \code{kernel/fs/pipe.cpp} 的最后一个函数 \code{create\_pipe}。先从 Buddy 要一张清零页，用它放字节。再用 \code{new} 分配 \code{PipeBuf}，在其中记录这张页的地址。随后创建两个很小的 \code{PipeEnd}。它们保存同一个缓冲区指针，但方向位相反。最后两次调用 \code{create\_anon\_file}，得到两个 File。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (r) at (0,1.55) {File r\\匿名 inode R};
+\node[kernnode] (w) at (0,-1.55) {File w\\匿名 inode W};
+\node[usernode] (re) at (4.4,1.55) {PipeEnd\\is\_write = 0};
+\node[usernode] (we) at (4.4,-1.55) {PipeEnd\\is\_write = 1};
+\node[hwboxnode,minimum width=3cm] (p) at (8.55,0) {PipeBuf\\head, tail, count\\readers, writers\\poll\_wq};
+\node[graynode] (page) at (13,0) {Buddy 页\\4,096 字节};
+\draw[vecarrow] (r)--node[above]{priv}(re);
+\draw[vecarrow] (w)--node[above]{priv}(we);
+\draw[vecarrow] (re)--node[above,sloped]{pipe}(p);
+\draw[vecarrow] (we)--node[below,sloped]{pipe}(p);
+\draw[vecarrow] (p)--node[above]{data}(page);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+这张图解释了两个容易混淆的问题。其一，对读端做写操作会先进入同一套 \code{g\_pipe\_fops}，进了 \code{pipe\_write} 才因方向不对而返回 $-1$。其二，读、写两端都能给出同一个 \code{poll\_wq} 地址。收到这条队列的通知不能直接推断哪个端可用，还要结合方向和当前计数。\code{ring} 检查了两个文件的 inode 不同、等待队列相同。
+
+\subsection{从 4,092 开始读，经过页尾回到 2}
+
+\code{head} 指向下一个可以读的位置，\code{tail} 指向下一个可以写的位置。读操作推进头，写操作推进尾。两者都按 4,096 取余。\code{count} 记录从头开始逻辑上有效的字节数。第九章的 TCP 接收环也采用这个约定，但容量是这里的两倍。
+
+\begin{lstlisting}
+python3 scripts/book_events.py ring
+w h=0 t=4094 n=4094
+r h=4092 t=4094 n=2
+w h=4092 t=2 n=6
+r h=2 t=2 n=0
+w h=2 t=2 n=4096
+\end{lstlisting}
+
+第一批写入的第 $i$ 个字节为 $i\bmod251$。读走前 4,092 个，留下两个。它们的下标和数值不能混起来。$4092=16\times251+76$，因此留下的是十进制 76 和 77，按 ASCII 解释正好为 L、M。现在写 ABCD，先把 A 和 B 放入页尾，再把 C 和 D 放入页首。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\i/\v/\c in {0/0/C/SoftBlue,1.5/1/D/SoftBlue,3/2/空/CodeBg,7/4092/L/SoftGreen,8.5/4093/M/SoftGreen,10/4094/A/SoftBlue,11.5/4095/B/SoftBlue}{
+\draw[fill=\c,draw=NavyMid] (\x,0) rectangle ++(1.5,1);
+\node at (\x+.75,.5) {\v};
+\node at (\x+.75,1.42) {\i};
+}
+\node at (5.75,.5) {$\cdots$};
+\draw[vecarrow] (7.75,-.95)--(7.75,0);
+\node at (7.75,-1.24) {head};
+\draw[vecarrow] (3.75,-.95)--(3.75,0);
+\node at (3.75,-1.24) {tail};
+\draw[dasharrow] (12.25,1.8)--(12.25,2.25)--(.75,2.25)--(.75,1.8);
+\node[fill=white] at (6.5,2.25) {B 后面紧接 C};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+读者要的是 LMABCD。若改写成一次从 \code{data+4092} 取六字节的 \code{memcpy}，最后两个字节就不在这张页内。物理上相邻的下一页与管道没有关系。若要减少逐字节循环，可以在锁内把这次读分为两段，先算 $g=\min(\mathrm{len},\mathrm{count})$，再算 $a=\min(g,4096-\mathrm{head})$。
+
+\begin{lstlisting}[language=C++]
+memcpy(dst, p->data + p->head, a);
+if (g > a) memcpy(dst + a, p->data, g - a);
+p->head = (p->head + g) % PAGE_SIZE;
+p->count -= g;
+\end{lstlisting}
+
+这里给出等价变换的推导，保留原来的内核缓冲区和持锁前提。若换成可能缺页的用户缓冲区，不能不加审查地把可能睡眠的操作放到自旋锁里。取走多少、发生部分复制失败时退回多少，需要另外规定。
+
+\subsection{两个数同为 2，什么时候还能再写}
+
+第四行和第五行的 \code{head}、\code{tail} 都等于 2，读写能力正好相反。把状态的合法范围写成两个断言，有助于检查以后修改过的代码。
+\[
+0\leq \mathrm{count}\leq4096,\qquad
+\mathrm{tail}=(\mathrm{head}+\mathrm{count})\bmod4096.
+\]
+仅检查第二式无法排除计数多加一整圈。仅检查第一式又不能发现下标多走一个字节。实验还逐字节比较读回的内容，因为两个下标同向错移，仍可能通过这两条断言。
+
+\subsection{最后一个引用和最后一个字节}
+
+把满管道留在这里。对写端调用一次 \code{file\_get}，然后执行两次 \code{close}。第一次只会把 File 引用数从 2 减到 1。第二次 \code{file\_put} 才进入 \code{pipe\_close}，在缓冲区锁内把 \code{writers} 减到零。此时还有读端，整张页仍然有效。
+
+\begin{lstlisting}
+[mask] full=1/0
+[mask] one_ref=1
+r h=2 t=2 n=0
+[mask] closed=17/17 eof=0
+[mask] broken=12 write=-1
+\end{lstlisting}
+
+\code{closed} 两个数字取样于读走 4,096 字节之前和之后。写者已消失，读端始终有 \code{POLLIN | POLLHUP}。前一次读得到完整的一页，下一次读才返回零。两个 \code{close} 操作都没有清空缓冲区。
+
+最后一行在新管道里先关闭读端。空页还有空间，写端按容量给出 \code{POLLOUT}，按读者数再给出 \code{POLLERR}，合计 $4+8=12$。随后的单字节写返回 $-1$。如果事件循环只检查了可写位，便会把一次确定会失败的操作理解成可以成功写入。这种组合在后面的注册掩码推导中还会出现。

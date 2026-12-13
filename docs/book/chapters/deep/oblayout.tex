@@ -1,0 +1,26 @@
+\subsection{给环对象划地址区间}
+用 \code{layout} 在目标机取成员地址差，避免拿主机上另一个 ABI 的 \code{sizeof} 猜测。下面的数值都以字节为单位。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+sqe=56 cqe=24 fixed=16 ring=2944 insn=16
+sq=200 cq=1992 buffers=2760 count=2888
+\end{lstlisting}
+\end{minipage}\par
+四个 32 位原子游标各自从 64 字节对齐位置开始，占据偏移 0、64、128、192。注意数组从 200 开始。要求最后一个成员的起点对齐，并没有规定它的后面必须再留出整条缓存行。接下来的 SQE 需要八字节对齐，故在 196 之后只补了四个字节。
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+区域 & 首偏移 & 总大小 & 末尾后一字节 \\
+\midrule
+32 项 SQE & 200 & $32\times56=1792$ & 1992 \\
+32 项 CQE & 1992 & $32\times24=768$ & 2760 \\
+8 个固定区描述 & 2760 & $8\times16=128$ & 2888 \\
+登记数量 & 2888 & 8 & 2896 \\
+\bottomrule
+\end{tabular}
+\end{center}
+总大小 2944 还容纳轮询开关、停止标志、工作线程号及末尾对齐空隙。用户实际登记的 4 KiB 数据区不在这 2944 字节里。即使登记八块很大的内存，环对象的 \code{sizeof} 也保持不变。
+
+\paragraph{一处布局上的意外}
+若对象首地址按 64 对齐，最后一个游标和第一张 SQE 都落在偏移 192 到 255 这一行。工作线程更新完成尾和调用者准备下一圈第一张提交项时，可能同时碰这条线。这个推导能找出潜在的伪共享位置。要判断它是否真是瓶颈，还需要实际负载和硬件观测。

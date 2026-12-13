@@ -1,0 +1,71 @@
+\section{两百多万张可用页，为什么只挂链 2,036 次}
+
+打开 \code{kernel/mm/buddy.cpp} 里的 \code{add\_free\_range}。这一小段代码接收一段没有保留页的半开区间 $[p,e)$。在第一个尚未处理的页号 $p$，它尽量选一个整块塞进 Buddy。这里把 order 译作阶，阶 $k$ 的块有 $2^k$ 张页。最大阶为 10，一整块有 1,024 张页，恰好 4 MiB。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+usize order = BUDDY_MAX_ORDER;
+while (order > 0) {
+    u64 block_pages = 1ULL << order;
+    if ((pfn & (block_pages - 1ULL)) == 0 &&
+        pfn + block_pages <= end_pfn) break;
+    --order;
+}
+add_free_block_locked(pfn, order);
+u64 added = 1ULL << order;
+g_managed_pages += added;
+pfn += added;
+\end{lstlisting}
+\end{minipage}\par
+
+两个条件缺一不可。若只有长度检查，从任意页号开始都能裁出 1,024 页，但下一次按位异或寻找伙伴时就会越过原来的块边界。若只有对齐检查，尾部一个很整齐的起点也可能把设备树包含进来。对最多只剩一页的情况，循环最终退到阶零，外层的 $p<e$ 保证还有这一页可放。
+
+\subsection{从第一个不整齐的位置手推五步}
+
+大内存记录的第一个空闲页号是 25,164，设备树从 2,096,640 开始。每一步只需看起点末尾有多少连续的二进制零，再比较剩余长度。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r X@{}}
+\toprule
+起点 & 阶 & 页数 & 新起点 & 再大一阶为什么不行 \\
+\midrule
+25,164 & 2 & 4 & 25,168 & 不能被 8 整除 \\
+25,168 & 4 & 16 & 25,184 & 不能被 32 整除 \\
+25,184 & 5 & 32 & 25,216 & 不能被 64 整除 \\
+25,216 & 7 & 128 & 25,344 & 不能被 256 整除 \\
+25,344 & 8 & 256 & 25,600 & 不能被 512 整除 \\
+25,600 & 10 & 1,024 & 26,624 & 已到实现的最大阶 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+$25{,}600=25\times1{,}024$。从这里一直到 $2{,}047\times1{,}024$ 可以连续放 2,022 个最大块。再放一块就会越过设备树，实际还剩 512 页，正好再放一个阶 9 块。越过设备树的三页之后，尾段从 2,096,643 开始，剩 509 页。按顺序分成 1、4、8、16、32、64、128、256 页，八次挂链全部用完。
+
+\[
+ \text{挂链次数}=5+2{,}022+1+8=2{,}036 .
+\]
+只统计整块很容易漏掉两头。特别是最后 509 页中没有两页一组的块。第一步先放一张，下一步的起点已经满足四页对齐。可以在输出里找 \code{order=1 n=0} 核对。
+
+\subsection{在主机上换一种算法检查}
+
+如果测试只是把 C++ 循环逐行翻译成 Python，两个版本可能犯同一个判断错误。\code{memory} 用的是另一种计数方法。对每一阶 $k$，先算整段中\textbf{能完整放下}的所有对齐块，有些以后会被包含在更高阶的块里。令 $B=2^k$，它们的数目为
+\[
+ F_k([p,e))=\max\!\left(0,\left\lfloor e/B\right\rfloor-
+                                  \left\lceil p/B\right\rceil\right).
+\]
+两段空闲区的结果相加。每个可放下的父块占去两个子块，所以最终留在这个阶的块数为 $N_k=F_k-2F_{k+1}$。最高阶不能再合，约定 $F_{11}=0$。用这种方式逐阶核对内核输出，再算一次 $\sum_k N_k2^k$，应恰好等于可管理页数。
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+阶 & 0 & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 9 & 10 \\
+\midrule
+128 MiB & 1&0&2&1&2&2&1&1&1&1&30 \\
+8 GiB & 1&0&2&1&2&2&1&2&2&1&2,022 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{pitfallbox}{少挂链并不等于总工作量只有两千次}
+初始化仍要清空整张描述符数组，还要逐页标记保留范围。每个空闲块只有块首记录挂在链上，块的其他页也仍然占着描述符空间。每块上限固定为 4 MiB 后，连最大块的数量也会随内存增长。这里测的是链表操作次数，没有测到毫秒级启动的承诺。
+\end{pitfallbox}

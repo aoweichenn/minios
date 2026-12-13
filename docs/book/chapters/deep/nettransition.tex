@@ -1,0 +1,69 @@
+\section{把一个偶发的调度问题缩减成四次调用}
+
+把网卡和 TCP 暂时都拿掉。想象一个读者刚把自己登记到等待队列，尚未切换栈，另一个执行者恰好使条件成立并唤醒它。在原版调度器里，一个还占着 CPU 的任务会被交给另一颗核挑选吗？
+
+\subsection{强制让唤醒发生在切换之前}
+
+\code{python3 scripts/book\_net.py handoff} 在单核上执行以下顺序。控制流本身调用唤醒函数，精确选定唤醒时机。只有当前这一个等待者。每个采样点都读取本任务的三个字段，无需等两个线程碰运气。
+
+\begin{lstlisting}[language=C++]
+sample();
+sched::prepare_to_wait(channel, &entry);
+sample();
+channel.wake_all(fs::POLLIN);
+sample();
+sched::schedule_sleep();
+sched::finish_wait(channel, &entry);
+sample();
+\end{lstlisting}
+
+这里的 \code{linked} 通过 \code{!self->rq\_link.empty()} 计算。不要误读成等待项 \code{entry.link} 是否在队列。前者表明任务自身的运行队列链结状态，后者表明临时等待项是否仍在等待队列。两条链可以在一次唤醒中经历完全相反的变化。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X l l@{}}
+\toprule
+采样时机 & 原版 状态 / 占核 / 链接 & 对照版 状态 / 占核 / 链接 \\
+\midrule
+进入前 & Running / 1 / 0 & Running / 1 / 0 \\
+登记完毕 & Sleeping / 1 / 0 & Sleeping / 1 / 0 \\
+\rowcolor{SoftAmber}刚唤醒 & Runnable / 1 / 1 & Runnable / 1 / 0 \\
+完成等待 & Runnable / 1 / 1 & Running / 1 / 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+原版在 \code{wake\_up\_task} 中看到 Sleeping 就调用 \code{enqueue\_task}，后者把 \code{rq\_link} 挂入运行队列。\code{schedule\_sleep} 随后发现状态已经不是 Sleeping，放弃本次睡眠。\code{finish\_wait} 只会把仍标为 Sleeping 的任务改回 Running。结果，这个正在执行的任务以 Runnable 身份留在运行队列里。实验在最后一个采样点之后直接结束，不会继续从这条队列调度。
+
+联想到第六章的工作窃取。另一颗核可以从这个队列摘下任务，直到准备切换才发现 \code{on\_cpu} 仍为真。一个核等待旧任务交出 CPU，若旧核还有机会向前运行，等待可能很短。若两个核同时把对方选成下一个任务，上一节的等待环便有了形成条件。
+
+\subsection{把“谁来负责入队”变成一次受保护的决定}
+
+对照版使用 \code{lesson-13} 的 \code{Task} 定义与调度状态交接代码，在原副本中保留第 07 课的等待队列唤醒回调实现和整个网络栈。可以先用下列命令看两个标签的差异，再读脚本里的 \code{transplant}。改动跨了任务结构体和多个函数，脚本会先清理旧的目标文件。
+
+\begin{lstlisting}
+git diff lesson-07 lesson-13 -- kernel/sched/include/sched/task.hpp
+git diff lesson-07 lesson-13 -- kernel/sched/sched.cpp
+python3 scripts/book_net_snapshot.py --handoff --boots 12
+\end{lstlisting}
+
+对照版给任务增加了 \code{state\_lock} 和 \code{on\_rq}。唤醒者在状态锁内把 Sleeping 改成 Runnable，并在同一个临界区决定谁有权安排下一次入队。下面的表把并行更新压缩成两个可能的先后顺序，假设没有其他状态转换干扰。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+先到者 & 持状态锁看到了什么 & 谁把任务送回运行队列 \\
+\midrule
+唤醒先到 & 旧核仍持有栈，\code{on\_cpu=1}，只改 Runnable & 若取消睡眠就原地继续。若已切换，由完成切换的一方负责 \\
+交接先到 & 清除 \code{on\_cpu} 时任务仍为 Sleeping，暂不入队 & 随后唤醒者发现既未占核也无入队预约，取得入队权 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+这里 \code{on\_rq} 在真正操作链表前就能被设置。它包含“已经有执行者负责把我挂上去”这层含义。若只在 \code{push\_back} 后设置标志，两个执行者可能在首个入队动作尚未结束时都判断自己应当入队。状态锁负责决定归属，运行队列锁负责实际链表操作。
+
+\paragraph{为什么不能只删掉自旋循环}
+循环在保护尚未交出的执行栈。删掉它会允许两个执行者使用同一份寄存器保存区和栈。修正应当发生在任务变为可选的地方。一个有效的审查问题是，若当前任务此刻尚未切出，谁有权把它公开给其他核？只关注“最后在哪里自旋”会错过更早的错误发布。
+
+\begin{labbox}{如何报告偶发问题的证据}
+对照版这一批四核启动 12 次都完成。原标签随后另一批连续 20 次也都完成。不能用两批结果推导修复率。更直接的证据有两项，一份停滞现场显示寄存器所指的任务确实组成等待环，一组固定时序显示改造前后的运行队列成员关系不同。它们仍不足以证明整个调度器对任意并发交错都正确。
+\end{labbox}

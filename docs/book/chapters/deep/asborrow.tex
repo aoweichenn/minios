@@ -1,0 +1,57 @@
+\section{一个赋值表达式究竟复制了多少东西}
+
+翻开 \code{docs/labs/async/ring.hpp} 里的 \code{borrow}。先忽略环的实现，把本次提交简化成下面几行。\code{post} 会对提交的布尔结果做断言。这里用普通模式，直到显式调用 \code{uring\_enter} 才有执行者。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+char msg[] = "cat", out[4]{};
+Sqe s{IORING_OP_WRITE, 0, f, msg, 3, 0, 70};
+post(r, s);
+s.user_data = 71;
+s.len = 1;
+msg[0] = 'b';
+post(r, {IORING_OP_READ, 0, f, out, 3, 0, 72});
+u32 n = uring_enter(r, 1);
+\end{lstlisting}
+\end{minipage}\par
+
+\code{submit\_sqe} 在确认空间足够之后执行 \code{sqes[tail \& RING\_MASK] = sqe}。按成员看，\code{len} 的副本是另一个整数，\code{buf} 的副本是另一个指针。指针的数值复制了，指针指向的数组仍然只有一份。现在可以给每个对象单独列一行时间表。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+对象 & 刚提交 & 改完后 & 执行者从哪儿取值 \\
+\midrule
+调用栈里的 \code{s} & 70，3 & 71，1 & 后面不再读取这个对象 \\
+槽里的 \code{Sqe} & 70，3 & 70，3 & \code{process\_sq} 复制到自己的局部变量 \\
+栈里的 \code{msg} & cat & bat & \code{fs::write} 收到原地址，从这里取三个字节 \\
+打开的文件 & 长度 0 & 长度 0 & 经 \code{FileOps} 分派，实际写入时扩展长度 \\
+读目标 \code{out} & 全零 & 全零 & 读操作写入前三个字节，末尾的零由初始化提供 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+borrow refs=1/1 size=0 id=70 len=3
+borrow enter=2 write=3 read=3 text=bat
+\end{lstlisting}
+\end{minipage}\par
+
+第一行取在改完数组、提交读请求之前。第二行来自依次取出的两条完成记录和 \code{out}。如果复制了数据本身，第二行会是 \code{cat}。如果只存下原 \code{Sqe} 的地址，第一条记录的编号或长度就会变。用两个独立的改动，可以把这两个容易混淆的假设一起排除。
+
+\subsection{借用到什么时候结束}
+
+在 \code{process\_sq} 里，执行者先把槽复制到栈上，接着更新 \code{sq\_head}，然后才进入 \code{execute\_sqe}。头游标已经跨过 70 的槽时，执行者甚至可能还没有读 \code{msg[0]}。只要它手里有局部副本，就不怕别人再往那个槽里写。真正需要保护的对象包括副本中的两根指针所指向的内容。
+
+\code{refs=1/1} 取自同一个 \code{File} 提交前后的引用计数。把 \code{submit\_sqe} 和 \code{fs::close} 放在一起读。前者没有替调用者多拿一个引用，后者会交给 \code{file\_put}。所以“提交成功就关掉最后一个持有者”在这里没有引用计数依据。测试把两个数组和文件都保留到两条完成记录取走以后。
+
+\begin{pitfallbox}{把这个实验移到轮询模式前先改写它}
+在普通模式里，改数组先于任何读数组的操作，顺序由同一线程决定。换成轮询线程，提交后直接改数组可能与另一核取数重叠。C++ 普通对象上的这种读写没有同步关系，结果不能用“有时 cat 有时 bat”来描述。要交接可变数据，先决定谁在何时拥有写权限，再让协议把这个时刻传给另一端。
+\end{pitfallbox}
+
+\subsection{在应用接口上落实这条约束}
+
+假设上层要并发记录 16 条日志。可以预分配 16 个请求对象，每个持有独立的正文和文件引用。用 \code{user\_data} 的低四位编码位置，高位编码这一位置被使用的代数。提交失败仍由上层持有，成功就冻结正文。消费 CQE 时先核对位置、代数和占用状态，再根据 \code{res} 决定是否续写。只有不再提交剩余部分时才归还对象。
+
+为什么不用 SQ 下标作请求编号？一个位置会在执行者取走描述符后立刻重新可用。第一份结果可能还在 CQ 中，下一份请求已经占了同一格。代数也有回绕上限。实际设计必须保证同一个编号再次出现前，旧记录及其转交给其他线程的引用都已消失。对于按序消费的这个小环，坚持每条在途请求的编号唯一就够了。

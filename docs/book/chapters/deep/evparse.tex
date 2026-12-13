@@ -1,0 +1,97 @@
+\section{一次只读三个字节，恢复十二条请求}
+
+六个客户端各发送两条消息。每条消息有一个两字节的大端长度头，长度只计算正文。第一个客户端的两段正文为 \code{a0c} 与 \code{de}。第二个把中间数字换成 1，依次类推。这样即使每条连接都回显了九字节，把连接弄混依然无法通过比较。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \i/\b/\c in {0/00/SoftBlue,1/03/SoftBlue,2/61/SoftGreen,3/30/SoftGreen,4/63/SoftGreen,5/00/SoftBlue,6/02/SoftBlue,7/64/SoftGreen,8/65/SoftGreen}{
+\draw[draw=NavyMid,fill=\c] (1.45*\i,0) rectangle ++(1.45,.92);
+\node at (1.45*\i+.725,.46) {\b};
+}
+\foreach \x/\y/\t in {0/5/第一条，五字节,5/9/第二条，四字节}{
+\draw[NavyMid] (\x*1.45+.06,1.05)--++(0,.3)--(\y*1.45-.06,1.35)--++(0,-.3);
+\node at ({(\x+\y)*.725},1.75) {\t};
+}
+\foreach \x/\y/\t in {0/1/读 1,1/4/读 3,4/7/读 3,7/9/读 2}{
+\draw[DarkRed] (\x*1.45+.06,-.1)--++(0,-.3)--(\y*1.45-.06,-.4)--++(0,.3);
+\node at ({(\x+\y)*.725},-.8) {\t};
+}
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中是网络字节的十六进制表示。红色分组表示服务线程实际取得的内容。第一轮收到的 \code{00} 连长度都没凑齐。若直接把它当成以零结尾的字符串，长度会被误读为零。解析器要保存已经收到的原始字节。
+
+\subsection{每个连接保留一份尚未完成的记录}
+
+\code{reactor.hpp} 中的 \code{Peer} 有五字节暂存区、\code{have} 和 \code{total}。\code{have} 是已经收下的字节数，\code{total} 是含头部在内还原一条记录所需的总长度。在收齐头以前 \code{total} 为 0。正文允许为零，因此一个合法的空消息总长为 2，和“头还没收齐”的状态仍然可区分。
+
+\begin{lstlisting}[language=C++]
+KASSERT(have < sizeof(record), "record size");
+record[have++] = buf[i];
+if (have == 2) {
+    total = 2 + (static_cast<u32>(record[0]) << 8) + record[1];
+    KASSERT(total <= sizeof(record), "length");
+}
+if (have >= 2 && have == total) {
+    KASSERT(write(server, record, total) == static_cast<isize>(total), "reply");
+    ++replies;
+    have = total = 0;
+}
+\end{lstlisting}
+
+这段逻辑在每收到一个字节后执行一次。取长度之前要收齐两字节，拷入数组之前要检查容量。实验输入由本程序生成，所以用断言表示不满足条件就终止测试。若用于面向外部请求的服务，应当只对出错连接做协议错误处理。回复也要记录尚未写完的部分，后文会给出一个能暂停和继续的发送实例。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l c c X@{}}
+\toprule
+读取 & 字节 & have & total & 此次结束时还欠什么 \\
+\midrule
+第一次 & \code{00} & 1 & 0 & 长度低字节 \\
+第二次 & \code{03 61 30} & 4 & 5 & 第一条正文最后的 c \\
+第三次 & \code{63 00 02} & 2 & 4 & 已回显第一条，第二条只收齐头 \\
+第四次 & \code{64 65} & 0 & 0 & 已回显第二条，等下一条的头 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第三次读是关键。循环读到 \code{63} 就完成第一条，重置计数后继续处理同一数组中余下的 \code{00 02}。若在发送回复后直接从函数返回，接收环中的这两个字节已经被读走，应用却没有记下它们。再多的就绪通知也无法恢复这份输入。
+
+\subsection{回到开头那六条仍然可读的连接}
+
+客户端第一次只送一字节。每轮 \code{epoll\_wait} 最多给两个结果，三次凑齐六条连接。程序用位图 \code{seen} 检查每个标签只出现一次。此时每条连接的 \code{have} 为 1，六个 TCP 接收环均已读空。
+
+第二阶段，六个客户端各自再写剩下的八字节。每个回调产生一个新候选，事件循环仍然每条连接只做一次读，最多取三字节。现在六个环中都剩五字节。事件循环再次调用 \code{epoll\_wait}，没有新的候选。对照下面的 \code{readable} 和 \code{extra}。
+
+\begin{lstlisting}
+[loop] pass=0 have=1 total=0 readable=0 extra=0
+[loop] pass=1 have=4 total=5 readable=6 extra=0
+[loop] turn=1 have=2 total=4 again=63
+[loop] turn=2 have=0 total=0 again=0
+[loop] reads=24 records=12 bytes=54
+\end{lstlisting}
+
+若把等待时间改成无限，所有客户端又恰好都在等待回复，谁还会制造新的写入？从协议参与者的角度看，双方都在等另一个人先做事。解决办法是保留已经分派给应用但没有完成的工作。
+
+\subsection{让一个忙连接先让出机会}
+
+每条连接在当前回合最多读三个字节。完成这次读后仍有可读内容，就把相应编号记入 \code{pending}。下一回合不必依赖内核重新通知。对六个已知槽，位图可以按如下方式轮转。
+
+\begin{lstlisting}[language=C++]
+for (u32 turn = 1; pending; ++turn) {
+    u32 again = 0;
+    for (u32 i = 0; i < 6; ++i) {
+        if (!(pending & (1U << i))) continue;
+        peers[i].input();
+        if (mask(peers[i].server) & POLLIN) again |= 1U << i;
+    }
+    pending = again;
+}
+\end{lstlisting}
+
+六个低位全置一等于 $1+2+4+8+16+32=63$。第一轮自主管理的读取拿走三个字节，每个环还剩两个，因而 \code{again=63}。第二轮取完，\code{again=0}。脚本再从六个客户端各读九字节，逐一与各自的原输入比较。最终四次读乘以六条连接，得到 24 次服务端读取，完成十二条记录，回显 54 字节。
+
+\begin{linuxbox}{什么时候允许回到阻塞等待}
+\href{https://man7.org/linux/man-pages/man7/epoll.7.html}{epoll(7)} 讨论了 ET、非阻塞描述符以及饥饿问题。在 Linux 程序中，读到 \code{EAGAIN} 可以作为这一方向暂时无法继续的依据。若先用完应用给这条连接的处理预算，保留它的待处理标记，给其他连接一次机会。持续有工作时，还要间歇地以零超时收集新事件。本课的 \code{mask} 再查询依赖单一读者与受控时序，不能替代通用的非阻塞接口。
+\end{linuxbox}

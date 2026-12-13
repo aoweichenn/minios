@@ -1,0 +1,30 @@
+\section{MCS 队列锁，怎样把锁交到正确的人手里}
+\subsection{从一块所有人都盯着的内存开始}
+把线程睡眠的开销拿掉，假设临界区只有一次计数器加一。拿不到锁的核可以原地轮询。\code{TicketSpinLock} 有两个 32 位数，\code{next\_ticket\_} 发号，\code{serving\_ticket\_} 指示轮到谁。发号用 Relaxed 原子加，等待者用 Acquire 读当前号，离开时用 Release 发布下一个号。
+
+假设 A 持有 7 号，B、C、D 分别拿到 8、9、10。A 写入 8 时，只有 B 能进入，C 和 D 也在反复读同一地址。在采用写失效的缓存一致性实现上，若多个核持有该行副本，写者取得写权限时会使其他副本失效。之后的读取可能再次请求该行。即使某个读者离自己的号码还很远，也会参与这轮通信。
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[warnnode] (s) at (2.6,1.7) {当前号 7};
+\node[graynode] (b) at (0,0) {B};
+\node[graynode] (c) at (2.6,0) {C};
+\node[graynode] (d) at (5.2,0) {D};
+\foreach \n in {b,c,d} {\draw[vecarrow] (\n)--(s);}
+\node[kernnode] (x) at (7.4,1.7) {B 标志};
+\node[kernnode] (y) at (10,1.7) {C 标志};
+\node[kernnode] (z) at (12.6,1.7) {D 标志};
+\node[graynode] (p) at (7.4,0) {B};
+\node[graynode] (q) at (10,0) {C};
+\node[graynode] (r) at (12.6,0) {D};
+\draw[vecarrow] (p)--(x);
+\draw[vecarrow] (q)--(y);
+\draw[vecarrow] (r)--(z);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{左侧 Ticket 的等待者共享轮询地址，右侧 MCS 的等待者各读自己的标志。箭头表示读取位置。}
+\label{fig:ticket-vs-mcs}
+\end{figure}
+MCS 让等待者大多数时候读自己的标志。入队仍需争用一个全局尾指针，交接仍需向后继的标志写一次。改变的是谁反复读哪个地址。缓存行大小与一致性流量是机器的属性，后面的 QEMU 计时无法直接量出失效次数。

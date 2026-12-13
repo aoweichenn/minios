@@ -1,0 +1,50 @@
+\section{为什么两次都说下载成功}
+
+接着运行 \code{application} 的第二轮。服务端核对同样的 GET，只发前三段，随后正常关闭连接。TCP 已经按照顺序交付了发送过来的所有数据。上层却知道还差五个正文字节以及分块结束信息。先判断下面两段各在哪一层结束。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[app] total=79 sep=1 state=4 remaining=0
+[app] run=0 ok=1 n=13 data=abc0123456789 queries=1
+[app] total=67 sep=1 state=1 remaining=5
+[app] run=1 ok=1 n=8 data=abc01234 queries=1
+\end{lstlisting}
+\end{minipage}\par
+
+探针中的 \code{sep=1} 为已经识别首部的布尔值。第一轮 \code{state=4} 是 Done，第二轮 \code{state=1} 是 Data。第二轮总量可以独立计算。首部 47 字节，第一块的完整编码 12 字节，第二块长度行 3 字节，接着只来了五个数字。$47+12+3+5=67$。写出的内容为三个字母和这五个数字，合计八字节。
+
+\code{http\_get} 的读取循环遇到 \code{n <= 0} 就退出。往下找到返回语句，它只测试 \code{total\_bytes > 0}。应用既没有在这里要求分块已结束，也没有把保存文件时每次 \code{write} 和最后的 \code{fsync} 结果合并进返回值。这就是为什么串口能打印已保存的字节数，调用者也拿到真值，文件却只有一部分。
+
+\subsection{先修正一个可以单独验证的判据}
+
+\code{complete} 在另一份临时源码中只替换返回表达式，输入、两个 TCP 连接、服务端发送顺序和读回方法全部相同。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+return total_bytes > 0 && header_done &&
+       (head_only || !is_chunked || chunk_dec.state == ChunkDecoder::Done);
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r r r X@{}}
+\toprule
+组别 & 完整响应 & 提前关闭 & 第二轮文件长度 & 能观察到的改变 \\
+\midrule
+\code{application} & 真 & 真 & 8 & 只要收到过字节就返回真 \\
+\code{complete} & 真 & 假 & 8 & 已识别的分块响应没有进入 Done，报告失败 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+检查第二列的真值很重要。如果对照程序一律返回假，虽然也能让第二轮变成失败，第一轮就会出错。反过来看文件长度，返回值纠正了，原来那份 13 字节文件却没有自动恢复。打开输出文件时使用了 \code{O\_TRUNC}，在知道响应是否完整之前，原有内容就已经被截断了。
+
+\subsection{要保留上一次成功的文件，应用还需要做什么}
+
+先给本次下载一个独立的暂存位置。记录每次写入已确认的实际字节数，短写按第 11 章的方法继续推进，错误和超时分别记下来。等协议判定整条消息完整、所有写入成功并且目标介质要求的同步步骤成功，再发布这个版本。失败则保持读者仍能打开旧版本。若文件系统没有提供所需的原子替换和持久性语义，还要先补足或重新设计发布协议。
+
+这里的读回对象放在 tmpfs，读到的八字节只证明本次启动中的可见内容。若把路径移到 \code{/mnt}，上一章的日志实验会立刻变得相关。文件同步、重启后目录指向哪份数据、正文是否真的落盘，分别需要证据。
+
+\begin{linuxbox}{把成功条件写在接口文档里}
+\href{https://www.rfc-editor.org/rfc/rfc9112.html\#section-8}{RFC 9112 关于不完整消息的处理}要求客户端能够记录接收不完整这一事实。对照表达式只检查本课识别出来的分块响应有没有到达解码器的 Done。它没有处理所有首部语法、内容长度核验、尾部、状态码和文件写入错误。原始客户端也没有实现 TLS。本章两次请求都只在客户机内传递测试数据。
+\end{linuxbox}

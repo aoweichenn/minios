@@ -1,0 +1,61 @@
+\section{查不到也能命中，顺着两个路径分量数一次}
+
+在 \code{names} 实验创建文件以前，先查两次 \code{/tmp/s}。第一次给 \code{path\_lookup} 传入 \code{true} 以取得最后一级负目录项，第二次用默认参数。两次都没找到文件，输出却是这样。
+
+\begin{lstlisting}
+[names] misses=1 rcu=3 negative=1
+\end{lstlisting}
+
+\subsection{路径字符串在哪里消失}
+
+\code{path\_lookup} 从根出发，逐段拷贝到 \code{comp[64]}。斜杠把路径分成两个独立查询。哈希的种子来自父目录项地址与一个常数的异或，每读一个名字字节，先乘 131 再异或该字节，最后只取低 7 位。桶数因此是 128。两个不同目录里的 s 即使碰巧落在同一桶，也要再核对父指针和名字。这样就不需要在每个节点保存完整路径。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c l X c c c@{}}
+\toprule
+轮 & 分量 & 命中对象或后端操作 & 快查 & 未中 & 负命中 \\
+\midrule
+1 & tmp & 初始化时 \code{mkdir} 已经放入缓存 & 1 & 0 & 0 \\
+1 & s & 两种查法都没找到项，调用 \code{tmpfs} 后缓存空指针 & 0 & 1 & 0 \\
+2 & tmp & 还是同一个父目录 & 1 & 0 & 0 \\
+2 & s & 找到刚建的项，里面没有 inode & 1 & 0 & 1 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第二行的未中在 \code{lookup\_child} 决定访问后端时计一次。第四行的负命中是快查命中的子集，不能把右三列相加当作总查询数。\code{allow\_negative} 只对最后一个分量生效。倘若连 \code{tmp} 都不存在，接下来就没有目录可以提供查找 s 的操作。
+
+创建时，\code{open} 在后端成功分配 inode 后用 \code{dcache\_lookup\_ref} 找到这个负项，进入 \code{SeqWriteGuard}，用 Release 存入指针。实验比较第一次得到的负项地址与新 File 的 \code{dentry}，二者相等。删除时走的是另一条路，\code{dcache\_drop} 先清空 inode 指针，再把节点从链上摘下。下一次查询可能要重新访问后端，才产生新的负项。
+
+\subsection{一次重试检查能担保哪几次读}
+
+把上一段快查代码的序号采样用两道竖线夹起来。只要写者遵守同一协议，读者可以检查区间内观察到的版本是否改变。把数据访问列出来，比笼统地说“有序列锁保护”更容易看清范围。
+
+\begin{lstlisting}
+bucket.next
+  | read_begin
+  |   d->parent, d->name
+  | read_retry
+  d->inode.load()           // count negative hits
+  return d                  // ReadGuard ends
+lookup_child:
+  d->inode.load()           // decide whether to return it
+\end{lstlisting}
+
+考虑一个合法的时序。读者对名字的比较成功，序号复核也成功。写者恰好在两次 inode 加载之间完成创建。第一个加载看到空指针并累加负命中，第二个却看到有效指针，调用者打开成功。计数描述一次采样，不能拿它和最终返回值一一配对。即使两个加载都用 Acquire，也不能强迫它们读到同一代数据。
+
+再往外看一层。\code{ReadGuard} 在快查函数返回时析构，\code{lookup\_child} 手里只有一个裸指针。这份实现摘链时没有立即释放目录项。如果将来要回收节点，必须把读保护延伸到最后一次使用，或在离开读区前取得有效引用并重新验证。只在写者这里加一次等待宽限期，无法保护已经结束读区、手里仍有裸指针的调用者。
+
+\begin{pitfallbox}{无锁查找省掉了什么}
+快路径避开全局目录缓存锁。\code{sync/rcu.cpp} 在最外层读区保存并关本地中断，写每核的 epoch 与嵌套计数，命中路径还对统计量做原子加。退回的 \code{dcache\_lookup\_ref} 会持桶表锁扫描，函数名中的 ref 没有带来持久引用。链表的并发发布、摘链和回收还需独立论证。一次单核命中率测试覆盖不到这些性质。
+\end{pitfallbox}
+
+\subsection{为什么进入 /mnt 后不再调用 tmpfs}
+
+把 \code{/mnt/../tmp/s} 写在纸上，给每个分量标出当前目录所属的超级块。\code{mnt} 先在根文件系统中找到挂载点。\code{follow\_mount} 读取 \code{mounted}，如果存在被挂载的超级块，就把当前指针换成它的根。于是下一个普通名字会交给 \code{minifs} 的目录操作。
+
+这里下一个分量恰好是 \code{..}，代码直接取 \code{cur->parent}。回到 \code{mount}，能看到它把被挂载根的父指针设为挂载点的父指针。这使本例直接回到原根，可以继续解析 \code{tmp}。如果同一个超级块的根要同时挂到两个父目录下，一根 \code{parent} 指针无法给出两个答案。需要把进入的挂载实例也随路径一起保存。
+
+\begin{linuxbox}{查一次跨挂载点的上行}
+对照 \href{https://docs.kernel.org/6.6/filesystems/path-lookup.html}{Linux 6.6 路径查找文档}，从 \code{struct path} 中的挂载和目录项两个成员开始，跟踪处理 \code{..} 时为什么要检查挂载关系是否变化。再找 \code{-ECHILD} 引起的重试。若当前读法无法安全完成一次操作，能够回退到较慢的路径，也是快查协议的一部分。
+\end{linuxbox}

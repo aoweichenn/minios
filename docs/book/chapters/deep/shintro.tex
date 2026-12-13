@@ -1,0 +1,47 @@
+在第 15 课的机器上，开机自测中的 hello 报告自己收到了零个参数。几秒钟后，键入下面第一行，又能看到同一句问候，这回却有三个参数。两次进入的都是地址 \code{0x40000000}。程序怎样知道这次该读哪三个字符串？
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+hello "red blue" 42
+[hello.elf U-Mode] Hello from standalone RISC-V U-Mode ELF64! (pid=28, argc=3)
+  argv[0] = 'hello'
+  argv[1] = 'red blue'
+  argv[2] = '42'
+\end{lstlisting}
+\end{minipage}\par
+
+先做一个预测。把第一行改为 \code{/bin/hello "red blue" 42}，可执行文件、参数个数和入口地址都保持不变。栈指针会变吗？等我们算出每个字符串的地址，再回来回答。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=2.45cm] (src) at (0,0) {主机编译链接\\\code{user\_hello.elf}};
+\node[kernnode,text width=2.65cm] (bin) at (3.85,0) {内核只读数据\\内嵌的文件字节};
+\node[kernnode,text width=2.65cm] (fs) at (3.85,-1.85) {启动时安装\\\code{/bin/hello}};
+\node[hwboxnode,text width=2.55cm] (direct) at (7.7,0) {自测新建任务\\寄存器清零};
+\node[hwboxnode,text width=2.55cm] (exec) at (7.7,-1.85) {子进程换映像\\重写寄存器};
+\node[usernode,text width=2.4cm] (ea) at (11.35,0) {\code{\_start}\\\code{argc = 0}};
+\node[usernode,text width=2.4cm] (eb) at (11.35,-1.85) {\code{\_start}\\\code{argc = 3}};
+\draw[vecarrow] (src)--(bin);
+\draw[vecarrow] (bin)--(fs);
+\draw[vecarrow] (bin)--(direct);
+\draw[vecarrow] (direct)--(ea);
+\draw[vecarrow] (fs)--(exec);
+\draw[vecarrow] (exec)--(eb);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{labbox}{两次运行各保留一份记录}
+在教材仓库根目录运行下列命令。脚本为每组实验展开独立的标签副本，无需切换分支。第一组原样运行第 14、15 课的四核测试。第二组另编译第 15 课交互版本，使用独立的临时磁盘，等到提示符出现才送入按键。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_exec.py baseline
+python3 scripts/book_exec.py shell
+\end{lstlisting}
+\end{minipage}\par
+想自己敲命令时选 \code{live}，输入 \code{exit} 关机。退出后不保留这块实验盘。请先不要在已有磁盘的工作目录执行旧标签的 \code{make shell}，后面会检查其清理顺序。
+\end{labbox}
+
+第 7 章已解释过从用户栈切到内核栈的过程。这次沿一条命令追踪三个会反复变化的量。第一，哪个文件贡献了将要执行的字节。第二，哪张页表决定地址的含义。第三，下次返回用户态时，寄存器里存放的是系统调用结果，还是下一个程序的入口参数。

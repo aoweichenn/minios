@@ -1,0 +1,31 @@
+[before_register] pc=0x40000458 va=0x7fff9b64e000 satp=0xa000100000082e37
+ L4 index=0 addr=0x82e37000 pte=0x20b90c01
+ L3 index=255 addr=0x82e437f8 pte=0x20b91001
+ L2 index=510 addr=0x82e44ff0 pte=0x20b97801
+ L1 index=219 addr=0x82e5e6d8 pte=0x20b96c01
+ L0 index=78 addr=0x82e5b270 pte=0x0
+[after_register] pc=0x40000490 va=0x7fff9b64e000 satp=0xa000100000082e37
+ L4 index=0 addr=0x82e37000 pte=0x20b90c01
+ L3 index=255 addr=0x82e437f8 pte=0x20b91001
+ L2 index=510 addr=0x82e44ff0 pte=0x20b97801
+ L1 index=219 addr=0x82e5e6d8 pte=0x20b96c01
+ L0 index=78 addr=0x82e5b270 pte=0x20b8ccd7
+ page=0x82e33000
+[after_io] pc=0x4000053a va=0x7fff9b64e000 satp=0xa000100000082e37
+ L4 index=0 addr=0x82e37000 pte=0x20b90c01
+ L3 index=255 addr=0x82e437f8 pte=0x20b91001
+ L2 index=510 addr=0x82e44ff0 pte=0x20b97801
+ L1 index=219 addr=0x82e5e6d8 pte=0x20b96c01
+ L0 index=78 addr=0x82e5b270 pte=0x20b8ccd7
+ page=0x82e33000
+[after_unregister] pc=0x40000798 va=0x7fff9b64e000 satp=0xa000100000082e37
+ L4 index=0 addr=0x82e37000 pte=0x20b90c01
+ L3 index=255 addr=0x82e437f8 pte=0x20b91001
+ L2 index=510 addr=0x82e44ff0 pte=0x20b97801
+ L1 index=219 addr=0x82e5e6d8 pte=0x20b96c01
+ L0 index=78 addr=0x82e5b270 pte=0x20b8ccd7
+ page=0x82e33000
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fixed] sq=4 cq=8 shared=1 array=192 cqes=64
+[fixed] submitted=1 completions=1 tag=701 res=5
+[fixed] subrange=CDEFG guards=0/0 unregistered

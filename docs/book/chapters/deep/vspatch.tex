@@ -1,0 +1,29 @@
+\section{只写一个 X，为什么要读旧块的其余字节}
+
+写入循环第一次迭代，文件偏移为零，逻辑块号也是零，块内偏移为零。本轮写入量取“这张页剩余空间”和“尚未写完的字节数”中较小者，结果为一。
+
+旧节点和新节点的第一项下标都为零。块池从头扫描，零号和一号都有引用，所以首先拿到二号位置。\code{alloc\_block\_locked} 接到旧页基址，向伙伴系统取一张新页，把旧页的 4096 字节全部复制过来。至此，新页里仍然是 4096 个 A。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=2.25cm] (x) at (0,1.05) {$F_3$\\下标 0、1};
+\node[usernode,text width=2.25cm] (y) at (0,-1.05) {$F_4$\\下标 2、1};
+\node[hwboxnode,text width=5.6cm] (a) at (6.85,1.65) {块 0，4096 个 A，引用 1};
+\node[hwboxnode,text width=5.6cm] (b) at (6.85,0) {块 1，4096 个 B，引用 2};
+\node[hwboxnode,text width=5.6cm] (c) at (6.85,-1.65) {块 2，X 与 4095 个 A，引用 1};
+\draw[vecarrow](x)--(a.west);
+\draw[vecarrow](x)--(b.west);
+\draw[vecarrow](y)--(b.west);
+\draw[vecarrow](y)--(c.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+现在可以撤掉新节点对旧块的临时引用，给 \code{g\_cow\_splits} 加一，把新下标写进 $F_4$，再用调用者提供的 X 覆盖新页首字节。文件偏移前进到一，文件原长 8192，因此长度保持不变。旧文件和新文件的第二块从未被写入。
+
+注意图中有两种不同的共享。两个文件版本的第一块不再共享，第二块仍被直接共享。即使这次写之前没有任何命名快照，原代码仍会为已有数据另取新页。它需要保留还在槽中的旧根所看到的内容。
+
+\begin{labbox}{用内容检查补足计数检查}
+只核对 X 无法发现新页其余部分被错误清零。对局部写入，应同时比较覆盖区间、原块未覆盖部分、邻块和旧版本。后面的 \code{boundary} 在每个停点分别比较活动文件与快照的全部字节。
+\end{labbox}

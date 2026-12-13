@@ -1,0 +1,49 @@
+\section{三段重叠数据，只交付一次}
+
+把十二个字母写成一条从 0 开始的半开区间 $[0,12)$。下面的横轴用相对偏移，发包时才把它加到刚才的起点。最右一段 \code{ijkl} 先到，带 FIN。中间段 \code{efghij} 随后到两次。最左一段 \code{abcdef} 最后到。这让同一次实验同时经过乱序插入、重复抑制、区间裁剪和队头连续交付。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \i/\ch in {0/a,1/b,2/c,3/d,4/e,5/f,6/g,7/h,8/i,9/j,10/k,11/l}{
+\node at (\i+.5,4.5) {\ttfamily\ch};
+\draw[gray!50,dashed] (\i,4.1)--(\i,-.7);
+}
+\draw[gray!50,dashed] (12,4.1)--(12,-.7);
+\foreach \i in {0,2,...,12}{\node at (\i,-1) {\i};}
+\foreach \y/\v in {3.6/第一次,2.5/第二次,1.4/重复,0.3/补齐}{\node[anchor=east] at (-.2,\y) {\v};}
+\draw[fill=SoftAmber] (8,3.2) rectangle (12,4) node[midway]{ijkl};
+\node[anchor=west] at (12.1,3.6) {FIN};
+\draw[fill=SoftBlue] (4,2.1) rectangle (10,2.9) node[midway]{efghij};
+\draw[dashed,fill=gray!10] (4,1) rectangle (10,1.8) node[midway]{同起点、同长度};
+\draw[fill=SoftGreen] (0,-.1) rectangle (6,.7) node[midway]{abcdef};
+\draw[fill=SoftBlue] (6,-.1) rectangle (10,.7) node[midway]{ghij};
+\draw[fill=SoftAmber] (10,-.1) rectangle (12,.7) node[midway]{kl};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{前两次都留在乱序链上}
+
+当前还在等偏移零。偏移 8 严格在期待位置之后，进入 \code{insert\_ooo\_segment\_locked}。它分配一个 \code{TcpOooSeg} 和对应长度的数据区，把四字节复制进去。这使接收函数稍后能释放原来的 \code{SkBuff}。这次复制得到的仍然是不可交付的数据。接收环的 \code{rx\_count} 保持零，返回给发送方的确认号不前进。
+
+偏移 4 那一段先比较已有节点。它比偏移 8 更早，所以被插到链首。此时两段实际存放 $6+4=10$ 字节，覆盖的不同位置却只有 $12-4=8$ 个。函数保持起点有序，并未在插入时把所有相互重叠的区间合并。第二次收到相同起点、相同长度的中段，代码命中“已有项长度至少同样大”的返回条件，计数仍为二。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+off=8 next=fffffffa acked=0 queued=1 ready=0 eof=0
+off=4 next=fffffffa acked=0 queued=2 ready=0 eof=0
+off=4 next=fffffffa acked=0 queued=2 ready=0 eof=0
+off=0 next=7 acked=13 queued=0 ready=12 eof=1
+\end{lstlisting}
+\end{minipage}\par
+
+这里 \code{next} 以十六进制打印原始 \code{rcv\_nxt}，\code{acked} 用十进制打印发送端确认进度。\code{queued} 数乱序记录，\code{ready} 数可以读取的字节。相同的一行出现两次，恰好说明第三个输入没有让等待中的记录翻倍。
+
+\subsection{最后一次开始连续交付}
+
+第一步，\code{abcdef} 从当前期待位置开始，六个字节都能放入接收环。期待位置从偏移零推进到 6，实际序号回绕到零。\code{drain\_ooo\_queue\_locked} 开始检查链首。
+
+第二步，链首的区间为 $[4,10)$。左端小于当前偏移，右端仍在其后。\code{skip=6-4=2}，从数据指针加二处开始复制四个字节 \code{ghij}，把期待位置推进到 10。注意它实际使用原始序号计算。零减 \code{0xfffffffe} 的 32 位结果正好也是 2。
+
+第三步，下一项为 $[8,12)$。此时 \code{skip=10-8=2}，只交付 \code{kl}。已经交过的 i、j 不会重复进入接收环。这个节点同样被移出并销毁。最终十二个位置都连续，才轮到 FIN 的判断。两个乱序节点各自贡献了新字节，所以本组 \code{g\_tcp\_ooo\_reassembled} 增加二。

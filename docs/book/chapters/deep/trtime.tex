@@ -1,0 +1,45 @@
+\section{只发五个字节，没有后续 ACK 怎么办}
+
+把一条连接的业务负载改成 \code{first}。这次只发五个字节，后面再无新包。假如第一段丢失，没有后续乱序包触发重复 ACK，发送方必须自己决定什么时候再次尝试。原版的 \code{baseline} 用真实定时器跑过一次这样的恢复。要看清恰好到期的边界，我们把扫描函数读取当前时间的那一行接到实验时钟上。
+
+\subsection{固定时间，保留其余代码路径}
+
+\code{tcp} 在调用 \code{book\_probe} 时停掉本核的定时器中断，没有创建后台收包线程。发送记录最初仍然调用 \code{arch::timer::ticks()} 取时间，记作 $T_0$。实验的 \code{scan(t)} 只把扫描函数眼中的当前时刻设置为 $T_0+t$，随后直接调用 \code{tcp\_timer\_tick}。这个做法没有让真实世界快进，也不改变其他子系统的时钟。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+auto* head = lib::container_of(s->retrans_queue.next,
+                               &TcpRetransSeg::link);
+if (now - head->sent_tick < s->rto_ticks) continue;
+\end{lstlisting}
+\end{minipage}\par
+
+扫描器一次只考察每条连接重传链的第一项。初始 RTO 为 20 个节拍，即本课标称时钟上的 200 毫秒。注意比较的是严格小于。差为 19 时跳过，差正好为 20 时继续进入重传处理。每次决定再次发送后，队头的发送时刻更新为当前时刻，下一次要从这里重新计时。
+
+\subsection{在 write 返回后立即改变调用者的数组}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+char data[] = "first";
+g_drop_next_tx_data.store(2);
+KASSERT(sock_send(p.client, data, 5) == 5, "send");
+memset(data, 'X', 5);
+\end{lstlisting}
+\end{minipage}\par
+
+检查 \code{enqueue\_retrans\_locked}。每条记录保存序号、占用的序号长度、标志、首次时间和尝试次数。负载非空时它另外分配数组，把调用者的数据复制进去。所以在原数组已经变成 \code{XXXXX} 后，重传队列仍能取到 \code{first}。同第 11 章异步提交借用地址的情形对照，可以看出什么时候允许调用者复用缓冲区，取决于哪一层已经取得自己的副本。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+t=19 rto=20 cwnd=2920 retry=0 flight=5 ready=0
+t=20 rto=40 cwnd=1460 retry=1 flight=5 ready=0
+t=59 rto=40 cwnd=1460 retry=1 flight=5 ready=0
+t=60 rto=20 cwnd=2920 retry=2 flight=0 ready=5
+\end{lstlisting}
+\end{minipage}\par
+
+初发消耗第一个丢弃名额。时刻 20 选出重传，阈值最低为两个 MSS，窗口退到一个 MSS，超时间隔加倍。发送动作消耗第二个丢弃名额。时刻 59 离上次才 39 个节拍，仍然要等。时刻 60 终于再次到期。
+
+这里最值得停下来的一行是最后的 \code{rto=20}。扫描中的确先由 40 翻倍到 80，回环同步返回的 ACK 在同一轮扫描退出前又将它重置为 20。拥塞窗口也从一个 MSS 经慢启动加到两个。实验输出的是整次扫描结束后的值。若想在调试器里看到 80，断点应放在批量发送尚未开始的位置。
+
+最后用同一份 \code{data} 数组接收五个字节，逐字符检查它确实重新变成 \code{first}。这一次既验证了定时器边界，也验证了缓冲区所有权。

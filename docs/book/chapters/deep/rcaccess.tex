@@ -1,0 +1,30 @@
+\section{看到访问位为一，能断定用户刚读过吗}
+
+把 \code{access} 里的日志缩成下面一张表。A 是叶项的访问位。活动、非活动两列是进入对应队列的物理页数。需要特别区分“进入内核时读到的值”和“内核执行完扫描后留下的值”。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l c c c c X@{}}
+\toprule
+记录 & 项值 & A & 活动 & 非活动 & 从上一个记录到这里发生了什么 \\
+\midrule
+\code{filled} & \code{d7} & 1 & 1 & 0 & 首次写入后用循环填满数组 \\
+\code{clear} & \code{97} & 0 & 1 & 0 & 扫描保留此页，清 A 并刷新地址翻译 \\
+\code{read} & \code{d7} & 1 & 1 & 0 & 用户读取下标 201，回到内核取样 \\
+\code{demote} & \code{97} & 0 & 0 & 1 & 连续两次扫描，先清 A，随后降级 \\
+\code{read2} & \code{d7} & 1 & 0 & 1 & 用户读取下标 202，队列位置还没变 \\
+\code{promote} & \code{97} & 0 & 1 & 0 & 非活动扫描观察到访问，将它移回活动队列 \\
+\code{evict} & \code{600} & — & 0 & 0 & 再降级并回收，页表中写入槽号 \\
+\code{restored} & \code{d7} & 1 & 1 & 0 & 用户读缺页，换入，校验全部字节 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+首行 A 为一有两个解释。装载新映射时内核已经把它置一，之后用户也确实写过。更有信息量的是 \code{clear} 到 \code{read} 的变化。实验主动清掉了这一位，在两次采样之间只要求用户重新读一个位置。这里没有第二次按需分配，低位却恢复成 \code{d7}。
+
+\subsection{这是一位历史信息，能表达多少次访问}
+
+把用户的一次读改为一千次，若没有中间清位，最后仍只能观察到一个 1。把观察窗口拉长，越多页面看起来都热。把窗口缩短，需要更频繁地走页表、清位和处理旧的翻译缓存。扫描频率会参与决定谁被保留。
+
+\begin{hwbox}{A、D 和后端的脏记录}
+按 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{RISC-V 特权架构的地址翻译规则}，允许硬件更新 A 的实现可因推测访问设置它，显式存储引起的 D 更新要求更严格。即使不考虑推测，本课也主动预置了 A、D。要判断某个文件页是否等待写回，还得查看 \code{CachedPage::dirty}，不能直接用页表中的 D 替代。
+\end{hwbox}

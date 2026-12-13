@@ -1,0 +1,28 @@
+\section{修改一张页表，哪些处理器必须重新翻译}
+
+应用里改掉一条缓存记录，往往还要通知其他持有副本的节点。页表也有类似问题。处理器可以缓存从虚拟页到物理页的翻译和权限。更改内存中的叶项，不能单凭其他核将来能读到新字节，就认定它们已经停止使用旧翻译。
+
+在 \code{kernel/sched/sched.cpp} 找到切换到带地址空间的任务时执行的 \code{cpu\_mask.fetch\_or}。成功装入新程序也有一次登记。这里置位保存的是曾经装载过该地址空间的 CPU 信息。任务迁走后，旧 CPU 的位可能仍然保留。一个地址空间可以只有一个任务在运行，掩码却含有多个位。
+
+\code{targets} 在四核客户机上直接传入构造的掩码。先只含当前核，随后沿 CPU 编号循环，每次增加一个远端核。下面这轮执行者是 CPU 2，四位二进制从左到右依次表示 CPU 3、2、1、0。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X r r@{}}
+\toprule
+传入掩码 & 排除自身后 & 远端目标 & 发送目标增量 & 省去目标增量 \\
+\midrule
+\code{0100} & \code{0000} & 无 & 0 & 3 \\
+\code{1100} & \code{1000} & CPU 3 & 1 & 2 \\
+\code{1101} & \code{1001} & CPU 3、0 & 2 & 1 \\
+\code{1111} & \code{1011} & CPU 3、0、1 & 3 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+每一行 \code{targeted\_shootdowns} 都只增加一。\code{tlb\_shootdown\_mask} 先做本地刷新。长度恰为一页时指定地址，其他长度使用全局的本地刷新。接着遍历在线同伴，计算远端目标。集合非空才向 SBI 提交一次带掩码的远端刷新请求。
+
+因此，四行合计四次调用、六个远端目标、三次非空请求。计数发生在调用固件以前，无法由它推出固件内部实际送达了多少次物理中断，也不能推出延迟缩短了一半。
+
+\begin{hwbox}{页表层级也决定失效范围}
+重读 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{RISC-V 特权规范中 SFENCE.VMA 的说明}。修改某一叶项和替换一棵子树的入口涉及不同的翻译范围。审查大页拆分时要分别核对本地栅栏和远端请求，不能用本地全刷推断远端也已全刷。
+\end{hwbox}

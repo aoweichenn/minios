@@ -1,0 +1,24 @@
+\subsection{逐条读一遍用户程序}
+\code{touch.S} 把映射起点保存在 \code{s0}，另一个页起点保存在 \code{s1}。\code{t1} 保存 17，\code{t2} 保存 34。关闭指令压缩，让实验中每条存储都占四个字节。下列几行是两个客体共用的正文。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+first:
+    sd t1, 0(s0)
+repeat:
+    sd t2, 0(s0)
+second:
+    sd t1, 0(s1)
+check_data:
+    ld t3, 0(s0)
+    bne t3, t2, bad
+    ld t3, 0(s1)
+    bne t3, t1, bad
+\end{lstlisting}
+\end{minipage}\par
+停止在 \code{first}，第一条尚未执行。停止在 \code{repeat}，意味着第一条已成功跨过去，刚好可以观察 A 的新映射。停止在 \code{second}，A 的第二次写已完成，B 还未写。最后停在 \code{check\_data}，此时读验证还没发生，B 的映射必须已经存在。
+
+成功读回 34 与 17 是独立的终态检查。若 A 和 B 最终仍错误地指向同一可写页，第三条会把 A 的值也改成 17，第一次读回就会失败。若漏掉第一条而后两条仍然成功，终值却仍可能正确，所以还要核对第一条的异常日志和下一处停点。
+
+\paragraph{为什么不硬编码故障 PC}
+两个版本的映射调用要设置不同参数。打开先读开关又会插入额外代码。即使链接入口不动，\code{first} 的绝对地址也会改变。脚本每次用 \code{llvm-nm} 读本次用户 ELF 的符号表。只保留某次构建的地址常量，重新编译后就有可能过滤错指令。

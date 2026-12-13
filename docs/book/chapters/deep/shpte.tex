@@ -1,0 +1,33 @@
+\section{从程序头的 5 走到叶项的 0x1b}
+
+连续三次遇到权限位。第一处是程序头里的 \code{PF\_R}、\code{PF\_W}、\code{PF\_X}。第二处是用来记录区域意图的 VMA 标志。第三处才是硬件遍历页表后使用的叶项。三者命名相似，位的位置却不相同。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X c c@{}}
+\toprule
+区域 & ELF 标志 & 写入叶项的低位 & 位 4 至 0 & 读数 \\
+\midrule
+代码五页 & $4+1$ & U、X、R、V & \code{11011} & \code{1b} \\
+常量两页 & $4$ & U、R、V & \code{10011} & \code{13} \\
+数据六页 & $4+2$ & U、W、R、V & \code{10111} & \code{17} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+拿第一行演算。读取掩码 4 对应 ELF 的可读，转成 PTE 的位 1。可执行从 ELF 的掩码 1 转到 PTE 的位 3。再加用户位 4 和有效位 0，得到 $16+8+2+1=27$。\code{pages} 实验在 \code{spawn\_user\_task} 之前逐页查表，输出 \code{flags \& 31}，故看不到 A、D、软件 COW 位，也看不到页框号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[image] va=40004000 bits=1b
+[image] va=40005000 bits=13
+[image] va=40006000 bits=13
+[image] va=40007000 bits=17
+[image] brk=4000d000 pages=13 stack_pages=2 sp=7fffeff0
+\end{lstlisting}
+\end{minipage}\par
+
+\subsection{再检查栈区域，为什么 128 KiB 只查到两页}
+
+\code{USER\_STACK\_TOP} 为 \code{0x7ffff000}，比用户区的上界低一页。减去 \code{0x20000} 得到栈区下界 \code{0x7ffdf000}。VMA 允许覆盖 32 页。装载器只为 \code{0x7fffe000} 和 \code{0x7fffd000} 开始的两页准备页框。初始栈指针还从顶端扣掉 16 字节。
+
+于是启动前可以在两个层次回答“能否用到第三张栈页”。在 \code{mm\_find\_vma} 中能找到它，在 \code{translate} 中却查不到有效映射。合法栈访问第一次到达这里将走第 7 章的按需分配路径。在当前快照里，13 加 2 只统计已经映射的用户数据和指令页。建立这些映射还要页表页，内核也给任务准备了单独的内核栈。

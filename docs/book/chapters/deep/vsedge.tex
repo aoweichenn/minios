@@ -1,0 +1,31 @@
+\section{引用计数究竟在数什么}
+
+假设你已经拿到三份指向同一根对象的指针。一份在槽里，一份叫“上午”，另一份叫“中午”。这个根下面有一个文件，它的下标表里有两个有效块。现在匿名地把三份指针各自展开一遍，纸上会出现三条通向同一数据块的路径。块引用数应该是三吗？
+
+\begin{figure}[H]\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode,text width=2cm] (s) at (0,1.4) {槽 0};
+\node[graynode,text width=2cm] (u) at (0,0) {上午};
+\node[graynode,text width=2cm] (v) at (0,-1.4) {中午};
+\node[kernnode,text width=2.1cm] (r) at (3.7,0) {根 R\\引用 3};
+\node[usernode,text width=2.1cm] (f) at (7.35,0) {节点 F\\引用 1};
+\node[hwboxnode,text width=2.1cm] (a) at (11,0.95) {块 0\\引用 1};
+\node[hwboxnode,text width=2.1cm] (b) at (11,-0.95) {块 1\\引用 1};
+\foreach \x in {s,u,v}{\draw[vecarrow](\x)--(r);}
+\draw[vecarrow](r)--(f);
+\draw[vecarrow](f)--(a);
+\draw[vecarrow](f)--(b);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{三条路径汇入同一个根，文件节点仍只收到一条直接引用}
+\label{fig:cowfs-tree}
+\end{figure}
+
+数引用时，把铅笔停在目标对象边界，数有多少条拥有它的边直接指进来。快照表和槽都可以拥有根。根的每个文件指针拥有一个文件节点。文件节点的每个有效下标拥有一个数据块。活动槽号只是选取已有槽的索引，不再单独计一次引用。
+
+移除“上午”时，根从三降到二。文件节点的那条边还在，下面两块的计数也都不变。只有最后一个根引用消失，\code{put\_root\_locked} 才会遍历根持有的文件指针。若某个文件节点的引用也归零，\code{put\_file\_node\_locked} 才继续向下移除块引用。
+
+\begin{pitfallbox}{每种引用都要写明它拥有谁}
+打开文件的 \code{File} 有自己的计数。读写时通过 inode 编号重新查当前版本，因此这里没有让每个打开的文件额外持有一份 \code{CowFileNode} 引用。若误把句柄数加进去，应用每多打开一次文件，账面上就会凭空多出一个版本持有者。
+\end{pitfallbox}

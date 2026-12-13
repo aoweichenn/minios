@@ -1,0 +1,168 @@
+--- miniOS plain write
+before_fork pc=0x4000003c va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022ecd7 B=0x808a2000/0x202288d7 data=(17, 85, 34)
+child_write pc=0x400000a0 va=0x50000000 satp=0x80000000000808a3
+ A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+ parent A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+child_done pc=0x400000a4 va=0x50000000 satp=0x80000000000808a3
+ A=0x80898000/0x202260d7 B=0x808a2000/0x202289d3 data=(51, 85, 34)
+ parent A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+parent_write pc=0x4000006c va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+parent_done pc=0x40000070 va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022ecd7 B=0x808a2000/0x202289d3 data=(68, 85, 34)
+[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / mmap)
+[phase5] ELF64 loaded (9736 bytes): entry=0x0000000040000000, user_sp=0x000000007fffeff0
+[cow] va=50000000 old=808bb000 refs=2
+[cow] copied=80898000
+[cow] va=50000000 old=808bb000 refs=1
+[fork] OK
+[phase5] U-Mode ELF64 + Demand Paging (faults=2) + COW fork (cow=1): PASS
+faults seed=1 seed_b=1 child_write=1 parent_write=1
+--- Linux plain write
+before_fork pc=0x40000048 va=0x3fb0c1a000 satp=0x8000100000082e8c
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x400000e8 va=0x3fb0c1a000 satp=0x8000200000082f2b
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x400000ec va=0x3fb0c1a000 satp=0x8000200000082f2b
+ A=0x8109c000/0x204270d7 B=0x8109d000/0x20427493 data=(51, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000b4 va=0x3fb0c1a000 satp=0x8000100000082e8c
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000b8 va=0x3fb0c1a000 satp=0x8000100000082e8c
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=1 parent_write=1
+--- Linux ring write
+before_fork pc=0x40000064 va=0x3f94573000 satp=0x8000100000082e35
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x40000114 va=0x3f94573000 satp=0x8000200000082e58
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x40000118 va=0x3f94573000 satp=0x8000200000082e58
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(51, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000d0 va=0x3f94573000 satp=0x8000100000082e35
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000d4 va=0x3f94573000 satp=0x8000100000082e35
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=1 parent_write=1
+--- Linux released write
+before_fork pc=0x40000090 va=0x3fa0e83000 satp=0x8000100000082e8e
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x40000140 va=0x3fa0e83000 satp=0x8000200000082e4a
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x40000144 va=0x3fa0e83000 satp=0x8000200000082e4a
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(51, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000fc va=0x3fa0e83000 satp=0x8000100000082e8e
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x40000100 va=0x3fa0e83000 satp=0x8000100000082e8e
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=1 parent_write=1
+--- Linux held write
+before_fork pc=0x4000008c va=0x3f86773000 satp=0x8000100000082e4b
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x40000140 va=0x3f86773000 satp=0x8000200000082f1f
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x40000144 va=0x3f86773000 satp=0x8000200000082f1f
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(51, 85, 34)
+ parent A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000f8 va=0x3f86773000 satp=0x8000100000082e4b
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000fc va=0x3f86773000 satp=0x8000100000082e4b
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=0 parent_write=0
+--- miniOS plain read
+before_fork pc=0x4000003c va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022ecd7 B=0x808a2000/0x202288d7 data=(17, 85, 34)
+child_write pc=0x4000009c va=0x50000000 satp=0x80000000000808a3
+ A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+ parent A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+child_done pc=0x400000a0 va=0x50000000 satp=0x80000000000808a3
+ A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+ parent A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+parent_write pc=0x4000006c va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022edd3 B=0x808a2000/0x202289d3 data=(17, 85, 34)
+parent_done pc=0x40000070 va=0x50000000 satp=0x800000000009fe44
+ A=0x808bb000/0x2022ecd7 B=0x808a2000/0x202289d3 data=(68, 85, 34)
+[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / mmap)
+[phase5] ELF64 loaded (9736 bytes): entry=0x0000000040000000, user_sp=0x000000007fffeff0
+[cow] va=50000000 old=808bb000 refs=1
+[fork] OK
+[phase5] U-Mode ELF64 + Demand Paging (faults=2) + COW fork (cow=1): PASS
+faults seed=1 seed_b=1 child_write=0 parent_write=1
+--- Linux plain read
+before_fork pc=0x40000048 va=0x3f9f8e7000 satp=0x8000100000082e38
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x400000e4 va=0x3f9f8e7000 satp=0x8000200000082e3e
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x400000e8 va=0x3f9f8e7000 satp=0x8000200000082e3e
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000b4 va=0x3f9f8e7000 satp=0x8000100000082e38
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000b8 va=0x3f9f8e7000 satp=0x8000100000082e38
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=0 parent_write=1
+--- Linux ring read
+before_fork pc=0x40000064 va=0x3fa7399000 satp=0x8000100000082e34
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x40000110 va=0x3fa7399000 satp=0x8000200000082e3d
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x40000114 va=0x3fa7399000 satp=0x8000200000082e3d
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000d0 va=0x3fa7399000 satp=0x8000100000082e34
+ A=0x8109e000/0x204278d3 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000d4 va=0x3fa7399000 satp=0x8000100000082e34
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=0 parent_write=1
+--- Linux released read
+before_fork pc=0x40000090 va=0x3fb4ba3000 satp=0x8000100000082e3e
+ A=0x8109d000/0x204274d7 B=0x8109c000/0x204270d7 data=(17, 85, 34)
+child_write pc=0x4000013c va=0x3fb4ba3000 satp=0x8000200000082e4a
+ A=0x8109d000/0x204274d3 B=0x8109c000/0x20427093 data=(17, 85, 34)
+ parent A=0x8109d000/0x204274d3 B=0x8109c000/0x204270d3 data=(17, 85, 34)
+child_done pc=0x40000140 va=0x3fb4ba3000 satp=0x8000200000082e4a
+ A=0x8109d000/0x204274d3 B=0x8109c000/0x20427093 data=(17, 85, 34)
+ parent A=0x8109d000/0x204274d3 B=0x8109c000/0x204270d3 data=(17, 85, 34)
+parent_write pc=0x400000fc va=0x3fb4ba3000 satp=0x8000100000082e3e
+ A=0x8109d000/0x204274d3 B=0x8109c000/0x204270d3 data=(17, 85, 34)
+parent_done pc=0x40000100 va=0x3fb4ba3000 satp=0x8000100000082e3e
+ A=0x8109d000/0x204274d7 B=0x8109c000/0x204270d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=0 parent_write=1
+--- Linux held read
+before_fork pc=0x4000008c va=0x3f7ff2e000 satp=0x8000100000082e2d
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d7 data=(17, 85, 34)
+child_write pc=0x4000013c va=0x3f7ff2e000 satp=0x8000200000082e3d
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+child_done pc=0x40000140 va=0x3f7ff2e000 satp=0x8000200000082e3d
+ A=0x8109b000/0x20426cd7 B=0x8109d000/0x20427493 data=(17, 85, 34)
+ parent A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_write pc=0x400000f8 va=0x3f7ff2e000 satp=0x8000100000082e2d
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(17, 85, 34)
+parent_done pc=0x400000fc va=0x3f7ff2e000 satp=0x8000100000082e2d
+ A=0x8109e000/0x204278d7 B=0x8109d000/0x204274d3 data=(68, 85, 34)
+[    0.000000] Linux version 6.12.117+deb13-riscv64 (debian-kernel@lists.debian.org) (riscv64-linux-gnu-gcc-14 (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #1 SMP Debian 6.12.117-1 (2026-11-12)
+[fork] OK
+faults seed=1 seed_b=1 child_write=0 parent_write=0

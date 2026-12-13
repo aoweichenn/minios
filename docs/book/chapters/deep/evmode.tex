@@ -1,0 +1,80 @@
+\section{把 LT 和 ET 放在同一条时间线上}
+
+\code{epoll\_wait} 开始一轮处理时，先从候选表头取出一批 \code{EpItem*}，每取一个就把 \code{in\_ready\_list} 置假。接着释放实例锁。在调用 \code{target->fops->poll} 之前，目标状态完全可能已经改变。下面这几行决定它会把什么交给调用者。
+
+\begin{lstlisting}[language=C++]
+u32 matched = revents & (item->interest | EPOLLERR | EPOLLHUP);
+if (matched != 0) {
+    out_events[reported].events = matched;
+    out_events[reported].data = item->user_data;
+    ++reported;
+    if (!item->edge_triggered) {
+        sync::IrqLockGuard g(ep->lock);
+        if (!item->in_ready_list) {
+            item->in_ready_list = true;
+            ep->ready_list.push_back(&item->ready_link);
+        }
+    }
+}
+\end{lstlisting}
+
+这里的 \code{revents} 来自重新查询目标。回调收到的那个同名参数早已随调用返回消失。\code{EpItem} 甚至没有一个字段用来保存那次通知的原始掩码。看到上面的 \code{if} 嵌套，就能找到两种模式的分歧点。
+
+\begin{itemize}
+\item 水平触发，简称 LT。只要本次报告成功，便安排下一次再查。重新挂入发生在返回调用者之前。此时应用还没有机会根据本次结果读数据。
+\item 边缘触发，简称 ET。报告成功后省去这次主动回队。以后若有新的匹配通知，回调仍会尝试把它挂入。它没有禁用登记，也没有记住上一次可读位是 0 还是 1。
+\end{itemize}
+
+\subsection{可读位始终为 1，ET 为什么又报告了一次}
+
+运行 \code{python3 scripts/book\_events.py modes}。读端先用标签 71 登记 LT，随后改成标签 72 的 ET。每一行都是一次立即返回的 \code{epoll\_wait}。表中的前后两列分别是调用前后的候选数。“无”表示没有有效输出项。返回值为零时，应用不应解读输出数组的原内容。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c X r r l r@{}}
+\toprule
+轮 & 本轮查询前的操作 & 读端位 & 前 & 返回的位 / 标签 & 后 \\
+\midrule
+1 & 刚登记，管道空 & 0 & 0 & 无 & 0 \\
+2 & 分两次写 A、B & 1 & 1 & 1 / 71 & 1 \\
+3 & 只读 A，留下 B & 1 & 1 & 1 / 71 & 1 \\
+4 & MOD 改为 ET & 1 & 1 & 1 / 72 & 0 \\
+\rowcolor{SoftAmber}5 & 什么也没做 & 1 & 0 & 无 & 0 \\
+\rowcolor{SoftGreen}6 & 写入 C，原来的 B 还在 & 1 & 1 & 1 / 72 & 0 \\
+7 & 读走 BC，显式发一次可写通知 & 0 & 0 & 无 & 0 \\
+8 & 显式发一次无类型通知 & 0 & 1 & 无 & 0 \\
+9 & 关闭写端 & 17 & 1 & 17 / 72 & 0 \\
+10 & 什么也没做 & 17 & 0 & 无 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+先把手指放在第 3 行末尾。登记还在候选队列中。MOD 重新查到可读，发现成员标志已经为真，因而没有追加第二份。第 4 行拿到的是同一个登记对象，读出的标签却已经变成 72。若把候选表理解成一份份独立的历史事件，这一行就难以解释。
+
+第 5 行是本章开头问题的最小版本。读端的字节完全没动，事件循环也没取到候选。第 6 行写 C 后，管道从非空变为仍然非空。\code{pipe\_write} 只判断本轮是否写入过内容，便调用 \code{wake\_all(POLLIN)}。这一刻成员标志为假，回调又能追加一次。这里的 ET 不能简化成对可读布尔量做严格的 $0\to1$ 检测。
+
+\subsection{为什么第 8 行和第 5 行的零含义不同}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=3cm] (a) at (0,0) {第 5 行};
+\node[kernnode,minimum width=3cm] (b) at (0,-1.8) {第 8 行};
+\node[graynode,minimum width=3cm] (c) at (4.35,0) {无候选};
+\node[hwboxnode,minimum width=3cm] (d) at (4.35,-1.8) {有候选};
+\node[usernode,minimum width=3cm] (e) at (8.7,0) {跳过目标查询};
+\node[hwboxnode,minimum width=3cm] (f) at (8.7,-1.8) {查询得到 0};
+\node[graynode] (end) at (13,-.9) {返回 0};
+\draw[vecarrow] (a)--(c);\draw[vecarrow] (b)--(d);
+\draw[vecarrow] (c)--(e);\draw[vecarrow] (d)--(f);
+\draw[vecarrow] (e)--(end);\draw[vecarrow] (f)--(end);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第 8 行是刻意制造的过期提示。实验在空管道上调用 \code{q->wake\_all(0)}，回调不能用掩码排除它，到现场一查却无可报告的状态。程序没有向结果数组写入这一项。第 5 行则相反，若主动查管道会发现 B，可是这一轮没有候选引导它去查。
+
+最后两行把同一件事搬到文件关闭处。第一次看到挂断后，应用已经有足够信息安排读完剩余内容、识别 EOF 和注销。若期待挂断位像 LT 那样反复提醒，ET 下可能一直等不到第二次。
+
+\begin{labbox}{从日志里反推代码}
+若第 2 行“后”列为 0，第 3 行还能报告吗？管道读走 A 时只通知可写，订阅读的一方会过滤它。因此在本课实现中，LT 回队是第 3 行能继续报告的必要环节。若第 4 行拿到 71 而非 72，先查保存的是结果副本还是登记指针，再查 MOD 命中了哪一个登记。
+\end{labbox}

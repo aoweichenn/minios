@@ -9,13 +9,7 @@
 
 ## 1. 为什么需要这一层？（问题与架构）
 
-前 5 课里，所有代码都跑在拥有最高权限的**内核态（S-Mode, Supervisor Mode）**——如果其中任何一行代码解引用了空指针、越界写坏了页表，整台操作系统就会当场宕机（Kernel Panic）。现实中的应用程序（浏览器、数据库、Shell）绝不能被允许直接操作硬件或偷看内核内存！
-
-**操作系统如何给每个 App 打造一座既安全又高效的"独立沙盒"？**
-用生活中的**酒店大楼**来类比再合适不过：
-- **硬件特权级隔离（U-Mode vs S-Mode）**：用户态（**U-Mode, User Mode**）就像普通住客，只能在自己房间里活动，没有前台权限；一旦想点餐、开新房间或写屏幕（I/O、分配内存、创建进程），必须按响房间里的呼叫铃——执行一条 **`ecall`（系统调用）**指令，让硬件自动切换进前台服务台（**S-Mode 内核**）审核并代办。
-- **独立门牌视野（每进程独立 Sv39 页表 + VMA）**：每个进程都有一套专属的虚拟地址空间（`0x4000_0000 .. 0x8000_0000`，整整 1 GiB）。进程 A 的地址 `0x50000000` 和进程 B 的 `0x50000000` 在硬件 MMU 翻译下指向完全不同的物理内存条位置，彼此互不可见；如果住客企图强闯空地址或内核房间，硬件立刻拉响警报（**Page Fault 缺页异常**），内核果断以 `SIGSEGV (-11)` 终止该进程，**系统安然无恙**。
-- **延迟分配（Demand Paging）与写时复制（Copy-on-Write `fork`）**：进程调用 `mmap()` 要 8 KiB 内存时，内核先只在"账本"（**VMA**）上记一笔"欠条"，一页物理内存都不给；直到程序真的第一次读写它、触发缺页异常时再当场发空白物理页。`fork()` 复制进程时更是绝不傻傻拷贝全部内存，而是把父子双方的页表都标为"只读 + `PTE_COW`"共享同一份物理页——**谁先写、再为谁现拆副本**！
+这一课把单独链接的用户 ELF 嵌入内核，在 QEMU 上真正进入 U 态。先追一条 `ecall`，再追一条缺页的写指令。两条路径共用陷入入口，返回地址的处理方式却不同。
 
 ```mermaid
 sequenceDiagram
@@ -32,7 +26,7 @@ sequenceDiagram
     K->>K: "SYS_MMAP 仅记 VMA / do_page_fault 懒分配或 COW 拆分"
     K-->>ASM: "返回 ret_from_trap"
     ASM->>ASM: "检查 SPP==0 -> 存 kernel_sp, sscratch=PerCpu*, 恢复 user_sp"
-    ASM->>U: "sret (硬件降权回 U-Mode, 继续执行下条指令)"
+    ASM->>U: "sret (硬件降权回 U-Mode, 按保存的 sepc 继续)"
 ```
 
 ---
@@ -41,31 +35,30 @@ sequenceDiagram
 
 ### 2.1 进程虚拟地址空间划分（`kernel/mm/include/mm/vma.hpp` & `user/user.ld`）
 
-还记得第 2 课留下的伏笔吗？Sv39 顶层页表 L2 每项管 1 GiB：索引 0 是 MMIO，索引 2+ 是内核与 RAM，**唯有索引 1（`0x4000_0000 .. 0x7FFF_FFFF`）留给每个用户进程完全私有**！
+Sv39 每个根槽覆盖 1 GiB。本课让每个进程独立管理索引 1，下表只列出关键地址。各区间右端均不包含在内。
 
 ```text
-高地址 0x8000_0000  USER_SPACE_END (2 GiB，以上为内核与物理 RAM，用户态不可访问 PTE_U=0)
-       0x7FFF_F000  USER_STACK_TOP ── 用户栈顶（向下生长 128 KiB，预映射顶 2 页，深层按需缺页）
-       ...          (空闲虚拟地址洞)
-       0x5000_0000  USER_MMAP_BASE ── mmap() 向上分配区（Demand Paging 懒分配）
-       0x4800_0000  USER_HEAP_BASE ── brk() 堆区
-       0x4000_0000  USER_SPACE_START ─ 用户 ELF64 程序加载起点 (.text / .rodata / .data / .bss)
-低地址 0x0000_0000  内核 MMIO 区 (PTE_U=0，用户访问立刻触发 SIGSEGV!)
+0x8000_0000  用户窗口上界，之后是内核 RAM 映射所在的区域
+0x7FFF_F000  栈上界，初始 sp 为 0x7FFF_EFF0
+0x7FFF_D000  预映射的两张栈页从这里开始
+0x7FFE_F000  64 KiB 栈 VMA 的下界
+0x5000_0000  匿名分配游标的初值
+0x4000_0000  用户窗口下界及本实验的代码起点
+0x0000_0000  根索引 0 的一部分映射外设
 ```
+
+装载器把最高可装载段的页对齐结束位置记入 `brk`。本课还没有提供增长堆的系统调用。
 
 ### 2.2 账本结构：`MmStruct` 与 `VmArea`（`kernel/mm/include/mm/vma.hpp`）
 
-- **`struct VmArea`**（对标 Linux `vm_area_struct`）：记录一段合法虚拟地址区间 `[start, end)` 与权限 `flags`（`VM_READ` / `VM_WRITE` / `VM_EXEC` / `VM_ANON` / `VM_SHARED` / `VM_FILE` / `VM_HUGEPAGE`）。它是缺页处理器的"合法性判决书"——只要出错地址不在任何 VMA 内，或越权写只读 VMA，就直接判 `SIGSEGV`。
-- **`struct MmStruct`**（对标 Linux `mm_struct`）：代表一个进程的完整地址空间，内含保护锁 `IrqSpinLock lock`、专属页表根 `sv39::PageTable *page_table`、VMA 链表 `vmas`、`mmap_cursor`、`cpu_mask`（记录哪些核跑过它，用于精准 TLB Shootdown）以及 `demand_faults` / `cow_faults` 统计。
+- **`struct VmArea`** 记录 `[start, end)` 与访问属性。本课定义 `VM_READ`、`VM_WRITE`、`VM_EXEC`、`VM_ANON`、`VM_SHARED`。本实验使用匿名私有映射。应分别检查地址区间、访问权限和现有叶项。
+- **`struct MmStruct`**（对标 Linux `mm_struct`）：代表一个进程的完整地址空间，内含保护锁 `IrqSpinLock lock`、专属页表根 `sv39::PageTable *page_table`、VMA 链表 `vmas`、`mmap_cursor`以及 `demand_faults` / `cow_faults` 统计。
 
 ### 2.3 RISC-V 特权级切换不变量与安全硬件开关
 
-- **`sscratch` 寄存器的妙用**：CPU 只有一个 S-Mode 陷入入口 `kernel_trap_entry`，如何瞬间判断是"用户态陷入"还是"内核态嵌套陷入"？内核维护铁律：
-  - **在 S-Mode（内核态）时**：`sscratch == 0`，`tp == PerCpu*`；
-  - **在 U-Mode（用户态）时**：`sscratch == PerCpu*`，`tp == 用户的 tp`。
-  这样一进陷入入口，只要一条原子交换指令 `csrrw tp, sscratch, tp`：如果换进来的 `tp != 0`，就 100% 是从用户态来的，而且立刻免费拿到了 `PerCpu*`！
-- **`sstatus.SUM`（Supervisor User Memory，bit 18）**：RISC-V 默认**禁止内核态直接读写带 `PTE_U` 标志的用户内存**（防止内核 Bug 被黑客诱导误操作用户指针）。内核只有在 `copy_from_user()` / `copy_to_user()` 经过地址范围合法性检查后，才用 RAII 守卫 `UserAccessGuard` 临时置位 `SUM`，拷贝完立刻清零。
-- **系统调用约定（`user/syscall_user.hpp` & `kernel/proc/syscall.hpp`）**：用户态把系统调用号放入 `a7`（如 `SYS_WRITE=1`, `SYS_EXIT=3`, `SYS_GETPID=5`, `SYS_FORK=6`, `SYS_WAIT=7`, `SYS_MMAP=8`, `SYS_MUNMAP=9`），参数放入 `a0..a3`，执行 `ecall`，内核将结果写回 `tf->regs[10]`（即 `a0`）。
+- 内核正常执行时 `sscratch=0`，`tp` 指向本核的 `PerCpu`。用户程序执行时内核指针放在 `sscratch`，`tp` 归用户。入口用 `csrrw` 交换两者，并按结果选择是否需要换栈。
+- `sstatus.SUM` 允许 S 态按页权限访问用户数据。复制代码进入时临时置位，退出时清零。即便 SUM 已置位，尚未建立映射的用户页仍可能在复制中触发缺页。
+- **系统调用约定（`user/syscall_user.hpp` & `kernel/proc/syscall.hpp`）**：用户态把系统调用号放入 `a7`（如 `SYS_WRITE=1`, `SYS_EXIT=3`, `SYS_GETPID=5`, `SYS_FORK=6`, `SYS_WAIT=7`, `SYS_MMAP=8`, `SYS_MUNMAP=9`），本课 syscall3 封装使用 `a0..a2`，执行 `ecall`，内核将结果写回 `tf->regs[10]`（即 `a0`）。
 
 ---
 
@@ -96,6 +89,11 @@ kernel_trap_entry:
     sd    x5, 4*8(sp)                # 8. 写入 TrapFrame->regs[4] (x4=tp)
     # 接下来落入 .Lsave_rest 保存其余通用寄存器及 sstatus/sepc/stval/scause，并 call trap_dispatch
 
+```
+
+恢复时使用刚才的内核帧作为加载基址。用户栈指针只能最后恢复。新进程通过同一段汇编完成首次进入。
+
+```asm
 ret_from_trap:
     csrci sstatus, 2                 # 恢复期间严禁被中断打断（清 SIE 位）
     ld    t0, TF_SSTATUS(sp)         # 读取待恢复的 sstatus
@@ -126,20 +124,21 @@ ret_from_fork_trampoline:
 `Makefile` 用独立链接脚本 `user/user.ld` 把 `user/phase5_test.cpp` 链接在 `0x40000000` 生成 `build/user_phase5.elf`，再经 `user_embed.S` 的 `.incbin` 嵌入内核 `.rodata`。启动时：
 1. `proc::elf::load()` 校验 ELF64 魔数 `\x7FELF`、`ELFCLASS64 (2)` 和架构 `EM_RISCV (243)`；
 2. 遍历每个 `PT_LOAD` 程序头：按 `PF_R`/`PF_W`/`PF_X` 登记 VMA 并逐页映射到进程私有的 `mm->page_table`（自动带上 `PTE_U`），把 `[p_vaddr, p_vaddr + p_filesz)` 从镜像拷入物理页，超出 `p_filesz` 到 `p_memsz` 的 `.bss` 部分因 `alloc_page(zeroed=true)` 自动为零；
-3. 注册 `[USER_STACK_TOP - 128 KiB, USER_STACK_TOP)` 用户栈 VMA，仅预映射顶 2 页（8 KiB）；
+3. 注册 `[USER_STACK_TOP - 64 KiB, USER_STACK_TOP)` 用户栈 VMA，仅预映射顶 2 页（8 KiB）；
 4. `sched::spawn_user_task()` 在新任务内核栈顶伪造一个初始 `TrapFrame`（`regs[2] = user_sp`、`sepc = entry_pc`、`sstatus = SSTATUS_SPIE` 即 `SPP=0, SPIE=1`），把 `ctx.ra = &ret_from_fork_trampoline`、`ctx.sp = tf`。当调度器第一次选中它时，便通过 `ret_from_trap` + `sret` 无缝空降到用户态 `_start()`！
 
 ### 3.3 `vma.cpp`：`do_page_fault()` 的按需分页与 COW 写时复制
 
 当用户程序访问 `mmap()` 出来的地址或写入 `fork()` 后的共享页时，硬件触发 `EXC_LOAD/STORE/INST_PAGE_FAULT`，`trap_dispatch()` 调用 `mm::do_page_fault(cur->mm, tf->stval, tf->scause)`：
-- **先查账本**：`VmArea *vma = mm_find_vma(mm, page_va)`，若不存在或写操作碰上只读 VMA，返回 `false` → `trap_dispatch()` 打印 `[sigsegv]` 并 `sched::exit_current(-11)` 杀死该进程。
-- **匿名按需分页（Demand Paging，Case 5）**：PTE 尚未有效时，当场 `buddy::alloc_page(true)` 分配 1 页清零物理页，`sv39::map_page()` 映射并 `sfence_vma_addr(page_va)`，`++mm->demand_faults` 后返回 `true`——`sret` 会自动重新执行刚才那条访存指令，对用户程序完全透明！
-- **写时复制（COW，Case 2）**：`fork_current_task()` 调用 `sv39::clone_user_cow()` 把父子可写页的 PTE 全部去掉 `PTE_W`、加上 `PTE_COW`（RSW bit 8），并给物理页 `buddy::get_page(pa)` 加引用计数。当任一方写入触发 Store Page Fault 时：
+- **先查账本**：`VmArea *vma = mm_find_vma(mm, page_va)`，若来自用户态的访问没有对应区间或写操作碰上只读 VMA，返回 `false` → `trap_dispatch()` 打印 `[sigsegv]` 并 `sched::exit_current(-11)` 杀死该进程。
+- **匿名按需分页**：PTE 尚未有效时，当场 `buddy::alloc_page(true)` 分配 1 页清零物理页，`sv39::map_page()` 映射并 `sfence_vma_addr(page_va)`，`++mm->demand_faults` 后返回 `true`——`sret` 会自动重新执行刚才那条访存指令，对用户程序完全透明！
+- **写时复制（COW）**：`fork_current_task()` 调用 `sv39::clone_user_cow()` 把父子可写页的 PTE 全部去掉 `PTE_W`、加上 `PTE_COW`（RSW bit 8），并给物理页 `buddy::get_page(pa)` 加引用计数。当任一方写入触发 Store Page Fault 时：
   ```cpp
   u32 refs = old_page->refcount.load(lib::MemoryOrder::Acquire);
   if (refs > 1) {
       // 多人共享：分配新物理页、整页 memcpy 拷贝、恢复 PTE_W、旧页 refcount--
       paddr_t new_pa = buddy::alloc_page(false);
+      if (!new_pa) return false;
       memcpy((void *)new_pa, (const void *)old_pa, PAGE_SIZE);
       *pte = sv39::pa_to_pte(new_pa, (*pte & 0x3FFULL & ~sv39::PTE_COW) | sv39::PTE_W | sv39::PTE_D);
       buddy::put_page(old_pa);
@@ -152,18 +151,29 @@ ret_from_fork_trampoline:
 
 ---
 
-## 4. 工程踩坑与设计权衡
+## 4. 用临时内核检查四个容易误判的现象
 
-1. **为什么 `syscall::dispatch()` 第一行就要把 `tf->sepc += 4`（先于 `fork` 执行）？**
-   硬件在 `ecall` 陷入时把 `sepc` 指向 `ecall` 指令本身（且 `ecall` 永远是 4 字节标准指令）。如果不加 4，返回用户态会死循环重复发起系统调用。更微妙的是：**必须先加 4 再调用 `fork_current_task(tf)`**！因为 `fork` 会把父进程的 `TrapFrame` 原样拷贝给子进程（仅把 `child_tf->regs[10] = 0`），如果先 fork 后加 4，子进程醒来时 `sepc` 还指在 `ecall` 上，会再次执行 `fork()` 引发"子进程无限生孙子"的 Fork 炸弹！
-2. **为什么必须在 `trap_dispatch()` 处理 `EXC_ECALL_U` 前 `arch::enable_irq()`？**
-   陷入时硬件自动清零了 `sstatus.SIE`（关中断）。而 `SYS_WAIT` / `SYS_SLEEP` / `SYS_READ` 都是可能阻塞很久的系统调用——如果在关中断状态下执行阻塞等待，时钟中断进不来、整个核就僵死了。因此在调用 `proc::syscall::dispatch(tf)` 前打开中断，返回前关闭中断再交回 `ret_from_trap`。
-3. **`copy_from_user()` 里为什么要双重防线：`user_range_valid()` + `sstatus.SUM`？**
-   如果恶意用户程序调用 `write(1, 0x80200000, 4096)`（故意传一个内核内存地址当参数），内核态本身是有权读内核内存的！没有 `user_range_valid()` 检查 `[USER_SPACE_START, USER_SPACE_END)` 且防整数溢出（`addr + len < addr`），内核就会把自己的机密数据直接打印泄露给用户（经典 Confused Deputy 漏洞）。
-4. **COW 独占优化（Sole-Owner Fast Path）与 TLB Shootdown**：
-   观察 `user/phase5_test.cpp` 的精妙验证：子进程写 `buf[0]` 触发复制分裂后退出（物理页 `refcount` 从 2 降回 1）；随后父进程也写 `buf[0]`，虽然仍会触发一次 COW 缺页，但内核发现 `refcount == 1`，直接**原地摘掉 `PTE_COW`、恢复 `PTE_W`**，省去一次 4 KiB 分配与拷贝！此外，在 4 核 SMP 下 `mm_clone_cow()` 剥夺了父进程页表的 `PTE_W` 后，必须调用 `arch::smp::tlb_shootdown_mask(src_cpu_mask)` 通知曾经跑过父进程的其他核刷新 TLB，否则别的核 TLB 里还缓存着旧的可写表项，会静默绕过 COW 写坏子进程数据！
-5. **绝不能相信用户传入的 `user_sp`**：
-   即便用户程序把 `sp` 故意改成 `0x0` 或非法地址再执行 `ecall`，`trap_entry.S` 丝毫不往 `user_sp` 压栈，而是第一时间切到 `PerCpu->kernel_sp`，确保内核永不被恶意用户栈拖垮。
+在本版教材仓库根目录执行 `python3 scripts/book_user.py`。每组都由独立的 `lesson-05` 副本构建，使用单核，实验结束后自动清理。单独运行可在命令末尾加表中的参数。
+
+| 参数 | 先预测，再核对 |
+| --- | --- |
+| entry | 对照 ELF 程序头和每一页的实际字节。观察 513 字节写入分成 256、256、1，第二块复制时在 S 态发生读取缺页。 |
+| boundary | 栈指针下移 8176 字节，恰好落在预映射下界。与下移 8192 字节相比，按需缺页从 3 次变为 2 次。 |
+| family | 连续两次 fork 后，首页引用变为 3。两个孩子各复制一次，父进程原地升级。未触碰的第二页由三方各自在首次读取时分配。 |
+| balanced | 在临时副本中把用户系统调用排除在陷入深度计数之外。比较三个用户任务退出后再来三次真实时钟中断的结果。 |
+| regions | 对未激活的私有地址空间直接调用缺页处理函数。比较连续与分散访问、局部解除映射和 1344 个区间相减用例。 |
+
+### 4.1 追踪两个返回地址
+
+用户态 `ecall` 进入内核后，分发器先让外层 `sepc` 前进 4 字节，再处理请求。复制缓冲区时若遇到缺页，内层 `sepc` 指向内核的加载指令。补页成功后原地重试。观察 `pf0` 和 `pf1` 的 PC、SPP、SUM 和 PTE。用户态和内核态要查两份不同的 ELF。
+
+### 4.2 退出码正常，时钟计费也正常，抢占仍可能失效
+
+`exit_current` 不会返回。原标签的陷入计数在公共入口加一，在公共尾部减一。三个用户进程退出后，本核仍留下 3。重新启用定时器，初始线程从剩余两拍开始，三拍后原版记录 `left=0 need=1`，对照组为 `left=1 need=0`。该对照只检查一条计数路径，不能证明开放新的抢占点后所有临界区都能安全运行。
+
+### 4.3 解除中间一页之后，还要查 VMA
+
+原版清掉 PTE，却只删除起止完全相同的 VMA。三页中撤掉中间一页，后续读取仍能得到新零页。私有地址空间的修剪对照保留两端，移除中间的覆盖记录。位图检查覆盖集合，实际三页实验还检查左右两页的内容。
 
 ---
 
@@ -171,11 +181,11 @@ ret_from_fork_trampoline:
 
 | 机制 | `minios` 实现 | Linux 6.x (RISC-V) 对应源码 | 忠实度与教学简化 |
 | :--- | :--- | :--- | :--- |
-| **U/S 陷入切栈** | `trap_entry.S` (`sscratch` ↔ `tp`) | `arch/riscv/kernel/entry.S` (`handle_exception`) | 100% 遵循 Linux RISC-V `sscratch` 不变量与 `SPP` 双路返回设计。 |
+| **U/S 陷入切栈** | `trap_entry.S` (`sscratch` ↔ `tp`) | `arch/riscv/kernel/entry.S` (`handle_exception`) | 对比交换前后的指针所指对象。Linux v6.6 中与当前任务关联，本课指向每核块。 |
 | **ELF64 加载** | `proc::elf::load()` (`proc/elf.cpp`) | `fs/binfmt_elf.c` (`load_elf_binary`) | 校验头、`PT_LOAD` 映射与 `.bss` 补零同构；Linux 还支持动态链接器 `PT_INTERP` 与 `auxv` 辅助向量。 |
-| **地址空间与 VMA** | `MmStruct` / `VmArea` (`mm/vma.cpp`) | `mm_struct` / `vm_area_struct` (`mm/mmap.c`) | Linux 6.1+ 用 Maple Tree 索引海量 VMA 并在缺页时支持 Per-VMA Lock，本内核用链表保持实现精炼。 |
-| **缺页与 COW** | `mm::do_page_fault()` (`mm/vma.cpp`) | `mm/memory.c` (`handle_mm_fault`, `do_wp_page`) | 完整涵盖权限审计、Demand Paging、COW 拷贝 + `refcount==1` 原地升级与定向 TLB Shootdown。 |
-| **用户拷贝安全** | `copy_from_user()` + `UserAccessGuard(SUM)` | `arch/riscv/lib/uaccess.S` + 异常修复表 `__ex_table` | 均使用 `sstatus.SUM` 最小化窗口；Linux 额外使用 `__ex_table` 捕获拷贝中途的非法用户指针缺页并返回 `-EFAULT`。 |
+| **地址空间与 VMA** | `MmStruct` / `VmArea` (`mm/vma.cpp`) | `mm_struct` / `vm_area_struct` (`mm/mmap.c`) | 对照 Linux v6.6 的区间索引与本课的线性链表，检查解除部分映射时如何处理左右段。 |
+| **缺页与 COW** | `mm::do_page_fault()` (`mm/vma.cpp`) | `mm/memory.c` (`handle_mm_fault`, `do_wp_page`) | 克隆成功时请求全核刷新，写保护缺页成功时只刷新本核受影响地址。 |
+| **用户拷贝安全** | `copy_from_user()` + `UserAccessGuard(SUM)` | `arch/riscv/lib/uaccess.S` + 异常修复表 `__ex_table` | 比较访问窗口和异常恢复。本课无法解决的内核缺页会进入内核错误路径。 |
 
 ---
 
@@ -197,29 +207,28 @@ llvm-readelf -l build/user_phase5.elf
 
 ### GDB 观察点
 
+使用原标签程序，`make debug SMP=1` 启动后连接。第一个断点在系统调用分发处，第二个只在缺页处理入口停下。
+
 ```gdb
 target remote :1234
-b mm::do_page_fault
-b proc::syscall::dispatch
-c
-# 1) 首次命中 SYS_WRITE（打印 Hello from genuine RISC-V U-Mode ELF64 process!）
-p tf->regs[17]          # a7 = 1 (SYS_WRITE)
-p/x tf->sstatus         # bit 8 (SPP) 应为 0，证明真正来自硬件 U-Mode！
-p/x tf->sepc            # 应位于 0x40000xxx 用户虚拟地址空间！
-
-# 2) 继续直到命中 mmap 后的 Demand Paging 缺页（stval = 0x50000000）
-c
-p/x fault_va
-p/x scause              # 15 = EXC_STORE_PAGE_FAULT
-
-# 3) 继续到 fork 后的 COW 缺页，观察 refcount 从 2 拆分以及父进程 refcount==1 原地升级
-c
-p mm->demand_faults
-p mm->cow_faults
+break proc::syscall::dispatch
+continue
+print tf->regs[17]
+print/x tf->sstatus
+print/x tf->sepc
+disable 1
+break mm::do_page_fault
+continue
+print/x fault_va
+print/x scause
+print mm->demand_faults
+print mm->cow_faults
 ```
+
+入口处的计数尚未包含本次处理。继续运行并按故障地址、原因码和软件 COW 位区分按需分页与写保护。
 
 ### 思考题
 
-1. 在 `user/phase5_test.cpp` 中，调用 `user::mmap(nullptr, 8192, PROT_READ | PROT_WRITE)` 申请了 2 页内存，随后写了 `buf[0]` 和 `buf[512]`。假设程序申请了 100 MiB 内存（`25600` 页）但只写入了前 4 个字节，在 Demand Paging 机制下，内核实际从 Buddy 分配了多少页物理内存？这为什么能让现代操作系统安全支持远超物理内存总量的虚拟地址空间？
-2. 设想一个攻击者写了一个恶意用户程序，把 `sstatus` 的 `SPP` 改成 1 或者直接去执行特权指令 `csrw satp, zero`。在 RISC-V 硬件保护下，这行代码会在哪个瞬间被拦截？会触发哪种异常（`scause` 等于多少）？
-3. 在 `do_page_fault()` 的 COW 路径中，为什么当 `refs > 1` 时，必须在把 `*pte` 指向 `new_pa` **之后**才调用 `buddy::put_page(old_pa)`？如果先 `put_page(old_pa)` 再 `memcpy(new_pa, old_pa, 4096)`，在多核并发环境下会发生什么灾难？
+1. 为什么一张已有根表的空地址空间第一次触碰匿名页会消耗三页？若相应末级页表已存在，答案会怎样变化？
+2. 第二个孩子克隆时首页已经没有 W 位，为什么还能继承 COW 标志和相同的页框？
+3. 同一张内核栈有两层陷入，与两个分别挂起在不同栈上的系统调用，在每核深度计数中能否区分？

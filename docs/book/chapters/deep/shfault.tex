@@ -1,0 +1,39 @@
+\section{从一条存储指令追到负的退出码}
+
+第 15 课附带一个用于观察用户态写缺页的 \code{crash}。进入其程序后首先打印 PID。本次构建的反汇编如下，输出可与 \code{baseline} 记录的出错 PC 对照。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+4000001a: fea53503   ld   a0, -0x16(a0)
+4000001e: 488d       li   a7, 3
+40000020: 00a03023   sd   a0, 0(zero)
+40000024: 4581       li   a1, 0
+\end{lstlisting}
+\end{minipage}\par
+
+\code{a7} 已经被置成 3，是否意味着进程执行了正常退出调用？看 PC。出错位置是 \code{0x40000020}，对应八字节存储，基址寄存器恒为零，立即数也是零。后面那条 \code{ecall} 还没有执行。C++ 中解引用空指针没有可移植的执行保证，\code{volatile} 也不能改变这条语言规则。因此应当核查这次实际生成的机器指令。
+
+\begin{figure}[H]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[hwboxnode,text width=3cm] (fault) at (0,0) {写缺页\\原因码 15};
+\node[kernnode,text width=3.15cm] (try) at (4.75,0) {尝试处理缺页\\\code{do\_page\_fault}};
+\node[usernode,text width=3.15cm] (retry) at (9.5,0) {能处理\\原 PC 重试};
+\node[graynode,text width=3.15cm] (which) at (4.75,-1.85) {不能处理\\检查保存的 SPP};
+\node[usernode,text width=3.15cm] (kill) at (9.5,-1.85) {来自 U 态\\当前任务退出 $-11$};
+\node[warnnode,text width=3cm] (panic) at (0,-1.85) {来自 S 态\\内核错误路径};
+\draw[vecarrow] (fault)--(try);
+\draw[vecarrow] (try)--(retry);
+\draw[vecarrow] (try)--(which);
+\draw[vecarrow] (which)--node[above]{0}(kill);
+\draw[redarrow] (which)--node[above]{1}(panic);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{先判断这次缺页能否完成，再决定失败归属}
+\label{fig:umode-isolation}
+\end{figure}
+
+\code{stval} 记录的零地址低于用户空间起点。\code{do\_page\_fault} 在区间检查阶段已经返回假。用户来源的这一轮打印 \code{Store Page Fault}，再调用 \code{exit\_current(-11)}。父进程用 \code{wait} 取得这个值，按本课约定打印带 SIGSEGV 的消息。
+
+\code{python3 scripts/book\_exec.py shell} 还在同一台来宾上接着执行 \code{/bin/hello back}，确认出现新 PID 和两项参数。这比只看提示符多一步，实际再次走过了派生、装载和等待。这个实验展示的是一次用户态故障的归属，代码中没有由此实现信号屏蔽、处理函数、用户信号帧和信号返回。

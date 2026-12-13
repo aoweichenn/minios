@@ -1,0 +1,34 @@
+\section{两个编译单元怎样约定同一块内存}
+
+\code{stat} 必须把不止一个值交还用户程序。内核写入的 40 字节要由另一套头文件解释。即使双方的类型都叫 \code{UserStat}，独立链接也不会自动核对成员顺序。运行 \code{python3 scripts/book\_exec.py abi}，分别用内核与用户的 RV64 编译参数验证布局。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r X@{}}
+\toprule
+传输对象 & 字节 & 字段起始偏移，从零算起 \\
+\midrule
+\code{UserStat} & 40 & inode 号 0，大小 8，链接数 16，类型 20，文件系统名 24 \\
+\code{UserDirEnt} & 88 & inode 号 0，大小 8，类型 16，填充字段 20，名字 24 \\
+\code{UserUptime} & 24 & tick 0，CPU 数 8，填充字段 12，任务数 16 \\
+\code{UserMiniFsStats} & 64 & 三个 32 位字段位于 0、4、8，六个 64 位字段从 16 开始 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+最后一个对象在内核侧叫 \code{fs::MiniFsStats}。三个四字节字段一共占 12 字节，下一个八字节字段要求按 8 对齐，所以留出字节 12 至 15。若只把所有成员的长度相加，你会得到 60。若在一端自行压紧布局，第一个 64 位数就会从错误位置读取，后面的字段也全部错位。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+static_assert(sizeof(user::UserMiniFsStats) == 64);
+static_assert(__builtin_offsetof(user::UserMiniFsStats, total_blocks) == 16);
+static_assert(__builtin_offsetof(fs::MiniFsStats, total_blocks) == 16);
+\end{lstlisting}
+\end{minipage}\par
+
+上面把两边断言并列展示。实际脚本把前两条放在用户编译单元，把第三条放在内核编译单元，并对表内其余字段逐个断言。\code{-fsyntax-only} 已足以让目标编译器做出布局判断，在主机上运行一个本地 C++ 程序则只能证明主机 ABI 下的结果。
+
+\subsection{大小和偏移都一致，还能错在哪里}
+
+设一侧把类型编号 3 解释为管道，另一侧按字符设备解释。所有断言照样会通过。第 15 课的内核系统调用头有一条注释把 3 标成管道。实际 \code{InodeType} 枚举和用户常量都把 3 留给字符设备，管道编号为 4。脚本另外按名字比对 21 个系统调用号与 13 个子命令号，不能从这项检查推导出所有字段的语义也得到验证。
+
+再考虑以后给 \code{UserDirEnt} 增加一个时间字段。单条记录末尾追加，旧程序仍可能看懂第一项。但数组的下一项从什么位置开始？要兼容旧程序，传输记录必须保留固定步长，或者引入双方都能识别的版本与步长参数。

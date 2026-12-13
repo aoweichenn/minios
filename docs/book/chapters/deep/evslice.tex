@@ -1,0 +1,115 @@
+\section{从偏移 4,093 开始发送，三张页怎样拼接}
+\label{sec:sendoffset}
+
+现在把回复内容从短串换成文件。第八章中，普通读要把页缓存中的数据搬到调用者的数组，调用者再把数组交给写接口。假设写接口在返回前就用完这些数据，能不能直接给它一段页内地址？打开 \code{fs::sendfile}，它几乎就是把普通读中间那条 \code{memcpy} 换成了对输出文件的调用。
+
+\begin{lstlisting}[language=C++]
+CachedPage* cp = page_cache::get_page(in_file->inode, page_idx, false);
+if (!cp) break;
+const u8* page_ptr = reinterpret_cast<const u8*>(cp->data_pa) + page_off;
+isize w = out_sock->fops->write(out_sock, page_ptr, chunk);
+page_cache::release_page(cp);
+if (w <= 0) break;
+pos += static_cast<u64>(w);
+sent += static_cast<usize>(w);
+\end{lstlisting}
+
+前面先做输入与输出指针检查，取文件位置，限制总量。随后每一轮都要重新计算页号、页内偏移和本轮请求长度。\code{out\_sock} 虽然以套接字命名，这段实现却只要求输出对象存在可调用的写函数。我们可以换上一张自己控制的操作表，让每次写实际接受的字节数都可预期。先隔离位置计算，再接上真实 TCP。
+
+\subsection{用半开区间算一遍}
+
+实验 \code{offsets} 构造长度 8,200 的文件，最后一张页只有八个有效字节。起始位置 $p=4093$，请求 $n=4102$。约定范围用左闭右开区间表示，结束位置 $4093+4102=8195$。页号 $i=p\gg12$，页内偏移 $o=p\bmod4096$。设已经交出 $s$ 字节，本次总共允许交出 $T$ 字节，则本次请求
+\[
+  c=\min(4096-o,\ T-s).
+\]
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\i in {0/0,4.9/1,9.8/2}{
+\draw[draw=NavyMid,fill=CodeBg] (\x,0) rectangle ++(4.45,.95);
+\node at (\x+2.225,1.45) {文件页 \i};
+}
+\draw[draw=NavyMid,fill=SoftAmber] (3.15,0) rectangle (4.45,.95);
+\draw[draw=NavyMid,fill=SoftBlue] (4.9,0) rectangle (9.35,.95);
+\draw[draw=NavyMid,fill=SoftAmber] (9.8,0) rectangle (11.1,.95);
+\node at (3.8,.47) {3};
+\node at (7.125,.47) {4096};
+\node at (10.45,.47) {3};
+\draw[vecarrow] (3.15,-.9)--(3.15,-.05);
+\draw[vecarrow] (11.1,-.9)--(11.1,-.05);
+\node at (3.15,-1.2) {4093};
+\node at (11.1,-1.2) {8195};
+\node at (7.1,-.6) {两端放大，长度以数字为准};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r r X@{}}
+\toprule
+开始位置 & 页号 & 页内偏移 & 请求 & 实际 & 下一位置 \\
+\midrule
+4093 & 0 & 4093 & 3 & 3 & 4096 \\
+4096 & 1 & 0 & 4096 & 4096 & 8192 \\
+8192 & 2 & 0 & 3 & 3 & 8195 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+三个区间在文件中连续，底层页帧未必连续。每次 \code{get\_page} 都要用 inode 和页号定位下一张页，不能拿第一次的指针直接加 4,096。这里能够把物理地址转成可访问的指针，依赖本课内核中的直接可访问映射。
+
+\subsection{两个游标为什么一个停在 8,190}
+
+\code{in.offset} 初始设为 8,190，局部变量 \code{off} 另设为 4,093。第一次调用把 \code{\&off} 传入。第二次把偏移参数置空，请求 50 字节。第三次再次传空，请求 1 字节。先核对这三条输出。
+
+\begin{lstlisting}
+[pos] ret=4102 file=8190 cursor=8195 calls=3
+[pos] ret=10 file=8200 cursor=8200 calls=2
+[pos] ret=0 file=8200 cursor=8200 calls=0
+\end{lstlisting}
+
+源码在入口用 \code{offset ? *offset : in\_file->offset} 选起点，出口也只写回选中的那个变量。第一次没有改变文件自身的位置。第二次从 8,190 开始，文件只剩十字节，先从页 1 尾部拿两个，再从页 2 拿八个，刚好到末尾。第三次调用在读取页缓存之前就返回。\code{calls} 只统计输出函数实际执行了几次。
+
+\subsection{请求三字节，写函数只接收两个}
+
+第二组把独立游标重新设为 4,093，请求十字节。实验输出函数第一次只收两个，下一次返回零。注意一次 \code{sendfile} 内发生了两次 \code{write}，第一轮短写并没有直接让外层调用结束。
+
+\begin{lstlisting}
+[slice] pos=4093 n=3 take=2
+[slice] pos=4095 n=1 take=0
+[pos] ret=2 file=8200 cursor=4095 calls=2
+[slice] pos=4095 n=1 take=1
+[slice] pos=4096 n=7 take=7
+[pos] ret=8 file=8200 cursor=4103 calls=2
+\end{lstlisting}
+
+若误用请求长度 3 推进位置，第二次会从 4,096 开始，漏掉页 0 的最后一个字节。实验的输出函数对所有传入的字节按绝对位置重新生成预期值，检查整段，再返回本次愿意接收的长度。校验的数据里混入高位下标，使得相距一页的内容也能区别开。
+
+\paragraph{写接口还隐含一个上界}
+这份代码相信正的返回值至多为本轮 \code{chunk}。这与文件写操作的正常约定相符。若新接入一种输出对象，需要在它自己的测试中核对这个约束。否则上层的 \code{sent} 和 \code{pos} 就不再对应真实的输入区间。
+
+\subsection{同一个返回值零，还能是哪几条路径}
+
+把实验输出改为第一轮返回 $-1$，或收完第一页的三个字节后才返回 $-1$。再把输出恢复正常，让后端 \code{read\_page} 在第 1 页返回失败。失败试验前先清理这份模拟文件的缓存，否则缓存命中会跳过后端，根本触发不了注入条件。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+情况 & 起点 & 写调用次数 & 返回 & 终点 \\
+\midrule
+文件已结束 & 8200 & 0 & 0 & 8200 \\
+第一次输出即失败 & 4093 & 1 & 0 & 4093 \\
+第二次输出失败 & 4093 & 2 & 3 & 4096 \\
+第 1 页装入失败，先读到页 0 的尾部 & 4093 & 1 & 3 & 4096 \\
+仍然失败，从页 1 开头重试 & 4096 & 0 & 0 & 4096 \\
+恢复后端，再次请求七字节 & 4096 & 1 & 7 & 4103 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+初始参数不合法时函数可以直接返回 $-1$。进入循环之后，无论 \code{get\_page} 失败、底层写返回负数，还是暂时只能接收零字节，函数都会跳出循环并返回累计量。上表第一、二、五行的外部返回值完全相同。若程序把所有零都解释为文件结束，可能提前结束传输。若把所有零都解释为需要立即重试，永久错误又会使它原地循环。
+
+\begin{labbox}{重新设计一个内部返回类型}
+设一个结果同时包含已经提交的长度和停止原因。至少区分请求已满足、输入已结束、输出需等待、输入失败、输出失败。把表中六种情况映射过去。只有当下层也能提供区分暂时不可用和永久错误的信号时，上层才能可靠决定是等待、重试还是关闭。
+\end{labbox}

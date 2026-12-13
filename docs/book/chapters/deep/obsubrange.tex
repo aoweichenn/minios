@@ -1,0 +1,21 @@
+\subsection{实验二，怎样表示内存中的偏移 3}
+现在实现第 701 号请求。\code{subrange} 用一个 12 字节数组，前十一字节是可打印字符，最后保留字符串结束符。起点前放两个点号和一个加号，区间后也放加号与点号。表项直接登记 \code{area+3} 和长度五。文件的起点 2 则写在 SQE 中。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+char area[12] = "..+++++++..";
+FixedBuffer vec{area + 3, 5};
+uring_register_buffers(r, &vec, 1);
+send(r, f, 701);
+\end{lstlisting}
+\end{minipage}\par
+\code{send} 是实验辅助函数。省略参数时，它选固定读、索引零、请求五字节、文件偏移二。将请求处理后，取结果时还会检查返回的编号。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+processed=1 result=5 text=..+CDEFG+.. pos=7
+\end{lstlisting}
+\end{minipage}\par
+一张请求，读五字节。\code{processed} 来自 \code{uring\_enter}，\code{result} 来自 CQE。左邻和右邻的加号都还在，文件自己的偏移变成 $2+5=7$。看到正确字符串仍可多做一次核对，若把写入起点误设成 2，左邻加号会被 C 覆盖。
+
+本课执行固定操作只取 \code{fb.base}。若先登记整个数组，再把 \code{sqe.buf} 设为 \code{area+3}，在这里不会得到期望的子区间。若将 \code{sqe.offset} 改为 3，改变的又是从文件的哪个字母开始。后面真正的 Linux 请求会用另一种表示方法，整页只登记一次，每张请求再给出其中的地址。

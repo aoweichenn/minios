@@ -1,0 +1,25 @@
+\subsection{把停顿移到消费者，问题会对称地出现吗}
+\code{retire} 先正常压入 10 和 20。甲成功取得读位置零，在执行 \code{out = cell->data} 前暂停。乙取得读位置一，读走 20，归还槽 1，随后尝试放入 30。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X cc cc}
+\toprule
+步 & 已完成的动作 & $E$ & $D$ & 槽 0 & 槽 1 \\
+\midrule
+1 & 两项都已发布 & 2 & 0 & 1 & 2 \\
+2 & 甲认领第一项，尚未读取 & 2 & 1 & 1 & 2 \\
+3 & 乙读完第二项并返回 & 2 & 2 & 1 & 3 \\
+4 & 乙想复用槽 0，失败 & 2 & 2 & 1 & 3 \\
+5 & 甲读完并归还 & 2 & 2 & 2 & 3 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py retire
+consumer=1 done=1 blocked=1 values=10/20/30
+\end{lstlisting}
+\end{minipage}\par
+第三步两个游标相等。若把 $N-(E-D)$ 当可立即申请的空位数，会算出二。实际下一写位置固定为 2，映射到还没有归还的槽 0。槽 1 率先空出来也不能跳过去。此时必须等待甲完成读操作，才能安全覆盖 10。
+
+日志按位置打印两个接收变量，变量名 first 和 second 指认领顺序。实际较早返回的是取得 20 的乙。两个弹出操作在时间上重叠，不能仅凭返回先后判断队列颠倒了顺序。要谈 FIFO，应区分调用开始、位置认领、载荷复制、对外返回。下一节用互不重叠的两个操作推导一个更强的结论。

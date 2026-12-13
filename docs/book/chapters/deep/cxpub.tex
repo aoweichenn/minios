@@ -1,0 +1,24 @@
+\subsection{载荷是一块普通内存，靠什么免于并发读写}
+假设槽 0 的载荷是一对普通整数。生产者独占位置后先写两项，再把序号写成 1。消费者先观察到 1，竞争读位置成功，再读两项。最后把序号改为 $N$。下一轮生产者看到 $N$ 后才能覆盖旧数据。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {写 data};
+\node[kernnode] (b) at (0,-1.45) {发布 1};
+\node[usernode] (c) at (4.7,-1.45) {读到 1};
+\node[usernode] (d) at (4.7,-2.9) {读 data};
+\node[usernode] (e) at (4.7,-4.35) {归还 $N$};
+\node[kernnode] (f) at (9.4,-4.35) {读到 $N$};
+\node[kernnode] (g) at (9.4,-5.8) {覆盖 data};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--node[above]{同一槽序号}(c);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (d)--(e);
+\draw[vecarrow] (e)--node[above]{同一槽序号}(f);
+\draw[vecarrow] (f)--(g);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+第一条横边负责从生产者向消费者交付数据，第二条负责从消费者向下一轮生产者交还空间。后者同样重要。若先归还再完成复制，另一核完全可以在原读者还没读完第二个字段时写入下一代的值。
+
+两个位置上的 CAS 使用 Relaxed，因为这里需要的是对同一个原子对象的唯一认领。其他核观察位置变化时，载荷甚至可能还没开始复制。把游标 CAS 加强到顺序一致也无法发布程序顺序中尚未发生的写。必须找到载荷复制之后的那次序号写，再找另一端真正读到这个值的那次序号读。

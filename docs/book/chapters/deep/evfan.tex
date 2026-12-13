@@ -1,0 +1,78 @@
+\section{另一个 32，根本没有进过候选表}
+
+把实验关系反过来。现在只有一根管道，却有 33 个不同的 epoll 实例。每个实例只登记这个读端一次，标签是自己的编号，均采用 ET。所有登记完成后，写一次，再逐个查询每个实例。每次只给一个结果槽，已经足够，因为每个实例只有一个登记。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (q) at (0,0) {一个目标队列\\33 个回调项};
+\node[hwboxnode,minimum width=3cm] (buf) at (5,0) {局部数组\\cbs[32]};
+\foreach \y/\x in {1.8/0,.6/1,-.6/30,-1.8/31}{
+\node[usernode,minimum width=3.2cm] (e\x) at (10,\y) {实例 \x};
+\draw[vecarrow] (buf.east)--(e\x.west);
+}
+\draw[vecarrow] (q)--node[above]{依次收集}(buf);
+\node[warnnode,minimum width=3.2cm] (last) at (10,-3.3) {实例 32};
+\draw[dasharrow] (q.south)|-node[pos=.67,above]{登记仍在，本次没有调用}(last.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{lstlisting}
+python3 scripts/book_events.py fanout
+[fan] callbacks=33 reported=32 last=31
+[fan] callbacks=33 reported=32 last=31
+[fan] callbacks=32 reported=32 last=32
+\end{lstlisting}
+
+这里的 \code{callbacks} 是目标等待队列上仍挂着的回调项数，\code{reported} 是分别查询各个实例后拿到结果的实例数。\code{last} 是按编号顺序检查时，最后一个成功的标签。第一轮根本没有读走管道内容。第二轮又写一次，仍然只有 0 至 31 获得了结果。关闭实例 0 后，第三轮才第一次看到 32。
+
+\subsection{在生产者的调用栈上找上限}
+
+\code{WaitQueueHead::add} 总在队尾挂入新节点。\code{wake\_all} 从表头的下一项开始，先在栈上留两个独立数组，一个保存普通线程，一个保存回调项。先只看后者。
+
+\begin{lstlisting}[language=C++]
+constexpr usize MAX_BATCH = 32;
+WaitEntry* cbs[MAX_BATCH];
+usize ncbs = 0;
+// Inside the walk, with the queue locked:
+if (entry->callback != nullptr) {
+    if (ncbs < MAX_BATCH) cbs[ncbs++] = entry;
+}
+// Later, after releasing the queue lock:
+for (usize i = 0; i < ncbs; ++i)
+    cbs[i]->callback(cbs[i], events);
+\end{lstlisting}
+
+从 0 到 31 放满临时数组。编号 32 仍会被遍历到，但数组已经没有空间。这一分支不会摘下回调项，下一次从头收集时，前面仍是原来的 32 个。整个操作既没有第二轮收集，也没有把本次终点保存起来。调整调用者 \code{out\_events} 的容量无法改变这个事实。
+
+对照第六章，同一个函数对普通任务走的分支却是先 \code{unlink}，再判断数组还有没有位置。普通等待项和回调项跨过第 32 项以后的状态不同。看见一个数量上限时，需要找到“数组容量不够”这个分支对原始节点做了什么。
+
+\subsection{用一个指针的增量定位问题}
+
+对照版只把 \code{cbs} 长度和对应的写入上限改为 33。普通任务数组、\code{epoll\_wait} 的候选数组和用户传入的结果容量都保持不动。RV64 上本次多一个指针槽，需要八字节的净存储，实际栈帧增量还可能受对齐影响。
+
+\begin{lstlisting}
+[fan] callbacks=33 reported=33 last=32
+[fan] callbacks=33 reported=33 last=32
+[fan] callbacks=32 reported=32 last=32
+\end{lstlisting}
+
+第 33 个实例现在立刻有通知。这个对照能说明造成原输出的限制来自哪里。若再增加一个实例，原理不变，问题会移到第 34 个。把上限一路调到几千，单是两个指针数组就可能超过第六章那张 16 KiB 内核栈的预算。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+检查点 & 65 个目标、一个实例 & 一个目标、33 个实例 \\
+\midrule
+受限的执行者 & 调用等待函数的消费者 & 发出通知的生产者 \\
+受限的数组 & \code{candidates} & \code{cbs} \\
+溢出部分 & 已在候选表中排队 & 在等待队列中，未得到回调 \\
+不再写，继续等 & 下一批还能拿到 & 缺少新入队途径 \\
+只扩大结果数组 & 仍受内部批次约束 & 与回调收集无关 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{怎样设计真正分批的遍历}
+若在释放锁后只记一个“下次从这里开始”的裸链表指针，删除登记可能让这个位置失去意义。若一直持锁执行所有回调，又要检查回调能否回到原队列、会拿哪些锁、最长会停留多久。可行设计需要同时规定遍历边界、登记的保留方式和删除同步。仅把一个循环包到现有代码外面，仍可能每轮重复取到相同的 32 项。

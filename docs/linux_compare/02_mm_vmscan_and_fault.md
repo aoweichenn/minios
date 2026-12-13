@@ -1,6 +1,12 @@
 # 02. 现代内存管理深水区对照：`minios` vs Linux 6.x
 
-## 核心机制一对一映射
+## 从原始记录进入源码
+
+[第 18 章的停点](../labs/observability/samples/)对照两次匿名写和读后写。RISC-V v6.6 从 [do_page_fault](https://github.com/torvalds/linux/blob/v6.6/arch/riscv/kernel/traps.c#L315) 进入 [handle_page_fault](https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/fault.c#L209)。先区分缺项与已有只读叶项，再追匿名分配或写保护。
+
+[第 19 章的父子页表](../labs/fork/)对照上游 v6.12 的[共享尝试](https://github.com/torvalds/linux/blob/v6.12/mm/memory.c#L976)。在本次 Debian 6.12.117 客体中，仍登记的页可以在创建子进程时就分离。仅看写故障次数会漏掉这类复制。
+
+## 机制与候选位置
 
 | 机制 | `minios` 实现位置 | Linux 6.x 对应源码 | 关键原理与差异 |
 | :--- | :--- | :--- | :--- |

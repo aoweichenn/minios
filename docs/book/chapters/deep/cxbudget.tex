@@ -1,0 +1,23 @@
+\subsection{从一笔记账推导一个真正的 CPU 预算}
+假设需求是每经过 100 拍，一个组内的任务总计最多运行 20 个 CPU 拍。先明确这里的 100 拍来自统一的时间轴。若两颗核上各有一个组内任务并行执行，经过十拍就可能耗尽总预算。用每个任务自有的 20 拍计数，会允许整个组花掉四十拍。
+
+把问题简化到单核、没有突发额度和借用。给组保存当前周期号、尚可用的拍数和因耗尽额度而暂停的任务集合。每一拍开始前先检查周期，再尝试为接下来的一拍预留额度。下面列出一个教学设计，实际工程还要处理时钟精度和中途阻塞。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+epoch = wall_ticks / 100
+if epoch != group.epoch:
+    group.epoch = epoch
+    group.left = 20
+    release_throttled_tasks()
+if group.left == 0:
+    park_until_replenished(task)
+else:
+    group.left -= 1
+    grant_one_cpu_tick(task)
+\end{lstlisting}
+\end{minipage}\par
+这段伪码只表达状态变化。检查与预留要作为同一事务，真正重新入队和换栈需要遵守调度锁顺序，不能拿着组锁任意调用。更重要的是，如果全组都暂停了，谁还会调用开头的补充代码？要有独立的到期事件，在周期边界把组重新带回竞争。只有运行中任务的记账钩子会形成互等。
+
+\paragraph{用第 20 拍检验边界}
+先取得最后一份额度并执行这一拍，随后禁止第 21 拍。若复用本课 \code{account\_cpu(1)} 的返回值，在拍前把假解释为“不许执行”，第 20 拍就会被挡掉。在拍后把假解释为“本拍用完”，还必须阻止下一次被选。两种接口的调用位置不同，不能共用一句“超额返回假”概括。

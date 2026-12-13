@@ -1,0 +1,19 @@
+\subsection{一个系统调用跨过去，内核看到哪些字节}
+RV64 用户程序把系统调用号放在 \code{a7}，至多六个参数依次放到 \code{a0} 至 \code{a5}，执行 \code{ecall}，从 \code{a0} 取回结果。程序直接处理带符号返回值，没有 C 库代为设置 \code{errno}。下表仅列本次用到的调用。号码与结构按 Linux RISC-V 用户接口解释，另可对照\href{https://github.com/torvalds/linux/blob/v6.6/include/uapi/asm-generic/unistd.h}{通用系统调用表}。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r l X}
+\toprule
+号 & 动作 & 关键参数及返回值 \\
+\midrule
+56 & \code{openat} & 打开 \code{/proof}，返回进程局部的文件描述符 \\
+425 & \code{io\_uring\_setup} & 请求四个提交项，传入参数结构，返回环文件描述符 \\
+222 & \code{mmap} & 映射环的不同区域，另建一页匿名内存 \\
+427 & \code{io\_uring\_register} & 先以操作 0 登记一个向量，最后以操作 1 注销 \\
+426 & \code{io\_uring\_enter} & 提交一项并等待至少一个完成事件 \\
+57 & \code{close} & 分别关闭环与被读文件 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+环描述符与文件描述符是两件事。建立共享映射和登记资源时传前者。提交读取时，把后者写入 SQE 的文件字段。它们都是本进程能解释的整数，内核才负责关联到文件对象。这和 miniOS 实验中直接把 \code{fs::File*} 放进内核内部结构有本质的接口差异。
+
+调用封装使用扩展内联汇编，把 \code{a0} 声明为既读又写，同时声明 memory 影响。后者让编译器考虑内核可能改动经指针传递的内存。它不能替代共享队列中用于跨执行者通信的发布与获取操作。

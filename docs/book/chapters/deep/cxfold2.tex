@@ -1,0 +1,23 @@
+\subsection{一次全量求和竟比上次更小}
+到达合并阈值时，\code{add} 先把当前核的差额清零，再用 \code{fetch\_add} 把保存在寄存器或局部变量里的值加到全局。两步的目的地址不同。\code{fold} 在它们之间暂停写者。另一个核先在第 31 次加法完成时观察，再到这个窗口观察一次，最后让写者完成第 32 次加法。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py fold
+at31=31 approx=0 during=0 after=32
+\end{lstlisting}
+\end{minipage}\par
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule
+状态 & 全局 & 本地 & 尚在写者手里 & \code{sum()} \\
+\midrule
+31 次完成 & 0 & 31 & 0 & 31 \\
+第 32 次清本地后 & 0 & 0 & 32 & 0 \\
+第 32 次返回后 & 32 & 0 & 0 & 32 \\
+\bottomrule
+\end{tabular}
+\end{center}
+这一趟只有加一，没有减法。若全量读取能等价于它调用期间某一时刻的抽象总数，那么中间只能读到 31 或 32，不能读到零。阶段信号刻意让写者停在那里，排除了“读者正巧还没看到第 31 次”的解释。各个字段使用原子操作，甚至让观察者明确看到刚刚写入的零，也不能把跨两个地址的移动变成一步。
+
+如果交换顺序，先加全局再清本地，暂停窗口内又可能重复计算。若只在所有写者停下后做核对，现有 \code{sum} 足够。若一定需要并发一致的快照，可以在低频统计路径上协调写者暂停，或采用能覆盖整个转移的版本协议并在读到变更时重试。多个写者共同更新全局时，不能让彼此重叠的写区间把单个奇偶版本号提前变回偶数。

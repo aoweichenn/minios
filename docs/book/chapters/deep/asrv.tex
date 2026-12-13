@@ -1,0 +1,68 @@
+\section{把四个 C++ 原子操作定位到 RV64 指令}
+
+运行 \code{python3 scripts/book\_async.py asm}。脚本在原版标签上以 Makefile 默认的 \code{-O2} 构建内核，调用 \code{llvm-objdump -d -C}。先用前一节的结构布局判断哪条指令访问了共享游标，再看屏障。寄存器的名字和地址可能随编译器版本变化。这里删去函数序言、尾声和中间几组相同的字段搬运。
+
+\begin{lstlisting}
+# io::IoUring::submit_sqe
+lw     a3, 0x40(a0)
+lw     a2, 0x0(a0)
+subw   a2, a3, a2
+li     a4, 0x1f
+fence  r, rw
+bltu   a4, a2, ...       # full
+slli   a4, a3, 0x20
+srli   a4, a4, 0x20
+ld     a5, 0x28(a1)
+andi   a4, a4, 0x1f
+slli   a6, a4, 0x4
+slli   a4, a4, 0x5
+add    a4, a4, a6
+add    a4, a4, a0
+sd     a5, 0xf0(a4)
+# ... copy offset, len, buf, file ...
+ld     a1, 0x0(a1)
+addi   a3, a3, 0x1
+sd     a1, 0xc8(a4)
+fence  rw, w
+sw     a3, 0x40(a0)
+\end{lstlisting}
+
+\subsection{先读地址，后读屏障}
+
+\code{a0} 是对象首地址，\code{a1} 最初指向传入的 SQE。第一条 \code{lw} 从偏移 64 取自己的尾，第二条从偏移零取对方的头。\code{subw} 取低 32 位差并符号扩展到 64 位。合法差在 0 到 32 之间，符号位不会置位。\code{bltu} 按无符号数比较，左操作数是 31，所以恰好在差大于 31 时走满分支。
+
+\code{andi} 得到下标 $i$。两条不同移位再相加得到 $16i+32i=48i$。\code{0xf0} 是十进制 240，正好是数组起点 200 加上 \code{user\_data} 的偏移 40。若 $i=2$，这条 \code{sd} 的实际目标就是对象起点之后 336 字节。最后一条写槽的偏移 \code{0xc8} 为 200，覆盖开头的操作码和标志所在的第一个双字。
+
+注意编译器从高偏移往低偏移搬，编号比操作码还早写。靠“看见新编号就知道其他字段准备好”来决定取走请求，在这份汇编里连字段存储顺序都对不上。真正给对方看的发布点是最后一次 \code{sw}。计数器加一在通用寄存器中完成，最终只存低 32 位。
+
+\begin{hwbox}{为什么屏障前还能做减法}
+\code{kernel/lib/include/lib/atomic.hpp} 把加载和存储交给编译器内建函数。本次目标上，读对方游标后的 \code{fence r, rw} 约束此前读与后续读写，发布前的 \code{fence rw, w} 约束此前读写与后续写。寄存器里的减法、常量构造不访问描述符内存，可以落在读游标和第一条屏障之间。这个解释针对普通共享内存。设备寄存器访问还要检查相应的 I/O 排序要求。
+\end{hwbox}
+
+\subsection{再独立还原一次完成队列}
+
+\begin{lstlisting}
+# io::IoUring::peek_cqe
+lw     a2, 0x80(a0)
+lw     a3, 0xc0(a0)
+fence  r, rw
+beq    a2, a3, ...      # empty
+# ... i = head & 31 ...
+slli   a5, a4, 0x3
+slli   a4, a4, 0x4
+add    a4, a4, a5
+add    a4, a4, a0
+lw     a5, 0x6d8(a4)
+sw     a5, 0x10(a1)
+ld     a5, 0x6d0(a4)
+sd     a5, 0x8(a1)
+ld     a4, 0x6c8(a4)
+addi   a5, a2, 0x1
+sd     a4, 0x0(a1)
+fence  rw, w
+sw     a5, 0x80(a0)
+\end{lstlisting}
+
+先遮住上一节的表。移位 3 和 4 提示元素步长为 24。最小的取数偏移 \code{0x6c8} 给出数组起点 1,736。其余两个偏移分别比它大 8 和 16，最后一个只取 4 字节，恰好能装入 \code{flags}。消费者没有把尾部填充一起复制出来。最后一条写回偏移 128，说明这次调用推进了 CQ 头。
+
+若把 \code{peek} 理解成通常容器接口里的“只看一眼”，在调试语句中先调用一次再交给处理代码调用一次，就会丢掉第一份结果。可以让日志打印已经取出的 \code{Cqe}，也可以只读 \code{cq\_ready} 查看条数。这里若把函数取名为 \code{try\_pop\_cqe}，就能提醒使用者注意这个副作用。

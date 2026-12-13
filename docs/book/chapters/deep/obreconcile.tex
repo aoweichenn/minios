@@ -1,0 +1,24 @@
+\subsection{现场题，文件已经读完，提交者为什么还在等}
+给你三份独立快照。每份都从相应探针的初始条件开始。先决定应该查哪条等待队列或哪个计数器，再往下看解答。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+A    waiting head=1 ready=0 hits=0
+B    head=33 cq_tail=32 cq_ready=32 hits=1 bytes=CDEFG
+C    detached=2 a=2 b=0
+     replaced=1 a=2 b=1
+\end{lstlisting}
+\end{minipage}\par
+\paragraph{A 先查数据来源}
+\code{polling} 已取走第一项，空管道的读还没返回。填入四个字节后，两次各取两个字节。若这期间表项由旧数组切换到新数组，要查看处理函数何时取出基址。观察头指针只知道描述符已经被取走。把两块数组都保留到完成，并核对各自内容，才能定位两次解析。
+
+\paragraph{B 先给完成队列腾位置}
+\code{backlog} 已经让读操作返回，事件也出现了。三十二项容量已经占满。最小干预是先消费一条现有记录，再让处理线程继续。若只是让源文件提供更多字节，CQ 的空位不会增加。核对末尾的新结果是否为五，确认该请求最终经过了发布点。
+
+\paragraph{C 查程序版本和桶的寿命}
+\code{epochs} 中，卸下再挂上会开始新的槽命中计数，旧程序写入的桶却还在。把两个桶相加得到三，当前程序的命中数只有一。两者统计的起点不同。先把时间窗口对齐再核对总数，不能据此认定解释器重复执行了两次。
+
+
+\begin{labbox}{复核时一次只改变一个条件}
+先运行 \code{python3 scripts/book\_observe.py backlog}。要验证“处理者缺一个完成槽”，保持文件、请求和埋点不动，只记录释放一项前后的 CQ 尾。一次同时更换文件、卸下探针又增大队列，哪怕等待消失，也无法区分哪个条件起作用。
+\end{labbox}

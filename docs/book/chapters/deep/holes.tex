@@ -1,0 +1,87 @@
+\section{把一段映射从中间切开，删掉的地址还会回来吗}
+\label{sec:holes}
+
+给一段三页的匿名映射依次写入 40、41、42，撤掉中间那一页。许多工程师的第一个验证方法是查页表，确认中间的 PTE 已经清零。现在把问题换成“下一次访问时，内核是否还认为这里应该有一页”。这次要查的是 VMA。两次查询可以给出不同的答案。
+
+\subsection{让缺页处理器自己回答}
+
+仍然使用 \code{regions} 实验中的私有、未激活地址空间。先对三个页首各调用一次写缺页处理，并通过实际 PTE 对应的物理地址写下三个标记。选择中间区间 $[\mathtt{0x50001000},\mathtt{0x50002000})$。先运行 \code{lesson-05} 原有的 \code{mm\_munmap}，再用新的地址空间运行对照。每次都先断言中间 PTE 已经不存在，然后检查覆盖关系，最后调用 \code{do\_page\_fault} 模拟一次读取缺页。
+
+\begin{lstlisting}
+[hole] trim=0 covered=1 resolved=1 value=0  faults=4
+[hole] trim=1 covered=0 resolved=0 value=-1 faults=3
+\end{lstlisting}
+
+控制变量 \code{trim} 表示是否按区间修剪 VMA。第一行的 0 是实际从新页读到的零。第二行的 $-1$ 是探针用来表示没有可读页的哨兵，探针没有对这个地址执行一次用户加载。两条路径都核验了左右邻页仍为 40、42。这里的 \code{faults} 读取 \code{demand\_faults}，只统计成功建立的新映射。对照分支拒绝了最后的请求，因此计数留在 3。
+
+看第 05 课的两个循环。第一个循环按页撤销映射，第二个循环按节点删除 VMA，但要求 \code{vma->start == start} 且 \code{vma->end == end}。中间一页既不与原区间同起点，也不同终点，原 VMA 留了下来。下一次处理读取时，\code{mm\_find\_vma} 返回这条完整的旧记录，处理器按匿名页规则提供一张清零页。新的 0 还证明了另一个事实，丢失的内容 41 并没有被换入。原来的页已经撤销，恢复的只是对这块地址的可访问性。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\foreach \x/\v in {0/40,4/41,8/42}{
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=SoftBlue] at (\x,0) {原值 \v};
+}
+\foreach \y/\txt in {0/开始, -1.3/仅撤页, -2.6/再缺页, -3.9/同时修剪}{
+\node[anchor=east] at (-2.3,\y) {\txt};
+}
+\foreach \y in {-1.3,-2.6,-3.9}{
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=SoftGreen] at (0,\y) {40};
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=SoftGreen] at (8,\y) {42};
+}
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=SoftAmber] at (4,-1.3) {有 VMA，无 PTE};
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=SoftAmber] at (4,-2.6) {新页，值为 0};
+\node[memcell,minimum width=4cm,minimum height=.8cm,fill=CodeBg] at (4,-3.9) {无 VMA，无 PTE};
+\draw[redarrow] (4,-1.72)--(4,-2.18);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{从集合差推导四种变换}
+
+把当前 VMA 写成 $I=[a,b)$，希望挖掉的范围写成 $D=[l,r)$。目标是 $I\setminus D$。先排除 $r\leq a$ 和 $l\geq b$，端点相接并不重叠。剩下可以只问两件事，左边还剩吗，右边还剩吗？
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c c l X@{}}
+\toprule
+$a<l$ & $r<b$ & 保留区间 & 节点操作\\
+\midrule
+否 & 否 & 空集 & 从链表删除原节点。\\
+否 & 是 & $[r,b)$ & 把原起点推进到 $r$。\\
+是 & 否 & $[a,l)$ & 把原终点收缩到 $l$。\\
+是 & 是 & $[a,l)$ 与 $[r,b)$ & 保留原节点作左半段，新建节点作右半段。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+对半开区间而言，这四个结果都不含长度为零的 VMA。撤销范围还可能同时覆盖多条原记录。假设原页号区间为 $[0,3)$、$[4,7)$、$[8,10)$，请求删除 $[2,9)$。第一条剩 $[0,2)$，第二条整个移除，第三条剩 $[9,10)$。如果在处理第一条命中后就 \code{break}，第二、三条都会被漏掉。
+
+实验代码在可能摘链之前先保存下一节点。原因可以从 \code{ListHead::unlink} 反推。摘链后，原节点的 \code{next} 和 \code{prev} 都重新指向它自己。若等删除以后才取它的 \code{next}，既可能失去剩余链表的入口，又可能访问寿命已经结束的对象。分裂时则用原节点的 \code{push\_front} 把右半段插在它之后。此次删除区间的右边界已经是新区间起点，本轮不需要对它再做一次相减。
+
+\subsection{用只有六页的小模型检查全部边界}
+
+测试只接受页对齐、不重叠、具有同一种匿名读写属性的初始区间。把一个六页地址窗口映成六个比特。位 $i$ 为 1 表示存在一条覆盖第 $i$ 页的 VMA。每种初始掩码都合并连续的 1，构造成若干最大连续区间。初始形状有 $2^6=64$ 种，包括完全空和全部有映射两种极端。
+
+删除区间的左右端点来自七个边界 $0$ 到 $6$，取两个不同端点，较小的作左边界，共有 $\binom{7}{2}=21$ 种非空切法。对照结果直接在位图上计算。若 $M$ 为原掩码，要撤掉第 $l$ 页到第 $r$ 页之前的所有位，则
+\[
+ X=2^r-2^l,\qquad M'=M\mathbin{\&}\mathord{\sim}X .
+\]
+例如 $l=2,r=5$，$X=32-4=28$，低六位为 \code{011100}。反向遍历操作后的 VMA 链表，重建覆盖位图，逐位对照 $M'$。实现检查区间关系，参照答案只做位运算，避免把同一段分支代码原样复制为期望值。
+
+\begin{lstlisting}
+[matrix] masks=64 cuts=21 cases=1344
+\end{lstlisting}
+
+单比位图仍可能漏掉错误。两条重叠记录在按位或之后可以产生正确覆盖集合。因此探针还验证各段起点不小于上一段终点、起点小于终点、终点未越过窗口、属性保持。1344 个用例检查的是对照实现的区间运算。真正安装和撤销三个物理映射的，是前面两条 \code{hole} 实验。这两类证据不能互相替代。
+
+\subsection{匿名页的算法还差哪些工程约束}
+
+先考虑文件映射。若原 VMA 从文件的第 20 页开始，内存覆盖 $[100,110)$，现在删掉 $[103,106)$。右段从虚拟第 106 页开始，应该读文件的第 $20+(106-100)=26$ 页。只复制权限和文件对象指针会把右段错误地重新接到文件第 20 页。对照 \code{lesson-16} 的 \code{mm\_munmap}，查找 \code{vm\_pgoff}。分裂和截去前缀时都要计算相对原起点的距离，截去后缀则不需要改变文件起始偏移。
+
+再考虑失败原子性。一次删除反而可能需要额外分配描述符。若删除区间严格落在单个 VMA 内部，结果从一段变成两段。实验假定小对象分配成功。实际设计可以先在锁保护或版本复查下确定所需的分裂资源，预留足够节点，再提交修改。如果在拆掉叶映射后才发现右段描述符无法分配，返回失败时就必须说明旧内容和原区间是否还能恢复。对照 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/mm/mmap.c}{do\_vmi\_align\_munmap}，阅读分裂、从索引中分离目标区间与后续撤销的先后关系。
+
+最后考虑并行执行。对照探针只操作从未装入 \code{satp} 的私有页表，所以没有另一颗核正靠旧翻译访问这些页。推广到共享地址空间时，必须先阻止后续缺页依据旧 VMA 重新建页，再清除叶项并保留旧页引用，等待所需的本地与远程失效完成，最后才允许物理页回到可分配集合。页表锁能串行化软件修改，却不会让已缓存翻译的 hart 每次访问都来获取这把锁。
+
+\begin{labbox}{反向设计一个测试}
+若只检查删除位置不可访问，把三页全删掉也能得到正确答案。实验还必须验证左右标记。若只看左右标记，完全没有删除任何页也能通过。若只查三个 PTE，原版的覆盖记录问题又会漏掉。把“内容仍在”“映射已撤”“以后不能按原记录重建”分别转化为断言，才能让一次局部撤销的约定明确可检验。
+\end{labbox}

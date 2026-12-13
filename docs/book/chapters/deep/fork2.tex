@@ -1,0 +1,118 @@
+\section{把父子进程的时序固定下来}
+\subsection{一次系统调用，为什么能走向两个分支}
+平时写 C 时，你可能会调用 \code{fork()}，用返回值区分父子。这里的用户程序没有 C 库，在两个系统上分别按各自的约定发起请求。打开 \code{fork.S}，从标签 \code{before\_fork} 往下读。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=54,lastline=67,caption={成功时正数留给父进程，零留给子进程}]{../labs/fork/fork.S}
+\end{minipage}\par
+
+
+对 miniOS，调用号 6 进入 \code{kernel/proc/syscall.cpp} 的 \code{SYS\_FORK}。分发器在处理请求前已经把保存帧中的 \code{sepc} 向前推过了 \code{ecall}。\code{sched::fork\_current\_task} 得到的是这份已更新的帧。复制后，两个执行流从同一个 \code{bltz} 开始，都不会重新发起创建请求。
+
+Linux 版本使用 \href{https://github.com/torvalds/linux/blob/v6.6/include/uapi/asm-generic/unistd.h\#L534}{RV64 的原始 clone 调用号 220}。第一个参数只设置子进程退出通知信号 \code{SIGCHLD}，没有设置共享地址空间的 \code{CLONE\_VM}。没有提供另外的用户栈。这里使用的是系统调用寄存器约定，不能把 C 库中以回调函数和栈指针开头的接口直接照搬过来。标志与退出信号怎样拆开可查 \href{https://github.com/torvalds/linux/blob/v6.6/kernel/fork.c\#L2839}{clone 入口}。
+
+
+\begin{pitfallbox}{相同的整数在本章出现了两次}
+A 里最初的数字 17 是我们选的测试数据，传给 Linux 的 17 是此 ABI 的退出通知信号。前者在数据页，后者在调用时的 \code{a0} 中。修改测试数据时要同时调整用户校验和脚本期望，不能全局替换所有 17。
+\end{pitfallbox}
+
+
+\subsection{把一个返回值拆成两份保存帧}
+看 \code{kernel/sched/sched.cpp}。父任务正处在一次系统调用中，它有内核栈，也有进入内核时保存的用户寄存器。创建子任务时，新任务需要自己的内核栈和能恢复到用户态的现场。两份保存帧的硬件格式相同，所在的内核栈却已经不同。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode] (a) at (0,0) {父任务进入系统调用};
+\node[graynode] (b) at (5,0) {推进保存的 sepc};
+\node[usernode] (c) at (10,1.3) {父帧 a0 为子 PID};
+\node[usernode] (d) at (10,-1.3) {子帧 a0 为 0};
+\node[warnnode] (e) at (15,0) {同一条分支指令};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--node[above,sloped]{父调用返回}(c);
+\draw[vecarrow] (b)--node[below,sloped]{复制并改写}(d);
+\draw[vecarrow] (c)--(e);
+\draw[vecarrow] (d)--(e);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+子任务先取得 \code{mm\_clone\_cow} 产生的新地址空间。任务创建代码设置新的 PID、父 PID 和任务状态，为新任务分配内核栈，在栈顶以下留出一个 \code{TrapFrame}。随后复制父帧，把子帧的 \code{regs[10]} 改成零。RV64 的 x10 就是 \code{a0}。调度上下文的 \code{ra} 指向 \code{ret\_from\_fork\_trampoline}，\code{sp} 指向这份帧。
+
+父进程在原先的系统调用路径上得到子 PID。子进程第一次被选中时，经跳板进入恢复路径。\code{beqz a0,child} 因而能在完全相同的代码地址上做出两种选择。这个过程并不需要复制父进程正在执行的整条 C++ 内核调用栈。
+
+\paragraph{检查一个容易混淆的地址}
+\code{child\_tf} 是内核使用的帧地址。保存在这份帧里的用户 \code{sp} 是另一个数，子进程可以继承与父进程相同的用户虚拟栈地址。内核栈分离、用户 VA 相同、用户数据页暂时共享，三件事可以同时成立。
+
+\subsection{不用延时猜谁先执行}
+父子哪个先得到 CPU 并不确定。若把父进程的写入放在一个固定长度的忙等之后，即使跑一百轮结果相同，也没有建立“子进程已经退出”这个前提。本实验用等待返回和退出码建立顺序。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=68,lastline=95,caption={两个客体各自等待同一个子进程，再检查父页并执行写入}]{../labs/fork/fork.S}
+\end{minipage}\par
+
+
+miniOS 的 \code{wait\_pid} 直接交回退出码 55。Linux 的 \href{https://github.com/torvalds/linux/blob/v6.6/include/uapi/asm-generic/unistd.h\#L596}{wait4 调用号为 260}，成功时 \code{a0} 返回被回收的 PID。退出状态通过用户指针写回。本例要求正常退出且退出码完整匹配，因此检查状态字是否等于 $55\ll8$，也就是 \code{0x3700}。保存 PID 的 \code{s3} 和保存状态的内存各有用途。
+
+等待出错时，程序不会继续用错误前提执行检查。若子进程发现数据不符，就用 9 退出，父进程在正常等待到它之后仍然会报告失败。这个分支把“等到了一个子进程”和“子进程验证通过”分成了两个判断。
+
+\subsection{只改一条目标操作，建立只读对照}
+\code{--child read} 会在编译用户程序时定义 \code{READ\_ONLY}。子进程首先读取 A 并检查初值。然后在标签 \code{child\_write} 处执行一条载入或一条存储，之后在同一个标签 \code{child\_done} 检查结果。两个版本共用停点名，便于脚本比较。
+
+
+\par\noindent\begin{minipage}{\linewidth}
+\lstinputlisting[language=RISCV,firstline=109,lastline=135,caption={先验证旧值，再根据编译开关选择目标操作}]{../labs/fork/fork.S}
+\end{minipage}\par
+
+
+读版本在 \code{child\_write} 处保留的 \code{t0} 仍为 17，写版本已经换成 51。两个版本共享后面的比较。接着检查 A 页内的 85，再检查 B 页的 34。所有比较通过才用 55 退出。
+
+这里有两个有意留下的细节。第一，\code{child\_write} 是目标操作之前，却不是子进程第一次观察 A 之前，前面已经有一条 \code{ld}。分析 A 位时必须记住它。第二，子进程直到 \code{child\_done} 之后才读取 B。脚本可以借这段间隔判断内核在创建子页表时有没有保留“访问过”的标志。
+
+
+\begin{labbox}{一条不会触碰用户栈的测试}
+程序没有 C 函数序言。\code{call} 写返回地址寄存器，叶子辅助过程也没有在用户栈上保存局部变量。仍不能由此推出整个进程只产生两页缺页。Linux 的参数区和状态字在另外的可写段，程序本身也要取指。实验必须继续按目标 PC 和地址过滤。
+\end{labbox}
+
+
+\subsection{五个停点如何形成一个偏序}
+不管父进程先在等待里睡下，还是子进程先跑完，只要本次检查通过，下列目标停点的顺序就固定。这里把父进程进入等待和退出等待画成两个不同的位置。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (f) at (0,0) {\code{before\_fork}};
+\node[kernnode] (w) at (4,1.25) {父进程等待};
+\node[usernode] (a) at (4,-1.25) {\code{child\_write}};
+\node[usernode] (b) at (8.2,-1.25) {\code{child\_done}};
+\node[graynode] (c) at (12.2,-1.25) {子进程退出};
+\node[kernnode] (r) at (12.2,1.25) {等待成功};
+\node[warnnode] (p) at (12.2,3) {\code{parent\_write}};
+\node[warnnode] (q) at (7,3) {\code{parent\_done}};
+\draw[vecarrow] (f)--(w);
+\draw[vecarrow] (f)--(a);
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--(c);
+\draw[vecarrow] (c)--(r);
+\draw[vecarrow] (w)--(r);
+\draw[vecarrow] (r)--(p);
+\draw[vecarrow] (p)--(q);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+图中没有从“父进程等待”到 \code{child\_write} 的边，也没有反向的边。两者可以交换。等待成功则必须晚于子进程退出。于是脚本可以依次只安装一个断点，在每个目标处停下，再移除并换到下一个。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+位置 & 如果脚本只看这一次，会漏掉什么 \\
+\midrule
+\code{before\_fork} & 只知道原来的数据和权限，还没有子页表 \\
+\code{child\_write} & 可以看初始共享关系，不能确认写后是否正确分离 \\
+\code{child\_done} & 可以看两个版本并存，不能确认回收后父进程会不会额外复制 \\
+\code{parent\_write} & 子地址空间可能已经释放，不能再按旧根重读 \\
+\code{parent\_done} & 只知道父进程最终内容，无法反推出最初在哪一步分离 \\
+\bottomrule
+\end{tabularx}
+\end{center}

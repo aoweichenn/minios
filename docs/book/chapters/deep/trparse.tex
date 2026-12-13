@@ -1,0 +1,53 @@
+\section{两条长度检查，差一个字符}
+
+Shell 的 \code{MAX\_LINE} 为 256。保存 C 字符串要给结尾零留一个字节，所以最多能表示 255 个有效字节。试把一行编辑到 254 字节，再分成两个动作。第一轮在行尾追加一个 y。第二轮重新输入同样的 254 字节，按 Ctrl-B 左移一列，再插入 y。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=Python]
+line(b"echo " + b"x"*249 + b"y", b"x"*249 + b"y")
+line(b"echo " + b"x"*249 + b"\x02y", b"x"*249)
+\end{lstlisting}
+\end{minipage}\par
+
+两条期望结果都通过了。第一条命令输出 250 字节，第二条只输出 249 字节。行长度加上命令前缀的五个字节后分别为 255 和 254。先确认软件接收环没有装满，再检查以下两个布尔表达式。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+// run_interactive: printable character
+if (ch >= 32 && ch < 127 && g_len + 1 < MAX_LINE) {
+    // append directly or call insert_str_at_cursor
+}
+// insert_str_at_cursor
+if (slen == 0 || g_len + slen >= MAX_LINE - 1) return;
+\end{lstlisting}
+\end{minipage}\par
+
+当 $254+1=255$ 时，外层允许通过。行尾路径直接写末尾和终止零。中间插入路径却在助手函数中命中 $255\ge255$，原样返回。若要统一规则，先约定 $0\le\texttt{cursor}\le\texttt{len}<256$，可写数据空间为 $255-\texttt{len}$。让两个分支都检查请求长度是否超过这个余量，多字符补全也能使用同一判断。再给调用者一个成功标志，以免前缀未插入却接着追加分隔符。
+
+这一套编辑器只把 32 至 126 之间的值作为可打印输入处理。提示文字能打印中文或箭头，不代表用户可以用同样的方式输入多字节字符。更一般的编辑器还要区分字节偏移、可编辑字符边界和屏幕列宽。本章用单行 ASCII 限定了这三种单位相等的范围。
+
+\subsection{命令分隔要在去掉引号之前做}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+echo "A; B">/tmp/s13;echo C>>/tmp/s13;cat /tmp/s13
+\end{lstlisting}
+\end{minipage}\par
+
+这条输入把分号放在两种环境里。\code{exec\_line} 复制输入后维护单引号和双引号两个状态。扫描到 A 后面的分号时还在双引号中，它属于正文。扫描到文件名后面的分号，两个状态都为假，才能把第一段交给 \code{parse\_single\_cmd}。先去掉引号再按分号拆分，会丢失这条边界信息。
+
+分词器用读指针 \code{p} 和写指针 \code{dst} 在同一数组里压紧去掉引号后的词。引号让写位置落在读位置之前，写入终止零不会覆盖紧接着的重定向符。第二段的 C 没有引号，两个指针恰好在第一个大于号相遇。代码在写零之前先保存 \code{hit\_redir}。如果 \code{dst == p}，就直接越过被覆盖的符号，再看下一字节是否也是大于号。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+分段 & 标志 & 文件内容，换行以 LF 书写 \\
+\midrule
+第一次 echo & \code{O\_TRUNC} & A、分号、空格、B、LF \\
+第二次 echo & \code{O\_APPEND} & 保留前五字节，再添加 C、LF \\
+最后一次 cat & 只读 & 文件共七字节，按两行输出 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+重定向由本课的 \code{echo} 分支显式打开文件并写入。参数解析能辨认目标文件名，并不代表每个命令都接入了统一的标准输出重定向。此处进一步区分换行的表示。文件中存的是一个 LF，串口 \code{putc} 发送 LF 前又补发一个 CR。实验按串口记录比较 \code{A; B} 与 C 之间的 CR、LF，同时把最后一组换行作为输出边界。

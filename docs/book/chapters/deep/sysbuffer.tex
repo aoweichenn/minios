@@ -1,0 +1,133 @@
+\section{一次 513 字节的 write，为何在内核里又陷入一次}
+\label{sec:sysbuffer}
+
+进程调用 \code{write(1,p,513)}。进入系统调用时，异常原因是 8。执行到一半，处理器又报告原因 13，\code{stval} 是一个用户地址，\code{sepc} 却位于内核代码段。最终用户程序拿到了成功返回值 513。这三件事可以同时发生吗？先沿用户代码把参数摆到寄存器里，再从两个陷入帧里寻找答案。
+
+\subsection{从包装函数到陷入帧}
+
+\code{user/syscall\_user.hpp} 中，\code{write} 最终进入一个三参数封装。这里将固定寄存器声明与内联汇编放在一起看。\code{nr} 是系统调用号，另外三个参数是本课约定的整数或指针值。
+
+\begin{lstlisting}[language=C++]
+register uint64_t r_a0 asm("a0") = a0;
+register uint64_t r_a1 asm("a1") = a1;
+register uint64_t r_a2 asm("a2") = a2;
+register uint64_t r_a7 asm("a7") = nr;
+asm volatile("ecall"
+             : "+r"(r_a0)
+             : "r"(r_a1), "r"(r_a2), "r"(r_a7)
+             : "memory");
+return static_cast<int64_t>(r_a0);
+\end{lstlisting}
+
+把这段声明看成编译器与汇编边界的约定。\code{+r} 说明同一个操作数在执行前提供输入，执行后产生输出。此处 \code{a0} 进入时是文件描述符，回来时变成写入长度。若只把它声明成输入，编译器没有理由知道这条汇编会产生一个新的返回值。\code{memory} 告诉编译器这条语句可能读写没有逐一列出的内存，例如由 \code{a1} 指向的缓冲区。它本身不发出跨核同步指令。另一个方向也要核对，内核返回路径应保留包装函数没有声明会破坏的寄存器。
+
+这套编号是本项目约定。本课 \code{SYS\_WRITE=1}，\code{SYS\_GETPID=5}，\code{SYS\_FORK=6}。即使参数使用同名寄存器，也不能据此把另一套操作系统的调用号或错误码解释直接搬过来。头文件还声明了 \code{SYS\_READ=2}，本标签的 \code{dispatch} 却没有对应的 \code{case}。判断功能是否可用时，至少要追到实际分发分支。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+字段 & 帧内偏移 & 实测值 & 解释\\
+\midrule
+\code{a7} & 136 & \code{1} & 选择串口写路径。\\
+\code{a0} & 80 & \code{1} & 目标为标准输出。\\
+\code{a1} & 88 & \code{50000ed4} & 起点距下一个页边界 300 字节。\\
+\code{a2} & 96 & \code{201} & 长度用十六进制打印，折合 513。\\
+\code{sepc} & 264 & \code{400000ca} & 用户程序里发起调用的指令。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{dispatch} 的第一步是给保存在外层帧里的 \code{sepc} 加 4。按照 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/machine.adoc}{RISC-V 的 ECALL 异常规则}，陷入时记录的是这条指令自己的地址。本次 \code{ecall} 只应提交一遍，所以返回地址应为 \code{0x400000ce}。此时真正的复制还没有开始。若复制中途再次陷入，内层会有自己的 \code{sepc}，两者各自决定一段控制流。
+
+\subsection{先按缓冲区分块，再按页边界拆开}
+
+用户程序申请 8192 字节匿名读写区，只填充第一页末尾的 300 字节，内容为重复的小写字母。第二页从未访问。\code{SYS\_WRITE} 用栈上 \code{char kbuf[256]} 暂存数据，每次最多复制 256 字节。先按 256 拆，得到 $256+256+1$。再把每块和两张用户页求交。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[x=0.024cm,y=1cm,font=\small]
+\fill[SoftBlue] (0,1.35) rectangle (300,2.2);
+\fill[SoftAmber] (300,1.35) rectangle (513,2.2);
+\draw[draw=NavyMid] (0,1.35) rectangle (513,2.2);
+\node at (150,1.775) {已经写入的 300 字节};
+\node at (406,1.775) {首次读取的 213 字节};
+\fill[SoftGreen] (0,0) rectangle (256,.85);
+\fill[SoftBlue] (256,0) rectangle (512,.85);
+\draw[draw=NavyMid] (0,0) rectangle (513,.85);
+\draw[draw=NavyMid] (256,0)--(256,.85);
+\draw[draw=NavyMid] (512,0)--(512,.85);
+\draw[draw=DarkRed,dashed,thick] (300,-.14)--(300,2.4);
+\node at (128,.425) {第一块 256};
+\node at (406,.425) {第二块 $44+212$};
+\node[anchor=east,font=\scriptsize] at (0,1.775) {按页};
+\node[anchor=east,font=\scriptsize] at (0,.425) {按块};
+\node[above] at (300,2.4) {\code{0x50001000}};
+\draw[vecarrow] (467,-.47)--(512.5,0);
+\node[anchor=east] at (467,-.47) {第三块仅一个字节};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第一块从 \code{0x50000ed4} 到 \code{0x50000fd4} 之前，完全在第一页里。第二块从 \code{0x50000fd4} 开始，还有 \code{0x2c} 即 44 字节留在第一页，第 45 个字节触及 \code{0x50001000}。最后一块从 \code{0x500010d4} 开始，只取一个字节。以下记录省略了穿插在日志之间的用户输出。
+
+\begin{lstlisting}
+[chunk] va=50000ed4 len=256 sum_after=0
+[pf0] cause=13 s=1 sum=1 depth=2 pc=8020158a va=50001000
+[pf1] cause=13 s=1 sum=1 depth=2 pc=8020158a va=50001000
+[chunk] va=50000fd4 len=256 sum_after=0
+[chunk] va=500010d4 len=1   sum_after=0
+[out] pid=2 nr=1 pc=400000ce ret=513 depth=1
+\end{lstlisting}
+
+\code{chunk} 的观察点在 \code{copy\_from\_user} 成功之后、把本块逐字节送入串口之前。故障发生在第二块内部，已经拷进 \code{kbuf} 的 44 字节还没有被第二轮串口循环消费。脚本除了比对长度，还检查每个日志标记之后实际输出的字节。第一块 256 个字母，第二块 44 个字母和 212 个零，第三块 1 个零。终端肉眼看不见零字节，不能靠数屏幕上的字符验收这条路径。
+
+\subsection{按地址画出同一张内核栈上的两个陷入帧}
+
+当外层 \code{ecall} 把处理器带入 S 态时，入口从每核块取得内核栈顶。内层缺页发生时它已经在内核栈上，必须在当前 \code{sp} 的下方继续压栈。若又从栈顶开始，就会覆盖正在等返回值的外层现场。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+区域 & 起点 & 结束位置（不含） & 字节数及用途\\
+\midrule
+外层帧 & \code{87e57ee0} & \code{87e58000} & 288，保存用户态寄存器。\\
+活动调用链 & \code{87e57d20} & \code{87e57ee0} & 448，包含复制路径正在使用的栈空间。\\
+内层帧 & \code{87e57c00} & \code{87e57d20} & 288，保存内核复制现场。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+从内核栈顶到内层帧底共 $288+448+288=1024$ 字节。此处的 448 是按两个实测地址相减得到的，不能把它全部解释成 \code{kbuf}。内层 C++ 缺页处理器还会继续向低地址使用栈。这个 1024 同样不能当作本次系统调用的最大栈深。
+
+外层帧内 \code{regs[2]} 是用户栈指针，内层帧中同一偏移存的却是 \code{0x87e57d20}。内层 \code{sstatus.SPP=1}，表示出现这次异常前执行在 S 态。脚本按这一位选择反汇编文件，在 \code{build/kernel.elf} 里找到以下指令。
+
+\begin{lstlisting}[language=RISCV]
+8020158a: 0005c703   lbu a4, 0(a1)
+\end{lstlisting}
+
+指令从 \code{a1} 指向的位置读一个无符号字节，正好与 \code{kernel/lib/string.cpp} 中逐字节复制循环的读操作相符。此刻内层的 \code{a1} 已经推进到第二页的开头，外层帧的 \code{a1} 仍是原始请求起点。不能从外层参数直接读出是哪一次加载触发异常。\code{stval} 给出故障虚拟地址，内层 \code{sepc} 给出做这次访问的代码地址。
+
+\subsection{权限允许，为什么还会缺页}
+
+\code{UserAccessGuard} 在构造时置位 \code{sstatus.SUM}，析构时清除。本次内层帧显示 \code{SUM=1}。对照 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/priv/supervisor.adoc}{特权架构对 SUM 的定义}，这允许 S 态在满足页权限等其他条件时访问用户页的数据。它不会凭空创建一张缺失的页，也不授予 S 态执行用户页指令的权限。
+
+本次 \code{do\_page\_fault} 能在当前进程的 VMA 中找到第二页，读取前 PTE 不存在，于是分配清零页、建立映射并使本地翻译失效。\code{pf1} 中 \code{pte=21f908d7}、\code{refs=1}。内层 \code{sepc} 没有前进。返回 S 态重新执行 \code{lbu}，这次读到零，复制循环可以继续。\code{copy\_from\_user} 返回时局部守卫析构，三条 \code{chunk} 行都观察到 \code{sum\_after=0}。直到最后写完，外层帧的 \code{regs[10]} 才被替换为 513。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+检查项 & 本次结论 & 单独满足这一项还欠什么\\
+\midrule
+用户数值区间 & 整个分块位于用户窗口内 & 不能说明这个地址已经登记。\\
+VMA & 第二页在申请的范围中 & 不能说明已有页框。\\
+SUM & 复制时为 1 & 不能替代叶项中的权限。\\
+PTE & 补页后有效 & 重试还要求保留正确的指令及寄存器。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+本课的范围检查会处理长度为零、起点越界和加法回绕。它没有给任意一次不可修复的内核加载提供通用错误返回。看 \code{trap.cpp}，内核来源的缺页若无法由 \code{do\_page\_fault} 解决，会走内核错误路径。再看守卫本身，它退出时无条件清位，适合进入前 SUM 为零的这段非嵌套复制。若外层本来就需要保持 SUM，内层离开时应恢复先前状态。对照 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/include/asm/uaccess.h}{uaccess.h} 与 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/kernel/entry.S}{entry.S}，分别找访问开关和异常入口对保存状态的处理。权限控制、出错恢复和复制完成量是三个独立的接口问题。
+
+\begin{labbox}{换两个边界参数}
+实验还用同一段已登记缓冲区调用两次 \code{write}。长度为零时没有进入分块循环，返回 0。长度为 4097 时被本课单次请求的 4096 字节限制拒绝，返回 $-1$。这两个请求都不应产生 \code{chunk} 记录。再运行 \code{python3 scripts/book\_user.py boundary}，只把启动代码里的 8192 改为 8176。父进程的 \code{demand} 从 3 降到 2。第二块里的内层缺页仍然发生，消失的是写第三张栈页的那次缺页。
+\end{labbox}

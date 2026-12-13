@@ -1,0 +1,35 @@
+\section{把 32 位序号的零点放到消息中间}
+
+在第 9 章的简单回环请求里，普通整数比较和序号比较很容易给出同样的答案。现在把起点搬到 \code{0xfffffffa}，也就是距离 $2^{32}$ 只差六个位置。目标字节串为 \code{abcdefghijkl}。从 a 到 f 正好用掉末尾六个序号，g 从零重新开始。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+offset    0  1  2  3  4  5 |  6  7  8  9 10 11 | 12  13
+sequence fa fb fc fd fe ff | 00 01 02 03 04 05 | 06  07
+payload   a  b  c  d  e  f |  g  h  i  j  k  l | FIN next
+\end{lstlisting}
+\end{minipage}\par
+
+上面第二行只显示序号最低字节。竖线左侧高 24 位全为一，右侧高位全为零。\code{tcp} 先建立连接，再在单核空队列的受控现场把主动端未确认起点与接收端期待序号同时设成这个值。把主动端下次发送位置设置为起点加 13，表示十二个数据字节和一个 FIN 的序号空间。接下来直接调用本课的组段函数安排次序。此组没有让 \code{sock\_send} 安排发送顺序，也没有加入合成的重传条目。
+
+\subsection{算差以后再解释符号位}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+inline bool seq_lt(u32 a, u32 b) {
+    return static_cast<i32>(a - b) < 0;
+}
+\end{lstlisting}
+\end{minipage}\par
+
+先在 32 位无符号域中做减法，结果模 $2^{32}$，再按本项目的有符号 32 位类型解释。若 $a=2$、$b=\texttt{0xfffffffa}$，差为 8。虽然普通无符号比较会认为 2 小得多，但沿序号前进八步确实会到达 2。反向计算，差为 \code{0xfffffff8}，解释为 $-8$。
+
+同理判断一个区间 $[S,E)$ 是否含有当前期待位置 $R$，本课写成 \code{seq\_le(S,R)} 且 \code{seq\_gt(E,R)}。一段从 \code{0xfffffffe} 开始的六字节数据，端点是 4。只要当前 $R$ 为零，第一项比较给出 $-2$，第二项比较给出 4，说明应该从段内偏移 2 开始取值。
+
+\begin{pitfallbox}{为什么要先把比较范围限制在半圈以内}
+若两个数恰好相隔 \code{0x80000000}，正向和反向做无符号减法都会得到同一位模式。转换后两边都是负数，不能得到一个通常意义上的全序。这里比较的是同一条连接上相距很近的序号。切换连接、跨越很长时间或给任意 32 位数组排序时，不能直接把这两个内联函数当通用比较器。
+\end{pitfallbox}
+
+\subsection{确认号带的是下一个位置}
+
+期待序号从起点前进到 7 时，已确认距离按无符号差计算为 $7-\texttt{0xfffffffa}\equiv13\pmod{2^{32}}$。最终用户只读到十二个字节，多出来的那个位置是 FIN。若把确认号理解为最后一个已经收到的字节，整条推导从握手阶段开始就会偏一。

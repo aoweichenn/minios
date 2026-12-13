@@ -1,0 +1,31 @@
+\section{看见新映射与取到新指令是两个问题}
+
+回到一次具体的页框复用。某个物理页先前装过别的程序，装载器通过数据存储指令把新的 \code{hello} 入口写进去。发生了两种改变。页表告诉硬件 \code{0x40000000} 现在对应哪张物理页。内存里的内容则决定从那一页取到的第一条指令是什么。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=3.2cm] (a) at (0,1) {写入 PTE\\建立新的翻译关系};
+\node[hwboxnode,text width=3.15cm] (b) at (5,1) {本核地址翻译同步\\\code{sfence.vma}};
+\node[kernnode,text width=3.2cm] (c) at (0,-1) {写入代码字节\\数据存储完成};
+\node[hwboxnode,text width=3.15cm] (d) at (5,-1) {本核指令流同步\\\code{fence.i}};
+\node[usernode,text width=2.85cm] (e) at (10,0) {从新入口\\执行预期的指令};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (c)--(d);
+\draw[vecarrow] (b.east)--(e.west);
+\draw[vecarrow] (d.east)--(e.west);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+上图列的是需要论证的两个条件。第 15 课的 \code{do\_execve} 明确执行上面那条栅栏。检查装载和用户返回的源码，没有看到独立的 \code{fence.i} 步骤。此前逐字节比较通过，证明的是沿数据读取路径能看到正确内容。QEMU 也成功执行了问候程序。这两条证据都无法替另一种硬件实现承诺指令取值的一致性。
+
+\subsection{把执行者从核 0 换到核 1}
+
+按 \href{https://github.com/riscv/riscv-isa-manual/blob/main/src/unpriv/zifencei.adoc}{RISC-V Zifencei 的约定}，本地指令同步作用于执行这条指令的 hart。设核 0 装载代码后做了本地同步，任务随后迁移到核 1。核 1 的指令获取还需要自己的同步保证。讨论跨核发布时还要约束数据写入与通知远端的先后顺序。
+
+\begin{linuxbox}{Linux 6.6 如何避免每次都打断全部 CPU}
+沿 RISC-V 的 \href{https://github.com/torvalds/linux/blob/v6.6/arch/riscv/mm/cacheflush.c\#L36}{flush\_icache\_mm} 阅读。先在该 mm 的掩码里标记需要同步的核，处理本核并清掉自己的位。对其他正在使用该地址空间的核，代码根据条件选择远程同步方式。其余核可以把工作推迟到以后运行该 mm 之前。这里需要记住的是一个地址空间在哪些核上仍有未完成的同步，光给任务保存一个布尔值很难回答这个问题。
+\end{linuxbox}
+
+若要验证移植，应同时记录写入核、第一次取指核、迁移时间和同步完成点。只在一个仿真核上重复启动几千次，也没有覆盖上述跨核次序。

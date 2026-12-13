@@ -1,0 +1,22 @@
+\subsection{先读后写，谁多承担了两次异常}
+把 \code{--sv39} 单独打开，保持直接写的程序。再增加 \code{--read-first}，保留相同 CPU 设置。这样，程序的改变和处理器能力的改变可以分开检查。第一轮的对照实测两边的三次写仍为 $1,0,1$。第二轮打开 \code{read39.txt}，按各自的符号找到五个位置。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l r r X}
+\toprule
+目标指令 & miniOS & Linux & 观察后的问题 \\
+\midrule
+\code{load\_a} & 1 & 1 & 两个客体都读到零，页是否可写？ \\
+\code{load\_b} & 1 & 1 & 两个零来自同一个物理位置吗？ \\
+\code{first} & 0 & 1 & 已经读过，为何写 A 仍缺页？ \\
+\code{repeat} & 0 & 0 & 可写状态是否在第一次写后保留？ \\
+\code{second} & 0 & 1 & 对 A 的处理有没有改变 B 的权限？ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\code{load\_b} 停点是第一处关键证据。miniOS 的 A 已经指向 \code{0x808bb000}，权限为 rw。Linux 的 A 指向 \code{0x81fcc000}，权限为 ro。两个页首都为零。用户 VMA 允许读写，当前页表可以暂时只给读。权限较窄会迫使后续写入重新进入内核，后者由此获得一次建立私有副本的机会。
+
+
+\begin{labbox}{先给出一个可被推翻的解释}
+假设 Linux 在第一次读时已经分配了两张独立的零页，只是给每张都设成只读。这个解释与上表的五个计数完全兼容。下一步只需在第二次读完且第一次写尚未执行时，对比两个物理页号。不同页号支持这个解释，相同页号就足以推翻它。
+\end{labbox}

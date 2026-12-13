@@ -1,0 +1,110 @@
+\section{第 256 条映射为什么分成 127 和 129}
+
+编号从零开始，第 255 个映射的逻辑号是 $2\times254=508$。这时块 57 刚好装满。第 256 个映射的逻辑号是 510。有人预期分裂后左右各 128 项，这个猜想可以通过读盘检验。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u16 mid = eb->eh.entries / 2;
+u16 right_cnt = static_cast<u16>(eb->eh.entries - mid);
+memcpy(right->extents, &eb->extents[mid],
+       right_cnt * sizeof(MiniExtent));
+right->eh.entries = right_cnt;
+eb->eh.entries = mid;
+\end{lstlisting}
+\end{minipage}\par
+
+代码切的是原来 255 项的数组。整数除法使 \code{mid} 为 127，原来下标 127 对应的逻辑号为 254。左边留下逻辑号 0 到 252 的偶数，共 127 项。右边先拿到 254 到 508 的 128 项，再加入 510，所以是 129。若最后补进来的映射落在分界左侧，分配才有可能变成 128 和 128。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,minimum width=6cm] (root) at (0,3.2) {inode 2，depth = 1，entries = 2};
+\node[hwboxnode,minimum width=5.2cm] (l) at (-3.8,1.55) {键 0，块 57，127 项};
+\node[hwboxnode,minimum width=5.2cm] (r) at (3.8,1.55) {键 254，块 309，129 项};
+\node[usernode,minimum width=5.2cm] (ll) at (-3.8,0) {0、2、4、…、250、252};
+\node[usernode,minimum width=5.2cm] (rr) at (3.8,0) {254、256、…、508、510};
+\node[graynode] (a) at (-3.8,-1.55) {252 映射到 179};
+\node[graynode] (b) at (3.8,-1.55) {254 映射到 180};
+\draw[vecarrow] (root)--(l);\draw[vecarrow] (root)--(r);
+\draw[vecarrow] (l)--(ll);\draw[vecarrow] (r)--(rr);
+\draw[vecarrow] (ll)--(a);\draw[vecarrow] (rr)--(b);
+\node[align=center] at (0,-1.55) {253 是洞};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{在边界两侧做三次查找}
+
+\code{extent\_lookup\_locked} 先挑起始键不大于目标号的最右一项。根只有四个槽，按顺序比较即可。找到目标叶子之后才读取它，在有效区间内用二分查找。下面每一行都可以由主机端读出的两个叶子独立核对。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r X@{}}
+\toprule
+逻辑号 & 选中键 & 叶子块 & 在叶子里的结果 \\
+\midrule
+252 & 0 & 57 & 最后一条有效映射，正文在 179 \\
+253 & 0 & 57 & 刚好越过左叶最后一项的排他终点，返回无映射 \\
+254 & 254 & 309 & 右叶第一项，正文在 180 \\
+255 & 254 & 309 & 在两项之间，仍是洞 \\
+510 & 254 & 309 & 末项，正文在 308 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+尤其要看逻辑 253。根级选择只说明它应当在哪里找，并不意味着这里一定有数据。已拆开的左叶缓冲区尾部还可能留着搬走的旧字节。读取时只用 \code{entries} 指出的有效前缀，不能用容量 255 作为搜索上界去遍历整页。
+
+\subsection{重启后怎样检验整个文件}
+
+实验把第 $i$ 张实际写入页填成 $1+(i\bmod251)$，不使用零作为正文图案。末尾写的是逻辑 510，文件范围因此有 511 页。其中数据 256 页，洞 255 页。按文件长度应读到 $511\times4096=2{,}093{,}056$ 字节。若只数实际数据块则恰好是 1 MiB。除此之外还有两个外部叶子块和根目录的一块，组位图应显示总共占去 259 个数据区位置。
+
+主机解析器核对根的两个键、叶子有效项数和每一个逻辑号，按逻辑顺序重组文件，未映射的位置填零。随后另开一个 QEMU 进程挂载同一张盘，通过正常 \code{fs::read} 读取全部 511 页，每页检查 4,096 个位置，再多读一次确认 EOF。主机镜像解析与新内核的读路径分别作证。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+leaves [(0, 57, 127), (254, 309, 129)]
+reboot verified=256 holes=255
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{pitfallbox}{四个根索引乘 255 能保证写 1,020 段吗}
+那是四个叶子全部装满时的结构容量。若始终按逻辑号递增、每次都不能合并，分裂总发生在最右叶。每次都会把有 127 项的左叶留在身后。三次叶子分裂之后，最右叶再装满时总数为 $3\times127+255=636$。下一段若仍须分裂，根上已没有第五个位置。本课代码在该分支返回失败。下面用第二张盘检查这个推导。
+\end{pitfallbox}
+
+\subsection{第 637 次写入，究竟是哪里满了}
+
+第二张盘仍为 4 MiB，仍写同名文件，保持两次写入之间相隔一个洞。第 256 项刚插入时，右叶有 129 项。再来 126 项它就满了，所以下一次分裂出现在第 $256+126+1=383$ 项。重复一次，得到第 510 项。再添 126 项，根的四个名额和最后一片叶子的空间都已用尽。
+
+\begin{lstlisting}
+n=383 depth=1 entries=3 splits=3
+n=510 depth=1 entries=4 splits=4
+n=636 depth=1 entries=4 splits=4
+rejected=637 free=331->330 memory=1273 disk=1271
+reboot verified=636 holes=635
+\end{lstlisting}
+
+主机在关机后打印的四个三元组按“最小逻辑号、叶子物理块号、有效项数”排列。第一个键为零。第二个键 254 来自 127 个间隔写入，后两个同理。已经封存在前三个叶子里的空位共有 $3\times(255-127)=384$ 个。算法只按键选择最右孩子，没有先向左边的兄弟移动一部分条目的步骤。
+
+\begin{center}\small
+\begin{tabular}{@{}r r r r r@{}}
+\toprule
+最小逻辑号 & 叶子块 & 项数 & 最大逻辑号 & 空位 \\
+\midrule
+0 & 57 & 127 & 252 & 128 \\
+254 & 309 & 127 & 506 & 128 \\
+508 & 437 & 127 & 760 & 128 \\
+762 & 565 & 255 & 1,270 & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{为什么写入返回一整页}
+第 637 次定位到逻辑页 1,272。页缓存收下数据，文件偏移随之到达第 1,273 页的起点，内存 inode 的长度同步增长。这个阶段还没尝试扩大磁盘上的树。直到 \code{fsync} 才分配新数据块、尝试插入、发现索引满了，最终返回失败。若应用只检查了 \code{write} 的字节数，它此时已经把一页未能同步的内容当成了成功结果。
+
+\paragraph{为什么内存空闲数减少了一个}
+数据区共有 $1023-51=972$ 块。扣掉根目录、636 页正文和四片叶子，剩 $972-1-636-4=331$。分配器先在内存的 \code{g\_gdt} 中将计数减到 330，再把对应块暂存进日志。插入失败后 \code{journal::abort\_tx} 丢弃暂存内容并释放锁，没有把调用者那份内存计数改回去。调试器此刻单看计数会以为盘上又少了一块。
+
+探针在这一步停止，避免关闭文件时引入新的写回。主机解出正式位图，恰好从最低位起连续 641 个一，GDT 仍报空闲 331。磁盘 inode 的最后一个逻辑页为 1,270，长度正好 1,271 页。第二次启动逐字节读完 636 页正文和 635 页空洞，随后读到文件末尾。这轮证明了失败时的内存偏差和重启后的结果。它没有继续在那份偏差尚存的内存里运行分配器。
+
+\begin{labbox}{给事务接口补一条约定}
+若想让同一次启动中的失败重试也能保持计数准确，一种设计是在第一次修改某组描述符时记住旧副本，同一事务后续改动不再覆盖旧副本。提交记录尚未写出就中止时，在持锁状态下恢复这些副本。提交记录已经写出却在正式位置写回失败时，恢复方向相反，应当保留新版本并完成重放。单凭一个失败布尔值，调用者很难选择正确方向。
+\end{labbox}

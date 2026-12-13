@@ -1,0 +1,38 @@
+\section{源码里有 truncate，打开旧文件时它执行了吗}
+
+回到 \code{baseline}。最早的打开请求同时带有创建和截断标志。文件原本不存在，新建后长度本来就是零。即使截断回调根本没有执行，这个自测的第一次写仍然能得到正确内容。为了辨别调用是否发生，先准备一个非空的文件。
+
+\code{trunc} 创建 \code{existing}，写入 abc，保存快照。随后以 \code{O\_RDWR} 和 \code{O\_TRUNC} 重新打开，立刻读取当前长度以及代号的变化，再写一个 x，从原句柄偏移零处读取三个字节。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+trunc_callback=0 gen_delta=0 size=3
+live=xbc n=3
+\end{lstlisting}
+\end{minipage}\par
+
+若重新打开时文件已被截断，接下来只应读到 x。原来的 bc 还在，说明本次只是普通覆盖。沿 VFS 找到调用点。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+if ((flags & O_TRUNC) && ino->iops && ino->iops->truncate) {
+    ino->iops->truncate(ino, 0);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+第一项由打开标志决定，这里成立。第二项看的是最终打开的普通文件 inode。\code{make\_vfs\_inode} 给它设置了文件读写表，未给它安装含截断回调的 inode 操作表。再查 \code{g\_cow\_dir\_iops}，才看见 \code{cow\_truncate} 被登记在目录操作表里。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+操作 & 由哪个对象分派 & 本次结果 \\
+\midrule
+创建名字 & 父目录的 inode 操作表 & 找到 \code{cow\_create} \\
+打开时截断 & 普通文件的 inode 操作表 & 没有可调用的截断函数 \\
+写入 x & 文件句柄的文件操作表 & 找到 \code{cow\_file\_write} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+只按函数名搜索，会发现截断实现确实存在，也能搜到某张表引用它。还需要追溯调用者用的是哪一个对象，以及这个对象在哪里初始化。下一组只改变操作表的连接，观察末尾两个字节是否随之消失。

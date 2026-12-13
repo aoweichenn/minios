@@ -1,0 +1,28 @@
+\section{一份头文件从哪儿来，缺少的函数由谁提供}
+
+在主机上创建普通 C++ 工程时，编辑器大多能猜中本地标准库的位置。这里有三套环境。运行编辑器的主机拥有自己的头文件。运行内核的目标机只有工程提供的运行时。用户程序又独立链接，只能经约定的接口使用内核服务。要区分这三者，先把命令行按编译环节拆开。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+位置 & 要求以及可以检查的证据 \\
+\midrule
+\code{--target=riscv64-unknown-none-elf} & 生成 RISC-V 目标代码。看 ELF 头的机器类型，不能靠主机架构猜指针宽度 \\
+\code{-march=rv64gc -mabi=lp64d} & 规定可用指令扩展和调用约定。读 ELF 标志可见压缩指令与双精度浮点 ABI 标记 \\
+\code{-mcmodel=medany} & 允许编译器通过相对 PC 的地址序列取得附近的符号。稍后手算一对指令 \\
+\code{-ffreestanding} & 选择独立运行环境，编译器不能假定存在通常的宿主启动流程 \\
+\code{-nostdinc++} & 去掉标准 C++ 头文件搜索路径。编译器自带头文件和显式指定的目录仍须分开查 \\
+\code{-nostdlib} & 约束驱动程序链接时默认加入的库和启动文件。本工程另有直接调用链接器的规则 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{沿着包含路径验证一次}
+
+把 \code{\#include <fs/vfs.hpp>} 的相对名字依次接到 12 个内核包含目录后。实际找到头文件的位置为 \code{kernel/fs/include/fs/vfs.hpp}。用户编译行只显式加 \code{-Iuser}，从那里取 \code{syscall\_user.hpp}。尖括号改变名字的查找方式，决定子系统可见范围的还有每条命令列出的搜索目录和顺序。改变目录顺序可能改变同名文件的解析结果，所以比较命令不能简单地把参数放进集合。
+
+再看本课 \code{.clangd}。它移除后端才判断的栈帧警告，关闭部分包含诊断。这样做没有移除真实编译行中的 \code{-Wframe-larger-than=2048}。一帧小于 2048 字节也无法保证嵌套调用和中断总共不超过 16 KiB。可回到第 8 章的栈用量实验，沿最长活跃调用链累计。
+
+\begin{pitfallbox}{没有标准库时，大块赋值仍可能需要函数}
+即使源程序里找不到显式调用，编译器仍可能为内存操作生成辅助调用。见 \href{https://clang.llvm.org/docs/UsersManual.html}{Clang 用户手册}的独立环境说明。打开用户头文件开头，能找到带 C 链接和弱定义的 \code{memset}、\code{memcpy}。本次 \code{llvm-nm} 把它们列为 \code{W}。这说明映像里有定义。要判断某次赋值是否真的调用了它们，仍要查对应位置的反汇编。
+\end{pitfallbox}

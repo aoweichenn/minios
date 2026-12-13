@@ -1,0 +1,60 @@
+\section{两个游标都指着第 30 格，环里有几条请求}
+
+如果先把所有值都与 31 做按位与，再用两个下标判断空满，空队列和恰好装满的队列会给出同一个答案。第 10 章的管道单独保存 \code{count}。这个环采用另一个做法，游标保留推进的次数，只有真正访问数组时才只看低五位。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+u32 tail = sq_tail.load(lib::MemoryOrder::Relaxed);
+u32 head = sq_head.load(lib::MemoryOrder::Acquire);
+if (tail - head >= RING_ENTRIES) return false;
+sqes[tail & RING_MASK] = sqe;
+sq_tail.store(tail + 1, lib::MemoryOrder::Release);
+\end{lstlisting}
+\end{minipage}\par
+
+把第一次提交前的游标放到十六进制 \code{fffffffe}。这一步在无人使用的新环上做，四个游标都设成同一个数。逻辑状态与初始的全零一样。实验 \code{wrap} 先连续放入 32 条 NOP，编号 100 到 131，再试一次编号 132 的提交。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l r l r X@{}}
+\toprule
+编号 & 写前尾 & 格号 & 写后尾 & 占用 & 观察 \\
+\midrule
+100 & \code{fffffffe} & 30 & \code{ffffffff} & 1 & 最后两格中的第一格 \\
+101 & \code{ffffffff} & 31 & \code{00000000} & 2 & 32 位计数器发生回绕 \\
+102 & \code{00000000} & 0 & \code{00000001} & 3 & 写回数组首部 \\
+130 & \code{0000001c} & 28 & \code{0000001d} & 31 & 还空一格 \\
+131 & \code{0000001d} & 29 & \code{0000001e} & 32 & 下一个写位置又是 30 \\
+132 & \code{0000001e} & 无 & \code{0000001e} & 32 & 入队失败，尾游标不动 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+full sq=4294967294/30 cq=4294967294/4294967294
+wrap ids=100/101/102 last=131 accept=0
+drained sq=30/30 cq=4294967294/30
+reused sq=31/31 cq=31/31
+\end{lstlisting}
+\end{minipage}\par
+
+输出每一对值都是十进制的头和尾。第三行恰好与第一行形成对照。SQ 中的 32 条请求已经全部变成 CQ 上的 32 条记录。最后一行之前，探针按次序逐条核对编号和结果，重新提交之前遭拒的 132，再执行并取走它。只有这次真正接受了请求，才有对应的完成记录。
+
+\subsection{为什么少了高位仍能算出占用量}
+
+在纸上另外保留两个无限精度的计数器 $T$ 和 $H$。每次成功入队使 $T$ 加一，每次取走使 $H$ 加一。顺序执行时，初始 $T-H=0$，入队只在差小于 32 时发生，出队只在差大于 0 时发生。归纳得到
+\[
+                 0\le T-H\le 32 .
+\]
+现在只保存两个数的低 32 位。两个 \code{u32} 在这个目标上做无符号减法，结果是 $(T-H)\bmod 2^{32}$。因为真实差已经在 0 到 32 之间，丢掉的高位不影响答案。满时就有
+\[
+               (30-4{,}294{,}967{,}294)\bmod2^{32}=32 .
+\]
+
+要看清表达式的求值次序。声明为 \code{usize} 的容量常量参与后面的比较，减法两侧原本都是 \code{u32}。若先把两个游标各自零扩展到 64 位再相减，第二次提交之后得到的就会是一个接近 $2^{64}$ 的大数，明明还有 30 格也会被拒绝。把差截回 32 位再比较才恢复原意。
+
+\begin{labbox}{把 32 改成 24 之前}
+差值判满仍然成立。但 $8$ 与 $23$ 按位与得到 0，编号 0 和编号 8 会去同一格。即使改成 \code{index \% 24}，还要处理 $2^{32}$ 不能被 24 整除的情况。\code{ffffffff} 除以 24 余 15，回绕后的下一个数是零，没落在期望的 16。可以另存沿数组单独回绕的位置，或保持容量为二的幂。分清计数器模数和数组模数，才能判断一处优化能否单独搬走。
+\end{labbox}
+
+纸上的证明还没涉及两颗核。执行者会不会先看到增大的尾，再看到旧的请求内容？提交者会不会在对方还没读完时就覆盖同一个槽？这两个问题需要分别证明。

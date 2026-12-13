@@ -1,0 +1,69 @@
+\section{等待条件与入队权是两个不同的问题}
+\label{sec:register}
+
+设一个生产者只发布一次结果，消费者希望读到它。把一个布尔量 \code{ready} 设为真，表示此后一直可以读结果。先不引入超时、取消和多个消费者争抢。即便做了这些简化，仍然可以写出会一直睡下去的程序。
+
+\subsection{先画出最后一次返回假的检查}
+
+\begin{lstlisting}[language=C++]
+// Consumer                              // Producer
+if (!ready.load(Acquire)) {              // fill_result();
+    sleep_on(q);                         // ready.store(true, Release);
+}                                        // q.wake_one();
+\end{lstlisting}
+
+让消费者在 \code{if} 内第一行停住。生产者写完结果，发布 \code{ready}，执行 \code{wake\_one}，此时队列为空。消费者随后一路执行 \code{sleep\_on} 里的登记、睡眠。即使所有操作按顺序一致执行，这个次序也合法。再强的内存屏障也不会给空链表添一个未来的等待者。这里的通知没有存储能力，持久条件保存在 \code{ready} 中。
+
+\code{lesson-04} 的 \code{sleep\_until} 在某次外层检查得到假后，先构造一个局部 \code{WaitEntry}，再在等待队列锁内把当前任务改成 Sleeping 并挂上节点。释放锁后第二次检查条件。若已经为真，直接清理节点。否则调用 \code{schedule\_sleep}，只有状态仍是 Sleeping 才尝试切走。等被恢复后清理节点，再回到循环头。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+生产者完成通知的时机 & 消费者下一步应看到什么 & 由谁保留这条信息\\
+\midrule
+首次检查之前 & 可以直接读结果 & 已发布的条件\\
+首次检查后，登记之前 & 登记后复查得到真 & 已发布的条件\\
+登记之后，复查之前 & 复查成功，可撤销睡眠 & 条件以及改变了的任务状态\\
+复查为假之后，切走之前 & 不能再无条件睡下 & 唤醒者对任务状态的更新\\
+已经切走之后 & 需要进入可运行队列 & 唤醒路径和调度器\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+表中假定条件的发布和观察正确同步，等待节点可安全访问，且状态转移有一致的串行化规则。先用这张表说明算法\emph{需要}什么，再检查标签里是否已有相应保证。若条件允许被另一个消费者消耗，哪怕确实收到了唤醒，醒来时资源也可能已经消失。消费者必须在同一同步协议里重查并取得资源。一次成功唤醒只提供了重新检查的机会。
+
+\subsection{在没有并行核的机器上复现早到的通知}
+
+跨核时序难复现，可以先把两条路径按目标次序串在一个核上。\code{batch.hpp} 中的 \code{before\_switch} 选择第四种时机，用当前任务亲自调用一次通知函数，模拟另一个执行流在这段间隙完成了唤醒。此时屏蔽定时器，系统无其他普通候选。实验独立运行下列动作，不会让人为构造的中间状态流到下一次调度。
+
+\begin{lstlisting}[language=C++]
+prepare_to_wait(q, &e);
+q.wake_one();
+schedule_sleep();
+finish_wait(q, &e);
+\end{lstlisting}
+
+逐行追踪 A。第一行结束时它是 Sleeping，但还在执行。第二行先从等待链摘下节点，再调用 \code{wake\_up\_task}。后者只要见到 Sleeping 就把 A 送入就绪队列，入队函数将状态写成 Runnable。第三行检查到它并非 Sleeping，直接返回。第四行只把仍在 Sleeping 的任务恢复成 Running，所以也没有收回刚刚入队的 A。
+
+\begin{lstlisting}
+[early] registered=0 runnable=1 busy=1 current_in_queue=1
+\end{lstlisting}
+
+这里的 \code{runnable=1} 是就绪链表长度，\code{busy=1} 来自 A 的 \code{on\_cpu}。探针还检查链表的第一个节点确实就是 \code{\&A->rq\_link}。这个任务没有错过通知，却以当前执行者的身份同时排在自己的就绪队列里。这和第~\ref{sec:handoff}~节的短暂重叠有本质区别。那个重叠中 A 已经离栈，有明确的收尾动作即将清零。此处根本没有发生切换，也就没有对应的收尾动作。探针在队列锁下撤掉这个多余节点、修正计数并恢复 Running。
+
+\subsection{把一次状态转移拆成决定和执行}
+
+\code{lesson-10} 的 \code{wake\_up\_task} 在 \code{state\_lock} 内检查 Sleeping，设置 Runnable，只有同时满足“不在 CPU 上”和“尚未取得入队权”才置 \code{on\_rq} 并记下本次需要执行入队。实际链入在释放任务状态锁后进行。因此 \code{on\_rq} 在这段路径中也包含已经预留、即将执行的入队。不能拿它逐时刻等同于链表成员关系。
+
+考虑唤醒与切后收尾两方争用同一把状态锁，假定 A 已经决定切走。
+
+\begin{enumerate}
+\item 唤醒先到。它把 A 从 Sleeping 改成 Runnable，见到 A 仍忙就不入队。稍后收尾方在锁内清除忙标志，发现 A 可运行且还没有入队权，就取得这一次入队权。
+\item 收尾先到。它清除忙标志，见到 A 仍在 Sleeping，放弃入队。稍后唤醒方在锁内看到不忙且未预留，由它负责入队。
+\end{enumerate}
+
+还有一种情形，通知早到，A 最终没有切走。第 10 课的 \code{schedule\_sleep} 在同一状态锁下检查，发现已被唤醒就把自己恢复成 Running。\code{finish\_wait} 也处理提前成为 Runnable 的分支。前两种交错要确保恰好一次入队，最后一种要求零次入队。只给入队函数套一把互斥锁，最多使两次错误的入队先后执行，不能替我们做这个决定。
+
+\begin{linuxbox}{沿等待节点看一次完整的作用域}
+打开 Linux v6.6 的 \href{https://github.com/torvalds/linux/blob/v6.6/include/linux/wait.h}{include/linux/wait.h}，找到 \code{\_\_\_wait\_event}。按执行顺序圈出 \code{prepare\_to\_wait\_event}、条件检查、调度命令和 \code{finish\_wait}。再找信号导致中断返回的分支，核对谁处理节点。将问题带回本课，\code{WaitEntry} 是栈上的对象，正常睡眠期间栈为什么仍在？因为被挂起的函数还未返回，栈也没有被回收。若新增一条提前返回路径，就必须检查链表以及已经摘出节点的通知者是否仍可能引用它。
+\end{linuxbox}

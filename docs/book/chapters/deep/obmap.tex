@@ -1,0 +1,22 @@
+\subsection{把三个时间点放在同一张图上}
+先设想读文件需要等待。提交线程把请求放到提交队列 SQ，工作线程取走，进入文件系统。读返回后，工作线程还要把结果放入完成队列 CQ。提交者稍后领取。以下时序只画成功的一次，中间任何一段都可能被拉长。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (a) at (0,0) {提交者};
+\node[kernnode] (b) at (4,0) {处理者};
+\node[graynode] (c) at (8,0) {文件系统};
+\node[warnnode] (d) at (12,0) {跟踪程序};
+\foreach \n in {0,4,8,12}{\draw[densely dotted] (\n,-.5)--(\n,-5.9);}
+\draw[vecarrow] (0,-1)--node[above]{发布 SQE}(4,-1);
+\draw[vecarrow] (4,-1.9)--node[above]{解析缓冲区}(8,-1.9);
+\draw[vecarrow] (8,-2.8)--node[above]{读回调返回}(12,-2.8);
+\draw[vecarrow] (12,-3.7)--node[above]{更新计数}(8,-3.7);
+\draw[vecarrow] (8,-4.6)--node[above]{读结果}(4,-4.6);
+\draw[vecarrow] (4,-5.5)--node[above]{发布 CQE}(0,-5.5);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+图中两条竖线不一定是两个线程。普通模式下，调用者自己进入 \code{uring\_enter}，扮演处理者。轮询模式下，另一个内核线程负责处理。跟踪程序也在发出事件的执行流中同步解释，不会为每条事件创建一个线程。
+
+先问三次“现在能拿到什么”。SQ 头前进，说明描述符槽位已经可以复用。文件读事件出现，说明这一条经过埋点的读回调已经返回。CQ 尾前进，说明对应的完成记录可供消费。三者的先后关系允许我们设计一次实验，让前两个都发生，最后一个迟迟不能发生。

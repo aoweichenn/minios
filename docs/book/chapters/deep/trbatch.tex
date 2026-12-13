@@ -1,0 +1,65 @@
+\section{九条连接同时到期，谁真的得到一次重传}
+
+单条连接的定时器已经可以解释。接下来把实验增加到九条独立连接，每条都只发一个 Q。测试先建立全部连接，再把丢弃名额设为九，保证每条连接都只丢最初的那一个字节。时钟固定，九项的发送时间完全相同。
+
+\subsection{在锁内决定，在锁外发包}
+
+\code{tcp\_timer\_tick} 在栈上准备 \code{PendingRetrans batch[8]} 和另一个用于放弃连接的指针数组。持套接字表锁遍历，逐个获取套接字锁。在这个阶段，选中的重传会把地址、端口、序号、确认号、窗口、标志和一份单独的负载副本放入批次。退出表锁后，先通知需要放弃的连接，再逐个真正调用发送函数。
+
+为什么不能把每个队头指针直接放到栈数组里？一旦释放锁，另一份确认就可能让这条记录从重传队列移除。独立快照解决了这个生存期问题。放弃路径需要访问套接字本身的等待队列，所以它选择另一种方式，先 \code{sock\_get}，等通知结束再 \code{sock\_put}。两者都把发送或唤醒移到了大临界区之外。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+++head->retries;
+head->sent_tick = now;
+s->rto_ticks = (s->rto_ticks * 2 <= MAX_RTO_TICKS)
+                 ? (s->rto_ticks * 2) : MAX_RTO_TICKS;
+// also update ssthresh and cwnd
+if (nbatch < MAX_BATCH) {
+    PendingRetrans& pr = batch[nbatch++];
+    // snapshot the segment for transmission
+}
+\end{lstlisting}
+\end{minipage}\par
+
+逐行读第九条连接。时间到了，当前尝试数小于上限。更新计数、发送时刻、RTO 和拥塞状态，随即碰到 \code{nbatch == 8}，没有地方放第九份快照。退出锁以后，发送循环只会处理已有的八个元素。第九个套接字已经把本轮当成了一次尝试。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+t=20 sent=8 tail_ready=0 retries=1 rto=40
+t=21 sent=8 tail_ready=0 retries=1 rto=40
+t=59 sent=8 tail_ready=0 retries=1 rto=40
+t=60 sent=9 tail_ready=1 retries=0 rto=20
+\end{lstlisting}
+\end{minipage}\par
+
+这里的 \code{sent} 取本组超时重传计数相对开始时的增量，计数器在锁外调用发送函数之前增加。\code{tail\_ready} 则直接读第九个接收端的接收环。最后一行的 \code{retries=0} 是探针在重传链已空时使用的输出值，此时队头已不存在。实验还逐一读取九个对端，检查它们分别得到了 Q。
+
+\subsection{把批次准入移到更新之前}
+
+运行 \code{python3 scripts/book\_terminal.py reserve}。在同一标签的另一个临时副本里，紧贴 \code{++head->retries} 之前加入一条语句。达到最大重试次数时的关闭分支仍在它前面。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+if (nbatch == MAX_BATCH) continue;
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r r X@{}}
+\toprule
+时刻 & 实际选发 & 第九端可读 & 尝试数 & RTO & 本轮发生的变化 \\
+\midrule
+20 & 8 & 0 & 0 & 20 & 批次满，保留第九项原来的到期条件 \\
+21 & 9 & 1 & 0 & 20 & 前八条已经确认，最后一条入选 \\
+59 & 9 & 1 & 0 & 20 & 没有新动作 \\
+60 & 9 & 1 & 0 & 20 & 没有新动作 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+改动使第九条在下一次扫描就有资格入选。本轮为了找边界，下一次显式调用设在 21。原工作线程正常不会相隔一个节拍就扫描一次。因此可以说“下一次扫描即可重试”，不能把这张表读成处理延迟稳定减少了 390 毫秒。
+
+\begin{pitfallbox}{一条保护条件没有处理哪些问题}
+若靠前的连接反复占满批次，从表头开始遍历仍然可能让后面的连接等待很久。要讨论公平性，可以继续研究轮转扫描起点和对每轮最大持锁时间的限制。放弃连接的数组也有自己的容量。这里没有改动它，更没有模拟发送函数在选入批次后又返回错误的情形。对照只隔离了先记尝试、后看批次余量的影响。
+\end{pitfallbox}

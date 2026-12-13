@@ -1,0 +1,29 @@
+\section{同一次失败发生在需求读和预读，谁应该收到错误}
+
+\code{partial} 先让直接读从偏移 4094 开始，请求六字节。第一轮成功获得页零，末尾两字节都是 A。第二轮进入页一，回调被设定为失败。观察到以下记录。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+direct n=2 off=4096 pages=2 reads=2
+\end{lstlisting}
+\end{minipage}\par
+
+两个页回调中只有第一个进入磁盘路径。请求已经交付两字节，偏移也恰好前进两字节。若调用者重试，应从 4096 开始，把下一次输出目的地址向后移两字节。若从入口原偏移重新读，再把结果直接拼接到前缀后面，就会重复两个 A。
+
+第二部分换成普通缓存句柄，失败位置移到编号 2 的页。先各读页 0 和页 1 的一个字节。读到页 1 后，内核判断出现顺序访问，尝试提前取页 2。发生失败时，调用者已经拿到了页 1 中请求的 B。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+i=0 window=0 hit=0 miss=1 ahead=0 pages=1 reads=2 mask=1
+i=1 window=1 hit=0 miss=2 ahead=0 pages=2 reads=2 mask=3
+i=2 window=2 hit=0 miss=2 ahead=1 pages=2 reads=4 mask=f
+\end{lstlisting}
+\end{minipage}\par
+
+第二行有两次缓存未命中，只有一次完成了后端读取。预读调用明确要求回调成功，拿不到目标页就不增加成功预读量。位图 \code{3} 表示只有页 0 和 1 在缓存里。普通读函数也没有因为预测失败而撤销已经完成的 B。
+
+第三行之前关闭故障注入。正式读取页 2 时重新取页成功，又提前取得页 3。文件一共四页，后面不再继续。观察 \code{ahead=1} 与 \code{mask=f} 可以确认最后一张也进了缓存。
+
+\begin{labbox}{区分当前工作和预测工作}
+对同一条记录分别问，哪些字节是应用这次明确要求的，哪些是内核猜测以后会用的。预测失败可以丢弃并在真正需要时重试。当前需要的字节如果无法取得，就必须精确报告已经完成的范围。
+\end{labbox}

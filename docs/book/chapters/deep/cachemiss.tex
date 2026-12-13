@@ -1,0 +1,74 @@
+\section{没有第二个核，怎样复现两份相同的缓存页}
+
+上一节输出最后一行出现了两个值，\code{outer=9} 与 \code{next=0}。如果缓存里每个键只有一份对象，那么在单核里刚写完一个字节，立刻从同一个键取回，怎么会变回零？
+
+\subsection{让一次读取停在最不方便的位置}
+
+缓存未命中后，\code{get\_page} 离开锁保护范围，申请物理页，调用 \code{read\_page}。等待设备时其他工作有机会推进，这是放锁的好处。实验把原本会交给设备的时间，借给另一次对同一页的访问。为避免无限递归，回调进入时先清开关。
+
+\noindent\begin{minipage}{\linewidth}\begin{lstlisting}[language=C++]
+bool fetch(Inode* ino, u64 idx, void*) {
+    if (reenter) {
+        reenter = false;
+        nested = get_page(ino, idx, true);
+    }
+    return true;
+}
+\end{lstlisting}
+\end{minipage}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c X X l@{}}
+\toprule
+步 & 外层请求 P & 内层请求 Q & 文件页链 \\
+\midrule
+1 & 查第 7 页未中，放锁，分配页 P & & 空 \\
+2 & 执行读回调，暂时停在调用内层的位置 & 查第 7 页仍未中，分配页 Q & 空 \\
+3 & & 完成读取，把 Q 挂到链尾 & Q \\
+4 & 回调返回，重新拿锁，直接插入 P & & Q、P \\
+5 & 写 P 的第一个字节为 9 & & Q、P \\
+6 & 再按第 7 页查找，首先遇到 Q & & Q、P \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+脚本同时检查对象地址不同、物理页地址不同、下一次得到的指针等于 Q。这里只直接修改 RAM 中的字节，用它辨认对象，没有标脏或发起写盘。整个反例无需数据竞争，甚至每次持锁都严格互斥。破坏唯一性的是两段临界区之间的决策失效。真实后端是否允许重入是另一个问题，这里用回调精确安排一次与并发未中等价的先后顺序。
+
+\subsection{两种修订各自要付什么代价}
+
+\paragraph{允许重复读取，禁止重复发布}
+重新持锁后再查一次键。如果已有胜者，给胜者加引用，解锁并释放自己的候选页。否则把候选页插入。这里“再查一次”必须紧挨发布。沿着现有代码往下读，容量不足可能触发脏页淘汰，里面又有一次放锁。若把复查放在淘汰之前，那个窗口会重新出现。
+
+\paragraph{先占位，再发出一次读取}
+先在索引中放入带有“装入中”状态的对象，其他请求看到它后取得引用并等待。读成功时，在发布“可读”前完成数据填充。失败时唤醒所有等待者并约定谁删除占位。等待者醒后重新检查状态。第六章讨论的等待条件与唤醒顺序，现在直接决定有没有线程永远卡在第一次缺页上。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (none) at (0,0) {缺席};
+\node[hwboxnode] (busy) at (3,0) {装入中};
+\node[usernode] (ready) at (6.6,0) {可读};
+\node[kernnode] (dirty) at (9.8,0) {脏};
+\node[hwboxnode] (wb) at (13,0) {写回中};
+\node[warnnode] (bad) at (3,-1.7) {读失败，通知等待者};
+\foreach \a/\b in {none/busy,busy/ready,ready/dirty,dirty/wb} \draw[vecarrow] (\a.east)--(\b.west);
+\draw[redarrow] (busy.south)--(bad.north);
+\draw[vecarrow] (wb.north)--++(0,.75)-| (ready.north);
+\node[fill=white] at (9.8,1.15) {成功且没有新写};
+\draw[redarrow] (wb.south)--++(0,-1.2)-| (dirty.south);
+\node[fill=white] at (11.4,-1.65) {失败或又被修改};
+\end{tikzpicture}
+\end{adjustbox}
+
+{\small 一种候选协议。标签中的 CachedPage 还没有这些显式状态。}
+\end{center}
+
+\subsection{即使键唯一，回写完成也可能清错脏位}
+
+设页在时刻 $t_0$ 已经是脏的。回写者拷出版本 3，后台开始写盘。此时另一个写者在 RAM 生成版本 4，调用 \code{mark\_dirty}，因为脏位原本为真而什么也不做。版本 3 的完成回调把脏位清零。现在内存是 4，磁盘是 3，回收路径却相信二者相同。
+
+可以让写者在受保护的修改中推进版本号，写回者在取稳定快照时记录该版本。完成时用同一套同步规则比较，只有成功且版本仍相等才清脏。版本比较本身还没有解决 DMA 读到一半旧数据一半新数据的问题。交给设备的缓冲区必须在传输期间稳定，可以用独立快照，也可以约束写者等待。
+
+\begin{linuxbox}{到 Linux 的页缓存里找冲突分支}
+沿 \href{https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c}{Linux 6.6 的 mm/filemap.c} 搜索 \code{filemap\_add\_folio}、\code{\_\_filemap\_add\_folio} 和 \code{-EEXIST}。先记下哪个对象承载索引，再找发现冲突后谁释放新对象、谁重新查索引。最后对照标签的 \code{invalidate\_inode}，它直接释放链上的页，没有按引用数等待。装入、截断和回写需要一套相容的生命周期协议。
+\end{linuxbox}

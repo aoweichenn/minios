@@ -1,0 +1,10 @@
+--- a/kernel/sched/sched.cpp
++++ b/kernel/sched/sched.cpp
+@@ -772,6 +772,7 @@
+         arch::IrqGuard guard;
+         a = kthread_create("A", spin_until_deadline, nullptr, 2048);
+         b = kthread_create("B", spin_until_deadline, nullptr, 512);
++        c = kthread_create("C", spin_until_deadline, nullptr, 512);
+         stop_at = arch::timer::ticks() + 200;
+         sleep_ticks(201);
+     }

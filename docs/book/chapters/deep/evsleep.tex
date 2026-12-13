@@ -1,0 +1,96 @@
+\section{候选表里已经有工作，等待线程为什么还在睡}
+\label{sec:evsleep}
+
+第六章的条件等待先检查谓词，再登记任务，再检查谓词。它能处理条件在登记前后发生变化的情况，但进入睡眠后不会自己定期检查所有条件。负责让条件变为真的一方必须知道去哪里通知。读 \code{epoll\_wait} 的末尾可以看到三种安排。
+
+\begin{lstlisting}[language=C++]
+if (timeout_ticks == 0) return 0;
+if (timeout_ticks > 0 && arch::timer::ticks() >= deadline) return 0;
+if (timeout_ticks > 0) {
+    sched::sleep_ticks(1);
+} else {
+    sched::sleep_until(ep->wq, [&]() {
+        sync::IrqLockGuard g(ep->lock);
+        return !ep->ready_list.empty();
+    });
+}
+\end{lstlisting}
+
+这段代码只在当前一轮没有报告任何事件时执行。零立即返回。负数把自己登记在实例的等待队列。正数却睡到下一拍，并在每一轮检查最外层预先计算的截止时间。一次正数等待并没有同时把自己挂进实例队列和定时器队列。
+
+\subsection{逐个替换让候选表从空变为非空的入口}
+
+运行 \code{python3 scripts/book\_events.py blocking}。每次创建一根新管道、一个新实例和一个等待线程。主线程等到对方确已进入 Sleeping 才行动。实验关闭定时抢占，写入和取样之间不会抢先运行等待线程。
+
+\begin{enumerate}
+\item 模式 0。先登记空读端，线程无限等待，主线程写 A。
+\item 模式 1。管道里先有 A，实例为空。线程无限等待，主线程才 ADD 已经可读的读端。
+\item 模式 2。先在读端登记可写兴趣，再送入 A。可读通知没有通过筛选。线程无限等待，主线程用 MOD 把兴趣改为可读。
+\item 模式 3。沿用模式 0 的写入次序，超时时间改为 20 拍。取样后恢复时钟中断。
+\end{enumerate}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}c X r r r r@{}}
+\toprule
+模式 & 本次入队的原因 & 实例等待项，前后 & 在定时表 & 候选 & 可运行 \\
+\midrule
+0 & 目标回调 & $1\to0$ & 0 & 1 & 1 \\
+\rowcolor{SoftAmber}1 & ADD 首次发现 & $1\to1$ & 0 & 1 & 0 \\
+\rowcolor{SoftAmber}2 & MOD 改变兴趣 & $1\to1$ & 0 & 1 & 0 \\
+3 & 目标回调 & $0\to0$ & 1 & 1 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+四次都出现了一个候选。模式 0 能直接唤醒任务。模式 1、2 的控制路径只执行了 \code{ready\_list.push\_back}，没有像回调那样调用 \code{ep->wq.wake\_all}。线程仍在原队列睡眠。更隐蔽的是，如果这时又写了一个 B，回调会看见 \code{in\_ready\_list} 已为真，跳过“新入队”的通知分支。不能指望下一次写一定能帮它醒来。
+
+实验在记录上述结果后才对仍挂在实例队列的线程补发通知，让它取到标签 19，随后检查线程退出码。这个清理步骤保证原版实验也能结束。若把它移到取样之前，两个缺少唤醒的分支就都看不出来了。
+
+\subsection{三处入队操作应共享哪一条规则}
+
+本次对照版仅给 ADD 和 MOD 补上发布后的唤醒。把“我刚刚新增了一项”记在局部变量中，修改候选表和设置标志在同一个临界区内完成，离开临界区才调用等待队列。下面是三条路径都可以采用的组织方式，省略了各自的查找过程。
+
+\begin{lstlisting}[language=C++]
+bool notify = false;
+{
+    sync::IrqLockGuard g(ep->lock);
+    if (matched && !item->in_ready_list) {
+        item->in_ready_list = true;
+        ep->ready_list.push_back(&item->ready_link);
+        notify = true;
+    }
+}
+if (notify) ep->wq.wake_all(POLLIN);
+\end{lstlisting}
+
+对照版在模式 1 和模式 2 得到相同的 \code{before=1 after=0 timer=0 ready=1 runnable=1}。这次唤醒时等待线程尚未运行，候选仍在，结果符合预期。模式 3 完全不变。它有不同的睡眠位置。
+
+\subsection{把 20 拍拆开看}
+
+第 08 课的 \code{arch/timer.hpp} 取 100 Hz。名义上一拍 10 ms，20 拍约 200 ms。等待调用在入口计算一次 \code{deadline}。若第一轮没有结果，\code{sleep\_ticks(1)} 另用这一刻的刻度计算 \code{wake\_tick}，把 \code{sleep\_link} 挂到 \code{g\_sleep\_list}。下一拍 \code{on\_timer\_tick} 寻找已经到期的任务。线程获得 CPU，才回到循环开头处理候选。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\draw[vecarrow] (0,0)--(14,0);
+\foreach \x/\v in {1/100,6/101,11/102}{
+\draw[NavyMid] (\x,-.18)--(\x,.2);
+\node[below] at (\x,-.25) {刻度 \v};
+}
+\draw[fill=SoftAmber,draw=DarkAmber] (2,.45) rectangle (6,1.08);
+\node at (4,.765) {等第 101 拍};
+\draw[redarrow] (3.5,2.2)--(3.5,1.18);
+\node[above] at (3.5,2.2) {收到回调，候选已入队};
+\draw[vecarrow] (6,.45)--(7.2,1.55);
+\node[anchor=west] at (7.2,1.55) {定时唤醒后等待调度};
+\draw[fill=SoftGreen,draw=DarkGreen] (8,.45) rectangle (10.6,1.08);
+\node at (9.3,.765) {取出候选};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+图中时间是假设的，用来说明次序。若 A 刚入队，线程仍可能要等到计时器唤醒。若第 101 拍到了，也不能保证线程立刻运行。若时间已经越过截止点而本轮查出了有效结果，源码先返回结果，后面的到期判断根本不会执行。超时参数只能约束这里的等待决策，线程实际返回的时间还取决于调度。
+
+\begin{labbox}{把三类失败分开检查}
+直接查文件可读，候选表为空，先看登记时机、过滤和通知模式。候选非空，等待者仍在实例队列，检查哪一个入口新增了候选。候选非空，线程挂在定时表，先查超时分支和时钟。若线程已是 Runnable 却迟迟不运行，回到第九章的栈交接现场。
+\end{labbox}

@@ -29,7 +29,7 @@
 
 ### Task 1：编写汇编陷入入口与出口 (`kernel/arch/riscv64/trap/trap_entry.S`)
 
-对照 `TrapFrame` 结构定义（见 [trap.hpp](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/arch/riscv64/include/arch/trap.hpp)）：
+对照 `TrapFrame` 结构定义（见 [trap.hpp](../../kernel/arch/riscv64/include/arch/trap.hpp)）：
 
 ```text
 sp +   0 : regs[0]  (x0 / zero)

@@ -1,0 +1,86 @@
+\section{为 6,144 字节开一张拷贝清单}
+
+先定义计数范围。从文件内容已经写入临时文件的页缓存开始，到接收线程把全部内容读入自己的目的数组结束。两端都在内核里，网卡关闭。只数指定语句实际搬运的正文，排除初始化、协议头构造、校验和读取、回显比较和日志输出。这个数字既不等于访存指令条数，也不等于内存总线流量。
+
+\subsection{四个位置各记一次}
+
+运行 \code{python3 scripts/book\_events.py copies}。两条路径使用同一个源文件。每次传输新建一对已建立的 TCP 连接，源文件位置归零。方法 0 先读到中间数组，再一次写给套接字。方法 1 把同一长度交给 \code{sendfile}。接收端每次最多读 512 字节。每次传输开始前清零四个计数器。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[hwboxnode,minimum width=3.4cm] (page) at (0,0) {页缓存};
+\node[graynode,minimum width=3.4cm] (buf) at (5,0) {中间数组};
+\node[kernnode,minimum width=3.4cm] (tcp) at (10,0) {套接字写入口};
+\node[usernode,minimum width=3.4cm] (skb) at (10,-2.5) {SkBuff 正文};
+\node[usernode,minimum width=3.4cm] (ring) at (5,-2.5) {对端 TCP 环};
+\node[usernode,minimum width=3.4cm] (app) at (0,-2.5) {接收数组};
+\draw[vecarrow] (page)--node[above]{staged}(buf);
+\draw[vecarrow] (buf)--node[above]{传指针}(tcp);
+\draw[dasharrow] (page.south)--++(0,-1.25)-|(tcp.south west);
+\node[fill=white] at (4.5,-1.25) {sendfile 只传页内地址};
+\draw[vecarrow] (tcp.south)--node[right]{skb}(skb.north);
+\draw[vecarrow] (skb)--node[above]{ring}(ring);
+\draw[vecarrow] (ring)--node[above]{reader}(app);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+名称 & 从源码定位 & 做加法的时刻 \\
+\midrule
+staged & \code{vfs.cpp} 中页内数据复制到读者数组的 \code{memcpy} & 复制完成后加 \code{chunk} \\
+skb & \code{tcp\_send\_segment} 中 \code{put\_bytes} & 正文成功放入对象后加 \code{payload\_len} \\
+ring & \code{tcp\_input} 中接收环写循环 & 加实际取走的 \code{take}，不能加整个段长 \\
+reader & \code{sock\_recv} 中从环读到目的数组 & 每次 \code{rx\_count} 减少时加一 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}
+[copy] method=0 pos=6144 staged=6144 skb=6144 ring=6144 reader=6144 reads=12
+[copy] method=1 pos=6144 staged=0 skb=6144 ring=6144 reader=6144 reads=12
+\end{lstlisting}
+
+方法 0 共计 $4\times6144=24576$ 字节，方法 1 共计 $3\times6144=18432$ 字节。差别是第一项。方法 1 避免了为普通文件读取提供一份中间数组，后续路径仍然需要把字节放入 \code{SkBuff}、对端的接收环、接收者的目的数组。这些数组都是内核地址，谈不上在本次测试中量到几次跨特权级复制。
+
+\subsection{同一份内容，为什么最后一段相差 104 字节}
+
+脚本在成功装入每段正文时还打印 \code{payload\_len}。把两串数依次相加，两边总数相同，段数也都是 5，分界却不同。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[anchor=east] at (-.35,.5) {普通读写};
+\node[anchor=east] at (-.35,-1.1) {sendfile};
+\foreach \start/\n/\c in {0/1400/SoftBlue,1400/1400/SoftGreen,2800/1400/SoftBlue,4200/1400/SoftGreen,5600/544/SoftBlue}{
+\draw[fill=\c,draw=NavyMid] (\start/500,0) rectangle ++(\n/500,1);
+\node at ({(\start+\n/2)/500},.5) {\n};
+}
+\foreach \start/\n/\c in {0/1400/SoftBlue,1400/1400/SoftGreen,2800/1296/SoftBlue,4096/1400/SoftGreen,5496/648/SoftBlue}{
+\draw[fill=\c,draw=NavyMid] (\start/500,-1.6) rectangle ++(\n/500,1);
+\node at ({(\start+\n/2)/500},-1.1) {\n};
+}
+\draw[DarkRed,dashed,thick] (8.192,1.25)--(8.192,-1.9);
+\node[below,text=DarkRed] at (8.192,-1.9) {文件偏移 4096};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+普通读写把文件的两个页片段拼成一段连续的 6,144 字节，再调用一次 \code{sock\_send}。每轮最多取 1,400，于是分成四段 1,400 和一段 544。\code{sendfile} 到页尾必须结束当前写调用，4,096 先分成 1,400、1,400、1,296，第二页的 2,048 再拆成 1,400 和 648。跨过页边界的那 104 字节被放到下一次写里。
+
+这个差异允许反向检查计数器的位置。如果两种方法都记录成 4,096 和 2,048 两次，观测点很可能还停在普通文件的分页处理层。如果两条路径记录的都是十二次 512，观测的是接收程序主动选择的读大小。只有在分段完成之后、进入接收环之前，才能直接观察这两列分段长度。
+
+\subsection{把文件加长到 8,193 字节}
+
+第三次运行依然先完成发送调用，再让接收者读。前两页共 8,192 字节，最后一张页只有一字节。本课发送方生成了七个数据段，最后一个段的正文长度为 1。
+
+\begin{lstlisting}
+[copy] method=1 pos=8193 staged=0 skb=8193 ring=8192 reader=8192 reads=16
+\end{lstlisting}
+
+这一次 \code{pos} 与 \code{skb} 都走到 8,193，\code{ring} 只有 8,192，读端恰好取走这 8,192 个字节。脚本对这个前缀逐字节比较。读完后它发现收端已没有可读位，停止试验，避免为了等那个不再到达的字节永久阻塞。
+
+第九章的结论现在能定位到一次跨层交接。\code{sendfile} 依赖下层写函数诚实报告可接受量。原始 \code{sock\_send} 只要这一段交给本机 IP 路径成功，就把整段长度累加进去，未据对端窗口限制发送。最后一字节已经离开文件发送循环，却未进入对端接收环。提高文件层循环次数无法恢复它。要让更长的文件正确发送，至少要把窗口限制和恢复发送的通知一起接上。

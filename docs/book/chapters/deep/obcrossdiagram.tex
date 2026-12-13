@@ -1,0 +1,28 @@
+\section{综合实验，把请求、事件和页表放回一起}
+\subsection{同一个文件偏移，经过哪些对象}
+现在合上前面的解答，重新做第 701 号请求。在纸上画出文件偏移 2、缓冲区起点加 3、固定表索引 0、用户编号 701 的去向。四个数都可能出现在同一个请求里，四个数的作用范围各不相同。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[graynode] (sq) at (0,0) {SQ 中的请求};
+\node[kernnode] (file) at (5,1.4) {文件位置 2};
+\node[kernnode] (buf) at (5,-1.4) {固定表索引 0};
+\node[usernode] (read) at (10,1.4) {读取 CDEFG};
+\node[usernode] (mem) at (10,-1.4) {写入目标区间};
+\node[warnnode] (evt) at (15,1.4) {读回调事件};
+\node[graynode] (cq) at (15,-1.4) {CQ 中的 701};
+\draw[vecarrow] (sq)--(file);
+\draw[vecarrow] (sq)--(buf);
+\draw[vecarrow] (file)--(read);
+\draw[vecarrow] (buf)--node[below]{地址和范围}(mem);
+\draw[vecarrow] (read)--(mem);
+\draw[vecarrow] (read)--(evt);
+\draw[dasharrow] (sq) to[bend right=34] node[below]{请求编号随完成记录返回}(cq);
+\draw[vecarrow] (mem)--(cq);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+这张图按对象的依赖画线。右上角的事件来自课程内核实际接入的 VFS 路径。它的上下文没有自动带上 701，不能仅凭读了五字节就把它和右下角的 CQE 一一配对。将两张相同长度的读同时放在队列里，靠长度连接两份记录就有两种配法。
+
+若要给实验加请求追踪，可以在取出 SQE 时生成带环身份和单调序号的实验编号，随请求对象传递，在回调返回和 CQ 发布两处各写一条记录。轮询线程可能处理许多调用者的工作，所以仅用当前线程号关联也会混淆。让后续分析能区分同一请求的两个阶段，还要在记录里保存事件类型。

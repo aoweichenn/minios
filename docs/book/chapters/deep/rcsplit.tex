@@ -1,0 +1,35 @@
+\section{为了改一位权限，为什么还要申请一整页}
+
+现在只给编号 291 的基本页恢复写权限。L1 叶项只有一套权限，直接打开 W 会使两侧跟着变成可写。\code{sv39::split\_huge\_page} 先申请一张清零的 L0 表页，分配失败就返回。成功时 $512\times8=4096$ 字节恰好放下全部子项。
+
+\begin{figure}[H]\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[kernnode,text width=2.4cm] (a) at (0,1.65) {拆分前 L1\\叶项，只读};
+\node[hwboxnode,text width=8.1cm] (b) at (7.1,1.65) {同一段连续物理内存，基址 $P$，共 2 MiB};
+\draw[vecarrow] (a)--(b);
+\node[kernnode,text width=2.4cm] (t) at (0,0) {拆分后 L1\\指向 L0};
+\node[graynode,text width=1.7cm] (c) at (4,0) {290\\只读};
+\node[usernode,text width=1.7cm] (d) at (7.1,0) {291\\可读写};
+\node[graynode,text width=1.7cm] (e) at (10.2,0) {292\\只读};
+\draw[vecarrow] (t)--(c);
+\foreach \x in {c,d,e}{\draw[vecarrow] (\x.north)--(\x.north|-b.south);}
+\end{tikzpicture}
+\end{adjustbox}
+\caption{新表的 512 项中只画出相邻三项。每项仍指向 $P+i\times4096$}
+\label{fig:huge-kasan}
+\end{figure}
+
+另一个变化发生在伙伴系统的页描述符上。\code{split\_compound\_huge\_page} 在分配器锁内读取头页引用，把各子页的阶数改为零，清除大页标记，分别写入原引用数。这一步让以后独立归还其中一页成为可能。它没有复制两兆字节的用户数据。
+
+内核保留原叶项低十位，按连续地址填好全部子项，最后才把 L1 改成仅带 V 的下级表指针，并执行本地 \code{sfence.vma}。此前保存的指针仍指向 L1，不能再拿它改某张子页的权限。调用方必须重新找到 L0 目标项。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+split same=512 write=1 bits=d3/d7/d3 rss=512 splits=1 rmap=0 extra=1
+\end{lstlisting}
+\end{minipage}\par
+
+这里的 \code{same} 来自逐页断言。探针对每个索引核对物理地址以及引用数为一，再统计全部 W 位，要求只有一项可写。相邻三项检查定位，整表检查排除远处还有意外变化。
+
+分配器空闲页减少一张，RSS 没有变化。新表页由内核持有，不算用户常驻数据。反向记录仍为零，说明改变页表粒度也没有自动把这些基本页加入普通匿名页队列。

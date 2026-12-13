@@ -9,24 +9,18 @@
 
 ## 1. 为什么需要这一层？（问题与架构）
 
-如果你写过后端或多线程程序，一定习以为常地调用过 `std::thread`、`sleep()`、`pthread_cond_wait()`。但在第 3 课结束时，我们的 4 颗 CPU 核心（在 RISC-V 中一颗逻辑核叫一个 **Hart**）只能各自死循环跑一个函数——**还没有"线程"的概念**，如果一个函数写了个 `while(1)`，这颗核就彻底卡死了。
+线程在函数内部暂停，需要保留调用链、局部变量和继续执行的指令位置。第 3 课让各个 hart 执行派发的工作，本课让同一个 hart 在多条调用链之间切换。
 
-**调度器（Scheduler）到底在变什么魔术？**
-打个生活中的比方：一台 CPU 核心就像**厨房里只有 1 位主厨**，而系统里同时有 20 道菜（线程/任务）要做。主厨怎么做到"看起来同时炒 20 道菜"？
-1. **每道菜配一张独立备菜台（内核栈 `kstack`）和一张便签纸（`CalleeContext`）**：主厨切菜到一半，把"切到第几刀、调料放哪了"记在便签上，转身去炒另一道菜；回来时照着便签恢复现场，丝毫不乱。
-2. **厨房挂一个每 10 毫秒响一次的闹钟（100 Hz 时钟中断）**：哪怕某道菜一直在死循环翻炒不肯主动让位，闹钟一响（**抢占 Preemption**），主厨也会强制暂停它，把灶台交给排在最前面、最该得到服务的菜。
-3. **4 位主厨各管一张待炒清单（Per-CPU `RunQueue`）+ 闲着的主厨去帮最忙的端盘子（Work-Stealing 工作窃取）**：既避免了 4 位主厨挤在一张总单前抢锁，又防止出现"1 号核累死、2 号核发呆"。
-4. **等水烧开时别干站着（`WaitQueue` 阻塞与唤醒）**：如果某道菜在等数据到达，直接把任务挪到"等待区"睡大觉（`Sleeping`），把 CPU 让给别人，等数据来了再精准叫醒。
+先区分三个动作。时钟给当前任务记账，片耗尽时提出重调度请求。调度器选择下一位，可能仍是当前任务。只有换人时，汇编才切换内核栈。
 
 ```mermaid
 flowchart LR
-    T["100 Hz 时钟中断 (on_timer_tick)"] -->|"扣除时间片 / 累加 vruntime"| F["标记 need_resched=true"]
-    F -->|"中断安全退出点"| P["preempt_schedule() -> schedule_irqoff()"]
-    P --> R["本地 RunQueue (EEVDF 挑最优 next)"]
-    R -->|"本地队列为空"| W["try_steal_task() 向最忙核心窃取任务"]
-    W -->|"全核均空"| I["切至本核 idle_task (wfi 省电休眠)"]
-    R -->|"选中 next"| S["context_switch (switch.S 换栈换寄存器)"]
-    S --> FIN["finish_task_switch() 在新栈上安全回队列旧任务"]
+    T["时钟记账"] -->|"片用尽"| P["退出时调度"]
+    P --> R["本地选择"]
+    R -->|"无候选"| W["尝试窃取"]
+    R -->|"选中"| S["换栈并收尾"]
+    W -->|"成功"| S
+    W -->|"失败"| I["留任或空闲"]
 ```
 
 ---
@@ -35,7 +29,7 @@ flowchart LR
 
 ### 2.1 线程控制块 `struct Task` 与四态状态机（`kernel/sched/include/sched/task.hpp`）
 
-在软件世界里，一个"线程"并不是什么神秘硬件，本质上就是堆上的一个 `Task` 结构体 + 一块 **16 KiB 独立内核栈**（`KSTACK_ORDER = 2`，即 $2^2 \times 4\text{ KiB}$）：
+在软件世界里，一个"线程"并不是什么神秘硬件，本质上就是堆上的一个 `Task` 结构体 + 一块 **16 KiB 独立内核栈**（`KSTACK_ORDER = 2`，即 2² × 4 KiB）：
 
 ```cpp
 enum class TaskState : u8 { Runnable = 0, Running = 1, Sleeping = 2, Zombie = 3 };
@@ -49,8 +43,7 @@ struct Task {
     i32 exit_code;
 
     // EEVDF / CFS 公平调度记账字段
-    u64 base_weight = 1024;   // 基准权重（NICE_0_WEIGHT = 1024）
-    u64 weight = 1024;        // 当前有效权重（权重越高，虚拟时间流逝越慢，分到 CPU 越多）
+    u64 weight = 1024;        // 权重决定虚拟时间的增速
     u64 vruntime = 0;         // 虚拟运行时间（衡量“已经享受了多少 CPU 份额”）
     u64 vdeadline = 0;        // 虚拟截止时间 = vruntime + calc_vdelta(slice, weight)
     u64 slice_ticks = 2;      // 单次时间片（2 ticks = 20 ms）
@@ -60,20 +53,15 @@ struct Task {
     paddr_t kstack_base;      // 16 KiB 独立内核栈底
     u64 kstack_top;           // 16 KiB 独立内核栈顶（栈从高地址向低地址生长）
 
-    sync::IrqSpinLock state_lock{}; // 保护 state / on_cpu / on_rq 的细粒度锁（对标 Linux pi_lock）
-    bool on_rq = false;
     lib::Atomic<bool> on_cpu{false}; // 该任务是否正在某颗 CPU 上使用它的栈
 };
 ```
 
 ### 2.2 为什么 `CalleeContext` 只需要保存 14 个寄存器而不是全部 32 个？
 
-对于不熟悉汇编的软件工程师，先理解一个关键概念：**函数调用约定（ABI）**。
-RISC-V CPU 有 32 个通用整数寄存器（就像 32 个超高速的 CPU 内部变量），编译器把它们分成两派：
-- **调用者保存寄存器（Caller-saved，`t0-t6`, `a0-a7`）**：编译器默认"只要调用一个函数，这些寄存器里的值就可能被改掉"，所以如果调用方以后还要用，编译器早就自动生成代码把它们存到栈上了。
-- **被调用者保存寄存器（Callee-saved，`s0-s11`）+ 返回地址 `ra` + 栈指针 `sp`**：共 **14 个寄存器（`14 × 8 = 112` 字节）**。编译器指望被调用的函数返回时它们原封不动。
+调用者不能依赖 `t0..t6` 和 `a0..a7` 跨函数调用保持。编译器可以把仍需使用的值留在栈中、移入其他寄存器或重新计算。普通调用返回时需要恢复 `s0..s11` 和 `sp`。切换还要记住继续执行的位置，因此另外保存 `ra`。这 14 个整数槽位共 112 字节。
 
-因为 `context_switch(prev, next)` 本身就是一次普通的 C 函数调用！调用方（`schedule_irqoff()`）已经由编译器自动处理好了 Caller-saved 寄存器，所以我们只需要手动保存/恢复这 **14 个寄存器**，就能完成一次完整的"时空穿越"！
+新线程第一次用 `ret` 进入跳板。老线程恢复到原先调用点的下一条机器指令，可能先执行函数尾声，之后才到 `finish_task_switch`。若从时钟中断返回，还有外层 288 字节陷入帧保护被打断的现场。
 
 ### 2.3 每核就绪队列 `RunQueue` 与等待队列 `WaitQueueHead`
 
@@ -84,7 +72,7 @@ RISC-V CPU 有 32 个通用整数寄存器（就像 32 个超高速的 CPU 内�
 
 ## 3. 关键代码逐段精读
 
-### 3.1 `switch.S`：18 行汇编如何实现"换头术"（逐行白话注解）
+### 3.1 `switch.S`：14 次存储、14 次加载与一次返回
 
 RISC-V 汇编里只需要认识 4 条指令：`sd reg, offset(base)` 把寄存器存进内存（Store Doubleword，8 字节）；`ld reg, offset(base)` 从内存加载回寄存器（Load Doubleword）；`mv dst, src` 复制寄存器；`ret` 跳转到 `ra` 寄存器记录的返回地址。
 
@@ -93,8 +81,8 @@ RISC-V 汇编里只需要认识 4 条指令：`sd reg, offset(base)` 把寄存�
 .global context_switch
 context_switch:
     # --- 第一步：把“旧线程 prev”的 14 个现场寄存器存进 prev->ctx 结构体 ---
-    sd ra,   0*8(a0)   # 保存返回地址 ra（下次切回 prev 时，就从这里继续往下执行！）
-    sd sp,   1*8(a0)   # 保存旧线程的内核栈顶指针 sp（切栈的核心！）
+    sd ra,   0*8(a0)   # 保存返回地址 ra（下次恢复到调用点之后）
+    sd sp,   1*8(a0)   # 保存旧线程暂停时的栈指针 sp
     sd s0,   2*8(a0)   # 保存 s0 (也是帧指针 fp)
     sd s1,   3*8(a0)   # 保存 s1 .. s11 这 11 个被调用者保存寄存器
     sd s2,   4*8(a0)   #   (偏移量每次加 8 字节，与 C++ struct CalleeContext 一一对应)
@@ -131,32 +119,32 @@ context_switch:
 kthread_trampoline:
     mv   a0, s0                 # 把藏在 s0 里的 Task* 放进第 1 个函数参数寄存器 a0
     call kthread_start_wrapper  # 跳入 C++ 包装器：先收尾 prev，再开中断，最后执行 entry_fn(arg)
-1:
+fallback:
     wfi                         # 正常不会返回；兜底休眠指令（Wait For Interrupt）
-    j    1b                     # 死循环跳回标签 1
+    j    fallback               # 回到等待指令
 ```
 
-> **读懂它的顿悟瞬间**：如果 `next` 之前也是在 `schedule_irqoff()` 里调用 `context_switch()` 被切走的，那么它保存的 `ra` 正是 `context_switch()` 的下一行（即 `finish_task_switch()`）。所以执行 `ret` 后，CPU 就神奇地"从旧线程的调用点进去，从新线程当年的暂停点出来"！
+> **在调试器中验证**　先检查返回地址处的指令。配套实验中老线程先从栈上加载外层返回地址，撤销当前栈帧，再用尾跳转进入切换收尾函数。
 
-### 3.2 EEVDF（Linux 6.6+ 默认调度算法）：兼顾公平与低延迟
+### 3.2 本课的 EEVDF 资格窗口
 
-老一代 CFS 只挑 `vruntime`（虚拟运行时间）最小的任务，但可能让短交互任务排在长计算任务后面。Linux 6.6 引入的 **EEVDF（Earliest Eligible Virtual Deadline First）**在 `pick_next_eevdf_locked()` 中用两步解决：
-1. **虚拟时间缩放**：`calc_vdelta(real_ticks, weight) = (real_ticks * 1024 * 1024) / weight`。权重翻倍（`weight = 2048`）的任务，每跑 1 tick 虚拟时间只涨一半，相当于自动获得 2 倍 CPU 份额。
-2. **资格判定（Lag）+ 最早虚拟截止时间（`vdeadline`）**：
-   - 先算队列中所有就绪任务的加权平均虚拟时间 `avg_vruntime`；
-   - 凡是 `t->vruntime <= avg_vruntime` 的任务（意味着它目前"吃亏了"，`lag >= 0`），就具备**调度资格（Eligible）**；
+对照 Linux v6.6 的 `pick_eevdf`，先把本课的简化规则算清楚。
+1. 每拍增加 `1024 * 1024 / weight`。每拍取整后再相加，与整片只取整一次可能有差异。
+2. **窗口资格与最早截止期**
+   - 计算等待链表的最小虚拟时间 `min_vr`，当前任务尚未回队。
+   - 候选须满足 `t->vruntime <= min_vr + 2048`。加权平均判定见第 18 课。
    - 在所有有资格的任务里，选出 `vdeadline` 最早的那个立刻执行！
 
 ### 3.3 时钟抢占与安全切换点
 
-为什么不能直接在时钟中断 `on_timer_tick()` 里面切线程？因为中断可能打断正在持有锁的临界区。`minios` 遵循 Linux 的两阶段抢占设计：
-1. `on_timer_tick()` 只做轻量记账：唤醒 `g_sleep_list` 中到期的休眠任务，累加 `cur->vruntime`，扣减 `cur->slice_remaining`；若归零则仅置标志位 `pcpu.need_resched = true`；
+退出最外层中断时才检查调度请求。此时仍要确认被打断的代码允许抢占。中断深度无法单独回答线程是否持锁。
+1. `on_timer_tick()` 负责扫描与记账：唤醒 `g_sleep_list` 中到期的休眠任务，累加 `cur->vruntime`，扣减 `cur->slice_remaining`；若归零则仅置标志位 `pcpu.need_resched = true`；
 2. 等到 `trap_dispatch()` 退出最外层中断（`is_irq && cpu.irq_depth == 0 && cpu.need_resched`）时，再调用 `sched::preempt_schedule()` → `schedule_irqoff(true)` 完成真正切换。
 
-### 3.4 工作窃取（`try_steal_task()`）与无丢唤醒（`sleep_until()`）
+### 3.4 工作窃取（`try_steal_task()`）与条件复查（`sleep_until()`）
 
-- **Work-Stealing**：当本地 `RunQueue` 为空时，扫描其他在线核找到 `nr_running` 最大的 `busiest`，用**非阻塞 `peer.lock.try_lock()`**（防止多核互相拿对方队列锁导致 AB-BA 死锁！）从队列**尾部**窃取 1 个任务（尾部任务往往缓存最冷，留热任务给原核）。
-- **无丢唤醒模式（`sleep_until(wq, pred)`）**：
+- **Work-Stealing**。本核已释放本地队列锁，才尝试获取其他核的锁。若 `peer.lock.try_lock()` 失败就放弃这次窃取。拿到锁后必须再检查队列是否为空，因为选目标时的负载可能已过时。
+- **等待条件复查（`sleep_until(wq, pred)`）**：
   ```cpp
   while (!pred()) {
       WaitEntry entry{};
@@ -174,13 +162,12 @@ kthread_trampoline:
 
 ## 4. 工程踩坑与设计权衡
 
-1. **多核最致命竞态：为什么绝不能在 `context_switch()` 之前把 `prev` 放回就绪队列？**
-   试想如果 CPU 0 在调用 `context_switch(&prev->ctx, &next->ctx)` **之前**就把 `prev` 放进了 `RunQueue`：此时 CPU 0 还踩在 `prev` 的内核栈上执行最后几条指令！就在这几纳秒内，CPU 1 可能通过 Work-Stealing 把 `prev` 偷走并加载运行——**两颗 CPU 同时在同一个 `prev` 栈上读写函数变量，瞬间把栈帧踩烂、随机崩溃！**
-   **正解**：引入 `rq.prev_to_finish` 与 `Task::on_cpu` 原子标志，直到 `context_switch()` 完毕、CPU 0 已经稳稳踩在 `next` 的栈上后，才在 `finish_task_switch()`（新线程则在 `kthread_start_wrapper()` 第一行）里把 `prev->on_cpu = false` 并重新入队！另一核心若偷到了还没来得及收尾的任务，也会先 `while (next->on_cpu.load(Acquire))` 礼貌等那几纳秒。
-2. **`state_lock` 彻底消灭"丢唤醒（Lost Wakeup）"与"重复入队（Double Enqueue）"**：
-   当任务 A 在 CPU 0 上准备休眠（`state = Sleeping`，尚未切走，`on_cpu == true`），同时 CPU 1 调用 `wake_up_task(A)`：在 `A->state_lock` 保护下，CPU 1 把 `A->state` 改回 `Runnable`，但看到 `A->on_cpu == true` 就**不立即入队**；随后 CPU 0 无论是走到 `schedule_sleep()` 还是 `finish_task_switch()`，都会在同一个 `state_lock` 下看到 `state == Runnable` 并把它精确入队一次——既不丢唤醒，也不可能入队两次把链表搞成环！
+1. **在哪个时刻可以重新使用旧栈？**
+   首先由新栈上的收尾代码把仍可运行的普通任务放回队列，然后清除旧任务的 `on_cpu` 标志。其他核摘走任务后仍要等这次发布。检查 `try_lock` 时，还要确认获取操作读取了上一位持锁者发布的同一个原子对象。
+2. **谁能把任务从 Sleeping 送回队列？**
+   本课的 `wake_up_task` 检查状态后调用 `enqueue_task`。若两个核同时观察到 Sleeping，如何避免重复入队？请对照第 10 课引入的 `state_lock`。条件检查和等待者登记之间漏掉唤醒，是需要另行解决的问题。
 3. **跨核入队为何要发一次 `sbi::send_ipi(target)`？**
-   空闲的从核在 `secondary_sched_loop()` 中执行 `arch::wfi()`（Wait For Interrupt，低功耗停机等待中断）。如果不发 IPI，空闲从核就要傻等到下一个 10 ms 时钟滴答才醒来干活；发一发 IPI 能在微秒级瞬间叫醒目标核领任务。
+   IPI 能让空闲核有机会返回循环检查队列。第 04 课的软件中断处理器本身没有设置重调度标志，普通计算线程不保证立刻被抢占。
 4. **为什么 `wait_pid()` 回收僵尸进程前必须等 `!target->on_cpu.load(Acquire)`？**
    僵尸任务在 `exit_current()` 中将 `state = Zombie` 后还要再执行几条指令才能通过 `context_switch()` 彻底离开自己的内核栈。父进程若只看 `state == Zombie` 就立刻 `buddy::free_pages(target->kstack_base)`，就会把子进程脚下正在用的栈给抽掉！
 
@@ -190,11 +177,11 @@ kthread_trampoline:
 
 | 机制 | `minios` 实现 | Linux 6.x 对应源码 | 忠实度与教学简化 |
 | :--- | :--- | :--- | :--- |
-| **任务描述符** | `struct Task` (`sched/task.hpp`) | `struct task_struct` (`include/linux/sched.h`) | 核心字段（状态、权重、`vruntime`/`vdeadline`、内核栈、`state_lock`、`on_cpu`）与 Linux 一一对应。 |
-| **底层汇编切换** | `context_switch()` (`sched/switch.S`) | `__switch_to()` (`arch/riscv/kernel/entry.S`) | 同为保存/恢复 14 个 Callee-saved 寄存器 + `ra`/`sp`；Linux 额外处理浮点寄存器（FPU/Vector 懒保存）与 `tp` 切换。 |
-| **切后收尾协议** | `finish_task_switch()` (`sched/sched.cpp`) | `finish_task_switch()` (`kernel/sched/core.c`) | 防跨核共栈竞态的 `on_cpu` + `prev_to_finish` 机制完全忠实于 Linux SMP 调度器核心设计。 |
-| **公平调度算法** | `pick_next_eevdf_locked()` | `pick_eevdf()` (`kernel/sched/fair.c`) | 忠实实现加权 `avg_vruntime`、`lag >= 0` 资格判定与最早 `vdeadline` 选择；Linux 用增强红黑树（Augmented RB-Tree）将选人复杂度做到 $O(\log N)$，`minios` 用双向链表以保持代码极简直观。 |
-| **条件等待队列** | `WaitQueueHead` + `sleep_until()` | `wait_queue_head_t` + `wait_event()` (`kernel/sched/wait.c`) | "先改状态入队 → 二次验条件 → 休眠"三步曲及持锁回调机制（`__wake_up_common`）与 Linux 同构。 |
+| **任务描述符** | `struct Task` | `struct task_struct` | 对照运行状态、权重、内核栈与上下文。 |
+| **底层汇编切换** | `context_switch()` (`sched/switch.S`) | `__switch_to()` (`arch/riscv/kernel/entry.S`) | 整数上下文共 14 个槽位，已含返回地址和栈指针。对比两者如何使用 `tp` 切换。 |
+| **切后收尾协议** | `finish_task_switch()` (`sched/sched.cpp`) | `finish_task_switch()` (`kernel/sched/core.c`) | 防跨核共栈竞态的 `on_cpu` + `prev_to_finish` 机制可与 Linux 的切后交接比较。 |
+| **调度算法** | `pick_next_eevdf_locked()` | `kernel/sched/fair.c` | 本课在最小值窗口内选最早截止期，比较之前要先核对候选集合。 |
+| **条件等待队列** | `WaitQueueHead` + `sleep_until()` | `wait_queue_head_t` + `wait_event()` (`kernel/sched/wait.c`) | 比较条件复查与等待节点的生命期。本课先释放等待队列锁，再调用回调。 |
 
 ---
 
@@ -203,7 +190,7 @@ kthread_trampoline:
 ### 动手实验
 
 ```bash
-# 1. 切换到第 4 课并查看相对第 3 课的增量代码
+# 1. 在干净副本中切换到第 4 课，查看增量代码
 git checkout lesson-04
 git diff --stat lesson-03..lesson-04
 
@@ -213,11 +200,11 @@ make clean && make build && make test-p4
 
 ### GDB 观察点
 
-启动 4 核调试 `make debug SMP=4`，连接 GDB：
+单核调试使用 `make debug SMP=1`，连接 GDB：
 
 ```gdb
 target remote :1234
-b context_switch
+b *context_switch
 c
 # 1) 在第一次上下文切换处停下，对比 prev(a0) 与 next(a1) 两个现场
 p *(sched::CalleeContext*)$a0
@@ -226,13 +213,30 @@ p *(sched::CalleeContext*)$a1
 x/i ((sched::CalleeContext*)$a1)->ra
 p ((sched::Task*)(((sched::CalleeContext*)$a1)->s0))->name
 
-# 2) 单步执行完 ld sp, 1*8(a1) 和 ret，观察 sp 瞬间切到新内核栈并落入跳板函数
-si 30
+# 2) 从第一条 sd 开始，前 16 条包含全部保存和 ld ra、ld sp
+si 16
+info registers sp ra
+# 再执行 12 条加载和 ret。新线程到跳板，老线程回到调用点之后。
+si 13
 info registers pc sp ra
 ```
 
 ### 思考题
 
 1. 假如 `sched::kthread_create()` 创建新线程后，`kthread_start_wrapper()` 里面**忘记调用 `arch::enable_irq()`**，系统会出现什么怪现象？提示：回想 `schedule_irqoff()` 是在关中断状态下进入 `context_switch()` 的。
-2. 在 `try_steal_task()` 中，为什么必须调用非阻塞的 `peer.lock.try_lock()` 而不是阻塞的 `peer.lock.lock()`？如果 CPU 0 拿着 `rq[0].lock` 想去偷 `rq[1]`，同时 CPU 1 拿着 `rq[1].lock` 想去偷 `rq[0]`，会发生什么？
-3. 在 `sched::run_selftests()` 中，6 个 `cpu_worker` 的权重分别设为 `2048`（偶数号）和 `512`（奇数号），相差 4 倍。请结合 `calc_vdelta()` 公式推算：当两个任务都运行了相同的 10 个真实时钟滴答后，它们的 `vruntime` 各增加了多少？在持续 CPU 密集竞争下，权重 2048 的任务获得的 CPU 时间片大约是权重 512 任务的多少倍？
+2. 在 `schedule_irqoff` 中找出释放本核队列锁的语句。如果把它移到窃取之后，并把对端的尝试加锁改成阻塞加锁，两个核能否互相等待？画出每个核已持有和等待的锁。
+3. 单核上只保留两个持续计算且不主动让出的线程，权重为 2048 和 512。每片两拍，刚运行的任务要到换栈后才能回队。能否连选两片？从教材仓库根目录运行 `python3 scripts/book_labs.py 04`。两线程得到 100、100 拍，加一个权重 512 的线程后得到 100、50、50 拍。请用候选集合解释上限。
+
+### 在临时内核中核对现场
+
+在本版仓库根目录运行 `python3 scripts/book_sched.py`。两组实验都使用单核。只有抢占实验打开定时器，定时批次实验直接调用记账函数。
+
+| 记录 | 应当核对的关系 |
+| --- | --- |
+| fresh、land、join | 四次换栈，保存的返回点相同。首次进入新线程使用预置跳板。退出码 73，再次查询得到 −1。 |
+| freeze、back | 原栈指针减陷入帧地址等于 288。两拍后原循环仍能读到 a3 和 t2 的记号。 |
+| early | 等待者登记后提前收到通知。当前任务仍在执行，却已经进入就绪链。 |
+| all、due | 33 个普通等待者中，广播遗漏 1 个。定时路径按 16、16、1 完成扫描。 |
+| group、hooks | 65 个普通任务分三轮就绪。持久回调要另测，原版连续通知两次仍未访问第 33 个回调。 |
+
+脚本会单独报告补唤醒数。分批对照限于没有新加入和并发撤销的普通等待者，不能直接套用到持久订阅。

@@ -1,0 +1,83 @@
+\section{改造实验二，在每次只能写 13 字节时复制文件}
+
+前面验证了整条链可以一次交出。现在换一个问题。文件复制的下一次写必须依赖上一次返回的实际长度，提前把所有写都排进链会有什么困难？我们故意让写端每次至多接收 13 字节，再把源文件设为 4,179 字节。它跨过一个 4 KiB 页，又留下不能被 13 或 256 整除的尾巴。
+
+\subsection{给 VFS 装一个可控的写端}
+
+打开 \code{transfer.hpp} 中的 \code{capped}。测试创建一个只实现写回调的 \code{FileOps}，把它挂到临时 \code{File} 上。\code{priv} 指向保存真实目标文件和测试开关的 \code{Sink}。这使实验能改变一次写入的上限，文件内容仍然经由本课的 VFS 和页缓存完成。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+isize capped(fs::File* f, const void* src, usize n) {
+    auto* sink = static_cast<Sink*>(f->priv);
+    if (sink->stall && sink->target->offset == 26) return 0;
+    return fs::write(sink->target, src, n > 13 ? 13 : n);
+}
+\end{lstlisting}
+\end{minipage}\par
+
+源数据按位置生成，每个字节取 $37i+\lfloor i/256\rfloor$ 的低八位。若所有位置都写同一个字符，复制器忘记推进源地址，读回时仍可能逐字节相等。这里每 256 字节又增加一个量，使相邻两个输入块开头也能区别。验证时同时比较文件长度和全部有效字节，数据中的零字节不会提前结束比较。
+
+始终只允许一条请求在途。小函数 \code{issue} 先递增编号，提交，再用 \code{uring\_enter(r, 1)} 等待轮询线程，最后领取并核对相同编号。它把返回的有符号结果交给调用者。一个请求完成再开始下一个，性能上没有利用并行度，却很适合把对象生命期和短写续传先证明清楚。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode] (a) at (0,1) {从 copied 读 256};
+\node[kernnode] (b) at (5.9,1) {得到 n，cursor 置零};
+\node[graynode] (c) at (11.6,1) {读到 EOF，结束};
+\node[kernnode] (d) at (5.9,-1) {从 cursor 写剩余部分};
+\node[hwboxnode] (e) at (11.6,-1) {写零，报告停滞};
+\node[usernode] (f) at (5.9,-3) {两种位置各推进 m};
+\draw[vecarrow] (a)--(b);
+\draw[vecarrow] (b)--node[above]{n = 0}(c);
+\draw[vecarrow] (b)--node[right]{n 正}(d);
+\draw[vecarrow] (d)--node[above]{m = 0}(e);
+\draw[vecarrow] (d)--node[right]{m 正}(f);
+\draw[vecarrow] (f.west) -| node[pos=.25,below]{已写完本块}(a);
+\draw[vecarrow] (f.east) -- ++(1.2,0) |- node[pos=.28,right]{还有余量} ([yshift=-.23cm]d.south east) -- (d.south east);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{两个位置为什么必须分开}
+
+\code{copied} 是整份文件已经确认写入的字节数，\code{cursor} 是当前缓冲区中已经交出去的字节数。令本轮读请求的起点为 $B$，得到 $n$ 字节。写循环开始时维护
+\[
+  \mathit{copied}=B+\mathit{cursor},\qquad
+  0\le\mathit{cursor}\le n\le256 .
+\]
+下一条写的地址为 \code{buf + cursor}，请求长度为 \code{n - cursor}。若写端报告正数 $m$，先检查 $m$ 没有超过所请求的余量，再同时推进两个位置。由于余量严格下降，一块缓冲区最多经历 $n$ 次正进展。写完本块，\code{copied} 才是下一次读应使用的起点。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r r r r X@{}}
+\toprule
+写序号 & 块内起点 & 请求 & 实际 & 结束后的文件进度 \\
+\midrule
+1 & 0 & 256 & 13 & 13 \\
+2 & 13 & 243 & 13 & 26 \\
+3 & 26 & 230 & 13 & 39 \\
+19 & 234 & 22 & 13 & 247 \\
+20 & 247 & 9 & 9 & 256，允许覆盖缓冲区 \\
+21 & 0 & 256 & 13 & 269，来自第二次读 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+若只推进目标位置而每次都从 \code{buf} 开始写，长度最终仍为 4,179，内容却会重复。若把 \code{copied} 增加请求量而非返回量，下一次读就会跳过数据。还有一种错误更隐蔽，先发下一块读来填满同一数组，上一条写可能才刚从 SQ 取到了数组地址。回到开头的 \code{bat}，就知道为什么这里要一直等到结果。
+
+\subsection{哪一条请求让计数从 344 到 345}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py pump
+pump stall=0 bytes=4179 reads=18 writes=327 total=345
+pump stall=1 bytes=26 reads=1 writes=3 total=4
+\end{lstlisting}
+\end{minipage}\par
+
+$4{,}179=16\times256+83$。每个满块需要 $\lceil256/13\rceil=20$ 次写，尾块需要 $\lceil83/13\rceil=7$ 次写，所以写请求共 327 条。十七次非空读加上这些写只有 344。复制器没有事先把源长度当成停止条件，还要在偏移 4,179 处再读一次，拿到零才确认结束。
+
+第二轮让第三次写返回零。仍有 230 字节等待交付，若机械地更新两个位置再重试，将永远请求相同的内容。实验选择停止并核对已写出的 26 字节。此时输入文件自己的当前位置已经推进到 256。若之后要恢复，可以继续持有这块缓冲区从 26 开始写，也可以重新从源文件显式位置 26 读取。直接使用输入文件的当前位置会丢掉 230 字节。
+
+这条测试把负结果当作断言失败，集中检验短写和零进展。实际服务还要定义失败后的恢复策略、是否重试和恢复前如何检查源文件有没有变化。现在已经可以准确指出恢复所需的最小信息，至少得有源内容的身份以及最后确认的目标位置。

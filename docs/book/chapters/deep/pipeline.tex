@@ -1,0 +1,92 @@
+\section{从一段汇编推导流水线哪里会停}
+\label{sec:pipeline}
+刚才我们逐条解释了 \code{charge}。那张寄存器表描述的是每条指令在架构上完成之后，应当看到的结果。真正实现处理器时，可以在第一条指令还没结束前就开始处理下一条。对写内核的人来说，这引出了两个很实际的问题，依赖何时会让处理器等下去？发生异常时，怎样才能让软件仍然看到一个干净的边界？
+
+\subsection{先给一台可以手算的机器定规则}
+把一条指令分成五段。F 从 PC 对应的位置取指，D 译码并读寄存器，X 做整数运算、计算有效地址或判断分支，M 访问数据缓存，W 把结果写回寄存器。假设取指和数据访问端口独立，每段每拍能接收一条指令，数据命中时 M 占一拍。没有寄存器结果的指令也在图里走完五格，方便统一计时。
+
+以下是一台教学用的顺序发射处理器。给它加两条旁路，允许 X 段末的算术结果在下一拍送到下一条指令的 X 输入，也允许 M 段末的加载结果在下一拍送到 X 输入。若 D 发现下一拍的 X 还取不到所需值，就暂时让前端停住。把这些假设写下来十分重要。RISC-V 没有规定一台兼容处理器一定具有这五段，也没有规定一次缓存未命中要罚几拍。
+
+\begin{hwbox}{延迟和吞吐量}
+若一条指令走完要五拍，十条互不依赖的指令共需几拍？第一条的 W 在第 5 拍，第二条在第 6 拍，第十条在第 14 拍。流水线填满后，每一拍都有一条在末端完成。单条延迟仍是五拍。若一段工作只能在上一段的结果回来后才开始，就得另算这条依赖链有多长。
+\end{hwbox}
+
+\subsection{旁路能转发结果，不能提前创造结果}
+先从 \code{charge} 取三条，故意把加载和使用它的加法放在一起。为简化本图，\code{a1} 和 \code{a2} 已经就绪。下面标出的每个字母都表示占用一个阶段的一拍，D 重复表示这一条指令被留在译码段。
+\begin{lstlisting}[language=RISCV]
+ld    a0, 8(a1)       # read bytes
+add   a0, a0, a2      # new bytes
+addi  a3, a3, 1       # independent count update
+\end{lstlisting}
+\begin{center}
+\begin{tikzpicture}[x=1.35cm,y=.75cm]
+\foreach \i in {1,...,8} {\node[font=\footnotesize] at (\i,1) {第 \i 拍};}
+\foreach \y/\name in {0/ld,-1/add,-2/addi} {\node[anchor=east,font=\ttfamily\small] at (.43,\y) {\name};}
+\foreach \x/\v in {1/F,2/D,3/X,4/M,5/W} {\node[memcell,minimum width=1.26cm,minimum height=.61cm,fill=SoftBlue] at (\x,0) {\v};}
+\foreach \x/\v in {2/F,3/D,5/X,6/M,7/W} {\node[memcell,minimum width=1.26cm,minimum height=.61cm,fill=SoftGreen] at (\x,-1) {\v};}
+\node[memcell,minimum width=1.26cm,minimum height=.61cm,fill=SoftRed] at (4,-1) {D};
+\foreach \x/\v in {3/F,4/F,5/D,6/X,7/M,8/W} {\node[memcell,minimum width=1.26cm,minimum height=.61cm,fill=CodeBg] at (\x,-2) {\v};}
+\draw[redarrow] (4.31,-.25)--(4.7,-.75);
+\node[font=\footnotesize,text=DarkRed] at (4.5,-3) {第 4 拍末才得到数据，第 5 拍才能使用。重复的 F 表示前端保持原指令。};
+\end{tikzpicture}
+\end{center}
+第 3 拍 \code{ld} 在 X 段算出的仅仅是地址。如果把这个结果直接旁路给 \code{add}，后者会把 24 加到地址上。真正的旧流量要到第 4 拍末才从数据端口返回。原计划在第 4 拍进入 X 的 \code{add} 因此得等一拍。上一条加载指令照常前进，X 在第 4 拍没有接到有效新指令。这个空位置叫气泡。
+
+把独立的计数更新移到两条指令之间。假设它的旧次数已经备好，新的时间表如下。
+\begin{center}\small
+\begin{tabular}{lccccccc}
+\toprule
+指令 & 1 & 2 & 3 & 4 & 5 & 6 & 7 \\
+\midrule
+\code{ld a0,8(a1)} & F & D & X & M & W & & \\
+\code{addi a3,a3,1} & & F & D & X & M & W & \\
+\code{add a0,a0,a2} & & & F & D & X & M & W \\
+\bottomrule
+\end{tabular}
+\end{center}
+现在 \code{add} 自然落在第 5 拍的 X，不需要再停。原来的 8 拍变成 7 拍。这里的重排必须同时满足数据依赖和程序语义。例如两次访存可能指向同一字节时，单看寄存器名不同不够。若要交换两次可能失败的访问，还要考虑异常顺序。编译器的合法变换也不能随意套到处理设备寄存器的手写汇编上。
+
+\subsection{对真实的六条指令画依赖图}
+回到原始顺序。为简洁，把 \code{lw}、\code{ld} 记为 $L_c,L_b$，两次加法为 $A_c,A_b$，两次写入为 $S_c,S_b$。下标 $c$ 代表次数，$b$ 代表字节数。
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[graynode] (base) at (1.3,0) {项地址\\\code{a1}};
+\node[hwboxnode] (lc) at (5,1) {$L_c$\\取 4 字节};
+\node[hwboxnode] (lb) at (5,-1) {$L_b$\\取 8 字节};
+\node[kernnode] (ac) at (9,1) {$A_c$\\加 1};
+\node[kernnode] (ab) at (9,-1) {$A_b$\\加 \code{a2}};
+\node[usernode] (sc) at (13,1) {$S_c$\\写低 32 位};
+\node[usernode] (sb) at (13,-1) {$S_b$\\写 64 位};
+\foreach \a/\b in {base/lc,base/lb,lc/ac,lb/ab,ac/sc,ab/sb} {\draw[vecarrow] (\a)--(\b);}
+\end{tikzpicture}
+\end{center}
+图只画数据值的主要来源，两个存储还要再次使用项地址。源码先更新次数，再更新流量。本次机器码先加载两者，再算流量和次数，最后写次数和流量。可见源码行号并不构成一张可靠的时序图。
+
+\begin{labbox}{拿真实顺序填十格}
+原顺序是 $L_c,L_b,A_b,A_c,S_c,S_b$。先假定两次存储的数据可以转发到 M 段，且没有其他停顿。六条指令理想用时 $6+4=10$ 拍。哪对操作还会造成一个气泡？只对调两次加法后呢？
+
+原顺序中 $L_b$ 紧挨着 $A_b$，需要等一拍，所以共 11 拍。对调后，$L_c$ 和 $A_c$ 之间隔着 $L_b$，$L_b$ 和 $A_b$ 之间隔着 $A_c$。两条链都能及时拿到值，耗时为 10 拍。切换到没有存储数据转发的机器时，请重新计算最后两条，这个 10 拍的答案没有跨机器的保证。
+\end{labbox}
+
+\subsection{分支走错路，能把计数器加错吗}
+回到类型判断。假设前端默认分支不跳转，到分支的 X 段末才确定比较结果。比较时，后面的 \code{lw} 在 D、\code{ld} 在 F。若类型不符，控制器丢弃这两条，再从 \code{0x8020008A} 取指。在这台模型机上，错误预测占了两个取指位置。若 1000 次请求有 30 次类型不符，且没有其他停顿重叠，则这处分支多花 60 拍。不能把这个结果直接乘以本机 QEMU 串口时间来估算服务器性能。
+
+真实处理器还可能让更年轻的指令在更早的指令结束前就开始执行。为了让异常现场可恢复，可以给指令按程序顺序编号，暂存尚未确认的结果，按顺序决定何时让它们成为架构状态的一部分。这一步称为提交或退休。一个常见实现是重排序缓冲区。并非每个 RISC-V 核都使用它。写内核真正依赖的是处理器给出的异常边界。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+假设暂停点 & 可以已经发生的变化 & 此时还不能当成已完成的操作 \\
+\midrule
+类型不符合，跳过更新 & 分支之前的地址计算和类型读取 & 错误路径上的两次写入 \\
+第二条加载同步缺页 & 较早的计数加载已更新 \code{a3} & 故障加载对 \code{a0} 的新赋值及其后的写入 \\
+两次写之间收到中断 & 第一次写已在程序顺序上完成 & 第二次写及后续函数返回 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+表中假设普通内存、自然对齐、可精确报告的异常。第二行要单独构造映射边界，刚才那组 64 字节对齐的对象本身不会横跨一页。这里说的执行边界也不意味着其他核心同一刻看见了所有旧写入。另一个核心按什么顺序观察内存，留到第 5 章处理。
+
+\subsection{加速判断题，为什么少了两条指令却可能更慢}
+设两个实现产出相同结果。A 退休 100 万条指令，每条平均 1.2 个周期。B 利用指针表减少了 20 万条指令，但数据依赖变长，平均每条 1.7 个周期。若时钟均为 2 GHz，A 耗时 $1.2\times10^6/(2\times10^9)=0.6$ ms，B 耗时 $0.8\times1.7/2=0.68$ ms。B 的指令数较少，总周期反而多了约 $13.3\%$。
+
+对这个例子，B 在什么条件下才能胜出？用 $N$ 表示退休指令数，$C$ 表示每条指令平均周期，$f$ 表示处理器时钟频率，时间 $T=NC/f$。频率相等时，B 要求 $C_B<1.2/0.8=1.5$。先求出能改变结论的阈值，再决定下一项实验要测什么。这里的周期是处理器周期，第 3 章 \code{rdtime} 读的是平台时间基准，两者不可直接混用。

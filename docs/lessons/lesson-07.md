@@ -1,155 +1,189 @@
-# 第 07 课：网络协议栈与 BSD Socket（VirtIO-Net / `SkBuff` / ARP / IPv4 / ICMP / UDP / TCP）
+# 第 07 课：追踪一份网关回显和一条 TCP 连接
 
-> - **Git 标签**：`lesson-07`（基准对比：`git diff lesson-06..lesson-07`）
-> - **核心文件**：`kernel/drivers/virtio_net.cpp`、`kernel/net/include/net/{skbuff,net}.hpp`、`kernel/net/{net,tcp_socket}.cpp`、`scripts/test_phase7.sh`
-> - **对标 Linux 6.x 源码**：`drivers/net/virtio_net.c`、`include/linux/skbuff.h`、`net/ipv4/{arp,ip_input,ip_output,icmp,udp,tcp_input,tcp_output,tcp_cong}.c`、`net/socket.c`
-> - **本课验收命令**：`make test-p7`（挂载 QEMU `-netdev user` SLIRP 真实虚拟网卡，实测 ARP 解析 + Ping 通网关 `10.0.2.2` + UDP 零拷贝 + TCP 三次握手/双向 Echo/四次挥手）
+> 对应教材第 9 章和 `lesson-07`。建议先做两次短读，再沿驱动、协议和调度器走一遍。实验中的读写者都是内核线程，手里持有 `File*`。它们没有经过用户态系统调用。
 
----
+## 1. 从应用接口进入
 
-## 1. 为什么需要这一层？（问题与架构）
-
-网络协议栈是分层封装的教科书典范：应用层只关心字节流（TCP）或数据报（UDP），而网卡 DMA 只收发原始以太网帧。如果在 L4 → L3 → L2 每一层都 `malloc` 新缓冲区并 `memcpy` 载荷，单包就会产生 3~4 次内存拷贝，吞吐量断崖下跌。
-
-Linux 的核心武器是**零拷贝双向可扩展缓冲区 `sk_buff`**（`minios` 中为 `net::SkBuff`），以及将 BSD Socket 直接桥接为 **VFS `fs::File*`**：
-
-```mermaid
-flowchart LR
-    APP["BSD Socket API / VFS FileOps (read/write/poll/close)"] --> L4["L4: TCP 状态机 / UDP 队列 (tcp_socket.cpp)"]
-    L4 -->|"TX: skb->push(Tcp/UdpHdr)"| L3["L3: IPv4 路由 + 校验和 (net.cpp)"]
-    L3 -->|"dst==127.x.x.x 零拷贝环回"| L3
-    L3 -->|"TX: ARP 查 MAC + skb->push(EthHdr)"| DRV["VirtIO-Net TX Q1 (virtio_net.cpp)"]
-    DRV2["VirtIO-Net RX Q0 + net-rx 线程"] -->|"RX: eth_input -> skb->pull(EthHdr)"| L3R["ipv4_input -> skb->pull(ihl)"]
-    L3R -->|"ARP / ICMP / UDP / TCP"| L4
-```
-
-架构上还有一项决定性的前瞻设计：`sock_create()` 返回的不是自定义句柄，而是标准 `fs::File*`（`InodeType::Socket`，挂接 `g_sock_fops`）。这让 Socket 天然支持 `fs::read`/`write`/`close`，并直接成为第 08 课 `epoll` 与第 09 课 `io_uring` 的统一监控对象。
-
----
-
-## 2. 核心数据结构与协议/线缆布局
-
-### 2.1 零拷贝 `SkBuff`（`kernel/net/include/net/skbuff.hpp`）
-
-```text
-|<--- headroom (初始 128 B) --->|<------ len() 有效协议载荷 ------>|<--- tailroom --->|
-storage[0]                     data                               tail               storage[1800]
-       <-- push(n): data -= n   |  pull(n): data += n -->   put(n): tail += n -->
-```
-
-- **`SkBuff::CAPACITY = 1800`**（容纳标准 1518B 以太网帧及头部余量），**`HEADROOM = 128`**。
-- **发送路径（自顶向下）**：应用数据经 `put_bytes()` 拷入 `tail`；TCP/UDP、IPv4、Ethernet 各层仅调用 `skb->push(sizeof(Hdr))`，以 $O(1)$ 指针减法在头部前压入协议头，全程零数据搬移。
-- **接收路径（自底向上）**：`eth_input()` → `ipv4_input()` → `tcp_input()`/`udp_input()` 逐层调用 `skb->pull(hdr_len)` 剥离头部，最后按 IPv4 `total_len` 修剪以太网最小帧填充字节（`skb->tail = skb->data + total_len`）。
-
-### 2.2 硬件背景：字节序（大小端）与线缆协议头
-
-**零基础理解大小端（Endianness）**：一个 16 位数字 `0x0800` 在内存里占 2 个字节，但不同硬件排放顺序相反——x86 与 RISC-V CPU 把低位字节放前面（**小端序 Little-Endian**：`00 08`），而互联网标准协议规定把高位字节放前面（**大端序 Big-Endian / 网络字节序**：`08 00`）。因此发包前必须用 `htons`/`htonl` 翻转字节序，收包后再用 `ntohs`/`ntohl` 翻回来；结构体加 `__attribute__((packed))` 是为了禁止编译器在字段间插入对齐填充字节，保证内存布局与网线上的比特流严丝合缝。校验和统一由 RFC 1071 一补码求和函数 `inet_checksum()` 计算：
-- **`EthHdr` (14 B)**：`dst[6]`, `src[6]`, `ethertype`（`ETH_P_IPV4 = 0x0800`, `ETH_P_ARP = 0x0806`）。
-- **`ArpPkt` (28 B)**：`htype(1)`, `ptype(0x0800)`, `hlen(6)`, `plen(4)`, `oper`(1=Request, 2=Reply), `sha/spa/tha/tpa`。
-- **`Ipv4Hdr` (20 B)**：`ver_ihl(0x45)`, `total_len`, `id`, `frag_off(0x4000 DF)`, `ttl(64)`, `proto`（`1=ICMP`, `6=TCP`, `17=UDP`）, `checksum`, `src_ip`, `dst_ip`。
-- **`TcpHdr` (20 B)**：`src_port`, `dst_port`, `seq`, `ack`, `data_off(5 << 4)`, `flags`（`TCP_FIN=0x01`, `TCP_SYN=0x02`, `TCP_RST=0x04`, `TCP_PSH=0x08`, `TCP_ACK=0x10`）, `window`, `checksum`（需拼接 12B IPv4 伪首部计算）, `urgent`。
-
-### 2.3 VirtIO-Net 网卡双队列、轮询 vs 中断与 Socket 状态机
-
-- **VirtIO-Net（`kernel/drivers/virtio_net.cpp`）**：和第 06 课的 VirtIO-Blk 一样通过 MMIO + DMA 环形队列工作，但网卡收发是异步双向的，因此匹配 `VIRTIO_DEV_NET = 1` 并从 `REG_CONFIG_MAC (0x100)` 读出 6 字节 MAC 地址后，会同时建两条 `QSIZE = 8` 的 Virtqueue：**RX(Queue 0，收包)** 与 **TX(Queue 1，发包)**。驱动预先往 RX 队列塞满 8 张空白 2048B 内存页，网线一有帧到达，网卡 DMA 直接填进空白页并推进 `Used` 环。
-- **轮询（Polling）与硬件中断（Interrupt / NAPI）的区别**：网卡收包后有两种通知内核的方式——**轮询**是内核定时去翻信箱（简单但空转耗电，本课 `net-rx` 线程每 10ms 查一次，单次上限 `budget = 16` 帧）；**中断**是网卡一收包就拉响门铃打断 CPU，但高流量下每秒百万次中断会把 CPU 炸瘫。真实 Linux 用折中的 **NAPI**（第一个包按门铃唤醒，随后关门铃一口气批量收完），我们将在第 13 课升级落地！
-- **`Socket`（`kernel/net/tcp_socket.cpp`）**：内置 10 态 `TcpState`（`Closed` → `Listen` / `SynSent` → `SynRcvd` → `Established` → `FinWait1`/`FinWait2`/`CloseWait`/`LastAck`/`TimeWait`）、`snd_nxt`/`snd_una`/`rcv_nxt`、Reno 拥塞窗口 `cwnd = 1460` / `ssthresh = 16384`、8 KiB 环形接收缓冲 `rx_ring[SOCK_RX_CAP]`、`accept_queue[MAX_BACKLOG=16]` 以及供阻塞和 `epoll` 共用的 **`sched::WaitQueueHead poll_wq`**。
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 VirtIO-Net 网卡收发与 ARP 广播“找邻居”（`virtio_net.cpp` / `net.cpp`）
-
-**零基础理解一次真实 Ping 网关发生了什么**：你的内核只有网关的 IP 地址 `10.0.2.2`，但以太网交换机/QEMU 虚拟路由器只认 6 字节物理硬件地址（MAC）。于是发包前会自动触发一段“广播喊人”流程：
-1. `ipv4_send(dst_ip, proto, skb)` 先把 20B IPv4 头压入 `skb`（`skb->push(sizeof(Ipv4Hdr))`），若目标为 `127.x.x.x` 或本机 `10.0.2.15`，**不走网卡、不做以太网封装，直接把同一个 `SkBuff*` 交给 `ipv4_input(skb)`**，实现全协议栈零拷贝环回。
-2. 若走物理网卡：非同网段目标统一把下一跳 `next_hop` 指向默认网关 `IP_GATEWAY (10.0.2.2)`。查询 16 项 `g_arp_table`；未命中时最多重试 5 轮发送目标 MAC 为 `FF:FF:FF:FF:FF:FF` 的广播 **`arp_send_request(next_hop)`**，期间穿插 `poll_rx()` 与 `sleep_ticks(1)` 等待对端回包。
-3. 网卡侧 `virtio_net::send_frame()` 在用户帧前拼上 `g_hdr_len`（v1 为 10B、v2 为 12B）全零 `VirtioNetHdr`，填入 TX 队列（Queue 1）描述符、写内存屏障 `fence_iorw_iorw()` 并敲响 `REG_QUEUE_NOTIFY = 1` 门铃；网关回复的 ARP 帧经 RX 队列（Queue 0）被 `poll_rx()` 捞出，`arp_input()` 将网关 MAC 写入 `g_arp_table`，随后的 ICMP Echo Request 即可顺利封装 14B `EthHdr` 发出并收到 Echo Reply！
-
-### 3.2 TCP 四元组精确分发与状态机推进（`kernel/net/tcp_socket.cpp`）
-
-```text
-客户端 (SynSent)                服务端 (Listen -> SynRcvd)
-   |-- SYN (seq=1000) ------------->|  1. 匹配 listener，新建 child Socket，发 SYN+ACK
-   |<-- SYN+ACK (seq=5000, ack=1001)|  2. 客户端进 Established，回 ACK
-   |-- ACK (ack=5001) ------------->|  3. child 进 Established，sock_accept() 返回
-   |<== PSH+ACK 双向字节流 Echo ===>|  4. 写入 8 KiB rx_ring，按 Reno 策略增长 cwnd
-   |-- FIN+ACK / ACK -------------->|  5. 四次挥手：Established -> FinWait1/CloseWait -> Closed
-```
-
-```cpp
-// 1. 优先精确匹配四元组 (local.port, peer.port, peer.ip)，其次回退到 LISTEN 监听套接字
-if (!exact && listener && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
-    auto* child = new Socket();
-    child->tcp_state = TcpState::SynRcvd;
-    child->rcv_nxt = seq + 1;
-    child->snd_nxt = 5000;
-    register_socket(child);
-    tcp_send_segment(src_ip, dport, sport, child->snd_nxt++, child->rcv_nxt,
-                     TCP_SYN | TCP_ACK, static_cast<u16>(SOCK_RX_CAP));
-    // 推入 listener->accept_queue 并唤醒等待 accept / epoll 的线程
-    listener->poll_wq.wake_all(fs::POLLIN);
-}
-```
-
-已建立连接收到分段时，在 `exact->lock` 保护下完成四件事：
-1. **三次握手收尾**：`SynSent` 收到 `SYN|ACK` → 置 `Established` 并回 `ACK`；`SynRcvd` 收到 `ACK` → 置 `Established`。
-2. **Reno 拥塞窗口演进**：收到推进 `snd_una` 的新 `ACK` 时，慢启动阶段（`cwnd < ssthresh`）每 ACK 增 1 MSS（1460B），拥塞避免阶段线性增长。
-3. **流式数据入队与唤醒**：载荷写入 `rx_ring`，推进 `rcv_nxt`，解锁后发 `ACK` 并调用 `exact->poll_wq.wake_all(wake_events)`——**特意在解锁后执行发送和唤醒，避免与环回路径或 `epoll` 回调产生锁重入死锁**。
-4. **四次挥手**：收到 `TCP_FIN` 递增 `rcv_nxt`（FIN 消耗 1 序号），`Established` 转 `CloseWait`（`FinWait1/2` 转 `TimeWait`）并广播 `POLLIN | POLLHUP`；本端 `sock_fops_close()` 发出 `TCP_FIN | TCP_ACK`。
-
-### 3.3 UDP 零拷贝数据报队列与 Socket 桥接 VFS `FileOps`
-
-与 TCP 按字节流拼进环形缓冲不同，**UDP 保留消息边界**——`udp_input()` 仅用 `skb->pull(sizeof(UdpHdr))` 剥掉 8 字节 UDP 头、记下 `skb->src_ip`/`src_port`，然后**直接把整个 `SkBuff` 节点挂进目标 `Socket::udp_rx_queue` 链表**并调用 `target->poll_wq.wake_all(fs::POLLIN)`，直到 `sock_recvfrom()` 弹出交付后才释放 `SkBuff`，整条收包链路零中间拷贝。
-
-`sock_fops_poll(File *f, WaitQueueHead **out_wq)` 把底层 `s->poll_wq` 暴露给调用者，并根据套接字类型实时计算就绪掩码：UDP 看 `!udp_rx_queue.empty()`，TCP LISTEN 套接字看 `accept_count > 0`，TCP 流套接字看 `rx_count > 0 || peer_closed`（`POLLIN`）、`Established`（`POLLOUT`）与 `peer_closed`（`POLLHUP`）。应用侧只需像读写普通文件一样调用 `fs::read`/`fs::write`/`fs::close`，完全屏蔽了下方四层协议的复杂性。
-
-> **小知识（为什么网络校验和用“反码求和” `inet_checksum`？）**：RFC 1071 校验和把数据按 16 位累加并把最高位进位“回卷”加到最低位，最后按位取反。它的妙处在于**与机器大小端无关**且只需极少 CPU 指令；收端把包含校验和在内的整个首部再算一遍，结果必为 `0`（全 1 取反）即表示传输未损坏。
-
----
-
-## 4. 工程踩坑与设计权衡
-
-1. **全局开启 `-Wframe-larger-than=2048` 彻底根治内核栈溢出**：每个内核线程的调用栈只有短短 **16 KiB**，而网络协议栈函数嵌套极深（`net_rx_thread` → `poll_rx` → `eth_input` → `ipv4_input` → `tcp_input` → `tcp_send_segment` → `ipv4_send` → `virtio_net::send_frame`，动辄七八层）。只要其中任意两三个函数在局部变量里开了 4 KiB 数组，16 KiB 内核栈就会当场写穿并踩坏相邻内核对象！因此本课在 `Makefile` 的 `CXXFLAGS` 中加入编译器硬约束 **`-Wframe-larger-than=2048`**（单个函数栈帧超过 2 KiB 即告警），一举揪出并重构了 `minifs.cpp`（改用锁保护静态 `g_dir_buf`/`g_zero_blk`/`g_indirect_buf`）、`overlayfs.cpp`（`ovl_readdir` 改用堆分配）与 `vfs.cpp`（WAL 测试缓冲改堆分配）中的大栈帧。
-2. **VirtIO-Net v1 vs v2 头部长度陷阱（10 B vs 12 B）**：VirtIO-Net Legacy (v1) 帧前导头 `VirtioNetHdr` 为 **10 字节**（无 `num_buffers` 字段），而 Modern (v2) 为 **12 字节**。驱动必须在探测到 `g_version` 后动态设置 `g_hdr_len = (g_version == 1) ? 10 : 12`，收发两端统一剥离/前置 `g_hdr_len` 字节，否则以太网 MAC 会整体错位 2 字节导致全网丢包！
-3. **Loopback 同步递归下的锁顺序**：本地 `127.0.0.1` 发包时，`sock_send()` → `tcp_send_segment()` → `ipv4_send()` 会同步递归进入对端的 `tcp_input()`，对方立即回发 `ACK` 又同步回到本端的 `tcp_input()`！如果在持有 `s->lock` 时调用 `tcp_send_segment()`，本端 `ACK` 回来再抢 `s->lock` 会立刻自死锁。因此所有 `tcp_send_segment()` 调用均严格放在释放 `s->lock` 之后。
-4. **轮询线程 `net-rx` 与真实 NAPI 的权衡**：本课先用轻量 `net-rx` 线程按 `budget = 16` 每 tick 轮询 RX 队列，确保协议栈逻辑简洁可测；第 13 课会将其升级为 64 描述符 + PLIC 外部中断触发的 NAPI 收包架构并补全 RTO/乱序重组。
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 模块与符号 | 真实 Linux 6.x 对应源码与符号 | 核心一致性与教学简化 |
-| :--- | :--- | :--- |
-| `net::SkBuff` (`push`/`pull`/`put`) | `include/linux/skbuff.h` (`skb_push`, `skb_pull`, `skb_put`) | 完全一致的 headroom 零拷贝头尾指针操纵模型；暂不含非线性分片 `skb_shared_info` |
-| `drivers::virtio_net` (RX Q0 / TX Q1) | `drivers/net/virtio_net.c` (`virtnet_poll`, `start_xmit`) | 完整兼容 VirtIO v1/v2 `virtio_net_hdr` 10B/12B 差异与双 Virtqueue |
-| `arp_input` / `arp_send_request` / `ipv4_send` | `net/ipv4/arp.c`、`net/ipv4/ip_output.c` (`ip_queue_xmit`) | 还原 ARP 缓存解析、子网/默认网关路由与 Loopback 环回 |
-| `tcp_input` / `tcp_send_segment` / `cwnd` | `net/ipv4/{tcp_input,tcp_output,tcp_cong}.c` | 完整 10 态 TCP 状态机、伪首部校验和与 Reno `cwnd` 增长；乱序重组与 RTO 将在后续课程深化 |
-| `g_sock_fops` + `sock_create()` | `net/socket.c` (`sock_alloc_file`, `socket_file_ops`) | 与 Linux 一样把 `socket` 封装成匿名 VFS `File*`，统一 `read`/`write`/`poll` |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
+在本版仓库根目录运行。需要本地 Git 标签、Python 3.9+、项目编译工具链和 QEMU。脚本用 `git archive` 把每组实验放在独立临时目录。`handoff` 和包含它的整组运行还需 `lesson-13`。读者无需在当前工作区切换分支。
 
 ```bash
-# 1. 检出本课并查看相对第 6 课的增量（重点观察 Makefile 的 -Wframe-larger-than=2048 与协议栈代码）
-git checkout lesson-07
-git diff --stat lesson-06..lesson-07
-
-# 2. 启动带 QEMU SLIRP 用户态网络的自动化验收测试
-make clean && make build && make test-p7
-
-# 3. 用 GDB 跟踪一次真实 ICMP Ping 或 TCP 三次握手
-make debug
-# 另一终端（注意测试带网卡可手动在 QEMU 命令后追加 -gdb tcp::1234 -S）：
-riscv64-unknown-elf-gdb build/kernel.elf -ex "target remote :1234" \
-  -ex "b net::ipv4_send" \
-  -ex "b net::tcp_input" \
-  -ex "b net::sock_fops_poll" \
-  -ex "c"
+python3 scripts/book_net.py datagram
+python3 scripts/book_net.py stream
+python3 scripts/book_net.py single
+python3 scripts/book_net.py baseline
 ```
 
-**思考题**：
-1. 为什么 TCP 校验和必须把 IPv4 首部中的 `src_ip`、`dst_ip`、`proto` 和 `tcp_len` 拼成“伪首部（Pseudo Header）”一起参与计算，而不能只校验 TCP 报文本身？
-2. 在 `tcp_input()` 中，客户端向本地 `127.0.0.1:port` 发起 `sock_connect()` 时，观察调用栈为什么能在一个线程内就完成 `SYN -> SYN+ACK -> ACK` 三次握手？如果是跨网络访问外部主机，为什么不能在 `ipv4_send` 里假设立刻收到回复？
-3. 为什么 `net::SkBuff::alloc(0)` 在收包路径（`poll_rx()`）预留 0 字节 headroom，而发包路径（`SkBuff::alloc()`）默认预留 128 字节 headroom？如果发包经过 VXLAN/GRE 隧道二次封装，128 字节是否足够？
+前两行只运行指定实验。`single` 连跑十二组单核实验。`baseline` 执行四核原版 `make test-p7`。省略参数会先运行单核实验，最后执行四核原版。遇到原版在 UDP 成功后超时，按第 7 节独立采样。
+
+### 两次发送的边界还在吗
+
+依次发 ABCDE 和 XYZ，等全部到达，再分别用容量 3 和 7 的数组读取。预测第二次读会返回几个字节，接着对照输出。
+
+| 观测 | 数据报 | 字节流 |
+| --- | --- | --- |
+| 第一次读取 | ABC，余下 DE 随节点释放 | ABC，环内还有 5 字节 |
+| 第二次读取 | XYZ | DEXYZ |
+| 读取返回 0 的实例 | 合法的空数据报，下一条仍可收到 Z | 先读走 END，再次读取才得到 EOF |
+| 可读条件 | 链表非空 | 环内有内容或对端已关闭 |
+
+到 `kernel/net/tcp_socket.cpp` 查三处。`sock_create` 把一张操作表和对象指针交给匿名文件，`sock_fops_read` 通过 `sock_recv` 分发读取，`sock_recvfrom` 先取出整项，再决定交付多长。UDP 发送需使用带目标地址的 `sock_sendto`。
+
+### 在纸上跟踪四次查询
+
+`poll` 取样时，用位 1 表示可读，位 4 表示可写，位 16 表示挂断。输入两个数据报以后，每次只取一项。按从左到右的顺序手算，再与 `[udp]` 的 `events` 对照。
+
+| 采样时刻 | 队首 | 还剩几项 | 预计掩码 |
+| --- | --- | --- | --- |
+| 刚绑定 | 空 | 0 | 4 |
+| 两条都发完 | ABCDE | 2 | 5 |
+| 读完 ABC | XYZ | 1 | 5 |
+| 再读一次 | 空 | 0 | 4 |
+
+最后换成 TCP。先送 END，再让发送者关闭，接收者读走三个字节，再读一次。为什么两次采样都是 17？对端关闭使读操作能够立即完成，缓冲里还有内容时先返回内容，读空后返回零。仅凭挂断位跳过读取会漏掉最后的 END。
+
+## 2. 抓包能看见哪些测试
+
+```mermaid
+flowchart TD
+    A[构造 IPv4 头并分配 ID] --> B{目的地址属于本机吗}
+    B -->|是| C[同步调用 ipv4_input]
+    B -->|否| D[查下一跳并解析 MAC]
+    D --> E[TX 队列 1]
+    E --> F[QEMU 虚拟网关]
+    F --> G[RX 队列 0]
+    G --> H[去掉以太网头]
+    H --> C
+    C --> I[按协议号分发]
+```
+
+```bash
+python3 scripts/book_net.py wire
+python3 scripts/book_net.py buffers
+```
+
+`wire` 给单核虚拟机配置受限用户态网络，固定客户机 MAC，在网络后端记录临时 PCAP。先 ping 回环地址和本机的 `10.0.2.15`，再向内置网关 `10.0.2.2` 发九次回显请求。文件里共有 20 帧，一问一答的 ARP 和九对 ICMP。前两次本机请求和应答消耗了四个 IP 标识，第一份发往网关的请求 ID 已经是 5。
+
+### 从完成长度还原数据范围
+
+本次读到 VirtIO MMIO 版本 1。驱动给每份收发数据预留 10 字节设备头。在 `kernel/drivers/virtio_net.cpp` 中找 `g_hdr_len`，若实际检测为版本 2，按本课实现改用 12 字节。不要在网络后端抓到的帧前再跳过设备头。
+
+| 观测层 | 本次数字 | 核对方法 |
+| --- | --- | --- |
+| TX 描述符 | 68 | 设备头 10 加发出的帧 58 |
+| RX 完成项 | 70 | 减设备头 10，留下 60 |
+| 以太网载荷 | 46 | 减帧头 14 |
+| IPv4 有效区间 | 44 | 按总长度剪去尾部 2 字节 |
+| ICMP | 24 | 减 IP 头 20，内含 8 字节 ICMP 头和 16 字节正文 |
+
+在 `net.cpp` 找 `poll_rx`。每次最多尝试 16 次，空轮询提前结束。队列只有八个接收缓冲，依次观察第八次和第九次完成的 `slot`。槽位回到 0 时，累计消费计数继续到 9。完成项里的描述符 ID 才决定从哪块内存复制数据。
+
+### 头部操作省掉了哪些拷贝
+
+`buffers` 从 `storage+128` 写入 HELLO。`tail` 停在 133，依次向前借 20、20、14 字节，`data` 从 128 变成 108、88、74。内容一直在原处。接收端的 `SkBuff::alloc(0)` 要装下已含各层头部的帧，不需要同样的预留。驱动接收、TCP 写入接收环和应用取走内容仍有拷贝。
+
+把 `kernel/net/include/net/skbuff.hpp` 中的 `inet_checksum` 和脚本里的 `checksum` 并排读。它们都按高字节在前的顺序拼词，奇数尾字节补在高八位，进位反复折回低 16 位，最后取反。HELLO 的结果为 `1c6e`。脚本在两侧分别计算 0 到 1,672 字节各前缀校验和并比较汇总值。宿主另对抓到的 IP 和 ICMP 逐包复核。不能据此推断客户机接收路径已验证全部校验和。
+
+## 3. 握手、监听队列与最后的 ACK
+
+```bash
+python3 scripts/book_net.py trace
+python3 scripts/book_net.py pending
+python3 scripts/book_net.py linger
+```
+
+这三组关闭网卡并屏蔽本核定时器中断。`trace` 沿用原回显测试。`ipv4_send` 在本机分支直接调用 `ipv4_input`，握手深度依次是 1、2、3。若在持有本端对象锁时发段，同步应答可能沿原调用栈再次请求同一把锁。读 `tcp_input` 时把持锁记录应答参数及解锁后发包两段圈出来。
+
+| 时刻 | 客户端 | 服务端 |
+| --- | --- | --- |
+| 初始序号 | 1000 | 5000 |
+| SYN 各占一个序号 | 1001 | 5001 |
+| 各写 29 字节 | 1030 | 5030 |
+| 两个 FIN 都获确认时应推进到 | 1031 | 5031 |
+
+`pending` 暂存第三段 ACK。监听队列已有一个子连接，`poll` 返回 1，但子连接仍为 SynRcvd。`sock_accept` 先等监听队列非空，取出后还要等子连接建立。恢复交付后再建立第二条连接，传入的 backlog 为 1，实测仍排进两项。检查 `sock_listen` 是否使用参数，再去找入队时比较的编译期上限。
+
+`trace` 中关闭阶段只有三段。主动端发 FIN，收到确认后便注销。服务端稍后发回 FIN 时，查找不到主动端。原版 PASS 验证了回显和线程退出，没检查最后一份确认。`linger` 在实验副本中让主动端多活到服务线程结束，并补上两处状态转换。可见第四段 `seq=1031 ack=5031`。这次实验依赖同步回环，也没有实现超时回收。
+
+## 4. 只把输入增加一个字节
+
+```bash
+python3 scripts/book_net.py window
+python3 scripts/book_net.py credit
+python3 scripts/book_net.py flight
+```
+
+抓住三个位置。`snd_nxt` 指向将要发送的位置，`snd_una` 指向最早还未确认的位置，`rcv_nxt` 指向对端期待的下一个字节。先忽略序号回绕。
+
+| 写入请求 | 返回长度 | 发送下一号 | 已确认到 | 对端环内字节 |
+| --- | --- | --- | --- | --- |
+| 原版 8,192 | 8,192 | 9193 | 9193 | 8,192 |
+| 原版 8,193 | 8,193 | 9194 | 9193 | 8,192 |
+| 对照版 8,193 | 8,192 | 9193 | 9193 | 8,192 |
+
+原版即使把环读空，下一段仍从 9194 开始。对端还在等 9193，后来的字节无法填上缺口。`credit` 在分配序号前以对端接收窗口和本端拥塞窗口中较小者为上限，扣除在途量。读者取走一个字节后，接收端重新通告一个字节的空间，发送者从上次返回位置补写。实验逐字节检查结果，还把初始位置移到 `fffffffc`，写八个字节，检验三个序号是否共同走到 4。
+
+`flight` 单独改变确认交付时机。接收环有足够空间，先不让发送方看到新 ACK。原版连续交付 4,200 字节，虽然 `cwnd` 仍是 1,460。加限制后第一段发 1,400，第二段发 60 就停下。放行两份确认后再发剩余 2,740。两次都核对全部内容。实验没有模拟丢包和重传。
+
+## 5. 等待条件成立以后
+
+```bash
+python3 scripts/book_net.py readers
+```
+
+让两个线程读同一数据报套接字。先看 `[wait]` 的前两行。第一份消息到达后，等待项从 2 降到 0，可运行读者从 0 升到 2，已经返回的人数仍为 0。一人取走消息后，另一人重新等待。`wake_all` 没有把消息分给指定的线程。
+
+再看 `[contest]`。甲检查非空，解锁，在真正取走节点前主动让出 CPU。乙趁此取走 A。原版甲返回 0，后来送入的 B 留在队列里。对照版只在没有取到节点时重新等待，甲最终拿到 B。两版都额外验证合法的零长度消息能够返回 0。不要用内容长度推断是否成功取得节点。
+
+## 6. 用调试器核对调用栈
+
+可选实验需要支持 RISC-V 的 GDB。若只使用上面的脚本，跳过本节。在临时副本里用单核启动，调试端口仅绑定本机。这里刻意不接入网卡，检查本机回环的嵌套调用。
+
+```bash
+d=$(mktemp -d)
+git archive lesson-07 | tar -x -C "$d"
+cd "$d"
+pwd
+make -j4 build
+qemu-system-riscv64 -machine virt -bios default -nographic -smp 1 \
+  -m 128M -nic none -kernel build/kernel.elf -gdb tcp:127.0.0.1:1234 -S
+```
+
+另一终端进入刚打印的目录，运行 `riscv64-unknown-elf-gdb build/kernel.elf` 或使用支持目标架构的 `gdb-multiarch`。连续三次停在 `tcp_input` 后比较栈深。编译器内联或尾调用可能减少栈帧，可用 `trace` 的显式计数交叉检查。
+
+```gdb
+target remote 127.0.0.1:1234
+break net::tcp_input
+continue
+bt
+continue
+bt
+continue
+bt
+detach
+quit
+```
+
+## 7. 四核超时，先看哪三个位置
+
+```bash
+python3 scripts/book_net_snapshot.py --boots 12 --seconds 20
+python3 scripts/book_net.py handoff
+python3 scripts/book_net_snapshot.py --handoff --boots 12 --seconds 20
+```
+
+首条命令独立启动原版四核客机。若达到观察时间仍未结束，脚本经本地 QMP 暂停虚拟机，读取各核寄存器和临时的 128 MiB 客户机内存。需要 `llvm-nm`、`llvm-dwarfdump`、`llvm-addr2line` 和 `llvm-objdump`。脚本用同一次构建的 ELF 解读状态，结束后删除临时副本。若没有抓到长时间运行的样本，脚本会明确报告。
+
+| 现场 | 客户端 | 服务端 | 最后可见串口记录 |
+| --- | --- | --- | --- |
+| 第一份 | 已缓存 29 字节，读尚未返回 | 等待 EOF | UDP 通过 |
+| 第二份 | 已注销，在等服务线程退出 | 已见 FIN，处于 CloseWait | UDP 通过 |
+
+两份现场都找到两个核在 `context_switch` 前互等。在这次构建中，循环加载 `s1+0x140`，对应候选任务的 `on_cpu`。把各核的 `s1` 与另一核的 `current_task` 比较，再沿实时帧指针回溯。占用 CPU 的任务要用实时寄存器，`Task::ctx` 可能只保留上一次切出的记录。寄存器分配及偏移随构建变化。
+
+`handoff` 单独迫使唤醒落在登记后、切栈前。原版任务仍占着 CPU，运行队列链接却已挂上。对照版引入 `lesson-13` 的任务状态交接逻辑，并保留原版等待队列回调。此时唤醒只改变任务状态，完成等待时任务恢复为 Running，未提前入队。原版也曾连续 20 轮正常结束，不能用少量成功启动证明问题已消失。
+
+### 继续读源码
+
+- 在 [Linux 6.6 的网络缓冲区定义](https://github.com/torvalds/linux/blob/v6.6/include/linux/skbuff.h) 中找 `skb_push`、`skb_pull` 和 `skb_put`，再查非线性数据的处理。
+- 对照 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html) 的序号与关闭规则。用两种颜色标记实验真正走过的状态边和仍缺少的处理。
+- 读 [Linux 6.6 的拥塞控制代码](https://github.com/torvalds/linux/blob/v6.6/net/ipv4/tcp_cong.c) 时，分别记录何时允许增长、增长多少、哪些路径实际决定可发送量。

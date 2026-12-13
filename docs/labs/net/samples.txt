@@ -1,0 +1,49 @@
+boot=6 observed at 20s
+Last line: [phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS
+sp=80238d90 tp=8021b000 s0=80238e00 s1=803eb000 s2=802195d0
+hart=0 pc=00000000802065ac arch::cpu_relax() csr.hpp:197
+sp=87e23e10 tp=8021b040 s0=87e23e80 s1=802195d0 s2=803eb000
+hart=1 pc=00000000802065ac arch::cpu_relax() csr.hpp:197
+sp=803f3fb0 tp=8021b080 s0=803f3fe0 s1=8021b3d2 s2=2
+hart=2 pc=00000000802073dc lib::Atomic<bool>::load(lib::MemoryOrder) const atomic.hpp:27
+sp=8023cfa0 tp=8021b0c0 s0=8023cfc0 s1=2 s2=1
+hart=3 pc=0000000080205d14 .Lpcrel_hi15 sched.cpp:274
+hart=0 current=802195d0 irq_depth=0
+    sched::schedule_sleep() sched.cpp:689
+    .Lpcrel_hi40 tcp_socket.cpp:744
+hart=1 current=803eb000 irq_depth=0
+    sched::schedule_sleep() sched.cpp:689
+    .Lpcrel_hi68 tcp_socket.cpp:690
+hart=2 current=803e2e00 irq_depth=2
+hart=3 current=80219718 irq_depth=0
+task=init at=802195d0 state=0 oncpu=1 saved_ra=80206608
+task=net-rx at=803f5800 state=2 oncpu=0 saved_ra=80206608
+task=tcp-srv at=803eb000 state=2 oncpu=1 saved_ra=80206608
+socket[0] at=87e24000 tcp_state=1 snd_nxt=1000 snd_una=1000 rcv_nxt=0 rx_count=0 peer_closed=0 accept_count=0
+socket[1] at=803f8000 tcp_state=4 snd_nxt=1030 snd_una=1030 rcv_nxt=5030 rx_count=29 peer_closed=0 accept_count=0
+socket[2] at=803fc000 tcp_state=4 snd_nxt=5030 snd_una=5030 rcv_nxt=1030 rx_count=0 peer_closed=0 accept_count=0
+
+boot=15 observed at 20s
+Last line: [phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS
+sp=8023cde0 tp=8021b000 s0=8023ce50 s1=87e2b800 s2=80219718
+hart=0 pc=00000000802065ac arch::cpu_relax() csr.hpp:197
+sp=80234fa0 tp=8021b040 s0=80234fc0 s1=2 s2=1
+hart=1 pc=0000000080205d14 .Lpcrel_hi15 sched.cpp:274
+sp=80238fa0 tp=8021b080 s0=80238fc0 s1=2 s2=1
+hart=2 pc=0000000080205d14 .Lpcrel_hi15 sched.cpp:274
+sp=803ebe10 tp=8021b0c0 s0=803ebe80 s1=80219718 s2=87e2b800
+hart=3 pc=00000000802065ac arch::cpu_relax() csr.hpp:197
+DWARF Task.on_cpu=0x140 Task.all_link=0x120
+hart=0 current=80219718 irq_depth=1
+    sched::yield() sched.cpp:634
+    .Lpcrel_hi46 tcp_socket.cpp:749
+hart=1 current=80219488 irq_depth=0
+hart=2 current=802195d0 irq_depth=1
+hart=3 current=87e2b800 irq_depth=0
+    sched::schedule_sleep() sched.cpp:689
+    .Lpcrel_hi68 tcp_socket.cpp:690
+task=init at=80219718 state=0 oncpu=1 saved_ra=80206608
+task=net-rx at=87e2b600 state=2 oncpu=0 saved_ra=80206608
+task=tcp-srv at=87e2b800 state=0 oncpu=1 saved_ra=80206608
+socket[0] at=87e20000 tcp_state=1 snd_nxt=1000 snd_una=1000 rcv_nxt=0 rx_count=0 peer_closed=0 accept_count=0
+socket[2] at=803f8000 tcp_state=7 snd_nxt=5030 snd_una=5030 rcv_nxt=1031 rx_count=0 peer_closed=1 accept_count=0

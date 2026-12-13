@@ -1,0 +1,32 @@
+\section{给版本表写一个独立的检查器}
+
+只在 \code{get\_block\_locked} 和 \code{put\_block\_locked} 旁边各加一行打印，容易犯一种错误。假如本来就少调用了一次增加引用的函数，日志里也不会有那一次。更强的检查方式是从仍然可以找到的对象重新计算应有的引用数。
+
+打开 \code{docs/labs/versions/common.hpp} 的 \code{audit}。检查器在单核客户机的操作边界运行，持有 \code{g\_cow\_lock}，只读当前对象图。根集合最多来自两个槽和十六个快照。因此，根指针表容量为十八，文件节点指针表的保守上界为 $18\times32=576$。较大的工作表使用静态存储，避免给内核栈增加近万字节的临时压力。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+for (auto *r : g_sb_slots)
+    if (r) roots.visit(r);
+for (auto &s : g_snapshots)
+    if (s.used) roots.visit(s.root);
+
+for (usize j = 0; j < roots.used; ++j) {
+    const CowRoot *r = roots.ptr[j];
+    for (usize i = 0; i < r->num_files; ++i) {
+        auto *f = r->files[i];
+        if (!files.visit(f)) continue;
+        for (auto b : f->blocks)
+            if (b >= 0) ++edges[b];
+    }
+}
+\end{lstlisting}
+\end{minipage}\par
+
+\code{visit} 每次遇到已有指针都会给对应的预期引用数加一，只有第一次遇到时返回真。上面省去了范围断言。实测还逐项比较根和节点记录的引用数，扫描全部 256 个块描述符，要求引用数与重建结果相同，且非零物理地址和非零引用一一对应。
+
+\subsection{这个检查器的盲区}
+
+所有块都有固定池项，所以即使一个数据块已经从全部根下脱离，只要它仍报告非零引用，检查器就能发现不平衡。根和文件节点却由 \code{new} 动态分配，检查器没有维护全部已分配对象的登记表。一份完全失联且不再持有块的元数据对象可以躲过这次遍历。
+
+若验收目标包括元数据泄漏，需要再记录分配与最终销毁，按对象世代区分同一地址的先后复用，然后比较仍然分配的集合和从持有者出发可达的集合。这个检查也应在事务临时对象已经处理完的边界进行。

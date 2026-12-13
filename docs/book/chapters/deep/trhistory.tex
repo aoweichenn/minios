@@ -1,0 +1,44 @@
+\section{草稿、历史和补全分别保存在哪里}
+
+第一次执行 \code{echo abc} 后，历史环有一条记录。接着输入 \code{echo draft}，先按上，再按下，最后回车。这一次输出哪个单词，取决于浏览历史时有没有保存尚未执行的草稿。
+
+历史用三个量描述。\code{g\_hist\_count} 记录累计写入数 $N$，\code{g\_hist\_len} 是当前有效条数，最多 32。交互循环中的局部变量 \code{hist\_pos} 等于 $-1$ 时表示编辑草稿，等于零时选中最近一条。向更早的记录浏览会增加这个位置。给定从新到旧的次序 $r$，槽号为
+\[
+                 \operatorname{slot}(r)=(N-1-r)\bmod32 .
+\]
+必须先判断 $r$ 小于有效条数。否则在一个空历史里计算 $N-1$，就会把无符号下溢带入后续操作。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l r l l X@{}}
+\toprule
+动作 & 位置 & 草稿副本 & 当前行 & 解释 \\
+\midrule
+刚输入 & $-1$ & 空 & \code{echo draft} & 尚未入历史 \\
+按上 & 0 & \code{echo draft} & \code{echo abc} & 先保存，再取最近项 \\
+按下 & $-1$ & \code{echo draft} & \code{echo draft} & 恢复副本，光标移到末尾 \\
+按回车 & & & \code{echo draft} & 非空，压入历史，再执行 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+脚本接着手工发一次完全相同的 \code{echo draft}，然后执行 \code{history}。后者本身在分发前也会进入历史。测试要求串口包含下面三行，并且数字使用固定的列宽。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+    1  echo abc
+    2  echo draft
+    3  history
+\end{lstlisting}
+\end{minipage}\par
+
+第二次 \code{draft} 被 \code{history\_push} 与最新一条逐字节比较后忽略。相隔其他命令的两条相同记录仍会各占一个位置。若有效写入累计到了 35，最新一条在槽 2，最早仍保留的记录在槽 3，列表开头的编号为 $35-32+1=4$。屏幕编号、环下标和逆向浏览下标是三种数字。
+
+\subsection{补全为什么也要读文件系统}
+
+Ctrl-C 清空当前输入后，主机只发 \code{ec}、Tab 和 \code{on}。\code{handle\_tab\_complete} 从光标向左寻找词首，再检查此前是否已经出现了命令名。当前是命令位置且没有斜杠，于是从内置命令表匹配。唯一候选 \code{echo} 要补上 \code{ho} 和一个空格，接着收到的 \code{on} 才会成为第一个参数。
+
+第二个样本先在 \code{/tmp} 创建 \code{s13}，再发 \code{cat /tmp/s1} 与 Tab。含有斜杠的词转入路径分支。把最后一条斜杠之前的部分解析为目录，对 \code{fs::readdir} 返回的名字按 \code{s1} 过滤。唯一普通文件候选补空格，目录候选补斜杠。主机同时检查补全后的回显和文件内容，避免仅凭屏幕上出现文件名认定执行成功。
+
+\begin{pitfallbox}{只有一个可见候选，是否意味着目录中只有一个匹配项}
+本课每次为 64 个目录项申请空间，读取数量上限也是 64。还记得上一章 \code{f64} 已经使目录长出第二个数据块吗？文件系统能容纳更多名字，补全器本轮看到的集合仍有界。多个候选时先延长共同前缀，再次按 Tab 才可能列出候选。要对大目录可靠判断唯一性，需要可继续遍历的接口。
+\end{pitfallbox}

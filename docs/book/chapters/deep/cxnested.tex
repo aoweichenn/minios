@@ -1,0 +1,25 @@
+\subsection{嵌套持锁时，释放 Y 为何影响 X}
+回到一个前台读者和一个后台更新者。后台同时持有索引锁 X 和统计锁 Y。读者只等 X。此时更新者先做完统计，释放 Y。预测它下一拍的记账速度。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{r X c c c}
+\toprule
+步 & 事件 & X 所有者 & Y 所有者 & L 权重 \\
+\midrule
+1 & L 按顺序持有 X、Y & L & L & 256 \\
+2 & H 等 X & L & L & 4096 \\
+3 & L 释放无人等待的 Y & L & 空 & 256 \\
+4 & L 释放 X，等待 H 退出 & 空或 H & 空 & 256 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_concurrency.py nested
+peak=4096 after_y=256 owns_x=1 h_asleep=1 boosts=1
+end=256 completed=1
+\end{lstlisting}
+\end{minipage}\par
+关键在第三步。两把锁都有自己的所有者字段，却共用 L 身上的一个有效权重。Y 的释放代码无条件执行 \code{self->weight = self->base\_weight}。它不知道 X 上还有 H。此刻 \code{owns\_x} 和 \code{h\_asleep} 同时为真，排除了 H 已经不用 X 的解释。
+
+如果在加锁时把旧权重压栈，释放时弹出，能解决吗？这次 L 取得 Y 时 H 还没来，压栈值也是 256。H 的到来改变了早先取得的 X 对 L 的要求，影响发生在压栈之后。即使调用者保证严格逆序释放，简单保存旧值依旧不足。至少要知道释放后剩余的锁上有哪些有效等待者。

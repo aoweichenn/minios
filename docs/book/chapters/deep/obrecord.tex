@@ -1,0 +1,18 @@
+\subsection{一次可复算的返回记录}
+下面是实验程序的完整业务输出。为了使日志易于核对，页地址等与本轮布局相关的数值只在带停点的版本中由主机打印。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+[fixed] sq=4 cq=8 shared=1 array=192 cqes=64
+[fixed] submitted=1 completions=1 tag=701 res=5
+[fixed] subrange=CDEFG guards=0/0 unregistered
+\end{lstlisting}
+\end{minipage}\par
+第一行是设置结果。第二行要同时检查四个数，任何一个不对都不能把正文算到请求 701 名下。第三行由用户程序在注销之后打印。它先在注销前逐字节验证 \code{page[3+i]} 等于字符 C 加 $i$，还检查下标 2 和 8 的值均为零。随后注销登记，仍从同一个用户映射输出正文。
+
+为什么相邻字节在这边是零，在 miniOS 中却是加号？miniOS 的目标来自已填充的局部数组。这里用新建匿名页，没有在登记之前写任何哨兵，利用匿名内存初始为零的语义。若为了让外观相同，在映射之后先把它填成点号，就会提前触发缺页，下一节再也观察不到“登记前尚未安装”的状态。
+
+
+\begin{labbox}{做一次相反的对照}
+在实验程序的私人副本里先写 \code{page[100]=1}，并确保编译器保留这次存储。此时登记前应该已有可写映射。原脚本会因前态不满足而停止，要先把预期改为“登记前已存在”。这组对照能区分是谁先使映射存在。单看登记后的有效 PTE，无法知道最先触发它的操作。
+\end{labbox}

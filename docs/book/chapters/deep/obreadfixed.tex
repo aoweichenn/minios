@@ -1,0 +1,20 @@
+\subsection{跟进内核，找五个字节的实际起点}
+在 Linux v6.6 的\href{https://github.com/torvalds/linux/blob/v6.6/io_uring/io_uring.c\#L2229}{提交项选择}中，先找到控制提交数组访问的分支，确认普通索引模式下如何从提交序列得到描述符。再读\href{https://github.com/torvalds/linux/blob/v6.6/io_uring/rw.c\#L348-L366}{读写准备}中对 \code{io\_import\_fixed} 的调用。
+
+传入该函数的内容已经有具体的注册对象、请求的地址和长度。画两个区间就可以判断当前请求是否成立。记注册起点为 $B$，末端为 $B+4096$，则本次请求起点 $x=B+3$、末端 $x+5=B+8$。左侧余三字节，右侧还有 4088 字节。
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\draw[fill=SoftBlue] (0,0) rectangle (12,1);
+\draw[fill=SoftGreen] (2,0) rectangle (5,1);
+\node at (1,.5) {保留};
+\node at (3.5,.5) {CDEFG};
+\node at (8.5,.5) {其余登记空间};
+\node[below] at (0,0) {$B$};
+\node[below] at (2,0) {$B+3$};
+\node[below] at (5,0) {$B+8$};
+\node[below] at (12,0) {$B+4096$};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+核对\href{https://github.com/torvalds/linux/blob/v6.6/io_uring/rsrc.c\#L1154-L1174}{区间检查}。函数先检查末端相加能否表示，再检查是否包含在登记的半开区间里。通过后才计算相对于登记起点的位移。超出范围的请求会被拒绝。本章 miniOS 用较短长度继续执行的做法，不能直接拿来推断 Linux 的结果。

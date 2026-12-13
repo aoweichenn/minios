@@ -1,0 +1,28 @@
+\section{切换活动槽的那条赋值，谁能同时看见}
+
+\code{commit\_new\_root\_locked} 把新根放进另一个槽。省略空指针判断以后，关键的发布顺序可以归纳为以下几步。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+u32 next_slot = 1U - g_active_slot;
+if (g_sb_slots[next_slot] != nullptr)
+    put_root_locked(g_sb_slots[next_slot]);
+g_generation = new_root->generation;
+g_sb_slots[next_slot] = new_root;
+g_active_slot = next_slot;
+\end{lstlisting}
+\end{minipage}\par
+
+最后一行是普通整数赋值。若一个读者不遵守锁协议，恰好在旧根已经释放、新指针尚未安装时读取备用槽，不能靠最后一行赋值保证中间状态不可见。真正约束这里的观察顺序的是读写双方进入同一临界区。
+
+\subsection{从文件系统追到票号锁}
+
+进入 \code{sync::IrqLockGuard} 时，先记录本地中断使能状态，关闭本地中断，再进入票号锁。\code{next\_ticket\_} 的递增只负责发号。等待者通过获取语义读取 \code{serving\_ticket\_}，轮到自己的号才进入。解锁时以释放语义发布下一个服务号。退出保护范围时按之前的状态恢复本地中断。
+
+因此，若某个 \code{cow\_file\_read} 在写者之前拿到锁，它可以在旧版本下完成整个读请求。写者必须等这次读离开。若读者在新根发布并解锁后才取得锁，它会重新查找活动根。这里讨论的是一次回调，应用把文件分成两次读取时，中间仍可能跨过一次提交。
+
+\subsection{为什么不能只把槽号改成原子变量}
+
+即便读者以获取语义取得正确的槽号，读者还要有时间使用槽里的对象。写者可以先切到另一槽，再次提交时覆盖读者拿到的旧槽。若读者还没有固定根引用，旧对象的生命周期已经可能结束。
+
+缩短锁占用的一种方案是在锁内选择根并增加引用，离锁后读取不可变内容，最后按统一协议归还根。这样仍需单独处理共享句柄偏移、文件大小同步和最终释放成本。保护对象生存期只解决其中一个问题。

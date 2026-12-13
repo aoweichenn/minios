@@ -1,0 +1,25 @@
+\section{反过来，目录里有名字却打不开}
+
+在创建两个克隆之前，\code{names} 有意先查询一次尚不存在的 \code{/cow/negative}。\code{lookup\_child} 在底层查找失败后，仍然分配一个目录项，保存父目录和名字，让 inode 指针为空。这种记录称为负目录项，用于避免频繁为同一个缺失名字反复进入具体文件系统。
+
+接着直接调用 \code{reflink("base","negative")}，再创建 \code{positive}。两次都成功。枚举当前根和分别打开名字，得到以下记录。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+listed=3 last=negative/positive negative_open=0 positive=A
+\end{lstlisting}
+\end{minipage}\par
+
+同一根、同一源文件、两次连续的克隆，差别来自之前那次看似无害的探路。\code{negative} 命中负目录项，查找提前结束。\code{positive} 没有预先查询过，可以进入 \code{cow\_lookup} 拿到新文件。
+
+对照 \code{open} 带 \code{O\_CREAT} 的正常创建分支。它在目录的 \code{create} 成功后查找已有目录项，若存在就用顺序锁写保护更新 inode，否则插入新项。直接进 cowfs 的 \code{reflink} 改变了根，却没有经过这段 VFS 刷新逻辑。
+
+\begin{labbox}{给版本校验设计一组对称验收}
+\begin{enumerate}
+\item 先查不到，再创建克隆。紧接着的查询应能找到它，防止旧负项继续生效。
+\item 先查得到，再回滚到克隆之前。重新查找应失败，防止旧正项继续生效。
+\item 对两个名字都再查一次，确认更新后的缓存能稳定命中。旧句柄如何处理另写一组断言。
+\end{enumerate}
+\end{labbox}
+
+若选择给目录项附上版本，不能在读者检查完版本以后就任由写者切换，再把旧结果无条件插回缓存。一种办法是获取版本、查找、发布前重查版本，发现变化就撤掉临时引用并重试。还要规定目录变更与版本发布之间的顺序，以及重新验证期间目录对象由谁持有。以上是设计练习，原版实验保留了两种不一致。

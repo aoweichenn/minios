@@ -1,164 +1,170 @@
-# 第 06 课：四层 VFS、RCU-walk、Page Cache、持久化 `minifs`+WAL 与 OverlayFS
+# 第 06 课：四层 VFS、RCU-walk、Page Cache、minifs 日志与 OverlayFS
 
-> - **Git 标签**：`lesson-06`（基准对比：`git diff lesson-05..lesson-06`）
-> - **核心文件**：`kernel/fs/include/fs/{vfs,page_cache,journal}.hpp`、`kernel/fs/{vfs,page_cache,journal,tmpfs,procfs,minifs,overlayfs}.cpp`、`kernel/drivers/virtio_blk.cpp`、`scripts/test_phase6.sh`
-> - **对标 Linux 6.x 源码**：`fs/{super,inode,dcache,namei,namespace}.c`、`mm/filemap.c`、`fs/ext2/`、`fs/jbd2/{transaction,commit,recovery}.c`、`fs/overlayfs/{copy_up,namei}.c`、`drivers/block/virtio_blk.c`
-> - **本课验收命令**：`make test-p6`（连续启动 2 次 QEMU 共享同一 `build/disk_phase6.img`，验证真实 VirtIO-Blk 跨重启持久化与 WAL 断电重放恢复）
+> 本课对应 `lesson-06` 与教材第 8 章。核心文件在 `kernel/fs/` 和 `kernel/drivers/virtio_blk.cpp`。运行配套脚本需要当前教材目录、完整课程标签、Python 3、本项目编译工具链与 QEMU。
 
----
+## 1. 先把实验分开
 
-## 1. 为什么需要这一层？（问题与架构）
-
-没有统一抽象时，每增加一种存储介质（内存盘、`/proc` 伪文件、块设备磁盘、分层容器镜像，乃至后续的 Pipe、Socket、Epoll）都要让上层调用者写一套独立接口。Linux 的解法是经典的**四层 VFS 对象模型**，把“已挂载实例”、“文件实体”、“目录路径名”、“打开会话”彻底正交解耦：
-
-```mermaid
-flowchart TD
-    FDT["FdTable (fd -> File*, MAX_FDS=64)"] --> F["Layer 1: File (offset / flags / FileOps)"]
-    F --> D["Layer 2: Dentry (name / parent / Atomic Inode* / SeqLock d_seq / mounted)"]
-    D -->|"RCU-walk / REF-walk (128 桶 Dcache)"| I["Layer 3: Inode (ino / type / size / nlink / InodeOps / cached_pages)"]
-    I -->|"g_page_cache_fops"| PC["Unified Page Cache (4 KiB CachedPage + 全局 LRU)"]
-    I --> SB["Layer 4: Superblock"]
-    SB --> T["/ (tmpfs)"]
-    SB --> P["/proc (procfs)"]
-    SB --> M["/mnt (minifs + JBD2 WAL -> VirtIO-Blk)"]
-    SB --> O["/overlay (overlayfs = /lower RO + /upper RW)"]
-```
-
-这四层分工解决了四个经典操作系统难题：
-1. **硬链接与目录分离**：文件名属于 `Dentry`，文件本体与数据块属于 `Inode`；同一 `Inode` 可被多个 `Dentry` 引用（`nlink >= 2`），删除其中一个文件名只减 `nlink` 而不破坏数据。
-2. **多进程独立读写偏移**：两个进程打开同一文件共享 `Dentry`/`Inode`，但各持独立 `File`（各自维护 `offset` 与 `flags`）。
-3. **无锁高并发路径解析**：路径解析是全内核最热路径之一，`Dentry` 内嵌 `sync::SeqLock d_seq`，配合 `sync::rcu::ReadGuard` 实现零锁、零引用计数原子写的 **RCU-walk**。
-4. **跨重启崩溃一致性与容器分层**：底层 `minifs` 经由 **Page Cache → WAL 预写日志 → VirtIO-Blk DMA** 落盘；上层 `overlayfs` 在 VFS 之上叠出 Docker 镜像的 Copy-Up 与 Whiteout 语义。
-
----
-
-## 2. 核心数据结构与协议/磁盘布局
-
-### 2.1 四层 VFS 对象（`kernel/fs/include/fs/vfs.hpp`）
-
-- **`Superblock`**：`fs_type[24]`、`Dentry *root`、`sync_fs` 回调与 `fs_priv`。
-- **`Inode`**：`ino`、`InodeType`（`Regular`/`Directory`/`CharDev`/`Pipe`/`Socket`/`Epoll`）、`size`、`nlink`、`InodeOps *iops`（`lookup`/`create`/`mkdir`/`unlink`/`link`/`readdir`/`read_page`/`write_page`/`truncate`）、`FileOps *fops`（`read`/`write`/`poll`/`sync`/`close`），以及内嵌的 Page Cache 链表头 `lib::ListHead cached_pages`。
-- **`Dentry`**：`name[64]`、`parent`、`lib::Atomic<Inode *> inode`（**`nullptr` 即 Negative Dentry 负缓存**，避免反复穿透到底层磁盘查找不存在文件）、`lib::Atomic<Superblock *> mounted`（挂载点跳转入口）、`sync::SeqLock d_seq`。
-- **`CachedPage`**（`page_cache.hpp`）：`(inode, page_index, data_pa, dirty, refcount)`，通过 `inode_link` 挂在 `Inode::cached_pages`，同时通过 `lru_link` 挂在全局 `g_lru_list` 参与 LRU 淘汰。
-
-### 2.2 硬件背景：磁盘扇区、块、Page Cache 与 VirtIO DMA
-
-对于零硬件背景的读者，先把“数据从程序落到硬盘”涉及的几个底层概念用大白话拆开：
-- **扇区（512 B）与块（4 KiB）**：真实硬盘最小按 512 字节（1 个扇区）寻址；操作系统为了和内存页大小（4 KiB）对齐，把连续 **8 个扇区打包成 1 个 4 KiB 文件系统块（`BLOCK_SIZE = 4096`）** 统一管理。
-- **为什么要有 Page Cache？**：硬盘读写比内存慢成千上万倍。内核在内存里划出一片“热数据缓存区”（Page Cache），读文件先查内存缓存，写文件先改内存页并标 `dirty = true`，等内存紧张（LRU 淘汰）或主动 `fsync()` 时再批量刷盘。
-- **什么是 MMIO、DMA 与 Virtqueue？**：CPU 不能直接伸手拧硬盘开关，主板把外设控制寄存器伪装成一段特殊物理地址（**MMIO，内存映射 I/O**），如 QEMU `virt` 平台的 `0x10001000 .. 0x10008000`——往这些地址写数字就像按设备按钮。为了避免 CPU 逐字节搬运 4 KiB 数据，硬件支持 **DMA（直接内存访问）**：CPU 在内存里填好一张环形“快递派单表”（**Virtqueue**），再按一下门铃寄存器（`REG_QUEUE_NOTIFY`），磁盘控制器就自己把数据直接搬进/搬出内存，完成后把回执放进 `Used` 环！
-
-`drivers/virtio_blk.cpp` 扫描上述 MMIO 槽位，匹配魔数 `VIRTIO_MAGIC = 0x74726976U`（`"virt"`）与 `REG_DEVICE_ID == 2`（兼容 v1 Legacy PFN 与 v2 Modern Split Queue）。每次 4 KiB 读写用 3 段串联描述符下达 DMA 订单：
-`desc[0]`（只读 `VirtioBlkReq` 16B：写明读 `BLK_T_IN`/写 `BLK_T_OUT` 与起始扇区号 `block_no * 8`）→ `desc[1]`（4 KiB 物理缓冲 `g_dma_buf`，读盘时加 `DESC_F_WRITE` 允许硬件写入）→ `desc[2]`（1B 回执 `g_req_status`，成功时硬件写回 `0`）。
-
-### 2.3 `minifs` 磁盘布局与 WAL 日志结构（4 KiB 块）
-
-```text
-Block 0          | Blocks 1 .. 32 (128 KiB) | Blk 33  | Blk 34  | Blks 35 .. 42 | Blks 43 .. N
-MiniSuperblock   | WAL Journal (JBD2)       | IBitmap | BBitmap | Inode Table   | Data Blocks
-("MINI"=0x4D494E49)                         | (256 ino)|(32K blk)| (256 x 128B) | (blk 200 留作测试)
-```
-
-- **`DiskInode`（`static_assert(sizeof == 128)`）**：32 个/块，含 `direct[12]` 直接块指针与 1 个 `indirect` 一级间接块指针（1024 个 `u32` 块号），单文件容量 $12 \times 4\text{ KiB} + 1024 \times 4\text{ KiB} = 4144\text{ KiB}$。
-- **`DiskDirEntry`（`static_assert(sizeof == 64)`）**：`ino`、`type`、`name_len`、`name[58]`，每块容纳 64 条目录项。
-- **WAL 日志区（`kernel/fs/journal.cpp`）**：Block `g_jstart` 存放 `JournalSuperblock`（魔数 `JOURNAL_MAGIC = 0x4A424432U` `"JBD2"`）；事务区自 `g_jstart + 1` 起依次写入：`TxHeader`（`"TXHD"`，记录 `seq`、`block_count` 与最多 `MAX_TX_BLOCKS = 16` 个 `target_blocks[]`）→ `K` 个 4 KiB 元数据镜像块 → `TxCommit`（`"TXCM"`，携带覆盖 `TxHeader` 与全部镜像块的 **CRC32 校验和**）。
-
----
-
-## 3. 关键代码逐段精读
-
-### 3.1 RCU-walk 无锁路径查找与挂载点穿越（`kernel/fs/vfs.cpp`）
-
-```cpp
-Dentry *dcache_lookup_rcu(Dentry *parent, const char *name) {
-    usize bucket = dcache_hash(parent, name);
-    sync::rcu::ReadGuard rcu_guard;
-    for (lib::ListHead *cur = g_dcache_buckets[bucket].next;
-         cur != &g_dcache_buckets[bucket]; cur = cur->next) {
-        Dentry *d = lib::container_of(cur, &Dentry::hash_link);
-        u64 seq = d->d_seq.read_begin();
-        bool match = (d->parent == parent && strcmp(d->name, name) == 0);
-        if (d->d_seq.read_retry(seq)) {
-            return nullptr; // 遇并发修改，优雅退化到加锁 REF-walk
-        }
-        if (match) {
-            g_rcu_hits.fetch_add(1, lib::MemoryOrder::Relaxed);
-            return d;
-        }
-    }
-    return nullptr;
-}
-```
-
-`lookup_child()` 执行三级查找流水线：**RCU-walk 快路径** → 失败则降级到持 `g_dcache_lock` 的 **`dcache_lookup_ref()`** → 未命中则调用底层 `dir_ino->iops->lookup()` 并缓存新 `Dentry`（哪怕返回 `nullptr` 也插入为 Negative Dentry）。每走一步都调用 `follow_mount(d)` 循环读取 `d->mounted.load(Acquire)`，从而无感跨越 `/` → `/proc`、`/mnt`、`/overlay` 挂载边界。
-
-### 3.2 Page Cache 与 LRU 脏页回写（`kernel/fs/page_cache.cpp`）
-
-`g_page_cache_fops` 让 `tmpfs` 与 `minifs` 共享同一套缓冲读写逻辑：`pc_file_read`/`pc_file_write` 按 `page_idx = offset >> PAGE_SHIFT` 调用 `page_cache::get_page()`。命中时将其移至 `g_lru_list` 头部（MRU）并递增 `cp->refcount`；未命中时从 Buddy 分配 4 KiB 零页并经 `inode->iops->read_page()` 载入。当 `g_cached_pages >= g_max_pages`（默认 64）时，`evict_one_lru_locked()` 从 `g_lru_list.prev` 反向扫描第一个 `refcount == 0` 的页面；若是脏页，**先释放 `g_pc_lock` 再执行慢速块设备回写**，避免持关中断自旋锁做磁盘 I/O。
-
-### 3.3 WAL 三阶段提交与掉电重放（`kernel/fs/journal.cpp`）
-
-`minifs` 的每次元数据变更（分配块/Inode、更新目录项、写回 `DiskInode`）均包裹在 `journal::begin_tx()` → `log_write()` → `commit_tx()` 中。`log_write()` 会自动**合并同一事务对同一目标块的重复修改**；`commit_tx()` 严格按顺序落盘：
-1. **Phase 1（写日志镜像）**：将 `TxHeader` 写入 `g_jstart + 1`，所有脏元数据块写入 `g_jstart + 2 .. + 1 + count`，同步累计 CRC32。
-2. **Phase 2（持久化原子点）**：写入含最终 `~crc` 的 `TxCommit` 块到 `g_jstart + 2 + count`。**此块落盘前掉电 = 事务未发生；此块落盘后掉电 = 事务已永久提交。**
-3. **Phase 3（Checkpoint 与清日志）**：把各镜像块写回 `g_tx_targets[i]` 真实位置，全部成功后清零 `g_jstart + 1` 并递增 `JournalSuperblock::seq`。
-
-下次挂载 `minifs` 时先调用 `journal::replay()`：若发现完整且 CRC32 校验通过的 `TxHeader` + 数据块 + `TxCommit`，即幂等地重放到目标块；若 CRC32 不匹配（提交前掉电导致的半截事务），直接清零日志头丢弃。
-
-### 3.4 OverlayFS 的 Copy-Up 与 Whiteout（`kernel/fs/overlayfs.cpp`）
-
-`ovl_lookup()` 遵循严格的容器联合视图优先级：
-1. 先查 `upper/.wh.<name>`：**存在 Whiteout 则直接返回 `nullptr`**，逻辑隐藏只读底层文件；
-2. 再查 `upper/<name>`，命中则构造 `is_upper = true` 的包装 Inode；
-3. 最后回退到 `lower/<name>`（`is_upper = false`）。
-
-当对 `is_upper == false` 的文件调用 `ovl_file_write()` 或 `ovl_truncate()` 时，触发 **`copy_up()`** 将整个文件从 `/lower` 复制到 `/upper` 再重定向写入，确保只读镜像层纤尘不染；`ovl_unlink()` 删除 `lower` 文件时则绝不触碰 `/lower`，仅在 `/upper` 创建空文件 `.wh.<name>`。
-
----
-
-## 4. 工程踩坑与设计权衡
-
-1. **WAL 崩溃注入的精确时序设计**：仅靠“正常关机重挂载”无法证明 WAL 有效。我们在 `virtio_blk` 预埋了 `set_crash_after_writes(4)` 故障注入器：单块事务需写 `TxHeader`(1) + `Data`(2) + `TxCommit`(3) 后才开始 Checkpoint(4)，第 4 次写瞬间返回 `false` 模拟断电。此时目标块 200 仍保留旧字节 `0x11`，调用 `journal::replay()` 后自动恢复为新字节 `0x99`，零猜测地证明了原子提交点。
-2. **VirtIO DMA 内存屏障（为什么必须写 `fence_iorw_iorw()`）**：现代 CPU 为了加速会先把写内存操作暂存在私有写缓冲里，或者乱序执行指令。如果 CPU 还没把快递单（`g_avail->ring`）真正刷到主内存，就先按下了硬件门铃（`REG_QUEUE_NOTIFY`），磁盘 DMA 引擎就会读到过期的垃圾数据！因此更新描述符、更新 `g_avail->idx`、按门铃之间必须插入 `arch::fence_iorw_iorw()`（硬件同步栅栏），强迫所有内存写先对设备可见。
-3. **内核栈仅有 16 KiB，禁止在栈上放 4 KiB 局部数组**：和普通桌面程序动辄 8 MiB 的调用栈不同，操作系统每个线程的内核栈固定只有 **16 KiB**（`KSTACK_SIZE`），且没有自动扩容——栈溢出就会默默踩烂相邻内核结构！`lesson-06` 初期在 `alloc_block_wal_locked()`、`vfs.cpp` 和 `minifs.cpp` 中直接在栈上开了多个 `u8[4096]` 局部变量，下一课启用 `-Wframe-larger-than=2048` 编译器硬约束后立即暴露并全部迁至锁保护的静态区或堆内存。
-4. **`evict_one_lru_locked()` 解锁回写的权衡**：回写脏页前必须先 `unlink()` 并解锁 `g_pc_lock`，否则在 SMP 下持关中断锁等待 VirtIO-Blk 轮询会阻塞时钟中断并放大锁竞争。
-
----
-
-## 5. 与真实 Linux 6.x 内核源码对照
-
-| `minios` 模块与符号 | 真实 Linux 6.x 对应源码与符号 | 核心一致性与教学简化 |
-| :--- | :--- | :--- |
-| `fs::{Superblock,Inode,Dentry,File}` (`vfs.hpp`) | `struct super_block` / `inode` / `dentry` / `file` (`include/linux/fs.h`, `dcache.h`) | 完整保留四层职责与 `InodeOps`/`FileOps` 虚表分离 |
-| `dcache_lookup_rcu()` + `Dentry::d_seq` | `fs/namei.c` (`walk_component`, `unlazy_walk`) & `fs/dcache.c` (`__d_lookup_rcu`) | 同样采用 RCU 读临界区 + 每 dentry SeqLock 校验 + 冲突退化 REF-walk |
-| `page_cache::{get_page,shrink_lru,sync_inode}` | `mm/filemap.c` (`filemap_get_folio`)、`mm/vmscan.c`、`fs/fs-writeback.c` | 用每 Inode 链表替代 XArray，保留统一 Page Cache 与全局 LRU 回写语义 |
-| `journal::{begin_tx,log_write,commit_tx,replay}` | `fs/jbd2/{transaction,commit,recovery}.c` | 同样使用 `JBD2` 预写日志、CRC32 Commit Block 与开机重放；简化为单活跃事务槽 |
-| `overlayfs.cpp` (`copy_up`, `.wh.<name>`) | `fs/overlayfs/{copy_up,namei,readdir}.c` | 完整复刻 Copy-Up 与 Whiteout（Linux 使用 0/0 字符设备白化节点，本课用 `.wh.` 前缀文件便于肉眼观察） |
-| `drivers::virtio_blk::do_virtio_io()` | `drivers/block/virtio_blk.c` (`virtblk_add_req`) | 标准 3 描述符链（Header/Data/Status），同步轮询 `Used` 环替代中断异步完成 |
-
----
-
-## 6. 动手实验、GDB 观察点与思考题
+在当前仓库根目录运行。命令只在临时副本中构建，磁盘使用临时镜像，退出后清理。省略最后一个参数可连续运行七组。
 
 ```bash
-# 1. 检出本课并查看相对第 5 课的完整增量
-git checkout lesson-06
-git diff --stat lesson-05..lesson-06
-
-# 2. 运行双次启动持久化 + WAL 掉电恢复验收测试
-make clean && make build && make test-p6
-
-# 3. 挂载 GDB 观察 RCU-walk、WAL 提交点与 OverlayFS Copy-Up
-make debug
-# 另一终端：
-riscv64-unknown-elf-gdb build/kernel.elf -ex "target remote :1234" \
-  -ex "b fs::journal::commit_tx" \
-  -ex "b fs::journal::replay" \
-  -ex "b fs::page_cache::shrink_lru" \
-  -ex "c"
+python3 scripts/book_storage.py frames
+python3 scripts/book_storage.py names
+python3 scripts/book_storage.py cache
+python3 scripts/book_storage.py layout
+python3 scripts/book_storage.py dma
+python3 scripts/book_storage.py wal
+python3 scripts/book_storage.py retry
 ```
 
-**思考题**：
-1. 在 `dcache_lookup_rcu()` 中，如果去掉 `d->d_seq.read_retry(seq)` 只保留 `sync::rcu::ReadGuard`，在并发 `unlink`/`rename` 场景下会出现什么致命错误？
-2. 如果 `set_crash_after_writes(3)`（把断电提前到 `TxCommit` 写入本身失败）而非 `4`，`journal::replay()` 会如何处理？为什么 CRC32 对防止磁盘乱序写或扇区撕裂至关重要？
-3. 若进程先以 `O_RDONLY` 打开 `/overlay/base.txt`（指向 `lower`），随后另一进程写入 `/overlay/base.txt` 触发 `copy_up()`，两个已打开的 `File*` 看到的数据一致性该如何设计？对比 Linux `overlayfs` 的 `ovl_real_fdget()` 是怎么做的。
+原有 `make test-p6` 启动两次。第一次在同一内核内对块 200 做单块故障注入，再解除故障并调用重放。第二次检查 `/mnt/boot_marker.txt` 内容。若要在两次独立启动之间留下一个待恢复事务，选 `wal`。如果只想确认写在文件的哪个位置，选 `layout`。
+
+### 栈预算必须看整条调用路径
+
+本次使用 Clang 23.1.7，原标签自测在目录缓存测试通过后超时。`frames` 用 `-fstack-usage` 编译原样版本，再把自测里三个 4 KiB 数组放进静态区，清理并重新编译。只在后一版运行原有的两次启动验收。
+
+| 构建 | 自测栈帧 | 目录查找栈帧 | 两帧小计 |
+| --- | ---: | ---: | ---: |
+| 标签原样 | 12,992 | 4,320 | 17,312 |
+| 调整测试数组后 | 752 | 4,320 | 5,072 |
+
+`entry.S` 给每个 hart 的启动栈是 16,384 字节。`open` 通过 `path_lookup`、`lookup_child` 和目录回调进入 `mini_lookup`，两帧有同时存活的路径。实际构建的数字可能不同。修改版完成双启动验收，这个办法只用于单一调用者的自测。正式请求需要独立缓冲区或受保护的借还协议。
+
+## 2. 谁共享游标，谁共享内容
+
+```mermaid
+flowchart LR
+    A["fd 0"] --> F["File F / offset 3"]
+    B["dup 得到 fd 1"] --> F
+    C["fd 2"] --> G["File G / offset 1"]
+    F --> S["目录项 s"]
+    G --> T["目录项 t"]
+    S --> I["同一 inode"]
+    T --> I
+    I --> P["文件页 0 / ABCDE"]
+    I --> M["tmpfs 超级块"]
+```
+
+`names` 先查两次 `/tmp/s`，第一次允许取回负目录项。初始化已经缓存 tmp，第二次查 s 会命中一个 inode 指针为空的目录项。四次分量查询中有三次快查命中，一次访问后端，一次负命中。负命中属于快查命中的一部分。
+
+创建后同一目录项转为正项。用 `link` 建立别名 t，打开 s、复制其描述符、另行打开 t。依次读 2、1、1 字节，拼成 ABCA。删掉 s，关 fd 0，再删掉 t，fd 1 仍读得到 DE。文件链接数为零时，F 仍有一份引用。此例没有验证最后一次关闭后的 inode 与数据回收。
+
+### 快路径的边界
+
+`dcache_lookup_rcu` 用父目录与名字算出 128 桶中的一桶。`read_begin` 与 `read_retry` 之间检查名字和父指针，随后才读取 inode 并更新统计。读区结束后返回裸指针。`lookup_child` 还会再读一次 inode。两次读取之间可以发生创建或删除。
+
+快查没有取得目录项时，`dcache_lookup_ref` 持锁再搜一遍，仍未命中才向后端查询。`follow_mount` 发现 `mounted` 后把当前目录换成新超级块的根。记录读保护结束的位置，再讨论今后若回收旧项，谁能保证指针仍有效。
+
+## 3. 回写错误会在哪里消失
+
+`cache` 用计数回调代替文件后端，运行标签自身的缓存逻辑。按下列顺序复现。
+
+| 操作 | 实测结果 | 需要读的分支 |
+| --- | --- | --- |
+| 目标 64 页，持有 65 页，逐页标脏两次 | 65 脏页，收缩回收 0 页 | 所有页都被引用时退出淘汰循环，仍插入新页 |
+| 放掉引用，第一次同步 | 返回成功，64 次回调，剩 1 页 | `sync_inode` 只收集一批 |
+| 第二次同步 | 累计 65 次回调，剩 0 页 | 第一批没有覆盖第 65 页 |
+| 新建脏页，写回强制失败 | 显式同步保留脏页，淘汰却直接释放 | 淘汰提前清脏并统计，没有检查写结果 |
+| 读回调内再次查同一页 | 同一键出现两个物理页，外层写 9，再查读到 0 | 读完后重新拿锁，发布前未复查 |
+
+最后一项用一次受控重入构造交错，避免依赖多核调度时机。尝试修订时，记得容量淘汰可能再次释放锁。应把最后一次复查放在最后一次放锁之后。
+
+## 4. 从镜像读出跨页的四个字节
+
+`layout` 第一轮从偏移 49,150 写 ABCD。宿主检查镜像，重启后从 49,149 请求 6 字节，实际读到零和 ABCD 共 5 字节。空洞和文件末尾的行为不同。
+
+| 镜像块 | 读取方法或结果 |
+| --- | --- |
+| 0 | 文件系统超级块，根 inode 号 1，数据区从 43 开始 |
+| 1 到 32 | 日志区，块 1 是日志超级块，块 2 是复用的事务头 |
+| 33、34 | inode 位图和块位图，分别占一块 |
+| 35 到 42 | 每块 32 个 128 字节 inode。编号 i 位于块 `35 + i // 32` 内偏移 `128 * (i % 32)` |
+| 43 | 根目录，每项 64 字节，note 指向 inode 2 |
+| 44 | 第 11 个下标的直接块，末两字节 AB |
+| 45、46 | 间接表第一项指向 46，块 46 头两字节 CD |
+
+每个文件能寻址 12 个直接块和 1,024 个间接数据块，理论为 4,144 KiB。实验盘共 1,024 块，格式化用掉 0 到 43，块 200 留给测试。若只用一个连续文件，还要减去间接表自身的一块，最多剩下 978 个内容块。
+
+第二轮换空盘，在文件偏移 0 写 DATA。写入缓存成功后才开故障注入，拒绝第 10 次写。第 1 次清零块 44，第 2 到 9 次提交并回填位图与 inode，第 10 次才向块 44 送出 DATA。同步失败，重启后文件长度为 4，内容是四个零。文件数据没有进入这笔元数据事务。
+
+## 5. 在队列中找到块 70
+
+`dma` 对块 70 做五轮写后读。每轮都清空调用者的缓冲区再读回。QEMU 报告的 v1 设备按 512 字节扇区寻址，块号 70 对应扇区 560。队列的第一段从物理地址 Q 开始，描述符表长 128 字节，可用环从 Q+128 开始，完成环从 Q+4096 开始。
+
+| 描述符 | 长度 | 写盘标志 | 读盘标志 |
+| --- | ---: | ---: | ---: |
+| 请求头 | 16 | 1 | 1 |
+| 数据 | 4096 | 1 | 3 |
+| 状态 | 1 | 2 | 2 |
+
+标志里的 WRITE 以设备为主语。读盘时设备要写入 RAM，所以数据段同时设 NEXT 和 WRITE。第 9 个请求重用槽位 0，完成计数到 9，链头仍为 0。全局锁与单份中转缓冲使驱动一次只处理一个请求。块号 1,024 越界，驱动拒绝后完成计数仍为 10。
+
+## 6. 逐次阻断双块事务
+
+`wal` 给 70、71 两块写满十六进制 11 和 22。先登记 70 的 33，再登记 71 的 aa，最后用 99 覆盖 70 的日志镜像。同一事务最多 8 个不同目标。头的 80 字节和两份完整镜像算出的 CRC32 为 `7bc4a131`。提交块存校验值、序号与块数。
+
+默认注入拒绝第 n 次以及随后的写入。每一行用新镜像，两次启动之间只保留镜像。脚本核验整块、头、提交记录与盘上序号。
+
+| 第一次拒写 | 提交函数返回 | 重启前 | 重放数 | 重启后 |
+| --- | ---: | --- | ---: | --- |
+| 1 至 4，日志未完成 | 0 | 11/22 | 0 | 11/22 |
+| 5，回填 A | 0 | 11/22 | 1 | 99/aa |
+| 6，回填 B | 0 | 99/22 | 1 | 99/aa |
+| 7，清除头 | 1 | 99/aa | 1 | 99/aa |
+| 8，更新序号 | 1 | 99/aa | 0 | 99/aa |
+| 9，实际仅八次写 | 1 | 99/aa | 0 | 99/aa |
+
+### 再让恢复本身遇到错误
+
+从第 5 次写失败的镜像出发，让重放在写 B 时遇到失败。持续拒写时清头也失败，下一次启动仍可恢复。临时驱动另有只拒绝该次写的开关。此时重放返回 1，清头成功，原位仍为 99/22。再重启返回 0，缺失的 B 无法自动补齐。
+
+另做两次校验破坏。翻转日志块 3 偏移 123 的一位，校验失败，恢复代码清头。若原位还未更新，保留 11/22。若已回填 A，则留下 99/22。拒绝损坏的日志并不能撤销已经执行的写。
+
+驱动没有发出存储刷新命令。此处检验的是受控写失败和新进程读回，未模拟宿主断电、写重排或撕裂写。
+
+### 修订对照
+
+`retry` 在临时副本中检查每次原位写和最后清头的返回值，失败立即停止。分别在重放写 A、写 B、清头时拒绝一次写，三组都保留有效头，下次重启均恢复到 99/aa，再启动均不重放。实验专用返回值 2 只给测试入口读取。正式挂载路径需要区分错误与重放笔数，并在恢复不完整时阻止发布可写实例。
+
+## 7. 联合目录中的旧读者
+
+`names` 后半段先创建 513 字节的下层文件，再从联合目录打开读者和编辑者。编辑者只改偏移 511。下层末尾仍为 xxz，上层和已打开读者都看到 xYz。`copy_up` 的 512 字节缓冲需要处理最后一次短读。
+
+删除后检查 `/upper/.wh.test`。旧读者此时返回 −1，同名重建并写入 Q 后，它竟然读到 Q。检查 `ovl_file_read`，每次读都会拼接路径重新打开后端。把此例与前面的硬链接实验放在一起，解释长期持有文件对象与保存路径名的区别。
+
+## 8. 复习与源码对照
+
+- [Linux 6.6 路径查找](https://docs.kernel.org/6.6/filesystems/path-lookup.html)中，跨挂载解析需要额外记录什么？
+- 在 [mm/filemap.c](https://github.com/torvalds/linux/blob/v6.6/mm/filemap.c) 中找到重复插入如何返回冲突，追到负责重试的调用者。
+- 对照 [Linux 块层写缓存控制](https://www.kernel.org/doc/html/v6.6/block/writeback_cache_control.html)，解释 CPU 栅栏、设备请求完成和介质持久化的差别。
+- 从 [OverlayFS 文档](https://docs.kernel.org/6.6/filesystems/overlayfs.html) 分别查名字遮蔽、首次复制和目录枚举，列出本课简化之处。
+
+### 在临时副本里单步观察
+
+若要单步原版自测，可在仓库外创建独立副本。下面的命令要求调试器支持 RV64，并与 QEMU 使用同一个端口。原标签的 `make debug` 默认没有挂磁盘，使用 RAM 后端。它适合观察日志的内存状态，不能用来做跨启动的介质验证。
+
+```bash
+git worktree add --detach ../minios-study-06 lesson-06
+cd ../minios-study-06
+```
+
+在这个副本的 `kernel/fs/vfs.cpp` 中找到三个块数组共用的声明，在 `u8 old_blk[4096]` 前加 `static`，使三个数组都离开栈。然后执行 `make clean && make debug SMP=1`。从另一终端进入相同副本，用支持 RISC-V 的 GDB 打开 `build/kernel.elf` 后输入下列命令。
+
+```gdb
+target remote :1234
+break drivers::virtio_blk::set_crash_after_writes
+continue
+break fs::journal::commit_tx
+break fs::journal::replay
+continue
+bt
+continue
+bt
+```
+
+为什么要先在注入器停一次？创建目录项、分配文件块也会提交事务。过早断在第一次提交容易跟错调用。等注入器启用后再设置两个断点，下一笔应是自测中只更新块 200 的事务。到达重放函数时，回溯中仍有同一次启动的自测函数。若断点没有命中，先核对调试符号、优化后的函数位置和串口最后一条记录。
+
+### 合上书验算
+
+1. 事务有三个不同目标，最后又覆盖其中一个。第一次回填是第几次写？头、三块镜像、提交共五次，第六次才开始回填。
+2. 把 CD 写到第 12 个下标的文件页，为什么不能顺着 AB 的磁盘地址继续读？两者中间隔着保存块号的间接表。此例从块 45 读出的第一个小端整数为 46。
+3. 在一份已知有效的日志上发现两个目标都已写好，为什么仍会报告重放？检查清头请求。只要旧头和提交仍然有效，重放会再写这两块。只有写入结果可重复时，这个过程才安全。

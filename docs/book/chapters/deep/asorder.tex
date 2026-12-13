@@ -1,0 +1,59 @@
+\section{一个槽能反复使用，需要两个方向的同步}
+
+设提交线程为 P，执行线程为 E。先只讨论 SQ 的第零格。P 要连续写入一个 48 字节的结构体，E 也要分几次才能读完。谁都不能指望对方恰巧在这一串访存的空隙中停下来。解决办法是让两个线程通过两个更小的原子变量交接这一整格的访问权。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=5.1cm] (p) at (0,1.3) {P 提交线程};
+\node[kernnode,minimum width=5.1cm] (e) at (9,1.3) {E 执行线程};
+\node[graynode,minimum width=5.1cm] (w) at (0,0) {写完 sqes[0]，编号 40};
+\node[usernode,minimum width=5.1cm] (s) at (0,-1.35) {Release 写 tail = 1};
+\node[kernnode,minimum width=5.1cm] (l) at (9,-1.35) {Acquire 读到 tail = 1};
+\node[graynode,minimum width=5.1cm] (c) at (9,-2.7) {读完 sqes[0]，留在栈上};
+\node[kernnode,minimum width=5.1cm] (h) at (9,-4.05) {Release 写 head = 1};
+\node[usernode,minimum width=5.1cm] (g) at (0,-4.05) {Acquire 读到 head = 1};
+\node[graynode,minimum width=5.1cm] (n) at (0,-5.4) {绕一圈后重写 sqes[0]};
+\node[hwboxnode,minimum width=5.1cm] (x) at (9,-5.4) {用局部副本执行编号 40};
+\draw[vecarrow] (p)--(w);
+\draw[vecarrow] (w)--(s);
+\draw[vecarrow] (s)--node[above]{发布内容}(l);
+\draw[vecarrow] (l)--(c);
+\draw[vecarrow] (c)--(h);
+\draw[vecarrow] (h)--node[above]{归还槽位}(g);
+\draw[vecarrow] (g)--(n);
+\draw[vecarrow] (h)--(x);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第一条横箭头靠 \code{sq\_tail}。P 的普通写排在 Release 发布之前。E 的 Acquire 读取到这次发布的值后，才去读这一格。线程内的先后和原子变量上的同步关系接起来，P 写描述符先行发生于 E 读描述符。若 E 一下子读到尾为 8，单一写者 P 在发布 8 之前也已写好前七格，E 不用逐个观察中间的尾值。
+
+第二条横箭头靠 \code{sq\_head}。E 做完本地复制才 Release，P 观察到归还之后才有资格覆盖这格。倘若只保护第一条箭头，P 第一次写入时 E 能读到完整内容，第二次覆盖时却可能与 E 上一次读取重叠。两条横箭头缺一不可。图里最后两个框之间没有横箭头，E 仍可能用着 40 所指的正文。这正是上一节要延长正文生命期的原因。
+
+\subsection{把相同的证明反过来用}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l l X@{}}
+\toprule
+原子变量 & Release 写者 & Acquire 读者 & 跨线程要保护的访问 \\
+\midrule
+\code{sq\_tail} & 提交者 & 执行者 & 发布描述符以及此前备好的写数据 \\
+\code{sq\_head} & 执行者 & 提交者 & 确认局部副本已取得，允许覆盖 SQ 槽 \\
+\code{cq\_tail} & 执行者 & 领取者 & 发布结果，以及读操作对目标缓冲区的写入 \\
+\code{cq\_head} & 领取者 & 执行者 & 确认完成记录已读完，允许覆盖 CQ 槽 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+对读请求尤其有用的是第三行。执行者先往 \code{out} 填入三个字节，再把结果 3 写入 CQ，最后发布尾。消费方在 \code{peek\_cqe} 中读到相应的发布并取走这条记录后，可以在同一线程使用这三个字节。如果还要交给别的工作线程解析，工作队列本身还需要一次交接。同步关系不会仅凭另一个线程也知道 \code{out} 的地址就传过去。
+
+\subsection{什么时候读旧值只会推迟进度}
+
+P 读取自己维护的尾用 Relaxed，因为只有它自己写。若它看见的对方头值稍旧，可用空间就被低估，可能提前返回满。E 若暂时看不到最新的尾，就可能提前结束本轮。这些方向上的保守估计能够成立，依赖每端单一写者、同一原子对象的修改次序和单端观察不会沿该次序倒退。任何一侧看不到对方的新进展，最多再前进容量允许的距离，随后就得停下来。不能凭空跨过一整圈再使用任意陈旧的游标。
+
+尝试把 P 变成两个生产者。两人都读到尾为 7，头为 3，都判定有空间，都选择第七格。即便把游标操作都升级到最强内存序，两次读取仍可以都发生在两次写入之前。再尝试先对尾做 \code{fetch\_add} 以分配不同的格子。若前一个生产者拿到 7 后暂停，后一个已经写完 8，执行者从公开的尾仍无法知道 7 是否填完。
+
+\begin{labbox}{给团队的接口评审题}
+为多个提交者加一把只保护提交的锁，把检查容量、写槽和发布尾包在同一临界区。锁外继续等待结果。这样多个提交者能串行充当 P。若各自还想独立取结果，必须再解决 CQ 的单一消费者和按编号分发问题。只修 SQ 的写入冲突，不能保证领取者拿到属于自己的请求。
+\end{labbox}

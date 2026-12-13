@@ -1,0 +1,86 @@
+\section{让两个字节走完串口中断的全程}
+\label{sec:loopback}
+运行 \code{lesson-01} 自测，断点和节拍全部通过，能否据此判定串口接收中断工作正常？回到 \code{kmain}，沿调用链逐项打勾。\code{init\_global} 给 UART0 设置优先级，\code{init\_hart} 将本核上下文门限设为 0。还要找三个动作。谁在 PLIC 里允许这个源送往本核？谁给串口打开接收中断？谁设置 \code{sie.SEIE}？原自测没有接通这条路径。即使进入外部中断分支，原处理函数也只记录认领号并通知完成。
+
+实验用 \code{events} 的后一半补齐它。限制到一个 hart，先关本核 S 态中断，保存 \code{sie}，临时只允许外部中断，排除计时日志的干扰。把串口的调制解调器控制寄存器 \code{MCR} 设为 \code{0x10} 开启内部回环。这样给发送寄存器写一个字节，就能在接收侧读回它，无需配合人工按键。
+
+\subsection{从设备树的 10 算到五个地址}
+先区分三个编号。设备树里的 10 是 PLIC 源号。\code{scause} 去掉最高位后得到的 9 是监督态外部中断类别。hart 0 在这里使用的上下文号是 1。下表使用 \code{lesson-01} 的 QEMU \code{virt} 布局，基址 $P=\mathtt{0x0c000000}$，源号 $i=10$，上下文 $c=2\times0+1$。表内常量以十六进制书写。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+寄存器 & 相对 $P$ 的偏移 & 物理地址 & 本实验操作 \\
+\midrule
+优先级 & $4i$ & \code{0c000028} & 写 1 \\
+挂起字 & $\mathtt{1000}+4\lfloor i/32\rfloor$ & \code{0c001000} & 检查 bit 10 \\
+使能字 & $\mathtt{2000}+\mathtt{80}c+4\lfloor i/32\rfloor$ & \code{0c002080} & 置 bit 10 \\
+通知门限 & $\mathtt{200000}+\mathtt{1000}c$ & \code{0c201000} & 先写 1，再写 0 \\
+认领或完成 & $\mathtt{200004}+\mathtt{1000}c$ & \code{0c201004} & 读编号，处理后写回 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+PLIC 使用 32 位访问，UART 使用 8 位访问。位图中应测试的掩码为 $1\ll(10\bmod32)=\mathtt{0x400}$。把 10 原样写进使能字会打开 bit 1 与 bit 3，还会清除其他位。位图更新需要保存同一字内的其他配置。若两个核能同时修改同一个上下文的使能字，普通的读、或、写还可能彼此覆盖。
+
+换成第 37 号源时，优先级地址为 \code{0x0c000094}，挂起字地址是 \code{0x0c001004}，检查 bit 5。对 hart 1 的 S 态上下文，$c=3$，使能字地址变成 \code{0x0c002184}。挂起字没有随目标核改变。这个不对称性正是理解多核竞争的起点。换平台时应先检查设备树中控制器与各 hart 的连接，不能把 $2h+1$ 当作 ISA 的规定。
+
+\subsection{设置两道可独立改变的条件}
+让第一个字节为 A，即 \code{0x41}。串口启用接收中断，PLIC 已允许源 10，优先级为 1。程序刻意把门限也设为 1。此时有两个候选解释。可能设备没有产生请求，也可能设备已产生请求，但控制器没有通知 CPU。为了区分它们，需要两个独立的读数。
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+\foreach \x/\s in {0/{串口},3.2/{PLIC},6.4/{hart 0},9.6/{分发器}} {
+ \node[font=\sffamily\bfseries] at (\x,0.35) {\s};
+ \draw[gray!70,dashed] (\x,0) -- (\x,-5.8);
+}
+\draw[->,thick] (0,-0.55) -- node[above]{源 10 请求} (3.2,-0.55);
+\node[anchor=west] at (3.35,-1.02) {门限 1，挂起位为 1，通知位为 0};
+\draw[->,thick] (6.4,-1.75) -- node[above]{门限降到 0} (3.2,-1.75);
+\draw[->,thick] (3.2,-2.45) -- node[above]{外部中断挂起} (6.4,-2.45);
+\draw[->,thick] (6.4,-3.15) -- node[above]{开中断后进入} (9.6,-3.15);
+\draw[->,thick] (9.6,-3.85) -- node[above]{读认领寄存器，得到 10} (3.2,-3.85);
+\draw[->,thick] (9.6,-4.55) -- node[above]{读接收缓冲，取出 A} (0,-4.55);
+\draw[->,thick] (9.6,-5.25) -- node[above]{写回 10，报告完成} (3.2,-5.25);
+\end{tikzpicture}
+\end{center}
+\noindent 时间向下。图中从 CPU 到分发器的箭头包含硬件进入、汇编保存和 C++ 分发。每轮等待都有超时，停在某一步不会无限等下去。
+
+\begin{lstlisting}
+[rx] ip=1 SEIP=0->200 cause=8000000000000009 id=10 byte=41 count=1
+[rx] ip=1 SEIP=0->200 cause=8000000000000009 id=10 byte=42 count=2
+\end{lstlisting}
+从左向右读一行，注意这些字段采自不同时间。\code{ip=1} 是降低门限前的挂起位。\code{SEIP} 是 \code{sip} 与 \code{0x200} 相与的结果，箭头两侧分别在门限为 1 和 0 时读取。通知要求源优先级严格大于门限。因此 $1>1$ 不成立，$1>0$ 成立。读到 \code{0x200} 时，\code{sstatus.SIE} 仍为 0。此后才打开中断，记录 \code{scause}，认领源号，读数据。第一行最后的 \code{count=1} 才说明处理函数确实执行过。
+
+\subsection{为什么观察时不能随手读 claim}
+试想在门限降到 0 后，为了确认“真的是串口吗”，调试器主动读了 \code{0x0c201004}。这次读本身可能已经认领取走中断，改变了硬件状态。等处理函数再来读，可能只得到 0。第一次观察动作已经参与了被测协议。
+
+\href{https://github.com/riscv/riscv-plic-spec/blob/master/riscv-plic.adoc}{PLIC 规范}分别定义通知与认领。通知受门限控制，规范中的认领操作可以独立轮询，不能靠升高门限来保证读认领寄存器无副作用。模型实现还可能使用相同的候选选择函数。本实验比较的是通知位，在门限为 1 的阶段完全不执行认领。
+
+处理函数先从接收缓冲取字节，随后显式执行 \code{fence iorw,iorw}，再向 PLIC 写回已认领的 ID。这里要分别回答设备和控制器的问题。读取串口使本次接收条件消退。通知 PLIC 完成允许该源继续递交。屏障约束访问顺序，不能替代其中任一个动作。若 FIFO 中还有其他字节，接收条件仍可能成立。生产驱动通常要按设备状态继续处理，或者安排后续处理。这个实验每轮只发送一个字节。
+
+\begin{pitfallbox}{一条日志如何制造下一次中断}
+回环期间若处理函数先打印 \code{IRQ}，这三个字符会重新进入接收侧。多出来的字节会改变后续读取结果，甚至触发更多中断。实验在处理函数中只保存数字。普通代码等到计数改变，关本核中断，关闭接收使能，恢复 \code{MCR}，执行屏障后再打印。这里用单核和受控的中断时序降低观测干扰。若换成跨核日志队列，单靠 \code{volatile} 无法发布一组一致的字段。
+\end{pitfallbox}
+
+\subsection{延迟第一次完成，第二个字节会留在哪里}
+前两轮成功只能说明整条路径能运行。要验证完成通知的作用，保持其他条件相同，暂时扣住第一次写回。A 已经从 FIFO 取出，软件计数为 1。继续发送 B，仍然先把门限设为 1，再降为 0。程序在有限时间内等不到通知时，采样串口状态并检查计数仍为 1。随后补交第一次完成，打开本核中断，要求最后读回 B。这是 \code{events} 中最后一轮串口测试。
+\begin{lstlisting}
+[delayed] DR=1 [rx] ip=1 SEIP=0->0 cause=8000000000000009 id=10 byte=42 count=2
+\end{lstlisting}
+\code{DR=1} 表明第二个字节确实已到设备。\code{SEIP=0->0} 表明仅降低门限没有得到通知。行尾的 \code{byte=42 count=2} 是补写完成后的结果。若把它当成同一时刻的快照，就会得到“CPU 从未收到通知却进了处理函数”的错误结论。
+
+还有个值得追究的数字。第一次尚未完成，为什么本次还能读到 \code{ip=1}？对照\href{https://github.com/qemu/qemu/blob/master/hw/intc/sifive_plic.c}{QEMU 的 SiFive PLIC 模型}。它分别保存 \code{pending} 与 \code{claimed} 位图。在挑选候选源的路径里，可以把其中一步写成下面的逐字运算。
+\begin{lstlisting}
+candidates = pending & ~claimed & enabled
+           = 0x00000400 & ~0x00000400 & 0x00000400
+           = 0
+\end{lstlisting}
+这里只列源 10。写回完成后，\code{claimed} 对应位清零，已有的挂起位才有机会重新进入候选集合。脚本允许这次延迟实验的挂起位为 0 或 1，严格检查设备有数据、没有提前通知、补写后能读回 B。把模拟器的中间位图当作真实控制器必须暴露的状态，会让本来正确的移植在别处误报失败。
+
+\subsection{从单核证据走到多核竞争}
+假设两个目标都允许同一源，且均已收到通知。核 0 先认领，源 10 的挂起位被该次认领清除。核 1 进入分发器时，如果没有其他可认领的源，就会读到 0。若还有一个符合条件的源 6，它也可能读到 6。通知只能告诉处理器值得来查，直到读到非零 ID 才能决定派发给谁。不要向完成寄存器写入猜测的编号。
+
+对照\href{https://github.com/torvalds/linux/blob/v6.6/drivers/irqchip/irq-sifive-plic.c}{Linux v6.6 的 irq-sifive-plic.c}，从 \code{plic\_handle\_irq} 里的认领循环追到中断域分发，再查 \code{plic\_irq\_eoi}。先标出读认领寄存器的位置，再找写回的位置。Linux 可以在同一轮入口里继续处理其他源。minios 本课只做一次认领。两者共有的约束是一次非零认领要有配对的完成路径。
+
+\begin{labbox}{按出现异常的最早一列定位}
+若 \code{DR=0}，先确认回环打开、写的是发送寄存器、数据没有被调试器取走。若接收有数据但一直没有请求，查 \code{IER}、FIFO 条件和源号。若正常轮的 \code{ip=1} 而降门限后仍未通知，查目标上下文、使能位和上次完成。若 \code{SEIP} 已经置位却没有进入，查特权级、委托、\code{sie.SEIE}、\code{sstatus.SIE} 及入口地址。若第一轮通过而第二轮失败，优先查清除设备条件和写回完成的先后顺序。
+\end{labbox}

@@ -1,0 +1,95 @@
+\section{一行启动日志经历了三套接口}
+\label{sec:consolepath}
+假设启动日志只剩下一行，内容是固件版本。把这行日志倒过来读。屏幕上出现的是字符，串口驱动接收的是一个个字节，格式化函数接收的是整数，提供整数的却是比内核权限更高的程序。三处边界都用到通用寄存器，如何分辨它们各自的约定？
+
+\subsection{先拿到版本号，再决定该不该相信它}
+在 \code{lesson-00} 的副本里执行 \code{make dump}，搜索 \code{get\_spec\_version}。摘出这次构建中同一函数的部分指令。中间省略了保存寄存器和准备零参数的几行。
+\begin{lstlisting}
+80200088   li    a7, 0x10
+80200092   li    a6, 0
+80200094   li    a0, 0
+80200096   li    a1, 0
+80200098   ecall
+8020009c   snez  a0, a0
+802000a0   addi  a0, a0, -1
+802000a2   and   a0, a0, a1
+\end{lstlisting}
+普通函数调用会给 \code{ra} 写返回地址。这里只看到 \code{ecall}，它引起环境调用异常。在这套 OpenSBI 环境里由 M 态接收，返回位置涉及 \code{mepc}。固件要安排返回到下一条指令。若原样返回到 \code{0x80200098}，就会再次请求同一个服务。以后用户态也用 \code{ecall}，但那时从 U 态发出，请求的编号空间、接收方以及约定的参数含义都会改变。
+
+按\href{https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/binary-encoding.adoc}{SBI 二进制调用约定}，\code{a7} 和 \code{a6} 选择服务。本例选 BASE 扩展的第 0 号函数。进入时 \code{a0}、\code{a1} 是参数，离开时分别放错误码和结果。\code{snez} 是伪指令，只在输入非零时产生 1。逐步算出成功与失败路径，便能还原源码里的条件表达式。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l l l X}
+\toprule
+固件写入 \code{a0} & \code{snez} 后 & 减 1 后 & 与 \code{a1} 相与 & 调用者得到的信息 \\
+\midrule
+0 & 0 & 64 位全 1 & \code{a1} & 原始版本编码 \\
+任意非零 & 1 & 64 位全 0 & 0 & 失败原因丢失 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+这段代码把失败映射到 0。若要区分固件拒绝请求与返回值恰为零，应该在 \code{call} 的返回结构还保留两个字段时记录。把日志加在最后的 \code{and} 之后，已经来不及了。
+
+\subsection{内联汇编有两位读者}
+处理器看到的是一条 \code{ecall}。编译器还要知道这条指令消费哪些活值、覆盖哪些位置。回看前面的内联汇编，逐个删掉约束做纸面检查。
+
+\begin{enumerate}
+\item \code{register u64 a7 asm("a7")} 配合汇编输入，把扩展号送进固件查找它的地方。如果只把普通局部变量命名为 \code{a7}，用一般的寄存器约束，编译器可以选择其他寄存器。
+\item \code{"+r"} 中的加号让 \code{a0} 同时参与输入和输出。若只声明为输入，优化器可以继续相信调用前准备的 0。只声明为输出，又不能表达那些确实需要第一个实参的 SBI 服务。
+\item \code{volatile} 保留这次有副作用的汇编操作。\code{"memory"} 告诉编译器，这里还可能读写没有列成显式操作数的内存。检查反汇编，在上面的 \code{ecall} 两侧没有凭空出现 \code{fence}。编译器对内存的假设和设备观察到的传输顺序要分开审查。
+\end{enumerate}
+
+\subsection{第八个可变实参藏在哪里}
+考虑缩小后的测试。这里用本课定义的整数类型，让传参类型与格式解析器的 \code{va\_arg} 一致。
+\begin{lstlisting}[language=C++]
+lib::kprintf("%lu %lu %lu %lu %lu %lu %lu %lu\n",
+             u64(1), u64(2), u64(3), u64(4),
+             u64(5), u64(6), u64(7), u64(8));
+\end{lstlisting}
+格式串占了第一个位置。因此最后一个数是整个调用的第九个参数。第 1 章的 \code{sum9} 可以用固定偏移去拿它。这里循环每解析一个说明符才知道要取什么类型，如何从最后一个寄存器走到栈上？
+
+在这份 \code{kprintf} 的序言中，\code{addi sp,sp,-0xe0} 预留 224 字节。设新栈顶为 $B$，入口栈顶为 $B+224$。下面按地址递增排列，只列检查所需的槽。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+相对 $B$ 的偏移 & 本次用途 & 检查方法 \\
+\midrule
+\code{0x90}、\code{0x98} & 旧 \code{s0}、\code{ra} & 两个 8 字节槽，位于新 \code{s0} 下方 \\
+\code{0xa0} & 新 \code{s0} 指向此处 & 在 \code{0x8020037e} 看 \code{addi s0,sp,0xa0} \\
+\code{0xa8} 至 \code{0xd8} & \code{a1} 至 \code{a7} 的副本 & 七个槽的起始地址依次增加 8 \\
+\code{0xe0} & 调用者已放好的 8 & 这里恰好是入口 \code{sp}，无需再复制 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+从 $B+168$ 开始取七次，游标移动 $7\times8=56$ 字节，正好抵达 $B+224$。编译器用一次保存寄存器的代价，把分属两处的参数接成连续的内存区。这里的 \code{s0} 与入口 \code{sp} 差 64 字节。若机械地认为所有函数都以入口 \code{sp} 为帧指针，就会把第八个数读错。这个例子只涉及单字长整数，其他类型还要遵循\href{https://riscv-non-isa.github.io/riscv-elf-psabi-doc/}{调用约定中的可变参数对齐规则}。
+
+试把第一个实参改成 \code{i64} 的最小值，格式改成 \code{\%ld}。它的绝对值是 $2^{63}$，恰好比有符号最大值大一。源码先在有符号域加一再取负，得到 $2^{63}-1$。接着转换到无符号域，最后加一。若把类型转换移到整个取负操作外面，原来的有符号溢出早已发生。接下来反复除 10，把余数转成字符，末位先进入数组，再倒序输出。64 位无符号数至多 20 个十进制数字，所以这条路径上的 32 字节缓冲足够。若把同一个帮助函数直接扩展到二进制打印，最坏情况需要 64 个数字。
+
+\subsection{最后一次存储为什么会让终端出现一个字母}
+用字母 A 跟踪 \code{uart::putc}。它的字节值是 \code{0x41}。本例跳过换行特判，进入以下轮询路径。\code{a1} 由 \code{lui a1,0x10000} 构造出 \code{0x10000000}。
+\begin{lstlisting}
+802001f0   lbu   a2, 5(a1)
+           andi  a2, a2, 0x20
+           beqz  a2, 0x802001f0
+           lui   a1, 0x10000
+           sb    a0, 0(a1)
+\end{lstlisting}
+如果三次读到的状态依次为 \code{0x01}、\code{0x01}、\code{0x21}，与 \code{0x20} 相与的结果就是 0、0、32。循环执行三次，最后只写一次。三次读数是推演。实际调试时应先找回跳目标，确认它包含重新加载状态的指令。若跳回 \code{andi}，CPU 无论多快都只是在反复检查同一个旧值。
+
+这条 \code{sb} 的含义还依赖设备内部状态。打开\href{https://github.com/qemu/qemu/blob/master/hw/char/serial.c}{QEMU 串口模型}，对照初始化期间的写操作。\code{DLAB} 是线路控制寄存器的最高位，改变它会切换同一偏移所选择的寄存器。
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+访问 & \code{DLAB=0} & \code{DLAB=1} \\
+\midrule
+读偏移 0 & 从接收缓冲取字节，可能消耗数据 & 读分频值低字节 \\
+写偏移 0 & 送一个字节给发送端 & 改分频值低字节 \\
+读写偏移 1 & 中断使能 & 分频值高字节 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+驱动先关串口中断，写 \code{LCR=0x80}，再依次写偏移 0 和 1，数值为 3 和 0，最后写 \code{LCR=3} 并配置 FIFO。设想遗漏最后一次写 \code{LCR}。状态轮询可能正常退出，\code{sb} 也确实执行了，设备却把低字节从 3 改成了 65。排查这类问题要记录写入顺序，单独盯着最后一条汇编无法恢复设备状态。
+
+\begin{labbox}{用最少的读操作排查无输出}
+先确认 \code{pc} 到达 \code{putc}，再查基址、访问宽度和 \code{LCR}，随后观察 \code{LSR} 的 bit 5。该位表示发送保持寄存器空，不保证最后一个停止位已经移出。在接收实验中，调试器若先读了偏移 0，就可能抢走驱动本应收到的字符。下一章还会碰到一种有副作用的读操作，读取 PLIC 的认领寄存器会改变中断归属。
+\end{labbox}

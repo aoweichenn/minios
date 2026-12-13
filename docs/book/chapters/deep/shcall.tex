@@ -1,0 +1,39 @@
+\section{跨越特权级时，参数寄存器听谁的}
+
+\code{user::execve} 是一个 C++ 包装函数。编译器处理它与调用者之间的约定。进入内联汇编前，程序再按本课的系统调用约定摆放实参。处理器识别 \code{ecall} 指令并陷入，具体该做什么要由内核读出寄存器后决定。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+register uint64_t r_a0 asm("a0") = a0;
+register uint64_t r_a7 asm("a7") = nr;
+// a1, a2 and a3 have matching local register variables.
+asm volatile("ecall"
+             : "+r"(r_a0)
+             : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a7)
+             : "memory");
+\end{lstlisting}
+\end{minipage}\par
+
+\code{+r} 让编译器知道 \code{a0} 在进入前有值，离开后又带回新值。即使汇编模板没有出现形如 \code{\%0} 的占位符，仍须把固定寄存器变量列为操作数，表达它们在这条指令处的用途。\code{memory} 告诉编译器要考虑间接访问的内存。它本身没有生成一次跨核的硬件屏障。
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+\code{a7} & 服务 & 本章要追踪的输入和输出 \\
+\midrule
+1、2 & 写、读 & \code{a0} 为 fd，\code{a1} 为地址，\code{a2} 为长度。返回实际处理量或失败值 \\
+3 至 5 & 退出、让出、取 PID & 退出值来自 \code{a0}。让出后可恢复。取 PID 时无需参数 \\
+6、7 & 派生、等待 & 同一调用点在父子两处得到不同结果。等待方指定一个 PID \\
+8 至 11 & 映射、解除、休眠、取字符 & 映射传提示地址、长度和保护位。休眠用 tick。取字符可立即返回 \\
+12 至 15 & 打开、关闭、同步、定位 & 对路径打开得到 fd。定位还需要带符号偏移和基准 \\
+16 至 19 & 属性、建目录、删除、读目录 & 属性与目录项使用双方约定的结构体 \\
+20 & 换程序 & 路径、向量地址、参数个数。成功改写整份返回上下文 \\
+21 & 系统信息与控制 & \code{a0} 再指明子命令，余下可用 \code{a1} 至 \code{a3} \\
+\bottomrule
+\end{tabularx}
+\caption{第 15 课的调用号由本工程两端共同定义}
+\label{tab:posix-abi}
+\end{table}
+
+不能只按函数名寻找接口。内核的文件表有 \code{dup2} 方法，但本表没有相应系统调用。相反，15 号定位服务在内核有分支，用户头也有常量，却没有像 \code{read} 那样的同名便捷包装。要区分内核内部能力、跨界调用号和用户库三个层次。

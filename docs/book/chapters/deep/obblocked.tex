@@ -1,0 +1,18 @@
+\subsection{两张同索引的请求，实际用到两块内存}
+\code{polling} 用一根空管道创造可控停顿。开始时表项指向旧数组 A。两张固定请求都从管道读两个字节，都使用索引 0。处理线程已把第一张的基址和长度作为实参交给管道读取函数，管道还没数据，于是它睡下。控制线程重新运行后，检查 SQ 头为一，再把表项换成 B，最后向管道写入 \code{ABCD}。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_observe.py polling
+waiting head=1 ready=0 hits=0
+entered=0 old=AB--- new=CD... hits=2
+\end{lstlisting}
+\end{minipage}\par
+第一次观察时 $U=2,S=1,I=1,C=0$。文件读事件在回调返回之后触发，所以管道里已经有一个阻塞读，事件计数仍为零。管道得到数据后，第一次读使用早先传入的 A，第二次读才重新查表，使用 B。最后两个结果各为二。
+
+输出中的 \code{entered=0} 来自轮询模式的 \code{uring\_enter(r,2)}。它只等 CQ 至少有两项，自己没有调用 \code{process\_sq}，因此本次处理数为零。这个返回值不与两个已发布结果冲突。
+
+
+\begin{pitfallbox}{为什么这个试验要固定一个核}
+本例用空管道、主动让出和两块始终存活的内存约束时序。实际查表发生在阻塞之前，更新发生在处理者睡下后。若有多个核，仅看到头为一还不能证明处理者已经取完表项。表项由普通字段组成，不应根据这个实验宣称并发更新安全。
+\end{pitfallbox}

@@ -1,0 +1,47 @@
+你给日志服务写了一个异步接口。调用方填好三个字节 \code{cat}，提交，拿到成功返回，立刻把第一个字节改成 \code{b}。读回文件，内容是 \code{bat}。调用方翻出日志坚持说，提交时明明还是 \code{cat}。双方的观察都对。把提交改成带锁的函数，文件里依旧可能出现 \code{bat}。
+
+本章沿这三个字节追下去。先弄清内核什么时候取地址，什么时候取数据。接着让一条写请求真的执行成功，却暂时交不出完成记录。最后写一个小程序统计读请求的完成长度，把结果送到串口，在提示符下用 \code{bpf} 查出来。三个子系统会在最后一个实验里接起来。
+
+\begin{labbox}{把第一条请求跑起来}
+在本版仓库根目录运行 \code{python3 scripts/book\_async.py borrow}。只需认识 C++ 的数组、指针和函数调用。先预测输出的三个量，文件长度、写入的字节数和读回的字符串。如果对内存序不熟悉，可以先读完两组文件实验，拿一条具体请求去看汇编。
+
+脚本从本地 \code{lesson-09} 标签提取独立副本。实验名 \code{single} 会运行十八组单核实验，\code{serial} 通过 QEMU 串口操作原版四核交互内核，\code{baseline} 运行原版 \code{make test-p9}。省略参数按上述顺序执行。\code{asm} 另行输出原版反汇编。
+\end{labbox}
+
+\section{从等待可读到等待读完}
+
+上一章的 \code{epoll\_wait} 告诉我们某个对象可能有数据。拿到通知后，还得由调用者决定读多少、往哪里放、如何处理短读。这里把选择提前。你先把文件、地址和长度写进一个请求，等执行者把本次读到的字节数交回来。若执行者读到了一个字节，调用方不用为这个字节再读一次。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[usernode,minimum width=3.2cm] (a) at (0,2) {构造请求 70};
+\node[kernnode,minimum width=3.2cm] (b) at (5.7,2) {SQ 中的副本};
+\node[hwboxnode,minimum width=3.2cm] (c) at (11.4,2) {执行写入};
+\node[hwboxnode,minimum width=3.2cm] (d) at (11.4,-.6) {得到结果 3};
+\node[kernnode,minimum width=3.2cm] (e) at (5.7,-.6) {CQ 中的记录};
+\node[usernode,minimum width=3.2cm] (f) at (0,-.6) {认领结果 70};
+\draw[vecarrow] (a)--node[above]{提交}(b);
+\draw[vecarrow] (b)--node[above]{取走}(c);
+\draw[vecarrow] (c)--node[right]{VFS 返回}(d);
+\draw[vecarrow] (d)--node[above]{发布}(e);
+\draw[vecarrow] (e)--node[above]{消费}(f);
+\node[graynode] (buf) at (5.7,4) {调用方的三个字节};
+\draw[dasharrow] (a.north) |- (buf);
+\draw[dasharrow] (b.north)--(buf);
+\draw[dasharrow] (c.north) |- (buf);
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+上面一行是提交队列 SQ（Submission Queue），下面一行是完成队列 CQ（Completion Queue）。各自的元素叫 SQE 和 CQE。图中只有虚线指向数据本身。沿实线走一圈，请求从一个结构体变成了另一个，原来的三个字节一直在图的上方。
+
+\subsection{先确定两端分别是谁}
+
+打开 \code{kernel/io/io\_uring.cpp}，把 \code{process\_sq} 的两个调用点圈出来。普通模式下，提交方稍后调用 \code{uring\_enter}，自己成为执行者。打开 \code{IORING\_SETUP\_SQPOLL} 后，\code{uring\_setup} 另建一个名为 \code{iou-sqpoll} 的内核线程。它循环取请求。前一种把工作推迟到下一个函数里做，后一种才把工作交给另一条执行流。
+
+两种模式的测试都在 S 态运行。这里传递的是内核能直接解引用的 \code{fs::File*}。在第 7 章学过的用户态系统调用表里找不到一条本课新增的双环入口。测试日志里“零系统调用”这几个字，能由代码直接确认的含义是轮询用例提交两条管道请求后，没有调用 \code{uring\_enter}，仍然收到了结果。普通用例也没有穿过 U/S 边界，不能据此计算减少了几次陷入。
+
+\begin{hwbox}{为什么还要保留两套启动办法}
+单核版在 \code{sched::init} 之后保留 \code{fs::init}，关闭本核的监督态定时器中断，靠显式让出和阻塞选择观察点。它能让你在取走请求后稳定读出四个游标。四核版保留整套前序测试、时钟、网卡和磁盘，检查这些设施一起运行时能否完成用例。两种启动分别回答具体的时序问题和集成问题。都不提供真实磁盘的吞吐率。
+\end{hwbox}

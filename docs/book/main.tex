@@ -31,7 +31,7 @@
               (p2) at (4.07,1.95) {\textbf{多核高并发与容器}\\4 核 SMP · RVWMO\\EEVDF+PI · MCS\\NS + Cgroup v2};
         \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
               minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
-              (p3) at (8.14,1.95) {\textbf{VFS 与存储深水区}\\RCU-walk · PageCache\\ext4 Extent · WAL\\CoW 快照 · Overlay};
+              (p3) at (8.14,1.95) {\textbf{VFS 与存储深水区}\\RCU-walk · PageCache\\minifs Extent · WAL\\CoW 快照 · Overlay};
         \node[draw=BorderGreen!85, fill=BorderGreen, fill opacity=0.22, text opacity=1, text=white, rounded corners=4pt,
               minimum width=3.8cm, minimum height=1.6cm, font=\sffamily\footnotesize, align=center, anchor=south west]
               (p4) at (12.2,1.95) {\textbf{网络与异步 I/O}\\NAPI TCP Reno\\DNS/HTTP · epoll\\io\_uring · eBPF};
@@ -42,15 +42,15 @@
 \end{tikzpicture}
 
 \vspace*{2.2cm}
-\hspace*{0.8cm}
-\begin{minipage}{16.2cm}
+\noindent\hspace*{0.8cm}%
+\begin{minipage}{16.1cm}
     {\color{BorderBlue}\sffamily\bfseries\large RISC-V 64 · Freestanding C++20 · 真 Linux 6.x 源码对照}\\[14pt]
     {\color{white}\sffamily\bfseries\fontsize{22}{30}\selectfont 深入理解 minios 现代操作系统内核}\\[12pt]
     {\color{BorderBlue!40!white}\sffamily\Large 零硬件基础到五大内核深水区的 21 课渐进式实战教材}\\[26pt]
     {\color{white!80!NavyDark}\normalsize
     专为\textbf{零计算机硬件基础、零汇编基础、零 RISC-V 基础、零开机启动经验}的软件工程师编写。\\
     从计算机上电后的第一条指令出发，逐行拆解汇编、页表、中断、多核缓存一致性、EEVDF 调度、\\
-    ext4/CoW 文件系统、NAPI 可靠 TCP、epoll/io\_uring、Mini-eBPF、KASAN 与容器隔离。}
+    minifs 与 CoW 文件系统、NAPI 与 TCP 重传、epoll/io\_uring、Mini-eBPF、KASAN 与容器隔离。}
 \end{minipage}
 
 \vfill
@@ -71,10 +71,10 @@
 
 如果你平时写的是应用层代码（C++ / Go / Java / Python / Rust），从未碰过硬件电路、从未写过一行汇编、也没学过 RISC-V 指令集——\textbf{这本书正是为你而写的}。
 
-我们刻意避免把硬件术语当成“常识”直接抛出。每当遇到一个新的底层概念（例如 MMIO、特权级、CSR 寄存器、栈帧、页表、TLB、缓存行、DMA、中断控制器 PLIC、弱内存序 RVWMO），书中都会先用蓝色的\textbf{「硬件与体系结构零基础图解」}专栏配全矢量 TikZ 插图讲清“它是什么、硬件电路为什么要这么设计”，再带你逐行精读 \code{minios} 的真实源码，并用绿色的\textbf{「真实 Linux 6.x 内核源码对照」}把它直接映射到工业级 Linux 源码。
+我们刻意避免把硬件术语当成“常识”直接抛出。可以先把页表当成一张地址转换表，再带着一个具体地址手算每一次内存读取。遇到一条看不懂的汇编指令，先写下它执行前后的寄存器。进入后半本书，再用两颗内核的实际输出检验你的解释。
 
 \paragraph{代码版本标注与全书章号—Git 标签—验收命令对照}
-本书共 18 章（含第 1 章零基础硬件先修，且部分工程演进章节合并了两节相关课程），与仓库中的 21 个渐进式标签（\code{lesson-00} $\sim$ \code{lesson-20}）对应关系见下表。\textbf{正文中每一段核心代码均明确标注其来源标签}（当课原始实现、后续演进版本或教学推导示例），确保你在对应标签下一定能找到书中讨论的函数并复现所述实验现象。
+本书共 19 章，含第 1 章硬件先修和第 19 章综合实验，与仓库中的 21 个渐进式标签（\code{lesson-00} $\sim$ \code{lesson-20}）对应关系见下表。阅读源码时请优先核对当课标签。后文的推导和改造练习可能超出当课已有功能。
 
 \begin{table}[H]
 \centering
@@ -90,32 +90,39 @@
 第 5 章 & \code{lesson-03} & \code{make test-p3} & 4 核 SMP、64 B 缓存行、RVWMO、SeqLock 与 RCU \\
 第 6 章 & \code{lesson-04} & \code{make test-p4} & \code{switch.S}、Per-CPU RQ、早期 EEVDF 与 WaitQueue \\
 第 7 章 & \code{lesson-05} & \code{make test-p5} & U-Mode 切栈、\code{buf[512]}/\code{buf[511]} 缺页实验与 COW \code{fork} \\
-第 8 章 & \code{lesson-06} & \code{make test-p6} & 四层 VFS、RCU-walk、Page Cache、WAL 与 OverlayFS \\
-第 9 章 & \code{lesson-07} & \code{make test-p7} & VirtIO-Net、\code{SkBuff}、ARP/IPv4/UDP/TCP 与 Socket \\
-第 10 章 & \code{lesson-08} & \code{make test-p8} & \code{pipe}、\code{epoll} (LT/ET) 与零拷贝 \code{sendfile()} \\
-第 11 章 & \code{lesson-09} & \code{make test-all} & \code{io\_uring} (SQ/CQ/SQPOLL)、Mini-eBPF 与 Shell \\
-第 12 章 & \code{lesson-10}, \code{11} & \code{make test-p6} / \code{make utm} & 8 GiB RAM、64 GiB VirtIO-PCI 与 ext4 \code{minifs-v3} \\
-第 13 章 & \code{lesson-12}, \code{13} & \code{make test-p7} \&\& \code{test-p8} & PLIC UART0 环形缓冲、NAPI TCP Reno 与两处 UAF 复盘 \\
-第 14 章 & \code{lesson-14}, \code{15} & \code{make test-p9} & \code{clangd} 规范与独立 U-Mode ELF64 Shell (\code{/bin/ush}) \\
-第 15 章 & \code{lesson-16} & \code{make test-all} & 专题 B：\code{rmap}、双链表 LRU、\code{zswap}、大页拆分与 KASAN \\
-第 16 章 & \code{lesson-17} & \code{make test-p6} & 专题 A：\code{/cow} 快照/\code{reflink}/回滚与 \code{O\_DIRECT}/预读 \\
-第 17 章 & \code{lesson-18} & \code{make test-p3} \&\& \code{test-p4} & 专题 C：完整 EEVDF+PI 锁、MCS/MPMC 与容器机制演示 \\
-第 18 章 & \code{lesson-19}, \code{20} & \code{make test-all} & 专题 D/E：Fixed Buffers、eBPF Tracepoint 与真 Linux 6.6 对照 \\
+第 8 章 & \code{lesson-06} & \code{make test-p6} & 四层 VFS、页缓存与日志。原测试栈用量见章内 \code{frames} \\
+第 9 章 & \code{lesson-07} & \code{make test-p7} & 网卡抓包、TCP 窗口与关闭、双读者竞争及四核停滞现场 \\
+第 10 章 & \code{lesson-08} & \code{make test-p8} & 管道竞争、\code{epoll} 候选与通知、\code{sendfile} 跨页续传 \\
+第 11 章 & \code{lesson-09} & \code{make test-all} & 双环发布与短写续传、Mini-eBPF 控制流、串口 Shell \\
+第 12 章 & \code{lesson-10}, \code{11} & \code{make test-p6} / \code{book\_scale.py} & 8 GiB RAM、64 GiB PCI 盘、minifs v3 与断写恢复 \\
+第 13 章 & \code{lesson-12}, \code{13} & \code{make test-p9} / \code{book\_terminal.py} & 串口与 PLIC、NAPI、TCP 重传、DNS 和 HTTP 分块 \\
+第 14 章 & \code{lesson-14}, \code{15} & \code{make test-p9} / \code{book\_exec.py} & 编译命令、ELF 装载、参数栈与用户态 Shell \\
+第 15 章 & \code{lesson-16} & \code{make test-all} / \code{book\_reclaim.py} & 缺页、回收、交换、大页拆分与对象隔离 \\
+第 16 章 & \code{lesson-17} & \code{make test-p6} / \code{book\_versions.py} & 快照、克隆、回滚、直接读与预读 \\
+第 17 章 & \code{lesson-18} & \code{book\_concurrency.py} & 调度份额、优先级继承、队列锁、环与容器 \\
+第 18 章 & \code{lesson-19}, \code{20} & \code{book\_observe.py} & 固定缓冲区、动态跟踪与双内核缺页实验 \\
+第 19 章 & \code{lesson-20} & \code{book\_fork.py} & 写时复制、页固定与进程创建成本 \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \paragraph{推荐三步阅读法}
 \begin{enumerate}
-    \item \textbf{通读先修章（第 1 章）}：花 30 分钟建立硬件四大件、字节地址与指针、栈帧压栈弹栈、上电 5 步启动流与 15 条 RISC-V 汇编的直观心智模型。
-    \item \textbf{按章预测 $\to$ 动手复现 $\to$ 解释差异}：切到当课标签（如 \code{git checkout lesson-05}），先预测修改一个输入后的结果，再跑当课验收命令对照真实输出，最后用 \code{git diff} 看系统如何向后续版本演进。
-    \item \textbf{从头跟完一条真实 Linux 路径}：学完第 18 章后，对照书中给出的 Linux 6.6 LTS“匿名页首次写入”完整调用栈，用 \code{linux-lab/} 亲自在 QEMU + GDB 中单步验证。
+    \item \textbf{通读先修章（第 1 章）}：用纸笔算出指针和栈帧中的地址，再对照前几条 RISC-V 指令检查寄存器的变化。
+    \item \textbf{按章预测 $\to$ 动手复现 $\to$ 解释差异}：先预测改变一个输入后的结果，在当前仓库根目录运行配套脚本，对照实际输出。用 \code{git diff lesson-05 lesson-06} 等命令比较版本。脚本会自行导出课程标签，切到旧标签反而找不到新脚本。
+    \item \textbf{从头跟完一条真实 Linux 路径}：先用第 18 章的 \code{book\_touch.py} 观察用户指令前后的页表，再对照上游 v6.6 源码。带符号内核的调试步骤见 \code{linux-lab/}。
 \end{enumerate}
 
+\input{chapters/deep/guide.tex}
+% Allow three-digit page numbers in the monospaced table of contents.
+\makeatletter
+\renewcommand{\@pnumwidth}{2.25em}
+\renewcommand{\@tocrmarg}{3.2em}
+\makeatother
 \tableofcontents
 
 % ============================================================================
-% Main Book Body (4 Modular Parts, 18 Chapters, 25+ Native TikZ Vector Figures)
+% Main Book Body (4 Modular Parts, 19 Chapters, 25+ Native TikZ Vector Figures)
 % ============================================================================
 \mainmatter
 
@@ -130,5 +137,7 @@
 
 \part{现代 Linux 五大领域深水区专题}
 \input{chapters/part4_deep_topics.tex}
+
+\input{chapters/capstone.tex}
 
 \end{document}

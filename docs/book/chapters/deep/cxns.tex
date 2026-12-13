@@ -1,0 +1,18 @@
+\subsection{一个任务有两个编号，谁负责翻译}
+\code{create\_pid\_ns} 新建对象，父指针指向根，下一可分配编号初始为 1，活跃计数为零。进入演示函数后，当前任务得到这个对象指针，原子取加返回旧编号，写入 \code{ns\_pid}。全局 \code{pid} 由任务创建路径早已分配。退出前减少活跃计数，分配游标没有跟着往回走。
+
+有了两列号码，还得检查所有对外使用号码的接口。在标签中运行这些只读搜索。把声明、分配、读取和实际查找的命中分别划线。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+git grep -nE 'ns_pid|pid_ns|mnt_ns' lesson-18 -- kernel
+git grep -nE 'SYS_GETPID|SYS_FORK' lesson-18 -- kernel/proc
+git grep -n 'wait_pid(' lesson-18 -- kernel/sched
+\end{lstlisting}
+\end{minipage}\par
+\code{SYS\_GETPID} 直接返回 \code{cur->pid}。\code{SYS\_FORK} 的父侧取得 \code{child->pid}。演示父线程保存的是 \code{t->pid}，随后把它传给 \code{wait\_pid}。再查 \code{fork\_current\_task} 的初始化路径，找不到为子任务分配这套局部编号、登记层级并继承这些关联的完整流程。
+
+\begin{labbox}{给一个双向接口写规格}
+若同一系统里两个组都存在局部编号 1，查询自己的号码要读取哪个视图？父任务收到的子编号应在哪个视图解释？当调用者把 1 传回等待接口，查找键至少要包含哪个命名空间？仅把 \code{getpid} 改为返回 \code{ns\_pid}，一个普通任务的默认零值又会怎样处理？把输出翻译和输入查找一同设计，才能往返核对。
+\end{labbox}
+这里做的是代码追踪。演示目标是一个内核线程，不会自行经过用户态的 \code{getpid} 系统调用。不能把它打印的字段当成真实用户程序的系统调用返回值。

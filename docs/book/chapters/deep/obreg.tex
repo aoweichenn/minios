@@ -1,0 +1,19 @@
+\subsection{登记的循环里没有走页表}
+\code{uring\_register\_buffers} 先检查环、向量指针、数量是否在一到八之间。随后逐项检查基址非空、长度非零，把两个字段组成的描述复制进表。循环结束才设置 \code{num\_fixed\_bufs}。先从最普通的读写推到固定读写。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+ordinary:  fs::read(sqe.file, sqe.buf, sqe.len)
+fixed:     fb = ring->fixed_bufs[sqe.buf_index]
+           n = min(sqe.len, fb.len)
+           fs::read(sqe.file, fb.base, n)
+\end{lstlisting}
+\end{minipage}\par
+普通路径的目标指针来自已经复制的 SQE。固定路径里的指针来自执行时查到的表项。两个分支最后都把地址和字节数交给 \code{fs::read}。这条路径上新增了一次数组索引，源码中没有为该表项逐页取得用户页引用，也没有把底层文件读转换成设备直达这块内存的传输。
+
+
+\begin{pitfallbox}{先为“固定”写一个最小定义}
+在本课里，可以重复使用同一个小整数选择一份已登记的基址和长度。在后面的 Linux 实验里，内核还要处理用户地址的页引用、范围与释放。两种 API 名字接近，调用者需要承担的寿命义务不同。两边都不能仅凭固定区这个名字推断文件数据完全没有经过复制。
+\end{pitfallbox}
+
+还有一处时间上的区别。登记成功只说明此时描述可被这些字段检查接受。是否允许在请求尚未执行时改表，是否会给每个请求保存一份表项，以及原来的地址何时可以回收，在这几行循环里没有得到保证。要通过实际交错把它们分开。

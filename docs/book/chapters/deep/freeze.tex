@@ -1,0 +1,76 @@
+\section{把正在执行的循环停在另一条线程的手里}
+\label{sec:freezeframe}
+
+上节中 B 主动调用了 \code{yield}。接下来让 A 在一段不调用任何函数的汇编中等待内存变成非零。只有观察线程能写那个值，而它和 A 共用唯一的核。假如调度只能靠主动让出，这段代码就永远不能结束。让观察线程在写值之前检查 A 的栈，可以把抢占发生的证据留在同一次执行里。
+
+\subsection{给调用约定保护不到的寄存器做记号}
+
+\code{dispatch.hpp} 中的 \code{preempt} 先创建观察线程，把当前任务的剩余时间片置为两拍，重新设置本核的下一次定时器。随后在一段内联汇编里给 \code{a3}、\code{t2} 写入容易辨认的值，打开定时器中断并轮询。这是该构建的等价指令序列，省略了输入寄存器的初始化和输出约束。
+
+\begin{lstlisting}[language=RISCV]
+    li    a3, 0x135
+    li    t2, 0x246
+    csrs  sie, t1          # t1 here denotes the STIE mask
+1:  ld    t0, 0(a0)        # timer_done
+    beqz  t0, 1b
+    # read a3 and t2 into the two output operands
+\end{lstlisting}
+
+选择这两个寄存器有意避开了 \code{s0..s11}。若换成 \code{s2}，即使只实现了普通函数的保存规则，测试也可能碰巧通过。内联汇编的破坏列表中列出了临时寄存器和 \code{memory}，编译器不能把整个轮询看成没有可观察效果的纯计算。这个实验依赖单核、同一内核地址空间和明确的汇编加载。移到并行运行的 C++ 线程时，需要另行设计原子发布协议。
+
+第一拍，计时核增加全局拍数，重设下一次定时器，调度器把 A 的剩余片从 2 减到 1。退出时仍返回原循环。第二拍减到 0，\code{need\_resched} 置位。\code{trap\_dispatch} 先递减 \code{irq\_depth}，再检查是否为最外层中断。探针只在即将调用 \code{preempt\_schedule} 时留下本次 \code{TrapFrame} 的地址，不在轮询指令之间调用打印函数。
+
+\subsection{从三个栈地址还原一段被悬置的执行}
+
+观察线程首次进入时已经完成切换收尾。它暂时屏蔽定时器，再从 A 的描述符和悬置的陷入帧读取数据。\code{freeze} 记录经过分行后如下。
+
+\begin{lstlisting}
+before=80211f30  frame=80211e10  saved=80211d80
+sepc=80205e02    ra=80204bae     a3=135  t2=246
+\end{lstlisting}
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small]
+\node[memcell,fill=SoftBlue,minimum width=6.3cm,minimum height=1.1cm] (x) at (0,0) {A 原有的栈帧};
+\node[memcell,fill=SoftAmber,minimum width=6.3cm,minimum height=2.4cm,below=0pt of x,align=center] (y) {陷入帧 288 B\\[3pt]\code{regs[7]}、\code{regs[13]}\\[2pt]\code{sstatus}、\code{sepc} 等};
+\node[memcell,fill=SoftGreen,minimum width=6.3cm,minimum height=1.5cm,below=0pt of y,align=center] (z) {通往切换点的调用链\\本次共 144 B};
+\foreach \stacknode/\stackaddr/\stackdesc in {x/80211f30/被打断时的 sp,y/80211e10/传给 C++ 的指针,z/80211d80/切换时保存的 sp}{
+\node[anchor=east,font=\ttfamily\small] at ([xshift=-3mm]\stacknode.south west) {\stackaddr};
+\draw[vecarrow] ([xshift=8mm]\stacknode.south east) -- (\stacknode.south east);
+\node[anchor=west] at ([xshift=9mm]\stacknode.south east) {\stackdesc};
+}
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+第一道减法 \code{0x80211f30 - 0x80211e10 = 0x120}。这里的第一个数来自 \code{tf->regs[2]}，第二个数来自传入 C++ 的指针。二者之差必须等于入口汇编一次性分配的 288 字节。进一步算，\code{t2} 在偏移 $7\times8=56$，地址为 \code{0x80211e48}，\code{a3} 在偏移 $13\times8=104$，地址为 \code{0x80211e78}。\code{sepc} 的偏移是 264，所在地址为 \code{0x80211f18}。该地址是数据所在的位置，其中存的 \code{0x80205e02} 才是代码地址。
+
+第二道减法 \code{0x80211e10 - 0x80211d80 = 0x90}。从陷入帧到切换点多用了 144 字节。已知本次 \code{schedule\_irqoff} 尾声撤销 112 字节，还剩 32 字节需要向外层调用链解释。不能按源码中函数名的个数平分这 32 字节。内联会消去独立的帧，尾调用会提前撤帧。更不能把保存在 \code{Task} 中的 112 字节上下文再加进栈深。相对于被中断的瞬间，本次观察到的栈增量为 $288+144=432$ 字节。它只是一个采样点，更深的中断处理函数可能已经返回。
+
+\subsection{返回到哪条指令才算恢复成功}
+
+脚本从对应 ELF 中按地址找出两条指令。这里恰好都是加载指令，含义却相隔整条调用链。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+来源 & 反汇编 & 在何时执行\\
+\midrule
+\code{ctx.ra} & \code{ld ra,0x68(sp)} & 观察线程退出，A 被选中，切换汇编执行完 \code{ret}。\\
+\code{tf->sepc} & \code{ld t0,0(a0)} & A 的调度和中断处理链都已退出，入口汇编执行完 \code{sret}。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+观察线程写入完成标志后从入口函数返回。A 恢复时，外层汇编从 A 自己的陷入帧重新装入 \code{a0}、\code{t0}、\code{a3} 和 \code{t2} 等。若中断落在分支上，恢复后可能先用旧的 \code{t0} 决定再跳一次，再从内存读到 1。脚本按本次 \code{sepc} 查实际指令，不要求每轮落在同一个地址。定时器没有消费被打断的指令，给 \code{sepc} 固定加 4 会改变原循环的含义。
+
+\begin{lstlisting}
+[back] ticks=2 dv=2048 wall=2 a3=135 t2=246
+\end{lstlisting}
+
+\code{ticks} 是 A 的 \code{runtime\_ticks} 差值，\code{dv} 是 A 的虚拟时间差值，\code{wall} 是全局 \code{ticks()} 差值。三者都由软件计数。两拍乘上默认权重的每拍增量 1024，恰好得到 2048。两个记号都被读回，说明在这次被抢占与恢复的路径上，原循环所需的这两个易失寄存器得到了保护。它们没有在内层 14 个槽位中出现过。
+
+\begin{pitfallbox}{最外层中断退出也可能打断持锁者}
+\code{irq\_depth} 只说明还有几层陷入处理没有返回。假设普通线程持有一把允许开中断的自旋锁，中断退出时切到同核另一个争用者。若后者关中断自旋，原持有者就没有机会回来释放锁。检查 \code{irq\_depth} 无法代替完整的禁止抢占计数。读本课时要检查每个锁的调用点是否已经关中断、保护区是否主动让出，以及中断路径会不会再次访问同一把锁。
+\end{pitfallbox}

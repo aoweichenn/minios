@@ -1,0 +1,86 @@
+\section{为什么 64 微秒和 0 微秒进了同一个桶}
+
+先按原版的例子把输入解释为微秒。\code{run\_phase9\_bpf\_tests} 送入的十二个数依次是 5、10、12、15、16、20、31、32、35、40、44、47。这些数写在数组里，执行路径中没有读取开始和结束时钟。将输入改成字节数，指令本身完全不需要改变，图表上的单位却必须改变。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+constexpr Insn histogram[] = {
+    {MOV_REG,  0, 1, 0, 0},
+    {RSH_IMM,  0, 0, 0, 4},
+    {AND_IMM,  0, 0, 0, 3},
+    {MAP_INC,  0, 0, 0, 0},
+    {EXIT,     0, 0, 0, 0}
+};
+\end{lstlisting}
+\end{minipage}\par
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}r l r r r X@{}}
+\toprule
+PC & 执行完的操作 & 输入 15 & 输入 47 & 输入 64 & 表中数字的含义 \\
+\midrule
+0 & 复制 R1 & 15 & 47 & 64 & R0 取得整个输入 \\
+1 & 右移 4 & 0 & 2 & 4 & 除以 16 后向下取整 \\
+2 & 与 3 & 0 & 2 & 0 & 仅保留商的最低两位 \\
+3 & 计数 & 0 & 2 & 0 & R0 保持不动，对应桶加一 \\
+4 & 退出 & 0 & 2 & 0 & 返回桶号 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+在原来的十二个数上，四桶结果是 4、3、5、0。这是正确的逐指令结果。若据此在控制台把第一个桶标成“小于 16 微秒”，对于更广的输入域就会产生误导。把表达式写成数学形式，周期立即显现。
+\[
+ b(x)=\left\lfloor x/16\right\rfloor\bmod 4,\qquad
+ b(x+64)=b(x).
+\]
+相同的结果还可以从位图读出，右移丢弃了位 0 到 3，与 3 又丢弃了原来的位 6 及以上。最终只看位 5 和位 4。
+
+\begin{center}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[font=\small,x=1.28cm]
+\foreach \j/\b/\t in {0/7/0,1/6/1,2/5/0,3/4/0,4/3/0,5/2/0,6/1/0,7/0/0}{
+  \node[above] at (\j+.5,1.1) {位 \b};
+  \draw[NavyMid] (\j,0) rectangle ++(1,1);
+  \node at (\j+.5,.5) {\t};
+}
+\fill[SoftGreen] (2.02,.02) rectangle (3.98,.98);
+\draw[NavyMid] (3,0)--(3,1);
+\node at (2.5,.5) {0}; \node at (3.5,.5) {0};
+\draw[vecarrow] (2.5,0)--(2.5,-.65);
+\draw[vecarrow] (3.5,0)--(3.5,-.65);
+\node at (3,-1) {桶号 00};
+\node at (1,-.55) {丢弃};
+\node at (6,-.55) {右移丢弃};
+\node[anchor=west] at (8.3,.5) {输入 64};
+\end{tikzpicture}
+\end{adjustbox}
+\end{center}
+
+\subsection{用一条条件跳转把长尾留在最后一桶}
+
+若产品要显示 $[0,16)$、$[16,32)$、$[32,48)$ 和 $[48,\infty)$，就先把默认结果置成 3。只对不超过 47 的值做除法。下面的 \code{clamp} 与原程序放在同一个 \code{observe.hpp} 中。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[language=C++]
+constexpr Insn clamp[] = {
+    {MOV_IMM, 0, 0, 0,  3},  // 0
+    {JGT_IMM, 1, 0, 2, 47},  // 1
+    {MOV_REG, 0, 1, 0,  0},  // 2
+    {RSH_IMM, 0, 0, 0,  4},  // 3
+    {MAP_INC, 0, 0, 0,  0},  // 4
+    {EXIT,    0, 0, 0,  0}   // 5
+};
+\end{lstlisting}
+\end{minipage}\par
+
+\code{exec} 的外层是 \code{for} 循环。命中分支时循环体把 \code{off} 加到当前 PC，迭代表达式还会再加 1。因此编号 1 的跳转目标是 $1+2+1=4$。若手误把位移写为 3，目标仍然在表内，R0 也已经有值，结果却会漏记所有长尾样本。只检查返回桶号发现不了这一类差错，还要核对 Map 的变化。
+
+\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}
+python3 scripts/book_async.py hist
+mask 4/3/2/3
+clamp 2/2/2/6
+\end{lstlisting}
+\end{minipage}\par
+
+两轮用的是同一组边界值 0、15、16、31、32、47、48、63、64、80、127、128。先把最后四个数拿掉，两种规则每桶恰好各有两个。加回去，掩码规则让 64 和 128 回到桶零，80 回到桶一，127 落在桶三。饱和规则把四个都留在最后一桶。两种程序统计总数都是十二，单查总数仍然分不出这两种含义。

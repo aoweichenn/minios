@@ -1,0 +1,29 @@
+\section{开机自测没有执行哪几步}
+
+从 \code{kernel/init/kmain.cpp} 顺序读。\code{fs::init} 之后安装三个程序，随后还有文件系统、网络、I/O 和 Shell 自测。即使完成了安装，也不能根据日志中出现的文件名断定后续用到了文件系统。
+
+\subsection{对照三条入口的实参}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+入口 & 传给 \code{elf::load} 的字节 & 入口上下文如何得到 \\
+\midrule
+\code{run\_user\_exec\_selftest} & 内嵌 \code{hello} 和 \code{crash} 的起点与长度 & 两次建任务，初始帧清零后各自写入栈、入口与状态 \\
+\code{launch\_user\_shell} & 内嵌 \code{ush} 的起点与长度 & 创建 Shell 任务并等待，异常退出时可再建一个 \\
+\code{do\_execve} & 从 VFS 路径读到内核缓冲区的一整份文件 & 沿用当前子任务，替换地址空间并重写已有陷入帧 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+现在可以解释 \code{baseline} 的 \code{argc=0}。直接启动时，\code{spawn\_user\_task} 先把整份陷入帧清零，再写 \code{regs[2]}、\code{sepc} 和 \code{sstatus}。\code{regs[10]} 和 \code{regs[11]} 仍为零。\code{hello} 的循环条件同时检查 \code{i < argc} 与指针非空，因而不会输出任何一项参数。
+
+\subsection{一条 PASS 能覆盖多少行为}
+
+第 15 课的 C++ 自测要求前一个任务退出值为 0，后一个为 $-11$。再看 \code{scripts/test\_phase9.sh} 的文本断言。它检查双环、轮询、字节码、Shell 分派和整机关机。这里的 Shell 分派通过来自 \code{shell::run\_selftests}，即内核里的命令测试。脚本没有向一个运行中的 \code{ush} 输入过一行命令。
+
+\begin{labbox}{补上缺少的路径证据}
+本章的 \code{baseline} 还核对输出中的安装、自测问候、写缺页和用户态测试通过记录。\code{shell} 等到真实用户提示符出现，发送按键后等待下一次提示符，并核对其间的内容。\code{stack} 再对临时构建插桩，确认 \code{do\_execve} 成功把原来的用户 PC 换成入口地址。每加一层证据，才能多回答一个问题。
+\end{labbox}
+
+PID 也要从运行记录取得。一轮自测的两个任务分别为 25、26，交互 Shell 为 27。创建它们时都从同一个递增计数器取号。启动者负责等待 Shell，并不意味着 Shell 自己的 PID 就是 1。

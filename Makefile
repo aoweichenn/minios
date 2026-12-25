@@ -11,7 +11,12 @@ QEMU     ?= qemu-system-riscv64
 PYTHON   ?= python3
 
 SMP       ?= 1
-MEM       ?= 1G
+MEM       ?= 4G
+export MEM
+QEMU_MACHINE := -machine virt
+ifeq ($(SPARSE_RAM),1)
+QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=ram,size=$(MEM),reserve=off
+endif
 GDB_PORT  ?= 1234
 BUILD_DIR ?= build
 
@@ -64,7 +69,7 @@ $(BUILD_DIR)/%.o: %.cpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-QEMU_FLAGS := -machine virt -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
+QEMU_FLAGS := $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
 
 run: build
 	$(QEMU) $(QEMU_FLAGS)

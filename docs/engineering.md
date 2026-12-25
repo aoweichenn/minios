@@ -3,7 +3,9 @@
 ## 先看资源规格
 
 [Linux 6.12 对照表和边界实验](limits.md)列出了各项设置在哪一课出现、占用多少资源，以及如何改参数和复测。
-默认 QEMU 内存为 1 GiB。第 03 课起默认启动 4 核，可以用 `make test-smp SMP=64` 单独验证大核数上线。
+默认 QEMU 内存为 4 GiB。第 03 课起默认启动 4 核，可以用 `make test-smp SMP=64` 单独验证大核数上线。
+
+用 `make run MEM=128M` 或 `make test-all MEM=128M` 可以切换到小内存。第 02 课增加 `make test-dtb`，第 05 课增加 `make test-pressure`，详见[内存实验](limits.md#复现实验)。
 
 ## 先跟一条调用链
 

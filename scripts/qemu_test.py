@@ -26,9 +26,13 @@ def qemu_command(kernel, disk):
     command = [
         os.getenv("QEMU") or "qemu-system-riscv64",
         "-machine", "virt", "-bios", "default", "-nographic",
-        "-smp", "4" if LESSON >= 3 else "1", "-m", os.getenv("MEM") or "1G",
+        "-smp", "4" if LESSON >= 3 else "1", "-m", os.getenv("MEM") or "4G",
         "-kernel", str(kernel),
     ]
+    if os.getenv("SPARSE_RAM") == "1":
+        memory = command[command.index("-m") + 1]
+        command[command.index("-machine") + 1] = "virt,memory-backend=ram"
+        command.extend(["-object", f"memory-backend-ram,id=ram,size={memory},reserve=off"])
     if LESSON >= 6:
         command.extend([
             "-drive", f"file={disk},if=none,format=raw,id=hd0",

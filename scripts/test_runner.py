@@ -16,6 +16,12 @@ import qemu_test as runner
 
 
 class TestRunner(unittest.TestCase):
+    def test_memory_argument(self):
+        for memory in ("", "128M", "8G"):
+            with self.subTest(memory=memory), patch.dict(os.environ, MEM=memory):
+                command = runner.qemu_command("kernel.elf", "test.img")
+                self.assertEqual(command[command.index("-m") + 1], memory or "4G")
+
     def setUp(self):
         self.output = io.StringIO()
         capture = redirect_stdout(self.output)

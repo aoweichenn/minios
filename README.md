@@ -1,9 +1,9 @@
-# minios · 第 04 课
+# minios · 第 05 课
 
-多核抢占式调度器（Per-CPU RunQueue / EEVDF-CFS / WaitQueue / Work-Stealing）
+用户态 ELF64 进程与现代虚拟内存（U-Mode / Syscall / VMA / Demand Paging / COW / mmap）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-05`。 用 `git diff course/lesson-03..course/lesson-04 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-06`。 用 `git diff course/lesson-04..course/lesson-05 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。

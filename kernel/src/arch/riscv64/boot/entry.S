@@ -12,9 +12,10 @@
 .section .text.entry, "ax"
 .global _start
 _start:
-    /* Disable all S-Mode interrupts until Phase 1 trap vector is installed */
+    /* Disable all S-Mode interrupts and clear sscratch (= 0 while in S-Mode) */
     csrw sie, zero
     csrw sip, zero
+    csrw sscratch, zero
 
     /* Preserve boot arguments (a0 = hartid, a1 = dtb_pa) across early setup */
     mv s1, a0
@@ -72,6 +73,7 @@ _start:
 secondary_entry:
     csrw sie, zero
     csrw sip, zero
+    csrw sscratch, zero
 
     mv s1, a0
     mv s2, a1

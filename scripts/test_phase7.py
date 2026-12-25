@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Phase 7 串口验收条件。"""
+
+CHECKS = (
+    ("[limits] somaxconn 4096 + queue 65: PASS", "somaxconn 4096 + queue 65"),
+    ("[virtio-net] Found VirtIO-Net", "Real VirtIO-Net MMIO discovery"),
+    ("[phase7] ICMP ping 127.0.0.1: PASS", "ICMP loopback ping"),
+    ("[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS", "Real VirtIO-Net ARP + ICMP ping to SLIRP gateway"),
+    ("[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS", "UDP over SkBuff"),
+    ("[phase7] TCP 3-way handshake + Echo + 4-way FIN (VFS Socket): PASS", "TCP 3-way/Echo/4-way FIN over VFS Socket"),
+    ("Shutting down via OpenSBI SRST", "Clean shutdown"),
+)
+
+
+if __name__ == "__main__":
+    from qemu_test import main
+
+    raise SystemExit(main(7))

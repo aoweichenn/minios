@@ -371,6 +371,24 @@ i32 FdTable::alloc_fd_from(File* file, i32 min_fd) {
     return -1;
 }
 
+void FdTable::close_all() {
+    for (usize i = 0; i < MINIOS_FS_VFS_FD_LIMIT; ++i) {
+        this->close(static_cast<i32>(i));
+    }
+}
+
+FdTable* FdTable::clone() {
+    auto* copy = new FdTable();
+    sync::IrqLockGuard g(this->lock_);
+    for (usize i = 0; i < MINIOS_FS_VFS_FD_LIMIT; ++i) {
+        if (this->files_[i] != nullptr) {
+            file_get(this->files_[i]);
+            copy->files_[i] = this->files_[i];
+        }
+    }
+    return copy;
+}
+
 File* FdTable::get(i32 fd) {
     if (fd < 0 || static_cast<usize>(fd) >= MINIOS_FS_VFS_FD_LIMIT) {
         return nullptr;

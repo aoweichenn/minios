@@ -1,0 +1,282 @@
+#include <arch/address.hpp>
+#include <arch/csr.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <mm/buddy.hpp>
+#include <mm/page.hpp>
+#include <mm/sv39.hpp>
+
+extern "C" {
+extern char __text_start[];
+extern char __text_end[];
+extern char __rodata_start[];
+extern char __rodata_end[];
+extern char __data_start[];
+extern char __kernel_end[];
+}
+
+namespace mm::sv39 {
+
+namespace {
+
+PageTable* g_kernel_root = nullptr;
+u64 g_kernel_satp = 0;
+
+inline usize vpn(vaddr_t va, i32 level) {
+    return (va >> (12 + 9 * level)) & 0x1FFULL;
+}
+
+// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB), allocating tables if `alloc`
+u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
+    if (!root || (va >= (1ULL << 38) && va < arch::MINIOS_ARCH_DIRECT_MAP_BASE)) {
+        return nullptr;
+    }
+    PageTable* pt = root;
+    for (i32 level = 2; level > target_level; --level) {
+        u64& pte = pt->entries[vpn(va, level)];
+        if ((pte & MINIOS_MM_PTE_VALID_MASK) != 0) {
+            if (pte_is_leaf(pte)) {
+                return &pte;  // Encountered a megapage/gigapage leaf early
+            }
+            pt = arch::direct_ptr<PageTable>(pte_to_pa(pte));
+        } else {
+            if (!alloc) {
+                return nullptr;
+            }
+            paddr_t next_pa = buddy::alloc_page(/*zeroed=*/true);
+            if (next_pa == 0) {
+                return nullptr;
+            }
+            pte = pa_to_pte(next_pa, MINIOS_MM_PTE_VALID_MASK);
+            pt = arch::direct_ptr<PageTable>(next_pa);
+        }
+    }
+    return &pt->entries[vpn(va, target_level)];
+}
+
+void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_mega) {
+    paddr_t addr = start;
+    while (addr < end) {
+        if (allow_mega && (addr & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0 &&
+            addr + MINIOS_MM_SV39_MEGAPAGE_BYTES <= end) {
+            bool ok = map_megapage(root, arch::direct_address(addr), addr, flags);
+            KASSERT(ok, "sv39::map_megapage failed");
+            addr += MINIOS_MM_SV39_MEGAPAGE_BYTES;
+        } else {
+            bool ok = map_page(root, arch::direct_address(addr), addr, flags);
+            KASSERT(ok, "sv39::map_page failed");
+            addr += mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+    }
+}
+
+}  // namespace
+
+PageTable* create_page_table() {
+    paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
+    return arch::direct_ptr<PageTable>(pa);
+}
+
+PageTable* create_user_page_table() {
+    PageTable* pt = create_page_table();
+    if (!pt) {
+        return nullptr;
+    }
+    // 根页表低 256 项归进程所有，高 256 项只共享内核映射。
+    for (usize i = 256; i < 512; ++i) {
+        pt->entries[i] = g_kernel_root->entries[i];
+    }
+    return pt;
+}
+
+void destroy_user_page_table(PageTable* root) {
+    if (!root) {
+        return;
+    }
+    // Only free top-level entries NOT shared with g_kernel_root
+    for (usize i2 = 0; i2 < 256; ++i2) {
+        u64 pte2 = root->entries[i2];
+        if ((pte2 & MINIOS_MM_PTE_VALID_MASK) == 0) {
+            continue;
+        }
+        if (!pte_is_leaf(pte2)) {
+            auto* l1 = arch::direct_ptr<PageTable>(pte_to_pa(pte2));
+            for (usize i1 = 0; i1 < 512; ++i1) {
+                u64 pte1 = l1->entries[i1];
+                if ((pte1 & MINIOS_MM_PTE_VALID_MASK) == 0) {
+                    continue;
+                }
+                if (!pte_is_leaf(pte1)) {
+                    auto* l0 = arch::direct_ptr<PageTable>(pte_to_pa(pte1));
+                    for (usize i0 = 0; i0 < 512; ++i0) {
+                        u64 pte0 = l0->entries[i0];
+                        if ((pte0 & MINIOS_MM_PTE_VALID_MASK) && (pte0 & MINIOS_MM_PTE_USER_MASK)) {
+                            buddy::put_page(pte_to_pa(pte0));
+                        }
+                    }
+                    buddy::free_page(arch::physical_address(l0));
+                }
+            }
+            buddy::free_page(arch::physical_address(l1));
+        }
+    }
+    buddy::free_page(arch::physical_address(root));
+}
+
+bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
+    u64* pte = walk(root, va, 0, /*alloc=*/true);
+    if (!pte) {
+        return false;
+    }
+    *pte = pa_to_pte(pa, flags | MINIOS_MM_PTE_VALID_MASK | MINIOS_MM_PTE_ACCESSED_MASK | MINIOS_MM_PTE_DIRTY_MASK);
+    return true;
+}
+
+bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0, "megapage VA must be 2 MiB aligned");
+    KASSERT((pa & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0, "megapage PA must be 2 MiB aligned");
+    u64* pte = walk(root, va, 1, /*alloc=*/true);
+    if (!pte) {
+        return false;
+    }
+    *pte = pa_to_pte(pa, flags | MINIOS_MM_PTE_VALID_MASK | MINIOS_MM_PTE_ACCESSED_MASK | MINIOS_MM_PTE_DIRTY_MASK);
+    return true;
+}
+
+paddr_t unmap_page(PageTable* root, vaddr_t va) {
+    u64* pte = walk(root, va, 0, /*alloc=*/false);
+    if (!pte || (*pte & MINIOS_MM_PTE_VALID_MASK) == 0) {
+        return 0;
+    }
+    paddr_t pa = pte_to_pa(*pte);
+    *pte = 0;
+    arch::sfence_vma_addr(va);
+    return pa;
+}
+
+u64* lookup_pte(PageTable* root, vaddr_t va) {
+    u64* pte = walk(root, va, 0, /*alloc=*/false);
+    if (!pte || (*pte & MINIOS_MM_PTE_VALID_MASK) == 0) {
+        return nullptr;
+    }
+    return pte;
+}
+
+bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flags) {
+    if (!root || (va >= (1ULL << 38) && va < arch::MINIOS_ARCH_DIRECT_MAP_BASE)) {
+        return false;
+    }
+    const PageTable* pt = root;
+    for (i32 level = 2; level >= 0; --level) {
+        u64 pte = pt->entries[vpn(va, level)];
+        if ((pte & MINIOS_MM_PTE_VALID_MASK) == 0) {
+            return false;
+        }
+        if (pte_is_leaf(pte)) {
+            u64 offset_mask = (1ULL << (12 + 9 * level)) - 1ULL;
+            out_pa = (pte_to_pa(pte) & ~offset_mask) | (va & offset_mask);
+            if (out_flags) {
+                *out_flags = pte & 0x3FFULL;
+            }
+            return true;
+        }
+        pt = arch::direct_ptr<const PageTable>(pte_to_pa(pte));
+    }
+    return false;
+}
+
+bool clone_user_cow(PageTable* dst, PageTable* src) {
+    for (usize i2 = 0; i2 < 256; ++i2) {
+        u64 pte2 = src->entries[i2];
+        if ((pte2 & MINIOS_MM_PTE_VALID_MASK) == 0) {
+            continue;
+        }
+        if (pte_is_leaf(pte2)) {
+            continue;
+        }
+
+        auto* src_l1 = arch::direct_ptr<PageTable>(pte_to_pa(pte2));
+        for (usize i1 = 0; i1 < 512; ++i1) {
+            u64 pte1 = src_l1->entries[i1];
+            if ((pte1 & MINIOS_MM_PTE_VALID_MASK) == 0 || pte_is_leaf(pte1)) {
+                continue;
+            }
+
+            auto* src_l0 = arch::direct_ptr<PageTable>(pte_to_pa(pte1));
+            for (usize i0 = 0; i0 < 512; ++i0) {
+                u64& src_pte = src_l0->entries[i0];
+                if ((src_pte & MINIOS_MM_PTE_VALID_MASK) == 0 || (src_pte & MINIOS_MM_PTE_USER_MASK) == 0) {
+                    continue;
+                }
+
+                // Mark writable user page as read-only + MINIOS_MM_PTE_COW_MASK in BOTH parent and child
+                if ((src_pte & MINIOS_MM_PTE_WRITE_MASK) != 0) {
+                    src_pte = (src_pte & ~MINIOS_MM_PTE_WRITE_MASK) | MINIOS_MM_PTE_COW_MASK;
+                }
+
+                paddr_t page_pa = pte_to_pa(src_pte);
+                u64 flags = src_pte & 0x3FFULL;
+                vaddr_t va = (static_cast<u64>(i2) << 30) | (static_cast<u64>(i1) << 21) | (static_cast<u64>(i0) << 12);
+
+                buddy::get_page(page_pa);
+                if (!map_page(dst, va, page_pa, flags)) {
+                    buddy::put_page(page_pa);
+                    return false;
+                }
+            }
+        }
+    }
+    arch::sfence_vma();
+    return true;
+}
+
+void init_kernel_mapping(const dtb::SystemInfo& info) {
+    g_kernel_root = create_page_table();
+    KASSERT(g_kernel_root != nullptr, "Failed to allocate kernel root page table");
+
+    // 1. MMIO Devices on QEMU virt:
+    //    - PLIC: 0x0c00_0000 .. 0x0c60_0000 (3 x 2 MiB megapages)
+    //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
+    map_direct_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK,
+                     true);
+    map_direct_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK,
+                     false);
+
+    // 2. Kernel ELF sections with strict W^X permissions (4 KiB granularity):
+    paddr_t text_start = arch::physical_address(__text_start);
+    paddr_t text_end = arch::physical_address(__text_end);
+    paddr_t rodata_start = arch::physical_address(__rodata_start);
+    paddr_t rodata_end = arch::physical_address(__rodata_end);
+    paddr_t data_start = arch::physical_address(__data_start);
+    paddr_t kernel_end = arch::physical_address(__kernel_end);
+
+    map_direct_range(g_kernel_root, text_start, text_end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_EXEC_MASK, false);
+    map_direct_range(g_kernel_root, rodata_start, rodata_end, MINIOS_MM_PTE_READ_MASK, false);
+    map_direct_range(g_kernel_root, data_start, kernel_end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, false);
+
+    // 映射页描述符和可用 RAM，跳过固件保留区与物理空洞。
+    for (usize i = 0; i < info.usable.count; ++i) {
+        const auto range = info.usable.ranges[i];
+        const auto start = range.start < kernel_end ? kernel_end : range.start;
+        if (start < range.end) {
+            map_direct_range(g_kernel_root, start, range.end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, true);
+        }
+    }
+
+    g_kernel_satp = make_satp(g_kernel_root, 0);
+    enable_kernel_paging();
+}
+
+void enable_kernel_paging() {
+    arch::write_satp(g_kernel_satp);
+    arch::sfence_vma();
+}
+
+PageTable* kernel_root() {
+    return g_kernel_root;
+}
+u64 kernel_satp() {
+    return g_kernel_satp;
+}
+
+}  // namespace mm::sv39

@@ -12,7 +12,7 @@ def frame_in_text(number, log):
     if not text or not frame:
         return False
     start, end = (int(address, 16) for address in text.groups())
-    return start == 0x80200000 and start <= int(frame[1], 16) < end
+    return start == 0xffffffc080200000 and start <= int(frame[1], 16) < end
 
 
 MINIOS_TEST_PHASE_BOOT_CHECKS = (

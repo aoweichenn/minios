@@ -18,8 +18,10 @@ ifeq ($(SPARSE_RAM),1)
 QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=ram,size=$(MEM),reserve=off
 endif
 GDB_PORT  ?= 1234
-BUILD_DIR ?= build
-RUN_IMG   := $(BUILD_DIR)/run-08.img
+INTERACTIVE ?= 0
+BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
+RUN_IMG   := $(BUILD_DIR)/run-09.img
+SHELL_IMG := $(BUILD_DIR)/disk-09.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -34,6 +36,10 @@ CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nos
 	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -Wframe-larger-than=2048 -g -O2 -MMD -MP
 ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
 LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
+
+ifeq ($(INTERACTIVE),1)
+CXXFLAGS += -DMINIOS_SHELL_UART_INTERACTIVE_ENABLED=1
+endif
 
 # 显式列出本课参与链接的源文件，保留入口和对象的次序。
 ASM_SRCS := \
@@ -76,6 +82,9 @@ CXX_SRCS := \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
+	kernel/src/io/io_uring.cpp \
+	kernel/src/bpf/minibpf.cpp \
+	kernel/src/shell/shell.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -144,11 +153,21 @@ dump: $(KERNEL_ELF)
 readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
+.PHONY: shell
+shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@$(PYTHON) scripts/disk.py "$(SHELL_IMG)"
+	$(QEMU) $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) \
+		-drive file=$(SHELL_IMG),if=none,format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+		-kernel $(BUILD_DIR)/interactive/kernel.elf
+
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5 6 7 8
+PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p8
+test: test-p9
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -212,17 +231,21 @@ format:
 # 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o)
+ifeq ($(INTERACTIVE),0)
+	@$(MAKE) clean INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+endif
 
 help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 8"
+	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-constants - validate constant names"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
+	@echo "make shell    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

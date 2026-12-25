@@ -1,10 +1,10 @@
-# minios · 第 10 课
+# minios · 第 11 课
 
-突破容量上限与实机部署（8 GiB+ RAM / 64 GiB+ VirtIO-PCI 1.0 / UTM 打包）
+现代 ext4 存储引擎（minifs-v3 块组、懒初始化、Extent Tree 与 Inode 哈希表）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-11`。 用 `git diff course/lesson-09..course/lesson-10 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-12`。 用 `git diff course/lesson-10..course/lesson-11 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 

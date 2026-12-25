@@ -87,6 +87,7 @@ bool exec_line(const char* raw_line) {
         lib::kprintf("  rm <path>             Unlink file\n");
         lib::kprintf("  ps                    List active tasks/threads\n");
         lib::kprintf("  free                  Show Buddy + SLUB + Page Cache stats (/proc/meminfo)\n");
+        lib::kprintf("  df                    Show minifs v3-ext4 Block Groups, Inodes & Extent stats\n");
         lib::kprintf("  mounts                Show mounted VFS filesystems (/proc/mounts)\n");
         lib::kprintf("  ping [lo|gw]          Send ICMP Echo Request (127.0.0.1 or 10.0.2.2)\n");
         lib::kprintf("  bpf                   Show mini-eBPF map histogram buckets\n");
@@ -124,6 +125,17 @@ bool exec_line(const char* raw_line) {
         sched::dump_ps();
     } else if (strcmp(cmd, "free") == 0) {
         cmd_cat("/proc/meminfo");
+    } else if (strcmp(cmd, "df") == 0) {
+        fs::MiniFsStats st{};
+        if (!fs::get_minifs_stats(st)) {
+            lib::kprintf("df: minifs not mounted\n");
+        } else {
+            u64 tot_mib = ((st.total_blocks + 1ULL) * static_cast<u64>(4)) / static_cast<u64>(1024);
+            u64 free_mib = (st.free_blocks * static_cast<u64>(4)) / static_cast<u64>(1024);
+            lib::kprintf("Filesystem    Groups   Size(MiB)  Free(MiB)     Inodes  FreeInodes  ExtMerge  ExtSplit\n");
+            lib::kprintf("minifs-v%u   %6u   %9lu  %9lu  %9lu  %10lu  %8lu  %8lu\n", st.version, st.num_groups, tot_mib,
+                         free_mib, st.total_inodes, st.free_inodes, st.ext_coalesces, st.ext_tree_splits);
+        }
     } else if (strcmp(cmd, "mounts") == 0) {
         cmd_cat("/proc/mounts");
     } else if (strcmp(cmd, "ping") == 0) {
@@ -149,6 +161,7 @@ void run_selftests() {
     lib::kprintf("\n[phase9] Running Shell command dispatch self-test:\n");
     KASSERT(exec_line("mounts"), "shell mounts failed");
     KASSERT(exec_line("free"), "shell free failed");
+    KASSERT(exec_line("df"), "shell df failed");
     KASSERT(exec_line("ps"), "shell ps failed");
     KASSERT(exec_line("write /tmp/sh_test.txt minios-shell-ok"), "shell write failed");
     KASSERT(exec_line("cat /tmp/sh_test.txt"), "shell cat failed");

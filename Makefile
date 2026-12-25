@@ -26,9 +26,9 @@ KERNEL_ASM    := $(BUILD_DIR)/kernel.asm
 LINKER_SCRIPT := kernel/src/arch/riscv64/kernel.ld
 
 TARGET_FLAGS := --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany
-INCLUDES     := -Ikernel/include
+INCLUDES     := -Ikernel/include -Ishared/include
 CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
-	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
+	-fcheck-new -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
 	-fno-pie -fno-stack-protector -fno-omit-frame-pointer \
 	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -g -O2 -MMD -MP
 ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
@@ -38,7 +38,8 @@ LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
 ASM_SRCS := \
 	kernel/src/arch/riscv64/boot/entry.S \
 	kernel/src/arch/riscv64/trap/trap_entry.S \
-	kernel/src/sched/switch.S
+	kernel/src/sched/switch.S \
+	kernel/src/proc/user_embed.S
 
 CXX_SRCS := \
 	kernel/src/arch/riscv64/sbi.cpp \
@@ -55,9 +56,12 @@ CXX_SRCS := \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
+	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sched/sched.cpp \
+	kernel/src/proc/elf.cpp \
+	kernel/src/proc/syscall.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -66,6 +70,25 @@ OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 .PHONY: all build run debug dump readelf clean help compdb format check-layers
 all: build
 build: $(KERNEL_ELF) $(KERNEL_BIN)
+
+USER_CXXFLAGS := $(TARGET_FLAGS) -Iuser/include -Ishared/include -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+	-fcheck-new -fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -Wpedantic -Wimplicit-fallthrough -O2
+ifeq ($(MEMORY_PRESSURE),1)
+USER_CXXFLAGS += -DMINIOS_USER_TEST_PRESSURE_ENABLED
+endif
+
+USER_SRCS := user/src/phase5_test.cpp
+USER_ELFS := $(BUILD_DIR)/user_phase5.elf
+
+# phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
+$(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
+$(USER_ELFS): $(BUILD_DIR)/user_%.elf: user/include/syscall_user.hpp shared/include/abi/limits.hpp user/src/user.ld Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $(filter %.cpp,$^) -o $(@:.elf=.o)
+	$(LD) -T user/src/user.ld -o $@ $(@:.elf=.o)
+
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(USER_ELFS)
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: ASFLAGS += -I$(BUILD_DIR)
 
 $(KERNEL_ELF): $(OBJS) $(LINKER_SCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
@@ -100,16 +123,27 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4
+PHASES := 0 1 2 3 4 5
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p4
+test: test-p5
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
 test-all: build check-layers check-headers check-constants test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
+
+ifeq ($(VMA_BENCH),1)
+CXXFLAGS += -DMINIOS_MM_VMA_BENCH_ENABLED
+endif
+.PHONY: test-vma
+test-vma:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/vma" VMA_BENCH=1 TIMEOUT_SEC=120 test-p5
+
+.PHONY: test-pressure
+test-pressure:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/pressure" MEM=128M MEMORY_PRESSURE=1 TIMEOUT_SEC=90 test-p5
 
 .PHONY: test-dtb
 test-dtb: build
@@ -148,19 +182,21 @@ tidy: compdb
 	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
 
 check-format:
-	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp)
+	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp shared/include/*/*.hpp)
 
 format:
-	@find kernel -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
+	@find kernel user shared -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
 
 # 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
-	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map
+	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o)
 
 help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
+	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 4"
+	@echo "make test       - Python 3 + QEMU, Phase 5"
+	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"

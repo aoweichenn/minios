@@ -74,13 +74,15 @@ void synchronize() {
     // Serialize writers advancing the grace-period epoch
     IrqLockGuard guard(g_sync_lock);
 
-    // Advance global epoch with full memory barrier so all prior pointer publications are visible
+    // Advance global epoch with full memory barrier so all prior pointer
+    // publications are visible
     u64 target_epoch = g_global_epoch.fetch_add(1, lib::MemoryOrder::SeqCst) + 1;
     u64 self_cpu = arch::current_cpu().cpu_index;
     u32 num_cpus = arch::smp::online_cpus();
 
     // Wait until every other online CPU is either NOT in an RCU read section,
-    // OR has entered a newer read section with epoch >= target_epoch (thus cannot hold old ptr).
+    // OR has entered a newer read section with epoch >= target_epoch (thus
+    // cannot hold old ptr).
     for (u32 cpu = 0; cpu < num_cpus; ++cpu) {
         if (cpu == self_cpu || !arch::smp::is_online(cpu)) {
             continue;

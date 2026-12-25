@@ -33,7 +33,8 @@ dtb::SystemInfo init(paddr_t dtb_pa) {
     lib::kprintf("[mm] Buddy ready: total=%lu pages, managed=%lu pages (%lu MiB free)\n", bst.total_pages,
                  bst.managed_pages, static_cast<u64>((bst.free_pages * mm::kPageSize) / (1024UL * 1024UL)));
 
-    // 2. Sv39 3-level page table (with W^X on ELF sections & 2 MiB megapages for RAM)
+    // 2. Sv39 3-level page table (with W^X on ELF sections & 2 MiB megapages
+    // for RAM)
     lib::kprintf("[mm] usable ranges=%lu, reserved=%lu pages, metadata=%lu bytes\n", info.usable.count,
                  bst.total_pages - bst.managed_pages, ((info.ram_end - info.ram_base) >> kPageShift) * sizeof(Page));
     sv39::init_kernel_mapping(info);
@@ -83,7 +84,10 @@ void run_selftests() {
 
     u64 free_after = buddy::stats().free_pages;
     KASSERT(free_before == free_after, "Buddy free_pages mismatch (page leak!)");
-    lib::kprintf("[phase2] Buddy split & coalesce (orders 0..6): PASS (free=%lu pages)\n", free_after);
+    lib::kprintf(
+        "[phase2] Buddy split & coalesce (orders 0..6): PASS (free=%lu "
+        "pages)\n",
+        free_after);
 
     // --- Test 2: Sv39 translation, W^X permissions, dynamic map/unmap ---
     paddr_t pa = 0;
@@ -146,7 +150,9 @@ void run_selftests() {
     buddy::free_page(test_pa);
     lib::kprintf("[phase2] Sv39 W^X & dynamic VA/PA mapping: PASS\n");
 
-    // --- Test 3: Per-CPU SLUB stress test + large allocation + C++20 new/delete ---
+    // --- Test 3: Per-CPU SLUB stress test + large allocation + C++20
+    // new/delete
+    // ---
     constexpr usize kAllocations = 256;
     static void* ptrs[kAllocations]{};
     for (usize i = 0; i < kAllocations; ++i) {
@@ -180,8 +186,10 @@ void run_selftests() {
 
     slub::SlubStats sst = slub::stats();
     KASSERT(sst.live_objects == 0, "SLUB live_objects leak detected");
-    lib::kprintf("[phase2] Per-CPU SLUB & C++ new/delete: PASS (allocs=%lu, frees=%lu, live=%lu)\n", sst.total_allocs,
-                 sst.total_frees, sst.live_objects);
+    lib::kprintf(
+        "[phase2] Per-CPU SLUB & C++ new/delete: PASS (allocs=%lu, "
+        "frees=%lu, live=%lu)\n",
+        sst.total_allocs, sst.total_frees, sst.live_objects);
 }
 
 }  // namespace mm

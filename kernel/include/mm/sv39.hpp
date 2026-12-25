@@ -55,14 +55,16 @@ inline u64 make_satp(const PageTable* root, u16 asid = 0) {
 // Allocate a zeroed root PageTable from Buddy allocator
 PageTable* create_page_table();
 
-// Create a new user PageTable with kernel half entries copied (so traps work seamlessly)
+// Create a new user PageTable with kernel half entries copied (so traps work
+// seamlessly)
 PageTable* create_user_page_table();
 
 // 在已锁定的用户地址空间 [va,end) 查找下一个非空页表项，含交换项，无结果返回 end。
 // 仅访问现有页表，不分配，输入需页对齐。
 vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end);
 
-// Destroy a user PageTable, freeing user leaf pages (via put_page) & user sub-tables
+// Destroy a user PageTable, freeing user leaf pages (via put_page) & user
+// sub-tables
 void destroy_user_page_table(PageTable* root);
 
 // Map a 4 KiB page: va -> pa with given PTE flags (automatically sets V|A|D)
@@ -74,23 +76,27 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 // Map a 1 GiB Sv39 gigapage (Level-2 leaf PTE): va and pa must be 1 GiB aligned
 bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 
-// Unmap a 4 KiB page (returns the previously mapped physical address, or 0 if unmapped)
+// Unmap a 4 KiB page (returns the previously mapped physical address, or 0 if
+// unmapped)
 paddr_t unmap_page(PageTable* root, vaddr_t va);
 
 // Look up the pointer to a leaf PTE for `va` (returns nullptr if not mapped)
 u64* lookup_pte(PageTable* root, vaddr_t va);
 
-// Software page-table walk: translate `va` -> `pa` (supports both 4 KiB and 2 MiB leaves)
+// Software page-table walk: translate `va` -> `pa` (supports both 4 KiB and 2
+// MiB leaves)
 bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flags = nullptr);
 
-// Clone all user mappings (PTE_U) from `src` to `dst` using Copy-on-Write (COW):
-// Writable pages lose PTE_W and gain PTE_COW in BOTH src and dst, and page refcounts increment.
+// Clone all user mappings (PTE_U) from `src` to `dst` using Copy-on-Write
+// (COW): Writable pages lose PTE_W and gain PTE_COW in BOTH src and dst, and
+// page refcounts increment.
 bool clone_user_cow(PageTable* dst, PageTable* src);
 
 // Initialize and enable the kernel Sv39 page table on the boot hart.
 void init_kernel_mapping(const dtb::SystemInfo& info);
 
-// Switch current hart's `satp` to the shared kernel Sv39 page table + sfence.vma.
+// Switch current hart's `satp` to the shared kernel Sv39 page table +
+// sfence.vma.
 void enable_kernel_paging();
 
 // Accessors for the shared kernel root PageTable and SATP value

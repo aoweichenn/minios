@@ -4,8 +4,8 @@
 
 namespace lib {
 
-// Walk the current hart's RISC-V frame-pointer chain and print return addresses.
-// Analogous to Linux dump_stack() / arch/riscv/kernel/stacktrace.c.
+// Walk the current hart's RISC-V frame-pointer chain and print return
+// addresses. Analogous to Linux dump_stack() / arch/riscv/kernel/stacktrace.c.
 void dump_stack(usize max_frames = 16);
 
 // Print panic message, dump stack trace, and halt/shutdown cleanly.

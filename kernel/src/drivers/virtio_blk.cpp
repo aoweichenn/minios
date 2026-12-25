@@ -91,7 +91,8 @@ bool g_real_virtio = false;
 bool g_is_pci = false;
 u64 g_total_blocks = 0;
 
-// Modern VirtIO 1.0 PCI transport state (used by UTM's virtio-blk-pci & QEMU PCI)
+// Modern VirtIO 1.0 PCI transport state (used by UTM's virtio-blk-pci & QEMU
+// PCI)
 struct VirtioPciCommonCfg {
     volatile u32 device_feature_select;
     volatile u32 device_feature;
@@ -121,7 +122,8 @@ u16 g_pci_q_notify_off = 0;
 volatile u8* g_pci_isr = nullptr;
 vaddr_t g_pci_dev_cfg = 0;
 
-// DMA Virtqueue memory (two contiguous 4 KiB pages for v1 compatibility & v2 simplicity)
+// DMA Virtqueue memory (two contiguous 4 KiB pages for v1 compatibility & v2
+// simplicity)
 VirtqDesc* g_desc = nullptr;
 VirtqAvail* g_avail = nullptr;
 VirtqUsed* g_used = nullptr;
@@ -154,7 +156,8 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     g_req_hdr->sector = block_no * (kBlockSize / 512ULL);
     *g_req_status = 0xFF;
 
-    // 3-descriptor chain: [0] req header (RO) -> [1] 4 KiB data -> [2] 1B status (WO)
+    // 3-descriptor chain: [0] req header (RO) -> [1] 4 KiB data -> [2] 1B
+    // status (WO)
     g_desc[0].addr = arch::physical_address(g_req_hdr);
     g_desc[0].len = sizeof(VirtioBlkReq);
     g_desc[0].flags = kDescFNext;
@@ -367,8 +370,10 @@ bool probe_virtio_pci() {
         g_real_virtio = true;
         g_is_pci = true;
 
-        lib::kprintf("[virtio-blk] Found VirtIO-PCI 1.0 at bus 0 dev 0x%02x (%lu blocks = %lu KiB)\n", dev,
-                     g_total_blocks, g_total_blocks * static_cast<u64>(4));
+        lib::kprintf(
+            "[virtio-blk] Found VirtIO-PCI 1.0 at bus 0 dev 0x%02x (%lu blocks "
+            "= %lu KiB)\n",
+            dev, g_total_blocks, g_total_blocks * static_cast<u64>(4));
         return true;
     }
     return false;
@@ -436,23 +441,30 @@ bool init() {
         g_total_blocks = sectors / (kBlockSize / 512ULL);
         g_real_virtio = true;
 
-        lib::kprintf("[virtio-blk] Found VirtIO-MMIO v%u at 0x%016lx (%lu blocks = %lu KiB)\n", g_version, g_mmio_base,
-                     g_total_blocks, g_total_blocks * static_cast<u64>(4));
+        lib::kprintf(
+            "[virtio-blk] Found VirtIO-MMIO v%u at 0x%016lx (%lu blocks = %lu "
+            "KiB)\n",
+            g_version, g_mmio_base, g_total_blocks, g_total_blocks * static_cast<u64>(4));
         return true;
     }
 
-    // Second: probe PCIe Bus 0 for VirtIO-Blk PCI (used natively by UTM and QEMU virtio-blk-pci)
+    // Second: probe PCIe Bus 0 for VirtIO-Blk PCI (used natively by UTM and
+    // QEMU virtio-blk-pci)
     if (probe_virtio_pci()) {
         return true;
     }
 
-    // Fallback: allocate a 2 MiB RAM disk (order 9 = 512 pages) so VFS/minifs works without -drive
+    // Fallback: allocate a 2 MiB RAM disk (order 9 = 512 pages) so VFS/minifs
+    // works without -drive
     paddr_t rd_pa = mm::buddy::alloc_pages(9, /*zeroed=*/true);
     KASSERT(rd_pa != 0, "ramdisk OOM");
     g_ramdisk = arch::direct_ptr<u8>(rd_pa);
     g_total_blocks = kRamdiskBlocks;
     g_real_virtio = false;
-    lib::kprintf("[virtio-blk] No VirtIO disk attached; using 2 MiB RAM-disk fallback (%lu blocks)\n", g_total_blocks);
+    lib::kprintf(
+        "[virtio-blk] No VirtIO disk attached; using 2 MiB RAM-disk fallback "
+        "(%lu blocks)\n",
+        g_total_blocks);
     return true;
 }
 
@@ -493,7 +505,8 @@ bool write_block(u64 block_no, const void* buf) {
     }
 
     if (g_real_virtio) {
-        return do_virtio_io(block_no, const_cast<void*>(buf), /*is_write=*/true);
+        return do_virtio_io(block_no, const_cast<void*>(buf),
+                            /*is_write=*/true);
     }
     memcpy(g_ramdisk + block_no * kBlockSize, buf, kBlockSize);
     return true;

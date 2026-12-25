@@ -34,7 +34,8 @@ void init();
 // Return human-readable name for a given scause value.
 const char* cause_name(u64 scause);
 
-// Read how many breakpoint exceptions (ebreak) have been handled (for Phase 1 test).
+// Read how many breakpoint exceptions (ebreak) have been handled (for Phase 1
+// test).
 u64 breakpoint_count();
 
 }  // namespace arch::trap

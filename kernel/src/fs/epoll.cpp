@@ -19,7 +19,8 @@ namespace {
 
 struct EventPoll;
 
-// Monitored file entry inside an EventPoll instance (analogous to Linux `struct epitem`)
+// Monitored file entry inside an EventPoll instance (analogous to Linux `struct
+// epitem`)
 struct EpItem {
     EventPoll* ep = nullptr;
     File* target = nullptr;
@@ -36,7 +37,8 @@ struct EpItem {
     lib::ListHead ready_link{};  // Linked into EventPoll::ready_list
 };
 
-// Core epoll kernel object (analogous to Linux `struct eventpoll` in fs/eventpoll.c)
+// Core epoll kernel object (analogous to Linux `struct eventpoll` in
+// fs/eventpoll.c)
 struct EventPoll {
     sync::IrqSpinLock lock;
     lib::ListHead items;
@@ -50,7 +52,8 @@ struct EventPoll {
     }
 };
 
-// O(1) wakeup callback invoked directly from target file's WaitQueueHead::wake_all()!
+// O(1) wakeup callback invoked directly from target file's
+// WaitQueueHead::wake_all()!
 void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     auto* item = static_cast<EpItem*>(entry->priv);
     if (!item || !item->ep) {
@@ -236,7 +239,8 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
     for (;;) {
         usize reported = 0;
 
-        // Pop candidate ready items into a local batch so we can re-check live readiness cleanly
+        // Pop candidate ready items into a local batch so we can re-check live
+        // readiness cleanly
         EpItem* candidates[32];
         usize ncand = 0;
         usize limit = max_events < 32 ? max_events : 32;
@@ -261,9 +265,12 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
                 out_events[reported].data = item->user_data;
                 ++reported;
 
-                // CRITICAL LT vs ET difference (identical to Linux ep_send_events):
-                //   - Level-Triggered (LT): re-queue onto ready_list so next epoll_wait re-checks!
-                //   - Edge-Triggered (ET): do NOT re-queue; wait for next ep_poll_callback edge!
+                // CRITICAL LT vs ET difference (identical to Linux
+                // ep_send_events):
+                //   - Level-Triggered (LT): re-queue onto ready_list so next
+                //   epoll_wait re-checks!
+                //   - Edge-Triggered (ET): do NOT re-queue; wait for next
+                //   ep_poll_callback edge!
                 if (!item->edge_triggered) {
                     sync::IrqLockGuard g(ep->lock);
                     if (!item->in_ready_list) {
@@ -285,7 +292,8 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return 0;
         }
 
-        // Sleep briefly on ep->wq or yield until a callback populates ready_list
+        // Sleep briefly on ep->wq or yield until a callback populates
+        // ready_list
         if (timeout_ticks > 0) {
             sched::sleep_ticks(1);
         } else {
@@ -319,7 +327,8 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
             chunk = to_send - sent;
         }
 
-        // Pull directly from VFS Page Cache physical page and feed straight into Socket!
+        // Pull directly from VFS Page Cache physical page and feed straight
+        // into Socket!
         CachedPage* cp = page_cache::get_page(in_file->inode, page_idx, false);
         if (!cp) {
             break;
@@ -509,7 +518,8 @@ void run_phase8_selftests() {
         KASSERT(epoll_ctl(ep, kEpollCtlMod, pr, &et_ev), "epoll mod ET failed");
         KASSERT(epoll_wait(ep, out, 4, 0) == 1, "ET initial edge should fire");
 
-        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new write edge!
+        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new
+        // write edge!
         KASSERT(read(pr, tmp, 2) == 2, "pipe second partial read failed");
         KASSERT(epoll_wait(ep, out, 4, 0) == 0, "ET must NOT re-notify without new edge!");
 
@@ -520,10 +530,13 @@ void run_phase8_selftests() {
         close(ep);
         close(pr);
         close(pw);
-        lib::kprintf("[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): PASS\n");
+        lib::kprintf(
+            "[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): "
+            "PASS\n");
     }
 
-    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4 SMP cores ---
+    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4
+    // SMP cores ---
     {
         g_ep_srv_ready.store(false, lib::MemoryOrder::Release);
         g_ep_echoed_clients.store(0, lib::MemoryOrder::Relaxed);
@@ -542,8 +555,10 @@ void run_phase8_selftests() {
         KASSERT(sched::wait_pid(srv->pid) == 0, "epoll tcp server failed");
         KASSERT(g_ep_echoed_clients.load(lib::MemoryOrder::Acquire) == kEpNumClients,
                 "epoll client echo count mismatch");
-        lib::kprintf("[phase8] epoll multi-client TCP Echo Server (%lu concurrent clients): PASS\n",
-                     static_cast<u64>(kEpNumClients));
+        lib::kprintf(
+            "[phase8] epoll multi-client TCP Echo Server (%lu concurrent "
+            "clients): PASS\n",
+            static_cast<u64>(kEpNumClients));
     }
 
     // --- Test 3: Zero-copy sendfile() from Page Cache to TCP Socket ---
@@ -574,8 +589,10 @@ void run_phase8_selftests() {
         close(in);
         close(sock);
         KASSERT(sched::wait_pid(rx->pid) == 0, "sendfile receiver failed");
-        lib::kprintf("[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): PASS\n",
-                     static_cast<u64>(kSfSize));
+        lib::kprintf(
+            "[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): "
+            "PASS\n",
+            static_cast<u64>(kSfSize));
     }
 }
 

@@ -95,7 +95,8 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         mm_destroy(dst);
         return nullptr;
     }
-    // Shoot down TLBs across all CPUs so parent sees the new read-only COW PTEs immediately
+    // Shoot down TLBs across all CPUs so parent sees the new read-only COW PTEs
+    // immediately
     arch::smp::tlb_shootdown_all();
     return dst;
 }
@@ -323,7 +324,8 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
             u32 refs = old_page->refcount.load(lib::MemoryOrder::Acquire);
 
             if (refs > 1) {
-                // Allocate private copy for this process and decrement shared refcount
+                // Allocate private copy for this process and decrement shared
+                // refcount
                 paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
                 if (new_pa == 0) {
                     return false;
@@ -334,7 +336,8 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
                 arch::smp::tlb_shootdown_all(page_va, kPageSize);
                 buddy::put_page(old_pa);
             } else {
-                // Sole owner remaining: upgrade PTE to writable in-place without copying!
+                // Sole owner remaining: upgrade PTE to writable in-place
+                // without copying!
                 *pte = (*pte & ~sv39::kPteCow) | sv39::kPteW | sv39::kPteD;
             }
             arch::sfence_vma_addr(page_va);
@@ -344,7 +347,8 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
         return false;
     }
 
-    // Case 2: Anonymous Demand Paging (allocate fresh zeroed physical page on first access)
+    // Case 2: Anonymous Demand Paging (allocate fresh zeroed physical page on
+    // first access)
     paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
     if (pa == 0) {
         return false;

@@ -26,7 +26,8 @@ inline usize vpn(vaddr_t va, i32 level) {
     return (va >> (12 + 9 * level)) & 0x1FFULL;
 }
 
-// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB), allocating tables if `alloc`
+// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB),
+// allocating tables if `alloc`
 u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
     if (!root || (va >= (1ULL << 38) && va < arch::kDirectBase)) {
         return nullptr;
@@ -242,7 +243,8 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                     continue;
                 }
 
-                // Mark writable user page as read-only + PTE_COW in BOTH parent and child
+                // Mark writable user page as read-only + PTE_COW in BOTH parent
+                // and child
                 if ((src_pte & kPteW) != 0) {
                     src_pte = (src_pte & ~kPteW) | kPteCow;
                 }

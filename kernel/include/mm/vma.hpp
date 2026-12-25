@@ -50,13 +50,15 @@ bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
 // 调用方须持有地址空间锁，返回借用指针，解锁后不得使用。O(n)，无分配。
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
 
-// Anonymous mmap (lazy demand paging — only records VMA, allocates physical pages on fault!)
+// Anonymous mmap (lazy demand paging — only records VMA, allocates physical
+// pages on fault!)
 // 非零 hint 指定所需起点，冲突时返回 0。持锁线性查找，至多分配一个 VMA。
 vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags);
 bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 
 // Core page fault handler (Demand Paging + Copy-on-Write)
-// Returns true if fault was resolved and instruction should be retried; false if SIGSEGV.
+// Returns true if fault was resolved and instruction should be retried; false
+// if SIGSEGV.
 bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause);
 
 }  // namespace mm

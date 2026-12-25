@@ -109,7 +109,8 @@ inline volatile u8& mmio8(u64 off) {
 }
 
 void setup_queue(u32 qidx, QueueState& q) {
-    // 64 descriptors * 16 B = 1024 B + Avail (132 B) fits in page 0; Used (516 B) starts at page 1
+    // 64 descriptors * 16 B = 1024 B + Avail (132 B) fits in page 0; Used (516
+    // B) starts at page 1
     paddr_t q_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);  // 2 contiguous pages
     KASSERT(q_pa != 0, "virtio_net queue OOM");
     q.desc = arch::direct_ptr<VirtqDesc>(q_pa);
@@ -151,7 +152,8 @@ bool init() {
         if (magic == kVirtioMagic && devid == kVirtioDevNet && (ver == 1 || ver == 2)) {
             g_mmio_base = base;
             g_version = ver;
-            // On QEMU riscv64 virt, MMIO slots 0x10001000..0x10008000 map to PLIC IRQs 1..8
+            // On QEMU riscv64 virt, MMIO slots 0x10001000..0x10008000 map to
+            // PLIC IRQs 1..8
             g_plic_irq = static_cast<u32>((base - 0x10001000ULL) / 0x1000ULL) + 1U;
             break;
         }
@@ -159,7 +161,9 @@ bool init() {
 
     if (g_mmio_base == 0) {
         g_available = false;
-        lib::kprintf("[virtio-net] No VirtIO-Net NIC attached; running in loopback-only mode\n");
+        lib::kprintf(
+            "[virtio-net] No VirtIO-Net NIC attached; running in loopback-only "
+            "mode\n");
         return false;
     }
 
@@ -188,11 +192,13 @@ bool init() {
     setup_queue(0, g_rxq);
     setup_queue(1, g_txq);
 
-    // Suppress TX completion IRQs (we poll TX synchronously); keep RX IRQs enabled for NAPI!
+    // Suppress TX completion IRQs (we poll TX synchronously); keep RX IRQs
+    // enabled for NAPI!
     g_txq.avail->flags = kAvailFNoInterrupt;
     g_rxq.avail->flags = 0;
 
-    // Allocate 32 pages (128 KiB, Buddy order 5) for 64 x 2048 B RX buffers + 1 page for TX
+    // Allocate 32 pages (128 KiB, Buddy order 5) for 64 x 2048 B RX buffers + 1
+    // page for TX
     paddr_t rx_pool = mm::buddy::alloc_pages(5, /*zeroed=*/true);
     KASSERT(rx_pool != 0, "virtio_net rx_pool OOM");
     for (usize i = 0; i < kQsize; ++i) {
@@ -222,8 +228,8 @@ bool init() {
 
     g_available = true;
     lib::kprintf(
-        "[virtio-net] Found VirtIO-Net v%u at 0x%016lx (PLIC IRQ %u, 64-desc NAPI, MAC "
-        "%02x:%02x:%02x:%02x:%02x:%02x)\n",
+        "[virtio-net] Found VirtIO-Net v%u at 0x%016lx (PLIC IRQ %u, 64-desc "
+        "NAPI, MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
         g_version, g_mmio_base, g_plic_irq, g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
     return true;
 }
@@ -270,7 +276,8 @@ void on_irq() {
     if (isr) {
         mmio32(kRegIntAck) = isr;
     }
-    // Linux NAPI: mask further RX IRQs while softirq/kthread drains burst in polling mode!
+    // Linux NAPI: mask further RX IRQs while softirq/kthread drains burst in
+    // polling mode!
     g_rxq.avail->flags = kAvailFNoInterrupt;
     arch::fence_iorw_iorw();
     g_rx_irqs.fetch_add(1, lib::MemoryOrder::Relaxed);

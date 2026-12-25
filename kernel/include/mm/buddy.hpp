@@ -50,7 +50,8 @@ void init(const dtb::SystemInfo& info, paddr_t kernel_end_pa);
 // Returns 0 on OOM.
 paddr_t alloc_pages(usize order = 0, bool zeroed = false);
 
-// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies recursively.
+// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies
+// recursively.
 void free_pages(paddr_t pa, usize order = 0);
 
 // Convenience single-page helpers

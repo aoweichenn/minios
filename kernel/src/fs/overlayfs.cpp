@@ -223,7 +223,8 @@ bool ovl_unlink(Inode* dir, const char* name) {
 
 usize ovl_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
     auto* ovl = static_cast<OverlayPriv*>(dir->fs_priv);
-    DirEntryInfo upper_ents[32], lower_ents[32];
+    auto* upper_ents = new DirEntryInfo[32];
+    auto* lower_ents = new DirEntryInfo[32];
     usize nu = readdir(ovl->upper_root, upper_ents, 32);
     usize nl = readdir(ovl->lower_root, lower_ents, 32);
 
@@ -249,6 +250,8 @@ usize ovl_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
             out[count++] = lower_ents[i];
         }
     }
+    delete[] upper_ents;
+    delete[] lower_ents;
     return count;
 }
 

@@ -846,10 +846,13 @@ void run_phase6_selftests() {
     // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
     {
         // Use a dedicated test scratch block near end of disk (block 200)
+        // Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays on kernel stack!)
         constexpr u64 kTestBlk = 200;
-        u8 old_blk[4096], new_blk[4096], verify_blk[4096];
-        memset(old_blk, 0x11, sizeof(old_blk));
-        memset(new_blk, 0x99, sizeof(new_blk));
+        auto* old_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());
+        auto* new_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());
+        auto* verify_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());
+        memset(old_blk, 0x11, mm::kPageSize);
+        memset(new_blk, 0x99, mm::kPageSize);
         KASSERT(drivers::virtio_blk::write_block(kTestBlk, old_blk), "seed block failed");
 
         // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes), BEFORE Checkpoint!
@@ -868,6 +871,9 @@ void run_phase6_selftests() {
         KASSERT(replayed == 1, "WAL replay should recover exactly 1 committed transaction");
         KASSERT(drivers::virtio_blk::read_block(kTestBlk, verify_blk), "read post-replay failed");
         KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99, "WAL replay did not restore committed block!");
+        mm::buddy::free_page(reinterpret_cast<paddr_t>(old_blk));
+        mm::buddy::free_page(reinterpret_cast<paddr_t>(new_blk));
+        mm::buddy::free_page(reinterpret_cast<paddr_t>(verify_blk));
         lib::kprintf("[phase6] WAL Journal crash-injection & replay recovery: PASS (replayed=%u)\n", replayed);
     }
 

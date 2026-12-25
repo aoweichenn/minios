@@ -1,0 +1,119 @@
+#pragma once
+
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/types.hpp>
+#include <mm/page.hpp>
+#include <sync/spinlock.hpp>
+
+namespace mm {
+struct MmStruct;
+}
+namespace fs {
+class FdTable;
+}
+
+namespace sched {
+
+constexpr u64 MINIOS_SCHED_TASK_NICE0_WEIGHT = 1024ULL;
+constexpr u64 MINIOS_SCHED_TASK_SLICE_TICKS = 2ULL;  // 2 ticks = 20 ms
+constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB kernel stack per task
+constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
+
+// RISC-V callee-saved registers persisted across `context_switch(prev, next)`.
+// Layout MUST match kernel/src/sched/switch.S!
+struct CalleeContext {
+    u64 ra = 0;
+    u64 sp = 0;
+    u64 s0 = 0;
+    u64 s1 = 0;
+    u64 s2 = 0;
+    u64 s3 = 0;
+    u64 s4 = 0;
+    u64 s5 = 0;
+    u64 s6 = 0;
+    u64 s7 = 0;
+    u64 s8 = 0;
+    u64 s9 = 0;
+    u64 s10 = 0;
+    u64 s11 = 0;
+};
+
+static_assert(sizeof(CalleeContext) == 14 * 8, "CalleeContext must be 112 bytes");
+
+enum class TaskState : u8 {
+    MINIOS_SCHED_TASK_RUNNABLE_STATE = 0,
+    MINIOS_SCHED_TASK_RUNNING_STATE = 1,
+    MINIOS_SCHED_TASK_SLEEPING_STATE = 2,
+    MINIOS_SCHED_TASK_ZOMBIE_STATE = 3,
+};
+
+using ThreadEntryFn = void (*)(void* arg);
+
+// Process / Kernel-Thread Control Block (analogous to Linux `struct task_struct`)
+struct Task {
+    u32 pid = 0;
+    u32 ppid = 0;
+    char name[32]{};
+    TaskState state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
+    bool is_idle = false;
+    bool is_user = false;
+    u32 last_cpu = 0;
+    i32 exit_code = 0;
+
+    // EEVDF / CFS scheduling attributes
+    u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    u64 vruntime = 0;
+    u64 vdeadline = 0;
+    u64 slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
+    u64 slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
+    u64 runtime_ticks = 0;
+    u64 wake_tick = 0;
+
+    // Context & kernel stack
+    CalleeContext ctx{};
+    paddr_t kstack_base = 0;  // 0 for boot/idle tasks using static boot stacks
+    u64 kstack_top = 0;
+
+    // Entry point for freshly spawned kernel threads
+    ThreadEntryFn entry_fn = nullptr;
+    void* entry_arg = nullptr;
+
+    // User-space resources (Phase 5 & Phase 6)
+    mm::MmStruct* mm = nullptr;
+    fs::FdTable* fd_table = nullptr;
+
+    // Intrusive list links
+    lib::ListHead rq_link{};     // Per-CPU RunQueue link
+    lib::ListHead all_link{};    // Global task list link
+    lib::ListHead sleep_link{};  // Timer sleep list link
+
+    // Leaf lock protecting `state`, `on_cpu`, and `on_rq` (analogous to Linux `task->pi_lock`)
+    // Eliminates SMP lost-wakeup and double-enqueue races between wake_up_task & finish_task_switch!
+    sync::IrqSpinLock state_lock{};
+    bool on_rq = false;
+    lib::Atomic<bool> on_cpu{false};
+};
+
+// Linux-style WaitQueue (supports both sleeping tasks and epoll poll callbacks!)
+struct WaitQueueHead;
+
+struct WaitEntry {
+    lib::ListHead link{};
+    Task* task = nullptr;
+    void (*callback)(WaitEntry* entry, u32 events) = nullptr;
+    void* priv = nullptr;
+};
+
+struct WaitQueueHead {
+    sync::IrqSpinLock lock;
+    lib::ListHead waiters;
+
+    void init() { this->waiters.init(); }
+    void add(WaitEntry* entry);
+    void remove(WaitEntry* entry);
+    void wake_one(u32 events = 0);
+    void wake_all(u32 events = 0);
+};
+
+}  // namespace sched

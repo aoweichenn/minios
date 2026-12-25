@@ -17,6 +17,9 @@ constexpr u64 MINIOS_MM_PTE_GLOBAL_MASK = 1ULL << 5;    // Global mapping
 constexpr u64 MINIOS_MM_PTE_ACCESSED_MASK = 1ULL << 6;  // Accessed
 constexpr u64 MINIOS_MM_PTE_DIRTY_MASK = 1ULL << 7;     // Dirty
 constexpr u64 MINIOS_MM_PTE_COW_MASK = 1ULL << 8;       // RSW bit 8: Copy-on-Write software marker
+// bit 9 仅在 V=1 时表示共享文件页，在 V=0 时表示交换项。
+constexpr u64 MINIOS_MM_PTE_SHARED_FILE_MASK = 1ULL << 9;
+constexpr u64 MINIOS_MM_PTE_SWAP_MASK = 1ULL << 9;  // RSW bit 9: Swapped-out PTE (MINIOS_MM_PTE_VALID_MASK == 0)
 
 constexpr u64 MINIOS_MM_SATP_SV39_MODE = 8ULL << 60;
 constexpr u64 MINIOS_MM_SV39_MEGAPAGE_BYTES = 2ULL * 1024ULL * 1024ULL;     // 2 MiB Sv39 Level-1 leaf
@@ -38,6 +41,18 @@ inline u64 pa_to_pte(paddr_t pa, u64 flags) {
 
 inline bool pte_is_leaf(u64 pte) {
     return (pte & (MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK | MINIOS_MM_PTE_EXEC_MASK)) != 0;
+}
+
+inline u64 make_swap_pte(u64 swap_slot) {
+    return ((swap_slot + 1ULL) << 10) | MINIOS_MM_PTE_SWAP_MASK;
+}
+
+inline bool is_swap_pte(u64 pte) {
+    return (pte & MINIOS_MM_PTE_VALID_MASK) == 0 && (pte & MINIOS_MM_PTE_SWAP_MASK) != 0;
+}
+
+inline u64 swap_pte_slot(u64 pte) {
+    return (pte >> 10) - 1ULL;
 }
 
 struct alignas(mm::MINIOS_MM_PAGE_SIZE_BYTES) PageTable {
@@ -82,6 +97,14 @@ paddr_t unmap_page(PageTable* root, vaddr_t va);
 
 // Look up the pointer to a leaf PTE for `va` (returns nullptr if not mapped)
 u64* lookup_pte(PageTable* root, vaddr_t va);
+
+// Look up raw PTE pointer (including Swap PTEs with MINIOS_MM_PTE_VALID_MASK == 0 and Level-1/2
+// huge leaves); sets *out_level to 0 (4 KiB), 1 (2 MiB), or 2 (1 GiB).
+u64* lookup_pte_raw(PageTable* root, vaddr_t va, i32* out_level = nullptr);
+
+// Split a 2 MiB Level-1 user megapage leaf at `va` into 512 x 4 KiB Level-0
+// PTEs (splitting the underlying order-9 compound page into 512 order-0 pages)
+bool split_huge_page(PageTable* root, vaddr_t va);
 
 // Software page-table walk: translate `va` -> `pa` (supports both 4 KiB and 2
 // MiB leaves)

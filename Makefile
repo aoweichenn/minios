@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-15.img
-SHELL_IMG := $(BUILD_DIR)/disk-15.img
+RUN_IMG   := $(BUILD_DIR)/run-16.img
+SHELL_IMG := $(BUILD_DIR)/disk-16.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -65,6 +65,8 @@ CXX_SRCS := \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
+	kernel/src/mm/vmscan.cpp \
+	kernel/src/mm/kasan.cpp \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \

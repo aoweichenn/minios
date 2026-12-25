@@ -1,12 +1,12 @@
-# minios · 第 12 课
+# minios · 第 13 课
 
-中断驱动串口与现代 Linux 终端交互体验（PLIC UART0 RX 环 + ANSI 行编辑）
+互联网级可靠网络栈（NAPI、TCP Reno/RTO/OOO、DNS、HTTP/1.1 curl 与并发 UAF 防护）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
 查看[容量规格、Linux 对照和边界测试](docs/limits.md)。
 
-下一课用 `git switch course/lesson-13`。 用 `git diff course/lesson-11..course/lesson-12 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-14`。 用 `git diff course/lesson-12..course/lesson-13 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 

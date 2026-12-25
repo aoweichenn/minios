@@ -71,6 +71,17 @@ ArpEntry g_arp_table[MINIOS_NET_ARP_TABLE_ENTRIES];
 u8 g_local_mac[6]{};
 lib::Atomic<u16> g_ip_id{1};
 
+// Live interface & NAPI counters
+lib::Atomic<u64> g_rx_packets{0};
+lib::Atomic<u64> g_rx_bytes{0};
+lib::Atomic<u64> g_tx_packets{0};
+lib::Atomic<u64> g_tx_bytes{0};
+lib::Atomic<u64> g_napi_polls{0};
+
+// Linux-style NAPI scheduling state
+lib::Atomic<bool> g_napi_scheduled{false};
+sched::WaitQueueHead g_napi_wq;
+
 // Ping reply rendezvous
 sched::WaitQueueHead g_ping_wq;
 lib::Atomic<u16> g_ping_reply_seq{0};
@@ -92,6 +103,10 @@ void arp_update(u32 ip, const u8 mac[6]) {
             return;
         }
     }
+    // Overwrite slot 0 if full
+    g_arp_table[0].ip = ip;
+    memcpy(g_arp_table[0].mac, mac, 6);
+    g_arp_table[0].valid = true;
 }
 
 bool arp_lookup(u32 ip, u8 out_mac[6]) {
@@ -127,7 +142,10 @@ void arp_send_request(u32 target_ip) {
     memcpy(eth->src, g_local_mac, 6);
     eth->ethertype = htons(MINIOS_NET_ETH_ARP_TYPE);
 
-    drivers::virtio_net::send_frame(skb->data, skb->len());
+    if (drivers::virtio_net::send_frame(skb->data, skb->len())) {
+        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
     SkBuff::free(skb);
 }
 
@@ -144,7 +162,6 @@ void arp_input(SkBuff* skb) {
     arp_update(spa, arp->sha);
 
     if (oper == 1 && tpa == MINIOS_NET_IPV4_LOCAL_ADDR) {
-        // Send ARP Reply
         SkBuff* rep = SkBuff::alloc();
         if (rep) {
             auto* r = reinterpret_cast<ArpPkt*>(rep->put(sizeof(ArpPkt)));
@@ -162,7 +179,10 @@ void arp_input(SkBuff* skb) {
             memcpy(eth->dst, arp->sha, 6);
             memcpy(eth->src, g_local_mac, 6);
             eth->ethertype = htons(MINIOS_NET_ETH_ARP_TYPE);
-            drivers::virtio_net::send_frame(rep->data, rep->len());
+            if (drivers::virtio_net::send_frame(rep->data, rep->len())) {
+                g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+                g_tx_bytes.fetch_add(rep->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            }
             SkBuff::free(rep);
         }
     }
@@ -176,12 +196,10 @@ void icmp_input(u32 src_ip, SkBuff* skb) {
     }
     auto* hdr = reinterpret_cast<IcmpHdr*>(skb->data);
     if (hdr->type == 0) {
-        // Echo Reply!
         g_ping_reply_tick.store(arch::timer::ticks(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         g_ping_reply_seq.store(ntohs(hdr->seq), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         g_ping_wq.wake_all();
     } else if (hdr->type == 8) {
-        // Echo Request -> bounce back Echo Reply
         hdr->type = 0;
         hdr->checksum = 0;
         hdr->checksum = htons(inet_checksum(skb->data, skb->len()));
@@ -204,7 +222,6 @@ void ipv4_input(SkBuff* skb) {
         return;
     }
 
-    // Trim any Ethernet padding beyond IPv4 total_len
     skb->tail = skb->data + total_len;
     u32 src_ip = ntohl(ip->src_ip);
     u32 dst_ip = ntohl(ip->dst_ip);
@@ -240,34 +257,19 @@ void eth_input(SkBuff* skb) {
     }
 }
 
-void net_rx_thread(void*) {
-    for (;;) {
-        poll_rx();
-        sched::sleep_ticks(1);
-    }
+// Called directly from PLIC VirtIO-Net IRQ handler (masks device IRQ & schedules NAPI!)
+void napi_irq_callback() {
+    g_napi_scheduled.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_napi_wq.wake_all();
 }
 
-}  // namespace
-
-void init() {
-    g_ping_wq.init();
-    lib::kprintf("\n------------------------------------------------------------\n");
-    lib::kprintf("[net] Initializing Network Stack (SkBuff / ARP / IPv4 / ICMP / UDP / TCP)\n");
-    lib::kprintf("------------------------------------------------------------\n");
-
-    if (drivers::virtio_net::init()) {
-        drivers::virtio_net::get_mac(g_local_mac);
-        sched::kthread_create("net-rx", net_rx_thread, nullptr, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
-    }
-    lib::kprintf("[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, virtio=%s)\n",
-                 drivers::virtio_net::is_available() ? "up" : "off");
-}
-
-void poll_rx() {
+// Drain up to `budget` Ethernet frames in a single NAPI poll cycle
+i32 napi_poll(i32 budget) {
     if (!drivers::virtio_net::is_available()) {
-        return;
+        return 0;
     }
-    for (i32 budget = 0; budget < 16; ++budget) {
+    i32 work = 0;
+    for (; work < budget; ++work) {
         SkBuff* skb = SkBuff::alloc(0);
         if (!skb) {
             break;
@@ -277,10 +279,82 @@ void poll_rx() {
             SkBuff::free(skb);
             break;
         }
+        g_rx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_rx_bytes.fetch_add(n, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         skb->data = skb->storage;
         skb->tail = skb->storage + n;
         eth_input(skb);
     }
+    if (work > 0) {
+        g_napi_polls.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    return work;
+}
+
+// Linux-style NAPI softirq worker + periodic TCP RTO timer driver
+void net_napi_thread(void*) {
+    constexpr i32 MINIOS_NET_NAPI_POLL_BUDGET = 64;
+    u64 last_timer_tick = arch::timer::ticks();
+
+    for (;;) {
+        // 1. Drain RX burst in polling mode while IRQs stay suppressed
+        g_napi_scheduled.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+        i32 done = napi_poll(MINIOS_NET_NAPI_POLL_BUDGET);
+
+        // 2. Drive TCP RTO retransmission timer every ~5 ticks (50 ms)
+        u64 now = arch::timer::ticks();
+        if (now - last_timer_tick >= 5ULL) {
+            last_timer_tick = now;
+            tcp_timer_tick();
+        }
+
+        if (done >= MINIOS_NET_NAPI_POLL_BUDGET) {
+            // Saturated budget: yield briefly and keep polling (Linux napi_schedule)
+            sched::yield();
+            continue;
+        }
+
+        // 3. Budget exhausted: re-enable VirtIO-Net RX interrupts & double-check race-free!
+        if (drivers::virtio_net::is_available()) {
+            drivers::virtio_net::set_rx_irq_enabled(true);
+            if (drivers::virtio_net::has_pending_rx() ||
+                g_napi_scheduled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+                drivers::virtio_net::set_rx_irq_enabled(false);
+                continue;
+            }
+        }
+
+        // Sleep briefly (1 tick = 10 ms) so both NAPI IRQ wakeups and TCP timers remain responsive
+        sched::sleep_ticks(1);
+    }
+}
+
+}  // namespace
+
+void format_ipv4(u32 ip, char* buf, usize cap) {
+    lib::ksnprintf(buf, cap, "%u.%u.%u.%u", (ip >> 24) & 0xFFU, (ip >> 16) & 0xFFU, (ip >> 8) & 0xFFU, ip & 0xFFU);
+}
+
+void init() {
+    g_ping_wq.init();
+    g_napi_wq.init();
+    lib::kprintf("\n------------------------------------------------------------\n");
+    lib::kprintf("[net] Initializing Network Stack (SkBuff / NAPI / ARP / IPv4 / ICMP / UDP / TCP / DNS)\n");
+    lib::kprintf("------------------------------------------------------------\n");
+
+    if (drivers::virtio_net::init()) {
+        drivers::virtio_net::get_mac(g_local_mac);
+        drivers::virtio_net::set_napi_callback(napi_irq_callback);
+    }
+    // Always launch `net-napi` thread (drives both NAPI RX & TCP RTO retransmission timers!)
+    sched::kthread_create("net-napi", net_napi_thread, nullptr, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
+
+    lib::kprintf("[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, dns=10.0.2.3, virtio=%s)\n",
+                 drivers::virtio_net::is_available() ? "up" : "off");
+}
+
+void poll_rx() {
+    (void)napi_poll(32);
 }
 
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
@@ -306,7 +380,10 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     ip->checksum = htons(inet_checksum(ip, sizeof(Ipv4Hdr)));
 
     if (is_loopback) {
-        // Direct loopback delivery straight into ipv4_input() (zero copies!)
+        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_rx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_rx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         ipv4_input(skb);
         return true;
     }
@@ -344,6 +421,10 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     eth->ethertype = htons(MINIOS_NET_ETH_IPV4_TYPE);
 
     bool ok = drivers::virtio_net::send_frame(skb->data, skb->len());
+    if (ok) {
+        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
     SkBuff::free(skb);
     return ok;
 }
@@ -383,6 +464,54 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
         return static_cast<i64>(end_tick >= start_tick ? end_tick - start_tick : 0);
     }
     return -1;
+}
+
+NetStats get_stats() {
+    NetStats st{};
+    st.rx_packets = g_rx_packets.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    st.rx_bytes = g_rx_bytes.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    st.tx_packets = g_tx_packets.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    st.tx_bytes = g_tx_bytes.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    st.rx_irqs = drivers::virtio_net::irq_count();
+    st.napi_polls = g_napi_polls.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    get_tcp_stats(st.tcp_rto_retrans, st.tcp_fast_retrans, st.tcp_ooo_reassembled, st.tcp_bad_checksum);
+    return st;
+}
+
+void dump_ifconfig() {
+    NetStats st = get_stats();
+    lib::kprintf("lo: flags=UP,LOOPBACK  mtu 65536\n");
+    lib::kprintf("    inet 127.0.0.1  netmask 255.0.0.0\n\n");
+
+    lib::kprintf("eth0: flags=%s  mtu 1500  (VirtIO-Net PLIC IRQ %u, NAPI)\n",
+                 drivers::virtio_net::is_available() ? "UP,BROADCAST,RUNNING" : "DOWN", drivers::virtio_net::irq_num());
+    lib::kprintf("    inet 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2  dns 10.0.2.3\n");
+    lib::kprintf("    ether %02x:%02x:%02x:%02x:%02x:%02x\n", g_local_mac[0], g_local_mac[1], g_local_mac[2],
+                 g_local_mac[3], g_local_mac[4], g_local_mac[5]);
+    lib::kprintf("    RX packets %lu  bytes %lu  (PLIC irqs=%lu, NAPI polls=%lu)\n", st.rx_packets, st.rx_bytes,
+                 st.rx_irqs, st.napi_polls);
+    lib::kprintf("    TX packets %lu  bytes %lu\n", st.tx_packets, st.tx_bytes);
+    lib::kprintf("    TCP reliability: RTO_retrans=%lu  FastRetrans=%lu  OOO_reassembled=%lu  BadCsum=%lu\n",
+                 st.tcp_rto_retrans, st.tcp_fast_retrans, st.tcp_ooo_reassembled, st.tcp_bad_checksum);
+}
+
+void dump_arp() {
+    sync::IrqLockGuard g(g_arp_lock);
+    lib::kprintf("Address          HWaddress           Iface\n");
+    usize count = 0;
+    for (usize i = 0; i < MINIOS_NET_ARP_TABLE_ENTRIES; ++i) {
+        if (!g_arp_table[i].valid) {
+            continue;
+        }
+        char ip_str[20];
+        format_ipv4(g_arp_table[i].ip, ip_str, sizeof(ip_str));
+        const u8* m = g_arp_table[i].mac;
+        lib::kprintf("%-15s  %02x:%02x:%02x:%02x:%02x:%02x   eth0\n", ip_str, m[0], m[1], m[2], m[3], m[4], m[5]);
+        ++count;
+    }
+    if (count == 0) {
+        lib::kprintf("(ARP cache empty)\n");
+    }
 }
 
 }  // namespace net

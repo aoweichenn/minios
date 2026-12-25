@@ -16,10 +16,16 @@ constexpr u64 s_context(u64 hartid) {
 
 }  // namespace
 
+void set_priority(u32 irq, u32 prio) {
+    if (irq > 0 && irq < 128) {
+        // NOLINTNEXTLINE(clang-analyzer-core.FixedAddressDereference) -- MMIO
+        reg32(irq * 4ULL) = prio;
+    }
+}
+
 void init_global() {
     // Give UART0 non-zero priority (1) so it can trigger external interrupts once enabled
-    // NOLINTNEXTLINE(clang-analyzer-core.FixedAddressDereference) -- MMIO
-    reg32(MINIOS_DRIVERS_PLIC_UART0_IRQ * 4ULL) = 1;
+    set_priority(MINIOS_DRIVERS_PLIC_UART0_IRQ, 1);
 }
 
 void init_hart(u64 hartid) {

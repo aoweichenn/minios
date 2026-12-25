@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-12.img
-SHELL_IMG := $(BUILD_DIR)/disk-12.img
+RUN_IMG   := $(BUILD_DIR)/run-13.img
+SHELL_IMG := $(BUILD_DIR)/disk-13.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -82,6 +82,7 @@ CXX_SRCS := \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
+	kernel/src/net/dns_http.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
 	shared/src/path.cpp \

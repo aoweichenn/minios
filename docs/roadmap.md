@@ -16,7 +16,7 @@
 - [x] **Phase 1：陷入、中断与高精度时钟**
   - **实现内容**：`stvec` 汇编入口、`TrapFrame` 保存恢复、同步异常/时钟中断/外部中断分发、SBI Timer & 极简 PLIC 封装、`panic` 与调用栈回溯。
   - **对应 Linux 源码**：`arch/riscv/kernel/entry.S`、`kernel/irq/`、`drivers/clocksource/timer-riscv.c`。
-- [ ] **Phase 2：现代内存管理（上）— Buddy + Sv39 高半核 + Per-CPU SLUB**
+- [x] **Phase 2：现代内存管理（上）— Buddy + Sv39 高半核 + Per-CPU SLUB**
   - **实现内容**：解析 DTB 发现物理 RAM、Buddy System 物理页帧分配器、Sv39 三级页表与高半核映射、SLUB 风格 Per-CPU 对象缓存分配器 (`kmem_cache`)、`operator new/delete`。
   - **对应 Linux 源码**：`mm/memblock.c`、`mm/page_alloc.c`、`mm/slub.c`、`arch/riscv/mm/init.c`。
 

@@ -9,16 +9,17 @@
  */
 
 OUTPUT_ARCH(riscv)
-ENTRY(_start)
+ENTRY(__entry_pa)
+__entry_pa = _start - MINIOS_ARCH_LINK_DIRECT_OFFSET;
 
 MINIOS_ARCH_LINK_PHYSICAL_BASE = 0x80200000;
 
 SECTIONS {
-    . = MINIOS_ARCH_LINK_PHYSICAL_BASE;
+    . = MINIOS_ARCH_LINK_DIRECT_OFFSET + MINIOS_ARCH_LINK_PHYSICAL_BASE;
     __kernel_start = .;
 
-    /* Executable code: _start MUST be placed at exact MINIOS_ARCH_LINK_PHYSICAL_BASE (0x80200000) */
-    .text : ALIGN(4096) {
+    /* Executable code: _start MUST be placed at the physical load address (0x80200000) */
+    .text ALIGN(4096) : AT(ADDR(.text) - MINIOS_ARCH_LINK_DIRECT_OFFSET) {
         __text_start = .;
         KEEP(*(.text.entry))
         *(.text .text.*)
@@ -27,7 +28,7 @@ SECTIONS {
     }
 
     /* Read-only data and C++ static constructor array (.init_array) */
-    .rodata : ALIGN(4096) {
+    .rodata ALIGN(4096) : AT(ADDR(.rodata) - MINIOS_ARCH_LINK_DIRECT_OFFSET) {
         __rodata_start = .;
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
@@ -43,7 +44,7 @@ SECTIONS {
     }
 
     /* Initialized read-write data */
-    .data : ALIGN(4096) {
+    .data ALIGN(4096) : AT(ADDR(.data) - MINIOS_ARCH_LINK_DIRECT_OFFSET) {
         __data_start = .;
         *(.data .data.*)
         *(.sdata .sdata.*)
@@ -52,7 +53,7 @@ SECTIONS {
     }
 
     /* Zero-initialized data + per-hart boot stacks (NOBITS) */
-    .bss : ALIGN(4096) {
+    .bss ALIGN(4096) : AT(ADDR(.bss) - MINIOS_ARCH_LINK_DIRECT_OFFSET) {
         __bss_start = .;
         *(.sbss .sbss.*)
         *(.bss .bss.*)

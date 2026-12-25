@@ -1,8 +1,11 @@
 """测试宿主机的验收逻辑。通过替身模拟 QEMU 失败和重启。"""
 
 import io
+import os
+import py_compile
 import re
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -18,6 +21,18 @@ class TestRunner(unittest.TestCase):
         capture = redirect_stdout(self.output)
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
+
+    def test_same_second_lesson_switch(self):
+        # 两个分支的 lesson.py 字节数相同，Git 也可能在同一秒更新文件。
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "lesson.py"
+            for number in (0, 1):
+                profile.write_text(f"LESSON = {number}\nEXTRA_CHECKS = ()\n")
+                os.utime(profile, (1_700_000_000, 1_700_000_000))
+                if number == 0:
+                    py_compile.compile(str(profile), doraise=True,
+                                       invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            self.assertEqual(runner.load_lesson(profile), (1, ()))
 
     def test_literal_regex_and_missing_output(self):
         checks = [("[ok]", "literal"), (re.compile(r"ticks=\d+"), "regex")]

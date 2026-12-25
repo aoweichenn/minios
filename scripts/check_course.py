@@ -24,7 +24,7 @@ def check_lesson(number, jobs):
             ["make", "-s", f"-j{jobs}", "test-all"], cwd=directory,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
-        if result.returncode:
+        if result.returncode or f"[OK] Lesson {number:02} " not in result.stdout:
             print(result.stdout, file=sys.stderr)
             return False
         print(f"[OK] {branch}", flush=True)

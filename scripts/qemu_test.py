@@ -5,12 +5,20 @@ import argparse
 import math
 import os
 import re
+import runpy
 import subprocess
 import tempfile
 from importlib import import_module
 from pathlib import Path
 
-from lesson import EXTRA_CHECKS, LESSON
+
+def load_lesson(path):
+    # 直接读取源码，防止同一秒内切课时按时间戳复用旧课的 .pyc。
+    config = runpy.run_path(str(path))
+    return config["LESSON"], config["EXTRA_CHECKS"]
+
+
+LESSON, EXTRA_CHECKS = load_lesson(Path(__file__).with_name("lesson.py"))
 
 
 def qemu_command(kernel, disk):

@@ -26,7 +26,7 @@ def qemu_command(kernel, disk):
     command = [
         os.getenv("QEMU") or "qemu-system-riscv64",
         "-machine", "virt", "-bios", "default", "-nographic",
-        "-smp", "4" if LESSON >= 3 else "1", "-m", "128M",
+        "-smp", "4" if LESSON >= 3 else "1", "-m", os.getenv("MEM") or "1G",
         "-kernel", str(kernel),
     ]
     if LESSON >= 6:

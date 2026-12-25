@@ -2,6 +2,7 @@
 """Phase 0 串口验收条件。"""
 
 CHECKS = (
+    ("1048576 bytes, 64 harts x 16 KiB", "64 hart boot stacks"),
     ("[minios] booting on riscv64", "Kernel boot banner"),
     ("C++ global constructors: OK", "C++ .init_array execution"),
     ("PerCpu bound via tp: hartid=0", "PerCpu tp binding"),

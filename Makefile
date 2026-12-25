@@ -11,7 +11,7 @@ QEMU     ?= qemu-system-riscv64
 PYTHON   ?= python3
 
 SMP       ?= 1
-MEM       ?= 128M
+MEM       ?= 1G
 GDB_PORT  ?= 1234
 BUILD_DIR ?= build
 

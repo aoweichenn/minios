@@ -1,5 +1,10 @@
 # 从第 00 课开始的工程约定
 
+## 先看资源规格
+
+[Linux 6.12 对照表和边界实验](limits.md)列出了各项设置在哪一课出现、占用多少资源，以及如何改参数和复测。
+默认 QEMU 内存为 1 GiB。第 03 课起默认启动 4 核，可以用 `make test-smp SMP=64` 单独验证大核数上线。
+
 ## 先跟一条调用链
 
 从 [entry.S](../kernel/src/arch/riscv64/boot/entry.S) 找到 `call kmain`，再去 [kmain.cpp](../kernel/src/init/kmain.cpp) 找 `arch::init_percpu`。
@@ -35,7 +40,7 @@
 | `make -j4 build` | 最多并发 4 个构建任务。生成带符号的 `build/kernel.elf` 和裸镜像 `build/kernel.bin` |
 | `make compdb` | 按实际编译参数生成编辑器使用的 `compile_commands.json`。切课或改编译参数后重新生成 |
 | `make test` | 检查当前阶段 |
-| `make test-p0` | 单独检查第零阶段的 7 项启动日志 |
+| `make test-p0` | 单独检查第零阶段的 8 项启动日志 |
 | `make test-host` | 模拟超时、错误退出和磁盘重启等情形，无需启动虚拟机 |
 | `make check-layers` | 检查越层包含、私有路径与循环引用 |
 | `make check-headers` | 对每个公开头文件单独做语法检查。`-fsyntax-only` 不生成目标文件 |

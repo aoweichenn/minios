@@ -47,6 +47,7 @@ constexpr uint64_t kSysinfoBpfGet = 9;
 constexpr uint64_t kSysinfoUptime = 10;
 constexpr uint64_t kSysinfoPoweroff = 11;
 constexpr uint64_t kSysinfoReboot = 12;
+constexpr uint64_t kSysinfoContainer = 13;
 
 constexpr uint32_t kProtRead = 1U << 0;
 constexpr uint32_t kProtWrite = 1U << 1;

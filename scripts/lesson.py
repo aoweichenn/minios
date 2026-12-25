@@ -1,6 +1,9 @@
 """本课编号决定 QEMU 的设备配置。第 10 课起补充同一 Phase 内的新增检查。"""
 
-LESSON = 10
+import re
+
+LESSON = 11
 EXTRA_CHECKS = (
-    ("[minifs] Formatted v2 disk", "minifs v2"),
+    ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
+    (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),
 )

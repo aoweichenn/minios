@@ -7,6 +7,7 @@
 #include <arch/trap.hpp>
 #include <drivers/plic.hpp>
 #include <drivers/uart.hpp>
+#include <fs/epoll.hpp>
 #include <fs/vfs.hpp>
 #include <lib/endian.hpp>
 #include <lib/kprintf.hpp>
@@ -191,7 +192,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     lib::kprintf("============================================================\n");
-    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 7)\n");
+    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 8)\n");
     lib::kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::kExpectedMagic) {
@@ -234,6 +235,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD Sockets & test
     net::init();
     net::run_phase7_selftests();
+
+    // Phase 8: Pipe + epoll (LT & ET) multi-client TCP server + zero-copy sendfile()
+    fs::run_phase8_selftests();
 
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

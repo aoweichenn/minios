@@ -89,16 +89,23 @@ all: build
 build: $(KERNEL_ELF) $(KERNEL_BIN)
 
 USER_CXXFLAGS := $(TARGET_FLAGS) -Iuser/include -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
-	-fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -Wpedantic -Wimplicit-fallthrough -O2
-USER_SRCS := user/src/phase5_test.cpp
-USER_ELFS := $(BUILD_DIR)/user_phase5.elf
+	-fno-builtin -fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -Wpedantic -Wimplicit-fallthrough -O2
+USER_SRCS := user/src/phase5_test.cpp user/src/ush.cpp user/src/hello.cpp user/src/crash.cpp user/src/runtime.cpp
+USER_ELFS := $(BUILD_DIR)/user_phase5.elf $(BUILD_DIR)/user_ush.elf $(BUILD_DIR)/user_hello.elf $(BUILD_DIR)/user_crash.elf
+
+$(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 # phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
-$(USER_ELFS): $(BUILD_DIR)/user_%.elf: user/include/syscall_user.hpp user/src/user.ld Makefile
+$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp
+$(BUILD_DIR)/user_hello.elf: user/src/hello.cpp
+$(BUILD_DIR)/user_crash.elf: user/src/crash.cpp
+$(USER_ELFS): $(BUILD_DIR)/user_%.elf: $(BUILD_DIR)/user_runtime.o user/include/syscall_user.hpp user/src/user.ld Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $(filter %.cpp,$^) -o $(@:.elf=.o)
-	$(LD) -T user/src/user.ld -o $@ $(@:.elf=.o)
+	$(LD) -T user/src/user.ld -o $@ $(@:.elf=.o) $(BUILD_DIR)/user_runtime.o
 
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: $(USER_ELFS)
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: ASFLAGS += -I$(BUILD_DIR)
@@ -200,7 +207,7 @@ format:
 
 # 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
-	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o)
+	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o) $(BUILD_DIR)/user_runtime.o
 ifeq ($(INTERACTIVE),0)
 	@$(MAKE) clean INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
 endif

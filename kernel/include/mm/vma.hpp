@@ -12,7 +12,7 @@ namespace mm {
 constexpr vaddr_t kUserSpaceStart = 0x40000000ULL;  // 1 GiB (Sv39 L2 index 1)
 constexpr vaddr_t kUserMmapBase = 0x50000000ULL;
 constexpr vaddr_t kUserStackTop = 0x7FFFF000ULL;
-constexpr usize kUserStackSize = 64ULL * 1024ULL;
+constexpr usize kUserStackSize = 128ULL * 1024ULL;
 constexpr vaddr_t kUserSpaceEnd = 0x80000000ULL;  // 2 GiB
 
 // VMA protection & type flags (analogous to Linux VM_* flags)

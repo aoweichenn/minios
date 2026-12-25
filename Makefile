@@ -10,7 +10,7 @@ TIDY     := $(LLVM_BIN)/clang-tidy
 QEMU     ?= qemu-system-riscv64
 PYTHON   ?= python3
 
-SMP       ?= 1
+SMP       ?= 4
 MEM       ?= 4G
 export MEM
 QEMU_MACHINE := -machine virt
@@ -42,6 +42,7 @@ ASM_SRCS := \
 CXX_SRCS := \
 	kernel/src/arch/riscv64/sbi.cpp \
 	kernel/src/arch/riscv64/percpu.cpp \
+	kernel/src/arch/riscv64/smp.cpp \
 	kernel/src/arch/riscv64/trap/trap.cpp \
 	kernel/src/arch/riscv64/trap/timer.cpp \
 	kernel/src/drivers/uart.cpp \
@@ -54,6 +55,7 @@ CXX_SRCS := \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/mm.cpp \
+	kernel/src/sync/rcu.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -96,15 +98,15 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2
+PHASES := 0 1 2 3
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p2
+test: test-p3
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-constants test-host compdb
+test-all: build check-layers check-headers check-constants test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 .PHONY: test-dtb
@@ -120,6 +122,10 @@ check-headers:
 
 test-host:
 	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+
+.PHONY: test-smp
+test-smp: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_smp.py "$(KERNEL_ELF)" "$(SMP)"
 
 check-layers:
 	@$(PYTHON) scripts/check_layers.py
@@ -143,7 +149,7 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 2"
+	@echo "make test       - Python 3 + QEMU, Phase 3"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"

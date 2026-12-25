@@ -66,6 +66,18 @@ Ret set_timer(u64 stime_value) {
     return call(MINIOS_ARCH_SBI_TIME_EID, 0, stime_value);
 }
 
+Ret hart_start(u64 hartid, paddr_t start_addr, u64 opaque) {
+    return call(MINIOS_ARCH_SBI_HSM_EID, 0, hartid, start_addr, opaque);
+}
+
+Ret send_ipi(u64 hart_mask, u64 hart_mask_base) {
+    return call(MINIOS_ARCH_SBI_IPI_EID, 0, hart_mask, hart_mask_base);
+}
+
+Ret remote_sfence_vma(u64 hart_mask, u64 hart_mask_base, vaddr_t start_addr, u64 size) {
+    return call(MINIOS_ARCH_SBI_RFNC_EID, 1, hart_mask, hart_mask_base, start_addr, size);
+}
+
 [[noreturn]] void shutdown(bool system_failure) {
     u64 reason = system_failure ? MINIOS_ARCH_SBI_SYSFAIL_REASON : MINIOS_ARCH_SBI_NONE_REASON;
     call(MINIOS_ARCH_SBI_SRST_EID, 0, MINIOS_ARCH_SBI_SHUTDOWN_TYPE, reason);

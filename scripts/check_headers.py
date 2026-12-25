@@ -10,7 +10,7 @@ from pathlib import Path
 def main():
     compiler, kernel_flags, user_flags = sys.argv[1:]
     count = 0
-    for directory, flags in (("kernel/include", kernel_flags), ("user/include", user_flags)):
+    for directory, flags in (("kernel/include", kernel_flags), ("user/include", user_flags), ("shared/include", user_flags)):
         args = [flag for flag in shlex.split(flags) if flag not in {"-MMD", "-MP"}]
         for header in sorted(Path(directory).rglob("*.hpp")):
             result = subprocess.run(

@@ -1,91 +1,130 @@
 /*
- * minios Phase 1 — S-Mode Trap Entry & Exit Assembly
+ * minios Phase 5 — Unified S-Mode & U-Mode Trap Entry/Exit (Linux sscratch convention)
  *
- * Compare with Linux: arch/riscv/kernel/entry.S (handle_exception / ret_from_exception)
+ * Invariant:
+ *   - While in S-Mode: sscratch == 0,       tp == PerCpu*
+ *   - While in U-Mode: sscratch == PerCpu*, tp == user_tp
  *
  * TrapFrame layout (288 bytes = 36 * 8, 16-byte aligned):
- *   offset   0 .. 248 : x0 .. x31  (regs[i] at i * 8; regs[2] = pre-trap sp)
+ *   offset   0 .. 248 : x0 .. x31  (regs[2] = saved sp, regs[4] = saved tp)
  *   offset 256 (32*8) : sstatus
  *   offset 264 (33*8) : sepc
  *   offset 272 (34*8) : stval
  *   offset 280 (35*8) : scause
  */
 
-.equ TF_SIZE,    288
-.equ TF_SSTATUS, 256
-.equ TF_SEPC,    264
-.equ TF_STVAL,   272
-.equ TF_SCAUSE,  280
+.equ TF_SIZE,          288
+.equ TF_SSTATUS,       256
+.equ TF_SEPC,          264
+.equ TF_STVAL,         272
+.equ TF_SCAUSE,        280
+
+.equ PERCPU_KERNEL_SP, 40
+.equ PERCPU_USER_SP,   48
+.equ SSTATUS_SPP_BIT,  0x100
 
 .section .text
-.align 2  /* RISC-V stvec Direct mode requires 4-byte alignment (low 2 bits = 00) */
+.align 2
 .global kernel_trap_entry
 kernel_trap_entry:
-    /* 1. Allocate TrapFrame on the current kernel stack */
-    addi sp, sp, -TF_SIZE
+    /* Swap tp and sscratch: non-zero result means we trapped from U-Mode! */
+    csrrw tp, sscratch, tp
+    bnez  tp, .Lfrom_user
 
-    /* 2. Save general-purpose registers x0, x1, x3..x31 */
-    sd x0,   0*8(sp)   /* zero */
-    sd x1,   1*8(sp)   /* ra */
-    /* x2 (sp) is saved right below after t0 (x5) is preserved */
-    sd x3,   3*8(sp)   /* gp */
-    sd x4,   4*8(sp)   /* tp (PerCpu pointer) */
-    sd x5,   5*8(sp)   /* t0 */
-    sd x6,   6*8(sp)   /* t1 */
-    sd x7,   7*8(sp)   /* t2 */
-    sd x8,   8*8(sp)   /* s0 / fp */
-    sd x9,   9*8(sp)   /* s1 */
-    sd x10, 10*8(sp)   /* a0 */
-    sd x11, 11*8(sp)   /* a1 */
-    sd x12, 12*8(sp)   /* a2 */
-    sd x13, 13*8(sp)   /* a3 */
-    sd x14, 14*8(sp)   /* a4 */
-    sd x15, 15*8(sp)   /* a5 */
-    sd x16, 16*8(sp)   /* a6 */
-    sd x17, 17*8(sp)   /* a7 */
-    sd x18, 18*8(sp)   /* s2 */
-    sd x19, 19*8(sp)   /* s3 */
-    sd x20, 20*8(sp)   /* s4 */
-    sd x21, 21*8(sp)   /* s5 */
-    sd x22, 22*8(sp)   /* s6 */
-    sd x23, 23*8(sp)   /* s7 */
-    sd x24, 24*8(sp)   /* s8 */
-    sd x25, 25*8(sp)   /* s9 */
-    sd x26, 26*8(sp)   /* s10 */
-    sd x27, 27*8(sp)   /* s11 */
-    sd x28, 28*8(sp)   /* t3 */
-    sd x29, 29*8(sp)   /* t4 */
-    sd x30, 30*8(sp)   /* t5 */
-    sd x31, 31*8(sp)   /* t6 */
+    /* --- Trapped from S-Mode --- */
+    /* Swap back so tp == PerCpu* and sscratch == 0 */
+    csrrw tp, sscratch, tp
+    addi  sp, sp, -TF_SIZE
+    sd    x5, 5*8(sp)        /* Save t0 before using it */
+    addi  x5, sp, TF_SIZE
+    sd    x5, 2*8(sp)        /* regs[2] = pre-trap kernel sp */
+    sd    tp, 4*8(sp)        /* regs[4] = kernel tp */
+    j     .Lsave_rest
 
-    /* Save pre-trap sp = sp + TF_SIZE into regs[2] using now-saved t0 */
-    addi t0, sp, TF_SIZE
-    sd t0, 2*8(sp)
+.Lfrom_user:
+    /* --- Trapped from U-Mode --- */
+    /* tp == PerCpu*, sscratch == user_tp, sp == user_sp */
+    sd    sp, PERCPU_USER_SP(tp)
+    ld    sp, PERCPU_KERNEL_SP(tp)
+    addi  sp, sp, -TF_SIZE
+    sd    x5, 5*8(sp)        /* Save user t0 */
+    ld    x5, PERCPU_USER_SP(tp)
+    sd    x5, 2*8(sp)        /* regs[2] = user sp */
+    csrrw x5, sscratch, zero /* x5 = user_tp; sscratch = 0 (now in S-Mode!) */
+    sd    x5, 4*8(sp)        /* regs[4] = user tp */
 
-    /* 3. Save S-Mode trap CSRs */
+.Lsave_rest:
+    sd x0,   0*8(sp)
+    sd x1,   1*8(sp)
+    sd x3,   3*8(sp)
+    /* x2, x4, x5 already saved above */
+    sd x6,   6*8(sp)
+    sd x7,   7*8(sp)
+    sd x8,   8*8(sp)
+    sd x9,   9*8(sp)
+    sd x10, 10*8(sp)
+    sd x11, 11*8(sp)
+    sd x12, 12*8(sp)
+    sd x13, 13*8(sp)
+    sd x14, 14*8(sp)
+    sd x15, 15*8(sp)
+    sd x16, 16*8(sp)
+    sd x17, 17*8(sp)
+    sd x18, 18*8(sp)
+    sd x19, 19*8(sp)
+    sd x20, 20*8(sp)
+    sd x21, 21*8(sp)
+    sd x22, 22*8(sp)
+    sd x23, 23*8(sp)
+    sd x24, 24*8(sp)
+    sd x25, 25*8(sp)
+    sd x26, 26*8(sp)
+    sd x27, 27*8(sp)
+    sd x28, 28*8(sp)
+    sd x29, 29*8(sp)
+    sd x30, 30*8(sp)
+    sd x31, 31*8(sp)
+
     csrr t0, sstatus
-    sd t0, TF_SSTATUS(sp)
+    sd   t0, TF_SSTATUS(sp)
     csrr t0, sepc
-    sd t0, TF_SEPC(sp)
+    sd   t0, TF_SEPC(sp)
     csrr t0, stval
-    sd t0, TF_STVAL(sp)
+    sd   t0, TF_STVAL(sp)
     csrr t0, scause
-    sd t0, TF_SCAUSE(sp)
+    sd   t0, TF_SCAUSE(sp)
 
-    /* 4. Dispatch into C++ handler: trap_dispatch(TrapFrame* tf) */
-    mv a0, sp
+    mv   a0, sp
     call trap_dispatch
 
-    /* 5. Restore sstatus and sepc BEFORE restoring t0 (handler may advance sepc) */
-    ld t0, TF_SSTATUS(sp)
-    csrw sstatus, t0
-    ld t0, TF_SEPC(sp)
-    csrw sepc, t0
+/*
+ * Common trap exit (also jumped to by ret_from_fork / enter_user_mode with sp = TrapFrame*)
+ */
+.global ret_from_trap
+ret_from_trap:
+    /* Disable interrupts while restoring TrapFrame and sscratch */
+    csrci sstatus, 2
 
-    /* 6. Restore general-purpose registers x1, x3..x31 */
+    ld   t0, TF_SSTATUS(sp)
+    csrw sstatus, t0
+    ld   t1, TF_SEPC(sp)
+    csrw sepc, t1
+
+    /* Check SPP bit (bit 8): 0 => returning to U-Mode, 1 => returning to S-Mode */
+    andi t0, t0, SSTATUS_SPP_BIT
+    bnez t0, .Lret_to_kernel
+
+    /* --- Returning to U-Mode --- */
+    /* Record kernel stack top in PerCpu->kernel_sp for the next U-Mode trap */
+    addi t0, sp, TF_SIZE
+    sd   t0, PERCPU_KERNEL_SP(tp)
+    /* Stash PerCpu* into sscratch so next U-Mode trap swaps it back into tp */
+    csrw sscratch, tp
+
+    /* Restore all user GPRs (restore sp LAST!) */
     ld x1,   1*8(sp)
     ld x3,   3*8(sp)
-    ld x4,   4*8(sp)
+    ld x4,   4*8(sp)   /* user tp */
     ld x5,   5*8(sp)
     ld x6,   6*8(sp)
     ld x7,   7*8(sp)
@@ -113,7 +152,50 @@ kernel_trap_entry:
     ld x29, 29*8(sp)
     ld x30, 30*8(sp)
     ld x31, 31*8(sp)
+    ld x2,   2*8(sp)   /* user sp */
+    sret
 
-    /* 7. Reclaim TrapFrame and return from S-Mode trap */
+.Lret_to_kernel:
+    /* --- Returning to S-Mode --- */
+    /* Keep sscratch = 0 and preserve kernel tp (x4) */
+    csrw sscratch, zero
+    ld x1,   1*8(sp)
+    ld x3,   3*8(sp)
+    ld x5,   5*8(sp)
+    ld x6,   6*8(sp)
+    ld x7,   7*8(sp)
+    ld x8,   8*8(sp)
+    ld x9,   9*8(sp)
+    ld x10, 10*8(sp)
+    ld x11, 11*8(sp)
+    ld x12, 12*8(sp)
+    ld x13, 13*8(sp)
+    ld x14, 14*8(sp)
+    ld x15, 15*8(sp)
+    ld x16, 16*8(sp)
+    ld x17, 17*8(sp)
+    ld x18, 18*8(sp)
+    ld x19, 19*8(sp)
+    ld x20, 20*8(sp)
+    ld x21, 21*8(sp)
+    ld x22, 22*8(sp)
+    ld x23, 23*8(sp)
+    ld x24, 24*8(sp)
+    ld x25, 25*8(sp)
+    ld x26, 26*8(sp)
+    ld x27, 27*8(sp)
+    ld x28, 28*8(sp)
+    ld x29, 29*8(sp)
+    ld x30, 30*8(sp)
+    ld x31, 31*8(sp)
     addi sp, sp, TF_SIZE
     sret
+
+/*
+ * Entry trampoline for newly spawned / forked user-mode processes.
+ * `sp` already points to the prepared TrapFrame at top of the child's kernel stack.
+ */
+.global ret_from_fork_trampoline
+ret_from_fork_trampoline:
+    call finish_task_switch_c
+    j    ret_from_trap

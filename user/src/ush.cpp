@@ -74,6 +74,7 @@ constexpr CmdMeta g_cmds[] = {
     {"stat", "stat <path>", "Display file inode, type, size & links"},
     {"df", "df", "Show minifs v3-ext4 Block Groups, Inodes & Extents"},
     {"free", "free", "Show Buddy, SLUB & Page Cache memory stats"},
+    {"vmstat", "vmstat", "Show Deep MM stats (LRU, rmap, zswap, HugePages, KASAN)"},
     {"ps", "ps", "List running / sleeping kernel & U-Mode tasks"},
     {"mounts", "mounts", "Show mounted VFS filesystems"},
     {"uname", "uname [-a]", "Print kernel version & architecture"},
@@ -975,6 +976,8 @@ bool exec_single(ParsedCmd& pc) {
         sysinfo(kSysinfoPs);
     } else if (ustrcmp(cmd, "free") == 0) {
         cmd_cat("/proc/meminfo");
+    } else if (ustrcmp(cmd, "vmstat") == 0) {
+        cmd_cat("/proc/vmstat");
     } else if (ustrcmp(cmd, "df") == 0) {
         cmd_df();
     } else if (ustrcmp(cmd, "mounts") == 0) {

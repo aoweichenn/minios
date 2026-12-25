@@ -69,13 +69,13 @@ void evict_one_lru_locked() {
             ++g_writebacks;
             g_pc_lock.unlock_irqrestore(true);
             ino->iops->write_page(ino, idx, reinterpret_cast<const void*>(pa));
-            mm::buddy::free_page(pa);
+            mm::buddy::put_page(pa);
             delete cp;
             (void)g_pc_lock.lock_irqsave();
             return;
         }
 
-        mm::buddy::free_page(cp->data_pa);
+        mm::buddy::put_page(cp->data_pa);
         delete cp;
         return;
     }
@@ -173,7 +173,7 @@ void release_page(CachedPage* cp) {
     if (cp->refcount > 0) {
         --cp->refcount;
         if (cp->refcount == 0 && cp->invalidated) {
-            mm::buddy::free_page(cp->data_pa);
+            mm::buddy::put_page(cp->data_pa);
             delete cp;
         }
     }
@@ -233,7 +233,7 @@ void invalidate_inode(Inode* inode) {
         cp->dirty = false;
         cp->invalidated = true;
         if (!cp->refcount) {
-            mm::buddy::free_page(cp->data_pa);
+            mm::buddy::put_page(cp->data_pa);
             delete cp;
         }
     }

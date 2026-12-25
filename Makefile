@@ -161,12 +161,12 @@ utm:
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p9
+test: test-p9 test-shell
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers test-host compdb
+test-all: build check-layers check-headers test-host compdb test-shell
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 .PHONY: test-host check-headers
@@ -175,6 +175,11 @@ check-headers:
 
 test-host:
 	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+
+.PHONY: test-shell
+test-shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_shell.py "$(BUILD_DIR)/interactive/kernel.elf"
 
 check-layers:
 	@$(PYTHON) scripts/check_layers.py
@@ -204,7 +209,7 @@ help:
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
-	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
+	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host / test-shell"
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Phase 0 串口验收条件。"""
 
+import re
+
 CHECKS = (
     ("[minios] booting on riscv64", "Kernel boot banner"),
     ("C++ global constructors: OK", "C++ .init_array execution"),
-    ("PerCpu bound via tp: hartid=0", "PerCpu tp binding"),
+    (re.compile(r"PerCpu bound via tp: hartid=([0-3]), cpu_index=\1,", re.MULTILINE), "PerCpu tp binding"),
     ("OpenSBI spec version:", "OpenSBI Base extension query"),
     ("DTB magic: 0xd00dfeed (valid)", "Device Tree Blob validation"),
     (".text   : 0x0000000080200000", "Kernel .text loaded at 0x80200000"),

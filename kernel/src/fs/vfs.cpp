@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/smp.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <fs/cowfs.hpp>
 #include <fs/journal.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
@@ -255,6 +256,31 @@ isize pc_file_read(File* file, void* buf, usize len) {
     usize done = 0;
     auto* dst = static_cast<u8*>(buf);
 
+    // Topic A4: O_DIRECT bypasses Page Cache and reads directly from backing
+    // store!
+    if ((file->flags & MINIOS_FS_OPEN_DIRECT_MASK) != 0 && ino->iops && ino->iops->read_page) {
+        paddr_t tmp_pa = mm::buddy::alloc_page(/*zeroed=*/true);
+        if (tmp_pa == 0) {
+            return -1;
+        }
+        while (done < to_read) {
+            u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+            usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
+            usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - page_off;
+            if (chunk > to_read - done) {
+                chunk = to_read - done;
+            }
+            if (!ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa))) {
+                break;
+            }
+            memcpy(dst + done, arch::direct_ptr<const u8>(tmp_pa) + page_off, chunk);
+            file->offset += chunk;
+            done += chunk;
+        }
+        mm::buddy::free_page(tmp_pa);
+        return static_cast<isize>(done);
+    }
+
     while (done < to_read) {
         u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
         usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
@@ -269,6 +295,17 @@ isize pc_file_read(File* file, void* buf, usize len) {
         }
         memcpy(dst + done, arch::direct_ptr<const u8>(cp->data_pa) + page_off, chunk);
         page_cache::release_page(cp);
+
+        // Topic A4: Sequential readahead window (1 -> 2 -> 4 pages prefetch)
+        if (page_idx != file->ra_last_page) {
+            if (file->ra_last_page != ~0ULL && page_idx == file->ra_last_page + 1) {
+                file->ra_window = (file->ra_window < 4) ? (file->ra_window == 0 ? 1 : file->ra_window * 2) : 4;
+                page_cache::readahead(ino, page_idx + 1, file->ra_window);
+            } else {
+                file->ra_window = 0;
+            }
+            file->ra_last_page = page_idx;
+        }
 
         file->offset += chunk;
         done += chunk;
@@ -871,6 +908,7 @@ void init() {
     KASSERT(mkdir("/lower"), "mkdir /lower failed");
     KASSERT(mkdir("/upper"), "mkdir /upper failed");
     KASSERT(mkdir("/overlay"), "mkdir /overlay failed");
+    KASSERT(mkdir("/cow"), "mkdir /cow failed");
 
     Superblock* proc_sb = create_procfs();
     KASSERT(mount("/proc", proc_sb), "Failed to mount /proc");
@@ -885,9 +923,13 @@ void init() {
     Superblock* ovl_sb = create_overlayfs("/lower", "/upper");
     KASSERT(ovl_sb != nullptr && mount("/overlay", ovl_sb), "Failed to mount /overlay");
 
+    // 5. Mount CoW Filesystem (Btrfs/ZFS-style snapshots & reflink) at "/cow"
+    Superblock* cow_sb = cowfs::create_cowfs();
+    KASSERT(cow_sb != nullptr && mount("/cow", cow_sb), "Failed to mount /cow");
+
     lib::kprintf(
         "[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), "
-        "/overlay (overlayfs)\n");
+        "/overlay (overlayfs), /cow (cowfs)\n");
 }
 
 static void test_vfs_limits() {
@@ -1265,6 +1307,66 @@ void run_phase6_selftests() {
         lib::kprintf(
             "[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): "
             "PASS\n");
+    }
+
+    // --- Topic A3: Copy-on-Write Filesystem (B-Tree + O(1) Snapshots +
+    // Reflink + Rollback) ---
+    cowfs::run_selftests();
+
+    // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window
+    // ---
+    {
+        const char* rapath = "/mnt/ra_direct_test.bin";
+        File* wf = open(rapath, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(wf != nullptr, "A4: create ra_direct_test.bin failed");
+        auto* wpage = new u8[mm::MINIOS_MM_PAGE_SIZE_BYTES];
+        for (usize p = 0; p < 4; ++p) {
+            memset(wpage, static_cast<i32>(0x41 + p), mm::MINIOS_MM_PAGE_SIZE_BYTES);
+            KASSERT(write(wf, wpage, mm::MINIOS_MM_PAGE_SIZE_BYTES) ==
+                        static_cast<isize>(mm::MINIOS_MM_PAGE_SIZE_BYTES),
+                    "A4: write page failed");
+        }
+        KASSERT(fsync(wf), "A4: fsync failed");
+        Inode* ino = wf->inode;
+        close(wf);
+
+        // Evict file pages from Page Cache so we test real cold O_DIRECT &
+        // sequential readahead!
+        page_cache::invalidate_inode(ino);
+
+        // 1. O_DIRECT read must bypass Page Cache completely (0 cache
+        // hits/misses added!)
+        PageCacheStats pc_before = page_cache::stats();
+        File* df = open(rapath, MINIOS_FS_OPEN_RDONLY_MODE | MINIOS_FS_OPEN_DIRECT_MASK);
+        KASSERT(df != nullptr, "A4: O_DIRECT open failed");
+        memset(wpage, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        KASSERT(read(df, wpage, mm::MINIOS_MM_PAGE_SIZE_BYTES) == static_cast<isize>(mm::MINIOS_MM_PAGE_SIZE_BYTES),
+                "A4: O_DIRECT read failed");
+        KASSERT(wpage[0] == 0x41 && wpage[4095] == 0x41, "A4: O_DIRECT read data mismatch!");
+        close(df);
+        PageCacheStats pc_after_direct = page_cache::stats();
+        KASSERT(pc_after_direct.misses == pc_before.misses && pc_after_direct.cached_pages == pc_before.cached_pages,
+                "A4: O_DIRECT must NOT pollute Page Cache!");
+
+        // 2. Normal sequential read triggers adaptive readahead window!
+        File* rf = open(rapath, MINIOS_FS_OPEN_RDONLY_MODE);
+        KASSERT(rf != nullptr, "A4: sequential read open failed");
+        for (usize p = 0; p < 4; ++p) {
+            KASSERT(read(rf, wpage, mm::MINIOS_MM_PAGE_SIZE_BYTES) == static_cast<isize>(mm::MINIOS_MM_PAGE_SIZE_BYTES),
+                    "A4: sequential read failed");
+            KASSERT(wpage[0] == static_cast<u8>(0x41 + p), "A4: sequential read data mismatch!");
+        }
+        close(rf);
+        PageCacheStats pc_after_ra = page_cache::stats();
+        KASSERT(pc_after_ra.readahead_pages > pc_after_direct.readahead_pages,
+                "A4: sequential readahead did not prefetch pages!");
+
+        delete[] wpage;
+        unlink(rapath);
+        lib::kprintf(
+            "[topic-a] A4 O_DIRECT (0 cache pollution) + Sequential "
+            "Readahead (prefetched=%lu pages): PASS\n",
+            pc_after_ra.readahead_pages - pc_after_direct.readahead_pages);
     }
 }
 

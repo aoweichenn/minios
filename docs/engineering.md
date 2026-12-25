@@ -75,3 +75,5 @@
 `make utm` 使用 Python 打包交互内核。已有 `build/minios.utm` 时会拒绝覆盖。用 `python3 scripts/make_utm.py build/second.utm` 创建另一个包。默认串口测试覆盖小容量镜像，不能代替 UTM 大容量实验。
 
 `make test-shell` 会等待交互提示符，发送 `echo uart-ok` 和 `poweroff`，检查回显和退出状态。
+
+`make test-lab` 会用 GDB 从 minios ELF 离线解析调试预设的断点。真实 Linux 内核对照实验还需另行提供 [Linux 镜像和符号](../linux-lab/README.md)。

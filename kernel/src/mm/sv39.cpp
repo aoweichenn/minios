@@ -54,10 +54,14 @@ u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
     return &pt->entries[vpn(va, target_level)];
 }
 
-void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_mega) {
+void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_large) {
     paddr_t addr = start;
     while (addr < end) {
-        if (allow_mega && (addr & (kMegapageSize - 1ULL)) == 0 && addr + kMegapageSize <= end) {
+        if (allow_large && (addr & (kGigapageSize - 1ULL)) == 0 && addr + kGigapageSize <= end) {
+            bool ok = map_gigapage(root, arch::direct_address(addr), addr, flags);
+            KASSERT(ok, "sv39::map_gigapage failed");
+            addr += kGigapageSize;
+        } else if (allow_large && (addr & (kMegapageSize - 1ULL)) == 0 && addr + kMegapageSize <= end) {
             bool ok = map_megapage(root, arch::direct_address(addr), addr, flags);
             KASSERT(ok, "sv39::map_megapage failed");
             addr += kMegapageSize;
@@ -162,6 +166,16 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     return true;
 }
 
+bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (kGigapageSize - 1ULL)) == 0, "gigapage VA must be 1 GiB aligned");
+    KASSERT((pa & (kGigapageSize - 1ULL)) == 0, "gigapage PA must be 1 GiB aligned");
+    if (root->entries[vpn(va, 2)] != 0) {
+        return false;
+    }
+    root->entries[vpn(va, 2)] = pa_to_pte(pa, flags | kPteV | kPteA | kPteD);
+    return true;
+}
+
 paddr_t unmap_page(PageTable* root, vaddr_t va) {
     u64* pte = walk(root, va, 0, /*alloc=*/false);
     if (!pte || (*pte & kPteV) == 0) {
@@ -258,6 +272,10 @@ void init_kernel_mapping(const dtb::SystemInfo& info) {
     //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
     map_direct_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, kPteR | kPteW, true);
     map_direct_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, kPteR | kPteW, false);
+    for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += kMegapageSize) {
+        map_megapage(g_kernel_root, kPciEcamVa + off, kPciEcamPa + off, kPteR | kPteW);
+        map_megapage(g_kernel_root, kPciMmioVa + off, kPciMmioPa + off, kPteR | kPteW);
+    }
 
     // 2. Kernel ELF sections with strict W^X permissions (4 KiB granularity):
     paddr_t text_start = arch::physical_address(__text_start);

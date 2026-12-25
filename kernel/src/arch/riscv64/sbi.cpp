@@ -62,6 +62,10 @@ bool probe_extension(u64 eid) {
     return ret.error == MINIOS_ARCH_SBI_SUCCESS_CODE && ret.value != 0;
 }
 
+Ret set_timer(u64 stime_value) {
+    return call(MINIOS_ARCH_SBI_TIME_EID, 0, stime_value);
+}
+
 [[noreturn]] void shutdown(bool system_failure) {
     u64 reason = system_failure ? MINIOS_ARCH_SBI_SYSFAIL_REASON : MINIOS_ARCH_SBI_NONE_REASON;
     call(MINIOS_ARCH_SBI_SRST_EID, 0, MINIOS_ARCH_SBI_SHUTDOWN_TYPE, reason);

@@ -49,6 +49,10 @@ u64 get_impl_id();
 const char* impl_name(u64 impl_id);
 bool probe_extension(u64 eid);
 
+// Program the next S-Mode timer interrupt at absolute `time` counter value `stime_value`.
+// Also clears any currently pending Supervisor Timer Interrupt (STIP).
+Ret set_timer(u64 stime_value);
+
 [[noreturn]] void shutdown(bool system_failure = false);
 [[noreturn]] void reboot();
 

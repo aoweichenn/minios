@@ -66,6 +66,8 @@ CXX_SRCS := \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
+	kernel/src/fs/pipe.cpp \
+	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/init/kmain.cpp
@@ -133,10 +135,10 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5 6 7
+PHASES := 0 1 2 3 4 5 6 7 8
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p7
+test: test-p8
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -173,7 +175,7 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 7"
+	@echo "make test       - Python 3 + QEMU, Phase 8"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"

@@ -1,4 +1,5 @@
 #include <arch/csr.hpp>
+#include <arch/percpu.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
@@ -11,6 +12,7 @@
 #include <mm/buddy.hpp>
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
 #include <net/net.hpp>
 #include <proc/elf.hpp>
 #include <proc/syscall.hpp>
@@ -193,6 +195,7 @@ bool do_execve(sched::Task* cur, arch::trap::TrapFrame* tf, const char* kpath, c
     // Atomically swap address space and activate new user Sv39 page table
     mm::MmStruct* old_mm = cur->mm;
     cur->mm = new_mm;
+    new_mm->cpu_mask.add(arch::current_cpu().cpu_index);
     arch::write_satp(mm::sv39::make_satp(new_mm->page_table));
     arch::sfence_vma();
     if (old_mm) {
@@ -702,6 +705,34 @@ void dispatch(arch::trap::TrapFrame* tf) {
             ret = mm::mm_munmap(cur->mm, a0, static_cast<usize>(a1)) ? 0 : -1;
             break;
         }
+        case MINIOS_PROC_SYSCALL_MPROTECT_NUMBER: {
+            ret = mm::mm_mprotect(cur->mm, a0, static_cast<usize>(a1), static_cast<u32>(a2)) ? 0 : -1;
+            break;
+        }
+        case MINIOS_PROC_SYSCALL_BRK_NUMBER: {
+            ret = static_cast<i64>(mm::mm_brk(cur->mm, a0));
+            break;
+        }
+        case MINIOS_PROC_SYSCALL_MMAP_FILE_NUMBER: {
+            // a0 = fd, a1 = offset, a2 = length, a3 = prot | (shared ? VM_SHARED :
+            // 0)
+            i32 fd = static_cast<i32>(a0);
+            fs::File* f = cur->fd_table ? cur->fd_table->get(fd) : nullptr;
+            if (!f) {
+                ret = -1;
+                break;
+            }
+            bool shared = (static_cast<u32>(a3) & mm::MINIOS_MM_VMA_SHARED_MASK) != 0;
+            vaddr_t mapped = mm::mm_mmap_file(cur->mm, f, a1, static_cast<usize>(a2), static_cast<u32>(a3), shared);
+            ret = mapped != 0 ? static_cast<i64>(mapped) : -1;
+            break;
+        }
+        case MINIOS_PROC_SYSCALL_MMAP_HUGE_NUMBER: {
+            // a0 = length, a1 = prot
+            vaddr_t mapped = mm::mm_mmap_huge(cur->mm, static_cast<usize>(a0), static_cast<u32>(a1));
+            ret = mapped != 0 ? static_cast<i64>(mapped) : -1;
+            break;
+        }
         case MINIOS_PROC_SYSCALL_SLEEP_NUMBER: {
             sched::sleep_ticks(a0);
             ret = 0;
@@ -812,6 +843,11 @@ void run_phase5_selftest() {
     u64 parent_cow = user_task->mm->cow_faults;
     i32 exit_code = sched::wait_pid(user_task->pid);
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    const auto scan = mm::vmscan::stats();
+    KASSERT(scan.swap_ins > 0 && scan.swap_used_slots == 0, "automatic swap readback or cleanup");
+    lib::kprintf("[reclaim] swap readback + release: PASS (in=%lu)\n", scan.swap_ins);
+#endif
     KASSERT(exit_code == 0, "Phase 5 U-Mode test exited with non-zero status!");
     KASSERT(parent_demand >= 7, "Expected stack + three sparse + one reused + two anonymous pages");
     KASSERT(parent_cow >= 1, "Expected >= 1 COW page fault on parent write after fork!");

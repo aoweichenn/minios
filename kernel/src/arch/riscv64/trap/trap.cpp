@@ -9,6 +9,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
@@ -164,6 +165,10 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                if (from_user && cur && cur->mm && !mm::vmscan::prepare_user_page()) {
+                    lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
+                    sched::exit_current(-9);
+                }
                 if (cur && cur->mm && mm::do_page_fault(cur->mm, tf->stval, tf->scause)) {
                     break;
                 }
@@ -199,6 +204,16 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     }
 
     --cpu.irq_depth;
+
+    // Deliver fatal OOM SIGKILL on return to U-Mode (Linux fatal_signal_pending
+    // check)
+    if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0 && cpu.irq_depth == 0) {
+        sched::Task* cur = sched::current();
+        if (cur && cur->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            lib::kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n", cur->pid, cur->name);
+            sched::exit_current(-9);
+        }
+    }
 
     // Preempt safely on exit of outermost interrupt if timer slice expired
     if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {

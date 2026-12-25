@@ -5,6 +5,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/vmscan.hpp>
 
 namespace fs::page_cache {
 
@@ -123,6 +124,7 @@ CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof) {
     }
 
     // Cache miss: allocate physical 4 KiB page and load from backing filesystem
+    mm::vmscan::notify_file_pressure();
     paddr_t pa = mm::buddy::alloc_page(/*zeroed=*/true);
     if (pa == 0) {
         return nullptr;
@@ -191,7 +193,7 @@ void release_page(CachedPage* cp) {
     if (cp->refcount > 0) {
         --cp->refcount;
         if (cp->refcount == 0 && cp->invalidated) {
-            mm::buddy::free_page(cp->data_pa);
+            mm::buddy::put_page(cp->data_pa);
             delete cp;
         }
     }
@@ -257,7 +259,7 @@ void invalidate_inode(Inode* inode) {
         cp->dirty = false;
         cp->invalidated = true;
         if (!cp->refcount) {
-            mm::buddy::free_page(cp->data_pa);
+            mm::buddy::put_page(cp->data_pa);
             delete cp;
         }
     }

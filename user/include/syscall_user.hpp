@@ -29,6 +29,10 @@ constexpr uint64_t MINIOS_USER_SYSCALL_UNLINK_NUMBER = 18;
 constexpr uint64_t MINIOS_USER_SYSCALL_READDIR_NUMBER = 19;
 constexpr uint64_t MINIOS_USER_SYSCALL_EXECVE_NUMBER = 20;
 constexpr uint64_t MINIOS_USER_SYSCALL_SYSINFO_NUMBER = 21;
+constexpr uint64_t MINIOS_USER_SYSCALL_MPROTECT_NUMBER = 22;
+constexpr uint64_t MINIOS_USER_SYSCALL_BRK_NUMBER = 23;
+constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_FILE_NUMBER = 24;
+constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_HUGE_NUMBER = 25;
 
 constexpr uint64_t MINIOS_USER_SYSINFO_PS_OP = 0;
 constexpr uint64_t MINIOS_USER_SYSINFO_DF_OP = 1;
@@ -47,6 +51,7 @@ constexpr uint64_t MINIOS_USER_SYSINFO_REBOOT_OP = 12;
 constexpr uint32_t MINIOS_USER_PROT_READ_MASK = 1U << 0;
 constexpr uint32_t MINIOS_USER_PROT_WRITE_MASK = 1U << 1;
 constexpr uint32_t MINIOS_USER_PROT_EXEC_MASK = 1U << 2;
+constexpr uint32_t MINIOS_USER_MAP_SHARED_MASK = 1U << 4;
 
 // Must match kernel/include/fs/vfs.hpp (Linux-compatible open flags &
 // InodeType)
@@ -201,6 +206,21 @@ inline void* mmap(void* hint, size_t len, uint32_t prot) {
 }
 inline int64_t munmap(void* addr, size_t len) {
     return syscall3(MINIOS_USER_SYSCALL_MUNMAP_NUMBER, reinterpret_cast<uint64_t>(addr), len);
+}
+inline int64_t mprotect(void* addr, size_t len, uint32_t prot) {
+    return syscall3(MINIOS_USER_SYSCALL_MPROTECT_NUMBER, reinterpret_cast<uint64_t>(addr), len, prot);
+}
+inline void* brk(void* addr) {
+    int64_t r = syscall3(MINIOS_USER_SYSCALL_BRK_NUMBER, reinterpret_cast<uint64_t>(addr));
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
+}
+inline void* mmap_file(int32_t fd, uint64_t offset, size_t len, uint32_t prot) {
+    int64_t r = syscall4(MINIOS_USER_SYSCALL_MMAP_FILE_NUMBER, static_cast<uint64_t>(fd), offset, len, prot);
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
+}
+inline void* mmap_huge(size_t len, uint32_t prot) {
+    int64_t r = syscall3(MINIOS_USER_SYSCALL_MMAP_HUGE_NUMBER, len, prot);
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
 }
 inline void yield() {
     syscall3(MINIOS_USER_SYSCALL_YIELD_NUMBER);

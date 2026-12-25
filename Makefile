@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-15.img
-SHELL_IMG := $(BUILD_DIR)/disk-15.img
+RUN_IMG   := $(BUILD_DIR)/run-16.img
+SHELL_IMG := $(BUILD_DIR)/disk-16.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -65,6 +65,8 @@ CXX_SRCS := \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
+	kernel/src/mm/vmscan.cpp \
+	kernel/src/mm/kasan.cpp \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
@@ -200,6 +202,14 @@ endif
 test-vma:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/vma" VMA_BENCH=1 TIMEOUT_SEC=120 test-p5
 
+ifeq ($(RECLAIM_TEST),1)
+CXXFLAGS += -DMINIOS_MM_RECLAIM_TEST_ENABLED
+USER_CXXFLAGS += -DMINIOS_USER_RECLAIM_TEST_ENABLED
+endif
+.PHONY: test-reclaim
+test-reclaim:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/reclaim" MEM=128M RECLAIM_TEST=1 TIMEOUT_SEC=120 test-p5
+
 .PHONY: test-pressure
 test-pressure:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/pressure" MEM=128M MEMORY_PRESSURE=1 TIMEOUT_SEC=90 test-p5
@@ -261,6 +271,7 @@ endif
 help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
+	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"

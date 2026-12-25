@@ -10,6 +10,7 @@
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
+#include <mm/page.hpp>
 #include <mm/slub.hpp>
 #include <mm/sv39.hpp>
 #include <sync/percpu_counter.hpp>
@@ -26,6 +27,10 @@ namespace {
 lib::Atomic<u32> g_online_count{1};
 lib::Atomic<bool> g_cpu_online[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
 lib::Atomic<u64> g_ipi_counts[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
+lib::Atomic<u64> g_tlb_total_shootdowns{0};
+lib::Atomic<u64> g_tlb_targeted_shootdowns{0};
+lib::Atomic<u64> g_tlb_remote_ipis_sent{0};
+lib::Atomic<u64> g_tlb_remote_ipis_saved{0};
 
 // Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler
 // takes over
@@ -164,12 +169,39 @@ void broadcast_ipi() {
 }
 
 static void shootdown(const CpuSet<>* selected, vaddr_t start_va, u64 size) {
-    arch::sfence_vma();
-    send_groups(selected, [&](u64 bits, u64 base) { sbi::remote_sfence_vma(bits, base, start_va, size); });
+    if (size == mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        arch::sfence_vma_addr(start_va);
+    } else {
+        arch::sfence_vma();
+    }
+    const auto sent =
+        send_groups(selected, [&](u64 bits, u64 base) { sbi::remote_sfence_vma(bits, base, start_va, size); });
+    g_tlb_total_shootdowns.fetch_add(1);
+    g_tlb_remote_ipis_sent.fetch_add(sent);
+    if (selected) {
+        g_tlb_targeted_shootdowns.fetch_add(1);
+        const auto peers = online_cpus();
+        if (peers > sent + 1) {
+            g_tlb_remote_ipis_saved.fetch_add(peers - 1 - sent);
+        }
+    }
+}
+
+void tlb_shootdown_mask(const CpuSet<>& cpu_mask, vaddr_t start_va, u64 size) {
+    shootdown(&cpu_mask, start_va, size);
 }
 
 void tlb_shootdown_all(vaddr_t start_va, u64 size) {
     shootdown(nullptr, start_va, size);
+}
+
+TlbStats tlb_stats() {
+    return TlbStats{
+        .total_shootdowns = g_tlb_total_shootdowns.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
+        .targeted_shootdowns = g_tlb_targeted_shootdowns.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
+        .remote_ipis_sent = g_tlb_remote_ipis_sent.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
+        .remote_ipis_saved = g_tlb_remote_ipis_saved.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
+    };
 }
 
 void on_ipi() {

@@ -247,6 +247,37 @@ u32 put_page(paddr_t pa) {
     return prev - 1;
 }
 
+u32 put_huge_page(paddr_t pa) {
+    Page* page = pa_to_page(pa);
+    KASSERT(page != nullptr, "put_huge_page invalid physical address");
+    u32 prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    KASSERT(prev > 0, "put_huge_page refcount underflow");
+    if (prev == 1) {
+        page->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
+        free_pages(pa, 9);
+        return 0;
+    }
+    return prev - 1;
+}
+
+void split_compound_huge_page(paddr_t pa) {
+    Page* head = pa_to_page(pa);
+    KASSERT(head != nullptr, "split_compound_huge_page invalid pa");
+    arch::IrqGuard irq_guard;
+    g_lock.lock();
+    u32 refs = head->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (refs == 0) {
+        refs = 1;
+    }
+    for (usize i = 0; i < 512; ++i) {
+        Page* p = head + i;
+        p->order = 0;
+        p->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
+        p->refcount.store(refs, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    }
+    g_lock.unlock();
+}
+
 paddr_t ram_base() {
     return g_ram_base;
 }

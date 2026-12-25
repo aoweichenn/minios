@@ -74,6 +74,35 @@ extern "C" [[noreturn]] void _start() {
     }
     user::puts("[limits] sparse 4 GiB, hole and zero reuse: PASS\n");
 
+#ifdef MINIOS_USER_RECLAIM_TEST_ENABLED
+    // 单独的子进程消耗实际物理页，测试结束后父进程继续做写时复制和退出检查。
+    const auto consumer = user::fork();
+    if (consumer == 0) {
+        constexpr uint64_t MINIOS_USER_RECLAIM_TEST_BYTES = 160ULL << 20;
+        auto* const data = static_cast<volatile uint64_t*>(
+            user::mmap(nullptr, MINIOS_USER_RECLAIM_TEST_BYTES, MINIOS_USER_TEST_RW_MASK));
+        if (!data) {
+            user::exit(80);
+        }
+        for (uint64_t offset = 0; offset < MINIOS_USER_RECLAIM_TEST_BYTES; offset += MINIOS_USER_TEST_PAGE_BYTES) {
+            data[offset / sizeof(uint64_t)] = offset + 1;
+            // 定期读回老页，覆盖回收后再次访问时的换入路径。
+            if (offset && offset % (1ULL << 20) == 0) {
+                for (uint64_t old = 0; old < offset; old += 64 * MINIOS_USER_TEST_PAGE_BYTES) {
+                    if (data[old / sizeof(uint64_t)] != old + 1) {
+                        user::exit(83);
+                    }
+                }
+            }
+        }
+        user::exit(81);
+    }
+    if (consumer < 0 || user::wait(consumer) != -9) {
+        user::exit(82);
+    }
+    user::puts("[reclaim] OOM child reaped, parent alive: PASS\n");
+#endif
+
 #ifdef MINIOS_USER_TEST_PRESSURE_ENABLED
     // 在 128 MiB RAM 上反复触及 80 MiB 的每一页。两端写入不同的模式以发现页别名。
     constexpr uint64_t MINIOS_USER_TEST_STRESS_BYTES = 80ULL << 20;

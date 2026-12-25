@@ -22,6 +22,14 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
 )
 
 
+if os.getenv("RECLAIM_TEST") == "1":
+    MINIOS_TEST_PHASE_BOOT_CHECKS += (
+        ("[reclaim] OOM child reaped, parent alive: PASS", "bounded OOM"),
+        ("[reclaim] swap readback + release: PASS", "swap readback and cleanup"),
+        ("[reclaim] direct swap: PASS", "direct reclaim"),
+        ("[reclaim] background dirty readback: PASS", "background reclaim"),
+    )
+
 if os.getenv("VMA_BENCH") == "1":
     MINIOS_TEST_PHASE_BOOT_CHECKS += tuple(
         (f"[vma-bench] n={count} insert=", f"{count} VMA timings") for count in (64, 1024, 16384)

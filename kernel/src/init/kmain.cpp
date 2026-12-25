@@ -17,6 +17,7 @@
 #include <lib/panic.hpp>
 #include <lib/types.hpp>
 #include <mm/mm.hpp>
+#include <mm/vmscan.hpp>
 #include <net/net.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
@@ -246,6 +247,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Phase 4: Start Multi-Core EEVDF/CFS Scheduler & run scheduler tests
     sched::init();
     sched::run_selftests();
+    mm::vmscan::start_reclaimer();
 
     // Phase 5: Load real RISC-V ELF64 U-Mode program, test Syscalls / Demand
     // Paging / COW fork
@@ -255,7 +257,11 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // OverlayFS, install /bin U-Mode ELF64 binaries & test
     fs::init();
     proc::syscall::install_user_binaries();
+    mm::run_deep_mm_selftests();
     fs::run_phase6_selftests();
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    mm::vmscan::test_pressure();
+#endif
 
     // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD
     // Sockets & test

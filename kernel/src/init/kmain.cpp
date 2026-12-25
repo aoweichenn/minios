@@ -10,6 +10,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/types.hpp>
+#include <mm/mm.hpp>
 
 // Linker symbols exported by kernel/src/arch/riscv64/kernel.ld
 extern "C" {
@@ -185,7 +186,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, 0, boot_stack_top);
 
     lib::kprintf("============================================================\n");
-    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 1)\n");
+    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 2)\n");
     lib::kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::kExpectedMagic) {
@@ -203,8 +204,12 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     inspect_dtb(dtb_pa);
     print_memory_layout();
 
-    // Run Phase 1 Lab self-tests
+    // Run Phase 1 self-tests (Trap / Timer / Backtrace)
     run_phase1_selftest(hartid);
+
+    // Phase 2: Initialize DTB + Buddy + Sv39 Paging + Per-CPU SLUB & run self-tests
+    mm::init(dtb_pa);
+    mm::run_selftests();
 
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

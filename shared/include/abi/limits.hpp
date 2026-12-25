@@ -14,4 +14,8 @@ constexpr uint64_t kNameBytes = kNameMax + 1;
 constexpr uint64_t kPathBytes = 4096;
 constexpr uint64_t kOpenFiles = 1024;
 
+// 课程命令行和 execve 共用的参数预算，包括字符串末尾的零字节。
+constexpr uint64_t kArgumentBytes = 4096;
+constexpr uint64_t kMaxArgs = 128;
+
 }  // namespace abi

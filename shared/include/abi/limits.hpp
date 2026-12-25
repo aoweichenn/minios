@@ -15,4 +15,8 @@ constexpr uint64_t MINIOS_ABI_FILE_NAME_BYTES = MINIOS_ABI_FILE_NAME_LIMIT + 1;
 constexpr uint64_t MINIOS_ABI_FILE_PATH_BYTES = 4096;
 constexpr uint64_t MINIOS_ABI_FILE_OPEN_LIMIT = 1024;
 
+// 课程命令行和 execve 共用的参数预算，包括字符串末尾的零字节。
+constexpr uint64_t MINIOS_ABI_EXEC_ARGUMENT_BYTES = 4096;
+constexpr uint64_t MINIOS_ABI_EXEC_ARG_LIMIT = 128;
+
 }  // namespace abi

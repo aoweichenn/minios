@@ -1,0 +1,53 @@
+#pragma once
+
+#include <lib/types.hpp>
+
+namespace bpf {
+
+// Mini eBPF ISA (analogous to Linux eBPF VM + static verifier in kernel/src/bpf/)
+enum Op : u8 {
+    MINIOS_BPF_VM_MOV_IMM_OPCODE = 0x01,  // R[dst] = imm
+    MINIOS_BPF_VM_MOV_REG_OPCODE = 0x02,  // R[dst] = R[src]
+    MINIOS_BPF_VM_ADD_IMM_OPCODE = 0x03,  // R[dst] += imm
+    MINIOS_BPF_VM_ADD_REG_OPCODE = 0x04,  // R[dst] += R[src]
+    MINIOS_BPF_VM_SUB_REG_OPCODE = 0x05,  // R[dst] -= R[src]
+    MINIOS_BPF_VM_RSH_IMM_OPCODE = 0x06,  // R[dst] >>= imm
+    MINIOS_BPF_VM_AND_IMM_OPCODE = 0x07,  // R[dst] &= imm
+    MINIOS_BPF_VM_MAP_INC_OPCODE = 0x10,  // bpf_map[R[dst] & 63]++
+    MINIOS_BPF_VM_JGT_IMM_OPCODE = 0x20,  // if (R[dst] > imm) pc += off (forward-only!)
+    MINIOS_BPF_VM_JMP_OPCODE = 0x21,      // pc += off (forward-only!)
+    MINIOS_BPF_VM_EXIT_OPCODE = 0xFF,     // return R[0]
+};
+
+struct Insn {
+    u8 op;
+    u8 dst;
+    u8 src;
+    i16 off;
+    u64 imm;
+};
+
+constexpr usize MINIOS_BPF_PROGRAM_INSN_LIMIT = 4096;
+constexpr usize MINIOS_BPF_VM_REGISTER_COUNT = 8;
+constexpr usize MINIOS_BPF_MAP_ENTRY_LIMIT = 64;
+
+struct VerifyResult {
+    bool ok = false;
+    const char* reason = "ok";
+};
+
+// Static safety verifier: guarantees DAG termination (no backward jumps), valid registers,
+// no uninitialized register reads, and explicit EXIT!
+VerifyResult verify(const Insn* prog, usize len);
+
+// Execute a verified mini-eBPF program with context argument in R1, returning R0.
+u64 exec(const Insn* prog, usize len, u64 ctx_arg);
+
+// BPF Map introspection
+void map_clear();
+u64 map_get(usize key);
+
+// Phase 9 mini-eBPF Verifier + VM + Latency Histogram Map self-test
+void run_phase9_bpf_tests();
+
+}  // namespace bpf

@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-10.img
-SHELL_IMG := $(BUILD_DIR)/disk-10.img
+RUN_IMG   := $(BUILD_DIR)/run-11.img
+SHELL_IMG := $(BUILD_DIR)/disk-11.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin

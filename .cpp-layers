@@ -17,3 +17,4 @@ source-7	7	kernel/src/init	-
 user-api	0	user/include	syscall_user.hpp
 user-source	1	user/src	-
 abi	0	shared/include/abi	abi/
+shared	1	shared/src	-

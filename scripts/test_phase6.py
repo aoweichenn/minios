@@ -13,7 +13,7 @@ def prepare_recovery(disk, command, timeout_sec):
         page = bytearray(image.read(block_bytes))
         page[-8:] = b"wal-test"
         _, _, seq = struct.unpack("<IIQ", image.read(16))
-        header = struct.pack("<IIQ8Q", 0x54584844, 1, seq, *([0] * 8))
+        header = struct.pack("<IIQ16Q", 0x54584844, 1, seq, *([0] * 16))
         commit = struct.pack("<IIQII", 0x5458434D, zlib.crc32(header + page), seq, 1, 0)
         image.seek(2 * block_bytes)
         image.write(header.ljust(block_bytes, b"\0") + page + commit.ljust(block_bytes, b"\0"))

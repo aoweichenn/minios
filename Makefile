@@ -19,13 +19,10 @@ BUILD_DIR := build
 KERNEL_ELF := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN := $(BUILD_DIR)/kernel.bin
 KERNEL_ASM := $(BUILD_DIR)/kernel.asm
-LINKER_SCRIPT := kernel/arch/riscv64/kernel.ld
+LINKER_SCRIPT := kernel/src/arch/riscv64/kernel.ld
 
 # Include paths
-INCLUDES := \
-	-Ikernel/arch/riscv64/include \
-	-Ikernel/drivers/include \
-	-Ikernel/lib/include
+INCLUDES := -Ikernel/include
 
 # Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
 TARGET_FLAGS := \
@@ -65,14 +62,14 @@ LDFLAGS := \
 
 # Source files (ordered explicitly for clarity as phases grow)
 ASM_SRCS := \
-	kernel/arch/riscv64/boot/entry.S
+	kernel/src/arch/riscv64/boot/entry.S
 
 CXX_SRCS := \
-	kernel/arch/riscv64/sbi.cpp \
-	kernel/drivers/uart.cpp \
-	kernel/lib/string.cpp \
-	kernel/lib/kprintf.cpp \
-	kernel/init/kmain.cpp
+	kernel/src/arch/riscv64/sbi.cpp \
+	kernel/src/drivers/uart.cpp \
+	kernel/src/lib/string.cpp \
+	kernel/src/lib/kprintf.cpp \
+	kernel/src/init/kmain.cpp
 
 OBJS := \
 	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

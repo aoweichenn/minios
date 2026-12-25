@@ -1,5 +1,6 @@
 #include <arch/csr.hpp>
 #include <arch/percpu.hpp>
+#include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <arch/trap.hpp>
 #include <drivers/plic.hpp>
@@ -110,6 +111,10 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
 
     if (is_irq) {
         switch (code) {
+            case MINIOS_ARCH_IRQ_SOFTWARE_CODE: {
+                arch::smp::on_ipi();
+                break;
+            }
             case MINIOS_ARCH_IRQ_TIMER_CODE: {
                 arch::timer::on_tick();
                 break;

@@ -1,7 +1,9 @@
 #pragma once
 
 // RV64 的默认配置为 64 核。汇编栈和 C++ 每核数组共用这个上限。
+#ifndef MINIOS_ARCH_SMP_HART_LIMIT
 #define MINIOS_ARCH_SMP_HART_LIMIT 64
+#endif
 
 #ifndef __ASSEMBLER__
 #include <lib/types.hpp>

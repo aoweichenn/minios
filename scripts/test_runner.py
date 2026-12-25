@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import qemu_test as runner
 from check_constants import MINIOS_TEST_CONSTANT_NAME_PATTERN, source_names
+from disk import MINIOS_TEST_DISK_DEFAULT_MIB, MINIOS_TEST_DISK_MIB_BYTES, create_disk
 
 
 class TestConstantNames(unittest.TestCase):
@@ -64,6 +65,31 @@ class TestRunner(unittest.TestCase):
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
 
+    def test_make_image_paths(self):
+        # 直接读取 Make 展开后的值，避免立即展开时 BUILD_DIR 尚未赋值。
+        env = {k: v for k, v in os.environ.items()
+               if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "BUILD_DIR", "INTERACTIVE"}}
+        for directory in ("build", "build/sandbox"):
+            options = [] if directory == "build" else [f"BUILD_DIR={directory}"]
+            output = subprocess.check_output([
+                "make", "-s", "--no-print-directory", "--eval",
+                "show-images:;@echo $(RUN_IMG) $(SHELL_IMG)", "show-images", *options,
+            ], cwd=Path(__file__).resolve().parents[1], env=env, text=True)
+            expected = [f"{directory}/run-{runner.MINIOS_TEST_COURSE_LESSON_ID:02}.img"]
+            if runner.MINIOS_TEST_COURSE_LESSON_ID >= 9:
+                expected.append(f"{directory}/disk-{runner.MINIOS_TEST_COURSE_LESSON_ID:02}.img")
+            self.assertEqual(output.split(), expected)
+
+    def test_sparse_disk_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp) / "disk.img"
+            create_disk(disk, 128)
+            self.assertEqual(disk.stat().st_size, 128 * MINIOS_TEST_DISK_MIB_BYTES)
+            disk.write_bytes(b"saved")
+            with self.assertRaises(FileExistsError):
+                create_disk(disk, 128)
+            self.assertEqual(disk.read_bytes(), b"saved")
+
     def test_same_second_lesson_switch(self):
         # 两个分支的 lesson.py 字节数相同，Git 也可能在同一秒更新文件。
         with tempfile.TemporaryDirectory() as tmp:
@@ -112,7 +138,8 @@ class TestRunner(unittest.TestCase):
             self.assertTrue(disk.is_file())
             disks.append(disk)
             if len(disks) == 1:
-                self.assertEqual(disk.stat().st_size, 4 * 1024 * 1024)
+                size_mib = int(os.getenv("DISK_MIB") or MINIOS_TEST_DISK_DEFAULT_MIB)
+                self.assertEqual(disk.stat().st_size, size_mib * MINIOS_TEST_DISK_MIB_BYTES)
                 disk.write_bytes(b"read")
                 return subprocess.CompletedProcess(args, 0, b"write")
             return subprocess.CompletedProcess(args, 0, disk.read_bytes())

@@ -11,6 +11,8 @@ import tempfile
 from importlib import import_module
 from pathlib import Path
 
+from disk import create_disk
+
 
 def load_lesson(path):
     # 直接读取源码，防止同一秒内切课时按时间戳复用旧课的 .pyc。
@@ -95,8 +97,7 @@ def run(kernel, timeout_sec, phases):
     with tempfile.TemporaryDirectory(prefix="kernel-test-") as directory:
         disk = Path(directory) / "disk.img"
         if MINIOS_TEST_COURSE_LESSON_ID >= 6:
-            with disk.open("xb") as image:
-                image.truncate(4 * 1024 * 1024)
+            create_disk(disk)
         command = qemu_command(kernel, disk)
         print(f"[TEST] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} Phase {phases} boot 1", flush=True)
         if not boot(command, timeout_sec, checks):

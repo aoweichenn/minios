@@ -19,6 +19,7 @@ QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=r
 endif
 GDB_PORT  ?= 1234
 BUILD_DIR ?= build
+RUN_IMG   := $(BUILD_DIR)/run-06.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -30,7 +31,7 @@ INCLUDES     := -Ikernel/include -Ishared/include
 CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
 	-fcheck-new -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
 	-fno-pie -fno-stack-protector -fno-omit-frame-pointer \
-	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -g -O2 -MMD -MP
+	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -Wframe-larger-than=2048 -g -O2 -MMD -MP
 ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
 LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
 
@@ -49,6 +50,7 @@ CXX_SRCS := \
 	kernel/src/arch/riscv64/trap/timer.cpp \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/drivers/plic.cpp \
+	kernel/src/drivers/virtio_blk.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
@@ -62,6 +64,13 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/syscall.cpp \
+	kernel/src/fs/page_cache.cpp \
+	kernel/src/fs/journal.cpp \
+	kernel/src/fs/vfs.cpp \
+	kernel/src/fs/tmpfs.cpp \
+	kernel/src/fs/procfs.cpp \
+	kernel/src/fs/minifs.cpp \
+	kernel/src/fs/overlayfs.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -108,10 +117,17 @@ $(BUILD_DIR)/%.o: %.cpp Makefile
 
 QEMU_FLAGS := $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
 
-run: build
+# 交互调试使用单独的磁盘。自动测试始终使用临时磁盘。
+$(RUN_IMG):
+	@mkdir -p $(dir $@)
+	@$(PYTHON) scripts/disk.py "$@"
+
+QEMU_FLAGS += -drive file=$(RUN_IMG),if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
+
+run: build $(RUN_IMG)
 	$(QEMU) $(QEMU_FLAGS)
 
-debug: build
+debug: build $(RUN_IMG)
 	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT)"
 	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
@@ -123,10 +139,10 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5
+PHASES := 0 1 2 3 4 5 6
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p5
+test: test-p6
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -178,7 +194,7 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 5"
+	@echo "make test       - Python 3 + QEMU, Phase 6"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"

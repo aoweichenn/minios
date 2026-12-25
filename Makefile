@@ -19,7 +19,7 @@ QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=r
 endif
 GDB_PORT  ?= 1234
 BUILD_DIR ?= build
-RUN_IMG   := $(BUILD_DIR)/run-07.img
+RUN_IMG   := $(BUILD_DIR)/run-08.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -72,6 +72,8 @@ CXX_SRCS := \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
+	kernel/src/fs/pipe.cpp \
+	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/init/kmain.cpp
@@ -143,10 +145,10 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5 6 7
+PHASES := 0 1 2 3 4 5 6 7 8
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p7
+test: test-p8
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -215,7 +217,7 @@ help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 7"
+	@echo "make test       - Python 3 + QEMU, Phase 8"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"

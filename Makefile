@@ -63,8 +63,10 @@ CXX_SRCS := \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
+	kernel/src/sync/pi_mutex.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
+	kernel/src/proc/container.cpp \
 	kernel/src/proc/syscall.cpp \
 	kernel/src/fs/page_cache.cpp \
 	kernel/src/fs/journal.cpp \

@@ -45,6 +45,7 @@ CXX_SRCS := \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/drivers/plic.cpp \
 	kernel/src/drivers/virtio_blk.cpp \
+	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
@@ -65,6 +66,8 @@ CXX_SRCS := \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
+	kernel/src/net/net.cpp \
+	kernel/src/net/tcp_socket.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -113,6 +116,7 @@ $(BUILD_DIR)/run.img:
 	@$(PYTHON) -c "from pathlib import Path; Path('$@').write_bytes(bytes(4*1024*1024))"
 
 QEMU_FLAGS += -drive file=$(BUILD_DIR)/run.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
+QEMU_FLAGS += -netdev user,id=net0 -device virtio-net-device,netdev=net0
 
 run: build $(BUILD_DIR)/run.img
 	$(QEMU) $(QEMU_FLAGS)
@@ -129,10 +133,10 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5 6
+PHASES := 0 1 2 3 4 5 6 7
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p6
+test: test-p7
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -169,7 +173,7 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 6"
+	@echo "make test       - Python 3 + QEMU, Phase 7"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"

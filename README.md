@@ -1,9 +1,9 @@
-# minios · 第 06 课
+# minios · 第 07 课
 
-四层 VFS、RCU-walk、Page Cache、持久化 minifs+WAL 与 OverlayFS
+网络协议栈与 BSD Socket（VirtIO-Net / SkBuff / ARP / IPv4 / ICMP / UDP / TCP）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-07`。 用 `git diff course/lesson-05..course/lesson-06 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-08`。 用 `git diff course/lesson-06..course/lesson-07 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。

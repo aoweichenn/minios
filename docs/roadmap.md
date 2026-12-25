@@ -34,10 +34,10 @@
 
 ### Stage III：文件系统、网络协议栈与高性能 I/O
 
-- [ ] **Phase 6A：VFS 核心骨架 + Dcache + 挂载树 + `tmpfs` / `/proc`**
+- [x] **Phase 6A：VFS 核心骨架 + Dcache + 挂载树 + `tmpfs` / `/proc`**
   - **实现内容**：`Superblock` / `Inode` / `Dentry` / `File` / `Mount` 四层抽象与跨文件系统挂载树、路径解析 (`path_lookup`)、Dcache 哈希表与 Negative Dentry、硬链接/符号链接、进程 FD 表、`tmpfs`、动态 `/proc/meminfo` 与 `/proc/stat`。
   - **对应 Linux 源码**：`fs/super.c`、`fs/inode.c`、`fs/dcache.c`、`fs/namei.c`、`fs/namespace.c`。
-- [ ] **Phase 6B：Page Cache + 持久化文件系统 (`minifs`)**
+- [x] **Phase 6B：Page Cache + 持久化文件系统 (`minifs`)**
   - **实现内容**：极简 VirtIO-Blk 薄壳驱动、Page Cache (`AddressSpace`) 统一 `read`/`write` 与 `mmap` 缓存一致性、脏页标记与 `fsync` 刷盘、类 ext2 磁盘布局（Superblock + Inode/Block Bitmap + Direct/Indirect 块）、挂载 `disk.img` 持久化。
   - **对应 Linux 源码**：`mm/filemap.c`、`fs/ext2/`、`fs/buffer.c`、`drivers/block/virtio_blk.c`。
 - [ ] **Phase 7：网络协议栈与 BSD Socket**
@@ -57,13 +57,13 @@
 > 完成对应前置 Phase 后即可随时插拔实现，每项均配套量化 Benchmark 或故障注入验证。
 
 ### 专题 A：文件系统与存储深水区
-- [ ] **A1. WAL 预写日志与崩溃一致性**（前置：Phase 6B | 对标 `fs/jbd2/`）
+- [x] **A1. WAL 预写日志与崩溃一致性**（前置：Phase 6B | 对标 `fs/jbd2/`）
   - 环形 Journal、事务合并、两阶段刷盘屏障 + CRC32 `TxCommit`、Checkpoint 与开机 Replay、断电故障注入器 + `fsck` 100% 校验。
-- [ ] **A2. Dcache RCU-walk 无锁路径查找**（前置：Phase 3 + 6A | 对标 `fs/namei.c`）
+- [x] **A2. Dcache RCU-walk 无锁路径查找**（前置：Phase 3 + 6A | 对标 `fs/namei.c`）
   - `Dentry` `SeqLock` + RCU 哈希桶、无锁快速路径 `lookup_rcu_walk` + 退化 `unlazy_walk`、拓扑序目录锁消除 `rename` 死锁、4 核压测对比。
 - [ ] **A3. Copy-on-Write 文件系统与瞬时快照**（前置：Phase 6B | 对标 `fs/btrfs/`）
   - 简化 CoW B-Tree、双槽原子切换 `RootBlock`、$O(1)$ 零拷贝快照 (`snapshot`)、克隆 (`reflink`) 与一键回滚。
-- [ ] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
+- [x] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
   - `lowerdir` + `upperdir` + Copy-Up + Whiteout（Docker 镜像分层底层原理）；Page Cache 预读窗口与 `O_DIRECT` 绕过缓存对比。
 
 ### 专题 B：现代内存管理深水区

@@ -25,7 +25,7 @@ INCLUDES     := -Ikernel/include
 CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
 	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
 	-fno-pie -fno-stack-protector -fno-omit-frame-pointer \
-	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -g -O2 -MMD -MP
+	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -Wframe-larger-than=2048 -g -O2 -MMD -MP
 ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
 LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
 
@@ -44,6 +44,7 @@ CXX_SRCS := \
 	kernel/src/arch/riscv64/trap/timer.cpp \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/drivers/plic.cpp \
+	kernel/src/drivers/virtio_blk.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
@@ -57,6 +58,13 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/syscall.cpp \
+	kernel/src/fs/page_cache.cpp \
+	kernel/src/fs/journal.cpp \
+	kernel/src/fs/vfs.cpp \
+	kernel/src/fs/tmpfs.cpp \
+	kernel/src/fs/procfs.cpp \
+	kernel/src/fs/minifs.cpp \
+	kernel/src/fs/overlayfs.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -99,10 +107,17 @@ $(BUILD_DIR)/%.o: %.cpp Makefile
 
 QEMU_FLAGS := -machine virt -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
 
-run: build
+# 交互调试使用单独的磁盘。自动测试始终使用临时磁盘。
+$(BUILD_DIR)/run.img:
+	@mkdir -p $(dir $@)
+	@$(PYTHON) -c "from pathlib import Path; Path('$@').write_bytes(bytes(4*1024*1024))"
+
+QEMU_FLAGS += -drive file=$(BUILD_DIR)/run.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
+
+run: build $(BUILD_DIR)/run.img
 	$(QEMU) $(QEMU_FLAGS)
 
-debug: build
+debug: build $(BUILD_DIR)/run.img
 	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT)"
 	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
@@ -114,10 +129,10 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1 2 3 4 5
+PHASES := 0 1 2 3 4 5 6
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p5
+test: test-p6
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
@@ -154,7 +169,7 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 5"
+	@echo "make test       - Python 3 + QEMU, Phase 6"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"

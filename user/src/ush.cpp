@@ -90,6 +90,7 @@ constexpr CmdMeta MINIOS_USER_SHELL_BUILTIN_COMMAND_TABLE[] = {
     {"curl", "curl [-i|-I] [-o f] <url>", "Fetch HTTP/1.1 URL over reliable TCP"},
     {"httpd", "httpd [port]", "Start built-in kernel HTTP status server"},
     {"bpf", "bpf", "Show mini-eBPF histogram map with bar chart"},
+    {"run_container", "run_container [name] [mem_pg]", "Launch isolated container (PID NS=1 + OverlayFS + Cgroup v2)"},
     {"reboot", "reboot", "Cold reboot via OpenSBI SRST"},
     {"poweroff", "poweroff", "Clean shutdown via OpenSBI SRST"},
     {"exit", "exit", "Exit U-Mode shell"},
@@ -1126,6 +1127,17 @@ bool exec_single(ParsedCmd& pc) {
         sysinfo(MINIOS_USER_SYSINFO_HTTPD_OP, static_cast<uint64_t>(port));
     } else if (ustrcmp(cmd, "bpf") == 0) {
         cmd_bpf();
+    } else if (ustrcmp(cmd, "run_container") == 0) {
+        const char* name = (pc.argc >= 2) ? pc.argv[1] : "box0";
+        uint64_t mem_pg = (pc.argc >= 3) ? parse_uint(pc.argv[2], 16) : 16;
+        int64_t r = sysinfo(MINIOS_USER_SYSINFO_CONTAINER_OP, reinterpret_cast<uint64_t>(name), mem_pg, 20);
+        if (r == 0) {
+            uprintf("%s[ush] Container '%s' completed cleanly.%s\n", MINIOS_USER_SHELL_ANSI_GREEN_CODE, name,
+                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        } else {
+            uprintf("%s[ush] Container '%s' failed!%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, name,
+                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        }
     } else if (ustrcmp(cmd, "reboot") == 0) {
         uprintf("%s[ush] Rebooting via OpenSBI SRST...%s\n", MINIOS_USER_SHELL_ANSI_YELLOW_CODE,
                 MINIOS_USER_SHELL_ANSI_RESET_CODE);

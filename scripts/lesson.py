@@ -2,7 +2,7 @@
 
 import re
 
-MINIOS_TEST_COURSE_LESSON_ID = 17
+MINIOS_TEST_COURSE_LESSON_ID = 18
 MINIOS_TEST_COURSE_EXTRA_CHECKS = (
     ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
     (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),
@@ -16,4 +16,7 @@ MINIOS_TEST_COURSE_EXTRA_CHECKS = (
     (re.compile(r"^\[deep-mm\] B3 Mini-KASAN .*: PASS", re.MULTILINE), "Mini-KASAN"),
     (re.compile(r"^\[topic-a\] A3 CoW FS .*: PASS", re.MULTILINE), "Snapshots & reflinks"),
     (re.compile(r"^\[topic-a\] A4 O_DIRECT .*: PASS", re.MULTILINE), "Direct I/O & readahead"),
+    (re.compile(r"^\[topic-c\] C1 EEVDF .*: PASS", re.MULTILINE), "EEVDF & priority inheritance"),
+    (re.compile(r"^\[topic-c\] C2 MCS .*: PASS", re.MULTILINE), "MCS & MPMC"),
+    (re.compile(r"^\[topic-c\] C3 Container .*: PASS", re.MULTILINE), "Namespaces & cgroups"),
 )

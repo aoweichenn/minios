@@ -8,6 +8,7 @@
 #include <mm/kasan.hpp>
 #include <mm/slub.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 
 namespace fs {
@@ -19,7 +20,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_MEM_INFO_KIND = 1,
     MINIOS_FS_PROCFS_STAT_KIND = 2,
     MINIOS_FS_PROCFS_MOUNTS_KIND = 3,
-    MINIOS_FS_PROCFS_VM_STAT_KIND = 4
+    MINIOS_FS_PROCFS_VM_STAT_KIND = 4,
+    MINIOS_FS_PROCFS_CGROUPS_KIND = 5
 };
 
 isize proc_read(File* file, void* buf, usize len) {
@@ -99,6 +101,8 @@ isize proc_read(File* file, void* buf, usize len) {
                                bs.free_blocks[1], bs.free_blocks[2], bs.free_blocks[3], bs.free_blocks[4],
                                bs.free_blocks[5], bs.free_blocks[6], bs.free_blocks[7], bs.free_blocks[8],
                                bs.free_blocks[9], bs.free_blocks[10]);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CGROUPS_KIND) {
+        total = proc::container::format_proc_cgroups(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
 
     if (file->offset >= total) {
@@ -136,6 +140,7 @@ Inode* g_proc_meminfo = nullptr;
 Inode* g_proc_stat = nullptr;
 Inode* g_proc_mounts = nullptr;
 Inode* g_proc_vmstat = nullptr;
+Inode* g_proc_cgroups = nullptr;
 
 Inode* proc_lookup(Inode* dir, const char* name) {
     (void)dir;
@@ -151,12 +156,15 @@ Inode* proc_lookup(Inode* dir, const char* name) {
     if (strcmp(name, "vmstat") == 0) {
         return g_proc_vmstat;
     }
+    if (strcmp(name, "cgroups") == 0) {
+        return g_proc_cgroups;
+    }
     return nullptr;
 }
 
 usize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries) {
-    const char* names[4] = {"meminfo", "stat", "mounts", "vmstat"};
-    usize n = max_entries < 4 ? max_entries : 4;
+    const char* names[5] = {"meminfo", "stat", "mounts", "vmstat", "cgroups"};
+    usize n = max_entries < 5 ? max_entries : 5;
     for (usize i = 0; i < n; ++i) {
         strncpy(out[i].name, names[i], sizeof(out[i].name) - 1);
         out[i].ino = 100 + i;
@@ -181,6 +189,7 @@ Superblock* create_procfs() {
     g_proc_stat = make_proc_file(sb, 101, ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND);
     g_proc_mounts = make_proc_file(sb, 102, ProcEntryKind::MINIOS_FS_PROCFS_MOUNTS_KIND);
     g_proc_vmstat = make_proc_file(sb, 103, ProcEntryKind::MINIOS_FS_PROCFS_VM_STAT_KIND);
+    g_proc_cgroups = make_proc_file(sb, 104, ProcEntryKind::MINIOS_FS_PROCFS_CGROUPS_KIND);
 
     auto* root_ino = new Inode();
     root_ino->ino = 99;

@@ -19,6 +19,7 @@
 #include <mm/mm.hpp>
 #include <mm/vmscan.hpp>
 #include <net/net.hpp>
+#include <proc/container.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <shell/shell.hpp>
@@ -254,14 +255,17 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     proc::syscall::run_phase5_selftest();
 
     // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs,
-    // OverlayFS, install /bin U-Mode ELF64 binaries & test
+    // OverlayFS, CoW FS, Container Engine, install /bin U-Mode ELF64 binaries &
+    // test
     fs::init();
+    proc::container::init();
     proc::syscall::install_user_binaries();
     mm::run_deep_mm_selftests();
     fs::run_phase6_selftests();
 #ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
     mm::vmscan::test_pressure();
 #endif
+    proc::container::run_selftests();
 
     // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD
     // Sockets & test

@@ -47,6 +47,7 @@ constexpr uint64_t MINIOS_USER_SYSINFO_BPF_GET_OP = 9;
 constexpr uint64_t MINIOS_USER_SYSINFO_UPTIME_OP = 10;
 constexpr uint64_t MINIOS_USER_SYSINFO_POWEROFF_OP = 11;
 constexpr uint64_t MINIOS_USER_SYSINFO_REBOOT_OP = 12;
+constexpr uint64_t MINIOS_USER_SYSINFO_CONTAINER_OP = 13;
 
 constexpr uint32_t MINIOS_USER_PROT_READ_MASK = 1U << 0;
 constexpr uint32_t MINIOS_USER_PROT_WRITE_MASK = 1U << 1;

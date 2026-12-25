@@ -27,6 +27,10 @@ constexpr uint64_t kSysUnlink = 18;
 constexpr uint64_t kSysReaddir = 19;
 constexpr uint64_t kSysExecve = 20;
 constexpr uint64_t kSysSysinfo = 21;
+constexpr uint64_t kSysMprotect = 22;
+constexpr uint64_t kSysBrk = 23;
+constexpr uint64_t kSysMmapFile = 24;
+constexpr uint64_t kSysMmapHuge = 25;
 
 constexpr uint64_t kSysinfoPs = 0;
 constexpr uint64_t kSysinfoDf = 1;
@@ -45,6 +49,7 @@ constexpr uint64_t kSysinfoReboot = 12;
 constexpr uint32_t kProtRead = 1U << 0;
 constexpr uint32_t kProtWrite = 1U << 1;
 constexpr uint32_t kProtExec = 1U << 2;
+constexpr uint32_t kMapShared = 1U << 4;
 
 // Must match kernel/include/fs/vfs.hpp (Linux-compatible open flags &
 // InodeType)
@@ -203,6 +208,21 @@ inline void* mmap(void* hint, size_t len, uint32_t prot) {
 }
 inline int64_t munmap(void* addr, size_t len) {
     return syscall3(kSysMunmap, reinterpret_cast<uint64_t>(addr), len);
+}
+inline int64_t mprotect(void* addr, size_t len, uint32_t prot) {
+    return syscall3(kSysMprotect, reinterpret_cast<uint64_t>(addr), len, prot);
+}
+inline void* brk(void* addr) {
+    int64_t r = syscall3(kSysBrk, reinterpret_cast<uint64_t>(addr));
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
+}
+inline void* mmap_file(int32_t fd, uint64_t offset, size_t len, uint32_t prot) {
+    int64_t r = syscall4(kSysMmapFile, static_cast<uint64_t>(fd), offset, len, prot);
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
+}
+inline void* mmap_huge(size_t len, uint32_t prot) {
+    int64_t r = syscall3(kSysMmapHuge, len, prot);
+    return r > 0 ? reinterpret_cast<void*>(r) : nullptr;
 }
 inline void yield() {
     syscall3(kSysYield);

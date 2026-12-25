@@ -58,6 +58,8 @@ CXX_SRCS := \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
+	kernel/src/mm/vmscan.cpp \
+	kernel/src/mm/kasan.cpp \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \

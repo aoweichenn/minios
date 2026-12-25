@@ -1,10 +1,10 @@
-# minios · 第 15 课
+# minios · 第 16 课
 
-真正硬件隔离的用户态 Shell（独立 U-Mode ELF64 /bin/ush、fork+execve 与 SIGSEGV 隔离）
+专题 B — 现代内存管理深水区（rmap / 双链表 LRU / zswap / OOM / 2MiB 大页拆分 / KASAN）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-16`。 用 `git diff course/lesson-14..course/lesson-15 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-17`。 用 `git diff course/lesson-15..course/lesson-16 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 

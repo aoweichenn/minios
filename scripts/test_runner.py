@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import qemu_test as runner
+from disk import DEFAULT_MIB, MIB, create_disk
 
 
 class TestRunner(unittest.TestCase):
@@ -21,6 +22,31 @@ class TestRunner(unittest.TestCase):
         capture = redirect_stdout(self.output)
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
+
+    def test_make_image_paths(self):
+        # 直接读取 Make 展开后的值，避免立即展开时 BUILD_DIR 尚未赋值。
+        env = {k: v for k, v in os.environ.items()
+               if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "BUILD_DIR", "INTERACTIVE"}}
+        for directory in ("build", "build/sandbox"):
+            options = [] if directory == "build" else [f"BUILD_DIR={directory}"]
+            output = subprocess.check_output([
+                "make", "-s", "--no-print-directory", "--eval",
+                "show-images:;@echo $(RUN_IMG) $(SHELL_IMG)", "show-images", *options,
+            ], cwd=Path(__file__).resolve().parents[1], env=env, text=True)
+            expected = [f"{directory}/run-{runner.LESSON:02}.img"]
+            if runner.LESSON >= 9:
+                expected.append(f"{directory}/disk-{runner.LESSON:02}.img")
+            self.assertEqual(output.split(), expected)
+
+    def test_sparse_disk_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp) / "disk.img"
+            create_disk(disk, 128)
+            self.assertEqual(disk.stat().st_size, 128 * MIB)
+            disk.write_bytes(b"saved")
+            with self.assertRaises(FileExistsError):
+                create_disk(disk, 128)
+            self.assertEqual(disk.read_bytes(), b"saved")
 
     def test_same_second_lesson_switch(self):
         # 两个分支的 lesson.py 字节数相同，Git 也可能在同一秒更新文件。
@@ -65,7 +91,7 @@ class TestRunner(unittest.TestCase):
             self.assertTrue(disk.is_file())
             disks.append(disk)
             if len(disks) == 1:
-                self.assertEqual(disk.stat().st_size, 4 * 1024 * 1024)
+                self.assertEqual(disk.stat().st_size, int(os.getenv("DISK_MIB") or DEFAULT_MIB) * MIB)
                 disk.write_bytes(b"read")
                 return subprocess.CompletedProcess(args, 0, b"write")
             return subprocess.CompletedProcess(args, 0, disk.read_bytes())

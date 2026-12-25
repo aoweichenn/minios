@@ -8,4 +8,10 @@ namespace abi {
 constexpr uint64_t kUserStackTop = 0x7FFFF000ULL;
 constexpr uint64_t kUserStackBytes = 8ULL * 1024 * 1024;
 
+// 文件名的长度不含结尾零字节，路径缓冲区的容量包含它。
+constexpr uint64_t kNameMax = 255;
+constexpr uint64_t kNameBytes = kNameMax + 1;
+constexpr uint64_t kPathBytes = 4096;
+constexpr uint64_t kOpenFiles = 1024;
+
 }  // namespace abi

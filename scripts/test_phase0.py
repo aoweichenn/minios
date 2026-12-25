@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Phase 0 串口验收条件。"""
+
+CHECKS = (
+    ("[minios] booting on riscv64", "Kernel boot banner"),
+    ("C++ global constructors: OK", "C++ .init_array execution"),
+    ("PerCpu bound via tp: hartid=0", "PerCpu tp binding"),
+    ("OpenSBI spec version:", "OpenSBI Base extension query"),
+    ("DTB magic: 0xd00dfeed (valid)", "Device Tree Blob validation"),
+    (".text   : 0x0000000080200000", "Kernel .text loaded at 0x80200000"),
+    ("Shutting down via OpenSBI SRST", "Clean OpenSBI SRST shutdown"),
+)
+
+
+if __name__ == "__main__":
+    from qemu_test import main
+
+    raise SystemExit(main(0))

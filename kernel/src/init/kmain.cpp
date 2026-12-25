@@ -1,11 +1,13 @@
-#include "arch/csr.hpp"
-#include "arch/percpu.hpp"
-#include "arch/sbi.hpp"
-#include "drivers/uart.hpp"
-#include "lib/kprintf.hpp"
-#include "lib/types.hpp"
+#include <arch/config.hpp>
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/sbi.hpp>
+#include <drivers/uart.hpp>
+#include <lib/endian.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/types.hpp>
 
-// Linker symbols exported by kernel/arch/riscv64/kernel.ld
+// Linker symbols exported by kernel/src/arch/riscv64/kernel.ld
 extern "C" {
 extern char __kernel_start[];
 extern char __text_start[];
@@ -27,7 +29,7 @@ extern InitFn __init_array_end[];
 
 namespace {
 
-constexpr u32 FDT_MAGIC = 0xd00dfeedU;
+constexpr u32 kFdtMagic = 0xd00dfeedU;
 
 struct FdtHeader {
     u32 magic;
@@ -44,12 +46,11 @@ struct FdtHeader {
 
 // Runtime probe verifying that C++ global constructors in .init_array run properly.
 struct GlobalCtorProbe {
-    static constexpr u64 EXPECTED_MAGIC = 0xC0FFEE20ULL;
+    static constexpr u64 kExpectedMagic = 0xC0FFEE20ULL;
     u64 magic;
     u64 boot_time_tick;
 
-    __attribute__((noinline)) GlobalCtorProbe()
-        : magic(EXPECTED_MAGIC), boot_time_tick(arch::read_time()) {}
+    __attribute__((noinline)) GlobalCtorProbe() : magic(kExpectedMagic), boot_time_tick(arch::read_time()) {}
 };
 
 GlobalCtorProbe g_ctor_probe;
@@ -63,26 +64,19 @@ void run_global_constructors() {
 }
 
 void print_memory_layout() {
-    kprintf("\n[minios] Kernel ELF memory layout (4 KiB page-aligned):\n");
-    kprintf("  .text   : %p .. %p (%lu bytes)\n",
-            __text_start, __text_end,
-            static_cast<u64>(__text_end - __text_start));
-    kprintf("  .rodata : %p .. %p (%lu bytes)\n",
-            __rodata_start, __rodata_end,
-            static_cast<u64>(__rodata_end - __rodata_start));
-    kprintf("  .data   : %p .. %p (%lu bytes)\n",
-            __data_start, __data_end,
-            static_cast<u64>(__data_end - __data_start));
-    kprintf("  .bss    : %p .. %p (%lu bytes)\n",
-            __bss_start, __bss_end,
-            static_cast<u64>(__bss_end - __bss_start));
-    kprintf("  stacks  : %p .. %p (%lu bytes, %lu harts x 16 KiB)\n",
-            __boot_stack_bottom, __boot_stack_top,
-            static_cast<u64>(__boot_stack_top - __boot_stack_bottom),
-            static_cast<u64>(MAX_CPUS));
-    kprintf("  total   : %p .. %p (%lu KiB)\n",
-            __kernel_start, __kernel_end,
-            static_cast<u64>(__kernel_end - __kernel_start) / static_cast<u64>(1024));
+    lib::kprintf("\n[minios] Kernel ELF memory layout (4 KiB page-aligned):\n");
+    lib::kprintf("  .text   : %p .. %p (%lu bytes)\n", __text_start, __text_end,
+                 static_cast<u64>(__text_end - __text_start));
+    lib::kprintf("  .rodata : %p .. %p (%lu bytes)\n", __rodata_start, __rodata_end,
+                 static_cast<u64>(__rodata_end - __rodata_start));
+    lib::kprintf("  .data   : %p .. %p (%lu bytes)\n", __data_start, __data_end,
+                 static_cast<u64>(__data_end - __data_start));
+    lib::kprintf("  .bss    : %p .. %p (%lu bytes)\n", __bss_start, __bss_end,
+                 static_cast<u64>(__bss_end - __bss_start));
+    lib::kprintf("  stacks  : %p .. %p (%lu bytes, %lu harts x 16 KiB)\n", __boot_stack_bottom, __boot_stack_top,
+                 static_cast<u64>(__boot_stack_top - __boot_stack_bottom), static_cast<u64>(arch::kMaxCpus));
+    lib::kprintf("  total   : %p .. %p (%lu KiB)\n", __kernel_start, __kernel_end,
+                 static_cast<u64>(__kernel_end - __kernel_start) / static_cast<u64>(1024));
 }
 
 void print_sbi_info() {
@@ -91,34 +85,29 @@ void print_sbi_info() {
     u64 minor = spec & 0xFFFFFFU;
     u64 impl_id = sbi::get_impl_id();
 
-    kprintf("[minios] OpenSBI spec version: %lu.%lu (impl=%s)\n",
-            major, minor, sbi::impl_name(impl_id));
-    kprintf("[minios] SBI extensions: TIME=%s IPI=%s RFNC=%s HSM=%s SRST=%s\n",
-            sbi::probe_extension(sbi::EID_TIME) ? "yes" : "no",
-            sbi::probe_extension(sbi::EID_IPI)  ? "yes" : "no",
-            sbi::probe_extension(sbi::EID_RFNC) ? "yes" : "no",
-            sbi::probe_extension(sbi::EID_HSM)  ? "yes" : "no",
-            sbi::probe_extension(sbi::EID_SRST) ? "yes" : "no");
+    lib::kprintf("[minios] OpenSBI spec version: %lu.%lu (impl=%s)\n", major, minor, sbi::impl_name(impl_id));
+    lib::kprintf("[minios] SBI extensions: TIME=%s IPI=%s RFNC=%s HSM=%s SRST=%s\n",
+                 sbi::probe_extension(sbi::kEidTime) ? "yes" : "no", sbi::probe_extension(sbi::kEidIpi) ? "yes" : "no",
+                 sbi::probe_extension(sbi::kEidRfnc) ? "yes" : "no", sbi::probe_extension(sbi::kEidHsm) ? "yes" : "no",
+                 sbi::probe_extension(sbi::kEidSrst) ? "yes" : "no");
 }
 
 void inspect_dtb(paddr_t dtb_pa) {
     if (dtb_pa == 0) {
-        kprintf("[minios] DTB pointer is null!\n");
+        lib::kprintf("[minios] DTB pointer is null!\n");
         return;
     }
 
     const auto* hdr = reinterpret_cast<const FdtHeader*>(dtb_pa);
-    u32 magic = bswap32(hdr->magic);
-    u32 totalsize = bswap32(hdr->totalsize);
-    u32 version = bswap32(hdr->version);
+    u32 magic = lib::bswap32(hdr->magic);
+    u32 totalsize = lib::bswap32(hdr->totalsize);
+    u32 version = lib::bswap32(hdr->version);
 
-    kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
-    if (magic == FDT_MAGIC) {
-        kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n",
-                magic, totalsize, version);
+    lib::kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
+    if (magic == kFdtMagic) {
+        lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", magic, totalsize, version);
     } else {
-        kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n",
-                magic, FDT_MAGIC);
+        lib::kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n", magic, kFdtMagic);
     }
 }
 
@@ -134,26 +123,25 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // 3. Bind cache-line aligned PerCpu block to RISC-V `tp` register
     arch::init_percpu(hartid, 0, boot_stack_top);
 
-    kprintf("============================================================\n");
-    kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 0)\n");
-    kprintf("============================================================\n");
+    lib::kprintf("============================================================\n");
+    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 0)\n");
+    lib::kprintf("============================================================\n");
 
-    if (g_ctor_probe.magic == GlobalCtorProbe::EXPECTED_MAGIC) {
-        kprintf("[minios] C++ global constructors: OK (init_array=%lu, tick=%lu)\n",
-                static_cast<u64>(__init_array_end - __init_array_start),
-                g_ctor_probe.boot_time_tick);
+    if (g_ctor_probe.magic == GlobalCtorProbe::kExpectedMagic) {
+        lib::kprintf("[minios] C++ global constructors: OK (init_array=%lu, tick=%lu)\n",
+                     static_cast<u64>(__init_array_end - __init_array_start), g_ctor_probe.boot_time_tick);
     } else {
-        kprintf("[minios] C++ global constructors: FAILED!\n");
+        lib::kprintf("[minios] C++ global constructors: FAILED!\n");
     }
 
     const arch::PerCpu& cpu = arch::current_cpu();
-    kprintf("[minios] PerCpu bound via tp: hartid=%lu, cpu_index=%lu, stack_top=0x%016lx\n",
-            cpu.hartid, cpu.cpu_index, cpu.boot_stack_top);
+    lib::kprintf("[minios] PerCpu bound via tp: hartid=%lu, cpu_index=%lu, stack_top=0x%016lx\n", cpu.hartid,
+                 cpu.cpu_index, cpu.boot_stack_top);
 
     print_sbi_info();
     inspect_dtb(dtb_pa);
     print_memory_layout();
 
-    kprintf("\n[minios] Phase 0 self-checks complete. Shutting down via OpenSBI SRST...\n");
+    lib::kprintf("\n[minios] Phase 0 self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();
 }

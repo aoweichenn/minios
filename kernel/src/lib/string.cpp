@@ -1,8 +1,8 @@
-#include "lib/string.hpp"
+#include <lib/string.hpp>
 
 extern "C" {
 
-void* memset(void* dst, int value, usize count) {
+void* memset(void* dst, i32 value, usize count) {
     auto* p = static_cast<u8*>(dst);
     u8 byte = static_cast<u8>(value);
     for (usize i = 0; i < count; ++i) {
@@ -35,12 +35,12 @@ void* memmove(void* dst, const void* src, usize count) {
     return dst;
 }
 
-int memcmp(const void* lhs, const void* rhs, usize count) {
+i32 memcmp(const void* lhs, const void* rhs, usize count) {
     const auto* a = static_cast<const u8*>(lhs);
     const auto* b = static_cast<const u8*>(rhs);
     for (usize i = 0; i < count; ++i) {
         if (a[i] != b[i]) {
-            return static_cast<int>(a[i]) - static_cast<int>(b[i]);
+            return static_cast<i32>(a[i]) - static_cast<i32>(b[i]);
         }
     }
     return 0;

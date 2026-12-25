@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace arch {
 

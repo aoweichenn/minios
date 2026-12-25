@@ -1,19 +1,18 @@
-#include "lib/kprintf.hpp"
-
 #include <stdarg.h>
 
-#include "drivers/uart.hpp"
-#include "lib/string.hpp"
-#include "lib/types.hpp"
+#include <drivers/uart.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/string.hpp>
+#include <lib/types.hpp>
 
 namespace lib {
 
 namespace {
 
-void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppercase) {
+void print_unsigned(u64 value, u32 base, i32 min_width, char pad_char, bool uppercase) {
     const char* digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[32];
-    int len = 0;
+    i32 len = 0;
 
     if (value == 0) {
         buf[len++] = '0';
@@ -24,7 +23,7 @@ void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppe
         }
     }
 
-    for (int i = len; i < min_width; ++i) {
+    for (i32 i = len; i < min_width; ++i) {
         drivers::uart::putc(pad_char);
     }
     while (len > 0) {
@@ -32,7 +31,7 @@ void print_unsigned(u64 value, u32 base, int min_width, char pad_char, bool uppe
     }
 }
 
-void print_signed(i64 value, int min_width, char pad_char) {
+void print_signed(i64 value, i32 min_width, char pad_char) {
     if (value < 0) {
         drivers::uart::putc('-');
         // Handle INT64_MIN safely in unsigned arithmetic
@@ -66,7 +65,7 @@ void kprintf(const char* fmt, ...) {
             ++p;
         }
 
-        int width = 0;
+        i32 width = 0;
         while (*p >= '0' && *p <= '9') {
             width = width * 10 + (*p - '0');
             ++p;
@@ -80,7 +79,7 @@ void kprintf(const char* fmt, ...) {
 
         switch (*p) {
             case 'c': {
-                char c = static_cast<char>(va_arg(args, int));
+                char c = static_cast<char>(va_arg(args, i32));
                 drivers::uart::putc(c);
                 break;
             }
@@ -90,13 +89,15 @@ void kprintf(const char* fmt, ...) {
                     s = "(null)";
                 }
                 usize len = strlen(s);
-                for (int i = static_cast<int>(len); i < width; ++i) {
+                for (i32 i = static_cast<i32>(len); i < width; ++i) {
                     drivers::uart::putc(' ');
                 }
                 drivers::uart::puts(s);
                 break;
             }
-            case 'd':
+            case 'd': {
+                [[fallthrough]];
+            }
             case 'i': {
                 i64 val = is_long ? va_arg(args, i64) : static_cast<i64>(va_arg(args, i32));
                 print_signed(val, width, pad_char);
@@ -107,7 +108,9 @@ void kprintf(const char* fmt, ...) {
                 print_unsigned(val, 10, width, pad_char, false);
                 break;
             }
-            case 'x':
+            case 'x': {
+                [[fallthrough]];
+            }
             case 'X': {
                 u64 val = is_long ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
                 print_unsigned(val, 16, width, pad_char, *p == 'X');

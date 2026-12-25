@@ -1,7 +1,7 @@
 # minios 学习路线图与 Linux 内核源码对照索引
 
-> 架构：**RISC-V 64 (`rv64gc` + `Sv39` + QEMU `virt`)**  
-> 语言：**Freestanding C++20 + 少量汇编**  
+> 架构：**RISC-V 64 (`rv64gc` + `Sv39` + QEMU `virt`)**<br>
+> 语言：**Freestanding C++20 + 少量汇编**<br>
 > 定位：**驱动保持极简，均衡深挖现代 Linux 四大核心支柱（内存管理、多核并发与调度、VFS/存储、网络协议栈与高性能 I/O）**
 
 ---

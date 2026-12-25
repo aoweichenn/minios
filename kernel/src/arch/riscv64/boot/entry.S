@@ -6,7 +6,7 @@
  *   a1 = physical address of the Flattened Device Tree (DTB)
  */
 
-.equ MAX_CPUS,        8
+#include <arch/config.hpp>
 .equ BOOT_STACK_SIZE, 16384  /* 16 KiB per hart */
 
 .section .text.entry, "ax"
@@ -20,8 +20,8 @@ _start:
     mv s1, a0
     mv s2, a1
 
-    /* Reject hart IDs beyond MAX_CPUS */
-    li t0, MAX_CPUS
+    /* Reject hart IDs beyond MNOS_MAX_CPUS */
+    li t0, MNOS_MAX_CPUS
     bgeu s1, t0, .Lpark
 
     /*
@@ -67,4 +67,4 @@ _start:
 .align 12
 .global boot_stacks
 boot_stacks:
-    .space MAX_CPUS * BOOT_STACK_SIZE
+    .space MNOS_MAX_CPUS * BOOT_STACK_SIZE

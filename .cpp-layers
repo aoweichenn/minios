@@ -1,0 +1,10 @@
+# Layer	rank	directories	include-prefixes
+base	0	kernel/include/lib	lib/
+hardware	1	kernel/include/arch,kernel/include/drivers,kernel/include/mm/page.hpp	arch/,drivers/,mm/page.hpp
+memory	3	kernel/include/mm	mm/
+source-0	0	kernel/src/lib/string.cpp	-
+source-1	1	kernel/src/arch/riscv64/sbi.cpp,kernel/src/arch/riscv64/percpu.cpp,kernel/src/arch/riscv64/boot	-
+source-2	2	kernel/src/lib	-
+source-3	3	kernel/src/drivers	-
+source-5	5	kernel/src/arch	-
+source-7	7	kernel/src/init	-

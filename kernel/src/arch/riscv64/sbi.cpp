@@ -1,6 +1,5 @@
-#include "arch/sbi.hpp"
-
-#include "arch/csr.hpp"
+#include <arch/csr.hpp>
+#include <arch/sbi.hpp>
 
 namespace sbi {
 
@@ -14,45 +13,58 @@ Ret call(u64 eid, u64 fid, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4, u64
     register u64 a6 asm("a6") = fid;
     register u64 a7 asm("a7") = eid;
 
-    asm volatile("ecall"
-                 : "+r"(a0), "+r"(a1)
-                 : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7)
-                 : "memory");
+    asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7) : "memory");
 
     return Ret{static_cast<i64>(a0), static_cast<i64>(a1)};
 }
 
 u64 get_spec_version() {
-    Ret ret = call(EID_BASE, FID_BASE_GET_SPEC_VERSION);
-    return ret.error == SUCCESS ? static_cast<u64>(ret.value) : 0;
+    Ret ret = call(kEidBase, kFidBaseGetSpecVersion);
+    return ret.error == kSuccess ? static_cast<u64>(ret.value) : 0;
 }
 
 u64 get_impl_id() {
-    Ret ret = call(EID_BASE, FID_BASE_GET_IMPL_ID);
-    return ret.error == SUCCESS ? static_cast<u64>(ret.value) : ~0ULL;
+    Ret ret = call(kEidBase, kFidBaseGetImplId);
+    return ret.error == kSuccess ? static_cast<u64>(ret.value) : ~0ULL;
 }
 
 const char* impl_name(u64 impl_id) {
     switch (impl_id) {
-        case 0: return "Berkeley Boot Loader (BBL)";
-        case 1: return "OpenSBI";
-        case 2: return "Xvisor";
-        case 3: return "KVM";
-        case 4: return "RustSBI";
-        case 5: return "Diosix";
-        case 6: return "Coffer";
-        default: return "Unknown SBI";
+        case 0: {
+            return "Berkeley Boot Loader (BBL)";
+        }
+        case 1: {
+            return "OpenSBI";
+        }
+        case 2: {
+            return "Xvisor";
+        }
+        case 3: {
+            return "KVM";
+        }
+        case 4: {
+            return "RustSBI";
+        }
+        case 5: {
+            return "Diosix";
+        }
+        case 6: {
+            return "Coffer";
+        }
+        default: {
+            return "Unknown SBI";
+        }
     }
 }
 
 bool probe_extension(u64 eid) {
-    Ret ret = call(EID_BASE, FID_BASE_PROBE_EXTENSION, eid);
-    return ret.error == SUCCESS && ret.value != 0;
+    Ret ret = call(kEidBase, kFidBaseProbeExtension, eid);
+    return ret.error == kSuccess && ret.value != 0;
 }
 
 [[noreturn]] void shutdown(bool system_failure) {
-    u64 reason = system_failure ? SRST_REASON_SYSFAIL : SRST_REASON_NONE;
-    call(EID_SRST, 0, SRST_TYPE_SHUTDOWN, reason);
+    u64 reason = system_failure ? kSrstReasonSysfail : kSrstReasonNone;
+    call(kEidSrst, 0, kSrstTypeShutdown, reason);
 
     // Fallback: legacy SBI shutdown (EID = 0x08) if SRST is unavailable
     call(0x08, 0);
@@ -63,7 +75,7 @@ bool probe_extension(u64 eid) {
 }
 
 [[noreturn]] void reboot() {
-    call(EID_SRST, 0, SRST_TYPE_COLD_REBOOT, SRST_REASON_NONE);
+    call(kEidSrst, 0, kSrstTypeColdReboot, kSrstReasonNone);
     for (;;) {
         arch::wfi();
     }

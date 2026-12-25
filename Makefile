@@ -1,142 +1,129 @@
-# minios — RISC-V 64 Freestanding C++20 Kernel Makefile
-
-# Toolchain (Homebrew LLVM on macOS; can still be overridden via `make CXX=...`)
-LLVM_BIN := /opt/homebrew/opt/llvm/bin
+# minios — RV64GC, C++20
+LLVM_BIN ?= $(if $(wildcard /opt/homebrew/opt/llvm/bin/clang++),/opt/homebrew/opt/llvm/bin,/usr/bin)
 CXX      := $(LLVM_BIN)/clang++
+LD       := $(if $(wildcard $(LLVM_BIN)/ld.lld),$(LLVM_BIN)/ld.lld,ld.lld)
 OBJCOPY  := $(LLVM_BIN)/llvm-objcopy
 OBJDUMP  := $(LLVM_BIN)/llvm-objdump
 READELF  := $(LLVM_BIN)/llvm-readelf
-LD       := /opt/homebrew/bin/ld.lld
-QEMU     := qemu-system-riscv64
+FORMAT   := $(LLVM_BIN)/clang-format
+TIDY     := $(LLVM_BIN)/clang-tidy
+QEMU     ?= qemu-system-riscv64
+PYTHON   ?= python3
 
-# Runtime configuration
-SMP      ?= 1
-MEM      ?= 128M
-GDB_PORT ?= 1234
+SMP       ?= 1
+MEM       ?= 128M
+GDB_PORT  ?= 1234
+BUILD_DIR ?= build
 
-# Directories & outputs
-BUILD_DIR := build
-KERNEL_ELF := $(BUILD_DIR)/kernel.elf
-KERNEL_BIN := $(BUILD_DIR)/kernel.bin
-KERNEL_ASM := $(BUILD_DIR)/kernel.asm
+KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
+KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
+KERNEL_ASM    := $(BUILD_DIR)/kernel.asm
 LINKER_SCRIPT := kernel/src/arch/riscv64/kernel.ld
 
-# Include paths
-INCLUDES := -Ikernel/include
+TARGET_FLAGS := --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany
+INCLUDES     := -Ikernel/include
+CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
+	-fno-pie -fno-stack-protector -fno-omit-frame-pointer \
+	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -g -O2 -MMD -MP
+ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
+LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
 
-# Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
-TARGET_FLAGS := \
-	--target=riscv64-unknown-none-elf \
-	-march=rv64gc \
-	-mabi=lp64d \
-	-mcmodel=medany
-
-# Freestanding C++20 flags
-CXXFLAGS := \
-	$(TARGET_FLAGS) \
-	$(INCLUDES) \
-	-std=c++20 \
-	-ffreestanding \
-	-nostdlib \
-	-nostdinc++ \
-	-fno-exceptions \
-	-fno-rtti \
-	-fno-threadsafe-statics \
-	-fno-use-cxa-atexit \
-	-fno-pie \
-	-fno-stack-protector \
-	-fno-omit-frame-pointer \
-	-Wall -Wextra -Werror=return-type \
-	-g -O2 \
-	-MMD -MP
-
-ASFLAGS := \
-	$(TARGET_FLAGS) \
-	$(INCLUDES) \
-	-g
-
-LDFLAGS := \
-	-T $(LINKER_SCRIPT) \
-	--gc-sections \
-	-Map=$(BUILD_DIR)/kernel.map
-
-# Source files (ordered explicitly for clarity as phases grow)
+# 显式列出本课参与链接的源文件，保留入口和对象的次序。
 ASM_SRCS := \
 	kernel/src/arch/riscv64/boot/entry.S
 
 CXX_SRCS := \
 	kernel/src/arch/riscv64/sbi.cpp \
+	kernel/src/arch/riscv64/percpu.cpp \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/init/kmain.cpp
 
-OBJS := \
-	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
+OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
 
-DEPS := $(OBJS:.o=.d)
-
-# QEMU command
-QEMU_FLAGS := \
-	-machine virt \
-	-bios default \
-	-nographic \
-	-smp $(SMP) \
-	-m $(MEM) \
-	-kernel $(KERNEL_ELF)
-
-.PHONY: all build run debug dump readelf test clean help
-
+.PHONY: all build run debug dump readelf clean help compdb format check-layers
 all: build
-
 build: $(KERNEL_ELF) $(KERNEL_BIN)
 
 $(KERNEL_ELF): $(OBJS) $(LINKER_SCRIPT)
-	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
-	@echo "[LD]  Built $@"
+	@echo "[LD] Built $@"
 
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 	@echo "[BIN] Built $@"
 
-$(BUILD_DIR)/%.o: %.S
+$(BUILD_DIR)/%.o: %.S Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.cpp
+$(BUILD_DIR)/%.o: %.cpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+QEMU_FLAGS := -machine virt -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
 
 run: build
 	$(QEMU) $(QEMU_FLAGS)
 
 debug: build
-	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT) (connect with gdb/lldb)..."
+	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT)"
 	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
 dump: $(KERNEL_ELF)
-	$(OBJDUMP) -d -S -C $(KERNEL_ELF) > $(KERNEL_ASM)
+	$(OBJDUMP) -d -S -C $< > $(KERNEL_ASM)
 	@echo "[DUMP] Wrote disassembly to $(KERNEL_ASM)"
 
 readelf: $(KERNEL_ELF)
-	$(READELF) -S -l $(KERNEL_ELF)
+	$(READELF) -S -l $<
 
-test: build
-	@bash scripts/test_phase0.sh
+# 每个阶段的断言独立，按本课内核实际需要选择设备。
+PHASES := 0
+PHASE_TARGETS := $(addprefix test-p,$(PHASES))
+.PHONY: test test-all $(PHASE_TARGETS)
+test: test-p0
 
+$(PHASE_TARGETS): test-p%: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
+
+test-all: build check-layers check-headers test-host compdb
+	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
+
+.PHONY: test-host check-headers
+check-headers:
+	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
+
+test-host:
+	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+
+check-layers:
+	@$(PYTHON) scripts/check_layers.py
+
+compdb:
+	@$(PYTHON) scripts/gen_compdb.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)" $(CXX_SRCS) $(USER_SRCS)
+
+.PHONY: tidy check-format
+tidy: compdb
+	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
+
+check-format:
+	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp)
+
+format:
+	@find kernel -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
+
+# 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map
 
 help:
-	@echo "minios build targets:"
-	@echo "  make build    - Compile kernel.elf and kernel.bin"
-	@echo "  make run      - Boot minios in QEMU (SMP=$(SMP), MEM=$(MEM))"
-	@echo "  make test     - Run automated Phase 0 QEMU smoke test"
-	@echo "  make dump     - Disassemble kernel.elf to $(KERNEL_ASM)"
-	@echo "  make readelf  - Inspect ELF section & program headers"
-	@echo "  make debug    - Start QEMU paused for GDB/LLDB on port $(GDB_PORT)"
-	@echo "  make clean    - Remove build artifacts"
+	@echo "make build / run / debug / dump / readelf / clean"
+	@echo "make test       - Python 3 + QEMU, Phase 0"
+	@echo "make test-pN    - select checks for N in $(PHASES)"
+	@echo "make test-all   - run every phase available in this lesson"
+	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
 
--include $(DEPS)
+-include $(OBJS:.o=.d)

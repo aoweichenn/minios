@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lib/types.hpp"
+#include <lib/types.hpp>
 
 namespace sbi {
 
@@ -11,36 +11,36 @@ struct Ret {
 };
 
 // SBI Error Codes
-constexpr i64 SUCCESS               =  0;
-constexpr i64 ERR_FAILED            = -1;
-constexpr i64 ERR_NOT_SUPPORTED     = -2;
-constexpr i64 ERR_INVALID_PARAM     = -3;
-constexpr i64 ERR_DENIED            = -4;
-constexpr i64 ERR_INVALID_ADDRESS   = -5;
-constexpr i64 ERR_ALREADY_AVAILABLE = -6;
-constexpr i64 ERR_ALREADY_STARTED   = -7;
-constexpr i64 ERR_ALREADY_STOPPED   = -8;
+constexpr i64 kSuccess = 0;
+constexpr i64 kErrFailed = -1;
+constexpr i64 kErrNotSupported = -2;
+constexpr i64 kErrInvalidParam = -3;
+constexpr i64 kErrDenied = -4;
+constexpr i64 kErrInvalidAddress = -5;
+constexpr i64 kErrAlreadyAvailable = -6;
+constexpr i64 kErrAlreadyStarted = -7;
+constexpr i64 kErrAlreadyStopped = -8;
 
 // SBI Extension IDs (EID)
-constexpr u64 EID_BASE = 0x10;
-constexpr u64 EID_TIME = 0x54494D45;  // "TIME" (Phase 1: timer interrupts)
-constexpr u64 EID_IPI  = 0x00735049;  // "sPI"  (Phase 3/4: inter-processor interrupts)
-constexpr u64 EID_RFNC = 0x52464E43;  // "RFNC" (Phase 5: remote TLB shootdown)
-constexpr u64 EID_HSM  = 0x0048534D;  // "HSM"  (Phase 3: SMP hart state management)
-constexpr u64 EID_SRST = 0x53525354;  // "SRST" (System Reset)
+constexpr u64 kEidBase = 0x10;
+constexpr u64 kEidTime = 0x54494D45;  // "TIME" (Phase 1: timer interrupts)
+constexpr u64 kEidIpi = 0x00735049;   // "sPI"  (Phase 3/4: inter-processor interrupts)
+constexpr u64 kEidRfnc = 0x52464E43;  // "RFNC" (Phase 5: remote TLB shootdown)
+constexpr u64 kEidHsm = 0x0048534D;   // "HSM"  (Phase 3: SMP hart state management)
+constexpr u64 kEidSrst = 0x53525354;  // "SRST" (System Reset)
 
 // Base Extension Function IDs
-constexpr u64 FID_BASE_GET_SPEC_VERSION = 0;
-constexpr u64 FID_BASE_GET_IMPL_ID      = 1;
-constexpr u64 FID_BASE_GET_IMPL_VERSION = 2;
-constexpr u64 FID_BASE_PROBE_EXTENSION  = 3;
+constexpr u64 kFidBaseGetSpecVersion = 0;
+constexpr u64 kFidBaseGetImplId = 1;
+constexpr u64 kFidBaseGetImplVersion = 2;
+constexpr u64 kFidBaseProbeExtension = 3;
 
 // SRST Extension Reset Types & Reasons
-constexpr u64 SRST_TYPE_SHUTDOWN    = 0;
-constexpr u64 SRST_TYPE_COLD_REBOOT = 1;
-constexpr u64 SRST_TYPE_WARM_REBOOT = 2;
-constexpr u64 SRST_REASON_NONE      = 0;
-constexpr u64 SRST_REASON_SYSFAIL   = 1;
+constexpr u64 kSrstTypeShutdown = 0;
+constexpr u64 kSrstTypeColdReboot = 1;
+constexpr u64 kSrstTypeWarmReboot = 2;
+constexpr u64 kSrstReasonNone = 0;
+constexpr u64 kSrstReasonSysfail = 1;
 
 Ret call(u64 eid, u64 fid, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0, u64 a5 = 0);
 

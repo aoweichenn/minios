@@ -1,0 +1,4 @@
+# RV64 freestanding kernels have no host C++ standard library.
+Checks: '-*,clang-analyzer-core.*,bugprone-branch-clone,bugprone-use-after-move'
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(kernel|user)/include/.*'

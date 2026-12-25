@@ -2,6 +2,7 @@
 """Phase 9 串口验收条件。"""
 
 MINIOS_TEST_PHASE_BOOT_CHECKS = (
+    ("[limits] cowfs sparse 1 GiB + snapshot: PASS", "cowfs sparse 1 GiB + snapshot"),
     ("[limits] swap slots 4096: PASS", "swap slots 4096"),
     ("[limits] BPF 4096: PASS", "BPF 4096"),
     ("[limits] SQ 32768 CQ 65536 + backpressure: PASS", "SQ 32768 CQ 65536 + backpressure"),

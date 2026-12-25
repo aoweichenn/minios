@@ -18,6 +18,7 @@ constexpr u32 MINIOS_FS_OPEN_RDWR_MODE = 0x002;
 constexpr u32 MINIOS_FS_OPEN_CREATE_MASK = 0x040;
 constexpr u32 MINIOS_FS_OPEN_TRUNCATE_MASK = 0x200;
 constexpr u32 MINIOS_FS_OPEN_APPEND_MASK = 0x400;
+constexpr u32 MINIOS_FS_OPEN_DIRECT_MASK = 0x4000;  // Bypass Page Cache directly to backing store
 
 // Poll / Epoll event masks
 constexpr u32 MINIOS_FS_POLL_IN_MASK = 0x001;
@@ -122,6 +123,9 @@ struct File {
     lib::Atomic<u32> refcount{1};
     const FileOps* fops = nullptr;
     void* priv = nullptr;
+    // Sequential readahead window state (Topic A4)
+    u64 ra_last_page = ~0ULL;
+    u32 ra_window = 0;
 };
 
 // Per-process File Descriptor Table (fd -> File*)

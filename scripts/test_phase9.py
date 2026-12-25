@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Phase 9 串口验收条件。"""
+
+CHECKS = (
+    ("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS", "io_uring SQ/CQ batch & IO_LINK"),
+    ("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS", "io_uring SQPOLL zero-syscall async I/O"),
+    ("[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram VM: PASS", "Mini-eBPF Verifier & Histogram VM"),
+    ("[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): PASS", "Shell command dispatch"),
+    ("All Phases 0..9 self-checks PASSED! Shutting down via OpenSBI SRST", "Full-system clean shutdown"),
+)
+
+
+if __name__ == "__main__":
+    from qemu_test import main
+
+    raise SystemExit(main(9))

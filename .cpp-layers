@@ -5,14 +5,14 @@ sync	2	kernel/include/sync	sync/
 memory	3	kernel/include/mm	mm/
 tasks	4	kernel/include/sched,kernel/include/proc	sched/,proc/
 files	5	kernel/include/fs	fs/
-services	6	kernel/include/net	net/
+services	6	kernel/include/bpf,kernel/include/net,kernel/include/io,kernel/include/shell	bpf/,net/,io/,shell/
 source-0	0	kernel/src/lib/string.cpp	-
 source-1	1	kernel/src/arch/riscv64/sbi.cpp,kernel/src/arch/riscv64/percpu.cpp,kernel/src/arch/riscv64/boot	-
 source-2	2	kernel/src/lib	-
 source-3	3	kernel/src/drivers	-
 source-4	4	kernel/src/sync	-
 source-5	5	kernel/src/arch,kernel/src/mm,kernel/src/sched	-
-source-6	6	kernel/src/net,kernel/src/proc,kernel/src/fs	-
+source-6	6	kernel/src/bpf,kernel/src/net,kernel/src/io,kernel/src/proc,kernel/src/fs,kernel/src/shell	-
 source-7	7	kernel/src/init	-
 user-api	0	user/include	syscall_user.hpp
 user-source	1	user/src	-

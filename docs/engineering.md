@@ -59,4 +59,6 @@
 `make test-all` 验收当前工作区。`python3 scripts/check_course.py -j 6` 会依次将 21 个已提交的本地分支导出到临时目录，每课最多并发 6 项构建任务，然后运行 `make test-all`。不切换分支，也不读取未提交的改动。追加课号可缩小范围，例如 `python3 scripts/check_course.py 0 1 6`。
 全课程验收需要 GDB 支持 RISC-V 和 QEMU 的 user 网络后端。
 
+第 04 课的调度器采用原版第 10 课的唤醒修复。一个任务可能还在 CPU 上运行，就收到了另一个核的唤醒通知。此时只能标记它可运行，不能直接重复入队。对照 `Task::state_lock`、`on_cpu` 和 `on_rq` 阅读 `wake_up_task` 与 `finish_task_switch`。第 07 课的 TCP 回环收发会反复走这条路径。
+
 第 03 课起使用 4 核。OpenSBI 可能选择不同的启动核，所以测试检查 `hartid` 和 `cpu_index` 是否一致且在 0 到 3 之间。

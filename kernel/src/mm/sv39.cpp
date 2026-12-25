@@ -54,11 +54,16 @@ u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
     return &pt->entries[vpn(va, target_level)];
 }
 
-void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_mega) {
+void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_large) {
     paddr_t addr = start;
     while (addr < end) {
-        if (allow_mega && (addr & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0 &&
-            addr + MINIOS_MM_SV39_MEGAPAGE_BYTES <= end) {
+        if (allow_large && (addr & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0 &&
+            addr + MINIOS_MM_SV39_GIGAPAGE_BYTES <= end) {
+            bool ok = map_gigapage(root, arch::direct_address(addr), addr, flags);
+            KASSERT(ok, "sv39::map_gigapage failed");
+            addr += MINIOS_MM_SV39_GIGAPAGE_BYTES;
+        } else if (allow_large && (addr & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0 &&
+                   addr + MINIOS_MM_SV39_MEGAPAGE_BYTES <= end) {
             bool ok = map_megapage(root, arch::direct_address(addr), addr, flags);
             KASSERT(ok, "sv39::map_megapage failed");
             addr += MINIOS_MM_SV39_MEGAPAGE_BYTES;
@@ -163,6 +168,17 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     return true;
 }
 
+bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
+    KASSERT((va & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0, "gigapage VA must be 1 GiB aligned");
+    KASSERT((pa & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0, "gigapage PA must be 1 GiB aligned");
+    if (root->entries[vpn(va, 2)] != 0) {
+        return false;
+    }
+    root->entries[vpn(va, 2)] =
+        pa_to_pte(pa, flags | MINIOS_MM_PTE_VALID_MASK | MINIOS_MM_PTE_ACCESSED_MASK | MINIOS_MM_PTE_DIRTY_MASK);
+    return true;
+}
+
 paddr_t unmap_page(PageTable* root, vaddr_t va) {
     u64* pte = walk(root, va, 0, /*alloc=*/false);
     if (!pte || (*pte & MINIOS_MM_PTE_VALID_MASK) == 0) {
@@ -261,6 +277,12 @@ void init_kernel_mapping(const dtb::SystemInfo& info) {
                      true);
     map_direct_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK,
                      false);
+    for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+        map_megapage(g_kernel_root, MINIOS_MM_PCI_ECAM_VA + off, MINIOS_MM_PCI_ECAM_PA + off,
+                     MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK);
+        map_megapage(g_kernel_root, MINIOS_MM_PCI_MMIO_VA + off, MINIOS_MM_PCI_MMIO_PA + off,
+                     MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK);
+    }
 
     // 2. Kernel ELF sections with strict W^X permissions (4 KiB granularity):
     paddr_t text_start = arch::physical_address(__text_start);

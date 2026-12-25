@@ -176,6 +176,7 @@ LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
         }
     }
 
+    mm->brk_start = max_end;
     mm->brk = max_end;
     res.ok = true;
     res.entry_pc = ehdr->e_entry;

@@ -28,6 +28,10 @@ constexpr u64 kSysUnlink = 18;
 constexpr u64 kSysReaddir = 19;
 constexpr u64 kSysExecve = 20;
 constexpr u64 kSysSysinfo = 21;
+constexpr u64 kSysMprotect = 22;
+constexpr u64 kSysBrk = 23;
+constexpr u64 kSysMmapFile = 24;
+constexpr u64 kSysMmapHuge = 25;
 
 // SYS_SYSINFO sub-commands (a0 = op)
 constexpr u64 kSysinfoPs = 0;

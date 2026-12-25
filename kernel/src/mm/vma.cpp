@@ -1,12 +1,15 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
+#include <fs/page_cache.hpp>
+#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
 
 namespace mm {
 
@@ -20,6 +23,10 @@ inline u64 align_down_page(u64 v) {
     return v & ~(mm::kPageSize - 1ULL);
 }
 
+inline u64 align_down_mega(u64 v) {
+    return v & ~(sv39::kMegapageSize - 1ULL);
+}
+
 u64 vma_to_pte_flags(u32 vm_flags) {
     u64 pte = sv39::kPteU;
     if (vm_flags & kVmRead) {
@@ -30,6 +37,9 @@ u64 vma_to_pte_flags(u32 vm_flags) {
     }
     if (vm_flags & kVmExec) {
         pte |= sv39::kPteX;
+    }
+    if ((vm_flags & (kVmFile | kVmShared)) == (kVmFile | kVmShared)) {
+        pte |= sv39::kPteSharedFile;
     }
     return pte;
 }
@@ -47,6 +57,8 @@ MmStruct* mm_create() {
         return nullptr;
     }
     mm->vmas.init();
+    mm->brk_start = kUserHeapBase;
+    mm->brk = kUserHeapBase;
     return mm;
 }
 
@@ -54,6 +66,10 @@ void mm_destroy(MmStruct* mm) {
     if (!mm) {
         return;
     }
+
+    // Remove all rmap references to `mm` BEFORE freeing page tables & MmStruct
+    vmscan::rmap_remove_all_mm(mm);
+
     while (!mm->vmas.empty()) {
         lib::ListHead* node = mm->vmas.pop_front();
         VmArea* vma = lib::container_of(node, &VmArea::link);
@@ -72,32 +88,59 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         return nullptr;
     }
 
-    sync::IrqLockGuard g(src->lock);
-    dst->brk = src->brk;
+    u64 src_cpu_mask = 0;
+    {
+        sync::IrqLockGuard g(src->lock);
+        dst->brk_start = src->brk_start;
+        dst->brk = src->brk;
+        dst->rss_pages = src->rss_pages;
+        dst->swap_pages = src->swap_pages;
+        src_cpu_mask = src->cpu_mask.load(lib::MemoryOrder::Acquire);
 
-    // Clone all VMAs
-    for (lib::ListHead* cur = src->vmas.next; cur != &src->vmas; cur = cur->next) {
-        VmArea* svma = lib::container_of(cur, &VmArea::link);
-        auto* dvma = new VmArea();
-        if (!dvma) {
+        // Clone all VMAs (including file backing metadata)
+        for (lib::ListHead* cur = src->vmas.next; cur != &src->vmas; cur = cur->next) {
+            VmArea* svma = lib::container_of(cur, &VmArea::link);
+            auto* dvma = new VmArea();
+            if (!dvma) {
+                mm_destroy(dst);
+                return nullptr;
+            }
+            dvma->start = svma->start;
+            dvma->end = svma->end;
+            dvma->flags = svma->flags;
+            dvma->vm_inode = svma->vm_inode;
+            dvma->vm_pgoff = svma->vm_pgoff;
+            dvma->link.init();
+            dst->vmas.push_back(&dvma->link);
+        }
+
+        // Clone Sv39 page table mappings with Copy-on-Write!
+        if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
             mm_destroy(dst);
             return nullptr;
         }
-        dvma->start = svma->start;
-        dvma->end = svma->end;
-        dvma->flags = svma->flags;
-        dvma->link.init();
-        dst->vmas.push_back(&dvma->link);
+
+        // Register rmap entries for dst's anonymous 4 KiB pages so vmscan can
+        // reverse-map both parent and child when reclaiming shared pages!
+        for (lib::ListHead* cur = dst->vmas.next; cur != &dst->vmas; cur = cur->next) {
+            VmArea* dvma = lib::container_of(cur, &VmArea::link);
+            if (!(dvma->flags & kVmAnon)) {
+                continue;
+            }
+            for (auto va = dvma->start; (va = sv39::next_populated(dst->page_table, va, dvma->end)) < dvma->end;
+                 va += kPageSize) {
+                i32 level = 0;
+                u64* pte = sv39::lookup_pte_raw(dst->page_table, va, &level);
+                if (pte && level == 0 && (*pte & sv39::kPteV)) {
+                    vmscan::rmap_add(sv39::pte_to_pa(*pte), dst, va);
+                }
+            }
+        }
     }
 
-    // Clone Sv39 page table mappings with Copy-on-Write!
-    if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
-        mm_destroy(dst);
-        return nullptr;
-    }
-    // Shoot down TLBs across all CPUs so parent sees the new read-only COW PTEs
-    // immediately
-    arch::smp::tlb_shootdown_all();
+    // Targeted TLB shootdown using parent's mm_cpumask (only interrupts CPUs
+    // that actually ran `src`!)
+    arch::smp::tlb_shootdown_mask(src_cpu_mask);
     return dst;
 }
 
@@ -124,7 +167,10 @@ bool mergeable(const VmArea& left, const VmArea& right) {
     if (left.end != right.start || left.flags != right.flags) {
         return false;
     }
-
+    if (left.flags & kVmFile) {
+        return left.vm_inode == right.vm_inode &&
+               left.vm_pgoff + ((left.end - left.start) >> kPageShift) == right.vm_pgoff;
+    }
     return (left.flags & kVmAnon) != 0;
 }
 
@@ -188,15 +234,50 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
 void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     // 在旧翻译从相关 CPU 失效之前不能把物理页交还分配器。
     for (auto va = start; (va = sv39::next_populated(mm->page_table, va, end)) < end;) {
-        auto* const pte = sv39::lookup_pte(mm->page_table, va);
+        i32 level = 0;
+        auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
         KASSERT(pte != nullptr, "populated PTE disappeared");
         const auto old = *pte;
         *pte = 0;
-        constexpr usize kBytes = kPageSize;
-        arch::smp::tlb_shootdown_all(va, kBytes);
-        buddy::put_page(sv39::pte_to_pa(old));
-        va += kBytes;
+        const auto bytes = level == 1 ? sv39::kMegapageSize : kPageSize;
+        if (sv39::is_swap_pte(old)) {
+            vmscan::swap_free_slot(sv39::swap_pte_slot(old));
+            if (mm->swap_pages) {
+                --mm->swap_pages;
+            }
+        } else {
+            arch::smp::tlb_shootdown_mask(mm->cpu_mask.load(lib::MemoryOrder::Acquire), va, bytes);
+            const auto pa = sv39::pte_to_pa(old);
+            if (level == 1) {
+                buddy::put_huge_page(pa);
+            } else {
+                vmscan::rmap_remove(pa, mm, va);
+                buddy::put_page(pa);
+            }
+            const auto pages = bytes >> kPageShift;
+            mm->rss_pages = mm->rss_pages >= pages ? mm->rss_pages - pages : 0;
+        }
+        va += bytes;
     }
+}
+
+bool prepare_boundary(MmStruct* mm, vaddr_t va) {
+    if (align_down_mega(va) == va) {
+        return true;
+    }
+    i32 level = 0;
+    auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
+    if (!pte || level != 1 || !sv39::pte_is_leaf(*pte)) {
+        return true;
+    }
+    if (!sv39::split_huge_page(mm->page_table, va)) {
+        return false;
+    }
+    ++mm->huge_splits;
+    vmscan::note_huge_split();
+    arch::smp::tlb_shootdown_mask(mm->cpu_mask.load(lib::MemoryOrder::Acquire), align_down_mega(va),
+                                  sv39::kMegapageSize);
+    return true;
 }
 
 // 一个范围最多切开两条边界。先备齐两份描述符再改链表，避免内存不足时只改一半。
@@ -204,7 +285,10 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     right->start = boundary;
     right->end = left->end;
     right->flags = left->flags;
-
+    right->vm_inode = left->vm_inode;
+    if (left->flags & kVmFile) {
+        right->vm_pgoff = left->vm_pgoff + ((boundary - left->start) >> kPageShift);
+    }
     left->end = boundary;
     left->link.push_front(&right->link);
 }
@@ -216,7 +300,7 @@ bool isolate_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     const bool cut_right = last && last->end > end;
     auto* const left = cut_left ? new VmArea() : nullptr;
     auto* const right = cut_right ? new VmArea() : nullptr;
-    if ((cut_left && !left) || (cut_right && !right)) {
+    if ((cut_left && !left) || (cut_right && !right) || !prepare_boundary(mm, start) || !prepare_boundary(mm, end)) {
         delete left;
         delete right;
         return false;
@@ -287,6 +371,92 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
     return erase_locked(mm, start, align_up_page(start + length));
 }
 
+vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared) {
+    if (!file || !file->inode || file_offset != align_down_page(file_offset) || length > ~0ULL - file_offset) {
+        return 0;
+    }
+    VmArea area{};
+    area.flags = (prot_flags & kPermissions) | kVmFile | (shared ? kVmShared : 0U);
+    area.vm_inode = file->inode;
+    area.vm_pgoff = file_offset >> kPageShift;
+    return map_area(mm, area, 0, length, kPageSize);
+}
+
+vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags) {
+    VmArea area{};
+    area.flags = (prot_flags & kPermissions) | kVmAnon | kVmHugepage;
+    return map_area(mm, area, 0, length, sv39::kMegapageSize);
+}
+
+bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
+    if (!mm || !valid_range(start, length) || !valid_permissions(new_prot)) {
+        return false;
+    }
+    const auto end = align_up_page(start + length);
+    const auto prot = new_prot & kPermissions;
+    sync::IrqLockGuard guard(mm->lock);
+    // 整段必须已映射，跨空洞时保留原权限。
+    auto covered = start;
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas && covered < end; cur = cur->next) {
+        const auto* const area = area_of(cur);
+        if (area->start > covered) {
+            return false;
+        }
+        if (area->end > covered) {
+            covered = area->end;
+        }
+    }
+    if (covered < end || !isolate_locked(mm, start, end)) {
+        return false;
+    }
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {
+        auto* const area = area_of(cur);
+        if (area->start >= start && area->end <= end) {
+            area->flags = (area->flags & ~kPermissions) | prot;
+        }
+    }
+    merge_neighbors(mm);
+    for (auto va = start; (va = sv39::next_populated(mm->page_table, va, end)) < end;) {
+        i32 level = 0;
+        auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
+        if (pte && (*pte & sv39::kPteV)) {
+            auto flags = vma_to_pte_flags(prot);
+            if (*pte & sv39::kPteCow) {
+                flags &= ~sv39::kPteW;
+            }
+            *pte = (*pte & ~(sv39::kPteR | sv39::kPteW | sv39::kPteX)) | flags;
+        }
+        va += level == 1 ? sv39::kMegapageSize : kPageSize;
+    }
+    ++mm->mprotect_calls;
+    vmscan::note_mprotect();
+    arch::smp::tlb_shootdown_mask(mm->cpu_mask.load(lib::MemoryOrder::Acquire), start, end - start);
+    return true;
+}
+
+vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
+    if (!mm) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(mm->lock);
+    if (new_brk < mm->brk_start || new_brk >= kMapEnd) {
+        return mm->brk;
+    }
+    const auto old_end = align_up_page(mm->brk);
+    const auto new_end = align_up_page(new_brk);
+    if (new_end > old_end) {
+        VmArea heap{};
+        heap.flags = kVmRead | kVmWrite | kVmAnon;
+        if (!insert_locked(mm, heap, old_end, new_end - old_end, kPageSize, kMapEnd)) {
+            return mm->brk;
+        }
+    } else if (new_end < old_end && !erase_locked(mm, new_end, old_end)) {
+        return mm->brk;
+    }
+    mm->brk = new_brk;
+    return new_brk;
+}
+
 bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
     if (!mm || fault_va < kUserSpaceStart || fault_va >= kUserSpaceEnd) {
         return false;
@@ -297,69 +467,221 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
     bool is_exec = (code == arch::kExcInstPageFault);
     vaddr_t page_va = align_down_page(fault_va);
 
-    sync::IrqLockGuard g(mm->lock);
-    VmArea* vma = mm_find_vma(mm, page_va);
-    if (!vma) {
-        return false;  // No VMA covers fault address -> segmentation fault
-    }
+    // Check if this is a File-Backed VMA first (so we can release mm->lock
+    // around potentially blocking Page Cache / VirtIO-Blk I/O!)
+    fs::Inode* file_inode = nullptr;
+    u64 file_pgoff = 0;
+    u32 file_vma_flags = 0;
 
-    // Permission check against VMA flags
-    if (is_write && !(vma->flags & kVmWrite)) {
-        return false;
-    }
-    if (!is_exec && !is_write && !(vma->flags & kVmRead)) {
-        return false;
-    }
-    if (is_exec && !(vma->flags & kVmExec)) {
-        return false;
-    }
+    {
+        sync::IrqLockGuard g(mm->lock);
+        VmArea* vma = mm_find_vma(mm, page_va);
+        if (!vma) {
+            return false;  // No VMA covers fault address -> SIGSEGV
+        }
 
-    u64* pte = sv39::lookup_pte(mm->page_table, page_va);
+        // Permission check against VMA flags
+        if (is_write && !(vma->flags & kVmWrite)) {
+            return false;
+        }
+        if (!is_exec && !is_write && !(vma->flags & kVmRead)) {
+            return false;
+        }
+        if (is_exec && !(vma->flags & kVmExec)) {
+            return false;
+        }
 
-    // Case 1: Copy-on-Write (COW) write fault on an existing shared page
-    if (pte != nullptr && (*pte & sv39::kPteV) != 0) {
-        if (is_write && (*pte & sv39::kPteCow) != 0) {
-            paddr_t old_pa = sv39::pte_to_pa(*pte);
-            Page* old_page = buddy::pa_to_page(old_pa);
-            u32 refs = old_page->refcount.load(lib::MemoryOrder::Acquire);
+        i32 level = 0;
+        u64* pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
 
-            if (refs > 1) {
-                // Allocate private copy for this process and decrement shared
-                // refcount
-                paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
-                if (new_pa == 0) {
-                    return false;
-                }
-                memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa), mm::kPageSize);
-                u64 new_flags = (*pte & 0x3FFULL & ~sv39::kPteCow) | sv39::kPteW | sv39::kPteD;
-                *pte = sv39::pa_to_pte(new_pa, new_flags);
-                arch::smp::tlb_shootdown_all(page_va, kPageSize);
-                buddy::put_page(old_pa);
-            } else {
-                // Sole owner remaining: upgrade PTE to writable in-place
-                // without copying!
-                *pte = (*pte & ~sv39::kPteCow) | sv39::kPteW | sv39::kPteD;
+        // -------------------------------------------------------------------
+        // Case 1: Swap-In Fault (PTE_V == 0 && PTE_SWAP != 0)
+        // -------------------------------------------------------------------
+        if (pte != nullptr && level == 0 && sv39::is_swap_pte(*pte)) {
+            u64 slot = sv39::swap_pte_slot(*pte);
+            paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
+            if (pa == 0) {
+                return false;
             }
+            if (!vmscan::swap_read(slot, pa)) {
+                buddy::free_page(pa);
+                return false;
+            }
+            u64 flags = vma_to_pte_flags(vma->flags) | sv39::kPteV | sv39::kPteA | sv39::kPteD;
+            *pte = sv39::pa_to_pte(pa, flags);
+            vmscan::swap_free_slot(slot);
+            vmscan::rmap_add(pa, mm, page_va);
             arch::sfence_vma_addr(page_va);
-            ++mm->cow_faults;
+            ++mm->swap_ins;
+            ++mm->rss_pages;
+            if (mm->swap_pages > 0) {
+                --mm->swap_pages;
+            }
+            vmscan::note_swap_in();
             return true;
         }
+
+        // -------------------------------------------------------------------
+        // Case 2: Copy-on-Write (COW) write fault on an existing shared page
+        // -------------------------------------------------------------------
+        if (pte != nullptr && (*pte & sv39::kPteV) != 0) {
+            if (is_write && (*pte & sv39::kPteCow) != 0) {
+                // If COW fault hits a shared 2 MiB HugePage, split it to 4 KiB
+                // first!
+                if (level == 1 && sv39::pte_is_leaf(*pte)) {
+                    if (!sv39::split_huge_page(mm->page_table, page_va)) {
+                        return false;
+                    }
+                    ++mm->huge_splits;
+                    vmscan::note_huge_split();
+                    pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
+                    if (!pte || level != 0) {
+                        return false;
+                    }
+                }
+
+                paddr_t old_pa = sv39::pte_to_pa(*pte);
+                Page* old_page = buddy::pa_to_page(old_pa);
+                u32 refs = old_page->refcount.load(lib::MemoryOrder::Acquire);
+
+                if (refs > 1) {
+                    paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
+                    if (new_pa == 0) {
+                        return false;
+                    }
+                    memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa), mm::kPageSize);
+                    u64 new_flags = (*pte & 0x3FFULL & ~sv39::kPteCow) | sv39::kPteW | sv39::kPteD;
+                    *pte = sv39::pa_to_pte(new_pa, new_flags);
+                    vmscan::rmap_remove(old_pa, mm, page_va);
+                    arch::smp::tlb_shootdown_mask(mm->cpu_mask.load(lib::MemoryOrder::Acquire), page_va, kPageSize);
+                    buddy::put_page(old_pa);
+                    vmscan::rmap_add(new_pa, mm, page_va);
+                } else {
+                    *pte = (*pte & ~sv39::kPteCow) | sv39::kPteW | sv39::kPteD;
+                }
+                arch::sfence_vma_addr(page_va);
+                ++mm->cow_faults;
+                return true;
+            }
+            return false;
+        }
+
+        // -------------------------------------------------------------------
+        // Case 3: File-Backed mmap Fault (defer Page Cache I/O outside lock)
+        // -------------------------------------------------------------------
+        if ((vma->flags & kVmFile) != 0 && vma->vm_inode != nullptr) {
+            file_inode = vma->vm_inode;
+            file_pgoff = vma->vm_pgoff + ((page_va - vma->start) >> mm::kPageShift);
+            file_vma_flags = vma->flags;
+        } else {
+            // ---------------------------------------------------------------
+            // Case 4: 2 MiB User HugePage Demand Fault (VM_HUGEPAGE)
+            // ---------------------------------------------------------------
+            if ((vma->flags & kVmHugepage) != 0) {
+                vaddr_t mega_va = align_down_mega(page_va);
+                if (mega_va >= vma->start && mega_va + sv39::kMegapageSize <= vma->end) {
+                    paddr_t mega_pa = buddy::alloc_pages(9, /*zeroed=*/true);
+                    if (mega_pa != 0) {
+                        buddy::pa_to_page(mega_pa)->flags |= kPageFlagHuge;
+                        if (sv39::map_megapage(mm->page_table, mega_va, mega_pa, vma_to_pte_flags(vma->flags))) {
+                            arch::sfence_vma();
+                            ++mm->huge_faults;
+                            mm->rss_pages += 512;
+                            vmscan::note_huge_alloc();
+                            return true;
+                        }
+                        buddy::put_huge_page(mega_pa);
+                    }
+                }
+            }
+
+            // ---------------------------------------------------------------
+            // Case 5: 4 KiB Anonymous Demand Paging + rmap/Active LRU tracking
+            // ---------------------------------------------------------------
+            paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
+            if (pa == 0) {
+                return false;
+            }
+            if (!sv39::map_page(mm->page_table, page_va, pa, vma_to_pte_flags(vma->flags))) {
+                buddy::free_page(pa);
+                return false;
+            }
+            vmscan::rmap_add(pa, mm, page_va);
+            arch::sfence_vma_addr(page_va);
+            ++mm->demand_faults;
+            ++mm->rss_pages;
+            return true;
+        }
+    }
+
+    // Complete Case 3 (File-Backed Page Cache Fault) outside mm->lock for I/O
+    fs::CachedPage* cp = fs::page_cache::get_page(file_inode, file_pgoff,
+                                                  /*create_zero_if_eof=*/true);
+    if (!cp) {
         return false;
     }
 
-    // Case 2: Anonymous Demand Paging (allocate fresh zeroed physical page on
-    // first access)
-    paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
-    if (pa == 0) {
-        return false;
+    bool ok = false;
+    {
+        sync::IrqLockGuard g(mm->lock);
+        VmArea* vma = mm_find_vma(mm, page_va);
+        if (vma && (vma->flags & kVmFile) && vma->vm_inode == file_inode && vma->flags == file_vma_flags &&
+            vma->vm_pgoff + ((page_va - vma->start) >> kPageShift) == file_pgoff) {
+            if ((file_vma_flags & kVmShared) != 0) {
+                // Zero-copy shared mapping: directly map the Page Cache's
+                // physical 4 KiB frame!
+                buddy::get_page(cp->data_pa);
+                if (sv39::map_page(mm->page_table, page_va, cp->data_pa, vma_to_pte_flags(file_vma_flags))) {
+                    if (is_write || (file_vma_flags & kVmWrite)) {
+                        fs::page_cache::mark_dirty(cp);
+                    }
+                    arch::sfence_vma_addr(page_va);
+                    ++mm->file_faults;
+                    ++mm->rss_pages;
+                    vmscan::note_file_fault();
+                    ok = true;
+                } else {
+                    buddy::put_page(cp->data_pa);
+                }
+            } else {
+                // MAP_PRIVATE file mapping: read shares Page Cache zero-copy
+                // with PTE_COW; write copies into a private anonymous frame!
+                if (is_write) {
+                    paddr_t priv_pa = buddy::alloc_page(/*zeroed=*/false);
+                    if (priv_pa != 0) {
+                        memcpy(arch::direct_ptr<void>(priv_pa), arch::direct_ptr<const void>(cp->data_pa),
+                               mm::kPageSize);
+                        if (sv39::map_page(mm->page_table, page_va, priv_pa, vma_to_pte_flags(file_vma_flags))) {
+                            vmscan::rmap_add(priv_pa, mm, page_va);
+                            arch::sfence_vma_addr(page_va);
+                            ++mm->file_faults;
+                            ++mm->rss_pages;
+                            vmscan::note_file_fault();
+                            ok = true;
+                        } else {
+                            buddy::free_page(priv_pa);
+                        }
+                    }
+                } else {
+                    buddy::get_page(cp->data_pa);
+                    u64 ro_flags = vma_to_pte_flags(file_vma_flags) & ~sv39::kPteW;
+                    ro_flags |= sv39::kPteCow;
+                    if (sv39::map_page(mm->page_table, page_va, cp->data_pa, ro_flags)) {
+                        arch::sfence_vma_addr(page_va);
+                        ++mm->file_faults;
+                        ++mm->rss_pages;
+                        vmscan::note_file_fault();
+                        ok = true;
+                    } else {
+                        buddy::put_page(cp->data_pa);
+                    }
+                }
+            }
+        }
     }
-    if (!sv39::map_page(mm->page_table, page_va, pa, vma_to_pte_flags(vma->flags))) {
-        buddy::free_page(pa);
-        return false;
-    }
-    arch::sfence_vma_addr(page_va);
-    ++mm->demand_faults;
-    return true;
+
+    fs::page_cache::release_page(cp);
+    return ok;
 }
 
 }  // namespace mm

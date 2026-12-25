@@ -2,11 +2,16 @@
 
 import re
 
-LESSON = 15
+LESSON = 16
 EXTRA_CHECKS = (
     ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
     (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),
     (re.compile(r"^\[virtio-net\].*64-desc NAPI", re.MULTILINE), "VirtIO-Net NAPI"),
     (re.compile(r"^\[phase7\] Reliable TCP .*: PASS", re.MULTILINE), "TCP RTO, OOO, Reno"),
     ("[phase9] U-Mode /bin/hello + /bin/crash SIGSEGV hardware isolation: PASS", "U-Mode SIGSEGV isolation"),
+    (re.compile(r"^\[deep-mm\] B1 rmap .*: PASS", re.MULTILINE), "Reverse mapping & swap"),
+    (re.compile(r"^\[deep-mm\] B1 OOM Killer .*: PASS", re.MULTILINE), "OOM scoring"),
+    (re.compile(r"^\[deep-mm\] B2 File-Backed mmap .*: PASS", re.MULTILINE), "File-backed mmap"),
+    (re.compile(r"^\[deep-mm\] B2 2 MiB HugePage .*: PASS", re.MULTILINE), "Huge pages & mprotect"),
+    (re.compile(r"^\[deep-mm\] B3 Mini-KASAN .*: PASS", re.MULTILINE), "Mini-KASAN"),
 )

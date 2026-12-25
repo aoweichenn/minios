@@ -62,6 +62,10 @@ bool probe_extension(u64 eid) {
     return ret.error == kSuccess && ret.value != 0;
 }
 
+Ret set_timer(u64 stime_value) {
+    return call(kEidTime, 0, stime_value);
+}
+
 [[noreturn]] void shutdown(bool system_failure) {
     u64 reason = system_failure ? kSrstReasonSysfail : kSrstReasonNone;
     call(kEidSrst, 0, kSrstTypeShutdown, reason);

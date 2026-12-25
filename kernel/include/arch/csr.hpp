@@ -5,6 +5,44 @@
 namespace arch {
 
 // ---------------------------------------------------------------------------
+// RISC-V S-Mode CSR bit definitions
+// ---------------------------------------------------------------------------
+
+// sstatus bits
+constexpr u64 kSstatusSie = 1ULL << 1;   // Supervisor Interrupt Enable
+constexpr u64 kSstatusSpie = 1ULL << 5;  // Supervisor Previous Interrupt Enable
+constexpr u64 kSstatusSpp = 1ULL << 8;   // Supervisor Previous Privilege (0=U, 1=S)
+
+// sie / sip bits
+constexpr u64 kSieSsie = 1ULL << 1;  // Supervisor Software Interrupt (IPI)
+constexpr u64 kSieStie = 1ULL << 5;  // Supervisor Timer Interrupt
+constexpr u64 kSieSeie = 1ULL << 9;  // Supervisor External Interrupt (PLIC)
+
+// scause bits
+constexpr u64 kScauseInterruptMask = 1ULL << 63;
+constexpr u64 kScauseCodeMask = ~kScauseInterruptMask;
+
+// Common S-Mode Interrupt codes (when scause & SCAUSE_INTERRUPT_MASK != 0)
+constexpr u64 kIrqSSoft = 1;
+constexpr u64 kIrqSTimer = 5;
+constexpr u64 kIrqSExt = 9;
+
+// Common S-Mode Synchronous Exception codes (when scause & SCAUSE_INTERRUPT_MASK == 0)
+constexpr u64 kExcInstMisaligned = 0;
+constexpr u64 kExcInstAccess = 1;
+constexpr u64 kExcIllegalInst = 2;
+constexpr u64 kExcBreakpoint = 3;
+constexpr u64 kExcLoadMisaligned = 4;
+constexpr u64 kExcLoadAccess = 5;
+constexpr u64 kExcStoreMisaligned = 6;
+constexpr u64 kExcStoreAccess = 7;
+constexpr u64 kExcEcallU = 8;
+constexpr u64 kExcEcallS = 9;
+constexpr u64 kExcInstPageFault = 12;
+constexpr u64 kExcLoadPageFault = 13;
+constexpr u64 kExcStorePageFault = 15;
+
+// ---------------------------------------------------------------------------
 // RISC-V S-Mode CSR helpers
 // ---------------------------------------------------------------------------
 
@@ -81,6 +119,40 @@ inline u64 read_tp() {
 inline void write_tp(u64 val) {
     asm volatile("mv tp, %0" : : "r"(val));
 }
+
+inline u64 read_fp() {
+    u64 val;
+    asm volatile("mv %0, fp" : "=r"(val));
+    return val;
+}
+
+inline void enable_irq() {
+    asm volatile("csrs sstatus, %0" : : "r"(kSstatusSie) : "memory");
+}
+
+inline void disable_irq() {
+    asm volatile("csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
+}
+
+inline bool irq_enabled() {
+    return (read_sstatus() & kSstatusSie) != 0;
+}
+
+// RAII interrupt guard (analogous to Linux local_irq_save / local_irq_restore)
+class IrqGuard {
+public:
+    IrqGuard() : was_enabled_(irq_enabled()) { disable_irq(); }
+    ~IrqGuard() {
+        if (this->was_enabled_) {
+            enable_irq();
+        }
+    }
+    IrqGuard(const IrqGuard&) = delete;
+    IrqGuard& operator=(const IrqGuard&) = delete;
+
+private:
+    bool was_enabled_;
+};
 
 // ---------------------------------------------------------------------------
 // RISC-V Memory Barriers (RVWMO) & CPU hints

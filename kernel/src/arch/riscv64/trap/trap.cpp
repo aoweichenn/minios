@@ -1,0 +1,147 @@
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/timer.hpp>
+#include <arch/trap.hpp>
+#include <drivers/plic.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+
+extern "C" void kernel_trap_entry();
+
+namespace arch::trap {
+
+namespace {
+
+u64 g_breakpoint_count = 0;
+
+// Determine RISC-V instruction length (2 bytes for compressed RVC, 4 bytes for standard 32-bit).
+inline u64 riscv_insn_len(vaddr_t pc) {
+    u16 half = *reinterpret_cast<const u16*>(pc);
+    return (half & 0x3U) == 0x3U ? 4ULL : 2ULL;
+}
+
+}  // namespace
+
+const char* cause_name(u64 scause) {
+    bool is_irq = (scause & kScauseInterruptMask) != 0;
+    u64 code = scause & kScauseCodeMask;
+    if (is_irq) {
+        switch (code) {
+            case kIrqSSoft: {
+                return "Supervisor Software Interrupt";
+            }
+            case kIrqSTimer: {
+                return "Supervisor Timer Interrupt";
+            }
+            case kIrqSExt: {
+                return "Supervisor External Interrupt";
+            }
+            default: {
+                return "Unknown Interrupt";
+            }
+        }
+    }
+    switch (code) {
+        case kExcInstMisaligned: {
+            return "Instruction Address Misaligned";
+        }
+        case kExcInstAccess: {
+            return "Instruction Access Fault";
+        }
+        case kExcIllegalInst: {
+            return "Illegal Instruction";
+        }
+        case kExcBreakpoint: {
+            return "Breakpoint (ebreak)";
+        }
+        case kExcLoadMisaligned: {
+            return "Load Address Misaligned";
+        }
+        case kExcLoadAccess: {
+            return "Load Access Fault";
+        }
+        case kExcStoreMisaligned: {
+            return "Store Address Misaligned";
+        }
+        case kExcStoreAccess: {
+            return "Store Access Fault";
+        }
+        case kExcEcallU: {
+            return "Environment Call from U-Mode";
+        }
+        case kExcEcallS: {
+            return "Environment Call from S-Mode";
+        }
+        case kExcInstPageFault: {
+            return "Instruction Page Fault";
+        }
+        case kExcLoadPageFault: {
+            return "Load Page Fault";
+        }
+        case kExcStorePageFault: {
+            return "Store Page Fault";
+        }
+        default: {
+            return "Unknown Exception";
+        }
+    }
+}
+
+u64 breakpoint_count() {
+    return g_breakpoint_count;
+}
+
+void init() {
+    u64 entry_addr = reinterpret_cast<u64>(&kernel_trap_entry);
+    KASSERT((entry_addr & 0x3ULL) == 0, "kernel_trap_entry must be 4-byte aligned");
+    arch::write_stvec(entry_addr);  // Direct mode (low 2 bits = 00)
+}
+
+}  // namespace arch::trap
+
+extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
+    using namespace arch;
+
+    PerCpu& cpu = current_cpu();
+    ++cpu.irq_depth;
+
+    bool is_irq = (tf->scause & kScauseInterruptMask) != 0;
+    u64 code = tf->scause & kScauseCodeMask;
+
+    if (is_irq) {
+        switch (code) {
+            case kIrqSTimer: {
+                arch::timer::on_tick();
+                break;
+            }
+            case kIrqSExt: {
+                u32 irq = drivers::plic::claim(cpu.hartid);
+                if (irq != 0) {
+                    lib::kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    drivers::plic::complete(cpu.hartid, irq);
+                }
+                break;
+            }
+            default: {
+                lib::kprintf("[trap] Unhandled interrupt: %s (code=%lu)\n", arch::trap::cause_name(tf->scause), code);
+                break;
+            }
+        }
+    } else {
+        switch (code) {
+            case kExcBreakpoint: {
+                u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
+                lib::kprintf("[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu bytes)\n", tf->sepc, insn_len);
+                tf->sepc += insn_len;
+                ++arch::trap::g_breakpoint_count;
+                break;
+            }
+            default: {
+                KPANIC("Unhandled trap: %s (scause=0x%016lx, sepc=0x%016lx, stval=0x%016lx)",
+                       arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+            }
+        }
+    }
+
+    --cpu.irq_depth;
+}

@@ -13,7 +13,7 @@
 - [x] **Phase 0：SMP-Ready 裸机启动底座**
   - **实现内容**：OpenSBI 引导进入 S-Mode (`0x80200000`)、多核启动栈布局、清 `.bss`、执行 `.init_array`、极简 NS16550A UART、`kprintf`、`PerCpu` (`tp`)、DTB 校验、OpenSBI SRST 关机、QEMU 自动化测试。
   - **对应 Linux 源码**：`arch/riscv/kernel/head.S`、`init/main.c`、`drivers/tty/serial/8250/`、`arch/riscv/kernel/sbi.c`。
-- [ ] **Phase 1：陷入、中断与高精度时钟**
+- [x] **Phase 1：陷入、中断与高精度时钟**
   - **实现内容**：`stvec` 汇编入口、`TrapFrame` 保存恢复、同步异常/时钟中断/外部中断分发、SBI Timer & 极简 PLIC 封装、`panic` 与调用栈回溯。
   - **对应 Linux 源码**：`arch/riscv/kernel/entry.S`、`kernel/irq/`、`drivers/clocksource/timer-riscv.c`。
 - [ ] **Phase 2：现代内存管理（上）— Buddy + Sv39 高半核 + Per-CPU SLUB**

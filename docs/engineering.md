@@ -103,3 +103,5 @@
 课程编号和测试阶段分开。Phase 0 到 9 描述核心子系统，从第 10 课起，新增的串口检查写在 `scripts/lesson.py`。`make shell` 使用 `build/interactive/kernel.elf`，普通自检使用 `build/kernel.elf`。`make clean` 保留虚拟磁盘。
 
 `make utm` 使用 Python 打包交互内核。已有 `build/minios.utm` 时会拒绝覆盖。用 `python3 scripts/make_utm.py build/second.utm` 创建另一个包。默认串口测试覆盖小容量镜像，不能代替 UTM 大容量实验。
+
+`make test-shell` 会等待交互提示符，发送 `echo uart-ok` 和 `poweroff`，检查回显和退出状态。

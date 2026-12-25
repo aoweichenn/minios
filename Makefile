@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-11.img
-SHELL_IMG := $(BUILD_DIR)/disk-11.img
+RUN_IMG   := $(BUILD_DIR)/run-12.img
+SHELL_IMG := $(BUILD_DIR)/disk-12.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -84,6 +84,7 @@ CXX_SRCS := \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
+	shared/src/path.cpp \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/kmain.cpp
 
@@ -172,12 +173,12 @@ utm:
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p9
+test: test-p9 test-shell
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers check-constants test-host compdb
+test-all: build check-layers check-headers check-constants test-host compdb test-shell
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -204,6 +205,11 @@ check-headers:
 
 test-host:
 	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+
+.PHONY: test-shell
+test-shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_shell.py "$(BUILD_DIR)/interactive/kernel.elf"
 
 # 大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
 ifeq ($(WIDE_SMP),1)
@@ -250,7 +256,7 @@ help:
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-constants - validate constant names"
-	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
+	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host / test-shell"
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

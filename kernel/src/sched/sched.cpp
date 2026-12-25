@@ -340,22 +340,20 @@ void WaitQueueHead::remove(WaitEntry* entry) {
 
 void WaitQueueHead::wake_one(u32 events) {
     Task* to_wake = nullptr;
-    WaitEntry* cb_entry = nullptr;
     {
         sync::IrqLockGuard g(this->lock);
         if (!this->waiters.empty()) {
             lib::ListHead* node = this->waiters.next;
             WaitEntry* entry = lib::container_of(node, &WaitEntry::link);
             if (entry->callback != nullptr) {
-                cb_entry = entry;
+                // Invoke callback while holding wq.lock (like Linux __wake_up_common)
+                // so concurrent WaitQueueHead::remove() cannot free the entry mid-callback!
+                entry->callback(entry, events);
             } else {
                 node->unlink();
                 to_wake = entry->task;
             }
         }
-    }
-    if (cb_entry != nullptr) {
-        cb_entry->callback(cb_entry, events);
     }
     if (to_wake != nullptr) {
         wake_up_task(to_wake);
@@ -363,12 +361,9 @@ void WaitQueueHead::wake_one(u32 events) {
 }
 
 void WaitQueueHead::wake_all(u32 events) {
-    // Collect sleeping tasks & callbacks without holding lock during wakeups
     constexpr usize kMaxBatch = 32;
     Task* tasks[kMaxBatch];
     usize ntasks = 0;
-    WaitEntry* cbs[kMaxBatch];
-    usize ncbs = 0;
 
     {
         sync::IrqLockGuard g(this->lock);
@@ -377,9 +372,8 @@ void WaitQueueHead::wake_all(u32 events) {
             lib::ListHead* next = cur->next;
             WaitEntry* entry = lib::container_of(cur, &WaitEntry::link);
             if (entry->callback != nullptr) {
-                if (ncbs < kMaxBatch) {
-                    cbs[ncbs++] = entry;
-                }
+                // Synchronized under wq.lock against concurrent remove() + delete
+                entry->callback(entry, events);
             } else {
                 cur->unlink();
                 if (ntasks < kMaxBatch && entry->task != nullptr) {
@@ -390,9 +384,6 @@ void WaitQueueHead::wake_all(u32 events) {
         }
     }
 
-    for (usize i = 0; i < ncbs; ++i) {
-        cbs[i]->callback(cbs[i], events);
-    }
     for (usize i = 0; i < ntasks; ++i) {
         wake_up_task(tasks[i]);
     }

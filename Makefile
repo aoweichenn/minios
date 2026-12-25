@@ -75,6 +75,7 @@ CXX_SRCS := \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
+	kernel/src/net/dns_http.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
 	kernel/src/shell/shell.cpp \

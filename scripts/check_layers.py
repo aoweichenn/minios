@@ -29,7 +29,7 @@ def check():
     ranks = read_layers()
     graph = TopologicalSorter()
     count = 0
-    for root in (Path("kernel"), Path("user")):
+    for root in (Path("kernel"), Path("user"), Path("shared")):
         for path in sorted(root.rglob("*")):
             if path.suffix not in {".cpp", ".hpp", ".S"}:
                 continue
@@ -48,7 +48,8 @@ def check():
                     raise ValueError(f"{location} 请从公开目录使用尖括号包含头文件")
                 if name in {"stdint.h", "stddef.h", "stdarg.h"}:
                     continue
-                header = root / "include" / name
+                header_root = Path("shared") if name.startswith("abi/") else root
+                header = header_root / "include" / name
                 if header.suffix != ".hpp" or not header.is_file():
                     raise ValueError(f"{location} 找不到公开头文件 {header}")
                 if layer(header, ranks) > rank:

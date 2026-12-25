@@ -123,9 +123,29 @@ void destroy_user_page_table(PageTable* root) {
     buddy::free_page(arch::physical_address(root));
 }
 
+vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end) {
+    // 跳过未建立的整棵子树。即使申请几 GiB，也只遍历已经存在的页表。
+    while (va < end) {
+        auto* table = root;
+        for (i32 level = 2; level >= 0; --level) {
+            const auto pte = table->entries[vpn(va, level)];
+            if (pte == 0) {
+                const auto span = 1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + 9 * level);
+                va = (va & ~(span - 1)) + span;
+                break;
+            }
+            if (level == 0 || pte_is_leaf(pte)) {
+                return va;
+            }
+            table = arch::direct_ptr<PageTable>(pte_to_pa(pte));
+        }
+    }
+    return end;
+}
+
 bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     u64* pte = walk(root, va, 0, /*alloc=*/true);
-    if (!pte) {
+    if (!pte || *pte != 0) {
         return false;
     }
     *pte = pa_to_pte(pa, flags | MINIOS_MM_PTE_VALID_MASK | MINIOS_MM_PTE_ACCESSED_MASK | MINIOS_MM_PTE_DIRTY_MASK);
@@ -136,7 +156,7 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     KASSERT((va & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0, "megapage VA must be 2 MiB aligned");
     KASSERT((pa & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0, "megapage PA must be 2 MiB aligned");
     u64* pte = walk(root, va, 1, /*alloc=*/true);
-    if (!pte) {
+    if (!pte || *pte != 0) {
         return false;
     }
     *pte = pa_to_pte(pa, flags | MINIOS_MM_PTE_VALID_MASK | MINIOS_MM_PTE_ACCESSED_MASK | MINIOS_MM_PTE_DIRTY_MASK);

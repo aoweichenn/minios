@@ -1,0 +1,12 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace abi {
+
+// 栈按需映射。这是用户进程可用的虚拟范围，未触及的页不占物理内存。
+constexpr uint64_t MINIOS_ABI_USER_SPACE_END = 1ULL << 38;
+constexpr uint64_t MINIOS_ABI_USER_STACK_TOP = MINIOS_ABI_USER_SPACE_END - 4096;
+constexpr uint64_t MINIOS_ABI_USER_STACK_BYTES = 8ULL * 1024 * 1024;
+
+}  // namespace abi

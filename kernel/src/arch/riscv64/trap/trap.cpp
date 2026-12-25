@@ -6,6 +6,8 @@
 #include <drivers/plic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
+#include <mm/vma.hpp>
+#include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
 extern "C" void kernel_trap_entry();
@@ -96,6 +98,7 @@ u64 breakpoint_count() {
 void init() {
     u64 entry_addr = reinterpret_cast<u64>(&kernel_trap_entry);
     KASSERT((entry_addr & 0x3ULL) == 0, "kernel_trap_entry must be 4-byte aligned");
+    asm volatile("csrw sscratch, zero");
     arch::write_stvec(entry_addr);  // Direct mode (low 2 bits = 00)
 }
 
@@ -135,6 +138,33 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
         }
     } else {
         switch (code) {
+            case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
+                // Enable interrupts while servicing blocking syscalls (wait/sleep/read)
+                arch::enable_irq();
+                proc::syscall::dispatch(tf);
+                arch::disable_irq();
+                break;
+            }
+            case MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE: {
+                [[fallthrough]];
+            }
+            case MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE: {
+                [[fallthrough]];
+            }
+            case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
+                sched::Task* cur = sched::current();
+                bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                if (cur && cur->mm && mm::do_page_fault(cur->mm, tf->stval, tf->scause)) {
+                    break;
+                }
+                if (from_user) {
+                    lib::kprintf("[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx (%s)\n", cur ? cur->pid : 0,
+                                 tf->stval, tf->sepc, arch::trap::cause_name(tf->scause));
+                    sched::exit_current(-11);
+                }
+                KPANIC("Kernel page fault: %s (scause=0x%016lx, sepc=0x%016lx, stval=0x%016lx)",
+                       arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+            }
             case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
                 u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
                 lib::kprintf("[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu bytes)\n", tf->sepc, insn_len);

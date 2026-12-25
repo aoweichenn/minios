@@ -2,7 +2,7 @@
 
 import re
 
-LESSON = 18
+LESSON = 19
 EXTRA_CHECKS = (
     ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
     (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),
@@ -19,4 +19,6 @@ EXTRA_CHECKS = (
     (re.compile(r"^\[topic-c\] C1 EEVDF .*: PASS", re.MULTILINE), "EEVDF & priority inheritance"),
     (re.compile(r"^\[topic-c\] C2 MCS .*: PASS", re.MULTILINE), "MCS & MPMC"),
     (re.compile(r"^\[topic-c\] C3 Container .*: PASS", re.MULTILINE), "Namespaces & cgroups"),
+    (re.compile(r"^\[topic-d\] D2 io_uring .*: PASS", re.MULTILINE), "io_uring fixed buffers"),
+    (re.compile(r"^\[topic-d\] D3 Dynamic eBPF .*: PASS", re.MULTILINE), "eBPF tracepoint"),
 )

@@ -15,8 +15,8 @@ MEM       ?= 1G
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-17.img
-SHELL_IMG := $(BUILD_DIR)/disk-17.img
+RUN_IMG   := $(BUILD_DIR)/run-18.img
+SHELL_IMG := $(BUILD_DIR)/disk-18.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -65,8 +65,10 @@ CXX_SRCS := \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
+	kernel/src/sync/pi_mutex.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
+	kernel/src/proc/container.cpp \
 	kernel/src/proc/syscall.cpp \
 	kernel/src/fs/page_cache.cpp \
 	kernel/src/fs/journal.cpp \

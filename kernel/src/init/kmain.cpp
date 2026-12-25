@@ -13,6 +13,7 @@
 #include <lib/panic.hpp>
 #include <lib/types.hpp>
 #include <mm/mm.hpp>
+#include <sched/sched.hpp>
 
 // Linker symbols exported by kernel/src/arch/riscv64/kernel.ld
 extern "C" {
@@ -192,7 +193,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     lib::kprintf("============================================================\n");
-    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 3)\n");
+    lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 4)\n");
     lib::kprintf("============================================================\n");
 
     if (g_ctor_probe.magic == GlobalCtorProbe::MINIOS_INIT_TEST_EXPECTED_MAGIC) {
@@ -220,6 +221,10 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Phase 3: Bring up SMP cores via OpenSBI HSM & run multi-core concurrency stress tests
     arch::smp::init(sys_info.cpu_count, hartid);
     arch::smp::run_selftests();
+
+    // Phase 4: Start Multi-Core EEVDF/CFS Scheduler & run scheduler tests
+    sched::init();
+    sched::run_selftests();
 
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

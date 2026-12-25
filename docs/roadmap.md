@@ -25,7 +25,7 @@
 - [x] **Phase 3：SMP 多核与现代同步原语**
   - **实现内容**：OpenSBI HSM 启动 4 核 (`-smp 4`)、`PerCpu` (`tp`)、Ticket SpinLock、SeqLock、简化版 RCU、RISC-V 弱内存模型 (`RVWMO` / `acquire`-`release`) 多核并发压测。
   - **对应 Linux 源码**：`arch/riscv/kernel/smpboot.c`、`include/linux/percpu.h`、`kernel/locking/`、`kernel/rcu/`。
-- [ ] **Phase 4：多核抢占式调度器（Per-CPU RQ + 简化 CFS / EEVDF）**
+- [x] **Phase 4：多核抢占式调度器（Per-CPU RQ + 简化 CFS / EEVDF）**
   - **实现内容**：`task_struct`、`switch_to` 汇编、每核独立就绪队列（消除全局大锁）、红黑树 + `vruntime`、IPI 跨核唤醒与工作窃取负载均衡。
   - **对应 Linux 源码**：`include/linux/sched.h`、`kernel/sched/core.c`、`kernel/sched/fair.c`。
 - [ ] **Phase 5：现代内存管理（下）+ 用户态（ELF / VMA / COW / `mmap`）**

@@ -100,29 +100,61 @@ void init(paddr_t ram_base_pa, u64 ram_size_bytes, paddr_t kernel_end_pa, paddr_
     g_reserved_end = pages_start + pages_bytes;
     g_pages = reinterpret_cast<Page*>(pages_start);
 
-    // Initialize every Page descriptor as RESERVED first
+    // Zero Page[] array once (64-bit word memset), then mark reserved regions and bulk-insert
+    // usable spans at the largest aligned Buddy order (4 MiB chunks -> ~2048 ops for 8 GiB RAM!)
     memset(g_pages, 0, pages_bytes);
-    for (u64 pfn = 0; pfn < g_total_pages; ++pfn) {
-        g_pages[pfn].link.init();
-        g_pages[pfn].flags = kPageFlagReserved;
-    }
 
-    // Compute DTB reserved range (page-aligned)
     paddr_t dtb_start = dtb_pa != 0 ? align_down(dtb_pa, mm::kPageSize) : 0;
     paddr_t dtb_end = dtb_pa != 0 ? align_up(dtb_pa + dtb_size_bytes, mm::kPageSize) : 0;
 
-    // Feed all usable physical pages into the Buddy allocator; coalescing builds max-order blocks
-    for (u64 pfn = 0; pfn < g_total_pages; ++pfn) {
-        paddr_t pa = g_ram_base + (pfn << mm::kPageShift);
-        if (pa < g_reserved_end) {
-            continue;
+    u64 reserved_pfns = (g_reserved_end - g_ram_base) >> mm::kPageShift;
+    u64 dtb_pfn_start = (dtb_start >= g_ram_base) ? ((dtb_start - g_ram_base) >> mm::kPageShift) : g_total_pages;
+    u64 dtb_pfn_end = (dtb_end >= g_ram_base) ? ((dtb_end - g_ram_base) >> mm::kPageShift) : g_total_pages;
+    if (dtb_pfn_start > g_total_pages) {
+        dtb_pfn_start = g_total_pages;
+    }
+    if (dtb_pfn_end > g_total_pages) {
+        dtb_pfn_end = g_total_pages;
+    }
+
+    for (u64 pfn = 0; pfn < reserved_pfns && pfn < g_total_pages; ++pfn) {
+        g_pages[pfn].flags = kPageFlagReserved;
+    }
+    for (u64 pfn = dtb_pfn_start; pfn < dtb_pfn_end; ++pfn) {
+        g_pages[pfn].flags = kPageFlagReserved;
+    }
+
+    auto add_free_range = [&](u64 start_pfn, u64 end_pfn) {
+        u64 pfn = start_pfn;
+        while (pfn < end_pfn) {
+            usize order = kBuddyMaxOrder;
+            while (order > 0) {
+                u64 block_pages = 1ULL << order;
+                if ((pfn & (block_pages - 1ULL)) == 0 && pfn + block_pages <= end_pfn) {
+                    break;
+                }
+                --order;
+            }
+            add_free_block_locked(pfn, order);
+            u64 added = 1ULL << order;
+            g_managed_pages += added;
+            pfn += added;
         }
-        if (dtb_start != 0 && pa >= dtb_start && pa < dtb_end) {
-            continue;
+    };
+
+    if (dtb_pfn_start > reserved_pfns && dtb_pfn_start < g_total_pages) {
+        add_free_range(reserved_pfns, dtb_pfn_start);
+        if (dtb_pfn_end < g_total_pages) {
+            add_free_range(dtb_pfn_end, g_total_pages);
         }
-        g_pages[pfn].flags = 0;
-        ++g_managed_pages;
-        free_block_coalesce_locked(pfn, 0);
+    } else {
+        u64 start = reserved_pfns;
+        if (dtb_pfn_start <= start && dtb_pfn_end > start) {
+            start = dtb_pfn_end;
+        }
+        if (start < g_total_pages) {
+            add_free_range(start, g_total_pages);
+        }
     }
 }
 

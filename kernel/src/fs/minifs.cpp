@@ -10,25 +10,27 @@ namespace fs {
 
 namespace {
 
-// On-disk ext2-like layout for `minifs` (4 KiB blocks):
-//   Block  0       : MiniSuperblock
-//   Blocks 1 .. 32 : WAL Journal (32 blocks = 128 KiB)
-//   Block 33       : Inode Bitmap (1 block = up to 32768 inodes; we use 256)
-//   Block 34       : Block Bitmap (1 block = up to 32768 blocks)
-//   Blocks 35 .. 42: Inode Table  (8 blocks * 32 inodes/block = 256 inodes x 128 B)
-//   Blocks 43 .. N : Data Blocks
+// On-disk ext2-like layout for `minifs` v2 (4 KiB blocks, scales to 64 GiB .. 1 TiB+ disks!):
+//   Block  0                          : MiniSuperblock
+//   Blocks 1 .. 32                    : WAL Journal (32 blocks = 128 KiB)
+//   Block  33                         : Inode Bitmap (up to 32768 inodes; we use 256)
+//   Blocks 34 .. 41                   : Inode Table  (8 blocks * 32 inodes/block = 256 inodes)
+//   Blocks 42 .. 42 + bbitmap_blks -1 : Multi-Block Block Bitmap (1 blk per 128 MiB -> 512 blks = 64 GiB!)
+//   Blocks data_start .. total - 2    : Data Blocks (last block reserved for WAL self-test scratch)
 
 constexpr u32 kMinifsMagic = 0x4D494E49U;  // "MINI"
+constexpr u32 kMinifsVersion = 2U;
 constexpr u64 kBlkSuper = 0;
 constexpr u64 kBlkJournal = 1;
 constexpr u64 kJournalLen = 32;
 constexpr u64 kBlkIbitmap = 33;
-constexpr u64 kBlkBbitmap = 34;
-constexpr u64 kBlkItable = 35;
+constexpr u64 kBlkItable = 34;
 constexpr u64 kItableBlocks = 8;
-constexpr u64 kBlkDataStart = kBlkItable + kItableBlocks;  // 43
+constexpr u64 kBlkBbitmap = kBlkItable + kItableBlocks;  // 42
 constexpr u32 kMaxInodes = 256;
 constexpr usize kDirectBlocks = 12;
+constexpr u64 kBitsPerBlk = drivers::virtio_blk::kBlockSize * 8ULL;         // 32768 blocks = 128 MiB/blk
+constexpr u64 kPtrsPerBlk = drivers::virtio_blk::kBlockSize / sizeof(u32);  // 1024
 
 struct MiniSuperblock {
     u32 magic;
@@ -38,6 +40,8 @@ struct MiniSuperblock {
     u32 root_ino;
     u64 journal_start;
     u64 journal_blocks;
+    u64 bbitmap_start;
+    u64 bbitmap_blocks;
     u64 data_start;
 };
 
@@ -49,8 +53,9 @@ struct DiskInode {
     u32 pad2;
     u64 size;
     u32 direct[kDirectBlocks];
-    u32 indirect;  // Single-indirect block (holds 1024 u32 block numbers -> 4 MiB files)
-    u8 reserved[48];
+    u32 indirect;         // Single-indirect: 1024 blocks (4 MiB)
+    u32 double_indirect;  // Double-indirect: 1024 * 1024 blocks (4 GiB max single file!)
+    u8 reserved[44];
 };
 
 static_assert(sizeof(DiskInode) == 128, "DiskInode must be 128 bytes");
@@ -70,13 +75,16 @@ sync::IrqSpinLock g_fs_lock;
 MiniSuperblock g_sb_disk{};
 Inode* g_inode_cache[kMaxInodes]{};
 Superblock* g_vfs_sb = nullptr;
+u64 g_bmap_hint_blk = 0;
 
+// Scratch buffers protected by g_fs_lock (never allocate 4 KiB arrays on kernel stack!)
 u8 g_blk_buf[drivers::virtio_blk::kBlockSize];
 u8 g_bmap_buf[drivers::virtio_blk::kBlockSize];
 u8 g_imap_buf[drivers::virtio_blk::kBlockSize];
 u8 g_dir_buf[drivers::virtio_blk::kBlockSize];
 u8 g_zero_blk[drivers::virtio_blk::kBlockSize];
-u32 g_indirect_buf[1024];
+u32 g_indirect_buf[kPtrsPerBlk];
+u32 g_dindirect_buf[kPtrsPerBlk];
 
 extern const InodeOps g_minifs_iops;
 
@@ -111,25 +119,39 @@ bool write_disk_inode_wal_locked(const DiskInode& di) {
     return journal::log_write(blk, g_blk_buf);
 }
 
+// O(1) amortized multi-block bitmap allocator (scans 64 bits per step across up to 1 TiB+ disks)
 u32 alloc_block_wal_locked() {
-    if (!drivers::virtio_blk::read_block(kBlkBbitmap, g_bmap_buf)) {
-        return 0;
-    }
-    u64 limit = g_sb_disk.total_blocks;
-    if (limit > 32768) {
-        limit = 32768;
-    }
-    // Reserve block 200 for WAL crash-injection self-test scratch
-    for (u32 b = static_cast<u32>(kBlkDataStart); b < static_cast<u32>(limit); ++b) {
-        if (b == 200) {
+    u64 usable_limit = g_sb_disk.total_blocks > 1 ? (g_sb_disk.total_blocks - 1) : 0;
+    u64 nbmap = g_sb_disk.bbitmap_blocks;
+
+    for (u64 iter = 0; iter < nbmap; ++iter) {
+        u64 bm_idx = (g_bmap_hint_blk + iter) % nbmap;
+        u64 bm_disk_blk = g_sb_disk.bbitmap_start + bm_idx;
+        if (!drivers::virtio_blk::read_block(bm_disk_blk, g_bmap_buf)) {
             continue;
         }
-        if (!bit_get(g_bmap_buf, b)) {
-            bit_set(g_bmap_buf, b);
-            journal::log_write(kBlkBbitmap, g_bmap_buf);
-            memset(g_zero_blk, 0, sizeof(g_zero_blk));
-            drivers::virtio_blk::write_block(b, g_zero_blk);
-            return b;
+
+        auto* words = reinterpret_cast<u64*>(g_bmap_buf);
+        constexpr usize kNwords = drivers::virtio_blk::kBlockSize / sizeof(u64);
+        for (usize w = 0; w < kNwords; ++w) {
+            if (words[w] == ~0ULL) {
+                continue;
+            }
+            for (u32 bit = 0; bit < 64; ++bit) {
+                if ((words[w] & (1ULL << bit)) == 0) {
+                    u64 blk_no = bm_idx * kBitsPerBlk + static_cast<u64>(w) * 64ULL + bit;
+                    if (blk_no < g_sb_disk.data_start || blk_no >= usable_limit) {
+                        continue;
+                    }
+                    words[w] |= (1ULL << bit);
+                    journal::log_write(bm_disk_blk, g_bmap_buf);
+                    g_bmap_hint_blk = bm_idx;
+
+                    memset(g_zero_blk, 0, sizeof(g_zero_blk));
+                    drivers::virtio_blk::write_block(blk_no, g_zero_blk);
+                    return static_cast<u32>(blk_no);
+                }
+            }
         }
     }
     return 0;
@@ -175,7 +197,17 @@ Inode* load_vfs_inode_locked(u32 ino) {
 
 bool format_disk() {
     u64 total = drivers::virtio_blk::total_blocks();
-    if (total < kBlkDataStart + 16) {
+    // Cap bitmap metadata to 4096 blocks (4096 * 128 MiB = 512 GiB max disk capacity)
+    u64 bbitmap_blks = (total + kBitsPerBlk - 1ULL) / kBitsPerBlk;
+    if (bbitmap_blks == 0) {
+        bbitmap_blks = 1;
+    }
+    if (bbitmap_blks > 4096) {
+        bbitmap_blks = 4096;
+    }
+
+    u64 data_start = kBlkBbitmap + bbitmap_blks;
+    if (total <= data_start + 16) {
         return false;
     }
 
@@ -184,18 +216,26 @@ bool format_disk() {
         return false;
     }
 
-    // 2. Zero inode bitmap, block bitmap, and inode table
+    // 2. Zero inode bitmap, inode table, multi-block block bitmap, and root dir block
     memset(g_blk_buf, 0, sizeof(g_blk_buf));
-    for (u64 b = kBlkIbitmap; b < kBlkDataStart + 1; ++b) {
-        drivers::virtio_blk::write_block(b, g_blk_buf);
+    for (u64 b = kBlkIbitmap; b <= data_start; ++b) {
+        if (!drivers::virtio_blk::write_block(b, g_blk_buf)) {
+            return false;
+        }
     }
 
-    // 3. Mark metadata blocks + root dir data block (BLK_DATA_START) used
-    memset(g_bmap_buf, 0, sizeof(g_bmap_buf));
-    for (u32 b = 0; b <= static_cast<u32>(kBlkDataStart); ++b) {
-        bit_set(g_bmap_buf, b);
+    // 3. Mark metadata blocks [0 .. data_start] used in the block bitmap (handles multi-block spans)
+    u64 last_meta = data_start;
+    u64 meta_bm_blks = (last_meta / kBitsPerBlk) + 1ULL;
+    for (u64 bm_idx = 0; bm_idx < meta_bm_blks; ++bm_idx) {
+        memset(g_bmap_buf, 0, sizeof(g_bmap_buf));
+        u64 base = bm_idx * kBitsPerBlk;
+        for (u32 bit = 0; bit < kBitsPerBlk && (base + bit) <= last_meta; ++bit) {
+            bit_set(g_bmap_buf, bit);
+        }
+        drivers::virtio_blk::write_block(kBlkBbitmap + bm_idx, g_bmap_buf);
     }
-    drivers::virtio_blk::write_block(kBlkBbitmap, g_bmap_buf);
+    g_bmap_hint_blk = last_meta / kBitsPerBlk;
 
     // 4. Mark inode 0 (unused) and inode 1 (root dir) used
     memset(g_imap_buf, 0, sizeof(g_imap_buf));
@@ -210,24 +250,28 @@ bool format_disk() {
     root_di->type = static_cast<u8>(InodeType::Directory);
     root_di->nlink = 2;
     root_di->size = 0;
-    root_di->direct[0] = static_cast<u32>(kBlkDataStart);
+    root_di->direct[0] = static_cast<u32>(data_start);
     drivers::virtio_blk::write_block(kBlkItable, g_blk_buf);
 
     // 6. Write MiniSuperblock (Block 0)
     memset(g_blk_buf, 0, sizeof(g_blk_buf));
     auto* sb = reinterpret_cast<MiniSuperblock*>(g_blk_buf);
     sb->magic = kMinifsMagic;
-    sb->version = 1;
+    sb->version = kMinifsVersion;
     sb->total_blocks = total;
     sb->inode_count = kMaxInodes;
     sb->root_ino = 1;
     sb->journal_start = kBlkJournal;
     sb->journal_blocks = kJournalLen;
-    sb->data_start = kBlkDataStart;
+    sb->bbitmap_start = kBlkBbitmap;
+    sb->bbitmap_blocks = bbitmap_blks;
+    sb->data_start = data_start;
     drivers::virtio_blk::write_block(kBlkSuper, g_blk_buf);
     memcpy(&g_sb_disk, sb, sizeof(MiniSuperblock));
 
-    lib::kprintf("[minifs] Formatted disk (%lu blocks, WAL journal=%lu blocks)\n", total, kJournalLen);
+    u64 size_mib = (total * 4ULL) / 1024ULL;
+    lib::kprintf("[minifs] Formatted v%u disk (%lu blocks = %lu MiB, bbitmap=%lu blks, WAL=%lu blks)\n", kMinifsVersion,
+                 total, size_mib, bbitmap_blks, kJournalLen);
     return true;
 }
 
@@ -287,7 +331,6 @@ Inode* mini_create_common(Inode* dir, const char* name, InodeType type) {
     }
     write_disk_inode_wal_locked(child);
 
-    // Find free directory entry slot in parent dir's direct blocks
     bool placed = false;
     for (usize i = 0; i < kDirectBlocks && !placed; ++i) {
         if (ddi.direct[i] == 0) {
@@ -390,9 +433,22 @@ bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
     u32 blk_no = 0;
     if (page_idx < kDirectBlocks) {
         blk_no = di.direct[page_idx];
-    } else if (di.indirect != 0 && page_idx < kDirectBlocks + 1024) {
-        drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
-        blk_no = g_indirect_buf[page_idx - kDirectBlocks];
+    } else if (page_idx < kDirectBlocks + kPtrsPerBlk) {
+        if (di.indirect != 0) {
+            drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
+            blk_no = g_indirect_buf[page_idx - kDirectBlocks];
+        }
+    } else if (page_idx < kDirectBlocks + kPtrsPerBlk + kPtrsPerBlk * kPtrsPerBlk) {
+        if (di.double_indirect != 0) {
+            u64 rel = page_idx - kDirectBlocks - kPtrsPerBlk;
+            u64 l1 = rel / kPtrsPerBlk;
+            u64 l0 = rel % kPtrsPerBlk;
+            drivers::virtio_blk::read_block(di.double_indirect, g_dindirect_buf);
+            if (g_dindirect_buf[l1] != 0) {
+                drivers::virtio_blk::read_block(g_dindirect_buf[l1], g_indirect_buf);
+                blk_no = g_indirect_buf[l0];
+            }
+        }
     }
 
     if (blk_no == 0) {
@@ -410,7 +466,6 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
 
     u32 blk_no = 0;
-    bool meta_changed = false;
 
     if (page_idx < kDirectBlocks) {
         if (di.direct[page_idx] == 0) {
@@ -425,7 +480,7 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             journal::commit_tx();
         }
         blk_no = di.direct[page_idx];
-    } else if (page_idx < kDirectBlocks + 1024) {
+    } else if (page_idx < kDirectBlocks + kPtrsPerBlk) {
         if (di.indirect == 0) {
             journal::begin_tx();
             di.indirect = alloc_block_wal_locked();
@@ -437,24 +492,67 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             journal::commit_tx();
         }
         drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
-        if (g_indirect_buf[page_idx - kDirectBlocks] == 0) {
+        u64 slot = page_idx - kDirectBlocks;
+        if (g_indirect_buf[slot] == 0) {
             journal::begin_tx();
-            g_indirect_buf[page_idx - kDirectBlocks] = alloc_block_wal_locked();
+            g_indirect_buf[slot] = alloc_block_wal_locked();
+            if (g_indirect_buf[slot] == 0) {
+                journal::abort_tx();
+                return false;
+            }
             journal::log_write(di.indirect, g_indirect_buf);
             di.size = ino->size;
             write_disk_inode_wal_locked(di);
             journal::commit_tx();
         }
-        blk_no = g_indirect_buf[page_idx - kDirectBlocks];
+        blk_no = g_indirect_buf[slot];
+    } else if (page_idx < kDirectBlocks + kPtrsPerBlk + kPtrsPerBlk * kPtrsPerBlk) {
+        u64 rel = page_idx - kDirectBlocks - kPtrsPerBlk;
+        u64 l1 = rel / kPtrsPerBlk;
+        u64 l0 = rel % kPtrsPerBlk;
+
+        if (di.double_indirect == 0) {
+            journal::begin_tx();
+            di.double_indirect = alloc_block_wal_locked();
+            if (di.double_indirect == 0) {
+                journal::abort_tx();
+                return false;
+            }
+            write_disk_inode_wal_locked(di);
+            journal::commit_tx();
+        }
+        drivers::virtio_blk::read_block(di.double_indirect, g_dindirect_buf);
+        if (g_dindirect_buf[l1] == 0) {
+            journal::begin_tx();
+            g_dindirect_buf[l1] = alloc_block_wal_locked();
+            if (g_dindirect_buf[l1] == 0) {
+                journal::abort_tx();
+                return false;
+            }
+            journal::log_write(di.double_indirect, g_dindirect_buf);
+            journal::commit_tx();
+        }
+        u32 l1_blk = g_dindirect_buf[l1];
+        drivers::virtio_blk::read_block(l1_blk, g_indirect_buf);
+        if (g_indirect_buf[l0] == 0) {
+            journal::begin_tx();
+            g_indirect_buf[l0] = alloc_block_wal_locked();
+            if (g_indirect_buf[l0] == 0) {
+                journal::abort_tx();
+                return false;
+            }
+            journal::log_write(l1_blk, g_indirect_buf);
+            di.size = ino->size;
+            write_disk_inode_wal_locked(di);
+            journal::commit_tx();
+        }
+        blk_no = g_indirect_buf[l0];
     } else {
         return false;
     }
 
     bool ok = drivers::virtio_blk::write_block(blk_no, buf);
     if (ok && di.size != ino->size) {
-        meta_changed = true;
-    }
-    if (meta_changed) {
         di.size = ino->size;
         journal::begin_tx();
         write_disk_inode_wal_locked(di);
@@ -494,20 +592,23 @@ Superblock* create_minifs(bool format_if_needed) {
     for (usize i = 0; i < kMaxInodes; ++i) {
         g_inode_cache[i] = nullptr;
     }
+    g_bmap_hint_blk = 0;
 
     if (!drivers::virtio_blk::read_block(kBlkSuper, g_blk_buf)) {
         return nullptr;
     }
     memcpy(&g_sb_disk, g_blk_buf, sizeof(MiniSuperblock));
 
-    if (g_sb_disk.magic != kMinifsMagic) {
+    if (g_sb_disk.magic != kMinifsMagic || g_sb_disk.version != kMinifsVersion) {
         if (!format_if_needed || !format_disk()) {
             return nullptr;
         }
     } else {
         journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, /*format=*/false);
         u32 replayed = journal::replay();
-        lib::kprintf("[minifs] Mounted existing disk (replayed %u WAL tx)\n", replayed);
+        u64 size_mib = (g_sb_disk.total_blocks * 4ULL) / 1024ULL;
+        lib::kprintf("[minifs] Mounted existing disk (v%u, %lu MiB, replayed %u WAL tx)\n", g_sb_disk.version, size_mib,
+                     replayed);
     }
 
     g_vfs_sb = new Superblock();

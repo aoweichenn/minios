@@ -152,6 +152,11 @@ shell:
 		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
 		-kernel $(BUILD_DIR)/interactive/kernel.elf
 
+.PHONY: utm
+utm:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@$(PYTHON) scripts/make_utm.py --kernel "$(BUILD_DIR)/interactive/kernel.elf" "$(BUILD_DIR)/minios.utm"
+
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
@@ -200,6 +205,6 @@ help:
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
-	@echo "make shell    - build a separate interactive image"
+	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

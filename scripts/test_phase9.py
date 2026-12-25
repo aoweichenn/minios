@@ -6,6 +6,7 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
     ("[limits] swap slots 4096: PASS", "swap slots 4096"),
     ("[limits] BPF 4096: PASS", "BPF 4096"),
     ("[limits] SQ 32768 CQ 65536 + backpressure: PASS", "SQ 32768 CQ 65536 + backpressure"),
+    ("[limits] fixed buffers 16384: PASS", "fixed buffers 16384"),
     ("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS", "io_uring SQ/CQ batch & IO_LINK"),
     ("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS", "io_uring SQPOLL zero-syscall async I/O"),
     ("[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram VM: PASS", "Mini-eBPF Verifier & Histogram VM"),

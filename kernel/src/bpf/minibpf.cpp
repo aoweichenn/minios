@@ -1,13 +1,24 @@
 #include <bpf/minibpf.hpp>
+#include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
+#include <lib/string.hpp>
 
 namespace bpf {
 
 namespace {
 
 lib::Atomic<u64> g_bpf_map[MINIOS_BPF_MAP_ENTRY_LIMIT];
+
+struct AttachedProg {
+    lib::Atomic<bool> active{false};
+    usize len = 0;
+    Insn insns[MINIOS_BPF_PROGRAM_INSN_LIMIT]{};
+    lib::Atomic<u64> hits{0};
+};
+
+AttachedProg g_tracepoints[static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)];
 
 }  // namespace
 
@@ -173,6 +184,51 @@ u64 map_get(usize key) {
                                             : 0;
 }
 
+bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len) {
+    usize idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT) || !prog || len == 0 ||
+        len > MINIOS_BPF_PROGRAM_INSN_LIMIT) {
+        return false;
+    }
+    if (!verify(prog, len).ok) {
+        return false;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    slot.active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    memcpy(slot.insns, prog, len * sizeof(Insn));
+    slot.len = len;
+    slot.hits.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    slot.active.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return true;
+}
+
+void detach_tracepoint(TracePoint tp) {
+    usize idx = static_cast<usize>(tp);
+    if (idx < static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        g_tracepoints[idx].active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    }
+}
+
+void trace_event(TracePoint tp, u64 ctx_value) {
+    usize idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        return;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    if (!slot.active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    slot.hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    exec(slot.insns, slot.len, ctx_value);
+}
+
+u64 tracepoint_hits(TracePoint tp) {
+    usize idx = static_cast<usize>(tp);
+    return idx < static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)
+               ? g_tracepoints[idx].hits.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)
+               : 0;
+}
+
 static void test_program_length() {
     constexpr usize MINIOS_BPF_TEST_INSN_COUNT = 4096;
     auto* prog = new Insn[MINIOS_BPF_TEST_INSN_COUNT + 1]();
@@ -235,6 +291,29 @@ void run_phase9_bpf_tests() {
         "VM: PASS "
         "(b0=%lu, b1=%lu, b2=%lu)\n",
         map_get(0), map_get(1), map_get(2));
+
+    // 4. Topic D3: Dynamic Kernel Tracepoint attachment on VFS read()
+    const Insn tp_prog[] = {
+        {Op::MINIOS_BPF_VM_MOV_IMM_OPCODE, 0, 0, 0, 10},  // R0 = bucket 10 (live VfsRead counter)
+        {Op::MINIOS_BPF_VM_MAP_INC_OPCODE, 0, 0, 0, 0},   // bpf_map[10]++
+        {Op::MINIOS_BPF_VM_EXIT_OPCODE, 0, 0, 0, 0},
+    };
+    KASSERT(attach_tracepoint(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, tp_prog, 3),
+            "Failed to attach eBPF tracepoint to VfsRead");
+    fs::File* tf = fs::open("/proc/meminfo", fs::MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(tf != nullptr, "tracepoint open /proc/meminfo failed");
+    char tbuf[64];
+    fs::read(tf, tbuf, sizeof(tbuf));
+    fs::read(tf, tbuf, sizeof(tbuf));
+    fs::close(tf);
+    u64 tp_hits = tracepoint_hits(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    u64 tp_map = map_get(10);
+    detach_tracepoint(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    KASSERT(tp_hits >= 2 && tp_map >= 2, "Dynamic eBPF VfsRead tracepoint did not fire!");
+    lib::kprintf(
+        "[topic-d] D3 Dynamic eBPF Tracepoint (vfs_read hits=%lu, "
+        "map[10]=%lu): PASS\n",
+        tp_hits, tp_map);
 }
 
 }  // namespace bpf

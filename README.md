@@ -1,10 +1,10 @@
-# minios · 第 18 课
+# minios · 第 19 课
 
-专题 C — 完整 EEVDF+PI 锁、MCS/MPMC 高并发原语与轻量级容器（Namespace + Cgroup v2）
+专题 D 深化 — io_uring 固定缓冲区（IORING_REGISTER_BUFFERS）与 Mini-eBPF 动态内核 Tracepoint
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-19`。 用 `git diff course/lesson-17..course/lesson-18 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-20`。 用 `git diff course/lesson-18..course/lesson-19 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 

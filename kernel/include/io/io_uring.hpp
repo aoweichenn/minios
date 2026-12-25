@@ -12,6 +12,15 @@ constexpr u8 kIoringOpNop = 0;
 constexpr u8 kIoringOpRead = 1;
 constexpr u8 kIoringOpWrite = 2;
 constexpr u8 kIoringOpFsync = 3;
+constexpr u8 kIoringOpReadFixed = 4;   // Pre-registered fixed buffer read
+constexpr u8 kIoringOpWriteFixed = 5;  // Pre-registered fixed buffer write
+
+constexpr usize kMaxFixedBuffers = 8;
+
+struct FixedBuffer {
+    void* base = nullptr;
+    usize len = 0;
+};
 
 // SQE flags
 constexpr u8 kIosqeIoLink = 1U << 0;  // Link this SQE to the next SQE in a serial chain
@@ -30,6 +39,7 @@ struct Sqe {
     usize len = 0;
     u64 offset = 0;
     u64 user_data = 0;
+    u16 buf_index = 0;  // Index into registered fixed_bufs[] for *_FIXED ops
 };
 
 struct Cqe {
@@ -48,6 +58,8 @@ struct IoUring {
 
     Sqe sqes[kRingEntries]{};
     Cqe cqes[kRingEntries]{};
+    FixedBuffer fixed_bufs[kMaxFixedBuffers]{};
+    usize num_fixed_bufs = 0;
 
     bool sqpoll_enabled = false;
     lib::Atomic<bool> sqpoll_stop{false};
@@ -64,6 +76,7 @@ struct IoUring {
 };
 
 IoUring* uring_setup(u32 flags = 0);
+bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count);
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);
 void uring_destroy(IoUring* ring);
 

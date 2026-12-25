@@ -93,7 +93,8 @@ struct Inode {
     void init_lists() { this->cached_pages.init(); }
 };
 
-// Layer 2: Dentry (path component node cached in Dcache with SeqLock for RCU-walk!)
+// Layer 2: Dentry (path component node cached in Dcache with SeqLock for
+// RCU-walk!)
 struct Dentry {
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES]{};
     Dentry* parent = nullptr;
@@ -111,7 +112,8 @@ struct Dentry {
     }
 };
 
-// Layer 1: File (represents an open file description with independent offset & FileOps)
+// Layer 1: File (represents an open file description with independent offset &
+// FileOps)
 struct File {
     Dentry* dentry = nullptr;
     Inode* inode = nullptr;
@@ -163,7 +165,8 @@ extern const FileOps MINIOS_FS_CACHE_FILE_OPS;
 // Core VFS API
 // ---------------------------------------------------------------------------
 
-void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt (minifs), /overlay
+void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt
+              // (minifs), /overlay
 
 bool mount(const char* mountpoint, Superblock* sb);
 Dentry* root_dentry();
@@ -211,7 +214,8 @@ struct MiniFsStats {
 };
 bool get_minifs_stats(MiniFsStats& out);
 
-// Phase 6 comprehensive VFS + Page Cache + minifs + WAL + RCU-walk + OverlayFS test suite
+// Phase 6 comprehensive VFS + Page Cache + minifs + WAL + RCU-walk + OverlayFS
+// test suite
 void run_phase6_selftests();
 
 }  // namespace fs

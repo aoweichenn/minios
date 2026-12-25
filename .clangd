@@ -1,0 +1,16 @@
+CompileFlags:
+  CompilationDatabase: .
+  Remove:
+    - -Wframe-larger-than=*
+
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None
+
+InlayHints:
+  Enabled: Yes
+  ParameterNames: Yes
+  DeducedTypes: Yes
+
+Index:
+  Background: Build

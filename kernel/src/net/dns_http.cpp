@@ -108,7 +108,8 @@ void dns_cache_store(const char* host, u32 ip) {
     g_dns_cache[0].valid = true;
 }
 
-// Advance `off` past a DNS wire-format name (handles 0xC0 compression pointers cleanly!)
+// Advance `off` past a DNS wire-format name (handles 0xC0 compression pointers
+// cleanly!)
 bool dns_skip_name(const u8* pkt, usize pkt_len, usize& off) {
     usize guard = 0;
     while (off < pkt_len && guard++ < 128) {
@@ -245,8 +246,10 @@ void httpd_server_thread(void*) {
         sched::exit_current(1);
     }
 
-    lib::kprintf("[httpd] Listening on http://127.0.0.1:%u/ (try: curl http://127.0.0.1:%u/)\n", g_httpd_port,
-                 g_httpd_port);
+    lib::kprintf(
+        "[httpd] Listening on http://127.0.0.1:%u/ (try: curl "
+        "http://127.0.0.1:%u/)\n",
+        g_httpd_port, g_httpd_port);
 
     auto* req_buf = new char[512];
     auto* body_buf = new char[1024];
@@ -294,8 +297,11 @@ void httpd_server_thread(void*) {
                     u64 tot_mib = ((st.total_blocks + 1ULL) * 4ULL) / 1024ULL;
                     u64 free_mib = (st.free_blocks * 4ULL) / 1024ULL;
                     blen = lib::ksnprintf(body_buf, 1024,
-                                          "minifs v%u (ext4-style)\nGroups: %u\nSize: %lu MiB (Free: %lu MiB)\n"
-                                          "Inodes: %lu (Free: %lu)\nExtMerge: %lu  ExtSplit: %lu\n",
+                                          "minifs v%u (ext4-style)\nGroups: "
+                                          "%u\nSize: %lu MiB (Free: %lu "
+                                          "MiB)\n"
+                                          "Inodes: %lu (Free: %lu)\nExtMerge: %lu  "
+                                          "ExtSplit: %lu\n",
                                           st.version, st.num_groups, tot_mib, free_mib, st.total_inodes, st.free_inodes,
                                           st.ext_coalesces, st.ext_tree_splits);
                 }
@@ -303,8 +309,11 @@ void httpd_server_thread(void*) {
                 NetStats nst = get_stats();
                 blen = lib::ksnprintf(body_buf, 1024,
                                       "<html><body><h1>Hello from minios 0.9.3-ext4 httpd!</h1>\n"
-                                      "<p>Arch: riscv64 rv64gc Sv39 | CPUs: %u | Uptime: %lu s</p>\n"
-                                      "<p>Net RX: %lu pkts (%lu B), TX: %lu pkts (%lu B), NAPI polls: %lu</p>\n"
+                                      "<p>Arch: riscv64 rv64gc Sv39 | CPUs: %u | Uptime: %lu "
+                                      "s</p>\n"
+                                      "<p>Net RX: %lu pkts (%lu B), TX: %lu pkts (%lu B), NAPI "
+                                      "polls: "
+                                      "%lu</p>\n"
                                       "<p>Endpoints: / , /meminfo , /df</p></body></html>\n",
                                       arch::smp::online_cpus(),
                                       static_cast<u64>(arch::timer::ticks() / static_cast<u64>(100)), nst.rx_packets,
@@ -464,7 +473,9 @@ bool http_get(const char* url, bool show_headers, bool head_only, const char* sa
 
     const char* p = url;
     if (strncmp(p, "https://", 8) == 0) {
-        lib::kprintf("curl: HTTPS/TLS is not supported yet; try http:// (e.g. http://example.com)\n");
+        lib::kprintf(
+            "curl: HTTPS/TLS is not supported yet; try http:// (e.g. "
+            "http://example.com)\n");
         return false;
     }
     if (strncmp(p, "http://", 7) == 0) {
@@ -550,7 +561,8 @@ bool http_get(const char* url, bool show_headers, bool head_only, const char* sa
         }
     }
 
-    // Stream response: split HTTP headers from body at "\r\n\r\n" + decode chunked encoding
+    // Stream response: split HTTP headers from body at "\r\n\r\n" + decode
+    // chunked encoding
     auto* rx = new char[1024];
     auto* hdr_accum = new char[2048];
     usize hdr_len = 0;

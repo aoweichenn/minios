@@ -9,7 +9,8 @@ inline volatile u32& reg32(u64 offset) {
     return *arch::direct_ptr<volatile u32>(MINIOS_DRIVERS_PLIC_MMIO_BASE + offset);
 }
 
-// On QEMU virt, each hart has 2 PLIC contexts: M-Mode (2*hart) and S-Mode (2*hart + 1).
+// On QEMU virt, each hart has 2 PLIC contexts: M-Mode (2*hart) and S-Mode
+// (2*hart + 1).
 constexpr u64 s_context(u64 hartid) {
     return 2 * hartid + 1;
 }
@@ -24,12 +25,14 @@ void set_priority(u32 irq, u32 prio) {
 }
 
 void init_global() {
-    // Give UART0 non-zero priority (1) so it can trigger external interrupts once enabled
+    // Give UART0 non-zero priority (1) so it can trigger external interrupts
+    // once enabled
     set_priority(MINIOS_DRIVERS_PLIC_UART0_IRQ, 1);
 }
 
 void init_hart(u64 hartid) {
-    // Set S-Mode priority threshold to 0 (allow all interrupts with priority > 0)
+    // Set S-Mode priority threshold to 0 (allow all interrupts with priority >
+    // 0)
     reg32(0x200000ULL + s_context(hartid) * 0x1000ULL) = 0;
 }
 

@@ -36,11 +36,12 @@ struct VerifyResult {
     const char* reason = "ok";
 };
 
-// Static safety verifier: guarantees DAG termination (no backward jumps), valid registers,
-// no uninitialized register reads, and explicit EXIT!
+// Static safety verifier: guarantees DAG termination (no backward jumps), valid
+// registers, no uninitialized register reads, and explicit EXIT!
 VerifyResult verify(const Insn* prog, usize len);
 
-// Execute a verified mini-eBPF program with context argument in R1, returning R0.
+// Execute a verified mini-eBPF program with context argument in R1, returning
+// R0.
 u64 exec(const Insn* prog, usize len, u64 ctx_arg);
 
 // BPF Map introspection

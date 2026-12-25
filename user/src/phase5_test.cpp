@@ -112,7 +112,8 @@ extern "C" [[noreturn]] void _start() {
         user::exit(1);
     }
 
-    // 1. Test lazy anonymous mmap (2 pages = 8 KiB, zero physical pages allocated initially)
+    // 1. Test lazy anonymous mmap (2 pages = 8 KiB, zero physical pages
+    // allocated initially)
     auto* buf = static_cast<volatile uint64_t*>(
         user::mmap(nullptr, 8192, user::MINIOS_USER_PROT_READ_MASK | user::MINIOS_USER_PROT_WRITE_MASK));
     if (!buf) {
@@ -120,7 +121,8 @@ extern "C" [[noreturn]] void _start() {
         user::exit(2);
     }
 
-    // Touch page 0 and page 1 -> triggers 2 real Demand-Paging Store Page Faults!
+    // Touch page 0 and page 1 -> triggers 2 real Demand-Paging Store Page
+    // Faults!
     constexpr uint64_t MINIOS_USER_TEST_PARENT_VALUE = 0x1122334455667788ULL;
     constexpr uint64_t MINIOS_USER_TEST_CHILD_VALUE = 0xAAAABBBBCCCCDDDDULL;
     buf[0] = MINIOS_USER_TEST_PARENT_VALUE;
@@ -162,7 +164,8 @@ extern "C" [[noreturn]] void _start() {
         user::exit(21);
     }
 
-    // Parent now writes to page 0 (refcount == 1 -> in-place COW upgrade without copying!)
+    // Parent now writes to page 0 (refcount == 1 -> in-place COW upgrade
+    // without copying!)
     buf[0] = 0x9988776655443322ULL;
     if (buf[0] != 0x9988776655443322ULL) {
         user::puts("[user] FAIL: parent in-place COW write failed\n");

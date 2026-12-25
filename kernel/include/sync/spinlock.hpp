@@ -42,7 +42,8 @@ private:
     lib::Atomic<u32> serving_ticket_{0};
 };
 
-// IRQ-safe Ticket SpinLock (analogous to Linux spin_lock_irqsave / spin_unlock_irqrestore).
+// IRQ-safe Ticket SpinLock (analogous to Linux spin_lock_irqsave /
+// spin_unlock_irqrestore).
 class IrqSpinLock {
 public:
     constexpr IrqSpinLock() = default;

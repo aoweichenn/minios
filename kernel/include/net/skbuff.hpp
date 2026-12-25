@@ -44,8 +44,9 @@ inline u16 inet_checksum(const void* data, usize len, u32 initial_sum = 0) {
     return static_cast<u16>(~sum);
 }
 
-// Linux-style Zero-Copy Socket Buffer (analogous to `struct sk_buff` in include/linux/skbuff.h).
-// Pre-reserves HEADROOM bytes so L4 -> L3 -> L2 headers are prepended in O(1) without copying!
+// Linux-style Zero-Copy Socket Buffer (analogous to `struct sk_buff` in
+// include/linux/skbuff.h). Pre-reserves HEADROOM bytes so L4 -> L3 -> L2
+// headers are prepended in O(1) without copying!
 struct SkBuff {
     static constexpr usize MINIOS_NET_SKB_STORAGE_BYTES = 1800;
     static constexpr usize MINIOS_NET_SKB_HEADROOM_BYTES = 128;

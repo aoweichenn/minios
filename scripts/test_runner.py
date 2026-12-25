@@ -88,3 +88,11 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(command[command.index("-smp") + 1], "4")
         self.assertIn("-netdev", command)
         self.assertIn("-drive", command)
+
+    def test_backtrace_uses_half_open_text_range(self):
+        from test_phase1 import frame_in_text
+
+        text = "  .text   : 0x0000000080200000 .. 0x0000000080211000\n"
+        self.assertTrue(frame_in_text(0, text + "  #0: ra=0x0000000080210b3e fp=0x0100"))
+        self.assertFalse(frame_in_text(0, text + "  #0: ra=0x0000000080211000 fp=0x0100"))
+        self.assertFalse(frame_in_text(0, text + "  #0: ra=0x00000000801ffffe fp=0x0100"))

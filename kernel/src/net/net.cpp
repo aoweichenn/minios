@@ -257,7 +257,8 @@ void eth_input(SkBuff* skb) {
     }
 }
 
-// Called directly from PLIC VirtIO-Net IRQ handler (masks device IRQ & schedules NAPI!)
+// Called directly from PLIC VirtIO-Net IRQ handler (masks device IRQ &
+// schedules NAPI!)
 void napi_irq_callback() {
     g_napi_scheduled.store(true, lib::MemoryOrder::Release);
     g_napi_wq.wake_all();
@@ -309,12 +310,14 @@ void net_napi_thread(void*) {
         }
 
         if (done >= kNapiBudget) {
-            // Saturated budget: yield briefly and keep polling (Linux napi_schedule)
+            // Saturated budget: yield briefly and keep polling (Linux
+            // napi_schedule)
             sched::yield();
             continue;
         }
 
-        // 3. Budget exhausted: re-enable VirtIO-Net RX interrupts & double-check race-free!
+        // 3. Budget exhausted: re-enable VirtIO-Net RX interrupts &
+        // double-check race-free!
         if (drivers::virtio_net::is_available()) {
             drivers::virtio_net::set_rx_irq_enabled(true);
             if (drivers::virtio_net::has_pending_rx() || g_napi_scheduled.load(lib::MemoryOrder::Acquire)) {
@@ -323,7 +326,8 @@ void net_napi_thread(void*) {
             }
         }
 
-        // Sleep briefly (1 tick = 10 ms) so both NAPI IRQ wakeups and TCP timers remain responsive
+        // Sleep briefly (1 tick = 10 ms) so both NAPI IRQ wakeups and TCP
+        // timers remain responsive
         sched::sleep_ticks(1);
     }
 }
@@ -338,18 +342,23 @@ void init() {
     g_ping_wq.init();
     g_napi_wq.init();
     lib::kprintf("\n------------------------------------------------------------\n");
-    lib::kprintf("[net] Initializing Network Stack (SkBuff / NAPI / ARP / IPv4 / ICMP / UDP / TCP / DNS)\n");
+    lib::kprintf(
+        "[net] Initializing Network Stack (SkBuff / NAPI / ARP / IPv4 / ICMP "
+        "/ UDP / TCP / DNS)\n");
     lib::kprintf("------------------------------------------------------------\n");
 
     if (drivers::virtio_net::init()) {
         drivers::virtio_net::get_mac(g_local_mac);
         drivers::virtio_net::set_napi_callback(napi_irq_callback);
     }
-    // Always launch `net-napi` thread (drives both NAPI RX & TCP RTO retransmission timers!)
+    // Always launch `net-napi` thread (drives both NAPI RX & TCP RTO
+    // retransmission timers!)
     sched::kthread_create("net-napi", net_napi_thread, nullptr, sched::kNice0Weight);
 
-    lib::kprintf("[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, dns=10.0.2.3, virtio=%s)\n",
-                 drivers::virtio_net::is_available() ? "up" : "off");
+    lib::kprintf(
+        "[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, "
+        "dns=10.0.2.3, virtio=%s)\n",
+        drivers::virtio_net::is_available() ? "up" : "off");
 }
 
 void poll_rx() {
@@ -482,14 +491,18 @@ void dump_ifconfig() {
 
     lib::kprintf("eth0: flags=%s  mtu 1500  (VirtIO-Net PLIC IRQ %u, NAPI)\n",
                  drivers::virtio_net::is_available() ? "UP,BROADCAST,RUNNING" : "DOWN", drivers::virtio_net::irq_num());
-    lib::kprintf("    inet 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2  dns 10.0.2.3\n");
+    lib::kprintf(
+        "    inet 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2  dns "
+        "10.0.2.3\n");
     lib::kprintf("    ether %02x:%02x:%02x:%02x:%02x:%02x\n", g_local_mac[0], g_local_mac[1], g_local_mac[2],
                  g_local_mac[3], g_local_mac[4], g_local_mac[5]);
     lib::kprintf("    RX packets %lu  bytes %lu  (PLIC irqs=%lu, NAPI polls=%lu)\n", st.rx_packets, st.rx_bytes,
                  st.rx_irqs, st.napi_polls);
     lib::kprintf("    TX packets %lu  bytes %lu\n", st.tx_packets, st.tx_bytes);
-    lib::kprintf("    TCP reliability: RTO_retrans=%lu  FastRetrans=%lu  OOO_reassembled=%lu  BadCsum=%lu\n",
-                 st.tcp_rto_retrans, st.tcp_fast_retrans, st.tcp_ooo_reassembled, st.tcp_bad_checksum);
+    lib::kprintf(
+        "    TCP reliability: RTO_retrans=%lu  FastRetrans=%lu  "
+        "OOO_reassembled=%lu  BadCsum=%lu\n",
+        st.tcp_rto_retrans, st.tcp_fast_retrans, st.tcp_ooo_reassembled, st.tcp_bad_checksum);
 }
 
 void dump_arp() {

@@ -25,7 +25,8 @@ inline usize vpn(vaddr_t va, i32 level) {
     return (va >> (12 + 9 * level)) & 0x1FFULL;
 }
 
-// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB), allocating tables if `alloc`
+// Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB),
+// allocating tables if `alloc`
 u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
     PageTable* pt = root;
     for (i32 level = 2; level > target_level; --level) {
@@ -81,8 +82,9 @@ PageTable* create_user_page_table() {
     if (!pt) {
         return nullptr;
     }
-    // Copy kernel identity-map top-level entries (MMIO at index 0, RAM at index 2).
-    // Index 1 (0x4000_0000 .. 0x7FFF_FFFF) is strictly private per-process U-Mode space!
+    // Copy kernel identity-map top-level entries (MMIO at index 0, RAM at index
+    // 2). Index 1 (0x4000_0000 .. 0x7FFF_FFFF) is strictly private per-process
+    // U-Mode space!
     for (usize i = 0; i < 512; ++i) {
         if (i == 1) {
             continue;
@@ -218,7 +220,8 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                     continue;
                 }
 
-                // Mark writable user page as read-only + PTE_COW in BOTH parent and child
+                // Mark writable user page as read-only + PTE_COW in BOTH parent
+                // and child
                 if ((src_pte & kPteW) != 0) {
                     src_pte = (src_pte & ~kPteW) | kPteCow;
                 }
@@ -246,8 +249,10 @@ void init_kernel_mapping(paddr_t ram_base, u64 ram_size) {
     // 1. MMIO Devices on QEMU virt:
     //    - PLIC: 0x0c00_0000 .. 0x0c60_0000 (3 x 2 MiB megapages)
     //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
-    //    - PCIe ECAM (16 MiB) & PCIe 32-bit MMIO (16 MiB) mapped to high kernel VAs
-    //      so PA 0x4000_0000 never collides with U-Mode ELF64 VA space (L2 index 1).
+    //    - PCIe ECAM (16 MiB) & PCIe 32-bit MMIO (16 MiB) mapped to high kernel
+    //    VAs
+    //      so PA 0x4000_0000 never collides with U-Mode ELF64 VA space (L2
+    //      index 1).
     map_identity_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, kPteR | kPteW, true);
     map_identity_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, kPteR | kPteW, false);
     for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += kMegapageSize) {
@@ -267,7 +272,8 @@ void init_kernel_mapping(paddr_t ram_base, u64 ram_size) {
     map_identity_range(g_kernel_root, rodata_start, rodata_end, kPteR, false);
     map_identity_range(g_kernel_root, data_start, kernel_end, kPteR | kPteW, false);
 
-    // 3. Remaining physical RAM [kernel_end, ram_base + ram_size) as R+W (uses 2 MiB megapages!)
+    // 3. Remaining physical RAM [kernel_end, ram_base + ram_size) as R+W (uses
+    // 2 MiB megapages!)
     paddr_t ram_end = ram_base + ram_size;
     map_identity_range(g_kernel_root, kernel_end, ram_end, kPteR | kPteW, true);
 

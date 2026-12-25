@@ -9,7 +9,8 @@ namespace fs {
 
 struct Inode;
 
-// Cached 4 KiB file page (analogous to Linux Page Cache entry in struct address_space)
+// Cached 4 KiB file page (analogous to Linux Page Cache entry in struct
+// address_space)
 struct CachedPage {
     Inode* inode = nullptr;
     u64 page_index = 0;
@@ -35,19 +36,22 @@ namespace page_cache {
 constexpr usize kDefaultCachePages = 4096;
 void init(usize max_pages = kDefaultCachePages);
 
-// Fetch page (inode, page_index) from cache or populate via inode->ops->read_page().
-// Increments page refcount; caller must call release_page() when done.
+// Fetch page (inode, page_index) from cache or populate via
+// inode->ops->read_page(). Increments page refcount; caller must call
+// release_page() when done.
 CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof = false);
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 
-// Flush all dirty pages of `inode` to backing store via inode->ops->write_page()
+// Flush all dirty pages of `inode` to backing store via
+// inode->ops->write_page()
 bool sync_inode(Inode* inode);
 
 // Evict all pages belonging to `inode` (on unlink/unmount/reload)
 void invalidate_inode(Inode* inode);
 
-// Shrink cache to <= target_pages by evicting least-recently-used pages (writing back dirty ones)
+// Shrink cache to <= target_pages by evicting least-recently-used pages
+// (writing back dirty ones)
 usize shrink_lru(usize target_pages);
 
 PageCacheStats stats();

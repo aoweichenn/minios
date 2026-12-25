@@ -221,7 +221,8 @@ void run_phase9_uring_tests() {
     lib::kprintf("[phase9] Running io_uring (SQ/CQ + IO_LINK + SQPOLL) Tests\n");
     lib::kprintf("------------------------------------------------------------\n");
 
-    // --- Test 1: Batched SQ/CQ + IOSQE_IO_LINK (NOP -> Write -> Read -> Fail -> Cancelled) ---
+    // --- Test 1: Batched SQ/CQ + IOSQE_IO_LINK (NOP -> Write -> Read -> Fail
+    // -> Cancelled) ---
     {
         IoUring* ring = uring_setup(0);
         fs::File* f = fs::open("/tmp/uring_test.txt", fs::kORdwr | fs::kOCreat | fs::kOTrunc);
@@ -237,7 +238,8 @@ void run_phase9_uring_tests() {
             "");
         KASSERT(ring->submit_sqe(Sqe{kIoringOpRead, 0, f, rbuf, strlen(payload), 0, 3}), "");
 
-        // Also test linked cancellation: invalid file write -> linked NOP must get ECANCELED!
+        // Also test linked cancellation: invalid file write -> linked NOP must
+        // get ECANCELED!
         KASSERT(ring->submit_sqe(Sqe{kIoringOpWrite, kIosqeIoLink, nullptr, rbuf, 4, 0, 4}), "");
         KASSERT(ring->submit_sqe(Sqe{kIoringOpNop, 0, nullptr, nullptr, 0, 0, 5}), "");
 
@@ -259,7 +261,8 @@ void run_phase9_uring_tests() {
         lib::kprintf("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS\n");
     }
 
-    // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel polling thread) ---
+    // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel
+    // polling thread) ---
     {
         IoUring* ring = uring_setup(kIoringSetupSqpoll);
         fs::File* pr = nullptr;
@@ -275,7 +278,8 @@ void run_phase9_uring_tests() {
             "");
         KASSERT(ring->submit_sqe(Sqe{kIoringOpRead, 0, pr, out, strlen(msg), ~0ULL, 101}), "");
 
-        // Reap CQEs directly from lock-free CQ ring once SQPOLL thread completes them!
+        // Reap CQEs directly from lock-free CQ ring once SQPOLL thread
+        // completes them!
         while (ring->cq_ready() < 2) {
             sched::yield();
         }

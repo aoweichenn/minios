@@ -129,7 +129,8 @@ LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
                 }
             }
 
-            // Copy overlapping portion of [p_vaddr, p_vaddr + p_filesz) into this page
+            // Copy overlapping portion of [p_vaddr, p_vaddr + p_filesz) into
+            // this page
             vaddr_t file_start = ph->p_vaddr;
             vaddr_t file_end = ph->p_vaddr + ph->p_filesz;
             vaddr_t copy_lo = va > file_start ? va : file_start;
@@ -147,8 +148,9 @@ LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
         }
     }
 
-    // Register user stack VMA [USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP)
-    // Pre-map the top 2 pages (8 KiB) and let deeper stack growth fault on demand!
+    // Register user stack VMA [USER_STACK_TOP - USER_STACK_SIZE,
+    // USER_STACK_TOP) Pre-map the top 2 pages (8 KiB) and let deeper stack
+    // growth fault on demand!
     vaddr_t stack_bottom = mm::kUserStackTop - mm::kUserStackSize;
     if (!mm::mm_add_vma(mm, stack_bottom, mm::kUserStackTop, mm::kVmRead | mm::kVmWrite | mm::kVmAnon)) {
         return res;

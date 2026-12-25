@@ -58,7 +58,8 @@ usize dcache_hash(const Dentry* parent, const char* name) {
     return static_cast<usize>(h & (kDcacheBuckets - 1));
 }
 
-// Fast-path lock-free Dcache lookup using RCU + per-dentry SeqLock (analogous to Linux RCU-walk!)
+// Fast-path lock-free Dcache lookup using RCU + per-dentry SeqLock (analogous
+// to Linux RCU-walk!)
 Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
     usize bucket = dcache_hash(parent, name);
     sync::rcu::ReadGuard rcu_guard;
@@ -121,7 +122,8 @@ void dcache_drop(Dentry* d) {
     }
 }
 
-// Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its root dentry
+// Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its
+// root dentry
 Dentry* follow_mount(Dentry* d) {
     while (d != nullptr) {
         Superblock* msb = d->mounted.load(lib::MemoryOrder::Acquire);
@@ -176,7 +178,8 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
     return follow_mount(nd);
 }
 
-// Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name ("c")
+// Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
+// ("c")
 bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::kNameBytes]) {
     if (!valid_path(path)) {
         return false;
@@ -775,7 +778,9 @@ void init() {
     page_cache::init();
 
     lib::kprintf("\n------------------------------------------------------------\n");
-    lib::kprintf("[vfs] Initializing 4-Layer VFS + Page Cache + Filesystems (Phase 6)\n");
+    lib::kprintf(
+        "[vfs] Initializing 4-Layer VFS + Page Cache + Filesystems (Phase "
+        "6)\n");
     lib::kprintf("------------------------------------------------------------\n");
 
     // 1. Mount root tmpfs at "/"
@@ -793,7 +798,8 @@ void init() {
     Superblock* proc_sb = create_procfs();
     KASSERT(mount("/proc", proc_sb), "Failed to mount /proc");
 
-    // 3. Bring up thin VirtIO-Blk & mount persistent ext2-like minifs + WAL at "/mnt"
+    // 3. Bring up thin VirtIO-Blk & mount persistent ext2-like minifs + WAL at
+    // "/mnt"
     drivers::virtio_blk::init();
     Superblock* mnt_sb = create_minifs(/*format_if_needed=*/true);
     KASSERT(mnt_sb != nullptr && mount("/mnt", mnt_sb), "Failed to mount /mnt (minifs)");
@@ -802,7 +808,9 @@ void init() {
     Superblock* ovl_sb = create_overlayfs("/lower", "/upper");
     KASSERT(ovl_sb != nullptr && mount("/overlay", ovl_sb), "Failed to mount /overlay");
 
-    lib::kprintf("[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), /overlay (overlayfs)\n");
+    lib::kprintf(
+        "[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), "
+        "/overlay (overlayfs)\n");
 }
 
 static void test_vfs_limits() {
@@ -887,7 +895,8 @@ void run_phase6_selftests() {
     KASSERT(link("/tmp/hello.txt", "/tmp/alias.txt"), "hard link failed");
     KASSERT(unlink("/tmp/hello.txt"), "unlink original failed");
 
-    // Verify negative dentry caches missing "/tmp/hello.txt" while hard link still holds data!
+    // Verify negative dentry caches missing "/tmp/hello.txt" while hard link
+    // still holds data!
     KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "unlinked path should not exist");
     KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "second lookup hits negative dentry");
 
@@ -915,16 +924,22 @@ void run_phase6_selftests() {
     }
     DcacheStats ds = dcache_stats();
     KASSERT(ds.rcu_hits >= 100, "Expected >= 100 lock-free RCU-walk Dcache hits");
-    lib::kprintf("[phase6] Dcache RCU-walk (SeqLock+RCU): PASS (rcu_hits=%lu, neg_hits=%lu)\n", ds.rcu_hits,
-                 ds.negative_hits);
+    lib::kprintf(
+        "[phase6] Dcache RCU-walk (SeqLock+RCU): PASS (rcu_hits=%lu, "
+        "neg_hits=%lu)\n",
+        ds.rcu_hits, ds.negative_hits);
 
-    // --- Test 4: minifs (ext2-like) on VirtIO-Blk + Page Cache + across-reboot persistence ---
+    // --- Test 4: minifs (ext2-like) on VirtIO-Blk + Page Cache + across-reboot
+    // persistence ---
     File* persist_check = open("/mnt/boot_marker.txt", kORdonly);
     if (persist_check != nullptr) {
         char mbuf[64]{};
         isize mn = read(persist_check, mbuf, sizeof(mbuf) - 1);
         close(persist_check);
-        lib::kprintf("[phase6] minifs persistence across reboot: PASS (read '%s', %ld B)\n", mbuf, mn);
+        lib::kprintf(
+            "[phase6] minifs persistence across reboot: PASS (read '%s', "
+            "%ld B)\n",
+            mbuf, mn);
     } else {
         File* mf = open("/mnt/boot_marker.txt", kORdwr | kOCreat | kOTrunc);
         KASSERT(mf != nullptr, "create /mnt/boot_marker.txt failed");
@@ -934,7 +949,8 @@ void run_phase6_selftests() {
         KASSERT(fsync(mf), "fsync /mnt/boot_marker.txt failed");
         close(mf);
 
-        // Verify read-back through Page Cache & after LRU eviction (forces real VirtIO-Blk read!)
+        // Verify read-back through Page Cache & after LRU eviction (forces real
+        // VirtIO-Blk read!)
         page_cache::shrink_lru(0);
         File* mf2 = open("/mnt/boot_marker.txt", kORdonly);
         KASSERT(mf2 != nullptr, "reopen /mnt/boot_marker.txt failed");
@@ -946,7 +962,8 @@ void run_phase6_selftests() {
         lib::kprintf("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS\n");
     }
 
-    // --- Test 4b: minifs v3 ext4 Extent Coalescing + Depth-0->1 Tree Split + Lazy BG ---
+    // --- Test 4b: minifs v3 ext4 Extent Coalescing + Depth-0->1 Tree Split +
+    // Lazy BG ---
     {
         auto* page_buf = reinterpret_cast<u8*>(mm::buddy::alloc_page());
         KASSERT(page_buf != nullptr, "ext4 test buf OOM");
@@ -961,8 +978,11 @@ void run_phase6_selftests() {
         KASSERT(fsync(sf), "ext_seq fsync failed");
         close(sf);
 
-        // 2. Non-contiguous sparse writes (logical pages 0, 2, 4, 6, 8, 10) -> forces 6 extents
-        //    which overflows 4 inline extents and promotes Extent Tree from depth 0 -> depth 1!
+        // 2. Non-contiguous sparse writes (logical pages 0, 2, 4, 6, 8, 10) ->
+        // forces 6 extents
+        //    which overflows 4 inline extents and promotes Extent Tree from
+        //    depth 0
+        //    -> depth 1!
         File* ff = open("/mnt/ext_frag.bin", kORdwr | kOCreat | kOTrunc);
         KASSERT(ff != nullptr, "create /mnt/ext_frag.bin failed");
         for (u32 k = 0; k < 6; ++k) {
@@ -973,7 +993,8 @@ void run_phase6_selftests() {
         KASSERT(fsync(ff), "ext_frag fsync failed");
         close(ff);
 
-        // Force disk read-back through depth-1 Extent Tree after full LRU eviction
+        // Force disk read-back through depth-1 Extent Tree after full LRU
+        // eviction
         page_cache::shrink_lru(0);
         File* ff_rd = open("/mnt/ext_frag.bin", kORdonly);
         KASSERT(ff_rd != nullptr, "reopen /mnt/ext_frag.bin failed");
@@ -987,7 +1008,8 @@ void run_phase6_selftests() {
         }
         close(ff_rd);
 
-        // 3. Test Orlov subdirectory creation (touches Group 1 lazy UNINIT on multi-group disks!)
+        // 3. Test Orlov subdirectory creation (touches Group 1 lazy UNINIT on
+        // multi-group disks!)
         KASSERT(mkdir("/mnt/ext4_sub"), "mkdir /mnt/ext4_sub failed");
         File* subf = open("/mnt/ext4_sub/hello.txt", kORdwr | kOCreat | kOTrunc);
         KASSERT(subf != nullptr, "create /mnt/ext4_sub/hello.txt failed");
@@ -1006,14 +1028,17 @@ void run_phase6_selftests() {
         KASSERT(unlink("/mnt/ext_frag.bin"), "unlink /mnt/ext_frag.bin failed");
         mm::buddy::free_page(reinterpret_cast<paddr_t>(page_buf));
 
-        lib::kprintf("[phase6] minifs v3 ext4 (groups=%u, inodes=%lu, coalesces=%lu, tree_splits=%lu): PASS\n",
-                     st.num_groups, st.total_inodes, st.ext_coalesces, st.ext_tree_splits);
+        lib::kprintf(
+            "[phase6] minifs v3 ext4 (groups=%u, inodes=%lu, coalesces=%lu, "
+            "tree_splits=%lu): PASS\n",
+            st.num_groups, st.total_inodes, st.ext_coalesces, st.ext_tree_splits);
     }
 
     // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
     {
-        // Use the dedicated last block on disk (reserved from minifs data allocator)
-        // Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays on kernel stack!)
+        // Use the dedicated last block on disk (reserved from minifs data
+        // allocator) Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays
+        // on kernel stack!)
         const u64 kTestBlk = drivers::virtio_blk::total_blocks() - 1ULL;
         auto* old_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());
         auto* new_blk = reinterpret_cast<u8*>(mm::buddy::alloc_page());
@@ -1022,14 +1047,16 @@ void run_phase6_selftests() {
         memset(new_blk, 0x99, mm::kPageSize);
         KASSERT(drivers::virtio_blk::write_block(kTestBlk, old_blk), "seed block failed");
 
-        // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes), BEFORE Checkpoint!
+        // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes),
+        // BEFORE Checkpoint!
         drivers::virtio_blk::set_crash_after_writes(4);
         KASSERT(journal::begin_tx(), "journal begin_tx failed");
         KASSERT(journal::log_write(kTestBlk, new_blk), "journal log_write failed");
         bool committed_and_checkpointed = journal::commit_tx();
         KASSERT(!committed_and_checkpointed, "Expected injected crash during checkpoint");
 
-        // Simulate reboot: clear crash fault, verify home block still has OLD data, then replay WAL!
+        // Simulate reboot: clear crash fault, verify home block still has OLD
+        // data, then replay WAL!
         drivers::virtio_blk::clear_crash_injection();
         KASSERT(drivers::virtio_blk::read_block(kTestBlk, verify_blk), "read pre-replay failed");
         KASSERT(verify_blk[0] == 0x11, "Pre-replay home block should still contain old data");
@@ -1041,10 +1068,15 @@ void run_phase6_selftests() {
         mm::buddy::free_page(reinterpret_cast<paddr_t>(old_blk));
         mm::buddy::free_page(reinterpret_cast<paddr_t>(new_blk));
         mm::buddy::free_page(reinterpret_cast<paddr_t>(verify_blk));
-        lib::kprintf("[phase6] WAL Journal crash-injection & replay recovery: PASS (replayed=%u)\n", replayed);
+        lib::kprintf(
+            "[phase6] WAL Journal crash-injection & replay recovery: PASS "
+            "(replayed=%u)\n",
+            replayed);
     }
 
-    // --- Test 6: Mini OverlayFS (Lowerdir RO + Upperdir RW + Copy-Up + Whiteout) ---
+    // --- Test 6: Mini OverlayFS (Lowerdir RO + Upperdir RW + Copy-Up +
+    // Whiteout)
+    // ---
     {
         File* lf = open("/lower/base.txt", kORdwr | kOCreat | kOTrunc);
         KASSERT(lf != nullptr, "create /lower/base.txt failed");
@@ -1059,7 +1091,8 @@ void run_phase6_selftests() {
         close(of1);
         KASSERT(strcmp(obuf, "lower-v1") == 0, "overlay fallthrough content mismatch");
 
-        // Write through /overlay -> triggers Copy-Up into /upper while /lower stays untouched!
+        // Write through /overlay -> triggers Copy-Up into /upper while /lower
+        // stays untouched!
         File* of2 = open("/overlay/base.txt", kORdwr | kOTrunc);
         KASSERT(of2 != nullptr, "overlay open for copy-up write failed");
         write(of2, "upper-v2", 8);
@@ -1077,13 +1110,16 @@ void run_phase6_selftests() {
         close(of_check);
         KASSERT(strcmp(obuf, "upper-v2") == 0, "OverlayFS upper write not visible!");
 
-        // Unlink in /overlay -> creates whiteout in /upper, hides file in /overlay, preserves /lower!
+        // Unlink in /overlay -> creates whiteout in /upper, hides file in
+        // /overlay, preserves /lower!
         KASSERT(unlink("/overlay/base.txt"), "overlay unlink whiteout failed");
         KASSERT(open("/overlay/base.txt", kORdonly) == nullptr, "whiteout failed to hide file");
         File* lf_still = open("/lower/base.txt", kORdonly);
         KASSERT(lf_still != nullptr, "whiteout deleted lowerdir file!");
         close(lf_still);
-        lib::kprintf("[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): PASS\n");
+        lib::kprintf(
+            "[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): "
+            "PASS\n");
     }
 }
 

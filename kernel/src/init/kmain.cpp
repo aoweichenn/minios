@@ -58,7 +58,8 @@ struct FdtHeader {
     u32 size_dt_struct;
 };
 
-// Runtime probe verifying that C++ global constructors in .init_array run properly.
+// Runtime probe verifying that C++ global constructors in .init_array run
+// properly.
 struct GlobalCtorProbe {
     static constexpr u64 kExpectedMagic = 0xC0FFEE20ULL;
     u64 magic;
@@ -149,7 +150,9 @@ void run_phase1_selftest(u64 hartid) {
 
     if (new_stvec == 0 || new_stvec == old_stvec) {
         lib::kprintf("[phase1] [TODO] stvec not installed yet (stvec=0x%016lx)\n", new_stvec);
-        lib::kprintf("[phase1] Complete Task 1 (trap_entry.S) & Task 2 (trap.cpp) to enable trap tests.\n");
+        lib::kprintf(
+            "[phase1] Complete Task 1 (trap_entry.S) & Task 2 (trap.cpp) to "
+            "enable trap tests.\n");
     } else {
         lib::kprintf("[phase1] stvec installed: 0x%016lx (PASS)\n", new_stvec);
 
@@ -161,7 +164,8 @@ void run_phase1_selftest(u64 hartid) {
             lib::kprintf("[phase1] Synchronous ebreak trap: FAIL (count=%lu)\n", arch::trap::breakpoint_count());
         }
 
-        // 3. Test periodic S-Mode timer interrupts (wait up to ~200 ms for 5 ticks)
+        // 3. Test periodic S-Mode timer interrupts (wait up to ~200 ms for 5
+        // ticks)
         arch::timer::init();
         arch::enable_irq();
 
@@ -174,11 +178,15 @@ void run_phase1_selftest(u64 hartid) {
         if (arch::timer::ticks() >= 5) {
             lib::kprintf("[phase1] Periodic timer IRQ: PASS (ticks=%lu)\n", arch::timer::ticks());
         } else {
-            lib::kprintf("[phase1] Periodic timer IRQ: TODO/FAIL (ticks=%lu, expected >= 5)\n", arch::timer::ticks());
+            lib::kprintf(
+                "[phase1] Periodic timer IRQ: TODO/FAIL (ticks=%lu, "
+                "expected >= 5)\n",
+                arch::timer::ticks());
         }
     }
 
-    // 4. Test frame-pointer stack backtrace (should print >= 3 frames: leaf -> mid -> selftest -> kmain)
+    // 4. Test frame-pointer stack backtrace (should print >= 3 frames: leaf ->
+    // mid -> selftest -> kmain)
     backtrace_probe_mid();
 }
 
@@ -191,7 +199,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // 2. Execute C++ static/global constructors from .init_array
     run_global_constructors();
 
-    // 3. Bind cache-line aligned PerCpu block to RISC-V `tp` register (cpu_index == hartid)
+    // 3. Bind cache-line aligned PerCpu block to RISC-V `tp` register
+    // (cpu_index
+    // == hartid)
     arch::init_percpu(hartid, hartid, boot_stack_top);
 
     lib::kprintf("============================================================\n");
@@ -206,8 +216,10 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     }
 
     const arch::PerCpu& cpu = arch::current_cpu();
-    lib::kprintf("[minios] PerCpu bound via tp: hartid=%lu, cpu_index=%lu, stack_top=0x%016lx\n", cpu.hartid,
-                 cpu.cpu_index, cpu.boot_stack_top);
+    lib::kprintf(
+        "[minios] PerCpu bound via tp: hartid=%lu, cpu_index=%lu, "
+        "stack_top=0x%016lx\n",
+        cpu.hartid, cpu.cpu_index, cpu.boot_stack_top);
 
     print_sbi_info();
     inspect_dtb(dtb_pa);
@@ -216,11 +228,13 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     // Run Phase 1 self-tests (Trap / Timer / Backtrace)
     run_phase1_selftest(hartid);
 
-    // Phase 2: Initialize DTB + Buddy + Sv39 Paging + Per-CPU SLUB & run self-tests
+    // Phase 2: Initialize DTB + Buddy + Sv39 Paging + Per-CPU SLUB & run
+    // self-tests
     mm::dtb::SystemInfo sys_info = mm::init(dtb_pa);
     mm::run_selftests();
 
-    // Phase 3: Bring up SMP cores via OpenSBI HSM & run multi-core concurrency stress tests
+    // Phase 3: Bring up SMP cores via OpenSBI HSM & run multi-core concurrency
+    // stress tests
     arch::smp::init(sys_info.cpu_count, hartid);
     arch::smp::run_selftests();
 
@@ -228,21 +242,26 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     sched::init();
     sched::run_selftests();
 
-    // Phase 5: Load real RISC-V ELF64 U-Mode program, test Syscalls / Demand Paging / COW fork
+    // Phase 5: Load real RISC-V ELF64 U-Mode program, test Syscalls / Demand
+    // Paging / COW fork
     proc::syscall::run_phase5_selftest();
 
-    // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs, OverlayFS & test
+    // Phase 6: Initialize VFS, Page Cache, VirtIO-Blk, minifs+WAL, procfs,
+    // OverlayFS & test
     fs::init();
     fs::run_phase6_selftests();
 
-    // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD Sockets & test
+    // Phase 7: Initialize VirtIO-Net, SkBuff, ARP/IPv4/ICMP/UDP/TCP, BSD
+    // Sockets & test
     net::init();
     net::run_phase7_selftests();
 
-    // Phase 8: Pipe + epoll (LT & ET) multi-client TCP server + zero-copy sendfile()
+    // Phase 8: Pipe + epoll (LT & ET) multi-client TCP server + zero-copy
+    // sendfile()
     fs::run_phase8_selftests();
 
-    // Phase 9: io_uring (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier/VM + Shell
+    // Phase 9: io_uring (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier/VM +
+    // Shell
     io::run_phase9_uring_tests();
     bpf::run_phase9_bpf_tests();
     shell::run_selftests();
@@ -250,7 +269,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #ifdef MINIOS_INTERACTIVE_SHELL
     shell::run_interactive();
 #else
-    lib::kprintf("\n[minios] All Phases 0..9 self-checks PASSED! Shutting down via OpenSBI SRST...\n");
+    lib::kprintf(
+        "\n[minios] All Phases 0..9 self-checks PASSED! Shutting down via "
+        "OpenSBI SRST...\n");
     sbi::shutdown();
 #endif
 }

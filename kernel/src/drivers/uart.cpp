@@ -26,7 +26,8 @@ constexpr u8 kFcrFifoClear = 0x06;
 constexpr u8 kLsrRxReady = 0x01;
 constexpr u8 kLsrTxIdle = 0x20;
 
-// Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops on paste!)
+// Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops
+// on paste!)
 constexpr usize kRxRingCap = 4096;
 sync::IrqSpinLock g_rx_lock;
 u8 g_rx_ring[kRxRingCap];

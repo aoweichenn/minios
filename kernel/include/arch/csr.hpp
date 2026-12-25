@@ -28,7 +28,8 @@ constexpr u64 kIrqSSoft = 1;
 constexpr u64 kIrqSTimer = 5;
 constexpr u64 kIrqSExt = 9;
 
-// Common S-Mode Synchronous Exception codes (when scause & SCAUSE_INTERRUPT_MASK == 0)
+// Common S-Mode Synchronous Exception codes (when scause &
+// SCAUSE_INTERRUPT_MASK == 0)
 constexpr u64 kExcInstMisaligned = 0;
 constexpr u64 kExcInstAccess = 1;
 constexpr u64 kExcIllegalInst = 2;

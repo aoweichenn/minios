@@ -32,7 +32,8 @@ dtb::SystemInfo init(paddr_t dtb_pa) {
     lib::kprintf("[mm] Buddy ready: total=%lu pages, managed=%lu pages (%lu MiB free)\n", bst.total_pages,
                  bst.managed_pages, static_cast<u64>((bst.free_pages * mm::kPageSize) / (1024UL * 1024UL)));
 
-    // 2. Sv39 3-level page table (with W^X on ELF sections & 2 MiB megapages for RAM)
+    // 2. Sv39 3-level page table (with W^X on ELF sections & 2 MiB megapages
+    // for RAM)
     sv39::init_kernel_mapping(info.ram_base, info.ram_size);
     lib::kprintf("[mm] Sv39 paging enabled: satp=0x%016lx (MODE=Sv39)\n", arch::read_satp());
 
@@ -65,7 +66,10 @@ void run_selftests() {
 
     u64 free_after = buddy::stats().free_pages;
     KASSERT(free_before == free_after, "Buddy free_pages mismatch (page leak!)");
-    lib::kprintf("[phase2] Buddy split & coalesce (orders 0..6): PASS (free=%lu pages)\n", free_after);
+    lib::kprintf(
+        "[phase2] Buddy split & coalesce (orders 0..6): PASS (free=%lu "
+        "pages)\n",
+        free_after);
 
     // --- Test 2: Sv39 translation, W^X permissions, dynamic map/unmap ---
     paddr_t pa = 0;
@@ -79,7 +83,8 @@ void run_selftests() {
     KASSERT(ok && (flags & sv39::kPteR) && !(flags & sv39::kPteW) && !(flags & sv39::kPteX),
             ".rodata must be read-only");
 
-    // Dynamically map a high kernel test VA (192 GiB, L2 index 192 — safe even with 64+ GiB RAM!)
+    // Dynamically map a high kernel test VA (192 GiB, L2 index 192 — safe even
+    // with 64+ GiB RAM!)
     paddr_t test_pa = buddy::alloc_page(/*zeroed=*/true);
     vaddr_t test_va = 0x3000000000ULL;
     KASSERT(sv39::map_page(sv39::kernel_root(), test_va, test_pa, sv39::kPteR | sv39::kPteW),
@@ -95,7 +100,9 @@ void run_selftests() {
     buddy::free_page(test_pa);
     lib::kprintf("[phase2] Sv39 W^X & dynamic VA/PA mapping: PASS\n");
 
-    // --- Test 3: Per-CPU SLUB stress test + large allocation + C++20 new/delete ---
+    // --- Test 3: Per-CPU SLUB stress test + large allocation + C++20
+    // new/delete
+    // ---
     constexpr usize kAllocations = 256;
     static void* ptrs[kAllocations]{};
     for (usize i = 0; i < kAllocations; ++i) {
@@ -129,8 +136,10 @@ void run_selftests() {
 
     slub::SlubStats sst = slub::stats();
     KASSERT(sst.live_objects == 0, "SLUB live_objects leak detected");
-    lib::kprintf("[phase2] Per-CPU SLUB & C++ new/delete: PASS (allocs=%lu, frees=%lu, live=%lu)\n", sst.total_allocs,
-                 sst.total_frees, sst.live_objects);
+    lib::kprintf(
+        "[phase2] Per-CPU SLUB & C++ new/delete: PASS (allocs=%lu, "
+        "frees=%lu, live=%lu)\n",
+        sst.total_allocs, sst.total_frees, sst.live_objects);
 }
 
 }  // namespace mm

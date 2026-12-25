@@ -50,7 +50,8 @@ enum class TaskState : u8 {
 
 using ThreadEntryFn = void (*)(void* arg);
 
-// Process / Kernel-Thread Control Block (analogous to Linux `struct task_struct`)
+// Process / Kernel-Thread Control Block (analogous to Linux `struct
+// task_struct`)
 struct Task {
     u32 pid = 0;
     u32 ppid = 0;
@@ -88,14 +89,16 @@ struct Task {
     lib::ListHead all_link{};    // Global task list link
     lib::ListHead sleep_link{};  // Timer sleep list link
 
-    // Leaf lock protecting `state`, `on_cpu`, and `on_rq` (analogous to Linux `task->pi_lock`)
-    // Eliminates SMP lost-wakeup and double-enqueue races between wake_up_task & finish_task_switch!
+    // Leaf lock protecting `state`, `on_cpu`, and `on_rq` (analogous to Linux
+    // `task->pi_lock`) Eliminates SMP lost-wakeup and double-enqueue races
+    // between wake_up_task & finish_task_switch!
     sync::IrqSpinLock state_lock{};
     bool on_rq = false;
     lib::Atomic<bool> on_cpu{false};
 };
 
-// Linux-style WaitQueue (supports both sleeping tasks and epoll poll callbacks!)
+// Linux-style WaitQueue (supports both sleeping tasks and epoll poll
+// callbacks!)
 struct WaitQueueHead;
 
 struct WaitEntry {

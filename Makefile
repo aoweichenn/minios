@@ -15,8 +15,8 @@ MEM       ?= 1G
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-13.img
-SHELL_IMG := $(BUILD_DIR)/disk-13.img
+RUN_IMG   := $(BUILD_DIR)/run-14.img
+SHELL_IMG := $(BUILD_DIR)/disk-14.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -165,7 +165,7 @@ utm:
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p9 test-shell
+test: test-p9 test-shell compdb
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"

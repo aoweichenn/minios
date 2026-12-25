@@ -119,7 +119,8 @@ void print_prompt() {
     lib::kprintf("%sroot@minios%s:%s%s%s# ", C_GREEN, C_RESET, C_BLUE, g_cwd, C_RESET);
 }
 
-// Redraw the entire current input line cleanly and position cursor at `g_cursor`
+// Redraw the entire current input line cleanly and position cursor at
+// `g_cursor`
 void redraw_line() {
     drivers::uart::puts("\r\033[K");  // Carriage return + Clear to end of line
     print_prompt();
@@ -135,7 +136,8 @@ void history_push(const char* cmd) {
     if (!cmd || cmd[0] == '\0') {
         return;
     }
-    // Deduplicate consecutive identical commands (like bash HISTCONTROL=ignoredups)
+    // Deduplicate consecutive identical commands (like bash
+    // HISTCONTROL=ignoredups)
     if (g_hist_len > 0) {
         usize last = (g_hist_count - 1) % kMaxHistory;
         if (strcmp(g_history[last], cmd) == 0) {
@@ -224,7 +226,9 @@ void handle_tab_complete(bool show_all_on_tie) {
         --tok_start;
     }
 
-    // Check whether this token is in command position (first word after start or ';')
+    // Check whether this token is in command position (first word after start
+    // or
+    // ';')
     bool is_cmd_pos = true;
     for (usize i = 0; i < tok_start; ++i) {
         if (g_line[i] == ';') {
@@ -322,7 +326,8 @@ void handle_tab_complete(bool show_all_on_tie) {
         return;
     }
 
-    // Multiple matches: fill longest common prefix if strictly longer than current input
+    // Multiple matches: fill longest common prefix if strictly longer than
+    // current input
     usize lcp = common_prefix_len(matches);
     if (lcp > already) {
         insert_str_at_cursor(g_comp_items[0].name + already, lcp - already);
@@ -415,7 +420,8 @@ void parse_single_cmd(char* seg, ParsedCmd& out) {
 
         if (hit_redir) {
             // Re-process '>' on next iteration
-            // Note: *dst may have overwritten '>' only if dst == p; handle cleanly:
+            // Note: *dst may have overwritten '>' only if dst == p; handle
+            // cleanly:
             if (dst == p) {
                 ++p;
                 out.redir_append = (*p == '>');
@@ -738,8 +744,8 @@ i32 parse_uint(const char* s, i32 fallback) {
 void cmd_help() {
     lib::kprintf("%sminios Interactive Shell (Linux-style CLI)%s\n", C_CYAN, C_RESET);
     lib::kprintf(
-        "%sShortcuts:%s Tab=补全(命令/路径)  ↑/↓=历史  ←/→=光标  Ctrl-A/E=行首/尾  Ctrl-U/K/W=删词  Ctrl-L=清屏  "
-        "Ctrl-C=取消\n\n",
+        "%sShortcuts:%s Tab=补全(命令/路径)  ↑/↓=历史  ←/→=光标  "
+        "Ctrl-A/E=行首/尾  Ctrl-U/K/W=删词  Ctrl-L=清屏  Ctrl-C=取消\n\n",
         C_YELLOW, C_RESET);
     for (usize i = 0; i < kNumCmds; ++i) {
         lib::kprintf("  %s%-26s%s  %s\n", C_GREEN, g_cmds[i].usage, C_RESET, g_cmds[i].desc);
@@ -754,8 +760,10 @@ void cmd_df() {
     }
     u64 tot_mib = ((st.total_blocks + 1ULL) * static_cast<u64>(4)) / static_cast<u64>(1024);
     u64 free_mib = (st.free_blocks * static_cast<u64>(4)) / static_cast<u64>(1024);
-    lib::kprintf("%sFilesystem    Groups   Size(MiB)  Free(MiB)     Inodes  FreeInodes  ExtMerge  ExtSplit%s\n", C_CYAN,
-                 C_RESET);
+    lib::kprintf(
+        "%sFilesystem    Groups   Size(MiB)  Free(MiB)     Inodes  "
+        "FreeInodes  ExtMerge  ExtSplit%s\n",
+        C_CYAN, C_RESET);
     lib::kprintf("minifs-v%u   %6u   %9lu  %9lu  %9lu  %10lu  %8lu  %8lu\n", st.version, st.num_groups, tot_mib,
                  free_mib, st.total_inodes, st.free_inodes, st.ext_coalesces, st.ext_tree_splits);
 }
@@ -953,8 +961,10 @@ bool exec_single(ParsedCmd& pc) {
         cmd_cat("/proc/mounts");
     } else if (strcmp(cmd, "uname") == 0) {
         if (pc.argc >= 2 && strcmp(pc.argv[1], "-a") == 0) {
-            lib::kprintf("minios 0.9.3-ext4 riscv64 rv64gc Sv39 SMP (%u CPUs) Freestanding C++20\n",
-                         arch::smp::online_cpus());
+            lib::kprintf(
+                "minios 0.9.3-ext4 riscv64 rv64gc Sv39 SMP (%u CPUs) "
+                "Freestanding C++20\n",
+                arch::smp::online_cpus());
         } else {
             lib::kprintf("minios\n");
         }
@@ -963,8 +973,10 @@ bool exec_single(ParsedCmd& pc) {
         u64 secs = t / 100ULL;
         u64 mins = secs / 60ULL;
         u64 rem_s = secs % 60ULL;
-        lib::kprintf(" up %lu min %lu sec (%lu ticks @ 100 Hz), %u CPUs online, %lu tasks\n", mins, rem_s, t,
-                     arch::smp::online_cpus(), sched::total_tasks());
+        lib::kprintf(
+            " up %lu min %lu sec (%lu ticks @ 100 Hz), %u CPUs online, %lu "
+            "tasks\n",
+            mins, rem_s, t, arch::smp::online_cpus(), sched::total_tasks());
     } else if (strcmp(cmd, "history") == 0) {
         for (usize i = 0; i < g_hist_len; ++i) {
             usize rev = g_hist_len - 1 - i;
@@ -1114,21 +1126,27 @@ void run_selftests() {
     KASSERT(exec_line("ps"), "shell ps failed");
     KASSERT(exec_line("write /tmp/sh_test.txt minios-shell-ok"), "shell write failed");
     KASSERT(exec_line("cat /tmp/sh_test.txt"), "shell cat failed");
-    KASSERT(exec_line("cd /tmp; pwd; echo \"hello redirect\" > redir.txt; cat redir.txt; rm redir.txt; cd /"),
+    KASSERT(exec_line("cd /tmp; pwd; echo \"hello redirect\" > redir.txt; cat "
+                      "redir.txt; rm redir.txt; cd /"),
             "shell cd/echo/redirect failed");
     KASSERT(exec_line("bpf"), "shell bpf failed");
     KASSERT(!exec_line("poweroff"), "shell poweroff should return false");
-    lib::kprintf("[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): PASS\n");
+    lib::kprintf(
+        "[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): "
+        "PASS\n");
 }
 
 [[noreturn]] void run_interactive() {
-    // Enable interrupt-driven NS16550A RX via PLIC (1024 B ring buffer -> zero paste drops!)
+    // Enable interrupt-driven NS16550A RX via PLIC (1024 B ring buffer -> zero
+    // paste drops!)
     drivers::uart::enable_rx_irq();
 
     lib::kprintf("\n%s============================================================%s\n", C_CYAN, C_RESET);
     lib::kprintf("%s Welcome to minios 0.9.3-ext4 (riscv64, %u CPUs)%s\n", C_BOLD, arch::smp::online_cpus(), C_RESET);
-    lib::kprintf(" %sTip:%s Press %sTab%s to complete commands/paths, %s↑/↓%s for history, type '%shelp%s'\n", C_DIM,
-                 C_RESET, C_GREEN, C_RESET, C_GREEN, C_RESET, C_GREEN, C_RESET);
+    lib::kprintf(
+        " %sTip:%s Press %sTab%s to complete commands/paths, %s↑/↓%s for "
+        "history, type '%shelp%s'\n",
+        C_DIM, C_RESET, C_GREEN, C_RESET, C_GREEN, C_RESET, C_GREEN, C_RESET);
     lib::kprintf("%s============================================================%s\n", C_CYAN, C_RESET);
 
     for (;;) {
@@ -1181,7 +1199,10 @@ void run_selftests() {
             // --- Ctrl-D (EOF on empty line, Delete forward otherwise) ---
             if (ch == 0x04) {
                 if (g_len == 0) {
-                    lib::kprintf("\n%s(Use 'poweroff' or 'exit' to shut down minios)%s\n", C_DIM, C_RESET);
+                    lib::kprintf(
+                        "\n%s(Use 'poweroff' or 'exit' to shut down "
+                        "minios)%s\n",
+                        C_DIM, C_RESET);
                     print_prompt();
                 } else if (g_cursor < g_len) {
                     for (usize i = g_cursor; i + 1 < g_len; ++i) {
@@ -1233,7 +1254,8 @@ void run_selftests() {
                 continue;
             }
 
-            // --- Ctrl-U (kill to start of line) / Ctrl-K (kill to end) / Ctrl-W (kill prev word) ---
+            // --- Ctrl-U (kill to start of line) / Ctrl-K (kill to end) /
+            // Ctrl-W (kill prev word) ---
             if (ch == 0x15) {
                 if (g_cursor > 0) {
                     usize rem = g_len - g_cursor;

@@ -6,7 +6,8 @@
 namespace arch {
 
 // Cache-line aligned per-CPU control block bound to the RISC-V `tp` register.
-// Mirrors Linux's per-CPU area design to avoid false sharing across cores in SMP mode.
+// Mirrors Linux's per-CPU area design to avoid false sharing across cores in
+// SMP mode.
 struct alignas(arch::kCacheLineSize) PerCpu {
     u64 hartid = 0;                // offset 0
     u64 cpu_index = 0;             // offset 8

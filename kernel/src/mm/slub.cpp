@@ -16,7 +16,8 @@ namespace {
 constexpr usize kNumClasses = 8;
 constexpr usize CLASS_SIZES[kNumClasses] = {16, 32, 64, 128, 256, 512, 1024, 2048};
 
-// KASAN-lite poisoning byte written on kfree() to catch use-after-free bugs early
+// KASAN-lite poisoning byte written on kfree() to catch use-after-free bugs
+// early
 constexpr u8 kPoisonFree = 0x6B;
 
 struct FreeNode {
@@ -36,16 +37,18 @@ private:
     lib::Atomic<u32> flag_{0};
 };
 
-// Per-CPU active slab fast-path state (analogous to Linux `struct kmem_cache_cpu`).
-// Cache-line aligned to eliminate false sharing across SMP cores.
-// Invariant: while `page` is bound to a CPU, `live_objects == page->slab_inuse - free_count`.
+// Per-CPU active slab fast-path state (analogous to Linux `struct
+// kmem_cache_cpu`). Cache-line aligned to eliminate false sharing across SMP
+// cores. Invariant: while `page` is bound to a CPU, `live_objects ==
+// page->slab_inuse - free_count`.
 struct alignas(arch::kCacheLineSize) PerCpuSlab {
     Page* page = nullptr;
     FreeNode* freelist = nullptr;  // Owned exclusively by this CPU (IRQ-disabled, lock-free!)
     u16 free_count = 0;
 };
 
-// SLUB object cache for a single size class (analogous to Linux `struct kmem_cache`)
+// SLUB object cache for a single size class (analogous to Linux `struct
+// kmem_cache`)
 class KmemCache {
 public:
     void init(usize obj_size) {
@@ -73,11 +76,13 @@ public:
             return obj;
         }
 
-        // 2. Slow path: acquire cache lock to harvest remote frees or fetch a new slab
+        // 2. Slow path: acquire cache lock to harvest remote frees or fetch a
+        // new slab
         this->lock_.lock();
 
         if (local.page != nullptr) {
-            // Check if other CPUs remotely freed objects back into our active page
+            // Check if other CPUs remotely freed objects back into our active
+            // page
             if (local.page->slab_freelist != nullptr) {
                 steal_remote_freelist_locked(local, local.page);
                 this->lock_.unlock();
@@ -86,7 +91,8 @@ public:
                 --local.free_count;
                 return obj;
             }
-            // Active page is genuinely full (free_count == 0 and no remote frees): detach it
+            // Active page is genuinely full (free_count == 0 and no remote
+            // frees): detach it
             local.page = nullptr;
         }
 
@@ -143,7 +149,8 @@ public:
             return;
         }
 
-        // 2. Remote/non-active slab free: push onto page's remote freelist under cache lock
+        // 2. Remote/non-active slab free: push onto page's remote freelist
+        // under cache lock
         this->lock_.lock();
 
         bool was_full = (page->slab_freelist == nullptr);

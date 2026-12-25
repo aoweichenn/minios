@@ -42,14 +42,16 @@ struct BuddyStats {
 namespace buddy {
 
 // Initialize Buddy allocator over [ram_base, ram_base + ram_size),
-// reserving [ram_base, kernel_end) and the DTB region [dtb_pa, dtb_pa + dtb_size).
+// reserving [ram_base, kernel_end) and the DTB region [dtb_pa, dtb_pa +
+// dtb_size).
 void init(paddr_t ram_base, u64 ram_size, paddr_t kernel_end, paddr_t dtb_pa, u64 dtb_size);
 
 // Allocate 2^order contiguous physical pages (zero-initialized if zeroed=true).
 // Returns 0 on OOM.
 paddr_t alloc_pages(usize order = 0, bool zeroed = false);
 
-// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies recursively.
+// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies
+// recursively.
 void free_pages(paddr_t pa, usize order = 0);
 
 // Convenience single-page helpers

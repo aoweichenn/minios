@@ -13,7 +13,8 @@ enum class MemoryOrder : i32 {
 };
 
 // Freestanding C++20 Atomic<T> backed by LLVM/GCC atomic builtins.
-// Compiles directly to RISC-V RVWMO atomic instructions (amo*, lr.d/sc.d, fence).
+// Compiles directly to RISC-V RVWMO atomic instructions (amo*, lr.d/sc.d,
+// fence).
 template<typename T>
 class Atomic {
 public:

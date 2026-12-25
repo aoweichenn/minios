@@ -589,9 +589,12 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     // Place initial U-Mode TrapFrame at the top of the task's kernel stack
     auto* tf = reinterpret_cast<arch::trap::TrapFrame*>(task->kstack_top - sizeof(arch::trap::TrapFrame));
     memset(tf, 0, sizeof(*tf));
-    tf->regs[2] = user_sp;                              // U-Mode stack pointer
-    tf->sepc = entry_pc;                                // ELF entry point
-    tf->sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
+    tf->regs[2] = user_sp;  // U-Mode stack pointer
+    tf->sepc = entry_pc;    // ELF entry point
+    tf->sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;
+    if (mm->linux_abi) {
+        tf->sstatus |= arch::MINIOS_ARCH_SSTATUS_FS_INITIAL;
+    }  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
 
     task->ctx.ra = reinterpret_cast<u64>(&ret_from_fork_trampoline);
     task->ctx.sp = reinterpret_cast<u64>(tf);

@@ -195,6 +195,10 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 break;
             }
             default: {
+                if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0) {
+                    lib::kprintf("[user] unhandled exception code=%lu pc=%lx\n", code, tf->sepc);
+                    sched::exit_current(code == MINIOS_ARCH_EXC_ILLEGAL_INST_CODE ? -4 : -11);
+                }
                 KPANIC(
                     "Unhandled trap: %s (scause=0x%016lx, sepc=0x%016lx, "
                     "stval=0x%016lx)",

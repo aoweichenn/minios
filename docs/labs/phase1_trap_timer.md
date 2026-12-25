@@ -17,7 +17,7 @@
 5. `pc` ← `stvec`（Direct 模式下直接跳到 `stvec` 指向的 `kernel_trap_entry`）。
 
 ### 2. 软件（你）需要完成的 5 件事
-1. 在当前内核栈上开辟 `TrapFrame`（288 字节），完整保存 32 个通用寄存器和 `sstatus/sepc/stval/scause`；
+1. 在当前内核栈上开辟 `TrapFrame`（560 字节，第 01 到 19 课为 288 字节），完整保存 32 个通用寄存器和 `sstatus/sepc/stval/scause`；
 2. 将 `sp`（即 `TrapFrame*`）放进 `a0`，调用 C++ 的 `trap_dispatch(TrapFrame* tf)`；
 3. 在 `trap_dispatch` 中根据 `scause` 区分同步异常和异步中断分别处理；
 4. 返回汇编后，将可能被修改过的 `sstatus` 与 `sepc` 写回 CSR，并恢复所有通用寄存器和栈指针；
@@ -34,7 +34,7 @@
 ```text
 sp +   0 : regs[0]  (x0 / zero)
 sp +   8 : regs[1]  (x1 / ra)
-sp +  16 : regs[2]  (x2 / pre-trap sp = current sp + 288)
+sp +  16 : regs[2]  (x2 / pre-trap sp = current sp + 560)
 sp +  24 : regs[3]  (x3 / gp)
 ...
 sp + 248 : regs[31] (x31 / t6)
@@ -42,10 +42,13 @@ sp + 256 : sstatus
 sp + 264 : sepc
 sp + 272 : stval
 sp + 280 : scause
+sp + 288 : fp[0..31]
+sp + 544 : fcsr
+sp + 552 : padding
 ```
 
 **注意事项（新手最易踩的 3 个坑）**：
-1. **先 `addi sp, sp, -288` 再保存寄存器**，且在保存 `t0` **之后**再用 `t0` 计算 `addi t0, sp, 288` 存到 `16(sp)`（`regs[2]`），千万不要在保存 `t0` 前污染 `t0`！
+1. **先 `addi sp, sp, -560` 再保存寄存器**，且在保存 `t0` **之后**再用 `t0` 计算 `addi t0, sp, 560` 存到 `16(sp)`（`regs[2]`），千万不要在保存 `t0` 前污染 `t0`！
 2. **恢复阶段顺序不能反**：必须先用临时寄存器（如 `t0`）从 `256(sp)` / `264(sp)` 恢复 `sstatus` 和 `sepc`（`csrw sstatus, t0`、`csrw sepc, t0`），**最后**再恢复 `t0` 和其余通用寄存器；否则恢复 CSR 时会把已经还原的 `t0` 破坏掉！
 3. **`tp` (`x4`) 与 `gp` (`x3`)**：内核态里 `tp` 指向 `PerCpu`，正常保存恢复不会破坏它；但写全 `x1..x31` 可以保证后续扩展到 U-Mode（Phase 5）时无需重写框架。
 

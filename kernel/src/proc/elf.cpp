@@ -73,6 +73,12 @@ LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
         return res;
     }
 
+    if (ehdr->e_phentsize != sizeof(Elf64Phdr) || ehdr->e_phoff > elf_size ||
+        ehdr->e_phnum > (elf_size - ehdr->e_phoff) / sizeof(Elf64Phdr)) {
+        return res;
+    }
+    res.phent = ehdr->e_phentsize;
+    res.phnum = ehdr->e_phnum;
     vaddr_t max_end = mm::MINIOS_MM_USER_SPACE_START;
     bool executable_entry = false;
 
@@ -90,6 +96,10 @@ LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
             return res;
         }
 
+        const auto ph_end = ehdr->e_phoff + res.phnum * sizeof(Elf64Phdr);
+        if (ehdr->e_phoff >= ph->p_offset && ph_end <= ph->p_offset + ph->p_filesz) {
+            res.phdr = ph->p_vaddr + (ehdr->e_phoff - ph->p_offset);
+        }
         vaddr_t seg_start = align_down_page(ph->p_vaddr);
         vaddr_t seg_end = align_up_page(ph->p_vaddr + ph->p_memsz);
         if (seg_start < mm::MINIOS_MM_USER_SPACE_START ||

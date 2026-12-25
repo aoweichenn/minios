@@ -13,16 +13,21 @@ namespace arch::trap {
 //   sepc        : offset 264 (33 * 8)
 //   stval       : offset 272 (34 * 8)
 //   scause      : offset 280 (35 * 8)
-// Total size = 288 bytes (16-byte aligned).
+// 第 20 课增加完整浮点寄存器组、控制字和对齐填充。
 struct TrapFrame {
     u64 regs[32];
     u64 sstatus;
     u64 sepc;
     u64 stval;
     u64 scause;
+    u64 fp[32];
+    u64 fcsr;
+    u64 padding;
 };
 
-static_assert(sizeof(TrapFrame) == 36 * 8, "TrapFrame must be 288 bytes (16-byte aligned)");
+static_assert(sizeof(TrapFrame) == 560);
+static_assert(offsetof(TrapFrame, fp) == 288);
+static_assert(offsetof(TrapFrame, fcsr) == 544);
 static_assert(offsetof(TrapFrame, sstatus) == 32 * 8);
 static_assert(offsetof(TrapFrame, sepc) == 33 * 8);
 static_assert(offsetof(TrapFrame, stval) == 34 * 8);

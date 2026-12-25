@@ -16,6 +16,7 @@
 #include <net/net.hpp>
 #include <proc/container.hpp>
 #include <proc/elf.hpp>
+#include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
@@ -303,6 +304,10 @@ void dispatch(arch::trap::TrapFrame* tf) {
     u64 a3 = tf->regs[13];
 
     sched::Task* cur = sched::current();
+    if (cur->mm && cur->mm->linux_abi) {
+        tf->regs[10] = static_cast<u64>(linux_abi::dispatch(*tf));
+        return;
+    }
     i64 ret = -1;
 
     switch (nr) {

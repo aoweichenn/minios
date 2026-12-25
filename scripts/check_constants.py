@@ -57,7 +57,7 @@ def source_names(path, source):
 
 def main():
     paths = [Path("Makefile"), *Path("scripts").rglob("*.py")]
-    for root in ("kernel", "shared", "user"):
+    for root in ("kernel", "shared", "user", "linux-lab"):
         paths.extend(p for p in Path(root).rglob("*") if p.suffix in {".hpp", ".cpp", ".S", ".ld"})
     errors = 0
     for path in sorted(paths):

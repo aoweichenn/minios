@@ -51,6 +51,8 @@ struct MmStruct {
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
     VmArea* lookup_root = nullptr;
+    // 加载器在发布用户任务前选定系统调用接口。
+    bool linux_abi = false;
     vaddr_t brk_start = 0;
     vaddr_t brk = 0;
 

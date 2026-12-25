@@ -5,7 +5,7 @@
  *   - While in S-Mode: sscratch == 0,       tp == PerCpu*
  *   - While in U-Mode: sscratch == PerCpu*, tp == user_tp
  *
- * TrapFrame layout (288 bytes = 36 * 8, 16-byte aligned):
+ * TrapFrame layout (560 bytes = 70 * 8, 16-byte aligned):
  *   offset   0 .. 248 : x0 .. x31  (regs[2] = saved sp, regs[4] = saved tp)
  *   offset 256 (32*8) : sstatus
  *   offset 264 (33*8) : sepc
@@ -13,7 +13,10 @@
  *   offset 280 (35*8) : scause
  */
 
-.equ MINIOS_ARCH_TRAP_FRAME_BYTES, 288
+.equ MINIOS_ARCH_TRAP_FRAME_BYTES, 560
+.equ MINIOS_ARCH_TRAP_FP_OFFSET, 288
+.equ MINIOS_ARCH_TRAP_FCSR_OFFSET, 544
+.equ MINIOS_ARCH_TRAP_FS_MASK, 0x6000
 .equ MINIOS_ARCH_TRAP_SSTATUS_OFFSET, 256
 .equ MINIOS_ARCH_TRAP_SEPC_OFFSET, 264
 .equ MINIOS_ARCH_TRAP_STVAL_OFFSET, 272
@@ -87,6 +90,17 @@ kernel_trap_entry:
 
     csrr t0, sstatus
     sd   t0, MINIOS_ARCH_TRAP_SSTATUS_OFFSET(sp)
+    /* 浮点状态随任务内核栈保存，内核本身不使用浮点。 */
+    li t1, MINIOS_ARCH_TRAP_FS_MASK
+    and t2, t0, t1
+    beqz t2, .Lfp_saved
+    frcsr t2
+    sd t2, MINIOS_ARCH_TRAP_FCSR_OFFSET(sp)
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fsd f\reg, MINIOS_ARCH_TRAP_FP_OFFSET+8*\reg(sp)
+    .endr
+    csrc sstatus, t1
+.Lfp_saved:
     csrr t0, sepc
     sd   t0, MINIOS_ARCH_TRAP_SEPC_OFFSET(sp)
     csrr t0, stval
@@ -107,6 +121,15 @@ ret_from_trap:
 
     ld   t0, MINIOS_ARCH_TRAP_SSTATUS_OFFSET(sp)
     csrw sstatus, t0
+    li t1, MINIOS_ARCH_TRAP_FS_MASK
+    and t1, t0, t1
+    beqz t1, .Lfp_restored
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld f\reg, MINIOS_ARCH_TRAP_FP_OFFSET+8*\reg(sp)
+    .endr
+    ld t1, MINIOS_ARCH_TRAP_FCSR_OFFSET(sp)
+    fscsr t1
+.Lfp_restored:
     ld   t1, MINIOS_ARCH_TRAP_SEPC_OFFSET(sp)
     csrw sepc, t1
 

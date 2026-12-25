@@ -20,8 +20,8 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-19.img
-SHELL_IMG := $(BUILD_DIR)/disk-19.img
+RUN_IMG   := $(BUILD_DIR)/run-20.img
+SHELL_IMG := $(BUILD_DIR)/disk-20.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -72,6 +72,7 @@ CXX_SRCS := \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sync/pi_mutex.cpp \
 	kernel/src/sched/sched.cpp \
+	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container.cpp \
 	kernel/src/proc/syscall.cpp \
@@ -190,12 +191,12 @@ utm:
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p9 test-shell compdb
+test: test-p9 test-shell compdb test-lab
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers check-constants test-host compdb test-shell
+test-all: build check-layers check-headers check-constants test-host compdb test-shell test-lab
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -236,6 +237,10 @@ test-shell:
 	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_shell.py "$(BUILD_DIR)/interactive/kernel.elf"
 
+.PHONY: test-lab
+test-lab: build
+	@$(PYTHON) scripts/test_lab.py "$(KERNEL_ELF)"
+
 # 大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
 ifeq ($(WIDE_SMP),1)
 CXXFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
@@ -259,10 +264,10 @@ tidy: compdb
 	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
 
 check-format:
-	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp shared/include/*/*.hpp)
+	$(FORMAT) --dry-run --Werror linux-lab/hello.cpp $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp shared/include/*/*.hpp)
 
 format:
-	@find kernel user shared -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
+	@find kernel user shared linux-lab -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
 
 # 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
@@ -275,6 +280,7 @@ help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"
+	@echo "make prepare-linux / test-linux - fetch pinned packages once, then compare two kernels"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
@@ -282,7 +288,26 @@ help:
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-constants - validate constant names"
-	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host / test-shell"
+	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host / test-shell / test-lab"
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)
+
+$(BUILD_DIR)/linux_raw.elf: linux-lab/smoke.S Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(TARGET_FLAGS) -nostdlib -static -fuse-ld=lld -Wl,-e,_start $< -o $@
+
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_raw.elf
+ifeq ($(LINUX_TEST),1)
+CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
+ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf
+endif
+
+LINUX_ROOT ?= $(HOME)/.cache/minios/rv64-alpine-3.22
+.PHONY: prepare-linux test-linux
+prepare-linux:
+	@$(PYTHON) scripts/prepare_linux.py "$(LINUX_ROOT)" $(if $(LINUX_PACKAGES),--packages "$(LINUX_PACKAGES)")
+
+test-linux:
+	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"

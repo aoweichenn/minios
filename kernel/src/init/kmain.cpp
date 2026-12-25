@@ -20,6 +20,7 @@
 #include <mm/vmscan.hpp>
 #include <net/net.hpp>
 #include <proc/container.hpp>
+#include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <shell/shell.hpp>
@@ -282,6 +283,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     bpf::run_phase9_bpf_tests();
     shell::run_selftests();
     proc::syscall::run_user_exec_selftest();
+    proc::linux_abi::run_selftests();
 
 #ifdef MINIOS_SHELL_UART_INTERACTIVE_ENABLED
     // Launch genuine U-Mode ELF64 Shell (/bin/ush) as isolated user process!

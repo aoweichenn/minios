@@ -9,6 +9,7 @@ namespace arch {
 // ---------------------------------------------------------------------------
 
 // sstatus bits
+constexpr u64 MINIOS_ARCH_SSTATUS_FS_INITIAL = 1ULL << 13;
 constexpr u64 MINIOS_ARCH_SSTATUS_SIE_MASK = 1ULL << 1;   // Supervisor Interrupt Enable
 constexpr u64 MINIOS_ARCH_SSTATUS_SPIE_MASK = 1ULL << 5;  // Supervisor Previous Interrupt Enable
 constexpr u64 MINIOS_ARCH_SSTATUS_SPP_MASK = 1ULL << 8;   // Supervisor Previous Privilege (0=U, 1=S)

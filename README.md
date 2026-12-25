@@ -1,12 +1,12 @@
-# minios · 第 19 课
+# minios · 第 20 课
 
-专题 D 深化 — io_uring 固定缓冲区（IORING_REGISTER_BUFFERS）与 Mini-eBPF 动态内核 Tracepoint
+专题 E — 真 Linux 6.x 双轨调试实验室（linux-lab）、五大子系统源码对照与 21 课渐进课程导览
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
 查看[容量规格、Linux 对照和边界测试](docs/limits.md)。
 
-下一课用 `git switch course/lesson-20`。 用 `git diff course/lesson-18..course/lesson-19 -- kernel` 看本课内核变化。
+ 用 `git diff course/lesson-19..course/lesson-20 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 
@@ -49,19 +49,25 @@ make shell
 
 ---
 
-## 三、按 课程分支循序学习指南
+## 三、21 课渐进式学习指南（`course/lesson-00` ~ `course/lesson-20`）
 
-每个阶段都配有独立的课程分支与深度讲解文档，推荐按顺序执行 `git switch course/lesson-01` 或 `git diff course/lesson-00..course/lesson-01` 精读：
+完整 Git 提交历史已整理为 **21 节从 0 到 1、逐课可独立编译验收的渐进式课程**，推荐按顺序执行 `git switch course/lesson-01` 或 `git diff course/lesson-01..course/lesson-02` 精读（完整课程大纲见 **[docs/CURRICULUM.md](docs/CURRICULUM.md)**，总路线图见 **[docs/roadmap.md](docs/roadmap.md)**）：
 
-| Git 分支 | 主题 | 配套学习文档 |
-| :--- | :--- | :--- |
-| `course/lesson-00` | SMP-Ready 裸机启动、OpenSBI、UART、`kprintf`、DTB | [docs/roadmap.md](docs/roadmap.md) |
-| `course/lesson-01` | 陷入汇编 `TrapFrame`、`ebreak`、100Hz 时钟与栈回溯 | [docs/labs/phase1_trap_timer.md](docs/labs/phase1_trap_timer.md) |
-| `course/lesson-02` | DTB 解析 + Buddy System + Sv39 + Per-CPU SLUB | [docs/phases/phase2_mm.md](docs/phases/phase2_mm.md) |
-| `course/lesson-03` | 4 核 OpenSBI HSM SMP + TicketLock / SeqLock / RCU / IPI | [docs/phases/phase3_smp_sync.md](docs/phases/phase3_smp_sync.md) |
-| `course/lesson-04` | Per-CPU RunQueue + EEVDF/CFS 抢占调度 + WaitQueue | [docs/phases/phase4_sched.md](docs/phases/phase4_sched.md) |
-| `course/lesson-05` | U-Mode ELF64 + Syscall + VMA + Demand Paging + COW `fork` + `mmap` | [docs/phases/phase5_user_vm.md](docs/phases/phase5_user_vm.md) |
-| `course/lesson-06` | 4 层 VFS + RCU-walk + Page Cache + `minifs` + WAL 恢复 + OverlayFS | [docs/phases/phase6_vfs_fs.md](docs/phases/phase6_vfs_fs.md) |
-| `course/lesson-07` | VirtIO-Net + `SkBuff` + ARP/IPv4/ICMP/UDP/TCP + VFS Socket | [docs/phases/phase7_net.md](docs/phases/phase7_net.md) |
-| `course/lesson-08` | `pipe` + `epoll` (LT & ET) 并发 TCP Server + 零拷贝 `sendfile()` | [docs/phases/phase8_epoll.md](docs/phases/phase8_epoll.md) |
-| `course/lesson-09` | `io_uring` (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier + Shell | [docs/phases/phase9_iouring_shell.md](docs/phases/phase9_iouring_shell.md) |
+| Git 分支 | 课程阶段 | 核心主题 | 配套文档 |
+| :--- | :--- | :--- | :--- |
+| `course/lesson-00` | 主线 | 裸机启动底座（OpenSBI / `entry.S` / UART / `kprintf` / DTB） | [docs/roadmap.md](docs/roadmap.md) |
+| `course/lesson-01` | 主线 | 陷入汇编 `TrapFrame`、`ebreak`、100 Hz 时钟、PLIC 与栈回溯 | [docs/labs/phase1_trap_timer.md](docs/labs/phase1_trap_timer.md) |
+| `course/lesson-02` | 主线 | DTB 解析 + Buddy System + Sv39 页表 + Per-CPU SLUB | [docs/phases/phase2_mm.md](docs/phases/phase2_mm.md) |
+| `course/lesson-03` | 主线 | 4 核 OpenSBI HSM SMP + TicketLock / SeqLock / RCU / IPI | [docs/phases/phase3_smp_sync.md](docs/phases/phase3_smp_sync.md) |
+| `course/lesson-04` | 主线 | Per-CPU RunQueue + EEVDF/CFS 抢占调度 + WaitQueue | [docs/phases/phase4_sched.md](docs/phases/phase4_sched.md) |
+| `course/lesson-05` | 主线 | U-Mode ELF64 + Syscall + VMA + Demand Paging + COW `fork` + `mmap` | [docs/phases/phase5_user_vm.md](docs/phases/phase5_user_vm.md) |
+| `course/lesson-06` | 主线 | 4 层 VFS + RCU-walk + Page Cache + `minifs` + WAL + OverlayFS | [docs/phases/phase6_vfs_fs.md](docs/phases/phase6_vfs_fs.md) |
+| `course/lesson-07` | 主线 | VirtIO-Net + `SkBuff` + ARP/IPv4/ICMP/UDP/TCP + VFS Socket | [docs/phases/phase7_net.md](docs/phases/phase7_net.md) |
+| `course/lesson-08` | 主线 | `pipe` + `epoll` (LT & ET) 并发 TCP + 零拷贝 `sendfile()` | [docs/phases/phase8_epoll.md](docs/phases/phase8_epoll.md) |
+| `course/lesson-09` | 主线 | `io_uring` (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier + Shell | [docs/phases/phase9_iouring_shell.md](docs/phases/phase9_iouring_shell.md) |
+| `course/lesson-10` ~ `course/lesson-15` | 工程进阶 | 8 GiB RAM / 64 GiB VirtIO-PCI / ext4 `minifs-v3` / 中断 UART & 现代终端 / 互联网可靠 TCP+DNS+HTTP / `clangd` 规范 / 独立 U-Mode ELF64 Shell (`/bin/ush`) | [docs/CURRICULUM.md](docs/CURRICULUM.md) |
+| `course/lesson-16` | **专题 B** | 现代内存管理深水区（`rmap` / 双链表 LRU / `zswap` / OOM / 2 MiB 大页拆分 / `mprotect`+`brk` / `mm_cpumask` / Mini-KASAN / `/proc/vmstat`） | [docs/linux_compare/02_mm_vmscan_and_fault.md](docs/linux_compare/02_mm_vmscan_and_fault.md) |
+| `course/lesson-17` | **专题 A** | CoW 写时复制文件系统（`/cow` 瞬时快照 / `reflink` / 回滚）+ `O_DIRECT` 与顺序预读 | [docs/linux_compare/04_vfs_fs_and_cow.md](docs/linux_compare/04_vfs_fs_and_cow.md) |
+| `course/lesson-18` | **专题 C** | 完整 EEVDF + PI 锁、MCS 队列锁（4 核 2x+ 加速）、无锁 MPMC Ring、PID/Mount Namespace + Cgroup v2 (`run_container`) | [docs/linux_compare/03_sched_sync_and_container.md](docs/linux_compare/03_sched_sync_and_container.md) |
+| `course/lesson-19` | **专题 D** | `io_uring` Fixed Buffers (`IORING_REGISTER_BUFFERS`) + Mini-eBPF 动态内核 Tracepoint | [docs/linux_compare/05_net_epoll_iouring_ebpf.md](docs/linux_compare/05_net_epoll_iouring_ebpf.md) |
+| `course/lesson-20` | **专题 E** | 真 Linux 6.x 双轨调试实验室 (`linux-lab/`) + 五大子系统逐行源码对照笔记 + 完整课程导览 | [docs/CURRICULUM.md](docs/CURRICULUM.md) |

@@ -7,6 +7,9 @@ namespace proc::elf {
 
 struct LoadResult {
     bool ok = false;
+    vaddr_t phdr = 0;
+    u16 phent = 0;
+    u16 phnum = 0;
     vaddr_t entry_pc = 0;
     vaddr_t user_sp = 0;
     vaddr_t brk = 0;

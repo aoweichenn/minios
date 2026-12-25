@@ -426,6 +426,27 @@ void FdTable::close_all() {
     }
 }
 
+FdTable* FdTable::clone() {
+    auto* copy = new FdTable();
+    if (!copy) {
+        return nullptr;
+    }
+    sync::IrqLockGuard guard(this->lock_);
+    if (this->capacity_ && !copy->grow_locked(this->capacity_ - 1)) {
+        delete copy;
+        return nullptr;
+    }
+    copy->limit_ = this->limit_;
+    copy->next_fd_ = this->next_fd_;
+    for (usize i = 0; i < this->capacity_; ++i) {
+        if (this->files_[i]) {
+            file_get(this->files_[i]);
+            copy->files_[i] = this->files_[i];
+        }
+    }
+    return copy;
+}
+
 File* FdTable::get(i32 fd) {
     sync::IrqLockGuard guard(this->lock_);
     return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd] : nullptr;
@@ -903,6 +924,9 @@ static void test_vfs_limits() {
                 table->dup2(0, 2048) < 0,
             "fd rollback");
     KASSERT(table->set_limit(1024) && table->get(2047) == file && table->dup(0) < 0, "fd lower");
+    auto* const child = table->clone();
+    KASSERT(child && child->limit() == 1024 && child->get(2047) == file, "fd clone");
+    delete child;
     KASSERT(table->close(1024) && table->close(2047), "fd close high");
     lib::kprintf("[limits] fd grow 2048 + rollback: PASS\n");
     constexpr i32 MINIOS_FS_TEST_FD_HOLE = 63;

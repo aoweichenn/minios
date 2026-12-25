@@ -4,6 +4,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
+#include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -618,9 +619,18 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     child->slice_ticks = parent->slice_ticks;
     child->slice_remaining = parent->slice_ticks;
     child->mm = child_mm;
+    if (parent->fd_table != nullptr) {
+        child->fd_table = parent->fd_table->clone();
+        if (!child->fd_table) {
+            mm::mm_destroy(child_mm);
+            delete child;
+            return nullptr;
+        }
+    }
 
     child->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
     if (child->kstack_base == 0) {
+        delete child->fd_table;
         mm::mm_destroy(child_mm);
         delete child;
         return nullptr;
@@ -806,6 +816,10 @@ i32 wait_pid(u32 pid) {
             {
                 sync::IrqLockGuard g(g_all_tasks_lock);
                 target->all_link.unlink();
+            }
+            if (target->fd_table != nullptr) {
+                delete target->fd_table;
+                target->fd_table = nullptr;
             }
             if (target->mm != nullptr) {
                 mm::mm_destroy(target->mm);

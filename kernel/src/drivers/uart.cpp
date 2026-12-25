@@ -27,7 +27,8 @@ constexpr u8 MINIOS_DRIVERS_UART_FCR_CLEAR_MASK = 0x06;
 constexpr u8 MINIOS_DRIVERS_UART_LSR_RX_MASK = 0x01;
 constexpr u8 MINIOS_DRIVERS_UART_LSR_TX_MASK = 0x20;
 
-// Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops on paste!)
+// Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops
+// on paste!)
 constexpr usize MINIOS_DRIVERS_UART_RX_CAPACITY = 4096;
 sync::IrqSpinLock g_rx_lock;
 u8 g_rx_ring[MINIOS_DRIVERS_UART_RX_CAPACITY];

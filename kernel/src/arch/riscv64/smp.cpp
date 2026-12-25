@@ -27,7 +27,8 @@ lib::Atomic<u32> g_online_count{1};
 lib::Atomic<bool> g_cpu_online[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
 lib::Atomic<u64> g_ipi_counts[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
 
-// Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler takes over
+// Simple work dispatch channel for secondary CPUs before the Phase 4 scheduler
+// takes over
 lib::Atomic<CpuTaskFn> g_secondary_fn{nullptr};
 lib::Atomic<u64> g_dispatch_gen{0};
 lib::Atomic<u32> g_done_count{0};
@@ -51,7 +52,8 @@ extern "C" [[noreturn]] void secondary_main(u64 hartid, u64 cpu_index, u64 boot_
     g_cpu_online[cpu_index].store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_online_count.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
 
-    // 5. Secondary idle / work dispatch loop (in Phase 4, scheduler enters here)
+    // 5. Secondary idle / work dispatch loop (in Phase 4, scheduler enters
+    // here)
     u64 last_gen = 0;
     for (;;) {
         sync::rcu::note_quiescent_state();
@@ -314,7 +316,8 @@ void run_selftests() {
     u32 ncpus = online_cpus();
 
     // --- Test 1 & 2: TicketSpinLock & PerCpuCounter ---
-    // Scale contended spin iterations for >4 vCPUs so 8-core TCG boots stay snappy
+    // Scale contended spin iterations for >4 vCPUs so 8-core TCG boots stay
+    // snappy
     g_lock_iters = (ncpus <= 4) ? 10'000ULL : 1'000ULL;
     g_locked_counter = 0;
     g_pcpu_counter.init(0);
@@ -362,7 +365,8 @@ void run_selftests() {
         RcuConfig* old_cfg = g_rcu_cfg.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         sync::rcu::assign_pointer(g_rcu_cfg, next_cfg);
         sync::rcu::synchronize();
-        delete old_cfg;  // SLUB poisons freed memory with 0x6B — any UAF fails checksum!
+        delete old_cfg;  // SLUB poisons freed memory with 0x6B — any UAF fails
+                         // checksum!
     }
     g_rcu_stop.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     wait_secondaries_idle();
@@ -372,8 +376,10 @@ void run_selftests() {
     delete final_cfg;
 
     KASSERT(g_rcu_corrupt.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 0, "RCU UAF/corruption detected!");
-    lib::kprintf("[phase3] RCU concurrent R/W + synchronize(): PASS (reads=%lu, corrupt=0)\n",
-                 g_rcu_reads.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
+    lib::kprintf(
+        "[phase3] RCU concurrent R/W + synchronize(): PASS (reads=%lu, "
+        "corrupt=0)\n",
+        g_rcu_reads.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
 
     // --- Test 5: Cross-CPU SBI IPI delivery ---
     if (ncpus > 1) {
@@ -395,7 +401,9 @@ void run_selftests() {
         KASSERT(all_received, "SBI IPI delivery timed out!");
         lib::kprintf("[phase3] Cross-CPU SBI IPI broadcast (%u peers): PASS\n", ncpus - 1);
     } else {
-        lib::kprintf("[phase3] Single-CPU mode (run with SMP=4 for full multi-core IPI test)\n");
+        lib::kprintf(
+            "[phase3] Single-CPU mode (run with SMP=4 for full multi-core IPI "
+            "test)\n");
     }
 }
 

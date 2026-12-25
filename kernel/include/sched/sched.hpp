@@ -6,7 +6,8 @@
 
 namespace sched {
 
-// Initialize Per-CPU RunQueues, wrap boot hart as PID 1 ("init"), and enroll secondary CPUs.
+// Initialize Per-CPU RunQueues, wrap boot hart as PID 1 ("init"), and enroll
+// secondary CPUs.
 void init();
 
 // Return the Task* currently executing on this CPU (O(1) via PerCpu `tp`)
@@ -19,7 +20,8 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
 // Spawn a U-Mode user process with prepared MmStruct, entry PC, and user SP
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
 
-// Fork the current U-Mode process using Copy-on-Write (COW) address space cloning
+// Fork the current U-Mode process using Copy-on-Write (COW) address space
+// cloning
 Task* fork_current_task(const arch::trap::TrapFrame* parent_tf);
 
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
@@ -50,7 +52,8 @@ inline void sleep_until(WaitQueueHead& wq, Pred pred) {
     }
 }
 
-// Wait for a specific child/thread PID to reach Zombie state and reap its stack/Task
+// Wait for a specific child/thread PID to reach Zombie state and reap its
+// stack/Task
 i32 wait_pid(u32 pid);
 
 // Timer tick hook (updates vruntime, wakes expired sleepers, sets need_resched)

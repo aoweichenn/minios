@@ -28,7 +28,8 @@ constexpr u64 MINIOS_ARCH_IRQ_SOFTWARE_CODE = 1;
 constexpr u64 MINIOS_ARCH_IRQ_TIMER_CODE = 5;
 constexpr u64 MINIOS_ARCH_IRQ_EXTERNAL_CODE = 9;
 
-// Common S-Mode Synchronous Exception codes (when scause & SCAUSE_INTERRUPT_MASK == 0)
+// Common S-Mode Synchronous Exception codes (when scause &
+// SCAUSE_INTERRUPT_MASK == 0)
 constexpr u64 MINIOS_ARCH_EXC_INST_MISALIGNED_CODE = 0;
 constexpr u64 MINIOS_ARCH_EXC_INST_ACCESS_CODE = 1;
 constexpr u64 MINIOS_ARCH_EXC_ILLEGAL_INST_CODE = 2;

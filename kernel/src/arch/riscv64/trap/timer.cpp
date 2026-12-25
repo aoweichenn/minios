@@ -35,7 +35,8 @@ void init() {
 }
 
 void on_tick() {
-    // Only the designated timekeeper CPU advances global jiffies (like Linux tick_do_timer_cpu)
+    // Only the designated timekeeper CPU advances global jiffies (like Linux
+    // tick_do_timer_cpu)
     i64 self = static_cast<i64>(arch::current_cpu().cpu_index);
     if (self == g_timekeeper_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
         u64 now = g_ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) + 1;

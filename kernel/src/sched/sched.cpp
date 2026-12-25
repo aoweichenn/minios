@@ -38,7 +38,8 @@ struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) RunQueue {
 };
 
 RunQueue g_rqs[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
-Task g_boot_tasks[arch::MINIOS_ARCH_SMP_CPU_LIMIT];  // PID 1 (init) on boot hart + idle tasks on secondary harts
+Task g_boot_tasks[arch::MINIOS_ARCH_SMP_CPU_LIMIT];  // PID 1 (init) on boot hart + idle tasks on
+                                                     // secondary harts
 
 sync::IrqSpinLock g_all_tasks_lock;
 lib::ListHead g_all_tasks;
@@ -95,7 +96,8 @@ Task* pick_next_eevdf_locked(RunQueue& rq) {
         rq.min_vruntime = min_vr;
     }
 
-    // 2. Pick eligible task (vruntime <= min_vr + slice) with smallest vdeadline
+    // 2. Pick eligible task (vruntime <= min_vr + slice) with smallest
+    // vdeadline
     Task* best = nullptr;
     u64 eligibility_horizon = min_vr + calc_vdelta(MINIOS_SCHED_TASK_SLICE_TICKS, MINIOS_SCHED_TASK_NICE0_WEIGHT);
     for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
@@ -125,7 +127,8 @@ Task* pick_next_eevdf_locked(RunQueue& rq) {
     return best;
 }
 
-// Cross-CPU work stealing: if local RQ is empty, try stealing 1 task from the busiest peer CPU
+// Cross-CPU work stealing: if local RQ is empty, try stealing 1 task from the
+// busiest peer CPU
 Task* try_steal_task(u32 self_cpu) {
     u32 ncpus = arch::smp::online_cpus();
     if (ncpus <= 1) {
@@ -166,8 +169,9 @@ Task* try_steal_task(u32 self_cpu) {
     return stolen;
 }
 
-// Called right after `context_switch` finishes (on `next`'s stack) so `prev` can be safely
-// re-enqueued without any two cores ever running on `prev`'s stack simultaneously!
+// Called right after `context_switch` finishes (on `next`'s stack) so `prev`
+// can be safely re-enqueued without any two cores ever running on `prev`'s
+// stack simultaneously!
 void finish_task_switch() {
     u32 cpu = static_cast<u32>(arch::current_cpu().cpu_index);
     RunQueue& rq = g_rqs[cpu];
@@ -218,7 +222,8 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next = try_steal_task(cpu);
     }
     if (!next) {
-        // Stay on prev if it's still runnable (or was just woken up!) and not idle
+        // Stay on prev if it's still runnable (or was just woken up!) and not
+        // idle
         bool keep_prev = false;
         if (!prev->is_idle) {
             sync::IrqLockGuard g(prev->state_lock);
@@ -243,7 +248,8 @@ void schedule_irqoff(bool prev_stays_runnable) {
         return;
     }
 
-    // Spin briefly if `next` is still finishing its switch-out on another CPU (work stealing edge)
+    // Spin briefly if `next` is still finishing its switch-out on another CPU
+    // (work stealing edge)
     while (next->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         arch::cpu_relax();
     }
@@ -271,7 +277,8 @@ void schedule_irqoff(bool prev_stays_runnable) {
 
     context_switch(&prev->ctx, &next->ctx);
 
-    // Resumed later as `prev` (now current again): finish the task that switched out to us!
+    // Resumed later as `prev` (now current again): finish the task that
+    // switched out to us!
     finish_task_switch();
 }
 
@@ -293,7 +300,8 @@ void secondary_sched_loop(u64 cpu_index) {
     pcpu.current_task = idle;
     pcpu.kernel_sp = idle->kstack_top;
 
-    // Start local 100 Hz timer on every secondary CPU for preemptive multi-core scheduling!
+    // Start local 100 Hz timer on every secondary CPU for preemptive multi-core
+    // scheduling!
     arch::timer::init();
     arch::enable_irq();
 
@@ -315,7 +323,8 @@ extern "C" void finish_task_switch_c() {
 }
 
 extern "C" void kthread_start_wrapper(Task* self) {
-    // First thing every brand-new thread must do: finalize the switch from `prev` and enable IRQs!
+    // First thing every brand-new thread must do: finalize the switch from
+    // `prev` and enable IRQs!
     finish_task_switch();
     arch::enable_irq();
 
@@ -347,8 +356,9 @@ void WaitQueueHead::wake_one(u32 events) {
             lib::ListHead* node = this->waiters.next;
             WaitEntry* entry = lib::container_of(node, &WaitEntry::link);
             if (entry->callback != nullptr) {
-                // Invoke callback while holding wq.lock (like Linux __wake_up_common)
-                // so concurrent WaitQueueHead::remove() cannot free the entry mid-callback!
+                // Invoke callback while holding wq.lock (like Linux
+                // __wake_up_common) so concurrent WaitQueueHead::remove()
+                // cannot free the entry mid-callback!
                 entry->callback(entry, events);
             } else {
                 node->unlink();
@@ -412,7 +422,8 @@ void init() {
     init_task->all_link.init();
     init_task->sleep_link.init();
 
-    // Also create a dedicated idle task for the boot CPU (with its own kernel stack)
+    // Also create a dedicated idle task for the boot CPU (with its own kernel
+    // stack)
     Task* boot_idle = new Task();
     boot_idle->pid = 0;
     copy_name(boot_idle->name, "idle/boot");
@@ -498,7 +509,8 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
         g_rqs[target].lock.unlock();
     }
 
-    // Wake target CPU immediately via IPI if it's another core (might be parked in `wfi`)
+    // Wake target CPU immediately via IPI if it's another core (might be parked
+    // in `wfi`)
     if (target != arch::current_cpu().cpu_index) {
         arch::smp::send_ipi(target);
     }
@@ -615,7 +627,8 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     }
     child->kstack_top = arch::direct_address(child->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
 
-    // Duplicate parent's TrapFrame; fork() returns 0 in child (a0 = regs[10] = 0)
+    // Duplicate parent's TrapFrame; fork() returns 0 in child (a0 = regs[10] =
+    // 0)
     auto* child_tf = reinterpret_cast<arch::trap::TrapFrame*>(child->kstack_top - sizeof(arch::trap::TrapFrame));
     memcpy(child_tf, parent_tf, sizeof(*child_tf));
     child_tf->regs[10] = 0;  // Child return value = 0
@@ -730,9 +743,10 @@ void wake_up_task(Task* task) {
             return;
         }
         task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
-        // If `task` is still on a CPU (hasn't finished context switching out yet),
-        // do NOT enqueue it here: either `schedule_sleep()` will notice `Runnable`
-        // and abort sleeping, or `finish_task_switch()` will enqueue it exactly once!
+        // If `task` is still on a CPU (hasn't finished context switching out
+        // yet), do NOT enqueue it here: either `schedule_sleep()` will notice
+        // `Runnable` and abort sleeping, or `finish_task_switch()` will enqueue
+        // it exactly once!
         if (!task->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) && !task->on_rq) {
             task->on_rq = true;
             should_enqueue = true;
@@ -976,7 +990,8 @@ void run_selftests() {
     g_wq_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_wq_woken.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 
-    // 1. Spawn 6 CPU workers with mixed weights (EEVDF/CFS weighted fairness + SMP distribution)
+    // 1. Spawn 6 CPU workers with mixed weights (EEVDF/CFS weighted fairness +
+    // SMP distribution)
     constexpr usize MINIOS_SCHED_TEST_WORKER_COUNT = 6;
     u32 worker_pids[MINIOS_SCHED_TEST_WORKER_COUNT]{};
     for (usize i = 0; i < MINIOS_SCHED_TEST_WORKER_COUNT; ++i) {
@@ -1015,8 +1030,10 @@ void run_selftests() {
         }
     }
 
-    lib::kprintf("[phase4] Multi-core EEVDF/CFS scheduling: PASS (cpus_used=%u, switches=%lu)\n", distinct_cpus,
-                 total_switches());
+    lib::kprintf(
+        "[phase4] Multi-core EEVDF/CFS scheduling: PASS (cpus_used=%u, "
+        "switches=%lu)\n",
+        distinct_cpus, total_switches());
     lib::kprintf("[phase4] WaitQueue wake_all & sleep_ticks: PASS (woken=%u)\n",
                  g_wq_woken.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
 }

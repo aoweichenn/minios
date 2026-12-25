@@ -201,7 +201,8 @@ bool commit_tx() {
     u64 seq = g_next_seq;
     u32 count = g_tx_count;
 
-    // Phase 1: Write TxHeader + all data blocks to the WAL area (slot starts at g_jstart + 1)
+    // Phase 1: Write TxHeader + all data blocks to the WAL area (slot starts at
+    // g_jstart + 1)
     memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
     auto* hdr = reinterpret_cast<TxHeader*>(g_scratch_blk);
     hdr->magic = MINIOS_FS_JOURNAL_HEADER_MAGIC;
@@ -246,7 +247,8 @@ bool commit_tx() {
     bool checkpoint_ok = true;
     for (u32 i = 0; i < count; ++i) {
         if (!drivers::virtio_blk::write_block(g_tx_targets[i], g_tx_bufs[i])) {
-            // Even if power fails HERE during checkpoint, replay() will recover it completely!
+            // Even if power fails HERE during checkpoint, replay() will recover
+            // it completely!
             checkpoint_ok = false;
             break;
         }

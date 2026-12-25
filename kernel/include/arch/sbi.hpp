@@ -49,14 +49,16 @@ u64 get_impl_id();
 const char* impl_name(u64 impl_id);
 bool probe_extension(u64 eid);
 
-// Program the next S-Mode timer interrupt at absolute `time` counter value `stime_value`.
-// Also clears any currently pending Supervisor Timer Interrupt (STIP).
+// Program the next S-Mode timer interrupt at absolute `time` counter value
+// `stime_value`. Also clears any currently pending Supervisor Timer Interrupt
+// (STIP).
 Ret set_timer(u64 stime_value);
 
 // HSM: Start a stopped hart in S-Mode at `start_addr` with `a1 = opaque`.
 Ret hart_start(u64 hartid, paddr_t start_addr, u64 opaque);
 
-// sPI: Send Supervisor Software Interrupt (IPI) to harts specified by `hart_mask`.
+// sPI: Send Supervisor Software Interrupt (IPI) to harts specified by
+// `hart_mask`.
 Ret send_ipi(u64 hart_mask, u64 hart_mask_base = 0);
 
 // RFNC: Remote SFENCE.VMA (TLB shootdown) across target harts.

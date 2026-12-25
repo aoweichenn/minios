@@ -20,7 +20,8 @@ namespace {
 
 u64 g_breakpoint_count = 0;
 
-// Determine RISC-V instruction length (2 bytes for compressed RVC, 4 bytes for standard 32-bit).
+// Determine RISC-V instruction length (2 bytes for compressed RVC, 4 bytes for
+// standard 32-bit).
 inline u64 riscv_insn_len(vaddr_t pc) {
     u16 half = *reinterpret_cast<const u16*>(pc);
     return (half & 0x3U) == 0x3U ? 4ULL : 2ULL;
@@ -147,7 +148,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     } else {
         switch (code) {
             case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
-                // Enable interrupts while servicing blocking syscalls (wait/sleep/read)
+                // Enable interrupts while servicing blocking syscalls
+                // (wait/sleep/read)
                 arch::enable_irq();
                 proc::syscall::dispatch(tf);
                 arch::disable_irq();
@@ -166,23 +168,32 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     break;
                 }
                 if (from_user) {
-                    lib::kprintf("[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx (%s)\n", cur ? cur->pid : 0,
-                                 tf->stval, tf->sepc, arch::trap::cause_name(tf->scause));
+                    lib::kprintf(
+                        "[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx "
+                        "(%s)\n",
+                        cur ? cur->pid : 0, tf->stval, tf->sepc, arch::trap::cause_name(tf->scause));
                     sched::exit_current(-11);
                 }
-                KPANIC("Kernel page fault: %s (scause=0x%016lx, sepc=0x%016lx, stval=0x%016lx)",
-                       arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+                KPANIC(
+                    "Kernel page fault: %s (scause=0x%016lx, sepc=0x%016lx, "
+                    "stval=0x%016lx)",
+                    arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
             }
             case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
                 u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
-                lib::kprintf("[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu bytes)\n", tf->sepc, insn_len);
+                lib::kprintf(
+                    "[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu "
+                    "bytes)\n",
+                    tf->sepc, insn_len);
                 tf->sepc += insn_len;
                 ++arch::trap::g_breakpoint_count;
                 break;
             }
             default: {
-                KPANIC("Unhandled trap: %s (scause=0x%016lx, sepc=0x%016lx, stval=0x%016lx)",
-                       arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+                KPANIC(
+                    "Unhandled trap: %s (scause=0x%016lx, sepc=0x%016lx, "
+                    "stval=0x%016lx)",
+                    arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
             }
         }
     }

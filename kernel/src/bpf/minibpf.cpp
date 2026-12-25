@@ -231,7 +231,8 @@ void run_phase9_bpf_tests() {
             "BPF Map histogram counts mismatch!");
 
     lib::kprintf(
-        "[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram VM: PASS "
+        "[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram "
+        "VM: PASS "
         "(b0=%lu, b1=%lu, b2=%lu)\n",
         map_get(0), map_get(1), map_get(2));
 }

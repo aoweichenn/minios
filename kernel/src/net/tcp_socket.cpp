@@ -27,7 +27,8 @@ constexpr u64 MINIOS_NET_TCP_INITIAL_RTO_TICKS = 20;  // 200 ms initial RTO (fas
 constexpr u64 MINIOS_NET_TCP_MAX_RTO_TICKS = 300;     // 3 s cap
 constexpr u32 MINIOS_NET_TCP_RETRY_LIMIT = 6;
 
-// RFC 793 32-bit modular sequence-number arithmetic (handles ISN wrap-around cleanly!)
+// RFC 793 32-bit modular sequence-number arithmetic (handles ISN wrap-around
+// cleanly!)
 inline bool seq_lt(u32 a, u32 b) {
     return static_cast<i32>(a - b) < 0;
 }
@@ -155,7 +156,8 @@ struct MINIOS_FS_INODE_SOCKET_TYPE {
     u64 rto_ticks = MINIOS_NET_TCP_INITIAL_RTO_TICKS;
     u32 dup_ack_cnt = 0;
 
-    // Deferred FIN tracking (ensures FIN isn't delivered before buffered OOO data!)
+    // Deferred FIN tracking (ensures FIN isn't delivered before buffered OOO
+    // data!)
     bool fin_rcvd = false;
     bool fin_delivered = false;
     u32 fin_seq = 0;
@@ -312,7 +314,8 @@ u16 advertised_window_locked(const MINIOS_FS_INODE_SOCKET_TYPE* s) {
 
 bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags, u16 win,
                       const void* payload = nullptr, usize payload_len = 0) {
-    // Fault-injection hook for verifying RTO retransmission in Phase 7 self-test
+    // Fault-injection hook for verifying RTO retransmission in Phase 7
+    // self-test
     if (payload_len > 0) {
         u32 cur = g_drop_next_tx_data.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         if (cur > 0 && g_drop_next_tx_data.compare_exchange_strong(cur, cur - 1)) {
@@ -325,7 +328,8 @@ bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, 
         return false;
     }
 
-    // Include standard 4-byte MSS=1460 TCP option on SYN segments for real Internet servers
+    // Include standard 4-byte MSS=1460 TCP option on SYN segments for real
+    // Internet servers
     bool add_mss = ((flags & MINIOS_NET_TCP_SYN_MASK) != 0 && payload_len == 0);
     usize hdr_len = sizeof(TcpHdr) + (add_mss ? 4 : 0);
 
@@ -398,7 +402,8 @@ usize deliver_rx_bytes_locked(MINIOS_FS_INODE_SOCKET_TYPE* s, const u8* data, us
     return take;
 }
 
-// Drain any out-of-order buffered segments that are now contiguous with s->rcv_nxt
+// Drain any out-of-order buffered segments that are now contiguous with
+// s->rcv_nxt
 bool drain_ooo_queue_locked(MINIOS_FS_INODE_SOCKET_TYPE* s) {
     bool delivered_any = false;
     while (!s->ooo_queue.empty()) {
@@ -424,7 +429,8 @@ bool drain_ooo_queue_locked(MINIOS_FS_INODE_SOCKET_TYPE* s) {
     return delivered_any;
 }
 
-// Buffer an out-of-order segment in sorted sequence order (caller holds s->lock)
+// Buffer an out-of-order segment in sorted sequence order (caller holds
+// s->lock)
 void insert_ooo_segment_locked(MINIOS_FS_INODE_SOCKET_TYPE* s, u32 seq, const u8* data, usize len) {
     if (len == 0 || s->ooo_count >= MINIOS_NET_TCP_OOO_LIMIT) {
         return;
@@ -459,7 +465,8 @@ void insert_ooo_segment_locked(MINIOS_FS_INODE_SOCKET_TYPE* s, u32 seq, const u8
 }
 
 // ---------------------------------------------------------------------------
-// VFS FileOps bridge for BSD Sockets (enables unified read/write/poll/epoll/io_uring!)
+// VFS FileOps bridge for BSD Sockets (enables unified
+// read/write/poll/epoll/io_uring!)
 // ---------------------------------------------------------------------------
 
 isize sock_fops_read(fs::File* f, void* buf, usize len) {
@@ -771,7 +778,9 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                 exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT1_STATE ||
                 exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT2_STATE ||
                 exact->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE) {
-                // --- 1. Cumulative ACK processing + Retrans Queue pruning + Reno CC ---
+                // --- 1. Cumulative ACK processing + Retrans Queue pruning +
+                // Reno CC
+                // ---
                 if (flags & MINIOS_NET_TCP_ACK_MASK) {
                     if (seq_gt(ack, exact->snd_una)) {
                         exact->snd_una = ack;
@@ -827,7 +836,8 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                     }
                 }
 
-                // --- 2. Payload Delivery (In-Order + Out-of-Order Reassembly!) ---
+                // --- 2. Payload Delivery (In-Order + Out-of-Order Reassembly!)
+                // ---
                 u32 payload_len = static_cast<u32>(skb->len());
                 if (payload_len > 0) {
                     u32 seg_end = seq + payload_len;
@@ -844,14 +854,16 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                         ack_num = exact->rcv_nxt;
                         ack_win = advertised_window_locked(exact);
                     } else if (seq_gt(seq, exact->rcv_nxt)) {
-                        // Future out-of-order segment -> buffer & send immediate Dup ACK!
+                        // Future out-of-order segment -> buffer & send
+                        // immediate Dup ACK!
                         insert_ooo_segment_locked(exact, seq, skb->data, payload_len);
                         send_ack = true;
                         ack_seq = exact->snd_nxt;
                         ack_num = exact->rcv_nxt;
                         ack_win = advertised_window_locked(exact);
                     } else {
-                        // Duplicate already-received segment -> re-ACK so sender advances snd_una
+                        // Duplicate already-received segment -> re-ACK so
+                        // sender advances snd_una
                         send_ack = true;
                         ack_seq = exact->snd_nxt;
                         ack_num = exact->rcv_nxt;
@@ -897,7 +909,8 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     SkBuff::free(skb);
 }
 
-// Periodic TCP Retransmission Timeout (RTO) scanner (invoked by `net-napi` every ~50 ms)
+// Periodic TCP Retransmission Timeout (RTO) scanner (invoked by `net-napi`
+// every ~50 ms)
 void tcp_timer_tick() {
     struct PendingRetrans {
         u32 dst_ip;
@@ -958,7 +971,8 @@ void tcp_timer_tick() {
             if (nbatch == MINIOS_NET_TCP_BATCH_LIMIT) {
                 continue;
             }
-            // Exponential RTO backoff + Reno timeout congestion window reset (cwnd = 1 MSS!)
+            // Exponential RTO backoff + Reno timeout congestion window reset
+            // (cwnd = 1 MSS!)
             ++head->retries;
             head->sent_tick = now;
             s->rto_ticks =
@@ -1007,7 +1021,9 @@ void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u6
 
 void dump_netstat() {
     sync::IrqLockGuard tg(g_sock_table_lock);
-    lib::kprintf("Proto  Local Address          Peer Address           State        RxQ    Cwnd    RTO\n");
+    lib::kprintf(
+        "Proto  Local Address          Peer Address           State        "
+        "RxQ    Cwnd    RTO\n");
     usize cnt = 0;
     for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
         auto* const s = lib::container_of(node, &MINIOS_FS_INODE_SOCKET_TYPE::table_link);
@@ -1416,7 +1432,9 @@ void tcp_reliable_server_thread(void*) {
     fs::File* conn = sock_accept(g_rel_listen_sock, nullptr);
     KASSERT(conn != nullptr, "rel tcp accept failed");
 
-    // Read all 16 bytes ("DROPPED-RTO-OK!!" after RTO recovers the dropped packet + OOO "HELLOWORLD")
+    // Read all 16 bytes ("DROPPED-RTO-OK!!" after RTO recovers the dropped
+    // packet
+    // + OOO "HELLOWORLD")
     char got[64]{};
     usize total = 0;
     while (total < 26) {
@@ -1458,7 +1476,8 @@ static void test_listen_limits() {
 
 void run_phase7_selftests() {
     test_listen_limits();
-    // --- Test 1: ICMP Ping (real QEMU/UTM SLIRP gateway 10.0.2.2 + loopback) ---
+    // --- Test 1: ICMP Ping (real QEMU/UTM SLIRP gateway 10.0.2.2 + loopback)
+    // ---
     i64 lo_rtt = ping(MINIOS_NET_IPV4_LOOPBACK_ADDR, 1, 50);
     KASSERT(lo_rtt >= 0, "ICMP loopback ping failed");
     lib::kprintf("[phase7] ICMP ping 127.0.0.1: PASS (rtt=%ld ticks)\n", lo_rtt);
@@ -1466,7 +1485,10 @@ void run_phase7_selftests() {
     if (drivers::virtio_net::is_available()) {
         i64 gw_rtt = ping(MINIOS_NET_IPV4_GATEWAY_ADDR, 2, 200);
         KASSERT(gw_rtt >= 0, "ARP + ICMP ping to QEMU SLIRP gateway 10.0.2.2 failed");
-        lib::kprintf("[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS (rtt=%ld ticks)\n", gw_rtt);
+        lib::kprintf(
+            "[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS "
+            "(rtt=%ld ticks)\n",
+            gw_rtt);
     }
 
     // --- Test 2: UDP sendto / recvfrom over SkBuff ---
@@ -1486,7 +1508,8 @@ void run_phase7_selftests() {
     sock_close(udp_rx);
     lib::kprintf("[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS\n");
 
-    // --- Test 3: TCP 3-way handshake + bidirectional transfer + 4-way FIN teardown ---
+    // --- Test 3: TCP 3-way handshake + bidirectional transfer + 4-way FIN
+    // teardown ---
     g_tcp_server_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::Task* srv = sched::kthread_create("tcp-srv", tcp_echo_server_thread);
     while (!g_tcp_server_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
@@ -1506,7 +1529,8 @@ void run_phase7_selftests() {
     KASSERT(sched::wait_pid(srv->pid) == 0, "tcp server exited abnormally");
     lib::kprintf("[phase7] TCP 3-way handshake + Echo + 4-way FIN (VFS Socket): PASS\n");
 
-    // --- Test 4: Reliable TCP Fault Injection (Dropped Packet -> RTO + Out-of-Order Reassembly!) ---
+    // --- Test 4: Reliable TCP Fault Injection (Dropped Packet -> RTO +
+    // Out-of-Order Reassembly!) ---
     g_rel_server_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::Task* rsrv = sched::kthread_create("tcp-rel", tcp_reliable_server_thread);
     while (!g_rel_server_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
@@ -1519,7 +1543,8 @@ void run_phase7_selftests() {
     u64 rto_before = g_tcp_rto_retrans.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     u64 ooo_before = g_tcp_ooo_reassembled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 
-    // 4a. Inject a synthetic drop on the next outgoing data packet -> RTO timer must recover it!
+    // 4a. Inject a synthetic drop on the next outgoing data packet -> RTO timer
+    // must recover it!
     g_drop_next_tx_data.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     KASSERT(fs::write(rcli, "DROPPED-RTO-OK!!", 16) == 16, "dropped write failed");
 
@@ -1538,7 +1563,8 @@ void run_phase7_selftests() {
         sched::sleep_ticks(2);
     }
 
-    // 4b. Send two segments deliberately OUT OF ORDER: "WORLD" (seq+5) BEFORE "HELLO" (seq)!
+    // 4b. Send two segments deliberately OUT OF ORDER: "WORLD" (seq+5) BEFORE
+    // "HELLO" (seq)!
     u32 base_seq, ack_num;
     u16 lp, rp;
     {
@@ -1560,8 +1586,10 @@ void run_phase7_selftests() {
     u64 rto_delta = g_tcp_rto_retrans.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) - rto_before;
     u64 ooo_delta = g_tcp_ooo_reassembled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) - ooo_before;
     KASSERT(rto_delta >= 1 && ooo_delta >= 1, "TCP RTO or OOO counter did not increment!");
-    lib::kprintf("[phase7] Reliable TCP (RTO retransmit=%lu + OOO reassembly=%lu + Reno backoff): PASS\n", rto_delta,
-                 ooo_delta);
+    lib::kprintf(
+        "[phase7] Reliable TCP (RTO retransmit=%lu + OOO reassembly=%lu + "
+        "Reno backoff): PASS\n",
+        rto_delta, ooo_delta);
 }
 
 }  // namespace net

@@ -10,7 +10,8 @@ namespace mm::buddy {
 
 namespace {
 
-// Lightweight internal ticket-like spinlock for Buddy free lists (IRQ-safe & SMP-safe)
+// Lightweight internal ticket-like spinlock for Buddy free lists (IRQ-safe &
+// SMP-safe)
 class BuddyLock {
 public:
     void lock() {

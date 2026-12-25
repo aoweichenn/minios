@@ -19,7 +19,8 @@ namespace {
 
 struct EventPoll;
 
-// Monitored file entry inside an EventPoll instance (analogous to Linux `struct epitem`)
+// Monitored file entry inside an EventPoll instance (analogous to Linux `struct
+// epitem`)
 struct EpItem {
     lib::Atomic<u32> refs{1};
     EventPoll* ep = nullptr;
@@ -339,7 +340,8 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
             chunk = to_send - sent;
         }
 
-        // Pull directly from VFS Page Cache physical page and feed straight into Socket!
+        // Pull directly from VFS Page Cache physical page and feed straight
+        // into Socket!
         CachedPage* cp = page_cache::get_page(in_file->inode, page_idx, false);
         if (!cp) {
             break;
@@ -563,7 +565,8 @@ void run_phase8_selftests() {
         KASSERT(epoll_ctl(ep, MINIOS_FS_EPOLL_MOD_OP, pr, &et_ev), "epoll mod ET failed");
         KASSERT(epoll_wait(ep, out, 4, 0) == 1, "ET initial edge should fire");
 
-        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new write edge!
+        // Read 2 bytes (4 still remain) -> ET MUST NOT fire again without a new
+        // write edge!
         KASSERT(read(pr, tmp, 2) == 2, "pipe second partial read failed");
         KASSERT(epoll_wait(ep, out, 4, 0) == 0, "ET must NOT re-notify without new edge!");
 
@@ -574,10 +577,13 @@ void run_phase8_selftests() {
         close(ep);
         close(pr);
         close(pw);
-        lib::kprintf("[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): PASS\n");
+        lib::kprintf(
+            "[phase8] Pipe + epoll Level-Triggered & Edge-Triggered (EPOLLET): "
+            "PASS\n");
     }
 
-    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4 SMP cores ---
+    // --- Test 2: Single epoll thread serving 6 concurrent TCP clients across 4
+    // SMP cores ---
     {
         g_ep_srv_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         g_ep_echoed_clients.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -597,8 +603,10 @@ void run_phase8_selftests() {
         KASSERT(g_ep_echoed_clients.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) ==
                     MINIOS_FS_EPOLL_TEST_CLIENTS,
                 "epoll client echo count mismatch");
-        lib::kprintf("[phase8] epoll multi-client TCP Echo Server (%lu concurrent clients): PASS\n",
-                     static_cast<u64>(MINIOS_FS_EPOLL_TEST_CLIENTS));
+        lib::kprintf(
+            "[phase8] epoll multi-client TCP Echo Server (%lu concurrent "
+            "clients): PASS\n",
+            static_cast<u64>(MINIOS_FS_EPOLL_TEST_CLIENTS));
     }
 
     // --- Test 3: Zero-copy sendfile() from Page Cache to TCP Socket ---
@@ -634,8 +642,10 @@ void run_phase8_selftests() {
         close(in);
         close(sock);
         KASSERT(sched::wait_pid(rx->pid) == 0, "sendfile receiver failed");
-        lib::kprintf("[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): PASS\n",
-                     static_cast<u64>(MINIOS_FS_EPOLL_SENDFILE_BYTES));
+        lib::kprintf(
+            "[phase8] Zero-copy sendfile() (Page Cache -> TCP Socket, %lu B): "
+            "PASS\n",
+            static_cast<u64>(MINIOS_FS_EPOLL_SENDFILE_BYTES));
     }
 }
 

@@ -222,7 +222,8 @@ void run_phase9_uring_tests() {
     lib::kprintf("[phase9] Running io_uring (SQ/CQ + IO_LINK + SQPOLL) Tests\n");
     lib::kprintf("------------------------------------------------------------\n");
 
-    // --- Test 1: Batched SQ/CQ + IOSQE_IO_LINK (NOP -> Write -> Read -> Fail -> Cancelled) ---
+    // --- Test 1: Batched SQ/CQ + IOSQE_IO_LINK (NOP -> Write -> Read -> Fail
+    // -> Cancelled) ---
     {
         IoUring* ring = uring_setup(0);
         fs::File* f = fs::open("/tmp/uring_test.txt", fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
@@ -240,7 +241,8 @@ void run_phase9_uring_tests() {
                 "");
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, f, rbuf, strlen(payload), 0, 3}), "");
 
-        // Also test linked cancellation: invalid file write -> linked NOP must get ECANCELED!
+        // Also test linked cancellation: invalid file write -> linked NOP must
+        // get ECANCELED!
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, nullptr, rbuf, 4, 0, 4}), "");
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_NOP_OP, 0, nullptr, nullptr, 0, 0, 5}), "");
 
@@ -263,7 +265,8 @@ void run_phase9_uring_tests() {
         lib::kprintf("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS\n");
     }
 
-    // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel polling thread) ---
+    // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel
+    // polling thread) ---
     {
         IoUring* ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK);
         fs::File* pr = nullptr;
@@ -279,7 +282,8 @@ void run_phase9_uring_tests() {
                 "");
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), ~0ULL, 101}), "");
 
-        // Reap CQEs directly from lock-free CQ ring once SQPOLL thread completes them!
+        // Reap CQEs directly from lock-free CQ ring once SQPOLL thread
+        // completes them!
         while (ring->cq_ready() < 2) {
             sched::yield();
         }

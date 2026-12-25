@@ -8,9 +8,10 @@
 namespace sync {
 
 // Linux-style Sequence Lock (include/linux/seqlock.h).
-// Readers never acquire any lock and never write to shared cache lines; if a concurrent
-// writer modifies the protected data, readers detect the sequence change and retry.
-// Used heavily in Linux timekeeping and VFS Dcache RCU-walk (`d_seq`).
+// Readers never acquire any lock and never write to shared cache lines; if a
+// concurrent writer modifies the protected data, readers detect the sequence
+// change and retry. Used heavily in Linux timekeeping and VFS Dcache RCU-walk
+// (`d_seq`).
 class SeqLock {
 public:
     constexpr SeqLock() = default;

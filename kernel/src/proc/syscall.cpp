@@ -18,8 +18,9 @@ namespace proc::syscall {
 
 namespace {
 
-// RAII guard enabling RISC-V sstatus.SUM during controlled kernel accesses to U-Mode memory.
-// Analogous to Linux arch/riscv/include/asm/uaccess.h (user_access_begin / user_access_end).
+// RAII guard enabling RISC-V sstatus.SUM during controlled kernel accesses to
+// U-Mode memory. Analogous to Linux arch/riscv/include/asm/uaccess.h
+// (user_access_begin / user_access_end).
 class UserAccessGuard {
 public:
     UserAccessGuard() { asm volatile("csrs sstatus, %0" : : "r"(arch::MINIOS_ARCH_SSTATUS_SUM_MASK) : "memory"); }
@@ -80,7 +81,8 @@ bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
 }
 
 void dispatch(arch::trap::TrapFrame* tf) {
-    // Advance sepc past the 4-byte `ecall` instruction BEFORE potentially forking or yielding
+    // Advance sepc past the 4-byte `ecall` instruction BEFORE potentially
+    // forking or yielding
     tf->sepc += 4ULL;
 
     u64 nr = tf->regs[17];  // a7
@@ -239,7 +241,9 @@ void run_phase5_selftest() {
     lib::kprintf("[phase5] 3 data pages, hole, merge and release: PASS\n");
 
     lib::kprintf("\n------------------------------------------------------------\n");
-    lib::kprintf("[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / mmap)\n");
+    lib::kprintf(
+        "[phase5] Loading real RISC-V ELF64 U-Mode program (VMA / COW / "
+        "mmap)\n");
     lib::kprintf("------------------------------------------------------------\n");
 
     usize elf_size = static_cast<usize>(_binary_user_phase5_end - _binary_user_phase5_start);
@@ -273,8 +277,10 @@ void run_phase5_selftest() {
     KASSERT(parent_demand >= 7, "Expected stack + three sparse + one reused + two anonymous pages");
     KASSERT(parent_cow >= 1, "Expected >= 1 COW page fault on parent write after fork!");
 
-    lib::kprintf("[phase5] U-Mode ELF64 + Demand Paging (faults=%lu) + COW fork (cow=%lu): PASS\n", parent_demand,
-                 parent_cow);
+    lib::kprintf(
+        "[phase5] U-Mode ELF64 + Demand Paging (faults=%lu) + COW fork "
+        "(cow=%lu): PASS\n",
+        parent_demand, parent_cow);
 }
 
 }  // namespace proc::syscall

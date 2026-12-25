@@ -17,7 +17,7 @@ void push_cqe(IoUring* ring, u64 user_data, i64 res, u32 flags = 0) {
     ring->cq_tail.store(tail + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
-i64 execute_sqe(const Sqe& sqe) {
+i64 execute_sqe(IoUring* ring, const Sqe& sqe) {
     switch (sqe.opcode) {
         case MINIOS_IO_URING_NOP_OP: {
             return 0;
@@ -39,6 +39,28 @@ i64 execute_sqe(const Sqe& sqe) {
                 sqe.file->offset = sqe.offset;
             }
             return static_cast<i64>(fs::write(sqe.file, sqe.buf, sqe.len));
+        }
+        case MINIOS_IO_URING_READ_FIXED_OP: {
+            if (!sqe.file || sqe.buf_index >= ring->num_fixed_bufs) {
+                return -1;
+            }
+            FixedBuffer& fb = ring->fixed_bufs[sqe.buf_index];
+            usize n = sqe.len < fb.len ? sqe.len : fb.len;
+            if (sqe.offset != ~0ULL) {
+                sqe.file->offset = sqe.offset;
+            }
+            return static_cast<i64>(fs::read(sqe.file, fb.base, n));
+        }
+        case MINIOS_IO_URING_WRITE_FIXED_OP: {
+            if (!sqe.file || sqe.buf_index >= ring->num_fixed_bufs) {
+                return -1;
+            }
+            FixedBuffer& fb = ring->fixed_bufs[sqe.buf_index];
+            usize n = sqe.len < fb.len ? sqe.len : fb.len;
+            if (sqe.offset != ~0ULL) {
+                sqe.file->offset = sqe.offset;
+            }
+            return static_cast<i64>(fs::write(sqe.file, fb.base, n));
         }
         case MINIOS_IO_URING_FSYNC_OP: {
             if (!sqe.file) {
@@ -69,7 +91,7 @@ u32 process_sq(IoUring* ring) {
         Sqe sqe = ring->sqes[head & (ring->sq_entries - 1)];
         ring->sq_head.store(head + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 
-        i64 res = cancel_chain ? MINIOS_IO_URING_CANCELED_ERROR : execute_sqe(sqe);
+        i64 res = cancel_chain ? MINIOS_IO_URING_CANCELED_ERROR : execute_sqe(ring, sqe);
         push_cqe(ring, sqe.user_data, res);
         ++processed;
 
@@ -126,6 +148,7 @@ u32 IoUring::cq_ready() const {
 IoUring::~IoUring() {
     delete[] this->sqes;
     delete[] this->cqes;
+    delete[] this->fixed_bufs;
 }
 
 IoUring* uring_setup(u32 flags, u32 entries) {
@@ -159,6 +182,29 @@ IoUring* uring_setup(u32 flags, u32 entries) {
         ring->sqpoll_pid = t->pid;
     }
     return ring;
+}
+
+bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count) {
+    if (!ring || !bufs) {
+        return false;
+    }
+    if (count == 0 || count > MINIOS_IO_URING_FIXED_BUFFER_LIMIT) {
+        return false;
+    }
+    for (usize i = 0; i < count; ++i) {
+        if (!bufs[i].base || bufs[i].len == 0) {
+            return false;
+        }
+    }
+    auto* const copy = new FixedBuffer[count];
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, bufs, count * sizeof(FixedBuffer));
+    delete[] ring->fixed_bufs;
+    ring->fixed_bufs = copy;
+    ring->num_fixed_bufs = count;
+    return true;
 }
 
 u32 uring_enter(IoUring* ring, u32 min_complete) {
@@ -212,6 +258,20 @@ static void test_ring_limits() {
     }
     KASSERT(uring_enter(ring) == 1 && ring->peek_cqe(result), "队列释放后没有恢复");
     KASSERT(result.user_data == MINIOS_IO_URING_EXPECTED_COMPLETIONS && !ring->cq_ready(), "回绕错误");
+    constexpr usize MINIOS_IO_URING_TEST_BUFFERS = 16384;
+    auto* buffers = new FixedBuffer[MINIOS_IO_URING_TEST_BUFFERS];
+    KASSERT(buffers, "分配注册测试表失败");
+    u8 byte = 0;
+    for (usize i = 0; i < MINIOS_IO_URING_TEST_BUFFERS; ++i) {
+        buffers[i] = FixedBuffer{&byte, 1};
+    }
+    KASSERT(uring_register_buffers(ring, buffers, MINIOS_IO_URING_TEST_BUFFERS), "固定缓冲区提前耗尽");
+    KASSERT(!uring_register_buffers(ring, buffers, MINIOS_IO_URING_TEST_BUFFERS + 1), "越界注册");
+    buffers[0].len = 0;
+    KASSERT(!uring_register_buffers(ring, buffers, MINIOS_IO_URING_TEST_BUFFERS) && ring->fixed_bufs[0].len == 1,
+            "注册失败破坏原表");
+    delete[] buffers;
+    lib::kprintf("[limits] fixed buffers 16384: PASS\n");
     uring_destroy(ring);
     lib::kprintf("[limits] SQ 32768 CQ 65536 + backpressure: PASS\n");
 }
@@ -299,6 +359,41 @@ void run_phase9_uring_tests() {
         fs::close(pw);
         uring_destroy(ring);
         lib::kprintf("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS\n");
+    }
+
+    // --- Test 3 (Topic D2): IORING_REGISTER_BUFFERS (Fixed Buffers) ---
+    {
+        IoUring* ring = uring_setup(0);
+        fs::File* f = fs::open("/tmp/uring_fixed.txt", fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
+                                                           fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(f != nullptr, "open uring_fixed.txt failed");
+
+        char wfixed[64] = "io-uring-fixed-buffer-zero-lookup!";
+        char rfixed[64]{};
+        FixedBuffer fbufs[2] = {
+            {wfixed, strlen(wfixed)},
+            {rfixed, sizeof(rfixed)},
+        };
+        KASSERT(uring_register_buffers(ring, fbufs, 2), "uring_register_buffers failed");
+
+        Sqe wsqe{MINIOS_IO_URING_WRITE_FIXED_OP, MINIOS_IO_URING_LINK_MASK, f, nullptr, strlen(wfixed), 0, 200, 0};
+        Sqe rsqe{MINIOS_IO_URING_READ_FIXED_OP, 0, f, nullptr, strlen(wfixed), 0, 201, 1};
+        KASSERT(ring->submit_sqe(wsqe) && ring->submit_sqe(rsqe), "submit fixed SQEs failed");
+        KASSERT(uring_enter(ring, 2) == 2, "uring_enter fixed failed");
+
+        Cqe c1{}, c2{};
+        KASSERT(ring->peek_cqe(c1) && c1.user_data == 200 && c1.res == static_cast<i64>(strlen(wfixed)),
+                "FIXED WRITE CQE failed");
+        KASSERT(ring->peek_cqe(c2) && c2.user_data == 201 && c2.res == static_cast<i64>(strlen(wfixed)),
+                "FIXED READ CQE failed");
+        KASSERT(strcmp(rfixed, wfixed) == 0, "io_uring fixed buffer content mismatch");
+
+        fs::close(f);
+        fs::unlink("/tmp/uring_fixed.txt");
+        uring_destroy(ring);
+        lib::kprintf(
+            "[topic-d] D2 io_uring IORING_REGISTER_BUFFERS (Fixed Buffers): "
+            "PASS\n");
     }
 }
 

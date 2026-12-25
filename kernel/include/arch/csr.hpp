@@ -5,6 +5,44 @@
 namespace arch {
 
 // ---------------------------------------------------------------------------
+// RISC-V S-Mode CSR bit definitions
+// ---------------------------------------------------------------------------
+
+// sstatus bits
+constexpr u64 MINIOS_ARCH_SSTATUS_SIE_MASK = 1ULL << 1;   // Supervisor Interrupt Enable
+constexpr u64 MINIOS_ARCH_SSTATUS_SPIE_MASK = 1ULL << 5;  // Supervisor Previous Interrupt Enable
+constexpr u64 MINIOS_ARCH_SSTATUS_SPP_MASK = 1ULL << 8;   // Supervisor Previous Privilege (0=U, 1=S)
+
+// sie / sip bits
+constexpr u64 MINIOS_ARCH_SIE_SSIE_MASK = 1ULL << 1;  // Supervisor Software Interrupt (IPI)
+constexpr u64 MINIOS_ARCH_SIE_STIE_MASK = 1ULL << 5;  // Supervisor Timer Interrupt
+constexpr u64 MINIOS_ARCH_SIE_SEIE_MASK = 1ULL << 9;  // Supervisor External Interrupt (PLIC)
+
+// scause bits
+constexpr u64 MINIOS_ARCH_SCAUSE_INTERRUPT_MASK = 1ULL << 63;
+constexpr u64 MINIOS_ARCH_SCAUSE_CODE_MASK = ~MINIOS_ARCH_SCAUSE_INTERRUPT_MASK;
+
+// Common S-Mode Interrupt codes (when scause & SCAUSE_INTERRUPT_MASK != 0)
+constexpr u64 MINIOS_ARCH_IRQ_SOFTWARE_CODE = 1;
+constexpr u64 MINIOS_ARCH_IRQ_TIMER_CODE = 5;
+constexpr u64 MINIOS_ARCH_IRQ_EXTERNAL_CODE = 9;
+
+// Common S-Mode Synchronous Exception codes (when scause & SCAUSE_INTERRUPT_MASK == 0)
+constexpr u64 MINIOS_ARCH_EXC_INST_MISALIGNED_CODE = 0;
+constexpr u64 MINIOS_ARCH_EXC_INST_ACCESS_CODE = 1;
+constexpr u64 MINIOS_ARCH_EXC_ILLEGAL_INST_CODE = 2;
+constexpr u64 MINIOS_ARCH_EXC_BREAKPOINT_CODE = 3;
+constexpr u64 MINIOS_ARCH_EXC_LOAD_MISALIGNED_CODE = 4;
+constexpr u64 MINIOS_ARCH_EXC_LOAD_ACCESS_CODE = 5;
+constexpr u64 MINIOS_ARCH_EXC_STORE_MISALIGNED_CODE = 6;
+constexpr u64 MINIOS_ARCH_EXC_STORE_ACCESS_CODE = 7;
+constexpr u64 MINIOS_ARCH_EXC_ECALL_USER_CODE = 8;
+constexpr u64 MINIOS_ARCH_EXC_ECALL_SUPERVISOR_CODE = 9;
+constexpr u64 MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE = 12;
+constexpr u64 MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE = 13;
+constexpr u64 MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE = 15;
+
+// ---------------------------------------------------------------------------
 // RISC-V S-Mode CSR helpers
 // ---------------------------------------------------------------------------
 
@@ -81,6 +119,40 @@ inline u64 read_tp() {
 inline void write_tp(u64 val) {
     asm volatile("mv tp, %0" : : "r"(val));
 }
+
+inline u64 read_fp() {
+    u64 val;
+    asm volatile("mv %0, fp" : "=r"(val));
+    return val;
+}
+
+inline void enable_irq() {
+    asm volatile("csrs sstatus, %0" : : "r"(MINIOS_ARCH_SSTATUS_SIE_MASK) : "memory");
+}
+
+inline void disable_irq() {
+    asm volatile("csrc sstatus, %0" : : "r"(MINIOS_ARCH_SSTATUS_SIE_MASK) : "memory");
+}
+
+inline bool irq_enabled() {
+    return (read_sstatus() & MINIOS_ARCH_SSTATUS_SIE_MASK) != 0;
+}
+
+// RAII interrupt guard (analogous to Linux local_irq_save / local_irq_restore)
+class IrqGuard {
+public:
+    IrqGuard() : was_enabled_(irq_enabled()) { disable_irq(); }
+    ~IrqGuard() {
+        if (this->was_enabled_) {
+            enable_irq();
+        }
+    }
+    IrqGuard(const IrqGuard&) = delete;
+    IrqGuard& operator=(const IrqGuard&) = delete;
+
+private:
+    bool was_enabled_;
+};
 
 // ---------------------------------------------------------------------------
 // RISC-V Memory Barriers (RVWMO) & CPU hints

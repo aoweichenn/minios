@@ -49,6 +49,11 @@ CXX_SRCS := \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
+	kernel/src/mm/dtb.cpp \
+	kernel/src/mm/buddy.cpp \
+	kernel/src/mm/sv39.cpp \
+	kernel/src/mm/slub.cpp \
+	kernel/src/mm/mm.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
@@ -91,16 +96,20 @@ readelf: $(KERNEL_ELF)
 	$(READELF) -S -l $<
 
 # 每个阶段的断言独立，按本课内核实际需要选择设备。
-PHASES := 0 1
+PHASES := 0 1 2
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
-test: test-p1
+test: test-p2
 
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers test-host compdb
+test-all: test-dtb build check-layers check-headers test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
+
+.PHONY: test-dtb
+test-dtb: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
 
 .PHONY: test-host check-headers
 check-headers:
@@ -131,7 +140,8 @@ clean:
 
 help:
 	@echo "make build / run / debug / dump / readelf / clean"
-	@echo "make test       - Python 3 + QEMU, Phase 1"
+	@echo "make test       - Python 3 + QEMU, Phase 2"
+	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"

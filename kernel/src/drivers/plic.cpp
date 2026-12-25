@@ -1,3 +1,4 @@
+#include <arch/address.hpp>
 #include <drivers/plic.hpp>
 
 namespace drivers::plic {
@@ -5,7 +6,7 @@ namespace drivers::plic {
 namespace {
 
 inline volatile u32& reg32(u64 offset) {
-    return *reinterpret_cast<volatile u32*>(kBaseAddr + offset);
+    return *arch::direct_ptr<volatile u32>(kBaseAddr + offset);
 }
 
 // On QEMU virt, each hart has 2 PLIC contexts: M-Mode (2*hart) and S-Mode (2*hart + 1).

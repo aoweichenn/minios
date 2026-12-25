@@ -6,6 +6,45 @@
  *   a1 = physical address of the Flattened Device Tree (DTB)
  */
 
+#include <arch/address.hpp>
+.global __direct_base
+.equ __direct_base, MNOS_DIRECT_BASE
+
+/* 临时根页表只读，主核与次核均可从物理入口使用。低地址仅保留当前指令所在的 1 GiB。
+ * 高地址 RAM 在早期需要执行代码和写栈。mm::init 换用按段授权的最终页表。 */
+.section .rodata.boot_pt, "a"
+.balign 4096
+.Lboot_root:
+    .zero 2 * 8
+    .quad (2 << 28) | 0x4b    /* V R X A */
+    .zero 253 * 8
+    .set bank, 0
+    .rept MNOS_DIRECT_GIB
+        .if bank == 2
+            .quad (bank << 28) | 0xcf
+        .else
+            .quad (bank << 28) | 0xc7
+        .endif
+        .set bank, bank + 1
+    .endr
+    .zero (256 - MNOS_DIRECT_GIB) * 8
+
+.macro enter_high_half
+    /* la 使用 PC 相对寻址，开分页前得到物理地址。跳转之后 la 才会得到高地址。 */
+    la t0, .Lboot_root
+    srli t0, t0, 12
+    li t1, (8 << 60)
+    or t0, t0, t1
+    la t1, .Lhigh\@
+    li t2, MNOS_DIRECT_BASE
+    add t1, t1, t2
+    sfence.vma
+    csrw satp, t0
+    sfence.vma
+    jr t1
+.Lhigh\@:
+.endm
+
 #include <arch/config.hpp>
 .equ BOOT_STACK_SIZE, 16384  /* 16 KiB per hart */
 
@@ -23,6 +62,7 @@ _start:
     /* Reject hart IDs beyond MNOS_MAX_CPUS */
     li t0, MNOS_MAX_CPUS
     bgeu s1, t0, .Lpark
+    enter_high_half
 
     /*
      * Zero out .bss [__bss_start, __bss_end).

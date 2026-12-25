@@ -8,7 +8,7 @@ CHECKS = (
     ("PerCpu bound via tp: hartid=0", "PerCpu tp binding"),
     ("OpenSBI spec version:", "OpenSBI Base extension query"),
     ("DTB magic: 0xd00dfeed (valid)", "Device Tree Blob validation"),
-    (".text   : 0x0000000080200000", "Kernel .text loaded at 0x80200000"),
+    (".text   : 0xffffffc080200000", "Kernel .text in high half"),
     ("Shutting down via OpenSBI SRST", "Clean OpenSBI SRST shutdown"),
 )
 

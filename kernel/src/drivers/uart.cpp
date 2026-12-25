@@ -1,3 +1,4 @@
+#include <arch/address.hpp>
 #include <drivers/uart.hpp>
 
 namespace drivers::uart {
@@ -22,7 +23,7 @@ constexpr u8 kLsrRxReady = 0x01;
 constexpr u8 kLsrTxIdle = 0x20;
 
 inline volatile u8& reg(usize offset) {
-    return *reinterpret_cast<volatile u8*>(kBaseAddr + offset);
+    return *arch::direct_ptr<volatile u8>(kBaseAddr + offset);
 }
 
 }  // namespace

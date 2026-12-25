@@ -51,6 +51,10 @@ PageTable* create_page_table();
 // Create a new user PageTable with kernel half entries copied (so traps work seamlessly)
 PageTable* create_user_page_table();
 
+// 在已锁定的用户地址空间 [va,end) 查找下一个非空页表项，含交换项，无结果返回 end。
+// 仅访问现有页表，不分配，输入需页对齐。
+vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end);
+
 // Destroy a user PageTable, freeing user leaf pages (via put_page) & user sub-tables
 void destroy_user_page_table(PageTable* root);
 

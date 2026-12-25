@@ -11,6 +11,8 @@ import tempfile
 from importlib import import_module
 from pathlib import Path
 
+from disk import create_disk
+
 
 def load_lesson(path):
     # 直接读取源码，防止同一秒内切课时按时间戳复用旧课的 .pyc。
@@ -85,8 +87,11 @@ def boot(command, timeout_sec, checks):
 def run(kernel, timeout_sec, phases):
     checks = []
     reboot_checks = []
+    prepare_recovery = None
     for phase in phases:
         suite = import_module(f"test_phase{phase}")
+        if phase == 6:
+            prepare_recovery = getattr(suite, "prepare_recovery", None)
         checks.extend(suite.MINIOS_TEST_PHASE_BOOT_CHECKS)
         reboot_checks.extend(getattr(suite, "MINIOS_TEST_PHASE_REBOOT_CHECKS", ()))
     if 9 in phases:
@@ -95,16 +100,18 @@ def run(kernel, timeout_sec, phases):
     with tempfile.TemporaryDirectory(prefix="kernel-test-") as directory:
         disk = Path(directory) / "disk.img"
         if MINIOS_TEST_COURSE_LESSON_ID >= 6:
-            with disk.open("xb") as image:
-                image.truncate(4 * 1024 * 1024)
+            create_disk(disk)
         command = qemu_command(kernel, disk)
         print(f"[TEST] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} Phase {phases} boot 1", flush=True)
         if not boot(command, timeout_sec, checks):
             return False
         if reboot_checks:
             print("[TEST] boot 2 使用第一次启动写入的磁盘", flush=True)
+            verify_recovery = prepare_recovery(disk, command, timeout_sec) if prepare_recovery else None
             if not boot(command, timeout_sec, reboot_checks):
                 return False
+            if verify_recovery:
+                verify_recovery()
     print(f"[OK] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} 通过 {len(checks) + len(reboot_checks)} 项串口检查")
     return True
 

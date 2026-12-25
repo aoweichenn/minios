@@ -4,16 +4,19 @@
 
 ## 一、双轨调试速查
 
-### 轨道 1：单步调试 `minios`
+两个终端都从 minios 仓库根目录开始。先切到 `course/lesson-20`，使用 `make test-lab` 检查 GDB 能否在内核 ELF 中找到预设断点。
+
+### 轨道 1　单步调试 minios
+
 ```bash
-# 终端 1：启动 minios 并暂停在 0x80200000 等待调试器连接
-cd /Users/aoweichen/demos/stus/cpps/base/os
+# 终端 1。-S 让 QEMU 在执行第一条指令前暂停，等待调试器连接。
 make debug SMP=4
 
-# 终端 2：连接 GDB / LLDB 并加载预设对照断点
-cd linux-lab
-make gdb-minios
+# 终端 2。-C 让 Make 读取 linux-lab 目录下的 Makefile。
+make -C linux-lab gdb-minios
 ```
+
+连接后可以在 GDB 中输入 `break _start` 和 `continue`，停在内核入口。GDB 目标会自动加载预设断点，LLDB 目标只负责连接。
 
 ### 轨道 2：单步调试真实 Linux 6.x RISC-V 内核
 > 如已在 Docker / UTM Fedora VM (`fedora-kernel-lab`) 中编译好带 `CONFIG_DEBUG_INFO=y` 的 RISC-V 64 Linux 6.x `Image` 与 `vmlinux`：
@@ -25,10 +28,10 @@ make gdb-minios
 2. 启动双轨调试：
 ```bash
 # 终端 1：在 QEMU virt 启动真 Linux 6.x 并挂起 GDB stub (tcp::1235)
-make debug-linux
+make -C linux-lab debug-linux
 
 # 终端 2：挂载真 Linux vmlinux 符号并打上 5 大核心路径对照断点
-make gdb-linux
+make -C linux-lab gdb-linux
 ```
 
 ## 二、五大核心子系统对照指南

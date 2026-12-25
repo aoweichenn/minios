@@ -15,10 +15,10 @@ from pathlib import Path
 def load_lesson(path):
     # 直接读取源码，防止同一秒内切课时按时间戳复用旧课的 .pyc。
     config = runpy.run_path(str(path))
-    return config["LESSON"], config["EXTRA_CHECKS"]
+    return config["MINIOS_TEST_COURSE_LESSON_ID"], config["MINIOS_TEST_COURSE_EXTRA_CHECKS"]
 
 
-LESSON, EXTRA_CHECKS = load_lesson(Path(__file__).with_name("lesson.py"))
+MINIOS_TEST_COURSE_LESSON_ID, MINIOS_TEST_COURSE_EXTRA_CHECKS = load_lesson(Path(__file__).with_name("lesson.py"))
 
 
 def qemu_command(kernel, disk):
@@ -26,19 +26,19 @@ def qemu_command(kernel, disk):
     command = [
         os.getenv("QEMU") or "qemu-system-riscv64",
         "-machine", "virt", "-bios", "default", "-nographic",
-        "-smp", "4" if LESSON >= 3 else "1", "-m", os.getenv("MEM") or "4G",
+        "-smp", "4" if MINIOS_TEST_COURSE_LESSON_ID >= 3 else "1", "-m", os.getenv("MEM") or "4G",
         "-kernel", str(kernel),
     ]
     if os.getenv("SPARSE_RAM") == "1":
         memory = command[command.index("-m") + 1]
         command[command.index("-machine") + 1] = "virt,memory-backend=ram"
         command.extend(["-object", f"memory-backend-ram,id=ram,size={memory},reserve=off"])
-    if LESSON >= 6:
+    if MINIOS_TEST_COURSE_LESSON_ID >= 6:
         command.extend([
             "-drive", f"file={disk},if=none,format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
         ])
-    if LESSON >= 7:
+    if MINIOS_TEST_COURSE_LESSON_ID >= 7:
         command.extend(["-netdev", "user,id=net0", "-device", "virtio-net-device,netdev=net0"])
     return command
 
@@ -87,30 +87,30 @@ def run(kernel, timeout_sec, phases):
     reboot_checks = []
     for phase in phases:
         suite = import_module(f"test_phase{phase}")
-        checks.extend(suite.CHECKS)
-        reboot_checks.extend(getattr(suite, "REBOOT_CHECKS", ()))
+        checks.extend(suite.MINIOS_TEST_PHASE_BOOT_CHECKS)
+        reboot_checks.extend(getattr(suite, "MINIOS_TEST_PHASE_REBOOT_CHECKS", ()))
     if 9 in phases:
-        checks.extend(EXTRA_CHECKS)
+        checks.extend(MINIOS_TEST_COURSE_EXTRA_CHECKS)
 
     with tempfile.TemporaryDirectory(prefix="kernel-test-") as directory:
         disk = Path(directory) / "disk.img"
-        if LESSON >= 6:
+        if MINIOS_TEST_COURSE_LESSON_ID >= 6:
             with disk.open("xb") as image:
                 image.truncate(4 * 1024 * 1024)
         command = qemu_command(kernel, disk)
-        print(f"[TEST] Lesson {LESSON:02} Phase {phases} boot 1", flush=True)
+        print(f"[TEST] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} Phase {phases} boot 1", flush=True)
         if not boot(command, timeout_sec, checks):
             return False
         if reboot_checks:
             print("[TEST] boot 2 使用第一次启动写入的磁盘", flush=True)
             if not boot(command, timeout_sec, reboot_checks):
                 return False
-    print(f"[OK] Lesson {LESSON:02} 通过 {len(checks) + len(reboot_checks)} 项串口检查")
+    print(f"[OK] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} 通过 {len(checks) + len(reboot_checks)} 项串口检查")
     return True
 
 
 def main(phase=None):
-    default_sec = 10 if LESSON < 3 else (15 if LESSON < 7 else 20)
+    default_sec = 10 if MINIOS_TEST_COURSE_LESSON_ID < 3 else (15 if MINIOS_TEST_COURSE_LESSON_ID < 7 else 20)
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=f"QEMU 指定模拟器，TIMEOUT_SEC 指定每次启动的超时秒数（默认 {default_sec}）。",
@@ -125,7 +125,7 @@ def main(phase=None):
         parser.error("TIMEOUT_SEC 必须是有限的正数")
     if not args.kernel.is_file():
         parser.error(f"找不到 {args.kernel}，请先运行 make build")
-    phases = list(range(min(LESSON, 9) + 1)) if phase is None else [phase]
+    phases = list(range(min(MINIOS_TEST_COURSE_LESSON_ID, 9) + 1)) if phase is None else [phase]
     try:
         return 0 if run(args.kernel, timeout_sec, phases) else 1
     except OSError as error:

@@ -4,7 +4,7 @@
 
 namespace arch {
 namespace {
-PerCpu g_percpus[kMaxCpus]{};
+PerCpu g_percpus[MINIOS_ARCH_SMP_CPU_LIMIT]{};
 }  // namespace
 
 PerCpu& init_percpu(u64 hartid, u64 cpu_index, u64 boot_stack_top) {

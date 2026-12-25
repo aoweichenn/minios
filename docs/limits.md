@@ -6,7 +6,7 @@
 
 | 起始课 | 资源 | minios 采用的值 | 对照和边界 |
 | --- | --- | --- | --- |
-| 00 | CPU 槽位 | 8 → 64 | [RISC-V Kconfig 的 NR_CPUS](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/Kconfig#L435-L442) 给出 RV64 默认配置。汇编和 C++ 共用 `MNOS_MAX_CPUS`，64 个 16 KiB 启动栈共占 1 MiB。第 03 课开始多核上线，需要连续的 hart ID 和单个 64 位 CPU 位图 |
+| 00 | CPU 槽位 | 8 → 64 | [RISC-V Kconfig 的 NR_CPUS](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/Kconfig#L435-L442) 给出 RV64 默认配置。汇编和 C++ 共用 `MINIOS_ARCH_SMP_HART_LIMIT`，64 个 16 KiB 启动栈共占 1 MiB。第 03 课开始多核上线，需要连续的 hart ID 和单个 64 位 CPU 位图 |
 | 05 | 用户栈 | 64 或 128 KiB → 8 MiB | 取 [`_STK_LIM`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/resource.h#L59) 的值。每进程预留虚拟范围，只预映射顶部两页，其余按需建立。内核任务栈仍为 16 KiB |
 | 06 | 文件描述符 | 64 → 1,024 | 取 Linux [`INR_OPEN_CUR`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/fs.h#L33-L34) 的初始软限制。课程把它用作表容量，合法编号 0 到 1,023，普通用户文件从 3 开始。尚无 `setrlimit` 或动态软硬限制 |
 | 06 | 路径和名称 | 路径 4,096 字节，单个分量 255 字节 | 对照 [`PATH_MAX` 和 `NAME_MAX`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/limits.h)。路径容量包含结尾零字节，名称长度不含它。按字节计数。VFS、tmpfs、CoW 和用户目录项采用相同名称容量，磁盘格式的例外见下文 |

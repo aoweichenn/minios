@@ -94,10 +94,13 @@ test: test-p0
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers test-host compdb
+test-all: build check-layers check-headers check-constants test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
-.PHONY: test-host check-headers
+.PHONY: test-host check-headers check-constants
+check-constants:
+	@$(PYTHON) scripts/check_constants.py
+
 check-headers:
 	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
 
@@ -129,6 +132,7 @@ help:
 	@echo "make test       - Python 3 + QEMU, Phase 0"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
+	@echo "make check-constants - validate constant names"
 	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host"
 
 -include $(OBJS:.o=.d)

@@ -11,13 +11,13 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
-BASE_ADDRESS = 0x80200000;
+MINIOS_ARCH_LINK_PHYSICAL_BASE = 0x80200000;
 
 SECTIONS {
-    . = BASE_ADDRESS;
+    . = MINIOS_ARCH_LINK_PHYSICAL_BASE;
     __kernel_start = .;
 
-    /* Executable code: _start MUST be placed at exact BASE_ADDRESS (0x80200000) */
+    /* Executable code: _start MUST be placed at exact MINIOS_ARCH_LINK_PHYSICAL_BASE (0x80200000) */
     .text : ALIGN(4096) {
         __text_start = .;
         KEEP(*(.text.entry))

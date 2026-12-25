@@ -13,7 +13,28 @@
 按住 Ctrl 点击函数名，可以看到 [percpu.hpp](../kernel/include/arch/percpu.hpp) 里的声明。它告诉调用者要提供哪些参数、返回值可以用多久。
 实际写 `tp` 的代码在 [percpu.cpp](../kernel/src/arch/riscv64/percpu.cpp)，每个核对应的数组也只在这个文件中可见。
 
-[arch/config.hpp](../kernel/include/arch/config.hpp) 里的 `MNOS_MAX_CPUS` 同时决定启动栈的份数和数组长度。汇编文件扩展名是大写 `.S`，编译器先运行预处理器，可以读这个宏。`__ASSEMBLER__` 让汇编器跳过后面的 C++ 声明。
+[arch/config.hpp](../kernel/include/arch/config.hpp) 里的 `MINIOS_ARCH_SMP_HART_LIMIT` 同时决定启动栈的份数和数组长度。汇编文件扩展名是大写 `.S`，编译器先运行预处理器，可以读这个宏。`__ASSEMBLER__` 让汇编器跳过后面的 C++ 声明。
+
+## 常量怎么命名
+
+项目自定义的常量一律全大写，依次写 **项目名、模块名、特性名、功能名、用途**，用下划线分隔。复合词可以占多段。
+
+例如 [mm/page.hpp](../kernel/include/mm/page.hpp) 里的 `MINIOS_MM_PAGE_SIZE_BYTES` 可以这样读。
+
+| 项目名 | 模块名 | 特性名 | 功能名 | 用途 |
+| --- | --- | --- | --- | --- |
+| `MINIOS` | `MM` 内存管理 | `PAGE` 内存页 | `SIZE` 页大小 | `BYTES` 按字节计 |
+| `MINIOS` | `ARCH` 体系结构 | `SMP` 多核 | `CPU` 处理器 | `LIMIT` 数量上限 |
+| `MINIOS` | `DRIVERS` 驱动 | `UART` 串口 | `LSR` 线路状态寄存器 | `OFFSET` 寄存器偏移 |
+
+用途优先写清单位或含义。例如 `BITS` 表示位数，`MASK` 表示位掩码，`EID` 表示 SBI 扩展编号。
+同一数值只在定义处维护。汇编和 C++ 共用 `MINIOS_ARCH_SMP_HART_LIMIT`，C++ 用带类型的 `arch::MINIOS_ARCH_SMP_CPU_LIMIT` 引用它。
+
+规则覆盖 `constexpr` 变量、枚举值、全局只读表、对象式宏、汇编 `.equ`、链接脚本中的数值常量和 Python 脚本的模块常量。
+`constexpr` 函数和普通只读局部变量仍用 `snake_case`。工具链符号和 `MEM`、`SMP` 等命令参数保留原名。
+
+`make check-constants` 检查项目名前缀、大写形式和至少五段非空字段。它按课程现有的声明写法扫描源码，每行只声明一个常量。
+每段的含义由代码审查确认。`make test-all` 已包含这项检查。
 
 ## 加一个模块时怎么放
 

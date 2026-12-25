@@ -7,7 +7,7 @@
  */
 
 #include <arch/config.hpp>
-.equ BOOT_STACK_SIZE, 16384  /* 16 KiB per hart */
+.equ MINIOS_ARCH_BOOT_STACK_BYTES, 16384  /* 16 KiB per hart */
 
 .section .text.entry, "ax"
 .global _start
@@ -20,8 +20,8 @@ _start:
     mv s1, a0
     mv s2, a1
 
-    /* Reject hart IDs beyond MNOS_MAX_CPUS */
-    li t0, MNOS_MAX_CPUS
+    /* Reject hart IDs beyond MINIOS_ARCH_SMP_HART_LIMIT */
+    li t0, MINIOS_ARCH_SMP_HART_LIMIT
     bgeu s1, t0, .Lpark
 
     /*
@@ -40,12 +40,12 @@ _start:
 
     /*
      * Compute per-hart boot stack top:
-     *   sp = __boot_stack_bottom + (hartid + 1) * BOOT_STACK_SIZE
+     *   sp = __boot_stack_bottom + (hartid + 1) * MINIOS_ARCH_BOOT_STACK_BYTES
      * RISC-V ABI requires 16-byte stack alignment.
      */
     la t0, __boot_stack_bottom
     addi t1, s1, 1
-    li t2, BOOT_STACK_SIZE
+    li t2, MINIOS_ARCH_BOOT_STACK_BYTES
     mul t1, t1, t2
     add sp, t0, t1
 
@@ -67,4 +67,4 @@ _start:
 .align 12
 .global boot_stacks
 boot_stacks:
-    .space MNOS_MAX_CPUS * BOOT_STACK_SIZE
+    .space MINIOS_ARCH_SMP_HART_LIMIT * MINIOS_ARCH_BOOT_STACK_BYTES

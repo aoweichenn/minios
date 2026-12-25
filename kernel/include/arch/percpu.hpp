@@ -7,7 +7,7 @@ namespace arch {
 
 // Cache-line aligned per-CPU control block bound to the RISC-V `tp` register.
 // Mirrors Linux's per-CPU area design to avoid false sharing across cores in SMP mode.
-struct alignas(arch::kCacheLineSize) PerCpu {
+struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PerCpu {
     u64 hartid = 0;
     u64 cpu_index = 0;
     u64 boot_stack_top = 0;
@@ -15,9 +15,9 @@ struct alignas(arch::kCacheLineSize) PerCpu {
     void* current_task = nullptr;
 };
 
-static_assert(alignof(PerCpu) == arch::kCacheLineSize, "PerCpu must be cache-line aligned");
+static_assert(alignof(PerCpu) == arch::MINIOS_ARCH_CACHE_LINE_BYTES, "PerCpu must be cache-line aligned");
 
-// Bind tp on this hart once at boot. Requires a unique cpu_index < kMaxCpus.
+// Bind tp on this hart once at boot. Requires a unique cpu_index < MINIOS_ARCH_SMP_CPU_LIMIT.
 // References borrow static storage. Both operations are O(1) and allocate nothing.
 PerCpu& init_percpu(u64 hartid, u64 cpu_index, u64 boot_stack_top);
 // Only valid after binding. Do not retain the reference across CPU migration.

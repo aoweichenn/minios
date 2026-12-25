@@ -29,7 +29,7 @@ extern InitFn __init_array_end[];
 
 namespace {
 
-constexpr u32 kFdtMagic = 0xd00dfeedU;
+constexpr u32 MINIOS_INIT_DTB_HEADER_MAGIC = 0xd00dfeedU;
 
 struct FdtHeader {
     u32 magic;
@@ -46,11 +46,12 @@ struct FdtHeader {
 
 // Runtime probe verifying that C++ global constructors in .init_array run properly.
 struct GlobalCtorProbe {
-    static constexpr u64 kExpectedMagic = 0xC0FFEE20ULL;
+    static constexpr u64 MINIOS_INIT_TEST_EXPECTED_MAGIC = 0xC0FFEE20ULL;
     u64 magic;
     u64 boot_time_tick;
 
-    __attribute__((noinline)) GlobalCtorProbe() : magic(kExpectedMagic), boot_time_tick(arch::read_time()) {}
+    __attribute__((noinline)) GlobalCtorProbe()
+            : magic(MINIOS_INIT_TEST_EXPECTED_MAGIC), boot_time_tick(arch::read_time()) {}
 };
 
 GlobalCtorProbe g_ctor_probe;
@@ -74,7 +75,8 @@ void print_memory_layout() {
     lib::kprintf("  .bss    : %p .. %p (%lu bytes)\n", __bss_start, __bss_end,
                  static_cast<u64>(__bss_end - __bss_start));
     lib::kprintf("  stacks  : %p .. %p (%lu bytes, %lu harts x 16 KiB)\n", __boot_stack_bottom, __boot_stack_top,
-                 static_cast<u64>(__boot_stack_top - __boot_stack_bottom), static_cast<u64>(arch::kMaxCpus));
+                 static_cast<u64>(__boot_stack_top - __boot_stack_bottom),
+                 static_cast<u64>(arch::MINIOS_ARCH_SMP_CPU_LIMIT));
     lib::kprintf("  total   : %p .. %p (%lu KiB)\n", __kernel_start, __kernel_end,
                  static_cast<u64>(__kernel_end - __kernel_start) / static_cast<u64>(1024));
 }
@@ -87,9 +89,11 @@ void print_sbi_info() {
 
     lib::kprintf("[minios] OpenSBI spec version: %lu.%lu (impl=%s)\n", major, minor, sbi::impl_name(impl_id));
     lib::kprintf("[minios] SBI extensions: TIME=%s IPI=%s RFNC=%s HSM=%s SRST=%s\n",
-                 sbi::probe_extension(sbi::kEidTime) ? "yes" : "no", sbi::probe_extension(sbi::kEidIpi) ? "yes" : "no",
-                 sbi::probe_extension(sbi::kEidRfnc) ? "yes" : "no", sbi::probe_extension(sbi::kEidHsm) ? "yes" : "no",
-                 sbi::probe_extension(sbi::kEidSrst) ? "yes" : "no");
+                 sbi::probe_extension(sbi::MINIOS_ARCH_SBI_TIME_EID) ? "yes" : "no",
+                 sbi::probe_extension(sbi::MINIOS_ARCH_SBI_IPI_EID) ? "yes" : "no",
+                 sbi::probe_extension(sbi::MINIOS_ARCH_SBI_RFNC_EID) ? "yes" : "no",
+                 sbi::probe_extension(sbi::MINIOS_ARCH_SBI_HSM_EID) ? "yes" : "no",
+                 sbi::probe_extension(sbi::MINIOS_ARCH_SBI_SRST_EID) ? "yes" : "no");
 }
 
 void inspect_dtb(paddr_t dtb_pa) {
@@ -104,10 +108,10 @@ void inspect_dtb(paddr_t dtb_pa) {
     u32 version = lib::bswap32(hdr->version);
 
     lib::kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
-    if (magic == kFdtMagic) {
+    if (magic == MINIOS_INIT_DTB_HEADER_MAGIC) {
         lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", magic, totalsize, version);
     } else {
-        lib::kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n", magic, kFdtMagic);
+        lib::kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n", magic, MINIOS_INIT_DTB_HEADER_MAGIC);
     }
 }
 
@@ -127,7 +131,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     lib::kprintf("[minios] booting on riscv64 (Freestanding C++20, Phase 0)\n");
     lib::kprintf("============================================================\n");
 
-    if (g_ctor_probe.magic == GlobalCtorProbe::kExpectedMagic) {
+    if (g_ctor_probe.magic == GlobalCtorProbe::MINIOS_INIT_TEST_EXPECTED_MAGIC) {
         lib::kprintf("[minios] C++ global constructors: OK (init_array=%lu, tick=%lu)\n",
                      static_cast<u64>(__init_array_end - __init_array_start), g_ctor_probe.boot_time_tick);
     } else {

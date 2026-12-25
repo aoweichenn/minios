@@ -13,6 +13,42 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import qemu_test as runner
+from check_constants import MINIOS_TEST_CONSTANT_NAME_PATTERN, source_names
+
+
+class TestConstantNames(unittest.TestCase):
+    def test_project_and_fields(self):
+        for name in ("MINIOS_MM_PAGE_SIZE_BYTES", "MINIOS_ARCH_SBI_GET_SPEC_VERSION_FID"):
+            self.assertIsNotNone(MINIOS_TEST_CONSTANT_NAME_PATTERN.fullmatch(name))
+        for name in ("OTHER_MM_PAGE_SIZE_BYTES", "MINIOS_MM_PAGE_BYTES", "MINIOS_MM_PAGE__BYTES",
+                     "MINIOS_MM_Page_SIZE_BYTES", "oldConstant"):
+            self.assertIsNone(MINIOS_TEST_CONSTANT_NAME_PATTERN.fullmatch(name))
+
+    def test_cpp_declarations(self):
+        source = """// constexpr u32 ignored = 1;
+constexpr auto size() { return 0; }
+static constexpr u64 bad[] = {1, 2};
+enum class State : u8 { First = 0, Second };
+const FileOps ops = {};
+void run() {
+    const auto count = size();
+    constexpr const char* label = "constexpr auto fake = 1;";
+}
+extern const u8 _binary_user_hello_start[];
+"""
+        self.assertEqual(sorted(source_names(Path("sample.hpp"), source)),
+                         [(3, "bad"), (4, "First"), (4, "Second"), (5, "ops"), (8, "label")])
+
+    def test_shared_and_build_constants(self):
+        examples = {
+            "start.S": ("#define CALL(x) x\n#define LIMIT 64\n.equ STACK, 4096", [(2, "LIMIT"), (3, "STACK")]),
+            "kernel.ld": ("BASE = 42;\n__kernel_end = .;", [(1, "BASE")]),
+            "Makefile": ("MEM ?= 4G\nCXXFLAGS += -DOLD_FLAG=1", [(2, "OLD_FLAG")]),
+            "config.py": ("LEFT, RIGHT = 1, 2\ndef f():\n    value = 3", [(1, "LEFT"), (1, "RIGHT")]),
+        }
+        for file, (source, expected) in examples.items():
+            with self.subTest(file=file):
+                self.assertEqual(list(source_names(Path(file), source)), expected)
 
 
 class TestRunner(unittest.TestCase):
@@ -33,7 +69,9 @@ class TestRunner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "lesson.py"
             for number in (0, 1):
-                profile.write_text(f"LESSON = {number}\nEXTRA_CHECKS = ()\n")
+                profile.write_text(
+                    f"MINIOS_TEST_COURSE_LESSON_ID = {number}\nMINIOS_TEST_COURSE_EXTRA_CHECKS = ()\n"
+                )
                 os.utime(profile, (1_700_000_000, 1_700_000_000))
                 if number == 0:
                     py_compile.compile(str(profile), doraise=True,
@@ -58,11 +96,14 @@ class TestRunner(unittest.TestCase):
         self.assertFalse(runner.boot(["qemu"], 1, []))
         self.assertIn("booting", self.output.getvalue())
 
-    @patch("qemu_test.LESSON", 6)
+    @patch("qemu_test.MINIOS_TEST_COURSE_LESSON_ID", 6)
     @patch("qemu_test.import_module")
     @patch("qemu_test.subprocess.run")
     def test_reboot_shares_one_temporary_disk(self, command, load):
-        load.return_value = SimpleNamespace(CHECKS=[("write", "boot 1")], REBOOT_CHECKS=[("read", "boot 2")])
+        load.return_value = SimpleNamespace(
+            MINIOS_TEST_PHASE_BOOT_CHECKS=[("write", "boot 1")],
+            MINIOS_TEST_PHASE_REBOOT_CHECKS=[("read", "boot 2")],
+        )
         disks = []
 
         def fake_boot(args, **kwargs):
@@ -82,7 +123,7 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(disks[0], disks[1])
         self.assertFalse(disks[0].exists())
 
-    @patch("qemu_test.LESSON", 7)
+    @patch("qemu_test.MINIOS_TEST_COURSE_LESSON_ID", 7)
     def test_devices_match_kernel_even_for_early_phases(self):
         command = runner.qemu_command("kernel.elf", "test.img")
         self.assertEqual(command[command.index("-smp") + 1], "4")

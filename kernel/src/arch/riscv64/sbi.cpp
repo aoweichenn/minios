@@ -19,13 +19,13 @@ Ret call(u64 eid, u64 fid, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4, u64
 }
 
 u64 get_spec_version() {
-    Ret ret = call(kEidBase, kFidBaseGetSpecVersion);
-    return ret.error == kSuccess ? static_cast<u64>(ret.value) : 0;
+    Ret ret = call(MINIOS_ARCH_SBI_BASE_EID, MINIOS_ARCH_SBI_GET_SPEC_VERSION_FID);
+    return ret.error == MINIOS_ARCH_SBI_SUCCESS_CODE ? static_cast<u64>(ret.value) : 0;
 }
 
 u64 get_impl_id() {
-    Ret ret = call(kEidBase, kFidBaseGetImplId);
-    return ret.error == kSuccess ? static_cast<u64>(ret.value) : ~0ULL;
+    Ret ret = call(MINIOS_ARCH_SBI_BASE_EID, MINIOS_ARCH_SBI_GET_IMPL_ID_FID);
+    return ret.error == MINIOS_ARCH_SBI_SUCCESS_CODE ? static_cast<u64>(ret.value) : ~0ULL;
 }
 
 const char* impl_name(u64 impl_id) {
@@ -58,13 +58,13 @@ const char* impl_name(u64 impl_id) {
 }
 
 bool probe_extension(u64 eid) {
-    Ret ret = call(kEidBase, kFidBaseProbeExtension, eid);
-    return ret.error == kSuccess && ret.value != 0;
+    Ret ret = call(MINIOS_ARCH_SBI_BASE_EID, MINIOS_ARCH_SBI_PROBE_EXTENSION_FID, eid);
+    return ret.error == MINIOS_ARCH_SBI_SUCCESS_CODE && ret.value != 0;
 }
 
 [[noreturn]] void shutdown(bool system_failure) {
-    u64 reason = system_failure ? kSrstReasonSysfail : kSrstReasonNone;
-    call(kEidSrst, 0, kSrstTypeShutdown, reason);
+    u64 reason = system_failure ? MINIOS_ARCH_SBI_SYSFAIL_REASON : MINIOS_ARCH_SBI_NONE_REASON;
+    call(MINIOS_ARCH_SBI_SRST_EID, 0, MINIOS_ARCH_SBI_SHUTDOWN_TYPE, reason);
 
     // Fallback: legacy SBI shutdown (EID = 0x08) if SRST is unavailable
     call(0x08, 0);
@@ -75,7 +75,7 @@ bool probe_extension(u64 eid) {
 }
 
 [[noreturn]] void reboot() {
-    call(kEidSrst, 0, kSrstTypeColdReboot, kSrstReasonNone);
+    call(MINIOS_ARCH_SBI_SRST_EID, 0, MINIOS_ARCH_SBI_COLD_REBOOT_TYPE, MINIOS_ARCH_SBI_NONE_REASON);
     for (;;) {
         arch::wfi();
     }

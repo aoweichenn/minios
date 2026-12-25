@@ -9,14 +9,14 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+MINIOS_TEST_COURSE_ROOT_PATH = Path(__file__).resolve().parents[1]
 
 
 def check_lesson(number, jobs):
     branch = f"course/lesson-{number:02}"
     with tempfile.TemporaryDirectory(prefix=f"lesson-{number:02}-") as directory:
         archive = subprocess.check_output(
-            ["git", "archive", "--format=zip", f"refs/heads/{branch}"], cwd=ROOT,
+            ["git", "archive", "--format=zip", f"refs/heads/{branch}"], cwd=MINIOS_TEST_COURSE_ROOT_PATH,
         )
         with zipfile.ZipFile(io.BytesIO(archive)) as files:
             files.extractall(directory)

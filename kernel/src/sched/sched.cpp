@@ -14,6 +14,7 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <sched/sched.hpp>
+#include <sync/pi_mutex.hpp>
 #include <sync/rcu.hpp>
 #include <sync/spinlock.hpp>
 
@@ -79,13 +80,14 @@ void enqueue_locked(RunQueue& rq, Task* task) {
     ++rq.nr_running;
 }
 
-// Pick eligible task with earliest virtual deadline (EEVDF selection rule)
+// Pick eligible task with earliest virtual deadline (Linux 6.6+ EEVDF:
+// compute weighted avg_vruntime -> entity_eligible(lag >= 0) -> min vdeadline)
 Task* pick_next_eevdf_locked(RunQueue& rq) {
     if (rq.runnable.empty()) {
         return nullptr;
     }
 
-    // 1. Find minimum vruntime among runnable tasks on this RQ
+    // 1. Find minimum vruntime & weighted sum to compute EEVDF avg_vruntime
     u64 min_vr = ~0ULL;
     for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::rq_link);
@@ -97,13 +99,22 @@ Task* pick_next_eevdf_locked(RunQueue& rq) {
         rq.min_vruntime = min_vr;
     }
 
-    // 2. Pick eligible task (vruntime <= min_vr + slice) with smallest
-    // vdeadline
-    Task* best = nullptr;
-    u64 eligibility_horizon = min_vr + calc_vdelta(MINIOS_SCHED_TASK_SLICE_TICKS, MINIOS_SCHED_TASK_NICE0_WEIGHT);
+    u64 weighted_delta_sum = 0;
+    u64 total_weight = 0;
     for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::rq_link);
-        bool eligible = (t->vruntime <= eligibility_horizon);
+        u64 w = t->weight ? t->weight : MINIOS_SCHED_TASK_NICE0_WEIGHT;
+        weighted_delta_sum += (t->vruntime - min_vr) * w;
+        total_weight += w;
+    }
+    u64 avg_vruntime = min_vr + (total_weight > 0 ? (weighted_delta_sum / total_weight) : 0);
+
+    // 2. Pick eligible task (lag = avg_vruntime - vruntime >= 0) with earliest
+    // virtual deadline!
+    Task* best = nullptr;
+    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
+        Task* t = lib::container_of(cur, &Task::rq_link);
+        bool eligible = (t->vruntime <= avg_vruntime);
         if (eligible) {
             if (!best || t->vdeadline < best->vdeadline) {
                 best = t;
@@ -529,6 +540,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->ppid = current() ? current()->pid : 0;
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
+    task->base_weight = weight;
     task->weight = weight;
     task->slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
@@ -974,6 +986,38 @@ void sleeper_worker(void*) {
     exit_current(77);
 }
 
+// Topic C1: Priority-Inheritance Mutex verification (prevents Priority
+// Inversion)
+sync::PiMutex g_pi_mtx;
+lib::Atomic<bool> g_pi_low_locked{false};
+lib::Atomic<bool> g_pi_release{false};
+lib::Atomic<u64> g_pi_observed_boost{0};
+lib::Atomic<u64> g_pi_observed_restored{0};
+
+void pi_low_worker(void*) {
+    g_pi_mtx.lock();
+    g_pi_low_locked.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    while (!g_pi_release.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        u64 cur_w = current()->weight;
+        if (cur_w > g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
+            g_pi_observed_boost.store(cur_w, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        }
+        yield();
+    }
+    g_pi_mtx.unlock();
+    g_pi_observed_restored.store(current()->weight, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    exit_current(0);
+}
+
+void pi_high_worker(void*) {
+    while (!g_pi_low_locked.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        yield();
+    }
+    g_pi_mtx.lock();
+    g_pi_mtx.unlock();
+    exit_current(0);
+}
+
 }  // namespace
 
 static void test_wake_all() {
@@ -1061,6 +1105,36 @@ void run_selftests() {
         distinct_cpus, total_switches());
     lib::kprintf("[phase4] WaitQueue wake_all & sleep_ticks: PASS (woken=%u)\n",
                  g_wq_woken.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
+
+    // Topic C1: Priority Inheritance Mutex test (Low=256 boosted to High=4096,
+    // then restored to 256!)
+    g_pi_mtx.init();
+    g_pi_low_locked.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_pi_release.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_pi_observed_boost.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_pi_observed_restored.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+
+    Task* t_low = kthread_create("pi-low", pi_low_worker, nullptr, 256ULL);
+    while (!g_pi_low_locked.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        yield();
+    }
+    Task* t_high = kthread_create("pi-high", pi_high_worker, nullptr, 4096ULL);
+    // Wait briefly for t_high to block on g_pi_mtx and boost t_low!
+    u64 deadline = arch::read_time() + arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ / 2ULL;
+    while (g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) < 4096ULL &&
+           arch::read_time() < deadline) {
+        yield();
+    }
+    g_pi_release.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    KASSERT(wait_pid(t_low->pid) == 0 && wait_pid(t_high->pid) == 0, "Topic C1 PI Mutex worker failed");
+    KASSERT(g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 4096ULL,
+            "Topic C1 PI Mutex failed to boost low-priority holder!");
+    KASSERT(g_pi_observed_restored.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 256ULL,
+            "Topic C1 PI Mutex failed to restore holder's base weight!");
+    lib::kprintf(
+        "[topic-c] C1 EEVDF (weighted avg_vruntime lag) + PI Mutex "
+        "(256->4096->256, boosts=%lu): PASS\n",
+        g_pi_mtx.boost_count());
 }
 
 }  // namespace sched

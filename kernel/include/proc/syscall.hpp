@@ -47,6 +47,7 @@ constexpr u64 MINIOS_PROC_SYSINFO_BPF_GET_OP = 9;
 constexpr u64 MINIOS_PROC_SYSINFO_UPTIME_OP = 10;
 constexpr u64 MINIOS_PROC_SYSINFO_POWEROFF_OP = 11;
 constexpr u64 MINIOS_PROC_SYSINFO_REBOOT_OP = 12;
+constexpr u64 MINIOS_PROC_SYSINFO_CONTAINER_OP = 13;
 
 // ABI-shared structs between kernel and U-Mode user programs
 struct UserStat {

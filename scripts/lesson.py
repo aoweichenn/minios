@@ -2,7 +2,7 @@
 
 import re
 
-LESSON = 16
+LESSON = 17
 EXTRA_CHECKS = (
     ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
     (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),
@@ -14,4 +14,6 @@ EXTRA_CHECKS = (
     (re.compile(r"^\[deep-mm\] B2 File-Backed mmap .*: PASS", re.MULTILINE), "File-backed mmap"),
     (re.compile(r"^\[deep-mm\] B2 2 MiB HugePage .*: PASS", re.MULTILINE), "Huge pages & mprotect"),
     (re.compile(r"^\[deep-mm\] B3 Mini-KASAN .*: PASS", re.MULTILINE), "Mini-KASAN"),
+    (re.compile(r"^\[topic-a\] A3 CoW FS .*: PASS", re.MULTILINE), "Snapshots & reflinks"),
+    (re.compile(r"^\[topic-a\] A4 O_DIRECT .*: PASS", re.MULTILINE), "Direct I/O & readahead"),
 )

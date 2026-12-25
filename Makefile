@@ -15,8 +15,8 @@ MEM       ?= 1G
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-RUN_IMG   := $(BUILD_DIR)/run-16.img
-SHELL_IMG := $(BUILD_DIR)/disk-16.img
+RUN_IMG   := $(BUILD_DIR)/run-17.img
+SHELL_IMG := $(BUILD_DIR)/disk-17.img
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -75,6 +75,7 @@ CXX_SRCS := \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
+	kernel/src/fs/cowfs.cpp \
 	kernel/src/fs/pipe.cpp \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \

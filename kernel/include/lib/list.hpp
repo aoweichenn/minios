@@ -4,8 +4,9 @@
 
 namespace lib {
 
-// Linux-style intrusive circular doubly-linked list (analogous to include/linux/list.h).
-// Zero heap allocations per link; O(1) insert/remove/splice.
+// Linux-style intrusive circular doubly-linked list (analogous to
+// include/linux/list.h). Zero heap allocations per link; O(1)
+// insert/remove/splice.
 struct ListHead {
     ListHead* next = this;
     ListHead* prev = this;

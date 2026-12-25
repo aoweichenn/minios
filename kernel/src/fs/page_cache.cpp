@@ -172,7 +172,8 @@ bool sync_inode(Inode* inode) {
         return false;
     }
 
-    // Collect dirty pages under lock, then write back without holding IRQ spinlock
+    // Collect dirty pages under lock, then write back without holding IRQ
+    // spinlock
     constexpr usize kMaxBatch = 64;
     CachedPage* batch[kMaxBatch];
     usize n = 0;

@@ -38,7 +38,8 @@ struct Cqe {
     u32 flags = 0;
 };
 
-// Shared lock-free SPSC Submission & Completion Rings (cache-line separated head/tail)
+// Shared lock-free SPSC Submission & Completion Rings (cache-line separated
+// head/tail)
 struct IoUring {
     alignas(arch::kCacheLineSize) lib::Atomic<u32> sq_head{0};
     alignas(arch::kCacheLineSize) lib::Atomic<u32> sq_tail{0};
@@ -52,10 +53,12 @@ struct IoUring {
     lib::Atomic<bool> sqpoll_stop{false};
     u32 sqpoll_pid = 0;
 
-    // Producer side (user/caller): push an SQE into SQ ring with Release ordering
+    // Producer side (user/caller): push an SQE into SQ ring with Release
+    // ordering
     bool submit_sqe(const Sqe& sqe);
 
-    // Consumer side (user/caller): pop a completed CQE from CQ ring with Acquire ordering
+    // Consumer side (user/caller): pop a completed CQE from CQ ring with
+    // Acquire ordering
     bool peek_cqe(Cqe& out);
     u32 cq_ready() const;
 };
@@ -64,7 +67,8 @@ IoUring* uring_setup(u32 flags = 0);
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);
 void uring_destroy(IoUring* ring);
 
-// Phase 9 io_uring verification suite (batch + IOSQE_IO_LINK + SQPOLL 0-syscall async I/O)
+// Phase 9 io_uring verification suite (batch + IOSQE_IO_LINK + SQPOLL 0-syscall
+// async I/O)
 void run_phase9_uring_tests();
 
 }  // namespace io

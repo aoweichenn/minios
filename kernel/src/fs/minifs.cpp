@@ -15,7 +15,8 @@ namespace {
 // minifs v3 — Modern ext4-style On-Disk Filesystem
 // ===========================================================================
 // Features modeled directly after Linux ext4 (fs/ext4/):
-//   1. Block Groups (128 MiB = 32,768 blocks per group, exact ext4 4 KiB geometry)
+//   1. Block Groups (128 MiB = 32,768 blocks per group, exact ext4 4 KiB
+//   geometry)
 //      with per-group Data Bitmap, Inode Bitmap, and Inode Table.
 //   2. Lazy Block Group Initialization (`BG_BLOCK_UNINIT | BG_INODE_UNINIT` +
 //      per-group `itable_zeroed_blks`, analogous to `mke2fs -O uninit_bg`):
@@ -35,11 +36,13 @@ namespace {
 //   Group 0 : [33 + gdt_blocks, min(32768, usable_total))
 //   Group g : [g * 32768,       min((g + 1) * 32768, usable_total))
 //     Inside each Group g:
-//       +0                        : Data Block Bitmap (1 block -> up to 32768 data blks)
-//       +1                        : Inode Bitmap      (1 block -> up to 32768 inodes)
-//       +2 .. +2 + itbl_blks - 1  : Inode Table       (32 DiskInodes / block)
-//       +2 + itbl_blks .. end     : Data / Extent / Directory Blocks
-//   Last block (total_blocks - 1) : Reserved scratch for WAL crash-injection self-test
+//       +0                        : Data Block Bitmap (1 block -> up to 32768
+//       data blks) +1                        : Inode Bitmap      (1 block -> up
+//       to 32768 inodes) +2 .. +2 + itbl_blks - 1  : Inode Table       (32
+//       DiskInodes / block) +2 + itbl_blks .. end     : Data / Extent /
+//       Directory Blocks
+//   Last block (total_blocks - 1) : Reserved scratch for WAL crash-injection
+//   self-test
 // ===========================================================================
 
 constexpr u32 kMinifsMagic = 0x4D494E49U;  // "MINI"
@@ -85,7 +88,8 @@ struct GroupDesc {
     u32 free_blocks_cnt;
     u32 free_inodes_cnt;
     u32 flags;               // BG_BLOCK_UNINIT | BG_INODE_UNINIT
-    u32 itable_zeroed_blks;  // Number of leading inode-table blocks already zeroed on disk
+    u32 itable_zeroed_blks;  // Number of leading inode-table blocks already
+                             // zeroed on disk
     u32 reserved_u32;
     u64 reserved_u64;
 };
@@ -171,7 +175,8 @@ u32 g_ino_group_hint = 0;
 u64 g_ext_coalesces = 0;
 u64 g_ext_tree_splits = 0;
 
-// Module-static 4 KiB scratch buffers (all protected by g_fs_lock -> zero stack bloat!)
+// Module-static 4 KiB scratch buffers (all protected by g_fs_lock -> zero stack
+// bloat!)
 u8 g_blk_buf[drivers::virtio_blk::kBlockSize];
 u8 g_ext_buf[drivers::virtio_blk::kBlockSize];
 u8 g_ext_buf2[drivers::virtio_blk::kBlockSize];
@@ -181,7 +186,8 @@ u8 g_zero_blk[drivers::virtio_blk::kBlockSize];
 
 extern const InodeOps g_minifs_iops;
 
-// Read metadata block coherently: returns active WAL-staged copy if modified in current tx
+// Read metadata block coherently: returns active WAL-staged copy if modified in
+// current tx
 bool read_meta_blk(u64 blk_no, void* dst) {
     if (journal::read_staged(blk_no, dst)) {
         return true;
@@ -503,7 +509,8 @@ u64 extent_lookup_locked(const DiskInode& di, u32 logical_blk) {
         return extent_array_lookup(di.extents, di.eh.entries, logical_blk);
     }
 
-    // Depth 1: locate the rightmost index entry with idx.logical_blk <= logical_blk
+    // Depth 1: locate the rightmost index entry with idx.logical_blk <=
+    // logical_blk
     i32 chosen = -1;
     for (u16 i = 0; i < di.eh.entries; ++i) {
         if (di.indices[i].logical_blk <= logical_blk) {
@@ -526,16 +533,19 @@ u64 extent_lookup_locked(const DiskInode& di, u32 logical_blk) {
     return extent_array_lookup(eb->extents, eb->eh.entries, logical_blk);
 }
 
-// Try to coalesce or insert (logical_blk -> phys_blk) into a sorted MiniExtent array.
-// Returns true if handled (coalesced or inserted); false if array is full and needs split/promotion.
+// Try to coalesce or insert (logical_blk -> phys_blk) into a sorted MiniExtent
+// array. Returns true if handled (coalesced or inserted); false if array is
+// full and needs split/promotion.
 bool extent_array_insert(MiniExtent* exts, u16& entries, u16 max_entries, u32 logical_blk, u64 phys_blk) {
-    // Find sorted insertion position `pos` (first entry with logical_blk < exts[pos].logical_blk)
+    // Find sorted insertion position `pos` (first entry with logical_blk <
+    // exts[pos].logical_blk)
     u16 pos = 0;
     while (pos < entries && exts[pos].logical_blk < logical_blk) {
         ++pos;
     }
 
-    // 1. Coalesce with preceding contiguous extent (most common sequential-write case!)
+    // 1. Coalesce with preceding contiguous extent (most common
+    // sequential-write case!)
     if (pos > 0) {
         MiniExtent& prev = exts[pos - 1];
         if (prev.logical_blk + prev.len == logical_blk && prev.phys_blk + prev.len == phys_blk &&
@@ -578,7 +588,8 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
             return true;
         }
 
-        // Inline extents full (4/4) -> promote Extent Tree from depth 0 to depth 1!
+        // Inline extents full (4/4) -> promote Extent Tree from depth 0 to
+        // depth 1!
         u64 leaf_blk = alloc_block_wal_locked(ino_group);
         if (leaf_blk == 0) {
             return false;
@@ -627,7 +638,8 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
         return true;
     }
 
-    // Leaf block full (255/255) -> split into two leaf blocks if index root has room!
+    // Leaf block full (255/255) -> split into two leaf blocks if index root has
+    // room!
     if (di.eh.entries >= kInlineExtents) {
         return false;
     }
@@ -736,13 +748,15 @@ bool format_disk() {
         return false;
     }
 
-    // Reserve the very last disk block for WAL crash-injection testing in vfs.cpp
+    // Reserve the very last disk block for WAL crash-injection testing in
+    // vfs.cpp
     u64 usable_total = raw_blocks - 1ULL;
     u32 num_groups = static_cast<u32>((usable_total + kBlocksPerGroup - 1ULL) / kBlocksPerGroup);
     u64 gdt_blocks = (num_groups + kDescsPerBlk - 1ULL) / kDescsPerBlk;
 
-    // Scale inodes_per_group: 8192/group (exact ext4 16 KiB/inode ratio) on large disks,
-    // proportionally smaller on tiny 2..4 MiB test disks so metadata doesn't crowd out data.
+    // Scale inodes_per_group: 8192/group (exact ext4 16 KiB/inode ratio) on
+    // large disks, proportionally smaller on tiny 2..4 MiB test disks so
+    // metadata doesn't crowd out data.
     u32 itable_blks = 256U;
     if (usable_total < kBlocksPerGroup) {
         u64 scaled = usable_total / 64ULL;
@@ -795,7 +809,8 @@ bool format_disk() {
         g_gdt[g].data_blocks_cnt = data_cnt;
         g_gdt[g].free_blocks_cnt = data_cnt;
         g_gdt[g].free_inodes_cnt = inodes_per_group;
-        // Group 0 initialized eagerly; Groups 1..N-1 marked UNINIT for < 5 ms format!
+        // Group 0 initialized eagerly; Groups 1..N-1 marked UNINIT for < 5 ms
+        // format!
         g_gdt[g].flags = (g == 0) ? 0U : (kBgBlockUninit | kBgInodeUninit);
         g_gdt[g].itable_zeroed_blks = (g == 0) ? 1U : 0U;
     }
@@ -809,7 +824,8 @@ bool format_disk() {
 
     journal::init(kBlkJournal, kJournalLen, /*format=*/true);
 
-    // 2. Initialize Group 0's bitmaps & first inode-table block + root directory (ino 1)
+    // 2. Initialize Group 0's bitmaps & first inode-table block + root
+    // directory (ino 1)
     drivers::virtio_blk::write_block(g_gdt[0].block_bitmap_blk, g_zero_blk);
     drivers::virtio_blk::write_block(g_gdt[0].inode_bitmap_blk, g_zero_blk);
     drivers::virtio_blk::write_block(g_gdt[0].inode_table_blk, g_zero_blk);
@@ -850,7 +866,8 @@ bool format_disk() {
 
     u64 size_mib = (raw_blocks * static_cast<u64>(4)) / static_cast<u64>(1024);
     lib::kprintf(
-        "[minifs] Formatted v3-ext4 disk (%lu MiB, %u groups, %lu inodes [%u/grp], extents+lazy-bg, WAL=%lu blks)\n",
+        "[minifs] Formatted v3-ext4 disk (%lu MiB, %u groups, %lu inodes "
+        "[%u/grp], extents+lazy-bg, WAL=%lu blks)\n",
         size_mib, num_groups, g_sb_disk.total_inodes, inodes_per_group, kJournalLen);
     return true;
 }
@@ -900,7 +917,8 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
 
     journal::begin_tx();
 
-    // Regular files stay in parent's block group (locality); subdirectories spread across groups (Orlov-style!)
+    // Regular files stay in parent's block group (locality); subdirectories
+    // spread across groups (Orlov-style!)
     u32 pref_grp = (type == InodeType::Directory && g_sb_disk.num_groups > 1)
                        ? ((parent_grp + 1) % g_sb_disk.num_groups)
                        : parent_grp;
@@ -1161,7 +1179,8 @@ Superblock* create_minifs(bool format_if_needed) {
             return nullptr;
         }
     } else {
-        journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, /*format=*/false);
+        journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks,
+                      /*format=*/false);
         u32 replayed = journal::replay();
 
         // Reload Group Descriptor Table into RAM after WAL replay
@@ -1180,8 +1199,10 @@ Superblock* create_minifs(bool format_if_needed) {
         }
 
         u64 size_mib = ((g_sb_disk.total_blocks + 1ULL) * static_cast<u64>(4)) / static_cast<u64>(1024);
-        lib::kprintf("[minifs] Mounted existing disk (v3-ext4, %lu MiB, %u groups, %lu inodes, replayed %u WAL tx)\n",
-                     size_mib, g_sb_disk.num_groups, g_sb_disk.total_inodes, replayed);
+        lib::kprintf(
+            "[minifs] Mounted existing disk (v3-ext4, %lu MiB, %u groups, %lu "
+            "inodes, replayed %u WAL tx)\n",
+            size_mib, g_sb_disk.num_groups, g_sb_disk.total_inodes, replayed);
     }
 
     g_vfs_sb = new Superblock();

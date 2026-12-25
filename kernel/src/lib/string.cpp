@@ -12,7 +12,8 @@ void* memset(void* dst, i32 value, usize count) {
         --count;
     }
 
-    // 64-bit word-wide bulk fill (8x faster for multi-GiB struct Page[] zeroing)
+    // 64-bit word-wide bulk fill (8x faster for multi-GiB struct Page[]
+    // zeroing)
     if (count >= 8) {
         u64 word = static_cast<u64>(byte);
         word |= word << 8;

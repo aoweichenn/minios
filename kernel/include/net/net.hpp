@@ -34,20 +34,23 @@ struct NetStats {
     u64 tcp_bad_checksum;
 };
 
-// Initialize VirtIO-Net (PLIC IRQ + NAPI), ARP/IPv4/ICMP/UDP/TCP stack, and `net-napi` thread
+// Initialize VirtIO-Net (PLIC IRQ + NAPI), ARP/IPv4/ICMP/UDP/TCP stack, and
+// `net-napi` thread
 void init();
 
 // Pump RX packets once (also driven by PLIC IRQ -> NAPI budget loop)
 void poll_rx();
 
-// Send an IPv4 packet (routes 127.x.x.x via loopback, others via VirtIO-Net + ARP)
+// Send an IPv4 packet (routes 127.x.x.x via loopback, others via VirtIO-Net +
+// ARP)
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
 
 // ICMP Echo ping (returns RTT in ticks >= 0 on reply, or -1 on timeout)
 i64 ping(u32 dst_ip, u16 seq = 1, u64 timeout_ticks = 100);
 
 // ---------------------------------------------------------------------------
-// BSD Socket API (backed by VFS fs::File* so sockets work with epoll & io_uring!)
+// BSD Socket API (backed by VFS fs::File* so sockets work with epoll &
+// io_uring!)
 // ---------------------------------------------------------------------------
 fs::File* sock_create(i32 sock_type);
 bool sock_bind(fs::File* sock_file, SockAddr addr);
@@ -82,7 +85,8 @@ void dump_ifconfig();
 void dump_arp();
 void dump_netstat();
 
-// Phase 7 full protocol stack verification suite (ARP/ICMP + UDP + TCP + RTO/OOO/Reno)
+// Phase 7 full protocol stack verification suite (ARP/ICMP + UDP + TCP +
+// RTO/OOO/Reno)
 void run_phase7_selftests();
 
 }  // namespace net

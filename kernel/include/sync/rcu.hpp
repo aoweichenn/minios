@@ -7,7 +7,8 @@ namespace sync::rcu {
 
 // Simplified Epoch/Quiescent-State RCU (Read-Copy-Update).
 // Readers take zero locks and perform zero cross-core atomic writes;
-// Writers publish new pointers with release semantics and wait for a grace period
+// Writers publish new pointers with release semantics and wait for a grace
+// period
 // (`synchronize_rcu`) before reclaiming old objects.
 
 void init();
@@ -16,10 +17,12 @@ void init();
 void read_lock();
 void read_unlock();
 
-// Report that the current CPU is in a quiescent state (outside any read-side section)
+// Report that the current CPU is in a quiescent state (outside any read-side
+// section)
 void note_quiescent_state();
 
-// Block until all pre-existing RCU readers on every online CPU have exited their critical sections
+// Block until all pre-existing RCU readers on every online CPU have exited
+// their critical sections
 void synchronize();
 
 // Publish a pointer to RCU readers with Release memory ordering
@@ -28,7 +31,8 @@ inline void assign_pointer(lib::Atomic<T*>& slot, T* ptr) {
     slot.store(ptr, lib::MemoryOrder::Release);
 }
 
-// Safely dereference an RCU-protected pointer inside an RCU read-side critical section
+// Safely dereference an RCU-protected pointer inside an RCU read-side critical
+// section
 template<typename T>
 inline T* dereference(const lib::Atomic<T*>& slot) {
     return slot.load(lib::MemoryOrder::Acquire);

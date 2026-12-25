@@ -7,8 +7,10 @@ namespace fs {
 namespace {
 
 // Mini OverlayFS: merges read-only `lower` dir + writable `upper` dir.
-//   - Lookup: check whiteout `.wh.<name>` in upper -> check upper -> fall back to lower
-//   - Write to lower-only file: Copy-Up into upper first (lower remains untouched!)
+//   - Lookup: check whiteout `.wh.<name>` in upper -> check upper -> fall back
+//   to lower
+//   - Write to lower-only file: Copy-Up into upper first (lower remains
+//   untouched!)
 //   - Unlink lower file: create `.wh.<name>` whiteout marker in upper
 
 struct OverlayPriv {
@@ -165,7 +167,8 @@ Inode* ovl_lookup(Inode* dir, const char* name) {
     build_path(upath, ovl->upper_root, name);
     if (Dentry* ud = path_lookup(upath)) {
         if (Inode* uino = ud->inode.load(lib::MemoryOrder::Acquire)) {
-            return make_ovl_file_inode(dir->sb, ovl, name, uino, /*is_upper=*/true);
+            return make_ovl_file_inode(dir->sb, ovl, name, uino,
+                                       /*is_upper=*/true);
         }
     }
 
@@ -174,7 +177,8 @@ Inode* ovl_lookup(Inode* dir, const char* name) {
     build_path(lpath, ovl->lower_root, name);
     if (Dentry* ld = path_lookup(lpath)) {
         if (Inode* lino = ld->inode.load(lib::MemoryOrder::Acquire)) {
-            return make_ovl_file_inode(dir->sb, ovl, name, lino, /*is_upper=*/false);
+            return make_ovl_file_inode(dir->sb, ovl, name, lino,
+                                       /*is_upper=*/false);
         }
     }
     return nullptr;
@@ -208,7 +212,8 @@ bool ovl_unlink(Inode* dir, const char* name) {
     bool exists_lower = (path_lookup(lpath) != nullptr);
 
     if (exists_lower) {
-        // Create whiteout marker `.wh.<name>` in upperdir without touching lowerdir!
+        // Create whiteout marker `.wh.<name>` in upperdir without touching
+        // lowerdir!
         char wh[128];
         build_wh_path(wh, ovl->upper_root, name);
         File* wf = open(wh, kORdwr | kOCreat | kOTrunc);

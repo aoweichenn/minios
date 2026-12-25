@@ -9,8 +9,9 @@
 namespace sync {
 
 // Per-CPU Approximate Counter (analogous to Linux `struct percpu_counter`).
-// Absorbs high-frequency updates into cache-line aligned CPU-local slots with zero
-// cross-core atomic contention, folding into the global counter only every BATCH updates.
+// Absorbs high-frequency updates into cache-line aligned CPU-local slots with
+// zero cross-core atomic contention, folding into the global counter only every
+// BATCH updates.
 class PerCpuCounter {
 public:
     static constexpr i64 kBatch = 32;

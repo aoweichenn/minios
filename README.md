@@ -1,10 +1,10 @@
-# minios · 第 13 课
+# minios · 第 14 课
 
-互联网级可靠网络栈（NAPI、TCP Reno/RTO/OOO、DNS、HTTP/1.1 curl 与并发 UAF 防护）
+内核工程化规范与现代 IDE 支持（全量尖括号包含、LLVM 4 空格格式化、VSCode clangd）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
-下一课用 `git switch course/lesson-14`。 用 `git diff course/lesson-12..course/lesson-13 -- kernel` 看本课内核变化。
+下一课用 `git switch course/lesson-15`。 用 `git diff course/lesson-13..course/lesson-14 -- kernel` 看本课内核变化。
 
 查看[课程索引](docs/lessons.md)或[原始学习路线](docs/roadmap.md)。
 

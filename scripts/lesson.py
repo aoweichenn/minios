@@ -2,7 +2,7 @@
 
 import re
 
-LESSON = 13
+LESSON = 14
 EXTRA_CHECKS = (
     ("[minifs] Formatted v3-ext4 disk", "minifs v3"),
     (re.compile(r"^\[phase6\] minifs v3 ext4 .*: PASS", re.MULTILINE), "minifs extents"),

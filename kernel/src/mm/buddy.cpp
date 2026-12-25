@@ -9,7 +9,8 @@ namespace mm::buddy {
 
 namespace {
 
-// Lightweight internal ticket-like spinlock for Buddy free lists (IRQ-safe & SMP-safe)
+// Lightweight internal ticket-like spinlock for Buddy free lists (IRQ-safe &
+// SMP-safe)
 class BuddyLock {
 public:
     void lock() {
@@ -94,14 +95,17 @@ void init(paddr_t ram_base_pa, u64 ram_size_bytes, paddr_t kernel_end_pa, paddr_
         g_free_counts[i] = 0;
     }
 
-    // Place the struct Page[] array immediately after __kernel_end (page-aligned)
+    // Place the struct Page[] array immediately after __kernel_end
+    // (page-aligned)
     paddr_t pages_start = align_up(kernel_end_pa, mm::kPageSize);
     u64 pages_bytes = align_up(g_total_pages * sizeof(Page), mm::kPageSize);
     g_reserved_end = pages_start + pages_bytes;
     g_pages = reinterpret_cast<Page*>(pages_start);
 
-    // Zero Page[] array once (64-bit word memset), then mark reserved regions and bulk-insert
-    // usable spans at the largest aligned Buddy order (4 MiB chunks -> ~2048 ops for 8 GiB RAM!)
+    // Zero Page[] array once (64-bit word memset), then mark reserved regions
+    // and bulk-insert usable spans at the largest aligned Buddy order (4 MiB
+    // chunks
+    // -> ~2048 ops for 8 GiB RAM!)
     memset(g_pages, 0, pages_bytes);
 
     paddr_t dtb_start = dtb_pa != 0 ? align_down(dtb_pa, mm::kPageSize) : 0;

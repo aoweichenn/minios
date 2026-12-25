@@ -16,7 +16,8 @@ void dump_stack(usize max_frames) {
     u64 fp = arch::read_fp();
 
     for (usize depth = 0; depth < max_frames; ++depth) {
-        // Validate frame pointer alignment and stack bounds before dereferencing
+        // Validate frame pointer alignment and stack bounds before
+        // dereferencing
         if (fp == 0 || (fp & 0x7ULL) != 0 || fp < stack_low + 16ULL || fp > stack_high) {
             break;
         }
@@ -26,7 +27,8 @@ void dump_stack(usize max_frames) {
 
         lib::kprintf("  #%lu: ra=0x%016lx fp=0x%016lx\n", static_cast<u64>(depth), ra, fp);
 
-        // Stack grows downward, so caller's frame pointer must strictly increase
+        // Stack grows downward, so caller's frame pointer must strictly
+        // increase
         if (prev_fp == 0 || prev_fp <= fp) {
             break;
         }

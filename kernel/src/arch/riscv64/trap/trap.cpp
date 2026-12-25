@@ -4,6 +4,7 @@
 #include <arch/timer.hpp>
 #include <arch/trap.hpp>
 #include <drivers/plic.hpp>
+#include <drivers/uart.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <mm/vma.hpp>
@@ -126,7 +127,11 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case MINIOS_ARCH_IRQ_EXTERNAL_CODE: {
                 u32 irq = drivers::plic::claim(cpu.hartid);
                 if (irq != 0) {
-                    lib::kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    if (irq == drivers::plic::MINIOS_DRIVERS_PLIC_UART0_IRQ) {
+                        drivers::uart::on_irq();
+                    } else {
+                        lib::kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    }
                     drivers::plic::complete(cpu.hartid, irq);
                 }
                 break;

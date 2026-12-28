@@ -30,9 +30,15 @@
 
 ## 二、核心模块与 Linux 源码对照
 
-### 1. DTB 物理内存探测 (`kernel/src/mm/dtb.cpp`)
-- **原理**：OpenSBI 启动时把 Flattened Device Tree 物理地址传进 `a1`。我们按大端字节序遍历 `FDT_BEGIN_NODE` / `FDT_PROP` 解析 `/memory@80000000` 的 `reg` 属性（默认 4 GiB，支持多段内存）以及 `/cpus/cpu@*` 发现核数。
-- **Linux 对照**：`drivers/of/fdt.c` (`early_init_dt_scan_memory`)、`mm/memblock.c`。
+### 1. DTB 物理内存探测
+
+从 [parse 的接口约定](../../kernel/include/mm/dtb.hpp) 到 [启动时的调用流程](../../kernel/src/mm/dtb.cpp)，
+先追踪 OpenSBI 通过 `a1` 传入的设备树物理地址。
+[二进制读取](../../kernel/src/mm/dtb_reader.cpp) 负责检查各块边界、解码大端数据并跳过填充。
+[内存区间操作](../../kernel/src/mm/memory_map.cpp) 负责合并 RAM 和排除保留页。
+用 `make test-host` 检查截断属性、字符串匹配及区间边界，用 `make test-dtb` 在 QEMU 验证物理空洞与保留区。
+
+Linux 对照可阅读 `drivers/of/fdt.c` 的 `early_init_dt_scan_memory` 和 `mm/memblock.c`。
 
 ### 2. Buddy System 物理页帧分配器 (`kernel/src/mm/buddy.cpp`)
 - **数据结构**：
@@ -58,3 +64,9 @@
   - **跨核释放与批量偷取**：远端核释放回该页时加锁挂到 `page->slab_freelist`；本核 `local.freelist` 耗尽时一次偷回整条链表。
   - **KASAN-lite 毒化**：`kfree` 时向 payload 写入 `0x6B` 毒化字节，帮助尽早暴露 UAF Bug。
 - **Linux 对照**：`mm/slub.c` (`struct kmem_cache_cpu`, `___slab_alloc`, `__slab_free`)。
+
+## 第 02 课结束后的独立专题 · 重构与软件工程规范
+
+完成 DTB、Buddy、Sv39 和 Per-CPU SLUB 全部学习与实验后，再进入本专题，安排在第 03 课之前。
+保留手写版作为学习记录，使用 `minios` 第 02 课的 DTB 作为对照。先用测试固定行为，再对照重构前后的
+函数职责、条件表达式、状态分组、字符串边界与模块分层。将行为修正和结构调整分别验收。

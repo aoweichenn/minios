@@ -1,254 +1,285 @@
 #include <arch/address.hpp>
 #include <lib/string.hpp>
+#include <mm/detail/dtb.hpp>
 #include <mm/dtb.hpp>
 #include <mm/page.hpp>
 
 namespace mm::dtb {
-
-bool MemoryMap::add(paddr_t start, paddr_t end) {
-    if (start >= end) {
-        return false;
-    }
-    // 依次追加互不相连的区间是 exclude 的常见路径，保持线性总成本。
-    if (this->count && this->ranges[this->count - 1].end < start) {
-        if (this->count == MINIOS_MM_DTB_RANGE_LIMIT) {
-            return false;
-        }
-        this->ranges[this->count++] = {start, end};
-        return true;
-    }
-    usize first = 0;
-    while (first < this->count && this->ranges[first].end < start) {
-        ++first;
-    }
-    auto last = first;
-    while (last < this->count && this->ranges[last].start <= end) {
-        const auto range = this->ranges[last++];
-        if (range.start < start) {
-            start = range.start;
-        }
-        if (range.end > end) {
-            end = range.end;
-        }
-    }
-    if (first == last) {
-        if (this->count == MINIOS_MM_DTB_RANGE_LIMIT) {
-            return false;
-        }
-        for (auto i = this->count; i > first; --i) {
-            this->ranges[i] = this->ranges[i - 1];
-        }
-        ++this->count;
-    } else {
-        for (auto i = last; i < this->count; ++i) {
-            this->ranges[first + 1 + i - last] = this->ranges[i];
-        }
-        this->count -= last - first - 1;
-    }
-    this->ranges[first] = {start, end};
-    return true;
-}
-
-bool MemoryMap::exclude(paddr_t start, paddr_t end) {
-    if (start >= end) {
-        return false;
-    }
-    MemoryMap kept{};
-    for (usize i = 0; i < this->count; ++i) {
-        const auto range = this->ranges[i];
-        if (range.start < start && !kept.add(range.start, range.end < start ? range.end : start)) {
-            return false;
-        }
-        if (range.end > end && !kept.add(range.start > end ? range.start : end, range.end)) {
-            return false;
-        }
-    }
-    *this = kept;
-    return true;
-}
-
 namespace {
-constexpr u32 MINIOS_MM_DTB_HEADER_MAGIC = 0xd00dfeedU;
-constexpr u64 MINIOS_MM_DTB_PAGE_MASK = MINIOS_MM_PAGE_SIZE_BYTES - 1;
+
+using detail::Bytes;
+using detail::Property;
+using detail::read_be;
+using detail::Token;
+
+// 只识别启动时需要的根节点分支和属性。
+constexpr char MINIOS_MM_DTB_CPUS_NAME[] = "cpus";
+constexpr char MINIOS_MM_DTB_MEMORY_NAME[] = "memory";
+constexpr char MINIOS_MM_DTB_MEMORY_PREFIX[] = "memory@";
+constexpr char MINIOS_MM_DTB_RESERVED_NAME[] = "reserved-memory";
+constexpr char MINIOS_MM_DTB_ADDRESS_CELLS[] = "#address-cells";
+constexpr char MINIOS_MM_DTB_SIZE_CELLS[] = "#size-cells";
+constexpr char MINIOS_MM_DTB_REG_PROPERTY[] = "reg";
+constexpr char MINIOS_MM_DTB_STATUS_PROPERTY[] = "status";
+constexpr char MINIOS_MM_DTB_TYPE_PROPERTY[] = "device_type";
 constexpr char MINIOS_MM_DTB_DISABLED_STATUS[] = "disabled";
+constexpr char MINIOS_MM_DTB_CPU_TYPE[] = "cpu";
 
-// FDT 的 reg 属性可能只有 4 字节对齐，不能通过 u64* 解引用。
-u64 read_be(const u8* data, usize bytes) {
-    u64 value = 0;
-    for (usize i = 0; i < bytes; ++i) {
-        value = (value << 8) | data[i];
-    }
-    return value;
-}
+constexpr u64 MINIOS_MM_DTB_ROOT_DEPTH = 1;
+constexpr u64 MINIOS_MM_DTB_CHILD_DEPTH = MINIOS_MM_DTB_ROOT_DEPTH + 1;
+constexpr u64 MINIOS_MM_DTB_GRANDCHILD_DEPTH = MINIOS_MM_DTB_CHILD_DEPTH + 1;
+constexpr u64 MINIOS_MM_DTB_RESERVATION_BYTES = sizeof(u64) * 2;
+constexpr u64 MINIOS_MM_DTB_PAGE_MASK = MINIOS_MM_PAGE_SIZE_BYTES - 1;
 
-bool add_region(MemoryMap& map, u64 base, u64 size, bool reserved) {
-    if (size == 0) {
-        return true;
-    }
-    if (base >= arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT || size > arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT - base) {
-        return false;
-    }
-    const auto start = (base + (reserved ? 0 : MINIOS_MM_DTB_PAGE_MASK)) & ~MINIOS_MM_DTB_PAGE_MASK;
-    const auto end = (base + size + (reserved ? MINIOS_MM_DTB_PAGE_MASK : 0)) & ~MINIOS_MM_DTB_PAGE_MASK;
-    return start >= end || map.add(start, end);
-}
+enum class RegionKind {
+    MINIOS_MM_DTB_RAM_REGION,
+    MINIOS_MM_DTB_RESERVED_REGION,
+};
 
-bool terminated(const u8* text, const u8* end) {
-    for (auto* p = text; p < end; ++p) {
-        if (*p == 0) {
-            return true;
-        }
-    }
-    return false;
-}
+// 路径只跟踪根节点下的分支，更深的设备不继承内存节点的 reg 语义。
+enum class Branch {
+    MINIOS_MM_DTB_OTHER_BRANCH,
+    MINIOS_MM_DTB_MEMORY_BRANCH,
+    MINIOS_MM_DTB_RESERVED_BRANCH,
+    MINIOS_MM_DTB_CPUS_BRANCH,
+};
 
-bool equals(const char* name, const char* expected) {
-    const auto bytes = strlen(expected);
-    return strlen(name) == bytes && memcmp(name, expected, bytes) == 0;
-}
+struct NodePath {
+    u64 depth = 0;
+    Branch branch = Branch::MINIOS_MM_DTB_OTHER_BRANCH;
+
+    bool defines_cells() const;
+    bool is_region() const;
+    bool is_cpu() const;
+};
+
+struct CellLayout {
+    u64 address_bytes = sizeof(u64);
+    u64 size_bytes = sizeof(u32);
+};
+
+struct PendingRegion {
+    Bytes reg;
+    bool disabled = false;
+};
 
 struct Tree {
     SystemInfo& info;
     MemoryMap reserved{};
-    usize address_bytes = 8;
-    usize size_bytes = 4;
-    u32 depth = 0;
-    bool cpus = false;
-    bool memory = false;
-    bool reservations = false;
-    const u8* reg = nullptr;
-    usize reg_bytes = 0;
-    bool disabled = false;
-
-    void begin_node(const char* name) {
-        ++this->depth;
-        if (this->depth == 2) {
-            this->cpus = equals(name, "cpus");
-            this->memory = (strlen(name) >= 7 && memcmp(name, "memory@", 7) == 0) || equals(name, "memory");
-            this->reservations = equals(name, "reserved-memory");
-        }
-        if (this->in_region()) {
-            this->reg = nullptr;
-            this->disabled = false;
-        }
-    }
-
-    bool in_region() const { return (this->depth == 2 && this->memory) || (this->depth == 3 && this->reservations); }
-
-    bool end_node() {
-        if (this->depth == 0) {
-            return false;
-        }
-        if (this->in_region() && this->reg && !this->disabled) {
-            const auto stride = this->address_bytes + this->size_bytes;
-            if (this->reg_bytes % stride != 0) {
-                return false;
-            }
-            auto& map = this->memory ? this->info.usable : this->reserved;
-            for (usize i = 0; i < this->reg_bytes; i += stride) {
-                const auto* data = this->reg + i;
-                if (!add_region(map, read_be(data, this->address_bytes),
-                                read_be(data + this->address_bytes, this->size_bytes), this->reservations)) {
-                    return false;
-                }
-            }
-        }
-        --this->depth;
-        return true;
-    }
-
-    bool property(const char* name, const u8* value, usize bytes) {
-        const bool address = equals(name, "#address-cells");
-        if ((this->depth == 1 || (this->depth == 2 && this->reservations)) &&
-            (address || equals(name, "#size-cells"))) {
-            if (bytes != 4) {
-                return false;
-            }
-            const auto cells = read_be(value, 4);
-            auto& width = address ? this->address_bytes : this->size_bytes;
-            if ((cells != 1 && cells != 2) || (this->depth == 2 && width != cells * 4)) {
-                return false;
-            }
-            width = cells * 4;
-        } else if (this->in_region() && equals(name, "reg")) {
-            this->reg = value;
-            this->reg_bytes = bytes;
-        } else if (this->in_region() && equals(name, "status")) {
-            // status 的有效字节必须恰好覆盖完整字符串和终止符，不含对齐填充。
-            this->disabled = bytes == sizeof(MINIOS_MM_DTB_DISABLED_STATUS) &&
-                             memcmp(value, MINIOS_MM_DTB_DISABLED_STATUS, bytes) == 0;
-        } else if (this->cpus && this->depth == 3 && equals(name, "device_type") && bytes == 4 &&
-                   memcmp(value, "cpu", 4) == 0) {
-            ++this->info.cpu_count;
-        }
-        return true;
-    }
-
-    bool finish() {
-        auto& map = this->info.usable;
-        if (this->depth != 0 || map.count == 0) {
-            return false;
-        }
-        this->info.ram_base = map.ranges[0].start;
-        this->info.ram_end = map.ranges[map.count - 1].end;
-        for (usize i = 0; i < map.count; ++i) {
-            this->info.ram_size += map.ranges[i].end - map.ranges[i].start;
-        }
-        for (usize i = 0; i < this->reserved.count; ++i) {
-            const auto range = this->reserved.ranges[i];
-            if (!map.exclude(range.start, range.end)) {
-                return false;
-            }
-        }
-        return map.count != 0 && this->info.cpu_count != 0;
-    }
+    CellLayout cells{};
+    NodePath path{};
+    PendingRegion region{};
 };
 
-bool parse_nodes(Tree& tree, const u8* p, const u8* end, const u8* strings, usize strings_size) {
-    while (p <= end && end - p >= 4) {
-        const auto token = read_be(p, 4);
-        p += 4;
+// 名称和字符串属性都要连同终止符精确匹配。只对已知的 C 字符串调用 strlen。
+bool equals(Bytes text, const char* expected) {
+    const auto size = strlen(expected) + 1;
+    return text.size == size && memcmp(text.data, expected, size) == 0;
+}
+
+bool starts_with(Bytes name, const char* prefix) {
+    const auto length = strlen(prefix);
+    return name.size > length && memcmp(name.data, prefix, length) == 0;
+}
+
+Branch classify_branch(Bytes name) {
+    if (equals(name, MINIOS_MM_DTB_MEMORY_NAME) || starts_with(name, MINIOS_MM_DTB_MEMORY_PREFIX)) {
+        return Branch::MINIOS_MM_DTB_MEMORY_BRANCH;
+    }
+    if (equals(name, MINIOS_MM_DTB_RESERVED_NAME)) {
+        return Branch::MINIOS_MM_DTB_RESERVED_BRANCH;
+    }
+    if (equals(name, MINIOS_MM_DTB_CPUS_NAME)) {
+        return Branch::MINIOS_MM_DTB_CPUS_BRANCH;
+    }
+    return Branch::MINIOS_MM_DTB_OTHER_BRANCH;
+}
+
+bool NodePath::defines_cells() const {
+    if (this->depth == MINIOS_MM_DTB_ROOT_DEPTH) {
+        return true;
+    }
+    return this->depth == MINIOS_MM_DTB_CHILD_DEPTH && this->branch == Branch::MINIOS_MM_DTB_RESERVED_BRANCH;
+}
+
+bool NodePath::is_region() const {
+    if (this->branch == Branch::MINIOS_MM_DTB_MEMORY_BRANCH) {
+        return this->depth == MINIOS_MM_DTB_CHILD_DEPTH;
+    }
+    return this->depth == MINIOS_MM_DTB_GRANDCHILD_DEPTH && this->branch == Branch::MINIOS_MM_DTB_RESERVED_BRANCH;
+}
+
+bool NodePath::is_cpu() const {
+    return this->depth == MINIOS_MM_DTB_GRANDCHILD_DEPTH && this->branch == Branch::MINIOS_MM_DTB_CPUS_BRANCH;
+}
+
+void begin_node(Tree& tree, Bytes name) {
+    ++tree.path.depth;
+    if (tree.path.depth == MINIOS_MM_DTB_CHILD_DEPTH) {
+        tree.path.branch = classify_branch(name);
+    }
+    if (tree.path.is_region()) {
+        tree.region = {};
+    }
+}
+
+bool apply_cell_width(u64& width, Bytes value, bool at_root) {
+    if (value.size != sizeof(u32)) {
+        return false;
+    }
+    const auto bytes = read_be(value.data, value.size) * sizeof(u32);
+    if (bytes != sizeof(u32) && bytes != sizeof(u64)) {
+        return false;
+    }
+    // reserved-memory 必须沿用根节点的地址和长度格式。
+    if (!at_root) {
+        return bytes == width;
+    }
+    width = bytes;
+    return true;
+}
+
+bool apply_cell_property(Tree& tree, const Property& property) {
+    const bool at_root = tree.path.depth == MINIOS_MM_DTB_ROOT_DEPTH;
+    if (equals(property.name, MINIOS_MM_DTB_ADDRESS_CELLS)) {
+        return apply_cell_width(tree.cells.address_bytes, property.value, at_root);
+    }
+    if (equals(property.name, MINIOS_MM_DTB_SIZE_CELLS)) {
+        return apply_cell_width(tree.cells.size_bytes, property.value, at_root);
+    }
+    return true;
+}
+
+void record_region_property(PendingRegion& region, const Property& property) {
+    // status 可以出现在 reg 之后，离开节点时才决定是否接纳该段内存。
+    if (equals(property.name, MINIOS_MM_DTB_REG_PROPERTY)) {
+        region.reg = property.value;
+    } else if (equals(property.name, MINIOS_MM_DTB_STATUS_PROPERTY)) {
+        region.disabled = equals(property.value, MINIOS_MM_DTB_DISABLED_STATUS);
+    }
+}
+
+bool describes_cpu(const Property& property) {
+    return equals(property.name, MINIOS_MM_DTB_TYPE_PROPERTY) && equals(property.value, MINIOS_MM_DTB_CPU_TYPE);
+}
+
+bool apply_property(Tree& tree, const Property& property) {
+    if (tree.path.defines_cells()) {
+        return apply_cell_property(tree, property);
+    }
+    if (tree.path.is_region()) {
+        record_region_property(tree.region, property);
+        return true;
+    }
+    if (tree.path.is_cpu() && describes_cpu(property)) {
+        ++tree.info.cpu_count;
+    }
+    return true;
+}
+
+paddr_t page_floor(paddr_t address) {
+    return address & ~MINIOS_MM_DTB_PAGE_MASK;
+}
+
+paddr_t page_ceil(paddr_t address) {
+    return page_floor(address + MINIOS_MM_DTB_PAGE_MASK);
+}
+
+// 可用 RAM 只收完整页，保留区必须覆盖所有相交的页。
+bool add_region(Tree& tree, RegionKind kind, paddr_t base, u64 size_bytes) {
+    if (size_bytes == 0) {
+        return true;
+    }
+    if (base >= arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT) {
+        return false;
+    }
+    if (size_bytes > arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT - base) {
+        return false;
+    }
+
+    const auto end = base + size_bytes;
+    if (kind == RegionKind::MINIOS_MM_DTB_RESERVED_REGION) {
+        return tree.reserved.add(page_floor(base), page_ceil(end));
+    }
+
+    const auto start_page = page_ceil(base);
+    const auto end_page = page_floor(end);
+    if (start_page >= end_page) {
+        return true;
+    }
+    return tree.info.usable.add(start_page, end_page);
+}
+
+bool commit_region(Tree& tree) {
+    const auto& region = tree.region;
+    if (region.disabled || !region.reg.data) {
+        return true;
+    }
+    const auto stride = tree.cells.address_bytes + tree.cells.size_bytes;
+    if (region.reg.size % stride != 0) {
+        return false;
+    }
+
+    const bool reserved = tree.path.branch == Branch::MINIOS_MM_DTB_RESERVED_BRANCH;
+    const auto kind = reserved ? RegionKind::MINIOS_MM_DTB_RESERVED_REGION : RegionKind::MINIOS_MM_DTB_RAM_REGION;
+    for (u64 offset = 0; offset < region.reg.size; offset += stride) {
+        const auto* data = region.reg.data + offset;
+        const paddr_t base = read_be(data, tree.cells.address_bytes);
+        const u64 size = read_be(data + tree.cells.address_bytes, tree.cells.size_bytes);
+        if (!add_region(tree, kind, base, size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool end_node(Tree& tree) {
+    if (tree.path.depth == 0) {
+        return false;
+    }
+    if (tree.path.is_region()) {
+        if (!commit_region(tree)) {
+            return false;
+        }
+    }
+    --tree.path.depth;
+    return true;
+}
+
+// 结构块视图随读取向前移动，字符串块始终以原始起点为基准。
+bool parse_nodes(Tree& tree, Bytes& nodes, Bytes strings) {
+    Token token{};
+    while (detail::read_token(nodes, token)) {
         switch (token) {
-            case 1: {
-                if (!terminated(p, end)) {
+            case Token::MINIOS_MM_DTB_BEGIN_NODE: {
+                Bytes name;
+                if (!detail::read_node_name(nodes, name)) {
                     return false;
                 }
-                const auto* name = reinterpret_cast<const char*>(p);
-                const auto bytes = (strlen(name) + 4) & ~3ULL;
-                if (bytes > static_cast<usize>(end - p)) {
-                    return false;
-                }
-                tree.begin_node(name);
-                p += bytes;
+                begin_node(tree, name);
                 break;
             }
-            case 2: {
-                if (!tree.end_node()) {
+            case Token::MINIOS_MM_DTB_PROPERTY_TOKEN: {
+                Property property;
+                if (!detail::read_property(nodes, strings, property)) {
+                    return false;
+                }
+                if (!apply_property(tree, property)) {
                     return false;
                 }
                 break;
             }
-            case 3: {
-                if (end - p < 8) {
+            case Token::MINIOS_MM_DTB_END_NODE: {
+                if (!end_node(tree)) {
                     return false;
                 }
-                const auto bytes = read_be(p, 4);
-                const auto offset = read_be(p + 4, 4);
-                p += 8;
-                const auto padded = (bytes + 3) & ~3ULL;
-                if (offset >= strings_size || !terminated(strings + offset, strings + strings_size) ||
-                    padded > static_cast<usize>(end - p) ||
-                    !tree.property(reinterpret_cast<const char*>(strings + offset), p, bytes)) {
-                    return false;
-                }
-                p += padded;
                 break;
             }
-            case 4: {
+            case Token::MINIOS_MM_DTB_NOP_TOKEN: {
                 break;
             }
-            case 9: {
-                return tree.finish();
+            case Token::MINIOS_MM_DTB_END_TOKEN: {
+                return tree.path.depth == 0;
             }
             default: {
                 return false;
@@ -257,37 +288,72 @@ bool parse_nodes(Tree& tree, const u8* p, const u8* end, const u8* strings, usiz
     }
     return false;
 }
+
+bool reserve_firmware_memory(Tree& tree, Bytes table) {
+    // 独立保留表中的地址、长度固定为两个 64 位数，不受父节点的 cell 配置影响。
+    for (u64 offset = 0; offset + MINIOS_MM_DTB_RESERVATION_BYTES <= table.size;
+         offset += MINIOS_MM_DTB_RESERVATION_BYTES) {
+        const auto* entry = table.data + offset;
+        const paddr_t start = read_be(entry, sizeof(u64));
+        const u64 size = read_be(entry + sizeof(u64), sizeof(u64));
+        if (start == 0 && size == 0) {
+            return true;
+        }
+        if (!add_region(tree, RegionKind::MINIOS_MM_DTB_RESERVED_REGION, start, size)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool finish(Tree& tree) {
+    auto& info = tree.info;
+    auto& map = info.usable;
+    if (map.count == 0) {
+        return false;
+    }
+
+    // 先计算实际 RAM 容量。物理空洞不计入，固件占用的 RAM 仍计入。
+    info.ram_base = map.ranges[0].start;
+    info.ram_end = map.ranges[map.count - 1].end;
+    for (usize i = 0; i < map.count; ++i) {
+        info.ram_size += map.ranges[i].end - map.ranges[i].start;
+    }
+    for (usize i = 0; i < tree.reserved.count; ++i) {
+        const auto range = tree.reserved.ranges[i];
+        if (!map.exclude(range.start, range.end)) {
+            return false;
+        }
+    }
+    return map.count != 0 && info.cpu_count != 0;
+}
+
 }  // namespace
 
 SystemInfo parse(paddr_t dtb_pa) {
     SystemInfo info{};
-    if (!dtb_pa || dtb_pa > arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT - 40) {
+    if (dtb_pa == 0 || dtb_pa >= arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT) {
         return info;
     }
+
+    detail::Blob blob;
     const auto* base = arch::direct_ptr<const u8>(dtb_pa);
-    const auto bytes = read_be(base + 4, 4);
-    const auto nodes = read_be(base + 8, 4);
-    const auto strings = read_be(base + 12, 4);
-    auto reservations = read_be(base + 16, 4);
-    const auto strings_size = read_be(base + 32, 4);
-    const auto nodes_size = read_be(base + 36, 4);
-    Tree tree{info};
-    if (read_be(base, 4) != MINIOS_MM_DTB_HEADER_MAGIC || bytes < 40 || nodes + nodes_size > bytes ||
-        strings + strings_size > bytes || !add_region(tree.reserved, dtb_pa, bytes, true)) {
+    if (!detail::read_header(base, arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT - dtb_pa, blob)) {
         return info;
     }
-    // FDT 头中的独立保留表以两个 64 位零结束。
-    for (; reservations + 16 <= bytes; reservations += 16) {
-        const auto start = read_be(base + reservations, 8);
-        const auto size = read_be(base + reservations + 8, 8);
-        if (start == 0 && size == 0) {
-            info.valid = parse_nodes(tree, base + nodes, base + nodes + nodes_size, base + strings, strings_size);
-            break;
-        }
-        if (!add_region(tree.reserved, start, size, true)) {
-            break;
-        }
+
+    Tree tree{info};
+    if (!add_region(tree, RegionKind::MINIOS_MM_DTB_RESERVED_REGION, dtb_pa, blob.size_bytes)) {
+        return info;
     }
+    if (!reserve_firmware_memory(tree, blob.reservations)) {
+        return info;
+    }
+    if (!parse_nodes(tree, blob.nodes, blob.strings)) {
+        return info;
+    }
+    info.valid = finish(tree);
     return info;
 }
+
 }  // namespace mm::dtb

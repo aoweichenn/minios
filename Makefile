@@ -49,6 +49,8 @@ CXX_SRCS := \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
+	kernel/src/mm/memory_map.cpp \
+	kernel/src/mm/dtb_reader.cpp \
 	kernel/src/mm/dtb.cpp \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
@@ -132,7 +134,7 @@ tidy: compdb
 	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
 
 check-format:
-	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp)
+	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp kernel/include/*/detail/*.hpp user/include/*.hpp)
 
 format:
 	@find kernel -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +

@@ -62,7 +62,8 @@ class TestDtbParser(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         compiler = os.getenv("HOST_CXX", "clang++")
         command = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                   "-I", include, "-Ikernel/include", "kernel/src/mm/dtb.cpp",
+                   "-I", include, "-Ikernel/include", "kernel/src/mm/memory_map.cpp",
+                   "kernel/src/mm/dtb_reader.cpp", "kernel/src/mm/dtb.cpp",
                    "-x", "c++", "-", "-o", cls.driver]
         subprocess.run(command, cwd=root, input=MINIOS_TEST_DTB_DRIVER_SOURCE, text=True, check=True)
 
@@ -147,6 +148,22 @@ class TestDtbParser(unittest.TestCase):
                 struct.pack_into(">I", malformed, offset, 0xFFFFFFFF)
                 self.assertIsNone(self.parse(malformed))
         self.assertIsNone(self.parse(source[:-1] + b"x"))
+
+    def test_reserved_memory_cannot_redefine_parent_cells(self):
+        memory = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 4096)))
+        width = self.prop("#address-cells", struct.pack(">I", 1))
+        self.assertIsNone(self.parse(self.blob(self.node("reserved-memory", width) + memory)))
+
+    def test_ranges_at_capacity_and_split_failure(self):
+        pairs = b"".join(struct.pack(">QQ", 0x80000000 + i * 0x4000, 0x3000) for i in range(32))
+        memory = self.node("memory", self.prop("reg", pairs))
+        self.assertEqual(len(self.parse(self.blob(memory))) - 1, 32)
+        split = struct.pack(">QQ", 0x80001000, 0x1000)
+        self.assertIsNone(self.parse(self.blob(memory, reservations=split)))
+
+    def test_reject_region_crossing_direct_map_limit(self):
+        reg = self.prop("reg", struct.pack(">QQ", (128 << 30) - 4096, 8192))
+        self.assertIsNone(self.parse(self.blob(self.node("memory", reg))))
 
     def test_reject_invalid_cell_count_and_cpu_value(self):
         reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))

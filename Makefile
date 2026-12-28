@@ -119,7 +119,7 @@ check-headers:
 	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
 
 test-host:
-	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+	@$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
 
 check-layers:
 	@$(PYTHON) scripts/check_layers.py

@@ -70,6 +70,7 @@ bool MemoryMap::exclude(paddr_t start, paddr_t end) {
 namespace {
 constexpr u32 MINIOS_MM_DTB_HEADER_MAGIC = 0xd00dfeedU;
 constexpr u64 MINIOS_MM_DTB_PAGE_MASK = MINIOS_MM_PAGE_SIZE_BYTES - 1;
+constexpr char MINIOS_MM_DTB_DISABLED_STATUS[] = "disabled";
 
 // FDT 的 reg 属性可能只有 4 字节对齐，不能通过 u64* 解引用。
 u64 read_be(const u8* data, usize bytes) {
@@ -173,7 +174,9 @@ struct Tree {
             this->reg = value;
             this->reg_bytes = bytes;
         } else if (this->in_region() && equals(name, "status")) {
-            this->disabled = bytes >= 8 && memcmp(value, "disabled", 8) == 0;
+            // status 的有效字节必须恰好覆盖完整字符串和终止符，不含对齐填充。
+            this->disabled = bytes == sizeof(MINIOS_MM_DTB_DISABLED_STATUS) &&
+                             memcmp(value, MINIOS_MM_DTB_DISABLED_STATUS, bytes) == 0;
         } else if (this->cpus && this->depth == 3 && equals(name, "device_type") && bytes == 4 &&
                    memcmp(value, "cpu", 4) == 0) {
             ++this->info.cpu_count;

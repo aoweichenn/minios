@@ -1,0 +1,155 @@
+"""在宿主机上运行真正的 DTB 解析器。仅替换内核高半区的地址转换。"""
+
+import os
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+MINIOS_TEST_DTB_ADDRESS_STUB = r"""
+#pragma once
+#include <lib/types.hpp>
+
+namespace arch {
+constexpr paddr_t MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT = 128ULL << 30;
+extern const u8* blob;
+
+template<typename T>
+T* direct_ptr(paddr_t) {
+    return reinterpret_cast<T*>(blob);
+}
+}
+"""
+
+MINIOS_TEST_DTB_DRIVER_SOURCE = r"""
+#include <iostream>
+#include <iterator>
+#include <vector>
+
+#include <arch/address.hpp>
+#include <mm/dtb.hpp>
+
+const u8* arch::blob = nullptr;
+
+int main() {
+    constexpr paddr_t MINIOS_TEST_DTB_PHYSICAL_ADDRESS = 0x81000000;
+    const std::vector<u8> bytes(std::istreambuf_iterator<char>(std::cin), {});
+    arch::blob = bytes.data();
+    const auto info = mm::dtb::parse(MINIOS_TEST_DTB_PHYSICAL_ADDRESS);
+    if (!info.valid) {
+        std::cout << "invalid\n";
+        return 0;
+    }
+    std::cout << info.cpu_count << ' ' << info.ram_size << '\n';
+    for (usize i = 0; i < info.usable.count; ++i) {
+        const auto& range = info.usable.ranges[i];
+        std::cout << range.start << ' ' << range.end << '\n';
+    }
+}
+"""
+
+
+class TestDtbParser(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        include = Path(tmp.name)
+        (include / "arch").mkdir()
+        (include / "arch/address.hpp").write_text(MINIOS_TEST_DTB_ADDRESS_STUB)
+        cls.driver = include / "dtb"
+        root = Path(__file__).resolve().parents[1]
+        compiler = os.getenv("HOST_CXX", "clang++")
+        command = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                   "-I", include, "-Ikernel/include", "kernel/src/mm/dtb.cpp",
+                   "-x", "c++", "-", "-o", cls.driver]
+        subprocess.run(command, cwd=root, input=MINIOS_TEST_DTB_DRIVER_SOURCE, text=True, check=True)
+
+    def setUp(self):
+        self.names = bytearray()
+
+    @staticmethod
+    def aligned(data):
+        return data + bytes(-len(data) % 4)
+
+    def node(self, name, contents):
+        return struct.pack(">I", 1) + self.aligned(name.encode() + b"\0") + contents + struct.pack(">I", 2)
+
+    def prop(self, name, value):
+        offset = len(self.names)
+        self.names.extend(name.encode() + b"\0")
+        return struct.pack(">III", 3, len(value), offset) + self.aligned(value)
+
+    def blob(self, children, *, cpu=b"cpu\0", size_cells=2, reservations=b""):
+        config = self.prop("#address-cells", struct.pack(">I", 2))
+        config += self.prop("#size-cells", struct.pack(">I", size_cells))
+        cpu_node = self.node("cpu@0", self.prop("device_type", cpu))
+        root = self.node("", config + children + self.node("cpus", cpu_node))
+        nodes = root + struct.pack(">I", 9)
+        reserve = reservations + bytes(16)
+        start = 40 + len(reserve)
+        strings = start + len(nodes)
+        total = strings + len(self.names)
+        header = struct.pack(">10I", 0xD00DFEED, total, start, strings, 40, 17, 16, 0, len(self.names), len(nodes))
+        return header + reserve + nodes + self.names
+
+    def parse(self, blob):
+        result = subprocess.run([self.driver], input=blob, stdout=subprocess.PIPE, check=True, timeout=5)
+        if result.stdout == b"invalid\n":
+            return None
+        return [tuple(map(int, row.split())) for row in result.stdout.splitlines()]
+
+    def test_only_complete_disabled_string_skips_region(self):
+        reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))
+        active = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80002000, 4096)))
+        for status in (b"disabled\0", b"disabled-test\0", b"disabled", b"disable", b"disabled\0x"):
+            with self.subTest(status=status):
+                candidate = self.node("memory@80000000", reg + self.prop("status", status))
+                rows = self.parse(self.blob(candidate + active))
+                expected = 4096 if status == b"disabled\0" else 8192
+                self.assertEqual(rows[0], (1, expected))
+
+    def test_multiple_ranges_and_unaligned_reservations(self):
+        reg = struct.pack(">4Q", 0x80000000, 0x4000, 0x82000001, 0x2FFF)
+        memory = self.node("memory", self.prop("reg", reg))
+        firmware = self.node("fw", self.prop("reg", struct.pack(">QQ", 0x80002001, 1)))
+        reserved = self.node("reserved-memory", firmware)
+        table = struct.pack(">QQ", 0x80000FFF, 2)
+        self.assertEqual(self.parse(self.blob(reserved + memory, reservations=table)), [
+            (1, 0x6000), (0x80003000, 0x80004000), (0x82001000, 0x82003000),
+        ])
+
+    def test_64_bit_size_and_blob_exclusion(self):
+        memory = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 1 << 32)))
+        self.assertEqual(self.parse(self.blob(memory)), [
+            (1, 1 << 32), (0x80000000, 0x81000000), (0x81001000, 0x180000000),
+        ])
+
+    def test_single_size_cell_and_node_name(self):
+        reg = self.prop("reg", struct.pack(">QI", 0x80000000, 4096))
+        good = self.node("memory@80000000", reg)
+        self.assertEqual(self.parse(self.blob(good, size_cells=1))[0], (1, 4096))
+        self.assertIsNone(self.parse(self.blob(self.node("memory-test", reg), size_cells=1)))
+
+    def test_padding_cannot_complete_a_truncated_reg(self):
+        value = struct.pack(">QQ", 0x80000000, 4096)
+        self.assertIsNone(self.parse(self.blob(self.node("memory", self.prop("reg", value[:-1])))))
+
+    def test_reject_invalid_blocks_and_names(self):
+        memory = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 4096)))
+        source = self.blob(memory)
+        nodes = struct.unpack_from(">I", source, 8)[0]
+        first_name_offset = nodes + 8 + 8
+        for offset in (0, 8, 12, 16, 32, 36, first_name_offset):
+            with self.subTest(offset=offset):
+                malformed = bytearray(source)
+                struct.pack_into(">I", malformed, offset, 0xFFFFFFFF)
+                self.assertIsNone(self.parse(malformed))
+        self.assertIsNone(self.parse(source[:-1] + b"x"))
+
+    def test_reject_invalid_cell_count_and_cpu_value(self):
+        reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))
+        memory = self.node("memory", reg)
+        self.assertIsNone(self.parse(self.blob(memory, size_cells=3)))
+        self.assertIsNone(self.parse(self.blob(memory, cpu=b"cpu")))

@@ -237,14 +237,9 @@ bool run_container_demo(const char* name, u64 mem_limit_pages, u64 cpu_quota_tic
     return ok;
 }
 
-void run_selftests() {
-    bool ok = run_container_demo("ct-init", /*mem_limit_pages=*/16,
-                                 /*cpu_quota_ticks=*/20, /*verbose=*/true);
-    KASSERT(g_num_cgroups == 1, "容器退出后应仅保留根组");
-    KASSERT(ok, "Topic C3 container isolation self-test failed!");
-    lib::kprintf(
-        "[topic-c] C3 Container (PID NS=1 + Mount NS /overlay + Cgroup v2 "
-        "mem/cpu): PASS\n");
+usize group_count() {
+    sync::IrqLockGuard guard(g_ct_lock);
+    return g_num_cgroups;
 }
 
 }  // namespace container

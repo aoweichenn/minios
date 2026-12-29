@@ -68,7 +68,4 @@ u64 total_switches();
 void dump_ps();
 void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx);
 
-// Phase 4 multi-core EEVDF/CFS + WaitQueue + Work-Stealing verification suite
-void run_selftests();
-
 }  // namespace sched

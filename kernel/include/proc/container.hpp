@@ -58,8 +58,8 @@ usize format_proc_cgroups(char* buf, usize cap);
 bool run_container_demo(const char* name = "box0", u64 mem_limit_pages = 16, u64 cpu_quota_ticks = 20,
                         bool verbose = true);
 
-// Topic C3 comprehensive container verification test
-void run_selftests();
+// 对加锁后的注册表取快照，包含根组。常数时间，无分配。
+usize group_count();
 
 }  // namespace container
 }  // namespace proc

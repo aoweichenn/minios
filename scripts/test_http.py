@@ -86,8 +86,9 @@ def check_shell(vm, events, port):
         print(mode, "PASS" if ok else "FAIL", flush=True)
         failed += int(not ok)
 
-    run("httpd 8088")
-    for command, expected in (("curl http://127.0.0.1:8088/df", b"minifs v"),
+    for command, expected in (("httpd 8088", b"Listening on http://127.0.0.1:8088/"),
+                              ("httpd 8088", b"Already running on http://127.0.0.1:8088/"),
+                              ("curl http://127.0.0.1:8088/df", b"minifs v"),
                               ("curl -I http://127.0.0.1:8088/", b"HTTP/1.1 200 OK"),
                               ("curl http://127.0.0.1:8088/", b"Hello from minios")):
         log = run(command)

@@ -3,7 +3,6 @@
 #include <arch/sbi.hpp>
 #include <arch/timer.hpp>
 #include <lib/atomic.hpp>
-#include <lib/kprintf.hpp>
 #include <sched/sched.hpp>
 
 namespace arch::timer {
@@ -39,10 +38,7 @@ void on_tick() {
     // tick_do_timer_cpu)
     i64 self = static_cast<i64>(arch::current_cpu().cpu_index);
     if (self == g_timekeeper_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
-        u64 now = g_ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) + 1;
-        if (now <= 5) {
-            lib::kprintf("[timer] tick #%lu (time=%lu)\n", now, arch::read_time());
-        }
+        g_ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     }
 
     // Rearm this hart's next timer interrupt (also clears pending STIP)

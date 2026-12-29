@@ -124,6 +124,7 @@ struct PendingFin {
 };
 
 struct Socket {
+    NetworkRef network;
     i32 type = MINIOS_NET_SOCKET_STREAM_TYPE;
     bool bound = false;
     bool accepted_child = false;
@@ -226,6 +227,9 @@ bool matches_address(const Socket& s, u32 ip, u16 port) {
 bool port_busy_locked(const Socket& socket, SockAddr addr) {
     for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
         auto* const other = lib::container_of(node, &Socket::table_link);
+        if (other->network != socket.network) {
+            continue;
+        }
         if (other == &socket || other->type != socket.type) {
             continue;
         }
@@ -244,6 +248,12 @@ bool port_busy_locked(const Socket& socket, SockAddr addr) {
 }
 
 bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
+    auto* const network = socket.network.get();
+    if (network && addr.ip) {
+        if ((addr.ip >> 24) != 127) {
+            return false;
+        }
+    }
     sync::IrqLockGuard table(g_sock_table_lock);
     sync::IrqLockGuard guard(socket.lock);
     if (socket.bound) {
@@ -254,17 +264,21 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
             return false;
         }
     } else {
-        const auto start = g_ephemeral_port;
+        auto& cursor = network ? network->next_port : g_ephemeral_port;
+        if (!cursor) {
+            cursor = MINIOS_NET_SOCKET_EPHEMERAL_START;
+        }
+        const auto start = cursor;
         do {
-            addr.port = g_ephemeral_port++;
-            if (!g_ephemeral_port) {
-                g_ephemeral_port = MINIOS_NET_SOCKET_EPHEMERAL_START;
+            addr.port = cursor++;
+            if (!cursor) {
+                cursor = MINIOS_NET_SOCKET_EPHEMERAL_START;
             }
             if (!port_busy_locked(socket, addr)) {
                 break;
             }
             addr.port = 0;
-        } while (g_ephemeral_port != start);
+        } while (cursor != start);
         if (!addr.port) {
             return false;
         }
@@ -275,6 +289,9 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
 }
 
 bool bind_for_peer(Socket& socket, u32 peer) {
+    if (socket.network.get() && (peer >> 24) != 127) {
+        return false;
+    }
     const auto loopback = (peer >> 24) == 127 || peer == MINIOS_NET_IPV4_LOCAL_ADDR;
     return bind_local(socket, SockAddr{loopback ? MINIOS_NET_IPV4_LOOPBACK_ADDR : MINIOS_NET_IPV4_LOCAL_ADDR, 0}, true);
 }
@@ -419,8 +436,8 @@ u16 advertised_window_locked(const Socket* s) {
     return static_cast<u16>(s->rx->space());
 }
 
-bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags, u16 win,
-                      const void* payload = nullptr, usize payload_len = 0) {
+bool tcp_send_segment(const NetworkRef& network, u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags,
+                      u16 win, const void* payload = nullptr, usize payload_len = 0) {
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     if (payload_len > 0) {
         const auto simulate_loss = g_drop_next_tx_data.exchange(false);
@@ -435,6 +452,7 @@ bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, 
         return false;
     }
 
+    skb->network = network;
     // Include standard 4-byte MSS=1460 TCP option on SYN segments for real
     // Internet servers
     bool add_mss = ((flags & MINIOS_NET_TCP_SYN_MASK) != 0 && payload_len == 0);
@@ -530,7 +548,9 @@ bool drain_ooo_queue_locked(Socket* s) {
             usize taken = deliver_rx_bytes_locked(s, seg->data + skip, remain);
             if (taken > 0) {
                 delivered_any = true;
-                g_tcp_ooo_reassembled.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+                auto* const domain = s->network.get();
+                auto& counter = domain ? domain->ooo_reassembled : g_tcp_ooo_reassembled;
+                counter.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             }
         }
         delete seg;
@@ -681,7 +701,7 @@ void sock_fops_close(fs::File* f) {
     }
     if (queued) {
         // Loopback can synchronously deliver both FIN and its ACK.
-        tcp_send_segment(peer.ip, local_port, peer.port, seq, ack, MINIOS_NET_TCP_CLOSE_FLAGS, window);
+        tcp_send_segment(s->network, peer.ip, local_port, peer.port, seq, ack, MINIOS_NET_TCP_CLOSE_FLAGS, window);
         return;
     }
     unregister_socket(s);
@@ -735,6 +755,9 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
         sync::IrqLockGuard g(g_sock_table_lock);
         for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
             auto* const s = lib::container_of(node, &Socket::table_link);
+            if (s->network != skb->network) {
+                continue;
+            }
             if (s->type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
                 continue;
             }
@@ -809,7 +832,9 @@ bool decode_segment(u32 src_ip, u32 dst_ip, SkBuff* skb, IncomingSegment& segmen
 
     // Verify TCP pseudo-header checksum (RFC 793)
     if (l4_checksum(src_ip, dst_ip, MINIOS_NET_SOCKET_TCP_PROTOCOL, skb->data, skb->len()) != 0) {
-        g_tcp_bad_csum.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        auto* const domain = skb->network.get();
+        auto& counter = domain ? domain->bad_checksum : g_tcp_bad_csum;
+        counter.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 
         return false;
     }
@@ -832,7 +857,7 @@ bool decode_segment(u32 src_ip, u32 dst_ip, SkBuff* skb, IncomingSegment& segmen
     return true;
 }
 // 查表时已持有一个引用，离开全局锁后由调用者归还。
-ConnectionMatch match_connection(const IncomingSegment& segment, u32 dst_ip) {
+ConnectionMatch match_connection(const IncomingSegment& segment, u32 dst_ip, const NetworkRef& network) {
     const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
     Socket* exact = nullptr;
     Socket* listener = nullptr;
@@ -840,6 +865,9 @@ ConnectionMatch match_connection(const IncomingSegment& segment, u32 dst_ip) {
         sync::IrqLockGuard g(g_sock_table_lock);
         for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
             auto* const s = lib::container_of(node, &Socket::table_link);
+            if (s->network != network) {
+                continue;
+            }
             if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
                 continue;
             }
@@ -877,6 +905,7 @@ void accept_syn(Socket* listener, const IncomingSegment& segment) {
     if (!child) {
         return;
     }
+    child->network = listener->network;
     child->bound = true;
     child->accepted_child = true;
     child->local = listener->local;
@@ -903,8 +932,8 @@ void accept_syn(Socket* listener, const IncomingSegment& segment) {
 
         return;
     }
-    tcp_send_segment(src_ip, dport, sport, synack_seq, synack_ack, MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK,
-                     synack_win);
+    tcp_send_segment(listener->network, src_ip, dport, sport, synack_seq, synack_ack,
+                     MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK, synack_win);
     listener->poll_wq.wake_all(fs::MINIOS_FS_POLL_IN_MASK);
 
     return;
@@ -1009,7 +1038,9 @@ void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) 
                                     retry.pending = false;
                                 }
                             }
-                            g_tcp_fast_retrans.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+                            auto* const domain = exact->network.get();
+                            auto& counter = domain ? domain->fast_retrans : g_tcp_fast_retrans;
+                            counter.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
                         }
                     }
                 }
@@ -1068,11 +1099,12 @@ void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) 
     }
 
     if (retry.pending) {
-        tcp_send_segment(src_ip, dport, sport, retry.sequence, retry.ack, retry.flags, retry.window, retry.payload,
-                         retry.length);
+        tcp_send_segment(exact->network, src_ip, dport, sport, retry.sequence, retry.ack, retry.flags, retry.window,
+                         retry.payload, retry.length);
     }
     if (reply.pending) {
-        tcp_send_segment(src_ip, dport, sport, reply.sequence, reply.number, MINIOS_NET_TCP_ACK_MASK, reply.window);
+        tcp_send_segment(exact->network, src_ip, dport, sport, reply.sequence, reply.number, MINIOS_NET_TCP_ACK_MASK,
+                         reply.window);
     }
     if (wake_events != 0) {
         exact->poll_wq.wake_all(wake_events);
@@ -1085,7 +1117,7 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     if (!decode_segment(src_ip, dst_ip, packet.get(), segment)) {
         return;
     }
-    const auto match = match_connection(segment, dst_ip);
+    const auto match = match_connection(segment, dst_ip, skb->network);
     lib::ScopedOwner<Socket, sock_put> connection(match.socket);
     if (!connection) {
         return;
@@ -1101,6 +1133,7 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
 // every ~50 ms)
 void tcp_timer_tick() {
     struct PendingRetrans {
+        NetworkRef network;
         u32 dst_ip;
         u16 sport;
         u16 dport;
@@ -1183,6 +1216,7 @@ void tcp_timer_tick() {
                                          : (2 * MINIOS_NET_TCP_MSS_BYTES);
             s->congestion.cwnd = MINIOS_NET_TCP_MSS_BYTES;
 
+            pr.network = s->network;
             pr.dst_ip = s->peer.ip;
             pr.sport = s->local.port;
             pr.dport = s->peer.port;
@@ -1204,9 +1238,11 @@ void tcp_timer_tick() {
         sock_put(to_abort[i]);
     }
     for (usize i = 0; i < nbatch; ++i) {
-        g_tcp_rto_retrans.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        tcp_send_segment(batch[i].dst_ip, batch[i].sport, batch[i].dport, batch[i].seq, batch[i].ack, batch[i].flags,
-                         batch[i].win, batch[i].payload, batch[i].payload_len);
+        auto* const domain = batch[i].network.get();
+        auto& counter = domain ? domain->rto_retrans : g_tcp_rto_retrans;
+        counter.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        tcp_send_segment(batch[i].network, batch[i].dst_ip, batch[i].sport, batch[i].dport, batch[i].seq, batch[i].ack,
+                         batch[i].flags, batch[i].win, batch[i].payload, batch[i].payload_len);
         delete[] batch[i].payload;
     }
 }
@@ -1219,6 +1255,7 @@ void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u6
 }
 
 void dump_netstat() {
+    const NetworkRef network(sched::current()->pid_ns);
     sync::IrqLockGuard tg(g_sock_table_lock);
     fs::output::print(
         "Proto  Local Address          Peer Address           State        "
@@ -1226,6 +1263,9 @@ void dump_netstat() {
     usize cnt = 0;
     for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
         auto* const s = lib::container_of(node, &Socket::table_link);
+        if (s->network != network) {
+            continue;
+        }
         sync::IrqLockGuard guard(s->lock);
         char lip[20], pip[20], lbuf[28], pbuf[28];
         format_ipv4(s->local.ip, lip, sizeof(lip));
@@ -1252,6 +1292,7 @@ fs::File* sock_create(i32 sock_type) {
     if (!s) {
         return nullptr;
     }
+    s->network = NetworkRef(sched::current()->pid_ns);
     {
         sync::IrqLockGuard guard(g_sock_table_lock);
         g_sockets.push_back(&s->table_link);
@@ -1376,7 +1417,8 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
         }
     }
 
-    const auto transmitted = tcp_send_segment(peer.ip, lport, peer.port, syn_seq, 0, MINIOS_NET_TCP_SYN_MASK, win);
+    const auto transmitted =
+        tcp_send_segment(s->network, peer.ip, lport, peer.port, syn_seq, 0, MINIOS_NET_TCP_SYN_MASK, win);
     if (!transmitted) {
         sync::IrqLockGuard guard(s->lock);
         abort_connection_locked(*s);
@@ -1457,8 +1499,9 @@ isize sock_send(fs::File* sock_file, const void* buf, usize len) {
         }
 
         // The retransmission queue owns these bytes, including on first-send failure.
-        const auto transmitted = tcp_send_segment(
-            peer_ip, lport, rport, seq, ack, MINIOS_NET_TCP_PSH_MASK | MINIOS_NET_TCP_ACK_MASK, win, src + sent, chunk);
+        const auto transmitted =
+            tcp_send_segment(s->network, peer_ip, lport, rport, seq, ack,
+                             MINIOS_NET_TCP_PSH_MASK | MINIOS_NET_TCP_ACK_MASK, win, src + sent, chunk);
         sent += chunk;
         if (!transmitted) {
             break;
@@ -1485,8 +1528,8 @@ static isize read_stream(Socket& s, void* buf, usize len, bool timed) {
         }
     }
     if (update.pending) {
-        tcp_send_segment(peer.ip, local_port, peer.port, update.sequence, update.number, MINIOS_NET_TCP_ACK_MASK,
-                         update.window);
+        tcp_send_segment(s.network, peer.ip, local_port, peer.port, update.sequence, update.number,
+                         MINIOS_NET_TCP_ACK_MASK, update.window);
     }
     if (timed && !closed) {
         if (!got) {
@@ -1565,6 +1608,7 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
     if (!skb) {
         return -1;
     }
+    skb->network = s->network;
     if (!skb->put_bytes(buf, len)) {
         SkBuff::free(skb);
         return -1;
@@ -1679,6 +1723,7 @@ EnqueueResult simulate_connection(fs::File& file) {
         return EnqueueResult::MINIOS_NET_TEST_OUT_OF_MEMORY;
     }
     auto* const listener = static_cast<Socket*>(file.priv);
+    child->network = listener->network;
     const auto accepted = enqueue_child(listener, child);
     if (accepted) {
         return EnqueueResult::MINIOS_NET_TEST_CHILD_ACCEPTED;
@@ -1722,13 +1767,14 @@ bool send_reversed_pair(fs::File& file) {
         peer = socket.peer.port;
     }
     const auto sent =
-        tcp_send_segment(MINIOS_NET_IPV4_LOOPBACK_ADDR, local, peer, seq + first, ack, MINIOS_NET_TEST_DATA_FLAGS,
-                         MINIOS_NET_TEST_WINDOW_BYTES, MINIOS_NET_TEST_SECOND_DATA, second);
+        tcp_send_segment(socket.network, MINIOS_NET_IPV4_LOOPBACK_ADDR, local, peer, seq + first, ack,
+                         MINIOS_NET_TEST_DATA_FLAGS, MINIOS_NET_TEST_WINDOW_BYTES, MINIOS_NET_TEST_SECOND_DATA, second);
     if (!sent) {
         return false;
     }
-    return tcp_send_segment(MINIOS_NET_IPV4_LOOPBACK_ADDR, local, peer, seq, ack, MINIOS_NET_TEST_DATA_FLAGS,
-                            MINIOS_NET_TEST_WINDOW_BYTES, MINIOS_NET_TEST_FIRST_DATA, first);
+    return tcp_send_segment(socket.network, MINIOS_NET_IPV4_LOOPBACK_ADDR, local, peer, seq, ack,
+                            MINIOS_NET_TEST_DATA_FLAGS, MINIOS_NET_TEST_WINDOW_BYTES, MINIOS_NET_TEST_FIRST_DATA,
+                            first);
 }
 }  // namespace detail
 #endif

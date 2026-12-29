@@ -8,6 +8,7 @@
 #include <net/detail/dns.hpp>
 #include <net/detail/test_link.hpp>
 #include <net/net.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 #include <tests/boot.hpp>
@@ -141,7 +142,81 @@ static void test_stream_window() {
     sock_close(listener);
 }
 
+namespace {
+constexpr SockAddr MINIOS_TEST_CONTAINER_NET_ADDRESS{MINIOS_NET_IPV4_LOOPBACK_ADDR, 8123};
+
+fs::File* bind_test_socket(i32 type) {
+    auto* const socket = sock_create(type);
+    KASSERT(socket, "create isolated socket");
+    const auto bound = sock_bind(socket, MINIOS_TEST_CONTAINER_NET_ADDRESS);
+    KASSERT(bound, "socket port crossed namespace");
+    if (type == MINIOS_NET_SOCKET_STREAM_TYPE) {
+        const auto listening = sock_listen(socket, 2);
+        KASSERT(listening, "isolated listen");
+    }
+    return socket;
+}
+
+void private_network(void*) {
+    using namespace proc::container;
+    auto* const pid = create_pid_ns("net");
+    auto* const mount = create_mnt_ns("net", "/overlay");
+    auto* const group = create_cgroup("net", 128, 0);
+    KASSERT(pid && mount, "network namespaces");
+    KASSERT(group, "network group");
+    attach(*sched::current(), *pid, *mount, *group);
+    put_pid_ns(pid);
+    put_mnt_ns(mount);
+    destroy_cgroup(group);
+
+    auto* const rx = bind_test_socket(MINIOS_NET_SOCKET_DGRAM_TYPE);
+    auto* const tx = sock_create(MINIOS_NET_SOCKET_DGRAM_TYPE);
+    KASSERT(tx, "private sender");
+    const char byte = 'N';
+    const auto sent = sock_sendto(tx, &byte, 1, MINIOS_TEST_CONTAINER_NET_ADDRESS);
+    KASSERT(sent == 1, "private datagram");
+    char result = 0;
+    const auto received = sock_recvfrom(rx, &result, 1);
+    KASSERT(received == 1 && result == byte, "private UDP delivery");
+    const auto outside = sock_sendto(tx, &byte, 1, {MINIOS_NET_IPV4_GATEWAY_ADDR, 8123});
+    KASSERT(outside < 0, "container has no external interface");
+    sock_close(rx);
+    sock_close(tx);
+
+    auto* const listener = bind_test_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
+    auto* const client = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
+    const auto connected = sock_connect(client, MINIOS_TEST_CONTAINER_NET_ADDRESS);
+    KASSERT(connected, "private TCP connect");
+    auto* const server = sock_accept(listener);
+    KASSERT(server, "private TCP accept");
+    const auto written = sock_send(client, &byte, 1);
+    const auto read = sock_recv(server, &result, 1);
+    KASSERT(written == 1 && read == 1, "private TCP data");
+    sock_close(client);
+    sock_close(server);
+    sock_close(listener);
+    const auto rtt = ping(MINIOS_NET_IPV4_LOOPBACK_ADDR, 1, 50);
+    KASSERT(rtt >= 0, "private ICMP");
+}
+
+void test_network_namespaces() {
+    auto* const host_listener = bind_test_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
+    auto* const host_receiver = bind_test_socket(MINIOS_NET_SOCKET_DGRAM_TYPE);
+    auto* const worker = sched::kthread_create("ns-net", private_network);
+    KASSERT(worker, "network worker");
+    const auto code = sched::wait_pid(worker->pid);
+    KASSERT(!code, "network worker status");
+    const auto udp = host_receiver->fops->poll(host_receiver, nullptr);
+    const auto tcp = host_listener->fops->poll(host_listener, nullptr);
+    KASSERT(!((udp | tcp) & fs::MINIOS_FS_POLL_IN_MASK), "crossed network namespace");
+    sock_close(host_receiver);
+    sock_close(host_listener);
+    lib::kprintf("[phase7] private TCP UDP ICMP and host port reuse: PASS\n");
+}
+}  // namespace
+
 void check_network() {
+    test_network_namespaces();
     KASSERT(dns::valid_hostname("n-1.test."), "absolute DNS name");
     KASSERT(!dns::valid_hostname("-bad.test"), "leading hyphen");
     KASSERT(!dns::valid_hostname("bad-.test"), "trailing hyphen");

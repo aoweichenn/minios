@@ -4,8 +4,38 @@
 #include <lib/list.hpp>
 #include <lib/string.hpp>
 #include <lib/types.hpp>
+#include <proc/container.hpp>
 
 namespace net {
+
+// 宿主网络由空引用表示。数据包、重传批次和套接字分别固定自己的命名空间。
+// 复制及释放只更新原子引用计数，最后一个持有者负责释放，不依赖执行收发的当前线程。
+class NetworkRef {
+public:
+    NetworkRef() = default;
+    explicit NetworkRef(proc::PidNamespace* owner) : owner_(owner) {
+        if (owner) {
+            owner->refs.fetch_add(1);
+        }
+    }
+    NetworkRef(const NetworkRef& other) : NetworkRef(other.owner_) {}
+    NetworkRef& operator=(NetworkRef other) {
+        auto* const previous = this->owner_;
+        this->owner_ = other.owner_;
+        other.owner_ = previous;
+        return *this;
+    }
+    ~NetworkRef() {
+        if (this->owner_) {
+            proc::container::put_pid_ns(this->owner_);
+        }
+    }
+    proc::NetworkNamespace* get() const { return this->owner_ ? &this->owner_->network : nullptr; }
+    bool operator==(const NetworkRef&) const = default;
+
+private:
+    proc::PidNamespace* owner_ = nullptr;
+};
 
 // Network byte-order helpers (big-endian on wire, little-endian on RISC-V)
 constexpr u16 htons(u16 v) {
@@ -56,6 +86,7 @@ struct SkBuff {
     u8* tail = nullptr;
     lib::ListHead link{};
 
+    NetworkRef network;
     // Metadata populated while traversing stack layers
     u32 src_ip = 0;
     u32 dst_ip = 0;

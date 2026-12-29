@@ -85,6 +85,7 @@ sched::WaitQueueHead g_napi_wq;
 
 // Each call lends its stack record to the ICMP receiver until completion.
 struct PingRequest {
+    NetworkRef network;
     u32 peer;
     u16 sequence;
     u16 id;
@@ -96,9 +97,12 @@ sync::IrqSpinLock g_ping_lock;
 PingRequest* g_pings = nullptr;
 u16 g_next_ping_id = 1;
 
-void record_reply(u32 source, const IcmpHdr& hdr) {
+void record_reply(u32 source, const IcmpHdr& hdr, const NetworkRef& network) {
     sync::IrqLockGuard guard(g_ping_lock);
     for (auto* call = g_pings; call; call = call->next) {
+        if (call->network != network) {
+            continue;
+        }
         if (call->peer != source || call->id != ntohs(hdr.id)) {
             continue;
         }
@@ -233,7 +237,7 @@ void icmp_input(u32 src_ip, SkBuff* skb) {
         return;
     }
     if (hdr->type == 0) {
-        record_reply(src_ip, *hdr);
+        record_reply(src_ip, *hdr, skb->network);
     } else if (hdr->type == 8) {
         hdr->type = 0;
         hdr->checksum = 0;
@@ -504,6 +508,11 @@ void poll_rx() {
 }
 
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
+    auto* const domain = skb->network.get();
+    if (domain && (dst_ip >> 24) != 127) {
+        SkBuff::free(skb);
+        return false;
+    }
     bool is_loopback = ((dst_ip >> 24) == 127) || (dst_ip == MINIOS_NET_IPV4_LOCAL_ADDR);
     u32 src_ip = is_loopback ? MINIOS_NET_IPV4_LOOPBACK_ADDR : MINIOS_NET_IPV4_LOCAL_ADDR;
 
@@ -525,6 +534,12 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     ip->dst_ip = htonl(dst_ip);
     ip->checksum = htons(inet_checksum(ip, sizeof(Ipv4Hdr)));
 
+    if (domain) {
+        domain->packets.fetch_add(1);
+        domain->bytes.fetch_add(skb->len());
+        ipv4_input(skb);
+        return true;
+    }
     if (is_loopback) {
         g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -572,7 +587,8 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
     hdr->type = 8;  // Echo Request
     hdr->code = 0;
     hdr->checksum = 0;
-    PingRequest request{dst_ip, seq, 0};
+    skb->network = NetworkRef(sched::current()->pid_ns);
+    PingRequest request{skb->network, dst_ip, seq, 0};
     {
         sync::IrqLockGuard guard(g_ping_lock);
         request.id = g_next_ping_id++;
@@ -607,6 +623,18 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
 
 NetStats get_stats() {
     NetStats st{};
+    const NetworkRef network(sched::current()->pid_ns);
+    if (auto* const domain = network.get()) {
+        st.rx_packets = domain->packets.load();
+        st.tx_packets = st.rx_packets;
+        st.rx_bytes = domain->bytes.load();
+        st.tx_bytes = st.rx_bytes;
+        st.tcp_rto_retrans = domain->rto_retrans.load();
+        st.tcp_fast_retrans = domain->fast_retrans.load();
+        st.tcp_ooo_reassembled = domain->ooo_reassembled.load();
+        st.tcp_bad_checksum = domain->bad_checksum.load();
+        return st;
+    }
     st.rx_packets = g_rx_packets.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     st.rx_bytes = g_rx_bytes.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     st.tx_packets = g_tx_packets.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -622,6 +650,10 @@ void dump_ifconfig() {
     fs::output::print("lo: flags=UP,LOOPBACK  mtu 65536\n");
     fs::output::print("    inet 127.0.0.1  netmask 255.0.0.0\n\n");
 
+    if (sched::current()->pid_ns) {
+        fs::output::print("    RX/TX packets %lu bytes %lu\n", st.rx_packets, st.rx_bytes);
+        return;
+    }
     fs::output::print("eth0: flags=%s  mtu 1500  (VirtIO-Net PLIC IRQ %u, NAPI)\n",
                       drivers::virtio_net::is_available() ? "UP,BROADCAST,RUNNING" : "DOWN",
                       drivers::virtio_net::irq_num());
@@ -640,6 +672,10 @@ void dump_ifconfig() {
 }
 
 void dump_arp() {
+    if (sched::current()->pid_ns) {
+        fs::output::print("(no ARP on loopback)\n");
+        return;
+    }
     sync::IrqLockGuard g(g_arp_lock);
     fs::output::print("Address          HWaddress           Iface\n");
     usize count = 0;

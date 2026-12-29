@@ -13,8 +13,20 @@ struct Task;
 }
 namespace proc {
 
+// 本课程为每个 PID 命名空间配一个仅含回环接口的网络。端口游标由套接字表锁保护。
+struct NetworkNamespace {
+    u16 next_port = 0;
+    lib::Atomic<u64> packets{0};
+    lib::Atomic<u64> bytes{0};
+    lib::Atomic<u64> rto_retrans{0};
+    lib::Atomic<u64> fast_retrans{0};
+    lib::Atomic<u64> ooo_reassembled{0};
+    lib::Atomic<u64> bad_checksum{0};
+};
+
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
+    NetworkNamespace network;
     lib::Atomic<u32> refs{1};
     char name[32]{};
     PidNamespace* parent = nullptr;

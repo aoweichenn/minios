@@ -6,6 +6,65 @@
 #include <sched/sched.hpp>
 
 namespace io {
+struct BufferRef::Storage {
+    lib::Atomic<u32> refs{1};
+    u8* data = nullptr;
+    usize size = 0;
+    ~Storage() { delete[] this->data; }
+};
+
+BufferRef::BufferRef(usize bytes) {
+    if (!bytes || bytes > static_cast<usize>(INTPTR_MAX)) {
+        return;
+    }
+    auto* const storage = new Storage();
+    if (!storage) {
+        return;
+    }
+    storage->data = new u8[bytes]{};
+    if (!storage->data) {
+        delete storage;
+        return;
+    }
+    storage->size = bytes;
+    this->storage_ = storage;
+}
+BufferRef::BufferRef(const BufferRef& other) : storage_(other.storage_) {
+    if (this->storage_) {
+        this->storage_->refs.fetch_add(1);
+    }
+}
+BufferRef& BufferRef::operator=(BufferRef other) {
+    auto* const old = this->storage_;
+    this->storage_ = other.storage_;
+    other.storage_ = old;
+    return *this;
+}
+BufferRef::~BufferRef() {
+    if (!this->storage_) {
+        return;
+    }
+    const auto previous = this->storage_->refs.fetch_sub(1);
+    if (previous == 1) {
+        delete this->storage_;
+    }
+}
+
+u8* BufferRef::data() const {
+    return this->storage_ ? this->storage_->data : nullptr;
+}
+
+bool BufferRef::covers(const void* address, usize bytes) const {
+    if (!this->storage_ || bytes > this->storage_->size) {
+        return false;
+    }
+    const auto start = reinterpret_cast<usize>(this->storage_->data);
+    const auto at = reinterpret_cast<usize>(address);
+    if (at < start) {
+        return false;
+    }
+    return at - start <= this->storage_->size - bytes;
+}
 
 namespace {
 
@@ -15,59 +74,59 @@ void push_cqe(IoUring* ring, u64 user_data, i64 res, u32 flags = 0) {
     ring->cq_tail.store(tail + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
+i64 transfer(const Sqe& sqe, void* buffer, usize bytes) {
+    const auto reading = sqe.opcode == MINIOS_IO_URING_READ_OP || sqe.opcode == MINIOS_IO_URING_READ_FIXED_OP;
+    if (reading) {
+        return fs::read(sqe.file, buffer, bytes);
+    }
+    return fs::write(sqe.file, buffer, bytes);
+}
+
 i64 execute_sqe(IoUring* ring, const Sqe& sqe) {
-    switch (sqe.opcode) {
-        case MINIOS_IO_URING_NOP_OP: {
-            return 0;
-        }
-        case MINIOS_IO_URING_READ_OP: {
-            if (!sqe.file) {
-                return -1;
-            }
-            if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
-                sqe.file->offset = sqe.offset;
-            }
-            return static_cast<i64>(fs::read(sqe.file, sqe.buf, sqe.len));
-        }
-        case MINIOS_IO_URING_WRITE_OP: {
-            if (!sqe.file) {
-                return -1;
-            }
-            if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
-                sqe.file->offset = sqe.offset;
-            }
-            return static_cast<i64>(fs::write(sqe.file, sqe.buf, sqe.len));
-        }
-        case MINIOS_IO_URING_READ_FIXED_OP: {
-            [[fallthrough]];
-        }
-        case MINIOS_IO_URING_WRITE_FIXED_OP: {
-            if (!sqe.file) {
-                return -1;
-            }
-            const auto* buffer = ring->buffers.lookup(sqe.buf_index);
-            if (!buffer) {
-                return -1;
-            }
-            const auto bytes = sqe.len < buffer->len ? sqe.len : buffer->len;
-            if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
-                sqe.file->offset = sqe.offset;
-            }
-            if (sqe.opcode == MINIOS_IO_URING_READ_FIXED_OP) {
-                return fs::read(sqe.file, buffer->base, bytes);
-            }
-            return fs::write(sqe.file, buffer->base, bytes);
-        }
-        case MINIOS_IO_URING_FSYNC_OP: {
-            if (!sqe.file) {
-                return -1;
-            }
-            return fs::fsync(sqe.file) ? 0 : -1;
-        }
-        default: {
+    if (sqe.opcode == MINIOS_IO_URING_NOP_OP) {
+        return 0;
+    }
+    if (!sqe.file) {
+        return -1;
+    }
+    if (sqe.opcode == MINIOS_IO_URING_FSYNC_OP) {
+        const auto synced = fs::fsync(sqe.file);
+        return synced ? 0 : -1;
+    }
+
+    auto* data = sqe.buf;
+    auto bytes = sqe.len;
+    if (sqe.opcode == MINIOS_IO_URING_READ_FIXED_OP || sqe.opcode == MINIOS_IO_URING_WRITE_FIXED_OP) {
+        const auto* buffer = ring->buffers.lookup(sqe.buf_index);
+        if (!buffer) {
             return -1;
         }
+        data = buffer->base;
+        if (bytes > buffer->len) {
+            bytes = buffer->len;
+        }
+    } else if (sqe.opcode != MINIOS_IO_URING_READ_OP && sqe.opcode != MINIOS_IO_URING_WRITE_OP) {
+        return -1;
     }
+    if (bytes && !data) {
+        return -1;
+    }
+    if (sqe.file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        // 管道可能睡眠，不能持有位置锁。
+        if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
+            return -1;
+        }
+        return transfer(sqe, data, bytes);
+    }
+    sync::IrqLockGuard position(sqe.file->position_lock);
+    if (sqe.offset == MINIOS_IO_URING_CURRENT_OFFSET) {
+        return transfer(sqe, data, bytes);
+    }
+    const auto saved = sqe.file->offset;
+    sqe.file->offset = sqe.offset;
+    const auto result = transfer(sqe, data, bytes);
+    sqe.file->offset = saved;
+    return result;
 }
 
 u32 process_sq(IoUring* ring) {
@@ -84,15 +143,21 @@ u32 process_sq(IoUring* ring) {
             break;
         }
 
-        Sqe sqe = ring->sqes[head & (ring->sq_entries - 1)];
+        auto& sqe = ring->sqes[head & (ring->sq_entries - 1)];
 
-        i64 res = cancel_chain ? MINIOS_IO_URING_CANCELED_ERROR : execute_sqe(ring, sqe);
+        auto res = MINIOS_IO_URING_CANCELED_ERROR;
+        if (!cancel_chain) {
+            res = execute_sqe(ring, sqe);
+        }
+        const auto flags = sqe.flags;
+        fs::file_put(sqe.file);
+        sqe.owner = BufferRef{};
         push_cqe(ring, sqe.user_data, res);
         // 完成项先发布，之后才归还 SQ 槽。注册线程看到 SQ 为空时，执行者已不再借用原表。
         ring->sq_head.store(head + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         ++processed;
 
-        if (sqe.flags & MINIOS_IO_URING_LINK_MASK) {
+        if (flags & MINIOS_IO_URING_LINK_MASK) {
             if (res < 0) {
                 cancel_chain = true;
             }
@@ -121,6 +186,14 @@ bool IoUring::submit_sqe(const Sqe& sqe) {
     if (tail - head >= this->sq_entries) {
         return false;  // SQ full
     }
+    const auto ordinary = sqe.opcode == MINIOS_IO_URING_READ_OP || sqe.opcode == MINIOS_IO_URING_WRITE_OP;
+    if (ordinary && sqe.len) {
+        const auto needs_owner = this->sqpoll_enabled || sqe.owner.data();
+        if (needs_owner && !sqe.owner.covers(sqe.buf, sqe.len)) {
+            return false;
+        }
+    }
+    fs::file_get(sqe.file);
     this->sqes[tail & (this->sq_entries - 1)] = sqe;
     this->sq_tail.store(tail + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return true;
@@ -143,6 +216,10 @@ u32 IoUring::cq_ready() const {
 }
 
 IoUring::~IoUring() {
+    const auto tail = this->sq_tail.load();
+    for (auto at = this->sq_head.load(); at != tail; ++at) {
+        fs::file_put(this->sqes[at & (this->sq_entries - 1)].file);
+    }
     delete[] this->sqes;
     delete[] this->cqes;
 }
@@ -180,7 +257,7 @@ IoUring* uring_setup(u32 flags, u32 entries) {
     return ring;
 }
 
-bool RegisteredBuffers::replace(const FixedBuffer* bufs, usize count) {
+bool RegisteredBuffers::replace(const FixedBuffer* bufs, usize count, bool background) {
     if (!bufs) {
         return false;
     }
@@ -191,12 +268,18 @@ bool RegisteredBuffers::replace(const FixedBuffer* bufs, usize count) {
         if (!bufs[i].base || bufs[i].len == 0) {
             return false;
         }
+        const auto needs_owner = background || bufs[i].owner.data();
+        if (needs_owner && !bufs[i].owner.covers(bufs[i].base, bufs[i].len)) {
+            return false;
+        }
     }
     auto* const copy = new FixedBuffer[count];
     if (!copy) {
         return false;
     }
-    memcpy(copy, bufs, count * sizeof(FixedBuffer));
+    for (usize i = 0; i < count; ++i) {
+        copy[i] = bufs[i];
+    }
     delete[] this->entries_;
     this->entries_ = copy;
     this->size_ = count;
@@ -214,7 +297,7 @@ bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count)
     if (ring->cq_ready() != 0) {
         return false;
     }
-    return ring->buffers.replace(bufs, count);
+    return ring->buffers.replace(bufs, count, ring->sqpoll_enabled);
 }
 
 u32 uring_enter(IoUring* ring, u32 min_complete) {

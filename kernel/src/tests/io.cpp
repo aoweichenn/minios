@@ -88,7 +88,11 @@ void check_io() {
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, nullptr, rbuf, 4, 0, 4}), "");
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_NOP_OP, 0, nullptr, nullptr, 0, 0, 5}), "");
 
+        KASSERT(f->refcount.load() == 3, "pending requests must pin the file");
+        f->offset = 7;
         u32 n = uring_enter(ring, 5);
+        KASSERT(f->refcount.load() == 1 && f->offset == 7, "positioned I/O changed file position");
+
         KASSERT(n == 5, "uring_enter should process 5 SQEs");
 
         Cqe c{};
@@ -109,8 +113,11 @@ void check_io() {
         KASSERT(c.user_data == 5, "CQE #5 expected ECANCELED");
         KASSERT(c.res == MINIOS_IO_URING_CANCELED_ERROR, "CQE #5 expected ECANCELED");
 
-        fs::close(f);
+        const auto queued = ring->submit_sqe(Sqe{MINIOS_IO_URING_FSYNC_OP, 0, f});
+        KASSERT(queued && f->refcount.load() == 2, "queued file pin");
         uring_destroy(ring);
+        KASSERT(f->refcount.load() == 1, "destroy retained pending file");
+        fs::close(f);
         lib::kprintf("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS\n");
     }
 
@@ -126,15 +133,24 @@ void check_io() {
         KASSERT(fs::create_pipe(pr, pw), "uring pipe failed");
 
         const char* msg = "sqpoll-zero-syscall!";
-        char out[64]{};
-
-        // Push directly into shared SQ ring — NEVER call uring_enter()!
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, const_cast<char*>(msg),
-                                     strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 100}),
-                "");
-        KASSERT(ring->submit_sqe(
-                    Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101}),
-                "");
+        BufferRef out(64);
+        KASSERT(out.data(), "SQPOLL output allocation");
+        const auto borrowed = ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out.data(), strlen(msg)});
+        KASSERT(!borrowed, "background worker accepted borrowed buffer");
+        {
+            BufferRef input(strlen(msg));
+            KASSERT(input.data(), "SQPOLL input allocation");
+            memcpy(input.data(), msg, strlen(msg));
+            const auto sent =
+                ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, input.data(), strlen(msg),
+                                     MINIOS_IO_URING_CURRENT_OFFSET, 100, 0, input});
+            KASSERT(sent, "submit owned write");
+        }
+        const auto queued = ring->submit_sqe(
+            Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out.data(), strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101, 0, out});
+        KASSERT(queued, "submit owned read");
+        fs::close(pr);
+        fs::close(pw);
 
         // Reap CQEs directly from lock-free CQ ring once SQPOLL thread
         // completes them!
@@ -149,10 +165,8 @@ void check_io() {
         KASSERT(ring->peek_cqe(c2), "SQPOLL CQE #2 mismatch");
         KASSERT(c2.user_data == 101, "SQPOLL CQE #2 mismatch");
         KASSERT(c2.res == static_cast<i64>(strlen(msg)), "SQPOLL CQE #2 mismatch");
-        KASSERT(strcmp(out, msg) == 0, "SQPOLL async pipe payload mismatch");
+        KASSERT(memcmp(out.data(), msg, strlen(msg)) == 0, "SQPOLL async pipe payload mismatch");
 
-        fs::close(pr);
-        fs::close(pw);
         uring_destroy(ring);
         lib::kprintf("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS\n");
     }

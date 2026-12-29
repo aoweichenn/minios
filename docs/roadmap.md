@@ -43,7 +43,7 @@
 - [x] **Phase 7：网络协议栈与 BSD Socket**
   - **实现内容**：极简 VirtIO-Net 薄壳驱动、类 Linux `sk_buff` 零拷贝缓冲区、Ethernet / ARP / IPv4 / ICMP (`ping` 通宿主机)、UDP、核心 TCP 状态机（三次握手/滑动窗口/超时重传/四次挥手）、BSD Socket 接入 VFS `FileOps`。
   - **对应 Linux 源码**：`include/linux/skbuff.h`、`net/ipv4/ip_input.c`、`net/ipv4/tcp_input.c`、`net/socket.c`。
-- [x] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
+- [x] **Phase 8：事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
 - [x] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
@@ -66,7 +66,7 @@
 - [x] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
   - `lowerdir` + `upperdir` + Copy-Up + Whiteout（`kernel/src/fs/overlayfs.cpp`）；`O_DIRECT` 零缓存污染直通读写 + Page Cache `1 -> 2 -> 4` 页自适应顺序预读窗口（`kernel/src/fs/page_cache.cpp`, `kernel/src/fs/vfs.cpp`）。
 
-### 专题 B：现代内存管理深水区
+### 专题 B：内存回收与缺页实验
 - [x] **B1. 反向映射 (`rmap`) + 双链表 LRU 页面回收 + zswap/Swap & OOM Killer**（前置：Phase 5 + 6B | 对标 `mm/vmscan.c`, `mm/rmap.c`, `mm/oom_kill.c`）
   - 物理页反向映射 `rmap`、Active/Inactive 双链表硬件 `MINIOS_MM_PTE_ACCESSED_MASK` 老化、Sv39 `MINIOS_MM_PTE_SWAP_MASK` + RLE `zswap` 压缩换出/无损换入、水位线 (`min/low/high`) 与 `oom_badness` 评分 + `SIGKILL (-9)`（`kernel/src/mm/vmscan.cpp`, `kernel/src/mm/vma.cpp`）。
 - [x] **B2. Sv39 2MiB 大页 (HugePage) + 拆分 + `mprotect`/`brk` + `mm_cpumask` 定向 TLB Shootdown**（前置：Phase 2 + 5 | 对标 `mm/huge_memory.c`, `arch/riscv/mm/tlbflush.c`）
@@ -75,18 +75,18 @@
   - 前后 16B Redzone (`0xCC`/`0xBB`) 拦截堆越界、64 槽 FIFO 隔离区 (`0x6B` 毒化) 拦截 UAF、Header Magic 拦截 Double-Free，及 `/proc/vmstat` 与 U-Mode `vmstat` 命令（`kernel/src/mm/kasan.cpp`, `kernel/src/fs/procfs.cpp`, `user/src/ush.cpp`）。
 
 ### 专题 C：多核高并发、调度与容器隔离深水区
-- [x] **C1. 完整 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
+- [x] **C1. 教学版 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
   - Per-CPU RunQueue 加权 `avg_vruntime` + `lag >= 0` 资格判定 + 最早 `vdeadline` 调度（`kernel/src/sched/sched.cpp`）；`sync::PiMutex` 动态提升低优先级持锁者权重防止优先级反转并在解锁后还原 `base_weight`（`kernel/src/sync/pi_mutex.cpp`）。
 - [x] **C2. MCS 队列自旋锁 + `percpu_counter` + 无锁 MPMC Ring + 多核争用 Benchmark**（前置：Phase 3 | 对标 `kernel/locking/qspinlock.c`, `lib/percpu_counter.c`）
   - 64B 缓存行对齐 `sync::McsSpinLock` 本地自旋队列锁、Vyukov 有界无锁 `sync::MpmcRing`（显式 C++20 `Acquire`/`Release` 内存序）与多核实测对比（`kernel/include/sync/mcs_lock.hpp`, `mpmc_ring.hpp`, `kernel/src/arch/riscv64/smp.cpp`）。
-- [x] **C3. 轻量级容器内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
+- [x] **C3. 容器机制演示内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
   - `PidNamespace`（容器内 `ns_pid = 1` vs 宿主机全局 PID）、`MountNamespace` (`/overlay` 独立可写层)、`Cgroup` v2 (`memory.max` + `cpu.max` 强制限额)、`/proc/cgroups` 与 U-Mode Shell `run_container` 命令（`kernel/src/proc/container.cpp`）。
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
 - [x] **D1. TCP 拥塞控制（慢启动/Reno + RTO/OOO）+ `sendfile()` 零拷贝发送 + 公网 DNS/HTTP**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
-  - 完整可靠 TCP（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 零拷贝 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns.cpp`, `dns_wire.cpp`, `http.cpp`, `kernel/src/fs/epoll.cpp`）。
-- [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
-  - 共享无锁 SQ/CQ 环、`IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 零系统调用内核轮询线程、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
+  - TCP 可靠传输子集（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 绕过用户缓冲区的 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns.cpp`, `dns_wire.cpp`, `http.cpp`, `kernel/src/fs/epoll.cpp`）。
+- [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 减少提交系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
+  - 共享无锁 SQ/CQ 环、`IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 减少提交系统调用内核轮询线程、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
 - [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`, `kernel/trace/bpf_trace.c`）
   - 静态 DAG 安全验证器（拒绝循环/未初始化寄存器）+ 延迟直方图 BPF Map + 动态挂载到 `VfsRead` 等内核 Tracepoint 实时采集（`kernel/src/bpf/minibpf.cpp`, `kernel/src/fs/vfs.cpp`）。
 

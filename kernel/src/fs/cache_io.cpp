@@ -31,7 +31,7 @@ isize pc_file_read(File* file, void* buf, usize len) {
     const auto direct = (file->flags & MINIOS_FS_OPEN_DIRECT_MASK) != 0;
     const auto can_read_page = ino->iops && ino->iops->read_page;
     if (direct && can_read_page) {
-        paddr_t tmp_pa = mm::buddy::alloc_page(/*zeroed=*/true);
+        paddr_t tmp_pa = mm::buddy::alloc_kernel_pages();
         if (tmp_pa == 0) {
             return -1;
         }

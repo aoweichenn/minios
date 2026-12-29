@@ -7,6 +7,7 @@
 #include <mm/detail/page_plan.hpp>
 #include <mm/page.hpp>
 #include <proc/container.hpp>
+#include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
 namespace mm::buddy {
@@ -164,6 +165,14 @@ paddr_t alloc_pages(usize order, bool zeroed) {
 }
 
 paddr_t alloc_kernel_pages(usize order, bool zeroed) {
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    if (auto* const task = sched::current()) {
+        const auto reject = task->page_fault.reject();
+        if (reject) {
+            return 0;
+        }
+    }
+#endif
     if (order > MINIOS_MM_BUDDY_MAX_ORDER) {
         return 0;
     }

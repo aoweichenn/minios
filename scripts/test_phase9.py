@@ -7,6 +7,7 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
     ("[limits] BPF 4096: PASS", "BPF 4096"),
     ("[limits] SQ 32768 CQ 65536 + backpressure: PASS", "SQ 32768 CQ 65536 + backpressure"),
     ("[limits] fixed buffers 16384: PASS", "fixed buffers 16384"),
+    ("[phase9] allocation failures + kernel charge rollback: PASS", "allocation failure rollback"),
     ("[phase9] io_uring MPMC + blocked cancel + destroy: PASS", "io_uring MPMC and cancellation"),
     ("[phase9] io_uring SQ/CQ batch & IOSQE_IO_LINK: PASS", "io_uring SQ/CQ batch & IO_LINK"),
     ("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS", "io_uring SQPOLL zero-syscall async I/O"),

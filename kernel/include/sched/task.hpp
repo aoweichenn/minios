@@ -117,6 +117,21 @@ struct Task {
     proc::MountNamespace* mnt_ns = nullptr;
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    // 只影响设置计数的任务，迁核后继续计数，不消耗其他核的分配机会。
+    struct AllocationFault {
+        u32 remaining = 0;
+        bool reject() {
+            if (!this->remaining) {
+                return false;
+            }
+            --this->remaining;
+            return !this->remaining;
+        }
+    };
+    AllocationFault heap_fault;
+    AllocationFault page_fault;
+#endif
     i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
     lib::Atomic<bool> io_canceled{false};  // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};

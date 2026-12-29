@@ -212,7 +212,7 @@ bool create_pipe(File*& out_read, File*& out_write) {
     if (!buffer) {
         return false;
     }
-    const auto pa = mm::buddy::alloc_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
+    const auto pa = mm::buddy::alloc_kernel_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
     if (!pa) {
         return false;
     }

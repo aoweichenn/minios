@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
 
@@ -137,6 +138,37 @@ void wait_for_blocked_io(IoUring& ring) {
     }
 }
 
+void test_allocation_failures() {
+    proc::Cgroup group{};
+    proc::container::AllocationScope owner(&group);
+    auto& task = *sched::current();
+    // 一个缓冲对象，每端各有 PipeEnd、Inode、File 三个对象。
+    constexpr u32 MINIOS_TEST_PIPE_OBJECT_COUNT = 7;
+    fs::File* reader = nullptr;
+    fs::File* writer = nullptr;
+    for (u32 n = 1; n <= MINIOS_TEST_PIPE_OBJECT_COUNT; ++n) {
+        task.heap_fault.remaining = n;
+        const auto created = fs::create_pipe(reader, writer);
+        KASSERT(!created, "unexpected pipe success");
+        KASSERT(!reader && !writer, "partial endpoints");
+        KASSERT(!group.kernel_bytes, "pipe object leak");
+    }
+    // 临时文件的 File、Inode、私有数据和队列的环、SQ、CQ 各分配三次。
+    for (u32 n = 1; n <= 3; ++n) {
+        task.heap_fault.remaining = n;
+        const auto* const temp = fs::open_temporary();
+        KASSERT(!temp && !group.kernel_bytes, "partial temporary file");
+        task.heap_fault.remaining = n;
+        const auto* const ring = uring_setup(0, 8);
+        KASSERT(!ring && !group.kernel_bytes, "partial ring");
+    }
+    task.page_fault.remaining = 1;
+    const auto created = fs::create_pipe(reader, writer);
+    KASSERT(!created, "pipe pages bypassed kernel accounting");
+    KASSERT(!group.kernel_bytes && group.refs.load() == 1, "leaked charges");
+    lib::kprintf("[phase9] allocation failures + kernel charge rollback: PASS\n");
+}
+
 void test_ring_cancel() {
     auto* const ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK, 4);
     fs::File* reader = nullptr;
@@ -172,6 +204,7 @@ void test_ring_cancel() {
 }  // namespace
 
 void check_io() {
+    test_allocation_failures();
     test_parallel_ring(0);
     test_parallel_ring(MINIOS_IO_URING_SQPOLL_MASK);
     test_ring_cancel();

@@ -10,6 +10,7 @@
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
 #include <proc/container.hpp>
+#include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
 namespace mm::slub {
@@ -274,6 +275,14 @@ void init() {
 }
 
 void* kmalloc(usize size) {
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    if (auto* const task = sched::current()) {
+        const auto reject = task->heap_fault.reject();
+        if (reject) {
+            return nullptr;
+        }
+    }
+#endif
     // 在向上取整之前拒绝过大的请求，避免长度回绕导致错误地分配一页。
     if (size > MINIOS_MM_SLUB_MAX_REQUEST_BYTES) {
         return nullptr;

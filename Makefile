@@ -243,7 +243,7 @@ test: test-p9 test-shell compdb
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: check-ide test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-http
+test-all: test-dtb check-ide build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-http
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)

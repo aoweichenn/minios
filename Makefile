@@ -119,7 +119,7 @@ USER_ELFS := $(BUILD_DIR)/user_phase5.elf
 
 # phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
-$(USER_ELFS): $(BUILD_DIR)/user_%.elf: user/include/syscall_user.hpp shared/include/abi/limits.hpp user/src/user.ld Makefile
+$(USER_ELFS): $(BUILD_DIR)/user_%.elf: user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/limits.hpp user/src/user.ld Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $(filter %.cpp,$^) -o $(@:.elf=.o)
 	$(LD) -T user/src/user.ld -o $@ $(@:.elf=.o)

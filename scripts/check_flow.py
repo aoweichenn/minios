@@ -31,10 +31,30 @@ def predicates(source):
                 break
 
 
-def violations(source):
+# 词法检查不能证明任意函数是否纯净。列出本项目中已知会写状态、消耗事件或填充输出的操作。
+# 使用完整标识符，区分指针判空、只读 load() 和实际调用。避免把 >=、!= 等比较识别成赋值。
+MINIOS_CHECK_FLOW_WRITE_PATTERN = re.compile(
+    r"\+\+|--|(?<![=!<>])=(?!=)|"
+    r"\b(?:fetch_(?:add|sub|and|or|xor)|exchange|compare_exchange_(?:weak|strong)|"
+    r"store|mkdir|unlink|set_limit|copy_(?:to|from)_user|read_block|read_disk_inode_locked|"
+    r"extent_insert_wal_locked|commit_tx|abort_tx|begin_tx|replay|evict_one|isolate_locked|"
+    r"arp_lookup|stat|wait|translate|submit_sqe|peek_cqe|uring_setup|uring_register_buffers|"
+    r"try_lock|try_charge_memory|account_cpu|push_back|pop_front|path_lookup)\s*\("
+)
+
+
+def problems(source):
     for line, condition in predicates(source):
-        if condition.count("&&") + condition.count("||") > 1:
-            yield line
+        operators = condition.count("&&") + condition.count("||")
+        if operators > 1:
+            yield line, "条件超过两个逻辑子句，请分离失败路径或提取领域规则"
+        elif operators and MINIOS_CHECK_FLOW_WRITE_PATTERN.search(condition):
+            yield line, "短路条件包含状态修改或输出参数，请先保护前置条件，再单独执行操作"
+
+
+def violations(source):
+    for line, _ in problems(source):
+        yield line
 
 
 def main():
@@ -43,12 +63,12 @@ def main():
         for path in sorted(Path(root).rglob("*")):
             if path.suffix not in {".hpp", ".cpp"}:
                 continue
-            for line in violations(path.read_text()):
-                print(f"{path}:{line} 条件超过两个逻辑子句，请分离失败路径或提取领域规则", file=sys.stderr)
+            for line, reason in problems(path.read_text()):
+                print(f"{path}:{line} {reason}", file=sys.stderr)
                 errors += 1
     if errors:
         return 1
-    print("[OK] if、while、for、KASSERT 条件最多两个逻辑子句")
+    print("[OK] if、while、for、KASSERT 条件最多两个逻辑子句，未发现清单内的短路写操作")
     return 0
 
 

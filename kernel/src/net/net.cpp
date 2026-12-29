@@ -406,22 +406,28 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
         return false;
     }
 
+    constexpr u32 MINIOS_NET_IPV4_SUBNET_MASK = 0xffffff00U;
+    constexpr usize MINIOS_NET_ARP_REQUEST_LIMIT = 5;
+    constexpr usize MINIOS_NET_ARP_POLL_LIMIT = 5;
     // Route off-subnet destinations via default gateway 10.0.2.2
     u32 next_hop =
-        ((dst_ip & 0xFFFFFF00U) == (MINIOS_NET_IPV4_LOCAL_ADDR & 0xFFFFFF00U)) ? dst_ip : MINIOS_NET_IPV4_GATEWAY_ADDR;
+        ((dst_ip & MINIOS_NET_IPV4_SUBNET_MASK) == (MINIOS_NET_IPV4_LOCAL_ADDR & MINIOS_NET_IPV4_SUBNET_MASK))
+            ? dst_ip
+            : MINIOS_NET_IPV4_GATEWAY_ADDR;
     u8 dst_mac[6]{};
-    if (!arp_lookup(next_hop, dst_mac)) {
-        for (i32 attempt = 0; attempt < 5 && !arp_lookup(next_hop, dst_mac); ++attempt) {
-            arp_send_request(next_hop);
-            for (i32 w = 0; w < 5 && !arp_lookup(next_hop, dst_mac); ++w) {
-                poll_rx();
-                sched::sleep_ticks(1);
-            }
+    auto resolved = arp_lookup(next_hop, dst_mac);
+    for (usize attempt = 0; attempt < MINIOS_NET_ARP_REQUEST_LIMIT && !resolved; ++attempt) {
+        arp_send_request(next_hop);
+        resolved = arp_lookup(next_hop, dst_mac);
+        for (usize poll = 0; poll < MINIOS_NET_ARP_POLL_LIMIT && !resolved; ++poll) {
+            poll_rx();
+            sched::sleep_ticks(1);
+            resolved = arp_lookup(next_hop, dst_mac);
         }
-        if (!arp_lookup(next_hop, dst_mac)) {
-            SkBuff::free(skb);
-            return false;
-        }
+    }
+    if (!resolved) {
+        SkBuff::free(skb);
+        return false;
     }
 
     auto* eth = reinterpret_cast<EthHdr*>(skb->push(sizeof(EthHdr)));

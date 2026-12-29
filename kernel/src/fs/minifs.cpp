@@ -523,7 +523,10 @@ Inode* load_vfs_inode_locked(u32 ino) {
     }
 
     DiskInode di{};
-    if (!read_disk_inode_locked(ino, di) || di.ino == 0) {
+    if (!read_disk_inode_locked(ino, di)) {
+        return nullptr;
+    }
+    if (di.ino == 0) {
         return nullptr;
     }
 
@@ -779,7 +782,11 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     // Grow directory by 1 extent-mapped block if full
     if (!placed) {
         u64 new_blk = alloc_block_wal_locked(parent_grp);
-        if (new_blk == 0 || !extent_insert_wal_locked(parent_di, nblks, new_blk)) {
+        if (!new_blk) {
+            journal::abort_tx();
+            return nullptr;
+        }
+        if (!extent_insert_wal_locked(parent_di, nblks, new_blk)) {
             journal::abort_tx();
             return nullptr;
         }
@@ -797,7 +804,11 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
         placed = true;
     }
 
-    if (!placed || !journal::commit_tx()) {
+    if (!placed) {
+        journal::abort_tx();
+        return nullptr;
+    }
+    if (!journal::commit_tx()) {
         journal::abort_tx();
         return nullptr;
     }
@@ -841,7 +852,8 @@ bool mini_unlink(Inode* dir, const char* name) {
                 journal::log_write(pblk, g_dir_buf);
 
                 DiskInode target_di{};
-                if (read_disk_inode_locked(target_ino, target_di) && target_di.ino != 0) {
+                const auto loaded = read_disk_inode_locked(target_ino, target_di);
+                if (loaded && target_di.ino != 0) {
                     extent_free_all_wal_locked(target_di);
                     target_di.ino = 0;
                     target_di.size = 0;
@@ -926,7 +938,11 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             return false;
         }
         pblk = alloc_block_wal_locked(pref_grp);
-        if (pblk == 0 || !extent_insert_wal_locked(di, logical, pblk)) {
+        if (!pblk) {
+            journal::abort_tx();
+            return false;
+        }
+        if (!extent_insert_wal_locked(di, logical, pblk)) {
             journal::abort_tx();
             return false;
         }

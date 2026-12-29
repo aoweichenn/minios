@@ -137,21 +137,21 @@ Inode* g_proc_stat = nullptr;
 Inode* g_proc_mounts = nullptr;
 Inode* g_proc_vmstat = nullptr;
 
-Inode* proc_lookup(Inode* dir, const char* name) {
+LookupResult proc_lookup(Inode* dir, const char* name) {
     (void)dir;
     if (strcmp(name, "meminfo") == 0) {
-        return g_proc_meminfo;
+        return {g_proc_meminfo};
     }
     if (strcmp(name, "stat") == 0) {
-        return g_proc_stat;
+        return {g_proc_stat};
     }
     if (strcmp(name, "mounts") == 0) {
-        return g_proc_mounts;
+        return {g_proc_mounts};
     }
     if (strcmp(name, "vmstat") == 0) {
-        return g_proc_vmstat;
+        return {g_proc_vmstat};
     }
-    return nullptr;
+    return {};
 }
 
 usize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries) {

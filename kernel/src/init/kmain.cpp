@@ -114,9 +114,13 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #ifdef MINIOS_SHELL_UART_INTERACTIVE_ENABLED
     proc::syscall::launch_user_shell();
 #else
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     lib::kprintf(
         "\n[minios] All Phases 0..9 self-checks PASSED! Shutting down via "
         "OpenSBI SRST...\n");
+#else
+    lib::kprintf("\n[minios] Startup probes disabled. Shutting down via OpenSBI SRST...\n");
+#endif
     sbi::shutdown();
 #endif
 }

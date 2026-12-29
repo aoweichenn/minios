@@ -5,11 +5,14 @@ import sys
 
 MINIOS_TEST_CPP_SOURCE_HEADER = """
 #include <lib/atomic.hpp>
+#include <lib/owner.hpp>
 #include <sync/spinlock.hpp>
 """
 
 # 每个反例配一个只改变相关用法的正例。所有代码只编译，不执行。
 MINIOS_TEST_CPP_CONTRACT_CASES = (
+    ("独占引用不可复制", "deleted", "void use(lib::ScopedOwner<u64>& p) { auto* q = p.get(); (void)q; }",
+     "void use(lib::ScopedOwner<u64>& p) { auto q = p; (void)q; }"),
     ("原子计数器", "constraints", "lib::Atomic<u64> counter;", "lib::Atomic<float> counter;"),
     ("布尔标志", "constraints", "void use(lib::Atomic<bool>& f) { f.store(true); }",
      "void use(lib::Atomic<bool>& f) { f.fetch_add(true); }"),

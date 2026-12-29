@@ -7,6 +7,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/detail/vma_flags.hpp>
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
@@ -25,24 +26,6 @@ inline u64 align_down_page(u64 v) {
 
 inline u64 align_down_mega(u64 v) {
     return v & ~(sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL);
-}
-
-u64 vma_to_pte_flags(u32 vm_flags) {
-    u64 pte = sv39::MINIOS_MM_PTE_USER_MASK;
-    if (vm_flags & MINIOS_MM_VMA_READ_MASK) {
-        pte |= sv39::MINIOS_MM_PTE_READ_MASK;
-    }
-    if (vm_flags & MINIOS_MM_VMA_WRITE_MASK) {
-        pte |= sv39::MINIOS_MM_PTE_WRITE_MASK;
-    }
-    if (vm_flags & MINIOS_MM_VMA_EXEC_MASK) {
-        pte |= sv39::MINIOS_MM_PTE_EXEC_MASK;
-    }
-    if ((vm_flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK)) ==
-        (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK)) {
-        pte |= sv39::MINIOS_MM_PTE_SHARED_FILE_MASK;
-    }
-    return pte;
 }
 
 }  // namespace
@@ -129,7 +112,8 @@ MmStruct* mm_clone_cow(MmStruct* src) {
                  va += MINIOS_MM_PAGE_SIZE_BYTES) {
                 i32 level = 0;
                 u64* pte = sv39::lookup_pte_raw(dst->page_table, va, &level);
-                if (pte && level == 0 && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+                const auto base_page = pte && level == 0;
+                if (base_page && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
                     vmscan::rmap_add(sv39::pte_to_pa(*pte), dst, va);
                 }
             }
@@ -149,15 +133,23 @@ constexpr vaddr_t MINIOS_MM_VMA_MAP_END =
     MINIOS_MM_USER_STACK_TOP - MINIOS_MM_USER_STACK_BYTES - MINIOS_MM_PAGE_SIZE_BYTES;
 
 bool valid_permissions(u32 flags) {
-    // Sv39 不允许只写页，且课程不支持 PROT_NONE 的特殊页表编码。
-    return (flags & (MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_EXEC_MASK)) != 0 &&
-           ((flags & MINIOS_MM_VMA_WRITE_MASK) == 0 ||
-            ((flags & MINIOS_MM_VMA_READ_MASK) && !(flags & MINIOS_MM_VMA_EXEC_MASK)));
+    const auto readable = (flags & MINIOS_MM_VMA_READ_MASK) != 0;
+    const auto executable = (flags & MINIOS_MM_VMA_EXEC_MASK) != 0;
+    if (flags & MINIOS_MM_VMA_WRITE_MASK) {
+        // Sv39 要求写页可读，课程禁止同时写入和执行。
+        return readable && !executable;
+    }
+    return readable || executable;
 }
 
 bool valid_range(vaddr_t start, usize bytes) {
-    return start >= MINIOS_MM_USER_SPACE_START && start < MINIOS_MM_USER_SPACE_END && start == align_down_page(start) &&
-           bytes != 0 && bytes <= MINIOS_MM_USER_SPACE_END - start;
+    if (start < MINIOS_MM_USER_SPACE_START || start >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    if (start != align_down_page(start)) {
+        return false;
+    }
+    return bytes != 0 && bytes <= MINIOS_MM_USER_SPACE_END - start;
 }
 
 // vmas 按起点升序，不重叠。持有 mm->lock 才能保存或使用迭代位置。
@@ -209,7 +201,13 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
         }
         start = (next->end + alignment - 1) & ~(alignment - 1);
     }
-    if (!valid_range(start, bytes) || start >= limit || bytes > limit - start) {
+    if (!valid_range(start, bytes)) {
+        return 0;
+    }
+    if (start >= limit) {
+        return 0;
+    }
+    if (bytes > limit - start) {
         return 0;
     }
     auto* const node = new VmArea(area);
@@ -243,8 +241,19 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
 }
 
 vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, usize alignment) {
-    if (!mm || !length || length > MINIOS_MM_VMA_MAP_END || !valid_permissions(area.flags) ||
-        (hint && (hint < MINIOS_MM_USER_SPACE_START || hint >= MINIOS_MM_VMA_MAP_END))) {
+    if (!mm) {
+        return 0;
+    }
+    if (!length || length > MINIOS_MM_VMA_MAP_END) {
+        return 0;
+    }
+    if (!valid_permissions(area.flags)) {
+        return 0;
+    }
+    if (hint && hint < MINIOS_MM_USER_SPACE_START) {
+        return 0;
+    }
+    if (hint >= MINIOS_MM_VMA_MAP_END) {
         return 0;
     }
     const auto bytes = (length + alignment - 1) & ~(alignment - 1);
@@ -288,7 +297,13 @@ bool prepare_boundary(MmStruct* mm, vaddr_t va) {
     }
     i32 level = 0;
     auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
-    if (!pte || level != 1 || !sv39::pte_is_leaf(*pte)) {
+    if (!pte) {
+        return true;
+    }
+    if (level != 1) {
+        return true;
+    }
+    if (!sv39::pte_is_leaf(*pte)) {
         return true;
     }
     if (!sv39::split_huge_page(mm->page_table, va)) {
@@ -313,14 +328,34 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     left->link.push_front(&right->link);
 }
 
+bool prepare_boundaries(MmStruct* mm, vaddr_t start, vaddr_t end) {
+    if (!prepare_boundary(mm, start)) {
+        return false;
+    }
+    return prepare_boundary(mm, end);
+}
+
 bool isolate_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     auto* const first = mm_find_vma(mm, start);
     auto* const last = mm_find_vma(mm, end - 1);
     const bool cut_left = first && first->start < start;
     const bool cut_right = last && last->end > end;
-    auto* const left = cut_left ? new VmArea() : nullptr;
-    auto* const right = cut_right ? new VmArea() : nullptr;
-    if ((cut_left && !left) || (cut_right && !right) || !prepare_boundary(mm, start) || !prepare_boundary(mm, end)) {
+    VmArea* left = nullptr;
+    VmArea* right = nullptr;
+    if (cut_left) {
+        left = new VmArea();
+        if (!left) {
+            return false;
+        }
+    }
+    if (cut_right) {
+        right = new VmArea();
+        if (!right) {
+            delete left;
+            return false;
+        }
+    }
+    if (!prepare_boundaries(mm, start, end)) {
         delete left;
         delete right;
         return false;
@@ -355,7 +390,16 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
 }  // namespace
 
 bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
-    if (!mm || start >= end || end > MINIOS_MM_USER_STACK_TOP || !valid_permissions(flags)) {
+    if (!mm) {
+        return false;
+    }
+    if (start >= end) {
+        return false;
+    }
+    if (end > MINIOS_MM_USER_STACK_TOP) {
+        return false;
+    }
+    if (!valid_permissions(flags)) {
         return false;
     }
     VmArea area{};
@@ -419,7 +463,16 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
 }
 
 vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared) {
-    if (!file || !file->inode || file_offset != align_down_page(file_offset) || length > ~0ULL - file_offset) {
+    if (!file) {
+        return 0;
+    }
+    if (!file->inode) {
+        return 0;
+    }
+    if (file_offset != align_down_page(file_offset)) {
+        return 0;
+    }
+    if (length > ~0ULL - file_offset) {
         return 0;
     }
     VmArea area{};
@@ -437,7 +490,13 @@ vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags) {
 }
 
 bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
-    if (!mm || !valid_range(start, length) || !valid_permissions(new_prot)) {
+    if (!mm) {
+        return false;
+    }
+    if (!valid_range(start, length)) {
+        return false;
+    }
+    if (!valid_permissions(new_prot)) {
         return false;
     }
     const auto end = align_up_page(start + length);
@@ -468,7 +527,7 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
         i32 level = 0;
         auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
         if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
-            auto flags = vma_to_pte_flags(prot);
+            auto flags = detail::vma_to_pte_flags(prot);
             if (*pte & sv39::MINIOS_MM_PTE_COW_MASK) {
                 flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
             }
@@ -500,243 +559,13 @@ vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
         if (!insert_locked(mm, heap, old_end, new_end - old_end, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_MAP_END)) {
             return mm->brk;
         }
-    } else if (new_end < old_end && !erase_locked(mm, new_end, old_end)) {
-        return mm->brk;
+    } else if (new_end < old_end) {
+        if (!erase_locked(mm, new_end, old_end)) {
+            return mm->brk;
+        }
     }
     mm->brk = new_brk;
     return new_brk;
-}
-
-bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
-    if (!mm || fault_va < MINIOS_MM_USER_SPACE_START || fault_va >= MINIOS_MM_USER_SPACE_END) {
-        return false;
-    }
-
-    u64 code = scause & arch::MINIOS_ARCH_SCAUSE_CODE_MASK;
-    bool is_write = (code == arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
-    bool is_exec = (code == arch::MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE);
-    vaddr_t page_va = align_down_page(fault_va);
-
-    // Check if this is a File-Backed VMA first (so we can release mm->lock
-    // around potentially blocking Page Cache / VirtIO-Blk I/O!)
-    fs::Inode* file_inode = nullptr;
-    u64 file_pgoff = 0;
-    u32 file_vma_flags = 0;
-
-    {
-        sync::IrqLockGuard g(mm->lock);
-        VmArea* vma = mm_find_vma(mm, page_va);
-        if (!vma) {
-            return false;  // No VMA covers fault address -> SIGSEGV
-        }
-
-        // Permission check against VMA flags
-        if (is_write && !(vma->flags & MINIOS_MM_VMA_WRITE_MASK)) {
-            return false;
-        }
-        if (!is_exec && !is_write && !(vma->flags & MINIOS_MM_VMA_READ_MASK)) {
-            return false;
-        }
-        if (is_exec && !(vma->flags & MINIOS_MM_VMA_EXEC_MASK)) {
-            return false;
-        }
-
-        i32 level = 0;
-        u64* pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
-
-        // -------------------------------------------------------------------
-        // Case 1: Swap-In Fault (MINIOS_MM_PTE_VALID_MASK == 0 && MINIOS_MM_PTE_SWAP_MASK != 0)
-        // -------------------------------------------------------------------
-        if (pte != nullptr && level == 0 && sv39::is_swap_pte(*pte)) {
-            u64 slot = sv39::swap_pte_slot(*pte);
-            paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
-            if (pa == 0) {
-                return false;
-            }
-            if (!vmscan::swap_read(slot, pa)) {
-                buddy::free_page(pa);
-                return false;
-            }
-            u64 flags = vma_to_pte_flags(vma->flags) | sv39::MINIOS_MM_PTE_VALID_MASK |
-                        sv39::MINIOS_MM_PTE_ACCESSED_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
-            *pte = sv39::pa_to_pte(pa, flags);
-            vmscan::swap_free_slot(slot);
-            vmscan::rmap_add(pa, mm, page_va);
-            arch::sfence_vma_addr(page_va);
-            ++mm->swap_ins;
-            ++mm->rss_pages;
-            if (mm->swap_pages > 0) {
-                --mm->swap_pages;
-            }
-            vmscan::note_swap_in();
-            return true;
-        }
-
-        // -------------------------------------------------------------------
-        // Case 2: Copy-on-Write (COW) write fault on an existing shared page
-        // -------------------------------------------------------------------
-        if (pte != nullptr && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK) != 0) {
-            if (is_write && (*pte & sv39::MINIOS_MM_PTE_COW_MASK) != 0) {
-                // If COW fault hits a shared 2 MiB HugePage, split it to 4 KiB
-                // first!
-                if (level == 1 && sv39::pte_is_leaf(*pte)) {
-                    if (!sv39::split_huge_page(mm->page_table, page_va)) {
-                        return false;
-                    }
-                    ++mm->huge_splits;
-                    vmscan::note_huge_split();
-                    pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
-                    if (!pte || level != 0) {
-                        return false;
-                    }
-                }
-
-                paddr_t old_pa = sv39::pte_to_pa(*pte);
-                Page* old_page = buddy::pa_to_page(old_pa);
-                u32 refs = old_page->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-
-                if (refs > 1) {
-                    paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
-                    if (new_pa == 0) {
-                        return false;
-                    }
-                    memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa),
-                           mm::MINIOS_MM_PAGE_SIZE_BYTES);
-                    u64 new_flags = (*pte & 0x3FFULL & ~sv39::MINIOS_MM_PTE_COW_MASK) | sv39::MINIOS_MM_PTE_WRITE_MASK |
-                                    sv39::MINIOS_MM_PTE_DIRTY_MASK;
-                    *pte = sv39::pa_to_pte(new_pa, new_flags);
-                    vmscan::rmap_remove(old_pa, mm, page_va);
-                    arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);
-                    buddy::put_page(old_pa);
-                    vmscan::rmap_add(new_pa, mm, page_va);
-                } else {
-                    *pte = (*pte & ~sv39::MINIOS_MM_PTE_COW_MASK) | sv39::MINIOS_MM_PTE_WRITE_MASK |
-                           sv39::MINIOS_MM_PTE_DIRTY_MASK;
-                }
-                arch::sfence_vma_addr(page_va);
-                ++mm->cow_faults;
-                return true;
-            }
-            return false;
-        }
-
-        // -------------------------------------------------------------------
-        // Case 3: File-Backed mmap Fault (defer Page Cache I/O outside lock)
-        // -------------------------------------------------------------------
-        if ((vma->flags & MINIOS_MM_VMA_FILE_MASK) != 0 && vma->vm_inode != nullptr) {
-            file_inode = vma->vm_inode;
-            file_pgoff = vma->vm_pgoff + ((page_va - vma->start) >> mm::MINIOS_MM_PAGE_OFFSET_BITS);
-            file_vma_flags = vma->flags;
-        } else {
-            // ---------------------------------------------------------------
-            // Case 4: 2 MiB User HugePage Demand Fault (VM_HUGEPAGE)
-            // ---------------------------------------------------------------
-            if ((vma->flags & MINIOS_MM_VMA_HUGEPAGE_MASK) != 0) {
-                vaddr_t mega_va = align_down_mega(page_va);
-                if (mega_va >= vma->start && mega_va + sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES <= vma->end) {
-                    paddr_t mega_pa = buddy::alloc_pages(9, /*zeroed=*/true);
-                    if (mega_pa != 0) {
-                        buddy::pa_to_page(mega_pa)->flags |= MINIOS_MM_PAGE_HUGE_MASK;
-                        if (sv39::map_megapage(mm->page_table, mega_va, mega_pa, vma_to_pte_flags(vma->flags))) {
-                            arch::sfence_vma();
-                            ++mm->huge_faults;
-                            mm->rss_pages += 512;
-                            vmscan::note_huge_alloc();
-                            return true;
-                        }
-                        buddy::put_huge_page(mega_pa);
-                    }
-                }
-            }
-
-            // ---------------------------------------------------------------
-            // Case 5: 4 KiB Anonymous Demand Paging + rmap/Active LRU tracking
-            // ---------------------------------------------------------------
-            paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
-            if (pa == 0) {
-                return false;
-            }
-            if (!sv39::map_page(mm->page_table, page_va, pa, vma_to_pte_flags(vma->flags))) {
-                buddy::free_page(pa);
-                return false;
-            }
-            vmscan::rmap_add(pa, mm, page_va);
-            arch::sfence_vma_addr(page_va);
-            ++mm->demand_faults;
-            ++mm->rss_pages;
-            return true;
-        }
-    }
-
-    // Complete Case 3 (File-Backed Page Cache Fault) outside mm->lock for I/O
-    fs::CachedPage* cp = fs::page_cache::get_page(file_inode, file_pgoff,
-                                                  /*create_zero_if_eof=*/true);
-    if (!cp) {
-        return false;
-    }
-
-    bool ok = false;
-    {
-        sync::IrqLockGuard g(mm->lock);
-        VmArea* vma = mm_find_vma(mm, page_va);
-        if (vma && (vma->flags & MINIOS_MM_VMA_FILE_MASK) && vma->vm_inode == file_inode &&
-            vma->flags == file_vma_flags &&
-            vma->vm_pgoff + ((page_va - vma->start) >> MINIOS_MM_PAGE_OFFSET_BITS) == file_pgoff) {
-            if ((file_vma_flags & MINIOS_MM_VMA_SHARED_MASK) != 0) {
-                // Zero-copy shared mapping: directly map the Page Cache's
-                // physical 4 KiB frame!
-                buddy::get_page(cp->data_pa);
-                if (sv39::map_page(mm->page_table, page_va, cp->data_pa, vma_to_pte_flags(file_vma_flags))) {
-                    if (is_write || (file_vma_flags & MINIOS_MM_VMA_WRITE_MASK)) {
-                        fs::page_cache::mark_dirty(cp);
-                    }
-                    arch::sfence_vma_addr(page_va);
-                    ++mm->file_faults;
-                    ++mm->rss_pages;
-                    vmscan::note_file_fault();
-                    ok = true;
-                } else {
-                    buddy::put_page(cp->data_pa);
-                }
-            } else {
-                // MAP_PRIVATE file mapping: read shares Page Cache zero-copy
-                // with MINIOS_MM_PTE_COW_MASK; write copies into a private anonymous frame!
-                if (is_write) {
-                    paddr_t priv_pa = buddy::alloc_page(/*zeroed=*/false);
-                    if (priv_pa != 0) {
-                        memcpy(arch::direct_ptr<void>(priv_pa), arch::direct_ptr<const void>(cp->data_pa),
-                               mm::MINIOS_MM_PAGE_SIZE_BYTES);
-                        if (sv39::map_page(mm->page_table, page_va, priv_pa, vma_to_pte_flags(file_vma_flags))) {
-                            vmscan::rmap_add(priv_pa, mm, page_va);
-                            arch::sfence_vma_addr(page_va);
-                            ++mm->file_faults;
-                            ++mm->rss_pages;
-                            vmscan::note_file_fault();
-                            ok = true;
-                        } else {
-                            buddy::free_page(priv_pa);
-                        }
-                    }
-                } else {
-                    buddy::get_page(cp->data_pa);
-                    u64 ro_flags = vma_to_pte_flags(file_vma_flags) & ~sv39::MINIOS_MM_PTE_WRITE_MASK;
-                    ro_flags |= sv39::MINIOS_MM_PTE_COW_MASK;
-                    if (sv39::map_page(mm->page_table, page_va, cp->data_pa, ro_flags)) {
-                        arch::sfence_vma_addr(page_va);
-                        ++mm->file_faults;
-                        ++mm->rss_pages;
-                        vmscan::note_file_fault();
-                        ok = true;
-                    } else {
-                        buddy::put_page(cp->data_pa);
-                    }
-                }
-            }
-        }
-    }
-
-    fs::page_cache::release_page(cp);
-    return ok;
 }
 
 }  // namespace mm

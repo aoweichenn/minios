@@ -7,6 +7,15 @@
 
 namespace mm::sv39 {
 
+// 每级索引取 9 位，PTE 的低 10 位留给硬件标志和软件位。
+constexpr usize MINIOS_MM_SV39_INDEX_BITS = 9;
+constexpr usize MINIOS_MM_SV39_TABLE_ENTRIES = 1ULL << MINIOS_MM_SV39_INDEX_BITS;
+constexpr usize MINIOS_MM_SV39_USER_ENTRIES = MINIOS_MM_SV39_TABLE_ENTRIES / 2;
+constexpr usize MINIOS_MM_PTE_FLAG_BITS = 10;
+constexpr u64 MINIOS_MM_PTE_FLAGS_MASK = (1ULL << MINIOS_MM_PTE_FLAG_BITS) - 1;
+constexpr usize MINIOS_MM_PTE_PPN_BITS = 44;
+constexpr u64 MINIOS_MM_PTE_PPN_MASK = (1ULL << MINIOS_MM_PTE_PPN_BITS) - 1;
+
 // RISC-V Sv39 Page Table Entry (PTE) flags
 constexpr u64 MINIOS_MM_PTE_VALID_MASK = 1ULL << 0;     // Valid
 constexpr u64 MINIOS_MM_PTE_READ_MASK = 1ULL << 1;      // Readable
@@ -22,7 +31,8 @@ constexpr u64 MINIOS_MM_PTE_SHARED_FILE_MASK = 1ULL << 9;
 constexpr u64 MINIOS_MM_PTE_SWAP_MASK = 1ULL << 9;  // RSW bit 9: Swapped-out PTE (MINIOS_MM_PTE_VALID_MASK == 0)
 
 constexpr u64 MINIOS_MM_SATP_SV39_MODE = 8ULL << 60;
-constexpr u64 MINIOS_MM_SV39_MEGAPAGE_BYTES = 2ULL * 1024ULL * 1024ULL;     // 2 MiB Sv39 Level-1 leaf
+constexpr u64 MINIOS_MM_SV39_MEGAPAGE_BYTES =
+    MINIOS_MM_PAGE_SIZE_BYTES * MINIOS_MM_SV39_TABLE_ENTRIES;               // 2 MiB Sv39 Level-1 leaf
 constexpr u64 MINIOS_MM_SV39_GIGAPAGE_BYTES = 1024ULL * 1024ULL * 1024ULL;  // 1 GiB Sv39 Level-2 leaf
 
 // High kernel virtual mappings for QEMU virt PCIe ECAM & 32-bit MMIO window
@@ -31,32 +41,32 @@ constexpr paddr_t MINIOS_MM_PCI_MMIO_PA = 0x40000000ULL;
 constexpr vaddr_t MINIOS_MM_PCI_ECAM_VA = arch::direct_address(MINIOS_MM_PCI_ECAM_PA);
 constexpr vaddr_t MINIOS_MM_PCI_MMIO_VA = arch::direct_address(MINIOS_MM_PCI_MMIO_PA);
 
-inline u64 pte_to_pa(u64 pte) {
-    return ((pte >> 10) & 0xFFFFFFFFFFFULL) << 12;
+[[nodiscard]] constexpr u64 pte_to_pa(u64 pte) {
+    return ((pte >> MINIOS_MM_PTE_FLAG_BITS) & MINIOS_MM_PTE_PPN_MASK) << MINIOS_MM_PAGE_OFFSET_BITS;
 }
 
-inline u64 pa_to_pte(paddr_t pa, u64 flags) {
-    return ((pa >> 12) << 10) | flags;
+[[nodiscard]] constexpr u64 pa_to_pte(paddr_t pa, u64 flags) {
+    return ((pa >> MINIOS_MM_PAGE_OFFSET_BITS) << MINIOS_MM_PTE_FLAG_BITS) | flags;
 }
 
-inline bool pte_is_leaf(u64 pte) {
+[[nodiscard]] constexpr bool pte_is_leaf(u64 pte) {
     return (pte & (MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK | MINIOS_MM_PTE_EXEC_MASK)) != 0;
 }
 
-inline u64 make_swap_pte(u64 swap_slot) {
-    return ((swap_slot + 1ULL) << 10) | MINIOS_MM_PTE_SWAP_MASK;
+[[nodiscard]] constexpr u64 make_swap_pte(u64 swap_slot) {
+    return ((swap_slot + 1ULL) << MINIOS_MM_PTE_FLAG_BITS) | MINIOS_MM_PTE_SWAP_MASK;
 }
 
-inline bool is_swap_pte(u64 pte) {
+[[nodiscard]] constexpr bool is_swap_pte(u64 pte) {
     return (pte & MINIOS_MM_PTE_VALID_MASK) == 0 && (pte & MINIOS_MM_PTE_SWAP_MASK) != 0;
 }
 
-inline u64 swap_pte_slot(u64 pte) {
-    return (pte >> 10) - 1ULL;
+[[nodiscard]] constexpr u64 swap_pte_slot(u64 pte) {
+    return (pte >> MINIOS_MM_PTE_FLAG_BITS) - 1ULL;
 }
 
 struct alignas(mm::MINIOS_MM_PAGE_SIZE_BYTES) PageTable {
-    u64 entries[512];
+    u64 entries[MINIOS_MM_SV39_TABLE_ENTRIES];
 };
 
 static_assert(sizeof(PageTable) == mm::MINIOS_MM_PAGE_SIZE_BYTES, "Sv39 PageTable must be exactly 4 KiB");
@@ -64,7 +74,8 @@ static_assert(sizeof(PageTable) == mm::MINIOS_MM_PAGE_SIZE_BYTES, "Sv39 PageTabl
 // Construct SATP register value for a given root page table and optional ASID
 inline u64 make_satp(const PageTable* root, u16 asid = 0) {
     paddr_t root_pa = arch::physical_address(root);
-    return MINIOS_MM_SATP_SV39_MODE | (static_cast<u64>(asid) << 44) | (root_pa >> 12);
+    return MINIOS_MM_SATP_SV39_MODE | (static_cast<u64>(asid) << MINIOS_MM_PTE_PPN_BITS) |
+           (root_pa >> MINIOS_MM_PAGE_OFFSET_BITS);
 }
 
 // Allocate a zeroed root PageTable from Buddy allocator

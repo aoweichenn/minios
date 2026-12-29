@@ -1,5 +1,7 @@
 # minios · 第 18 课
 
+[工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
+
 专题 C — 完整 EEVDF+PI 锁、MCS/MPMC 高并发原语与轻量级容器（Namespace + Cgroup v2）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。

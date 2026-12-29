@@ -31,9 +31,14 @@ def stats(command):
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
     output = result.stdout.decode(errors="replace")
     counts = re.search(r"Buddy ready: total=(\d+) pages, managed=(\d+) pages", output)
-    if result.returncode or not counts or "[KERNEL PANIC]" in output or "Shutting down via OpenSBI" not in output:
+    metadata = re.search(r"metadata=(\d+) bytes", output)
+    if result.returncode or "[KERNEL PANIC]" in output:
         raise RuntimeError(output)
-    return tuple(map(int, counts.groups()))
+    if not counts or not metadata:
+        raise RuntimeError(output)
+    if "Shutting down via OpenSBI" not in output:
+        raise RuntimeError(output)
+    return int(counts[1]), int(counts[2]), int(metadata[1])
 
 
 def main():
@@ -50,13 +55,24 @@ def main():
         subprocess.run([command[0], "-machine", f"virt,dumpdtb={dtb}", "-m", "128M",
                         "-smp", cpus, "-nographic"], check=True, timeout=10)
         boot = [*command, "-dtb", str(dtb)]
-        total, free = stats(boot)
+        total, managed, metadata = stats(boot)
         dtb.write_bytes(split_ram(bytearray(dtb.read_bytes())))
-        split_total, split_free = stats(boot)
-        # 两份 FDT 占用的页数相同，物理跨度不变。8 MiB 空洞和 4 MiB 保留区均不可分配。
-        if total != 32768 or split_total != total - 2048 or split_free != free - 3072:
-            sys.exit(f"[FAIL] RAM/managed pages {total}/{free} -> {split_total}/{split_free}")
-        print(f"[OK] DTB RAM/managed pages {total}/{free} -> {split_total}/{split_free}")
+        split_total, split_managed, split_metadata = stats(boot)
+
+        # 两套布局使用相同的内核和同样多的 DTB 页。8 MiB 空洞不应再占描述符。
+        page_bytes = 4096
+        descriptor_bytes = 48
+        missing_pages = (8 << 20) // page_bytes
+        reserved_pages = (4 << 20) // page_bytes
+        if total != (128 << 20) // page_bytes or split_total != total - missing_pages:
+            sys.exit(f"[FAIL] RAM pages {total} -> {split_total}")
+        if metadata != total * descriptor_bytes or split_metadata != split_total * descriptor_bytes:
+            sys.exit(f"[FAIL] metadata {metadata} -> {split_metadata}")
+        saved_pages = (metadata - split_metadata) // page_bytes
+        if split_managed != managed - missing_pages - reserved_pages + saved_pages:
+            sys.exit(f"[FAIL] managed pages {managed} -> {split_managed}")
+        print(f"[OK] DTB RAM/managed pages {total}/{managed} -> {split_total}/{split_managed}, "
+              f"metadata {metadata} -> {split_metadata} bytes")
 
 
 if __name__ == "__main__":

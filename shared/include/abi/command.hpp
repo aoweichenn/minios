@@ -35,4 +35,34 @@ private:
 };
 
 [[nodiscard]] bool is_space(char ch);
+
+// 两端 Shell 接受相同的 ASCII 字符与命令选项。参数借用已终止的字符串。
+[[nodiscard]] constexpr bool is_printable(int32_t ch) {
+    return ch >= ' ' && ch < '\x7f';
+}
+[[nodiscard]] constexpr bool is_home_path(const char* path) {
+    if (!path || !*path) {
+        return true;
+    }
+    return path[0] == '~' && !path[1];
+}
+
+[[nodiscard]] constexpr bool is_long_listing(const char* option) {
+    if (!option || *option != '-') {
+        return false;
+    }
+    if (option[1] == 'l') {
+        if (!option[2]) {
+            return true;
+        }
+        return option[2] == 'a' && !option[3];
+    }
+    if (option[1] != 'a') {
+        return false;
+    }
+    return option[2] == 'l' && !option[3];
+}
+static_assert(is_long_listing("-al") && is_long_listing("-la"));
+static_assert(is_long_listing("-l") && !is_long_listing("-last"));
+static_assert(is_home_path("~") && !is_home_path("~/x"));
 }  // namespace command

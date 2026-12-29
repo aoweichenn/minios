@@ -151,7 +151,14 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
 
     // 3. Dcache miss: ask underlying filesystem's InodeOps::lookup()
     g_misses.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    Inode* child_ino = (dir_ino->iops && dir_ino->iops->lookup) ? dir_ino->iops->lookup(dir_ino, name) : nullptr;
+    if (!dir_ino->iops || !dir_ino->iops->lookup) {
+        return nullptr;
+    }
+    const auto result = dir_ino->iops->lookup(dir_ino, name);
+    if (result.failed) {
+        return nullptr;
+    }
+    auto* const child_ino = result.inode;
 
     auto* nd = new Dentry();
     strncpy(nd->name, name, sizeof(nd->name) - 1);
@@ -252,17 +259,6 @@ void inode_put_ref(Inode* inode) {
     if (inode->iops && inode->iops->destroy) {
         inode->iops->destroy(inode);
     }
-}
-
-bool directory_is_empty(Inode* inode) {
-    if (!inode || inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return true;
-    }
-    if (!inode->iops || !inode->iops->readdir) {
-        return false;
-    }
-    DirEntryInfo child{};
-    return inode->iops->readdir(inode, &child, 1) == 0;
 }
 
 void mount_required(const char* path, Superblock* sb, const char* driver) {
@@ -433,48 +429,33 @@ void file_put(File* f) {
 }
 
 File* open(const char* path, u32 flags) {
-    Dentry* d = path_lookup(path, /*allow_negative=*/false);
+    const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
+    auto* const d = path_lookup(path, create);
     if (!d) {
-        if ((flags & MINIOS_FS_OPEN_CREATE_MASK) == 0) {
-            return nullptr;
-        }
-        Dentry* parent = nullptr;
-        char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
-        if (!resolve_parent(path, parent, name)) {
-            return nullptr;
-        }
-
-        Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (!has_inode_ops(dir) || !dir->iops->create) {
-            return nullptr;
-        }
-
-        Inode* created = dir->iops->create(dir, name);
-        if (!created) {
-            return nullptr;
-        }
-
-        // Refresh or insert Dentry in Dcache
-        Dentry* existing = dcache_lookup_ref(parent, name);
-        if (existing) {
-            sync::SeqWriteGuard sw(existing->d_seq);
-            existing->inode.store(created, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-            d = existing;
-        } else {
-            d = new Dentry();
-            strncpy(d->name, name, sizeof(d->name) - 1);
-            d->parent = parent;
-            d->inode.store(created, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-            d->init_lists();
-            dcache_insert(d);
-        }
-    }
-
-    Inode* ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!ino) {
         return nullptr;
     }
-    inode_get_ref(ino);
+    Inode* ino = nullptr;
+    {
+        sync::IrqLockGuard guard(d->lifetime_lock);
+        ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!ino) {
+            if (!create || !d->parent) {
+                return nullptr;
+            }
+            auto* const dir = d->parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+            if (!has_inode_ops(dir) || !dir->iops->create) {
+                return nullptr;
+            }
+            // 只有确认不存在的末级分量才有负目录项，失败的查找不能触发创建。
+            ino = dir->iops->create(dir, d->name);
+            if (!ino) {
+                return nullptr;
+            }
+            sync::SeqWriteGuard writer(d->d_seq);
+            d->inode.store(ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        }
+        inode_get_ref(ino);
+    }
 
     const auto can_truncate = ino->iops && ino->iops->truncate;
     if ((flags & MINIOS_FS_OPEN_TRUNCATE_MASK) && can_truncate) {
@@ -555,7 +536,8 @@ bool mkdir(const char* path) {
 bool unlink(const char* path) {
     Dentry* parent = nullptr;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
-    if (!resolve_parent(path, parent, name)) {
+    const auto resolved = resolve_parent(path, parent, name);
+    if (!resolved) {
         return false;
     }
 
@@ -563,34 +545,30 @@ bool unlink(const char* path) {
     if (!target_d) {
         return false;
     }
-    Inode* target = target_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!target) {
-        return false;
-    }
-    if (!directory_is_empty(target)) {
-        return false;
-    }
-
-    Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    auto* const dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (!has_inode_ops(dir) || !dir->iops->unlink) {
         return false;
     }
 
-    inode_get_ref(target);
-    const auto removed = dir->iops->unlink(dir, name);
-    if (!removed) {
+    Inode* target = nullptr;
+    bool last_link = false;
+    {
+        // 与 open 取引用互斥。后端在自己的目录锁内确认名字、目标和空目录条件。
+        sync::IrqLockGuard guard(target_d->lifetime_lock);
+        target = target_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!target || target->sb != dir->sb) {
+            return false;
+        }
+        const auto removed = dir->iops->unlink(dir, name, target);
+        if (!removed) {
+            return false;
+        }
+        dcache_drop(target_d);
+        last_link = target->nlink == 0;
+    }
+    if (last_link) {
         inode_put_ref(target);
-        return false;
     }
-
-    Dentry* existing = dcache_lookup_ref(parent, name);
-    if (existing) {
-        dcache_drop(existing);
-    }
-    if (target->nlink == 0) {
-        inode_put_ref(target);
-    }
-    inode_put_ref(target);
     return true;
 }
 

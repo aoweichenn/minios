@@ -18,3 +18,5 @@ user-api	0	user/include	syscall_user.hpp
 user-source	1	user/src	-
 abi	0	shared/include/abi	abi/
 shared	1	shared/src	-
+runtime	7	kernel/include/init	init/
+tests	7	kernel/include/tests,kernel/src/tests	tests/

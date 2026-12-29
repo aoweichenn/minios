@@ -34,8 +34,5 @@ private:
     bool read_redirect(ParsedCmd& output);
 };
 
-// 借用完整 C 字符串。IPv4 失败保留原值，正整数非法或溢出时返回调用方默认值。
-[[nodiscard]] bool parse_ipv4(const char* text, uint32_t& address);
-[[nodiscard]] int32_t parse_uint(const char* text, int32_t fallback);
 [[nodiscard]] bool is_space(char ch);
 }  // namespace command

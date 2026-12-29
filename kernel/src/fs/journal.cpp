@@ -158,7 +158,6 @@ bool log_write(u64 target_block_no, const void* data_4k) {
     }
 
     if (g_tx_failed) {
-        g_tx_failed = true;
         return false;
     }
     if (!data_4k || !valid_target(target_block_no)) {
@@ -182,6 +181,19 @@ bool log_write(u64 target_block_no, const void* data_4k) {
     memcpy(g_tx_bufs[g_tx_count], data_4k, drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     ++g_tx_count;
     return true;
+}
+
+bool read_staged(u64 target_block_no, void* out_4k) {
+    if (!g_tx_active || !out_4k) {
+        return false;
+    }
+    for (u32 i = 0; i < g_tx_count; ++i) {
+        if (g_tx_targets[i] == target_block_no) {
+            memcpy(out_4k, g_tx_bufs[i], drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+            return true;
+        }
+    }
+    return false;
 }
 
 void abort_tx() {

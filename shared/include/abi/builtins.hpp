@@ -84,14 +84,14 @@ struct Registry {
             }
             return separate(options.output);
         }
+        const auto creates = run == Actions::run_touch || run == Actions::run_mkdir;
+        const auto updates = run == Actions::run_write || run == Actions::run_fsync;
         int32_t count = 0;
         if (run == Actions::run_cp || run == Actions::run_mv) {
             count = 2;
         } else if (run == Actions::run_rm) {
             count = pc.argc - 1;
-        } else if (run == Actions::run_touch || run == Actions::run_mkdir) {
-            count = 1;
-        } else if (run == Actions::run_write || run == Actions::run_fsync) {
+        } else if (creates || updates) {
             count = 1;
         }
         for (int32_t i = 1; i <= count; ++i) {

@@ -1,4 +1,5 @@
 #include <abi/command.hpp>
+#include <abi/number.hpp>
 #include <abi/path.hpp>
 #include <syscall_user.hpp>
 
@@ -348,9 +349,9 @@ void handle_tab_complete() {
 // Command Parser (Quotes, >, >> Redirection)
 // ===========================================================================
 
-using command::parse_ipv4;
-using command::parse_uint;
 using command::ParsedCmd;
+using numbers::parse_ipv4;
+using numbers::parse_uint;
 
 // ===========================================================================
 // Built-in Commands (all via U-Mode ecall syscalls!)

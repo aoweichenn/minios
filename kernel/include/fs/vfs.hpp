@@ -181,7 +181,8 @@ Dentry* root_dentry();
 Dentry* path_lookup(const char* path, bool allow_negative = false);
 
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
-File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
+// 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
+[[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
 void file_get(File* f);
 void file_put(File* f);
 

@@ -37,6 +37,7 @@ alignas(u64) u8 g_blk_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES
 alignas(u64) u8 g_ext_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 alignas(u64) u8 g_ext_buf2[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 alignas(u64) u8 g_gdt_blk_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_copy_buf[mm::MINIOS_MM_PAGE_SIZE_BYTES];
 alignas(u64) u8 g_dir_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 alignas(u64) u8 g_zero_blk[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 
@@ -44,7 +45,12 @@ extern const InodeOps MINIOS_FS_MINIFS_INODE_OPS;
 
 // Read metadata block coherently: returns active WAL-staged copy if modified in current tx
 bool read_meta_blk(u64 blk_no, void* dst) {
-    if (journal::read_staged(blk_no, dst)) {
+    // 已提交但尚未完成写回时，各个磁盘块可能来自不同版本，必须先回放。
+    if (journal::pending()) {
+        return false;
+    }
+    const auto staged = journal::read_staged(blk_no, dst);
+    if (staged) {
         return true;
     }
     return drivers::virtio_blk::read_block(blk_no, dst);
@@ -96,40 +102,61 @@ void inode_ht_remove_locked(u32 ino) {
     }
 }
 
-u32 alloc_inode_wal_locked(u32 preferred_group);
-void rollback_inode_reservation(u32 ino);
-void rollback_block_reservation(u64 phys_blk);
+// 位图由 WAL 撤销。组描述符、分配提示和统计量只在内存中修改，必须一起恢复。
+// 每个改动的组至少占一个日志块，故快照的上界与日志一致。调用者持有 g_fs_lock。
+class MetadataTransaction {
+public:
+    explicit operator bool() const { return static_cast<bool>(this->journal_); }
 
-struct InodeReservation {
-    u32 ino;
-    explicit InodeReservation(u32 value) : ino(value) {}
-    InodeReservation(const InodeReservation&) = delete;
-    InodeReservation& operator=(const InodeReservation&) = delete;
-    ~InodeReservation() {
-        if (this->ino != 0) {
-            rollback_inode_reservation(this->ino);
+    [[nodiscard]] bool remember(u32 group) {
+        for (usize i = 0; i < this->count_; ++i) {
+            if (this->saved_[i].group == group) {
+                return true;
+            }
         }
-    }
-    void release() { this->ino = 0; }
-};
-
-struct BlockReservation {
-    u64 block = 0;
-    BlockReservation() = default;
-    BlockReservation(const BlockReservation&) = delete;
-    BlockReservation& operator=(const BlockReservation&) = delete;
-    ~BlockReservation() {
-        if (this->block != 0) {
-            rollback_block_reservation(this->block);
+        if (this->count_ == journal::MINIOS_FS_JOURNAL_BLOCK_LIMIT) {
+            return false;
         }
+        this->saved_[this->count_] = {group, g_gdt[group]};
+        ++this->count_;
+        return true;
     }
-    void hold(u64 value) { this->block = value; }
-    void release() { this->block = 0; }
-};
 
-// ---------------------------------------------------------------------------
-// Block Group Descriptor & Lazy Group Initialization
-// ---------------------------------------------------------------------------
+    [[nodiscard]] bool commit() {
+        const auto complete = this->journal_.commit();
+        // 提交记录落盘后只能重放，不能再恢复旧计数。
+        this->durable_ = complete || journal::pending();
+        return complete;
+    }
+
+    ~MetadataTransaction() {
+        if (this->durable_) {
+            return;
+        }
+        for (usize i = 0; i < this->count_; ++i) {
+            const auto& entry = this->saved_[i];
+            g_gdt[entry.group] = entry.desc;
+        }
+        g_blk_group_hint = this->block_hint_;
+        g_ino_group_hint = this->inode_hint_;
+        g_ext_coalesces = this->merges_;
+        g_ext_tree_splits = this->splits_;
+    }
+
+private:
+    struct SavedGroup {
+        u32 group;
+        GroupDesc desc;
+    };
+    journal::Transaction journal_;
+    SavedGroup saved_[journal::MINIOS_FS_JOURNAL_BLOCK_LIMIT];
+    usize count_ = 0;
+    const u32 block_hint_ = g_blk_group_hint;
+    const u32 inode_hint_ = g_ino_group_hint;
+    const u64 merges_ = g_ext_coalesces;
+    const u64 splits_ = g_ext_tree_splits;
+    bool durable_ = false;
+};
 
 void flush_group_desc_wal_locked(u32 group) {
     u64 blk_idx = group / MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS;
@@ -180,7 +207,8 @@ bool read_disk_inode_locked(u32 ino, DiskInode& out) {
     }
 
     u64 disk_blk = g_gdt[group].inode_table_blk + tbl_blk_off;
-    if (!read_meta_blk(disk_blk, g_blk_buf)) {
+    const auto loaded = read_meta_blk(disk_blk, g_blk_buf);
+    if (!loaded) {
         return false;
     }
     auto* table = reinterpret_cast<const DiskInode*>(g_blk_buf);
@@ -188,7 +216,7 @@ bool read_disk_inode_locked(u32 ino, DiskInode& out) {
     return true;
 }
 
-bool write_disk_inode_wal_locked(const DiskInode& di) {
+bool write_disk_inode_wal_locked(MetadataTransaction& tx, const DiskInode& di) {
     if (di.ino == 0 || di.ino > g_sb_disk.total_inodes) {
         return false;
     }
@@ -200,6 +228,10 @@ bool write_disk_inode_wal_locked(const DiskInode& di) {
 
     // Lazy-zero any untouched inode-table blocks up through tbl_blk_off
     if (tbl_blk_off >= g_gdt[group].itable_zeroed_blks) {
+        const auto saved_group = tx.remember(group);
+        if (!saved_group) {
+            return false;
+        }
         for (u32 b = g_gdt[group].itable_zeroed_blks; b < tbl_blk_off; ++b) {
             journal::log_write(g_gdt[group].inode_table_blk + b, g_zero_blk);
         }
@@ -208,22 +240,22 @@ bool write_disk_inode_wal_locked(const DiskInode& di) {
         flush_group_desc_wal_locked(group);
     } else {
         u64 disk_blk = g_gdt[group].inode_table_blk + tbl_blk_off;
-        if (!read_meta_blk(disk_blk, g_blk_buf)) {
+        const auto loaded = read_meta_blk(disk_blk, g_blk_buf);
+        if (!loaded) {
             return false;
         }
     }
 
     auto* table = reinterpret_cast<DiskInode*>(g_blk_buf);
     table[slot] = di;
-    journal::log_write(g_gdt[group].inode_table_blk + tbl_blk_off, g_blk_buf);
-    return true;
+    return journal::log_write(g_gdt[group].inode_table_blk + tbl_blk_off, g_blk_buf);
 }
 
 // ---------------------------------------------------------------------------
 // Block & Inode Allocators (64-bit word bitmap scan across Block Groups)
 // ---------------------------------------------------------------------------
 
-u64 alloc_block_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
+u64 alloc_block_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
     constexpr usize MINIOS_FS_MINIFS_BLOCK_WORDS = drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(u64);
     u32 ng = g_sb_disk.num_groups;
     u32 start_g = (preferred_group < ng) ? preferred_group : g_blk_group_hint;
@@ -234,8 +266,13 @@ u64 alloc_block_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
             continue;
         }
 
+        const auto saved_group = tx.remember(g);
+        if (!saved_group) {
+            return 0;
+        }
         ensure_group_block_bitmap_wal_locked(g);
-        if (!read_meta_blk(g_gdt[g].block_bitmap_blk, g_blk_buf)) {
+        const auto loaded = read_meta_blk(g_gdt[g].block_bitmap_blk, g_blk_buf);
+        if (!loaded) {
             return 0;
         }
 
@@ -268,40 +305,47 @@ u64 alloc_block_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
     return 0;
 }
 
-void free_block_wal_locked(u64 phys_blk) {
+bool free_block_wal_locked(MetadataTransaction& tx, u64 phys_blk) {
     if (phys_blk == 0 || phys_blk >= g_sb_disk.total_blocks) {
-        return;
+        return false;
     }
     u32 g = static_cast<u32>(phys_blk / g_sb_disk.blocks_per_group);
     if (g >= g_sb_disk.num_groups) {
-        return;
+        return false;
     }
     if (phys_blk < g_gdt[g].data_start_blk) {
-        return;
+        return false;
     }
 
     u32 local_blk = static_cast<u32>(phys_blk - g_gdt[g].data_start_blk);
     if (local_blk >= g_gdt[g].data_blocks_cnt) {
-        return;
+        return false;
     }
     if ((g_gdt[g].flags & MINIOS_FS_MINIFS_GROUP_BLOCK_UNINIT_MASK) != 0) {
-        return;
+        return false;
     }
 
-    if (!read_meta_blk(g_gdt[g].block_bitmap_blk, g_blk_buf)) {
-        return;
+    const auto loaded = read_meta_blk(g_gdt[g].block_bitmap_blk, g_blk_buf);
+    if (!loaded) {
+        return false;
     }
     u32 byte_idx = local_blk / 8;
     u8 mask = static_cast<u8>(1U << (local_blk % 8));
-    if ((g_blk_buf[byte_idx] & mask) != 0) {
-        g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
-        journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
-        ++g_gdt[g].free_blocks_cnt;
-        flush_group_desc_wal_locked(g);
+    if ((g_blk_buf[byte_idx] & mask) == 0) {
+        return false;
     }
+    const auto saved_group = tx.remember(g);
+    if (!saved_group) {
+        return false;
+    }
+    g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
+    journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
+    ++g_gdt[g].free_blocks_cnt;
+    flush_group_desc_wal_locked(g);
+    return true;
 }
 
-u32 alloc_inode_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
+u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
     constexpr usize MINIOS_FS_MINIFS_BLOCK_WORDS = drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(u64);
     u32 ng = g_sb_disk.num_groups;
     u32 start_g = (preferred_group < ng) ? preferred_group : g_ino_group_hint;
@@ -312,8 +356,13 @@ u32 alloc_inode_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
             continue;
         }
 
+        const auto saved_group = tx.remember(g);
+        if (!saved_group) {
+            return 0;
+        }
         ensure_group_inode_bitmap_wal_locked(g);
-        if (!read_meta_blk(g_gdt[g].inode_bitmap_blk, g_blk_buf)) {
+        const auto loaded = read_meta_blk(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+        if (!loaded) {
             return 0;
         }
 
@@ -346,58 +395,36 @@ u32 alloc_inode_wal_locked(u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
     return 0;
 }
 
-void free_inode_wal_locked(u32 ino) {
+bool free_inode_wal_locked(MetadataTransaction& tx, u32 ino) {
     if (ino <= 1 || ino > g_sb_disk.total_inodes) {
-        return;
+        return false;
     }
     u32 idx = ino - 1;
     u32 g = idx / g_sb_disk.inodes_per_group;
     u32 local = idx % g_sb_disk.inodes_per_group;
     if ((g_gdt[g].flags & MINIOS_FS_MINIFS_GROUP_INODE_UNINIT_MASK) != 0) {
-        return;
+        return false;
     }
 
-    if (!read_meta_blk(g_gdt[g].inode_bitmap_blk, g_blk_buf)) {
-        return;
+    const auto loaded = read_meta_blk(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+    if (!loaded) {
+        return false;
     }
     u32 byte_idx = local / 8;
     u8 mask = static_cast<u8>(1U << (local % 8));
-    if ((g_blk_buf[byte_idx] & mask) != 0) {
-        g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
-        journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
-        ++g_gdt[g].free_inodes_cnt;
-        flush_group_desc_wal_locked(g);
+    if ((g_blk_buf[byte_idx] & mask) == 0) {
+        return false;
     }
+    const auto saved_group = tx.remember(g);
+    if (!saved_group) {
+        return false;
+    }
+    g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
+    journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+    ++g_gdt[g].free_inodes_cnt;
+    flush_group_desc_wal_locked(g);
+    return true;
 }
-
-// Roll back an allocation whose transaction has not durably committed.
-// The bitmap on disk was never changed, so only the in-memory group descriptor
-// needs its free counter restored before the transaction is aborted.
-void rollback_inode_reservation(u32 ino) {
-    if (ino <= 1 || ino > g_sb_disk.total_inodes) {
-        return;
-    }
-    const auto group = (ino - 1) / g_sb_disk.inodes_per_group;
-    if (group >= g_sb_disk.num_groups) {
-        return;
-    }
-    ++g_gdt[group].free_inodes_cnt;
-}
-
-void rollback_block_reservation(u64 phys_blk) {
-    if (phys_blk == 0 || phys_blk >= g_sb_disk.total_blocks) {
-        return;
-    }
-    const auto group = static_cast<u32>(phys_blk / g_sb_disk.blocks_per_group);
-    if (group >= g_sb_disk.num_groups) {
-        return;
-    }
-    ++g_gdt[group].free_blocks_cnt;
-}
-
-// ---------------------------------------------------------------------------
-// Modern ext4-style Extent Tree Operations (depth 0 inline -> depth 1 B-tree)
-// ---------------------------------------------------------------------------
 
 void init_inode_extents(DiskInode& di) {
     di.eh.magic = MINIOS_FS_MINIFS_EXTENT_MAGIC;
@@ -408,13 +435,16 @@ void init_inode_extents(DiskInode& di) {
     memset(di.extents, 0, sizeof(di.extents));
 }
 
-u64 extent_lookup_locked(const DiskInode& di, u32 logical_blk) {
-    if (!valid_root(di.eh) || di.eh.entries == 0) {
-        return 0;
+// 只有成功查询且没有映射时，block == 0 才表示空洞。
+bool extent_lookup_locked(const DiskInode& di, u32 logical_blk, u64& block) {
+    block = 0;
+    if (!valid_root(di.eh)) {
+        return false;
     }
 
     if (di.eh.depth == 0) {
-        return extent_array_lookup(di.extents, di.eh.entries, logical_blk);
+        block = extent_array_lookup(di.extents, di.eh.entries, logical_blk);
+        return true;
     }
 
     // Depth 1: locate the rightmost index entry with idx.logical_blk <= logical_blk
@@ -427,32 +457,35 @@ u64 extent_lookup_locked(const DiskInode& di, u32 logical_blk) {
         }
     }
     if (chosen < 0) {
-        return 0;
+        return true;
     }
 
-    if (!read_meta_blk(di.indices[chosen].leaf_blk, g_ext_buf)) {
-        return 0;
+    const auto loaded = read_meta_blk(di.indices[chosen].leaf_blk, g_ext_buf);
+    if (!loaded) {
+        return false;
     }
     auto* eb = reinterpret_cast<const ExtentBlock*>(g_ext_buf);
     if (!valid_leaf(eb->eh)) {
-        return 0;
+        return false;
     }
-    return extent_array_lookup(eb->extents, eb->eh.entries, logical_blk);
+    block = extent_array_lookup(eb->extents, eb->eh.entries, logical_blk);
+    return true;
 }
 
-bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
+bool extent_insert_wal_locked(MetadataTransaction& tx, DiskInode& di, u32 logical_blk, u64 phys_blk) {
     if (!valid_root(di.eh)) {
         return false;
     }
     u32 ino_group = (di.ino > 0) ? ((di.ino - 1) / g_sb_disk.inodes_per_group) : 0;
 
     if (di.eh.depth == 0) {
-        if (insert_extent(di.extents, di.eh.entries, logical_blk, phys_blk, g_ext_coalesces)) {
+        const auto inserted = insert_extent(di.extents, di.eh.entries, logical_blk, phys_blk, g_ext_coalesces);
+        if (inserted) {
             return true;
         }
 
         // Inline extents full (4/4) -> promote Extent Tree from depth 0 to depth 1!
-        u64 leaf_blk = alloc_block_wal_locked(ino_group);
+        u64 leaf_blk = alloc_block_wal_locked(tx, ino_group);
         if (leaf_blk == 0) {
             return false;
         }
@@ -465,7 +498,8 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
         eb->eh.depth = 0;
         memcpy(eb->extents, di.extents, di.eh.entries * sizeof(MiniExtent));
 
-        if (!insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces)) {
+        const auto promoted = insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
+        if (!promoted) {
             return false;
         }
         journal::log_write(leaf_blk, g_ext_buf);
@@ -489,7 +523,8 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
     }
 
     u64 leaf_blk = di.indices[idx_i].leaf_blk;
-    if (!read_meta_blk(leaf_blk, g_ext_buf)) {
+    const auto loaded = read_meta_blk(leaf_blk, g_ext_buf);
+    if (!loaded) {
         return false;
     }
     auto* eb = reinterpret_cast<ExtentBlock*>(g_ext_buf);
@@ -497,7 +532,8 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
     if (!valid_leaf(eb->eh)) {
         return false;
     }
-    if (insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces)) {
+    const auto inserted = insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
+    if (inserted) {
         di.indices[idx_i].logical_blk = eb->extents[0].logical_blk;
         journal::log_write(leaf_blk, g_ext_buf);
         return true;
@@ -507,7 +543,7 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
     if (di.eh.entries >= MINIOS_FS_MINIFS_INLINE_EXTENTS) {
         return false;
     }
-    u64 new_leaf_blk = alloc_block_wal_locked(ino_group);
+    u64 new_leaf_blk = alloc_block_wal_locked(tx, ino_group);
     if (new_leaf_blk == 0) {
         return false;
     }
@@ -524,10 +560,10 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
     right->eh.entries = right_cnt;
     eb->eh.entries = mid;
 
-    if (logical_blk >= right->extents[0].logical_blk) {
-        insert_extent(right->extents, right->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
-    } else {
-        insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
+    auto* const dest = logical_blk >= right->extents[0].logical_blk ? right : eb;
+    const auto split_inserted = insert_extent(dest->extents, dest->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
+    if (!split_inserted) {
+        return false;
     }
 
     journal::log_write(leaf_blk, g_ext_buf);
@@ -544,57 +580,48 @@ bool extent_insert_wal_locked(DiskInode& di, u32 logical_blk, u64 phys_blk) {
     return true;
 }
 
-void extent_free_all_wal_locked(DiskInode& di) {
-    if (!valid_root(di.eh)) {
-        return;
-    }
-
-    if (di.eh.depth == 0) {
-        for (u16 i = 0; i < di.eh.entries; ++i) {
-            for (u16 k = 0; k < di.extents[i].len; ++k) {
-                free_block_wal_locked(di.extents[i].phys_blk + k);
+bool free_extents_locked(MetadataTransaction& tx, const MiniExtent* entries, u16 count) {
+    for (u16 i = 0; i < count; ++i) {
+        for (u32 k = 0; k < entries[i].len; ++k) {
+            const auto freed = free_block_wal_locked(tx, entries[i].phys_blk + k);
+            if (!freed) {
+                return false;
             }
         }
-    } else {
-        for (u16 i = 0; i < di.eh.entries; ++i) {
-            u64 leaf_blk = di.indices[i].leaf_blk;
-            if (read_meta_blk(leaf_blk, g_ext_buf)) {
-                auto* eb = reinterpret_cast<const ExtentBlock*>(g_ext_buf);
-                if (!valid_leaf(eb->eh)) {
-                    return;
-                }
-                for (u16 j = 0; j < eb->eh.entries; ++j) {
-                    for (u16 k = 0; k < eb->extents[j].len; ++k) {
-                        free_block_wal_locked(eb->extents[j].phys_blk + k);
-                    }
-                }
-            }
-            free_block_wal_locked(leaf_blk);
-        }
     }
-    init_inode_extents(di);
+    return true;
 }
 
-// ---------------------------------------------------------------------------
-// Load VFS Inode (backed by Linux-style Inode Hash Table)
-// ---------------------------------------------------------------------------
+bool free_data_locked(MetadataTransaction& tx, const DiskInode& di) {
+    if (!valid_root(di.eh)) {
+        return false;
+    }
+    if (di.eh.depth == 0) {
+        return free_extents_locked(tx, di.extents, di.eh.entries);
+    }
+    for (u16 i = 0; i < di.eh.entries; ++i) {
+        const auto leaf = di.indices[i].leaf_blk;
+        const auto loaded = read_meta_blk(leaf, g_ext_buf);
+        if (!loaded) {
+            return false;
+        }
+        const auto* const block = reinterpret_cast<const ExtentBlock*>(g_ext_buf);
+        if (!valid_leaf(block->eh)) {
+            return false;
+        }
+        const auto released = free_extents_locked(tx, block->extents, block->eh.entries);
+        if (!released) {
+            return false;
+        }
+        const auto freed = free_block_wal_locked(tx, leaf);
+        if (!freed) {
+            return false;
+        }
+    }
+    return true;
+}
 
-Inode* load_vfs_inode_locked(u32 ino) {
-    if (ino == 0 || ino > g_sb_disk.total_inodes) {
-        return nullptr;
-    }
-    if (Inode* cached = inode_ht_find_locked(ino)) {
-        return cached;
-    }
-
-    DiskInode di{};
-    if (!read_disk_inode_locked(ino, di)) {
-        return nullptr;
-    }
-    if (di.ino == 0) {
-        return nullptr;
-    }
-
+Inode* cache_inode_locked(const DiskInode& di) {
     auto* v = new Inode();
     v->ino = di.ino;
     v->type = static_cast<InodeType>(di.type);
@@ -605,6 +632,26 @@ Inode* load_vfs_inode_locked(u32 ino) {
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
     inode_ht_insert_locked(v);
     return v;
+}
+
+Inode* load_vfs_inode_locked(u32 ino) {
+    if (ino == 0 || ino > g_sb_disk.total_inodes) {
+        return nullptr;
+    }
+    if (Inode* cached = inode_ht_find_locked(ino)) {
+        return cached;
+    }
+
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(ino, di);
+    if (!loaded) {
+        return nullptr;
+    }
+    if (di.ino != ino || di.nlink == 0) {
+        return nullptr;
+    }
+
+    return cache_inode_locked(di);
 }
 
 // ---------------------------------------------------------------------------
@@ -750,30 +797,98 @@ u32 dir_block_count(const DiskInode& di) {
     return static_cast<u32>((di.size + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) / mm::MINIOS_MM_PAGE_SIZE_BYTES);
 }
 
-Inode* mini_lookup(Inode* dir, const char* name) {
-    sync::IrqLockGuard g(g_fs_lock);
-    DiskInode di{};
-    if (!read_disk_inode_locked(static_cast<u32>(dir->ino), di)) {
-        return nullptr;
-    }
+// 成功且 ino 为零表示不存在。读取失败不允许据此创建或删除名字。
+// name 为空指针时搜索任一有效项，给删除目录的判空步骤使用。
+struct DirectorySlot {
+    u64 block = 0;
+    usize index = 0;
+    u32 ino = 0;
+};
 
-    u32 nblks = dir_block_count(di);
-    for (u32 lb = 0; lb < nblks; ++lb) {
-        u64 pblk = extent_lookup_locked(di, lb);
-        if (pblk == 0) {
-            continue;
+bool find_entry_locked(const DiskInode& di, const char* name, DirectorySlot& slot) {
+    const auto count = dir_block_count(di);
+    for (u32 i_block = 0; i_block < count; ++i_block) {
+        u64 block{};
+        const auto mapped = extent_lookup_locked(di, i_block, block);
+        if (!mapped || !block) {
+            return false;
         }
-        if (!drivers::virtio_blk::read_block(pblk, g_dir_buf)) {
-            continue;
+        const auto loaded = read_meta_blk(block, g_dir_buf);
+        if (!loaded) {
+            return false;
         }
-        auto* ents = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
-        for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS; ++j) {
-            if (ents[j].ino != 0 && strcmp(ents[j].name, name) == 0) {
-                return load_vfs_inode_locked(ents[j].ino);
+        const auto* const entries = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
+        for (usize i = 0; i < MINIOS_FS_MINIFS_BLOCK_DIRENTS; ++i) {
+            const auto& entry = entries[i];
+            if (entry.ino == 0) {
+                // 记住首个空位，仍须查完整个目录才能确认没有重名。
+                if (!slot.block) {
+                    slot = {block, i, 0};
+                }
+                continue;
             }
+            if (name && strncmp(entry.name, name, sizeof(entry.name)) != 0) {
+                continue;
+            }
+            slot = {block, i, entry.ino};
+            return true;
         }
     }
-    return nullptr;
+    return true;
+}
+
+LookupResult mini_lookup(Inode* dir, const char* name) {
+    sync::IrqLockGuard guard(g_fs_lock);
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(dir->ino), di);
+    if (!loaded) {
+        return {.failed = true};
+    }
+    DirectorySlot slot{};
+    const auto scanned = find_entry_locked(di, name, slot);
+    if (!scanned) {
+        return {.failed = true};
+    }
+    if (!slot.ino) {
+        return {};
+    }
+    auto* const inode = load_vfs_inode_locked(slot.ino);
+    return {inode, inode == nullptr};
+}
+
+bool insert_child_locked(MetadataTransaction& tx, DiskInode& parent, const DiskInode& child, const char* name,
+                         DirectorySlot slot) {
+    if (slot.block) {
+        const auto loaded = read_meta_blk(slot.block, g_dir_buf);
+        if (!loaded) {
+            return false;
+        }
+    } else {
+        const auto group = (parent.ino - 1) / g_sb_disk.inodes_per_group;
+        slot.block = alloc_block_wal_locked(tx, group);
+        if (!slot.block) {
+            return false;
+        }
+        const auto logical = dir_block_count(parent);
+        const auto inserted = extent_insert_wal_locked(tx, parent, logical, slot.block);
+        if (!inserted) {
+            return false;
+        }
+        parent.size = static_cast<u64>(logical + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        parent.mtime_tick = arch::timer::ticks();
+        const auto saved = write_disk_inode_wal_locked(tx, parent);
+        if (!saved) {
+            return false;
+        }
+        memset(g_dir_buf, 0, sizeof(g_dir_buf));
+    }
+    auto& entry = reinterpret_cast<DiskDirEntry*>(g_dir_buf)[slot.index];
+    entry = {};
+    entry.ino = child.ino;
+    entry.type = child.type;
+    // 入口已验证容量，复制名字及结尾 NUL。
+    memcpy(entry.name, name, strlen(name) + 1);
+    return journal::log_write(slot.block, g_dir_buf);
 }
 
 Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
@@ -783,13 +898,19 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     }
     sync::IrqLockGuard g(g_fs_lock);
     DiskInode parent_di{};
-    if (!read_disk_inode_locked(static_cast<u32>(dir->ino), parent_di)) {
+    const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(dir->ino), parent_di);
+    if (!loaded_inode) {
         return nullptr;
     }
 
+    DirectorySlot existing{};
+    const auto scanned = find_entry_locked(parent_di, name, existing);
+    if (!scanned || existing.ino) {
+        return nullptr;
+    }
     u32 parent_grp = (parent_di.ino > 0) ? ((parent_di.ino - 1) / g_sb_disk.inodes_per_group) : 0;
 
-    journal::Transaction tx;
+    MetadataTransaction tx;
     if (!tx) {
         return nullptr;
     }
@@ -798,13 +919,10 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     u32 pref_grp = (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE && g_sb_disk.num_groups > 1)
                        ? ((parent_grp + 1) % g_sb_disk.num_groups)
                        : parent_grp;
-    u32 new_ino = alloc_inode_wal_locked(pref_grp);
+    u32 new_ino = alloc_inode_wal_locked(tx, pref_grp);
     if (new_ino == 0) {
         return nullptr;
     }
-    InodeReservation inode_reservation{new_ino};
-    BlockReservation block_reservation;
-
     DiskInode child_di{};
     child_di.ino = new_ino;
     child_di.type = static_cast<u8>(type);
@@ -813,74 +931,21 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     child_di.ctime_tick = arch::timer::ticks();
     child_di.mtime_tick = child_di.ctime_tick;
     init_inode_extents(child_di);
-    if (!write_disk_inode_wal_locked(child_di)) {
+    const auto saved = write_disk_inode_wal_locked(tx, child_di);
+    if (!saved) {
         return nullptr;
     }
 
-    // Search existing directory blocks for a free slot
-    bool placed = false;
-    u32 nblks = dir_block_count(parent_di);
-    for (u32 lb = 0; lb < nblks && !placed; ++lb) {
-        u64 pblk = extent_lookup_locked(parent_di, lb);
-        if (pblk == 0) {
-            continue;
-        }
-        if (!read_meta_blk(pblk, g_dir_buf)) {
-            return nullptr;
-        }
-        auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
-        for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS; ++j) {
-            if (ents[j].ino == 0) {
-                ents[j].ino = new_ino;
-                ents[j].type = static_cast<u8>(type);
-                memset(ents[j].name, 0, sizeof(ents[j].name));
-                memcpy(ents[j].name, name, strlen(name) + 1);  // 包括 NUL，入口已验证容量。
-                if (!journal::log_write(pblk, g_dir_buf)) {
-                    return nullptr;
-                }
-                placed = true;
-                break;
-            }
-        }
-    }
-
-    // Grow directory by 1 extent-mapped block if full
+    const auto placed = insert_child_locked(tx, parent_di, child_di, name, existing);
     if (!placed) {
-        u64 new_blk = alloc_block_wal_locked(parent_grp);
-        if (!new_blk) {
-            return nullptr;
-        }
-        block_reservation.hold(new_blk);
-        if (!extent_insert_wal_locked(parent_di, nblks, new_blk)) {
-            return nullptr;
-        }
-        memset(g_dir_buf, 0, sizeof(g_dir_buf));
-        auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
-        ents[0].ino = new_ino;
-        ents[0].type = static_cast<u8>(type);
-        memcpy(ents[0].name, name, strlen(name) + 1);  // 包括 NUL。
-        if (!journal::log_write(new_blk, g_dir_buf)) {
-            return nullptr;
-        }
-
-        parent_di.size = static_cast<u64>(nblks + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        parent_di.mtime_tick = arch::timer::ticks();
-        if (!write_disk_inode_wal_locked(parent_di)) {
-            return nullptr;
-        }
-    }
-    if (!tx.commit()) {
-        if (journal::pending()) {
-            inode_reservation.release();
-            block_reservation.release();
-        }
         return nullptr;
     }
-
-    inode_reservation.release();
-    block_reservation.release();
+    const auto committed = tx.commit();
+    if (!committed) {
+        return nullptr;
+    }
     dir->size = parent_di.size;
-    return load_vfs_inode_locked(new_ino);
+    return cache_inode_locked(child_di);
 }
 
 Inode* mini_create(Inode* dir, const char* name) {
@@ -891,74 +956,149 @@ Inode* mini_mkdir(Inode* dir, const char* name) {
     return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
 }
 
-bool mini_unlink(Inode* dir, const char* name) {
-    sync::IrqLockGuard g(g_fs_lock);
-    DiskInode parent_di{};
-    if (!read_disk_inode_locked(static_cast<u32>(dir->ino), parent_di)) {
+bool reclaim_inode_locked(MetadataTransaction& tx, const DiskInode& di) {
+    const auto freed = free_data_locked(tx, di);
+    if (!freed) {
+        return false;
+    }
+    // 写回时仍需要原编号定位 inode 表中的槽位。
+    DiskInode cleared{};
+    cleared.ino = di.ino;
+    const auto saved = write_disk_inode_wal_locked(tx, cleared);
+    if (!saved) {
+        return false;
+    }
+    return free_inode_wal_locked(tx, di.ino);
+}
+
+bool detachable_locked(const DiskInode& di) {
+    if (di.type != static_cast<u8>(InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE)) {
+        return true;
+    }
+    DirectorySlot child{};
+    const auto scanned = find_entry_locked(di, nullptr, child);
+    return scanned && !child.ino;
+}
+
+bool mini_unlink(Inode* dir, const char* name, Inode* target) {
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto number = static_cast<u32>(target->ino);
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(number, di);
+    if (!loaded || di.ino != number) {
+        return false;
+    }
+    if (di.type != static_cast<u8>(target->type) || !di.nlink) {
+        return false;
+    }
+    const auto detachable = detachable_locked(di);
+    if (!detachable) {
         return false;
     }
 
-    u32 nblks = dir_block_count(parent_di);
-    for (u32 lb = 0; lb < nblks; ++lb) {
-        u64 pblk = extent_lookup_locked(parent_di, lb);
-        if (pblk == 0) {
-            continue;
-        }
-        if (!drivers::virtio_blk::read_block(pblk, g_dir_buf)) {
-            continue;
-        }
-        auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
-        for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS; ++j) {
-            if (ents[j].ino != 0 && strcmp(ents[j].name, name) == 0) {
-                u32 target_ino = ents[j].ino;
-                if (!journal::begin_tx()) {
-                    return false;
-                }
-                ents[j].ino = 0;
-                ents[j].name[0] = '\0';
-                journal::log_write(pblk, g_dir_buf);
+    DiskInode parent{};
+    const auto parent_loaded = read_disk_inode_locked(static_cast<u32>(dir->ino), parent);
+    if (!parent_loaded) {
+        return false;
+    }
+    DirectorySlot entry{};
+    const auto scanned = find_entry_locked(parent, name, entry);
+    if (!scanned || entry.ino != number) {
+        return false;
+    }
 
-                DiskInode target_di{};
-                const auto loaded = read_disk_inode_locked(target_ino, target_di);
-                if (loaded && target_di.ino != 0) {
-                    extent_free_all_wal_locked(target_di);
-                    target_di.ino = 0;
-                    target_di.size = 0;
-                    write_disk_inode_wal_locked(target_di);
-                    free_inode_wal_locked(target_ino);
-                }
-                if (!journal::commit_tx()) {
-                    return false;
-                }
-                if (Inode* cached = inode_ht_find_locked(target_ino)) {
-                    page_cache::invalidate_inode(cached);
-                    cached->nlink = 0;
-                    cached->size = 0;
-                    inode_ht_remove_locked(target_ino);
-                }
-                return true;
-            }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    // find_entry_locked 命中时，g_dir_buf 仍是该目录块。
+    auto* const entries = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
+    entries[entry.index] = {};
+    const auto logged = journal::log_write(entry.block, g_dir_buf);
+    if (!logged) {
+        return false;
+    }
+    const auto references = target->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    const auto held = references > 1;  // 目录树自身保留一个引用。
+    di.nlink = 0;
+    if (held) {
+        const auto saved = write_disk_inode_wal_locked(tx, di);
+        if (!saved) {
+            return false;
+        }
+    } else {
+        const auto released = reclaim_inode_locked(tx, di);
+        if (!released) {
+            return false;
         }
     }
-    return false;
+    const auto committed = tx.commit();
+    if (!committed) {
+        return false;
+    }
+    target->nlink = 0;
+    if (!held) {
+        inode_ht_remove_locked(number);
+    }
+    return true;
+}
+
+bool reclaim_unlinked_locked(u32 number) {
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(number, di);
+    if (!loaded || di.ino != number) {
+        return false;
+    }
+    if (di.nlink != 0) {
+        return false;
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    const auto freed = reclaim_inode_locked(tx, di);
+    if (!freed) {
+        return false;
+    }
+    return tx.commit();
+}
+
+void mini_destroy_inode(Inode* inode) {
+    page_cache::invalidate_inode(inode);
+    {
+        sync::IrqLockGuard guard(g_fs_lock);
+        const auto number = static_cast<u32>(inode->ino);
+        // 已同步回收的编号可能已被新文件复用，必须比较对象身份。
+        if (inode_ht_find_locked(number) == inode) {
+            const auto freed = reclaim_unlinked_locked(number);
+            if (!freed) {
+                lib::kprintf("[minifs] deferred reclaim failed for inode %u\n", number);
+            }
+            inode_ht_remove_locked(number);
+        }
+    }
+    delete inode;
 }
 
 usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
     sync::IrqLockGuard g(g_fs_lock);
     DiskInode di{};
-    if (!read_disk_inode_locked(static_cast<u32>(dir->ino), di)) {
+    const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(dir->ino), di);
+    if (!loaded_inode) {
         return 0;
     }
 
     usize count = 0;
     u32 nblks = dir_block_count(di);
     for (u32 lb = 0; lb < nblks && count < max_entries; ++lb) {
-        u64 pblk = extent_lookup_locked(di, lb);
-        if (pblk == 0) {
-            continue;
+        u64 pblk{};
+        const auto mapped = extent_lookup_locked(di, lb, pblk);
+        if (!mapped || !pblk) {
+            return count;
         }
-        if (!drivers::virtio_blk::read_block(pblk, g_dir_buf)) {
-            continue;
+        const auto loaded = read_meta_blk(pblk, g_dir_buf);
+        if (!loaded) {
+            return count;
         }
         auto* ents = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS && count < max_entries; ++j) {
@@ -968,7 +1108,8 @@ usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
                 out[count].ino = ents[j].ino;
                 out[count].type = static_cast<InodeType>(ents[j].type);
                 DiskInode ci{};
-                out[count].size = read_disk_inode_locked(ents[j].ino, ci) ? ci.size : 0;
+                const auto child_loaded = read_disk_inode_locked(ents[j].ino, ci);
+                out[count].size = child_loaded ? ci.size : 0;
                 ++count;
             }
         }
@@ -983,11 +1124,16 @@ usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
 bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
     sync::IrqLockGuard g(g_fs_lock);
     DiskInode di{};
-    if (!read_disk_inode_locked(static_cast<u32>(ino->ino), di)) {
+    const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
+    if (!loaded_inode) {
         return false;
     }
 
-    u64 pblk = extent_lookup_locked(di, static_cast<u32>(page_idx));
+    u64 pblk{};
+    const auto mapped = extent_lookup_locked(di, static_cast<u32>(page_idx), pblk);
+    if (!mapped) {
+        return false;
+    }
     if (pblk == 0) {
         memset(buf, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         return true;
@@ -996,79 +1142,140 @@ bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
 }
 
 bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
-    sync::IrqLockGuard g(g_fs_lock);
+    sync::IrqLockGuard guard(g_fs_lock);
     DiskInode di{};
-    if (!read_disk_inode_locked(static_cast<u32>(ino->ino), di)) {
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
+    if (!loaded) {
         return false;
     }
-
-    u32 logical = static_cast<u32>(page_idx);
-    u64 pblk = extent_lookup_locked(di, logical);
-
-    if (pblk == 0) {
-        u32 pref_grp = (di.ino > 0) ? ((di.ino - 1) / g_sb_disk.inodes_per_group) : 0;
-        if (!journal::begin_tx()) {
+    const auto logical = static_cast<u32>(page_idx);
+    u64 block{};
+    const auto mapped = extent_lookup_locked(di, logical, block);
+    if (!mapped) {
+        return false;
+    }
+    if (block && di.size == ino->size) {
+        return drivers::virtio_blk::write_block(block, buf);
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    if (!block) {
+        const auto group = (di.ino - 1) / g_sb_disk.inodes_per_group;
+        block = alloc_block_wal_locked(tx, group);
+        if (!block) {
             return false;
         }
-        pblk = alloc_block_wal_locked(pref_grp);
-        if (!pblk) {
-            journal::abort_tx();
-            return false;
-        }
-        if (!extent_insert_wal_locked(di, logical, pblk)) {
-            journal::abort_tx();
-            return false;
-        }
-        di.size = ino->size;
-        di.mtime_tick = arch::timer::ticks();
-        write_disk_inode_wal_locked(di);
-        if (!journal::commit_tx()) {
+        const auto inserted = extent_insert_wal_locked(tx, di, logical, block);
+        if (!inserted) {
             return false;
         }
     }
-
-    bool ok = drivers::virtio_blk::write_block(pblk, buf);
-    if (ok && di.size != ino->size) {
-        di.size = ino->size;
-        di.mtime_tick = arch::timer::ticks();
-        if (!journal::begin_tx()) {
-            return false;
-        }
-        write_disk_inode_wal_locked(di);
-        if (!journal::commit_tx()) {
-            return false;
-        }
+    const auto written = drivers::virtio_blk::write_block(block, buf);
+    if (!written) {
+        return false;
     }
-    return ok;
+    di.size = ino->size;
+    di.mtime_tick = arch::timer::ticks();
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return false;
+    }
+    return tx.commit();
 }
 
 void mini_truncate(Inode* ino, u64 new_size) {
-    page_cache::invalidate_inode(ino);
-    sync::IrqLockGuard g(g_fs_lock);
+    sync::IrqLockGuard guard(g_fs_lock);
     DiskInode di{};
-    if (read_disk_inode_locked(static_cast<u32>(ino->ino), di)) {
-        if (!journal::begin_tx()) {
-            return;
-        }
-        if (new_size == 0) {
-            extent_free_all_wal_locked(di);
-        }
-        di.size = new_size;
-        di.mtime_tick = arch::timer::ticks();
-        write_disk_inode_wal_locked(di);
-        if (!journal::commit_tx()) {
-            return;
-        }
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
+    if (!loaded) {
+        return;
     }
-    ino->size = new_size;
-}
-
-void mini_destroy_inode(Inode* ino) {
-    if (!ino) {
+    MetadataTransaction tx;
+    if (!tx) {
+        return;
+    }
+    if (new_size == 0) {
+        const auto freed = free_data_locked(tx, di);
+        if (!freed) {
+            return;
+        }
+        init_inode_extents(di);
+        di.mtime_tick = arch::timer::ticks();
+    }
+    di.size = new_size;
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return;
+    }
+    const auto committed = tx.commit();
+    if (!committed) {
         return;
     }
     page_cache::invalidate_inode(ino);
-    delete ino;
+    ino->size = new_size;
+}
+
+// 全部数据只写到新块。旧映射一直保留到同一笔 WAL 事务切换 inode 并归还旧块。
+bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage) {
+    const auto group = (next.ino - 1) / g_sb_disk.inodes_per_group;
+    for (u32 index = 0; index * mm::MINIOS_MM_PAGE_SIZE_BYTES < stage->size; ++index) {
+        const auto loaded = stage->iops->read_page(stage, index, g_copy_buf);
+        if (!loaded) {
+            return false;
+        }
+        const auto block = alloc_block_wal_locked(tx, group);
+        if (!block) {
+            return false;
+        }
+        const auto inserted = extent_insert_wal_locked(tx, next, index, block);
+        if (!inserted) {
+            return false;
+        }
+        const auto written = drivers::virtio_blk::write_block(block, g_copy_buf);
+        if (!written) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mini_replace(Inode* target, Inode* stage) {
+    sync::IrqLockGuard guard(g_fs_lock);
+    DiskInode old{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(target->ino), old);
+    if (!loaded || old.ino != target->ino) {
+        return false;
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    auto next = old;
+    init_inode_extents(next);
+    const auto staged = stage_blocks_locked(tx, next, stage);
+    if (!staged) {
+        return false;
+    }
+    const auto freed = free_data_locked(tx, old);
+    if (!freed) {
+        return false;
+    }
+    next.size = stage->size;
+    next.mtime_tick = arch::timer::ticks();
+    const auto saved = write_disk_inode_wal_locked(tx, next);
+    if (!saved) {
+        return false;
+    }
+    const auto committed = tx.commit();
+    if (!committed && !journal::pending()) {
+        return false;
+    }
+    // 已经持久化但写回失败时仍报告失败，mv 必须保留源文件。回放后使用新版本。
+    page_cache::invalidate_inode(target);
+    target->size = next.size;
+    return committed;
 }
 
 const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
@@ -1081,6 +1288,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .read_page = mini_read_page,
     .write_page = mini_write_page,
     .truncate = mini_truncate,
+    .replace = mini_replace,
     .destroy = mini_destroy_inode,
 };
 

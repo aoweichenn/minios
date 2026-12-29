@@ -729,7 +729,8 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
 
     u32 parent_grp = (parent_di.ino > 0) ? ((parent_di.ino - 1) / g_sb_disk.inodes_per_group) : 0;
 
-    if (!journal::begin_tx()) {
+    journal::Transaction tx;
+    if (!tx) {
         return nullptr;
     }
 
@@ -740,7 +741,6 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
                        : parent_grp;
     u32 new_ino = alloc_inode_wal_locked(pref_grp);
     if (new_ino == 0) {
-        journal::abort_tx();
         return nullptr;
     }
 
@@ -752,7 +752,9 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     child_di.ctime_tick = arch::timer::ticks();
     child_di.mtime_tick = child_di.ctime_tick;
     init_inode_extents(child_di);
-    write_disk_inode_wal_locked(child_di);
+    if (!write_disk_inode_wal_locked(child_di)) {
+        return nullptr;
+    }
 
     // Search existing directory blocks for a free slot
     bool placed = false;
@@ -763,7 +765,7 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
             continue;
         }
         if (!read_meta_blk(pblk, g_dir_buf)) {
-            continue;
+            return nullptr;
         }
         auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS; ++j) {
@@ -771,8 +773,10 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
                 ents[j].ino = new_ino;
                 ents[j].type = static_cast<u8>(type);
                 memset(ents[j].name, 0, sizeof(ents[j].name));
-                strncpy(ents[j].name, name, sizeof(ents[j].name) - 1);
-                journal::log_write(pblk, g_dir_buf);
+                memcpy(ents[j].name, name, strlen(name) + 1);  // 包括 NUL，入口已验证容量。
+                if (!journal::log_write(pblk, g_dir_buf)) {
+                    return nullptr;
+                }
                 placed = true;
                 break;
             }
@@ -783,36 +787,31 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     if (!placed) {
         u64 new_blk = alloc_block_wal_locked(parent_grp);
         if (!new_blk) {
-            journal::abort_tx();
             return nullptr;
         }
         if (!extent_insert_wal_locked(parent_di, nblks, new_blk)) {
-            journal::abort_tx();
             return nullptr;
         }
         memset(g_dir_buf, 0, sizeof(g_dir_buf));
         auto* ents = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
         ents[0].ino = new_ino;
         ents[0].type = static_cast<u8>(type);
-        strncpy(ents[0].name, name, sizeof(ents[0].name) - 1);
-        journal::log_write(new_blk, g_dir_buf);
+        memcpy(ents[0].name, name, strlen(name) + 1);  // 包括 NUL。
+        if (!journal::log_write(new_blk, g_dir_buf)) {
+            return nullptr;
+        }
 
         parent_di.size = static_cast<u64>(nblks + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
         parent_di.mtime_tick = arch::timer::ticks();
-        write_disk_inode_wal_locked(parent_di);
-        dir->size = parent_di.size;
-        placed = true;
+        if (!write_disk_inode_wal_locked(parent_di)) {
+            return nullptr;
+        }
     }
-
-    if (!placed) {
-        journal::abort_tx();
-        return nullptr;
-    }
-    if (!journal::commit_tx()) {
-        journal::abort_tx();
+    if (!tx.commit()) {
         return nullptr;
     }
 
+    dir->size = parent_di.size;
     return load_vfs_inode_locked(new_ino);
 }
 

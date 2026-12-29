@@ -1,5 +1,6 @@
 #include <stdarg.h>
 
+#include <arch/config.hpp>
 #include <arch/csr.hpp>
 #include <arch/percpu.hpp>
 #include <arch/sbi.hpp>
@@ -7,22 +8,34 @@
 #include <lib/panic.hpp>
 
 namespace lib {
+namespace {
+constexpr usize MINIOS_LIB_TRACE_RETURN_OFFSET = sizeof(u64);
+constexpr usize MINIOS_LIB_TRACE_FRAME_BYTES = 2 * sizeof(u64);
+
+// 验证完整的 ra 和前一个 fp 都位于当前核的启动栈内。
+bool valid_frame(u64 fp, u64 low, u64 high) {
+    if (fp < low + MINIOS_LIB_TRACE_FRAME_BYTES || fp > high) {
+        return false;
+    }
+    return fp % alignof(u64) == 0;
+}
+}  // namespace
 
 void dump_stack(usize max_frames) {
     lib::kprintf("[backtrace] Call trace (most recent call first):\n");
 
     const u64 stack_high = arch::current_cpu().boot_stack_top;
-    const u64 stack_low = stack_high - 16384ULL;
+    const u64 stack_low = stack_high - MINIOS_ARCH_BOOT_STACK_BYTES;
     u64 fp = arch::read_fp();
 
     for (usize depth = 0; depth < max_frames; ++depth) {
         // Validate frame pointer alignment and stack bounds before dereferencing
-        if (fp == 0 || (fp & 0x7ULL) != 0 || fp < stack_low + 16ULL || fp > stack_high) {
+        if (!valid_frame(fp, stack_low, stack_high)) {
             break;
         }
 
-        const u64 ra = *reinterpret_cast<const u64*>(fp - 8ULL);
-        const u64 prev_fp = *reinterpret_cast<const u64*>(fp - 16ULL);
+        const u64 ra = *reinterpret_cast<const u64*>(fp - MINIOS_LIB_TRACE_RETURN_OFFSET);
+        const u64 prev_fp = *reinterpret_cast<const u64*>(fp - MINIOS_LIB_TRACE_FRAME_BYTES);
 
         lib::kprintf("  #%lu: ra=0x%016lx fp=0x%016lx\n", static_cast<u64>(depth), ra, fp);
 
@@ -52,7 +65,7 @@ void dump_stack(usize max_frames) {
             break;
         }
         bool is_long = false;
-        while (*p == '0' || (*p >= '1' && *p <= '9')) {
+        while (*p >= '0' && *p <= '9') {
             ++p;
         }
         while (*p == 'l') {

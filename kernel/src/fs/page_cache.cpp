@@ -75,7 +75,9 @@ bool evict_one(usize target) {
     bool evicted = false;
     {
         sync::IrqLockGuard guard(g_pc_lock);
-        if (ok && page->refcount == 1 && !page->invalidated && !page->dirty) {
+        const auto exclusive = ok && page->refcount == 1;
+        const auto clean = !page->invalidated && !page->dirty;
+        if (exclusive && clean) {
             page->lru_link.unlink();
             page->inode_link.unlink();
             page->invalidated = true;

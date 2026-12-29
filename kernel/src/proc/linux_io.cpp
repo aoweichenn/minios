@@ -21,7 +21,6 @@ constexpr u64 MINIOS_PROC_LINUX_GETFL_COMMAND = 3;
 constexpr u64 MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND = 1030;
 constexpr i64 MINIOS_PROC_LINUX_EPIPE_CODE = -32;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
-constexpr i64 MINIOS_PROC_LINUX_EMFILE_CODE = -24;
 constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 // RV64 的 MAX_RW_COUNT 为有符号 32 位最大值向下对齐到页边界。
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
@@ -285,7 +284,7 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
     }
     const auto slot = table.alloc_fd_from(file.get(), static_cast<i32>(value), marked);
     if (slot < 0) {
-        return MINIOS_PROC_LINUX_EMFILE_CODE;
+        return slot;
     }
     (void)file.release();
     return slot;

@@ -57,6 +57,19 @@ void check_area(mm::MmStruct* space, usize index) {
     KASSERT(area->flags & mm::MINIOS_MM_VMA_READ_MASK, "VMA permissions");
 }
 
+usize check_index(const mm::VmArea* node, usize& visited) {
+    if (!node) {
+        return 0;
+    }
+    ++visited;
+    const auto left = check_index(node->lower, visited);
+    const auto right = check_index(node->higher, visited);
+    KASSERT(left <= right + 1 && right <= left + 1, "unbalanced VMA index");
+    const auto height = 1 + (left > right ? left : right);
+    KASSERT(height == node->height, "incorrect VMA index height");
+    return height;
+}
+
 void measure_vmas(usize count, Order order, const char* label, bool alternate = false) {
     auto* const space = mm::mm_create();
     KASSERT(space, "benchmark address space");
@@ -83,6 +96,9 @@ void measure_vmas(usize count, Order order, const char* label, bool alternate = 
         const auto* const hole = mm::mm_find_vma(space, probe_address(i) + mm::MINIOS_MM_PAGE_SIZE_BYTES);
         KASSERT(!hole, "VMA gap filled");
     }
+    usize visited = 0;
+    check_index(space->lookup_root, visited);
+    KASSERT(visited == count, "VMA index lost nodes");
     const auto release = arch::read_time();
     const auto unmapped = mm::mm_munmap(space, probe_address(0), count * MINIOS_MM_VMA_STRIDE_BYTES);
     KASSERT(unmapped && space->vmas.empty(), "VMA unmap");
@@ -111,6 +127,7 @@ void check_vma_gap() {
     KASSERT(first == probe_address(0) && last == probe_address(1), "VMA tail insert");
     const auto overlap = mm::mm_mmap_anon(space, last, MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
     KASSERT(!overlap, "VMA tail overlap");
+    check_area(space, 1);
     const auto middle = mm::mm_mmap_anon(space, 0, MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
     KASSERT(middle == first + MINIOS_MM_VMA_TEST_BYTES, "VMA first fit");
     const auto* const joined = mm::mm_find_vma(space, middle);

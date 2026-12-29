@@ -289,7 +289,7 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
             const auto dest = task->fd_table->dup2(fd, static_cast<i32>(b), c & MINIOS_PROC_LINUX_CLOEXEC_FLAG);
-            return dest < 0 ? MINIOS_PROC_LINUX_EBADF_CODE : dest;
+            return dest == -1 ? MINIOS_PROC_LINUX_EBADF_CODE : dest;
         }
         case MINIOS_PROC_LINUX_FCNTL_NUMBER: {
             return detail::control_fd(*task->fd_table, fd, b, c);

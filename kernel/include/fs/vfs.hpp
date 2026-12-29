@@ -254,6 +254,7 @@ public:
     [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum,
                               OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY, bool close_exec = false);
     i32 alloc_fd(File* file);
+    // 返回编号或负 FileError。只有成功时接管引用。alloc_fd 保留课程接口的统一 -1。
     i32 alloc_fd_from(File* file, i32 min_fd, bool close_exec = false);
     // 在表锁内选两个空位，复制编号成功后一起接管引用。回调不得休眠、缺页或再访问表。
     // 与 alloc_fd_from 同样按需扩容。失败返回负 errno，调用方仍拥有两个引用。
@@ -272,6 +273,7 @@ public:
     void close_all();
     FdTable* clone();
     i32 dup(i32 old_fd);
+    // 同一把表锁内检查并替换。非法编号返回 -1，扩容失败返回负的内存错误，旧目标不变。
     i32 dup2(i32 old_fd, i32 new_fd, bool close_exec = false);
 
 private:

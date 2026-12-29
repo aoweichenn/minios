@@ -219,6 +219,15 @@ void test_pair_rollback() {
     const auto second = table.alloc_fd(writer);
     KASSERT(first == 0 && second == 1, "partial pair published");
     KASSERT(reader->refcount.load() == 1 && writer->refcount.load() == 1, "pair leaked references");
+    constexpr i32 MINIOS_TEST_PIPE_EXPAND_FD = 128;
+    constexpr i32 MINIOS_TEST_PIPE_MEMORY_ERROR = static_cast<i32>(fs::FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    sched::current()->heap_fault.remaining = 1;
+    const auto duplicate = table.dup2(first, MINIOS_TEST_PIPE_EXPAND_FD);
+    KASSERT(duplicate == MINIOS_TEST_PIPE_MEMORY_ERROR, "dup2 lost allocation error");
+    sched::current()->heap_fault.remaining = 1;
+    const auto slot = table.alloc_fd_from(reader, MINIOS_TEST_PIPE_EXPAND_FD);
+    KASSERT(slot == MINIOS_TEST_PIPE_MEMORY_ERROR, "F_DUPFD lost allocation error");
+    KASSERT(table.get(first) == reader && table.get(second) == writer, "fd growth lost original pair");
 }
 
 void test_allocation_failures() {

@@ -48,17 +48,18 @@ bool FdTable::grow_locked(usize fd) {
 }
 
 i32 FdTable::alloc_fd(File* file) {
-    return this->alloc_fd_from(file, 0);
+    const auto slot = this->alloc_fd_from(file, 0);
+    return slot < 0 ? -1 : slot;
 }
 
 i32 FdTable::alloc_fd_from(File* file, i32 min_fd, bool close_exec) {
     if (!file || min_fd < 0) {
-        return -1;
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
     sync::IrqLockGuard guard(this->lock_);
     const auto slot = this->find_slot_locked(static_cast<usize>(min_fd));
     if (slot < 0) {
-        return -1;
+        return slot;
     }
     this->files_[slot] = {file, close_exec};
     return slot;
@@ -159,7 +160,8 @@ FdTable* FdTable::clone() {
     }
     sync::IrqLockGuard guard(this->lock_);
     if (this->capacity_) {
-        if (!copy->grow_locked(this->capacity_ - 1)) {
+        const auto ready = copy->grow_locked(this->capacity_ - 1);
+        if (!ready) {
             delete copy;
             return nullptr;
         }
@@ -242,8 +244,9 @@ i32 FdTable::dup2(i32 old_fd, i32 new_fd, bool close_exec) {
         if (dest >= this->limit_) {
             return -1;
         }
-        if (!this->grow_locked(dest)) {
-            return -1;
+        const auto grown = this->grow_locked(dest);
+        if (!grown) {
+            return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
         file_get(this->files_[old_fd].file);
         replaced = this->files_[new_fd].file;

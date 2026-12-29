@@ -117,7 +117,7 @@ MmStruct* mm_clone_cow(MmStruct* src);
 
 bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
 // 返回借用指针，解锁后不得使用。
-// 持有地址空间锁或独占地址空间。修改后首次 O(n)，其余 O(log n)，不分配堆内存。
+// 持有地址空间锁或独占地址空间。未建索引或删除、拆分后首次 O(n)，其余 O(log n)，不分配堆内存。
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
 
 // Anonymous mmap (lazy demand paging — only records VMA, allocates physical

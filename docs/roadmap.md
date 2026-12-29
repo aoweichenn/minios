@@ -84,7 +84,7 @@
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
 - [x] **D1. TCP 拥塞控制（慢启动/Reno + RTO/OOO）+ `sendfile()` 零拷贝发送 + 公网 DNS/HTTP**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
-  - 完整可靠 TCP（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 零拷贝 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns_http.cpp`, `kernel/src/fs/epoll.cpp`）。
+  - 完整可靠 TCP（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 零拷贝 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns.cpp`, `dns_wire.cpp`, `http.cpp`, `kernel/src/fs/epoll.cpp`）。
 - [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
   - 共享无锁 SQ/CQ 环、`IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 零系统调用内核轮询线程、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
 - [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`, `kernel/trace/bpf_trace.c`）

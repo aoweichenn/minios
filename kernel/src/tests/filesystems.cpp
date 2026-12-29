@@ -690,6 +690,117 @@ void test_resize_overlay_directory() {
     KASSERT(!lower_copy, "overlay creation changed the lower layer");
 }
 
+constexpr char MINIOS_FS_WHITEOUT_LOWER_DIR[] = "/lower/wide";
+constexpr char MINIOS_FS_WHITEOUT_MERGED_DIR[] = "/overlay/wide";
+constexpr usize MINIOS_FS_WHITEOUT_PATH_BYTES = sizeof(MINIOS_FS_WHITEOUT_MERGED_DIR) + abi::MINIOS_ABI_FILE_NAME_BYTES;
+
+// 每个分量只在长度或末字节上有区别。路径缓冲区包含斜杠和终止符。
+struct WhiteoutFixture {
+    char lower[MINIOS_FS_WHITEOUT_PATH_BYTES]{};
+    char merged[MINIOS_FS_WHITEOUT_PATH_BYTES]{};
+
+    WhiteoutFixture(usize length, char suffix) {
+        char name[abi::MINIOS_ABI_FILE_NAME_BYTES]{};
+        KASSERT(length && length <= abi::MINIOS_ABI_FILE_NAME_LIMIT, "whiteout name length");
+        memset(name, 'x', length);
+        name[length - 1] = suffix;
+        lib::ksnprintf(this->lower, sizeof(this->lower), "%s/%s", MINIOS_FS_WHITEOUT_LOWER_DIR, name);
+        lib::ksnprintf(this->merged, sizeof(this->merged), "%s/%s", MINIOS_FS_WHITEOUT_MERGED_DIR, name);
+        TestFile file(open(this->lower, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(file, "long lower name");
+        write_fixture_text(file.get(), "lower");
+    }
+};
+
+void expect_whiteout_text(const char* path, const char* expected) {
+    TestFile file(open(path));
+    KASSERT(file, "whiteout changed a visible name");
+    expect_text(file.get(), expected, strlen(expected));
+}
+
+struct WhiteoutFixtures {
+    static constexpr usize MINIOS_FS_WHITEOUT_LAST_SHORT = 251;
+    WhiteoutFixture first_long{MINIOS_FS_WHITEOUT_LAST_SHORT + 1, 'x'};
+    WhiteoutFixture last_short{MINIOS_FS_WHITEOUT_LAST_SHORT, 'x'};
+    WhiteoutFixture longest{abi::MINIOS_ABI_FILE_NAME_LIMIT, 'a'};
+    WhiteoutFixture sibling{abi::MINIOS_ABI_FILE_NAME_LIMIT, 'b'};
+    DirEntryInfo entries[2]{};
+};
+
+// 用硬链接保留同一个上层 inode，暂时移走原名，使安装遮挡标记后的 unlink 确定失败。
+void test_whiteout_rollback(const WhiteoutFixture& file, DirEntryInfo* entries) {
+    constexpr char MINIOS_FS_WHITEOUT_BACKUP_PATH[] = "/upper/rollback-backup";
+    char upper[MINIOS_FS_WHITEOUT_PATH_BYTES]{};
+    const auto* const suffix = file.merged + strlen(MINIOS_FS_WHITEOUT_MERGED_DIR);
+    lib::ksnprintf(upper, sizeof(upper), "/upper/wide%s", suffix);
+    const auto backed_up = link(upper, MINIOS_FS_WHITEOUT_BACKUP_PATH);
+    KASSERT(backed_up, "whiteout rollback hard link");
+    remove_fixture(upper);
+    const auto removed = unlink(file.merged);
+    KASSERT(!removed, "missing upper should abort unlink");
+    const auto count = readdir(MINIOS_FS_WHITEOUT_MERGED_DIR, entries, 2);
+    KASSERT(count == 2, "failed unlink left a whiteout");
+    const auto restored = link(MINIOS_FS_WHITEOUT_BACKUP_PATH, upper);
+    KASSERT(restored, "whiteout rollback restore");
+    remove_fixture(MINIOS_FS_WHITEOUT_BACKUP_PATH);
+    expect_whiteout_text(upper, "upper");
+}
+
+void test_overlay_whiteouts() {
+    const auto made = mkdir(MINIOS_FS_WHITEOUT_LOWER_DIR);
+    KASSERT(made, "whiteout lower directory");
+    lib::ScopedOwner<WhiteoutFixtures> fixtures(new WhiteoutFixtures());
+    KASSERT(fixtures, "whiteout fixtures");
+    auto& [first_long, last_short, longest, sibling, entries] = *fixtures;
+
+    // 上层父目录还不存在。删除必须补齐父目录并隐藏下层原件。
+    const auto hidden = unlink(first_long.merged);
+    KASSERT(hidden, "252-byte lower name cannot be hidden");
+    remove_fixture(last_short.merged);
+    {
+        TestFile promoted(open(longest.merged, MINIOS_FS_RESIZE_TRUNCATE_FLAGS));
+        KASSERT(promoted, "long copy-up");
+        write_fixture_text(promoted.get(), "upper");
+    }
+    auto& fault = sched::current()->heap_fault;
+    fault.remaining = 1;
+    const auto failed = unlink(longest.merged);
+    KASSERT(!failed && !fault.remaining, "whiteout allocation failure did not abort unlink");
+    expect_whiteout_text(longest.merged, "upper");
+    test_whiteout_rollback(longest, entries);
+    remove_fixture(longest.merged);
+    const auto count = readdir(MINIOS_FS_WHITEOUT_MERGED_DIR, entries, 2);
+    KASSERT(count == 1, "whiteout did not filter merged directory");
+    const auto* const expected = sibling.merged + strlen(MINIOS_FS_WHITEOUT_MERGED_DIR) + 1;
+    KASSERT(strcmp(entries[0].name, expected) == 0, "whiteout collided with sibling");
+    expect_whiteout_text(sibling.merged, "lower");
+    expect_whiteout_text(longest.lower, "lower");
+    expect_whiteout_text(first_long.lower, "lower");
+
+    // 淘汰负项，确认重新查询读取上层保存的完整名字。
+    for (usize i = 0; i < 2 * MINIOS_FS_DCACHE_NEGATIVE_LIMIT; ++i) {
+        char path[64]{};
+        lib::ksnprintf(path, sizeof(path), "/tmp/whiteout-miss-%lu", i);
+        const auto absent = path_lookup(path);
+        KASSERT(!absent, "negative cache fixture");
+    }
+    FileError error{};
+    const auto absent = path_lookup(longest.merged, false, &error);
+    KASSERT(!absent && error == FileError::MINIOS_FS_ERROR_MISSING_CODE, "long lower name resurfaced");
+    {
+        TestFile fresh(open(longest.merged, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_EXCLUSIVE_MASK));
+        KASSERT(fresh, "cannot recreate masked name");
+        write_fixture_text(fresh.get(), "new");
+    }
+    expect_whiteout_text(longest.merged, "new");
+    remove_fixture(longest.merged);
+    expect_whiteout_text(longest.lower, "lower");
+    remove_fixture(sibling.merged);
+    const auto empty = readdir(MINIOS_FS_WHITEOUT_MERGED_DIR, entries, 2);
+    KASSERT(!empty, "removed overlay entries leaked");
+    lib::kprintf("[storage] overlay whiteouts 251/252/255 + OOM + recreate: PASS\n");
+}
+
 void test_directory_batches() {
     constexpr usize MINIOS_FS_TEST_DIRECTORY_BATCH = 64;
     constexpr char MINIOS_FS_TEST_LAYER_PATH[] = "/lower/batch";
@@ -1261,6 +1372,7 @@ void check_filesystems() {
     test_partial_truncate("/mnt/review");
     test_failed_truncate();
     test_resize_overlay_directory();
+    test_overlay_whiteouts();
     test_directory_batches();
     test_staging_allocations();
     test_file_errors();

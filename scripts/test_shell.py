@@ -14,6 +14,19 @@ from disk import create_disk
 from qemu_test import qemu_command
 
 
+def wait_for_prompt(vm, events, output, deadline):
+    """每条命令完成后再发下一条，避免长文件名用例填满 UART 接收队列。"""
+    start = len(output)
+    while output.find(b"root@minios", start) < 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not events.select(remaining):
+            raise TimeoutError("等待 Shell 提示符超时")
+        chunk = os.read(vm.stdout.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError("Shell 提前退出")
+        output.extend(chunk)
+
+
 def exercise(command):
     output = bytearray()
     deadline = time.monotonic() + 30
@@ -21,20 +34,24 @@ def exercise(command):
                           stderr=subprocess.STDOUT) as vm, selectors.DefaultSelector() as events:
         try:
             events.register(vm.stdout, selectors.EVENT_READ)
-            while b"root@minios" not in output:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not events.select(remaining):
-                    raise TimeoutError("等待 Shell 提示符超时")
-                chunk = os.read(vm.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError("Shell 提前退出")
-                output.extend(chunk)
+            wait_for_prompt(vm, events, output, deadline)
+            boot_bytes = len(output)
             # 同时跨过旧的 63 字节分量和 256 字节路径限制，验证写入和读取。
             name = b"/tmp/" + b"x" * 255
             # 先故意给出非法选项和过长路径，再执行同一条链上的正常命令。
             probes = (b"head -n\rwrite /tmp/from move-check\rmv /tmp/from /tmp/to\rcat /tmp/to\r"
                       b"cat /tmp/" + b"z" * 256 + b"\r")
             commands = probes + b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
+            # 验证用户态的路径解析、删除和重新创建，覆盖 .wh. 文件名的表示边界。
+            for size in (251, 252, 255):
+                component = b"w" * size
+                lower = b"/lower/" + component
+                merged = b"/overlay/" + component
+                token = f"wide-{size}".encode()
+                commands += (b"write " + lower + b" " + token + b"\rcat " + merged +
+                             b"\rrm " + merged + b"\rcat " + merged +
+                             b"\rwrite " + merged + b" new-" + token + b"\rcat " + merged +
+                             b"\rcat " + lower + b"\r")
             # 文件系统守卫：目录不能被 rm 删除、不能被 mv/cp 破坏，失败不能清空 cp 目标。
             commands += (b"mkdir /tmp/guarddir\rwrite /tmp/guarddir/child guard-child\r"
                          b"rm /tmp/guarddir\rcat /tmp/guarddir/child\r"
@@ -58,9 +75,21 @@ def exercise(command):
                          b"write /tmp/bad-elf bogus\r/tmp/bad-elf > /tmp/execout\rcat /tmp/execout\r")
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
-            tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
-            output.extend(tail)
-            prompt = output.index(b"root@minios")
+            lines = commands.rstrip(b"\r").split(b"\r")
+            for line in lines[:-1]:
+                vm.stdin.write(line + b"\r")
+                vm.stdin.flush()
+                wait_for_prompt(vm, events, output, deadline)
+            final, _ = vm.communicate(lines[-1] + b"\r", timeout=deadline - time.monotonic())
+            output.extend(final)
+            tail = output[boot_bytes:]
+            for size in (251, 252, 255):
+                token = f"wide-{size}".encode()
+                missing = b"cat: /overlay/" + b"w" * size + b": No such file or directory"
+                if tail.count(missing) != 1 or len(re.findall(rb"\n" + token + rb"\r*\n", tail)) != 2:
+                    raise RuntimeError(f"OverlayFS 删除 {size} 字节名字失败或改变了下层")
+                if not re.search(rb"\nnew-" + token + rb"\r*\n", tail):
+                    raise RuntimeError(f"OverlayFS 重新创建 {size} 字节名字失败")
             entries = re.search(rb"\nbegin-entries\r*\n(.*?)\nend-entries\r*\n", tail, re.S)
             if not entries or sorted(re.findall(rb"file\d\d", entries[1])) != [f"file{i:02}".encode() for i in range(70)]:
                 raise RuntimeError("ls 分批枚举遗漏或重复")
@@ -80,7 +109,7 @@ def exercise(command):
                 raise RuntimeError("cat 重定向、追加或读取失败时的保护失效")
             if not re.search(rb"\n/tmp/input\r*\n", tail):
                 raise RuntimeError("ls 普通文件重定向失败")
-            if b"[timer] tick #" in output[prompt:]:
+            if b"[timer] tick #" in tail:
                 raise RuntimeError("时钟中断日志侵入 Shell 会话")
             if b"argv[2] = 'two words'" not in output:
                 raise RuntimeError("execve 参数传递失败")
@@ -111,7 +140,7 @@ def exercise(command):
             output.extend(vm.communicate()[0])
             print(output.decode(errors="replace"))
             sys.exit(f"[FAIL] {error}")
-    print("[OK] Shell prompt, echo uart-ok, long filename, execve argv, invalid ELF, poweroff")
+    print("[OK] Shell prompt, fsync, overlay 251/252/255, execve argv, invalid ELF, poweroff")
 
 
 if __name__ == "__main__":

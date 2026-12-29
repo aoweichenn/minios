@@ -123,6 +123,7 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
     ("[phase6] Dcache RCU-walk (SeqLock+RCU): PASS", "Dcache RCU-walk lock-free lookup"),
     ("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS", "minifs + Page Cache + LRU eviction"),
     ("[phase6] WAL Journal crash-injection & replay recovery: PASS", "WAL crash injection & replay"),
+    ("[storage] overlay whiteouts 251/252/255 + OOM + recreate: PASS", "long overlay whiteouts"),
     ("[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): PASS", "OverlayFS Copy-Up & Whiteout"),
 )
 

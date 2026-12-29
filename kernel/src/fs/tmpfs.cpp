@@ -1,4 +1,5 @@
 #include <arch/address.hpp>
+#include <fs/detail/whiteout.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
@@ -31,10 +32,16 @@ struct TmpDirEntry {
     lib::ListHead link;
 };
 
+struct TmpWhiteout {
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES]{};
+    lib::ListHead link;
+};
+
 struct TmpInodeData {
     sync::IrqSpinLock lock;
     // For directories:
     lib::ListHead entries;
+    lib::ListHead whiteouts;  // 不占用可见目录项或文件名长度，与上层目录一起回收。
     // For regular files:
     PageIndex* index = nullptr;
 
@@ -155,7 +162,7 @@ bool tmp_unlink(Inode* dir, const char* name, Inode* target) {
                 if (target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
                     auto* const child = static_cast<TmpInodeData*>(target->fs_priv);
                     sync::IrqLockGuard guard(child->lock);
-                    if (!child->entries.empty()) {
+                    if (!child->entries.empty() || !child->whiteouts.empty()) {
                         return false;
                     }
                 }
@@ -324,6 +331,10 @@ void tmp_destroy_inode(Inode* ino) {
         auto* const link = data->entries.pop_front();
         delete lib::container_of(link, &TmpDirEntry::link);
     }
+    while (!data->whiteouts.empty()) {
+        auto* const link = data->whiteouts.pop_front();
+        delete lib::container_of(link, &TmpWhiteout::link);
+    }
     delete data;
     ino->fs_priv = nullptr;
     delete ino;
@@ -413,7 +424,77 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .destroy = tmp_destroy_inode,
 };
 
+TmpInodeData* tmp_directory(Inode& dir) {
+    if (dir.iops != &MINIOS_FS_TMPFS_INODE_OPS || dir.type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return nullptr;
+    }
+    return static_cast<TmpInodeData*>(dir.fs_priv);
+}
+
+TmpWhiteout* find_whiteout_locked(TmpInodeData& dir, const char* name) {
+    for (auto* it = dir.whiteouts.next; it != &dir.whiteouts; it = it->next) {
+        auto* const entry = lib::container_of(it, &TmpWhiteout::link);
+        if (strcmp(entry->name, name) == 0) {
+            return entry;
+        }
+    }
+    return nullptr;
+}
 }  // namespace
+
+namespace tmpfs {
+bool probe_whiteout(Inode& directory, const char* name, bool& hidden) {
+    auto* const dir = tmp_directory(directory);
+    if (!dir) {
+        return false;
+    }
+    sync::IrqLockGuard guard(dir->lock);
+    hidden = find_whiteout_locked(*dir, name) != nullptr;
+    return true;
+}
+
+bool add_whiteout(Inode& directory, const char* name) {
+    auto* const dir = tmp_directory(directory);
+    if (!dir) {
+        return false;
+    }
+    const auto length = strlen(name);
+    if (!length || length > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
+        return false;
+    }
+    // 与从父目录删除此目录的顺序一致，不能把新记录放到已摘除的目录中。
+    sync::IrqLockGuard links(directory.links_lock);
+    if (!directory.nlink) {
+        return false;
+    }
+    sync::IrqLockGuard guard(dir->lock);
+    if (find_whiteout_locked(*dir, name)) {
+        return false;
+    }
+    auto* const entry = new TmpWhiteout();
+    if (!entry) {
+        return false;
+    }
+    memcpy(entry->name, name, length + 1);
+    dir->whiteouts.push_back(&entry->link);
+    return true;
+}
+
+bool remove_whiteout(Inode& directory, const char* name) {
+    auto* const dir = tmp_directory(directory);
+    if (!dir) {
+        return false;
+    }
+    sync::IrqLockGuard guard(dir->lock);
+    auto* const entry = find_whiteout_locked(*dir, name);
+    if (!entry) {
+        return false;
+    }
+    entry->link.unlink();
+    delete entry;
+    return true;
+}
+}  // namespace tmpfs
 
 File* open_temporary() {
     lib::ScopedOwner<File> file(new File());

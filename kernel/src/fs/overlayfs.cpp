@@ -1,3 +1,4 @@
+#include <fs/detail/whiteout.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -267,6 +268,58 @@ bool probe(const char* path, bool& present) {
     return present || error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
 }
 
+// 短名字继续使用 .wh. 文件。放不下前缀时借用原名，持有上层目录引用到操作结束，
+// 确保删除上层失败时撤销标记不需要再查路径或分配内存。
+struct Whiteout {
+    const char* name;
+    Path file{nullptr};
+    lib::ScopedOwner<Inode, inode_put_ref> directory{nullptr};
+    FileError error{};
+
+    [[nodiscard]] bool check(bool& hidden) const {
+        if (this->file) {
+            return probe(this->file.get(), hidden);
+        }
+        if (!this->directory) {
+            hidden = false;
+            return this->error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
+        }
+        return tmpfs::probe_whiteout(*this->directory, this->name, hidden);
+    }
+
+    [[nodiscard]] bool create() const {
+        if (this->file) {
+            Handle marker(open(this->file.get(), MINIOS_FS_OVERLAY_CREATE_FLAGS));
+            return marker.get() != nullptr;
+        }
+        if (!this->directory) {
+            return false;
+        }
+        return tmpfs::add_whiteout(*this->directory, this->name);
+    }
+
+    [[nodiscard]] bool clear() const {
+        if (this->file) {
+            return unlink(this->file.get());
+        }
+        if (!this->directory) {
+            return false;
+        }
+        return tmpfs::remove_whiteout(*this->directory, this->name);
+    }
+};
+
+Whiteout locate_whiteout(const char* parent, const char* name) {
+    if (marker_fits(parent, name)) {
+        auto* const path = join(parent, name, MINIOS_FS_OVERLAY_WHITEOUT_PREFIX);
+        const auto error = path ? FileError::MINIOS_FS_ERROR_NONE_CODE : FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        return {.name = name, .file = Path(path), .error = error};
+    }
+    FileError error{};
+    auto* const dir = lookup_inode(parent, &error);
+    return {.name = name, .directory = lib::ScopedOwner<Inode, inode_put_ref>(dir), .error = error};
+}
+
 enum class Operation : u8 { MINIOS_FS_OVERLAY_LOOKUP_OP, MINIOS_FS_OVERLAY_CREATE_OP, MINIOS_FS_OVERLAY_MKDIR_OP };
 
 LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* stage = nullptr) {
@@ -280,16 +333,13 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     if (!upper || !lower) {
         return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
-    Path marker(join(parent.upper.get(), name, MINIOS_FS_OVERLAY_WHITEOUT_PREFIX));
+    const auto marker = locate_whiteout(parent.upper.get(), name);
     bool masked = false;
-    if (marker_fits(parent.upper.get(), name)) {
-        if (!marker) {
-            return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
-        }
-        const auto checked = probe(marker.get(), masked);
-        if (!checked) {
-            return {.failed = true};
-        }
+    const auto mask_checked = marker.check(masked);
+    if (!mask_checked) {
+        const auto error =
+            marker.error == FileError::MINIOS_FS_ERROR_NONE_CODE ? FileError::MINIOS_FS_ERROR_IO_CODE : marker.error;
+        return {.failed = true, .error = error};
     }
     lib::ScopedOwner<OverlayNode> node(new OverlayNode(upper.get(), lower.get()));
     if (!node) {
@@ -360,7 +410,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         inode->size = node->backing->inode->size;
     }
     if (masked) {
-        const auto cleared = unlink(marker.get());
+        const auto cleared = marker.clear();
         if (!cleared) {
             unlink(node->upper.get());
             return {.failed = true};
@@ -384,6 +434,26 @@ Inode* ovl_mkdir(Inode* dir, const char* name) {
     return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_MKDIR_OP).inode;
 }
 
+bool hide_lower(OverlayNode& node, const char* parent, const char* name) {
+    const auto prepared = prepare_parent(node.upper.get());
+    if (!prepared) {
+        return false;
+    }
+    const auto marker = locate_whiteout(parent, name);
+    const auto hidden = marker.create();
+    if (!hidden) {
+        return false;
+    }
+    if (node.copied) {
+        const auto removed = unlink(node.upper.get());
+        if (!removed) {
+            (void)marker.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
     BackingPaths paths;
     sync::IrqLockGuard guard(target->io_lock);
@@ -399,22 +469,14 @@ bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
             return false;
         }
     }
-    Path marker(join(node_of(dir).upper.get(), name, MINIOS_FS_OVERLAY_WHITEOUT_PREFIX));
     if (lower) {
-        if (!marker) {
+        const auto hidden = hide_lower(node, node_of(dir).upper.get(), name);
+        if (!hidden) {
             return false;
         }
-        Handle whiteout(create_upper(marker.get()));
-        if (!whiteout) {
-            return false;
-        }
-    }
-    if (node.copied) {
+    } else if (node.copied) {
         const auto removed = unlink(node.upper.get());
         if (!removed) {
-            if (lower) {
-                unlink(marker.get());
-            }
             return false;
         }
     }
@@ -473,19 +535,14 @@ bool merge_layer(OverlayNode& node, bool upper, DirectoryBatch& batch, DirEntryI
                 if (shadow) {
                     continue;
                 }
-                if (marker_fits(node.upper.get(), entry.name)) {
-                    Path marker(join(node.upper.get(), entry.name, MINIOS_FS_OVERLAY_WHITEOUT_PREFIX));
-                    if (!marker) {
-                        return false;
-                    }
-                    bool hidden = false;
-                    const auto hidden_checked = probe(marker.get(), hidden);
-                    if (!hidden_checked) {
-                        return false;
-                    }
-                    if (hidden) {
-                        continue;
-                    }
+                const auto marker = locate_whiteout(node.upper.get(), entry.name);
+                bool hidden = false;
+                const auto hidden_checked = marker.check(hidden);
+                if (!hidden_checked) {
+                    return false;
+                }
+                if (hidden) {
+                    continue;
                 }
             }
             if (batch.skip) {

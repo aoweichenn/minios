@@ -13,15 +13,7 @@
  *   offset 280 (35*8) : scause
  */
 
-.equ MINIOS_ARCH_TRAP_FRAME_BYTES, 288
-.equ MINIOS_ARCH_TRAP_SSTATUS_OFFSET, 256
-.equ MINIOS_ARCH_TRAP_SEPC_OFFSET, 264
-.equ MINIOS_ARCH_TRAP_STVAL_OFFSET, 272
-.equ MINIOS_ARCH_TRAP_SCAUSE_OFFSET, 280
-
-.equ MINIOS_ARCH_PERCPU_KERNEL_SP_OFFSET, 40
-.equ MINIOS_ARCH_PERCPU_USER_SP_OFFSET, 48
-.equ MINIOS_ARCH_TRAP_SPP_MASK, 0x100
+#include <arch/trap_layout.hpp>
 
 .section .text
 .align 2
@@ -35,10 +27,10 @@ kernel_trap_entry:
     /* Swap back so tp == PerCpu* and sscratch == 0 */
     csrrw tp, sscratch, tp
     addi  sp, sp, -MINIOS_ARCH_TRAP_FRAME_BYTES
-    sd    x5, 5*8(sp)        /* Save t0 before using it */
+    sd    x5, 5*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* Save t0 before using it */
     addi  x5, sp, MINIOS_ARCH_TRAP_FRAME_BYTES
-    sd    x5, 2*8(sp)        /* regs[2] = pre-trap kernel sp */
-    sd    tp, 4*8(sp)        /* regs[4] = kernel tp */
+    sd    x5, 2*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* regs[2] = pre-trap kernel sp */
+    sd    tp, 4*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* regs[4] = kernel tp */
     j     .Lsave_rest
 
 .Lfrom_user:
@@ -47,43 +39,43 @@ kernel_trap_entry:
     sd    sp, MINIOS_ARCH_PERCPU_USER_SP_OFFSET(tp)
     ld    sp, MINIOS_ARCH_PERCPU_KERNEL_SP_OFFSET(tp)
     addi  sp, sp, -MINIOS_ARCH_TRAP_FRAME_BYTES
-    sd    x5, 5*8(sp)        /* Save user t0 */
+    sd    x5, 5*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* Save user t0 */
     ld    x5, MINIOS_ARCH_PERCPU_USER_SP_OFFSET(tp)
-    sd    x5, 2*8(sp)        /* regs[2] = user sp */
+    sd    x5, 2*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* regs[2] = user sp */
     csrrw x5, sscratch, zero /* x5 = user_tp; sscratch = 0 (now in S-Mode!) */
-    sd    x5, 4*8(sp)        /* regs[4] = user tp */
+    sd    x5, 4*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)        /* regs[4] = user tp */
 
 .Lsave_rest:
-    sd x0,   0*8(sp)
-    sd x1,   1*8(sp)
-    sd x3,   3*8(sp)
+    sd x0,   0*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x1,   1*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x3,   3*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
     /* x2, x4, x5 already saved above */
-    sd x6,   6*8(sp)
-    sd x7,   7*8(sp)
-    sd x8,   8*8(sp)
-    sd x9,   9*8(sp)
-    sd x10, 10*8(sp)
-    sd x11, 11*8(sp)
-    sd x12, 12*8(sp)
-    sd x13, 13*8(sp)
-    sd x14, 14*8(sp)
-    sd x15, 15*8(sp)
-    sd x16, 16*8(sp)
-    sd x17, 17*8(sp)
-    sd x18, 18*8(sp)
-    sd x19, 19*8(sp)
-    sd x20, 20*8(sp)
-    sd x21, 21*8(sp)
-    sd x22, 22*8(sp)
-    sd x23, 23*8(sp)
-    sd x24, 24*8(sp)
-    sd x25, 25*8(sp)
-    sd x26, 26*8(sp)
-    sd x27, 27*8(sp)
-    sd x28, 28*8(sp)
-    sd x29, 29*8(sp)
-    sd x30, 30*8(sp)
-    sd x31, 31*8(sp)
+    sd x6,   6*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x7,   7*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x8,   8*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x9,   9*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x10, 10*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x11, 11*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x12, 12*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x13, 13*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x14, 14*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x15, 15*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x16, 16*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x17, 17*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x18, 18*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x19, 19*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x20, 20*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x21, 21*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x22, 22*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x23, 23*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x24, 24*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x25, 25*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x26, 26*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x27, 27*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x28, 28*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x29, 29*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x30, 30*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    sd x31, 31*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
 
     csrr t0, sstatus
     sd   t0, MINIOS_ARCH_TRAP_SSTATUS_OFFSET(sp)
@@ -122,72 +114,72 @@ ret_from_trap:
     csrw sscratch, tp
 
     /* Restore all user GPRs (restore sp LAST!) */
-    ld x1,   1*8(sp)
-    ld x3,   3*8(sp)
-    ld x4,   4*8(sp)   /* user tp */
-    ld x5,   5*8(sp)
-    ld x6,   6*8(sp)
-    ld x7,   7*8(sp)
-    ld x8,   8*8(sp)
-    ld x9,   9*8(sp)
-    ld x10, 10*8(sp)
-    ld x11, 11*8(sp)
-    ld x12, 12*8(sp)
-    ld x13, 13*8(sp)
-    ld x14, 14*8(sp)
-    ld x15, 15*8(sp)
-    ld x16, 16*8(sp)
-    ld x17, 17*8(sp)
-    ld x18, 18*8(sp)
-    ld x19, 19*8(sp)
-    ld x20, 20*8(sp)
-    ld x21, 21*8(sp)
-    ld x22, 22*8(sp)
-    ld x23, 23*8(sp)
-    ld x24, 24*8(sp)
-    ld x25, 25*8(sp)
-    ld x26, 26*8(sp)
-    ld x27, 27*8(sp)
-    ld x28, 28*8(sp)
-    ld x29, 29*8(sp)
-    ld x30, 30*8(sp)
-    ld x31, 31*8(sp)
-    ld x2,   2*8(sp)   /* user sp */
+    ld x1,   1*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x3,   3*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x4,   4*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)   /* user tp */
+    ld x5,   5*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x6,   6*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x7,   7*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x8,   8*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x9,   9*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x10, 10*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x11, 11*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x12, 12*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x13, 13*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x14, 14*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x15, 15*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x16, 16*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x17, 17*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x18, 18*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x19, 19*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x20, 20*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x21, 21*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x22, 22*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x23, 23*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x24, 24*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x25, 25*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x26, 26*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x27, 27*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x28, 28*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x29, 29*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x30, 30*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x31, 31*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x2,   2*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)   /* user sp */
     sret
 
 .Lret_to_kernel:
     /* --- Returning to S-Mode --- */
     /* Keep sscratch = 0 and preserve kernel tp (x4) */
     csrw sscratch, zero
-    ld x1,   1*8(sp)
-    ld x3,   3*8(sp)
-    ld x5,   5*8(sp)
-    ld x6,   6*8(sp)
-    ld x7,   7*8(sp)
-    ld x8,   8*8(sp)
-    ld x9,   9*8(sp)
-    ld x10, 10*8(sp)
-    ld x11, 11*8(sp)
-    ld x12, 12*8(sp)
-    ld x13, 13*8(sp)
-    ld x14, 14*8(sp)
-    ld x15, 15*8(sp)
-    ld x16, 16*8(sp)
-    ld x17, 17*8(sp)
-    ld x18, 18*8(sp)
-    ld x19, 19*8(sp)
-    ld x20, 20*8(sp)
-    ld x21, 21*8(sp)
-    ld x22, 22*8(sp)
-    ld x23, 23*8(sp)
-    ld x24, 24*8(sp)
-    ld x25, 25*8(sp)
-    ld x26, 26*8(sp)
-    ld x27, 27*8(sp)
-    ld x28, 28*8(sp)
-    ld x29, 29*8(sp)
-    ld x30, 30*8(sp)
-    ld x31, 31*8(sp)
+    ld x1,   1*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x3,   3*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x5,   5*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x6,   6*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x7,   7*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x8,   8*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x9,   9*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x10, 10*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x11, 11*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x12, 12*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x13, 13*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x14, 14*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x15, 15*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x16, 16*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x17, 17*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x18, 18*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x19, 19*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x20, 20*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x21, 21*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x22, 22*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x23, 23*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x24, 24*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x25, 25*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x26, 26*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x27, 27*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x28, 28*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x29, 29*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x30, 30*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
+    ld x31, 31*MINIOS_ARCH_TRAP_REGISTER_BYTES(sp)
     addi sp, sp, MINIOS_ARCH_TRAP_FRAME_BYTES
     sret
 

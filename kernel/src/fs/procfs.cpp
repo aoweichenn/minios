@@ -25,17 +25,13 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_CGROUPS_KIND = 5
 };
 
-isize proc_read(File* file, void* buf, usize len) {
-    if (!file || !file->inode) {
-        return -1;
-    }
-    auto kind = static_cast<ProcEntryKind>(reinterpret_cast<usize>(file->inode->fs_priv));
+constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 1536;
+struct Snapshot {
+    char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
+    usize size = 0;
+};
 
-    constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 1536;
-    char* tmp = new char[MINIOS_FS_PROCFS_BUFFER_BYTES];
-    if (!tmp) {
-        return -1;
-    }
+usize render_snapshot(ProcEntryKind kind, char* tmp) {
     usize total = 0;
 
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND) {
@@ -106,16 +102,39 @@ isize proc_read(File* file, void* buf, usize len) {
         total = proc::container::format_proc_cgroups(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
 
-    if (file->offset >= total) {
-        delete[] tmp;
+    // ksnprintf 的容量包含末尾零，read 只返回正文。
+    return total < MINIOS_FS_PROCFS_BUFFER_BYTES ? total : MINIOS_FS_PROCFS_BUFFER_BYTES - 1;
+}
+
+isize proc_read(File* file, void* buf, usize len) {
+    if (!file || !file->inode) {
+        return -1;
+    }
+    sync::IrqLockGuard io(file->inode->io_lock);
+    auto* snapshot = static_cast<Snapshot*>(file->priv);
+    if (!snapshot) {
+        snapshot = new Snapshot();
+        if (!snapshot) {
+            return -1;
+        }
+        file->priv = snapshot;
+    }
+    if (!file->offset || !snapshot->size) {
+        const auto kind = static_cast<ProcEntryKind>(reinterpret_cast<usize>(file->inode->fs_priv));
+        snapshot->size = render_snapshot(kind, snapshot->bytes);
+    }
+    if (file->offset >= snapshot->size) {
         return 0;
     }
-    usize avail = total - static_cast<usize>(file->offset);
-    usize n = len < avail ? len : avail;
-    memcpy(buf, tmp + file->offset, n);
-    delete[] tmp;
-    file->offset += n;
-    return static_cast<isize>(n);
+    const auto available = snapshot->size - file->offset;
+    const auto count = len < available ? len : available;
+    memcpy(buf, snapshot->bytes + file->offset, count);
+    file->offset += count;
+    return static_cast<isize>(count);
+}
+
+void proc_close(File* file) {
+    delete static_cast<Snapshot*>(file->priv);
 }
 
 const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
@@ -123,7 +142,7 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .write = nullptr,
     .poll = nullptr,
     .sync = nullptr,
-    .close = nullptr,
+    .close = proc_close,
 };
 
 Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind) {

@@ -3,29 +3,26 @@
 #include <drivers/uart.hpp>
 #include <lib/detail/format.hpp>
 #include <lib/kprintf.hpp>
-#include <sync/spinlock.hpp>
 
 namespace lib {
 namespace {
-sync::IrqSpinLock g_console_lock;
-
-void uart_emit(void*, char c) {
-    drivers::uart::putc(c);
+void uart_emit(void* context, char c) {
+    static_cast<drivers::uart::Output*>(context)->emit(c);
 }
 }  // namespace
 
 void console_write(const char* data, usize bytes) {
-    sync::IrqLockGuard lock(g_console_lock);
+    drivers::uart::Output output;
     for (usize i = 0; i < bytes; ++i) {
-        drivers::uart::putc(data[i]);
+        output.emit(data[i]);
     }
 }
 
 void kprintf(const char* fmt, ...) {
-    sync::IrqLockGuard lock(g_console_lock);
+    drivers::uart::Output output;
     va_list args;
     va_start(args, fmt);
-    detail::vformat({uart_emit, nullptr}, fmt, args);
+    detail::vformat({uart_emit, &output}, fmt, args);
     va_end(args);
 }
 }  // namespace lib

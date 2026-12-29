@@ -2,6 +2,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
+#include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
@@ -615,7 +616,21 @@ void test_syscall_read_error() {
 }
 }  // namespace
 
+static void check_queue_deadline() {
+    u16 index = 7;
+    u64 time = UINT64_MAX - 1;
+    const auto now = [&] { return time; };
+    const auto stalled = drivers::virtio::wait_used(index, 7, 3, now, [&] { ++time; });
+    KASSERT(!stalled && time == 1, "virtio timeout across counter rollover");
+    const auto ready = drivers::virtio::wait_used(index, 7, 3, now, [&] {
+        ++time;
+        ++index;
+    });
+    KASSERT(ready && time == 2, "virtio completion not observed");
+}
+
 void check_filesystems() {
+    check_queue_deadline();
     test_directory_io();
     test_open_unlink();
     test_index_io();
@@ -658,6 +673,15 @@ void check_filesystems() {
     KASSERT(pm != nullptr, "open /proc/meminfo failed");
     char pbuf[512]{};
     isize pn = read(pm, pbuf, sizeof(pbuf) - 1);
+    KASSERT(pm->priv, "procfs did not keep a snapshot");
+    const auto end = read(pm, pbuf, 1);
+    KASSERT(end == 0, "procfs snapshot should have stable EOF");
+    pm->offset = 0;
+    const auto prefix = read(pm, pbuf, 1);
+    const auto* const snapshot = pm->priv;
+    const auto tail = read(pm, pbuf + 1, sizeof(pbuf) - 1);
+    KASSERT(prefix == 1 && tail > 0, "procfs short reads");
+    KASSERT(pm->priv == snapshot, "procfs snapshot switched between chunks");
     close(pm);
     KASSERT(pn > 20, "/proc/meminfo empty");
     lib::kprintf("[phase6] /proc/meminfo dynamic read (%ld bytes): PASS\n", pn);

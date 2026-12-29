@@ -196,6 +196,7 @@ void schedule_irqoff(bool prev_stays_runnable) {
 
     pcpu.current_task = next;
     pcpu.kernel_sp = next->kstack_top;
+    pcpu.stack_bytes = next->kstack_base ? MINIOS_SCHED_STACK_SIZE_BYTES : MINIOS_ARCH_BOOT_STACK_BYTES;
     rq.prev_to_finish = prev;
     rq.switches.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 

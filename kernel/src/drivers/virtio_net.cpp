@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/percpu.hpp>
+#include <arch/timer.hpp>
 #include <drivers/plic.hpp>
 #include <drivers/virtio.hpp>
 #include <drivers/virtio_net.hpp>
@@ -15,6 +16,9 @@
 namespace drivers::virtio_net {
 
 namespace {
+// 同步队列最多等待一秒。失败后保留原 DMA 页直到重启。
+constexpr u64 MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+bool g_queue_stalled = false;
 
 constexpr u64 MINIOS_DRIVERS_VIRTIO_NET_MAGIC_OFFSET = 0x000;
 constexpr u64 MINIOS_DRIVERS_VIRTIO_NET_VERSION_OFFSET = 0x004;
@@ -301,6 +305,9 @@ bool send_frame(const u8* frame, usize len) {
     }
 
     sync::IrqLockGuard g(g_tx_lock);
+    if (g_queue_stalled) {
+        return false;
+    }
 
     memset(g_tx_buf, 0, g_hdr_len);
     memcpy(g_tx_buf + g_hdr_len, frame, len);
@@ -317,8 +324,11 @@ bool send_frame(const u8* frame, usize len) {
 
     mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NOTIFY_OFFSET) = 1;
 
-    while (g_txq.used->idx == g_txq.last_used_idx) {
-        arch::cpu_relax();
+    const auto completed = virtio::wait_used(g_txq.used->idx, g_txq.last_used_idx, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES,
+                                             arch::read_time, arch::cpu_relax);
+    if (!completed) {
+        g_queue_stalled = true;
+        return false;
     }
     arch::fence_iorw_iorw();
     g_txq.last_used_idx = g_txq.used->idx;

@@ -30,6 +30,7 @@ constexpr u8 MINIOS_DRIVERS_UART_LSR_TX_MASK = 0x20;
 // Interrupt-driven 1024-byte RX ring buffer (prevents 16 B NS16550A FIFO drops
 // on paste!)
 constexpr usize MINIOS_DRIVERS_UART_RX_CAPACITY = 4096;
+sync::IrqSpinLock g_tx_lock;
 sync::IrqSpinLock g_rx_lock;
 u8 g_rx_ring[MINIOS_DRIVERS_UART_RX_CAPACITY];
 usize g_rx_head = 0;
@@ -55,6 +56,11 @@ void drain_hw_fifo_locked() {
 }  // namespace
 
 void init() {
+    sync::IrqLockGuard tx(g_tx_lock);
+    sync::IrqLockGuard rx(g_rx_lock);
+    g_rx_head = 0;
+    g_rx_tail = 0;
+    g_rx_count = 0;
     // Disable interrupts during early boot
     // NOLINTNEXTLINE(clang-analyzer-core.FixedAddressDereference) -- MMIO
     reg(MINIOS_DRIVERS_UART_IER_OFFSET) = 0x00;
@@ -88,7 +94,12 @@ void on_irq() {
     drain_hw_fifo_locked();
 }
 
-void putc(char c) {
+Output::Output() : irq_(g_tx_lock.lock_irqsave()) {}
+Output::~Output() {
+    g_tx_lock.unlock_irqrestore(this->irq_);
+}
+
+void Output::emit(char c) const {
     if (c == '\n') {
         // NOLINTNEXTLINE(clang-analyzer-core.FixedAddressDereference) -- MMIO
         while ((reg(MINIOS_DRIVERS_UART_LSR_OFFSET) & MINIOS_DRIVERS_UART_LSR_TX_MASK) == 0) {
@@ -101,22 +112,34 @@ void putc(char c) {
     reg(MINIOS_DRIVERS_UART_THR_OFFSET) = static_cast<u8>(c);
 }
 
+void putc(char c) {
+    Output output;
+    output.emit(c);
+}
+
 void puts(const char* s) {
+    Output output;
     while (*s != '\0') {
-        putc(*s++);
+        output.emit(*s++);
     }
 }
 
-i32 getc() {
-    sync::IrqLockGuard g(g_rx_lock);
+usize read(char* out, usize capacity) {
+    sync::IrqLockGuard guard(g_rx_lock);
     drain_hw_fifo_locked();
-    if (g_rx_count == 0) {
-        return -1;
+    const auto count = g_rx_count < capacity ? g_rx_count : capacity;
+    for (usize index = 0; index < count; ++index) {
+        out[index] = static_cast<char>(g_rx_ring[g_rx_head]);
+        g_rx_head = (g_rx_head + 1) % MINIOS_DRIVERS_UART_RX_CAPACITY;
     }
-    u8 ch = g_rx_ring[g_rx_head];
-    g_rx_head = (g_rx_head + 1) % MINIOS_DRIVERS_UART_RX_CAPACITY;
-    --g_rx_count;
-    return static_cast<i32>(ch);
+    g_rx_count -= count;
+    return count;
+}
+
+i32 getc() {
+    char byte{};
+    const auto count = read(&byte, 1);
+    return count ? static_cast<u8>(byte) : -1;
 }
 
 }  // namespace drivers::uart

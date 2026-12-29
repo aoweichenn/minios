@@ -14,17 +14,21 @@ constexpr i32 MINIOS_PROC_FILE_STDIN_FD = 0;
 constexpr i32 MINIOS_PROC_FILE_FIRST_FD = 3;
 constexpr u64 MINIOS_PROC_UART_RETRY_TICKS = 1;
 
-i64 read_console(vaddr_t dst) {
-    const auto prepared = prepare_user_write(dst, 1);
-    if (!prepared) {
-        return -1;
-    }
+i64 read_console(vaddr_t dst, usize bytes) {
+    char buffer[MINIOS_PROC_FILE_BUFFER_BYTES];
+    const auto request = bytes < sizeof(buffer) ? bytes : sizeof(buffer);
+    // 先验证本页，避免第二页不可写导致首批可读字节被消费后丢失。
+    const auto page_left = mm::MINIOS_MM_PAGE_SIZE_BYTES - dst % mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto limit = request < page_left ? request : page_left;
     for (;;) {
-        const auto ch = drivers::uart::getc();
-        if (ch >= 0) {
-            const auto byte = static_cast<char>(ch);
-            const auto copied = copy_to_user(dst, &byte, sizeof(byte));
-            return copied ? 1 : -1;
+        const auto prepared = prepare_user_write(dst, limit);
+        if (!prepared) {
+            return -1;
+        }
+        const auto count = drivers::uart::read(buffer, limit);
+        if (count) {
+            const auto copied = copy_to_user(dst, buffer, count);
+            return copied ? static_cast<i64>(count) : -1;
         }
         sched::sleep_ticks(MINIOS_PROC_UART_RETRY_TICKS);
     }
@@ -79,7 +83,7 @@ i64 read_file(sched::Task& task, i32 fd, vaddr_t dst, usize bytes) {
         return 0;
     }
     if (fd == MINIOS_PROC_FILE_STDIN_FD) {
-        return read_console(dst);
+        return read_console(dst, bytes);
     }
     auto* const file = find_file(task, fd);
     if (!file) {

@@ -6,6 +6,20 @@ constexpr u32 MINIOS_DRIVERS_VIRTIO_MODERN_VERSION = 2;
 constexpr bool supports_version(u32 version) {
     return version == MINIOS_DRIVERS_VIRTIO_LEGACY_VERSION || version == MINIOS_DRIVERS_VIRTIO_MODERN_VERSION;
 }
+// 调用方独占队列。计时器必须在关闭中断时仍递增，使用无符号差值处理回绕。
+// 超时不代表 DMA 已停止，失败后不得重用该队列或缓冲区。
+template<typename Now, typename Pause>
+[[nodiscard]] bool wait_used(const volatile u16& index, u16 previous, u64 budget, Now now, Pause pause) {
+    const auto start = now();
+    while (index == previous) {
+        if (now() - start >= budget) {
+            return false;
+        }
+        pause();
+    }
+    return true;
+}
+
 // MMIO v2 在写完低特性字后调用。驱动独占已复位的寄存器，失败时复位设备。
 // 固定次数的寄存器访问，不分配内存。
 template<typename Register>

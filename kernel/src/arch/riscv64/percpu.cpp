@@ -13,6 +13,8 @@ PerCpu& init_percpu(u64 hartid, u64 cpu_index, u64 boot_stack_top) {
     cpu.hartid = hartid;
     cpu.cpu_index = cpu_index;
     cpu.boot_stack_top = boot_stack_top;
+    cpu.kernel_sp = boot_stack_top;
+    cpu.stack_bytes = MINIOS_ARCH_BOOT_STACK_BYTES;
     cpu.irq_depth = 0;
     cpu.current_task = nullptr;
     write_tp(reinterpret_cast<u64>(&cpu));

@@ -12,7 +12,7 @@ namespace {
 constexpr usize MINIOS_LIB_TRACE_RETURN_OFFSET = sizeof(u64);
 constexpr usize MINIOS_LIB_TRACE_FRAME_BYTES = 2 * sizeof(u64);
 
-// 验证完整的 ra 和前一个 fp 都位于当前核的启动栈内。
+// 验证完整的 ra 和前一个 fp 都位于当前活动栈内。
 bool valid_frame(u64 fp, u64 low, u64 high) {
     if (fp < low + MINIOS_LIB_TRACE_FRAME_BYTES || fp > high) {
         return false;
@@ -24,8 +24,9 @@ bool valid_frame(u64 fp, u64 low, u64 high) {
 void dump_stack(usize max_frames) {
     lib::kprintf("[backtrace] Call trace (most recent call first):\n");
 
-    const u64 stack_high = arch::current_cpu().boot_stack_top;
-    const u64 stack_low = stack_high - MINIOS_ARCH_BOOT_STACK_BYTES;
+    const auto& cpu = arch::current_cpu();
+    const auto stack_high = cpu.kernel_sp ? cpu.kernel_sp : cpu.boot_stack_top;
+    const auto stack_low = stack_high - cpu.stack_bytes;
     u64 fp = arch::read_fp();
 
     for (usize depth = 0; depth < max_frames; ++depth) {

@@ -18,6 +18,7 @@ struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PerCpu {
     u64 kernel_sp = 0;             // offset 40: top of current task's kernel stack
     u64 user_sp = 0;               // offset 48: scratch slot for U-Mode sp on trap entry
     bool need_resched = false;
+    u32 stack_bytes = MINIOS_ARCH_BOOT_STACK_BYTES;
 };
 
 static_assert(alignof(PerCpu) == arch::MINIOS_ARCH_CACHE_LINE_BYTES, "PerCpu must be cache-line aligned");

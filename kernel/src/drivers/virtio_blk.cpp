@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <arch/timer.hpp>
 #include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <lib/kprintf.hpp>
@@ -13,6 +14,9 @@
 namespace drivers::virtio_blk {
 
 namespace {
+// 同步队列最多等待一秒。失败后保留原 DMA 页直到重启。
+constexpr u64 MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+bool g_queue_stalled = false;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_VENDOR = 0x1AF4U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_LEGACY_BLOCK = 0x1001U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_MODERN_BLOCK = 0x1042U;
@@ -152,6 +156,9 @@ inline volatile u32& mmio32(u64 off) {
 }
 
 bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
+    if (g_queue_stalled) {
+        return false;
+    }
     if (is_write) {
         memcpy(g_dma_buf, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     }
@@ -192,8 +199,11 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     }
 
     // Poll Used ring for DMA completion
-    while (g_used->idx == g_last_used_idx) {
-        arch::cpu_relax();
+    const auto completed = virtio::wait_used(g_used->idx, g_last_used_idx, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES,
+                                             arch::read_time, arch::cpu_relax);
+    if (!completed) {
+        g_queue_stalled = true;
+        return false;
     }
     arch::fence_iorw_iorw();
     g_last_used_idx = g_used->idx;

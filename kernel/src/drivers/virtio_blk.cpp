@@ -143,6 +143,7 @@ constexpr u64 MINIOS_DRIVERS_VIRTIO_BLK_RAMDISK_BLOCKS = 512;  // 2 MiB
 // Fault injection state for WAL crash testing
 u32 g_crash_countdown = 0;
 bool g_crashed = false;
+u32 g_read_countdown = 0;
 
 inline volatile u32& mmio32(u64 off) {
     return *arch::direct_ptr<volatile u32>(g_mmio_base + off);
@@ -479,11 +480,22 @@ u64 total_blocks() {
     return g_total_blocks;
 }
 
+void fail_read_once(u32 nth) {
+    sync::IrqLockGuard guard(g_blk_lock);
+    g_read_countdown = nth;
+}
+
 bool read_block(u64 block_no, void* buf) {
     if (block_no >= g_total_blocks) {
         return false;
     }
     sync::IrqLockGuard g(g_blk_lock);
+    if (g_read_countdown != 0) {
+        --g_read_countdown;
+        if (g_read_countdown == 0) {
+            return false;
+        }
+    }
     if (g_real_virtio) {
         return do_virtio_io(block_no, buf, /*is_write=*/false);
     }

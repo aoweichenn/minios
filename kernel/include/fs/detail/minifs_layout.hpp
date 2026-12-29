@@ -11,6 +11,7 @@ namespace fs::minifs {
 //   Blocks 35 .. 42: Inode Table  (8 blocks * 32 inodes/block = 256 inodes x 128 B)
 //   Blocks 43 .. N : Data Blocks
 
+constexpr u64 MINIOS_FS_MINIFS_RECOVERY_TEST_BLOCK = 200;
 constexpr u32 MINIOS_FS_MINIFS_SUPER_MAGIC = 0x4D494E49U;  // "MINI"
 constexpr u64 MINIOS_FS_MINIFS_SUPER_BLOCK = 0;
 constexpr u64 MINIOS_FS_MINIFS_JOURNAL_BLOCK = 1;

@@ -3,6 +3,7 @@
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
@@ -209,13 +210,25 @@ void check_filesystems() {
     {
         // Use a dedicated test scratch block near end of disk (block 200)
         // Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays on kernel stack!)
-        constexpr u64 MINIOS_FS_TEST_JOURNAL_BLOCK = 200;
+        constexpr u64 MINIOS_FS_TEST_JOURNAL_BLOCK = fs::minifs::MINIOS_FS_MINIFS_RECOVERY_TEST_BLOCK;
         auto* old_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
         auto* new_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
         auto* verify_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
         memset(old_blk, 0x11, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         memset(new_blk, 0x99, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         KASSERT(drivers::virtio_blk::write_block(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk), "seed block failed");
+
+        // 同一块二次修改必须基于本事务的上次结果。作用域提前结束时不可发布任何版本。
+        {
+            journal::Transaction tx;
+            KASSERT(tx, "WAL staging begin");
+            KASSERT(journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk), "first update");
+            KASSERT(journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK, new_blk), "second update");
+            KASSERT(journal::read_staged(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk), "missing staged block");
+            KASSERT(memcmp(verify_blk, new_blk, mm::MINIOS_MM_PAGE_SIZE_BYTES) == 0, "stale staged block");
+        }
+        KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk), "read after abort");
+        KASSERT(memcmp(verify_blk, old_blk, mm::MINIOS_MM_PAGE_SIZE_BYTES) == 0, "aborted block published");
 
         // 未能暂存最后一块时，禁止把前面的块作为完整事务提交。
         KASSERT(journal::begin_tx(), "WAL overflow begin");

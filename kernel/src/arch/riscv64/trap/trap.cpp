@@ -165,12 +165,18 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
-                if (from_user && cur && cur->mm && !mm::vmscan::prepare_user_page()) {
-                    lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
-                    sched::exit_current(-9);
-                }
-                if (cur && cur->mm && mm::do_page_fault(cur->mm, tf->stval, tf->scause)) {
-                    break;
+                if (cur && cur->mm) {
+                    if (from_user) {
+                        const auto available = mm::vmscan::prepare_user_page();
+                        if (!available) {
+                            lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
+                            sched::exit_current(-9);
+                        }
+                    }
+                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause);
+                    if (resolved) {
+                        break;
+                    }
                 }
                 if (from_user) {
                     lib::kprintf(
@@ -220,7 +226,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     }
 
     // Preempt safely on exit of outermost interrupt if timer slice expired
-    if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {
+    const auto leaving_interrupt = is_irq && cpu.irq_depth == 0;
+    if (leaving_interrupt && cpu.need_resched) {
         sched::preempt_schedule();
     }
 }

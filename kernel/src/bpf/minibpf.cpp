@@ -11,6 +11,13 @@ namespace {
 
 lib::Atomic<u64> g_bpf_map[MINIOS_BPF_MAP_ENTRY_LIMIT];
 
+bool valid_program(const Insn* prog, usize len) {
+    if (!prog) {
+        return false;
+    }
+    return len > 0 && len <= MINIOS_BPF_PROGRAM_INSN_LIMIT;
+}
+
 struct AttachedProg {
     lib::Atomic<bool> active{false};
     usize len = 0;
@@ -23,7 +30,7 @@ AttachedProg g_tracepoints[static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT
 }  // namespace
 
 VerifyResult verify(const Insn* prog, usize len) {
-    if (!prog || len == 0 || len > MINIOS_BPF_PROGRAM_INSN_LIMIT) {
+    if (!valid_program(prog, len)) {
         return {false, "invalid program length"};
     }
     if (prog[len - 1].op != Op::MINIOS_BPF_VM_EXIT_OPCODE) {
@@ -186,8 +193,7 @@ u64 map_get(usize key) {
 
 bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len) {
     usize idx = static_cast<usize>(tp);
-    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT) || !prog || len == 0 ||
-        len > MINIOS_BPF_PROGRAM_INSN_LIMIT) {
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
         return false;
     }
     if (!verify(prog, len).ok) {

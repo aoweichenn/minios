@@ -82,6 +82,41 @@ lib::Atomic<bool> g_rcu_stop{false};
 lib::Atomic<u64> g_rcu_reads{0};
 lib::Atomic<u64> g_rcu_corrupt{0};
 
+// 所有次核先在两层读区内取得旧指针，退出内层后仍持有它。
+// 主核替换指针，宽限期结束时必须看见每个次核在外层退出前发布的计数。
+lib::Atomic<u32> g_rcu_entered{0};
+lib::Atomic<u32> g_rcu_leaving{0};
+
+void nested_reader(u64) {
+    sync::rcu::ReadGuard outer;
+    const auto* const old = sync::rcu::dereference(g_rcu_cfg);
+    {
+        sync::rcu::ReadGuard inner;
+        g_rcu_entered.fetch_add(1);
+    }
+    KASSERT(!arch::irq_enabled(), "nested RCU enabled IRQ");
+    while (sync::rcu::dereference(g_rcu_cfg) == old) {
+        arch::cpu_relax();
+    }
+    KASSERT(old->version == 1, "early reader release");
+    g_rcu_leaving.fetch_add(1);
+}
+
+void check_rcu_grace_period(u32 peers) {
+    RcuConfig old{1, 0};
+    g_rcu_entered.store(0);
+    g_rcu_leaving.store(0);
+    sync::rcu::assign_pointer(g_rcu_cfg, &old);
+    dispatch_to_secondaries(nested_reader);
+    while (g_rcu_entered.load() != peers) {
+        arch::cpu_relax();
+    }
+    sync::rcu::assign_pointer<RcuConfig>(g_rcu_cfg, nullptr);
+    sync::rcu::synchronize();
+    KASSERT(g_rcu_leaving.load() == peers, "grace period missed a nested reader");
+    wait_secondaries_idle();
+}
+
 void rcu_reader_worker(u64) {
     while (!g_rcu_stop.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         {
@@ -94,7 +129,6 @@ void rcu_reader_worker(u64) {
                 g_rcu_reads.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             }
         }
-        sync::rcu::note_quiescent_state();
     }
 }
 
@@ -219,7 +253,9 @@ void check_smp() {
                  g_seq_reads.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
 
     // --- Test 4: RCU concurrent reader + updater + synchronize_rcu() ---
+    check_rcu_grace_period(ncpus - 1);
     auto* init_cfg = new RcuConfig{1, 1ULL ^ 0xCAFE12345678ULL};
+    KASSERT(init_cfg, "RCU initial configuration");
     sync::rcu::assign_pointer(g_rcu_cfg, init_cfg);
     g_rcu_stop.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_rcu_reads.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -228,6 +264,7 @@ void check_smp() {
 
     for (u64 ver = 2; ver <= 25; ++ver) {
         auto* next_cfg = new RcuConfig{ver, ver ^ 0xCAFE12345678ULL};
+        KASSERT(next_cfg, "RCU configuration");
         RcuConfig* old_cfg = g_rcu_cfg.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         sync::rcu::assign_pointer(g_rcu_cfg, next_cfg);
         sync::rcu::synchronize();

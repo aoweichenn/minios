@@ -60,7 +60,6 @@ extern "C" [[noreturn]] void secondary_main(u64 hartid, u64 cpu_index, u64 boot_
     // here)
     u64 last_gen = 0;
     for (;;) {
-        sync::rcu::note_quiescent_state();
         u64 gen = g_dispatch_gen.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
         if (gen != last_gen) {
             last_gen = gen;
@@ -195,7 +194,6 @@ void on_ipi() {
     asm volatile("csrc sip, %0" : : "r"(arch::MINIOS_ARCH_SIP_SSIP_MASK) : "memory");
     u64 cpu = arch::current_cpu().cpu_index;
     g_ipi_counts[cpu].fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    sync::rcu::note_quiescent_state();
 }
 
 u64 ipi_count(u32 cpu_index) {

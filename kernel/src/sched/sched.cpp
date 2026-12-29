@@ -17,7 +17,6 @@
 #include <proc/container.hpp>
 #include <sched/detail/fair_queue.hpp>
 #include <sched/sched.hpp>
-#include <sync/rcu.hpp>
 #include <sync/spinlock.hpp>
 
 extern "C" {
@@ -130,8 +129,6 @@ void finish_task_switch() {
             rq.ready.enqueue(prev);
         }
     }
-
-    sync::rcu::note_quiescent_state();
 }
 
 // Core context switch routine. Caller MUST enter with local IRQs disabled.
@@ -252,7 +249,6 @@ void secondary_sched_loop(u64 cpu_index) {
         arch::disable_irq();
         schedule_irqoff(/*prev_stays_runnable=*/false);
         arch::enable_irq();
-        sync::rcu::note_quiescent_state();
         arch::wfi();
     }
 }
@@ -852,8 +848,6 @@ i32 wait_pid(u32 pid) {
 }
 
 void on_timer_tick() {
-    sync::rcu::note_quiescent_state();
-
     if (!g_sched_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         return;
     }

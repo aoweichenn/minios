@@ -5,24 +5,15 @@
 
 namespace sync::rcu {
 
-// Simplified Epoch/Quiescent-State RCU (Read-Copy-Update).
-// Readers take zero locks and perform zero cross-core atomic writes;
-// Writers publish new pointers with release semantics and wait for a grace
-// period
-// (`synchronize_rcu`) before reclaiming old objects.
-
+// 每核读区序号在首次启动时初始化，读者只写本核，无需分配。
 void init();
 
 // Enter / exit an RCU read-side critical section (nestable, lock-free!)
 void read_lock();
 void read_unlock();
 
-// Report that the current CPU is in a quiescent state (outside any read-side
-// section)
-void note_quiescent_state();
-
-// Block until all pre-existing RCU readers on every online CPU have exited
-// their critical sections
+// 必须在读区外、发布新指针后调用。同步等待所有可能持有旧指针的在线核退出。
+// 读区内不得睡眠、切换任务或等待写者持有的锁。
 void synchronize();
 
 // Publish a pointer to RCU readers with Release memory ordering

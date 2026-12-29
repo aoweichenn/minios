@@ -793,6 +793,83 @@ void test_overlay_refresh() {
     remove_fixture(MINIOS_TEST_OVERLAY_LOWER_PATH);
 }
 
+void test_overlay_live_size() {
+    constexpr char MINIOS_TEST_LENGTH_LOWER_PATH[] = "/lower/live-size";
+    constexpr char MINIOS_TEST_LENGTH_VIEW_PATH[] = "/overlay/live-size";
+    constexpr char MINIOS_TEST_LENGTH_UPPER_PATH[] = "/upper/live-size";
+    TestFile lower(open(MINIOS_TEST_LENGTH_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "live size fixture");
+    write_fixture_text(lower.get(), "x");
+    TestFile view(open(MINIOS_TEST_LENGTH_VIEW_PATH, MINIOS_FS_OPEN_RDWR_MODE));
+    KASSERT(view, "open live size");
+    write_fixture_text(lower.get(), "yz");
+    const auto lower_end = seek(view.get(), 0, 2);
+    KASSERT(lower_end == 3, "stale lower size");
+    write_fixture_text(view.get(), "!");
+    TestFile upper(open(MINIOS_TEST_LENGTH_UPPER_PATH, MINIOS_FS_OPEN_RDWR_MODE));
+    KASSERT(upper, "live upper after copy-up");
+    const auto upper_end = seek(upper.get(), 0, 2);
+    KASSERT(upper_end == 4, "copy-up used stale size");
+    write_fixture_text(upper.get(), "++");
+    const auto view_end = seek(view.get(), 0, 2);
+    KASSERT(view_end == 6, "stale upper size");
+    TestFile copy(open_temporary());
+    const auto result = replace_contents(view.get(), copy.get());
+    KASSERT(result == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "copy after direct upper write");
+    expect_text(copy.get(), "xyz!++", strlen("xyz!++"));
+    remove_fixture(MINIOS_TEST_LENGTH_VIEW_PATH);
+    remove_fixture(MINIOS_TEST_LENGTH_LOWER_PATH);
+}
+
+void test_displaced_lower() {
+    constexpr char MINIOS_TEST_DISPLACED_LOWER_PATH[] = "/lower/displaced";
+    constexpr char MINIOS_TEST_DISPLACED_VIEW_PATH[] = "/overlay/displaced";
+    TestFile original(open(MINIOS_TEST_DISPLACED_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(original, "displaced fixture");
+    write_fixture_text(original.get(), "old");
+    TestFile held(open(MINIOS_TEST_DISPLACED_VIEW_PATH, MINIOS_FS_OPEN_RDWR_MODE));
+    KASSERT(held, "open displaced lower");
+    remove_fixture(MINIOS_TEST_DISPLACED_LOWER_PATH);
+    TestFile fresh(open(MINIOS_TEST_DISPLACED_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(fresh, "recreate lower");
+    write_fixture_text(fresh.get(), "new");
+    // 故意不先查联合视图。旧句柄写入时不能依赖另一个调用者主动刷新目录项。
+    write_fixture_text(held.get(), "own");
+    expect_text(held.get(), "own", strlen("own"));
+    expect_text(original.get(), "old", strlen("old"));
+    TestFile current(open(MINIOS_TEST_DISPLACED_VIEW_PATH));
+    KASSERT(current, "missing fresh lower");
+    expect_text(current.get(), "new", strlen("new"));
+    remove_fixture(MINIOS_TEST_DISPLACED_LOWER_PATH);
+}
+
+void test_displaced_replace() {
+    constexpr char MINIOS_TEST_REPLACE_LOWER_PATH[] = "/lower/late-upper";
+    constexpr char MINIOS_TEST_REPLACE_VIEW_PATH[] = "/overlay/late-upper";
+    constexpr char MINIOS_TEST_REPLACE_UPPER_PATH[] = "/upper/late-upper";
+    TestFile lower(open(MINIOS_TEST_REPLACE_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "displaced replace fixture");
+    write_fixture_text(lower.get(), "lower");
+    TestFile held(open(MINIOS_TEST_REPLACE_VIEW_PATH, MINIOS_FS_OPEN_RDWR_MODE));
+    TestFile peer(open(MINIOS_TEST_REPLACE_VIEW_PATH));
+    TestFile source(open_temporary());
+    KASSERT(held && peer, "held replace handles");
+    KASSERT(source, "replace source");
+    write_fixture_text(source.get(), "own");
+    TestFile upper(open(MINIOS_TEST_REPLACE_UPPER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(upper, "direct upper");
+    write_fixture_text(upper.get(), "upper");
+    const auto result = replace_contents(source.get(), held.get());
+    KASSERT(result == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "replace stale lower handle");
+    expect_text(peer.get(), "own", strlen("own"));
+    expect_text(lower.get(), "lower", strlen("lower"));
+    TestFile current(open(MINIOS_TEST_REPLACE_VIEW_PATH));
+    KASSERT(current, "open late upper");
+    expect_text(current.get(), "upper", strlen("upper"));
+    remove_fixture(MINIOS_TEST_REPLACE_VIEW_PATH);
+    remove_fixture(MINIOS_TEST_REPLACE_LOWER_PATH);
+}
+
 void test_overlay_detached() {
     constexpr char MINIOS_TEST_DETACHED_LOWER_PATH[] = "/lower/detached";
     constexpr char MINIOS_TEST_DETACHED_VIEW_PATH[] = "/overlay/detached";
@@ -1081,6 +1158,44 @@ void test_direct_consistency(const char* path, bool disk) {
     KASSERT(buffered->inode->cached_pages.empty(), "cold direct write populated cache");
     expect_text(buffered.get(), "nAyz", strlen("nAyz"));
     remove_fixture(path);
+}
+
+// 在原块内部改写并越过旧 EOF。中断后只能观察到原内容或完整的新前缀和长度。
+void test_direct_extension_cuts() {
+    constexpr char MINIOS_TEST_DIRECT_GROW_PATH[] = "/mnt/direct-grow";
+    constexpr u32 MINIOS_TEST_DIRECT_GROW_LIMIT = 40;
+    bool saw_abort = false;
+    bool saw_pending = false;
+    for (u32 nth = 1; nth <= MINIOS_TEST_DIRECT_GROW_LIMIT; ++nth) {
+        TestFile file(open(MINIOS_TEST_DIRECT_GROW_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_DIRECT_MASK));
+        KASSERT(file, "direct grow fixture");
+        write_fixture_text(file.get(), "old");
+        file->offset = 1;
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        const auto count = write(file.get(), "XYZ", strlen("XYZ"));
+        const auto pending = journal::pending();
+        drivers::virtio_blk::clear_crash_injection();
+        if (count < 0) {
+            KASSERT(!pending && file->offset == 1, "aborted direct write advanced offset");
+            saw_abort = true;
+        } else {
+            KASSERT(count == 3 && file->offset == 4, "short direct extension");
+        }
+        const auto synced = fsync(file.get());
+        KASSERT(synced != pending, "lost direct write checkpoint error");
+        const auto retried = fsync(file.get());
+        KASSERT(retried && !journal::pending(), "direct extension replay");
+        const auto* const expected = count < 0 ? "old" : "oXYZ";
+        expect_text(file.get(), expected, strlen(expected));
+        remove_fixture(MINIOS_TEST_DIRECT_GROW_PATH);
+        if (pending) {
+            saw_pending = true;
+        } else if (count >= 0) {
+            KASSERT(saw_abort && saw_pending, "direct extension cuts incomplete");
+            return;
+        }
+    }
+    KPANIC("direct extension did not complete");
 }
 
 void test_file_modes() {
@@ -1581,6 +1696,9 @@ void check_filesystems() {
     lib::kprintf("[storage] truncate commit and checkpoint fault sweep: PASS\n");
     test_resize_overlay_directory();
     test_overlay_refresh();
+    test_overlay_live_size();
+    test_displaced_lower();
+    test_displaced_replace();
     test_overlay_detached();
     lib::kprintf("[storage] backing refresh, alias and detached I/O: PASS\n");
     test_overlay_whiteouts();
@@ -1600,6 +1718,7 @@ void check_filesystems() {
     test_file_modes();
     test_direct_consistency("/tmp/direct-mixed", false);
     test_direct_consistency("/mnt/direct-mixed", true);
+    test_direct_extension_cuts();
     lib::kprintf("[storage] direct and buffered I/O coherence: PASS\n");
     lib::kprintf("[storage] directory snapshot and concurrent append: PASS\n");
 

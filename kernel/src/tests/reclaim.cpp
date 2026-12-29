@@ -340,11 +340,28 @@ void check_file_mappings() {
     arch::direct_ptr<char>(shared_pa)[0] = 'S';
     const auto second_sync = fs::fsync(rf);
     KASSERT(second_sync, "repeat mapped sync");
-    auto* const direct = fs::open(fpath, fs::MINIOS_FS_OPEN_DIRECT_MASK);
-    KASSERT(direct, "open direct reader");
+    auto* const direct = fs::open(fpath, fs::MINIOS_FS_OPEN_DIRECT_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE);
+    KASSERT(direct, "open direct reader and writer");
     const auto backed = fs::read(direct, &first_byte, 1);
-    fs::close(direct);
     KASSERT(backed == 1 && first_byte == 'S', "mapped writes after fsync must reach backing storage");
+
+    // 共享页先改第一个字节，直接写再改第二个字节。两次修改均须保留，私有副本保持隔离。
+    const auto dirtied = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(dirtied, "dirty mapped page before direct write");
+    arch::direct_ptr<char>(shared_pa)[0] = 'M';
+    const auto stored_direct = fs::write(direct, "D", 1);
+    KASSERT(stored_direct == 1, "direct write to mapped page");
+    const auto protected_again = sv39::translate(fmm->page_table, shared_va, shared_pa, &flags);
+    KASSERT(protected_again && !(flags & sv39::MINIOS_MM_PTE_WRITE_MASK), "direct write left mapping writable");
+    const auto* const mapped = arch::direct_ptr<const char>(shared_pa);
+    KASSERT(mapped[0] == 'M' && mapped[1] == 'D', "mapped page lost direct or buffered data");
+    KASSERT(arch::direct_ptr<const char>(priv_rw_pa)[0] == 'P', "direct write changed private copy");
+    direct->offset = 0;
+    char pair[2]{};
+    const auto direct_count = fs::read(direct, pair, sizeof(pair));
+    fs::close(direct);
+    KASSERT(direct_count == sizeof(pair), "direct read of mapped bytes");
+    KASSERT(memcmp(pair, "MD", sizeof(pair)) == 0, "mapped merge not stored");
     const auto trimmed = rf->inode->iops->truncate(rf->inode, 0);
     KASSERT(trimmed, "truncate mapped file");
     const auto stale = sv39::translate(fmm->page_table, shared_va, shared_pa);

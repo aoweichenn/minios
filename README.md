@@ -1,5 +1,7 @@
 # minios · 第 17 课
 
+[工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
+
 专题 A 深化 — CoW 写时复制文件系统（/cow 瞬时快照 / reflink / 回滚）与 O_DIRECT / 顺序预读
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。

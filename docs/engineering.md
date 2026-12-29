@@ -11,7 +11,7 @@
 
 ## 先跟一条调用链
 
-从 [entry.S](../kernel/src/arch/riscv64/boot/entry.S) 找到 `call kmain`，再去 [kmain.cpp](../kernel/src/init/kmain.cpp) 找 `arch::init_percpu`。
+从 [entry.S](../kernel/src/arch/riscv64/boot/entry.S) 找到 `call kmain`，再去 [kmain.cpp](../kernel/src/init/kmain.cpp) 找 `init::start_runtime`。继续进入 [boot.cpp](../kernel/src/init/boot.cpp) 查看 `arch::init_percpu`。参阅[工程导读](design.md)。
 按住 Ctrl 点击函数名，可以看到 [percpu.hpp](../kernel/include/arch/percpu.hpp) 里的声明。它告诉调用者要提供哪些参数、返回值可以用多久。
 实际写 `tp` 的代码在 [percpu.cpp](../kernel/src/arch/riscv64/percpu.cpp)，每个核对应的数组也只在这个文件中可见。
 

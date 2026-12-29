@@ -58,6 +58,7 @@ enum class TaskState : u8 {
     MINIOS_SCHED_TASK_ZOMBIE_STATE = 3,
 };
 
+struct Process;
 using ThreadEntryFn = void (*)(void* arg);
 
 // Process / Kernel-Thread Control Block (analogous to Linux `struct
@@ -108,7 +109,22 @@ struct Task {
     lib::Atomic<u32> active_members{1};
     lib::Atomic<i32> group_exit{MINIOS_SCHED_GROUP_RUNNING_STATUS};
     Task& group_leader() { return this->leader ? *this->leader : *this; }
-    u64 signal_mask = 0;
+    Process* process = nullptr;  // 仅 Linux 任务。线程共享，进程最终被收割时释放。
+    bool reap_ready = false;     // 在任务表锁内，切离最后一个成员的栈后才发布。
+    lib::Atomic<bool> exec_canceled{false};
+    lib::Atomic<u64> signal_mask{0};
+    lib::Atomic<u64> thread_pending{0};
+    u32 thread_senders[64]{};
+    struct SignalReturn {
+        bool suspended = false;
+        u64 saved_mask = 0;
+        bool restart = false;
+        u64 argument = 0;
+    } signal_return;
+    vaddr_t alt_stack = 0;
+    usize alt_size = 0;
+    lib::Atomic<bool> interrupted{false};
+    bool canceled() const { return this->io_canceled.load() || this->interrupted.load(); }
     paddr_t pipe_page = 0;        // 仅当前线程在管道系统调用中复用，首次传输时借一页，exec 或退出时归还。
     vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;
@@ -140,6 +156,7 @@ struct Task {
     lib::Atomic<bool> oom_killed{false};
 
     // Intrusive list links
+    lib::ListHead member_link{};
     lib::ListHead rq_link{};     // Per-CPU RunQueue link
     lib::ListHead all_link{};    // Global task list link
     lib::ListHead sleep_link{};  // Timer sleep list link

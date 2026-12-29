@@ -49,32 +49,10 @@ struct FutexWaiter {
 sync::IrqSpinLock g_futex_lock;
 lib::ListHead g_waiters;
 
-i64 read_deadline(vaddr_t timeout, u64& deadline) {
-    TimeSpec time{};
-    const auto copied = syscall::copy_from_user(&time, timeout, sizeof(time));
-    if (!copied) {
-        return MINIOS_PROC_THREAD_EFAULT_CODE;
-    }
-    if (time.seconds < 0 || static_cast<u64>(time.nanos) >= MINIOS_PROC_FUTEX_SECOND_NS) {
-        return MINIOS_PROC_THREAD_EINVAL_CODE;
-    }
-    const auto partial = (static_cast<u64>(time.nanos) + MINIOS_PROC_FUTEX_TICK_NS - 1) / MINIOS_PROC_FUTEX_TICK_NS;
-    const auto now = arch::timer::ticks();
-    const auto seconds = static_cast<u64>(time.seconds);
-    deadline = UINT64_MAX;
-    if (partial > UINT64_MAX - now) {
-        return 0;
-    }
-    if (seconds <= (UINT64_MAX - now - partial) / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ) {
-        deadline = now + seconds * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ + partial;
-    }
-    return 0;
-}
-
 i64 wait_word(vaddr_t address, u32 expected, vaddr_t timeout) {
     u64 deadline = UINT64_MAX;
     if (timeout) {
-        const auto result = read_deadline(timeout, deadline);
+        const auto result = detail::relative_deadline(timeout, deadline);
         if (result) {
             return result;
         }
@@ -96,7 +74,7 @@ i64 wait_word(vaddr_t address, u32 expected, vaddr_t timeout) {
         sched::prepare_to_wait(queue, &entry);
         g_waiters.push_back(&waiter.link);
     }
-    if (waiter.task->group_leader().group_exit.load() == sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+    if (!waiter.task->canceled()) {
         if (timeout) {
             sched::schedule_sleep_until(deadline);
         } else {
@@ -140,6 +118,28 @@ void clear_tid(vaddr_t address) {
 }
 
 namespace detail {
+i64 relative_deadline(vaddr_t timeout, u64& deadline) {
+    TimeSpec time{};
+    const auto copied = syscall::copy_from_user(&time, timeout, sizeof(time));
+    if (!copied) {
+        return MINIOS_PROC_THREAD_EFAULT_CODE;
+    }
+    if (time.seconds < 0 || static_cast<u64>(time.nanos) >= MINIOS_PROC_FUTEX_SECOND_NS) {
+        return MINIOS_PROC_THREAD_EINVAL_CODE;
+    }
+    const auto partial = (static_cast<u64>(time.nanos) + MINIOS_PROC_FUTEX_TICK_NS - 1) / MINIOS_PROC_FUTEX_TICK_NS;
+    const auto now = arch::timer::ticks();
+    const auto seconds = static_cast<u64>(time.seconds);
+    deadline = UINT64_MAX;
+    if (partial > UINT64_MAX - now) {
+        return 0;
+    }
+    if (seconds <= (UINT64_MAX - now - partial) / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ) {
+        deadline = now + seconds * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ + partial;
+    }
+    return 0;
+}
+
 i64 clone_thread(const arch::trap::TrapFrame& frame) {
     const auto flags = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
     if ((flags & MINIOS_PROC_CLONE_REQUIRED_FLAGS) != MINIOS_PROC_CLONE_REQUIRED_FLAGS) {
@@ -208,7 +208,8 @@ i64 signal_mask(u64 how, vaddr_t input, vaddr_t output, usize size) {
         return MINIOS_PROC_THREAD_EINVAL_CODE;
     }
     auto& current = sched::current()->signal_mask;
-    auto next = current;
+    const auto previous = current.load();
+    auto next = previous;
     if (input) {
         u64 mask = 0;
         const auto loaded = syscall::copy_from_user(&mask, input, size);
@@ -234,14 +235,14 @@ i64 signal_mask(u64 how, vaddr_t input, vaddr_t output, usize size) {
         }
     }
     if (output) {
-        const auto saved = syscall::copy_to_user(output, &current, size);
+        const auto saved = syscall::copy_to_user(output, &previous, size);
         if (!saved) {
             return MINIOS_PROC_THREAD_EFAULT_CODE;
         }
     }
     // Linux 不允许屏蔽 SIGKILL (9) 或 SIGSTOP (19)，信号编号从一开始。
     constexpr u64 MINIOS_PROC_SIGNAL_UNBLOCKABLE_MASK = (1ULL << 8) | (1ULL << 18);
-    current = next & ~MINIOS_PROC_SIGNAL_UNBLOCKABLE_MASK;
+    current.store(next & ~MINIOS_PROC_SIGNAL_UNBLOCKABLE_MASK);
     return 0;
 }
 }  // namespace detail

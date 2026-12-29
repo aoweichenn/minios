@@ -14,6 +14,7 @@
 
 #include <linux-lab/http.hpp>
 #include <linux-lab/pipe.hpp>
+#include <linux-lab/process.hpp>
 
 namespace {
 constexpr uint64_t MINIOS_LAB_AUXV_PAGE_BYTES = 4096;
@@ -394,6 +395,10 @@ int main(int32_t argc, char** argv) {
         return http_tests::run();
     }
     if (argc > 1) {
+        const auto result = process_tests::run(argc, argv);
+        if (result >= 0) {
+            return result;
+        }
         return pipe_tests::run(argc, argv);
     }
     if (getauxval(AT_PAGESZ) != MINIOS_LAB_AUXV_PAGE_BYTES) {

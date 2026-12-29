@@ -1,0 +1,450 @@
+#include <sched/detail/registry.hpp>
+#include <sched/sched.hpp>
+
+namespace sched {
+namespace {
+constexpr i64 MINIOS_SCHED_JOB_EPERM_CODE = -1;
+constexpr i64 MINIOS_SCHED_JOB_ESRCH_CODE = -3;
+constexpr i64 MINIOS_SCHED_JOB_EINTR_CODE = -4;
+constexpr i64 MINIOS_SCHED_JOB_ECHILD_CODE = -10;
+constexpr i64 MINIOS_SCHED_JOB_EACCES_CODE = -13;
+constexpr i64 MINIOS_SCHED_JOB_EINVAL_CODE = -22;
+constexpr u32 MINIOS_SCHED_JOB_INIT_PID = 1;
+constexpr i32 MINIOS_SCHED_JOB_STOP_STATUS = 0x7f;
+constexpr i32 MINIOS_SCHED_JOB_CONTINUED_STATUS = 0xffff;
+constexpr u32 MINIOS_SCHED_SIGNAL_TSTP_NUMBER = 20;
+constexpr u32 MINIOS_SCHED_SIGNAL_TTOU_NUMBER = 22;
+constexpr u32 MINIOS_SCHED_SIGNAL_URG_NUMBER = 23;
+constexpr u32 MINIOS_SCHED_SIGNAL_WINCH_NUMBER = 28;
+
+bool default_stop(u32 sig) {
+    if (sig == MINIOS_SCHED_SIGNAL_STOP_NUMBER) {
+        return true;
+    }
+    return sig >= MINIOS_SCHED_SIGNAL_TSTP_NUMBER && sig <= MINIOS_SCHED_SIGNAL_TTOU_NUMBER;
+}
+
+bool ignored(u32 sig, const SignalAction& action) {
+    if (action.handler) {
+        return action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER;
+    }
+    if (sig == MINIOS_SCHED_SIGNAL_CHILD_NUMBER || sig == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER) {
+        return true;
+    }
+    return sig == MINIOS_SCHED_SIGNAL_URG_NUMBER || sig == MINIOS_SCHED_SIGNAL_WINCH_NUMBER;
+}
+
+bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
+    if (pid == -1) {
+        return true;
+    }
+    if (!pid) {
+        return candidate.pgid == parent.pgid;
+    }
+    if (pid < 0) {
+        return candidate.pgid == static_cast<u32>(-static_cast<i64>(pid));
+    }
+    return candidate.owner->visible_pid() == static_cast<u32>(pid);
+}
+
+bool consume_status(Process& child, WaitOptions options, i32& status, Task*& retired) {
+    auto& task = *child.owner;
+    if (task.reap_ready) {
+        const auto group = task.group_exit.load();
+        const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task.exit_code : group;
+        if (code < 0) {
+            status = static_cast<i32>(-static_cast<i64>(code) & 127);
+        } else {
+            status = (code & 255) << 8;
+        }
+        task.all_link.unlink();
+        child.sibling.unlink();
+        retired = &task;
+        return true;
+    }
+    if (options.stopped && child.stop_event) {
+        status = static_cast<i32>(child.stop_event << 8) | MINIOS_SCHED_JOB_STOP_STATUS;
+        child.stop_event = 0;
+        return true;
+    }
+    if (options.continued && child.continued) {
+        status = MINIOS_SCHED_JOB_CONTINUED_STATUS;
+        child.continued = false;
+        return true;
+    }
+    return false;
+}
+
+i64 collect_locked(Process& parent, WaitOptions options, i32& status, Task*& retired) {
+    auto& head = parent.children;
+    bool found = false;
+    for (auto* node = head.next; node != &head; node = node->next) {
+        auto& child = *lib::container_of(node, &Process::sibling);
+        if (!matches_pid(parent, child, options.pid)) {
+            continue;
+        }
+        found = true;
+        const auto consumed = consume_status(child, options, status, retired);
+        if (consumed) {
+            return child.owner->visible_pid();
+        }
+    }
+    return found ? 0 : MINIOS_SCHED_JOB_ECHILD_CODE;
+}
+
+void interrupt(Task& task) {
+    task.interrupted.store(true);
+    wake_up_task(&task);
+}
+
+void queue_process_locked(Process& process, u32 number, u32 sender) {
+    const auto& action = process.actions[number - 1];
+    if (ignored(number, action)) {
+        return;
+    }
+    const auto bit = signal_bit(number);
+    const auto pending = process.pending.load();
+    if (!(pending & bit)) {
+        process.senders[number - 1] = sender;
+        process.pending.store(pending | bit);
+    }
+    auto& owner = *process.owner;
+    if (!process.leader_done && !(owner.signal_mask.load() & bit)) {
+        interrupt(owner);
+        return;
+    }
+    // 组长屏蔽时寻找同组未屏蔽线程。若无人可接收，保持组级 pending，解屏蔽时再投递。
+    if (owner.workers.load()) {
+        auto& list = process.members;
+        for (auto* link = list.next; link != &list; link = link->next) {
+            auto& candidate = *lib::container_of(link, &Task::member_link);
+            if (!(candidate.signal_mask.load() & bit)) {
+                interrupt(candidate);
+                return;
+            }
+        }
+    }
+}
+
+void transition_locked(Process& p, u32 number) {
+    const auto stop = number != MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER;
+    const auto previous = p.stopped.exchange(stop);
+    if (previous == stop) {
+        return;
+    }
+    p.stop_event = stop ? number : 0;
+    p.continued = !stop;
+    detail::notify_change_locked(p);
+    if (p.parent) {
+        detail::notify_parent_locked(p, false);
+    }
+}
+
+void drop_locked(Process& p, u64 bit) {
+    p.pending.store(p.pending.load() & ~bit);
+    auto* const owner = p.owner;
+    owner->thread_pending.store(owner->thread_pending.load() & ~bit);
+    auto& head = p.members;
+    for (auto* link = head.next; link != &head; link = link->next) {
+        auto& member = *lib::container_of(link, &Task::member_link);
+        member.thread_pending.store(member.thread_pending.load() & ~bit);
+    }
+}
+
+void post_locked(Task& target, u32 sig, bool directed, u32 sender) {
+    auto& p = *target.process;
+    if (!sig || p.owner->reap_ready) {
+        return;
+    }
+    if (sig == MINIOS_SCHED_SIGNAL_KILL_NUMBER) {
+        p.owner->group_exit.store(-static_cast<i32>(sig));
+        p.stopped.store(false);
+        p.owner->io_canceled.store(true);
+        wake_up_task(p.owner);
+        auto& list = p.members;
+        for (auto* link = list.next; link != &list; link = link->next) {
+            auto* const member = lib::container_of(link, &Task::member_link);
+            member->io_canceled.store(true);
+            wake_up_task(member);
+        }
+        return;
+    }
+    if (sig == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER) {
+        for (auto n = MINIOS_SCHED_SIGNAL_STOP_NUMBER; n <= MINIOS_SCHED_SIGNAL_TTOU_NUMBER; ++n) {
+            drop_locked(p, signal_bit(n));
+        }
+        transition_locked(p, sig);
+    }
+    if (default_stop(sig)) {
+        drop_locked(p, signal_bit(MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER));
+        if (sig == MINIOS_SCHED_SIGNAL_STOP_NUMBER) {
+            transition_locked(p, sig);
+            return;
+        }
+    }
+    if (!directed) {
+        queue_process_locked(p, sig, sender);
+        return;
+    }
+    if (ignored(sig, p.actions[sig - 1])) {
+        return;
+    }
+    const auto bit = signal_bit(sig);
+    const auto pending = target.thread_pending.load();
+    if (!(pending & bit)) {
+        target.thread_senders[sig - 1] = sender;
+        target.thread_pending.store(pending | bit);
+    }
+    if (!(target.signal_mask.load() & bit)) {
+        interrupt(target);
+    }
+}
+
+bool signal_target(Task& caller, Task& task, i32 pid, i32 tid) {
+    if (!task.process || task.pid_ns != caller.pid_ns) {
+        return false;
+    }
+    if (tid) {
+        if (task.visible_pid() != static_cast<u32>(tid)) {
+            return false;
+        }
+        return pid == 0 || task.group_leader().visible_pid() == static_cast<u32>(pid);
+    }
+    if (task.leader) {
+        return false;
+    }
+    if (pid == -1 && task.process == caller.process) {
+        return false;
+    }
+    return matches_pid(*caller.process, *task.process, pid);
+}
+
+Process* find_process(lib::ListHead& tasks, Task& caller, i32 pid) {
+    if (pid == 0) {
+        return caller.process;
+    }
+    for (auto* node = tasks.next; node != &tasks; node = node->next) {
+        auto* const task = lib::container_of(node, &Task::all_link);
+        if (!task->process || task->pid_ns != caller.pid_ns) {
+            continue;
+        }
+        if (task->visible_pid() == static_cast<u32>(pid)) {
+            return task->process;
+        }
+    }
+    return nullptr;
+}
+
+bool in_session(lib::ListHead& tasks, Task& caller, u32 pgid) {
+    for (auto* node = tasks.next; node != &tasks; node = node->next) {
+        auto* const task = lib::container_of(node, &Task::all_link);
+        if (!task->process || task->pid_ns != caller.pid_ns) {
+            continue;
+        }
+        if (task->process->sid == caller.process->sid && task->process->pgid == pgid) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+void detail::notify_change_locked(Process& process) {
+    process.version.fetch_add(1);
+    process.changes.wake_all();
+}
+
+void detail::notify_parent_locked(Process& child, bool exiting) {
+    auto& parent = *child.parent;
+    detail::notify_change_locked(parent);
+    const auto flags = parent.actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1].flags;
+    if (!exiting && (flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
+        return;
+    }
+    queue_process_locked(parent, MINIOS_SCHED_SIGNAL_CHILD_NUMBER, child.owner->visible_pid());
+}
+
+i64 wait_process(WaitOptions options, i32& status) {
+    auto& self = *current();
+    auto& process = *self.process;
+    for (;;) {
+        const auto seen = process.version.load();
+        Task* retired = nullptr;
+        i64 result = 0;
+        {
+            detail::Registry registry;
+            result = collect_locked(process, options, status, retired);
+        }
+        if (retired) {
+            detail::reap_child(retired);
+        }
+        if (result || options.nonblocking) {
+            return result;
+        }
+        if (self.canceled()) {
+            return MINIOS_SCHED_JOB_EINTR_CODE;
+        }
+        sleep_until(process.changes, [&] { return process.version.load() != seen || self.canceled(); });
+    }
+}
+
+u32 parent_id() {
+    detail::Registry registry;
+    const auto& process = *current()->process;
+    if (process.adopted) {
+        return MINIOS_SCHED_JOB_INIT_PID;
+    }
+    if (process.parent) {
+        return process.parent->owner->visible_pid();
+    }
+    return process.owner->visible_ppid();
+}
+
+i64 group_operation(u64 operation, i32 pid, i32 pgid) {
+    auto& caller = *current();
+    detail::Registry registry;
+    auto& tasks = registry.tasks();
+    auto& own = *caller.process;
+    if (operation == MINIOS_SCHED_JOB_SETSID_NUMBER) {
+        const auto id = own.owner->visible_pid();
+        if (in_session(tasks, caller, id)) {
+            return MINIOS_SCHED_JOB_EPERM_CODE;
+        }
+        own.sid = id;
+        own.pgid = id;
+        return id;
+    }
+    auto* const target = find_process(tasks, caller, pid);
+    if (!target) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    if (operation == MINIOS_SCHED_JOB_GETPGID_NUMBER) {
+        return target->pgid;
+    }
+    if (operation == MINIOS_SCHED_JOB_GETSID_NUMBER) {
+        return target->sid;
+    }
+    if (pgid < 0) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    if (target != &own && target->parent != &own) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    if (target != &own && target->executed) {
+        return MINIOS_SCHED_JOB_EACCES_CODE;
+    }
+    const auto id = target->owner->visible_pid();
+    if (target->sid != own.sid || target->sid == id) {
+        return MINIOS_SCHED_JOB_EPERM_CODE;
+    }
+    const auto group = pgid ? static_cast<u32>(pgid) : id;
+    if (group != id && !in_session(tasks, caller, group)) {
+        return MINIOS_SCHED_JOB_EPERM_CODE;
+    }
+    target->pgid = group;
+    if (target->parent) {
+        detail::notify_change_locked(*target->parent);
+    }
+    return 0;
+}
+
+i64 send_signal(i32 pid, u32 number, i32 tid) {
+    if (number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT || tid < 0) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    auto& caller = *current();
+    detail::Registry registry;
+    auto& head = registry.tasks();
+    bool found = false;
+    for (auto* link = head.next; link != &head; link = link->next) {
+        auto& task = *lib::container_of(link, &Task::all_link);
+        if (!signal_target(caller, task, pid, tid)) {
+            continue;
+        }
+        post_locked(task, number, tid != 0, caller.group_leader().visible_pid());
+        found = true;
+        if (pid > 0 || tid) {
+            break;
+        }
+    }
+    return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
+}
+
+void change_action(u32 number, const SignalAction* replacement, SignalAction& previous) {
+    auto& p = *current()->process;
+    detail::Registry registry;
+    auto& action = p.actions[number - 1];
+    previous = action;
+    if (!replacement) {
+        return;
+    }
+    action = *replacement;
+    if (ignored(number, action)) {
+        drop_locked(p, signal_bit(number));
+    }
+}
+
+u64 pending_signals() {
+    auto& task = *current();
+    return task.thread_pending.load() | task.process->pending.load();
+}
+
+static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
+    auto& p = *task.process;
+    const auto local = task.thread_pending.load() & wanted;
+    auto& queue = local ? task.thread_pending : p.pending;
+    const auto ready = queue.load() & wanted;
+    if (!ready) {
+        return false;
+    }
+    const auto index = static_cast<u32>(__builtin_ctzll(ready));
+    const auto number = index + 1;
+    queue.store(queue.load() & ~signal_bit(number));
+    out = {p.actions[index], number, local ? task.thread_senders[index] : p.senders[index], local != 0};
+    return true;
+}
+
+bool take_signal(u64 wanted, Delivery& out) {
+    detail::Registry registry;
+    return dequeue_locked(*current(), wanted, out);
+}
+
+bool next_signal(Delivery& out) {
+    auto& task = *current();
+    auto& p = *task.process;
+    for (;;) {
+        if (p.stopped.load()) {
+            sleep_until(p.changes, [&] { return !p.stopped.load() || task.io_canceled.load(); });
+        }
+        if (task.io_canceled.load()) {
+            return false;
+        }
+        if (task.interrupted.load()) {
+            task.interrupted.store(false);
+        }
+        const auto blocked = task.signal_mask.load();
+        if (!(pending_signals() & ~blocked)) {
+            return false;
+        }
+        detail::Registry registry;
+        const auto found = dequeue_locked(task, ~blocked, out);
+        if (!found) {
+            continue;
+        }
+        const auto number = out.number;
+        auto& action = p.actions[number - 1];
+        if (ignored(number, action)) {
+            continue;
+        }
+        if (default_stop(number) && !action.handler) {
+            transition_locked(p, number);
+            continue;
+        }
+
+        if (action.flags & MINIOS_SCHED_SIGNAL_RESET_FLAG) {
+            action = {};
+        }
+        return true;
+    }
+}
+}  // namespace sched

@@ -6,6 +6,7 @@
 #include <mm/page.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_socket.hpp>
+#include <proc/detail/linux_threads.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
@@ -79,6 +80,9 @@ public:
         }
         const auto n = fs::write(&this->file_, this->data_, this->used_);
         if (n < 0) {
+            if (n == -1) {
+                detail::broken_pipe();
+            }
             this->error_ = n == -1 ? MINIOS_PROC_LINUX_EPIPE_CODE : n;
             return false;
         }

@@ -19,6 +19,7 @@
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/detail/fair_queue.hpp>
+#include <sched/detail/registry.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
@@ -117,6 +118,82 @@ void release_thread(Task* task) {
     delete task;
 }
 
+// 末线程离开后，活着的孤儿转交给内核 init，僵尸在锁外立即收割。
+void adopt_locked(Process& parent, lib::ListHead& retired) {
+    while (!parent.children.empty()) {
+        auto* const child = lib::container_of(parent.children.pop_front(), &Process::sibling);
+        child->parent = nullptr;
+        child->adopted = true;
+        if (child->owner->reap_ready) {
+            child->owner->all_link.unlink();
+            retired.push_back(&child->owner->all_link);
+        }
+    }
+}
+
+bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
+    if (worker) {
+        task.workers.fetch_sub(1);
+    }
+    auto* const p = task.process;
+    if (!p) {
+        task.reap_ready = true;
+        return true;
+    }
+    if (!worker) {
+        p->leader_done = true;
+    }
+    if (p->executing) {
+        detail::notify_change_locked(*p);
+    }
+    if (!p->leader_done || task.workers.load()) {
+        return false;
+    }
+    adopt_locked(*p, retired);
+    task.reap_ready = true;
+    if (p->parent) {
+        detail::notify_parent_locked(*p, true);
+        const auto& action = p->parent->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+        const auto automatic = action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER ||
+                               (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG);
+        if (!automatic) {
+            return false;
+        }
+    } else if (!p->adopted) {
+        return true;
+    }
+    p->sibling.unlink();
+    task.all_link.unlink();
+    retired.push_back(&task.all_link);
+    return false;
+}
+
+void finish_exit(Task* prev, Task* leader) {
+    if (leader) {
+        {
+            sync::IrqLockGuard registry(g_all_tasks_lock);
+            prev->member_link.unlink();
+            prev->all_link.unlink();
+        }
+        release_thread(prev);
+    }
+    lib::ListHead retired;
+    bool kernel_waiter = false;
+    {
+        sync::IrqLockGuard registry(g_all_tasks_lock);
+        auto* const owner = leader ? leader : prev;
+        kernel_waiter = finalize_locked(*owner, leader != nullptr, retired);
+    }
+    while (!retired.empty()) {
+        auto* const child = lib::container_of(retired.pop_front(), &Task::all_link);
+        detail::reap_child(child);
+    }
+    if (kernel_waiter) {
+        g_child_events.fetch_add(1);
+        g_child_wait.wake_all();
+    }
+}
+
 // Called right after `context_switch` finishes (on `next`'s stack) so `prev`
 // can be safely re-enqueued without any two cores ever running on `prev`'s
 // stack simultaneously!
@@ -143,19 +220,8 @@ void finish_task_switch() {
                 need_enqueue = true;
             }
         }
-        if (leader) {
-            {
-                sync::IrqLockGuard registry(g_all_tasks_lock);
-                prev->all_link.unlink();
-            }
-            release_thread(prev);
-            const auto previous = leader->workers.fetch_sub(1);
-            stopped = previous == 1;
-        }
-        // 释放 state_lock 后父任务可能已经回收了对象，通知只访问独立的事件计数和队列。
         if (stopped) {
-            g_child_events.fetch_add(1);
-            g_child_wait.wake_all();
+            finish_exit(prev, leader);
             return;
         }
         if (need_enqueue) {
@@ -444,6 +510,11 @@ void init() {
     lib::kprintf("------------------------------------------------------------\n");
 }
 
+detail::Registry::Registry() : guard_(g_all_tasks_lock) {}
+lib::ListHead& detail::Registry::tasks() const {
+    return g_all_tasks;
+}
+
 Task* current() {
     return static_cast<Task*>(arch::current_cpu().current_task);
 }
@@ -598,11 +669,17 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     tf->sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;
     if (mm->linux_abi) {
         task->fd_table = proc::linux_abi::standard_files();
-        if (!task->fd_table) {
+        task->process = new Process();
+        if (!task->fd_table || !task->process) {
+            delete task->process;
+            delete task->fd_table;
             mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
             delete task;
             return nullptr;
         }
+        task->process->owner = task;
+        task->process->pgid = task->pid;
+        task->process->sid = task->pid;
         tf->sstatus |= arch::MINIOS_ARCH_SSTATUS_FS_INITIAL;
     }  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
 
@@ -637,7 +714,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     copy_name(child->name, parent->name);
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
-    child->signal_mask = parent->signal_mask;
+    child->signal_mask.store(parent->signal_mask.load());
     child->base_weight = parent->base_weight;
     child->weight.store(child->base_weight);
     child->slice_ticks = parent->slice_ticks;
@@ -664,9 +741,25 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         }
     }
 
+    if (parent->process) {
+        if (thread) {
+            child->process = parent->process;
+        } else {
+            child->alt_stack = parent->alt_stack;
+            child->alt_size = parent->alt_size;
+            child->process = new Process();
+            if (!child->process) {
+                delete child->fd_table;
+                mm::mm_destroy(child->mm);
+                delete child;
+                return nullptr;
+            }
+        }
+    }
     child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
     if (child->kstack_base == 0) {
         if (!thread) {
+            delete child->process;
             delete child->fd_table;
             mm::mm_destroy(child->mm);
         }
@@ -694,20 +787,47 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     return child;
 }
 
-static void publish_child(Task* child) {
+static bool publish_child(Task* child) {
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
+        auto* const parent = current()->process;
+        if (parent) {
+            if (parent->executing || parent->owner->group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+                return false;
+            }
+            if (child->leader) {
+                child->leader->active_members.fetch_add(1);
+                child->leader->workers.fetch_add(1);
+                parent->members.push_back(&child->member_link);
+            } else {
+                auto& process = *child->process;
+                process.owner = child;
+                process.parent = parent;
+                process.pgid = parent->pgid;
+                process.sid = parent->sid;
+                memcpy(process.actions, parent->actions, sizeof(process.actions));
+                parent->children.push_back(&process.sibling);
+                child->ns_ppid = parent->owner->ns_pid;
+            }
+        }
         g_all_tasks.push_back(&child->all_link);
     }
     enqueue_task(child);
+    return true;
 }
 
-Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
+u32 fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     auto* const child = prepare_user_child(parent_tf, false);
-    if (child) {
-        publish_child(child);
+    if (!child) {
+        return 0;
     }
-    return child;
+    const auto pid = child->visible_pid();
+    const auto published = publish_child(child);
+    if (!published) {
+        detail::reap_child(child);
+        return 0;
+    }
+    return pid;
 }
 
 i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start) {
@@ -735,10 +855,77 @@ i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& sta
         }
     }
     // 发布后子线程可以立即退出，不再解引用 child。
-    child->leader->active_members.fetch_add(1);
-    child->leader->workers.fetch_add(1);
-    publish_child(child);
+    const auto published = publish_child(child);
+    if (!published) {
+        release_thread(child);
+        return MINIOS_SCHED_THREAD_RETRY_ERROR;
+    }
     return id;
+}
+
+// 所有未退出的同组线程都借用原映像。先禁止新成员，再等待其栈和借用全部归还。
+bool begin_exec() {
+    auto* const self = current();
+    auto& p = *self->process;
+    {
+        sync::IrqLockGuard registry(g_all_tasks_lock);
+        if (p.executing || p.owner->group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+            return false;
+        }
+        p.executing = self;
+        for (auto* node = g_all_tasks.next; node != &g_all_tasks; node = node->next) {
+            auto* const peer = lib::container_of(node, &Task::all_link);
+            if (peer == self || peer->process != &p) {
+                continue;
+            }
+            peer->exec_canceled.store(true);
+            peer->io_canceled.store(true);
+            wake_up_task(peer);
+        }
+    }
+    Task* retired = nullptr;
+    for (;;) {
+        const auto seen = p.version.load();
+        {
+            sync::IrqLockGuard registry(g_all_tasks_lock);
+            auto* const owner = p.owner;
+            const auto caller_is_worker = self != owner;
+            const auto detached = !caller_is_worker || p.leader_done;
+            if (detached && owner->workers.load() == static_cast<u32>(caller_is_worker)) {
+                if (caller_is_worker) {
+                    owner->all_link.unlink();
+                    self->pid = owner->pid;
+                    self->ns_pid = owner->ns_pid;
+                    self->member_link.unlink();
+                    self->leader = nullptr;
+                    self->group_exit.store(owner->group_exit.load());
+                    p.owner = self;
+                    p.leader_done = false;
+                    retired = owner;
+                }
+                break;
+            }
+        }
+        sleep_until(p.changes, [&] { return p.version.load() != seen; });
+    }
+    if (retired) {
+        release_thread(retired);
+    }
+    return true;
+}
+
+void finish_exec() {
+    auto& p = *current()->process;
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    for (auto& action : p.actions) {
+        if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+            action = {};
+        }
+    }
+    p.executing = nullptr;
+    p.executed = true;
+    p.owner->alt_stack = 0;
+    p.owner->alt_size = 0;
 }
 
 void terminate_group(i32 status) {
@@ -926,6 +1113,9 @@ bool wake_up_task(Task* task) {
 }
 
 static bool matches_child(const Task& parent, const Task& task, u32 requested) {
+    if (task.process && task.process->adopted) {
+        return false;
+    }
     if (task.leader || &task == &parent) {
         return false;
     }
@@ -941,7 +1131,8 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
     return !requested || pid == requested;
 }
 
-static void reap_child(Task* target) {
+void detail::reap_child(Task* target) {
+    delete target->process;
     fs::close(target->command_output);
     delete target->fd_table;
     if (target->mm) {
@@ -973,7 +1164,7 @@ i64 wait_child(u32 pid, bool nonblocking, i32& status) {
                 if (task->state != TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
                     continue;
                 }
-                if (task->on_cpu.load() || task->workers.load()) {
+                if (!task->reap_ready) {
                     continue;
                 }
                 target = task;
@@ -988,7 +1179,7 @@ i64 wait_child(u32 pid, bool nonblocking, i32& status) {
             const auto id = parent.pid_ns ? target->ns_pid : target->pid;
             const auto group_code = target->group_exit.load();
             status = group_code == MINIOS_SCHED_GROUP_RUNNING_STATUS ? target->exit_code : group_code;
-            reap_child(target);
+            detail::reap_child(target);
             return id;
         }
         if (nonblocking) {

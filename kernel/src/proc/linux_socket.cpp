@@ -5,6 +5,7 @@
 #include <net/net.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_socket.hpp>
+#include <proc/detail/linux_threads.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
@@ -357,6 +358,9 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
     for (;;) {
         const auto sent = net::sock_send(&file, buffer, size);
         if (sent < 0) {
+            if (!(flags & MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
+                broken_pipe();
+            }
             return MINIOS_PROC_SOCKET_EPIPE_CODE;
         }
         if (sent) {

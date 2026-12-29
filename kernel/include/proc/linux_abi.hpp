@@ -8,6 +8,10 @@ namespace proc::linux_abi {
 [[nodiscard]] fs::FdTable* standard_files();
 // 只接受已选择 Linux ABI 的当前用户任务。返回值是成功结果或负 errno。
 i64 dispatch(arch::trap::TrapFrame& frame);
+// 仅在最外层返回用户态时调用。可能因作业停止而睡眠，成功投递会替换返回现场。
+bool can_restart(u64 nr);
+void deliver(arch::trap::TrapFrame& frame);
+void fault(arch::trap::TrapFrame& frame, u32 number);
 
 // 当前任务提交新映像或退出时归还管道写入页。未使用过管道时为空操作。
 void release_pipe_page();

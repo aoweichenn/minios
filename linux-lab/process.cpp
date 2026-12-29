@@ -1,0 +1,404 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <sys/syscall.h>
+#include <sys/wait.h>
+
+#include <linux-lab/process.hpp>
+
+namespace process_tests {
+namespace {
+int32_t report(const char* line) {
+    const auto size = strlen(line);
+    const auto n = write(STDOUT_FILENO, line, size);
+    return n == static_cast<ssize_t>(size) ? 0 : 99;
+}
+
+alignas(16) char g_alt_stack[16384];
+volatile sig_atomic_t g_alternate = 0;
+volatile sig_atomic_t g_count = 0;
+volatile sig_atomic_t g_sender = 0;
+void record(int32_t sig, siginfo_t* info, void* frame) {
+    const auto* const context = static_cast<ucontext_t*>(frame);
+    if (sig != SIGUSR1 || !context->uc_mcontext.__gregs[REG_PC]) {
+        return;
+    }
+    const auto sp = reinterpret_cast<uintptr_t>(&context);
+    const auto base = reinterpret_cast<uintptr_t>(g_alt_stack);
+    if (sp >= base && sp - base < sizeof(g_alt_stack)) {
+        g_alternate = 1;
+    }
+    g_sender = info->si_pid;
+    g_count = g_count + 1;
+}
+
+int32_t signals() {
+    struct sigaction action{};
+    action.sa_sigaction = record;
+    stack_t alternate{};
+    alternate.ss_sp = g_alt_stack;
+    alternate.ss_size = sizeof(g_alt_stack);
+    const auto enabled = sigaltstack(&alternate, nullptr);
+    if (enabled) {
+        return 21;
+    }
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    const auto installed = sigaction(SIGUSR1, &action, nullptr);
+    if (installed) {
+        return 1;
+    }
+    sigset_t set{};
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    const auto blocked = sigprocmask(SIG_BLOCK, &set, nullptr);
+    if (blocked) {
+        return 2;
+    }
+    const auto self = getpid();
+    for (size_t i = 0; i < 2; ++i) {
+        const auto queued = kill(self, SIGUSR1);
+        if (queued || g_count) {
+            return 3;
+        }
+    }
+    sigset_t pending{};
+    const auto queried = sigpending(&pending);
+    if (queried || !sigismember(&pending, SIGUSR1)) {
+        return 4;
+    }
+    const auto unblocked = sigprocmask(SIG_UNBLOCK, &set, nullptr);
+    if (unblocked || g_count != 1) {
+        return 5;
+    }
+    if (g_sender != self) {
+        return 6;
+    }
+    const auto sent = syscall(SYS_tgkill, self, syscall(SYS_gettid), SIGUSR1);
+    if (sent || g_count != 2) {
+        return 7;
+    }
+    if (!g_alternate) {
+        return 22;
+    }
+    const auto masked = sigprocmask(SIG_BLOCK, &set, nullptr);
+    if (masked) {
+        return 23;
+    }
+    const auto queued = kill(self, SIGUSR1);
+    if (queued) {
+        return 24;
+    }
+    siginfo_t info{};
+    const auto waited = sigwaitinfo(&set, &info);
+    if (waited != SIGUSR1 || info.si_pid != self) {
+        return 25;
+    }
+    const auto again = kill(self, SIGUSR1);
+    if (again) {
+        return 26;
+    }
+    sigset_t empty{};
+    sigemptyset(&empty);
+    const auto interrupted = sigsuspend(&empty);
+    if (interrupted != -1 || errno != EINTR) {
+        return 27;
+    }
+    sigset_t previous{};
+    const auto cleared = sigprocmask(SIG_UNBLOCK, &set, &previous);
+    if (cleared || !sigismember(&previous, SIGUSR1)) {
+        return 28;
+    }
+    action.sa_handler = SIG_IGN;
+    action.sa_flags = 0;
+    const auto ignored = sigaction(SIGUSR1, &action, nullptr);
+    if (ignored) {
+        return 8;
+    }
+    const auto dropped = kill(self, SIGUSR1);
+    if (dropped || g_count != 3) {
+        return 9;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 10;
+    }
+    if (!child) {
+        int32_t ends[2];
+        const auto made = pipe(ends);
+        if (made) {
+            _exit(1);
+        }
+        close(ends[0]);
+        const auto n = write(ends[1], "x", 1);
+        _exit(n == 1 ? 2 : 3);
+    }
+    int32_t status = 0;
+    const auto dead = waitpid(child, &status, 0);
+    if (dead != child || !WIFSIGNALED(status)) {
+        return 11;
+    }
+    if (WTERMSIG(status) != SIGPIPE) {
+        return 12;
+    }
+    return report("signals-ok\n");
+}
+
+int32_t jobs() {
+    int32_t gate[2];
+    const auto made = pipe(gate);
+    if (made) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 2;
+    }
+    if (!child) {
+        close(gate[1]);
+        char byte;
+        const auto n = read(gate[0], &byte, 1);
+        _exit(n == 1 ? 3 : 4);
+    }
+    close(gate[0]);
+    const auto grouped = setpgid(child, child);
+    if (grouped) {
+        return 3;
+    }
+    const auto group = getpgid(child);
+    if (group != child) {
+        return 4;
+    }
+    const auto session = getsid(child);
+    if (session != getsid(0)) {
+        return 5;
+    }
+    const auto stop = kill(-group, SIGSTOP);
+    if (stop) {
+        return 6;
+    }
+    int32_t status = 0;
+    const auto stopped = waitpid(-group, &status, WUNTRACED);
+    if (stopped != child || !WIFSTOPPED(status)) {
+        return 7;
+    }
+    if (WSTOPSIG(status) != SIGSTOP) {
+        return 8;
+    }
+    const auto resumed = kill(-group, SIGCONT);
+    if (resumed) {
+        return 9;
+    }
+    const auto continued = waitpid(child, &status, WCONTINUED);
+    if (continued != child || !WIFCONTINUED(status)) {
+        return 10;
+    }
+    const auto killed = kill(-group, SIGTERM);
+    if (killed) {
+        return 11;
+    }
+    const auto waited = waitpid(child, &status, 0);
+    close(gate[1]);
+    if (waited != child || !WIFSIGNALED(status)) {
+        return 12;
+    }
+    if (WTERMSIG(status) != SIGTERM) {
+        return 13;
+    }
+    const auto second = fork();
+    if (second < 0) {
+        return 14;
+    }
+    if (!second) {
+        const auto id = setsid();
+        const auto sid = getsid(0);
+        const auto pgid = getpgid(0);
+        if (id != sid || id != pgid) {
+            _exit(2);
+        }
+        _exit(id == getpid() ? 0 : 3);
+    }
+    const auto done = waitpid(second, &status, 0);
+    if (done != second || status) {
+        return 15;
+    }
+    return report("jobs-ok\n");
+}
+
+int32_t orphan() {
+    int32_t gate[2];
+    const auto made = pipe(gate);
+    if (made) {
+        return 1;
+    }
+    const auto parent = fork();
+    if (parent < 0) {
+        return 2;
+    }
+    if (!parent) {
+        close(gate[0]);
+        const auto child = fork();
+        if (child < 0) {
+            _exit(1);
+        }
+        if (child) {
+            _exit(0);
+        }
+        while (getppid() != 1) {
+            sched_yield();
+        }
+        const auto sent = write(gate[1], "x", 1);
+        _exit(sent == 1 ? 0 : 2);
+    }
+    close(gate[1]);
+    int32_t status = 0;
+    const auto collected = waitpid(parent, &status, 0);
+    if (collected != parent || status) {
+        return 3;
+    }
+    char byte = 0;
+    const auto size = read(gate[0], &byte, 1);
+    if (size != 1 || byte != 'x') {
+        return 4;
+    }
+    const auto eof = read(gate[0], &byte, 1);
+    close(gate[0]);
+    if (eof) {
+        return 5;
+    }
+    return report("orphan-ok\n");
+}
+
+struct Group {
+    int32_t gate[2];
+    bool worker;
+    pid_t leader;
+};
+
+[[noreturn]] void replace(pid_t leader) {
+    char path[] = "/musl";
+    char arg[] = "replaced";
+    char digits[16]{};
+    size_t i = sizeof(digits) - 1;
+    while (leader) {
+        --i;
+        digits[i] = static_cast<char>('0' + leader % 10);
+        leader /= 10;
+    }
+    char* args[] = {path, arg, digits + i, nullptr};
+    char* env[] = {nullptr};
+    execve(path, args, env);
+    _exit(50);
+}
+
+void* partner(void* arg) {
+    const auto& group = *static_cast<Group*>(arg);
+    if (group.worker) {
+        replace(group.leader);
+    }
+    char byte;
+    const auto n = read(group.gate[0], &byte, 1);
+    _exit(n == 1 ? 51 : 52);
+}
+
+void* fork_worker(void*) {
+    const auto child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (child < 0) {
+        return reinterpret_cast<void*>(1);
+    }
+    if (!child) {
+        _exit(37);
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(child, &status, 0);
+    if (reaped != child || !WIFEXITED(status)) {
+        return reinterpret_cast<void*>(2);
+    }
+    if (WEXITSTATUS(status) != 37) {
+        return reinterpret_cast<void*>(3);
+    }
+    return nullptr;
+}
+int32_t threadfork() {
+    pthread_t thread{};
+    const auto made = pthread_create(&thread, nullptr, fork_worker, nullptr);
+    if (made) {
+        return 1;
+    }
+    void* value = nullptr;
+    const auto joined = pthread_join(thread, &value);
+    if (joined || value) {
+        return 2;
+    }
+    return report("threadfork-ok\n");
+}
+int32_t execute(bool worker) {
+    Group group{{}, worker, getpid()};
+    const auto made = pipe2(group.gate, O_CLOEXEC);
+    if (made) {
+        return 1;
+    }
+    pthread_t thread{};
+    const auto created = pthread_create(&thread, nullptr, partner, &group);
+    if (created) {
+        return 2;
+    }
+    char path[] = "/unknown";
+    char* args[] = {path, nullptr};
+    char* env[] = {nullptr};
+    const auto error = execve(path, args, env);
+    if (error != -1 || errno != ENOENT) {
+        return 3;
+    }
+    if (!worker) {
+        replace(group.leader);
+    }
+    char byte;
+    const auto n = read(group.gate[0], &byte, 1);
+    return n == 1 ? 4 : 5;
+}
+}  // namespace
+
+int32_t run(int32_t argc, char** argv) {
+    if (!strcmp(argv[1], "threadfork")) {
+        return threadfork();
+    }
+    if (!strcmp(argv[1], "signals")) {
+        return signals();
+    }
+    if (!strcmp(argv[1], "jobs")) {
+        return jobs();
+    }
+    if (!strcmp(argv[1], "orphan")) {
+        return orphan();
+    }
+    if (!strcmp(argv[1], "execleader")) {
+        return execute(false);
+    }
+    if (!strcmp(argv[1], "execworker")) {
+        return execute(true);
+    }
+    if (argc == 3 && !strcmp(argv[1], "replaced")) {
+        pid_t expected = 0;
+        for (const auto* p = argv[2]; *p; ++p) {
+            expected = expected * 10 + *p - '0';
+        }
+        const auto actual = getpid();
+        if (actual != expected || actual != syscall(SYS_gettid)) {
+            return 6;
+        }
+        const auto flags = fcntl(3, F_GETFD);
+        if (flags != -1 || errno != EBADF) {
+            return 7;
+        }
+        return report("exec-ok\n");
+    }
+    return -1;
+}
+}  // namespace process_tests

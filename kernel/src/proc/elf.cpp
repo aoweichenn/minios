@@ -127,6 +127,30 @@ bool map_initial_stack(mm::MmStruct* mm) {
 
 }  // namespace
 
+bool install_sigreturn(mm::MmStruct& space) {
+    constexpr u32 MINIOS_PROC_ELF_RETURN_FLAGS =
+        mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_EXEC_MASK | mm::MINIOS_MM_VMA_ANON_MASK;
+    const auto added =
+        mm::mm_add_vma(&space, MINIOS_PROC_ELF_SIGRETURN_PAGE,
+                       MINIOS_PROC_ELF_SIGRETURN_PAGE + mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_PROC_ELF_RETURN_FLAGS);
+    if (!added) {
+        return false;
+    }
+    sync::IrqLockGuard guard(space.lock);
+    constexpr u64 MINIOS_PROC_ELF_RETURN_PTE_FLAGS =
+        mm::sv39::MINIOS_MM_PTE_USER_MASK | mm::sv39::MINIOS_MM_PTE_READ_MASK | mm::sv39::MINIOS_MM_PTE_EXEC_MASK;
+    const auto page = install_zero_page(&space, MINIOS_PROC_ELF_SIGRETURN_PAGE, MINIOS_PROC_ELF_RETURN_PTE_FLAGS);
+    if (!page) {
+        return false;
+    }
+    // RV64 li a7, 139 (rt_sigreturn) 和 ecall。
+    constexpr u32 MINIOS_PROC_ELF_RETURN_INSTRUCTIONS[] = {0x08b00893, 0x00000073};
+    memcpy(arch::direct_ptr<u8>(page), MINIOS_PROC_ELF_RETURN_INSTRUCTIONS,
+           sizeof(MINIOS_PROC_ELF_RETURN_INSTRUCTIONS));
+    asm volatile("fence.i" ::: "memory");
+    return true;
+}
+
 LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
     LoadResult res{};
     if (!mm || !elf_data) {

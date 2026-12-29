@@ -11,6 +11,7 @@
 #include <lib/panic.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
@@ -174,6 +175,10 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                         break;
                     }
                 }
+                if (from_user && cur->process) {
+                    proc::linux_abi::fault(*tf, 11);
+                    break;
+                }
                 if (from_user) {
                     lib::kprintf(
                         "[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx "
@@ -208,6 +213,10 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             }
             default: {
                 if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0) {
+                    if (sched::current()->process) {
+                        proc::linux_abi::fault(*tf, code == MINIOS_ARCH_EXC_ILLEGAL_INST_CODE ? 4 : 11);
+                        break;
+                    }
                     lib::kprintf("[user] unhandled exception code=%lu pc=%lx\n", code, tf->sepc);
                     sched::exit_current(code == MINIOS_ARCH_EXC_ILLEGAL_INST_CODE ? -4 : -11);
                 }
@@ -225,6 +234,15 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     // check)
     if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0 && cpu.irq_depth == 0) {
         sched::Task* cur = sched::current();
+        if (cur && cur->process) {
+            if (cur->exec_canceled.load()) {
+                sched::exit_current(0);
+            }
+            proc::linux_abi::deliver(*tf);
+            if (cur->exec_canceled.load()) {
+                sched::exit_current(0);
+            }
+        }
         if (cur) {
             const auto status = cur->group_leader().group_exit.load();
             if (status != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {

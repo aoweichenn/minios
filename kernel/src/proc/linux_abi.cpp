@@ -10,6 +10,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::linux_abi {
@@ -40,14 +41,13 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
-constexpr u64 MINIOS_PROC_LINUX_SIGMASK_NUMBER = 135;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
 constexpr u64 MINIOS_PROC_LINUX_EXECVE_NUMBER = 221;
 constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
 constexpr u64 MINIOS_PROC_LINUX_FORK_FLAGS = 17;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_NOHANG = 1;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
-constexpr i64 MINIOS_PROC_LINUX_ECHILD_CODE = -10;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
 constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_MPROTECT_NUMBER = 226;
@@ -230,10 +230,9 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
 }
 
 i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
-    if (usage || (options & ~(MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED))) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (!pid || pid < -1) {
+    constexpr u64 MINIOS_PROC_LINUX_WAIT_FLAGS =
+        MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
+    if (usage || (options & ~MINIOS_PROC_LINUX_WAIT_FLAGS)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (dst) {
@@ -243,16 +242,15 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
         }
     }
     i32 status = 0;
-    const auto result =
-        sched::wait_child(pid == -1 ? 0 : static_cast<u32>(pid), options & MINIOS_PROC_LINUX_WAIT_NOHANG, status);
+    const sched::WaitOptions selection{pid, (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0,
+                                       (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0,
+                                       (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0};
+    const auto result = sched::wait_process(selection, status);
     if (result <= 0) {
-        return result == -1 ? MINIOS_PROC_LINUX_ECHILD_CODE : result;
+        return result;
     }
     if (dst) {
-        const auto encoded =
-            status < 0 ? (-static_cast<i64>(status) & 127) : (status & MINIOS_PROC_LINUX_EXIT_MASK) << 8;
-        const auto value = static_cast<i32>(encoded);
-        const auto stored = copy_to_user(dst, &value, sizeof(value));
+        const auto stored = copy_to_user(dst, &status, sizeof(status));
         if (!stored) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
@@ -296,6 +294,26 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
 }
 }  // namespace
 
+bool can_restart(u64 nr) {
+    switch (nr) {
+        case MINIOS_PROC_LINUX_READ_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_WRITE_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
+            return true;
+        }
+        default: {
+            return detail::is_socket_call(nr);
+        }
+    }
+}
+
 i64 dispatch(arch::trap::TrapFrame& frame) {
     auto* const task = sched::current();
     const auto nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
@@ -304,6 +322,12 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
     const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
+    if (nr >= detail::MINIOS_PROC_LINUX_KILL_NUMBER && nr <= detail::MINIOS_PROC_LINUX_SIGRETURN_NUMBER) {
+        return detail::signal_call(frame);
+    }
+    if (nr >= sched::MINIOS_SCHED_JOB_SETPGID_NUMBER && nr <= sched::MINIOS_SCHED_JOB_SETSID_NUMBER) {
+        return sched::group_operation(nr, static_cast<i32>(a), static_cast<i32>(b));
+    }
     if (detail::is_socket_call(nr)) {
         return detail::socket_call(frame);
     }
@@ -394,14 +418,8 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
             if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {
-                if (task->leader || task->workers.load()) {
-                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
-                }
-                const auto* const child = sched::fork_current_task(&frame);
-                if (!child) {
-                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
-                }
-                return child->visible_pid();
+                const auto child = sched::fork_current_task(&frame);
+                return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
             }
             return detail::clone_thread(frame);
         }
@@ -410,9 +428,6 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
             return wait_process(static_cast<i32>(a), b, c, d);
-        }
-        case MINIOS_PROC_LINUX_SIGMASK_NUMBER: {
-            return detail::signal_mask(a, b, c, d);
         }
         case MINIOS_PROC_LINUX_YIELD_NUMBER: {
             sched::yield();
@@ -429,7 +444,7 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return task->group_leader().visible_pid();
         }
         case MINIOS_PROC_LINUX_GETPPID_NUMBER: {
-            return task->visible_ppid();
+            return sched::parent_id();
         }
         case MINIOS_PROC_LINUX_GETUID_NUMBER: {
             [[fallthrough]];

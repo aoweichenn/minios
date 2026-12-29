@@ -1,0 +1,84 @@
+#pragma once
+#include <sched/task.hpp>
+
+namespace sched {
+constexpr u64 MINIOS_SCHED_JOB_SETPGID_NUMBER = 154;
+constexpr u64 MINIOS_SCHED_JOB_GETPGID_NUMBER = 155;
+constexpr u64 MINIOS_SCHED_JOB_GETSID_NUMBER = 156;
+constexpr u64 MINIOS_SCHED_JOB_SETSID_NUMBER = 157;
+constexpr usize MINIOS_SCHED_SIGNAL_NUMBER_LIMIT = 64;
+constexpr u32 MINIOS_SCHED_SIGNAL_KILL_NUMBER = 9;
+constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
+constexpr u32 MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER = 18;
+constexpr u32 MINIOS_SCHED_SIGNAL_STOP_NUMBER = 19;
+constexpr u64 MINIOS_SCHED_SIGNAL_IGNORE_HANDLER = 1;
+constexpr u64 MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG = 1;
+constexpr u64 MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG = 2;
+constexpr u64 MINIOS_SCHED_SIGNAL_RESET_FLAG = 0x80000000;
+constexpr u64 MINIOS_SCHED_SIGNAL_NODEFER_FLAG = 0x40000000;
+constexpr u64 MINIOS_SCHED_SIGNAL_RESTART_FLAG = 0x10000000;
+constexpr u64 signal_bit(u32 number) {
+    return 1ULL << (number - 1);
+}
+constexpr u64 MINIOS_SCHED_SIGNAL_FIXED_MASK =
+    signal_bit(MINIOS_SCHED_SIGNAL_KILL_NUMBER) | signal_bit(MINIOS_SCHED_SIGNAL_STOP_NUMBER);
+
+struct SignalAction {
+    vaddr_t handler = 0;
+    u64 flags = 0;
+    u64 mask = 0;
+};
+struct Delivery {
+    SignalAction action{};
+    u32 number = 0;
+    u32 sender = 0;
+    bool directed = false;
+};
+
+// 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
+// 只在生成进程时分配，发送信号和通知父进程不分配。
+struct Process {
+    Task* owner = nullptr;
+    Process* parent = nullptr;
+    lib::ListHead members;
+    lib::ListHead children;
+    lib::ListHead sibling;
+    WaitQueueHead changes;
+    lib::Atomic<u64> version{0};
+    u32 pgid = 0;
+    u32 sid = 0;
+    bool adopted = false;
+    bool executed = false;
+    bool leader_done = false;
+    Task* executing = nullptr;
+    lib::Atomic<bool> stopped{false};
+    u32 stop_event = 0;
+    bool continued = false;
+    SignalAction actions[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+    lib::Atomic<u64> pending{0};
+    u32 senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+};
+
+struct WaitOptions {
+    i32 pid;
+    bool nonblocking;
+    bool stopped;
+    bool continued;
+};
+
+// 只从活跃的 Linux 线程调用。按本进程的子链扫描，退出状态已经编码，失败返回负 errno。
+[[nodiscard]] i64 wait_process(WaitOptions options, i32& status);
+// 候选映像已全部准备好。选举唯一 exec 调用者，取消其他成员并等待其真正切离内核栈。
+// 失败不改变用户映像。成功后调用方必须立即提交新地址空间。
+[[nodiscard]] bool begin_exec();
+void finish_exec();
+// 进程组和信号只在同一 PID 命名空间生效。查找至多线性扫描任务表，返回负 errno 表示失败。
+[[nodiscard]] i64 group_operation(u64 operation, i32 pid, i32 pgid);
+[[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
+// 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。
+[[nodiscard]] bool take_signal(u64 wanted, Delivery& out);
+[[nodiscard]] bool next_signal(Delivery& out);
+[[nodiscard]] u64 pending_signals();
+void change_action(u32 number, const SignalAction* replacement, SignalAction& previous);
+u32 parent_id();
+}  // namespace sched

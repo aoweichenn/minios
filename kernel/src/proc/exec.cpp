@@ -10,6 +10,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
 #include <proc/linux_abi.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::elf {
@@ -67,12 +68,16 @@ bool push_string(const mm::MmStruct& space, vaddr_t& sp, const char* text) {
 }
 }  // namespace
 
-vaddr_t linux_stack(const mm::MmStruct& space, const LoadResult& image, const char* path, const char* const* values,
+vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* path, const char* const* values,
                     usize argc, usize total) {
     if (!image.phdr || !argc) {
         return 0;
     }
     if (argc > total || total > abi::MINIOS_ABI_EXEC_ARG_LIMIT) {
+        return 0;
+    }
+    const auto installed = install_sigreturn(space);
+    if (!installed) {
         return 0;
     }
     auto sp = image.user_sp;
@@ -320,9 +325,6 @@ private:
 }  // namespace
 
 i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, vaddr_t envp) {
-    if (task.leader || task.workers.load()) {
-        return MINIOS_PROC_EXEC_BUSY_ERROR;
-    }
     UserPath path;
     lib::ScopedOwner<ExecArgs> args(new ExecArgs());
     if (!path.data() || !args) {
@@ -349,7 +351,12 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
     if (error) {
         return error;
     }
+    const auto elected = sched::begin_exec();
+    if (!elected) {
+        return MINIOS_PROC_EXEC_BUSY_ERROR;
+    }
     next.commit(task, frame, path.data(), 0);
+    sched::finish_exec();
     return 0;
 }
 

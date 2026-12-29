@@ -95,12 +95,13 @@ void check_linux_abi() {
     execute("echo", _binary_linux_busybox_start, _binary_linux_busybox_end, echo, 0);
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
-    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes",   "faults", "short",  "bulk",
-                                                         "records", "http",   "routes", "rename"};
+    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes",  "faults",     "short",      "bulk",      "records",
+                                                         "http",   "routes",     "rename",     "signals",   "jobs",
+                                                         "orphan", "execleader", "execworker", "threadfork"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);
-        KASSERT(sched::total_tasks() == before, "pipe child leak");
+        KASSERT(sched::total_tasks() == before, "Linux child leak");
     }
     execute("sh", _binary_linux_busybox_start, _binary_linux_busybox_end, sh, 0);
     auto* const colors = fs::open("/tmp/colors", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_WRONLY_MODE);

@@ -86,10 +86,12 @@ CXX_SRCS := \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sync/pi_mutex.cpp \
 	kernel/src/sched/fair_queue.cpp \
+	kernel/src/sched/process.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/linux_socket.cpp \
 	kernel/src/proc/linux_io.cpp \
+	kernel/src/proc/linux_signal.cpp \
 	kernel/src/proc/linux_threads.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container_demo.cpp \

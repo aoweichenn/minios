@@ -26,9 +26,8 @@ void fail_next_kthread_stack();
 // 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
 
-// Fork the current U-Mode process using Copy-on-Write (COW) address space
-// cloning
-Task* fork_current_task(const arch::trap::TrapFrame* parent_tf);
+// 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
+[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf);
 
 struct ThreadStart {
     vaddr_t stack;
@@ -82,8 +81,8 @@ constexpr isize MINIOS_SCHED_IO_CANCELED_ERROR = -125;
 template<typename Pred>
 [[nodiscard]] bool wait_for_io(WaitQueueHead& queue, Pred ready) {
     auto* const task = current();
-    sleep_until(queue, [&] { return task->io_canceled.load() || ready(); });
-    return !task->io_canceled.load();
+    sleep_until(queue, [&] { return task->canceled() || ready(); });
+    return !task->canceled();
 }
 
 // Wait for a specific child/thread PID to reach Zombie state and reap its

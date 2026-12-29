@@ -197,8 +197,8 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             return static_cast<i64>(task.visible_pid());
         }
         case MINIOS_PROC_SYSCALL_FORK_NUMBER: {
-            sched::Task* child = sched::fork_current_task(&frame);
-            return child ? static_cast<i64>(child->visible_pid()) : MINIOS_PROC_CALL_FAILED_RESULT;
+            const auto child = sched::fork_current_task(&frame);
+            return child ? static_cast<i64>(child) : MINIOS_PROC_CALL_FAILED_RESULT;
         }
         case MINIOS_PROC_SYSCALL_WAIT_NUMBER: {
             return static_cast<i64>(sched::wait_pid(static_cast<u32>(a0)));
@@ -255,7 +255,18 @@ void dispatch(arch::trap::TrapFrame* frame) {
     frame->sepc += arch::MINIOS_ARCH_ECALL_INSTRUCTION_BYTES;
     auto& task = *sched::current();
     if (task.mm && task.mm->linux_abi) {
-        frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = static_cast<u64>(linux_abi::dispatch(*frame));
+        const auto argument = frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
+        const auto nr = frame->regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
+        const auto result = linux_abi::dispatch(*frame);
+        constexpr i64 MINIOS_PROC_LINUX_INTERRUPTED_ERROR = -4;
+        const auto canceled = result == sched::MINIOS_SCHED_IO_CANCELED_ERROR && task.canceled();
+        const auto interrupted = canceled || result == MINIOS_PROC_LINUX_INTERRUPTED_ERROR;
+        if (interrupted && linux_abi::can_restart(nr)) {
+            task.signal_return.restart = true;
+            task.signal_return.argument = argument;
+        }
+        frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] =
+            static_cast<u64>(canceled ? MINIOS_PROC_LINUX_INTERRUPTED_ERROR : result);
         return;
     }
     const auto result = invoke(task, *frame);

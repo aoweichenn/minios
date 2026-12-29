@@ -29,6 +29,12 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("http", "/musl http", "http-ok", 0),
     ("routes", "/musl routes", "routes-ok", 0),
     ("rename", "/musl rename", "rename-ok", 0),
+    ("signals","/musl signals","signals-ok",0),
+    ("jobs","/musl jobs","jobs-ok",0),
+    ("orphan","/musl orphan","orphan-ok",0),
+    ("execleader","/musl execleader","exec-ok",0),
+    ("execworker","/musl execworker","exec-ok",0),
+    ("threadfork","/musl threadfork","threadfork-ok",0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c 'exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && test ! -s /tmp/err && /bin/cat /tmp/count'", "2", 0),
 )
@@ -125,7 +131,7 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    sources = ("hello", "pipe", "http")
+    sources = ("hello", "pipe", "http", "process")
     for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,

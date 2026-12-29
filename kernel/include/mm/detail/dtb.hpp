@@ -1,6 +1,6 @@
 #pragma once
 
-#include <lib/types.hpp>
+#include <mm/dtb.hpp>
 
 namespace mm::dtb::detail {
 
@@ -25,7 +25,7 @@ struct Property {
 };
 
 struct Blob {
-    u64 size_bytes = 0;
+    HeaderInfo header{};
     Bytes reservations;
     Bytes nodes;
     Bytes strings;

@@ -22,7 +22,7 @@ BUILD_DIR ?= build
 # 单独的输出目录避免在切换自测配置时复用旧目标文件。
 BOOT_TESTS ?= 1
 ifeq ($(BOOT_TESTS),0)
-override BUILD_DIR := $(BUILD_DIR)/no-boot-tests
+override BUILD_DIR := $(if $(findstring /no-boot-tests/,$(BUILD_DIR)/),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
 else ifneq ($(BOOT_TESTS),1)
 $(error BOOT_TESTS must be 0 or 1)
 endif
@@ -117,6 +117,11 @@ $(PHASE_TARGETS): test-p%: build
 test-all: build check-layers check-headers check-constants check-flow test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
+.PHONY: test-boot
+test-boot:
+	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke/no-boot-tests
+	@QEMU="$(QEMU)" $(PYTHON) scripts/check_boot.py "$(BUILD_DIR)/smoke/no-boot-tests/kernel.elf"
+
 .PHONY: test-host check-headers check-constants
 .PHONY: check-flow
 check-flow:
@@ -152,6 +157,7 @@ clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map
 
 help:
+	@echo "make test-boot  - boot a 128 MiB image without course tests"
 	@echo "make build BOOT_TESTS=0  - omit kernel/src/tests and its startup probes"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 1"

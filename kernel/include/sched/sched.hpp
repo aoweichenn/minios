@@ -88,6 +88,9 @@ template<typename Pred>
 // Wait for a specific child/thread PID to reach Zombie state and reap its
 // stack/Task
 i32 wait_pid(u32 pid);
+// pid 为 0 时等待任一子进程。扫描任务表，独占摘除已停机的任务，锁外销毁。
+// 成功返回可见 PID 并设置退出码。非阻塞未就绪返回 0，没有匹配返回 -1，取消返回 -4。
+[[nodiscard]] i64 wait_child(u32 pid, bool nonblocking, i32& status);
 
 // Timer tick hook (updates vruntime, wakes expired sleepers, sets need_resched)
 void on_timer_tick();

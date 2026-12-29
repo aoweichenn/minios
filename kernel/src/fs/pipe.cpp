@@ -14,7 +14,8 @@ namespace {
 // 保持 4 KiB 的原子写入上限，与 16 页的管道总容量分别计算。
 constexpr usize MINIOS_FS_PIPE_PAGE_ORDER = 4;
 constexpr usize MINIOS_FS_PIPE_BUFFER_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_FS_PIPE_PAGE_ORDER;
-constexpr usize MINIOS_FS_PIPE_ATOMIC_BYTES = 4096;
+constexpr isize MINIOS_FS_PIPE_RETRY_ERROR = -11;
+constexpr isize MINIOS_FS_PIPE_FAULT_ERROR = -14;
 static_assert(MINIOS_FS_PIPE_ATOMIC_BYTES <= MINIOS_FS_PIPE_BUFFER_BYTES);
 
 struct PipeBuf {
@@ -43,7 +44,9 @@ struct PipeEnd {
     bool is_write;
 };
 
-isize pipe_read(File* f, void* buf, usize len) {
+}  // namespace
+
+isize read_pipe(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) {
     auto* end = static_cast<PipeEnd*>(f->priv);
     if (!end || end->is_write) {
         return -1;
@@ -53,11 +56,15 @@ isize pipe_read(File* f, void* buf, usize len) {
     if (len == 0) {
         return 0;
     }
+    const auto nonblocking = (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
     for (;;) {
         const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
             sync::IrqLockGuard g(p->lock);
+            if (nonblocking) {
+                return true;
+            }
             return p->count > 0 || p->writers == 0;
         });
         if (!ready) {
@@ -67,19 +74,37 @@ isize pipe_read(File* f, void* buf, usize len) {
         sync::IrqLockGuard g(p->lock);
         // 另一个读者可能已取走数据，只有写者全部退出才是真正的 EOF。
         if (!p->count && p->writers) {
+            if (nonblocking) {
+                return MINIOS_FS_PIPE_RETRY_ERROR;
+            }
             continue;
         }
-        while (got < len && p->count > 0) {
-            dst[got++] = p->data[p->head];
-            p->head = (p->head + 1) % MINIOS_FS_PIPE_BUFFER_BYTES;
-            --p->count;
+        got = len < p->count ? len : p->count;
+        const auto tail_bytes = MINIOS_FS_PIPE_BUFFER_BYTES - p->head;
+        const auto first = got < tail_bytes ? got : tail_bytes;
+        memcpy(dst, p->data + p->head, first);
+        if (got > first) {
+            memcpy(dst + first, p->data, got - first);
         }
+        if (publish && got) {
+            const auto copied = publish(address, dst, got);
+            if (!copied) {
+                return MINIOS_FS_PIPE_FAULT_ERROR;
+            }
+        }
+        p->head = (p->head + got) % MINIOS_FS_PIPE_BUFFER_BYTES;
+        p->count -= got;
         break;
     }
     if (got > 0) {
         p->poll_wq.wake_all(MINIOS_FS_POLL_OUT_MASK);
     }
     return static_cast<isize>(got);
+}
+
+namespace {
+isize pipe_read(File* file, void* buf, usize len) {
+    return read_pipe(file, buf, len, 0, nullptr);
 }
 
 isize pipe_write(File* f, const void* buf, usize len) {
@@ -90,11 +115,15 @@ isize pipe_write(File* f, const void* buf, usize len) {
     PipeBuf* p = end->pipe;
 
     const auto* src = static_cast<const u8*>(buf);
+    const auto nonblocking = (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
     const auto required = len <= MINIOS_FS_PIPE_ATOMIC_BYTES ? len : 1;
     usize written = 0;
     while (written < len) {
         const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
             sync::IrqLockGuard g(p->lock);
+            if (nonblocking) {
+                return true;
+            }
             return MINIOS_FS_PIPE_BUFFER_BYTES - p->count >= required || p->readers == 0;
         });
         if (!ready) {
@@ -118,6 +147,9 @@ isize pipe_write(File* f, const void* buf, usize len) {
         }
         if (broken) {
             return written > 0 ? static_cast<isize>(written) : -1;
+        }
+        if (!chunk && nonblocking) {
+            return written ? static_cast<isize>(written) : MINIOS_FS_PIPE_RETRY_ERROR;
         }
         if (chunk > 0) {
             written += chunk;
@@ -209,7 +241,7 @@ File* attach_end(PipeBuf* pipe, bool is_write) {
 }
 }  // namespace
 
-bool create_pipe(File*& out_read, File*& out_write) {
+bool create_pipe(File*& out_read, File*& out_write, bool nonblocking) {
     if (&out_read == &out_write) {
         return false;
     }
@@ -236,6 +268,9 @@ bool create_pipe(File*& out_read, File*& out_write) {
         file_put(reader);
         return false;
     }
+    const auto flags = nonblocking ? MINIOS_FS_PIPE_NONBLOCK_MASK : 0;
+    reader->flags = MINIOS_FS_OPEN_RDONLY_MODE | flags;
+    writer->flags = MINIOS_FS_OPEN_WRONLY_MODE | flags;
     out_read = reader;
     out_write = writer;
     return true;

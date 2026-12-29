@@ -29,7 +29,7 @@ bool page_accessible(const mm::MmStruct& space, vaddr_t page, u64 required) {
 // 预检期间只在锁外处理缺页。复制开始前在同一把锁内复查所有页，
 // 防止其他任务截断文件时撤销已验证的映射。回调不可阻塞，也不可再触发用户缺页。
 template<typename Action>
-bool with_user_range(vaddr_t addr, usize len, bool write, Action action) {
+bool with_user_range(vaddr_t addr, usize len, bool write, Action action, bool resolve = true) {
     if (len == 0) {
         return true;
     }
@@ -49,7 +49,7 @@ bool with_user_range(vaddr_t addr, usize len, bool write, Action action) {
     auto& space = *task->mm;
     const auto first = addr & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
     const auto end = addr + len;
-    for (auto va = first; va < end; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+    for (auto va = first; resolve && va < end; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
         {
             sync::IrqLockGuard guard(space.lock);
             if (page_accessible(space, va, required)) {
@@ -119,6 +119,16 @@ bool store_user_word(vaddr_t address, u32 value) {
         UserAccessGuard access;
         __atomic_store_n(reinterpret_cast<u32*>(address), value, __ATOMIC_SEQ_CST);
     });
+}
+
+bool copy_to_present_user(vaddr_t dst, const void* src, usize len) {
+    return with_user_range(
+        dst, len, true,
+        [&] {
+            UserAccessGuard sum;
+            memcpy(reinterpret_cast<void*>(dst), src, len);
+        },
+        false);
 }
 
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {

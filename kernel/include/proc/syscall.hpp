@@ -69,6 +69,8 @@ bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len);
 // 缺页时可分配内存。映射失败或未对齐返回 false。
 [[nodiscard]] bool load_user_word(vaddr_t address, u32& value);
 [[nodiscard]] bool store_user_word(vaddr_t address, u32 value);
+// 仅复制当前可写的页。持地址空间锁验证并复制，映射改变返回 false，绝不处理缺页或阻塞。
+[[nodiscard]] bool copy_to_present_user(vaddr_t dst, const void* src, usize len);
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);
 bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len);
 

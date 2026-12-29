@@ -21,7 +21,9 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("echo", "/busybox echo busybox-echo", "busybox-echo", 0),
     ("cat", "/busybox cat /tmp/abi/input", "busybox-cat", 0),
     ("ls", "/busybox ls -1 --color=never /tmp/abi", "input", 0),
+    ("pipes", "/musl pipes", "pipe-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
+    ("pipeline", "/busybox sh -c '/bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && /bin/cat /tmp/count'", "2", 0),
 )
 
 
@@ -43,6 +45,10 @@ def initramfs(programs):
     for path in ("dev", "tmp", "tmp/abi"):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
+    entry("bin", 0o040755)
+    for applet in ("cat", "grep", "wc"):
+        entry(f"bin/{applet}", 0o120777, b"/busybox")
+    entry("tmp/colors", 0o100644, b"red\nblue\nred\n")
     entry("tmp/linux-sample", 0o100644)
     entry("tmp/abi/input", 0o100644, b"busybox-cat\n")
     entry("init", 0o100755, ("\n".join(script) + "\n").encode())

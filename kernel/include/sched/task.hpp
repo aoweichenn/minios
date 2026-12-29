@@ -104,6 +104,8 @@ struct Task {
     // 线程借用组长的地址空间和文件表。最后一个线程释放内核栈后，父进程才可回收组长。
     Task* leader = nullptr;
     lib::Atomic<u32> workers{0};
+    // 包含组长。最后一个离开用户态的成员关闭共享表，不能等到父进程 wait。
+    lib::Atomic<u32> active_members{1};
     lib::Atomic<i32> group_exit{MINIOS_SCHED_GROUP_RUNNING_STATUS};
     Task& group_leader() { return this->leader ? *this->leader : *this; }
     u64 signal_mask = 0;

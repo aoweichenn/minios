@@ -11,50 +11,25 @@
 #include <proc/elf.hpp>
 #include <sched/sched.hpp>
 
-namespace proc::syscall::detail {
+namespace proc::elf {
 namespace {
-constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 512 * 1024;
-constexpr usize MINIOS_PROC_EXEC_STACK_ALIGNMENT = 16;
-constexpr usize MINIOS_PROC_EXEC_STACK_MASK = MINIOS_PROC_EXEC_STACK_ALIGNMENT - 1;
+constexpr u64 MINIOS_PROC_AUXV_END_KEY = 0;
+constexpr u64 MINIOS_PROC_AUXV_PHDR_KEY = 3;
+constexpr u64 MINIOS_PROC_AUXV_PHENT_KEY = 4;
+constexpr u64 MINIOS_PROC_AUXV_PHNUM_KEY = 5;
+constexpr u64 MINIOS_PROC_AUXV_PAGESZ_KEY = 6;
+constexpr u64 MINIOS_PROC_AUXV_ENTRY_KEY = 9;
+constexpr u64 MINIOS_PROC_AUXV_UID_KEY = 11;
+constexpr u64 MINIOS_PROC_AUXV_EUID_KEY = 12;
+constexpr u64 MINIOS_PROC_AUXV_GID_KEY = 13;
+constexpr u64 MINIOS_PROC_AUXV_EGID_KEY = 14;
+constexpr u64 MINIOS_PROC_AUXV_EXECFN_KEY = 31;
 
-// 文本与视图一起生存。指针表存入堆上的参数包，避免在内核栈上暂存 128 个地址。
-struct ExecArgs {
-    char text[abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES]{};
-    const char* values[abi::MINIOS_ABI_EXEC_ARG_LIMIT]{};
-    vaddr_t addresses[abi::MINIOS_ABI_EXEC_ARG_LIMIT + 1]{};
-    usize count = 0;
+struct AuxEntry {
+    u64 key;
+    u64 value;
 };
-
-bool copy_args(ExecArgs& args, vaddr_t argv, usize count) {
-    usize used = 0;
-    for (usize i = 0; i < count; ++i) {
-        vaddr_t source = 0;
-        const auto loaded = copy_from_user(&source, argv + i * sizeof(source), sizeof(source));
-        if (!loaded) {
-            return false;
-        }
-        auto* const value = args.text + used;
-        const auto copied = copy_str_from_user(value, source, sizeof(args.text) - used);
-        if (!copied) {
-            return false;
-        }
-        args.values[i] = value;
-        used += strlen(value) + 1;
-    }
-    args.count = count;
-    return true;
-}
-
-const char* path_basename(const char* path) {
-    const auto* base = path;
-    for (auto* p = path; *p != '\0'; ++p) {
-        if (*p == '/' && p[1] != '\0') {
-            base = p + 1;
-        }
-    }
-    return base;
-}
-
+static_assert(sizeof(AuxEntry) == 2 * sizeof(u64));
 // 只访问未发布的页表，不打开 SUM。即使用户栈跨页，物理页也不必相邻。
 bool write_stack(const mm::MmStruct& space, vaddr_t dst, const void* data, usize bytes) {
     const auto* src = static_cast<const u8*>(data);
@@ -80,6 +55,147 @@ bool write_stack(const mm::MmStruct& space, vaddr_t dst, const void* data, usize
     return true;
 }
 
+bool push_string(const mm::MmStruct& space, vaddr_t& sp, const char* text) {
+    // 新栈上仍是 C 字符串，保留结尾的零。
+    const auto bytes = strlen(text) + 1;
+    if (bytes > sp - (mm::MINIOS_MM_USER_STACK_TOP - mm::MINIOS_MM_USER_STACK_BYTES)) {
+        return false;
+    }
+    sp -= bytes;
+    return write_stack(space, sp, text, bytes);
+}
+}  // namespace
+
+vaddr_t linux_stack(const mm::MmStruct& space, const LoadResult& image, const char* path, const char* const* values,
+                    usize argc, usize total) {
+    if (!image.phdr || !argc) {
+        return 0;
+    }
+    if (argc > total || total > abi::MINIOS_ABI_EXEC_ARG_LIMIT) {
+        return 0;
+    }
+    auto sp = image.user_sp;
+    const auto pushed = push_string(space, sp, path);
+    if (!pushed) {
+        return 0;
+    }
+    const auto filename = sp;
+    const AuxEntry aux[] = {{MINIOS_PROC_AUXV_PHDR_KEY, image.phdr},
+                            {MINIOS_PROC_AUXV_PHENT_KEY, image.phent},
+                            {MINIOS_PROC_AUXV_PHNUM_KEY, image.phnum},
+                            {MINIOS_PROC_AUXV_PAGESZ_KEY, mm::MINIOS_MM_PAGE_SIZE_BYTES},
+                            {MINIOS_PROC_AUXV_ENTRY_KEY, image.entry_pc},
+                            {MINIOS_PROC_AUXV_UID_KEY, 0},
+                            {MINIOS_PROC_AUXV_EUID_KEY, 0},
+                            {MINIOS_PROC_AUXV_GID_KEY, 0},
+                            {MINIOS_PROC_AUXV_EGID_KEY, 0},
+                            {MINIOS_PROC_AUXV_EXECFN_KEY, filename},
+                            {MINIOS_PROC_AUXV_END_KEY, 0}};
+
+    // argc、两个向量的空指针、各字符串的地址和 AT_NULL 结尾的辅助向量。
+    constexpr usize MINIOS_PROC_EXEC_TABLE_WORDS = abi::MINIOS_ABI_EXEC_ARG_LIMIT + 3 + sizeof(aux) / sizeof(u64);
+    u64 words[MINIOS_PROC_EXEC_TABLE_WORDS]{};
+    usize n = 0;
+    words[n++] = argc;
+    for (usize i = 0; i < total; ++i) {
+        const auto copied = push_string(space, sp, values[i]);
+        if (!copied) {
+            return 0;
+        }
+        words[n++] = sp;
+        if (i + 1 == argc) {
+            ++n;
+        }
+    }
+    ++n;
+    memcpy(words + n, aux, sizeof(aux));
+    const auto bytes = n * sizeof(u64) + sizeof(aux);
+    constexpr usize MINIOS_PROC_EXEC_ABI_ALIGNMENT = 16;
+    sp = (sp - bytes) & ~(MINIOS_PROC_EXEC_ABI_ALIGNMENT - 1);
+    const auto stored = write_stack(space, sp, words, bytes);
+    return stored ? sp : 0;
+}
+}  // namespace proc::elf
+
+namespace proc::syscall::detail {
+using elf::write_stack;
+namespace {
+constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 1024 * 1024;
+constexpr i64 MINIOS_PROC_EXEC_TOO_BIG_ERROR = -7;
+constexpr i64 MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR = -8;
+constexpr i64 MINIOS_PROC_EXEC_MEMORY_ERROR = -12;
+constexpr i64 MINIOS_PROC_EXEC_FAULT_ERROR = -14;
+constexpr i64 MINIOS_PROC_EXEC_BUSY_ERROR = -16;
+constexpr i64 MINIOS_PROC_EXEC_IO_ERROR = -5;
+constexpr usize MINIOS_PROC_EXEC_STACK_ALIGNMENT = 16;
+constexpr usize MINIOS_PROC_EXEC_STACK_MASK = MINIOS_PROC_EXEC_STACK_ALIGNMENT - 1;
+
+// 文本与视图一起生存。指针表存入堆上的参数包，避免在内核栈上暂存 128 个地址。
+struct ExecArgs {
+    char text[abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES]{};
+    const char* values[abi::MINIOS_ABI_EXEC_ARG_LIMIT]{};
+    vaddr_t addresses[abi::MINIOS_ABI_EXEC_ARG_LIMIT + 1]{};
+    usize count = 0;
+    usize used = 0;
+    usize argc = 0;
+};
+
+bool copy_args(ExecArgs& args, vaddr_t argv, usize count) {
+    usize used = 0;
+    for (usize i = 0; i < count; ++i) {
+        vaddr_t source = 0;
+        const auto loaded = copy_from_user(&source, argv + i * sizeof(source), sizeof(source));
+        if (!loaded) {
+            return false;
+        }
+        auto* const value = args.text + used;
+        const auto copied = copy_str_from_user(value, source, sizeof(args.text) - used);
+        if (!copied) {
+            return false;
+        }
+        args.values[i] = value;
+        used += strlen(value) + 1;
+    }
+    args.count = count;
+    return true;
+}
+
+i64 append_vector(ExecArgs& args, vaddr_t list) {
+    if (!list) {
+        return 0;
+    }
+    for (usize index = 0;; ++index) {
+        vaddr_t source = 0;
+        const auto loaded = copy_from_user(&source, list + index * sizeof(source), sizeof(source));
+        if (!loaded) {
+            return MINIOS_PROC_EXEC_FAULT_ERROR;
+        }
+        if (!source) {
+            return 0;
+        }
+        if (args.count == abi::MINIOS_ABI_EXEC_ARG_LIMIT || args.used == sizeof(args.text)) {
+            return MINIOS_PROC_EXEC_TOO_BIG_ERROR;
+        }
+        auto* const value = args.text + args.used;
+        const auto copied = copy_str_from_user(value, source, sizeof(args.text) - args.used);
+        if (!copied) {
+            return MINIOS_PROC_EXEC_FAULT_ERROR;
+        }
+        args.values[args.count++] = value;
+        args.used += strlen(value) + 1;
+    }
+}
+
+const char* path_basename(const char* path) {
+    const auto* base = path;
+    for (auto* p = path; *p != '\0'; ++p) {
+        if (*p == '/' && p[1] != '\0') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
 bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
     for (usize i = 0; i < args.count; ++i) {
         // 用户态 argv[i] 仍为 C 字符串，复制范围包含终止符。
@@ -97,17 +213,17 @@ bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
     return write_stack(space, sp, args.addresses, table_bytes);
 }
 
-elf::LoadResult read_image(mm::MmStruct& space, fs::File& file) {
+i64 read_image(mm::MmStruct& space, fs::File& file, elf::LoadResult& image) {
     if (!file.inode) {
-        return {};
+        return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
     }
     const auto size = fs::file_size(*file.inode);
     if (size == 0 || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
-        return {};
+        return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
     }
     auto* const bytes = new u8[size];
     if (!bytes) {
-        return {};
+        return MINIOS_PROC_EXEC_MEMORY_ERROR;
     }
     usize used = 0;
     while (used < size) {
@@ -117,35 +233,47 @@ elf::LoadResult read_image(mm::MmStruct& space, fs::File& file) {
         }
         used += static_cast<usize>(count);
     }
-    elf::LoadResult image{};
     if (used == size) {
         image = elf::load(&space, bytes, size);
     }
     delete[] bytes;
-    return image;
+    if (used != size) {
+        return MINIOS_PROC_EXEC_IO_ERROR;
+    }
+    return image.ok ? 0 : MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
 }
 
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
 class PendingImage {
 public:
-    bool prepare(const char* path, ExecArgs& args) {
+    i64 prepare(const char* path, ExecArgs& args, bool linux_abi) {
         if (!this->space_) {
-            return false;
+            return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
-        lib::ScopedOwner<fs::File, fs::close> file(fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE));
+        fs::FileError error{};
+        lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
         if (!file) {
-            return false;
+            return static_cast<i64>(error);
         }
-        this->image_ = read_image(*this->space_, *file);
-
-        if (!this->image_.ok) {
-            return false;
+        const auto loaded = read_image(*this->space_, *file, this->image_);
+        if (loaded) {
+            return loaded;
         }
-        const auto prepared = prepare_stack(*this->space_, args, this->image_.user_sp);
-        if (!prepared) {
-            return false;
+        this->space_->linux_abi = linux_abi;
+        if (linux_abi) {
+            this->image_.user_sp =
+                elf::linux_stack(*this->space_, this->image_, path, args.values, args.argc, args.count);
+            if (!this->image_.user_sp) {
+                return MINIOS_PROC_EXEC_TOO_BIG_ERROR;
+            }
+        } else {
+            const auto prepared = prepare_stack(*this->space_, args, this->image_.user_sp);
+            if (!prepared) {
+                return MINIOS_PROC_EXEC_TOO_BIG_ERROR;
+            }
         }
-        return mm::bind_memory_group(this->space_.get(), sched::current()->cgroup);
+        const auto charged = mm::bind_memory_group(this->space_.get(), sched::current()->cgroup);
+        return charged ? 0 : MINIOS_PROC_EXEC_MEMORY_ERROR;
     }
 
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
@@ -166,6 +294,16 @@ public:
             frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT] = this->image_.user_sp;
             frame.sepc = this->image_.entry_pc;
             frame.sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;
+            if (task.mm->linux_abi) {
+                memset(frame.fp, 0, sizeof(frame.fp));
+                frame.fcsr = 0;
+                frame.sstatus |= arch::MINIOS_ARCH_SSTATUS_FS_INITIAL;
+                frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT] = 0;
+                task.clear_child_tid = 0;
+            }
+        }
+        if (task.mm->linux_abi) {
+            task.fd_table->close_on_exec();
         }
         if (previous) {
             mm::mm_destroy(previous);
@@ -177,6 +315,40 @@ private:
     elf::LoadResult image_{};
 };
 }  // namespace
+
+i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, vaddr_t envp) {
+    if (task.leader || task.workers.load()) {
+        return MINIOS_PROC_EXEC_BUSY_ERROR;
+    }
+    UserPath path;
+    lib::ScopedOwner<ExecArgs> args(new ExecArgs());
+    if (!path.data() || !args) {
+        return MINIOS_PROC_EXEC_MEMORY_ERROR;
+    }
+    const auto loaded = path.load(name);
+    if (!loaded) {
+        return MINIOS_PROC_EXEC_FAULT_ERROR;
+    }
+    const auto arguments = append_vector(*args, argv);
+    if (arguments) {
+        return arguments;
+    }
+    if (!args->count) {
+        args->values[args->count++] = "";
+    }
+    args->argc = args->count;
+    const auto environment = append_vector(*args, envp);
+    if (environment) {
+        return environment;
+    }
+    PendingImage next;
+    const auto error = next.prepare(path.data(), *args, true);
+    if (error) {
+        return error;
+    }
+    next.commit(task, frame, path.data(), 0);
+    return 0;
+}
 
 bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, usize count) {
     if (count > abi::MINIOS_ABI_EXEC_ARG_LIMIT) {
@@ -195,8 +367,8 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
         return false;
     }
     PendingImage next;
-    const auto prepared = next.prepare(path.data(), *args);
-    if (!prepared) {
+    const auto error = next.prepare(path.data(), *args, false);
+    if (error) {
         return false;
     }
     next.commit(task, frame, path.data(), count);

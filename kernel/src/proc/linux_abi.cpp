@@ -2,12 +2,14 @@
 #include <arch/csr.hpp>
 #include <arch/ecall.hpp>
 #include <fs/output.hpp>
+#include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/sv39.hpp>
+#include <proc/detail/calls.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
@@ -21,6 +23,17 @@ using syscall::copy_from_user;
 using syscall::copy_to_user;
 
 // RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
+constexpr u64 MINIOS_PROC_LINUX_DUP_NUMBER = 23;
+constexpr u64 MINIOS_PROC_LINUX_DUP3_NUMBER = 24;
+constexpr u64 MINIOS_PROC_LINUX_PIPE2_NUMBER = 59;
+constexpr u64 MINIOS_PROC_LINUX_CLOEXEC_FLAG = 0x80000;
+constexpr u64 MINIOS_PROC_LINUX_DUPFD_COMMAND = 0;
+constexpr u64 MINIOS_PROC_LINUX_GETFD_COMMAND = 1;
+constexpr u64 MINIOS_PROC_LINUX_SETFD_COMMAND = 2;
+constexpr u64 MINIOS_PROC_LINUX_GETFL_COMMAND = 3;
+constexpr u64 MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND = 1030;
+constexpr i64 MINIOS_PROC_LINUX_EPIPE_CODE = -32;
+constexpr i64 MINIOS_PROC_LINUX_ESPIPE_CODE = -29;
 constexpr u64 MINIOS_PROC_LINUX_FCNTL_NUMBER = 25;
 constexpr u64 MINIOS_PROC_LINUX_IOCTL_NUMBER = 29;
 constexpr u64 MINIOS_PROC_LINUX_OPENAT_NUMBER = 56;
@@ -39,6 +52,13 @@ constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
 constexpr u64 MINIOS_PROC_LINUX_SIGMASK_NUMBER = 135;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
+constexpr u64 MINIOS_PROC_LINUX_EXECVE_NUMBER = 221;
+constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
+constexpr u64 MINIOS_PROC_LINUX_FORK_FLAGS = 17;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_NOHANG = 1;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
+constexpr i64 MINIOS_PROC_LINUX_ECHILD_CODE = -10;
+constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_MPROTECT_NUMBER = 226;
 constexpr u64 MINIOS_PROC_LINUX_STACK_FLAG = 0x20000;
@@ -65,7 +85,6 @@ constexpr i64 MINIOS_PROC_LINUX_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
 constexpr u64 MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS = 0x22;
 constexpr u64 MINIOS_PROC_LINUX_READ_WRITE_MASK = 3;
-constexpr i32 MINIOS_PROC_LINUX_STDOUT_FD = 1;
 constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 // RV64 的 MAX_RW_COUNT 为有符号 32 位最大值向下对齐到页边界。
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
@@ -74,7 +93,7 @@ constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
 constexpr u64 MINIOS_PROC_LINUX_LSEEK_NUMBER = 62;
 
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
-constexpr i32 MINIOS_PROC_LINUX_FIRST_FILE_FD = 3;
+constexpr i32 MINIOS_PROC_LINUX_STDIN_FD = 0;
 constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
 constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_CREATE_MASK |
                                             fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK |
@@ -112,13 +131,17 @@ struct Stat {
 };
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
-bool send_console(i32 fd, const char* buffer, usize bytes) {
-    if (fd == MINIOS_PROC_LINUX_STDOUT_FD) {
-        return fs::output::write(buffer, bytes);
-    }
-    lib::console_write(buffer, bytes);
-    return true;
+isize write_stdout(fs::File*, const void* buffer, usize bytes) {
+    const auto sent = fs::output::write(static_cast<const char*>(buffer), bytes);
+    return sent ? static_cast<isize>(bytes) : MINIOS_PROC_LINUX_EIO_CODE;
 }
+isize write_stderr(fs::File*, const void* buffer, usize bytes) {
+    lib::console_write(static_cast<const char*>(buffer), bytes);
+    return static_cast<isize>(bytes);
+}
+const fs::FileOps MINIOS_PROC_LINUX_STDIN_OPS{};
+const fs::FileOps MINIOS_PROC_LINUX_STDOUT_OPS{.write = write_stdout};
+const fs::FileOps MINIOS_PROC_LINUX_STDERR_OPS{.write = write_stderr};
 
 using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
 FileRef lookup(u64 number) {
@@ -129,7 +152,137 @@ FileRef lookup(u64 number) {
     return FileRef(table->acquire(static_cast<i32>(number)));
 }
 
-i64 output_buffer(i32 fd, fs::FileWriter* writer, vaddr_t address, usize bytes) {
+i64 create_pipe(fs::FdTable& table, vaddr_t dst, u64 flags) {
+    if (flags & ~(MINIOS_PROC_LINUX_CLOEXEC_FLAG | fs::MINIOS_FS_PIPE_NONBLOCK_MASK)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto prepared = syscall::prepare_user_write(dst, 2 * sizeof(i32));
+    if (!prepared) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    fs::File* reader = nullptr;
+    fs::File* writer = nullptr;
+    const auto created = fs::create_pipe(reader, writer, flags & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+    if (!created) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto result = table.install_pair(*reader, *writer, flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG, dst,
+                                           syscall::copy_to_present_user);
+    if (result < 0) {
+        fs::file_put(reader);
+        fs::file_put(writer);
+    }
+    return result;
+}
+
+i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
+    if (command == MINIOS_PROC_LINUX_GETFD_COMMAND) {
+        const auto result = table.get_close_exec(fd);
+        return result < 0 ? MINIOS_PROC_LINUX_EBADF_CODE : result;
+    }
+    if (command == MINIOS_PROC_LINUX_SETFD_COMMAND) {
+        const auto result = table.set_close_exec(fd, value & 1);
+        return result < 0 ? MINIOS_PROC_LINUX_EBADF_CODE : result;
+    }
+    FileRef file(table.acquire(fd));
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (command == MINIOS_PROC_LINUX_GETFL_COMMAND) {
+        return file->flags &
+               (MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK | fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+    }
+    const auto marked = command == MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND;
+    if (!marked && command != MINIOS_PROC_LINUX_DUPFD_COMMAND) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (value >= table.limit()) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto slot = table.alloc_fd_from(file.get(), static_cast<i32>(value), marked);
+    if (slot < 0) {
+        return MINIOS_PROC_LINUX_EMFILE_CODE;
+    }
+    (void)file.release();
+    return slot;
+}
+
+// 跨 iovec 累积到一页后统一提交。等待期间只占用调用者的定长内核栈。
+class PipeWrite {
+public:
+    explicit PipeWrite(fs::File& file) : file_(file) {}
+    bool append(IoVec part) {
+        const auto room = MINIOS_PROC_LINUX_IO_BYTES - static_cast<usize>(this->done_) - this->used_;
+        auto left = part.length < room ? part.length : room;
+        while (left) {
+            const auto free = sizeof(this->data_) - this->used_;
+            const auto bytes = left < free ? left : free;
+            const auto copied = copy_from_user(this->data_ + this->used_, part.base, bytes);
+            if (!copied) {
+                this->error_ = MINIOS_PROC_LINUX_EFAULT_CODE;
+                return false;
+            }
+            this->used_ += bytes;
+            left -= bytes;
+            part.base += bytes;
+            if (this->used_ == sizeof(this->data_)) {
+                const auto sent = this->flush();
+                if (!sent) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    bool flush() {
+        if (!this->used_) {
+            return true;
+        }
+        const auto n = fs::write(&this->file_, this->data_, this->used_);
+        if (n < 0) {
+            this->error_ = n == -1 ? MINIOS_PROC_LINUX_EPIPE_CODE : n;
+            return false;
+        }
+        this->done_ += n;
+        const auto full = static_cast<usize>(n) == this->used_;
+        this->used_ = 0;
+        return full;
+    }
+    i64 result() const { return this->done_ ? this->done_ : this->error_; }
+
+private:
+    fs::File& file_;
+    usize used_ = 0;
+    i64 done_ = 0;
+    i64 error_ = 0;
+    u8 data_[fs::MINIOS_FS_PIPE_ATOMIC_BYTES];
+};
+
+i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
+    if (vectored && count > MINIOS_PROC_LINUX_IOV_LIMIT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    PipeWrite batch(file);
+    const auto parts = vectored ? count : 1;
+    for (usize i = 0; i < parts; ++i) {
+        IoVec part{source, count};
+        if (vectored) {
+            const auto loaded = copy_from_user(&part, source + i * sizeof(part), sizeof(part));
+            if (!loaded) {
+                const auto progress = batch.result();
+                return progress ? progress : MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        const auto appended = batch.append(part);
+        if (!appended) {
+            return batch.result();
+        }
+    }
+    batch.flush();
+    return batch.result();
+}
+
+i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes) {
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
         bytes = MINIOS_PROC_LINUX_IO_BYTES;
     }
@@ -141,15 +294,7 @@ i64 output_buffer(i32 fd, fs::FileWriter* writer, vaddr_t address, usize bytes) 
         if (!copied) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        if (!writer) {
-            const auto sent = send_console(fd, buf, count);
-            if (!sent) {
-                return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
-            }
-            written += count;
-            continue;
-        }
-        const auto sent = writer->write(buf, count);
+        const auto sent = writer.write(buf, count);
         if (sent < 0) {
             const auto error = sent == -1 ? MINIOS_PROC_LINUX_EIO_CODE : sent;
             return written ? static_cast<i64>(written) : error;
@@ -162,7 +307,7 @@ i64 output_buffer(i32 fd, fs::FileWriter* writer, vaddr_t address, usize bytes) 
     return static_cast<i64>(written);
 }
 
-i64 output_vec(i32 fd, fs::FileWriter* writer, vaddr_t list, usize count) {
+i64 output_vec(fs::FileWriter& writer, vaddr_t list, usize count) {
     if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -178,7 +323,7 @@ i64 output_vec(i32 fd, fs::FileWriter* writer, vaddr_t list, usize count) {
             return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         const auto request = vec.length < remaining ? vec.length : remaining;
-        const auto amount = output_buffer(fd, writer, vec.base, request);
+        const auto amount = output_buffer(writer, vec.base, request);
         if (amount < 0) {
             return total ? total : amount;
         }
@@ -191,29 +336,42 @@ i64 output_vec(i32 fd, fs::FileWriter* writer, vaddr_t list, usize count) {
 }
 
 i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
-    auto transfer = [&](fs::FileWriter* writer) {
-        if (vectored) {
-            return output_vec(fd, writer, source, count);
-        }
-        return output_buffer(fd, writer, source, count);
-    };
-    if (fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD) {
-        return transfer(nullptr);
-    }
     const auto file = lookup(static_cast<u64>(fd));
     if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+        return pipe_output(*file, source, count, vectored);
+    }
     fs::FileWriter writer(*file);
-    return transfer(&writer);
+    if (vectored) {
+        return output_vec(writer, source, count);
+    }
+    return output_buffer(writer, source, count);
 }
 
-i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
+i64 pipe_input(fs::File& file, vaddr_t dst, usize count) {
+    u8 buffer[fs::MINIOS_FS_PIPE_ATOMIC_BYTES];
+    const auto size = count < sizeof(buffer) ? count : sizeof(buffer);
+    const auto prepared = syscall::prepare_user_write(dst, size);
+    if (!prepared) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return fs::read_pipe(&file, buffer, size, dst, syscall::copy_to_present_user);
+}
+
+i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (!console && file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+        return pipe_input(*file, dst, count);
+    }
+    if (!console && file->fops == &MINIOS_PROC_LINUX_STDIN_OPS) {
+        return 0;  // 非交互实验没有输入终端，初始 stdin 始终为 EOF。
     }
     if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -235,9 +393,9 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
             break;
         }
         const auto bytes = static_cast<usize>(amount);
-        if (output_fd) {
-            const auto sent = send_console(output_fd, buf, bytes);
-            if (!sent) {
+        if (console) {
+            const auto sent = fs::write(console, buf, bytes);
+            if (sent < 0) {
                 file->offset = saved;
                 return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EIO_CODE;
             }
@@ -290,8 +448,8 @@ i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address,
     }
     if (!stat) {
         const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
-        return table.open_fd(path.data(), requested, MINIOS_PROC_LINUX_FIRST_FILE_FD,
-                             fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY);
+        return table.open_fd(path.data(), requested, 0, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY,
+                             flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG);
     }
     fs::FileError error{};
     lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path.data(), fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
@@ -339,11 +497,35 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
     return used ? static_cast<i64>(used) : error;
 }
 
-bool ensure_files(sched::Task& task) {
-    if (!task.fd_table) {
-        task.fd_table = new fs::FdTable();
+i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
+    if (usage || (options & ~(MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED))) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    return task.fd_table != nullptr;
+    if (!pid || pid < -1) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (dst) {
+        const auto ready = syscall::prepare_user_write(dst, sizeof(i32));
+        if (!ready) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    i32 status = 0;
+    const auto result =
+        sched::wait_child(pid == -1 ? 0 : static_cast<u32>(pid), options & MINIOS_PROC_LINUX_WAIT_NOHANG, status);
+    if (result <= 0) {
+        return result == -1 ? MINIOS_PROC_LINUX_ECHILD_CODE : result;
+    }
+    if (dst) {
+        const auto encoded =
+            status < 0 ? (-static_cast<i64>(status) & 127) : (status & MINIOS_PROC_LINUX_EXIT_MASK) << 8;
+        const auto value = static_cast<i32>(encoded);
+        const auto stored = copy_to_user(dst, &value, sizeof(value));
+        if (!stored) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return result;
 }
 
 // 本课只允许操作当前进程的 NOFILE 软上限，硬上限由内核固定。
@@ -354,10 +536,6 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
     }
     if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    const auto ready = ensure_files(task);
-    if (!ready) {
-        return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
     const Limit old{task.fd_table->limit(), fs::FdTable::MINIOS_FS_FD_HARD_LIMIT};
     Limit requested{};
@@ -386,7 +564,30 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
 }
 }  // namespace
 
-i64 dispatch(const arch::trap::TrapFrame& frame) {
+fs::FdTable* standard_files() {
+    lib::ScopedOwner<fs::FdTable> files(new fs::FdTable());
+    if (!files) {
+        return nullptr;
+    }
+    const fs::FileOps* const ops[]{&MINIOS_PROC_LINUX_STDIN_OPS, &MINIOS_PROC_LINUX_STDOUT_OPS,
+                                   &MINIOS_PROC_LINUX_STDERR_OPS};
+    for (i32 fd = MINIOS_PROC_LINUX_STDIN_FD; fd <= MINIOS_PROC_LINUX_STDERR_FD; ++fd) {
+        FileRef file(fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE, ops[fd], nullptr));
+        if (!file) {
+            return nullptr;
+        }
+        file->flags =
+            fd == MINIOS_PROC_LINUX_STDIN_FD ? fs::MINIOS_FS_OPEN_RDONLY_MODE : fs::MINIOS_FS_OPEN_WRONLY_MODE;
+        const auto slot = files->alloc_fd(file.get());
+        if (slot < 0) {
+            return nullptr;
+        }
+        (void)file.release();
+    }
+    return files.release();
+}
+
+i64 dispatch(arch::trap::TrapFrame& frame) {
     auto* const task = sched::current();
     const auto nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
     const auto a = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
@@ -395,32 +596,26 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
     switch (nr) {
-        case MINIOS_PROC_LINUX_FCNTL_NUMBER: {
-            const auto file = lookup(a);
-            if (!file) {
-                return MINIOS_PROC_LINUX_EBADF_CODE;
-            }
-            if (b != 0 || c >= task->fd_table->limit()) {
+        case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
+            return create_pipe(*task->fd_table, a, b);
+        }
+        case MINIOS_PROC_LINUX_DUP_NUMBER: {
+            return control_fd(*task->fd_table, fd, MINIOS_PROC_LINUX_DUPFD_COMMAND, 0);
+        }
+        case MINIOS_PROC_LINUX_DUP3_NUMBER: {
+            if (fd == static_cast<i32>(b) || (c & ~MINIOS_PROC_LINUX_CLOEXEC_FLAG)) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            fs::file_get(file.get());
-            const auto dest = task->fd_table->alloc_fd_from(file.get(), c < MINIOS_PROC_LINUX_FIRST_FILE_FD
-                                                                            ? MINIOS_PROC_LINUX_FIRST_FILE_FD
-                                                                            : static_cast<i32>(c));
-            if (dest < 0) {
-                fs::file_put(file.get());
-                return MINIOS_PROC_LINUX_EMFILE_CODE;
-            }
-            return dest;
+            const auto dest = task->fd_table->dup2(fd, static_cast<i32>(b), c & MINIOS_PROC_LINUX_CLOEXEC_FLAG);
+            return dest < 0 ? MINIOS_PROC_LINUX_EBADF_CODE : dest;
+        }
+        case MINIOS_PROC_LINUX_FCNTL_NUMBER: {
+            return control_fd(*task->fd_table, fd, b, c);
         }
         case MINIOS_PROC_LINUX_IOCTL_NUMBER: {
             return MINIOS_PROC_LINUX_ENOTTY_CODE;
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
-            const auto ready = ensure_files(*task);
-            if (!ready) {
-                return MINIOS_PROC_LINUX_ENOMEM_CODE;
-            }
             return by_path(*task->fd_table, b, c, 0, false);
         }
         case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
@@ -435,6 +630,9 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             if (!file) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
             }
+            if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+                return MINIOS_PROC_LINUX_ESPIPE_CODE;
+            }
             const auto offset = fs::seek(file.get(), static_cast<i64>(b), static_cast<i32>(c));
             return offset < 0 ? MINIOS_PROC_LINUX_EINVAL_CODE : offset;
         }
@@ -442,7 +640,7 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return read_directory(lookup(a).get(), b, c);
         }
         case MINIOS_PROC_LINUX_READ_NUMBER: {
-            return file_read(lookup(a).get(), b, c, 0);
+            return file_read(lookup(a).get(), b, c, nullptr);
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
             return output(fd, b, c, false);
@@ -451,19 +649,17 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return output(fd, b, c, true);
         }
         case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
-            if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
+            const auto sink = lookup(a);
+            if (!sink) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            // 普通文件锁内不能等待管道。其他目的地让调用者退回 read/write。
+            if (c || sink->inode->type != fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            if (c) {
-                return MINIOS_PROC_LINUX_EINVAL_CODE;
-            }
-            return file_read(lookup(b).get(), 0, d, fd);
+            return file_read(lookup(b).get(), 0, d, sink.get());
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
-            const auto ready = ensure_files(*task);
-            if (!ready) {
-                return MINIOS_PROC_LINUX_ENOMEM_CODE;
-            }
             return by_path(*task->fd_table, b, 0, c, true);
         }
         case MINIOS_PROC_LINUX_FSTAT_NUMBER: {
@@ -482,11 +678,23 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return detail::futex(a, b, static_cast<u32>(c), d);
         }
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
-            const auto ready = ensure_files(*task);
-            if (!ready) {
-                return MINIOS_PROC_LINUX_ENOMEM_CODE;
+            if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {
+                if (task->leader || task->workers.load()) {
+                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
+                }
+                const auto* const child = sched::fork_current_task(&frame);
+                if (!child) {
+                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
+                }
+                return child->visible_pid();
             }
             return detail::clone_thread(frame);
+        }
+        case MINIOS_PROC_LINUX_EXECVE_NUMBER: {
+            return syscall::detail::exec_linux(*task, frame, a, b, c);
+        }
+        case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
+            return wait_process(static_cast<i32>(a), b, c, d);
         }
         case MINIOS_PROC_LINUX_SIGMASK_NUMBER: {
             return detail::signal_mask(a, b, c, d);

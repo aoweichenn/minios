@@ -252,9 +252,18 @@ public:
     // 表锁内先扩容并选择空位，再执行可能截断文件的 open。返回新编号或负的 FileError。
     // 可能分配文件、路径与描述符数组，寻找空位最坏与软限制成正比。
     [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum,
-                              OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
+                              OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY, bool close_exec = false);
     i32 alloc_fd(File* file);
-    i32 alloc_fd_from(File* file, i32 min_fd);
+    i32 alloc_fd_from(File* file, i32 min_fd, bool close_exec = false);
+    // 在表锁内选两个空位，复制编号成功后一起接管引用。回调不得休眠、缺页或再访问表。
+    // 与 alloc_fd_from 同样按需扩容。失败返回负 errno，调用方仍拥有两个引用。
+    using PublishPair = bool (*)(vaddr_t, const void*, usize);
+    [[nodiscard]] i32 install_pair(File& reader, File& writer, bool close_exec, vaddr_t dst, PublishPair publish);
+    // 表锁内 O(1) 读写单个编号的标志。不存在返回 -1，设置成功返回 0。
+    i32 get_close_exec(i32 fd);
+    i32 set_close_exec(i32 fd, bool value);
+    // 成功换入新程序时独占描述符表，线性扫描。最后一次 put 在表锁外执行。
+    void close_on_exec();
     // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
     File* get(i32 fd);
     // 与 close 互斥，成功返回独立引用，调用者必须 file_put。越界或未占用返回空，O(1) 不分配。
@@ -263,7 +272,7 @@ public:
     void close_all();
     FdTable* clone();
     i32 dup(i32 old_fd);
-    i32 dup2(i32 old_fd, i32 new_fd);
+    i32 dup2(i32 old_fd, i32 new_fd, bool close_exec = false);
 
 private:
     sync::IrqSpinLock lock_;
@@ -271,7 +280,11 @@ private:
     usize next_fd_ = 0;
     usize limit_ = abi::MINIOS_ABI_FILE_OPEN_LIMIT;
     usize capacity_ = 0;
-    File** files_ = nullptr;
+    struct Slot {
+        File* file;
+        bool close_exec;
+    };
+    Slot* files_ = nullptr;
     i32 find_slot_locked(usize minimum);
     bool grow_locked(usize fd);
 };

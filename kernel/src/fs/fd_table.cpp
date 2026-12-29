@@ -33,7 +33,7 @@ bool FdTable::grow_locked(usize fd) {
     while (capacity <= fd) {
         capacity *= 2;
     }
-    auto** const files = new File*[capacity];
+    auto* const files = new Slot[capacity];
     if (!files) {
         return false;
     }
@@ -51,7 +51,7 @@ i32 FdTable::alloc_fd(File* file) {
     return this->alloc_fd_from(file, 0);
 }
 
-i32 FdTable::alloc_fd_from(File* file, i32 min_fd) {
+i32 FdTable::alloc_fd_from(File* file, i32 min_fd, bool close_exec) {
     if (!file || min_fd < 0) {
         return -1;
     }
@@ -60,8 +60,54 @@ i32 FdTable::alloc_fd_from(File* file, i32 min_fd) {
     if (slot < 0) {
         return -1;
     }
-    this->files_[slot] = file;
+    this->files_[slot] = {file, close_exec};
     return slot;
+}
+
+i32 FdTable::install_pair(File& reader, File& writer, bool close_exec, vaddr_t dst, PublishPair publish) {
+    constexpr i32 MINIOS_FS_FD_ADDRESS_ERROR = -14;
+    sync::IrqLockGuard guard(this->lock_);
+    const auto first = this->find_slot_locked(0);
+    if (first < 0) {
+        return first;
+    }
+    const auto second = this->find_slot_locked(static_cast<usize>(first) + 1);
+    if (second < 0) {
+        return second;
+    }
+    const i32 pair[]{first, second};
+    const auto copied = publish(dst, pair, sizeof(pair));
+    if (!copied) {
+        return MINIOS_FS_FD_ADDRESS_ERROR;
+    }
+    this->files_[first] = {&reader, close_exec};
+    this->files_[second] = {&writer, close_exec};
+    return 0;
+}
+
+i32 FdTable::get_close_exec(i32 fd) {
+    sync::IrqLockGuard guard(this->lock_);
+    if (static_cast<usize>(fd) >= this->capacity_ || !this->files_[fd].file) {
+        return -1;
+    }
+    return this->files_[fd].close_exec ? 1 : 0;
+}
+
+i32 FdTable::set_close_exec(i32 fd, bool value) {
+    sync::IrqLockGuard guard(this->lock_);
+    if (static_cast<usize>(fd) >= this->capacity_ || !this->files_[fd].file) {
+        return -1;
+    }
+    this->files_[fd].close_exec = value;
+    return 0;
+}
+
+void FdTable::close_on_exec() {
+    for (usize i = 0; i < this->capacity_; ++i) {
+        if (this->files_[i].close_exec) {
+            this->close(static_cast<i32>(i));
+        }
+    }
 }
 
 i32 FdTable::find_slot_locked(usize minimum) {
@@ -71,7 +117,7 @@ i32 FdTable::find_slot_locked(usize minimum) {
         if (!ready) {
             return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
-        if (!this->files_[i]) {
+        if (!this->files_[i].file) {
             return static_cast<i32>(i);
         }
         if (i == this->next_fd_) {
@@ -81,7 +127,7 @@ i32 FdTable::find_slot_locked(usize minimum) {
     return static_cast<i32>(FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE);
 }
 
-i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy) {
+i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy, bool close_exec) {
     if (minimum < 0) {
         return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
@@ -95,7 +141,7 @@ i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy
     if (!file) {
         return static_cast<i32>(error);
     }
-    this->files_[slot] = file;
+    this->files_[slot] = {file, close_exec};
     return slot;
 }
 
@@ -121,8 +167,8 @@ FdTable* FdTable::clone() {
     copy->limit_ = this->limit_;
     copy->next_fd_ = this->next_fd_;
     for (usize i = 0; i < this->capacity_; ++i) {
-        if (this->files_[i]) {
-            file_get(this->files_[i]);
+        if (this->files_[i].file) {
+            file_get(this->files_[i].file);
             copy->files_[i] = this->files_[i];
         }
     }
@@ -131,7 +177,7 @@ FdTable* FdTable::clone() {
 
 File* FdTable::get(i32 fd) {
     sync::IrqLockGuard guard(this->lock_);
-    return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd] : nullptr;
+    return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd].file : nullptr;
 }
 
 File* FdTable::acquire(i32 fd) {
@@ -139,7 +185,7 @@ File* FdTable::acquire(i32 fd) {
     if (static_cast<usize>(fd) >= this->capacity_) {
         return nullptr;
     }
-    auto* const file = this->files_[fd];
+    auto* const file = this->files_[fd].file;
     file_get(file);
     return file;
 }
@@ -149,11 +195,11 @@ bool FdTable::close(i32 fd) {
     {
         sync::IrqLockGuard guard(this->lock_);
         const auto idx = static_cast<usize>(fd);
-        if (idx >= this->capacity_ || !this->files_[idx]) {
+        if (idx >= this->capacity_ || !this->files_[idx].file) {
             return false;
         }
-        file = this->files_[idx];
-        this->files_[idx] = nullptr;
+        file = this->files_[idx].file;
+        this->files_[idx] = {};
         if (idx < this->next_fd_) {
             this->next_fd_ = idx;
         }
@@ -169,7 +215,7 @@ i32 FdTable::dup(i32 old_fd) {
         if (static_cast<usize>(old_fd) >= this->capacity_) {
             return -1;
         }
-        file = this->files_[old_fd];
+        file = this->files_[old_fd].file;
         if (!file) {
             return -1;
         }
@@ -182,11 +228,11 @@ i32 FdTable::dup(i32 old_fd) {
     return result;
 }
 
-i32 FdTable::dup2(i32 old_fd, i32 new_fd) {
+i32 FdTable::dup2(i32 old_fd, i32 new_fd, bool close_exec) {
     File* replaced = nullptr;
     {
         sync::IrqLockGuard guard(this->lock_);
-        if (static_cast<usize>(old_fd) >= this->capacity_ || !this->files_[old_fd]) {
+        if (static_cast<usize>(old_fd) >= this->capacity_ || !this->files_[old_fd].file) {
             return -1;
         }
         if (old_fd == new_fd) {
@@ -199,9 +245,9 @@ i32 FdTable::dup2(i32 old_fd, i32 new_fd) {
         if (!this->grow_locked(dest)) {
             return -1;
         }
-        file_get(this->files_[old_fd]);
-        replaced = this->files_[new_fd];
-        this->files_[new_fd] = this->files_[old_fd];
+        file_get(this->files_[old_fd].file);
+        replaced = this->files_[new_fd].file;
+        this->files_[new_fd] = {this->files_[old_fd].file, close_exec};
     }
     if (replaced) {
         file_put(replaced);

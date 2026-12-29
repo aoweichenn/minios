@@ -30,6 +30,8 @@ constexpr usize bounded_io_size(usize requested) {
 [[nodiscard]] i64 read_entries(fs::File* file, vaddr_t dst, usize count);
 [[nodiscard]] i64 read_directory(vaddr_t name, vaddr_t dst, usize count);
 
+// Linux execve。复制两个以空指针结尾的向量。任一步失败都保留当前映像和描述符，返回负 errno。
+[[nodiscard]] i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, vaddr_t envp);
 [[nodiscard]] bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv,
                                  usize count);
 [[nodiscard]] i64 system_info(u64 operation, u64 first, u64 second, u64 third);

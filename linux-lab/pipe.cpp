@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -183,6 +184,74 @@ bool transfer(size_t writers, size_t size, size_t records) {
     return passed;
 }
 
+bool check_types(int32_t reader, int32_t writer) {
+    struct stat info{};
+    const auto result = fstat(reader, &info);
+    if (result || !S_ISFIFO(info.st_mode)) {
+        return false;
+    }
+    const auto offset = lseek(reader, 0, SEEK_SET);
+    if (offset != -1 || errno != ESPIPE) {
+        return false;
+    }
+    char byte{};
+    const auto bad_read = read(writer, &byte, 1);
+    if (bad_read != -1 || errno != EBADF) {
+        return false;
+    }
+    const auto bad_write = write(reader, &byte, 1);
+    return bad_write == -1 && errno == EBADF;
+}
+
+bool check_copy_error() {
+    int32_t ends[2]{};
+    const auto opened = pipe2(ends, O_NONBLOCK);
+    if (opened) {
+        return false;
+    }
+    const auto types = check_types(ends[0], ends[1]);
+    const auto copy = fcntl(ends[1], F_DUPFD_CLOEXEC, MINIOS_LAB_PIPE_MARKED_FD);
+    const auto marked = fcntl(copy, F_GETFD);
+    close(ends[1]);
+    const auto sent = write(copy, "x", 1);
+    close(copy);
+    const auto rejected = syscall(SYS_read, ends[0], nullptr, 1);
+    const auto failure = errno;
+    char byte{};
+    const auto received = read(ends[0], &byte, 1);
+    const auto eof = read(ends[0], &byte, 1);
+    close(ends[0]);
+    if (!types || marked != FD_CLOEXEC) {
+        return false;
+    }
+    if (sent != 1 || rejected != -1) {
+        return false;
+    }
+    if (failure != EFAULT || eof) {
+        return false;
+    }
+    return received == 1 && byte == 'x';
+}
+
+bool check_shared_offset() {
+    const auto source = open("/tmp/abi/input", O_RDONLY | O_CLOEXEC);
+    const auto spare = dup(source);
+    const auto marked = fcntl(source, F_GETFD);
+    const auto unmarked = fcntl(spare, F_GETFD);
+    char data[2]{};
+    const auto first = read(source, data, 1);
+    const auto next = read(spare, data + 1, 1);
+    close(spare);
+    close(source);
+    if (marked != FD_CLOEXEC || unmarked) {
+        return false;
+    }
+    if (first != 1 || next != 1) {
+        return false;
+    }
+    return data[0] == 'b' && data[1] == 'u';
+}
+
 bool check_limit() {
     rlimit original{};
     const auto query = getrlimit(RLIMIT_NOFILE, &original);
@@ -326,6 +395,11 @@ int32_t run(int32_t argc, char** argv) {
         return after_exec();
     }
     if (!strcmp(mode, "faults")) {
+        const auto copy = check_copy_error();
+        const auto offset = check_shared_offset();
+        if (!copy || !offset) {
+            return 57;
+        }
         const auto limit = check_limit();
         const auto execution = check_execution();
         const auto full = check_full();

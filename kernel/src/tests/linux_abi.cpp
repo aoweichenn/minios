@@ -95,9 +95,10 @@ void check_linux_abi() {
     const auto saved = fs::write(colors, MINIOS_TEST_PIPELINE_COLOR_TEXT, bytes);
     fs::close(colors);
     KASSERT(saved == static_cast<isize>(bytes), "save pipeline input");
-    const char* const pipeline[] = {
-        "/busybox", "sh", "-c",
-        "/bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && /bin/cat /tmp/count"};
+    constexpr char MINIOS_TEST_PIPELINE_COMMAND_TEXT[] =
+        "exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count "
+        "&& test ! -s /tmp/err && /bin/cat /tmp/count";
+    const char* const pipeline[] = {"/busybox", "sh", "-c", MINIOS_TEST_PIPELINE_COMMAND_TEXT};
     execute("pipeline", _binary_linux_busybox_start, _binary_linux_busybox_end, pipeline, 0);
     KASSERT(sched::total_tasks() == before, "Linux pipeline child leak");
 #endif

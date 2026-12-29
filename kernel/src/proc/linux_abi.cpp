@@ -100,6 +100,8 @@ constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::
                                             fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK |
                                             fs::MINIOS_FS_OPEN_TRUNCATE_MASK | fs::MINIOS_FS_OPEN_DIRECTORY_MASK;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
+constexpr u32 MINIOS_PROC_LINUX_PIPE_MODE = 0010600;
+constexpr u32 MINIOS_PROC_LINUX_CHARACTER_MODE = 0020600;
 constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
 constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
 constexpr u64 MINIOS_PROC_LINUX_STAT_BLOCK_BYTES = 512;
@@ -434,6 +436,23 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     return static_cast<i64>(received);
 }
 
+u32 inode_mode(fs::InodeType type) {
+    switch (type) {
+        case fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE: {
+            return MINIOS_PROC_LINUX_PIPE_MODE;
+        }
+        case fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE: {
+            return MINIOS_PROC_LINUX_CHARACTER_MODE;
+        }
+        case fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE: {
+            return MINIOS_PROC_LINUX_DIRECTORY_MODE;
+        }
+        default: {
+            return MINIOS_PROC_LINUX_REGULAR_MODE;
+        }
+    }
+}
+
 i64 describe(fs::Inode* inode, vaddr_t dst) {
     if (!inode) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
@@ -442,8 +461,7 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.device = 1;
     data.ino = inode->ino;
     data.links = inode->nlink;
-    data.mode = inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? MINIOS_PROC_LINUX_DIRECTORY_MODE
-                                                                             : MINIOS_PROC_LINUX_REGULAR_MODE;
+    data.mode = inode_mode(inode->type);
     data.size = static_cast<i64>(fs::file_size(*inode));
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     data.blocks =
@@ -456,7 +474,8 @@ i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address,
     if (!path.data()) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    if (!path.load(source)) {
+    const auto loaded = path.load(source);
+    if (!loaded) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (path.data()[0] != '/') {

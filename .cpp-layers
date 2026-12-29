@@ -6,7 +6,7 @@ memory	3	kernel/include/mm	mm/
 tasks	4	kernel/include/sched,kernel/include/proc	sched/,proc/
 files	5	kernel/include/fs	fs/
 services	6	kernel/include/net	net/
-source-0	0	kernel/src/lib/string.cpp	-
+source-0	0	kernel/src/lib/string.cpp,kernel/src/lib/format.cpp	-
 source-1	1	kernel/src/arch/riscv64/sbi.cpp,kernel/src/arch/riscv64/percpu.cpp,kernel/src/arch/riscv64/boot	-
 source-2	2	kernel/src/lib	-
 source-3	3	kernel/src/drivers	-

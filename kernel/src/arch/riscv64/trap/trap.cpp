@@ -152,7 +152,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     --cpu.irq_depth;
 
     // Preempt safely on exit of outermost interrupt if timer slice expired
-    if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {
+    const auto leaving_interrupt = is_irq && cpu.irq_depth == 0;
+    if (leaving_interrupt && cpu.need_resched) {
         sched::preempt_schedule();
     }
 }

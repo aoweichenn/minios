@@ -55,6 +55,9 @@ PageTable* create_user_page_table();
 void destroy_user_page_table(PageTable* root);
 
 // Map a 4 KiB page: va -> pa with given PTE flags (automatically sets V|A|D)
+// 返回 [va, end) 内首个有页表项的位置。缺失整个子树时跳过其覆盖范围，无映射返回 end。
+vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end);
+
 bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 
 // Map a 2 MiB Sv39 megapage (Level-1 leaf PTE): va and pa must be 2 MiB aligned

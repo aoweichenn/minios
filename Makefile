@@ -52,6 +52,8 @@ CXX_SRCS := \
 	kernel/src/mm/memory_map.cpp \
 	kernel/src/mm/dtb_reader.cpp \
 	kernel/src/mm/dtb.cpp \
+	kernel/src/mm/page_plan.cpp \
+	kernel/src/mm/page_index.cpp \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \

@@ -52,6 +52,8 @@ CXX_SRCS := \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
+	kernel/src/mm/memory_map.cpp \
+	kernel/src/mm/dtb_reader.cpp \
 	kernel/src/mm/dtb.cpp \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
@@ -159,7 +161,7 @@ check-headers:
 	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
 
 test-host:
-	@$(PYTHON) -m unittest discover -s scripts -p 'test_runner.py'
+	@$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
 
 # 大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
 ifeq ($(WIDE_SMP),1)
@@ -184,7 +186,7 @@ tidy: compdb
 	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
 
 check-format:
-	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp user/include/*.hpp shared/include/*/*.hpp)
+	$(FORMAT) --dry-run --Werror $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp kernel/include/*/detail/*.hpp user/include/*.hpp shared/include/*/*.hpp)
 
 format:
 	@find kernel user shared -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +

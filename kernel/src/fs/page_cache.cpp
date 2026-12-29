@@ -28,6 +28,11 @@ u64 g_writebacks = 0;
 u64 g_writeback_sequence = 0;
 u64 g_readahead_pages = 0;
 
+void record_error_locked(Inode& inode) {
+    ++g_writeback_sequence;
+    inode.writeback_error = g_writeback_sequence;
+}
+
 bool writeback_page_unlocked(CachedPage* cp) {
     auto* const inode = cp->inode;
     sync::IrqLockGuard writer(inode->writeback_lock);
@@ -58,8 +63,7 @@ bool writeback_page_unlocked(CachedPage* cp) {
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
     if (!ok) {
-        ++g_writeback_sequence;
-        inode->writeback_error = g_writeback_sequence;
+        record_error_locked(*inode);
         if (!cp->invalidated && !cp->dirty) {
             cp->dirty = true;
             ++g_dirty_pages;
@@ -259,6 +263,11 @@ void release_page(CachedPage* cp) {
             delete cp;
         }
     }
+}
+
+void record_writeback_error(Inode& inode) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    record_error_locked(inode);
 }
 
 u64 writeback_cursor() {

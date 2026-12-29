@@ -1136,6 +1136,9 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError
         delete child;
         return nullptr;
     }
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*child);
+    }
     dir->size = parent_di.size;
     return child;
 }
@@ -1608,7 +1611,11 @@ bool mini_truncate(Inode* ino, u64 new_size) {
     }
     page_cache::discard_inode(ino);
     ino->size = new_size;
-    return complete == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
+    // 日志已经提交，不能再回到旧文件。返回句柄并让 fsync 报告尚未完成的写回。
+    if (complete == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*ino);
+    }
+    return true;
 }
 
 // 全部数据只写到新块。旧映射一直保留到同一笔 WAL 事务切换 inode 并归还旧块。

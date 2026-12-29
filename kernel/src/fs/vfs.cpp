@@ -696,7 +696,7 @@ bool can_open(const Inode& inode, u32 mode, bool truncate) {
     return true;
 }
 // Creation requires the caller to hold the parent lock before the child lock.
-Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate, Inode* stage, FileError& error) {
+Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode* stage, FileError& error) {
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
     sync::IrqLockGuard guard(d->lifetime_lock);
     auto* ino = d->inode.load();
@@ -723,6 +723,8 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate, Inode* 
         if (!ino) {
             return nullptr;
         }
+        // 新建普通文件已在创建事务中设置长度。再次截断会产生第二个独立提交点。
+        truncate = false;
         publish_name(d, ino);
     }
     const auto directory = ino->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
@@ -747,7 +749,7 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     error = FileError::MINIOS_FS_ERROR_INVALID_CODE;
     constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
     const auto mode = flags & MINIOS_FS_OPEN_ACCESS_MASK;
-    const auto truncate = (flags & MINIOS_FS_OPEN_TRUNCATE_MASK) != 0;
+    auto truncate = (flags & MINIOS_FS_OPEN_TRUNCATE_MASK) != 0;
     if (mode == MINIOS_FS_OPEN_ACCESS_MASK) {
         return nullptr;
     }
@@ -769,6 +771,8 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
+    // 本次创建或截断本身也可能提交后写回失败，游标须在后端操作前采样。
+    f->writeback_cursor = page_cache::writeback_cursor();
     Inode* ino = nullptr;
     const auto has_parent = d->parent && d->parent != d;
     const auto can_create = has_parent && !d->mount_root;
@@ -794,7 +798,6 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         }
     }
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
-    f->writeback_cursor = page_cache::writeback_cursor();
     f->dentry = d;
     f->inode = ino;
     // O_APPEND selects EOF for each write under the backend lock, never for reads.

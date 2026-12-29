@@ -665,6 +665,59 @@ void test_partial_truncate(const char* path) {
     expect_text(file.get(), MINIOS_FS_TEST_PREFIX_BYTES, sizeof(MINIOS_FS_TEST_PREFIX_BYTES));
 }
 
+// 创建空文件只应提交一次。已有文件截断的提交点之前必须保持旧版本，之后返回可同步的句柄。
+void test_truncate_cuts(bool creating) {
+    constexpr char MINIOS_TEST_TRUNCATE_CUT_PATH[] = "/mnt/truncate-cuts";
+    constexpr u32 MINIOS_TEST_TRUNCATE_WRITE_LIMIT = 40;
+    const auto flags =
+        creating ? MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_TRUNCATE_MASK : MINIOS_FS_RESIZE_TRUNCATE_FLAGS;
+    if (!creating) {
+        TestFile original(open(MINIOS_TEST_TRUNCATE_CUT_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(original, "truncate seed");
+        write_fixture_text(original.get(), "old");
+        const auto synced = fsync(original.get());
+        KASSERT(synced, "sync truncate seed");
+    }
+    bool saw_checkpoint = false;
+    for (u32 nth = 1; nth <= MINIOS_TEST_TRUNCATE_WRITE_LIMIT; ++nth) {
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        FileError error{};
+        TestFile result(open_checked(MINIOS_TEST_TRUNCATE_CUT_PATH, flags, error));
+        const auto pending = journal::pending();
+        drivers::virtio_blk::clear_crash_injection();
+        if (!result) {
+            KASSERT(!pending && !saw_checkpoint, "committed truncate reported as a failed open");
+            TestFile prior(open(MINIOS_TEST_TRUNCATE_CUT_PATH));
+            if (creating) {
+                KASSERT(!prior, "failed creation published a name");
+            } else {
+                KASSERT(prior, "truncate lost name");
+                expect_text(prior.get(), "old", strlen("old"));
+            }
+            continue;
+        }
+        KASSERT(result->inode->size == 0, "truncate size");
+        const auto synced = fsync(result.get());
+        KASSERT(synced != pending, "truncate checkpoint error visibility");
+        const auto retried = fsync(result.get());
+        KASSERT(retried && !journal::pending(), "truncate recovery");
+        remove_fixture(MINIOS_TEST_TRUNCATE_CUT_PATH);
+        if (!pending) {
+            KASSERT(saw_checkpoint, "missing truncate cuts");
+            return;
+        }
+        saw_checkpoint = true;
+        if (!creating) {
+            TestFile reset(open(MINIOS_TEST_TRUNCATE_CUT_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+            KASSERT(reset, "reset truncate fixture");
+            write_fixture_text(reset.get(), "old");
+            const auto saved = fsync(reset.get());
+            KASSERT(saved, "sync reset");
+        }
+    }
+    KASSERT(false, "no successful truncate");
+}
+
 void test_failed_truncate() {
     constexpr char MINIOS_FS_RESIZE_DISK_PATH[] = "/mnt/review";
     // test_partial_truncate 已把长度为 3 的文件同步到内存盘，路径在缓存中。
@@ -1394,6 +1447,8 @@ void check_filesystems() {
     test_partial_truncate("/tmp/review");
     test_partial_truncate("/mnt/review");
     test_failed_truncate();
+    test_truncate_cuts(false);
+    test_truncate_cuts(true);
     test_resize_overlay_directory();
     test_overlay_whiteouts();
     test_directory_batches();

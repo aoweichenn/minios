@@ -46,6 +46,9 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr)
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 
+// 已提交的元数据在原位写回时失败，记录到同一 inode 的错误序列。仅获取页缓存锁。
+void record_writeback_error(Inode& inode);
+
 // 打开时采样当前序号。同步后仅消费对应 inode 的新失败，保留其他打开者各自的游标。
 // 两者均在页缓存锁内完成，O(1)，不分配，不触发写回。
 [[nodiscard]] u64 writeback_cursor();

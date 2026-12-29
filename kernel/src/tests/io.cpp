@@ -26,12 +26,15 @@ static void test_ring_limits() {
         }
     }
     request.user_data = MINIOS_IO_URING_EXPECTED_COMPLETIONS;
-    KASSERT(ring->submit_sqe(request) && uring_enter(ring) == 0, "完成队列满时没有背压");
+    KASSERT(ring->submit_sqe(request), "完成队列满时没有背压");
+    KASSERT(uring_enter(ring) == 0, "完成队列满时没有背压");
     Cqe result{};
     for (u32 i = 0; i < MINIOS_IO_URING_EXPECTED_COMPLETIONS; ++i) {
-        KASSERT(ring->peek_cqe(result) && result.user_data == i, "丢失或乱序的完成项");
+        KASSERT(ring->peek_cqe(result), "丢失或乱序的完成项");
+        KASSERT(result.user_data == i, "丢失或乱序的完成项");
     }
-    KASSERT(uring_enter(ring) == 1 && ring->peek_cqe(result), "队列释放后没有恢复");
+    KASSERT(uring_enter(ring) == 1, "队列释放后没有恢复");
+    KASSERT(ring->peek_cqe(result), "队列释放后没有恢复");
     KASSERT(result.user_data == MINIOS_IO_URING_EXPECTED_COMPLETIONS && !ring->cq_ready(), "回绕错误");
     uring_destroy(ring);
     lib::kprintf("[limits] SQ 32768 CQ 65536 + backpressure: PASS\n");
@@ -69,15 +72,22 @@ void check_io() {
         KASSERT(n == 5, "uring_enter should process 5 SQEs");
 
         Cqe c{};
-        KASSERT(ring->peek_cqe(c) && c.user_data == 1 && c.res == 0, "CQE #1 NOP failed");
-        KASSERT(ring->peek_cqe(c) && c.user_data == 2 && c.res == static_cast<i64>(strlen(payload)),
-                "CQE #2 WRITE failed");
-        KASSERT(ring->peek_cqe(c) && c.user_data == 3 && c.res == static_cast<i64>(strlen(payload)),
-                "CQE #3 READ failed");
+        KASSERT(ring->peek_cqe(c), "CQE #1 NOP failed");
+        KASSERT(c.user_data == 1, "CQE #1 NOP failed");
+        KASSERT(c.res == 0, "CQE #1 NOP failed");
+        KASSERT(ring->peek_cqe(c), "CQE #2 WRITE failed");
+        KASSERT(c.user_data == 2, "CQE #2 WRITE failed");
+        KASSERT(c.res == static_cast<i64>(strlen(payload)), "CQE #2 WRITE failed");
+        KASSERT(ring->peek_cqe(c), "CQE #3 READ failed");
+        KASSERT(c.user_data == 3, "CQE #3 READ failed");
+        KASSERT(c.res == static_cast<i64>(strlen(payload)), "CQE #3 READ failed");
         KASSERT(strcmp(rbuf, payload) == 0, "io_uring linked read/write data mismatch");
-        KASSERT(ring->peek_cqe(c) && c.user_data == 4 && c.res < 0, "CQE #4 expected failure");
-        KASSERT(ring->peek_cqe(c) && c.user_data == 5 && c.res == MINIOS_IO_URING_CANCELED_ERROR,
-                "CQE #5 expected ECANCELED");
+        KASSERT(ring->peek_cqe(c), "CQE #4 expected failure");
+        KASSERT(c.user_data == 4, "CQE #4 expected failure");
+        KASSERT(c.res < 0, "CQE #4 expected failure");
+        KASSERT(ring->peek_cqe(c), "CQE #5 expected ECANCELED");
+        KASSERT(c.user_data == 5, "CQE #5 expected ECANCELED");
+        KASSERT(c.res == MINIOS_IO_URING_CANCELED_ERROR, "CQE #5 expected ECANCELED");
 
         fs::close(f);
         uring_destroy(ring);
@@ -106,10 +116,12 @@ void check_io() {
         }
 
         Cqe c1{}, c2{};
-        KASSERT(ring->peek_cqe(c1) && c1.user_data == 100 && c1.res == static_cast<i64>(strlen(msg)),
-                "SQPOLL CQE #1 mismatch");
-        KASSERT(ring->peek_cqe(c2) && c2.user_data == 101 && c2.res == static_cast<i64>(strlen(msg)),
-                "SQPOLL CQE #2 mismatch");
+        KASSERT(ring->peek_cqe(c1), "SQPOLL CQE #1 mismatch");
+        KASSERT(c1.user_data == 100, "SQPOLL CQE #1 mismatch");
+        KASSERT(c1.res == static_cast<i64>(strlen(msg)), "SQPOLL CQE #1 mismatch");
+        KASSERT(ring->peek_cqe(c2), "SQPOLL CQE #2 mismatch");
+        KASSERT(c2.user_data == 101, "SQPOLL CQE #2 mismatch");
+        KASSERT(c2.res == static_cast<i64>(strlen(msg)), "SQPOLL CQE #2 mismatch");
         KASSERT(strcmp(out, msg) == 0, "SQPOLL async pipe payload mismatch");
 
         fs::close(pr);

@@ -149,7 +149,8 @@ void check_scheduler() {
         i32 code = wait_pid(worker_pids[i]);
         KASSERT(code == static_cast<i32>(100 + i), "Worker exit code mismatch");
     }
-    KASSERT(wait_pid(w1->pid) == 42 && wait_pid(w2->pid) == 42, "WaitQueue waiter exit mismatch");
+    KASSERT(wait_pid(w1->pid) == 42, "WaitQueue waiter exit mismatch");
+    KASSERT(wait_pid(w2->pid) == 42, "WaitQueue waiter exit mismatch");
     KASSERT(wait_pid(sl->pid) == 77, "Sleeper exit mismatch");
 
     // Expected worker_sum: sum_{i=0..5} 5 * (i + 1) = 5 * 21 = 105
@@ -191,7 +192,8 @@ void check_scheduler() {
         yield();
     }
     g_pi_release.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    KASSERT(wait_pid(t_low->pid) == 0 && wait_pid(t_high->pid) == 0, "Topic C1 PI Mutex worker failed");
+    KASSERT(wait_pid(t_low->pid) == 0, "Topic C1 PI Mutex worker failed");
+    KASSERT(wait_pid(t_high->pid) == 0, "Topic C1 PI Mutex worker failed");
     KASSERT(g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 4096ULL,
             "Topic C1 PI Mutex failed to boost low-priority holder!");
     KASSERT(g_pi_observed_restored.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 256ULL,

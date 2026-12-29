@@ -17,9 +17,8 @@ static void test_program_length() {
     }
     prog[MINIOS_BPF_TEST_INSN_COUNT - 1].op = Op::MINIOS_BPF_VM_EXIT_OPCODE;
     prog[MINIOS_BPF_TEST_INSN_COUNT].op = Op::MINIOS_BPF_VM_EXIT_OPCODE;
-    KASSERT(verify(prog, MINIOS_BPF_TEST_INSN_COUNT).ok &&
-                exec(prog, MINIOS_BPF_TEST_INSN_COUNT, 0) == MINIOS_BPF_TEST_INSN_COUNT - 2,
-            "长程序执行失败");
+    KASSERT(verify(prog, MINIOS_BPF_TEST_INSN_COUNT).ok, "长程序执行失败");
+    KASSERT(exec(prog, MINIOS_BPF_TEST_INSN_COUNT, 0) == MINIOS_BPF_TEST_INSN_COUNT - 2, "长程序执行失败");
     KASSERT(!verify(prog, MINIOS_BPF_TEST_INSN_COUNT + 1).ok, "未拒绝过长程序");
     delete[] prog;
     lib::kprintf("[limits] BPF 4096: PASS\n");
@@ -62,8 +61,10 @@ void check_bpf() {
     for (u64 s : samples) {
         exec(hist_prog, 5, s);
     }
-    KASSERT(map_get(0) == 4 && map_get(1) == 3 && map_get(2) == 5 && map_get(3) == 0,
-            "BPF Map histogram counts mismatch!");
+    KASSERT(map_get(0) == 4, "BPF Map histogram counts mismatch!");
+    KASSERT(map_get(1) == 3, "BPF Map histogram counts mismatch!");
+    KASSERT(map_get(2) == 5, "BPF Map histogram counts mismatch!");
+    KASSERT(map_get(3) == 0, "BPF Map histogram counts mismatch!");
 
     lib::kprintf(
         "[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram "

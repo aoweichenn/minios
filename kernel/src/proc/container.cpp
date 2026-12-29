@@ -88,7 +88,9 @@ void container_init_entry(void* raw) {
     arg->cg->uncharge_memory(8);
     bool cpu_ok1 = arg->cg->account_cpu(5);
     bool cpu_throttled = !arg->cg->account_cpu(arg->cg->cpu_quota_ticks);
-    arg->cgroup_enforced = mem_ok_small && mem_rejected_over && cpu_ok1 && cpu_throttled;
+    const auto memory_enforced = mem_ok_small && mem_rejected_over;
+    const auto cpu_enforced = cpu_ok1 && cpu_throttled;
+    arg->cgroup_enforced = memory_enforced && cpu_enforced;
 
     // 3. Verify Mount Namespace + OverlayFS isolated rootfs write (writes into
     // /overlay without mutating host /lower!)
@@ -119,8 +121,8 @@ void container_init_entry(void* raw) {
             arg->cg->memory_max_pages, arg->cg->memory_oom_rejects, arg->cg->cpu_quota_ticks, arg->cg->cpu_throttles);
     }
 
-    arg->passed.store(pid_ok && arg->cgroup_enforced && arg->rootfs_isolated,
-                      lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    const auto isolated = pid_ok && arg->rootfs_isolated;
+    arg->passed.store(isolated && arg->cgroup_enforced, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     {
         sync::IrqLockGuard g(arg->cg->lock);
         if (arg->cg->nr_tasks > 0) {

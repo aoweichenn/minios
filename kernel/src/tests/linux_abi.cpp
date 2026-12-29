@@ -97,9 +97,9 @@ void check_linux_abi() {
     KASSERT(fs::mkdir("/tmp/abi"), "ABI sample directory");
     auto* const file = fs::open("/tmp/abi/input", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE);
     constexpr char MINIOS_PROC_LINUX_SAMPLE_TEXT[] = "busybox-cat\n";
-    KASSERT(file && fs::write(file, MINIOS_PROC_LINUX_SAMPLE_TEXT, sizeof(MINIOS_PROC_LINUX_SAMPLE_TEXT) - 1) ==
-                        sizeof(MINIOS_PROC_LINUX_SAMPLE_TEXT) - 1,
-            "ABI sample data");
+    KASSERT(file, "ABI sample data");
+    const auto sample_bytes = strlen(MINIOS_PROC_LINUX_SAMPLE_TEXT);
+    KASSERT(fs::write(file, MINIOS_PROC_LINUX_SAMPLE_TEXT, sample_bytes) == sample_bytes, "ABI sample data");
     fs::close(file);
     const char* const echo[] = {"/busybox", "echo", "busybox-echo"};
     const char* const cat[] = {"/busybox", "cat", "/tmp/abi/input"};

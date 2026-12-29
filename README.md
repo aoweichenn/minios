@@ -1,5 +1,7 @@
 # minios · 第 15 课
 
+[工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
+
 真正硬件隔离的用户态 Shell（独立 U-Mode ELF64 /bin/ush、fork+execve 与 SIGSEGV 隔离）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。

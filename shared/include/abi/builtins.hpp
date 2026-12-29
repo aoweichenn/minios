@@ -2,6 +2,8 @@
 #include <abi/options.hpp>
 
 namespace command {
+enum class CopyMode : uint8_t { MINIOS_ABI_COPY_KEEP_SOURCE, MINIOS_ABI_COPY_REMOVE_SOURCE };
+
 using Handler = void (*)(const ParsedCmd&);
 struct Builtin {
     const char* name;
@@ -69,6 +71,36 @@ struct Registry {
             }
         }
         return nullptr;
+    }
+
+    // 参数数目已经过分发器检查。读命令允许先读完再覆盖自己，例如 cat file > file。
+    // 复制同时保护源和目标。所有操作数都要在第一次修改前核对，尤其是多参数 rm。
+    template<class Check>
+    [[nodiscard]] static bool check_redirect(const ParsedCmd& pc, Handler run, Check separate) {
+        if (run == Actions::run_curl) {
+            const auto options = download_options(pc);
+            if (!options.output) {
+                return true;
+            }
+            return separate(options.output);
+        }
+        int32_t count = 0;
+        if (run == Actions::run_cp || run == Actions::run_mv) {
+            count = 2;
+        } else if (run == Actions::run_rm) {
+            count = pc.argc - 1;
+        } else if (run == Actions::run_touch || run == Actions::run_mkdir) {
+            count = 1;
+        } else if (run == Actions::run_write || run == Actions::run_fsync) {
+            count = 1;
+        }
+        for (int32_t i = 1; i <= count; ++i) {
+            const auto valid = separate(pc.argv[i]);
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
     }
 
     [[nodiscard]] static consteval bool unique_names() {

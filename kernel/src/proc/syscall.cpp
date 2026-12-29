@@ -117,6 +117,33 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_SYSCALL_MKDIR_NUMBER: {
             return detail::modify_path(a0, fs::mkdir);
         }
+        case abi::MINIOS_ABI_SYSCALL_DISTINCT_TARGETS_NUMBER: {
+            detail::UserPath first;
+            const auto loaded_first = first.load(a0);
+            if (!loaded_first) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            detail::UserPath second;
+            const auto loaded_second = second.load(a1);
+            if (!loaded_second) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            const auto separate = fs::distinct_targets(first.data(), second.data());
+            return separate ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
+        case abi::MINIOS_ABI_SYSCALL_UNLINK_MATCHING_NUMBER: {
+            auto* const file = detail::find_file(task, static_cast<i32>(a1));
+            if (!file || !file->inode) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            detail::UserPath path;
+            const auto loaded = path.load(a0);
+            if (!loaded) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            const auto removed = fs::unlink_matching(path.data(), *file->inode);
+            return removed ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
         case MINIOS_PROC_SYSCALL_UNLINK_NUMBER: {
             return detail::modify_path(a0, fs::unlink);
         }

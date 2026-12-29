@@ -1578,9 +1578,11 @@ void check_filesystems() {
     test_failed_truncate();
     test_truncate_cuts(false);
     test_truncate_cuts(true);
+    lib::kprintf("[storage] truncate commit and checkpoint fault sweep: PASS\n");
     test_resize_overlay_directory();
     test_overlay_refresh();
     test_overlay_detached();
+    lib::kprintf("[storage] backing refresh, alias and detached I/O: PASS\n");
     test_overlay_whiteouts();
     test_directory_batches();
     test_staging_allocations();
@@ -1591,12 +1593,14 @@ void check_filesystems() {
     test_append_positions("/mnt/append_position");
     test_append_positions("/overlay/append_position");
     test_cow_identity();
+    lib::kprintf("[storage] reflink live inode identity: PASS\n");
     test_cow_unlink();
     test_concurrent_append();
     test_append_positions("/cow/append_position");
     test_file_modes();
     test_direct_consistency("/tmp/direct-mixed", false);
     test_direct_consistency("/mnt/direct-mixed", true);
+    lib::kprintf("[storage] direct and buffered I/O coherence: PASS\n");
     lib::kprintf("[storage] directory snapshot and concurrent append: PASS\n");
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window

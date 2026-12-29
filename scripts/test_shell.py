@@ -27,6 +27,41 @@ def wait_for_prompt(vm, events, output, deadline):
         output.extend(chunk)
 
 
+def storage_probes():
+    # 每条命令都在真实用户 Shell 中执行。cat 输出单独一行，不能只匹配终端回显。
+    return (
+        b"write /overlay/alias move-proof\rmv /overlay/alias /upper/alias\rcat /upper/alias\r"
+        b"mv /upper/alias /overlay/alias\rcat /overlay/alias\r"
+        b"cat /overlay/later\rwrite /lower/later lower-data\rcat /overlay/later\r"
+        b"write /overlay/swapname original\rrm /upper/swapname\r"
+        b"write /upper/swapname replacement\rcat /overlay/swapname\r"
+        b"write /tmp/keep keep-proof\rrm /tmp/keep/\rrm /tmp/keep/.\rrm /tmp/missing/../keep\r"
+        b"mv /tmp/keep /tmp/missing-dir/\rcat /tmp/keep\rstat /tmp/missing-dir\r"
+        b"write /tmp/held held-proof\rcp /tmp/missing /tmp/ignored > /tmp/held\rcat /tmp/held\r"
+        b"fsync /tmp/missing >> /tmp/held\rcat /tmp/held\rrm /tmp/missing > /tmp/held\rcat /tmp/held\r"
+        b"cp /tmp/missing /tmp/ignored >> /tmp/absent\rstat /tmp/absent\r"
+        b"mv /tmp/keep /tmp/dest > /tmp/./dest\rcat /tmp/keep\rstat /tmp/dest\r"
+        b"cp /tmp/keep /overlay/prospective > /upper/prospective\rstat /upper/prospective\r"
+        b"write /overlay/alias lost >> /upper/alias\rcat /upper/alias\r"
+        b"rm /tmp/keep /tmp/held > /tmp/held\rcat /tmp/keep\rcat /tmp/held\r"
+        b"mv /tmp/keep /tmp/moved > /tmp/separate\rcat /tmp/moved\rstat /tmp/keep\r"
+    )
+
+
+def verify_storage(output):
+    expected = {b"move-proof": 3, b"lower-data": 1, b"replacement": 1, b"keep-proof": 4, b"held-proof": 4}
+    for token, count in expected.items():
+        if len(re.findall(rb"\n" + token + rb"\r*\n", output)) != count:
+            raise RuntimeError(f"文件内容或别名检查失败 {token!r}")
+    for path in (b"/tmp/missing-dir", b"/tmp/absent", b"/tmp/dest", b"/upper/prospective", b"/tmp/keep"):
+        if b"stat: cannot stat '" + path + b"'" not in output:
+            raise RuntimeError(f"文件名状态错误 {path!r}")
+    for message in (b"cp: cannot stat '/tmp/missing'", b"fsync: cannot open '/tmp/missing'",
+                    b"rm: cannot remove '/tmp/missing'", b"conflicting or invalid redirection"):
+        if message not in output:
+            raise RuntimeError(f"终端缺少独立错误信息 {message!r}")
+
+
 def exercise(command):
     output = bytearray()
     deadline = time.monotonic() + 30
@@ -67,6 +102,7 @@ def exercise(command):
             commands += (b"write /tmp/input raw23\rcat /tmp/input > /tmp/input\r"
                          b"cat /tmp/input >> /tmp/input\rcat /tmp/not-here > /tmp/input\rcat /tmp/input\r"
                          b"ls /tmp/input > /tmp/listing\rcat /tmp/listing\r")
+            commands += storage_probes()
             commands += b"mkdir /tmp/many\r"
             commands += b"".join(f"write /tmp/many/file{i:02} x\r".encode() for i in range(70))
             commands += b"ls /tmp/many > /tmp/entries\recho begin-entries\rcat /tmp/entries\recho end-entries\r"
@@ -83,6 +119,7 @@ def exercise(command):
             final, _ = vm.communicate(lines[-1] + b"\r", timeout=deadline - time.monotonic())
             output.extend(final)
             tail = output[boot_bytes:]
+            verify_storage(tail)
             for size in (251, 252, 255):
                 token = f"wide-{size}".encode()
                 missing = b"cat: /overlay/" + b"w" * size + b": No such file or directory"
@@ -117,7 +154,7 @@ def exercise(command):
                 raise RuntimeError("无效 ELF 的失败路径异常")
             if len(re.findall(rb"\nsmall-copy\r*\n", tail)) != 2:
                 raise RuntimeError("cp 覆盖或 mv 跨文件系统复制失败")
-            if tail.count(b"fsync:") != 1 or b"fsync: cannot open '/tmp/copyback'" not in tail:
+            if tail.count(b"fsync:") != 2 or b"fsync: cannot open '/tmp/copyback'" not in tail:
                 raise RuntimeError("fsync 对存在或缺失文件的处理错误")
             if b"cannot stat '/tmp/copyback'" not in tail:
                 raise RuntimeError("fsync 意外重建已删除的文件")
@@ -140,7 +177,7 @@ def exercise(command):
             output.extend(vm.communicate()[0])
             print(output.decode(errors="replace"))
             sys.exit(f"[FAIL] {error}")
-    print("[OK] Shell prompt, fsync, overlay 251/252/255, execve argv, invalid ELF, poweroff")
+    print("[OK] Shell prompt, path and redirection guards, fsync, overlay 251/252/255, execve argv, invalid ELF, poweroff")
 
 
 if __name__ == "__main__":

@@ -13,10 +13,11 @@ MINIOS_TEST_PATH_DRIVER_SOURCE = r"""
 #include <cstdlib>
 
 int main(int argc, char** argv) {
-    if (argc != 4) { return 2; }
+    if (argc != 4 && argc != 5) { return 2; }
     char out[abi::MINIOS_ABI_FILE_PATH_BYTES]{'!'};
     const auto capacity = std::strtoull(argv[3], nullptr, 10);
-    const auto ok = paths::normalize(argv[1], argv[2], out, capacity);
+    const auto resolve = argc == 5 ? paths::absolute : paths::normalize;
+    const auto ok = resolve(argv[1], argv[2], out, capacity);
     std::printf("%d/%s", ok, out);
 }
 """
@@ -43,6 +44,21 @@ class PathTests(unittest.TestCase):
     def test_zero_capacity_does_not_touch_output(self):
         self.assertEqual(self.normalize("/", "a", 0), "0/!")
         self.assertEqual(self.normalize("/", "a", 1), "0/")
+
+    def test_vfs_path_retains_components_and_rejects_truncation(self):
+        def absolute(cwd, path, capacity=4096):
+            return subprocess.check_output([self.driver, cwd, path, str(capacity), "raw"], text=True)
+
+        self.assertEqual(absolute("/tmp", "missing/../x/."), "1//tmp/missing/../x/.")
+        self.assertEqual(absolute("/tmp", "/dir/x/"), "1//dir/x/")
+        self.assertEqual(absolute("/", "./file"), "1//./file")
+        self.assertEqual(absolute("/tmp", ""), "1//tmp")
+        self.assertEqual(absolute("/", "x" * 256 + "/.."), "0/")
+        self.assertEqual(absolute("/tmp", "x", 1), "0/")
+        self.assertEqual(absolute("/", "/", 0), "0/!")
+        largest = "x/" * 2047
+        self.assertEqual(absolute("/", largest), "1//" + largest)
+        self.assertEqual(absolute("/", largest + "x"), "0/")
 
     def test_normalization_and_invalid_cwd(self):
         self.assertEqual(self.normalize("/a/b", ".././c//d"), "1//a/c/d")

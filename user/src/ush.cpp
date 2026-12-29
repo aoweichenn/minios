@@ -58,12 +58,22 @@ UserDirEnt g_dir_ents[MINIOS_USER_SHELL_DIRECTORY_ENTRIES];
 // Path Normalization & Helpers
 // ===========================================================================
 
+// 所有内建命令的失败出口。先撤销提交资格，再把诊断发到独立的错误流。
+[[gnu::format(printf, 1, 2)]] void command_error(const char* fmt, ...) {
+    g_command_failed = true;
+    va_list args;
+    va_start(args, fmt);
+    constexpr int32_t MINIOS_USER_SHELL_STDERR_FD = 2;
+    (void)vprint_fd(MINIOS_USER_SHELL_STDERR_FD, fmt, args);
+    va_end(args);
+}
+
 [[nodiscard]] bool resolve_path(const char* input, char* out, size_t cap) {
-    if (paths::normalize(g_cwd, input, out, cap)) {
+    const auto resolved = paths::absolute(g_cwd, input, out, cap);
+    if (resolved) {
         return true;
     }
-    g_command_failed = true;
-    uprintf("invalid or overlong path\n");
+    command_error("invalid or overlong path\n");
     return false;
 }
 
@@ -210,15 +220,13 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
     char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
     const auto resolved = resolve_path(raw_path, path, sizeof(path));
     if (!resolved) {
-        g_command_failed = true;
         return;
     }
     UserStat st{};
     const auto found = stat(path, &st);
     if (found != 0) {
-        g_command_failed = true;
-        uprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE,
-                raw_path ? raw_path : path, MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE,
+                      raw_path ? raw_path : path, MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     if (st.type != MINIOS_USER_INODE_DIR_TYPE) {
@@ -231,15 +239,13 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
     }
     const auto fd = open(path);
     if (fd < 0) {
-        g_command_failed = true;
-        uprintf("ls: cannot open directory '%s'\n", path);
+        command_error("ls: cannot open directory '%s'\n", path);
         return;
     }
     for (;;) {
         const auto count = getdents(fd, g_dir_ents, MINIOS_USER_SHELL_DIRECTORY_ENTRIES);
         if (count < 0) {
-            g_command_failed = true;
-            uprintf("ls: cannot read directory '%s'\n", path);
+            command_error("ls: cannot read directory '%s'\n", path);
             break;
         }
         if (!count) {
@@ -267,20 +273,23 @@ void cmd_cd(const char* target) {
 
     UserStat st{};
     if (stat(next, &st) != 0) {
-        uprintf("%scd: %s: No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, next,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%scd: %s: No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, next,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     if (st.type != MINIOS_USER_INODE_DIR_TYPE) {
-        uprintf("%scd: %s: Not a directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, next,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%scd: %s: Not a directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, next,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
 
     ustrncpy(g_prev_cwd, g_cwd, sizeof(g_prev_cwd) - 1);
     g_prev_cwd[sizeof(g_prev_cwd) - 1] = '\0';
-    ustrncpy(g_cwd, next, sizeof(g_cwd) - 1);
-    g_cwd[sizeof(g_cwd) - 1] = '\0';
+    // next 已通过 VFS 逐级检查，只有提示符和后续相对路径需要规范形式。
+    const auto normalized = paths::normalize("/", next, g_cwd, sizeof(g_cwd));
+    if (!normalized) {
+        ustrncpy(g_cwd, g_prev_cwd, sizeof(g_cwd));
+    }
 }
 
 void cmd_cat(const char* raw_path) {
@@ -290,9 +299,8 @@ void cmd_cat(const char* raw_path) {
     }
     int32_t fd = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
     if (fd < 0) {
-        g_command_failed = true;
-        uprintf("%scat: %s: No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%scat: %s: No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     char buf[512];
@@ -301,8 +309,7 @@ void cmd_cat(const char* raw_path) {
         int64_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
             close(fd);
-            g_command_failed = true;
-            uprintf("cat: read failed for %s\n", path);
+            command_error("cat: read failed for %s\n", path);
             return;
         }
         if (!n) {
@@ -310,9 +317,8 @@ void cmd_cat(const char* raw_path) {
         }
         const auto sent = write_stdout(buf, static_cast<size_t>(n));
         if (!sent) {
-            g_command_failed = true;
             close(fd);
-            uprintf("cat: write failed\n");
+            command_error("cat: write failed\n");
             return;
         }
         last_ch = buf[n - 1];
@@ -330,9 +336,8 @@ void cmd_head(const char* raw_path, int32_t max_lines) {
     }
     int32_t fd = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
     if (fd < 0) {
-        g_command_failed = true;
-        uprintf("%shead: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%shead: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     char buf[256]{};
@@ -342,8 +347,7 @@ void cmd_head(const char* raw_path, int32_t max_lines) {
         int64_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
             close(fd);
-            g_command_failed = true;
-            uprintf("head: read failed for %s\n", path);
+            command_error("head: read failed for %s\n", path);
             return;
         }
         if (!n) {
@@ -352,8 +356,8 @@ void cmd_head(const char* raw_path, int32_t max_lines) {
         for (int64_t i = 0; i < n && lines < max_lines; ++i) {
             const auto sent = putc(buf[i]);
             if (!sent) {
-                g_command_failed = true;
                 close(fd);
+                command_error("head: write failed\n");
                 return;
             }
             printed_nl = (buf[i] == '\n');
@@ -375,8 +379,8 @@ void cmd_wc(const char* raw_path) {
     }
     int32_t fd = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
     if (fd < 0) {
-        g_command_failed = true;
-        uprintf("%swc: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path, MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%swc: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     char buf[256]{};
@@ -386,8 +390,7 @@ void cmd_wc(const char* raw_path) {
         int64_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
             close(fd);
-            g_command_failed = true;
-            uprintf("wc: read failed for %s\n", path);
+            command_error("wc: read failed for %s\n", path);
             return;
         }
         if (!n) {
@@ -418,17 +421,15 @@ void cmd_hexdump(const char* raw_path) {
     }
     int32_t fd = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
     if (fd < 0) {
-        g_command_failed = true;
-        uprintf("%shexdump: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%shexdump: %s: No such file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     uint8_t buf[256]{};
     int64_t n = read(fd, buf, sizeof(buf));
     close(fd);
     if (n < 0) {
-        g_command_failed = true;
-        uprintf("hexdump: read failed for %s\n", path);
+        command_error("hexdump: read failed for %s\n", path);
         return;
     }
     if (!n) {
@@ -463,9 +464,8 @@ void cmd_stat(const char* raw_path) {
     }
     UserStat st{};
     if (stat(path, &st) != 0) {
-        g_command_failed = true;
-        uprintf("%sstat: cannot stat '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        command_error("%sstat: cannot stat '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, path,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return;
     }
     const char* tname = (st.type == MINIOS_USER_INODE_DIR_TYPE)      ? "directory"
@@ -478,58 +478,64 @@ void cmd_stat(const char* raw_path) {
     uprintf(" Inode: %-12lu Links: %-4u  FS: %s\n", st.ino, st.nlink, st.fs_type);
 }
 
-bool cmd_cp(const char* raw_src, const char* raw_dst) {
+void cmd_copy(const char* raw_src, const char* raw_dst, command::CopyMode mode) {
     char src[MINIOS_USER_SHELL_INPUT_PATH_BYTES], dst[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
     const auto src_resolved = resolve_path(raw_src, src, sizeof(src));
     if (!src_resolved) {
-        return false;
+        return;
     }
     const auto dst_resolved = resolve_path(raw_dst, dst, sizeof(dst));
     if (!dst_resolved) {
-        return false;
+        return;
     }
     if (ustrcmp(src, dst) == 0) {
-        uprintf("%scp/mv: '%s' and '%s' are the same file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, dst,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
-        return false;
+        command_error("%scp/mv: '%s' and '%s' are the same file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, dst,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return;
     }
     UserStat src_stat{};
     const auto src_result = stat(src, &src_stat);
     if (src_result != 0) {
-        uprintf("%scp: cannot stat '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, MINIOS_USER_SHELL_ANSI_RESET_CODE);
-        return false;
+        command_error("%scp: cannot stat '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return;
     }
     if (src_stat.type != MINIOS_USER_INODE_REG_TYPE) {
-        uprintf("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src,
-                MINIOS_USER_SHELL_ANSI_RESET_CODE);
-        return false;
+        command_error("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return;
     }
     int32_t in = open(src, MINIOS_USER_OPEN_RDONLY_MODE);
     if (in < 0) {
-        uprintf("%scp: cannot open '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, MINIOS_USER_SHELL_ANSI_RESET_CODE);
-        return false;
+        command_error("%scp: cannot open '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src,
+                      MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return;
     }
     UserStat dst_stat{};
     const auto dst_result = stat(dst, &dst_stat);
     if (dst_result == 0) {
         if (dst_stat.type == MINIOS_USER_INODE_DIR_TYPE) {
             close(in);
-            uprintf("%scp/mv: destination '%s' is a directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
-                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
-            return false;
+            command_error("%scp/mv: destination '%s' is a directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
+                          MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            return;
         }
     }
     const auto result = copy_to_path(in, dst);
+    bool removed = true;
+    if (result == abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
+        if (mode == command::CopyMode::MINIOS_ABI_COPY_REMOVE_SOURCE) {
+            removed = unlink_matching(src, in);
+        }
+    }
     close(in);
     if (result == abi::PublishResult::MINIOS_ABI_FILE_SYNC_PENDING) {
-        uprintf("%s", command::MINIOS_ABI_SHELL_COPY_PENDING_MESSAGE);
-        return false;
+        command_error("%s", command::MINIOS_ABI_SHELL_COPY_PENDING_MESSAGE);
+    } else if (result != abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
+        command_error("cp: read, write or sync failed\n");
+    } else if (!removed) {
+        command_error("mv: could not remove source\n");
     }
-    const auto copied = result == abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE;
-    if (!copied) {
-        uprintf("cp: read, write or sync failed\n");
-    }
-    return copied;
 }
 
 void cmd_help();
@@ -537,7 +543,7 @@ void cmd_help();
 void cmd_df() {
     UserMiniFsStats st{};
     if (sysinfo(MINIOS_USER_SYSINFO_DF_OP, reinterpret_cast<uint64_t>(&st)) != 0) {
-        uprintf("df: minifs not mounted\n");
+        command_error("df: minifs not mounted\n");
         return;
     }
     uint64_t tot_mib = ((st.total_blocks + 1ULL) * 4ULL) / 1024ULL;
@@ -567,11 +573,7 @@ void cmd_bpf() {
     }
 }
 
-bool prepare_redirect(const ParsedCmd& pc, char* target, size_t capacity) {
-    const auto resolved = resolve_path(pc.redir_path, target, capacity);
-    if (!resolved) {
-        return false;
-    }
+bool start_redirect() {
     const auto started = begin_output();
     if (!started) {
         uprintf("ush: cannot prepare redirection\n");
@@ -605,7 +607,7 @@ bool try_exec_external(ParsedCmd& pc) {
             return true;
         }
     } else {
-        if (!paths::normalize("/bin", cmd, cand, sizeof(cand))) {
+        if (!paths::absolute("/bin", cmd, cand, sizeof(cand))) {
             return false;
         }
     }
@@ -618,7 +620,11 @@ bool try_exec_external(ParsedCmd& pc) {
 
     char target[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
     if (pc.redir_path) {
-        const auto ready = prepare_redirect(pc, target, sizeof(target));
+        const auto resolved = resolve_path(pc.redir_path, target, sizeof(target));
+        if (!resolved) {
+            return true;
+        }
+        const auto ready = start_redirect();
         if (!ready) {
             return true;
         }
@@ -661,8 +667,7 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
     char text[MINIOS_USER_SHELL_INPUT_LINE_BYTES];
     uint64_t bytes = 0;
     if (!command::join_arguments(pc, first, newline, text, bytes)) {
-        g_command_failed = true;
-        uprintf("command text too long\n");
+        command_error("command text too long\n");
         return;
     }
     if (!name) {
@@ -671,8 +676,7 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
             return write(MINIOS_USER_SHELL_STDOUT_FD, data, size);
         });
         if (!sent) {
-            g_command_failed = true;
-            uprintf("echo: write failed\n");
+            command_error("echo: write failed\n");
         }
         return;
     }
@@ -684,7 +688,7 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
     const auto flags = MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK | mode;
     auto file = open(path, flags);
     if (file < 0) {
-        uprintf("%s: cannot open '%s'\n", pc.argv[0], path);
+        command_error("%s: cannot open '%s'\n", pc.argv[0], path);
         return;
     }
     const auto written =
@@ -692,8 +696,7 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
     const auto synced = fsync(file) == 0;
     close(file);
     if (!written || !synced) {
-        g_command_failed = true;
-        uprintf("%s: write or sync failed\n", pc.argv[0]);
+        command_error("%s: write or sync failed\n", pc.argv[0]);
     }
 }
 
@@ -720,8 +723,7 @@ struct ShellActions {
     static void run_head(const ParsedCmd& pc) {
         const auto options = command::head_options(pc);
         if (!options.path) {
-            g_command_failed = true;
-            uprintf("usage: head [-n N] <path>\n");
+            command_error("usage: head [-n N] <path>\n");
             return;
         }
         cmd_head(options.path, options.lines);
@@ -743,13 +745,13 @@ struct ShellActions {
         }
         const auto file = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
         if (file < 0) {
-            uprintf("fsync: cannot open '%s'\n", path);
+            command_error("fsync: cannot open '%s'\n", path);
             return;
         }
         const auto synced = fsync(file) == 0;
         close(file);
         if (!synced) {
-            uprintf("fsync: sync failed for '%s'\n", path);
+            command_error("fsync: sync failed for '%s'\n", path);
         }
     }
 
@@ -760,11 +762,14 @@ struct ShellActions {
         }
         int32_t fd = open(dst, MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK);
         if (fd < 0) {
-            uprintf("%stouch: cannot create '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
-                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            command_error("%stouch: cannot create '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
+                          MINIOS_USER_SHELL_ANSI_RESET_CODE);
         } else {
-            fsync(fd);
+            const auto synced = fsync(fd);
             close(fd);
+            if (synced != 0) {
+                command_error("touch: sync failed for '%s'\n", dst);
+            }
         }
     }
 
@@ -773,9 +778,10 @@ struct ShellActions {
         if (!resolve_path(pc.argv[1], dst, sizeof(dst))) {
             return;
         }
-        if (mkdir(dst) != 0) {
-            uprintf("%smkdir: cannot create directory '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
-                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        const auto created = mkdir(dst);
+        if (created != 0) {
+            command_error("%smkdir: cannot create directory '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
+                          MINIOS_USER_SHELL_ANSI_RESET_CODE);
         }
     }
 
@@ -786,29 +792,20 @@ struct ShellActions {
             if (!resolved) {
                 return;
             }
-            if (unlink(dst) != 0) {
-                uprintf("%srm: cannot remove '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
-                        MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            const auto removed = unlink(dst);
+            if (removed != 0) {
+                command_error("%srm: cannot remove '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
+                              MINIOS_USER_SHELL_ANSI_RESET_CODE);
             }
         }
     }
 
-    static void run_cp(const ParsedCmd& pc) { cmd_cp(pc.argv[1], pc.argv[2]); }
+    static void run_cp(const ParsedCmd& pc) {
+        cmd_copy(pc.argv[1], pc.argv[2], command::CopyMode::MINIOS_ABI_COPY_KEEP_SOURCE);
+    }
 
     static void run_mv(const ParsedCmd& pc) {
-        const auto copied = cmd_cp(pc.argv[1], pc.argv[2]);
-        if (!copied) {
-            return;
-        }
-        char src[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-        const auto resolved = resolve_path(pc.argv[1], src, sizeof(src));
-        if (!resolved) {
-            return;
-        }
-        const auto result = unlink(src);
-        if (result < 0) {
-            uprintf("mv: could not remove source\n");
-        }
+        cmd_copy(pc.argv[1], pc.argv[2], command::CopyMode::MINIOS_ABI_COPY_REMOVE_SOURCE);
     }
 
     static void run_stat(const ParsedCmd& pc) { cmd_stat(pc.argv[1]); }
@@ -858,7 +855,7 @@ struct ShellActions {
     static void run_ping(const ParsedCmd& pc) {
         command::Ping ping{};
         if (!command::ping_options(pc, ping)) {
-            uprintf("ping: invalid host (use lo, gw, or IPv4)\n");
+            command_error("ping: invalid host (use lo, gw, or IPv4)\n");
             return;
         }
         const auto [label, target, count] = ping;
@@ -895,16 +892,15 @@ struct ShellActions {
                     (ip >> 24) & 0xFFU, (ip >> 16) & 0xFFU, (ip >> 8) & 0xFFU, ip & 0xFFU,
                     MINIOS_USER_SHELL_ANSI_RESET_CODE);
         } else {
-            uprintf("%s%s: failed to resolve '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, cmd, pc.argv[1],
-                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            command_error("%s%s: failed to resolve '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, cmd, pc.argv[1],
+                          MINIOS_USER_SHELL_ANSI_RESET_CODE);
         }
     }
 
     static void run_curl(const ParsedCmd& pc) {
         const auto options = command::download_options(pc);
         if (!options.url) {
-            g_command_failed = true;
-            uprintf("usage: curl [-i|-I] [-o <file>] <url>\n");
+            command_error("usage: curl [-i|-I] [-o <file>] <url>\n");
             return;
         }
         char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
@@ -915,17 +911,23 @@ struct ShellActions {
             }
             save = path;
         }
-        sysinfo(MINIOS_USER_SYSINFO_HTTP_GET_OP, reinterpret_cast<uint64_t>(options.url), options.flags(),
-                reinterpret_cast<uint64_t>(save));
+        const auto result = sysinfo(MINIOS_USER_SYSINFO_HTTP_GET_OP, reinterpret_cast<uint64_t>(options.url),
+                                    options.flags(), reinterpret_cast<uint64_t>(save));
+        if (result != 0) {
+            command_error("curl: request failed\n");
+        }
     }
 
     static void run_httpd(const ParsedCmd& pc) {
         const auto port = pc.argc >= 2 ? numbers::parse_uint(pc.argv[1], 0) : command::MINIOS_ABI_HTTP_SERVER_PORT;
         if (port <= 0 || port > UINT16_MAX) {
-            uprintf("httpd: invalid port\n");
+            command_error("httpd: invalid port\n");
             return;
         }
-        sysinfo(MINIOS_USER_SYSINFO_HTTPD_OP, static_cast<uint64_t>(port));
+        const auto started = sysinfo(MINIOS_USER_SYSINFO_HTTPD_OP, static_cast<uint64_t>(port));
+        if (started != 0) {
+            command_error("httpd: cannot start server\n");
+        }
     }
 
     static void run_bpf(const ParsedCmd&) { cmd_bpf(); }
@@ -940,8 +942,8 @@ struct ShellActions {
             uprintf("%s[ush] Container '%s' completed cleanly.%s\n", MINIOS_USER_SHELL_ANSI_GREEN_CODE, name,
                     MINIOS_USER_SHELL_ANSI_RESET_CODE);
         } else {
-            uprintf("%s[ush] Container '%s' failed!%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, name,
-                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            command_error("%s[ush] Container '%s' failed!%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, name,
+                          MINIOS_USER_SHELL_ANSI_RESET_CODE);
         }
     }
 
@@ -1138,7 +1140,23 @@ bool exec_single(ParsedCmd& pc) {
         return true;
     }
     char target[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-    const auto ready = prepare_redirect(pc, target, sizeof(target));
+    const auto resolved = resolve_path(pc.redir_path, target, sizeof(target));
+    if (!resolved) {
+        return true;
+    }
+    const auto safe = Builtins::check_redirect(pc, entry->run, [&](const char* name) {
+        char operand[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
+        const auto resolved_operand = resolve_path(name, operand, sizeof(operand));
+        if (!resolved_operand) {
+            return false;
+        }
+        return distinct_targets(operand, target);
+    });
+    if (!safe) {
+        command_error("ush: conflicting or invalid redirection for %s\n", target);
+        return true;
+    }
+    const auto ready = start_redirect();
     if (!ready) {
         return true;
     }

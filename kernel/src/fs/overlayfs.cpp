@@ -628,11 +628,21 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     return static_cast<isize>(batch.count);
 }
 
+DentryRef overlay_write_name(Inode* dir, const char* name) {
+    BackingPaths paths;
+    Path upper(join(node_of(dir).upper.get(), name));
+    if (!upper) {
+        return nullptr;
+    }
+    return path_lookup(upper.get(), true);
+}
+
 const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .create = ovl_create,
                                                   .mkdir = ovl_mkdir,
                                                   .unlink = ovl_unlink,
                                                   .readdir = ovl_readdir,
+                                                  .write_name = overlay_write_name,
                                                   .destroy = destroy_overlay};
 }  // namespace
 

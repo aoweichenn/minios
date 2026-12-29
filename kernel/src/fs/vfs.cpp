@@ -646,15 +646,20 @@ DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure)
     return result;
 }
 
-Inode* lookup_inode(const char* path, FileError* failure) {
-    const auto d = path_lookup(path, false, failure);
-    if (!d) {
+namespace {
+Inode* pin_entry(const DentryRef& entry) {
+    if (!entry) {
         return nullptr;
     }
-    sync::IrqLockGuard guard(d->lifetime_lock);
-    auto* const inode = d->inode.load();
+    sync::IrqLockGuard guard(entry->lifetime_lock);
+    auto* const inode = entry->inode.load();
     inode_get_ref(inode);
     return inode;
+}
+}  // namespace
+
+Inode* lookup_inode(const char* path, FileError* failure) {
+    return pin_entry(path_lookup(path, false, failure));
 }
 
 File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
@@ -958,6 +963,22 @@ Inode* pin_file(Inode& inode) {
     return &inode;
 }
 
+// 当另一条路径直接位于本视图的上层时，还要比较即将创建的名字。
+bool separate_write_name(const DentryRef& view, const DentryRef& other) {
+    if (!view->owner_sb || view->owner_sb->upper != other->owner_sb) {
+        return true;
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> parent(pin_entry(DentryRef(view->parent)));
+    if (!parent || !parent->iops) {
+        return false;
+    }
+    if (!parent->iops->write_name) {
+        return false;
+    }
+    const auto upper = parent->iops->write_name(parent.get(), view->name);
+    return upper && upper != other.get();
+}
+
 bool unlink_name(const char* path, const Inode* expected) {
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
@@ -1025,6 +1046,27 @@ bool same_file(Inode& left, Inode& right) {
         return true;
     }
     return first->sb == second->sb && first->ino == second->ino;
+}
+
+bool distinct_targets(const char* first, const char* second) {
+    const auto left = path_lookup(first, true);
+    if (!left) {
+        return false;
+    }
+    const auto right = path_lookup(second, true);
+    if (!right || left == right.get()) {
+        return false;
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> a(pin_entry(left));
+    lib::ScopedOwner<Inode, inode_put_ref> b(pin_entry(right));
+    if (a && b) {
+        return !same_file(*a, *b);
+    }
+    const auto separate = separate_write_name(left, right);
+    if (!separate) {
+        return false;
+    }
+    return separate_write_name(right, left);
 }
 
 abi::PublishResult copy_to_path(File* source, const char* path, bool append) {

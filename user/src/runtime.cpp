@@ -21,8 +21,15 @@ extern "C" [[gnu::weak, gnu::used]] void* memcpy(void* dst, const void* src, siz
 }
 
 namespace user {
+namespace {
+constexpr int32_t MINIOS_USER_RUNTIME_STDOUT_FD = 1;
+bool write_stream(int32_t fd, const char* data, size_t bytes) {
+    return command::write_all(data, bytes, [fd](const char* chunk, uint64_t size) { return write(fd, chunk, size); });
+}
+}  // namespace
+
 bool write_stdout(const char* data, size_t bytes) {
-    return command::write_all(data, bytes, [](const char* chunk, uint64_t size) { return write(1, chunk, size); });
+    return write_stream(MINIOS_USER_RUNTIME_STDOUT_FD, data, bytes);
 }
 
 size_t ustrlen(const char* s) {
@@ -77,13 +84,14 @@ void umemset(void* dst, int32_t v, size_t n) {
 
 namespace {
 struct PrintBuf {
-    char buf[512];
+    int32_t fd;
+    char buf[512]{};
     size_t pos = 0;
     bool ok = true;
 
     void flush() {
         if (this->pos > 0) {
-            this->ok = write_stdout(this->buf, this->pos);
+            this->ok = write_stream(this->fd, this->buf, this->pos);
             this->pos = 0;
         }
     }
@@ -137,11 +145,9 @@ void uprint_int(PrintBuf& pb, int64_t val, int32_t width, char pad, bool left) {
 
 }  // namespace
 
-bool uprintf(const char* fmt, ...) {
+bool vprint_fd(int32_t fd, const char* fmt, va_list args) {
     constexpr int32_t MINIOS_USER_FORMAT_WIDTH_LIMIT = 4096;
-    PrintBuf pb{};
-    va_list args;
-    va_start(args, fmt);
+    PrintBuf pb{.fd = fd};
     for (const char* p = fmt; *p != '\0'; ++p) {
         if (*p != '%') {
             pb.emit(*p);
@@ -236,9 +242,16 @@ bool uprintf(const char* fmt, ...) {
             }
         }
     }
-    va_end(args);
     pb.flush();
     return pb.ok;
+}
+
+bool uprintf(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    const auto ok = vprint_fd(MINIOS_USER_RUNTIME_STDOUT_FD, fmt, args);
+    va_end(args);
+    return ok;
 }
 
 }  // namespace user

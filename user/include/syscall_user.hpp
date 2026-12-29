@@ -1,4 +1,5 @@
 #pragma once
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -173,6 +174,17 @@ inline int32_t mkdir(const char* path) {
     return static_cast<int32_t>(syscall3(MINIOS_USER_SYSCALL_MKDIR_NUMBER, reinterpret_cast<uint64_t>(path)));
 }
 
+// 检查重定向冲突，路径无效或无法确定也拒绝。检查不预留名字。
+[[nodiscard]] inline bool distinct_targets(const char* first, const char* second) {
+    return syscall3(abi::MINIOS_ABI_SYSCALL_DISTINCT_TARGETS_NUMBER, reinterpret_cast<uint64_t>(first),
+                    reinterpret_cast<uint64_t>(second)) == 0;
+}
+// 仅删除仍指向 fd 所持对象的名字。调用方继续持有 fd。
+[[nodiscard]] inline bool unlink_matching(const char* path, int32_t fd) {
+    return syscall3(abi::MINIOS_ABI_SYSCALL_UNLINK_MATCHING_NUMBER, reinterpret_cast<uint64_t>(path),
+                    static_cast<uint64_t>(fd)) == 0;
+}
+
 inline int32_t unlink(const char* path) {
     return static_cast<int32_t>(syscall3(MINIOS_USER_SYSCALL_UNLINK_NUMBER, reinterpret_cast<uint64_t>(path)));
 }
@@ -245,5 +257,7 @@ inline void sleep_ticks(uint64_t ticks) {
 // Minimal Buffered User-Space printf (`uprintf`, batches writes into 1 ecall!)
 // ---------------------------------------------------------------------------
 
+// 使用与 uprintf 相同的格式写到指定描述符。借用参数列表，失败返回 false，不分配。
+bool vprint_fd(int32_t fd, const char* fmt, va_list args);
 bool uprintf(const char* fmt, ...);
 }  // namespace user

@@ -38,6 +38,66 @@ constexpr char MINIOS_SHELL_TEST_DISK_PATH[] = "/mnt/copy_target";
 constexpr char MINIOS_SHELL_TEST_LARGE_PATH[] = "/tmp/copy_large";
 constexpr u8 MINIOS_SHELL_TEST_TAIL_BYTE = 0x71;
 
+void test_shell_paths() {
+    run_fixture("write /tmp/path-probe preserved");
+    run_fixture("rm /tmp/path-probe/");
+    check_old_target("/tmp/path-probe");
+    run_fixture("rm /tmp/path-probe/.");
+    check_old_target("/tmp/path-probe");
+    run_fixture("rm /tmp/missing/../path-probe");
+    check_old_target("/tmp/path-probe");
+    run_fixture("mv /tmp/path-probe /tmp/not-directory/");
+    check_old_target("/tmp/path-probe");
+    const auto unexpected = path_lookup("/tmp/not-directory");
+    KASSERT(!unexpected, "mv created regular file with trailing slash");
+    run_fixture("cd /tmp/./../tmp; cd missing/..; cp ./path-probe ../tmp/path-copy; cd /");
+    check_old_target("/tmp/path-copy");
+    run_fixture("rm /tmp/path-copy /tmp/path-probe");
+}
+
+void test_shell_diagnostics() {
+    run_fixture("write /tmp/held preserved");
+    run_fixture("cp /tmp/missing /tmp/ignored > /tmp/held");
+    check_old_target("/tmp/held");
+    run_fixture("rm /tmp/missing >> /tmp/held");
+    check_old_target("/tmp/held");
+    run_fixture("fsync /tmp/missing > /tmp/held");
+    check_old_target("/tmp/held");
+    run_fixture("touch /tmp/held/child >> /tmp/absent");
+    run_fixture("mkdir /tmp/held/child > /tmp/absent");
+    const auto unexpected = path_lookup("/tmp/absent");
+    KASSERT(!unexpected, "failed commands published a new output");
+    run_fixture("rm /tmp/held");
+}
+
+void test_shell_aliases() {
+    run_fixture("write /overlay/move-alias preserved");
+    run_fixture("mv /overlay/move-alias /upper/move-alias");
+    run_fixture("mv /upper/move-alias /overlay/move-alias");
+    check_old_target("/overlay/move-alias");
+    check_old_target("/upper/move-alias");
+    run_fixture("mv /overlay/move-alias /tmp/move-x > /upper/move-alias");
+    check_old_target("/overlay/move-alias");
+    run_fixture("mv /overlay/move-alias /tmp/move-x > /tmp/./move-x");
+    check_old_target("/overlay/move-alias");
+    const auto unexpected = path_lookup("/tmp/move-x");
+    KASSERT(!unexpected, "conflicting move created a target");
+    run_fixture("cp /overlay/move-alias /overlay/prospective >> /upper/prospective");
+    const auto upper = path_lookup("/upper/prospective");
+    KASSERT(!upper, "missing overlay/upper alias was not detected");
+    run_fixture("mv /overlay/move-alias /tmp/move-x > /tmp/separate");
+    check_old_target("/tmp/move-x");
+    const auto moved = path_lookup("/overlay/move-alias");
+    KASSERT(!moved, "independent redirection blocked move");
+    const auto linked = fs::link("/tmp/move-x", "/tmp/linked-x");
+    KASSERT(linked, "hardlink fixture");
+    run_fixture("write /tmp/move-x lost > /tmp/linked-x");
+    check_old_target("/tmp/linked-x");
+    run_fixture("cat /tmp/move-x > /tmp/move-x");
+    check_old_target("/tmp/move-x");
+    run_fixture("rm /tmp/move-x /tmp/linked-x /tmp/separate");
+}
+
 void write_two_pages(const char* path) {
     auto* const file = fs::open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
     KASSERT(file, "未创建跨页复制源");
@@ -254,6 +314,10 @@ void check_shell() {
     run_fixture("free");
     run_fixture("df");
     run_fixture("ps");
+    test_shell_paths();
+    test_shell_diagnostics();
+    test_shell_aliases();
+    lib::kprintf("[phase9] path components, alias guards and diagnostic isolation: PASS\n");
     run_fixture("write /tmp/sh_test.txt minios-shell-ok");
     run_fixture("cat /tmp/sh_test.txt");
     run_fixture(

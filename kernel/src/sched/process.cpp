@@ -109,7 +109,7 @@ void queue_process_locked(Process& process, u32 number, u32 sender) {
         process.pending.store(pending | bit);
     }
     auto& owner = *process.owner;
-    if (!process.leader_done && !(owner.signal_mask.load() & bit)) {
+    if (!process.leader_done && !(owner.signals->signal_mask.load() & bit)) {
         interrupt(owner);
         return;
     }
@@ -118,7 +118,7 @@ void queue_process_locked(Process& process, u32 number, u32 sender) {
         auto& list = process.members;
         for (auto* link = list.next; link != &list; link = link->next) {
             auto& candidate = *lib::container_of(link, &Task::member_link);
-            if (!(candidate.signal_mask.load() & bit)) {
+            if (!(candidate.signals->signal_mask.load() & bit)) {
                 interrupt(candidate);
                 return;
             }
@@ -143,11 +143,11 @@ void transition_locked(Process& p, u32 number) {
 void drop_locked(Process& p, u64 bit) {
     p.pending.store(p.pending.load() & ~bit);
     auto* const owner = p.owner;
-    owner->thread_pending.store(owner->thread_pending.load() & ~bit);
+    owner->signals->thread_pending.store(owner->signals->thread_pending.load() & ~bit);
     auto& head = p.members;
     for (auto* link = head.next; link != &head; link = link->next) {
         auto& member = *lib::container_of(link, &Task::member_link);
-        member.thread_pending.store(member.thread_pending.load() & ~bit);
+        member.signals->thread_pending.store(member.signals->thread_pending.load() & ~bit);
     }
 }
 
@@ -190,12 +190,12 @@ void post_locked(Task& target, u32 sig, bool directed, u32 sender) {
         return;
     }
     const auto bit = signal_bit(sig);
-    const auto pending = target.thread_pending.load();
+    const auto pending = target.signals->thread_pending.load();
     if (!(pending & bit)) {
-        target.thread_senders[sig - 1] = sender;
-        target.thread_pending.store(pending | bit);
+        target.signals->thread_senders[sig - 1] = sender;
+        target.signals->thread_pending.store(pending | bit);
     }
-    if (!(target.signal_mask.load() & bit)) {
+    if (!(target.signals->signal_mask.load() & bit)) {
         interrupt(target);
     }
 }
@@ -386,13 +386,13 @@ void change_action(u32 number, const SignalAction* replacement, SignalAction& pr
 
 u64 pending_signals() {
     auto& task = *current();
-    return task.thread_pending.load() | task.process->pending.load();
+    return task.signals->thread_pending.load() | task.process->pending.load();
 }
 
 static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     auto& p = *task.process;
-    const auto local = task.thread_pending.load() & wanted;
-    auto& queue = local ? task.thread_pending : p.pending;
+    const auto local = task.signals->thread_pending.load() & wanted;
+    auto& queue = local ? task.signals->thread_pending : p.pending;
     const auto ready = queue.load() & wanted;
     if (!ready) {
         return false;
@@ -400,7 +400,7 @@ static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     const auto index = static_cast<u32>(__builtin_ctzll(ready));
     const auto number = index + 1;
     queue.store(queue.load() & ~signal_bit(number));
-    out = {p.actions[index], number, local ? task.thread_senders[index] : p.senders[index], local != 0};
+    out = {p.actions[index], number, local ? task.signals->thread_senders[index] : p.senders[index], local != 0};
     return true;
 }
 
@@ -422,7 +422,7 @@ bool next_signal(Delivery& out) {
         if (task.interrupted.load()) {
             task.interrupted.store(false);
         }
-        const auto blocked = task.signal_mask.load();
+        const auto blocked = task.signals->signal_mask.load();
         if (!(pending_signals() & ~blocked)) {
             return false;
         }

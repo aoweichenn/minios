@@ -9,6 +9,7 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -128,6 +129,7 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
 
 // 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
 void release_thread(Task* task) {
+    delete task->signals;
     fs::close(task->command_output);
     proc::container::detach(*task);
     mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
@@ -707,7 +709,10 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     if (mm->linux_abi) {
         task->fd_table = proc::linux_abi::standard_files();
         task->process = new Process();
-        if (!task->fd_table || !task->process) {
+        task->signals = new ThreadSignals();
+        const auto context = task->signals && task->process;
+        if (!task->fd_table || !context) {
+            delete task->signals;
             delete task->process;
             delete task->fd_table;
             mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
@@ -751,7 +756,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     copy_name(child->name, parent->name);
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
-    child->signal_mask.store(parent->signal_mask.load());
+
     child->base_weight = parent->base_weight;
     child->weight.store(child->base_weight);
     child->slice_ticks = parent->slice_ticks;
@@ -778,12 +783,23 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         }
     }
 
+    lib::ScopedOwner<ThreadSignals> signals(parent->process ? new ThreadSignals() : nullptr);
     if (parent->process) {
+        if (!signals) {
+            if (!thread) {
+                delete child->fd_table;
+                mm::mm_destroy(child->mm);
+            }
+            delete child;
+            return nullptr;
+        }
+        child->signals = signals.get();
+        child->signals->signal_mask.store(parent->signals->signal_mask.load());
         if (thread) {
             child->process = parent->process;
         } else {
-            child->alt_stack = parent->alt_stack;
-            child->alt_size = parent->alt_size;
+            child->signals->alt_stack = parent->signals->alt_stack;
+            child->signals->alt_size = parent->signals->alt_size;
             child->process = new Process();
             if (!child->process) {
                 delete child->fd_table;
@@ -820,6 +836,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     child->command_output = parent->command_output;
     fs::file_get(child->command_output);
     child->inherited_output = child->command_output != nullptr;
+    child->signals = signals.release();
     proc::container::inherit(*child, parent);
     return child;
 }
@@ -961,8 +978,8 @@ void finish_exec() {
     }
     p.executing = nullptr;
     p.executed = true;
-    p.owner->alt_stack = 0;
-    p.owner->alt_size = 0;
+    p.owner->signals->alt_stack = 0;
+    p.owner->signals->alt_size = 0;
 }
 
 void terminate_group(i32 status) {
@@ -1188,6 +1205,7 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
 }
 
 void detail::reap_child(Task* target) {
+    delete target->signals;
     delete target->process;
     fs::close(target->command_output);
     delete target->fd_table;

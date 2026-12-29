@@ -77,17 +77,17 @@ bool valid_user_address(vaddr_t address) {
 }
 
 bool on_stack(const sched::Task& task, vaddr_t sp) {
-    return sp >= task.alt_stack && sp - task.alt_stack < task.alt_size;
+    return sp >= task.signals->alt_stack && sp - task.signals->alt_stack < task.signals->alt_size;
 }
 
 AltStack describe_stack(const sched::Task& task, vaddr_t sp) {
     i32 flags = 0;
-    if (!task.alt_size) {
+    if (!task.signals->alt_size) {
         flags = MINIOS_PROC_STACK_DISABLED_FLAG;
     } else if (on_stack(task, sp)) {
         flags = MINIOS_PROC_STACK_ACTIVE_FLAG;
     }
-    return {task.alt_stack, flags, 0, task.alt_size};
+    return {task.signals->alt_stack, flags, 0, task.signals->alt_size};
 }
 
 bool valid_stack(const AltStack& stack) {
@@ -130,8 +130,8 @@ i64 alt_stack(vaddr_t input, vaddr_t output, vaddr_t sp) {
         }
     }
     if (input) {
-        task.alt_stack = next.base;
-        task.alt_size = next.size;
+        task.signals->alt_stack = next.base;
+        task.signals->alt_size = next.size;
     }
     return 0;
 }
@@ -191,9 +191,9 @@ void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool 
         frame.info.payload[0] = delivery.sender;
     }
     auto& context = frame.context;
-    const auto current_mask = task.signal_mask.load();
-    context.mask[0] = task.signal_return.suspended ? task.signal_return.saved_mask : current_mask;
-    task.signal_return.suspended = false;
+    const auto current_mask = task.signals->signal_mask.load();
+    context.mask[0] = task.signals->signal_return.suspended ? task.signals->signal_return.saved_mask : current_mask;
+    task.signals->signal_return.suspended = false;
     context.stack = describe_stack(task, sp);
     auto& cpu = context.machine;
     memcpy(cpu.gpr, regs.regs, sizeof(cpu.gpr));
@@ -201,7 +201,7 @@ void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool 
     memcpy(cpu.fp, regs.fp, sizeof(cpu.fp));
     cpu.fcsr = regs.fcsr;
     if ((delivery.action.flags & MINIOS_PROC_SIGNAL_ALTSTACK_FLAG) && !context.stack.flags) {
-        sp = task.alt_stack + task.alt_size;
+        sp = task.signals->alt_stack + task.signals->alt_size;
     }
     if (sp < sizeof(frame)) {
         sched::exit_current(-static_cast<i32>(MINIOS_PROC_SIGNAL_SEGMENT_NUMBER));
@@ -215,7 +215,7 @@ void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool 
     if (!(delivery.action.flags & sched::MINIOS_SCHED_SIGNAL_NODEFER_FLAG)) {
         mask |= sched::signal_bit(delivery.number);
     }
-    task.signal_mask.store(mask);
+    task.signals->signal_mask.store(mask);
     regs.regs[MINIOS_PROC_SIGNAL_RETURN_REGISTER] = elf::MINIOS_PROC_ELF_SIGRETURN_PAGE;
     regs.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = sp;
     regs.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = delivery.number;
@@ -238,13 +238,13 @@ i64 restore(arch::trap::TrapFrame& regs) {
         sched::exit_current(-static_cast<i32>(MINIOS_PROC_SIGNAL_SEGMENT_NUMBER));
     }
     auto& task = *sched::current();
-    task.signal_mask.store(context.mask[0] & ~sched::MINIOS_SCHED_SIGNAL_FIXED_MASK);
+    task.signals->signal_mask.store(context.mask[0] & ~sched::MINIOS_SCHED_SIGNAL_FIXED_MASK);
     if (context.stack.flags == MINIOS_PROC_STACK_DISABLED_FLAG) {
-        task.alt_size = 0;
-        task.alt_stack = 0;
+        task.signals->alt_size = 0;
+        task.signals->alt_stack = 0;
     } else if (valid_stack(context.stack)) {
-        task.alt_stack = context.stack.base;
-        task.alt_size = context.stack.size;
+        task.signals->alt_stack = context.stack.base;
+        task.signals->alt_size = context.stack.size;
     }
     memcpy(regs.regs, saved.gpr, sizeof(regs.regs));
     regs.regs[0] = 0;
@@ -259,7 +259,7 @@ void deliver(arch::trap::TrapFrame& frame) {
     sched::Delivery delivery;
     const auto available = sched::next_signal(delivery);
     auto& task = *sched::current();
-    auto& pending = task.signal_return;
+    auto& pending = task.signals->signal_return;
     if (pending.restart) {
         pending.restart = false;
         if (!available || (delivery.action.flags & sched::MINIOS_SCHED_SIGNAL_RESTART_FLAG)) {
@@ -268,7 +268,7 @@ void deliver(arch::trap::TrapFrame& frame) {
         }
     }
     if (!available && pending.suspended) {
-        task.signal_mask.store(pending.saved_mask);
+        task.signals->signal_mask.store(pending.saved_mask);
         pending.suspended = false;
     }
     if (available) {
@@ -278,7 +278,7 @@ void deliver(arch::trap::TrapFrame& frame) {
 
 void fault(arch::trap::TrapFrame& frame, u32 number) {
     auto& task = *sched::current();
-    if (task.signal_mask.load() & sched::signal_bit(number)) {
+    if (task.signals->signal_mask.load() & sched::signal_bit(number)) {
         sched::exit_current(-static_cast<i32>(number));
     }
     sched::SignalAction handler;
@@ -306,8 +306,8 @@ static i64 suspend(vaddr_t set, u64 size) {
     }
     mask &= ~sched::MINIOS_SCHED_SIGNAL_FIXED_MASK;
     auto& task = *sched::current();
-    task.signal_return.saved_mask = task.signal_mask.exchange(mask);
-    task.signal_return.suspended = true;
+    task.signals->signal_return.saved_mask = task.signals->signal_mask.exchange(mask);
+    task.signals->signal_return.suspended = true;
     sched::sleep_until(task.process->changes,
                        [&] { return (sched::pending_signals() & ~mask) || task.io_canceled.load(); });
     return MINIOS_PROC_SIGNAL_INTERRUPTED_ERROR;
@@ -363,7 +363,7 @@ static i64 timed_wait(vaddr_t set, vaddr_t dst, vaddr_t timeout, u64 size) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
-    auto& mask = sched::current()->signal_mask;
+    auto& mask = sched::current()->signals->signal_mask;
     const auto old = mask.load();
     mask.store(old & ~wanted);
     sched::Delivery delivery;
@@ -424,7 +424,7 @@ i64 signal_call(arch::trap::TrapFrame& frame) {
             if (b != sizeof(u64)) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            const auto pending = sched::pending_signals() & sched::current()->signal_mask.load();
+            const auto pending = sched::pending_signals() & sched::current()->signals->signal_mask.load();
             const auto stored = syscall::copy_to_user(a, &pending, sizeof(pending));
             if (!stored) {
                 return MINIOS_PROC_LINUX_EFAULT_CODE;

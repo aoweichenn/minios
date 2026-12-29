@@ -23,6 +23,20 @@ constexpr u64 signal_bit(u32 number) {
 constexpr u64 MINIOS_SCHED_SIGNAL_FIXED_MASK =
     signal_bit(MINIOS_SCHED_SIGNAL_KILL_NUMBER) | signal_bit(MINIOS_SCHED_SIGNAL_STOP_NUMBER);
 
+struct ThreadSignals {
+    lib::Atomic<u64> signal_mask{0};
+    lib::Atomic<u64> thread_pending{0};
+    u32 thread_senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+    struct SignalReturn {
+        bool suspended = false;
+        u64 saved_mask = 0;
+        bool restart = false;
+        u64 argument = 0;
+    } signal_return;
+    vaddr_t alt_stack = 0;
+    usize alt_size = 0;
+};
+
 struct SignalAction {
     vaddr_t handler = 0;
     u64 flags = 0;

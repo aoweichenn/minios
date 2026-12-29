@@ -9,6 +9,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::syscall {
@@ -262,8 +263,8 @@ void dispatch(arch::trap::TrapFrame* frame) {
         const auto canceled = result == sched::MINIOS_SCHED_IO_CANCELED_ERROR && task.canceled();
         const auto interrupted = canceled || result == MINIOS_PROC_LINUX_INTERRUPTED_ERROR;
         if (interrupted && linux_abi::can_restart(nr)) {
-            task.signal_return.restart = true;
-            task.signal_return.argument = argument;
+            task.signals->signal_return.restart = true;
+            task.signals->signal_return.argument = argument;
         }
         frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] =
             static_cast<u64>(canceled ? MINIOS_PROC_LINUX_INTERRUPTED_ERROR : result);

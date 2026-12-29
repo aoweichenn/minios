@@ -59,6 +59,7 @@ enum class TaskState : u8 {
 };
 
 struct Process;
+struct ThreadSignals;
 using ThreadEntryFn = void (*)(void* arg);
 
 // Process / Kernel-Thread Control Block (analogous to Linux `struct
@@ -112,17 +113,7 @@ struct Task {
     Process* process = nullptr;  // 仅 Linux 任务。线程共享，进程最终被收割时释放。
     bool reap_ready = false;     // 在任务表锁内，切离最后一个成员的栈后才发布。
     lib::Atomic<bool> exec_canceled{false};
-    lib::Atomic<u64> signal_mask{0};
-    lib::Atomic<u64> thread_pending{0};
-    u32 thread_senders[64]{};
-    struct SignalReturn {
-        bool suspended = false;
-        u64 saved_mask = 0;
-        bool restart = false;
-        u64 argument = 0;
-    } signal_return;
-    vaddr_t alt_stack = 0;
-    usize alt_size = 0;
+    ThreadSignals* signals = nullptr;  // 仅 Linux 线程拥有，离开最后一次上下文切换后归还。
     lib::Atomic<bool> interrupted{false};
     bool canceled() const { return this->io_canceled.load() || this->interrupted.load(); }
     paddr_t pipe_page = 0;        // 仅当前线程在管道系统调用中复用，首次传输时借一页，exec 或退出时归还。

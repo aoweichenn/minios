@@ -4,6 +4,7 @@
 #include <proc/detail/linux_threads.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::linux_abi {
@@ -207,7 +208,7 @@ i64 signal_mask(u64 how, vaddr_t input, vaddr_t output, usize size) {
     if (size != sizeof(u64)) {
         return MINIOS_PROC_THREAD_EINVAL_CODE;
     }
-    auto& current = sched::current()->signal_mask;
+    auto& current = sched::current()->signals->signal_mask;
     const auto previous = current.load();
     auto next = previous;
     if (input) {

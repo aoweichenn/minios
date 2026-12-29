@@ -47,6 +47,7 @@ void inspect_dtb(paddr_t dtb_pa) {
 }  // namespace
 
 extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_top) {
+    // boot.cpp 中的 arch::init_percpu 先绑定 tp，后续陷入处理才能访问当前核。
     init::start_runtime(hartid, boot_stack_top);
     inspect_dtb(dtb_pa);
 

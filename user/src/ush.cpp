@@ -520,8 +520,12 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
         }
     }
     const auto result = copy_to_path(in, dst);
-    const auto copied = result == 0;
     close(in);
+    if (result == abi::PublishResult::MINIOS_ABI_FILE_SYNC_PENDING) {
+        uprintf("%s", command::MINIOS_ABI_SHELL_COPY_PENDING_MESSAGE);
+        return false;
+    }
+    const auto copied = result == abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE;
     if (!copied) {
         uprintf("cp: read, write or sync failed\n");
     }
@@ -578,7 +582,9 @@ bool prepare_redirect(const ParsedCmd& pc, char* target, size_t capacity) {
 void complete_redirect(const ParsedCmd& pc, const char* target, bool success) {
     const auto append = pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
     const auto saved = finish_output(success ? target : nullptr, append);
-    if (!saved) {
+    if (saved == abi::PublishResult::MINIOS_ABI_FILE_SYNC_PENDING) {
+        uprintf("%s", command::MINIOS_ABI_SHELL_REDIRECT_PENDING_MESSAGE);
+    } else if (saved != abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
         uprintf("ush: redirection failed for %s\n", target);
     }
 }
@@ -728,6 +734,24 @@ struct ShellActions {
     static void run_echo(const ParsedCmd& pc) { write_arguments(pc, 1, true, nullptr); }
 
     static void run_write(const ParsedCmd& pc) { write_arguments(pc, 2, false, pc.argv[1]); }
+
+    static void run_fsync(const ParsedCmd& pc) {
+        char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
+        const auto resolved = resolve_path(pc.argv[1], path, sizeof(path));
+        if (!resolved) {
+            return;
+        }
+        const auto file = open(path, MINIOS_USER_OPEN_RDONLY_MODE);
+        if (file < 0) {
+            uprintf("fsync: cannot open '%s'\n", path);
+            return;
+        }
+        const auto synced = fsync(file) == 0;
+        close(file);
+        if (!synced) {
+            uprintf("fsync: sync failed for '%s'\n", path);
+        }
+    }
 
     static void run_touch(const ParsedCmd& pc) {
         char dst[MINIOS_USER_SHELL_INPUT_PATH_BYTES];

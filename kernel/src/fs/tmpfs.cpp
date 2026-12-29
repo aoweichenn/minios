@@ -10,6 +10,7 @@
 #include <sync/spinlock.hpp>
 
 namespace fs {
+using enum abi::PublishResult;
 
 namespace {
 
@@ -328,7 +329,7 @@ void tmp_destroy_inode(Inode* ino) {
     delete ino;
 }
 
-bool tmp_replace(Inode* target, Inode* stage) {
+abi::PublishResult tmp_replace(Inode* target, Inode* stage) {
     auto* const current = static_cast<TmpInodeData*>(target->fs_priv);
     auto* const pending = static_cast<TmpInodeData*>(stage->fs_priv);
     sync::IrqLockGuard io(target->io_lock);
@@ -341,7 +342,7 @@ bool tmp_replace(Inode* target, Inode* stage) {
     pending->index = previous;
     target->size = stage->size;
     page_cache::invalidate_inode(target);
-    return true;
+    return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
 }
 
 // 不经过目标文件的页缓存，避免脏页回写把半份新内容发布出去。
@@ -430,32 +431,32 @@ File* open_temporary() {
     return file.release();
 }
 
-bool replace_contents(File* source, File* destination, bool append) {
+abi::PublishResult replace_contents(File* source, File* destination, bool append) {
     if (!is_regular_file(source) || !is_regular_file(destination)) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     if (source->flags & MINIOS_FS_OPEN_WRONLY_MODE) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     constexpr u32 MINIOS_FS_COPY_WRITABLE_MASK = MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_WRONLY_MODE;
     if (!(destination->flags & MINIOS_FS_COPY_WRITABLE_MASK)) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     auto* const from = source->inode;
     auto* const target = destination->inode;
     if (from->sb == target->sb && from->ino == target->ino) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     if (!target->iops || !target->iops->replace) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     lib::ScopedOwner<Inode, tmp_destroy_inode> stage(make_tmp_inode(nullptr, InodeType::MINIOS_FS_INODE_REGULAR_TYPE));
     if (!stage) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     const auto scratch = mm::buddy::alloc_kernel_pages(0, false);
     if (!scratch) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     auto* const buffer = arch::direct_ptr<u8>(scratch);
     sync::IrqLockGuard position(source->position_lock);
@@ -469,7 +470,7 @@ bool replace_contents(File* source, File* destination, bool append) {
     }
     mm::buddy::free_page(scratch);
     if (!complete || stage->size > target->max_bytes) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     return target->iops->replace(target, stage.get());
 }

@@ -10,6 +10,8 @@
 
 namespace fs::cowfs {
 
+using enum abi::PublishResult;
+
 namespace {
 
 // 数据块池最多 128 MiB，稀疏文件的逻辑长度可达 1 GiB。
@@ -467,24 +469,25 @@ bool fill_node_locked(CowFileNode* file, Inode* stage) {
     return true;
 }
 
-bool cow_replace(Inode* target, Inode* stage) {
+abi::PublishResult cow_replace(Inode* target, Inode* stage) {
     sync::IrqLockGuard guard(g_cow_lock);
     const auto* const previous = current_file_locked(*target);
     if (!previous) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     FileNodeOwner file(new CowFileNode());
     if (!file) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     file->ino = target->ino;
     memcpy(file->name, previous->name, sizeof(file->name));
 
     const auto filled = fill_node_locked(file.get(), stage);
     if (!filled) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
-    return publish_file_locked(*target, file);
+    const auto published = publish_file_locked(*target, file);
+    return published ? MINIOS_ABI_FILE_PUBLISH_COMPLETE : MINIOS_ABI_FILE_NOT_PUBLISHED;
 }
 
 bool cow_truncate(Inode* inode, u64 new_size);

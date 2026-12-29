@@ -11,6 +11,8 @@
 
 namespace fs {
 
+using enum abi::PublishResult;
+
 namespace {
 using namespace minifs;
 
@@ -1633,7 +1635,7 @@ bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage)
     return true;
 }
 
-bool mini_replace(Inode* target, Inode* stage) {
+abi::PublishResult mini_replace(Inode* target, Inode* stage) {
     sync::IrqLockGuard io(target->io_lock);
     mm::unmap_cached_pages(target);
     sync::IrqLockGuard writer(target->writeback_lock);
@@ -1641,36 +1643,39 @@ bool mini_replace(Inode* target, Inode* stage) {
     DiskInode old{};
     const auto loaded = read_disk_inode_locked(static_cast<u32>(target->ino), old);
     if (!loaded || old.ino != target->ino) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     MetadataTransaction tx;
     if (!tx) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     auto next = old;
     init_inode_extents(next);
     const auto staged = stage_blocks_locked(tx, next, stage);
     if (!staged) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     const auto freed = free_data_locked(tx, old);
     if (!freed) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     next.size = stage->size;
     next.mtime_tick = arch::timer::ticks();
     const auto saved = write_disk_inode_wal_locked(tx, next);
     if (!saved) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     const auto committed = tx.commit();
     if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
-    // 已经持久化但写回失败时仍报告失败，mv 必须保留源文件。回放后使用新版本。
+    // 提交记录已落盘，恢复只能安装新版本。提示调用方保留源并单独重试同步。
     page_cache::invalidate_inode(target);
     target->size = next.size;
-    return committed == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        return MINIOS_ABI_FILE_SYNC_PENDING;
+    }
+    return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
 }
 
 const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {

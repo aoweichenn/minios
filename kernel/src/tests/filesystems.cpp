@@ -24,6 +24,7 @@
 
 namespace tests {
 using namespace ::fs;
+using enum abi::PublishResult;
 
 static void test_vfs_limits() {
     constexpr i32 MINIOS_FS_TEST_EXPECTED_FDS = 1024;
@@ -491,7 +492,7 @@ void append_worker(void* arg) {
     KASSERT(stored == 1, "append byte");
     for (usize i = 0; i < MINIOS_TEST_APPEND_REPETITION_COUNT; ++i) {
         const auto saved = copy_to_path(source.get(), MINIOS_TEST_APPEND_TARGET_PATH, true);
-        KASSERT(saved, "concurrent append");
+        KASSERT(saved == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "concurrent append");
         sched::yield();
     }
 }
@@ -568,7 +569,7 @@ void test_cow_unlink() {
     KASSERT(trimmed, "truncate detached cow file");
     expect_text(held.get(), "o", 1);
     const auto replaced = replace_contents(replacement.get(), held.get());
-    KASSERT(replaced, "replace detached cow file");
+    KASSERT(replaced == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "replace detached cow file");
     expect_text(held.get(), "new", strlen("new"));
     write_fixture_text(held.get(), "!");
     expect_text(held.get(), "new!", strlen("new!"));
@@ -808,7 +809,7 @@ void test_staging_allocations() {
             proc::container::AllocationScope scope(&owner);
             fault->remaining = n;
             const auto copied = replace_contents(source.get(), destination.get());
-            KASSERT(!copied && !fault->remaining, "staging failure skipped");
+            KASSERT(copied == MINIOS_ABI_FILE_NOT_PUBLISHED && !fault->remaining, "staging failure skipped");
             KASSERT(!owner.kernel_bytes && owner.refs.load() == 1, "staging rollback leaked charges");
             KASSERT(source->offset == 1 && destination->offset == 1, "failed copy moved offset");
             destination->offset = 0;
@@ -818,7 +819,7 @@ void test_staging_allocations() {
         }
     }
     const auto retried = replace_contents(source.get(), destination.get());
-    KASSERT(retried, "copy retry failed");
+    KASSERT(retried == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "copy retry failed");
     destination->offset = 0;
     char data{};
     const auto got = read(destination.get(), &data, 1);

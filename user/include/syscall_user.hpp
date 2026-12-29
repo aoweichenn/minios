@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <abi/dirent.hpp>
+#include <abi/file_result.hpp>
 #include <abi/stat.hpp>
 #include <abi/syscall.hpp>
 
@@ -140,20 +141,22 @@ inline int32_t close(int32_t fd) {
     return static_cast<int32_t>(syscall3(MINIOS_USER_SYSCALL_CLOSE_NUMBER, static_cast<uint64_t>(fd)));
 }
 
-// 从偏移零开始读取 input，成功替换 output 的完整内容返回零，失败返回负值。
 // 内置命令的一次输出事务。开始后必须配对结束，空路径丢弃暂存数据。
 inline bool begin_output() {
     return syscall3(MINIOS_USER_SYSCALL_REDIRECT_NUMBER, 0) == 0;
 }
-inline bool finish_output(const char* path, bool append) {
-    return syscall3(MINIOS_USER_SYSCALL_REDIRECT_NUMBER, 1, reinterpret_cast<uint64_t>(path), append) == 0;
+[[nodiscard]] inline abi::PublishResult finish_output(const char* path, bool append) {
+    return static_cast<abi::PublishResult>(
+        syscall3(MINIOS_USER_SYSCALL_REDIRECT_NUMBER, 1, reinterpret_cast<uint64_t>(path), append));
 }
-inline int32_t copy_to_path(int32_t input, const char* path) {
-    return static_cast<int32_t>(
+
+// 仅 PUBLISH_COMPLETE 可删除源。SYNC_PENDING 时目标已经更新，保留源并重试同步。
+[[nodiscard]] inline abi::PublishResult copy_to_path(int32_t input, const char* path) {
+    return static_cast<abi::PublishResult>(
         syscall3(MINIOS_USER_SYSCALL_COPY_NUMBER, static_cast<uint64_t>(input), reinterpret_cast<uint64_t>(path)));
 }
-inline int32_t replace_contents(int32_t input, int32_t output) {
-    return static_cast<int32_t>(
+[[nodiscard]] inline abi::PublishResult replace_contents(int32_t input, int32_t output) {
+    return static_cast<abi::PublishResult>(
         syscall3(MINIOS_USER_SYSCALL_REPLACE_NUMBER, static_cast<uint64_t>(input), static_cast<uint64_t>(output)));
 }
 

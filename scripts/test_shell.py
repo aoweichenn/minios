@@ -44,9 +44,9 @@ def exercise(command):
                          b"rm /tmp/guarddir/child\rrm /tmp/guarddir\rrm /tmp/guarddst\r")
             # 用较短的新内容覆盖 MiniFS 文件，再从同一文件系统复制回 tmpfs。
             commands += (b"write /tmp/copyin small-copy\rwrite /mnt/copyout larger-old-target\r"
-                         b"cp /tmp/copyin /mnt/copyout\rcat /mnt/copyout\r"
+                         b"cp /tmp/copyin /mnt/copyout\rfsync /mnt/copyout\rcat /mnt/copyout\r"
                          b"mv /mnt/copyout /tmp/copyback\rcat /tmp/copyback\r"
-                         b"rm /tmp/copyin\rrm /tmp/copyback\r")
+                         b"rm /tmp/copyin\rrm /tmp/copyback\rfsync /tmp/copyback\rstat /tmp/copyback\r")
             commands += (b"write /tmp/input raw23\rcat /tmp/input > /tmp/input\r"
                          b"cat /tmp/input >> /tmp/input\rcat /tmp/not-here > /tmp/input\rcat /tmp/input\r"
                          b"ls /tmp/input > /tmp/listing\rcat /tmp/listing\r")
@@ -88,6 +88,10 @@ def exercise(command):
                 raise RuntimeError("无效 ELF 的失败路径异常")
             if len(re.findall(rb"\nsmall-copy\r*\n", tail)) != 2:
                 raise RuntimeError("cp 覆盖或 mv 跨文件系统复制失败")
+            if tail.count(b"fsync:") != 1 or b"fsync: cannot open '/tmp/copyback'" not in tail:
+                raise RuntimeError("fsync 对存在或缺失文件的处理错误")
+            if b"cannot stat '/tmp/copyback'" not in tail:
+                raise RuntimeError("fsync 意外重建已删除的文件")
             guard_markers = (b"rm: cannot remove '/tmp/guarddir'", b"source '/tmp/guarddir' is not a regular file",
                              b"cannot stat '/tmp/guardfile'")
             if any(marker not in tail for marker in guard_markers):

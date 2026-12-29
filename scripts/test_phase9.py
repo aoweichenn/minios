@@ -13,6 +13,8 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
     ("[phase9] io_uring SQ/CQ batch & IOSQE_IO_LINK: PASS", "io_uring SQ/CQ batch & IO_LINK"),
     ("[phase9] io_uring SQPOLL zero-syscall async I/O: PASS", "io_uring SQPOLL zero-syscall async I/O"),
     ("[phase9] Mini-eBPF Verifier (loop/uninit rejected) & Histogram VM: PASS", "Mini-eBPF Verifier & Histogram VM"),
+    ("cp/mv: destination updated, sync pending. Source kept.", "pending move warning"),
+    ("[storage] pending copy + move + append sync: PASS", "copy/append checkpoint recovery"),
     ("[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): PASS", "Shell command dispatch"),
     ("All Phases 0..9 self-checks PASSED! Shutting down via OpenSBI SRST", "Full-system clean shutdown"),
 )

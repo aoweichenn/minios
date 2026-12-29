@@ -16,6 +16,8 @@
 #include <sync/rcu.hpp>
 
 namespace fs {
+using enum abi::PublishResult;
+
 namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
 }
@@ -972,12 +974,12 @@ bool unlink(const char* path) {
     return true;
 }
 
-bool copy_to_path(File* source, const char* path, bool append) {
+abi::PublishResult copy_to_path(File* source, const char* path, bool append) {
     if (!source || !source->inode) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     if (source->inode->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     FileError error{};
     lib::ScopedOwner<File, close> destination(open_checked(path, MINIOS_FS_OPEN_RDWR_MODE, error));
@@ -985,23 +987,24 @@ bool copy_to_path(File* source, const char* path, bool append) {
         return replace_contents(source, destination.get(), append);
     }
     if (error != FileError::MINIOS_FS_ERROR_MISSING_CODE) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     // 先完成所有源读取。目录项和新内容一起提交，避免设备故障时依赖第二笔删除事务。
     lib::ScopedOwner<File, close> stage(open_temporary());
     if (!stage) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     const auto staged = replace_contents(source, stage.get());
-    if (!staged) {
-        return false;
+    if (staged != MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     lib::ScopedOwner<File, close> created(create_from_stage(path, stage->inode));
     if (created) {
-        return fsync(created.get());
+        const auto synced = fsync(created.get());
+        return synced ? MINIOS_ABI_FILE_PUBLISH_COMPLETE : MINIOS_ABI_FILE_SYNC_PENDING;
     }
     if (!append) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     // 两个追加者同时看见空名字，独占创建只允许一个成功。
     lib::ScopedOwner<File, close> existing(open(path, MINIOS_FS_OPEN_RDWR_MODE));

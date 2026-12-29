@@ -1,4 +1,6 @@
 #include <drivers/virtio_blk.hpp>
+#include <fs/journal.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -9,6 +11,7 @@
 
 namespace tests {
 using namespace ::fs;
+using enum abi::PublishResult;
 using namespace ::shell;
 
 namespace {
@@ -47,26 +50,35 @@ void write_two_pages(const char* path) {
     fs::close(file);
 }
 
+constexpr u32 MINIOS_SHELL_TEST_COPY_WRITE_LIMIT = 48;
+
 // 遍历一次新建复制从数据写入到日志清空的每个断点。故障持续到复制返回，
 // 不能依赖另一次 unlink 才保证不留下空文件。
 void test_copy_creation_failures() {
     constexpr char MINIOS_SHELL_TEST_NEW_PATH[] = "/mnt/copy_create_retry";
-    constexpr u32 MINIOS_SHELL_TEST_COPY_WRITE_LIMIT = 48;
     auto* const source = fs::open(MINIOS_SHELL_TEST_LARGE_PATH);
     auto* const mounted = fs::open("/mnt");
     KASSERT(source && mounted, "copy creation fixtures");
     bool complete = false;
+    u32 first_pending = 0;
     for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_COPY_WRITE_LIMIT; ++nth) {
         drivers::virtio_blk::set_crash_after_writes(nth);
-        complete = fs::copy_to_path(source, MINIOS_SHELL_TEST_NEW_PATH);
+        const auto result = fs::copy_to_path(source, MINIOS_SHELL_TEST_NEW_PATH);
+        const auto pending = fs::journal::pending();
         drivers::virtio_blk::clear_crash_injection();
+        KASSERT((result == MINIOS_ABI_FILE_SYNC_PENDING) == pending, "copy lost checkpoint status");
+        if (pending && !first_pending) {
+            first_pending = nth;
+        }
+        complete = result == MINIOS_ABI_FILE_PUBLISH_COMPLETE;
         const auto recovered = fs::fsync(mounted);
         KASSERT(recovered, "copy recovery");
         auto* const target = fs::open(MINIOS_SHELL_TEST_NEW_PATH);
         if (!target) {
-            KASSERT(!complete, "successful copy lost destination");
+            KASSERT(result == MINIOS_ABI_FILE_NOT_PUBLISHED, "published copy lost destination");
             continue;
         }
+        KASSERT(result != MINIOS_ABI_FILE_NOT_PUBLISHED, "durable copy reported as aborted");
         KASSERT(target->inode->size == source->inode->size, "copy published an incomplete new file");
         target->offset = mm::MINIOS_MM_PAGE_SIZE_BYTES;
         u8 byte = 0;
@@ -79,14 +91,65 @@ void test_copy_creation_failures() {
             break;
         }
     }
-    KASSERT(complete, "new copy never succeeded");
+    KASSERT(complete && first_pending, "missing new copy checkpoint coverage");
+    drivers::virtio_blk::set_crash_after_writes(first_pending);
+    run_fixture("mv /tmp/copy_large /mnt/copy_create_retry");
+    const auto pending = fs::journal::pending();
+    drivers::virtio_blk::clear_crash_injection();
+    KASSERT(pending, "move missed pending checkpoint");
+    const auto synced = fs::fsync(mounted);
+    KASSERT(synced, "move recovery");
+    auto* const retained = fs::open(MINIOS_SHELL_TEST_LARGE_PATH);
+    KASSERT(retained, "pending move removed source");
+    fs::close(retained);
+    const auto removed = fs::unlink(MINIOS_SHELL_TEST_NEW_PATH);
+    KASSERT(removed, "pending move cleanup");
     fs::close(mounted);
     fs::close(source);
+}
+
+// 追加到旧目标。提交前所有断点都必须保留原内容，提交后只能重试同步。
+void test_append_checkpoint() {
+    constexpr char MINIOS_SHELL_TEST_APPEND_PATH[] = "/mnt/append_retry";
+    constexpr char MINIOS_SHELL_TEST_APPEND_EXPECTED[] = "preserved!";
+    run_fixture("write /mnt/append_retry preserved");
+    for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_COPY_WRITE_LIMIT; ++nth) {
+        const auto started = fs::output::begin();
+        KASSERT(started, "begin append");
+        const auto written = fs::output::write("!", 1);
+        KASSERT(written, "capture append");
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        const auto result = fs::output::finish(MINIOS_SHELL_TEST_APPEND_PATH, true);
+        const auto pending = fs::journal::pending();
+        drivers::virtio_blk::clear_crash_injection();
+        if (!pending) {
+            KASSERT(result == MINIOS_ABI_FILE_NOT_PUBLISHED, "missed append checkpoint");
+            check_old_target(MINIOS_SHELL_TEST_APPEND_PATH);
+            continue;
+        }
+        KASSERT(result == MINIOS_ABI_FILE_SYNC_PENDING, "append lost checkpoint status");
+        run_fixture("fsync /mnt/append_retry");
+        KASSERT(!fs::journal::pending(), "sync did not complete checkpoint");
+        auto* const file = fs::open(MINIOS_SHELL_TEST_APPEND_PATH);
+        KASSERT(file, "pending append lost its target");
+        fs::page_cache::invalidate_inode(file->inode);
+        char bytes[sizeof(MINIOS_SHELL_TEST_APPEND_EXPECTED)]{};
+        const auto count = fs::read(file, bytes, sizeof(bytes));
+        fs::close(file);
+        KASSERT(count == static_cast<isize>(strlen(MINIOS_SHELL_TEST_APPEND_EXPECTED)), "append size mismatch");
+        KASSERT(strcmp(bytes, MINIOS_SHELL_TEST_APPEND_EXPECTED) == 0, "pending append was not applied exactly once");
+        const auto removed = fs::unlink(MINIOS_SHELL_TEST_APPEND_PATH);
+        KASSERT(removed, "append fixture cleanup");
+        return;
+    }
+    KASSERT(false, "append never reached checkpoint");
 }
 
 void test_copy_write_failure() {
     write_two_pages(MINIOS_SHELL_TEST_LARGE_PATH);
     test_copy_creation_failures();
+    test_append_checkpoint();
+    lib::kprintf("[storage] pending copy + move + append sync: PASS\n");
     // 前两次写请求分别写新数据页，第三次开始写 WAL。三个位置都尚未提交。
     constexpr u32 MINIOS_SHELL_TEST_FIRST_LOG_WRITE = 3;
     for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_FIRST_LOG_WRITE; ++nth) {
@@ -136,7 +199,7 @@ void test_copy_errors() {
     drivers::virtio_blk::fail_read_once(1);
     const auto saved = fs::copy_to_path(retained, MINIOS_SHELL_TEST_COPY_DST);
     drivers::virtio_blk::fail_read_once(0);
-    KASSERT(!saved && retained->offset == 1, "复制失败不能改变源偏移");
+    KASSERT(saved == MINIOS_ABI_FILE_NOT_PUBLISHED && retained->offset == 1, "复制失败不能改变源偏移");
     fs::close(retained);
     drivers::virtio_blk::fail_read_once(1);
     run_fixture("cp /mnt/copy_source /tmp/new_failed_copy");

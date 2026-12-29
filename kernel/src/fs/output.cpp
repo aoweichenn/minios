@@ -7,6 +7,8 @@
 #include <sched/sched.hpp>
 
 namespace fs::output {
+using enum abi::PublishResult;
+
 namespace {
 using Handle = lib::ScopedOwner<File, close>;
 
@@ -52,18 +54,18 @@ void fail() {
     }
 }
 
-bool finish(const char* path, bool append) {
+abi::PublishResult finish(const char* path, bool append) {
     auto* const task = sched::current();
     if (task->inherited_output) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     Handle stage(task->command_output);
     task->command_output = nullptr;
     if (!stage || stage->output_failed.load()) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     if (!path || stage->refcount.load() != 1) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     return copy_to_path(stage.get(), path, append);
 }

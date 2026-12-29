@@ -1,5 +1,6 @@
 #pragma once
 
+#include <abi/file_result.hpp>
 #include <abi/limits.hpp>
 #include <abi/stat.hpp>
 #include <fs/page_cache.hpp>
@@ -87,8 +88,8 @@ struct InodeOps {
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
     bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
-    // stage 是调用者独占的、已写完的临时 tmpfs 文件。仅在成功时发布新内容。
-    bool (*replace)(Inode* target, Inode* stage) = nullptr;
+    // stage 是调用者独占的、已写完的临时 tmpfs 文件。返回值区分未发布、已发布待同步和已同步。
+    abi::PublishResult (*replace)(Inode* target, Inode* stage) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
 };
@@ -316,13 +317,13 @@ isize write(File* file, const void* buf, usize len);
 bool fsync(File* file);
 // 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
 // 追加要求独占目标句柄，目标 inode 上的 VFS 写入由实现串行化。
-// 耗时及暂存空间与数据量成正比，提交前失败保留目标。
-[[nodiscard]] bool replace_contents(File* source, File* destination, bool append = false);
+// 耗时及暂存空间与数据量成正比，提交前失败保留目标。SYNC_PENDING 表示已发布，只重试同步。
+[[nodiscard]] abi::PublishResult replace_contents(File* source, File* destination, bool append = false);
 // 仅供后端发布暂存内容。stage 必须是独占的无名 tmpfs 文件，成功后可消耗其页索引。
 // 目录项和内容一起发布。失败返回空，成功由调用者 close。
 [[nodiscard]] File* create_from_stage(const char* path, Inode* stage);
-// 新目标先暂存再独占创建。提交前失败不创建名字，提交后同步失败可能已发布完整内容。
-[[nodiscard]] bool copy_to_path(File* source, const char* path, bool append = false);
+// 新目标先暂存再独占创建。提交前失败不创建名字，已发布但同步失败返回 SYNC_PENDING，禁止再次追加。
+[[nodiscard]] abi::PublishResult copy_to_path(File* source, const char* path, bool append = false);
 // 创建无目录项的可读写 tmpfs 文件。失败返回空，调用方 close 时释放暂存空间。
 [[nodiscard]] File* open_temporary();
 void close(File* file);

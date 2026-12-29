@@ -4,6 +4,8 @@
 #include <sched/sched.hpp>
 
 namespace fs {
+using enum abi::PublishResult;
+
 namespace {
 constexpr char MINIOS_FS_OVERLAY_WHITEOUT_PREFIX[] = ".wh.";
 constexpr u32 MINIOS_FS_OVERLAY_CREATE_FLAGS =
@@ -126,7 +128,7 @@ bool copy_up(Inode* inode) {
         return false;
     }
     const auto complete = replace_contents(node.backing, stage.get());
-    if (!complete) {
+    if (complete != MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
         return false;
     }
     Handle upper(create_upper(node.upper.get(), stage->inode));
@@ -198,35 +200,34 @@ bool ovl_truncate(Inode* inode, u64 size) {
     return resized;
 }
 
-bool ovl_replace(Inode* target, Inode* stage) {
+abi::PublishResult ovl_replace(Inode* target, Inode* stage) {
     BackingPaths paths;
     sync::IrqLockGuard guard(target->io_lock);
     auto& node = node_of(target);
     if (!node.copied) {
         if (!target->nlink) {
-            return false;
+            return MINIOS_ABI_FILE_NOT_PUBLISHED;
         }
         auto* const pending = create_upper(node.upper.get(), stage);
         if (!pending) {
-            return false;
+            return MINIOS_ABI_FILE_NOT_PUBLISHED;
         }
         close(node.backing);
         node.backing = pending;
         node.copied = true;
         target->size = pending->inode->size;
-        return true;
+        return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
     }
     auto* const upper = node.backing->inode;
     if (!upper->iops || !upper->iops->replace) {
-        return false;
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     sync::IrqLockGuard mutation(upper->mutation_lock);
-    const auto ok = upper->iops->replace(upper, stage);
-    if (!ok) {
-        return false;
+    const auto outcome = upper->iops->replace(upper, stage);
+    if (outcome != MINIOS_ABI_FILE_NOT_PUBLISHED) {
+        target->size = upper->size;
     }
-    target->size = upper->size;
-    return true;
+    return outcome;
 }
 
 void destroy_overlay(Inode* inode) {

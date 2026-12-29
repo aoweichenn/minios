@@ -3,6 +3,10 @@
 
 namespace command {
 constexpr uint64_t MINIOS_ABI_SHELL_COPY_BYTES = 512;
+inline constexpr char MINIOS_ABI_SHELL_COPY_PENDING_MESSAGE[] =
+    "cp/mv: destination updated, sync pending. Source kept. Retry fsync only.\n";
+inline constexpr char MINIOS_ABI_SHELL_REDIRECT_PENDING_MESSAGE[] =
+    "redirection: destination updated, sync pending. Retry fsync only.\n";
 
 // 可注入宿主机短写或失败的测试替身。write 返回本次进度，不能超过请求长度。
 // 只借用输入与回调，遇到错误或零进度返回 false，不会忙等。时间与已写入字节数成正比。

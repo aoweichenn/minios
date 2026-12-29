@@ -505,10 +505,15 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
     }
     const auto copied = fs::copy_to_path(in, dst);
     fs::close(in);
-    if (!copied) {
-        fs::output::print("cp: read, write or sync failed\n");
+    if (copied == abi::PublishResult::MINIOS_ABI_FILE_SYNC_PENDING) {
+        fs::output::print("%s", command::MINIOS_ABI_SHELL_COPY_PENDING_MESSAGE);
+        return false;
     }
-    return copied;
+    if (copied != abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
+        fs::output::print("cp: read, write or sync failed\n");
+        return false;
+    }
+    return true;
 }
 
 void cmd_help();
@@ -613,6 +618,24 @@ struct ShellActions {
     static void run_echo(const ParsedCmd& pc) { write_arguments(pc, 1, true, nullptr); }
 
     static void run_write(const ParsedCmd& pc) { write_arguments(pc, 2, false, pc.argv[1]); }
+
+    static void run_fsync(const ParsedCmd& pc) {
+        static char path[MINIOS_SHELL_INPUT_PATH_BYTES];
+        const auto resolved = resolve_path(pc.argv[1], path, sizeof(path));
+        if (!resolved) {
+            return;
+        }
+        auto* const file = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
+        if (!file) {
+            fs::output::print("fsync: cannot open '%s'\n", path);
+            return;
+        }
+        const auto synced = fs::fsync(file);
+        fs::close(file);
+        if (!synced) {
+            fs::output::print("fsync: sync failed for '%s'\n", path);
+        }
+    }
 
     static void run_touch(const ParsedCmd& pc) {
         static char dst[MINIOS_SHELL_INPUT_PATH_BYTES];
@@ -1000,7 +1023,9 @@ bool exec_single(ParsedCmd& pc) {
     entry->run(pc);
     const auto append = pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
     const auto saved = fs::output::finish(target, append);
-    if (!saved) {
+    if (saved == abi::PublishResult::MINIOS_ABI_FILE_SYNC_PENDING) {
+        lib::kprintf("%s", command::MINIOS_ABI_SHELL_REDIRECT_PENDING_MESSAGE);
+    } else if (saved != abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
         lib::kprintf("shell: redirection failed for %s\n", target);
     }
     return true;

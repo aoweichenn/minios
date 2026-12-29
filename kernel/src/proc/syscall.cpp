@@ -79,7 +79,7 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             detail::UserPath path;
             const auto loaded = path.load(a1);
             const auto saved = fs::output::finish(loaded ? path.data() : nullptr, a2 != 0);
-            return saved ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+            return static_cast<i64>(saved);
         }
         case MINIOS_PROC_SYSCALL_COPY_NUMBER: {
             auto* const input = detail::find_file(task, static_cast<i32>(a0));
@@ -92,13 +92,13 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
                 return MINIOS_PROC_CALL_FAILED_RESULT;
             }
             const auto copied = fs::copy_to_path(input, path.data());
-            return copied ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+            return static_cast<i64>(copied);
         }
         case MINIOS_PROC_SYSCALL_REPLACE_NUMBER: {
             auto* const input = detail::find_file(task, static_cast<i32>(a0));
             auto* const output = detail::find_file(task, static_cast<i32>(a1));
             const auto replaced = fs::replace_contents(input, output);
-            return replaced ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+            return static_cast<i64>(replaced);
         }
         case MINIOS_PROC_SYSCALL_FSYNC_NUMBER: {
             auto* const file = detail::find_file(task, static_cast<i32>(a0));

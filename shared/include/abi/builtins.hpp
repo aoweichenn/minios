@@ -29,6 +29,7 @@ struct Registry {
         {"hexdump", "hexdump <path>", "Hex + ASCII dump of a file (first 256 B)", 1, Actions::run_hexdump},
         {"echo", "echo <text> [>|>> file]", "Print text or write/append to a file", 0, Actions::run_echo},
         {"write", "write <path> <text>", "Write text to a file and fsync", 2, Actions::run_write},
+        {"fsync", "fsync <path>", "Retry sync without repeating a copy or append", 1, Actions::run_fsync},
         {"touch", "touch <path>", "Create empty file if not exists", 1, Actions::run_touch},
         {"mkdir", "mkdir <path>", "Create directory", 1, Actions::run_mkdir},
         {"rm", "rm <path>", "Remove file or empty directory", 1, Actions::run_rm},

@@ -15,7 +15,7 @@ constexpr usize MINIOS_PROC_DNS_HOST_BYTES = 128;
 constexpr usize MINIOS_PROC_HTTP_URL_BYTES = 256;
 constexpr u64 MINIOS_PROC_DNS_TIMEOUT_TICKS = 300;
 constexpr u64 MINIOS_PROC_PING_TIMEOUT_TICKS = 100;
-constexpr u16 MINIOS_PROC_HTTP_DEFAULT_PORT = 8088;
+
 }  // namespace
 
 i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
@@ -80,7 +80,7 @@ i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
             return net::http_get(url, show_hdr, head_only, save_ptr) ? 0 : -1;
         }
         case MINIOS_PROC_SYSINFO_HTTPD_OP: {
-            return net::start_httpd(static_cast<u16>(a1 ? a1 : MINIOS_PROC_HTTP_DEFAULT_PORT)) ? 0 : -1;
+            return net::start_httpd(static_cast<u16>(a1 ? a1 : net::MINIOS_NET_HTTP_SERVER_PORT)) ? 0 : -1;
         }
         case MINIOS_PROC_SYSINFO_BPF_GET_OP: {
             return static_cast<i64>(bpf::map_get(static_cast<u32>(a1)));

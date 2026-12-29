@@ -59,7 +59,10 @@ constexpr u64 MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS = 0x22;
 constexpr u64 MINIOS_PROC_LINUX_READ_WRITE_MASK = 3;
 constexpr i32 MINIOS_PROC_LINUX_STDOUT_FD = 1;
 constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
-constexpr usize MINIOS_PROC_LINUX_IO_BYTES = 65536;
+// RV64 的 MAX_RW_COUNT 为有符号 32 位最大值向下对齐到页边界。
+constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
+constexpr usize MINIOS_PROC_LINUX_IOV_LIMIT = 1024;
+constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
 constexpr usize MINIOS_PROC_LINUX_DIRENT_LIMIT = 64;
 
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
@@ -68,8 +71,7 @@ constexpr u64 MINIOS_PROC_LINUX_DIRECTORY_FLAG = 0x10000;
 constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
 constexpr u64 MINIOS_PROC_LINUX_CREATE_FLAG = 0x40;
 constexpr u64 MINIOS_PROC_LINUX_TRUNCATE_FLAG = 0x200;
-constexpr u64 MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK =
-    MINIOS_PROC_LINUX_ACCESS_MASK | MINIOS_PROC_LINUX_CREATE_FLAG | MINIOS_PROC_LINUX_TRUNCATE_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK = MINIOS_PROC_LINUX_CREATE_FLAG | MINIOS_PROC_LINUX_TRUNCATE_FLAG;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
 constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
 constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
@@ -104,41 +106,69 @@ struct Stat {
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
 i64 output(i32 fd, vaddr_t address, usize bytes) {
-    if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
-        return MINIOS_PROC_LINUX_EBADF_CODE;
+    const auto console = fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD;
+    fs::File* file = nullptr;
+    if (!console) {
+        auto* const table = sched::current()->fd_table;
+        if (!table || fd < MINIOS_PROC_LINUX_FIRST_FILE_FD) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        file = table->get(fd);
+        if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
     }
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
         bytes = MINIOS_PROC_LINUX_IO_BYTES;
     }
-    char buf[256];
+    char buf[512];
     usize written = 0;
     while (written < bytes) {
         const auto count = bytes - written < sizeof(buf) ? bytes - written : sizeof(buf);
-        if (!copy_from_user(buf, address + written, count)) {
+        const auto copied = copy_from_user(buf, address + written, count);
+        if (!copied) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        lib::console_write(buf, count);
-        written += count;
+        if (console) {
+            lib::console_write(buf, count);
+            written += count;
+            continue;
+        }
+        sync::IrqLockGuard guard(file->position_lock);
+        const auto sent = fs::write(file, buf, count);
+        if (sent < 0) {
+            return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
+        }
+        written += static_cast<usize>(sent);
+        if (static_cast<usize>(sent) < count) {
+            break;
+        }
     }
     return static_cast<i64>(written);
 }
 
 i64 output_vec(i32 fd, vaddr_t list, usize count) {
-    if (count > 1024) {
+    if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     i64 total = 0;
     for (usize i = 0; i < count; ++i) {
+        const auto remaining = MINIOS_PROC_LINUX_IO_BYTES - static_cast<usize>(total);
+        if (!remaining) {
+            break;
+        }
         IoVec vec{};
-        if (!copy_from_user(&vec, list + i * sizeof(vec), sizeof(vec))) {
+        const auto copied = copy_from_user(&vec, list + i * sizeof(vec), sizeof(vec));
+        if (!copied) {
             return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        const auto amount = output(fd, vec.base, vec.length);
+        const auto request = vec.length < remaining ? vec.length : remaining;
+        const auto amount = output(fd, vec.base, request);
         if (amount < 0) {
             return total ? total : amount;
         }
         total += amount;
-        if (static_cast<u64>(amount) < vec.length) {
+        if (static_cast<u64>(amount) < request) {
             break;
         }
     }
@@ -146,22 +176,46 @@ i64 output_vec(i32 fd, vaddr_t list, usize count) {
 }
 
 i64 file_read(fs::File* file, vaddr_t dst, usize count, bool send) {
-    if (!file) {
+    if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     char buf[512];
-    const auto length = count < sizeof(buf) ? count : sizeof(buf);
-    const auto amount = fs::read(file, buf, length);
-    if (amount <= 0) {
-        return amount < 0 ? MINIOS_PROC_LINUX_EIO_CODE : 0;
+    const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
+    usize received = 0;
+    while (received < limit) {
+        const auto left = limit - received;
+        const auto length = left < sizeof(buf) ? left : sizeof(buf);
+        sync::IrqLockGuard position(file->position_lock);
+        const auto saved = file->offset;
+        const auto amount = fs::read(file, buf, length);
+        if (amount < 0) {
+            return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EIO_CODE;
+        }
+        if (!amount) {
+            break;
+        }
+        const auto bytes = static_cast<usize>(amount);
+        if (send) {
+            lib::console_write(buf, bytes);
+        } else {
+            const auto stored = copy_to_user(dst + received, buf, bytes);
+            if (!stored) {
+                file->offset = saved;
+                return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        received += bytes;
+        if (bytes < length) {
+            break;
+        }
     }
-    if (send) {
-        lib::console_write(buf, static_cast<usize>(amount));
-    } else if (!copy_to_user(dst, buf, amount)) {
-        file->offset -= static_cast<u64>(amount);
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
-    return amount;
+    return static_cast<i64>(received);
 }
 
 i64 describe(const fs::Inode* inode, vaddr_t dst) {
@@ -192,7 +246,13 @@ i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address,
     if (path.data()[0] != '/') {
         return MINIOS_PROC_LINUX_ENOENT_CODE;
     }
-    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path.data()));
+    const auto mode = flags & MINIOS_PROC_LINUX_ACCESS_MASK;
+    if (mode == MINIOS_PROC_LINUX_ACCESS_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    // 只转交已实现的访问模式和 O_APPEND，避免误把 Linux 专用标志传给 VFS。
+    const auto requested = static_cast<u32>(mode | (flags & fs::MINIOS_FS_OPEN_APPEND_MASK));
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path.data(), requested));
     if (!file) {
         return MINIOS_PROC_LINUX_ENOENT_CODE;
     }
@@ -387,10 +447,17 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             [[fallthrough]];
         }
         case MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER: {
+            if (task->clear_child_tid) {
+                // 没有共享地址空间的线程和 futex 等待者。失效的用户地址不能阻止退出。
+                const u32 cleared = 0;
+                (void)copy_to_user(task->clear_child_tid, &cleared, sizeof(cleared));
+                task->clear_child_tid = 0;
+            }
             sched::exit_current(static_cast<i32>(a & MINIOS_PROC_LINUX_EXIT_MASK));
         }
         case MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER: {
-            [[fallthrough]];
+            task->clear_child_tid = a;
+            return task->visible_pid();
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
             return task->visible_pid();

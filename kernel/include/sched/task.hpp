@@ -97,6 +97,7 @@ struct Task {
     fs::File* command_output = nullptr;  // 当前任务独占的临时文件，不跨 fork 继承。
     bool output_failed = false;
     proc::PidNamespace* pid_ns = nullptr;
+    vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;
     u32 ns_ppid = 0;
     u32 backing_path_depth = 0;

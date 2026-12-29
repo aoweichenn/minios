@@ -13,6 +13,35 @@ namespace {
 constexpr uint64_t MINIOS_LAB_AUXV_PAGE_BYTES = 4096;
 constexpr uint64_t MINIOS_LAB_FD_SOFT_LIMIT = 2048;
 constexpr int32_t MINIOS_LAB_FD_DUPLICATE_START = 1024;
+// 两边的启动脚本都提供独立的空白 /tmp/linux-sample。跨过原有的 64 KiB 分段再追加一个向量。
+bool check_file_io() {
+    constexpr size_t MINIOS_LAB_FILE_HEAD_BYTES = 65537;
+    static char payload[MINIOS_LAB_FILE_HEAD_BYTES]{};
+    static char result[MINIOS_LAB_FILE_HEAD_BYTES + 1]{};
+    payload[0] = 'a';
+    payload[MINIOS_LAB_FILE_HEAD_BYTES - 1] = 'b';
+    char tail = 'c';
+    iovec parts[] = {{payload, sizeof(payload)}, {&tail, 1}};
+    const auto out = open("/tmp/linux-sample", O_WRONLY | O_APPEND);
+    if (out < 0) {
+        return false;
+    }
+    const auto written = writev(out, parts, 2);
+    const auto closed = close(out);
+    if (closed || written != static_cast<ssize_t>(sizeof(result))) {
+        return false;
+    }
+    const auto in = open("/tmp/linux-sample", O_RDONLY);
+    if (in < 0) {
+        return false;
+    }
+    const auto count = read(in, result, sizeof(result));
+    const auto released = close(in);
+    if (released || count != written) {
+        return false;
+    }
+    return memcmp(result, payload, sizeof(payload)) == 0 && result[sizeof(payload)] == tail;
+}
 }  // namespace
 
 int main() {
@@ -62,6 +91,10 @@ int main() {
     }
     if (closed != 0 || high_closed != 0) {
         return 7;
+    }
+    const auto passed = check_file_io();
+    if (!passed) {
+        return 8;
     }
     char prefix[] = "static-";
     char suffix[] = "musl\n";

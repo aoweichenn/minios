@@ -12,7 +12,10 @@ lib::Atomic<u64> g_bpf_map[MINIOS_BPF_MAP_ENTRY_LIMIT];
 }  // namespace
 
 VerifyResult verify(const Insn* prog, usize len) {
-    if (!prog || len == 0 || len > MINIOS_BPF_PROGRAM_INSN_LIMIT) {
+    if (!prog) {
+        return {false, "invalid program length"};
+    }
+    if (len == 0 || len > MINIOS_BPF_PROGRAM_INSN_LIMIT) {
         return {false, "invalid program length"};
     }
     if (prog[len - 1].op != Op::MINIOS_BPF_VM_EXIT_OPCODE) {

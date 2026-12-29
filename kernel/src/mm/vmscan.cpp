@@ -21,6 +21,8 @@ namespace mm::vmscan {
 
 namespace {
 
+constexpr usize MINIOS_MM_RLE_RUN_LIMIT = 255;
+constexpr i32 MINIOS_MM_OOM_IMMUNE_SCORE = -1000;
 constexpr usize MINIOS_MM_RMAP_HASH_BUCKETS = 128;
 constexpr usize MINIOS_MM_SWAP_SLOT_LIMIT = 4096;
 constexpr usize MINIOS_MM_SWAP_RESERVED_FRAMES = 256;  // 不可压缩页预留 1 MiB，独立于逻辑槽位数。
@@ -129,7 +131,10 @@ usize rle_compress(const u8* src, usize src_len, u8* dst, usize max_out) {
     while (i < src_len) {
         u8 val = src[i];
         usize run = 1;
-        while (i + run < src_len && src[i + run] == val && run < 255) {
+        while (run < src_len - i && run < MINIOS_MM_RLE_RUN_LIMIT) {
+            if (src[i + run] != val) {
+                break;
+            }
             ++run;
         }
         if (out + 2 > max_out) {
@@ -182,6 +187,27 @@ void free_slot_storage_locked(SwapSlot& slot) {
     }
 }
 
+bool maps_frame(const u64* pte, i32 level, paddr_t pa) {
+    if (!pte || level != 0) {
+        return false;
+    }
+    if (!(*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+        return false;
+    }
+    return sv39::pte_to_pa(*pte) == pa;
+}
+
+// 已持有 g_vmscan_lock，确认反向映射唯一后才能访问链表首项。
+bool exclusive_owner(TrackedPage* page, const MmStruct* owner) {
+    if (page->rmap_count != 1) {
+        return false;
+    }
+    if (buddy::pa_to_page(page->pa)->refcount.load() != 1) {
+        return false;
+    }
+    const auto* mapping = lib::container_of(page->rmap_list.next, &RmapEntry::page_link);
+    return mapping->mm == owner;
+}
 }  // namespace
 
 void init() {
@@ -225,7 +251,10 @@ void init() {
 }
 
 void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
-    if (!g_initialized || pa == 0 || !mm) {
+    if (!g_initialized) {
+        return;
+    }
+    if (pa == 0 || !mm) {
         return;
     }
 
@@ -272,7 +301,10 @@ void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
 }
 
 void rmap_remove(paddr_t pa, MmStruct* mm, vaddr_t va) {
-    if (!g_initialized || pa == 0 || !mm) {
+    if (!g_initialized) {
+        return;
+    }
+    if (pa == 0 || !mm) {
         return;
     }
     vaddr_t page_va = va & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
@@ -490,7 +522,7 @@ static usize age_pages(usize max_scan, bool revisit) {
             }
             i32 level = 0;
             u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-            if (pte && level == 0 && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK) && sv39::pte_to_pa(*pte) == tp->pa) {
+            if (maps_frame(pte, level, tp->pa)) {
                 if ((*pte & sv39::MINIOS_MM_PTE_ACCESSED_MASK) != 0) {
                     accessed = true;
                     *pte &= ~sv39::MINIOS_MM_PTE_ACCESSED_MASK;
@@ -543,14 +575,16 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
 
     usize max_iters = static_cast<usize>(g_inactive_pages) + 1;
     usize iters = 0;
-    while (reclaimed < target_reclaim && !g_inactive_lru.empty() && iters < max_iters) {
+    while (reclaimed < target_reclaim && iters < max_iters) {
+        if (g_inactive_lru.empty()) {
+            break;
+        }
         ++iters;
         lib::ListHead* tail = g_inactive_lru.prev;
         TrackedPage* tp = lib::container_of(tail, &TrackedPage::lru_link);
 
         // 自动换出仅限本次缺页线程独占的匿名页，不复制别的 CPU 正在写的内容。
-        if (owner && (tp->rmap_count != 1 || buddy::pa_to_page(tp->pa)->refcount.load() != 1 ||
-                      lib::container_of(tp->rmap_list.next, &RmapEntry::page_link)->mm != owner)) {
+        if (owner && !exclusive_owner(tp, owner)) {
             tp->lru_link.unlink();
             g_inactive_lru.push_front(&tp->lru_link);
             continue;
@@ -569,7 +603,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
             }
             i32 level = 0;
             u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-            if (pte && level == 0 && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK) && sv39::pte_to_pa(*pte) == tp->pa) {
+            if (maps_frame(pte, level, tp->pa)) {
                 ++valid_maps;
                 if ((*pte & sv39::MINIOS_MM_PTE_ACCESSED_MASK) != 0) {
                     accessed = true;
@@ -640,7 +674,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
             if (ent->mm->lock.try_lock_irqsave(irq)) {
                 i32 level = 0;
                 u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-                if (pte && level == 0 && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK) && sv39::pte_to_pa(*pte) == pa) {
+                if (maps_frame(pte, level, pa)) {
                     if (unmapped > 0) {
                         swap_dup_slot(static_cast<u64>(slot));
                     }
@@ -802,9 +836,16 @@ u64 oom_badness(const sched::Task* task) {
     }
     // Immune: idle, PID 1 (init), kernel threads (mm == nullptr), Zombies, or
     // oom_score_adj == -1000
-    if (task->is_idle || task->pid <= 1 || task->mm == nullptr ||
-        task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE ||
-        task->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) || task->oom_score_adj <= -1000) {
+    if (task->is_idle || task->pid <= 1) {
+        return 0;
+    }
+    if (!task->mm || task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return 0;
+    }
+    if (task->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return 0;
+    }
+    if (task->oom_score_adj <= MINIOS_MM_OOM_IMMUNE_SCORE) {
         return 0;
     }
 

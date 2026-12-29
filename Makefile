@@ -78,6 +78,7 @@ CXX_SRCS := \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/vmscan.cpp \
 	kernel/src/mm/kasan.cpp \
+	kernel/src/mm/page_fault.cpp \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \

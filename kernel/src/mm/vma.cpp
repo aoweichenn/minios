@@ -14,6 +14,21 @@
 #include <mm/vmscan.hpp>
 
 namespace mm {
+MappedInode::MappedInode(fs::Inode* inode) : inode_(inode) {
+    fs::inode_get_ref(this->inode_);
+}
+MappedInode::MappedInode(const MappedInode& other) : MappedInode(other.get()) {}
+MappedInode& MappedInode::operator=(const MappedInode& other) {
+    if (this->inode_ != other.get()) {
+        fs::inode_get_ref(other.get());
+        fs::inode_put_ref(this->inode_);
+        this->inode_ = other.get();
+    }
+    return *this;
+}
+MappedInode::~MappedInode() {
+    fs::inode_put_ref(this->inode_);
+}
 
 namespace {
 
@@ -73,6 +88,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
     }
     {
         sync::IrqLockGuard g(src->lock);
+        dst->linux_abi = src->linux_abi;
         dst->brk_start = src->brk_start;
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
@@ -99,11 +115,11 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             return nullptr;
         }
 
-        // Register rmap entries for dst's anonymous 4 KiB pages so vmscan can
-        // reverse-map both parent and child when reclaiming shared pages!
+        // Track private 4 KiB image and anonymous pages in both processes.
+        // File-cache mappings have their own storage and eviction rules.
         for (lib::ListHead* cur = dst->vmas.next; cur != &dst->vmas; cur = cur->next) {
             VmArea* dvma = lib::container_of(cur, &VmArea::link);
-            if (!(dvma->flags & MINIOS_MM_VMA_ANON_MASK)) {
+            if (dvma->flags & MINIOS_MM_VMA_FILE_MASK) {
                 continue;
             }
             for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
@@ -470,6 +486,24 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     if (!file->inode) {
         return 0;
     }
+    const auto* const ino = file->inode;
+    if (ino->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return 0;
+    }
+    if (!ino->iops || !ino->iops->read_page) {
+        return 0;
+    }
+    if (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE) {
+        return 0;
+    }
+    const auto writable = ino->iops->write_page && (file->flags & fs::MINIOS_FS_OPEN_RDWR_MODE);
+    const auto readonly_shared = shared && !writable;
+    if (readonly_shared && (prot_flags & MINIOS_MM_VMA_WRITE_MASK)) {
+        return 0;
+    }
+    if (file_offset > ino->max_bytes || length > ino->max_bytes - file_offset) {
+        return 0;
+    }
     if (file_offset != align_down_page(file_offset)) {
         return 0;
     }
@@ -479,7 +513,10 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     VmArea area{};
     area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_FILE_MASK |
                  (shared ? MINIOS_MM_VMA_SHARED_MASK : 0U);
-    area.vm_inode = file->inode;
+    if (readonly_shared) {
+        area.flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
+    }
+    area.vm_inode = MappedInode(file->inode);
     area.vm_pgoff = file_offset >> MINIOS_MM_PAGE_OFFSET_BITS;
     return map_area(mm, area, 0, length, MINIOS_MM_PAGE_SIZE_BYTES);
 }
@@ -511,6 +548,9 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
             return false;
         }
         if (area->end > covered) {
+            if ((prot & MINIOS_MM_VMA_WRITE_MASK) && (area->flags & MINIOS_MM_VMA_READONLY_SHARED_MASK)) {
+                return false;
+            }
             covered = area->end;
         }
     }

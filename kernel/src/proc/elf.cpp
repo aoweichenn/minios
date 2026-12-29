@@ -4,6 +4,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/sv39.hpp>
+#include <mm/vmscan.hpp>
 #include <proc/detail/elf_image.hpp>
 #include <proc/elf.hpp>
 
@@ -69,6 +70,10 @@ paddr_t install_zero_page(mm::MmStruct* mm, vaddr_t va, u64 flags) {
         mm::buddy::free_page(pa);
         return 0;
     }
+    // Only newly installed pages count. Overlapping segment bytes can
+    // reuse an existing page without publishing a second reverse mapping.
+    mm::vmscan::rmap_add(pa, mm, va);
+    ++mm->rss_pages;
     return pa;
 }
 bool map_segment_page(mm::MmStruct* mm, const u8* elf_data, const Elf64Phdr& segment, vaddr_t va, u64 pte_flags) {

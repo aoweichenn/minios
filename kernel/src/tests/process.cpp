@@ -101,16 +101,25 @@ void check_process() {
     mm::MmStruct* mm = mm::mm_create();
     KASSERT(mm != nullptr, "mm_create failed");
 
+    const auto before_load = mm::vmscan::stats().rmap_entries;
     elf::LoadResult loaded = elf::load(mm, _binary_user_phase5_start, elf_size);
     KASSERT(loaded.ok, "ELF64 load failed");
+    const auto tracked = mm::vmscan::stats().rmap_entries - before_load;
+    KASSERT(mm->rss_pages && tracked == mm->rss_pages, "ELF image and stack accounting");
     lib::kprintf("[phase5] ELF64 loaded (%lu bytes): entry=0x%016lx, user_sp=0x%016lx\n", static_cast<u64>(elf_size),
                  loaded.entry_pc, loaded.user_sp);
 
     sched::Task* user_task = sched::spawn_user_task("phase5_user", mm, loaded.entry_pc, loaded.user_sp);
     KASSERT(user_task != nullptr, "spawn_user_task failed");
 
-    while (user_task->state != sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE ||
-           user_task->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+    for (;;) {
+        {
+            sync::IrqLockGuard guard(user_task->state_lock);
+            const auto zombie = user_task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE;
+            if (zombie && !user_task->on_cpu.load()) {
+                break;
+            }
+        }
         sched::yield();
     }
     u64 parent_demand = user_task->mm->demand_faults;

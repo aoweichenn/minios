@@ -17,7 +17,7 @@ namespace {
 
 // I/O 期间不保留 VmArea 指针。重新加锁后按文件、权限、页偏移复核当前映射。
 struct FileMapping {
-    fs::Inode* inode;
+    MappedInode inode;
     u64 page_index;
     u32 flags;
 
@@ -70,7 +70,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
 }
 
 bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write) {
-    auto* const page = fs::page_cache::get_page(mapping.inode, mapping.page_index);
+    auto* const page = fs::page_cache::get_page(mapping.inode.get(), mapping.page_index);
     if (!page) {
         return false;
     }
@@ -249,7 +249,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
             }
             return resolve_cow_locked(mm, page_va, pte, level);
         }
-        if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode) {
+        if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
             return map_anonymous_locked(mm, page_va, vma);
         }
         mapping = FileMapping::capture(*vma, page_va);

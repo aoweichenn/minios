@@ -468,8 +468,11 @@ static usize age_pages(usize max_scan, bool revisit) {
 
     usize limit = (max_scan < g_active_pages) ? max_scan : static_cast<usize>(g_active_pages);
     usize scanned = 0;
-    while (scanned < limit && !g_active_lru.empty()) {
-        auto* const tail = revisit ? g_active_lru.next : g_active_lru.prev;
+    auto* cursor = revisit ? g_active_lru.next : g_active_lru.prev;
+    while (scanned < limit && cursor != &g_active_lru) {
+        auto* const tail = cursor;
+        // Save the next candidate before rotating the current page to the head.
+        cursor = revisit ? cursor->next : cursor->prev;
         TrackedPage* tp = lib::container_of(tail, &TrackedPage::lru_link);
         ++scanned;
 
@@ -628,31 +631,32 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
         paddr_t pa = tp->pa;
 
         while (!tp->rmap_list.empty()) {
-            lib::ListHead* rn = tp->rmap_list.pop_front();
-            RmapEntry* ent = lib::container_of(rn, &RmapEntry::page_link);
-            if (g_rmap_entries > 0) {
-                --g_rmap_entries;
-            }
-
+            auto* const ent = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link);
             bool irq = false;
-            if (ent->mm->lock.try_lock_irqsave(irq)) {
-                i32 level = 0;
-                u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
-                if (maps_frame(pte, level, pa)) {
-                    if (unmapped > 0) {
-                        swap_dup_slot(static_cast<u64>(slot));
-                    }
-                    *pte = swap_pte;
-                    if (ent->mm->rss_pages > 0) {
-                        --ent->mm->rss_pages;
-                    }
-                    ++ent->mm->swap_pages;
-                    arch::smp::tlb_shootdown_mask(ent->mm->cpu_mask, ent->va, mm::MINIOS_MM_PAGE_SIZE_BYTES);
-                    buddy::put_page(pa);
-                    ++unmapped;
-                }
-                ent->mm->lock.unlock_irqrestore(irq);
+            const auto locked = ent->mm->lock.try_lock_irqsave(irq);
+            if (!locked) {
+                // Keep this mapping and the unvisited suffix for a later scan.
+                break;
             }
+            ent->page_link.unlink();
+            --tp->rmap_count;
+            --g_rmap_entries;
+            i32 level = 0;
+            u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
+            if (maps_frame(pte, level, pa)) {
+                if (unmapped > 0) {
+                    swap_dup_slot(static_cast<u64>(slot));
+                }
+                *pte = swap_pte;
+                if (ent->mm->rss_pages > 0) {
+                    --ent->mm->rss_pages;
+                }
+                ++ent->mm->swap_pages;
+                arch::smp::tlb_shootdown_mask(ent->mm->cpu_mask, ent->va, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+                buddy::put_page(pa);
+                ++unmapped;
+            }
+            ent->mm->lock.unlock_irqrestore(irq);
             delete ent;
         }
 
@@ -660,9 +664,15 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
             swap_free_slot(static_cast<u64>(slot));
         } else {
             ++g_swap_outs;
+        }
+        if (!tp->rmap_list.empty()) {
+            tp->lru_link.unlink();
+            g_inactive_lru.push_front(&tp->lru_link);
+            continue;
+        }
+        if (unmapped != 0) {
             ++reclaimed;
         }
-
         unlink_tracked_locked(tp);
         delete tp;
     }
@@ -699,8 +709,13 @@ usize reclaim_pages(usize target_pages) {
 
 static void reclaim_worker(void*) {
     for (;;) {
-        sched::sleep_until(g_reclaim_wait, []() { return g_reclaim_requested.load(); });
-        g_reclaim_requested.store(false);
+        // Consume the request atomically. Any notification after this point
+        // stays pending for the next pass, including while this worker runs.
+        const auto requested = g_reclaim_requested.exchange(false);
+        if (!requested) {
+            sched::sleep_until(g_reclaim_wait, []() { return g_reclaim_requested.load(); });
+            continue;
+        }
         // 单次唤醒的总预算有上限，全部被引用或写回失败时立即休眠。
         for (usize pass = 0; pass < 8 && buddy::stats().free_pages < g_wmark_high; ++pass) {
             const auto count = reclaim_files(MINIOS_MM_RECLAIM_BATCH_PAGES);
@@ -732,7 +747,8 @@ bool prepare_user_page() {
     if (free >= g_wmark_low) {
         return true;
     }
-    if (!g_reclaim_requested.exchange(true)) {
+    const auto requested = g_reclaim_requested.exchange(true);
+    if (!requested) {
         g_reclaim_wait.wake_all();
     }
     if (free > g_wmark_min) {

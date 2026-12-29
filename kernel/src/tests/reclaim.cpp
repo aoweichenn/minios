@@ -253,6 +253,17 @@ void check_file_mappings() {
 
     MmStruct* fmm = mm_create();
     KASSERT(fmm != nullptr, "create file mapping fixture");
+    auto* const reader = fs::open(fpath, fs::MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(reader, "open read-only mapping fixture");
+    const auto readonly = mm_mmap_file(fmm, reader, 0, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK, true);
+    KASSERT(readonly, "map read-only shared file");
+    fs::close(reader);
+    const auto upgraded =
+        mm_mprotect(fmm, readonly, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(!upgraded, "mprotect must respect shared file access mode");
+    const auto dropped = mm_munmap(fmm, readonly, MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(dropped, "release read-only shared mapping");
+    const auto baseline = rf->inode->refcount.load();
     vaddr_t shared_va =
         mm_mmap_file(fmm, rf, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK,
                      /*shared=*/true);
@@ -261,6 +272,7 @@ void check_file_mappings() {
                      /*shared=*/false);
     KASSERT(shared_va != 0 && priv_va != 0, "deep-mm: mm_mmap_file failed");
 
+    KASSERT(rf->inode->refcount.load() == baseline + 2, "file mappings must retain inode");
     // Fault shared mapping & verify zero-copy read from Page Cache
     const auto shared_loaded = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(shared_loaded, "deep-mm: shared file mmap fault failed");
@@ -298,9 +310,11 @@ void check_file_mappings() {
 
     check_inherited_mappings(fmm, shared_va, shared_pa, priv_va, priv_rw_pa);
     check_file_split(fmm, rf);
+    const auto removed = fs::unlink(fpath);
+    KASSERT(removed, "unlink mapped file");
     mm_destroy(fmm);
+    KASSERT(rf->inode->refcount.load() == 1, "split and cloned mappings must release inode");
     fs::close(rf);
-    fs::unlink(fpath);
     lib::kprintf(
         "[deep-mm] B2 File-Backed mmap (MAP_SHARED zero-copy + "
         "MAP_PRIVATE COW): PASS\n");

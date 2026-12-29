@@ -29,8 +29,25 @@ constexpr u32 MINIOS_MM_VMA_WRITE_MASK = 1U << 1;
 constexpr u32 MINIOS_MM_VMA_EXEC_MASK = 1U << 2;
 constexpr u32 MINIOS_MM_VMA_ANON_MASK = 1U << 3;
 constexpr u32 MINIOS_MM_VMA_SHARED_MASK = 1U << 4;
-constexpr u32 MINIOS_MM_VMA_HUGEPAGE_MASK = 1U << 5;  // 2 MiB Sv39 megapage mapping
-constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;      // File-backed Page Cache zero-copy mmap
+constexpr u32 MINIOS_MM_VMA_HUGEPAGE_MASK = 1U << 5;         // 2 MiB Sv39 megapage mapping
+constexpr u32 MINIOS_MM_VMA_READONLY_SHARED_MASK = 1U << 7;  // File access ceiling preserved by mprotect.
+constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;             // File-backed Page Cache zero-copy mmap
+
+// 复制或拆分文件映射时各持一个 inode 引用。最后一个引用释放时可能回收磁盘块。
+// 复制不分配内存。修改已发布映射时由地址空间锁保护。
+class MappedInode {
+public:
+    MappedInode() = default;
+    explicit MappedInode(fs::Inode* inode);
+    MappedInode(const MappedInode& other);
+    MappedInode& operator=(const MappedInode& other);
+    ~MappedInode();
+    fs::Inode* get() const { return this->inode_; }
+    bool operator==(const MappedInode&) const = default;
+
+private:
+    fs::Inode* inode_ = nullptr;
+};
 
 // Virtual Memory Area (analogous to Linux `struct vm_area_struct`)
 struct VmArea {
@@ -40,8 +57,8 @@ struct VmArea {
     vaddr_t start = 0;  // Page-aligned inclusive
     vaddr_t end = 0;    // Page-aligned exclusive
     u32 flags = 0;
-    fs::Inode* vm_inode = nullptr;  // Backing VFS inode (when VM_FILE is set)
-    u64 vm_pgoff = 0;               // Page offset within file (4 KiB units)
+    MappedInode vm_inode{};  // Backing VFS inode (when VM_FILE is set)
+    u64 vm_pgoff = 0;        // Page offset within file (4 KiB units)
     lib::ListHead link{};
 };
 

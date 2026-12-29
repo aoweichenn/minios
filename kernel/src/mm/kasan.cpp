@@ -155,7 +155,11 @@ void* alloc(usize size) {
     if (size == 0) {
         size = 1;
     }
-    usize total = sizeof(KasanHeader) + MINIOS_MM_KASAN_REDZONE_BYTES + size + MINIOS_MM_KASAN_REDZONE_BYTES;
+    constexpr usize MINIOS_MM_KASAN_METADATA_BYTES = sizeof(KasanHeader) + 2 * MINIOS_MM_KASAN_REDZONE_BYTES;
+    if (size > UINT32_MAX || size > SIZE_MAX - MINIOS_MM_KASAN_METADATA_BYTES) {
+        return nullptr;
+    }
+    const auto total = MINIOS_MM_KASAN_METADATA_BYTES + size;
     void* raw = slub::kmalloc(total);
     if (!raw) {
         return nullptr;

@@ -166,20 +166,26 @@ static void test_unlink_directory_rules() {
     constexpr char MINIOS_FS_TEST_DIR_PATH[] = "/tmp/review_dir_rule";
     constexpr char MINIOS_FS_TEST_CHILD_PATH[] = "/tmp/review_dir_rule/child";
     constexpr char MINIOS_FS_TEST_CHILD_TEXT[] = "kept";
-    KASSERT(mkdir(MINIOS_FS_TEST_DIR_PATH), "create directory rule fixture");
+    const auto created = mkdir(MINIOS_FS_TEST_DIR_PATH);
+    KASSERT(created, "create directory rule fixture");
     File* child = open(MINIOS_FS_TEST_CHILD_PATH,
                        MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
     KASSERT(child != nullptr, "create directory child");
-    KASSERT(write(child, MINIOS_FS_TEST_CHILD_TEXT, strlen(MINIOS_FS_TEST_CHILD_TEXT)) ==
-                static_cast<isize>(strlen(MINIOS_FS_TEST_CHILD_TEXT)),
-            "write directory child");
+    const auto written = write(child, MINIOS_FS_TEST_CHILD_TEXT, strlen(MINIOS_FS_TEST_CHILD_TEXT));
+    KASSERT(written == static_cast<isize>(strlen(MINIOS_FS_TEST_CHILD_TEXT)), "write directory child");
     close(child);
-    KASSERT(!unlink(MINIOS_FS_TEST_DIR_PATH), "non-empty directory must not unlink");
-    KASSERT(path_lookup(MINIOS_FS_TEST_DIR_PATH) != nullptr, "directory kept after rejected unlink");
-    KASSERT(path_lookup(MINIOS_FS_TEST_CHILD_PATH) != nullptr, "child kept after rejected unlink");
-    KASSERT(unlink(MINIOS_FS_TEST_CHILD_PATH), "remove directory child");
-    KASSERT(unlink(MINIOS_FS_TEST_DIR_PATH), "remove empty directory");
-    KASSERT(path_lookup(MINIOS_FS_TEST_DIR_PATH) == nullptr, "directory removed after unlink");
+    const auto removed_nonempty = unlink(MINIOS_FS_TEST_DIR_PATH);
+    KASSERT(!removed_nonempty, "non-empty directory must not unlink");
+    const auto kept_parent = path_lookup(MINIOS_FS_TEST_DIR_PATH);
+    KASSERT(kept_parent != nullptr, "directory kept after rejected unlink");
+    const auto kept_child = path_lookup(MINIOS_FS_TEST_CHILD_PATH);
+    KASSERT(kept_child != nullptr, "child kept after rejected unlink");
+    const auto removed_child = unlink(MINIOS_FS_TEST_CHILD_PATH);
+    KASSERT(removed_child, "remove directory child");
+    const auto removed_parent = unlink(MINIOS_FS_TEST_DIR_PATH);
+    KASSERT(removed_parent, "remove empty directory");
+    const auto remaining = path_lookup(MINIOS_FS_TEST_DIR_PATH);
+    KASSERT(remaining == nullptr, "directory removed after unlink");
     lib::kprintf("[storage] unlink directory rules: PASS\n");
 }
 
@@ -192,10 +198,13 @@ static void test_tmpfs_reclaim() {
                           MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
         KASSERT(file != nullptr, "create recycle file");
         const u8 value = MINIOS_FS_TEST_RECYCLE_BYTE;
-        KASSERT(write(file, &value, 1) == 1, "write recycle file");
-        KASSERT(fsync(file), "sync recycle file");
+        const auto written = write(file, &value, 1);
+        KASSERT(written == 1, "write recycle file");
+        const auto synced = fsync(file);
+        KASSERT(synced, "sync recycle file");
         close(file);
-        KASSERT(unlink(MINIOS_FS_TEST_RECYCLE_PATH), "unlink recycle file");
+        const auto removed = unlink(MINIOS_FS_TEST_RECYCLE_PATH);
+        KASSERT(removed, "unlink recycle file");
     };
     round();
     page_cache::shrink_lru(0);

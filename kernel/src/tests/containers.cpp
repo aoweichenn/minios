@@ -80,6 +80,16 @@ void leave_private_file(void*) {
     const auto synced = fs::fsync(file);
     fs::close(file);
     KASSERT(written == 1 && synced, "private write");
+    const auto created = fs::mkdir("/nested");
+    KASSERT(created, "private mkdir");
+    auto* const nested = fs::open("/nested/child", MINIOS_TEST_CONTAINER_CREATE_FLAGS);
+    KASSERT(nested, "private nested child");
+    fs::close(nested);
+    const auto early = fs::unlink("/nested");
+    KASSERT(!early, "removed nonempty private directory");
+    const auto removed = fs::unlink("/nested/child");
+    const auto empty = fs::unlink("/nested");
+    KASSERT(removed && empty, "private directory cleanup");
 }
 
 void check_private_mounts() {

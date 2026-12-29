@@ -618,13 +618,17 @@ static DentryRef walk_path(const char* path, bool allow_negative, FileError& err
     return cur;
 }
 
-DentryRef path_lookup(const char* path, bool allow_negative) {
+DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure) {
     FileError error{};
-    return walk_path(path, allow_negative, error);
+    auto result = walk_path(path, allow_negative, error);
+    if (!result && failure) {
+        *failure = error;
+    }
+    return result;
 }
 
-Inode* lookup_inode(const char* path) {
-    const auto d = path_lookup(path);
+Inode* lookup_inode(const char* path, FileError* failure) {
+    const auto d = path_lookup(path, false, failure);
     if (!d) {
         return nullptr;
     }
@@ -945,9 +949,13 @@ bool copy_to_path(File* source, const char* path, bool append) {
     if (source->inode->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return false;
     }
-    lib::ScopedOwner<File, close> destination(open(path, MINIOS_FS_OPEN_RDWR_MODE));
+    FileError error{};
+    lib::ScopedOwner<File, close> destination(open_checked(path, MINIOS_FS_OPEN_RDWR_MODE, error));
     if (destination) {
         return replace_contents(source, destination.get(), append);
+    }
+    if (error != FileError::MINIOS_FS_ERROR_MISSING_CODE) {
+        return false;
     }
     // 先完成所有源读取。目录项和新内容一起提交，避免设备故障时依赖第二笔删除事务。
     lib::ScopedOwner<File, close> stage(open_temporary());

@@ -264,7 +264,8 @@ bool mount(const char* mountpoint, Superblock* sb);
 Dentry* root_dentry();
 
 // 路径解析成功返回持有引用的名字。查找失败返回空，允许负项时仅最后一级可以不存在。
-DentryRef path_lookup(const char* path, bool allow_negative = false);
+// 可选错误码只在失败时写入，调用者必须区分缺失和内存或后端出错。
+DentryRef path_lookup(const char* path, bool allow_negative = false, FileError* failure = nullptr);
 
 // 借用路径，成功由调用方 close，失败提供负错误码。锁和分配开销随路径及后端变化。
 [[nodiscard]] File* open_checked(const char* path, u32 flags, FileError& error);
@@ -275,7 +276,7 @@ File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 空指针无操作。在目录树和打开文件以外，文件映射和异步 I/O 也必须持有引用。
 // 与 path_lookup 同样遍历路径，缓存未命中可能分配。成功返回一个
 // 独立引用，调用者用 inode_put_ref 释放。不存在或后端失败时返回空。
-[[nodiscard]] Inode* lookup_inode(const char* path);
+[[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr);
 void inode_get_ref(Inode* inode);
 void inode_put_ref(Inode* inode);
 void file_get(File* f);

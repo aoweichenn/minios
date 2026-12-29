@@ -246,10 +246,14 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative) {
             return nullptr;
         }
         g_misses.fetch_add(1);
-        lib::ScopedOwner<Dentry> pending(d ? nullptr : new Dentry());
-        if (!d && !pending) {
-            return nullptr;
+        Dentry* fresh = nullptr;
+        if (!d) {
+            fresh = new Dentry();
+            if (!fresh) {
+                return nullptr;
+            }
         }
+        lib::ScopedOwner<Dentry> pending(fresh);
         const auto result = dir->iops->lookup(dir, name);
         if (result.failed) {
             return nullptr;

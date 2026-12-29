@@ -729,15 +729,18 @@ void check_filesystems() {
     File* pm = open("/proc/meminfo", MINIOS_FS_OPEN_RDONLY_MODE);
     KASSERT(pm != nullptr, "open /proc/meminfo failed");
     char pbuf[512]{};
-    isize pn = read(pm, pbuf, sizeof(pbuf) - 1);
+    // 只比较读取的字节数，整块缓冲区都能用于接收数据。
+    const auto pn = read(pm, pbuf, sizeof(pbuf));
     KASSERT(pm->priv, "procfs did not keep a snapshot");
     const auto end = read(pm, pbuf, 1);
     KASSERT(end == 0, "procfs snapshot should have stable EOF");
     pm->offset = 0;
     const auto prefix = read(pm, pbuf, 1);
+    KASSERT(prefix == 1, "procfs first byte");
     const auto* const snapshot = pm->priv;
-    const auto tail = read(pm, pbuf + 1, sizeof(pbuf) - 1);
-    KASSERT(prefix == 1 && tail > 0, "procfs short reads");
+    const auto used = static_cast<usize>(prefix);
+    const auto tail = read(pm, pbuf + used, sizeof(pbuf) - used);
+    KASSERT(tail == pn - prefix, "procfs short reads");
     KASSERT(pm->priv == snapshot, "procfs snapshot switched between chunks");
     close(pm);
     KASSERT(pn > 20, "/proc/meminfo empty");

@@ -4,6 +4,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -31,19 +32,18 @@ inline u64 align_down_mega(u64 v) {
 }  // namespace
 
 MmStruct* mm_create() {
-    auto* mm = new MmStruct();
+    lib::ScopedOwner<MmStruct> mm(new MmStruct());
     if (!mm) {
         return nullptr;
     }
     mm->page_table = sv39::create_user_page_table();
     if (!mm->page_table) {
-        delete mm;
         return nullptr;
     }
     mm->vmas.init();
     mm->brk_start = MINIOS_MM_USER_HEAP_BASE;
     mm->brk = MINIOS_MM_USER_HEAP_BASE;
-    return mm;
+    return mm.release();
 }
 
 void mm_destroy(MmStruct* mm) {
@@ -67,7 +67,7 @@ void mm_destroy(MmStruct* mm) {
 }
 
 MmStruct* mm_clone_cow(MmStruct* src) {
-    MmStruct* dst = mm_create();
+    lib::ScopedOwner<MmStruct, mm_destroy> dst(mm_create());
     if (!dst) {
         return nullptr;
     }
@@ -83,7 +83,6 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             VmArea* svma = lib::container_of(cur, &VmArea::link);
             auto* dvma = new VmArea();
             if (!dvma) {
-                mm_destroy(dst);
                 return nullptr;
             }
             dvma->start = svma->start;
@@ -97,7 +96,6 @@ MmStruct* mm_clone_cow(MmStruct* src) {
 
         // Clone Sv39 page table mappings with Copy-on-Write!
         if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
-            mm_destroy(dst);
             return nullptr;
         }
 
@@ -108,13 +106,16 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             if (!(dvma->flags & MINIOS_MM_VMA_ANON_MASK)) {
                 continue;
             }
-            for (auto va = dvma->start; (va = sv39::next_populated(dst->page_table, va, dvma->end)) < dvma->end;
-                 va += MINIOS_MM_PAGE_SIZE_BYTES) {
+            for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
+                va = sv39::next_populated(dst->page_table, va, dvma->end);
+                if (va >= dvma->end) {
+                    break;
+                }
                 i32 level = 0;
                 u64* pte = sv39::lookup_pte_raw(dst->page_table, va, &level);
                 const auto base_page = pte && level == 0;
                 if (base_page && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
-                    vmscan::rmap_add(sv39::pte_to_pa(*pte), dst, va);
+                    vmscan::rmap_add(sv39::pte_to_pa(*pte), dst.get(), va);
                 }
             }
         }
@@ -123,7 +124,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
     // Targeted TLB shootdown using parent's mm_cpumask (only interrupts CPUs
     // that actually ran `src`!)
     arch::smp::tlb_shootdown_mask(src->cpu_mask);
-    return dst;
+    return dst.release();
 }
 
 namespace {

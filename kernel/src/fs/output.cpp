@@ -41,7 +41,6 @@ bool begin() {
     if (task->command_output) {
         return false;
     }
-    task->output_failed = false;
     task->command_output = open_temporary();
     return task->command_output != nullptr;
 }
@@ -49,18 +48,21 @@ bool begin() {
 void fail() {
     auto* const task = sched::current();
     if (task->command_output) {
-        task->output_failed = true;
+        task->command_output->output_failed.store(true);
     }
 }
 
 bool finish(const char* path, bool append) {
     auto* const task = sched::current();
-    Handle stage(task->command_output);
-    task->command_output = nullptr;
-    if (!stage || task->output_failed) {
+    if (task->inherited_output) {
         return false;
     }
-    if (!path) {
+    Handle stage(task->command_output);
+    task->command_output = nullptr;
+    if (!stage || stage->output_failed.load()) {
+        return false;
+    }
+    if (!path || stage->refcount.load() != 1) {
         return false;
     }
     return copy_to_path(stage.get(), path, append);
@@ -72,13 +74,15 @@ bool write(const char* data, usize bytes) {
         lib::console_write(data, bytes);
         return true;
     }
-    if (task->output_failed) {
+    if (task->command_output->output_failed.load()) {
         return false;
     }
     const auto sent = command::write_all(data, bytes, [&](const char* chunk, usize size) {
         return fs::write(task->command_output, chunk, size);
     });
-    task->output_failed = !sent;
+    if (!sent) {
+        fail();
+    }
     return sent;
 }
 

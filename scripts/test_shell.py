@@ -50,11 +50,21 @@ def exercise(command):
             commands += (b"write /tmp/input raw23\rcat /tmp/input > /tmp/input\r"
                          b"cat /tmp/input >> /tmp/input\rcat /tmp/not-here > /tmp/input\rcat /tmp/input\r"
                          b"ls /tmp/input > /tmp/listing\rcat /tmp/listing\r")
+            commands += (b"hello capture-first > /tmp/execout\rhello capture-last >> /tmp/execout\r"
+                         b"echo start-capture\rcat /tmp/execout\recho end-capture\r"
+                         b"write /tmp/bad-elf bogus\r/tmp/bad-elf > /tmp/execout\rcat /tmp/execout\r")
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
             output.extend(tail)
             prompt = output.index(b"root@minios")
+            captured = re.search(rb"\nstart-capture\r*\n(.*?)\nend-capture\r*\n", tail, re.S)
+            if not captured:
+                raise RuntimeError("无法定位重定向内容")
+            for arg in (b"capture-first", b"capture-last"):
+                line = b"argv[1] = '" + arg + b"'"
+                if line not in captured[1] or tail.count(line) != 2:
+                    raise RuntimeError("外部命令重定向、追加或 exec 失败回滚错误")
             expected = (b"usage: head", b"invalid or overlong path")
             if any(marker not in tail for marker in expected):
                 raise RuntimeError("参数或路径失败没有按约定返回")

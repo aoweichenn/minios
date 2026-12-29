@@ -543,6 +543,26 @@ void cmd_bpf() {
     }
 }
 
+bool prepare_redirect(const ParsedCmd& pc, char* target, size_t capacity) {
+    const auto resolved = resolve_path(pc.redir_path, target, capacity);
+    if (!resolved) {
+        return false;
+    }
+    const auto started = begin_output();
+    if (!started) {
+        uprintf("ush: cannot prepare redirection\n");
+    }
+    return started;
+}
+
+void complete_redirect(const ParsedCmd& pc, const char* target, bool success) {
+    const auto append = pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
+    const auto saved = finish_output(success ? target : nullptr, append);
+    if (!saved) {
+        uprintf("ush: redirection failed for %s\n", target);
+    }
+}
+
 // Launch external U-Mode ELF64 binary via real fork() + execve() + wait()!
 bool try_exec_external(ParsedCmd& pc) {
     char cand[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
@@ -570,8 +590,18 @@ bool try_exec_external(ParsedCmd& pc) {
         return false;
     }
 
-    int64_t pid = fork();
+    char target[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
+    if (pc.redir_path) {
+        const auto ready = prepare_redirect(pc, target, sizeof(target));
+        if (!ready) {
+            return true;
+        }
+    }
+    const auto pid = fork();
     if (pid < 0) {
+        if (pc.redir_path) {
+            complete_redirect(pc, target, false);
+        }
         uprintf("%sush: fork() failed%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return true;
     }
@@ -584,7 +614,10 @@ bool try_exec_external(ParsedCmd& pc) {
     }
 
     // Parent U-Mode Shell waits for child process to finish
-    int64_t code = wait(pid);
+    const auto code = wait(pid);
+    if (pc.redir_path) {
+        complete_redirect(pc, target, code == 0);
+    }
     if (code == -11) {
         uprintf(
             "%s[ush] Process pid=%ld terminated by SIGSEGV (-11) — kernel "
@@ -1041,11 +1074,8 @@ bool exec_single(ParsedCmd& pc) {
     const auto* cmd = pc.argv[0];
     const auto* entry = Builtins::find(cmd);
     if (!entry) {
-        if (pc.redir_path) {
-            uprintf("ush: redirection requires a builtin\n");
-            return true;
-        }
-        if (try_exec_external(pc)) {
+        const auto handled = try_exec_external(pc);
+        if (handled) {
             return true;
         }
         uprintf("%sush: %s: command not found%s (type 'help' or press Tab)\n", MINIOS_USER_SHELL_ANSI_RED_CODE, cmd,
@@ -1064,24 +1094,15 @@ bool exec_single(ParsedCmd& pc) {
         return true;
     }
     char target[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-    const auto resolved = resolve_path(pc.redir_path, target, sizeof(target));
-    if (!resolved) {
-        return true;
-    }
-    const auto started = begin_output();
-    if (!started) {
-        uprintf("ush: cannot prepare redirection\n");
+    const auto ready = prepare_redirect(pc, target, sizeof(target));
+    if (!ready) {
         return true;
     }
     g_command_failed = false;
     g_redirected = true;
     entry->run(pc);
     g_redirected = false;
-    const auto append = pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
-    const auto saved = finish_output(g_command_failed ? nullptr : target, append);
-    if (!saved) {
-        uprintf("ush: redirection failed for %s\n", target);
-    }
+    complete_redirect(pc, target, !g_command_failed);
     return true;
 }
 

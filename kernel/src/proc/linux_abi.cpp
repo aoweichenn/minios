@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/ecall.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -105,6 +106,14 @@ struct Stat {
 };
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
+bool send_console(i32 fd, const char* buffer, usize bytes) {
+    if (fd == MINIOS_PROC_LINUX_STDOUT_FD) {
+        return fs::output::write(buffer, bytes);
+    }
+    lib::console_write(buffer, bytes);
+    return true;
+}
+
 i64 output(i32 fd, vaddr_t address, usize bytes) {
     const auto console = fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD;
     fs::File* file = nullptr;
@@ -130,7 +139,10 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         if (console) {
-            lib::console_write(buf, count);
+            const auto sent = send_console(fd, buf, count);
+            if (!sent) {
+                return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
+            }
             written += count;
             continue;
         }
@@ -175,7 +187,7 @@ i64 output_vec(i32 fd, vaddr_t list, usize count) {
     return total;
 }
 
-i64 file_read(fs::File* file, vaddr_t dst, usize count, bool send) {
+i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
     if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
@@ -201,8 +213,12 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, bool send) {
             break;
         }
         const auto bytes = static_cast<usize>(amount);
-        if (send) {
-            lib::console_write(buf, bytes);
+        if (output_fd) {
+            const auto sent = send_console(output_fd, buf, bytes);
+            if (!sent) {
+                file->offset = saved;
+                return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EIO_CODE;
+            }
         } else {
             const auto stored = copy_to_user(dst + received, buf, bytes);
             if (!stored) {
@@ -416,7 +432,7 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return read_directory(lookup(a), b, c);
         }
         case MINIOS_PROC_LINUX_READ_NUMBER: {
-            return file_read(lookup(a), b, c, false);
+            return file_read(lookup(a), b, c, 0);
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
             return output(fd, b, c);
@@ -431,7 +447,7 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             if (c) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            return file_read(lookup(b), 0, d, true);
+            return file_read(lookup(b), 0, d, fd);
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
             if (!ensure_files(*task)) {

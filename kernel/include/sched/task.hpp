@@ -97,8 +97,8 @@ struct Task {
     // User-space resources (Phase 5 & Phase 6) & Container isolation (Topic C3)
     mm::MmStruct* mm = nullptr;
     fs::FdTable* fd_table = nullptr;
-    fs::File* command_output = nullptr;  // 当前任务独占的临时文件，不跨 fork 继承。
-    bool output_failed = false;
+    fs::File* command_output = nullptr;  // 跨 fork 和 exec 共享，最后一个持有者释放。
+    bool inherited_output = false;
     proc::PidNamespace* pid_ns = nullptr;
     vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;

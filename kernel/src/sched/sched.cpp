@@ -627,6 +627,9 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     child->rq_link.init();
     child->all_link.init();
     child->sleep_link.init();
+    child->command_output = parent->command_output;
+    fs::file_get(child->command_output);
+    child->inherited_output = child->command_output != nullptr;
     proc::container::inherit(*child, parent);
 
     {

@@ -169,6 +169,7 @@ struct File {
     lib::Atomic<u32> refcount{1};
     const FileOps* fops = nullptr;
     void* priv = nullptr;
+    lib::Atomic<bool> output_failed{false};  // 子进程写入失败后父进程必须丢弃暂存内容。
     // Sequential readahead window state (Topic A4)
     u64 ra_last_page = ~0ULL;
     u32 ra_window = 0;

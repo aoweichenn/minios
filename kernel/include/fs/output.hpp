@@ -2,8 +2,8 @@
 #include <lib/types.hpp>
 
 namespace fs::output {
-// 在当前任务中暂存一条内置命令的标准输出。单任务独占，可分配临时文件和数据页。
-// 不嵌套。结束时提交完整内容，传空路径则丢弃。追加采用读改写，调用方排除并发写。
+// 为命令暂存标准输出，分配无名文件及数据页。fork 继承，写失败对全部持有者可见。
+// 不嵌套。仅发起者可在回收子进程后提交。传空路径、尚有写者或写入失败时丢弃。
 [[nodiscard]] bool begin();
 [[nodiscard]] bool finish(const char* path, bool append);
 bool active();

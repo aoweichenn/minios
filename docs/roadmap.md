@@ -43,7 +43,7 @@
 - [x] **Phase 7：网络协议栈与 BSD Socket**
   - **实现内容**：极简 VirtIO-Net 薄壳驱动、类 Linux `sk_buff` 零拷贝缓冲区、Ethernet / ARP / IPv4 / ICMP (`ping` 通宿主机)、UDP、核心 TCP 状态机（三次握手/滑动窗口/超时重传/四次挥手）、BSD Socket 接入 VFS `FileOps`。
   - **对应 Linux 源码**：`include/linux/skbuff.h`、`net/ipv4/ip_input.c`、`net/ipv4/tcp_input.c`、`net/socket.c`。
-- [x] **Phase 8：高并发事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
+- [x] **Phase 8：事件驱动 I/O — `pipe` + `epoll` (LT & ET)**
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
 - [ ] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
@@ -66,19 +66,19 @@
 - [x] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
   - `lowerdir` + `upperdir` + Copy-Up + Whiteout（Docker 镜像分层底层原理）；Page Cache 预读窗口与 `O_DIRECT` 绕过缓存对比。
 
-### 专题 B：现代内存管理深水区
+### 专题 B：内存回收与缺页实验
 - [ ] **B1. 反向映射 (`rmap`) + 双链表 LRU 页面回收 (`kswapd`) + Swap & OOM Killer**（前置：Phase 5 + 6B | 对标 `mm/vmscan.c`, `mm/rmap.c`, `mm/oom_kill.c`）
 - [ ] **B2. Sv39 2MiB 大页 (HugePage) + 批量跨核 TLB Shootdown**（前置：Phase 2 + 5 | 对标 `mm/huge_memory.c`, `arch/riscv/mm/tlbflush.c`）
 - [ ] **B3. 内核级内存安全检测器（迷你 KASAN / SLUB Redzone & Poisoning）**（前置：Phase 2 | 对标 `mm/slub.c`, `mm/kasan/`）
 
 ### 专题 C：多核高并发、调度与容器隔离深水区
-- [ ] **C1. 完整 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
+- [ ] **C1. 教学版 EEVDF 调度器（Linux 6.6+）+ 优先级继承锁 (PI Mutex)**（前置：Phase 4 | 对标 `kernel/sched/fair.c`, `kernel/locking/rtmutex.c`）
 - [ ] **C2. MCS 队列自旋锁 + `percpu_counter` + 无锁 MPMC Ring + 4 核争用 Benchmark**（前置：Phase 3 | 对标 `kernel/locking/qspinlock.c`, `lib/percpu_counter.c`）
-- [ ] **C3. 轻量级容器内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
+- [ ] **C3. 容器机制演示内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
 - [x] **D1. TCP 拥塞控制（慢启动/Reno）+ `sendfile()` 零拷贝发送**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
-- [ ] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 零系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
+- [ ] **D2. `io_uring` 进阶：固定缓冲区 (`REGISTER_BUFFERS`) + SQPOLL 减少提交系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`）
 - [ ] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`）
 
 ### 专题 E：真 Linux 双轨源码对照实验室

@@ -1,4 +1,4 @@
-# Phase 8 深度解析：高并发事件驱动 I/O（`pipe` + `epoll` LT/ET + `sendfile` 零拷贝）
+# Phase 8 深度解析：事件驱动 I/O（`pipe` + `epoll` LT/ET + `sendfile` 零拷贝）
 
 > **Git 分支**：`phase-8` | **验收命令**：`make test-p8`
 
@@ -30,8 +30,8 @@
 
 ---
 
-## 二、零拷贝 `sendfile()` 打通“存储 × 内存 × 网络”
+## 二、绕过用户缓冲区的 `sendfile()` 打通“存储 × 内存 × 网络”
 
-[epoll.cpp](../../kernel/src/fs/epoll.cpp) 中的 `fs::sendfile(out_sock, in_file, &off, count)` 直接通过 `page_cache::get_page(in_file->inode, page_idx)` 拿到 VFS Page Cache 的 4 KiB 物理页指针，零拷贝直接喂给 `out_sock->fops->write()` 装入 `SkBuff` 发出——完全跳过用户态缓冲与多余内核拷贝（正是 Nginx / Kafka 高吞吐的内核秘诀）。
+[epoll.cpp](../../kernel/src/fs/epoll.cpp) 的 `fs::sendfile` 从页缓存借用页面，在归还页面之前把指针与长度交给输出文件的 `write` 操作。这样绕过用户态中转缓冲区。网络协议栈构造发送包时仍可能复制数据，实际发送量以写入返回值为准。
 
 - **Linux 对照**：`fs/eventpoll.c` (`ep_poll_callback`, `ep_send_events`)、`fs/pipe.c`、`fs/splice.c`。

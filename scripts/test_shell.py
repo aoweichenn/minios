@@ -31,7 +31,7 @@ def exercise(command):
                 output.extend(chunk)
             # 同时跨过旧的 63 字节分量和 256 字节路径限制，验证写入和读取。
             name = b"/tmp/" + b"x" * 255
-            commands = b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
+            commands = b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
@@ -40,6 +40,8 @@ def exercise(command):
                 raise RuntimeError("execve 参数传递失败")
             if b"not a valid RISC-V ELF64" not in output or not re.search(rb"\nafter-exec\r*\n", output):
                 raise RuntimeError("无效 ELF 的失败路径异常")
+            if not re.search(rb"\nq;ok\r*\n", output) or b"invalid command" not in output:
+                raise RuntimeError("分号引号或缺失重定向目标检查失败")
             if not re.search(rb"\nlong-ok\r*\n", output):
                 raise RuntimeError("255 字节长名称读写失败")
             if vm.returncode or b"[KERNEL PANIC]" in output or not re.search(rb"\nuart-ok\r*\n", output):

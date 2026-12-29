@@ -104,6 +104,7 @@ CXX_SRCS := \
 	kernel/src/net/dns_http.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
+	shared/src/command.cpp \
 	shared/src/path.cpp \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/boot.cpp \
@@ -145,6 +146,10 @@ endif
 USER_SRCS := user/src/phase5_test.cpp user/src/ush.cpp user/src/hello.cpp user/src/crash.cpp user/src/runtime.cpp
 USER_ELFS := $(BUILD_DIR)/user_phase5.elf $(BUILD_DIR)/user_ush.elf $(BUILD_DIR)/user_hello.elf $(BUILD_DIR)/user_crash.elf
 
+$(BUILD_DIR)/user_command.o: shared/src/command.cpp shared/include/abi/command.hpp shared/include/abi/limits.hpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/user_path.o: shared/src/path.cpp shared/include/abi/path.hpp shared/include/abi/limits.hpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
@@ -155,7 +160,7 @@ $(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp 
 
 # phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
-$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp $(BUILD_DIR)/user_path.o
+$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
 $(BUILD_DIR)/user_hello.elf: user/src/hello.cpp
 $(BUILD_DIR)/user_crash.elf: user/src/crash.cpp
 $(USER_ELFS): $(BUILD_DIR)/user_%.elf: $(BUILD_DIR)/user_runtime.o user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp user/src/user.ld Makefile

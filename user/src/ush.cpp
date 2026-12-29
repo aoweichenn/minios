@@ -1,3 +1,4 @@
+#include <abi/command.hpp>
 #include <abi/path.hpp>
 #include <syscall_user.hpp>
 
@@ -26,7 +27,6 @@ constexpr const char* MINIOS_USER_SHELL_ANSI_CYAN_CODE = "\033[1;36m";
 constexpr size_t MINIOS_USER_SHELL_INPUT_LINE_BYTES = abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES;
 constexpr size_t MINIOS_USER_SHELL_INPUT_PATH_BYTES = abi::MINIOS_ABI_FILE_PATH_BYTES;
 constexpr size_t MINIOS_USER_SHELL_HISTORY_ENTRY_LIMIT = 32;
-constexpr size_t MINIOS_USER_SHELL_INPUT_ARG_LIMIT = abi::MINIOS_ABI_EXEC_ARG_LIMIT;
 constexpr size_t MINIOS_USER_SHELL_INPUT_COMPLETION_LIMIT = 64;
 
 char g_cwd[MINIOS_USER_SHELL_INPUT_PATH_BYTES] = "/";
@@ -212,8 +212,11 @@ bool comp_has_name(size_t count, const char* name) {
 
 void handle_tab_complete() {
     size_t tok_start = g_cursor;
-    while (tok_start > 0 && g_line[tok_start - 1] != ' ' && g_line[tok_start - 1] != '\t' &&
-           g_line[tok_start - 1] != ';') {
+    while (tok_start > 0) {
+        const auto previous = g_line[tok_start - 1];
+        if (command::is_space(previous) || previous == ';') {
+            break;
+        }
         --tok_start;
     }
 
@@ -346,128 +349,13 @@ void handle_tab_complete() {
 // Command Parser (Quotes, >, >> Redirection)
 // ===========================================================================
 
-struct ParsedCmd {
-    char* argv[MINIOS_USER_SHELL_INPUT_ARG_LIMIT];
-    int32_t argc = 0;
-    const char* redir_path = nullptr;
-    bool redir_append = false;
-};
-
-void parse_single_cmd(char* seg, ParsedCmd& out) {
-    out.argc = 0;
-    out.redir_path = nullptr;
-    out.redir_append = false;
-
-    char* p = seg;
-    bool next_is_redir = false;
-    while (*p != '\0') {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-            ++p;
-        }
-        if (*p == '\0') {
-            break;
-        }
-
-        if (*p == '>') {
-            ++p;
-            out.redir_append = (*p == '>');
-            if (out.redir_append) {
-                ++p;
-            }
-            next_is_redir = true;
-            continue;
-        }
-
-        char* start = p;
-        char* dst = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '>') {
-            if (*p == '"' || *p == '\'') {
-                char q = *p++;
-                while (*p != '\0' && *p != q) {
-                    *dst++ = *p++;
-                }
-                if (*p == q) {
-                    ++p;
-                }
-            } else {
-                *dst++ = *p++;
-            }
-        }
-        bool hit_redir = (*p == '>');
-        if (*p != '\0' && !hit_redir) {
-            ++p;
-        }
-        *dst = '\0';
-
-        if (next_is_redir) {
-            out.redir_path = start;
-            next_is_redir = false;
-        } else if (out.argc < static_cast<int32_t>(MINIOS_USER_SHELL_INPUT_ARG_LIMIT)) {
-            out.argv[out.argc++] = start;
-        }
-
-        if (hit_redir && dst == p) {
-            ++p;
-            out.redir_append = (*p == '>');
-            if (out.redir_append) {
-                ++p;
-            }
-            next_is_redir = true;
-        }
-    }
-}
+using command::parse_ipv4;
+using command::parse_uint;
+using command::ParsedCmd;
 
 // ===========================================================================
 // Built-in Commands (all via U-Mode ecall syscalls!)
 // ===========================================================================
-
-bool parse_ipv4(const char* s, uint32_t& out_ip) {
-    uint32_t octs[4]{};
-    size_t idx = 0;
-    uint32_t val = 0;
-    bool has_digit = false;
-    for (size_t i = 0;; ++i) {
-        char c = s[i];
-        if (c >= '0' && c <= '9') {
-            val = val * 10 + static_cast<uint32_t>(c - '0');
-            if (val > 255) {
-                return false;
-            }
-            has_digit = true;
-        } else if (c == '.' || c == '\0') {
-            if (!has_digit || idx >= 4) {
-                return false;
-            }
-            octs[idx++] = val;
-            val = 0;
-            has_digit = false;
-            if (c == '\0') {
-                break;
-            }
-        } else {
-            return false;
-        }
-    }
-    if (idx != 4) {
-        return false;
-    }
-    out_ip = (octs[0] << 24) | (octs[1] << 16) | (octs[2] << 8) | octs[3];
-    return true;
-}
-
-int32_t parse_uint(const char* s, int32_t fallback) {
-    if (!s || !s[0]) {
-        return fallback;
-    }
-    int32_t v = 0;
-    for (size_t i = 0; s[i] != '\0'; ++i) {
-        if (s[i] < '0' || s[i] > '9') {
-            return fallback;
-        }
-        v = v * 10 + (s[i] - '0');
-    }
-    return v > 0 ? v : fallback;
-}
 
 void cmd_ls(const char* raw_path, bool long_fmt) {
     char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
@@ -903,8 +791,10 @@ bool exec_single(ParsedCmd& pc) {
         if (pc.redir_path != nullptr) {
             char dst[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
             resolve_path(pc.redir_path, dst, sizeof(dst));
-            uint32_t flags = MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK |
-                             (pc.redir_append ? MINIOS_USER_OPEN_APPEND_MASK : MINIOS_USER_OPEN_TRUNCATE_MASK);
+            uint32_t flags =
+                MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK |
+                (pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND ? MINIOS_USER_OPEN_APPEND_MASK
+                                                                                      : MINIOS_USER_OPEN_TRUNCATE_MASK);
             int32_t fd = open(dst, flags);
             if (fd < 0) {
                 uprintf("%secho: cannot open '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
@@ -1141,34 +1031,29 @@ bool exec_single(ParsedCmd& pc) {
 
 bool exec_line(const char* raw_line) {
     char buf[MINIOS_USER_SHELL_INPUT_LINE_BYTES];
-    ustrncpy(buf, raw_line, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-
-    char* p = buf;
-    while (*p != '\0') {
-        char* seg = p;
-        bool in_sq = false, in_dq = false;
-        while (*p != '\0') {
-            if (*p == '\'' && !in_dq) {
-                in_sq = !in_sq;
-            } else if (*p == '"' && !in_sq) {
-                in_dq = !in_dq;
-            } else if (*p == ';' && !in_sq && !in_dq) {
-                break;
-            }
-            ++p;
+    const auto bytes = ustrlen(raw_line);
+    if (bytes >= sizeof(buf)) {
+        uprintf("shell: line too long\n");
+        return true;
+    }
+    // 复制完整行及末尾零字节，分词时保留原行供历史记录使用。
+    umemcpy(buf, raw_line, bytes + 1);
+    command::Reader reader(buf);
+    ParsedCmd pc;
+    for (;;) {
+        const auto status = reader.next(pc);
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_END) {
+            return true;
         }
-        if (*p == ';') {
-            *p++ = '\0';
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_INVALID) {
+            uprintf("shell: invalid command\n");
+            return true;
         }
-
-        ParsedCmd pc{};
-        parse_single_cmd(seg, pc);
-        if (!exec_single(pc)) {
+        const auto keep_running = exec_single(pc);
+        if (!keep_running) {
             return false;
         }
     }
-    return true;
 }
 
 }  // namespace

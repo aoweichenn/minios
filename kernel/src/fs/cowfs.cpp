@@ -89,14 +89,21 @@ i32 alloc_block_locked(const void* init_data = nullptr) {
     return -1;
 }
 
+bool live_block_locked(i32 blk) {
+    if (blk < 0 || blk >= static_cast<i32>(MINIOS_FS_COWFS_BLOCK_LIMIT)) {
+        return false;
+    }
+    return g_blocks[blk].refcount > 0;
+}
+
 void get_block_locked(i32 blk) {
-    if (blk >= 0 && blk < static_cast<i32>(MINIOS_FS_COWFS_BLOCK_LIMIT) && g_blocks[blk].refcount > 0) {
+    if (live_block_locked(blk)) {
         ++g_blocks[blk].refcount;
     }
 }
 
 void put_block_locked(i32 blk) {
-    if (blk < 0 || blk >= static_cast<i32>(MINIOS_FS_COWFS_BLOCK_LIMIT) || g_blocks[blk].refcount == 0) {
+    if (!live_block_locked(blk)) {
         return;
     }
     if (--g_blocks[blk].refcount == 0) {
@@ -238,7 +245,13 @@ i32 find_file_by_ino_locked(const CowRoot* root, u64 ino) {
 // ---------------------------------------------------------------------------
 
 isize cow_file_read(File* file, void* buf, usize len) {
-    if (!file || !file->inode || !buf) {
+    if (!file) {
+        return -1;
+    }
+    if (!file->inode) {
+        return -1;
+    }
+    if (!buf) {
         return -1;
     }
     sync::IrqLockGuard g(g_cow_lock);
@@ -283,7 +296,13 @@ isize cow_file_read(File* file, void* buf, usize len) {
 }
 
 isize cow_file_write(File* file, const void* buf, usize len) {
-    if (!file || !file->inode || !buf) {
+    if (!file) {
+        return -1;
+    }
+    if (!file->inode) {
+        return -1;
+    }
+    if (!buf) {
         return -1;
     }
     if (len == 0) {
@@ -545,8 +564,13 @@ bool reflink(const char* src_name, const char* dst_name) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* old_root = active_root_locked();
     i32 src_idx = find_file_idx_locked(old_root, src_name);
-    if (src_idx < 0 || find_file_idx_locked(old_root, dst_name) >= 0 ||
-        old_root->num_files >= MINIOS_FS_COWFS_ROOT_FILE_LIMIT) {
+    if (src_idx < 0) {
+        return false;
+    }
+    if (find_file_idx_locked(old_root, dst_name) >= 0) {
+        return false;
+    }
+    if (old_root->num_files >= MINIOS_FS_COWFS_ROOT_FILE_LIMIT) {
         return false;
     }
 
@@ -589,7 +613,13 @@ bool rollback_snapshot(const char* snap_name) {
 }
 
 isize read_snapshot_file(const char* snap_name, const char* file_name, void* buf, usize len, u64 offset) {
-    if (!snap_name || !file_name || !buf) {
+    if (!snap_name) {
+        return -1;
+    }
+    if (!file_name) {
+        return -1;
+    }
+    if (!buf) {
         return -1;
     }
     sync::IrqLockGuard g(g_cow_lock);

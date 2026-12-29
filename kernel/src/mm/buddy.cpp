@@ -140,8 +140,8 @@ void init(const MemoryLayout& layout, paddr_t kernel_end_pa) {
     g_index.init(layout.ram, plan);
     g_total_pages = layout.ram.size_bytes() >> MINIOS_MM_PAGE_OFFSET_BITS;
     g_metadata_bytes = plan.metadata_bytes;
-    for (usize i = 0; i < plan.available.count; ++i) {
-        admit_range(plan.available.ranges[i]);
+    for (const auto range : plan.available) {
+        admit_range(range);
     }
     KASSERT(g_free_pages == g_managed_pages, "initial Buddy balance");
 }

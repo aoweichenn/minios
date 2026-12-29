@@ -17,6 +17,7 @@ from qemu_test import qemu_command
 MINIOS_TEST_LINUX_CASE_LIST = (
     ("raw", "/raw", "raw-rv64", 37),
     ("musl", "/musl", "static-musl", 0),
+    ("exit_group", "/musl exit-group", "exit-group", 23),
     ("echo", "/busybox echo busybox-echo", "busybox-echo", 0),
     ("cat", "/busybox cat /tmp/abi/input", "busybox-cat", 0),
     ("ls", "/busybox ls -1 --color=never /tmp/abi", "input", 0),
@@ -99,11 +100,16 @@ def main():
         raise RuntimeError(f"Linux 参考输出异常 {linux!r}，见 {build}/linux.log")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", "LINUX_TEST=1", "build"], check=True)
     with tempfile.TemporaryDirectory() as directory:
-        disk = Path(directory) / "disk.img"
-        create_disk(disk)
-        actual = boot(qemu_command(build / "kernel.elf", disk), build / "minios.log")
-    if actual != linux:
-        raise RuntimeError(f"minios 与 Linux 输出或退出码不同 {actual!r}，见 {build}/minios.log")
+        for cpus in (1, 4, 8):
+            disk = Path(directory) / f"disk-{cpus}.img"
+            create_disk(disk)
+            command = qemu_command(build / "kernel.elf", disk)
+            command[command.index("-smp") + 1] = str(cpus)
+            log = build / ("minios.log" if cpus == 4 else f"minios-{cpus}.log")
+            actual = boot(command, log)
+            if actual != linux:
+                raise RuntimeError(f"minios 与 Linux 输出或退出码不同 {actual!r}，见 {log}")
+            print(f"[OK] {cpus} CPUs, {len(actual)} Linux ABI cases")
     for key, output, code in actual:
         print(f"[OK] Linux = minios {key} stdout={output!r} exit={code}")
 

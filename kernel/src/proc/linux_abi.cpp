@@ -8,6 +8,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/sv39.hpp>
+#include <proc/detail/linux_threads.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
 #include <proc/linux_abi.hpp>
@@ -34,6 +35,13 @@ constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_NUMBER = 93;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
+constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
+constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
+constexpr u64 MINIOS_PROC_LINUX_SIGMASK_NUMBER = 135;
+constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
+constexpr u64 MINIOS_PROC_LINUX_MPROTECT_NUMBER = 226;
+constexpr u64 MINIOS_PROC_LINUX_STACK_FLAG = 0x20000;
 constexpr u64 MINIOS_PROC_LINUX_GETPID_NUMBER = 172;
 constexpr u64 MINIOS_PROC_LINUX_GETPPID_NUMBER = 173;
 constexpr u64 MINIOS_PROC_LINUX_GETUID_NUMBER = 174;
@@ -112,15 +120,19 @@ bool send_console(i32 fd, const char* buffer, usize bytes) {
     return true;
 }
 
+using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
+FileRef lookup(u64 number) {
+    auto* const table = sched::current()->fd_table;
+    if (!table || number > INT32_MAX) {
+        return FileRef(nullptr);
+    }
+    return FileRef(table->acquire(static_cast<i32>(number)));
+}
+
 i64 output(i32 fd, vaddr_t address, usize bytes) {
     const auto console = fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD;
-    fs::File* file = nullptr;
+    const auto file = lookup(static_cast<u64>(fd));
     if (!console) {
-        auto* const table = sched::current()->fd_table;
-        if (!table || fd < MINIOS_PROC_LINUX_FIRST_FILE_FD) {
-            return MINIOS_PROC_LINUX_EBADF_CODE;
-        }
-        file = table->get(fd);
         if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
             return MINIOS_PROC_LINUX_EBADF_CODE;
         }
@@ -145,7 +157,7 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
             continue;
         }
         sync::IrqLockGuard guard(file->position_lock);
-        const auto sent = fs::write(file, buf, count);
+        const auto sent = fs::write(file.get(), buf, count);
         if (sent < 0) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
         }
@@ -364,26 +376,21 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
     const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
-    const auto lookup = [&](u64 number) -> fs::File* {
-        if (!task->fd_table || number > INT32_MAX) {
-            return nullptr;
-        }
-        return task->fd_table->get(static_cast<i32>(number));
-    };
     switch (nr) {
         case MINIOS_PROC_LINUX_FCNTL_NUMBER: {
-            auto* const file = lookup(a);
+            const auto file = lookup(a);
             if (!file) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
             }
             if (b != 0 || c >= task->fd_table->limit()) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            fs::file_get(file);
-            const auto dest = task->fd_table->alloc_fd_from(
-                file, c < MINIOS_PROC_LINUX_FIRST_FILE_FD ? MINIOS_PROC_LINUX_FIRST_FILE_FD : static_cast<i32>(c));
+            fs::file_get(file.get());
+            const auto dest = task->fd_table->alloc_fd_from(file.get(), c < MINIOS_PROC_LINUX_FIRST_FILE_FD
+                                                                            ? MINIOS_PROC_LINUX_FIRST_FILE_FD
+                                                                            : static_cast<i32>(c));
             if (dest < 0) {
-                fs::file_put(file);
+                fs::file_put(file.get());
                 return MINIOS_PROC_LINUX_EMFILE_CODE;
             }
             return dest;
@@ -405,18 +412,18 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
         }
         case MINIOS_PROC_LINUX_LSEEK_NUMBER: {
-            auto* const file = lookup(a);
+            const auto file = lookup(a);
             if (!file) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
             }
-            const auto offset = fs::seek(file, static_cast<i64>(b), static_cast<i32>(c));
+            const auto offset = fs::seek(file.get(), static_cast<i64>(b), static_cast<i32>(c));
             return offset < 0 ? MINIOS_PROC_LINUX_EINVAL_CODE : offset;
         }
         case MINIOS_PROC_LINUX_GETDENTS64_NUMBER: {
-            return read_directory(lookup(a), b, c);
+            return read_directory(lookup(a).get(), b, c);
         }
         case MINIOS_PROC_LINUX_READ_NUMBER: {
-            return file_read(lookup(a), b, c, 0);
+            return file_read(lookup(a).get(), b, c, 0);
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
             return output(fd, b, c);
@@ -431,7 +438,7 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             if (c) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            return file_read(lookup(b), 0, d, fd);
+            return file_read(lookup(b).get(), 0, d, fd);
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
             if (!ensure_files(*task)) {
@@ -440,27 +447,43 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return by_path(*task->fd_table, b, 0, c, true);
         }
         case MINIOS_PROC_LINUX_FSTAT_NUMBER: {
-            const auto* file = lookup(a);
+            const auto file = lookup(a);
             return describe(file ? file->inode : nullptr, b);
         }
         case MINIOS_PROC_LINUX_EXIT_NUMBER: {
-            [[fallthrough]];
+            sched::exit_current(static_cast<i32>(a & MINIOS_PROC_LINUX_EXIT_MASK));
         }
         case MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER: {
-            if (task->clear_child_tid) {
-                // 没有共享地址空间的线程和 futex 等待者。失效的用户地址不能阻止退出。
-                const u32 cleared = 0;
-                (void)copy_to_user(task->clear_child_tid, &cleared, sizeof(cleared));
-                task->clear_child_tid = 0;
+            const auto status = static_cast<i32>(a & MINIOS_PROC_LINUX_EXIT_MASK);
+            sched::terminate_group(status);
+            sched::exit_current(status);
+        }
+        case MINIOS_PROC_LINUX_FUTEX_NUMBER: {
+            return detail::futex(a, b, static_cast<u32>(c), d);
+        }
+        case MINIOS_PROC_LINUX_CLONE_NUMBER: {
+            const auto ready = ensure_files(*task);
+            if (!ready) {
+                return MINIOS_PROC_LINUX_ENOMEM_CODE;
             }
-            sched::exit_current(static_cast<i32>(a & MINIOS_PROC_LINUX_EXIT_MASK));
+            return detail::clone_thread(frame);
+        }
+        case MINIOS_PROC_LINUX_SIGMASK_NUMBER: {
+            return detail::signal_mask(a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_YIELD_NUMBER: {
+            sched::yield();
+            return 0;
+        }
+        case MINIOS_PROC_LINUX_GETTID_NUMBER: {
+            return task->visible_pid();
         }
         case MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER: {
             task->clear_child_tid = a;
             return task->visible_pid();
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
-            return task->visible_pid();
+            return task->group_leader().visible_pid();
         }
         case MINIOS_PROC_LINUX_GETPPID_NUMBER: {
             return task->visible_ppid();
@@ -484,11 +507,18 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             const auto unmapped = mm::mm_munmap(task->mm, a, b);
             return unmapped ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        case MINIOS_PROC_LINUX_MMAP_NUMBER: {
-            if (d != MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS) {
+        case MINIOS_PROC_LINUX_MPROTECT_NUMBER: {
+            if (!c || c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            if (!c || c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
+            const auto changed = mm::mm_mprotect(task->mm, a, b, static_cast<u32>(c));
+            return changed ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        case MINIOS_PROC_LINUX_MMAP_NUMBER: {
+            if ((d & ~MINIOS_PROC_LINUX_STACK_FLAG) != MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
             const auto va = mm::mm_mmap_anon(task->mm, a, b, static_cast<u32>(c));

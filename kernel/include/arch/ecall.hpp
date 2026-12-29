@@ -8,6 +8,8 @@ constexpr usize MINIOS_ARCH_ECALL_FIRST_ARGUMENT = 10;
 constexpr usize MINIOS_ARCH_ECALL_SECOND_ARGUMENT = 11;
 constexpr usize MINIOS_ARCH_ECALL_THIRD_ARGUMENT = 12;
 constexpr usize MINIOS_ARCH_ECALL_FOURTH_ARGUMENT = 13;
+constexpr usize MINIOS_ARCH_ECALL_FIFTH_ARGUMENT = 14;
+constexpr usize MINIOS_ARCH_ECALL_TLS_REGISTER = 4;
 constexpr usize MINIOS_ARCH_ECALL_STACK_REGISTER = 2;
 constexpr usize MINIOS_ARCH_ECALL_INSTRUCTION_BYTES = sizeof(u32);
 }  // namespace arch

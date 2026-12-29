@@ -30,6 +30,20 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
 // cloning
 Task* fork_current_task(const arch::trap::TrapFrame* parent_tf);
 
+struct ThreadStart {
+    vaddr_t stack;
+    vaddr_t tls;
+    vaddr_t parent_tid;
+    vaddr_t child_tid;
+    vaddr_t clear_tid;
+};
+
+// 复制当前用户寄存器并共享组长资源。发布前分配任务和内核栈，失败返回负 errno。
+// 成功后调用者只持有可见 TID，线程切出后自动回收，父任务通过组长等待整组。
+[[nodiscard]] i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start);
+// 首次请求决定全组退出状态。遍历任务并唤醒组内等待者，不分配。
+void terminate_group(i32 status);
+
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
 void enqueue_task(Task* task, i32 preferred_cpu = -1);
 

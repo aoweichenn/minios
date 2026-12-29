@@ -225,6 +225,12 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     // check)
     if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0 && cpu.irq_depth == 0) {
         sched::Task* cur = sched::current();
+        if (cur) {
+            const auto status = cur->group_leader().group_exit.load();
+            if (status != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+                sched::exit_current(status);
+            }
+        }
         if (cur && cur->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
             lib::kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n", cur->pid, cur->name);
             sched::exit_current(-9);

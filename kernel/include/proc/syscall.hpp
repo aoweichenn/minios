@@ -65,6 +65,10 @@ using UserUptime = abi::UserUptime;
 bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len);
 // 在可能阻塞的流读取前准备目标页。预检不固定映射，实际复制仍须重新检查。
 [[nodiscard]] bool prepare_user_write(vaddr_t dst_user, usize len);
+// 仅限四字节对齐的用户地址。映射验证及原子访问期间持有地址空间锁。
+// 缺页时可分配内存。映射失败或未对齐返回 false。
+[[nodiscard]] bool load_user_word(vaddr_t address, u32& value);
+[[nodiscard]] bool store_user_word(vaddr_t address, u32 value);
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);
 bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len);
 

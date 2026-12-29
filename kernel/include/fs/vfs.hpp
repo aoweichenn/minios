@@ -218,6 +218,8 @@ public:
     i32 alloc_fd_from(File* file, i32 min_fd);
     // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
     File* get(i32 fd);
+    // 与 close 互斥，成功返回独立引用，调用者必须 file_put。越界或未占用返回空，O(1) 不分配。
+    [[nodiscard]] File* acquire(i32 fd);
     bool close(i32 fd);
     void close_all();
     FdTable* clone();

@@ -1,7 +1,10 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/auxv.h>
@@ -119,9 +122,137 @@ bool check_create_truncate(rlimit limits) {
     }
     return eof == 0;
 }
+constexpr size_t MINIOS_LAB_THREAD_WORKER_COUNT = 4;
+constexpr int32_t MINIOS_LAB_FUTEX_WAIT_PRIVATE = 128;
+constexpr int32_t MINIOS_LAB_FUTEX_WAKE_PRIVATE = 129;
+constexpr int32_t MINIOS_LAB_THREAD_INCREMENT_COUNT = 64;
+thread_local int32_t tls_value = 7;
+
+struct SharedState {
+    int32_t parent;
+    int32_t descriptor;
+    int32_t arrived = 0;
+    int32_t gate = 0;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int32_t total = 0;
+};
+
+void* run_worker(void* argument) {
+    auto& state = *static_cast<SharedState*>(argument);
+    const auto tid = static_cast<int32_t>(syscall(SYS_gettid));
+    const auto process = getpid();
+    const auto initial = tls_value;
+    tls_value = tid;
+    const auto slot = __atomic_fetch_add(&state.arrived, 1, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &state.arrived, MINIOS_LAB_FUTEX_WAKE_PRIVATE, 1);
+    while (!__atomic_load_n(&state.gate, __ATOMIC_SEQ_CST)) {
+        const auto waited = syscall(SYS_futex, &state.gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 0, nullptr);
+        if (waited < 0 && errno != EAGAIN) {
+            return nullptr;
+        }
+    }
+    if (process != state.parent || tid == process) {
+        return nullptr;
+    }
+    if (initial != 7 || tls_value != tid) {
+        return nullptr;
+    }
+    if (!slot) {
+        const auto closed = close(state.descriptor);
+        if (closed) {
+            return nullptr;
+        }
+    }
+    for (int32_t i = 0; i < MINIOS_LAB_THREAD_INCREMENT_COUNT; ++i) {
+        const auto acquired = pthread_mutex_lock(&state.lock);
+        if (acquired) {
+            return nullptr;
+        }
+        ++state.total;
+        const auto released = pthread_mutex_unlock(&state.lock);
+        if (released) {
+            return nullptr;
+        }
+    }
+    return argument;
+}
+
+bool check_threads() {
+    const auto pid = getpid();
+    const auto fd = open("/tmp/linux-sample", O_RDONLY);
+    SharedState state{pid, fd};
+    const timespec instant{0, 1};
+    const auto mismatch = syscall(SYS_futex, &state.gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 1, nullptr);
+    if (mismatch != -1 || errno != EAGAIN) {
+        return false;
+    }
+    const auto timeout = syscall(SYS_futex, &state.gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 0, &instant);
+    if (timeout != -1 || errno != ETIMEDOUT) {
+        return false;
+    }
+    tls_value = 99;
+    pthread_t threads[MINIOS_LAB_THREAD_WORKER_COUNT]{};
+    for (auto& worker : threads) {
+        const auto created = pthread_create(&worker, nullptr, run_worker, &state);
+        if (created) {
+            return false;
+        }
+    }
+    for (;;) {
+        const auto observed = __atomic_load_n(&state.arrived, __ATOMIC_SEQ_CST);
+        if (observed == MINIOS_LAB_THREAD_WORKER_COUNT) {
+            break;
+        }
+        const auto waited = syscall(SYS_futex, &state.arrived, MINIOS_LAB_FUTEX_WAIT_PRIVATE, observed, nullptr);
+        if (waited < 0 && errno != EAGAIN) {
+            return false;
+        }
+    }
+    __atomic_store_n(&state.gate, 1, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &state.gate, MINIOS_LAB_FUTEX_WAKE_PRIVATE, INT32_MAX);
+    for (const auto worker : threads) {
+        void* result = nullptr;
+        const auto joined = pthread_join(worker, &result);
+        if (joined || result != &state) {
+            return false;
+        }
+    }
+    const auto closed = close(fd);
+    if (closed != -1 || errno != EBADF) {
+        return false;
+    }
+    return tls_value == 99 && state.total == MINIOS_LAB_THREAD_WORKER_COUNT * MINIOS_LAB_THREAD_INCREMENT_COUNT;
+}
+void* terminate_group(void* arg) {
+    auto* const gate = static_cast<int32_t*>(arg);
+    while (!__atomic_load_n(gate, __ATOMIC_SEQ_CST)) {
+        syscall(SYS_futex, gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 0, nullptr);
+    }
+    constexpr char MINIOS_LAB_THREAD_GROUP_MESSAGE[] = "exit-group\n";
+    const auto length = strlen(MINIOS_LAB_THREAD_GROUP_MESSAGE);
+    const auto written = write(STDOUT_FILENO, MINIOS_LAB_THREAD_GROUP_MESSAGE, length);
+    syscall(SYS_exit_group, written == static_cast<ssize_t>(length) ? 23 : 24);
+    return nullptr;
+}
+
+int32_t check_group_exit() {
+    pthread_t worker{};
+    int32_t gate = 0;
+    const auto created = pthread_create(&worker, nullptr, terminate_group, &gate);
+    if (created) {
+        return 11;
+    }
+    __atomic_store_n(&gate, 1, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &gate, MINIOS_LAB_FUTEX_WAKE_PRIVATE, 1);
+    syscall(SYS_futex, &gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 1, nullptr);
+    return 12;
+}
 }  // namespace
 
-int main() {
+int main(int32_t argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "exit-group")) {
+        return check_group_exit();
+    }
     if (getauxval(AT_PAGESZ) != MINIOS_LAB_AUXV_PAGE_BYTES) {
         return 1;
     }
@@ -176,6 +307,13 @@ int main() {
     const auto created = check_create_truncate(current);
     if (!created) {
         return 9;
+    }
+    constexpr size_t MINIOS_LAB_THREAD_TEST_ROUNDS = 4;
+    for (size_t i = 0; i < MINIOS_LAB_THREAD_TEST_ROUNDS; ++i) {
+        const auto threaded = check_threads();
+        if (!threaded) {
+            return 10;
+        }
     }
     char prefix[] = "static-";
     char suffix[] = "musl\n";

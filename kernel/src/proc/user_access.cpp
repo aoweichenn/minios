@@ -101,6 +101,26 @@ bool prepare_user_write(vaddr_t dst_user, usize len) {
     return with_user_range(dst_user, len, true, [] {});
 }
 
+bool load_user_word(vaddr_t address, u32& value) {
+    if (address % alignof(u32)) {
+        return false;
+    }
+    return with_user_range(address, sizeof(value), false, [&] {
+        UserAccessGuard access;
+        value = __atomic_load_n(reinterpret_cast<const u32*>(address), __ATOMIC_SEQ_CST);
+    });
+}
+
+bool store_user_word(vaddr_t address, u32 value) {
+    if (address % alignof(u32)) {
+        return false;
+    }
+    return with_user_range(address, sizeof(value), true, [&] {
+        UserAccessGuard access;
+        __atomic_store_n(reinterpret_cast<u32*>(address), value, __ATOMIC_SEQ_CST);
+    });
+}
+
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
     return with_user_range(dst_user, len, true, [&] {
         UserAccessGuard sum;

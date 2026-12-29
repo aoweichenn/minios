@@ -24,6 +24,7 @@ struct Cgroup;
 
 namespace sched {
 
+constexpr i32 MINIOS_SCHED_GROUP_RUNNING_STATUS = INT32_MIN;
 constexpr u64 MINIOS_SCHED_TASK_NICE0_WEIGHT = 1024ULL;
 constexpr u64 MINIOS_SCHED_TASK_SLICE_TICKS = 2ULL;  // 2 ticks = 20 ms
 constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB kernel stack per task
@@ -100,6 +101,12 @@ struct Task {
     fs::File* command_output = nullptr;  // 跨 fork 和 exec 共享，最后一个持有者释放。
     bool inherited_output = false;
     proc::PidNamespace* pid_ns = nullptr;
+    // 线程借用组长的地址空间和文件表。最后一个线程释放内核栈后，父进程才可回收组长。
+    Task* leader = nullptr;
+    lib::Atomic<u32> workers{0};
+    lib::Atomic<i32> group_exit{MINIOS_SCHED_GROUP_RUNNING_STATUS};
+    Task& group_leader() { return this->leader ? *this->leader : *this; }
+    u64 signal_mask = 0;
     vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;
     u32 ns_ppid = 0;

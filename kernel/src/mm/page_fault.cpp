@@ -350,6 +350,12 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
         }
 
         if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+            // 另一线程可能在陷入到获得地址空间锁之间已装好翻译。
+            const auto permission = detail::vma_to_pte_flags(required) & ~sv39::MINIOS_MM_PTE_USER_MASK;
+            if ((*pte & permission) && (*pte & sv39::MINIOS_MM_PTE_USER_MASK)) {
+                arch::sfence_vma_addr(page_va);
+                return true;
+            }
             if (!write) {
                 return false;
             }

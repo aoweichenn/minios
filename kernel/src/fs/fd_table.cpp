@@ -134,6 +134,16 @@ File* FdTable::get(i32 fd) {
     return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd] : nullptr;
 }
 
+File* FdTable::acquire(i32 fd) {
+    sync::IrqLockGuard guard(this->lock_);
+    if (static_cast<usize>(fd) >= this->capacity_) {
+        return nullptr;
+    }
+    auto* const file = this->files_[fd];
+    file_get(file);
+    return file;
+}
+
 bool FdTable::close(i32 fd) {
     File* file = nullptr;
     {

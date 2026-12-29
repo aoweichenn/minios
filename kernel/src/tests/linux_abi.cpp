@@ -121,7 +121,11 @@ void check_linux_abi() {
     KASSERT(sample, "fd sample");
     fs::close(sample);
     const char* const musl[] = {"/musl"};
+    const auto before = sched::total_tasks();
     execute("musl", _binary_linux_musl_start, _binary_linux_musl_end, musl, 0);
+    const char* const terminate[] = {"/musl", "exit-group"};
+    execute("exit_group", _binary_linux_musl_start, _binary_linux_musl_end, terminate, 23);
+    KASSERT(sched::total_tasks() == before, "Linux thread leak");
     KASSERT(fs::mkdir("/tmp/abi"), "ABI sample directory");
     auto* const file = fs::open("/tmp/abi/input", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE);
     constexpr char MINIOS_PROC_LINUX_SAMPLE_TEXT[] = "busybox-cat\n";

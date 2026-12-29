@@ -88,6 +88,7 @@ CXX_SRCS := \
 	kernel/src/sched/fair_queue.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
+	kernel/src/proc/linux_threads.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container_demo.cpp \
 	kernel/src/proc/container.cpp \

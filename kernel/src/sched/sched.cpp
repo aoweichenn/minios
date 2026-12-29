@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/config.hpp>
 #include <arch/csr.hpp>
+#include <arch/ecall.hpp>
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
@@ -15,6 +16,8 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/linux_abi.hpp>
+#include <proc/syscall.hpp>
 #include <sched/detail/fair_queue.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
@@ -104,6 +107,14 @@ Task* try_steal_task(u32 self_cpu) {
     return stolen;
 }
 
+// 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
+void release_thread(Task* task) {
+    fs::close(task->command_output);
+    proc::container::detach(*task);
+    mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+    delete task;
+}
+
 // Called right after `context_switch` finishes (on `next`'s stack) so `prev`
 // can be safely re-enqueued without any two cores ever running on `prev`'s
 // stack simultaneously!
@@ -115,14 +126,27 @@ void finish_task_switch() {
 
     if (prev != nullptr) {
         bool need_enqueue = false;
+        Task* leader = nullptr;
         {
             sync::IrqLockGuard g(prev->state_lock);
             prev->on_cpu.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+            if (prev->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+                leader = prev->leader;
+            }
             const auto needs_queue = !prev->is_idle && !prev->on_rq;
             if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE && needs_queue) {
                 prev->on_rq = true;
                 need_enqueue = true;
             }
+        }
+        if (leader) {
+            {
+                sync::IrqLockGuard registry(g_all_tasks_lock);
+                prev->all_link.unlink();
+            }
+            release_thread(prev);
+            leader->workers.fetch_sub(1);
+            return;
         }
         if (need_enqueue) {
             sync::SpinLockGuard guard(rq.lock);
@@ -570,23 +594,15 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     return task;
 }
 
-Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
-    Task* parent = current();
+static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread) {
+    auto* const parent = current();
     if (!parent || !parent->mm) {
         return nullptr;
     }
-
-    mm::MmStruct* child_mm = mm::mm_clone_cow(parent->mm);
-    if (!child_mm) {
-        return nullptr;
-    }
-
-    auto* child = new Task();
+    auto* const child = new Task();
     if (!child) {
-        mm::mm_destroy(child_mm);
         return nullptr;
     }
-
     child->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     child->ppid = parent->pid;
     copy_name(child->name, parent->name);
@@ -596,20 +612,34 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     child->weight.store(child->base_weight);
     child->slice_ticks = parent->slice_ticks;
     child->slice_remaining = parent->slice_ticks;
-    child->mm = child_mm;
-    if (parent->fd_table != nullptr) {
-        child->fd_table = parent->fd_table->clone();
-        if (!child->fd_table) {
-            mm::mm_destroy(child_mm);
+    if (thread) {
+        child->leader = &parent->group_leader();
+        child->ppid = child->leader->ppid;
+        child->mm = parent->mm;
+        child->fd_table = parent->fd_table;
+        child->signal_mask = parent->signal_mask;
+    } else {
+        child->mm = mm::mm_clone_cow(parent->mm);
+        if (!child->mm) {
             delete child;
             return nullptr;
+        }
+        if (parent->fd_table) {
+            child->fd_table = parent->fd_table->clone();
+            if (!child->fd_table) {
+                mm::mm_destroy(child->mm);
+                delete child;
+                return nullptr;
+            }
         }
     }
 
     child->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
     if (child->kstack_base == 0) {
-        delete child->fd_table;
-        mm::mm_destroy(child_mm);
+        if (!thread) {
+            delete child->fd_table;
+            mm::mm_destroy(child->mm);
+        }
         delete child;
         return nullptr;
     }
@@ -631,14 +661,68 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     fs::file_get(child->command_output);
     child->inherited_output = child->command_output != nullptr;
     proc::container::inherit(*child, parent);
+    return child;
+}
 
+static void publish_child(Task* child) {
     {
-        sync::IrqLockGuard g(g_all_tasks_lock);
+        sync::IrqLockGuard registry(g_all_tasks_lock);
         g_all_tasks.push_back(&child->all_link);
     }
-
     enqueue_task(child);
+}
+
+Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
+    auto* const child = prepare_user_child(parent_tf, false);
+    if (child) {
+        publish_child(child);
+    }
     return child;
+}
+
+i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start) {
+    constexpr i64 MINIOS_SCHED_THREAD_RETRY_ERROR = -11;
+    constexpr i64 MINIOS_SCHED_THREAD_FAULT_ERROR = -14;
+    auto* const child = prepare_user_child(&frame, true);
+    if (!child) {
+        return MINIOS_SCHED_THREAD_RETRY_ERROR;
+    }
+    auto* const registers = reinterpret_cast<arch::trap::TrapFrame*>(child->ctx.sp);
+    registers->regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = start.stack;
+    registers->regs[arch::MINIOS_ARCH_ECALL_TLS_REGISTER] = start.tls;
+    child->clear_child_tid = start.clear_tid;
+    child->ns_ppid = child->leader->ns_ppid;
+    const auto id = child->visible_pid();
+    const vaddr_t destinations[] = {start.parent_tid, start.child_tid};
+    for (const auto address : destinations) {
+        if (!address) {
+            continue;
+        }
+        const auto stored = proc::syscall::store_user_word(address, id);
+        if (!stored) {
+            release_thread(child);
+            return MINIOS_SCHED_THREAD_FAULT_ERROR;
+        }
+    }
+    // 发布后子线程可以立即退出，不再解引用 child。
+    child->leader->workers.fetch_add(1);
+    publish_child(child);
+    return id;
+}
+
+void terminate_group(i32 status) {
+    auto& leader = current()->group_leader();
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    if (leader.group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+        return;
+    }
+    leader.group_exit.store(status);
+    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+        auto* const task = lib::container_of(link, &Task::all_link);
+        if (&task->group_leader() == &leader) {
+            wake_up_task(task);
+        }
+    }
 }
 
 void yield() {
@@ -783,6 +867,14 @@ void wake_up_task(Task* task) {
 
 [[noreturn]] void exit_current(i32 exit_code) {
     Task* self = current();
+    if (self->mm && self->mm->linux_abi) {
+        if (exit_code < 0) {
+            terminate_group(exit_code);
+        }
+        if (self->clear_child_tid) {
+            proc::linux_abi::clear_tid(self->clear_child_tid);
+        }
+    }
     arch::disable_irq();
     self->exit_code = exit_code;
     {
@@ -801,6 +893,9 @@ i32 wait_pid(u32 pid) {
             sync::IrqLockGuard g(g_all_tasks_lock);
             for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
                 Task* t = lib::container_of(cur, &Task::all_link);
+                if (t->leader) {
+                    continue;
+                }
                 if (self->is_user || self->pid_ns) {
                     if (t->ppid != self->pid) {
                         continue;
@@ -821,14 +916,16 @@ i32 wait_pid(u32 pid) {
             // Pin the task under the registry lock until exactly one waiter
             // claims it. The context switch finishes under state_lock.
             sync::IrqLockGuard state(target->state_lock);
-            if (target->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE && !target->on_cpu.load()) {
+            const auto stopped = target->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE && !target->on_cpu.load();
+            if (stopped && !target->workers.load()) {
                 target->all_link.unlink();
             } else {
                 target = nullptr;
             }
         }
         if (target) {
-            const auto code = target->exit_code;
+            const auto group_code = target->group_exit.load();
+            const auto code = group_code == MINIOS_SCHED_GROUP_RUNNING_STATUS ? target->exit_code : group_code;
             fs::close(target->command_output);
             if (target->fd_table != nullptr) {
                 delete target->fd_table;

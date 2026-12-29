@@ -308,7 +308,9 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
     if (!length || length > MINIOS_MM_VMA_MAP_END) {
         return 0;
     }
-    if (!valid_permissions(area.flags)) {
+    // Linux pthread 栈先保留不可访问的匿名区间，再用 mprotect 开放保护页上方的部分。
+    const auto reservation = mm->linux_abi && area.flags == MINIOS_MM_VMA_ANON_MASK;
+    if (!reservation && !valid_permissions(area.flags)) {
         return 0;
     }
     if (hint && hint < MINIOS_MM_USER_SPACE_START) {

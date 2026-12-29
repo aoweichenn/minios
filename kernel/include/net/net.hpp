@@ -87,8 +87,4 @@ void dump_ifconfig();
 void dump_arp();
 void dump_netstat();
 
-// Phase 7 full protocol stack verification suite (ARP/ICMP + UDP + TCP +
-// RTO/OOO/Reno)
-void run_phase7_selftests();
-
 }  // namespace net

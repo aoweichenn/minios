@@ -61,8 +61,4 @@ void detach_tracepoint(TracePoint tp);
 void trace_event(TracePoint tp, u64 ctx_value);
 u64 tracepoint_hits(TracePoint tp);
 
-// Phase 9 mini-eBPF Verifier + VM + Latency Histogram Map + Dynamic Tracepoint
-// self-test
-void run_phase9_bpf_tests();
-
 }  // namespace bpf

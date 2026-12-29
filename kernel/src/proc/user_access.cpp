@@ -1,6 +1,8 @@
 #include <arch/csr.hpp>
+#include <drivers/uart.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
+#include <proc/detail/calls.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 
@@ -24,9 +26,10 @@ bool page_accessible(const mm::MmStruct& space, vaddr_t page, u64 required) {
     return present && (flags & required) == required;
 }
 
-// 当前课程中每个地址空间只由一个用户任务运行。访问前逐页检查，
-// 让合法的按需分配和 COW 在 SUM 关闭时完成，拒绝空洞、越界和只读目标。
-bool user_range_valid(vaddr_t addr, usize len, bool write = false) {
+// 预检期间只在锁外处理缺页。复制开始前在同一把锁内复查所有页，
+// 防止其他任务截断文件时撤销已验证的映射。回调不可阻塞，也不可再触发用户缺页。
+template<typename Action>
+bool with_user_range(vaddr_t addr, usize len, bool write, Action action) {
     if (len == 0) {
         return true;
     }
@@ -43,44 +46,66 @@ bool user_range_valid(vaddr_t addr, usize len, bool write = false) {
     const auto required = mm::sv39::MINIOS_MM_PTE_USER_MASK |
                           (write ? mm::sv39::MINIOS_MM_PTE_WRITE_MASK : mm::sv39::MINIOS_MM_PTE_READ_MASK);
     const auto cause = write ? arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE : arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE;
-    for (auto va = addr & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1); va < addr + len; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
-        if (page_accessible(*task->mm, va, required)) {
-            continue;
+    auto& space = *task->mm;
+    const auto first = addr & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
+    const auto end = addr + len;
+    for (auto va = first; va < end; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        {
+            sync::IrqLockGuard guard(space.lock);
+            if (page_accessible(space, va, required)) {
+                continue;
+            }
         }
-        // 触发按需分配或写时复制。处理成功后也要重新验证硬件页权限。
-        const auto resolved = mm::do_page_fault(task->mm, va, cause);
+        const auto resolved = mm::do_page_fault(&space, va, cause);
         if (!resolved) {
             return false;
         }
-        if (!page_accessible(*task->mm, va, required)) {
+    }
+    sync::IrqLockGuard guard(space.lock);
+    for (auto va = first; va < end; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        if (!page_accessible(space, va, required)) {
             return false;
         }
     }
+    action();
     return true;
 }
 
 }  // namespace
+
+i64 detail::try_read_console(vaddr_t dst, usize bytes) {
+    constexpr usize MINIOS_PROC_UART_BATCH_BYTES = 512;
+    char buffer[MINIOS_PROC_UART_BATCH_BYTES];
+    const auto request = bytes < sizeof(buffer) ? bytes : sizeof(buffer);
+    const auto remaining = mm::MINIOS_MM_PAGE_SIZE_BYTES - dst % mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto limit = request < remaining ? request : remaining;
+    usize count = 0;
+    const auto ok = with_user_range(dst, limit, true, [&] {
+        count = drivers::uart::read(buffer, limit);
+        if (count) {
+            UserAccessGuard sum;
+            memcpy(reinterpret_cast<void*>(dst), buffer, count);
+        }
+    });
+    return ok ? static_cast<i64>(count) : -1;
+}
+
 bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len) {
-    if (!user_range_valid(src_user, len)) {
-        return false;
-    }
-    UserAccessGuard sum;
-    memcpy(dst_kernel, reinterpret_cast<const void*>(src_user), len);
-    return true;
+    return with_user_range(src_user, len, false, [&] {
+        UserAccessGuard sum;
+        memcpy(dst_kernel, reinterpret_cast<const void*>(src_user), len);
+    });
 }
 
 bool prepare_user_write(vaddr_t dst_user, usize len) {
-    return user_range_valid(dst_user, len, true);
+    return with_user_range(dst_user, len, true, [] {});
 }
 
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
-    const auto prepared = prepare_user_write(dst_user, len);
-    if (!prepared) {
-        return false;
-    }
-    UserAccessGuard sum;
-    memcpy(reinterpret_cast<void*>(dst_user), src_kernel, len);
-    return true;
+    return with_user_range(dst_user, len, true, [&] {
+        UserAccessGuard sum;
+        memcpy(reinterpret_cast<void*>(dst_user), src_kernel, len);
+    });
 }
 
 bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len) {
@@ -92,16 +117,24 @@ bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len) {
         const auto va = src_user + offset;
         const auto remaining = mm::MINIOS_MM_PAGE_SIZE_BYTES - (va & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1));
         const auto chunk = remaining < max_len - offset ? remaining : max_len - offset;
-        if (!user_range_valid(va, chunk)) {
+        bool terminated = false;
+        const auto copied = with_user_range(va, chunk, false, [&] {
+            UserAccessGuard sum;
+            const auto* const src = reinterpret_cast<const char*>(va);
+            for (usize i = 0; i < chunk; ++i) {
+                const auto byte = src[i];
+                dst_kernel[offset + i] = byte;
+                if (byte == '\0') {
+                    terminated = true;
+                    break;
+                }
+            }
+        });
+        if (!copied) {
             return false;
         }
-        UserAccessGuard sum;
-        const auto* const src = reinterpret_cast<const char*>(va);
-        for (usize i = 0; i < chunk; ++i) {
-            dst_kernel[offset + i] = src[i];
-            if (src[i] == '\0') {
-                return true;
-            }
+        if (terminated) {
+            return true;
         }
         offset += chunk;
     }

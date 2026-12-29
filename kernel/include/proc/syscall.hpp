@@ -63,7 +63,7 @@ using UserUptime = abi::UserUptime;
 // Safe user<->kernel memory copy helpers (set/clear sstatus.SUM + validate user
 // VA range)
 bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len);
-// 在消费串口或管道数据之前准备写入页。仍由 copy_to_user 完成实际复制。
+// 在可能阻塞的流读取前准备目标页。预检不固定映射，实际复制仍须重新检查。
 [[nodiscard]] bool prepare_user_write(vaddr_t dst_user, usize len);
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);
 bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len);

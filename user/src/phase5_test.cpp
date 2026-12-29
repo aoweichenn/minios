@@ -65,6 +65,11 @@ void check_sparse_mapping() {
     if (user::write(1, reinterpret_cast<const char*>(middle), 1) >= 0) {
         user::exit(32);
     }
+    // The final byte of a valid page must not be copied on a failed cross-page write.
+    const auto crossed = user::write(1, middle - 1, 2);
+    if (crossed != -1) {
+        user::exit(32);
+    }
     const auto probe = user::fork();
     if (probe == 0) {
         const auto value = bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2];

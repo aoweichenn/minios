@@ -19,6 +19,8 @@ constexpr usize bounded_io_size(usize requested) {
 }
 
 [[nodiscard]] fs::File* find_file(sched::Task& task, i32 fd);
+// 非阻塞读取至多一页，持地址空间锁直到复制结束。不可写返回 -1，无输入返回 0。
+[[nodiscard]] i64 try_read_console(vaddr_t dst, usize bytes);
 [[nodiscard]] i64 read_file(sched::Task& task, i32 fd, vaddr_t dst, usize bytes);
 [[nodiscard]] i64 write_file(sched::Task& task, i32 fd, vaddr_t src, usize bytes);
 [[nodiscard]] i64 open_file(sched::Task& task, vaddr_t name, u32 flags);

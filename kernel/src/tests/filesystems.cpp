@@ -612,6 +612,8 @@ void test_syscall_read_error() {
     ops.read_page = [](Inode*, u64, void*) { return true; };
     const auto invalid_output = proc::syscall::detail::read_file(task, fd, 0, 1);
     KASSERT(invalid_output < 0 && opened->offset == 0, "failed user copy consumed a file byte");
+    const auto rejected = proc::syscall::detail::read_file(task, 0, 0, 1);
+    KASSERT(rejected == -1, "console consumed input before validating the output page");
     page_cache::invalidate_inode(opened->inode);
 }
 }  // namespace

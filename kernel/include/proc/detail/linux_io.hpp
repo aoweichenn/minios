@@ -1,0 +1,33 @@
+#pragma once
+#include <lib/owner.hpp>
+#include <lib/types.hpp>
+
+namespace fs {
+class FdTable;
+struct File;
+void file_put(File* file);
+}  // namespace fs
+
+namespace proc::linux_abi {
+constexpr i64 MINIOS_PROC_LINUX_EFAULT_CODE = -14;
+constexpr i64 MINIOS_PROC_LINUX_EBADF_CODE = -9;
+constexpr i64 MINIOS_PROC_LINUX_EINVAL_CODE = -22;
+constexpr i64 MINIOS_PROC_LINUX_ENOMEM_CODE = -12;
+constexpr u64 MINIOS_PROC_LINUX_CLOEXEC_FLAG = 0x80000;
+constexpr u64 MINIOS_PROC_LINUX_DUPFD_COMMAND = 0;
+constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
+
+namespace detail {
+using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
+// 只从当前任务表获取引用。查找为 O(1)，调用者持有到系统调用返回，再次阻塞也无需持有表锁。
+[[nodiscard]] FileRef lookup(u64 number);
+// 两端和描述符同时发布。分配失败或用户缓冲不可写时不发布任何一端，返回负 errno。
+[[nodiscard]] i64 create_pipe(fs::FdTable& table, vaddr_t dst, u64 flags);
+// FD 标志属于单个编号。复制时搜索空位，可能扩容，返回新编号或负 errno。
+[[nodiscard]] i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value);
+// 输入文件和可选控制台均由调用方持有。读写按字节数线性处理，管道可阻塞。
+// 每线程首次向管道写入时分配一页，后续复用。已有进度返回短计数，否则返回负 errno。
+[[nodiscard]] i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console);
+[[nodiscard]] i64 output(i32 fd, vaddr_t source, usize count, bool vectored);
+}  // namespace detail
+}  // namespace proc::linux_abi

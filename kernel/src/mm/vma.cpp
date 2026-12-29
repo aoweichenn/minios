@@ -332,7 +332,13 @@ void ensure_index(MmStruct* mm) {
 
 // 定位第一个结束地址超过 hint 的区域。顺序构建只查链表两端，乱序时才启用索引。
 lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
-    if (!hint || mm->vmas.empty()) {
+    if (mm->vmas.empty()) {
+        return mm->vmas.next;
+    }
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    ++mm->insertion_visits;
+#endif
+    if (hint < area_of(mm->vmas.next)->end) {
         return mm->vmas.next;
     }
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
@@ -340,9 +346,6 @@ lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
 #endif
     if (hint >= area_of(mm->vmas.prev)->end) {
         return &mm->vmas;
-    }
-    if (hint < area_of(mm->vmas.next)->end) {
-        return mm->vmas.next;
     }
     ensure_index(mm);
     auto* candidate = &mm->vmas;
@@ -361,10 +364,13 @@ lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
     return candidate;
 }
 
-vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
-    auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
-    auto* pos = insertion_position(mm, hint);
-    for (; pos != &mm->vmas; pos = pos->next) {
+bool fits_before(const VmArea& next, vaddr_t start, usize bytes) {
+    return next.start >= start && bytes <= next.start - start;
+}
+
+// 自动选址从低处复用空洞，显式地址冲突时不能改选另一处。
+lib::ListHead* first_gap(MmStruct* mm, vaddr_t& start, usize bytes, usize alignment) {
+    for (auto* pos = mm->vmas.next; pos != &mm->vmas; pos = pos->next) {
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
         ++mm->insertion_visits;
 #endif
@@ -372,13 +378,24 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
         if (next->end <= start) {
             continue;
         }
-        if (next->start >= start && bytes <= next->start - start) {
-            break;
-        }
-        if (hint) {
-            return 0;
+        if (fits_before(*next, start, bytes)) {
+            return pos;
         }
         start = (next->end + alignment - 1) & ~(alignment - 1);
+    }
+    return &mm->vmas;
+}
+
+vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
+    auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
+    lib::ListHead* pos = nullptr;
+    if (hint) {
+        pos = insertion_position(mm, hint);
+        if (pos != &mm->vmas && !fits_before(*area_of(pos), hint, bytes)) {
+            return 0;
+        }
+    } else {
+        pos = first_gap(mm, start, bytes, alignment);
     }
     if (!valid_range(start, bytes)) {
         return 0;

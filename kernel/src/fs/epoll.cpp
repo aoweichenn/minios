@@ -396,7 +396,7 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
 
         // Pull directly from VFS Page Cache physical page and feed straight
         // into Socket!
-        CachedPage* cp = page_cache::get_page(in_file->inode, page_idx, false);
+        CachedPage* cp = page_cache::get_page(in_file->inode, page_idx);
         if (!cp) {
             break;
         }

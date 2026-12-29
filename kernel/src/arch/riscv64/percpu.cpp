@@ -4,7 +4,8 @@
 
 namespace arch {
 namespace {
-PerCpu g_percpus[MINIOS_ARCH_SMP_CPU_LIMIT]{};
+// 启动期静态初始化。后续仍可写入每个 hart 的运行状态。
+constinit PerCpu g_percpus[MINIOS_ARCH_SMP_CPU_LIMIT]{};
 }  // namespace
 
 PerCpu& init_percpu(u64 hartid, u64 cpu_index, u64 boot_stack_top) {

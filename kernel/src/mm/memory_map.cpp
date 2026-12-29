@@ -109,7 +109,7 @@ u64 MemoryMap::size_bytes() const {
     u64 total = 0;
     for (usize i = 0; i < this->count_; ++i) {
         const auto range = this->ranges_[i];
-        total += range.end - range.start;
+        total += range.size_bytes();
     }
     return total;
 }

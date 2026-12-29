@@ -118,6 +118,9 @@ void check_io() {
     // polling thread) ---
     {
         IoUring* ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK);
+        KASSERT(ring, "setup SQPOLL");
+        const auto empty = uring_enter(ring, 1);
+        KASSERT(empty == 0, "empty SQPOLL wait should return");
         fs::File* pr = nullptr;
         fs::File* pw = nullptr;
         KASSERT(fs::create_pipe(pr, pw), "uring pipe failed");

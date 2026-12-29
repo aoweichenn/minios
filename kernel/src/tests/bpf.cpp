@@ -43,6 +43,14 @@ void check_bpf() {
     VerifyResult r2 = verify(bad_uninit, 2);
     KASSERT(!r2.ok, "BPF Verifier failed to reject uninitialized register read!");
 
+    const Insn conditional_assignment[] = {
+        {Op::MINIOS_BPF_VM_JGT_IMM_OPCODE, 1, 0, 1, 0},
+        {Op::MINIOS_BPF_VM_MOV_IMM_OPCODE, 0, 0, 0, 1},
+        {Op::MINIOS_BPF_VM_EXIT_OPCODE, 0, 0, 0, 0},
+    };
+    const auto checked = verify(conditional_assignment, 3);
+    KASSERT(!checked.ok, "BPF register must be initialized on every path");
+
     // 3. Valid histogram eBPF program:
     //    bucket = (ctx_latency >> 4) & 3;  bpf_map[bucket]++;  return bucket;
     const Insn hist_prog[] = {

@@ -2,8 +2,10 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <sync/spinlock.hpp>
 
 namespace bpf {
 
@@ -18,7 +20,12 @@ bool valid_program(const Insn* prog, usize len) {
     return len > 0 && len <= MINIOS_BPF_PROGRAM_INSN_LIMIT;
 }
 
+void free_masks(u8* masks) {
+    delete[] masks;
+}
+
 struct AttachedProg {
+    sync::IrqSpinLock lock{};
     lib::Atomic<bool> active{false};
     usize len = 0;
     Insn insns[MINIOS_BPF_PROGRAM_INSN_LIMIT]{};
@@ -37,14 +44,22 @@ VerifyResult verify(const Insn* prog, usize len) {
         return {false, "program must terminate with EXIT"};
     }
 
-    // Track initialized registers (R1 = ctx_arg is initialized on entry)
-    bool reg_init[MINIOS_BPF_VM_REGISTER_COUNT]{};
-    reg_init[1] = true;
+    // Forward jumps only. A register is defined at a join if every
+    // incoming edge defines it. Unreachable predecessors contribute all bits.
+    static_assert(MINIOS_BPF_VM_REGISTER_COUNT == 8);
+    lib::ScopedOwner<u8, free_masks> masks(new u8[len]);
+    if (!masks) {
+        return {false, "cannot allocate verifier state"};
+    }
+    auto* const incoming = masks.get();
+    memset(incoming, UINT8_MAX, len);
+    incoming[0] = 1U << 1;  // R1 contains the context argument.
 
     for (usize pc = 0; pc < len; ++pc) {
         const Insn& in = prog[pc];
+        auto defined = incoming[pc];
         if (in.op == Op::MINIOS_BPF_VM_EXIT_OPCODE) {
-            if (!reg_init[0]) {
+            if (!(defined & 1U)) {
                 return {false, "EXIT reads uninitialized R0"};
             }
             continue;
@@ -55,14 +70,14 @@ VerifyResult verify(const Insn* prog, usize len) {
 
         switch (in.op) {
             case Op::MINIOS_BPF_VM_MOV_IMM_OPCODE: {
-                reg_init[in.dst] = true;
+                defined |= 1U << in.dst;
                 break;
             }
             case Op::MINIOS_BPF_VM_MOV_REG_OPCODE: {
-                if (!reg_init[in.src]) {
+                if (!(defined & (1U << in.src))) {
                     return {false, "read of uninitialized src register"};
                 }
-                reg_init[in.dst] = true;
+                defined |= 1U << in.dst;
                 break;
             }
             case Op::MINIOS_BPF_VM_ADD_IMM_OPCODE: {
@@ -72,7 +87,7 @@ VerifyResult verify(const Insn* prog, usize len) {
                 [[fallthrough]];
             }
             case Op::MINIOS_BPF_VM_AND_IMM_OPCODE: {
-                if (!reg_init[in.dst]) {
+                if (!(defined & (1U << in.dst))) {
                     return {false, "ALU on uninitialized dst register"};
                 }
                 break;
@@ -81,19 +96,19 @@ VerifyResult verify(const Insn* prog, usize len) {
                 [[fallthrough]];
             }
             case Op::MINIOS_BPF_VM_SUB_REG_OPCODE: {
-                if (!reg_init[in.dst] || !reg_init[in.src]) {
+                if (!(defined & (1U << in.dst)) || !(defined & (1U << in.src))) {
                     return {false, "ALU on uninitialized register"};
                 }
                 break;
             }
             case Op::MINIOS_BPF_VM_MAP_INC_OPCODE: {
-                if (!reg_init[in.dst]) {
+                if (!(defined & (1U << in.dst))) {
                     return {false, "MAP_INC with uninitialized key register"};
                 }
                 break;
             }
             case Op::MINIOS_BPF_VM_JGT_IMM_OPCODE: {
-                if (!reg_init[in.dst]) {
+                if (!(defined & (1U << in.dst))) {
                     return {false, "JGT on uninitialized register"};
                 }
                 if (in.off <= 0) {
@@ -117,12 +132,19 @@ VerifyResult verify(const Insn* prog, usize len) {
                 return {false, "unknown opcode"};
             }
         }
+        if (in.op == Op::MINIOS_BPF_VM_JMP_OPCODE || in.op == Op::MINIOS_BPF_VM_JGT_IMM_OPCODE) {
+            incoming[pc + 1 + static_cast<usize>(in.off)] &= defined;
+        }
+        if (in.op != Op::MINIOS_BPF_VM_JMP_OPCODE) {
+            // The mandatory final EXIT already continued above.
+            incoming[pc + 1] &= defined;
+        }
     }
 
     return {true, "verified"};
 }
 
-u64 exec(const Insn* prog, usize len, u64 ctx_arg) {
+static u64 execute_verified(const Insn* prog, usize len, u64 ctx_arg) {
     u64 regs[MINIOS_BPF_VM_REGISTER_COUNT]{};
     regs[1] = ctx_arg;
 
@@ -180,6 +202,14 @@ u64 exec(const Insn* prog, usize len, u64 ctx_arg) {
     return regs[0];
 }
 
+u64 exec(const Insn* prog, usize len, u64 ctx_arg) {
+    const auto result = verify(prog, len);
+    if (!result.ok) {
+        return 0;
+    }
+    return execute_verified(prog, len, ctx_arg);
+}
+
 void map_clear() {
     for (usize i = 0; i < MINIOS_BPF_MAP_ENTRY_LIMIT; ++i) {
         g_bpf_map[i].store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -200,7 +230,7 @@ bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len) {
         return false;
     }
     AttachedProg& slot = g_tracepoints[idx];
-    slot.active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    sync::IrqLockGuard guard(slot.lock);
     memcpy(slot.insns, prog, len * sizeof(Insn));
     slot.len = len;
     slot.hits.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -211,6 +241,7 @@ bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len) {
 void detach_tracepoint(TracePoint tp) {
     usize idx = static_cast<usize>(tp);
     if (idx < static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        sync::IrqLockGuard guard(g_tracepoints[idx].lock);
         g_tracepoints[idx].active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     }
 }
@@ -224,8 +255,12 @@ void trace_event(TracePoint tp, u64 ctx_value) {
     if (!slot.active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         return;
     }
+    sync::IrqLockGuard guard(slot.lock);
+    if (!slot.active.load()) {
+        return;
+    }
     slot.hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    exec(slot.insns, slot.len, ctx_value);
+    execute_verified(slot.insns, slot.len, ctx_value);
 }
 
 u64 tracepoint_hits(TracePoint tp) {

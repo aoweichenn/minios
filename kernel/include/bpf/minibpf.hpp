@@ -40,8 +40,9 @@ struct VerifyResult {
 // registers, no uninitialized register reads, and explicit EXIT!
 VerifyResult verify(const Insn* prog, usize len);
 
-// Execute a verified mini-eBPF program with context argument in R1, returning
-// R0.
+// Callers keep the instruction buffer immutable for verify, exec and attach.
+// exec verifies with one scratch byte per instruction, then returns R0 or
+// zero on rejection. Attached trace events reuse verification without allocation.
 u64 exec(const Insn* prog, usize len, u64 ctx_arg);
 
 // BPF Map introspection

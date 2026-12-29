@@ -224,6 +224,12 @@ u32 uring_enter(IoUring* ring, u32 min_complete) {
     if (!ring->sqpoll_enabled) {
         return process_sq(ring);
     }
+    // SPSC: each submitted SQE produces exactly one CQE, including errors.
+    // Unsigned subtraction includes in-flight requests across counter wrap.
+    const auto outstanding = ring->sq_tail.load() - ring->cq_head.load();
+    if (min_complete > outstanding) {
+        return 0;
+    }
     while (ring->cq_ready() < min_complete) {
         sched::yield();
     }

@@ -115,6 +115,8 @@ IoUring* uring_setup(u32 flags = 0, u32 entries = MINIOS_IO_URING_DEFAULT_ENTRIE
 // 仅允许唯一提交者调用。存在待执行、在途或未收割请求时返回 false，不更换旧表。
 // 调用者必须保留缓冲区直到完成项被收割，且不得并发提交或销毁队列。
 bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count);
+// 文件与数据缓冲区均向请求借出，调用者保留到收割或销毁结束。
+// SQPOLL 模式由唯一提交者等待，要求的完成数超过未收割的提交数时直接返回 0。
 // 同步模式返回实际处理数。完成队列满时保留未处理提交，由调用方收割后重试。
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);
 void uring_destroy(IoUring* ring);

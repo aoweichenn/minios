@@ -211,7 +211,110 @@ static void test_tmpfs_reclaim() {
     lib::kprintf("[storage] tmpfs unlink reclaim: PASS\n");
 }
 
+namespace {
+constexpr u32 MINIOS_FS_TEST_NEW_FLAGS = MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK;
+constexpr u8 MINIOS_FS_TEST_DISK_BYTE = 0x6d;
+
+void write_disk_byte(File* file, u64 offset) {
+    file->offset = offset;
+    const auto written = write(file, &MINIOS_FS_TEST_DISK_BYTE, 1);
+    KASSERT(written == 1, "写入测试页失败");
+    const auto synced = fsync(file);
+    KASSERT(synced, "同步测试页失败");
+}
+
+void remove_fixture(const char* path) {
+    const auto removed = unlink(path);
+    KASSERT(removed, "测试目录项回收失败");
+}
+
+void test_directory_io() {
+    constexpr char MINIOS_FS_TEST_PARENT_PATH[] = "/mnt/check_dir";
+    constexpr char MINIOS_FS_TEST_NESTED_PATH[] = "/mnt/check_dir/entry";
+    const auto created = mkdir(MINIOS_FS_TEST_PARENT_PATH);
+    KASSERT(created, "创建目录失败");
+    auto* const child = open(MINIOS_FS_TEST_NESTED_PATH, MINIOS_FS_TEST_NEW_FLAGS);
+    KASSERT(child, "创建子项失败");
+    close(child);
+    // 命中目录缓存后，依次读取待删目录的 inode 和目录块。
+    constexpr u32 MINIOS_FS_TEST_DIRECTORY_READS = 2;
+    for (u32 nth = 1; nth <= MINIOS_FS_TEST_DIRECTORY_READS; ++nth) {
+        drivers::virtio_blk::fail_read_once(nth);
+        const auto removed = unlink(MINIOS_FS_TEST_PARENT_PATH);
+        drivers::virtio_blk::fail_read_once(0);
+        KASSERT(!removed, "读失败被误判为空目录");
+    }
+    remove_fixture(MINIOS_FS_TEST_NESTED_PATH);
+    remove_fixture(MINIOS_FS_TEST_PARENT_PATH);
+}
+
+void test_open_unlink() {
+    constexpr char MINIOS_FS_TEST_LIVE_PATH[] = "/mnt/check_held";
+    auto* const held = open(MINIOS_FS_TEST_LIVE_PATH, MINIOS_FS_TEST_NEW_FLAGS);
+    KASSERT(held, "打开测试文件失败");
+    auto* const second = open(MINIOS_FS_TEST_LIVE_PATH);
+    KASSERT(second, "同一文件再次打开失败");
+    write_disk_byte(held, 0);
+    remove_fixture(MINIOS_FS_TEST_LIVE_PATH);
+    auto* const fresh = open(MINIOS_FS_TEST_LIVE_PATH, MINIOS_FS_TEST_NEW_FLAGS);
+    KASSERT(fresh, "同名重建失败");
+    KASSERT(fresh->inode->ino != held->inode->ino, "提前复用了仍打开的 inode");
+    KASSERT(held->inode->nlink == 0, "已删除的名字仍占链接数");
+    close(second);
+    page_cache::invalidate_inode(held->inode);
+    held->offset = 0;
+    u8 value{};
+    const auto bytes = read(held, &value, 1);
+    KASSERT(bytes == 1 && value == MINIOS_FS_TEST_DISK_BYTE, "旧句柄无法读回磁盘内容");
+    write_disk_byte(held, 1);
+    const auto old_number = held->inode->ino;
+    close(held);
+    constexpr char MINIOS_FS_TEST_RELEASE_PATH[] = "/mnt/check_released";
+    auto* const reused = open(MINIOS_FS_TEST_RELEASE_PATH, MINIOS_FS_TEST_NEW_FLAGS);
+    KASSERT(reused, "最后关闭后创建文件失败");
+    // 这三版分配器都优先取所在组最低的空闲编号。
+    KASSERT(reused->inode->ino == old_number, "最后关闭后仍未回收旧 inode");
+    close(reused);
+    remove_fixture(MINIOS_FS_TEST_RELEASE_PATH);
+    KASSERT(fresh->inode->size == 0, "旧句柄写入污染新文件");
+    close(fresh);
+    remove_fixture(MINIOS_FS_TEST_LIVE_PATH);
+}
+
+void test_index_io() {
+    constexpr char MINIOS_FS_TEST_INDEX_PATH[] = "/mnt/check_index";
+    auto* const file = open(MINIOS_FS_TEST_INDEX_PATH, MINIOS_FS_TEST_NEW_FLAGS);
+    KASSERT(file, "创建索引测试文件失败");
+    const u64 offset = minifs::MINIOS_FS_MINIFS_DIRECT_BLOCKS * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    write_disk_byte(file, offset);
+    page_cache::invalidate_inode(file->inode);
+    file->offset = offset;
+    // 第一次读取 inode，第二次读取间接索引或 extent 叶块。
+    constexpr u32 MINIOS_FS_TEST_INDEX_READ = 2;
+    drivers::virtio_blk::fail_read_once(MINIOS_FS_TEST_INDEX_READ);
+    u8 value{};
+    const auto failed = read(file, &value, 1);
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(failed < 0 && file->offset == offset, "索引读取错误被当成空洞");
+    KASSERT(file->inode->cached_pages.empty(), "错误数据进入缓存");
+    const auto bytes = read(file, &value, 1);
+    KASSERT(bytes == 1 && value == MINIOS_FS_TEST_DISK_BYTE, "重试没有读到原数据");
+    // 未映射的有效页仍须读出零，与读取索引失败区分。
+    file->offset = 0;
+    value = MINIOS_FS_TEST_DISK_BYTE;
+    const auto hole_bytes = read(file, &value, 1);
+    KASSERT(hole_bytes == 1 && value == 0, "正常空洞未补零");
+    close(file);
+    remove_fixture(MINIOS_FS_TEST_INDEX_PATH);
+}
+
+}  // namespace
+
 void check_filesystems() {
+    test_directory_io();
+    test_open_unlink();
+    test_index_io();
+    lib::kprintf("[storage] directory I/O, last close and index retry: PASS\n");
     test_dirty_retry();
     test_tmpfs_limits();
     test_vfs_limits();
@@ -263,7 +366,13 @@ void check_filesystems() {
                  ds.negative_hits);
 
     // --- Test 4: minifs (ext2-like) on VirtIO-Blk + Page Cache + across-reboot persistence ---
-    File* persist_check = open("/mnt/boot_marker.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+    // 这个名字尚未进缓存。一次目录读取失败不能掩盖上次启动留下的文件。
+    constexpr char MINIOS_FS_TEST_MARKER_PATH[] = "/mnt/boot_marker.txt";
+    drivers::virtio_blk::fail_read_once(1);
+    auto* const interrupted = open(MINIOS_FS_TEST_MARKER_PATH);
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(!interrupted, "注入目录读取错误未生效");
+    File* persist_check = open(MINIOS_FS_TEST_MARKER_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
     if (persist_check != nullptr) {
         char mbuf[64]{};
         isize mn = read(persist_check, mbuf, sizeof(mbuf) - 1);

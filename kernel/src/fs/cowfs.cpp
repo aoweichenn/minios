@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <fs/cowfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -142,7 +143,11 @@ i32 lookup_block_locked(const CowFileNode* file, usize index) {
 
 void clear_leaves_locked(CowFileNode* file) {
     for (auto*& leaf : file->leaves) {
-        if (leaf && --leaf->refs == 0) {
+        if (!leaf) {
+            continue;
+        }
+        --leaf->refs;
+        if (!leaf->refs) {
             for (const auto block : leaf->blocks) {
                 put_block_locked(block);
             }
@@ -167,7 +172,11 @@ CowFileNode* clone_file_node_locked(const CowFileNode* src) {
 }
 
 void put_file_node_locked(CowFileNode* fn) {
-    if (fn && --fn->refcount == 0) {
+    if (!fn) {
+        return;
+    }
+    --fn->refcount;
+    if (!fn->refcount) {
         clear_leaves_locked(fn);
         delete fn;
     }
@@ -192,7 +201,8 @@ void put_root_locked(CowRoot* r) {
     if (!r) {
         return;
     }
-    if (--r->refcount == 0) {
+    --r->refcount;
+    if (!r->refcount) {
         for (usize i = 0; i < r->num_files; ++i) {
             put_file_node_locked(r->files[i]);
         }
@@ -244,6 +254,40 @@ i32 find_file_by_ino_locked(const CowRoot* root, u64 ino) {
 // VFS FileOps & InodeOps for /cow
 // ---------------------------------------------------------------------------
 
+// 两种根共用同一套分页、空洞补零和 EOF 规则。只在调用者持有 g_cow_lock 时借用文件节点。
+usize read_node_locked(const CowFileNode* fn, u64 offset, void* buf, usize len) {
+    if (offset >= fn->size) {
+        return 0;
+    }
+
+    usize avail = static_cast<usize>(fn->size - offset);
+    usize to_read = len < avail ? len : avail;
+    usize done = 0;
+    auto* dst = static_cast<u8*>(buf);
+
+    while (done < to_read) {
+        u64 blk_idx = offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+        usize blk_off = static_cast<usize>(offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
+        usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - blk_off;
+        if (chunk > to_read - done) {
+            chunk = to_read - done;
+        }
+        if (blk_idx >= MINIOS_FS_COWFS_FILE_BLOCK_LIMIT) {
+            break;
+        }
+
+        const auto phys = lookup_block_locked(fn, blk_idx);
+        if (phys >= 0 && g_blocks[phys].pa != 0) {
+            memcpy(dst + done, arch::direct_ptr<const u8>(g_blocks[phys].pa) + blk_off, chunk);
+        } else {
+            memset(dst + done, 0, chunk);
+        }
+        offset += chunk;
+        done += chunk;
+    }
+    return done;
+}
+
 isize cow_file_read(File* file, void* buf, usize len) {
     if (!file) {
         return -1;
@@ -263,36 +307,9 @@ isize cow_file_read(File* file, void* buf, usize len) {
 
     CowFileNode* fn = root->files[idx];
     file->inode->size = fn->size;
-    if (file->offset >= fn->size) {
-        return 0;
-    }
-
-    usize avail = static_cast<usize>(fn->size - file->offset);
-    usize to_read = len < avail ? len : avail;
-    usize done = 0;
-    auto* dst = static_cast<u8*>(buf);
-
-    while (done < to_read) {
-        u64 blk_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize blk_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
-        usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - blk_off;
-        if (chunk > to_read - done) {
-            chunk = to_read - done;
-        }
-        if (blk_idx >= MINIOS_FS_COWFS_FILE_BLOCK_LIMIT) {
-            break;
-        }
-
-        const auto phys = lookup_block_locked(fn, blk_idx);
-        if (phys >= 0 && g_blocks[phys].pa != 0) {
-            memcpy(dst + done, arch::direct_ptr<const u8>(g_blocks[phys].pa) + blk_off, chunk);
-        } else {
-            memset(dst + done, 0, chunk);
-        }
-        file->offset += chunk;
-        done += chunk;
-    }
-    return static_cast<isize>(done);
+    const auto bytes = read_node_locked(fn, file->offset, buf, len);
+    file->offset += bytes;
+    return static_cast<isize>(bytes);
 }
 
 isize cow_file_write(File* file, const void* buf, usize len) {
@@ -318,14 +335,13 @@ isize cow_file_write(File* file, const void* buf, usize len) {
 
     // Copy-on-Write transaction: clone Root + target FileNode; NEVER mutate old
     // committed root or shared blocks in-place!
-    CowRoot* new_root = clone_root_locked(old_root);
+    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {
         return -1;
     }
     CowFileNode* old_fn = old_root->files[idx];
     CowFileNode* new_fn = clone_file_node_locked(old_fn);
     if (!new_fn) {
-        put_root_locked(new_root);
         return -1;
     }
     put_file_node_locked(new_root->files[idx]);
@@ -378,11 +394,10 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     }
 
     if (!done && len) {
-        put_root_locked(new_root);
         return -1;
     }
     file->inode->size = new_fn->size;
-    commit_new_root_locked(new_root);
+    commit_new_root_locked(new_root.release());
     return static_cast<isize>(done);
 }
 
@@ -396,6 +411,9 @@ const FileOps MINIOS_FS_COWFS_FILE_OPS = {
 
 Inode* make_vfs_inode(u64 ino, u64 size) {
     auto* node = new Inode();
+    if (!node) {
+        return nullptr;
+    }
     node->ino = ino;
     node->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     node->size = size;
@@ -422,13 +440,12 @@ Inode* cow_create(Inode*, const char* name) {
         return nullptr;
     }
 
-    CowRoot* new_root = clone_root_locked(old_root);
+    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {
         return nullptr;
     }
     auto* fn = new CowFileNode();
     if (!fn) {
-        put_root_locked(new_root);
         return nullptr;
     }
     strncpy(fn->name, name, sizeof(fn->name) - 1);
@@ -437,8 +454,12 @@ Inode* cow_create(Inode*, const char* name) {
     fn->refcount = 1;
 
     new_root->files[new_root->num_files++] = fn;
-    commit_new_root_locked(new_root);
-    return make_vfs_inode(fn->ino, 0);
+    auto* inode = make_vfs_inode(fn->ino, 0);
+    if (!inode) {
+        return nullptr;
+    }
+    commit_new_root_locked(new_root.release());
+    return inode;
 }
 
 void cow_truncate(Inode* inode, u64 new_size) {
@@ -452,13 +473,12 @@ void cow_truncate(Inode* inode, u64 new_size) {
         return;
     }
 
-    CowRoot* new_root = clone_root_locked(old_root);
+    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {
         return;
     }
     CowFileNode* new_fn = clone_file_node_locked(old_root->files[idx]);
     if (!new_fn) {
-        put_root_locked(new_root);
         return;
     }
     put_file_node_locked(new_root->files[idx]);
@@ -469,7 +489,7 @@ void cow_truncate(Inode* inode, u64 new_size) {
     }
     new_fn->size = new_size;
     inode->size = new_size;
-    commit_new_root_locked(new_root);
+    commit_new_root_locked(new_root.release());
 }
 
 usize cow_readdir(Inode*, DirEntryInfo* out, usize max_entries) {
@@ -574,21 +594,20 @@ bool reflink(const char* src_name, const char* dst_name) {
         return false;
     }
 
-    CowRoot* new_root = clone_root_locked(old_root);
+    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {
         return false;
     }
     // Clone metadata sharing ALL data blocks via refcount (0 bytes copied!)
     CowFileNode* clone_fn = clone_file_node_locked(old_root->files[src_idx]);
     if (!clone_fn) {
-        put_root_locked(new_root);
         return false;
     }
     strncpy(clone_fn->name, dst_name, sizeof(clone_fn->name) - 1);
     clone_fn->ino = g_next_ino++;
     new_root->files[new_root->num_files++] = clone_fn;
 
-    commit_new_root_locked(new_root);
+    commit_new_root_locked(new_root.release());
     ++g_reflinks;
     return true;
 }
@@ -638,31 +657,7 @@ isize read_snapshot_file(const char* snap_name, const char* file_name, void* buf
         return -1;
     }
 
-    CowFileNode* fn = snap_root->files[idx];
-    if (offset >= fn->size) {
-        return 0;
-    }
-    usize avail = static_cast<usize>(fn->size - offset);
-    usize to_read = len < avail ? len : avail;
-    usize done = 0;
-    auto* dst = static_cast<u8*>(buf);
-    while (done < to_read) {
-        u64 blk_idx = offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize blk_off = static_cast<usize>(offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
-        usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - blk_off;
-        if (chunk > to_read - done) {
-            chunk = to_read - done;
-        }
-        const auto phys = lookup_block_locked(fn, blk_idx);
-        if (phys >= 0 && g_blocks[phys].pa != 0) {
-            memcpy(dst + done, arch::direct_ptr<const u8>(g_blocks[phys].pa) + blk_off, chunk);
-        } else {
-            memset(dst + done, 0, chunk);
-        }
-        offset += chunk;
-        done += chunk;
-    }
-    return static_cast<isize>(done);
+    return static_cast<isize>(read_node_locked(snap_root->files[idx], offset, buf, len));
 }
 
 CowStats stats() {

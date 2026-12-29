@@ -3,6 +3,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/page.hpp>
 #include <tests/boot.hpp>
 
 namespace tests {
@@ -85,9 +86,21 @@ void check_snapshots() {
     file->offset = MINIOS_FS_COWFS_TEST_OFFSET;
     KASSERT(write(file, &MINIOS_FS_COWFS_MODIFIED_BYTE, 1) == 1, "末页写时复制失败");
     u8 old = 0;
-    KASSERT(read_snapshot_file("large-before", "large", &old, 1, MINIOS_FS_COWFS_TEST_OFFSET) == 1 &&
-                old == MINIOS_FS_COWFS_INITIAL_BYTE,
-            "快照内容错误");
+    const auto copied = read_snapshot_file("large-before", "large", &old, 1, MINIOS_FS_COWFS_TEST_OFFSET);
+    KASSERT(copied == 1 && old == MINIOS_FS_COWFS_INITIAL_BYTE, "快照内容错误");
+    constexpr u64 MINIOS_TEST_SNAPSHOT_HOLE_OFFSET = mm::MINIOS_MM_PAGE_SIZE_BYTES - 1;
+    u8 hole[2]{1, 1};
+    const auto from_snapshot =
+        read_snapshot_file("large-before", "large", hole, sizeof(hole), MINIOS_TEST_SNAPSHOT_HOLE_OFFSET);
+    KASSERT(from_snapshot == sizeof(hole), "跨页空洞短读");
+    KASSERT(!hole[0] && !hole[1], "快照空洞未补零");
+    file->offset = MINIOS_TEST_SNAPSHOT_HOLE_OFFSET;
+    hole[0] = 1;
+    hole[1] = 1;
+    const auto from_live = read(file, hole, sizeof(hole));
+    KASSERT(from_live == sizeof(hole), "当前根空洞短读");
+    KASSERT(!hole[0] && !hole[1], "当前根空洞未补零");
+    KASSERT(file->offset == MINIOS_TEST_SNAPSHOT_HOLE_OFFSET + sizeof(hole), "文件偏移未更新");
     close(file);
     lib::kprintf("[limits] cowfs sparse 1 GiB + snapshot: PASS\n");
     delete[] wbuf;

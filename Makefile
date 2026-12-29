@@ -72,6 +72,7 @@ CXX_SRCS := \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
+	kernel/src/proc/user_access.cpp \
 	kernel/src/proc/syscall.cpp \
 	kernel/src/init/boot.cpp \
 	kernel/src/tests/memory.cpp \

@@ -41,7 +41,7 @@ private:
 // Per-CPU active slab fast-path state (analogous to Linux `struct
 // kmem_cache_cpu`). Cache-line aligned to eliminate false sharing across SMP
 // cores. Invariant: while `page` is bound to a CPU, `live_objects ==
-// page->slab_inuse - free_count`.
+// page->slab.inuse - free_count`.
 struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PerCpuSlab {
     Page* page = nullptr;
     FreeNode* freelist = nullptr;  // Owned exclusively by this CPU (IRQ-disabled, lock-free!)
@@ -84,7 +84,7 @@ public:
         if (local.page != nullptr) {
             // Check if other CPUs remotely freed objects back into our active
             // page
-            if (local.page->slab_freelist != nullptr) {
+            if (local.page->slab.freelist != nullptr) {
                 steal_remote_freelist_locked(local, local.page);
                 this->lock_.unlock();
                 FreeNode* obj = local.freelist;
@@ -130,7 +130,7 @@ public:
     }
 
     void free(Page* page, void* obj) {
-        KASSERT(page->slab_cache == this, "SLUB free cache mismatch");
+        KASSERT(page->slab.cache == this, "SLUB free cache mismatch");
 
         // Poison payload bytes (after FreeNode header) to surface UAF quickly
         if (this->obj_size_ > sizeof(FreeNode)) {
@@ -155,12 +155,12 @@ public:
         // under cache lock
         this->lock_.lock();
 
-        bool was_full = (page->slab_freelist == nullptr);
+        bool was_full = (page->slab.freelist == nullptr);
         auto* node = static_cast<FreeNode*>(obj);
-        node->next = static_cast<FreeNode*>(page->slab_freelist);
-        page->slab_freelist = node;
-        KASSERT(page->slab_inuse > 0, "SLUB double-free detected (inuse == 0)");
-        --page->slab_inuse;
+        node->next = static_cast<FreeNode*>(page->slab.freelist);
+        page->slab.freelist = node;
+        KASSERT(page->slab.inuse > 0, "SLUB double-free detected (inuse == 0)");
+        --page->slab.inuse;
 
         bool is_active_anywhere = false;
         for (usize i = 0; i < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++i) {
@@ -171,7 +171,7 @@ public:
         }
 
         if (!is_active_anywhere) {
-            if (page->slab_inuse == 0) {
+            if (page->slab.inuse == 0) {
                 if (!was_full) {
                     page->link.unlink();
                 }
@@ -190,13 +190,13 @@ public:
 
 private:
     static void steal_remote_freelist_locked(PerCpuSlab& local, Page* page) {
-        auto* head = static_cast<FreeNode*>(page->slab_freelist);
-        page->slab_freelist = nullptr;
+        auto* head = static_cast<FreeNode*>(page->slab.freelist);
+        page->slab.freelist = nullptr;
         u16 count = 0;
         for (FreeNode* cur = head; cur != nullptr; cur = cur->next) {
             ++count;
         }
-        page->slab_inuse = static_cast<u16>(page->slab_inuse + count);
+        page->slab.inuse = static_cast<u16>(page->slab.inuse + count);
         local.freelist = head;
         local.free_count = count;
     }
@@ -208,19 +208,19 @@ private:
         }
         Page* page = buddy::pa_to_page(pa);
         page->flags |= MINIOS_MM_PAGE_SLAB_MASK;
-        page->slab_cache = this;
-        page->slab_inuse = 0;
-        page->slab_capacity = static_cast<u16>(mm::MINIOS_MM_PAGE_SIZE_BYTES / this->obj_size_);
+        page->slab.cache = this;
+        page->slab.inuse = 0;
+        page->slab.capacity = static_cast<u16>(mm::MINIOS_MM_PAGE_SIZE_BYTES / this->obj_size_);
         page->link.init();
 
         u8* base = arch::direct_ptr<u8>(pa);
         FreeNode* head = nullptr;
-        for (u16 i = page->slab_capacity; i > 0; --i) {
+        for (u16 i = page->slab.capacity; i > 0; --i) {
             auto* slot = reinterpret_cast<FreeNode*>(base + static_cast<usize>(i - 1) * this->obj_size_);
             slot->next = head;
             head = slot;
         }
-        page->slab_freelist = head;
+        page->slab.freelist = head;
         g_active_slabs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         return page;
     }
@@ -302,7 +302,7 @@ void kfree(void* ptr) {
     KASSERT(page != nullptr, "kfree: pointer outside physical RAM");
 
     if (page->is_slab()) {
-        auto* cache = static_cast<KmemCache*>(page->slab_cache);
+        auto* cache = static_cast<KmemCache*>(page->slab.cache);
         cache->free(page, ptr);
     } else {
         KASSERT((arch::physical_address(ptr) & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL)) == 0,

@@ -48,16 +48,25 @@ struct DirEntryInfo {
     u64 size;
 };
 
+// inode 为借用指针。仅成功且指针为空时，VFS 才能缓存名字不存在的结果。
+struct LookupResult {
+    Inode* inode = nullptr;
+    bool failed = false;
+};
+
 struct InodeOps {
-    Inode* (*lookup)(Inode* dir, const char* name) = nullptr;
+    LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
     Inode* (*create)(Inode* dir, const char* name) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
-    bool (*unlink)(Inode* dir, const char* name) = nullptr;
+    // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
+    bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     bool (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
     usize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries) = nullptr;
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
     void (*truncate)(Inode* inode, u64 new_size) = nullptr;
+    // stage 是调用者独占的、已写完的临时 tmpfs 文件。仅在成功时发布新内容。
+    bool (*replace)(Inode* target, Inode* stage) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
 };
@@ -105,6 +114,7 @@ struct Dentry {
     lib::Atomic<Inode*> inode{nullptr};         // nullptr => Negative Dentry!
     lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
     sync::SeqLock d_seq;
+    sync::IrqSpinLock lifetime_lock;  // 串行化打开取引用和删除最后一个名字。
     lib::ListHead hash_link{};
     lib::ListHead sibling_link{};
     lib::ListHead children{};
@@ -197,6 +207,9 @@ void file_put(File* f);
 isize read(File* file, void* buf, usize len);
 isize write(File* file, const void* buf, usize len);
 bool fsync(File* file);
+// 借用两个普通文件句柄。源从偏移零顺序读至 EOF，目标须可写且与源不同。
+// 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
+[[nodiscard]] bool replace_contents(File* source, File* destination);
 void close(File* file);
 
 bool mkdir(const char* path);

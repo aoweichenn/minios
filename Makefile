@@ -61,6 +61,7 @@ CXX_SRCS := \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

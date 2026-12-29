@@ -6,6 +6,7 @@ namespace {
 // FDT v17 头部字段的偏移量均以整个 DTB 的起点为基准。
 constexpr u32 MINIOS_MM_DTB_HEADER_MAGIC = 0xd00dfeedU;
 constexpr u64 MINIOS_MM_DTB_HEADER_BYTES = 40;
+constexpr u64 MINIOS_MM_DTB_VERSION_OFFSET = 20;
 constexpr u64 MINIOS_MM_DTB_TOTAL_OFFSET = 4;
 constexpr u64 MINIOS_MM_DTB_NODES_OFFSET = 8;
 constexpr u64 MINIOS_MM_DTB_STRINGS_OFFSET = 12;
@@ -80,7 +81,7 @@ bool read_header(const u8* base, u64 limit_bytes, Blob& blob) {
     }
 
     const Bytes file{base, total};
-    blob.size_bytes = total;
+    blob.header = {MINIOS_MM_DTB_HEADER_MAGIC, static_cast<u32>(total), read_cell(base + MINIOS_MM_DTB_VERSION_OFFSET)};
     const auto nodes_offset = read_cell(base + MINIOS_MM_DTB_NODES_OFFSET);
     const auto nodes_size = read_cell(base + MINIOS_MM_DTB_NODES_SIZE_OFFSET);
     if (!read_block(file, nodes_offset, nodes_size, blob.nodes)) {

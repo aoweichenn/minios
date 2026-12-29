@@ -2,7 +2,7 @@ extern "C" void book_storage() {
     using namespace fs;
     init();
     DcacheStats start = dcache_stats();
-    Dentry* negative = path_lookup("/tmp/s", true);
+    const auto negative = path_lookup("/tmp/s", true);
     KASSERT(negative && !path_lookup("/tmp/s"), "missing");
     DcacheStats end = dcache_stats();
     kprintf("[names] misses=%lu rcu=%lu negative=%lu\n",

@@ -127,23 +127,38 @@ struct Dentry {
     lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
     sync::SeqLock d_seq;
     sync::IrqSpinLock lifetime_lock;  // 串行化打开取引用和删除最后一个名字。
-    Dentry* hash_next = nullptr;      // 通过桶头发布后不再修改。
-    Superblock* owner_sb = nullptr;   // 发布后固定，独立于可被替换的 inode。
+    lib::Atomic<Dentry*> hash_next{nullptr};
+    lib::Atomic<u32> pins{0};        // 路径句柄和缓存的子目录项各占一个。
+    Superblock* owner_sb = nullptr;  // 发布后固定，独立于可被替换的 inode。
     lib::Atomic<u64> namespace_version{0};
     bool mount_root = false;
-    lib::ListHead sibling_link{};
-    lib::ListHead children{};
+    lib::ListHead negative_link{};
+    void init_lists() { this->negative_link.init(); }
+};
 
-    void init_lists() {
-        this->sibling_link.init();
-        this->children.init();
-    }
+// 名字的生存期与 inode 独立。只从受保护的缓存指针或已有句柄构造，复制和析构不分配。
+// 引用归零后允许淘汰负目录项。访问可变 inode 仍须持有目录项锁或独立的 inode 引用。
+class DentryRef {
+public:
+    DentryRef() = default;
+    DentryRef(decltype(nullptr)) {}
+    explicit DentryRef(Dentry* entry);
+    DentryRef(const DentryRef& other) : DentryRef(other.get()) {}
+    DentryRef& operator=(DentryRef other);
+    ~DentryRef();
+    explicit operator bool() const { return this->entry_ != nullptr; }
+    bool operator==(const Dentry* other) const { return this->entry_ == other; }
+    Dentry* get() const { return this->entry_; }
+    Dentry* operator->() const { return this->entry_; }
+
+private:
+    Dentry* entry_ = nullptr;
 };
 
 // Layer 1: File (represents an open file description with independent offset &
 // FileOps)
 struct File {
-    Dentry* dentry = nullptr;
+    DentryRef dentry;
     Inode* inode = nullptr;
     // 共享描述符的普通文件系统调用按块串行，包括用户复制失败时的偏移回退。
     sync::IrqSpinLock position_lock;
@@ -189,7 +204,10 @@ private:
     bool grow_locked(usize fd);
 };
 
+constexpr usize MINIOS_FS_DCACHE_NEGATIVE_LIMIT = 128;
 struct DcacheStats {
+    u64 negative_entries;
+    u64 evictions;
     u64 rcu_hits;
     u64 ref_hits;
     u64 misses;
@@ -211,8 +229,8 @@ void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt
 bool mount(const char* mountpoint, Superblock* sb);
 Dentry* root_dentry();
 
-// 目录项在本次启动内有效。跨删除操作访问 inode 时必须持有独立引用。
-Dentry* path_lookup(const char* path, bool allow_negative = false);
+// 路径解析成功返回持有引用的名字。查找失败返回空，允许负项时仅最后一级可以不存在。
+DentryRef path_lookup(const char* path, bool allow_negative = false);
 
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。

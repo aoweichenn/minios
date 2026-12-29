@@ -117,11 +117,12 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         delete ns;
         return nullptr;
     }
-    ns->root = fs::path_lookup(path);
-    if (!ns->root || !ns->root->mount_root) {
+    const auto root = fs::path_lookup(path);
+    if (!root || !root->mount_root) {
         delete ns;
         return nullptr;
     }
+    ns->root = root.get();
     memcpy(ns->root_path, path, bytes);
     return ns;
 }

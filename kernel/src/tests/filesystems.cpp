@@ -36,7 +36,7 @@ static void test_vfs_limits() {
     memset(path + MINIOS_FS_TEST_NAME_START, 'x', MINIOS_FS_TEST_NAME_LENGTH);
     auto* file = open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
     KASSERT(file, "无法创建长名称文件");
-    const auto* located = path_lookup(path);
+    const auto located = path_lookup(path);
     KASSERT(located, "无法创建 255 字节文件名或 4095 字节路径");
     path[MINIOS_FS_TEST_PATH_BYTES - 1] = '/';
     KASSERT(!path_lookup(path), "不应截断超长路径");
@@ -534,7 +534,7 @@ void test_resize_overlay_directory() {
     TestFile stored(open("/upper/reviewdir/new"));
     KASSERT(stored, "new subdirectory file missing from upper layer");
     expect_text(stored.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT, strlen(MINIOS_FS_RESIZE_ORIGINAL_TEXT));
-    const auto* lower_copy = path_lookup("/lower/reviewdir/new");
+    const auto lower_copy = path_lookup("/lower/reviewdir/new");
     KASSERT(!lower_copy, "overlay creation changed the lower layer");
 }
 
@@ -662,9 +662,25 @@ void check_filesystems() {
     KASSERT(pn > 20, "/proc/meminfo empty");
     lib::kprintf("[phase6] /proc/meminfo dynamic read (%ld bytes): PASS\n", pn);
 
+    {
+        const auto pinned = path_lookup("/tmp/keep-negative", true);
+        KASSERT(pinned, "pin negative entry");
+        const auto before = dcache_stats();
+        for (usize i = 0; i < 3 * MINIOS_FS_DCACHE_NEGATIVE_LIMIT; ++i) {
+            char path[64];
+            lib::ksnprintf(path, sizeof(path), "/tmp/missing-%lu", static_cast<u64>(i));
+            const auto absent = path_lookup(path);
+            KASSERT(!absent, "missing name returned an inode");
+        }
+        const auto after = dcache_stats();
+        KASSERT(after.evictions > before.evictions, "negative cache never reclaimed");
+        KASSERT(after.negative_entries <= MINIOS_FS_DCACHE_NEGATIVE_LIMIT, "negative cache exceeded limit");
+        const auto again = path_lookup("/tmp/keep-negative", true);
+        KASSERT(again.get() == pinned.get(), "active name reclaimed");
+    }
     // --- Test 3: Dcache RCU-walk multi-lookup verification ---
     for (i32 i = 0; i < 100; ++i) {
-        Dentry* d = path_lookup("/tmp/alias.txt");
+        const auto d = path_lookup("/tmp/alias.txt");
         KASSERT(d != nullptr, "RCU-walk lookup failed");
     }
     DcacheStats ds = dcache_stats();

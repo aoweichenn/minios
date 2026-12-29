@@ -42,11 +42,11 @@ bool check_limits(Cgroup& group) {
 }
 
 bool check_mount(const ContainerArg& arg) {
-    const auto* const parent = fs::path_lookup("/..");
+    const auto parent = fs::path_lookup("/..");
     if (parent != arg.mount.root) {
         return false;
     }
-    const auto* const outside = fs::path_lookup("/../proc/meminfo");
+    const auto outside = fs::path_lookup("/../proc/meminfo");
     if (outside) {
         return false;
     }

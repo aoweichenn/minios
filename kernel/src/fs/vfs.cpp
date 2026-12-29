@@ -16,6 +16,36 @@
 #include <sync/rcu.hpp>
 
 namespace fs {
+namespace {
+constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
+}
+
+DentryRef::DentryRef(Dentry* entry) {
+    if (!entry) {
+        return;
+    }
+    auto pins = entry->pins.load();
+    while (pins != MINIOS_FS_DCACHE_RETIRED_COUNT) {
+        const auto held = entry->pins.compare_exchange_weak(pins, pins + 1);
+        if (held) {
+            this->entry_ = entry;
+            return;
+        }
+    }
+}
+
+DentryRef& DentryRef::operator=(DentryRef other) {
+    auto* const old = this->entry_;
+    this->entry_ = other.entry_;
+    other.entry_ = old;
+    return *this;
+}
+
+DentryRef::~DentryRef() {
+    if (this->entry_) {
+        this->entry_->pins.fetch_sub(1);
+    }
+}
 
 namespace {
 
@@ -53,6 +83,9 @@ lib::Atomic<u64> g_rcu_hits{0};
 lib::Atomic<u64> g_ref_hits{0};
 lib::Atomic<u64> g_misses{0};
 lib::Atomic<u64> g_neg_hits{0};
+lib::ListHead g_negatives;
+lib::Atomic<u64> g_negative_entries{0};
+lib::Atomic<u64> g_evictions{0};
 
 FdTable* g_kernel_fdt = nullptr;
 
@@ -66,12 +99,12 @@ usize dcache_hash(const Dentry* parent, const char* name) {
 
 // Fast-path lock-free Dcache lookup using RCU + per-dentry SeqLock (analogous
 // to Linux RCU-walk!)
-Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
+DentryRef dcache_lookup_rcu(Dentry* parent, const char* name) {
     usize bucket = dcache_hash(parent, name);
     sync::rcu::ReadGuard rcu_guard;
 
     auto* const head = g_dcache_buckets[bucket].load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    for (auto* d = head; d; d = d->hash_next) {
+    for (auto* d = head; d; d = d->hash_next.load()) {
         u64 seq = d->d_seq.read_begin();
         bool match = (d->parent == parent && strcmp(d->name, name) == 0);
         if (d->d_seq.read_retry(seq)) {
@@ -82,23 +115,23 @@ Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
             if (d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == nullptr) {
                 g_neg_hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             }
-            return d;
+            return DentryRef(d);
         }
     }
     return nullptr;
 }
 
-Dentry* dcache_lookup_ref(Dentry* parent, const char* name) {
+DentryRef dcache_lookup_ref(Dentry* parent, const char* name) {
     usize bucket = dcache_hash(parent, name);
     sync::IrqLockGuard g(g_dcache_lock);
     auto* const head = g_dcache_buckets[bucket].load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    for (auto* d = head; d; d = d->hash_next) {
+    for (auto* d = head; d; d = d->hash_next.load()) {
         if (d->parent == parent && strcmp(d->name, name) == 0) {
             g_ref_hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             if (d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == nullptr) {
                 g_neg_hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             }
-            return d;
+            return DentryRef(d);
         }
     }
     return nullptr;
@@ -107,17 +140,63 @@ Dentry* dcache_lookup_ref(Dentry* parent, const char* name) {
 void dcache_insert(Dentry* d) {
     usize bucket = dcache_hash(d->parent, d->name);
     sync::IrqLockGuard g(g_dcache_lock);
-    d->hash_next = g_dcache_buckets[bucket].load();
+    d->parent->pins.fetch_add(1);
+    d->hash_next.store(g_dcache_buckets[bucket].load());
     g_dcache_buckets[bucket].store(d, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
-void dcache_drop(Dentry* d) {
-    if (!d) {
-        return;
+// 先封住引用入口，再从桶中摘链。经过 RCU 宽限期后，慢读者也不再遍历旧的 next。
+Dentry* retire_negative_locked() {
+    for (auto* link = g_negatives.next; link != &g_negatives; link = link->next) {
+        auto* const item = lib::container_of(link, &Dentry::negative_link);
+        u32 expected = 0;
+        const auto retired = item->pins.compare_exchange_strong(expected, MINIOS_FS_DCACHE_RETIRED_COUNT);
+        if (!retired) {
+            continue;
+        }
+        auto* slot = &g_dcache_buckets[dcache_hash(item->parent, item->name)];
+        while (slot->load() != item) {
+            slot = &slot->load()->hash_next;
+        }
+        slot->store(item->hash_next.load());
+        link->unlink();
+        g_negative_entries.fetch_sub(1);
+        g_evictions.fetch_add(1);
+        return item;
     }
-    // 删除后保留负目录项，同名重建可以复用它。
-    sync::SeqWriteGuard sw(d->d_seq);
-    d->inode.store(nullptr, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return nullptr;
+}
+
+// 调用者持有该名字，且已结束序列锁写入。上限不强制回收仍在使用中的名字。
+void account_name(Dentry* name) {
+    Dentry* victim = nullptr;
+    {
+        sync::IrqLockGuard guard(g_dcache_lock);
+        if (!name->negative_link.empty()) {
+            name->negative_link.unlink();
+            g_negative_entries.fetch_sub(1);
+        }
+        if (!name->inode.load()) {
+            g_negatives.push_back(&name->negative_link);
+            g_negative_entries.fetch_add(1);
+        }
+        if (g_negative_entries.load() > MINIOS_FS_DCACHE_NEGATIVE_LIMIT) {
+            victim = retire_negative_locked();
+        }
+    }
+    if (victim) {
+        sync::rcu::synchronize();
+        victim->parent->pins.fetch_sub(1);
+        delete victim;
+    }
+}
+
+void publish_name(Dentry* name, Inode* inode) {
+    {
+        sync::SeqWriteGuard writer(name->d_seq);
+        name->inode.store(inode);
+    }
+    account_name(name);
 }
 
 // Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its
@@ -133,7 +212,7 @@ Dentry* follow_mount(Dentry* d) {
     return d;
 }
 
-Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
+DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative) {
     parent = follow_mount(parent);
     if (!parent) {
         return nullptr;
@@ -141,7 +220,7 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
 
     // Cached names and their superblock are immutable. Check the version
     // after reading the cached result, so a concurrent rollback forces retry.
-    auto* d = dcache_lookup_rcu(parent, name);
+    auto d = dcache_lookup_rcu(parent, name);
     if (d && d->owner_sb) {
         const auto version = d->namespace_version.load();
         const auto present = d->inode.load() != nullptr;
@@ -149,7 +228,7 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
             if (!allow_negative && !present) {
                 return nullptr;
             }
-            return follow_mount(d);
+            return DentryRef(follow_mount(d.get()));
         }
     }
     // 同一父目录下只允许一个发布者。先取父锁，再取子项锁。
@@ -178,25 +257,27 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
             sync::IrqLockGuard guard(d->lifetime_lock);
             auto* const old = d->inode.exchange(result.inode);
             d->namespace_version.store(version);
+            account_name(d.get());
             if (old && old != result.inode) {
                 old->nlink = 0;
                 inode_put_ref(old);
             }
         } else {
-            d = pending.release();
+            d = DentryRef(pending.release());
             memcpy(d->name, name, strlen(name) + 1);
             d->parent = parent;
             d->owner_sb = dir->sb;
             d->namespace_version.store(version);
             d->inode.store(result.inode);
             d->init_lists();
-            dcache_insert(d);
+            dcache_insert(d.get());
+            account_name(d.get());
         }
     }
     if (!allow_negative && !d->inode.load()) {
         return nullptr;
     }
-    return follow_mount(d);
+    return DentryRef(follow_mount(d.get()));
 }
 
 Dentry* path_root() {
@@ -211,13 +292,13 @@ Dentry* path_root() {
 
 // Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
 // ("c")
-bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
+bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
     if (!valid_path(path)) {
         return false;
     }
 
     auto* const root = path_root();
-    auto* cur = root;
+    DentryRef cur(root);
     const char* p = path;
     while (*p == '/') {
         ++p;
@@ -250,7 +331,7 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
             if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
                 return false;
             }
-            out_parent = follow_mount(cur);
+            out_parent = DentryRef(follow_mount(cur.get()));
             memcpy(out_name, comp, len + 1);
             return out_parent != nullptr;
         }
@@ -259,10 +340,10 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
             // stay
         } else if (strcmp(comp, "..") == 0) {
             if (cur != root && cur->parent) {
-                cur = cur->parent;
+                cur = DentryRef(cur->parent);
             }
         } else {
-            cur = lookup_child(cur, comp, /*allow_negative=*/false);
+            cur = lookup_child(cur.get(), comp, /*allow_negative=*/false);
             if (!cur) {
                 return false;
             }
@@ -336,6 +417,8 @@ FdTable& kernel_fd_table() {
 
 DcacheStats dcache_stats() {
     return DcacheStats{
+        .negative_entries = g_negative_entries.load(),
+        .evictions = g_evictions.load(),
         .rcu_hits = g_rcu_hits.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
         .ref_hits = g_ref_hits.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
         .misses = g_misses.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
@@ -377,7 +460,7 @@ bool mount(const char* mountpoint, Superblock* sb) {
         return true;
     }
 
-    Dentry* mp = path_lookup(mountpoint, /*allow_negative=*/false);
+    const auto mp = path_lookup(mountpoint, /*allow_negative=*/false);
     if (!mp || mp->mount_root) {
         return false;
     }
@@ -392,18 +475,18 @@ bool mount(const char* mountpoint, Superblock* sb) {
 
     strncpy(g_mounts[g_num_mounts].path, mountpoint, sizeof(g_mounts[0].path) - 1);
     g_mounts[g_num_mounts].sb = sb;
-    g_mounts[g_num_mounts].mountpoint_dentry = mp;
+    g_mounts[g_num_mounts].mountpoint_dentry = mp.get();
     ++g_num_mounts;
     return true;
 }
 
-Dentry* path_lookup(const char* path, bool allow_negative) {
+DentryRef path_lookup(const char* path, bool allow_negative) {
     if (!valid_path(path) || !g_root_dentry) {
         return nullptr;
     }
 
     auto* const root = path_root();
-    auto* cur = root;
+    DentryRef cur(root);
     const char* p = path;
     while (*p == '/') {
         ++p;
@@ -436,10 +519,10 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
             // no-op
         } else if (strcmp(comp, "..") == 0) {
             if (cur != root && cur->parent) {
-                cur = cur->parent;
+                cur = DentryRef(cur->parent);
             }
         } else {
-            cur = lookup_child(cur, comp, is_last && allow_negative);
+            cur = lookup_child(cur.get(), comp, is_last && allow_negative);
             if (!cur) {
                 return nullptr;
             }
@@ -457,7 +540,7 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
 }
 
 Inode* lookup_inode(const char* path) {
-    auto* const d = path_lookup(path);
+    const auto d = path_lookup(path);
     if (!d) {
         return nullptr;
     }
@@ -545,8 +628,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate) {
         if (!ino) {
             return nullptr;
         }
-        sync::SeqWriteGuard writer(d->d_seq);
-        d->inode.store(ino);
+        publish_name(d, ino);
     }
     if (!can_open(*ino, mode, truncate)) {
         return nullptr;
@@ -567,7 +649,7 @@ File* open(const char* path, u32 flags) {
         return nullptr;
     }
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
-    auto* const d = path_lookup(path, create);
+    const auto d = path_lookup(path, create);
     if (!d) {
         return nullptr;
     }
@@ -580,9 +662,9 @@ File* open(const char* path, u32 flags) {
     const auto can_create = has_parent && !d->mount_root;
     if (create && can_create) {
         sync::IrqLockGuard parent(d->parent->lifetime_lock);
-        ino = acquire_open_inode(d, flags, mode, truncate);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate);
     } else {
-        ino = acquire_open_inode(d, flags, mode, truncate);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate);
     }
     if (!ino) {
         return nullptr;
@@ -644,14 +726,14 @@ void close(File* file) {
 }
 
 bool mkdir(const char* path) {
-    Dentry* parent = nullptr;
+    DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
     if (!resolved) {
         return false;
     }
 
-    auto* const entry = lookup_child(parent, name, true);
+    const auto entry = lookup_child(parent.get(), name, true);
     if (!entry || entry->mount_root) {
         return false;
     }
@@ -671,24 +753,23 @@ bool mkdir(const char* path) {
     if (!created) {
         return false;
     }
-    sync::SeqWriteGuard writer(entry->d_seq);
-    entry->inode.store(created);
+    publish_name(entry.get(), created);
     return true;
 }
 
 static bool unlink_matching(const char* path, Inode* expected_empty) {
-    Dentry* parent = nullptr;
+    DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
     if (!resolved) {
         return false;
     }
 
-    Dentry* target_d = path_lookup(path, /*allow_negative=*/false);
+    const auto target_d = path_lookup(path, /*allow_negative=*/false);
     if (!target_d || target_d->mount_root) {
         return false;
     }
-    if (target_d->parent != parent || target_d == parent) {
+    if (target_d->parent != parent || target_d == parent.get()) {
         return false;
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
@@ -719,7 +800,7 @@ static bool unlink_matching(const char* path, Inode* expected_empty) {
         if (!removed) {
             return false;
         }
-        dcache_drop(target_d);
+        publish_name(target_d.get(), nullptr);
         last_link = target->nlink == 0;
     }
     if (last_link) {
@@ -758,7 +839,7 @@ bool link(const char* old_path, const char* new_path) {
     if (!target || target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return false;
     }
-    Dentry* parent = nullptr;
+    DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     if (!valid_path(new_path)) {
         return false;
@@ -771,7 +852,7 @@ bool link(const char* old_path, const char* new_path) {
     if (!resolved) {
         return false;
     }
-    auto* const entry = lookup_child(parent, name, true);
+    const auto entry = lookup_child(parent.get(), name, true);
     if (!entry || entry->mount_root) {
         return false;
     }
@@ -795,8 +876,7 @@ bool link(const char* old_path, const char* new_path) {
     if (!linked) {
         return false;
     }
-    sync::SeqWriteGuard writer(entry->d_seq);
-    entry->inode.store(target);
+    publish_name(entry.get(), target);
     return true;
 }
 
@@ -804,7 +884,7 @@ usize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip
     if (!out || !max_entries) {
         return 0;
     }
-    Dentry* d = path_lookup(path, /*allow_negative=*/false);
+    const auto d = path_lookup(path, /*allow_negative=*/false);
     if (!d) {
         return 0;
     }

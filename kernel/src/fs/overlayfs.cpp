@@ -84,7 +84,7 @@ bool prepare_parent(char* path) {
             continue;
         }
         *p = 0;
-        auto* dir = path_lookup(path);
+        auto dir = path_lookup(path);
         if (!dir) {
             const auto created = mkdir(path);
             if (!created) {
@@ -267,7 +267,7 @@ LookupResult resolve_child(Inode* dir, const char* name, bool create) {
     if (!create) {
         copied = path_lookup(upper.get()) != nullptr;
         if (!copied) {
-            const auto* source = path_lookup(lower.get());
+            const auto source = path_lookup(lower.get());
             if (!source) {
                 return {};
             }
@@ -396,7 +396,7 @@ bool merge_layer(OverlayNode& node, bool upper, DirectoryBatch& batch, DirEntryI
                 if (!duplicate) {
                     return false;
                 }
-                const auto* shadow = path_lookup(duplicate.get());
+                const auto shadow = path_lookup(duplicate.get());
                 if (shadow) {
                     continue;
                 }
@@ -405,7 +405,7 @@ bool merge_layer(OverlayNode& node, bool upper, DirectoryBatch& batch, DirEntryI
                     if (!marker) {
                         return false;
                     }
-                    const auto* hidden = path_lookup(marker.get());
+                    const auto hidden = path_lookup(marker.get());
                     if (hidden) {
                         continue;
                     }

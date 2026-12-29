@@ -202,7 +202,7 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
     }
     usize n = fs::readdir(path, ents, 64);
     if (n == 0) {
-        fs::Dentry* d = fs::path_lookup(path, false);
+        const auto d = fs::path_lookup(path, false);
         if (!d) {
             lib::kprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE,
                          raw_path ? raw_path : path, MINIOS_SHELL_ANSI_RESET_CODE);

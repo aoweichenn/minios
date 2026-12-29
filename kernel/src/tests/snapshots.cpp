@@ -66,7 +66,7 @@ void check_snapshots() {
 
     // 6. Atomic 1-click rollback to "snap1" -> restores original 'A's!
     KASSERT(rollback_snapshot("snap1"), "cowfs: rollback_snapshot failed");
-    const auto* const entry = path_lookup("/cow/clone.bin");
+    const auto entry = path_lookup("/cow/clone.bin");
     KASSERT(!entry, "rollback retained clone name");
     auto* const replacement = open("/cow/clone.bin", MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_RDWR_MODE);
     KASSERT(replacement, "recreate rolled back clone");

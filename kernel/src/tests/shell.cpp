@@ -136,12 +136,12 @@ void check_shell() {
     run_fixture("mkdir /tmp/sh_guard_dir");
     run_fixture("write /tmp/sh_guard_dir/child guard-child");
     run_fixture("rm /tmp/sh_guard_dir");
-    auto* const kept_child = fs::path_lookup("/tmp/sh_guard_dir/child");
+    const auto kept_child = fs::path_lookup("/tmp/sh_guard_dir/child");
     KASSERT(kept_child, "shell rm removed child");
     run_fixture("mv /tmp/sh_guard_dir /tmp/sh_guard_file");
-    auto* const kept_source = fs::path_lookup("/tmp/sh_guard_dir/child");
+    const auto kept_source = fs::path_lookup("/tmp/sh_guard_dir/child");
     KASSERT(kept_source, "shell mv removed source directory");
-    auto* const unexpected = fs::path_lookup("/tmp/sh_guard_file");
+    const auto unexpected = fs::path_lookup("/tmp/sh_guard_file");
     KASSERT(!unexpected, "shell mv created file from directory");
     run_fixture("write /tmp/sh_guard_dst guard-target");
     run_fixture("cp /tmp/sh_guard_dir /tmp/sh_guard_dst");

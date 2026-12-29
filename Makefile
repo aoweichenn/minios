@@ -74,6 +74,8 @@ CXX_SRCS := \
 	kernel/src/fs/overlayfs.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
+	kernel/src/init/boot.cpp \
+	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

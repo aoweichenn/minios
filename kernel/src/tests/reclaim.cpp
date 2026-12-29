@@ -3,6 +3,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/trap.hpp>
+#include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -442,4 +443,51 @@ void check_reclaim() {
     check_huge_pages();
     check_kasan();
 }
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+void check_pressure() {
+    const auto initial = vmscan::stats();
+    KASSERT(initial.reclaimed.direct && initial.oom_kills, "expected direct reclaim + bounded OOM");
+    lib::kprintf("[reclaim] direct swap: PASS (pages=%lu)\n", initial.reclaimed.direct);
+    fs::page_cache::shrink_lru(0);
+    auto* const file = fs::open("/mnt/reclaim", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE |
+                                                    fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
+    // 连同终止字节落盘，读回逐字节核对完整缓冲区。
+    constexpr char MINIOS_MM_RECLAIM_TEST_DATA[] = "dirty-page-readback";
+    KASSERT(file, "seed page");
+    KASSERT(fs::write(file, MINIOS_MM_RECLAIM_TEST_DATA, sizeof(MINIOS_MM_RECLAIM_TEST_DATA)) ==
+                sizeof(MINIOS_MM_RECLAIM_TEST_DATA),
+            "seed page");
+    const auto before = vmscan::stats().reclaimed.background;
+    paddr_t head = 0;
+    while (!vmscan::below_low_watermark()) {
+        const auto page = buddy::alloc_page(false);
+        KASSERT(page, "pressure reserve");
+        *arch::direct_ptr<paddr_t>(page) = head;
+        head = page;
+    }
+    // 一次真实缓存未命中触发工作线程。测试不直接调用回收器。
+    auto* const probe = fs::page_cache::get_page(file->inode, 1, true);
+    KASSERT(probe, "pressure probe");
+    fs::page_cache::release_page(probe);
+    for (usize round = 0; round < 100000 && vmscan::stats().reclaimed.background == before; ++round) {
+        sched::yield();
+    }
+    KASSERT(vmscan::stats().reclaimed.background > before && fs::page_cache::stats().dirty_pages == 0,
+            "worker did not write back page");
+    while (head) {
+        const auto page = head;
+        head = *arch::direct_ptr<paddr_t>(page);
+        buddy::free_page(page);
+    }
+    file->offset = 0;
+    const auto misses = fs::page_cache::stats().misses;
+    char buf[sizeof(MINIOS_MM_RECLAIM_TEST_DATA)]{};
+    KASSERT(fs::read(file, buf, sizeof(buf)) == sizeof(buf), "reclaim readback");
+    KASSERT(memcmp(buf, MINIOS_MM_RECLAIM_TEST_DATA, sizeof(buf)) == 0, "reclaim readback");
+    KASSERT(fs::page_cache::stats().misses > misses, "reclaim expected backing read");
+    fs::close(file);
+    KASSERT(fs::unlink("/mnt/reclaim"), "reclaim cleanup");
+    lib::kprintf("[reclaim] background dirty readback: PASS\n");
+}
+#endif
 }  // namespace tests

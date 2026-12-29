@@ -10,7 +10,13 @@ namespace mm {
 
 struct MmStruct;
 
+struct ReclaimedPages {
+    u64 direct;
+    u64 background;
+};
+
 struct VmScanStats {
+    ReclaimedPages reclaimed;
     u64 active_pages;
     u64 inactive_pages;
     u64 rmap_entries;
@@ -112,9 +118,6 @@ void start_reclaimer();
 // 文件页分配前调用，低于低水位时通知后台线程，不执行磁盘 I/O。
 void notify_file_pressure();
 bool prepare_user_page();
-#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
-void test_pressure();
-#endif
 
 // ---------------------------------------------------------------------------
 // OOM Killer (Linux oom_badness scoring)

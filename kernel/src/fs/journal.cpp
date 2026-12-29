@@ -343,6 +343,10 @@ i32 replay() {
     return 1;
 }
 
+bool pending() {
+    return g_pending;
+}
+
 JournalStats stats() {
     return g_stats;
 }

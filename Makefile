@@ -77,6 +77,7 @@ CXX_SRCS := \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

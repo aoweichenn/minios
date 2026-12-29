@@ -1,43 +1,26 @@
 #include <arch/csr.hpp>
 #include <arch/sbi.hpp>
 #include <init/boot.hpp>
-#include <lib/endian.hpp>
+#include <init/dtb_probe.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/types.hpp>
 
 namespace {
-constexpr u32 MINIOS_INIT_DTB_HEADER_MAGIC = 0xd00dfeedU;
-
-struct FdtHeader {
-    u32 magic;
-    u32 totalsize;
-    u32 off_dt_struct;
-    u32 off_dt_strings;
-    u32 off_mem_rsvmap;
-    u32 version;
-    u32 last_comp_version;
-    u32 boot_cpuid_phys;
-    u32 size_dt_strings;
-    u32 size_dt_struct;
-};
-
 void inspect_dtb(paddr_t dtb_pa) {
-    if (dtb_pa == 0) {
+    // OpenSBI 传入物理地址，没有单独传入映射长度。启动期信任固件提供可读的固定前缀。
+    init::DtbSummary info{};
+    const auto* bytes = reinterpret_cast<const void*>(dtb_pa);
+    if (!init::read_dtb_prefix(bytes, init::MINIOS_INIT_DTB_PREFIX_BYTES, info)) {
         lib::kprintf("[minios] DTB pointer is null!\n");
         return;
     }
-
-    const auto* hdr = reinterpret_cast<const FdtHeader*>(dtb_pa);
-    u32 magic = lib::bswap32(hdr->magic);
-    u32 totalsize = lib::bswap32(hdr->totalsize);
-    u32 version = lib::bswap32(hdr->version);
-
     lib::kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
-    if (magic == MINIOS_INIT_DTB_HEADER_MAGIC) {
-        lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", magic, totalsize, version);
-    } else {
-        lib::kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n", magic, MINIOS_INIT_DTB_HEADER_MAGIC);
+    if (!info.valid_prefix()) {
+        lib::kprintf("[minios] Invalid DTB prefix: magic=0x%08x size=%u\n", info.magic, info.size_bytes);
+        return;
     }
+    lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", info.magic, info.size_bytes,
+                 info.version);
 }
 }  // namespace
 

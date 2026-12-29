@@ -48,7 +48,4 @@ u64 exec(const Insn* prog, usize len, u64 ctx_arg);
 void map_clear();
 u64 map_get(usize key);
 
-// Phase 9 mini-eBPF Verifier + VM + Latency Histogram Map self-test
-void run_phase9_bpf_tests();
-
 }  // namespace bpf

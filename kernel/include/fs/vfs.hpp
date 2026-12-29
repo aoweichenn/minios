@@ -221,8 +221,4 @@ struct MiniFsStats {
 };
 bool get_minifs_stats(MiniFsStats& out);
 
-// Phase 6 comprehensive VFS + Page Cache + minifs + WAL + RCU-walk + OverlayFS
-// test suite
-void run_phase6_selftests();
-
 }  // namespace fs

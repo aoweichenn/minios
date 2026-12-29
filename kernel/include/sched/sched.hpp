@@ -67,7 +67,4 @@ u64 total_tasks();
 u64 total_switches();
 void dump_ps();
 
-// Phase 4 multi-core EEVDF/CFS + WaitQueue + Work-Stealing verification suite
-void run_selftests();
-
 }  // namespace sched

@@ -112,6 +112,24 @@ lib::ListHead g_sockets{};
 lib::Atomic<u16> g_ephemeral_port{40000};
 
 // 在表锁内持有引用，避免收包期间监听者或已连接套接字被关闭。
+constexpr bool accepts_segment(TcpState state) {
+    using enum TcpState;
+    switch (state) {
+        case MINIOS_NET_TCP_ESTABLISHED_STATE: {
+            [[fallthrough]];
+        }
+        case MINIOS_NET_TCP_FIN_WAIT1_STATE: {
+            [[fallthrough]];
+        }
+        case MINIOS_NET_TCP_FIN_WAIT2_STATE: {
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
 void sock_get(Socket* s) {
     s->refcnt.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
@@ -265,8 +283,9 @@ void sock_fops_close(fs::File* f) {
     }
     f->priv = nullptr;
 
-    if (s->type == MINIOS_NET_SOCKET_STREAM_TYPE && (s->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
-                                                     s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE)) {
+    const auto connected = s->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
+                           s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE;
+    if (s->type == MINIOS_NET_SOCKET_STREAM_TYPE && connected) {
         u32 peer_ip = s->peer.ip;
         u16 lport = s->local.port;
         u16 rport = s->peer.port;
@@ -384,13 +403,16 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
             if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
                 continue;
             }
-            if (s->local.port == dport && s->peer.port == sport && s->peer.ip == src_ip &&
-                s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
+            if (s->local.port != dport) {
+                continue;
+            }
+            const auto matches_peer = s->peer.port == sport && s->peer.ip == src_ip;
+            if (matches_peer && s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
                 exact = s;
                 sock_get(exact);
                 break;
             }
-            if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE && s->local.port == dport) {
+            if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
                 listener = s;
             }
         }
@@ -400,7 +422,9 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     }
 
     // 2. Passive open (SYN received on LISTEN socket)
-    if (!exact && listener && (flags & MINIOS_NET_TCP_SYN_MASK) && !(flags & MINIOS_NET_TCP_ACK_MASK)) {
+    const auto passive_open = !exact && listener;
+    const auto initial_syn = (flags & (MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK)) == MINIOS_NET_TCP_SYN_MASK;
+    if (passive_open && initial_syn) {
         auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
         if (!child) {
             sock_put(listener);
@@ -463,9 +487,7 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
             wake_events |= fs::MINIOS_FS_POLL_OUT_MASK;
         }
 
-        if (exact->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
-            exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT1_STATE ||
-            exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT2_STATE) {
+        if (accepts_segment(exact->tcp_state)) {
             if ((flags & MINIOS_NET_TCP_ACK_MASK) && ack > exact->snd_una) {
                 exact->snd_una = ack;
                 // Reno slow-start / congestion avoidance cwnd growth

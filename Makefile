@@ -60,6 +60,7 @@ CXX_SRCS := \
 	kernel/src/drivers/virtio_blk.cpp \
 	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
+	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
 	kernel/src/mm/memory_map.cpp \

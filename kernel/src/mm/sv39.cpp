@@ -56,7 +56,7 @@ u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
             if (!alloc) {
                 return nullptr;
             }
-            paddr_t next_pa = buddy::alloc_page(/*zeroed=*/true);
+            paddr_t next_pa = buddy::alloc_kernel_pages();
             if (next_pa == 0) {
                 return nullptr;
             }
@@ -93,7 +93,7 @@ void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bo
 }  // namespace
 
 PageTable* create_page_table() {
-    paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
+    paddr_t pa = buddy::alloc_kernel_pages();
     return arch::direct_ptr<PageTable>(pa);
 }
 
@@ -259,7 +259,7 @@ bool split_huge_page(PageTable* root, vaddr_t va) {
         return false;
     }
 
-    paddr_t l0_pa = buddy::alloc_page(/*zeroed=*/true);
+    paddr_t l0_pa = buddy::alloc_kernel_pages();
     if (l0_pa == 0) {
         return false;
     }

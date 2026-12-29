@@ -8,6 +8,7 @@
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 
 namespace fs::page_cache {
 
@@ -46,6 +47,10 @@ bool writeback_page_unlocked(CachedPage* cp) {
     if (mm::buddy::pa_to_page(cp->data_pa)->refcount.load() > 1) {
         mm::protect_cached_page(inode, cp->page_index, cp->data_pa);
     }
+    // 回收线程可能运行于另一资源组，写回产生的后备页仍由原缓存页的所有者承担。
+    const auto* const page = mm::buddy::pa_to_page(cp->data_pa);
+    const auto charged = page->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK;
+    proc::container::AllocationScope allocation(charged ? page->slab.owner : nullptr);
     const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
@@ -161,7 +166,10 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
 
     // Cache miss: allocate physical 4 KiB page and load from backing filesystem
     mm::vmscan::notify_file_pressure();
-    paddr_t pa = mm::buddy::alloc_page(/*zeroed=*/true);
+    auto* const owner = proc::container::allocation_group();
+    const auto shared = inode->sb && !inode->sb->private_mount;
+    proc::container::AllocationScope allocation(shared ? nullptr : owner);
+    const auto pa = mm::buddy::alloc_kernel_pages();
     if (pa == 0) {
         return nullptr;
     }

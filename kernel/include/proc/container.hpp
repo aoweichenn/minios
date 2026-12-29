@@ -50,6 +50,7 @@ struct Cgroup {
     sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
+    u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
     u64 memory_oom_rejects = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
     u64 cpu_period_ticks = 100;
@@ -58,6 +59,10 @@ struct Cgroup {
     u64 cpu_throttles = 0;
     u32 nr_tasks = 0;
 
+    // 内核分配合并字节数后向上取整到页，与用户映射共用上限。成功持有一个组引用。
+    // 归还同样字节数时释放该引用。可跨任务释放，锁内 O(1)，无内存分配。
+    [[nodiscard]] bool charge_kernel(u64 bytes);
+    void release_kernel(u64 bytes);
     bool try_charge_memory(u64 pages);
     void uncharge_memory(u64 pages);
     bool account_cpu(u64 ticks);
@@ -66,6 +71,20 @@ struct Cgroup {
 };
 
 namespace container {
+
+// 当前任务的内核分配归属。全局共享缓存不计入第一个查找者，延后写回沿用原页归属。
+// 临时切换只影响当前任务，不改变其调度配额。调用者在作用域内保持 group 有效。
+Cgroup* allocation_group();
+class AllocationScope {
+public:
+    explicit AllocationScope(Cgroup* group);
+    ~AllocationScope();
+    AllocationScope(const AllocationScope&) = delete;
+    AllocationScope& operator=(const AllocationScope&) = delete;
+
+private:
+    Cgroup* previous_;
+};
 
 // Initialize root PID/Mount namespaces and root Cgroup v2
 void init();

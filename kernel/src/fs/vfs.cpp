@@ -246,6 +246,9 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
             return nullptr;
         }
         g_misses.fetch_add(1);
+        auto* const owner = proc::container::allocation_group();
+        const auto shared = dir->sb && !dir->sb->private_mount;
+        proc::container::AllocationScope allocation(shared ? nullptr : owner);
         Dentry* fresh = nullptr;
         if (!d) {
             fresh = new Dentry();

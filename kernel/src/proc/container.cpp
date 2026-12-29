@@ -1,10 +1,47 @@
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/page.hpp>
 #include <proc/container.hpp>
+#include <sched/sched.hpp>
 #include <sched/task.hpp>
 
 namespace proc {
+
+static u64 pages_for(u64 bytes) {
+    return bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES + (bytes % mm::MINIOS_MM_PAGE_SIZE_BYTES != 0);
+}
+
+bool Cgroup::charge_kernel(u64 bytes) {
+    sync::IrqLockGuard guard(this->lock);
+    if (bytes > UINT64_MAX - this->kernel_bytes) {
+        ++this->memory_oom_rejects;
+        return false;
+    }
+    const auto next = this->kernel_bytes + bytes;
+    const auto pages = pages_for(next) - pages_for(this->kernel_bytes);
+    const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
+    if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
+        ++this->memory_oom_rejects;
+        return false;
+    }
+    this->kernel_bytes = next;
+    this->memory_current_pages += pages;
+    this->refs.fetch_add(1);
+    return true;
+}
+
+void Cgroup::release_kernel(u64 bytes) {
+    {
+        sync::IrqLockGuard guard(this->lock);
+        KASSERT(bytes <= this->kernel_bytes, "unbalanced kernel charge");
+        const auto next = this->kernel_bytes - bytes;
+        this->memory_current_pages -= pages_for(this->kernel_bytes) - pages_for(next);
+        this->kernel_bytes = next;
+    }
+    container::destroy_cgroup(this);
+}
 
 bool Cgroup::try_charge_memory(u64 pages) {
     sync::IrqLockGuard g(this->lock);
@@ -53,6 +90,19 @@ u64 Cgroup::charge_tick(u64 now) {
 }
 
 namespace container {
+
+Cgroup* allocation_group() {
+    const auto* const task = sched::current();
+    return task ? task->allocation_group : nullptr;
+}
+
+AllocationScope::AllocationScope(Cgroup* group) : previous_(allocation_group()) {
+    sched::current()->allocation_group = group;
+}
+
+AllocationScope::~AllocationScope() {
+    sched::current()->allocation_group = this->previous_;
+}
 
 namespace {
 
@@ -135,6 +185,8 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         delete ns;
         return nullptr;
     }
+    ns->upper->private_mount = true;
+    view->private_mount = true;
     ns->upper->root->mount_root = true;
     ns->root = view->root;
     ns->root->parent = ns->root;
@@ -152,13 +204,15 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
     cg->memory_max_pages = mem_max_pages;
     cg->cpu_quota_ticks = cpu_quota_ticks;
 
-    sync::IrqLockGuard g(g_ct_lock);
-    if (g_num_cgroups == MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
-        delete cg;
-        return nullptr;
+    {
+        sync::IrqLockGuard guard(g_ct_lock);
+        if (g_num_cgroups < MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
+            g_cgroups[g_num_cgroups++] = cg;
+            return cg;
+        }
     }
-    g_cgroups[g_num_cgroups++] = cg;
-    return cg;
+    delete cg;
+    return nullptr;
 }
 
 void put_pid_ns(PidNamespace* ns) {
@@ -183,6 +237,7 @@ void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup&
     task.pid_ns = &pid;
     task.mnt_ns = &mount;
     task.cgroup = &group;
+    task.allocation_group = &group;
     task.ns_pid = pid.next_pid.fetch_add(1);
     pid.task_count.fetch_add(1);
     sync::IrqLockGuard guard(group.lock);
@@ -206,6 +261,7 @@ void detach(sched::Task& task) {
         sync::IrqLockGuard guard(task.cgroup->lock);
         --task.cgroup->nr_tasks;
     }
+    task.allocation_group = nullptr;
     put_pid_ns(task.pid_ns);
     put_mnt_ns(task.mnt_ns);
     destroy_cgroup(task.cgroup);
@@ -222,16 +278,18 @@ void destroy_cgroup(Cgroup* group) {
     if (refs != 1) {
         return;
     }
-    sync::IrqLockGuard guard(g_ct_lock);
-    // 第 0 项是永久存在的根组，其他组在最后一个任务回收后释放。
-    for (usize i = 1; i < g_num_cgroups; ++i) {
-        if (g_cgroups[i] == group) {
-            g_cgroups[i] = g_cgroups[--g_num_cgroups];
-            g_cgroups[g_num_cgroups] = nullptr;
-            delete group;
-            return;
+    {
+        sync::IrqLockGuard guard(g_ct_lock);
+        for (usize i = 1; i < g_num_cgroups; ++i) {
+            if (g_cgroups[i] == group) {
+                g_cgroups[i] = g_cgroups[--g_num_cgroups];
+                g_cgroups[g_num_cgroups] = nullptr;
+                break;
+            }
         }
     }
+    // 组本身可能由父组付费。释放它可以递归销毁父组，必须先退出注册表锁。
+    delete group;
 }
 
 usize format_proc_cgroups(char* buf, usize cap) {

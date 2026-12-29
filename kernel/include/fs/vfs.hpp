@@ -103,6 +103,7 @@ struct FileOps {
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
+    bool private_mount = false;  // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
     Dentry* root = nullptr;
     // 快照切换或后端直接创建名字后增长，旧目录项下次访问时重查。
     lib::Atomic<u64> namespace_version{0};

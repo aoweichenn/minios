@@ -2,6 +2,9 @@
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
+namespace proc {
+struct Cgroup;
+}
 namespace mm {
 // 按位记录物理页用途。只有空闲块头带有 FREE 标志。
 constexpr u8 MINIOS_MM_PAGE_FREE_MASK = 1U << 0;
@@ -12,12 +15,17 @@ constexpr u8 MINIOS_MM_PAGE_PINNED_MASK = 1U << 4;
 constexpr u8 MINIOS_MM_PAGE_CACHE_MASK = 1U << 6;  // 文件缓存页，最后一个引用释放前保持不变。
 constexpr u8 MINIOS_MM_PAGE_HUGE_MASK = 1U << 5;   // 2 MiB 大页的首页
 
-// 只有 SLUB 持有该页时这组字段有效，整页归还时一起重置。
+constexpr u8 MINIOS_MM_PAGE_CHARGED_MASK = 1U << 7;  // 整块内核页持有费用归属。
+
+// 只在 SLUB 页使用缓存字段。独立分配的内核页借用相同空间保存记账组。
 struct SlabMetadata {
     u16 inuse = 0;
     u16 capacity = 0;
     void* freelist = nullptr;
-    void* cache = nullptr;
+    union {
+        void* cache = nullptr;
+        proc::Cgroup* owner;
+    };
 };
 
 // bank 由启动核一次写入。其余字段分别由 Buddy、引用计数和缓存锁管理。

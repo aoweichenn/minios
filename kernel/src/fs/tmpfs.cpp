@@ -229,7 +229,7 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
     auto& page = table->pages[page_idx % MINIOS_FS_TMPFS_TABLE_ENTRIES];
     if (!page) {
-        page = mm::buddy::alloc_page(false);
+        page = mm::buddy::alloc_kernel_pages(0, false);
         if (!page) {
             return false;
         }
@@ -438,7 +438,7 @@ bool replace_contents(File* source, File* destination, bool append) {
     if (!stage) {
         return false;
     }
-    const auto scratch = mm::buddy::alloc_page(false);
+    const auto scratch = mm::buddy::alloc_kernel_pages(0, false);
     if (!scratch) {
         return false;
     }

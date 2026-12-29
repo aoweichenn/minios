@@ -492,7 +492,7 @@ static paddr_t allocate_kthread_stack() {
         return 0;
     }
 #endif
-    return mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
+    return mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
 }
 
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) {
@@ -553,7 +553,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->mm = mm;
 
-    task->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
+    task->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
     if (!task->kstack_base) {
         delete task;
         return nullptr;
@@ -634,7 +634,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         }
     }
 
-    child->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
+    child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
     if (child->kstack_base == 0) {
         if (!thread) {
             delete child->fd_table;
@@ -977,7 +977,7 @@ void on_timer_tick() {
     arch::PerCpu& pcpu = arch::current_cpu();
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
-        if (cur->is_user && cur->cgroup) {
+        if (cur->cgroup) {
             const auto delay = cur->cgroup->charge_tick(now_ticks);
             if (delay) {
                 cur->throttle_until = now_ticks + delay;

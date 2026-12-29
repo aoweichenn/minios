@@ -2,6 +2,7 @@
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
+#include <mm/slub.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/elf.hpp>
@@ -35,6 +36,11 @@ void check_family(void*) {
     put_pid_ns(pid);
     put_mnt_ns(mount);
     destroy_cgroup(group);
+    // 首次缺失查找会给私有目录增加负目录项。与相同缓存状态下的子任务退出后比较。
+    const auto absent = fs::path_lookup("/../../proc/meminfo");
+    KASSERT(!absent, "host procfs visible");
+    const auto baseline = group->kernel_bytes;
+    KASSERT(baseline, "private names must be charged");
     auto* const child = sched::kthread_create("ns-child", check_child, parent);
     KASSERT(child, "namespace child");
     const auto waited = sched::wait_pid(child->visible_pid());
@@ -48,7 +54,9 @@ void check_family(void*) {
     KASSERT(user, "namespace user");
     const auto code = sched::wait_pid(user->visible_pid());
     KASSERT(code == 0, "user fork lost namespace");
-    KASSERT(pid->task_count.load() == 1 && group->memory_current_pages == 0, "child charge leaked");
+    KASSERT(pid->task_count.load() == 1 && group->kernel_bytes == baseline, "child kernel charge leaked");
+    const auto cached = (baseline + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1) / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(group->memory_current_pages == cached, "child resident charge leaked");
 }
 
 constexpr char MINIOS_TEST_CONTAINER_SHARED_PATH[] = "/private.txt";
@@ -86,6 +94,28 @@ void check_private_mounts() {
     }
 }
 
+void check_kernel_charges(void*) {
+    auto* const pid = create_pid_ns("kernel-budget");
+    auto* const mount = create_mnt_ns("kernel-budget", "/overlay");
+    auto* const group = create_cgroup("kernel-budget", 2, 0);
+    KASSERT(pid && mount, "allocation namespaces");
+    KASSERT(group, "allocation group");
+    attach(*sched::current(), *pid, *mount, *group);
+    put_pid_ns(pid);
+    put_mnt_ns(mount);
+    destroy_cgroup(group);
+    auto* const small = mm::slub::kmalloc(32);
+    auto* const page = mm::slub::kmalloc(mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(small && page, "in-budget allocations");
+    auto* const excess = mm::slub::kmalloc(mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(!excess, "kernel heap bypassed cgroup");
+    auto* const child = sched::kthread_create("over-budget", check_child, sched::current());
+    KASSERT(!child, "kernel stack bypassed cgroup");
+    mm::slub::kfree(small);
+    mm::slub::kfree(page);
+    KASSERT(!group->memory_current_pages, "failed allocation left a charge");
+}
+
 void check_memory_limit() {
     auto* const group = create_cgroup("one-page", 1, 0);
     auto* const space = mm::mm_create();
@@ -108,6 +138,10 @@ void check_memory_limit() {
 }  // namespace
 
 void check_containers() {
+    auto* const probe = sched::kthread_create("kernel-charge", check_kernel_charges);
+    KASSERT(probe, "kernel charge worker");
+    const auto probed = sched::wait_pid(probe->pid);
+    KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
     auto* const family = sched::kthread_create("family", check_family);

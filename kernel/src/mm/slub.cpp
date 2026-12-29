@@ -9,6 +9,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
+#include <proc/container.hpp>
 #include <sync/spinlock.hpp>
 
 namespace mm::slub {
@@ -84,7 +85,8 @@ enum class ReleaseAction : u8 {
 
 class KmemCache {
 public:
-    void init(usize obj_size) {
+    void init(usize obj_size, bool charged = false) {
+        this->charged_ = charged;
         this->obj_size_ = obj_size;
         this->partial_list_.init();
         for (auto& local : this->cpu_slabs_) {
@@ -118,7 +120,28 @@ public:
         return local.take();
     }
 
+    // 记账缓存的末尾为归属指针保留空间，返回地址仍保持原尺寸类的对齐。
+    void* alloc_charged(proc::Cgroup& group) {
+        const auto reserved = group.charge_kernel(this->obj_size_);
+        if (!reserved) {
+            return nullptr;
+        }
+        auto* const object = this->alloc();
+        if (!object) {
+            group.release_kernel(this->obj_size_);
+            return nullptr;
+        }
+        auto* const owner = &group;
+        memcpy(static_cast<u8*>(object) + this->obj_size_ - sizeof(owner), &owner, sizeof(owner));
+        return object;
+    }
+
     void free(Page* page, void* obj) {
+        if (this->charged_) {
+            proc::Cgroup* owner = nullptr;
+            memcpy(&owner, static_cast<u8*>(obj) + this->obj_size_ - sizeof(owner), sizeof(owner));
+            owner->release_kernel(this->obj_size_);
+        }
         KASSERT(page->slab.cache == this, "SLUB free cache mismatch");
         if (this->obj_size_ > sizeof(FreeNode)) {
             memset(static_cast<u8*>(obj) + sizeof(FreeNode), MINIOS_MM_SLUB_FREE_POISON,
@@ -211,6 +234,7 @@ private:
         return page;
     }
 
+    bool charged_ = false;
     usize obj_size_ = 0;
     sync::TicketSpinLock lock_;
     lib::ListHead partial_list_;
@@ -218,6 +242,7 @@ private:
 };
 
 KmemCache g_caches[MINIOS_MM_SLUB_CLASS_COUNT];
+KmemCache g_charged_caches[MINIOS_MM_SLUB_CLASS_COUNT];
 lib::Atomic<u64> g_total_allocs{0};
 lib::Atomic<u64> g_total_frees{0};
 
@@ -244,6 +269,7 @@ usize bytes_to_order(usize size) {
 void init() {
     for (usize i = 0; i < MINIOS_MM_SLUB_CLASS_COUNT; ++i) {
         g_caches[i].init(MINIOS_MM_SLUB_CLASS_SIZES[i]);
+        g_charged_caches[i].init(MINIOS_MM_SLUB_CLASS_SIZES[i], true);
     }
 }
 
@@ -256,13 +282,18 @@ void* kmalloc(usize size) {
         size = 1;
     }
 
-    const auto cls = size_to_class(size);
+    auto* const group = proc::container::allocation_group();
+    const auto cls = size_to_class(group ? size + sizeof(group) : size);
     void* ptr = nullptr;
     if (cls < MINIOS_MM_SLUB_CLASS_COUNT) {
-        ptr = g_caches[cls].alloc();
+        if (group) {
+            ptr = g_charged_caches[cls].alloc_charged(*group);
+        } else {
+            ptr = g_caches[cls].alloc();
+        }
     } else {
         const auto order = bytes_to_order(size);
-        ptr = arch::direct_ptr<void>(buddy::alloc_pages(order, /*zeroed=*/false));
+        ptr = arch::direct_ptr<void>(buddy::alloc_kernel_pages(order, false));
     }
 
     if (ptr) {

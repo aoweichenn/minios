@@ -159,6 +159,8 @@ Dentry* retire_negative_locked() {
             slot = &slot->load()->hash_next;
         }
         slot->store(item->hash_next.load());
+        // 摘链时归还父引用。宽限期结束时父目录可能已经随私有挂载释放。
+        item->parent->pins.fetch_sub(1);
         link->unlink();
         g_negative_entries.fetch_sub(1);
         g_evictions.fetch_add(1);
@@ -186,7 +188,6 @@ void account_name(Dentry* name) {
     }
     if (victim) {
         sync::rcu::synchronize();
-        victim->parent->pins.fetch_sub(1);
         delete victim;
     }
 }
@@ -286,11 +287,20 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     return DentryRef(follow_mount(d.get()));
 }
 
-Dentry* path_root() {
+Dentry* path_root(const char*& path) {
     const auto* const task = sched::current();
     if (task && task->mnt_ns) {
         if (!task->backing_path_depth) {
             return task->mnt_ns->root;
+        }
+        if (task->backing_path_depth == 1 && task->mnt_ns->upper) {
+            const auto length = strlen(MINIOS_FS_PRIVATE_UPPER_PATH);
+            if (!strncmp(path, MINIOS_FS_PRIVATE_UPPER_PATH, length)) {
+                if (!path[length] || path[length] == '/') {
+                    path += length;
+                    return task->mnt_ns->upper->root;
+                }
+            }
         }
     }
     return follow_mount(g_root_dentry);
@@ -303,7 +313,7 @@ bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::
         return false;
     }
 
-    auto* const root = path_root();
+    auto* const root = path_root(path);
     DentryRef cur(root);
     const char* p = path;
     while (*p == '/') {
@@ -415,6 +425,59 @@ void mount_required(const char* path, Superblock* sb, const char* driver) {
 }
 }  // namespace
 
+namespace {
+// 卸载前没有外部持有者。哈希桶中旧 next 仍可能被 RCU 读者访问，暂借负缓存节点串起待释放项。
+void retire_mount_names(Superblock* sb, lib::ListHead& retired) {
+    sync::IrqLockGuard guard(g_dcache_lock);
+    for (auto& bucket : g_dcache_buckets) {
+        auto* slot = &bucket;
+        while (auto* entry = slot->load()) {
+            if (entry->owner_sb != sb) {
+                slot = &entry->hash_next;
+                continue;
+            }
+            slot->store(entry->hash_next.load());
+            entry->parent->pins.fetch_sub(1);
+            if (!entry->negative_link.empty()) {
+                entry->negative_link.unlink();
+                g_negative_entries.fetch_sub(1);
+            }
+            retired.push_back(&entry->negative_link);
+        }
+    }
+}
+
+void release_private_tree(Superblock* sb) {
+    lib::ListHead retired;
+    retire_mount_names(sb, retired);
+    sync::rcu::synchronize();
+    retired.push_back(&sb->root->negative_link);
+    while (auto* link = retired.pop_front()) {
+        auto* const entry = lib::container_of(link, &Dentry::negative_link);
+        auto* const inode = entry->inode.load();
+        if (inode) {
+            // 私有视图的正目录项常驻缓存，每个硬链接只撤销一次。
+            --inode->nlink;
+            if (!inode->nlink) {
+                inode_put_ref(inode);
+            }
+        }
+        delete entry;
+    }
+    delete sb;
+}
+}  // namespace
+
+void release_private_mount(Dentry* view, Superblock* upper) {
+    if (view) {
+        // 先关闭联合 inode 私有的后备句柄，再释放上层的目录树。
+        release_private_tree(view->inode.load()->sb);
+    }
+    if (upper) {
+        release_private_tree(upper);
+    }
+}
+
 Dentry* root_dentry() {
     return g_root_dentry;
 }
@@ -493,7 +556,7 @@ static DentryRef walk_path(const char* path, bool allow_negative, FileError& err
         return nullptr;
     }
 
-    auto* const root = path_root();
+    auto* const root = path_root(path);
     DentryRef cur(root);
     const char* p = path;
     while (*p == '/') {

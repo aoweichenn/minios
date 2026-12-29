@@ -6,7 +6,8 @@
 
 namespace fs {
 struct Dentry;
-}
+struct Superblock;
+}  // namespace fs
 namespace sched {
 struct Task;
 }
@@ -25,8 +26,9 @@ struct PidNamespace {
 struct MountNamespace {
     lib::Atomic<u32> refs{1};
     char name[32]{};
-    fs::Dentry* root = nullptr;  // 只允许挂载根，挂载在本次启动期间保持有效。
-    char root_path[64]{};        // Isolated root view (e.g., "/overlay")
+    fs::Dentry* root = nullptr;
+    fs::Superblock* upper = nullptr;
+    char root_path[64]{};
 };
 
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
@@ -57,6 +59,8 @@ namespace container {
 void init();
 
 PidNamespace* create_pid_ns(const char* name);
+// 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
+// 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
@@ -75,7 +79,7 @@ usize format_proc_cgroups(char* buf, usize cap);
 
 // 同步教学实验，调用者必须允许阻塞。创建临时命名空间和资源组，等待测试任务退出后释放。
 // 探针先申请 8 页并消耗 5 tick。零配额验证无限制，有限配额还需验证超限拒绝。
-// 返回值同时覆盖 PID、路径和配额实验。资源按驻留映射计费，多个演示共用同一 OverlayFS。
+// 返回值同时覆盖 PID、路径和配额实验。不同演示的写入保留在各自的上层。
 bool run_container_demo(const char* name = "box0", u64 mem_limit_pages = 16, u64 cpu_quota_ticks = 20,
                         bool verbose = true);
 

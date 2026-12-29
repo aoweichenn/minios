@@ -122,7 +122,23 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         delete ns;
         return nullptr;
     }
-    ns->root = root.get();
+    ns->upper = fs::create_tmpfs();
+    if (!ns->upper) {
+        delete ns;
+        return nullptr;
+    }
+    // /overlay 的只读镜像位于 /lower。宿主自己的 /upper 不属于新容器。
+    const auto* const image = !strcmp(path, "/overlay") ? "/lower" : path;
+    auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH);
+    if (!view) {
+        fs::release_private_mount(nullptr, ns->upper);
+        delete ns;
+        return nullptr;
+    }
+    ns->upper->root->mount_root = true;
+    ns->root = view->root;
+    ns->root->parent = ns->root;
+    ns->root->mount_root = true;
     memcpy(ns->root_path, path, bytes);
     return ns;
 }
@@ -155,6 +171,7 @@ void put_pid_ns(PidNamespace* ns) {
 void put_mnt_ns(MountNamespace* ns) {
     const auto refs = ns->refs.fetch_sub(1);
     if (refs == 1) {
+        fs::release_private_mount(ns->root, ns->upper);
         delete ns;
     }
 }

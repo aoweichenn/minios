@@ -315,6 +315,11 @@ usize list_mounts(char* buf, usize cap);
 
 // Built-in filesystem factories
 Superblock* create_tmpfs();
+// 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。
+constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
+// 最后一个挂载命名空间持有者关闭文件后调用。回收全部私有名字、缓存和文件数据。
+// 无新分配，等待 RCU 宽限期。允许 view 为空以回滚初始化。
+void release_private_mount(Dentry* view, Superblock* upper);
 Superblock* create_procfs();
 Superblock* create_minifs(bool format_if_needed = true);
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path);

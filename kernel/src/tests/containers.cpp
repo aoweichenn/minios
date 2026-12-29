@@ -1,4 +1,5 @@
 #include <arch/trap.hpp>
+#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <mm/vma.hpp>
@@ -50,6 +51,41 @@ void check_family(void*) {
     KASSERT(pid->task_count.load() == 1 && group->memory_current_pages == 0, "child charge leaked");
 }
 
+constexpr char MINIOS_TEST_CONTAINER_SHARED_PATH[] = "/private.txt";
+constexpr u32 MINIOS_TEST_CONTAINER_CREATE_FLAGS =
+    fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE;
+
+void leave_private_file(void*) {
+    auto* const pid = create_pid_ns("private");
+    auto* const mount = create_mnt_ns("private", "/overlay");
+    auto* const group = create_cgroup("private", 32, 0);
+    KASSERT(pid && mount, "private namespace");
+    KASSERT(group, "private cgroup");
+    attach(*sched::current(), *pid, *mount, *group);
+    put_pid_ns(pid);
+    put_mnt_ns(mount);
+    destroy_cgroup(group);
+    auto* const file = fs::open(MINIOS_TEST_CONTAINER_SHARED_PATH, MINIOS_TEST_CONTAINER_CREATE_FLAGS);
+    KASSERT(file, "another container owns my file");
+    const char marker = 'C';
+    const auto written = fs::write(file, &marker, 1);
+    const auto synced = fs::fsync(file);
+    fs::close(file);
+    KASSERT(written == 1 && synced, "private write");
+}
+
+void check_private_mounts() {
+    for (usize i = 0; i < 2; ++i) {
+        auto* const child = sched::kthread_create("private", leave_private_file);
+        KASSERT(child, "private init");
+        const auto status = sched::wait_pid(child->pid);
+        KASSERT(!status, "private init exited");
+        const auto visible = fs::path_lookup("/overlay/private.txt");
+        KASSERT(!visible, "container file leaked to host");
+        KASSERT(group_count() == 1, "private group leaked");
+    }
+}
+
 void check_memory_limit() {
     auto* const group = create_cgroup("one-page", 1, 0);
     auto* const space = mm::mm_create();
@@ -72,6 +108,7 @@ void check_memory_limit() {
 }  // namespace
 
 void check_containers() {
+    check_private_mounts();
     check_memory_limit();
     auto* const family = sched::kthread_create("family", check_family);
     KASSERT(family, "namespace init");

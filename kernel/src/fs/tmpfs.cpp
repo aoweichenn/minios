@@ -304,6 +304,10 @@ void tmp_destroy_inode(Inode* ino) {
     }
     tmp_truncate(ino, 0);
     auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
+    // 私有挂载整体释放时，子 inode 由各自的 VFS 名字清理，只需释放目录记录。
+    while (auto* link = data->entries.pop_front()) {
+        delete lib::container_of(link, &TmpDirEntry::link);
+    }
     delete data;
     ino->fs_priv = nullptr;
     delete ino;

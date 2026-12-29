@@ -458,7 +458,8 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
 const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .create = ovl_create,
                                                   .unlink = ovl_unlink,
-                                                  .readdir = ovl_readdir};
+                                                  .readdir = ovl_readdir,
+                                                  .destroy = destroy_overlay};
 }  // namespace
 
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path) {

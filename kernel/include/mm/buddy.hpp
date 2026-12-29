@@ -1,46 +1,13 @@
 #pragma once
 
-#include <lib/atomic.hpp>
-#include <lib/list.hpp>
 #include <lib/types.hpp>
 #include <mm/layout.hpp>
+#include <mm/page_descriptor.hpp>
 
 namespace mm {
 
-constexpr usize MINIOS_MM_BUDDY_MAX_ORDER = 10;  // Up to 2^10 * 4 KiB = 4 MiB contiguous blocks
+constexpr usize MINIOS_MM_BUDDY_MAX_ORDER = 10;  // 最高阶包含 1024 个连续物理页
 
-// Page flags (stored in struct Page::flags)
-constexpr u8 MINIOS_MM_PAGE_FREE_MASK = 1U << 0;
-constexpr u8 MINIOS_MM_PAGE_RESERVED_MASK = 1U << 1;
-constexpr u8 MINIOS_MM_PAGE_SLAB_MASK = 1U << 2;
-constexpr u8 MINIOS_MM_PAGE_DIRTY_MASK = 1U << 3;
-constexpr u8 MINIOS_MM_PAGE_PINNED_MASK = 1U << 4;
-constexpr u8 MINIOS_MM_PAGE_HUGE_MASK = 1U << 5;  // Head of a 2 MiB (order-9) HugePage
-
-// 只有 SLUB 持有该页时这组字段有效，整页归还时一起重置。
-struct SlabMetadata {
-    u16 inuse = 0;
-    u16 capacity = 0;
-    void* freelist = nullptr;
-    void* cache = nullptr;
-};
-
-struct Page {
-    lib::ListHead link{};
-    lib::Atomic<u32> refcount{0};
-    u8 order = 0;
-    u8 flags = 0;
-    u16 bank = 0;  // 稀疏索引号占用原有填充，Page 总大小不变。
-    SlabMetadata slab{};
-
-    bool is_free() const { return (this->flags & MINIOS_MM_PAGE_FREE_MASK) != 0; }
-    bool is_reserved() const { return (this->flags & MINIOS_MM_PAGE_RESERVED_MASK) != 0; }
-    bool is_slab() const { return (this->flags & MINIOS_MM_PAGE_SLAB_MASK) != 0; }
-};
-
-// RV64 每描述一个物理页消耗的字节数。布局改变时需明确评估元数据成本。
-constexpr usize MINIOS_MM_PAGE_DESCRIPTOR_BYTES = 48;
-static_assert(sizeof(Page) == MINIOS_MM_PAGE_DESCRIPTOR_BYTES);
 struct BuddyStats {
     u64 metadata_bytes;
     u64 total_pages;
@@ -55,15 +22,14 @@ namespace buddy {
 // 每个 RAM 段独立申请一块描述符存储，规划失败时中止启动。
 void init(const MemoryLayout& layout, paddr_t kernel_end_pa);
 
-// Allocate 2^order contiguous physical pages (zero-initialized if zeroed=true).
-// Returns 0 on OOM.
+/// 并发安全。返回连续的 2^order 页，失败返回 0。调用者持有该块并按原阶归还。
+/// 拆分最多执行最大阶数次，清零在释放锁之后进行。
 paddr_t alloc_pages(usize order = 0, bool zeroed = false);
 
-// Free 2^order contiguous physical pages starting at `pa`, coalescing buddies
-// recursively.
+/// 只接受已分配块的起点和原始阶。不得释放保留页，递归合并不会跨物理段。
 void free_pages(paddr_t pa, usize order = 0);
 
-// Convenience single-page helpers
+// 单页分配默认清零，多页分配可按需清零。
 inline paddr_t alloc_page(bool zeroed = true) {
     return alloc_pages(0, zeroed);
 }
@@ -75,12 +41,11 @@ inline void free_page(paddr_t pa) {
 Page* pa_to_page(paddr_t pa);
 paddr_t page_to_pa(const Page* page);
 
-// Page reference counting (used by COW fork, Page Cache & HugePages)
+// 写时复制、页缓存和大页共享引用。
 u32 get_page(paddr_t pa);
-u32 put_page(paddr_t pa);       // Frees the page automatically when refcount drops to 0
-u32 put_huge_page(paddr_t pa);  // Decrements order-9 2 MiB HugePage refcount
-// Convert a single order-9 compound 2 MiB HugePage into 512 independent order-0
-// 4 KiB pages (each inheriting the head page's refcount).
+u32 put_page(paddr_t pa);
+u32 put_huge_page(paddr_t pa);
+// 拆分为单独的基础页，继承首页引用计数。
 void split_compound_huge_page(paddr_t pa);
 
 // 只在启动核切换最终页表时验证半开区间，支持跨越多段 RAM 的空洞。

@@ -166,8 +166,20 @@ void check_network() {
     lib::kprintf("[phase7] ICMP ping 127.0.0.1: PASS (rtt=%ld ticks)\n", lo_rtt);
 
     if (drivers::virtio_net::is_available()) {
+        // 只在 QEMU 的隔离网络发送本地实验类型帧。随后通过网关往返检查收发队列。
+        u8 frame[60]{};
+        drivers::virtio_net::get_mac(frame);
+        drivers::virtio_net::get_mac(frame + 6);
+        frame[12] = 0x88;
+        frame[13] = 0xb5;
+        drivers::virtio_net::drop_next_completion();
+        const auto lost = drivers::virtio_net::send_frame(frame, sizeof(frame));
+        KASSERT(!lost, "lost TX completion reported success");
+        const auto resumed = drivers::virtio_net::send_frame(frame, sizeof(frame));
+        KASSERT(resumed, "stalled net queue did not recover");
         i64 gw_rtt = ping(MINIOS_NET_IPV4_GATEWAY_ADDR, 2, 200);
         KASSERT(gw_rtt >= 0, "ARP + ICMP ping to QEMU SLIRP gateway 10.0.2.2 failed");
+        lib::kprintf("[phase7] VirtIO network reset and round trip: PASS\n");
         lib::kprintf(
             "[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS "
             "(rtt=%ld ticks)\n",

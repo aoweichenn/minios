@@ -7,6 +7,8 @@ namespace drivers::virtio_net {
 // Probe QEMU virt MMIO slots for VirtIO-Net (Device ID = 1) and wire PLIC IRQ
 // for NAPI.
 bool init();
+// 串行设备自测用，丢弃下一次请求的完成通知。注入和实际提交由同一队列锁保护。
+void drop_next_completion();
 bool is_available();
 void get_mac(u8 out_mac[6]);
 

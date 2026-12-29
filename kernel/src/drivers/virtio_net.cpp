@@ -16,9 +16,10 @@
 namespace drivers::virtio_net {
 
 namespace {
-// 同步队列最多等待一秒。失败后保留原 DMA 页直到重启。
+// 同步队列最多等待一秒。超时后保留原 DMA 页，设备确认复位才重新发布。
 constexpr u64 MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
 bool g_queue_stalled = false;
+bool g_drop_next = false;
 
 constexpr u64 MINIOS_DRIVERS_VIRTIO_NET_MAGIC_OFFSET = 0x000;
 constexpr u64 MINIOS_DRIVERS_VIRTIO_NET_VERSION_OFFSET = 0x004;
@@ -112,19 +113,55 @@ inline volatile u8& mmio8(u64 off) {
     return *arch::direct_ptr<volatile u8>(g_mmio_base + off);
 }
 
+bool queue_supported(u32 index) {
+    mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SEL_OFFSET) = index;
+    return mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NUM_MAX_OFFSET) >= MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE;
+}
+
+// 两个队列每个占两页，RX 池占 32 页，TX 占一页。全部成功才向设备发布地址。
+bool allocate_dma() {
+    if (g_tx_buf) {
+        return true;
+    }
+    constexpr usize MINIOS_DRIVERS_NET_RX_POOL_ORDER = 5;
+    const auto rx_pool = mm::buddy::alloc_pages(MINIOS_DRIVERS_NET_RX_POOL_ORDER, true);
+    if (!rx_pool) {
+        return false;
+    }
+    const auto rx = mm::buddy::alloc_pages(1, true);
+    const auto tx = mm::buddy::alloc_pages(1, true);
+    const auto buffer = mm::buddy::alloc_page(true);
+    const auto queues = rx && tx;
+    if (!queues || !buffer) {
+        mm::buddy::free_pages(rx_pool, MINIOS_DRIVERS_NET_RX_POOL_ORDER);
+        if (rx) {
+            mm::buddy::free_pages(rx, 1);
+        }
+        if (tx) {
+            mm::buddy::free_pages(tx, 1);
+        }
+        if (buffer) {
+            mm::buddy::free_page(buffer);
+        }
+        return false;
+    }
+    g_rxq.desc = arch::direct_ptr<VirtqDesc>(rx);
+    g_txq.desc = arch::direct_ptr<VirtqDesc>(tx);
+    g_tx_buf = arch::direct_ptr<u8>(buffer);
+    for (usize i = 0; i < MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE; ++i) {
+        g_rx_bufs[i] = arch::direct_ptr<u8>(rx_pool + i * MINIOS_DRIVERS_VIRTIO_NET_RX_BUFFER_BYTES);
+    }
+    return true;
+}
+
 void setup_queue(u32 qidx, QueueState& q) {
-    // 64 descriptors * 16 B = 1024 B + Avail (132 B) fits in page 0; Used (516
-    // B) starts at page 1
-    paddr_t q_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);  // 2 contiguous pages
-    KASSERT(q_pa != 0, "virtio_net queue OOM");
-    q.desc = arch::direct_ptr<VirtqDesc>(q_pa);
+    const auto q_pa = arch::physical_address(q.desc);
+    memset(q.desc, 0, 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES);
     q.avail = arch::direct_ptr<VirtqAvail>(q_pa + MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE * sizeof(VirtqDesc));
     q.used = arch::direct_ptr<VirtqUsed>(q_pa + mm::MINIOS_MM_PAGE_SIZE_BYTES);
     q.last_used_idx = 0;
 
     mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SEL_OFFSET) = qidx;
-    KASSERT(mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NUM_MAX_OFFSET) >= MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE,
-            "virtio_net queue too small");
     mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NUM_OFFSET) = MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE;
 
     if (g_version == 1) {
@@ -145,7 +182,90 @@ void setup_queue(u32 qidx, QueueState& q) {
     }
 }
 
+bool configure_queues() {
+    const auto reset =
+        virtio::reset_device(mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET), MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES);
+    if (!reset) {
+        return false;
+    }
+    virtio::select_low_features(mmio32);
+    u32 status = MINIOS_DRIVERS_VIRTIO_NET_ACK_MASK | MINIOS_DRIVERS_VIRTIO_NET_DRIVER_MASK;
+    mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = status;
+
+    u32 dev_feat = mmio32(MINIOS_DRIVERS_VIRTIO_NET_DEV_FEATURES_OFFSET);
+    u32 drv_feat = dev_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK;
+    mmio32(MINIOS_DRIVERS_VIRTIO_NET_DRV_FEATURES_OFFSET) = drv_feat;
+
+    if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
+        const auto accepted = virtio::negotiate_modern(mmio32, status);
+        if (!accepted) {
+            return false;
+        }
+    }
+
+    if (drv_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK) {
+        for (usize i = 0; i < 6; ++i) {
+            const auto octet = mmio8(MINIOS_DRIVERS_VIRTIO_NET_CONFIG_MAC_OFFSET + i);
+            if (g_available) {
+                if (octet != g_mac[i]) {
+                    return false;
+                }
+            } else {
+                g_mac[i] = octet;
+            }
+        }
+    }
+
+    for (u32 index = 0; index < 2; ++index) {
+        const auto supported = queue_supported(index);
+        if (!supported) {
+            return false;
+        }
+    }
+    const auto prepared = allocate_dma();
+    if (!prepared) {
+        return false;
+    }
+    // Queue 0 = RX, Queue 1 = TX
+    setup_queue(0, g_rxq);
+    setup_queue(1, g_txq);
+
+    // Suppress TX completion IRQs (we poll TX synchronously); keep RX IRQs
+    // enabled for NAPI!
+    g_txq.avail->flags = MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK;
+    g_rxq.avail->flags = 0;
+
+    for (usize i = 0; i < MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE; ++i) {
+        g_rxq.desc[i].addr = arch::physical_address(g_rx_bufs[i]);
+        g_rxq.desc[i].len = MINIOS_DRIVERS_VIRTIO_NET_RX_BUFFER_BYTES;
+        g_rxq.desc[i].flags = MINIOS_DRIVERS_VIRTIO_NET_WRITE_MASK;
+        g_rxq.desc[i].next = 0;
+        g_rxq.avail->ring[i] = static_cast<u16>(i);
+    }
+    arch::fence_iorw_iorw();
+    g_rxq.avail->idx = MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE;
+
+    status |= MINIOS_DRIVERS_VIRTIO_NET_DRIVER_OK_MASK;
+    mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = status;
+    arch::fence_iorw_iorw();
+    mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NOTIFY_OFFSET) = 0;  // Notify device that RX buffers are posted
+
+    return true;
+}
+
+// 锁顺序固定为 TX 再 RX。中断路径只获取 RX，回调在释放 RX 后运行。
+bool recover_locked() {
+    sync::IrqLockGuard receive(g_rx_lock);
+    const auto ready = configure_queues();
+    g_queue_stalled = !ready;
+    return ready;
+}
 }  // namespace
+
+void drop_next_completion() {
+    sync::IrqLockGuard guard(g_tx_lock);
+    g_drop_next = true;
+}
 
 bool init() {
     for (paddr_t base = 0x10001000ULL; base <= 0x10008000ULL; base += 0x1000ULL) {
@@ -177,57 +297,10 @@ bool init() {
 
     g_hdr_len = (g_version == 1) ? 10 : 12;
 
-    mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = 0;
-    u32 status = MINIOS_DRIVERS_VIRTIO_NET_ACK_MASK | MINIOS_DRIVERS_VIRTIO_NET_DRIVER_MASK;
-    mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = status;
-
-    u32 dev_feat = mmio32(MINIOS_DRIVERS_VIRTIO_NET_DEV_FEATURES_OFFSET);
-    u32 drv_feat = dev_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK;
-    mmio32(MINIOS_DRIVERS_VIRTIO_NET_DRV_FEATURES_OFFSET) = drv_feat;
-
-    if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
-        const auto accepted = virtio::negotiate_modern(mmio32, status);
-        if (!accepted) {
-            return false;
-        }
+    const auto ready = configure_queues();
+    if (!ready) {
+        return false;
     }
-
-    if (drv_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK) {
-        for (usize i = 0; i < 6; ++i) {
-            g_mac[i] = mmio8(MINIOS_DRIVERS_VIRTIO_NET_CONFIG_MAC_OFFSET + i);
-        }
-    }
-
-    // Queue 0 = RX, Queue 1 = TX
-    setup_queue(0, g_rxq);
-    setup_queue(1, g_txq);
-
-    // Suppress TX completion IRQs (we poll TX synchronously); keep RX IRQs
-    // enabled for NAPI!
-    g_txq.avail->flags = MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK;
-    g_rxq.avail->flags = 0;
-
-    // Allocate 32 pages (128 KiB, Buddy order 5) for 64 x 2048 B RX buffers + 1
-    // page for TX
-    paddr_t rx_pool = mm::buddy::alloc_pages(5, /*zeroed=*/true);
-    KASSERT(rx_pool != 0, "virtio_net rx_pool OOM");
-    for (usize i = 0; i < MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE; ++i) {
-        g_rx_bufs[i] = arch::direct_ptr<u8>(rx_pool + i * MINIOS_DRIVERS_VIRTIO_NET_RX_BUFFER_BYTES);
-        g_rxq.desc[i].addr = arch::physical_address(g_rx_bufs[i]);
-        g_rxq.desc[i].len = MINIOS_DRIVERS_VIRTIO_NET_RX_BUFFER_BYTES;
-        g_rxq.desc[i].flags = MINIOS_DRIVERS_VIRTIO_NET_WRITE_MASK;
-        g_rxq.desc[i].next = 0;
-        g_rxq.avail->ring[i] = static_cast<u16>(i);
-    }
-    arch::fence_iorw_iorw();
-    g_rxq.avail->idx = MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE;
-
-    g_tx_buf = arch::direct_ptr<u8>(mm::buddy::alloc_page(/*zeroed=*/true));
-
-    status |= MINIOS_DRIVERS_VIRTIO_NET_DRIVER_OK_MASK;
-    mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = status;
-    arch::fence_iorw_iorw();
-    mmio32(MINIOS_DRIVERS_VIRTIO_NET_QUEUE_NOTIFY_OFFSET) = 0;  // Notify device that RX buffers are posted
 
     // Wire PLIC IRQ for Linux-style NAPI receive wakeup on current hart
     u64 hartid = arch::current_cpu().hartid;
@@ -259,11 +332,16 @@ void get_mac(u8 out_mac[6]) {
 }
 
 void set_napi_callback(void (*cb)()) {
+    sync::IrqLockGuard guard(g_rx_lock);
     g_napi_cb = cb;
 }
 
 void set_rx_irq_enabled(bool enable) {
     if (!g_available) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_rx_lock);
+    if (g_queue_stalled) {
         return;
     }
     g_rxq.avail->flags = enable ? 0U : MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK;
@@ -274,6 +352,10 @@ bool has_pending_rx() {
     if (!g_available) {
         return false;
     }
+    sync::IrqLockGuard guard(g_rx_lock);
+    if (g_queue_stalled) {
+        return false;
+    }
     arch::fence_iorw_iorw();
     return g_rxq.used->idx != g_rxq.last_used_idx;
 }
@@ -282,17 +364,25 @@ void on_irq() {
     if (!g_available) {
         return;
     }
-    u32 isr = mmio32(MINIOS_DRIVERS_VIRTIO_NET_INT_STATUS_OFFSET);
-    if (isr) {
-        mmio32(MINIOS_DRIVERS_VIRTIO_NET_INT_ACK_OFFSET) = isr;
+    void (*callback)() = nullptr;
+    {
+        sync::IrqLockGuard guard(g_rx_lock);
+        u32 isr = mmio32(MINIOS_DRIVERS_VIRTIO_NET_INT_STATUS_OFFSET);
+        if (isr) {
+            mmio32(MINIOS_DRIVERS_VIRTIO_NET_INT_ACK_OFFSET) = isr;
+        }
+        if (g_queue_stalled) {
+            return;
+        }
+        // Linux NAPI: mask further RX IRQs while softirq/kthread drains burst in
+        // polling mode!
+        g_rxq.avail->flags = MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK;
+        arch::fence_iorw_iorw();
+        g_rx_irqs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        callback = g_napi_cb;
     }
-    // Linux NAPI: mask further RX IRQs while softirq/kthread drains burst in
-    // polling mode!
-    g_rxq.avail->flags = MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK;
-    arch::fence_iorw_iorw();
-    g_rx_irqs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    if (g_napi_cb != nullptr) {
-        g_napi_cb();
+    if (callback) {
+        callback();
     }
 }
 
@@ -306,7 +396,10 @@ bool send_frame(const u8* frame, usize len) {
 
     sync::IrqLockGuard g(g_tx_lock);
     if (g_queue_stalled) {
-        return false;
+        const auto ready = recover_locked();
+        if (!ready) {
+            return false;
+        }
     }
 
     memset(g_tx_buf, 0, g_hdr_len);
@@ -326,8 +419,9 @@ bool send_frame(const u8* frame, usize len) {
 
     const auto completed = virtio::wait_used(g_txq.used->idx, g_txq.last_used_idx, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES,
                                              arch::read_time, arch::cpu_relax);
-    if (!completed) {
-        g_queue_stalled = true;
+    if (!completed || g_drop_next) {
+        g_drop_next = false;
+        recover_locked();
         return false;
     }
     arch::fence_iorw_iorw();
@@ -341,6 +435,9 @@ usize recv_frame(u8* out_buf, usize max_len) {
     }
 
     sync::IrqLockGuard g(g_rx_lock);
+    if (g_queue_stalled || !out_buf) {
+        return 0;
+    }
     arch::fence_iorw_iorw();
     if (g_rxq.used->idx == g_rxq.last_used_idx) {
         return 0;
@@ -352,7 +449,8 @@ usize recv_frame(u8* out_buf, usize max_len) {
     ++g_rxq.last_used_idx;
 
     usize frame_len = 0;
-    if (desc_id < MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE && total_len > g_hdr_len) {
+    const auto valid_size = total_len > g_hdr_len && total_len <= MINIOS_DRIVERS_VIRTIO_NET_RX_BUFFER_BYTES;
+    if (desc_id < MINIOS_DRIVERS_VIRTIO_NET_QUEUE_SIZE && valid_size) {
         frame_len = total_len - g_hdr_len;
         if (frame_len > max_len) {
             frame_len = max_len;

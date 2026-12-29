@@ -10,6 +10,8 @@ constexpr usize MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES = 4096;  // 8 x 512B sectors p
 // = 2). If no VirtIO disk is attached, falls back to a 2 MiB in-memory RAM disk
 // backend so tests still run.
 bool init();
+// 串行设备自测用，丢弃下一次请求的完成通知。注入和实际提交由同一队列锁保护。
+void drop_next_completion();
 bool is_real_virtio();
 u64 total_blocks();
 

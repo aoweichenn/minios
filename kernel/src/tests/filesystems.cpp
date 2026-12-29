@@ -992,6 +992,16 @@ void check_filesystems() {
         memset(new_blk, 0x99, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         KASSERT(drivers::virtio_blk::write_block(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk), "seed block failed");
 
+        if (drivers::virtio_blk::is_real_virtio()) {
+            drivers::virtio_blk::drop_next_completion();
+            const auto lost = drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk);
+            KASSERT(!lost, "lost disk completion reported success");
+            const auto retried = drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk);
+            KASSERT(retried, "stalled disk did not recover");
+            KASSERT(!memcmp(old_blk, verify_blk, mm::MINIOS_MM_PAGE_SIZE_BYTES), "disk changed across reset");
+            lib::kprintf("[phase6] VirtIO block reset and readback: PASS\n");
+        }
+
         // 同一块二次修改必须基于本事务的上次结果。作用域提前结束时不可发布任何版本。
         {
             journal::Transaction tx;

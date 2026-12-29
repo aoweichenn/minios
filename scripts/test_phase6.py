@@ -107,6 +107,7 @@ def prepare_recovery(disk, command, timeout_sec):
 
 
 MINIOS_TEST_PHASE_BOOT_CHECKS = (
+    ("[phase6] VirtIO block reset and readback: PASS", "VirtIO block reset and readback"),
     ("[limits] fd grow 2048 + rollback: PASS", "fd limit growth and rollback"),
     ("[storage] dirty retry: PASS", "dirty eviction retry"),
     ("[storage] WAL I/O failure + retry: PASS", "WAL error propagation"),

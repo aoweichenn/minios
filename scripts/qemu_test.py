@@ -105,6 +105,16 @@ def run(kernel, timeout_sec, phases):
         print(f"[TEST] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} Phase {phases} boot 1", flush=True)
         if not boot(command, timeout_sec, checks):
             return False
+        if 6 in phases:
+            pci_disk = Path(directory) / "pci.img"
+            create_disk(pci_disk)
+            pci = qemu_command(kernel, pci_disk)
+            pci[pci.index("virtio-blk-device,drive=hd0")] = "virtio-blk-pci,drive=hd0"
+            pci_checks = [("Found VirtIO-PCI 1.0", "PCI block device"),
+                          ("[phase6] VirtIO block reset and readback: PASS", "PCI disk recovery"),
+                          ("All Phases 0..9 self-checks PASSED!", "PCI clean shutdown")]
+            if not boot(pci, timeout_sec, pci_checks):
+                return False
         if 7 in phases:
             modern_disk = Path(directory) / "modern.img"
             create_disk(modern_disk)

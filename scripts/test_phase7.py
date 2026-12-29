@@ -2,6 +2,7 @@
 """Phase 7 串口验收条件。"""
 
 MINIOS_TEST_PHASE_BOOT_CHECKS = (
+    ("[phase7] VirtIO network reset and round trip: PASS", "VirtIO network reset and round trip"),
     ("[limits] somaxconn 4096 + queue 65: PASS", "somaxconn 4096 + queue 65"),
     ("[virtio-net] Found VirtIO-Net", "Real VirtIO-Net MMIO discovery"),
     ("[phase7] ICMP ping 127.0.0.1: PASS", "ICMP loopback ping"),

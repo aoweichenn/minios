@@ -14,9 +14,10 @@
 namespace drivers::virtio_blk {
 
 namespace {
-// 同步队列最多等待一秒。失败后保留原 DMA 页直到重启。
+// 同步队列最多等待一秒。下一次请求前先复位，复位未确认则保留原 DMA 页。
 constexpr u64 MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
 bool g_queue_stalled = false;
+bool g_drop_next = false;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_VENDOR = 0x1AF4U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_LEGACY_BLOCK = 0x1001U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_MODERN_BLOCK = 0x1042U;
@@ -155,9 +156,21 @@ inline volatile u32& mmio32(u64 off) {
     return *arch::direct_ptr<volatile u32>(g_mmio_base + off);
 }
 
+bool configure_pci();
+bool configure_mmio();
+
 bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     if (g_queue_stalled) {
-        return false;
+        bool ready = false;
+        if (g_is_pci) {
+            ready = configure_pci();
+        } else {
+            ready = configure_mmio();
+        }
+        if (!ready) {
+            return false;
+        }
+        g_queue_stalled = false;
     }
     if (is_write) {
         memcpy(g_dma_buf, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
@@ -201,7 +214,8 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     // Poll Used ring for DMA completion
     const auto completed = virtio::wait_used(g_used->idx, g_last_used_idx, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES,
                                              arch::read_time, arch::cpu_relax);
-    if (!completed) {
+    if (!completed || g_drop_next) {
+        g_drop_next = false;
         g_queue_stalled = true;
         return false;
     }
@@ -229,19 +243,156 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     return true;
 }
 
-void alloc_virtqueue_and_dma() {
-    paddr_t q_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);
-    KASSERT(q_pa != 0, "virtio_blk queue OOM");
+bool prepare_queue() {
+    if (g_desc) {
+        memset(g_desc, 0, 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        g_last_used_idx = 0;
+        return true;
+    }
+    const auto q_pa = mm::buddy::alloc_pages(1, true);
+    if (!q_pa) {
+        return false;
+    }
+    const auto dma_pa = mm::buddy::alloc_pages(1, true);
+    if (!dma_pa) {
+        mm::buddy::free_pages(q_pa, 1);
+        return false;
+    }
     g_desc = arch::direct_ptr<VirtqDesc>(q_pa);
     g_avail = arch::direct_ptr<VirtqAvail>(q_pa + MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE * sizeof(VirtqDesc));
     g_used = arch::direct_ptr<VirtqUsed>(q_pa + mm::MINIOS_MM_PAGE_SIZE_BYTES);
     g_last_used_idx = 0;
 
-    paddr_t dma_pa = mm::buddy::alloc_pages(1, /*zeroed=*/true);
-    KASSERT(dma_pa != 0, "virtio_blk dma OOM");
     g_dma_buf = arch::direct_ptr<u8>(dma_pa);
     g_req_hdr = arch::direct_ptr<VirtioBlkReq>(dma_pa + mm::MINIOS_MM_PAGE_SIZE_BYTES);
     g_req_status = arch::direct_ptr<volatile u8>(dma_pa + mm::MINIOS_MM_PAGE_SIZE_BYTES + 64);
+    return true;
+}
+
+bool accept_capacity(u64 sectors) {
+    const auto blocks = sectors / (MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / 512ULL);
+    if (g_real_virtio) {
+        return blocks == g_total_blocks;
+    }
+    if (!blocks) {
+        return false;
+    }
+    g_total_blocks = blocks;
+    return true;
+}
+
+bool configure_pci() {
+    const auto reset = virtio::reset_device(g_pci_common->device_status, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES);
+    if (!reset) {
+        return false;
+    }
+    u8 st = static_cast<u8>(MINIOS_DRIVERS_VIRTIO_BLK_ACK_MASK | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_MASK);
+    g_pci_common->device_status = st;
+
+    // Negotiate VIRTIO_F_VERSION_1 (bit 32 = word 1 bit 0)
+    g_pci_common->device_feature_select = 1;
+    if (!(g_pci_common->device_feature & 1U)) {
+        return false;
+    }
+    g_pci_common->driver_feature_select = 0;
+    g_pci_common->driver_feature = 0;
+    g_pci_common->driver_feature_select = 1;
+    g_pci_common->driver_feature = 1U;
+
+    st = static_cast<u8>(st | MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK);
+    g_pci_common->device_status = st;
+    if ((g_pci_common->device_status & MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK) == 0) {
+        return false;
+    }
+
+    const auto prepared = prepare_queue();
+    if (!prepared) {
+        return false;
+    }
+
+    g_pci_common->queue_select = 0;
+    if (g_pci_common->queue_size < MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE) {
+        return false;
+    }
+    g_pci_common->queue_size = MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE;
+
+    paddr_t desc_pa = arch::physical_address(g_desc);
+    paddr_t avail_pa = arch::physical_address(g_avail);
+    paddr_t used_pa = arch::physical_address(g_used);
+    g_pci_common->queue_desc_lo = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
+    g_pci_common->queue_desc_hi = static_cast<u32>(desc_pa >> 32);
+    g_pci_common->queue_driver_lo = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
+    g_pci_common->queue_driver_hi = static_cast<u32>(avail_pa >> 32);
+    g_pci_common->queue_device_lo = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
+    g_pci_common->queue_device_hi = static_cast<u32>(used_pa >> 32);
+    g_pci_q_notify_off = g_pci_common->queue_notify_off;
+    g_pci_common->queue_enable = 1;
+
+    st = static_cast<u8>(st | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_OK_MASK);
+    g_pci_common->device_status = st;
+    arch::fence_iorw_iorw();
+
+    auto* cap_regs = reinterpret_cast<volatile u32*>(g_pci_dev_cfg);
+    u64 sectors = static_cast<u64>(cap_regs[0]) | (static_cast<u64>(cap_regs[1]) << 32);
+
+    return accept_capacity(sectors);
+}
+
+bool configure_mmio() {
+    const auto reset =
+        virtio::reset_device(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET), MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES);
+    if (!reset) {
+        return false;
+    }
+    u32 status = MINIOS_DRIVERS_VIRTIO_BLK_ACK_MASK | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_MASK;
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
+
+    virtio::select_low_features(mmio32);
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DRV_FEATURES_OFFSET) = 0;  // Request simplest baseline feature set
+
+    if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
+        const auto accepted = virtio::negotiate_modern(mmio32, status);
+        if (!accepted) {
+            return false;
+        }
+    }
+
+    const auto prepared = prepare_queue();
+    if (!prepared) {
+        return false;
+    }
+    paddr_t q_pa = arch::physical_address(g_desc);
+
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SEL_OFFSET) = 0;
+    if (mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_NUM_MAX_OFFSET) < MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE) {
+        return false;
+    }
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_NUM_OFFSET) = MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE;
+
+    if (g_version == 1) {
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_GUEST_PAGE_SZ_OFFSET) = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_ALIGN_OFFSET) = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_PFN_OFFSET) = static_cast<u32>(q_pa >> mm::MINIOS_MM_PAGE_OFFSET_BITS);
+    } else {
+        paddr_t desc_pa = arch::physical_address(g_desc);
+        paddr_t avail_pa = arch::physical_address(g_avail);
+        paddr_t used_pa = arch::physical_address(g_used);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_DESC_LO_OFFSET) = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_DESC_HI_OFFSET) = static_cast<u32>(desc_pa >> 32);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_AVAIL_LO_OFFSET) = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_AVAIL_HI_OFFSET) = static_cast<u32>(avail_pa >> 32);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_USED_LO_OFFSET) = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_USED_HI_OFFSET) = static_cast<u32>(used_pa >> 32);
+        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_READY_OFFSET) = 1;
+    }
+
+    status |= MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_OK_MASK;
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
+
+    u64 sectors = static_cast<u64>(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_CONFIG_CAP_LO_OFFSET)) |
+                  (static_cast<u64>(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_CONFIG_CAP_HI_OFFSET)) << 32);
+
+    return accept_capacity(sectors);
 }
 
 bool probe_virtio_pci() {
@@ -345,49 +496,10 @@ bool probe_virtio_pci() {
             continue;
         }
 
-        // Modern VirtIO 1.0 initialization sequence
-        g_pci_common->device_status = 0;
-        arch::fence_iorw_iorw();
-        u8 st = static_cast<u8>(MINIOS_DRIVERS_VIRTIO_BLK_ACK_MASK | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_MASK);
-        g_pci_common->device_status = st;
-
-        // Negotiate VIRTIO_F_VERSION_1 (bit 32 = word 1 bit 0)
-        g_pci_common->driver_feature_select = 0;
-        g_pci_common->driver_feature = 0;
-        g_pci_common->driver_feature_select = 1;
-        g_pci_common->driver_feature = 1U;
-
-        st = static_cast<u8>(st | MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK);
-        g_pci_common->device_status = st;
-        if ((g_pci_common->device_status & MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK) == 0) {
-            continue;
+        const auto ready = configure_pci();
+        if (!ready) {
+            return false;
         }
-
-        alloc_virtqueue_and_dma();
-
-        g_pci_common->queue_select = 0;
-        KASSERT(g_pci_common->queue_size >= MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE, "virtio_blk pci queue too small");
-        g_pci_common->queue_size = MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE;
-
-        paddr_t desc_pa = arch::physical_address(g_desc);
-        paddr_t avail_pa = arch::physical_address(g_avail);
-        paddr_t used_pa = arch::physical_address(g_used);
-        g_pci_common->queue_desc_lo = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
-        g_pci_common->queue_desc_hi = static_cast<u32>(desc_pa >> 32);
-        g_pci_common->queue_driver_lo = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
-        g_pci_common->queue_driver_hi = static_cast<u32>(avail_pa >> 32);
-        g_pci_common->queue_device_lo = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
-        g_pci_common->queue_device_hi = static_cast<u32>(used_pa >> 32);
-        g_pci_q_notify_off = g_pci_common->queue_notify_off;
-        g_pci_common->queue_enable = 1;
-
-        st = static_cast<u8>(st | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_OK_MASK);
-        g_pci_common->device_status = st;
-        arch::fence_iorw_iorw();
-
-        auto* cap_regs = reinterpret_cast<volatile u32*>(g_pci_dev_cfg);
-        u64 sectors = static_cast<u64>(cap_regs[0]) | (static_cast<u64>(cap_regs[1]) << 32);
-        g_total_blocks = sectors / (MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / 512ULL);
         g_real_virtio = true;
         g_is_pci = true;
 
@@ -401,6 +513,11 @@ bool probe_virtio_pci() {
 }
 
 }  // namespace
+
+void drop_next_completion() {
+    sync::IrqLockGuard guard(g_blk_lock);
+    g_drop_next = true;
+}
 
 bool init() {
     // Scan QEMU virt VirtIO MMIO slots 0x10001000 .. 0x10008000
@@ -421,53 +538,10 @@ bool init() {
     }
 
     if (g_mmio_base != 0) {
-        // Reset & negotiate minimal VirtIO features
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = 0;
-        u32 status = MINIOS_DRIVERS_VIRTIO_BLK_ACK_MASK | MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_MASK;
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
-
-        (void)mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DEV_FEATURES_OFFSET);
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DRV_FEATURES_OFFSET) = 0;  // Request simplest baseline feature set
-
-        if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
-            const auto accepted = virtio::negotiate_modern(mmio32, status);
-            if (!accepted) {
-                return false;
-            }
+        const auto ready = configure_mmio();
+        if (!ready) {
+            return false;
         }
-
-        alloc_virtqueue_and_dma();
-        paddr_t q_pa = arch::physical_address(g_desc);
-
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SEL_OFFSET) = 0;
-        KASSERT(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_NUM_MAX_OFFSET) >= MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE,
-                "virtio_blk queue too small");
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_NUM_OFFSET) = MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE;
-
-        if (g_version == 1) {
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_GUEST_PAGE_SZ_OFFSET) = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_ALIGN_OFFSET) = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_PFN_OFFSET) =
-                static_cast<u32>(q_pa >> mm::MINIOS_MM_PAGE_OFFSET_BITS);
-        } else {
-            paddr_t desc_pa = arch::physical_address(g_desc);
-            paddr_t avail_pa = arch::physical_address(g_avail);
-            paddr_t used_pa = arch::physical_address(g_used);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_DESC_LO_OFFSET) = static_cast<u32>(desc_pa & 0xFFFFFFFFULL);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_DESC_HI_OFFSET) = static_cast<u32>(desc_pa >> 32);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_AVAIL_LO_OFFSET) = static_cast<u32>(avail_pa & 0xFFFFFFFFULL);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_AVAIL_HI_OFFSET) = static_cast<u32>(avail_pa >> 32);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_USED_LO_OFFSET) = static_cast<u32>(used_pa & 0xFFFFFFFFULL);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_USED_HI_OFFSET) = static_cast<u32>(used_pa >> 32);
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_READY_OFFSET) = 1;
-        }
-
-        status |= MINIOS_DRIVERS_VIRTIO_BLK_DRIVER_OK_MASK;
-        mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
-
-        u64 sectors = static_cast<u64>(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_CONFIG_CAP_LO_OFFSET)) |
-                      (static_cast<u64>(mmio32(MINIOS_DRIVERS_VIRTIO_BLK_CONFIG_CAP_HI_OFFSET)) << 32);
-        g_total_blocks = sectors / (MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / 512ULL);
         g_real_virtio = true;
 
         lib::kprintf(
@@ -479,14 +553,22 @@ bool init() {
 
     // Second: probe PCIe Bus 0 for VirtIO-Blk PCI (used natively by UTM and
     // QEMU virtio-blk-pci)
-    if (probe_virtio_pci()) {
+    const auto found = probe_virtio_pci();
+    if (found) {
         return true;
+    }
+
+    // 已经识别的磁盘协商失败时，不能把空内存盘当作它的内容。
+    if (g_pci_common) {
+        return false;
     }
 
     // Fallback: allocate a 2 MiB RAM disk (order 9 = 512 pages) so VFS/minifs
     // works without -drive
     paddr_t rd_pa = mm::buddy::alloc_pages(9, /*zeroed=*/true);
-    KASSERT(rd_pa != 0, "ramdisk OOM");
+    if (!rd_pa) {
+        return false;
+    }
     g_ramdisk = arch::direct_ptr<u8>(rd_pa);
     g_total_blocks = MINIOS_DRIVERS_VIRTIO_BLK_RAMDISK_BLOCKS;
     g_real_virtio = false;

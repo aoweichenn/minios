@@ -1,4 +1,5 @@
 #pragma once
+#include <arch/csr.hpp>
 #include <lib/types.hpp>
 namespace drivers::virtio {
 constexpr u32 MINIOS_DRIVERS_VIRTIO_LEGACY_VERSION = 1;
@@ -18,6 +19,32 @@ template<typename Now, typename Pause>
         pause();
     }
     return true;
+}
+
+// 调用者独占设备的所有队列。仅状态寄存器读回零后才可重新使用其 DMA 内存。
+// 使用硬件计时器限制轮询时间，超时后仍由设备持有原内存，不分配。
+template<typename Status>
+[[nodiscard]] bool reset_device(volatile Status& status, u64 budget) {
+    status = 0;
+    arch::fence_iorw_iorw();
+    const auto start = arch::read_time();
+    while (status != 0) {
+        if (arch::read_time() - start >= budget) {
+            return false;
+        }
+        arch::cpu_relax();
+    }
+    arch::fence_iorw_iorw();
+    return true;
+}
+
+// 设备复位后显式选择特性低字，避免沿用前次协商的高字选择值。
+template<typename Register>
+void select_low_features(Register reg) {
+    constexpr u64 MINIOS_DRIVERS_VIRTIO_DEVICE_SELECT_OFFSET = 0x014;
+    constexpr u64 MINIOS_DRIVERS_VIRTIO_DRIVER_SELECT_OFFSET = 0x024;
+    reg(MINIOS_DRIVERS_VIRTIO_DEVICE_SELECT_OFFSET) = 0;
+    reg(MINIOS_DRIVERS_VIRTIO_DRIVER_SELECT_OFFSET) = 0;
 }
 
 // MMIO v2 在写完低特性字后调用。驱动独占已复位的寄存器，失败时复位设备。

@@ -12,6 +12,7 @@
 #include <mm/slub.hpp>
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
+#include <sched/detail/fair_queue.hpp>
 #include <sched/sched.hpp>
 #include <sync/rcu.hpp>
 #include <sync/spinlock.hpp>
@@ -29,12 +30,10 @@ namespace {
 // Per-CPU RunQueue (cache-line aligned to avoid cross-core false sharing)
 struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) RunQueue {
     sync::TicketSpinLock lock;
-    lib::ListHead runnable;
+    detail::FairQueue ready;
     Task* idle_task = nullptr;
     Task* prev_to_finish = nullptr;
-    u64 nr_running = 0;
-    u64 min_vruntime = 0;
-    u64 switches = 0;
+    lib::Atomic<u64> switches{0};
 };
 
 RunQueue g_rqs[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
@@ -64,72 +63,6 @@ void copy_name(char (&dst)[Capacity], const char* src) {
     dst[bytes] = '\0';
 }
 
-// Compute virtual time delta scaled by weight (EEVDF / CFS core formula)
-inline u64 calc_vdelta(u64 real_ticks, u64 weight) {
-    if (weight == 0) {
-        weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
-    }
-    return (real_ticks * 1024ULL * MINIOS_SCHED_TASK_NICE0_WEIGHT) / weight;
-}
-
-void enqueue_locked(RunQueue& rq, Task* task) {
-    if (task->vruntime < rq.min_vruntime) {
-        task->vruntime = rq.min_vruntime;
-    }
-    task->vdeadline = task->vruntime + calc_vdelta(task->slice_ticks, task->weight);
-    task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
-    rq.runnable.push_back(&task->rq_link);
-    ++rq.nr_running;
-}
-
-// Pick eligible task with earliest virtual deadline (EEVDF selection rule)
-Task* pick_next_eevdf_locked(RunQueue& rq) {
-    if (rq.runnable.empty()) {
-        return nullptr;
-    }
-
-    // 1. Find minimum vruntime among runnable tasks on this RQ
-    u64 min_vr = ~0ULL;
-    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
-        Task* t = lib::container_of(cur, &Task::rq_link);
-        if (t->vruntime < min_vr) {
-            min_vr = t->vruntime;
-        }
-    }
-    if (min_vr > rq.min_vruntime) {
-        rq.min_vruntime = min_vr;
-    }
-
-    // 2. Pick eligible task (vruntime <= min_vr + slice) with smallest vdeadline
-    Task* best = nullptr;
-    u64 eligibility_horizon = min_vr + calc_vdelta(MINIOS_SCHED_TASK_SLICE_TICKS, MINIOS_SCHED_TASK_NICE0_WEIGHT);
-    for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
-        Task* t = lib::container_of(cur, &Task::rq_link);
-        bool eligible = (t->vruntime <= eligibility_horizon);
-        if (eligible) {
-            if (!best || t->vdeadline < best->vdeadline) {
-                best = t;
-            }
-        }
-    }
-
-    // Fallback: pick task with smallest vruntime
-    if (!best) {
-        for (lib::ListHead* cur = rq.runnable.next; cur != &rq.runnable; cur = cur->next) {
-            Task* t = lib::container_of(cur, &Task::rq_link);
-            if (!best || t->vruntime < best->vruntime) {
-                best = t;
-            }
-        }
-    }
-
-    if (best) {
-        best->rq_link.unlink();
-        --rq.nr_running;
-    }
-    return best;
-}
-
 // Cross-CPU work stealing: if local RQ is empty, try stealing 1 task from the busiest peer CPU
 Task* try_steal_task(u32 self_cpu) {
     u32 ncpus = arch::smp::online_cpus();
@@ -143,7 +76,7 @@ Task* try_steal_task(u32 self_cpu) {
         if (c == self_cpu || !arch::smp::is_online(c)) {
             continue;
         }
-        u64 nr = g_rqs[c].nr_running;
+        u64 nr = g_rqs[c].ready.load_hint();
         if (nr > max_nr) {
             max_nr = nr;
             busiest = c;
@@ -158,13 +91,8 @@ Task* try_steal_task(u32 self_cpu) {
     if (!peer.lock.try_lock()) {
         return nullptr;
     }
-    Task* stolen = nullptr;
-    if (!peer.runnable.empty()) {
-        // Steal from the back to preserve hot-cache tasks on peer
-        lib::ListHead* node = peer.runnable.prev;
-        stolen = lib::container_of(node, &Task::rq_link);
-        stolen->rq_link.unlink();
-        --peer.nr_running;
+    auto* stolen = peer.ready.steal_tail();
+    if (stolen) {
         stolen->last_cpu = self_cpu;
     }
     peer.lock.unlock();
@@ -192,7 +120,7 @@ void finish_task_switch() {
         }
         if (need_enqueue) {
             sync::SpinLockGuard guard(rq.lock);
-            enqueue_locked(rq, prev);
+            rq.ready.enqueue(prev);
         }
     }
 
@@ -216,7 +144,7 @@ void schedule_irqoff(bool prev_stays_runnable) {
     }
 
     rq.lock.lock();
-    Task* next = pick_next_eevdf_locked(rq);
+    Task* next = rq.ready.pick_next();
     rq.lock.unlock();
 
     if (!next) {
@@ -265,7 +193,7 @@ void schedule_irqoff(bool prev_stays_runnable) {
     pcpu.current_task = next;
     pcpu.kernel_sp = next->kstack_top;
     rq.prev_to_finish = prev;
-    ++rq.switches;
+    rq.switches.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 
     // Switch address space if moving between kernel/user tasks
     u64 target_satp = (next->mm != nullptr) ? mm::sv39::make_satp(next->mm->page_table) : mm::sv39::kernel_satp();
@@ -391,12 +319,10 @@ void init() {
     g_sleep_list.init();
 
     for (usize c = 0; c < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++c) {
-        g_rqs[c].runnable.init();
+        g_rqs[c].ready.init();
         g_rqs[c].idle_task = nullptr;
         g_rqs[c].prev_to_finish = nullptr;
-        g_rqs[c].nr_running = 0;
-        g_rqs[c].min_vruntime = 0;
-        g_rqs[c].switches = 0;
+        g_rqs[c].switches.store(0);
     }
 
     arch::PerCpu& pcpu = arch::current_cpu();
@@ -484,7 +410,7 @@ u32 select_cpu(i32 preferred_cpu) {
         if (!arch::smp::is_online(c)) {
             continue;
         }
-        u64 load = g_rqs[c].nr_running;
+        u64 load = g_rqs[c].ready.load_hint();
         if (load < best_load) {
             best_load = load;
             target = c;
@@ -504,7 +430,7 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
     {
         arch::IrqGuard irq;
         sync::SpinLockGuard guard(g_rqs[target].lock);
-        enqueue_locked(g_rqs[target], task);
+        g_rqs[target].ready.enqueue(task);
     }
 
     // Wake target CPU immediately via IPI if it's another core (might be parked in `wfi`)
@@ -756,7 +682,7 @@ void wake_up_task(Task* task) {
         {
             arch::IrqGuard irq;
             g_rqs[target].lock.lock();
-            enqueue_locked(g_rqs[target], task);
+            g_rqs[target].ready.enqueue(task);
             g_rqs[target].lock.unlock();
         }
         if (target != arch::current_cpu().cpu_index) {
@@ -850,7 +776,7 @@ void on_timer_tick() {
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
         ++cur->runtime_ticks;
-        cur->vruntime += calc_vdelta(1, cur->weight);
+        cur->vruntime += detail::virtual_delta(1, cur->weight);
         if (cur->slice_remaining > 0) {
             --cur->slice_remaining;
         }
@@ -887,7 +813,7 @@ u64 total_switches() {
     u64 sum = 0;
     u32 n = arch::smp::online_cpus();
     for (u32 c = 0; c < n; ++c) {
-        sum += g_rqs[c].switches;
+        sum += g_rqs[c].switches.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
     return sum;
 }

@@ -3,6 +3,7 @@
 #include <arch/ecall.hpp>
 #include <arch/percpu.hpp>
 #include <fs/vfs.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
@@ -81,6 +82,7 @@ bool write_stack(const mm::MmStruct& space, vaddr_t dst, const void* data, usize
 
 bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
     for (usize i = 0; i < args.count; ++i) {
+        // 用户态 argv[i] 仍为 C 字符串，复制范围包含终止符。
         const auto bytes = strlen(args.values[i]) + 1;
         sp -= bytes;
         const auto copied = write_stack(space, sp, args.values[i], bytes);
@@ -126,25 +128,16 @@ elf::LoadResult read_image(mm::MmStruct& space, fs::File& file) {
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
 class PendingImage {
 public:
-    PendingImage() = default;
-    PendingImage(const PendingImage&) = delete;
-    PendingImage& operator=(const PendingImage&) = delete;
-    ~PendingImage() {
-        if (this->space_) {
-            mm::mm_destroy(this->space_);
-        }
-    }
-
     bool prepare(const char* path, ExecArgs& args) {
         if (!this->space_) {
             return false;
         }
-        auto* const file = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
+        lib::ScopedOwner<fs::File, fs::close> file(fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE));
         if (!file) {
             return false;
         }
         this->image_ = read_image(*this->space_, *file);
-        fs::close(file);
+
         if (!this->image_.ok) {
             return false;
         }
@@ -156,8 +149,7 @@ public:
         auto* const previous = task.mm;
         {
             arch::IrqGuard guard;
-            task.mm = this->space_;
-            this->space_ = nullptr;
+            task.mm = this->space_.release();
             arch::write_satp(mm::sv39::make_satp(task.mm->page_table));
             arch::sfence_vma();
             // 任务名为定长 C 字符串，最后一字节保留为零。
@@ -176,7 +168,7 @@ public:
     }
 
 private:
-    mm::MmStruct* space_ = mm::mm_create();
+    lib::ScopedOwner<mm::MmStruct, mm::mm_destroy> space_{mm::mm_create()};
     elf::LoadResult image_{};
 };
 }  // namespace
@@ -189,18 +181,16 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
     if (!path.load(name)) {
         return false;
     }
-    auto* const args = new ExecArgs();
+    lib::ScopedOwner<ExecArgs> args(new ExecArgs());
     if (!args) {
         return false;
     }
     const auto copied = copy_args(*args, argv, count);
     if (!copied) {
-        delete args;
         return false;
     }
     PendingImage next;
     const auto prepared = next.prepare(path.data(), *args);
-    delete args;
     if (!prepared) {
         return false;
     }

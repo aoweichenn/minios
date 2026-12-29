@@ -25,16 +25,19 @@ static void test_vfs_limits() {
     constexpr usize MINIOS_FS_TEST_NAME_START = MINIOS_FS_TEST_PATH_BYTES - MINIOS_FS_TEST_NAME_LENGTH - 1;
     // 用重复的分隔符填满剩余空间，独立测试单个名字和完整路径的界限。
     memset(path, '/', MINIOS_FS_TEST_NAME_START);
-    memcpy(path, MINIOS_FS_TEST_PATH_PREFIX, sizeof(MINIOS_FS_TEST_PATH_PREFIX) - 1);
+    const auto prefix_length = strlen(MINIOS_FS_TEST_PATH_PREFIX);
+    memcpy(path, MINIOS_FS_TEST_PATH_PREFIX, prefix_length);
     memset(path + MINIOS_FS_TEST_NAME_START, 'x', MINIOS_FS_TEST_NAME_LENGTH);
     auto* file = open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
-    KASSERT(file && path_lookup(path), "无法创建 255 字节文件名或 4095 字节路径");
+    KASSERT(file, "无法创建长名称文件");
+    const auto* located = path_lookup(path);
+    KASSERT(located, "无法创建 255 字节文件名或 4095 字节路径");
     path[MINIOS_FS_TEST_PATH_BYTES - 1] = '/';
     KASSERT(!path_lookup(path), "不应截断超长路径");
     path[MINIOS_FS_TEST_PATH_BYTES - 1] = '\0';
     KASSERT(unlink(path), "无法删除长名称文件");
-    memset(path + sizeof(MINIOS_FS_TEST_PATH_PREFIX) - 1, 'x', MINIOS_FS_TEST_NAME_LENGTH + 1);
-    path[sizeof(MINIOS_FS_TEST_PATH_PREFIX) + MINIOS_FS_TEST_NAME_LENGTH] = '\0';
+    memset(path + prefix_length, 'x', MINIOS_FS_TEST_NAME_LENGTH + 1);
+    path[prefix_length + MINIOS_FS_TEST_NAME_LENGTH + 1] = '\0';
     KASSERT(!open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK), "超长文件名应被拒绝");
     delete[] path;
 
@@ -317,8 +320,8 @@ void check_filesystems() {
         KASSERT(!journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK - journal::MINIOS_FS_JOURNAL_BLOCK_LIMIT, new_blk),
                 "WAL capacity");
         KASSERT(!journal::commit_tx(), "partial WAL committed");
-        KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk) && verify_blk[0] == 0x11,
-                "WAL overflow changed home block");
+        const auto verified = drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk);
+        KASSERT(verified && verify_blk[0] == 0x11, "WAL overflow changed home block");
 
         // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes),
         // BEFORE Checkpoint!
@@ -345,7 +348,8 @@ void check_filesystems() {
         const auto replayed = journal::replay();
         KASSERT(replayed == 1, "WAL replay should recover exactly 1 committed transaction");
         KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk), "read post-replay failed");
-        KASSERT(journal::replay() == 0 && journal::stats().tx_replayed == before_replay + 1, "WAL retried twice");
+        const auto retried = journal::replay();
+        KASSERT(retried == 0 && journal::stats().tx_replayed == before_replay + 1, "WAL retried twice");
         lib::kprintf("[storage] WAL I/O failure + retry: PASS\n");
         KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99, "WAL replay did not restore committed block!");
         mm::buddy::free_page(arch::physical_address(old_blk));

@@ -137,7 +137,12 @@ extern "C" [[noreturn]] void _start() {
         }
         user::exit(81);
     }
-    if (consumer < 0 || user::wait(consumer) != -9) {
+    if (consumer < 0) {
+        user::exit(82);
+    }
+    constexpr int32_t MINIOS_USER_OOM_KILLED_STATUS = -9;
+    const auto status = user::wait(consumer);
+    if (status != MINIOS_USER_OOM_KILLED_STATUS) {
         user::exit(82);
     }
     user::puts("[reclaim] OOM child reaped, parent alive: PASS\n");

@@ -72,6 +72,11 @@ struct MmStruct {
     lib::ListHead vmas{};
     lib::ListHead registry_link{};
     VmArea* lookup_root = nullptr;
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    // 只统计定位插入点和重建查询索引的工作量。调用者独占地址空间或持有 lock。
+    u64 insertion_visits = 0;
+    u64 index_builds = 0;
+#endif
     // 加载器在发布用户任务前选定系统调用接口。
     bool linux_abi = false;
     vaddr_t brk_start = 0;
@@ -110,7 +115,7 @@ MmStruct* mm_clone_cow(MmStruct* src);
 [[nodiscard]] bool map_fresh_page_locked(MmStruct& space, vaddr_t va, paddr_t pa, u64 flags);
 
 bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
-// 调用方须持有地址空间锁，返回借用指针，解锁后不得使用。O(n)，无分配。
+// 返回借用指针，解锁后不得使用。
 // 持有地址空间锁或独占地址空间。修改后首次 O(n)，其余 O(log n)，不分配堆内存。
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
 

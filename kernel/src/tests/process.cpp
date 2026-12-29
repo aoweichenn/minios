@@ -21,41 +21,120 @@ namespace tests {
 using namespace ::proc;
 
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
-// 每个映射之间留一页，避免被合并。倒序插入，每轮查找同样数量的地址。
-static void measure_vmas(usize count) {
+namespace {
+constexpr usize MINIOS_MM_VMA_PROBE_COUNT = 1024;
+constexpr usize MINIOS_MM_VMA_STRIDE_BYTES = 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+constexpr usize MINIOS_MM_VMA_PERMUTE_MULTIPLIER = 4051;
+constexpr usize MINIOS_MM_VMA_PERMUTE_OFFSET = 17;
+
+enum class Order : u8 { MINIOS_MM_VMA_ORDER_DOWN, MINIOS_MM_VMA_ORDER_UP, MINIOS_MM_VMA_ORDER_MIXED };
+using enum Order;
+
+vaddr_t probe_address(usize index) {
+    return mm::MINIOS_MM_USER_MMAP_BASE + index * MINIOS_MM_VMA_STRIDE_BYTES;
+}
+
+// 规模均为 2 的幂。奇数乘数保证每个索引恰好访问一次。
+usize permute(usize index, usize count) {
+    return (index * MINIOS_MM_VMA_PERMUTE_MULTIPLIER + MINIOS_MM_VMA_PERMUTE_OFFSET) % count;
+}
+
+usize insertion_index(usize i, usize count, Order order) {
+    if (order == MINIOS_MM_VMA_ORDER_DOWN) {
+        return count - i - 1;
+    }
+    if (order == MINIOS_MM_VMA_ORDER_UP) {
+        return i;
+    }
+    return permute(i, count);
+}
+
+void check_area(mm::MmStruct* space, usize index) {
+    const auto va = probe_address(index);
+    const auto* const area = mm::mm_find_vma(space, va);
+    KASSERT(area && area->start == va, "VMA lookup");
+    KASSERT(area->end == va + mm::MINIOS_MM_PAGE_SIZE_BYTES, "VMA span");
+    KASSERT(area->flags & mm::MINIOS_MM_VMA_READ_MASK, "VMA permissions");
+}
+
+void measure_vmas(usize count, Order order, const char* label, bool alternate = false) {
     auto* const space = mm::mm_create();
     KASSERT(space, "benchmark address space");
-    constexpr usize MINIOS_MM_VMA_PROBE_COUNT = 1024;
-    constexpr auto MINIOS_MM_VMA_STRIDE_BYTES = 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    const auto base = mm::MINIOS_MM_USER_MMAP_BASE;
     const auto begin = arch::read_time();
-    for (usize i = count; i > 0; --i) {
-        const auto address = base + (i - 1) * MINIOS_MM_VMA_STRIDE_BYTES;
-        KASSERT(mm::mm_mmap_anon(space, address, mm::MINIOS_MM_PAGE_SIZE_BYTES, mm::MINIOS_MM_VMA_READ_MASK) == address,
-                "VMA insert");
+    for (usize i = 0; i < count; ++i) {
+        const auto index = insertion_index(i, count, order);
+        const auto address = probe_address(index);
+        const auto result =
+            mm::mm_mmap_anon(space, address, mm::MINIOS_MM_PAGE_SIZE_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+        KASSERT(result == address, "VMA insert");
+        if (alternate) {
+            check_area(space, index);
+        }
     }
     const auto lookup = arch::read_time();
-    for (usize i = 0; i < MINIOS_MM_VMA_PROBE_COUNT; ++i) {
-        const auto index = (i * 4051 + 17) % count;
-        const auto va = base + index * MINIOS_MM_VMA_STRIDE_BYTES;
-        auto* const area = mm::mm_find_vma(space, va);
-        KASSERT(area && area->start == va, "VMA lookup");
+    check_area(space, permute(0, count));
+    const auto warm = arch::read_time();
+    for (usize i = 1; i < MINIOS_MM_VMA_PROBE_COUNT; ++i) {
+        check_area(space, permute(i, count));
+    }
+    const auto checked = arch::read_time();
+    for (usize i = 0; i < count; ++i) {
+        check_area(space, i);
+        const auto* const hole = mm::mm_find_vma(space, probe_address(i) + mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        KASSERT(!hole, "VMA gap filled");
     }
     const auto release = arch::read_time();
-    KASSERT(mm::mm_munmap(space, base, count * MINIOS_MM_VMA_STRIDE_BYTES), "VMA unmap");
-    KASSERT(space->vmas.empty(), "VMA unmap");
+    const auto unmapped = mm::mm_munmap(space, probe_address(0), count * MINIOS_MM_VMA_STRIDE_BYTES);
+    KASSERT(unmapped && space->vmas.empty(), "VMA unmap");
     const auto end = arch::read_time();
+    const auto visits = space->insertion_visits;
+    const auto builds = space->index_builds;
     mm::mm_destroy(space);
-    lib::kprintf("[vma-bench] n=%lu insert=%lu lookup1024=%lu release=%lu ticks\n", count, lookup - begin,
-                 release - lookup, end - release);
+    lib::kprintf(
+        "[vma-bench] n=%lu insert=%lu lookup1024=%lu release=%lu ticks order=%s "
+        "first=%lu next1023=%lu visits=%lu builds=%lu\n",
+        count, lookup - begin, checked - lookup, end - release, label, warm - lookup, checked - warm, visits, builds);
+    const auto expected = alternate ? count : 1;
+    KASSERT(builds == expected, "VMA index rebuilt during stable lookups");
+    if (order != MINIOS_MM_VMA_ORDER_MIXED) {
+        KASSERT(visits <= 2 * count, "ordered VMA insertion scanned the address space");
+    }
 }
+
+void check_vma_gap() {
+    auto* const space = mm::mm_create();
+    KASSERT(space, "VMA gap address space");
+    constexpr auto MINIOS_MM_VMA_TEST_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto first = mm::mm_mmap_anon(space, probe_address(0), MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+    const auto last = mm::mm_mmap_anon(space, probe_address(1), MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+    KASSERT(first == probe_address(0) && last == probe_address(1), "VMA tail insert");
+    const auto overlap = mm::mm_mmap_anon(space, last, MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+    KASSERT(!overlap, "VMA tail overlap");
+    const auto middle = mm::mm_mmap_anon(space, 0, MINIOS_MM_VMA_TEST_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+    KASSERT(middle == first + MINIOS_MM_VMA_TEST_BYTES, "VMA first fit");
+    const auto* const joined = mm::mm_find_vma(space, middle);
+    KASSERT(joined && joined->start == first, "VMA left merge");
+    KASSERT(joined->end == last + MINIOS_MM_VMA_TEST_BYTES, "VMA right merge");
+    mm::mm_destroy(space);
+}
+
+void test_vma_costs() {
+    check_vma_gap();
+    constexpr usize MINIOS_MM_VMA_TEST_SIZES[]{64, 1024, 16384};
+    for (const auto count : MINIOS_MM_VMA_TEST_SIZES) {
+        measure_vmas(count, MINIOS_MM_VMA_ORDER_DOWN, "down");
+        measure_vmas(count, MINIOS_MM_VMA_ORDER_UP, "up");
+        measure_vmas(count, MINIOS_MM_VMA_ORDER_MIXED, "mixed");
+    }
+    measure_vmas(MINIOS_MM_VMA_PROBE_COUNT, MINIOS_MM_VMA_ORDER_UP, "alternate", true);
+    lib::kprintf("[vma-bench] ordered, mixed and alternating mappings: PASS\n");
+}
+}  // namespace
 #endif
 
 void check_process() {
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
-    measure_vmas(64);
-    measure_vmas(1024);
-    measure_vmas(16384);
+    test_vma_costs();
 #endif
     // 用未运行的独立页表观察稀疏映射。数据页和各级页表分开计数。
     constexpr usize MINIOS_PROC_TEST_SPARSE_BYTES = 4ULL << 30;

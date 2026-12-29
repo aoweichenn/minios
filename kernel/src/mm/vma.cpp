@@ -249,7 +249,20 @@ void merge_neighbors(MmStruct* mm) {
 vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
     auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
     auto* pos = mm->vmas.next;
+    // 只有调用方指定了地址才允许跳过前面的空洞，仍共用范围检查和相邻合并。
+    if (hint && !mm->vmas.empty()) {
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+        ++mm->insertion_visits;
+#endif
+        const auto* const tail = area_of(mm->vmas.prev);
+        if (start >= tail->end) {
+            pos = &mm->vmas;
+        }
+    }
     for (; pos != &mm->vmas; pos = pos->next) {
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+        ++mm->insertion_visits;
+#endif
         const auto* const next = area_of(pos);
         if (next->end <= start) {
             continue;
@@ -573,6 +586,9 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
         }
         auto* next = mm->vmas.next;
         mm->lookup_root = build_index(next, count);
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+        ++mm->index_builds;
+#endif
     }
     auto* node = mm->lookup_root;
     while (node) {

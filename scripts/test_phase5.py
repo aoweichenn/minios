@@ -35,6 +35,10 @@ if os.getenv("VMA_BENCH") == "1":
         (f"[vma-bench] n={count} insert=", f"{count} VMA timings") for count in (64, 1024, 16384)
     )
 
+    MINIOS_TEST_PHASE_BOOT_CHECKS += (
+        ("[vma-bench] ordered, mixed and alternating mappings: PASS", "VMA insertion work and stable index"),
+    )
+
 if MINIOS_TEST_MEMORY_PRESSURE_ENABLED:
     MINIOS_TEST_PHASE_BOOT_CHECKS += (("[pressure] 3 x 20480 pages: PASS", "80 MiB repeated allocation"),)
 

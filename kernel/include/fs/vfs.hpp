@@ -201,6 +201,24 @@ struct File {
     u32 ra_window = 0;
 };
 
+// 一次 write 或 writev 的所有分块共用此对象。调用者保留文件引用，禁止跨任务传递。
+// 普通文件按偏移锁、内容锁的顺序串行化整个请求。流读写可能阻塞，不持有这两把锁。
+// 构造和析构本身不分配。每次 write 返回实际字节数或负错误码，后端可能分配内存。
+class FileWriter {
+public:
+    explicit FileWriter(File& file);
+    ~FileWriter();
+    FileWriter(const FileWriter&) = delete;
+    FileWriter& operator=(const FileWriter&) = delete;
+    [[nodiscard]] isize write(const void* data, usize bytes);
+
+private:
+    File& file_;
+    bool locked_ = false;
+    bool position_irq_ = false;
+    bool mutation_irq_ = false;
+};
+
 // Linux 允许只读打开同时清空文件。课程原生接口要求截断时显式请求写权限。
 enum class OpenPolicy : u8 { MINIOS_FS_OPEN_NATIVE_POLICY, MINIOS_FS_OPEN_LINUX_POLICY };
 

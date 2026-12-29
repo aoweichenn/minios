@@ -129,14 +129,7 @@ FileRef lookup(u64 number) {
     return FileRef(table->acquire(static_cast<i32>(number)));
 }
 
-i64 output(i32 fd, vaddr_t address, usize bytes) {
-    const auto console = fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD;
-    const auto file = lookup(static_cast<u64>(fd));
-    if (!console) {
-        if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
-            return MINIOS_PROC_LINUX_EBADF_CODE;
-        }
-    }
+i64 output_buffer(i32 fd, fs::FileWriter* writer, vaddr_t address, usize bytes) {
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
         bytes = MINIOS_PROC_LINUX_IO_BYTES;
     }
@@ -148,7 +141,7 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
         if (!copied) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        if (console) {
+        if (!writer) {
             const auto sent = send_console(fd, buf, count);
             if (!sent) {
                 return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
@@ -156,8 +149,7 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
             written += count;
             continue;
         }
-        sync::IrqLockGuard guard(file->position_lock);
-        const auto sent = fs::write(file.get(), buf, count);
+        const auto sent = writer->write(buf, count);
         if (sent < 0) {
             const auto error = sent == -1 ? MINIOS_PROC_LINUX_EIO_CODE : sent;
             return written ? static_cast<i64>(written) : error;
@@ -170,7 +162,7 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
     return static_cast<i64>(written);
 }
 
-i64 output_vec(i32 fd, vaddr_t list, usize count) {
+i64 output_vec(i32 fd, fs::FileWriter* writer, vaddr_t list, usize count) {
     if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -186,7 +178,7 @@ i64 output_vec(i32 fd, vaddr_t list, usize count) {
             return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         const auto request = vec.length < remaining ? vec.length : remaining;
-        const auto amount = output(fd, vec.base, request);
+        const auto amount = output_buffer(fd, writer, vec.base, request);
         if (amount < 0) {
             return total ? total : amount;
         }
@@ -196,6 +188,24 @@ i64 output_vec(i32 fd, vaddr_t list, usize count) {
         }
     }
     return total;
+}
+
+i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
+    auto transfer = [&](fs::FileWriter* writer) {
+        if (vectored) {
+            return output_vec(fd, writer, source, count);
+        }
+        return output_buffer(fd, writer, source, count);
+    };
+    if (fd == MINIOS_PROC_LINUX_STDOUT_FD || fd == MINIOS_PROC_LINUX_STDERR_FD) {
+        return transfer(nullptr);
+    }
+    const auto file = lookup(static_cast<u64>(fd));
+    if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    fs::FileWriter writer(*file);
+    return transfer(&writer);
 }
 
 i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
@@ -211,10 +221,10 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
     char buf[512];
     const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
     usize received = 0;
+    sync::IrqLockGuard position(file->position_lock);
     while (received < limit) {
         const auto left = limit - received;
         const auto length = left < sizeof(buf) ? left : sizeof(buf);
-        sync::IrqLockGuard position(file->position_lock);
         const auto saved = file->offset;
         const auto amount = fs::read(file, buf, length);
         if (amount < 0) {
@@ -429,10 +439,10 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return file_read(lookup(a).get(), b, c, 0);
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
-            return output(fd, b, c);
+            return output(fd, b, c, false);
         }
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
-            return output_vec(fd, b, c);
+            return output(fd, b, c, true);
         }
         case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
             if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {

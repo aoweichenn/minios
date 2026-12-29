@@ -139,6 +139,58 @@ constexpr int32_t MINIOS_LAB_FUTEX_WAKE_PRIVATE = 129;
 constexpr int32_t MINIOS_LAB_THREAD_INCREMENT_COUNT = 64;
 thread_local int32_t tls_value = 7;
 
+constexpr char MINIOS_LAB_APPEND_TEST_PATH[] = "/tmp/concurrent-append";
+constexpr size_t MINIOS_LAB_APPEND_PART_BYTES = 1025;
+constexpr size_t MINIOS_LAB_APPEND_RECORD_BYTES = 2 * MINIOS_LAB_APPEND_PART_BYTES;
+constexpr size_t MINIOS_LAB_APPEND_RECORD_COUNT = 8;
+
+bool append_records(int32_t slot) {
+    const auto fd = open(MINIOS_LAB_APPEND_TEST_PATH, O_APPEND | O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char payload[MINIOS_LAB_APPEND_PART_BYTES];
+    memset(payload, 'A' + slot, sizeof(payload));
+    iovec pair[] = {{payload, sizeof(payload)}, {payload, sizeof(payload)}};
+    for (size_t i = 0; i < MINIOS_LAB_APPEND_RECORD_COUNT; ++i) {
+        const auto written = writev(fd, pair, 2);
+        if (written != static_cast<ssize_t>(MINIOS_LAB_APPEND_RECORD_BYTES)) {
+            close(fd);
+            return false;
+        }
+    }
+    const auto closed = close(fd);
+    return !closed;
+}
+
+bool check_records(int32_t fd) {
+    size_t counts[MINIOS_LAB_THREAD_WORKER_COUNT]{};
+    char record[MINIOS_LAB_APPEND_RECORD_BYTES];
+    for (size_t i = 0; i < MINIOS_LAB_THREAD_WORKER_COUNT * MINIOS_LAB_APPEND_RECORD_COUNT; ++i) {
+        const auto size = read(fd, record, sizeof(record));
+        if (size != sizeof(record)) {
+            return false;
+        }
+        const auto writer = static_cast<size_t>(record[0] - 'A');
+        if (writer >= MINIOS_LAB_THREAD_WORKER_COUNT) {
+            return false;
+        }
+        ++counts[writer];
+        for (const auto byte : record) {
+            if (byte != record[0]) {
+                return false;
+            }
+        }
+    }
+    for (const auto count : counts) {
+        if (count != MINIOS_LAB_APPEND_RECORD_COUNT) {
+            return false;
+        }
+    }
+    const auto eof = read(fd, record, 1);
+    return !eof;
+}
+
 struct SharedState {
     int32_t parent;
     int32_t descriptor;
@@ -174,6 +226,10 @@ void* run_worker(void* argument) {
             return nullptr;
         }
     }
+    const auto appended = append_records(slot);
+    if (!appended) {
+        return nullptr;
+    }
     for (int32_t i = 0; i < MINIOS_LAB_THREAD_INCREMENT_COUNT; ++i) {
         const auto acquired = pthread_mutex_lock(&state.lock);
         if (acquired) {
@@ -191,6 +247,10 @@ void* run_worker(void* argument) {
 bool check_threads() {
     const auto pid = getpid();
     const auto fd = open("/tmp/linux-sample", O_RDONLY);
+    const auto records = open(MINIOS_LAB_APPEND_TEST_PATH, O_RDWR | O_TRUNC | O_CREAT, 0600);
+    if (records < 0 || fd < 0) {
+        return false;
+    }
     SharedState state{pid, fd};
     const timespec instant{0, 1};
     const auto mismatch = syscall(SYS_futex, &state.gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 1, nullptr);
@@ -227,6 +287,11 @@ bool check_threads() {
         if (joined || result != &state) {
             return false;
         }
+    }
+    const auto intact = check_records(records);
+    const auto released = close(records);
+    if (!intact || released) {
+        return false;
     }
     const auto closed = close(fd);
     if (closed != -1 || errno != EBADF) {

@@ -53,14 +53,6 @@ isize read_chunk(fs::File& file, vaddr_t dst, char* chunk, usize request) {
     const auto copied = copy_to_user(dst, chunk, static_cast<usize>(count));
     return copied ? count : -1;
 }
-
-isize write_chunk(fs::File& file, const char* chunk, usize request) {
-    if (!regular_file(file)) {
-        return fs::write(&file, chunk, request);
-    }
-    sync::IrqLockGuard guard(file.position_lock);
-    return fs::write(&file, chunk, request);
-}
 }  // namespace
 
 fs::File* find_file(sched::Task& task, i32 fd) {
@@ -104,6 +96,7 @@ i64 write_file(sched::Task& task, i32 fd, vaddr_t src, usize bytes) {
     if (!file) {
         return -1;
     }
+    fs::FileWriter writer(*file);
     char chunk[MINIOS_PROC_FILE_BUFFER_BYTES];
     usize written = 0;
     while (written < bytes) {
@@ -113,7 +106,7 @@ i64 write_file(sched::Task& task, i32 fd, vaddr_t src, usize bytes) {
         if (!copied) {
             return written ? static_cast<i64>(written) : -1;
         }
-        const auto count = write_chunk(*file, chunk, request);
+        const auto count = writer.write(chunk, request);
         if (count < 0) {
             return written ? static_cast<i64>(written) : -1;
         }

@@ -839,7 +839,7 @@ isize read(File* file, void* buf, usize len) {
     return r;
 }
 
-isize write(File* file, const void* buf, usize len) {
+static isize write_chunk(File* file, const void* buf, usize len) {
     if (!has_file_ops(file) || !file->fops->write) {
         return -1;
     }
@@ -849,11 +849,37 @@ isize write(File* file, const void* buf, usize len) {
     if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
     }
-    if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        sync::IrqLockGuard mutation(file->inode->mutation_lock);
-        return file->fops->write(file, buf, len);
-    }
     return file->fops->write(file, buf, len);
+}
+
+isize write(File* file, const void* buf, usize len) {
+    if (!file || !file->inode) {
+        return -1;
+    }
+    if (file->inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        sync::IrqLockGuard mutation(file->inode->mutation_lock);
+        return write_chunk(file, buf, len);
+    }
+    return write_chunk(file, buf, len);
+}
+
+FileWriter::FileWriter(File& file) : file_(file) {
+    if (file.inode && file.inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        this->position_irq_ = file.position_lock.lock_irqsave();
+        this->mutation_irq_ = file.inode->mutation_lock.lock_irqsave();
+        this->locked_ = true;
+    }
+}
+
+FileWriter::~FileWriter() {
+    if (this->locked_) {
+        this->file_.inode->mutation_lock.unlock_irqrestore(this->mutation_irq_);
+        this->file_.position_lock.unlock_irqrestore(this->position_irq_);
+    }
+}
+
+isize FileWriter::write(const void* data, usize bytes) {
+    return write_chunk(&this->file_, data, bytes);
 }
 
 bool fsync(File* file) {

@@ -16,6 +16,7 @@ constexpr u64 MINIOS_ARCH_SSTATUS_SPP_MASK = 1ULL << 8;   // Supervisor Previous
 constexpr u64 MINIOS_ARCH_SSTATUS_SUM_MASK = 1ULL << 18;  // Permit Supervisor User Memory access
 
 // sie / sip bits
+constexpr u64 MINIOS_ARCH_SIP_SSIP_MASK = 1ULL << 1;  // 软件中断待处理位，与 sie 的使能位属于不同寄存器。
 constexpr u64 MINIOS_ARCH_SIE_SSIE_MASK = 1ULL << 1;  // Supervisor Software Interrupt (IPI)
 constexpr u64 MINIOS_ARCH_SIE_STIE_MASK = 1ULL << 5;  // Supervisor Timer Interrupt
 constexpr u64 MINIOS_ARCH_SIE_SEIE_MASK = 1ULL << 9;  // Supervisor External Interrupt (PLIC)

@@ -519,14 +519,19 @@ Inode* make_vfs_inode(u64 ino, u64 size) {
     return node;
 }
 
-LookupResult cow_lookup(Inode*, const char* name) {
+LookupResult cow_lookup(Inode*, const char* name, Inode* cached) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* root = active_root_locked();
     i32 idx = find_file_idx_locked(root, name);
     if (idx < 0) {
         return {};
     }
-    auto* const inode = make_vfs_inode(root->files[idx]->ino, root->files[idx]->size);
+    const auto& file = *root->files[idx];
+    if (cached && cached->ino == file.ino) {
+        cached->size = file.size;
+        return {cached};
+    }
+    auto* const inode = make_vfs_inode(file.ino, file.size);
     return {inode, !inode, FileError::MINIOS_FS_ERROR_MEMORY_CODE};
 }
 

@@ -260,7 +260,8 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
             }
         }
         lib::ScopedOwner<Dentry> pending(fresh);
-        const auto result = dir->iops->lookup(dir, name);
+        auto* const cached = d ? d->inode.load() : nullptr;
+        const auto result = dir->iops->lookup(dir, name, cached);
         if (result.failed) {
             error = result.error;
             return nullptr;

@@ -84,7 +84,7 @@ LookupResult lookup_locked(TmpInodeData* d, const char* name) {
     return {};
 }
 
-LookupResult tmp_lookup(Inode* dir, const char* name) {
+LookupResult tmp_lookup(Inode* dir, const char* name, Inode*) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     return lookup_locked(d, name);

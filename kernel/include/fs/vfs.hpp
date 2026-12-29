@@ -76,7 +76,9 @@ struct LookupResult {
 };
 
 struct InodeOps {
-    LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
+    // 父目录锁保证旧名字在查询期间有效。重新校验时若仍是同一对象，直接返回 cached，
+    // 保留已有句柄、锁和链接状态。未命中或首次查询时 cached 为空。
+    LookupResult (*lookup)(Inode* dir, const char* name, Inode* cached) = nullptr;
     // stage 为空时创建空文件，否则在同一次目录发布中接收独占 tmpfs 暂存内容。
     Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;

@@ -423,7 +423,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     return {inode.release()};
 }
 
-LookupResult ovl_lookup(Inode* dir, const char* name) {
+LookupResult ovl_lookup(Inode* dir, const char* name, Inode*) {
     return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_LOOKUP_OP);
 }
 

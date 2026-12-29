@@ -560,6 +560,29 @@ void test_append_positions(const char* path) {
     KASSERT(removed, "remove append fixture");
 }
 
+void test_cow_identity() {
+    constexpr char MINIOS_TEST_COW_ORIGINAL_PATH[] = "/cow/original";
+    TestFile first(open(MINIOS_TEST_COW_ORIGINAL_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(first, "cow original");
+    write_fixture_text(first.get(), "old");
+    const auto linked = cowfs::reflink("original", "duplicate");
+    KASSERT(linked, "cow reflink");
+    TestFile second(open(MINIOS_TEST_COW_ORIGINAL_PATH));
+    KASSERT(second && second->inode == first->inode, "reflink split the live inode");
+    KASSERT(first->inode->nlink == 1, "reflink detached original");
+    first->offset = 0;
+    write_fixture_text(first.get(), "expanded");
+    const auto end = seek(second.get(), 0, 2);
+    KASSERT(end == static_cast<i64>(strlen("expanded")), "stale cow length");
+    remove_fixture(MINIOS_TEST_COW_ORIGINAL_PATH);
+    expect_text(first.get(), "expanded", strlen("expanded"));
+    expect_text(second.get(), "expanded", strlen("expanded"));
+    TestFile clone(open("/cow/duplicate"));
+    KASSERT(clone, "cow duplicate");
+    expect_text(clone.get(), "old", strlen("old"));
+    remove_fixture("/cow/duplicate");
+}
+
 void test_cow_unlink() {
     constexpr char MINIOS_FS_TEST_DETACHED_PATH[] = "/cow/held";
     TestFile held(open(MINIOS_FS_TEST_DETACHED_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
@@ -1500,6 +1523,7 @@ void check_filesystems() {
     test_append_positions("/tmp/append_position");
     test_append_positions("/mnt/append_position");
     test_append_positions("/overlay/append_position");
+    test_cow_identity();
     test_cow_unlink();
     test_concurrent_append();
     test_append_positions("/cow/append_position");

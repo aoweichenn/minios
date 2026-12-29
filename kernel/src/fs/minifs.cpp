@@ -1002,7 +1002,7 @@ bool find_entry_locked(const DiskInode& di, const char* name, DirectorySlot& slo
     return true;
 }
 
-LookupResult mini_lookup(Inode* dir, const char* name) {
+LookupResult mini_lookup(Inode* dir, const char* name, Inode*) {
     sync::IrqLockGuard guard(g_fs_lock);
     DiskInode di{};
     const auto loaded = read_disk_inode_locked(static_cast<u32>(dir->ino), di);

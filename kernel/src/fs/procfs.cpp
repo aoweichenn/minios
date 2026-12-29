@@ -165,7 +165,7 @@ Inode* g_proc_mounts = nullptr;
 Inode* g_proc_vmstat = nullptr;
 Inode* g_proc_cgroups = nullptr;
 
-LookupResult proc_lookup(Inode* dir, const char* name) {
+LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     (void)dir;
     if (strcmp(name, "meminfo") == 0) {
         return {g_proc_meminfo};

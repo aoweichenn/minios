@@ -81,6 +81,51 @@ void inode_ht_insert_locked(Inode* inode) {
     auto* node = new InodeHashNode{inode, g_inode_ht[bucket]};
     g_inode_ht[bucket] = node;
 }
+void inode_ht_remove_locked(u32 ino) {
+    const auto bucket = static_cast<usize>(ino) & (MINIOS_FS_MINIFS_INODE_BUCKETS - 1);
+    InodeHashNode** link = &g_inode_ht[bucket];
+    while (*link != nullptr) {
+        InodeHashNode* node = *link;
+        if (node->inode->ino != ino) {
+            link = &node->next;
+            continue;
+        }
+        *link = node->next;
+        delete node;
+        return;
+    }
+}
+
+u32 alloc_inode_wal_locked(u32 preferred_group);
+void rollback_inode_reservation(u32 ino);
+void rollback_block_reservation(u64 phys_blk);
+
+struct InodeReservation {
+    u32 ino;
+    explicit InodeReservation(u32 value) : ino(value) {}
+    InodeReservation(const InodeReservation&) = delete;
+    InodeReservation& operator=(const InodeReservation&) = delete;
+    ~InodeReservation() {
+        if (this->ino != 0) {
+            rollback_inode_reservation(this->ino);
+        }
+    }
+    void release() { this->ino = 0; }
+};
+
+struct BlockReservation {
+    u64 block = 0;
+    BlockReservation() = default;
+    BlockReservation(const BlockReservation&) = delete;
+    BlockReservation& operator=(const BlockReservation&) = delete;
+    ~BlockReservation() {
+        if (this->block != 0) {
+            rollback_block_reservation(this->block);
+        }
+    }
+    void hold(u64 value) { this->block = value; }
+    void release() { this->block = 0; }
+};
 
 // ---------------------------------------------------------------------------
 // Block Group Descriptor & Lazy Group Initialization
@@ -323,6 +368,31 @@ void free_inode_wal_locked(u32 ino) {
         ++g_gdt[g].free_inodes_cnt;
         flush_group_desc_wal_locked(g);
     }
+}
+
+// Roll back an allocation whose transaction has not durably committed.
+// The bitmap on disk was never changed, so only the in-memory group descriptor
+// needs its free counter restored before the transaction is aborted.
+void rollback_inode_reservation(u32 ino) {
+    if (ino <= 1 || ino > g_sb_disk.total_inodes) {
+        return;
+    }
+    const auto group = (ino - 1) / g_sb_disk.inodes_per_group;
+    if (group >= g_sb_disk.num_groups) {
+        return;
+    }
+    ++g_gdt[group].free_inodes_cnt;
+}
+
+void rollback_block_reservation(u64 phys_blk) {
+    if (phys_blk == 0 || phys_blk >= g_sb_disk.total_blocks) {
+        return;
+    }
+    const auto group = static_cast<u32>(phys_blk / g_sb_disk.blocks_per_group);
+    if (group >= g_sb_disk.num_groups) {
+        return;
+    }
+    ++g_gdt[group].free_blocks_cnt;
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +802,8 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     if (new_ino == 0) {
         return nullptr;
     }
+    InodeReservation inode_reservation{new_ino};
+    BlockReservation block_reservation;
 
     DiskInode child_di{};
     child_di.ino = new_ino;
@@ -778,6 +850,7 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
         if (!new_blk) {
             return nullptr;
         }
+        block_reservation.hold(new_blk);
         if (!extent_insert_wal_locked(parent_di, nblks, new_blk)) {
             return nullptr;
         }
@@ -797,9 +870,15 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
         }
     }
     if (!tx.commit()) {
+        if (journal::pending()) {
+            inode_reservation.release();
+            block_reservation.release();
+        }
         return nullptr;
     }
 
+    inode_reservation.release();
+    block_reservation.release();
     dir->size = parent_di.size;
     return load_vfs_inode_locked(new_ino);
 }
@@ -850,6 +929,12 @@ bool mini_unlink(Inode* dir, const char* name) {
                 }
                 if (!journal::commit_tx()) {
                     return false;
+                }
+                if (Inode* cached = inode_ht_find_locked(target_ino)) {
+                    page_cache::invalidate_inode(cached);
+                    cached->nlink = 0;
+                    cached->size = 0;
+                    inode_ht_remove_locked(target_ino);
                 }
                 return true;
             }
@@ -978,6 +1063,14 @@ void mini_truncate(Inode* ino, u64 new_size) {
     ino->size = new_size;
 }
 
+void mini_destroy_inode(Inode* ino) {
+    if (!ino) {
+        return;
+    }
+    page_cache::invalidate_inode(ino);
+    delete ino;
+}
+
 const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .lookup = mini_lookup,
     .create = mini_create,
@@ -988,6 +1081,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .read_page = mini_read_page,
     .write_page = mini_write_page,
     .truncate = mini_truncate,
+    .destroy = mini_destroy_inode,
 };
 
 }  // namespace

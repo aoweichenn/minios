@@ -82,7 +82,7 @@ LookupResult tmp_lookup(Inode* dir, const char* name) {
     return lookup_locked(d, name);
 }
 
-Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
+Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, Inode* stage = nullptr) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     if (lookup_locked(d, name).inode) {
@@ -96,7 +96,15 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
     if (!child) {
         return nullptr;
     }
-    strncpy(ent->name, name, sizeof(ent->name) - 1);
+    if (stage) {
+        auto* const prepared = static_cast<TmpInodeData*>(stage->fs_priv);
+        auto* const target = static_cast<TmpInodeData*>(child->fs_priv);
+        target->index = prepared->index;
+        prepared->index = nullptr;
+        child->size = stage->size;
+        stage->size = 0;
+    }
+    memcpy(ent->name, name, strlen(name) + 1);
     ent->inode = child;
     ent->link.init();
 
@@ -104,8 +112,8 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
     return child;
 }
 
-Inode* tmp_create(Inode* dir, const char* name) {
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE);
+Inode* tmp_create(Inode* dir, const char* name, Inode* stage) {
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, stage);
 }
 
 Inode* tmp_mkdir(Inode* dir, const char* name) {

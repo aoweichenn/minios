@@ -1055,7 +1055,9 @@ bool insert_child_locked(MetadataTransaction& tx, DiskInode& parent, const DiskI
 
 void retry_reclaim_locked();
 
-Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
+bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage);
+
+Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* stage = nullptr) {
     // 磁盘目录项的宽度由格式版本决定，不能把不同长名称静默截成同一个名字。
     if (strlen(name) >= sizeof(DiskDirEntry::name)) {
         return nullptr;
@@ -1098,6 +1100,16 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     child_di.ctime_tick = arch::timer::ticks();
     child_di.mtime_tick = child_di.ctime_tick;
     init_inode_extents(child_di);
+    if (stage) {
+        if (stage->size > MINIOS_FS_MINIFS_FILE_LIMIT_BYTES) {
+            return nullptr;
+        }
+        const auto staged = stage_blocks_locked(tx, child_di, stage);
+        if (!staged) {
+            return nullptr;
+        }
+        child_di.size = stage->size;
+    }
     const auto saved = write_disk_inode_wal_locked(tx, child_di);
     if (!saved) {
         return nullptr;
@@ -1122,8 +1134,8 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     return child;
 }
 
-Inode* mini_create(Inode* dir, const char* name) {
-    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE);
+Inode* mini_create(Inode* dir, const char* name, Inode* stage) {
+    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, stage);
 }
 
 Inode* mini_mkdir(Inode* dir, const char* name) {

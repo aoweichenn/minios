@@ -100,10 +100,13 @@ bool prepare_parent(char* path) {
     return true;
 }
 
-File* create_upper(char* path) {
+File* create_upper(char* path, Inode* stage = nullptr) {
     const auto prepared = prepare_parent(path);
     if (!prepared) {
         return nullptr;
+    }
+    if (stage) {
+        return create_from_stage(path, stage);
     }
     return open(path, MINIOS_FS_OVERLAY_CREATE_FLAGS);
 }
@@ -248,7 +251,7 @@ Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
     return inode;
 }
 
-LookupResult resolve_child(Inode* dir, const char* name, bool create) {
+LookupResult resolve_child(Inode* dir, const char* name, bool create, Inode* stage = nullptr) {
     BackingPaths paths;
     if (is_marker(name)) {
         return {.failed = true};
@@ -287,7 +290,7 @@ LookupResult resolve_child(Inode* dir, const char* name, bool create) {
     (void)upper.release();
     (void)lower.release();
     if (create) {
-        node->backing = create_upper(node->upper.get());
+        node->backing = create_upper(node->upper.get(), stage);
     } else {
         const auto* path = copied ? node->upper.get() : node->lower.get();
         node->backing = open(path);
@@ -326,8 +329,8 @@ LookupResult ovl_lookup(Inode* dir, const char* name) {
     return resolve_child(dir, name, false);
 }
 
-Inode* ovl_create(Inode* dir, const char* name) {
-    return resolve_child(dir, name, true).inode;
+Inode* ovl_create(Inode* dir, const char* name, Inode* stage) {
+    return resolve_child(dir, name, true, stage).inode;
 }
 
 bool ovl_unlink(Inode* dir, const char* name, Inode* target) {

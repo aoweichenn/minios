@@ -609,7 +609,7 @@ bool can_open(const Inode& inode, u32 mode, bool truncate) {
     return true;
 }
 // Creation requires the caller to hold the parent lock before the child lock.
-Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate) {
+Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate, Inode* stage) {
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
     sync::IrqLockGuard guard(d->lifetime_lock);
     auto* ino = d->inode.load();
@@ -629,7 +629,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate) {
         if (!has_inode_ops(dir) || !dir->iops->create) {
             return nullptr;
         }
-        ino = dir->iops->create(dir, d->name);
+        ino = dir->iops->create(dir, d->name, stage);
         if (!ino) {
             return nullptr;
         }
@@ -643,7 +643,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate) {
 }
 }  // namespace
 
-File* open(const char* path, u32 flags) {
+static File* open_file(const char* path, u32 flags, Inode* stage) {
     constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
     const auto mode = flags & MINIOS_FS_OPEN_ACCESS_MASK;
     const auto truncate = (flags & MINIOS_FS_OPEN_TRUNCATE_MASK) != 0;
@@ -667,9 +667,9 @@ File* open(const char* path, u32 flags) {
     const auto can_create = has_parent && !d->mount_root;
     if (create && can_create) {
         sync::IrqLockGuard parent(d->parent->lifetime_lock);
-        ino = acquire_open_inode(d.get(), flags, mode, truncate);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage);
     } else {
-        ino = acquire_open_inode(d.get(), flags, mode, truncate);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage);
     }
     if (!ino) {
         return nullptr;
@@ -689,6 +689,22 @@ File* open(const char* path, u32 flags) {
     f->fops = ino->fops ? ino->fops : &MINIOS_FS_CACHE_FILE_OPS;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return f.release();
+}
+
+File* open(const char* path, u32 flags) {
+    return open_file(path, flags, nullptr);
+}
+
+File* create_from_stage(const char* path, Inode* stage) {
+    if (!stage || stage->sb) {
+        return nullptr;
+    }
+    if (stage->nlink || stage->refcount.load() != 1) {
+        return nullptr;
+    }
+    constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
+        MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
+    return open_file(path, MINIOS_FS_COPY_CREATE_FLAGS, stage);
 }
 
 isize read(File* file, void* buf, usize len) {
@@ -763,7 +779,7 @@ bool mkdir(const char* path) {
     return true;
 }
 
-static bool unlink_matching(const char* path, Inode* expected_empty) {
+bool unlink(const char* path) {
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
@@ -794,14 +810,6 @@ static bool unlink_matching(const char* path, Inode* expected_empty) {
             return false;
         }
         sync::IrqLockGuard links(target->links_lock);
-        if (expected_empty) {
-            if (target != expected_empty || target->refcount.load() != 2) {
-                return false;
-            }
-            if (target->size || target->nlink != 1) {
-                return false;
-            }
-        }
         const auto removed = dir->iops->unlink(dir, name, target);
         if (!removed) {
             return false;
@@ -813,10 +821,6 @@ static bool unlink_matching(const char* path, Inode* expected_empty) {
         inode_put_ref(target);
     }
     return true;
-}
-
-bool unlink(const char* path) {
-    return unlink_matching(path, nullptr);
 }
 
 // 先在临时 inode 拼接，末页未填满时继续从原长度写入。任一读取失败都保留原目标。
@@ -851,28 +855,27 @@ bool copy_to_path(File* source, const char* path, bool append) {
     if (source->inode->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return false;
     }
-    constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
-        MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
-    auto* destination = open(path, MINIOS_FS_OPEN_RDWR_MODE);
-    const auto existed = destination != nullptr;
-    if (!existed) {
-        destination = open(path, MINIOS_FS_COPY_CREATE_FLAGS);
+    lib::ScopedOwner<File, close> destination(open(path, MINIOS_FS_OPEN_RDWR_MODE));
+    if (destination) {
+        if (append) {
+            return append_contents(source, destination.get());
+        }
+        return replace_contents(source, destination.get());
     }
-    if (!destination) {
+    // 先完成所有源读取。目录项和新内容一起提交，避免设备故障时依赖第二笔删除事务。
+    lib::ScopedOwner<File, close> stage(open_temporary());
+    if (!stage) {
         return false;
     }
-    bool copied = false;
-    if (append && existed) {
-        copied = append_contents(source, destination);
-    } else {
-        copied = replace_contents(source, destination);
+    const auto staged = replace_contents(source, stage.get());
+    if (!staged) {
+        return false;
     }
-    if (!copied && !existed) {
-        // 仍持有文件引用。在父子锁内复核身份，避免删除被并发替换的同名文件。
-        unlink_matching(path, destination->inode);
+    lib::ScopedOwner<File, close> created(create_from_stage(path, stage->inode));
+    if (!created) {
+        return false;
     }
-    close(destination);
-    return copied;
+    return fsync(created.get());
 }
 
 bool link(const char* old_path, const char* new_path) {

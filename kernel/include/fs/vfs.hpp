@@ -57,7 +57,8 @@ struct LookupResult {
 
 struct InodeOps {
     LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
-    Inode* (*create)(Inode* dir, const char* name) = nullptr;
+    // stage 为空时创建空文件，否则在同一次目录发布中接收独占 tmpfs 暂存内容。
+    Inode* (*create)(Inode* dir, const char* name, Inode* stage) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
@@ -251,7 +252,10 @@ bool fsync(File* file);
 // 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
 // 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
 [[nodiscard]] bool replace_contents(File* source, File* destination);
-// 与 replace_contents 同样的暂存约定。按路径打开或独占创建，失败时只清理本次创建的空目标。
+// 仅供后端发布暂存内容。stage 必须是独占的无名 tmpfs 文件，成功后可消耗其页索引。
+// 目录项和内容一起发布。失败返回空，成功由调用者 close。
+[[nodiscard]] File* create_from_stage(const char* path, Inode* stage);
+// 新目标先暂存再独占创建。提交前失败不创建名字，提交后同步失败可能已发布完整内容。
 [[nodiscard]] bool copy_to_path(File* source, const char* path, bool append = false);
 // 创建无目录项的可读写 tmpfs 文件。失败返回空，调用方 close 时释放暂存空间。
 [[nodiscard]] File* open_temporary();

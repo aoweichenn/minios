@@ -439,25 +439,13 @@ const FileOps MINIOS_FS_COWFS_FILE_OPS = {
     .close = nullptr,
 };
 
-bool cow_replace(Inode* target, Inode* stage) {
+bool fill_node_locked(CowFileNode* file, Inode* stage) {
     if (stage->size > MINIOS_FS_COWFS_FILE_BLOCK_LIMIT * mm::MINIOS_MM_PAGE_SIZE_BYTES) {
         return false;
     }
-    sync::IrqLockGuard guard(g_cow_lock);
-    const auto* const previous = current_file_locked(*target);
-    if (!previous) {
-        return false;
-    }
-    FileNodeOwner file(new CowFileNode());
-    if (!file) {
-        return false;
-    }
-    file->ino = target->ino;
     file->size = stage->size;
-    memcpy(file->name, previous->name, sizeof(file->name));
-
     for (u64 page = 0; page * mm::MINIOS_MM_PAGE_SIZE_BYTES < file->size; ++page) {
-        auto* const slot = writable_slot_locked(file.get(), page);
+        auto* const slot = writable_slot_locked(file, page);
         if (!slot) {
             return false;
         }
@@ -470,6 +458,26 @@ bool cow_replace(Inode* target, Inode* stage) {
         if (!loaded) {
             return false;
         }
+    }
+    return true;
+}
+
+bool cow_replace(Inode* target, Inode* stage) {
+    sync::IrqLockGuard guard(g_cow_lock);
+    const auto* const previous = current_file_locked(*target);
+    if (!previous) {
+        return false;
+    }
+    FileNodeOwner file(new CowFileNode());
+    if (!file) {
+        return false;
+    }
+    file->ino = target->ino;
+    memcpy(file->name, previous->name, sizeof(file->name));
+
+    const auto filled = fill_node_locked(file.get(), stage);
+    if (!filled) {
+        return false;
     }
     return publish_file_locked(*target, file);
 }
@@ -514,7 +522,7 @@ LookupResult cow_lookup(Inode*, const char* name) {
     return {inode, !inode};
 }
 
-Inode* cow_create(Inode*, const char* name) {
+Inode* cow_create(Inode*, const char* name, Inode* stage) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* old_root = active_root_locked();
     if (find_file_idx_locked(old_root, name) >= 0 || old_root->num_files >= MINIOS_FS_COWFS_ROOT_FILE_LIMIT) {
@@ -535,7 +543,13 @@ Inode* cow_create(Inode*, const char* name) {
     fn->refcount = 1;
 
     new_root->files[new_root->num_files++] = fn;
-    auto* inode = make_vfs_inode(fn->ino, 0);
+    if (stage) {
+        const auto filled = fill_node_locked(fn, stage);
+        if (!filled) {
+            return nullptr;
+        }
+    }
+    auto* inode = make_vfs_inode(fn->ino, fn->size);
     if (!inode) {
         return nullptr;
     }

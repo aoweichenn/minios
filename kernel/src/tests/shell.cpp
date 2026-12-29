@@ -47,8 +47,46 @@ void write_two_pages(const char* path) {
     fs::close(file);
 }
 
+// 遍历一次新建复制从数据写入到日志清空的每个断点。故障持续到复制返回，
+// 不能依赖另一次 unlink 才保证不留下空文件。
+void test_copy_creation_failures() {
+    constexpr char MINIOS_SHELL_TEST_NEW_PATH[] = "/mnt/copy_create_retry";
+    constexpr u32 MINIOS_SHELL_TEST_COPY_WRITE_LIMIT = 48;
+    auto* const source = fs::open(MINIOS_SHELL_TEST_LARGE_PATH);
+    auto* const mounted = fs::open("/mnt");
+    KASSERT(source && mounted, "copy creation fixtures");
+    bool complete = false;
+    for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_COPY_WRITE_LIMIT; ++nth) {
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        complete = fs::copy_to_path(source, MINIOS_SHELL_TEST_NEW_PATH);
+        drivers::virtio_blk::clear_crash_injection();
+        const auto recovered = fs::fsync(mounted);
+        KASSERT(recovered, "copy recovery");
+        auto* const target = fs::open(MINIOS_SHELL_TEST_NEW_PATH);
+        if (!target) {
+            KASSERT(!complete, "successful copy lost destination");
+            continue;
+        }
+        KASSERT(target->inode->size == source->inode->size, "copy published an incomplete new file");
+        target->offset = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        u8 byte = 0;
+        const auto read_back = fs::read(target, &byte, 1);
+        KASSERT(read_back == 1 && byte == MINIOS_SHELL_TEST_TAIL_BYTE, "copy published stale data");
+        fs::close(target);
+        const auto removed = fs::unlink(MINIOS_SHELL_TEST_NEW_PATH);
+        KASSERT(removed, "copy fixture cleanup");
+        if (complete) {
+            break;
+        }
+    }
+    KASSERT(complete, "new copy never succeeded");
+    fs::close(mounted);
+    fs::close(source);
+}
+
 void test_copy_write_failure() {
     write_two_pages(MINIOS_SHELL_TEST_LARGE_PATH);
+    test_copy_creation_failures();
     // 前两次写请求分别写新数据页，第三次开始写 WAL。三个位置都尚未提交。
     constexpr u32 MINIOS_SHELL_TEST_FIRST_LOG_WRITE = 3;
     for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_FIRST_LOG_WRITE; ++nth) {

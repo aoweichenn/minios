@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/config.hpp>
 #include <arch/csr.hpp>
+#include <arch/detail/hart_groups.hpp>
 #include <arch/percpu.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
@@ -126,7 +127,7 @@ bool is_online(u32 cpu_index) {
 }
 
 void send_ipi(u32 target_cpu) {
-    if (target_cpu >= arch::MINIOS_ARCH_SMP_CPU_LIMIT) {
+    if (!is_online(target_cpu)) {
         return;
     }
     sbi::send_ipi(1, target_cpu);
@@ -135,26 +136,13 @@ void send_ipi(u32 target_cpu) {
 // SBI 的掩码是一个机器字，hart_mask_base 给出这一组的起点。
 template<typename Send>
 static u64 send_groups(const CpuSet<>* selected, Send send) {
-    const auto self = arch::current_cpu().cpu_index;
-    const auto count = online_cpus();
-    u64 sent = 0;
-    for (usize base = 0; base < count; base += MINIOS_ARCH_SMP_WORD_BITS) {
-        u64 bits = 0;
-        for (usize bit = 0; bit < MINIOS_ARCH_SMP_WORD_BITS && base + bit < count; ++bit) {
-            const auto cpu = base + bit;
-            if (cpu == self || !is_online(cpu)) {
-                continue;
-            }
-            if (!selected || selected->contains(cpu)) {
-                bits |= 1ULL << bit;
-                ++sent;
-            }
+    const auto should_send = [selected](usize cpu) {
+        if (!is_online(static_cast<u32>(cpu))) {
+            return false;
         }
-        if (bits) {
-            send(bits, base);
-        }
-    }
-    return sent;
+        return !selected || selected->contains(cpu);
+    };
+    return detail::visit_hart_groups(MINIOS_ARCH_SMP_CPU_LIMIT, arch::current_cpu().cpu_index, should_send, send);
 }
 
 void broadcast_ipi() {
@@ -172,7 +160,7 @@ void tlb_shootdown_all(vaddr_t start_va, u64 size) {
 
 void on_ipi() {
     // Clear Supervisor Software Interrupt Pending bit (sip.SSIP)
-    asm volatile("csrc sip, %0" : : "r"(arch::MINIOS_ARCH_SIE_SSIE_MASK) : "memory");
+    asm volatile("csrc sip, %0" : : "r"(arch::MINIOS_ARCH_SIP_SSIP_MASK) : "memory");
     u64 cpu = arch::current_cpu().cpu_index;
     g_ipi_counts[cpu].fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     sync::rcu::note_quiescent_state();
@@ -185,7 +173,8 @@ u64 ipi_count(u32 cpu_index) {
 }
 
 void dispatch_to_secondaries(CpuTaskFn fn) {
-    u32 secondaries = online_cpus() > 1 ? online_cpus() - 1 : 0;
+    const auto online = online_cpus();
+    const auto secondaries = online ? online - 1 : 0;
     if (secondaries == 0) {
         return;
     }
@@ -195,7 +184,8 @@ void dispatch_to_secondaries(CpuTaskFn fn) {
 }
 
 void wait_secondaries_idle() {
-    u32 secondaries = online_cpus() > 1 ? online_cpus() - 1 : 0;
+    const auto online = online_cpus();
+    const auto secondaries = online ? online - 1 : 0;
     while (g_done_count.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) < secondaries) {
         arch::cpu_relax();
     }

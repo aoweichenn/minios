@@ -11,15 +11,15 @@
 namespace mm::buddy {
 namespace {
 constexpr usize MINIOS_MM_BUDDY_HUGE_ORDER = 9;
-sync::IrqSpinLock g_lock;
+constinit sync::IrqSpinLock g_lock;
 
 struct FreeArea {
     lib::ListHead blocks{};
     u64 count = 0;
 };
 
-detail::PageIndex g_index;
-FreeArea g_areas[MINIOS_MM_BUDDY_MAX_ORDER + 1];
+constinit detail::PageIndex g_index;
+constinit FreeArea g_areas[MINIOS_MM_BUDDY_MAX_ORDER + 1];
 u64 g_total_pages = 0;
 u64 g_managed_pages = 0;
 u64 g_free_pages = 0;
@@ -77,7 +77,7 @@ void admit_range(Range range) {
     // 规划器保证区间完全落入一个物理段。先开放每个页，再挂入对齐的最大块。
     auto* const pages = g_index.find(range.start);
     KASSERT(pages != nullptr, "missing RAM descriptors");
-    const auto count = (range.end - range.start) >> MINIOS_MM_PAGE_OFFSET_BITS;
+    const auto count = range.size_bytes() >> MINIOS_MM_PAGE_OFFSET_BITS;
     for (usize i = 0; i < count; ++i) {
         pages[i].flags = 0;
     }

@@ -9,6 +9,9 @@ constexpr usize MINIOS_MM_LAYOUT_RANGE_LIMIT = 32;
 struct Range {
     paddr_t start;
     paddr_t end;
+
+    // 调用方先保证 start <= end，长度不包含右端点。
+    [[nodiscard]] constexpr u64 size_bytes() const noexcept { return this->end - this->start; }
 };
 
 /// 启动核独占的有序、不重叠、不相邻的页对齐物理区间 [start, end)。

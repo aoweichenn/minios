@@ -35,6 +35,13 @@ def exercise(command):
             probes = (b"head -n\rwrite /tmp/from move-check\rmv /tmp/from /tmp/to\rcat /tmp/to\r"
                       b"cat /tmp/" + b"z" * 256 + b"\r")
             commands = probes + b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
+            # 文件系统守卫：目录不能被 rm 删除、不能被 mv/cp 破坏，失败不能清空 cp 目标。
+            commands += (b"mkdir /tmp/guarddir\rwrite /tmp/guarddir/child guard-child\r"
+                         b"rm /tmp/guarddir\rcat /tmp/guarddir/child\r"
+                         b"mv /tmp/guarddir /tmp/guardfile\rstat /tmp/guardfile\r"
+                         b"write /tmp/guarddst guard-target\rcp /tmp/guarddir /tmp/guarddst\r"
+                         b"cat /tmp/guarddst\r"
+                         b"rm /tmp/guarddir/child\rrm /tmp/guarddir\rrm /tmp/guarddst\r")
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
@@ -51,6 +58,14 @@ def exercise(command):
                 raise RuntimeError("execve 参数传递失败")
             if b"not a valid RISC-V ELF64" not in output or not re.search(rb"\nafter-exec\r*\n", output):
                 raise RuntimeError("无效 ELF 的失败路径异常")
+            guard_markers = (b"rm: cannot remove '/tmp/guarddir'", b"source '/tmp/guarddir' is not a regular file",
+                             b"cannot stat '/tmp/guardfile'")
+            if any(marker not in tail for marker in guard_markers):
+                raise RuntimeError("目录删除或 cp/mv 源类型检查失败")
+            if not re.search(rb"\nguard-child\r*\n", tail):
+                raise RuntimeError("rm 误删了目录子文件")
+            if not re.search(rb"\nguard-target\r*\n", tail):
+                raise RuntimeError("cp 失败破坏了原目标文件")
             if not re.search(rb"\nq;ok\r*\n", output) or b"invalid command" not in output:
                 raise RuntimeError("分号引号或缺失重定向目标检查失败")
             if not re.search(rb"\nlong-ok\r*\n", output):

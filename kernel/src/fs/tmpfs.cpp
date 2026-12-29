@@ -223,6 +223,17 @@ void tmp_truncate(Inode* ino, u64 new_size) {
     delete removed;
 }
 
+void tmp_destroy_inode(Inode* ino) {
+    if (!ino) {
+        return;
+    }
+    tmp_truncate(ino, 0);
+    auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
+    delete data;
+    ino->fs_priv = nullptr;
+    delete ino;
+}
+
 const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .lookup = tmp_lookup,
     .create = tmp_create,
@@ -233,6 +244,7 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .read_page = tmp_read_page,
     .write_page = tmp_write_page,
     .truncate = tmp_truncate,
+    .destroy = tmp_destroy_inode,
 };
 
 }  // namespace

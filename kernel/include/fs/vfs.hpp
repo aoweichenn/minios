@@ -57,6 +57,8 @@ struct InodeOps {
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
     void (*truncate)(Inode* inode, u64 new_size) = nullptr;
+    // Releases fs_priv and the Inode after its last link and file reference are gone.
+    void (*destroy)(Inode* inode) = nullptr;
 };
 
 struct FileOps {

@@ -190,7 +190,36 @@ static void test_registration_race() {
     KASSERT(target.refcount.load() == 1, "epoll leaked reference");
 }
 
+static void test_last_close() {
+    File* reader = nullptr;
+    File* writer = nullptr;
+    const auto made = create_pipe(reader, writer);
+    KASSERT(made, "watch close pipe");
+    auto* const first = epoll_create();
+    auto* const second = epoll_create();
+    EpollEvent event{MINIOS_FS_EPOLL_OUT_MASK, 71};
+    const auto watched = epoll_ctl(first, MINIOS_FS_EPOLL_ADD_OP, writer, &event);
+    const auto shared = epoll_ctl(second, MINIOS_FS_EPOLL_ADD_OP, writer, &event);
+    KASSERT(watched && shared, "watch close subscribers");
+    file_get(writer);
+    close(writer);
+    EpollEvent result{};
+    const auto ready = epoll_wait(first, &result, 1, 0);
+    KASSERT(ready == 1 && result.data == event.data, "premature watch release");
+    close(writer);
+    const auto stale = epoll_wait(first, &result, 1, 0);
+    const auto queued = epoll_wait(second, &result, 1, 0);
+    KASSERT(!stale && !queued, "watch kept writer alive");
+    char byte;
+    const auto eof = read(reader, &byte, 1);
+    KASSERT(!eof, "lost EOF");
+    close(reader);
+    close(second);
+    close(first);
+}
+
 void check_events() {
+    test_last_close();
     test_registration_race();
     test_pipe_capacity();
     lib::kprintf("\n------------------------------------------------------------\n");

@@ -19,6 +19,14 @@ namespace {
 
 constexpr usize MINIOS_FS_EPOLL_BATCH_LIMIT = 32;
 struct EventPoll;
+// 只保护订阅增删和双向摘链。就绪回调和等待只取本实例锁。
+// 锁序为反向链锁 → 实例锁。进入目标等待队列前必须先释放实例锁。
+sync::IrqSpinLock g_links;
+constexpr i32 MINIOS_FS_EPOLL_DUPLICATE_RESULT = -17;
+constexpr i32 MINIOS_FS_EPOLL_MEMORY_RESULT = -12;
+constexpr i32 MINIOS_FS_EPOLL_MISSING_RESULT = -2;
+constexpr i32 MINIOS_FS_EPOLL_INVALID_RESULT = -22;
+constexpr i32 MINIOS_FS_EPOLL_PERMISSION_RESULT = -1;
 enum class SubscriptionState : u8 {
     MINIOS_FS_EPOLL_IDLE_STATE,
     MINIOS_FS_EPOLL_QUEUED_STATE,
@@ -43,6 +51,8 @@ struct EpItem {
     lib::Atomic<u32> refs{1};
     EventPoll* ep = nullptr;
     File* target = nullptr;
+    i32 fd = -1;
+    lib::ListHead watch_link;
     Interest interest{};
     SubscriptionState state = MINIOS_FS_EPOLL_IDLE_STATE;
     sched::WaitQueueHead* attached_wq = nullptr;
@@ -55,7 +65,6 @@ struct EpItem {
 // Core epoll kernel object (analogous to Linux `struct eventpoll` in
 // fs/eventpoll.c)
 struct EventPoll {
-    sync::IrqSpinLock registration_lock;
     sync::IrqSpinLock lock;
     lib::ListHead items;
     lib::ListHead ready_list;
@@ -111,13 +120,36 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     }
 }
 
-// 订阅持有目标文件，正在检查事件的线程另持有一个订阅引用。
+// 订阅只存弱引用。等待线程在实例锁内尝试临时固定目标，禁止复活零引用文件。
 void put_item(EpItem* item) {
     const auto previous = item->refs.fetch_sub(1);
     if (previous == 1) {
-        file_put(item->target);
         delete item;
     }
+}
+
+bool pin_target(File& target) {
+    auto count = target.refcount.load();
+    while (count) {
+        const auto pinned = target.refcount.compare_exchange_weak(count, count + 1);
+        if (pinned) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 调用方持有 g_links，已经从实例中移除。最后一次访问目标是更新反向链的表头。
+// 发布空表头以后，另一核可能直接释放文件。
+void detach_locked(EpItem& item) {
+    if (item.attached_wq) {
+        item.attached_wq->remove(&item.wait_entry);
+    }
+    auto& link = item.watch_link;
+    auto* const next = link.empty() ? nullptr : link.next;
+    link.unlink();
+    item.target->watchers.store(next);
+    put_item(&item);
 }
 
 void ep_close(File* f) {
@@ -128,6 +160,7 @@ void ep_close(File* f) {
     f->priv = nullptr;
 
     for (;;) {
+        sync::IrqLockGuard links(g_links);
         EpItem* item = nullptr;
         {
             sync::IrqLockGuard g(ep->lock);
@@ -139,11 +172,7 @@ void ep_close(File* f) {
         if (!item) {
             break;
         }
-        if (item->attached_wq) {
-            item->attached_wq->remove(&item->wait_entry);
-            item->attached_wq = nullptr;
-        }
-        put_item(item);
+        detach_locked(*item);
     }
     delete ep;
 }
@@ -156,25 +185,28 @@ const FileOps MINIOS_FS_EPOLL_FILE_OPS = {
     .close = ep_close,
 };
 
-bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
-    if (!ev) {
-        return false;
-    }
-    // 只串行化同一 epoll 的 ADD。回调只取 lock，挂接到目标等待队列时不持有 lock。
-    sync::IrqLockGuard registration(ep->registration_lock);
+i32 add_interest(EventPoll* ep, File* target_file, i32 fd, const EpollEvent* ev) {
+    sync::IrqLockGuard links(g_links);
     {
         sync::IrqLockGuard guard(ep->lock);
         for (auto* link = ep->items.next; link != &ep->items; link = link->next) {
-            if (lib::container_of(link, &EpItem::item_link)->target == target_file) {
-                return false;
+            const auto* const registered = lib::container_of(link, &EpItem::item_link);
+            if (registered->target == target_file && registered->fd == fd) {
+                return MINIOS_FS_EPOLL_DUPLICATE_RESULT;
             }
         }
     }
     auto* item = new EpItem();
     if (!item) {
-        return false;
+        return MINIOS_FS_EPOLL_MEMORY_RESULT;
     }
-    file_get(target_file);
+    item->fd = fd;
+    auto* const head = target_file->watchers.load();
+    if (head) {
+        head->push_back(&item->watch_link);
+    } else {
+        target_file->watchers.store(&item->watch_link);
+    }
     item->ep = ep;
     item->target = target_file;
     item->interest.configure(*ev);
@@ -204,10 +236,10 @@ bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
     if (ready) {
         ep->wq.wake_all(MINIOS_FS_POLL_IN_MASK);
     }
-    return true;
+    return 0;
 }
 
-bool modify_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
+bool modify_interest(EventPoll* ep, File* target_file, i32 fd, const EpollEvent* ev) {
     if (!ev) {
         return false;
     }
@@ -216,7 +248,7 @@ bool modify_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
         sync::IrqLockGuard guard(ep->lock);
         for (auto* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
             auto* item = lib::container_of(cur, &EpItem::item_link);
-            if (item->target == target_file) {
+            if (item->target == target_file && item->fd == fd) {
                 item->interest.configure(*ev);
                 item->refs.fetch_add(1);
                 found = item;
@@ -235,13 +267,14 @@ bool modify_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
     return true;
 }
 
-bool remove_interest(EventPoll* ep, File* target_file) {
+bool remove_interest(EventPoll* ep, File* target_file, i32 fd) {
+    sync::IrqLockGuard links(g_links);
     EpItem* found = nullptr;
     {
         sync::IrqLockGuard g(ep->lock);
         for (lib::ListHead* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
             EpItem* item = lib::container_of(cur, &EpItem::item_link);
-            if (item->target == target_file) {
+            if (item->target == target_file && item->fd == fd) {
                 found = item;
                 break;
             }
@@ -253,10 +286,7 @@ bool remove_interest(EventPoll* ep, File* target_file) {
     if (!found) {
         return false;
     }
-    if (found->attached_wq) {
-        found->attached_wq->remove(&found->wait_entry);
-    }
-    put_item(found);
+    detach_locked(*found);
     return true;
 }
 
@@ -274,39 +304,60 @@ File* epoll_create() {
     return file;
 }
 
-bool epoll_ctl(File* ep_file, i32 op, File* target_file, const EpollEvent* ev) {
-    if (!ep_file || ep_file->fops != &MINIOS_FS_EPOLL_FILE_OPS) {
-        return false;
+void epoll_detach(File& target) {
+    sync::IrqLockGuard links(g_links);
+    while (auto* head = target.watchers.load()) {
+        auto* const item = lib::container_of(head, &EpItem::watch_link);
+        {
+            sync::IrqLockGuard guard(item->ep->lock);
+            remove_locked(item);
+        }
+        detach_locked(*item);
     }
-    if (!ep_file->priv) {
-        return false;
-    }
-    if (!target_file || !target_file->fops) {
-        return false;
-    }
-    if (!target_file->fops->poll) {
-        return false;
-    }
-    auto* ep = static_cast<EventPoll*>(ep_file->priv);
+}
 
+bool epoll_ctl(File* ep_file, i32 op, File* target_file, const EpollEvent* ev) {
+    if (!ep_file || !target_file) {
+        return false;
+    }
+    const auto result = epoll_control(*ep_file, op, *target_file, -1, ev);
+    return result == 0;
+}
+
+i32 epoll_control(File& file, i32 op, File& target, i32 fd, const EpollEvent* ev) {
+    if (file.fops != &MINIOS_FS_EPOLL_FILE_OPS || !file.priv) {
+        return MINIOS_FS_EPOLL_INVALID_RESULT;
+    }
+    if (&file == &target) {
+        return MINIOS_FS_EPOLL_INVALID_RESULT;
+    }
+    if (!target.fops || !target.fops->poll) {
+        return MINIOS_FS_EPOLL_PERMISSION_RESULT;
+    }
+    if (!ev && op != MINIOS_FS_EPOLL_DEL_OP) {
+        return MINIOS_FS_EPOLL_INVALID_RESULT;
+    }
+    auto* const ep = static_cast<EventPoll*>(file.priv);
     switch (op) {
         case MINIOS_FS_EPOLL_ADD_OP: {
-            return add_interest(ep, target_file, ev);
+            return add_interest(ep, &target, fd, ev);
         }
         case MINIOS_FS_EPOLL_MOD_OP: {
-            return modify_interest(ep, target_file, ev);
+            const auto changed = modify_interest(ep, &target, fd, ev);
+            return changed ? 0 : MINIOS_FS_EPOLL_MISSING_RESULT;
         }
         case MINIOS_FS_EPOLL_DEL_OP: {
-            return remove_interest(ep, target_file);
+            const auto removed = remove_interest(ep, &target, fd);
+            return removed ? 0 : MINIOS_FS_EPOLL_MISSING_RESULT;
         }
         default: {
-            return false;
+            return MINIOS_FS_EPOLL_INVALID_RESULT;
         }
     }
 }
 
 isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 timeout_ticks) {
-    if (!ep_file || !ep_file->priv) {
+    if (!ep_file || ep_file->fops != &MINIOS_FS_EPOLL_FILE_OPS) {
         return -1;
     }
     if (!out_events || max_events == 0) {
@@ -331,6 +382,10 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
                 lib::ListHead* n = ep->ready_list.pop_front();
                 EpItem* item = lib::container_of(n, &EpItem::ready_link);
                 item->state = MINIOS_FS_EPOLL_IDLE_STATE;
+                const auto pinned = pin_target(*item->target);
+                if (!pinned) {
+                    continue;
+                }
                 item->refs.fetch_add(1);
                 candidates[ncand++] = item;
             }
@@ -338,8 +393,7 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 
         for (usize i = 0; i < ncand; ++i) {
             EpItem* item = candidates[i];
-            u32 revents =
-                (item->target->fops && item->target->fops->poll) ? item->target->fops->poll(item->target, nullptr) : 0;
+            const auto revents = item->target->fops->poll(item->target, nullptr);
             {
                 sync::IrqLockGuard guard(ep->lock);
                 const auto matched = revents & (item->interest.mask);
@@ -350,6 +404,7 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
                     }
                 }
             }
+            file_put(item->target);
             put_item(item);
         }
 
@@ -357,6 +412,13 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return static_cast<isize>(reported);
         }
 
+        // 首批候选可能全部失效。即使零超时，也要继续检查其后的就绪项。
+        {
+            sync::IrqLockGuard guard(ep->lock);
+            if (!ep->ready_list.empty()) {
+                continue;
+            }
+        }
         if (timeout_ticks == 0) {
             return 0;
         }
@@ -370,6 +432,10 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
         {
             sync::IrqLockGuard guard(ep->lock);
             pending = !ep->ready_list.empty();
+        }
+        if (sched::current()->canceled()) {
+            sched::finish_wait(ep->wq, &entry);
+            return MINIOS_FS_EPOLL_INTERRUPTED_RESULT;
         }
         if (!pending) {
             if (timeout_ticks > 0) {

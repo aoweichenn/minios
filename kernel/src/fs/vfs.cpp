@@ -5,6 +5,7 @@
 #include <bpf/minibpf.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <fs/cowfs.hpp>
+#include <fs/epoll.hpp>
 #include <fs/journal.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
@@ -780,6 +781,9 @@ void file_put(File* f) {
     }
     const auto previous = f->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     if (previous == 1) {
+        if (f->watchers.load()) {
+            epoll_detach(*f);
+        }
         if (f->fops && f->fops->close) {
             f->fops->close(f);
         }

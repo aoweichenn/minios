@@ -26,6 +26,12 @@ File* epoll_create();
 // Register / modify / remove a monitored VFS File* (Pipe, TCP Socket, UDP
 // Socket, etc.)
 bool epoll_ctl(File* ep_file, i32 op, File* target_file, const EpollEvent* ev);
+// 文件由调用者持有。键是文件和描述符编号，允许 dup 后分别订阅。查找 O(订阅数)，仅 ADD 分配。
+// 返回 0 或负 errno。关闭最后一个文件引用会撤销该文件上的全部订阅。
+[[nodiscard]] i32 epoll_control(File& ep_file, i32 op, File& target, i32 fd, const EpollEvent* ev);
+// 仅供最终释放路径调用，不分配。此时文件引用已归零，后端尚未关闭。
+void epoll_detach(File& target);
+constexpr isize MINIOS_FS_EPOLL_INTERRUPTED_RESULT = -4;
 
 // Wait for ready events in O(ready) time via callback-populated ready_list.
 // timeout_ticks == 0 => non-blocking poll; timeout_ticks < 0 => wait

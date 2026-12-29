@@ -221,6 +221,8 @@ struct File {
     lib::Atomic<u32> refcount{1};
     const FileOps* fops = nullptr;
     void* priv = nullptr;
+    // 非拥有的 epoll 反向链。最后一个普通引用撤销后，先解除全部回调再关闭后端。
+    lib::Atomic<lib::ListHead*> watchers{nullptr};
     lib::Atomic<bool> output_failed{false};  // 子进程写入失败后父进程必须丢弃暂存内容。
     // Sequential readahead window state (Topic A4)
     u64 ra_last_page = ~0ULL;

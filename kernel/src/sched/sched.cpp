@@ -167,6 +167,7 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     if (!p->leader_done || task.workers.load()) {
         return false;
     }
+    detail::leave_session_locked(*p);
     adopt_locked(*p, retired);
     task.reap_ready = true;
     if (p->parent) {
@@ -859,6 +860,7 @@ static bool publish_child(Task* child) {
                 auto& process = *child->process;
                 process.owner = child;
                 process.parent = parent;
+                parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
@@ -1373,7 +1375,10 @@ void dump_ps() {
             continue;
         }
         const auto pid = viewer->pid_ns ? t->ns_pid : t->pid;
-        const auto ppid = viewer->pid_ns ? t->ns_ppid : t->ppid;
+        auto ppid = viewer->pid_ns ? t->ns_ppid : t->ppid;
+        if (t->process && t->process->adopted) {
+            ppid = MINIOS_SCHED_JOB_INIT_PID;
+        }
         const char* st = (t->state == TaskState::MINIOS_SCHED_TASK_RUNNING_STATE)    ? "RUNNING "
                          : (t->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) ? "RUNNABLE"
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"

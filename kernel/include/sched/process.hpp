@@ -2,6 +2,7 @@
 #include <sched/task.hpp>
 
 namespace sched {
+constexpr u32 MINIOS_SCHED_JOB_INIT_PID = 1;
 constexpr u64 MINIOS_SCHED_JOB_SETPGID_NUMBER = 154;
 constexpr u64 MINIOS_SCHED_JOB_GETPGID_NUMBER = 155;
 constexpr u64 MINIOS_SCHED_JOB_GETSID_NUMBER = 156;
@@ -53,6 +54,8 @@ struct Delivery {
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
     lib::ListHead sibling;
+    // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
+    lib::ListHead job_link;
     Task* owner = nullptr;
     Process* parent = nullptr;
     lib::ListHead members;

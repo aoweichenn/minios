@@ -10,6 +10,8 @@ public:
 private:
     sync::IrqLockGuard guard_;
 };
+// 末线程切出后且摘除父子关系前调用。脱离作业组，检查因本次退出成为孤儿的停止作业。
+void leave_session_locked(Process& process);
 void notify_parent_locked(Process& child, bool exiting);
 void notify_change_locked(Process& process);
 void reap_child(Task* task);

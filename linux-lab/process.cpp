@@ -244,7 +244,83 @@ int32_t jobs() {
     return report("jobs-ok\n");
 }
 
+[[noreturn]] void stopped_job(int32_t output) {
+    const auto grouped = setpgid(0, 0);
+    if (grouped) {
+        _exit(1);
+    }
+    sigset_t hangup{};
+    sigemptyset(&hangup);
+    sigaddset(&hangup, SIGHUP);
+    const auto blocked = sigprocmask(SIG_BLOCK, &hangup, nullptr);
+    if (blocked) {
+        _exit(2);
+    }
+    const auto stopped = kill(0, SIGSTOP);
+    if (stopped) {
+        _exit(3);
+    }
+    // 父进程退出使已停止的作业组成为孤儿。恢复后应能取到同一次转移产生的挂断信号。
+    siginfo_t info{};
+    const auto signal = sigwaitinfo(&hangup, &info);
+    if (signal != SIGHUP) {
+        _exit(4);
+    }
+    const auto sent = write(output, "h", 1);
+    _exit(sent == 1 ? 0 : 5);
+}
+
+bool orphaned_job() {
+    int32_t ends[2];
+    const auto created = pipe(ends);
+    if (created) {
+        return false;
+    }
+    const auto parent = fork();
+    if (parent < 0) {
+        return false;
+    }
+    if (!parent) {
+        close(ends[0]);
+        const auto session = setsid();
+        if (session < 0) {
+            _exit(1);
+        }
+        const auto job = fork();
+        if (job < 0) {
+            _exit(2);
+        }
+        if (!job) {
+            stopped_job(ends[1]);
+        }
+        int32_t state = 0;
+        const auto pid = waitpid(job, &state, WUNTRACED);
+        if (pid != job || !WIFSTOPPED(state)) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    close(ends[1]);
+    int32_t status = 0;
+    const auto collected = waitpid(parent, &status, 0);
+    if (collected != parent || status) {
+        return false;
+    }
+    char marker = 0;
+    const auto n = read(ends[0], &marker, 1);
+    if (n != 1 || marker != 'h') {
+        return false;
+    }
+    const auto eof = read(ends[0], &marker, 1);
+    close(ends[0]);
+    return eof == 0;
+}
+
 int32_t orphan() {
+    const auto continued = orphaned_job();
+    if (!continued) {
+        return 9;
+    }
     int32_t gate[2];
     const auto made = pipe(gate);
     if (made) {

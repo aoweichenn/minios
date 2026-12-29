@@ -9,7 +9,7 @@ constexpr i64 MINIOS_SCHED_JOB_EINTR_CODE = -4;
 constexpr i64 MINIOS_SCHED_JOB_ECHILD_CODE = -10;
 constexpr i64 MINIOS_SCHED_JOB_EACCES_CODE = -13;
 constexpr i64 MINIOS_SCHED_JOB_EINVAL_CODE = -22;
-constexpr u32 MINIOS_SCHED_JOB_INIT_PID = 1;
+constexpr u32 MINIOS_SCHED_SIGNAL_HANGUP_NUMBER = 1;
 constexpr i32 MINIOS_SCHED_JOB_STOP_STATUS = 0x7f;
 constexpr i32 MINIOS_SCHED_JOB_CONTINUED_STATUS = 0xffff;
 constexpr u32 MINIOS_SCHED_SIGNAL_TSTP_NUMBER = 20;
@@ -235,19 +235,84 @@ Process* find_process(lib::ListHead& tasks, Task& caller, i32 pid) {
     return nullptr;
 }
 
-bool in_session(lib::ListHead& tasks, Task& caller, u32 pgid) {
+Process* session_group(lib::ListHead& tasks, Task& caller, u32 pgid) {
     for (auto* node = tasks.next; node != &tasks; node = node->next) {
         auto* const task = lib::container_of(node, &Task::all_link);
         if (!task->process || task->pid_ns != caller.pid_ns) {
             continue;
         }
+        if (task->leader || task->reap_ready) {
+            continue;
+        }
         if (task->process->sid == caller.process->sid && task->process->pgid == pgid) {
-            return true;
+            return task->process;
         }
     }
-    return false;
+    return nullptr;
+}
+
+void post_job_locked(Process& first, u32 number, u32 sender) {
+    auto* link = &first.job_link;
+    do {
+        auto* const member = lib::container_of(link, &Process::job_link);
+        post_locked(*member->owner, number, false, sender);
+        link = link->next;
+    } while (link != &first.job_link);
+}
+
+bool external_parent(const Process& child) {
+    const auto* const parent = child.parent;
+    if (!parent || parent->sid != child.sid) {
+        return false;
+    }
+    return parent->pgid != child.pgid;
+}
+
+// 只在刚失去一条同会话跨组父子关系时调用。仍有这种关系时，其他父进程仍可管理作业。
+// 先向整组发 HUP，再向整组发 CONT。持有任务表锁，期间成员不会被摘走。
+void resume_if_orphaned(Process& first, const Process* leaving) {
+    bool stopped = false;
+    auto* link = &first.job_link;
+    do {
+        auto* const member = lib::container_of(link, &Process::job_link);
+        if (member->parent != leaving && external_parent(*member)) {
+            return;
+        }
+        if (member->stopped.load()) {
+            stopped = true;
+        }
+        link = link->next;
+    } while (link != &first.job_link);
+    if (stopped) {
+        post_job_locked(first, MINIOS_SCHED_SIGNAL_HANGUP_NUMBER, 0);
+        post_job_locked(first, MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER, 0);
+    }
+}
+
+void leave_job_locked(Process& process) {
+    auto& link = process.job_link;
+    if (link.empty()) {
+        return;
+    }
+    auto* const remaining = lib::container_of(link.next, &Process::job_link);
+    link.unlink();
+    if (external_parent(process)) {
+        resume_if_orphaned(*remaining, nullptr);
+    }
 }
 }  // namespace
+
+void detail::leave_session_locked(Process& process) {
+    leave_job_locked(process);
+    auto& children = process.children;
+    for (auto* node = children.next; node != &children; node = node->next) {
+        auto* const child = lib::container_of(node, &Process::sibling);
+        if (child->owner->reap_ready || !external_parent(*child)) {
+            continue;
+        }
+        resume_if_orphaned(*child, &process);
+    }
+}
 
 void detail::notify_change_locked(Process& process) {
     process.version.fetch_add(1);
@@ -307,9 +372,10 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     auto& own = *caller.process;
     if (operation == MINIOS_SCHED_JOB_SETSID_NUMBER) {
         const auto id = own.owner->visible_pid();
-        if (in_session(tasks, caller, id)) {
+        if (session_group(tasks, caller, id)) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
+        detail::leave_session_locked(own);
         own.sid = id;
         own.pgid = id;
         return id;
@@ -338,10 +404,30 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
         return MINIOS_SCHED_JOB_EPERM_CODE;
     }
     const auto group = pgid ? static_cast<u32>(pgid) : id;
-    if (group != id && !in_session(tasks, caller, group)) {
+    if (target->owner->reap_ready) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    if (target->pgid == group) {
+        return 0;
+    }
+    auto* const member = session_group(tasks, caller, group);
+    if (group != id && !member) {
         return MINIOS_SCHED_JOB_EPERM_CODE;
     }
+    leave_job_locked(*target);
     target->pgid = group;
+    if (member) {
+        member->job_link.push_back(&target->job_link);
+        // 父进程加入子进程所在组时，也可能失去最后一条跨组关系。
+        auto& children = target->children;
+        for (auto* node = children.next; node != &children; node = node->next) {
+            const auto* const child = lib::container_of(node, &Process::sibling);
+            if (child->pgid == group && !child->owner->reap_ready) {
+                resume_if_orphaned(*target, nullptr);
+                break;
+            }
+        }
+    }
     if (target->parent) {
         detail::notify_change_locked(*target->parent);
     }
@@ -354,6 +440,10 @@ i64 send_signal(i32 pid, u32 number, i32 tid) {
     }
     auto& caller = *current();
     detail::Registry registry;
+    if (!pid && !tid) {
+        post_job_locked(*caller.process, number, caller.group_leader().visible_pid());
+        return 0;
+    }
     auto& head = registry.tasks();
     bool found = false;
     for (auto* link = head.next; link != &head; link = link->next) {

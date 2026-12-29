@@ -7,6 +7,9 @@
 
 namespace io {
 
+// 链式请求因前序失败被取消时，完成项的 res 返回此值。
+constexpr i64 MINIOS_IO_URING_CANCELED_ERROR = -125;
+
 // io_uring opcodes (analogous to Linux include/uapi/linux/io_uring.h)
 constexpr u8 MINIOS_IO_URING_NOP_OP = 0;
 constexpr u8 MINIOS_IO_URING_READ_OP = 1;
@@ -76,8 +79,5 @@ IoUring* uring_setup(u32 flags = 0, u32 entries = MINIOS_IO_URING_DEFAULT_ENTRIE
 // 同步模式返回实际处理数。完成队列满时保留未处理提交，由调用方收割后重试。
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);
 void uring_destroy(IoUring* ring);
-
-// Phase 9 io_uring verification suite (batch + IOSQE_IO_LINK + SQPOLL 0-syscall async I/O)
-void run_phase9_uring_tests();
 
 }  // namespace io

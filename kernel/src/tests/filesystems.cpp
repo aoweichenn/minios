@@ -1,0 +1,292 @@
+#include <arch/address.hpp>
+#include <arch/csr.hpp>
+#include <arch/sbi.hpp>
+#include <arch/smp.hpp>
+#include <drivers/virtio_blk.hpp>
+#include <fs/journal.hpp>
+#include <fs/page_cache.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <mm/page.hpp>
+#include <tests/boot.hpp>
+
+namespace tests {
+using namespace ::fs;
+
+static void test_vfs_limits() {
+    constexpr i32 MINIOS_FS_TEST_EXPECTED_FDS = 1024;
+    constexpr usize MINIOS_FS_TEST_NAME_LENGTH = 255;
+    constexpr usize MINIOS_FS_TEST_PATH_BYTES = 4096;
+    auto* path = new char[MINIOS_FS_TEST_PATH_BYTES + 1]();
+    KASSERT(path, "路径测试分配失败");
+    constexpr char MINIOS_FS_TEST_PATH_PREFIX[] = "/tmp/";
+    constexpr usize MINIOS_FS_TEST_NAME_START = MINIOS_FS_TEST_PATH_BYTES - MINIOS_FS_TEST_NAME_LENGTH - 1;
+    // 用重复的分隔符填满剩余空间，独立测试单个名字和完整路径的界限。
+    memset(path, '/', MINIOS_FS_TEST_NAME_START);
+    memcpy(path, MINIOS_FS_TEST_PATH_PREFIX, sizeof(MINIOS_FS_TEST_PATH_PREFIX) - 1);
+    memset(path + MINIOS_FS_TEST_NAME_START, 'x', MINIOS_FS_TEST_NAME_LENGTH);
+    auto* file = open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
+    KASSERT(file && path_lookup(path), "无法创建 255 字节文件名或 4095 字节路径");
+    path[MINIOS_FS_TEST_PATH_BYTES - 1] = '/';
+    KASSERT(!path_lookup(path), "不应截断超长路径");
+    path[MINIOS_FS_TEST_PATH_BYTES - 1] = '\0';
+    KASSERT(unlink(path), "无法删除长名称文件");
+    memset(path + sizeof(MINIOS_FS_TEST_PATH_PREFIX) - 1, 'x', MINIOS_FS_TEST_NAME_LENGTH + 1);
+    path[sizeof(MINIOS_FS_TEST_PATH_PREFIX) + MINIOS_FS_TEST_NAME_LENGTH] = '\0';
+    KASSERT(!open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK), "超长文件名应被拒绝");
+    delete[] path;
+
+    auto* table = new FdTable();
+    KASSERT(table && table->alloc_fd(file) == 0, "首个描述符应为 0");
+    for (i32 i = 1; i < MINIOS_FS_TEST_EXPECTED_FDS; ++i) {
+        KASSERT(table->dup(0) == i, "描述符提前耗尽");
+    }
+    KASSERT(table->dup(0) < 0 && table->dup2(0, MINIOS_FS_TEST_EXPECTED_FDS) < 0, "描述符越界");
+    KASSERT(table->set_limit(2048) && table->dup(0) == 1024 && table->dup2(0, 2047) == 2047, "fd grow");
+    KASSERT(!table->set_limit(FdTable::MINIOS_FS_FD_HARD_LIMIT + 1) && table->limit() == 2048 &&
+                table->dup2(0, 2048) < 0,
+            "fd rollback");
+    KASSERT(table->set_limit(1024) && table->get(2047) == file && table->dup(0) < 0, "fd lower");
+    KASSERT(table->close(1024) && table->close(2047), "fd close high");
+    lib::kprintf("[limits] fd grow 2048 + rollback: PASS\n");
+    constexpr i32 MINIOS_FS_TEST_FD_HOLE = 63;
+    KASSERT(table->close(MINIOS_FS_TEST_FD_HOLE) && table->dup(0) == MINIOS_FS_TEST_FD_HOLE, "低号描述符未复用");
+    for (i32 i = 0; i < MINIOS_FS_TEST_EXPECTED_FDS; ++i) {
+        KASSERT(table->close(i), "描述符泄漏");
+    }
+    delete table;
+    lib::kprintf("[limits] fd 1024 name 255 path 4096: PASS\n");
+}
+
+static void test_tmpfs_limits() {
+    // 跨过原来的 64 页写回批次和两级索引的叶子边界，再从后备存储读回。
+    constexpr usize MINIOS_FS_TEST_PAGE_COUNT = 65;
+    constexpr u64 MINIOS_FS_TEST_FILE_OFFSET = (1ULL << 30) - 1;
+    constexpr u8 MINIOS_FS_TEST_TAG_BYTE = 0xA5;
+    constexpr auto MINIOS_FS_TEST_FILE_PATH = "/tmp/capacity";
+    auto* file = open(MINIOS_FS_TEST_FILE_PATH,
+                      MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK | MINIOS_FS_OPEN_RDWR_MODE);
+    KASSERT(file, "无法创建稀疏文件");
+    for (usize i = 0; i < MINIOS_FS_TEST_PAGE_COUNT; ++i) {
+        file->offset = i * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        KASSERT(write(file, &MINIOS_FS_TEST_TAG_BYTE, 1) == 1, "写入临时文件失败");
+    }
+    file->offset = MINIOS_FS_TEST_FILE_OFFSET;
+    KASSERT(write(file, &MINIOS_FS_TEST_TAG_BYTE, 1) == 1, "无法写入最后一页");
+    KASSERT(write(file, &MINIOS_FS_TEST_TAG_BYTE, 1) < 0, "未拒绝超长文件");
+    KASSERT(fsync(file), "脏页未完全同步");
+    page_cache::invalidate_inode(file->inode);
+    u8 got = 0;
+    file->offset = MINIOS_FS_TEST_FILE_OFFSET;
+    KASSERT(read(file, &got, 1) == 1 && got == MINIOS_FS_TEST_TAG_BYTE, "末页写回失败");
+    file->offset = (MINIOS_FS_TEST_PAGE_COUNT - 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(read(file, &got, 1) == 1 && got == MINIOS_FS_TEST_TAG_BYTE, "第 65 页写回失败");
+    file->offset = MINIOS_FS_TEST_PAGE_COUNT * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(read(file, &got, 1) == 1 && got == 0, "文件空洞未填零");
+    file->inode->iops->truncate(file->inode, 0);
+    close(file);
+    KASSERT(unlink(MINIOS_FS_TEST_FILE_PATH), "删除临时文件失败");
+    lib::kprintf("[limits] tmpfs sparse 1 GiB + sync: PASS\n");
+}
+
+static void test_dirty_retry() {
+    page_cache::shrink_lru(0);
+    Inode node{};
+    node.init_lists();
+    InodeOps ops{};
+    node.iops = &ops;
+    ops.write_page = [](Inode* inode, u64, const void* ptr) {
+        return inode->size != 0 && *static_cast<const u8*>(ptr) == 0x5a;
+    };
+    auto* page = page_cache::get_page(&node, 0, true);
+    KASSERT(page, "dirty retry allocation");
+    *arch::direct_ptr<u8>(page->data_pa) = 0x5a;
+    page_cache::mark_dirty(page);
+    page_cache::release_page(page);
+    const auto dirty = page_cache::stats().dirty_pages;
+    page_cache::shrink_lru(0);
+    KASSERT(!node.cached_pages.empty() && page_cache::stats().dirty_pages == dirty,
+            "dirty data lost after failed eviction");
+    node.size = 1;
+    KASSERT(page_cache::shrink_lru(0) > 0 && node.cached_pages.empty(), "dirty retry failed");
+    lib::kprintf("[storage] dirty retry: PASS\n");
+}
+
+void check_filesystems() {
+    test_dirty_retry();
+    test_tmpfs_limits();
+    test_vfs_limits();
+    // --- Test 1: tmpfs + hard links + negative dentry ---
+    File* f =
+        open("/tmp/hello.txt", MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+    KASSERT(f != nullptr, "open /tmp/hello.txt failed");
+    const char* msg = "Hello VFS + PageCache!";
+    KASSERT(write(f, msg, strlen(msg)) == static_cast<isize>(strlen(msg)), "write failed");
+    close(f);
+
+    // Create hard link /tmp/alias.txt -> same inode!
+    KASSERT(link("/tmp/hello.txt", "/tmp/alias.txt"), "hard link failed");
+    KASSERT(unlink("/tmp/hello.txt"), "unlink original failed");
+
+    // Verify negative dentry caches missing "/tmp/hello.txt" while hard link still holds data!
+    KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "unlinked path should not exist");
+    KASSERT(path_lookup("/tmp/hello.txt") == nullptr, "second lookup hits negative dentry");
+
+    File* f2 = open("/tmp/alias.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(f2 != nullptr, "hard link alias should still open");
+    char buf[128]{};
+    isize n = read(f2, buf, sizeof(buf) - 1);
+    close(f2);
+    KASSERT(n == static_cast<isize>(strlen(msg)) && strcmp(buf, msg) == 0, "hard link data mismatch");
+    lib::kprintf("[phase6] tmpfs + hard links + negative dentry: PASS\n");
+
+    // --- Test 2: Dynamic /proc/meminfo & /proc/mounts ---
+    File* pm = open("/proc/meminfo", MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(pm != nullptr, "open /proc/meminfo failed");
+    char pbuf[512]{};
+    isize pn = read(pm, pbuf, sizeof(pbuf) - 1);
+    close(pm);
+    KASSERT(pn > 20, "/proc/meminfo empty");
+    lib::kprintf("[phase6] /proc/meminfo dynamic read (%ld bytes): PASS\n", pn);
+
+    // --- Test 3: Dcache RCU-walk multi-lookup verification ---
+    for (i32 i = 0; i < 100; ++i) {
+        Dentry* d = path_lookup("/tmp/alias.txt");
+        KASSERT(d != nullptr, "RCU-walk lookup failed");
+    }
+    DcacheStats ds = dcache_stats();
+    KASSERT(ds.rcu_hits >= 100, "Expected >= 100 lock-free RCU-walk Dcache hits");
+    lib::kprintf("[phase6] Dcache RCU-walk (SeqLock+RCU): PASS (rcu_hits=%lu, neg_hits=%lu)\n", ds.rcu_hits,
+                 ds.negative_hits);
+
+    // --- Test 4: minifs (ext2-like) on VirtIO-Blk + Page Cache + across-reboot persistence ---
+    File* persist_check = open("/mnt/boot_marker.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+    if (persist_check != nullptr) {
+        char mbuf[64]{};
+        isize mn = read(persist_check, mbuf, sizeof(mbuf) - 1);
+        close(persist_check);
+        lib::kprintf("[phase6] minifs persistence across reboot: PASS (read '%s', %ld B)\n", mbuf, mn);
+    } else {
+        File* mf = open("/mnt/boot_marker.txt",
+                        MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(mf != nullptr, "create /mnt/boot_marker.txt failed");
+        const char* marker = "minifs-persisted-ok";
+        KASSERT(write(mf, marker, strlen(marker)) == static_cast<isize>(strlen(marker)),
+                "write /mnt/boot_marker.txt failed");
+        KASSERT(fsync(mf), "fsync /mnt/boot_marker.txt failed");
+        close(mf);
+
+        // Verify read-back through Page Cache & after LRU eviction (forces real VirtIO-Blk read!)
+        page_cache::shrink_lru(0);
+        File* mf2 = open("/mnt/boot_marker.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+        KASSERT(mf2 != nullptr, "reopen /mnt/boot_marker.txt failed");
+        char mbuf[64]{};
+        isize mn = read(mf2, mbuf, sizeof(mbuf) - 1);
+        close(mf2);
+        KASSERT(mn == static_cast<isize>(strlen(marker)) && strcmp(mbuf, marker) == 0,
+                "minifs read-back after LRU eviction mismatch");
+        lib::kprintf("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS\n");
+    }
+
+    // --- Test 5: WAL Journaling Crash-Injection & Replay Recovery ---
+    {
+        // Use a dedicated test scratch block near end of disk (block 200)
+        // Allocate 4 KiB buffers from Buddy (never put 4 KiB arrays on kernel stack!)
+        constexpr u64 MINIOS_FS_TEST_JOURNAL_BLOCK = 200;
+        auto* old_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
+        auto* new_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
+        auto* verify_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
+        memset(old_blk, 0x11, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        memset(new_blk, 0x99, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        KASSERT(drivers::virtio_blk::write_block(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk), "seed block failed");
+
+        // 未能暂存最后一块时，禁止把前面的块作为完整事务提交。
+        KASSERT(journal::begin_tx(), "WAL overflow begin");
+        for (usize index = 0; index < journal::MINIOS_FS_JOURNAL_BLOCK_LIMIT; ++index) {
+            KASSERT(journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK - index, new_blk), "WAL fill");
+        }
+        KASSERT(!journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK - journal::MINIOS_FS_JOURNAL_BLOCK_LIMIT, new_blk),
+                "WAL capacity");
+        KASSERT(!journal::commit_tx(), "partial WAL committed");
+        KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk) && verify_blk[0] == 0x11,
+                "WAL overflow changed home block");
+
+        // Inject power loss RIGHT AFTER TxHeader + Data + TxCommit (3 writes), BEFORE Checkpoint!
+        drivers::virtio_blk::set_crash_after_writes(4);
+        KASSERT(journal::begin_tx(), "journal begin_tx failed");
+        KASSERT(journal::log_write(MINIOS_FS_TEST_JOURNAL_BLOCK, new_blk), "journal log_write failed");
+        bool committed_and_checkpointed = journal::commit_tx();
+        KASSERT(!committed_and_checkpointed, "Expected injected crash during checkpoint");
+
+        // Simulate reboot: clear crash fault, verify home block still has OLD data, then replay WAL!
+        drivers::virtio_blk::clear_crash_injection();
+        KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk), "read pre-replay failed");
+        KASSERT(verify_blk[0] == 0x11, "Pre-replay home block should still contain old data");
+
+        const auto before_replay = journal::stats().tx_replayed;
+        for (u32 fail_at = 1; fail_at <= 3; ++fail_at) {
+            drivers::virtio_blk::set_crash_after_writes(fail_at);
+            const auto result = journal::replay();
+            KASSERT(!journal::begin_tx(), "pending WAL overwritten");
+            drivers::virtio_blk::clear_crash_injection();
+            KASSERT(result < 0 && journal::stats().tx_replayed == before_replay, "WAL replay falsely reported success");
+        }
+        const auto replayed = journal::replay();
+        KASSERT(replayed == 1, "WAL replay should recover exactly 1 committed transaction");
+        KASSERT(drivers::virtio_blk::read_block(MINIOS_FS_TEST_JOURNAL_BLOCK, verify_blk), "read post-replay failed");
+        KASSERT(journal::replay() == 0 && journal::stats().tx_replayed == before_replay + 1, "WAL retried twice");
+        lib::kprintf("[storage] WAL I/O failure + retry: PASS\n");
+        KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99, "WAL replay did not restore committed block!");
+        mm::buddy::free_page(arch::physical_address(old_blk));
+        mm::buddy::free_page(arch::physical_address(new_blk));
+        mm::buddy::free_page(arch::physical_address(verify_blk));
+        lib::kprintf("[phase6] WAL Journal crash-injection & replay recovery: PASS (replayed=%u)\n", replayed);
+    }
+
+    // --- Test 6: Mini OverlayFS (Lowerdir RO + Upperdir RW + Copy-Up + Whiteout) ---
+    {
+        File* lf = open("/lower/base.txt",
+                        MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(lf != nullptr, "create /lower/base.txt failed");
+        write(lf, "lower-v1", 8);
+        close(lf);
+
+        // Read through /overlay -> falls through to /lower!
+        File* of1 = open("/overlay/base.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+        KASSERT(of1 != nullptr, "overlay read fallthrough failed");
+        char obuf[32]{};
+        read(of1, obuf, sizeof(obuf) - 1);
+        close(of1);
+        KASSERT(strcmp(obuf, "lower-v1") == 0, "overlay fallthrough content mismatch");
+
+        // Write through /overlay -> triggers Copy-Up into /upper while /lower stays untouched!
+        File* of2 = open("/overlay/base.txt", MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(of2 != nullptr, "overlay open for copy-up write failed");
+        write(of2, "upper-v2", 8);
+        close(of2);
+
+        memset(obuf, 0, sizeof(obuf));
+        File* lf_check = open("/lower/base.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+        read(lf_check, obuf, sizeof(obuf) - 1);
+        close(lf_check);
+        KASSERT(strcmp(obuf, "lower-v1") == 0, "OverlayFS copy-up mutated lowerdir!");
+
+        memset(obuf, 0, sizeof(obuf));
+        File* of_check = open("/overlay/base.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+        read(of_check, obuf, sizeof(obuf) - 1);
+        close(of_check);
+        KASSERT(strcmp(obuf, "upper-v2") == 0, "OverlayFS upper write not visible!");
+
+        // Unlink in /overlay -> creates whiteout in /upper, hides file in /overlay, preserves /lower!
+        KASSERT(unlink("/overlay/base.txt"), "overlay unlink whiteout failed");
+        KASSERT(open("/overlay/base.txt", MINIOS_FS_OPEN_RDONLY_MODE) == nullptr, "whiteout failed to hide file");
+        File* lf_still = open("/lower/base.txt", MINIOS_FS_OPEN_RDONLY_MODE);
+        KASSERT(lf_still != nullptr, "whiteout deleted lowerdir file!");
+        close(lf_still);
+        lib::kprintf("[phase6] OverlayFS Copy-Up & Whiteout (Docker layer model): PASS\n");
+    }
+}
+}  // namespace tests

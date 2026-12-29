@@ -36,8 +36,15 @@ void check_breakpoint() {
 
 void check_timer() {
     const auto start = arch::read_time();
+    // 在测试线程观察计数。中断处理程序只更新时钟，不与 Shell 争用串口。
+    u64 observed = 0;
     arch::enable_irq();
-    while (arch::timer::ticks() < MINIOS_TEST_TIMER_MIN_TICKS) {
+    while (observed < MINIOS_TEST_TIMER_MIN_TICKS) {
+        const auto current = arch::timer::ticks();
+        if (current != observed) {
+            observed = current;
+            lib::kprintf("[timer] tick #%lu (time=%lu)\n", observed, arch::read_time());
+        }
         if (arch::read_time() - start >= MINIOS_TEST_TIMER_TIMEOUT_CYCLES) {
             break;
         }

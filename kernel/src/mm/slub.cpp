@@ -9,6 +9,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
+#include <sync/spinlock.hpp>
 
 namespace mm::slub {
 
@@ -18,196 +19,170 @@ constexpr usize MINIOS_MM_SLUB_MAX_REQUEST_BYTES = MINIOS_MM_PAGE_SIZE_BYTES << 
 constexpr usize MINIOS_MM_SLUB_CLASS_COUNT = 8;
 constexpr usize MINIOS_MM_SLUB_CLASS_SIZES[MINIOS_MM_SLUB_CLASS_COUNT] = {16, 32, 64, 128, 256, 512, 1024, 2048};
 
-// KASAN-lite poisoning byte written on kfree() to catch use-after-free bugs early
+// 归还时覆盖链指针之后的载荷，便于调试过期引用。
 constexpr u8 MINIOS_MM_SLUB_FREE_POISON = 0x6B;
 
 struct FreeNode {
     FreeNode* next;
 };
 
-class SimpleSpinLock {
-public:
-    void lock() {
-        while (this->flag_.exchange(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
-            arch::cpu_relax();
-        }
-    }
-    void unlock() { this->flag_.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER); }
+// 统计量为整个 SLUB 模块所有，不属于某个尺寸类的对象。
+lib::Atomic<u64> g_active_slabs{0};
 
-private:
-    lib::Atomic<u32> flag_{0};
-};
-
-// Per-CPU active slab fast-path state (analogous to Linux `struct kmem_cache_cpu`).
-// Cache-line aligned to eliminate false sharing across SMP cores.
-// Invariant: while `page` is bound to a CPU, `live_objects == page->slab.inuse - free_count`.
+// 本核持有活跃页的本地空闲链。远端释放只更新描述符，不能改动本链。
 struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PerCpuSlab {
     Page* page = nullptr;
-    FreeNode* freelist = nullptr;  // Owned exclusively by this CPU (IRQ-disabled, lock-free!)
+    FreeNode* freelist = nullptr;
     u16 free_count = 0;
+
+    void* take() {
+        auto* const object = this->freelist;
+        this->freelist = object->next;
+        --this->free_count;
+        return object;
+    }
+
+    void give_back(FreeNode* node) {
+        node->next = this->freelist;
+        this->freelist = node;
+        ++this->free_count;
+    }
+
+    // 持缓存锁且本地链为空时转移整条链。活跃页上的存活数为 inuse - free_count。
+    void attach_locked(Page& source) {
+        this->page = &source;
+        this->freelist = static_cast<FreeNode*>(source.slab.freelist);
+        source.slab.freelist = nullptr;
+        for (auto* node = this->freelist; node; node = node->next) {
+            ++this->free_count;
+        }
+        source.slab.inuse = static_cast<u16>(source.slab.inuse + this->free_count);
+    }
 };
 
-// SLUB object cache for a single size class (analogous to Linux `struct kmem_cache`)
+enum class ReleaseAction : u8 {
+    MINIOS_MM_SLUB_KEEP_PAGE,
+    MINIOS_MM_SLUB_RETURN_PAGE,
+};
+
 class KmemCache {
 public:
     void init(usize obj_size) {
         this->obj_size_ = obj_size;
         this->partial_list_.init();
-        for (usize i = 0; i < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++i) {
-            this->cpu_slabs_[i].page = nullptr;
-            this->cpu_slabs_[i].freelist = nullptr;
-            this->cpu_slabs_[i].free_count = 0;
+        for (auto& local : this->cpu_slabs_) {
+            local = {};
         }
     }
 
-    usize obj_size() const { return this->obj_size_; }
-
     void* alloc() {
         arch::IrqGuard irq_guard;
-        u64 cpu_idx = arch::current_cpu().cpu_index;
-        PerCpuSlab& local = this->cpu_slabs_[cpu_idx];
-
-        // 1. Lock-free Per-CPU fast path (zero cross-CPU atomics or locks!)
-        if (local.freelist != nullptr) {
-            FreeNode* obj = local.freelist;
-            local.freelist = obj->next;
-            --local.free_count;
-            return obj;
+        auto& local = this->cpu_slabs_[arch::current_cpu().cpu_index];
+        if (local.freelist) {
+            return local.take();
         }
 
-        // 2. Slow path: acquire cache lock to harvest remote frees or fetch a new slab
-        this->lock_.lock();
-
-        if (local.page != nullptr) {
-            // Check if other CPUs remotely freed objects back into our active page
-            if (local.page->slab.freelist != nullptr) {
-                steal_remote_freelist_locked(local, local.page);
-                this->lock_.unlock();
-                FreeNode* obj = local.freelist;
-                local.freelist = obj->next;
-                --local.free_count;
-                return obj;
+        {
+            sync::SpinLockGuard guard(this->lock_);
+            if (this->refill_locked(local)) {
+                return local.take();
             }
-            // Active page is genuinely full (free_count == 0 and no remote frees): detach it
-            local.page = nullptr;
         }
 
-        // Try taking a partially-free slab from the shared partial list
-        if (!this->partial_list_.empty()) {
-            lib::ListHead* node = this->partial_list_.pop_front();
-            Page* p = lib::container_of(node, &Page::link);
-            local.page = p;
-            steal_remote_freelist_locked(local, p);
-            this->lock_.unlock();
-            FreeNode* obj = local.freelist;
-            local.freelist = obj->next;
-            --local.free_count;
-            return obj;
-        }
-
-        this->lock_.unlock();
-
-        // 3. Allocate a brand new 4 KiB slab page from Buddy
-        Page* fresh = this->alloc_fresh_slab();
+        // 向 Buddy 申请或归还整页时不能持有缓存锁，避免锁顺序反转。
+        auto* const fresh = this->alloc_fresh_slab();
         if (!fresh) {
             return nullptr;
         }
-
-        this->lock_.lock();
-        local.page = fresh;
-        steal_remote_freelist_locked(local, fresh);
-        this->lock_.unlock();
-
-        FreeNode* obj = local.freelist;
-        local.freelist = obj->next;
-        --local.free_count;
-        return obj;
+        {
+            sync::SpinLockGuard guard(this->lock_);
+            local.attach_locked(*fresh);
+        }
+        return local.take();
     }
 
     void free(Page* page, void* obj) {
         KASSERT(page->slab.cache == this, "SLUB free cache mismatch");
-
-        // Poison payload bytes (after FreeNode header) to surface UAF quickly
         if (this->obj_size_ > sizeof(FreeNode)) {
             memset(static_cast<u8*>(obj) + sizeof(FreeNode), MINIOS_MM_SLUB_FREE_POISON,
                    this->obj_size_ - sizeof(FreeNode));
         }
-
         arch::IrqGuard irq_guard;
-        u64 cpu_idx = arch::current_cpu().cpu_index;
-        PerCpuSlab& local = this->cpu_slabs_[cpu_idx];
-
-        // 1. Lock-free fast path: freeing into current CPU's own active slab
+        auto& local = this->cpu_slabs_[arch::current_cpu().cpu_index];
+        auto* const node = static_cast<FreeNode*>(obj);
         if (local.page == page) {
-            auto* node = static_cast<FreeNode*>(obj);
-            node->next = local.freelist;
-            local.freelist = node;
-            ++local.free_count;
+            local.give_back(node);
             return;
         }
-
-        // 2. Remote/non-active slab free: push onto page's remote freelist under cache lock
-        this->lock_.lock();
-
-        bool was_full = (page->slab.freelist == nullptr);
-        auto* node = static_cast<FreeNode*>(obj);
-        node->next = static_cast<FreeNode*>(page->slab.freelist);
-        page->slab.freelist = node;
-        KASSERT(page->slab.inuse > 0, "SLUB double-free detected (inuse == 0)");
-        --page->slab.inuse;
-
-        bool is_active_anywhere = false;
-        for (usize i = 0; i < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++i) {
-            if (this->cpu_slabs_[i].page == page) {
-                is_active_anywhere = true;
-                break;
-            }
+        const auto action = this->release_remote(*page, node);
+        if (action == ReleaseAction::MINIOS_MM_SLUB_RETURN_PAGE) {
+            buddy::free_page(buddy::page_to_pa(page));
         }
-
-        if (!is_active_anywhere) {
-            if (page->slab.inuse == 0) {
-                if (!was_full) {
-                    page->link.unlink();
-                }
-                g_active_slabs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-                this->lock_.unlock();
-                buddy::free_page(buddy::page_to_pa(page));
-                return;
-            }
-            if (was_full) {
-                this->partial_list_.push_front(&page->link);
-            }
-        }
-
-        this->lock_.unlock();
     }
 
 private:
-    static void steal_remote_freelist_locked(PerCpuSlab& local, Page* page) {
-        auto* head = static_cast<FreeNode*>(page->slab.freelist);
-        page->slab.freelist = nullptr;
-        u16 count = 0;
-        for (FreeNode* cur = head; cur != nullptr; cur = cur->next) {
-            ++count;
+    bool refill_locked(PerCpuSlab& local) {
+        if (local.page && local.page->slab.freelist) {
+            local.attach_locked(*local.page);
+            return true;
         }
-        page->slab.inuse = static_cast<u16>(page->slab.inuse + count);
-        local.freelist = head;
-        local.free_count = count;
+        // 本地和远端空闲链均耗尽，旧页转为满页。
+        local.page = nullptr;
+        auto* const link = this->partial_list_.pop_front();
+        if (!link) {
+            return false;
+        }
+        auto* const partial = lib::container_of(link, &Page::link);
+        local.attach_locked(*partial);
+        return true;
+    }
+
+    bool active_locked(const Page& page) const {
+        for (const auto& local : this->cpu_slabs_) {
+            if (local.page == &page) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ReleaseAction release_remote(Page& page, FreeNode* node) {
+        sync::SpinLockGuard guard(this->lock_);
+        auto& slab = page.slab;
+        KASSERT(slab.inuse > 0, "SLUB inuse underflow");
+        const auto was_full = slab.freelist == nullptr;
+        node->next = static_cast<FreeNode*>(slab.freelist);
+        slab.freelist = node;
+        --slab.inuse;
+        if (this->active_locked(page)) {
+            return ReleaseAction::MINIOS_MM_SLUB_KEEP_PAGE;
+        }
+        if (slab.inuse == 0) {
+            if (!was_full) {
+                page.link.unlink();
+            }
+            g_active_slabs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            return ReleaseAction::MINIOS_MM_SLUB_RETURN_PAGE;
+        }
+        if (was_full) {
+            this->partial_list_.push_front(&page.link);
+        }
+        return ReleaseAction::MINIOS_MM_SLUB_KEEP_PAGE;
     }
 
     Page* alloc_fresh_slab() {
-        paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
+        const auto pa = buddy::alloc_page(false);
         if (pa == 0) {
             return nullptr;
         }
-        Page* page = buddy::pa_to_page(pa);
+        auto* const page = buddy::pa_to_page(pa);
         page->flags |= MINIOS_MM_PAGE_SLAB_MASK;
         page->slab.cache = this;
         page->slab.inuse = 0;
         page->slab.capacity = static_cast<u16>(mm::MINIOS_MM_PAGE_SIZE_BYTES / this->obj_size_);
         page->link.init();
 
-        u8* base = arch::direct_ptr<u8>(pa);
+        auto* const base = arch::direct_ptr<u8>(pa);
         FreeNode* head = nullptr;
         for (u16 i = page->slab.capacity; i > 0; --i) {
             auto* slot = reinterpret_cast<FreeNode*>(base + static_cast<usize>(i - 1) * this->obj_size_);
@@ -220,12 +195,9 @@ private:
     }
 
     usize obj_size_ = 0;
-    SimpleSpinLock lock_;
+    sync::TicketSpinLock lock_;
     lib::ListHead partial_list_;
     PerCpuSlab cpu_slabs_[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
-
-public:
-    static inline lib::Atomic<u64> g_active_slabs{0};
 };
 
 KmemCache g_caches[MINIOS_MM_SLUB_CLASS_COUNT];
@@ -267,12 +239,12 @@ void* kmalloc(usize size) {
         size = 1;
     }
 
-    usize cls = size_to_class(size);
+    const auto cls = size_to_class(size);
     void* ptr = nullptr;
     if (cls < MINIOS_MM_SLUB_CLASS_COUNT) {
         ptr = g_caches[cls].alloc();
     } else {
-        usize order = bytes_to_order(size);
+        const auto order = bytes_to_order(size);
         ptr = arch::direct_ptr<void>(buddy::alloc_pages(order, /*zeroed=*/false));
     }
 
@@ -295,16 +267,16 @@ void kfree(void* ptr) {
         return;
     }
 
-    paddr_t pa = arch::physical_address(ptr) & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
-    Page* page = buddy::pa_to_page(pa);
+    const auto address = arch::physical_address(ptr);
+    const auto pa = address & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
+    auto* const page = buddy::pa_to_page(pa);
     KASSERT(page != nullptr, "kfree: pointer outside physical RAM");
 
     if (page->is_slab()) {
         auto* cache = static_cast<KmemCache*>(page->slab.cache);
         cache->free(page, ptr);
     } else {
-        KASSERT((arch::physical_address(ptr) & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL)) == 0,
-                "kfree: large allocation pointer not page-aligned");
+        KASSERT(address == pa, "kfree: large allocation pointer not page-aligned");
         buddy::free_pages(pa, page->order);
     }
     g_total_frees.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -314,7 +286,7 @@ SlubStats stats() {
     u64 allocs = g_total_allocs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     u64 frees = g_total_frees.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     return SlubStats{
-        .active_slabs = KmemCache::g_active_slabs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
+        .active_slabs = g_active_slabs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER),
         .total_allocs = allocs,
         .total_frees = frees,
         .live_objects = allocs >= frees ? allocs - frees : 0,

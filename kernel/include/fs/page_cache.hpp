@@ -55,8 +55,13 @@ void release_page(CachedPage* cp);
 // inode->ops->write_page()
 bool sync_inode(Inode* inode);
 
-// Evict all pages belonging to `inode` (on unlink/unmount/reload)
-void invalidate_inode(Inode* inode);
+// 仅移除干净且没有使用者的缓存。若有脏页、写回、借用或映射则返回 false，整个集合保持不变。
+// 调用方持有 inode 引用。页缓存锁内按该文件的缓存页数线性扫描，不分配，不发起 I/O。
+[[nodiscard]] bool invalidate_inode(Inode* inode);
+
+// 仅用于最后一次销毁、截断或已发布完整新版本。明确放弃旧内容，不执行写回。
+// 调用方须已阻止并发修改并撤销旧映射。非零截断先同步保留范围。时间与缓存页数成正比。
+void discard_inode(Inode* inode);
 
 // Shrink cache to <= target_pages by evicting least-recently-used pages
 // (writing back dirty ones)

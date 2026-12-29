@@ -1236,7 +1236,7 @@ bool mini_unlink(Inode* dir, const char* name, Inode* target) {
     }
     target->nlink = 0;
     if (!held) {
-        page_cache::invalidate_inode(target);
+        page_cache::discard_inode(target);
         delete inode_ht_detach_locked(number);
     }
     return true;
@@ -1341,7 +1341,7 @@ bool mini_sync(Superblock*) {
 }
 
 void mini_destroy_inode(Inode* inode) {
-    page_cache::invalidate_inode(inode);
+    page_cache::discard_inode(inode);
     {
         sync::IrqLockGuard guard(g_fs_lock);
         const auto number = static_cast<u32>(inode->ino);
@@ -1606,7 +1606,7 @@ bool mini_truncate(Inode* ino, u64 new_size) {
     if (complete == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
         return false;
     }
-    page_cache::invalidate_inode(ino);
+    page_cache::discard_inode(ino);
     ino->size = new_size;
     return complete == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
 }
@@ -1670,7 +1670,7 @@ abi::PublishResult mini_replace(Inode* target, Inode* stage) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     // 提交记录已落盘，恢复只能安装新版本。提示调用方保留源并单独重试同步。
-    page_cache::invalidate_inode(target);
+    page_cache::discard_inode(target);
     target->size = next.size;
     if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
         return MINIOS_ABI_FILE_SYNC_PENDING;

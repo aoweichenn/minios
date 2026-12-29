@@ -317,11 +317,8 @@ bool sync_inode(Inode* inode) {
     return ok;
 }
 
-void invalidate_inode(Inode* inode) {
-    if (!inode) {
-        return;
-    }
-    sync::IrqLockGuard g(g_pc_lock);
+namespace {
+void discard_locked(Inode* inode) {
     ++inode->cache_generation;
     while (!inode->cached_pages.empty()) {
         lib::ListHead* node = inode->cached_pages.pop_front();
@@ -340,6 +337,36 @@ void invalidate_inode(Inode* inode) {
             delete cp;
         }
     }
+}
+
+}  // namespace
+
+bool invalidate_inode(Inode* inode) {
+    if (!inode) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_pc_lock);
+    // 检查和摘链在同一临界区，拒绝时连干净的前缀也保留，避免部分失效。
+    const auto& pages = inode->cached_pages;
+    for (auto* it = pages.next; it != &pages; it = it->next) {
+        const auto* const page = lib::container_of(it, &CachedPage::inode_link);
+        if (page->dirty || page->writing) {
+            return false;
+        }
+        if (page->refcount || mm::buddy::pa_to_page(page->data_pa)->refcount.load() > 1) {
+            return false;
+        }
+    }
+    discard_locked(inode);
+    return true;
+}
+
+void discard_inode(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_pc_lock);
+    discard_locked(inode);
 }
 
 usize shrink_lru(usize target_pages) {

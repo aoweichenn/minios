@@ -104,7 +104,8 @@ static void test_tmpfs_limits() {
     KASSERT(write(file, &MINIOS_FS_TEST_TAG_BYTE, 1) == 1, "无法写入最后一页");
     KASSERT(write(file, &MINIOS_FS_TEST_TAG_BYTE, 1) < 0, "未拒绝超长文件");
     KASSERT(fsync(file), "脏页未完全同步");
-    page_cache::invalidate_inode(file->inode);
+    const auto dropped = page_cache::invalidate_inode(file->inode);
+    KASSERT(dropped, "expected cold cache");
     u8 got = 0;
     file->offset = MINIOS_FS_TEST_FILE_OFFSET;
     KASSERT(read(file, &got, 1) == 1, "末页写回失败");
@@ -145,6 +146,8 @@ static void test_dirty_retry() {
     file.fops = &MINIOS_FS_CACHE_FILE_OPS;
     const auto failed = fsync(&file);
     KASSERT(!failed, "persistent writeback failure reported success");
+    const auto invalidated = page_cache::invalidate_inode(&node);
+    KASSERT(!invalidated && !node.cached_pages.empty(), "ordinary invalidation discarded failed writeback");
     node.size = 1;
     const auto retried = fsync(&file);
     KASSERT(retried, "synchronous writeback failure reported twice");
@@ -181,7 +184,13 @@ static void test_read_failure_not_cached() {
     const auto retried = read(&file, &value, 1);
     KASSERT(retried == 1, "retry after read failure must succeed");
     KASSERT(value == MINIOS_FS_TEST_RECOVERED_BYTE, "retry must read backing data");
-    page_cache::invalidate_inode(&node);
+    auto* const pinned = page_cache::get_page(&node, 0);
+    KASSERT(pinned, "pin retry page");
+    const auto busy = page_cache::invalidate_inode(&node);
+    KASSERT(!busy && !pinned->invalidated, "borrowed page invalidated");
+    page_cache::release_page(pinned);
+    const auto dropped = page_cache::invalidate_inode(&node);
+    KASSERT(dropped, "expected cold cache");
     lib::kprintf("[storage] read failure propagation: PASS\n");
 }
 
@@ -351,7 +360,8 @@ void test_open_unlink() {
     KASSERT(fresh->inode->ino != held->inode->ino, "提前复用了仍打开的 inode");
     KASSERT(held->inode->nlink == 0, "已删除的名字仍占链接数");
     close(second);
-    page_cache::invalidate_inode(held->inode);
+    const auto dropped = page_cache::invalidate_inode(held->inode);
+    KASSERT(dropped, "expected cold cache");
     held->offset = 0;
     u8 value{};
     const auto bytes = read(held, &value, 1);
@@ -383,7 +393,8 @@ void test_index_io() {
     for (u64 i = 0; i <= minifs::MINIOS_FS_MINIFS_INLINE_EXTENTS; ++i) {
         write_disk_byte(file, i * MINIOS_FS_TEST_SPARSE_STEP);
     }
-    page_cache::invalidate_inode(file->inode);
+    const auto dropped = page_cache::invalidate_inode(file->inode);
+    KASSERT(dropped, "expected cold cache");
     file->offset = offset;
     // 第一次读取 inode，第二次读取间接索引或 extent 叶块。
     constexpr u32 MINIOS_FS_TEST_INDEX_READ = 2;
@@ -841,18 +852,28 @@ void test_directory_batches() {
     }
 }
 
-// 利用 tmpfs 首次写回需要分配页索引这一点，令淘汰失败，再让后台重试成功。
-void test_writeback_history(const char* path) {
+void fail_tmpfs_eviction() {
+    // tmpfs 首次写回必须为页索引分配内存。
+    auto& fault = sched::current()->heap_fault;
+    fault.remaining = 1;
+    page_cache::shrink_lru(0);
+    KASSERT(!fault.remaining, "writeback failure was not exercised");
+}
+
+void fail_minifs_eviction() {
+    drivers::virtio_blk::set_crash_after_writes(1);
+    page_cache::shrink_lru(0);
+    drivers::virtio_blk::clear_crash_injection();
+}
+
+void test_writeback_history(const char* path, void (*fail_eviction)()) {
     page_cache::shrink_lru(0);
     TestFile writer(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
     TestFile observer(open(path));
     KASSERT(writer && observer, "open writeback observers");
     const auto bytes = write(writer.get(), "B", 1);
     KASSERT(bytes == 1, "seed dirty page");
-    auto& fault = sched::current()->heap_fault;
-    fault.remaining = 1;
-    page_cache::shrink_lru(0);
-    KASSERT(!fault.remaining, "writeback failure was not exercised");
+    fail_eviction();
     TestFile later(open(path));
     KASSERT(later, "open after writeback failure");
     const auto retried = page_cache::shrink_lru(0);
@@ -997,7 +1018,8 @@ void test_syscall_read_error() {
     KASSERT(invalid_output < 0 && opened->offset == 0, "failed user copy consumed a file byte");
     const auto rejected = proc::syscall::detail::read_file(task, 0, 0, 1);
     KASSERT(rejected == -1, "console consumed input before validating the output page");
-    page_cache::invalidate_inode(opened->inode);
+    const auto dropped = page_cache::invalidate_inode(opened->inode);
+    KASSERT(dropped, "expected cold cache");
 }
 }  // namespace
 
@@ -1022,8 +1044,9 @@ void check_filesystems() {
     test_growth_rollback();
     lib::kprintf("[storage] directory I/O, last close and index retry: PASS\n");
     test_dirty_retry();
-    test_writeback_history("/tmp/wb-history");
-    test_writeback_history("/overlay/wb-history");
+    test_writeback_history("/tmp/wb-history", fail_tmpfs_eviction);
+    test_writeback_history("/overlay/wb-history", fail_tmpfs_eviction);
+    test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_tmpfs_limits();
     test_vfs_limits();
@@ -1406,7 +1429,8 @@ void check_filesystems() {
 
         // Evict file pages from Page Cache so we test real cold O_DIRECT &
         // sequential readahead!
-        page_cache::invalidate_inode(ino);
+        const auto dropped = page_cache::invalidate_inode(ino);
+        KASSERT(dropped, "expected cold cache");
 
         // 1. O_DIRECT read must bypass Page Cache completely (0 cache
         // hits/misses added!)

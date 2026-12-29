@@ -46,7 +46,8 @@ void write_two_pages(const char* path) {
     KASSERT(written == 1, "跨页复制源写入失败");
     const auto synced = fs::fsync(file);
     KASSERT(synced, "跨页复制源同步失败");
-    fs::page_cache::invalidate_inode(file->inode);
+    const auto dropped = fs::page_cache::invalidate_inode(file->inode);
+    KASSERT(dropped, "expected cold cache");
     fs::close(file);
 }
 
@@ -132,7 +133,8 @@ void test_append_checkpoint() {
         KASSERT(!fs::journal::pending(), "sync did not complete checkpoint");
         auto* const file = fs::open(MINIOS_SHELL_TEST_APPEND_PATH);
         KASSERT(file, "pending append lost its target");
-        fs::page_cache::invalidate_inode(file->inode);
+        const auto dropped = fs::page_cache::invalidate_inode(file->inode);
+        KASSERT(dropped, "expected cold cache");
         char bytes[sizeof(MINIOS_SHELL_TEST_APPEND_EXPECTED)]{};
         const auto count = fs::read(file, bytes, sizeof(bytes));
         fs::close(file);
@@ -161,7 +163,8 @@ void test_copy_write_failure() {
         drivers::virtio_blk::clear_crash_injection();
         auto* const file = fs::open(MINIOS_SHELL_TEST_DISK_PATH);
         KASSERT(file, "旧目标丢失");
-        fs::page_cache::invalidate_inode(file->inode);
+        const auto dropped = fs::page_cache::invalidate_inode(file->inode);
+        KASSERT(dropped, "expected cold cache");
         fs::close(file);
         check_old_target(MINIOS_SHELL_TEST_DISK_PATH);
         MiniFsStats after{};
@@ -172,7 +175,8 @@ void test_copy_write_failure() {
     run_fixture("cp /tmp/copy_large /mnt/copy_target");
     auto* const copied = fs::open(MINIOS_SHELL_TEST_DISK_PATH);
     KASSERT(copied, "跨页重试失败");
-    fs::page_cache::invalidate_inode(copied->inode);
+    const auto dropped = fs::page_cache::invalidate_inode(copied->inode);
+    KASSERT(dropped, "expected cold cache");
     KASSERT(copied->inode->size == mm::MINIOS_MM_PAGE_SIZE_BYTES + 1, "跨页复制目标长度错误");
     copied->offset = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     u8 value{};

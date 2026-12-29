@@ -316,7 +316,7 @@ bool tmp_truncate(Inode* ino, u64 new_size) {
         d->index = nullptr;
     }
     ino->size = new_size;
-    page_cache::invalidate_inode(ino);
+    page_cache::discard_inode(ino);
     return true;
 }
 
@@ -352,7 +352,7 @@ abi::PublishResult tmp_replace(Inode* target, Inode* stage) {
     current->index = pending->index;
     pending->index = previous;
     target->size = stage->size;
-    page_cache::invalidate_inode(target);
+    page_cache::discard_inode(target);
     return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
 }
 

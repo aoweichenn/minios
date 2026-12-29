@@ -408,7 +408,7 @@ void inode_put_ref(Inode* inode) {
         return;
     }
     if (inode->anonymous) {
-        page_cache::invalidate_inode(inode);
+        page_cache::discard_inode(inode);
         delete inode;
         return;
     }

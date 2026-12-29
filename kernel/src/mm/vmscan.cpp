@@ -9,6 +9,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/detail/rle.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
 #include <mm/sv39.hpp>
@@ -21,7 +22,6 @@ namespace mm::vmscan {
 
 namespace {
 
-constexpr usize MINIOS_MM_RLE_RUN_LIMIT = 255;
 constexpr i32 MINIOS_MM_OOM_IMMUNE_SCORE = -1000;
 constexpr usize MINIOS_MM_RMAP_HASH_BUCKETS = 128;
 constexpr usize MINIOS_MM_SWAP_SLOT_LIMIT = 4096;
@@ -43,14 +43,22 @@ struct TrackedPage {
     lib::ListHead rmap_list{};
 };
 
+enum class SlotState : u8 {
+    MINIOS_MM_SWAP_FREE_STATE,
+    MINIOS_MM_SWAP_RESERVED_STATE,
+    MINIOS_MM_SWAP_COMPRESSED_STATE,
+    MINIOS_MM_SWAP_RAW_STATE
+};
+using enum SlotState;
 struct SwapSlot {
-    bool in_use = false;
-    bool compressed = false;
+    SlotState state = MINIOS_MM_SWAP_FREE_STATE;
     u32 refcount = 0;
     u16 comp_len = 0;
-    i16 raw_frame_idx = -1;
+    u16 raw_frame_idx = 0;
     u8* comp_buf = nullptr;
 };
+static_assert(MINIOS_MM_SWAP_RESERVED_FRAMES <= UINT16_MAX);
+static_assert(MINIOS_MM_ZSWAP_LIMIT_BYTES <= UINT16_MAX);
 
 sync::IrqSpinLock g_vmscan_lock;
 lib::ListHead g_active_lru;
@@ -122,49 +130,8 @@ void unlink_tracked_locked(TrackedPage* tp) {
     }
 }
 
-// Simple fast byte-run RLE compressor for zswap:
-// Format: pairs of [count (1..255), value]. Returns compressed length, or 0 if
-// output would exceed `max_out`.
-usize rle_compress(const u8* src, usize src_len, u8* dst, usize max_out) {
-    usize out = 0;
-    usize i = 0;
-    while (i < src_len) {
-        u8 val = src[i];
-        usize run = 1;
-        while (run < src_len - i && run < MINIOS_MM_RLE_RUN_LIMIT) {
-            if (src[i + run] != val) {
-                break;
-            }
-            ++run;
-        }
-        if (out + 2 > max_out) {
-            return 0;  // Incompressible -> fallback to raw swap frame
-        }
-        dst[out++] = static_cast<u8>(run);
-        dst[out++] = val;
-        i += run;
-    }
-    return out;
-}
-
-bool rle_decompress(const u8* src, usize src_len, u8* dst, usize dst_len) {
-    usize out = 0;
-    usize i = 0;
-    while (i + 1 < src_len) {
-        usize run = src[i];
-        u8 val = src[i + 1];
-        i += 2;
-        if (out + run > dst_len) {
-            return false;
-        }
-        memset(dst + out, val, run);
-        out += run;
-    }
-    return out == dst_len;
-}
-
 void free_slot_storage_locked(SwapSlot& slot) {
-    if (slot.compressed && slot.comp_buf) {
+    if (slot.state == MINIOS_MM_SWAP_COMPRESSED_STATE) {
         slub::kfree(slot.comp_buf);
         slot.comp_buf = nullptr;
         if (g_zswap_compressed_pages > 0) {
@@ -174,14 +141,10 @@ void free_slot_storage_locked(SwapSlot& slot) {
             g_zswap_stored_bytes -= slot.comp_len;
         }
     }
-    if (slot.raw_frame_idx >= 0 && slot.raw_frame_idx < static_cast<i16>(MINIOS_MM_SWAP_RESERVED_FRAMES)) {
+    if (slot.state == MINIOS_MM_SWAP_RAW_STATE) {
         g_raw_frame_used[slot.raw_frame_idx] = false;
-        slot.raw_frame_idx = -1;
     }
-    slot.compressed = false;
-    slot.comp_len = 0;
-    slot.in_use = false;
-    slot.refcount = 0;
+    slot = {};
     if (g_swap_used_slots > 0) {
         --g_swap_used_slots;
     }
@@ -378,9 +341,9 @@ i64 swap_alloc_slot() {
     sync::IrqLockGuard g(g_swap_lock);
     for (usize offset = 0; offset < MINIOS_MM_SWAP_SLOT_LIMIT; ++offset) {
         const auto i = (g_next_slot + offset) % MINIOS_MM_SWAP_SLOT_LIMIT;
-        if (!g_swap_slots[i].in_use) {
+        if (g_swap_slots[i].state == MINIOS_MM_SWAP_FREE_STATE) {
             g_swap_slots[i] = SwapSlot{};
-            g_swap_slots[i].in_use = true;
+            g_swap_slots[i].state = MINIOS_MM_SWAP_RESERVED_STATE;
             g_swap_slots[i].refcount = 1;
             ++g_swap_used_slots;
             g_next_slot = (i + 1) % MINIOS_MM_SWAP_SLOT_LIMIT;
@@ -395,7 +358,7 @@ void swap_dup_slot(u64 slot) {
         return;
     }
     sync::IrqLockGuard g(g_swap_lock);
-    if (g_swap_slots[slot].in_use) {
+    if (g_swap_slots[slot].state != MINIOS_MM_SWAP_FREE_STATE) {
         ++g_swap_slots[slot].refcount;
     }
 }
@@ -406,7 +369,7 @@ void swap_free_slot(u64 slot) {
     }
     sync::IrqLockGuard g(g_swap_lock);
     SwapSlot& s = g_swap_slots[slot];
-    if (!s.in_use) {
+    if (s.state == MINIOS_MM_SWAP_FREE_STATE) {
         return;
     }
     if (s.refcount > 1) {
@@ -423,8 +386,8 @@ bool swap_write(u64 slot, paddr_t src_pa) {
 
     // Attempt RLE zswap compression into a small stack buffer (<= 1024 B)
     u8 comp_tmp[MINIOS_MM_ZSWAP_LIMIT_BYTES];
-    usize clen =
-        rle_compress(arch::direct_ptr<const u8>(src_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES, comp_tmp, sizeof(comp_tmp));
+    usize clen = detail::rle_compress(arch::direct_ptr<const u8>(src_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES, comp_tmp,
+                                      sizeof(comp_tmp));
 
     u8* heap_comp = nullptr;
     if (clen > 0) {
@@ -436,7 +399,7 @@ bool swap_write(u64 slot, paddr_t src_pa) {
 
     sync::IrqLockGuard g(g_swap_lock);
     SwapSlot& s = g_swap_slots[slot];
-    if (!s.in_use) {
+    if (s.state != MINIOS_MM_SWAP_RESERVED_STATE) {
         if (heap_comp) {
             slub::kfree(heap_comp);
         }
@@ -444,10 +407,10 @@ bool swap_write(u64 slot, paddr_t src_pa) {
     }
 
     if (heap_comp != nullptr) {
-        s.compressed = true;
+        s.state = MINIOS_MM_SWAP_COMPRESSED_STATE;
         s.comp_len = static_cast<u16>(clen);
         s.comp_buf = heap_comp;
-        s.raw_frame_idx = -1;
+
         ++g_zswap_compressed_pages;
         ++g_zswap_total_compressed;
         g_zswap_stored_bytes += clen;
@@ -458,8 +421,8 @@ bool swap_write(u64 slot, paddr_t src_pa) {
     for (usize i = 0; i < MINIOS_MM_SWAP_RESERVED_FRAMES; ++i) {
         if (!g_raw_frame_used[i] && g_raw_swap_frames[i] != 0) {
             g_raw_frame_used[i] = true;
-            s.compressed = false;
-            s.raw_frame_idx = static_cast<i16>(i);
+            s.state = MINIOS_MM_SWAP_RAW_STATE;
+            s.raw_frame_idx = static_cast<u16>(i);
             memcpy(arch::direct_ptr<void>(g_raw_swap_frames[i]), arch::direct_ptr<const void>(src_pa),
                    mm::MINIOS_MM_PAGE_SIZE_BYTES);
             return true;
@@ -475,14 +438,15 @@ bool swap_read(u64 slot, paddr_t dst_pa) {
 
     sync::IrqLockGuard g(g_swap_lock);
     SwapSlot& s = g_swap_slots[slot];
-    if (!s.in_use) {
+    if (s.state == MINIOS_MM_SWAP_FREE_STATE) {
         return false;
     }
 
-    if (s.compressed && s.comp_buf != nullptr) {
-        return rle_decompress(s.comp_buf, s.comp_len, arch::direct_ptr<u8>(dst_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    if (s.state == MINIOS_MM_SWAP_COMPRESSED_STATE) {
+        return detail::rle_decompress(s.comp_buf, s.comp_len, arch::direct_ptr<u8>(dst_pa),
+                                      mm::MINIOS_MM_PAGE_SIZE_BYTES);
     }
-    if (s.raw_frame_idx >= 0 && s.raw_frame_idx < static_cast<i16>(MINIOS_MM_SWAP_RESERVED_FRAMES)) {
+    if (s.state == MINIOS_MM_SWAP_RAW_STATE) {
         memcpy(arch::direct_ptr<void>(dst_pa), arch::direct_ptr<const void>(g_raw_swap_frames[s.raw_frame_idx]),
                mm::MINIOS_MM_PAGE_SIZE_BYTES);
         return true;

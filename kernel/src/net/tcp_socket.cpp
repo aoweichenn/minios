@@ -23,6 +23,8 @@ constexpr u8 MINIOS_NET_TCP_RST_MASK = 0x04;
 constexpr u8 MINIOS_NET_TCP_PSH_MASK = 0x08;
 constexpr u8 MINIOS_NET_TCP_ACK_MASK = 0x10;
 
+constexpr u32 MINIOS_NET_TCP_WINDOW_LIMIT = 65536;
+constexpr u32 MINIOS_NET_TCP_DUP_ACK_THRESHOLD = 3;
 constexpr u32 MINIOS_NET_TCP_MSS_BYTES = 1460;
 constexpr u64 MINIOS_NET_TCP_INITIAL_RTO_TICKS = 20;  // 200 ms initial RTO (fast recovery on LAN/SLIRP)
 constexpr u64 MINIOS_NET_TCP_MAX_RTO_TICKS = 300;     // 3 s cap
@@ -230,6 +232,65 @@ lib::Atomic<u64> g_tcp_bad_csum{0};
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
 lib::Atomic<bool> g_drop_next_tx_data{false};
 #endif
+
+constexpr bool accepts_segment(TcpState state) {
+    using enum TcpState;
+    switch (state) {
+        case MINIOS_NET_TCP_ESTABLISHED_STATE: {
+            [[fallthrough]];
+        }
+        case MINIOS_NET_TCP_FIN_WAIT1_STATE: {
+            [[fallthrough]];
+        }
+        case MINIOS_NET_TCP_FIN_WAIT2_STATE: {
+            [[fallthrough]];
+        }
+        case MINIOS_NET_TCP_CLOSE_WAIT_STATE: {
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
+bool duplicate_ack_locked(const Socket& socket, u32 ack, usize payload_bytes, u8 flags) {
+    if (ack != socket.snd_una || payload_bytes != 0) {
+        return false;
+    }
+    if (flags & (MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_FIN_MASK)) {
+        return false;
+    }
+    return !socket.retrans_queue.empty();
+}
+
+void advance_ack_locked(Socket& socket, u32 ack) {
+    socket.snd_una = ack;
+    socket.dup_ack_cnt = 0;
+    socket.rto_ticks = MINIOS_NET_TCP_INITIAL_RTO_TICKS;
+
+    while (!socket.retrans_queue.empty()) {
+        auto* seg = lib::container_of(socket.retrans_queue.next, &TcpRetransSeg::link);
+        if (seq_le(seg->seq + seg->seq_len, socket.snd_una)) {
+            seg->link.unlink();
+            delete seg;
+        } else {
+            break;
+        }
+    }
+
+    // Reno Slow Start / Congestion Avoidance
+    if (socket.cwnd < socket.ssthresh) {
+        socket.cwnd += MINIOS_NET_TCP_MSS_BYTES;
+    } else {
+        u32 inc = (MINIOS_NET_TCP_MSS_BYTES * MINIOS_NET_TCP_MSS_BYTES) /
+                  (socket.cwnd ? socket.cwnd : MINIOS_NET_TCP_MSS_BYTES);
+        socket.cwnd += (inc > 0 ? inc : 1);
+    }
+    if (socket.cwnd > MINIOS_NET_TCP_WINDOW_LIMIT) {
+        socket.cwnd = MINIOS_NET_TCP_WINDOW_LIMIT;
+    }
+}
 
 void sock_get(Socket* s) {
     if (s) {
@@ -516,8 +577,9 @@ void sock_fops_close(fs::File* f) {
     }
     f->priv = nullptr;
 
-    if (s->type == MINIOS_NET_SOCKET_STREAM_TYPE && (s->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
-                                                     s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE)) {
+    const auto connected = s->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
+                           s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE;
+    if (s->type == MINIOS_NET_SOCKET_STREAM_TYPE && connected) {
         u32 peer_ip = s->peer.ip;
         u16 lport = s->local.port;
         u16 rport = s->peer.port;
@@ -645,13 +707,16 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
             if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
                 continue;
             }
-            if (s->local.port == dport && s->peer.port == sport && s->peer.ip == src_ip &&
-                s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
+            if (s->local.port != dport) {
+                continue;
+            }
+            const auto matches_peer = s->peer.port == sport && s->peer.ip == src_ip;
+            if (matches_peer && s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
                 exact = s;
                 sock_get(exact);
                 break;
             }
-            if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE && s->local.port == dport && !listener) {
+            if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE && !listener) {
                 listener = s;
             }
         }
@@ -661,7 +726,9 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     }
 
     // 2. Passive open (SYN received on LISTEN socket)
-    if (!exact && listener && (flags & MINIOS_NET_TCP_SYN_MASK) && !(flags & MINIOS_NET_TCP_ACK_MASK)) {
+    const auto passive_open = !exact && listener;
+    const auto initial_syn = (flags & (MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK)) == MINIOS_NET_TCP_SYN_MASK;
+    if (passive_open && initial_syn) {
         auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
         if (!child) {
             sock_put(listener);
@@ -770,48 +837,19 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                 wake_events |= fs::MINIOS_FS_POLL_OUT_MASK;
             }
 
-            if (exact->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE ||
-                exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT1_STATE ||
-                exact->tcp_state == TcpState::MINIOS_NET_TCP_FIN_WAIT2_STATE ||
-                exact->tcp_state == TcpState::MINIOS_NET_TCP_CLOSE_WAIT_STATE) {
+            if (accepts_segment(exact->tcp_state)) {
                 // --- 1. Cumulative ACK processing + Retrans Queue pruning + Reno CC ---
                 if (flags & MINIOS_NET_TCP_ACK_MASK) {
                     if (seq_gt(ack, exact->snd_una)) {
-                        exact->snd_una = ack;
-                        exact->dup_ack_cnt = 0;
-                        exact->rto_ticks = MINIOS_NET_TCP_INITIAL_RTO_TICKS;
-
-                        while (!exact->retrans_queue.empty()) {
-                            auto* seg = lib::container_of(exact->retrans_queue.next, &TcpRetransSeg::link);
-                            if (seq_le(seg->seq + seg->seq_len, exact->snd_una)) {
-                                seg->link.unlink();
-                                delete seg;
-                            } else {
-                                break;
-                            }
-                        }
-
-                        // Reno Slow Start / Congestion Avoidance
-                        if (exact->cwnd < exact->ssthresh) {
-                            exact->cwnd += MINIOS_NET_TCP_MSS_BYTES;
-                        } else {
-                            u32 inc = (MINIOS_NET_TCP_MSS_BYTES * MINIOS_NET_TCP_MSS_BYTES) /
-                                      (exact->cwnd ? exact->cwnd : MINIOS_NET_TCP_MSS_BYTES);
-                            exact->cwnd += (inc > 0 ? inc : 1);
-                        }
-                        if (exact->cwnd > 65536) {
-                            exact->cwnd = 65536;
-                        }
-                    } else if (ack == exact->snd_una && skb->len() == 0 &&
-                               !(flags & (MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_FIN_MASK)) &&
-                               !exact->retrans_queue.empty()) {
+                        advance_ack_locked(*exact, ack);
+                    } else if (duplicate_ack_locked(*exact, ack, skb->len(), flags)) {
                         // Duplicate ACK -> Fast Retransmit on 3rd dup ACK!
                         ++exact->dup_ack_cnt;
-                        if (exact->dup_ack_cnt == 3) {
+                        if (exact->dup_ack_cnt == MINIOS_NET_TCP_DUP_ACK_THRESHOLD) {
                             exact->ssthresh = (exact->cwnd / 2 > 2 * MINIOS_NET_TCP_MSS_BYTES)
                                                   ? (exact->cwnd / 2)
                                                   : (2 * MINIOS_NET_TCP_MSS_BYTES);
-                            exact->cwnd = exact->ssthresh + 3 * MINIOS_NET_TCP_MSS_BYTES;
+                            exact->cwnd = exact->ssthresh + MINIOS_NET_TCP_DUP_ACK_THRESHOLD * MINIOS_NET_TCP_MSS_BYTES;
 
                             auto* head = lib::container_of(exact->retrans_queue.next, &TcpRetransSeg::link);
                             head->sent_tick = arch::timer::ticks();
@@ -867,7 +905,8 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                     exact->fin_rcvd = true;
                     exact->fin_seq = seq + payload_len;
                 }
-                if (exact->fin_rcvd && !exact->fin_delivered && exact->rcv_nxt == exact->fin_seq) {
+                const auto fin_pending = exact->fin_rcvd && !exact->fin_delivered;
+                if (fin_pending && exact->rcv_nxt == exact->fin_seq) {
                     exact->fin_delivered = true;
                     exact->rcv_nxt += 1;
                     exact->peer_closed = true;

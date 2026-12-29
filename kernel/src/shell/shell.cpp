@@ -1,4 +1,5 @@
 #include <abi/command.hpp>
+#include <abi/number.hpp>
 #include <abi/path.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
@@ -359,9 +360,9 @@ void handle_tab_complete(bool show_all_on_tie) {
 // Tokenizer (supports 'single quotes', "double quotes", >, >> redirection)
 // ===========================================================================
 
-using command::parse_ipv4;
-using command::parse_uint;
 using command::ParsedCmd;
+using numbers::parse_ipv4;
+using numbers::parse_uint;
 
 // ===========================================================================
 // Built-in Linux-style Commands

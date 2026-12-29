@@ -217,7 +217,11 @@ void ipv4_input(SkBuff* skb) {
     auto* ip = reinterpret_cast<const Ipv4Hdr*>(skb->data);
     usize ihl = static_cast<usize>(ip->ver_ihl & 0x0FU) * 4ULL;
     u16 total_len = ntohs(ip->total_len);
-    if (ihl < sizeof(Ipv4Hdr) || total_len < ihl || total_len > skb->len()) {
+    if (ihl < sizeof(Ipv4Hdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (total_len < ihl || total_len > skb->len()) {
         SkBuff::free(skb);
         return;
     }

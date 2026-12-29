@@ -1156,7 +1156,9 @@ bool mini_unlink(Inode* dir, const char* name, Inode* target) {
     if (!loaded || di.ino != number) {
         return false;
     }
-    if (di.type != static_cast<u8>(target->type) || !di.nlink) {
+    // v3 没有硬链接。拒绝不支持的计数，避免一次删除释放其他名字引用的块。
+    const auto expected_links = target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? 2U : 1U;
+    if (di.type != static_cast<u8>(target->type) || di.nlink != expected_links) {
         return false;
     }
     const auto detachable = detachable_locked(di);
@@ -1231,6 +1233,50 @@ bool reclaim_unlinked_locked(u32 number) {
     }
     const auto outcome = tx.commit();
     return outcome != MINIOS_FS_MINIFS_COMMIT_ABORTED;
+}
+
+// 挂载期间还没有并发读写。先回放日志，再按分配位扫描，跳过惰性初始化的组。
+// g_copy_buf 保留位图快照，回收事务只改动当前编号，不改变待检查的其他位。
+bool recover_group_orphans(u32 group, u32& recovered) {
+    const auto& desc = g_gdt[group];
+    if (desc.flags & MINIOS_FS_MINIFS_GROUP_INODE_UNINIT_MASK) {
+        return true;
+    }
+    const auto loaded = read_meta_blk(desc.inode_bitmap_blk, g_copy_buf);
+    if (!loaded) {
+        return false;
+    }
+    for (u32 index = 0; index < g_sb_disk.inodes_per_group; ++index) {
+        if (!(g_copy_buf[index / 8] & (1U << (index % 8)))) {
+            continue;
+        }
+        const auto number = group * g_sb_disk.inodes_per_group + index + 1;
+        DiskInode di{};
+        const auto found = read_disk_inode_locked(number, di);
+        if (!found || di.ino != number) {
+            return false;
+        }
+        if (di.nlink) {
+            continue;
+        }
+        if (number == g_sb_disk.root_ino) {
+            return false;
+        }
+        const auto type = static_cast<InodeType>(di.type);
+        if (type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE && type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            return false;
+        }
+        const auto empty_or_file = detachable_locked(di);
+        if (!empty_or_file) {
+            return false;
+        }
+        const auto freed = reclaim_unlinked_locked(number);
+        if (!freed || journal::pending()) {
+            return false;
+        }
+        ++recovered;
+    }
+    return true;
 }
 
 void retry_reclaim_locked() {
@@ -1677,6 +1723,16 @@ static Superblock* mount_minifs(bool format_if_needed) {
 
     if (root_ino->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return nullptr;
+    }
+    u32 recovered = 0;
+    for (u32 group = 0; group < g_sb_disk.num_groups; ++group) {
+        const auto checked = recover_group_orphans(group, recovered);
+        if (!checked) {
+            return nullptr;
+        }
+    }
+    if (recovered) {
+        lib::kprintf("[minifs] Reclaimed %u unlinked inodes after replay\n", recovered);
     }
     auto* root_d = new Dentry();
     if (!root_d) {

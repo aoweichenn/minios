@@ -6,6 +6,52 @@ import subprocess
 import zlib
 
 
+def install_orphan(image, block_bytes, superblock):
+    """模拟 unlink 已提交、最后一个句柄还未关闭的 v3 普通文件。"""
+    gdt = struct.unpack_from("<Q", superblock, 40)[0] * block_bytes
+    image.seek(gdt)
+    group = image.read(64)
+    blocks, inodes, table, data = struct.unpack_from("<4Q", group)
+    capacity, free_blocks, free_inodes, _, initialized = struct.unpack_from("<5I", group, 32)
+
+    def reserve(bitmap, limit):
+        image.seek(bitmap * block_bytes)
+        bits = image.read(block_bytes)
+        for index in reversed(range(limit)):
+            offset, bit = divmod(index, 8)
+            mask = 1 << bit
+            if not bits[offset] & mask:
+                position = bitmap * block_bytes + offset
+                image.seek(position)
+                image.write(bytes([bits[offset] | mask]))
+                return index, position, mask
+        raise RuntimeError("测试镜像没有空闲槽位")
+
+    slot, *inode_bit = reserve(inodes, initialized * (block_bytes // 128))
+    block, *data_bit = reserve(blocks, capacity)
+    image.seek(gdt + 36)
+    image.write(struct.pack("<II", free_blocks - 1, free_inodes - 1))
+    inode_position = table * block_bytes + slot * 128
+    inode = bytearray(128)
+    struct.pack_into("<IB11xQ", inode, 0, slot + 1, 1, block_bytes)
+    struct.pack_into("<4H", inode, 48, 0xF30A, 1, 4, 0)
+    struct.pack_into("<IHHQ", inode, 64, 0, 1, 0, data + block)
+    image.seek(inode_position)
+    image.write(inode)
+
+    def verify(rebooted):
+        for position, mask in (inode_bit, data_bit):
+            rebooted.seek(position)
+            if rebooted.read(1)[0] & mask:
+                raise RuntimeError("重启后孤儿 inode 或其数据块仍被占用")
+        rebooted.seek(inode_position + 4)
+        if any(rebooted.read(124)):
+            raise RuntimeError("孤儿 inode 槽位未清空")
+        print("[OK] orphan inode and data block reclaimed after reboot")
+
+    return verify
+
+
 def prepare_recovery(disk, command, timeout_sec):
     """仅在临时盘写入已提交但尚未写回的 WAL，再次开机后核对目标块。"""
     block_bytes = 4096
@@ -13,6 +59,7 @@ def prepare_recovery(disk, command, timeout_sec):
         page = bytearray(image.read(block_bytes))
         page[-8:] = b"wal-test"
         _, _, seq = struct.unpack("<IIQ", image.read(16))
+        verify_orphan = install_orphan(image, block_bytes, page)
         header = struct.pack("<IIQ16Q", 0x54584844, 1, seq, *([0] * 16))
         commit = struct.pack("<IIQII", 0x5458434D, zlib.crc32(header + page), seq, 1, 0)
         image.seek(2 * block_bytes)
@@ -25,6 +72,7 @@ def prepare_recovery(disk, command, timeout_sec):
             image.seek(2 * block_bytes)
             if any(image.read(block_bytes)):
                 raise RuntimeError("成功重放后日志头未清空")
+            verify_orphan(image)
         print("[OK] WAL replayed after reboot")
         # 只调整 v3 超级块的组数。声明的容量与组数必须对应，拒绝时不改盘。
         group_count_offset = struct.calcsize("<IIQQIII")

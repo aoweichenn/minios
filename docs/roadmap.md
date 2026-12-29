@@ -47,7 +47,7 @@
   - **实现内容**：等待队列 (`wait_queue_head`)、匿名 `pipe`、`poll_table` 回调机制、红黑树 + 就绪双链表实现 `epoll_create` / `epoll_ctl` / `epoll_wait`（同时支持水平触发 LT 与边缘触发 ET），在真实 TCP Socket 上跑多连接高并发压测。
   - **对应 Linux 源码**：`fs/eventpoll.c`、`fs/pipe.c`、`kernel/sched/wait.c`。
 - [x] **Phase 9：现代零拷贝异步 I/O — 简化版 `io_uring` + 综合收官**
-  - **实现内容**：用户/内核共享 `mmap` 环形队列 Submission Queue (SQ) 与 Completion Queue (CQ)、SPSC 无锁原子内存序、批量异步文件读写与 Socket 收发；最小交互式 Shell 与 `ps`/`free`/`ping`/`ls`/`cat` 串联演示。
+  - **实现内容**：内核提交队列 SQ 和完成队列 CQ 支持多生产者与多消费者、批量异步文件读写和 Socket 收发。交互式 Shell 与 `ps`/`free`/`ping`/`ls`/`cat` 串联演示。
   - **对应 Linux 源码**：`io_uring/io_uring.c`、`io_uring/rw.c`、`io_uring/net.c`。
 
 ---
@@ -80,13 +80,13 @@
 - [x] **C2. MCS 队列自旋锁 + `percpu_counter` + 无锁 MPMC Ring + 多核争用 Benchmark**（前置：Phase 3 | 对标 `kernel/locking/qspinlock.c`, `lib/percpu_counter.c`）
   - 64B 缓存行对齐 `sync::McsSpinLock` 本地自旋队列锁、Vyukov 有界无锁 `sync::MpmcRing`（显式 C++20 `Acquire`/`Release` 内存序）与多核实测对比（`kernel/include/sync/mcs_lock.hpp`, `mpmc_ring.hpp`, `kernel/src/arch/riscv64/smp.cpp`）。
 - [x] **C3. 容器机制演示内核原理：PID/Mount Namespace + 迷你 Cgroup v2 + OverlayFS**（前置：Phase 4 + 6A | 对标 `kernel/nsproxy.c`, `kernel/cgroup/`）
-  - `PidNamespace`（容器内 `ns_pid = 1` vs 宿主机全局 PID）、`MountNamespace` (`/overlay` 独立可写层)、`Cgroup` v2 (`memory.max` + `cpu.max` 强制限额)、`/proc/cgroups` 与 U-Mode Shell `run_container` 命令（`kernel/src/proc/container.cpp`）。
+  - `PidNamespace`（容器内 `ns_pid = 1` vs 宿主机全局 PID）、`MountNamespace` (`/overlay` 独立可写层)、独立回环网络、`Cgroup` v2 (`memory.max` + `cpu.max` 强制限额)、`/proc/cgroups` 与 U-Mode Shell `run_container` 命令（`kernel/src/proc/container.cpp`）。
 
 ### 专题 D：网络协议栈、零拷贝与现代可观测性深水区
 - [x] **D1. TCP 拥塞控制（慢启动/Reno + RTO/OOO）+ `sendfile()` 零拷贝发送 + 公网 DNS/HTTP**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
   - TCP 可靠传输子集（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 绕过用户缓冲区的 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns.cpp`, `dns_wire.cpp`, `http.cpp`, `kernel/src/fs/epoll.cpp`）。
 - [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 减少提交系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
-  - 共享无锁 SQ/CQ 环、`IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 减少提交系统调用内核轮询线程、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
+  - 内核 SQ/CQ 环通过短临界区保护领取与发布，支持 `IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 后台轮询、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
 - [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`, `kernel/trace/bpf_trace.c`）
   - 静态 DAG 安全验证器（拒绝循环/未初始化寄存器）+ 延迟直方图 BPF Map + 动态挂载到 `VfsRead` 等内核 Tracepoint 实时采集（`kernel/src/bpf/minibpf.cpp`, `kernel/src/fs/vfs.cpp`）。
 
@@ -96,7 +96,7 @@
 
 ## 教材中的配套实验
 
-本节的文件位置以原版标签为准。第 11 章用 `kernel/io/io_uring.cpp` 检查环容量、链接和取消。第 18 章另用 Linux 用户程序验证映射环与系统调用。
+本节按原版教材标签记录文件位置和实验结果。当前实现的变更与复测见[修复记录](review-c191b2c-fixes.md)。第 11 章用 `kernel/io/io_uring.cpp` 检查环容量、链接和取消。第 18 章另用 Linux 用户程序验证映射环与系统调用。
 
 ### 教材专题 C　调度、同步与容器原理
 

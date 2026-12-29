@@ -15,12 +15,13 @@ make -s -j6 test-linux
 - `test-all` 离线运行，包括原始汇编程序在 minios 上的自检。`-s` 省去构建命令回显，`-j6` 允许同时运行 6 个构建任务。
 - `prepare-linux` 只在缺少缓存时从清华镜像下载 Alpine 3.22 riscv64 的 `musl-dev-1.2.5-r13.apk`、`busybox-static-1.37.0-r24.apk` 和 `linux-lts-6.12.123-r0.apk`。[准备脚本](../scripts/prepare_linux.py)核对固定的 SHA-256，只提取指定的头文件、启动文件、库、BusyBox 和内核。缓存默认位于 `~/.cache/minios/rv64-alpine-3.22`。不会把外部二进制加入仓库。
 - 如果镜像已轮换版本，用 `make prepare-linux LINUX_PACKAGES=/path/to/apks` 指向包含上述三个原版 APK 的目录。另选解包路径时，准备和运行都传 `LINUX_ROOT=/path/to/root`。已有解包目录视为用户提供的可信输入。`LLVM_BIN` 可指定 LLVM 的可执行文件目录，`QEMU` 可指定模拟器路径。
-- `test-linux` 本身不访问网络。[Python 驱动](../scripts/test_linux.py)把三份静态 ELF 的 SHA-256 打到终端。它先把程序装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对案例名称、顺序、换行和退出码，串口的回车符会统一去除。详见 `build/linux/linux.log` 与 `build/linux/minios.log`。
+- `test-linux` 本身不访问网络。[Python 驱动](../scripts/test_linux.py)把三份静态 ELF 的 SHA-256 打到终端。它先把程序装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对案例名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
 
 | 程序 | 期望输出，均含末尾换行 | 退出码 | 可以发现的问题 |
 | --- | --- | --- | --- |
 | `/raw` | `raw-rv64` | 37 | 栈顶参数、寄存器保存、系统调用和退出状态 |
-| `/musl` | `static-musl` | 0 | 辅助向量、`ENOENT`、软限制提至 2,048、复制到 1,024 号描述符、跨 64 KiB 的 `writev`、读写位置和追加 |
+| `/musl` | `static-musl` | 0 | 辅助向量、`ENOENT`、软限制提至 2,048、复制到 1,024 号描述符、跨 64 KiB 的 `writev`、读写位置、创建与截断、并发追加、TLS 和线程同步 |
+| `/musl exit-group` | `exit-group` | 23 | 工作线程发起整组退出，唤醒阻塞的组长，父任务只回收一次 |
 | `/busybox echo busybox-echo` | `busybox-echo` | 0 | 参数和标准输出 |
 | `/busybox cat /tmp/abi/input` | `busybox-cat` | 0 | 按绝对路径打开并输出真实文件 |
 | `/busybox ls -1 --color=never /tmp/abi` | `input` | 0 | 文件属性和目录项布局，`-1` 每行一项，`--color=never` 禁用颜色 |
@@ -34,6 +35,17 @@ make -s -j6 test-linux
 2. 用 `O_RDWR | O_APPEND` 重新打开，第一次读取应得到开头的 `a`。读后偏移是 1，此时写入 `d` 应追加到文件末尾。
 3. 只读打开后一次请求 65,539 字节，比较整段数据与最后两个字节。任一步不符，程序返回 8。用 `make -s -j6 test-linux` 可同时检查两个系统的退出码和输出。
 
+### 怎样复核创建与截断
+
+看 `check_create_truncate`。程序先写入 8 字节的 `original`，把文件描述符软上限降至 3，随后尝试带 `O_TRUNC` 打开。标准输入、输出和错误占用了全部名额，因此应收到 `EMFILE`。调回上限后重新读取，8 个字节必须原样保留。再用 `O_RDONLY | O_TRUNC` 成功打开，读取应返回 0，写入应报告 `EBADF`。前一次失败没有截断，后一次成功也没有授予写权限。可在 [FdTable::open_fd](../kernel/src/fs/fd_table.cpp) 观察分配槽位与截断的先后顺序。
+
+### 怎样复核线程和并发追加
+
+1. 从 `check_threads` 开始。每轮创建 4 个线程，重复 4 轮。每个线程有自己的 TID、栈和线程局部存储 TLS，同时共享 PID、地址空间和文件表。一个线程关闭的描述符，在主线程再次关闭应得到 `EBADF`。
+2. 先检查等待值不匹配返回 `EAGAIN`，相对超时返回 `ETIMEDOUT`。随后各线程通过 futex 等待同一个启动标记，在互斥锁保护下分别自增 64 次。每轮合计 256 次。跟读 [wait_word 和 wake_word](../kernel/src/proc/linux_threads.cpp)，留意检查旧值和加入等待队列为何需要同一把锁。
+3. 每个线程用独立的追加描述符写 8 条记录。一条记录由两个 1,025 字节的向量组成，两个向量都填入该线程的标记。每轮读回应有 `4 × 8 × 2,050 = 65,600` 字节，每条记录内部必须是同一标记。只核对总长度无法发现两个写入者交错。内核通过 [FileWriter](../kernel/src/fs/vfs.cpp) 保持一次系统调用的写入次序。
+4. 查看 `clear_tid` 和 `sched::wait_pid`。线程退出时清零注册的用户字并唤醒等待者，最后一个工作线程释放完内核栈后，父进程才可回收组长。每次实验结束还会核对内核任务数。
+
 ## 从入口跟到退出
 
 1. `kernel/src/proc/elf.cpp` 加载 ELF64，记录程序头表。`kernel/src/tests/linux_abi.cpp` 中的 `make_stack` 构造 16 字节对齐的启动栈，依次放置 `argc`、`argv`、空环境和辅助向量。可以对照 [Linux 6.12 的 create_elf_tables](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c)。
@@ -45,10 +57,12 @@ make -s -j6 test-linux
 
 | 接口 | 当前行为与缺口 |
 | --- | --- |
-| `openat`、`newfstatat`、`fstat` | 支持按绝对路径打开已有文件，读写和追加均按访问模式检查。`O_CREAT` 和 `O_TRUNC` 返回 `-EINVAL`，尚无完整相对路径、权限与时间戳语义 |
-| `read`、`sendfile`、`getdents64` | 普通文件读取循环使用 512 字节缓冲区，遇到 EOF、短读或错误时停止，`sendfile` 仅支持向串口输出且未指定偏移，目录每批最多 64 项，目录未变动时可按已返回的项数继续读取 |
-| `write`、`writev`、`ioctl` | 支持普通文件和串口，`writev` 最多接受 1,024 段。读写总量上限为 `0x7ffff000` 字节。标准输出和标准错误共用串口。`ioctl` 返回 `-ENOTTY` |
+| `openat`、`newfstatat`、`fstat` | 绝对路径支持访问模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_APPEND` 和 `O_DIRECTORY`。原生接口截断仍要求可写。未实现完整相对路径、权限与时间戳语义 |
+| `read`、`sendfile` | 普通文件分块读取。遇到错误时先报告已传输字节数。未传输时保留后端提供的错误码。没有细分原因的后端错误统一报告 `EIO`。`sendfile` 仅支持未指定偏移、输出到标准输出或标准错误 |
+| `getdents64`、`lseek` | 第一次枚举建立目录快照，记录按 8 字节对齐。只在成功复制完整记录后推进位置。`SEEK_SET` 回到 0 时丢弃旧快照 |
+| `write`、`writev`、`ioctl` | 普通文件和串口可写。`writev` 最多 1,024 段。总量上限为 `0x7ffff000` 字节。标准输出服从 Shell 重定向，标准错误保留在串口。`ioctl` 返回 `-ENOTTY` |
 | `fcntl`、`prlimit64` | 支持 `F_DUPFD` 和当前进程的 `RLIMIT_NOFILE`，硬限制固定为 65,536 |
-| `brk`、`mmap`、`munmap` | 仅支持课程堆和部分私有匿名映射，缺少动态链接器和完整映射标志 |
-| `set_tid_address`、身份和信号 | 保存清零地址并返回当前 PID，正常退出时尝试写入 0。尚无 futex 唤醒。用户与组 ID 固定为 0。缺少完整信号、线程和作业控制 |
-| 其他调用 | 未实现的编号返回 `-ENOSYS`。当前实验不覆盖外部命令、交互式 Shell、管道或任意 Linux 发行版程序 |
+| `brk`、`mmap`、`mprotect`、`munmap` | 课程堆、部分私有匿名映射、线程栈预留与权限变更。缺少动态链接器和完整映射标志 |
+| `clone`、`gettid`、`set_tid_address`、`exit_group` | 支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
+| `futex`、`rt_sigprocmask` | 对齐的 32 位用户字支持 WAIT 和 WAKE，按地址空间和地址匹配，超时向上取整到时钟节拍。缺少跨进程共享键、PI futex 和完整信号投递 |
+| 其他调用 | 未实现的编号返回 `-ENOSYS`。本实验没有覆盖任意发行版程序、动态链接、完整作业控制和管道组合 |

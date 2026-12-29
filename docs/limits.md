@@ -12,9 +12,9 @@
 | 06 | 路径和名称 | 路径 4,096 字节，单个分量 255 字节 | 对照 [`PATH_MAX` 和 `NAME_MAX`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/limits.h)。路径容量包含结尾零字节，名称长度不含它。按字节计数。VFS、tmpfs、CoW 和用户目录项采用相同名称容量，磁盘格式的例外见下文 |
 | 07 | TCP 监听队列 | 16 → 4,096 | 取 [`somaxconn` 默认值](https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables)。调用者可指定较小的 backlog，课程将请求限制在 1 到 4,096。待接收连接按需挂链，去掉了全局 64 个套接字的静态表。半连接与待 accept 连接仍共用队列，查找为线性扫描 |
 | 08 | 管道 | 1 页 → 16 页，合计 64 KiB | 参照 [`PIPE_DEF_BUFFERS`](https://github.com/torvalds/linux/blob/v6.12/include/linux/pipe_fs_i.h#L5) 和 [`PIPE_BUF`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/limits.h#L14)。管道使用一块连续的 16 页缓冲区，单次至多 4,096 字节的写入等待足够空间后一次提交。没有动态调整管道页数的系统调用 |
-| 09 | io_uring | SQ 从固定 32 项改为 1 到 32,768 项，CQ 容量为 SQ 的两倍 | 参照 Linux [队列容量](https://github.com/torvalds/linux/blob/v6.12/io_uring/io_uring.c#L103-L104)。课程默认申请 256 项，`uring_setup(flags, entries)` 向上取整到二次幂。仅支持内核内单生产者、单消费者。满 CQ 暂停处理新请求，收割后再次调用 `uring_enter` |
+| 09 | io_uring | SQ 从固定 32 项改为 1 到 32,768 项，CQ 容量为 SQ 的两倍 | 参照 Linux [队列容量](https://github.com/torvalds/linux/blob/v6.12/io_uring/io_uring.c#L103-L104)。课程默认申请 256 项，`uring_setup(flags, entries)` 向上取整到二次幂。允许多个内核任务提交和收割。环锁保护槽位和计数，同一时刻只有一个执行者。满 CQ 暂停执行，收割后可继续 |
 | 09 | Mini-BPF | 64 → 4,096 条指令 | 使用 [`BPF_MAXINSNS`](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/bpf_common.h#L49-L51)。指令集和验证器是课程子集，不能据此推断 Linux 所有 eBPF 程序都有这个限制 |
-| 19 | 注册缓冲区 | 8 → 16,384 项 | 取 [`IORING_MAX_REG_BUFFERS`](https://github.com/torvalds/linux/blob/v6.12/io_uring/rsrc.c#L32-L33)。按实际注册数量分配描述符，失败保留旧表。只登记由调用者持有的缓冲区，未实现用户页锁定 |
+| 19 | 注册缓冲区 | 8 → 16,384 项 | 取 [`IORING_MAX_REG_BUFFERS`](https://github.com/torvalds/linux/blob/v6.12/io_uring/rsrc.c#L32-L33)。按实际注册数量分配描述符，失败保留旧表。同步模式可借用到执行完毕。后台轮询要求提供覆盖请求范围的所有者。未实现用户页锁定 |
 
 从第 05 课起，内核与用户程序通过 `shared/include/abi/limits.hpp` 共享接口常量。第 15 课起 `shared/include/abi/dirent.hpp` 定义同一份目录项结构。修改 ABI 后应同时重建内核和用户程序，旧的 ELF 不能混用。
 
@@ -99,7 +99,8 @@ python3 scripts/check_course.py -j 6
 | 06 | `make -s -j6 test-p6` | 描述符增长、脏页写回失败后重试、日志恢复与磁盘保护 |
 | 08 | `make -s -j6 test-p8` | 在回调已挂接时触发一次就绪通知，检查同一个节点只入队一次。再检查 LT、ET 和多连接 TCP |
 | 16 | `make -s -j6 test-reclaim` | `128M` 来宾中运行子进程、换出、读回、回收交换槽、后台写回文件，最后正常关机 |
-| 20 | `make -s -j6 test-linux` | 先执行一次 `make prepare-linux`。同一批静态 ELF 在 Linux 和 minios 上的输出与退出状态逐项匹配 |
+| 20 | `make -s -j6 test-linux` | 先执行一次 `make prepare-linux`。同一批静态 ELF 在 Linux 和 1、4、8 核 MiniOS 上比较 7 个案例的输出与退出状态 |
+| 20 | `make -s -j6 test-stress STRESS_ROUNDS=5 MEM=128M` | 每轮用新磁盘在 1、4、8 核分别启动一次。检查在线核数、阶段自检和关机结果 |
 
 ### 为什么要分别测查找和释放
 

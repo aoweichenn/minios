@@ -29,6 +29,8 @@ make shell
 
 `make test-http` 在本机测试响应分片、正文和回环服务。课程客户端只支持明文 HTTP，下载中途失败可能留下部分文件。
 
+`make test-stress STRESS_ROUNDS=5 MEM=128M` 用新磁盘分别在 1、4、8 核运行五轮自检。每次的串口日志放在 `build/stress/`。详见[审查修复和复测记录](docs/review-c191b2c-fixes.md)。
+
 [Linux 对照实验](docs/linux-abi.md)说明了 `make test-linux` 的独立依赖与兼容范围。
 
 ## 各阶段补充材料

@@ -1,4 +1,3 @@
-#include <abi/shell_io.hpp>
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
@@ -675,7 +674,11 @@ static File* open_file(const char* path, u32 flags, Inode* stage) {
         return nullptr;
     }
     if (truncate) {
-        const auto resized = ino->iops->truncate(ino, 0);
+        bool resized = false;
+        {
+            sync::IrqLockGuard mutation(ino->mutation_lock);
+            resized = ino->iops->truncate(ino, 0);
+        }
         if (!resized) {
             inode_put_ref(ino);
             return nullptr;
@@ -732,6 +735,10 @@ isize write(File* file, const void* buf, usize len) {
     }
     if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
+    }
+    if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        sync::IrqLockGuard mutation(file->inode->mutation_lock);
+        return file->fops->write(file, buf, len);
     }
     return file->fops->write(file, buf, len);
 }
@@ -823,31 +830,6 @@ bool unlink(const char* path) {
     return true;
 }
 
-// 先在临时 inode 拼接，末页未填满时继续从原长度写入。任一读取失败都保留原目标。
-static bool append_contents(File* source, File* target) {
-    if (!source || source->inode == target->inode) {
-        return false;
-    }
-    lib::ScopedOwner<File, close> combined(open_temporary());
-    if (!combined) {
-        return false;
-    }
-    const auto copied = replace_contents(target, combined.get());
-    if (!copied) {
-        return false;
-    }
-    combined->offset = combined->inode->size;
-    sync::IrqLockGuard position(source->position_lock);
-    const auto saved = source->offset;
-    source->offset = 0;
-    const auto complete =
-        command::copy_stream([&](char* data, usize size) { return read(source, data, size); },
-                             [&](const char* data, usize size) { return write(combined.get(), data, size); },
-                             [&] { return replace_contents(combined.get(), target); });
-    source->offset = saved;
-    return complete;
-}
-
 bool copy_to_path(File* source, const char* path, bool append) {
     if (!source || !source->inode) {
         return false;
@@ -857,10 +839,7 @@ bool copy_to_path(File* source, const char* path, bool append) {
     }
     lib::ScopedOwner<File, close> destination(open(path, MINIOS_FS_OPEN_RDWR_MODE));
     if (destination) {
-        if (append) {
-            return append_contents(source, destination.get());
-        }
-        return replace_contents(source, destination.get());
+        return replace_contents(source, destination.get(), append);
     }
     // 先完成所有源读取。目录项和新内容一起提交，避免设备故障时依赖第二笔删除事务。
     lib::ScopedOwner<File, close> stage(open_temporary());
@@ -872,10 +851,15 @@ bool copy_to_path(File* source, const char* path, bool append) {
         return false;
     }
     lib::ScopedOwner<File, close> created(create_from_stage(path, stage->inode));
-    if (!created) {
+    if (created) {
+        return fsync(created.get());
+    }
+    if (!append) {
         return false;
     }
-    return fsync(created.get());
+    // 两个追加者同时看见空名字，独占创建只允许一个成功。
+    lib::ScopedOwner<File, close> existing(open(path, MINIOS_FS_OPEN_RDWR_MODE));
+    return replace_contents(source, existing.get(), true);
 }
 
 bool link(const char* old_path, const char* new_path) {

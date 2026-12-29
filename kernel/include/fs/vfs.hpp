@@ -106,9 +106,10 @@ struct Inode {
     const FileOps* fops = nullptr;
     void* fs_priv = nullptr;
 
-    // 普通缓存文件按 io_lock → writeback_lock → 后端锁的顺序进入。
+    // 普通缓存文件按 mutation_lock → io_lock → writeback_lock → 后端锁的顺序进入。
     // 淘汰路径不获取 io_lock，避免在分配新页时重入。
     sync::IrqSpinLock links_lock;
+    sync::IrqSpinLock mutation_lock;  // 写入、截断与追加时的读取到替换互斥。
     sync::IrqSpinLock io_lock;
     sync::IrqSpinLock writeback_lock;
     u64 cache_generation = 0;  // 由页缓存锁保护。失效时递增，禁止发布旧读结果。
@@ -250,8 +251,9 @@ isize read(File* file, void* buf, usize len);
 isize write(File* file, const void* buf, usize len);
 bool fsync(File* file);
 // 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
-// 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
-[[nodiscard]] bool replace_contents(File* source, File* destination);
+// 追加要求独占目标句柄，目标 inode 上的 VFS 写入由实现串行化。
+// 耗时及暂存空间与数据量成正比，提交前失败保留目标。
+[[nodiscard]] bool replace_contents(File* source, File* destination, bool append = false);
 // 仅供后端发布暂存内容。stage 必须是独占的无名 tmpfs 文件，成功后可消耗其页索引。
 // 目录项和内容一起发布。失败返回空，成功由调用者 close。
 [[nodiscard]] File* create_from_stage(const char* path, Inode* stage);

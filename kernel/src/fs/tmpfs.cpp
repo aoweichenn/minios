@@ -328,8 +328,14 @@ bool tmp_replace(Inode* target, Inode* stage) {
 // 不经过目标文件的页缓存，避免脏页回写把半份新内容发布出去。
 bool stage_contents(File* source, Inode* stage, u8* buffer) {
     constexpr usize MINIOS_FS_COPY_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    usize used = 0;
-    u64 index = 0;
+    auto used = static_cast<usize>(stage->size % MINIOS_FS_COPY_PAGE_BYTES);
+    auto index = stage->size / MINIOS_FS_COPY_PAGE_BYTES;
+    if (used) {
+        const auto loaded = tmp_read_page(stage, index, buffer);
+        if (!loaded) {
+            return false;
+        }
+    }
     for (;;) {
         const auto space = MINIOS_FS_COPY_PAGE_BYTES - used;
         const auto count = read(source, buffer + used, space);
@@ -356,6 +362,14 @@ bool stage_contents(File* source, Inode* stage, u8* buffer) {
         ++index;
         used = 0;
     }
+}
+
+bool stage_file(File* file, Inode* stage, u8* buffer) {
+    const auto saved = file->offset;
+    file->offset = 0;
+    const auto complete = stage_contents(file, stage, buffer);
+    file->offset = saved;
+    return complete;
 }
 
 bool is_regular_file(const File* file) {
@@ -397,7 +411,7 @@ File* open_temporary() {
     return file.release();
 }
 
-bool replace_contents(File* source, File* destination) {
+bool replace_contents(File* source, File* destination, bool append) {
     if (!is_regular_file(source) || !is_regular_file(destination)) {
         return false;
     }
@@ -424,13 +438,15 @@ bool replace_contents(File* source, File* destination) {
     if (!scratch) {
         return false;
     }
-    bool complete = false;
-    {
-        sync::IrqLockGuard position(source->position_lock);
-        const auto saved = source->offset;
-        source->offset = 0;
-        complete = stage_contents(source, stage.get(), arch::direct_ptr<u8>(scratch));
-        source->offset = saved;
+    auto* const buffer = arch::direct_ptr<u8>(scratch);
+    sync::IrqLockGuard position(source->position_lock);
+    sync::IrqLockGuard mutation(target->mutation_lock);
+    bool complete = true;
+    if (append) {
+        complete = stage_file(destination, stage.get(), buffer);
+    }
+    if (complete) {
+        complete = stage_file(source, stage.get(), buffer);
     }
     mm::buddy::free_page(scratch);
     if (!complete || stage->size > target->max_bytes) {

@@ -17,6 +17,7 @@
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
 #include <proc/detail/calls.hpp>
+#include <sched/sched.hpp>
 #include <sched/task.hpp>
 #include <tests/boot.hpp>
 
@@ -463,6 +464,52 @@ void expect_text(File* file, const char* expected, usize size) {
 void write_fixture_text(File* file, const char* text) {
     const auto count = write(file, text, strlen(text));
     KASSERT(count == static_cast<isize>(strlen(text)), "review fixture write");
+}
+
+constexpr char MINIOS_TEST_APPEND_TARGET_PATH[] = "/tmp/concurrent-append";
+constexpr usize MINIOS_TEST_APPEND_WORKER_COUNT = 4;
+constexpr usize MINIOS_TEST_APPEND_REPETITION_COUNT = 16;
+
+void append_worker(void* arg) {
+    TestFile source(open_temporary());
+    KASSERT(source, "append source");
+    const auto stored = write(source.get(), arg, 1);
+    KASSERT(stored == 1, "append byte");
+    for (usize i = 0; i < MINIOS_TEST_APPEND_REPETITION_COUNT; ++i) {
+        const auto saved = copy_to_path(source.get(), MINIOS_TEST_APPEND_TARGET_PATH, true);
+        KASSERT(saved, "concurrent append");
+        sched::yield();
+    }
+}
+
+void test_concurrent_append() {
+    u8 labels[MINIOS_TEST_APPEND_WORKER_COUNT]{};
+    u32 workers[MINIOS_TEST_APPEND_WORKER_COUNT]{};
+    for (usize i = 0; i < MINIOS_TEST_APPEND_WORKER_COUNT; ++i) {
+        labels[i] = static_cast<u8>(i);
+        auto* const worker = sched::kthread_create("append", append_worker, &labels[i]);
+        KASSERT(worker, "append task");
+        workers[i] = worker->pid;
+    }
+    for (const auto pid : workers) {
+        const auto code = sched::wait_pid(pid);
+        KASSERT(!code, "append task status");
+    }
+    TestFile file(open(MINIOS_TEST_APPEND_TARGET_PATH));
+    u8 data[MINIOS_TEST_APPEND_WORKER_COUNT * MINIOS_TEST_APPEND_REPETITION_COUNT]{};
+    KASSERT(file && file->inode->size == sizeof(data), "lost concurrent append");
+    const auto got = read(file.get(), data, sizeof(data));
+    KASSERT(got == sizeof(data), "append readback");
+    usize counts[MINIOS_TEST_APPEND_WORKER_COUNT]{};
+    for (const auto index : data) {
+        KASSERT(index < MINIOS_TEST_APPEND_WORKER_COUNT, "corrupt append");
+        ++counts[index];
+    }
+    for (const auto count : counts) {
+        KASSERT(count == MINIOS_TEST_APPEND_REPETITION_COUNT, "duplicate append");
+    }
+    const auto removed = unlink(MINIOS_TEST_APPEND_TARGET_PATH);
+    KASSERT(removed, "cleanup append test");
 }
 
 void test_append_positions(const char* path) {
@@ -1072,6 +1119,7 @@ void check_filesystems() {
     test_append_positions("/mnt/append_position");
     test_append_positions("/overlay/append_position");
     test_cow_unlink();
+    test_concurrent_append();
     test_append_positions("/cow/append_position");
     test_file_modes();
 

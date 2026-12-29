@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <fs/pipe.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
@@ -25,21 +26,20 @@ struct PipeBuf {
     u32 readers = 1;
     u32 writers = 1;
     sched::WaitQueueHead poll_wq;
+    PipeBuf() = default;
+    PipeBuf(const PipeBuf&) = delete;
+    PipeBuf& operator=(const PipeBuf&) = delete;
+    ~PipeBuf() {
+        if (this->data) {
+            mm::buddy::free_pages(arch::physical_address(this->data), MINIOS_FS_PIPE_PAGE_ORDER);
+        }
+    }
 };
 
 struct PipeEnd {
     PipeBuf* pipe;
     bool is_write;
 };
-
-void pipe_release_buf(PipeBuf* p) {
-    if (p->readers == 0 && p->writers == 0) {
-        if (p->data) {
-            mm::buddy::free_pages(arch::physical_address(p->data), MINIOS_FS_PIPE_PAGE_ORDER);
-        }
-        delete p;
-    }
-}
 
 isize pipe_read(File* f, void* buf, usize len) {
     auto* end = static_cast<PipeEnd*>(f->priv);
@@ -167,7 +167,7 @@ void pipe_close(File* f) {
     }
 
     if (should_free) {
-        pipe_release_buf(p);
+        delete p;
     } else {
         p->poll_wq.wake_all(is_write ? (MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_HUP_MASK) : MINIOS_FS_POLL_ERR_MASK);
     }
@@ -181,23 +181,47 @@ const FileOps MINIOS_FS_PIPE_FILE_OPS = {
     .close = pipe_close,
 };
 
+File* attach_end(PipeBuf* pipe, bool is_write) {
+    auto* end = new PipeEnd{pipe, is_write};
+    if (!end) {
+        return nullptr;
+    }
+    auto* file = create_anon_file(InodeType::MINIOS_FS_INODE_PIPE_TYPE, &MINIOS_FS_PIPE_FILE_OPS, end);
+    if (!file) {
+        delete end;
+    }
+    return file;
+}
 }  // namespace
 
 bool create_pipe(File*& out_read, File*& out_write) {
-    paddr_t pa = mm::buddy::alloc_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
-    if (pa == 0) {
+    if (&out_read == &out_write) {
         return false;
     }
-
-    auto* pb = new PipeBuf();
-    pb->data = arch::direct_ptr<u8>(pa);
-    pb->poll_wq.init();
-
-    auto* re = new PipeEnd{pb, false};
-    auto* we = new PipeEnd{pb, true};
-
-    out_read = create_anon_file(InodeType::MINIOS_FS_INODE_PIPE_TYPE, &MINIOS_FS_PIPE_FILE_OPS, re);
-    out_write = create_anon_file(InodeType::MINIOS_FS_INODE_PIPE_TYPE, &MINIOS_FS_PIPE_FILE_OPS, we);
+    lib::ScopedOwner<PipeBuf> buffer(new PipeBuf());
+    if (!buffer) {
+        return false;
+    }
+    const auto pa = mm::buddy::alloc_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
+    if (!pa) {
+        return false;
+    }
+    buffer->data = arch::direct_ptr<u8>(pa);
+    buffer->poll_wq.init();
+    auto* reader = attach_end(buffer.get(), false);
+    if (!reader) {
+        return false;
+    }
+    // reader 已接管缓冲区。写端创建失败时，没有任何写者，最后一个读者负责释放。
+    auto* pipe = buffer.release();
+    auto* writer = attach_end(pipe, true);
+    if (!writer) {
+        pipe->writers = 0;
+        file_put(reader);
+        return false;
+    }
+    out_read = reader;
+    out_write = writer;
     return true;
 }
 

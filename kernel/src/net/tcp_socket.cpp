@@ -562,7 +562,12 @@ fs::File* sock_create(i32 sock_type) {
         sync::IrqLockGuard guard(g_sock_table_lock);
         g_sockets.push_back(&s->table_link);
     }
-    return fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &MINIOS_NET_SOCKET_FILE_OPS, s);
+    auto* file = fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &MINIOS_NET_SOCKET_FILE_OPS, s);
+    if (!file) {
+        unregister_socket(s);
+        sock_put(s);
+    }
+    return file;
 }
 
 bool sock_bind(fs::File* sock_file, SockAddr addr) {
@@ -619,7 +624,12 @@ fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer) {
     if (out_peer) {
         *out_peer = child->peer;
     }
-    return fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &MINIOS_NET_SOCKET_FILE_OPS, child);
+    auto* file = fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &MINIOS_NET_SOCKET_FILE_OPS, child);
+    if (!file) {
+        unregister_socket(child);
+        sock_put(child);
+    }
+    return file;
 }
 
 bool sock_connect(fs::File* sock_file, SockAddr peer) {

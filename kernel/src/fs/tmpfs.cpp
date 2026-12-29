@@ -216,13 +216,21 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     auto* const d = static_cast<TmpInodeData*>(ino->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     // 第一次写入前把两级索引和数据页一起备好，分配失败不留下空表。
-    lib::ScopedOwner<PageIndex> fresh(d->index ? nullptr : new PageIndex());
+    PageIndex* pending_index = nullptr;
+    if (!d->index) {
+        pending_index = new PageIndex();
+    }
+    lib::ScopedOwner<PageIndex> fresh(pending_index);
     auto* const index = d->index ? d->index : fresh.get();
     if (!index) {
         return false;
     }
     auto*& slot = index->tables[page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES];
-    lib::ScopedOwner<PageTable> leaf(slot ? nullptr : new PageTable());
+    PageTable* pending_leaf = nullptr;
+    if (!slot) {
+        pending_leaf = new PageTable();
+    }
+    lib::ScopedOwner<PageTable> leaf(pending_leaf);
     auto* const table = slot ? slot : leaf.get();
     if (!table) {
         return false;
@@ -311,7 +319,8 @@ void tmp_destroy_inode(Inode* ino) {
     tmp_truncate(ino, 0);
     auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
     // 私有挂载整体释放时，子 inode 由各自的 VFS 名字清理，只需释放目录记录。
-    while (auto* link = data->entries.pop_front()) {
+    while (!data->entries.empty()) {
+        auto* const link = data->entries.pop_front();
         delete lib::container_of(link, &TmpDirEntry::link);
     }
     delete data;

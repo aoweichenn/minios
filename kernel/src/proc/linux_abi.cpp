@@ -328,7 +328,8 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
         memcpy(record + 16, &size, 2);
         record[18] = entry.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? 4 : 8;
         memcpy(record + 19, entry.name, name_bytes);
-        if (!copy_to_user(dst + used, record, size)) {
+        const auto stored = copy_to_user(dst + used, record, size);
+        if (!stored) {
             error = MINIOS_PROC_LINUX_EFAULT_CODE;
             break;
         }
@@ -354,13 +355,15 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
     if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!ensure_files(task)) {
+    const auto ready = ensure_files(task);
+    if (!ready) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
     const Limit old{task.fd_table->limit(), fs::FdTable::MINIOS_FS_FD_HARD_LIMIT};
     Limit requested{};
     if (input) {
-        if (!copy_from_user(&requested, input, sizeof(requested))) {
+        const auto loaded = copy_from_user(&requested, input, sizeof(requested));
+        if (!loaded) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         if (requested.hard != old.hard || requested.soft > requested.hard) {
@@ -368,12 +371,14 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
         }
     }
     if (output) {
-        if (!copy_to_user(output, &old, sizeof(old))) {
+        const auto stored = copy_to_user(output, &old, sizeof(old));
+        if (!stored) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
     if (input) {
-        if (!task.fd_table->set_limit(requested.soft)) {
+        const auto updated = task.fd_table->set_limit(requested.soft);
+        if (!updated) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
@@ -412,7 +417,8 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return MINIOS_PROC_LINUX_ENOTTY_CODE;
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
-            if (!ensure_files(*task)) {
+            const auto ready = ensure_files(*task);
+            if (!ready) {
                 return MINIOS_PROC_LINUX_ENOMEM_CODE;
             }
             return by_path(*task->fd_table, b, c, 0, false);
@@ -454,7 +460,8 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return file_read(lookup(b).get(), 0, d, fd);
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
-            if (!ensure_files(*task)) {
+            const auto ready = ensure_files(*task);
+            if (!ready) {
                 return MINIOS_PROC_LINUX_ENOMEM_CODE;
             }
             return by_path(*task->fd_table, b, 0, c, true);

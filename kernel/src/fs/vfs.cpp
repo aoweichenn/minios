@@ -455,7 +455,8 @@ void release_private_tree(Superblock* sb) {
     retire_mount_names(sb, retired);
     sync::rcu::synchronize();
     retired.push_back(&sb->root->negative_link);
-    while (auto* link = retired.pop_front()) {
+    while (!retired.empty()) {
+        auto* const link = retired.pop_front();
         auto* const entry = lib::container_of(link, &Dentry::negative_link);
         auto* const inode = entry->inode.load();
         if (inode) {

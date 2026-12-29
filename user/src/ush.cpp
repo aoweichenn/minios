@@ -409,10 +409,12 @@ void cmd_stat(const char* raw_path) {
 
 bool cmd_cp(const char* raw_src, const char* raw_dst) {
     char src[MINIOS_USER_SHELL_INPUT_PATH_BYTES], dst[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-    if (!resolve_path(raw_src, src, sizeof(src))) {
+    const auto src_resolved = resolve_path(raw_src, src, sizeof(src));
+    if (!src_resolved) {
         return false;
     }
-    if (!resolve_path(raw_dst, dst, sizeof(dst))) {
+    const auto dst_resolved = resolve_path(raw_dst, dst, sizeof(dst));
+    if (!dst_resolved) {
         return false;
     }
     if (ustrcmp(src, dst) == 0) {
@@ -657,7 +659,8 @@ struct ShellActions {
     static void run_rm(const ParsedCmd& pc) {
         for (int32_t i = 1; i < pc.argc; ++i) {
             char dst[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-            if (!resolve_path(pc.argv[i], dst, sizeof(dst))) {
+            const auto resolved = resolve_path(pc.argv[i], dst, sizeof(dst));
+            if (!resolved) {
                 return;
             }
             if (unlink(dst) != 0) {
@@ -670,14 +673,18 @@ struct ShellActions {
     static void run_cp(const ParsedCmd& pc) { cmd_cp(pc.argv[1], pc.argv[2]); }
 
     static void run_mv(const ParsedCmd& pc) {
-        if (cmd_cp(pc.argv[1], pc.argv[2])) {
-            char src[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-            if (!resolve_path(pc.argv[1], src, sizeof(src))) {
-                return;
-            }
-            if (unlink(src) < 0) {
-                uprintf("mv: could not remove source\n");
-            }
+        const auto copied = cmd_cp(pc.argv[1], pc.argv[2]);
+        if (!copied) {
+            return;
+        }
+        char src[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
+        const auto resolved = resolve_path(pc.argv[1], src, sizeof(src));
+        if (!resolved) {
+            return;
+        }
+        const auto result = unlink(src);
+        if (result < 0) {
+            uprintf("mv: could not remove source\n");
         }
     }
 

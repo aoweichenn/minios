@@ -272,6 +272,23 @@ int32_t orphan() {
     if (eof) {
         return 5;
     }
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    const auto installed = sigaction(SIGCHLD, &ignore, nullptr);
+    if (installed) {
+        return 6;
+    }
+    const auto automatic = fork();
+    if (automatic < 0) {
+        return 7;
+    }
+    if (!automatic) {
+        _exit(42);
+    }
+    const auto result = waitpid(automatic, &status, 0);
+    if (result != -1 || errno != ECHILD) {
+        return 8;
+    }
     return report("orphan-ok\n");
 }
 
@@ -285,6 +302,7 @@ struct Group {
     char path[] = "/musl";
     char arg[] = "replaced";
     char digits[16]{};
+    // 从后往前写十进制，最后一个字节保留初始化时的字符串终止符。
     size_t i = sizeof(digits) - 1;
     while (leader) {
         --i;
@@ -299,11 +317,11 @@ struct Group {
 
 void* partner(void* arg) {
     const auto& group = *static_cast<Group*>(arg);
-    if (group.worker) {
-        replace(group.leader);
-    }
     char byte;
     const auto n = read(group.gate[0], &byte, 1);
+    if (group.worker && n == 1) {
+        replace(group.leader);
+    }
     _exit(n == 1 ? 51 : 52);
 }
 
@@ -410,9 +428,13 @@ int32_t execute(bool worker) {
     if (!worker) {
         replace(group.leader);
     }
-    char byte;
-    const auto n = read(group.gate[0], &byte, 1);
-    return n == 1 ? 4 : 5;
+    // 先验证失败的 exec 没有撤掉同伴。放行后主线程停在另一个等待点，避免读掉自己的令牌。
+    const auto posted = write(group.gate[1], "x", 1);
+    if (posted != 1) {
+        return 4;
+    }
+    const auto joined = pthread_join(thread, nullptr);
+    return joined ? 5 : 6;
 }
 }  // namespace
 

@@ -52,11 +52,11 @@ struct Delivery {
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
+    lib::ListHead sibling;
     Task* owner = nullptr;
     Process* parent = nullptr;
     lib::ListHead members;
     lib::ListHead children;
-    lib::ListHead sibling;
     WaitQueueHead changes;
     lib::Atomic<u64> version{0};
     u32 pgid = 0;

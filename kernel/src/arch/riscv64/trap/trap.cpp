@@ -175,6 +175,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                         break;
                     }
                 }
+                if (from_user && !cur) {
+                    KPANIC("User page fault without a current task");
+                }
                 if (from_user && cur->process) {
                     proc::linux_abi::fault(*tf, 11);
                     break;

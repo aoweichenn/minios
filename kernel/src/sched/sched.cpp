@@ -783,7 +783,10 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         }
     }
 
-    lib::ScopedOwner<ThreadSignals> signals(parent->process ? new ThreadSignals() : nullptr);
+    if (parent->process) {
+        child->signals = new ThreadSignals();
+    }
+    lib::ScopedOwner<ThreadSignals> signals(child->signals);
     if (parent->process) {
         if (!signals) {
             if (!thread) {
@@ -793,7 +796,6 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
             delete child;
             return nullptr;
         }
-        child->signals = signals.get();
         child->signals->signal_mask.store(parent->signals->signal_mask.load());
         if (thread) {
             child->process = parent->process;

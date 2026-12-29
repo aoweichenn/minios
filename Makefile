@@ -210,7 +210,7 @@ test: test-p9 test-shell compdb
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-constants test-host compdb test-shell
+test-all: test-dtb build check-layers check-headers check-contracts check-constants test-host compdb test-shell
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -228,9 +228,12 @@ test-pressure:
 test-dtb: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
 
-.PHONY: test-host check-headers check-constants
+.PHONY: test-host check-headers check-constants check-contracts
 check-constants:
 	@$(PYTHON) scripts/check_constants.py
+
+check-contracts:
+	@$(PYTHON) scripts/check_cpp_contracts.py "$(CXX)" "$(CXXFLAGS)"
 
 check-headers:
 	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
@@ -289,7 +292,7 @@ help:
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
 	@echo "make check-constants - validate constant names"
-	@echo "make check-layers / check-headers / compdb / tidy / check-format / format / test-host / test-shell"
+	@echo "make check-layers / check-headers / check-contracts / compdb / tidy / check-format / format / test-host / test-shell"
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

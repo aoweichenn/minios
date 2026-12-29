@@ -10,7 +10,7 @@ enum class PlanError : u8 {
     MINIOS_MM_PLAN_NO_FREE_PAGES,
 };
 
-// storage[i] 描述 ram.ranges[i] 这段 RAM 的页描述符存放位置。按物理页向上取整。
+// storage[i] 描述 ram[i] 这段 RAM 的页描述符存放位置。按物理页向上取整。
 struct PagePlan {
     MemoryMap available{};
     Range storage[MINIOS_MM_LAYOUT_RANGE_LIMIT]{};

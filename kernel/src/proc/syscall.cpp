@@ -63,6 +63,12 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             const auto closed = task.fd_table->close(static_cast<i32>(a0));
             return closed ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
         }
+        case MINIOS_PROC_SYSCALL_REPLACE_NUMBER: {
+            auto* const input = detail::find_file(task, static_cast<i32>(a0));
+            auto* const output = detail::find_file(task, static_cast<i32>(a1));
+            const auto replaced = fs::replace_contents(input, output);
+            return replaced ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
         case MINIOS_PROC_SYSCALL_FSYNC_NUMBER: {
             auto* const file = detail::find_file(task, static_cast<i32>(a0));
             if (!file) {

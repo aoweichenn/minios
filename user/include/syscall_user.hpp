@@ -23,6 +23,7 @@ constexpr uint64_t MINIOS_USER_SYSCALL_GETC_NB_NUMBER = abi::MINIOS_ABI_SYSCALL_
 constexpr uint64_t MINIOS_USER_SYSCALL_OPEN_NUMBER = abi::MINIOS_ABI_SYSCALL_OPEN_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_CLOSE_NUMBER = abi::MINIOS_ABI_SYSCALL_CLOSE_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_FSYNC_NUMBER = abi::MINIOS_ABI_SYSCALL_FSYNC_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_REPLACE_NUMBER = abi::MINIOS_ABI_SYSCALL_REPLACE_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_SEEK_NUMBER = abi::MINIOS_ABI_SYSCALL_SEEK_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_STAT_NUMBER = abi::MINIOS_ABI_SYSCALL_STAT_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_MKDIR_NUMBER = abi::MINIOS_ABI_SYSCALL_MKDIR_NUMBER;
@@ -127,6 +128,12 @@ inline int32_t open(const char* path, uint32_t flags = MINIOS_USER_OPEN_RDONLY_M
 
 inline int32_t close(int32_t fd) {
     return static_cast<int32_t>(syscall3(MINIOS_USER_SYSCALL_CLOSE_NUMBER, static_cast<uint64_t>(fd)));
+}
+
+// 从偏移零开始读取 input，成功替换 output 的完整内容返回零，失败返回负值。
+inline int32_t replace_contents(int32_t input, int32_t output) {
+    return static_cast<int32_t>(
+        syscall3(MINIOS_USER_SYSCALL_REPLACE_NUMBER, static_cast<uint64_t>(input), static_cast<uint64_t>(output)));
 }
 
 inline int32_t fsync(int32_t fd) {

@@ -140,8 +140,33 @@ void ovl_truncate(Inode* ino, u64 new_size) {
     ino->size = new_size;
 }
 
+bool ovl_replace(Inode* target, Inode* stage) {
+    auto* const priv = static_cast<OverlayInodePriv*>(target->fs_priv);
+    char path[MINIOS_FS_OVERLAY_PATH_BYTES];
+    build_path(path, priv->ovl->upper_root, priv->rel_name);
+    auto* const file = open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
+    if (!file) {
+        return false;
+    }
+    auto* const upper = file->inode;
+    const auto* const ops = upper->iops;
+    if (!ops || !ops->replace) {
+        close(file);
+        return false;
+    }
+    const auto replaced = ops->replace(upper, stage);
+    if (replaced) {
+        priv->is_upper = true;
+        priv->backing = upper;
+        target->size = upper->size;
+    }
+    close(file);
+    return replaced;
+}
+
 const InodeOps MINIOS_FS_OVERLAY_FILE_INODE_OPS = {
     .truncate = ovl_truncate,
+    .replace = ovl_replace,
 };
 
 Inode* make_ovl_file_inode(Superblock* sb, OverlayPriv* ovl, const char* name, Inode* backing, bool is_upper) {
@@ -162,10 +187,10 @@ Inode* make_ovl_file_inode(Superblock* sb, OverlayPriv* ovl, const char* name, I
     return ino;
 }
 
-Inode* ovl_lookup(Inode* dir, const char* name) {
+LookupResult ovl_lookup(Inode* dir, const char* name) {
     auto* ovl = static_cast<OverlayPriv*>(dir->fs_priv);
     if (has_whiteout(ovl, name)) {
-        return nullptr;  // Masked by whiteout in upperdir!
+        return {};  // Masked by whiteout in upperdir!
     }
 
     // 1. Check upperdir first
@@ -173,8 +198,8 @@ Inode* ovl_lookup(Inode* dir, const char* name) {
     build_path(upath, ovl->upper_root, name);
     if (Dentry* ud = path_lookup(upath)) {
         if (Inode* uino = ud->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            return make_ovl_file_inode(dir->sb, ovl, name, uino,
-                                       /*is_upper=*/true);
+            return {make_ovl_file_inode(dir->sb, ovl, name, uino,
+                                        /*is_upper=*/true)};
         }
     }
 
@@ -183,11 +208,11 @@ Inode* ovl_lookup(Inode* dir, const char* name) {
     build_path(lpath, ovl->lower_root, name);
     if (Dentry* ld = path_lookup(lpath)) {
         if (Inode* lino = ld->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            return make_ovl_file_inode(dir->sb, ovl, name, lino,
-                                       /*is_upper=*/false);
+            return {make_ovl_file_inode(dir->sb, ovl, name, lino,
+                                        /*is_upper=*/false)};
         }
     }
-    return nullptr;
+    return {};
 }
 
 Inode* ovl_create(Inode* dir, const char* name) {
@@ -208,7 +233,10 @@ Inode* ovl_create(Inode* dir, const char* name) {
     return make_ovl_file_inode(dir->sb, ovl, name, backing, /*is_upper=*/true);
 }
 
-bool ovl_unlink(Inode* dir, const char* name) {
+bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
+    if (target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return false;
+    }
     auto* ovl = static_cast<OverlayPriv*>(dir->fs_priv);
     char upath[MINIOS_FS_OVERLAY_PATH_BYTES], lpath[MINIOS_FS_OVERLAY_PATH_BYTES];
     build_path(upath, ovl->upper_root, name);

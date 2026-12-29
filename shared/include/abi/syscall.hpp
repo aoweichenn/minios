@@ -24,6 +24,7 @@ inline constexpr uint64_t MINIOS_ABI_SYSCALL_UNLINK_NUMBER = 18;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_READDIR_NUMBER = 19;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_EXECVE_NUMBER = 20;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_SYSINFO_NUMBER = 21;
+inline constexpr uint64_t MINIOS_ABI_SYSCALL_REPLACE_NUMBER = 26;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_PS_OP = 0;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_DF_OP = 1;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_IFCONFIG_OP = 2;

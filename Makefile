@@ -57,6 +57,7 @@ CXX_SRCS := \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

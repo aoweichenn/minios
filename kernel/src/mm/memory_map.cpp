@@ -1,10 +1,18 @@
-#include <mm/dtb.hpp>
+#include <mm/layout.hpp>
+#include <mm/page.hpp>
 
-namespace mm::dtb {
+namespace mm {
 namespace {
 
+bool valid_interval(paddr_t start, paddr_t end) {
+    if (start >= end) {
+        return false;
+    }
+    return ((start | end) & (MINIOS_MM_PAGE_SIZE_BYTES - 1)) == 0;
+}
+
 bool insert_range(MemoryMap& map, usize index, Range range) {
-    if (map.count == MemoryMap::MINIOS_MM_DTB_RANGE_LIMIT) {
+    if (map.count == MINIOS_MM_LAYOUT_RANGE_LIMIT) {
         return false;
     }
     // 右移必须从尾部开始，避免覆盖下一次要读取的元素。
@@ -52,7 +60,7 @@ bool keep_outside(MemoryMap& kept, Range range, Range removed) {
 }  // namespace
 
 bool MemoryMap::add(paddr_t start, paddr_t end) {
-    if (start >= end) {
+    if (!valid_interval(start, end)) {
         return false;
     }
 
@@ -82,7 +90,7 @@ bool MemoryMap::add(paddr_t start, paddr_t end) {
 }
 
 bool MemoryMap::exclude(paddr_t start, paddr_t end) {
-    if (start >= end) {
+    if (!valid_interval(start, end)) {
         return false;
     }
 
@@ -97,4 +105,13 @@ bool MemoryMap::exclude(paddr_t start, paddr_t end) {
     return true;
 }
 
-}  // namespace mm::dtb
+u64 MemoryMap::size_bytes() const {
+    u64 total = 0;
+    for (usize i = 0; i < this->count; ++i) {
+        const auto range = this->ranges[i];
+        total += range.end - range.start;
+    }
+    return total;
+}
+
+}  // namespace mm

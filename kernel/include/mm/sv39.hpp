@@ -2,7 +2,7 @@
 
 #include <arch/address.hpp>
 #include <lib/types.hpp>
-#include <mm/dtb.hpp>
+#include <mm/layout.hpp>
 #include <mm/page.hpp>
 
 namespace mm::sv39 {
@@ -89,7 +89,7 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
 bool clone_user_cow(PageTable* dst, PageTable* src);
 
 // Initialize and enable the kernel Sv39 page table on the boot hart.
-void init_kernel_mapping(const dtb::SystemInfo& info);
+void init_kernel_mapping(const MemoryMap& usable);
 
 // Switch current hart's `satp` to the shared kernel Sv39 page table + sfence.vma.
 void enable_kernel_paging();

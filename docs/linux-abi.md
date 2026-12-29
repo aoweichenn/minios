@@ -26,6 +26,14 @@ make -s -j6 test-linux
 | `/busybox cat /tmp/abi/input` | `busybox-cat` | 0 | 按绝对路径打开并输出真实文件 |
 | `/busybox ls -1 --color=never /tmp/abi` | `input` | 0 | 文件属性和目录项布局，`-1` 每行一项，`--color=never` 禁用颜色 |
 | `/busybox sh -c 'echo busybox-shell'` | `busybox-shell` | 0 | `-c` 执行一条内建命令，使用浮点指令的代码能正常返回 |
+| `/musl pipes` | `pipe-ok` | 0 | 复制标准输出，最后一个写端关闭后，父进程在 wait 前读到 EOF |
+| `/musl faults` | `faults-ok` | 0 | 错误方向、非法地址、共享偏移、表满、执行失败、非阻塞和读端提前关闭 |
+| `/musl short` | `short-ok` | 0 | 1 KiB 短传输 |
+| `/musl bulk` | `bulk-ok` | 0 | 8 MiB 逐字节校验，累计 2,048 次写入 |
+| `/musl records` | `records-ok` | 0 | 两个写进程各发 48 条记录，核对四种记录长度的边界 |
+| BusyBox 三段管道 | `2` | 0 | 核对错误文件为空，读回计数文件，检查子进程已回收 |
+
+管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
 ### 怎样复核文件位置
 
@@ -48,7 +56,7 @@ make -s -j6 test-linux
 
 ## 从入口跟到退出
 
-1. `kernel/src/proc/elf.cpp` 加载 ELF64，记录程序头表。`kernel/src/tests/linux_abi.cpp` 中的 `make_stack` 构造 16 字节对齐的启动栈，依次放置 `argc`、`argv`、空环境和辅助向量。可以对照 [Linux 6.12 的 create_elf_tables](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c)。
+1. `kernel/src/proc/elf.cpp` 加载 ELF64，记录程序头表。`kernel/src/proc/exec.cpp` 中的 `elf::linux_stack` 构造 16 字节对齐的启动栈，依次放置 `argc`、`argv`、环境和辅助向量。可以对照 [Linux 6.12 的 create_elf_tables](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c)。
 2. 调度器按地址空间的 `linux_abi` 标志开启用户浮点状态。陷入内核时 `trap_entry.S` 按 `sstatus.FS` 保存并恢复 32 个浮点寄存器和 `fcsr`。旧的 288 字节布局扩到 560 字节，通用寄存器偏移不变。
 3. `kernel/src/proc/syscall.cpp` 先区分课程 ABI 和 Linux ABI。`linux_abi::dispatch` 使用 [RV64 对应的通用系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)，失败返回负的 errno。`stat` 结构长 128 字节，`st_size` 在偏移 48，参见 [asm-generic/stat.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h)。
 4. 在 `proc::linux_abi::dispatch` 打断点，查看 `frame.regs[17]` 和 `frame.regs[10]`。在 `execute` 中看 `wait_pid` 取回的状态。程序输出位于 `[abi] begin` 与 `[abi] exit` 之间。
@@ -58,11 +66,13 @@ make -s -j6 test-linux
 | 接口 | 当前行为与缺口 |
 | --- | --- |
 | `openat`、`newfstatat`、`fstat` | 绝对路径支持访问模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_APPEND` 和 `O_DIRECTORY`。原生接口截断仍要求可写。未实现完整相对路径、权限与时间戳语义 |
-| `read`、`sendfile` | 普通文件分块读取。遇到错误时先报告已传输字节数。未传输时保留后端提供的错误码。没有细分原因的后端错误统一报告 `EIO`。`sendfile` 仅支持未指定偏移、输出到标准输出或标准错误 |
+| `read`、`sendfile` | 管道一次最多读取一页连续前缀。普通文件分块读取。遇到错误时先报告已传输字节数。未传输时保留后端提供的错误码。没有细分原因的后端错误统一报告 `EIO`。`sendfile` 仅支持未指定偏移、输出到字符设备。输出到管道时返回 `EINVAL`，BusyBox 会改用普通读写 |
 | `getdents64`、`lseek` | 第一次枚举建立目录快照，记录按 8 字节对齐。只在成功复制完整记录后推进位置。`SEEK_SET` 回到 0 时丢弃旧快照 |
-| `write`、`writev`、`ioctl` | 普通文件和串口可写。`writev` 最多 1,024 段。总量上限为 `0x7ffff000` 字节。标准输出服从 Shell 重定向，标准错误保留在串口。`ioctl` 返回 `-ENOTTY` |
-| `fcntl`、`prlimit64` | 支持 `F_DUPFD` 和当前进程的 `RLIMIT_NOFILE`，硬限制固定为 65,536 |
+| `write`、`writev`、`ioctl` | 普通文件、管道和串口可写。`writev` 最多 1,024 段。总量上限为 `0x7ffff000` 字节。0、1、2 是真实表项，均支持重定向。非交互测试的初始标准输入返回 EOF。`ioctl` 返回 `-ENOTTY` |
+| `pipe2`、`dup`、`dup3` | 管道创建支持 `O_CLOEXEC`、`O_NONBLOCK`。写端已无读者时返回 `EPIPE`，尚未投递 SIGPIPE |
+| `execve`、`wait4` | 单线程进程可装载最大 1 MiB 的静态 ELF。参数和环境合计最多 128 项、4 KiB 文本，还须装入两页初始栈。可等待指定或任一子进程，支持 `WNOHANG`，不返回资源统计 |
+| `fcntl`、`prlimit64` | 支持 `F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_GETFD`、`F_SETFD`、部分 `F_GETFL` 和当前进程的 `RLIMIT_NOFILE`，硬限制固定为 65,536 |
 | `brk`、`mmap`、`mprotect`、`munmap` | 课程堆、部分私有匿名映射、线程栈预留与权限变更。缺少动态链接器和完整映射标志 |
-| `clone`、`gettid`、`set_tid_address`、`exit_group` | 支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
+| `clone`、`gettid`、`set_tid_address`、`exit_group` | 单线程父进程可用 `clone(SIGCHLD, 0)` 创建写时复制子进程。支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
 | `futex`、`rt_sigprocmask` | 对齐的 32 位用户字支持 WAIT 和 WAKE，按地址空间和地址匹配，超时向上取整到时钟节拍。缺少跨进程共享键、PI futex 和完整信号投递 |
-| 其他调用 | 未实现的编号返回 `-ENOSYS`。本实验没有覆盖任意发行版程序、动态链接、完整作业控制和管道组合 |
+| 其他调用 | 未实现的编号返回 `-ENOSYS`。本实验没有覆盖任意发行版程序、动态链接、完整作业控制和后台孤儿进程管理 |

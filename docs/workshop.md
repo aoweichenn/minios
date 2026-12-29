@@ -27,9 +27,13 @@
 | 裸系统调用 | `raw-rv64` | 37 |
 | 静态 musl | `static-musl` | 0 |
 | BusyBox echo、cat | `busybox-echo`、`busybox-cat` | 0 |
+| musl 线程组退出 | `exit-group` | 23 |
+| musl 管道和错误处理 | `pipe-ok`、`faults-ok` | 0 |
+| musl 两种传输规模、双写者 | `short-ok`、`bulk-ok`、`records-ok` | 0 |
+| BusyBox 三段管道和文件重定向 | `2` | 0 |
 | BusyBox ls、sh | `input`、`busybox-shell` | 0 |
 
-第一个程序特意返回非零值，用于识别测试器把所有正常退出都当成零的错误。后五个程序多覆盖了库启动、系统调用封装和文件操作。这些样例不能推出动态链接、信号和任意 Linux 程序都已支持。
+第一个程序特意返回非零值，用于识别测试器把所有正常退出都当成零的错误。其余用例覆盖了库启动、系统调用封装、文件操作和[跨进程管道](pipeline-results.md)。这些样例不能推出动态链接、信号和任意 Linux 程序都已支持。
 
 ## 动手验证
 

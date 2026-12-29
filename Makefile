@@ -73,6 +73,7 @@ CXX_SRCS := \
 	kernel/src/mm/vma.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
+	kernel/src/sched/fair_queue.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/user_access.cpp \

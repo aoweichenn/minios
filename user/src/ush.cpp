@@ -264,8 +264,10 @@ void handle_tab_complete() {
         // 2. Standalone ELF64 executables in /bin!
         int64_t bn = readdir("/bin", g_dir_ents, 64);
         for (int64_t i = 0; i < bn && matches < MINIOS_USER_SHELL_INPUT_COMPLETION_LIMIT; ++i) {
-            if (g_dir_ents[i].type == MINIOS_USER_INODE_REG_TYPE && starts_with(g_dir_ents[i].name, token) &&
-                !comp_has_name(matches, g_dir_ents[i].name)) {
+            if (g_dir_ents[i].type != MINIOS_USER_INODE_REG_TYPE) {
+                continue;
+            }
+            if (starts_with(g_dir_ents[i].name, token) && !comp_has_name(matches, g_dir_ents[i].name)) {
                 ustrncpy(g_comp_items[matches].name, g_dir_ents[i].name, abi::MINIOS_ABI_FILE_NAME_LIMIT);
                 g_comp_items[matches].name[abi::MINIOS_ABI_FILE_NAME_LIMIT] = '\0';
                 g_comp_items[matches].is_dir = false;
@@ -399,7 +401,7 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
 
 void cmd_cd(const char* target) {
     char next[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-    if (!target || target[0] == '\0' || ustrcmp(target, "~") == 0) {
+    if (command::is_home_path(target)) {
         ustrncpy(next, "/", sizeof(next) - 1);
         next[sizeof(next) - 1] = '\0';
     } else if (ustrcmp(target, "-") == 0) {
@@ -506,7 +508,7 @@ void cmd_wc(const char* raw_path) {
             if (c == '\n') {
                 ++lines;
             }
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (command::is_space(c)) {
                 in_word = false;
             } else if (!in_word) {
                 in_word = true;
@@ -723,7 +725,7 @@ bool exec_single(ParsedCmd& pc) {
         bool long_fmt = false;
         const char* path = nullptr;
         for (int32_t i = 1; i < pc.argc; ++i) {
-            if (ustrcmp(pc.argv[i], "-l") == 0 || ustrcmp(pc.argv[i], "-la") == 0 || ustrcmp(pc.argv[i], "-al") == 0) {
+            if (command::is_long_listing(pc.argv[i])) {
                 long_fmt = true;
             } else {
                 path = pc.argv[i];
@@ -1346,7 +1348,7 @@ extern "C" [[gnu::section(".text.entry")]] [[noreturn]] void _start() {
                 continue;
             }
 
-            if (ch >= 32 && ch < 127 && g_len + 1 < MINIOS_USER_SHELL_INPUT_LINE_BYTES) {
+            if (command::is_printable(ch) && g_len + 1 < MINIOS_USER_SHELL_INPUT_LINE_BYTES) {
                 char c = static_cast<char>(ch);
                 if (g_cursor == g_len) {
                     g_line[g_len++] = c;

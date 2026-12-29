@@ -112,6 +112,7 @@ MINIOS_TEST_PHASE_BOOT_CHECKS = (
     ("[storage] file errno + allocation rollback: PASS", "file errors and failed allocations"),
     ("[storage] directory snapshot and concurrent append: PASS", "directory snapshot and concurrent append"),
     ("[storage] WAL live recovery across six write boundaries: PASS", "live WAL recovery"),
+    ("[storage] writeback error per open and shared dup: PASS", "independent writeback error cursors"),
     ("[storage] dirty retry: PASS", "dirty eviction retry"),
     ("[storage] WAL I/O failure + retry: PASS", "WAL error propagation"),
     ("[limits] tmpfs sparse 1 GiB + sync: PASS", "tmpfs sparse 1 GiB + sync"),

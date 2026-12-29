@@ -170,9 +170,16 @@ isize ovl_file_write(File* file, const void* buf, usize bytes) {
     return result;
 }
 
-bool ovl_sync(File* file) {
-    sync::IrqLockGuard guard(file->inode->io_lock);
-    return fsync(node_of(file->inode).backing);
+bool ovl_sync(Inode* inode, u64& cursor) {
+    sync::IrqLockGuard guard(inode->io_lock);
+    const auto* const backing = node_of(inode).backing;
+    if (!backing || !backing->fops) {
+        return false;
+    }
+    if (!backing->fops->sync) {
+        return true;
+    }
+    return backing->fops->sync(backing->inode, cursor);
 }
 
 bool ovl_truncate(Inode* inode, u64 size) {

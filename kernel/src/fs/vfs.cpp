@@ -792,6 +792,7 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         }
     }
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    f->writeback_cursor = page_cache::writeback_cursor();
     f->dentry = d;
     f->inode = ino;
     // O_APPEND selects EOF for each write under the backend lock, never for reads.
@@ -887,7 +888,7 @@ bool fsync(File* file) {
     if (!has_file_ops(file) || !file->fops->sync) {
         return true;
     }
-    return file->fops->sync(file);
+    return file->fops->sync(file->inode, file->writeback_cursor);
 }
 
 void close(File* file) {

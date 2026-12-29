@@ -46,6 +46,11 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr)
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 
+// 打开时采样当前序号。同步后仅消费对应 inode 的新失败，保留其他打开者各自的游标。
+// 两者均在页缓存锁内完成，O(1)，不分配，不触发写回。
+[[nodiscard]] u64 writeback_cursor();
+[[nodiscard]] bool take_writeback_error(const Inode& inode, u64& cursor);
+
 // Flush all dirty pages of `inode` to backing store via
 // inode->ops->write_page()
 bool sync_inode(Inode* inode);

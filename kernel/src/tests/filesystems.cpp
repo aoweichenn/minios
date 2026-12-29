@@ -139,8 +139,16 @@ static void test_dirty_retry() {
     page_cache::shrink_lru(0);
     KASSERT(!node.cached_pages.empty() && page_cache::stats().dirty_pages == dirty,
             "dirty data lost after failed eviction");
+    File file{};
+    file.inode = &node;
+    file.fops = &MINIOS_FS_CACHE_FILE_OPS;
+    const auto failed = fsync(&file);
+    KASSERT(!failed, "persistent writeback failure reported success");
     node.size = 1;
-    KASSERT(page_cache::shrink_lru(0) > 0 && node.cached_pages.empty(), "dirty retry failed");
+    const auto retried = fsync(&file);
+    KASSERT(retried, "synchronous writeback failure reported twice");
+    const auto evicted = page_cache::shrink_lru(0);
+    KASSERT(evicted && node.cached_pages.empty(), "dirty retry failed");
     lib::kprintf("[storage] dirty retry: PASS\n");
 }
 
@@ -721,6 +729,45 @@ void test_directory_batches() {
     }
 }
 
+// 利用 tmpfs 首次写回需要分配页索引这一点，令淘汰失败，再让后台重试成功。
+void test_writeback_history(const char* path) {
+    page_cache::shrink_lru(0);
+    TestFile writer(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    TestFile observer(open(path));
+    KASSERT(writer && observer, "open writeback observers");
+    const auto bytes = write(writer.get(), "B", 1);
+    KASSERT(bytes == 1, "seed dirty page");
+    auto& fault = sched::current()->heap_fault;
+    fault.remaining = 1;
+    page_cache::shrink_lru(0);
+    KASSERT(!fault.remaining, "writeback failure was not exercised");
+    TestFile later(open(path));
+    KASSERT(later, "open after writeback failure");
+    const auto retried = page_cache::shrink_lru(0);
+    KASSERT(retried, "failed dirty page not retained");
+    const auto fresh = fsync(later.get());
+    KASSERT(fresh, "later open inherited a past error");
+    FdTable table;
+    file_get(writer.get());
+    const auto fd = table.alloc_fd(writer.get());
+    KASSERT(fd >= 0, "writeback descriptor");
+    const auto alias = table.dup(fd);
+    KASSERT(alias >= 0, "duplicate writeback descriptor");
+    const auto first = fsync(table.get(alias));
+    KASSERT(!first, "successful retry hid an asynchronous writeback error");
+    const auto again = fsync(writer.get());
+    KASSERT(again, "dup reported one writeback error twice");
+    const auto second = fsync(observer.get());
+    KASSERT(!second, "independent open lost its writeback error");
+    const auto clean = fsync(observer.get());
+    KASSERT(clean, "writeback error never cleared");
+    char value{};
+    const auto read_back = read(later.get(), &value, 1);
+    KASSERT(read_back == 1 && value == 'B', "writeback retry changed data");
+    const auto removed = unlink(path);
+    KASSERT(removed, "cleanup writeback fixture");
+}
+
 void test_file_modes() {
     auto* const dir = open("/tmp", MINIOS_FS_OPEN_RDWR_MODE);
     KASSERT(!dir, "writable directory");
@@ -863,6 +910,9 @@ void check_filesystems() {
     test_growth_rollback();
     lib::kprintf("[storage] directory I/O, last close and index retry: PASS\n");
     test_dirty_retry();
+    test_writeback_history("/tmp/wb-history");
+    test_writeback_history("/overlay/wb-history");
+    lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_tmpfs_limits();
     test_vfs_limits();
     test_read_failure_not_cached();

@@ -133,16 +133,19 @@ isize pc_file_write(File* file, const void* buf, usize len) {
     return static_cast<isize>(done);
 }
 
-bool pc_file_sync(File* file) {
-    if (!file || !file->inode) {
+bool pc_file_sync(Inode* inode, u64& cursor) {
+    if (!inode) {
         return false;
     }
-    bool ok = page_cache::sync_inode(file->inode);
-    if (file->inode->sb && file->inode->sb->sync_fs) {
-        const auto flushed = file->inode->sb->sync_fs(file->inode->sb);
-        ok = flushed && ok;
+    const auto written = page_cache::sync_inode(inode);
+    bool flushed = true;
+    if (inode->sb && inode->sb->sync_fs) {
+        flushed = inode->sb->sync_fs(inode->sb);
     }
-    return ok;
+    // 本次同步自身产生的写回错误在本次报告并消费，不能让下一次成功重试再报一次。
+    const auto failed = page_cache::take_writeback_error(*inode, cursor);
+    const auto complete = written && flushed;
+    return complete && !failed;
 }
 
 u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {

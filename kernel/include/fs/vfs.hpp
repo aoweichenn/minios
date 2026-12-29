@@ -97,7 +97,8 @@ struct FileOps {
     isize (*read)(File* file, void* buf, usize len) = nullptr;
     isize (*write)(File* file, const void* buf, usize len) = nullptr;
     u32 (*poll)(File* file, sched::WaitQueueHead** out_wq) = nullptr;
-    bool (*sync)(File* file) = nullptr;
+    // cursor 属于调用者的打开文件，联合文件系统必须将它转发给实际写回的后端。
+    bool (*sync)(Inode* inode, u64& cursor) = nullptr;
     void (*close)(File* file) = nullptr;
 };
 
@@ -132,6 +133,7 @@ struct Inode {
     sync::IrqSpinLock mutation_lock;  // 写入、截断与追加时的读取到替换互斥。
     sync::IrqSpinLock io_lock;
     sync::IrqSpinLock writeback_lock;
+    u64 writeback_error = 0;   // 页缓存锁保护，保留最近一次失败的序号，成功重试不清除。
     u64 cache_generation = 0;  // 由页缓存锁保护。失效时递增，禁止发布旧读结果。
 
     // Embedded Page Cache list head for this inode (AddressSpace)
@@ -187,6 +189,7 @@ struct DirectorySnapshot {
 struct File {
     DentryRef dentry;
     DirectorySnapshot directory;
+    u64 writeback_cursor = 0;  // 独立打开分别观察，dup 和 fork 共享。发布后由页缓存锁保护。
     Inode* inode = nullptr;
     // 共享描述符的普通文件系统调用按块串行，包括用户复制失败时的偏移回退。
     sync::IrqSpinLock position_lock;
@@ -308,6 +311,8 @@ void file_put(File* f);
 
 isize read(File* file, void* buf, usize len);
 isize write(File* file, const void* buf, usize len);
+// 尝试写回并报告自打开或上次同步以来本文件的写回失败。多个历史失败合并报告一次。
+// 重试已成功仍可能返回 false。再次同步成功表明没有新的失败。调用者须持有文件引用。
 bool fsync(File* file);
 // 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
 // 追加要求独占目标句柄，目标 inode 上的 VFS 写入由实现串行化。

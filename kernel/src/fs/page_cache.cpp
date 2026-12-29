@@ -23,6 +23,9 @@ u64 g_hits = 0;
 u64 g_misses = 0;
 u64 g_evictions = 0;
 u64 g_writebacks = 0;
+// 错误序号跨 inode 单调递增，联合文件切换后备 inode 时也能比较打开时间。
+// 序号只在后端写回失败时分配，不能用成功写回计数或缓存页的生命周期替代。
+u64 g_writeback_sequence = 0;
 u64 g_readahead_pages = 0;
 
 bool writeback_page_unlocked(CachedPage* cp) {
@@ -55,6 +58,8 @@ bool writeback_page_unlocked(CachedPage* cp) {
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
     if (!ok) {
+        ++g_writeback_sequence;
+        inode->writeback_error = g_writeback_sequence;
         if (!cp->invalidated && !cp->dirty) {
             cp->dirty = true;
             ++g_dirty_pages;
@@ -254,6 +259,20 @@ void release_page(CachedPage* cp) {
             delete cp;
         }
     }
+}
+
+u64 writeback_cursor() {
+    sync::IrqLockGuard guard(g_pc_lock);
+    return g_writeback_sequence;
+}
+
+bool take_writeback_error(const Inode& inode, u64& cursor) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    if (inode.writeback_error <= cursor) {
+        return false;
+    }
+    cursor = inode.writeback_error;
+    return true;
 }
 
 bool sync_inode(Inode* inode) {

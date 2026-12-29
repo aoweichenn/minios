@@ -31,8 +31,20 @@ int main() {
     if (queried != 0 || limits.rlim_max < MINIOS_LAB_FD_SOFT_LIMIT) {
         return 4;
     }
+    // 两个系统都要返回修改前的软上限，再通过独立查询确认新值。
+    const auto original = limits;
     limits.rlim_cur = MINIOS_LAB_FD_SOFT_LIMIT;
-    if (syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &limits, nullptr) != 0) {
+    rlimit previous{};
+    const auto updated = syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &limits, &previous);
+    if (updated != 0 || previous.rlim_cur != original.rlim_cur) {
+        return 5;
+    }
+    rlimit current{};
+    const auto verified = getrlimit(RLIMIT_NOFILE, &current);
+    if (verified != 0 || current.rlim_cur != MINIOS_LAB_FD_SOFT_LIMIT) {
+        return 5;
+    }
+    if (current.rlim_max != original.rlim_max) {
         return 5;
     }
     const auto fd = open("/tmp/linux-sample", O_RDONLY);

@@ -32,10 +32,23 @@ extern "C" [[noreturn]] void _start() {
     bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2] = 2;
     bytes[MINIOS_USER_TEST_MAPPING_BYTES - 1] = 3;
     auto* const middle = mapping + MINIOS_USER_TEST_MAPPING_BYTES / 2;
-    if (bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2] != 2 ||
-        user::mmap(middle, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK) ||
-        user::mmap(nullptr, ~0ULL, MINIOS_USER_TEST_RW_MASK) || user::munmap(middle, ~0ULL) == 0 ||
-        user::munmap(middle, MINIOS_USER_TEST_PAGE_BYTES) != 0) {
+    if (bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2] != 2) {
+        user::exit(31);
+    }
+    const auto overlap = user::mmap(middle, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK);
+    if (overlap) {
+        user::exit(31);
+    }
+    const auto oversized = user::mmap(nullptr, ~0ULL, MINIOS_USER_TEST_RW_MASK);
+    if (oversized) {
+        user::exit(31);
+    }
+    const auto invalid_size = user::munmap(middle, ~0ULL);
+    if (invalid_size == 0) {
+        user::exit(31);
+    }
+    const auto unmapped = user::munmap(middle, MINIOS_USER_TEST_PAGE_BYTES);
+    if (unmapped != 0) {
         user::exit(31);
     }
 
@@ -48,20 +61,43 @@ extern "C" [[noreturn]] void _start() {
         const auto value = bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2];
         user::exit(value);
     }
-    if (probe < 0 || user::wait(probe) != -11) {
+    if (probe < 0) {
         user::exit(33);
     }
-    if (user::mmap(nullptr, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK) != middle ||
-        bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2] != 0 || bytes[0] != 1 ||
-        bytes[MINIOS_USER_TEST_MAPPING_BYTES - 1] != 3 || user::munmap(mapping, MINIOS_USER_TEST_MAPPING_BYTES) != 0) {
+    const auto probe_status = user::wait(probe);
+    if (probe_status != -11) {
+        user::exit(33);
+    }
+    const auto reused = user::mmap(nullptr, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK);
+    if (reused != middle) {
+        user::exit(34);
+    }
+    if (bytes[MINIOS_USER_TEST_MAPPING_BYTES / 2] != 0) {
+        user::exit(34);
+    }
+    if (bytes[0] != 1) {
+        user::exit(34);
+    }
+    if (bytes[MINIOS_USER_TEST_MAPPING_BYTES - 1] != 3) {
+        user::exit(34);
+    }
+    const auto released = user::munmap(mapping, MINIOS_USER_TEST_MAPPING_BYTES);
+    if (released != 0) {
         user::exit(34);
     }
 
     constexpr uint64_t MINIOS_USER_TEST_KERNEL_VA = 0xffffffc080200000ULL;
     auto* const kernel = reinterpret_cast<void*>(MINIOS_USER_TEST_KERNEL_VA);
-    if (user::mmap(kernel, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK) ||
-        user::munmap(kernel, MINIOS_USER_TEST_PAGE_BYTES) == 0 ||
-        user::write(1, static_cast<const char*>(kernel), 1) >= 0) {
+    const auto kernel_mapping = user::mmap(kernel, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK);
+    if (kernel_mapping) {
+        user::exit(35);
+    }
+    const auto kernel_unmap = user::munmap(kernel, MINIOS_USER_TEST_PAGE_BYTES);
+    if (kernel_unmap == 0) {
+        user::exit(35);
+    }
+    const auto kernel_write = user::write(1, static_cast<const char*>(kernel), 1);
+    if (kernel_write >= 0) {
         user::exit(35);
     }
     const auto denied = user::fork();
@@ -69,7 +105,11 @@ extern "C" [[noreturn]] void _start() {
         const auto value = *static_cast<volatile uint8_t*>(kernel);
         user::exit(value);
     }
-    if (denied < 0 || user::wait(denied) != -11) {
+    if (denied < 0) {
+        user::exit(36);
+    }
+    const auto denied_status = user::wait(denied);
+    if (denied_status != -11) {
         user::exit(36);
     }
     user::puts("[limits] sparse 4 GiB, hole and zero reuse: PASS\n");

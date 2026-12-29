@@ -956,6 +956,31 @@ bool valid_ack_locked(const Socket& s, const IncomingSegment& in) {
     return true;
 }
 
+bool valid_reset_locked(const Socket& s, const IncomingSegment& in) {
+    if (s.tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE) {
+        return (in.flags & MINIOS_NET_TCP_ACK_MASK) && in.ack == s.snd_nxt;
+    }
+    return in.seq == s.rcv_nxt;
+}
+
+// 握手有自己的序号规则。零窗口仍允许恰好位于下一序号的纯确认。
+bool in_receive_window_locked(const Socket& s, const IncomingSegment& in, usize bytes) {
+    if (s.tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE) {
+        return true;
+    }
+    if (in.flags & MINIOS_NET_TCP_SYN_MASK) {
+        return false;
+    }
+    if (in.seq == s.rcv_nxt) {
+        return true;
+    }
+    if (seq_lt(in.seq, s.rcv_nxt)) {
+        // 旧数据或重复 FIN 需要重新发送累计确认。纯 ACK 不可回退窗口。
+        return bytes || (in.flags & MINIOS_NET_TCP_FIN_MASK);
+    }
+    return in.seq - s.rcv_nxt < advertised_window_locked(&s);
+}
+
 void acknowledge_close_locked(Socket& s, u32 ack) {
     if (ack != s.snd_nxt) {
         return;
@@ -982,10 +1007,16 @@ void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) 
     {
         sync::IrqLockGuard g(exact->lock);
         if (flags & MINIOS_NET_TCP_RST_MASK) {
+            if (!valid_reset_locked(*exact, segment)) {
+                return;
+            }
             abort_connection_locked(*exact);
             wake_events |= fs::MINIOS_FS_POLL_IN_MASK | fs::MINIOS_FS_POLL_HUP_MASK | fs::MINIOS_FS_POLL_ERR_MASK;
         } else {
             if (!valid_ack_locked(*exact, segment)) {
+                return;
+            }
+            if (!in_receive_window_locked(*exact, segment, skb->len())) {
                 return;
             }
             const auto was_blocked = !send_capacity_locked(*exact);
@@ -1510,7 +1541,9 @@ isize sock_send(fs::File* sock_file, const void* buf, usize len) {
     return static_cast<isize>(sent);
 }
 
-static isize read_stream(Socket& s, void* buf, usize len, bool timed) {
+constexpr isize MINIOS_NET_RECEIVE_RETRY_RESULT = -2;
+
+static isize read_stream(Socket& s, void* buf, usize len) {
     usize got = 0;
     bool closed = false;
     PendingAck update{};
@@ -1531,10 +1564,8 @@ static isize read_stream(Socket& s, void* buf, usize len, bool timed) {
         tcp_send_segment(s.network, peer.ip, local_port, peer.port, update.sequence, update.number,
                          MINIOS_NET_TCP_ACK_MASK, update.window);
     }
-    if (timed && !closed) {
-        if (!got) {
-            return -2;
-        }
+    if (!got && !closed) {
+        return MINIOS_NET_RECEIVE_RETRY_RESULT;
     }
     return static_cast<isize>(got);
 }
@@ -1551,15 +1582,20 @@ isize sock_recv(fs::File* sock_file, void* buf, usize len) {
         return 0;
     }
 
-    const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
-        sync::IrqLockGuard g(s->lock);
-        return s->rx->size() > 0 || s->peer_closed;
-    });
-    if (!ready) {
-        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
-    }
+    for (;;) {
+        const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
+            sync::IrqLockGuard g(s->lock);
+            return s->rx->size() > 0 || s->peer_closed;
+        });
+        if (!ready) {
+            return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+        }
 
-    return read_stream(*s, buf, len, false);
+        const auto count = read_stream(*s, buf, len);
+        if (count != MINIOS_NET_RECEIVE_RETRY_RESULT) {
+            return count;
+        }
+    }
 }
 
 isize sock_recv_timeout(fs::File* sock_file, void* buf, usize len, u64 timeout_ticks) {
@@ -1574,21 +1610,15 @@ isize sock_recv_timeout(fs::File* sock_file, void* buf, usize len, u64 timeout_t
         return 0;
     }
 
-    u64 deadline = arch::timer::ticks() + timeout_ticks;
-    while (arch::timer::ticks() < deadline) {
-        bool ready = false;
-        {
-            sync::IrqLockGuard g(s->lock);
-            ready = (s->rx->size() > 0 || s->peer_closed);
-        }
-        if (ready) {
-            break;
+    const auto start = arch::timer::ticks();
+    for (;;) {
+        const auto count = read_stream(*s, buf, len);
+        if (count != MINIOS_NET_RECEIVE_RETRY_RESULT || arch::timer::ticks() - start >= timeout_ticks) {
+            return count;
         }
         poll_rx();
         sched::sleep_ticks(1);
     }
-
-    return read_stream(*s, buf, len, true);
 }
 
 isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst) {
@@ -1627,20 +1657,7 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
     return ipv4_send(dst.ip, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;
 }
 
-isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src) {
-    if (!sock_file || !sock_file->priv) {
-        return -1;
-    }
-    auto* s = static_cast<Socket*>(sock_file->priv);
-
-    const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
-        sync::IrqLockGuard g(s->lock);
-        return !s->udp_rx_queue.empty();
-    });
-    if (!ready) {
-        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
-    }
-
+static isize read_datagram(Socket* s, void* buf, usize len, SockAddr* out_src) {
     SkBuff* skb = nullptr;
     {
         sync::IrqLockGuard g(s->lock);
@@ -1650,7 +1667,7 @@ isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src
         }
     }
     if (!skb) {
-        return 0;
+        return MINIOS_NET_RECEIVE_RETRY_RESULT;
     }
 
     usize copy_len = skb->len() < len ? skb->len() : len;
@@ -1663,46 +1680,43 @@ isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src
     return static_cast<isize>(copy_len);
 }
 
+isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src) {
+    if (!sock_file || !sock_file->priv) {
+        return -1;
+    }
+    auto* s = static_cast<Socket*>(sock_file->priv);
+
+    for (;;) {
+        const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
+            sync::IrqLockGuard g(s->lock);
+            return !s->udp_rx_queue.empty();
+        });
+        if (!ready) {
+            return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+        }
+
+        const auto received = read_datagram(s, buf, len, out_src);
+        if (received != MINIOS_NET_RECEIVE_RETRY_RESULT) {
+            return received;
+        }
+    }
+}
+
 isize sock_recvfrom_timeout(fs::File* sock_file, void* buf, usize len, SockAddr* out_src, u64 timeout_ticks) {
     if (!sock_file || !sock_file->priv) {
         return -1;
     }
     auto* s = static_cast<Socket*>(sock_file->priv);
 
-    u64 deadline = arch::timer::ticks() + timeout_ticks;
-    while (arch::timer::ticks() < deadline) {
-        bool ready = false;
-        {
-            sync::IrqLockGuard g(s->lock);
-            ready = !s->udp_rx_queue.empty();
-        }
-        if (ready) {
-            break;
+    const auto start = arch::timer::ticks();
+    for (;;) {
+        const auto received = read_datagram(s, buf, len, out_src);
+        if (received != MINIOS_NET_RECEIVE_RETRY_RESULT || arch::timer::ticks() - start >= timeout_ticks) {
+            return received;
         }
         poll_rx();
         sched::sleep_ticks(1);
     }
-
-    SkBuff* skb = nullptr;
-    {
-        sync::IrqLockGuard g(s->lock);
-        if (!s->udp_rx_queue.empty()) {
-            skb = lib::container_of(s->udp_rx_queue.pop_front(), &SkBuff::link);
-            --s->udp_queued;
-        }
-    }
-    if (!skb) {
-        return -2;  // Timed out
-    }
-
-    usize copy_len = skb->len() < len ? skb->len() : len;
-    memcpy(buf, skb->data, copy_len);
-    if (out_src) {
-        out_src->ip = skb->src_ip;
-        out_src->port = skb->src_port;
-    }
-    SkBuff::free(skb);
-    return static_cast<isize>(copy_len);
 }
 
 void sock_close(fs::File* sock_file) {
@@ -1730,6 +1744,54 @@ EnqueueResult simulate_connection(fs::File& file) {
     }
     sock_put(child);
     return EnqueueResult::MINIOS_NET_TEST_QUEUE_FULL;
+}
+
+bool check_control_segments() {
+    Socket socket{};
+    socket.init_fields(MINIOS_NET_SOCKET_STREAM_TYPE);
+    lib::ScopedOwner<SkBuff, SkBuff::free> empty(SkBuff::alloc());
+    if (!socket.rx || !empty) {
+        return false;
+    }
+    socket.tcp_state = TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE;
+    socket.rcv_nxt = UINT32_MAX - 1;
+    const auto original = socket.snd_una;
+    const auto window = socket.congestion.peer_win;
+    const u8 sample = 1;
+    const auto queued = enqueue_retrans_locked(&socket, original, MINIOS_NET_TCP_ACK_MASK, &sample, 1);
+    if (!queued) {
+        return false;
+    }
+    ++socket.snd_nxt;
+    insert_ooo_segment_locked(&socket, socket.rcv_nxt + 2, &sample, 1);
+    if (socket.ooo_count != 1) {
+        return false;
+    }
+    IncomingSegment control{};
+    control.flags = MINIOS_NET_TCP_ACK_MASK;
+    control.seq = socket.rcv_nxt;
+    control.ack = socket.snd_nxt + 1;
+    handle_segment(&socket, control, empty.get());
+    if (socket.snd_una != original || socket.congestion.peer_win != window) {
+        return false;
+    }
+    control.ack = socket.snd_nxt;
+    control.seq += MINIOS_NET_SOCKET_RX_BYTES;
+    handle_segment(&socket, control, empty.get());
+    if (socket.snd_una != original || socket.retrans_queue.empty()) {
+        return false;
+    }
+    control.flags = MINIOS_NET_TCP_RST_MASK;
+    handle_segment(&socket, control, empty.get());
+    if (socket.peer_closed || socket.ooo_count != 1) {
+        return false;
+    }
+    control.seq = socket.rcv_nxt;
+    handle_segment(&socket, control, empty.get());
+    if (!socket.peer_closed || !socket.retrans_queue.empty()) {
+        return false;
+    }
+    return socket.ooo_queue.empty() && !socket.ooo_count;
 }
 
 u64 final_ack_count() {

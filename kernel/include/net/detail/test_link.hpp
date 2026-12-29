@@ -13,6 +13,8 @@ enum class EnqueueResult : u8 {
 [[nodiscard]] EnqueueResult simulate_connection(fs::File& file);
 // 单次丢包与逆序发送仅用于已建立的回环连接。模拟发送不修改调用者的缓冲区。
 void drop_next_data_segment();
+// 未注册的内存套接字校验控制段及清理，不调用网卡或发送报文。
+[[nodiscard]] bool check_control_segments();
 [[nodiscard]] u64 final_ack_count();
 [[nodiscard]] bool retransmit_pending(fs::File& file);
 [[nodiscard]] bool send_reversed_pair(fs::File& file);

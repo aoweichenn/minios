@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/net.hpp>
 #include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
@@ -169,6 +170,21 @@ void test_allocation_failures() {
     lib::kprintf("[phase9] allocation failures + kernel charge rollback: PASS\n");
 }
 
+void cancel_sleeping_request(IoUring& ring, fs::File* file, u8 op) {
+    BufferRef data(1);
+    const Sqe request{op, 0, file, data.data(), 1, MINIOS_IO_URING_CURRENT_OFFSET, 4, 0, data};
+    const auto accepted = ring.submit_sqe(request);
+    KASSERT(accepted, "queue blocking transfer");
+    wait_for_blocked_io(ring);
+    const auto interrupted = uring_cancel(&ring, request.user_data);
+    KASSERT(interrupted, "cancel sleeping executor");
+    uring_enter(&ring, 1);
+    Cqe completion{};
+    const auto got = ring.peek_cqe(completion);
+    KASSERT(got && completion.res == MINIOS_IO_URING_CANCELED_ERROR, "blocked cancellation");
+    KASSERT(completion.user_data == request.user_data, "completion identity");
+}
+
 void test_ring_cancel() {
     auto* const ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK, 4);
     fs::File* reader = nullptr;
@@ -193,6 +209,18 @@ void test_ring_cancel() {
     }
     const auto missing = uring_cancel(ring, 1);
     KASSERT(!missing, "canceled completed request");
+    auto* const datagram = net::sock_create(net::MINIOS_NET_SOCKET_DGRAM_TYPE);
+    KASSERT(datagram, "UDP cancellation fixture");
+    cancel_sleeping_request(*ring, datagram, MINIOS_IO_URING_READ_OP);
+    net::sock_close(datagram);
+    constexpr usize MINIOS_TEST_PIPE_CAPACITY_BYTES = 65536;
+    BufferRef contents(MINIOS_TEST_PIPE_CAPACITY_BYTES);
+    KASSERT(contents.data(), "pipe buffer fixture");
+    const auto filled = fs::write(writer, contents.data(), MINIOS_TEST_PIPE_CAPACITY_BYTES);
+    KASSERT(filled == MINIOS_TEST_PIPE_CAPACITY_BYTES, "fill pipe");
+    cancel_sleeping_request(*ring, writer, MINIOS_IO_URING_WRITE_OP);
+    const auto drained = fs::read(reader, contents.data(), MINIOS_TEST_PIPE_CAPACITY_BYTES);
+    KASSERT(drained == filled, "canceled write changed pipe");
     const auto again = ring->submit_sqe(blocked);
     KASSERT(again, "resubmit after cancellation");
     wait_for_blocked_io(*ring);

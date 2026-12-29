@@ -53,23 +53,28 @@ isize pipe_read(File* f, void* buf, usize len) {
     if (len == 0) {
         return 0;
     }
-    const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
-        sync::IrqLockGuard g(p->lock);
-        return p->count > 0 || p->writers == 0;
-    });
-    if (!ready) {
-        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
-    }
-
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
-    {
+    for (;;) {
+        const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
+            sync::IrqLockGuard g(p->lock);
+            return p->count > 0 || p->writers == 0;
+        });
+        if (!ready) {
+            return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+        }
+
         sync::IrqLockGuard g(p->lock);
+        // 另一个读者可能已取走数据，只有写者全部退出才是真正的 EOF。
+        if (!p->count && p->writers) {
+            continue;
+        }
         while (got < len && p->count > 0) {
             dst[got++] = p->data[p->head];
             p->head = (p->head + 1) % MINIOS_FS_PIPE_BUFFER_BYTES;
             --p->count;
         }
+        break;
     }
     if (got > 0) {
         p->poll_wq.wake_all(MINIOS_FS_POLL_OUT_MASK);

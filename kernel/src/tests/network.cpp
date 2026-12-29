@@ -106,6 +106,27 @@ static void test_listen_limits() {
     lib::kprintf("[limits] somaxconn 4096 + queue 65: PASS\n");
 }
 
+static void test_udp_capacity(fs::File* sender, fs::File* receiver) {
+    constexpr SockAddr MINIOS_TEST_UDP_LOOPBACK_ADDRESS{MINIOS_NET_IPV4_LOOPBACK_ADDR, 9001};
+    constexpr u8 MINIOS_TEST_UDP_QUEUE_LIMIT = 64;
+    for (u8 i = 0; i <= MINIOS_TEST_UDP_QUEUE_LIMIT; ++i) {
+        const auto sent = sock_sendto(sender, &i, 1, MINIOS_TEST_UDP_LOOPBACK_ADDRESS);
+        KASSERT(sent == 1, "loopback UDP send");
+    }
+    for (u8 i = 0; i < MINIOS_TEST_UDP_QUEUE_LIMIT; ++i) {
+        u8 byte{};
+        const auto received = sock_recvfrom_timeout(receiver, &byte, 1, nullptr, 0);
+        KASSERT(received == 1 && byte == i, "UDP FIFO order");
+    }
+    const auto events = receiver->fops->poll(receiver, nullptr);
+    KASSERT(!(events & fs::MINIOS_FS_POLL_IN_MASK), "unbounded UDP queue");
+    const auto sent = sock_sendto(sender, "X", 1, MINIOS_TEST_UDP_LOOPBACK_ADDRESS);
+    u8 byte{};
+    const auto after = sock_recvfrom_timeout(receiver, &byte, 1, nullptr, 0);
+    KASSERT(sent == 1 && after == 1, "UDP queue failed to reopen");
+    KASSERT(byte == 'X', "UDP dropped wrong packet");
+}
+
 static void test_stream_window() {
     constexpr SockAddr MINIOS_NET_TEST_WINDOW_ADDRESS{MINIOS_NET_IPV4_LOOPBACK_ADDR, 8079};
     constexpr usize MINIOS_NET_TEST_WINDOW_BYTES = 32768;
@@ -230,6 +251,8 @@ void check_network() {
     KASSERT(!dns::valid_hostname(host), "encoded name exceeds 255 bytes");
     host[sizeof(host) - 2] = '.';
     KASSERT(dns::valid_hostname(host), "maximum DNS name");
+    const auto controls = net::detail::check_control_segments();
+    KASSERT(controls, "TCP control window or reset cleanup");
     test_stream_window();
     test_listen_limits();
     // --- Test 1: ICMP Ping (real QEMU/UTM SLIRP gateway 10.0.2.2 + loopback)
@@ -274,6 +297,8 @@ void check_network() {
     SockAddr from{};
     isize un = sock_recvfrom(udp_rx, ubuf, sizeof(ubuf) - 1, &from);
     KASSERT(un == static_cast<isize>(strlen(umsg)) && strcmp(ubuf, umsg) == 0, "udp recvfrom mismatch");
+    test_udp_capacity(udp_tx, udp_rx);
+    lib::kprintf("[phase7] TCP control and UDP queue boundaries: PASS\n");
     sock_close(udp_tx);
     sock_close(udp_rx);
     lib::kprintf("[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS\n");

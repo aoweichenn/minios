@@ -36,6 +36,28 @@ constexpr u32 MINIOS_IO_URING_DEFAULT_ENTRIES = 256;
 constexpr u32 MINIOS_IO_URING_ENTRY_LIMIT = 32768;
 constexpr u32 MINIOS_IO_URING_COMPLETION_RATIO = 2;
 
+constexpr u64 MINIOS_IO_URING_CURRENT_OFFSET = UINT64_MAX;
+// 只拥有描述符副本，数据区归提交者。替换 O(n) 且失败保持原表，查找 O(1)。
+// 仅由注册接口在队列静止时替换。返回的借用指针在下次成功替换前有效。
+class RegisteredBuffers {
+public:
+    RegisteredBuffers() = default;
+    RegisteredBuffers(const RegisteredBuffers&) = delete;
+    RegisteredBuffers& operator=(const RegisteredBuffers&) = delete;
+    ~RegisteredBuffers() { delete[] this->entries_; }
+    [[nodiscard]] const FixedBuffer* lookup(usize index) const {
+        if (index >= this->size_) {
+            return nullptr;
+        }
+        return &this->entries_[index];
+    }
+
+private:
+    friend bool uring_register_buffers(struct IoUring*, const FixedBuffer*, usize);
+    [[nodiscard]] bool replace(const FixedBuffer* buffers, usize count);
+    FixedBuffer* entries_ = nullptr;
+    usize size_ = 0;
+};
 struct Sqe {
     u8 opcode = MINIOS_IO_URING_NOP_OP;
     u8 flags = 0;
@@ -44,7 +66,7 @@ struct Sqe {
     usize len = 0;
     u64 offset = 0;
     u64 user_data = 0;
-    u16 buf_index = 0;  // Index into registered fixed_bufs[] for *_FIXED ops
+    u16 buf_index = 0;  // Index into the registered buffer table for *_FIXED ops
 };
 
 struct Cqe {
@@ -71,8 +93,7 @@ struct IoUring {
     u32 sq_entries = 0;
     u32 cq_entries = 0;
     bool cancel_chain = false;  // 完成队列满时，保留跨批次的链接取消状态。
-    FixedBuffer* fixed_bufs = nullptr;
-    usize num_fixed_bufs = 0;
+    RegisteredBuffers buffers;
 
     bool sqpoll_enabled = false;
     lib::Atomic<bool> sqpoll_stop{false};
@@ -91,7 +112,8 @@ struct IoUring {
 // 深度在 1 到 32768 之间，向上取整到二次幂。分配失败返回空指针。
 // 仅支持单生产者和单消费者。调用方停止提交后通过 uring_destroy 释放。
 IoUring* uring_setup(u32 flags = 0, u32 entries = MINIOS_IO_URING_DEFAULT_ENTRIES);
-// 仅在没有请求执行时替换描述符。缓冲区由调用者持有，至少存活到请求完成。
+// 仅允许唯一提交者调用。存在待执行、在途或未收割请求时返回 false，不更换旧表。
+// 调用者必须保留缓冲区直到完成项被收割，且不得并发提交或销毁队列。
 bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count);
 // 同步模式返回实际处理数。完成队列满时保留未处理提交，由调用方收割后重试。
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);

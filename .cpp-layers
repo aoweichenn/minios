@@ -12,3 +12,5 @@ source-5	5	kernel/src/arch,kernel/src/mm	-
 source-7	7	kernel/src/init	-
 runtime	7	kernel/include/init	init/
 tests	7	kernel/include/tests,kernel/src/tests	tests/
+layout	2	kernel/include/mm/layout.hpp,kernel/include/mm/page_descriptor.hpp	mm/layout.hpp,mm/page_descriptor.hpp
+firmware	6	kernel/include/mm/dtb.hpp,kernel/include/mm/detail/dtb.hpp,kernel/src/mm/dtb.cpp,kernel/src/mm/dtb_reader.cpp	mm/dtb.hpp,mm/detail/dtb.hpp

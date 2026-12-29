@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -177,8 +178,10 @@ bool init() {
         u32 magic = regs[MINIOS_DRIVERS_VIRTIO_BLK_MAGIC_OFFSET / 4];
         u32 ver = regs[MINIOS_DRIVERS_VIRTIO_BLK_VERSION_OFFSET / 4];
         u32 devid = regs[MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID_OFFSET / 4];
-        if (magic == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID &&
-            (ver == 1 || ver == 2)) {
+        if (!virtio::supports_version(ver)) {
+            continue;
+        }
+        if (magic == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID) {
             g_mmio_base = base;
             g_version = ver;
             break;

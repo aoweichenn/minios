@@ -74,7 +74,10 @@ struct Task {
     // EEVDF / CFS scheduling attributes
     u64 base_weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
     lib::Atomic<u64> weight{MINIOS_SCHED_TASK_NICE0_WEIGHT};
-    sync::PiMutex* held_pi = nullptr;  // Protected by PiMutex's donation lock.
+    // Protected by PiMutex's donation lock. A task can wait on just one mutex.
+    sync::PiMutex* held_pi = nullptr;
+    sync::PiMutex* waiting_pi = nullptr;
+    Task* pi_wait_next = nullptr;
     u64 vruntime = 0;
     u64 vdeadline = 0;
     u64 slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;

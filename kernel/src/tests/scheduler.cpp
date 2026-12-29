@@ -55,6 +55,7 @@ void sleeper_worker(void*) {
 // Topic C1: Priority-Inheritance Mutex verification (prevents Priority
 // Inversion)
 sync::PiMutex g_pi_mtx;
+sync::PiMutex g_chain_mtx;
 lib::Atomic<bool> g_pi_low_locked{false};
 lib::Atomic<bool> g_pi_release{false};
 lib::Atomic<u64> g_pi_observed_boost{0};
@@ -80,12 +81,19 @@ void pi_low_worker(void*) {
     exit_current(0);
 }
 
-void pi_high_worker(void*) {
-    while (!g_pi_low_locked.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        yield();
-    }
+void pi_middle_worker(void*) {
+    g_chain_mtx.lock();
     g_pi_mtx.lock();
     g_pi_mtx.unlock();
+    KASSERT(current()->weight.load() == 4096ULL, "middle holder lost donation");
+    g_chain_mtx.unlock();
+    KASSERT(current()->weight.load() == 512ULL, "middle holder did not restore its own weight");
+    exit_current(0);
+}
+
+void pi_high_worker(void*) {
+    g_chain_mtx.lock();
+    g_chain_mtx.unlock();
     exit_current(0);
 }
 
@@ -180,25 +188,39 @@ void check_scheduler() {
     // Topic C1: Priority Inheritance Mutex test (Low=256 boosted to High=4096,
     // then restored to 256!)
     g_pi_mtx.init();
+    g_chain_mtx.init();
     g_pi_low_locked.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_pi_release.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_pi_observed_boost.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_pi_observed_restored.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 
     Task* t_low = kthread_create("pi-low", pi_low_worker, nullptr, 256ULL);
+    KASSERT(t_low, "PI low task allocation");
     while (!g_pi_low_locked.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         yield();
     }
-    Task* t_high = kthread_create("pi-high", pi_high_worker, nullptr, 4096ULL);
-    // Wait briefly for t_high to block on g_pi_mtx and boost t_low!
-    u64 deadline = arch::read_time() + arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ / 2ULL;
+    auto* const middle = kthread_create("pi-middle", pi_middle_worker, nullptr, 512ULL);
+    KASSERT(middle, "PI middle task allocation");
+    // Hold the low-priority lock until both edges of the wait chain exist.
+    const auto deadline = arch::read_time() + arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+    while (g_pi_mtx.boost_count() == 0 && arch::read_time() < deadline) {
+        yield();
+    }
+    KASSERT(g_pi_mtx.boost_count() == 1, "missing middle-to-low donation");
+    auto* const t_high = kthread_create("pi-high", pi_high_worker, nullptr, 4096ULL);
+    KASSERT(t_high, "PI high task allocation");
     while (g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) < 4096ULL &&
            arch::read_time() < deadline) {
         yield();
     }
+    KASSERT(g_pi_mtx.boost_count() == 2, "high priority did not propagate through the middle task");
     g_pi_release.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    KASSERT(wait_pid(t_low->pid) == 0, "Topic C1 PI Mutex worker failed");
-    KASSERT(wait_pid(t_high->pid) == 0, "Topic C1 PI Mutex worker failed");
+    const auto low_result = wait_pid(t_low->pid);
+    const auto middle_result = wait_pid(middle->pid);
+    const auto high_result = wait_pid(t_high->pid);
+    KASSERT(low_result == 0, "PI low task failed");
+    KASSERT(middle_result == 0, "PI middle task failed");
+    KASSERT(high_result == 0, "PI high task failed");
     KASSERT(g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 4096ULL,
             "Topic C1 PI Mutex failed to boost low-priority holder!");
     KASSERT(g_pi_observed_restored.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == 256ULL,

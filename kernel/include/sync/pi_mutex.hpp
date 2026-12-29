@@ -6,8 +6,8 @@
 
 namespace sync {
 
-// Direct priority inheritance. Each owned lock contributes its highest
-// waiting weight until release. Donations do not propagate through chains.
+// Non-recursive, non-cancellable. Donations follow the owner's wait chain.
+// Callers must release all locks before exit and avoid cycles in lock order.
 class PiMutex {
 public:
     void init();
@@ -19,6 +19,9 @@ public:
 
 private:
     bool acquire_or_donate(sched::Task* self);
+    void donate_locked(u64 weight);
+    void take_ownership_locked(sched::Task* self);
+    sched::Task* contenders_ = nullptr;
     PiMutex* next_ = nullptr;
     u64 donation_ = 0;
     sched::Task* owner_ = nullptr;

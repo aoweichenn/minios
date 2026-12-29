@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <sys/auxv.h>
@@ -7,18 +9,29 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+namespace {
+constexpr uint64_t MINIOS_LAB_AUXV_PAGE_BYTES = 4096;
+constexpr uint64_t MINIOS_LAB_FD_SOFT_LIMIT = 2048;
+constexpr int32_t MINIOS_LAB_FD_DUPLICATE_START = 1024;
+}  // namespace
+
 int main() {
-    if (getauxval(AT_PAGESZ) != 4096 || !getauxval(AT_PHDR) || !getauxval(AT_ENTRY)) {
+    if (getauxval(AT_PAGESZ) != MINIOS_LAB_AUXV_PAGE_BYTES) {
         return 1;
     }
-    if (open("/tmp/abi/absent", O_RDONLY) != -1 || errno != ENOENT) {
+    if (!getauxval(AT_PHDR) || !getauxval(AT_ENTRY)) {
+        return 1;
+    }
+    const auto absent = open("/tmp/abi/absent", O_RDONLY);
+    if (absent != -1 || errno != ENOENT) {
         return 2;
     }
     rlimit limits{};
-    if (getrlimit(RLIMIT_NOFILE, &limits) != 0 || limits.rlim_max < 2048) {
+    const auto queried = getrlimit(RLIMIT_NOFILE, &limits);
+    if (queried != 0 || limits.rlim_max < MINIOS_LAB_FD_SOFT_LIMIT) {
         return 4;
     }
-    limits.rlim_cur = 2048;
+    limits.rlim_cur = MINIOS_LAB_FD_SOFT_LIMIT;
     if (syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &limits, nullptr) != 0) {
         return 5;
     }
@@ -26,12 +39,22 @@ int main() {
     if (fd < 0) {
         return 6;
     }
-    const auto high = fcntl(fd, F_DUPFD, 1024);
-    if (high != 1024 || close(high) != 0 || close(fd) != 0) {
+    const auto high = fcntl(fd, F_DUPFD, MINIOS_LAB_FD_DUPLICATE_START);
+    const auto closed = close(fd);
+    if (high < 0) {
+        return 7;
+    }
+    const auto high_closed = close(high);
+    if (high != MINIOS_LAB_FD_DUPLICATE_START) {
+        return 7;
+    }
+    if (closed != 0 || high_closed != 0) {
         return 7;
     }
     char prefix[] = "static-";
     char suffix[] = "musl\n";
-    iovec parts[] = {{prefix, sizeof(prefix) - 1}, {suffix, sizeof(suffix) - 1}};
-    return writev(STDOUT_FILENO, parts, 2) == 12 ? 0 : 3;
+    iovec parts[] = {{prefix, strlen(prefix)}, {suffix, strlen(suffix)}};
+    const auto expected = static_cast<ssize_t>(parts[0].iov_len + parts[1].iov_len);
+    const auto sent = writev(STDOUT_FILENO, parts, 2);
+    return sent == expected ? 0 : 3;
 }

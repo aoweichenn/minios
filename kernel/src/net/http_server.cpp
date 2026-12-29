@@ -90,7 +90,7 @@ usize disk_info(Workspace& buffers) {
     }
     constexpr auto MINIOS_NET_HTTP_BLOCKS_PER_MIB =
         lib::MINIOS_LIB_SIZE_MIB_BYTES / drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES;
-    // MiniFS 的 total_blocks 不包含保留的第 0 块。
+    // MiniFS 的 total_blocks 不包含为 WAL 实验保留的最后一块。
     return lib::ksnprintf(buffers.body, sizeof(buffers.body),
                           "minifs v%u (ext4-style)\nGroups: %u\nSize: %lu MiB (Free: %lu MiB)\n"
                           "Inodes: %lu (Free: %lu)\nExtMerge: %lu  ExtSplit: %lu\n",

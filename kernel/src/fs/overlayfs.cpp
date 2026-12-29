@@ -131,8 +131,9 @@ void ovl_truncate(Inode* ino, u64 new_size) {
     if (!oip->is_upper) {
         copy_up(oip);
     }
-    if (oip->backing && oip->backing->iops && oip->backing->iops->truncate) {
-        oip->backing->iops->truncate(oip->backing, new_size);
+    const auto* ops = oip->backing ? oip->backing->iops : nullptr;
+    if (ops && ops->truncate) {
+        ops->truncate(oip->backing, new_size);
     }
     ino->size = new_size;
 }

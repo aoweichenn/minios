@@ -36,6 +36,9 @@ def exercise(command):
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
             output.extend(tail)
+            prompt = output.index(b"root@minios")
+            if b"[timer] tick #" in output[prompt:]:
+                raise RuntimeError("时钟中断日志侵入 Shell 会话")
             if b"argv[2] = 'two words'" not in output:
                 raise RuntimeError("execve 参数传递失败")
             if b"not a valid RISC-V ELF64" not in output or not re.search(rb"\nafter-exec\r*\n", output):

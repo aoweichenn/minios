@@ -514,7 +514,10 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
             covered = area->end;
         }
     }
-    if (covered < end || !isolate_locked(mm, start, end)) {
+    if (covered < end) {
+        return false;
+    }
+    if (!isolate_locked(mm, start, end)) {
         return false;
     }
     for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {

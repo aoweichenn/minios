@@ -2,17 +2,17 @@
 """Chapter 10. Pipe, epoll and page-cache experiments on disposable lesson-08 builds."""
 import argparse
 
-from book_labs import ROOT, check, run
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
 from book_net import install_credit
-from book_machine import ELF, replace, snapshot
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
 
-LAB = ROOT / "docs/labs/events"
-EP = "kernel/fs/epoll.cpp"
-shown = set()
+MINIOS_BOOK_EVENTS_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/events"
+MINIOS_BOOK_EVENTS_EPOLL_PATH = "kernel/fs/epoll.cpp"
+MINIOS_BOOK_EVENTS_SHOWN_WARNINGS = set()
 
 
 def fragment(name):
-    return (LAB / (name + ".hpp")).read_text()
+    return (MINIOS_BOOK_EVENTS_LAB_DIR / (name + ".hpp")).read_text()
 
 
 def verify(d, name, expected):
@@ -23,15 +23,15 @@ def verify(d, name, expected):
     setup = "    arch::write_sie(arch::read_sie() & ~arch::SIE_STIE);\n"
     k.write_text('extern "C" void book_events();\n' + s[:start] +
                  "    fs::init();\n" + setup + "    book_events();\n" + s[end:])
-    with (d / EP).open("a") as out:
+    with (d / MINIOS_BOOK_EVENTS_EPOLL_PATH).open("a") as out:
         out.write("\n" + fragment("common") + fragment(name))
     build = run(d, "make", "-j4", "build")
     for line in build.splitlines():
-        if "warning:" in line and line not in shown:
+        if "warning:" in line and line not in MINIOS_BOOK_EVENTS_SHOWN_WARNINGS:
             print(line)
-            shown.add(line)
+            MINIOS_BOOK_EVENTS_SHOWN_WARNINGS.add(line)
     log = run(d, "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
-              "-smp", "1", "-m", "128M", "-nic", "none", "-kernel", ELF)
+              "-smp", "1", "-m", "128M", "-nic", "none", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, "Self-checks complete")
     lines = [x for x in log.splitlines() if x.startswith("[book] ")]
     actual = [x[7:] for x in lines]
@@ -69,7 +69,7 @@ def pressure(d):
         replace(path, "                while (written + chunk < len",
                 "                if (PAGE_SIZE - p->count < need) continue;\n"
                 "                while (written + chunk < len")
-        replace(other / EP, "namespace fs {", "#define WHOLE_WRITE 1\nnamespace fs {")
+        replace(other / MINIOS_BOOK_EVENTS_EPOLL_PATH, "namespace fs {", "#define WHOLE_WRITE 1\nnamespace fs {")
         verify(other, "pressure", ["[pressure] first=2 stream=ZXY", "[pressure] closed first=-1 mask=12 next=-1"])
 
 
@@ -96,7 +96,7 @@ def stale(d):
 
 def stale_trial(other, repair):
     if repair:
-        p = other / EP
+        p = other / MINIOS_BOOK_EVENTS_EPOLL_PATH
         old = "        if (timeout_ticks == 0) {\n            return 0;"
         replace(p, old, """        if (timeout_ticks == 0) {
             if (ncand) continue;
@@ -121,7 +121,7 @@ def fanout(d):
 
 
 def cost(d):
-    p = d / EP
+    p = d / MINIOS_BOOK_EVENTS_EPOLL_PATH
     replace(p, "struct EventPoll;", """struct EventPoll;
 struct Counts { u32 add, cb, link, live, mod, del; };
 Counts stats{};""")
@@ -138,7 +138,7 @@ Counts stats{};""")
 
 
 def gap_trial(d, repair):
-    p = d / EP
+    p = d / MINIOS_BOOK_EVENTS_EPOLL_PATH
     replace(p, "struct EventPoll;", "struct EventPoll;\nFile* inject = nullptr;")
     key = "        if (target_wq) {"
     replace(p, key, """        if (inject) {
@@ -163,7 +163,7 @@ def gap(d):
 
 def blocking_trial(d, repair):
     if repair:
-        p = d / EP
+        p = d / MINIOS_BOOK_EVENTS_EPOLL_PATH
         # Record publication inside the critical section. Notify only after dropping ep->lock.
         s = p.read_text()
         begin = s.index("    if (op == EPOLL_CTL_ADD)")
@@ -226,7 +226,7 @@ struct BookBytes { u64 staged, skb, ring, input; };
 inline BookBytes measured{};
 """
     (d / "kernel/fs/book.hpp").write_text(shared)
-    for rel in (EP, "kernel/net/tcp_socket.cpp", "kernel/fs/vfs.cpp"):
+    for rel in (MINIOS_BOOK_EVENTS_EPOLL_PATH, "kernel/net/tcp_socket.cpp", "kernel/fs/vfs.cpp"):
         path = d / rel
         path.write_text('#include "../fs/book.hpp"\n' + path.read_text())
     p = d / "kernel/fs/vfs.cpp"

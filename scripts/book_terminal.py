@@ -7,17 +7,17 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
 from book_net import equal, packets, report
 
-LAB = ROOT / "docs/labs/terminal"
-TCP = "kernel/net/tcp_socket.cpp"
-NET = "kernel/net/net.cpp"
-HTTP = "kernel/net/dns_http.cpp"
-QEMU = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-m", "128M",
+MINIOS_BOOK_TERMINAL_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/terminal"
+MINIOS_BOOK_TERMINAL_TCP_PATH = "kernel/net/tcp_socket.cpp"
+MINIOS_BOOK_TERMINAL_NET_PATH = "kernel/net/net.cpp"
+MINIOS_BOOK_TERMINAL_HTTP_PATH = "kernel/net/dns_http.cpp"
+MINIOS_BOOK_TERMINAL_QEMU_ARGS = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-m", "128M",
         "-display", "none", "-monitor", "none", "-serial", "stdio"]
-NIC = ["-netdev", "user,id=net0,restrict=on", "-device",
+MINIOS_BOOK_TERMINAL_NIC_ARGS = ["-netdev", "user,id=net0,restrict=on", "-device",
        "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56"]
 
 
@@ -39,19 +39,21 @@ def install(d, name, unit, setup="", prefix=""):
 }
 ''')
     with (d / unit).open("a") as stream:
-        stream.write("\n" + prefix + "\n" + (LAB / (name + ".hpp")).read_text())
+        stream.write("\n" + prefix + "\n" + (MINIOS_BOOK_TERMINAL_LAB_DIR / (name + ".hpp")).read_text())
     build(d)
 
 
 def guest(d, *args):
-    log = run(d, *QEMU, "-smp", "1", *(args or ["-nic", "none"]), "-kernel", ELF)
+    log = run(d, *MINIOS_BOOK_TERMINAL_QEMU_ARGS, "-smp", "1", *(args or ["-nic", "none"]),
+        "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, r"\[term\] done")
     return log
 
 
 @contextmanager
 def interactive(d, *args):
-    proc = subprocess.Popen([*QEMU, *args, "-kernel", ELF], cwd=d, stdin=subprocess.PIPE,
+    proc = subprocess.Popen([*MINIOS_BOOK_TERMINAL_QEMU_ARGS, *args, "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH],
+        cwd=d, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     pending = bytearray()
 
@@ -121,7 +123,7 @@ def editor():
         with (d / "build/test.img").open("xb") as disk:
             disk.truncate(4 << 20)
         with interactive(d, "-smp", "4", "-drive", "file=build/test.img,if=none,format=raw,id=hd",
-                         "-device", "virtio-blk-device,drive=hd", *NIC) as io:
+                         "-device", "virtio-blk-device,drive=hd", *MINIOS_BOOK_TERMINAL_NIC_ARGS) as io:
             prompt = b"\x1b[0m# "
             io(prompt)
 
@@ -151,8 +153,8 @@ def editor():
 def assembly():
     with snapshot("13") as d:
         build(d)
-        asm = run(d, tool("llvm-objdump"), "-d", "-C", ELF)
-        symbols = run(d, tool("llvm-nm"), "-C", "-S", ELF)
+        asm = run(d, tool("llvm-objdump"), "-d", "-C", MINIOS_BOOK_MACHINE_ELF_PATH)
+        symbols = run(d, tool("llvm-nm"), "-C", "-S", MINIOS_BOOK_MACHINE_ELF_PATH)
         print(check(symbols, r"(?m)^.*::g_napi_scheduled.*$").group())
         start = asm.index("<net::(anonymous namespace)::net_napi_thread(void*)>:")
         stop = asm.index("<net::poll_rx()>:", start)
@@ -173,8 +175,8 @@ extern "C" u32 book_rx(unsigned field) {
 }
 }
 ''')
-        install(d, "napi", NET)
-        log = guest(d, *NIC, "-object", "filter-dump,id=book,netdev=net0,file=frames.pcap")
+        install(d, "napi", MINIOS_BOOK_TERMINAL_NET_PATH)
+        log = guest(d, *MINIOS_BOOK_TERMINAL_NIC_ARGS, "-object", "filter-dump,id=book,netdev=net0,file=frames.pcap")
         report(log, "napi", [
             f"work={work} used={used} last={last} avail={64+last} mask={mask} polls={polls}"
             for work, used, last, mask, polls in [
@@ -195,7 +197,7 @@ extern "C" u32 book_rx(unsigned field) {
 
 def worker():
     with snapshot("13") as d:
-        p = d / NET
+        p = d / MINIOS_BOOK_TERMINAL_NET_PATH
         replace(p, "void net_napi_thread(void*) {", """lib::Atomic<bool> book_done{false};
 void net_napi_thread(void*) {
     bool sent = false;
@@ -218,8 +220,8 @@ void net_napi_thread(void*) {
             before = arch::timer::ticks();
         }
         // Sleep briefly (1 tick''')
-        install(d, "worker", NET)
-        log = guest(d, *NIC)
+        install(d, "worker", MINIOS_BOOK_TERMINAL_NET_PATH)
+        log = guest(d, *MINIOS_BOOK_TERMINAL_NIC_ARGS)
         print(check(log, r"\[worker\] before scheduled=1 pending=1 empty=1").group())
         print(check(log, r"\[worker\] after work=1 ticks=[1-9]\d* pending=0").group())
 
@@ -227,12 +229,13 @@ void net_napi_thread(void*) {
 
 def run_tcp(fair):
     with snapshot("13") as d:
-        replace(d / TCP, "void tcp_timer_tick() {", "static u64 book_now;\nvoid tcp_timer_tick() {")
-        replace(d / TCP, "    u64 now = arch::timer::ticks();", "    u64 now = book_now;")
+        replace(d / MINIOS_BOOK_TERMINAL_TCP_PATH, "void tcp_timer_tick() {",
+            "static u64 book_now;\nvoid tcp_timer_tick() {")
+        replace(d / MINIOS_BOOK_TERMINAL_TCP_PATH, "    u64 now = arch::timer::ticks();", "    u64 now = book_now;")
         if fair:
-            replace(d / TCP, "            ++head->retries;",
+            replace(d / MINIOS_BOOK_TERMINAL_TCP_PATH, "            ++head->retries;",
                     "            if (nbatch == MAX_BATCH) continue;\n            ++head->retries;")
-        install(d, "tcp", TCP, prefix='#include "arch/csr.hpp"')
+        install(d, "tcp", MINIOS_BOOK_TERMINAL_TCP_PATH, prefix='#include "arch/csr.hpp"')
         log = guest(d)
         report(log, "seq", [
             "off=8 next=fffffffa acked=0 queued=1 ready=0 eof=0",
@@ -277,7 +280,7 @@ def reserve():
 
 def run_http(require_end):
     with snapshot("13") as d:
-        p = d / HTTP
+        p = d / MINIOS_BOOK_TERMINAL_HTTP_PATH
         # The tag defines two different types with this name. Select the one visible at http_get.
         replace(p, "bool http_get(", "using BookDecoder = ChunkDecoder;\nbool http_get(")
         replace(p, "dns_query_server(hostname, IP_DNS,", "dns_query_server(hostname, IP_LOOPBACK,")
@@ -289,7 +292,7 @@ def run_http(require_end):
         if require_end:
             replace(p, "    return total_bytes > 0;", """    return total_bytes > 0 && header_done &&
             (head_only || !is_chunked || chunk_dec.state == ChunkDecoder::Done);""")
-        install(d, "application", HTTP, "    fs::init();\n    net::init();")
+        install(d, "application", MINIOS_BOOK_TERMINAL_HTTP_PATH, "    fs::init();\n    net::init();")
         log = guest(d)
         report(log, "app", ["wire=32 cuts=561 decoded=13", "dns=25/41 id=1200 peer=40000",
                             "total=79 sep=1 state=4 remaining=0",
@@ -315,16 +318,16 @@ def watch():
                                        "pass=1 registered=32 ready=32"])
 
 
-CASES = [baseline, uart, editor, watch, napi, worker, tcp, reserve, application, complete]
+MINIOS_BOOK_TERMINAL_TEST_CASES = [baseline, uart, editor, watch, napi, worker, tcp, reserve, application, complete]
 
 
 def main():
-    options = {fn.__name__: fn for fn in CASES}
+    options = {fn.__name__: fn for fn in MINIOS_BOOK_TERMINAL_TEST_CASES}
     options["assembly"] = assembly
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", nargs="?", default="all", choices=["all", *options])
     case = parser.parse_args().case
-    for fn in CASES if case == "all" else [options[case]]:
+    for fn in MINIOS_BOOK_TERMINAL_TEST_CASES if case == "all" else [options[case]]:
         print("---", fn.__name__, "---", flush=True)
         fn()
 

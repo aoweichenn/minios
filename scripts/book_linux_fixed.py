@@ -4,19 +4,19 @@ import argparse
 from pathlib import Path
 import tempfile
 
-from book_labs import ROOT, check, run
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
 from book_machine import tool
-from book_terminal import QEMU
-from book_touch import LAB, initrd
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS
+from book_touch import MINIOS_BOOK_TOUCH_LAB_DIR, initrd
 
 
 def experiment(d, image, walk):
     run(d, tool("clang"), "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
         "-O2", "-fno-pic", "-ffreestanding", "-nostdlib", "-Wall", "-Werror",
-        "-c", LAB / "linux_fixed.c", "-o", "user.o")
-    run(d, tool("ld.lld"), "-T", ROOT / "user/user.ld", "-o", "init", "user.o")
+        "-c", MINIOS_BOOK_TOUCH_LAB_DIR / "linux_fixed.c", "-o", "user.o")
+    run(d, tool("ld.lld"), "-T", MINIOS_BOOK_LABS_ROOT_DIR / "user/user.ld", "-o", "init", "user.o")
     (d / "ram.cpio").write_bytes(initrd((d / "init").read_bytes(), proof=True))
-    qemu = list(QEMU)
+    qemu = list(MINIOS_BOOK_TERMINAL_QEMU_ARGS)
     qemu[qemu.index("-m")+1] = "512M"
     command = [*qemu, "-smp", "1", "-nic", "none", "-kernel", image, "-initrd", "ram.cpio",
                "-append", "console=ttyS0 nokaslr rdinit=/init panic=1 transparent_hugepage=never"]

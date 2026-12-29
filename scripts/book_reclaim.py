@@ -3,12 +3,12 @@
 import argparse
 import re
 
-from book_labs import ROOT, run, check
-from book_machine import ELF, replace, snapshot, tool
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, run, check
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 
-LAB = ROOT / "docs/labs/reclaim"
-VM = "kernel/mm/vmscan.cpp"
+MINIOS_BOOK_RECLAIM_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/reclaim"
+MINIOS_BOOK_RECLAIM_VMSCAN_PATH = "kernel/mm/vmscan.cpp"
 
 
 def baseline():
@@ -43,7 +43,7 @@ def history():
 
 
 def user_install(d, name):
-    (d / "user/phase5_test.cpp").write_text((LAB / (name + ".cpp")).read_text())
+    (d / "user/phase5_test.cpp").write_text((MINIOS_BOOK_RECLAIM_LAB_DIR / (name + ".cpp")).read_text())
     p = d / "kernel/proc/syscall.cpp"
     replace(p, '#include <proc/syscall.hpp>', '#include <proc/syscall.hpp>\nextern "C" void book_tick(u64);')
     replace(p, "case SYS_WRITE: {", "case 80: book_tick(a0); ret = 0; break;\n    case SYS_WRITE: {")
@@ -71,7 +71,7 @@ def experiment(name):
             src += "    proc::syscall::run_phase5_selftest();\n"
         else:
             src = 'extern "C" void book_probe();\n' + src
-            if name in FILE_CASES:
+            if name in MINIOS_BOOK_RECLAIM_FILE_CASES:
                 src += "    fs::init();\n"
                 with (d / "fresh.img").open("xb") as disk:
                     disk.truncate(4 << 20)
@@ -80,7 +80,7 @@ def experiment(name):
             src += "    book_probe();\n"
         main.write_text(src + '    kprintf("[vm] finished\\n");\n    sbi::shutdown();\n}\n')
         if name == "rotate":
-            replace(d / VM, "swap_free_slot(static_cast<u64>(slot));\n            break;",
+            replace(d / MINIOS_BOOK_RECLAIM_VMSCAN_PATH, "swap_free_slot(static_cast<u64>(slot));\n            break;",
                     "swap_free_slot(static_cast<u64>(slot));\n"
                     "            tp->lru_link.unlink();\n"
                     "            g_inactive_lru.push_front(&tp->lru_link);\n"
@@ -88,12 +88,12 @@ def experiment(name):
             name_source = "capacity"
         else:
             name_source = name
-        with (d / VM).open("a") as stream:
-            stream.write("\n" + (LAB / "common.hpp").read_text() + "\n")
-            stream.write((LAB / (name_source+".hpp")).read_text() + "\n}\n")
+        with (d / MINIOS_BOOK_RECLAIM_VMSCAN_PATH).open("a") as stream:
+            stream.write("\n" + (MINIOS_BOOK_RECLAIM_LAB_DIR / "common.hpp").read_text() + "\n")
+            stream.write((MINIOS_BOOK_RECLAIM_LAB_DIR / (name_source+".hpp")).read_text() + "\n}\n")
         build(d)
-        log = run(d, *QEMU, "-smp", "4" if name == "targets" else "1",
-                  *devices, "-kernel", ELF)
+        log = run(d, *MINIOS_BOOK_TERMINAL_QEMU_ARGS, "-smp", "4" if name == "targets" else "1",
+                  *devices, "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
         print("\n".join(line for line in log.splitlines() if line.startswith(("[vm]", "[oom-killer]"))))
         check(log, r"\[vm\] finished")
         if name == "proc":
@@ -112,7 +112,7 @@ def experiment(name):
                 if len(bins)!=11 or sum(n << i for i,n in enumerate(bins)) != free:
                     raise SystemExit("buddy histogram does not sum to free pages")
                 print(f"weighted sum={free}")
-        for part in CASES[name]:
+        for part in MINIOS_BOOK_RECLAIM_TEST_CASES[name]:
             check(log, part)
         if name == "blocks":
             large = [int(x) for x in re.findall(r"large_units=(\d+)", log)]
@@ -126,8 +126,8 @@ def experiment(name):
                 print(check(asm, rf"(?m)^{addr}:.*").group())
 
 
-FILE_CASES = {"files", "cache", "order", "proc"}
-CASES = {
+MINIOS_BOOK_RECLAIM_FILE_CASES = {"files", "cache", "order", "proc"}
+MINIOS_BOOK_RECLAIM_TEST_CASES = {
     "access": ["trap code=15 .*spp=0", "clear bits=97", "read bits=d7",
                "demote bits=97 active=0 inactive=1", "read2 bits=d7", "promote .*up=1", "evict bits=600 .*bytes=38",
                "trap code=13 .*spp=0", "restored .*out=1 in=1 bytes=0", "exit=0 demand=1 cow=0"],
@@ -181,9 +181,10 @@ CASES = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", nargs="?", choices=["all", "baseline", "history", *CASES], default="all")
+    parser.add_argument("case", nargs="?",
+        choices=["all", "baseline", "history", *MINIOS_BOOK_RECLAIM_TEST_CASES], default="all")
     selected = parser.parse_args().case
-    for case in ["baseline", "history", *CASES] if selected == "all" else [selected]:
+    for case in ["baseline", "history", *MINIOS_BOOK_RECLAIM_TEST_CASES] if selected == "all" else [selected]:
         print("---", case, "---", flush=True)
         if case == "baseline":
             baseline()

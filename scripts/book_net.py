@@ -4,10 +4,10 @@ import argparse
 import re
 import struct
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
 
-LAB = ROOT / "docs/labs/net"
+MINIOS_BOOK_NET_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/net"
 
 
 def equal(got, expected, what):
@@ -33,7 +33,7 @@ def build(d, main, source=None):
     kmain.write_text('extern "C" void book_net();\n' + code[:start] + main + "\n" + code[end:])
     if source:
         with (d / "kernel/net/tcp_socket.cpp").open("a") as out:
-            out.write("\n" + (LAB / source).read_text())
+            out.write("\n" + (MINIOS_BOOK_NET_LAB_DIR / source).read_text())
     run(d, "make", "-j4", "build")
 
 
@@ -44,7 +44,7 @@ def boot(d, nic=False):
                    "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
                    "-object", "filter-dump,id=book,netdev=net0,file=frames.pcap"]
     log = run(d, "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
-              "-smp", "1", "-m", "128M", *options, "-kernel", ELF)
+              "-smp", "1", "-m", "128M", *options, "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, "Self-checks complete")
     return log
 
@@ -165,7 +165,7 @@ def stream(d):
 
 def observe(d, linger):
     path = d / "kernel/net/tcp_socket.cpp"
-    replace(path, "    return ipv4_send(dst_ip, IPPROTO_TCP, skb);", (LAB/"trace.hpp").read_text())
+    replace(path, "    return ipv4_send(dst_ip, IPPROTO_TCP, skb);", (MINIOS_BOOK_NET_LAB_DIR/"trace.hpp").read_text())
     replace(path, "    unregister_socket(s);", r'''    kprintf("[drop] port=%u state=%u una=%u nxt=%u rcv=%u\n",
             static_cast<u32>(s->local.port), static_cast<u32>(s->tcp_state), s->snd_una,
             s->snd_nxt, s->rcv_nxt);
@@ -228,7 +228,7 @@ def retain(path):
     }
     kprintf("[drop]''')
     marker = "        if (exact->tcp_state == TcpState::SynSent"
-    replace(path, marker, (LAB/"fin.hpp").read_text() + "\n" + marker)
+    replace(path, marker, (MINIOS_BOOK_NET_LAB_DIR/"fin.hpp").read_text() + "\n" + marker)
     anchor = '    kprintf("[phase7] TCP 3-way'
     replace(path, anchor, r'''    KASSERT(book_kept, "missing retained state");
     kprintf("[kept] final=%u una=%u rcv=%u\n", static_cast<u32>(book_kept->tcp_state),
@@ -256,7 +256,7 @@ def window(d):
 def pending(d):
     path = d / "kernel/net/net.cpp"
     marker = "bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {"
-    replace(path, marker, (LAB/"hold.hpp").read_text() + "\n" + marker)
+    replace(path, marker, (MINIOS_BOOK_NET_LAB_DIR/"hold.hpp").read_text() + "\n" + marker)
     replace(path, "        ipv4_input(skb);\n        return true;", r'''        static bool hold = true;
         if (hold && proto == IPPROTO_TCP && skb->len() == 40 && skb->data[33] == 0x10) {
             book_ack = skb;
@@ -309,9 +309,9 @@ def install_credit(d):
     path = d / "kernel/net/tcp_socket.cpp"
     replace(path, "    u32 ssthresh = 16384;", "    u32 ssthresh = 16384;\n    u32 peer_win = 0;")
     replace(path, "            if ((flags & TCP_ACK) && ack > exact->snd_una) {",
-            (LAB/"advance.hpp").read_text().rstrip())
+            (MINIOS_BOOK_NET_LAB_DIR/"advance.hpp").read_text().rstrip())
     replace(path, "            seq = s->snd_nxt;\n            s->snd_nxt += static_cast<u32>(chunk);",
-            (LAB/"guard.hpp").read_text().rstrip())
+            (MINIOS_BOOK_NET_LAB_DIR/"guard.hpp").read_text().rstrip())
     replace(path, "    usize got = 0;", "    usize got = 0;\n    u32 seq = 0, ack = 0;\n    u16 win = 0;")
     replace(path, "            --s->rx_count;\n        }\n    }\n    return static_cast<isize>(got);",
             r'''            --s->rx_count;
@@ -341,7 +341,7 @@ def transplant(d):
     # Bring only the task handoff protocol forward. Leave the WaitQueue callbacks at 07.
     for name in ("include/sched/task.hpp", "sched.cpp"):
         path = "kernel/sched/" + name
-        source = run(ROOT, "git", "show", "lesson-13:" + path)
+        source = run(MINIOS_BOOK_LABS_ROOT_DIR, "git", "show", "lesson-13:" + path)
         dest = d / path
         if name == "sched.cpp":
             orig = dest.read_text()

@@ -3,10 +3,10 @@
 import argparse
 import re
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
 
-LAB = ROOT / "docs/labs/sched"
+MINIOS_BOOK_SCHED_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/sched"
 
 
 def prepare(d):
@@ -17,7 +17,7 @@ def prepare(d):
             "Task* prev = rq.prev_to_finish;\n    ::book_landing(prev);")
     with sched.open("a") as out:
         for name in ("dispatch", "batch"):
-            out.write("\n" + (LAB / (name + ".hpp")).read_text())
+            out.write("\n" + (MINIOS_BOOK_SCHED_LAB_DIR / (name + ".hpp")).read_text())
     replace(kernel / "arch/riscv64/trap/trap.cpp", "        sched::preempt_schedule();",
             "        extern void book_trap(arch::trap::TrapFrame*);\n"
             "        book_trap(tf);\n        sched::preempt_schedule();")
@@ -53,7 +53,7 @@ def compare(d):
     replace(d / "kernel/init/kmain.cpp", "    sched::run_selftests();",
             "    extern void book_compare();\n    book_compare();")
     with (d / "kernel/sched/sched.cpp").open("a") as out:
-        out.write("\n" + (LAB / "compare.hpp").read_text())
+        out.write("\n" + (MINIOS_BOOK_SCHED_LAB_DIR / "compare.hpp").read_text())
     run(d, "make", "-j4", "build")
     log = run(d, "make", "run", "SMP=1")
     check(log, "Self-checks complete")
@@ -74,7 +74,7 @@ if __name__ == "__main__":
         parser.error("--repeat must be positive")
     with snapshot("04") as directory:
         prepare(directory)
-        disassembly = run(directory, tool("llvm-objdump"), "-d", "-C", ELF)
+        disassembly = run(directory, tool("llvm-objdump"), "-d", "-C", MINIOS_BOOK_MACHINE_ELF_PATH)
         for _ in range(args.repeat):
             observe(directory, disassembly)
     with snapshot("04") as directory:

@@ -5,14 +5,14 @@ import plistlib
 import struct
 import zlib
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
 
-LAB = ROOT / "docs/labs/scale"
-BLOCK = 4096
-GIB = 1 << 30
-FS = "kernel/fs/minifs.cpp"
-BLK = "kernel/drivers/virtio_blk.cpp"
+MINIOS_BOOK_SCALE_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/scale"
+MINIOS_BOOK_SCALE_BLOCK_BYTES = 4096
+MINIOS_BOOK_SCALE_GIB_BYTES = 1 << 30
+MINIOS_BOOK_SCALE_MINIFS_PATH = "kernel/fs/minifs.cpp"
+MINIOS_BOOK_SCALE_DRIVER_PATH = "kernel/drivers/virtio_blk.cpp"
 
 
 def expect(actual, wanted):
@@ -24,7 +24,7 @@ class Image:
     """Read only the teaching images produced here. No host mount."""
     def __init__(self, path):
         self.path = path
-        self.blocks = path.stat().st_size // BLOCK
+        self.blocks = path.stat().st_size // MINIOS_BOOK_SCALE_BLOCK_BYTES
         sb = struct.unpack_from("<IIQQIIIIQQQQII", self.block(0))
         magic, version, self.usable, self.inodes, self.bpg, self.ipg, self.itbl, self.ng, \
             self.gdt, self.gdt_len, log, log_len, root, _ = sb
@@ -37,9 +37,9 @@ class Image:
         if not 0 <= n < self.blocks:
             raise SystemExit(f"block outside image {n}")
         with self.path.open("rb") as f:
-            f.seek(n * BLOCK)
-            data = f.read(BLOCK)
-        expect(len(data), BLOCK)
+            f.seek(n * MINIOS_BOOK_SCALE_BLOCK_BYTES)
+            data = f.read(MINIOS_BOOK_SCALE_BLOCK_BYTES)
+        expect(len(data), MINIOS_BOOK_SCALE_BLOCK_BYTES)
         return data
 
     def group(self, g):
@@ -99,15 +99,16 @@ class Image:
         typ, _, size = self.inode(ino)[:3]
         expect(typ, 1)
         pages = self.extents(ino)[0]
-        return b"".join(self.block(pages[i]) if i in pages else bytes(BLOCK)
-                        for i in range((size + BLOCK - 1) // BLOCK))[:size]
+        return b"".join(self.block(pages[i]) if i in pages else bytes(MINIOS_BOOK_SCALE_BLOCK_BYTES)
+                        for i in range((size + MINIOS_BOOK_SCALE_BLOCK_BYTES - 1)
+                            // MINIOS_BOOK_SCALE_BLOCK_BYTES))[:size]
 
     def marker(self):
         expect(self.directory(), {"boot_marker.txt": 2})
         expect(self.contents(2), b"minifs-persisted-ok")
         group = self.group(0)
         for bitmap in group[:2]:
-            expect(self.block(bitmap), b"\x03" + bytes(BLOCK - 1))
+            expect(self.block(bitmap), b"\x03" + bytes(MINIOS_BOOK_SCALE_BLOCK_BYTES - 1))
         expect(self.extents(1)[0], {0: group[3]})
         expect(self.extents(2)[0], {0: group[3] + 1})
         print(f"root={group[2]}:0 dir={group[3]} marker={group[2]}:128 data={group[3]+1} bytes=19")
@@ -133,7 +134,7 @@ def boot(d, path, smp=1, ram="128M", pci=True, slot=None, finish=r"\[scale\] don
     log = run(d, "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
               "-m", ram, "-smp", str(smp), "-nic", "none", "-drive",
               f"file=build/{path.name},if=none,format=raw,id=hd0",
-              "-device", args, "-kernel", ELF)
+              "-device", args, "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, finish)
     check(log, "Found VirtIO-" + ("PCI" if pci else "MMIO"))
     return log
@@ -164,7 +165,7 @@ def baseline():
 def large():
     with snapshot("11") as d:
         build(d)
-        path = disk(d, 64 * GIB)
+        path = disk(d, 64 * MINIOS_BOOK_SCALE_GIB_BYTES)
         for n in range(2):
             log = full(d, path, 8, "8G", True)
             check(log, r"total=2097152 pages")
@@ -195,13 +196,13 @@ def bundle():
         system = cfg["System"]
         expect((system["CPUCount"], system["MemorySize"], system["Target"], system["Architecture"]),
                (8, 8192, "virt", "riscv64"))
-        expect((base / "Data/disk.img").stat().st_size, 64 * GIB)
-        expect((base / "Data/kernel.elf").read_bytes(), (d / ELF).read_bytes())
+        expect((base / "Data/disk.img").stat().st_size, 64 * MINIOS_BOOK_SCALE_GIB_BYTES)
+        expect((base / "Data/kernel.elf").read_bytes(), (d / MINIOS_BOOK_MACHINE_ELF_PATH).read_bytes())
         expect([x["ImageName"] for x in cfg["Drive"]], ["kernel.elf", "disk.img"])
         print("UTM config and ELF verified, 8 CPUs, 8192 MiB, 64 GiB disk")
 
 
-def install(d, name, unit=BLK, prefix="", early=False, only_blk=False):
+def install(d, name, unit=MINIOS_BOOK_SCALE_DRIVER_PATH, prefix="", early=False, only_blk=False):
     p = d / "kernel/init/kmain.cpp"
     s = p.read_text()
     start = s.index("    mm::run_selftests();" if early else "    sched::run_selftests();")
@@ -215,7 +216,8 @@ def install(d, name, unit=BLK, prefix="", early=False, only_blk=False):
 }
 """)
     with (d / unit).open("a") as f:
-        f.write('\n#include "lib/panic.hpp"\n' + prefix + "\n" + (LAB / (name + ".hpp")).read_text() +
+        f.write('\n#include "lib/panic.hpp"\n' + prefix + "\n"
+            + (MINIOS_BOOK_SCALE_LAB_DIR / (name + ".hpp")).read_text() +
                 '\nextern "C" void book_scale() { scale::inspect(); }\n')
 
 
@@ -238,7 +240,7 @@ def memory():
         build(d)
         for ram, total in [("128M", 32768), ("8G", 2097152)]:
             log = run(d, "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
-                      "-nographic", "-smp", "1", "-m", ram, "-nic", "none", "-kernel", ELF)
+                      "-nographic", "-smp", "1", "-m", ram, "-nic", "none", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
             lines = show(log)
             size, reserved, start, end = map(int, check(log, r"page=(\d+) reserved=(\d+) dtb=(\d+)\.\.(\d+)").groups())
             expect(size, 48)
@@ -255,13 +257,13 @@ def memory():
             expect(big, 7 if ram == "8G" else 0)
             expect(big * 262144 + mid * 512 + small, total - 512 + (3+16)*512 + 9)
             expect(lines[-1], "copy+fill cases=3136")
-            print(f"managed={free} insertions={sum(counts)} table_bytes={tables*BLOCK}")
+            print(f"managed={free} insertions={sum(counts)} table_bytes={tables*MINIOS_BOOK_SCALE_BLOCK_BYTES}")
 
 
 def pci():
     with snapshot("10") as d:
         install(d, "pci", only_blk=True)
-        p = d / BLK
+        p = d / MINIOS_BOOK_SCALE_DRIVER_PATH
         replace(p, "        // Assign 32-bit", r'''        kprintf("[scale] cfg=%lx vendor=%x device=%x\n", cfg, unsigned(vendor), unsigned(devid));
         // Assign 32-bit''')
         replace(p, "            next_bar_pa += size;", r'''            kprintf("[scale] bar=%u mask=%x size=%lu pa=%lx va=%lx\n",
@@ -275,14 +277,14 @@ def pci():
             if slot == "6":
                 allocation = "mm::buddy::alloc_pages(1, /*zeroed=*/true);"
                 replace(p, "    paddr_t q_pa = " + allocation,
-                        (LAB / "high.hpp").read_text() + "    paddr_t q_pa = high_pair();")
+                        (MINIOS_BOOK_SCALE_LAB_DIR / "high.hpp").read_text() + "    paddr_t q_pa = high_pair();")
                 replace(p, "    paddr_t dma_pa = " + allocation, r'''    paddr_t dma_pa = high_pair();
     kprintf("[scale] held=%lu\n", held_count);
     while (held_count) mm::buddy::free_pages(held[--held_count], 1);'''.replace('\\\\n', '\\n'))
                 (d / "build/kernel/drivers/virtio_blk.o").unlink()
-                (d / ELF).unlink()
+                (d / MINIOS_BOOK_MACHINE_ELF_PATH).unlink()
                 build(d)
-            path = disk(d, 64 * GIB if ram == "8G" else 4 << 20, f"slot-{slot}.img")
+            path = disk(d, 64 * MINIOS_BOOK_SCALE_GIB_BYTES if ram == "8G" else 4 << 20, f"slot-{slot}.img")
             log = boot(d, path, ram=ram, pci=bool(slot), slot=slot)
             lines = show(log)
             q, a, u, dma = (int(x, 16) for x in check(log, r"desc=(\w+) avail=(\w+) used=(\w+) dma=(\w+)").groups())
@@ -304,7 +306,7 @@ def pci():
                         expect(int(va, 16), bars[b]+int(off, 16))
                 if slot == "6":
                     expect((q > 0xffffffff, dma > 0xffffffff), (True, True))
-            blocks = path.stat().st_size // BLOCK
+            blocks = path.stat().st_size // MINIOS_BOOK_SCALE_BLOCK_BYTES
             for i in [0, 4]:
                 sec = (blocks - 5 + i) * 8
                 for op in (0, 1):
@@ -312,17 +314,19 @@ def pci():
                     check(log, rf"slot={k%8} used={k+1} sector={sec} data_flags={1+2*op}")
                 with path.open("rb") as f:
                     f.seek(sec * 512)
-                    expect(f.read(BLOCK), bytes([i]) + bytes((3 + j*17) % 256 for j in range(1, BLOCK)))
+                    expect(f.read(MINIOS_BOOK_SCALE_BLOCK_BYTES),
+                        bytes([i]) + bytes((3 + j*17) % 256 for j in range(1, MINIOS_BOOK_SCALE_BLOCK_BYTES)))
             expect(lines[-1], "rejected past-end idx=10")
 
 
 def format_io():
     with snapshot("11") as d:
         install(d, "empty")
-        replace(d / BLK, "    if (g_crashed) {",
+        replace(d / MINIOS_BOOK_SCALE_DRIVER_PATH, "    if (g_crashed) {",
                 '    kprintf("[scale] write=%lu\\n", block_no);\n    if (g_crashed) {')
         build(d)
-        for size in [4 << 20, 128 << 20, 256 << 20, 8 * GIB, 9 * GIB, 64 * GIB]:
+        for size in [4 << 20, 128 << 20, 256 << 20, 8 * MINIOS_BOOK_SCALE_GIB_BYTES,
+            9 * MINIOS_BOOK_SCALE_GIB_BYTES, 64 * MINIOS_BOOK_SCALE_GIB_BYTES]:
             path = disk(d, size, f"{size}.img")
             log = boot(d, path)
             check(log, "Formatted v3")
@@ -340,7 +344,7 @@ def format_io():
 
 def groups():
     with snapshot("11") as d:
-        install(d, "groups", FS)
+        install(d, "groups", MINIOS_BOOK_SCALE_MINIFS_PATH)
         build(d)
         path = disk(d, 256 << 20)
         log = boot(d, path)
@@ -357,8 +361,8 @@ def groups():
         expect(image.contents(8206), b"ok")
         expect(image.extents(8193)[2], [(0, 2, 0, 33026)])
         expect(image.inode(8193)[2], 8192)
-        expect(image.block(32768), b"\x07" + bytes(BLOCK-1))
-        expect(image.block(32769), b"\xff"*8 + b"\x03" + bytes(BLOCK-9))
+        expect(image.block(32768), b"\x07" + bytes(MINIOS_BOOK_SCALE_BLOCK_BYTES-1))
+        expect(image.block(32769), b"\xff"*8 + b"\x03" + bytes(MINIOS_BOOK_SCALE_BLOCK_BYTES-9))
         print("sub=8193 entries=65 inode=8206 data=ok")
 
 
@@ -380,7 +384,7 @@ def version():
 
 def merge():
     with snapshot("11") as d:
-        install(d, "merge", FS)
+        install(d, "merge", MINIOS_BOOK_SCALE_MINIFS_PATH)
         build(d)
         expect(show(boot(d, disk(d, 4 << 20))), [
             "lb=1 entries=1 first=1/1/901", "lb=0 entries=1 first=0/2/900",
@@ -395,7 +399,7 @@ def extent():
 
 def stride_test(count):
     with snapshot("11") as d:
-        install(d, "extent", FS, f"#define BOOK_EXTENTS {count}")
+        install(d, "extent", MINIOS_BOOK_SCALE_MINIFS_PATH, f"#define BOOK_EXTENTS {count}")
         build(d)
         path = disk(d, 4 << 20)
         wanted = ["n=4 depth=0 entries=4 splits=0", "n=5 depth=1 entries=1 splits=1",
@@ -417,10 +421,11 @@ def stride_test(count):
         expect(image.group(0)[4] - image.group(0)[5], used)
         expect(int.from_bytes(image.block(34), "little"), (1 << used) - 1)
         content = image.contents(2)
-        expect(len(content), (2 * count - 1) * BLOCK)
+        expect(len(content), (2 * count - 1) * MINIOS_BOOK_SCALE_BLOCK_BYTES)
         for i in range(2 * count - 1):
             value = 0 if i % 2 else i // 2 % 251 + 1
-            expect(content[i*BLOCK:(i+1)*BLOCK] == bytes([value])*BLOCK, True)
+            expect(content[i*MINIOS_BOOK_SCALE_BLOCK_BYTES:(i+1)*MINIOS_BOOK_SCALE_BLOCK_BYTES]
+                == bytes([value])*MINIOS_BOOK_SCALE_BLOCK_BYTES, True)
         expect(show(boot(d, path)), [f"reboot verified={count} holes={count - 1}"])
 
 
@@ -441,13 +446,13 @@ u32 book_cutoff() {
     return tmp[0];
 }
 }'''
-        install(d, "checkpoint", FS, prefix)
-        replace(d / BLK, "    if (g_crashed) {", r'''    if (g_crash_countdown || g_crashed) {
+        install(d, "checkpoint", MINIOS_BOOK_SCALE_MINIFS_PATH, prefix)
+        replace(d / MINIOS_BOOK_SCALE_DRIVER_PATH, "    if (g_crashed) {", r'''    if (g_crash_countdown || g_crashed) {
         kprintf("[scale] try=%lu\n", block_no);
     }
     if (g_crashed) {''')
         if data_first:
-            replace(d / FS, """        if (!journal::commit_tx()) return false;
+            replace(d / MINIOS_BOOK_SCALE_MINIFS_PATH, """        if (!journal::commit_tx()) return false;
     }
 
     bool ok = drivers::virtio_blk::write_block(pblk, buf);""",
@@ -466,7 +471,7 @@ u32 book_cutoff() {
         for n in range(1, 13):
             path = disk(d, 4 << 20, f"trial-{n}.img")
             with path.open("r+b") as f:
-                f.seek(-BLOCK, 2)
+                f.seek(-MINIOS_BOOK_SCALE_BLOCK_BYTES, 2)
                 f.write(bytes([n]))
             lines = show(boot(d, path))
             # The last two journal cleanup results are ignored by commit_tx.
@@ -477,7 +482,7 @@ u32 book_cutoff() {
             # The bitmap, group counter and inode change at distinct home writes.
             expect(before.block(34)[0], 3 if n > 6 + shift else 1)
             expect(before.group(0)[5], 970 if n > 7 + shift else 971)
-            expect(before.inode(2)[2], BLOCK if n > 8 + shift else 0)
+            expect(before.inode(2)[2], MINIOS_BOOK_SCALE_BLOCK_BYTES if n > 8 + shift else 0)
             expect(before.extents(2)[0], {0: 52} if n > 8 + shift else {})
             hdr = before.block(2)[:144]
             replay = int(6 + shift <= n <= 9 + shift)
@@ -487,17 +492,17 @@ u32 book_cutoff() {
                 crc = zlib.crc32(hdr + b"".join(before.block(b) for b in [3, 4, 5]))
                 expect(struct.unpack_from("<IIQI", before.block(6)), (0x5458434D, crc, 2, 3))
             expected_byte = 85 if n > sequence.index(52) + 1 else 0
-            expect(before.block(52) == bytes([expected_byte])*BLOCK, True)
+            expect(before.block(52) == bytes([expected_byte])*MINIOS_BOOK_SCALE_BLOCK_BYTES, True)
             after = boot(d, path)
             check(after, rf"replayed {replay} WAL tx")
-            size = BLOCK if n >= 6 + shift else 0
+            size = MINIOS_BOOK_SCALE_BLOCK_BYTES if n >= 6 + shift else 0
             value = expected_byte if size else 0
             expect(show(after), [f"reboot size={size} value={value}"])
             image = Image(path)
             expect(image.contents(2) == bytes([value])*size, True)
             expect(image.extents(2)[0], {0: 52} if size else {})
             expect(image.block(34)[0], 3 if size else 1)
-            expect(image.block(2), bytes(BLOCK))
+            expect(image.block(2), bytes(MINIOS_BOOK_SCALE_BLOCK_BYTES))
             expect(image.group(0)[4] - image.group(0)[5], 1 + int(size > 0))
             print(f"cut={n} ok={int(success)} replay={replay} raw={expected_byte} size={size} value={value}")
 
@@ -540,16 +545,18 @@ void sample(Task* t, const char* label) {
 
 
 
-CASES = [baseline, memory, pci, wake, format_io, groups, version, merge, extent, checkpoint, ordered, large]
+MINIOS_BOOK_SCALE_TEST_CASES = [
+    baseline, memory, pci, wake, format_io, groups, version, merge, extent, checkpoint, ordered, large,
+]
 
 
 def main():
-    options = {f.__name__: f for f in CASES}
+    options = {f.__name__: f for f in MINIOS_BOOK_SCALE_TEST_CASES}
     options['bundle'] = bundle
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", nargs="?", default="all", choices=["all", *options])
     case = parser.parse_args().case
-    for action in CASES if case == "all" else [options[case]]:
+    for action in MINIOS_BOOK_SCALE_TEST_CASES if case == "all" else [options[case]]:
         print("---", action.__name__, "---", flush=True)
         action()
 

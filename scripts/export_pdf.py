@@ -19,12 +19,12 @@ from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 
-ROOT = Path(__file__).resolve().parent.parent
-LESSONS_DIR = ROOT / "docs" / "lessons"
-OUT_PDF = ROOT / "docs" / "minios-curriculum.pdf"
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+MINIOS_BOOK_EXPORT_PDF_ROOT_DIR = Path(__file__).resolve().parent.parent
+MINIOS_BOOK_EXPORT_PDF_LESSONS_DIR = MINIOS_BOOK_EXPORT_PDF_ROOT_DIR / "docs" / "lessons"
+MINIOS_BOOK_EXPORT_PDF_OUTPUT_PATH = MINIOS_BOOK_EXPORT_PDF_ROOT_DIR / "docs" / "minios-curriculum.pdf"
+MINIOS_BOOK_EXPORT_PDF_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
-LEXER_MAP = {
+MINIOS_BOOK_EXPORT_PDF_LEXER_MAP = {
     "cpp": "cpp",
     "c++": "cpp",
     "c": "c",
@@ -53,7 +53,7 @@ def make_markdown_renderer():
         lang_clean = (lang or "").strip().lower()
         if lang_clean == "mermaid":
             return f'<div class="mermaid">{html.escape(code)}</div>'
-        mapped = LEXER_MAP.get(lang_clean, "")
+        mapped = MINIOS_BOOK_EXPORT_PDF_LEXER_MAP.get(lang_clean, "")
         if mapped and mapped != "text":
             try:
                 lexer = get_lexer_by_name(mapped)
@@ -98,9 +98,9 @@ def extract_title(md_text: str, fallback: str) -> str:
 
 
 def build_html() -> str:
-    md_files = sorted(LESSONS_DIR.glob("*.md"))
+    md_files = sorted(MINIOS_BOOK_EXPORT_PDF_LESSONS_DIR.glob("*.md"))
     if not md_files:
-        raise RuntimeError(f"No markdown files found in {LESSONS_DIR}")
+        raise RuntimeError(f"No markdown files found in {MINIOS_BOOK_EXPORT_PDF_LESSONS_DIR}")
 
     md = make_markdown_renderer()
     pygments_css = HtmlFormatter(style="friendly").get_style_defs(".highlight")
@@ -129,7 +129,7 @@ def build_html() -> str:
             local = (path.parent / target.partition("#")[0]).resolve(strict=True)
             if local in md_files:
                 return f"[{label}](#ch-{md_files.index(local):02d})"
-            rel = local.relative_to(ROOT).as_posix()
+            rel = local.relative_to(MINIOS_BOOK_EXPORT_PDF_ROOT_DIR).as_posix()
             if rel not in resources:
                 resources[rel] = (f"resource-{len(resources)+1}", label, anchor, badge)
             return f"[{label}](#{resources[rel][0]})"
@@ -522,8 +522,8 @@ if (typeof mermaid !== "undefined") {{
 
 
 def main():
-    if not os.path.exists(CHROME):
-        print(f"ERROR: Google Chrome not found at {CHROME}", file=sys.stderr)
+    if not os.path.exists(MINIOS_BOOK_EXPORT_PDF_CHROME_PATH):
+        print(f"ERROR: Google Chrome not found at {MINIOS_BOOK_EXPORT_PDF_CHROME_PATH}", file=sys.stderr)
         sys.exit(1)
 
     html_doc = build_html()
@@ -534,13 +534,13 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="minios-print-") as profile:
             cmd = [
-                CHROME,
+                MINIOS_BOOK_EXPORT_PDF_CHROME_PATH,
                 "--headless=new",
                 "--disable-gpu",
                 f"--user-data-dir={profile}",
                 "--virtual-time-budget=15000",
                 "--no-pdf-header-footer",
-                f"--print-to-pdf={OUT_PDF}",
+                f"--print-to-pdf={MINIOS_BOOK_EXPORT_PDF_OUTPUT_PATH}",
                 f"file://{tmp_html}",
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -553,8 +553,8 @@ def main():
         except OSError:
             pass
 
-    size_kb = OUT_PDF.stat().st_size / 1024.0
-    print(f"[PDF] Generated {OUT_PDF} ({size_kb:.1f} KiB)")
+    size_kb = MINIOS_BOOK_EXPORT_PDF_OUTPUT_PATH.stat().st_size / 1024.0
+    print(f"[PDF] Generated {MINIOS_BOOK_EXPORT_PDF_OUTPUT_PATH} ({size_kb:.1f} KiB)")
 
 
 if __name__ == "__main__":

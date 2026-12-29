@@ -8,22 +8,22 @@ import shutil
 import struct
 import tempfile
 
-from book_labs import ROOT, check, run
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
 
-LAB = ROOT / "docs/labs/machine"
-ELF = "build/kernel.elf"
-LLVM = Path("/opt/homebrew/opt/llvm/bin")
+MINIOS_BOOK_MACHINE_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/machine"
+MINIOS_BOOK_MACHINE_ELF_PATH = "build/kernel.elf"
+MINIOS_BOOK_MACHINE_LLVM_DIR = Path("/opt/homebrew/opt/llvm/bin")
 
 
 def tool(name):
-    return str(LLVM / name) if (LLVM / name).is_file() else name
+    return str(MINIOS_BOOK_MACHINE_LLVM_DIR / name) if (MINIOS_BOOK_MACHINE_LLVM_DIR / name).is_file() else name
 
 
 @contextmanager
 def snapshot(number):
     with tempfile.TemporaryDirectory(prefix="minios-machine-") as tmp:
         d = Path(tmp)
-        run(ROOT, "git", "archive", "-o", str(d / "lesson.tar"), "lesson-" + number)
+        run(MINIOS_BOOK_LABS_ROOT_DIR, "git", "archive", "-o", str(d / "lesson.tar"), "lesson-" + number)
         run(d, "tar", "-xf", "lesson.tar")
         yield d
 
@@ -44,7 +44,7 @@ def boot(d):
 
 
 def disassemble(d, *names):
-    text = run(d, tool("llvm-objdump"), "-d", "-C", ELF)
+    text = run(d, tool("llvm-objdump"), "-d", "-C", MINIOS_BOOK_MACHINE_ELF_PATH)
     for name in names:
         start = check(text, r"(?m)^[a-f0-9]+ <" + re.escape(name) + r">:")
         block = text[start.start():].split("\n\n", 1)[0]
@@ -53,7 +53,7 @@ def disassemble(d, *names):
 
 def records():
     with snapshot("00") as d:
-        shutil.copy(LAB / "records.cpp", d / "kernel/init/records.cpp")
+        shutil.copy(MINIOS_BOOK_MACHINE_LAB_DIR / "records.cpp", d / "kernel/init/records.cpp")
         replace(d / "Makefile", "CXX_SRCS :=", "CXX_SRCS := kernel/init/records.cpp")
         main = d / "kernel/init/kmain.cpp"
         replace(main, 'extern "C" {', 'extern "C" {\nvoid run_records();')
@@ -137,14 +137,14 @@ def image():
             log = boot(d)
             check(log, r"global constructors: OK")
             print("relax" if relaxed else "no-relax")
-            loads(d / ELF)
+            loads(d / MINIOS_BOOK_MACHINE_ELF_PATH)
             if relaxed:
                 obj = "build/kernel/arch/riscv64/boot/entry.o"
                 rel = run(d, tool("llvm-objdump"), "-dr", obj)
                 for line in rel.splitlines():
                     if "R_RISCV_PCREL" in line or "R_RISCV_CALL" in line:
                         print(line.strip())
-            asm = run(d, tool("llvm-objdump"), "-d", ELF)
+            asm = run(d, tool("llvm-objdump"), "-d", MINIOS_BOOK_MACHINE_ELF_PATH)
             start = asm.split("<_start>:\n", 1)[1].split("<.Lpark>:", 1)[0]
             print(start.rsplit("\n", 1)[0])
             if relaxed:
@@ -218,8 +218,8 @@ def tree():
 
 def events():
     with snapshot("01") as d:
-        run(d, "git", "apply", str(LAB / "events.patch"))
-        shutil.copy(LAB / "events.hpp", d / "kernel/lib/include/events.hpp")
+        run(d, "git", "apply", str(MINIOS_BOOK_MACHINE_LAB_DIR / "events.patch"))
+        shutil.copy(MINIOS_BOOK_MACHINE_LAB_DIR / "events.hpp", d / "kernel/lib/include/events.hpp")
         out = boot(d)
         for pattern in [r"\[trap\] Breakpoint handled.*insn_len=[24] bytes.",
                         r"\[frame\].*gap=288 .*t0=29 S=100 cause=3",
@@ -259,7 +259,7 @@ def events():
     # Reproduce the store pair from charge in a fresh guest without RX probes.
     with snapshot("01") as d:
         header = d / "kernel/lib/include/split.hpp"
-        shutil.copy(LAB / "split.hpp", header)
+        shutil.copy(MINIOS_BOOK_MACHINE_LAB_DIR / "split.hpp", header)
         replace(d / "kernel/init/kmain.cpp", '#include "arch/csr.hpp"',
                 '#include "split.hpp"\n#include "arch/csr.hpp"')
         replace(d / "kernel/init/kmain.cpp", 'asm volatile("ebreak");', "split::run();")

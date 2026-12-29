@@ -4,11 +4,11 @@ import argparse
 from pathlib import Path
 import re
 import tempfile
-from book_labs import ROOT, check, run
-from book_machine import ELF, snapshot, tool
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, snapshot, tool
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 
-LAB = ROOT / "docs/labs/observability"
+MINIOS_BOOK_TOUCH_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/observability"
 
 
 def initrd(program, proof=False):
@@ -40,11 +40,11 @@ def build_user(d, mini, read_first):
     if read_first:
         flags.append("-DREAD_FIRST")
     run(d, tool("clang"), "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
-        *flags, "-c", LAB / "touch.S", "-o", "user.o")
+        *flags, "-c", MINIOS_BOOK_TOUCH_LAB_DIR / "touch.S", "-o", "user.o")
     binary = "build/user_phase5.elf" if mini else "init"
     (d / "build").mkdir(exist_ok=True)
     # The same text base for both programs.
-    run(d, tool("ld.lld"), "-T", d / "user/user.ld" if mini else ROOT / "user/user.ld",
+    run(d, tool("ld.lld"), "-T", d / "user/user.ld" if mini else MINIOS_BOOK_LABS_ROOT_DIR / "user/user.ld",
         "-o", binary, "user.o")
     symbols = run(d, tool("llvm-nm"), "-n", binary)
     return {name: int(check(symbols, r"([0-9a-f]+) T "+name+r"\b")[1],16)
@@ -59,12 +59,12 @@ def boot(d, image=None, walk=False, read_first=False, sv39=False):
         text = main.read_text()
         main.write_text(text[:text.index("    // Phase 6:")] + "    sbi::shutdown();\n}\n")
         build(d)
-        args = ["-kernel", ELF]
+        args = ["-kernel", MINIOS_BOOK_MACHINE_ELF_PATH]
     else:
         (d / "ram.cpio").write_bytes(initrd((d / "init").read_bytes()))
         args = ["-kernel", image, "-initrd", "ram.cpio", "-append",
                 "console=ttyS0 nokaslr rdinit=/init panic=1 transparent_hugepage=never"]
-    qemu = list(QEMU)
+    qemu = list(MINIOS_BOOK_TERMINAL_QEMU_ARGS)
     qemu[qemu.index("-m") + 1] = "512M"
     if sv39:
         qemu.extend(["-cpu", "rv64,sv48=false,sv57=false"])

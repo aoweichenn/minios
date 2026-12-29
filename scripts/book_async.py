@@ -6,12 +6,14 @@ import select
 import subprocess
 import time
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, snapshot, tool
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, snapshot, tool
 
-LAB = ROOT / "docs/labs/async"
-QEMU = ["qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic", "-m", "128M"]
-EXPECTED = {
+MINIOS_BOOK_ASYNC_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/async"
+MINIOS_BOOK_ASYNC_QEMU_ARGS = [
+    "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic", "-m", "128M",
+]
+MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT = {
     "layout": ["layout sqe=48 cqe=24 bytes=2560 align=64 page_off=0",
                "offsets 0 64 128 192 200 1736 2504"],
     "wrap": ["full sq=4294967294/30 cq=4294967294/4294967294",
@@ -62,7 +64,7 @@ def probes(d, names):
 """ + s[end:].split("#endif", 1)[0] + "}\n")
     with (d / "kernel/io/io_uring.cpp").open("a") as out:
         for unit in ("support", "ring", "worker", "observe", "transfer"):
-            out.write("\n" + (LAB / (unit + ".hpp")).read_text())
+            out.write("\n" + (MINIOS_BOOK_ASYNC_LAB_DIR / (unit + ".hpp")).read_text())
         out.write('\nextern "C" void book_async() {\n')
         for name in names:
             out.write(f"    book::{name}();\n")
@@ -71,7 +73,7 @@ def probes(d, names):
     for line in build.splitlines():
         if "warning:" in line:
             print(line)
-    log = run(d, *QEMU, "-smp", "1", "-nic", "none", "-kernel", ELF)
+    log = run(d, *MINIOS_BOOK_ASYNC_QEMU_ARGS, "-smp", "1", "-nic", "none", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, r"\[async\] done")
     if "stream" in names:
         check(log, r"Mini-eBPF Map buckets: b0=1 b1=1 b2=1 b3=2\b")
@@ -82,7 +84,7 @@ def probes(d, names):
     print(*lines, sep="\n")
     if "stream" in names:
         print(check(log, r"Mini-eBPF Map buckets: .*").group())
-    expected = [x for name in names for x in EXPECTED[name]]
+    expected = [x for name in names for x in MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT[name]]
     if lines != expected:
         raise SystemExit(f"Observations differ. Expected {expected!r}")
 
@@ -95,8 +97,8 @@ def baseline(d):
 
 def assembly(d):
     run(d, "make", "-j4", "build")
-    code = run(d, tool("llvm-objdump"), "-d", "-C", ELF)
-    symbols = run(d, tool("llvm-nm"), "-C", "-S", ELF)
+    code = run(d, tool("llvm-objdump"), "-d", "-C", MINIOS_BOOK_MACHINE_ELF_PATH)
+    symbols = run(d, tool("llvm-nm"), "-C", "-S", MINIOS_BOOK_MACHINE_ELF_PATH)
     print(check(symbols, r"(?m)^.*::g_bpf_map$").group())
     for symbol in ["io::IoUring::submit_sqe(", "io::IoUring::peek_cqe(", "bpf::exec(", "bpf::map_get("]:
         header = next(x for x in code.splitlines() if "<" + symbol in x and x.endswith(">:"))
@@ -110,9 +112,9 @@ def serial(d):
     run(d, "make", "-j4", "build", "INTERACTIVE=1")
     with (d / "build/disk.img").open("wb") as disk:
         disk.truncate(4 * 1024 * 1024)
-    cmd = QEMU + ["-smp", "4", "-drive", "file=build/disk.img,if=none,format=raw,id=hd0",
+    cmd = MINIOS_BOOK_ASYNC_QEMU_ARGS + ["-smp", "4", "-drive", "file=build/disk.img,if=none,format=raw,id=hd0",
                   "-device", "virtio-blk-device,drive=hd0", "-netdev", "user,id=net0",
-                  "-device", "virtio-net-device,netdev=net0", "-kernel", ELF]
+                  "-device", "virtio-net-device,netdev=net0", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH]
     proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, bufsize=0)
 
@@ -151,12 +153,12 @@ def serial(d):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case", choices=["all", "single", "asm", "serial", "baseline", *EXPECTED],
+    p.add_argument("case", choices=["all", "single", "asm", "serial", "baseline", *MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT],
                             default="all", nargs="?")
     case = p.parse_args().case
-    if case in EXPECTED or case in ("single", "all"):
+    if case in MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT or case in ("single", "all"):
         with snapshot("09") as d:
-            probes(d, [case] if case in EXPECTED else list(EXPECTED))
+            probes(d, [case] if case in MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT else list(MINIOS_BOOK_ASYNC_EXPECTED_OUTPUT))
     if case == "asm":
         with snapshot("09") as d:
             assembly(d)

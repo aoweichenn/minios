@@ -4,10 +4,10 @@ import argparse
 import re
 import struct
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
 
-LAB = ROOT / "docs/labs/user"
+MINIOS_BOOK_USER_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/user"
 
 
 def image_rows(path):
@@ -30,7 +30,7 @@ def instrument(d, case):
     k = d / "kernel"
     source = {"balanced": "family", "boundary": "entry"}.get(case, case)
     target = d / "user/phase5_test.cpp"
-    target.write_text((LAB / f"{source}.cpp").read_text())
+    target.write_text((MINIOS_BOOK_USER_LAB_DIR / f"{source}.cpp").read_text())
     if case == "boundary":
         replace(target, "li t0, 8192", "li t0, 8176")
     sched = k / "sched/sched.cpp"
@@ -43,7 +43,7 @@ def instrument(d, case):
     replace(elf, '        if (seg_end > max_end)', '        verify_segment(mm, elf_data, ph);\n'
             '        if (seg_end > max_end)')
     elf.write_text('#include "lib/panic.hpp"\n' + elf.read_text() + '\n' +
-                   (LAB / 'verify.hpp').read_text())
+                   (MINIOS_BOOK_USER_LAB_DIR / 'verify.hpp').read_text())
     trap = k / "arch/riscv64/trap/trap.cpp"
     replace(trap, 'extern "C" void trap_dispatch(',
             'extern "C" void trace_trap(arch::trap::TrapFrame*, bool);\n'
@@ -57,7 +57,7 @@ def instrument(d, case):
                 "    if (counted) ++cpu.irq_depth;")
         replace(trap, "    --cpu.irq_depth;", "    if (counted) --cpu.irq_depth;")
     sc = k / "proc/syscall.cpp"
-    replace(sc, "namespace proc::syscall {", (LAB / "observe.hpp").read_text() +
+    replace(sc, "namespace proc::syscall {", (MINIOS_BOOK_USER_LAB_DIR / "observe.hpp").read_text() +
             "\nnamespace proc::syscall {")
     replace(sc, "    sched::Task* user_task =", "    trace::inspect(mm);\n    sched::Task* user_task =")
     replace(sc, "    u64 demand_before", "    trace::initial(user_task);\n    u64 demand_before")
@@ -142,7 +142,7 @@ def observe(d, case):
                 raise ValueError("Unexpected leaf flags")
             if (old >> 10 == new >> 10) != (first[-1] == "refs=1"):
                 raise ValueError("COW decision disagrees with physical page")
-    for src, target in (("0", "build/user_phase5.elf"), ("1", ELF)):
+    for src, target in (("0", "build/user_phase5.elf"), ("1", MINIOS_BOOK_MACHINE_ELF_PATH)):
         pc_set = set(re.findall(rf"\[pf0\].*? s={src} .*? pc=(\w+)", log))
         if not pc_set:
             continue
@@ -157,7 +157,7 @@ def regions(d):
     replace(main, '    proc::syscall::run_phase5_selftest();',
             '    extern void regions();\n    regions();')
     vma = k / "mm/vma.cpp"
-    vma.write_text(vma.read_text() + '\n' + (LAB / "regions.hpp").read_text())
+    vma.write_text(vma.read_text() + '\n' + (MINIOS_BOOK_USER_LAB_DIR / "regions.hpp").read_text())
     sv39 = k / "mm/sv39.cpp"
     text = sv39.read_text()
     i = text.index("bool clone_user_cow(")

@@ -4,18 +4,18 @@ import argparse
 import re
 import shutil
 
-from book_labs import ROOT, check, run
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
 from book_machine import replace, snapshot, tool
 
-LAB = ROOT / "docs/labs/memory"
-MODES = ("layout", "blocks", "objects", "tables", "access", "fault", "rollback")
+MINIOS_BOOK_MEMORY_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/memory"
+MINIOS_BOOK_MEMORY_TEST_MODES = ("layout", "blocks", "objects", "tables", "access", "fault", "rollback")
 
 
 def probe(name):
     with snapshot("02") as d:
         include = d / "kernel/lib/include"
         for file in ("common.hpp", name + ".hpp"):
-            shutil.copy(LAB / file, include / file)
+            shutil.copy(MINIOS_BOOK_MEMORY_LAB_DIR / file, include / file)
         header = f'#include "{name}.hpp"\n'
         main = d / "kernel/init/kmain.cpp"
         main.write_text(header + main.read_text())
@@ -63,8 +63,8 @@ def probe(name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=(*MODES, "all"), nargs="?", default="all")
+    parser.add_argument("mode", choices=(*MINIOS_BOOK_MEMORY_TEST_MODES, "all"), nargs="?", default="all")
     selected = parser.parse_args().mode
-    for mode in MODES:
+    for mode in MINIOS_BOOK_MEMORY_TEST_MODES:
         if selected in (mode, "all"):
             probe(mode)

@@ -7,28 +7,28 @@ import re
 import subprocess
 import tempfile
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 from book_touch import initrd
 from book_touch_walk import channel, monitor, physical_word, registers, remote, walk
 
-LAB = ROOT / "docs/labs/fork"
-STOPS = ("before_fork", "child_write", "child_done", "parent_write", "parent_done")
-MODES = {"plain": [], "ring": ["RING"], "released": ["RING", "REGISTER", "RELEASE"],
+MINIOS_BOOK_FORK_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/fork"
+MINIOS_BOOK_FORK_STOP_LABELS = ("before_fork", "child_write", "child_done", "parent_write", "parent_done")
+MINIOS_BOOK_FORK_TEST_MODES = {"plain": [], "ring": ["RING"], "released": ["RING", "REGISTER", "RELEASE"],
          "held": ["RING", "REGISTER"]}
 
 
 def program(d, mini, mode, read):
-    macros = (["MINI"] if mini else MODES[mode]) + (["READ_ONLY"] if read else [])
+    macros = (["MINI"] if mini else MINIOS_BOOK_FORK_TEST_MODES[mode]) + (["READ_ONLY"] if read else [])
     run(d, tool("clang"), "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
-        *["-D"+x for x in macros], "-c", LAB/"fork.S", "-o", "user.o")
+        *["-D"+x for x in macros], "-c", MINIOS_BOOK_FORK_LAB_DIR/"fork.S", "-o", "user.o")
     binary = "build/user_phase5.elf" if mini else "init"
     (d/"build").mkdir(exist_ok=True)
-    run(d, tool("ld.lld"), "-T", ROOT/"user/user.ld", "-o", binary, "user.o")
+    run(d, tool("ld.lld"), "-T", MINIOS_BOOK_LABS_ROOT_DIR/"user/user.ld", "-o", binary, "user.o")
     sym = run(d, tool("llvm-nm"), "-n", binary)
     return {k: int(check(sym, r"([0-9a-f]+) T "+k+r"\b")[1], 16)
-            for k in ("seed", "seed_b", *STOPS)}
+            for k in ("seed", "seed_b", *MINIOS_BOOK_FORK_STOP_LABELS)}
 
 
 def instrument(d):
@@ -84,7 +84,7 @@ def guest(d, cmd):
 def observe(d, cmd, symbols):
     rows = {}
     with guest(d, cmd) as (dbg, send):
-        for name in STOPS:
+        for name in MINIOS_BOOK_FORK_STOP_LABELS:
             bp = f"1,{symbols[name]:x},4"
             require(remote(dbg, "Z"+bp) == "OK", "breakpoint")
             require(remote(dbg, "c")[:3] in ("T05", "S05"), "no breakpoint stop")
@@ -153,12 +153,12 @@ def experiment(d, image, mode, read):
     symbols = program(d, mini, mode, read)
     if mini:
         instrument(d)
-        args = ["-kernel", ELF]
+        args = ["-kernel", MINIOS_BOOK_MACHINE_ELF_PATH]
     else:
         (d/"ram.cpio").write_bytes(initrd((d/"init").read_bytes()))
         args = ["-kernel", image, "-initrd", "ram.cpio", "-append",
                 "console=ttyS0 nokaslr rdinit=/init panic=1 transparent_hugepage=never"]
-    qemu = list(QEMU)
+    qemu = list(MINIOS_BOOK_TERMINAL_QEMU_ARGS)
     qemu[qemu.index("-m")+1] = "512M"
     cmd = qemu + ["-smp", "1", "-cpu", "rv64,sv48=false,sv57=false",
                   "-nic", "none", "-d", "int", "-D", "traps"] + args
@@ -169,7 +169,7 @@ def experiment(d, image, mode, read):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", type=Path, help="also run on a local RV64 Linux Image")
-    parser.add_argument("--mode", choices=["all", *MODES], default="all", help="Linux variants")
+    parser.add_argument("--mode", choices=["all", *MINIOS_BOOK_FORK_TEST_MODES], default="all", help="Linux variants")
     parser.add_argument("--child", choices=["both", "read", "write"], default="both")
     opts = parser.parse_args()
     if not opts.linux and opts.mode not in ("plain", "all"):
@@ -180,6 +180,6 @@ if __name__ == "__main__":
         with snapshot("20") as directory:
             experiment(directory, None, "plain", read)
         if opts.linux:
-            for mode in MODES if opts.mode == "all" else [opts.mode]:
+            for mode in MINIOS_BOOK_FORK_TEST_MODES if opts.mode == "all" else [opts.mode]:
                 with tempfile.TemporaryDirectory(prefix="minios-fork-") as tmp:
                     experiment(Path(tmp), opts.linux.resolve(strict=True), mode, read)

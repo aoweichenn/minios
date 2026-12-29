@@ -5,12 +5,12 @@ import re
 import struct
 import zlib
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
 
-LAB = ROOT / "docs/labs/storage"
-BS = 4096
-EMPTY = bytes(BS * 1024)
+MINIOS_BOOK_STORAGE_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/storage"
+MINIOS_BOOK_STORAGE_BLOCK_BYTES = 4096
+MINIOS_BOOK_STORAGE_EMPTY_IMAGE = bytes(MINIOS_BOOK_STORAGE_BLOCK_BYTES * 1024)
 
 
 def expect(got, wanted, label):
@@ -44,28 +44,28 @@ def prepare(d, name, source):
                  "    arch::write_sie(arch::read_sie() & ~arch::SIE_STIE);\n"
                  "    book_storage();\n\n" + text[b:])
     with (d / "kernel" / source).open("a") as out:
-        out.write("\n" + (LAB / (name + ".hpp")).read_text())
+        out.write("\n" + (MINIOS_BOOK_STORAGE_LAB_DIR / (name + ".hpp")).read_text())
     run(d, "make", "-j4", "build")
 
 
-def boot(d, image=EMPTY, mode=0, cut=0):
+def boot(d, image=MINIOS_BOOK_STORAGE_EMPTY_IMAGE, mode=0, cut=0):
     disk = d / "lab.img"
     disk.write_bytes(image)
     if mode:
         with disk.open("r+b") as f:
-            f.seek(1023 * BS)
+            f.seek(1023 * MINIOS_BOOK_STORAGE_BLOCK_BYTES)
             f.write(bytes([mode, cut]))
     log = run(d, "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
               "-nographic", "-smp", "1", "-m", "128M", "-drive",
               "file=lab.img,if=none,format=raw,id=hd0", "-device",
-              "virtio-blk-device,drive=hd0", "-kernel", ELF)
+              "virtio-blk-device,drive=hd0", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, "Found VirtIO-MMIO")
     check(log, "Self-checks complete")
     return log, disk.read_bytes()
 
 
 def block(img, n):
-    return img[n * BS:(n + 1) * BS]
+    return img[n * MINIOS_BOOK_STORAGE_BLOCK_BYTES:(n + 1) * MINIOS_BOOK_STORAGE_BLOCK_BYTES]
 
 
 def uniform(img, n):
@@ -77,7 +77,7 @@ def uniform(img, n):
 def dma(d):
     path = "drivers/virtio_blk.cpp"
     anchor = "    g_last_used_idx = g_used->idx;"
-    replace(d / "kernel" / path, anchor, anchor + "\n" + (LAB / "trace.hpp").read_text())
+    replace(d / "kernel" / path, anchor, anchor + "\n" + (MINIOS_BOOK_STORAGE_LAB_DIR / "trace.hpp").read_text())
     prepare(d, "dma", path)
     log, image = boot(d)
     rows = re.findall(r"\[ring\].*", log)
@@ -142,14 +142,14 @@ def wal(d):
         print(n, ok, committed, homes(image), seq, redo, homes(after))
     print(f"crc={crc:08x}")
     damaged = bytearray(saved)
-    damaged[3 * BS + 123] ^= 1
+    damaged[3 * MINIOS_BOOK_STORAGE_BLOCK_BYTES + 123] ^= 1
     log, image = boot(d, damaged, 2)
     check(log, r"\[redo\] n=0")
     header(image, False)
     expect(homes(image), "11/22", "CRC mismatch")
     print("corrupt: redo=0 homes=11/22")
     damaged = bytearray(partial)
-    damaged[3 * BS + 123] ^= 1
+    damaged[3 * MINIOS_BOOK_STORAGE_BLOCK_BYTES + 123] ^= 1
     log, image = boot(d, damaged, 2)
     check(log, r"\[redo\] n=0")
     header(image, False)

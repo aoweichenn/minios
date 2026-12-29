@@ -5,17 +5,17 @@ import itertools
 import re
 from statistics import median
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 
-LAB = ROOT / "docs/labs/concurrency"
-SCHED = "kernel/sched/sched.cpp"
-SMP = "kernel/arch/riscv64/smp.cpp"
-GROUP = "kernel/proc/container.cpp"
-SCHED_CASES = {"selection", "floor", "pair", "long", "trio", "nested", "chain",
+MINIOS_BOOK_CONCURRENCY_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/concurrency"
+MINIOS_BOOK_CONCURRENCY_SCHED_PATH = "kernel/sched/sched.cpp"
+MINIOS_BOOK_CONCURRENCY_SMP_PATH = "kernel/arch/riscv64/smp.cpp"
+MINIOS_BOOK_CONCURRENCY_CONTAINER_PATH = "kernel/proc/container.cpp"
+MINIOS_BOOK_CONCURRENCY_SCHED_CASES = {"selection", "floor", "pair", "long", "trio", "nested", "chain",
                "donate", "broadcast", "early", "before", "wrap", "batch"}
-GROUP_CASES = {"quota", "demo", "charged", "registry", "observe", "split"}
+MINIOS_BOOK_CONCURRENCY_CONTAINER_CASES = {"quota", "demo", "charged", "registry", "observe", "split"}
 
 
 def baseline():
@@ -48,12 +48,19 @@ def select_check(log, lesson):
 def experiment(case, lesson="18"):
     with snapshot(lesson) as d:
         main = d / "kernel/init/kmain.cpp"
-        target = SCHED if case in SCHED_CASES else GROUP if case in GROUP_CASES else SMP
-        stop = "    arch::smp::run_selftests();" if target == SMP else "    sched::run_selftests();"
+        target = (
+            MINIOS_BOOK_CONCURRENCY_SCHED_PATH if case in MINIOS_BOOK_CONCURRENCY_SCHED_CASES
+            else MINIOS_BOOK_CONCURRENCY_CONTAINER_PATH if case in MINIOS_BOOK_CONCURRENCY_CONTAINER_CASES
+            else MINIOS_BOOK_CONCURRENCY_SMP_PATH
+        )
+        stop = (
+            "    arch::smp::run_selftests();" if target == MINIOS_BOOK_CONCURRENCY_SMP_PATH
+            else "    sched::run_selftests();"
+        )
         source = main.read_text()
         prefix = source[:source.index(stop)]
         devices = ["-nic", "none"]
-        if target == GROUP:
+        if target == MINIOS_BOOK_CONCURRENCY_CONTAINER_PATH:
             prefix += "    fs::init();\n    proc::container::init();\n"
             with (d / "book.img").open("xb") as f:
                 f.truncate(4 << 20)
@@ -68,14 +75,15 @@ def experiment(case, lesson="18"):
         names = prepare(d, case)
         with (d / target).open("a") as unit:
             for name in names:
-                unit.write("\n" + (LAB / (name + ".hpp")).read_text() + "\n")
+                unit.write("\n" + (MINIOS_BOOK_CONCURRENCY_LAB_DIR / (name + ".hpp")).read_text() + "\n")
         build(d)
-        harts = 4 if target == SMP else 1
-        log = run(d, *QEMU, "-smp", str(harts), *devices, "-kernel", ELF)
+        harts = 4 if target == MINIOS_BOOK_CONCURRENCY_SMP_PATH else 1
+        log = run(d, *MINIOS_BOOK_TERMINAL_QEMU_ARGS, "-smp", str(harts), *devices,
+            "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
         check(log, r"\[con\] done")
         print("\n".join(line for line in log.splitlines()
                         if line.startswith(("[con]", "[container:", "[proc]"))))
-        for pattern in CASES[case]:
+        for pattern in MINIOS_BOOK_CONCURRENCY_TEST_CASES[case]:
             check(log, pattern)
         if case == "selection":
             check(log, r"pick=" + ("B" if lesson == "04" else "A"))
@@ -85,7 +93,8 @@ def experiment(case, lesson="18"):
 
 def prepare(d, case):
     if case == "observe":
-        replace(d / GROUP, "        fs::unlink(cfile);", "        // Retain until parent read.")
+        replace(d / MINIOS_BOOK_CONCURRENCY_CONTAINER_PATH, "        fs::unlink(cfile);",
+            "        // Retain until parent read.")
     if case == "before":
         mutex = d / "kernel/sync/pi_mutex.cpp"
         replace(mutex, "namespace sync {", """static u64 stamp = 0;
@@ -98,8 +107,9 @@ namespace sync {""")
     if case in ("nested", "chain", "before", "broadcast", "donate"):
         return ["pi", case]
     if case in ("pair", "long", "trio"):
-        path = d / SCHED
-        replace(path, "namespace sched {", (LAB / "trace.hpp").read_text() + "\nnamespace sched {")
+        path = d / MINIOS_BOOK_CONCURRENCY_SCHED_PATH
+        replace(path, "namespace sched {",
+            (MINIOS_BOOK_CONCURRENCY_LAB_DIR / "trace.hpp").read_text() + "\nnamespace sched {")
         replace(path, "void enqueue_locked(RunQueue &rq, Task *task) {",
                 "void enqueue_locked(RunQueue &rq, Task *task) {\n    record_enqueue(task,rq.min_vruntime);")
         return ["shares_" + case, "shares"]
@@ -155,7 +165,8 @@ def verify(d, case, log):
               f"mcs_faster={sum(a>b for a,b in zip(t,m))}")
 
     if case == "assembly":
-        asm = run(d, tool("llvm-objdump"), "-d", "--disassemble-symbols=book_push,book_pop", ELF)
+        asm = run(d, tool("llvm-objdump"), "-d",
+            "--disassemble-symbols=book_push,book_pop", MINIOS_BOOK_MACHINE_ELF_PATH)
         print(asm)
         for op in ("book_push", "book_pop", r"lr\.d", r"sc\.d", r"fence\s+r, rw", r"fence\s+rw, w"):
             check(asm, op)
@@ -168,7 +179,7 @@ def verify(d, case, log):
         print(f"[con] exact={v} exact_pick=B truncated={4194304//12288}")
 
 
-CASES = {
+MINIOS_BOOK_CONCURRENCY_TEST_CASES = {
     "selection": ["deadlines=3048/2712/6296"],
     "floor": ["clipped=8000/8100 deadlines=10048/8612 min_after=8100",
               "real=3 per_tick=2046 together=2048",
@@ -266,7 +277,7 @@ def model():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = ["baseline", *CASES, "model"]
+    cases = ["baseline", *MINIOS_BOOK_CONCURRENCY_TEST_CASES, "model"]
     parser.add_argument("case", nargs="?", choices=["all", *cases], default="all")
     chosen = parser.parse_args().case
     for name in cases if chosen == "all" else [chosen]:

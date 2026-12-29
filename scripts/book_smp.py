@@ -3,14 +3,14 @@
 import argparse
 import shutil
 
-from book_labs import ROOT, check, run
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
 from book_machine import replace, snapshot
 
 
 def experiment(harts, repeat):
     with snapshot("03") as d:
         for name in ("cores.hpp", "probes.hpp"):
-            shutil.copy(ROOT / "docs/labs/smp" / name, d / "kernel/lib/include" / name)
+            shutil.copy(MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/smp" / name, d / "kernel/lib/include" / name)
         main = d / "kernel/init/kmain.cpp"
         main.write_text('#include "probes.hpp"\n' + main.read_text())
         replace(main, "    arch::smp::run_selftests();",

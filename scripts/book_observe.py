@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Chapter 18. Fixed-buffer I/O and tracepoint experiments for lesson-19."""
 import argparse
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 
-LAB = ROOT / "docs/labs/observability"
+MINIOS_BOOK_OBSERVE_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/observability"
 
 
 def baseline():
@@ -34,7 +34,7 @@ def experiment(case):
         prepare(d,case)
         with (d / "kernel/io/io_uring.cpp").open("a") as source:
             for name in ("common",case):
-                source.write("\n" + (LAB/(name+".hpp")).read_text() + "\n")
+                source.write("\n" + (MINIOS_BOOK_OBSERVE_LAB_DIR/(name+".hpp")).read_text() + "\n")
             source.write(r'''
 extern "C" void observation() {
     arch::IrqGuard irq;
@@ -45,14 +45,14 @@ extern "C" void observation() {
         build(d)
         with (d / "private.img").open("xb") as f:
             f.truncate(4<<20)
-        log = run(d,*QEMU,"-smp","1","-nic","none","-kernel",ELF,
+        log = run(d,*MINIOS_BOOK_TERMINAL_QEMU_ARGS,"-smp","1","-nic","none","-kernel",MINIOS_BOOK_MACHINE_ELF_PATH,
                   "-drive","file=private.img,if=none,format=raw,id=hd",
                   "-device","virtio-blk-device,drive=hd")
         check(log,r"\[obs\] done")
         for line in log.splitlines():
             if line.startswith("[obs]"):
                 print(line)
-        for pattern in CASES[case]:
+        for pattern in MINIOS_BOOK_OBSERVE_TEST_CASES[case]:
             check(log,pattern)
         verify(case, log)
 
@@ -81,7 +81,7 @@ def verify(case, log):
             raise SystemExit("interval nesting")
 
 
-CASES = {
+MINIOS_BOOK_OBSERVE_TEST_CASES = {
     "layout": ["sqe=56 cqe=24 fixed=16 ring=2944 insn=16",
                "sq=200 cq=1992 buffers=2760 count=2888"],
     "subrange": ["processed=1 result=5 text=\\.\\.\\+CDEFG\\+\\.\\. pos=7"],
@@ -122,7 +122,7 @@ CASES = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = ["baseline","serial",*CASES]
+    cases = ["baseline","serial",*MINIOS_BOOK_OBSERVE_TEST_CASES]
     parser.add_argument("case",nargs="?",choices=["all",*cases],default="all")
     chosen = parser.parse_args().case
     for name in cases if chosen=="all" else [chosen]:

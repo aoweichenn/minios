@@ -6,8 +6,8 @@ import subprocess
 import time
 
 from book_labs import check
-from book_machine import ELF, snapshot
-from book_terminal import QEMU, build
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, snapshot
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 
 
 def observe():
@@ -22,7 +22,7 @@ def observe():
             port = sock.getsockname()[1]
         endpoint = f"127.0.0.1:{port}"
         commands = [
-            "target create " + ELF,
+            "target create " + MINIOS_BOOK_MACHINE_ELF_PATH,
             "breakpoint set -K false -n fs::cowfs::create_snapshot",
             "gdb-remote " + endpoint,
             "continue", "memory read -f s -c 1 $a0",
@@ -39,7 +39,7 @@ def observe():
             args.extend(["-o", cmd])
         with (d / "serial").open("w") as console:
             guest = subprocess.Popen(
-                [*QEMU, "-smp", "1", "-nic", "none", "-kernel", ELF,
+                [*MINIOS_BOOK_TERMINAL_QEMU_ARGS, "-smp", "1", "-nic", "none", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH,
                  "-drive", "file=book.img,if=none,format=raw,id=hd",
                  "-device", "virtio-blk-device,drive=hd", "-gdb", "tcp:" + endpoint, "-S"],
                 cwd=d, stdout=console, stderr=subprocess.STDOUT)

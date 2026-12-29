@@ -7,14 +7,14 @@ import re
 import shlex
 import struct
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot, tool
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot, tool
 from book_net import equal
-from book_terminal import NIC, QEMU, build, interactive
+from book_terminal import MINIOS_BOOK_TERMINAL_NIC_ARGS, MINIOS_BOOK_TERMINAL_QEMU_ARGS, build, interactive
 
-LAB = ROOT / "docs/labs/exec"
-SYSCALL = "kernel/proc/syscall.cpp"
-DEFINE = "-DMINIOS_INTERACTIVE_SHELL=1"
+MINIOS_BOOK_EXEC_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/exec"
+MINIOS_BOOK_EXEC_SYSCALL_PATH = "kernel/proc/syscall.cpp"
+MINIOS_BOOK_EXEC_SHELL_FLAG = "-DMINIOS_INTERACTIVE_SHELL=1"
 
 
 def baseline():
@@ -54,7 +54,7 @@ def database():
                 args, compiler = e["arguments"], actual[key]
                 expected = flags(compiler)
                 if key.startswith("kernel/"):
-                    expected.append(DEFINE)
+                    expected.append(MINIOS_BOOK_EXEC_SHELL_FLAG)
                 equal(flags(args), expected, key)
                 if Path(args[-1]).resolve() != (d / compiler[-1]).resolve():
                     changed.append(key)
@@ -94,8 +94,8 @@ def rebuild():
 def segments():
     with snapshot("15") as d:
         build(d)
-        buf = (d / ELF).read_bytes()
-        syms = run(d, tool("llvm-nm"), ELF)
+        buf = (d / MINIOS_BOOK_MACHINE_ELF_PATH).read_bytes()
+        syms = run(d, tool("llvm-nm"), MINIOS_BOOK_MACHINE_ELF_PATH)
         for prog in ("ush", "hello"):
             data = (d / f"build/user_{prog}.elf").read_bytes()
             start, end = [int(check(syms, rf"(?m)^([0-9a-f]+) . _binary_user_{prog}_{tag}$")[1], 16)
@@ -132,7 +132,7 @@ def devices(d, cpus):
     with (d / "scratch.img").open("xb") as disk:
         disk.truncate(4 << 20)
     return ["-smp", cpus, "-drive", "file=scratch.img,if=none,format=raw,id=hd",
-            "-device", "virtio-blk-device,drive=hd", *NIC]
+            "-device", "virtio-blk-device,drive=hd", *MINIOS_BOOK_TERMINAL_NIC_ARGS]
 
 
 def play(d, commands, cpus="4"):
@@ -159,7 +159,8 @@ def live():
     import subprocess
     with snapshot("15") as d:
         print("Private lesson-15 guest. Type exit to shut down. Scratch disk is temporary.")
-        subprocess.run([*QEMU, *devices(d, "4"), "-kernel", ELF], cwd=d, check=True)
+        subprocess.run([*MINIOS_BOOK_TERMINAL_QEMU_ARGS, *devices(d, "4"), "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH],
+            cwd=d, check=True)
 
 
 def shell():
@@ -176,7 +177,7 @@ def shell():
 
 
 def trace(d):
-    proc = d / SYSCALL
+    proc = d / MINIOS_BOOK_EXEC_SYSCALL_PATH
     sched = d / "kernel/sched/sched.cpp"
     replace(sched, "child->ctx.sp = reinterpret_cast<u64>(child_tf);", r'''child->ctx.sp = reinterpret_cast<u64>(child_tf);
     kprintf("[fork] p=%u c=%u pc=%lx child_a0=%lu roots_differ=%d\n",
@@ -236,9 +237,9 @@ def pages():
     with snapshot("15") as d:
         replace(d / "kernel/proc/elf.cpp", "#include <proc/elf.hpp>",
                 "#include <proc/elf.hpp>\n#include <lib/panic.hpp>")
-        for src, anchor, probe in [(SYSCALL, "sched::Task *ush =", "pages"),
+        for src, anchor, probe in [(MINIOS_BOOK_EXEC_SYSCALL_PATH, "sched::Task *ush =", "pages"),
                                    ("kernel/proc/elf.cpp", "if (seg_end > max_end)", "compare")]:
-            replace(d / src, anchor, (LAB / f"{probe}.hpp").read_text() + "\n" + anchor)
+            replace(d / src, anchor, (MINIOS_BOOK_EXEC_LAB_DIR / f"{probe}.hpp").read_text() + "\n" + anchor)
         with interactive(d, *devices(d, "4")) as io:
             out = io(b"\x1b[0m# ").decode().split("[phase9] U-Mode")[-1]
             print("\n".join(line for line in out.splitlines() if line.startswith(("[checked]", "[image]"))))
@@ -259,8 +260,8 @@ def pages():
 def offset():
     with snapshot("15") as d:
         anchor = "int64_t pid = user::getpid();"
-        replace(d / "user/hello.cpp", anchor, (LAB / "offset.hpp").read_text() + "\n" + anchor)
-        proc = d / SYSCALL
+        replace(d / "user/hello.cpp", anchor, (MINIOS_BOOK_EXEC_LAB_DIR / "offset.hpp").read_text() + "\n" + anchor)
+        proc = d / MINIOS_BOOK_EXEC_SYSCALL_PATH
         anchor = "isize n = fs::read(f, kbuf, chunk);"
         replace(proc, anchor, r'''kprintf("[fd] table=%p file=%p off=%lu refs=%u\n",
                         cur->fd_table, f, f->offset, f->refcount.load(lib::MemoryOrder::Acquire));
@@ -297,7 +298,7 @@ def abi():
              [0, 4, 8, 16, 24, 32, 40, 48, 56]),
         ]
         for label in ("kernel", "user"):
-            src = SYSCALL if label == "kernel" else "user/hello.cpp"
+            src = MINIOS_BOOK_EXEC_SYSCALL_PATH if label == "kernel" else "user/hello.cpp"
             args = next(e["arguments"] for e in db if e["file"].endswith("/"+src))
             f = d / src
             with f.open("a") as stream:
@@ -317,8 +318,8 @@ def lifetime():
     with snapshot("15") as d:
         # Check images in the temporary tree using the guest's own VFS and ELF loader.
         anchor = "bool do_execve(sched::Task *cur,"
-        proc = d / SYSCALL
-        replace(proc, anchor, (LAB / "lifetime.hpp").read_text()+"\n"+anchor)
+        proc = d / MINIOS_BOOK_EXEC_SYSCALL_PATH
+        replace(proc, anchor, (MINIOS_BOOK_EXEC_LAB_DIR / "lifetime.hpp").read_text()+"\n"+anchor)
         replace(proc, "mm::MmStruct *old_mm = cur->mm;", r'''mm::MmStruct *old_mm = cur->mm;
     book_images(old_mm, new_mm, kpath);''')
         replace(proc, "if (got != elf_sz) {", r'''kprintf("[read] bytes=%lu need=%lu\n", got, elf_sz);
@@ -338,22 +339,24 @@ def lifetime():
 def shortread():
     with snapshot("15") as d:
         trace(d)
-        proc = d / SYSCALL
+        proc = d / MINIOS_BOOK_EXEC_SYSCALL_PATH
         replace(proc, "isize n = fs::read(ef, elf_buf + got, elf_sz - got);", r'''isize n = got ? 0 : fs::read(ef, elf_buf, 4096);
         kprintf("[partial] was=%lu n=%ld\n", got, n);''')
         play(d, [("hello proof", [r"was=0 n=4096", r"was=4096 n=0",
                                   r"old_root=1", r"\[wait\] .*status=127"]),
                  ("echo still_here", [r"\nstill_here\n"])])
 
-CASES = [baseline, database, rebuild, segments, abi, pages, shell, stack, lifetime, shortread, offset]
+MINIOS_BOOK_EXEC_TEST_CASES = [
+    baseline, database, rebuild, segments, abi, pages, shell, stack, lifetime, shortread, offset,
+]
 
 def main():
-    options = {fn.__name__: fn for fn in CASES}
+    options = {fn.__name__: fn for fn in MINIOS_BOOK_EXEC_TEST_CASES}
     options['live'] = live
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", nargs="?", default="all", choices=["all", *options])
     case = parser.parse_args().case
-    for fn in CASES if case == "all" else [options[case]]:
+    for fn in MINIOS_BOOK_EXEC_TEST_CASES if case == "all" else [options[case]]:
         print("---", fn.__name__, "---", flush=True)
         fn()
 

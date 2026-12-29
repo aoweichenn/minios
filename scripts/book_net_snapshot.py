@@ -8,10 +8,10 @@ import subprocess
 
 from book_labs import run
 from book_net import transplant
-from book_machine import ELF, snapshot, tool
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, snapshot, tool
 
-RAM = 0x80000000
-SIZE = 128 << 20
+MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE = 0x80000000
+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES = 128 << 20
 
 
 def call(stream, command, **kwargs):
@@ -25,7 +25,7 @@ def call(stream, command, **kwargs):
 
 
 def fields(d, name):
-    dump = run(d, tool("llvm-dwarfdump"), "--name=" + name, "--show-children", ELF)
+    dump = run(d, tool("llvm-dwarfdump"), "--name=" + name, "--show-children", MINIOS_BOOK_MACHINE_ELF_PATH)
     for section in dump.split("DW_TAG_structure_type"):
         if not re.search(r'DW_AT_name\s+\("' + name + r'"\)', section):
             continue
@@ -61,27 +61,31 @@ def inspect(d, log):
                     live.append((i, regs))
                 if match:
                     pc = int(match[1], 16)
-                    if RAM <= pc < RAM+SIZE:
+                    if (
+                        MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE <= pc
+                        < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES
+                    ):
                         # Starting at pc-12 could split a 32-bit RISC-V instruction.
-                        asm = run(d, tool("llvm-objdump"), "-d", ELF).splitlines()
+                        asm = run(d, tool("llvm-objdump"), "-d", MINIOS_BOOK_MACHINE_ELF_PATH).splitlines()
                         loc = next((j for j, line in enumerate(asm)
                                     if line.lstrip().startswith(f"{pc:x}:")), None)
                         if loc is not None:
                             print("\n".join(asm[max(loc-4, 0):loc+4]))
-                    at = run(d, tool("llvm-addr2line"), "-f", "-C", "-e", ELF, "0x"+match[1])
+                    at = run(d, tool("llvm-addr2line"), "-f", "-C", "-e", MINIOS_BOOK_MACHINE_ELF_PATH, "0x"+match[1])
                     print(f"hart={i} pc={match[1]} {at.splitlines()[0]} {at.splitlines()[1].split('/')[-1]}")
-            call(stream, "pmemsave", val=RAM, size=SIZE, filename="ram.bin")
+            call(stream, "pmemsave", val=MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE,
+                size=MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES, filename="ram.bin")
     data = (d/"ram.bin").read_bytes()
     (d/"ram.bin").unlink()
-    if len(data) != SIZE:
+    if len(data) != MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES:
         raise SystemExit("incomplete guest RAM")
-    nm = run(d, tool("llvm-nm"), "-C", ELF)
+    nm = run(d, tool("llvm-nm"), "-C", MINIOS_BOOK_MACHINE_ELF_PATH)
     def symbol(name):
         return int(re.search(r"(?m)^([0-9a-f]+) \w .*::" + name + "$", nm)[1], 16)
 
     def get(address, size=8):
-        off = address-RAM
-        if off < 0 or off + size > SIZE:
+        off = address-MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE
+        if off < 0 or off + size > MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES:
             raise SystemExit(f"address outside guest RAM: {address:x}")
         return int.from_bytes(data[off:off+size], "little")
 
@@ -89,16 +93,25 @@ def inspect(d, log):
     print(f"DWARF Task.on_cpu={task['on_cpu']:#x} Task.all_link={task['all_link']:#x}")
     for i, regs in live:
         tp = regs["tp"]
-        if RAM <= tp < RAM+SIZE-64:
+        if (
+            MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE <= tp
+            < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES-64
+        ):
             print(f"hart={i} current={get(tp+32):x} irq_depth={get(tp+24)}")
         fp = regs.get("s0", regs.get("fp", 0))
         for _ in range(6):
-            if not RAM+16 <= fp < RAM+SIZE:
+            if (
+                not MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+16 <= fp
+                < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES
+            ):
                 break
             ra = get(fp-8)
-            if not RAM < ra < RAM+SIZE:
+            if (
+                not MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE < ra
+                < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES
+            ):
                 break
-            at = run(d, tool("llvm-addr2line"), "-C", "-f", "-e", ELF, hex(ra-1))
+            at = run(d, tool("llvm-addr2line"), "-C", "-f", "-e", MINIOS_BOOK_MACHINE_ELF_PATH, hex(ra-1))
             print("   ", at.splitlines()[0], at.splitlines()[1].split("/")[-1])
             fp = get(fp-16)
     head = symbol("g_all_tasks")
@@ -107,7 +120,7 @@ def inspect(d, log):
         if node == head:
             break
         p = node-task["all_link"]
-        start = p+task["name"]-RAM
+        start = p+task["name"]-MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE
         name = data[start:start+32].split(b"\0")[0].decode(errors="replace")
         state = get(p+task["state"], 1)
         saved = get(p+task["ctx"])
@@ -115,12 +128,19 @@ def inspect(d, log):
         if state == 2 and get(p + task["on_cpu"], 1) == 0:
             fp = get(p+task["ctx"]+16)
             for _ in range(10):
-                if not RAM+16 <= fp < RAM+SIZE:
+                if (
+                    not MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+16 <= fp
+                    < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES
+                ):
                     break
                 ra = get(fp-8)
-                if not RAM < ra < RAM+SIZE:
+                if (
+                    not MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE < ra
+                    < MINIOS_BOOK_NET_SNAPSHOT_RAM_BASE+MINIOS_BOOK_NET_SNAPSHOT_RAM_BYTES
+                ):
                     break
-                print("   ", run(d, tool("llvm-addr2line"), "-C", "-f", "-e", ELF, hex(ra-1)).splitlines()[0])
+                print("   ", run(d, tool("llvm-addr2line"), "-C", "-f", "-e",
+                    MINIOS_BOOK_MACHINE_ELF_PATH, hex(ra-1)).splitlines()[0])
                 fp = get(fp-16)
         node = get(node)
     base = symbol("g_sockets")
@@ -138,7 +158,7 @@ def sample(d, count, seconds):
         with (d/"serial").open("w") as out:
             proc = subprocess.Popen(["qemu-system-riscv64", "-machine", "virt", "-bios", "default",
                 "-nographic", "-smp", "4", "-m", "128M", "-netdev", "user,id=net0",
-                "-device", "virtio-net-device,netdev=net0", "-kernel", ELF,
+                "-device", "virtio-net-device,netdev=net0", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH,
                 "-qmp", "unix:q,server=on,wait=off"], cwd=d, stdout=out, stderr=subprocess.STDOUT)
             try:
                 proc.wait(timeout=seconds)

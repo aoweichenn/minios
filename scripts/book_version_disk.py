@@ -2,29 +2,34 @@
 from struct import Struct
 from zlib import crc32
 
-SECTOR = 512
-PAYLOAD = Struct("<4sQII")
-CRC = Struct("<I")
-PAGE = 8
+MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES = 512
+MINIOS_BOOK_VERSION_DISK_PAYLOAD_FORMAT = Struct("<4sQII")
+MINIOS_BOOK_VERSION_DISK_CRC_FORMAT = Struct("<I")
+MINIOS_BOOK_VERSION_DISK_PAGE_SECTORS = 8
 
 
 def record(kind, gen, index, digest):
-    raw = PAYLOAD.pack(kind, gen, index, digest).ljust(SECTOR - CRC.size, b"\0")
-    return raw + CRC.pack(crc32(raw))
+    raw = MINIOS_BOOK_VERSION_DISK_PAYLOAD_FORMAT.pack(kind, gen, index, digest).ljust(
+        MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES - MINIOS_BOOK_VERSION_DISK_CRC_FORMAT.size, b"\0")
+    return raw + MINIOS_BOOK_VERSION_DISK_CRC_FORMAT.pack(crc32(raw))
 
 
 def decode(raw, kind):
-    if len(raw) != SECTOR or raw[:4] != kind:
+    if len(raw) != MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES or raw[:4] != kind:
         return None
-    if crc32(raw[:-CRC.size]) != CRC.unpack(raw[-CRC.size:])[0]:
+    if crc32(raw[:-MINIOS_BOOK_VERSION_DISK_CRC_FORMAT.size]) != MINIOS_BOOK_VERSION_DISK_CRC_FORMAT.unpack(
+        raw[-MINIOS_BOOK_VERSION_DISK_CRC_FORMAT.size:])[0]:
         return None
-    return PAYLOAD.unpack_from(raw)[1:]
+    return MINIOS_BOOK_VERSION_DISK_PAYLOAD_FORMAT.unpack_from(raw)[1:]
 
 
 def transaction(gen, slot, root, start, value):
-    page = bytes([value]) * SECTOR * PAGE
+    page = bytes([value]) * MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES * MINIOS_BOOK_VERSION_DISK_PAGE_SECTORS
     meta = record(b"ROOT", gen, start, crc32(page))
-    chunks = [(start+i, page[i*SECTOR:(i+1)*SECTOR]) for i in range(PAGE)]
+    chunks = [
+        (start+i, page[i*MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES:(i+1)*MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES])
+        for i in range(MINIOS_BOOK_VERSION_DISK_PAGE_SECTORS)
+    ]
     return chunks + [(root, meta), (slot, record(b"SLOT", gen, root, crc32(meta)))]
 
 
@@ -44,7 +49,7 @@ def recover(disk):
         current, start, digest = fields
         if current != gen or start not in (4, 12):
             continue
-        data = b"".join(disk[start:start+PAGE])
+        data = b"".join(disk[start:start+MINIOS_BOOK_VERSION_DISK_PAGE_SECTORS])
         if crc32(data) == digest:
             candidates.append((gen, data))
     return max(candidates, default=None)
@@ -56,7 +61,7 @@ def verify(condition, what):
 
 
 def model():
-    base = [bytes(SECTOR) for _ in range(20)]
+    base = [bytes(MINIOS_BOOK_VERSION_DISK_SECTOR_BYTES) for _ in range(20)]
     for sector, content in transaction(1, 0, 2, 4, ord("A")):
         base[sector] = content
     old = (1, b"A" * 4096)

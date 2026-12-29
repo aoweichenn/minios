@@ -4,15 +4,15 @@ import argparse
 from pathlib import Path
 import re
 
-SAMPLE = Path(__file__).resolve().parents[1]/"docs/labs/fork/span.txt"
-P = 4096
+MINIOS_BOOK_FORK_AUDIT_SAMPLE_PATH = Path(__file__).resolve().parents[1]/"docs/labs/fork/span.txt"
+MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES = 4096
 
 
 def coverage(offset, length):
-    if offset < 0 or length <= 0 or length > 8*P - offset:
+    if offset < 0 or length <= 0 or length > 8*MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES - offset:
         raise ValueError("out of range")
-    first = offset // P
-    last = (offset + length - 1) // P
+    first = offset // MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES
+    last = (offset + length - 1) // MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES
     return ((1 << (last - first + 1)) - 1) << first
 
 
@@ -21,7 +21,7 @@ def pages(line, name):
     if len(fields) != 9 or fields[0] != name:
         raise ValueError("page list")
     data = [int(x, 16) for x in fields[1:]]
-    if len(set(data)) != 8 or any(x <= 0 or x % P for x in data):
+    if len(set(data)) != 8 or any(x <= 0 or x % MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES for x in data):
         raise ValueError("unaligned or duplicate page")
     return data
 
@@ -95,15 +95,16 @@ def negative_controls(text):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("file", nargs="?", type=Path, default=SAMPLE)
+    ap.add_argument("file", nargs="?", type=Path, default=MINIOS_BOOK_FORK_AUDIT_SAMPLE_PATH)
     args = ap.parse_args()
     raw = args.file.read_text()
     records = audit(raw)
     for (offset, length), pair in records.items():
         mask = pair["held"][0]
         count = bin(mask).count("1")
-        print(f"{offset:5} {length:5} mask={mask:02x} held={count} released=0 bytes={count*P}")
-    if args.file == SAMPLE:
+        print(f"{offset:5} {length:5} mask={mask:02x} held={count}"
+              f" released=0 bytes={count*MINIOS_BOOK_FORK_AUDIT_PAGE_BYTES}")
+    if args.file == MINIOS_BOOK_FORK_AUDIT_SAMPLE_PATH:
         negative_controls(raw)
         print("rejected 4 inconsistent records")
     print(len(records), "pairs OK")

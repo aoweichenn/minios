@@ -3,12 +3,12 @@
 import argparse
 import re
 
-from book_labs import ROOT, check, run
-from book_machine import ELF, replace, snapshot
-from book_terminal import QEMU, build
+from book_labs import MINIOS_BOOK_LABS_ROOT_DIR, check, run
+from book_machine import MINIOS_BOOK_MACHINE_ELF_PATH, replace, snapshot
+from book_terminal import MINIOS_BOOK_TERMINAL_QEMU_ARGS, build
 from book_version_disk import model
 
-LAB = ROOT / "docs/labs/versions"
+MINIOS_BOOK_VERSIONS_LAB_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/versions"
 
 
 def baseline():
@@ -20,9 +20,9 @@ def baseline():
 
 
 def boot(d):
-    log = run(d, *QEMU, "-smp", "1", "-nic", "none",
+    log = run(d, *MINIOS_BOOK_TERMINAL_QEMU_ARGS, "-smp", "1", "-nic", "none",
               "-drive", "file=book.img,if=none,format=raw,id=hd",
-              "-device", "virtio-blk-device,drive=hd", "-kernel", ELF)
+              "-device", "virtio-blk-device,drive=hd", "-kernel", MINIOS_BOOK_MACHINE_ELF_PATH)
     check(log, r"\[virtio-blk\] Found VirtIO-")
     check(log, r"\[version\] done")
     print("\n".join(s for s in log.splitlines() if s.startswith("[version]")))
@@ -44,8 +44,8 @@ def experiment(name):
 ''')
         source = prepare(d, name)
         with (d / "kernel/fs/cowfs.cpp").open("a") as unit:
-            for part in (["common", "io", source] if name in IO else ["common", source]):
-                unit.write("\n" + (LAB / (part + ".hpp")).read_text())
+            for part in (["common", "io", source] if name in MINIOS_BOOK_VERSIONS_IO_CASES else ["common", source]):
+                unit.write("\n" + (MINIOS_BOOK_VERSIONS_LAB_DIR / (part + ".hpp")).read_text())
             unit.write("\n}\n")
         build(d)
         log = boot(d)
@@ -57,7 +57,7 @@ def experiment(name):
             raise SystemExit("unexpected repeated direct read")
         if source in ("stream", "stride", "drain"):
             replay(name, log)
-        for pattern in CASES[name]:
+        for pattern in MINIOS_BOOK_VERSIONS_TEST_CASES[name]:
             check(log, pattern)
 
 
@@ -107,7 +107,8 @@ def replay(name, log):
         raise SystemExit(f"LRU replay mismatch\nexpected={expected}\nactual={actual}")
 
 
-IO = {"direct", "mixed", "stream", "skip", "stride", "files", "small", "pinned", "failure", "strict", "partial", "warm", "drain", "tiny", "cap"}
+MINIOS_BOOK_VERSIONS_IO_CASES = {"direct", "mixed", "stream", "skip", "stride", "files", "small", "pinned",
+    "failure", "strict", "partial", "warm", "drain", "tiny", "cap"}
 
 
 def prepare(d, name):
@@ -125,7 +126,7 @@ const InodeOps file_ops = {.truncate = cow_truncate};
 Inode *make_vfs_inode(u64 ino, u64 size) {""")
         replace(cow, "node->fops = &g_cow_fops;", "node->fops = &g_cow_fops;\n    node->iops = &file_ops;")
         return "trunc"
-    if name in IO:
+    if name in MINIOS_BOOK_VERSIONS_IO_CASES:
         vfs = d / "kernel/fs/vfs.cpp"
         mini = d / "kernel/fs/minifs.cpp"
         drv = d / "kernel/drivers/virtio_blk.cpp"
@@ -164,7 +165,7 @@ Inode *make_vfs_inode(u64 ino, u64 size) {""")
     return name
 
 
-CASES = {
+MINIOS_BOOK_VERSIONS_TEST_CASES = {
     "graph": ["pin gen=3 slot=0 roots=2 nodes=2 blocks=2 shared=0 splits=0 head=2 edges=1/1/0/0",
               "patch gen=4 .*shared=1 .*edges=1/2/1/0",
               "clone gen=5 .*blocks=3 shared=2 .*edges=1/3/2/0",
@@ -243,7 +244,7 @@ CASES = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = ["baseline", "model", *CASES]
+    cases = ["baseline", "model", *MINIOS_BOOK_VERSIONS_TEST_CASES]
     parser.add_argument("case", nargs="?", choices=["all", *cases], default="all")
     chosen = parser.parse_args().case
     for name in cases if chosen == "all" else [chosen]:

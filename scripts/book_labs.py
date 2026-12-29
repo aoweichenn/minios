@@ -6,10 +6,10 @@ import re
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-PROBES = ROOT / "docs/labs/probes"
-LESSONS = ("00", "01", "02", "03", "04", "05", "18")
-PATCHES = {
+MINIOS_BOOK_LABS_ROOT_DIR = Path(__file__).resolve().parents[1]
+MINIOS_BOOK_LABS_PROBES_DIR = MINIOS_BOOK_LABS_ROOT_DIR / "docs/labs/probes"
+MINIOS_BOOK_LABS_LESSON_IDS = ("00", "01", "02", "03", "04", "05", "18")
+MINIOS_BOOK_LABS_LESSON_PATCHES = {
     "01": ("01-wide",),
     "02": ("02-walk",),
     "04": ("04-a-pair", "04-b-trio"),
@@ -37,7 +37,7 @@ def experiment(directory, lesson):
     tag = "lesson-" + lesson
     print(f"--- {tag} ---", flush=True)
     archive = directory / "lesson.tar"
-    run(ROOT, "git", "archive", "--format=tar", "-o", str(archive), tag)
+    run(MINIOS_BOOK_LABS_ROOT_DIR, "git", "archive", "--format=tar", "-o", str(archive), tag)
     run(directory, "tar", "-xf", str(archive))
     target = "test" if lesson == "00" else "test-p" + lesson[-1]
     if lesson == "18":
@@ -62,8 +62,8 @@ def experiment(directory, lesson):
         return
     if lesson == "05":
         print(check(baseline, r"\[phase5\].*faults=2.*cow=1.*").group())
-    for name in PATCHES[lesson]:
-        patch = PROBES / (name + ".patch")
+    for name in MINIOS_BOOK_LABS_LESSON_PATCHES[lesson]:
+        patch = MINIOS_BOOK_LABS_PROBES_DIR / (name + ".patch")
         print(patch.stem, flush=True)
         run(directory, "git", "apply", str(patch))
         # Some make versions compare only whole seconds across patch applications.
@@ -97,8 +97,8 @@ def experiment(directory, lesson):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("lesson", choices=(*LESSONS, "all"), default="all", nargs="?")
+    parser.add_argument("lesson", choices=(*MINIOS_BOOK_LABS_LESSON_IDS, "all"), default="all", nargs="?")
     args = parser.parse_args()
-    for number in LESSONS if args.lesson == "all" else (args.lesson,):
+    for number in MINIOS_BOOK_LABS_LESSON_IDS if args.lesson == "all" else (args.lesson,):
         with tempfile.TemporaryDirectory(prefix="minios-lab-") as scratch:
             experiment(Path(scratch), number)

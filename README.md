@@ -1,12 +1,16 @@
 # minios · 第 00 课
 
+**[第 00 课实验 · 从固件交接到第一行可验证的输出](docs/workshop.md)**
+
+先分清三件事。固件给出参数，汇编建立能调用 C++ 的环境，C++ 解释数据并选择输出设备。
+
 [工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
 
 [按调用链读源码和复现实验](docs/subsystems.md)涵盖本课已有的模块，列出了 `make check-flow` 和各项验收命令。
 
 裸机启动底座（OpenSBI / entry.S / UART / kprintf / DTB）
 
-运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
+`make test` 运行当前阶段的快速检查，`make test-all` 回归本分支全部阶段。独立压力实验等命令见本课讲义。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。
 
 查看[容量规格、Linux 对照和边界测试](docs/limits.md)。
 

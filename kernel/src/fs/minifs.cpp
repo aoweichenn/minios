@@ -1466,7 +1466,7 @@ bool mini_sync(Superblock*) {
             return false;
         }
     }
-    return true;
+    return drivers::virtio_blk::flush();
 }
 
 void mini_destroy_inode(Inode* inode) {

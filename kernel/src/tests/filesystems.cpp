@@ -617,6 +617,28 @@ void test_cow_unlink() {
 
 // 单块事务依次写日志头、数据、提交、原位数据、下一序号、空头。
 // 各写入点断电后，在同一挂载上重试同步，不能发布半笔事务。
+void test_flush_failures(u64 block, u8* before, u8* after, u8* scratch) {
+    constexpr u32 MINIOS_TEST_WAL_FLUSH_COUNT = 4;
+    for (u32 nth = 1; nth <= MINIOS_TEST_WAL_FLUSH_COUNT; ++nth) {
+        const auto seeded = drivers::virtio_blk::write_block(block, before);
+        KASSERT(seeded, "flush fixture");
+        journal::Transaction tx;
+        KASSERT(tx, "flush transaction");
+        const auto logged = journal::log_write(block, after);
+        KASSERT(logged, "flush data");
+        drivers::virtio_blk::fail_flush_once(nth);
+        const auto complete = tx.commit();
+        KASSERT(!complete, "missed flush failure");
+        KASSERT(journal::pending() == (nth > 1), "ambiguous commit rollback");
+        const auto replayed = journal::replay();
+        KASSERT(replayed >= 0 && !journal::pending(), "flush retry");
+        const auto loaded = drivers::virtio_blk::read_block(block, scratch);
+        KASSERT(loaded, "flush recovery");
+        const auto* expected = nth == 1 ? before : after;
+        KASSERT(!memcmp(scratch, expected, drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES), "flush content");
+    }
+}
+
 void test_live_recovery(u64 block, u8* before, u8* after, u8* scratch) {
     constexpr u32 MINIOS_TEST_WAL_COMMIT_WRITE = 3;
     constexpr u32 MINIOS_TEST_WAL_TOTAL_WRITES = 6;
@@ -1741,6 +1763,7 @@ void check_filesystems() {
         KASSERT(retried == 0 && journal::stats().tx_replayed == before_replay + 1, "WAL retried twice");
         lib::kprintf("[storage] WAL I/O failure + retry: PASS\n");
         KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99, "WAL replay did not restore committed block!");
+        test_flush_failures(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk, new_blk, verify_blk);
         test_live_recovery(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk, new_blk, verify_blk);
         mm::buddy::free_page(arch::physical_address(old_blk));
         mm::buddy::free_page(arch::physical_address(new_blk));

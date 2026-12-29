@@ -57,6 +57,9 @@ constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK = 8U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_BLK_NEXT_MASK = 1U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_BLK_WRITE_MASK = 2U;
 
+constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_MASK = 1U << 9;
+constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE = 4U;
+constexpr u64 MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OFFSET = 0x010;
 constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE = 0U;   // Read from device
 constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE = 1U;  // Write to device
 
@@ -149,6 +152,8 @@ constexpr u64 MINIOS_DRIVERS_VIRTIO_BLK_RAMDISK_BLOCKS = 512;  // 2 MiB
 // Fault injection state for WAL crash testing
 u32 g_crash_countdown = 0;
 bool g_crashed = false;
+bool g_flush_supported = false;
+u32 g_flush_countdown = 0;
 u32 g_read_countdown = 0;
 
 inline volatile u32& mmio32(u64 off) {
@@ -158,7 +163,8 @@ inline volatile u32& mmio32(u64 off) {
 bool configure_pci();
 bool configure_mmio();
 
-bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
+bool do_virtio_io(u64 block_no, void* buf, u32 type) {
+    const auto is_write = type == MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE;
     if (g_queue_stalled) {
         bool ready = false;
         if (g_is_pci) {
@@ -175,7 +181,7 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
         memcpy(g_dma_buf, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     }
 
-    g_req_hdr->type = is_write ? MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE : MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE;
+    g_req_hdr->type = type;
     g_req_hdr->reserved = 0;
     g_req_hdr->sector = block_no * (MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / 512ULL);
     *g_req_status = 0xFF;
@@ -185,7 +191,8 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     g_desc[0].addr = arch::physical_address(g_req_hdr);
     g_desc[0].len = sizeof(VirtioBlkReq);
     g_desc[0].flags = MINIOS_DRIVERS_VIRTIO_BLK_NEXT_MASK;
-    g_desc[0].next = 1;
+    // FLUSH 没有数据描述符，直接跳至状态字节。
+    g_desc[0].next = type == MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE ? 2 : 1;
 
     g_desc[1].addr = arch::physical_address(g_dma_buf);
     g_desc[1].len = MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES;
@@ -236,7 +243,7 @@ bool do_virtio_io(u64 block_no, void* buf, bool is_write) {
     if (*g_req_status != 0) {
         return false;
     }
-    if (!is_write) {
+    if (type == MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE) {
         memcpy(buf, g_dma_buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     }
     return true;
@@ -293,8 +300,11 @@ bool configure_pci() {
     if (!(g_pci_common->device_feature & 1U)) {
         return false;
     }
+    g_pci_common->device_feature_select = 0;
+    const auto low = g_pci_common->device_feature & MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_MASK;
+    g_flush_supported = low != 0;
     g_pci_common->driver_feature_select = 0;
-    g_pci_common->driver_feature = 0;
+    g_pci_common->driver_feature = low;
     g_pci_common->driver_feature_select = 1;
     g_pci_common->driver_feature = 1U;
 
@@ -347,7 +357,9 @@ bool configure_mmio() {
     mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
 
     virtio::select_low_features(mmio32);
-    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DRV_FEATURES_OFFSET) = 0;  // Request simplest baseline feature set
+    const auto low = mmio32(MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OFFSET) & MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_MASK;
+    g_flush_supported = low != 0;
+    mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DRV_FEATURES_OFFSET) = low;
 
     if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
         const auto accepted = virtio::negotiate_modern(mmio32, status);
@@ -602,7 +614,7 @@ bool read_block(u64 block_no, void* buf) {
         }
     }
     if (g_real_virtio) {
-        return do_virtio_io(block_no, buf, /*is_write=*/false);
+        return do_virtio_io(block_no, buf, MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE);
     }
     memcpy(buf, g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     return true;
@@ -626,11 +638,32 @@ bool write_block(u64 block_no, const void* buf) {
     }
 
     if (g_real_virtio) {
-        return do_virtio_io(block_no, const_cast<void*>(buf),
-                            /*is_write=*/true);
+        return do_virtio_io(block_no, const_cast<void*>(buf), MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE);
     }
     memcpy(g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     return true;
+}
+
+bool flush() {
+    sync::IrqLockGuard guard(g_blk_lock);
+    if (g_crashed) {
+        return false;
+    }
+    if (g_flush_countdown) {
+        --g_flush_countdown;
+        if (!g_flush_countdown) {
+            return false;
+        }
+    }
+    if (!g_real_virtio || !g_flush_supported) {
+        return true;
+    }
+    return do_virtio_io(0, nullptr, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
+}
+
+void fail_flush_once(u32 nth) {
+    sync::IrqLockGuard guard(g_blk_lock);
+    g_flush_countdown = nth;
 }
 
 void set_crash_after_writes(u32 n) {

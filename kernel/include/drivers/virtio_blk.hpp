@@ -19,6 +19,10 @@ u64 total_blocks();
 // crash fault)
 bool read_block(u64 block_no, void* buf);
 bool write_block(u64 block_no, const void* buf);
+// 同步等待已有写请求落盘。无写回缓存或内存盘无需提交请求。失败时不可宣告持久化。
+[[nodiscard]] bool flush();
+// 串行故障测试。令第 nth 次屏障失败一次，0 取消。不计入写请求断点。
+void fail_flush_once(u32 nth);
 
 // Fault injection for WAL crash-consistency testing:
 // `n == 0` disables injection; `n > 0` fails all writes after `n - 1`

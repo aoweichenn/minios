@@ -66,11 +66,22 @@ bool finish_checkpoint(u64 next) {
     memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
     auto* sb = reinterpret_cast<JournalSuperblock*>(g_scratch_blk);
     *sb = {MINIOS_FS_JOURNAL_SUPER_MAGIC, 1, next, g_jstart, g_jblocks};
-    if (!drivers::virtio_blk::write_block(g_jstart, g_scratch_blk)) {
+    const auto advanced = drivers::virtio_blk::write_block(g_jstart, g_scratch_blk);
+    if (!advanced) {
+        return false;
+    }
+    // 先持久化原位块与下一序号，再撤除本次提交的回放入口。
+    const auto persisted = drivers::virtio_blk::flush();
+    if (!persisted) {
         return false;
     }
     memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
-    if (!drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk)) {
+    const auto cleared = drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk);
+    if (!cleared) {
+        return false;
+    }
+    const auto completed = drivers::virtio_blk::flush();
+    if (!completed) {
         return false;
     }
     g_pending = false;
@@ -123,7 +134,7 @@ bool init(u64 journal_start_block, u64 journal_num_blocks, bool format) {
             return false;
         }
         g_next_seq = 1;
-        return true;
+        return drivers::virtio_blk::flush();
     }
 
     if (!drivers::virtio_blk::read_block(g_jstart, g_scratch_blk)) {
@@ -247,7 +258,13 @@ bool commit_tx() {
         }
     }
 
-    // Phase 2: Write TxCommit block with CRC32 (atomic durability point!)
+    // 元数据和前序数据必须先于提交标记到达设备。
+    const auto staged = drivers::virtio_blk::flush();
+    if (!staged) {
+        abort_tx();
+        return false;
+    }
+    // 标记写入后禁止回滚。若确认屏障失败，保留 pending，在重放前再次确认。
     memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
     auto* commit = reinterpret_cast<TxCommit*>(g_scratch_blk);
     commit->magic = MINIOS_FS_JOURNAL_COMMIT_MAGIC;
@@ -264,17 +281,16 @@ bool commit_tx() {
     ++g_stats.tx_committed;
     g_stats.blocks_logged += count;
 
-    // Phase 3: Checkpoint committed blocks to their home locations on disk
-    bool checkpoint_ok = true;
-    for (u32 i = 0; i < count; ++i) {
-        if (!drivers::virtio_blk::write_block(g_tx_targets[i], g_tx_bufs[i])) {
-            // Even if power fails HERE during checkpoint, replay() will recover
-            // it completely!
-            checkpoint_ok = false;
-            break;
+    bool checkpoint_ok = drivers::virtio_blk::flush();
+    if (checkpoint_ok) {
+        for (u32 i = 0; i < count; ++i) {
+            const auto stored = drivers::virtio_blk::write_block(g_tx_targets[i], g_tx_bufs[i]);
+            if (!stored) {
+                checkpoint_ok = false;
+                break;
+            }
         }
     }
-
     if (checkpoint_ok) {
         checkpoint_ok = finish_checkpoint(g_next_seq);
     }
@@ -287,6 +303,10 @@ bool commit_tx() {
 i32 replay() {
     sync::IrqLockGuard guard(g_jlock);
     g_pending = true;
+    const auto synced = drivers::virtio_blk::flush();
+    if (!synced) {
+        return -1;
+    }
     if (!drivers::virtio_blk::read_block(g_jstart + 1, g_scratch_blk)) {
         return -1;
     }
@@ -322,6 +342,10 @@ i32 replay() {
         // 提交标记尚未写入，可以丢弃这笔未完成的事务。
         memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
         if (!drivers::virtio_blk::write_block(g_jstart + 1, g_scratch_blk)) {
+            return -1;
+        }
+        const auto cleared = drivers::virtio_blk::flush();
+        if (!cleared) {
             return -1;
         }
         g_pending = false;

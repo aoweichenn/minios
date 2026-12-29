@@ -94,6 +94,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #endif
 
     fs::init();
+#ifdef MINIOS_FS_COLD_TEST_ENABLED
+    tests::check_cold_mount();
+#endif
     proc::container::init();
     proc::syscall::install_user_binaries();
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

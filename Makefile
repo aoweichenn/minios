@@ -144,7 +144,10 @@ CXX_SRCS := \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
-ifeq ($(BOOT_TESTS),0)
+ifeq ($(COLD_TEST),1)
+CXXFLAGS += -DMINIOS_FS_COLD_TEST_ENABLED
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS)) kernel/src/tests/cold.cpp
+else ifeq ($(BOOT_TESTS),0)
 CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
 else
 CXXFLAGS += -DMINIOS_INIT_BOOT_TESTS_ENABLED=1
@@ -428,3 +431,8 @@ test-scale:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/serial" SERIAL_INDEX=1 test-linux
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/sharded" SERIAL_INDEX=0 test-linux
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_scale.py "$(BUILD_DIR)/scale" --rounds "$(SCALE_ROUNDS)"
+
+.PHONY: test-cold
+test-cold:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/cold" COLD_TEST=1 build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_cold.py "$(BUILD_DIR)/cold/kernel.elf"

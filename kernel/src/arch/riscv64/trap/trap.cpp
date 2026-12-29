@@ -3,6 +3,7 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <arch/trap.hpp>
+#include <arch/trap_instruction.hpp>
 #include <drivers/plic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -18,10 +19,9 @@ namespace {
 
 u64 g_breakpoint_count = 0;
 
-// Determine RISC-V instruction length (2 bytes for compressed RVC, 4 bytes for standard 32-bit).
-inline u64 riscv_insn_len(vaddr_t pc) {
-    u16 half = *reinterpret_cast<const u16*>(pc);
-    return (half & 0x3U) == 0x3U ? 4ULL : 2ULL;
+u64 riscv_insn_len(vaddr_t pc) {
+    const auto first = *reinterpret_cast<const u16*>(pc);
+    return breakpoint_bytes(first);
 }
 
 }  // namespace
@@ -97,7 +97,8 @@ u64 breakpoint_count() {
 
 void init() {
     u64 entry_addr = reinterpret_cast<u64>(&kernel_trap_entry);
-    KASSERT((entry_addr & 0x3ULL) == 0, "kernel_trap_entry must be 4-byte aligned");
+    KASSERT((entry_addr & MINIOS_ARCH_STVEC_MODE_MASK) == MINIOS_ARCH_STVEC_DIRECT_MODE,
+            "kernel_trap_entry must be 4-byte aligned");
     asm volatile("csrw sscratch, zero");
     arch::write_stvec(entry_addr);  // Direct mode (low 2 bits = 00)
 }

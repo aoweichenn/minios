@@ -1,6 +1,6 @@
-#include <mm/buddy.hpp>
 #include <mm/detail/page_plan.hpp>
 #include <mm/page.hpp>
+#include <mm/page_descriptor.hpp>
 
 namespace mm::detail {
 namespace {

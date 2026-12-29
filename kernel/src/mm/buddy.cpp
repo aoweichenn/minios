@@ -80,11 +80,11 @@ inline void free_block_coalesce_locked(u64 pfn, usize order) {
 
 }  // namespace
 
-void init(const dtb::SystemInfo& info, paddr_t kernel_end_pa) {
-    KASSERT(info.valid && info.ram_base == 0x80000000ULL, "unexpected QEMU virt RAM layout");
-    g_ram_base = info.ram_base;
-    g_ram_size = info.ram_size;
-    g_span_pages = (info.ram_end - g_ram_base) >> MINIOS_MM_PAGE_OFFSET_BITS;
+void init(const MemoryLayout& layout, paddr_t kernel_end_pa) {
+    KASSERT(layout.ram.count != 0, "empty RAM layout");
+    g_ram_base = layout.ram.ranges[0].start;
+    g_ram_size = layout.ram.size_bytes();
+    g_span_pages = (layout.ram.ranges[layout.ram.count - 1].end - g_ram_base) >> MINIOS_MM_PAGE_OFFSET_BITS;
     g_managed_pages = 0;
     g_free_pages = 0;
 
@@ -94,8 +94,9 @@ void init(const dtb::SystemInfo& info, paddr_t kernel_end_pa) {
     }
 
     // 描述符按物理页号索引，空洞也占索引，但它们不会进入空闲链表。
-    auto available = info.usable;
-    KASSERT(available.exclude(g_ram_base, kernel_end_pa), "invalid kernel reservation");
+    auto available = layout.usable;
+    const auto kernel_reserved = available.exclude(g_ram_base, kernel_end_pa);
+    KASSERT(kernel_reserved, "invalid kernel reservation");
     const auto pages_bytes = align_up(g_span_pages * sizeof(Page), MINIOS_MM_PAGE_SIZE_BYTES);
     paddr_t pages_start = 0;
     for (usize i = 0; i < available.count; ++i) {
@@ -107,7 +108,8 @@ void init(const dtb::SystemInfo& info, paddr_t kernel_end_pa) {
     }
     KASSERT(pages_start != 0, "no contiguous RAM for Page descriptors");
     g_reserved_end = pages_start + pages_bytes;
-    KASSERT(available.exclude(pages_start, g_reserved_end), "too many usable memory ranges");
+    const auto metadata_reserved = available.exclude(pages_start, g_reserved_end);
+    KASSERT(metadata_reserved, "too many usable memory ranges");
     g_pages = arch::direct_ptr<Page>(pages_start);
     memset(g_pages, 0, pages_bytes);
 
@@ -205,10 +207,7 @@ void free_pages(paddr_t pa, usize order) {
     KASSERT(!page->is_reserved(), "buddy::free_pages attempted to free reserved page");
 
     page->flags = 0;
-    page->slab_cache = nullptr;
-    page->slab_freelist = nullptr;
-    page->slab_inuse = 0;
-    page->slab_capacity = 0;
+    page->slab = {};
     page->refcount.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 
     free_block_coalesce_locked(pfn, order);
@@ -261,6 +260,7 @@ BuddyStats stats() {
     BuddyStats st{};
     arch::IrqGuard irq_guard;
     g_lock.lock();
+    st.metadata_bytes = g_span_pages * sizeof(Page);
     st.total_pages = g_ram_size >> MINIOS_MM_PAGE_OFFSET_BITS;
     st.managed_pages = g_managed_pages;
     st.free_pages = g_free_pages;

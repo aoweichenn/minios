@@ -3,7 +3,7 @@
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
-#include <mm/dtb.hpp>
+#include <mm/layout.hpp>
 
 namespace mm {
 
@@ -17,23 +17,29 @@ constexpr u8 MINIOS_MM_PAGE_DIRTY_MASK = 1U << 3;
 constexpr u8 MINIOS_MM_PAGE_PINNED_MASK = 1U << 4;
 
 // Per-physical-page descriptor (analogous to Linux `struct page`).
+struct SlabMetadata {
+    u16 inuse = 0;
+    u16 capacity = 0;
+    void* freelist = nullptr;
+    void* cache = nullptr;
+};
+
 struct Page {
     lib::ListHead link{};
     lib::Atomic<u32> refcount{0};
     u8 order = 0;
     u8 flags = 0;
-    u16 slab_inuse = 0;
-    u16 slab_capacity = 0;
-    u16 reserved_pad = 0;
-    void* slab_freelist = nullptr;
-    void* slab_cache = nullptr;
-
+    SlabMetadata slab{};
     bool is_free() const { return (this->flags & MINIOS_MM_PAGE_FREE_MASK) != 0; }
     bool is_reserved() const { return (this->flags & MINIOS_MM_PAGE_RESERVED_MASK) != 0; }
     bool is_slab() const { return (this->flags & MINIOS_MM_PAGE_SLAB_MASK) != 0; }
 };
 
+// RV64 每描述一个物理页消耗的字节数。布局改变时需明确评估元数据成本。
+constexpr usize MINIOS_MM_PAGE_DESCRIPTOR_BYTES = 48;
+static_assert(sizeof(Page) == MINIOS_MM_PAGE_DESCRIPTOR_BYTES);
 struct BuddyStats {
+    u64 metadata_bytes;
     u64 total_pages;
     u64 managed_pages;
     u64 free_pages;
@@ -44,7 +50,7 @@ namespace buddy {
 
 // 仅由启动核调用。预留内核与页描述符，跳过固件、DTB 和内存空洞。
 // 缺少足够的连续元数据空间时中止启动。
-void init(const dtb::SystemInfo& info, paddr_t kernel_end_pa);
+void init(const MemoryLayout& layout, paddr_t kernel_end_pa);
 
 // Allocate 2^order contiguous physical pages (zero-initialized if zeroed=true).
 // Returns 0 on OOM.

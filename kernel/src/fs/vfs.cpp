@@ -408,9 +408,10 @@ Dentry* path_root(const char*& path) {
 
 // Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
 // ("c")
-bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
+FileError resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
+    using enum FileError;
     if (!valid_path(path)) {
-        return false;
+        return MINIOS_FS_ERROR_INVALID_CODE;
     }
 
     auto* const root = path_root(path);
@@ -420,7 +421,7 @@ bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::
         ++p;
     }
     if (*p == '\0') {
-        return false;
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
 
     while (true) {
@@ -431,7 +432,7 @@ bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::
 
         usize len = static_cast<usize>(slash - p);
         if (len == 0 || len > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
-            return false;
+            return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
         }
 
         char comp[abi::MINIOS_ABI_FILE_NAME_BYTES];
@@ -445,11 +446,11 @@ bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::
 
         if (*next == '\0') {
             if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
-                return false;
+                return MINIOS_FS_ERROR_BUSY_CODE;
             }
             out_parent = DentryRef(follow_mount(cur.get()));
             memcpy(out_name, comp, len + 1);
-            return out_parent != nullptr;
+            return out_parent ? MINIOS_FS_ERROR_NONE_CODE : MINIOS_FS_ERROR_MISSING_CODE;
         }
 
         if (strcmp(comp, ".") == 0) {
@@ -459,17 +460,17 @@ bool resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::
                 cur = DentryRef(cur->parent);
             }
         } else {
-            FileError error{};
+            FileError error = MINIOS_FS_ERROR_MISSING_CODE;
             cur = lookup_child(cur.get(), comp, false, error);
             if (!cur) {
-                return false;
+                return error;
             }
         }
         {
             sync::IrqLockGuard guard(cur->lifetime_lock);
             const auto* const node = cur->inode.load();
             if (!node || node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-                return false;
+                return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
             }
         }
         p = next;
@@ -1009,7 +1010,7 @@ bool mkdir(const char* path) {
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
-    if (!resolved) {
+    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
         return false;
     }
 
@@ -1070,7 +1071,7 @@ bool unlink_name(const char* path, const Inode* expected) {
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
-    if (!resolved) {
+    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
         return false;
     }
 
@@ -1134,12 +1135,9 @@ bool below(const Dentry* node, const Dentry* ancestor) {
 FileError rename_endpoint(const char* path, DentryRef& entry) {
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     DentryRef parent;
-    if (!valid_path(path)) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
     const auto resolved = resolve_parent(path, parent, name);
-    if (!resolved) {
-        return MINIOS_FS_ERROR_MISSING_CODE;
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
     }
     FileError error = MINIOS_FS_ERROR_MISSING_CODE;
     entry = lookup_child(parent.get(), name, true, error);
@@ -1399,7 +1397,7 @@ bool link(const char* old_path, const char* new_path) {
         return false;
     }
     const auto resolved = resolve_parent(new_path, parent, name);
-    if (!resolved) {
+    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
         return false;
     }
     FileError error{};
@@ -1471,6 +1469,7 @@ i64 seek(File* file, i64 offset, i32 whence) {
 }
 
 FileError snapshot_directory(File& file) {
+    PathRead paths;
     if (file.directory.entries) {
         return FileError::MINIOS_FS_ERROR_NONE_CODE;
     }
@@ -1508,6 +1507,7 @@ FileError snapshot_directory(File& file) {
 }
 
 isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip) {
+    PathRead paths;
     if (!out || !max_entries) {
         return -1;
     }

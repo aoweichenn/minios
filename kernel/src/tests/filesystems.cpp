@@ -740,12 +740,14 @@ void test_directory_rename(const char* before, const char* after, const char* ch
     const auto made = mkdir(before);
     const auto other = mkdir(after);
     KASSERT(made && other, "rename parents");
+    const auto cycle = rename(before, child);
+    KASSERT(cycle == MINIOS_FS_ERROR_INVALID_CODE, "moved directory below itself");
     TestFile file(open(child, MINIOS_FS_RESIZE_CREATE_FLAGS));
     KASSERT(file, "rename subtree");
     const auto occupied = rename(after, before);
     KASSERT(occupied == MINIOS_FS_ERROR_NOT_EMPTY_CODE, "remove populated directory");
-    const auto cycle = rename(before, child);
-    KASSERT(cycle != MINIOS_FS_ERROR_NONE_CODE, "directory cycle");
+    const auto mismatch = rename(before, child);
+    KASSERT(mismatch == MINIOS_FS_ERROR_NOT_DIRECTORY_CODE, "replace file with directory");
     const auto shifted = rename(before, after);
     KASSERT(shifted == MINIOS_FS_ERROR_NONE_CODE, "directory replacement");
     TestFile nested(open(moved, MINIOS_FS_OPEN_RDONLY_MODE));
@@ -757,6 +759,77 @@ void test_directory_rename(const char* before, const char* after, const char* ch
     remove_fixture(moved);
     remove_fixture(before);
     remove_fixture(after);
+}
+
+constexpr char MINIOS_TEST_RENAME_LIVE_PATH[] = "/tmp/live-name";
+constexpr char MINIOS_TEST_RENAME_STAGING_PATH[] = "/tmp/ready-name";
+constexpr usize MINIOS_TEST_RENAME_READER_COUNT = 3;
+constexpr usize MINIOS_TEST_RENAME_ROUND_COUNT = 32;
+
+struct RenameRound {
+    lib::Atomic<usize> generation{0};
+    lib::Atomic<usize> opened{0};
+};
+
+void read_across_rename(void* context) {
+    auto& round = *static_cast<RenameRound*>(context);
+    for (usize i = 0; i < MINIOS_TEST_RENAME_ROUND_COUNT; ++i) {
+        TestFile held(open(MINIOS_TEST_RENAME_LIVE_PATH));
+        KASSERT(held, "lost published name");
+        round.opened.fetch_add(1);
+        // 与写入者争用同一路径。每个新句柄必须完整指向某一代文件。
+        do {
+            TestFile current(open(MINIOS_TEST_RENAME_LIVE_PATH));
+            KASSERT(current, "rename exposed a missing name");
+            char content[3]{};
+            const auto got = read(current.get(), content, sizeof(content));
+            KASSERT(got == sizeof(content), "rename exposed a short file");
+            const auto valid = !memcmp(content, "odd", sizeof(content)) || !memcmp(content, "eve", sizeof(content));
+            KASSERT(valid, "rename mixed contents");
+            sched::yield();
+        } while (round.generation.load() == i);
+        const auto* const expected = i % 2 ? "odd" : "eve";
+        expect_text(held.get(), expected, strlen(expected));
+    }
+    sched::exit_current(0);
+}
+
+void test_concurrent_rename() {
+    using enum FileError;
+    {
+        TestFile initial(open(MINIOS_TEST_RENAME_LIVE_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(initial, "rename initial");
+        write_fixture_text(initial.get(), "eve");
+    }
+    const auto root = rename("/", MINIOS_TEST_RENAME_STAGING_PATH);
+    KASSERT(root == MINIOS_FS_ERROR_BUSY_CODE, "renamed root");
+    const auto dot = rename("/tmp/.", MINIOS_TEST_RENAME_STAGING_PATH);
+    KASSERT(dot == MINIOS_FS_ERROR_BUSY_CODE, "renamed dot");
+    const auto cross = rename(MINIOS_TEST_RENAME_LIVE_PATH, "/mnt/live-name");
+    KASSERT(cross == MINIOS_FS_ERROR_CROSS_DEVICE_CODE, "cross-device rename");
+    RenameRound round;
+    u32 readers[MINIOS_TEST_RENAME_READER_COUNT]{};
+    for (auto& pid : readers) {
+        auto* const reader = sched::kthread_create("rename", read_across_rename, &round);
+        KASSERT(reader, "rename reader");
+        pid = reader->pid;
+    }
+    for (usize i = 0; i < MINIOS_TEST_RENAME_ROUND_COUNT; ++i) {
+        TestFile next(open(MINIOS_TEST_RENAME_STAGING_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(next, "rename candidate");
+        write_fixture_text(next.get(), i % 2 ? "eve" : "odd");
+        while (round.opened.load() != (i + 1) * MINIOS_TEST_RENAME_READER_COUNT) {
+            sched::yield();
+        }
+        const auto moved = rename(MINIOS_TEST_RENAME_STAGING_PATH, MINIOS_TEST_RENAME_LIVE_PATH);
+        KASSERT(moved == MINIOS_FS_ERROR_NONE_CODE, "publish candidate");
+        round.generation.store(i + 1);
+    }
+    for (const auto pid : readers) {
+        const auto code = sched::wait_pid(pid);
+        KASSERT(!code, "rename reader status");
+    }
+    remove_fixture(MINIOS_TEST_RENAME_LIVE_PATH);
 }
 
 void test_rename_cuts() {
@@ -1835,6 +1908,7 @@ void check_filesystems() {
     test_rename("/mnt/rename-first", "/mnt/rename-target");
     test_directory_rename("/tmp/r-dir", "/tmp/r-new", "/tmp/r-dir/file", "/tmp/r-new/file");
     test_directory_rename("/mnt/r-dir", "/mnt/r-new", "/mnt/r-dir/file", "/mnt/r-new/file");
+    test_concurrent_rename();
     test_rename_cuts();
     test_truncate_cuts(false);
     test_truncate_cuts(true);

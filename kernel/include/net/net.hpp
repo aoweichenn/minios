@@ -41,8 +41,8 @@ void init();
 // Pump RX packets once (also driven by PLIC IRQ -> NAPI budget loop)
 void poll_rx();
 
-// Send an IPv4 packet (routes 127.x.x.x via loopback, others via VirtIO-Net +
-// ARP)
+// 接管 skb，失败时也释放。成功表示直接发送或进入有界 ARP 等待队列。
+// 缺少地址时不阻塞调用方，队列已满返回 false，重试耗尽时由 NAPI 丢弃。
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
 
 // ICMP Echo ping (returns RTT in ticks >= 0 on reply, or -1 on timeout)

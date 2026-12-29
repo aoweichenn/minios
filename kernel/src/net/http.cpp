@@ -2,13 +2,13 @@
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
+#include <net/detail/dns.hpp>
 #include <net/detail/http_wire.hpp>
 #include <net/net.hpp>
 
 namespace net {
 namespace {
 constexpr u16 MINIOS_NET_HTTP_DEFAULT_PORT = 80;
-constexpr usize MINIOS_NET_HTTP_HOST_BYTES = 128;
 constexpr usize MINIOS_NET_HTTP_PATH_BYTES = 192;
 constexpr usize MINIOS_NET_HTTP_IO_BYTES = 1024;
 constexpr u64 MINIOS_NET_HTTP_RECEIVE_TIMEOUT_TICKS = 300;
@@ -21,7 +21,7 @@ constexpr u32 MINIOS_NET_HTTP_SAVE_FLAGS =
 using enum http::Progress;
 
 struct Endpoint {
-    char host[MINIOS_NET_HTTP_HOST_BYTES]{};
+    char host[dns::MINIOS_NET_DNS_HOST_BYTES]{};
     const char* path = "/";
     SockAddr address{0, MINIOS_NET_HTTP_DEFAULT_PORT};
 };
@@ -89,7 +89,7 @@ bool parse_url(const char* url, Endpoint& target) {
         }
         target.host[used++] = *url;
     }
-    if (!used) {
+    if (!dns::valid_hostname(target.host)) {
         return false;
     }
     if (*url == ':') {

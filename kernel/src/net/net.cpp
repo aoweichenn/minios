@@ -132,8 +132,7 @@ void arp_update(u32 ip, const u8 mac[6]) {
     g_arp_table[0].valid = true;
 }
 
-bool arp_lookup(u32 ip, u8 out_mac[6]) {
-    sync::IrqLockGuard g(g_arp_lock);
+bool arp_lookup_locked(u32 ip, u8 out_mac[6]) {
     for (usize i = 0; i < MINIOS_NET_ARP_TABLE_ENTRIES; ++i) {
         if (g_arp_table[i].valid && g_arp_table[i].ip == ip) {
             memcpy(out_mac, g_arp_table[i].mac, 6);
@@ -331,6 +330,100 @@ i32 napi_poll(i32 budget) {
     return work;
 }
 
+bool emit_ipv4(SkBuff* skb, const u8* dst_mac) {
+    auto* eth = reinterpret_cast<EthHdr*>(skb->push(sizeof(EthHdr)));
+    if (!eth) {
+        SkBuff::free(skb);
+        return false;
+    }
+    memcpy(eth->dst, dst_mac, 6);
+    memcpy(eth->src, g_local_mac, 6);
+    eth->ethertype = htons(MINIOS_NET_ETH_IPV4_TYPE);
+
+    bool ok = drivers::virtio_net::send_frame(skb->data, skb->len());
+    if (ok) {
+        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    SkBuff::free(skb);
+    return ok;
+}
+
+constexpr usize MINIOS_NET_ARP_PENDING_NEIGHBORS = 8;
+constexpr usize MINIOS_NET_ARP_PENDING_PACKETS = 8;
+constexpr u64 MINIOS_NET_ARP_RETRY_TICKS = 5;
+constexpr u32 MINIOS_NET_ARP_ATTEMPT_LIMIT = 5;
+struct PendingNeighbor {
+    u32 ip = 0;
+    u32 attempts = 0;
+    u64 last_request = 0;
+    usize count = 0;
+    lib::ListHead packets;
+};
+PendingNeighbor g_pending[MINIOS_NET_ARP_PENDING_NEIGHBORS];
+
+bool queue_neighbor_locked(u32 ip, SkBuff* packet) {
+    PendingNeighbor* slot = nullptr;
+    for (auto& neighbor : g_pending) {
+        if (!neighbor.count) {
+            slot = &neighbor;
+        } else if (neighbor.ip == ip) {
+            slot = &neighbor;
+            break;
+        }
+    }
+    if (!slot || slot->count >= MINIOS_NET_ARP_PENDING_PACKETS) {
+        return false;
+    }
+    slot->ip = ip;
+    slot->packets.push_back(&packet->link);
+    ++slot->count;
+    return true;
+}
+
+// 唯一 NAPI 工作线程负责重试、发送和超时回收。锁内只转移所有权，锁外才访问网卡。
+void service_neighbor(PendingNeighbor& neighbor, u64 now) {
+    u8 mac[6]{};
+    u32 ip = 0;
+    bool resolved = false;
+    lib::ListHead ready;
+    {
+        sync::IrqLockGuard guard(g_arp_lock);
+        if (!neighbor.count) {
+            return;
+        }
+        resolved = arp_lookup_locked(neighbor.ip, mac);
+        if (!resolved && neighbor.attempts) {
+            if (now - neighbor.last_request < MINIOS_NET_ARP_RETRY_TICKS) {
+                return;
+            }
+        }
+        if (!resolved && neighbor.attempts < MINIOS_NET_ARP_ATTEMPT_LIMIT) {
+            ip = neighbor.ip;
+            neighbor.last_request = now;
+            ++neighbor.attempts;
+        } else {
+            while (!neighbor.packets.empty()) {
+                ready.push_back(neighbor.packets.pop_front());
+            }
+            neighbor.count = 0;
+            neighbor.attempts = 0;
+        }
+    }
+    if (ip) {
+        arp_send_request(ip);
+        return;
+    }
+    while (!ready.empty()) {
+        auto* const packet = lib::container_of(ready.pop_front(), &SkBuff::link);
+        if (resolved) {
+            emit_ipv4(packet, mac);
+        } else {
+            SkBuff::free(packet);
+        }
+    }
+}
+
 // Linux-style NAPI softirq worker + periodic TCP RTO timer driver
 void net_napi_thread(void*) {
     constexpr i32 MINIOS_NET_NAPI_POLL_BUDGET = 64;
@@ -343,6 +436,9 @@ void net_napi_thread(void*) {
 
         // 2. Drive TCP RTO retransmission timer every ~5 ticks (50 ms)
         u64 now = arch::timer::ticks();
+        for (auto& neighbor : g_pending) {
+            service_neighbor(neighbor, now);
+        }
         if (now - last_timer_tick >= 5ULL) {
             last_timer_tick = now;
             tcp_timer_tick();
@@ -441,45 +537,24 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     }
 
     constexpr u32 MINIOS_NET_IPV4_SUBNET_MASK = 0xffffff00U;
-    constexpr usize MINIOS_NET_ARP_REQUEST_LIMIT = 5;
-    constexpr usize MINIOS_NET_ARP_POLL_LIMIT = 5;
     // Route off-subnet destinations via default gateway 10.0.2.2
     u32 next_hop =
         ((dst_ip & MINIOS_NET_IPV4_SUBNET_MASK) == (MINIOS_NET_IPV4_LOCAL_ADDR & MINIOS_NET_IPV4_SUBNET_MASK))
             ? dst_ip
             : MINIOS_NET_IPV4_GATEWAY_ADDR;
     u8 dst_mac[6]{};
-    auto resolved = arp_lookup(next_hop, dst_mac);
-    for (usize attempt = 0; attempt < MINIOS_NET_ARP_REQUEST_LIMIT && !resolved; ++attempt) {
-        arp_send_request(next_hop);
-        resolved = arp_lookup(next_hop, dst_mac);
-        for (usize poll = 0; poll < MINIOS_NET_ARP_POLL_LIMIT && !resolved; ++poll) {
-            poll_rx();
-            sched::sleep_ticks(1);
-            resolved = arp_lookup(next_hop, dst_mac);
+    {
+        sync::IrqLockGuard guard(g_arp_lock);
+        const auto resolved = arp_lookup_locked(next_hop, dst_mac);
+        if (!resolved) {
+            const auto queued = queue_neighbor_locked(next_hop, skb);
+            if (!queued) {
+                SkBuff::free(skb);
+            }
+            return queued;
         }
     }
-    if (!resolved) {
-        SkBuff::free(skb);
-        return false;
-    }
-
-    auto* eth = reinterpret_cast<EthHdr*>(skb->push(sizeof(EthHdr)));
-    if (!eth) {
-        SkBuff::free(skb);
-        return false;
-    }
-    memcpy(eth->dst, dst_mac, 6);
-    memcpy(eth->src, g_local_mac, 6);
-    eth->ethertype = htons(MINIOS_NET_ETH_IPV4_TYPE);
-
-    bool ok = drivers::virtio_net::send_frame(skb->data, skb->len());
-    if (ok) {
-        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    }
-    SkBuff::free(skb);
-    return ok;
+    return emit_ipv4(skb, dst_mac);
 }
 
 i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {

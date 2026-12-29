@@ -5,6 +5,7 @@
 #include <lib/list.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/detail/dns.hpp>
 #include <net/detail/test_link.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
@@ -141,6 +142,19 @@ static void test_stream_window() {
 }
 
 void check_network() {
+    KASSERT(dns::valid_hostname("n-1.test."), "absolute DNS name");
+    KASSERT(!dns::valid_hostname("-bad.test"), "leading hyphen");
+    KASSERT(!dns::valid_hostname("bad-.test"), "trailing hyphen");
+    KASSERT(!dns::valid_hostname("bad..test"), "empty DNS label");
+    KASSERT(!dns::valid_hostname("bad/test"), "unexpected DNS character");
+    char host[dns::MINIOS_NET_DNS_HOST_BYTES]{};
+    memset(host, 'a', sizeof(host) - 1);  // 最后一个字节保留为 C 字符串终止符。
+    for (usize i = 63; i < sizeof(host); i += 64) {
+        host[i] = '.';
+    }
+    KASSERT(!dns::valid_hostname(host), "encoded name exceeds 255 bytes");
+    host[sizeof(host) - 2] = '.';
+    KASSERT(dns::valid_hostname(host), "maximum DNS name");
     test_stream_window();
     test_listen_limits();
     // --- Test 1: ICMP Ping (real QEMU/UTM SLIRP gateway 10.0.2.2 + loopback)

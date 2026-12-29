@@ -149,8 +149,45 @@ bool dns_query_server(const char* hostname, u32 dns_server_ip, u32& out_ip, u64 
 
 }  // namespace
 
+bool dns::valid_hostname(const char* host) {
+    if (!host || !*host) {
+        return false;
+    }
+    usize label = 0;
+    for (usize i = 0; i < MINIOS_NET_DNS_HOST_BYTES; ++i) {
+        const auto ch = host[i];
+        if (ch == '\0') {
+            if (!label) {
+                return true;  // 已验证最后一个根节点的点。
+            }
+            return i + 2 <= MINIOS_NET_DNS_QNAME_BYTES && host[i - 1] != '-';
+        }
+        if (ch == '.') {
+            if (!label || host[i - 1] == '-') {
+                return false;
+            }
+            label = 0;
+            continue;
+        }
+        const auto digit = ch >= '0' && ch <= '9';
+        const auto lower = ch >= 'a' && ch <= 'z';
+        const auto upper = ch >= 'A' && ch <= 'Z';
+        if (!lower && !upper) {
+            const auto hyphen = label && ch == '-';
+            if (!digit && !hyphen) {
+                return false;
+            }
+        }
+        ++label;
+        if (label > MINIOS_NET_DNS_LABEL_LIMIT) {
+            return false;
+        }
+    }
+    return false;
+}
+
 bool dns_resolve(const char* hostname, u32& out_ip, u64 timeout_ticks) {
-    if (!hostname || hostname[0] == '\0') {
+    if (!dns::valid_hostname(hostname)) {
         return false;
     }
     if (strcmp(hostname, "localhost") == 0) {

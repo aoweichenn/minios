@@ -4,6 +4,7 @@
 #include <arch/timer.hpp>
 #include <bpf/minibpf.hpp>
 #include <fs/vfs.hpp>
+#include <net/detail/dns.hpp>
 #include <net/net.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
@@ -12,7 +13,6 @@
 
 namespace proc::syscall::detail {
 namespace {
-constexpr usize MINIOS_PROC_DNS_HOST_BYTES = 128;
 constexpr usize MINIOS_PROC_HTTP_URL_BYTES = 256;
 constexpr u64 MINIOS_PROC_DNS_TIMEOUT_TICKS = 300;
 constexpr u64 MINIOS_PROC_PING_TIMEOUT_TICKS = 100;
@@ -53,7 +53,7 @@ i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
             return net::ping(static_cast<u32>(a1), static_cast<u16>(a2), a3 ? a3 : MINIOS_PROC_PING_TIMEOUT_TICKS);
         }
         case MINIOS_PROC_SYSINFO_DNS_OP: {
-            char host[MINIOS_PROC_DNS_HOST_BYTES];
+            char host[net::dns::MINIOS_NET_DNS_HOST_BYTES];
             u32 ip = 0;
             const auto copied = copy_str_from_user(host, a1, sizeof(host));
             if (!copied) {

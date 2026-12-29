@@ -1,6 +1,6 @@
 #pragma once
-#include <mm/buddy.hpp>
 #include <mm/detail/page_plan.hpp>
+#include <mm/page_descriptor.hpp>
 
 namespace mm::detail {
 /// 真实 RAM 区间各持有一组连续描述符，按物理地址二分查找，空洞没有描述符。

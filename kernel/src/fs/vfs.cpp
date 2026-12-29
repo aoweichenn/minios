@@ -10,8 +10,6 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
-#include <mm/buddy.hpp>
-#include <mm/page.hpp>
 #include <sync/rcu.hpp>
 
 namespace fs {
@@ -30,6 +28,7 @@ bool valid_path(const char* path) {
     return false;
 }
 
+constexpr const char* MINIOS_FS_BOOT_MOUNT_PATHS[] = {"/proc", "/tmp", "/mnt", "/lower", "/upper", "/overlay", "/cow"};
 constexpr usize MINIOS_FS_DCACHE_HASH_BUCKETS = 128;
 
 struct MountPoint {
@@ -240,318 +239,23 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
     }
 }
 
-// ---------------------------------------------------------------------------
-// Generic Page-Cache-backed FileOps
-// ---------------------------------------------------------------------------
-
-isize pc_file_read(File* file, void* buf, usize len) {
-    if (!file || !file->inode) {
-        return -1;
-    }
-    Inode* ino = file->inode;
-    if (file->offset >= ino->size) {
-        return 0;
-    }
-
-    usize avail = static_cast<usize>(ino->size - file->offset);
-    usize to_read = len < avail ? len : avail;
-    usize done = 0;
-    auto* dst = static_cast<u8*>(buf);
-
-    // Topic A4: O_DIRECT bypasses Page Cache and reads directly from backing
-    // store!
-    if ((file->flags & MINIOS_FS_OPEN_DIRECT_MASK) != 0 && ino->iops && ino->iops->read_page) {
-        paddr_t tmp_pa = mm::buddy::alloc_page(/*zeroed=*/true);
-        if (tmp_pa == 0) {
-            return -1;
-        }
-        while (done < to_read) {
-            u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-            usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
-            usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - page_off;
-            if (chunk > to_read - done) {
-                chunk = to_read - done;
-            }
-            if (!ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa))) {
-                break;
-            }
-            memcpy(dst + done, arch::direct_ptr<const u8>(tmp_pa) + page_off, chunk);
-            file->offset += chunk;
-            done += chunk;
-        }
-        mm::buddy::free_page(tmp_pa);
-        return static_cast<isize>(done);
-    }
-
-    while (done < to_read) {
-        u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
-        usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - page_off;
-        if (chunk > to_read - done) {
-            chunk = to_read - done;
-        }
-
-        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
-        if (!cp) {
-            break;
-        }
-        memcpy(dst + done, arch::direct_ptr<const u8>(cp->data_pa) + page_off, chunk);
-        page_cache::release_page(cp);
-
-        // Topic A4: Sequential readahead window (1 -> 2 -> 4 pages prefetch)
-        if (page_idx != file->ra_last_page) {
-            if (file->ra_last_page != ~0ULL && page_idx == file->ra_last_page + 1) {
-                file->ra_window = (file->ra_window < 4) ? (file->ra_window == 0 ? 1 : file->ra_window * 2) : 4;
-                page_cache::readahead(ino, page_idx + 1, file->ra_window);
-            } else {
-                file->ra_window = 0;
-            }
-            file->ra_last_page = page_idx;
-        }
-
-        file->offset += chunk;
-        done += chunk;
-    }
-    return static_cast<isize>(done);
+bool has_inode_ops(const Inode* inode) {
+    return inode && inode->iops;
+}
+bool has_file_ops(const File* file) {
+    return file && file->fops;
 }
 
-isize pc_file_write(File* file, const void* buf, usize len) {
-    if (!file || !file->inode) {
-        return -1;
+void mount_required(const char* path, Superblock* sb, const char* driver) {
+    if (!sb) {
+        KPANIC("Failed to mount %s (%s)", path, driver);
     }
-    Inode* ino = file->inode;
-    if (file->flags & MINIOS_FS_OPEN_APPEND_MASK) {
-        file->offset = ino->size;
+    const auto mounted = mount(path, sb);
+    if (!mounted) {
+        KPANIC("Failed to mount %s (%s)", path, driver);
     }
-    if (file->offset > ino->max_bytes || len > ino->max_bytes - file->offset) {
-        return -1;
-    }
-
-    usize done = 0;
-    const auto* src = static_cast<const u8*>(buf);
-
-    while (done < len) {
-        u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
-        usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - page_off;
-        if (chunk > len - done) {
-            chunk = len - done;
-        }
-
-        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
-        if (!cp) {
-            break;
-        }
-        memcpy(arch::direct_ptr<u8>(cp->data_pa) + page_off, src + done, chunk);
-        page_cache::mark_dirty(cp);
-        page_cache::release_page(cp);
-
-        file->offset += chunk;
-        done += chunk;
-        if (file->offset > ino->size) {
-            ino->size = file->offset;
-        }
-    }
-    return static_cast<isize>(done);
 }
-
-bool pc_file_sync(File* file) {
-    if (!file || !file->inode) {
-        return false;
-    }
-    bool ok = page_cache::sync_inode(file->inode);
-    if (file->inode->sb && file->inode->sb->sync_fs) {
-        ok = file->inode->sb->sync_fs(file->inode->sb) && ok;
-    }
-    return ok;
-}
-
-u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {
-    if (out_wq) {
-        *out_wq = nullptr;
-    }
-    return MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_OUT_MASK;  // Regular files are always ready for read/write
-}
-
 }  // namespace
-
-const FileOps MINIOS_FS_CACHE_FILE_OPS = {
-    .read = pc_file_read,
-    .write = pc_file_write,
-    .poll = pc_file_poll,
-    .sync = pc_file_sync,
-    .close = nullptr,
-};
-
-// ---------------------------------------------------------------------------
-// FdTable implementation
-// ---------------------------------------------------------------------------
-
-FdTable::~FdTable() {
-    this->close_all();
-    delete[] this->files_;
-}
-
-usize FdTable::limit() {
-    sync::IrqLockGuard guard(this->lock_);
-    return this->limit_;
-}
-
-bool FdTable::set_limit(usize limit) {
-    if (limit > MINIOS_FS_FD_HARD_LIMIT) {
-        return false;
-    }
-    sync::IrqLockGuard guard(this->lock_);
-    this->limit_ = limit;
-    return true;
-}
-
-bool FdTable::grow_locked(usize fd) {
-    if (fd < this->capacity_) {
-        return true;
-    }
-    if (fd >= MINIOS_FS_FD_HARD_LIMIT) {
-        return false;
-    }
-    constexpr usize MINIOS_FS_FD_INITIAL_SLOTS = 32;
-    auto capacity = MINIOS_FS_FD_INITIAL_SLOTS;
-    while (capacity <= fd) {
-        capacity *= 2;
-    }
-    auto** const files = new File*[capacity];
-    if (!files) {
-        return false;
-    }
-    if (this->capacity_) {
-        memcpy(files, this->files_, this->capacity_ * sizeof(*files));
-    }
-    memset(files + this->capacity_, 0, (capacity - this->capacity_) * sizeof(*files));
-    delete[] this->files_;
-    this->files_ = files;
-    this->capacity_ = capacity;
-    return true;
-}
-
-i32 FdTable::alloc_fd(File* file) {
-    return this->alloc_fd_from(file, 0);
-}
-
-i32 FdTable::alloc_fd_from(File* file, i32 min_fd) {
-    if (!file || min_fd < 0) {
-        return -1;
-    }
-    sync::IrqLockGuard guard(this->lock_);
-    const auto minimum = static_cast<usize>(min_fd);
-    const auto start = minimum > this->next_fd_ ? minimum : this->next_fd_;
-    for (auto i = start; i < this->limit_; ++i) {
-        if (!this->grow_locked(i)) {
-            return -1;
-        }
-        if (!this->files_[i]) {
-            this->files_[i] = file;
-            if (start == this->next_fd_) {
-                this->next_fd_ = i + 1;
-            }
-            return static_cast<i32>(i);
-        }
-    }
-    return -1;
-}
-
-// 进程退出时独占此表，关闭回调在表锁外执行。
-void FdTable::close_all() {
-    for (usize i = 0; i < this->capacity_; ++i) {
-        this->close(static_cast<i32>(i));
-    }
-}
-
-FdTable* FdTable::clone() {
-    auto* copy = new FdTable();
-    if (!copy) {
-        return nullptr;
-    }
-    sync::IrqLockGuard guard(this->lock_);
-    if (this->capacity_ && !copy->grow_locked(this->capacity_ - 1)) {
-        delete copy;
-        return nullptr;
-    }
-    copy->limit_ = this->limit_;
-    copy->next_fd_ = this->next_fd_;
-    for (usize i = 0; i < this->capacity_; ++i) {
-        if (this->files_[i]) {
-            file_get(this->files_[i]);
-            copy->files_[i] = this->files_[i];
-        }
-    }
-    return copy;
-}
-
-File* FdTable::get(i32 fd) {
-    sync::IrqLockGuard guard(this->lock_);
-    return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd] : nullptr;
-}
-
-bool FdTable::close(i32 fd) {
-    File* file = nullptr;
-    {
-        sync::IrqLockGuard guard(this->lock_);
-        const auto idx = static_cast<usize>(fd);
-        if (idx >= this->capacity_ || !this->files_[idx]) {
-            return false;
-        }
-        file = this->files_[idx];
-        this->files_[idx] = nullptr;
-        if (idx < this->next_fd_) {
-            this->next_fd_ = idx;
-        }
-    }
-    file_put(file);
-    return true;
-}
-
-i32 FdTable::dup(i32 old_fd) {
-    File* file = nullptr;
-    {
-        sync::IrqLockGuard guard(this->lock_);
-        if (static_cast<usize>(old_fd) >= this->capacity_) {
-            return -1;
-        }
-        file = this->files_[old_fd];
-        if (!file) {
-            return -1;
-        }
-        file_get(file);
-    }
-    const auto result = this->alloc_fd(file);
-    if (result < 0) {
-        file_put(file);
-    }
-    return result;
-}
-
-i32 FdTable::dup2(i32 old_fd, i32 new_fd) {
-    File* replaced = nullptr;
-    {
-        sync::IrqLockGuard guard(this->lock_);
-        if (static_cast<usize>(old_fd) >= this->capacity_ || !this->files_[old_fd]) {
-            return -1;
-        }
-        if (old_fd == new_fd) {
-            return new_fd;
-        }
-        const auto dest = static_cast<usize>(new_fd);
-        if (dest >= this->limit_ || !this->grow_locked(dest)) {
-            return -1;
-        }
-        file_get(this->files_[old_fd]);
-        replaced = this->files_[new_fd];
-        this->files_[new_fd] = this->files_[old_fd];
-    }
-    if (replaced) {
-        file_put(replaced);
-    }
-    return new_fd;
-}
 
 Dentry* root_dentry() {
     return g_root_dentry;
@@ -578,7 +282,13 @@ usize list_mounts(char* buf, usize cap) {
 }
 
 bool mount(const char* mountpoint, Superblock* sb) {
-    if (!mountpoint || !sb || !sb->root || g_num_mounts >= MINIOS_FS_VFS_MOUNT_LIMIT) {
+    if (!mountpoint || !sb) {
+        return false;
+    }
+    if (!sb->root) {
+        return false;
+    }
+    if (g_num_mounts >= MINIOS_FS_VFS_MOUNT_LIMIT) {
         return false;
     }
 
@@ -705,7 +415,7 @@ File* open(const char* path, u32 flags) {
         }
 
         Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (!dir || !dir->iops || !dir->iops->create) {
+        if (!has_inode_ops(dir) || !dir->iops->create) {
             return nullptr;
         }
 
@@ -735,7 +445,8 @@ File* open(const char* path, u32 flags) {
         return nullptr;
     }
 
-    if ((flags & MINIOS_FS_OPEN_TRUNCATE_MASK) && ino->iops && ino->iops->truncate) {
+    const auto can_truncate = ino->iops && ino->iops->truncate;
+    if ((flags & MINIOS_FS_OPEN_TRUNCATE_MASK) && can_truncate) {
         ino->iops->truncate(ino, 0);
     }
 
@@ -750,7 +461,7 @@ File* open(const char* path, u32 flags) {
 }
 
 isize read(File* file, void* buf, usize len) {
-    if (!file || !file->fops || !file->fops->read) {
+    if (!has_file_ops(file) || !file->fops->read) {
         return -1;
     }
     u64 t0 = arch::read_time();
@@ -760,14 +471,14 @@ isize read(File* file, void* buf, usize len) {
 }
 
 isize write(File* file, const void* buf, usize len) {
-    if (!file || !file->fops || !file->fops->write) {
+    if (!has_file_ops(file) || !file->fops->write) {
         return -1;
     }
     return file->fops->write(file, buf, len);
 }
 
 bool fsync(File* file) {
-    if (!file || !file->fops || !file->fops->sync) {
+    if (!has_file_ops(file) || !file->fops->sync) {
         return true;
     }
     return file->fops->sync(file);
@@ -785,7 +496,7 @@ bool mkdir(const char* path) {
     }
 
     Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!dir || !dir->iops || !dir->iops->mkdir) {
+    if (!has_inode_ops(dir) || !dir->iops->mkdir) {
         return false;
     }
 
@@ -817,7 +528,7 @@ bool unlink(const char* path) {
     }
 
     Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!dir || !dir->iops || !dir->iops->unlink) {
+    if (!has_inode_ops(dir) || !dir->iops->unlink) {
         return false;
     }
 
@@ -849,7 +560,7 @@ bool link(const char* old_path, const char* new_path) {
     }
 
     Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!dir || !dir->iops || !dir->iops->link) {
+    if (!has_inode_ops(dir) || !dir->iops->link) {
         return false;
     }
     if (!dir->iops->link(dir, name, target)) {
@@ -877,14 +588,17 @@ usize readdir(const char* path, DirEntryInfo* out, usize max_entries) {
         return 0;
     }
     Inode* dir = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE || !dir->iops || !dir->iops->readdir) {
+    if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return 0;
+    }
+    if (!dir->iops || !dir->iops->readdir) {
         return 0;
     }
     return dir->iops->readdir(dir, out, max_entries);
 }
 
 // ---------------------------------------------------------------------------
-// VFS Subsystem Initialization & Phase 6 Verification Suite
+// VFS initialization
 // ---------------------------------------------------------------------------
 
 void init() {
@@ -902,35 +616,19 @@ void init() {
         "6)\n");
     lib::kprintf("------------------------------------------------------------\n");
 
-    // 1. Mount root tmpfs at "/"
-    Superblock* root_sb = create_tmpfs();
-    KASSERT(mount("/", root_sb), "Failed to mount root tmpfs");
+    mount_required("/", create_tmpfs(), "tmpfs");
+    for (const auto* path : MINIOS_FS_BOOT_MOUNT_PATHS) {
+        const auto created = mkdir(path);
+        if (!created) {
+            KPANIC("Cannot create mount point %s", path);
+        }
+    }
+    mount_required("/proc", create_procfs(), "procfs");
 
-    // 2. Create standard mountpoints and mount procfs at "/proc"
-    KASSERT(mkdir("/proc"), "mkdir /proc failed");
-    KASSERT(mkdir("/tmp"), "mkdir /tmp failed");
-    KASSERT(mkdir("/mnt"), "mkdir /mnt failed");
-    KASSERT(mkdir("/lower"), "mkdir /lower failed");
-    KASSERT(mkdir("/upper"), "mkdir /upper failed");
-    KASSERT(mkdir("/overlay"), "mkdir /overlay failed");
-    KASSERT(mkdir("/cow"), "mkdir /cow failed");
-
-    Superblock* proc_sb = create_procfs();
-    KASSERT(mount("/proc", proc_sb), "Failed to mount /proc");
-
-    // 3. Bring up thin VirtIO-Blk & mount persistent ext2-like minifs + WAL at
-    // "/mnt"
     drivers::virtio_blk::init();
-    Superblock* mnt_sb = create_minifs(/*format_if_needed=*/true);
-    KASSERT(mnt_sb != nullptr && mount("/mnt", mnt_sb), "Failed to mount /mnt (minifs)");
-
-    // 4. Mount OverlayFS at "/overlay" over "/lower" (RO) + "/upper" (RW)
-    Superblock* ovl_sb = create_overlayfs("/lower", "/upper");
-    KASSERT(ovl_sb != nullptr && mount("/overlay", ovl_sb), "Failed to mount /overlay");
-
-    // 5. Mount CoW Filesystem (Btrfs/ZFS-style snapshots & reflink) at "/cow"
-    Superblock* cow_sb = cowfs::create_cowfs();
-    KASSERT(cow_sb != nullptr && mount("/cow", cow_sb), "Failed to mount /cow");
+    mount_required("/mnt", create_minifs(/*format_if_needed=*/true), "minifs");
+    mount_required("/overlay", create_overlayfs("/lower", "/upper"), "overlayfs");
+    mount_required("/cow", cowfs::create_cowfs(), "cowfs");
 
     lib::kprintf(
         "[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), "

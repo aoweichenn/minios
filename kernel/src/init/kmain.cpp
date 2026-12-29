@@ -97,7 +97,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     tests::check_filesystems();
 #endif
 #if defined(MINIOS_MM_RECLAIM_TEST_ENABLED) && defined(MINIOS_INIT_BOOT_TESTS_ENABLED)
-    mm::vmscan::test_pressure();
+    tests::check_pressure();
 #endif
 
     net::init();

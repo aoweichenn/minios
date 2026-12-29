@@ -28,9 +28,12 @@ class Response(socketserver.BaseRequestHandler):
         if mode == b"chunked":
             framing = b"Transfer-Encoding: chunked"
             encoded = b"6\r\ncheck-\r\n6\r\nbody12\r\n0\r\n\r\n"
+        elif mode == b"conflict":
+            framing = b"Transfer-Encoding: chunked\r\nContent-Length: 12"
+            encoded = body
         else:
             framing = b"Content-Length: 12"
-            encoded = body
+            encoded = body[:4] if mode == b"short" else body
         prefix = b"HTTP/1.1 200 OK\r\n" + framing + b"\r\nConnection: close\r\nX-Test: "
         header = prefix + b"a" * (header_bytes - len(prefix) - 4) + b"\r\n\r\n"
         assert len(header) == header_bytes
@@ -72,6 +75,27 @@ def check_shell(vm, events, port):
             print(mode, width, "PASS" if ok else "FAIL", "reported", count,
                   "body", b"check-body12" in readback, "original", b"previous" in readback, flush=True)
             failed += int(not ok)
+    for mode in ("short", "conflict"):
+        run("echo previous > /tmp/answer")
+        log = run(f"curl -o /tmp/answer http://10.0.2.2:{port}/160-{mode}")
+        if mode == "short":
+            ok = b"incomplete body" in log and b"Saved " not in log
+        else:
+            original = run("cat /tmp/answer")
+            ok = b"invalid framing" in log and b"previous" in original
+        print(mode, "PASS" if ok else "FAIL", flush=True)
+        failed += int(not ok)
+
+    run("httpd 8088")
+    for command, expected in (("curl http://127.0.0.1:8088/df", b"minifs v"),
+                              ("curl -I http://127.0.0.1:8088/", b"HTTP/1.1 200 OK"),
+                              ("curl http://127.0.0.1:8088/", b"Hello from minios")):
+        log = run(command)
+        ok = expected in log and b"failed" not in log
+        if "-I" in command and b"Hello from minios" in log:
+            ok = False
+        print(command, "PASS" if ok else "FAIL", "" if ok else repr(log[-240:]), flush=True)
+        failed += int(not ok)
     return failed
 
 
@@ -98,7 +122,7 @@ def main():
             http.shutdown()
             worker.join()
     if failed:
-        sys.exit(f"[FAIL] {failed} 个 HTTP 文件检查失败")
+        sys.exit(f"[FAIL] {failed} 个 HTTP 检查失败")
     print("[OK] HTTP body, chunked transfer, header capacity and original file")
 
 

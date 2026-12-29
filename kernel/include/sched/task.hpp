@@ -6,6 +6,9 @@
 #include <mm/page.hpp>
 #include <sync/spinlock.hpp>
 
+namespace sync {
+class PiMutex;
+}
 namespace mm {
 struct MmStruct;
 }
@@ -69,7 +72,8 @@ struct Task {
 
     // EEVDF / CFS scheduling attributes
     u64 base_weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
-    u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    lib::Atomic<u64> weight{MINIOS_SCHED_TASK_NICE0_WEIGHT};
+    sync::PiMutex* held_pi = nullptr;  // Protected by PiMutex's donation lock.
     u64 vruntime = 0;
     u64 vdeadline = 0;
     u64 slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;

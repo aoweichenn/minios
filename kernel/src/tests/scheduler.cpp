@@ -64,14 +64,19 @@ void pi_low_worker(void*) {
     g_pi_mtx.lock();
     g_pi_low_locked.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     while (!g_pi_release.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        u64 cur_w = current()->weight;
+        u64 cur_w = current()->weight.load();
         if (cur_w > g_pi_observed_boost.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
             g_pi_observed_boost.store(cur_w, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         }
         yield();
     }
+    sync::PiMutex nested{};
+    nested.init();
+    nested.lock();
+    nested.unlock();
+    KASSERT(current()->weight.load() == 4096ULL, "unlock of unrelated mutex lost inherited priority");
     g_pi_mtx.unlock();
-    g_pi_observed_restored.store(current()->weight, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_pi_observed_restored.store(current()->weight.load(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     exit_current(0);
 }
 

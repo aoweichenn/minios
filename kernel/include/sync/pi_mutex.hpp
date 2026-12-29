@@ -6,24 +6,24 @@
 
 namespace sync {
 
-// Priority-Inheritance Mutex (analogous to Linux kernel/locking/rtmutex.c).
-// Eliminates Priority Inversion: when a higher-weight task blocks waiting on
-// this mutex, the current holder temporarily inherits the waiter's higher
-// scheduling weight until unlock()!
+// Direct priority inheritance. Each owned lock contributes its highest
+// waiting weight until release. Donations do not propagate through chains.
 class PiMutex {
 public:
     void init();
     void lock();
     void unlock();
 
-    u64 boost_count() const { return this->pi_boosts_; }
-    sched::Task* owner() const { return this->owner_; }
+    u64 boost_count() const { return this->pi_boosts_.load(); }
+    sched::Task* owner() const;
 
 private:
-    IrqSpinLock lock_{};
+    bool acquire_or_donate(sched::Task* self);
+    PiMutex* next_ = nullptr;
+    u64 donation_ = 0;
     sched::Task* owner_ = nullptr;
     sched::WaitQueueHead waiters_{};
-    u64 pi_boosts_ = 0;
+    lib::Atomic<u64> pi_boosts_{0};
 };
 
 }  // namespace sync

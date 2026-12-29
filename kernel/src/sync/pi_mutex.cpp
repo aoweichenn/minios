@@ -4,59 +4,83 @@
 
 namespace sync {
 
+namespace {
+// Lock order is independent of acquisition order for nested PI mutexes.
+IrqSpinLock g_pi_lock;
+}  // namespace
+
 void PiMutex::init() {
     this->owner_ = nullptr;
-    this->pi_boosts_ = 0;
+    this->next_ = nullptr;
+    this->donation_ = 0;
+    this->pi_boosts_.store(0);
     this->waiters_.init();
 }
 
-void PiMutex::lock() {
-    sched::Task* self = sched::current();
-    for (;;) {
-        {
-            IrqLockGuard g(this->lock_);
-            if (this->owner_ == nullptr) {
-                this->owner_ = self;
-                return;
-            }
-            // Priority Inheritance: boost holder's effective weight if a
-            // higher-priority waiter blocks on it!
-            if (self->weight > this->owner_->weight) {
-                this->owner_->weight = self->weight;
-                ++this->pi_boosts_;
-            }
-        }
+sched::Task* PiMutex::owner() const {
+    IrqLockGuard guard(g_pi_lock);
+    return this->owner_;
+}
 
-        sched::WaitEntry entry{};
-        sched::prepare_to_wait(this->waiters_, &entry);
-        bool acquired = false;
-        {
-            IrqLockGuard g(this->lock_);
-            if (this->owner_ == nullptr) {
-                this->owner_ = self;
-                acquired = true;
-            } else if (self->weight > this->owner_->weight) {
-                this->owner_->weight = self->weight;
-                ++this->pi_boosts_;
-            }
-        }
+bool PiMutex::acquire_or_donate(sched::Task* self) {
+    IrqLockGuard guard(g_pi_lock);
+    if (!this->owner_) {
+        this->owner_ = self;
+        this->next_ = self->held_pi;
+        self->held_pi = this;
+        return true;
+    }
+    const auto weight = self->weight.load();
+    if (weight > this->donation_) {
+        this->donation_ = weight;
+    }
+    if (weight > this->owner_->weight.load()) {
+        this->owner_->weight.store(weight);
+        this->pi_boosts_.fetch_add(1);
+    }
+    return false;
+}
+
+void PiMutex::lock() {
+    auto* const self = sched::current();
+    for (;;) {
+        const auto acquired = this->acquire_or_donate(self);
         if (acquired) {
-            sched::finish_wait(this->waiters_, &entry);
             return;
         }
-        sched::schedule_sleep();
+        sched::WaitEntry entry{};
+        sched::prepare_to_wait(this->waiters_, &entry);
+        const auto acquired_after_registration = this->acquire_or_donate(self);
+        if (!acquired_after_registration) {
+            sched::schedule_sleep();
+        }
         sched::finish_wait(this->waiters_, &entry);
+        if (acquired_after_registration) {
+            return;
+        }
     }
 }
 
 void PiMutex::unlock() {
-    sched::Task* self = sched::current();
+    auto* const self = sched::current();
     {
-        IrqLockGuard g(this->lock_);
-        KASSERT(owner_ == self, "PiMutex::unlock called by non-owner!");
-        // Restore holder's original base weight after releasing the lock
-        self->weight = self->base_weight;
+        IrqLockGuard guard(g_pi_lock);
+        KASSERT(this->owner_ == self, "PiMutex::unlock called by non-owner!");
+        auto** link = &self->held_pi;
+        while (*link != this) {
+            link = &(*link)->next_;
+        }
+        *link = this->next_;
+        this->next_ = nullptr;
         this->owner_ = nullptr;
+        this->donation_ = 0;
+        auto weight = self->base_weight;
+        for (auto* held = self->held_pi; held; held = held->next_) {
+            if (held->donation_ > weight) {
+                weight = held->donation_;
+            }
+        }
+        self->weight.store(weight);
     }
     this->waiters_.wake_all();
 }

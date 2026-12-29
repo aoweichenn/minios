@@ -95,9 +95,6 @@ Task* try_steal_task(u32 self_cpu) {
         return nullptr;
     }
     auto* stolen = peer.ready.steal_tail();
-    if (stolen) {
-        stolen->last_cpu = self_cpu;
-    }
     peer.lock.unlock();
     return stolen;
 }
@@ -192,8 +189,8 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next->on_rq = false;
         next->on_cpu.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         next->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
+        next->last_cpu = cpu;
     }
-    next->last_cpu = cpu;
     next->slice_remaining = next->slice_ticks;
 
     pcpu.current_task = next;
@@ -286,26 +283,17 @@ void WaitQueueHead::remove(WaitEntry* entry) {
 }
 
 void WaitQueueHead::wake_one(u32 events) {
-    Task* to_wake = nullptr;
-    {
-        sync::IrqLockGuard g(this->lock);
-        if (!this->waiters.empty()) {
-            lib::ListHead* node = this->waiters.next;
-            WaitEntry* entry = lib::container_of(node, &WaitEntry::link);
-            if (entry->callback != nullptr) {
-                // Invoke callback while holding wq.lock (like Linux
-                // __wake_up_common) so concurrent WaitQueueHead::remove()
-                // cannot free the entry mid-callback!
-                entry->callback(entry, events);
-            } else {
-                node->unlink();
-                to_wake = entry->task;
-            }
-        }
+    sync::IrqLockGuard guard(this->lock);
+    if (this->waiters.empty()) {
+        return;
     }
-    if (to_wake != nullptr) {
-        wake_up_task(to_wake);
+    auto* const entry = lib::container_of(this->waiters.next, &WaitEntry::link);
+    if (entry->callback) {
+        entry->callback(entry, events);
+        return;
     }
+    entry->link.unlink();
+    wake_up_task(entry->task);
 }
 
 void WaitQueueHead::wake_all(u32 events) {
@@ -350,7 +338,7 @@ void init() {
     init_task->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
     init_task->is_idle = false;
     init_task->last_cpu = boot_cpu;
-    init_task->weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    init_task->weight.store(MINIOS_SCHED_TASK_NICE0_WEIGHT);
     init_task->kstack_top = pcpu.boot_stack_top;
     init_task->on_cpu.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     init_task->rq_link.init();
@@ -437,9 +425,15 @@ u32 select_cpu(i32 preferred_cpu) {
 
 void enqueue_task(Task* task, i32 preferred_cpu) {
     const auto target = select_cpu(preferred_cpu);
-    task->last_cpu = target;
     {
         sync::IrqLockGuard g(task->state_lock);
+        if (task->state != TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) {
+            return;
+        }
+        if (task->on_rq || task->on_cpu.load()) {
+            return;
+        }
+        task->last_cpu = target;
         task->on_rq = true;
     }
     {
@@ -464,7 +458,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     task->base_weight = weight;
-    task->weight = weight;
+    task->weight.store(weight);
     task->slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->entry_fn = fn;
@@ -500,7 +494,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     task->is_user = true;
-    task->weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    task->weight.store(MINIOS_SCHED_TASK_NICE0_WEIGHT);
     task->slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->mm = mm;
@@ -557,7 +551,8 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     copy_name(child->name, parent->name);
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
-    child->weight = parent->weight;
+    child->base_weight = parent->base_weight;
+    child->weight.store(child->base_weight);
     child->slice_ticks = parent->slice_ticks;
     child->slice_remaining = parent->slice_ticks;
     child->mm = child_mm;
@@ -684,6 +679,25 @@ void schedule_sleep() {
     }
 }
 
+void schedule_sleep_until(u64 deadline) {
+    auto* const self = current();
+    {
+        sync::IrqLockGuard guard(g_sleep_lock);
+        if (arch::timer::ticks() >= deadline) {
+            return;
+        }
+        self->wake_tick = deadline;
+        g_sleep_list.push_back(&self->sleep_link);
+    }
+    // A concurrent event may have set Runnable before registration.
+    // schedule_sleep rechecks state without resetting it to Sleeping.
+    schedule_sleep();
+    sync::IrqLockGuard guard(g_sleep_lock);
+    if (!self->sleep_link.empty()) {
+        self->sleep_link.unlink();
+    }
+}
+
 void wake_up_task(Task* task) {
     if (!task) {
         return;
@@ -746,19 +760,20 @@ i32 wait_pid(u32 pid) {
                     break;
                 }
             }
-        }
-
-        if (!target) {
-            return -1;
-        }
-
-        if (target->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE &&
-            !target->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            i32 code = target->exit_code;
-            {
-                sync::IrqLockGuard g(g_all_tasks_lock);
-                target->all_link.unlink();
+            if (!target || target == current()) {
+                return -1;
             }
+            // Pin the task under the registry lock until exactly one waiter
+            // claims it. The context switch finishes under state_lock.
+            sync::IrqLockGuard state(target->state_lock);
+            if (target->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE && !target->on_cpu.load()) {
+                target->all_link.unlink();
+            } else {
+                target = nullptr;
+            }
+        }
+        if (target) {
+            const auto code = target->exit_code;
             if (target->fd_table != nullptr) {
                 delete target->fd_table;
                 target->fd_table = nullptr;
@@ -787,23 +802,23 @@ void on_timer_tick() {
 
     // 1. Wake any sleeping tasks whose deadline has elapsed
     u64 now_ticks = arch::timer::ticks();
-    Task* wake_batch[16];
+    constexpr usize MINIOS_SCHED_TIMER_WAKE_LIMIT = 16;
     usize nwoke = 0;
     {
         sync::IrqLockGuard g(g_sleep_lock);
         lib::ListHead* cur = g_sleep_list.next;
-        while (cur != &g_sleep_list && nwoke < 16) {
+        while (cur != &g_sleep_list && nwoke < MINIOS_SCHED_TIMER_WAKE_LIMIT) {
             lib::ListHead* next = cur->next;
             Task* t = lib::container_of(cur, &Task::sleep_link);
             if (t->wake_tick <= now_ticks) {
                 cur->unlink();
-                wake_batch[nwoke++] = t;
+                // Finish notification under the timer lock. A second wake
+                // cannot race cancellation or spill into a subsequent wait.
+                wake_up_task(t);
+                ++nwoke;
             }
             cur = next;
         }
-    }
-    for (usize i = 0; i < nwoke; ++i) {
-        wake_up_task(wake_batch[i]);
     }
 
     // 2. Account vruntime & trigger preemption if slice expired
@@ -811,7 +826,7 @@ void on_timer_tick() {
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
         ++cur->runtime_ticks;
-        cur->vruntime += detail::virtual_delta(1, cur->weight);
+        cur->vruntime += detail::virtual_delta(1, cur->weight.load());
         if (cur->slice_remaining > 0) {
             --cur->slice_remaining;
         }
@@ -862,7 +877,7 @@ void dump_ps() {
                          : (t->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) ? "RUNNABLE"
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"
                                                                                      : "ZOMBIE  ";
-        lib::kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", t->pid, t->ppid, t->last_cpu, st, t->weight,
+        lib::kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", t->pid, t->ppid, t->last_cpu, st, t->weight.load(),
                      t->runtime_ticks, t->name);
     }
 }

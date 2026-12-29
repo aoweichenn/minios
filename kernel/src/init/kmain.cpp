@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <arch/percpu.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
@@ -89,6 +90,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_process();
+    KASSERT(arch::current_cpu().irq_depth == 0, "unbalanced IRQ depth");
 #endif
 
     fs::init();
@@ -113,7 +115,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     tests::check_bpf();
     tests::check_shell();
     tests::check_user_exec();
+    KASSERT(arch::current_cpu().irq_depth == 0, "unbalanced IRQ depth");
     tests::check_linux_abi();
+    KASSERT(arch::current_cpu().irq_depth == 0, "unbalanced IRQ depth");
 #endif
 
 #ifdef MINIOS_SHELL_UART_INTERACTIVE_ENABLED

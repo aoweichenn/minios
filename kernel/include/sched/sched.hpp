@@ -34,6 +34,9 @@ void sleep_on(WaitQueueHead& wq);
 void prepare_to_wait(WaitQueueHead& wq, WaitEntry* entry);
 void finish_wait(WaitQueueHead& wq, WaitEntry* entry);
 void schedule_sleep();
+// 在 prepare_to_wait 后调用。事件与绝对 tick 截止时间任一到达即返回。
+// 复用当前任务的定时节点，返回前注销，调用者仍负责 finish_wait。
+void schedule_sleep_until(u64 deadline);
 void wake_up_task(Task* task);
 [[noreturn]] void exit_current(i32 exit_code = 0);
 

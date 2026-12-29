@@ -22,11 +22,6 @@ namespace {
 
 u64 g_breakpoint_count = 0;
 
-u64 riscv_insn_len(vaddr_t pc) {
-    const auto first = *reinterpret_cast<const u16*>(pc);
-    return breakpoint_bytes(first);
-}
-
 }  // namespace
 
 const char* cause_name(u64 scause) {
@@ -111,13 +106,13 @@ void init() {
 extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     using namespace arch;
 
-    PerCpu& cpu = current_cpu();
-    ++cpu.irq_depth;
-
     bool is_irq = (tf->scause & MINIOS_ARCH_SCAUSE_INTERRUPT_MASK) != 0;
     u64 code = tf->scause & MINIOS_ARCH_SCAUSE_CODE_MASK;
 
     if (is_irq) {
+        // 只有硬件中断不能睡眠或迁核。系统调用和用户异常可以直接退出任务。
+        auto& cpu = current_cpu();
+        ++cpu.irq_depth;
         switch (code) {
             case MINIOS_ARCH_IRQ_SOFTWARE_CODE: {
                 arch::smp::on_ipi();
@@ -146,6 +141,7 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 break;
             }
         }
+        --cpu.irq_depth;
     } else {
         switch (code) {
             case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
@@ -191,7 +187,17 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
             }
             case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
-                u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
+                u16 first{};
+                const auto user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                if (user) {
+                    const auto loaded = proc::syscall::copy_from_user(&first, tf->sepc, sizeof(first));
+                    if (!loaded) {
+                        sched::exit_current(-11);
+                    }
+                } else {
+                    first = *reinterpret_cast<const u16*>(tf->sepc);
+                }
+                const auto insn_len = static_cast<u64>(arch::trap::breakpoint_bytes(first));
                 lib::kprintf(
                     "[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu "
                     "bytes)\n",
@@ -213,7 +219,7 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
         }
     }
 
-    --cpu.irq_depth;
+    auto& cpu = current_cpu();
 
     // Deliver fatal OOM SIGKILL on return to U-Mode (Linux fatal_signal_pending
     // check)

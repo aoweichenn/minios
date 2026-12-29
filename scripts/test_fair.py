@@ -19,7 +19,7 @@ int main() {
     Task future{};
     slow.vruntime = 100;
     fast.vruntime = 100;
-    fast.weight = 2 * MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    fast.weight.store(2 * MINIOS_SCHED_TASK_NICE0_WEIGHT);
     future.vruntime = 4000;
     queue.enqueue(&slow);
     queue.enqueue(&fast);
@@ -32,7 +32,7 @@ int main() {
     assert(queue.pick_next() == &slow);
     assert(queue.load_hint() == 0);
     fast.vruntime = 0;
-    fast.weight = 0;
+    fast.weight.store(0);
     queue.enqueue(&slow);
     queue.enqueue(&fast);
     assert(fast.vruntime == 100 && fast.vdeadline == slow.vdeadline);

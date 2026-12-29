@@ -19,10 +19,9 @@ void FairQueue::enqueue(Task* task) {
     if (task->vruntime < this->min_vruntime_) {
         task->vruntime = this->min_vruntime_;
     }
-    const auto delta = virtual_delta(task->slice_ticks, task->weight);
+    const auto delta = virtual_delta(task->slice_ticks, task->weight.load());
     const auto available = UINT64_MAX - task->vruntime;
     task->vdeadline = delta > available ? UINT64_MAX : task->vruntime + delta;
-    task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     this->runnable_.push_back(&task->rq_link);
     this->count_.fetch_add(1, MINIOS_SCHED_LOAD_HINT_ORDER);
 }
@@ -57,7 +56,8 @@ u64 FairQueue::eligibility_limit(u64 minimum) const {
     u64 weights = 0;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         const auto* task = lib::container_of(node, &Task::rq_link);
-        const auto weight = task->weight ? task->weight : MINIOS_SCHED_TASK_NICE0_WEIGHT;
+        const auto effective = task->weight.load();
+        const auto weight = effective ? effective : MINIOS_SCHED_TASK_NICE0_WEIGHT;
         // 数据超出累加器时只调度最小 vruntime，避免回绕改变候选集合。
         if (weight > UINT64_MAX - weights) {
             return minimum;

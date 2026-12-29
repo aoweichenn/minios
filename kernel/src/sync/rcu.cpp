@@ -31,13 +31,15 @@ void init() {
 }
 
 void read_lock() {
+    // Pin this hart before loading the CPU-local nesting state.
+    const auto enabled = arch::irq_enabled();
+    arch::disable_irq();
     u64 cpu = arch::current_cpu().cpu_index;
     RcuCpuState& st = g_cpu_states[cpu];
     u32 prev = st.nesting.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     if (prev == 0) {
         // Prevent preemption/IRQ while inside RCU read-side critical section
-        st.saved_irq = arch::irq_enabled();
-        arch::disable_irq();
+        st.saved_irq = enabled;
         u64 ep = g_global_epoch.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
         st.observed_epoch.store(ep, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     }

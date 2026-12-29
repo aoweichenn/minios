@@ -22,7 +22,8 @@ public:
     }
 
     bool try_lock() {
-        u32 serving = this->serving_ticket_.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        // 与 unlock 在同一个计数器上的 release 配对。
+        const auto serving = this->serving_ticket_.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
         u32 expected = serving;
         if (this->next_ticket_.compare_exchange_strong(expected, serving + 1,
                                                        lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER,

@@ -1,3 +1,4 @@
+#include <abi/options.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
@@ -74,8 +75,8 @@ i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
                 }
                 save_ptr = save.data();
             }
-            bool show_hdr = (a2 & 1U) != 0;
-            bool head_only = (a2 & 2U) != 0;
+            bool show_hdr = (a2 & command::MINIOS_ABI_HTTP_SHOW_HEADER_MASK) != 0;
+            bool head_only = (a2 & command::MINIOS_ABI_HTTP_HEAD_ONLY_MASK) != 0;
             return net::http_get(url, show_hdr, head_only, save_ptr) ? 0 : -1;
         }
         case MINIOS_PROC_SYSINFO_HTTPD_OP: {

@@ -86,6 +86,10 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     net::init();
     net::run_phase7_selftests();
 
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
+#else
+    lib::kprintf("\n[minios] Startup probes disabled. Shutting down via OpenSBI SRST...\n");
+#endif
     sbi::shutdown();
 }

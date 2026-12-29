@@ -607,7 +607,8 @@ bool try_exec_external(ParsedCmd& pc) {
             return true;
         }
     } else {
-        if (!paths::absolute("/bin", cmd, cand, sizeof(cand))) {
+        const auto resolved = paths::absolute("/bin", cmd, cand, sizeof(cand));
+        if (!resolved) {
             return false;
         }
     }

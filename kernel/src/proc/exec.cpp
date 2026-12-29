@@ -101,7 +101,7 @@ elf::LoadResult read_image(mm::MmStruct& space, fs::File& file) {
     if (!file.inode) {
         return {};
     }
-    const auto size = file.inode->size;
+    const auto size = fs::file_size(*file.inode);
     if (size == 0 || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
         return {};
     }

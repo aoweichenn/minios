@@ -122,6 +122,54 @@ File* create_upper(char* path, Inode* stage = nullptr) {
     return open(path, MINIOS_FS_OVERLAY_CREATE_FLAGS);
 }
 
+// 后端查询失败时不允许回落到下层，也不能把失败缓存为名字不存在。
+bool probe(const char* path, bool& present) {
+    FileError error{};
+    const auto found = path_lookup(path, false, &error);
+    present = found != nullptr;
+    return present || error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
+}
+
+enum class CopyTarget : u8 {
+    MINIOS_FS_COPY_TARGET_ERROR,
+    MINIOS_FS_COPY_TARGET_PRIVATE,
+    MINIOS_FS_COPY_TARGET_UPPER,
+};
+
+// 旧句柄可能是后备名字改变后的第一个访问者。先核对当前名字，再决定能否发布到上层。
+// 查找出错与原对象确实已经摘名必须区分，前者不能改变句柄的后备对象。
+CopyTarget copy_target(Inode& inode) {
+    if (!inode.nlink) {
+        return CopyTarget::MINIOS_FS_COPY_TARGET_PRIVATE;
+    }
+    auto& node = node_of(&inode);
+    FileError error{};
+    lib::ScopedOwner<Inode, inode_put_ref> current(lookup_inode(node.lower.get(), &error));
+    if (!current && error != FileError::MINIOS_FS_ERROR_MISSING_CODE) {
+        return CopyTarget::MINIOS_FS_COPY_TARGET_ERROR;
+    }
+    if (current.get() != node.backing->inode) {
+        return CopyTarget::MINIOS_FS_COPY_TARGET_PRIVATE;
+    }
+    bool exists = false;
+    const auto checked = probe(node.upper.get(), exists);
+    if (!checked) {
+        return CopyTarget::MINIOS_FS_COPY_TARGET_ERROR;
+    }
+    return exists ? CopyTarget::MINIOS_FS_COPY_TARGET_PRIVATE : CopyTarget::MINIOS_FS_COPY_TARGET_UPPER;
+}
+
+void install_copy(Inode& inode, File* copy, CopyTarget target) {
+    auto& node = node_of(&inode);
+    close(node.backing);
+    node.backing = copy;
+    node.copied = true;
+    inode.size = copy->inode->size;
+    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_PRIVATE) {
+        inode.nlink = 0;
+    }
+}
+
 // 调用者持有联合 inode 的 io_lock。已有句柄始终指向完整版本。
 bool copy_up(Inode* inode) {
     BackingPaths paths;
@@ -140,20 +188,19 @@ bool copy_up(Inode* inode) {
     if (complete != MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
         return false;
     }
-    if (!inode->nlink) {
-        // 已摘名的下层文件只在旧句柄间共享无名副本，不能把数据发布到重建的名字。
-        close(node.backing);
-        node.backing = stage.release();
-        node.copied = true;
+    const auto target = copy_target(*inode);
+    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_ERROR) {
+        return false;
+    }
+    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_PRIVATE) {
+        install_copy(*inode, stage.release(), target);
         return true;
     }
-    Handle upper(create_upper(node.upper.get(), stage->inode));
+    auto* const upper = create_upper(node.upper.get(), stage->inode);
     if (!upper) {
         return false;
     }
-    close(node.backing);
-    node.backing = upper.release();
-    node.copied = true;
+    install_copy(*inode, upper, target);
     return true;
 }
 
@@ -219,35 +266,38 @@ bool ovl_truncate(Inode* inode, u64 size) {
     return resized;
 }
 
+// 只在内容准备成功后切换 backing。匿名副本和上层名字共用这一个发布点。
+abi::PublishResult replace_lower(Inode& inode, Inode* stage) {
+    const auto target = copy_target(inode);
+    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_ERROR) {
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
+    }
+    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_UPPER) {
+        auto* const pending = create_upper(node_of(&inode).upper.get(), stage);
+        if (!pending) {
+            return MINIOS_ABI_FILE_NOT_PUBLISHED;
+        }
+        install_copy(inode, pending, target);
+        return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
+    }
+    Handle temporary(open_temporary());
+    if (!temporary) {
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
+    }
+    auto* const detached = temporary->inode;
+    const auto outcome = detached->iops->replace(detached, stage);
+    if (outcome != MINIOS_ABI_FILE_NOT_PUBLISHED) {
+        install_copy(inode, temporary.release(), target);
+    }
+    return outcome;
+}
+
 abi::PublishResult ovl_replace(Inode* target, Inode* stage) {
     BackingPaths paths;
     sync::IrqLockGuard guard(target->io_lock);
     auto& node = node_of(target);
-    if (!node.copied && !target->nlink) {
-        Handle temporary(open_temporary());
-        if (!temporary) {
-            return MINIOS_ABI_FILE_NOT_PUBLISHED;
-        }
-        auto* const detached = temporary->inode;
-        const auto outcome = detached->iops->replace(detached, stage);
-        if (outcome != MINIOS_ABI_FILE_NOT_PUBLISHED) {
-            close(node.backing);
-            node.backing = temporary.release();
-            node.copied = true;
-            target->size = detached->size;
-        }
-        return outcome;
-    }
     if (!node.copied) {
-        auto* const pending = create_upper(node.upper.get(), stage);
-        if (!pending) {
-            return MINIOS_ABI_FILE_NOT_PUBLISHED;
-        }
-        close(node.backing);
-        node.backing = pending;
-        node.copied = true;
-        target->size = pending->inode->size;
-        return MINIOS_ABI_FILE_PUBLISH_COMPLETE;
+        return replace_lower(*target, stage);
     }
     auto* const upper = node.backing->inode;
     if (!upper->iops || !upper->iops->replace) {
@@ -296,14 +346,6 @@ Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
         inode->fops = &MINIOS_FS_OVERLAY_FILE_OPS;
     }
     return inode;
-}
-
-// 后端查询失败时不允许回落到下层，也不能把失败缓存为名字不存在。
-bool probe(const char* path, bool& present) {
-    FileError error{};
-    const auto found = path_lookup(path, false, &error);
-    present = found != nullptr;
-    return present || error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
 }
 
 // 短名字继续使用 .wh. 文件。放不下前缀时借用原名，持有上层目录引用到操作结束，
@@ -628,13 +670,20 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     return static_cast<isize>(batch.count);
 }
 
-DentryRef overlay_write_name(Inode* dir, const char* name) {
+bool separate_upper_name(Inode* dir, const char* name, const Dentry& other) {
     BackingPaths paths;
     Path upper(join(node_of(dir).upper.get(), name));
     if (!upper) {
-        return nullptr;
+        return false;
     }
-    return path_lookup(upper.get(), true);
+    FileError error{};
+    const auto candidate = path_lookup(upper.get(), true, &error);
+    if (!candidate) {
+        // 允许末级负目录项后，缺失只能来自父目录。other 的父目录已经存在，
+        // 它与将来补齐上层目录后创建的文件不会是同一个名字。
+        return error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    return candidate.get() != &other;
 }
 
 const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
@@ -642,7 +691,7 @@ const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .mkdir = ovl_mkdir,
                                                   .unlink = ovl_unlink,
                                                   .readdir = ovl_readdir,
-                                                  .write_name = overlay_write_name,
+                                                  .separate_write_name = separate_upper_name,
                                                   .destroy = destroy_overlay};
 }  // namespace
 

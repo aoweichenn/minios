@@ -256,7 +256,7 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
     return static_cast<i64>(received);
 }
 
-i64 describe(const fs::Inode* inode, vaddr_t dst) {
+i64 describe(fs::Inode* inode, vaddr_t dst) {
     if (!inode) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
@@ -266,7 +266,7 @@ i64 describe(const fs::Inode* inode, vaddr_t dst) {
     data.links = inode->nlink;
     data.mode = inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? MINIOS_PROC_LINUX_DIRECTORY_MODE
                                                                              : MINIOS_PROC_LINUX_REGULAR_MODE;
-    data.size = static_cast<i64>(inode->size);
+    data.size = static_cast<i64>(fs::file_size(*inode));
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     data.blocks =
         data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);

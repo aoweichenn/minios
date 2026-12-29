@@ -212,10 +212,10 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
                       MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
-    const auto* const d = file->inode;
+    auto* const d = file->inode;
     if (d->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         if (long_fmt) {
-            fs::output::print("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", d->ino, d->size, path);
+            fs::output::print("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", d->ino, fs::file_size(*d), path);
         } else {
             fs::output::print("%s\n", path);
         }
@@ -464,7 +464,7 @@ void cmd_stat(const char* raw_path) {
                                                                                      : "special";
     const char* fstype = (ino->sb && ino->sb->fs_type[0]) ? ino->sb->fs_type : "vfs";
     fs::output::print("  File: %s\n", path);
-    fs::output::print("  Size: %-12lu  Type: %s\n", ino->size, tname);
+    fs::output::print("  Size: %-12lu  Type: %s\n", fs::file_size(*ino), tname);
     fs::output::print(" Inode: %-12lu Links: %-4u  FS: %s\n", ino->ino, ino->nlink, fstype);
 }
 

@@ -162,7 +162,7 @@ i64 stat_file(vaddr_t name, vaddr_t dst) {
     }
     UserStat stat{};
     stat.ino = node->ino;
-    stat.size = node->size;
+    stat.size = fs::file_size(*node);
     stat.nlink = node->nlink;
     stat.type = static_cast<u32>(node->type);
     const auto* const type = (node->sb && node->sb->fs_type[0]) ? node->sb->fs_type : "vfs";

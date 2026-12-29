@@ -965,18 +965,20 @@ Inode* pin_file(Inode& inode) {
 
 // 当另一条路径直接位于本视图的上层时，还要比较即将创建的名字。
 bool separate_write_name(const DentryRef& view, const DentryRef& other) {
-    if (!view->owner_sb || view->owner_sb->upper != other->owner_sb) {
+    if (!view->owner_sb || !other->owner_sb) {
+        return true;
+    }
+    if (view->owner_sb->upper != other->owner_sb) {
         return true;
     }
     lib::ScopedOwner<Inode, inode_put_ref> parent(pin_entry(DentryRef(view->parent)));
     if (!parent || !parent->iops) {
         return false;
     }
-    if (!parent->iops->write_name) {
+    if (!parent->iops->separate_write_name) {
         return false;
     }
-    const auto upper = parent->iops->write_name(parent.get(), view->name);
-    return upper && upper != other.get();
+    return parent->iops->separate_write_name(parent.get(), view->name, *other.get());
 }
 
 bool unlink_name(const char* path, const Inode* expected) {
@@ -1046,6 +1048,12 @@ bool same_file(Inode& left, Inode& right) {
         return true;
     }
     return first->sb == second->sb && first->ino == second->ino;
+}
+
+u64 file_size(Inode& inode) {
+    lib::ScopedOwner<Inode, inode_put_ref> backing(pin_file(inode));
+    sync::IrqLockGuard io(backing->io_lock);
+    return backing->size;
 }
 
 bool distinct_targets(const char* first, const char* second) {
@@ -1177,7 +1185,7 @@ i64 seek(File* file, i64 offset, i32 whence) {
     if (whence == 1) {
         base = file->offset;
     } else if (whence == 2) {
-        base = file->inode->size;
+        base = file_size(*file->inode);
     } else if (whence != 0) {
         return -1;
     }

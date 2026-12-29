@@ -30,6 +30,10 @@ def wait_for_prompt(vm, events, output, deadline):
 def storage_probes():
     # 每条命令都在真实用户 Shell 中执行。cat 输出单独一行，不能只匹配终端回显。
     return (
+        b"mkdir /lower/parent\rwrite /lower/parent/in nested-proof\r"
+        b"cp /overlay/parent/in /tmp/nested > /tmp/report\rcat /tmp/nested\r"
+        b"write /overlay/parent/new deeper-proof > /tmp/report\rcat /overlay/parent/new\r"
+        b"write /overlay/size a\rwrite /upper/size size-changed\rstat /overlay/size\r"
         b"write /overlay/alias move-proof\rmv /overlay/alias /upper/alias\rcat /upper/alias\r"
         b"mv /upper/alias /overlay/alias\rcat /overlay/alias\r"
         b"cat /overlay/later\rwrite /lower/later lower-data\rcat /overlay/later\r"
@@ -49,7 +53,10 @@ def storage_probes():
 
 
 def verify_storage(output):
-    expected = {b"move-proof": 3, b"lower-data": 1, b"replacement": 1, b"keep-proof": 4, b"held-proof": 4}
+    if not re.search(rb"File: /overlay/size\r*\n  Size: 12\s+Type: regular file", output):
+        raise RuntimeError("直接改写上层后 stat 返回了旧长度")
+    expected = {b"move-proof": 3, b"lower-data": 1, b"replacement": 1, b"keep-proof": 4,
+                b"held-proof": 4, b"nested-proof": 1, b"deeper-proof": 1}
     for token, count in expected.items():
         if len(re.findall(rb"\n" + token + rb"\r*\n", output)) != count:
             raise RuntimeError(f"文件内容或别名检查失败 {token!r}")

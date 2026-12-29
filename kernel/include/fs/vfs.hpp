@@ -59,7 +59,6 @@ enum class InodeType : u8 {
 struct Superblock;
 struct Inode;
 struct Dentry;
-class DentryRef;
 struct File;
 
 struct DirEntryInfo {
@@ -93,10 +92,10 @@ struct InodeOps {
     bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
     // stage 是调用者独占的、已写完的临时 tmpfs 文件。返回值区分未发布、已发布待同步和已同步。
     abi::PublishResult (*replace)(Inode* target, Inode* stage) = nullptr;
-    // 分层文件系统返回当前后备对象的独立引用，调用者通过 inode_put_ref 释放。
+    // 分层文件系统必须返回当前后备对象的非空独立引用，调用者通过 inode_put_ref 释放。
     Inode* (*pin_backing)(Inode* inode) = nullptr;
-    // 返回分层目录写入时将占用的上层名字，可为负目录项。不能确定时返回空引用。
-    DentryRef (*write_name)(Inode* dir, const char* name) = nullptr;
+    // 判断写入将占用的名字与已固定的另一个目录项是否不同。查找失败也拒绝执行。
+    bool (*separate_write_name)(Inode* dir, const char* name, const Dentry& other) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
 };
@@ -346,6 +345,9 @@ bool unlink(const char* path);
 [[nodiscard]] bool unlink_matching(const char* path, const Inode& expected);
 // 借用两个活动 inode，按实际后备对象识别别名。一次只固定一个后备对象，不分配。
 [[nodiscard]] bool same_file(Inode& left, Inode& right);
+// 查询当前可见长度。借用活动 inode，在持有后备引用期间取值，不分配。
+// 调用者不能持有 io_lock。分层视图的 size 字段只记录上次本层操作观察到的值。
+[[nodiscard]] u64 file_size(Inode& inode);
 // 用于命令执行前的检查。逐个固定目录项，可能分配路径和缓存对象。失败或别名均返回 false。
 // 只检查当前命名空间，不保留名字。删除仍需 unlink_matching 在锁内复核。
 [[nodiscard]] bool distinct_targets(const char* first, const char* second);

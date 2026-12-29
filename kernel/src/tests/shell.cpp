@@ -103,7 +103,13 @@ void test_copy_errors() {
     drivers::virtio_blk::fail_read_once(1);
     run_fixture("cp /mnt/copy_source /tmp/new_failed_copy");
     drivers::virtio_blk::fail_read_once(0);
-    KASSERT(!fs::path_lookup("/tmp/new_failed_copy"), "复制失败遗留空文件");
+    const auto temporary = fs::path_lookup("/tmp/new_failed_copy");
+    KASSERT(!temporary, "复制失败遗留空文件");
+    drivers::virtio_blk::fail_read_once(1);
+    run_fixture("cp /mnt/copy_source /cow/new_failed_copy");
+    drivers::virtio_blk::fail_read_once(0);
+    const auto cow = fs::path_lookup("/cow/new_failed_copy");
+    KASSERT(!cow, "复制失败遗留 CowFS 空文件");
     test_copy_write_failure();
     const auto linked = fs::link(MINIOS_SHELL_TEST_COPY_DST, "/tmp/copy_alias");
     KASSERT(linked, "创建复制别名失败");

@@ -4,6 +4,7 @@
 #include <arch/smp.hpp>
 #include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <fs/cowfs.hpp>
 #include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
 #include <fs/page_cache.hpp>
@@ -484,6 +485,38 @@ void test_append_positions(const char* path) {
     }
     const auto removed = unlink(path);
     KASSERT(removed, "remove append fixture");
+}
+
+void test_cow_unlink() {
+    constexpr char MINIOS_FS_TEST_DETACHED_PATH[] = "/cow/held";
+    TestFile held(open(MINIOS_FS_TEST_DETACHED_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(held, "open detached fixture");
+    write_fixture_text(held.get(), "old");
+    const auto saved = cowfs::create_snapshot("before-unlink");
+    KASSERT(saved, "snapshot before unlink");
+    const auto removed = unlink(MINIOS_FS_TEST_DETACHED_PATH);
+    KASSERT(removed, "unlink held cow file");
+    const auto missing = path_lookup(MINIOS_FS_TEST_DETACHED_PATH);
+    KASSERT(!missing, "cow name still visible");
+    TestFile replacement(open(MINIOS_FS_TEST_DETACHED_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(replacement && replacement->inode->ino != held->inode->ino, "cow name reused open inode");
+    write_fixture_text(replacement.get(), "new");
+    write_fixture_text(held.get(), "!");
+    expect_text(held.get(), "old!", strlen("old!"));
+    const auto trimmed = held->inode->iops->truncate(held->inode, 1);
+    KASSERT(trimmed, "truncate detached cow file");
+    expect_text(held.get(), "o", 1);
+    const auto replaced = replace_contents(replacement.get(), held.get());
+    KASSERT(replaced, "replace detached cow file");
+    expect_text(held.get(), "new", strlen("new"));
+    write_fixture_text(held.get(), "!");
+    expect_text(held.get(), "new!", strlen("new!"));
+    expect_text(replacement.get(), "new", strlen("new"));
+    char snapshot[4]{};
+    const auto bytes = cowfs::read_snapshot_file("before-unlink", "held", snapshot, sizeof(snapshot), 0);
+    KASSERT(bytes == 3 && strcmp(snapshot, "old") == 0, "unlink modified cow snapshot");
+    const auto cleared = unlink(MINIOS_FS_TEST_DETACHED_PATH);
+    KASSERT(cleared, "cleanup cow name");
 }
 
 void test_resize_overlay() {
@@ -998,6 +1031,8 @@ void check_filesystems() {
     test_append_positions("/tmp/append_position");
     test_append_positions("/mnt/append_position");
     test_append_positions("/overlay/append_position");
+    test_cow_unlink();
+    test_append_positions("/cow/append_position");
     test_file_modes();
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window

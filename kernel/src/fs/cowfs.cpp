@@ -289,6 +289,47 @@ usize read_node_locked(const CowFileNode* fn, u64 offset, void* buf, usize len) 
     return done;
 }
 
+using FileNodeOwner = lib::ScopedOwner<CowFileNode, put_file_node_locked>;
+
+// 只有显式 unlink 才会把节点交给打开的 inode。回滚后消失的文件仍返回错误。
+const CowFileNode* current_file_locked(const Inode& inode) {
+    if (inode.fs_priv) {
+        return static_cast<const CowFileNode*>(inode.fs_priv);
+    }
+    const auto* const root = active_root_locked();
+    const auto idx = find_file_by_ino_locked(root, inode.ino);
+    if (idx < 0) {
+        return nullptr;
+    }
+    return root->files[idx];
+}
+
+// 在 g_cow_lock 内发布一次。已删除的节点只能由打开句柄看见，不再写回目录或快照。
+// 失败时调用方仍拥有新版节点，旧的根和 inode 保持不变。
+bool publish_file_locked(Inode& inode, FileNodeOwner& next) {
+    const auto size = next->size;
+    if (inode.fs_priv) {
+        auto* const previous = static_cast<CowFileNode*>(inode.fs_priv);
+        inode.fs_priv = next.release();
+        put_file_node_locked(previous);
+    } else {
+        auto* const active = active_root_locked();
+        const auto idx = find_file_by_ino_locked(active, inode.ino);
+        if (idx < 0) {
+            return false;
+        }
+        auto* const root = clone_root_locked(active);
+        if (!root) {
+            return false;
+        }
+        put_file_node_locked(root->files[idx]);
+        root->files[idx] = next.release();
+        commit_new_root_locked(root);
+    }
+    inode.size = size;
+    return true;
+}
+
 isize cow_file_read(File* file, void* buf, usize len) {
     if (!file) {
         return -1;
@@ -300,14 +341,10 @@ isize cow_file_read(File* file, void* buf, usize len) {
         return -1;
     }
     sync::IrqLockGuard g(g_cow_lock);
-    CowRoot* root = active_root_locked();
-    const auto idx = find_file_by_ino_locked(root, file->inode->ino);
-    if (idx < 0) {
-        // A rollback can remove the file. Same-name creation gets a new number.
+    const auto* const fn = current_file_locked(*file->inode);
+    if (!fn) {
         return -1;
     }
-
-    CowFileNode* fn = root->files[idx];
     file->inode->size = fn->size;
     const auto bytes = read_node_locked(fn, file->offset, buf, len);
     file->offset += bytes;
@@ -329,26 +366,15 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     }
 
     sync::IrqLockGuard g(g_cow_lock);
-    CowRoot* old_root = active_root_locked();
-    i32 idx = find_file_by_ino_locked(old_root, file->inode->ino);
-    if (idx < 0) {
+    const auto* const previous = current_file_locked(*file->inode);
+    if (!previous) {
         return -1;
     }
-
-    // Copy-on-Write transaction: clone Root + target FileNode; NEVER mutate old
-    // committed root or shared blocks in-place!
-    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
-    if (!new_root) {
-        return -1;
-    }
-    CowFileNode* old_fn = old_root->files[idx];
-    CowFileNode* new_fn = clone_file_node_locked(old_fn);
+    FileNodeOwner new_fn(clone_file_node_locked(previous));
     if (!new_fn) {
         return -1;
     }
-    put_file_node_locked(new_root->files[idx]);
-    new_root->files[idx] = new_fn;
-
+    u64 splits = 0;
     auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? new_fn->size : file->offset;
 
     usize done = 0;
@@ -365,7 +391,7 @@ isize cow_file_write(File* file, const void* buf, usize len) {
             break;
         }
 
-        auto* slot = writable_slot_locked(new_fn, blk_idx);
+        auto* slot = writable_slot_locked(new_fn.get(), blk_idx);
         if (!slot) {
             break;
         }
@@ -380,7 +406,7 @@ isize cow_file_write(File* file, const void* buf, usize len) {
         }
 
         if (old_blk >= 0) {
-            ++g_cow_splits;
+            ++splits;
             put_block_locked(old_blk);
         }
         *slot = fresh_blk;
@@ -393,12 +419,15 @@ isize cow_file_write(File* file, const void* buf, usize len) {
         }
     }
 
-    if (!done && len) {
+    if (!done) {
         return -1;
     }
+    const auto published = publish_file_locked(*file->inode, new_fn);
+    if (!published) {
+        return -1;
+    }
+    g_cow_splits += splits;
     file->offset = position;
-    file->inode->size = new_fn->size;
-    commit_new_root_locked(new_root.release());
     return static_cast<isize>(done);
 }
 
@@ -415,27 +444,20 @@ bool cow_replace(Inode* target, Inode* stage) {
         return false;
     }
     sync::IrqLockGuard guard(g_cow_lock);
-    auto* const root = active_root_locked();
-    const auto idx = find_file_by_ino_locked(root, target->ino);
-    if (idx < 0) {
+    const auto* const previous = current_file_locked(*target);
+    if (!previous) {
         return false;
     }
-    lib::ScopedOwner<CowRoot, put_root_locked> next(clone_root_locked(root));
-    if (!next) {
-        return false;
-    }
-    auto* const file = new CowFileNode();
+    FileNodeOwner file(new CowFileNode());
     if (!file) {
         return false;
     }
     file->ino = target->ino;
     file->size = stage->size;
-    memcpy(file->name, root->files[idx]->name, sizeof(file->name));
-    put_file_node_locked(next->files[idx]);
-    next->files[idx] = file;
+    memcpy(file->name, previous->name, sizeof(file->name));
 
     for (u64 page = 0; page * mm::MINIOS_MM_PAGE_SIZE_BYTES < file->size; ++page) {
-        auto* const slot = writable_slot_locked(file, page);
+        auto* const slot = writable_slot_locked(file.get(), page);
         if (!slot) {
             return false;
         }
@@ -449,16 +471,21 @@ bool cow_replace(Inode* target, Inode* stage) {
             return false;
         }
     }
-    commit_new_root_locked(next.release());
-    target->size = file->size;
-    return true;
+    return publish_file_locked(*target, file);
 }
 
 bool cow_truncate(Inode* inode, u64 new_size);
 const InodeOps MINIOS_FS_COWFS_FILE_INODE_OPS = {
     .truncate = cow_truncate,
     .replace = cow_replace,
-    .destroy = [](Inode* node) { delete node; },
+    .destroy =
+        [](Inode* node) {
+            if (node->fs_priv) {
+                sync::IrqLockGuard guard(g_cow_lock);
+                put_file_node_locked(static_cast<CowFileNode*>(node->fs_priv));
+            }
+            delete node;
+        },
 };
 
 Inode* make_vfs_inode(u64 ino, u64 size) {
@@ -558,32 +585,47 @@ bool cow_truncate(Inode* inode, u64 new_size) {
         return false;
     }
     sync::IrqLockGuard g(g_cow_lock);
-    CowRoot* old_root = active_root_locked();
-    i32 idx = find_file_by_ino_locked(old_root, inode->ino);
-    if (idx < 0) {
+    const auto* const previous = current_file_locked(*inode);
+    if (!previous) {
         return false;
     }
-
-    lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
-    if (!new_root) {
-        return false;
-    }
-    CowFileNode* new_fn = clone_file_node_locked(old_root->files[idx]);
+    FileNodeOwner new_fn(clone_file_node_locked(previous));
     if (!new_fn) {
         return false;
     }
-    put_file_node_locked(new_root->files[idx]);
-    new_root->files[idx] = new_fn;
-
     if (new_size < new_fn->size) {
-        const auto trimmed = shrink_node_locked(new_fn, new_size);
+        const auto trimmed = shrink_node_locked(new_fn.get(), new_size);
         if (!trimmed) {
             return false;
         }
     }
     new_fn->size = new_size;
-    inode->size = new_size;
-    commit_new_root_locked(new_root.release());
+    return publish_file_locked(*inode, new_fn);
+}
+
+bool cow_unlink(Inode*, const char* name, Inode* target) {
+    sync::IrqLockGuard guard(g_cow_lock);
+    const auto* const current = active_root_locked();
+    const auto index = find_file_idx_locked(current, name);
+    if (index < 0 || target->fs_priv) {
+        return false;
+    }
+    if (current->files[index]->ino != target->ino) {
+        return false;
+    }
+    auto* const next = clone_root_locked(current);
+    if (!next) {
+        return false;
+    }
+    // 把克隆根中这一份引用转交给 inode。原有根和快照各自保留引用。
+    target->fs_priv = next->files[index];
+    target->nlink = 0;
+    --next->num_files;
+    for (auto i = static_cast<usize>(index); i < next->num_files; ++i) {
+        next->files[i] = next->files[i + 1];
+    }
+    next->files[next->num_files] = nullptr;
+    commit_new_root_locked(next);
     return true;
 }
 
@@ -607,6 +649,7 @@ isize cow_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
 const InodeOps MINIOS_FS_COWFS_DIR_OPS = {
     .lookup = cow_lookup,
     .create = cow_create,
+    .unlink = cow_unlink,
     .readdir = cow_readdir,
 };
 

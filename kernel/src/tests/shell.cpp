@@ -32,11 +32,14 @@ void check_shell() {
     KASSERT(exec_line("cp /tmp/sh_guard_dir /tmp/sh_guard_dst"), "shell cp directory");
     File* guard = fs::open("/tmp/sh_guard_dst", fs::MINIOS_FS_OPEN_RDONLY_MODE);
     KASSERT(guard != nullptr, "shell guard target missing");
-    char guard_text[32]{};
+    constexpr char MINIOS_SHELL_TEST_TARGET_TEXT[] = "guard-target";
+    constexpr usize MINIOS_SHELL_TEST_TARGET_BYTES = sizeof(MINIOS_SHELL_TEST_TARGET_TEXT) + 1;
+    char guard_text[MINIOS_SHELL_TEST_TARGET_BYTES]{};
+    // 末字节保留为零，确保短读或读到额外字符后仍能安全比较文本。
     const auto guard_read = fs::read(guard, guard_text, sizeof(guard_text) - 1);
     fs::close(guard);
-    KASSERT(guard_read == static_cast<isize>(strlen("guard-target")), "shell guard target length");
-    KASSERT(strcmp(guard_text, "guard-target") == 0, "shell cp truncated target");
+    KASSERT(guard_read == static_cast<isize>(strlen(MINIOS_SHELL_TEST_TARGET_TEXT)), "shell guard target length");
+    KASSERT(strcmp(guard_text, MINIOS_SHELL_TEST_TARGET_TEXT) == 0, "shell cp truncated target");
     KASSERT(exec_line("rm /tmp/sh_guard_dir/child"), "shell cleanup guard child");
     KASSERT(exec_line("rm /tmp/sh_guard_dir"), "shell cleanup guard dir");
     KASSERT(exec_line("rm /tmp/sh_guard_dst"), "shell cleanup guard dst");

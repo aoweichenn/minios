@@ -235,9 +235,11 @@ static void test_minifs_lifecycle() {
     close(new_file);
     File* read_back = open(MINIOS_FS_TEST_NEW_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
     KASSERT(read_back != nullptr, "reopen minifs reuse new");
-    char content[32]{};
-    KASSERT(read(read_back, content, sizeof(content) - 1) == static_cast<isize>(strlen(MINIOS_FS_TEST_NEW_TEXT)),
-            "read minifs reuse new");
+    // 保留已清零的末字节作字符串终止符，多读一字节以发现旧文件残留。
+    constexpr usize MINIOS_FS_TEST_CONTENT_BYTES = sizeof(MINIOS_FS_TEST_NEW_TEXT) + 1;
+    char content[MINIOS_FS_TEST_CONTENT_BYTES]{};
+    const auto bytes = read(read_back, content, sizeof(content) - 1);
+    KASSERT(bytes == static_cast<isize>(strlen(MINIOS_FS_TEST_NEW_TEXT)), "read minifs reuse new");
     close(read_back);
     KASSERT(strcmp(content, MINIOS_FS_TEST_NEW_TEXT) == 0, "reused inode must not expose old data");
     KASSERT(unlink(MINIOS_FS_TEST_NEW_PATH), "cleanup minifs reuse new");

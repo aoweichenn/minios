@@ -1,6 +1,6 @@
 # 主线 c191b2c 审查修复与复测
 
-2026-12-29 在 caw 验证。基线是 `c191b2c`，首轮代码截止 `78998a6`，第二轮截止 `710c099`，本轮独立分支 `fix/main-review` 的代码和验收脚本截止 `d4c73ae`。最新结果见文末。使用 Clang 22.1.8、QEMU 10.2.2、RV64GC、LP64D 和仓库的 C++20 freestanding 配置，启用 `-O2 -g -fcheck-new`。范围是主线完整内核，历史课次没有纳入本次测试。
+2026-12-29 在 caw 验证。基线是 `c191b2c`，首轮代码截止 `78998a6`，第二轮截止 `710c099`，第三轮独立分支 `fix/main-review` 的代码和验收脚本截止 `d4c73ae`。文件系统三项续修截止 `9ab089a`，最新结果见文末。前三轮使用 Clang 22.1.8、QEMU 10.2.2、RV64GC、LP64D 和仓库的 C++20 freestanding 配置，启用 `-O2 -g -fcheck-new`。范围是主线完整内核，历史课次没有纳入本次测试。
 
 ## 怎样读这组修改
 
@@ -114,7 +114,7 @@ cd "$scratch"
 make -s -j6 build
 ```
 
-## 本轮实现与回归
+## 第三轮实现与回归
 
 在 `fix/main-review` 上继续处理第二轮列出的限制。所有修改针对完整内核。前两轮数字用于追溯，下面只统计本轮实际运行的命令。
 
@@ -176,9 +176,86 @@ done
 | `test-smp`、`test-smp-wide` | 8/8 和 65/65 核上线。65 核跨机器字 IPI 通过。这里只验证启动和处理器间中断。 |
 | `test-stress` | 每轮使用 1、4、8 核各启动一次。5 轮共 15/15 次通过，每次使用新磁盘。逐次串口记录在导出目录的 `build/stress/`。 |
 
+## 文件系统三项续修与复测
+
+2026-12-29 从主线 `d4b9442` 建立 `fix/fs-review-final`。这一轮使用 Clang 23.1.8 和 QEMU 10.2.2。基线 `make -s -j6 test-all MEM=128M` 通过了 70 个宿主测试与 113 项串口检查。下面的故障是在补充回归用例后复现的。
+
+### 16．写回错误如何报告
+
+原先在缓存淘汰失败后，如果下次淘汰成功，旧句柄再调用 `fsync` 就看不到第一次失败。另一个用例在写回失败后调用 `invalidate_inode`，发现脏页被直接移除。
+
+`5159057` 让 [页缓存](../kernel/src/fs/page_cache.cpp)记录每个 inode 最近一次写回失败的序号。独立打开的文件分别报告一次，`dup` 或 `fork` 共享同一份报告进度。两个同步点之间的多次失败合并报告。新打开的文件跳过历史错误。报告过的失败不会阻止下次同步成功。
+
+`9ab089a` 区分了两种操作。`invalidate_inode` 在存在脏页、正在写回的页、被借用或映射的页时返回失败并保留整个缓存集合。只有销毁、截断和替换旧版本使用 `discard_inode`。非零截断先同步，失败时中止。[内核测试](../kernel/src/tests/filesystems.cpp)覆盖 tmpfs 首次回写分配失败、MiniFS 磁盘写入失败和 OverlayFS 后备文件转发，并在重试后读回数据。
+
+### 30．提交后同步失败如何处理
+
+`9b4bf26` 将 [三种结果](../shared/include/abi/file_result.hpp)从 MiniFS 传递到 VFS、原生系统调用以及内核和用户态 Shell。范围是复制、替换及重定向结束。此前一个已经提交的目标与未提交的目标返回相同的失败值。
+
+| 返回值 | 目标状态 | 调用者操作 |
+| --- | --- | --- |
+| `-1` | 未发布，原目标保持不变或新名字不存在 | 保留源，排除故障后可重新执行 |
+| `-2` | 已发布完整内容，仍需同步 | 保留源，执行 `fsync <目标路径>`。禁止重复追加 |
+| `0` | 已完成 | `mv` 才可删除源 |
+
+[断点测试](../kernel/src/tests/shell.cpp)依次中断创建新目标时的磁盘写入，核对返回值、日志状态、目标长度及跨页尾字节。在首次待同步的位置运行 `mv`，确认源仍存在。另对原目标追加一个字节，提交前每个断点都核对旧内容，提交后只重试同步，清除干净的页缓存后检查长度与内容。
+
+另在 `git archive 9ab089a` 导出的一次性镜像验证用户态返回值。仅在复制和重定向结束系统调用期间，于 WAL 提交记录落盘后、原位写回前调用 `drivers::virtio_blk::set_crash_after_writes(1)`，系统调用返回前解除故障。插桩没有进入主线。使用 `make -s -j6 build INTERACTIVE=1 BUILD_DIR=build/interactive` 构建，按 `scripts/test_shell.py` 的方式用 128 MiB 和独立磁盘启动，依次输入以下命令。
+
+```text
+write /tmp/trial move-proof
+mv /tmp/trial /mnt/trial
+fsync /mnt/trial
+cat /tmp/trial
+cat /mnt/trial
+write /mnt/append trial-
+echo once >> /mnt/append
+fsync /mnt/append
+fsync /mnt/append
+cat /mnt/append
+poweroff
+```
+
+`mv` 和 `>>` 各提示一次目标已更新、同步待完成。前两次 `cat` 都输出 `move-proof`，最后一次输出 `trial-once`。三次 `fsync` 都未报错。
+
+### 34．OverlayFS 删除长名字
+
+原来 251 字节的名字能删除，252 和 255 字节的名字加上 `.wh.` 后超过 255 字节上限。`bca7715` 保留已有的短名标记。前缀放不下时，[OverlayFS](../kernel/src/fs/overlayfs.cpp)在 tmpfs 上层目录中保存原名，按完整字节串匹配。查询、目录合并和重建共用这条规则。记录随上层目录回收，不修改下层。
+
+[内核测试](../kernel/src/tests/filesystems.cpp)验证仅有下层目录时的删除、同前缀同长度的不同名字、上层标记分配失败、上层删除失败后撤销标记、负缓存淘汰、目录枚举及同名重建。[用户态交互测试](../scripts/test_shell.py)验证三个长度边界。首次批量发送新增命令时串口接收队列溢出，改为逐条等待提示符，保留 30 秒总超时。
+
+### 复测命令和实际结果
+
+在修复分支执行静态检查，随后导出纯源码，避免复用工作树中的构建产物。
+
+```bash
+set -eo pipefail
+make -s -j6 check-format check-constants check-flow check-layers check-contracts
+make -s tidy
+git diff --check d4b9442 HEAD
+scratch=$(mktemp -d)
+git archive 9ab089a | tar -x -C "$scratch"
+cd "$scratch"
+make -s -j6 test-all MEM=128M
+make -s -j6 test-all MEM=4G
+make -s -j6 test-linux test-pressure test-reclaim test-boot
+make -s -j6 test-vma MEM=128M
+make -s -j6 test-smp SMP=8
+make -s -j6 test-smp-wide
+make -s -j6 test-stress STRESS_ROUNDS=5 MEM=128M
+```
+
+| 验收 | 结果 |
+| --- | --- |
+| 静态检查 | 格式、常量、条件、193 个文件的分层检查、6 组 C++20 正反例和空白检查通过。`clang-tidy` 处理 90 个编译单元，仅有 2 处已有的 `NOLINT` 抑制。 |
+| `test-all` | 128 MiB 和 4 GiB 各通过 70 个宿主测试和 117 项串口检查，另通过 Shell 交互、HTTP、设备与磁盘重启恢复测试。 |
+| Linux 对照、压力、回收、启动、VMA | 1、4、8 核各通过 7 个 Linux ABI 对照案例。压力 12 项、回收 15 项、VMA 14 项通过。关闭启动自测后正常引导并关机。 |
+| 多核 | 8/8 核和 65/65 核上线，65 核跨机器字 IPI 通过。1、4、8 核各 5 轮压力启动，共 15/15 次通过。 |
+
 ### 使用边界
 
-- MiniFS 的分界点是提交记录是否已经落盘。遇到后续写回故障时，复制可能返回失败，移动会保留源，恢复后目标可能已经是完整的新版本。持续故障期间不能保证同步成功。
+- 写入缓存成功后仍需检查 `fsync` 的结果。只有看到待同步提示才按上述步骤单独重试同步。持续的设备故障可能使同步一直失败。`fsync <路径>` 打开已有目标，不创建文件。恢复期间应保持目标路径指向同一文件。
+- 长名遮挡记录保存在当前支持的 tmpfs 上层。65 核测试仅验证启动和处理器间中断。
 - 容器只有独立回环网络。共享镜像缓存由宿主承担。每个地址空间的驻留映射分别计费，内核小对象按分配尺寸类合计后折算成页。最后一个网络对象或缓存引用释放前，对应资源仍可能计费。
 - 目录快照的内存随目录项数量增长。对同一打开文件回到起点后重新枚举才能看到后续变化。io_uring 支持并发提交和收割，同一环按顺序执行，普通文件请求开始后不可强制撤销。已经传输的字节按实际数量完成。调用者须在销毁环前停止其他提交和收割。
 - Linux 兼容范围见[接口表](linux-abi.md)。所有运行结果来自 QEMU。重复运行不能穷举多核时序、所有内存分配点和所有断电位置，未做物理设备验收。

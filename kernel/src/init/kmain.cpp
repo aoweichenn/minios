@@ -43,7 +43,11 @@ mm::dtb::ParseResult discover_hardware(paddr_t dtb_pa) {
     }
     // 启动时固件保证 DTB 可读，窗口上界只能约束可寻址范围。
     const auto* data = arch::direct_ptr<const u8>(dtb_pa);
-    const auto result = mm::dtb::parse({data, limit - dtb_pa, dtb_pa});
+    const auto result = mm::dtb::parse({
+        .data = data,
+        .readable_bytes = limit - dtb_pa,
+        .physical_base = dtb_pa,
+    });
     if (result.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
         KPANIC("DTB at %lx: %s", dtb_pa, mm::dtb::error_message(result.error));
     }

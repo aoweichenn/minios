@@ -14,6 +14,7 @@ namespace mm::slub {
 
 namespace {
 
+constexpr usize MINIOS_MM_SLUB_MAX_REQUEST_BYTES = MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_MM_BUDDY_MAX_ORDER;
 constexpr usize MINIOS_MM_SLUB_CLASS_COUNT = 8;
 constexpr usize MINIOS_MM_SLUB_CLASS_SIZES[MINIOS_MM_SLUB_CLASS_COUNT] = {16, 32, 64, 128, 256, 512, 1024, 2048};
 
@@ -241,7 +242,7 @@ usize size_to_class(usize size) {
 }
 
 usize bytes_to_order(usize size) {
-    usize pages = (size + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+    const auto pages = 1 + ((size - 1) >> MINIOS_MM_PAGE_OFFSET_BITS);
     usize order = 0;
     while ((1ULL << order) < pages) {
         ++order;
@@ -258,6 +259,10 @@ void init() {
 }
 
 void* kmalloc(usize size) {
+    // 在向上取整之前拒绝过大的请求，避免长度回绕导致错误地分配一页。
+    if (size > MINIOS_MM_SLUB_MAX_REQUEST_BYTES) {
+        return nullptr;
+    }
     if (size == 0) {
         size = 1;
     }

@@ -23,6 +23,8 @@ struct PipeSample {
     u64 writes = 0;
     u64 reads = 0;
     u64 blocked = 0;
+    u64 wakeups = 0;
+    u64 total_writes = 0;  // 所有管道合计，其余字段只取传输量最大的管道。
     u64 begin = 0;
     u64 end = 0;
     usize peak = 0;

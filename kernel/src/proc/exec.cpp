@@ -5,11 +5,11 @@
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
-#include <mm/buddy.hpp>
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
+#include <proc/linux_abi.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::elf {
@@ -305,10 +305,7 @@ public:
             }
         }
         if (task.mm->linux_abi) {
-            if (task.pipe_page) {
-                mm::buddy::free_pages(task.pipe_page);
-                task.pipe_page = 0;
-            }
+            linux_abi::release_pipe_page();
             task.fd_table->close_on_exec();
         }
         if (previous) {

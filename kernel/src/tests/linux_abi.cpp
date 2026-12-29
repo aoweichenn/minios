@@ -6,6 +6,7 @@
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/elf.hpp>
+#include <proc/linux_abi.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
 
@@ -28,6 +29,7 @@ template<usize Count>
 void execute(const char* name, const u8* first, const u8* end, const char* const (&args)[Count], i32 expected) {
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     (void)fs::take_pipe_sample();
+    (void)linux_abi::take_pipe_usage();
     const auto begin = arch::read_time();
 #endif
     auto* const space = mm::mm_create();
@@ -47,8 +49,13 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
     const auto elapsed = arch::read_time() - begin;
     const auto sample = fs::take_pipe_sample();
     const auto ticks = sample.end > sample.begin ? sample.end - sample.begin : 0;
-    lib::kprintf("[abi-perf] %s total=%lu bytes=%lu writes=%lu reads=%lu blocked=%lu peak=%lu transfer=%lu\n", name,
-                 elapsed, sample.bytes, sample.writes, sample.reads, sample.blocked, sample.peak, ticks);
+    const auto usage = linux_abi::take_pipe_usage();
+    KASSERT(!usage.active, "Linux pipe staging page leak");
+    lib::kprintf(
+        "[abi-perf] %s total=%lu bytes=%lu writes=%lu reads=%lu blocked=%lu peak=%lu transfer=%lu "
+        "wakeups=%lu all_writes=%lu pages=%lu allocations=%lu\n",
+        name, elapsed, sample.bytes, sample.writes, sample.reads, sample.blocked, sample.peak, ticks, sample.wakeups,
+        sample.total_writes, usage.peak, usage.allocations);
 #endif
 }
 }  // namespace

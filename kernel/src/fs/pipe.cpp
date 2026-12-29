@@ -45,9 +45,12 @@ struct PipeBuf {
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
         {
             sync::IrqLockGuard guard(g_sample_lock);
+            const auto total = g_sample.total_writes + this->sample.writes;
             if (this->sample.bytes > g_sample.bytes) {
                 g_sample = this->sample;
+                g_sample.wakeups = this->poll_wq.wakeups;
             }
+            g_sample.total_writes = total;
         }
 #endif
         if (this->data) {

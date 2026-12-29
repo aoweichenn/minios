@@ -57,7 +57,8 @@ void schedule_sleep();
 // 在 prepare_to_wait 后调用。事件与绝对 tick 截止时间任一到达即返回。
 // 复用当前任务的定时节点，返回前注销，调用者仍负责 finish_wait。
 void schedule_sleep_until(u64 deadline);
-void wake_up_task(Task* task);
+// 成功把睡眠任务变为就绪才返回 true。无分配，可能入队并发出跨核中断。
+bool wake_up_task(Task* task);
 [[noreturn]] void exit_current(i32 exit_code = 0);
 
 // Lost-wakeup-free condition wait (Linux wait_event() pattern)

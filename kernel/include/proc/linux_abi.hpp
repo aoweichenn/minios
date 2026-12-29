@@ -9,6 +9,18 @@ namespace proc::linux_abi {
 // 只接受已选择 Linux ABI 的当前用户任务。返回值是成功结果或负 errno。
 i64 dispatch(arch::trap::TrapFrame& frame);
 
+// 当前任务提交新映像或退出时归还管道写入页。未使用过管道时为空操作。
+void release_pipe_page();
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+struct PipePageUsage {
+    u64 active = 0;
+    u64 peak = 0;
+    u64 allocations = 0;
+};
+// 测试镜像单个用例前后调用，锁内取样，仅在所有页已归还时清空。
+[[nodiscard]] PipePageUsage take_pipe_usage();
+#endif
+
 // 当前任务退出前调用，不持有任务表锁。清零失败不影响退出，成功时唤醒一个等待者。
 void clear_tid(vaddr_t address);
 }  // namespace proc::linux_abi

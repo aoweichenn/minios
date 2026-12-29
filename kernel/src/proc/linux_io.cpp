@@ -44,12 +44,27 @@ const fs::FileOps MINIOS_PROC_LINUX_STDIN_OPS{};
 const fs::FileOps MINIOS_PROC_LINUX_STDOUT_OPS{.write = write_stdout};
 const fs::FileOps MINIOS_PROC_LINUX_STDERR_OPS{.write = write_stderr};
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+sync::IrqSpinLock g_usage_lock;
+PipePageUsage g_usage;
+#endif
+
 // 数据只写入本次请求的有效范围。页归当前线程独占，不随 fork 或 clone 复制。
 static_assert(fs::MINIOS_FS_PIPE_ATOMIC_BYTES == mm::MINIOS_MM_PAGE_SIZE_BYTES);
 u8* pipe_buffer() {
     auto& page = sched::current()->pipe_page;
     if (!page) {
         page = mm::buddy::alloc_kernel_pages(0, false);
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        if (page) {
+            sync::IrqLockGuard guard(g_usage_lock);
+            ++g_usage.allocations;
+            ++g_usage.active;
+            if (g_usage.active > g_usage.peak) {
+                g_usage.peak = g_usage.active;
+            }
+        }
+#endif
     }
     return page ? arch::direct_ptr<u8>(page) : nullptr;
 }
@@ -202,6 +217,30 @@ i64 pipe_input(fs::File& file, vaddr_t dst, usize count) {
 }
 
 }  // namespace
+
+void release_pipe_page() {
+    auto& page = sched::current()->pipe_page;
+    if (!page) {
+        return;
+    }
+    mm::buddy::free_pages(page);
+    page = 0;
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    sync::IrqLockGuard guard(g_usage_lock);
+    --g_usage.active;
+#endif
+}
+
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+PipePageUsage take_pipe_usage() {
+    sync::IrqLockGuard guard(g_usage_lock);
+    const auto result = g_usage;
+    if (!g_usage.active) {
+        g_usage = {};
+    }
+    return result;
+}
+#endif
 
 fs::FdTable* standard_files() {
     lib::ScopedOwner<fs::FdTable> files(new fs::FdTable());

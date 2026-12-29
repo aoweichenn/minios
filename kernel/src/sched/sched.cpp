@@ -319,6 +319,20 @@ void WaitQueueHead::remove(WaitEntry* entry) {
     entry->link.unlink();
 }
 
+// 在队列锁内先摘除等待项再唤醒，返回后不再访问等待者的内核栈。
+static void wake_waiter(WaitQueueHead& queue, WaitEntry& entry) {
+    entry.link.unlink();
+    const auto changed = wake_up_task(entry.task);
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    if (changed) {
+        ++queue.wakeups;
+    }
+#else
+    (void)queue;
+    (void)changed;
+#endif
+}
+
 void WaitQueueHead::wake_one(u32 events) {
     sync::IrqLockGuard guard(this->lock);
     if (this->waiters.empty()) {
@@ -329,8 +343,7 @@ void WaitQueueHead::wake_one(u32 events) {
         entry->callback(entry, events);
         return;
     }
-    entry->link.unlink();
-    wake_up_task(entry->task);
+    wake_waiter(*this, *entry);
 }
 
 void WaitQueueHead::wake_all(u32 events) {
@@ -343,8 +356,7 @@ void WaitQueueHead::wake_all(u32 events) {
         if (entry->callback != nullptr) {
             entry->callback(entry, events);
         } else {
-            entry->link.unlink();
-            wake_up_task(entry->task);
+            wake_waiter(*this, *entry);
         }
     }
 }
@@ -847,15 +859,15 @@ void schedule_sleep_until(u64 deadline) {
     }
 }
 
-void wake_up_task(Task* task) {
+bool wake_up_task(Task* task) {
     if (!task) {
-        return;
+        return false;
     }
     bool should_enqueue = false;
     {
         sync::IrqLockGuard sg(task->state_lock);
         if (task->state != TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
-            return;
+            return false;
         }
         task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
         // If `task` is still on a CPU (hasn't finished context switching out
@@ -883,6 +895,7 @@ void wake_up_task(Task* task) {
             arch::smp::send_ipi(target);
         }
     }
+    return true;
 }
 
 [[noreturn]] void exit_current(i32 exit_code) {
@@ -894,10 +907,7 @@ void wake_up_task(Task* task) {
         if (self->clear_child_tid) {
             proc::linux_abi::clear_tid(self->clear_child_tid);
         }
-        if (self->pipe_page) {
-            mm::buddy::free_pages(self->pipe_page);
-            self->pipe_page = 0;
-        }
+        proc::linux_abi::release_pipe_page();
         auto& leader = self->group_leader();
         const auto members = leader.active_members.fetch_sub(1);
         if (members == 1) {

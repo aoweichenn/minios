@@ -166,6 +166,9 @@ struct WaitEntry {
 struct WaitQueueHead {
     sync::IrqSpinLock lock;
     lib::ListHead waiters;
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    u64 wakeups = 0;  // 队列锁内统计睡眠到就绪的转换，排除事件回调。
+#endif
 
     void init() { this->waiters.init(); }
     void add(WaitEntry* entry);

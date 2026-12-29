@@ -68,6 +68,13 @@ def check_pipe_samples(text, log):
         if line.startswith("[abi-perf] "):
             _, key, *fields = line.split()
             samples[key] = {k: int(v) for k, v in (field.split("=") for field in fields)}
+    for name, allocations, writes in (("short", 1, 1), ("bulk", 1, 2048),
+                                      ("records", 8, 2 * 48 * 5), ("pipeline", 2, 3)):
+        sample = samples.get(name, {})
+        if (sample.get("allocations"), sample.get("all_writes")) != (allocations, writes):
+            raise RuntimeError(f"{name} 暂存分配或全部管道提交次数异常 {sample}，见 {log}")
+        if not 1 <= sample["pages"] <= min(allocations, 2):
+            raise RuntimeError(f"{name} 在用暂存页峰值异常 {sample}，见 {log}")
     # records 每种尺寸有 2 × 48 条，最大的是 4097 字节，恰好需要两次后端提交。
     for name, size, writes in (("short", 1024, 1), ("bulk", 8 << 20, 2048),
                                ("records", 2 * 48 * 4097, 2 * 48 * 2), ("pipeline", 13, 1)):

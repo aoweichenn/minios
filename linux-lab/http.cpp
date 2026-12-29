@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <netinet/in.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
@@ -50,7 +51,7 @@ char payload(size_t offset) {
     return static_cast<char>('A' + offset % 26);
 }
 
-int32_t client(sockaddr_in address) {
+int32_t client(sockaddr_in address, int32_t pause_fd) {
     const auto fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return 10;
@@ -66,6 +67,13 @@ int32_t client(sockaddr_in address) {
     const auto end = shutdown(fd, SHUT_WR);
     if (end < 0) {
         return 13;
+    }
+    if (pause_fd >= 0) {
+        char token = 0;
+        const auto bytes = read(pause_fd, &token, 1);
+        if (bytes != 1) {
+            return 25;
+        }
     }
     const auto fault = recv(fd, reinterpret_cast<void*>(1), 1, 0);
     if (fault != -1 || errno != EFAULT) {
@@ -170,10 +178,24 @@ bool enable_reuse(int32_t fd) {
 // 占用一个未 listen 的端口，避免依赖系统已有服务或选用固定端口。
 bool refused(sockaddr_in address) {
     const auto fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    const auto result = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-    if (result != -1 || errno != EINPROGRESS) {
+    const auto attempt = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    if (attempt != -1 || errno != EINPROGRESS) {
         return false;
     }
+    const auto ep = epoll_create1(EPOLL_CLOEXEC);
+    epoll_event watch{};
+    watch.events = EPOLLOUT;
+    watch.data.fd = fd;
+    const auto added = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch);
+    if (added) {
+        return false;
+    }
+    epoll_event result{};
+    const auto ready = epoll_wait(ep, &result, 1, -1);
+    if (ready != 1 || !(result.events & EPOLLERR)) {
+        return false;
+    }
+    close(ep);
     int32_t error = 0;
     socklen_t len = sizeof(error);
     const auto loaded = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len);
@@ -185,11 +207,52 @@ bool refused(sockaddr_in address) {
     return !second && !error;
 }
 
+bool check_events(int32_t fd) {
+    const auto ep = epoll_create1(EPOLL_CLOEXEC);
+    epoll_event watch{};
+    watch.events = EPOLLIN;
+    watch.data.u64 = 35;
+    const auto added = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch);
+    if (added) {
+        return false;
+    }
+    const auto duplicate = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch);
+    if (duplicate != -1 || errno != EEXIST) {
+        return false;
+    }
+    epoll_event event{};
+    const auto empty = epoll_wait(ep, &event, 1, 0);
+    if (empty) {
+        return false;
+    }
+    watch.events = EPOLLOUT;
+    watch.data.u64 = 0x1234567887654321ULL;
+    const auto modified = epoll_ctl(ep, EPOLL_CTL_MOD, fd, &watch);
+    if (modified) {
+        return false;
+    }
+    const auto ready = epoll_wait(ep, &event, 1, 0);
+    if (ready != 1 || event.data.u64 != watch.data.u64) {
+        return false;
+    }
+    const auto removed = epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+    if (removed) {
+        return false;
+    }
+    const auto again = epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
+    close(ep);
+    return again == -1 && errno == ENOENT;
+}
+
 bool datagram() {
     const auto fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_UDP);
     sockaddr_in address{};
     const auto ok = bind_local(fd, address);
     if (!ok) {
+        return false;
+    }
+    const auto events = check_events(fd);
+    if (!events) {
         return false;
     }
     char bytes[8];
@@ -291,6 +354,91 @@ int32_t routes() {
     return written == static_cast<ssize_t>(strlen(MINIOS_LAB_ROUTES_SUCCESS_LINE)) ? 0 : 6;
 }
 
+int32_t join_child(pid_t pid) {
+    int32_t status = 0;
+    const auto reaped = waitpid(pid, &status, 0);
+    if (reaped != pid || !WIFEXITED(status)) {
+        return 8;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t serve(int32_t listener, sockaddr_in address) {
+    int32_t gate[2];
+    const auto made = pipe(gate);
+    if (made) {
+        return 26;
+    }
+    const auto ep = epoll_create1(EPOLL_CLOEXEC);
+    epoll_event watch{};
+    watch.events = EPOLLIN;
+    watch.data.fd = listener;
+    const auto added = epoll_ctl(ep, EPOLL_CTL_ADD, listener, &watch);
+    if (added) {
+        return 27;
+    }
+    // 第一位客户端先连入，等其他客户端全部读完才读取。响应长度超过一个接收窗口。
+    pid_t children[MINIOS_LAB_HTTP_CLIENT_COUNT]{};
+    pid_t handlers[MINIOS_LAB_HTTP_CLIENT_COUNT]{};
+    for (size_t i = 0; i < MINIOS_LAB_HTTP_CLIENT_COUNT; ++i) {
+        children[i] = fork();
+        if (children[i] < 0) {
+            return 5;
+        }
+        if (!children[i]) {
+            close(ep);
+            close(listener);
+            close(gate[1]);
+            _exit(client(address, i ? -1 : gate[0]));
+        }
+        epoll_event event{};
+        const auto ready = epoll_wait(ep, &event, 1, -1);
+        if (ready != 1 || event.data.fd != listener) {
+            return 28;
+        }
+        sockaddr_in peer{};
+        socklen_t len = sizeof(peer);
+        const auto stream = accept4(listener, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
+        if (stream < 0) {
+            return 6;
+        }
+        handlers[i] = fork();
+        if (handlers[i] < 0) {
+            return 29;
+        }
+        if (!handlers[i]) {
+            close(ep);
+            close(listener);
+            close(gate[1]);
+            const auto ok = respond(stream, peer);
+            close(stream);
+            _exit(ok ? 0 : 7);
+        }
+        close(stream);
+    }
+    close(ep);
+    close(listener);
+    close(gate[0]);
+    for (size_t i = MINIOS_LAB_HTTP_CLIENT_COUNT; i > 0; --i) {
+        if (i == 1) {
+            const auto sent = write(gate[1], "x", 1);
+            close(gate[1]);
+            if (sent != 1) {
+                return 30;
+            }
+        }
+        const auto result = join_child(children[i - 1]);
+        if (result) {
+            return result;
+        }
+        const auto handler = join_child(handlers[i - 1]);
+        if (handler) {
+            return handler;
+        }
+    }
+    return 0;
+}
+
 int32_t run() {
     constexpr size_t MINIOS_LAB_HTTP_BACKGROUND_SOCKETS = 128;
     int32_t idle[MINIOS_LAB_HTTP_BACKGROUND_SOCKETS];
@@ -344,40 +492,9 @@ int32_t run() {
     if (bad != -1 || errno != EFAULT) {
         return 20;
     }
-    pid_t children[MINIOS_LAB_HTTP_CLIENT_COUNT];
-    for (auto& pid : children) {
-        pid = fork();
-        if (pid < 0) {
-            return 5;
-        }
-        if (!pid) {
-            close(fd);
-            _exit(client(address));
-        }
-    }
-    for (size_t i = 0; i < MINIOS_LAB_HTTP_CLIENT_COUNT; ++i) {
-        sockaddr_in peer{};
-        socklen_t len = sizeof(peer);
-        const auto stream = accept4(fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
-        if (stream < 0) {
-            return 6;
-        }
-        const auto ok = respond(stream, peer);
-        close(stream);
-        if (!ok) {
-            return 7;
-        }
-    }
-    close(fd);
-    for (const auto pid : children) {
-        int32_t status = 0;
-        const auto reaped = waitpid(pid, &status, 0);
-        if (reaped != pid || !WIFEXITED(status)) {
-            return 8;
-        }
-        if (WEXITSTATUS(status)) {
-            return WEXITSTATUS(status);
-        }
+    const auto served = serve(fd, address);
+    if (served) {
+        return served;
     }
     for (const auto socket : idle) {
         close(socket);

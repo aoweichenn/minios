@@ -332,6 +332,17 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         return detail::socket_call(frame);
     }
     switch (nr) {
+        case detail::MINIOS_PROC_LINUX_EPOLL_CREATE_NUMBER: {
+            return detail::epoll_create(a);
+        }
+        case detail::MINIOS_PROC_LINUX_EPOLL_CTL_NUMBER: {
+            return detail::epoll_ctl(a, static_cast<i32>(b), c, d);
+        }
+        case detail::MINIOS_PROC_LINUX_EPOLL_WAIT_NUMBER: {
+            const auto mask = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
+            const auto size = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
+            return detail::epoll_wait(a, b, static_cast<i32>(c), static_cast<i32>(d), mask, size);
+        }
         case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
             return detail::create_pipe(*task->fd_table, a, b);
         }

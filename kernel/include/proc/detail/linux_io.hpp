@@ -19,6 +19,16 @@ constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
 
 namespace detail {
 constexpr usize MINIOS_PROC_LINUX_IOV_LIMIT = 1024;
+constexpr u64 MINIOS_PROC_LINUX_EPOLL_CREATE_NUMBER = 20;
+constexpr u64 MINIOS_PROC_LINUX_EPOLL_CTL_NUMBER = 21;
+constexpr u64 MINIOS_PROC_LINUX_EPOLL_WAIT_NUMBER = 22;
+
+// 当前任务持有文件引用，不跨等待持有表锁。仅创建和注册会分配，单次返回至多一批。
+// pwait 临时切换信号掩码，失败返回负 errno。
+[[nodiscard]] i64 epoll_create(u64 flags);
+[[nodiscard]] i64 epoll_ctl(u64 epfd, i32 op, u64 target, vaddr_t event);
+[[nodiscard]] i64 epoll_wait(u64 epfd, vaddr_t dst, i32 count, i32 timeout_ms, vaddr_t mask, usize bytes);
+
 struct IoVec {
     u64 base;
     u64 length;

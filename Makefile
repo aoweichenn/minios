@@ -127,7 +127,7 @@ test: test-p3
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-contracts check-constants test-host compdb
+test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 .PHONY: test-boot
@@ -140,6 +140,10 @@ test-dtb: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
 
 .PHONY: test-host check-headers check-constants check-contracts
+.PHONY: check-flow
+check-flow:
+	@$(PYTHON) scripts/check_flow.py
+
 check-constants:
 	@$(PYTHON) scripts/check_constants.py
 
@@ -193,6 +197,7 @@ help:
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"
+	@echo "make check-flow - check branch and loop conditions"
 	@echo "make check-constants - validate constant names"
 	@echo "make check-layers / check-headers / check-contracts / compdb / tidy / check-format / format / test-host"
 

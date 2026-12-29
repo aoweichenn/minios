@@ -105,6 +105,15 @@ def run(kernel, timeout_sec, phases):
         print(f"[TEST] Lesson {MINIOS_TEST_COURSE_LESSON_ID:02} Phase {phases} boot 1", flush=True)
         if not boot(command, timeout_sec, checks):
             return False
+        if 7 in phases:
+            modern_disk = Path(directory) / "modern.img"
+            create_disk(modern_disk)
+            modern = qemu_command(kernel, modern_disk)
+            modern.extend(["-global", "virtio-mmio.force-legacy=false"])
+            modern_checks = checks + [("Found VirtIO-MMIO v2", "modern block device"),
+                                      ("Found VirtIO-Net v2", "modern network device")]
+            if not boot(modern, timeout_sec, modern_checks):
+                return False
         if reboot_checks:
             print("[TEST] boot 2 使用第一次启动写入的磁盘", flush=True)
             verify_recovery = prepare_recovery(disk, command, timeout_sec) if prepare_recovery else None

@@ -419,9 +419,11 @@ bool init() {
         (void)mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DEV_FEATURES_OFFSET);
         mmio32(MINIOS_DRIVERS_VIRTIO_BLK_DRV_FEATURES_OFFSET) = 0;  // Request simplest baseline feature set
 
-        if (g_version == 2) {
-            status |= MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OK_MASK;
-            mmio32(MINIOS_DRIVERS_VIRTIO_BLK_STATUS_OFFSET) = status;
+        if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
+            const auto accepted = virtio::negotiate_modern(mmio32, status);
+            if (!accepted) {
+                return false;
+            }
         }
 
         alloc_virtqueue_and_dma();

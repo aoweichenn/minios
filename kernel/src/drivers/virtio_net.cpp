@@ -46,7 +46,6 @@ constexpr u32 MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK = 1U << 5;
 constexpr u32 MINIOS_DRIVERS_VIRTIO_NET_ACK_MASK = 1U;
 constexpr u32 MINIOS_DRIVERS_VIRTIO_NET_DRIVER_MASK = 2U;
 constexpr u32 MINIOS_DRIVERS_VIRTIO_NET_DRIVER_OK_MASK = 4U;
-constexpr u32 MINIOS_DRIVERS_VIRTIO_NET_FEATURES_OK_MASK = 8U;
 
 constexpr u16 MINIOS_DRIVERS_VIRTIO_NET_WRITE_MASK = 2U;
 constexpr u16 MINIOS_DRIVERS_VIRTIO_NET_NO_INTERRUPT_MASK = 1U;  // Linux NAPI: suppress device IRQs during poll!
@@ -182,9 +181,11 @@ bool init() {
     u32 drv_feat = dev_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK;
     mmio32(MINIOS_DRIVERS_VIRTIO_NET_DRV_FEATURES_OFFSET) = drv_feat;
 
-    if (g_version == 2) {
-        status |= MINIOS_DRIVERS_VIRTIO_NET_FEATURES_OK_MASK;
-        mmio32(MINIOS_DRIVERS_VIRTIO_NET_STATUS_OFFSET) = status;
+    if (g_version == virtio::MINIOS_DRIVERS_VIRTIO_MODERN_VERSION) {
+        const auto accepted = virtio::negotiate_modern(mmio32, status);
+        if (!accepted) {
+            return false;
+        }
     }
 
     if (drv_feat & MINIOS_DRIVERS_VIRTIO_NET_MAC_MASK) {

@@ -46,11 +46,18 @@ struct DirEntryInfo {
     u64 size;
 };
 
+// inode 为借用指针。仅成功且指针为空时，VFS 才能缓存名字不存在的结果。
+struct LookupResult {
+    Inode* inode = nullptr;
+    bool failed = false;
+};
+
 struct InodeOps {
-    Inode* (*lookup)(Inode* dir, const char* name) = nullptr;
+    LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
     Inode* (*create)(Inode* dir, const char* name) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
-    bool (*unlink)(Inode* dir, const char* name) = nullptr;
+    // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
+    bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     bool (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
     usize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries) = nullptr;
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
@@ -102,6 +109,7 @@ struct Dentry {
     lib::Atomic<Inode*> inode{nullptr};         // nullptr => Negative Dentry!
     lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
     sync::SeqLock d_seq;
+    sync::IrqSpinLock lifetime_lock;  // 串行化打开取引用和删除最后一个名字。
     lib::ListHead hash_link{};
     lib::ListHead sibling_link{};
     lib::ListHead children{};

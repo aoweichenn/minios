@@ -57,20 +57,20 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     return ino;
 }
 
-Inode* tmp_lookup(Inode* dir, const char* name) {
+LookupResult tmp_lookup(Inode* dir, const char* name) {
     auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard g(d->lock);
     for (lib::ListHead* cur = d->entries.next; cur != &d->entries; cur = cur->next) {
         TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
         if (strcmp(e->name, name) == 0) {
-            return e->inode;
+            return {e->inode};
         }
     }
-    return nullptr;
+    return {};
 }
 
 Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
-    if (tmp_lookup(dir, name) != nullptr) {
+    if (tmp_lookup(dir, name).inode != nullptr) {
         return nullptr;
     }
     Inode* child = make_tmp_inode(dir->sb, type);
@@ -94,7 +94,7 @@ Inode* tmp_mkdir(Inode* dir, const char* name) {
 }
 
 bool tmp_link(Inode* dir, const char* name, Inode* target) {
-    if (tmp_lookup(dir, name) != nullptr) {
+    if (tmp_lookup(dir, name).inode != nullptr) {
         return false;
     }
     auto* ent = new TmpDirEntry();
@@ -109,7 +109,7 @@ bool tmp_link(Inode* dir, const char* name, Inode* target) {
     return true;
 }
 
-bool tmp_unlink(Inode* dir, const char* name) {
+bool tmp_unlink(Inode* dir, const char* name, Inode* target) {
     auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
     TmpDirEntry* found = nullptr;
     {
@@ -117,6 +117,16 @@ bool tmp_unlink(Inode* dir, const char* name) {
         for (lib::ListHead* cur = d->entries.next; cur != &d->entries; cur = cur->next) {
             TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
             if (strcmp(e->name, name) == 0) {
+                if (e->inode != target) {
+                    return false;
+                }
+                if (target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+                    auto* const child = static_cast<TmpInodeData*>(target->fs_priv);
+                    sync::IrqLockGuard guard(child->lock);
+                    if (!child->entries.empty()) {
+                        return false;
+                    }
+                }
                 e->link.unlink();
                 found = e;
                 break;

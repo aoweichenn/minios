@@ -142,6 +142,17 @@ void check_address_alias() {
     lib::kprintf("[phase2] Sv39 W^X & dynamic VA/PA mapping: PASS\n");
 }
 
+void check_heap_limits() {
+    constexpr usize MINIOS_TEST_HEAP_MAX_BYTES = MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_MM_BUDDY_MAX_ORDER;
+    constexpr usize MINIOS_TEST_HEAP_WRAPPED_BYTES = ~usize{0};
+    const auto before = buddy::stats().free_pages;
+    const auto* oversized = slub::kmalloc(MINIOS_TEST_HEAP_MAX_BYTES + 1);
+    KASSERT(oversized == nullptr, "oversized allocation accepted");
+    const auto* wrapped = slub::kmalloc(MINIOS_TEST_HEAP_WRAPPED_BYTES);
+    KASSERT(wrapped == nullptr, "wrapped allocation accepted");
+    KASSERT(buddy::stats().free_pages == before, "rejected allocation took pages");
+}
+
 void check_heap() {
     // 指针表用静态存储，避免挤占启动栈。测试由引导核串行执行。
     static void* objects[MINIOS_TEST_SLUB_ALLOCATION_COUNT]{};
@@ -173,6 +184,7 @@ void check_memory() {
     check_high_ram();
     check_user_tables();
     check_address_alias();
+    check_heap_limits();
     check_heap();
 }
 }  // namespace tests

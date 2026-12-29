@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
@@ -17,6 +18,18 @@ extern char __rodata_start[];
 namespace tests {
 namespace {
 using namespace mm;
+
+// 让编译器直接检查调用方能用的操作，测试无需执行或分配内存。
+template<typename T>
+concept CanIncrement = requires(lib::Atomic<T>& value, T delta) { value.fetch_add(delta); };
+
+static_assert(CanIncrement<u64>);
+static_assert(!CanIncrement<bool>);
+static_assert(!CanIncrement<Page*>);
+static_assert(lib::AtomicValue<void (*)()>);
+static_assert(!lib::AtomicValue<Range>);
+static_assert(!lib::AtomicValue<float>);
+
 constexpr usize MINIOS_TEST_BUDDY_MAX_ORDER = 6;
 constexpr u8 MINIOS_TEST_BUDDY_DIRTY_PATTERN = 0xA0;
 constexpr u64 MINIOS_TEST_SV39_HIGH_PATTERN = 0xfeed0123456789abULL;

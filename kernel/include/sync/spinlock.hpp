@@ -68,7 +68,7 @@ private:
 };
 
 // RAII lock guard for TicketSpinLock
-class SpinLockGuard {
+class [[nodiscard("bind the guard to a local variable")]] SpinLockGuard {
 public:
     explicit SpinLockGuard(TicketSpinLock& lock) : lock_(lock) { this->lock_.lock(); }
     ~SpinLockGuard() { this->lock_.unlock(); }
@@ -80,7 +80,7 @@ private:
 };
 
 // RAII lock guard for IrqSpinLock
-class IrqLockGuard {
+class [[nodiscard("bind the guard to a local variable")]] IrqLockGuard {
 public:
     explicit IrqLockGuard(IrqSpinLock& lock) : lock_(lock), was_enabled_(this->lock_.lock_irqsave()) {}
     ~IrqLockGuard() { this->lock_.unlock_irqrestore(this->was_enabled_); }

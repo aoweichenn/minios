@@ -41,7 +41,8 @@ static void measure_vmas(usize count) {
         KASSERT(area && area->start == va, "VMA lookup");
     }
     const auto release = arch::read_time();
-    KASSERT(mm::mm_munmap(space, base, count * MINIOS_MM_VMA_STRIDE_BYTES) && space->vmas.empty(), "VMA unmap");
+    KASSERT(mm::mm_munmap(space, base, count * MINIOS_MM_VMA_STRIDE_BYTES), "VMA unmap");
+    KASSERT(space->vmas.empty(), "VMA unmap");
     const auto end = arch::read_time();
     mm::mm_destroy(space);
     lib::kprintf("[vma-bench] n=%lu insert=%lu lookup1024=%lu release=%lu ticks\n", count, lookup - begin,
@@ -61,8 +62,8 @@ void check_process() {
     auto* const space = mm::mm_create();
     KASSERT(space, "missing sparse test address space");
     const auto base = mm::mm_mmap_anon(space, 0, MINIOS_PROC_TEST_SPARSE_BYTES, MINIOS_PROC_TEST_RW_MASK);
-    KASSERT(base == mm::MINIOS_MM_USER_MMAP_BASE && !mm::mm_mmap_anon(space, base, 1, MINIOS_PROC_TEST_RW_MASK),
-            "VMA overlap");
+    KASSERT(base == mm::MINIOS_MM_USER_MMAP_BASE, "VMA overlap");
+    KASSERT(!mm::mm_mmap_anon(space, base, 1, MINIOS_PROC_TEST_RW_MASK), "VMA overlap");
     const auto end = base + MINIOS_PROC_TEST_SPARSE_BYTES;
     KASSERT(mm::sv39::next_populated(space->page_table, base, end) == end, "eager allocation");
     const vaddr_t probes[] = {base, base + MINIOS_PROC_TEST_SPARSE_BYTES / 2, end - mm::MINIOS_MM_PAGE_SIZE_BYTES};
@@ -71,8 +72,10 @@ void check_process() {
         KASSERT(mm::do_page_fault(space, probes[i], arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE), "sparse write");
         KASSERT(mm::sv39::translate(space->page_table, probes[i], pages[i]), "missing sparse page");
     }
-    KASSERT(space->demand_faults == 3 && pages[0] != pages[1] && pages[1] != pages[2] && pages[0] != pages[2],
-            "expected three independent data pages");
+    KASSERT(space->demand_faults == 3, "expected three independent data pages");
+    KASSERT(pages[0] != pages[1], "expected three independent data pages");
+    KASSERT(pages[1] != pages[2], "expected three independent data pages");
+    KASSERT(pages[0] != pages[2], "expected three independent data pages");
     KASSERT(mm::mm_munmap(space, probes[1], mm::MINIOS_MM_PAGE_SIZE_BYTES), "partial munmap");
     KASSERT(!mm::do_page_fault(space, probes[1], arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "hole repopulated");
     KASSERT(mm::mm_mmap_anon(space, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_PROC_TEST_RW_MASK) == probes[1],

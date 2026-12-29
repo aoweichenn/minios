@@ -53,17 +53,18 @@ class PathTests(unittest.TestCase):
 
 MINIOS_TEST_COMMAND_DRIVER_SOURCE = r"""
 #include <abi/command.hpp>
+#include <abi/number.hpp>
 #include <cstdio>
 
 int main(int argc, char** argv) {
     if (argc != 3) {return 2;}
     if (argv[1][0] == 'n') {
-        std::printf("%d", command::parse_uint(argv[2], -1));
+        std::printf("%d", numbers::parse_uint(argv[2], -1));
         return 0;
     }
     if (argv[1][0] == 'i') {
         uint32_t address = 7;
-        const auto valid = command::parse_ipv4(argv[2], address);
+        const auto valid = numbers::parse_ipv4(argv[2], address);
         std::printf("%d/%u", valid, address);
         return 0;
     }

@@ -1,5 +1,7 @@
 # minios · 第 12 课
 
+[工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
+
 中断驱动串口与现代 Linux 终端交互体验（PLIC UART0 RX 环 + ANSI 行编辑）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。

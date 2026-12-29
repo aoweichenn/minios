@@ -104,7 +104,9 @@ CXX_SRCS := \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
-	kernel/src/net/dns_http.cpp \
+	kernel/src/net/dns.cpp \
+	kernel/src/net/dns_wire.cpp \
+	kernel/src/net/http.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
 	shared/src/command.cpp \
@@ -163,7 +165,7 @@ $(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp 
 
 # phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
-$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
+$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp shared/include/abi/number.hpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
 $(BUILD_DIR)/user_hello.elf: user/src/hello.cpp
 $(BUILD_DIR)/user_crash.elf: user/src/crash.cpp
 $(USER_ELFS): $(BUILD_DIR)/user_%.elf: $(BUILD_DIR)/user_runtime.o user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp user/src/user.ld Makefile
@@ -317,7 +319,7 @@ format:
 
 # 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
-	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o) $(BUILD_DIR)/user_runtime.o $(BUILD_DIR)/user_path.o
+	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o) $(BUILD_DIR)/user_runtime.o $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
 ifeq ($(INTERACTIVE),0)
 	@$(MAKE) clean INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
 endif

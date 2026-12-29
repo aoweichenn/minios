@@ -33,6 +33,9 @@ bool append_component(const char* start, uint64_t length, char* out, uint64_t& u
 }  // namespace
 
 bool normalize(const char* cwd, const char* input, char* out, uint64_t capacity) {
+    if (!out || capacity == 0) {
+        return false;
+    }
     out[0] = '\0';
     if (capacity < abi::MINIOS_ABI_FILE_PATH_BYTES) {
         return false;
@@ -41,8 +44,12 @@ bool normalize(const char* cwd, const char* input, char* out, uint64_t capacity)
     out[0] = '/';
     const char* p = input ? input : "";
     if (*p != '/') {
+        if (!cwd || cwd[0] != '/') {
+            out[0] = '\0';
+            return false;
+        }
         for (; cwd[used] != '\0'; ++used) {
-            if (used + 1 >= capacity) {
+            if (used + 1 >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
                 out[0] = '\0';
                 return false;
             }

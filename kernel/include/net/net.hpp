@@ -52,7 +52,4 @@ void sock_close(fs::File* sock_file);
 void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb);
 void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb);
 
-// Phase 7 full protocol stack verification suite (ARP/ICMP ping + UDP + TCP 3-way/data/4-way)
-void run_phase7_selftests();
-
 }  // namespace net

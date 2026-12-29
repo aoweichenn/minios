@@ -204,7 +204,4 @@ Superblock* create_procfs();
 Superblock* create_minifs(bool format_if_needed = true);
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path);
 
-// Phase 6 comprehensive VFS + Page Cache + minifs + WAL + RCU-walk + OverlayFS test suite
-void run_phase6_selftests();
-
 }  // namespace fs

@@ -14,8 +14,8 @@
 #include <mm/dtb.hpp>
 #include <mm/mm.hpp>
 #include <net/net.hpp>
-#include <proc/syscall.hpp>
 #include <sched/sched.hpp>
+#include <tests/boot.hpp>
 #include <tests/interrupts.hpp>
 #include <tests/memory.hpp>
 
@@ -74,20 +74,24 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #endif
 
     arch::smp::init(hardware.cpu_count, hartid);
-    arch::smp::run_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_smp();
+#endif
 
     sched::init();
-    sched::run_selftests();
-
-    proc::syscall::run_phase5_selftest();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_scheduler();
+    tests::check_process();
+#endif
 
     fs::init();
-    fs::run_phase6_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_filesystems();
+#endif
 
     net::init();
-    net::run_phase7_selftests();
-
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_network();
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
 #else
     lib::kprintf("\n[minios] Startup probes disabled. Shutting down via OpenSBI SRST...\n");

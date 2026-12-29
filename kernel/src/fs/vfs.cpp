@@ -106,8 +106,7 @@ void dcache_drop(Dentry* d) {
     if (!d) {
         return;
     }
-    // Keep the dentry as a negative cache entry so recreating the same name
-    // reuses it instead of leaking a new Dentry on every unlink/create cycle.
+    // 删除后保留负目录项，同名重建可以复用它。
     sync::SeqWriteGuard sw(d->d_seq);
     d->inode.store(nullptr, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
@@ -237,14 +236,13 @@ void inode_get_ref(Inode* inode) {
     }
 }
 
-// The initial reference represents namespace membership; open files hold one
-// more each. Only the final reference synchronizes with RCU readers and destroys
-// the inode, so open files may safely outlive their directory entry.
+// 目录树持有初始引用，每个打开文件额外持有一个。最后一次释放要等待 RCU 读者退出。
 void inode_put_ref(Inode* inode) {
     if (!inode) {
         return;
     }
-    if (inode->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) != 1) {
+    const auto previous = inode->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous != 1) {
         return;
     }
     if (inode->nlink != 0) {
@@ -417,7 +415,8 @@ void file_put(File* f) {
     if (!f) {
         return;
     }
-    if (f->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) == 1) {
+    const auto previous = f->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
         if (f->fops && f->fops->close) {
             f->fops->close(f);
         }
@@ -578,7 +577,8 @@ bool unlink(const char* path) {
     }
 
     inode_get_ref(target);
-    if (!dir->iops->unlink(dir, name)) {
+    const auto removed = dir->iops->unlink(dir, name);
+    if (!removed) {
         inode_put_ref(target);
         return false;
     }

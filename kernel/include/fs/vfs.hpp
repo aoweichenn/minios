@@ -1,6 +1,7 @@
 #pragma once
 
 #include <abi/limits.hpp>
+#include <abi/stat.hpp>
 #include <fs/page_cache.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
@@ -208,17 +209,7 @@ Superblock* create_procfs();
 Superblock* create_minifs(bool format_if_needed = true);
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path);
 
-struct MiniFsStats {
-    u32 version;
-    u32 num_groups;
-    u32 inodes_per_group;
-    u64 total_blocks;
-    u64 free_blocks;
-    u64 total_inodes;
-    u64 free_inodes;
-    u64 ext_coalesces;
-    u64 ext_tree_splits;
-};
+using MiniFsStats = abi::UserMiniFsStats;
 bool get_minifs_stats(MiniFsStats& out);
 
 }  // namespace fs

@@ -1,52 +1,53 @@
 #pragma once
-
 #include <stddef.h>
 #include <stdint.h>
 
 #include <abi/dirent.hpp>
+#include <abi/stat.hpp>
+#include <abi/syscall.hpp>
 
 namespace user {
 
-// Syscall numbers (MUST match kernel/include/proc/syscall.hpp)
-constexpr uint64_t MINIOS_USER_SYSCALL_WRITE_NUMBER = 1;
-constexpr uint64_t MINIOS_USER_SYSCALL_READ_NUMBER = 2;
-constexpr uint64_t MINIOS_USER_SYSCALL_EXIT_NUMBER = 3;
-constexpr uint64_t MINIOS_USER_SYSCALL_YIELD_NUMBER = 4;
-constexpr uint64_t MINIOS_USER_SYSCALL_GETPID_NUMBER = 5;
-constexpr uint64_t MINIOS_USER_SYSCALL_FORK_NUMBER = 6;
-constexpr uint64_t MINIOS_USER_SYSCALL_WAIT_NUMBER = 7;
-constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_NUMBER = 8;
-constexpr uint64_t MINIOS_USER_SYSCALL_MUNMAP_NUMBER = 9;
-constexpr uint64_t MINIOS_USER_SYSCALL_SLEEP_NUMBER = 10;
-constexpr uint64_t MINIOS_USER_SYSCALL_GETC_NB_NUMBER = 11;
-constexpr uint64_t MINIOS_USER_SYSCALL_OPEN_NUMBER = 12;
-constexpr uint64_t MINIOS_USER_SYSCALL_CLOSE_NUMBER = 13;
-constexpr uint64_t MINIOS_USER_SYSCALL_FSYNC_NUMBER = 14;
-constexpr uint64_t MINIOS_USER_SYSCALL_SEEK_NUMBER = 15;
-constexpr uint64_t MINIOS_USER_SYSCALL_STAT_NUMBER = 16;
-constexpr uint64_t MINIOS_USER_SYSCALL_MKDIR_NUMBER = 17;
-constexpr uint64_t MINIOS_USER_SYSCALL_UNLINK_NUMBER = 18;
-constexpr uint64_t MINIOS_USER_SYSCALL_READDIR_NUMBER = 19;
-constexpr uint64_t MINIOS_USER_SYSCALL_EXECVE_NUMBER = 20;
-constexpr uint64_t MINIOS_USER_SYSCALL_SYSINFO_NUMBER = 21;
-constexpr uint64_t MINIOS_USER_SYSCALL_MPROTECT_NUMBER = 22;
-constexpr uint64_t MINIOS_USER_SYSCALL_BRK_NUMBER = 23;
-constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_FILE_NUMBER = 24;
-constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_HUGE_NUMBER = 25;
+// 保留用户程序的接口名。调用号只在 abi/syscall.hpp 定义。
+constexpr uint64_t MINIOS_USER_SYSCALL_WRITE_NUMBER = abi::MINIOS_ABI_SYSCALL_WRITE_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_READ_NUMBER = abi::MINIOS_ABI_SYSCALL_READ_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_EXIT_NUMBER = abi::MINIOS_ABI_SYSCALL_EXIT_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_YIELD_NUMBER = abi::MINIOS_ABI_SYSCALL_YIELD_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_GETPID_NUMBER = abi::MINIOS_ABI_SYSCALL_GETPID_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_FORK_NUMBER = abi::MINIOS_ABI_SYSCALL_FORK_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_WAIT_NUMBER = abi::MINIOS_ABI_SYSCALL_WAIT_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_NUMBER = abi::MINIOS_ABI_SYSCALL_MMAP_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MUNMAP_NUMBER = abi::MINIOS_ABI_SYSCALL_MUNMAP_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_SLEEP_NUMBER = abi::MINIOS_ABI_SYSCALL_SLEEP_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_GETC_NB_NUMBER = abi::MINIOS_ABI_SYSCALL_GETC_NB_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_OPEN_NUMBER = abi::MINIOS_ABI_SYSCALL_OPEN_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_CLOSE_NUMBER = abi::MINIOS_ABI_SYSCALL_CLOSE_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_FSYNC_NUMBER = abi::MINIOS_ABI_SYSCALL_FSYNC_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_SEEK_NUMBER = abi::MINIOS_ABI_SYSCALL_SEEK_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_STAT_NUMBER = abi::MINIOS_ABI_SYSCALL_STAT_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MKDIR_NUMBER = abi::MINIOS_ABI_SYSCALL_MKDIR_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_UNLINK_NUMBER = abi::MINIOS_ABI_SYSCALL_UNLINK_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_READDIR_NUMBER = abi::MINIOS_ABI_SYSCALL_READDIR_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_EXECVE_NUMBER = abi::MINIOS_ABI_SYSCALL_EXECVE_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_SYSINFO_NUMBER = abi::MINIOS_ABI_SYSCALL_SYSINFO_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MPROTECT_NUMBER = abi::MINIOS_ABI_SYSCALL_MPROTECT_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_BRK_NUMBER = abi::MINIOS_ABI_SYSCALL_BRK_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_FILE_NUMBER = abi::MINIOS_ABI_SYSCALL_MMAP_FILE_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_MMAP_HUGE_NUMBER = abi::MINIOS_ABI_SYSCALL_MMAP_HUGE_NUMBER;
 
-constexpr uint64_t MINIOS_USER_SYSINFO_PS_OP = 0;
-constexpr uint64_t MINIOS_USER_SYSINFO_DF_OP = 1;
-constexpr uint64_t MINIOS_USER_SYSINFO_IFCONFIG_OP = 2;
-constexpr uint64_t MINIOS_USER_SYSINFO_ARP_OP = 3;
-constexpr uint64_t MINIOS_USER_SYSINFO_NETSTAT_OP = 4;
-constexpr uint64_t MINIOS_USER_SYSINFO_PING_OP = 5;
-constexpr uint64_t MINIOS_USER_SYSINFO_DNS_OP = 6;
-constexpr uint64_t MINIOS_USER_SYSINFO_HTTP_GET_OP = 7;
-constexpr uint64_t MINIOS_USER_SYSINFO_HTTPD_OP = 8;
-constexpr uint64_t MINIOS_USER_SYSINFO_BPF_GET_OP = 9;
-constexpr uint64_t MINIOS_USER_SYSINFO_UPTIME_OP = 10;
-constexpr uint64_t MINIOS_USER_SYSINFO_POWEROFF_OP = 11;
-constexpr uint64_t MINIOS_USER_SYSINFO_REBOOT_OP = 12;
+constexpr uint64_t MINIOS_USER_SYSINFO_PS_OP = abi::MINIOS_ABI_SYSINFO_PS_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_DF_OP = abi::MINIOS_ABI_SYSINFO_DF_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_IFCONFIG_OP = abi::MINIOS_ABI_SYSINFO_IFCONFIG_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_ARP_OP = abi::MINIOS_ABI_SYSINFO_ARP_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_NETSTAT_OP = abi::MINIOS_ABI_SYSINFO_NETSTAT_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_PING_OP = abi::MINIOS_ABI_SYSINFO_PING_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_DNS_OP = abi::MINIOS_ABI_SYSINFO_DNS_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_HTTP_GET_OP = abi::MINIOS_ABI_SYSINFO_HTTP_GET_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_HTTPD_OP = abi::MINIOS_ABI_SYSINFO_HTTPD_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_BPF_GET_OP = abi::MINIOS_ABI_SYSINFO_BPF_GET_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_UPTIME_OP = abi::MINIOS_ABI_SYSINFO_UPTIME_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_POWEROFF_OP = abi::MINIOS_ABI_SYSINFO_POWEROFF_OP;
+constexpr uint64_t MINIOS_USER_SYSINFO_REBOOT_OP = abi::MINIOS_ABI_SYSINFO_REBOOT_OP;
 
 constexpr uint32_t MINIOS_USER_PROT_READ_MASK = 1U << 0;
 constexpr uint32_t MINIOS_USER_PROT_WRITE_MASK = 1U << 1;
@@ -68,34 +69,13 @@ constexpr uint32_t MINIOS_USER_INODE_CHAR_TYPE = 3;
 constexpr uint32_t MINIOS_USER_INODE_PIPE_TYPE = 4;
 constexpr uint32_t MINIOS_USER_INODE_SOCKET_TYPE = 5;
 
-struct UserStat {
-    uint64_t ino;
-    uint64_t size;
-    uint32_t nlink;
-    uint32_t type;
-    char fs_type[16];
-};
+using UserStat = abi::UserStat;
 
 using UserDirEnt = abi::DirEntry;
 
-struct UserUptime {
-    uint64_t ticks;
-    uint32_t cpus;
-    uint32_t pad;
-    uint64_t tasks;
-};
+using UserUptime = abi::UserUptime;
 
-struct UserMiniFsStats {
-    uint32_t version;
-    uint32_t num_groups;
-    uint32_t inodes_per_group;
-    uint64_t total_blocks;
-    uint64_t free_blocks;
-    uint64_t total_inodes;
-    uint64_t free_inodes;
-    uint64_t ext_coalesces;
-    uint64_t ext_tree_splits;
-};
+using UserMiniFsStats = abi::UserMiniFsStats;
 
 inline int64_t syscall4(uint64_t nr, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0) {
     register uint64_t r_a0 asm("a0") = a0;

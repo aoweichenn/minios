@@ -39,5 +39,9 @@ int main() {
     assert(queue.pick_next() == &slow);
     assert(queue.pick_next() == &fast);
     assert(queue.load_hint() == 0);
+    future.vruntime = UINT64_MAX - 1;
+    queue.enqueue(&future);
+    assert(future.vdeadline == UINT64_MAX);
+    assert(queue.pick_next() == &future);
 }
 """, "kernel/src/sched/fair_queue.cpp")

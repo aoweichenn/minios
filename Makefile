@@ -43,6 +43,7 @@ CXX_SRCS := \
 	kernel/src/arch/riscv64/percpu.cpp \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/lib/string.cpp \
+	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/init/boot.cpp \
 	kernel/src/init/kmain.cpp

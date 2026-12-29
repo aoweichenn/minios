@@ -182,7 +182,11 @@ test: test-p7
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb
+.PHONY: check-user-probes
+check-user-probes:
+	@$(CXX) $(USER_CXXFLAGS) -DMINIOS_USER_TEST_PRESSURE_ENABLED -fsyntax-only user/src/phase5_test.cpp
+
+test-all: test-dtb check-user-probes build check-layers check-headers check-contracts check-constants check-flow test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)

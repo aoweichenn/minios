@@ -82,7 +82,7 @@ bool dns_resolve(const char* hostname, u32& out_ip, u64 timeout_ticks = 300);
 // 超时、正文不完整、写回失败返回 false。中途失败可能留下部分文件，同路径写入由调用者串行化。
 bool http_get(const char* url, bool show_headers = false, bool head_only = false, const char* save_path = nullptr);
 constexpr u16 MINIOS_NET_HTTP_SERVER_PORT = 8088;
-// 仅允许一个回环服务。返回 true 表示线程已提交或同端口已被预订，监听就绪以串口日志为准。
+// 仅允许一个回环服务。返回 true 时已监听指定端口，同端口重复请求幂等。启动中或端口不符返回 false。
 bool start_httpd(u16 port = MINIOS_NET_HTTP_SERVER_PORT);
 
 // Diagnostics & Linux CLI inspection helpers

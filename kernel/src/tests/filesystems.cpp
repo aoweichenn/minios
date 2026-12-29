@@ -39,20 +39,28 @@ static void test_vfs_limits() {
     delete[] path;
 
     auto* table = new FdTable();
-    KASSERT(table && table->alloc_fd(file) == 0, "首个描述符应为 0");
+    KASSERT(table, "首个描述符应为 0");
+    KASSERT(table->alloc_fd(file) == 0, "首个描述符应为 0");
     for (i32 i = 1; i < MINIOS_FS_TEST_EXPECTED_FDS; ++i) {
         KASSERT(table->dup(0) == i, "描述符提前耗尽");
     }
-    KASSERT(table->dup(0) < 0 && table->dup2(0, MINIOS_FS_TEST_EXPECTED_FDS) < 0, "描述符越界");
-    KASSERT(table->set_limit(2048) && table->dup(0) == 1024 && table->dup2(0, 2047) == 2047, "fd grow");
-    KASSERT(!table->set_limit(FdTable::MINIOS_FS_FD_HARD_LIMIT + 1) && table->limit() == 2048 &&
-                table->dup2(0, 2048) < 0,
-            "fd rollback");
-    KASSERT(table->set_limit(1024) && table->get(2047) == file && table->dup(0) < 0, "fd lower");
-    KASSERT(table->close(1024) && table->close(2047), "fd close high");
+    KASSERT(table->dup(0) < 0, "描述符越界");
+    KASSERT(table->dup2(0, MINIOS_FS_TEST_EXPECTED_FDS) < 0, "描述符越界");
+    KASSERT(table->set_limit(2048), "fd grow");
+    KASSERT(table->dup(0) == 1024, "fd grow");
+    KASSERT(table->dup2(0, 2047) == 2047, "fd grow");
+    KASSERT(!table->set_limit(FdTable::MINIOS_FS_FD_HARD_LIMIT + 1), "fd rollback");
+    KASSERT(table->limit() == 2048, "fd rollback");
+    KASSERT(table->dup2(0, 2048) < 0, "fd rollback");
+    KASSERT(table->set_limit(1024), "fd lower");
+    KASSERT(table->get(2047) == file, "fd lower");
+    KASSERT(table->dup(0) < 0, "fd lower");
+    KASSERT(table->close(1024), "fd close high");
+    KASSERT(table->close(2047), "fd close high");
     lib::kprintf("[limits] fd grow 2048 + rollback: PASS\n");
     constexpr i32 MINIOS_FS_TEST_FD_HOLE = 63;
-    KASSERT(table->close(MINIOS_FS_TEST_FD_HOLE) && table->dup(0) == MINIOS_FS_TEST_FD_HOLE, "低号描述符未复用");
+    KASSERT(table->close(MINIOS_FS_TEST_FD_HOLE), "低号描述符未复用");
+    KASSERT(table->dup(0) == MINIOS_FS_TEST_FD_HOLE, "低号描述符未复用");
     for (i32 i = 0; i < MINIOS_FS_TEST_EXPECTED_FDS; ++i) {
         KASSERT(table->close(i), "描述符泄漏");
     }
@@ -80,11 +88,14 @@ static void test_tmpfs_limits() {
     page_cache::invalidate_inode(file->inode);
     u8 got = 0;
     file->offset = MINIOS_FS_TEST_FILE_OFFSET;
-    KASSERT(read(file, &got, 1) == 1 && got == MINIOS_FS_TEST_TAG_BYTE, "末页写回失败");
+    KASSERT(read(file, &got, 1) == 1, "末页写回失败");
+    KASSERT(got == MINIOS_FS_TEST_TAG_BYTE, "末页写回失败");
     file->offset = (MINIOS_FS_TEST_PAGE_COUNT - 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    KASSERT(read(file, &got, 1) == 1 && got == MINIOS_FS_TEST_TAG_BYTE, "第 65 页写回失败");
+    KASSERT(read(file, &got, 1) == 1, "第 65 页写回失败");
+    KASSERT(got == MINIOS_FS_TEST_TAG_BYTE, "第 65 页写回失败");
     file->offset = MINIOS_FS_TEST_PAGE_COUNT * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    KASSERT(read(file, &got, 1) == 1 && got == 0, "文件空洞未填零");
+    KASSERT(read(file, &got, 1) == 1, "文件空洞未填零");
+    KASSERT(got == 0, "文件空洞未填零");
     file->inode->iops->truncate(file->inode, 0);
     close(file);
     KASSERT(unlink(MINIOS_FS_TEST_FILE_PATH), "删除临时文件失败");

@@ -17,19 +17,33 @@ namespace fs {
 
 namespace {
 
+constexpr usize MINIOS_FS_EPOLL_BATCH_LIMIT = 32;
 struct EventPoll;
+enum class SubscriptionState : u8 {
+    MINIOS_FS_EPOLL_IDLE_STATE,
+    MINIOS_FS_EPOLL_QUEUED_STATE,
+    MINIOS_FS_EPOLL_REMOVED_STATE
+};
+using enum SubscriptionState;
+
+struct Interest {
+    u32 mask = 0;
+    bool edge = false;
+    u64 data = 0;
+    void configure(const EpollEvent& event) {
+        this->edge = (event.events & MINIOS_FS_EPOLL_ET_MASK) != 0;
+        this->mask = (event.events & ~MINIOS_FS_EPOLL_ET_MASK) | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK;
+        this->data = event.data;
+    }
+};
 
 // Monitored file entry inside an EventPoll instance (analogous to Linux `struct epitem`)
 struct EpItem {
     lib::Atomic<u32> refs{1};
     EventPoll* ep = nullptr;
     File* target = nullptr;
-    u32 interest = 0;  // Event bits without EPOLLET
-    bool edge_triggered = false;
-    u64 user_data = 0;
-    bool in_ready_list = false;
-    bool removed = false;
-
+    Interest interest{};
+    SubscriptionState state = MINIOS_FS_EPOLL_IDLE_STATE;
     sched::WaitQueueHead* attached_wq = nullptr;
     sched::WaitEntry wait_entry{};
 
@@ -52,6 +66,23 @@ struct EventPoll {
     }
 };
 
+// 三个转移都受 ep->lock 保护。摘出候选项后，重新 poll 期间仍有临时引用。
+void queue_locked(EpItem* item) {
+    if (item->state != MINIOS_FS_EPOLL_IDLE_STATE) {
+        return;
+    }
+    item->state = MINIOS_FS_EPOLL_QUEUED_STATE;
+    item->ep->ready_list.push_back(&item->ready_link);
+}
+
+void remove_locked(EpItem* item) {
+    if (item->state == MINIOS_FS_EPOLL_QUEUED_STATE) {
+        item->ready_link.unlink();
+    }
+    item->state = MINIOS_FS_EPOLL_REMOVED_STATE;
+    item->item_link.unlink();
+}
+
 // O(1) wakeup callback invoked directly from target file's
 // WaitQueueHead::wake_all()!
 void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
@@ -64,13 +95,12 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     bool notify = false;
     {
         sync::IrqLockGuard guard(ep->lock);
-        const auto mask = item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK;
-        if (item->removed || item->in_ready_list) {
+        const auto mask = item->interest.mask;
+        if (item->state != MINIOS_FS_EPOLL_IDLE_STATE) {
             return;
         }
         if (revents == 0 || (revents & mask) != 0) {
-            item->in_ready_list = true;
-            ep->ready_list.push_back(&item->ready_link);
+            queue_locked(item);
             notify = true;
         }
     }
@@ -81,7 +111,8 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
 
 // 订阅持有目标文件，正在检查事件的线程另持有一个订阅引用。
 void put_item(EpItem* item) {
-    if (item->refs.fetch_sub(1) == 1) {
+    const auto previous = item->refs.fetch_sub(1);
+    if (previous == 1) {
         file_put(item->target);
         delete item;
     }
@@ -100,12 +131,7 @@ void ep_close(File* f) {
             sync::IrqLockGuard g(ep->lock);
             if (!ep->items.empty()) {
                 item = lib::container_of(ep->items.next, &EpItem::item_link);
-                item->removed = true;
-                if (item->in_ready_list) {
-                    item->ready_link.unlink();
-                    item->in_ready_list = false;
-                }
-                item->item_link.unlink();
+                remove_locked(item);
             }
         }
         if (!item) {
@@ -139,9 +165,7 @@ bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
     file_get(target_file);
     item->ep = ep;
     item->target = target_file;
-    item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
-    item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
-    item->user_data = ev->data;
+    item->interest.configure(*ev);
     item->item_link.init();
     item->ready_link.init();
     item->wait_entry.link.init();
@@ -161,9 +185,8 @@ bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
     {
         sync::IrqLockGuard guard(ep->lock);
         ep->items.push_back(&item->item_link);
-        if (!item->in_ready_list && (ready & (item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK))) {
-            item->in_ready_list = true;
-            ep->ready_list.push_back(&item->ready_link);
+        if (ready & item->interest.mask) {
+            queue_locked(item);
         }
     }
     if (ready) {
@@ -182,9 +205,7 @@ bool modify_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
         for (auto* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
             auto* item = lib::container_of(cur, &EpItem::item_link);
             if (item->target == target_file) {
-                item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
-                item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
-                item->user_data = ev->data;
+                item->interest.configure(*ev);
                 item->refs.fetch_add(1);
                 found = item;
                 break;
@@ -214,12 +235,7 @@ bool remove_interest(EventPoll* ep, File* target_file) {
             }
         }
         if (found) {
-            found->removed = true;
-            if (found->in_ready_list) {
-                found->ready_link.unlink();
-                found->in_ready_list = false;
-            }
-            found->item_link.unlink();
+            remove_locked(found);
         }
     }
     if (!found) {
@@ -236,7 +252,14 @@ bool remove_interest(EventPoll* ep, File* target_file) {
 
 File* epoll_create() {
     auto* ep = new EventPoll();
-    return create_anon_file(InodeType::MINIOS_FS_INODE_EPOLL_TYPE, &MINIOS_FS_EPOLL_FILE_OPS, ep);
+    if (!ep) {
+        return nullptr;
+    }
+    auto* file = create_anon_file(InodeType::MINIOS_FS_INODE_EPOLL_TYPE, &MINIOS_FS_EPOLL_FILE_OPS, ep);
+    if (!file) {
+        delete ep;
+    }
+    return file;
 }
 
 bool epoll_ctl(File* ep_file, i32 op, File* target_file, const EpollEvent* ev) {
@@ -286,16 +309,16 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 
         // Pop candidate ready items into a local batch so we can re-check live
         // readiness cleanly
-        EpItem* candidates[32];
+        EpItem* candidates[MINIOS_FS_EPOLL_BATCH_LIMIT];
         usize ncand = 0;
-        usize limit = max_events < 32 ? max_events : 32;
+        usize limit = max_events < MINIOS_FS_EPOLL_BATCH_LIMIT ? max_events : MINIOS_FS_EPOLL_BATCH_LIMIT;
 
         {
             sync::IrqLockGuard g(ep->lock);
             while (!ep->ready_list.empty() && ncand < limit) {
                 lib::ListHead* n = ep->ready_list.pop_front();
                 EpItem* item = lib::container_of(n, &EpItem::ready_link);
-                item->in_ready_list = false;
+                item->state = MINIOS_FS_EPOLL_IDLE_STATE;
                 item->refs.fetch_add(1);
                 candidates[ncand++] = item;
             }
@@ -307,12 +330,11 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
                 (item->target->fops && item->target->fops->poll) ? item->target->fops->poll(item->target, nullptr) : 0;
             {
                 sync::IrqLockGuard guard(ep->lock);
-                const auto matched = revents & (item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK);
-                if (!item->removed && matched) {
-                    out_events[reported++] = {matched, item->user_data};
-                    if (!item->edge_triggered && !item->in_ready_list) {
-                        item->in_ready_list = true;
-                        ep->ready_list.push_back(&item->ready_link);
+                const auto matched = revents & (item->interest.mask);
+                if (item->state != MINIOS_FS_EPOLL_REMOVED_STATE && matched) {
+                    out_events[reported++] = {matched, item->interest.data};
+                    if (!item->interest.edge) {
+                        queue_locked(item);
                     }
                 }
             }

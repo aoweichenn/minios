@@ -2,6 +2,7 @@
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -23,17 +24,16 @@ inline u64 align_down_page(u64 v) {
 }  // namespace
 
 MmStruct* mm_create() {
-    auto* mm = new MmStruct();
+    lib::ScopedOwner<MmStruct> mm(new MmStruct());
     if (!mm) {
         return nullptr;
     }
     mm->page_table = sv39::create_user_page_table();
     if (!mm->page_table) {
-        delete mm;
         return nullptr;
     }
     mm->vmas.init();
-    return mm;
+    return mm.release();
 }
 
 void mm_destroy(MmStruct* mm) {
@@ -53,7 +53,7 @@ void mm_destroy(MmStruct* mm) {
 }
 
 MmStruct* mm_clone_cow(MmStruct* src) {
-    MmStruct* dst = mm_create();
+    lib::ScopedOwner<MmStruct, mm_destroy> dst(mm_create());
     if (!dst) {
         return nullptr;
     }
@@ -66,7 +66,6 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         VmArea* svma = lib::container_of(cur, &VmArea::link);
         auto* dvma = new VmArea();
         if (!dvma) {
-            mm_destroy(dst);
             return nullptr;
         }
         dvma->start = svma->start;
@@ -78,13 +77,12 @@ MmStruct* mm_clone_cow(MmStruct* src) {
 
     // Clone Sv39 page table mappings with Copy-on-Write!
     if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
-        mm_destroy(dst);
         return nullptr;
     }
     // Shoot down TLBs across all CPUs so parent sees the new read-only COW PTEs
     // immediately
     arch::smp::tlb_shootdown_all();
-    return dst;
+    return dst.release();
 }
 
 namespace {

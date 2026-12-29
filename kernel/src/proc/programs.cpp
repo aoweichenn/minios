@@ -2,6 +2,7 @@
 #include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <mm/page.hpp>
 #include <proc/elf.hpp>
@@ -21,8 +22,8 @@ namespace proc::syscall {
 namespace {
 bool write_embedded_bin(const char* vfs_path, const u8* start, const u8* end) {
     usize sz = static_cast<usize>(end - start);
-    fs::File* f = fs::open(vfs_path, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
-                                         fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
+    lib::ScopedOwner<fs::File, fs::close> f(fs::open(
+        vfs_path, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_TRUNCATE_MASK));
     if (!f) {
         return false;
     }
@@ -30,16 +31,13 @@ bool write_embedded_bin(const char* vfs_path, const u8* start, const u8* end) {
     while (written < sz) {
         const auto chunk =
             (sz - written < mm::MINIOS_MM_PAGE_SIZE_BYTES) ? (sz - written) : mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        isize n = fs::write(f, start + written, chunk);
+        isize n = fs::write(f.get(), start + written, chunk);
         if (n <= 0) {
-            fs::close(f);
             return false;
         }
         written += static_cast<usize>(n);
     }
-    fs::fsync(f);
-    fs::close(f);
-    return true;
+    return fs::fsync(f.get());
 }
 
 }  // namespace

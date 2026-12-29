@@ -45,7 +45,7 @@ struct Probe {
 };
 
 void check_buddy() {
-    const auto free_before = buddy::stats().free_pages;
+    const auto before = buddy::stats();
     paddr_t blocks[MINIOS_TEST_BUDDY_MAX_ORDER + 1]{};
     for (usize order = 0; order <= MINIOS_TEST_BUDDY_MAX_ORDER; ++order) {
         const auto pa = buddy::alloc_pages(order, true);
@@ -55,6 +55,9 @@ void check_buddy() {
         auto* bytes = arch::direct_ptr<u8>(pa);
         KASSERT(bytes[0] == 0 && bytes[size - 1] == 0, "Buddy zeroing");
         bytes[0] = static_cast<u8>(MINIOS_TEST_BUDDY_DIRTY_PATTERN + order);
+        const auto* page = buddy::pa_to_page(pa);
+        KASSERT(page != nullptr, "missing descriptor for allocated page");
+        KASSERT(buddy::page_to_pa(page) == pa, "wrong sparse descriptor index");
         blocks[order] = pa;
     }
     // 逆序释放，检查分裂的块回到空闲链表。
@@ -62,8 +65,12 @@ void check_buddy() {
         const auto order = count - 1;
         buddy::free_pages(blocks[order], order);
     }
-    const auto free_after = buddy::stats().free_pages;
-    KASSERT(free_before == free_after, "Buddy page leak");
+    const auto after = buddy::stats();
+    for (usize i = 0; i <= MINIOS_MM_BUDDY_MAX_ORDER; ++i) {
+        KASSERT(before.free_blocks[i] == after.free_blocks[i], "Buddy coalescing did not restore original orders");
+    }
+    const auto free_after = after.free_pages;
+    KASSERT(before.free_pages == free_after, "Buddy page leak");
     lib::kprintf("[phase2] Buddy split & coalesce (orders 0..%lu): PASS (free=%lu pages)\n",
                  MINIOS_TEST_BUDDY_MAX_ORDER, free_after);
 }

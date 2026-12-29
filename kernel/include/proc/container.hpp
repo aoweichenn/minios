@@ -52,9 +52,9 @@ void destroy_cgroup(Cgroup* group);
 // Format active Cgroups & Namespaces for /proc/cgroups
 usize format_proc_cgroups(char* buf, usize cap);
 
-// Run an isolated mini-container (PID NS=1 + Mount NS /overlay + Cgroup v2
-// memory/CPU limits); callable from both boot selftests and Shell
-// `run_container`!
+// 同步教学实验，调用者必须允许阻塞。创建临时命名空间和资源组，等待测试任务退出后释放。
+// 探针先申请 8 页并消耗 5 tick，再验证超限拒绝，因此成功需要至少 8 页且配额大于 5 tick。
+// 返回值同时覆盖 PID、路径和配额实验。此模型不提供进程安全隔离。
 bool run_container_demo(const char* name = "box0", u64 mem_limit_pages = 16, u64 cpu_quota_ticks = 20,
                         bool verbose = true);
 

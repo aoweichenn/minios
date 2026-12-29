@@ -87,6 +87,7 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/elf.cpp \
+	kernel/src/proc/container_demo.cpp \
 	kernel/src/proc/container.cpp \
 	kernel/src/proc/user_access.cpp \
 	kernel/src/proc/file_calls.cpp \

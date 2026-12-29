@@ -6,26 +6,12 @@
 #include <mm/detail/page_index.hpp>
 #include <mm/detail/page_plan.hpp>
 #include <mm/page.hpp>
+#include <sync/spinlock.hpp>
 
 namespace mm::buddy {
 namespace {
-// 持锁期间禁止本核中断。先释放自旋锁，再由 IrqGuard 恢复先前的中断状态。
-lib::Atomic<u32> g_lock{0};
-
-class BuddyGuard {
-public:
-    BuddyGuard() {
-        while (g_lock.exchange(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
-            arch::cpu_relax();
-        }
-    }
-    ~BuddyGuard() { g_lock.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER); }
-    BuddyGuard(const BuddyGuard&) = delete;
-    BuddyGuard& operator=(const BuddyGuard&) = delete;
-
-private:
-    arch::IrqGuard interrupts_{};
-};
+constexpr usize MINIOS_MM_BUDDY_HUGE_ORDER = 9;
+sync::IrqSpinLock g_lock;
 
 struct FreeArea {
     lib::ListHead blocks{};
@@ -167,7 +153,7 @@ paddr_t alloc_pages(usize order, bool zeroed) {
     }
     paddr_t result = 0;
     {
-        BuddyGuard guard;
+        sync::IrqLockGuard guard(g_lock);
         result = take_block(order);
     }
     if (result != 0 && zeroed) {
@@ -182,7 +168,7 @@ void free_pages(paddr_t pa, usize order) {
     }
     const auto size = MINIOS_MM_PAGE_SIZE_BYTES << order;
     KASSERT((pa & (size - 1)) == 0, "misaligned block address");
-    BuddyGuard guard;
+    sync::IrqLockGuard guard(g_lock);
     auto* const page = g_index.find(pa);
     KASSERT(page != nullptr, "free outside RAM");
     KASSERT(!page->is_reserved(), "free of reserved page");
@@ -211,17 +197,16 @@ bool has_managed_page(Range interval) {
     return g_index.has_managed_page(interval);
 }
 
-constexpr usize MINIOS_MM_BUDDY_HUGE_ORDER = 9;
 u32 get_page(paddr_t pa) {
-    Page* page = pa_to_page(pa);
+    auto* const page = pa_to_page(pa);
     KASSERT(page != nullptr, "get_page invalid physical address");
     return page->refcount.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) + 1;
 }
 
 u32 put_page(paddr_t pa) {
-    Page* page = pa_to_page(pa);
+    auto* const page = pa_to_page(pa);
     KASSERT(page != nullptr, "put_page invalid physical address");
-    u32 prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    const auto prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     KASSERT(prev > 0, "put_page refcount underflow");
     if (prev == 1) {
         free_pages(pa, 0);
@@ -231,9 +216,9 @@ u32 put_page(paddr_t pa) {
 }
 
 u32 put_huge_page(paddr_t pa) {
-    Page* page = pa_to_page(pa);
+    auto* const page = pa_to_page(pa);
     KASSERT(page != nullptr, "put_huge_page invalid physical address");
-    u32 prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    const auto prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     KASSERT(prev > 0, "put_huge_page refcount underflow");
     if (prev == 1) {
         page->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
@@ -246,7 +231,7 @@ u32 put_huge_page(paddr_t pa) {
 void split_compound_huge_page(paddr_t pa) {
     Page* head = pa_to_page(pa);
     KASSERT(head != nullptr, "split_compound_huge_page invalid pa");
-    BuddyGuard guard;
+    sync::IrqLockGuard guard(g_lock);
     u32 refs = head->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (refs == 0) {
         refs = 1;
@@ -260,7 +245,7 @@ void split_compound_huge_page(paddr_t pa) {
 }
 
 BuddyStats stats() {
-    BuddyGuard guard;
+    sync::IrqLockGuard guard(g_lock);
     BuddyStats result{};
     result.metadata_bytes = g_metadata_bytes;
     result.total_pages = g_total_pages;

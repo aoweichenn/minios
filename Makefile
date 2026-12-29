@@ -83,6 +83,7 @@ CXX_SRCS := \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
 	kernel/src/sync/pi_mutex.cpp \
+	kernel/src/sched/fair_queue.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/elf.cpp \

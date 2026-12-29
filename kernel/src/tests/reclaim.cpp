@@ -21,6 +21,27 @@
 namespace tests {
 namespace {
 using namespace mm;
+void check_slot_lifetime() {
+    const auto id = vmscan::swap_alloc_slot();
+    KASSERT(id >= 0, "swap: reserve");
+    const auto slot = static_cast<u64>(id);
+    const auto page = buddy::alloc_page(true);
+    KASSERT(page != 0, "swap: test page");
+    const auto read_empty = vmscan::swap_read(slot, page);
+    KASSERT(!read_empty, "swap: reserved slot is not readable");
+    const auto stored = vmscan::swap_write(slot, page);
+    KASSERT(stored, "swap: first write");
+    const auto repeated = vmscan::swap_write(slot, page);
+    KASSERT(!repeated, "swap: duplicate write would lose the previous backing");
+    vmscan::swap_dup_slot(slot);
+    vmscan::swap_free_slot(slot);
+    const auto retained = vmscan::swap_read(slot, page);
+    KASSERT(retained, "swap: shared backing released too soon");
+    vmscan::swap_free_slot(slot);
+    const auto freed = vmscan::swap_read(slot, page);
+    KASSERT(!freed, "swap: released slot still readable");
+    buddy::free_page(page);
+}
 void check_swap_slots() {
     constexpr i64 MINIOS_MM_TEST_SWAP_SLOTS = 4096;
     constexpr i64 MINIOS_TEST_SWAP_WORD_BITS = sizeof(u64) * __CHAR_BIT__;
@@ -437,6 +458,7 @@ void check_kasan() {
 void check_reclaim() {
     lib::kprintf("[deep-mm] Running Deep Memory Management Self-Tests (B1/B2/B3)\n");
     check_swap_slots();
+    check_slot_lifetime();
     check_swap_io();
     check_oom_selection();
     check_file_mappings();

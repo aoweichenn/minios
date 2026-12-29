@@ -22,6 +22,8 @@ bool write_block(u64 block_no, const void* buf);
 // `n == 0` disables injection; `n > 0` fails all writes after `n - 1`
 // successful writes.
 void set_crash_after_writes(u32 n);
+// 仅供串行自测，令第 nth 次合法读请求失败一次。传零取消，失败不修改缓冲区。
+void fail_read_once(u32 nth);
 void clear_crash_injection();
 
 }  // namespace drivers::virtio_blk

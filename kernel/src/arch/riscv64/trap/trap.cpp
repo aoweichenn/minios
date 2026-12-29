@@ -162,8 +162,11 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
-                if (cur && cur->mm && mm::do_page_fault(cur->mm, tf->stval, tf->scause)) {
-                    break;
+                if (cur && cur->mm) {
+                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause);
+                    if (resolved) {
+                        break;
+                    }
                 }
                 if (from_user) {
                     lib::kprintf("[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx (%s)\n", cur ? cur->pid : 0,
@@ -190,7 +193,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     --cpu.irq_depth;
 
     // Preempt safely on exit of outermost interrupt if timer slice expired
-    if (is_irq && cpu.irq_depth == 0 && cpu.need_resched) {
+    const auto leaving_interrupt = is_irq && cpu.irq_depth == 0;
+    if (leaving_interrupt && cpu.need_resched) {
         sched::preempt_schedule();
     }
 }

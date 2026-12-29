@@ -2,6 +2,7 @@
 #include <arch/csr.hpp>
 #include <arch/percpu.hpp>
 #include <drivers/plic.hpp>
+#include <drivers/virtio.hpp>
 #include <drivers/virtio_net.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
@@ -149,8 +150,10 @@ bool init() {
         u32 magic = regs[MINIOS_DRIVERS_VIRTIO_NET_MAGIC_OFFSET / 4];
         u32 ver = regs[MINIOS_DRIVERS_VIRTIO_NET_VERSION_OFFSET / 4];
         u32 devid = regs[MINIOS_DRIVERS_VIRTIO_NET_DEVICE_ID_OFFSET / 4];
-        if (magic == MINIOS_DRIVERS_VIRTIO_NET_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_NET_DEVICE_ID &&
-            (ver == 1 || ver == 2)) {
+        if (!virtio::supports_version(ver)) {
+            continue;
+        }
+        if (magic == MINIOS_DRIVERS_VIRTIO_NET_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_NET_DEVICE_ID) {
             g_mmio_base = base;
             g_version = ver;
             // On QEMU riscv64 virt, MMIO slots 0x10001000..0x10008000 map to PLIC IRQs 1..8
@@ -282,7 +285,10 @@ void on_irq() {
 }
 
 bool send_frame(const u8* frame, usize len) {
-    if (!g_available || !frame || len == 0 || len + g_hdr_len > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+    if (!g_available || !frame) {
+        return false;
+    }
+    if (len == 0 || len > mm::MINIOS_MM_PAGE_SIZE_BYTES - g_hdr_len) {
         return false;
     }
 

@@ -23,7 +23,7 @@ BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
 # 单独的输出目录避免在切换自测配置时复用旧目标文件。
 BOOT_TESTS ?= 1
 ifeq ($(BOOT_TESTS),0)
-override BUILD_DIR := $(BUILD_DIR)/no-boot-tests
+override BUILD_DIR := $(if $(filter %/no-boot-tests,$(BUILD_DIR)),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
 else ifneq ($(BOOT_TESTS),1)
 $(error BOOT_TESTS must be 0 or 1)
 endif
@@ -99,6 +99,15 @@ CXX_SRCS := \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/boot.cpp \
 	kernel/src/tests/memory.cpp \
+	kernel/src/tests/smp.cpp \
+	kernel/src/tests/scheduler.cpp \
+	kernel/src/tests/process.cpp \
+	kernel/src/tests/filesystems.cpp \
+	kernel/src/tests/network.cpp \
+	kernel/src/tests/events.cpp \
+	kernel/src/tests/bpf.cpp \
+	kernel/src/tests/io.cpp \
+	kernel/src/tests/shell.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
@@ -212,6 +221,11 @@ test-vma:
 test-pressure:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/pressure" MEM=128M MEMORY_PRESSURE=1 TIMEOUT_SEC=90 test-p5
 
+.PHONY: test-boot
+test-boot:
+	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke
+	@QEMU="$(QEMU)" $(PYTHON) scripts/check_boot.py "$(BUILD_DIR)/smoke/no-boot-tests/kernel.elf"
+
 .PHONY: test-dtb
 test-dtb: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
@@ -270,12 +284,13 @@ ifeq ($(INTERACTIVE),0)
 endif
 
 help:
-	@echo "make build BOOT_TESTS=0  - omit kernel/src/tests and its startup probes"
+	@echo "make build BOOT_TESTS=0  - skip the course self-tests at startup"
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
+	@echo "make test-boot  - boot a 128 MiB image without course tests"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"

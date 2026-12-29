@@ -4,6 +4,7 @@
 #include <lib/list.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/detail/test_link.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
@@ -55,7 +56,7 @@ enum class TcpState : u8 {
 
 constexpr usize MINIOS_NET_SOCKET_RX_BYTES = 8192;
 
-struct MINIOS_FS_INODE_SOCKET_TYPE {
+struct Socket {
     i32 type = MINIOS_NET_SOCKET_STREAM_TYPE;
     bool bound = false;
     SockAddr local{};
@@ -92,7 +93,7 @@ struct MINIOS_FS_INODE_SOCKET_TYPE {
     lib::Atomic<i32> refcnt{1};
     lib::ListHead table_link{};
 
-    ~MINIOS_FS_INODE_SOCKET_TYPE() {
+    ~Socket() {
         while (!this->udp_rx_queue.empty()) {
             auto* node = this->udp_rx_queue.pop_front();
             SkBuff::free(lib::container_of(node, &SkBuff::link));
@@ -111,23 +112,23 @@ lib::ListHead g_sockets{};
 lib::Atomic<u16> g_ephemeral_port{40000};
 
 // 在表锁内持有引用，避免收包期间监听者或已连接套接字被关闭。
-void sock_get(MINIOS_FS_INODE_SOCKET_TYPE* s) {
+void sock_get(Socket* s) {
     s->refcnt.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
-void sock_put(MINIOS_FS_INODE_SOCKET_TYPE* s) {
+void sock_put(Socket* s) {
     if (s && s->refcnt.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) == 1) {
         delete s;
     }
 }
 
-void unregister_socket(MINIOS_FS_INODE_SOCKET_TYPE* s) {
+void unregister_socket(Socket* s) {
     sync::IrqLockGuard guard(g_sock_table_lock);
     s->table_link.unlink();
 }
 
 // 同时发布到全局查找表和监听队列。先取表锁，顺序与定时器扫描相同。
-bool enqueue_child(MINIOS_FS_INODE_SOCKET_TYPE* listener, MINIOS_FS_INODE_SOCKET_TYPE* child) {
+bool enqueue_child(Socket* listener, Socket* child) {
     sync::IrqLockGuard table_guard(g_sock_table_lock);
     sync::IrqLockGuard guard(listener->lock);
     if (listener->table_link.empty() || listener->accept_count >= listener->backlog) {
@@ -139,18 +140,18 @@ bool enqueue_child(MINIOS_FS_INODE_SOCKET_TYPE* listener, MINIOS_FS_INODE_SOCKET
     return true;
 }
 
-MINIOS_FS_INODE_SOCKET_TYPE* dequeue_child(MINIOS_FS_INODE_SOCKET_TYPE* listener) {
+Socket* dequeue_child(Socket* listener) {
     sync::IrqLockGuard guard(listener->lock);
     auto* const node = listener->accept_queue.pop_front();
     if (!node) {
         return nullptr;
     }
     --listener->accept_count;
-    return lib::container_of(node, &MINIOS_FS_INODE_SOCKET_TYPE::accept_link);
+    return lib::container_of(node, &Socket::accept_link);
 }
 
-MINIOS_FS_INODE_SOCKET_TYPE* allocate_socket(i32 type) {
-    auto* s = new MINIOS_FS_INODE_SOCKET_TYPE();
+Socket* allocate_socket(i32 type) {
+    auto* s = new Socket();
     if (!s) {
         return nullptr;
     }
@@ -222,7 +223,7 @@ isize sock_fops_write(fs::File* f, const void* buf, usize len) {
 }
 
 u32 sock_fops_poll(fs::File* f, sched::WaitQueueHead** out_wq) {
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(f->priv);
+    auto* s = static_cast<Socket*>(f->priv);
     if (!s) {
         return fs::MINIOS_FS_POLL_ERR_MASK;
     }
@@ -258,7 +259,7 @@ u32 sock_fops_poll(fs::File* f, sched::WaitQueueHead** out_wq) {
 }
 
 void sock_fops_close(fs::File* f) {
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(f->priv);
+    auto* s = static_cast<Socket*>(f->priv);
     if (!s) {
         return;
     }
@@ -324,11 +325,11 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     skb->src_port = sport;
     skb->dst_port = dport;
 
-    MINIOS_FS_INODE_SOCKET_TYPE* target = nullptr;
+    Socket* target = nullptr;
     {
         sync::IrqLockGuard g(g_sock_table_lock);
         for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
-            auto* const s = lib::container_of(node, &MINIOS_FS_INODE_SOCKET_TYPE::table_link);
+            auto* const s = lib::container_of(node, &Socket::table_link);
             if (s->type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
                 continue;
             }
@@ -374,12 +375,12 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     skb->pull(hlen);
 
     // 1. Exact 4-tuple match first, then fallback to LISTEN socket on dport
-    MINIOS_FS_INODE_SOCKET_TYPE* exact = nullptr;
-    MINIOS_FS_INODE_SOCKET_TYPE* listener = nullptr;
+    Socket* exact = nullptr;
+    Socket* listener = nullptr;
     {
         sync::IrqLockGuard g(g_sock_table_lock);
         for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
-            auto* const s = lib::container_of(node, &MINIOS_FS_INODE_SOCKET_TYPE::table_link);
+            auto* const s = lib::container_of(node, &Socket::table_link);
             if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
                 continue;
             }
@@ -544,7 +545,7 @@ bool sock_bind(fs::File* sock_file, SockAddr addr) {
     if (!sock_file || !sock_file->priv) {
         return false;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     sync::IrqLockGuard g(s->lock);
     s->local = addr;
     s->bound = true;
@@ -555,7 +556,7 @@ bool sock_listen(fs::File* sock_file, i32 backlog) {
     if (!sock_file || !sock_file->priv) {
         return false;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE || !s->bound) {
         return false;
     }
@@ -570,7 +571,7 @@ fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer) {
     if (!listen_file || !listen_file->priv) {
         return nullptr;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(listen_file->priv);
+    auto* s = static_cast<Socket*>(listen_file->priv);
     if (s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
         return nullptr;
     }
@@ -601,7 +602,7 @@ bool sock_connect(fs::File* sock_file, SockAddr peer) {
     if (!sock_file || !sock_file->priv) {
         return false;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
         return false;
     }
@@ -639,7 +640,7 @@ isize sock_send(fs::File* sock_file, const void* buf, usize len) {
     if (!sock_file || !sock_file->priv) {
         return -1;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE || s->tcp_state != TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE) {
         return -1;
     }
@@ -679,7 +680,7 @@ isize sock_recv(fs::File* sock_file, void* buf, usize len) {
     if (!sock_file || !sock_file->priv) {
         return -1;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     if (s->type == MINIOS_NET_SOCKET_DGRAM_TYPE) {
         return sock_recvfrom(sock_file, buf, len, nullptr);
     }
@@ -706,7 +707,7 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
     if (!sock_file || !sock_file->priv) {
         return -1;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
     if (!s->bound) {
         s->local.port = g_ephemeral_port.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         s->bound = true;
@@ -733,7 +734,7 @@ isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src
     if (!sock_file || !sock_file->priv) {
         return -1;
     }
-    auto* s = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(sock_file->priv);
+    auto* s = static_cast<Socket*>(sock_file->priv);
 
     sched::sleep_until(s->poll_wq, [&]() {
         sync::IrqLockGuard g(s->lock);
@@ -765,111 +766,27 @@ void sock_close(fs::File* sock_file) {
     fs::close(sock_file);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 7 Self-Tests (ARP/ICMP Ping + UDP + TCP 3-way/Data/4-way)
-// ---------------------------------------------------------------------------
-
-namespace {
-
-fs::File* g_tcp_listen_sock = nullptr;
-lib::Atomic<bool> g_tcp_server_ready{false};
-
-void tcp_echo_server_thread(void*) {
-    g_tcp_listen_sock = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
-    KASSERT(sock_bind(g_tcp_listen_sock, SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, 8080}), "tcp bind failed");
-    KASSERT(sock_listen(g_tcp_listen_sock, 8), "tcp listen failed");
-    g_tcp_server_ready.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-
-    SockAddr peer{};
-    fs::File* conn = sock_accept(g_tcp_listen_sock, &peer);
-    KASSERT(conn != nullptr, "tcp accept failed");
-
-    char buf[128]{};
-    isize n = fs::read(conn, buf, sizeof(buf) - 1);
-    KASSERT(n > 0, "tcp server recv failed");
-    // Echo back via unified VFS fs::write()!
-    KASSERT(fs::write(conn, buf, static_cast<usize>(n)) == n, "tcp server echo failed");
-
-    // Wait for client FIN (EOF)
-    char eof_buf[8];
-    (void)fs::read(conn, eof_buf, sizeof(eof_buf));
-
-    sock_close(conn);
-    sock_close(g_tcp_listen_sock);
-    sched::exit_current(0);
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+namespace detail {
+i32 listen_limit(fs::File& file) {
+    auto& listener = *static_cast<Socket*>(file.priv);
+    sync::IrqLockGuard guard(listener.lock);
+    return listener.backlog;
 }
 
-}  // namespace
-
-static void test_listen_limits() {
-    constexpr usize MINIOS_NET_TEST_CHILD_COUNT = 65;
-    constexpr i32 MINIOS_NET_TEST_BACKLOG_LIMIT = 4096;
-    auto* const file = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
-    KASSERT(file && sock_bind(file, SockAddr{}), "测试监听套接字创建失败");
-    auto* const listener = static_cast<MINIOS_FS_INODE_SOCKET_TYPE*>(file->priv);
-    KASSERT(sock_listen(file, MINIOS_NET_TEST_BACKLOG_LIMIT + 1) && listener->backlog == MINIOS_NET_TEST_BACKLOG_LIMIT,
-            "监听队列上限错误");
-    KASSERT(sock_listen(file, MINIOS_NET_TEST_CHILD_COUNT), "设置监听长度失败");
-    for (usize i = 0; i < MINIOS_NET_TEST_CHILD_COUNT; ++i) {
-        auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
-        KASSERT(child && enqueue_child(listener, child), "连接提前被拒绝");
+EnqueueResult simulate_connection(fs::File& file) {
+    auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
+    if (!child) {
+        return EnqueueResult::MINIOS_NET_TEST_OUT_OF_MEMORY;
     }
-    auto* const extra = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
-    KASSERT(extra && !enqueue_child(listener, extra), "未拒绝超出请求的连接");
-    sock_put(extra);
-    fs::close(file);
-    lib::kprintf("[limits] somaxconn 4096 + queue 65: PASS\n");
+    auto* const listener = static_cast<Socket*>(file.priv);
+    const auto accepted = enqueue_child(listener, child);
+    if (accepted) {
+        return EnqueueResult::MINIOS_NET_TEST_CHILD_ACCEPTED;
+    }
+    sock_put(child);
+    return EnqueueResult::MINIOS_NET_TEST_QUEUE_FULL;
 }
-
-void run_phase7_selftests() {
-    test_listen_limits();
-    // --- Test 1: ICMP Ping (real QEMU SLIRP gateway 10.0.2.2 if VirtIO-Net up, plus loopback) ---
-    i64 lo_rtt = ping(MINIOS_NET_IPV4_LOOPBACK_ADDR, 1, 50);
-    KASSERT(lo_rtt >= 0, "ICMP loopback ping failed");
-    lib::kprintf("[phase7] ICMP ping 127.0.0.1: PASS (rtt=%ld ticks)\n", lo_rtt);
-
-    if (drivers::virtio_net::is_available()) {
-        i64 gw_rtt = ping(MINIOS_NET_IPV4_GATEWAY_ADDR, 2, 200);
-        KASSERT(gw_rtt >= 0, "ARP + ICMP ping to QEMU SLIRP gateway 10.0.2.2 failed");
-        lib::kprintf("[phase7] VirtIO-Net ARP + ICMP ping 10.0.2.2 (QEMU SLIRP): PASS (rtt=%ld ticks)\n", gw_rtt);
-    }
-
-    // --- Test 2: UDP sendto / recvfrom over SkBuff ---
-    fs::File* udp_rx = sock_create(MINIOS_NET_SOCKET_DGRAM_TYPE);
-    fs::File* udp_tx = sock_create(MINIOS_NET_SOCKET_DGRAM_TYPE);
-    KASSERT(sock_bind(udp_rx, SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, 9001}), "udp bind failed");
-
-    const char* umsg = "hello-udp-skbuff";
-    KASSERT(sock_sendto(udp_tx, umsg, strlen(umsg), SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, 9001}) ==
-                static_cast<isize>(strlen(umsg)),
-            "udp sendto failed");
-    char ubuf[64]{};
-    SockAddr from{};
-    isize un = sock_recvfrom(udp_rx, ubuf, sizeof(ubuf) - 1, &from);
-    KASSERT(un == static_cast<isize>(strlen(umsg)) && strcmp(ubuf, umsg) == 0, "udp recvfrom mismatch");
-    sock_close(udp_tx);
-    sock_close(udp_rx);
-    lib::kprintf("[phase7] UDP sendto/recvfrom (SkBuff zero-copy): PASS\n");
-
-    // --- Test 3: TCP 3-way handshake + bidirectional transfer + 4-way FIN teardown ---
-    g_tcp_server_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    sched::Task* srv = sched::kthread_create("tcp-srv", tcp_echo_server_thread);
-    while (!g_tcp_server_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        sched::yield();
-    }
-
-    fs::File* cli = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
-    KASSERT(sock_connect(cli, SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, 8080}), "tcp connect failed");
-
-    const char* tmsg = "minios-tcp-3way-handshake-ok!";
-    KASSERT(fs::write(cli, tmsg, strlen(tmsg)) == static_cast<isize>(strlen(tmsg)), "tcp client send failed");
-    char tbuf[128]{};
-    isize tn = fs::read(cli, tbuf, sizeof(tbuf) - 1);
-    KASSERT(tn == static_cast<isize>(strlen(tmsg)) && strcmp(tbuf, tmsg) == 0, "tcp echo payload mismatch");
-
-    sock_close(cli);  // Triggers FIN teardown!
-    KASSERT(sched::wait_pid(srv->pid) == 0, "tcp server exited abnormally");
-    lib::kprintf("[phase7] TCP 3-way handshake + Echo + 4-way FIN (VFS Socket): PASS\n");
-}
-
+}  // namespace detail
+#endif
 }  // namespace net

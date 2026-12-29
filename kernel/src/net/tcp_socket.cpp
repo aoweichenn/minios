@@ -2,9 +2,12 @@
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/list.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/detail/receive.hpp>
 #include <net/detail/test_link.hpp>
+#include <net/detail/transport.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
@@ -13,33 +16,7 @@ namespace net {
 
 namespace {
 
-constexpr u8 MINIOS_NET_SOCKET_TCP_PROTOCOL = 6;
-constexpr u8 MINIOS_NET_SOCKET_UDP_PROTOCOL = 17;
-
-constexpr u8 MINIOS_NET_TCP_FIN_MASK = 0x01;
-constexpr u8 MINIOS_NET_TCP_SYN_MASK = 0x02;
-constexpr u8 MINIOS_NET_TCP_RST_MASK = 0x04;
-constexpr u8 MINIOS_NET_TCP_PSH_MASK = 0x08;
-constexpr u8 MINIOS_NET_TCP_ACK_MASK = 0x10;
-
-struct __attribute__((packed)) UdpHdr {
-    u16 src_port;
-    u16 dst_port;
-    u16 length;
-    u16 checksum;
-};
-
-struct __attribute__((packed)) TcpHdr {
-    u16 src_port;
-    u16 dst_port;
-    u32 seq;
-    u32 ack;
-    u8 data_off;
-    u8 flags;
-    u16 window;
-    u16 checksum;
-    u16 urgent;
-};
+using namespace transport;
 
 enum class TcpState : u8 {
     MINIOS_NET_TCP_CLOSED_STATE = 0,
@@ -56,6 +33,17 @@ enum class TcpState : u8 {
 
 constexpr usize MINIOS_NET_SOCKET_RX_BYTES = 8192;
 
+using StreamBuffer = detail::ReceiveRing<MINIOS_NET_SOCKET_RX_BYTES>;
+struct Congestion {
+    u32 cwnd = MINIOS_NET_TCP_MSS_BYTES;  // Slow-start initial congestion window (1 MSS)
+    u32 ssthresh = MINIOS_NET_TCP_INITIAL_THRESHOLD;
+};
+struct AcceptQueue {
+    lib::ListHead pending{};
+    usize backlog = 0;
+    usize count = 0;
+};
+
 struct Socket {
     i32 type = MINIOS_NET_SOCKET_STREAM_TYPE;
     bool bound = false;
@@ -64,18 +52,14 @@ struct Socket {
 
     // TCP state machine & congestion control fields
     TcpState tcp_state = TcpState::MINIOS_NET_TCP_CLOSED_STATE;
-    u32 snd_nxt = 1000;
-    u32 snd_una = 1000;
+    u32 snd_nxt = MINIOS_NET_TCP_CLIENT_ISN;
+    u32 snd_una = MINIOS_NET_TCP_CLIENT_ISN;
     u32 rcv_nxt = 0;
-    u32 cwnd = 1460;  // Slow-start initial congestion window (1 MSS)
-    u32 ssthresh = 16384;
+    Congestion congestion{};
 
     // Ring buffer for stream RX data (TCP)
     sync::IrqSpinLock lock;
-    u8 rx_ring[MINIOS_NET_SOCKET_RX_BYTES]{};
-    usize rx_head = 0;
-    usize rx_tail = 0;
-    usize rx_count = 0;
+    StreamBuffer rx;
     bool peer_closed = false;
 
     // UDP datagram RX queue
@@ -83,10 +67,8 @@ struct Socket {
 
     // TCP listen accept backlog
     // 等待 accept 的子连接直接挂在监听者上，无需每个套接字预留 4096 个指针。
-    lib::ListHead accept_queue{};
+    AcceptQueue accept{};
     lib::ListHead accept_link{};
-    usize backlog = 0;
-    usize accept_count = 0;
 
     // Unified WaitQueue for blocking recv/accept AND Phase 8 epoll poll_table!
     sched::WaitQueueHead poll_wq;
@@ -109,7 +91,7 @@ struct Socket {
 
 sync::IrqSpinLock g_sock_table_lock;
 lib::ListHead g_sockets{};
-lib::Atomic<u16> g_ephemeral_port{40000};
+lib::Atomic<u16> g_ephemeral_port{MINIOS_NET_SOCKET_EPHEMERAL_START};
 
 // 在表锁内持有引用，避免收包期间监听者或已连接套接字被关闭。
 constexpr bool accepts_segment(TcpState state) {
@@ -135,7 +117,11 @@ void sock_get(Socket* s) {
 }
 
 void sock_put(Socket* s) {
-    if (s && s->refcnt.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) == 1) {
+    if (!s) {
+        return;
+    }
+    const auto previous = s->refcnt.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
         delete s;
     }
 }
@@ -149,22 +135,22 @@ void unregister_socket(Socket* s) {
 bool enqueue_child(Socket* listener, Socket* child) {
     sync::IrqLockGuard table_guard(g_sock_table_lock);
     sync::IrqLockGuard guard(listener->lock);
-    if (listener->table_link.empty() || listener->accept_count >= listener->backlog) {
+    if (listener->table_link.empty() || listener->accept.count >= listener->accept.backlog) {
         return false;
     }
     g_sockets.push_back(&child->table_link);
-    listener->accept_queue.push_back(&child->accept_link);
-    ++listener->accept_count;
+    listener->accept.pending.push_back(&child->accept_link);
+    ++listener->accept.count;
     return true;
 }
 
 Socket* dequeue_child(Socket* listener) {
     sync::IrqLockGuard guard(listener->lock);
-    auto* const node = listener->accept_queue.pop_front();
+    auto* const node = listener->accept.pending.pop_front();
     if (!node) {
         return nullptr;
     }
-    --listener->accept_count;
+    --listener->accept.count;
     return lib::container_of(node, &Socket::accept_link);
 }
 
@@ -215,7 +201,7 @@ bool tcp_send_segment(u32 dst_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, 
     th->dst_port = htons(dst_port);
     th->seq = htonl(seq);
     th->ack = htonl(ack);
-    th->data_off = static_cast<u8>((sizeof(TcpHdr) / 4) << 4);
+    th->data_off = data_offset(sizeof(TcpHdr));
     th->flags = flags;
     th->window = htons(win);
     th->checksum = 0;
@@ -258,11 +244,11 @@ u32 sock_fops_poll(fs::File* f, sched::WaitQueueHead** out_wq) {
         events |= fs::MINIOS_FS_POLL_OUT_MASK;
     } else {
         if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
-            if (s->accept_count > 0) {
+            if (s->accept.count > 0) {
                 events |= fs::MINIOS_FS_POLL_IN_MASK;
             }
         } else {
-            if (s->rx_count > 0 || s->peer_closed) {
+            if (s->rx.size() > 0 || s->peer_closed) {
                 events |= fs::MINIOS_FS_POLL_IN_MASK;
             }
             if (s->tcp_state == TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE) {
@@ -373,17 +359,35 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     sock_put(target);
 }
 
-void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
-    (void)dst_ip;
+namespace {
+struct IncomingSegment {
+    u32 source;
+    u16 sport;
+    u16 dport;
+    u32 seq;
+    u32 ack;
+    u8 flags;
+    u16 win;
+};
+struct ConnectionMatch {
+    Socket* socket;
+    bool passive;
+};
+struct PendingAck {
+    bool pending;
+    u32 sequence;
+    u32 number;
+    u16 window;
+};
+
+bool decode_segment(u32 src_ip, u32, SkBuff* skb, IncomingSegment& segment) {
     if (skb->len() < sizeof(TcpHdr)) {
-        SkBuff::free(skb);
-        return;
+        return false;
     }
     auto* th = reinterpret_cast<const TcpHdr*>(skb->data);
-    usize hlen = static_cast<usize>((th->data_off >> 4) & 0x0FU) * 4ULL;
+    usize hlen = header_bytes(th->data_off);
     if (hlen < sizeof(TcpHdr) || hlen > skb->len()) {
-        SkBuff::free(skb);
-        return;
+        return false;
     }
 
     u16 sport = ntohs(th->src_port);
@@ -393,7 +397,12 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     u8 flags = th->flags;
     skb->pull(hlen);
 
-    // 1. Exact 4-tuple match first, then fallback to LISTEN socket on dport
+    segment = {src_ip, sport, dport, seq, ack, flags, 0};
+    return true;
+}
+// 查表时已持有一个引用，离开全局锁后由调用者归还。
+ConnectionMatch match_connection(const IncomingSegment& segment) {
+    const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
     Socket* exact = nullptr;
     Socket* listener = nullptr;
     {
@@ -421,52 +430,44 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
         }
     }
 
-    // 2. Passive open (SYN received on LISTEN socket)
-    const auto passive_open = !exact && listener;
-    const auto initial_syn = (flags & (MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK)) == MINIOS_NET_TCP_SYN_MASK;
-    if (passive_open && initial_syn) {
-        auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
-        if (!child) {
-            sock_put(listener);
-            SkBuff::free(skb);
-            return;
-        }
-        child->bound = true;
-        child->local = listener->local;
-        child->peer = SockAddr{src_ip, sport};
-        child->tcp_state = TcpState::MINIOS_NET_TCP_SYN_RCVD_STATE;
-        child->rcv_nxt = seq + 1;
-        child->snd_nxt = 5000;
-        child->snd_una = 5000;
-
-        u32 synack_seq = child->snd_nxt++;
-        u32 synack_ack = child->rcv_nxt;
-        if (!enqueue_child(listener, child)) {
-            sock_put(child);
-            sock_put(listener);
-            SkBuff::free(skb);
-            return;
-        }
-        tcp_send_segment(src_ip, dport, sport, synack_seq, synack_ack,
-                         MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK,
-                         static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES));
-        listener->poll_wq.wake_all(fs::MINIOS_FS_POLL_IN_MASK);
-        sock_put(listener);
-        SkBuff::free(skb);
+    return {exact ? exact : listener, !exact};
+}
+void accept_syn(Socket* listener, const IncomingSegment& segment) {
+    const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
+    constexpr u8 MINIOS_NET_TCP_OPEN_FLAGS = MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK;
+    if ((flags & MINIOS_NET_TCP_OPEN_FLAGS) != MINIOS_NET_TCP_SYN_MASK) {
         return;
     }
-
-    if (!exact) {
-        sock_put(listener);
-        SkBuff::free(skb);
+    auto* const child = allocate_socket(MINIOS_NET_SOCKET_STREAM_TYPE);
+    if (!child) {
         return;
     }
+    child->bound = true;
+    child->local = listener->local;
+    child->peer = SockAddr{src_ip, sport};
+    child->tcp_state = TcpState::MINIOS_NET_TCP_SYN_RCVD_STATE;
+    child->rcv_nxt = seq + 1;
+    child->snd_nxt = MINIOS_NET_TCP_SERVER_ISN;
+    child->snd_una = MINIOS_NET_TCP_SERVER_ISN;
 
+    u32 synack_seq = child->snd_nxt++;
+    u32 synack_ack = child->rcv_nxt;
+    if (!enqueue_child(listener, child)) {
+        sock_put(child);
+
+        return;
+    }
+    tcp_send_segment(src_ip, dport, sport, synack_seq, synack_ack, MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK,
+                     static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES));
+    listener->poll_wq.wake_all(fs::MINIOS_FS_POLL_IN_MASK);
+
+    return;
+}
+
+void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) {
+    const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
     u32 wake_events = 0;
-    bool send_ack = false;
-    u32 ack_seq = 0, ack_num = 0;
-    u16 ack_win = 0;
-
+    PendingAck reply{};
     {
         sync::IrqLockGuard g(exact->lock);
 
@@ -476,10 +477,7 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
             exact->rcv_nxt = seq + 1;
             exact->snd_una = ack;
             exact->tcp_state = TcpState::MINIOS_NET_TCP_ESTABLISHED_STATE;
-            send_ack = true;
-            ack_seq = exact->snd_nxt;
-            ack_num = exact->rcv_nxt;
-            ack_win = static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES - exact->rx_count);
+            reply = {true, exact->snd_nxt, exact->rcv_nxt, static_cast<u16>(exact->rx.space())};
             wake_events |= fs::MINIOS_FS_POLL_OUT_MASK;
         } else if (exact->tcp_state == TcpState::MINIOS_NET_TCP_SYN_RCVD_STATE && (flags & MINIOS_NET_TCP_ACK_MASK)) {
             exact->snd_una = ack;
@@ -491,27 +489,18 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
             if ((flags & MINIOS_NET_TCP_ACK_MASK) && ack > exact->snd_una) {
                 exact->snd_una = ack;
                 // Reno slow-start / congestion avoidance cwnd growth
-                if (exact->cwnd < exact->ssthresh) {
-                    exact->cwnd += 1460;
+                if (exact->congestion.cwnd < exact->congestion.ssthresh) {
+                    exact->congestion.cwnd += MINIOS_NET_TCP_MSS_BYTES;
                 } else {
-                    exact->cwnd += 256;
+                    exact->congestion.cwnd += MINIOS_NET_TCP_AVOIDANCE_INCREMENT;
                 }
             }
 
             // Deliver payload bytes into stream RX ring buffer
             if (skb->len() > 0 && seq == exact->rcv_nxt) {
-                usize space = MINIOS_NET_SOCKET_RX_BYTES - exact->rx_count;
-                usize take = skb->len() < space ? skb->len() : space;
-                for (usize i = 0; i < take; ++i) {
-                    exact->rx_ring[exact->rx_tail] = skb->data[i];
-                    exact->rx_tail = (exact->rx_tail + 1) % MINIOS_NET_SOCKET_RX_BYTES;
-                }
-                exact->rx_count += take;
+                const auto take = exact->rx.write(skb->data, skb->len());
                 exact->rcv_nxt += static_cast<u32>(take);
-                send_ack = true;
-                ack_seq = exact->snd_nxt;
-                ack_num = exact->rcv_nxt;
-                ack_win = static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES - exact->rx_count);
+                reply = {true, exact->snd_nxt, exact->rcv_nxt, static_cast<u16>(exact->rx.space())};
                 wake_events |= fs::MINIOS_FS_POLL_IN_MASK;
             }
 
@@ -528,23 +517,36 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
                 } else {
                     exact->tcp_state = TcpState::MINIOS_NET_TCP_TIME_WAIT_STATE;
                 }
-                send_ack = true;
-                ack_seq = exact->snd_nxt;
-                ack_num = exact->rcv_nxt;
-                ack_win = static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES - exact->rx_count);
+                reply = {true, exact->snd_nxt, exact->rcv_nxt, static_cast<u16>(exact->rx.space())};
                 wake_events |= (fs::MINIOS_FS_POLL_IN_MASK | fs::MINIOS_FS_POLL_HUP_MASK);
             }
         }
     }
 
-    if (send_ack) {
-        tcp_send_segment(src_ip, dport, sport, ack_seq, ack_num, MINIOS_NET_TCP_ACK_MASK, ack_win);
+    if (reply.pending) {
+        tcp_send_segment(src_ip, dport, sport, reply.sequence, reply.number, MINIOS_NET_TCP_ACK_MASK, reply.window);
     }
     if (wake_events != 0) {
         exact->poll_wq.wake_all(wake_events);
     }
-    sock_put(exact);
-    SkBuff::free(skb);
+}
+}  // namespace
+void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
+    lib::ScopedOwner<SkBuff, SkBuff::free> packet(skb);
+    IncomingSegment segment{};
+    if (!decode_segment(src_ip, dst_ip, packet.get(), segment)) {
+        return;
+    }
+    const auto match = match_connection(segment);
+    lib::ScopedOwner<Socket, sock_put> connection(match.socket);
+    if (!connection) {
+        return;
+    }
+    if (match.passive) {
+        accept_syn(connection.get(), segment);
+        return;
+    }
+    handle_segment(connection.get(), segment, packet.get());
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +586,7 @@ bool sock_listen(fs::File* sock_file, i32 backlog) {
     }
     sync::IrqLockGuard g(s->lock);
     const auto bounded = backlog > MINIOS_NET_SOCKET_BACKLOG_LIMIT ? MINIOS_NET_SOCKET_BACKLOG_LIMIT : backlog;
-    s->backlog = bounded > 0 ? static_cast<usize>(bounded) : 1;
+    s->accept.backlog = bounded > 0 ? static_cast<usize>(bounded) : 1;
     s->tcp_state = TcpState::MINIOS_NET_TCP_LISTEN_STATE;
     return true;
 }
@@ -600,7 +602,7 @@ fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer) {
 
     sched::sleep_until(s->poll_wq, [&]() {
         sync::IrqLockGuard g(s->lock);
-        return s->accept_count > 0;
+        return s->accept.count > 0;
     });
 
     auto* const child = dequeue_child(s);
@@ -686,7 +688,7 @@ isize sock_send(fs::File* sock_file, const void* buf, usize len) {
             lport = s->local.port;
             rport = s->peer.port;
             peer_ip = s->peer.ip;
-            win = static_cast<u16>(MINIOS_NET_SOCKET_RX_BYTES - s->rx_count);
+            win = static_cast<u16>(s->rx.space());
         }
 
         if (!tcp_send_segment(peer_ip, lport, rport, seq, ack, MINIOS_NET_TCP_PSH_MASK | MINIOS_NET_TCP_ACK_MASK, win,
@@ -709,18 +711,14 @@ isize sock_recv(fs::File* sock_file, void* buf, usize len) {
 
     sched::sleep_until(s->poll_wq, [&]() {
         sync::IrqLockGuard g(s->lock);
-        return s->rx_count > 0 || s->peer_closed;
+        return s->rx.size() > 0 || s->peer_closed;
     });
 
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
     {
         sync::IrqLockGuard g(s->lock);
-        while (got < len && s->rx_count > 0) {
-            dst[got++] = s->rx_ring[s->rx_head];
-            s->rx_head = (s->rx_head + 1) % MINIOS_NET_SOCKET_RX_BYTES;
-            --s->rx_count;
-        }
+        got = s->rx.read(dst, len);
     }
     return static_cast<isize>(got);
 }
@@ -793,7 +791,7 @@ namespace detail {
 i32 listen_limit(fs::File& file) {
     auto& listener = *static_cast<Socket*>(file.priv);
     sync::IrqLockGuard guard(listener.lock);
-    return listener.backlog;
+    return listener.accept.backlog;
 }
 
 EnqueueResult simulate_connection(fs::File& file) {

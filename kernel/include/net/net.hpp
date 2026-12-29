@@ -54,7 +54,7 @@ i64 ping(u32 dst_ip, u16 seq = 1, u64 timeout_ticks = 100);
 // ---------------------------------------------------------------------------
 fs::File* sock_create(i32 sock_type);
 bool sock_bind(fs::File* sock_file, SockAddr addr);
-// 课程中半连接和待 accept 连接共用队列。有效长度限制在 1 到 MINIOS_NET_SOCKET_BACKLOG_LIMIT。
+// 半连接和待 accept 连接分别排队，共用总容量。有效长度限制在 1 到 MINIOS_NET_SOCKET_BACKLOG_LIMIT。
 constexpr i32 MINIOS_NET_SOCKET_BACKLOG_LIMIT = 4096;
 bool sock_listen(fs::File* sock_file, i32 backlog = MINIOS_NET_SOCKET_BACKLOG_LIMIT);
 fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer = nullptr);
@@ -69,6 +69,17 @@ struct LookupSample {
 };
 LookupSample take_lookup_sample();
 #endif
+enum class SocketError : u8 {
+    MINIOS_NET_SOCKET_ERROR_NONE,
+    MINIOS_NET_SOCKET_ERROR_REFUSED,
+    MINIOS_NET_SOCKET_ERROR_RESET,
+    MINIOS_NET_SOCKET_ERROR_TIMEOUT,
+    MINIOS_NET_SOCKET_ERROR_RESOURCE,
+};
+// 调用者持有套接字文件。读错误会原子清空记录，选项操作不分配内存。
+[[nodiscard]] SocketError take_socket_error(fs::File& file);
+void set_reuse_address(fs::File& file, bool enabled);
+
 struct SocketInfo {
     i32 type;
     SockAddr local;
@@ -76,6 +87,8 @@ struct SocketInfo {
     bool listening;
     bool connecting;
     bool connected;
+    bool reuse;
+    SocketError error;
 };
 SocketInfo socket_info(fs::File& file);
 enum class AcceptStatus : u8 {
@@ -99,6 +112,7 @@ constexpr isize MINIOS_NET_RECEIVE_FAULT_RESULT = -3;
 [[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize len, ReceiveCopy copy, SockAddr* source,
                                  bool nonblocking);
 bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks = 500);
+constexpr isize MINIOS_NET_SEND_NOBUFS_RESULT = -2;
 // Returns bytes owned by the retransmission queue. A full window gives
 // a short write or zero. Retry the unsent suffix after POLLOUT.
 isize sock_send(fs::File* sock_file, const void* buf, usize len);

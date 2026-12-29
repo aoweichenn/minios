@@ -10,6 +10,7 @@
 #include <net/net.hpp>
 #include <proc/container.hpp>
 #include <sched/sched.hpp>
+#include <sync/intrusive_index.hpp>
 #include <sync/spinlock.hpp>
 #include <tests/boot.hpp>
 
@@ -20,6 +21,44 @@ using namespace ::net;
 // ---------------------------------------------------------------------------
 
 namespace {
+
+struct IndexedItem {
+    lib::ListHead link;
+    usize key;
+};
+struct PairIndex {
+    static constexpr usize MINIOS_SYNC_INDEX_BUCKET_COUNT = 2;
+    static usize key(const IndexedItem& item) { return item.key; }
+};
+void test_intrusive_index() {
+    sync::IntrusiveIndex<IndexedItem, &IndexedItem::link, PairIndex, true> index;
+    IndexedItem first{{}, 1};
+    IndexedItem other{{}, 3};
+    index.insert(first);
+    index.insert(other);
+    IndexedItem* retained = nullptr;
+    const auto find = [&](usize key) {
+        return index.find(
+            key, [key](const IndexedItem& item) { return item.key == key; },
+            [&](IndexedItem& item) { retained = &item; });
+    };
+    const auto collision = find(first.key);
+    KASSERT(collision && retained == &first, "index returned colliding key");
+    index.erase(first);
+    retained = nullptr;
+    const auto stale = find(first.key);
+    KASSERT(!stale && !retained, "index retained erased key");
+    first.key = 2;
+    index.insert(first);
+    const auto reused = find(first.key);
+    KASSERT(reused && retained == &first, "index failed to reinsert");
+    index.erase(other);
+    index.erase(first);
+    const auto visits = index.take_sample();
+    KASSERT(visits.searches == 3 && visits.probes == 4, "index lookup cost");
+    const auto cleared = index.take_sample();
+    KASSERT(!cleared.searches && !cleared.probes, "index reset");
+}
 
 fs::File* g_tcp_listen_sock = nullptr;
 lib::Atomic<bool> g_tcp_server_ready{false};
@@ -237,6 +276,7 @@ void test_network_namespaces() {
 }  // namespace
 
 void check_network() {
+    test_intrusive_index();
     test_network_namespaces();
     KASSERT(dns::valid_hostname("n-1.test."), "absolute DNS name");
     KASSERT(!dns::valid_hostname("-bad.test"), "leading hyphen");

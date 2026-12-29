@@ -67,6 +67,10 @@ int32_t client(sockaddr_in address) {
     if (end < 0) {
         return 13;
     }
+    const auto fault = recv(fd, reinterpret_cast<void*>(1), 1, 0);
+    if (fault != -1 || errno != EFAULT) {
+        return 21;
+    }
     const auto ok = match(fd, MINIOS_LAB_HTTP_RESPONSE_HEADER);
     if (!ok) {
         return 14;
@@ -149,6 +153,36 @@ bool bind_local(int32_t fd, sockaddr_in& addr) {
         return false;
     }
     return addr.sin_port != 0 && addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+}
+
+bool enable_reuse(int32_t fd) {
+    int32_t enabled = 1;
+    const auto rc = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+    if (rc) {
+        return false;
+    }
+    enabled = 0;
+    socklen_t size = sizeof(enabled);
+    const auto loaded = getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, &size);
+    return !loaded && enabled != 0;
+}
+
+// 占用一个未 listen 的端口，避免依赖系统已有服务或选用固定端口。
+bool refused(sockaddr_in address) {
+    const auto fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    const auto result = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    if (result != -1 || errno != EINPROGRESS) {
+        return false;
+    }
+    int32_t error = 0;
+    socklen_t len = sizeof(error);
+    const auto loaded = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len);
+    if (loaded || error != ECONNREFUSED) {
+        return false;
+    }
+    const auto second = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len);
+    close(fd);
+    return !second && !error;
 }
 
 bool datagram() {
@@ -278,11 +312,23 @@ int32_t run() {
     if (!bound) {
         return 2;
     }
+    const auto enabled = enable_reuse(fd);
+    if (!enabled) {
+        return 22;
+    }
+    const auto rejected = refused(address);
+    if (!rejected) {
+        return 23;
+    }
     const auto active = listen(fd, MINIOS_LAB_HTTP_CLIENT_COUNT);
     if (active) {
         return 3;
     }
     const auto duplicate = socket(AF_INET, SOCK_STREAM, 0);
+    const auto reusable = enable_reuse(duplicate);
+    if (!reusable) {
+        return 24;
+    }
     const auto collision = bind(duplicate, reinterpret_cast<sockaddr*>(&address), sizeof(address));
     if (collision != -1 || errno != EADDRINUSE) {
         return 4;

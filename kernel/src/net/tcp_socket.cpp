@@ -150,6 +150,8 @@ struct Socket {
     sync::IrqSpinLock lock;
     StreamBuffer* rx = nullptr;
     bool peer_closed = false;
+    bool reuse = false;
+    SocketError error = SocketError::MINIOS_NET_SOCKET_ERROR_NONE;
     bool read_shutdown = false;
     bool write_shutdown = false;
     Socket* listener = nullptr;  // 半连接持有，转入就绪队列或监听端关闭时归还一次。
@@ -252,7 +254,7 @@ bool matches_address(const Socket& s, u32 ip, u16 port) {
 }
 
 // The table lock serializes all address reservations, including automatic binds.
-bool port_busy_locked(const Socket& socket, SockAddr addr) {
+bool port_busy_locked(const Socket& socket, SockAddr addr, bool reuse) {
     return g_routes.find(
         Routes::local(addr.port),
         [&](Socket& other) {
@@ -263,8 +265,14 @@ bool port_busy_locked(const Socket& socket, SockAddr addr) {
                 return false;
             }
             sync::IrqLockGuard guard(other.lock);
-            if (other.detached) {
+            if (other.detached && reuse) {
                 return false;
+            }
+            // 已经监听的 TCP 端口始终排他。显式 UDP 绑定要求双方均允许地址复用。
+            if (reuse && other.reuse) {
+                if (socket.type == MINIOS_NET_SOCKET_DGRAM_TYPE) {
+                    return false;
+                }
             }
             return !addr.ip || matches_address(other, addr.ip, addr.port);
         },
@@ -283,7 +291,7 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
         return automatic;
     }
     if (addr.port) {
-        if (port_busy_locked(socket, addr)) {
+        if (port_busy_locked(socket, addr, socket.reuse)) {
             return false;
         }
     } else {
@@ -297,7 +305,7 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
             if (!cursor) {
                 cursor = MINIOS_NET_SOCKET_EPHEMERAL_START;
             }
-            if (!port_busy_locked(socket, addr)) {
+            if (!port_busy_locked(socket, addr, false)) {
                 break;
             }
             addr.port = 0;
@@ -686,7 +694,8 @@ u32 send_capacity_locked(const Socket& s) {
     return outstanding < limit ? limit - outstanding : 0;
 }
 
-void abort_connection_locked(Socket& s) {
+void abort_connection_locked(Socket& s, SocketError reason) {
+    s.error = reason;
     s.tcp_state = TcpState::MINIOS_NET_TCP_CLOSED_STATE;
     s.peer_closed = true;
     s.clear_segments();
@@ -709,8 +718,8 @@ u32 sock_fops_poll(fs::File* f, sched::WaitQueueHead** out_wq) {
         *out_wq = &s->poll_wq;
     }
 
-    u32 events = 0;
     sync::IrqLockGuard g(s->lock);
+    u32 events = s->error == SocketError::MINIOS_NET_SOCKET_ERROR_NONE ? 0 : fs::MINIOS_FS_POLL_ERR_MASK;
     if (s->type == MINIOS_NET_SOCKET_DGRAM_TYPE) {
         if (!s->udp_rx_queue.empty()) {
             events |= fs::MINIOS_FS_POLL_IN_MASK;
@@ -1093,7 +1102,10 @@ void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) 
                 return;
             }
             completed = exact->listener != nullptr;
-            abort_connection_locked(*exact);
+            const auto opening = exact->tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE;
+            const auto reason =
+                opening ? SocketError::MINIOS_NET_SOCKET_ERROR_REFUSED : SocketError::MINIOS_NET_SOCKET_ERROR_RESET;
+            abort_connection_locked(*exact, reason);
             wake_events |= fs::MINIOS_FS_POLL_IN_MASK | fs::MINIOS_FS_POLL_HUP_MASK | fs::MINIOS_FS_POLL_ERR_MASK;
         } else {
             if (!valid_ack_locked(*exact, segment)) {
@@ -1104,7 +1116,12 @@ void handle_segment(Socket* exact, const IncomingSegment& segment, SkBuff* skb) 
             }
             const auto was_blocked = !send_capacity_locked(*exact);
             const auto window_changed = win != exact->congestion.peer_win;
-            exact->congestion.peer_win = win;
+            // 相同累计确认号下窗口只会因对端读取而扩大，旧的零窗报告可能乱序到达。
+            // 握手和新的累计确认更新基准，允许窗口缩小到零。
+            const auto advanced = ack != exact->snd_una || (flags & MINIOS_NET_TCP_SYN_MASK);
+            if (advanced || win > exact->congestion.peer_win) {
+                exact->congestion.peer_win = win;
+            }
             const auto active_open = exact->tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE;
             if (active_open || exact->tcp_state == TcpState::MINIOS_NET_TCP_SYN_RCVD_STATE) {
                 if (active_open) {
@@ -1238,6 +1255,11 @@ void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     const auto match = match_connection(segment, dst_ip, skb->network);
     lib::ScopedOwner<Socket, sock_put> connection(match.socket);
     if (!connection) {
+        // 只回答新建连接的 SYN，避免两个关闭端互相响应复位。
+        if (segment.flags == MINIOS_NET_TCP_SYN_MASK) {
+            const auto reset = MINIOS_NET_TCP_RST_MASK | MINIOS_NET_TCP_ACK_MASK;
+            tcp_send_segment(skb->network, src_ip, segment.dport, segment.sport, 0, segment.seq + 1, reset, 0);
+        }
         return;
     }
     if (match.passive) {
@@ -1305,7 +1327,7 @@ void tcp_timer_tick() {
                 if (nabort == MINIOS_NET_TCP_BATCH_LIMIT) {
                     continue;
                 }
-                abort_connection_locked(*s);
+                abort_connection_locked(*s, SocketError::MINIOS_NET_SOCKET_ERROR_TIMEOUT);
                 sock_get(s);
                 to_abort[nabort++] = s;
                 continue;
@@ -1441,6 +1463,9 @@ bool sock_listen(fs::File* sock_file, i32 backlog) {
     }
     auto* s = static_cast<Socket*>(sock_file->priv);
     sync::IrqLockGuard g(s->lock);
+    if (s->accepted_child || s->write_shutdown) {
+        return false;
+    }
     if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE || !s->bound) {
         return false;
     }
@@ -1467,7 +1492,22 @@ SocketInfo socket_info(fs::File& file) {
     const auto listening = s.tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE;
     const auto connecting = s.tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE;
     const auto connected = accepts_segment(s.tcp_state) || s.write_shutdown;
-    return {s.type, s.local, s.peer, listening, connecting, connected};
+    return {s.type, s.local, s.peer, listening, connecting, connected, s.reuse, s.error};
+}
+
+SocketError take_socket_error(fs::File& file) {
+    auto& s = *static_cast<Socket*>(file.priv);
+    sync::IrqLockGuard guard(s.lock);
+    const auto error = s.error;
+    s.error = SocketError::MINIOS_NET_SOCKET_ERROR_NONE;
+    return error;
+}
+
+void set_reuse_address(fs::File& file, bool enabled) {
+    auto& s = *static_cast<Socket*>(file.priv);
+    sync::IrqLockGuard table(g_sock_table_lock);
+    sync::IrqLockGuard guard(s.lock);
+    s.reuse = enabled;
 }
 
 bool wait_writable(fs::File& file) {
@@ -1555,6 +1595,10 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
         return false;
     }
 
+    // 被动连接的远端端口属于路由索引键，发布后直到摘除都不能改变。
+    if (s->accepted_child) {
+        return false;
+    }
     const auto bound = bind_for_peer(*s, peer.ip);
     if (!bound) {
         return false;
@@ -1566,6 +1610,10 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
         if (s->tcp_state != TcpState::MINIOS_NET_TCP_CLOSED_STATE) {
             return false;
         }
+        if (s->write_shutdown) {
+            return false;
+        }
+        s->error = SocketError::MINIOS_NET_SOCKET_ERROR_NONE;
         s->clear_segments();
         s->rx->clear();
         s->congestion = {};
@@ -1583,7 +1631,7 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
         win = advertised_window_locked(s);
         const auto queued = enqueue_retrans_locked(s, syn_seq, MINIOS_NET_TCP_SYN_MASK, nullptr, 0);
         if (!queued) {
-            abort_connection_locked(*s);
+            abort_connection_locked(*s, SocketError::MINIOS_NET_SOCKET_ERROR_RESOURCE);
             return false;
         }
     }
@@ -1592,7 +1640,7 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
         tcp_send_segment(s->network, peer.ip, lport, peer.port, syn_seq, 0, MINIOS_NET_TCP_SYN_MASK, win);
     if (!transmitted) {
         sync::IrqLockGuard guard(s->lock);
-        abort_connection_locked(*s);
+        abort_connection_locked(*s, SocketError::MINIOS_NET_SOCKET_ERROR_RESOURCE);
         return false;
     }
 
@@ -1619,7 +1667,7 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
 
     sync::IrqLockGuard guard(s->lock);
     if (s->tcp_state == TcpState::MINIOS_NET_TCP_SYN_SENT_STATE) {
-        abort_connection_locked(*s);
+        abort_connection_locked(*s, SocketError::MINIOS_NET_SOCKET_ERROR_TIMEOUT);
     }
     return can_send(*s);
 }
@@ -1663,7 +1711,7 @@ isize sock_send(fs::File* sock_file, const void* buf, usize len) {
             const auto queued =
                 enqueue_retrans_locked(s, seq, MINIOS_NET_TCP_PSH_MASK | MINIOS_NET_TCP_ACK_MASK, src + sent, chunk);
             if (!queued) {
-                return sent ? static_cast<isize>(sent) : -1;
+                return sent ? static_cast<isize>(sent) : MINIOS_NET_SEND_NOBUFS_RESULT;
             }
             s->snd_nxt += static_cast<u32>(chunk);
             ack = s->rcv_nxt;
@@ -1930,6 +1978,18 @@ bool check_control_segments() {
     if (socket.snd_una != original || socket.retrans_queue.empty()) {
         return false;
     }
+    // 同一 ACK 的开窗通知先到，先前发出的零窗口报告迟到，发送方仍须能继续。
+    control.seq = socket.rcv_nxt;
+    control.ack = original;
+    socket.congestion.peer_win = 0;
+    control.win = 16;
+    handle_segment(&socket, control, empty.get());
+    control.win = 0;
+    handle_segment(&socket, control, empty.get());
+    if (socket.congestion.peer_win != 16) {
+        return false;
+    }
+    control.seq += MINIOS_NET_SOCKET_RX_BYTES;
     control.flags = MINIOS_NET_TCP_RST_MASK;
     handle_segment(&socket, control, empty.get());
     if (socket.peer_closed || socket.ooo_count != 1) {

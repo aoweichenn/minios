@@ -36,6 +36,9 @@ constexpr i64 MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE = -99;
 constexpr i64 MINIOS_PROC_SOCKET_EISCONN_CODE = -106;
 constexpr i64 MINIOS_PROC_SOCKET_ENOTCONN_CODE = -107;
 constexpr i64 MINIOS_PROC_SOCKET_ECONNREFUSED_CODE = -111;
+constexpr i64 MINIOS_PROC_SOCKET_ECONNRESET_CODE = -104;
+constexpr i64 MINIOS_PROC_SOCKET_ETIMEDOUT_CODE = -110;
+constexpr i64 MINIOS_PROC_SOCKET_EALREADY_CODE = -114;
 constexpr i64 MINIOS_PROC_SOCKET_EINPROGRESS_CODE = -115;
 constexpr i64 MINIOS_PROC_SOCKET_ECONNABORTED_CODE = -103;
 constexpr i64 MINIOS_PROC_SOCKET_ENOBUFS_CODE = -105;
@@ -45,6 +48,9 @@ constexpr u64 MINIOS_PROC_SOCKET_OPEN_FLAGS = MINIOS_PROC_SOCKET_NONBLOCK_FLAG |
 constexpr u64 MINIOS_PROC_SOCKET_DONTWAIT_FLAG = 0x40;
 constexpr u64 MINIOS_PROC_SOCKET_NOSIGNAL_FLAG = 0x4000;
 constexpr u64 MINIOS_PROC_SOCKET_OPTION_LEVEL = 1;
+constexpr u64 MINIOS_PROC_SOCKET_REUSE_OPTION = 2;
+constexpr u64 MINIOS_PROC_SOCKET_ERROR_OPTION = 4;
+constexpr u64 MINIOS_PROC_SOCKET_CONNECT_TICKS = 500;
 constexpr u64 MINIOS_PROC_SOCKET_TYPE_OPTION = 3;
 constexpr u64 MINIOS_PROC_SOCKET_LISTEN_OPTION = 30;
 constexpr u64 MINIOS_PROC_SOCKET_SHUT_BOTH = 2;
@@ -205,6 +211,28 @@ i64 accept_socket(fs::File& file, vaddr_t dst, vaddr_t len, u64 flags) {
     return install(child, flags);
 }
 
+i64 socket_error(net::SocketError error) {
+    using enum net::SocketError;
+    switch (error) {
+        case MINIOS_NET_SOCKET_ERROR_NONE: {
+            return 0;
+        }
+        case MINIOS_NET_SOCKET_ERROR_REFUSED: {
+            return MINIOS_PROC_SOCKET_ECONNREFUSED_CODE;
+        }
+        case MINIOS_NET_SOCKET_ERROR_RESET: {
+            return MINIOS_PROC_SOCKET_ECONNRESET_CODE;
+        }
+        case MINIOS_NET_SOCKET_ERROR_TIMEOUT: {
+            return MINIOS_PROC_SOCKET_ETIMEDOUT_CODE;
+        }
+        case MINIOS_NET_SOCKET_ERROR_RESOURCE: {
+            return MINIOS_PROC_SOCKET_ENOBUFS_CODE;
+        }
+    }
+    return MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
 i64 endpoint(fs::File& file, u64 op, vaddr_t src, u64 length) {
     net::SockAddr addr{};
     const auto error = address_in(src, length, addr);
@@ -230,15 +258,30 @@ i64 endpoint(fs::File& file, u64 op, vaddr_t src, u64 length) {
     if (state.connected) {
         return MINIOS_PROC_SOCKET_EISCONN_CODE;
     }
+    if (state.connecting) {
+        return MINIOS_PROC_SOCKET_EALREADY_CODE;
+    }
+    if (state.listening) {
+        return MINIOS_PROC_SOCKET_EISCONN_CODE;
+    }
     const auto wait = !nonblocking(file, 0);
-    const auto connected = net::sock_connect(&file, addr, wait ? 500 : 0);
+    const auto connected = net::sock_connect(&file, addr, wait ? MINIOS_PROC_SOCKET_CONNECT_TICKS : 0);
+    if (!wait) {
+        // 回环可以在系统调用返回前完成握手或收到 RST。异步结果仍由 SO_ERROR 读取。
+        const auto after = net::socket_info(file);
+        if (connected || after.connecting) {
+            return MINIOS_PROC_SOCKET_EINPROGRESS_CODE;
+        }
+        if (after.error == net::SocketError::MINIOS_NET_SOCKET_ERROR_REFUSED) {
+            return MINIOS_PROC_SOCKET_EINPROGRESS_CODE;
+        }
+    }
     if (connected) {
         return 0;
     }
-    if (net::socket_info(file).connecting) {
-        return MINIOS_PROC_SOCKET_EINPROGRESS_CODE;
-    }
-    return MINIOS_PROC_SOCKET_ECONNREFUSED_CODE;
+    const auto reason = net::take_socket_error(file);
+    const auto result = socket_error(reason);
+    return result ? result : MINIOS_PROC_SOCKET_ECONNREFUSED_CODE;
 }
 
 i64 get_name(fs::File& file, vaddr_t dst, vaddr_t len, bool peer) {
@@ -254,6 +297,22 @@ i64 get_name(fs::File& file, vaddr_t dst, vaddr_t len, bool peer) {
     return out.store(peer ? info.peer : info.local);
 }
 
+i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
+    if (level != MINIOS_PROC_SOCKET_OPTION_LEVEL || option != MINIOS_PROC_SOCKET_REUSE_OPTION) {
+        return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+    }
+    i32 value = 0;
+    if (len < sizeof(value)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto copied = syscall::copy_from_user(&value, src, sizeof(value));
+    if (!copied) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    net::set_reuse_address(file, value != 0);
+    return 0;
+}
+
 i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) {
     if (level != MINIOS_PROC_SOCKET_OPTION_LEVEL) {
         return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
@@ -261,6 +320,13 @@ i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) 
     const auto info = net::socket_info(file);
     i32 value = 0;
     switch (option) {
+        case MINIOS_PROC_SOCKET_REUSE_OPTION: {
+            value = info.reuse;
+            break;
+        }
+        case MINIOS_PROC_SOCKET_ERROR_OPTION: {
+            break;
+        }
         case MINIOS_PROC_SOCKET_TYPE_OPTION: {
             value = info.type;
             break;
@@ -283,6 +349,10 @@ i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) 
     }
     if (static_cast<usize>(size) > sizeof(value)) {
         size = sizeof(value);
+    }
+    if (option == MINIOS_PROC_SOCKET_ERROR_OPTION) {
+        const auto reason = net::take_socket_error(file);
+        value = static_cast<i32>(-socket_error(reason));
     }
     const auto stored = syscall::copy_to_user(dst, &value, size);
     if (!stored) {
@@ -357,6 +427,9 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
     }
     for (;;) {
         const auto sent = net::sock_send(&file, buffer, size);
+        if (sent == net::MINIOS_NET_SEND_NOBUFS_RESULT) {
+            return MINIOS_PROC_SOCKET_ENOBUFS_CODE;
+        }
         if (sent < 0) {
             if (!(flags & MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
                 broken_pipe();
@@ -480,7 +553,7 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
             return get_option(*file, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_SETSOCKOPT_NUMBER: {
-            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+            return set_option(*file, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_SENDTO_NUMBER: {
             net::SockAddr to{};

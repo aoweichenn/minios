@@ -29,7 +29,4 @@ u64 ipi_count(u32 cpu_index);
 void dispatch_to_secondaries(CpuTaskFn fn);
 void wait_secondaries_idle();
 
-// Run Phase 3 multi-core concurrency stress tests (TicketSpinLock, PerCpuCounter, SeqLock, RCU, IPI)
-void run_selftests();
-
 }  // namespace arch::smp

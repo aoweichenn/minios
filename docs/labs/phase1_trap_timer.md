@@ -112,7 +112,7 @@ QEMU `virt` 的硬件时钟频率为 **10 MHz**（`MINIOS_ARCH_TIMER_TIMEBASE_HZ
    ```
 5. 若 `prev_fp <= fp`（栈底或异常破坏），停止；否则 `fp = prev_fp;` 继续向上回溯！
 
-> **验证小技巧**：跑通后把打印出的几个 `ra=0x...` 去 `build/kernel.asm` 里搜一下，你会亲眼看到完整的 `backtrace_probe_leaf -> backtrace_probe_mid -> run_phase1_selftest -> kmain -> _start` 调用链！
+> **验证小技巧**：跑通后把打印出的几个 `ra=0x...` 去 `build/kernel.asm` 里搜一下，你会亲眼看到完整的 `backtrace_probe_leaf -> backtrace_probe_mid -> tests::check_interrupts -> kmain -> _start` 调用链！
 
 ---
 
@@ -142,4 +142,4 @@ make dump       # 生成 build/kernel.asm 查看指令编码和函数地址
 
 1. 为什么我们在 `csr.hpp` 里写的 `IrqGuard` 要保存 `was_enabled_` 并在析构时按原状态恢复，而不是析构时直接 `enable_irq()`？
 2. 当时钟中断发生时，硬件已经自动把 `sstatus.SIE` 清零了；那么 `sret` 返回之后，中断为什么又自动恢复开启了？如果 `trap_dispatch` 忘记保存/恢复 `sstatus`，会发生什么？
-3. 在 `kmain.cpp` 中，为什么 `run_phase1_selftest` 等待 5 次 tick 时，`g_ticks` 在 `timer.cpp` 里需要声明为 `volatile`（或者后续改用 `std::atomic`）？如果没有 `volatile`，在 `-O2` 优化下 `while (arch::timer::ticks() < 5)` 会发生什么？
+3. 在 `kernel/src/tests/interrupts.cpp` 中，为什么 `tests::check_interrupts` 等待 5 次 tick 时，`g_ticks` 在 `timer.cpp` 里需要声明为 `volatile`（或者后续改用 `std::atomic`）？如果没有 `volatile`，在 `-O2` 优化下 `while (arch::timer::ticks() < 5)` 会发生什么？

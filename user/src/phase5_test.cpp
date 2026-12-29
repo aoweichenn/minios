@@ -1,9 +1,17 @@
 #include <abi/limits.hpp>
 #include <syscall_user.hpp>
 
-extern "C" [[noreturn]] void _start() {
-    user::puts("[user] Hello from genuine RISC-V U-Mode ELF64 process!\n");
+namespace {
+constexpr uint64_t MINIOS_USER_TEST_PAGE_BYTES = 4096;
+constexpr uint32_t MINIOS_USER_TEST_RW_MASK = user::MINIOS_USER_PROT_READ_MASK | user::MINIOS_USER_PROT_WRITE_MASK;
+constexpr uint64_t MINIOS_USER_TEST_PAGE_WORDS = MINIOS_USER_TEST_PAGE_BYTES / sizeof(uint64_t);
+constexpr uint64_t MINIOS_USER_TEST_COW_BYTES = 2 * MINIOS_USER_TEST_PAGE_BYTES;
+constexpr uint64_t MINIOS_USER_TEST_SECOND_PAGE_MASK = 0xff;
+constexpr uint64_t MINIOS_USER_TEST_PARENT_UPDATE = 0x9988776655443322ULL;
+constexpr int64_t MINIOS_USER_TEST_CHILD_STATUS = 55;
+constexpr int64_t MINIOS_USER_TEST_SEGFAULT_STATUS = -11;
 
+void check_stack() {
     // 触及栈底附近的页面，确认按需分配支持完整的 8 MiB 栈区。
     static_assert(abi::MINIOS_ABI_USER_STACK_BYTES == 8ULL * 1024 * 1024);
     constexpr uint64_t MINIOS_USER_TEST_STACK_PROBE = 0xA5;
@@ -15,11 +23,12 @@ extern "C" [[noreturn]] void _start() {
         user::exit(1);
     }
     user::puts("[limits] user stack 8 MiB: PASS\n");
+}
 
+void check_sparse_mapping() {
     // 只写三个页面。128 MiB 虚拟机也应能保留整个 4 GiB 地址范围。
     constexpr uint64_t MINIOS_USER_TEST_MAPPING_BYTES = 4ULL << 30;
-    constexpr uint64_t MINIOS_USER_TEST_PAGE_BYTES = 4096;
-    constexpr uint32_t MINIOS_USER_TEST_RW_MASK = user::MINIOS_USER_PROT_READ_MASK | user::MINIOS_USER_PROT_WRITE_MASK;
+
     auto* const mapping =
         static_cast<uint8_t*>(user::mmap(nullptr, MINIOS_USER_TEST_MAPPING_BYTES, MINIOS_USER_TEST_RW_MASK));
     if (!mapping ||
@@ -65,7 +74,7 @@ extern "C" [[noreturn]] void _start() {
         user::exit(33);
     }
     const auto probe_status = user::wait(probe);
-    if (probe_status != -11) {
+    if (probe_status != MINIOS_USER_TEST_SEGFAULT_STATUS) {
         user::exit(33);
     }
     const auto reused = user::mmap(nullptr, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK);
@@ -85,7 +94,9 @@ extern "C" [[noreturn]] void _start() {
     if (released != 0) {
         user::exit(34);
     }
+}
 
+void check_kernel_isolation() {
     constexpr uint64_t MINIOS_USER_TEST_KERNEL_VA = 0xffffffc080200000ULL;
     auto* const kernel = reinterpret_cast<void*>(MINIOS_USER_TEST_KERNEL_VA);
     const auto kernel_mapping = user::mmap(kernel, MINIOS_USER_TEST_PAGE_BYTES, MINIOS_USER_TEST_RW_MASK);
@@ -109,51 +120,65 @@ extern "C" [[noreturn]] void _start() {
         user::exit(36);
     }
     const auto denied_status = user::wait(denied);
-    if (denied_status != -11) {
+    if (denied_status != MINIOS_USER_TEST_SEGFAULT_STATUS) {
         user::exit(36);
     }
-    user::puts("[limits] sparse 4 GiB, hole and zero reuse: PASS\n");
+}
 
 #ifdef MINIOS_USER_RECLAIM_TEST_ENABLED
-    // 单独的子进程消耗实际物理页，测试结束后父进程继续做写时复制和退出检查。
+constexpr uint64_t MINIOS_USER_RECLAIM_TEST_BYTES = 160ULL << 20;
+constexpr uint64_t MINIOS_USER_RECLAIM_PROBE_INTERVAL_BYTES = 1ULL << 20;
+constexpr uint64_t MINIOS_USER_RECLAIM_SAMPLE_STEP_BYTES = 64 * MINIOS_USER_TEST_PAGE_BYTES;
+constexpr int32_t MINIOS_USER_OOM_KILLED_STATUS = -9;
+
+// 每写满一段，再读取分散在早期页面里的标记，触发可能的换入。
+void verify_earlier_pages(const volatile uint64_t* data, uint64_t end) {
+    for (uint64_t old = 0; old < end; old += MINIOS_USER_RECLAIM_SAMPLE_STEP_BYTES) {
+        if (data[old / sizeof(uint64_t)] != old + 1) {
+            user::exit(83);
+        }
+    }
+}
+
+[[noreturn]] void consume_pages() {
+    auto* const data =
+        static_cast<volatile uint64_t*>(user::mmap(nullptr, MINIOS_USER_RECLAIM_TEST_BYTES, MINIOS_USER_TEST_RW_MASK));
+    if (!data) {
+        user::exit(80);
+    }
+    for (uint64_t offset = 0; offset < MINIOS_USER_RECLAIM_TEST_BYTES; offset += MINIOS_USER_TEST_PAGE_BYTES) {
+        data[offset / sizeof(uint64_t)] = offset + 1;
+        if (offset && offset % MINIOS_USER_RECLAIM_PROBE_INTERVAL_BYTES == 0) {
+            verify_earlier_pages(data, offset);
+        }
+    }
+    user::exit(81);
+}
+
+void check_reclaim() {
     const auto consumer = user::fork();
     if (consumer == 0) {
-        constexpr uint64_t MINIOS_USER_RECLAIM_TEST_BYTES = 160ULL << 20;
-        auto* const data = static_cast<volatile uint64_t*>(
-            user::mmap(nullptr, MINIOS_USER_RECLAIM_TEST_BYTES, MINIOS_USER_TEST_RW_MASK));
-        if (!data) {
-            user::exit(80);
-        }
-        for (uint64_t offset = 0; offset < MINIOS_USER_RECLAIM_TEST_BYTES; offset += MINIOS_USER_TEST_PAGE_BYTES) {
-            data[offset / sizeof(uint64_t)] = offset + 1;
-            // 定期读回老页，覆盖回收后再次访问时的换入路径。
-            if (offset && offset % (1ULL << 20) == 0) {
-                for (uint64_t old = 0; old < offset; old += 64 * MINIOS_USER_TEST_PAGE_BYTES) {
-                    if (data[old / sizeof(uint64_t)] != old + 1) {
-                        user::exit(83);
-                    }
-                }
-            }
-        }
-        user::exit(81);
+        consume_pages();
     }
     if (consumer < 0) {
         user::exit(82);
     }
-    constexpr int32_t MINIOS_USER_OOM_KILLED_STATUS = -9;
     const auto status = user::wait(consumer);
     if (status != MINIOS_USER_OOM_KILLED_STATUS) {
         user::exit(82);
     }
     user::puts("[reclaim] OOM child reaped, parent alive: PASS\n");
+}
 #endif
 
 #ifdef MINIOS_USER_TEST_PRESSURE_ENABLED
+void check_pressure() {
+    constexpr uint64_t MINIOS_USER_TEST_PRESSURE_ROUNDS = 3;
+    constexpr uint64_t MINIOS_USER_TEST_PRESSURE_PATTERN = 0xf3b835b9ULL;
     // 在 128 MiB RAM 上反复触及 80 MiB 的每一页。两端写入不同的模式以发现页别名。
     constexpr uint64_t MINIOS_USER_TEST_STRESS_BYTES = 80ULL << 20;
-    constexpr uint64_t MINIOS_USER_TEST_PAGE_WORDS = MINIOS_USER_TEST_PAGE_BYTES / sizeof(uint64_t);
     constexpr uint64_t MINIOS_USER_TEST_WORD_COUNT = MINIOS_USER_TEST_STRESS_BYTES / sizeof(uint64_t);
-    for (uint64_t pass = 1; pass <= 3; ++pass) {
+    for (uint64_t pass = 1; pass <= MINIOS_USER_TEST_PRESSURE_ROUNDS; ++pass) {
         auto* const buffer =
             static_cast<uint64_t*>(user::mmap(nullptr, MINIOS_USER_TEST_STRESS_BYTES, MINIOS_USER_TEST_RW_MASK));
         if (!buffer) {
@@ -164,11 +189,11 @@ extern "C" [[noreturn]] void _start() {
             if (words[i] != 0) {
                 user::exit(71);
             }
-            words[i] = (i + 1) * 0xf3b835b9ULL + pass;
+            words[i] = (i + 1) * MINIOS_USER_TEST_PRESSURE_PATTERN + pass;
             words[i + MINIOS_USER_TEST_PAGE_WORDS - 1] = i ^ pass;
         }
         for (uint64_t i = 0; i < MINIOS_USER_TEST_WORD_COUNT; i += MINIOS_USER_TEST_PAGE_WORDS) {
-            if (words[i] != (i + 1) * 0xf3b835b9ULL + pass ||
+            if (words[i] != (i + 1) * MINIOS_USER_TEST_PRESSURE_PATTERN + pass ||
                 words[i + MINIOS_USER_TEST_PAGE_WORDS - 1] != (i ^ pass)) {
                 user::exit(72);
             }
@@ -178,18 +203,18 @@ extern "C" [[noreturn]] void _start() {
         }
     }
     user::puts("[pressure] 3 x 20480 pages: PASS\n");
+}
 #endif
 
-    int64_t pid = user::getpid();
+void check_copy_on_write() {
+    const auto pid = user::getpid();
     if (pid <= 1) {
         user::puts("[user] FAIL: invalid pid\n");
         user::exit(1);
     }
 
-    // 1. Test lazy anonymous mmap (2 pages = 8 KiB, zero physical pages
-    // allocated initially)
-    auto* buf = static_cast<volatile uint64_t*>(
-        user::mmap(nullptr, 8192, user::MINIOS_USER_PROT_READ_MASK | user::MINIOS_USER_PROT_WRITE_MASK));
+    auto* const buf =
+        static_cast<volatile uint64_t*>(user::mmap(nullptr, MINIOS_USER_TEST_COW_BYTES, MINIOS_USER_TEST_RW_MASK));
     if (!buf) {
         user::puts("[user] FAIL: mmap returned null\n");
         user::exit(2);
@@ -200,10 +225,11 @@ extern "C" [[noreturn]] void _start() {
     constexpr uint64_t MINIOS_USER_TEST_PARENT_VALUE = 0x1122334455667788ULL;
     constexpr uint64_t MINIOS_USER_TEST_CHILD_VALUE = 0xAAAABBBBCCCCDDDDULL;
     buf[0] = MINIOS_USER_TEST_PARENT_VALUE;
-    buf[512] = MINIOS_USER_TEST_PARENT_VALUE ^ 0xFFULL;  // Offset 4096 (second page)
+    buf[MINIOS_USER_TEST_PAGE_WORDS] =
+        MINIOS_USER_TEST_PARENT_VALUE ^ MINIOS_USER_TEST_SECOND_PAGE_MASK;  // Offset 4096 (second page)
 
     // 2. Fork a child process with Copy-on-Write (COW)!
-    int64_t child_pid = user::fork();
+    const auto child_pid = user::fork();
     if (child_pid < 0) {
         user::puts("[user] FAIL: fork failed\n");
         user::exit(3);
@@ -211,7 +237,8 @@ extern "C" [[noreturn]] void _start() {
 
     if (child_pid == 0) {
         // --- Child U-Mode process ---
-        if (buf[0] != MINIOS_USER_TEST_PARENT_VALUE || buf[512] != (MINIOS_USER_TEST_PARENT_VALUE ^ 0xFFULL)) {
+        if (buf[0] != MINIOS_USER_TEST_PARENT_VALUE ||
+            buf[MINIOS_USER_TEST_PAGE_WORDS] != (MINIOS_USER_TEST_PARENT_VALUE ^ MINIOS_USER_TEST_SECOND_PAGE_MASK)) {
             user::puts("[user] FAIL: child saw corrupted shared COW pages\n");
             user::exit(10);
         }
@@ -222,31 +249,51 @@ extern "C" [[noreturn]] void _start() {
             user::exit(11);
         }
         user::puts("[user-child] COW page split succeeded, exiting with code 55\n");
-        user::exit(55);
+        user::exit(MINIOS_USER_TEST_CHILD_STATUS);
     }
 
     // --- Parent U-Mode process ---
-    int64_t status = user::wait(child_pid);
-    if (status != 55) {
+    const auto status = user::wait(child_pid);
+    if (status != MINIOS_USER_TEST_CHILD_STATUS) {
         user::puts("[user] FAIL: unexpected child exit status\n");
         user::exit(20);
     }
 
     // Verify child's write did NOT corrupt parent's page!
-    if (buf[0] != MINIOS_USER_TEST_PARENT_VALUE || buf[512] != (MINIOS_USER_TEST_PARENT_VALUE ^ 0xFFULL)) {
+    if (buf[0] != MINIOS_USER_TEST_PARENT_VALUE ||
+        buf[MINIOS_USER_TEST_PAGE_WORDS] != (MINIOS_USER_TEST_PARENT_VALUE ^ MINIOS_USER_TEST_SECOND_PAGE_MASK)) {
         user::puts("[user] FAIL: COW isolation violated!\n");
         user::exit(21);
     }
 
     // Parent now writes to page 0 (refcount == 1 -> in-place COW upgrade
     // without copying!)
-    buf[0] = 0x9988776655443322ULL;
-    if (buf[0] != 0x9988776655443322ULL) {
+    buf[0] = MINIOS_USER_TEST_PARENT_UPDATE;
+    if (buf[0] != MINIOS_USER_TEST_PARENT_UPDATE) {
         user::puts("[user] FAIL: parent in-place COW write failed\n");
         user::exit(22);
     }
 
-    user::munmap(const_cast<uint64_t*>(buf), 8192);
+    const auto released = user::munmap(const_cast<uint64_t*>(buf), MINIOS_USER_TEST_COW_BYTES);
+    if (released != 0) {
+        user::exit(23);
+    }
     user::puts("[user-parent] U-Mode + Demand Paging + COW fork + munmap: PASS\n");
+}
+}  // namespace
+
+extern "C" [[noreturn]] void _start() {
+    user::puts("[user] Hello from genuine RISC-V U-Mode ELF64 process!\n");
+    check_stack();
+    check_sparse_mapping();
+    check_kernel_isolation();
+    user::puts("[limits] sparse 4 GiB, hole and zero reuse: PASS\n");
+#ifdef MINIOS_USER_RECLAIM_TEST_ENABLED
+    check_reclaim();
+#endif
+#ifdef MINIOS_USER_TEST_PRESSURE_ENABLED
+    check_pressure();
+#endif
+    check_copy_on_write();
     user::exit(0);
 }

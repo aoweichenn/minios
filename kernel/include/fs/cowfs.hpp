@@ -36,8 +36,4 @@ isize read_snapshot_file(const char* snap_name, const char* file_name, void* buf
 
 CowStats stats();
 
-// Topic A3 verification suite: CoW tree, O(1) snapshot, delta block check,
-// reflink zero-copy clone, and atomic rollback
-void run_selftests();
-
 }  // namespace fs::cowfs

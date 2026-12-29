@@ -75,16 +75,8 @@ bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len);
 // Invoked by trap_dispatch() on EXC_ECALL_U
 void dispatch(arch::trap::TrapFrame* tf);
 
-// Phase 5 end-to-end test: load embedded ELF64 binary, run in U-Mode (mmap +
-// COW fork + wait)
-void run_phase5_selftest();
-
 // Populate /bin/ush, /bin/hello, /bin/crash into VFS after fs::init()
 void install_user_binaries();
-
-// Verify U-Mode execve("/bin/hello") + U-Mode SIGSEGV isolation ("/bin/crash"
-// -> -11)
-void run_user_exec_selftest();
 
 // Boot PID 1's interactive User-Mode Shell (/bin/ush) in genuine RISC-V U-Mode!
 [[noreturn]] void launch_user_shell();

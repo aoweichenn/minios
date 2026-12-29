@@ -25,8 +25,8 @@ bool read_map(mm::MemoryMap& map) {
 }
 
 void print_map(const mm::MemoryMap& map) {
-    for (usize i = 0; i < map.count; ++i) {
-        std::cout << ' ' << map.ranges[i].start << ' ' << map.ranges[i].end;
+    for (usize i = 0; i < map.size(); ++i) {
+        std::cout << ' ' << map[i].start << ' ' << map[i].end;
     }
     std::cout << '\n';
 }

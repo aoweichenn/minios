@@ -22,7 +22,7 @@ void print_page_stats(const MemoryLayout& layout) {
     const auto reserved_pages = stats.total_pages - stats.managed_pages;
     lib::kprintf("[mm] Buddy ready: total=%lu pages, managed=%lu pages (%lu MiB free)\n", stats.total_pages,
                  stats.managed_pages, free_mib);
-    lib::kprintf("[mm] usable ranges=%lu, reserved=%lu pages, metadata=%lu bytes\n", layout.usable.count,
+    lib::kprintf("[mm] usable ranges=%lu, reserved=%lu pages, metadata=%lu bytes\n", layout.usable.size(),
                  reserved_pages, stats.metadata_bytes);
 }
 
@@ -38,8 +38,7 @@ void check_gap(Range gap) {
 // 仅检查内核末尾以后的直映区，内核和 Page 数组必须保留映射。
 void verify_layout(const MemoryLayout& layout, paddr_t kernel_end) {
     auto cursor = kernel_end;
-    for (usize i = 0; i < layout.usable.count; ++i) {
-        const auto range = layout.usable.ranges[i];
+    for (const auto range : layout.usable) {
         if (cursor < range.start) {
             check_gap({cursor, range.start});
         }
@@ -47,7 +46,7 @@ void verify_layout(const MemoryLayout& layout, paddr_t kernel_end) {
             cursor = range.end;
         }
     }
-    const auto end = layout.ram.ranges[layout.ram.count - 1].end;
+    const auto end = layout.ram[layout.ram.size() - 1].end;
     if (cursor < end) {
         check_gap({cursor, end});
     }

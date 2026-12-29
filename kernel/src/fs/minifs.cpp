@@ -1464,6 +1464,7 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
     if (!tx) {
         return false;
     }
+    const auto existing = block != 0;
     if (!block) {
         const auto group = (di.ino - 1) / g_sb_disk.inodes_per_group;
         block = alloc_block_wal_locked(tx, group);
@@ -1475,7 +1476,13 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             return false;
         }
     }
-    const auto written = drivers::virtio_blk::write_block(block, buf);
+    // 在已有块内扩展文件时，旧前缀和长度必须同时提交。未发布的新块可以直接写。
+    bool written = false;
+    if (existing) {
+        written = journal::log_write(block, buf);
+    } else {
+        written = drivers::virtio_blk::write_block(block, buf);
+    }
     if (!written) {
         return false;
     }
@@ -1485,7 +1492,11 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
     if (!saved) {
         return false;
     }
-    return tx.commit() == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*ino);
+    }
+    return committed != MINIOS_FS_MINIFS_COMMIT_ABORTED;
 }
 
 // 只删除文件末尾的映射。已保留的 extent 顺序不变，页内剩余字节和索引同时记入日志。

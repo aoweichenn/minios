@@ -1,15 +1,79 @@
 #include <arch/address.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 
 namespace fs {
 namespace {
-// ---------------------------------------------------------------------------
-// Generic Page-Cache-backed FileOps
-// ---------------------------------------------------------------------------
+constexpr usize MINIOS_FS_DIRECT_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+using PageRef = lib::ScopedOwner<CachedPage, page_cache::release_page>;
+
+// io_lock 阻止新的映射和缓存填充。脏页同步时已撤销共享映射写权限。
+// 写入采用独立缓冲区，只有后端接受完整页后才更新现有映射和缓存。
+bool direct_store(Inode& inode, u64 position, const u8* src, usize count, u8* scratch) {
+    const auto index = position / MINIOS_FS_DIRECT_PAGE_BYTES;
+    const auto offset = position % MINIOS_FS_DIRECT_PAGE_BYTES;
+    CachedPage* existing = nullptr;
+    const auto ready = page_cache::prepare_direct(inode, index, existing);
+    if (!ready) {
+        return false;
+    }
+    PageRef pinned(existing);
+    sync::IrqLockGuard writer(inode.writeback_lock);
+    const auto old_size = inode.size;
+    if (count < MINIOS_FS_DIRECT_PAGE_BYTES) {
+        const auto base = position - offset;
+        if (base < old_size) {
+            const auto loaded = inode.iops->read_page(&inode, index, scratch);
+            if (!loaded) {
+                return false;
+            }
+            const auto valid = old_size - base;
+            if (valid < MINIOS_FS_DIRECT_PAGE_BYTES) {
+                memset(scratch + valid, 0, MINIOS_FS_DIRECT_PAGE_BYTES - valid);
+            }
+        } else {
+            memset(scratch, 0, MINIOS_FS_DIRECT_PAGE_BYTES);
+        }
+    }
+    memcpy(scratch + offset, src, count);
+    if (position + count > old_size) {
+        inode.size = position + count;
+    }
+    const auto stored = inode.iops->write_page(&inode, index, scratch);
+    if (!stored) {
+        inode.size = old_size;
+        return false;
+    }
+    if (pinned) {
+        memcpy(arch::direct_ptr<u8>(pinned->data_pa), scratch, MINIOS_FS_DIRECT_PAGE_BYTES);
+    }
+    return true;
+}
+
+isize direct_write(File& file, u64 position, const u8* src, usize len) {
+    const auto pa = mm::buddy::alloc_kernel_pages(0, false);
+    if (!pa) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    usize done = 0;
+    while (done < len) {
+        const auto room = MINIOS_FS_DIRECT_PAGE_BYTES - position % MINIOS_FS_DIRECT_PAGE_BYTES;
+        const auto chunk = room < len - done ? room : len - done;
+        const auto stored = direct_store(*file.inode, position, src + done, chunk, arch::direct_ptr<u8>(pa));
+        if (!stored) {
+            break;
+        }
+        position += chunk;
+        file.offset = position;
+        done += chunk;
+    }
+    mm::buddy::free_page(pa);
+    return done ? static_cast<isize>(done) : static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE);
+}
 
 isize pc_file_read(File* file, void* buf, usize len) {
     if (!file || !file->inode) {
@@ -42,7 +106,13 @@ isize pc_file_read(File* file, void* buf, usize len) {
             if (chunk > to_read - done) {
                 chunk = to_read - done;
             }
-            const auto loaded = ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa));
+            CachedPage* existing = nullptr;
+            const auto ready = page_cache::prepare_direct(*ino, page_idx, existing);
+            PageRef pinned(existing);
+            bool loaded = false;
+            if (ready) {
+                loaded = ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa));
+            }
             if (!loaded) {
                 mm::buddy::free_page(tmp_pa);
                 if (done == 0) {
@@ -104,6 +174,15 @@ isize pc_file_write(File* file, const void* buf, usize len) {
 
     usize done = 0;
     const auto* src = static_cast<const u8*>(buf);
+    if (len && (file->flags & MINIOS_FS_OPEN_DIRECT_MASK)) {
+        if (!ino->iops || !ino->iops->read_page) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        if (!ino->iops->write_page) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_READ_ONLY_CODE);
+        }
+        return direct_write(*file, position, src, len);
+    }
 
     while (done < len) {
         u64 page_idx = position >> mm::MINIOS_MM_PAGE_OFFSET_BITS;

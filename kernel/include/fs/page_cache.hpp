@@ -46,6 +46,11 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr)
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 
+// 调用者持有 io_lock。只同步与直接 I/O 重叠的缓存页，不填充缓存。
+// 成功时若页已存在，通过 pinned 转交一个引用，调用者在直接传输结束后 release_page。
+// 查询按该文件的缓存页数线性扫描。写回失败时保留脏页，不转交引用。
+[[nodiscard]] bool prepare_direct(Inode& inode, u64 index, CachedPage*& pinned);
+
 // 已提交的元数据在原位写回时失败，记录到同一 inode 的错误序列。仅获取页缓存锁。
 void record_writeback_error(Inode& inode);
 

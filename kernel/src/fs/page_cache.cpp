@@ -265,6 +265,31 @@ void release_page(CachedPage* cp) {
     }
 }
 
+bool prepare_direct(Inode& inode, u64 index, CachedPage*& pinned) {
+    pinned = nullptr;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        const auto& pages = inode.cached_pages;
+        for (auto* it = pages.next; it != &pages; it = it->next) {
+            auto* const page = lib::container_of(it, &CachedPage::inode_link);
+            if (page->page_index == index) {
+                ++page->refcount;
+                pinned = page;
+                break;
+            }
+        }
+    }
+    if (!pinned) {
+        return true;
+    }
+    const auto flushed = writeback_page_unlocked(pinned);
+    if (!flushed) {
+        release_page(pinned);
+        pinned = nullptr;
+    }
+    return flushed;
+}
+
 void record_writeback_error(Inode& inode) {
     sync::IrqLockGuard guard(g_pc_lock);
     record_error_locked(inode);

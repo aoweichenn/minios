@@ -146,7 +146,10 @@ isize ovl_file_read(File* file, void* buf, usize bytes) {
     sync::IrqLockGuard guard(file->inode->io_lock);
     auto* const backing = node_of(file->inode).backing;
     backing->offset = file->offset;
+    const auto flags = backing->flags;
+    backing->flags |= file->flags & MINIOS_FS_OPEN_DIRECT_MASK;
     const auto result = read(backing, buf, bytes);
+    backing->flags = flags;
     file->offset = backing->offset;
     return result;
 }
@@ -164,7 +167,7 @@ isize ovl_file_write(File* file, const void* buf, usize bytes) {
     auto* const backing = node_of(inode).backing;
     // 由上层文件系统在自己的写锁内读取 EOF。联合 inode 独占这个后备句柄。
     const auto original_flags = backing->flags;
-    backing->flags |= file->flags & MINIOS_FS_OPEN_APPEND_MASK;
+    backing->flags |= file->flags & (MINIOS_FS_OPEN_APPEND_MASK | MINIOS_FS_OPEN_DIRECT_MASK);
     backing->offset = file->offset;
     const auto result = write(backing, buf, bytes);
     backing->flags = original_flags;

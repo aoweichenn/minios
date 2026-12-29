@@ -954,6 +954,47 @@ void test_writeback_history(const char* path, void (*fail_eviction)()) {
     KASSERT(removed, "cleanup writeback fixture");
 }
 
+void test_direct_consistency(const char* path, bool disk) {
+    TestFile buffered(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    TestFile direct(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
+    KASSERT(buffered && direct, "mixed I/O fixture");
+    write_fixture_text(buffered.get(), "old");
+    const auto saved = fsync(buffered.get());
+    KASSERT(saved, "mixed I/O seed");
+    write_fixture_text(direct.get(), "new");
+    expect_text(direct.get(), "new", strlen("new"));
+    expect_text(buffered.get(), "new", strlen("new"));
+    buffered->offset = 1;
+    write_fixture_text(buffered.get(), "x");
+    if (disk) {
+        direct->offset = 0;
+        drivers::virtio_blk::set_crash_after_writes(1);
+        char byte{};
+        const auto failed = read(direct.get(), &byte, 1);
+        drivers::virtio_blk::clear_crash_injection();
+        KASSERT(failed < 0 && !direct->offset, "read ignored dirty conflict");
+        const auto reported = fsync(direct.get());
+        KASSERT(!reported, "missing failed flush");
+    }
+    expect_text(direct.get(), "nxw", strlen("nxw"));
+    direct->offset = 2;
+    write_fixture_text(direct.get(), "yz");
+    expect_text(buffered.get(), "nxyz", strlen("nxyz"));
+    const auto evicted = page_cache::invalidate_inode(buffered->inode);
+    KASSERT(evicted, "direct write left dirty cache");
+    direct->offset = 1;
+    if (disk) {
+        drivers::virtio_blk::set_crash_after_writes(1);
+        const auto failed = write(direct.get(), "?", 1);
+        drivers::virtio_blk::clear_crash_injection();
+        KASSERT(failed < 0 && direct->offset == 1, "failed direct write advanced offset");
+    }
+    write_fixture_text(direct.get(), "A");
+    KASSERT(buffered->inode->cached_pages.empty(), "cold direct write populated cache");
+    expect_text(buffered.get(), "nAyz", strlen("nAyz"));
+    remove_fixture(path);
+}
+
 void test_file_modes() {
     auto* const dir = open("/tmp", MINIOS_FS_OPEN_RDWR_MODE);
     KASSERT(!dir, "writable directory");
@@ -1463,6 +1504,8 @@ void check_filesystems() {
     test_concurrent_append();
     test_append_positions("/cow/append_position");
     test_file_modes();
+    test_direct_consistency("/tmp/direct-mixed", false);
+    test_direct_consistency("/mnt/direct-mixed", true);
     lib::kprintf("[storage] directory snapshot and concurrent append: PASS\n");
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window

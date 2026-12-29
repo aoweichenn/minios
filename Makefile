@@ -86,6 +86,8 @@ CXX_SRCS := \
 	kernel/src/bpf/minibpf.cpp \
 	shared/src/path.cpp \
 	kernel/src/shell/shell.cpp \
+	kernel/src/init/boot.cpp \
+	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

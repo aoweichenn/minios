@@ -48,11 +48,19 @@ alignas(u64) u8 g_zero_blk[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTE
 
 extern const InodeOps MINIOS_FS_MINIFS_INODE_OPS;
 
-// Read metadata block coherently: returns active WAL-staged copy if modified in
-// current tx
+// 挂载后持有 g_fs_lock。提交时已保留组描述符和 inode 的新版本，
+// 只需重放日志，不得在原位置混有新旧块时读取元数据或覆盖日志。
+bool recover_locked() {
+    if (!journal::pending()) {
+        return true;
+    }
+    const auto replayed = journal::replay();
+    return replayed >= 0;
+}
+
 bool read_meta_blk(u64 blk_no, void* dst) {
-    // 已提交但尚未完成写回时，各个磁盘块可能来自不同版本，必须先回放。
-    if (journal::pending()) {
+    const auto ready = recover_locked();
+    if (!ready) {
         return false;
     }
     const auto staged = journal::read_staged(blk_no, dst);
@@ -1293,6 +1301,26 @@ void retry_reclaim_locked() {
     }
 }
 
+bool mini_sync(Superblock*) {
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto ready = recover_locked();
+    if (!ready) {
+        return false;
+    }
+    while (g_pending_reclaims) {
+        auto* const waiting = g_pending_reclaims;
+        retry_reclaim_locked();
+        if (waiting == g_pending_reclaims) {
+            return false;
+        }
+        const auto complete = recover_locked();
+        if (!complete) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void mini_destroy_inode(Inode* inode) {
     page_cache::invalidate_inode(inode);
     {
@@ -1717,7 +1745,10 @@ static Superblock* mount_minifs(bool format_if_needed) {
     if (!g_vfs_sb) {
         return nullptr;
     }
-    strncpy(g_vfs_sb->fs_type, "minifs", sizeof(g_vfs_sb->fs_type) - 1);
+    g_vfs_sb->sync_fs = mini_sync;
+    constexpr char MINIOS_FS_MINIFS_DRIVER_NAME[] = "minifs";
+    // 包含结尾的 NUL，保证整个名称可直接读取。
+    memcpy(g_vfs_sb->fs_type, MINIOS_FS_MINIFS_DRIVER_NAME, sizeof(MINIOS_FS_MINIFS_DRIVER_NAME));
 
     Inode* root_ino = load_vfs_inode_locked(g_sb_disk.root_ino);
     if (!root_ino) {

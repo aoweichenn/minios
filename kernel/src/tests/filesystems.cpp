@@ -519,6 +519,40 @@ void test_cow_unlink() {
     KASSERT(cleared, "cleanup cow name");
 }
 
+// 单块事务依次写日志头、数据、提交、原位数据、下一序号、空头。
+// 各写入点断电后，在同一挂载上重试同步，不能发布半笔事务。
+void test_live_recovery(u64 block, u8* before, u8* after, u8* scratch) {
+    constexpr u32 MINIOS_TEST_WAL_COMMIT_WRITE = 3;
+    constexpr u32 MINIOS_TEST_WAL_TOTAL_WRITES = 6;
+    TestFile mounted(open("/mnt"));
+    KASSERT(mounted, "WAL mount handle");
+    for (u32 failed_write = 1; failed_write <= MINIOS_TEST_WAL_TOTAL_WRITES; ++failed_write) {
+        const auto seeded = drivers::virtio_blk::write_block(block, before);
+        KASSERT(seeded, "WAL seed");
+        journal::Transaction tx;
+        KASSERT(tx, "WAL cut transaction");
+        const auto logged = journal::log_write(block, after);
+        KASSERT(logged, "WAL cut stage");
+        drivers::virtio_blk::set_crash_after_writes(failed_write);
+        const auto finished = tx.commit();
+        KASSERT(!finished, "missed injected WAL failure");
+        const auto durable = failed_write > MINIOS_TEST_WAL_COMMIT_WRITE;
+        KASSERT(journal::pending() == durable, "wrong WAL commit boundary");
+        if (durable) {
+            const auto premature = fsync(mounted.get());
+            KASSERT(!premature && journal::pending(), "lost pending WAL during persistent failure");
+        }
+        drivers::virtio_blk::clear_crash_injection();
+        const auto recovered = fsync(mounted.get());
+        KASSERT(recovered && !journal::pending(), "runtime checkpoint did not recover");
+        const auto read_back = drivers::virtio_blk::read_block(block, scratch);
+        KASSERT(read_back, "runtime recovery read");
+        const auto* expected = durable ? after : before;
+        KASSERT(memcmp(scratch, expected, mm::MINIOS_MM_PAGE_SIZE_BYTES) == 0, "wrong runtime WAL version");
+    }
+    lib::kprintf("[storage] WAL live recovery across six write boundaries: PASS\n");
+}
+
 void test_resize_overlay() {
     constexpr char MINIOS_FS_RESIZE_OVERLAY_PATH[] = "/overlay/review";
     TestFile file(open(MINIOS_FS_RESIZE_OVERLAY_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_TRUNCATE_MASK));
@@ -905,6 +939,8 @@ void check_filesystems() {
         auto* old_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
         auto* new_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
         auto* verify_blk = arch::direct_ptr<u8>(mm::buddy::alloc_page());
+        KASSERT(old_blk && new_blk, "WAL fixtures");
+        KASSERT(verify_blk, "WAL verification buffer");
         memset(old_blk, 0x11, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         memset(new_blk, 0x99, mm::MINIOS_MM_PAGE_SIZE_BYTES);
         KASSERT(drivers::virtio_blk::write_block(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk), "seed block failed");
@@ -961,6 +997,7 @@ void check_filesystems() {
         KASSERT(retried == 0 && journal::stats().tx_replayed == before_replay + 1, "WAL retried twice");
         lib::kprintf("[storage] WAL I/O failure + retry: PASS\n");
         KASSERT(verify_blk[0] == 0x99 && verify_blk[4095] == 0x99, "WAL replay did not restore committed block!");
+        test_live_recovery(MINIOS_FS_TEST_JOURNAL_BLOCK, old_blk, new_blk, verify_blk);
         mm::buddy::free_page(arch::physical_address(old_blk));
         mm::buddy::free_page(arch::physical_address(new_blk));
         mm::buddy::free_page(arch::physical_address(verify_blk));

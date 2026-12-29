@@ -44,6 +44,7 @@ CXX_SRCS := \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/kprintf.cpp \
+	kernel/src/init/boot.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

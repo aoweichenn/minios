@@ -20,6 +20,13 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
+# 单独的输出目录避免在切换自测配置时复用旧目标文件。
+BOOT_TESTS ?= 1
+ifeq ($(BOOT_TESTS),0)
+override BUILD_DIR := $(BUILD_DIR)/no-boot-tests
+else ifneq ($(BOOT_TESTS),1)
+$(error BOOT_TESTS must be 0 or 1)
+endif
 RUN_IMG   := $(BUILD_DIR)/run-10.img
 SHELL_IMG := $(BUILD_DIR)/disk-10.img
 
@@ -93,6 +100,12 @@ CXX_SRCS := \
 	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
+
+ifeq ($(BOOT_TESTS),0)
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
+else
+CXXFLAGS += -DMINIOS_INIT_BOOT_TESTS_ENABLED=1
+endif
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
@@ -248,6 +261,7 @@ ifeq ($(INTERACTIVE),0)
 endif
 
 help:
+	@echo "make build BOOT_TESTS=0  - omit kernel/src/tests and its startup probes"
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make build / run / debug / dump / readelf / clean"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <arch/config.hpp>
+#include <arch/trap_layout.hpp>
 #include <lib/types.hpp>
 
 namespace arch {
@@ -20,8 +21,10 @@ struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PerCpu {
 };
 
 static_assert(alignof(PerCpu) == arch::MINIOS_ARCH_CACHE_LINE_BYTES, "PerCpu must be cache-line aligned");
-static_assert(offsetof(PerCpu, kernel_sp) == 40, "PerCpu::kernel_sp offset must match trap_entry.S");
-static_assert(offsetof(PerCpu, user_sp) == 48, "PerCpu::user_sp offset must match trap_entry.S");
+static_assert(offsetof(PerCpu, kernel_sp) == MINIOS_ARCH_PERCPU_KERNEL_SP_OFFSET,
+              "PerCpu::kernel_sp offset must match trap_entry.S");
+static_assert(offsetof(PerCpu, user_sp) == MINIOS_ARCH_PERCPU_USER_SP_OFFSET,
+              "PerCpu::user_sp offset must match trap_entry.S");
 
 // Bind tp on this hart once at boot. Requires a unique cpu_index < MINIOS_ARCH_SMP_CPU_LIMIT.
 // References borrow static storage. Both operations are O(1) and allocate nothing.

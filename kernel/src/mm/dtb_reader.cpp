@@ -7,6 +7,8 @@ namespace {
 constexpr u32 MINIOS_MM_DTB_HEADER_MAGIC = 0xd00dfeedU;
 constexpr u64 MINIOS_MM_DTB_HEADER_BYTES = 40;
 constexpr u64 MINIOS_MM_DTB_VERSION_OFFSET = 20;
+constexpr u64 MINIOS_MM_DTB_COMPATIBLE_OFFSET = 24;
+constexpr u32 MINIOS_MM_DTB_SUPPORTED_VERSION = 17;
 constexpr u64 MINIOS_MM_DTB_TOTAL_OFFSET = 4;
 constexpr u64 MINIOS_MM_DTB_NODES_OFFSET = 8;
 constexpr u64 MINIOS_MM_DTB_STRINGS_OFFSET = 12;
@@ -80,16 +82,22 @@ bool read_header(const u8* base, u64 limit_bytes, Blob& blob) {
         return false;
     }
 
+    const auto version = read_cell(base + MINIOS_MM_DTB_VERSION_OFFSET);
+    const auto compatible = read_cell(base + MINIOS_MM_DTB_COMPATIBLE_OFFSET);
+    if (version < MINIOS_MM_DTB_SUPPORTED_VERSION || compatible > MINIOS_MM_DTB_SUPPORTED_VERSION) {
+        return false;
+    }
     const Bytes file{base, total};
-    blob.header = {MINIOS_MM_DTB_HEADER_MAGIC, static_cast<u32>(total), read_cell(base + MINIOS_MM_DTB_VERSION_OFFSET)};
+    Blob candidate{};
+    candidate.header = {MINIOS_MM_DTB_HEADER_MAGIC, static_cast<u32>(total), version};
     const auto nodes_offset = read_cell(base + MINIOS_MM_DTB_NODES_OFFSET);
     const auto nodes_size = read_cell(base + MINIOS_MM_DTB_NODES_SIZE_OFFSET);
-    if (!read_block(file, nodes_offset, nodes_size, blob.nodes)) {
+    if (!read_block(file, nodes_offset, nodes_size, candidate.nodes)) {
         return false;
     }
     const auto strings_offset = read_cell(base + MINIOS_MM_DTB_STRINGS_OFFSET);
     const auto strings_size = read_cell(base + MINIOS_MM_DTB_STRINGS_SIZE_OFFSET);
-    if (!read_block(file, strings_offset, strings_size, blob.strings)) {
+    if (!read_block(file, strings_offset, strings_size, candidate.strings)) {
         return false;
     }
     // 本课支持 v17 顺序布局。禁止用后续块的字节补全保留表的结束项。
@@ -103,7 +111,11 @@ bool read_header(const u8* base, u64 limit_bytes, Blob& blob) {
     if (reservations < MINIOS_MM_DTB_HEADER_BYTES || reservations > nodes_offset) {
         return false;
     }
-    blob.reservations = {base + reservations, nodes_offset - reservations};
+    if (reservations % sizeof(u64) != 0 || nodes_offset % MINIOS_MM_DTB_CELL_BYTES != 0) {
+        return false;
+    }
+    candidate.reservations = {base + reservations, nodes_offset - reservations};
+    blob = candidate;
     return true;
 }
 

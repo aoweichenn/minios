@@ -327,20 +327,19 @@ ParseError reserve_firmware_memory(Tree& tree, Bytes table) {
 
 ParseError finish(Tree& tree) {
     auto& memory = tree.result.memory;
-    if (memory.ram.count == 0) {
+    if (memory.ram.size() == 0) {
         return ParseError::MINIOS_MM_DTB_NO_RAM;
     }
     if (tree.result.cpu_count == 0) {
         return ParseError::MINIOS_MM_DTB_NO_CPU;
     }
     memory.usable = memory.ram;
-    for (usize i = 0; i < tree.reserved.count; ++i) {
-        const auto range = tree.reserved.ranges[i];
+    for (const auto range : tree.reserved) {
         if (!memory.usable.exclude(range.start, range.end)) {
             return ParseError::MINIOS_MM_DTB_TOO_MANY_RANGES;
         }
     }
-    if (memory.usable.count == 0) {
+    if (memory.usable.size() == 0) {
         return ParseError::MINIOS_MM_DTB_NO_USABLE_RAM;
     }
     return ParseError::MINIOS_MM_DTB_PARSE_SUCCESS;

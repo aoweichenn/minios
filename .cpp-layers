@@ -10,3 +10,5 @@ source-3	3	kernel/src/drivers	-
 source-4	4	kernel/src/sync	-
 source-5	5	kernel/src/arch,kernel/src/mm	-
 source-7	7	kernel/src/init	-
+runtime	7	kernel/include/init	init/
+tests	7	kernel/include/tests,kernel/src/tests	tests/

@@ -44,11 +44,15 @@ bool writeback_page_unlocked(CachedPage* cp) {
     const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
-    if (!ok) {
+    // 可写 PTE 安装后，后续用户写入不会再经过 mark_dirty。保守地保留脏标志直到解除映射。
+    const auto mapped = mm::buddy::pa_to_page(cp->data_pa)->refcount.load() > 1;
+    if (!ok || mapped) {
         if (!cp->invalidated && !cp->dirty) {
             cp->dirty = true;
             ++g_dirty_pages;
         }
+    }
+    if (!ok) {
         return false;
     }
     ++g_writebacks;
@@ -77,6 +81,9 @@ bool evict_one(usize target) {
         }
         for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
             auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
+            if (mm::buddy::pa_to_page(candidate->data_pa)->refcount.load() > 1) {
+                continue;
+            }
             if (candidate->refcount == 0) {
                 const auto pinned = pin_cached_inode(candidate->inode);
                 if (!pinned) {
@@ -95,9 +102,11 @@ bool evict_one(usize target) {
     bool evicted = false;
     {
         sync::IrqLockGuard guard(g_pc_lock);
-        const auto exclusive = ok && page->refcount == 1;
+        const auto unmapped = mm::buddy::pa_to_page(page->data_pa)->refcount.load() == 1;
+        const auto exclusive = unmapped && page->refcount == 1;
         const auto clean = !page->invalidated && !page->dirty;
-        if (exclusive && clean) {
+        const auto ready = ok && clean;
+        if (exclusive && ready) {
             page->lru_link.unlink();
             page->inode_link.unlink();
             page->invalidated = true;
@@ -198,6 +207,7 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
             return current;
         }
     }
+    mm::buddy::pa_to_page(pa)->flags |= mm::MINIOS_MM_PAGE_CACHE_MASK;
     inode->cached_pages.push_back(&cp->inode_link);
     g_lru_list.push_front(&cp->lru_link);
     ++g_cached_pages;

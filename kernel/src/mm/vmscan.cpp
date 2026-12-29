@@ -213,17 +213,17 @@ void init() {
         g_wmark_high);
 }
 
-void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
+bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
     if (!g_initialized) {
-        return;
+        return false;
     }
     if (pa == 0 || !mm) {
-        return;
+        return false;
     }
 
     auto* entry = new RmapEntry();
     if (!entry) {
-        return;
+        return false;
     }
     entry->mm = mm;
     entry->va = va & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
@@ -235,7 +235,7 @@ void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
         tp = new TrackedPage();
         if (!tp) {
             delete entry;
-            return;
+            return false;
         }
         tp->pa = pa;
         tp->active = true;
@@ -253,7 +253,7 @@ void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
             RmapEntry* existing = lib::container_of(cur, &RmapEntry::page_link);
             if (existing->mm == mm && existing->va == entry->va) {
                 delete entry;
-                return;
+                return true;
             }
         }
     }
@@ -261,6 +261,7 @@ void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
     tp->rmap_list.push_back(&entry->page_link);
     ++tp->rmap_count;
     ++g_rmap_entries;
+    return true;
 }
 
 void rmap_remove(paddr_t pa, MmStruct* mm, vaddr_t va) {
@@ -532,6 +533,27 @@ usize shrink_active_list(usize max_scan) {
     return age_pages(max_scan, false);
 }
 
+// 反向映射从大页分配时就按 4 KiB 登记。只有确实要回收时才拆分一级叶项。
+// 持有 mm 锁。分配页表失败要保留全部记录，等待下轮回收。
+static bool split_cold_mapping(RmapEntry& entry, paddr_t pa, u64*& pte, i32& level) {
+    if (!pte || level != 1) {
+        return true;
+    }
+    const auto base = entry.va & ~(sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES - 1);
+    if (sv39::pte_to_pa(*pte) + (entry.va - base) != pa) {
+        return false;
+    }
+    const auto split = sv39::split_huge_page(entry.mm->page_table, base);
+    if (!split) {
+        return false;
+    }
+    ++entry.mm->huge_splits;
+    note_huge_split();
+    arch::smp::tlb_shootdown_mask(entry.mm->cpu_mask, base, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
+    pte = sv39::lookup_pte_raw(entry.mm->page_table, entry.va, &level);
+    return maps_frame(pte, level, pa);
+}
+
 static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
     if (!g_initialized || target_reclaim == 0) {
         return 0;
@@ -570,6 +592,12 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
             }
             i32 level = 0;
             u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
+            const auto ready = split_cold_mapping(*ent, tp->pa, pte, level);
+            if (!ready) {
+                ent->mm->lock.unlock_irqrestore(irq);
+                busy = true;
+                break;
+            }
             if (maps_frame(pte, level, tp->pa)) {
                 ++valid_maps;
                 if ((*pte & sv39::MINIOS_MM_PTE_ACCESSED_MASK) != 0) {

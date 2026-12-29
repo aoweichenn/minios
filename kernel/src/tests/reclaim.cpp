@@ -310,6 +310,22 @@ void check_file_mappings() {
 
     check_inherited_mappings(fmm, shared_va, shared_pa, priv_va, priv_rw_pa);
     check_file_split(fmm, rf);
+    const auto first_sync = fs::fsync(rf);
+    KASSERT(first_sync, "initial mapped sync");
+    arch::direct_ptr<char>(shared_pa)[0] = 'S';
+    const auto second_sync = fs::fsync(rf);
+    KASSERT(second_sync, "repeat mapped sync");
+    auto* const direct = fs::open(fpath, fs::MINIOS_FS_OPEN_DIRECT_MASK);
+    KASSERT(direct, "open direct reader");
+    const auto backed = fs::read(direct, &first_byte, 1);
+    fs::close(direct);
+    KASSERT(backed == 1 && first_byte == 'S', "mapped writes after fsync must reach backing storage");
+    const auto trimmed = rf->inode->iops->truncate(rf->inode, 0);
+    KASSERT(trimmed, "truncate mapped file");
+    const auto stale = sv39::translate(fmm->page_table, shared_va, shared_pa);
+    KASSERT(!stale, "truncate retained stale shared PTE");
+    const auto beyond = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(!beyond, "mapped fault beyond EOF");
     const auto removed = fs::unlink(fpath);
     KASSERT(removed, "unlink mapped file");
     mm_destroy(fmm);
@@ -350,9 +366,11 @@ void check_huge_pages() {
     KASSERT(huge_va != 0 && (huge_va & (sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0,
             "deep-mm: mm_mmap_huge alignment failed");
 
+    const auto before_maps = vmscan::stats().rmap_entries;
     const auto huge_allocated = do_page_fault(hmm, huge_va + 128, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(huge_allocated, "deep-mm: HugePage demand fault failed");
     KASSERT(hmm->huge_faults == 1, "deep-mm: expected huge_faults == 1");
+    KASSERT(vmscan::stats().rmap_entries == before_maps + MINIOS_TEST_HUGE_PAGE_COUNT, "huge reverse mapping");
     u64 free_with_huge = buddy::stats().free_pages;
     KASSERT(free_before >= free_with_huge + MINIOS_TEST_HUGE_PAGE_COUNT,
             "deep-mm: 2 MiB HugePage must consume 512 Buddy pages!");
@@ -396,9 +414,21 @@ void check_huge_pages() {
                 *arch::direct_ptr<u64>(sv39::pte_to_pa(*pb_pte)) == 0x8877665544332211ULL,
             "deep-mm: data lost across split_huge_page()!");
 
+    const auto another = mm_mmap_huge(hmm, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES, MINIOS_MM_VMA_READ_MASK);
+    KASSERT(another, "second huge VMA");
+    const auto mapped = do_page_fault(hmm, another, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(mapped && hmm->huge_faults == 2, "second huge page");
+    const auto dropped = mm_munmap(hmm, another, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
+    KASSERT(dropped, "unsplit huge unmap");
+    KASSERT(vmscan::stats().rmap_entries == before_maps + MINIOS_TEST_HUGE_PAGE_COUNT, "unsplit rmap release");
+    auto* const child = mm_clone_cow(hmm);
+    KASSERT(child, "clone split huge page");
+    KASSERT(vmscan::stats().rmap_entries == before_maps + 2 * MINIOS_TEST_HUGE_PAGE_COUNT, "fork huge rmap");
+    mm_destroy(child);
     check_heap_shrink(hmm);
     mm_destroy(hmm);
 
+    KASSERT(vmscan::stats().rmap_entries == before_maps, "stale huge reverse mapping");
     u64 free_after = buddy::stats().free_pages;
     KASSERT(free_after >= free_with_huge + MINIOS_TEST_HUGE_PAGE_COUNT,
             "deep-mm: HugePage split/destroy leaked 2 MiB pages!");

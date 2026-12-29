@@ -9,7 +9,8 @@ constexpr u8 MINIOS_MM_PAGE_RESERVED_MASK = 1U << 1;
 constexpr u8 MINIOS_MM_PAGE_SLAB_MASK = 1U << 2;
 constexpr u8 MINIOS_MM_PAGE_DIRTY_MASK = 1U << 3;
 constexpr u8 MINIOS_MM_PAGE_PINNED_MASK = 1U << 4;
-constexpr u8 MINIOS_MM_PAGE_HUGE_MASK = 1U << 5;  // 2 MiB 大页的首页
+constexpr u8 MINIOS_MM_PAGE_CACHE_MASK = 1U << 6;  // 文件缓存页，最后一个引用释放前保持不变。
+constexpr u8 MINIOS_MM_PAGE_HUGE_MASK = 1U << 5;   // 2 MiB 大页的首页
 
 // 只有 SLUB 持有该页时这组字段有效，整页归还时一起重置。
 struct SlabMetadata {

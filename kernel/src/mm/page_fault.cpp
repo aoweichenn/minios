@@ -63,14 +63,20 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
         buddy::put_page(page->data_pa);
         return false;
     }
-    if (shared && (mapping.flags & MINIOS_MM_VMA_WRITE_MASK)) {
+    // 可升级的只读映射以后可能通过 mprotect 取得写权限。
+    if (shared && !(mapping.flags & MINIOS_MM_VMA_READONLY_SHARED_MASK)) {
         fs::page_cache::mark_dirty(page);
     }
     return true;
 }
 
 bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write) {
-    auto* const page = fs::page_cache::get_page(mapping.inode.get(), mapping.page_index);
+    auto* const inode = mapping.inode.get();
+    sync::IrqLockGuard io(inode->io_lock);
+    if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
+        return false;
+    }
+    auto* const page = fs::page_cache::get_page(inode, mapping.page_index);
     if (!page) {
         return false;
     }
@@ -100,7 +106,22 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
         return false;
     }
     buddy::pa_to_page(pa)->flags |= MINIOS_MM_PAGE_HUGE_MASK;
-    if (!sv39::map_megapage(mm->page_table, base, pa, detail::vma_to_pte_flags(area.flags))) {
+    usize tracked = 0;
+    while (tracked < sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+        const auto added = vmscan::rmap_add(pa + tracked, mm, base + tracked);
+        if (!added) {
+            break;
+        }
+        tracked += MINIOS_MM_PAGE_SIZE_BYTES;
+    }
+    bool installed = false;
+    if (tracked == sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+        installed = sv39::map_megapage(mm->page_table, base, pa, detail::vma_to_pte_flags(area.flags));
+    }
+    if (!installed) {
+        for (usize offset = 0; offset < tracked; offset += MINIOS_MM_PAGE_SIZE_BYTES) {
+            vmscan::rmap_remove(pa + offset, mm, base + offset);
+        }
         buddy::put_huge_page(pa);
         return false;
     }

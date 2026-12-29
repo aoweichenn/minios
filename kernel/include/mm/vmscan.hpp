@@ -57,7 +57,8 @@ void init();
 // ---------------------------------------------------------------------------
 
 // Register a (mm, va) -> pa anonymous user page mapping into rmap & Active LRU
-void rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va);
+// 已登记或新增成功返回 true。元数据分配失败返回 false，调用方仍拥有物理页。
+bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va);
 
 // Remove a single (mm, va) mapping from rmap (drops TrackedPage when last
 // mapping disappears)

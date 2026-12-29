@@ -67,6 +67,7 @@ struct MmStruct {
     sync::IrqSpinLock lock;
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
+    lib::ListHead registry_link{};
     VmArea* lookup_root = nullptr;
     // 加载器在发布用户任务前选定系统调用接口。
     bool linux_abi = false;
@@ -88,6 +89,9 @@ struct MmStruct {
     u64 mprotect_calls = 0;
 };
 
+// 调用方持有 inode 的 io_lock，尚未取得后端锁。按地址空间锁顺序撤销文件缓存翻译。
+// 不分配，扫描活动映射和已安装的页表项。失败的截断可从原缓存重新缺页。
+void unmap_cached_pages(fs::Inode* inode);
 MmStruct* mm_create();
 void mm_destroy(MmStruct* mm);
 MmStruct* mm_clone_cow(MmStruct* src);

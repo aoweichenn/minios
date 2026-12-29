@@ -32,6 +32,9 @@ MappedInode::~MappedInode() {
 
 namespace {
 
+sync::IrqSpinLock g_spaces_lock;
+lib::ListHead g_spaces;
+
 inline u64 align_up_page(u64 v) {
     return (v + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
 }
@@ -58,6 +61,8 @@ MmStruct* mm_create() {
     mm->vmas.init();
     mm->brk_start = MINIOS_MM_USER_HEAP_BASE;
     mm->brk = MINIOS_MM_USER_HEAP_BASE;
+    sync::IrqLockGuard registry(g_spaces_lock);
+    g_spaces.push_back(&mm->registry_link);
     return mm.release();
 }
 
@@ -66,6 +71,10 @@ void mm_destroy(MmStruct* mm) {
         return;
     }
 
+    {
+        sync::IrqLockGuard registry(g_spaces_lock);
+        mm->registry_link.unlink();
+    }
     // Remove all rmap references to `mm` BEFORE freeing page tables & MmStruct
     vmscan::rmap_remove_all_mm(mm);
 
@@ -87,6 +96,8 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         return nullptr;
     }
     {
+        // 克隆期间不允许失效扫描越过尚未填充的新地址空间。
+        sync::IrqLockGuard registry(g_spaces_lock);
         sync::IrqLockGuard g(src->lock);
         dst->linux_abi = src->linux_abi;
         dst->brk_start = src->brk_start;
@@ -115,13 +126,9 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             return nullptr;
         }
 
-        // Track private 4 KiB image and anonymous pages in both processes.
-        // File-cache mappings have their own storage and eviction rules.
+        // 私有文件映射写时复制后也由匿名页回收器管理。
         for (lib::ListHead* cur = dst->vmas.next; cur != &dst->vmas; cur = cur->next) {
             VmArea* dvma = lib::container_of(cur, &VmArea::link);
-            if (dvma->flags & MINIOS_MM_VMA_FILE_MASK) {
-                continue;
-            }
             for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
                 va = sv39::next_populated(dst->page_table, va, dvma->end);
                 if (va >= dvma->end) {
@@ -131,7 +138,10 @@ MmStruct* mm_clone_cow(MmStruct* src) {
                 u64* pte = sv39::lookup_pte_raw(dst->page_table, va, &level);
                 const auto base_page = pte && level == 0;
                 if (base_page && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
-                    vmscan::rmap_add(sv39::pte_to_pa(*pte), dst.get(), va);
+                    const auto pa = sv39::pte_to_pa(*pte);
+                    if (!(buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK)) {
+                        vmscan::rmap_add(pa, dst.get(), va);
+                    }
                 }
             }
         }
@@ -296,6 +306,9 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
             arch::smp::tlb_shootdown_mask(mm->cpu_mask, va, bytes);
             const auto pa = sv39::pte_to_pa(old);
             if (level == 1) {
+                for (usize offset = 0; offset < bytes; offset += MINIOS_MM_PAGE_SIZE_BYTES) {
+                    vmscan::rmap_remove(pa + offset, mm, va + offset);
+                }
                 buddy::put_huge_page(pa);
             } else {
                 vmscan::rmap_remove(pa, mm, va);
@@ -405,6 +418,42 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     return true;
 }
 }  // namespace
+
+static void discard_cache_translations(MmStruct* space, const VmArea& area) {
+    auto va = area.start;
+    while (va < area.end) {
+        va = sv39::next_populated(space->page_table, va, area.end);
+        if (va >= area.end) {
+            break;
+        }
+        const auto* const entry = sv39::lookup_pte_raw(space->page_table, va);
+        if (entry && (*entry & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+            const auto pa = sv39::pte_to_pa(*entry);
+            if (buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK) {
+                unmap_range_locked(space, va, va + MINIOS_MM_PAGE_SIZE_BYTES);
+            }
+        }
+        va += MINIOS_MM_PAGE_SIZE_BYTES;
+    }
+}
+
+void unmap_cached_pages(fs::Inode* inode) {
+    // 最后一次 inode_put 可在释放 VMA 时触发，此时没有映射，不能重入地址空间锁。
+    if (!inode->refcount.load()) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_spaces_lock);
+    for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
+        auto* const space = lib::container_of(link, &MmStruct::registry_link);
+        sync::IrqLockGuard guard(space->lock);
+        for (auto* it = space->vmas.next; it != &space->vmas; it = it->next) {
+            const auto* const area = area_of(it);
+            if (area->vm_inode.get() == inode) {
+                discard_cache_translations(space, *area);
+            }
+        }
+    }
+}
 
 bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
     if (!mm) {

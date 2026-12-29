@@ -239,7 +239,8 @@ void split_compound_huge_page(paddr_t pa) {
     for (usize i = 0; i < (1ULL << MINIOS_MM_BUDDY_HUGE_ORDER); ++i) {
         Page* p = head + i;
         p->order = 0;
-        p->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
+        // 尾页描述符可能保留此前分配的用途，拆分后一律是独立匿名页。
+        p->flags = 0;
         p->refcount.store(refs, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     }
 }

@@ -6,6 +6,7 @@
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <mm/vma.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs {
@@ -267,6 +268,7 @@ bool tmp_truncate(Inode* ino, u64 new_size) {
         return false;
     }
     sync::IrqLockGuard io(ino->io_lock);
+    mm::unmap_cached_pages(ino);
     if (new_size) {
         const auto synced = page_cache::sync_inode(ino);
         if (!synced) {
@@ -303,6 +305,7 @@ bool tmp_replace(Inode* target, Inode* stage) {
     auto* const current = static_cast<TmpInodeData*>(target->fs_priv);
     auto* const pending = static_cast<TmpInodeData*>(stage->fs_priv);
     sync::IrqLockGuard io(target->io_lock);
+    mm::unmap_cached_pages(target);
     sync::IrqLockGuard writer(target->writeback_lock);
     sync::IrqLockGuard guard(current->lock);
     // 只交换页索引，不替换 inode。已有打开句柄和硬链接仍指向同一文件。

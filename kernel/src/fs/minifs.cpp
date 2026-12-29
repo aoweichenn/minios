@@ -6,6 +6,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <mm/page.hpp>
+#include <mm/vma.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs {
@@ -1524,6 +1525,7 @@ bool mini_truncate(Inode* ino, u64 new_size) {
         return false;
     }
     sync::IrqLockGuard io(ino->io_lock);
+    mm::unmap_cached_pages(ino);
     if (new_size) {
         const auto synced = page_cache::sync_inode(ino);
         if (!synced) {
@@ -1588,6 +1590,7 @@ bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage)
 
 bool mini_replace(Inode* target, Inode* stage) {
     sync::IrqLockGuard io(target->io_lock);
+    mm::unmap_cached_pages(target);
     sync::IrqLockGuard writer(target->writeback_lock);
     sync::IrqLockGuard guard(g_fs_lock);
     DiskInode old{};

@@ -12,7 +12,10 @@ using namespace ::io;
 
 static void test_ring_limits() {
     constexpr u32 MINIOS_IO_URING_TEST_DEPTH = 32768;
-    KASSERT(!uring_setup(0, 0) && !uring_setup(0, MINIOS_IO_URING_TEST_DEPTH + 1), "非法队列深度");
+    const auto* zero = uring_setup(0, 0);
+    KASSERT(!zero, "不可创建零深度队列");
+    const auto* oversized = uring_setup(0, MINIOS_IO_URING_TEST_DEPTH + 1);
+    KASSERT(!oversized, "不可创建超限队列");
     auto* ring = uring_setup(0, MINIOS_IO_URING_TEST_DEPTH - 1);
     KASSERT(ring && ring->sq_entries == MINIOS_IO_URING_TEST_DEPTH, "队列深度向上取整失败");
     constexpr u32 MINIOS_IO_URING_EXPECTED_COMPLETIONS = MINIOS_IO_URING_TEST_DEPTH * 2;
@@ -47,7 +50,8 @@ static void test_ring_limits() {
     KASSERT(!uring_register_buffers(ring, buffers, MINIOS_IO_URING_TEST_BUFFERS + 1), "越界注册");
     buffers[0].len = 0;
     KASSERT(!uring_register_buffers(ring, buffers, MINIOS_IO_URING_TEST_BUFFERS), "注册失败破坏原表");
-    KASSERT(ring->fixed_bufs[0].len == 1, "注册失败破坏原表");
+    const auto* original = ring->buffers.lookup(0);
+    KASSERT(original && original->len == 1, "注册失败破坏原表");
     delete[] buffers;
     lib::kprintf("[limits] fixed buffers 16384: PASS\n");
     uring_destroy(ring);
@@ -123,9 +127,11 @@ void check_io() {
 
         // Push directly into shared SQ ring — NEVER call uring_enter()!
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, const_cast<char*>(msg),
-                                     strlen(msg), ~0ULL, 100}),
+                                     strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 100}),
                 "");
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), ~0ULL, 101}), "");
+        KASSERT(ring->submit_sqe(
+                    Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101}),
+                "");
 
         // Reap CQEs directly from lock-free CQ ring once SQPOLL thread
         // completes them!
@@ -167,7 +173,11 @@ void check_io() {
         Sqe rsqe{MINIOS_IO_URING_READ_FIXED_OP, 0, f, nullptr, strlen(wfixed), 0, 201, 1};
         KASSERT(ring->submit_sqe(wsqe), "submit fixed SQEs failed");
         KASSERT(ring->submit_sqe(rsqe), "submit fixed SQEs failed");
+        const auto replaced = uring_register_buffers(ring, fbufs, 1);
+        KASSERT(!replaced, "未执行的请求仍然借用原注册表");
         KASSERT(uring_enter(ring, 2) == 2, "uring_enter fixed failed");
+        const auto premature = uring_register_buffers(ring, fbufs, 1);
+        KASSERT(!premature, "未收割的完成项仍然占用注册表");
 
         Cqe c1{}, c2{};
         KASSERT(ring->peek_cqe(c1), "FIXED WRITE CQE failed");
@@ -177,6 +187,14 @@ void check_io() {
         KASSERT(c2.user_data == 201, "FIXED READ CQE failed");
         KASSERT(c2.res == static_cast<i64>(strlen(wfixed)), "FIXED READ CQE failed");
         KASSERT(strcmp(rfixed, wfixed) == 0, "io_uring fixed buffer content mismatch");
+        const auto ready = uring_register_buffers(ring, fbufs, 1);
+        KASSERT(ready, "收割后应该允许替换注册表");
+        const auto submitted = ring->submit_sqe(rsqe);
+        KASSERT(submitted, "无法提交非法索引测试");
+        const auto processed = uring_enter(ring, 1);
+        KASSERT(processed == 1, "非法索引应产生一个完成项");
+        const auto completed = ring->peek_cqe(c2);
+        KASSERT(completed && c2.res < 0, "旧的缓冲区索引仍可使用");
 
         fs::close(f);
         fs::unlink("/tmp/uring_fixed.txt");

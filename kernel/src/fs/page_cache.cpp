@@ -274,7 +274,10 @@ usize shrink_lru(usize target_pages) {
     usize evicted = 0;
     const auto count = stats().cached_pages;
     const auto budget = count > target_pages ? count - target_pages : 0;
-    while (evicted < budget && evict_one(target_pages)) {
+    while (evicted < budget) {
+        if (!evict_one(target_pages)) {
+            break;
+        }
         ++evicted;
     }
     return evicted;

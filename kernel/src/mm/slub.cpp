@@ -16,8 +16,8 @@ namespace mm::slub {
 namespace {
 
 constexpr usize MINIOS_MM_SLUB_MAX_REQUEST_BYTES = MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_MM_BUDDY_MAX_ORDER;
-constexpr usize MINIOS_MM_SLUB_CLASS_COUNT = 8;
-constexpr usize MINIOS_MM_SLUB_CLASS_SIZES[MINIOS_MM_SLUB_CLASS_COUNT] = {16, 32, 64, 128, 256, 512, 1024, 2048};
+constexpr usize MINIOS_MM_SLUB_CLASS_SIZES[] = {16, 32, 64, 128, 256, 512, 1024, 2048};
+constexpr usize MINIOS_MM_SLUB_CLASS_COUNT = sizeof(MINIOS_MM_SLUB_CLASS_SIZES) / sizeof(usize);
 
 // 归还时覆盖链指针之后的载荷，便于调试过期引用。
 constexpr u8 MINIOS_MM_SLUB_FREE_POISON = 0x6B;
@@ -25,6 +25,23 @@ constexpr u8 MINIOS_MM_SLUB_FREE_POISON = 0x6B;
 struct FreeNode {
     FreeNode* next;
 };
+
+// 首个能容纳请求的尺寸类必须是最小可用类。空闲对象原地存放链指针。
+// 按默认 new 的对齐检查每个步长，保证同页内后续对象也满足对齐要求。
+consteval bool valid_size_classes() {
+    usize previous = 0;
+    for (const auto bytes : MINIOS_MM_SLUB_CLASS_SIZES) {
+        if (bytes <= previous || bytes > MINIOS_MM_PAGE_SIZE_BYTES) {
+            return false;
+        }
+        if (bytes < sizeof(FreeNode) || bytes % alignof(max_align_t) != 0) {
+            return false;
+        }
+        previous = bytes;
+    }
+    return previous != 0;
+}
+static_assert(valid_size_classes(), "SLUB requires increasing, aligned object sizes that fit in one page");
 
 // 统计量为整个 SLUB 模块所有，不属于某个尺寸类的对象。
 lib::Atomic<u64> g_active_slabs{0};

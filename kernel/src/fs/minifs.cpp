@@ -1,4 +1,5 @@
 #include <drivers/virtio_blk.hpp>
+#include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -9,77 +10,19 @@
 namespace fs {
 
 namespace {
-
-// On-disk ext2-like layout for `minifs` (4 KiB blocks):
-//   Block  0       : MiniSuperblock
-//   Blocks 1 .. 32 : WAL Journal (32 blocks = 128 KiB)
-//   Block 33       : Inode Bitmap (1 block = up to 32768 inodes; we use 256)
-//   Block 34       : Block Bitmap (1 block = up to 32768 blocks)
-//   Blocks 35 .. 42: Inode Table  (8 blocks * 32 inodes/block = 256 inodes x 128 B)
-//   Blocks 43 .. N : Data Blocks
-
-constexpr u32 MINIOS_FS_MINIFS_SUPER_MAGIC = 0x4D494E49U;  // "MINI"
-constexpr u64 MINIOS_FS_MINIFS_SUPER_BLOCK = 0;
-constexpr u64 MINIOS_FS_MINIFS_JOURNAL_BLOCK = 1;
-constexpr u64 MINIOS_FS_MINIFS_JOURNAL_BLOCKS = 32;
-constexpr u64 MINIOS_FS_MINIFS_INODE_BITMAP_BLOCK = 33;
-constexpr u64 MINIOS_FS_MINIFS_BLOCK_BITMAP_BLOCK = 34;
-constexpr u64 MINIOS_FS_MINIFS_INODE_TABLE_BLOCK = 35;
-constexpr u64 MINIOS_FS_MINIFS_INODE_TABLE_BLOCKS = 8;
-constexpr u64 MINIOS_FS_MINIFS_DATA_START =
-    MINIOS_FS_MINIFS_INODE_TABLE_BLOCK + MINIOS_FS_MINIFS_INODE_TABLE_BLOCKS;  // 43
-constexpr u32 MINIOS_FS_MINIFS_INODE_LIMIT = 256;
-constexpr usize MINIOS_FS_MINIFS_DIRECT_BLOCKS = 12;
-
-struct MiniSuperblock {
-    u32 magic;
-    u32 version;
-    u64 total_blocks;
-    u32 inode_count;
-    u32 root_ino;
-    u64 journal_start;
-    u64 journal_blocks;
-    u64 data_start;
-};
-
-struct DiskInode {
-    u32 ino;
-    u8 type;
-    u8 pad[3];
-    u32 nlink;
-    u32 pad2;
-    u64 size;
-    u32 direct[MINIOS_FS_MINIFS_DIRECT_BLOCKS];
-    u32 indirect;  // Single-indirect block (holds 1024 u32 block numbers -> 4 MiB files)
-    u8 reserved[48];
-};
-
-static_assert(sizeof(DiskInode) == 128, "DiskInode must be 128 bytes");
-constexpr usize MINIOS_FS_MINIFS_BLOCK_INODES =
-    drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(DiskInode);  // 32
-
-struct DiskDirEntry {
-    u32 ino;
-    u8 type;
-    u8 name_len;
-    char name[58];
-};
-
-static_assert(sizeof(DiskDirEntry) == 64, "DiskDirEntry must be 64 bytes");
-constexpr usize MINIOS_FS_MINIFS_BLOCK_DIRENTS =
-    drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(DiskDirEntry);  // 64
+using namespace minifs;
 
 sync::IrqSpinLock g_fs_lock;
 MiniSuperblock g_sb_disk{};
 Inode* g_inode_cache[MINIOS_FS_MINIFS_INODE_LIMIT]{};
 Superblock* g_vfs_sb = nullptr;
 
-u8 g_blk_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
-u8 g_bmap_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
-u8 g_imap_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
-u8 g_dir_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
-u8 g_zero_blk[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
-u32 g_indirect_buf[1024];
+alignas(u64) u8 g_blk_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_bmap_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_imap_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_dir_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_zero_blk[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+u32 g_indirect_buf[MINIOS_FS_MINIFS_BLOCK_POINTERS];
 
 extern const InodeOps MINIOS_FS_MINIFS_INODE_OPS;
 
@@ -119,8 +62,8 @@ u32 alloc_block_wal_locked() {
         return 0;
     }
     u64 limit = g_sb_disk.total_blocks;
-    if (limit > 32768) {
-        limit = 32768;
+    if (limit > MINIOS_FS_MINIFS_BLOCK_BITS) {
+        limit = MINIOS_FS_MINIFS_BLOCK_BITS;
     }
     // Reserve block 200 for WAL crash-injection self-test scratch
     for (u32 b = static_cast<u32>(MINIOS_FS_MINIFS_DATA_START); b < static_cast<u32>(limit); ++b) {
@@ -220,7 +163,7 @@ bool format_disk() {
     memset(g_blk_buf, 0, sizeof(g_blk_buf));
     auto* sb = reinterpret_cast<MiniSuperblock*>(g_blk_buf);
     sb->magic = MINIOS_FS_MINIFS_SUPER_MAGIC;
-    sb->version = 1;
+    sb->version = MINIOS_FS_MINIFS_SUPER_VERSION;
     sb->total_blocks = total;
     sb->inode_count = MINIOS_FS_MINIFS_INODE_LIMIT;
     sb->root_ino = 1;
@@ -402,7 +345,7 @@ bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
     u32 blk_no = 0;
     if (page_idx < MINIOS_FS_MINIFS_DIRECT_BLOCKS) {
         blk_no = di.direct[page_idx];
-    } else if (di.indirect != 0 && page_idx < MINIOS_FS_MINIFS_DIRECT_BLOCKS + 1024) {
+    } else if (di.indirect != 0 && page_idx < MINIOS_FS_MINIFS_DIRECT_BLOCKS + MINIOS_FS_MINIFS_BLOCK_POINTERS) {
         drivers::virtio_blk::read_block(di.indirect, g_indirect_buf);
         blk_no = g_indirect_buf[page_idx - MINIOS_FS_MINIFS_DIRECT_BLOCKS];
     }
@@ -441,7 +384,7 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
             }
         }
         blk_no = di.direct[page_idx];
-    } else if (page_idx < MINIOS_FS_MINIFS_DIRECT_BLOCKS + 1024) {
+    } else if (page_idx < MINIOS_FS_MINIFS_DIRECT_BLOCKS + MINIOS_FS_MINIFS_BLOCK_POINTERS) {
         if (di.indirect == 0) {
             if (!journal::begin_tx()) {
                 return false;
@@ -532,7 +475,7 @@ Superblock* create_minifs(bool format_if_needed) {
     }
     memcpy(&g_sb_disk, g_blk_buf, sizeof(MiniSuperblock));
 
-    if (g_sb_disk.magic != MINIOS_FS_MINIFS_SUPER_MAGIC || g_sb_disk.version != 1) {
+    if (g_sb_disk.magic != MINIOS_FS_MINIFS_SUPER_MAGIC || g_sb_disk.version != MINIOS_FS_MINIFS_SUPER_VERSION) {
         // 只初始化全零超级块。保留不兼容或不可识别的磁盘。
         for (const auto byte : g_blk_buf) {
             if (byte != 0) {

@@ -46,7 +46,7 @@
 .endm
 
 #include <arch/config.hpp>
-.equ MINIOS_ARCH_BOOT_STACK_BYTES, 16384  /* 16 KiB per hart */
+
 
 .section .text.entry, "ax"
 .global _start

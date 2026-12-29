@@ -120,6 +120,10 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_SYSCALL_UNLINK_NUMBER: {
             return detail::modify_path(a0, fs::unlink);
         }
+        case abi::MINIOS_ABI_SYSCALL_GETDENTS_NUMBER: {
+            auto* const file = detail::find_file(task, static_cast<i32>(a0));
+            return detail::read_entries(file, a1, a2);
+        }
         case MINIOS_PROC_SYSCALL_READDIR_NUMBER: {
             return detail::read_directory(a0, a1, a2);
         }

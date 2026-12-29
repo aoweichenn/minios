@@ -197,31 +197,30 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
         return;
     }
 
-    auto* ents = new fs::DirEntryInfo[64];
-    if (!ents) {
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path));
+    if (!file) {
         fs::output::fail();
-        lib::kprintf("ls: out of memory\n");
+        lib::kprintf("%sls: cannot access '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, raw_path ? raw_path : path,
+                     MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
-    usize n = fs::readdir(path, ents, 64);
-    if (n == 0) {
-        lib::ScopedOwner<fs::Inode, fs::inode_put_ref> d(fs::lookup_inode(path));
-        if (!d) {
-            fs::output::fail();
-            lib::kprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE,
-                         raw_path ? raw_path : path, MINIOS_SHELL_ANSI_RESET_CODE);
-            delete[] ents;
-            return;
+    const auto* const d = file->inode;
+    if (d->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        if (long_fmt) {
+            fs::output::print("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", d->ino, d->size, path);
+        } else {
+            fs::output::print("%s\n", path);
         }
-        if (d->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-            if (long_fmt) {
-                fs::output::print("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", d->ino, d->size, path);
-            } else {
-                fs::output::print("%s\n", path);
-            }
-        }
+        return;
     }
-
+    const auto result = fs::snapshot_directory(*file);
+    if (result != fs::FileError::MINIOS_FS_ERROR_NONE_CODE) {
+        fs::output::fail();
+        lib::kprintf("ls: cannot read directory '%s'\n", path);
+        return;
+    }
+    const auto n = file->directory.count;
+    const auto* const ents = file->directory.entries;
     if (long_fmt) {
         for (usize i = 0; i < n; ++i) {
             bool is_dir = (ents[i].type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
@@ -245,7 +244,6 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
             fs::output::print("\n");
         }
     }
-    delete[] ents;
 }
 
 void cmd_cd(const char* target) {
@@ -906,7 +904,8 @@ void handle_tab_complete(bool show_all_on_tie) {
             lib::kprintf("ls: out of memory\n");
             return;
         }
-        usize n = fs::readdir(resolved_dir, ents, 64);
+        const auto count = fs::readdir(resolved_dir, ents, 64);
+        const auto n = count > 0 ? static_cast<usize>(count) : 0;
         for (usize i = 0; i < n && matches < MINIOS_SHELL_INPUT_COMPLETION_LIMIT; ++i) {
             if (starts_with(ents[i].name, base_part)) {
                 strncpy(g_comp_items[matches].name, ents[i].name, abi::MINIOS_ABI_FILE_NAME_LIMIT);

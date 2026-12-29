@@ -51,7 +51,8 @@ struct CompleteItem {
     bool is_dir;
 };
 CompleteItem g_comp_items[MINIOS_USER_SHELL_INPUT_COMPLETION_LIMIT];
-UserDirEnt g_dir_ents[64];
+constexpr size_t MINIOS_USER_SHELL_DIRECTORY_ENTRIES = 64;
+UserDirEnt g_dir_ents[MINIOS_USER_SHELL_DIRECTORY_ENTRIES];
 
 // ===========================================================================
 // Path Normalization & Helpers
@@ -179,32 +180,7 @@ using numbers::parse_uint;
 // Built-in Commands (all via U-Mode ecall syscalls!)
 // ===========================================================================
 
-void cmd_ls(const char* raw_path, bool long_fmt) {
-    char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
-    if (!resolve_path(raw_path, path, sizeof(path))) {
-        return;
-    }
-
-    int64_t n = readdir(path, g_dir_ents, 64);
-    if (n <= 0) {
-        UserStat st{};
-        const auto found = stat(path, &st);
-        if (found != 0) {
-            g_command_failed = true;
-            uprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE,
-                    raw_path ? raw_path : path, MINIOS_USER_SHELL_ANSI_RESET_CODE);
-            return;
-        }
-        if (st.type != MINIOS_USER_INODE_DIR_TYPE) {
-            if (long_fmt) {
-                uprintf("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", st.ino, st.size, path);
-            } else {
-                uprintf("%s\n", path);
-            }
-        }
-        return;
-    }
-
+void print_directory_batch(int64_t n, bool long_fmt) {
     if (long_fmt) {
         for (int64_t i = 0; i < n; ++i) {
             bool is_dir = (g_dir_ents[i].type == MINIOS_USER_INODE_DIR_TYPE);
@@ -228,6 +204,50 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
         }
         putc('\n');
     }
+}
+
+void cmd_ls(const char* raw_path, bool long_fmt) {
+    char path[MINIOS_USER_SHELL_INPUT_PATH_BYTES];
+    const auto resolved = resolve_path(raw_path, path, sizeof(path));
+    if (!resolved) {
+        g_command_failed = true;
+        return;
+    }
+    UserStat st{};
+    const auto found = stat(path, &st);
+    if (found != 0) {
+        g_command_failed = true;
+        uprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE,
+                raw_path ? raw_path : path, MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return;
+    }
+    if (st.type != MINIOS_USER_INODE_DIR_TYPE) {
+        if (long_fmt) {
+            uprintf("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", st.ino, st.size, path);
+        } else {
+            uprintf("%s\n", path);
+        }
+        return;
+    }
+    const auto fd = open(path);
+    if (fd < 0) {
+        g_command_failed = true;
+        uprintf("ls: cannot open directory '%s'\n", path);
+        return;
+    }
+    for (;;) {
+        const auto count = getdents(fd, g_dir_ents, MINIOS_USER_SHELL_DIRECTORY_ENTRIES);
+        if (count < 0) {
+            g_command_failed = true;
+            uprintf("ls: cannot read directory '%s'\n", path);
+            break;
+        }
+        if (!count) {
+            break;
+        }
+        print_directory_batch(count, long_fmt);
+    }
+    close(fd);
 }
 
 void cmd_cd(const char* target) {
@@ -980,7 +1000,7 @@ void handle_tab_complete() {
             }
         }
         // 2. Standalone ELF64 executables in /bin!
-        int64_t bn = readdir("/bin", g_dir_ents, 64);
+        int64_t bn = readdir("/bin", g_dir_ents, MINIOS_USER_SHELL_DIRECTORY_ENTRIES);
         for (int64_t i = 0; i < bn && matches < MINIOS_USER_SHELL_INPUT_COMPLETION_LIMIT; ++i) {
             if (g_dir_ents[i].type != MINIOS_USER_INODE_REG_TYPE) {
                 continue;
@@ -1017,7 +1037,7 @@ void handle_tab_complete() {
             return;
         }
 
-        int64_t n = readdir(resolved_dir, g_dir_ents, 64);
+        int64_t n = readdir(resolved_dir, g_dir_ents, MINIOS_USER_SHELL_DIRECTORY_ENTRIES);
         for (int64_t i = 0; i < n && matches < MINIOS_USER_SHELL_INPUT_COMPLETION_LIMIT; ++i) {
             if (starts_with(g_dir_ents[i].name, base_part)) {
                 ustrncpy(g_comp_items[matches].name, g_dir_ents[i].name, abi::MINIOS_ABI_FILE_NAME_LIMIT);

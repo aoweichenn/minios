@@ -47,7 +47,6 @@ constexpr u64 MINIOS_PROC_LINUX_PRLIMIT64_NUMBER = 261;
 
 constexpr i64 MINIOS_PROC_LINUX_ESRCH_CODE = -3;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
-constexpr i64 MINIOS_PROC_LINUX_ENOTDIR_CODE = -20;
 constexpr i64 MINIOS_PROC_LINUX_EMFILE_CODE = -24;
 constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
 constexpr i64 MINIOS_PROC_LINUX_EFAULT_CODE = -14;
@@ -64,7 +63,7 @@ constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
 constexpr usize MINIOS_PROC_LINUX_IOV_LIMIT = 1024;
 constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
-constexpr usize MINIOS_PROC_LINUX_DIRENT_LIMIT = 64;
+constexpr u64 MINIOS_PROC_LINUX_LSEEK_NUMBER = 62;
 
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
 constexpr i32 MINIOS_PROC_LINUX_FIRST_FILE_FD = 3;
@@ -281,24 +280,16 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
     if (!file) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
-    auto* const dir = file->inode;
-    if (!dir->iops || !dir->iops->readdir) {
-        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
-    }
-    auto* const entries = new fs::DirEntryInfo[MINIOS_PROC_LINUX_DIRENT_LIMIT];
-    if (!entries) {
-        return MINIOS_PROC_LINUX_ENOMEM_CODE;
-    }
-    const auto count = dir->iops->readdir(dir, entries, MINIOS_PROC_LINUX_DIRENT_LIMIT, file->offset);
-    if (count < 0) {
-        delete[] entries;
-        return MINIOS_PROC_LINUX_EIO_CODE;
+    sync::IrqLockGuard position(file->position_lock);
+    const auto snapshot = fs::snapshot_directory(*file);
+    if (snapshot != fs::FileError::MINIOS_FS_ERROR_NONE_CODE) {
+        return static_cast<i64>(snapshot);
     }
     usize used = 0;
     i64 error = 0;
     // linux_dirent64 的名称从第 19 字节开始，记录长度按 8 字节对齐。
-    for (isize i = 0; i < count; ++i) {
-        const auto& entry = entries[i];
+    while (file->offset < file->directory.count) {
+        const auto& entry = file->directory.entries[file->offset];
         const auto next = file->offset + 1;
         const auto name_bytes = strlen(entry.name) + 1;
         const auto size = static_cast<u16>((19 + name_bytes + 7) & ~7ULL);
@@ -319,7 +310,6 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
         file->offset = next;
         used += size;
     }
-    delete[] entries;
     return used ? static_cast<i64>(used) : error;
 }
 
@@ -413,6 +403,14 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             }
             const auto closed = task->fd_table->close(fd);
             return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        case MINIOS_PROC_LINUX_LSEEK_NUMBER: {
+            auto* const file = lookup(a);
+            if (!file) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto offset = fs::seek(file, static_cast<i64>(b), static_cast<i32>(c));
+            return offset < 0 ? MINIOS_PROC_LINUX_EINVAL_CODE : offset;
         }
         case MINIOS_PROC_LINUX_GETDENTS64_NUMBER: {
             return read_directory(lookup(a), b, c);

@@ -50,6 +50,9 @@ def exercise(command):
             commands += (b"write /tmp/input raw23\rcat /tmp/input > /tmp/input\r"
                          b"cat /tmp/input >> /tmp/input\rcat /tmp/not-here > /tmp/input\rcat /tmp/input\r"
                          b"ls /tmp/input > /tmp/listing\rcat /tmp/listing\r")
+            commands += b"mkdir /tmp/many\r"
+            commands += b"".join(f"write /tmp/many/file{i:02} x\r".encode() for i in range(70))
+            commands += b"ls /tmp/many > /tmp/entries\recho begin-entries\rcat /tmp/entries\recho end-entries\r"
             commands += (b"hello capture-first > /tmp/execout\rhello capture-last >> /tmp/execout\r"
                          b"echo start-capture\rcat /tmp/execout\recho end-capture\r"
                          b"write /tmp/bad-elf bogus\r/tmp/bad-elf > /tmp/execout\rcat /tmp/execout\r")
@@ -58,6 +61,9 @@ def exercise(command):
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
             output.extend(tail)
             prompt = output.index(b"root@minios")
+            entries = re.search(rb"\nbegin-entries\r*\n(.*?)\nend-entries\r*\n", tail, re.S)
+            if not entries or sorted(re.findall(rb"file\d\d", entries[1])) != [f"file{i:02}".encode() for i in range(70)]:
+                raise RuntimeError("ls 分批枚举遗漏或重复")
             captured = re.search(rb"\nstart-capture\r*\n(.*?)\nend-capture\r*\n", tail, re.S)
             if not captured:
                 raise RuntimeError("无法定位重定向内容")

@@ -606,6 +606,7 @@ void file_put(File* f) {
         if (f->fops && f->fops->close) {
             f->fops->close(f);
         }
+        delete[] f->directory.entries;
         inode_put_ref(f->inode);
         delete f;
     }
@@ -951,24 +952,100 @@ bool link(const char* old_path, const char* new_path) {
     return true;
 }
 
-usize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip) {
+i64 seek(File* file, i64 offset, i32 whence) {
+    if (!file || !file->inode) {
+        return -1;
+    }
+    sync::IrqLockGuard guard(file->position_lock);
+    if (file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        if (whence || offset < 0) {
+            return -1;
+        }
+        if (!offset) {
+            delete[] file->directory.entries;
+            file->directory = {};
+        }
+        file->offset = static_cast<u64>(offset);
+        return offset;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return -1;
+    }
+    u64 base = 0;
+    if (whence == 1) {
+        base = file->offset;
+    } else if (whence == 2) {
+        base = file->inode->size;
+    } else if (whence != 0) {
+        return -1;
+    }
+    i64 next{};
+    if (base > INT64_MAX) {
+        return -1;
+    }
+    const auto overflow = __builtin_add_overflow(static_cast<i64>(base), offset, &next);
+    if (overflow || next < 0) {
+        return -1;
+    }
+    file->offset = static_cast<u64>(next);
+    return next;
+}
+
+FileError snapshot_directory(File& file) {
+    if (file.directory.entries) {
+        return FileError::MINIOS_FS_ERROR_NONE_CODE;
+    }
+    auto* const dir = file.inode;
+    if (!dir || !file.dentry) {
+        return FileError::MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    if (dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return FileError::MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    if (!dir->iops || !dir->iops->readdir) {
+        return FileError::MINIOS_FS_ERROR_IO_CODE;
+    }
+    // 每次从头枚举，只有一次完整枚举成功才发布。VFS 增删同一目录也持有此锁。
+    sync::IrqLockGuard directory(file.dentry->lifetime_lock);
+    constexpr usize MINIOS_FS_DIRECTORY_INITIAL_ENTRIES = 16;
+    for (auto capacity = MINIOS_FS_DIRECTORY_INITIAL_ENTRIES; capacity <= INTPTR_MAX / sizeof(DirEntryInfo);
+         capacity *= 2) {
+        auto* const entries = new DirEntryInfo[capacity];
+        if (!entries) {
+            return FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        }
+        const auto count = dir->iops->readdir(dir, entries, capacity, 0);
+        if (count < 0 || static_cast<usize>(count) > capacity) {
+            delete[] entries;
+            return FileError::MINIOS_FS_ERROR_IO_CODE;
+        }
+        if (static_cast<usize>(count) < capacity) {
+            file.directory = {entries, static_cast<usize>(count)};
+            return FileError::MINIOS_FS_ERROR_NONE_CODE;
+        }
+        delete[] entries;
+    }
+    return FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+}
+
+isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip) {
     if (!out || !max_entries) {
-        return 0;
+        return -1;
     }
     const auto d = path_lookup(path, /*allow_negative=*/false);
     if (!d) {
-        return 0;
+        return -1;
     }
     sync::IrqLockGuard guard(d->lifetime_lock);
     Inode* dir = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return 0;
+        return -1;
     }
     if (!dir->iops || !dir->iops->readdir) {
-        return 0;
+        return -1;
     }
     const auto count = dir->iops->readdir(dir, out, max_entries, skip);
-    return count > 0 ? static_cast<usize>(count) : 0;
+    return count;
 }
 
 // ---------------------------------------------------------------------------

@@ -145,31 +145,8 @@ i64 open_file(sched::Task& task, vaddr_t name, u32 flags) {
 
 i64 seek_file(sched::Task& task, i32 fd, i64 offset, i32 whence) {
     auto* const file = find_file(task, fd);
-    if (!file || !file->inode) {
-        return -1;
-    }
-    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        return -1;
-    }
-    sync::IrqLockGuard guard(file->position_lock);
-    u64 base = 0;
-    if (whence == 1) {
-        base = file->offset;
-    } else if (whence == 2) {
-        base = file->inode->size;
-    } else if (whence != 0) {
-        return -1;
-    }
-    i64 next{};
-    if (base > INT64_MAX) {
-        return -1;
-    }
-    const auto overflow = __builtin_add_overflow(static_cast<i64>(base), offset, &next);
-    if (overflow || next < 0) {
-        return -1;
-    }
-    file->offset = static_cast<u64>(next);
-    return next;
+    const auto result = fs::seek(file, offset, whence);
+    return result < 0 ? -1 : result;
 }
 
 i64 modify_path(vaddr_t name, bool (*action)(const char*)) {
@@ -202,37 +179,46 @@ i64 stat_file(vaddr_t name, vaddr_t dst) {
     return copied ? 0 : -1;
 }
 
-i64 read_directory(vaddr_t name, vaddr_t dst, usize count) {
-    UserPath path;
-    if (!path.load(name)) {
+i64 read_entries(fs::File* file, vaddr_t dst, usize count) {
+    if (!file) {
         return -1;
     }
     if (!count) {
         return 0;
     }
-    const auto limit = count < MINIOS_PROC_FILE_DIRENT_LIMIT ? count : MINIOS_PROC_FILE_DIRENT_LIMIT;
-    auto* const entries = new fs::DirEntryInfo[limit];
-    if (!entries) {
+    sync::IrqLockGuard position(file->position_lock);
+    const auto result = fs::snapshot_directory(*file);
+    if (result != fs::FileError::MINIOS_FS_ERROR_NONE_CODE) {
         return -1;
     }
-    const auto size = fs::readdir(path.data(), entries, limit);
-    i64 result = static_cast<i64>(size);
-    for (usize i = 0; i < size; ++i) {
-        const auto& entry = entries[i];
+    const auto limit = count < MINIOS_PROC_FILE_DIRENT_LIMIT ? count : MINIOS_PROC_FILE_DIRENT_LIMIT;
+    usize returned = 0;
+    while (file->offset < file->directory.count && returned < limit) {
+        const auto& entry = file->directory.entries[file->offset];
         UserDirEnt record{};
         record.ino = entry.ino;
         record.size = entry.size;
         record.type = static_cast<u32>(entry.type);
-        // 定长文件名必须包含字符串终止符，最后一格保留为零。
-        strncpy(record.name, entry.name, sizeof(record.name) - 1);
-        const auto copied = copy_to_user(dst + i * sizeof(record), &record, sizeof(record));
+        // 目录记录已由后端检查边界，连同字符串终止符复制。
+        memcpy(record.name, entry.name, strlen(entry.name) + 1);
+        const auto copied = copy_to_user(dst + returned * sizeof(record), &record, sizeof(record));
         if (!copied) {
-            result = -1;
-            break;
+            return returned ? static_cast<i64>(returned) : -1;
         }
+        ++file->offset;
+        ++returned;
     }
-    delete[] entries;
-    return result;
+    return static_cast<i64>(returned);
+}
+
+i64 read_directory(vaddr_t name, vaddr_t dst, usize count) {
+    UserPath path;
+    const auto loaded = path.load(name);
+    if (!loaded) {
+        return -1;
+    }
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path.data()));
+    return read_entries(file.get(), dst, count);
 }
 
 }  // namespace proc::syscall::detail

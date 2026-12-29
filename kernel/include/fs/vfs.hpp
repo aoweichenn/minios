@@ -175,10 +175,16 @@ private:
     Dentry* entry_ = nullptr;
 };
 
+struct DirectorySnapshot {
+    DirEntryInfo* entries = nullptr;
+    usize count = 0;
+};
+
 // Layer 1: File (represents an open file description with independent offset &
 // FileOps)
 struct File {
     DentryRef dentry;
+    DirectorySnapshot directory;
     Inode* inode = nullptr;
     // 共享描述符的普通文件系统调用按块串行，包括用户复制失败时的偏移回退。
     sync::IrqSpinLock position_lock;
@@ -291,8 +297,13 @@ void close(File* file);
 bool mkdir(const char* path);
 bool unlink(const char* path);
 bool link(const char* old_path, const char* new_path);
-// 路径接口供 Shell 使用，未找到或读取失败返回零。稳定目录可按累计数量分批枚举。
-usize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip = 0);
+// 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
+// 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。
+[[nodiscard]] FileError snapshot_directory(File& file);
+// 由实现串行化位置更新。目录仅支持绝对位置，定位到零时释放快照。失败返回负数。
+[[nodiscard]] i64 seek(File* file, i64 offset, i32 whence);
+// 路径接口只读取单批数据。未找到或读取失败返回负数，末尾返回零。
+isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip = 0);
 
 // Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
 FdTable& kernel_fd_table();

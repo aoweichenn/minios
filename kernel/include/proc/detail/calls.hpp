@@ -27,6 +27,7 @@ constexpr usize bounded_io_size(usize requested) {
 [[nodiscard]] i64 seek_file(sched::Task& task, i32 fd, i64 offset, i32 whence);
 [[nodiscard]] i64 stat_file(vaddr_t name, vaddr_t dst);
 [[nodiscard]] i64 modify_path(vaddr_t name, bool (*action)(const char*));
+[[nodiscard]] i64 read_entries(fs::File* file, vaddr_t dst, usize count);
 [[nodiscard]] i64 read_directory(vaddr_t name, vaddr_t dst, usize count);
 
 [[nodiscard]] bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv,

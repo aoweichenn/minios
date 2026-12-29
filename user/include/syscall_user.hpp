@@ -174,6 +174,12 @@ inline int32_t unlink(const char* path) {
     return static_cast<int32_t>(syscall3(MINIOS_USER_SYSCALL_UNLINK_NUMBER, reinterpret_cast<uint64_t>(path)));
 }
 
+// 按打开句柄的快照连续读取。成功返回记录数，零表示结束，失败返回负值。
+inline int64_t getdents(int32_t fd, UserDirEnt* buf, size_t max_entries) {
+    return syscall3(abi::MINIOS_ABI_SYSCALL_GETDENTS_NUMBER, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(buf),
+                    max_entries);
+}
+
 inline int64_t readdir(const char* path, UserDirEnt* buf, size_t max_entries) {
     return syscall3(MINIOS_USER_SYSCALL_READDIR_NUMBER, reinterpret_cast<uint64_t>(path),
                     reinterpret_cast<uint64_t>(buf), max_entries);

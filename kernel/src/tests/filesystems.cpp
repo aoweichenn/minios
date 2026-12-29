@@ -311,6 +311,11 @@ void test_directory_io() {
     auto* const child = open(MINIOS_FS_TEST_NESTED_PATH, MINIOS_FS_TEST_NEW_FLAGS);
     KASSERT(child, "创建子项失败");
     close(child);
+    DirEntryInfo entry{};
+    drivers::virtio_blk::fail_read_once(1);
+    const auto failed = readdir(MINIOS_FS_TEST_PARENT_PATH, &entry, 1);
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(failed < 0, "directory read error mistaken for EOF");
     // 命中目录缓存后，依次读取待删目录的 inode 和目录块。
     constexpr u32 MINIOS_FS_TEST_DIRECTORY_READS = 2;
     for (u32 nth = 1; nth <= MINIOS_FS_TEST_DIRECTORY_READS; ++nth) {
@@ -695,7 +700,21 @@ void test_directory_batches() {
     const auto end = readdir("/overlay/batch", entries, MINIOS_FS_TEST_DIRECTORY_BATCH, first + tail);
     KASSERT(end == 0, "directory end not stable");
     delete[] entries;
-    for (usize i = 0; i <= MINIOS_FS_TEST_DIRECTORY_BATCH; ++i) {
+    TestFile cursor(open("/overlay/batch"));
+    KASSERT(cursor, "open directory cursor");
+    const auto snapshot = snapshot_directory(*cursor.get());
+    KASSERT(snapshot == FileError::MINIOS_FS_ERROR_NONE_CODE, "snapshot directory");
+    cursor->offset = MINIOS_FS_TEST_DIRECTORY_BATCH;
+    remove_fixture("/lower/batch/f0");
+    const auto resumed = snapshot_directory(*cursor.get());
+    KASSERT(resumed == FileError::MINIOS_FS_ERROR_NONE_CODE, "resume directory");
+    KASSERT(cursor->directory.count == MINIOS_FS_TEST_DIRECTORY_BATCH + 1, "unstable directory count");
+    KASSERT(!strcmp(cursor->directory.entries[cursor->offset].name, "f64"), "mutation skipped final entry");
+    const auto rewound = seek(cursor.get(), 0, 0);
+    const auto fresh = snapshot_directory(*cursor.get());
+    KASSERT(!rewound && fresh == FileError::MINIOS_FS_ERROR_NONE_CODE, "rewind directory");
+    KASSERT(cursor->directory.count == MINIOS_FS_TEST_DIRECTORY_BATCH, "stale directory after rewind");
+    for (usize i = 1; i <= MINIOS_FS_TEST_DIRECTORY_BATCH; ++i) {
         lib::ksnprintf(path, sizeof(path), "%s/f%lu", MINIOS_FS_TEST_LAYER_PATH, i);
         remove_fixture(path);
     }

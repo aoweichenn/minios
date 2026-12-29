@@ -65,8 +65,9 @@ void check_sparse_mapping() {
     if (user::write(1, reinterpret_cast<const char*>(middle), 1) >= 0) {
         user::exit(32);
     }
-    // The final byte of a valid page must not be copied on a failed cross-page write.
-    const auto crossed = user::write(1, middle - 1, 2);
+    // 最后一页已驻留，跨过映射末尾时不能输出第一个字节，也不能新增按需分配页。
+    const auto* const last = mapping + MINIOS_USER_TEST_MAPPING_BYTES - 1;
+    const auto crossed = user::write(1, last, 2);
     if (crossed != -1) {
         user::exit(32);
     }

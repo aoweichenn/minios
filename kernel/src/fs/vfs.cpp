@@ -22,6 +22,18 @@ namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
 }
 
+u64 Superblock::lookup_version() const {
+    auto version = this->namespace_version.load();
+    // 任一层发布名字或切换快照后，旧的正、负目录项都必须重查。
+    const Superblock* layers[]{this->lower, this->upper == this->lower ? nullptr : this->upper};
+    for (const auto* layer : layers) {
+        if (layer) {
+            version += layer->name_changes.load() + layer->namespace_version.load();
+        }
+    }
+    return version;
+}
+
 DentryRef::DentryRef(Dentry* entry) {
     if (!entry) {
         return;
@@ -199,6 +211,9 @@ void publish_name(Dentry* name, Inode* inode) {
         sync::SeqWriteGuard writer(name->d_seq);
         name->inode.store(inode);
     }
+    if (name->owner_sb) {
+        name->owner_sb->name_changes.fetch_add(1);
+    }
     account_name(name);
 }
 
@@ -227,7 +242,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     if (d && d->owner_sb) {
         const auto version = d->namespace_version.load();
         const auto present = d->inode.load() != nullptr;
-        if (version == d->owner_sb->namespace_version.load()) {
+        if (version == d->owner_sb->lookup_version()) {
             if (!allow_negative && !present) {
                 return nullptr;
             }
@@ -242,7 +257,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     }
     // Recheck the bucket after taking the lock, even on a previous miss.
     d = dcache_lookup_ref(parent, name);
-    const auto version = dir->sb ? dir->sb->namespace_version.load() : 0;
+    const auto version = dir->sb ? dir->sb->lookup_version() : 0;
     if (!d || d->namespace_version.load() != version) {
         if (!dir->iops || !dir->iops->lookup) {
             return nullptr;
@@ -934,7 +949,16 @@ bool mkdir(const char* path) {
     return true;
 }
 
-bool unlink(const char* path) {
+namespace {
+Inode* pin_file(Inode& inode) {
+    if (inode.iops && inode.iops->pin_backing) {
+        return inode.iops->pin_backing(&inode);
+    }
+    inode_get_ref(&inode);
+    return &inode;
+}
+
+bool unlink_name(const char* path, const Inode* expected) {
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
@@ -964,6 +988,9 @@ bool unlink(const char* path) {
         if (!target || target->sb != dir->sb) {
             return false;
         }
+        if (expected && expected != target) {
+            return false;
+        }
         sync::IrqLockGuard links(target->links_lock);
         const auto removed = dir->iops->unlink(dir, name, target);
         if (!removed) {
@@ -976,6 +1003,28 @@ bool unlink(const char* path) {
         inode_put_ref(target);
     }
     return true;
+}
+
+}  // namespace
+
+bool unlink(const char* path) {
+    return unlink_name(path, nullptr);
+}
+
+bool unlink_matching(const char* path, const Inode& expected) {
+    return unlink_name(path, &expected);
+}
+
+bool same_file(Inode& left, Inode& right) {
+    if (&left == &right) {
+        return true;
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> first(pin_file(left));
+    lib::ScopedOwner<Inode, inode_put_ref> second(pin_file(right));
+    if (!first || !second) {
+        return true;
+    }
+    return first->sb == second->sb && first->ino == second->ino;
 }
 
 abi::PublishResult copy_to_path(File* source, const char* path, bool append) {

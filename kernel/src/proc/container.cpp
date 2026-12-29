@@ -179,7 +179,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     }
     // /overlay 的只读镜像位于 /lower。宿主自己的 /upper 不属于新容器。
     const auto* const image = !strcmp(path, "/overlay") ? "/lower" : path;
-    auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH);
+    auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH, ns->upper);
     if (!view) {
         fs::release_private_mount(nullptr, ns->upper);
         delete ns;

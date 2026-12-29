@@ -757,6 +757,67 @@ void test_failed_truncate() {
     KASSERT(control->inode->size == 0, "successful truncate left old size");
 }
 
+void test_overlay_refresh() {
+    constexpr char MINIOS_TEST_OVERLAY_VIEW_PATH[] = "/overlay/live";
+    constexpr char MINIOS_TEST_OVERLAY_LOWER_PATH[] = "/lower/live";
+    constexpr char MINIOS_TEST_OVERLAY_UPPER_PATH[] = "/upper/live";
+    const auto missing = path_lookup(MINIOS_TEST_OVERLAY_VIEW_PATH);
+    KASSERT(!missing, "negative overlay seed");
+    TestFile lower(open(MINIOS_TEST_OVERLAY_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "lower file");
+    write_fixture_text(lower.get(), "lower");
+    TestFile original(open(MINIOS_TEST_OVERLAY_VIEW_PATH));
+    KASSERT(original, "overlay cached a miss after lower creation");
+    TestFile upper(open(MINIOS_TEST_OVERLAY_UPPER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(upper, "upper file");
+    write_fixture_text(upper.get(), "upper");
+    TestFile promoted(open(MINIOS_TEST_OVERLAY_VIEW_PATH));
+    KASSERT(promoted, "upper not visible");
+    expect_text(promoted.get(), "upper", strlen("upper"));
+    expect_text(original.get(), "lower", strlen("lower"));
+    remove_fixture(MINIOS_TEST_OVERLAY_UPPER_PATH);
+    TestFile fresh(open(MINIOS_TEST_OVERLAY_UPPER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(fresh, "upper replacement");
+    write_fixture_text(fresh.get(), "fresh");
+    const auto stale = unlink_matching(MINIOS_TEST_OVERLAY_VIEW_PATH, *promoted->inode);
+    KASSERT(!stale, "stale remove unlinked new upper");
+    TestFile current(open(MINIOS_TEST_OVERLAY_VIEW_PATH));
+    KASSERT(current && current->inode != promoted->inode, "stale upper identity");
+    expect_text(current.get(), "fresh", strlen("fresh"));
+    expect_text(promoted.get(), "upper", strlen("upper"));
+    const auto forward = copy_to_path(current.get(), MINIOS_TEST_OVERLAY_UPPER_PATH);
+    const auto reverse = copy_to_path(fresh.get(), MINIOS_TEST_OVERLAY_VIEW_PATH);
+    KASSERT(forward == MINIOS_ABI_FILE_NOT_PUBLISHED, "overlay copied onto backing file");
+    KASSERT(reverse == MINIOS_ABI_FILE_NOT_PUBLISHED, "backing copied onto overlay alias");
+    remove_fixture(MINIOS_TEST_OVERLAY_VIEW_PATH);
+    remove_fixture(MINIOS_TEST_OVERLAY_LOWER_PATH);
+}
+
+void test_overlay_detached() {
+    constexpr char MINIOS_TEST_DETACHED_LOWER_PATH[] = "/lower/detached";
+    constexpr char MINIOS_TEST_DETACHED_VIEW_PATH[] = "/overlay/detached";
+    TestFile lower(open(MINIOS_TEST_DETACHED_LOWER_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "lower fixture");
+    write_fixture_text(lower.get(), "old");
+    TestFile first(open(MINIOS_TEST_DETACHED_VIEW_PATH, MINIOS_FS_OPEN_RDWR_MODE));
+    TestFile second(open(MINIOS_TEST_DETACHED_VIEW_PATH));
+    KASSERT(first && second, "open lower through view");
+    remove_fixture(MINIOS_TEST_DETACHED_VIEW_PATH);
+    TestFile replacement(open(MINIOS_TEST_DETACHED_VIEW_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(replacement, "recreate overlay name");
+    write_fixture_text(replacement.get(), "new");
+    first->offset = 1;
+    write_fixture_text(first.get(), "!");
+    expect_text(second.get(), "o!d", strlen("o!d"));
+    expect_text(lower.get(), "old", strlen("old"));
+    expect_text(replacement.get(), "new", strlen("new"));
+    const auto saved = replace_contents(replacement.get(), first.get());
+    KASSERT(saved == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "replace detached file");
+    expect_text(second.get(), "new", strlen("new"));
+    remove_fixture(MINIOS_TEST_DETACHED_VIEW_PATH);
+    remove_fixture(MINIOS_TEST_DETACHED_LOWER_PATH);
+}
+
 void test_resize_overlay_directory() {
     constexpr char MINIOS_FS_RESIZE_LOWER_DIR[] = "/lower/reviewdir";
     constexpr char MINIOS_FS_RESIZE_LOWER_FILE[] = "/lower/reviewdir/file";
@@ -820,10 +881,14 @@ void test_whiteout_rollback(const WhiteoutFixture& file, DirEntryInfo* entries) 
     char upper[MINIOS_FS_WHITEOUT_PATH_BYTES]{};
     const auto* const suffix = file.merged + strlen(MINIOS_FS_WHITEOUT_MERGED_DIR);
     lib::ksnprintf(upper, sizeof(upper), "/upper/wide%s", suffix);
+    // 固定 VFS 完成查找时的两个对象，再模拟在后端删除前上层名字被换掉。
+    TestFile directory(open(MINIOS_FS_WHITEOUT_MERGED_DIR));
+    TestFile observed(open(file.merged));
+    KASSERT(directory && observed, "pin whiteout lookup");
     const auto backed_up = link(upper, MINIOS_FS_WHITEOUT_BACKUP_PATH);
     KASSERT(backed_up, "whiteout rollback hard link");
     remove_fixture(upper);
-    const auto removed = unlink(file.merged);
+    const auto removed = directory->inode->iops->unlink(directory->inode, suffix + 1, observed->inode);
     KASSERT(!removed, "missing upper should abort unlink");
     const auto count = readdir(MINIOS_FS_WHITEOUT_MERGED_DIR, entries, 2);
     KASSERT(count == 2, "failed unlink left a whiteout");
@@ -1514,6 +1579,8 @@ void check_filesystems() {
     test_truncate_cuts(false);
     test_truncate_cuts(true);
     test_resize_overlay_directory();
+    test_overlay_refresh();
+    test_overlay_detached();
     test_overlay_whiteouts();
     test_directory_batches();
     test_staging_allocations();

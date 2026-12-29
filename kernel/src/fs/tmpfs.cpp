@@ -525,7 +525,7 @@ abi::PublishResult replace_contents(File* source, File* destination, bool append
     }
     auto* const from = source->inode;
     auto* const target = destination->inode;
-    if (from->sb == target->sb && from->ino == target->ino) {
+    if (same_file(*from, *target)) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
     if (!target->iops || !target->iops->replace) {

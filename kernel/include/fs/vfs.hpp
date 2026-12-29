@@ -92,6 +92,8 @@ struct InodeOps {
     bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
     // stage 是调用者独占的、已写完的临时 tmpfs 文件。返回值区分未发布、已发布待同步和已同步。
     abi::PublishResult (*replace)(Inode* target, Inode* stage) = nullptr;
+    // 分层文件系统返回当前后备对象的独立引用，调用者通过 inode_put_ref 释放。
+    Inode* (*pin_backing)(Inode* inode) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
 };
@@ -112,6 +114,11 @@ struct Superblock {
     Dentry* root = nullptr;
     // 快照切换或后端直接创建名字后增长，旧目录项下次访问时重查。
     lib::Atomic<u64> namespace_version{0};
+    // VFS 发布名字时只通知依赖本挂载的视图。本挂载自己的缓存仍由 publish_name 原地更新。
+    lib::Atomic<u64> name_changes{0};
+    const Superblock* lower = nullptr;
+    const Superblock* upper = nullptr;
+    [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
     void* fs_priv = nullptr;
 };
@@ -332,6 +339,10 @@ void close(File* file);
 
 bool mkdir(const char* path);
 bool unlink(const char* path);
+// 同一目录项锁内确认名字仍指向持有引用的 expected 再删除。失败不删除同名替代文件。
+[[nodiscard]] bool unlink_matching(const char* path, const Inode& expected);
+// 借用两个活动 inode，按实际后备对象识别别名。一次只固定一个后备对象，不分配。
+[[nodiscard]] bool same_file(Inode& left, Inode& right);
 bool link(const char* old_path, const char* new_path);
 // 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
 // 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。
@@ -356,7 +367,8 @@ constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
 void release_private_mount(Dentry* view, Superblock* upper);
 Superblock* create_procfs();
 Superblock* create_minifs(bool format_if_needed = true);
-Superblock* create_overlayfs(const char* lower_path, const char* upper_path);
+// 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
+Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr);
 
 using MiniFsStats = abi::UserMiniFsStats;
 bool get_minifs_stats(MiniFsStats& out);

@@ -16,8 +16,16 @@ constexpr usize MINIOS_FS_OVERLAY_BATCH_ENTRIES = 32;
 // 上下层路径相对宿主根。只在后端解析期间切换当前任务的解析起点，嵌套调用按层恢复。
 class BackingPaths {
 public:
-    BackingPaths() { ++this->task_->backing_path_depth; }
-    ~BackingPaths() { --this->task_->backing_path_depth; }
+    BackingPaths() {
+        if (this->task_) {
+            ++this->task_->backing_path_depth;
+        }
+    }
+    ~BackingPaths() {
+        if (this->task_) {
+            --this->task_->backing_path_depth;
+        }
+    }
     BackingPaths(const BackingPaths&) = delete;
     BackingPaths& operator=(const BackingPaths&) = delete;
 
@@ -121,7 +129,7 @@ bool copy_up(Inode* inode) {
     if (node.copied) {
         return true;
     }
-    if (!inode->nlink || !node.backing) {
+    if (!node.backing) {
         return false;
     }
     Handle stage(open_temporary());
@@ -131,6 +139,13 @@ bool copy_up(Inode* inode) {
     const auto complete = replace_contents(node.backing, stage.get());
     if (complete != MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
         return false;
+    }
+    if (!inode->nlink) {
+        // 已摘名的下层文件只在旧句柄间共享无名副本，不能把数据发布到重建的名字。
+        close(node.backing);
+        node.backing = stage.release();
+        node.copied = true;
+        return true;
     }
     Handle upper(create_upper(node.upper.get(), stage->inode));
     if (!upper) {
@@ -208,10 +223,22 @@ abi::PublishResult ovl_replace(Inode* target, Inode* stage) {
     BackingPaths paths;
     sync::IrqLockGuard guard(target->io_lock);
     auto& node = node_of(target);
-    if (!node.copied) {
-        if (!target->nlink) {
+    if (!node.copied && !target->nlink) {
+        Handle temporary(open_temporary());
+        if (!temporary) {
             return MINIOS_ABI_FILE_NOT_PUBLISHED;
         }
+        auto* const detached = temporary->inode;
+        const auto outcome = detached->iops->replace(detached, stage);
+        if (outcome != MINIOS_ABI_FILE_NOT_PUBLISHED) {
+            close(node.backing);
+            node.backing = temporary.release();
+            node.copied = true;
+            target->size = detached->size;
+        }
+        return outcome;
+    }
+    if (!node.copied) {
         auto* const pending = create_upper(node.upper.get(), stage);
         if (!pending) {
             return MINIOS_ABI_FILE_NOT_PUBLISHED;
@@ -234,6 +261,13 @@ abi::PublishResult ovl_replace(Inode* target, Inode* stage) {
     return outcome;
 }
 
+Inode* pin_overlay_backing(Inode* inode) {
+    sync::IrqLockGuard guard(inode->io_lock);
+    auto* const backing = node_of(inode).backing->inode;
+    inode_get_ref(backing);
+    return backing;
+}
+
 void destroy_overlay(Inode* inode) {
     delete static_cast<OverlayNode*>(inode->fs_priv);
     delete inode;
@@ -242,6 +276,7 @@ void destroy_overlay(Inode* inode) {
 const FileOps MINIOS_FS_OVERLAY_FILE_OPS = {.read = ovl_file_read, .write = ovl_file_write, .sync = ovl_sync};
 const InodeOps MINIOS_FS_OVERLAY_FILE_INODE_OPS = {.truncate = ovl_truncate,
                                                    .replace = ovl_replace,
+                                                   .pin_backing = pin_overlay_backing,
                                                    .destroy = destroy_overlay};
 extern const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS;
 
@@ -325,7 +360,8 @@ Whiteout locate_whiteout(const char* parent, const char* name) {
 
 enum class Operation : u8 { MINIOS_FS_OVERLAY_LOOKUP_OP, MINIOS_FS_OVERLAY_CREATE_OP, MINIOS_FS_OVERLAY_MKDIR_OP };
 
-LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* stage = nullptr) {
+LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* stage = nullptr,
+                           Inode* cached = nullptr) {
     BackingPaths paths;
     if (is_marker(name)) {
         return {.failed = true};
@@ -370,14 +406,23 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         if (!node->backing) {
             return {.failed = error != FileError::MINIOS_FS_ERROR_MISSING_CODE, .error = error};
         }
-        type = node->backing->inode->type;
+        auto* const backing = node->backing->inode;
+        type = backing->type;
+        if (cached && cached->type == type) {
+            sync::IrqLockGuard guard(cached->io_lock);
+            const auto& previous = node_of(cached);
+            if (previous.backing && previous.backing->inode == backing) {
+                cached->size = backing->size;
+                return {cached};
+            }
+        }
     } else if (op == Operation::MINIOS_FS_OVERLAY_MKDIR_OP) {
         if (masked) {
             return {.failed = true};
         }
         type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     }
-    // 发布上层名字前完成外层对象的分配。目录无需持有后备文件句柄。
+    // 先分配外层对象。目录也固定后备对象，删除时要确认同名目录没有被替换。
     lib::ScopedOwner<Inode> inode(make_overlay(dir->sb, node.get(), type));
     if (!inode) {
         return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
@@ -391,17 +436,12 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         if (!made) {
             return {.failed = true};
         }
-        const auto entry = path_lookup(node->upper.get());
-        if (!entry) {
+        node->backing = open(node->upper.get(), MINIOS_FS_OPEN_DIRECTORY_MASK);
+        if (!node->backing) {
             unlink(node->upper.get());
             return {.failed = true};
         }
-        sync::IrqLockGuard guard(entry->lifetime_lock);
-        const auto* const backing = entry->inode.load();
-        if (!backing) {
-            return {.failed = true};
-        }
-        inode->ino = backing->ino;
+        inode->ino = node->backing->inode->ino;
     } else {
         if (op == Operation::MINIOS_FS_OVERLAY_CREATE_OP) {
             node->backing = create_upper(node->upper.get(), stage);
@@ -415,7 +455,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     if (masked) {
         const auto cleared = marker.clear();
         if (!cleared) {
-            unlink(node->upper.get());
+            (void)unlink_matching(node->upper.get(), *node->backing->inode);
             return {.failed = true};
         }
     }
@@ -423,8 +463,8 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     return {inode.release()};
 }
 
-LookupResult ovl_lookup(Inode* dir, const char* name, Inode*) {
-    return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_LOOKUP_OP);
+LookupResult ovl_lookup(Inode* dir, const char* name, Inode* cached) {
+    return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_LOOKUP_OP, nullptr, cached);
 }
 
 Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
@@ -448,7 +488,7 @@ bool hide_lower(OverlayNode& node, const char* parent, const char* name) {
         return false;
     }
     if (node.copied) {
-        const auto removed = unlink(node.upper.get());
+        const auto removed = unlink_matching(node.upper.get(), *node.backing->inode);
         if (!removed) {
             (void)marker.clear();
             return false;
@@ -472,13 +512,19 @@ bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
             return false;
         }
     }
+    if (!node.copied) {
+        lib::ScopedOwner<Inode, inode_put_ref> current(lookup_inode(node.lower.get()));
+        if (current.get() != node.backing->inode) {
+            return false;
+        }
+    }
     if (lower) {
         const auto hidden = hide_lower(node, node_of(dir).upper.get(), name);
         if (!hidden) {
             return false;
         }
     } else if (node.copied) {
-        const auto removed = unlink(node.upper.get());
+        const auto removed = unlink_matching(node.upper.get(), *node.backing->inode);
         if (!removed) {
             return false;
         }
@@ -590,7 +636,7 @@ const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .destroy = destroy_overlay};
 }  // namespace
 
-Superblock* create_overlayfs(const char* lower_path, const char* upper_path) {
+Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper) {
     if (!lower_path || !upper_path) {
         return nullptr;
     }
@@ -598,6 +644,20 @@ Superblock* create_overlayfs(const char* lower_path, const char* upper_path) {
     lib::ScopedOwner<Dentry> root(new Dentry());
     if (!sb || !root) {
         return nullptr;
+    }
+    BackingPaths paths;
+    lib::ScopedOwner<Inode, inode_put_ref> lower(lookup_inode(lower_path));
+    if (!lower || lower->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return nullptr;
+    }
+    sb->lower = lower->sb;
+    sb->upper = private_upper;
+    if (!private_upper) {
+        lib::ScopedOwner<Inode, inode_put_ref> upper(lookup_inode(upper_path));
+        if (!upper || upper->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            return nullptr;
+        }
+        sb->upper = upper->sb;
     }
     auto copy = [](const char* path) -> char* {
         const auto bytes = strlen(path) + 1;

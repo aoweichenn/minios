@@ -260,7 +260,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
         lib::ScopedOwner<Dentry> pending(fresh);
         const auto result = dir->iops->lookup(dir, name);
         if (result.failed) {
-            error = FileError::MINIOS_FS_ERROR_IO_CODE;
+            error = result.error;
             return nullptr;
         }
         if (d) {
@@ -716,7 +716,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate, Inode* 
             return nullptr;
         }
         error = FileError::MINIOS_FS_ERROR_IO_CODE;
-        ino = dir->iops->create(dir, d->name, stage);
+        ino = dir->iops->create(dir, d->name, stage, error);
         if (!ino) {
             return nullptr;
         }
@@ -740,7 +740,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate, Inode* 
 }
 }  // namespace
 
-static File* open_file(const char* path, u32 flags, Inode* stage, FileError& error) {
+static File* open_file(const char* path, u32 flags, Inode* stage, FileError& error, OpenPolicy policy) {
     error = FileError::MINIOS_FS_ERROR_INVALID_CODE;
     constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
     const auto mode = flags & MINIOS_FS_OPEN_ACCESS_MASK;
@@ -749,7 +749,9 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         return nullptr;
     }
     if (truncate && mode == MINIOS_FS_OPEN_RDONLY_MODE) {
-        return nullptr;
+        if (policy == OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY) {
+            return nullptr;
+        }
     }
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
     if (create && (flags & MINIOS_FS_OPEN_DIRECTORY_MASK)) {
@@ -799,8 +801,8 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     return f.release();
 }
 
-File* open_checked(const char* path, u32 flags, FileError& error) {
-    return open_file(path, flags, nullptr, error);
+File* open_checked(const char* path, u32 flags, FileError& error, OpenPolicy policy) {
+    return open_file(path, flags, nullptr, error, policy);
 }
 
 File* open(const char* path, u32 flags) {
@@ -818,7 +820,7 @@ File* create_from_stage(const char* path, Inode* stage) {
     constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
         MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
     FileError error{};
-    return open_file(path, MINIOS_FS_COPY_CREATE_FLAGS, stage, error);
+    return open_file(path, MINIOS_FS_COPY_CREATE_FLAGS, stage, error, OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
 }
 
 isize read(File* file, void* buf, usize len) {

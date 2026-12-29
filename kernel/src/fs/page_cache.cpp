@@ -141,7 +141,7 @@ void init(usize max_pages) {
     g_readahead_pages = 0;
 }
 
-CachedPage* get_page(Inode* inode, u64 page_index) {
+CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
     if (!inode) {
         return nullptr;
     }
@@ -171,6 +171,9 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
     proc::container::AllocationScope allocation(shared ? nullptr : owner);
     const auto pa = mm::buddy::alloc_kernel_pages();
     if (pa == 0) {
+        if (failure) {
+            *failure = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        }
         return nullptr;
     }
 
@@ -184,6 +187,9 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
 
     auto* cp = new CachedPage();
     if (!cp) {
+        if (failure) {
+            *failure = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        }
         mm::buddy::free_page(pa);
         return nullptr;
     }

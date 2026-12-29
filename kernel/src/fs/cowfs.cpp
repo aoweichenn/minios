@@ -372,8 +372,9 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     }
     FileNodeOwner new_fn(clone_file_node_locked(previous));
     if (!new_fn) {
-        return -1;
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
     }
+    auto error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
     u64 splits = 0;
     auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? new_fn->size : file->offset;
 
@@ -388,6 +389,7 @@ isize cow_file_write(File* file, const void* buf, usize len) {
             chunk = len - done;
         }
         if (blk_idx >= MINIOS_FS_COWFS_FILE_BLOCK_LIMIT) {
+            error = FileError::MINIOS_FS_ERROR_TOO_LARGE_CODE;
             break;
         }
 
@@ -402,6 +404,9 @@ isize cow_file_write(File* file, const void* buf, usize len) {
             (old_blk >= 0 && g_blocks[old_blk].pa != 0) ? arch::direct_ptr<const void>(g_blocks[old_blk].pa) : nullptr;
         i32 fresh_blk = alloc_block_locked(init_src);
         if (fresh_blk < 0) {
+            if (g_allocated_blocks == MINIOS_FS_COWFS_BLOCK_LIMIT) {
+                error = FileError::MINIOS_FS_ERROR_FULL_CODE;
+            }
             break;
         }
 
@@ -420,7 +425,7 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     }
 
     if (!done) {
-        return -1;
+        return static_cast<isize>(error);
     }
     const auto published = publish_file_locked(*file->inode, new_fn);
     if (!published) {
@@ -519,15 +524,21 @@ LookupResult cow_lookup(Inode*, const char* name) {
         return {};
     }
     auto* const inode = make_vfs_inode(root->files[idx]->ino, root->files[idx]->size);
-    return {inode, !inode};
+    return {inode, !inode, FileError::MINIOS_FS_ERROR_MEMORY_CODE};
 }
 
-Inode* cow_create(Inode*, const char* name, Inode* stage) {
+Inode* cow_create(Inode*, const char* name, Inode* stage, FileError& error) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* old_root = active_root_locked();
-    if (find_file_idx_locked(old_root, name) >= 0 || old_root->num_files >= MINIOS_FS_COWFS_ROOT_FILE_LIMIT) {
+    if (find_file_idx_locked(old_root, name) >= 0) {
+        error = FileError::MINIOS_FS_ERROR_EXISTS_CODE;
         return nullptr;
     }
+    if (old_root->num_files >= MINIOS_FS_COWFS_ROOT_FILE_LIMIT) {
+        error = FileError::MINIOS_FS_ERROR_FULL_CODE;
+        return nullptr;
+    }
+    error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
 
     lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {

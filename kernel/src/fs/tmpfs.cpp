@@ -112,7 +112,8 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, Inode* st
     return child;
 }
 
-Inode* tmp_create(Inode* dir, const char* name, Inode* stage) {
+Inode* tmp_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
+    error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
     return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, stage);
 }
 
@@ -214,18 +215,17 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
     auto* const d = static_cast<TmpInodeData*>(ino->fs_priv);
     sync::IrqLockGuard guard(d->lock);
-    if (!d->index) {
-        d->index = new PageIndex();
-        if (!d->index) {
-            return false;
-        }
+    // 第一次写入前把两级索引和数据页一起备好，分配失败不留下空表。
+    lib::ScopedOwner<PageIndex> fresh(d->index ? nullptr : new PageIndex());
+    auto* const index = d->index ? d->index : fresh.get();
+    if (!index) {
+        return false;
     }
-    auto*& table = d->index->tables[page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES];
+    auto*& slot = index->tables[page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES];
+    lib::ScopedOwner<PageTable> leaf(slot ? nullptr : new PageTable());
+    auto* const table = slot ? slot : leaf.get();
     if (!table) {
-        table = new PageTable();
-        if (!table) {
-            return false;
-        }
+        return false;
     }
     auto& page = table->pages[page_idx % MINIOS_FS_TMPFS_TABLE_ENTRIES];
     if (!page) {
@@ -233,6 +233,12 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
         if (!page) {
             return false;
         }
+    }
+    if (leaf) {
+        slot = leaf.release();
+    }
+    if (fresh) {
+        d->index = fresh.release();
     }
     memcpy(arch::direct_ptr<void>(page), buf, mm::MINIOS_MM_PAGE_SIZE_BYTES);
     return true;

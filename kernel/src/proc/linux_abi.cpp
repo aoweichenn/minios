@@ -159,7 +159,8 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
         sync::IrqLockGuard guard(file->position_lock);
         const auto sent = fs::write(file.get(), buf, count);
         if (sent < 0) {
-            return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EIO_CODE;
+            const auto error = sent == -1 ? MINIOS_PROC_LINUX_EIO_CODE : sent;
+            return written ? static_cast<i64>(written) : error;
         }
         written += static_cast<usize>(sent);
         if (static_cast<usize>(sent) < count) {
@@ -217,7 +218,8 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, i32 output_fd) {
         const auto saved = file->offset;
         const auto amount = fs::read(file, buf, length);
         if (amount < 0) {
-            return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EIO_CODE;
+            const auto error = amount == -1 ? MINIOS_PROC_LINUX_EIO_CODE : amount;
+            return received ? static_cast<i64>(received) : error;
         }
         if (!amount) {
             break;
@@ -278,7 +280,8 @@ i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address,
     }
     if (!stat) {
         const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
-        return table.open_fd(path.data(), requested, MINIOS_PROC_LINUX_FIRST_FILE_FD);
+        return table.open_fd(path.data(), requested, MINIOS_PROC_LINUX_FIRST_FILE_FD,
+                             fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY);
     }
     fs::FileError error{};
     lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path.data(), fs::MINIOS_FS_OPEN_RDONLY_MODE, error));

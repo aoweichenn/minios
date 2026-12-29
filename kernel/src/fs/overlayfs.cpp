@@ -270,13 +270,13 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     Path upper(join(parent.upper.get(), name));
     Path lower(join(parent.lower.get(), name));
     if (!upper || !lower) {
-        return {.failed = true};
+        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
     Path marker(join(parent.upper.get(), name, MINIOS_FS_OVERLAY_WHITEOUT_PREFIX));
     bool masked = false;
     if (marker_fits(parent.upper.get(), name)) {
         if (!marker) {
-            return {.failed = true};
+            return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
         }
         const auto checked = probe(marker.get(), masked);
         if (!checked) {
@@ -285,7 +285,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     }
     lib::ScopedOwner<OverlayNode> node(new OverlayNode(upper.get(), lower.get()));
     if (!node) {
-        return {.failed = true};
+        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
     (void)upper.release();
     (void)lower.release();
@@ -307,7 +307,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             node->backing = open_checked(path, MINIOS_FS_OPEN_DIRECTORY_MASK, error);
         }
         if (!node->backing) {
-            return {.failed = error != FileError::MINIOS_FS_ERROR_MISSING_CODE};
+            return {.failed = error != FileError::MINIOS_FS_ERROR_MISSING_CODE, .error = error};
         }
         type = node->backing->inode->type;
     } else if (op == Operation::MINIOS_FS_OVERLAY_MKDIR_OP) {
@@ -319,7 +319,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     // 发布上层名字前完成外层对象的分配。目录无需持有后备文件句柄。
     lib::ScopedOwner<Inode> inode(make_overlay(dir->sb, node.get(), type));
     if (!inode) {
-        return {.failed = true};
+        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
     if (op == Operation::MINIOS_FS_OVERLAY_MKDIR_OP) {
         const auto prepared = prepare_parent(node->upper.get());
@@ -366,8 +366,10 @@ LookupResult ovl_lookup(Inode* dir, const char* name) {
     return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_LOOKUP_OP);
 }
 
-Inode* ovl_create(Inode* dir, const char* name, Inode* stage) {
-    return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_CREATE_OP, stage).inode;
+Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
+    const auto result = resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_CREATE_OP, stage);
+    error = result.error;
+    return result.inode;
 }
 
 Inode* ovl_mkdir(Inode* dir, const char* name) {

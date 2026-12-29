@@ -113,6 +113,17 @@ bool check_create_truncate(rlimit limits) {
     if (memcmp(data, "original", sizeof(data))) {
         return false;
     }
+    const auto truncated = open(MINIOS_LAB_OPEN_TEST_PATH, O_RDONLY | O_TRUNC);
+    const auto readonly_eof = read(truncated, data, sizeof(data));
+    const auto denied = write(truncated, "x", 1);
+    const auto failure = errno;
+    const auto released_reader = close(truncated);
+    if (readonly_eof || released_reader) {
+        return false;
+    }
+    if (denied != -1 || failure != EBADF) {
+        return false;
+    }
     const auto empty = open(MINIOS_LAB_OPEN_TEST_PATH, O_CREAT | O_TRUNC | O_RDWR, 0600);
     const auto eof = read(empty, data, sizeof(data));
     const auto closed = close(empty);

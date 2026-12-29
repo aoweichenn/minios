@@ -8,6 +8,7 @@
 namespace fs {
 
 struct Inode;
+enum class FileError : i32;
 
 // Cached 4 KiB file page (analogous to Linux Page Cache entry in struct
 // address_space)
@@ -40,7 +41,8 @@ void init(usize max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES);
 
 // 缓存未命中时调用 read_page。后端只为稀疏空洞补零，读取失败返回空指针。
 // 成功后调用者持有一个引用，必须用 release_page 归还。
-CachedPage* get_page(Inode* inode, u64 page_index);
+// 内存不足时通过 failure 报告 ENOMEM，其他失败由调用方按后端 I/O 错误处理。
+CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr);
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 

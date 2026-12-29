@@ -33,7 +33,7 @@ isize pc_file_read(File* file, void* buf, usize len) {
     if (direct && can_read_page) {
         paddr_t tmp_pa = mm::buddy::alloc_kernel_pages();
         if (tmp_pa == 0) {
-            return -1;
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
         while (done < to_read) {
             u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
@@ -46,7 +46,7 @@ isize pc_file_read(File* file, void* buf, usize len) {
             if (!loaded) {
                 mm::buddy::free_page(tmp_pa);
                 if (done == 0) {
-                    return -1;
+                    return static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE);
                 }
                 return static_cast<isize>(done);
             }
@@ -66,12 +66,10 @@ isize pc_file_read(File* file, void* buf, usize len) {
             chunk = to_read - done;
         }
 
-        CachedPage* cp = page_cache::get_page(ino, page_idx);
+        FileError failure = FileError::MINIOS_FS_ERROR_IO_CODE;
+        auto* const cp = page_cache::get_page(ino, page_idx, &failure);
         if (!cp) {
-            if (done == 0) {
-                return -1;
-            }
-            return static_cast<isize>(done);
+            return done ? static_cast<isize>(done) : static_cast<isize>(failure);
         }
         memcpy(dst + done, arch::direct_ptr<const u8>(cp->data_pa) + page_off, chunk);
         page_cache::release_page(cp);
@@ -101,7 +99,7 @@ isize pc_file_write(File* file, const void* buf, usize len) {
     sync::IrqLockGuard io(ino->io_lock);
     auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : file->offset;
     if (position > ino->max_bytes || len > ino->max_bytes - position) {
-        return -1;
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_TOO_LARGE_CODE);
     }
 
     usize done = 0;
@@ -115,12 +113,10 @@ isize pc_file_write(File* file, const void* buf, usize len) {
             chunk = len - done;
         }
 
-        CachedPage* cp = page_cache::get_page(ino, page_idx);
+        FileError failure = FileError::MINIOS_FS_ERROR_IO_CODE;
+        auto* const cp = page_cache::get_page(ino, page_idx, &failure);
         if (!cp) {
-            if (done == 0) {
-                return -1;
-            }
-            return static_cast<isize>(done);
+            return done ? static_cast<isize>(done) : static_cast<isize>(failure);
         }
         sync::IrqLockGuard writer(ino->writeback_lock);
         memcpy(arch::direct_ptr<u8>(cp->data_pa) + page_off, src + done, chunk);

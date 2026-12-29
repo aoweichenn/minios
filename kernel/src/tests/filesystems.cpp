@@ -743,6 +743,40 @@ void test_file_modes() {
     KASSERT(unreadable < 0 && !writer->offset, "read through write-only descriptor");
 }
 
+void test_file_errors() {
+    constexpr char MINIOS_TEST_TMP_CREATE_PATH[] = "/tmp/create-failure";
+    constexpr u32 MINIOS_TEST_TMP_CREATE_FLAGS = MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK;
+    const auto missing = path_lookup(MINIOS_TEST_TMP_CREATE_PATH, true);
+    KASSERT(missing, "negative lookup");
+    FileError error{};
+    // File、目录项、inode 和私有索引分别失败，不允许发布半成品。
+    for (u32 n = 1; n <= 4; ++n) {
+        sched::current()->heap_fault.remaining = n;
+        const auto* const created = open_checked(MINIOS_TEST_TMP_CREATE_PATH, MINIOS_TEST_TMP_CREATE_FLAGS, error);
+        KASSERT(!created && error == FileError::MINIOS_FS_ERROR_MEMORY_CODE, "tmpfs creation lost ENOMEM");
+        KASSERT(!missing->inode.load(), "partial creation");
+    }
+    TestFile file(open_temporary());
+    KASSERT(file, "temporary fixture");
+    file->inode->size = 1;
+    char byte{};
+    sched::current()->page_fault.remaining = 1;
+    const auto cache = read(file.get(), &byte, 1);
+    KASSERT(cache == static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE), "cache lost ENOMEM");
+    sched::current()->heap_fault.remaining = 1;
+    const auto metadata = read(file.get(), &byte, 1);
+    KASSERT(metadata == cache, "page descriptor lost ENOMEM");
+    file->flags |= MINIOS_FS_OPEN_DIRECT_MASK;
+    sched::current()->page_fault.remaining = 1;
+    const auto direct = read(file.get(), &byte, 1);
+    KASSERT(direct == cache && !file->offset, "direct read lost ENOMEM");
+    file->offset = file->inode->max_bytes;
+    const auto written = write(file.get(), "!", 1);
+    KASSERT(written == static_cast<isize>(FileError::MINIOS_FS_ERROR_TOO_LARGE_CODE), "write lost EFBIG");
+    KASSERT(file->offset == file->inode->max_bytes && file->inode->size == 1, "failure mutated file");
+    lib::kprintf("[storage] file errno + allocation rollback: PASS\n");
+}
+
 void test_syscall_read_error() {
     InodeOps ops{};
     ops.read_page = [](Inode*, u64, void*) { return false; };
@@ -760,7 +794,7 @@ void test_syscall_read_error() {
     auto* const opened = file.release();
     // 与 test_read_failure_not_cached 同样使首次读失败，数据复制阶段不会执行。
     const auto result = proc::syscall::detail::read_file(task, fd, abi::MINIOS_ABI_USER_STACK_TOP - 1, 1);
-    KASSERT(raw == -1 && result == -1, "read_page");
+    KASSERT(raw == static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE) && result == -1, "read_page");
     KASSERT(opened->offset == 0, "read failure changed offset");
     const auto bad = proc::syscall::detail::seek_file(task, fd, 0, 3);
     KASSERT(bad < 0 && opened->offset == 0, "invalid seek accepted");
@@ -1142,6 +1176,7 @@ void check_filesystems() {
     test_failed_truncate();
     test_resize_overlay_directory();
     test_directory_batches();
+    test_file_errors();
     test_syscall_read_error();
     test_partial_truncate("/cow/partial");
     test_append_positions("/tmp/append_position");

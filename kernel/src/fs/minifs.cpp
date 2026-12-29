@@ -400,7 +400,7 @@ bool free_block_wal_locked(MetadataTransaction& tx, u64 phys_blk) {
     return flush_group_desc_wal_locked(g);
 }
 
-u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
+u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group, FileError& error) {
     constexpr usize MINIOS_FS_MINIFS_BLOCK_WORDS = drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(u64);
     u32 ng = g_sb_disk.num_groups;
     u32 start_g = (preferred_group < ng) ? preferred_group : g_ino_group_hint;
@@ -456,6 +456,7 @@ u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS
             }
         }
     }
+    error = FileError::MINIOS_FS_ERROR_FULL_CODE;
     return 0;
 }
 
@@ -1057,9 +1058,10 @@ void retry_reclaim_locked();
 
 bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage);
 
-Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* stage = nullptr) {
+Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError& error, Inode* stage = nullptr) {
     // 磁盘目录项的宽度由格式版本决定，不能把不同长名称静默截成同一个名字。
     if (strlen(name) >= sizeof(DiskDirEntry::name)) {
+        error = FileError::MINIOS_FS_ERROR_NAME_LENGTH_CODE;
         return nullptr;
     }
     sync::IrqLockGuard g(g_fs_lock);
@@ -1088,7 +1090,7 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* st
     u32 pref_grp = (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE && g_sb_disk.num_groups > 1)
                        ? ((parent_grp + 1) % g_sb_disk.num_groups)
                        : parent_grp;
-    u32 new_ino = alloc_inode_wal_locked(tx, pref_grp);
+    u32 new_ino = alloc_inode_wal_locked(tx, pref_grp, error);
     if (new_ino == 0) {
         return nullptr;
     }
@@ -1102,6 +1104,7 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* st
     init_inode_extents(child_di);
     if (stage) {
         if (stage->size > MINIOS_FS_MINIFS_FILE_LIMIT_BYTES) {
+            error = FileError::MINIOS_FS_ERROR_TOO_LARGE_CODE;
             return nullptr;
         }
         const auto staged = stage_blocks_locked(tx, child_di, stage);
@@ -1122,6 +1125,7 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* st
     // 锁内先准备所有会分配内存的对象。提交前失败可直接撤回哈希索引。
     auto* const child = cache_inode_locked(child_di);
     if (!child) {
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     const auto committed = tx.commit();
@@ -1134,12 +1138,13 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, Inode* st
     return child;
 }
 
-Inode* mini_create(Inode* dir, const char* name, Inode* stage) {
-    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, stage);
+Inode* mini_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
+    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, error, stage);
 }
 
 Inode* mini_mkdir(Inode* dir, const char* name) {
-    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
+    FileError error{};
+    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, error);
 }
 
 bool reclaim_inode_locked(MetadataTransaction& tx, const DiskInode& di) {

@@ -71,12 +71,13 @@ struct DirEntryInfo {
 struct LookupResult {
     Inode* inode = nullptr;
     bool failed = false;
+    FileError error = FileError::MINIOS_FS_ERROR_IO_CODE;
 };
 
 struct InodeOps {
     LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
     // stage 为空时创建空文件，否则在同一次目录发布中接收独占 tmpfs 暂存内容。
-    Inode* (*create)(Inode* dir, const char* name, Inode* stage) = nullptr;
+    Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
@@ -200,6 +201,9 @@ struct File {
     u32 ra_window = 0;
 };
 
+// Linux 允许只读打开同时清空文件。课程原生接口要求截断时显式请求写权限。
+enum class OpenPolicy : u8 { MINIOS_FS_OPEN_NATIVE_POLICY, MINIOS_FS_OPEN_LINUX_POLICY };
+
 // Per-process File Descriptor Table (fd -> File*)
 class FdTable {
 public:
@@ -214,7 +218,8 @@ public:
     // 成功转移一个引用。扩容按倍增分配，失败时表和原引用不变。
     // 表锁内先扩容并选择空位，再执行可能截断文件的 open。返回新编号或负的 FileError。
     // 可能分配文件、路径与描述符数组，寻找空位最坏与软限制成正比。
-    [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum);
+    [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum,
+                              OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
     i32 alloc_fd(File* file);
     i32 alloc_fd_from(File* file, i32 min_fd);
     // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
@@ -268,7 +273,8 @@ Dentry* root_dentry();
 DentryRef path_lookup(const char* path, bool allow_negative = false, FileError* failure = nullptr);
 
 // 借用路径，成功由调用方 close，失败提供负错误码。锁和分配开销随路径及后端变化。
-[[nodiscard]] File* open_checked(const char* path, u32 flags, FileError& error);
+[[nodiscard]] File* open_checked(const char* path, u32 flags, FileError& error,
+                                 OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
 [[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);

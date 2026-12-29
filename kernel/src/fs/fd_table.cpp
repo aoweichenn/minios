@@ -81,7 +81,7 @@ i32 FdTable::find_slot_locked(usize minimum) {
     return static_cast<i32>(FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE);
 }
 
-i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum) {
+i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy) {
     if (minimum < 0) {
         return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
@@ -91,7 +91,7 @@ i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum) {
         return slot;
     }
     FileError error{};
-    auto* const file = open_checked(path, flags, error);
+    auto* const file = open_checked(path, flags, error, policy);
     if (!file) {
         return static_cast<i32>(error);
     }

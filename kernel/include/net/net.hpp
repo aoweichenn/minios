@@ -74,8 +74,13 @@ void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u6
 // Application-Layer Internet Services (UDP DNS, HTTP/1.1 curl, Built-in httpd)
 // ---------------------------------------------------------------------------
 bool dns_resolve(const char* hostname, u32& out_ip, u64 timeout_ticks = 300);
+// 借用已终止的 URL 与可选路径，仅在允许阻塞的线程调用。只支持明文 HTTP/1.x。
+// 每次独占 socket 和固定大小的接收区，按传输量线性处理。头部超限或格式错误时不打开目标。
+// 超时、正文不完整、写回失败返回 false。中途失败可能留下部分文件，同路径写入由调用者串行化。
 bool http_get(const char* url, bool show_headers = false, bool head_only = false, const char* save_path = nullptr);
-bool start_httpd(u16 port = 8088);
+constexpr u16 MINIOS_NET_HTTP_SERVER_PORT = 8088;
+// 仅允许一个回环服务。返回 true 表示线程已提交或同端口已被预订，监听就绪以串口日志为准。
+bool start_httpd(u16 port = MINIOS_NET_HTTP_SERVER_PORT);
 
 // Diagnostics & Linux CLI inspection helpers
 NetStats get_stats();

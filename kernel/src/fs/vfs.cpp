@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <bpf/minibpf.hpp>
 #include <drivers/virtio_blk.hpp>
@@ -62,6 +63,84 @@ DentryRef::~DentryRef() {
 }
 
 namespace {
+
+// 路径遍历可以嵌套。同核读者只写本核缓存行，改名按固定顺序排空所有读者。
+// 这里保护目录项的名称和拓扑，文件数据 I/O 使用 inode 自己的锁。
+// 读区不得调度。读区内可能发起 RCU 回收，因此不能复用 RCU 的读者计数。
+struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PathSlot {
+    sync::TicketSpinLock lock;
+    usize depth = 0;
+};
+PathSlot g_path_slots[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
+u64 g_rename_epoch = 0;  // 只在路径读写区内访问。
+
+class PathRead {
+public:
+    PathRead() : enabled_(arch::irq_enabled()) {
+        arch::disable_irq();
+        auto& slot = g_path_slots[arch::current_cpu().cpu_index];
+        if (!slot.depth) {
+            slot.lock.lock();
+        }
+        ++slot.depth;
+    }
+    ~PathRead() {
+        auto& slot = g_path_slots[arch::current_cpu().cpu_index];
+        --slot.depth;
+        if (!slot.depth) {
+            slot.lock.unlock();
+        }
+        if (this->enabled_) {
+            arch::enable_irq();
+        }
+    }
+    PathRead(const PathRead&) = delete;
+    PathRead& operator=(const PathRead&) = delete;
+
+private:
+    bool enabled_;
+};
+
+class PathWrite {
+public:
+    PathWrite() : enabled_(arch::irq_enabled()) {
+        arch::disable_irq();
+        // overlay 写入路径可能已持有 inode 锁再进入路径查找。不能持有部分槽等待它退出。
+        for (;;) {
+            usize acquired = 0;
+            for (auto& slot : g_path_slots) {
+                const auto locked = slot.lock.try_lock();
+                if (!locked) {
+                    break;
+                }
+                ++acquired;
+            }
+            if (acquired == arch::MINIOS_ARCH_SMP_CPU_LIMIT) {
+                break;
+            }
+            while (acquired) {
+                --acquired;
+                g_path_slots[acquired].lock.unlock();
+            }
+            arch::cpu_relax();
+        }
+        ++g_path_slots[arch::current_cpu().cpu_index].depth;
+    }
+    ~PathWrite() {
+        --g_path_slots[arch::current_cpu().cpu_index].depth;
+        for (auto& slot : g_path_slots) {
+            slot.lock.unlock();
+        }
+        if (this->enabled_) {
+            arch::enable_irq();
+        }
+    }
+    PathWrite(const PathWrite&) = delete;
+    PathWrite& operator=(const PathWrite&) = delete;
+
+private:
+    bool enabled_;
+};
 
 bool valid_path(const char* path) {
     if (!path || *path != '/') {
@@ -236,7 +315,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
         return nullptr;
     }
 
-    // Cached names and their superblock are immutable. Check the version
+    // A path reader pins topology and names. Check the version
     // after reading the cached result, so a concurrent rollback forces retry.
     auto d = dcache_lookup_rcu(parent, name);
     if (d && d->owner_sb) {
@@ -527,6 +606,7 @@ usize list_mounts(char* buf, usize cap) {
 }
 
 bool mount(const char* mountpoint, Superblock* sb) {
+    PathRead paths;
     if (!mountpoint || !sb) {
         return false;
     }
@@ -638,6 +718,7 @@ static DentryRef walk_path(const char* path, bool allow_negative, FileError& err
 }
 
 DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure) {
+    PathRead paths;
     FileError error{};
     auto result = walk_path(path, allow_negative, error);
     if (!result && failure) {
@@ -659,6 +740,7 @@ Inode* pin_entry(const DentryRef& entry) {
 }  // namespace
 
 Inode* lookup_inode(const char* path, FileError* failure) {
+    PathRead paths;
     return pin_entry(path_lookup(path, false, failure));
 }
 
@@ -767,6 +849,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
 }  // namespace
 
 static File* open_file(const char* path, u32 flags, Inode* stage, FileError& error, OpenPolicy policy) {
+    PathRead paths;
     error = FileError::MINIOS_FS_ERROR_INVALID_CODE;
     constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
     const auto mode = flags & MINIOS_FS_OPEN_ACCESS_MASK;
@@ -922,6 +1005,7 @@ void close(File* file) {
 }
 
 bool mkdir(const char* path) {
+    PathRead paths;
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
@@ -982,6 +1066,7 @@ bool separate_write_name(const DentryRef& view, const DentryRef& other) {
 }
 
 bool unlink_name(const char* path, const Inode* expected) {
+    PathRead paths;
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
@@ -1030,6 +1115,188 @@ bool unlink_name(const char* path, const Inode* expected) {
 
 }  // namespace
 
+namespace {
+using enum FileError;
+
+bool below(const Dentry* node, const Dentry* ancestor) {
+    while (node) {
+        if (node == ancestor) {
+            return true;
+        }
+        if (node == node->parent) {
+            break;
+        }
+        node = node->parent;
+    }
+    return false;
+}
+
+FileError rename_endpoint(const char* path, DentryRef& entry) {
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    DentryRef parent;
+    if (!valid_path(path)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto resolved = resolve_parent(path, parent, name);
+    if (!resolved) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
+    entry = lookup_child(parent.get(), name, true, error);
+    if (!entry) {
+        return error;
+    }
+    if (entry->mount_root || entry->parent != parent) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError validate_rename(const RenameEntry& from, const RenameEntry& to, bool no_replace, const Inode* expected) {
+    if (!from.inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (expected && from.inode != expected) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (!from.directory || !to.directory) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (from.directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ||
+        to.directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    if (from.directory->sb != to.directory->sb) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    if (!to.inode) {
+        return MINIOS_FS_ERROR_NONE_CODE;
+    }
+    if (no_replace) {
+        return MINIOS_FS_ERROR_EXISTS_CODE;
+    }
+    if (expected && from.inode == to.inode) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto src_dir = from.inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    const auto dst_dir = to.inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    if (src_dir != dst_dir) {
+        return src_dir ? MINIOS_FS_ERROR_NOT_DIRECTORY_CODE : MINIOS_FS_ERROR_DIRECTORY_CODE;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+void remove_hash_locked(Dentry& entry) {
+    auto* slot = &g_dcache_buckets[dcache_hash(entry.parent, entry.name)];
+    while (slot->load() != &entry) {
+        slot = &slot->load()->hash_next;
+    }
+    slot->store(entry.hash_next.load());
+}
+
+void insert_hash_locked(Dentry& entry) {
+    auto& head = g_dcache_buckets[dcache_hash(entry.parent, entry.name)];
+    entry.hash_next.store(head.load());
+    head.store(&entry);
+}
+
+// 两个父目录的子项数不变。移动源目录项本身，子树、已打开文件和挂载根的父链仍然有效。
+void exchange_names(Dentry& from, Dentry& to) {
+    sync::IrqLockGuard guard(g_dcache_lock);
+    remove_hash_locked(from);
+    remove_hash_locked(to);
+    auto* const original = from.parent;
+    from.parent = to.parent;
+    to.parent = original;
+    char saved[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    memcpy(saved, from.name, sizeof(saved));
+    memcpy(from.name, to.name, sizeof(from.name));
+    memcpy(to.name, saved, sizeof(to.name));
+    insert_hash_locked(from);
+    insert_hash_locked(to);
+}
+
+FileError move_names(Dentry& source, Dentry& destination, bool no_replace, const Inode* expected, bool trailing) {
+    const RenameEntry from{source.parent->inode.load(), source.name, source.inode.load()};
+    const RenameEntry to{destination.parent->inode.load(), destination.name, destination.inode.load()};
+    const auto validation = validate_rename(from, to, no_replace, expected);
+    if (validation != MINIOS_FS_ERROR_NONE_CODE) {
+        return validation;
+    }
+    if (trailing && from.inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    if (from.inode == to.inode) {
+        return MINIOS_FS_ERROR_NONE_CODE;
+    }
+    if (below(destination.parent, &source)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (below(source.parent, &destination)) {
+        return MINIOS_FS_ERROR_NOT_EMPTY_CODE;
+    }
+    if (!has_inode_ops(from.directory) || !from.directory->iops->rename) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    const auto moved = from.directory->iops->rename(from, to);
+    if (moved != MINIOS_FS_ERROR_NONE_CODE) {
+        return moved;
+    }
+    exchange_names(source, destination);
+    ++g_rename_epoch;
+    publish_name(&destination, nullptr);
+    if (to.inode && !to.inode->nlink) {
+        inode_put_ref(to.inode);
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+}  // namespace
+
+FileError rename(const char* source, const char* destination, bool no_replace, const Inode* expected) {
+    for (;;) {
+        DentryRef from;
+        DentryRef to;
+        u64 epoch;
+        {
+            PathRead paths;
+            epoch = g_rename_epoch;
+            const auto first = rename_endpoint(source, from);
+            if (first != MINIOS_FS_ERROR_NONE_CODE) {
+                return first;
+            }
+            if (!from->inode.load()) {
+                return MINIOS_FS_ERROR_MISSING_CODE;
+            }
+            const auto second = rename_endpoint(destination, to);
+            if (second != MINIOS_FS_ERROR_NONE_CODE) {
+                return second;
+            }
+            if (from->owner_sb != to->owner_sb) {
+                return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+            }
+        }
+        // 慢路径解析可以递归进入 overlay。只在复查和提交时独占路径，改名竞争后重走父链。
+        PathWrite writer;
+        if (epoch != g_rename_epoch) {
+            continue;
+        }
+        const auto trailing = source[strlen(source) - 1] == '/' || destination[strlen(destination) - 1] == '/';
+        return move_names(*from.get(), *to.get(), no_replace, expected, trailing);
+    }
+}
+
+abi::RenameResult rename_matching(const char* source, const char* destination, const Inode& expected) {
+    using enum abi::RenameResult;
+    const auto result = rename(source, destination, false, &expected);
+    if (result == MINIOS_FS_ERROR_NONE_CODE) {
+        return MINIOS_ABI_RENAME_COMPLETE_RESULT;
+    }
+    if (result == MINIOS_FS_ERROR_CROSS_DEVICE_CODE || result == MINIOS_FS_ERROR_UNSUPPORTED_CODE) {
+        return MINIOS_ABI_RENAME_COPY_RESULT;
+    }
+    return MINIOS_ABI_RENAME_FAILED_RESULT;
+}
+
 bool unlink(const char* path) {
     return unlink_name(path, nullptr);
 }
@@ -1057,6 +1324,7 @@ u64 file_size(Inode& inode) {
 }
 
 bool distinct_targets(const char* first, const char* second) {
+    PathRead paths;
     const auto left = path_lookup(first, true);
     if (!left) {
         return false;
@@ -1115,6 +1383,7 @@ abi::PublishResult copy_to_path(File* source, const char* path, bool append) {
 }
 
 bool link(const char* old_path, const char* new_path) {
+    PathRead paths;
     lib::ScopedOwner<Inode, inode_put_ref> source(lookup_inode(old_path));
     auto* const target = source.get();
     if (!target || target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {

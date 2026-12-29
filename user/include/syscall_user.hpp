@@ -180,6 +180,12 @@ inline int32_t mkdir(const char* path) {
                     reinterpret_cast<uint64_t>(second)) == 0;
 }
 // 仅删除仍指向 fd 所持对象的名字。调用方继续持有 fd。
+[[nodiscard]] inline abi::RenameResult rename_matching(const char* source, const char* target, int32_t fd) {
+    return static_cast<abi::RenameResult>(syscall3(abi::MINIOS_ABI_SYSCALL_RENAME_NUMBER,
+                                                   reinterpret_cast<uint64_t>(source),
+                                                   reinterpret_cast<uint64_t>(target), static_cast<uint64_t>(fd)));
+}
+
 [[nodiscard]] inline bool unlink_matching(const char* path, int32_t fd) {
     return syscall3(abi::MINIOS_ABI_SYSCALL_UNLINK_MATCHING_NUMBER, reinterpret_cast<uint64_t>(path),
                     static_cast<uint64_t>(fd)) == 0;

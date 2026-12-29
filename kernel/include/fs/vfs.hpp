@@ -30,7 +30,9 @@ enum class FileError : i32 {
     MINIOS_FS_ERROR_MISSING_CODE = -2,
     MINIOS_FS_ERROR_IO_CODE = -5,
     MINIOS_FS_ERROR_MEMORY_CODE = -12,
+    MINIOS_FS_ERROR_BUSY_CODE = -16,
     MINIOS_FS_ERROR_EXISTS_CODE = -17,
+    MINIOS_FS_ERROR_CROSS_DEVICE_CODE = -18,
     MINIOS_FS_ERROR_NOT_DIRECTORY_CODE = -20,
     MINIOS_FS_ERROR_DIRECTORY_CODE = -21,
     MINIOS_FS_ERROR_INVALID_CODE = -22,
@@ -39,6 +41,8 @@ enum class FileError : i32 {
     MINIOS_FS_ERROR_FULL_CODE = -28,
     MINIOS_FS_ERROR_READ_ONLY_CODE = -30,
     MINIOS_FS_ERROR_NAME_LENGTH_CODE = -36,
+    MINIOS_FS_ERROR_NOT_EMPTY_CODE = -39,
+    MINIOS_FS_ERROR_UNSUPPORTED_CODE = -95,
 };
 
 // Poll / Epoll event masks
@@ -75,6 +79,11 @@ struct LookupResult {
     FileError error = FileError::MINIOS_FS_ERROR_IO_CODE;
 };
 
+struct RenameEntry {
+    Inode* directory;
+    const char* name;
+    Inode* inode;  // 仅目标允许为空。
+};
 struct InodeOps {
     // 父目录锁保证旧名字在查询期间有效。重新校验时若仍是同一对象，直接返回 cached，
     // 保留已有句柄、锁和链接状态。未命中或首次查询时 cached 为空。
@@ -84,6 +93,8 @@ struct InodeOps {
     Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
+    // 两端均由 VFS 固定。后端必须复核身份，一次性修改两端并减少被替换者的链接数。
+    FileError (*rename)(const RenameEntry& from, const RenameEntry& to) = nullptr;
     bool (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
     // skip 按可见目录项计数。成功返回填入的数量，末尾为零，后端 I/O 错误返回负值。
     isize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) = nullptr;
@@ -158,7 +169,7 @@ struct Inode {
 // RCU-walk!)
 struct Dentry {
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES]{};
-    Dentry* parent = nullptr;
+    Dentry* parent = nullptr;                   // 与 name 一起由 VFS 路径读区保护，不能凭句柄在读区外解引用。
     lib::Atomic<Inode*> inode{nullptr};         // nullptr => Negative Dentry!
     lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
     sync::SeqLock d_seq;
@@ -355,6 +366,12 @@ bool fsync(File* file);
 void close(File* file);
 
 bool mkdir(const char* path);
+// 限同一挂载，路径为已终止的绝对路径。expected 非空时只移动该对象且不接受自身别名。
+// 路径查找可能分配目录项。改名独占路径遍历，成本为目录扫描、CPU 槽同步及后端元数据提交。
+// 失败保持两个名字，成功后被覆盖的对象仍由旧描述符持有。已提交的日志允许延迟写回。
+[[nodiscard]] FileError rename(const char* source, const char* destination, bool no_replace = false,
+                               const Inode* expected = nullptr);
+[[nodiscard]] abi::RenameResult rename_matching(const char* source, const char* destination, const Inode& expected);
 bool unlink(const char* path);
 // 同一目录项锁内确认名字仍指向持有引用的 expected 再删除。失败不删除同名替代文件。
 [[nodiscard]] bool unlink_matching(const char* path, const Inode& expected);

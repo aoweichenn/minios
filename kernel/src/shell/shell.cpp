@@ -504,6 +504,16 @@ void cmd_copy(const char* raw_src, const char* raw_dst, command::CopyMode mode) 
             return;
         }
     }
+    if (mode == command::CopyMode::MINIOS_ABI_COPY_REMOVE_SOURCE) {
+        const auto moved = fs::rename_matching(src, dst, *in->inode);
+        if (moved != abi::RenameResult::MINIOS_ABI_RENAME_COPY_RESULT) {
+            fs::close(in);
+            if (moved != abi::RenameResult::MINIOS_ABI_RENAME_COMPLETE_RESULT) {
+                command_error("mv: rename failed\n");
+            }
+            return;
+        }
+    }
     const auto result = fs::copy_to_path(in, dst);
     bool removed = true;
     if (result == abi::PublishResult::MINIOS_ABI_FILE_PUBLISH_COMPLETE) {

@@ -18,6 +18,8 @@ using syscall::copy_from_user;
 using syscall::copy_to_user;
 
 // RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
+constexpr u64 MINIOS_PROC_LINUX_RENAMEAT2_NUMBER = 276;
+constexpr u64 MINIOS_PROC_LINUX_RENAME_NOREPLACE = 1;
 constexpr u64 MINIOS_PROC_LINUX_DUP_NUMBER = 23;
 constexpr u64 MINIOS_PROC_LINUX_DUP3_NUMBER = 24;
 constexpr u64 MINIOS_PROC_LINUX_PIPE2_NUMBER = 59;
@@ -138,6 +140,26 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.blocks =
         data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 rename_paths(vaddr_t first, vaddr_t second, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_RENAME_NOREPLACE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    syscall::detail::UserPath source;
+    syscall::detail::UserPath destination;
+    if (!source.data() || !destination.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto src = source.load(first);
+    if (!src) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    const auto dst = destination.load(second);
+    if (!dst) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return static_cast<i64>(fs::rename(source.data(), destination.data(), flags != 0));
 }
 
 i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address, bool stat) {
@@ -304,6 +326,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_IOCTL_NUMBER: {
             return MINIOS_PROC_LINUX_ENOTTY_CODE;
+        }
+        case MINIOS_PROC_LINUX_RENAMEAT2_NUMBER: {
+            return rename_paths(b, d, frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT]);
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
             return by_path(*task->fd_table, b, c, 0, false);

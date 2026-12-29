@@ -689,6 +689,123 @@ void test_partial_truncate(const char* path) {
 }
 
 // 创建空文件只应提交一次。已有文件截断的提交点之前必须保持旧版本，之后返回可同步的句柄。
+void test_rename(const char* old_path, const char* new_path) {
+    using enum FileError;
+    TestFile old(open(old_path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    TestFile replaced(open(new_path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(old && replaced, "rename fixtures");
+    write_fixture_text(old.get(), "new");
+    write_fixture_text(replaced.get(), "old");
+    const auto conflict = rename(old_path, new_path, true);
+    KASSERT(conflict == MINIOS_FS_ERROR_EXISTS_CODE, "rename no replace");
+    const auto wrong = rename(old_path, new_path, false, replaced->inode);
+    KASSERT(wrong == MINIOS_FS_ERROR_MISSING_CODE, "rename identity");
+    const auto moved = rename(old_path, new_path);
+    KASSERT(moved == MINIOS_FS_ERROR_NONE_CODE, "rename replacement");
+    const auto gone = path_lookup(old_path);
+    KASSERT(!gone, "old name survived");
+    TestFile visible(open(new_path, MINIOS_FS_OPEN_RDONLY_MODE));
+    KASSERT(visible && visible->inode == old->inode, "rename inode identity");
+    expect_text(visible.get(), "new", strlen("new"));
+    expect_text(replaced.get(), "old", strlen("old"));
+    const auto returned = rename(new_path, old_path);
+    KASSERT(returned == MINIOS_FS_ERROR_NONE_CODE, "rename back");
+    remove_fixture(old_path);
+}
+
+void test_directory_rename(const char* before, const char* after, const char* child, const char* moved) {
+    using enum FileError;
+    const auto made = mkdir(before);
+    const auto other = mkdir(after);
+    KASSERT(made && other, "rename parents");
+    TestFile file(open(child, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(file, "rename subtree");
+    const auto occupied = rename(after, before);
+    KASSERT(occupied == MINIOS_FS_ERROR_NOT_EMPTY_CODE, "remove populated directory");
+    const auto cycle = rename(before, child);
+    KASSERT(cycle != MINIOS_FS_ERROR_NONE_CODE, "directory cycle");
+    const auto shifted = rename(before, after);
+    KASSERT(shifted == MINIOS_FS_ERROR_NONE_CODE, "directory replacement");
+    TestFile nested(open(moved, MINIOS_FS_OPEN_RDONLY_MODE));
+    KASSERT(nested && nested->inode == file->inode, "cached descendant");
+    const auto restored = mkdir(before);
+    KASSERT(restored, "old directory reuse");
+    const auto absent = path_lookup(child);
+    KASSERT(!absent, "stale descendant cache");
+    remove_fixture(moved);
+    remove_fixture(before);
+    remove_fixture(after);
+}
+
+void test_rename_cuts() {
+    using enum FileError;
+    constexpr char MINIOS_TEST_RENAME_SOURCE_PATH[] = "/mnt/rename-from";
+    constexpr char MINIOS_TEST_RENAME_TARGET_PATH[] = "/mnt/rename-dir/to";
+    constexpr u32 MINIOS_TEST_RENAME_CUT_LIMIT = 32;
+    const auto created = mkdir("/mnt/rename-dir");
+    KASSERT(created, "rename fixture parent");
+    test_rename(MINIOS_TEST_RENAME_SOURCE_PATH, MINIOS_TEST_RENAME_TARGET_PATH);
+    MiniFsStats before{};
+    const auto sampled = get_minifs_stats(before);
+    KASSERT(sampled, "rename stats");
+    bool aborted = false;
+    bool replayed = false;
+    bool complete = false;
+    for (u32 nth = 1; nth <= MINIOS_TEST_RENAME_CUT_LIMIT; ++nth) {
+        {
+            TestFile source(open(MINIOS_TEST_RENAME_SOURCE_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+            TestFile victim(open(MINIOS_TEST_RENAME_TARGET_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+            KASSERT(source && victim, "rename fixtures");
+            write_fixture_text(source.get(), "new");
+            write_fixture_text(victim.get(), "old");
+            const auto synced = fsync(source.get());
+            const auto persisted = fsync(victim.get());
+            KASSERT(synced && persisted, "rename fixture sync");
+        }
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        const auto result = rename(MINIOS_TEST_RENAME_SOURCE_PATH, MINIOS_TEST_RENAME_TARGET_PATH);
+        drivers::virtio_blk::clear_crash_injection();
+        const auto pending = journal::pending();
+        const auto recovered = journal::replay();
+        KASSERT(recovered >= 0, "rename replay");
+        const auto repeat = journal::replay();
+        KASSERT(repeat == 0, "repeat rename replay");
+        {
+            TestFile src(open(MINIOS_TEST_RENAME_SOURCE_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
+            TestFile dst(open(MINIOS_TEST_RENAME_TARGET_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
+            KASSERT(dst, "rename lost target");
+            if (result == MINIOS_FS_ERROR_NONE_CODE) {
+                KASSERT(!src, "rename kept source");
+                expect_text(dst.get(), "new", strlen("new"));
+                if (pending) {
+                    replayed = true;
+                } else {
+                    complete = true;
+                }
+            } else {
+                KASSERT(src && !pending, "rename lost source");
+                expect_text(src.get(), "new", strlen("new"));
+                expect_text(dst.get(), "old", strlen("old"));
+                aborted = true;
+            }
+        }
+        if (result != MINIOS_FS_ERROR_NONE_CODE) {
+            remove_fixture(MINIOS_TEST_RENAME_SOURCE_PATH);
+        }
+        remove_fixture(MINIOS_TEST_RENAME_TARGET_PATH);
+        MiniFsStats after{};
+        const auto measured = get_minifs_stats(after);
+        KASSERT(measured && after.free_blocks == before.free_blocks, "rename block leak");
+        KASSERT(after.free_inodes == before.free_inodes, "rename inode leak");
+        if (complete) {
+            break;
+        }
+    }
+    KASSERT(aborted && replayed, "rename missing failure phases");
+    KASSERT(complete, "rename never completed");
+    remove_fixture("/mnt/rename-dir");
+}
+
 void test_truncate_cuts(bool creating) {
     constexpr char MINIOS_TEST_TRUNCATE_CUT_PATH[] = "/mnt/truncate-cuts";
     constexpr u32 MINIOS_TEST_TRUNCATE_WRITE_LIMIT = 40;
@@ -1691,6 +1808,11 @@ void check_filesystems() {
     test_partial_truncate("/tmp/review");
     test_partial_truncate("/mnt/review");
     test_failed_truncate();
+    test_rename("/tmp/rename-first", "/tmp/rename-target");
+    test_rename("/mnt/rename-first", "/mnt/rename-target");
+    test_directory_rename("/tmp/r-dir", "/tmp/r-new", "/tmp/r-dir/file", "/tmp/r-new/file");
+    test_directory_rename("/mnt/r-dir", "/mnt/r-new", "/mnt/r-dir/file", "/mnt/r-new/file");
+    test_rename_cuts();
     test_truncate_cuts(false);
     test_truncate_cuts(true);
     lib::kprintf("[storage] truncate commit and checkpoint fault sweep: PASS\n");

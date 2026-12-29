@@ -3,6 +3,7 @@
 #include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <mm/vma.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/user_path.hpp>
@@ -130,6 +131,26 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             }
             const auto separate = fs::distinct_targets(first.data(), second.data());
             return separate ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
+        case abi::MINIOS_ABI_SYSCALL_RENAME_NUMBER: {
+            if (!task.fd_table) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            lib::ScopedOwner<fs::File, fs::file_put> file(task.fd_table->acquire(static_cast<i32>(a2)));
+            if (!file || !file->inode) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            detail::UserPath first;
+            detail::UserPath second;
+            const auto loaded = first.load(a0);
+            if (!loaded) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            const auto copied = second.load(a1);
+            if (!copied) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            return static_cast<i64>(fs::rename_matching(first.data(), second.data(), *file->inode));
         }
         case abi::MINIOS_ABI_SYSCALL_UNLINK_MATCHING_NUMBER: {
             auto* const file = detail::find_file(task, static_cast<i32>(a1));

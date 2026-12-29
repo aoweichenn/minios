@@ -328,9 +328,64 @@ int32_t check_group_exit() {
 }
 }  // namespace
 
+namespace {
+int32_t check_rename() {
+    constexpr char MINIOS_LAB_RENAME_SOURCE_PATH[] = "/tmp/rename-a";
+    constexpr char MINIOS_LAB_RENAME_TARGET_PATH[] = "/tmp/rename-b";
+    const auto src = open(MINIOS_LAB_RENAME_SOURCE_PATH, O_CREAT | O_RDWR, 0600);
+    const auto old = open(MINIOS_LAB_RENAME_TARGET_PATH, O_CREAT | O_RDWR, 0600);
+    if (src < 0 || old < 0) {
+        return 1;
+    }
+    const auto first = write(src, "new", 3);
+    const auto second = write(old, "old", 3);
+    if (first != 3 || second != 3) {
+        return 2;
+    }
+    constexpr uint32_t MINIOS_LAB_RENAME_NOREPLACE_FLAG = 1;
+    const auto refused = syscall(SYS_renameat2, AT_FDCWD, MINIOS_LAB_RENAME_SOURCE_PATH, AT_FDCWD,
+                                 MINIOS_LAB_RENAME_TARGET_PATH, MINIOS_LAB_RENAME_NOREPLACE_FLAG);
+    if (refused != -1 || errno != EEXIST) {
+        return 3;
+    }
+    const auto moved =
+        syscall(SYS_renameat2, AT_FDCWD, MINIOS_LAB_RENAME_SOURCE_PATH, AT_FDCWD, MINIOS_LAB_RENAME_TARGET_PATH, 0);
+    if (moved) {
+        return 4;
+    }
+    const auto gone = open(MINIOS_LAB_RENAME_SOURCE_PATH, O_RDONLY);
+    if (gone != -1 || errno != ENOENT) {
+        return 5;
+    }
+    const auto current = open(MINIOS_LAB_RENAME_TARGET_PATH, O_RDONLY);
+    char text[3];
+    const auto count = read(current, text, sizeof(text));
+    if (count != 3 || memcmp(text, "new", 3)) {
+        return 6;
+    }
+    const auto position = lseek(old, 0, SEEK_SET);
+    if (position) {
+        return 7;
+    }
+    const auto retained = read(old, text, sizeof(text));
+    if (retained != 3 || memcmp(text, "old", 3)) {
+        return 8;
+    }
+    close(old);
+    close(src);
+    close(current);
+    constexpr char MINIOS_LAB_RENAME_SUCCESS_LINE[] = "rename-ok\n";
+    const auto sent = write(1, MINIOS_LAB_RENAME_SUCCESS_LINE, strlen(MINIOS_LAB_RENAME_SUCCESS_LINE));
+    return sent == static_cast<ssize_t>(strlen(MINIOS_LAB_RENAME_SUCCESS_LINE)) ? 0 : 9;
+}
+}  // namespace
+
 int main(int32_t argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "exit-group")) {
         return check_group_exit();
+    }
+    if (argc == 2 && !strcmp(argv[1], "rename")) {
+        return check_rename();
     }
     if (argc == 2 && !strcmp(argv[1], "routes")) {
         return http_tests::routes();

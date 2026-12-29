@@ -182,6 +182,56 @@ bool tmp_unlink(Inode* dir, const char* name, Inode* target) {
     return true;
 }
 
+TmpDirEntry* find_tmp_entry(TmpInodeData& directory, const char* name) {
+    auto& head = directory.entries;
+    for (auto* link = head.next; link != &head; link = link->next) {
+        auto* const entry = lib::container_of(link, &TmpDirEntry::link);
+        if (!strcmp(name, entry->name)) {
+            return entry;
+        }
+    }
+    return nullptr;
+}
+
+FileError move_tmp_entry(TmpInodeData& source, TmpInodeData& dest, const RenameEntry& from, const RenameEntry& to) {
+    using enum FileError;
+    auto* const item = find_tmp_entry(source, from.name);
+    if (!item || item->inode != from.inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    auto* const victim = find_tmp_entry(dest, to.name);
+    if ((victim ? victim->inode : nullptr) != to.inode) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (victim) {
+        if (to.inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            auto& child = *static_cast<TmpInodeData*>(to.inode->fs_priv);
+            sync::IrqLockGuard guard(child.lock);
+            if (!child.entries.empty() || !child.whiteouts.empty()) {
+                return MINIOS_FS_ERROR_NOT_EMPTY_CODE;
+            }
+        }
+        victim->link.unlink();
+        --to.inode->nlink;
+        delete victim;
+    }
+    item->link.unlink();
+    memcpy(item->name, to.name, strlen(to.name) + 1);
+    dest.entries.push_back(&item->link);
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError tmp_rename(const RenameEntry& from, const RenameEntry& to) {
+    auto& source = *static_cast<TmpInodeData*>(from.directory->fs_priv);
+    auto& dest = *static_cast<TmpInodeData*>(to.directory->fs_priv);
+    sync::IrqLockGuard guard(source.lock);
+    if (&source == &dest) {
+        return move_tmp_entry(source, dest, from, to);
+    }
+    sync::IrqLockGuard other(dest.lock);
+    return move_tmp_entry(source, dest, from, to);
+}
+
 isize tmp_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
     auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
     usize count = 0;
@@ -415,6 +465,7 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .create = tmp_create,
     .mkdir = tmp_mkdir,
     .unlink = tmp_unlink,
+    .rename = tmp_rename,
     .link = tmp_link,
     .readdir = tmp_readdir,
     .read_page = tmp_read_page,

@@ -1176,6 +1176,36 @@ bool detachable_locked(const DiskInode& di) {
     return scanned && !child.ino;
 }
 
+// unlink 和覆盖式 rename 共用最后一个名字的事务边界。
+// 调用方持有目标写回锁和文件系统锁，事务中已记录目录项修改。
+bool commit_detach_locked(MetadataTransaction& tx, Inode* target, DiskInode& di) {
+    const auto number = di.ino;
+    const auto references = target->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    const auto held = references > 1;  // 目录树自身保留一个引用。
+    di.nlink = 0;
+    if (held) {
+        const auto saved = write_disk_inode_wal_locked(tx, di);
+        if (!saved) {
+            return false;
+        }
+    } else {
+        const auto released = reclaim_inode_locked(tx, di);
+        if (!released) {
+            return false;
+        }
+    }
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
+    }
+    target->nlink = 0;
+    if (!held) {
+        page_cache::discard_inode(target);
+        delete inode_ht_detach_locked(number);
+    }
+    return true;
+}
+
 bool mini_unlink(Inode* dir, const char* name, Inode* target) {
     // Serialize the last reference check with cache eviction. A late eviction
     // must see invalidation before this number can refer to another file.
@@ -1219,30 +1249,126 @@ bool mini_unlink(Inode* dir, const char* name, Inode* target) {
     if (!logged) {
         return false;
     }
-    const auto references = target->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    const auto held = references > 1;  // 目录树自身保留一个引用。
-    di.nlink = 0;
-    if (held) {
-        const auto saved = write_disk_inode_wal_locked(tx, di);
-        if (!saved) {
-            return false;
-        }
-    } else {
-        const auto released = reclaim_inode_locked(tx, di);
-        if (!released) {
-            return false;
-        }
-    }
-    const auto committed = tx.commit();
-    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+    return commit_detach_locked(tx, target, di);
+}
+
+bool load_rename_slot(const RenameEntry& entry, DiskInode& parent, DirectorySlot& slot) {
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(entry.directory->ino), parent);
+    if (!loaded || parent.ino != entry.directory->ino) {
         return false;
     }
-    target->nlink = 0;
-    if (!held) {
-        page_cache::discard_inode(target);
-        delete inode_ht_detach_locked(number);
+    if (parent.type != static_cast<u8>(InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE)) {
+        return false;
     }
-    return true;
+    const auto scanned = find_entry_locked(parent, entry.name, slot);
+    if (!scanned) {
+        return false;
+    }
+    return slot.ino == (entry.inode ? entry.inode->ino : 0);
+}
+
+bool load_rename_inode(Inode& inode, DiskInode& disk) {
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(inode.ino), disk);
+    if (!loaded || disk.ino != inode.ino) {
+        return false;
+    }
+    const auto links = inode.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? 2U : 1U;
+    return disk.nlink == links && disk.type == static_cast<u8>(inode.type);
+}
+
+FileError check_victim(Inode& victim, DiskInode& disk) {
+    using enum FileError;
+    const auto loaded = load_rename_inode(victim, disk);
+    if (!loaded) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (victim.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        DirectorySlot child{};
+        const auto scanned = find_entry_locked(disk, nullptr, child);
+        if (!scanned) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+        if (child.ino) {
+            return MINIOS_FS_ERROR_NOT_EMPTY_CODE;
+        }
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError move_disk_entry(const RenameEntry& from, const RenameEntry& to) {
+    using enum FileError;
+    sync::IrqLockGuard guard(g_fs_lock);
+    DiskInode source{};
+    DiskInode victim{};
+    const auto loaded = load_rename_inode(*from.inode, source);
+    if (!loaded) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (to.inode) {
+        const auto checked = check_victim(*to.inode, victim);
+        if (checked != MINIOS_FS_ERROR_NONE_CODE) {
+            return checked;
+        }
+    }
+    DiskInode dest{};
+    DiskInode parent{};
+    DirectorySlot before{};
+    DirectorySlot after{};
+    const auto found = load_rename_slot(to, dest, after);
+    if (!found) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const auto matched = load_rename_slot(from, parent, before);
+    if (!matched) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (from.directory == to.directory && !to.inode) {
+        // 同目录且目标不存在，复用原槽，满目录也不必分配块。
+        after = before;
+    } else {
+        // 最后一次查找命中了源块。目标若在同一块，insert_child_locked 读取本次暂存的版本。
+        auto* const entries = reinterpret_cast<DiskDirEntry*>(g_dir_buf);
+        entries[before.index] = {};
+        const auto logged = journal::log_write(before.block, g_dir_buf);
+        if (!logged) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    }
+    const auto inserted = insert_child_locked(tx, dest, source, to.name, after);
+    if (!inserted) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (to.inode) {
+        const auto committed = commit_detach_locked(tx, to.inode, victim);
+        if (!committed) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    } else {
+        const auto committed = tx.commit();
+        if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    }
+    if (journal::pending()) {
+        page_cache::record_writeback_error(*from.inode);
+    }
+    to.directory->size = dest.size;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError mini_rename(const RenameEntry& from, const RenameEntry& to) {
+    if (strlen(to.name) >= sizeof(DiskDirEntry::name)) {
+        return FileError::MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+    }
+    if (to.inode) {
+        sync::IrqLockGuard writer(to.inode->writeback_lock);
+        return move_disk_entry(from, to);
+    }
+    return move_disk_entry(from, to);
 }
 
 bool reclaim_unlinked_locked(u32 number) {
@@ -1701,6 +1827,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .create = mini_create,
     .mkdir = mini_mkdir,
     .unlink = mini_unlink,
+    .rename = mini_rename,
     .link = nullptr,
     .readdir = mini_readdir,
     .read_page = mini_read_page,

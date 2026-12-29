@@ -34,6 +34,7 @@ inline constexpr uint64_t MINIOS_ABI_SYSCALL_REDIRECT_NUMBER = 28;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_GETDENTS_NUMBER = 29;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_DISTINCT_TARGETS_NUMBER = 30;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_UNLINK_MATCHING_NUMBER = 31;
+inline constexpr uint64_t MINIOS_ABI_SYSCALL_RENAME_NUMBER = 32;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_PS_OP = 0;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_DF_OP = 1;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_IFCONFIG_OP = 2;

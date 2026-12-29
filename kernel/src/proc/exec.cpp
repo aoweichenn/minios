@@ -12,30 +12,41 @@
 
 namespace proc::syscall::detail {
 namespace {
+constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 512 * 1024;
+constexpr usize MINIOS_PROC_EXEC_STACK_ALIGNMENT = 16;
+constexpr usize MINIOS_PROC_EXEC_STACK_MASK = MINIOS_PROC_EXEC_STACK_ALIGNMENT - 1;
+
+// 文本与视图一起生存。指针表存入堆上的参数包，避免在内核栈上暂存 128 个地址。
 struct ExecArgs {
-    char text[abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES];
-    const char* values[abi::MINIOS_ABI_EXEC_ARG_LIMIT];
+    char text[abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES]{};
+    const char* values[abi::MINIOS_ABI_EXEC_ARG_LIMIT]{};
+    vaddr_t addresses[abi::MINIOS_ABI_EXEC_ARG_LIMIT + 1]{};
+    usize count = 0;
 };
 
 bool copy_args(ExecArgs& args, vaddr_t argv, usize count) {
     usize used = 0;
     for (usize i = 0; i < count; ++i) {
-        u64 source = 0;
-        if (!copy_from_user(&source, argv + i * sizeof(u64), sizeof(source))) {
+        vaddr_t source = 0;
+        const auto loaded = copy_from_user(&source, argv + i * sizeof(source), sizeof(source));
+        if (!loaded) {
             return false;
         }
-        if (!copy_str_from_user(args.text + used, source, sizeof(args.text) - used)) {
+        auto* const value = args.text + used;
+        const auto copied = copy_str_from_user(value, source, sizeof(args.text) - used);
+        if (!copied) {
             return false;
         }
-        args.values[i] = args.text + used;
-        used += strlen(args.values[i]) + 1;
+        args.values[i] = value;
+        used += strlen(value) + 1;
     }
+    args.count = count;
     return true;
 }
 
 const char* path_basename(const char* path) {
-    const char* base = path;
-    for (const char* p = path; *p != '\0'; ++p) {
+    const auto* base = path;
+    for (auto* p = path; *p != '\0'; ++p) {
         if (*p == '/' && p[1] != '\0') {
             base = p + 1;
         }
@@ -43,108 +54,140 @@ const char* path_basename(const char* path) {
     return base;
 }
 
-// Perform in-place Linux-style execve: replace current task's MmStruct with
-// ELF64 from VFS
-bool do_execve(sched::Task* cur, arch::trap::TrapFrame* tf, const char* kpath, const ExecArgs& args, usize kargc) {
-    fs::File* ef = fs::open(kpath, fs::MINIOS_FS_OPEN_RDONLY_MODE);
-    if (!ef) {
-        return false;
-    }
-    usize elf_sz = static_cast<usize>(ef->inode ? ef->inode->size : 0);
-    if (elf_sz == 0 || elf_sz > 512ULL * 1024ULL) {
-        fs::close(ef);
-        return false;
-    }
-
-    auto* elf_buf = new u8[elf_sz];
-    usize got = 0;
-    while (got < elf_sz) {
-        isize n = fs::read(ef, elf_buf + got, elf_sz - got);
-        if (n <= 0) {
-            break;
-        }
-        got += static_cast<usize>(n);
-    }
-    fs::close(ef);
-
-    if (got != elf_sz) {
-        delete[] elf_buf;
-        return false;
-    }
-
-    mm::MmStruct* new_mm = mm::mm_create();
-    if (!new_mm) {
-        delete[] elf_buf;
-        return false;
-    }
-
-    elf::LoadResult loaded = elf::load(new_mm, elf_buf, elf_sz);
-    delete[] elf_buf;
-    if (!loaded.ok) {
-        mm::mm_destroy(new_mm);
-        return false;
-    }
-
-    // Atomically swap address space and activate new user Sv39 page table
-    mm::MmStruct* old_mm = cur->mm;
-    cur->mm = new_mm;
-    new_mm->cpu_mask.add(arch::current_cpu().cpu_index);
-    arch::write_satp(mm::sv39::make_satp(new_mm->page_table));
-    arch::sfence_vma();
-    if (old_mm) {
-        mm::mm_destroy(old_mm);
-    }
-
-    // Update task name to basename of executable (visible in `ps`!)
-    const char* bname = path_basename(kpath);
-    memset(cur->name, 0, sizeof(cur->name));
-    strncpy(cur->name, bname, sizeof(cur->name) - 1);
-
-    // Push argv strings + argv[] pointer array onto top of new user stack (16B
-    // aligned)
-    vaddr_t sp = loaded.user_sp;
-    // 参数文本、指针、结尾和 16 字节对齐必须全部落在预映射的两页中。
-    static_assert(abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES + (abi::MINIOS_ABI_EXEC_ARG_LIMIT + 1) * sizeof(u64) + 48 <=
-                  2 * mm::MINIOS_MM_PAGE_SIZE_BYTES);
-    u64 arg_vas[abi::MINIOS_ABI_EXEC_ARG_LIMIT]{};
-    for (usize i = 0; i < kargc; ++i) {
-        usize slen = strlen(args.values[i]) + 1;
-        sp -= slen;
-        if (!copy_to_user(sp, args.values[i], slen)) {
+// 只访问未发布的页表，不打开 SUM。即使用户栈跨页，物理页也不必相邻。
+bool write_stack(const mm::MmStruct& space, vaddr_t dst, const void* data, usize bytes) {
+    const auto* src = static_cast<const u8*>(data);
+    while (bytes > 0) {
+        paddr_t pa = 0;
+        u64 flags = 0;
+        const auto mapped = mm::sv39::translate(space.page_table, dst, pa, &flags);
+        if (!mapped) {
             return false;
         }
-        arg_vas[i] = sp;
+        constexpr u64 MINIOS_PROC_EXEC_STACK_REQUIRED =
+            mm::sv39::MINIOS_MM_PTE_USER_MASK | mm::sv39::MINIOS_MM_PTE_WRITE_MASK;
+        if ((flags & MINIOS_PROC_EXEC_STACK_REQUIRED) != MINIOS_PROC_EXEC_STACK_REQUIRED) {
+            return false;
+        }
+        const auto remaining = mm::MINIOS_MM_PAGE_SIZE_BYTES - (dst & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1));
+        const auto chunk = remaining < bytes ? remaining : bytes;
+        memcpy(arch::direct_ptr<u8>(pa), src, chunk);
+        src += chunk;
+        dst += chunk;
+        bytes -= chunk;
     }
-    sp &= ~0xFULL;  // 16-byte align
-    usize ptr_bytes = (kargc + 1) * sizeof(u64);
-    sp -= ptr_bytes;
-    sp &= ~0xFULL;
-    vaddr_t argv_va = sp;
-    for (usize i = 0; i < kargc; ++i) {
-        copy_to_user(argv_va + i * sizeof(u64), &arg_vas[i], sizeof(u64));
-    }
-    u64 null_ptr = 0;
-    copy_to_user(argv_va + kargc * sizeof(u64), &null_ptr, sizeof(u64));
-
-    // Reset TrapFrame to drop directly into new ELF64 _start(argc, argv) on
-    // sret!
-    memset(tf->regs, 0, sizeof(tf->regs));
-    tf->regs[2] = sp;        // sp
-    tf->regs[10] = kargc;    // a0 = argc
-    tf->regs[11] = argv_va;  // a1 = argv
-    tf->sepc = loaded.entry_pc;
-    tf->sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
     return true;
 }
 
+bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
+    for (usize i = 0; i < args.count; ++i) {
+        const auto bytes = strlen(args.values[i]) + 1;
+        sp -= bytes;
+        const auto copied = write_stack(space, sp, args.values[i], bytes);
+        if (!copied) {
+            return false;
+        }
+        args.addresses[i] = sp;
+    }
+    // 零初始化的最后一个地址是 argv[argc]。两次对齐保留原有的栈布局。
+    const auto table_bytes = (args.count + 1) * sizeof(vaddr_t);
+    sp = ((sp & ~MINIOS_PROC_EXEC_STACK_MASK) - table_bytes) & ~MINIOS_PROC_EXEC_STACK_MASK;
+    return write_stack(space, sp, args.addresses, table_bytes);
+}
+
+elf::LoadResult read_image(mm::MmStruct& space, fs::File& file) {
+    if (!file.inode) {
+        return {};
+    }
+    const auto size = file.inode->size;
+    if (size == 0 || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
+        return {};
+    }
+    auto* const bytes = new u8[size];
+    if (!bytes) {
+        return {};
+    }
+    usize used = 0;
+    while (used < size) {
+        const auto count = fs::read(&file, bytes + used, size - used);
+        if (count <= 0) {
+            break;
+        }
+        used += static_cast<usize>(count);
+    }
+    elf::LoadResult image{};
+    if (used == size) {
+        image = elf::load(&space, bytes, size);
+    }
+    delete[] bytes;
+    return image;
+}
+
+// 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
+class PendingImage {
+public:
+    PendingImage() = default;
+    PendingImage(const PendingImage&) = delete;
+    PendingImage& operator=(const PendingImage&) = delete;
+    ~PendingImage() {
+        if (this->space_) {
+            mm::mm_destroy(this->space_);
+        }
+    }
+
+    bool prepare(const char* path, ExecArgs& args) {
+        if (!this->space_) {
+            return false;
+        }
+        auto* const file = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
+        if (!file) {
+            return false;
+        }
+        this->image_ = read_image(*this->space_, *file);
+        fs::close(file);
+        if (!this->image_.ok) {
+            return false;
+        }
+        return prepare_stack(*this->space_, args, this->image_.user_sp);
+    }
+
+    // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
+    void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count) {
+        auto* const previous = task.mm;
+        {
+            arch::IrqGuard guard;
+            this->space_->cpu_mask.add(arch::current_cpu().cpu_index);
+            task.mm = this->space_;
+            this->space_ = nullptr;
+            arch::write_satp(mm::sv39::make_satp(task.mm->page_table));
+            arch::sfence_vma();
+            // 任务名为定长 C 字符串，最后一字节保留为零。
+            memset(task.name, 0, sizeof(task.name));
+            strncpy(task.name, path_basename(path), sizeof(task.name) - 1);
+            memset(frame.regs, 0, sizeof(frame.regs));
+            frame.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = this->image_.user_sp;
+            frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = count;
+            frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT] = this->image_.user_sp;
+            frame.sepc = this->image_.entry_pc;
+            frame.sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;
+        }
+        if (previous) {
+            mm::mm_destroy(previous);
+        }
+    }
+
+private:
+    mm::MmStruct* space_ = mm::mm_create();
+    elf::LoadResult image_{};
+};
 }  // namespace
 
 bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, usize count) {
-    UserPath path;
-    if (!path.load(name)) {
+    if (count > abi::MINIOS_ABI_EXEC_ARG_LIMIT) {
         return false;
     }
-    if (count > abi::MINIOS_ABI_EXEC_ARG_LIMIT) {
+    UserPath path;
+    if (!path.load(name)) {
         return false;
     }
     auto* const args = new ExecArgs();
@@ -156,8 +199,13 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
         delete args;
         return false;
     }
-    const auto loaded = do_execve(&task, &frame, path.data(), *args, count);
+    PendingImage next;
+    const auto prepared = next.prepare(path.data(), *args);
     delete args;
-    return loaded;
+    if (!prepared) {
+        return false;
+    }
+    next.commit(task, frame, path.data(), count);
+    return true;
 }
 }  // namespace proc::syscall::detail

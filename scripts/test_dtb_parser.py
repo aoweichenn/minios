@@ -170,3 +170,22 @@ class TestDtbParser(unittest.TestCase):
         memory = self.node("memory", reg)
         self.assertIsNone(self.parse(self.blob(memory, size_cells=3)))
         self.assertIsNone(self.parse(self.blob(memory, cpu=b"cpu")))
+
+    def test_reject_unterminated_reservation_table(self):
+        # 结构块优先紧接保留表，即使后续字节恰好是零也不允许跨块寻找终止项。
+        reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))
+        blob = bytearray(self.blob(self.node("memory", reg)))
+        start = struct.unpack_from(">I", blob, 16)[0]
+        struct.pack_into(">QQ", blob, start, 0x80010000, 4096)
+        self.assertIsNone(self.parse(blob))
+
+    def test_reject_duplicate_root(self):
+        reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))
+        blob = bytearray(self.blob(self.node("memory", reg)))
+        extra = self.node("", b"")
+        total, nodes, strings = struct.unpack_from(">III", blob, 4)
+        struct.pack_into(">I", blob, 4, total + len(extra))
+        struct.pack_into(">I", blob, 12, strings + len(extra))
+        struct.pack_into(">I", blob, 36, strings - nodes + len(extra))
+        blob[strings - 4:strings - 4] = extra
+        self.assertIsNone(self.parse(blob))

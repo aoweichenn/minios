@@ -248,6 +248,7 @@ bool end_node(Tree& tree) {
 
 // 结构块视图随读取向前移动，字符串块始终以原始起点为基准。
 bool parse_nodes(Tree& tree, Bytes& nodes, Bytes strings) {
+    bool seen_root = false;
     Token token{};
     while (detail::read_token(nodes, token)) {
         switch (token) {
@@ -256,10 +257,19 @@ bool parse_nodes(Tree& tree, Bytes& nodes, Bytes strings) {
                 if (!detail::read_node_name(nodes, name)) {
                     return false;
                 }
+                if (tree.path.depth == 0) {
+                    if (seen_root || !equals(name, "")) {
+                        return false;
+                    }
+                    seen_root = true;
+                }
                 begin_node(tree, name);
                 break;
             }
             case Token::MINIOS_MM_DTB_PROPERTY_TOKEN: {
+                if (tree.path.depth == 0) {
+                    return false;
+                }
                 Property property;
                 if (!detail::read_property(nodes, strings, property)) {
                     return false;
@@ -279,7 +289,7 @@ bool parse_nodes(Tree& tree, Bytes& nodes, Bytes strings) {
                 break;
             }
             case Token::MINIOS_MM_DTB_END_TOKEN: {
-                return tree.path.depth == 0;
+                return seen_root && tree.path.depth == 0;
             }
             default: {
                 return false;

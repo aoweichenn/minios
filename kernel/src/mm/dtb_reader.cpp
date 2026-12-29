@@ -91,12 +91,18 @@ bool read_header(const u8* base, u64 limit_bytes, Blob& blob) {
     if (!read_block(file, strings_offset, strings_size, blob.strings)) {
         return false;
     }
-    // 保留表没有独立的长度字段，读取时还要找到一对零作为结束标记。
-    const u64 reservations = read_cell(base + MINIOS_MM_DTB_RESERVATIONS_OFFSET);
-    if (reservations > total) {
+    // 本课支持 v17 顺序布局。禁止用后续块的字节补全保留表的结束项。
+    if (nodes_offset > strings_offset) {
         return false;
     }
-    blob.reservations = {base + reservations, total - reservations};
+    if (nodes_size > strings_offset - nodes_offset) {
+        return false;
+    }
+    const u64 reservations = read_cell(base + MINIOS_MM_DTB_RESERVATIONS_OFFSET);
+    if (reservations < MINIOS_MM_DTB_HEADER_BYTES || reservations > nodes_offset) {
+        return false;
+    }
+    blob.reservations = {base + reservations, nodes_offset - reservations};
     return true;
 }
 

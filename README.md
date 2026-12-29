@@ -1,5 +1,7 @@
 # minios · 第 11 课
 
+[工程导读](docs/design.md)从启动入口讲解模块边界、C++20 约束和验证方法。
+
 现代 ext4 存储引擎（minifs-v3 块组、懒初始化、Extent Tree 与 Inode 哈希表）
 
 运行 `make test` 验收本课，`make test-all` 回归当前版本的全部阶段。构建参数、目录和测试方法见[工程指南](docs/engineering.md)。

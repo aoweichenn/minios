@@ -226,6 +226,10 @@ bool IoUring::submit_batch(const Sqe* requests, u32 count) {
     if (count > this->sq_entries - (this->sq_tail - this->sq_head)) {
         return false;
     }
+    // 末项后面可能是别的生产者，不能将链接关系传递给尚未提交的请求。
+    if (requests[count - 1].flags & MINIOS_IO_URING_LINK_MASK) {
+        return false;
+    }
     for (u32 i = 0; i < count; ++i) {
         if (!valid_request(requests[i], this->sqpoll_enabled)) {
             return false;

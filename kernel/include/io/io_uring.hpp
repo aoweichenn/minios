@@ -127,6 +127,7 @@ struct IoUring {
     u32 sqpoll_pid = 0;
 
     // 批量提交连续占槽，全部成功或完全失败。持锁 O(count)，不分配。
+    // LINK 只能连接同一批的下一项。单项提交携带 LINK 或批末带 LINK 时拒绝整个批次。
     bool submit_batch(const Sqe* requests, u32 count);
     bool submit_sqe(const Sqe& sqe);
     // 每个完成项只交给一个调用者。空队列返回 false，不修改 out。

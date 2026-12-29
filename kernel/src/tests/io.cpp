@@ -185,6 +185,48 @@ void cancel_sleeping_request(IoUring& ring, fs::File* file, u8 op) {
     KASSERT(completion.user_data == request.user_data, "completion identity");
 }
 
+// 链只能连接到同批次的下一项。即使 CQ 满把一条链拆到两轮执行，链内取消仍要传递。
+void test_link_boundary() {
+    constexpr u32 MINIOS_TEST_RING_CHAIN_DEPTH = 2;
+    auto* const ring = uring_setup(0, MINIOS_TEST_RING_CHAIN_DEPTH);
+    KASSERT(ring, "chain boundary ring");
+    const Sqe linked{.flags = MINIOS_IO_URING_LINK_MASK, .user_data = 1};
+    const Sqe plain{.user_data = 2};
+    const auto dangling = ring->submit_sqe(linked);
+    KASSERT(!dangling, "dangling LINK can cancel another submitter");
+    const Sqe invalid[]{plain, linked};
+    const auto accepted = ring->submit_batch(invalid, 2);
+    KASSERT(!accepted && !ring->sq_tail, "partial batch accepted");
+    for (u32 i = 1; i < ring->cq_entries; ++i) {
+        const auto sent = ring->submit_sqe(plain);
+        KASSERT(sent, "prefill chain CQ");
+        const auto executed = uring_enter(ring);
+        KASSERT(executed == 1, "prefill completion");
+    }
+    const Sqe chain[]{linked, plain};
+    const auto queued = ring->submit_batch(chain, 2);
+    KASSERT(queued, "complete chain rejected");
+    const auto canceled = uring_cancel(ring, linked.user_data);
+    KASSERT(canceled, "cancel chain head");
+    const auto partial = uring_enter(ring);
+    KASSERT(partial == 1, "expected CQ backpressure");
+    Cqe completion{};
+    for (u32 i = 0; i < ring->cq_entries; ++i) {
+        const auto received = ring->peek_cqe(completion);
+        KASSERT(received, "missing prefilled CQE");
+    }
+    KASSERT(completion.res == MINIOS_IO_URING_CANCELED_ERROR, "head not canceled");
+    const auto independent = ring->submit_sqe(plain);
+    KASSERT(independent, "submit next operation");
+    const auto done = uring_enter(ring);
+    KASSERT(done == 2, "resume chain");
+    const auto tail = ring->peek_cqe(completion);
+    KASSERT(tail && completion.res == MINIOS_IO_URING_CANCELED_ERROR, "lost chain cancellation");
+    const auto next = ring->peek_cqe(completion);
+    KASSERT(next && completion.res == 0, "cancellation escaped chain");
+    uring_destroy(ring);
+}
+
 void test_ring_cancel() {
     auto* const ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK, 4);
     fs::File* reader = nullptr;
@@ -235,6 +277,7 @@ void check_io() {
     test_allocation_failures();
     test_parallel_ring(0);
     test_parallel_ring(MINIOS_IO_URING_SQPOLL_MASK);
+    test_link_boundary();
     test_ring_cancel();
     lib::kprintf("[phase9] io_uring MPMC + blocked cancel + destroy: PASS\n");
     test_ring_limits();
@@ -253,18 +296,16 @@ void check_io() {
         const char* payload = "hello-io-uring-batch!";
         char rbuf[64]{};
 
-        // Submit 3 linked requests in one single batch!
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_NOP_OP, MINIOS_IO_URING_LINK_MASK, nullptr, nullptr, 0, 0, 1}),
-                "");
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, f, const_cast<char*>(payload),
-                                     strlen(payload), 0, 2}),
-                "");
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, f, rbuf, strlen(payload), 0, 3}), "");
-
-        // Also test linked cancellation: invalid file write -> linked NOP must
-        // get ECANCELED!
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, nullptr, rbuf, 4, 0, 4}), "");
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_NOP_OP, 0, nullptr, nullptr, 0, 0, 5}), "");
+        // 一次提交两条完整的链，后一条的无效写入应取消紧随其后的 NOP。
+        const Sqe requests[]{
+            {.flags = MINIOS_IO_URING_LINK_MASK, .user_data = 1},
+            {MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, f, const_cast<char*>(payload), strlen(payload), 0, 2},
+            {MINIOS_IO_URING_READ_OP, 0, f, rbuf, strlen(payload), 0, 3},
+            {MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, nullptr, rbuf, 4, 0, 4},
+            {.user_data = 5},
+        };
+        const auto submitted = ring->submit_batch(requests, 5);
+        KASSERT(submitted, "submit linked batches");
 
         KASSERT(f->refcount.load() == 3, "pending requests must pin the file");
         f->offset = 7;
@@ -324,14 +365,14 @@ void check_io() {
             BufferRef input(strlen(msg));
             KASSERT(input.data(), "SQPOLL input allocation");
             memcpy(input.data(), msg, strlen(msg));
-            const auto sent =
-                ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, input.data(), strlen(msg),
-                                     MINIOS_IO_URING_CURRENT_OFFSET, 100, 0, input});
-            KASSERT(sent, "submit owned write");
+            const Sqe requests[]{
+                {MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, input.data(), strlen(msg),
+                 MINIOS_IO_URING_CURRENT_OFFSET, 100, 0, input},
+                {MINIOS_IO_URING_READ_OP, 0, pr, out.data(), strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101, 0, out},
+            };
+            const auto sent = ring->submit_batch(requests, 2);
+            KASSERT(sent, "submit owned transfers");
         }
-        const auto queued = ring->submit_sqe(
-            Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out.data(), strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101, 0, out});
-        KASSERT(queued, "submit owned read");
         fs::close(pr);
         fs::close(pw);
 
@@ -369,10 +410,12 @@ void check_io() {
         };
         KASSERT(uring_register_buffers(ring, fbufs, 2), "uring_register_buffers failed");
 
-        Sqe wsqe{MINIOS_IO_URING_WRITE_FIXED_OP, MINIOS_IO_URING_LINK_MASK, f, nullptr, strlen(wfixed), 0, 200, 0};
-        Sqe rsqe{MINIOS_IO_URING_READ_FIXED_OP, 0, f, nullptr, strlen(wfixed), 0, 201, 1};
-        KASSERT(ring->submit_sqe(wsqe), "submit fixed SQEs failed");
-        KASSERT(ring->submit_sqe(rsqe), "submit fixed SQEs failed");
+        const Sqe requests[]{
+            {MINIOS_IO_URING_WRITE_FIXED_OP, MINIOS_IO_URING_LINK_MASK, f, nullptr, strlen(wfixed), 0, 200, 0},
+            {MINIOS_IO_URING_READ_FIXED_OP, 0, f, nullptr, strlen(wfixed), 0, 201, 1},
+        };
+        const auto submitted = ring->submit_batch(requests, 2);
+        KASSERT(submitted, "submit fixed transfers");
         const auto replaced = uring_register_buffers(ring, fbufs, 1);
         KASSERT(!replaced, "未执行的请求仍然借用原注册表");
         KASSERT(uring_enter(ring, 2) == 2, "uring_enter fixed failed");
@@ -389,8 +432,8 @@ void check_io() {
         KASSERT(strcmp(rfixed, wfixed) == 0, "io_uring fixed buffer content mismatch");
         const auto ready = uring_register_buffers(ring, fbufs, 1);
         KASSERT(ready, "收割后应该允许替换注册表");
-        const auto submitted = ring->submit_sqe(rsqe);
-        KASSERT(submitted, "无法提交非法索引测试");
+        const auto resubmitted = ring->submit_sqe(requests[1]);
+        KASSERT(resubmitted, "无法提交非法索引测试");
         const auto processed = uring_enter(ring, 1);
         KASSERT(processed == 1, "非法索引应产生一个完成项");
         const auto completed = ring->peek_cqe(c2);

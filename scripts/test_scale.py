@@ -8,6 +8,8 @@ import statistics
 import subprocess
 from pathlib import Path
 
+from test_linux import MINIOS_TEST_LINUX_CASE_LIST
+
 
 def sample(text, tag, case):
     prefix = f"[{tag}] {case} "
@@ -27,19 +29,21 @@ def boot(root, backend, cpus, run):
     text = log.read_text(errors="replace")
     if f"Online CPUs: {cpus} / {cpus} " not in text or "self-checks PASSED!" not in text:
         raise RuntimeError(f"启动或自检失败，见 {log}")
-    for case in ("routes", "http"):
-        if f"[abi] begin {case}\n{case}-ok\n[abi] exit 0\n" not in text:
-            raise RuntimeError(f"{case} 输出不匹配，见 {log}")
+    expected = [(key, line + "\n", str(status)) for key, _, line, status in MINIOS_TEST_LINUX_CASE_LIST]
+    actual = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
+    if actual != expected:
+        raise RuntimeError(f"实验程序输出或退出码不匹配，见 {log}")
     spread = sample(text, "sched-perf", "spread")
-    if spread["calls"] != 4096 or not 1 <= spread["cpus"] <= cpus:
+    if spread["calls"] != 4096 or not min(2, cpus) <= spread["cpus"] <= cpus:
         raise RuntimeError(f"负载分布记录异常 {spread}，见 {log}")
     index = sample(text, "socket-perf", "routes")
     expected = 1 if backend == "serial" else 128
     if index["buckets"] != expected or index["searches"] != 256 + 8 * 1024:
         raise RuntimeError(f"索引配置或查找次数异常 {index}，见 {log}")
     # QEMU virt 时间基准为 10 MHz。总时间包含进程创建、端口绑定、校验和退出。
-    return {**index, **spread, **{case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
-                       for case in ("routes", "http", "bulk", "spread")}}
+    times = {case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
+             for case in ("routes", "http", "bulk", "spread")}
+    return {**index, **spread, **times}
 
 
 def main():

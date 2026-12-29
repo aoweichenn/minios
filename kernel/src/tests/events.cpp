@@ -190,6 +190,38 @@ static void test_registration_race() {
     KASSERT(target.refcount.load() == 1, "epoll leaked reference");
 }
 
+static void test_stale_candidate() {
+    File* reader = nullptr;
+    File* writer = nullptr;
+    const auto made = create_pipe(reader, writer);
+    KASSERT(made, "stale candidate pipe");
+    auto* const ep = epoll_create();
+    KASSERT(ep, "stale candidate epoll");
+    EpollEvent event{MINIOS_FS_EPOLL_IN_MASK, 3};
+    const auto first = epoll_control(*ep, MINIOS_FS_EPOLL_ADD_OP, *reader, 3, &event);
+    KASSERT(!first, "watch reader");
+    const auto sent = write(writer, "x", 1);
+    KASSERT(sent == 1, "feed reader");
+    char byte;
+    const auto consumed = read(reader, &byte, 1);
+    KASSERT(consumed == 1, "make event stale");
+    event = {MINIOS_FS_EPOLL_OUT_MASK, 4};
+    const auto next = epoll_control(*ep, MINIOS_FS_EPOLL_ADD_OP, *writer, 4, &event);
+    KASSERT(!next, "watch writer");
+    event.data = 5;
+    const auto alias = epoll_control(*ep, MINIOS_FS_EPOLL_ADD_OP, *writer, 5, &event);
+    KASSERT(!alias, "duplicate fd must have a separate watch");
+    // 一次只取一个事件。队首已失效，零超时仍应返回后面的可写事件。
+    for (u64 tag = 4; tag <= 5; ++tag) {
+        EpollEvent ready{};
+        const auto count = epoll_wait(ep, &ready, 1, 0);
+        KASSERT(count == 1 && ready.data == tag, "stale candidate masked ready writer");
+    }
+    close(writer);
+    close(reader);
+    close(ep);
+}
+
 static void test_last_close() {
     File* reader = nullptr;
     File* writer = nullptr;
@@ -220,6 +252,7 @@ static void test_last_close() {
 
 void check_events() {
     test_last_close();
+    test_stale_candidate();
     test_registration_race();
     test_pipe_capacity();
     lib::kprintf("\n------------------------------------------------------------\n");

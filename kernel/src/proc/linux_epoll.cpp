@@ -42,7 +42,12 @@ isize wait_masked(fs::File& ep, fs::EpollEvent* results, usize limit, i64 ticks,
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     auto& signals = *sched::current()->signals;
-    const auto saved = signals.signal_mask.exchange(bits & ~sched::MINIOS_SCHED_SIGNAL_FIXED_MASK);
+    const auto active = bits & ~sched::MINIOS_SCHED_SIGNAL_FIXED_MASK;
+    const auto saved = signals.signal_mask.exchange(active);
+    // 屏蔽期间入队的信号当时没有唤醒线程。切换后复查，与新信号的直接唤醒覆盖同一窗口。
+    if (sched::pending_signals() & ~active) {
+        sched::current()->interrupted.store(true);
+    }
     const auto n = fs::epoll_wait(&ep, results, limit, ticks);
     if (n == fs::MINIOS_FS_EPOLL_INTERRUPTED_RESULT) {
         signals.signal_return.saved_mask = saved;

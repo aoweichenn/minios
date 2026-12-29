@@ -68,6 +68,7 @@ struct EventPoll {
     sync::IrqSpinLock lock;
     lib::ListHead items;
     lib::ListHead ready_list;
+    usize ready_count = 0;
     sched::WaitQueueHead wq;
 
     EventPoll() {
@@ -84,11 +85,13 @@ void queue_locked(EpItem* item) {
     }
     item->state = MINIOS_FS_EPOLL_QUEUED_STATE;
     item->ep->ready_list.push_back(&item->ready_link);
+    ++item->ep->ready_count;
 }
 
 void remove_locked(EpItem* item) {
     if (item->state == MINIOS_FS_EPOLL_QUEUED_STATE) {
         item->ready_link.unlink();
+        --item->ep->ready_count;
     }
     item->state = MINIOS_FS_EPOLL_REMOVED_STATE;
     item->item_link.unlink();
@@ -367,6 +370,7 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 
     u64 deadline = (timeout_ticks > 0) ? (arch::timer::ticks() + static_cast<u64>(timeout_ticks)) : 0;
 
+    usize remaining = 0;
     for (;;) {
         usize reported = 0;
 
@@ -378,8 +382,14 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 
         {
             sync::IrqLockGuard g(ep->lock);
-            while (!ep->ready_list.empty() && ncand < limit) {
+            // 每轮最多检查入场时的候选数，持续的无效唤醒不能无限延长零超时轮询。
+            if (!remaining || remaining > ep->ready_count) {
+                remaining = ep->ready_count;
+            }
+            while (remaining && ncand < limit) {
                 lib::ListHead* n = ep->ready_list.pop_front();
+                --remaining;
+                --ep->ready_count;
                 EpItem* item = lib::container_of(n, &EpItem::ready_link);
                 item->state = MINIOS_FS_EPOLL_IDLE_STATE;
                 const auto pinned = pin_target(*item->target);
@@ -412,12 +422,8 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return static_cast<isize>(reported);
         }
 
-        // 首批候选可能全部失效。即使零超时，也要继续检查其后的就绪项。
-        {
-            sync::IrqLockGuard guard(ep->lock);
-            if (!ep->ready_list.empty()) {
-                continue;
-            }
+        if (remaining) {
+            continue;
         }
         if (timeout_ticks == 0) {
             return 0;

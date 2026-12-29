@@ -8,6 +8,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <sys/epoll.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -110,6 +111,18 @@ int32_t signals() {
     if (interrupted != -1 || errno != EINTR) {
         return 27;
     }
+    // 信号在临时解除屏蔽之前已经处于 pending。超时只给错误实现留出退出途径。
+    const auto ep = epoll_create1(EPOLL_CLOEXEC);
+    const auto pending_again = kill(self, SIGUSR1);
+    if (ep < 0 || pending_again) {
+        return 29;
+    }
+    epoll_event event{};
+    const auto result = epoll_pwait(ep, &event, 1, 100, &empty);
+    if (result != -1 || errno != EINTR) {
+        return 30;
+    }
+    close(ep);
     sigset_t previous{};
     const auto cleared = sigprocmask(SIG_UNBLOCK, &set, &previous);
     if (cleared || !sigismember(&previous, SIGUSR1)) {
@@ -122,7 +135,7 @@ int32_t signals() {
         return 8;
     }
     const auto dropped = kill(self, SIGUSR1);
-    if (dropped || g_count != 3) {
+    if (dropped || g_count != 4) {
         return 9;
     }
     const auto child = fork();

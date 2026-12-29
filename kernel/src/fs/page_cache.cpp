@@ -78,7 +78,9 @@ bool evict_one(usize target) {
     bool evicted = false;
     {
         sync::IrqLockGuard guard(g_pc_lock);
-        if (ok && page->refcount == 1 && !page->invalidated && !page->dirty) {
+        const auto exclusive = ok && page->refcount == 1;
+        const auto clean = !page->invalidated && !page->dirty;
+        if (exclusive && clean) {
             page->lru_link.unlink();
             page->inode_link.unlink();
             page->invalidated = true;
@@ -279,7 +281,10 @@ usize shrink_lru(usize target_pages) {
 }
 
 usize readahead(Inode* inode, u64 start_page, usize nr_pages) {
-    if (!inode || !inode->iops || !inode->iops->read_page || nr_pages == 0) {
+    if (!inode || !inode->iops) {
+        return 0;
+    }
+    if (!inode->iops->read_page || nr_pages == 0) {
         return 0;
     }
     u64 max_pages = (inode->size + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) >> mm::MINIOS_MM_PAGE_OFFSET_BITS;

@@ -66,7 +66,10 @@ void ep_poll_callback(sched::WaitEntry* entry, u32 revents) {
     {
         sync::IrqLockGuard guard(ep->lock);
         const auto mask = item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK;
-        if (!item->removed && !item->in_ready_list && (revents == 0 || (revents & mask) != 0)) {
+        if (item->removed || item->in_ready_list) {
+            return;
+        }
+        if (revents == 0 || (revents & mask) != 0) {
             item->in_ready_list = true;
             ep->ready_list.push_back(&item->ready_link);
             notify = true;
@@ -126,6 +129,110 @@ const FileOps MINIOS_FS_EPOLL_FILE_OPS = {
     .close = ep_close,
 };
 
+bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
+    if (!ev) {
+        return false;
+    }
+    auto* item = new EpItem();
+    if (!item) {
+        return false;
+    }
+    file_get(target_file);
+    item->ep = ep;
+    item->target = target_file;
+    item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
+    item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
+    item->user_data = ev->data;
+    item->item_link.init();
+    item->ready_link.init();
+    item->wait_entry.link.init();
+    item->wait_entry.task = nullptr;
+    item->wait_entry.callback = ep_poll_callback;
+    item->wait_entry.priv = item;
+
+    // Probe initial readiness AND attach callback to target's WaitQueueHead
+    sched::WaitQueueHead* target_wq = nullptr;
+    target_file->fops->poll(target_file, &target_wq);
+    if (target_wq) {
+        item->attached_wq = target_wq;
+        target_wq->add(&item->wait_entry);
+    }
+    // 先挂回调再复查，覆盖首次探测与挂接之间到达的事件。
+    const auto ready = target_file->fops->poll(target_file, nullptr);
+    {
+        sync::IrqLockGuard guard(ep->lock);
+        ep->items.push_back(&item->item_link);
+        if (!item->in_ready_list && (ready & (item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK))) {
+            item->in_ready_list = true;
+            ep->ready_list.push_back(&item->ready_link);
+        }
+    }
+    if (ready) {
+        ep->wq.wake_all(MINIOS_FS_POLL_IN_MASK);
+    }
+    return true;
+}
+
+bool modify_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
+    if (!ev) {
+        return false;
+    }
+    EpItem* found = nullptr;
+    {
+        sync::IrqLockGuard guard(ep->lock);
+        for (auto* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
+            auto* item = lib::container_of(cur, &EpItem::item_link);
+            if (item->target == target_file) {
+                item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
+                item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
+                item->user_data = ev->data;
+                item->refs.fetch_add(1);
+                found = item;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    const auto ready = target_file->fops->poll(target_file, nullptr);
+    if (ready) {
+        ep_poll_callback(&found->wait_entry, ready);
+    }
+    put_item(found);
+    return true;
+}
+
+bool remove_interest(EventPoll* ep, File* target_file) {
+    EpItem* found = nullptr;
+    {
+        sync::IrqLockGuard g(ep->lock);
+        for (lib::ListHead* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
+            EpItem* item = lib::container_of(cur, &EpItem::item_link);
+            if (item->target == target_file) {
+                found = item;
+                break;
+            }
+        }
+        if (found) {
+            found->removed = true;
+            if (found->in_ready_list) {
+                found->ready_link.unlink();
+                found->in_ready_list = false;
+            }
+            found->item_link.unlink();
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    if (found->attached_wq) {
+        found->attached_wq->remove(&found->wait_entry);
+    }
+    put_item(found);
+    return true;
+}
+
 }  // namespace
 
 File* epoll_create() {
@@ -134,122 +241,41 @@ File* epoll_create() {
 }
 
 bool epoll_ctl(File* ep_file, i32 op, File* target_file, const EpollEvent* ev) {
-    if (!ep_file || ep_file->fops != &MINIOS_FS_EPOLL_FILE_OPS || !ep_file->priv || !target_file ||
-        !target_file->fops || !target_file->fops->poll) {
+    if (!ep_file || ep_file->fops != &MINIOS_FS_EPOLL_FILE_OPS) {
+        return false;
+    }
+    if (!ep_file->priv) {
+        return false;
+    }
+    if (!target_file || !target_file->fops) {
+        return false;
+    }
+    if (!target_file->fops->poll) {
         return false;
     }
     auto* ep = static_cast<EventPoll*>(ep_file->priv);
 
-    if (op == MINIOS_FS_EPOLL_ADD_OP) {
-        if (!ev) {
+    switch (op) {
+        case MINIOS_FS_EPOLL_ADD_OP: {
+            return add_interest(ep, target_file, ev);
+        }
+        case MINIOS_FS_EPOLL_MOD_OP: {
+            return modify_interest(ep, target_file, ev);
+        }
+        case MINIOS_FS_EPOLL_DEL_OP: {
+            return remove_interest(ep, target_file);
+        }
+        default: {
             return false;
         }
-        auto* item = new EpItem();
-        if (!item) {
-            return false;
-        }
-        file_get(target_file);
-        item->ep = ep;
-        item->target = target_file;
-        item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
-        item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
-        item->user_data = ev->data;
-        item->item_link.init();
-        item->ready_link.init();
-        item->wait_entry.link.init();
-        item->wait_entry.task = nullptr;
-        item->wait_entry.callback = ep_poll_callback;
-        item->wait_entry.priv = item;
-
-        // Probe initial readiness AND attach callback to target's WaitQueueHead
-        sched::WaitQueueHead* target_wq = nullptr;
-        target_file->fops->poll(target_file, &target_wq);
-        if (target_wq) {
-            item->attached_wq = target_wq;
-            target_wq->add(&item->wait_entry);
-        }
-        // 先挂回调再复查，覆盖首次探测与挂接之间到达的事件。
-        const auto ready = target_file->fops->poll(target_file, nullptr);
-        {
-            sync::IrqLockGuard guard(ep->lock);
-            ep->items.push_back(&item->item_link);
-            if (!item->in_ready_list &&
-                (ready & (item->interest | MINIOS_FS_EPOLL_ERR_MASK | MINIOS_FS_EPOLL_HUP_MASK))) {
-                item->in_ready_list = true;
-                ep->ready_list.push_back(&item->ready_link);
-            }
-        }
-        if (ready) {
-            ep->wq.wake_all(MINIOS_FS_POLL_IN_MASK);
-        }
-        return true;
     }
-
-    if (op == MINIOS_FS_EPOLL_MOD_OP) {
-        if (!ev) {
-            return false;
-        }
-        EpItem* found = nullptr;
-        {
-            sync::IrqLockGuard guard(ep->lock);
-            for (auto* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
-                auto* item = lib::container_of(cur, &EpItem::item_link);
-                if (item->target == target_file) {
-                    item->edge_triggered = (ev->events & MINIOS_FS_EPOLL_ET_MASK) != 0;
-                    item->interest = ev->events & ~MINIOS_FS_EPOLL_ET_MASK;
-                    item->user_data = ev->data;
-                    item->refs.fetch_add(1);
-                    found = item;
-                    break;
-                }
-            }
-        }
-        if (!found) {
-            return false;
-        }
-        const auto ready = target_file->fops->poll(target_file, nullptr);
-        if (ready) {
-            ep_poll_callback(&found->wait_entry, ready);
-        }
-        put_item(found);
-        return true;
-    }
-
-    if (op == MINIOS_FS_EPOLL_DEL_OP) {
-        EpItem* found = nullptr;
-        {
-            sync::IrqLockGuard g(ep->lock);
-            for (lib::ListHead* cur = ep->items.next; cur != &ep->items; cur = cur->next) {
-                EpItem* item = lib::container_of(cur, &EpItem::item_link);
-                if (item->target == target_file) {
-                    found = item;
-                    break;
-                }
-            }
-            if (found) {
-                found->removed = true;
-                if (found->in_ready_list) {
-                    found->ready_link.unlink();
-                    found->in_ready_list = false;
-                }
-                found->item_link.unlink();
-            }
-        }
-        if (!found) {
-            return false;
-        }
-        if (found->attached_wq) {
-            found->attached_wq->remove(&found->wait_entry);
-        }
-        put_item(found);
-        return true;
-    }
-
-    return false;
 }
 
 isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 timeout_ticks) {
-    if (!ep_file || !ep_file->priv || !out_events || max_events == 0) {
+    if (!ep_file || !ep_file->priv) {
+        return -1;
+    }
+    if (!out_events || max_events == 0) {
         return -1;
     }
     auto* ep = static_cast<EventPoll*>(ep_file->priv);
@@ -320,7 +346,13 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 
 // Zero-copy Page Cache -> Socket transfer (zero intermediate copy buffers!)
 isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
-    if (!out_sock || !in_file || !in_file->inode || !out_sock->fops || !out_sock->fops->write) {
+    if (!out_sock || !in_file) {
+        return -1;
+    }
+    if (!in_file->inode) {
+        return -1;
+    }
+    if (!out_sock->fops || !out_sock->fops->write) {
         return -1;
     }
     u64 pos = offset ? *offset : in_file->offset;

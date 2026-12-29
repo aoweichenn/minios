@@ -93,6 +93,8 @@ CXX_SRCS := \
 	kernel/src/proc/syscall.cpp \
 	kernel/src/fs/page_cache.cpp \
 	kernel/src/fs/journal.cpp \
+	kernel/src/fs/cache_io.cpp \
+	kernel/src/fs/fd_table.cpp \
 	kernel/src/fs/vfs.cpp \
 	kernel/src/fs/tmpfs.cpp \
 	kernel/src/fs/procfs.cpp \

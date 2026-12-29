@@ -235,7 +235,7 @@ test: test-p9 test-shell compdb
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell
+test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-http
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -274,6 +274,10 @@ check-headers:
 
 test-host:
 	@$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
+
+.PHONY: test-http
+test-http: test-shell
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_http.py "$(BUILD_DIR)/interactive/kernel.elf"
 
 .PHONY: test-shell
 test-shell:

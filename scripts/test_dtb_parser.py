@@ -21,15 +21,14 @@ int main() {
     const std::vector<u8> bytes(std::istreambuf_iterator<char>(std::cin), {});
     const auto info = mm::dtb::parse({bytes.data(), bytes.size(), MINIOS_TEST_DTB_PHYSICAL_ADDRESS});
     if (info.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
-        if (info.memory.ram.count || info.memory.usable.count) {
+        if (info.memory.ram.size() || info.memory.usable.size()) {
             return 1;
         }
         std::cout << "invalid " << mm::dtb::error_message(info.error) << '\n';
         return 0;
     }
     std::cout << info.cpu_count << ' ' << info.memory.ram.size_bytes() << '\n';
-    for (usize i = 0; i < info.memory.usable.count; ++i) {
-        const auto& range = info.memory.usable.ranges[i];
+    for (const auto range : info.memory.usable) {
         std::cout << range.start << ' ' << range.end << '\n';
     }
 }

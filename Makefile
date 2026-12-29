@@ -86,6 +86,11 @@ CXX_SRCS := \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container.cpp \
+	kernel/src/proc/user_access.cpp \
+	kernel/src/proc/file_calls.cpp \
+	kernel/src/proc/system_info.cpp \
+	kernel/src/proc/exec.cpp \
+	kernel/src/proc/programs.cpp \
 	kernel/src/proc/syscall.cpp \
 	kernel/src/fs/page_cache.cpp \
 	kernel/src/fs/journal.cpp \

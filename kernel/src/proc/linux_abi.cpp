@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <arch/ecall.hpp>
 #include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -242,11 +243,11 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
 
 i64 dispatch(const arch::trap::TrapFrame& frame) {
     auto* const task = sched::current();
-    const auto nr = frame.regs[17];
-    const auto a = frame.regs[10];
-    const auto b = frame.regs[11];
-    const auto c = frame.regs[12];
-    const auto d = frame.regs[13];
+    const auto nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
+    const auto a = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
+    const auto b = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
+    const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
+    const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
     const auto lookup = [&](u64 number) -> fs::File* {
         if (!task->fd_table || number > 0x7fffffff) {

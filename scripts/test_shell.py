@@ -42,6 +42,11 @@ def exercise(command):
                          b"write /tmp/guarddst guard-target\rcp /tmp/guarddir /tmp/guarddst\r"
                          b"cat /tmp/guarddst\r"
                          b"rm /tmp/guarddir/child\rrm /tmp/guarddir\rrm /tmp/guarddst\r")
+            # 用较短的新内容覆盖 MiniFS 文件，再从同一文件系统复制回 tmpfs。
+            commands += (b"write /tmp/copyin small-copy\rwrite /mnt/copyout larger-old-target\r"
+                         b"cp /tmp/copyin /mnt/copyout\rcat /mnt/copyout\r"
+                         b"mv /mnt/copyout /tmp/copyback\rcat /tmp/copyback\r"
+                         b"rm /tmp/copyin\rrm /tmp/copyback\r")
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
@@ -58,6 +63,8 @@ def exercise(command):
                 raise RuntimeError("execve 参数传递失败")
             if b"not a valid RISC-V ELF64" not in output or not re.search(rb"\nafter-exec\r*\n", output):
                 raise RuntimeError("无效 ELF 的失败路径异常")
+            if len(re.findall(rb"\nsmall-copy\r*\n", tail)) != 2:
+                raise RuntimeError("cp 覆盖或 mv 跨文件系统复制失败")
             guard_markers = (b"rm: cannot remove '/tmp/guarddir'", b"source '/tmp/guarddir' is not a regular file",
                              b"cannot stat '/tmp/guardfile'")
             if any(marker not in tail for marker in guard_markers):

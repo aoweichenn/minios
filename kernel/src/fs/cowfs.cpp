@@ -409,6 +409,54 @@ const FileOps MINIOS_FS_COWFS_FILE_OPS = {
     .close = nullptr,
 };
 
+bool cow_replace(Inode* target, Inode* stage) {
+    if (stage->size > MINIOS_FS_COWFS_FILE_BLOCK_LIMIT * mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_cow_lock);
+    auto* const root = active_root_locked();
+    const auto idx = find_file_by_ino_locked(root, target->ino);
+    if (idx < 0) {
+        return false;
+    }
+    lib::ScopedOwner<CowRoot, put_root_locked> next(clone_root_locked(root));
+    if (!next) {
+        return false;
+    }
+    auto* const file = new CowFileNode();
+    if (!file) {
+        return false;
+    }
+    file->ino = target->ino;
+    file->size = stage->size;
+    memcpy(file->name, root->files[idx]->name, sizeof(file->name));
+    put_file_node_locked(next->files[idx]);
+    next->files[idx] = file;
+
+    for (u64 page = 0; page * mm::MINIOS_MM_PAGE_SIZE_BYTES < file->size; ++page) {
+        auto* const slot = writable_slot_locked(file, page);
+        if (!slot) {
+            return false;
+        }
+        const auto block = alloc_block_locked();
+        if (block < 0) {
+            return false;
+        }
+        *slot = block;
+        const auto loaded = stage->iops->read_page(stage, page, arch::direct_ptr<void>(g_blocks[block].pa));
+        if (!loaded) {
+            return false;
+        }
+    }
+    commit_new_root_locked(next.release());
+    target->size = file->size;
+    return true;
+}
+
+const InodeOps MINIOS_FS_COWFS_FILE_INODE_OPS = {
+    .replace = cow_replace,
+};
+
 Inode* make_vfs_inode(u64 ino, u64 size) {
     auto* node = new Inode();
     if (!node) {
@@ -418,19 +466,20 @@ Inode* make_vfs_inode(u64 ino, u64 size) {
     node->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     node->size = size;
     node->sb = g_cow_sb;
+    node->iops = &MINIOS_FS_COWFS_FILE_INODE_OPS;
     node->fops = &MINIOS_FS_COWFS_FILE_OPS;
     node->init_lists();
     return node;
 }
 
-Inode* cow_lookup(Inode*, const char* name) {
+LookupResult cow_lookup(Inode*, const char* name) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* root = active_root_locked();
     i32 idx = find_file_idx_locked(root, name);
     if (idx < 0) {
-        return nullptr;
+        return {};
     }
-    return make_vfs_inode(root->files[idx]->ino, root->files[idx]->size);
+    return {make_vfs_inode(root->files[idx]->ino, root->files[idx]->size)};
 }
 
 Inode* cow_create(Inode*, const char* name) {

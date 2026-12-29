@@ -28,6 +28,7 @@ inline constexpr uint64_t MINIOS_ABI_SYSCALL_MPROTECT_NUMBER = 22;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_BRK_NUMBER = 23;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_MMAP_FILE_NUMBER = 24;
 inline constexpr uint64_t MINIOS_ABI_SYSCALL_MMAP_HUGE_NUMBER = 25;
+inline constexpr uint64_t MINIOS_ABI_SYSCALL_REPLACE_NUMBER = 26;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_PS_OP = 0;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_DF_OP = 1;
 inline constexpr uint64_t MINIOS_ABI_SYSINFO_IFCONFIG_OP = 2;

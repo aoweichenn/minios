@@ -10,6 +10,25 @@ from pathlib import Path
 from string import Template
 
 
+MINIOS_UTM_DISK_GIB_BYTES = 1 << 30
+
+
+def write_bundle(output, kernel, config, size_bytes):
+    # 独占创建顶层目录。只有本次 mkdir 成功后，异常清理才能删除该目录。
+    output.mkdir(parents=True, exist_ok=False)
+    try:
+        data = output / "Data"
+        data.mkdir()
+        shutil.copyfile(kernel, data / "kernel.elf")
+        with (data / "disk.img").open("xb") as disk:
+            disk.truncate(size_bytes)
+        with (output / "config.plist").open("xb") as stream:
+            plistlib.dump(config, stream)
+    except BaseException:
+        shutil.rmtree(output)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", type=Path, default=Path("build/minios.utm"))
@@ -33,13 +52,10 @@ def main():
         CPU_CORES=cores, RAM_MB=ram,
     )
     config = plistlib.loads(xml.encode())
-    data = args.output / "Data"
-    data.mkdir(parents=True)
-    shutil.copyfile(args.kernel, data / "kernel.elf")
-    with (data / "disk.img").open("xb") as disk:
-        disk.truncate(size * 1024**3)
-    with (args.output / "config.plist").open("xb") as output:
-        plistlib.dump(config, output)
+    try:
+        write_bundle(args.output, args.kernel, config, size * MINIOS_UTM_DISK_GIB_BYTES)
+    except (OSError, OverflowError) as error:
+        parser.error(str(error))
     print(f"[UTM] {args.output} ({cores} vCPU, {ram} MiB RAM, {size} GiB)")
 
 

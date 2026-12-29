@@ -12,7 +12,10 @@ using namespace ::io;
 
 static void test_ring_limits() {
     constexpr u32 MINIOS_IO_URING_TEST_DEPTH = 32768;
-    KASSERT(!uring_setup(0, 0) && !uring_setup(0, MINIOS_IO_URING_TEST_DEPTH + 1), "非法队列深度");
+    const auto* zero = uring_setup(0, 0);
+    KASSERT(!zero, "不可创建零深度队列");
+    const auto* oversized = uring_setup(0, MINIOS_IO_URING_TEST_DEPTH + 1);
+    KASSERT(!oversized, "不可创建超限队列");
     auto* ring = uring_setup(0, MINIOS_IO_URING_TEST_DEPTH - 1);
     KASSERT(ring && ring->sq_entries == MINIOS_IO_URING_TEST_DEPTH, "队列深度向上取整失败");
     constexpr u32 MINIOS_IO_URING_EXPECTED_COMPLETIONS = MINIOS_IO_URING_TEST_DEPTH * 2;
@@ -109,9 +112,11 @@ void check_io() {
 
         // Push directly into shared SQ ring — NEVER call uring_enter()!
         KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_WRITE_OP, MINIOS_IO_URING_LINK_MASK, pw, const_cast<char*>(msg),
-                                     strlen(msg), ~0ULL, 100}),
+                                     strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 100}),
                 "");
-        KASSERT(ring->submit_sqe(Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), ~0ULL, 101}), "");
+        KASSERT(ring->submit_sqe(
+                    Sqe{MINIOS_IO_URING_READ_OP, 0, pr, out, strlen(msg), MINIOS_IO_URING_CURRENT_OFFSET, 101}),
+                "");
 
         // Reap CQEs directly from lock-free CQ ring once SQPOLL thread
         // completes them!

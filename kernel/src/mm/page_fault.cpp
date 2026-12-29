@@ -11,9 +11,37 @@
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 
 namespace mm {
 namespace {
+
+// 先保留配额，再分配并安装翻译。提交前的所有错误路径自动撤销记账。
+class ResidentCharge {
+public:
+    explicit ResidentCharge(MmStruct& space, u64 pages = 1) : space_(space), pages_(pages) {
+        if (this->space_.group) {
+            this->reserved_ = this->space_.group->try_charge_memory(pages);
+        }
+    }
+    ResidentCharge(const ResidentCharge&) = delete;
+    ResidentCharge& operator=(const ResidentCharge&) = delete;
+    ~ResidentCharge() {
+        if (this->reserved_ && this->space_.group) {
+            this->space_.group->uncharge_memory(this->pages_);
+        }
+    }
+    explicit operator bool() const { return this->reserved_; }
+    void commit() {
+        this->space_.rss_pages += this->pages_;
+        this->reserved_ = false;
+    }
+
+private:
+    MmStruct& space_;
+    u64 pages_;
+    bool reserved_ = true;
+};
 
 // I/O 期间不保留 VmArea 指针。重新加锁后按文件、权限、页偏移复核当前映射。
 struct FileMapping {
@@ -76,6 +104,10 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
     if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
         return false;
     }
+    ResidentCharge charge(*mm);
+    if (!charge) {
+        return false;
+    }
     auto* const page = fs::page_cache::get_page(inode, mapping.page_index);
     if (!page) {
         return false;
@@ -87,7 +119,7 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
         if (installed) {
             arch::sfence_vma_addr(va);
             ++mm->file_faults;
-            ++mm->rss_pages;
+            charge.commit();
             vmscan::note_file_fault();
         }
     }
@@ -101,6 +133,10 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
         return false;
     }
     // 单个一级叶项覆盖整张零级页表，伙伴分配阶等于一级索引的位数。
+    ResidentCharge charge(*mm, sv39::MINIOS_MM_SV39_TABLE_ENTRIES);
+    if (!charge) {
+        return false;
+    }
     const auto pa = buddy::alloc_pages(sv39::MINIOS_MM_SV39_INDEX_BITS, /*zeroed=*/true);
     if (!pa) {
         return false;
@@ -127,7 +163,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
     }
     arch::sfence_vma();
     ++mm->huge_faults;
-    mm->rss_pages += sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+    charge.commit();
     vmscan::note_huge_alloc();
     return true;
 }
@@ -150,6 +186,10 @@ constexpr u32 required_permission(u64 scause) {
 }
 
 bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) {
+    ResidentCharge charge(*mm);
+    if (!charge) {
+        return false;
+    }
     u64 slot = sv39::swap_pte_slot(*pte);
     paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
     if (pa == 0) {
@@ -166,7 +206,7 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
     vmscan::rmap_add(pa, mm, page_va);
     arch::sfence_vma_addr(page_va);
     ++mm->swap_ins;
-    ++mm->rss_pages;
+    charge.commit();
     if (mm->swap_pages > 0) {
         --mm->swap_pages;
     }
@@ -223,6 +263,10 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
             return true;
         }
     }
+    ResidentCharge charge(*mm);
+    if (!charge) {
+        return false;
+    }
     paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
     if (pa == 0) {
         return false;
@@ -234,7 +278,7 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
     vmscan::rmap_add(pa, mm, page_va);
     arch::sfence_vma_addr(page_va);
     ++mm->demand_faults;
-    ++mm->rss_pages;
+    charge.commit();
     return true;
 }
 }  // namespace

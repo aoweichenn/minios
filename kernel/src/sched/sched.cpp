@@ -13,6 +13,7 @@
 #include <mm/slub.hpp>
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
+#include <proc/container.hpp>
 #include <sched/detail/fair_queue.hpp>
 #include <sched/sched.hpp>
 #include <sync/rcu.hpp>
@@ -475,6 +476,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
+    proc::container::inherit(*task, current());
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
@@ -487,7 +489,9 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
 
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp) {
     auto* task = new Task();
-    KASSERT(task != nullptr, "spawn_user_task OOM");
+    if (!task) {
+        return nullptr;
+    }
 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     task->ppid = current() ? current()->pid : 0;
@@ -500,7 +504,17 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->mm = mm;
 
     task->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
-    KASSERT(task->kstack_base != 0, "spawn_user_task stack OOM");
+    if (!task->kstack_base) {
+        delete task;
+        return nullptr;
+    }
+    auto* const parent = current();
+    const auto charged = mm::bind_memory_group(mm, parent ? parent->cgroup : nullptr);
+    if (!charged) {
+        mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+        delete task;
+        return nullptr;
+    }
     task->kstack_top = arch::direct_address(task->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
 
     // Place initial U-Mode TrapFrame at the top of the task's kernel stack
@@ -519,6 +533,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
+    proc::container::inherit(*task, current());
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
@@ -586,6 +601,7 @@ Task* fork_current_task(const arch::trap::TrapFrame* parent_tf) {
     child->rq_link.init();
     child->all_link.init();
     child->sleep_link.init();
+    proc::container::inherit(*child, parent);
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
@@ -749,13 +765,23 @@ void wake_up_task(Task* task) {
 }
 
 i32 wait_pid(u32 pid) {
+    const auto* const self = current();
     for (;;) {
         Task* target = nullptr;
         {
             sync::IrqLockGuard g(g_all_tasks_lock);
             for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
                 Task* t = lib::container_of(cur, &Task::all_link);
-                if (t->pid == pid) {
+                if (self->is_user || self->pid_ns) {
+                    if (t->ppid != self->pid) {
+                        continue;
+                    }
+                }
+                if (self->pid_ns && t->pid_ns != self->pid_ns) {
+                    continue;
+                }
+                const auto id = self->pid_ns ? t->ns_pid : t->pid;
+                if (id == pid) {
                     target = t;
                     break;
                 }
@@ -785,6 +811,7 @@ i32 wait_pid(u32 pid) {
             if (target->kstack_base != 0) {
                 mm::buddy::free_pages(target->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
             }
+            proc::container::detach(*target);
             delete target;
             return code;
         }
@@ -825,6 +852,13 @@ void on_timer_tick() {
     arch::PerCpu& pcpu = arch::current_cpu();
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
+        if (cur->is_user && cur->cgroup) {
+            const auto delay = cur->cgroup->charge_tick(now_ticks);
+            if (delay) {
+                cur->throttle_until = now_ticks + delay;
+                pcpu.need_resched = true;
+            }
+        }
         ++cur->runtime_ticks;
         cur->vruntime += detail::virtual_delta(1, cur->weight.load());
         if (cur->slice_remaining > 0) {
@@ -844,6 +878,12 @@ void preempt_schedule() {
     }
     arch::PerCpu& pcpu = arch::current_cpu();
     if (!pcpu.need_resched) {
+        return;
+    }
+    auto* const task = current();
+    const auto now = arch::timer::ticks();
+    if (task->throttle_until > now) {
+        sleep_ticks(task->throttle_until - now);
         return;
     }
     arch::IrqGuard irq;
@@ -873,11 +913,17 @@ void dump_ps() {
     sync::IrqLockGuard g(g_all_tasks_lock);
     for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::all_link);
+        const auto* const viewer = current();
+        if (viewer->pid_ns && t->pid_ns != viewer->pid_ns) {
+            continue;
+        }
+        const auto pid = viewer->pid_ns ? t->ns_pid : t->pid;
+        const auto ppid = viewer->pid_ns ? t->ns_ppid : t->ppid;
         const char* st = (t->state == TaskState::MINIOS_SCHED_TASK_RUNNING_STATE)    ? "RUNNING "
                          : (t->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) ? "RUNNABLE"
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"
                                                                                      : "ZOMBIE  ";
-        lib::kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", t->pid, t->ppid, t->last_cpu, st, t->weight.load(),
+        lib::kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
                      t->runtime_ticks, t->name);
     }
 }

@@ -141,7 +141,11 @@ public:
         if (!this->image_.ok) {
             return false;
         }
-        return prepare_stack(*this->space_, args, this->image_.user_sp);
+        const auto prepared = prepare_stack(*this->space_, args, this->image_.user_sp);
+        if (!prepared) {
+            return false;
+        }
+        return mm::bind_memory_group(this->space_.get(), sched::current()->cgroup);
     }
 
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。

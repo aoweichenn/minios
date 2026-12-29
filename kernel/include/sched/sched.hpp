@@ -17,7 +17,7 @@ Task* current();
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
                      u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT);
 
-// Spawn a U-Mode user process with prepared MmStruct, entry PC, and user SP
+// 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
 
 // Fork the current U-Mode process using Copy-on-Write (COW) address space

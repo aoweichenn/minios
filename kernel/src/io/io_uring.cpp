@@ -175,7 +175,7 @@ IoUring* uring_setup(u32 flags, u32 entries) {
             delete ring;
             return nullptr;
         }
-        ring->sqpoll_pid = t->pid;
+        ring->sqpoll_pid = t->visible_pid();
     }
     return ring;
 }

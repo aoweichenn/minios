@@ -1,6 +1,8 @@
+#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
+#include <sched/task.hpp>
 
 namespace proc {
 
@@ -35,6 +37,21 @@ bool Cgroup::account_cpu(u64 ticks) {
     return true;
 }
 
+u64 Cgroup::charge_tick(u64 now) {
+    sync::IrqLockGuard guard(this->lock);
+    const auto elapsed = now - this->period_start;
+    if (elapsed >= this->cpu_period_ticks) {
+        this->period_start = now;
+        this->cpu_used_ticks = 0;
+    }
+    ++this->cpu_used_ticks;
+    if (!this->cpu_quota_ticks || this->cpu_used_ticks < this->cpu_quota_ticks) {
+        return 0;
+    }
+    ++this->cpu_throttles;
+    return this->cpu_period_ticks - (now - this->period_start);
+}
+
 namespace container {
 
 namespace {
@@ -51,6 +68,19 @@ usize g_num_cgroups = 0;
 }  // namespace
 
 void init() {
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (g_num_cgroups > 1) {
+        return;
+    }
+    g_root_pid_ns.next_pid.store(1);
+    g_root_pid_ns.task_count.store(0);
+    sync::IrqLockGuard root(g_root_cgroup.lock);
+    g_root_cgroup.memory_current_pages = 0;
+    g_root_cgroup.memory_oom_rejects = 0;
+    g_root_cgroup.cpu_used_ticks = 0;
+    g_root_cgroup.cpu_throttles = 0;
+    g_root_cgroup.period_start = 0;
+    g_root_cgroup.nr_tasks = 0;
     strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
     g_root_pid_ns.parent = nullptr;
     strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
@@ -59,7 +89,6 @@ void init() {
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
 
-    sync::IrqLockGuard g(g_ct_lock);
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
 }
@@ -82,7 +111,18 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         return nullptr;
     }
     strncpy(ns->name, name ? name : "mnt", sizeof(ns->name) - 1);
-    strncpy(ns->root_path, root_path ? root_path : "/overlay", sizeof(ns->root_path) - 1);
+    const auto* const path = root_path ? root_path : "/overlay";
+    const auto bytes = strlen(path) + 1;
+    if (bytes > sizeof(ns->root_path)) {
+        delete ns;
+        return nullptr;
+    }
+    ns->root = fs::path_lookup(path);
+    if (!ns->root || !ns->root->mount_root) {
+        delete ns;
+        return nullptr;
+    }
+    memcpy(ns->root_path, path, bytes);
     return ns;
 }
 
@@ -104,7 +144,66 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
     return cg;
 }
 
+void put_pid_ns(PidNamespace* ns) {
+    const auto refs = ns->refs.fetch_sub(1);
+    if (refs == 1) {
+        delete ns;
+    }
+}
+
+void put_mnt_ns(MountNamespace* ns) {
+    const auto refs = ns->refs.fetch_sub(1);
+    if (refs == 1) {
+        delete ns;
+    }
+}
+
+void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
+    pid.refs.fetch_add(1);
+    mount.refs.fetch_add(1);
+    group.refs.fetch_add(1);
+    task.pid_ns = &pid;
+    task.mnt_ns = &mount;
+    task.cgroup = &group;
+    task.ns_pid = pid.next_pid.fetch_add(1);
+    pid.task_count.fetch_add(1);
+    sync::IrqLockGuard guard(group.lock);
+    ++group.nr_tasks;
+}
+
+void inherit(sched::Task& child, const sched::Task* parent) {
+    if (!parent || !parent->pid_ns) {
+        return;
+    }
+    attach(child, *parent->pid_ns, *parent->mnt_ns, *parent->cgroup);
+    child.ns_ppid = parent->ns_pid;
+}
+
+void detach(sched::Task& task) {
+    if (!task.pid_ns) {
+        return;
+    }
+    task.pid_ns->task_count.fetch_sub(1);
+    {
+        sync::IrqLockGuard guard(task.cgroup->lock);
+        --task.cgroup->nr_tasks;
+    }
+    put_pid_ns(task.pid_ns);
+    put_mnt_ns(task.mnt_ns);
+    destroy_cgroup(task.cgroup);
+    task.pid_ns = nullptr;
+    task.mnt_ns = nullptr;
+    task.cgroup = nullptr;
+}
+
 void destroy_cgroup(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    const auto refs = group->refs.fetch_sub(1);
+    if (refs != 1) {
+        return;
+    }
     sync::IrqLockGuard guard(g_ct_lock);
     // 第 0 项是永久存在的根组，其他组在最后一个任务回收后释放。
     for (usize i = 1; i < g_num_cgroups; ++i) {

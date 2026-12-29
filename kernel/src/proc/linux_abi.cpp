@@ -268,7 +268,7 @@ bool ensure_files(sched::Task& task) {
 // 本课只允许操作当前进程的 NOFILE 软上限，硬上限由内核固定。
 // 新旧指针可以相同。先复制并校验请求，再复制旧值，最后提交，失败时保留原上限。
 i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_t output) {
-    if (pid != 0 && pid != task.pid) {
+    if (pid != 0 && pid != task.visible_pid()) {
         return MINIOS_PROC_LINUX_ESRCH_CODE;
     }
     if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
@@ -393,10 +393,10 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             [[fallthrough]];
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
-            return task->pid;
+            return task->visible_pid();
         }
         case MINIOS_PROC_LINUX_GETPPID_NUMBER: {
-            return task->ppid;
+            return task->visible_ppid();
         }
         case MINIOS_PROC_LINUX_GETUID_NUMBER: {
             [[fallthrough]];

@@ -9,6 +9,13 @@ _binary_user_phase5_start:
 _binary_user_phase5_end:
 
 .align 4
+.global _binary_user_container_start
+.global _binary_user_container_end
+_binary_user_container_start:
+    .incbin "user_container.elf"
+_binary_user_container_end:
+
+.align 4
 .global _binary_user_ush_start
 .global _binary_user_ush_end
 _binary_user_ush_start:

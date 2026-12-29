@@ -11,6 +11,8 @@
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <proc/container.hpp>
+#include <sched/sched.hpp>
 #include <sync/rcu.hpp>
 
 namespace fs {
@@ -197,6 +199,16 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
     return follow_mount(d);
 }
 
+Dentry* path_root() {
+    const auto* const task = sched::current();
+    if (task && task->mnt_ns) {
+        if (!task->backing_path_depth) {
+            return task->mnt_ns->root;
+        }
+    }
+    return follow_mount(g_root_dentry);
+}
+
 // Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
 // ("c")
 bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
@@ -204,7 +216,8 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
         return false;
     }
 
-    Dentry* cur = follow_mount(g_root_dentry);
+    auto* const root = path_root();
+    auto* cur = root;
     const char* p = path;
     while (*p == '/') {
         ++p;
@@ -245,7 +258,7 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
         if (strcmp(comp, ".") == 0) {
             // stay
         } else if (strcmp(comp, "..") == 0) {
-            if (cur->parent) {
+            if (cur != root && cur->parent) {
                 cur = cur->parent;
             }
         } else {
@@ -389,7 +402,8 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
         return nullptr;
     }
 
-    Dentry* cur = follow_mount(g_root_dentry);
+    auto* const root = path_root();
+    auto* cur = root;
     const char* p = path;
     while (*p == '/') {
         ++p;
@@ -421,7 +435,7 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
         if (strcmp(comp, ".") == 0) {
             // no-op
         } else if (strcmp(comp, "..") == 0) {
-            if (cur->parent) {
+            if (cur != root && cur->parent) {
                 cur = cur->parent;
             }
         } else {

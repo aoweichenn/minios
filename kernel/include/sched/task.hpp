@@ -95,6 +95,11 @@ struct Task {
     fs::FdTable* fd_table = nullptr;
     proc::PidNamespace* pid_ns = nullptr;
     u32 ns_pid = 0;
+    u32 ns_ppid = 0;
+    u32 backing_path_depth = 0;
+    u64 throttle_until = 0;
+    u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }
+    u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }
     proc::MountNamespace* mnt_ns = nullptr;
     proc::Cgroup* cgroup = nullptr;
     i32 oom_score_adj = 0;  // Linux /proc/<pid>/oom_score_adj (-1000..+1000)

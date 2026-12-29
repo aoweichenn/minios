@@ -8,6 +8,9 @@
 #include <mm/sv39.hpp>
 #include <sync/spinlock.hpp>
 
+namespace proc {
+struct Cgroup;
+}
 namespace fs {
 struct File;
 struct Inode;
@@ -78,6 +81,7 @@ struct MmStruct {
     arch::CpuSet<> cpu_mask;
 
     // Per-process RSS & Deep-MM telemetry counters
+    proc::Cgroup* group = nullptr;  // 持有引用，按驻留映射计费，换出后归还。
     u64 rss_pages = 0;
     u64 swap_pages = 0;
     u64 demand_faults = 0;
@@ -92,6 +96,8 @@ struct MmStruct {
 // 调用方持有 inode 的 io_lock，尚未取得后端锁。按地址空间锁顺序撤销文件缓存翻译。
 // 不分配，扫描活动映射和已安装的页表项。失败的截断可从原缓存重新缺页。
 void unmap_cached_pages(fs::Inode* inode);
+// 仅用于尚未发布的地址空间。按当前 RSS 一次记账，超限时保持原所有权和计数。
+[[nodiscard]] bool bind_memory_group(MmStruct* space, proc::Cgroup* group);
 MmStruct* mm_create();
 void mm_destroy(MmStruct* mm);
 MmStruct* mm_clone_cow(MmStruct* src);

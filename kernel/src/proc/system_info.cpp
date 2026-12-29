@@ -20,6 +20,9 @@ constexpr u64 MINIOS_PROC_PING_TIMEOUT_TICKS = 100;
 }  // namespace
 
 i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
+    if (sched::current()->pid_ns && operation != MINIOS_PROC_SYSINFO_PS_OP) {
+        return -1;
+    }
     switch (operation) {
         case MINIOS_PROC_SYSINFO_PS_OP: {
             sched::dump_ps();
@@ -102,10 +105,13 @@ i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
         case MINIOS_PROC_SYSINFO_CONTAINER_OP: {
             char cname[32] = "box0";
             if (a1 != 0) {
-                copy_str_from_user(cname, a1, sizeof(cname));
+                const auto copied = copy_str_from_user(cname, a1, sizeof(cname));
+                if (!copied) {
+                    return -1;
+                }
             }
-            u64 mem_pg = a2 ? a2 : 16ULL;
-            u64 cpu_q = a3 ? a3 : 20ULL;
+            const auto mem_pg = a2;
+            const auto cpu_q = a3;
             return proc::container::run_container_demo(cname, mem_pg, cpu_q,
                                                        /*verbose=*/true)
                        ? 0

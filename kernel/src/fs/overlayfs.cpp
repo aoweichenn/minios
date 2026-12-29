@@ -1,6 +1,7 @@
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
+#include <sched/sched.hpp>
 
 namespace fs {
 namespace {
@@ -8,6 +9,18 @@ constexpr char MINIOS_FS_OVERLAY_WHITEOUT_PREFIX[] = ".wh.";
 constexpr u32 MINIOS_FS_OVERLAY_CREATE_FLAGS =
     MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
 constexpr usize MINIOS_FS_OVERLAY_BATCH_ENTRIES = 32;
+
+// 上下层路径相对宿主根。只在后端解析期间切换当前任务的解析起点，嵌套调用按层恢复。
+class BackingPaths {
+public:
+    BackingPaths() { ++this->task_->backing_path_depth; }
+    ~BackingPaths() { --this->task_->backing_path_depth; }
+    BackingPaths(const BackingPaths&) = delete;
+    BackingPaths& operator=(const BackingPaths&) = delete;
+
+private:
+    sched::Task* task_ = sched::current();
+};
 
 void free_path(char* path) {
     delete[] path;
@@ -97,6 +110,7 @@ File* create_upper(char* path) {
 
 // 调用者持有联合 inode 的 io_lock。已有句柄始终指向完整版本。
 bool copy_up(Inode* inode) {
+    BackingPaths paths;
     auto& node = node_of(inode);
     if (node.copied) {
         return true;
@@ -164,6 +178,7 @@ bool ovl_truncate(Inode* inode, u64 size) {
 }
 
 bool ovl_replace(Inode* target, Inode* stage) {
+    BackingPaths paths;
     sync::IrqLockGuard guard(target->io_lock);
     auto& node = node_of(target);
     File* pending = nullptr;
@@ -227,6 +242,7 @@ Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
 }
 
 LookupResult resolve_child(Inode* dir, const char* name, bool create) {
+    BackingPaths paths;
     if (is_marker(name)) {
         return {.failed = true};
     }
@@ -308,6 +324,7 @@ Inode* ovl_create(Inode* dir, const char* name) {
 }
 
 bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
+    BackingPaths paths;
     if (target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return false;
     }
@@ -405,6 +422,7 @@ bool merge_layer(OverlayNode& node, bool upper, DirectoryBatch& batch, DirEntryI
 }
 
 isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
+    BackingPaths paths;
     if (!out || !limit) {
         return 0;
     }

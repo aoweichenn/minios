@@ -159,8 +159,8 @@ ifeq ($(MEMORY_PRESSURE),1)
 USER_CXXFLAGS += -DMINIOS_USER_TEST_PRESSURE_ENABLED
 endif
 
-USER_SRCS := user/src/phase5_test.cpp user/src/ush.cpp user/src/hello.cpp user/src/crash.cpp user/src/runtime.cpp
-USER_ELFS := $(BUILD_DIR)/user_phase5.elf $(BUILD_DIR)/user_ush.elf $(BUILD_DIR)/user_hello.elf $(BUILD_DIR)/user_crash.elf
+USER_SRCS := user/src/container_test.cpp user/src/phase5_test.cpp user/src/ush.cpp user/src/hello.cpp user/src/crash.cpp user/src/runtime.cpp
+USER_ELFS := $(BUILD_DIR)/user_container.elf $(BUILD_DIR)/user_phase5.elf $(BUILD_DIR)/user_ush.elf $(BUILD_DIR)/user_hello.elf $(BUILD_DIR)/user_crash.elf
 
 $(BUILD_DIR)/user_command.o: shared/src/command.cpp shared/include/abi/command.hpp shared/include/abi/limits.hpp Makefile
 	@mkdir -p $(dir $@)
@@ -176,6 +176,7 @@ $(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp 
 
 # phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
+$(BUILD_DIR)/user_container.elf: user/src/container_test.cpp
 $(BUILD_DIR)/user_ush.elf: user/src/ush.cpp shared/include/abi/number.hpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
 $(BUILD_DIR)/user_hello.elf: user/src/hello.cpp
 $(BUILD_DIR)/user_crash.elf: user/src/crash.cpp

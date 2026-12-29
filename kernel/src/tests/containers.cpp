@@ -1,13 +1,89 @@
+#include <arch/trap.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
+#include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/elf.hpp>
+#include <sched/sched.hpp>
 #include <tests/boot.hpp>
+
+extern "C" {
+extern const u8 _binary_user_container_start[];
+extern const u8 _binary_user_container_end[];
+}
 
 namespace tests {
 using namespace ::proc;
 using namespace ::proc::container;
 
+namespace {
+void check_child(void* data) {
+    auto* const parent = static_cast<sched::Task*>(data);
+    auto* const child = sched::current();
+    KASSERT(child->pid_ns == parent->pid_ns && child->ns_pid == 2, "namespace child pid");
+    KASSERT(child->mnt_ns == parent->mnt_ns && child->cgroup == parent->cgroup, "namespace inheritance");
+}
+void check_family(void*) {
+    auto* const pid = create_pid_ns("family");
+    auto* const mount = create_mnt_ns("family", "/overlay");
+    auto* const group = create_cgroup("family", 64, 0);
+    KASSERT(pid && mount, "namespace fixture");
+    KASSERT(group, "group fixture");
+    auto* const parent = sched::current();
+    attach(*parent, *pid, *mount, *group);
+    put_pid_ns(pid);
+    put_mnt_ns(mount);
+    destroy_cgroup(group);
+    auto* const child = sched::kthread_create("ns-child", check_child, parent);
+    KASSERT(child, "namespace child");
+    const auto waited = sched::wait_pid(child->visible_pid());
+    KASSERT(waited == 0 && group->nr_tasks == 1, "namespace child not released");
+    auto* const space = mm::mm_create();
+    KASSERT(space, "namespace address space");
+    const auto bytes = static_cast<usize>(_binary_user_container_end - _binary_user_container_start);
+    const auto image = elf::load(space, _binary_user_container_start, bytes);
+    KASSERT(image.ok, "namespace image");
+    auto* const user = sched::spawn_user_task("ns-user", space, image.entry_pc, image.user_sp);
+    KASSERT(user, "namespace user");
+    const auto code = sched::wait_pid(user->visible_pid());
+    KASSERT(code == 0, "user fork lost namespace");
+    KASSERT(pid->task_count.load() == 1 && group->memory_current_pages == 0, "child charge leaked");
+}
+
+void check_memory_limit() {
+    auto* const group = create_cgroup("one-page", 1, 0);
+    auto* const space = mm::mm_create();
+    KASSERT(group && space, "memory group fixture");
+    const auto bound = mm::bind_memory_group(space, group);
+    KASSERT(bound, "bind memory group");
+    const auto base = mm::mm_mmap_anon(space, 0, 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES, mm::MINIOS_MM_VMA_READ_MASK);
+    KASSERT(base, "reserve anonymous pages");
+    const auto first = mm::do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    const auto second =
+        mm::do_page_fault(space, base + mm::MINIOS_MM_PAGE_SIZE_BYTES, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(first && !second, "fault bypassed memory group");
+    auto* const clone = mm::mm_clone_cow(space);
+    KASSERT(!clone && group->memory_current_pages == 1, "failed clone charge");
+    const auto unmapped = mm::mm_munmap(space, base, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(unmapped && group->memory_current_pages == 0, "unmap charge");
+    mm::mm_destroy(space);
+    destroy_cgroup(group);
+}
+}  // namespace
+
 void check_containers() {
+    check_memory_limit();
+    auto* const family = sched::kthread_create("family", check_family);
+    KASSERT(family, "namespace init");
+    const auto result = sched::wait_pid(family->pid);
+    KASSERT(result == 0 && group_count() == 1, "family lifetime");
+    Cgroup clock{};
+    clock.cpu_quota_ticks = 2;
+    const auto tick = clock.charge_tick(1);
+    const auto delay = clock.charge_tick(2);
+    const auto refreshed = clock.charge_tick(clock.cpu_period_ticks);
+    KASSERT(!tick && delay == clock.cpu_period_ticks - 2, "CPU throttling");
+    KASSERT(!refreshed && clock.cpu_used_ticks == 1, "CPU period reset");
     const auto mem = run_container_demo("qa-mem", 0, 20, true);
     const auto cpu = run_container_demo("qa-cpu", 16, 0, true);
     KASSERT(mem && cpu, "unlimited cgroup rejected");

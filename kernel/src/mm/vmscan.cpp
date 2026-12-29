@@ -15,6 +15,7 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
@@ -678,6 +679,9 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
                 *pte = swap_pte;
                 if (ent->mm->rss_pages > 0) {
                     --ent->mm->rss_pages;
+                    if (ent->mm->group) {
+                        ent->mm->group->uncharge_memory(1);
+                    }
                 }
                 ++ent->mm->swap_pages;
                 arch::smp::tlb_shootdown_mask(ent->mm->cpu_mask, ent->va, mm::MINIOS_MM_PAGE_SIZE_BYTES);

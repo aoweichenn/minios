@@ -12,6 +12,7 @@
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 
 namespace mm {
 MappedInode::MappedInode(fs::Inode* inode) : inode_(inode) {
@@ -48,6 +49,22 @@ inline u64 align_down_mega(u64 v) {
 }
 
 }  // namespace
+
+bool bind_memory_group(MmStruct* space, proc::Cgroup* group) {
+    if (space->group == group) {
+        return true;
+    }
+    if (space->group || !group) {
+        return false;
+    }
+    const auto charged = group->try_charge_memory(space->rss_pages);
+    if (!charged) {
+        return false;
+    }
+    group->refs.fetch_add(1);
+    space->group = group;
+    return true;
+}
 
 MmStruct* mm_create() {
     lib::ScopedOwner<MmStruct> mm(new MmStruct());
@@ -87,6 +104,10 @@ void mm_destroy(MmStruct* mm) {
         sv39::destroy_user_page_table(mm->page_table);
         mm->page_table = nullptr;
     }
+    if (mm->group) {
+        mm->group->uncharge_memory(mm->rss_pages);
+        proc::container::destroy_cgroup(mm->group);
+    }
     delete mm;
 }
 
@@ -104,6 +125,10 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
         dst->swap_pages = src->swap_pages;
+        const auto charged = bind_memory_group(dst.get(), src->group);
+        if (!charged) {
+            return nullptr;
+        }
 
         // Clone all VMAs (including file backing metadata)
         for (lib::ListHead* cur = src->vmas.next; cur != &src->vmas; cur = cur->next) {
@@ -315,6 +340,9 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
                 buddy::put_page(pa);
             }
             const auto pages = bytes >> MINIOS_MM_PAGE_OFFSET_BITS;
+            if (mm->group) {
+                mm->group->uncharge_memory(pages);
+            }
             mm->rss_pages = mm->rss_pages >= pages ? mm->rss_pages - pages : 0;
         }
         va += bytes;

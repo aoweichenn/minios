@@ -544,8 +544,8 @@ bool extent_array_insert(MiniExtent* exts, u16& entries, u16 max_entries, u32 lo
     // 1. Coalesce with preceding contiguous extent (most common sequential-write case!)
     if (pos > 0) {
         MiniExtent& prev = exts[pos - 1];
-        if (prev.logical_blk + prev.len == logical_blk && prev.phys_blk + prev.len == phys_blk &&
-            prev.len < MINIOS_FS_MINIFS_EXTENT_LENGTH_LIMIT) {
+        const auto adjacent = prev.logical_blk + prev.len == logical_blk && prev.phys_blk + prev.len == phys_blk;
+        if (adjacent && prev.len < MINIOS_FS_MINIFS_EXTENT_LENGTH_LIMIT) {
             ++prev.len;
             ++g_ext_coalesces;
             return true;
@@ -555,8 +555,8 @@ bool extent_array_insert(MiniExtent* exts, u16& entries, u16 max_entries, u32 lo
     // 2. Coalesce with following contiguous extent (reverse sequential write)
     if (pos < entries) {
         MiniExtent& next = exts[pos];
-        if (logical_blk + 1 == next.logical_blk && phys_blk + 1 == next.phys_blk &&
-            next.len < MINIOS_FS_MINIFS_EXTENT_LENGTH_LIMIT) {
+        const auto adjacent = logical_blk + 1 == next.logical_blk && phys_blk + 1 == next.phys_blk;
+        if (adjacent && next.len < MINIOS_FS_MINIFS_EXTENT_LENGTH_LIMIT) {
             next.logical_blk = logical_blk;
             next.phys_blk = phys_blk;
             ++next.len;
@@ -1195,13 +1195,18 @@ Superblock* create_minifs(bool format_if_needed) {
                 return nullptr;
             }
         }
-        if (!format_if_needed || !format_disk()) {
+        if (!format_if_needed) {
+            return nullptr;
+        }
+        if (!format_disk()) {
             return nullptr;
         }
     } else {
         if (g_sb_disk.journal_start != MINIOS_FS_MINIFS_JOURNAL_BLOCK ||
-            g_sb_disk.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS ||
-            !journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, false)) {
+            g_sb_disk.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS) {
+            return nullptr;
+        }
+        if (!journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, false)) {
             return nullptr;
         }
         const auto replayed = journal::replay();

@@ -252,7 +252,9 @@ bool fsync(File* file);
 // 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
 [[nodiscard]] bool replace_contents(File* source, File* destination);
 // 与 replace_contents 同样的暂存约定。按路径打开或独占创建，失败时只清理本次创建的空目标。
-[[nodiscard]] bool copy_to_path(File* source, const char* path);
+[[nodiscard]] bool copy_to_path(File* source, const char* path, bool append = false);
+// 创建无目录项的可读写 tmpfs 文件。失败返回空，调用方 close 时释放暂存空间。
+[[nodiscard]] File* open_temporary();
 void close(File* file);
 
 bool mkdir(const char* path);

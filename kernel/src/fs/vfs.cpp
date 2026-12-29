@@ -1,3 +1,4 @@
+#include <abi/shell_io.hpp>
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
@@ -813,7 +814,38 @@ bool unlink(const char* path) {
     return unlink_matching(path, nullptr);
 }
 
-bool copy_to_path(File* source, const char* path) {
+// 先在临时 inode 拼接，末页未填满时继续从原长度写入。任一读取失败都保留原目标。
+static bool append_contents(File* source, File* target) {
+    if (!source || source->inode == target->inode) {
+        return false;
+    }
+    lib::ScopedOwner<File, close> combined(open_temporary());
+    if (!combined) {
+        return false;
+    }
+    const auto copied = replace_contents(target, combined.get());
+    if (!copied) {
+        return false;
+    }
+    combined->offset = combined->inode->size;
+    sync::IrqLockGuard position(source->position_lock);
+    const auto saved = source->offset;
+    source->offset = 0;
+    const auto complete =
+        command::copy_stream([&](char* data, usize size) { return read(source, data, size); },
+                             [&](const char* data, usize size) { return write(combined.get(), data, size); },
+                             [&] { return replace_contents(combined.get(), target); });
+    source->offset = saved;
+    return complete;
+}
+
+bool copy_to_path(File* source, const char* path, bool append) {
+    if (!source || !source->inode) {
+        return false;
+    }
+    if (source->inode->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return false;
+    }
     constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
         MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
     auto* destination = open(path, MINIOS_FS_OPEN_RDWR_MODE);
@@ -824,7 +856,12 @@ bool copy_to_path(File* source, const char* path) {
     if (!destination) {
         return false;
     }
-    const auto copied = replace_contents(source, destination);
+    bool copied = false;
+    if (append && existed) {
+        copied = append_contents(source, destination);
+    } else {
+        copied = replace_contents(source, destination);
+    }
     if (!copied && !existed) {
         // 仍持有文件引用。在父子锁内复核身份，避免删除被并发替换的同名文件。
         unlink_matching(path, destination->inode);

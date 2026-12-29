@@ -1,3 +1,4 @@
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -19,7 +20,8 @@ struct ContainerArg {
     PidNamespace& pid;
     MountNamespace& mount;
     Cgroup& group;
-    bool verbose;
+    u32 ns_pid = 0;
+    bool fs_ok = false;
     lib::Atomic<bool> passed{false};
 };
 
@@ -69,14 +71,8 @@ void container_init_entry(void* raw) {
     const auto pid_ok = self->ns_pid == 1 && self->pid > 1;
     const auto limits_ok = check_limits(arg.group);
     const auto fs_ok = check_mount(arg);
-    if (arg.verbose) {
-        lib::kprintf(
-            "[container:%s] ns_pid=%u (host_pid=%u), rootfs=%s (isolated=%s), "
-            "cgroup(mem_max=%lu pg, rejects=%lu, cpu_quota=%lu, throttles=%lu)\n",
-            arg.pid.name, self->ns_pid, self->pid, arg.mount.root_path, fs_ok ? "yes" : "no",
-            arg.group.memory_max_pages, arg.group.memory_oom_rejects, arg.group.cpu_quota_ticks,
-            arg.group.cpu_throttles);
-    }
+    arg.ns_pid = self->ns_pid;
+    arg.fs_ok = fs_ok;
     const auto isolated = pid_ok && fs_ok;
     arg.passed.store(isolated && limits_ok, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::exit_current(0);
@@ -106,12 +102,22 @@ bool run_container_demo(const char* name, u64 mem_limit_pages, u64 cpu_quota_tic
     if (!group) {
         return false;
     }
-    ContainerArg arg{*pid, *mount, *group, verbose};
+    ContainerArg arg{*pid, *mount, *group};
     auto* task = sched::kthread_create(name, container_init_entry, &arg);
     if (!task) {
         return false;
     }
-    const auto code = sched::wait_pid(task->pid);
+    const auto host_pid = task->pid;
+    const auto code = sched::wait_pid(host_pid);
+    if (verbose && code == 0) {
+        fs::output::print(
+            "[container:%s] ns_pid=%u (host_pid=%u), rootfs=%s (isolated=%s), "
+            "cgroup(mem_max=%lu pg, rejects=%lu, cpu_quota=%lu, throttles=%lu)\n",
+            arg.pid.name, arg.ns_pid, host_pid, arg.mount.root_path, arg.fs_ok ? "yes" : "no",
+            arg.group.memory_max_pages, arg.group.memory_oom_rejects, arg.group.cpu_quota_ticks,
+            arg.group.cpu_throttles);
+    }
+
     return code == 0 && arg.passed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
 }
 }  // namespace proc::container

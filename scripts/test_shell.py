@@ -47,6 +47,9 @@ def exercise(command):
                          b"cp /tmp/copyin /mnt/copyout\rcat /mnt/copyout\r"
                          b"mv /mnt/copyout /tmp/copyback\rcat /tmp/copyback\r"
                          b"rm /tmp/copyin\rrm /tmp/copyback\r")
+            commands += (b"write /tmp/input raw23\rcat /tmp/input > /tmp/input\r"
+                         b"cat /tmp/input >> /tmp/input\rcat /tmp/not-here > /tmp/input\rcat /tmp/input\r"
+                         b"ls /tmp/input > /tmp/listing\rcat /tmp/listing\r")
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
@@ -57,6 +60,10 @@ def exercise(command):
                 raise RuntimeError("参数或路径失败没有按约定返回")
             if not re.search(rb"\nmove-check\r*\n", tail):
                 raise RuntimeError("write、mv、cat 链路失败")
+            if not re.search(rb"\nraw23raw23\r*\n", tail):
+                raise RuntimeError("cat 重定向、追加或读取失败时的保护失效")
+            if not re.search(rb"\n/tmp/input\r*\n", tail):
+                raise RuntimeError("ls 普通文件重定向失败")
             if b"[timer] tick #" in output[prompt:]:
                 raise RuntimeError("时钟中断日志侵入 Shell 会话")
             if b"argv[2] = 'two words'" not in output:

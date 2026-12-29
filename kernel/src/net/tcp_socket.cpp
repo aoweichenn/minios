@@ -1,5 +1,6 @@
 #include <arch/timer.hpp>
 #include <drivers/virtio_net.hpp>
+#include <fs/output.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/list.hpp>
@@ -1219,7 +1220,7 @@ void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u6
 
 void dump_netstat() {
     sync::IrqLockGuard tg(g_sock_table_lock);
-    lib::kprintf(
+    fs::output::print(
         "Proto  Local Address          Peer Address           State        "
         "RxQ    Cwnd    RTO\n");
     usize cnt = 0;
@@ -1233,12 +1234,12 @@ void dump_netstat() {
         lib::ksnprintf(pbuf, sizeof(pbuf), "%s:%u", pip, s->peer.port);
         const char* proto = (s->type == MINIOS_NET_SOCKET_STREAM_TYPE) ? "tcp" : "udp";
         const char* state = (s->type == MINIOS_NET_SOCKET_STREAM_TYPE) ? tcp_state_name(s->tcp_state) : "UNCONN";
-        lib::kprintf("%-5s  %-21s  %-21s  %-11s  %-5lu  %-6u  %lu\n", proto, lbuf, pbuf, state,
-                     s->rx ? s->rx->size() : 0, s->congestion.cwnd, s->congestion.rto_ticks);
+        fs::output::print("%-5s  %-21s  %-21s  %-11s  %-5lu  %-6u  %lu\n", proto, lbuf, pbuf, state,
+                          s->rx ? s->rx->size() : 0, s->congestion.cwnd, s->congestion.rto_ticks);
         ++cnt;
     }
     if (cnt == 0) {
-        lib::kprintf("(no active sockets)\n");
+        fs::output::print("(no active sockets)\n");
     }
 }
 

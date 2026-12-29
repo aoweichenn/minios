@@ -4,6 +4,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
@@ -801,6 +802,7 @@ i32 wait_pid(u32 pid) {
         }
         if (target) {
             const auto code = target->exit_code;
+            fs::close(target->command_output);
             if (target->fd_table != nullptr) {
                 delete target->fd_table;
                 target->fd_table = nullptr;
@@ -910,7 +912,7 @@ u64 total_switches() {
 }
 
 void dump_ps() {
-    lib::kprintf("  PID  PPID  CPU  STATE     WEIGHT  TICKS  NAME\n");
+    fs::output::print("  PID  PPID  CPU  STATE     WEIGHT  TICKS  NAME\n");
     sync::IrqLockGuard g(g_all_tasks_lock);
     for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::all_link);
@@ -924,8 +926,8 @@ void dump_ps() {
                          : (t->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) ? "RUNNABLE"
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"
                                                                                      : "ZOMBIE  ";
-        lib::kprintf("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
-                     t->runtime_ticks, t->name);
+        fs::output::print("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
+                          t->runtime_ticks, t->name);
     }
 }
 

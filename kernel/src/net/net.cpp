@@ -1,5 +1,6 @@
 #include <arch/timer.hpp>
 #include <drivers/virtio_net.hpp>
+#include <fs/output.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -616,20 +617,21 @@ NetStats get_stats() {
 
 void dump_ifconfig() {
     NetStats st = get_stats();
-    lib::kprintf("lo: flags=UP,LOOPBACK  mtu 65536\n");
-    lib::kprintf("    inet 127.0.0.1  netmask 255.0.0.0\n\n");
+    fs::output::print("lo: flags=UP,LOOPBACK  mtu 65536\n");
+    fs::output::print("    inet 127.0.0.1  netmask 255.0.0.0\n\n");
 
-    lib::kprintf("eth0: flags=%s  mtu 1500  (VirtIO-Net PLIC IRQ %u, NAPI)\n",
-                 drivers::virtio_net::is_available() ? "UP,BROADCAST,RUNNING" : "DOWN", drivers::virtio_net::irq_num());
-    lib::kprintf(
+    fs::output::print("eth0: flags=%s  mtu 1500  (VirtIO-Net PLIC IRQ %u, NAPI)\n",
+                      drivers::virtio_net::is_available() ? "UP,BROADCAST,RUNNING" : "DOWN",
+                      drivers::virtio_net::irq_num());
+    fs::output::print(
         "    inet 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2  dns "
         "10.0.2.3\n");
-    lib::kprintf("    ether %02x:%02x:%02x:%02x:%02x:%02x\n", g_local_mac[0], g_local_mac[1], g_local_mac[2],
-                 g_local_mac[3], g_local_mac[4], g_local_mac[5]);
-    lib::kprintf("    RX packets %lu  bytes %lu  (PLIC irqs=%lu, NAPI polls=%lu)\n", st.rx_packets, st.rx_bytes,
-                 st.rx_irqs, st.napi_polls);
-    lib::kprintf("    TX packets %lu  bytes %lu\n", st.tx_packets, st.tx_bytes);
-    lib::kprintf(
+    fs::output::print("    ether %02x:%02x:%02x:%02x:%02x:%02x\n", g_local_mac[0], g_local_mac[1], g_local_mac[2],
+                      g_local_mac[3], g_local_mac[4], g_local_mac[5]);
+    fs::output::print("    RX packets %lu  bytes %lu  (PLIC irqs=%lu, NAPI polls=%lu)\n", st.rx_packets, st.rx_bytes,
+                      st.rx_irqs, st.napi_polls);
+    fs::output::print("    TX packets %lu  bytes %lu\n", st.tx_packets, st.tx_bytes);
+    fs::output::print(
         "    TCP reliability: RTO_retrans=%lu  FastRetrans=%lu  "
         "OOO_reassembled=%lu  BadCsum=%lu\n",
         st.tcp_rto_retrans, st.tcp_fast_retrans, st.tcp_ooo_reassembled, st.tcp_bad_checksum);
@@ -637,7 +639,7 @@ void dump_ifconfig() {
 
 void dump_arp() {
     sync::IrqLockGuard g(g_arp_lock);
-    lib::kprintf("Address          HWaddress           Iface\n");
+    fs::output::print("Address          HWaddress           Iface\n");
     usize count = 0;
     for (usize i = 0; i < MINIOS_NET_ARP_TABLE_ENTRIES; ++i) {
         if (!g_arp_table[i].valid) {
@@ -646,11 +648,11 @@ void dump_arp() {
         char ip_str[20];
         format_ipv4(g_arp_table[i].ip, ip_str, sizeof(ip_str));
         const u8* m = g_arp_table[i].mac;
-        lib::kprintf("%-15s  %02x:%02x:%02x:%02x:%02x:%02x   eth0\n", ip_str, m[0], m[1], m[2], m[3], m[4], m[5]);
+        fs::output::print("%-15s  %02x:%02x:%02x:%02x:%02x:%02x   eth0\n", ip_str, m[0], m[1], m[2], m[3], m[4], m[5]);
         ++count;
     }
     if (count == 0) {
-        lib::kprintf("(ARP cache empty)\n");
+        fs::output::print("(ARP cache empty)\n");
     }
 }
 

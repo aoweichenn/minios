@@ -1,6 +1,7 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
@@ -217,19 +218,19 @@ bool start_httpd(u16 port) {
     auto expected = MINIOS_NET_HTTP_IDLE_PORT;
     if (!g_httpd_port.compare_exchange_strong(expected, MINIOS_NET_HTTP_STARTING_PORT)) {
         if (expected == MINIOS_NET_HTTP_STARTING_PORT) {
-            lib::kprintf("[httpd] startup in progress\n");
+            fs::output::print("[httpd] startup in progress\n");
             return false;
         }
-        lib::kprintf("[httpd] Already running on http://127.0.0.1:%u/\n", expected);
+        fs::output::print("[httpd] Already running on http://127.0.0.1:%u/\n", expected);
         return expected == port;
     }
     if (!launch_server(port)) {
         g_httpd_port.store(MINIOS_NET_HTTP_IDLE_PORT);
-        lib::kprintf("[httpd] cannot serve on port %u\n", port);
+        fs::output::print("[httpd] cannot serve on port %u\n", port);
         return false;
     }
     g_httpd_port.store(port);
-    lib::kprintf("[httpd] Listening on http://127.0.0.1:%u/ (try: curl http://127.0.0.1:%u/)\n", port, port);
+    fs::output::print("[httpd] Listening on http://127.0.0.1:%u/ (try: curl http://127.0.0.1:%u/)\n", port, port);
     return true;
 }
 }  // namespace net

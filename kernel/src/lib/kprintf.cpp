@@ -18,11 +18,15 @@ void console_write(const char* data, usize bytes) {
     }
 }
 
-void kprintf(const char* fmt, ...) {
+void vkprintf(const char* fmt, va_list args) {
     drivers::uart::Output output;
+    detail::vformat({uart_emit, &output}, fmt, args);
+}
+
+void kprintf(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    detail::vformat({uart_emit, &output}, fmt, args);
+    vkprintf(fmt, args);
     va_end(args);
 }
 }  // namespace lib

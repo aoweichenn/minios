@@ -1,3 +1,4 @@
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -131,7 +132,7 @@ bool send_request(fs::File* sock, Input& input, const Endpoint& target, bool hea
 void display(const char* data, usize length) {
     for (usize i = 0; i < length; ++i) {
         if (data[i] != '\r') {
-            lib::kprintf("%c", data[i]);
+            fs::output::print("%c", data[i]);
         }
     }
 }
@@ -184,7 +185,7 @@ bool stream_body(fs::File* socket, fs::File* file, Input& input, http::BodyPlan 
 bool receive_response(fs::File* sock, Input& input, bool show_headers, bool head_only, const char* path) {
     http::BodyPlan plan{};
     if (!input.read_head(sock, plan)) {
-        lib::kprintf("curl: incomplete or oversized HTTP header, or invalid framing\n");
+        fs::output::print("curl: incomplete or oversized HTTP header, or invalid framing\n");
         return false;
     }
     if (show_headers || head_only) {
@@ -198,24 +199,24 @@ bool receive_response(fs::File* sock, Input& input, bool show_headers, bool head
     if (path) {
         destination = fs::open(path, MINIOS_NET_HTTP_SAVE_FLAGS);
         if (!destination) {
-            lib::kprintf("curl: cannot open '%s' for writing\n", path);
+            fs::output::print("curl: cannot open '%s' for writing\n", path);
             return false;
         }
     }
     lib::ScopedOwner<fs::File, fs::close> output(destination);
     u64 saved = 0;
     if (!stream_body(sock, output.get(), input, plan, saved)) {
-        lib::kprintf("curl: incomplete body or write failed\n");
+        fs::output::print("curl: incomplete body or write failed\n");
         return false;
     }
     if (output) {
         if (!fs::fsync(output.get())) {
-            lib::kprintf("curl: sync failed\n");
+            fs::output::print("curl: sync failed\n");
             return false;
         }
-        lib::kprintf("Saved %lu body bytes (%lu total) to %s\n", saved, input.total, path);
+        fs::output::print("Saved %lu body bytes (%lu total) to %s\n", saved, input.total, path);
     } else if (saved) {
-        lib::kprintf("\n");
+        fs::output::print("\n");
     }
     return true;
 }
@@ -226,16 +227,16 @@ bool http_get(const char* url, bool show_headers, bool head_only, const char* sa
         return false;
     }
     if (strncmp(url, MINIOS_NET_HTTP_TLS_SCHEME, strlen(MINIOS_NET_HTTP_TLS_SCHEME)) == 0) {
-        lib::kprintf("curl: HTTPS/TLS is not supported\n");
+        fs::output::print("curl: HTTPS/TLS is not supported\n");
         return false;
     }
     Endpoint target{};
     if (!parse_url(url, target)) {
-        lib::kprintf("curl: invalid URL\n");
+        fs::output::print("curl: invalid URL\n");
         return false;
     }
     if (!dns_resolve(target.host, target.address.ip, MINIOS_NET_HTTP_RECEIVE_TIMEOUT_TICKS)) {
-        lib::kprintf("curl: could not resolve host '%s'\n", target.host);
+        fs::output::print("curl: could not resolve host '%s'\n", target.host);
         return false;
     }
     lib::ScopedOwner<fs::File, sock_close> socket(sock_create(MINIOS_NET_SOCKET_STREAM_TYPE));
@@ -247,7 +248,7 @@ bool http_get(const char* url, bool show_headers, bool head_only, const char* sa
         return false;
     }
     if (!send_request(socket.get(), *input, target, head_only)) {
-        lib::kprintf("curl: request failed\n");
+        fs::output::print("curl: request failed\n");
         return false;
     }
     return receive_response(socket.get(), *input, show_headers, head_only, save_path);

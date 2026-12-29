@@ -110,12 +110,8 @@ i64 system_info(u64 operation, u64 a1, u64 a2, u64 a3) {
                     return -1;
                 }
             }
-            const auto mem_pg = a2;
-            const auto cpu_q = a3;
-            return proc::container::run_container_demo(cname, mem_pg, cpu_q,
-                                                       /*verbose=*/true)
-                       ? 0
-                       : -1;
+            const auto passed = proc::container::run_container_demo(cname, a2, a3, true);
+            return passed ? 0 : -1;
         }
         default: {
             return -1;

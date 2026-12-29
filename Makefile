@@ -102,6 +102,7 @@ CXX_SRCS := \
 	kernel/src/fs/cache_io.cpp \
 	kernel/src/fs/fd_table.cpp \
 	kernel/src/fs/vfs.cpp \
+	kernel/src/fs/output.cpp \
 	kernel/src/fs/tmpfs.cpp \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/minifs.cpp \
@@ -170,7 +171,7 @@ $(BUILD_DIR)/user_path.o: shared/src/path.cpp shared/include/abi/path.hpp shared
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp Makefile
+$(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp shared/include/abi/shell_io.hpp user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 

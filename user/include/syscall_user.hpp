@@ -25,6 +25,7 @@ constexpr uint64_t MINIOS_USER_SYSCALL_CLOSE_NUMBER = abi::MINIOS_ABI_SYSCALL_CL
 constexpr uint64_t MINIOS_USER_SYSCALL_FSYNC_NUMBER = abi::MINIOS_ABI_SYSCALL_FSYNC_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_REPLACE_NUMBER = abi::MINIOS_ABI_SYSCALL_REPLACE_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_COPY_NUMBER = abi::MINIOS_ABI_SYSCALL_COPY_NUMBER;
+constexpr uint64_t MINIOS_USER_SYSCALL_REDIRECT_NUMBER = abi::MINIOS_ABI_SYSCALL_REDIRECT_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_SEEK_NUMBER = abi::MINIOS_ABI_SYSCALL_SEEK_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_STAT_NUMBER = abi::MINIOS_ABI_SYSCALL_STAT_NUMBER;
 constexpr uint64_t MINIOS_USER_SYSCALL_MKDIR_NUMBER = abi::MINIOS_ABI_SYSCALL_MKDIR_NUMBER;
@@ -117,12 +118,14 @@ inline int64_t read(int32_t fd, void* buf, size_t len) {
     return syscall3(MINIOS_USER_SYSCALL_READ_NUMBER, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(buf), len);
 }
 
-inline void putc(char c) {
-    write(1, &c, 1);
+// 标准输出按实际写入长度推进，零进度和负返回终止。
+bool write_stdout(const char* data, size_t bytes);
+inline bool putc(char c) {
+    return write_stdout(&c, 1);
 }
 
-inline void puts(const char* s) {
-    write(1, s, ustrlen(s));
+inline bool puts(const char* s) {
+    return write_stdout(s, ustrlen(s));
 }
 
 inline int32_t getc_nb() {
@@ -138,6 +141,13 @@ inline int32_t close(int32_t fd) {
 }
 
 // 从偏移零开始读取 input，成功替换 output 的完整内容返回零，失败返回负值。
+// 内置命令的一次输出事务。开始后必须配对结束，空路径丢弃暂存数据。
+inline bool begin_output() {
+    return syscall3(MINIOS_USER_SYSCALL_REDIRECT_NUMBER, 0) == 0;
+}
+inline bool finish_output(const char* path, bool append) {
+    return syscall3(MINIOS_USER_SYSCALL_REDIRECT_NUMBER, 1, reinterpret_cast<uint64_t>(path), append) == 0;
+}
 inline int32_t copy_to_path(int32_t input, const char* path) {
     return static_cast<int32_t>(
         syscall3(MINIOS_USER_SYSCALL_COPY_NUMBER, static_cast<uint64_t>(input), reinterpret_cast<uint64_t>(path)));
@@ -226,5 +236,5 @@ inline void sleep_ticks(uint64_t ticks) {
 // Minimal Buffered User-Space printf (`uprintf`, batches writes into 1 ecall!)
 // ---------------------------------------------------------------------------
 
-void uprintf(const char* fmt, ...);
+bool uprintf(const char* fmt, ...);
 }  // namespace user

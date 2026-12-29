@@ -1,5 +1,6 @@
 #include <arch/ecall.hpp>
 #include <drivers/uart.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <mm/vma.hpp>
@@ -16,7 +17,7 @@ constexpr usize MINIOS_PROC_CALL_UART_CHUNK_BYTES = 256;
 constexpr u64 MINIOS_PROC_CALL_STDOUT_FD = 1;
 constexpr u64 MINIOS_PROC_CALL_STDERR_FD = 2;
 
-i64 write_console(vaddr_t address, usize length) {
+i64 write_console(vaddr_t address, usize length, bool standard) {
     char chunk[MINIOS_PROC_CALL_UART_CHUNK_BYTES];
     usize sent = 0;
     while (sent < length) {
@@ -26,7 +27,14 @@ i64 write_console(vaddr_t address, usize length) {
         if (!copied) {
             return sent ? static_cast<i64>(sent) : MINIOS_PROC_CALL_FAILED_RESULT;
         }
-        lib::console_write(chunk, bytes);
+        if (standard) {
+            const auto written = fs::output::write(chunk, bytes);
+            if (!written) {
+                return sent ? static_cast<i64>(sent) : MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+        } else {
+            lib::console_write(chunk, bytes);
+        }
         sent += bytes;
     }
     return static_cast<i64>(sent);
@@ -43,7 +51,7 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             const auto fd = static_cast<i32>(a0);
             const auto bytes = detail::bounded_io_size(a2);
             if (fd == MINIOS_PROC_CALL_STDOUT_FD || fd == MINIOS_PROC_CALL_STDERR_FD) {
-                return write_console(a1, bytes);
+                return write_console(a1, bytes, fd == MINIOS_PROC_CALL_STDOUT_FD);
             }
             return detail::write_file(task, fd, a1, bytes);
         }
@@ -62,6 +70,16 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             }
             const auto closed = task.fd_table->close(static_cast<i32>(a0));
             return closed ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
+        case MINIOS_PROC_SYSCALL_REDIRECT_NUMBER: {
+            if (a0 == 0) {
+                const auto started = fs::output::begin();
+                return started ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            detail::UserPath path;
+            const auto loaded = path.load(a1);
+            const auto saved = fs::output::finish(loaded ? path.data() : nullptr, a2 != 0);
+            return saved ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
         }
         case MINIOS_PROC_SYSCALL_COPY_NUMBER: {
             auto* const input = detail::find_file(task, static_cast<i32>(a0));

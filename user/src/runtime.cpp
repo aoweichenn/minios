@@ -1,5 +1,6 @@
 #include <stdarg.h>
 
+#include <abi/shell_io.hpp>
 #include <syscall_user.hpp>
 
 extern "C" [[gnu::weak, gnu::used]] void* memset(void* dst, int32_t v, size_t n) {
@@ -20,6 +21,10 @@ extern "C" [[gnu::weak, gnu::used]] void* memcpy(void* dst, const void* src, siz
 }
 
 namespace user {
+bool write_stdout(const char* data, size_t bytes) {
+    return command::write_all(data, bytes, [](const char* chunk, uint64_t size) { return write(1, chunk, size); });
+}
+
 size_t ustrlen(const char* s) {
     size_t n = 0;
     while (s && s[n] != '\0') {
@@ -74,10 +79,11 @@ namespace {
 struct PrintBuf {
     char buf[512];
     size_t pos = 0;
+    bool ok = true;
 
     void flush() {
         if (this->pos > 0) {
-            write(1, this->buf, this->pos);
+            this->ok = write_stdout(this->buf, this->pos);
             this->pos = 0;
         }
     }
@@ -85,7 +91,9 @@ struct PrintBuf {
         if (this->pos >= sizeof(this->buf)) {
             this->flush();
         }
-        this->buf[this->pos++] = c;
+        if (this->ok) {
+            this->buf[this->pos++] = c;
+        }
     }
 };
 
@@ -129,7 +137,8 @@ void uprint_int(PrintBuf& pb, int64_t val, int32_t width, char pad, bool left) {
 
 }  // namespace
 
-void uprintf(const char* fmt, ...) {
+bool uprintf(const char* fmt, ...) {
+    constexpr int32_t MINIOS_USER_FORMAT_WIDTH_LIMIT = 4096;
     PrintBuf pb{};
     va_list args;
     va_start(args, fmt);
@@ -157,13 +166,17 @@ void uprintf(const char* fmt, ...) {
         }
         int32_t width = 0;
         while (*p >= '0' && *p <= '9') {
-            width = width * 10 + (*p - '0');
+            const auto next = width * 10 + (*p - '0');
+            width = next < MINIOS_USER_FORMAT_WIDTH_LIMIT ? next : MINIOS_USER_FORMAT_WIDTH_LIMIT;
             ++p;
         }
         bool is_long = false;
         while (*p == 'l') {
             is_long = true;
             ++p;
+        }
+        if (!*p) {
+            break;
         }
         switch (*p) {
             case 'c': {
@@ -225,6 +238,7 @@ void uprintf(const char* fmt, ...) {
     }
     va_end(args);
     pb.flush();
+    return pb.ok;
 }
 
 }  // namespace user

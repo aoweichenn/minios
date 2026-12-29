@@ -14,7 +14,8 @@ struct MmStruct;
 }
 namespace fs {
 class FdTable;
-}
+struct File;
+}  // namespace fs
 namespace proc {
 struct PidNamespace;
 struct MountNamespace;
@@ -93,6 +94,8 @@ struct Task {
     // User-space resources (Phase 5 & Phase 6) & Container isolation (Topic C3)
     mm::MmStruct* mm = nullptr;
     fs::FdTable* fd_table = nullptr;
+    fs::File* command_output = nullptr;  // 当前任务独占的临时文件，不跨 fork 继承。
+    bool output_failed = false;
     proc::PidNamespace* pid_ns = nullptr;
     u32 ns_pid = 0;
     u32 ns_ppid = 0;

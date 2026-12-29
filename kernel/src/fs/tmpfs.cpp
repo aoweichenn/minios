@@ -373,6 +373,22 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
 
 }  // namespace
 
+File* open_temporary() {
+    lib::ScopedOwner<File> file(new File());
+    if (!file) {
+        return nullptr;
+    }
+    auto* const inode = make_tmp_inode(nullptr, InodeType::MINIOS_FS_INODE_REGULAR_TYPE);
+    if (!inode) {
+        return nullptr;
+    }
+    inode->nlink = 0;
+    file->inode = inode;
+    file->flags = MINIOS_FS_OPEN_RDWR_MODE;
+    file->fops = inode->fops;
+    return file.release();
+}
+
 bool replace_contents(File* source, File* destination) {
     if (!is_regular_file(source) || !is_regular_file(destination)) {
         return false;

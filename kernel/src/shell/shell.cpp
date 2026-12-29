@@ -8,6 +8,7 @@
 #include <arch/timer.hpp>
 #include <bpf/minibpf.hpp>
 #include <drivers/uart.hpp>
+#include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -69,6 +70,7 @@ CompleteItem g_comp_items[MINIOS_SHELL_INPUT_COMPLETION_LIMIT];
     if (paths::normalize(g_cwd, input, out, cap)) {
         return true;
     }
+    fs::output::fail();
     lib::kprintf("invalid or overlong path\n");
     return false;
 }
@@ -197,17 +199,26 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
 
     auto* ents = new fs::DirEntryInfo[64];
     if (!ents) {
+        fs::output::fail();
         lib::kprintf("ls: out of memory\n");
         return;
     }
     usize n = fs::readdir(path, ents, 64);
     if (n == 0) {
-        const auto d = fs::path_lookup(path, false);
+        lib::ScopedOwner<fs::Inode, fs::inode_put_ref> d(fs::lookup_inode(path));
         if (!d) {
+            fs::output::fail();
             lib::kprintf("%sls: cannot access '%s': No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE,
                          raw_path ? raw_path : path, MINIOS_SHELL_ANSI_RESET_CODE);
             delete[] ents;
             return;
+        }
+        if (d->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            if (long_fmt) {
+                fs::output::print("  -rw-r--r--  ino=%5lu  %8lu B  %s\n", d->ino, d->size, path);
+            } else {
+                fs::output::print("%s\n", path);
+            }
         }
     }
 
@@ -216,22 +227,22 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
             bool is_dir = (ents[i].type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
             const char* perms = is_dir ? "drwxr-xr-x" : "-rw-r--r--";
             if (is_dir) {
-                lib::kprintf("  %s  ino=%5lu  %8lu B  %s%s/%s\n", perms, ents[i].ino, ents[i].size,
-                             MINIOS_SHELL_ANSI_BLUE_CODE, ents[i].name, MINIOS_SHELL_ANSI_RESET_CODE);
+                fs::output::print("  %s  ino=%5lu  %8lu B  %s%s/%s\n", perms, ents[i].ino, ents[i].size,
+                                  MINIOS_SHELL_ANSI_BLUE_CODE, ents[i].name, MINIOS_SHELL_ANSI_RESET_CODE);
             } else {
-                lib::kprintf("  %s  ino=%5lu  %8lu B  %s\n", perms, ents[i].ino, ents[i].size, ents[i].name);
+                fs::output::print("  %s  ino=%5lu  %8lu B  %s\n", perms, ents[i].ino, ents[i].size, ents[i].name);
             }
         }
     } else {
         for (usize i = 0; i < n; ++i) {
             if (ents[i].type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-                lib::kprintf("%s%s/%s  ", MINIOS_SHELL_ANSI_BLUE_CODE, ents[i].name, MINIOS_SHELL_ANSI_RESET_CODE);
+                fs::output::print("%s%s/%s  ", MINIOS_SHELL_ANSI_BLUE_CODE, ents[i].name, MINIOS_SHELL_ANSI_RESET_CODE);
             } else {
-                lib::kprintf("%s  ", ents[i].name);
+                fs::output::print("%s  ", ents[i].name);
             }
         }
         if (n > 0) {
-            lib::kprintf("\n");
+            fs::output::print("\n");
         }
     }
     delete[] ents;
@@ -245,7 +256,7 @@ void cmd_cd(const char* target) {
     } else if (strcmp(target, "-") == 0) {
         strncpy(next, g_prev_cwd, sizeof(next) - 1);
         next[sizeof(next) - 1] = '\0';
-        lib::kprintf("%s\n", next);
+        fs::output::print("%s\n", next);
     } else {
         if (!resolve_path(target, next, sizeof(next))) {
             return;
@@ -254,12 +265,13 @@ void cmd_cd(const char* target) {
 
     lib::ScopedOwner<fs::Inode, fs::inode_put_ref> ino(fs::lookup_inode(next));
     if (!ino) {
-        lib::kprintf("%scd: %s: No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next,
-                     MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%scd: %s: No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next,
+                          MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
     if (ino->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        lib::kprintf("%scd: %s: Not a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next, MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%scd: %s: Not a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next,
+                          MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
 
@@ -277,6 +289,7 @@ void cmd_cat(const char* raw_path) {
 
     fs::File* f = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     if (!f) {
+        fs::output::fail();
         lib::kprintf("%scat: %s: No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, path,
                      MINIOS_SHELL_ANSI_RESET_CODE);
         return;
@@ -287,18 +300,23 @@ void cmd_cat(const char* raw_path) {
         isize n = fs::read(f, buf, sizeof(buf));
         if (n < 0) {
             fs::close(f);
+            fs::output::fail();
             lib::kprintf("cat: read failed for %s\n", path);
             return;
         }
         if (!n) {
             break;
         }
-        lib::console_write(buf, static_cast<usize>(n));
+        const auto sent = fs::output::write(buf, static_cast<usize>(n));
+        if (!sent) {
+            fs::close(f);
+            return;
+        }
         last_ch = buf[n - 1];
     }
     fs::close(f);
-    if (last_ch != '\n') {
-        lib::kprintf("\n");
+    if (!fs::output::active() && last_ch != '\n') {
+        fs::output::print("\n");
     }
 }
 
@@ -309,6 +327,7 @@ void cmd_head(const char* raw_path, i32 max_lines) {
     }
     fs::File* f = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     if (!f) {
+        fs::output::fail();
         lib::kprintf("%shead: %s: No such file%s\n", MINIOS_SHELL_ANSI_RED_CODE, path, MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
@@ -319,6 +338,7 @@ void cmd_head(const char* raw_path, i32 max_lines) {
         isize n = fs::read(f, buf, sizeof(buf));
         if (n < 0) {
             fs::close(f);
+            fs::output::fail();
             lib::kprintf("head: read failed for %s\n", path);
             return;
         }
@@ -326,7 +346,7 @@ void cmd_head(const char* raw_path, i32 max_lines) {
             break;
         }
         for (isize i = 0; i < n && lines < max_lines; ++i) {
-            drivers::uart::putc(buf[i]);
+            fs::output::print("%c", buf[i]);
             printed_nl = (buf[i] == '\n');
             if (buf[i] == '\n') {
                 ++lines;
@@ -334,8 +354,8 @@ void cmd_head(const char* raw_path, i32 max_lines) {
         }
     }
     fs::close(f);
-    if (!printed_nl) {
-        lib::kprintf("\n");
+    if (!fs::output::active() && !printed_nl) {
+        fs::output::print("\n");
     }
 }
 
@@ -346,6 +366,7 @@ void cmd_wc(const char* raw_path) {
     }
     fs::File* f = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     if (!f) {
+        fs::output::fail();
         lib::kprintf("%swc: %s: No such file%s\n", MINIOS_SHELL_ANSI_RED_CODE, path, MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
@@ -356,6 +377,7 @@ void cmd_wc(const char* raw_path) {
         isize n = fs::read(f, buf, sizeof(buf));
         if (n < 0) {
             fs::close(f);
+            fs::output::fail();
             lib::kprintf("wc: read failed for %s\n", path);
             return;
         }
@@ -377,7 +399,7 @@ void cmd_wc(const char* raw_path) {
         }
     }
     fs::close(f);
-    lib::kprintf("  %6lu lines  %6lu words  %6lu bytes  %s\n", lines, words, bytes, path);
+    fs::output::print("  %6lu lines  %6lu words  %6lu bytes  %s\n", lines, words, bytes, path);
 }
 
 void cmd_hexdump(const char* raw_path) {
@@ -387,6 +409,7 @@ void cmd_hexdump(const char* raw_path) {
     }
     fs::File* f = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     if (!f) {
+        fs::output::fail();
         lib::kprintf("%shexdump: %s: No such file%s\n", MINIOS_SHELL_ANSI_RED_CODE, path, MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
@@ -394,31 +417,32 @@ void cmd_hexdump(const char* raw_path) {
     isize n = fs::read(f, buf, sizeof(buf));
     fs::close(f);
     if (n < 0) {
+        fs::output::fail();
         lib::kprintf("hexdump: read failed for %s\n", path);
         return;
     }
     if (!n) {
-        lib::kprintf("(empty file)\n");
+        fs::output::print("(empty file)\n");
         return;
     }
     for (isize off = 0; off < n; off += 16) {
-        lib::kprintf("%08lx  ", static_cast<u64>(off));
+        fs::output::print("%08lx  ", static_cast<u64>(off));
         for (isize j = 0; j < 16; ++j) {
             if (off + j < n) {
-                lib::kprintf("%02x ", buf[off + j]);
+                fs::output::print("%02x ", buf[off + j]);
             } else {
-                lib::kprintf("   ");
+                fs::output::print("   ");
             }
             if (j == 7) {
-                lib::kprintf(" ");
+                fs::output::print(" ");
             }
         }
-        lib::kprintf(" |");
+        fs::output::print(" |");
         for (isize j = 0; j < 16 && off + j < n; ++j) {
             u8 c = buf[off + j];
-            drivers::uart::putc((c >= 32 && c < 127) ? static_cast<char>(c) : '.');
+            fs::output::print("%c", (c >= 32 && c < 127) ? static_cast<char>(c) : '.');
         }
-        lib::kprintf("|\n");
+        fs::output::print("|\n");
     }
 }
 
@@ -429,6 +453,7 @@ void cmd_stat(const char* raw_path) {
     }
     lib::ScopedOwner<fs::Inode, fs::inode_put_ref> ino(fs::lookup_inode(path));
     if (!ino) {
+        fs::output::fail();
         lib::kprintf("%sstat: cannot stat '%s': No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, path,
                      MINIOS_SHELL_ANSI_RESET_CODE);
         return;
@@ -439,9 +464,9 @@ void cmd_stat(const char* raw_path) {
                         : (ino->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE)  ? "socket"
                                                                                      : "special";
     const char* fstype = (ino->sb && ino->sb->fs_type[0]) ? ino->sb->fs_type : "vfs";
-    lib::kprintf("  File: %s\n", path);
-    lib::kprintf("  Size: %-12lu  Type: %s\n", ino->size, tname);
-    lib::kprintf(" Inode: %-12lu Links: %-4u  FS: %s\n", ino->ino, ino->nlink, fstype);
+    fs::output::print("  File: %s\n", path);
+    fs::output::print("  Size: %-12lu  Type: %s\n", ino->size, tname);
+    fs::output::print(" Inode: %-12lu Links: %-4u  FS: %s\n", ino->ino, ino->nlink, fstype);
 }
 
 bool cmd_cp(const char* raw_src, const char* raw_dst) {
@@ -455,35 +480,35 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
         return false;
     }
     if (strcmp(src, dst) == 0) {
-        lib::kprintf("%scp/mv: '%s' and '%s' are the same file%s\n", MINIOS_SHELL_ANSI_RED_CODE, src, dst,
-                     MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%scp/mv: '%s' and '%s' are the same file%s\n", MINIOS_SHELL_ANSI_RED_CODE, src, dst,
+                          MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
 
     fs::File* in = fs::open(src, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     if (!in) {
-        lib::kprintf("%scp: cannot open '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, src, MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%scp: cannot open '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, src, MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
     if (!in->inode || in->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         fs::close(in);
-        lib::kprintf("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_SHELL_ANSI_RED_CODE, src,
-                     MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_SHELL_ANSI_RED_CODE, src,
+                          MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
     {
         lib::ScopedOwner<fs::Inode, fs::inode_put_ref> dst_ino(fs::lookup_inode(dst));
         if (dst_ino && dst_ino->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
             fs::close(in);
-            lib::kprintf("%scp/mv: destination '%s' is a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
-                         MINIOS_SHELL_ANSI_RESET_CODE);
+            fs::output::print("%scp/mv: destination '%s' is a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
+                              MINIOS_SHELL_ANSI_RESET_CODE);
             return false;
         }
     }
     const auto copied = fs::copy_to_path(in, dst);
     fs::close(in);
     if (!copied) {
-        lib::kprintf("cp: read, write or sync failed\n");
+        fs::output::print("cp: read, write or sync failed\n");
     }
     return copied;
 }
@@ -493,30 +518,30 @@ void cmd_help();
 void cmd_df() {
     fs::MiniFsStats st{};
     if (!fs::get_minifs_stats(st)) {
-        lib::kprintf("df: minifs not mounted\n");
+        fs::output::print("df: minifs not mounted\n");
         return;
     }
     u64 tot_mib = ((st.total_blocks + 1ULL) * static_cast<u64>(4)) / static_cast<u64>(1024);
     u64 free_mib = (st.free_blocks * static_cast<u64>(4)) / static_cast<u64>(1024);
-    lib::kprintf(
+    fs::output::print(
         "%sFilesystem    Groups   Size(MiB)  Free(MiB)     Inodes  "
         "FreeInodes  ExtMerge  ExtSplit%s\n",
         MINIOS_SHELL_ANSI_CYAN_CODE, MINIOS_SHELL_ANSI_RESET_CODE);
-    lib::kprintf("minifs-v%u   %6u   %9lu  %9lu  %9lu  %10lu  %8lu  %8lu\n", st.version, st.num_groups, tot_mib,
-                 free_mib, st.total_inodes, st.free_inodes, st.ext_coalesces, st.ext_tree_splits);
+    fs::output::print("minifs-v%u   %6u   %9lu  %9lu  %9lu  %10lu  %8lu  %8lu\n", st.version, st.num_groups, tot_mib,
+                      free_mib, st.total_inodes, st.free_inodes, st.ext_coalesces, st.ext_tree_splits);
 }
 
 void cmd_bpf() {
     u64 b[4] = {bpf::map_get(0), bpf::map_get(1), bpf::map_get(2), bpf::map_get(3)};
-    lib::kprintf("Mini-eBPF Map buckets: b0=%lu b1=%lu b2=%lu b3=%lu\n", b[0], b[1], b[2], b[3]);
+    fs::output::print("Mini-eBPF Map buckets: b0=%lu b1=%lu b2=%lu b3=%lu\n", b[0], b[1], b[2], b[3]);
     for (u32 i = 0; i < 4; ++i) {
-        lib::kprintf("  bucket[%u] (%3lu): ", i, b[i]);
+        fs::output::print("  bucket[%u] (%3lu): ", i, b[i]);
         u64 bars = b[i] > 40 ? 40 : b[i];
-        lib::kprintf("%s", MINIOS_SHELL_ANSI_GREEN_CODE);
+        fs::output::print("%s", MINIOS_SHELL_ANSI_GREEN_CODE);
         for (u64 k = 0; k < bars; ++k) {
-            drivers::uart::putc('#');
+            fs::output::print("#");
         }
-        lib::kprintf("%s\n", MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%s\n", MINIOS_SHELL_ANSI_RESET_CODE);
     }
 }
 
@@ -526,23 +551,22 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
     static char text[MINIOS_SHELL_INPUT_LINE_BYTES];
     uint64_t bytes = 0;
     if (!command::join_arguments(pc, first, newline, text, bytes)) {
-        lib::kprintf("command text too long\n");
+        fs::output::print("command text too long\n");
         return;
     }
     if (!name) {
-        lib::kprintf("%s", text);
+        fs::output::print("%s", text);
         return;
     }
     static char path[MINIOS_SHELL_INPUT_PATH_BYTES];
     if (!resolve_path(name, path, sizeof(path))) {
         return;
     }
-    const auto append = newline && pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
-    const auto mode = append ? fs::MINIOS_FS_OPEN_APPEND_MASK : fs::MINIOS_FS_OPEN_TRUNCATE_MASK;
+    const auto mode = fs::MINIOS_FS_OPEN_TRUNCATE_MASK;
     const auto flags = fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | mode;
     auto file = fs::open(path, flags);
     if (!file) {
-        lib::kprintf("%s: cannot open '%s'\n", pc.argv[0], path);
+        fs::output::print("%s: cannot open '%s'\n", pc.argv[0], path);
         return;
     }
     const auto written =
@@ -550,7 +574,7 @@ void write_arguments(const ParsedCmd& pc, int32_t first, bool newline, const cha
     const auto synced = fs::fsync(file);
     fs::close(file);
     if (!written || !synced) {
-        lib::kprintf("%s: write or sync failed\n", pc.argv[0]);
+        fs::output::print("%s: write or sync failed\n", pc.argv[0]);
     }
 }
 
@@ -566,7 +590,7 @@ struct ShellActions {
 
     static void run_cd(const ParsedCmd& pc) { cmd_cd(pc.argc >= 2 ? pc.argv[1] : "/"); }
 
-    static void run_pwd(const ParsedCmd&) { lib::kprintf("%s\n", g_cwd); }
+    static void run_pwd(const ParsedCmd&) { fs::output::print("%s\n", g_cwd); }
 
     static void run_cat(const ParsedCmd& pc) {
         for (i32 i = 1; i < pc.argc; ++i) {
@@ -577,6 +601,7 @@ struct ShellActions {
     static void run_head(const ParsedCmd& pc) {
         const auto options = command::head_options(pc);
         if (!options.path) {
+            fs::output::fail();
             lib::kprintf("usage: head [-n N] <path>\n");
             return;
         }
@@ -587,7 +612,7 @@ struct ShellActions {
 
     static void run_hexdump(const ParsedCmd& pc) { cmd_hexdump(pc.argv[1]); }
 
-    static void run_echo(const ParsedCmd& pc) { write_arguments(pc, 1, true, pc.redir_path); }
+    static void run_echo(const ParsedCmd& pc) { write_arguments(pc, 1, true, nullptr); }
 
     static void run_write(const ParsedCmd& pc) { write_arguments(pc, 2, false, pc.argv[1]); }
 
@@ -598,8 +623,8 @@ struct ShellActions {
         }
         fs::File* f = fs::open(dst, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK);
         if (!f) {
-            lib::kprintf("%stouch: cannot create '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
-                         MINIOS_SHELL_ANSI_RESET_CODE);
+            fs::output::print("%stouch: cannot create '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
+                              MINIOS_SHELL_ANSI_RESET_CODE);
         } else {
             fs::fsync(f);
             fs::close(f);
@@ -612,8 +637,8 @@ struct ShellActions {
             return;
         }
         if (!fs::mkdir(dst)) {
-            lib::kprintf("%smkdir: cannot create directory '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
-                         MINIOS_SHELL_ANSI_RESET_CODE);
+            fs::output::print("%smkdir: cannot create directory '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
+                              MINIOS_SHELL_ANSI_RESET_CODE);
         }
     }
 
@@ -626,8 +651,8 @@ struct ShellActions {
             }
             const auto removed = fs::unlink(dst);
             if (!removed) {
-                lib::kprintf("%srm: cannot remove '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
-                             MINIOS_SHELL_ANSI_RESET_CODE);
+                fs::output::print("%srm: cannot remove '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
+                                  MINIOS_SHELL_ANSI_RESET_CODE);
             }
         }
     }
@@ -646,7 +671,7 @@ struct ShellActions {
         }
         const auto removed = fs::unlink(src);
         if (!removed) {
-            lib::kprintf("mv: could not remove source\n");
+            fs::output::print("mv: could not remove source\n");
         }
     }
 
@@ -664,12 +689,12 @@ struct ShellActions {
 
     static void run_uname(const ParsedCmd& pc) {
         if (pc.argc >= 2 && strcmp(pc.argv[1], "-a") == 0) {
-            lib::kprintf(
+            fs::output::print(
                 "minios 0.9.3-ext4 riscv64 rv64gc Sv39 SMP (%u CPUs) "
                 "Freestanding C++20\n",
                 arch::smp::online_cpus());
         } else {
-            lib::kprintf("minios\n");
+            fs::output::print("minios\n");
         }
     }
 
@@ -678,7 +703,7 @@ struct ShellActions {
         u64 secs = t / 100ULL;
         u64 mins = secs / 60ULL;
         u64 rem_s = secs % 60ULL;
-        lib::kprintf(
+        fs::output::print(
             " up %lu min %lu sec (%lu ticks @ 100 Hz), %u CPUs online, %lu "
             "tasks\n",
             mins, rem_s, t, arch::smp::online_cpus(), sched::total_tasks());
@@ -687,33 +712,33 @@ struct ShellActions {
     static void run_history(const ParsedCmd&) {
         for (usize i = 0; i < g_hist_len; ++i) {
             usize rev = g_hist_len - 1 - i;
-            lib::kprintf("  %3lu  %s\n", g_hist_count - g_hist_len + i + 1, history_get(rev));
+            fs::output::print("  %3lu  %s\n", g_hist_count - g_hist_len + i + 1, history_get(rev));
         }
     }
 
-    static void run_clear(const ParsedCmd&) { drivers::uart::puts("\033[2J\033[H"); }
+    static void run_clear(const ParsedCmd&) { fs::output::print("\033[2J\033[H"); }
 
     static void run_ping(const ParsedCmd& pc) {
         command::Ping ping{};
         if (!command::ping_options(pc, ping)) {
-            lib::kprintf("ping: invalid host (use lo, gw, or IPv4)\n");
+            fs::output::print("ping: invalid host (use lo, gw, or IPv4)\n");
             return;
         }
         const auto [label, target, count] = ping;
-        lib::kprintf("PING %s: 64 data bytes\n", label);
+        fs::output::print("PING %s: 64 data bytes\n", label);
         i32 ok = 0;
         for (i32 seq = 1; seq <= count; ++seq) {
             i64 rtt = net::ping(target, static_cast<u16>(seq), command::MINIOS_ABI_SHELL_PING_TIMEOUT_TICKS);
             if (rtt >= 0) {
-                lib::kprintf("  64 bytes from %s: icmp_seq=%d rtt=%s%ld ticks%s\n", label, seq,
-                             MINIOS_SHELL_ANSI_GREEN_CODE, rtt, MINIOS_SHELL_ANSI_RESET_CODE);
+                fs::output::print("  64 bytes from %s: icmp_seq=%d rtt=%s%ld ticks%s\n", label, seq,
+                                  MINIOS_SHELL_ANSI_GREEN_CODE, rtt, MINIOS_SHELL_ANSI_RESET_CODE);
                 ++ok;
             } else {
-                lib::kprintf("  %sRequest timeout for icmp_seq=%d%s\n", MINIOS_SHELL_ANSI_RED_CODE, seq,
-                             MINIOS_SHELL_ANSI_RESET_CODE);
+                fs::output::print("  %sRequest timeout for icmp_seq=%d%s\n", MINIOS_SHELL_ANSI_RED_CODE, seq,
+                                  MINIOS_SHELL_ANSI_RESET_CODE);
             }
         }
-        lib::kprintf("--- %s ping statistics: %d transmitted, %d received ---\n", label, count, ok);
+        fs::output::print("--- %s ping statistics: %d transmitted, %d received ---\n", label, count, ok);
     }
 
     static void run_ifconfig(const ParsedCmd&) { net::dump_ifconfig(); }
@@ -729,18 +754,18 @@ struct ShellActions {
         if (net::dns_resolve(pc.argv[1], ip, 300)) {
             char ip_str[20];
             net::format_ipv4(ip, ip_str, sizeof(ip_str));
-            lib::kprintf("Name:    %s\nAddress: %s%s%s\n", pc.argv[1], MINIOS_SHELL_ANSI_GREEN_CODE, ip_str,
-                         MINIOS_SHELL_ANSI_RESET_CODE);
+            fs::output::print("Name:    %s\nAddress: %s%s%s\n", pc.argv[1], MINIOS_SHELL_ANSI_GREEN_CODE, ip_str,
+                              MINIOS_SHELL_ANSI_RESET_CODE);
         } else {
-            lib::kprintf("%s%s: failed to resolve '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, cmd, pc.argv[1],
-                         MINIOS_SHELL_ANSI_RESET_CODE);
+            fs::output::print("%s%s: failed to resolve '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, cmd, pc.argv[1],
+                              MINIOS_SHELL_ANSI_RESET_CODE);
         }
     }
 
     static void run_curl(const ParsedCmd& pc) {
         const auto options = command::download_options(pc);
         if (!options.url) {
-            lib::kprintf("usage: curl [-i|-I] [-o <file>] <url>\n");
+            fs::output::print("usage: curl [-i|-I] [-o <file>] <url>\n");
             return;
         }
         static char path[MINIOS_SHELL_INPUT_PATH_BYTES];
@@ -757,7 +782,7 @@ struct ShellActions {
     static void run_httpd(const ParsedCmd& pc) {
         const auto port = pc.argc >= 2 ? numbers::parse_uint(pc.argv[1], 0) : command::MINIOS_ABI_HTTP_SERVER_PORT;
         if (port <= 0 || port > UINT16_MAX) {
-            lib::kprintf("httpd: invalid port\n");
+            fs::output::print("httpd: invalid port\n");
             return;
         }
         net::start_httpd(static_cast<u16>(port));
@@ -773,8 +798,8 @@ struct ShellActions {
     }
 
     static void run_reboot(const ParsedCmd&) {
-        lib::kprintf("%s[minios] Rebooting via OpenSBI SRST...%s\n", MINIOS_SHELL_ANSI_YELLOW_CODE,
-                     MINIOS_SHELL_ANSI_RESET_CODE);
+        fs::output::print("%s[minios] Rebooting via OpenSBI SRST...%s\n", MINIOS_SHELL_ANSI_YELLOW_CODE,
+                          MINIOS_SHELL_ANSI_RESET_CODE);
         sbi::reboot();
     }
 };
@@ -782,16 +807,16 @@ using Builtins = command::Registry<ShellActions>;
 static_assert(Builtins::unique_names());
 
 void cmd_help() {
-    lib::kprintf("%sminios Interactive Shell (Linux-style CLI)%s\n", MINIOS_SHELL_ANSI_CYAN_CODE,
-                 MINIOS_SHELL_ANSI_RESET_CODE);
-    lib::kprintf(
+    fs::output::print("%sminios Interactive Shell (Linux-style CLI)%s\n", MINIOS_SHELL_ANSI_CYAN_CODE,
+                      MINIOS_SHELL_ANSI_RESET_CODE);
+    fs::output::print(
         "%sShortcuts:%s Tab=补全(命令/路径)  ↑/↓=历史  ←/→=光标  "
         "Ctrl-A/E=行首/尾  Ctrl-U/K/W=删词  Ctrl-L=清屏  Ctrl-C=取消\n\n",
         MINIOS_SHELL_ANSI_YELLOW_CODE, MINIOS_SHELL_ANSI_RESET_CODE);
     for (usize i = 0; i < Builtins::MINIOS_ABI_SHELL_BUILTIN_COUNT; ++i) {
-        lib::kprintf("  %s%-26s%s  %s\n", MINIOS_SHELL_ANSI_GREEN_CODE,
-                     Builtins::MINIOS_ABI_SHELL_BUILTIN_TABLE[i].usage, MINIOS_SHELL_ANSI_RESET_CODE,
-                     Builtins::MINIOS_ABI_SHELL_BUILTIN_TABLE[i].desc);
+        fs::output::print("  %s%-26s%s  %s\n", MINIOS_SHELL_ANSI_GREEN_CODE,
+                          Builtins::MINIOS_ABI_SHELL_BUILTIN_TABLE[i].usage, MINIOS_SHELL_ANSI_RESET_CODE,
+                          Builtins::MINIOS_ABI_SHELL_BUILTIN_TABLE[i].desc);
     }
 }
 
@@ -959,7 +984,26 @@ bool exec_single(ParsedCmd& pc) {
         lib::kprintf("usage: %s\n", entry->usage);
         return true;
     }
+    if (!pc.redir_path) {
+        entry->run(pc);
+        return true;
+    }
+    static char target[MINIOS_SHELL_INPUT_PATH_BYTES];
+    const auto resolved = resolve_path(pc.redir_path, target, sizeof(target));
+    if (!resolved) {
+        return true;
+    }
+    const auto started = fs::output::begin();
+    if (!started) {
+        lib::kprintf("shell: cannot prepare redirection\n");
+        return true;
+    }
     entry->run(pc);
+    const auto append = pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
+    const auto saved = fs::output::finish(target, append);
+    if (!saved) {
+        lib::kprintf("shell: redirection failed for %s\n", target);
+    }
     return true;
 }
 

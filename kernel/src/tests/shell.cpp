@@ -121,6 +121,23 @@ void test_copy_errors() {
 
 void check_shell() {
     test_copy_errors();
+    run_fixture("write /tmp/redirect_in short");
+    run_fixture("cat /tmp/redirect_in > /tmp/redirect_in");
+    run_fixture("cat /tmp/redirect_in >> /tmp/redirect_in");
+    run_fixture("cat /tmp/missing_input > /tmp/redirect_in");
+    auto* const check = fs::open("/tmp/redirect_in");
+    KASSERT(check, "redirect removed target");
+    char data[32]{};
+    const auto bytes = fs::read(check, data, sizeof(data));
+    fs::close(check);
+    KASSERT(bytes == 10 && strcmp(data, "shortshort") == 0, "redirect damaged target or added newline");
+    run_fixture("ls /tmp/redirect_in > /tmp/redirect_ls");
+    auto* const listing = fs::open("/tmp/redirect_ls");
+    KASSERT(listing, "ls did not redirect");
+    const auto listed = fs::read(listing, data, sizeof(data));
+    fs::close(listing);
+    KASSERT(listed > 0, "ls regular file missing");
+    run_fixture("rm /tmp/redirect_ls /tmp/redirect_in");
     lib::kprintf("\n[phase9] Running Shell command dispatch self-test:\n");
     run_fixture("mounts");
     run_fixture("free");

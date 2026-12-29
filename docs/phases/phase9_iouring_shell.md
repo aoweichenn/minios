@@ -1,29 +1,20 @@
 # Phase 9 深度解析：零拷贝异步 `io_uring`、迷你 eBPF 安全虚拟机与交互式 Shell
 
-> **Git 分支**：`phase-9` | **验收命令**：`make test-p9` & `make test-all` | **交互体验**：`make shell`
+> 本节按 `main` 讲解。用 `make test-p9` 或 `make test-all` 验收，用 `make shell` 进入交互环境。
 
 ---
 
-## 一、`io_uring` 共享无锁双环架构 ([io_uring.cpp](../../kernel/src/io/io_uring.cpp))
+## 一、`io_uring` 的提交队列和完成队列
 
-现代 Linux 最高吞吐的 I/O 接口 `io_uring` 彻底打破了“一次 I/O 一次系统调用”的传统范式：
+主线接口见 [io_uring.hpp](../../kernel/include/io/io_uring.hpp)，操作顺序见 [io_uring.cpp](../../kernel/src/io/io_uring.cpp)。提交队列 SQ 存放待办请求，完成队列 CQ 存放结果。多个任务都可以提交和收割。每个环一次只允许一个执行者处理请求。
 
-```text
-  Producer (提交端)                          Consumer (内核执行端 / iou-sqpoll)
-  ────────────────                          ─────────────────────────────────
-  sqes[sq_tail & MASK] = req
-  sq_tail.store(tail+1, Release)  ──────▶   tail = sq_tail.load(Acquire)
-                                            execute_sqe(sqes[sq_head & MASK])
-                                            cqes[cq_tail & MASK] = result
-  tail = cq_tail.load(Acquire)    ◀──────   cq_tail.store(tail+1, Release)
-  res = cqes[cq_head & MASK]
-```
+1. `submit_batch` 持有环锁，先检查容量、链尾和每个请求，再连续放入整批。任一检查失败都不推进队尾。
+2. `claim` 在锁内领取请求并登记执行者。执行者释放环锁后做 I/O，其他任务仍可提交、取消或收割。开启 SQPOLL 后由后台线程主动领取。
+3. `complete` 发布结果并推进 SQ 队头。`peek_cqe` 每次取走一个结果。CQ 满时暂停领取，已经确定的链内取消状态会保留到继续执行时。
 
-三大核心特性全部落地并验证：
-1. **无锁 SPSC 原子索引**：`sq_head`/`sq_tail`/`cq_head`/`cq_tail` 均按 64 字节缓存行独立对齐 (`alignas(64)`)，严格使用 `Acquire`/`Release` 内存序通信，零自旋锁！
-2. **链式请求 (`IOSQE_IO_LINK`)**：单次提交 `NOP -> WRITE -> READ` 串行依赖链；若前置请求失败（`< 0`），内核自动取消后续链路并返回 `ECANCELED (-125)`。
-3. **`IORING_SETUP_SQPOLL` 零系统调用模式**：启动后台内核线程 `iou-sqpoll` 持续轮询 SQ 环，提交端向 SQ 环写入后**连 `uring_enter()` 都不需要调用**即可直接从 CQ 环收割完成结果！
-- **Linux 对照**：`io_uring/io_uring.c`、`io_uring/sqpoll.c`、`io_uring/rw.c`。
+以 `NOP → WRITE → READ` 为例。将三个请求放到一次 `submit_batch` 中，前两项设置 `MINIOS_IO_URING_LINK_MASK`，末项清除此位。如果 WRITE 失败，READ 会收到 `-125`，后续独立请求仍可正常完成。单独提交带 LINK 的请求或提交末项仍带 LINK 的批次都会失败。这样另一个生产者不会意外接到前一条链上。
+
+可在 [test_link_boundary](../../kernel/src/tests/io.cpp) 中查看队列满时的执行顺序。使用 `make test-p9` 启动内核自测。
 
 ---
 

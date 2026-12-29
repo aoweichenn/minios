@@ -64,7 +64,7 @@
 - [x] **A3. Copy-on-Write 文件系统与瞬时快照**（前置：Phase 6B | 对标 `fs/btrfs/`）
   - 挂载于 `/cow` 的 CoW 树（`kernel/src/fs/cowfs.cpp`）：永不原地覆写已提交块、双槽交替 Superblock 根指针原子提交 (`generation` 递增)、$O(1)$ 零拷贝瞬时快照 (`create_snapshot`)、零拷贝文件克隆 (`reflink`) 与一键原子回滚 (`rollback_snapshot`)。
 - [x] **A4. OverlayFS 联合挂载 + `O_DIRECT` / 顺序预读 (`readahead`)**（前置：Phase 6A + 6B | 对标 `fs/overlayfs/`, `mm/readahead.c`）
-  - `lowerdir` + `upperdir` + Copy-Up + Whiteout（`kernel/src/fs/overlayfs.cpp`）；`O_DIRECT` 零缓存污染直通读写 + Page Cache `1 -> 2 -> 4` 页自适应顺序预读窗口（`kernel/src/fs/page_cache.cpp`, `kernel/src/fs/vfs.cpp`）。
+  - `lowerdir` + `upperdir` + Copy-Up + Whiteout（`kernel/src/fs/overlayfs.cpp`）；`O_DIRECT` 冷读不填充缓存，读写前协调同一页的脏数据，写成功后更新已有缓存。Page Cache `1 -> 2 -> 4` 页自适应顺序预读窗口（`kernel/src/fs/page_cache.cpp`, `kernel/src/fs/vfs.cpp`）。
 
 ### 专题 B：内存回收与缺页实验
 - [x] **B1. 反向映射 (`rmap`) + 双链表 LRU 页面回收 + zswap/Swap & OOM Killer**（前置：Phase 5 + 6B | 对标 `mm/vmscan.c`, `mm/rmap.c`, `mm/oom_kill.c`）
@@ -86,7 +86,7 @@
 - [x] **D1. TCP 拥塞控制（慢启动/Reno + RTO/OOO）+ `sendfile()` 零拷贝发送 + 公网 DNS/HTTP**（前置：Phase 6B + 7 | 对标 `net/ipv4/tcp_cong.c`, `fs/splice.c`）
   - TCP 可靠传输子集（RTO 指数退避、乱序重组、快速重传、Reno 拥塞控制）、VirtIO-Net NAPI 中断收包、UDP DNS 与 HTTP/1.1 `curl`/`httpd`、Page Cache → TCP 绕过用户缓冲区的 `sendfile()`（`kernel/src/net/tcp_socket.cpp`, `dns.cpp`, `dns_wire.cpp`, `http.cpp`, `kernel/src/fs/epoll.cpp`）。
 - [x] **D2. `io_uring` 进阶：固定缓冲区 (`IORING_REGISTER_BUFFERS`) + SQPOLL 减少提交系统调用 + 链式 SQE**（前置：Phase 9 | 对标 `io_uring/sqpoll.c`, `io_uring/rsrc.c`）
-  - 内核 SQ/CQ 环通过短临界区保护领取与发布，支持 `IOSQE_IO_LINK` 链式取消、`IORING_SETUP_SQPOLL` 后台轮询、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
+  - 内核 SQ/CQ 环通过短临界区保护领取与发布，支持 `IOSQE_IO_LINK` 同批次链式取消、`IORING_SETUP_SQPOLL` 后台轮询、`IORING_REGISTER_BUFFERS` + `READ_FIXED`/`WRITE_FIXED` 预注册缓冲区（`kernel/src/io/io_uring.cpp`）。
 - [x] **D3. 迷你 eBPF 内核虚拟机 + 静态安全验证器 (Verifier) + 动态 Tracepoint 延迟统计**（前置：Phase 1 + 4 | 对标 `kernel/bpf/verifier.c`, `kernel/trace/bpf_trace.c`）
   - 静态 DAG 安全验证器（拒绝循环/未初始化寄存器）+ 延迟直方图 BPF Map + 动态挂载到 `VfsRead` 等内核 Tracepoint 实时采集（`kernel/src/bpf/minibpf.cpp`, `kernel/src/fs/vfs.cpp`）。
 

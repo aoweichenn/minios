@@ -10,14 +10,33 @@ from pathlib import Path
 from qemu_test import MINIOS_TEST_COURSE_LESSON_ID, qemu_command
 
 
-def split_ram(blob):
-    # 128 MiB RAM，去掉 32..40 MiB，再从第二段里保留 64..68 MiB。
-    header = list(struct.unpack_from(">10I", blob))
-    total, nodes, strings, reservations = header[1:5]
+def memory_reg(blob):
+    nodes, strings = struct.unpack_from(">II", blob, 8)
     original = struct.pack(">QQ", 0x80000000, 128 << 20)
     reg = blob.index(original, nodes, strings)
     if struct.unpack_from(">II", blob, reg - 12) != (3, 16):
         raise ValueError("未找到预期的 64 位 reg 属性")
+    return reg
+
+
+def reject_short_reg(command, path, original):
+    # 只动临时镜像的长度字段，仍有相同的头部、数据和 4 字节对齐步长。
+    blob = bytearray(original)
+    struct.pack_into(">I", blob, memory_reg(blob) - 8, 15)
+    path.write_bytes(blob)
+    run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
+    output = run.stdout.decode(errors="replace")
+    panic = r"\[KERNEL PANIC\].*DTB at 0x[0-9a-f]+: invalid reg length"
+    if not re.search(panic, output) or "[mm] Buddy ready" in output:
+        raise RuntimeError(output)
+    print("[OK] DTB 拒绝截断的 reg，未进入 Buddy 初始化")
+
+
+def split_ram(blob):
+    # 128 MiB RAM，去掉 32..40 MiB，再从第二段里保留 64..68 MiB。
+    header = list(struct.unpack_from(">10I", blob))
+    total, nodes, strings, reservations = header[1:5]
+    reg = memory_reg(blob)
     struct.pack_into(">I", blob, reg - 8, 32)
     blob[reg:reg + 16] = struct.pack(">4Q", 0x80000000, 32 << 20, 0x82800000, 88 << 20)
     blob[reservations:reservations] = struct.pack(">QQ", 0x84000000, 4 << 20)
@@ -56,8 +75,11 @@ def main():
                         "-smp", cpus, "-nographic"], check=True, timeout=10)
         boot = [*command, "-dtb", str(dtb)]
         total, managed, metadata = stats(boot)
-        dtb.write_bytes(split_ram(bytearray(dtb.read_bytes())))
+        original = dtb.read_bytes()
+        dtb.write_bytes(split_ram(bytearray(original)))
         split_total, split_managed, split_metadata = stats(boot)
+
+        reject_short_reg(boot, dtb, original)
 
         # 两套布局使用相同的内核和同样多的 DTB 页。8 MiB 空洞不应再占描述符。
         page_bytes = 4096

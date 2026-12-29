@@ -64,6 +64,8 @@ CXX_SRCS := \
 	kernel/src/mm/memory_map.cpp \
 	kernel/src/mm/dtb_reader.cpp \
 	kernel/src/mm/dtb.cpp \
+	kernel/src/mm/page_plan.cpp \
+	kernel/src/mm/page_index.cpp \
 	kernel/src/mm/buddy.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
@@ -184,7 +186,7 @@ test: test-p9 test-shell
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: build check-layers check-headers check-constants test-host compdb test-shell
+test-all: test-dtb build check-layers check-headers check-constants test-host compdb test-shell
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)

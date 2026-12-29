@@ -37,7 +37,7 @@ llvm-nm -C build/no-boot-tests/kernel.elf
 make run BOOT_TESTS=0 MEM=128M
 ```
 
-`MEM=128M` 把 QEMU 内存设为 128 MiB。`BOOT_TESTS=0` 只移除 `kernel/src/tests/` 及其启动调用，保留硬件初始化、构造函数探针和后续课程各模块内部的实验。第二个镜像不应出现 `tests::check_` 函数。只在默认模式下运行要求完整串口输出的 `test-all`。
+`MEM=128M` 把 QEMU 内存设为 128 MiB。`BOOT_TESTS=0` 只移除 `kernel/src/tests/` 及其启动调用，保留硬件初始化和构造函数探针。运行 `make test-boot` 可独立验收 128 MiB 下的启动和关机。第二个镜像不应出现 `tests::check_` 函数。只在默认模式下运行要求完整串口输出的 `test-all`。
 
 再看 [IrqGuard](../kernel/include/arch/csr.hpp)。局部对象的析构时机决定中断何时恢复。写成临时对象会在本条语句结束时立刻析构。`[[nodiscard("…")]]` 让编译器在误丢弃时给出带原因的诊断。中断保护只作用于当前 hart。
 

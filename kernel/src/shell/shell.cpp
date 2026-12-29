@@ -13,18 +13,24 @@ namespace shell {
 
 namespace {
 
+constexpr bool space(char c) {
+    const auto horizontal = c == ' ' || c == '\t';
+    const auto vertical = c == '\n' || c == '\r';
+    return horizontal || vertical;
+}
+
 i32 tokenize(char* line, char* argv[], i32 max_args) {
     i32 argc = 0;
     char* p = line;
     while (*p && argc < max_args) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        while (space(*p)) {
             ++p;
         }
         if (*p == '\0') {
             break;
         }
         argv[argc++] = p;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        while (*p && !space(*p)) {
             ++p;
         }
         if (*p) {
@@ -167,12 +173,14 @@ bool exec_line(const char* raw_line) {
                 line[pos] = '\0';
                 break;
             }
-            if ((ch == '\b' || ch == 127) && pos > 0) {
+            const auto erase = ch == '\b' || ch == '\x7f';
+            if (erase && pos > 0) {
                 --pos;
                 drivers::uart::puts("\b \b");
                 continue;
             }
-            if (ch >= 32 && ch < 127 && pos + 1 < sizeof(line)) {
+            const auto printable = ch >= ' ' && ch < '\x7f';
+            if (printable && pos + 1 < sizeof(line)) {
                 line[pos++] = static_cast<char>(ch);
                 drivers::uart::putc(static_cast<char>(ch));
             }

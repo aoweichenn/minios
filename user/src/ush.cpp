@@ -500,7 +500,8 @@ bool try_exec_external(ParsedCmd& pc) {
     }
 
     UserStat st{};
-    if (stat(cand, &st) != 0 || st.type != MINIOS_USER_INODE_REG_TYPE) {
+    const auto result = stat(cand, &st);
+    if (result != 0 || st.type != MINIOS_USER_INODE_REG_TYPE) {
         return false;
     }
 

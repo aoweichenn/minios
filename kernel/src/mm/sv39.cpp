@@ -19,21 +19,33 @@ namespace mm::sv39 {
 
 namespace {
 
+constexpr i32 MINIOS_MM_SV39_ROOT_LEVEL = 2;
+constexpr i32 MINIOS_MM_SV39_INDEX_BITS = 9;
+constexpr u64 MINIOS_MM_SV39_INDEX_MASK = (1ULL << MINIOS_MM_SV39_INDEX_BITS) - 1;
+constexpr vaddr_t MINIOS_MM_SV39_USER_END = 1ULL << 38;
+constexpr u64 MINIOS_MM_SV39_PCI_WINDOW_BYTES = 16ULL << 20;
+constexpr Range MINIOS_MM_SV39_PLIC_REGION = {0x0c000000ULL, 0x0c600000ULL};
+constexpr Range MINIOS_MM_SV39_UART_REGION = {0x10000000ULL, 0x10009000ULL};
+
 PageTable* g_kernel_root = nullptr;
 u64 g_kernel_satp = 0;
 
-inline usize vpn(vaddr_t va, i32 level) {
-    return (va >> (12 + 9 * level)) & 0x1FFULL;
+bool is_canonical(vaddr_t va) {
+    return va < MINIOS_MM_SV39_USER_END || va >= arch::MINIOS_ARCH_DIRECT_MAP_BASE;
+}
+
+usize vpn(vaddr_t va, i32 level) {
+    return (va >> (MINIOS_MM_PAGE_OFFSET_BITS + MINIOS_MM_SV39_INDEX_BITS * level)) & MINIOS_MM_SV39_INDEX_MASK;
 }
 
 // Walk down from `root` to `target_level` (0 for 4 KiB, 1 for 2 MiB),
 // allocating tables if `alloc`
 u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
-    if (!root || (va >= (1ULL << 38) && va < arch::MINIOS_ARCH_DIRECT_MAP_BASE)) {
+    if (!root || !is_canonical(va)) {
         return nullptr;
     }
     PageTable* pt = root;
-    for (i32 level = 2; level > target_level; --level) {
+    for (i32 level = MINIOS_MM_SV39_ROOT_LEVEL; level > target_level; --level) {
         u64& pte = pt->entries[vpn(va, level)];
         if ((pte & MINIOS_MM_PTE_VALID_MASK) != 0) {
             if (pte_is_leaf(pte)) {
@@ -132,8 +144,6 @@ void destroy_user_page_table(PageTable* root) {
 }
 
 vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end) {
-    constexpr i32 MINIOS_MM_SV39_ROOT_LEVEL = 2;
-    constexpr i32 MINIOS_MM_SV39_INDEX_BITS = 9;
     // 跳过未建立的整棵子树。即使申请几 GiB，也只遍历已经存在的页表。
     while (va < end) {
         auto* table = root;
@@ -204,17 +214,17 @@ u64* lookup_pte(PageTable* root, vaddr_t va) {
 }
 
 bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flags) {
-    if (!root || (va >= (1ULL << 38) && va < arch::MINIOS_ARCH_DIRECT_MAP_BASE)) {
+    if (!root || !is_canonical(va)) {
         return false;
     }
     const PageTable* pt = root;
-    for (i32 level = 2; level >= 0; --level) {
+    for (i32 level = MINIOS_MM_SV39_ROOT_LEVEL; level >= 0; --level) {
         u64 pte = pt->entries[vpn(va, level)];
         if ((pte & MINIOS_MM_PTE_VALID_MASK) == 0) {
             return false;
         }
         if (pte_is_leaf(pte)) {
-            u64 offset_mask = (1ULL << (12 + 9 * level)) - 1ULL;
+            u64 offset_mask = (1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + MINIOS_MM_SV39_INDEX_BITS * level)) - 1ULL;
             out_pa = (pte_to_pa(pte) & ~offset_mask) | (va & offset_mask);
             if (out_flags) {
                 *out_flags = pte & 0x3FFULL;
@@ -279,11 +289,11 @@ void init_kernel_mapping(const MemoryMap& usable) {
     // 1. MMIO Devices on QEMU virt:
     //    - PLIC: 0x0c00_0000 .. 0x0c60_0000 (3 x 2 MiB megapages)
     //    - UART0 & VirtIO MMIO slots: 0x1000_0000 .. 0x1000_9000 (4 KiB pages)
-    map_direct_range(g_kernel_root, 0x0c000000ULL, 0x0c600000ULL, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK,
-                     true);
-    map_direct_range(g_kernel_root, 0x10000000ULL, 0x10009000ULL, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK,
-                     false);
-    for (u64 off = 0; off < 16ULL * 1024ULL * 1024ULL; off += MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+    map_direct_range(g_kernel_root, MINIOS_MM_SV39_PLIC_REGION.start, MINIOS_MM_SV39_PLIC_REGION.end,
+                     MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, true);
+    map_direct_range(g_kernel_root, MINIOS_MM_SV39_UART_REGION.start, MINIOS_MM_SV39_UART_REGION.end,
+                     MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, false);
+    for (u64 off = 0; off < MINIOS_MM_SV39_PCI_WINDOW_BYTES; off += MINIOS_MM_SV39_MEGAPAGE_BYTES) {
         map_megapage(g_kernel_root, MINIOS_MM_PCI_ECAM_VA + off, MINIOS_MM_PCI_ECAM_PA + off,
                      MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK);
         map_megapage(g_kernel_root, MINIOS_MM_PCI_MMIO_VA + off, MINIOS_MM_PCI_MMIO_PA + off,
@@ -303,8 +313,7 @@ void init_kernel_mapping(const MemoryMap& usable) {
     map_direct_range(g_kernel_root, data_start, kernel_end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, false);
 
     // 映射页描述符和可用 RAM，跳过固件保留区与物理空洞。
-    for (usize i = 0; i < usable.count; ++i) {
-        const auto range = usable.ranges[i];
+    for (const auto range : usable) {
         const auto start = range.start < kernel_end ? kernel_end : range.start;
         if (start < range.end) {
             map_direct_range(g_kernel_root, start, range.end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, true);

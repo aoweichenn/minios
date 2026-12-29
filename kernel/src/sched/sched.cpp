@@ -37,6 +37,8 @@ namespace {
 struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) RunQueue {
     sync::TicketSpinLock lock;
     detail::FairQueue ready;
+    // runnable 只计排队者，独立记录正在运行的非 idle 任务。只作选核提示。
+    lib::Atomic<bool> busy{false};
     Task* idle_task = nullptr;
     Task* prev_to_finish = nullptr;
     lib::Atomic<u64> switches{0};
@@ -83,7 +85,7 @@ void copy_name(char (&dst)[Capacity], const char* src) {
 
 // Cross-CPU work stealing: if local RQ is empty, try stealing 1 task from the
 // busiest peer CPU
-Task* try_steal_task(u32 self_cpu) {
+Task* try_steal_task(u32 self_cpu, bool occupied) {
     u32 ncpus = arch::smp::online_cpus();
     if (ncpus <= 1) {
         return nullptr;
@@ -93,7 +95,8 @@ Task* try_steal_task(u32 self_cpu) {
     g_rqs[self_cpu].attempts.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 #endif
     u32 busiest = self_cpu;
-    u64 max_nr = 0;
+    // 本核仍有一个可执行的任务时，迁走其他核唯一的候选只会造成来回窃取。
+    u64 max_nr = occupied ? 1 : 0;
     for (u32 c = 0; c < ncpus; ++c) {
         if (c == self_cpu || !arch::smp::is_online(c)) {
             continue;
@@ -265,7 +268,7 @@ void schedule_irqoff(bool prev_stays_runnable) {
     rq.lock.unlock();
 
     if (!next) {
-        next = try_steal_task(cpu);
+        next = try_steal_task(cpu, prev_stays_runnable && !prev->is_idle);
     }
     if (!next) {
         // Stay on prev if it's still runnable (or was just woken up!) and not
@@ -309,6 +312,9 @@ void schedule_irqoff(bool prev_stays_runnable) {
     }
     next->slice_remaining = next->slice_ticks;
 
+    if (prev->is_idle != next->is_idle) {
+        rq.busy.store(!next->is_idle, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
     pcpu.current_task = next;
     pcpu.kernel_sp = next->kstack_top;
     pcpu.stack_bytes = next->kstack_base ? MINIOS_SCHED_STACK_SIZE_BYTES : MINIOS_ARCH_BOOT_STACK_BYTES;
@@ -361,8 +367,12 @@ void secondary_sched_loop(u64 cpu_index) {
     for (;;) {
         arch::disable_irq();
         schedule_irqoff(/*prev_stays_runnable=*/false);
+        // 全局中断关闭时 WFI 仍会被本地使能的挂起中断唤醒。
+        // 检查空队列和休眠之间不能先服务 IPI，否则会等到下一次定时器中断。
+        if (!rq.ready.load_hint()) {
+            arch::wfi();
+        }
         arch::enable_irq();
-        arch::wfi();
     }
 }
 
@@ -486,7 +496,12 @@ void init() {
     boot_idle->kstack_top = arch::direct_address(boot_idle->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
     boot_idle->entry_fn = [](void*) {
         for (;;) {
-            arch::wfi();
+            arch::disable_irq();
+            auto& rq = g_rqs[arch::current_cpu().cpu_index];
+            if (!rq.ready.load_hint()) {
+                arch::wfi();
+            }
+            arch::enable_irq();
             yield();
         }
     };
@@ -495,6 +510,7 @@ void init() {
     boot_idle->ctx.s0 = reinterpret_cast<u64>(boot_idle);
 
     g_rqs[boot_cpu].idle_task = boot_idle;
+    g_rqs[boot_cpu].busy.store(true);
     pcpu.current_task = init_task;
     pcpu.kernel_sp = init_task->kstack_top;
 
@@ -533,24 +549,32 @@ Task* current() {
 }
 
 namespace {
-// 首选在线核。没有首选核时按当前运行队列负载选择，平局保留最先找到的核。
+u64 load_hint(u32 cpu) {
+    const auto& rq = g_rqs[cpu];
+    return rq.ready.load_hint() + rq.busy.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+// 同负载优先复用热缓存。新建任务从当前核的下一个核开始，发现空闲核立即停止。
 u32 select_cpu(i32 preferred_cpu) {
-    const auto ncpus = arch::smp::online_cpus();
-    const auto preferred = static_cast<u32>(preferred_cpu);
-    if (preferred < ncpus && arch::smp::is_online(preferred)) {
-        return preferred;
+    const auto count = arch::smp::online_cpus();
+    auto target = static_cast<u32>(preferred_cpu);
+    if (target >= count || !arch::smp::is_online(target)) {
+        target = static_cast<u32>(arch::current_cpu().cpu_index);
     }
-    u32 target = 0;
-    // Least-loaded CPU selection
-    u64 best_load = ~0ULL;
-    for (u32 c = 0; c < ncpus; ++c) {
-        if (!arch::smp::is_online(c)) {
+    auto best = load_hint(target);
+    auto cpu = target;
+    for (u32 checked = 1; checked < count && best; ++checked) {
+        ++cpu;
+        if (cpu == count) {
+            cpu = 0;
+        }
+        if (!arch::smp::is_online(cpu)) {
             continue;
         }
-        u64 load = g_rqs[c].ready.load_hint();
-        if (load < best_load) {
-            best_load = load;
-            target = c;
+        const auto load = load_hint(cpu);
+        if (load < best) {
+            target = cpu;
+            best = load;
         }
     }
     return target;
@@ -1103,11 +1127,7 @@ bool wake_up_task(Task* task) {
         }
     }
     if (should_enqueue) {
-        u32 target = task->last_cpu;
-        u32 ncpus = arch::smp::online_cpus();
-        if (target >= ncpus || !arch::smp::is_online(target)) {
-            target = 0;
-        }
+        const auto target = select_cpu(static_cast<i32>(task->last_cpu));
         {
             arch::IrqGuard irq;
             g_rqs[target].lock.lock();

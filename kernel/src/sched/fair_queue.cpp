@@ -79,6 +79,11 @@ Task* FairQueue::pick_next() {
     if (this->runnable_.empty()) {
         return nullptr;
     }
+    if (this->runnable_.next == this->runnable_.prev) {
+        auto* const only = lib::container_of(this->runnable_.next, &Task::rq_link);
+        this->min_vruntime_ = only->vruntime;
+        return this->detach(only);
+    }
     const auto minimum = this->minimum_runtime();
     if (minimum > this->min_vruntime_) {
         this->min_vruntime_ = minimum;

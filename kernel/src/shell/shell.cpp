@@ -445,6 +445,22 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
         lib::kprintf("%scp: cannot open '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, src, MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
+    if (!in->inode || in->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        fs::close(in);
+        lib::kprintf("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_SHELL_ANSI_RED_CODE, src,
+                     MINIOS_SHELL_ANSI_RESET_CODE);
+        return false;
+    }
+    fs::Dentry* dst_d = fs::path_lookup(dst, /*allow_negative=*/false);
+    if (dst_d) {
+        fs::Inode* dst_ino = dst_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (dst_ino && dst_ino->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            fs::close(in);
+            lib::kprintf("%scp/mv: destination '%s' is a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
+                         MINIOS_SHELL_ANSI_RESET_CODE);
+            return false;
+        }
+    }
     fs::File* out =
         fs::open(dst, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
     if (!out) {

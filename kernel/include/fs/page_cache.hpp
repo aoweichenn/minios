@@ -38,10 +38,11 @@ namespace page_cache {
 constexpr usize MINIOS_FS_CACHE_DEFAULT_PAGES = 4096;
 void init(usize max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES);
 
-// Fetch page (inode, page_index) from cache or populate via
-// inode->ops->read_page(). Increments page refcount; caller must call
-// release_page() when done.
-CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof = false);
+// Fetch a cache page, loading it through inode->iops->read_page() on a miss.
+// A backing-store read failure returns nullptr so callers can report an I/O
+// error; sparse holes must be zero-filled by read_page() and return true.
+// Increments page refcount; caller must call release_page() when done.
+CachedPage* get_page(Inode* inode, u64 page_index);
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 

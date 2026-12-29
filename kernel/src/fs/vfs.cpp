@@ -113,17 +113,10 @@ void dcache_drop(Dentry* d) {
     if (!d) {
         return;
     }
-    {
-        sync::SeqWriteGuard sw(d->d_seq);
-        d->inode.store(nullptr, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    }
-    sync::IrqLockGuard g(g_dcache_lock);
-    if (!d->hash_link.empty()) {
-        d->hash_link.unlink();
-    }
-    if (!d->sibling_link.empty()) {
-        d->sibling_link.unlink();
-    }
+    // Keep the dentry as a negative cache entry so recreating the same name
+    // reuses it instead of leaking a new Dentry on every unlink/create cycle.
+    sync::SeqWriteGuard sw(d->d_seq);
+    d->inode.store(nullptr, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
 // Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its
@@ -245,6 +238,42 @@ bool has_inode_ops(const Inode* inode) {
 }
 bool has_file_ops(const File* file) {
     return file && file->fops;
+}
+
+void inode_get_ref(Inode* inode) {
+    if (inode) {
+        inode->refcount.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    }
+}
+
+// The initial reference represents namespace membership; open files hold one
+// more each. Only the final reference synchronizes with RCU readers and destroys
+// the inode, so open files may safely outlive their directory entry.
+void inode_put_ref(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    if (inode->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) != 1) {
+        return;
+    }
+    if (inode->nlink != 0) {
+        return;
+    }
+    sync::rcu::synchronize();
+    if (inode->iops && inode->iops->destroy) {
+        inode->iops->destroy(inode);
+    }
+}
+
+bool directory_is_empty(Inode* inode) {
+    if (!inode || inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return true;
+    }
+    if (!inode->iops || !inode->iops->readdir) {
+        return false;
+    }
+    DirEntryInfo child{};
+    return inode->iops->readdir(inode, &child, 1) == 0;
 }
 
 void mount_required(const char* path, Superblock* sb, const char* driver) {
@@ -401,9 +430,13 @@ void file_put(File* f) {
         if (f->fops && f->fops->close) {
             f->fops->close(f);
         }
-        // Anonymous files own their lightweight inode
-        if (f->dentry == nullptr && f->inode != nullptr) {
-            delete f->inode;
+        // Anonymous files own their lightweight inode.
+        if (f->dentry == nullptr) {
+            if (f->inode != nullptr) {
+                delete f->inode;
+            }
+        } else {
+            inode_put_ref(f->inode);
         }
         delete f;
     }
@@ -451,6 +484,7 @@ File* open(const char* path, u32 flags) {
     if (!ino) {
         return nullptr;
     }
+    inode_get_ref(ino);
 
     const auto can_truncate = ino->iops && ino->iops->truncate;
     if ((flags & MINIOS_FS_OPEN_TRUNCATE_MASK) && can_truncate) {
@@ -458,6 +492,10 @@ File* open(const char* path, u32 flags) {
     }
 
     auto* f = new File();
+    if (!f) {
+        inode_put_ref(ino);
+        return nullptr;
+    }
     f->dentry = d;
     f->inode = ino;
     f->offset = (flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : 0;
@@ -534,12 +572,26 @@ bool unlink(const char* path) {
         return false;
     }
 
+    Dentry* target_d = path_lookup(path, /*allow_negative=*/false);
+    if (!target_d) {
+        return false;
+    }
+    Inode* target = target_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!target) {
+        return false;
+    }
+    if (!directory_is_empty(target)) {
+        return false;
+    }
+
     Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (!has_inode_ops(dir) || !dir->iops->unlink) {
         return false;
     }
 
+    inode_get_ref(target);
     if (!dir->iops->unlink(dir, name)) {
+        inode_put_ref(target);
         return false;
     }
 
@@ -547,6 +599,10 @@ bool unlink(const char* path) {
     if (existing) {
         dcache_drop(existing);
     }
+    if (target->nlink == 0) {
+        inode_put_ref(target);
+    }
+    inode_put_ref(target);
     return true;
 }
 

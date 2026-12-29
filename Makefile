@@ -62,6 +62,8 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/syscall.cpp \
+	kernel/src/init/boot.cpp \
+	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

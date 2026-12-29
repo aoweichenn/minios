@@ -39,7 +39,8 @@ void tcp_echo_server_thread(void*) {
 
     // Wait for client FIN (EOF)
     char eof_buf[8];
-    (void)fs::read(conn, eof_buf, sizeof(eof_buf));
+    const auto eof = fs::read(conn, eof_buf, sizeof(eof_buf));
+    KASSERT(eof == 0, "tcp peer did not deliver EOF");
 
     sock_close(conn);
     sock_close(g_tcp_listen_sock);
@@ -103,10 +104,49 @@ static void test_listen_limits() {
     lib::kprintf("[limits] somaxconn 4096 + queue 65: PASS\n");
 }
 
+static void test_stream_window() {
+    constexpr SockAddr MINIOS_NET_TEST_WINDOW_ADDRESS{MINIOS_NET_IPV4_LOOPBACK_ADDR, 8079};
+    constexpr usize MINIOS_NET_TEST_WINDOW_BYTES = 32768;
+    auto* const listener = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
+    auto* const client = sock_create(MINIOS_NET_SOCKET_STREAM_TYPE);
+    KASSERT(listener && client, "create window test sockets");
+    const auto bound = sock_bind(listener, MINIOS_NET_TEST_WINDOW_ADDRESS);
+    KASSERT(bound, "window test bind");
+    const auto conflict = sock_bind(client, SockAddr{0, MINIOS_NET_TEST_WINDOW_ADDRESS.port});
+    KASSERT(!conflict, "wildcard bind overlaps listener");
+    const auto listening = sock_listen(listener, 1);
+    KASSERT(listening, "window test listen");
+    const auto connected = sock_connect(client, MINIOS_NET_TEST_WINDOW_ADDRESS);
+    KASSERT(connected, "window test connect");
+    auto* const server = sock_accept(listener);
+    KASSERT(server, "window test accept");
+    auto* const bytes = new u8[MINIOS_NET_TEST_WINDOW_BYTES + 1]();
+    KASSERT(bytes, "window test buffer");
+    const auto sent = sock_send(client, bytes, MINIOS_NET_TEST_WINDOW_BYTES + 1);
+    KASSERT(sent == MINIOS_NET_TEST_WINDOW_BYTES, "sender exceeded advertised window");
+    const auto blocked = client->fops->poll(client, nullptr);
+    KASSERT(!(blocked & fs::MINIOS_FS_POLL_OUT_MASK), "full TCP ring reported writable");
+    const auto consumed = sock_recv_timeout(server, bytes, 1, 1);
+    KASSERT(consumed == 1, "free one byte in receive window");
+    const auto resumed = sock_send(client, bytes, 1);
+    KASSERT(resumed == 1, "sender did not resume after window update");
+    const auto drained = sock_recv_timeout(server, bytes, MINIOS_NET_TEST_WINDOW_BYTES, 1);
+    KASSERT(drained == MINIOS_NET_TEST_WINDOW_BYTES, "window update lost a byte");
+    delete[] bytes;
+    const auto before = net::detail::final_ack_count();
+    sock_close(client);
+    sock_close(server);
+    KASSERT(net::detail::final_ack_count() == before + 1, "passive close missing final ACK");
+    sock_close(listener);
+}
+
 void check_network() {
+    test_stream_window();
     test_listen_limits();
     // --- Test 1: ICMP Ping (real QEMU/UTM SLIRP gateway 10.0.2.2 + loopback)
     // ---
+    const auto zero_sequence = ping(MINIOS_NET_IPV4_LOOPBACK_ADDR, 0, 50);
+    KASSERT(zero_sequence >= 0, "ICMP sequence zero is a valid request");
     i64 lo_rtt = ping(MINIOS_NET_IPV4_LOOPBACK_ADDR, 1, 50);
     KASSERT(lo_rtt >= 0, "ICMP loopback ping failed");
     lib::kprintf("[phase7] ICMP ping 127.0.0.1: PASS (rtt=%ld ticks)\n", lo_rtt);

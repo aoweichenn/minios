@@ -65,9 +65,15 @@ bool parse_request(char* line, Request& request) {
 
 bool read_request(fs::File* conn, Workspace& buffers, Request& request) {
     usize used = 0;
+    usize line_start = 0;
+    const auto start = arch::timer::ticks();
     while (used < sizeof(buffers.request)) {
+        const auto elapsed = arch::timer::ticks() - start;
+        if (elapsed >= MINIOS_NET_HTTP_REQUEST_TIMEOUT_TICKS) {
+            return false;
+        }
         const auto received = sock_recv_timeout(conn, buffers.request + used, sizeof(buffers.request) - used,
-                                                MINIOS_NET_HTTP_REQUEST_TIMEOUT_TICKS);
+                                                MINIOS_NET_HTTP_REQUEST_TIMEOUT_TICKS - elapsed);
         if (received <= 0) {
             return false;
         }
@@ -82,8 +88,16 @@ bool read_request(fs::File* conn, Workspace& buffers, Request& request) {
             if (!used || buffers.request[used - 1] != '\r') {
                 return false;
             }
-            buffers.request[used - 1] = '\0';
-            return parse_request(buffers.request, request);
+            if (!line_start) {
+                buffers.request[used - 1] = '\0';
+                const auto valid = parse_request(buffers.request, request);
+                if (!valid) {
+                    return false;
+                }
+            } else if (used == line_start + 1) {
+                return true;  // Empty CRLF line ends the header, even across receives.
+            }
+            line_start = used + 1;
         }
     }
     return false;

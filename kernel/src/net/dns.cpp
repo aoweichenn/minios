@@ -19,7 +19,8 @@ namespace {
 // RFC 1035 UDP DNS Resolver (queries QEMU/UTM SLIRP 10.0.2.3:53 -> 8.8.8.8:53)
 // ===========================================================================
 
-constexpr usize MINIOS_NET_DNS_QUERY_BYTES = 256;
+constexpr usize MINIOS_NET_DNS_QUERY_BYTES = 512;
+constexpr usize MINIOS_NET_DNS_QNAME_BYTES = 255;  // Includes label lengths and root byte.
 constexpr usize MINIOS_NET_DNS_REPLY_BYTES = 512;
 constexpr u16 MINIOS_NET_DNS_SERVER_PORT = 53;
 // 根标签终止字节及 QTYPE、QCLASS。
@@ -105,7 +106,11 @@ bool dns_query_server(const char* hostname, u32 dns_server_ip, u32& out_ip, u64 
         if (!lbl_len || lbl_len > dns::MINIOS_NET_DNS_LABEL_LIMIT) {
             return false;
         }
-        if (pos + 1 + lbl_len + MINIOS_NET_DNS_TRAILER_BYTES >= sizeof(query)) {
+        const auto encoded = pos - sizeof(DnsHdr) + 1 + lbl_len;
+        if (encoded + 1 > MINIOS_NET_DNS_QNAME_BYTES) {
+            return false;
+        }
+        if (pos + 1 + lbl_len + MINIOS_NET_DNS_TRAILER_BYTES > sizeof(query)) {
             return false;
         }
         query[pos++] = static_cast<u8>(lbl_len);

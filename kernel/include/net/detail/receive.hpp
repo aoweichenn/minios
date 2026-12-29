@@ -9,6 +9,10 @@ template<usize Capacity>
     requires(Capacity > 0 && Capacity <= UINT16_MAX)
 class ReceiveRing {
 public:
+    void clear() {
+        this->head_ = 0;
+        this->size_ = 0;
+    }
     [[nodiscard]] usize size() const { return this->size_; }
     [[nodiscard]] usize space() const { return Capacity - this->size_; }
     [[nodiscard]] usize write(const u8* bytes, usize length) {

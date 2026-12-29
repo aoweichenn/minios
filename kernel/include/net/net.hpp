@@ -59,6 +59,8 @@ constexpr i32 MINIOS_NET_SOCKET_BACKLOG_LIMIT = 4096;
 bool sock_listen(fs::File* sock_file, i32 backlog = MINIOS_NET_SOCKET_BACKLOG_LIMIT);
 fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer = nullptr);
 bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks = 500);
+// Returns bytes owned by the retransmission queue. A full window gives
+// a short write or zero. Retry the unsent suffix after POLLOUT.
 isize sock_send(fs::File* sock_file, const void* buf, usize len);
 isize sock_recv(fs::File* sock_file, void* buf, usize len);
 isize sock_recv_timeout(fs::File* sock_file, void* buf, usize len, u64 timeout_ticks);

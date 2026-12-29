@@ -82,10 +82,33 @@ lib::Atomic<u64> g_napi_polls{0};
 lib::Atomic<bool> g_napi_scheduled{false};
 sched::WaitQueueHead g_napi_wq;
 
-// Ping reply rendezvous
-sched::WaitQueueHead g_ping_wq;
-lib::Atomic<u16> g_ping_reply_seq{0};
-lib::Atomic<u64> g_ping_reply_tick{0};
+// Each call lends its stack record to the ICMP receiver until completion.
+struct PingRequest {
+    u32 peer;
+    u16 sequence;
+    u16 id;
+    bool arrived = false;
+    u64 tick = 0;
+    PingRequest* next = nullptr;
+};
+sync::IrqSpinLock g_ping_lock;
+PingRequest* g_pings = nullptr;
+u16 g_next_ping_id = 1;
+
+void record_reply(u32 source, const IcmpHdr& hdr) {
+    sync::IrqLockGuard guard(g_ping_lock);
+    for (auto* call = g_pings; call; call = call->next) {
+        if (call->peer != source || call->id != ntohs(hdr.id)) {
+            continue;
+        }
+        if (call->arrived || call->sequence != ntohs(hdr.seq)) {
+            continue;
+        }
+        call->arrived = true;
+        call->tick = arch::timer::ticks();
+        return;
+    }
+}
 
 void arp_update(u32 ip, const u8 mac[6]) {
     sync::IrqLockGuard g(g_arp_lock);
@@ -159,6 +182,16 @@ void arp_input(SkBuff* skb) {
     u32 spa = ntohl(arp->spa);
     u32 tpa = ntohl(arp->tpa);
 
+    const auto ethernet_ipv4 = ntohs(arp->htype) == 1 && ntohs(arp->ptype) == MINIOS_NET_ETH_IPV4_TYPE;
+    const auto sizes_match = arp->hlen == sizeof(arp->sha) && arp->plen == sizeof(arp->spa);
+    if (!ethernet_ipv4 || !sizes_match) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (oper != 1 && oper != 2) {
+        SkBuff::free(skb);
+        return;
+    }
     arp_update(spa, arp->sha);
 
     if (oper == 1 && tpa == MINIOS_NET_IPV4_LOCAL_ADDR) {
@@ -195,10 +228,12 @@ void icmp_input(u32 src_ip, SkBuff* skb) {
         return;
     }
     auto* hdr = reinterpret_cast<IcmpHdr*>(skb->data);
+    if (hdr->code || inet_checksum(skb->data, skb->len()) != 0) {
+        SkBuff::free(skb);
+        return;
+    }
     if (hdr->type == 0) {
-        g_ping_reply_tick.store(arch::timer::ticks(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        g_ping_reply_seq.store(ntohs(hdr->seq), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        g_ping_wq.wake_all();
+        record_reply(src_ip, *hdr);
     } else if (hdr->type == 8) {
         hdr->type = 0;
         hdr->checksum = 0;
@@ -344,7 +379,6 @@ void format_ipv4(u32 ip, char* buf, usize cap) {
 }
 
 void init() {
-    g_ping_wq.init();
     g_napi_wq.init();
     lib::kprintf("\n------------------------------------------------------------\n");
     lib::kprintf(
@@ -449,7 +483,6 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
 }
 
 i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
-    g_ping_reply_seq.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     u64 start_tick = arch::timer::ticks();
 
     SkBuff* skb = SkBuff::alloc();
@@ -461,28 +494,37 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
     hdr->type = 8;  // Echo Request
     hdr->code = 0;
     hdr->checksum = 0;
-    hdr->id = htons(0x1337);
+    PingRequest request{dst_ip, seq, 0};
+    {
+        sync::IrqLockGuard guard(g_ping_lock);
+        request.id = g_next_ping_id++;
+        request.next = g_pings;
+        g_pings = &request;
+    }
+    hdr->id = htons(request.id);
     hdr->seq = htons(seq);
     const char* payload = "minios-icmp-ping";
-    skb->put_bytes(payload, 16);
+    skb->put_bytes(payload, strlen(payload));
     hdr->checksum = htons(inet_checksum(skb->data, skb->len()));
 
-    if (!ipv4_send(dst_ip, MINIOS_NET_IP_ICMP_PROTOCOL, skb)) {
-        return -1;
-    }
-
-    u64 deadline = start_tick + timeout_ticks;
-    while (g_ping_reply_seq.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != seq &&
-           arch::timer::ticks() < deadline) {
+    const auto sent = ipv4_send(dst_ip, MINIOS_NET_IP_ICMP_PROTOCOL, skb);
+    while (sent && arch::timer::ticks() - start_tick < timeout_ticks) {
+        {
+            sync::IrqLockGuard guard(g_ping_lock);
+            if (request.arrived) {
+                break;
+            }
+        }
         poll_rx();
         sched::sleep_ticks(1);
     }
-
-    if (g_ping_reply_seq.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == seq) {
-        u64 end_tick = g_ping_reply_tick.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        return static_cast<i64>(end_tick >= start_tick ? end_tick - start_tick : 0);
+    sync::IrqLockGuard guard(g_ping_lock);
+    auto** link = &g_pings;
+    while (*link != &request) {
+        link = &(*link)->next;
     }
-    return -1;
+    *link = request.next;
+    return request.arrived ? static_cast<i64>(request.tick - start_tick) : -1;
 }
 
 NetStats get_stats() {

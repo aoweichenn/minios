@@ -158,6 +158,7 @@ void check_containers() {
     KASSERT(family, "namespace init");
     const auto result = sched::wait_pid(family->pid);
     KASSERT(result == 0 && group_count() == 1, "family lifetime");
+    lib::kprintf("[container] private mounts and kernel memory charges: PASS\n");
     Cgroup clock{};
     clock.cpu_quota_ticks = 2;
     const auto tick = clock.charge_tick(1);

@@ -324,6 +324,11 @@ ifeq ($(WIDE_SMP),1)
 CXXFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
 ASFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
 endif
+STRESS_ROUNDS ?= 3
+.PHONY: test-stress
+test-stress: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_stress.py "$(KERNEL_ELF)" --rounds "$(STRESS_ROUNDS)"
+
 .PHONY: test-smp test-smp-wide
 test-smp-wide:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/smp128" WIDE_SMP=1 SMP=65 test-smp
@@ -373,6 +378,7 @@ endif
 help:
 	@echo "make book / pdf - rebuild the textbook / lesson handouts"
 	@echo "make build BOOT_TESTS=0  - skip the course self-tests at startup"
+	@echo "make test-stress STRESS_ROUNDS=3 MEM=128M - repeat full boots on 1, 4 and 8 CPUs"
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"

@@ -1186,6 +1186,7 @@ void check_filesystems() {
     test_concurrent_append();
     test_append_positions("/cow/append_position");
     test_file_modes();
+    lib::kprintf("[storage] directory snapshot and concurrent append: PASS\n");
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window
     // ---

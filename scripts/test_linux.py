@@ -52,12 +52,19 @@ def initramfs(programs):
     return archive
 
 
-def boot(command, log):
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+def boot(command, log, cpus=None):
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    except subprocess.TimeoutExpired as error:
+        log.write_bytes(error.stdout or b"")
+        raise RuntimeError(f"启动超时，见 {log}") from error
     log.write_bytes(result.stdout)
     result.check_returncode()
     text = result.stdout.decode(errors="replace").replace("\r", "")
-    if "[KERNEL PANIC]" in text:
+    if cpus is not None:
+        if f"[smp] Online CPUs: {cpus} / {cpus} " not in text or "All Phases 0..9 self-checks PASSED!" not in text:
+            raise RuntimeError(f"CPU 数量或关机前自检不匹配，见 {log}")
+    if "[KERNEL PANIC]" in text or ": FAIL" in text:
         raise RuntimeError(f"内核异常，见 {log}")
     values = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
     return [(name, data, int(status)) for name, data, status in values]
@@ -106,7 +113,7 @@ def main():
             command = qemu_command(build / "kernel.elf", disk)
             command[command.index("-smp") + 1] = str(cpus)
             log = build / ("minios.log" if cpus == 4 else f"minios-{cpus}.log")
-            actual = boot(command, log)
+            actual = boot(command, log, cpus)
             if actual != linux:
                 raise RuntimeError(f"minios 与 Linux 输出或退出码不同 {actual!r}，见 {log}")
             print(f"[OK] {cpus} CPUs, {len(actual)} Linux ABI cases")

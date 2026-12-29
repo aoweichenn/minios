@@ -12,7 +12,7 @@ def main():
     os.environ["MEM"] = "128M"
     result = subprocess.run(qemu_command(kernel, None), capture_output=True, timeout=45)
     output = (result.stdout + result.stderr).decode(errors="replace")
-    forbidden = ("[KERNEL PANIC]", "[phase1]", "[trap] Breakpoint handled", ": PASS")
+    forbidden = ("[KERNEL PANIC]", "[timer] tick #", "[phase1]", "[trap] Breakpoint handled", ": PASS")
     required = ("DTB magic: 0xd00dfeed (valid)", "Startup probes disabled. Shutting down via OpenSBI")
     unexpected = [marker for marker in forbidden if marker in output]
     missing = [marker for marker in required if marker not in output]

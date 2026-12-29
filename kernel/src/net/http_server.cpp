@@ -18,6 +18,7 @@ constexpr usize MINIOS_NET_HTTP_BODY_BYTES = 1024;
 constexpr usize MINIOS_NET_HTTP_REPLY_HEAD_BYTES = 256;
 constexpr u64 MINIOS_NET_HTTP_REQUEST_TIMEOUT_TICKS = 150;
 constexpr u32 MINIOS_NET_HTTP_IDLE_PORT = 0;
+constexpr u32 MINIOS_NET_HTTP_STARTING_PORT = UINT32_MAX;
 constexpr char MINIOS_NET_HTTP_GET_PREFIX[] = "GET ";
 constexpr char MINIOS_NET_HTTP_HEAD_PREFIX[] = "HEAD ";
 
@@ -32,7 +33,12 @@ struct Workspace {
     char header[MINIOS_NET_HTTP_REPLY_HEAD_BYTES];
 };
 
-// 非零端口由唯一的启动者保留，创建线程失败或服务退出时再归还。
+struct Server {
+    Socket listener{sock_create(MINIOS_NET_SOCKET_STREAM_TYPE)};
+    Workspace buffers;
+};
+
+// 端口只在监听和工作线程都就绪后发布。启动中的占位值超出 u16 端口范围。
 constinit lib::Atomic<u32> g_httpd_port{MINIOS_NET_HTTP_IDLE_PORT};
 
 bool parse_request(char* line, Request& request) {
@@ -154,40 +160,39 @@ bool serve_one(fs::File* conn, Workspace& buffers) {
     return send_all(conn, buffers.body, size);
 }
 
-void run_server(u16 port) {
-    Socket listener(sock_create(MINIOS_NET_SOCKET_STREAM_TYPE));
-    if (!listener) {
-        return;
-    }
-    if (!sock_bind(listener.get(), SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, port})) {
-        return;
-    }
-    if (!sock_listen(listener.get(), MINIOS_NET_HTTP_LISTEN_BACKLOG)) {
-        return;
-    }
-    lib::ScopedOwner<Workspace> buffers(new Workspace);
-    if (!buffers) {
-        return;
-    }
-    lib::kprintf("[httpd] Listening on http://127.0.0.1:%u/ (try: curl http://127.0.0.1:%u/)\n", port, port);
+void httpd_server_thread(void* raw) {
+    lib::ScopedOwner<Server> server(static_cast<Server*>(raw));
     for (;;) {
-        Socket conn(sock_accept(listener.get(), nullptr));
+        Socket conn(sock_accept(server->listener.get(), nullptr));
         if (!conn) {
             continue;
         }
-        if (!serve_one(conn.get(), *buffers)) {
+        if (!serve_one(conn.get(), server->buffers)) {
             lib::kprintf("[httpd] request or send failed\n");
         }
     }
 }
 
-void httpd_server_thread(void*) {
-    const auto port = g_httpd_port.load();
-    run_server(static_cast<u16>(port));
-    // exit_current 不会展开栈，所有资源必须先在 run_server 返回时析构。
-    lib::kprintf("[httpd] cannot serve on port %u\n", port);
-    g_httpd_port.store(MINIOS_NET_HTTP_IDLE_PORT);
-    sched::exit_current(1);
+bool launch_server(u16 port) {
+    lib::ScopedOwner<Server> server(new Server);
+    if (!server || !server->listener) {
+        return false;
+    }
+    auto* listener = server->listener.get();
+    if (!sock_bind(listener, SockAddr{MINIOS_NET_IPV4_LOOPBACK_ADDR, port})) {
+        return false;
+    }
+    if (!sock_listen(listener, MINIOS_NET_HTTP_LISTEN_BACKLOG)) {
+        return false;
+    }
+    // kthread_create 会在返回前发布任务，其他 CPU 此时就可能进入工作线程。
+    auto* ready = server.release();
+    auto* worker = sched::kthread_create("httpd", httpd_server_thread, ready, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
+    if (!worker) {
+        delete ready;
+        return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -196,16 +201,21 @@ bool start_httpd(u16 port) {
         return false;
     }
     auto expected = MINIOS_NET_HTTP_IDLE_PORT;
-    if (!g_httpd_port.compare_exchange_strong(expected, port)) {
+    if (!g_httpd_port.compare_exchange_strong(expected, MINIOS_NET_HTTP_STARTING_PORT)) {
+        if (expected == MINIOS_NET_HTTP_STARTING_PORT) {
+            lib::kprintf("[httpd] startup in progress\n");
+            return false;
+        }
         lib::kprintf("[httpd] Already running on http://127.0.0.1:%u/\n", expected);
         return expected == port;
     }
-    auto* worker = sched::kthread_create("httpd", httpd_server_thread, nullptr, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
-    if (!worker) {
+    if (!launch_server(port)) {
         g_httpd_port.store(MINIOS_NET_HTTP_IDLE_PORT);
+        lib::kprintf("[httpd] cannot serve on port %u\n", port);
         return false;
     }
-    sched::yield();
+    g_httpd_port.store(port);
+    lib::kprintf("[httpd] Listening on http://127.0.0.1:%u/ (try: curl http://127.0.0.1:%u/)\n", port, port);
     return true;
 }
 }  // namespace net

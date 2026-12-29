@@ -103,6 +103,8 @@ CXX_SRCS := \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/net/dns.cpp \
 	kernel/src/net/dns_wire.cpp \
+	kernel/src/net/http_server.cpp \
+	kernel/src/net/http_wire.cpp \
 	kernel/src/net/http.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \

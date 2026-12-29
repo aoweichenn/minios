@@ -4,12 +4,9 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <arch/trap.hpp>
-#include <bpf/minibpf.hpp>
 #include <drivers/plic.hpp>
-#include <fs/epoll.hpp>
 #include <fs/vfs.hpp>
 #include <init/boot.hpp>
-#include <io/io_uring.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/types.hpp>
@@ -17,9 +14,9 @@
 #include <mm/dtb.hpp>
 #include <mm/mm.hpp>
 #include <net/net.hpp>
-#include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <shell/shell.hpp>
+#include <tests/boot.hpp>
 #include <tests/interrupts.hpp>
 #include <tests/memory.hpp>
 
@@ -78,24 +75,29 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #endif
 
     arch::smp::init(hardware.cpu_count, hartid);
-    arch::smp::run_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_smp();
+#endif
 
     sched::init();
-    sched::run_selftests();
-
-    proc::syscall::run_phase5_selftest();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_scheduler();
+    tests::check_process();
+#endif
 
     fs::init();
-    fs::run_phase6_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_filesystems();
+#endif
 
     net::init();
-    net::run_phase7_selftests();
-
-    fs::run_phase8_selftests();
-
-    io::run_phase9_uring_tests();
-    bpf::run_phase9_bpf_tests();
-    shell::run_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_network();
+    tests::check_events();
+    tests::check_io();
+    tests::check_bpf();
+    tests::check_shell();
+#endif
 
 #ifdef MINIOS_SHELL_UART_INTERACTIVE_ENABLED
     shell::run_interactive();

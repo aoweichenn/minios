@@ -1,3 +1,4 @@
+#include <abi/command.hpp>
 #include <abi/path.hpp>
 #include <arch/sbi.hpp>
 #include <arch/smp.hpp>
@@ -34,7 +35,6 @@ constexpr const char* MINIOS_SHELL_ANSI_CYAN_CODE = "\033[1;36m";
 constexpr usize MINIOS_SHELL_INPUT_LINE_BYTES = abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES;
 constexpr usize MINIOS_SHELL_INPUT_PATH_BYTES = abi::MINIOS_ABI_FILE_PATH_BYTES;
 constexpr usize MINIOS_SHELL_HISTORY_ENTRY_LIMIT = 32;
-constexpr usize MINIOS_SHELL_INPUT_ARG_LIMIT = abi::MINIOS_ABI_EXEC_ARG_LIMIT;
 constexpr usize MINIOS_SHELL_INPUT_COMPLETION_LIMIT = 64;
 
 // 这里只有一个交互终端。编辑器、补全和内建命令串行复用静态缓冲，避免占用 16 KiB 内核栈。
@@ -223,8 +223,11 @@ void insert_str_at_cursor(const char* s, usize slen) {
 void handle_tab_complete(bool show_all_on_tie) {
     // Identify the token immediately before g_cursor
     usize tok_start = g_cursor;
-    while (tok_start > 0 && g_line[tok_start - 1] != ' ' && g_line[tok_start - 1] != '\t' &&
-           g_line[tok_start - 1] != ';') {
+    while (tok_start > 0) {
+        const auto previous = g_line[tok_start - 1];
+        if (command::is_space(previous) || previous == ';') {
+            break;
+        }
         --tok_start;
     }
 
@@ -361,83 +364,9 @@ void handle_tab_complete(bool show_all_on_tie) {
 // Tokenizer (supports 'single quotes', "double quotes", >, >> redirection)
 // ===========================================================================
 
-struct ParsedCmd {
-    char* argv[MINIOS_SHELL_INPUT_ARG_LIMIT];
-    i32 argc = 0;
-    const char* redir_path = nullptr;
-    bool redir_append = false;
-};
-
-void parse_single_cmd(char* seg, ParsedCmd& out) {
-    out.argc = 0;
-    out.redir_path = nullptr;
-    out.redir_append = false;
-
-    char* p = seg;
-    bool next_is_redir = false;
-    while (*p != '\0') {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-            ++p;
-        }
-        if (*p == '\0') {
-            break;
-        }
-
-        // Check '>' or '>>' redirection operator
-        if (*p == '>') {
-            ++p;
-            out.redir_append = (*p == '>');
-            if (out.redir_append) {
-                ++p;
-            }
-            next_is_redir = true;
-            continue;
-        }
-
-        // Parse token (handling quotes in-place)
-        char* start = p;
-        char* dst = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '>') {
-            if (*p == '"' || *p == '\'') {
-                char q = *p++;
-                while (*p != '\0' && *p != q) {
-                    *dst++ = *p++;
-                }
-                if (*p == q) {
-                    ++p;
-                }
-            } else {
-                *dst++ = *p++;
-            }
-        }
-        bool hit_redir = (*p == '>');
-        if (*p != '\0' && !hit_redir) {
-            ++p;
-        }
-        *dst = '\0';
-
-        if (next_is_redir) {
-            out.redir_path = start;
-            next_is_redir = false;
-        } else if (out.argc < static_cast<i32>(MINIOS_SHELL_INPUT_ARG_LIMIT)) {
-            out.argv[out.argc++] = start;
-        }
-
-        if (hit_redir) {
-            // Re-process '>' on next iteration
-            // Note: *dst may have overwritten '>' only if dst == p; handle
-            // cleanly:
-            if (dst == p) {
-                ++p;
-                out.redir_append = (*p == '>');
-                if (out.redir_append) {
-                    ++p;
-                }
-                next_is_redir = true;
-            }
-        }
-    }
-}
+using command::parse_ipv4;
+using command::parse_uint;
+using command::ParsedCmd;
 
 // ===========================================================================
 // Built-in Linux-style Commands
@@ -703,54 +632,6 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
     return true;
 }
 
-bool parse_ipv4(const char* s, u32& out_ip) {
-    u32 octets[4]{};
-    usize idx = 0;
-    u32 val = 0;
-    bool has_digit = false;
-    for (usize i = 0;; ++i) {
-        char c = s[i];
-        if (c >= '0' && c <= '9') {
-            val = val * 10 + static_cast<u32>(c - '0');
-            if (val > 255) {
-                return false;
-            }
-            has_digit = true;
-        } else if (c == '.' || c == '\0') {
-            if (!has_digit || idx >= 4) {
-                return false;
-            }
-            octets[idx++] = val;
-            val = 0;
-            has_digit = false;
-            if (c == '\0') {
-                break;
-            }
-        } else {
-            return false;
-        }
-    }
-    if (idx != 4) {
-        return false;
-    }
-    out_ip = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
-    return true;
-}
-
-i32 parse_uint(const char* s, i32 fallback) {
-    if (!s || !s[0]) {
-        return fallback;
-    }
-    i32 v = 0;
-    for (usize i = 0; s[i] != '\0'; ++i) {
-        if (s[i] < '0' || s[i] > '9') {
-            return fallback;
-        }
-        v = v * 10 + (s[i] - '0');
-    }
-    return v > 0 ? v : fallback;
-}
-
 void cmd_help() {
     lib::kprintf("%sminios Interactive Shell (Linux-style CLI)%s\n", MINIOS_SHELL_ANSI_CYAN_CODE,
                  MINIOS_SHELL_ANSI_RESET_CODE);
@@ -876,7 +757,9 @@ bool exec_single(ParsedCmd& pc) {
             static char dst[MINIOS_SHELL_INPUT_PATH_BYTES];
             resolve_path(pc.redir_path, dst, sizeof(dst));
             u32 flags = fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
-                        (pc.redir_append ? fs::MINIOS_FS_OPEN_APPEND_MASK : fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
+                        (pc.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND
+                             ? fs::MINIOS_FS_OPEN_APPEND_MASK
+                             : fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
             fs::File* f = fs::open(dst, flags);
             if (!f) {
                 lib::kprintf("%secho: cannot open '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
@@ -1114,34 +997,29 @@ bool exec_single(ParsedCmd& pc) {
 // Supports `;` separated commands on a single line (e.g. `cd /mnt; ls -l; df`)
 bool exec_line(const char* raw_line) {
     static char buf[MINIOS_SHELL_INPUT_LINE_BYTES];
-    strncpy(buf, raw_line, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-
-    char* p = buf;
-    while (*p != '\0') {
-        char* seg = p;
-        bool in_sq = false, in_dq = false;
-        while (*p != '\0') {
-            if (*p == '\'' && !in_dq) {
-                in_sq = !in_sq;
-            } else if (*p == '"' && !in_sq) {
-                in_dq = !in_dq;
-            } else if (*p == ';' && !in_sq && !in_dq) {
-                break;
-            }
-            ++p;
+    const auto bytes = strlen(raw_line);
+    if (bytes >= sizeof(buf)) {
+        lib::kprintf("shell: line too long\n");
+        return true;
+    }
+    // 复制完整行及末尾零字节，分词时保留原行供历史记录使用。
+    memcpy(buf, raw_line, bytes + 1);
+    command::Reader reader(buf);
+    ParsedCmd pc;
+    for (;;) {
+        const auto status = reader.next(pc);
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_END) {
+            return true;
         }
-        if (*p == ';') {
-            *p++ = '\0';
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_INVALID) {
+            lib::kprintf("shell: invalid command\n");
+            return true;
         }
-
-        ParsedCmd pc{};
-        parse_single_cmd(seg, pc);
-        if (!exec_single(pc)) {
+        const auto keep_running = exec_single(pc);
+        if (!keep_running) {
             return false;
         }
     }
-    return true;
 }
 
 [[noreturn]] void run_interactive() {

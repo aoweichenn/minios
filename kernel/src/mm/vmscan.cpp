@@ -754,7 +754,11 @@ void start_reclaimer() {
 }
 
 void notify_file_pressure() {
-    if (below_low_watermark() && !g_reclaim_requested.exchange(true)) {
+    if (!below_low_watermark()) {
+        return;
+    }
+    const auto requested = g_reclaim_requested.exchange(true);
+    if (!requested) {
         g_reclaim_wait.wake_all();
     }
 }
@@ -779,52 +783,6 @@ bool prepare_user_page() {
     g_oom_kills.fetch_add(1);
     return false;
 }
-
-#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
-void test_pressure() {
-    KASSERT(g_direct_pages.load() && g_oom_kills.load(), "expected direct reclaim + bounded OOM");
-    lib::kprintf("[reclaim] direct swap: PASS (pages=%lu)\n", g_direct_pages.load());
-    fs::page_cache::shrink_lru(0);
-    auto* const file = fs::open("/mnt/reclaim", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE |
-                                                    fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
-    constexpr char MINIOS_MM_RECLAIM_TEST_DATA[] = "dirty-page-readback";
-    KASSERT(file && fs::write(file, MINIOS_MM_RECLAIM_TEST_DATA, sizeof(MINIOS_MM_RECLAIM_TEST_DATA)) ==
-                        sizeof(MINIOS_MM_RECLAIM_TEST_DATA),
-            "seed page");
-    const auto before = g_background_pages.load();
-    paddr_t head = 0;
-    while (buddy::stats().free_pages >= g_wmark_low) {
-        const auto page = buddy::alloc_page(false);
-        KASSERT(page, "pressure reserve");
-        *arch::direct_ptr<paddr_t>(page) = head;
-        head = page;
-    }
-    // 一次真实缓存未命中触发工作线程。测试不直接调用回收器。
-    auto* const probe = fs::page_cache::get_page(file->inode, 1, true);
-    KASSERT(probe, "pressure probe");
-    fs::page_cache::release_page(probe);
-    for (usize round = 0; round < 100000 && g_background_pages.load() == before; ++round) {
-        sched::yield();
-    }
-    KASSERT(g_background_pages.load() > before && fs::page_cache::stats().dirty_pages == 0,
-            "worker did not write back page");
-    while (head) {
-        const auto page = head;
-        head = *arch::direct_ptr<paddr_t>(page);
-        buddy::free_page(page);
-    }
-    file->offset = 0;
-    const auto misses = fs::page_cache::stats().misses;
-    char buf[sizeof(MINIOS_MM_RECLAIM_TEST_DATA)]{};
-    KASSERT(fs::read(file, buf, sizeof(buf)) == sizeof(buf) &&
-                memcmp(buf, MINIOS_MM_RECLAIM_TEST_DATA, sizeof(buf)) == 0,
-            "reclaim readback");
-    KASSERT(fs::page_cache::stats().misses > misses, "reclaim expected backing read");
-    fs::close(file);
-    KASSERT(fs::unlink("/mnt/reclaim"), "reclaim cleanup");
-    lib::kprintf("[reclaim] background dirty readback: PASS\n");
-}
-#endif
 
 bool below_low_watermark() {
     return buddy::stats().free_pages < g_wmark_low;
@@ -926,6 +884,7 @@ VmScanStats stats() {
     st.huge_splits = g_huge_splits.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     st.file_mmap_faults = g_file_mmap_faults.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     st.mprotect_calls = g_mprotect_calls.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    st.reclaimed = {.direct = g_direct_pages.load(), .background = g_background_pages.load()};
     st.wmark_min = g_wmark_min;
     st.wmark_low = g_wmark_low;
     st.wmark_high = g_wmark_high;

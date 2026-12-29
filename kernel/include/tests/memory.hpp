@@ -4,4 +4,8 @@ namespace tests {
 void check_memory();
 /// 依赖调度器、文件系统和交换设备，在首次挂载后运行。
 void check_reclaim();
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+// 压力进程退出后检查直接回收，并独占测试磁盘验证后台写回。
+void check_pressure();
+#endif
 }  // namespace tests

@@ -33,7 +33,7 @@ void print_hardware(paddr_t dtb_pa, const mm::dtb::ParseResult& result) {
     lib::kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
     lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", header.magic, header.size_bytes,
                  header.version);
-    lib::kprintf("[mm] DTB parsed: RAM=[0x%016lx, +0x%lx (%lu MiB)], CPUs=%u\n", ram.ranges[0].start, bytes,
+    lib::kprintf("[mm] DTB parsed: RAM=[0x%016lx, +0x%lx (%lu MiB)], CPUs=%u\n", ram[0].start, bytes,
                  bytes / lib::MINIOS_LIB_SIZE_MIB_BYTES, result.cpu_count);
 }
 

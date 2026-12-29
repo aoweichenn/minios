@@ -405,7 +405,7 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
 
 void cmd_cd(const char* target) {
     static char next[MINIOS_SHELL_INPUT_PATH_BYTES];
-    if (!target || target[0] == '\0' || strcmp(target, "~") == 0) {
+    if (command::is_home_path(target)) {
         strncpy(next, "/", sizeof(next) - 1);
         next[sizeof(next) - 1] = '\0';
     } else if (strcmp(target, "-") == 0) {
@@ -513,7 +513,7 @@ void cmd_wc(const char* raw_path) {
             if (c == '\n') {
                 ++lines;
             }
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (command::is_space(c)) {
                 in_word = false;
             } else if (!in_word) {
                 in_word = true;
@@ -675,7 +675,7 @@ bool exec_single(ParsedCmd& pc) {
         bool long_fmt = false;
         const char* path = nullptr;
         for (i32 i = 1; i < pc.argc; ++i) {
-            if (strcmp(pc.argv[i], "-l") == 0 || strcmp(pc.argv[i], "-la") == 0 || strcmp(pc.argv[i], "-al") == 0) {
+            if (command::is_long_listing(pc.argv[i])) {
                 long_fmt = true;
             } else {
                 path = pc.argv[i];
@@ -1257,7 +1257,7 @@ bool exec_line(const char* raw_line) {
             }
 
             // --- Printable ASCII character (insert at cursor!) ---
-            if (ch >= 32 && ch < 127 && g_len + 1 < MINIOS_SHELL_INPUT_LINE_BYTES) {
+            if (command::is_printable(ch) && g_len + 1 < MINIOS_SHELL_INPUT_LINE_BYTES) {
                 char c = static_cast<char>(ch);
                 if (g_cursor == g_len) {
                     g_line[g_len++] = c;

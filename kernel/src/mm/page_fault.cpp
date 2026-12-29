@@ -14,6 +14,19 @@
 #include <proc/container.hpp>
 
 namespace mm {
+
+bool map_fresh_page_locked(MmStruct& space, vaddr_t va, paddr_t pa, u64 flags) {
+    const auto tracked = vmscan::rmap_add(pa, &space, va);
+    if (!tracked) {
+        return false;
+    }
+    const auto mapped = sv39::map_page(space.page_table, va, pa, flags);
+    if (!mapped) {
+        vmscan::rmap_remove(pa, &space, va);
+    }
+    return mapped;
+}
+
 namespace {
 
 // 先保留配额，再分配并安装翻译。提交前的所有错误路径自动撤销记账。
@@ -63,11 +76,11 @@ bool map_private_copy(MmStruct* mm, vaddr_t va, paddr_t source, u64 flags) {
         return false;
     }
     memcpy(arch::direct_ptr<void>(pa), arch::direct_ptr<const void>(source), MINIOS_MM_PAGE_SIZE_BYTES);
-    if (!sv39::map_page(mm->page_table, va, pa, flags)) {
+    const auto mapped = map_fresh_page_locked(*mm, va, pa, flags);
+    if (!mapped) {
         buddy::free_page(pa);
         return false;
     }
-    vmscan::rmap_add(pa, mm, va);
     return true;
 }
 
@@ -195,7 +208,14 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
     if (pa == 0) {
         return false;
     }
-    if (!vmscan::swap_read(slot, pa)) {
+    const auto restored = vmscan::swap_read(slot, pa);
+    if (!restored) {
+        buddy::free_page(pa);
+        return false;
+    }
+    // Keep the original PTE and its swap reference until all allocations succeed.
+    const auto tracked = vmscan::rmap_add(pa, mm, page_va);
+    if (!tracked) {
         buddy::free_page(pa);
         return false;
     }
@@ -203,7 +223,6 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
                 sv39::MINIOS_MM_PTE_ACCESSED_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
     *pte = sv39::pa_to_pte(pa, flags);
     vmscan::swap_free_slot(slot);
-    vmscan::rmap_add(pa, mm, page_va);
     arch::sfence_vma_addr(page_va);
     ++mm->swap_ins;
     charge.commit();
@@ -244,11 +263,15 @@ bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
         memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES);
         u64 new_flags = (*pte & sv39::MINIOS_MM_PTE_FLAGS_MASK & ~sv39::MINIOS_MM_PTE_COW_MASK) |
                         sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        const auto tracked = vmscan::rmap_add(new_pa, mm, page_va);
+        if (!tracked) {
+            buddy::free_page(new_pa);
+            return false;
+        }
         *pte = sv39::pa_to_pte(new_pa, new_flags);
         vmscan::rmap_remove(old_pa, mm, page_va);
         arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);
         buddy::put_page(old_pa);
-        vmscan::rmap_add(new_pa, mm, page_va);
     } else {
         *pte = (*pte & ~sv39::MINIOS_MM_PTE_COW_MASK) | sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
     }
@@ -271,11 +294,11 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
     if (pa == 0) {
         return false;
     }
-    if (!sv39::map_page(mm->page_table, page_va, pa, detail::vma_to_pte_flags(vma->flags))) {
+    const auto mapped = map_fresh_page_locked(*mm, page_va, pa, detail::vma_to_pte_flags(vma->flags));
+    if (!mapped) {
         buddy::free_page(pa);
         return false;
     }
-    vmscan::rmap_add(pa, mm, page_va);
     arch::sfence_vma_addr(page_va);
     ++mm->demand_faults;
     charge.commit();

@@ -4,7 +4,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/sv39.hpp>
-#include <mm/vmscan.hpp>
+#include <mm/vma.hpp>
 #include <proc/detail/elf_image.hpp>
 #include <proc/elf.hpp>
 
@@ -66,17 +66,18 @@ paddr_t install_zero_page(mm::MmStruct* mm, vaddr_t va, u64 flags) {
     if (!pa) {
         return 0;
     }
-    if (!mm::sv39::map_page(mm->page_table, va, pa, flags)) {
+    const auto installed = mm::map_fresh_page_locked(*mm, va, pa, flags);
+    if (!installed) {
         mm::buddy::free_page(pa);
         return 0;
     }
     // Only newly installed pages count. Overlapping segment bytes can
     // reuse an existing page without publishing a second reverse mapping.
-    mm::vmscan::rmap_add(pa, mm, va);
     ++mm->rss_pages;
     return pa;
 }
 bool map_segment_page(mm::MmStruct* mm, const u8* elf_data, const Elf64Phdr& segment, vaddr_t va, u64 pte_flags) {
+    sync::IrqLockGuard guard(mm->lock);
     paddr_t pa = 0;
     u64* existing = mm::sv39::lookup_pte(mm->page_table, va);
     if (existing && (*existing & mm::sv39::MINIOS_MM_PTE_VALID_MASK)) {
@@ -114,7 +115,9 @@ bool map_initial_stack(mm::MmStruct* mm) {
         vaddr_t va = mm::MINIOS_MM_USER_STACK_TOP - i * mm::MINIOS_MM_PAGE_SIZE_BYTES;
         constexpr u64 MINIOS_PROC_ELF_STACK_PTE_FLAGS =
             mm::sv39::MINIOS_MM_PTE_USER_MASK | mm::sv39::MINIOS_MM_PTE_READ_MASK | mm::sv39::MINIOS_MM_PTE_WRITE_MASK;
-        if (!install_zero_page(mm, va, MINIOS_PROC_ELF_STACK_PTE_FLAGS)) {
+        sync::IrqLockGuard guard(mm->lock);
+        const auto installed = install_zero_page(mm, va, MINIOS_PROC_ELF_STACK_PTE_FLAGS);
+        if (!installed) {
             return false;
         }
     }

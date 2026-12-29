@@ -102,6 +102,14 @@ void check_process() {
     KASSERT(mm != nullptr, "mm_create failed");
 
     const auto before_load = mm::vmscan::stats().rmap_entries;
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    auto* const partial = mm::mm_create();
+    KASSERT(partial, "ELF rollback fixture");
+    mm::vmscan::fail_next_rmap_allocation();
+    const auto rejected = elf::load(partial, _binary_user_phase5_start, elf_size);
+    KASSERT(!rejected.ok && partial->rss_pages == 0, "ELF accepted a missing reverse mapping");
+    mm::mm_destroy(partial);
+#endif
     elf::LoadResult loaded = elf::load(mm, _binary_user_phase5_start, elf_size);
     KASSERT(loaded.ok, "ELF64 load failed");
     const auto tracked = mm::vmscan::stats().rmap_entries - before_load;

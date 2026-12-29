@@ -56,9 +56,14 @@ void init();
 // Reverse Mapping (rmap) & Active/Inactive LRU Tracking
 // ---------------------------------------------------------------------------
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+// Single-shot failure during the isolated boot tests, before userspace starts.
+void fail_next_rmap_allocation();
+#endif
+
 // Register a (mm, va) -> pa anonymous user page mapping into rmap & Active LRU
 // 已登记或新增成功返回 true。元数据分配失败返回 false，调用方仍拥有物理页。
-bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va);
+[[nodiscard]] bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va);
 
 // Remove a single (mm, va) mapping from rmap (drops TrackedPage when last
 // mapping disappears)

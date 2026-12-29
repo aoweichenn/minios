@@ -111,6 +111,32 @@ void mm_destroy(MmStruct* mm) {
     delete mm;
 }
 
+static bool track_cloned_pages_locked(MmStruct& dst) {
+    // 私有文件映射写时复制后也由匿名页回收器管理。
+    for (lib::ListHead* cur = dst.vmas.next; cur != &dst.vmas; cur = cur->next) {
+        VmArea* dvma = lib::container_of(cur, &VmArea::link);
+        for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
+            va = sv39::next_populated(dst.page_table, va, dvma->end);
+            if (va >= dvma->end) {
+                break;
+            }
+            i32 level = 0;
+            u64* pte = sv39::lookup_pte_raw(dst.page_table, va, &level);
+            const auto base_page = pte && level == 0;
+            if (base_page && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+                const auto pa = sv39::pte_to_pa(*pte);
+                if (!(buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK)) {
+                    const auto tracked = vmscan::rmap_add(pa, &dst, va);
+                    if (!tracked) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 MmStruct* mm_clone_cow(MmStruct* src) {
     lib::ScopedOwner<MmStruct, mm_destroy> dst(mm_create());
     if (!dst) {
@@ -146,35 +172,18 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             dst->vmas.push_back(&dvma->link);
         }
 
-        // Clone Sv39 page table mappings with Copy-on-Write!
-        if (!sv39::clone_user_cow(dst->page_table, src->page_table)) {
+        sync::IrqLockGuard child_guard(dst->lock);
+        const auto cloned = sv39::clone_user_cow(dst->page_table, src->page_table);
+        // 失败前也可能已写保护父页或拆分大页。返回父进程前不能留下可写的旧翻译。
+        arch::smp::tlb_shootdown_mask(src->cpu_mask);
+        if (!cloned) {
             return nullptr;
         }
-
-        // 私有文件映射写时复制后也由匿名页回收器管理。
-        for (lib::ListHead* cur = dst->vmas.next; cur != &dst->vmas; cur = cur->next) {
-            VmArea* dvma = lib::container_of(cur, &VmArea::link);
-            for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
-                va = sv39::next_populated(dst->page_table, va, dvma->end);
-                if (va >= dvma->end) {
-                    break;
-                }
-                i32 level = 0;
-                u64* pte = sv39::lookup_pte_raw(dst->page_table, va, &level);
-                const auto base_page = pte && level == 0;
-                if (base_page && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
-                    const auto pa = sv39::pte_to_pa(*pte);
-                    if (!(buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK)) {
-                        vmscan::rmap_add(pa, dst.get(), va);
-                    }
-                }
-            }
+        const auto tracked = track_cloned_pages_locked(*dst.get());
+        if (!tracked) {
+            return nullptr;
         }
     }
-
-    // Targeted TLB shootdown using parent's mm_cpumask (only interrupts CPUs
-    // that actually ran `src`!)
-    arch::smp::tlb_shootdown_mask(src->cpu_mask);
     return dst.release();
 }
 

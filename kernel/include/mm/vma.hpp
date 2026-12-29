@@ -102,6 +102,10 @@ MmStruct* mm_create();
 void mm_destroy(MmStruct* mm);
 MmStruct* mm_clone_cow(MmStruct* src);
 
+// 调用方持有地址空间锁，传入独占的新页。成功时页表接管物理页，失败时由调用者释放。
+// 分配反向映射和所需的页表，驻留页计数由调用方在成功后提交。
+[[nodiscard]] bool map_fresh_page_locked(MmStruct& space, vaddr_t va, paddr_t pa, u64 flags);
+
 bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
 // 调用方须持有地址空间锁，返回借用指针，解锁后不得使用。O(n)，无分配。
 // 持有地址空间锁或独占地址空间。修改后首次 O(n)，其余 O(log n)，不分配堆内存。

@@ -70,6 +70,11 @@ void check_swap_io() {
         mm_mmap_anon(smm, 0, 2 * mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
     KASSERT(base != 0, "deep-mm: mm_mmap_anon failed");
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    vmscan::fail_next_rmap_allocation();
+    const auto failed = do_page_fault(smm, base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(!failed && smm->rss_pages == 0, "missing rmap published an anonymous page");
+#endif
     // Demand-fault 2 anonymous pages
     const auto first_fault = do_page_fault(smm, base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(first_fault, "deep-mm: demand fault page 0 failed");
@@ -126,6 +131,12 @@ void check_swap_io() {
     KASSERT(vs_mid.zswap_compressed_pages >= 1 && vs_mid.zswap_stored_bytes < 128,
             "deep-mm: compressible page 0 should compress via RLE zswap!");
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    const auto original = *pte0;
+    vmscan::fail_next_rmap_allocation();
+    const auto lost = do_page_fault(smm, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(!lost && *pte0 == original, "failed swap-in lost its backing");
+#endif
     // Trigger Swap-In on both pages and verify 100% byte-exact restoration!
     const auto first_restored = do_page_fault(smm, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(first_restored, "deep-mm: swap-in page 0 failed");
@@ -421,8 +432,23 @@ void check_huge_pages() {
     const auto dropped = mm_munmap(hmm, another, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
     KASSERT(dropped, "unsplit huge unmap");
     KASSERT(vmscan::stats().rmap_entries == before_maps + MINIOS_TEST_HUGE_PAGE_COUNT, "unsplit rmap release");
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    vmscan::fail_next_rmap_allocation();
+    auto* const incomplete = mm_clone_cow(hmm);
+    KASSERT(!incomplete, "clone published without reverse mappings");
+    KASSERT(vmscan::stats().rmap_entries == before_maps + MINIOS_TEST_HUGE_PAGE_COUNT, "failed clone rmap leak");
+#endif
     auto* const child = mm_clone_cow(hmm);
     KASSERT(child, "clone split huge page");
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    vmscan::fail_next_rmap_allocation();
+    const auto second = huge_va + MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto copied = do_page_fault(child, second, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(!copied && child->cow_faults == 0, "COW published without a reverse mapping");
+    paddr_t retained = 0;
+    const auto still_present = sv39::translate(child->page_table, second, retained);
+    KASSERT(still_present && retained == hp1, "failed COW lost the original frame");
+#endif
     KASSERT(vmscan::stats().rmap_entries == before_maps + 2 * MINIOS_TEST_HUGE_PAGE_COUNT, "fork huge rmap");
     mm_destroy(child);
     check_heap_shrink(hmm);
@@ -442,6 +468,50 @@ void check_huge_pages() {
         "+ brk + mm_cpumask: PASS (saved_ipis=%lu)\n",
         tlb_after.remote_ipis_saved);
 }
+
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+void check_huge_reclaim() {
+    const auto before = vmscan::stats();
+    auto* const space = mm_create();
+    KASSERT(space, "huge reclaim fixture");
+    const auto base =
+        mm_mmap_huge(space, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(base, "huge reclaim VMA");
+    const auto installed = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(installed && space->huge_faults == 1, "huge reclaim allocation");
+    paddr_t first = 0;
+    const auto present = sv39::translate(space->page_table, base, first);
+    KASSERT(present, "huge reclaim translation");
+    constexpr u64 MINIOS_TEST_HUGE_RECLAIM_MARKER = 0x19730719;
+    *arch::direct_ptr<u64>(first) = MINIOS_TEST_HUGE_RECLAIM_MARKER;
+
+    // During the isolated boot test these are the only anonymous mappings.
+    // Age the large leaf and its split children before reclaiming a subpage.
+    constexpr usize MINIOS_TEST_HUGE_RECLAIM_PASSES = 3;
+    for (usize pass = 0; pass < MINIOS_TEST_HUGE_RECLAIM_PASSES && !space->swap_pages; ++pass) {
+        vmscan::shrink_active_list(sv39::MINIOS_MM_SV39_TABLE_ENTRIES);
+        vmscan::shrink_inactive_list(1);
+    }
+    KASSERT(space->huge_splits == 1 && space->swap_pages == 1, "cold huge page was not reclaimed");
+    KASSERT(space->rss_pages + space->swap_pages == sv39::MINIOS_MM_SV39_TABLE_ENTRIES, "split RSS");
+    for (usize index = 0; index < sv39::MINIOS_MM_SV39_TABLE_ENTRIES; ++index) {
+        const auto va = base + index * MINIOS_MM_PAGE_SIZE_BYTES;
+        auto* const pte = sv39::lookup_pte_raw(space->page_table, va);
+        KASSERT(pte, "lost subpage");
+        if (sv39::is_swap_pte(*pte)) {
+            const auto restored = do_page_fault(space, va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+            KASSERT(restored, "huge subpage swap-in");
+        }
+    }
+    paddr_t after = 0;
+    const auto found = sv39::translate(space->page_table, base, after);
+    KASSERT(found && *arch::direct_ptr<u64>(after) == MINIOS_TEST_HUGE_RECLAIM_MARKER, "huge reclaim contents");
+    mm_destroy(space);
+    const auto released = vmscan::stats();
+    KASSERT(released.swap_used_slots == before.swap_used_slots, "huge swap slot leak");
+    KASSERT(released.rmap_entries == before.rmap_entries, "huge rmap leak");
+}
+#endif
 
 void check_kasan() {
     kasan::set_panic_on_error(false);
@@ -507,6 +577,9 @@ void check_reclaim() {
     check_oom_selection();
     check_file_mappings();
     check_huge_pages();
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    check_huge_reclaim();
+#endif
     check_kasan();
 }
 #ifdef MINIOS_MM_RECLAIM_TEST_ENABLED

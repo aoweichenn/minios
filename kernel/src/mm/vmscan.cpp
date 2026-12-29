@@ -72,6 +72,9 @@ paddr_t g_raw_swap_frames[MINIOS_MM_SWAP_RESERVED_FRAMES]{};
 bool g_raw_frame_used[MINIOS_MM_SWAP_RESERVED_FRAMES]{};
 
 bool g_initialized = false;
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+lib::Atomic<bool> g_fail_rmap_allocation{false};
+#endif
 
 u64 g_active_pages = 0;
 u64 g_inactive_pages = 0;
@@ -214,6 +217,12 @@ void init() {
         g_wmark_high);
 }
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+void fail_next_rmap_allocation() {
+    g_fail_rmap_allocation.store(true);
+}
+#endif
+
 bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
     if (!g_initialized) {
         return false;
@@ -222,6 +231,12 @@ bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
         return false;
     }
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    const auto fail = g_fail_rmap_allocation.exchange(false);
+    if (fail) {
+        return false;
+    }
+#endif
     auto* entry = new RmapEntry();
     if (!entry) {
         return false;

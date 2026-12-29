@@ -39,6 +39,10 @@ struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) RunQueue {
     lib::Atomic<u64> switches{0};
 };
 
+// The boot idle task runs for the lifetime of the kernel and is never reaped.
+Task g_boot_idle;
+alignas(mm::MINIOS_MM_PAGE_SIZE_BYTES) u8 g_boot_idle_stack[MINIOS_SCHED_STACK_SIZE_BYTES];
+
 RunQueue g_rqs[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
 Task g_boot_tasks[arch::MINIOS_ARCH_SMP_CPU_LIMIT];  // PID 1 (init) on boot hart + idle tasks on
                                                      // secondary harts
@@ -350,13 +354,13 @@ void init() {
 
     // Also create a dedicated idle task for the boot CPU (with its own kernel
     // stack)
-    Task* boot_idle = new Task();
+    auto* const boot_idle = &g_boot_idle;
     boot_idle->pid = 0;
     copy_name(boot_idle->name, "idle/boot");
     boot_idle->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     boot_idle->is_idle = true;
     boot_idle->last_cpu = boot_cpu;
-    boot_idle->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
+    boot_idle->kstack_base = arch::physical_address(g_boot_idle_stack);
     boot_idle->kstack_top = arch::direct_address(boot_idle->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
     boot_idle->entry_fn = [](void*) {
         for (;;) {
@@ -452,9 +456,35 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
     }
 }
 
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+namespace {
+lib::Atomic<bool> g_fail_kthread_stack{false};
+}
+void fail_next_kthread_stack() {
+    g_fail_kthread_stack.store(true);
+}
+#endif
+
+static paddr_t allocate_kthread_stack() {
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    const auto fail = g_fail_kthread_stack.exchange(false);
+    if (fail) {
+        return 0;
+    }
+#endif
+    return mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
+}
+
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) {
     auto* task = new Task();
-    KASSERT(task != nullptr, "kthread_create OOM");
+    if (!task) {
+        return nullptr;
+    }
+    task->kstack_base = allocate_kthread_stack();
+    if (!task->kstack_base) {
+        delete task;
+        return nullptr;
+    }
 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     task->ppid = current() ? current()->pid : 0;
@@ -467,8 +497,6 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->entry_fn = fn;
     task->entry_arg = arg;
 
-    task->kstack_base = mm::buddy::alloc_pages(MINIOS_SCHED_STACK_PAGE_ORDER, /*zeroed=*/true);
-    KASSERT(task->kstack_base != 0, "kthread_create stack OOM");
     task->kstack_top = arch::direct_address(task->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
 
     task->ctx.ra = reinterpret_cast<u64>(&kthread_trampoline);

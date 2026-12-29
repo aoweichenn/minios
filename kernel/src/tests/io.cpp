@@ -124,6 +124,11 @@ void check_io() {
     // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel
     // polling thread) ---
     {
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+        sched::fail_next_kthread_stack();
+        auto* const rejected = uring_setup(MINIOS_IO_URING_SQPOLL_MASK);
+        KASSERT(!rejected, "SQPOLL setup survived a failed worker allocation");
+#endif
         IoUring* ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK);
         KASSERT(ring, "setup SQPOLL");
         const auto empty = uring_enter(ring, 1);

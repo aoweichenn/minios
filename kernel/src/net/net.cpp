@@ -489,7 +489,9 @@ void init() {
     }
     // Always launch `net-napi` thread (drives both NAPI RX & TCP RTO
     // retransmission timers!)
-    sched::kthread_create("net-napi", net_napi_thread, nullptr, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
+    auto* const worker =
+        sched::kthread_create("net-napi", net_napi_thread, nullptr, sched::MINIOS_SCHED_TASK_NICE0_WEIGHT);
+    KASSERT(worker, "missing required network worker at boot");
 
     lib::kprintf(
         "[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, "

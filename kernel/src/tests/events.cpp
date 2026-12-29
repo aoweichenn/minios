@@ -253,13 +253,16 @@ void check_events() {
         g_ep_srv_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         g_ep_echoed_clients.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         sched::Task* srv = sched::kthread_create("epoll-srv", epoll_tcp_server);
+        KASSERT(srv, "allocate epoll-srv task");
         while (!g_ep_srv_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
             sched::yield();
         }
 
         u32 cpids[MINIOS_FS_EPOLL_TEST_CLIENTS]{};
         for (usize i = 0; i < MINIOS_FS_EPOLL_TEST_CLIENTS; ++i) {
-            cpids[i] = sched::kthread_create("ep-cli", epoll_tcp_client, reinterpret_cast<void*>(i))->pid;
+            auto* const client = sched::kthread_create("ep-cli", epoll_tcp_client, reinterpret_cast<void*>(i));
+            KASSERT(client, "allocate epoll client task");
+            cpids[i] = client->pid;
         }
         for (usize i = 0; i < MINIOS_FS_EPOLL_TEST_CLIENTS; ++i) {
             KASSERT(sched::wait_pid(cpids[i]) == 0, "epoll tcp client failed");
@@ -291,6 +294,7 @@ void check_events() {
 
         g_sf_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         sched::Task* rx = sched::kthread_create("sf-rx", sendfile_receiver);
+        KASSERT(rx, "allocate sf-rx task");
         while (!g_sf_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
             sched::yield();
         }

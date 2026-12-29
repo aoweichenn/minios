@@ -13,9 +13,15 @@ void init();
 // Return the Task* currently executing on this CPU (O(1) via PerCpu `tp`)
 Task* current();
 
-// Spawn a new kernel thread and enqueue it on the least-loaded CPU's RunQueue
-Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
-                     u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT);
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+// Single-shot injection for the isolated worker creation tests.
+void fail_next_kthread_stack();
+#endif
+
+// 创建并入队，返回借用指针。任务可在返回前运行，调用方应保证参数活到线程不再使用它。
+// 任务或栈分配失败返回空，不发布任务也不接管参数。
+[[nodiscard]] Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg = nullptr,
+                                   u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT);
 
 // 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);

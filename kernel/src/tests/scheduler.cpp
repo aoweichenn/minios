@@ -144,13 +144,17 @@ void check_scheduler() {
     for (usize i = 0; i < MINIOS_SCHED_TEST_WORKER_COUNT; ++i) {
         u64 w = (i % 2 == 0) ? (MINIOS_SCHED_TASK_NICE0_WEIGHT * 2) : (MINIOS_SCHED_TASK_NICE0_WEIGHT / 2);
         Task* t = kthread_create("worker", cpu_worker, reinterpret_cast<void*>(i), w);
+        KASSERT(t, "allocate worker task");
         worker_pids[i] = t->pid;
     }
 
     // 2. Spawn 2 WaitQueue waiters + 1 timer sleeper
     Task* w1 = kthread_create("wq-wait1", wq_waiter);
+    KASSERT(w1, "allocate wq-wait1 task");
     Task* w2 = kthread_create("wq-wait2", wq_waiter);
+    KASSERT(w2, "allocate wq-wait2 task");
     Task* sl = kthread_create("sleeper", sleeper_worker);
+    KASSERT(sl, "allocate sleeper task");
 
     // Let waiters enter sleep_on(), then wake them all!
     sleep_ticks(2);

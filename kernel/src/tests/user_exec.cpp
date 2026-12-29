@@ -23,6 +23,7 @@ void check_user_exec() {
         elf::LoadResult loaded = elf::load(mm, _binary_user_hello_start, sz);
         KASSERT(loaded.ok, "load /bin/hello failed");
         sched::Task* t = sched::spawn_user_task("hello", mm, loaded.entry_pc, loaded.user_sp);
+        KASSERT(t, "allocate hello task");
         KASSERT(sched::wait_pid(t->pid) == 0, "/bin/hello exited non-zero");
     }
     // 2. Verify /bin/crash triggers U-Mode SIGSEGV (-11) WITHOUT panicking
@@ -33,6 +34,7 @@ void check_user_exec() {
         elf::LoadResult loaded = elf::load(mm, _binary_user_crash_start, sz);
         KASSERT(loaded.ok, "load /bin/crash failed");
         sched::Task* t = sched::spawn_user_task("crash", mm, loaded.entry_pc, loaded.user_sp);
+        KASSERT(t, "allocate crash task");
         i32 code = sched::wait_pid(t->pid);
         KASSERT(code == -11, "Expected /bin/crash to terminate with SIGSEGV (-11)!");
     }

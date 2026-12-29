@@ -195,6 +195,7 @@ void check_network() {
     // teardown ---
     g_tcp_server_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::Task* srv = sched::kthread_create("tcp-srv", tcp_echo_server_thread);
+    KASSERT(srv, "allocate tcp-srv task");
     while (!g_tcp_server_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         sched::yield();
     }
@@ -216,6 +217,7 @@ void check_network() {
     // Out-of-Order Reassembly!) ---
     g_rel_server_ready.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::Task* rsrv = sched::kthread_create("tcp-rel", tcp_reliable_server_thread);
+    KASSERT(rsrv, "allocate tcp-rel task");
     while (!g_rel_server_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         sched::yield();
     }

@@ -8,6 +8,8 @@ namespace fs::journal {
 
 namespace {
 
+constexpr u32 MINIOS_FS_JOURNAL_FORMAT_VERSION = 1;
+
 struct JournalSuperblock {
     u32 magic;
     u32 version;
@@ -75,12 +77,27 @@ bool finish_checkpoint(u64 next) {
     return true;
 }
 
+// 日志写入和回放都只能指向日志区以外的有效磁盘块。
+bool valid_target(u64 block) {
+    if (block >= drivers::virtio_blk::total_blocks()) {
+        return false;
+    }
+    if (block < g_jstart) {
+        return true;
+    }
+    return block - g_jstart >= g_jblocks;
+}
 }  // namespace
 
 bool init(u64 journal_start_block, u64 journal_num_blocks, bool format) {
     const auto total = drivers::virtio_blk::total_blocks();
-    if (journal_start_block >= total || journal_num_blocks > total - journal_start_block ||
-        journal_num_blocks < MINIOS_FS_JOURNAL_BLOCK_LIMIT + 3) {
+    if (journal_start_block >= total) {
+        return false;
+    }
+    if (journal_num_blocks > total - journal_start_block) {
+        return false;
+    }
+    if (journal_num_blocks < MINIOS_FS_JOURNAL_BLOCK_LIMIT + 3) {
         return false;
     }
     g_pending = !format;
@@ -93,7 +110,7 @@ bool init(u64 journal_start_block, u64 journal_num_blocks, bool format) {
         memset(g_scratch_blk, 0, sizeof(g_scratch_blk));
         auto* jsb = reinterpret_cast<JournalSuperblock*>(g_scratch_blk);
         jsb->magic = MINIOS_FS_JOURNAL_SUPER_MAGIC;
-        jsb->version = 1;
+        jsb->version = MINIOS_FS_JOURNAL_FORMAT_VERSION;
         jsb->seq = 1;
         jsb->start_block = g_jstart;
         jsb->num_blocks = g_jblocks;
@@ -113,8 +130,10 @@ bool init(u64 journal_start_block, u64 journal_num_blocks, bool format) {
         return false;
     }
     auto* jsb = reinterpret_cast<const JournalSuperblock*>(g_scratch_blk);
-    if (jsb->magic != MINIOS_FS_JOURNAL_SUPER_MAGIC || jsb->version != 1 || jsb->start_block != g_jstart ||
-        jsb->num_blocks != g_jblocks) {
+    if (jsb->magic != MINIOS_FS_JOURNAL_SUPER_MAGIC || jsb->version != MINIOS_FS_JOURNAL_FORMAT_VERSION) {
+        return false;
+    }
+    if (jsb->start_block != g_jstart || jsb->num_blocks != g_jblocks) {
         return false;
     }
     g_next_seq = jsb->seq;
@@ -138,8 +157,11 @@ bool log_write(u64 target_block_no, const void* data_4k) {
         return false;
     }
 
-    if (g_tx_failed || !data_4k || target_block_no >= drivers::virtio_blk::total_blocks() ||
-        (target_block_no >= g_jstart && target_block_no - g_jstart < g_jblocks)) {
+    if (g_tx_failed) {
+        g_tx_failed = true;
+        return false;
+    }
+    if (!data_4k || !valid_target(target_block_no)) {
         g_tx_failed = true;
         return false;
     }
@@ -260,14 +282,16 @@ i32 replay() {
         g_pending = false;
         return 0;
     }
-    if (hdr.magic != MINIOS_FS_JOURNAL_HEADER_MAGIC || hdr.block_count == 0 ||
-        hdr.block_count > MINIOS_FS_JOURNAL_BLOCK_LIMIT) {
+    if (hdr.magic != MINIOS_FS_JOURNAL_HEADER_MAGIC) {
+        return -1;
+    }
+    if (hdr.block_count == 0 || hdr.block_count > MINIOS_FS_JOURNAL_BLOCK_LIMIT) {
         return -1;
     }
     auto crc = calc_crc32(reinterpret_cast<const u8*>(&hdr), sizeof(hdr));
     for (u32 index = 0; index < hdr.block_count; ++index) {
         const auto target = hdr.target_blocks[index];
-        if (target >= drivers::virtio_blk::total_blocks() || (target >= g_jstart && target - g_jstart < g_jblocks)) {
+        if (!valid_target(target)) {
             return -1;
         }
         if (!drivers::virtio_blk::read_block(g_jstart + 2 + index, g_tx_bufs[index])) {

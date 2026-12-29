@@ -654,13 +654,18 @@ Superblock* create_minifs(bool format_if_needed) {
                 return nullptr;
             }
         }
-        if (!format_if_needed || !format_disk()) {
+        if (!format_if_needed) {
+            return nullptr;
+        }
+        if (!format_disk()) {
             return nullptr;
         }
     } else {
         if (g_sb_disk.journal_start != MINIOS_FS_MINIFS_JOURNAL_BLOCK ||
-            g_sb_disk.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS ||
-            !journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, false)) {
+            g_sb_disk.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS) {
+            return nullptr;
+        }
+        if (!journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, false)) {
             return nullptr;
         }
         const auto replayed = journal::replay();

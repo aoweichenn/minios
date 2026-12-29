@@ -34,6 +34,9 @@ def exercise(command):
             commands = b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\rpoweroff\r"
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
             output.extend(tail)
+            prompt = output.index(b"root@minios")
+            if b"[timer] tick #" in output[prompt:]:
+                raise RuntimeError("时钟中断日志侵入 Shell 会话")
             if not re.search(rb"\nq;ok\r*\n", output) or b"invalid command" not in output:
                 raise RuntimeError("分号引号或缺失重定向目标检查失败")
             if not re.search(rb"\nlong-ok\r*\n", output):

@@ -4,6 +4,7 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <net/detail/dns.hpp>
 #include <net/net.hpp>
@@ -120,32 +121,25 @@ bool dns_query_server(const char* hostname, u32 dns_server_ip, u32& out_ip, u64 
     query[pos++] = 0;
     query[pos++] = 1;
 
-    fs::File* sock = sock_create(MINIOS_NET_SOCKET_DGRAM_TYPE);
+    lib::ScopedOwner<fs::File, sock_close> sock(sock_create(MINIOS_NET_SOCKET_DGRAM_TYPE));
     if (!sock) {
         return false;
     }
-
-    if (sock_sendto(sock, query, pos, SockAddr{dns_server_ip, MINIOS_NET_DNS_SERVER_PORT}) != static_cast<isize>(pos)) {
-        sock_close(sock);
+    const auto sent = sock_sendto(sock.get(), query, pos, SockAddr{dns_server_ip, MINIOS_NET_DNS_SERVER_PORT});
+    if (sent != static_cast<isize>(pos)) {
         return false;
     }
 
-    auto* resp = new u8[MINIOS_NET_DNS_REPLY_BYTES];
-    if (!resp) {
-        sock_close(sock);
-        return false;
-    }
+    u8 reply[MINIOS_NET_DNS_REPLY_BYTES];
     SockAddr from{};
-    isize n = sock_recvfrom_timeout(sock, resp, MINIOS_NET_DNS_REPLY_BYTES, &from, timeout_ticks);
-    sock_close(sock);
-
-    bool found = false;
-    const auto source_matches = from.ip == dns_server_ip && from.port == MINIOS_NET_DNS_SERVER_PORT;
-    if (n > 0 && source_matches) {
-        found = dns::read_address(resp, static_cast<usize>(n), txid, out_ip);
+    const auto count = sock_recvfrom_timeout(sock.get(), reply, sizeof(reply), &from, timeout_ticks);
+    if (count <= 0) {
+        return false;
     }
-    delete[] resp;
-    return found;
+    if (from.ip != dns_server_ip || from.port != MINIOS_NET_DNS_SERVER_PORT) {
+        return false;
+    }
+    return dns::read_address(reply, static_cast<usize>(count), txid, out_ip);
 }
 
 }  // namespace

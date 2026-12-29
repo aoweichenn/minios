@@ -20,18 +20,7 @@
 #include <tests/memory.hpp>
 
 namespace {
-mm::dtb::ParseResult discover_hardware(paddr_t dtb_pa) {
-    const auto limit = arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT;
-    if (dtb_pa == 0 || dtb_pa >= limit) {
-        KPANIC("DTB address outside direct map: 0x%lx", dtb_pa);
-    }
-    // 启动时固件保证 DTB 可读，窗口上界只能约束可寻址范围。
-    const auto* data = arch::direct_ptr<const u8>(dtb_pa);
-    const auto result = mm::dtb::parse({data, limit - dtb_pa, dtb_pa});
-    if (result.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
-        KPANIC("DTB at 0x%lx: %s", dtb_pa, mm::dtb::error_message(result.error));
-    }
-
+void print_hardware(paddr_t dtb_pa, const mm::dtb::ParseResult& result) {
     const auto& header = result.header;
     const auto& ram = result.memory.ram;
     const auto bytes = ram.size_bytes();
@@ -40,6 +29,21 @@ mm::dtb::ParseResult discover_hardware(paddr_t dtb_pa) {
                  header.version);
     lib::kprintf("[mm] DTB parsed: RAM=[0x%016lx, +0x%lx (%lu MiB)], CPUs=%u\n", ram.ranges[0].start, bytes,
                  bytes / lib::MINIOS_LIB_SIZE_MIB_BYTES, result.cpu_count);
+}
+
+mm::dtb::ParseResult discover_hardware(paddr_t dtb_pa) {
+    const auto limit = arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT;
+    if (dtb_pa == 0 || dtb_pa >= limit) {
+        KPANIC("DTB address outside direct map: %lx", dtb_pa);
+    }
+    // 启动时固件保证 DTB 可读，窗口上界只能约束可寻址范围。
+    const auto* data = arch::direct_ptr<const u8>(dtb_pa);
+    const auto result = mm::dtb::parse({data, limit - dtb_pa, dtb_pa});
+    if (result.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
+        KPANIC("DTB at %lx: %s", dtb_pa, mm::dtb::error_message(result.error));
+    }
+
+    print_hardware(dtb_pa, result);
     return result;
 }
 }  // namespace
@@ -49,14 +53,20 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 
     drivers::plic::init_global();
     drivers::plic::init_hart(hartid);
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     const auto previous_vector = arch::read_stvec();
+#endif
     arch::trap::init();
     arch::timer::init();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_interrupts(previous_vector);
+#endif
 
     const auto hardware = discover_hardware(dtb_pa);
     mm::init(hardware.memory);
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_memory();
+#endif
 
     arch::smp::init(hardware.cpu_count, hartid);
     arch::smp::run_selftests();

@@ -96,6 +96,7 @@ CXX_SRCS := \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/io/io_uring.cpp \
 	kernel/src/bpf/minibpf.cpp \
+	shared/src/command.cpp \
 	shared/src/path.cpp \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/boot.cpp \

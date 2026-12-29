@@ -54,6 +54,7 @@ CXX_SRCS := \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/drivers/plic.cpp \
 	kernel/src/lib/string.cpp \
+	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
 	kernel/src/init/boot.cpp \

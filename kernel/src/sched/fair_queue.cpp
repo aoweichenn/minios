@@ -19,7 +19,9 @@ void FairQueue::enqueue(Task* task) {
     if (task->vruntime < this->min_vruntime_) {
         task->vruntime = this->min_vruntime_;
     }
-    task->vdeadline = task->vruntime + virtual_delta(task->slice_ticks, task->weight);
+    const auto delta = virtual_delta(task->slice_ticks, task->weight);
+    const auto available = UINT64_MAX - task->vruntime;
+    task->vdeadline = delta > available ? UINT64_MAX : task->vruntime + delta;
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     this->runnable_.push_back(&task->rq_link);
     this->count_.fetch_add(1, MINIOS_SCHED_LOAD_HINT_ORDER);
@@ -77,6 +79,9 @@ Task* FairQueue::pick_next() {
         }
     }
     // limit 不小于 minimum，非空队列至少有一个候选。相同截止时间保留先入队者。
+    if (!best) {
+        return nullptr;
+    }
     return this->detach(best);
 }
 }  // namespace sched::detail

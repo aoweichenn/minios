@@ -1508,10 +1508,13 @@ isize sock_recv(fs::File* sock_file, void* buf, usize len) {
         return 0;
     }
 
-    sched::sleep_until(s->poll_wq, [&]() {
+    const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
         sync::IrqLockGuard g(s->lock);
         return s->rx->size() > 0 || s->peer_closed;
     });
+    if (!ready) {
+        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+    }
 
     return read_stream(*s, buf, len, false);
 }
@@ -1586,10 +1589,13 @@ isize sock_recvfrom(fs::File* sock_file, void* buf, usize len, SockAddr* out_src
     }
     auto* s = static_cast<Socket*>(sock_file->priv);
 
-    sched::sleep_until(s->poll_wq, [&]() {
+    const auto ready = sched::wait_for_io(s->poll_wq, [&]() {
         sync::IrqLockGuard g(s->lock);
         return !s->udp_rx_queue.empty();
     });
+    if (!ready) {
+        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+    }
 
     SkBuff* skb = nullptr;
     {

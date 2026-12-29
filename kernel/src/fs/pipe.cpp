@@ -53,10 +53,13 @@ isize pipe_read(File* f, void* buf, usize len) {
     if (len == 0) {
         return 0;
     }
-    sched::sleep_until(p->poll_wq, [&]() {
+    const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
         sync::IrqLockGuard g(p->lock);
         return p->count > 0 || p->writers == 0;
     });
+    if (!ready) {
+        return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+    }
 
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
@@ -85,10 +88,13 @@ isize pipe_write(File* f, const void* buf, usize len) {
     const auto required = len <= MINIOS_FS_PIPE_ATOMIC_BYTES ? len : 1;
     usize written = 0;
     while (written < len) {
-        sched::sleep_until(p->poll_wq, [&]() {
+        const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
             sync::IrqLockGuard g(p->lock);
             return MINIOS_FS_PIPE_BUFFER_BYTES - p->count >= required || p->readers == 0;
         });
+        if (!ready) {
+            return written ? static_cast<isize>(written) : sched::MINIOS_SCHED_IO_CANCELED_ERROR;
+        }
 
         bool broken = false;
         usize chunk = 0;

@@ -58,7 +58,124 @@ static void test_ring_limits() {
     lib::kprintf("[limits] SQ 32768 CQ 65536 + backpressure: PASS\n");
 }
 
+namespace {
+constexpr u32 MINIOS_TEST_RING_PARTICIPANT_COUNT = 3;
+constexpr u32 MINIOS_TEST_RING_BATCH_SIZE = 64;
+constexpr u32 MINIOS_TEST_RING_REQUEST_COUNT = MINIOS_TEST_RING_PARTICIPANT_COUNT * MINIOS_TEST_RING_BATCH_SIZE;
+
+struct ParallelOperations {
+    IoUring* ring;
+    lib::Atomic<u32> next{0};
+    lib::Atomic<u32> seen[MINIOS_TEST_RING_REQUEST_COUNT]{};
+};
+
+void produce(void* context) {
+    auto& test = *static_cast<ParallelOperations*>(context);
+    for (u32 i = 0; i < MINIOS_TEST_RING_BATCH_SIZE; ++i) {
+        Sqe request{};
+        request.user_data = test.next.fetch_add(1);
+        for (;;) {
+            const auto queued = test.ring->submit_sqe(request);
+            if (queued) {
+                break;
+            }
+            sched::yield();
+        }
+    }
+}
+
+void consume(void* context) {
+    auto& test = *static_cast<ParallelOperations*>(context);
+    for (u32 i = 0; i < MINIOS_TEST_RING_BATCH_SIZE; ++i) {
+        Cqe result{};
+        for (;;) {
+            uring_enter(test.ring);
+            const auto got = test.ring->peek_cqe(result);
+            if (got) {
+                break;
+            }
+            sched::yield();
+        }
+        KASSERT(result.user_data < MINIOS_TEST_RING_REQUEST_COUNT && !result.res, "invalid completion");
+        const auto previous = test.seen[result.user_data].fetch_add(1);
+        KASSERT(!previous, "duplicate completion");
+    }
+}
+
+void test_parallel_ring(u32 flags) {
+    ParallelOperations test{uring_setup(flags, 8)};
+    KASSERT(test.ring, "parallel ring");
+    u32 ids[MINIOS_TEST_RING_PARTICIPANT_COUNT * 2]{};
+    for (u32 i = 0; i < MINIOS_TEST_RING_PARTICIPANT_COUNT; ++i) {
+        auto* const producer = sched::kthread_create("producer", produce, &test);
+        auto* const consumer = sched::kthread_create("consumer", consume, &test);
+        KASSERT(producer && consumer, "ring participants");
+        ids[i * 2] = producer->pid;
+        ids[i * 2 + 1] = consumer->pid;
+    }
+    for (const auto pid : ids) {
+        const auto status = sched::wait_pid(pid);
+        KASSERT(!status, "ring worker failed");
+    }
+    for (const auto& count : test.seen) {
+        KASSERT(count.load() == 1, "missing completion");
+    }
+    uring_destroy(test.ring);
+}
+void wait_for_blocked_io(IoUring& ring) {
+    for (;;) {
+        {
+            sync::IrqLockGuard guard(ring.lock);
+            if (ring.executor) {
+                sync::IrqLockGuard state(ring.executor->state_lock);
+                if (ring.executor->state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
+                    return;
+                }
+            }
+        }
+        sched::yield();
+    }
+}
+
+void test_ring_cancel() {
+    auto* const ring = uring_setup(MINIOS_IO_URING_SQPOLL_MASK, 4);
+    fs::File* reader = nullptr;
+    fs::File* writer = nullptr;
+    const auto opened = fs::create_pipe(reader, writer);
+    KASSERT(opened && ring, "cancel pipe");
+    BufferRef data(1);
+    const Sqe blocked{MINIOS_IO_URING_READ_OP, 0, reader, data.data(), 1, MINIOS_IO_URING_CURRENT_OFFSET, 1, 0, data};
+    Sqe requests[]{blocked, {.flags = MINIOS_IO_URING_LINK_MASK, .user_data = 2}, {.user_data = 3}};
+    const auto queued = ring->submit_batch(requests, 3);
+    KASSERT(queued, "queue cancel sequence");
+    wait_for_blocked_io(*ring);
+    const auto later = uring_cancel(ring, 2);
+    const auto active = uring_cancel(ring, 1);
+    KASSERT(later && active, "cancel pending and active");
+    uring_enter(ring, 3);
+    for (u64 id = 1; id <= 3; ++id) {
+        Cqe result{};
+        const auto got = ring->peek_cqe(result);
+        KASSERT(got && result.user_data == id, "cancel completion order");
+        KASSERT(result.res == MINIOS_IO_URING_CANCELED_ERROR, "cancel completion code");
+    }
+    const auto missing = uring_cancel(ring, 1);
+    KASSERT(!missing, "canceled completed request");
+    const auto again = ring->submit_sqe(blocked);
+    KASSERT(again, "resubmit after cancellation");
+    wait_for_blocked_io(*ring);
+    uring_destroy(ring);
+    KASSERT(reader->refcount.load() == 1, "destroy leaked blocked file");
+    fs::close(reader);
+    fs::close(writer);
+}
+}  // namespace
+
 void check_io() {
+    test_parallel_ring(0);
+    test_parallel_ring(MINIOS_IO_URING_SQPOLL_MASK);
+    test_ring_cancel();
+    lib::kprintf("[phase9] io_uring MPMC + blocked cancel + destroy: PASS\n");
     test_ring_limits();
     lib::kprintf("\n------------------------------------------------------------\n");
     lib::kprintf("[phase9] Running io_uring (SQ/CQ + IO_LINK + SQPOLL) Tests\n");
@@ -118,7 +235,7 @@ void check_io() {
         uring_destroy(ring);
         KASSERT(f->refcount.load() == 1, "destroy retained pending file");
         fs::close(f);
-        lib::kprintf("[phase9] io_uring lock-free SQ/CQ batch & IOSQE_IO_LINK: PASS\n");
+        lib::kprintf("[phase9] io_uring SQ/CQ batch & IOSQE_IO_LINK: PASS\n");
     }
 
     // --- Test 2: IORING_SETUP_SQPOLL (Zero-Syscall Asynchronous I/O via kernel

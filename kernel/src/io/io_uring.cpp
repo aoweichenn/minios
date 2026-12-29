@@ -69,9 +69,8 @@ bool BufferRef::covers(const void* address, usize bytes) const {
 namespace {
 
 void push_cqe(IoUring* ring, u64 user_data, i64 res, u32 flags = 0) {
-    u32 tail = ring->cq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    ring->cqes[tail & (ring->cq_entries - 1)] = Cqe{user_data, res, flags};
-    ring->cq_tail.store(tail + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    ring->cqes[ring->cq_tail & (ring->cq_entries - 1)] = Cqe{user_data, res, flags};
+    ++ring->cq_tail;
 }
 
 i64 transfer(const Sqe& sqe, void* buffer, usize bytes) {
@@ -86,7 +85,7 @@ i64 execute_sqe(IoUring* ring, const Sqe& sqe) {
     if (sqe.opcode == MINIOS_IO_URING_NOP_OP) {
         return 0;
     }
-    if (!sqe.file) {
+    if (!sqe.file || !sqe.file->inode) {
         return -1;
     }
     if (sqe.opcode == MINIOS_IO_URING_FSYNC_OP) {
@@ -129,43 +128,71 @@ i64 execute_sqe(IoUring* ring, const Sqe& sqe) {
     return result;
 }
 
+PendingRequest& pending(IoUring& ring, u32 index) {
+    return ring.sqes[index & (ring.sq_entries - 1)];
+}
+
+bool claim(IoUring& ring, Sqe*& request, bool& canceled) {
+    sync::IrqLockGuard guard(ring.lock);
+    if (ring.executor || ring.sqpoll_stop.load()) {
+        return false;
+    }
+    if (ring.sq_head == ring.sq_tail || ring.cq_tail - ring.cq_head >= ring.cq_entries) {
+        return false;
+    }
+    auto& slot = pending(ring, ring.sq_head);
+    request = &slot.request;
+    canceled = ring.cancel_chain || slot.canceled;
+    ring.executor = sched::current();
+    if (!canceled && request->file) {
+        const auto* const inode = request->file->inode;
+        ring.interruptible = inode && inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    }
+    return true;
+}
+
+void complete(IoUring& ring, Sqe& request, i64 result) {
+    {
+        sync::IrqLockGuard guard(ring.lock);
+        ring.interruptible = false;
+        ring.executor->io_canceled.store(false);
+    }
+    fs::file_put(request.file);
+    request.owner = BufferRef{};
+    sync::IrqLockGuard guard(ring.lock);
+    ring.cancel_chain = (request.flags & MINIOS_IO_URING_LINK_MASK) && result < 0;
+    push_cqe(&ring, request.user_data, result);
+    ++ring.sq_head;
+    ring.executor = nullptr;
+}
+
 u32 process_sq(IoUring* ring) {
     u32 processed = 0;
-    auto& cancel_chain = ring->cancel_chain;
-
-    for (;;) {
-        u32 head = ring->sq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        u32 tail = ring->sq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        // 单一执行者先确认 CQ 有空间，满时不消耗 SQE，也不阻塞同一线程收割。
-        const auto pending = ring->cq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) -
-                             ring->cq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (head == tail || pending >= ring->cq_entries) {
+    // 每轮最多运行一个环的容量，持续提交时仍给同步调用者返回的机会。
+    while (processed < ring->sq_entries) {
+        Sqe* request = nullptr;
+        bool canceled = false;
+        const auto claimed = claim(*ring, request, canceled);
+        if (!claimed) {
             break;
         }
-
-        auto& sqe = ring->sqes[head & (ring->sq_entries - 1)];
-
-        auto res = MINIOS_IO_URING_CANCELED_ERROR;
-        if (!cancel_chain) {
-            res = execute_sqe(ring, sqe);
+        auto result = MINIOS_IO_URING_CANCELED_ERROR;
+        if (!canceled) {
+            result = execute_sqe(ring, *request);
         }
-        const auto flags = sqe.flags;
-        fs::file_put(sqe.file);
-        sqe.owner = BufferRef{};
-        push_cqe(ring, sqe.user_data, res);
-        // 完成项先发布，之后才归还 SQ 槽。注册线程看到 SQ 为空时，执行者已不再借用原表。
-        ring->sq_head.store(head + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        complete(*ring, *request, result);
         ++processed;
-
-        if (flags & MINIOS_IO_URING_LINK_MASK) {
-            if (res < 0) {
-                cancel_chain = true;
-            }
-        } else {
-            cancel_chain = false;
-        }
     }
     return processed;
+}
+
+bool interrupt_locked(IoUring& ring) {
+    if (!ring.interruptible) {
+        return false;
+    }
+    ring.executor->io_canceled.store(true);
+    sched::wake_up_task(ring.executor);
+    return true;
 }
 
 void sqpoll_worker(void* arg) {
@@ -180,45 +207,60 @@ void sqpoll_worker(void* arg) {
 
 }  // namespace
 
-bool IoUring::submit_sqe(const Sqe& sqe) {
-    u32 tail = this->sq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    u32 head = this->sq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (tail - head >= this->sq_entries) {
-        return false;  // SQ full
-    }
+static bool valid_request(const Sqe& sqe, bool background) {
     const auto ordinary = sqe.opcode == MINIOS_IO_URING_READ_OP || sqe.opcode == MINIOS_IO_URING_WRITE_OP;
     if (ordinary && sqe.len) {
-        const auto needs_owner = this->sqpoll_enabled || sqe.owner.data();
+        const auto needs_owner = background || sqe.owner.data();
         if (needs_owner && !sqe.owner.covers(sqe.buf, sqe.len)) {
             return false;
         }
     }
-    fs::file_get(sqe.file);
-    this->sqes[tail & (this->sq_entries - 1)] = sqe;
-    this->sq_tail.store(tail + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return true;
+}
+
+bool IoUring::submit_batch(const Sqe* requests, u32 count) {
+    if (!requests || !count) {
+        return false;
+    }
+    sync::IrqLockGuard guard(this->lock);
+    if (count > this->sq_entries - (this->sq_tail - this->sq_head)) {
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        if (!valid_request(requests[i], this->sqpoll_enabled)) {
+            return false;
+        }
+    }
+    for (u32 i = 0; i < count; ++i) {
+        fs::file_get(requests[i].file);
+        pending(*this, this->sq_tail) = {requests[i], false};
+        ++this->sq_tail;
+    }
+    return true;
+}
+
+bool IoUring::submit_sqe(const Sqe& sqe) {
+    return this->submit_batch(&sqe, 1);
 }
 
 bool IoUring::peek_cqe(Cqe& out) {
-    u32 head = this->cq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    u32 tail = this->cq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (head == tail) {
+    sync::IrqLockGuard guard(this->lock);
+    if (this->cq_head == this->cq_tail) {
         return false;
     }
-    out = this->cqes[head & (this->cq_entries - 1)];
-    this->cq_head.store(head + 1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    out = this->cqes[this->cq_head & (this->cq_entries - 1)];
+    ++this->cq_head;
     return true;
 }
 
-u32 IoUring::cq_ready() const {
-    return this->cq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) -
-           this->cq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+u32 IoUring::cq_ready() {
+    sync::IrqLockGuard guard(this->lock);
+    return this->cq_tail - this->cq_head;
 }
 
 IoUring::~IoUring() {
-    const auto tail = this->sq_tail.load();
-    for (auto at = this->sq_head.load(); at != tail; ++at) {
-        fs::file_put(this->sqes[at & (this->sq_entries - 1)].file);
+    for (auto at = this->sq_head; at != this->sq_tail; ++at) {
+        fs::file_put(pending(*this, at).request.file);
     }
     delete[] this->sqes;
     delete[] this->cqes;
@@ -238,7 +280,7 @@ IoUring* uring_setup(u32 flags, u32 entries) {
     }
     ring->sq_entries = depth;
     ring->cq_entries = depth * MINIOS_IO_URING_COMPLETION_RATIO;
-    ring->sqes = new Sqe[ring->sq_entries];
+    ring->sqes = new PendingRequest[ring->sq_entries];
     ring->cqes = new Cqe[ring->cq_entries];
     if (!ring->sqes || !ring->cqes) {
         delete ring;
@@ -289,12 +331,8 @@ bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count)
     if (!ring) {
         return false;
     }
-    const auto completed = ring->sq_head.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    const auto submitted = ring->sq_tail.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    if (completed != submitted) {
-        return false;
-    }
-    if (ring->cq_ready() != 0) {
+    sync::IrqLockGuard guard(ring->lock);
+    if (ring->sq_head != ring->sq_tail || ring->cq_head != ring->cq_tail) {
         return false;
     }
     return ring->buffers.replace(bufs, count, ring->sqpoll_enabled);
@@ -307,16 +345,36 @@ u32 uring_enter(IoUring* ring, u32 min_complete) {
     if (!ring->sqpoll_enabled) {
         return process_sq(ring);
     }
-    // SPSC: each submitted SQE produces exactly one CQE, including errors.
-    // Unsigned subtraction includes in-flight requests across counter wrap.
-    const auto outstanding = ring->sq_tail.load() - ring->cq_head.load();
-    if (min_complete > outstanding) {
-        return 0;
-    }
-    while (ring->cq_ready() < min_complete) {
+    while (min_complete) {
+        {
+            sync::IrqLockGuard guard(ring->lock);
+            const auto outstanding = ring->sq_tail - ring->cq_head;
+            if (min_complete > outstanding || ring->cq_tail - ring->cq_head >= min_complete) {
+                break;
+            }
+        }
         sched::yield();
     }
     return 0;
+}
+
+bool uring_cancel(IoUring* ring, u64 user_data) {
+    if (!ring) {
+        return false;
+    }
+    sync::IrqLockGuard guard(ring->lock);
+    for (auto at = ring->sq_head; at != ring->sq_tail; ++at) {
+        auto& slot = pending(*ring, at);
+        if (slot.request.user_data != user_data) {
+            continue;
+        }
+        if (at == ring->sq_head && ring->executor) {
+            return interrupt_locked(*ring);
+        }
+        slot.canceled = true;
+        return true;
+    }
+    return false;
 }
 
 void uring_destroy(IoUring* ring) {
@@ -324,8 +382,13 @@ void uring_destroy(IoUring* ring) {
         return;
     }
     if (ring->sqpoll_enabled) {
-        ring->sqpoll_stop.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        sched::wait_pid(ring->sqpoll_pid);
+        {
+            sync::IrqLockGuard guard(ring->lock);
+            ring->sqpoll_stop.store(true);
+            interrupt_locked(*ring);
+        }
+        const auto reaped = sched::wait_pid(ring->sqpoll_pid);
+        KASSERT(!reaped, "SQPOLL creator must join worker before freeing queue");
     }
     delete ring;
 }

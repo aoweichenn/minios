@@ -4,11 +4,12 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/types.hpp>
+#include <sched/sched.hpp>
 
 namespace io {
 
 // 链式请求因前序失败被取消时，完成项的 res 返回此值。
-constexpr i64 MINIOS_IO_URING_CANCELED_ERROR = -125;
+constexpr i64 MINIOS_IO_URING_CANCELED_ERROR = sched::MINIOS_SCHED_IO_CANCELED_ERROR;
 
 // io_uring opcodes (analogous to Linux include/uapi/linux/io_uring.h)
 constexpr u8 MINIOS_IO_URING_NOP_OP = 0;
@@ -94,20 +95,27 @@ struct Cqe {
     u32 flags = 0;
 };
 
-// Shared lock-free SPSC Submission & Completion Rings (cache-line separated
-// head/tail)
+struct PendingRequest {
+    Sqe request;
+    bool canceled = false;
+};
+
+// 每个环可有多个提交者和收割者。只在领取请求和发布结果时持锁，执行阶段允许阻塞。
 struct IoUring {
-    alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) lib::Atomic<u32> sq_head{0};
-    alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) lib::Atomic<u32> sq_tail{0};
-    alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) lib::Atomic<u32> cq_head{0};
-    alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) lib::Atomic<u32> cq_tail{0};
+    sync::IrqSpinLock lock;
+    u32 sq_head = 0;
+    u32 sq_tail = 0;
+    u32 cq_head = 0;
+    u32 cq_tail = 0;
+    sched::Task* executor = nullptr;
+    bool interruptible = false;
 
     IoUring() = default;
     IoUring(const IoUring&) = delete;
     IoUring& operator=(const IoUring&) = delete;
     ~IoUring();
 
-    Sqe* sqes = nullptr;
+    PendingRequest* sqes = nullptr;
     Cqe* cqes = nullptr;
     u32 sq_entries = 0;
     u32 cq_entries = 0;
@@ -118,26 +126,27 @@ struct IoUring {
     lib::Atomic<bool> sqpoll_stop{false};
     u32 sqpoll_pid = 0;
 
-    // Producer side (user/caller): push an SQE into SQ ring with Release
-    // ordering
+    // 批量提交连续占槽，全部成功或完全失败。持锁 O(count)，不分配。
+    bool submit_batch(const Sqe* requests, u32 count);
     bool submit_sqe(const Sqe& sqe);
-
-    // Consumer side (user/caller): pop a completed CQE from CQ ring with
-    // Acquire ordering
+    // 每个完成项只交给一个调用者。空队列返回 false，不修改 out。
     bool peek_cqe(Cqe& out);
-    u32 cq_ready() const;
+    u32 cq_ready();
 };
 
 // 深度在 1 到 32768 之间，向上取整到二次幂。分配失败返回空指针。
-// 仅支持单生产者和单消费者。调用方停止提交后通过 uring_destroy 释放。
+// 所有调用者退出后由创建者调用 uring_destroy，关闭时取消阻塞中的流请求。
 IoUring* uring_setup(u32 flags = 0, u32 entries = MINIOS_IO_URING_DEFAULT_ENTRIES);
-// 仅允许唯一提交者调用。存在待执行、在途或未收割请求时返回 false，不更换旧表。
+// 与提交和收割互斥。存在待执行、在途或未收割请求时返回 false，不更换旧表。
 // SQPOLL 必须传入覆盖整个区间的 owner。同步模式允许借用，须保留到最后一次使用。
 bool uring_register_buffers(IoUring* ring, const FixedBuffer* bufs, usize count);
 // 提交成功即持有文件引用。SQPOLL 只接受有所有者的数据，普通同步请求可借用至执行结束。
-// SQPOLL 模式由唯一提交者等待，要求的完成数超过未收割的提交数时直接返回 0。
+// SQPOLL 等待当前可收割数达标，其他消费者取走结果导致数量不足时提前返回 0。
 // 同步模式返回实际处理数。完成队列满时保留未处理提交，由调用方收割后重试。
 u32 uring_enter(IoUring* ring, u32 min_complete = 0);
+// O(深度) 查找第一个同标识的未完成请求。排队中必取消，流等待可中断。
+// 已经传输的字节按实际数量完成。普通文件 I/O 开始后或标识不存在时返回 false。
+[[nodiscard]] bool uring_cancel(IoUring* ring, u64 user_data);
 void uring_destroy(IoUring* ring);
 
 }  // namespace io

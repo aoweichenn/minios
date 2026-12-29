@@ -109,7 +109,8 @@ struct Task {
     u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }
     proc::MountNamespace* mnt_ns = nullptr;
     proc::Cgroup* cgroup = nullptr;
-    i32 oom_score_adj = 0;  // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    lib::Atomic<bool> io_canceled{false};  // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};
 
     // Intrusive list links

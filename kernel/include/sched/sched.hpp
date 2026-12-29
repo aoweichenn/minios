@@ -61,6 +61,16 @@ inline void sleep_until(WaitQueueHead& wq, Pred pred) {
     }
 }
 
+constexpr isize MINIOS_SCHED_IO_CANCELED_ERROR = -125;
+
+// 请求发起者先置位，再唤醒执行任务。入队后的第二次检查覆盖取消和阻塞的竞争窗口。
+template<typename Pred>
+[[nodiscard]] bool wait_for_io(WaitQueueHead& queue, Pred ready) {
+    auto* const task = current();
+    sleep_until(queue, [&] { return task->io_canceled.load() || ready(); });
+    return !task->io_canceled.load();
+}
+
 // Wait for a specific child/thread PID to reach Zombie state and reap its
 // stack/Task
 i32 wait_pid(u32 pid);

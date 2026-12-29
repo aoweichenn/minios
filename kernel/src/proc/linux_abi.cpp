@@ -55,6 +55,10 @@ constexpr i64 MINIOS_PROC_LINUX_EINVAL_CODE = -22;
 constexpr i64 MINIOS_PROC_LINUX_ENOSYS_CODE = -38;
 constexpr i64 MINIOS_PROC_LINUX_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
+constexpr u64 MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS = 0x22;
+constexpr u64 MINIOS_PROC_LINUX_READ_WRITE_MASK = 3;
+constexpr i32 MINIOS_PROC_LINUX_STDOUT_FD = 1;
+constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = 65536;
 constexpr usize MINIOS_PROC_LINUX_DIRENT_LIMIT = 64;
 
@@ -83,7 +87,7 @@ struct Stat {
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
 i64 output(i32 fd, vaddr_t address, usize bytes) {
-    if (fd != 1 && fd != 2) {
+    if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
@@ -288,7 +292,11 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return by_path(*task->fd_table, b, c, 0, false);
         }
         case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
-            return task->fd_table && task->fd_table->close(fd) ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
+            if (!task->fd_table) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto closed = task->fd_table->close(fd);
+            return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
         }
         case MINIOS_PROC_LINUX_GETDENTS64_NUMBER: {
             return read_directory(lookup(a), b, c);
@@ -303,7 +311,10 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return output_vec(fd, b, c);
         }
         case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
-            if ((fd != 1 && fd != 2) || c) {
+            if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (c) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
             return file_read(lookup(b), 0, d, true);
@@ -352,10 +363,14 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return static_cast<i64>(mm::mm_brk(task->mm, a));
         }
         case MINIOS_PROC_LINUX_MUNMAP_NUMBER: {
-            return mm::mm_munmap(task->mm, a, b) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+            const auto unmapped = mm::mm_munmap(task->mm, a, b);
+            return unmapped ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
         }
         case MINIOS_PROC_LINUX_MMAP_NUMBER: {
-            if (d != 0x22 || c > 3 || !c) {
+            if (d != MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (!c || c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
             const auto va = mm::mm_mmap_anon(task->mm, a, b, static_cast<u32>(c));

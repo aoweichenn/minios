@@ -325,6 +325,57 @@ void* fork_worker(void*) {
     }
     return nullptr;
 }
+constexpr size_t MINIOS_LAB_SPREAD_WORKERS_COUNT = 16;
+constexpr size_t MINIOS_LAB_SPREAD_YIELDS_COUNT = 256;
+int32_t spread_worker(int32_t gate) {
+    char token = 0;
+    const auto read_count = read(gate, &token, 1);
+    if (read_count != 1) {
+        return 1;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_SPREAD_YIELDS_COUNT; ++i) {
+        const auto rc = sched_yield();
+        if (rc) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+int32_t spread() {
+    int32_t gate[2];
+    const auto created = pipe(gate);
+    if (created) {
+        return 1;
+    }
+    pid_t children[MINIOS_LAB_SPREAD_WORKERS_COUNT];
+    for (auto& pid : children) {
+        pid = fork();
+        if (pid < 0) {
+            return 2;
+        }
+        if (!pid) {
+            close(gate[1]);
+            _exit(spread_worker(gate[0]));
+        }
+    }
+    close(gate[0]);
+    char tokens[MINIOS_LAB_SPREAD_WORKERS_COUNT]{};
+    const auto sent = write(gate[1], tokens, sizeof(tokens));
+    close(gate[1]);
+    if (sent != sizeof(tokens)) {
+        return 3;
+    }
+    for (const auto pid : children) {
+        int32_t status = 0;
+        const auto reaped = waitpid(pid, &status, 0);
+        if (reaped != pid || status) {
+            return 4;
+        }
+    }
+    return report("spread-ok\n");
+}
+
 int32_t threadfork() {
     pthread_t thread{};
     const auto made = pthread_create(&thread, nullptr, fork_worker, nullptr);
@@ -366,6 +417,9 @@ int32_t execute(bool worker) {
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
+    if (!strcmp(argv[1], "spread")) {
+        return spread();
+    }
     if (!strcmp(argv[1], "threadfork")) {
         return threadfork();
     }

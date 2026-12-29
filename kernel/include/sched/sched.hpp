@@ -46,6 +46,17 @@ void terminate_group(i32 status);
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
 void enqueue_task(Task* task, i32 preferred_cpu = -1);
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+struct YieldSample {
+    u64 calls;
+    u64 cpus;
+    u64 peak;
+    u64 steals;
+    u64 attempts;
+};
+// 每核独立计数，只在 Linux 对照用例之间合并并清零。
+[[nodiscard]] YieldSample take_yield_sample();
+#endif
 // Core scheduling operations
 void yield();
 void sleep_ticks(u64 ticks);

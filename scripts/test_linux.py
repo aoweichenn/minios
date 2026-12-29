@@ -35,6 +35,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("execleader","/musl execleader","exec-ok",0),
     ("execworker","/musl execworker","exec-ok",0),
     ("threadfork","/musl threadfork","threadfork-ok",0),
+    ("spread", "/musl spread", "spread-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c 'exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && test ! -s /tmp/err && /bin/cat /tmp/count'", "2", 0),
 )
@@ -111,6 +112,10 @@ def boot(command, log, cpus=None):
         raise RuntimeError(f"内核异常，见 {log}")
     if cpus is not None:
         check_pipe_samples(text, log)
+        spread = re.search(r"^\[sched-perf\] spread calls=(\d+) cpus=(\d+) peak=(\d+)", text, re.M)
+        if not spread or int(spread[1]) != 16 * 256:
+            raise RuntimeError(f"调度操作计数错误，见 {log}")
+        print(spread[0])
     values = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
     return [(name, data, int(status)) for name, data, status in values]
 

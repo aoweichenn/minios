@@ -29,6 +29,7 @@ namespace {
 template<usize Count>
 void execute(const char* name, const u8* first, const u8* end, const char* const (&args)[Count], i32 expected) {
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    (void)sched::take_yield_sample();
     (void)net::take_lookup_sample();
     (void)fs::take_pipe_sample();
     (void)linux_abi::take_pipe_usage();
@@ -49,6 +50,11 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
     KASSERT(code == expected, "Linux process exit");
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     const auto elapsed = arch::read_time() - begin;
+    const auto distribution = sched::take_yield_sample();
+    if (distribution.calls) {
+        lib::kprintf("[sched-perf] %s calls=%lu cpus=%lu peak=%lu steals=%lu attempts=%lu\n", name, distribution.calls,
+                     distribution.cpus, distribution.peak, distribution.steals, distribution.attempts);
+    }
     const auto lookup = net::take_lookup_sample();
     if (lookup.searches) {
         lib::kprintf("[socket-perf] %s searches=%lu probes=%lu contended=%lu buckets=%lu bytes=%lu\n", name,
@@ -95,9 +101,9 @@ void check_linux_abi() {
     execute("echo", _binary_linux_busybox_start, _binary_linux_busybox_end, echo, 0);
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
-    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes",  "faults",     "short",      "bulk",      "records",
-                                                         "http",   "routes",     "rename",     "signals",   "jobs",
-                                                         "orphan", "execleader", "execworker", "threadfork"};
+    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes",  "faults",     "short",      "bulk",       "records",
+                                                         "http",   "routes",     "rename",     "signals",    "jobs",
+                                                         "orphan", "execleader", "execworker", "threadfork", "spread"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);

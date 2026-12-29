@@ -40,6 +40,11 @@ struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) RunQueue {
     Task* idle_task = nullptr;
     Task* prev_to_finish = nullptr;
     lib::Atomic<u64> switches{0};
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    lib::Atomic<u64> yields{0};
+    lib::Atomic<u64> steals{0};
+    lib::Atomic<u64> attempts{0};
+#endif
 };
 
 // The boot idle task runs for the lifetime of the kernel and is never reaped.
@@ -84,6 +89,9 @@ Task* try_steal_task(u32 self_cpu) {
         return nullptr;
     }
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    g_rqs[self_cpu].attempts.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+#endif
     u32 busiest = self_cpu;
     u64 max_nr = 0;
     for (u32 c = 0; c < ncpus; ++c) {
@@ -107,6 +115,11 @@ Task* try_steal_task(u32 self_cpu) {
     }
     auto* stolen = peer.ready.steal_tail();
     peer.lock.unlock();
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    if (stolen) {
+        g_rqs[self_cpu].steals.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+#endif
     return stolen;
 }
 
@@ -944,11 +957,34 @@ void terminate_group(i32 status) {
     }
 }
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+YieldSample take_yield_sample() {
+    YieldSample result{};
+    for (auto& rq : g_rqs) {
+        const auto count = rq.yields.exchange(0);
+        result.calls += count;
+        if (count) {
+            ++result.cpus;
+        }
+        if (count > result.peak) {
+            result.peak = count;
+        }
+        result.steals += rq.steals.exchange(0);
+        result.attempts += rq.attempts.exchange(0);
+    }
+    return result;
+}
+#endif
 void yield() {
     if (!g_sched_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         return;
     }
     arch::IrqGuard irq;
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    if (current()->process) {
+        g_rqs[arch::current_cpu().cpu_index].yields.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+#endif
     schedule_irqoff(/*prev_stays_runnable=*/true);
 }
 

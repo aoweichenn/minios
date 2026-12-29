@@ -30,13 +30,16 @@ def boot(root, backend, cpus, run):
     for case in ("routes", "http"):
         if f"[abi] begin {case}\n{case}-ok\n[abi] exit 0\n" not in text:
             raise RuntimeError(f"{case} 输出不匹配，见 {log}")
+    spread = sample(text, "sched-perf", "spread")
+    if spread["calls"] != 4096 or not 1 <= spread["cpus"] <= cpus:
+        raise RuntimeError(f"负载分布记录异常 {spread}，见 {log}")
     index = sample(text, "socket-perf", "routes")
     expected = 1 if backend == "serial" else 128
     if index["buckets"] != expected or index["searches"] != 256 + 8 * 1024:
         raise RuntimeError(f"索引配置或查找次数异常 {index}，见 {log}")
     # QEMU virt 时间基准为 10 MHz。总时间包含进程创建、端口绑定、校验和退出。
-    return {**index, **{case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
-                       for case in ("routes", "http", "bulk")}}
+    return {**index, **spread, **{case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
+                       for case in ("routes", "http", "bulk", "spread")}}
 
 
 def main():

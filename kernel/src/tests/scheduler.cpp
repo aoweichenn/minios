@@ -115,7 +115,8 @@ void check_scheduler() {
         i32 code = wait_pid(worker_pids[i]);
         KASSERT(code == static_cast<i32>(100 + i), "Worker exit code mismatch");
     }
-    KASSERT(wait_pid(w1->pid) == 42 && wait_pid(w2->pid) == 42, "WaitQueue waiter exit mismatch");
+    KASSERT(wait_pid(w1->pid) == 42, "WaitQueue waiter exit mismatch");
+    KASSERT(wait_pid(w2->pid) == 42, "WaitQueue waiter exit mismatch");
     KASSERT(wait_pid(sl->pid) == 77, "Sleeper exit mismatch");
 
     // Expected worker_sum: sum_{i=0..5} 5 * (i + 1) = 5 * 21 = 105

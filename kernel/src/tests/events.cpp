@@ -169,11 +169,13 @@ static void test_registration_race() {
     EpollEvent ev{MINIOS_FS_EPOLL_IN_MASK | MINIOS_FS_EPOLL_ET_MASK, 7};
     KASSERT(epoll_ctl(ep, MINIOS_FS_EPOLL_ADD_OP, &target, &ev), "registration failed");
     EpollEvent events[2]{};
-    KASSERT(target.offset == 1 && epoll_wait(ep, events, 2, 0) == 1 && epoll_wait(ep, events, 2, 0) == 0,
-            "duplicate ready node");
+    KASSERT(target.offset == 1, "duplicate ready node");
+    KASSERT(epoll_wait(ep, events, 2, 0) == 1, "duplicate ready node");
+    KASSERT(epoll_wait(ep, events, 2, 0) == 0, "duplicate ready node");
     KASSERT(epoll_ctl(ep, MINIOS_FS_EPOLL_DEL_OP, &target, nullptr), "registration removal");
     queue.wake_all(MINIOS_FS_POLL_IN_MASK);
-    KASSERT(target.refcount.load() == 1 && epoll_wait(ep, events, 2, 0) == 0, "stale event");
+    KASSERT(target.refcount.load() == 1, "stale event");
+    KASSERT(epoll_wait(ep, events, 2, 0) == 0, "stale event");
     close(ep);
     lib::kprintf("[epoll] registration race: PASS\n");
 }
@@ -201,7 +203,8 @@ void check_events() {
 
         // Write 10 bytes -> LT fires EPOLLIN
         KASSERT(write(pw, "0123456789", 10) == 10, "pipe write failed");
-        KASSERT(epoll_wait(ep, out, 4, 0) == 1 && (out[0].events & MINIOS_FS_EPOLL_IN_MASK), "LT should fire");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 1, "LT should fire");
+        KASSERT((out[0].events & MINIOS_FS_EPOLL_IN_MASK), "LT should fire");
 
         // Read only 4 bytes (6 left) -> LT MUST fire AGAIN!
         char tmp[16]{};
@@ -219,7 +222,8 @@ void check_events() {
 
         // Write 2 new bytes -> new edge arrives -> ET MUST fire immediately!
         KASSERT(write(pw, "AB", 2) == 2, "pipe new edge write failed");
-        KASSERT(epoll_wait(ep, out, 4, 0) == 1 && out[0].data == 1002, "ET must fire on new write edge!");
+        KASSERT(epoll_wait(ep, out, 4, 0) == 1, "ET must fire on new write edge!");
+        KASSERT(out[0].data == 1002, "ET must fire on new write edge!");
 
         close(ep);
         close(pr);

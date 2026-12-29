@@ -65,6 +65,9 @@ private:
 // 挂载或故障恢复时独占调用。1 表示全部写回，0 表示无提交，负值表示失败并保留日志。
 i32 replay();
 
+// True after a commit record was durably written and checkpoint/replay work remains.
+bool pending();
+
 JournalStats stats();
 
 }  // namespace fs::journal

@@ -1,0 +1,260 @@
+#include <arch/address.hpp>
+#include <arch/csr.hpp>
+#include <arch/smp.hpp>
+#include <fs/page_cache.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <mm/detail/vma_flags.hpp>
+#include <mm/page.hpp>
+#include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
+
+namespace mm {
+namespace {
+
+// I/O 期间不保留 VmArea 指针。重新加锁后按文件、权限、页偏移复核当前映射。
+struct FileMapping {
+    fs::Inode* inode;
+    u64 page_index;
+    u32 flags;
+
+    static FileMapping capture(const VmArea& area, vaddr_t va) {
+        return {.inode = area.vm_inode,
+                .page_index = area.vm_pgoff + ((va - area.start) >> MINIOS_MM_PAGE_OFFSET_BITS),
+                .flags = area.flags};
+    }
+    bool operator==(const FileMapping&) const = default;
+};
+
+bool map_private_copy(MmStruct* mm, vaddr_t va, paddr_t source, u64 flags) {
+    const auto pa = buddy::alloc_page(/*zeroed=*/false);
+    if (!pa) {
+        return false;
+    }
+    memcpy(arch::direct_ptr<void>(pa), arch::direct_ptr<const void>(source), MINIOS_MM_PAGE_SIZE_BYTES);
+    if (!sv39::map_page(mm->page_table, va, pa, flags)) {
+        buddy::free_page(pa);
+        return false;
+    }
+    vmscan::rmap_add(pa, mm, va);
+    return true;
+}
+
+bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mapping, fs::CachedPage* page, bool write) {
+    const auto* area = mm_find_vma(mm, va);
+    if (!area || FileMapping::capture(*area, va) != mapping) {
+        return false;
+    }
+    auto flags = detail::vma_to_pte_flags(mapping.flags);
+    const auto shared = (mapping.flags & MINIOS_MM_VMA_SHARED_MASK) != 0;
+    if (!shared && write) {
+        return map_private_copy(mm, va, page->data_pa, flags);
+    }
+    if (!shared) {
+        flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
+        flags |= sv39::MINIOS_MM_PTE_COW_MASK;
+    }
+    // 页表与缓存各持一份引用，安装失败只退回页表的那一份。
+    buddy::get_page(page->data_pa);
+    if (!sv39::map_page(mm->page_table, va, page->data_pa, flags)) {
+        buddy::put_page(page->data_pa);
+        return false;
+    }
+    if (shared && (mapping.flags & MINIOS_MM_VMA_WRITE_MASK)) {
+        fs::page_cache::mark_dirty(page);
+    }
+    return true;
+}
+
+bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write) {
+    auto* const page = fs::page_cache::get_page(mapping.inode, mapping.page_index);
+    if (!page) {
+        return false;
+    }
+    bool installed = false;
+    {
+        sync::IrqLockGuard guard(mm->lock);
+        installed = install_file_page_locked(mm, va, mapping, page, write);
+        if (installed) {
+            arch::sfence_vma_addr(va);
+            ++mm->file_faults;
+            ++mm->rss_pages;
+            vmscan::note_file_fault();
+        }
+    }
+    fs::page_cache::release_page(page);
+    return installed;
+}
+
+bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
+    const auto base = va & ~(sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES - 1);
+    if (base < area.start || base + sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES > area.end) {
+        return false;
+    }
+    // 单个一级叶项覆盖整张零级页表，伙伴分配阶等于一级索引的位数。
+    const auto pa = buddy::alloc_pages(sv39::MINIOS_MM_SV39_INDEX_BITS, /*zeroed=*/true);
+    if (!pa) {
+        return false;
+    }
+    buddy::pa_to_page(pa)->flags |= MINIOS_MM_PAGE_HUGE_MASK;
+    if (!sv39::map_megapage(mm->page_table, base, pa, detail::vma_to_pte_flags(area.flags))) {
+        buddy::put_huge_page(pa);
+        return false;
+    }
+    arch::sfence_vma();
+    ++mm->huge_faults;
+    mm->rss_pages += sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+    vmscan::note_huge_alloc();
+    return true;
+}
+
+constexpr u32 required_permission(u64 scause) {
+    switch (scause & arch::MINIOS_ARCH_SCAUSE_CODE_MASK) {
+        case arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE: {
+            return MINIOS_MM_VMA_READ_MASK;
+        }
+        case arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
+            return MINIOS_MM_VMA_WRITE_MASK;
+        }
+        case arch::MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE: {
+            return MINIOS_MM_VMA_EXEC_MASK;
+        }
+        default: {
+            return 0;
+        }
+    }
+}
+
+bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) {
+    u64 slot = sv39::swap_pte_slot(*pte);
+    paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
+    if (pa == 0) {
+        return false;
+    }
+    if (!vmscan::swap_read(slot, pa)) {
+        buddy::free_page(pa);
+        return false;
+    }
+    u64 flags = detail::vma_to_pte_flags(vma->flags) | sv39::MINIOS_MM_PTE_VALID_MASK |
+                sv39::MINIOS_MM_PTE_ACCESSED_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+    *pte = sv39::pa_to_pte(pa, flags);
+    vmscan::swap_free_slot(slot);
+    vmscan::rmap_add(pa, mm, page_va);
+    arch::sfence_vma_addr(page_va);
+    ++mm->swap_ins;
+    ++mm->rss_pages;
+    if (mm->swap_pages > 0) {
+        --mm->swap_pages;
+    }
+    vmscan::note_swap_in();
+    return true;
+}
+
+bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
+    if (!(*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
+        return false;
+    }
+    // If COW fault hits a shared 2 MiB HugePage, split it to 4 KiB
+    // first!
+    if (level == 1 && sv39::pte_is_leaf(*pte)) {
+        if (!sv39::split_huge_page(mm->page_table, page_va)) {
+            return false;
+        }
+        ++mm->huge_splits;
+        vmscan::note_huge_split();
+        pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
+        if (!pte || level != 0) {
+            return false;
+        }
+    }
+
+    paddr_t old_pa = sv39::pte_to_pa(*pte);
+    Page* old_page = buddy::pa_to_page(old_pa);
+    u32 refs = old_page->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+
+    if (refs > 1) {
+        paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
+        if (new_pa == 0) {
+            return false;
+        }
+        memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        u64 new_flags = (*pte & sv39::MINIOS_MM_PTE_FLAGS_MASK & ~sv39::MINIOS_MM_PTE_COW_MASK) |
+                        sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        *pte = sv39::pa_to_pte(new_pa, new_flags);
+        vmscan::rmap_remove(old_pa, mm, page_va);
+        arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);
+        buddy::put_page(old_pa);
+        vmscan::rmap_add(new_pa, mm, page_va);
+    } else {
+        *pte = (*pte & ~sv39::MINIOS_MM_PTE_COW_MASK) | sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+    }
+    arch::sfence_vma_addr(page_va);
+    ++mm->cow_faults;
+    return true;
+}
+
+bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
+    if (vma->flags & MINIOS_MM_VMA_HUGEPAGE_MASK) {
+        if (try_huge_page_locked(mm, *vma, page_va)) {
+            return true;
+        }
+    }
+    paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
+    if (pa == 0) {
+        return false;
+    }
+    if (!sv39::map_page(mm->page_table, page_va, pa, detail::vma_to_pte_flags(vma->flags))) {
+        buddy::free_page(pa);
+        return false;
+    }
+    vmscan::rmap_add(pa, mm, page_va);
+    arch::sfence_vma_addr(page_va);
+    ++mm->demand_faults;
+    ++mm->rss_pages;
+    return true;
+}
+}  // namespace
+
+bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
+    if (!mm) {
+        return false;
+    }
+    if (fault_va < MINIOS_MM_USER_SPACE_START || fault_va >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    const auto required = required_permission(scause);
+    const auto write = required == MINIOS_MM_VMA_WRITE_MASK;
+    const auto page_va = fault_va & ~(MINIOS_MM_PAGE_SIZE_BYTES - 1);
+    FileMapping mapping{};
+    {
+        sync::IrqLockGuard guard(mm->lock);
+        const auto* vma = mm_find_vma(mm, page_va);
+        if (!vma || !(vma->flags & required)) {
+            return false;
+        }
+        i32 level = 0;
+        auto* const pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
+        if (pte && level == 0) {
+            if (sv39::is_swap_pte(*pte)) {
+                return swap_in_locked(mm, page_va, vma, pte);
+            }
+        }
+
+        if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+            if (!write) {
+                return false;
+            }
+            return resolve_cow_locked(mm, page_va, pte, level);
+        }
+        if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode) {
+            return map_anonymous_locked(mm, page_va, vma);
+        }
+        mapping = FileMapping::capture(*vma, page_va);
+    }
+    // 文件读取可阻塞，退出地址空间锁后再访问页缓存。
+    return resolve_file_fault(mm, page_va, mapping, write);
+}
+}  // namespace mm

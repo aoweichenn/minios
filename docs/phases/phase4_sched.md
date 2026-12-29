@@ -1,6 +1,6 @@
 # Phase 4 深度解析：多核抢占式调度器（Per-CPU RunQueue + EEVDF/CFS + WaitQueue）
 
-> **Git 标签**：`phase-4` | **验收命令**：`make test-p4`（QEMU `-smp 4` 实测 4 核抢占式并发调度）
+> **Git 分支**：`phase-4` | **验收命令**：`make test-p4`（QEMU `-smp 4` 实测 4 核抢占式并发调度）
 
 ---
 
@@ -10,7 +10,7 @@
 
 我们的解法完全对标 Linux `finish_task_switch()`：
 1. 切走前不把 `prev` 放回就绪队列，而是暂存到 `rq.prev_to_finish = prev`；
-2. 执行汇编 [switch.S](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/sched/switch.S) 的 `context_switch(&prev->ctx, &next->ctx)`，把 `sp` 彻底切到 `next` 的内核栈；
+2. 执行汇编 [switch.S](../../kernel/src/sched/switch.S) 的 `context_switch(&prev->ctx, &next->ctx)`，把 `sp` 彻底切到 `next` 的内核栈；
 3. 切到 `next` 之后（以及新线程入口 `kthread_start_wrapper` 第一行），立即调用 `finish_task_switch()`：此时核 A 已经彻底离开 `prev` 的栈，才安全地把 `prev` 重新入队并清零 `prev->on_cpu`！
 
 ---

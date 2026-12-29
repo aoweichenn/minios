@@ -1,0 +1,47 @@
+import unittest
+
+from host_cpp import run_cpp
+
+
+class QueueTests(unittest.TestCase):
+    def test_eligibility_deadline_steal_and_reentry(self):
+        run_cpp(r"""
+#include <assert.h>
+#include <sched/detail/fair_queue.hpp>
+
+int main() {
+    using namespace sched;
+    detail::FairQueue queue;
+    queue.init();
+    assert(!queue.pick_next() && !queue.steal_tail());
+    Task slow{};
+    Task fast{};
+    Task future{};
+    slow.vruntime = 100;
+    fast.vruntime = 100;
+    fast.weight = 2 * MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    future.vruntime = 4000;
+    queue.enqueue(&slow);
+    queue.enqueue(&fast);
+    queue.enqueue(&future);
+    assert(queue.load_hint() == 3);
+    future.vdeadline = 0;
+    assert(queue.pick_next() == &fast);
+    assert(queue.load_hint() == 2);
+    assert(queue.steal_tail() == &future);
+    assert(queue.pick_next() == &slow);
+    assert(queue.load_hint() == 0);
+    fast.vruntime = 0;
+    fast.weight = 0;
+    queue.enqueue(&slow);
+    queue.enqueue(&fast);
+    assert(fast.vruntime == 100 && fast.vdeadline == slow.vdeadline);
+    assert(queue.pick_next() == &slow);
+    assert(queue.pick_next() == &fast);
+    assert(queue.load_hint() == 0);
+    future.vruntime = UINT64_MAX - 1;
+    queue.enqueue(&future);
+    assert(future.vdeadline == UINT64_MAX);
+    assert(queue.pick_next() == &future);
+}
+""", "kernel/src/sched/fair_queue.cpp")

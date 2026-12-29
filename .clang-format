@@ -1,3 +1,51 @@
-BasedOnStyle: LLVM
+# Global C++ formatting (see skills/cpp-conventions/references/cpp-conventions.md).
+# Copy into a project root as .clang-format, or point clang-format at this file.
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+ColumnLimit: 120
 IndentWidth: 4
 TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+DerivePointerAlignment: false
+PointerAlignment: Left
+ReferenceAlignment: Left
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+InsertBraces: true
+NamespaceIndentation: None
+FixNamespaceComments: true
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeCategories:
+  # Own header first, then C/system, C++ std, third-party, project.
+  - Regex: '^<c?[a-z_]+(\.h)?>$'
+    Priority: 1
+  - Regex: '^<[a-z_/]+\.h>$'
+    Priority: 2
+  - Regex: '^<(gtest|gmock|benchmark)/'
+    Priority: 3
+  - Regex: '^<'
+    Priority: 4
+  - Regex: '.*'
+    Priority: 4
+ConstructorInitializerIndentWidth: 8
+AlignAfterOpenBracket: Align
+BinPackArguments: true
+BinPackParameters: true
+# Fill the column limit before wrapping: keep calls/declarations packed and do
+# not move all arguments to their own line while they still fit.
+AllowAllArgumentsOnNextLine: false
+AllowAllParametersOfDeclarationOnNextLine: false
+PenaltyBreakBeforeFirstCallParameter: 30
+AllowShortLambdasOnASingleLine: All
+ReflowComments: true
+SpacesBeforeTrailingComments: 2
+SpaceAfterTemplateKeyword: false
+EmptyLineBeforeAccessModifier: LogicalBlock

@@ -1,0 +1,200 @@
+#include <arch/address.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <mm/page.hpp>
+#include <mm/sv39.hpp>
+#include <proc/detail/elf_image.hpp>
+#include <proc/elf.hpp>
+
+namespace proc::elf {
+
+namespace {
+
+using namespace detail;
+
+Elf64Phdr read_segment(const u8* data, const Elf64Ehdr& header, u16 index) {
+    const auto offset = header.e_phoff + static_cast<u64>(index) * header.e_phentsize;
+    Elf64Phdr result{};
+    memcpy(&result, data + offset, sizeof(result));
+    return result;
+}
+
+// 第一遍验证文件与用户地址边界，第二遍才建 VMA。无需为段表分配内核内存。
+bool valid_load_plan(const u8* data, usize size, const Elf64Ehdr& header) {
+    constexpr vaddr_t MINIOS_PROC_ELF_IMAGE_END =
+        mm::MINIOS_MM_USER_STACK_TOP - mm::MINIOS_MM_USER_STACK_BYTES - mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    bool entry_found = false;
+    for (u16 i = 0; i < header.e_phnum; ++i) {
+        const auto segment = read_segment(data, header, i);
+        if (segment.p_type != MINIOS_PROC_ELF_LOAD_TYPE) {
+            continue;
+        }
+        if (!valid_segment(segment, size)) {
+            return false;
+        }
+        if (!segment.p_memsz) {
+            continue;
+        }
+        if (segment.p_vaddr < mm::MINIOS_MM_USER_SPACE_START) {
+            return false;
+        }
+        const auto end = segment.p_vaddr + segment.p_memsz;
+        if (end > MINIOS_PROC_ELF_IMAGE_END) {
+            return false;
+        }
+        if (!(segment.p_flags & MINIOS_PROC_ELF_EXEC_MASK)) {
+            continue;
+        }
+        if (header.e_entry >= segment.p_vaddr && header.e_entry < end) {
+            entry_found = true;
+        }
+    }
+    return entry_found;
+}
+inline u64 align_down_page(u64 v) {
+    return v & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
+}
+inline u64 align_up_page(u64 v) {
+    return (v + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
+}
+
+// 成功后由页表拥有物理页。安装失败时只有本函数负责归还。
+paddr_t install_zero_page(mm::MmStruct* mm, vaddr_t va, u64 flags) {
+    const auto pa = mm::buddy::alloc_page(true);
+    if (!pa) {
+        return 0;
+    }
+    if (!mm::sv39::map_page(mm->page_table, va, pa, flags)) {
+        mm::buddy::free_page(pa);
+        return 0;
+    }
+    return pa;
+}
+bool map_segment_page(mm::MmStruct* mm, const u8* elf_data, const Elf64Phdr& segment, vaddr_t va, u64 pte_flags) {
+    paddr_t pa = 0;
+    u64* existing = mm::sv39::lookup_pte(mm->page_table, va);
+    if (existing && (*existing & mm::sv39::MINIOS_MM_PTE_VALID_MASK)) {
+        pa = mm::sv39::pte_to_pa(*existing);
+        *existing |= pte_flags;
+    } else {
+        pa = install_zero_page(mm, va, pte_flags);
+        if (!pa) {
+            return false;
+        }
+    }
+
+    // Copy overlapping portion of [p_vaddr, p_vaddr + p_filesz) into
+    // this page
+    vaddr_t file_start = segment.p_vaddr;
+    vaddr_t file_end = segment.p_vaddr + segment.p_filesz;
+    vaddr_t copy_lo = va > file_start ? va : file_start;
+    vaddr_t copy_hi = (va + mm::MINIOS_MM_PAGE_SIZE_BYTES) < file_end ? (va + mm::MINIOS_MM_PAGE_SIZE_BYTES) : file_end;
+    if (copy_lo < copy_hi) {
+        usize page_off = static_cast<usize>(copy_lo - va);
+        usize file_off = static_cast<usize>(segment.p_offset + (copy_lo - file_start));
+        usize nbytes = static_cast<usize>(copy_hi - copy_lo);
+        memcpy(arch::direct_ptr<u8>(pa) + page_off, elf_data + file_off, nbytes);
+    }
+    return true;
+}
+
+bool map_initial_stack(mm::MmStruct* mm) {
+    vaddr_t stack_bottom = mm::MINIOS_MM_USER_STACK_TOP - mm::MINIOS_MM_USER_STACK_BYTES;
+    if (!mm::mm_add_vma(mm, stack_bottom, mm::MINIOS_MM_USER_STACK_TOP,
+                        mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK | mm::MINIOS_MM_VMA_ANON_MASK)) {
+        return false;
+    }
+    for (usize i = 1; i <= MINIOS_PROC_ELF_STACK_INITIAL_PAGES; ++i) {
+        vaddr_t va = mm::MINIOS_MM_USER_STACK_TOP - i * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        constexpr u64 MINIOS_PROC_ELF_STACK_PTE_FLAGS =
+            mm::sv39::MINIOS_MM_PTE_USER_MASK | mm::sv39::MINIOS_MM_PTE_READ_MASK | mm::sv39::MINIOS_MM_PTE_WRITE_MASK;
+        if (!install_zero_page(mm, va, MINIOS_PROC_ELF_STACK_PTE_FLAGS)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+}  // namespace
+
+LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size) {
+    LoadResult res{};
+    if (!mm || !elf_data) {
+        return res;
+    }
+    if (elf_size < sizeof(Elf64Ehdr)) {
+        return res;
+    }
+
+    Elf64Ehdr header{};
+    memcpy(&header, elf_data, sizeof(header));
+    if (!valid_header(header, elf_size)) {
+        lib::kprintf("[elf] Invalid ELF64 RISC-V header\n");
+        return res;
+    }
+
+    res.phent = header.e_phentsize;
+    res.phnum = header.e_phnum;
+    if (!valid_load_plan(elf_data, elf_size, header)) {
+        return res;
+    }
+    vaddr_t max_end = mm::MINIOS_MM_USER_SPACE_START;
+
+    for (u16 i = 0; i < header.e_phnum; ++i) {
+        const auto segment = read_segment(elf_data, header, i);
+        if (segment.p_type != MINIOS_PROC_ELF_LOAD_TYPE || segment.p_memsz == 0) {
+            continue;
+        }
+
+        const auto ph_end = header.e_phoff + res.phnum * sizeof(Elf64Phdr);
+        if (header.e_phoff >= segment.p_offset && ph_end <= segment.p_offset + segment.p_filesz) {
+            res.phdr = segment.p_vaddr + (header.e_phoff - segment.p_offset);
+        }
+        vaddr_t seg_start = align_down_page(segment.p_vaddr);
+        vaddr_t seg_end = align_up_page(segment.p_vaddr + segment.p_memsz);
+        u32 vm_flags = 0;
+        u64 pte_flags = mm::sv39::MINIOS_MM_PTE_USER_MASK;
+        if (segment.p_flags & MINIOS_PROC_ELF_READ_MASK) {
+            vm_flags |= mm::MINIOS_MM_VMA_READ_MASK;
+            pte_flags |= mm::sv39::MINIOS_MM_PTE_READ_MASK;
+        }
+        if (segment.p_flags & MINIOS_PROC_ELF_WRITE_MASK) {
+            vm_flags |= mm::MINIOS_MM_VMA_WRITE_MASK;
+            pte_flags |= mm::sv39::MINIOS_MM_PTE_WRITE_MASK;
+        }
+        if (segment.p_flags & MINIOS_PROC_ELF_EXEC_MASK) {
+            vm_flags |= mm::MINIOS_MM_VMA_EXEC_MASK;
+            pte_flags |= mm::sv39::MINIOS_MM_PTE_EXEC_MASK;
+        }
+
+        if (!mm::mm_add_vma(mm, seg_start, seg_end, vm_flags)) {
+            return res;
+        }
+
+        for (auto va = seg_start; va < seg_end; va += mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+            if (!map_segment_page(mm, elf_data, segment, va, pte_flags)) {
+                return res;
+            }
+        }
+
+        if (seg_end > max_end) {
+            max_end = seg_end;
+        }
+    }
+
+    if (!map_initial_stack(mm)) {
+        return res;
+    }
+
+    mm->brk_start = max_end;
+    mm->brk = max_end;
+    res.ok = true;
+    res.entry_pc = header.e_entry;
+    res.user_sp = mm::MINIOS_MM_USER_STACK_TOP - MINIOS_PROC_ELF_STACK_ALIGNMENT;
+    res.brk = max_end;
+    return res;
+}
+
+}  // namespace proc::elf

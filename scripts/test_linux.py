@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""用同一份静态 ELF 分别启动 Linux 和第 20 课，逐个比较标准输出和退出状态。"""
+
+import argparse
+import gzip
+import hashlib
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from disk import create_disk
+from qemu_test import qemu_command
+
+
+MINIOS_TEST_LINUX_CASE_LIST = (
+    ("raw", "/raw", "raw-rv64", 37),
+    ("musl", "/musl", "static-musl", 0),
+    ("echo", "/busybox echo busybox-echo", "busybox-echo", 0),
+    ("cat", "/busybox cat /tmp/abi/input", "busybox-cat", 0),
+    ("ls", "/busybox ls -1 --color=never /tmp/abi", "input", 0),
+    ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
+)
+
+
+def initramfs(programs):
+    # newc 的每个头部含 13 个定长十六进制字段。文件名和载荷分别对齐至 4 字节。
+    archive = bytearray()
+
+    def entry(name, mode, data=b"", major=0, minor=0):
+        fields = (len(archive) + 1, mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(name) + 1, 0)
+        archive.extend(("070701" + "".join(f"{value:08x}" for value in fields) + name + "\0").encode())
+        archive.extend(bytes(-len(archive) % 4))
+        archive.extend(data)
+        archive.extend(bytes(-len(archive) % 4))
+
+    script = ["#!/busybox sh", "export PATH=/"]
+    for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
+        script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
+    script.append("/busybox poweroff -f")
+    for path in ("dev", "tmp", "tmp/abi"):
+        entry(path, 0o040755)
+    entry("dev/console", 0o020600, major=5, minor=1)
+    entry("tmp/linux-sample", 0o100644)
+    entry("tmp/abi/input", 0o100644, b"busybox-cat\n")
+    entry("init", 0o100755, ("\n".join(script) + "\n").encode())
+    for name, path in programs.items():
+        entry(name, 0o100755, path.read_bytes())
+    entry("TRAILER!!!", 0)
+    return archive
+
+
+def boot(command, log):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    log.write_bytes(result.stdout)
+    result.check_returncode()
+    text = result.stdout.decode(errors="replace").replace("\r", "")
+    if "[KERNEL PANIC]" in text:
+        raise RuntimeError(f"内核异常，见 {log}")
+    values = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
+    return [(name, data, int(status)) for name, data, status in values]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, help="解包后的 Alpine riscv64 根目录")
+    parser.add_argument("--build", type=Path, default=Path("build/linux"))
+    args = parser.parse_args()
+    root = args.root.resolve()
+    build = args.build
+    build.mkdir(parents=True, exist_ok=True)
+    lib = root / "usr/lib"
+    busybox = root / "bin/busybox.static"
+    kernel = root / "boot/vmlinuz-lts"
+    for path in (busybox, kernel, lib / "libc.a", lib / "crt1.o"):
+        if not path.is_file():
+            parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
+    compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
+    subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
+    subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
+                    "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
+                    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-c", "linux-lab/hello.cpp",
+                    "-o", build / "hello.o"], check=True)
+    subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",
+                    lib / "crti.o", build / "hello.o", lib / "libc.a", lib / "crtn.o"], check=True)
+    (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
+    programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
+    for name, path in programs.items():
+        print(f"{name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
+    image = kernel.read_bytes()
+    (build / "Image").write_bytes(gzip.decompress(image) if image.startswith(b"\x1f\x8b") else image)
+    (build / "initramfs").write_bytes(initramfs(programs))
+    linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
+                  "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
+                  "-append", "console=ttyS0 rdinit=/init quiet panic=-1"], build / "linux.log")
+    expected = [(key, text + "\n", status) for key, _, text, status in MINIOS_TEST_LINUX_CASE_LIST]
+    if linux != expected:
+        raise RuntimeError(f"Linux 参考输出异常 {linux!r}，见 {build}/linux.log")
+    subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", "LINUX_TEST=1", "build"], check=True)
+    with tempfile.TemporaryDirectory() as directory:
+        disk = Path(directory) / "disk.img"
+        create_disk(disk)
+        actual = boot(qemu_command(build / "kernel.elf", disk), build / "minios.log")
+    if actual != linux:
+        raise RuntimeError(f"minios 与 Linux 输出或退出码不同 {actual!r}，见 {build}/minios.log")
+    for key, output, code in actual:
+        print(f"[OK] Linux = minios {key} stdout={output!r} exit={code}")
+
+
+if __name__ == "__main__":
+    main()

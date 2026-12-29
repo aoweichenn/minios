@@ -13,7 +13,7 @@ b mm::vmscan::shrink_inactive_list
 b mm::sv39::split_huge_page
 
 # 3. Scheduler (EEVDF) & Container
-b sched::run_selftests
+b tests::check_scheduler
 b proc::container::run_container_demo
 
 # 4. VFS RCU-walk & CoW FS

@@ -1,0 +1,445 @@
+#include <arch/address.hpp>
+#include <arch/csr.hpp>
+#include <arch/ecall.hpp>
+#include <drivers/uart.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/sv39.hpp>
+#include <proc/detail/user_path.hpp>
+#include <proc/elf.hpp>
+#include <proc/linux_abi.hpp>
+#include <proc/syscall.hpp>
+#include <sched/sched.hpp>
+
+namespace proc::linux_abi {
+namespace {
+using syscall::copy_from_user;
+using syscall::copy_to_user;
+
+// RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
+constexpr u64 MINIOS_PROC_LINUX_FCNTL_NUMBER = 25;
+constexpr u64 MINIOS_PROC_LINUX_IOCTL_NUMBER = 29;
+constexpr u64 MINIOS_PROC_LINUX_OPENAT_NUMBER = 56;
+constexpr u64 MINIOS_PROC_LINUX_CLOSE_NUMBER = 57;
+constexpr u64 MINIOS_PROC_LINUX_GETDENTS64_NUMBER = 61;
+constexpr u64 MINIOS_PROC_LINUX_READ_NUMBER = 63;
+constexpr u64 MINIOS_PROC_LINUX_WRITE_NUMBER = 64;
+constexpr u64 MINIOS_PROC_LINUX_WRITEV_NUMBER = 66;
+constexpr u64 MINIOS_PROC_LINUX_SENDFILE_NUMBER = 71;
+constexpr u64 MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER = 79;
+constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
+constexpr u64 MINIOS_PROC_LINUX_EXIT_NUMBER = 93;
+constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
+constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
+constexpr u64 MINIOS_PROC_LINUX_GETPID_NUMBER = 172;
+constexpr u64 MINIOS_PROC_LINUX_GETPPID_NUMBER = 173;
+constexpr u64 MINIOS_PROC_LINUX_GETUID_NUMBER = 174;
+constexpr u64 MINIOS_PROC_LINUX_GETEUID_NUMBER = 175;
+constexpr u64 MINIOS_PROC_LINUX_GETGID_NUMBER = 176;
+constexpr u64 MINIOS_PROC_LINUX_GETEGID_NUMBER = 177;
+constexpr u64 MINIOS_PROC_LINUX_BRK_NUMBER = 214;
+constexpr u64 MINIOS_PROC_LINUX_MUNMAP_NUMBER = 215;
+constexpr u64 MINIOS_PROC_LINUX_MMAP_NUMBER = 222;
+constexpr u64 MINIOS_PROC_LINUX_PRLIMIT64_NUMBER = 261;
+
+constexpr i64 MINIOS_PROC_LINUX_ESRCH_CODE = -3;
+constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
+constexpr i64 MINIOS_PROC_LINUX_ENOTDIR_CODE = -20;
+constexpr i64 MINIOS_PROC_LINUX_EMFILE_CODE = -24;
+constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
+constexpr i64 MINIOS_PROC_LINUX_EOVERFLOW_CODE = -75;
+constexpr i64 MINIOS_PROC_LINUX_EFAULT_CODE = -14;
+constexpr i64 MINIOS_PROC_LINUX_EBADF_CODE = -9;
+constexpr i64 MINIOS_PROC_LINUX_EINVAL_CODE = -22;
+constexpr i64 MINIOS_PROC_LINUX_ENOSYS_CODE = -38;
+constexpr i64 MINIOS_PROC_LINUX_ENOMEM_CODE = -12;
+constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
+constexpr u64 MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS = 0x22;
+constexpr u64 MINIOS_PROC_LINUX_READ_WRITE_MASK = 3;
+constexpr i32 MINIOS_PROC_LINUX_STDOUT_FD = 1;
+constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
+constexpr usize MINIOS_PROC_LINUX_IO_BYTES = 65536;
+constexpr usize MINIOS_PROC_LINUX_DIRENT_LIMIT = 64;
+
+constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
+constexpr i32 MINIOS_PROC_LINUX_FIRST_FILE_FD = 3;
+constexpr u64 MINIOS_PROC_LINUX_DIRECTORY_FLAG = 0x10000;
+constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
+constexpr u64 MINIOS_PROC_LINUX_CREATE_FLAG = 0x40;
+constexpr u64 MINIOS_PROC_LINUX_TRUNCATE_FLAG = 0x200;
+constexpr u64 MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK =
+    MINIOS_PROC_LINUX_ACCESS_MASK | MINIOS_PROC_LINUX_CREATE_FLAG | MINIOS_PROC_LINUX_TRUNCATE_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
+constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
+constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
+constexpr u64 MINIOS_PROC_LINUX_STAT_BLOCK_BYTES = 512;
+struct Limit {
+    u64 soft;
+    u64 hard;
+};
+static_assert(sizeof(Limit) == 2 * sizeof(u64));
+struct IoVec {
+    u64 base;
+    u64 length;
+};
+
+// RV64 asm-generic/stat.h 的 128 字节布局。课程文件系统未提供的时间戳保持零。
+struct Stat {
+    u64 device;
+    u64 ino;
+    u32 mode;
+    u32 links;
+    u32 uid;
+    u32 gid;
+    u64 rdev;
+    u64 padding;
+    i64 size;
+    i32 block_size;
+    i32 reserved;
+    i64 blocks;
+    u64 times[6];
+    u64 unused;
+};
+static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
+
+i64 output(i32 fd, vaddr_t address, usize bytes) {
+    if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
+        bytes = MINIOS_PROC_LINUX_IO_BYTES;
+    }
+    char buf[256];
+    usize written = 0;
+    while (written < bytes) {
+        const auto count = bytes - written < sizeof(buf) ? bytes - written : sizeof(buf);
+        if (!copy_from_user(buf, address + written, count)) {
+            return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        for (usize j = 0; j < count; ++j) {
+            drivers::uart::putc(buf[j]);
+        }
+        written += count;
+    }
+    return static_cast<i64>(written);
+}
+
+i64 output_vec(i32 fd, vaddr_t list, usize count) {
+    if (count > 1024) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    i64 total = 0;
+    for (usize i = 0; i < count; ++i) {
+        IoVec vec{};
+        if (!copy_from_user(&vec, list + i * sizeof(vec), sizeof(vec))) {
+            return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        const auto amount = output(fd, vec.base, vec.length);
+        if (amount < 0) {
+            return total ? total : amount;
+        }
+        total += amount;
+        if (static_cast<u64>(amount) < vec.length) {
+            break;
+        }
+    }
+    return total;
+}
+
+i64 file_read(fs::File* file, vaddr_t dst, usize count, bool send) {
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    char buf[512];
+    const auto length = count < sizeof(buf) ? count : sizeof(buf);
+    const auto amount = fs::read(file, buf, length);
+    if (amount <= 0) {
+        return amount < 0 ? MINIOS_PROC_LINUX_EIO_CODE : 0;
+    }
+    if (send) {
+        for (isize i = 0; i < amount; ++i) {
+            drivers::uart::putc(buf[i]);
+        }
+    } else if (!copy_to_user(dst, buf, amount)) {
+        file->offset -= static_cast<u64>(amount);
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return amount;
+}
+
+i64 describe(const fs::Inode* inode, vaddr_t dst) {
+    if (!inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    Stat data{};
+    data.device = 1;
+    data.ino = inode->ino;
+    data.links = inode->nlink;
+    data.mode = inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? MINIOS_PROC_LINUX_DIRECTORY_MODE
+                                                                             : MINIOS_PROC_LINUX_REGULAR_MODE;
+    data.size = static_cast<i64>(inode->size);
+    data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    data.blocks =
+        data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
+    return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address, bool stat) {
+    syscall::detail::UserPath path;
+    if (!path.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    if (!path.load(source)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (path.data()[0] != '/') {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path.data()));
+    if (!file) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    if (stat) {
+        return describe(file->inode, stat_address);
+    }
+    if ((flags & MINIOS_PROC_LINUX_DIRECTORY_FLAG) &&
+        file->inode->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    const auto fd = table.alloc_fd_from(file.get(), MINIOS_PROC_LINUX_FIRST_FILE_FD);
+    if (fd < 0) {
+        return MINIOS_PROC_LINUX_EMFILE_CODE;
+    }
+    // 安装成功，描述符表接管这份引用。
+    (void)file.release();
+    return fd;
+}
+
+i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    auto* const dir = file->inode;
+    if (!dir->iops || !dir->iops->readdir) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    auto* const entries = new fs::DirEntryInfo[MINIOS_PROC_LINUX_DIRENT_LIMIT + 1];
+    if (!entries) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto count = dir->iops->readdir(dir, entries, MINIOS_PROC_LINUX_DIRENT_LIMIT + 1);
+    if (count > MINIOS_PROC_LINUX_DIRENT_LIMIT) {
+        delete[] entries;
+        return MINIOS_PROC_LINUX_EOVERFLOW_CODE;
+    }
+    usize used = 0;
+    i64 error = 0;
+    // linux_dirent64 的名称从第 19 字节开始，记录长度按 8 字节对齐。
+    while (file->offset < count) {
+        const auto& entry = entries[file->offset];
+        const auto next = file->offset + 1;
+        const auto name_bytes = strlen(entry.name) + 1;
+        const auto size = static_cast<u16>((19 + name_bytes + 7) & ~7ULL);
+        if (size > capacity - used) {
+            error = MINIOS_PROC_LINUX_EINVAL_CODE;
+            break;
+        }
+        u8 record[280]{};
+        memcpy(record, &entry.ino, 8);
+        memcpy(record + 8, &next, 8);
+        memcpy(record + 16, &size, 2);
+        record[18] = entry.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? 4 : 8;
+        memcpy(record + 19, entry.name, name_bytes);
+        if (!copy_to_user(dst + used, record, size)) {
+            error = MINIOS_PROC_LINUX_EFAULT_CODE;
+            break;
+        }
+        file->offset = next;
+        used += size;
+    }
+    delete[] entries;
+    return used ? static_cast<i64>(used) : error;
+}
+
+bool ensure_files(sched::Task& task) {
+    if (!task.fd_table) {
+        task.fd_table = new fs::FdTable();
+    }
+    return task.fd_table != nullptr;
+}
+
+// 本课只允许操作当前进程的 NOFILE 软上限，硬上限由内核固定。
+// 新旧指针可以相同。先复制并校验请求，再复制旧值，最后提交，失败时保留原上限。
+i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_t output) {
+    if (pid != 0 && pid != task.pid) {
+        return MINIOS_PROC_LINUX_ESRCH_CODE;
+    }
+    if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!ensure_files(task)) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const Limit old{task.fd_table->limit(), fs::FdTable::MINIOS_FS_FD_HARD_LIMIT};
+    Limit requested{};
+    if (input) {
+        if (!copy_from_user(&requested, input, sizeof(requested))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (requested.hard != old.hard || requested.soft > requested.hard) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    if (output) {
+        if (!copy_to_user(output, &old, sizeof(old))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    if (input) {
+        if (!task.fd_table->set_limit(requested.soft)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    return 0;
+}
+}  // namespace
+
+i64 dispatch(const arch::trap::TrapFrame& frame) {
+    auto* const task = sched::current();
+    const auto nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
+    const auto a = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
+    const auto b = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
+    const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
+    const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
+    const auto fd = static_cast<i32>(a);
+    const auto lookup = [&](u64 number) -> fs::File* {
+        if (!task->fd_table || number > INT32_MAX) {
+            return nullptr;
+        }
+        return task->fd_table->get(static_cast<i32>(number));
+    };
+    switch (nr) {
+        case MINIOS_PROC_LINUX_FCNTL_NUMBER: {
+            auto* const file = lookup(a);
+            if (!file) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            if (b != 0 || c >= task->fd_table->limit()) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            fs::file_get(file);
+            const auto dest = task->fd_table->alloc_fd_from(
+                file, c < MINIOS_PROC_LINUX_FIRST_FILE_FD ? MINIOS_PROC_LINUX_FIRST_FILE_FD : static_cast<i32>(c));
+            if (dest < 0) {
+                fs::file_put(file);
+                return MINIOS_PROC_LINUX_EMFILE_CODE;
+            }
+            return dest;
+        }
+        case MINIOS_PROC_LINUX_IOCTL_NUMBER: {
+            return MINIOS_PROC_LINUX_ENOTTY_CODE;
+        }
+        case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
+            if ((c & MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK) != 0) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (!ensure_files(*task)) {
+                return MINIOS_PROC_LINUX_ENOMEM_CODE;
+            }
+            return by_path(*task->fd_table, b, c, 0, false);
+        }
+        case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
+            if (!task->fd_table) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto closed = task->fd_table->close(fd);
+            return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        case MINIOS_PROC_LINUX_GETDENTS64_NUMBER: {
+            return read_directory(lookup(a), b, c);
+        }
+        case MINIOS_PROC_LINUX_READ_NUMBER: {
+            return file_read(lookup(a), b, c, false);
+        }
+        case MINIOS_PROC_LINUX_WRITE_NUMBER: {
+            return output(fd, b, c);
+        }
+        case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
+            return output_vec(fd, b, c);
+        }
+        case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
+            if (fd != MINIOS_PROC_LINUX_STDOUT_FD && fd != MINIOS_PROC_LINUX_STDERR_FD) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (c) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            return file_read(lookup(b), 0, d, true);
+        }
+        case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
+            if (!ensure_files(*task)) {
+                return MINIOS_PROC_LINUX_ENOMEM_CODE;
+            }
+            return by_path(*task->fd_table, b, 0, c, true);
+        }
+        case MINIOS_PROC_LINUX_FSTAT_NUMBER: {
+            const auto* file = lookup(a);
+            return describe(file ? file->inode : nullptr, b);
+        }
+        case MINIOS_PROC_LINUX_EXIT_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER: {
+            sched::exit_current(static_cast<i32>(a & MINIOS_PROC_LINUX_EXIT_MASK));
+        }
+        case MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_GETPID_NUMBER: {
+            return task->pid;
+        }
+        case MINIOS_PROC_LINUX_GETPPID_NUMBER: {
+            return task->ppid;
+        }
+        case MINIOS_PROC_LINUX_GETUID_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_GETEUID_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_GETGID_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_GETEGID_NUMBER: {
+            return 0;
+        }
+        case MINIOS_PROC_LINUX_BRK_NUMBER: {
+            return static_cast<i64>(mm::mm_brk(task->mm, a));
+        }
+        case MINIOS_PROC_LINUX_MUNMAP_NUMBER: {
+            const auto unmapped = mm::mm_munmap(task->mm, a, b);
+            return unmapped ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        case MINIOS_PROC_LINUX_MMAP_NUMBER: {
+            if (d != MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (!c || c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            const auto va = mm::mm_mmap_anon(task->mm, a, b, static_cast<u32>(c));
+            return va ? static_cast<i64>(va) : MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        case MINIOS_PROC_LINUX_PRLIMIT64_NUMBER: {
+            return update_limit(*task, a, b, c, d);
+        }
+        default: {
+            return MINIOS_PROC_LINUX_ENOSYS_CODE;
+        }
+    }
+}
+
+}  // namespace proc::linux_abi

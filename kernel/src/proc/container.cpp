@@ -1,0 +1,141 @@
+#include <lib/kprintf.hpp>
+#include <lib/string.hpp>
+#include <proc/container.hpp>
+
+namespace proc {
+
+bool Cgroup::try_charge_memory(u64 pages) {
+    sync::IrqLockGuard g(this->lock);
+    const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
+    if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
+        ++this->memory_oom_rejects;
+        return false;
+    }
+    this->memory_current_pages += pages;
+    return true;
+}
+
+void Cgroup::uncharge_memory(u64 pages) {
+    sync::IrqLockGuard g(this->lock);
+    if (this->memory_current_pages >= pages) {
+        this->memory_current_pages -= pages;
+    } else {
+        this->memory_current_pages = 0;
+    }
+}
+
+bool Cgroup::account_cpu(u64 ticks) {
+    sync::IrqLockGuard g(this->lock);
+    const auto remaining = UINT64_MAX - this->cpu_used_ticks;
+    this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
+    if (this->cpu_quota_ticks > 0 && this->cpu_used_ticks >= this->cpu_quota_ticks) {
+        ++this->cpu_throttles;
+        return false;  // Throttled!
+    }
+    return true;
+}
+
+namespace container {
+
+namespace {
+
+constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
+
+sync::IrqSpinLock g_ct_lock;
+PidNamespace g_root_pid_ns{};
+MountNamespace g_root_mnt_ns{};
+Cgroup g_root_cgroup{};
+Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
+usize g_num_cgroups = 0;
+
+}  // namespace
+
+void init() {
+    strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
+    g_root_pid_ns.parent = nullptr;
+    strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
+    strncpy(g_root_mnt_ns.root_path, "/", sizeof(g_root_mnt_ns.root_path) - 1);
+    strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
+    g_root_cgroup.memory_max_pages = 0;
+    g_root_cgroup.cpu_quota_ticks = 0;
+
+    sync::IrqLockGuard g(g_ct_lock);
+    g_cgroups[0] = &g_root_cgroup;
+    g_num_cgroups = 1;
+}
+
+PidNamespace* create_pid_ns(const char* name) {
+    auto* ns = new PidNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
+    ns->parent = &g_root_pid_ns;
+    ns->next_pid.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    ns->task_count.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return ns;
+}
+
+MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
+    auto* ns = new MountNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    strncpy(ns->name, name ? name : "mnt", sizeof(ns->name) - 1);
+    strncpy(ns->root_path, root_path ? root_path : "/overlay", sizeof(ns->root_path) - 1);
+    return ns;
+}
+
+Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
+    auto* cg = new Cgroup();
+    if (!cg) {
+        return nullptr;
+    }
+    strncpy(cg->name, name ? name : "cg", sizeof(cg->name) - 1);
+    cg->memory_max_pages = mem_max_pages;
+    cg->cpu_quota_ticks = cpu_quota_ticks;
+
+    sync::IrqLockGuard g(g_ct_lock);
+    if (g_num_cgroups == MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
+        delete cg;
+        return nullptr;
+    }
+    g_cgroups[g_num_cgroups++] = cg;
+    return cg;
+}
+
+void destroy_cgroup(Cgroup* group) {
+    sync::IrqLockGuard guard(g_ct_lock);
+    // 第 0 项是永久存在的根组，其他组在最后一个任务回收后释放。
+    for (usize i = 1; i < g_num_cgroups; ++i) {
+        if (g_cgroups[i] == group) {
+            g_cgroups[i] = g_cgroups[--g_num_cgroups];
+            g_cgroups[g_num_cgroups] = nullptr;
+            delete group;
+            return;
+        }
+    }
+}
+
+usize format_proc_cgroups(char* buf, usize cap) {
+    usize pos = 0;
+    pos += lib::ksnprintf(buf + pos, cap - pos,
+                          "#subsys_name  mem_cur/max(pg)  oom_rej  cpu_used/quota  "
+                          "throttles  tasks\n");
+    sync::IrqLockGuard g(g_ct_lock);
+    for (usize i = 0; i < g_num_cgroups && pos < cap; ++i) {
+        Cgroup* cg = g_cgroups[i];
+        pos += lib::ksnprintf(buf + pos, cap - pos, "%-12s  %4lu / %-8lu  %7lu  %6lu / %-6lu  %9lu  %5u\n", cg->name,
+                              cg->memory_current_pages, cg->memory_max_pages, cg->memory_oom_rejects,
+                              cg->cpu_used_ticks, cg->cpu_quota_ticks, cg->cpu_throttles, cg->nr_tasks);
+    }
+    return pos;
+}
+
+usize group_count() {
+    sync::IrqLockGuard guard(g_ct_lock);
+    return g_num_cgroups;
+}
+
+}  // namespace container
+}  // namespace proc

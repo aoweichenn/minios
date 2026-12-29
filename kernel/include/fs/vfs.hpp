@@ -1,0 +1,235 @@
+#pragma once
+
+#include <abi/limits.hpp>
+#include <abi/stat.hpp>
+#include <fs/page_cache.hpp>
+#include <lib/atomic.hpp>
+#include <lib/list.hpp>
+#include <lib/types.hpp>
+#include <sched/task.hpp>
+#include <sync/seqlock.hpp>
+#include <sync/spinlock.hpp>
+
+namespace fs {
+
+// Open flags
+constexpr u32 MINIOS_FS_OPEN_RDONLY_MODE = 0x000;
+constexpr u32 MINIOS_FS_OPEN_WRONLY_MODE = 0x001;
+constexpr u32 MINIOS_FS_OPEN_RDWR_MODE = 0x002;
+constexpr u32 MINIOS_FS_OPEN_CREATE_MASK = 0x040;
+constexpr u32 MINIOS_FS_OPEN_TRUNCATE_MASK = 0x200;
+constexpr u32 MINIOS_FS_OPEN_APPEND_MASK = 0x400;
+constexpr u32 MINIOS_FS_OPEN_DIRECT_MASK = 0x4000;  // Bypass Page Cache directly to backing store
+
+// Poll / Epoll event masks
+constexpr u32 MINIOS_FS_POLL_IN_MASK = 0x001;
+constexpr u32 MINIOS_FS_POLL_OUT_MASK = 0x004;
+constexpr u32 MINIOS_FS_POLL_ERR_MASK = 0x008;
+constexpr u32 MINIOS_FS_POLL_HUP_MASK = 0x010;
+
+enum class InodeType : u8 {
+    MINIOS_FS_INODE_REGULAR_TYPE = 1,
+    MINIOS_FS_INODE_DIRECTORY_TYPE = 2,
+    MINIOS_FS_INODE_CHAR_DEV_TYPE = 3,
+    MINIOS_FS_INODE_PIPE_TYPE = 4,
+    MINIOS_FS_INODE_SOCKET_TYPE = 5,
+    MINIOS_FS_INODE_EPOLL_TYPE = 6,
+};
+
+struct Superblock;
+struct Inode;
+struct Dentry;
+struct File;
+
+struct DirEntryInfo {
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    u64 ino;
+    InodeType type;
+    u64 size;
+};
+
+// inode 为借用指针。仅成功且指针为空时，VFS 才能缓存名字不存在的结果。
+struct LookupResult {
+    Inode* inode = nullptr;
+    bool failed = false;
+};
+
+struct InodeOps {
+    LookupResult (*lookup)(Inode* dir, const char* name) = nullptr;
+    Inode* (*create)(Inode* dir, const char* name) = nullptr;
+    Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
+    // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
+    bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
+    bool (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
+    usize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries) = nullptr;
+    bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
+    bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
+    void (*truncate)(Inode* inode, u64 new_size) = nullptr;
+    // stage 是调用者独占的、已写完的临时 tmpfs 文件。仅在成功时发布新内容。
+    bool (*replace)(Inode* target, Inode* stage) = nullptr;
+    // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
+    void (*destroy)(Inode* inode) = nullptr;
+};
+
+struct FileOps {
+    isize (*read)(File* file, void* buf, usize len) = nullptr;
+    isize (*write)(File* file, const void* buf, usize len) = nullptr;
+    u32 (*poll)(File* file, sched::WaitQueueHead** out_wq) = nullptr;
+    bool (*sync)(File* file) = nullptr;
+    void (*close)(File* file) = nullptr;
+};
+
+// Layer 4: Superblock (represents a mounted filesystem instance)
+struct Superblock {
+    char fs_type[24]{};
+    Dentry* root = nullptr;
+    bool (*sync_fs)(Superblock* sb) = nullptr;
+    void* fs_priv = nullptr;
+};
+
+// Layer 3: Inode (represents a unique file entity — no filename!)
+struct Inode {
+    u64 ino = 0;
+    InodeType type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    u64 size = 0;
+    u64 max_bytes = ~0ULL;
+    u32 nlink = 1;
+    lib::Atomic<u32> refcount{1};
+    Superblock* sb = nullptr;
+    const InodeOps* iops = nullptr;
+    const FileOps* fops = nullptr;
+    void* fs_priv = nullptr;
+
+    // Embedded Page Cache list head for this inode (AddressSpace)
+    lib::ListHead cached_pages{};
+
+    void init_lists() { this->cached_pages.init(); }
+};
+
+// Layer 2: Dentry (path component node cached in Dcache with SeqLock for
+// RCU-walk!)
+struct Dentry {
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES]{};
+    Dentry* parent = nullptr;
+    lib::Atomic<Inode*> inode{nullptr};         // nullptr => Negative Dentry!
+    lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
+    sync::SeqLock d_seq;
+    sync::IrqSpinLock lifetime_lock;  // 串行化打开取引用和删除最后一个名字。
+    lib::ListHead hash_link{};
+    lib::ListHead sibling_link{};
+    lib::ListHead children{};
+
+    void init_lists() {
+        this->hash_link.init();
+        this->sibling_link.init();
+        this->children.init();
+    }
+};
+
+// Layer 1: File (represents an open file description with independent offset &
+// FileOps)
+struct File {
+    Dentry* dentry = nullptr;
+    Inode* inode = nullptr;
+    u64 offset = 0;
+    u32 flags = 0;
+    lib::Atomic<u32> refcount{1};
+    const FileOps* fops = nullptr;
+    void* priv = nullptr;
+    // Sequential readahead window state (Topic A4)
+    u64 ra_last_page = ~0ULL;
+    u32 ra_window = 0;
+};
+
+// Per-process File Descriptor Table (fd -> File*)
+class FdTable {
+public:
+    static constexpr usize MINIOS_FS_FD_HARD_LIMIT = 65536;
+    FdTable() = default;
+    ~FdTable();
+    FdTable(const FdTable&) = delete;
+    FdTable& operator=(const FdTable&) = delete;
+    // 软限制只约束新编号。降低限制不关闭现有描述符，越界请求失败并保留原值。
+    bool set_limit(usize limit);
+    usize limit();
+    // 成功转移一个引用。扩容按倍增分配，失败时表和原引用不变。
+    i32 alloc_fd(File* file);
+    i32 alloc_fd_from(File* file, i32 min_fd);
+    // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
+    File* get(i32 fd);
+    bool close(i32 fd);
+    void close_all();
+    FdTable* clone();
+    i32 dup(i32 old_fd);
+    i32 dup2(i32 old_fd, i32 new_fd);
+
+private:
+    sync::IrqSpinLock lock_;
+    // 仅跳过已经确定占用的前缀，close 后可以复用低号描述符。
+    usize next_fd_ = 0;
+    usize limit_ = abi::MINIOS_ABI_FILE_OPEN_LIMIT;
+    usize capacity_ = 0;
+    File** files_ = nullptr;
+    bool grow_locked(usize fd);
+};
+
+struct DcacheStats {
+    u64 rcu_hits;
+    u64 ref_hits;
+    u64 misses;
+    u64 negative_hits;
+};
+
+// ---------------------------------------------------------------------------
+// Generic Page-Cache-backed FileOps (shared by filesystems using Page Cache)
+// ---------------------------------------------------------------------------
+extern const FileOps MINIOS_FS_CACHE_FILE_OPS;
+
+// ---------------------------------------------------------------------------
+// Core VFS API
+// ---------------------------------------------------------------------------
+
+void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt
+              // (minifs), /overlay
+
+bool mount(const char* mountpoint, Superblock* sb);
+Dentry* root_dentry();
+
+// Path resolution (uses lock-free RCU-walk fast path with SeqLock validation!)
+Dentry* path_lookup(const char* path, bool allow_negative = false);
+
+File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
+// 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
+[[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
+void file_get(File* f);
+void file_put(File* f);
+
+isize read(File* file, void* buf, usize len);
+isize write(File* file, const void* buf, usize len);
+bool fsync(File* file);
+// 借用两个普通文件句柄。源从偏移零顺序读至 EOF，目标须可写且与源不同。
+// 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
+[[nodiscard]] bool replace_contents(File* source, File* destination);
+void close(File* file);
+
+bool mkdir(const char* path);
+bool unlink(const char* path);
+bool link(const char* old_path, const char* new_path);
+usize readdir(const char* path, DirEntryInfo* out, usize max_entries);
+
+// Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
+FdTable& kernel_fd_table();
+
+DcacheStats dcache_stats();
+usize list_mounts(char* buf, usize cap);
+
+// Built-in filesystem factories
+Superblock* create_tmpfs();
+Superblock* create_procfs();
+Superblock* create_minifs(bool format_if_needed = true);
+Superblock* create_overlayfs(const char* lower_path, const char* upper_path);
+
+using MiniFsStats = abi::UserMiniFsStats;
+bool get_minifs_stats(MiniFsStats& out);
+
+}  // namespace fs

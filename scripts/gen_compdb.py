@@ -1,79 +1,56 @@
 #!/usr/bin/env python3
-"""Generate compile_commands.json directly from Makefile variables for VSCode/clangd."""
+"""从 Makefile 的实际编译参数生成 clangd 编译数据库。"""
 
 import json
-import os
+from pathlib import Path
 import shlex
 import sys
+import tempfile
 
 
-def main() -> None:
-    if len(sys.argv) < 5:
-        print("Usage: gen_compdb.py <root_dir> <cxx> <cxxflags> <kernel_srcs...>", file=sys.stderr)
-        sys.exit(1)
+def compile_arguments(compiler, flags, path):
+    # 依赖文件由 make 管理，clangd 不应覆盖它们。保留目标架构和预处理定义。
+    options = [flag for flag in shlex.split(flags) if flag not in {"-MMD", "-MP"}]
+    return [compiler, *options, "-c", str(path)]
 
-    root = os.path.abspath(sys.argv[1])
-    cxx = sys.argv[2]
-    cxxflags = shlex.split(sys.argv[3])
-    # Strip dependency-file flags that clangd does not need
-    clean_flags = [f for f in cxxflags if f not in ("-MMD", "-MP")]
-    if "-DMINIOS_INTERACTIVE_SHELL=1" not in clean_flags:
-        clean_flags.append("-DMINIOS_INTERACTIVE_SHELL=1")
 
-    kernel_srcs = sys.argv[4:]
+def build_entries(root, compiler, kernel_flags, user_flags, sources):
+    root = root.resolve(strict=True)
     entries = []
-
-    for src in kernel_srcs:
-        abs_src = os.path.join(root, src)
-        obj = os.path.join(root, "build", os.path.splitext(src)[0] + ".o")
-        args = [cxx, *clean_flags, "-c", abs_src, "-o", obj]
+    seen = set()
+    for source in sources:
+        path = (root / source).resolve(strict=True)
+        relative = path.relative_to(root)
+        if path in seen:
+            raise ValueError(f"重复的翻译单元 {relative}")
+        seen.add(path)
+        flags = user_flags if relative.parts[0] == "user" else kernel_flags
         entries.append({
-            "directory": root,
-            "file": abs_src,
-            "arguments": args,
+            "directory": str(root),
+            "file": str(path),
+            "arguments": compile_arguments(compiler, flags, path),
         })
+    return entries
 
-    # Also include all standalone user-space ELF64 programs
-    for uname in ("phase5_test.cpp", "ush.cpp", "hello.cpp", "crash.cpp"):
-        user_src = os.path.join(root, "user", uname)
-        if not os.path.exists(user_src):
-            continue
-        user_args = [
-            cxx,
-            "--target=riscv64-unknown-none-elf",
-            "-march=rv64gc",
-            "-mabi=lp64d",
-            "-mcmodel=medany",
-            "-Iuser",
-            "-std=c++20",
-            "-ffreestanding",
-            "-nostdlib",
-            "-nostdinc++",
-            "-fno-builtin",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-fno-pie",
-            "-fno-stack-protector",
-            "-Wall",
-            "-Wextra",
-            "-O2",
-            "-c",
-            user_src,
-            "-o",
-            os.path.join(root, "build", "user_" + os.path.splitext(uname)[0] + ".o"),
-        ]
-        entries.append({
-            "directory": root,
-            "file": user_src,
-            "arguments": user_args,
-        })
 
-    out_path = os.path.join(root, "compile_commands.json")
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(entries, f, indent=2)
-        f.write("\n")
+def publish(path, entries):
+    # 临时文件与目标在同一个目录。索引器只会读到上一版或完整的新版本。
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
+    candidate = Path(temporary.name)
+    try:
+        with temporary:
+            json.dump(entries, temporary, indent=2)
+            temporary.write("\n")
+        candidate.replace(path)
+    finally:
+        candidate.unlink(missing_ok=True)
 
-    print(f"[IDE] Generated {out_path} ({len(entries)} translation units)")
+
+def main():
+    compiler, kernel_flags, user_flags, *sources = sys.argv[1:]
+    entries = build_entries(Path.cwd(), compiler, kernel_flags, user_flags, sources)
+    publish(Path("compile_commands.json"), entries)
+    print(f"[IDE] compile_commands.json ({len(entries)} files)")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,11 @@
 - **[00-prereq-hardware-riscv-asm.md](lessons/00-prereq-hardware-riscv-asm.md)** — 《零基础先修手册：计算机硬件、开机启动、RISC-V 架构与汇编完全入门》
   - 彻底讲透：CPU/RAM/MMIO/PLIC 四大件、上电到 `kmain()` 的 5 步启动流、`M/S/U` 三大特权级、32 个通用寄存器与 8 个核心 CSR、看懂全仓库全部汇编只需记住的 **15 条指令速查表**（附 `entry.S`/`switch.S` 逐行中文翻译）、5 分钟看懂 Sv39 页表与 TLB Shootdown。
 
-## 推荐学习方式
+## 运行当前课程代码
+
+从[课程分支索引](lessons.md)选择对应的 `course/lesson-NN` 分支。`main` 的内核与 `course/lesson-20` 一致，可在仓库根目录运行 `make test-all`。要比较前后两课，以内存管理为例，执行 `git diff --stat course/lesson-01..course/lesson-02`。新版目录和验收命令见[工程指南](engineering.md)。
+
+## 复现教材中的原版实验
 
 先在本版仓库查看差异，运行教材提供的实验脚本。脚本会自行导出课程标签。若要手动修改某个标签的内核，用独立工作树，避免切换正在阅读和运行脚本的目录。
 

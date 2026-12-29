@@ -1,7 +1,7 @@
 # Topic E: Dual-Track QEMU + GDB Lab (minios <-> Linux 6.x RISC-V 64)
 
 QEMU      := qemu-system-riscv64
-GDB       := $(shell command -v riscv64-unknown-elf-gdb || command -v gdb-multiarch || command -v lldb)
+GDB       := $(shell command -v riscv64-unknown-elf-gdb || command -v gdb-multiarch || command -v gdb || command -v lldb)
 MINIOS_ELF := ../build/kernel.elf
 
 LINUX_DIR  := artifacts

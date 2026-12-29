@@ -1,16 +1,64 @@
-# minios — 从零手写的 RISC-V 64 (C++20) 现代类 Linux 教学内核
+# MiniOS · RISC-V 64 教学内核（第 20 课完整版）
 
-`minios` 是一个面向 **深入理解现代 Linux 内核与高并发/存储/网络核心机制** 的教学与实战操作系统内核，基于 **RISC-V 64 (`rv64gc` + `Sv39` + QEMU `virt`)** 与 **Freestanding C++20 + 少量汇编** 从零构建。
+MiniOS 用 freestanding C++20 和少量 RISC-V 汇编实现一个可在 QEMU 上运行的教学内核。`main` 包含第 20 课的完整实现、教材和配套实验。
 
-设计哲学：**驱动保持极简薄封装，把核心篇幅均衡投入现代 Linux 四大支柱——内存管理、多核并发与调度、VFS 与持久化文件系统、网络协议栈与现代高性能 I/O (`epoll` / `sendfile` / `io_uring` / `eBPF`)**，每个阶段均在 Git 上保留独立标签与中文深度文档，方便逐阶段 `git checkout` / `git diff` 慢慢精读。
+| 学习目标 | 入口 |
+| --- | --- |
+| 从硬件、汇编和启动开始 | [先修手册](docs/lessons/00-prereq-hardware-riscv-asm.md) · [21 课讲义](docs/CURRICULUM.md) |
+| 逐课手写和调试 | [课程分支索引](docs/lessons.md) · [工程指南](docs/engineering.md) · [学习路线](docs/roadmap.md) |
+| 阅读完整内核 | [工程导读](docs/design.md) · [按调用链读源码](docs/subsystems.md) · [容量和边界测试](docs/limits.md) |
+| 对照 Linux | [第 20 课实验](docs/workshop.md) · [Linux 接口实验](docs/linux-abi.md) · [双内核调试](linux-lab/README.md) |
+| 阅读教材或离线学习 | [19 章教材 PDF](docs/minios-book.pdf) · [配套讲义 PDF](docs/minios-curriculum.pdf) |
 
----
+**如何选择版本**　逐课编译用 `course/lesson-00` 到 `course/lesson-20` 分支。教材中的 `lesson-00` 到 `lesson-20` 是原版标签，部分源码路径和实验输出与当前分支不同。`scripts/book_*.py` 从包含教材的 `main` 根目录运行，使用标签的实验会自行导出对应版本。
 
-### 教材与可复现实验
+## 在 QEMU 中验证
 
-[阅读教材](docs/minios-book.pdf) · [配套讲义](docs/minios-curriculum.pdf) · [查看实验补丁](docs/labs/probes/)
+准备 GNU Make、Clang/LLD、LLVM 工具、Python 3 和带 OpenSBI 的 QEMU。具体配置见[工程指南](docs/engineering.md)。
 
-前三章另有[硬件、启动与中断实验](docs/labs/machine/)。在本版仓库根目录运行 `python3 scripts/book_machine.py`，也可以在末尾指定一组。需要下文的构建工具、Python 3.9+、Git 和本地标签 `lesson-00`、`lesson-01`。脚本在临时目录操作。
+```sh
+make -j4 build
+make test-all
+make test-shell
+make shell
+```
+
+`-j4` 限制并行构建任务数。`test-shell` 使用独立临时磁盘做自动验收，`shell` 启动交互环境。可输入 `help` 查看本课实际命令，用 `poweroff` 退出。`make test-p6` 和 `make test-p8` 可分别检查文件系统与事件驱动 I/O。
+
+`make utm` 可以生成含交互内核与稀疏磁盘的 UTM 包。已有的同名目录会受到保护。
+
+`make test-http` 在本机测试响应分片、正文和回环服务。课程客户端只支持明文 HTTP，下载中途失败可能留下部分文件。
+
+[Linux 对照实验](docs/linux-abi.md)说明了 `make test-linux` 的独立依赖与兼容范围。
+
+## 各阶段补充材料
+
+| Git 分支 | 课程阶段 | 核心主题 | 配套文档 | 原版讲义 |
+| :--- | :--- | :--- | :--- | :--- |
+| `course/lesson-00` | 主线 | 裸机启动底座（OpenSBI / `entry.S` / UART / `kprintf` / DTB） | [docs/roadmap.md](docs/roadmap.md) | [第 00 课：裸机启动底座（OpenSBI / `entry.S` / UART / `kprintf` / DTB）](docs/lessons/lesson-00.md) |
+| `course/lesson-01` | 主线 | 陷入汇编 `TrapFrame`、`ebreak`、100 Hz 时钟、PLIC 与栈回溯 | [docs/labs/phase1_trap_timer.md](docs/labs/phase1_trap_timer.md) | [第 01 课：陷入汇编 `TrapFrame`、`ebreak`、100 Hz 时钟、PLIC 与栈回溯](docs/lessons/lesson-01.md) |
+| `course/lesson-02` | 主线 | DTB 解析 + Buddy System + Sv39 页表 + Per-CPU SLUB | [docs/phases/phase2_mm.md](docs/phases/phase2_mm.md) | [第 02 课：DTB 解析 + Buddy System + Sv39 页表 + Per-CPU SLUB](docs/lessons/lesson-02.md) |
+| `course/lesson-03` | 主线 | 4 核 OpenSBI HSM SMP + TicketLock / SeqLock / RCU / IPI | [docs/phases/phase3_smp_sync.md](docs/phases/phase3_smp_sync.md) | [第 03 课：4 核 OpenSBI HSM SMP + TicketLock / SeqLock / RCU / IPI](docs/lessons/lesson-03.md) |
+| `course/lesson-04` | 主线 | Per-CPU RunQueue + EEVDF/CFS 抢占调度 + WaitQueue | [docs/phases/phase4_sched.md](docs/phases/phase4_sched.md) | [第 04 课：Per-CPU RunQueue + EEVDF/CFS 抢占调度 + WaitQueue](docs/lessons/lesson-04.md) |
+| `course/lesson-05` | 主线 | U-Mode ELF64 + Syscall + VMA + Demand Paging + COW `fork` + `mmap` | [docs/phases/phase5_user_vm.md](docs/phases/phase5_user_vm.md) | [第 05 课：U-Mode ELF64 + Syscall + VMA + Demand Paging + COW `fork` + `mmap`](docs/lessons/lesson-05.md) |
+| `course/lesson-06` | 主线 | 4 层 VFS + RCU-walk + Page Cache + `minifs` + WAL + OverlayFS | [docs/phases/phase6_vfs_fs.md](docs/phases/phase6_vfs_fs.md) | [第 06 课：4 层 VFS + RCU-walk + Page Cache + `minifs` + WAL + OverlayFS](docs/lessons/lesson-06.md) |
+| `course/lesson-07` | 主线 | VirtIO-Net + `SkBuff` + ARP/IPv4/ICMP/UDP/TCP + VFS Socket | [docs/phases/phase7_net.md](docs/phases/phase7_net.md) | [第 07 课：VirtIO-Net + `SkBuff` + ARP/IPv4/ICMP/UDP/TCP + VFS Socket](docs/lessons/lesson-07.md) |
+| `course/lesson-08` | 主线 | `pipe` + `epoll` (LT & ET) 并发 TCP + 绕过用户缓冲区的 `sendfile()` | [docs/phases/phase8_epoll.md](docs/phases/phase8_epoll.md) | [第 08 课：`pipe` + `epoll` (LT & ET) 并发 TCP + 跨页 `sendfile()`](docs/lessons/lesson-08.md) |
+| `course/lesson-09` | 主线 | `io_uring` (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier + Shell | [docs/phases/phase9_iouring_shell.md](docs/phases/phase9_iouring_shell.md) | [第 09 课：`io_uring` (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier + Shell](docs/lessons/lesson-09.md) |
+| `course/lesson-10` ~ `course/lesson-15` | 工程进阶 | 8 GiB RAM / 64 GiB VirtIO-PCI / `minifs-v3` 块组与 extent / 中断 UART & 现代终端 / TCP 可靠传输实验+DNS+HTTP / `clangd` 规范 / 独立 U-Mode ELF64 Shell (`/bin/ush`) | [docs/CURRICULUM.md](docs/CURRICULUM.md) | [第 10 课](docs/lessons/lesson-10.md) · [第 11 课](docs/lessons/lesson-11.md) · [第 12 课](docs/lessons/lesson-12.md) · [第 13 课](docs/lessons/lesson-13.md) · [第 14 课](docs/lessons/lesson-14.md) · [第 15 课（独立 U-Mode Shell `/bin/ush`）](docs/lessons/lesson-15.md) |
+| `course/lesson-16` | **专题 B** | 内存回收与缺页实验（`rmap` / 双链表 LRU / `zswap` / OOM / 2 MiB 大页拆分 / `mprotect`+`brk` / `mm_cpumask` / Mini-KASAN / `/proc/vmstat`） | [docs/linux_compare/02_mm_vmscan_and_fault.md](docs/linux_compare/02_mm_vmscan_and_fault.md) | [第 16 课：现代内存管理深水区（`rmap` / 双链表 LRU / `zswap` / OOM / 大页拆分 / KASAN）](docs/lessons/lesson-16.md) |
+| `course/lesson-17` | **专题 A** | CoW 写时复制文件系统（`/cow` 瞬时快照 / `reflink` / 回滚）+ `O_DIRECT` 与顺序预读 | [docs/linux_compare/04_vfs_fs_and_cow.md](docs/linux_compare/04_vfs_fs_and_cow.md) | [第 17 课：CoW 写时复制文件系统（`/cow` 瞬时快照 / `reflink` / 回滚）+ `O_DIRECT` 与顺序预读](docs/lessons/lesson-17.md) |
+| `course/lesson-18` | **专题 C** | 教学版 EEVDF + PI 锁、MCS 队列锁（比较不同锁的计时）、无锁 MPMC Ring、PID/Mount Namespace + Cgroup v2 (`run_container`) | [docs/linux_compare/03_sched_sync_and_container.md](docs/linux_compare/03_sched_sync_and_container.md) | [第 18 课：调度份额、优先级继承、MCS 交接、MPMC 发布与容器记账](docs/lessons/lesson-18.md) |
+| `course/lesson-19` | **专题 D** | `io_uring` Fixed Buffers (`IORING_REGISTER_BUFFERS`) + Mini-eBPF 动态内核 Tracepoint | [docs/linux_compare/05_net_epoll_iouring_ebpf.md](docs/linux_compare/05_net_epoll_iouring_ebpf.md) | [第 19 课：固定读、完成队列与动态跟踪](docs/lessons/lesson-19.md) |
+| `course/lesson-20` | **专题 E** | Linux 6.x 对照实验室 (`linux-lab/`) + 五大子系统逐行源码对照笔记 + 完整课程导览 | [docs/CURRICULUM.md](docs/CURRICULUM.md) | [第 20 课：匿名缺页、双内核调试、页固定与写时复制](docs/lessons/lesson-20.md) |
+
+## 教材与可复现实验
+
+[实验补丁](docs/labs/probes/)和[讲义目录](docs/CURRICULUM.md)按原版标签组织。要复现第 15 课的交互环境，可以运行 `python3 scripts/book_exec.py live`。它在临时副本中启动，退出后丢弃实验盘。
+
+`make book` 使用 XeLaTeX 和 Maple Mono NF CN 字体生成教材。`make pdf` 使用 Python 和 macOS 上的 Google Chrome 导出配套讲义。两条命令都会更新对应的 PDF，阅读已有文件无需重新生成。
+
+前三章另有[硬件、启动与中断实验](docs/labs/machine/)。在本版仓库根目录运行 `python3 scripts/book_machine.py`，也可以在末尾指定一组。需要上面的构建工具、Python 3.9+、Git 和本地标签 `lesson-00`、`lesson-01`。脚本在临时目录操作。
 
 | 参数 | 实验 |
 | --- | --- |
@@ -52,7 +100,7 @@
 
 第 19 章的[综合实验](docs/labs/fork/)从两张页表追到创建子进程时的额外内存。仅需 Python 即可运行 `python3 scripts/book_fork_audit.py`，从实测物理页号重新计算十组对照。用 `python3 scripts/book_fork.py` 复现课程内核的复制与复用，Linux 运行步骤见[第 20 课](docs/lessons/lesson-20.md)与[调试指南](linux-lab/README.md)。
 
-第 1 至 7 章从字节和栈帧追到 COW 与跨核 TLB 刷新。准备好下文的构建工具、Python 3 和 Git 标签后，在本版仓库根目录运行 `python3 scripts/book_labs.py`。脚本分别提取各课临时副本，先验收原版，再应用观测补丁，不修改工作区。可在命令后加两位课号单独运行。
+第 1 至 7 章从字节和栈帧追到 COW 与跨核 TLB 刷新。准备好上面的构建工具、Python 3 和 Git 标签后，在本版仓库根目录运行 `python3 scripts/book_labs.py`。脚本分别提取各课临时副本，先验收原版，再应用观测补丁，不修改工作区。可在命令后加两位课号单独运行。
 
 | 课号 | 观测内容 |
 | --- | --- |
@@ -60,64 +108,3 @@
 | 02、03 | 三级页表槽和空闲页差值、RCU 读侧的反汇编 |
 | 04、05 | 单核两线程和三线程的 CPU 份额、数组跨页与 COW 页的引用变化 |
 | 18 | 调度器改用加权平均后，复测第 04 课的双线程反例 |
-
-## 一、核心特性总览（全量实测运行于 QEMU 4 核）
-
-- **启动与硬件层 (`phase-0`, `phase-1`)**：OpenSBI v3.0 引导进入 S-Mode (`0x80200000`)、4 KiB 页对齐链接脚本、C++20 `.init_array`、每核引导栈、`TrapFrame` 完整现场保存恢复、`ebreak` 动态 2/4 字节指令长度处理、100 Hz 时钟中断、帧指针调用栈回溯 (`dump_stack`)。
-- **现代内存管理 (`phase-2`, `phase-5`)**：DTB 二进制解析探测 RAM/CPU、**Buddy System** (Order 0..10) 物理页帧分配与 XOR 合并、**Sv39 三级页表 + 2 MiB Megapage 大页 + W^X 权限隔离**、**Per-CPU 无锁快路径 SLUB**（含 `0x6B` 释放毒化）、`MmStruct` + `VmArea`、**懒分配 Demand Paging**、**写时复制 (COW) `fork`**、`mmap`/`munmap`、跨核 TLB Shootdown (`sbi::remote_sfence_vma`)。
-- **多核并发与抢占式调度 (`phase-3`, `phase-4`)**：OpenSBI HSM 拉起 **4 核 SMP**、64 字节对齐 `PerCpu` (`tp` 寄存器)、**TicketSpinLock / IrqSpinLock**、**PerCpuCounter**、**SeqLock**、**Epoch/QS RCU**、跨核 SBI IPI、**Per-CPU RunQueue + 简化 EEVDF/CFS 调度器**、跨核工作窃取、`WaitQueueHead`（早期版本的唤醒边界见第 6、9 章）。
-- **用户态与系统调用 (`phase-5`)**：Linux 风格 `sscratch` U-Mode ↔ S-Mode 陷入切换、真实独立编译的 **RISC-V ELF64 加载器**、基于 `sstatus.SUM` 的 `copy_from_user`/`copy_to_user`。
-- **VFS 与文件系统深水区 (`phase-6`)**：4 层 VFS（`Superblock`/`Inode`/`Dentry`/`File`）+ 挂载树、**Dcache RCU-walk 无锁路径查找** (`SeqLock + RCU`) 与 Negative Dentry、**统一 Page Cache + LRU 淘汰与脏页回写**、`tmpfs`、动态 `/proc` (`meminfo`/`stat`/`mounts`)、极简 VirtIO-Blk MMIO 驱动、**类 ext2 持久化 `minifs`**（跨重启持久化）、**WAL 预写日志 + CRC32 写失败注入与重放**、**迷你 OverlayFS**（Copy-Up + Whiteout）。
-- **网络协议栈与高性能 I/O（第 07 至 09 课）** 覆盖 VirtIO-Net、`SkBuff` 的头尾指针、ARP、IPv4、ICMP、UDP、TCP 回显与 VFS Socket，以及 `pipe`、`epoll`、`sendfile`、`io_uring`、迷你 eBPF 和串口 Shell。第 07 课原版的 `cwnd` 会增长，发送循环尚未据此限流。最后一段 FIN 也可能找不到已注销的主动端。第 9 章逐段验证原版与实验改造版的差异。
-
----
-
-## 二、快速上手（macOS Apple Silicon + Homebrew LLVM + QEMU）
-
-```bash
-# 1. 编译内核与用户态 ELF64 测试程序（0 警告，强制 -Wframe-larger-than=2048）
-make build
-
-# 2. 一键运行 Phase 0 ~ Phase 9 全套自动化 QEMU 回归测试
-make test-all
-
-# 3. 单独运行某个阶段的测试（例如 Phase 6 文件系统或 Phase 8 epoll）
-make test-p6
-make test-p8
-
-# 4. 启动第 15 课的四核交互机，使用新建的临时磁盘
-python3 scripts/book_exec.py live
-# 在来宾中输入 hello "red blue" 42，输入 exit 可关机。
-```
-
-**磁盘提醒**　第 15 课和当前 Makefile 的 `shell` 目标会清理整个 `build` 目录，包括其中的磁盘镜像。请将需要保留的数据放在构建目录之外。`live` 只使用从课程标签导出的副本，退出后丢弃来宾磁盘。
-
-> **UTM 加载说明**：在 UTM 中新建 **Emulate → RISC-V 64-bit (`virt`)** 虚拟机，关闭 UEFI Boot，添加 QEMU 参数 `-bios default -kernel <路径>/build/kernel.elf`，删除 Display 并添加 **Serial (Built-in Terminal)**，即可直接在 UTM 里运行并交互（切换配置后用 `make -B build INTERACTIVE=1` 强制重建，另配适合当前版本的磁盘和网络设备）。
-
----
-
-## 三、21 课渐进式学习指南（`lesson-00` ~ `lesson-20` + 零基础先修手册）
-
-完整 Git 提交历史已整理为 **21 节从 0 到 1、逐课可独立编译验收的渐进式课程**，并在 `main` 分支的 **`docs/lessons/`** 目录下配齐了 **22 篇零硬件基础也能读懂的完整中文讲义（4,180+ 行）**：
-
-- **零基础必读先修**：[docs/lessons/00-prereq-hardware-riscv-asm.md](docs/lessons/00-prereq-hardware-riscv-asm.md)（硬件四大件、开机启动全流程、RISC-V 3 张核心表、15 条汇编指令速查 + 逐行翻译、5 分钟懂 Sv39 页表）
-- **完整 21 课目录与讲义直达**：[docs/CURRICULUM.md](docs/CURRICULUM.md) | **总路线图**：[docs/roadmap.md](docs/roadmap.md)
-
-| Git 标签 | 课程阶段 | 深度教学讲义（直达阅读） |
-| :--- | :--- | :--- |
-| `lesson-00` | 主线 | [第 00 课：裸机启动底座（OpenSBI / `entry.S` / UART / `kprintf` / DTB）](docs/lessons/lesson-00.md) |
-| `lesson-01` | 主线 | [第 01 课：陷入汇编 `TrapFrame`、`ebreak`、100 Hz 时钟、PLIC 与栈回溯](docs/lessons/lesson-01.md) |
-| `lesson-02` | 主线 | [第 02 课：DTB 解析 + Buddy System + Sv39 页表 + Per-CPU SLUB](docs/lessons/lesson-02.md) |
-| `lesson-03` | 主线 | [第 03 课：4 核 OpenSBI HSM SMP + TicketLock / SeqLock / RCU / IPI](docs/lessons/lesson-03.md) |
-| `lesson-04` | 主线 | [第 04 课：Per-CPU RunQueue + EEVDF/CFS 抢占调度 + WaitQueue](docs/lessons/lesson-04.md) |
-| `lesson-05` | 主线 | [第 05 课：U-Mode ELF64 + Syscall + VMA + Demand Paging + COW `fork` + `mmap`](docs/lessons/lesson-05.md) |
-| `lesson-06` | 主线 | [第 06 课：4 层 VFS + RCU-walk + Page Cache + `minifs` + WAL + OverlayFS](docs/lessons/lesson-06.md) |
-| `lesson-07` | 主线 | [第 07 课：VirtIO-Net + `SkBuff` + ARP/IPv4/ICMP/UDP/TCP + VFS Socket](docs/lessons/lesson-07.md) |
-| `lesson-08` | 主线 | [第 08 课：`pipe` + `epoll` (LT & ET) 并发 TCP + 跨页 `sendfile()`](docs/lessons/lesson-08.md) |
-| `lesson-09` | 主线 | [第 09 课：`io_uring` (SQ/CQ + IO_LINK + SQPOLL) + Mini-eBPF Verifier + Shell](docs/lessons/lesson-09.md) |
-| `lesson-10` ~ `lesson-15` | 工程进阶 | [第 10 课](docs/lessons/lesson-10.md) · [第 11 课](docs/lessons/lesson-11.md) · [第 12 课](docs/lessons/lesson-12.md) · [第 13 课](docs/lessons/lesson-13.md) · [第 14 课](docs/lessons/lesson-14.md) · [第 15 课（独立 U-Mode Shell `/bin/ush`）](docs/lessons/lesson-15.md) |
-| `lesson-16` | **专题 B** | [第 16 课：现代内存管理深水区（`rmap` / 双链表 LRU / `zswap` / OOM / 大页拆分 / KASAN）](docs/lessons/lesson-16.md) |
-| `lesson-17` | **专题 A** | [第 17 课：CoW 写时复制文件系统（`/cow` 瞬时快照 / `reflink` / 回滚）+ `O_DIRECT` 与顺序预读](docs/lessons/lesson-17.md) |
-| `lesson-18` | **专题 C** | [第 18 课：调度份额、优先级继承、MCS 交接、MPMC 发布与容器记账](docs/lessons/lesson-18.md) |
-| `lesson-19` | **专题 D** | [第 19 课：固定读、完成队列与动态跟踪](docs/lessons/lesson-19.md) |
-| `lesson-20` | **专题 E** | [第 20 课：匿名缺页、双内核调试、页固定与写时复制](docs/lessons/lesson-20.md) |

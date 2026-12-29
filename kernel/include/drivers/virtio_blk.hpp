@@ -1,0 +1,29 @@
+#pragma once
+
+#include <lib/types.hpp>
+
+namespace drivers::virtio_blk {
+
+constexpr usize MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES = 4096;  // 8 x 512B sectors per filesystem block
+
+// Probe QEMU virt MMIO slots (0x10001000..0x10008000) for VirtIO-Blk (Device ID
+// = 2). If no VirtIO disk is attached, falls back to a 2 MiB in-memory RAM disk
+// backend so tests still run.
+bool init();
+bool is_real_virtio();
+u64 total_blocks();
+
+// Synchronous 4 KiB block read/write (returns false on I/O error or injected
+// crash fault)
+bool read_block(u64 block_no, void* buf);
+bool write_block(u64 block_no, const void* buf);
+
+// Fault injection for WAL crash-consistency testing:
+// `n == 0` disables injection; `n > 0` fails all writes after `n - 1`
+// successful writes.
+void set_crash_after_writes(u32 n);
+// 仅供串行自测，令第 nth 次合法读请求失败一次。传零取消，失败不修改缓冲区。
+void fail_read_once(u32 nth);
+void clear_crash_injection();
+
+}  // namespace drivers::virtio_blk

@@ -1,0 +1,158 @@
+#include <drivers/virtio_blk.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/page.hpp>
+#include <shell/shell.hpp>
+#include <tests/boot.hpp>
+
+namespace tests {
+using namespace ::fs;
+using namespace ::shell;
+
+namespace {
+constexpr char MINIOS_SHELL_TEST_COPY_SRC[] = "/mnt/copy_source";
+constexpr char MINIOS_SHELL_TEST_COPY_DST[] = "/tmp/copy_target";
+constexpr char MINIOS_SHELL_TEST_COPY_DATA[] = "preserved";
+
+void check_old_target(const char* path) {
+    auto* const file = fs::open(path);
+    KASSERT(file, "复制失败后丢失原目标");
+    char bytes[sizeof(MINIOS_SHELL_TEST_COPY_DATA)]{};
+    const auto count = fs::read(file, bytes, sizeof(bytes));
+    fs::close(file);
+    KASSERT(count == static_cast<isize>(strlen(MINIOS_SHELL_TEST_COPY_DATA)), "复制失败改变了目标长度");
+    KASSERT(strcmp(bytes, MINIOS_SHELL_TEST_COPY_DATA) == 0, "复制失败破坏了目标内容");
+}
+
+void run_fixture(const char* line) {
+    const auto running = exec_line(line);
+    KASSERT(running, "测试命令意外退出 Shell");
+}
+
+constexpr char MINIOS_SHELL_TEST_DISK_PATH[] = "/mnt/copy_target";
+constexpr char MINIOS_SHELL_TEST_LARGE_PATH[] = "/tmp/copy_large";
+constexpr u8 MINIOS_SHELL_TEST_TAIL_BYTE = 0x71;
+
+void write_two_pages(const char* path) {
+    auto* const file = fs::open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK);
+    KASSERT(file, "未创建跨页复制源");
+    file->offset = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto written = fs::write(file, &MINIOS_SHELL_TEST_TAIL_BYTE, 1);
+    KASSERT(written == 1, "跨页复制源写入失败");
+    const auto synced = fs::fsync(file);
+    KASSERT(synced, "跨页复制源同步失败");
+    fs::page_cache::invalidate_inode(file->inode);
+    fs::close(file);
+}
+
+void test_copy_write_failure() {
+    write_two_pages(MINIOS_SHELL_TEST_LARGE_PATH);
+    // 前两次写请求分别写新数据页，第三次开始写 WAL。三个位置都尚未提交。
+    constexpr u32 MINIOS_SHELL_TEST_FIRST_LOG_WRITE = 3;
+    for (u32 nth = 1; nth <= MINIOS_SHELL_TEST_FIRST_LOG_WRITE; ++nth) {
+        MiniFsStats before{};
+        const auto loaded = get_minifs_stats(before);
+        KASSERT(loaded, "无法获取复制前统计");
+        drivers::virtio_blk::set_crash_after_writes(nth);
+        run_fixture("cp /tmp/copy_large /mnt/copy_target");
+        drivers::virtio_blk::clear_crash_injection();
+        auto* const file = fs::open(MINIOS_SHELL_TEST_DISK_PATH);
+        KASSERT(file, "旧目标丢失");
+        fs::page_cache::invalidate_inode(file->inode);
+        fs::close(file);
+        check_old_target(MINIOS_SHELL_TEST_DISK_PATH);
+        MiniFsStats after{};
+        const auto checked = get_minifs_stats(after);
+        KASSERT(checked, "无法获取复制后统计");
+        KASSERT(before.free_blocks == after.free_blocks, "复制失败后遗留新块");
+    }
+    run_fixture("cp /tmp/copy_large /mnt/copy_target");
+    auto* const copied = fs::open(MINIOS_SHELL_TEST_DISK_PATH);
+    KASSERT(copied, "跨页重试失败");
+    fs::page_cache::invalidate_inode(copied->inode);
+    KASSERT(copied->inode->size == mm::MINIOS_MM_PAGE_SIZE_BYTES + 1, "跨页复制目标长度错误");
+    copied->offset = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    u8 value{};
+    const auto bytes = fs::read(copied, &value, 1);
+    fs::close(copied);
+    KASSERT(bytes == 1 && value == MINIOS_SHELL_TEST_TAIL_BYTE, "跨页复制丢失尾字节");
+    run_fixture("rm /tmp/copy_large");
+}
+
+void test_copy_errors() {
+    run_fixture("write /mnt/copy_source replacement");
+    run_fixture("write /tmp/copy_target preserved");
+    run_fixture("write /mnt/copy_target preserved");
+    write_two_pages(MINIOS_SHELL_TEST_COPY_SRC);
+    // 成功读取首页 inode 和数据，读取第二页的 inode 时失败。
+    constexpr u32 MINIOS_SHELL_TEST_SECOND_PAGE_READ = 3;
+    drivers::virtio_blk::fail_read_once(MINIOS_SHELL_TEST_SECOND_PAGE_READ);
+    run_fixture("mv /mnt/copy_source /tmp/copy_target");
+    drivers::virtio_blk::fail_read_once(0);
+    check_old_target(MINIOS_SHELL_TEST_COPY_DST);
+    auto* const retained = fs::open(MINIOS_SHELL_TEST_COPY_SRC);
+    KASSERT(retained, "移动失败却删除了源文件");
+    fs::close(retained);
+    test_copy_write_failure();
+    const auto linked = fs::link(MINIOS_SHELL_TEST_COPY_DST, "/tmp/copy_alias");
+    KASSERT(linked, "创建复制别名失败");
+    run_fixture("mv /tmp/copy_target /tmp/copy_alias");
+    check_old_target(MINIOS_SHELL_TEST_COPY_DST);
+    run_fixture("cp /tmp/copy_target /overlay/copy_test");
+    check_old_target("/overlay/copy_test");
+    run_fixture("rm /overlay/copy_test");
+    run_fixture("cp /tmp/copy_target /cow/copy_test");
+    check_old_target("/cow/copy_test");
+    run_fixture("rm /tmp/copy_alias /tmp/copy_target /mnt/copy_source /mnt/copy_target");
+    lib::kprintf("[storage] copy rollback and retry: PASS\n");
+}
+}  // namespace
+
+void check_shell() {
+    test_copy_errors();
+    lib::kprintf("\n[phase9] Running Shell command dispatch self-test:\n");
+    run_fixture("mounts");
+    run_fixture("free");
+    run_fixture("df");
+    run_fixture("ps");
+    run_fixture("write /tmp/sh_test.txt minios-shell-ok");
+    run_fixture("cat /tmp/sh_test.txt");
+    run_fixture(
+        "cd /tmp; pwd; echo \"hello redirect\" > redir.txt; cat "
+        "redir.txt; rm redir.txt; cd /");
+    run_fixture("bpf");
+
+    run_fixture("mkdir /tmp/sh_guard_dir");
+    run_fixture("write /tmp/sh_guard_dir/child guard-child");
+    run_fixture("rm /tmp/sh_guard_dir");
+    auto* const kept_child = fs::path_lookup("/tmp/sh_guard_dir/child");
+    KASSERT(kept_child, "shell rm removed child");
+    run_fixture("mv /tmp/sh_guard_dir /tmp/sh_guard_file");
+    auto* const kept_source = fs::path_lookup("/tmp/sh_guard_dir/child");
+    KASSERT(kept_source, "shell mv removed source directory");
+    auto* const unexpected = fs::path_lookup("/tmp/sh_guard_file");
+    KASSERT(!unexpected, "shell mv created file from directory");
+    run_fixture("write /tmp/sh_guard_dst guard-target");
+    run_fixture("cp /tmp/sh_guard_dir /tmp/sh_guard_dst");
+    File* guard = fs::open("/tmp/sh_guard_dst", fs::MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(guard != nullptr, "shell guard target missing");
+    constexpr char MINIOS_SHELL_TEST_TARGET_TEXT[] = "guard-target";
+    constexpr usize MINIOS_SHELL_TEST_TARGET_BYTES = sizeof(MINIOS_SHELL_TEST_TARGET_TEXT) + 1;
+    char guard_text[MINIOS_SHELL_TEST_TARGET_BYTES]{};
+    // 末字节保留为零，确保短读或读到额外字符后仍能安全比较文本。
+    const auto guard_read = fs::read(guard, guard_text, sizeof(guard_text) - 1);
+    fs::close(guard);
+    KASSERT(guard_read == static_cast<isize>(strlen(MINIOS_SHELL_TEST_TARGET_TEXT)), "shell guard target length");
+    KASSERT(strcmp(guard_text, MINIOS_SHELL_TEST_TARGET_TEXT) == 0, "shell cp truncated target");
+    run_fixture("rm /tmp/sh_guard_dir/child");
+    run_fixture("rm /tmp/sh_guard_dir");
+    run_fixture("rm /tmp/sh_guard_dst");
+    const auto running = exec_line("poweroff");
+    KASSERT(!running, "shell poweroff should return false");
+    lib::kprintf(
+        "[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): "
+        "PASS\n");
+}
+}  // namespace tests

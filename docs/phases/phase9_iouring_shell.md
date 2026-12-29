@@ -1,10 +1,10 @@
 # Phase 9 深度解析：零拷贝异步 `io_uring`、迷你 eBPF 安全虚拟机与交互式 Shell
 
-> **Git 标签**：`phase-9` | **验收命令**：`make test-p9` & `make test-all` | **交互体验**：`make shell`
+> **Git 分支**：`phase-9` | **验收命令**：`make test-p9` & `make test-all` | **交互体验**：`make shell`
 
 ---
 
-## 一、`io_uring` 共享无锁双环架构 ([io_uring.cpp](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/io/io_uring.cpp))
+## 一、`io_uring` 共享无锁双环架构 ([io_uring.cpp](../../kernel/src/io/io_uring.cpp))
 
 现代 Linux 最高吞吐的 I/O 接口 `io_uring` 彻底打破了“一次 I/O 一次系统调用”的传统范式：
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 二、迷你 eBPF 虚拟机与静态安全验证器 ([minibpf.cpp](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/bpf/minibpf.cpp))
+## 二、迷你 eBPF 虚拟机与静态安全验证器 ([minibpf.cpp](../../kernel/src/bpf/minibpf.cpp))
 
 为什么 Linux 敢允许用户态把字节码注入内核热路径执行，却不怕把内核搞死机？秘密就在 **Static Verifier**：
 - `bpf::verify()` 在代码运行前做静态遍历：强制禁止向后跳转（确保控制流是 **DAG 有向无环图，必然停机**）、检查所有寄存器的读前初始化状态、限制指令数上限与跳转越界、校验显式 `EXIT`。
@@ -36,7 +36,7 @@
 
 ---
 
-## 三、交互式 Shell 体验 ([shell.cpp](file:///Users/aoweichen/demos/stus/cpps/base/os/kernel/shell/shell.cpp))
+## 三、交互式 Shell 体验 ([shell.cpp](../../kernel/src/shell/shell.cpp))
 
 运行 `make shell` 启动完整的 **4 核 + VirtIO-Blk 持久化磁盘 + VirtIO-Net SLIRP 网络 + 交互式串口 Shell**，你可以亲自敲入：
 - `mounts` / `ls /` / `ls /proc` / `ls /mnt` / `ls /overlay`

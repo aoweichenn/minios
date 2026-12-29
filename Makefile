@@ -1,327 +1,408 @@
-# minios — RISC-V 64 Freestanding C++20 Kernel Makefile
-
-# Toolchain (Homebrew LLVM on macOS; can still be overridden via `make CXX=...`)
-LLVM_BIN := /opt/homebrew/opt/llvm/bin
+# minios — RV64GC, C++20
+LLVM_BIN ?= $(if $(wildcard /opt/homebrew/opt/llvm/bin/clang++),/opt/homebrew/opt/llvm/bin,/usr/bin)
 CXX      := $(LLVM_BIN)/clang++
+LD       := $(if $(wildcard $(LLVM_BIN)/ld.lld),$(LLVM_BIN)/ld.lld,ld.lld)
 OBJCOPY  := $(LLVM_BIN)/llvm-objcopy
 OBJDUMP  := $(LLVM_BIN)/llvm-objdump
 READELF  := $(LLVM_BIN)/llvm-readelf
 FORMAT   := $(LLVM_BIN)/clang-format
-LD       := /opt/homebrew/bin/ld.lld
-QEMU     := qemu-system-riscv64
+TIDY     := $(LLVM_BIN)/clang-tidy
+QEMU     ?= qemu-system-riscv64
+PYTHON   ?= python3
+XELATEX  ?= $(if $(wildcard /Library/TeX/texbin/xelatex),/Library/TeX/texbin/xelatex,xelatex)
 
-# Runtime configuration
-SMP      ?= 1
-MEM      ?= 128M
-GDB_PORT ?= 1234
-
-# Directories & outputs
-BUILD_DIR := build
-KERNEL_ELF := $(BUILD_DIR)/kernel.elf
-KERNEL_BIN := $(BUILD_DIR)/kernel.bin
-KERNEL_ASM := $(BUILD_DIR)/kernel.asm
-LINKER_SCRIPT := kernel/arch/riscv64/kernel.ld
-
-# Include paths
-INCLUDES := \
-	-Ikernel/arch/riscv64/include \
-	-Ikernel/drivers/include \
-	-Ikernel/lib/include \
-	-Ikernel/mm/include \
-	-Ikernel/sync/include \
-	-Ikernel/sched/include \
-	-Ikernel/proc/include \
-	-Ikernel/fs/include \
-	-Ikernel/net/include \
-	-Ikernel/io/include \
-	-Ikernel/bpf/include \
-	-Ikernel/shell/include
-
+SMP       ?= 4
+MEM       ?= 4G
+export MEM
+QEMU_MACHINE := -machine virt
+ifeq ($(SPARSE_RAM),1)
+QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=ram,size=$(MEM),reserve=off
+endif
+GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
+BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
+# 单独的输出目录避免在切换自测配置时复用旧目标文件。
+BOOT_TESTS ?= 1
+ifeq ($(BOOT_TESTS),0)
+override BUILD_DIR := $(if $(findstring /no-boot-tests/,$(BUILD_DIR)/),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
+else ifneq ($(BOOT_TESTS),1)
+$(error BOOT_TESTS must be 0 or 1)
+endif
+RUN_IMG   := $(BUILD_DIR)/run-20.img
+SHELL_IMG := $(BUILD_DIR)/disk-20.img
+
+KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
+KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
+KERNEL_ASM    := $(BUILD_DIR)/kernel.asm
+LINKER_SCRIPT := kernel/src/arch/riscv64/kernel.ld
+
+TARGET_FLAGS := --target=riscv64-unknown-none-elf -march=rv64gc -mabi=lp64d -mcmodel=medany
+INCLUDES     := -Ikernel/include -Ishared/include
+CXXFLAGS := $(TARGET_FLAGS) $(INCLUDES) -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+	-fcheck-new -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
+	-fno-pie -fno-stack-protector -fno-omit-frame-pointer \
+	-Wall -Wextra -Wpedantic -Werror=return-type -Wimplicit-fallthrough -Wframe-larger-than=2048 -g -O2 -MMD -MP
+ASFLAGS := $(TARGET_FLAGS) $(INCLUDES) -g -MMD -MP
+LDFLAGS := -T $(LINKER_SCRIPT) --gc-sections -Map=$(BUILD_DIR)/kernel.map
+
 ifeq ($(INTERACTIVE),1)
-EXTRA_DEFS := -DMINIOS_INTERACTIVE_SHELL=1
-else
-EXTRA_DEFS :=
+CXXFLAGS += -DMINIOS_SHELL_UART_INTERACTIVE_ENABLED=1
 endif
 
-# Common target flags (RV64GC, LP64D ABI, medany code model for high/physical addresses)
-TARGET_FLAGS := \
-	--target=riscv64-unknown-none-elf \
-	-march=rv64gc \
-	-mabi=lp64d \
-	-mcmodel=medany
-
-# Freestanding C++20 flags
-CXXFLAGS := \
-	$(TARGET_FLAGS) \
-	$(INCLUDES) \
-	$(EXTRA_DEFS) \
-	-std=c++20 \
-	-ffreestanding \
-	-nostdlib \
-	-nostdinc++ \
-	-fno-exceptions \
-	-fno-rtti \
-	-fno-threadsafe-statics \
-	-fno-use-cxa-atexit \
-	-fno-pie \
-	-fno-stack-protector \
-	-fno-omit-frame-pointer \
-	-Wall -Wextra -Werror=return-type -Wframe-larger-than=2048 \
-	-g -O2 \
-	-MMD -MP
-
-ASFLAGS := \
-	$(TARGET_FLAGS) \
-	$(INCLUDES) \
-	-g
-
-LDFLAGS := \
-	-T $(LINKER_SCRIPT) \
-	--gc-sections \
-	-Map=$(BUILD_DIR)/kernel.map
-
-# Source files (ordered explicitly for clarity as phases grow)
+# 显式列出本课参与链接的源文件，保留入口和对象的次序。
 ASM_SRCS := \
-	kernel/arch/riscv64/boot/entry.S \
-	kernel/arch/riscv64/trap/trap_entry.S \
-	kernel/sched/switch.S \
-	kernel/proc/user_embed.S
+	kernel/src/arch/riscv64/boot/entry.S \
+	kernel/src/arch/riscv64/trap/trap_entry.S \
+	kernel/src/sched/switch.S \
+	kernel/src/proc/user_embed.S
 
 CXX_SRCS := \
-	kernel/arch/riscv64/sbi.cpp \
-	kernel/arch/riscv64/smp.cpp \
-	kernel/arch/riscv64/trap/trap.cpp \
-	kernel/arch/riscv64/trap/timer.cpp \
-	kernel/drivers/uart.cpp \
-	kernel/drivers/plic.cpp \
-	kernel/drivers/virtio_blk.cpp \
-	kernel/drivers/virtio_net.cpp \
-	kernel/lib/string.cpp \
-	kernel/lib/kprintf.cpp \
-	kernel/lib/panic.cpp \
-	kernel/mm/dtb.cpp \
-	kernel/mm/buddy.cpp \
-	kernel/mm/sv39.cpp \
-	kernel/mm/slub.cpp \
-	kernel/mm/vmscan.cpp \
-	kernel/mm/kasan.cpp \
-	kernel/mm/vma.cpp \
-	kernel/mm/mm.cpp \
-	kernel/sync/rcu.cpp \
-	kernel/sync/pi_mutex.cpp \
-	kernel/sched/sched.cpp \
-	kernel/proc/elf.cpp \
-	kernel/proc/container.cpp \
-	kernel/proc/syscall.cpp \
-	kernel/fs/page_cache.cpp \
-	kernel/fs/journal.cpp \
-	kernel/fs/vfs.cpp \
-	kernel/fs/tmpfs.cpp \
-	kernel/fs/procfs.cpp \
-	kernel/fs/minifs.cpp \
-	kernel/fs/overlayfs.cpp \
-	kernel/fs/cowfs.cpp \
-	kernel/fs/pipe.cpp \
-	kernel/fs/epoll.cpp \
-	kernel/net/net.cpp \
-	kernel/net/tcp_socket.cpp \
-	kernel/net/dns_http.cpp \
-	kernel/io/io_uring.cpp \
-	kernel/bpf/minibpf.cpp \
-	kernel/shell/shell.cpp \
-	kernel/init/kmain.cpp
+	kernel/src/arch/riscv64/sbi.cpp \
+	kernel/src/arch/riscv64/percpu.cpp \
+	kernel/src/arch/riscv64/smp.cpp \
+	kernel/src/arch/riscv64/trap/trap.cpp \
+	kernel/src/arch/riscv64/trap/timer.cpp \
+	kernel/src/drivers/uart.cpp \
+	kernel/src/drivers/plic.cpp \
+	kernel/src/drivers/virtio_blk.cpp \
+	kernel/src/drivers/virtio_net.cpp \
+	kernel/src/lib/string.cpp \
+	kernel/src/lib/format.cpp \
+	kernel/src/lib/kprintf.cpp \
+	kernel/src/lib/panic.cpp \
+	kernel/src/mm/memory_map.cpp \
+	kernel/src/mm/dtb_reader.cpp \
+	kernel/src/mm/dtb.cpp \
+	kernel/src/mm/page_plan.cpp \
+	kernel/src/mm/page_index.cpp \
+	kernel/src/mm/buddy.cpp \
+	kernel/src/mm/sv39.cpp \
+	kernel/src/mm/slub.cpp \
+	kernel/src/mm/vmscan.cpp \
+	kernel/src/mm/kasan.cpp \
+	kernel/src/mm/page_fault.cpp \
+	kernel/src/mm/vma.cpp \
+	kernel/src/mm/mm.cpp \
+	kernel/src/sync/rcu.cpp \
+	kernel/src/sync/pi_mutex.cpp \
+	kernel/src/sched/fair_queue.cpp \
+	kernel/src/sched/sched.cpp \
+	kernel/src/proc/linux_abi.cpp \
+	kernel/src/proc/elf.cpp \
+	kernel/src/proc/container_demo.cpp \
+	kernel/src/proc/container.cpp \
+	kernel/src/proc/user_access.cpp \
+	kernel/src/proc/file_calls.cpp \
+	kernel/src/proc/system_info.cpp \
+	kernel/src/proc/exec.cpp \
+	kernel/src/proc/programs.cpp \
+	kernel/src/proc/syscall.cpp \
+	kernel/src/fs/page_cache.cpp \
+	kernel/src/fs/journal.cpp \
+	kernel/src/fs/cache_io.cpp \
+	kernel/src/fs/fd_table.cpp \
+	kernel/src/fs/vfs.cpp \
+	kernel/src/fs/tmpfs.cpp \
+	kernel/src/fs/procfs.cpp \
+	kernel/src/fs/minifs.cpp \
+	kernel/src/fs/overlayfs.cpp \
+	kernel/src/fs/cowfs.cpp \
+	kernel/src/fs/pipe.cpp \
+	kernel/src/fs/epoll.cpp \
+	kernel/src/net/net.cpp \
+	kernel/src/net/tcp_socket.cpp \
+	kernel/src/net/dns.cpp \
+	kernel/src/net/dns_wire.cpp \
+	kernel/src/net/http_server.cpp \
+	kernel/src/net/http_wire.cpp \
+	kernel/src/net/http.cpp \
+	kernel/src/io/io_uring.cpp \
+	kernel/src/bpf/minibpf.cpp \
+	shared/src/command.cpp \
+	shared/src/path.cpp \
+	kernel/src/shell/shell.cpp \
+	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
+	kernel/src/tests/reclaim.cpp \
+	kernel/src/tests/smp.cpp \
+	kernel/src/tests/scheduler.cpp \
+	kernel/src/tests/process.cpp \
+	kernel/src/tests/filesystems.cpp \
+	kernel/src/tests/network.cpp \
+	kernel/src/tests/events.cpp \
+	kernel/src/tests/bpf.cpp \
+	kernel/src/tests/io.cpp \
+	kernel/src/tests/shell.cpp \
+	kernel/src/tests/user_exec.cpp \
+	kernel/src/tests/snapshots.cpp \
+	kernel/src/tests/containers.cpp \
+	kernel/src/tests/linux_abi.cpp \
+	kernel/src/tests/interrupts.cpp \
+	kernel/src/init/kmain.cpp
 
-USER_PHASE5_ELF := $(BUILD_DIR)/user_phase5.elf
-USER_USH_ELF    := $(BUILD_DIR)/user_ush.elf
-USER_HELLO_ELF  := $(BUILD_DIR)/user_hello.elf
-USER_CRASH_ELF  := $(BUILD_DIR)/user_crash.elf
-USER_ELFS       := $(USER_PHASE5_ELF) $(USER_USH_ELF) $(USER_HELLO_ELF) $(USER_CRASH_ELF)
+ifeq ($(BOOT_TESTS),0)
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
+else
+CXXFLAGS += -DMINIOS_INIT_BOOT_TESTS_ENABLED=1
+endif
 
-USER_CXXFLAGS := $(TARGET_FLAGS) -Iuser -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
-	-fno-builtin -fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -O2
-
-OBJS := \
-	$(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
+OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
 
-DEPS := $(OBJS:.o=.d)
-
-# QEMU command
-QEMU_FLAGS := \
-	-machine virt \
-	-bios default \
-	-nographic \
-	-smp $(SMP) \
-	-m $(MEM) \
-	-kernel $(KERNEL_ELF)
-
-.PHONY: all build run shell utm pdf book debug dump readelf test test-all test-p0 test-p1 test-p2 test-p3 test-p4 test-p5 test-p6 test-p7 test-p8 test-p9 clean help
-
+.PHONY: all build run debug dump readelf clean help compdb format check-layers
 all: build
-
 build: $(KERNEL_ELF) $(KERNEL_BIN)
 
-$(USER_PHASE5_ELF): user/phase5_test.cpp user/syscall_user.hpp user/user.ld
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_phase5.o
-	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_phase5.o
-	@echo "[USR] Built $@"
+USER_CXXFLAGS := $(TARGET_FLAGS) -Iuser/include -Ishared/include -std=c++20 -ffreestanding -nostdlib -nostdinc++ \
+	-fno-builtin -fno-exceptions -fno-rtti -fno-pie -fno-stack-protector -Wall -Wextra -Wpedantic -Wimplicit-fallthrough -O2
+ifeq ($(MEMORY_PRESSURE),1)
+USER_CXXFLAGS += -DMINIOS_USER_TEST_PRESSURE_ENABLED
+endif
 
-$(USER_USH_ELF): user/ush.cpp user/syscall_user.hpp user/user.ld
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_ush.o
-	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_ush.o
-	@echo "[USR] Built $@"
+USER_SRCS := user/src/phase5_test.cpp user/src/ush.cpp user/src/hello.cpp user/src/crash.cpp user/src/runtime.cpp
+USER_ELFS := $(BUILD_DIR)/user_phase5.elf $(BUILD_DIR)/user_ush.elf $(BUILD_DIR)/user_hello.elf $(BUILD_DIR)/user_crash.elf
 
-$(USER_HELLO_ELF): user/hello.cpp user/syscall_user.hpp user/user.ld
+$(BUILD_DIR)/user_command.o: shared/src/command.cpp shared/include/abi/command.hpp shared/include/abi/limits.hpp Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_hello.o
-	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_hello.o
-	@echo "[USR] Built $@"
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(USER_CRASH_ELF): user/crash.cpp user/syscall_user.hpp user/user.ld
+$(BUILD_DIR)/user_path.o: shared/src/path.cpp shared/include/abi/path.hpp shared/include/abi/limits.hpp Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $(BUILD_DIR)/user_crash.o
-	$(LD) -T user/user.ld -o $@ $(BUILD_DIR)/user_crash.o
-	@echo "[USR] Built $@"
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/kernel/proc/user_embed.o: kernel/proc/user_embed.S $(USER_ELFS)
+$(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp Makefile
 	@mkdir -p $(dir $@)
-	$(CXX) $(ASFLAGS) -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+# phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
+$(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
+$(BUILD_DIR)/user_ush.elf: user/src/ush.cpp shared/include/abi/number.hpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
+$(BUILD_DIR)/user_hello.elf: user/src/hello.cpp
+$(BUILD_DIR)/user_crash.elf: user/src/crash.cpp
+$(USER_ELFS): $(BUILD_DIR)/user_%.elf: $(BUILD_DIR)/user_runtime.o user/include/syscall_user.hpp shared/include/abi/syscall.hpp shared/include/abi/stat.hpp shared/include/abi/limits.hpp shared/include/abi/dirent.hpp user/src/user.ld Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $(filter %.cpp,$^) -o $(@:.elf=.o)
+	$(LD) -T user/src/user.ld -o $@ $(@:.elf=.o) $(filter %.o,$^)
+
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(USER_ELFS)
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: ASFLAGS += -I$(BUILD_DIR)
 
 $(KERNEL_ELF): $(OBJS) $(LINKER_SCRIPT)
-	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
-	@echo "[LD]  Built $@"
+	@echo "[LD] Built $@"
 
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 	@echo "[BIN] Built $@"
 
-$(BUILD_DIR)/%.o: %.S
+$(BUILD_DIR)/%.o: %.S Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.cpp
+$(BUILD_DIR)/%.o: %.cpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-run: build
+QEMU_FLAGS := $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
+
+# 交互调试使用单独的磁盘。自动测试始终使用临时磁盘。
+$(RUN_IMG):
+	@mkdir -p $(dir $@)
+	@$(PYTHON) scripts/disk.py "$@"
+
+QEMU_FLAGS += -drive file=$(RUN_IMG),if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
+QEMU_FLAGS += -netdev user,id=net0 -device virtio-net-device,netdev=net0
+
+run: build $(RUN_IMG)
 	$(QEMU) $(QEMU_FLAGS)
 
-# Interactive full-system boot with 4 CPUs, VirtIO-Blk disk, VirtIO-Net SLIRP, and live Shell!
-shell:
-	@mkdir -p $(BUILD_DIR)
-	@test -f $(BUILD_DIR)/disk.img || dd if=/dev/zero of=$(BUILD_DIR)/disk.img bs=1M count=4 status=none
-	$(MAKE) clean
-	$(MAKE) build INTERACTIVE=1
-	$(QEMU) -machine virt -bios default -nographic -smp 4 -m 128M \
-		-drive file=$(BUILD_DIR)/disk.img,if=none,format=raw,id=hd0 \
-		-device virtio-blk-device,drive=hd0 \
-		-netdev user,id=net0 \
-		-device virtio-net-device,netdev=net0 \
-		-kernel $(KERNEL_ELF)
-
-# Build interactive kernel and package a ready-to-import UTM VM bundle (build/minios.utm)
-utm:
-	$(MAKE) clean
-	$(MAKE) build INTERACTIVE=1
-	@bash scripts/make_utm.sh build/minios.utm
-
-debug: build
-	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT) (connect with gdb/lldb)..."
+debug: build $(RUN_IMG)
+	@echo "[DEBUG] QEMU waiting on tcp::$(GDB_PORT)"
 	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
 dump: $(KERNEL_ELF)
-	$(OBJDUMP) -d -S -C $(KERNEL_ELF) > $(KERNEL_ASM)
+	$(OBJDUMP) -d -S -C $< > $(KERNEL_ASM)
 	@echo "[DUMP] Wrote disassembly to $(KERNEL_ASM)"
 
 readelf: $(KERNEL_ELF)
-	$(READELF) -S -l $(KERNEL_ELF)
+	$(READELF) -S -l $<
 
-test-p0: build
-	@bash scripts/test_phase0.sh
+.PHONY: shell
+shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@$(PYTHON) scripts/disk.py "$(SHELL_IMG)"
+	$(QEMU) $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) \
+		-drive file=$(SHELL_IMG),if=none,format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+		-kernel $(BUILD_DIR)/interactive/kernel.elf
 
-test-p1: build
-	@bash scripts/test_phase1.sh
+.PHONY: utm
+utm:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@$(PYTHON) scripts/make_utm.py --kernel "$(BUILD_DIR)/interactive/kernel.elf" "$(BUILD_DIR)/minios.utm"
 
-test-p2: build
-	@bash scripts/test_phase2.sh
+# 每个阶段的断言独立，按本课内核实际需要选择设备。
+PHASES := 0 1 2 3 4 5 6 7 8 9
+PHASE_TARGETS := $(addprefix test-p,$(PHASES))
+.PHONY: test test-all $(PHASE_TARGETS)
+test: test-p9 test-shell compdb test-lab
 
-test-p3: build
-	@bash scripts/test_phase3.sh
+$(PHASE_TARGETS): test-p%: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-p4: build
-	@bash scripts/test_phase4.sh
+.PHONY: check-user-probes
+check-user-probes:
+	@$(CXX) $(USER_CXXFLAGS) -DMINIOS_USER_TEST_PRESSURE_ENABLED -DMINIOS_USER_RECLAIM_TEST_ENABLED -fsyntax-only user/src/phase5_test.cpp
 
-test-p5: build
-	@bash scripts/test_phase5.sh
+test-all: test-dtb check-user-probes check-ide build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-lab test-http
+	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
-test-p6: build
-	@bash scripts/test_phase6.sh
+ifeq ($(VMA_BENCH),1)
+CXXFLAGS += -DMINIOS_MM_VMA_BENCH_ENABLED
+endif
+.PHONY: test-vma
+test-vma:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/vma" VMA_BENCH=1 TIMEOUT_SEC=120 test-p5
 
-test-p7: build
-	@bash scripts/test_phase7.sh
+ifeq ($(RECLAIM_TEST),1)
+CXXFLAGS += -DMINIOS_MM_RECLAIM_TEST_ENABLED
+USER_CXXFLAGS += -DMINIOS_USER_RECLAIM_TEST_ENABLED
+endif
+.PHONY: test-reclaim
+test-reclaim:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/reclaim" MEM=128M RECLAIM_TEST=1 TIMEOUT_SEC=120 test-p5
 
-test-p8: build
-	@bash scripts/test_phase8.sh
+.PHONY: test-pressure
+test-pressure:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/pressure" MEM=128M MEMORY_PRESSURE=1 TIMEOUT_SEC=90 test-p5
 
-test-p9: build
-	@bash scripts/test_phase9.sh
+.PHONY: test-boot
+test-boot:
+	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke/no-boot-tests
+	@QEMU="$(QEMU)" $(PYTHON) scripts/check_boot.py "$(BUILD_DIR)/smoke/no-boot-tests/kernel.elf"
 
-test-all: build
-	@bash scripts/test_phase0.sh
-	@bash scripts/test_phase1.sh
-	@bash scripts/test_phase2.sh
-	@bash scripts/test_phase3.sh
-	@bash scripts/test_phase4.sh
-	@bash scripts/test_phase5.sh
-	@bash scripts/test_phase6.sh
-	@bash scripts/test_phase7.sh
-	@bash scripts/test_phase8.sh
-	@bash scripts/test_phase9.sh
-	@echo ""
-	@echo "============================================================"
-	@echo "[ALL PASS] minios Phases 0 .. 9 full test suite PASSED!"
-	@echo "============================================================"
+.PHONY: test-dtb
+test-dtb: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
 
-test: test-p9
+.PHONY: test-host check-headers check-constants check-contracts
+.PHONY: check-flow
+check-flow:
+	@$(PYTHON) scripts/check_flow.py
+
+check-constants:
+	@$(PYTHON) scripts/check_constants.py
+
+check-contracts:
+	@$(PYTHON) scripts/check_cpp_contracts.py "$(CXX)" "$(CXXFLAGS)"
+
+check-headers:
+	@$(PYTHON) scripts/check_headers.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)"
+
+test-host:
+	@$(PYTHON) -m unittest discover -s scripts -p 'test_*.py'
+
+.PHONY: test-http
+test-http: test-shell
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_http.py "$(BUILD_DIR)/interactive/kernel.elf"
+
+.PHONY: test-shell
+test-shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_shell.py "$(BUILD_DIR)/interactive/kernel.elf"
+
+.PHONY: test-lab
+test-lab: build
+	@$(PYTHON) scripts/test_lab.py "$(KERNEL_ELF)"
+
+# 大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
+ifeq ($(WIDE_SMP),1)
+CXXFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
+ASFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
+endif
+.PHONY: test-smp test-smp-wide
+test-smp-wide:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/smp128" WIDE_SMP=1 SMP=65 test-smp
+
+test-smp: build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_smp.py "$(KERNEL_ELF)" "$(SMP)"
+
+check-layers:
+	@$(PYTHON) scripts/check_layers.py
+
+.PHONY: check-ide
+check-ide: compdb
+	@$(PYTHON) scripts/check_ide.py $(CXX_SRCS) $(USER_SRCS)
 
 compdb:
-	@python3 scripts/gen_compdb.py "$(CURDIR)" "$(CXX)" "$(CXXFLAGS)" $(CXX_SRCS)
+	@$(PYTHON) scripts/gen_compdb.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)" $(CXX_SRCS) $(USER_SRCS)
+
+.PHONY: tidy check-format
+tidy: compdb
+	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
+
+check-format:
+	$(FORMAT) --dry-run --Werror linux-lab/hello.cpp $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp kernel/include/*/detail/*.hpp user/include/*.hpp shared/include/*/*.hpp)
 
 format:
-	@find kernel user -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
-	@echo "[FMT] Formatted all C++ sources with LLVM default clang-format"
+	@find kernel user shared linux-lab -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +
 
+.PHONY: pdf book
 pdf:
-	@python3 scripts/export_pdf.py
+	@$(PYTHON) scripts/export_pdf.py
 
+# 教材排版需要两遍。把辅助文件留在构建目录，第二遍成功后再更新成书。
 book:
-	@cd docs/book && \
-		/Library/TeX/texbin/xelatex -interaction=nonstopmode -halt-on-error main.tex >/dev/null && \
-		/Library/TeX/texbin/xelatex -interaction=nonstopmode -halt-on-error main.tex >/dev/null && \
-		cp main.pdf ../minios-book.pdf && \
-		rm -f main.aux main.log main.out main.toc main.pdf
+	@mkdir -p "$(BUILD_DIR)/book"
+	@cd docs/book && "$(XELATEX)" -interaction=nonstopmode -halt-on-error -output-directory="$(abspath $(BUILD_DIR)/book)" main.tex
+	@cd docs/book && "$(XELATEX)" -interaction=nonstopmode -halt-on-error -output-directory="$(abspath $(BUILD_DIR)/book)" main.tex
+	@cp "$(BUILD_DIR)/book/main.pdf" docs/minios-book.pdf
 	@echo "[BOOK] Built docs/minios-book.pdf (XeLaTeX + TikZ)"
 
+# 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o) $(BUILD_DIR)/user_runtime.o $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
+ifeq ($(INTERACTIVE),0)
+	@$(MAKE) clean INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+endif
 
 help:
-	@echo "minios build targets:"
-	@echo "  make build    - Compile kernel.elf, kernel.bin, and user ELF64 binary"
-	@echo "  make shell    - Boot full 4-core OS with Disk + Network + interactive Shell"
-	@echo "  make test-all - Run ALL automated QEMU tests (Phase 0 through Phase 9)"
-	@echo "  make test-pN  - Run Phase N automated QEMU test (N = 0..9)"
-	@echo "  make run      - Quick QEMU run (SMP=$(SMP), MEM=$(MEM))"
-	@echo "  make dump     - Disassemble kernel.elf to $(KERNEL_ASM)"
-	@echo "  make readelf  - Inspect ELF section & program headers"
-	@echo "  make debug    - Start QEMU paused for GDB/LLDB on port $(GDB_PORT)"
-	@echo "  make utm      - Build interactive kernel & generate UTM VM bundle"
-	@echo "  make compdb   - Generate compile_commands.json for VSCode/clangd"
-	@echo "  make format   - Format all C++ files with LLVM default clang-format"
-	@echo "  make clean    - Remove build artifacts"
+	@echo "make book / pdf - rebuild the textbook / lesson handouts"
+	@echo "make build BOOT_TESTS=0  - skip the course self-tests at startup"
+	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
+	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
+	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"
+	@echo "make prepare-linux / test-linux - fetch pinned packages once, then compare two kernels"
+	@echo "make build / run / debug / dump / readelf / clean"
+	@echo "make test       - Python 3 + QEMU, Phase 9"
+	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
+	@echo "make test-boot  - boot a 128 MiB image without course tests"
+	@echo "make test-dtb   - check split RAM and reserved physical pages"
+	@echo "make test-pN    - select checks for N in $(PHASES)"
+	@echo "make test-all   - run every phase available in this lesson"
+	@echo "make check-flow - check branch and loop conditions"
+	@echo "make check-constants - validate constant names"
+	@echo "make check-layers / check-headers / check-contracts / compdb / tidy / check-format / format / test-host / test-shell / test-lab"
+	@echo "make shell / utm    - build a separate interactive image"
 
--include $(DEPS)
+-include $(OBJS:.o=.d)
+
+$(BUILD_DIR)/linux_raw.elf: linux-lab/smoke.S Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(TARGET_FLAGS) -nostdlib -static -fuse-ld=lld -Wl,-e,_start $< -o $@
+
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_raw.elf
+ifeq ($(LINUX_TEST),1)
+CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
+ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf
+endif
+
+LINUX_ROOT ?= $(HOME)/.cache/minios/rv64-alpine-3.22
+.PHONY: prepare-linux test-linux
+prepare-linux:
+	@$(PYTHON) scripts/prepare_linux.py "$(LINUX_ROOT)" $(if $(LINUX_PACKAGES),--packages "$(LINUX_PACKAGES)")
+
+test-linux:
+	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"

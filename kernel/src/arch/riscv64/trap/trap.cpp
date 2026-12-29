@@ -1,0 +1,233 @@
+#include <arch/csr.hpp>
+#include <arch/percpu.hpp>
+#include <arch/smp.hpp>
+#include <arch/timer.hpp>
+#include <arch/trap.hpp>
+#include <arch/trap_instruction.hpp>
+#include <drivers/plic.hpp>
+#include <drivers/uart.hpp>
+#include <drivers/virtio_net.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
+#include <proc/syscall.hpp>
+#include <sched/sched.hpp>
+
+extern "C" void kernel_trap_entry();
+
+namespace arch::trap {
+
+namespace {
+
+u64 g_breakpoint_count = 0;
+
+u64 riscv_insn_len(vaddr_t pc) {
+    const auto first = *reinterpret_cast<const u16*>(pc);
+    return breakpoint_bytes(first);
+}
+
+}  // namespace
+
+const char* cause_name(u64 scause) {
+    bool is_irq = (scause & MINIOS_ARCH_SCAUSE_INTERRUPT_MASK) != 0;
+    u64 code = scause & MINIOS_ARCH_SCAUSE_CODE_MASK;
+    if (is_irq) {
+        switch (code) {
+            case MINIOS_ARCH_IRQ_SOFTWARE_CODE: {
+                return "Supervisor Software Interrupt";
+            }
+            case MINIOS_ARCH_IRQ_TIMER_CODE: {
+                return "Supervisor Timer Interrupt";
+            }
+            case MINIOS_ARCH_IRQ_EXTERNAL_CODE: {
+                return "Supervisor External Interrupt";
+            }
+            default: {
+                return "Unknown Interrupt";
+            }
+        }
+    }
+    switch (code) {
+        case MINIOS_ARCH_EXC_INST_MISALIGNED_CODE: {
+            return "Instruction Address Misaligned";
+        }
+        case MINIOS_ARCH_EXC_INST_ACCESS_CODE: {
+            return "Instruction Access Fault";
+        }
+        case MINIOS_ARCH_EXC_ILLEGAL_INST_CODE: {
+            return "Illegal Instruction";
+        }
+        case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
+            return "Breakpoint (ebreak)";
+        }
+        case MINIOS_ARCH_EXC_LOAD_MISALIGNED_CODE: {
+            return "Load Address Misaligned";
+        }
+        case MINIOS_ARCH_EXC_LOAD_ACCESS_CODE: {
+            return "Load Access Fault";
+        }
+        case MINIOS_ARCH_EXC_STORE_MISALIGNED_CODE: {
+            return "Store Address Misaligned";
+        }
+        case MINIOS_ARCH_EXC_STORE_ACCESS_CODE: {
+            return "Store Access Fault";
+        }
+        case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
+            return "Environment Call from U-Mode";
+        }
+        case MINIOS_ARCH_EXC_ECALL_SUPERVISOR_CODE: {
+            return "Environment Call from S-Mode";
+        }
+        case MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE: {
+            return "Instruction Page Fault";
+        }
+        case MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE: {
+            return "Load Page Fault";
+        }
+        case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
+            return "Store Page Fault";
+        }
+        default: {
+            return "Unknown Exception";
+        }
+    }
+}
+
+u64 breakpoint_count() {
+    return g_breakpoint_count;
+}
+
+void init() {
+    u64 entry_addr = reinterpret_cast<u64>(&kernel_trap_entry);
+    KASSERT((entry_addr & MINIOS_ARCH_STVEC_MODE_MASK) == MINIOS_ARCH_STVEC_DIRECT_MODE,
+            "kernel_trap_entry must be 4-byte aligned");
+    asm volatile("csrw sscratch, zero");
+    arch::write_stvec(entry_addr);  // Direct mode (low 2 bits = 00)
+}
+
+}  // namespace arch::trap
+
+extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
+    using namespace arch;
+
+    PerCpu& cpu = current_cpu();
+    ++cpu.irq_depth;
+
+    bool is_irq = (tf->scause & MINIOS_ARCH_SCAUSE_INTERRUPT_MASK) != 0;
+    u64 code = tf->scause & MINIOS_ARCH_SCAUSE_CODE_MASK;
+
+    if (is_irq) {
+        switch (code) {
+            case MINIOS_ARCH_IRQ_SOFTWARE_CODE: {
+                arch::smp::on_ipi();
+                break;
+            }
+            case MINIOS_ARCH_IRQ_TIMER_CODE: {
+                arch::timer::on_tick();
+                break;
+            }
+            case MINIOS_ARCH_IRQ_EXTERNAL_CODE: {
+                u32 irq = drivers::plic::claim(cpu.hartid);
+                if (irq != 0) {
+                    if (irq == drivers::plic::MINIOS_DRIVERS_PLIC_UART0_IRQ) {
+                        drivers::uart::on_irq();
+                    } else if (irq == drivers::virtio_net::irq_num() && irq != 0) {
+                        drivers::virtio_net::on_irq();
+                    } else {
+                        lib::kprintf("[plic] External IRQ %u claimed on hart %lu\n", irq, cpu.hartid);
+                    }
+                    drivers::plic::complete(cpu.hartid, irq);
+                }
+                break;
+            }
+            default: {
+                lib::kprintf("[trap] Unhandled interrupt: %s (code=%lu)\n", arch::trap::cause_name(tf->scause), code);
+                break;
+            }
+        }
+    } else {
+        switch (code) {
+            case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
+                // Enable interrupts while servicing blocking syscalls
+                // (wait/sleep/read)
+                arch::enable_irq();
+                proc::syscall::dispatch(tf);
+                arch::disable_irq();
+                break;
+            }
+            case MINIOS_ARCH_EXC_INST_PAGE_FAULT_CODE: {
+                [[fallthrough]];
+            }
+            case MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE: {
+                [[fallthrough]];
+            }
+            case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
+                sched::Task* cur = sched::current();
+                bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                if (cur && cur->mm) {
+                    if (from_user) {
+                        const auto available = mm::vmscan::prepare_user_page();
+                        if (!available) {
+                            lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
+                            sched::exit_current(-9);
+                        }
+                    }
+                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause);
+                    if (resolved) {
+                        break;
+                    }
+                }
+                if (from_user) {
+                    lib::kprintf(
+                        "[sigsegv] pid=%u fault at va=0x%016lx sepc=0x%016lx "
+                        "(%s)\n",
+                        cur ? cur->pid : 0, tf->stval, tf->sepc, arch::trap::cause_name(tf->scause));
+                    sched::exit_current(-11);
+                }
+                KPANIC(
+                    "Kernel page fault: %s (scause=0x%016lx, sepc=0x%016lx, "
+                    "stval=0x%016lx)",
+                    arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+            }
+            case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
+                u64 insn_len = arch::trap::riscv_insn_len(tf->sepc);
+                lib::kprintf(
+                    "[trap] Breakpoint handled at sepc=0x%016lx (insn_len=%lu "
+                    "bytes)\n",
+                    tf->sepc, insn_len);
+                tf->sepc += insn_len;
+                ++arch::trap::g_breakpoint_count;
+                break;
+            }
+            default: {
+                if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0) {
+                    lib::kprintf("[user] unhandled exception code=%lu pc=%lx\n", code, tf->sepc);
+                    sched::exit_current(code == MINIOS_ARCH_EXC_ILLEGAL_INST_CODE ? -4 : -11);
+                }
+                KPANIC(
+                    "Unhandled trap: %s (scause=0x%016lx, sepc=0x%016lx, "
+                    "stval=0x%016lx)",
+                    arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
+            }
+        }
+    }
+
+    --cpu.irq_depth;
+
+    // Deliver fatal OOM SIGKILL on return to U-Mode (Linux fatal_signal_pending
+    // check)
+    if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0 && cpu.irq_depth == 0) {
+        sched::Task* cur = sched::current();
+        if (cur && cur->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            lib::kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n", cur->pid, cur->name);
+            sched::exit_current(-9);
+        }
+    }
+
+    // Preempt safely on exit of outermost interrupt if timer slice expired
+    const auto leaving_interrupt = is_irq && cpu.irq_depth == 0;
+    if (leaving_interrupt && cpu.need_resched) {
+        sched::preempt_schedule();
+    }
+}

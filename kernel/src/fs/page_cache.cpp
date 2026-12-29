@@ -1,0 +1,341 @@
+#include <arch/address.hpp>
+#include <fs/page_cache.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/panic.hpp>
+#include <lib/string.hpp>
+#include <mm/buddy.hpp>
+#include <mm/page.hpp>
+#include <mm/vmscan.hpp>
+
+namespace fs::page_cache {
+
+namespace {
+
+sync::IrqSpinLock g_pc_lock;
+lib::ListHead g_lru_list;
+usize g_max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES;
+u64 g_cached_pages = 0;
+u64 g_dirty_pages = 0;
+u64 g_hits = 0;
+u64 g_misses = 0;
+u64 g_evictions = 0;
+u64 g_writebacks = 0;
+u64 g_readahead_pages = 0;
+
+bool writeback_page_unlocked(CachedPage* cp) {
+    auto* const inode = cp->inode;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        if (cp->writing) {
+            return false;
+        }
+        if (!cp->dirty) {
+            return true;
+        }
+        if (!inode->iops || !inode->iops->write_page) {
+            return false;
+        }
+        cp->writing = true;
+        cp->dirty = false;
+        --g_dirty_pages;
+    }
+    const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
+    sync::IrqLockGuard guard(g_pc_lock);
+    cp->writing = false;
+    if (!ok) {
+        if (!cp->invalidated && !cp->dirty) {
+            cp->dirty = true;
+            ++g_dirty_pages;
+        }
+        return false;
+    }
+    ++g_writebacks;
+    return true;
+}
+
+// 锁内固定候选页，锁外写回。失败、重新变脏或重新被引用时保留缓存。
+bool evict_one(usize target) {
+    CachedPage* page = nullptr;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        if (g_cached_pages <= target) {
+            return false;
+        }
+        for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
+            auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
+            if (candidate->refcount == 0) {
+                page = candidate;
+                ++page->refcount;
+                break;
+            }
+        }
+    }
+    if (!page) {
+        return false;
+    }
+    const auto ok = writeback_page_unlocked(page);
+    bool evicted = false;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        const auto exclusive = ok && page->refcount == 1;
+        const auto clean = !page->invalidated && !page->dirty;
+        if (exclusive && clean) {
+            page->lru_link.unlink();
+            page->inode_link.unlink();
+            page->invalidated = true;
+            --g_cached_pages;
+            ++g_evictions;
+            evicted = true;
+        }
+    }
+    release_page(page);
+    return evicted;
+}
+
+}  // namespace
+
+void init(usize max_pages) {
+    g_lru_list.init();
+    g_max_pages = max_pages;
+    g_cached_pages = 0;
+    g_dirty_pages = 0;
+    g_hits = 0;
+    g_misses = 0;
+    g_evictions = 0;
+    g_writebacks = 0;
+    g_readahead_pages = 0;
+}
+
+CachedPage* get_page(Inode* inode, u64 page_index) {
+    if (!inode) {
+        return nullptr;
+    }
+
+    {
+        sync::IrqLockGuard g(g_pc_lock);
+        for (lib::ListHead* cur = inode->cached_pages.next; cur != &inode->cached_pages; cur = cur->next) {
+            CachedPage* cp = lib::container_of(cur, &CachedPage::inode_link);
+            if (cp->page_index == page_index) {
+                ++cp->refcount;
+                // Promote to MRU head
+                cp->lru_link.unlink();
+                g_lru_list.push_front(&cp->lru_link);
+                ++g_hits;
+                return cp;
+            }
+        }
+        ++g_misses;
+    }
+
+    // Cache miss: allocate physical 4 KiB page and load from backing filesystem
+    mm::vmscan::notify_file_pressure();
+    paddr_t pa = mm::buddy::alloc_page(/*zeroed=*/true);
+    if (pa == 0) {
+        return nullptr;
+    }
+
+    if (inode->iops && inode->iops->read_page) {
+        const auto loaded = inode->iops->read_page(inode, page_index, arch::direct_ptr<void>(pa));
+        if (!loaded) {
+            mm::buddy::free_page(pa);
+            return nullptr;
+        }
+    }
+
+    auto* cp = new CachedPage();
+    if (!cp) {
+        mm::buddy::free_page(pa);
+        return nullptr;
+    }
+    cp->inode = inode;
+    cp->page_index = page_index;
+    cp->data_pa = pa;
+    cp->dirty = false;
+    cp->refcount = 1;
+    cp->inode_link.init();
+    cp->lru_link.init();
+
+    if (g_max_pages > 0) {
+        shrink_lru(g_max_pages - 1);
+    }
+    const auto irq = g_pc_lock.lock_irqsave();
+    // 从磁盘读入期间另一个核可能已发布同一页。
+    for (auto* it = inode->cached_pages.next; it != &inode->cached_pages; it = it->next) {
+        auto* const current = lib::container_of(it, &CachedPage::inode_link);
+        if (current->page_index == page_index) {
+            ++current->refcount;
+            g_pc_lock.unlock_irqrestore(irq);
+            mm::buddy::free_page(pa);
+            delete cp;
+            return current;
+        }
+    }
+    inode->cached_pages.push_back(&cp->inode_link);
+    g_lru_list.push_front(&cp->lru_link);
+    ++g_cached_pages;
+    g_pc_lock.unlock_irqrestore(irq);
+
+    return cp;
+}
+
+void mark_dirty(CachedPage* cp) {
+    if (!cp) {
+        return;
+    }
+    sync::IrqLockGuard g(g_pc_lock);
+    if (!cp->dirty && !cp->invalidated) {
+        cp->dirty = true;
+        ++g_dirty_pages;
+    }
+}
+
+void release_page(CachedPage* cp) {
+    if (!cp) {
+        return;
+    }
+    sync::IrqLockGuard g(g_pc_lock);
+    if (cp->refcount > 0) {
+        --cp->refcount;
+        if (cp->refcount == 0 && cp->invalidated) {
+            mm::buddy::put_page(cp->data_pa);
+            delete cp;
+        }
+    }
+}
+
+bool sync_inode(Inode* inode) {
+    if (!inode) {
+        return false;
+    }
+    // 只为本次同步的脏页保留指针。锁内固定快照，锁外发起 I/O，避免在内核栈堆放大数组。
+    usize count = 0;
+    CachedPage** pages = nullptr;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        const auto& cached = inode->cached_pages;
+        for (auto* node = cached.next; node != &cached; node = node->next) {
+            if (lib::container_of(node, &CachedPage::inode_link)->writing) {
+                return false;
+            }
+        }
+        if (g_dirty_pages == 0) {
+            return true;
+        }
+        pages = new CachedPage*[g_dirty_pages];
+        if (!pages) {
+            return false;
+        }
+        const auto& head = inode->cached_pages;
+        for (auto* it = head.next; it != &head; it = it->next) {
+            auto* const page = lib::container_of(it, &CachedPage::inode_link);
+            if (page->dirty) {
+                ++page->refcount;
+                pages[count++] = page;
+            }
+        }
+    }
+    bool ok = true;
+    for (usize i = 0; i < count; ++i) {
+        if (!writeback_page_unlocked(pages[i])) {
+            ok = false;
+        }
+        release_page(pages[i]);
+    }
+    delete[] pages;
+    return ok;
+}
+
+void invalidate_inode(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    sync::IrqLockGuard g(g_pc_lock);
+    while (!inode->cached_pages.empty()) {
+        lib::ListHead* node = inode->cached_pages.pop_front();
+        CachedPage* cp = lib::container_of(node, &CachedPage::inode_link);
+        cp->lru_link.unlink();
+        if (cp->dirty && g_dirty_pages > 0) {
+            --g_dirty_pages;
+        }
+        if (g_cached_pages > 0) {
+            --g_cached_pages;
+        }
+        cp->dirty = false;
+        cp->invalidated = true;
+        if (!cp->refcount) {
+            mm::buddy::put_page(cp->data_pa);
+            delete cp;
+        }
+    }
+}
+
+usize shrink_lru(usize target_pages) {
+    usize evicted = 0;
+    const auto count = stats().cached_pages;
+    const auto budget = count > target_pages ? count - target_pages : 0;
+    while (evicted < budget) {
+        if (!evict_one(target_pages)) {
+            break;
+        }
+        ++evicted;
+    }
+    return evicted;
+}
+
+usize readahead(Inode* inode, u64 start_page, usize nr_pages) {
+    if (!inode || !inode->iops) {
+        return 0;
+    }
+    if (!inode->iops->read_page || nr_pages == 0) {
+        return 0;
+    }
+    u64 max_pages = (inode->size + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+    usize prefetched = 0;
+    for (usize i = 0; i < nr_pages; ++i) {
+        u64 idx = start_page + i;
+        if (idx >= max_pages) {
+            break;
+        }
+        // Skip if already cached
+        bool exists = false;
+        {
+            sync::IrqLockGuard g(g_pc_lock);
+            for (lib::ListHead* cur = inode->cached_pages.next; cur != &inode->cached_pages; cur = cur->next) {
+                CachedPage* cp = lib::container_of(cur, &CachedPage::inode_link);
+                if (cp->page_index == idx) {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if (exists) {
+            continue;
+        }
+        CachedPage* cp = get_page(inode, idx);
+        if (cp) {
+            release_page(cp);
+            {
+                sync::IrqLockGuard g(g_pc_lock);
+                ++g_readahead_pages;
+            }
+            ++prefetched;
+        }
+    }
+    return prefetched;
+}
+
+PageCacheStats stats() {
+    sync::IrqLockGuard g(g_pc_lock);
+    return PageCacheStats{
+        .cached_pages = g_cached_pages,
+        .dirty_pages = g_dirty_pages,
+        .hits = g_hits,
+        .misses = g_misses,
+        .evictions = g_evictions,
+        .writebacks = g_writebacks,
+        .readahead_pages = g_readahead_pages,
+    };
+}
+
+}  // namespace fs::page_cache

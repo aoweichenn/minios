@@ -458,17 +458,13 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
             return false;
         }
     }
-    fs::File* out =
-        fs::open(dst, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
+    fs::File* out = fs::open(dst, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK);
     if (!out) {
         fs::close(in);
         lib::kprintf("%scp: cannot create '%s'%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst, MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
-    const auto copied =
-        command::copy_stream([&](char* data, uint64_t size) { return fs::read(in, data, size); },
-                             [&](const char* data, uint64_t size) { return fs::write(out, data, size); },
-                             [&]() { return fs::fsync(out); });
+    const auto copied = fs::replace_contents(in, out);
     fs::close(out);
     fs::close(in);
     if (!copied) {

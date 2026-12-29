@@ -142,7 +142,7 @@ inline bool irq_enabled() {
 }
 
 // RAII interrupt guard (analogous to Linux local_irq_save / local_irq_restore)
-class IrqGuard {
+class [[nodiscard("bind the guard to a local variable")]] IrqGuard {
 public:
     IrqGuard() : was_enabled_(irq_enabled()) { disable_irq(); }
     ~IrqGuard() {

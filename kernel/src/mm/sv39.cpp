@@ -56,16 +56,18 @@ u64* walk(PageTable* root, vaddr_t va, i32 target_level, bool alloc) {
     return &pt->entries[vpn(va, target_level)];
 }
 
+bool fits_large_page(paddr_t pa, paddr_t end, u64 bytes) {
+    return (pa & (bytes - 1)) == 0 && bytes <= end - pa;
+}
+
 void map_direct_range(PageTable* root, paddr_t start, paddr_t end, u64 flags, bool allow_large) {
     paddr_t addr = start;
     while (addr < end) {
-        if (allow_large && (addr & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0 &&
-            addr + MINIOS_MM_SV39_GIGAPAGE_BYTES <= end) {
+        if (allow_large && fits_large_page(addr, end, MINIOS_MM_SV39_GIGAPAGE_BYTES)) {
             bool ok = map_gigapage(root, arch::direct_address(addr), addr, flags);
             KASSERT(ok, "sv39::map_gigapage failed");
             addr += MINIOS_MM_SV39_GIGAPAGE_BYTES;
-        } else if (allow_large && (addr & (MINIOS_MM_SV39_MEGAPAGE_BYTES - 1ULL)) == 0 &&
-                   addr + MINIOS_MM_SV39_MEGAPAGE_BYTES <= end) {
+        } else if (allow_large && fits_large_page(addr, end, MINIOS_MM_SV39_MEGAPAGE_BYTES)) {
             bool ok = map_megapage(root, arch::direct_address(addr), addr, flags);
             KASSERT(ok, "sv39::map_megapage failed");
             addr += MINIOS_MM_SV39_MEGAPAGE_BYTES;
@@ -136,13 +138,15 @@ void destroy_user_page_table(PageTable* root) {
 }
 
 vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end) {
+    constexpr i32 MINIOS_MM_SV39_ROOT_LEVEL = 2;
+    constexpr i32 MINIOS_MM_SV39_INDEX_BITS = 9;
     // 跳过未建立的整棵子树。即使申请几 GiB，也只遍历已经存在的页表。
     while (va < end) {
         auto* table = root;
-        for (i32 level = 2; level >= 0; --level) {
+        for (i32 level = MINIOS_MM_SV39_ROOT_LEVEL; level >= 0; --level) {
             const auto pte = table->entries[vpn(va, level)];
             if (pte == 0) {
-                const auto span = 1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + 9 * level);
+                const auto span = 1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + MINIOS_MM_SV39_INDEX_BITS * level);
                 va = (va & ~(span - 1)) + span;
                 break;
             }

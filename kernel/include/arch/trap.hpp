@@ -1,5 +1,6 @@
 #pragma once
 
+#include <arch/trap_layout.hpp>
 #include <lib/types.hpp>
 
 namespace arch::trap {
@@ -15,18 +16,21 @@ namespace arch::trap {
 //   scause      : offset 280 (35 * 8)
 // Total size = 288 bytes (16-byte aligned).
 struct TrapFrame {
-    u64 regs[32];
+    u64 regs[MINIOS_ARCH_TRAP_REGISTER_COUNT];
     u64 sstatus;
     u64 sepc;
     u64 stval;
     u64 scause;
 };
 
-static_assert(sizeof(TrapFrame) == 36 * 8, "TrapFrame must be 288 bytes (16-byte aligned)");
-static_assert(offsetof(TrapFrame, sstatus) == 32 * 8);
-static_assert(offsetof(TrapFrame, sepc) == 33 * 8);
-static_assert(offsetof(TrapFrame, stval) == 34 * 8);
-static_assert(offsetof(TrapFrame, scause) == 35 * 8);
+static_assert(sizeof(u64) == MINIOS_ARCH_TRAP_REGISTER_BYTES);
+static_assert(sizeof(TrapFrame) == MINIOS_ARCH_TRAP_FRAME_BYTES);
+static_assert(sizeof(TrapFrame) % MINIOS_ARCH_TRAP_STACK_ALIGNMENT == 0);
+static_assert(offsetof(TrapFrame, regs) == 0);
+static_assert(offsetof(TrapFrame, sstatus) == MINIOS_ARCH_TRAP_SSTATUS_OFFSET);
+static_assert(offsetof(TrapFrame, sepc) == MINIOS_ARCH_TRAP_SEPC_OFFSET);
+static_assert(offsetof(TrapFrame, stval) == MINIOS_ARCH_TRAP_STVAL_OFFSET);
+static_assert(offsetof(TrapFrame, scause) == MINIOS_ARCH_TRAP_SCAUSE_OFFSET);
 
 // Install S-Mode trap vector (stvec -> kernel_trap_entry in Direct mode).
 void init();

@@ -246,19 +246,124 @@ void merge_neighbors(MmStruct* mm) {
 
 // 显式地址必须可用，不覆盖旧映射。自动分配从头找第一个能放下的空隙。
 // 找到可用区间后才分配描述符，失败时不改变原地址空间。
-vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
-    auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
-    auto* pos = mm->vmas.next;
-    // 只有调用方指定了地址才允许跳过前面的空洞，仍共用范围检查和相邻合并。
-    if (hint && !mm->vmas.empty()) {
+i32 height(const VmArea* node) {
+    return node ? node->height : 0;
+}
+void update_height(VmArea& node) {
+    const auto left = height(node.lower);
+    const auto right = height(node.higher);
+    node.height = static_cast<u8>(1 + (left > right ? left : right));
+}
+
+VmArea* rotate_left(VmArea* root) {
+    auto* const pivot = root->higher;
+    root->higher = pivot->lower;
+    pivot->lower = root;
+    update_height(*root);
+    update_height(*pivot);
+    return pivot;
+}
+VmArea* rotate_right(VmArea* root) {
+    auto* const pivot = root->lower;
+    root->lower = pivot->higher;
+    pivot->higher = root;
+    update_height(*root);
+    update_height(*pivot);
+    return pivot;
+}
+
+// 每层至多两次旋转，不移动链表节点，不分配额外内存。
+VmArea* index_insert(VmArea* root, VmArea* node) {
+    if (!root) {
+        node->lower = nullptr;
+        node->higher = nullptr;
+        node->height = 1;
+        return node;
+    }
+    if (node->start < root->start) {
+        root->lower = index_insert(root->lower, node);
+    } else {
+        root->higher = index_insert(root->higher, node);
+    }
+    update_height(*root);
+    const auto balance = height(root->lower) - height(root->higher);
+    if (balance > 1) {
+        if (node->start > root->lower->start) {
+            root->lower = rotate_left(root->lower);
+        }
+        return rotate_right(root);
+    }
+    if (balance < -1) {
+        if (node->start < root->higher->start) {
+            root->higher = rotate_right(root->higher);
+        }
+        return rotate_left(root);
+    }
+    return root;
+}
+
+// 按中序读取已排序的链表，递归深度由地址空间页数的对数限定。
+static VmArea* build_index(lib::ListHead*& next, usize count) {
+    if (!count) {
+        return nullptr;
+    }
+    auto* const left = build_index(next, count / 2);
+    auto* const node = area_of(next);
+    next = next->next;
+    node->lower = left;
+    node->higher = build_index(next, count - count / 2 - 1);
+    update_height(*node);
+    return node;
+}
+
+void ensure_index(MmStruct* mm) {
+    if (!mm->lookup_root) {
+        usize count = 0;
+        for (auto* it = mm->vmas.next; it != &mm->vmas; it = it->next) {
+            ++count;
+        }
+        auto* next = mm->vmas.next;
+        mm->lookup_root = build_index(next, count);
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+        ++mm->index_builds;
+#endif
+    }
+}
+
+// 定位第一个结束地址超过 hint 的区域。顺序构建只查链表两端，乱序时才启用索引。
+lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
+    if (!hint || mm->vmas.empty()) {
+        return mm->vmas.next;
+    }
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    ++mm->insertion_visits;
+#endif
+    if (hint >= area_of(mm->vmas.prev)->end) {
+        return &mm->vmas;
+    }
+    if (hint < area_of(mm->vmas.next)->end) {
+        return mm->vmas.next;
+    }
+    ensure_index(mm);
+    auto* candidate = &mm->vmas;
+    auto* node = mm->lookup_root;
+    while (node) {
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
         ++mm->insertion_visits;
 #endif
-        const auto* const tail = area_of(mm->vmas.prev);
-        if (start >= tail->end) {
-            pos = &mm->vmas;
+        if (node->end <= hint) {
+            node = node->higher;
+        } else {
+            candidate = &node->link;
+            node = node->lower;
         }
     }
+    return candidate;
+}
+
+vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
+    auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
+    auto* pos = insertion_position(mm, hint);
     for (; pos != &mm->vmas; pos = pos->next) {
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
         ++mm->insertion_visits;
@@ -290,10 +395,10 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     }
     node->start = start;
     node->end = start + bytes;
-    mm->lookup_root = nullptr;
     pos->push_back(&node->link);
     // 插入只改变两条相邻边，无需重新扫描整张链表。
     auto* joined = node;
+    bool inserted = true;
     if (node->link.prev != &mm->vmas) {
         auto* const left = area_of(node->link.prev);
         if (mergeable(*left, *node)) {
@@ -301,15 +406,20 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
             node->link.unlink();
             delete node;
             joined = left;
+            inserted = false;
         }
     }
     if (pos != &mm->vmas) {
         auto* const right = area_of(pos);
         if (mergeable(*joined, *right)) {
+            mm->lookup_root = nullptr;  // 即将释放索引中的已有节点。
             joined->end = right->end;
             right->link.unlink();
             delete right;
         }
+    }
+    if (inserted && mm->lookup_root) {
+        mm->lookup_root = index_insert(mm->lookup_root, joined);
     }
     return start;
 }
@@ -565,31 +675,8 @@ bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
                          MINIOS_MM_USER_STACK_TOP) != 0;
 }
 
-// 按中序读取已排序的链表，递归深度由地址空间页数的对数限定。
-static VmArea* build_index(lib::ListHead*& next, usize count) {
-    if (!count) {
-        return nullptr;
-    }
-    auto* const left = build_index(next, count / 2);
-    auto* const node = area_of(next);
-    next = next->next;
-    node->lower = left;
-    node->higher = build_index(next, count - count / 2 - 1);
-    return node;
-}
-
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
-    if (!mm->lookup_root) {
-        usize count = 0;
-        for (auto* it = mm->vmas.next; it != &mm->vmas; it = it->next) {
-            ++count;
-        }
-        auto* next = mm->vmas.next;
-        mm->lookup_root = build_index(next, count);
-#ifdef MINIOS_MM_VMA_BENCH_ENABLED
-        ++mm->index_builds;
-#endif
-    }
+    ensure_index(mm);
     auto* node = mm->lookup_root;
     while (node) {
         if (va < node->start) {

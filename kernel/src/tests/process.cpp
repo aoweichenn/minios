@@ -94,8 +94,9 @@ void measure_vmas(usize count, Order order, const char* label, bool alternate = 
         "[vma-bench] n=%lu insert=%lu lookup1024=%lu release=%lu ticks order=%s "
         "first=%lu next1023=%lu visits=%lu builds=%lu\n",
         count, lookup - begin, checked - lookup, end - release, label, warm - lookup, checked - warm, visits, builds);
-    const auto expected = alternate ? count : 1;
-    KASSERT(builds == expected, "VMA index rebuilt during stable lookups");
+    KASSERT(builds == 1, "VMA index rebuilt during stable lookups");
+    constexpr usize MINIOS_MM_VMA_SEARCH_LIMIT = 40;  // 低 256 GiB 最多 2^26 页，AVL 高度不超过 38。
+    KASSERT(visits <= MINIOS_MM_VMA_SEARCH_LIMIT * count, "VMA insertion exceeds bounded search");
     if (order != MINIOS_MM_VMA_ORDER_MIXED) {
         KASSERT(visits <= 2 * count, "ordered VMA insertion scanned the address space");
     }

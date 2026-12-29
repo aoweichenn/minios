@@ -54,12 +54,13 @@ private:
 
 // Virtual Memory Area (analogous to Linux `struct vm_area_struct`)
 struct VmArea {
-    // 查找索引不拥有节点。链表改变后丢弃根，下次查找统一重建。
+    // 查找索引不拥有节点。插入时按需维护 AVL 索引，删除和拆分后按需重建。
     VmArea* lower = nullptr;
     VmArea* higher = nullptr;
     vaddr_t start = 0;  // Page-aligned inclusive
     vaddr_t end = 0;    // Page-aligned exclusive
     u32 flags = 0;
+    u8 height = 1;           // 使用原有对齐空隙。
     MappedInode vm_inode{};  // Backing VFS inode (when VM_FILE is set)
     u64 vm_pgoff = 0;        // Page offset within file (4 KiB units)
     lib::ListHead link{};

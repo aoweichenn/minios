@@ -56,6 +56,8 @@ CXX_SRCS := \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/mm.cpp \
+	kernel/src/init/boot.cpp \
+	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

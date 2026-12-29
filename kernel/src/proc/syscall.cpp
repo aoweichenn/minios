@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <mm/vma.hpp>
 #include <proc/detail/calls.hpp>
+#include <proc/detail/user_path.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
@@ -61,6 +62,19 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
             }
             const auto closed = task.fd_table->close(static_cast<i32>(a0));
             return closed ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
+        }
+        case MINIOS_PROC_SYSCALL_COPY_NUMBER: {
+            auto* const input = detail::find_file(task, static_cast<i32>(a0));
+            if (!input) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            detail::UserPath path;
+            const auto loaded = path.load(a1);
+            if (!loaded) {
+                return MINIOS_PROC_CALL_FAILED_RESULT;
+            }
+            const auto copied = fs::copy_to_path(input, path.data());
+            return copied ? 0 : MINIOS_PROC_CALL_FAILED_RESULT;
         }
         case MINIOS_PROC_SYSCALL_REPLACE_NUMBER: {
             auto* const input = detail::find_file(task, static_cast<i32>(a0));

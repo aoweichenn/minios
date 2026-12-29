@@ -94,7 +94,16 @@ void test_copy_errors() {
     check_old_target(MINIOS_SHELL_TEST_COPY_DST);
     auto* const retained = fs::open(MINIOS_SHELL_TEST_COPY_SRC);
     KASSERT(retained, "移动失败却删除了源文件");
+    retained->offset = 1;
+    drivers::virtio_blk::fail_read_once(1);
+    const auto saved = fs::copy_to_path(retained, MINIOS_SHELL_TEST_COPY_DST);
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(!saved && retained->offset == 1, "复制失败不能改变源偏移");
     fs::close(retained);
+    drivers::virtio_blk::fail_read_once(1);
+    run_fixture("cp /mnt/copy_source /tmp/new_failed_copy");
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(!fs::path_lookup("/tmp/new_failed_copy"), "复制失败遗留空文件");
     test_copy_write_failure();
     const auto linked = fs::link(MINIOS_SHELL_TEST_COPY_DST, "/tmp/copy_alias");
     KASSERT(linked, "创建复制别名失败");

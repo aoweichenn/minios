@@ -108,7 +108,6 @@ bool copy_up(Inode* inode) {
     if (!upper) {
         return false;
     }
-    node.backing->offset = 0;
     const auto complete = replace_contents(node.backing, upper.get());
     if (!complete) {
         unlink(node.upper.get());

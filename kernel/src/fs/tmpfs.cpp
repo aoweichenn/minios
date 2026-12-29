@@ -374,7 +374,7 @@ bool replace_contents(File* source, File* destination) {
     if (!is_regular_file(source) || !is_regular_file(destination)) {
         return false;
     }
-    if (source->offset || (source->flags & MINIOS_FS_OPEN_WRONLY_MODE)) {
+    if (source->flags & MINIOS_FS_OPEN_WRONLY_MODE) {
         return false;
     }
     constexpr u32 MINIOS_FS_COPY_WRITABLE_MASK = MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_WRONLY_MODE;
@@ -397,7 +397,14 @@ bool replace_contents(File* source, File* destination) {
     if (!scratch) {
         return false;
     }
-    const auto complete = stage_contents(source, stage.get(), arch::direct_ptr<u8>(scratch));
+    bool complete = false;
+    {
+        sync::IrqLockGuard position(source->position_lock);
+        const auto saved = source->offset;
+        source->offset = 0;
+        complete = stage_contents(source, stage.get(), arch::direct_ptr<u8>(scratch));
+        source->offset = saved;
+    }
     mm::buddy::free_page(scratch);
     if (!complete || stage->size > target->max_bytes) {
         return false;

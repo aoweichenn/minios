@@ -662,7 +662,7 @@ bool mkdir(const char* path) {
     return true;
 }
 
-bool unlink(const char* path) {
+static bool unlink_matching(const char* path, Inode* expected_empty) {
     Dentry* parent = nullptr;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
@@ -693,6 +693,14 @@ bool unlink(const char* path) {
             return false;
         }
         sync::IrqLockGuard links(target->links_lock);
+        if (expected_empty) {
+            if (target != expected_empty || target->refcount.load() != 2) {
+                return false;
+            }
+            if (target->size || target->nlink != 1) {
+                return false;
+            }
+        }
         const auto removed = dir->iops->unlink(dir, name, target);
         if (!removed) {
             return false;
@@ -704,6 +712,30 @@ bool unlink(const char* path) {
         inode_put_ref(target);
     }
     return true;
+}
+
+bool unlink(const char* path) {
+    return unlink_matching(path, nullptr);
+}
+
+bool copy_to_path(File* source, const char* path) {
+    constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
+        MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
+    auto* destination = open(path, MINIOS_FS_OPEN_RDWR_MODE);
+    const auto existed = destination != nullptr;
+    if (!existed) {
+        destination = open(path, MINIOS_FS_COPY_CREATE_FLAGS);
+    }
+    if (!destination) {
+        return false;
+    }
+    const auto copied = replace_contents(source, destination);
+    if (!copied && !existed) {
+        // 仍持有文件引用。在父子锁内复核身份，避免删除被并发替换的同名文件。
+        unlink_matching(path, destination->inode);
+    }
+    close(destination);
+    return copied;
 }
 
 bool link(const char* old_path, const char* new_path) {

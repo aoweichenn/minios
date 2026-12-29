@@ -230,9 +230,11 @@ void file_put(File* f);
 isize read(File* file, void* buf, usize len);
 isize write(File* file, const void* buf, usize len);
 bool fsync(File* file);
-// 借用两个普通文件句柄。源从偏移零顺序读至 EOF，目标须可写且与源不同。
+// 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
 // 调用者排除并发写。耗时及暂存空间与数据量成正比，提交前失败保留目标。
 [[nodiscard]] bool replace_contents(File* source, File* destination);
+// 与 replace_contents 同样的暂存约定。按路径打开或独占创建，失败时只清理本次创建的空目标。
+[[nodiscard]] bool copy_to_path(File* source, const char* path);
 void close(File* file);
 
 bool mkdir(const char* path);

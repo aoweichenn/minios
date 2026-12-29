@@ -121,8 +121,13 @@ void check_smp() {
     set.add(64);
     set.add(129);
     set.add(130);
-    KASSERT(set.contains(0) && set.contains(63) && set.contains(64) && set.contains(129), "CPU set word boundary");
-    KASSERT(!set.contains(1) && !set.contains(65) && !set.contains(130), "CPU set alias");
+    KASSERT(set.contains(0), "CPU set word boundary");
+    KASSERT(set.contains(63), "CPU set word boundary");
+    KASSERT(set.contains(64), "CPU set word boundary");
+    KASSERT(set.contains(129), "CPU set word boundary");
+    KASSERT(!set.contains(1), "CPU set alias");
+    KASSERT(!set.contains(65), "CPU set alias");
+    KASSERT(!set.contains(130), "CPU set alias");
     set.clear();
     KASSERT(!set.contains(64) && !set.contains(129), "CPU set clear");
     lib::kprintf("[smp] CPU set 0/63/64/129: PASS\n");

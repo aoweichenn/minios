@@ -420,10 +420,30 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
                 MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return false;
     }
+    UserStat src_stat{};
+    if (stat(src, &src_stat) != 0) {
+        uprintf("%scp: cannot stat '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return false;
+    }
+    if (src_stat.type != MINIOS_USER_INODE_REG_TYPE) {
+        uprintf("%scp/mv: source '%s' is not a regular file%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src,
+                MINIOS_USER_SHELL_ANSI_RESET_CODE);
+        return false;
+    }
     int32_t in = open(src, MINIOS_USER_OPEN_RDONLY_MODE);
     if (in < 0) {
         uprintf("%scp: cannot open '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return false;
+    }
+    UserStat dst_stat{};
+    const auto dst_result = stat(dst, &dst_stat);
+    if (dst_result == 0) {
+        if (dst_stat.type == MINIOS_USER_INODE_DIR_TYPE) {
+            close(in);
+            uprintf("%scp/mv: destination '%s' is a directory%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
+                    MINIOS_USER_SHELL_ANSI_RESET_CODE);
+            return false;
+        }
     }
     int32_t out = open(dst, MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK | MINIOS_USER_OPEN_TRUNCATE_MASK);
     if (out < 0) {

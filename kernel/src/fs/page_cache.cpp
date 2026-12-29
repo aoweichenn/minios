@@ -107,7 +107,7 @@ void init(usize max_pages) {
     g_readahead_pages = 0;
 }
 
-CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof) {
+CachedPage* get_page(Inode* inode, u64 page_index) {
     if (!inode) {
         return nullptr;
     }
@@ -136,8 +136,8 @@ CachedPage* get_page(Inode* inode, u64 page_index, bool create_zero_if_eof) {
     }
 
     if (inode->iops && inode->iops->read_page) {
-        bool ok = inode->iops->read_page(inode, page_index, arch::direct_ptr<void>(pa));
-        if (!ok && !create_zero_if_eof) {
+        const auto loaded = inode->iops->read_page(inode, page_index, arch::direct_ptr<void>(pa));
+        if (!loaded) {
             mm::buddy::free_page(pa);
             return nullptr;
         }
@@ -312,7 +312,7 @@ usize readahead(Inode* inode, u64 start_page, usize nr_pages) {
         if (exists) {
             continue;
         }
-        CachedPage* cp = get_page(inode, idx, /*create_zero_if_eof=*/false);
+        CachedPage* cp = get_page(inode, idx);
         if (cp) {
             release_page(cp);
             {

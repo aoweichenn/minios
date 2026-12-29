@@ -488,7 +488,7 @@ void check_pressure() {
         head = page;
     }
     // 一次真实缓存未命中触发工作线程。测试不直接调用回收器。
-    auto* const probe = fs::page_cache::get_page(file->inode, 1, true);
+    auto* const probe = fs::page_cache::get_page(file->inode, 1);
     KASSERT(probe, "pressure probe");
     fs::page_cache::release_page(probe);
     for (usize round = 0; round < 100000 && vmscan::stats().reclaimed.background == before; ++round) {

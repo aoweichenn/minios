@@ -2,6 +2,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <sync/rcu.hpp>
@@ -361,13 +362,19 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
 }
 
 File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
-    auto* ino = new Inode();
+    lib::ScopedOwner<Inode> ino(new Inode());
+    if (!ino) {
+        return nullptr;
+    }
     ino->type = type;
     ino->fops = fops;
     ino->init_lists();
 
     auto* f = new File();
-    f->inode = ino;
+    if (!f) {
+        return nullptr;
+    }
+    f->inode = ino.release();
     f->fops = fops;
     f->priv = priv;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);

@@ -158,7 +158,6 @@ bool log_write(u64 target_block_no, const void* data_4k) {
     }
 
     if (g_tx_failed) {
-        g_tx_failed = true;
         return false;
     }
     if (!data_4k || !valid_target(target_block_no)) {
@@ -185,7 +184,7 @@ bool log_write(u64 target_block_no, const void* data_4k) {
 }
 
 bool read_staged(u64 target_block_no, void* out_4k) {
-    if (!g_tx_active) {
+    if (!g_tx_active || !out_4k) {
         return false;
     }
     for (u32 i = 0; i < g_tx_count; ++i) {

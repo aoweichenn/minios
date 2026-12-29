@@ -137,6 +137,11 @@ class TestRunner(unittest.TestCase):
             disk = Path(drive.split(",")[0].removeprefix("file="))
             self.assertTrue(disk.is_file())
             disks.append(disk)
+            if "virtio-blk-pci,drive=hd0" in args:
+                self.assertNotEqual(disk, disks[0])
+                output = (b"Found VirtIO-PCI 1.0\n[phase6] VirtIO block reset and readback: PASS\n"
+                          b"All Phases 0..9 self-checks PASSED!")
+                return subprocess.CompletedProcess(args, 0, output)
             if len(disks) == 1:
                 size_mib = int(os.getenv("DISK_MIB") or MINIOS_TEST_DISK_DEFAULT_MIB)
                 self.assertEqual(disk.stat().st_size, size_mib * MINIOS_TEST_DISK_MIB_BYTES)
@@ -146,9 +151,10 @@ class TestRunner(unittest.TestCase):
 
         command.side_effect = fake_boot
         self.assertTrue(runner.run("kernel.elf", 1, [6]))
-        self.assertEqual(len(disks), 2)
-        self.assertEqual(disks[0], disks[1])
-        self.assertFalse(disks[0].exists())
+        self.assertEqual(len(disks), 3)
+        self.assertEqual(disks[0], disks[2])
+        self.assertNotEqual(disks[0], disks[1])
+        self.assertFalse(any(disk.exists() for disk in disks))
 
     @patch("qemu_test.MINIOS_TEST_COURSE_LESSON_ID", 7)
     def test_devices_match_kernel_even_for_early_phases(self):

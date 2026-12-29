@@ -96,6 +96,8 @@ CXX_SRCS := \
 	shared/src/path.cpp \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
+	kernel/src/tests/reclaim.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

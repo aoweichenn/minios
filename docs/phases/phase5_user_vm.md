@@ -16,7 +16,7 @@
 
 ---
 
-## 二、现代虚拟内存三大核心机制 (`kernel/src/mm/vma.cpp`)
+## 二、现代虚拟内存三大核心机制 (`kernel/src/mm/vma.cpp` 与 `kernel/src/mm/page_fault.cpp`)
 
 1. **`MmStruct` + `VmArea` (VMA)**：
    - Sv39 根页表的第 0 到 255 项归进程私有，覆盖低 256 GiB。第 256 到 511 项共享内核映射，用户态不可访问。
@@ -31,5 +31,5 @@
 
 ## 三、安全用户态拷贝 (`sstatus.SUM`) 与 Linux 对照
 
-- RISC-V 硬件默认禁止 S-Mode 直接解引用 `MINIOS_MM_PTE_USER_MASK` 页面（防内核被骗执行/篡改用户态数据）。[syscall.cpp](../../kernel/src/proc/syscall.cpp) 使用 RAII `UserAccessGuard` 仅在 `copy_from_user` / `copy_to_user` 区间内短暂置位 `sstatus.SUM` 。拷贝前会逐页验证权限并处理合法缺页，空洞会返回错误。
+- RISC-V 硬件默认禁止 S-Mode 直接解引用 `MINIOS_MM_PTE_USER_MASK` 页面（防内核被骗执行/篡改用户态数据）。[user_access.cpp](../../kernel/src/proc/user_access.cpp) 使用 RAII `UserAccessGuard` 仅在 `copy_from_user` / `copy_to_user` 区间内短暂置位 `sstatus.SUM` 。拷贝前会逐页验证权限并处理合法缺页，空洞会返回错误。
 - **Linux 对照**：`fs/binfmt_elf.c`、`mm/memory.c` (`do_wp_page`)、`mm/mmap.c`、`kernel/fork.c`、`arch/riscv/include/asm/uaccess.h`。

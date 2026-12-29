@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -12,6 +13,9 @@
 namespace drivers::virtio_blk {
 
 namespace {
+constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_VENDOR = 0x1AF4U;
+constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_LEGACY_BLOCK = 0x1001U;
+constexpr u16 MINIOS_DRIVERS_VIRTIO_PCI_MODERN_BLOCK = 0x1042U;
 
 // VirtIO MMIO register offsets (v1 legacy & v2 modern)
 constexpr u64 MINIOS_DRIVERS_VIRTIO_BLK_MAGIC_OFFSET = 0x000;
@@ -247,7 +251,10 @@ bool probe_virtio_pci() {
         // NOLINTNEXTLINE(clang-analyzer-core.FixedAddressDereference) -- MMIO
         u16 vendor = cfg16(0x00);
         u16 devid = cfg16(0x02);
-        if (vendor != 0x1AF4U || (devid != 0x1001U && devid != 0x1042U)) {
+        if (vendor != MINIOS_DRIVERS_VIRTIO_PCI_VENDOR) {
+            continue;
+        }
+        if (devid != MINIOS_DRIVERS_VIRTIO_PCI_LEGACY_BLOCK && devid != MINIOS_DRIVERS_VIRTIO_PCI_MODERN_BLOCK) {
             continue;
         }
 
@@ -320,7 +327,10 @@ bool probe_virtio_pci() {
             cap = cap_next;
         }
 
-        if (!g_pci_common || g_pci_notify_base == 0 || g_pci_dev_cfg == 0) {
+        if (!g_pci_common) {
+            continue;
+        }
+        if (g_pci_notify_base == 0 || g_pci_dev_cfg == 0) {
             continue;
         }
 
@@ -389,8 +399,10 @@ bool init() {
         u32 magic = regs[MINIOS_DRIVERS_VIRTIO_BLK_MAGIC_OFFSET / 4];
         u32 ver = regs[MINIOS_DRIVERS_VIRTIO_BLK_VERSION_OFFSET / 4];
         u32 devid = regs[MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID_OFFSET / 4];
-        if (magic == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID &&
-            (ver == 1 || ver == 2)) {
+        if (!virtio::supports_version(ver)) {
+            continue;
+        }
+        if (magic == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_MAGIC && devid == MINIOS_DRIVERS_VIRTIO_BLK_DEVICE_ID) {
             g_mmio_base = base;
             g_version = ver;
             break;

@@ -7,54 +7,44 @@
 #include <drivers/plic.hpp>
 #include <fs/vfs.hpp>
 #include <init/boot.hpp>
-#include <lib/endian.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/types.hpp>
+#include <lib/units.hpp>
+#include <mm/dtb.hpp>
 #include <mm/mm.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <tests/interrupts.hpp>
+#include <tests/memory.hpp>
 
 namespace {
-constexpr u32 MINIOS_INIT_DTB_HEADER_MAGIC = 0xd00dfeedU;
-
-struct FdtHeader {
-    u32 magic;
-    u32 totalsize;
-    u32 off_dt_struct;
-    u32 off_dt_strings;
-    u32 off_mem_rsvmap;
-    u32 version;
-    u32 last_comp_version;
-    u32 boot_cpuid_phys;
-    u32 size_dt_strings;
-    u32 size_dt_struct;
-};
-
-void inspect_dtb(paddr_t dtb_pa) {
-    if (dtb_pa == 0) {
-        lib::kprintf("[minios] DTB pointer is null!\n");
-        return;
+mm::dtb::ParseResult discover_hardware(paddr_t dtb_pa) {
+    const auto limit = arch::MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT;
+    if (dtb_pa == 0 || dtb_pa >= limit) {
+        KPANIC("DTB address outside direct map: 0x%lx", dtb_pa);
+    }
+    // 启动时固件保证 DTB 可读，窗口上界只能约束可寻址范围。
+    const auto* data = arch::direct_ptr<const u8>(dtb_pa);
+    const auto result = mm::dtb::parse({data, limit - dtb_pa, dtb_pa});
+    if (result.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
+        KPANIC("DTB at 0x%lx: %s", dtb_pa, mm::dtb::error_message(result.error));
     }
 
-    const auto* hdr = arch::direct_ptr<const FdtHeader>(dtb_pa);
-    u32 magic = lib::bswap32(hdr->magic);
-    u32 totalsize = lib::bswap32(hdr->totalsize);
-    u32 version = lib::bswap32(hdr->version);
-
+    const auto& header = result.header;
+    const auto& ram = result.memory.ram;
+    const auto bytes = ram.size_bytes();
     lib::kprintf("[minios] DTB physical addr: 0x%016lx\n", dtb_pa);
-    if (magic == MINIOS_INIT_DTB_HEADER_MAGIC) {
-        lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", magic, totalsize, version);
-    } else {
-        lib::kprintf("[minios] DTB magic: 0x%08x (INVALID! expected 0x%08x)\n", magic, MINIOS_INIT_DTB_HEADER_MAGIC);
-    }
+    lib::kprintf("[minios] DTB magic: 0x%08x (valid), size=%u bytes, version=%u\n", header.magic, header.size_bytes,
+                 header.version);
+    lib::kprintf("[mm] DTB parsed: RAM=[0x%016lx, +0x%lx (%lu MiB)], CPUs=%u\n", ram.ranges[0].start, bytes,
+                 bytes / lib::MINIOS_LIB_SIZE_MIB_BYTES, result.cpu_count);
+    return result;
 }
 }  // namespace
 
 extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_top) {
     init::start_runtime(hartid, boot_stack_top);
-    inspect_dtb(dtb_pa);
 
     drivers::plic::init_global();
     drivers::plic::init_hart(hartid);
@@ -63,10 +53,11 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     arch::timer::init();
     tests::check_interrupts(previous_vector);
 
-    mm::dtb::SystemInfo sys_info = mm::init(dtb_pa);
-    mm::run_selftests();
+    const auto hardware = discover_hardware(dtb_pa);
+    mm::init(hardware.memory);
+    tests::check_memory();
 
-    arch::smp::init(sys_info.cpu_count, hartid);
+    arch::smp::init(hardware.cpu_count, hartid);
     arch::smp::run_selftests();
 
     sched::init();

@@ -74,6 +74,7 @@ CXX_SRCS := \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

@@ -211,7 +211,7 @@ test: test-p9
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb
+test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -303,3 +303,8 @@ help:
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)
+
+.PHONY: test-shell
+test-shell:
+	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_shell.py "$(BUILD_DIR)/interactive/kernel.elf"

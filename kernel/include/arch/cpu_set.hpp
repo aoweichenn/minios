@@ -4,10 +4,11 @@
 #include <lib/atomic.hpp>
 
 namespace arch {
-constexpr usize MINIOS_ARCH_SMP_WORD_BITS = sizeof(u64) * 8;
+constexpr usize MINIOS_ARCH_SMP_WORD_BITS = sizeof(u64) * __CHAR_BIT__;
 
 // 逻辑 CPU 编号从零开始。热路径只访问一个原子字，清空时调用者须独占集合。
 template<usize Capacity = MINIOS_ARCH_SMP_CPU_LIMIT>
+    requires(Capacity > 0)
 class CpuSet {
 public:
     void add(usize cpu) {

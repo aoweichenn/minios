@@ -12,9 +12,33 @@ enum class MemoryOrder : i32 {
     MINIOS_LIB_ATOMIC_SEQ_CST_ORDER = __ATOMIC_SEQ_CST,
 };
 
-// Freestanding C++20 Atomic<T> backed by LLVM/GCC atomic builtins.
-// Compiles directly to RISC-V RVWMO atomic instructions (amo*, lr.d/sc.d, fence).
+namespace detail {
+// 显式列出内核认可的类型，避免依赖编译器恰好接受某种原子运算。
+template<typename T, typename U>
+inline constexpr bool MINIOS_LIB_TYPE_SAME_VALUE = false;
+
 template<typename T>
+inline constexpr bool MINIOS_LIB_TYPE_SAME_VALUE<T, T> = true;
+
+template<typename T>
+inline constexpr bool MINIOS_LIB_TYPE_IS_POINTER = false;
+
+template<typename T>
+inline constexpr bool MINIOS_LIB_TYPE_IS_POINTER<T*> = true;
+
+template<typename T, typename... Choices>
+concept OneOf = (MINIOS_LIB_TYPE_SAME_VALUE<T, Choices> || ...);
+}  // namespace detail
+
+// 计数与位运算只允许定宽整数。标志、数据指针和函数指针支持交换与比较交换。
+template<typename T>
+concept AtomicInteger = detail::OneOf<T, u8, i8, u16, i16, u32, i32, u64, i64>;
+
+template<typename T>
+concept AtomicValue = AtomicInteger<T> || detail::OneOf<T, bool> || detail::MINIOS_LIB_TYPE_IS_POINTER<T>;
+
+// 直接用编译器原子操作生成目标指令，不依赖 C++ 运行库。
+template<AtomicValue T>
 class Atomic {
 public:
     constexpr Atomic() : val_(T{}) {}
@@ -49,19 +73,27 @@ public:
                                            static_cast<i32>(failure));
     }
 
-    T fetch_add(T delta, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER) {
+    T fetch_add(T delta, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER)
+        requires AtomicInteger<T>
+    {
         return __atomic_fetch_add(&this->val_, delta, static_cast<i32>(order));
     }
 
-    T fetch_sub(T delta, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER) {
+    T fetch_sub(T delta, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER)
+        requires AtomicInteger<T>
+    {
         return __atomic_fetch_sub(&this->val_, delta, static_cast<i32>(order));
     }
 
-    T fetch_or(T mask, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER) {
+    T fetch_or(T mask, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER)
+        requires AtomicInteger<T>
+    {
         return __atomic_fetch_or(&this->val_, mask, static_cast<i32>(order));
     }
 
-    T fetch_and(T mask, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER) {
+    T fetch_and(T mask, MemoryOrder order = MemoryOrder::MINIOS_LIB_ATOMIC_SEQ_CST_ORDER)
+        requires AtomicInteger<T>
+    {
         return __atomic_fetch_and(&this->val_, mask, static_cast<i32>(order));
     }
 

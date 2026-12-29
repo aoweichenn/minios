@@ -16,6 +16,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
+#include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
 #include <sched/sched.hpp>
 #include <sched/task.hpp>
@@ -743,6 +744,40 @@ void test_file_modes() {
     KASSERT(unreadable < 0 && !writer->offset, "read through write-only descriptor");
 }
 
+void test_staging_allocations() {
+    TestFile source(open_temporary());
+    TestFile destination(open_temporary());
+    KASSERT(source && destination, "staging fixture");
+    const auto from = write(source.get(), "N", 1);
+    const auto to = write(destination.get(), "O", 1);
+    KASSERT(from == 1 && to == 1, "warm staging file pages");
+    auto& task = *sched::current();
+    proc::Cgroup owner{};
+    // 暂存 inode、私有数据和两级表分别经过堆。临时缓冲区、两级表和数据页分别经过整页分配。
+    constexpr u32 MINIOS_TEST_COPY_ALLOCATION_COUNT = 4;
+    sched::Task::AllocationFault* faults[] = {&task.heap_fault, &task.page_fault};
+    for (auto* const fault : faults) {
+        for (u32 n = 1; n <= MINIOS_TEST_COPY_ALLOCATION_COUNT; ++n) {
+            proc::container::AllocationScope scope(&owner);
+            fault->remaining = n;
+            const auto copied = replace_contents(source.get(), destination.get());
+            KASSERT(!copied && !fault->remaining, "staging failure skipped");
+            KASSERT(!owner.kernel_bytes && owner.refs.load() == 1, "staging rollback leaked charges");
+            KASSERT(source->offset == 1 && destination->offset == 1, "failed copy moved offset");
+            destination->offset = 0;
+            char data{};
+            const auto count = read(destination.get(), &data, 1);
+            KASSERT(count == 1 && data == 'O', "copy failure changed old data");
+        }
+    }
+    const auto retried = replace_contents(source.get(), destination.get());
+    KASSERT(retried, "copy retry failed");
+    destination->offset = 0;
+    char data{};
+    const auto got = read(destination.get(), &data, 1);
+    KASSERT(got == 1 && data == 'N', "copy retry did not publish new data");
+}
+
 void test_file_errors() {
     constexpr char MINIOS_TEST_TMP_CREATE_PATH[] = "/tmp/create-failure";
     constexpr u32 MINIOS_TEST_TMP_CREATE_FLAGS = MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK;
@@ -1176,6 +1211,7 @@ void check_filesystems() {
     test_failed_truncate();
     test_resize_overlay_directory();
     test_directory_batches();
+    test_staging_allocations();
     test_file_errors();
     test_syscall_read_error();
     test_partial_truncate("/cow/partial");

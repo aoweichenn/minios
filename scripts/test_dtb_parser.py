@@ -65,11 +65,11 @@ class TestDtbParser(unittest.TestCase):
         self.names.extend(name.encode() + b"\0")
         return struct.pack(">III", 3, len(value), offset) + self.aligned(value)
 
-    def blob(self, children, *, cpu=b"cpu\0", size_cells=2, reservations=b""):
+    def blob(self, children, *, cpu=b"cpu\0", size_cells=2, reservations=b"", extra_cpus=b""):
         config = self.prop("#address-cells", struct.pack(">I", 2))
         config += self.prop("#size-cells", struct.pack(">I", size_cells))
         cpu_node = self.node("cpu@0", self.prop("device_type", cpu))
-        root = self.node("", config + children + self.node("cpus", cpu_node))
+        root = self.node("", config + children + self.node("cpus", cpu_node + extra_cpus))
         nodes = root + struct.pack(">I", 9)
         reserve = reservations + bytes(16)
         start = 40 + len(reserve)
@@ -83,6 +83,22 @@ class TestDtbParser(unittest.TestCase):
         if result.stdout.startswith(b"invalid "):
             return None
         return [tuple(map(int, row.split())) for row in result.stdout.splitlines()]
+
+    def test_count_cpu_once_after_its_last_property(self):
+        ram = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 4096)))
+        kind = self.prop("device_type", b"cpu\0")
+        disabled = self.prop("status", b"disabled\0")
+        for fields in (kind + disabled, disabled + kind):
+            extra = self.node("cpu@1", fields) + self.node("cpu@2", kind + kind)
+            self.assertEqual(self.parse(self.blob(ram, extra_cpus=extra))[0], (2, 4096))
+
+    def test_header_version_and_alignment(self):
+        ram = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 4096)))
+        for offset, value in ((20, 16), (24, 18), (16, 41), (8, 57)):
+            blob = bytearray(self.blob(ram))
+            struct.pack_into(">I", blob, offset, value)
+            with self.subTest(offset=offset):
+                self.assertIsNone(self.parse(blob))
 
     def test_only_complete_disabled_string_skips_region(self):
         reg = self.prop("reg", struct.pack(">QQ", 0x80000000, 4096))

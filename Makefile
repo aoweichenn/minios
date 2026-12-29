@@ -68,6 +68,7 @@ CXX_SRCS := \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/mm.cpp \
 	kernel/src/sync/rcu.cpp \
+	kernel/src/sched/fair_queue.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/init/boot.cpp \
 	kernel/src/tests/memory.cpp \

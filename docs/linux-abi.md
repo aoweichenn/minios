@@ -15,7 +15,7 @@ make -s -j6 test-linux
 - `test-all` 离线运行，包括原始汇编程序在 minios 上的自检。`-s` 省去构建命令回显，`-j6` 允许同时运行 6 个构建任务。
 - `prepare-linux` 只在缺少缓存时从清华镜像下载 Alpine 3.22 riscv64 的 `musl-dev-1.2.5-r13.apk`、`busybox-static-1.37.0-r24.apk` 和 `linux-lts-6.12.123-r0.apk`。[准备脚本](../scripts/prepare_linux.py)核对固定的 SHA-256，只提取指定的头文件、启动文件、库、BusyBox 和内核。缓存默认位于 `~/.cache/minios/rv64-alpine-3.22`。不会把外部二进制加入仓库。
 - 如果镜像已轮换版本，用 `make prepare-linux LINUX_PACKAGES=/path/to/apks` 指向包含上述三个原版 APK 的目录。另选解包路径时，准备和运行都传 `LINUX_ROOT=/path/to/root`。已有解包目录视为用户提供的可信输入。`LLVM_BIN` 可指定 LLVM 的可执行文件目录，`QEMU` 可指定模拟器路径。
-- `test-linux` 本身不访问网络。[Python 驱动](../scripts/test_linux.py)把三份静态 ELF 的 SHA-256 打到终端。它先把程序装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对案例名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
+- `test-linux` 使用来宾内部的回环网络，不依赖外部服务。[Python 驱动](../scripts/test_linux.py)把三份静态 ELF 的 SHA-256 打到终端。它先把程序装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对案例名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
 
 | 程序 | 期望输出，均含末尾换行 | 退出码 | 可以发现的问题 |
 | --- | --- | --- | --- |
@@ -31,7 +31,19 @@ make -s -j6 test-linux
 | `/musl short` | `short-ok` | 0 | 1 KiB 短传输 |
 | `/musl bulk` | `bulk-ok` | 0 | 8 MiB 逐字节校验，累计 2,048 次写入 |
 | `/musl records` | `records-ok` | 0 | 两个写进程各发 48 条记录，核对四种记录长度的边界 |
+| `/musl http` | `http-ok` | 0 | UDP 报文、TCP 建连、epoll、拒绝连接和错误清除、半关闭、慢读者和 4 份 64 KiB 响应 |
+| `/musl routes` | `routes-ok` | 0 | 256 个已绑定的端口，8 个进程各自收发和核对 1,024 个报文 |
+| `/musl rename` | `rename-ok` | 0 | 拒绝覆盖、替换后旧名字消失、已打开文件仍指向原对象 |
+| `/musl signals` | `signals-ok` | 0 | 备用栈、屏蔽与恢复、定向投递、同步取信号、epoll_pwait 中断和 SIGPIPE |
+| `/musl jobs` | `jobs-ok` | 0 | 会话、进程组、停止、继续和终止状态 |
+| `/musl orphan` | `orphan-ok` | 0 | 失去父进程后托管、挂断和继续暂停的作业、忽略 SIGCHLD 后自动回收 |
+| `/musl execleader` | `exec-ok` | 0 | 组长执行新程序，其他线程退出 |
+| `/musl execworker` | `exec-ok` | 0 | 工作线程接管原进程号，失败的执行保留原线程组 |
+| `/musl threadfork` | `threadfork-ok` | 0 | 从工作线程创建并等待子进程 |
+| `/musl spread` | `spread-ok` | 0 | 16 个进程共 4,096 次主动让出 CPU |
 | BusyBox 三段管道 | `2` | 0 | 核对错误文件为空，读回计数文件，检查子进程已回收 |
+
+用户态网络和进程测试分别见 [http.cpp](../linux-lab/http.cpp) 与 [process.cpp](../linux-lab/process.cpp)。[服务、存储与进程实验](services-storage-process.md)解释 23 个用例中的新增部分、冷启动恢复及多核测量方法。
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
@@ -68,11 +80,16 @@ make -s -j6 test-linux
 | `openat`、`newfstatat`、`fstat` | 绝对路径支持访问模式、`O_CREAT`、`O_EXCL`、`O_TRUNC`、`O_APPEND` 和 `O_DIRECTORY`。原生接口截断仍要求可写。未实现完整相对路径、权限与时间戳语义 |
 | `read`、`sendfile` | 管道一次最多读取一页连续前缀。普通文件分块读取。遇到错误时先报告已传输字节数。未传输时保留后端提供的错误码。没有细分原因的后端错误统一报告 `EIO`。`sendfile` 仅支持未指定偏移、输出到字符设备。输出到管道时返回 `EINVAL`，BusyBox 会改用普通读写 |
 | `getdents64`、`lseek` | 第一次枚举建立目录快照，记录按 8 字节对齐。只在成功复制完整记录后推进位置。`SEEK_SET` 回到 0 时丢弃旧快照 |
-| `write`、`writev`、`ioctl` | 普通文件、管道和串口可写。`writev` 最多 1,024 段。总量上限为 `0x7ffff000` 字节。0、1、2 是真实表项，均支持重定向。非交互测试的初始标准输入返回 EOF。`ioctl` 返回 `-ENOTTY` |
-| `pipe2`、`dup`、`dup3` | 管道创建支持 `O_CLOEXEC`、`O_NONBLOCK`。写端已无读者时返回 `EPIPE`，尚未投递 SIGPIPE |
-| `execve`、`wait4` | 单线程进程可装载最大 1 MiB 的静态 ELF。参数和环境合计最多 128 项、4 KiB 文本，还须装入两页初始栈。可等待指定或任一子进程，支持 `WNOHANG`，不返回资源统计 |
+| `write`、`writev`、`ioctl` | 普通文件、管道、流式套接字和串口可写。`writev` 最多 1,024 段。总量上限为 `0x7ffff000` 字节。0、1、2 是真实表项，均支持重定向。非交互测试的初始标准输入返回 EOF。`ioctl` 返回 `-ENOTTY` |
+| `pipe2`、`dup`、`dup3` | 管道创建支持 `O_CLOEXEC`、`O_NONBLOCK`。没有读者时投递 SIGPIPE，忽略或屏蔽该信号时写入返回 EPIPE |
+| `execve`、`wait4` | 组长或工作线程可装载最大 1 MiB 的静态 ELF。参数和环境合计最多 128 项、4 KiB 文本，还须装入两页初始栈。可按 PID 或进程组等待，也可等待任一子进程。支持 WNOHANG、WUNTRACED、WCONTINUED，不返回资源统计 |
 | `fcntl`、`prlimit64` | 支持 `F_DUPFD`、`F_DUPFD_CLOEXEC`、`F_GETFD`、`F_SETFD`、部分 `F_GETFL` 和当前进程的 `RLIMIT_NOFILE`，硬限制固定为 65,536 |
 | `brk`、`mmap`、`mprotect`、`munmap` | 课程堆、部分私有匿名映射、线程栈预留与权限变更。缺少动态链接器和完整映射标志 |
-| `clone`、`gettid`、`set_tid_address`、`exit_group` | 单线程父进程可用 `clone(SIGCHLD, 0)` 创建写时复制子进程。支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
-| `futex`、`rt_sigprocmask` | 对齐的 32 位用户字支持 WAIT 和 WAKE，按地址空间和地址匹配，超时向上取整到时钟节拍。缺少跨进程共享键、PI futex 和完整信号投递 |
-| 其他调用 | 未实现的编号返回 `-ENOSYS`。本实验没有覆盖任意发行版程序、动态链接、完整作业控制和后台孤儿进程管理 |
+| `clone`、`gettid`、`set_tid_address`、`exit_group` | 组长或工作线程可用 `clone(SIGCHLD, 0)` 创建写时复制子进程。支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
+| `futex`、`rt_sigprocmask` | 对齐的 32 位用户字支持 WAIT 和 WAKE，按地址空间和地址匹配，超时向上取整到时钟节拍。缺少跨进程共享键和 PI futex |
+| TCP 与 UDP | IPv4 流支持 bind、listen、accept、accept4、connect、shutdown、收发及地址查询。UDP 使用 sendto、recvfrom，发送上限 1,472 字节。支持部分选项，未覆盖 UDP connect、IPv6 和全部消息标志 |
+| epoll_create1、epoll_ctl、epoll_pwait | 支持管道和套接字，水平与边沿触发，一次返回至多 32 项。临时信号屏蔽字按 RV64 内核的 8 字节接收。未实现嵌套、ONESHOT 和 pwait2 |
+| renameat2 | 仅绝对路径，支持普通改名与 RENAME_NOREPLACE。tmpfs 和 MiniFS 可原子替换，跨文件系统返回 EXDEV |
+| kill、tkill、tgkill、rt_sig*、sigaltstack | 支持捕获、忽略、屏蔽、等待、备用栈和处理函数返回。按信号编号合并待处理位，缺少实时信号逐条排队和完整 siginfo 载荷 |
+| 进程组和会话 | setpgid、getpgid、setsid、getsid、组信号、孤儿托管和停止作业恢复。测试进程没有交互式控制终端 |
+| 其他调用 | 未实现的编号返回 `-ENOSYS`。本实验没有覆盖任意发行版程序、动态链接和带控制终端的交互式作业管理 |

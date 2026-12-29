@@ -7,7 +7,7 @@ MiniOS 用 freestanding C++20 和少量 RISC-V 汇编实现一个可在 QEMU 上
 | 从硬件、汇编和启动开始 | [先修手册](docs/lessons/00-prereq-hardware-riscv-asm.md) · [21 课讲义](docs/CURRICULUM.md) |
 | 逐课手写和调试 | [课程分支索引](docs/lessons.md) · [工程指南](docs/engineering.md) · [学习路线](docs/roadmap.md) |
 | 阅读完整内核 | [工程导读](docs/design.md) · [按调用链读源码](docs/subsystems.md) · [容量和边界测试](docs/limits.md) |
-| 第 20 课后的实验 | [功能与性能规划](docs/roadmap-next.md) · [BusyBox 管道与 VMA 验收](docs/pipeline-results.md) |
+| 第 20 课后的实验 | [功能与性能规划](docs/roadmap-next.md) · [BusyBox 管道与 VMA 验收](docs/pipeline-results.md) · [HTTP、改名、信号与多核验收](docs/services-storage-process.md) |
 | 对照 Linux | [第 20 课实验](docs/workshop.md) · [Linux 接口实验](docs/linux-abi.md) · [双内核调试](linux-lab/README.md) |
 | 阅读教材或离线学习 | [19 章教材 PDF](docs/minios-book.pdf) · [配套讲义 PDF](docs/minios-curriculum.pdf) |
 

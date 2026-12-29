@@ -1,6 +1,6 @@
 # Topic E: 真 Linux 6.x (RISC-V 64) 双轨源码对照实验室
 
-[静态 RV64 用户程序对照实验](../docs/linux-abi.md)在仓库根目录运行，使用本目录的两个示例程序。
+[静态 RV64 用户程序对照实验](../docs/linux-abi.md)在仓库根目录运行，使用汇编探针、静态 musl 程序和 BusyBox。参见 [HTTP、进程组与多核实验](../docs/services-storage-process.md)。
 
 下方的源码调试实验独立于 `minios` 内核源码，提供同一套 **QEMU `virt` + OpenSBI + GDB/LLDB** 环境，让你将 `minios` 与真实 **Linux 6.x RISC-V 64 内核** 并排单步对照学习。
 

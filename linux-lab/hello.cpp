@@ -62,6 +62,63 @@ bool check_file_io() {
     }
     return result[sizeof(payload)] == tail && result[sizeof(payload) + 1] == marker;
 }
+bool expect_open_error(const char* path, int32_t flags, int32_t expected) {
+    const auto fd = open(path, flags, 0600);
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    return errno == expected;
+}
+
+bool check_create_truncate(rlimit limits) {
+    constexpr char MINIOS_LAB_OPEN_TEST_PATH[] = "/tmp/create-truncate";
+    constexpr int32_t MINIOS_LAB_OPEN_EXCLUSIVE_FLAGS = O_RDWR | O_CREAT | O_EXCL;
+    const auto file = open(MINIOS_LAB_OPEN_TEST_PATH, MINIOS_LAB_OPEN_EXCLUSIVE_FLAGS, 0600);
+    if (file < 0) {
+        return false;
+    }
+    const auto written = write(file, "original", strlen("original"));
+    const auto released = close(file);
+    if (written != 8 || released) {
+        return false;
+    }
+    const auto exists = expect_open_error(MINIOS_LAB_OPEN_TEST_PATH, MINIOS_LAB_OPEN_EXCLUSIVE_FLAGS | O_TRUNC, EEXIST);
+    const auto directory = expect_open_error("/tmp", O_WRONLY | O_TRUNC, EISDIR);
+    const auto bad_parent = expect_open_error("/tmp/create-truncate/child", O_CREAT | O_WRONLY, ENOTDIR);
+    const auto wrong_type = expect_open_error(MINIOS_LAB_OPEN_TEST_PATH, O_DIRECTORY | O_RDONLY, ENOTDIR);
+    if (!exists || !directory) {
+        return false;
+    }
+    if (!bad_parent || !wrong_type) {
+        return false;
+    }
+    auto small = limits;
+    small.rlim_cur = 3;
+    const auto lowered = syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &small, nullptr);
+    const auto full = expect_open_error(MINIOS_LAB_OPEN_TEST_PATH, O_WRONLY | O_TRUNC, EMFILE);
+    const auto restored = syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &limits, nullptr);
+    if (lowered || restored) {
+        return false;
+    }
+    const auto reader = open(MINIOS_LAB_OPEN_TEST_PATH, O_RDONLY);
+    char data[8]{};
+    const auto count = read(reader, data, sizeof(data));
+    if (!full || count != sizeof(data)) {
+        return false;
+    }
+    if (memcmp(data, "original", sizeof(data))) {
+        return false;
+    }
+    const auto empty = open(MINIOS_LAB_OPEN_TEST_PATH, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    const auto eof = read(empty, data, sizeof(data));
+    const auto closed = close(empty);
+    const auto done = close(reader);
+    if (closed || done) {
+        return false;
+    }
+    return eof == 0;
+}
 }  // namespace
 
 int main() {
@@ -115,6 +172,10 @@ int main() {
     const auto passed = check_file_io();
     if (!passed) {
         return 8;
+    }
+    const auto created = check_create_truncate(current);
+    if (!created) {
+        return 9;
     }
     char prefix[] = "static-";
     char suffix[] = "musl\n";

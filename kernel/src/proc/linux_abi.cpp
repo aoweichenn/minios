@@ -68,11 +68,10 @@ constexpr usize MINIOS_PROC_LINUX_DIRENT_LIMIT = 64;
 
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
 constexpr i32 MINIOS_PROC_LINUX_FIRST_FILE_FD = 3;
-constexpr u64 MINIOS_PROC_LINUX_DIRECTORY_FLAG = 0x10000;
 constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
-constexpr u64 MINIOS_PROC_LINUX_CREATE_FLAG = 0x40;
-constexpr u64 MINIOS_PROC_LINUX_TRUNCATE_FLAG = 0x200;
-constexpr u64 MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK = MINIOS_PROC_LINUX_CREATE_FLAG | MINIOS_PROC_LINUX_TRUNCATE_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_CREATE_MASK |
+                                            fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK |
+                                            fs::MINIOS_FS_OPEN_TRUNCATE_MASK | fs::MINIOS_FS_OPEN_DIRECTORY_MASK;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
 constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
 constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
@@ -266,26 +265,16 @@ i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address,
     if (mode == MINIOS_PROC_LINUX_ACCESS_MASK) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    // 只转交已实现的访问模式和 O_APPEND，避免误把 Linux 专用标志传给 VFS。
-    const auto requested = static_cast<u32>(mode | (flags & fs::MINIOS_FS_OPEN_APPEND_MASK));
-    lib::ScopedOwner<fs::File, fs::close> file(fs::open(path.data(), requested));
+    if (!stat) {
+        const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
+        return table.open_fd(path.data(), requested, MINIOS_PROC_LINUX_FIRST_FILE_FD);
+    }
+    fs::FileError error{};
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path.data(), fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
     if (!file) {
-        return MINIOS_PROC_LINUX_ENOENT_CODE;
+        return static_cast<i64>(error);
     }
-    if (stat) {
-        return describe(file->inode, stat_address);
-    }
-    if ((flags & MINIOS_PROC_LINUX_DIRECTORY_FLAG) &&
-        file->inode->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
-    }
-    const auto fd = table.alloc_fd_from(file.get(), MINIOS_PROC_LINUX_FIRST_FILE_FD);
-    if (fd < 0) {
-        return MINIOS_PROC_LINUX_EMFILE_CODE;
-    }
-    // 安装成功，描述符表接管这份引用。
-    (void)file.release();
-    return fd;
+    return describe(file->inode, stat_address);
 }
 
 i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
@@ -413,9 +402,6 @@ i64 dispatch(const arch::trap::TrapFrame& frame) {
             return MINIOS_PROC_LINUX_ENOTTY_CODE;
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
-            if ((c & MINIOS_PROC_LINUX_UNSUPPORTED_OPEN_MASK) != 0) {
-                return MINIOS_PROC_LINUX_EINVAL_CODE;
-            }
             if (!ensure_files(*task)) {
                 return MINIOS_PROC_LINUX_ENOMEM_CODE;
             }

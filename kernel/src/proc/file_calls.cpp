@@ -130,20 +130,14 @@ i64 open_file(sched::Task& task, vaddr_t name, u32 flags) {
     if (!path.load(name)) {
         return -1;
     }
-    auto* const file = fs::open(path.data(), flags);
-    if (!file) {
-        return -1;
-    }
     if (!task.fd_table) {
         task.fd_table = new fs::FdTable();
     }
     if (!task.fd_table) {
-        fs::close(file);
         return -1;
     }
-    const auto fd = task.fd_table->alloc_fd_from(file, MINIOS_PROC_FILE_FIRST_FD);
+    const auto fd = task.fd_table->open_fd(path.data(), flags, MINIOS_PROC_FILE_FIRST_FD);
     if (fd < 0) {
-        fs::close(file);
         return -1;
     }
     return fd;

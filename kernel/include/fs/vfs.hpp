@@ -22,6 +22,24 @@ constexpr u32 MINIOS_FS_OPEN_TRUNCATE_MASK = 0x200;
 constexpr u32 MINIOS_FS_OPEN_APPEND_MASK = 0x400;
 constexpr u32 MINIOS_FS_OPEN_DIRECT_MASK = 0x4000;  // Bypass Page Cache directly to backing store
 
+constexpr u32 MINIOS_FS_OPEN_DIRECTORY_MASK = 0x10000;
+
+enum class FileError : i32 {
+    MINIOS_FS_ERROR_NONE_CODE = 0,
+    MINIOS_FS_ERROR_MISSING_CODE = -2,
+    MINIOS_FS_ERROR_IO_CODE = -5,
+    MINIOS_FS_ERROR_MEMORY_CODE = -12,
+    MINIOS_FS_ERROR_EXISTS_CODE = -17,
+    MINIOS_FS_ERROR_NOT_DIRECTORY_CODE = -20,
+    MINIOS_FS_ERROR_DIRECTORY_CODE = -21,
+    MINIOS_FS_ERROR_INVALID_CODE = -22,
+    MINIOS_FS_ERROR_FD_LIMIT_CODE = -24,
+    MINIOS_FS_ERROR_TOO_LARGE_CODE = -27,
+    MINIOS_FS_ERROR_FULL_CODE = -28,
+    MINIOS_FS_ERROR_READ_ONLY_CODE = -30,
+    MINIOS_FS_ERROR_NAME_LENGTH_CODE = -36,
+};
+
 // Poll / Epoll event masks
 constexpr u32 MINIOS_FS_POLL_IN_MASK = 0x001;
 constexpr u32 MINIOS_FS_POLL_OUT_MASK = 0x004;
@@ -187,6 +205,9 @@ public:
     bool set_limit(usize limit);
     usize limit();
     // 成功转移一个引用。扩容按倍增分配，失败时表和原引用不变。
+    // 表锁内先扩容并选择空位，再执行可能截断文件的 open。返回新编号或负的 FileError。
+    // 可能分配文件、路径与描述符数组，寻找空位最坏与软限制成正比。
+    [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum);
     i32 alloc_fd(File* file);
     i32 alloc_fd_from(File* file, i32 min_fd);
     // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
@@ -204,6 +225,7 @@ private:
     usize limit_ = abi::MINIOS_ABI_FILE_OPEN_LIMIT;
     usize capacity_ = 0;
     File** files_ = nullptr;
+    i32 find_slot_locked(usize minimum);
     bool grow_locked(usize fd);
 };
 
@@ -235,6 +257,8 @@ Dentry* root_dentry();
 // 路径解析成功返回持有引用的名字。查找失败返回空，允许负项时仅最后一级可以不存在。
 DentryRef path_lookup(const char* path, bool allow_negative = false);
 
+// 借用路径，成功由调用方 close，失败提供负错误码。锁和分配开销随路径及后端变化。
+[[nodiscard]] File* open_checked(const char* path, u32 flags, FileError& error);
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
 [[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);

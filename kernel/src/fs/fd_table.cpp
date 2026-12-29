@@ -56,21 +56,47 @@ i32 FdTable::alloc_fd_from(File* file, i32 min_fd) {
         return -1;
     }
     sync::IrqLockGuard guard(this->lock_);
-    const auto minimum = static_cast<usize>(min_fd);
+    const auto slot = this->find_slot_locked(static_cast<usize>(min_fd));
+    if (slot < 0) {
+        return -1;
+    }
+    this->files_[slot] = file;
+    return slot;
+}
+
+i32 FdTable::find_slot_locked(usize minimum) {
     const auto start = minimum > this->next_fd_ ? minimum : this->next_fd_;
     for (auto i = start; i < this->limit_; ++i) {
-        if (!this->grow_locked(i)) {
-            return -1;
+        const auto ready = this->grow_locked(i);
+        if (!ready) {
+            return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
         if (!this->files_[i]) {
-            this->files_[i] = file;
-            if (start == this->next_fd_) {
-                this->next_fd_ = i + 1;
-            }
             return static_cast<i32>(i);
         }
+        if (i == this->next_fd_) {
+            ++this->next_fd_;
+        }
     }
-    return -1;
+    return static_cast<i32>(FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE);
+}
+
+i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum) {
+    if (minimum < 0) {
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    sync::IrqLockGuard guard(this->lock_);
+    const auto slot = this->find_slot_locked(static_cast<usize>(minimum));
+    if (slot < 0) {
+        return slot;
+    }
+    FileError error{};
+    auto* const file = open_checked(path, flags, error);
+    if (!file) {
+        return static_cast<i32>(error);
+    }
+    this->files_[slot] = file;
+    return slot;
 }
 
 // 进程退出时独占此表，关闭回调在表锁外执行。

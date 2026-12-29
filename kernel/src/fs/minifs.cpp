@@ -121,7 +121,10 @@ Inode* load_vfs_inode_locked(u32 ino) {
         return g_inode_cache[ino];
     }
     DiskInode di{};
-    if (!read_disk_inode_locked(ino, di) || di.type == 0) {
+    if (!read_disk_inode_locked(ino, di)) {
+        return nullptr;
+    }
+    if (di.type == 0) {
         return nullptr;
     }
     auto* v = new Inode();
@@ -303,7 +306,11 @@ Inode* mini_create_common(Inode* dir, const char* name, InodeType type) {
         }
     }
 
-    if (!placed || !journal::commit_tx()) {
+    if (!placed) {
+        journal::abort_tx();
+        return nullptr;
+    }
+    if (!journal::commit_tx()) {
         return nullptr;
     }
     return load_vfs_inode_locked(new_ino);

@@ -9,7 +9,7 @@ void PageIndex::init(const MemoryMap& ram, const PagePlan& plan) {
     for (usize i = 0; i < ram.size(); ++i) {
         auto& bank = this->banks_[i];
         bank.ram = ram[i];
-        const auto count = (bank.ram.end - bank.ram.start) >> MINIOS_MM_PAGE_OFFSET_BITS;
+        const auto count = bank.ram.size_bytes() >> MINIOS_MM_PAGE_OFFSET_BITS;
         // 定位构造仅启动对象生命周期，存储已在计划阶段扣除。链表头含有自指针。
         auto* const storage = arch::direct_ptr<void>(plan.storage[i].start);
         bank.pages = new (storage) Page[count];

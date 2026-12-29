@@ -421,7 +421,8 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
         return false;
     }
     UserStat src_stat{};
-    if (stat(src, &src_stat) != 0) {
+    const auto src_result = stat(src, &src_stat);
+    if (src_result != 0) {
         uprintf("%scp: cannot stat '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, src, MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return false;
     }

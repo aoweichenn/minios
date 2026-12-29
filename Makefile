@@ -241,7 +241,7 @@ test: test-p9 test-shell compdb
 $(PHASE_TARGETS): test-p%: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_phase$*.py "$(KERNEL_ELF)"
 
-test-all: test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-http
+test-all: check-ide test-dtb build check-layers check-headers check-contracts check-constants check-flow test-host compdb test-shell test-http
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
 ifeq ($(VMA_BENCH),1)
@@ -312,6 +312,10 @@ test-smp: build
 
 check-layers:
 	@$(PYTHON) scripts/check_layers.py
+
+.PHONY: check-ide
+check-ide: compdb
+	@$(PYTHON) scripts/check_ide.py $(CXX_SRCS) $(USER_SRCS)
 
 compdb:
 	@$(PYTHON) scripts/gen_compdb.py "$(CXX)" "$(CXXFLAGS)" "$(USER_CXXFLAGS)" $(CXX_SRCS) $(USER_SRCS)

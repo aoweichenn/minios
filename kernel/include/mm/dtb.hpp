@@ -1,39 +1,49 @@
 #pragma once
-
-#include <lib/types.hpp>
+#include <mm/layout.hpp>
 
 namespace mm::dtb {
 
-// 调用者传入页对齐的物理地址区间 [start, end)。
-struct Range {
-    paddr_t start;
-    paddr_t end;
+enum class ParseError : u8 {
+    MINIOS_MM_DTB_PARSE_SUCCESS,
+    MINIOS_MM_DTB_INVALID_ADDRESS,
+    MINIOS_MM_DTB_INVALID_HEADER,
+    MINIOS_MM_DTB_INVALID_RESERVATIONS,
+    MINIOS_MM_DTB_INVALID_STRUCTURE,
+    MINIOS_MM_DTB_INVALID_PROPERTY,
+    MINIOS_MM_DTB_INVALID_CELLS,
+    MINIOS_MM_DTB_INVALID_REG_LENGTH,
+    MINIOS_MM_DTB_REGION_OUTSIDE_WINDOW,
+    MINIOS_MM_DTB_TOO_MANY_RANGES,
+    MINIOS_MM_DTB_NO_RAM,
+    MINIOS_MM_DTB_NO_USABLE_RAM,
+    MINIOS_MM_DTB_NO_CPU,
 };
 
-struct MemoryMap {
-    static constexpr usize MINIOS_MM_DTB_RANGE_LIMIT = 32;
-    Range ranges[MINIOS_MM_DTB_RANGE_LIMIT]{};
-    usize count = 0;
-
-    /// 启动核独占，O(n)，无堆分配。始终按起点排序，合并相邻或重叠区间。
-    /// 输入为空、反向或结果超过容量时返回 false，原表保持不变。
-    bool add(paddr_t start, paddr_t end);
-    /// 排除指定区间，必要时拆分。并发、开销和失败约定与 add 相同。
-    bool exclude(paddr_t start, paddr_t end);
+// 借用只读字节。内核由固件保证整棵树可读，宿主机传入实际缓冲区长度。
+struct FirmwareBlob {
+    const u8* data;
+    u64 readable_bytes;
+    paddr_t physical_base;
 };
 
-struct SystemInfo {
-    paddr_t ram_base = 0;
-    paddr_t ram_end = 0;
-    u64 ram_size = 0;  // 只统计实际 RAM，不含空洞。
+struct HeaderInfo {
+    u32 magic = 0;
+    u32 size_bytes = 0;
+    u32 version = 0;
+};
+
+struct ParseResult {
+    ParseError error = ParseError::MINIOS_MM_DTB_INVALID_HEADER;
+    HeaderInfo header{};
     u32 cpu_count = 0;
-    bool valid = false;
-    MemoryMap usable{};  // 已扣除设备树及固件声明的保留区，尚未扣除内核和页描述符。
+    MemoryLayout memory{};
 };
 
-/// 启动核独占。调用者保证 OpenSBI 提供的完整 FDT 已映射且可读。
-/// 单次遍历结构块，每次区间操作 O(n)。无堆分配，结果不保留指向 FDT 的指针。
-/// 仅解析本课的内存、保留区和 CPU 信息。valid 为 false 时必须丢弃整个结果。
-SystemInfo parse(paddr_t dtb_pa);
+/// 单遍处理节点，区间操作每次 O(n)。无堆分配，无全局状态，不保留原始指针。
+/// 仅成功时返回完整结果，失败只返回错误类别。支持 v17 的顺序块布局。
+[[nodiscard]] ParseResult parse(FirmwareBlob source);
+
+/// 返回静态诊断文本，调用方不释放。
+const char* error_message(ParseError error);
 
 }  // namespace mm::dtb

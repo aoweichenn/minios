@@ -1,4 +1,4 @@
-"""在宿主机上运行真正的 DTB 解析器。仅替换内核高半区的地址转换。"""
+"""在宿主机上运行真正的 DTB 解析器，传入真实缓冲区长度。"""
 
 import os
 import struct
@@ -7,43 +7,29 @@ import tempfile
 import unittest
 from pathlib import Path
 
-MINIOS_TEST_DTB_ADDRESS_STUB = r"""
-#pragma once
-#include <lib/types.hpp>
-
-namespace arch {
-constexpr paddr_t MINIOS_ARCH_DIRECT_PHYSICAL_LIMIT = 128ULL << 30;
-extern const u8* blob;
-
-template<typename T>
-T* direct_ptr(paddr_t) {
-    return reinterpret_cast<T*>(blob);
-}
-}
-"""
-
 MINIOS_TEST_DTB_DRIVER_SOURCE = r"""
 #include <iostream>
 #include <iterator>
 #include <vector>
 
-#include <arch/address.hpp>
 #include <mm/dtb.hpp>
 
-const u8* arch::blob = nullptr;
+
 
 int main() {
     constexpr paddr_t MINIOS_TEST_DTB_PHYSICAL_ADDRESS = 0x81000000;
     const std::vector<u8> bytes(std::istreambuf_iterator<char>(std::cin), {});
-    arch::blob = bytes.data();
-    const auto info = mm::dtb::parse(MINIOS_TEST_DTB_PHYSICAL_ADDRESS);
-    if (!info.valid) {
-        std::cout << "invalid\n";
+    const auto info = mm::dtb::parse({bytes.data(), bytes.size(), MINIOS_TEST_DTB_PHYSICAL_ADDRESS});
+    if (info.error != mm::dtb::ParseError::MINIOS_MM_DTB_PARSE_SUCCESS) {
+        if (info.memory.ram.count || info.memory.usable.count) {
+            return 1;
+        }
+        std::cout << "invalid " << mm::dtb::error_message(info.error) << '\n';
         return 0;
     }
-    std::cout << info.cpu_count << ' ' << info.ram_size << '\n';
-    for (usize i = 0; i < info.usable.count; ++i) {
-        const auto& range = info.usable.ranges[i];
+    std::cout << info.cpu_count << ' ' << info.memory.ram.size_bytes() << '\n';
+    for (usize i = 0; i < info.memory.usable.count; ++i) {
+        const auto& range = info.memory.usable.ranges[i];
         std::cout << range.start << ' ' << range.end << '\n';
     }
 }
@@ -56,13 +42,11 @@ class TestDtbParser(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         include = Path(tmp.name)
-        (include / "arch").mkdir()
-        (include / "arch/address.hpp").write_text(MINIOS_TEST_DTB_ADDRESS_STUB)
         cls.driver = include / "dtb"
         root = Path(__file__).resolve().parents[1]
         compiler = os.getenv("HOST_CXX", "clang++")
         command = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                   "-I", include, "-Ikernel/include", "kernel/src/mm/memory_map.cpp",
+                   "-Ikernel/include", "kernel/src/mm/memory_map.cpp",
                    "kernel/src/mm/dtb_reader.cpp", "kernel/src/mm/dtb.cpp",
                    "-x", "c++", "-", "-o", cls.driver]
         subprocess.run(command, cwd=root, input=MINIOS_TEST_DTB_DRIVER_SOURCE, text=True, check=True)
@@ -97,7 +81,7 @@ class TestDtbParser(unittest.TestCase):
 
     def parse(self, blob):
         result = subprocess.run([self.driver], input=blob, stdout=subprocess.PIPE, check=True, timeout=5)
-        if result.stdout == b"invalid\n":
+        if result.stdout.startswith(b"invalid "):
             return None
         return [tuple(map(int, row.split())) for row in result.stdout.splitlines()]
 
@@ -189,3 +173,19 @@ class TestDtbParser(unittest.TestCase):
         struct.pack_into(">I", blob, 36, strings - nodes + len(extra))
         blob[strings - 4:strings - 4] = extra
         self.assertIsNone(self.parse(blob))
+
+    def test_errors_are_specific_and_never_publish_partial_layout(self):
+        ram = self.node("memory", self.prop("reg", struct.pack(">QQ", 0x80000000, 4096)))
+        short = self.node("memory", self.prop("reg", bytes(15)))
+        good = self.blob(ram)
+        for data, reason in [
+            (good[:20], "invalid DTB header or block bounds"),
+            (good[:-1], "invalid DTB header or block bounds"),
+            (self.blob(ram + short), "invalid reg length"),
+            (self.blob(ram, cpu=b"gpu\0"), "no CPU found"),
+            (self.blob(ram, size_cells=3), "unsupported cell width"),
+            (self.blob(b""), "no RAM found"),
+        ]:
+            with self.subTest(reason=reason):
+                output = subprocess.check_output([self.driver], input=data, timeout=5)
+                self.assertEqual(output.decode().strip(), "invalid " + reason)

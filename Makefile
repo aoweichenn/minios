@@ -88,6 +88,7 @@ CXX_SRCS := \
 	kernel/src/bpf/minibpf.cpp \
 	kernel/src/shell/shell.cpp \
 	kernel/src/init/boot.cpp \
+	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 

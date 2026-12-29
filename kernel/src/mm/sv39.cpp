@@ -266,7 +266,7 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
     return true;
 }
 
-void init_kernel_mapping(const dtb::SystemInfo& info) {
+void init_kernel_mapping(const MemoryMap& usable) {
     g_kernel_root = create_page_table();
     KASSERT(g_kernel_root != nullptr, "Failed to allocate kernel root page table");
 
@@ -297,8 +297,8 @@ void init_kernel_mapping(const dtb::SystemInfo& info) {
     map_direct_range(g_kernel_root, data_start, kernel_end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, false);
 
     // 映射页描述符和可用 RAM，跳过固件保留区与物理空洞。
-    for (usize i = 0; i < info.usable.count; ++i) {
-        const auto range = info.usable.ranges[i];
+    for (usize i = 0; i < usable.count; ++i) {
+        const auto range = usable.ranges[i];
         const auto start = range.start < kernel_end ? kernel_end : range.start;
         if (start < range.end) {
             map_direct_range(g_kernel_root, start, range.end, MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK, true);

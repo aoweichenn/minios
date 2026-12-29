@@ -49,3 +49,72 @@ class PathTests(unittest.TestCase):
         self.assertEqual(self.normalize("/", "/../../etc"), "1//etc")
         self.assertEqual(self.normalize("relative", "file"), "0/")
         self.assertEqual(self.normalize("/", "a"*256), "0/")
+
+
+MINIOS_TEST_COMMAND_DRIVER_SOURCE = r"""
+#include <abi/command.hpp>
+#include <cstdio>
+
+int main(int argc, char** argv) {
+    if (argc != 3) {return 2;}
+    if (argv[1][0] == 'n') {
+        std::printf("%d", command::parse_uint(argv[2], -1));
+        return 0;
+    }
+    if (argv[1][0] == 'i') {
+        uint32_t address = 7;
+        const auto valid = command::parse_ipv4(argv[2], address);
+        std::printf("%d/%u", valid, address);
+        return 0;
+    }
+    command::Reader reader(argv[2]);
+    command::ParsedCmd cmd;
+    for (;;) {
+        const auto status = reader.next(cmd);
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_END) {return 0;}
+        if (status == command::ReadStatus::MINIOS_ABI_COMMAND_INPUT_INVALID) {
+            std::puts("invalid");
+            return 0;
+        }
+        for (int32_t i=0; i<cmd.argc; ++i) {std::printf("[%s]",cmd.argv[i]);}
+        if (cmd.redir_path) {
+            const auto append = cmd.redirect == command::Redirect::MINIOS_ABI_COMMAND_REDIRECT_APPEND;
+            std::printf("%s%s",append ? ">>" : ">",cmd.redir_path);
+        }
+        std::puts("");
+    }
+}
+"""
+
+
+class CommandTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        storage = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(storage.cleanup)
+        cls.driver = compile_driver(storage.name, "command", MINIOS_TEST_COMMAND_DRIVER_SOURCE)
+
+    def read(self, text, mode="command"):
+        return subprocess.check_output([self.driver, mode, text], text=True, timeout=3).rstrip("\n")
+
+    def test_arguments_and_delimiters(self):
+        self.assertEqual(self.read(" ; echo 'a;b' \"\">out;cat out;;"), "[echo][a;b][]>out\n[cat][out]")
+        self.assertEqual(self.read('echo a" b"c>>"x y"'), "[echo][a bc]>>x y")
+        self.assertEqual(self.read('echo ">"'), "[echo][>]")
+
+    def test_invalid_input_has_no_partial_command(self):
+        for text in ("echo '", 'echo >""', "echo >", "echo >x >y", "echo >>>foo", "> foo", "echo >; true"):
+            with self.subTest(text=text):
+                self.assertEqual(self.read(text), "invalid")
+
+    def test_argument_limit(self):
+        self.assertEqual(self.read("a "*128), "[a]"*128)
+        self.assertEqual(self.read("a "*129), "invalid")
+
+    def test_integer_and_ipv4_boundaries(self):
+        self.assertEqual(self.read("2147483647", "number"), "2147483647")
+        for item in ("", "0", "-1", "15z", "2147483648", "9"*100):
+            self.assertEqual(self.read(item, "number"), "-1")
+        self.assertEqual(self.read("127.0.0.1", "ip"), "1/2130706433")
+        for item in ("", "1.2.3", "0.0.0.256", "1..2.3", "1.2.3.4.5"):
+            self.assertEqual(self.read(item, "ip"), "0/7")

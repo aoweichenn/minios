@@ -52,13 +52,18 @@ lib::Atomic<u32> g_next_pid{1};
 lib::Atomic<bool> g_sched_ready{false};
 lib::Atomic<u32> g_secondaries_in_sched{0};
 
-void copy_name(char dst[32], const char* src) {
-    usize i = 0;
-    while (i < 31 && src && src[i] != '\0') {
-        dst[i] = src[i];
-        ++i;
+// 目的数组推导容量，最后一格必须留给字符串结束符。
+template<usize Capacity>
+    requires(Capacity > 0)
+void copy_name(char (&dst)[Capacity], const char* src) {
+    if (!src) {
+        dst[0] = '\0';
+        return;
     }
-    dst[i] = '\0';
+    const auto length = strlen(src);
+    const auto bytes = length < Capacity ? length : Capacity - 1;
+    memcpy(dst, src, bytes);
+    dst[bytes] = '\0';
 }
 
 // Compute virtual time delta scaled by weight (EEVDF / CFS core formula)
@@ -194,15 +199,15 @@ void finish_task_switch() {
         {
             sync::IrqLockGuard g(prev->state_lock);
             prev->on_cpu.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-            if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE && !prev->is_idle && !prev->on_rq) {
+            const auto needs_queue = !prev->is_idle && !prev->on_rq;
+            if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE && needs_queue) {
                 prev->on_rq = true;
                 need_enqueue = true;
             }
         }
         if (need_enqueue) {
-            rq.lock.lock();
+            sync::SpinLockGuard guard(rq.lock);
             enqueue_locked(rq, prev);
-            rq.lock.unlock();
         }
     }
 
@@ -490,28 +495,33 @@ Task* current() {
     return static_cast<Task*>(arch::current_cpu().current_task);
 }
 
-void enqueue_task(Task* task, i32 preferred_cpu) {
-    u32 ncpus = arch::smp::online_cpus();
+namespace {
+// 首选在线核。没有首选核时按当前运行队列负载选择，平局保留最先找到的核。
+u32 select_cpu(i32 preferred_cpu) {
+    const auto ncpus = arch::smp::online_cpus();
+    const auto preferred = static_cast<u32>(preferred_cpu);
+    if (preferred < ncpus && arch::smp::is_online(preferred)) {
+        return preferred;
+    }
     u32 target = 0;
-
-    if (preferred_cpu >= 0 && static_cast<u32>(preferred_cpu) < ncpus &&
-        arch::smp::is_online(static_cast<u32>(preferred_cpu))) {
-        target = static_cast<u32>(preferred_cpu);
-    } else {
-        // Least-loaded CPU selection
-        u64 best_load = ~0ULL;
-        for (u32 c = 0; c < ncpus; ++c) {
-            if (!arch::smp::is_online(c)) {
-                continue;
-            }
-            u64 load = g_rqs[c].nr_running;
-            if (load < best_load) {
-                best_load = load;
-                target = c;
-            }
+    // Least-loaded CPU selection
+    u64 best_load = ~0ULL;
+    for (u32 c = 0; c < ncpus; ++c) {
+        if (!arch::smp::is_online(c)) {
+            continue;
+        }
+        u64 load = g_rqs[c].nr_running;
+        if (load < best_load) {
+            best_load = load;
+            target = c;
         }
     }
+    return target;
+}
+}  // namespace
 
+void enqueue_task(Task* task, i32 preferred_cpu) {
+    const auto target = select_cpu(preferred_cpu);
     task->last_cpu = target;
     {
         sync::IrqLockGuard g(task->state_lock);
@@ -519,9 +529,8 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
     }
     {
         arch::IrqGuard irq;
-        g_rqs[target].lock.lock();
+        sync::SpinLockGuard guard(g_rqs[target].lock);
         enqueue_locked(g_rqs[target], task);
-        g_rqs[target].lock.unlock();
     }
 
     // Wake target CPU immediately via IPI if it's another core (might be parked

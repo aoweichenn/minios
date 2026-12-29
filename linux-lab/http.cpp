@@ -1,0 +1,266 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+#include <linux-lab/http.hpp>
+
+namespace http_tests {
+namespace {
+constexpr size_t MINIOS_LAB_HTTP_CLIENT_COUNT = 4;
+constexpr size_t MINIOS_LAB_HTTP_BODY_BYTES = 65536;
+constexpr char MINIOS_LAB_HTTP_REQUEST_TEXT[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+constexpr char MINIOS_LAB_HTTP_RESPONSE_HEADER[] =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+
+bool transmit(int32_t fd, const char* data, size_t n) {
+    while (n) {
+        const auto done = send(fd, data, n, MSG_NOSIGNAL);
+        if (done <= 0) {
+            return false;
+        }
+        data += done;
+        n -= done;
+    }
+    return true;
+}
+
+bool match(int32_t fd, const char* text) {
+    char bytes[128];
+    auto left = strlen(text);
+    while (left) {
+        const auto n = read(fd, bytes, left < sizeof(bytes) ? left : sizeof(bytes));
+        if (n <= 0) {
+            return false;
+        }
+        if (memcmp(bytes, text, n)) {
+            return false;
+        }
+        left -= n;
+        text += n;
+    }
+    return true;
+}
+
+char payload(size_t offset) {
+    return static_cast<char>('A' + offset % 26);
+}
+
+int32_t client(sockaddr_in address) {
+    const auto fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return 10;
+    }
+    const auto rc = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    if (rc < 0) {
+        return 11;
+    }
+    const auto sent = transmit(fd, MINIOS_LAB_HTTP_REQUEST_TEXT, strlen(MINIOS_LAB_HTTP_REQUEST_TEXT));
+    if (!sent) {
+        return 12;
+    }
+    const auto end = shutdown(fd, SHUT_WR);
+    if (end < 0) {
+        return 13;
+    }
+    const auto ok = match(fd, MINIOS_LAB_HTTP_RESPONSE_HEADER);
+    if (!ok) {
+        return 14;
+    }
+    char bytes[1301];
+    size_t offset = 0;
+    while (true) {
+        const auto n = recv(fd, bytes, sizeof(bytes), 0);
+        if (n < 0) {
+            return 15;
+        }
+        if (!n) {
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (bytes[i] != payload(offset)) {
+                return 16;
+            }
+            ++offset;
+        }
+    }
+    close(fd);
+    return offset == MINIOS_LAB_HTTP_BODY_BYTES ? 0 : 17;
+}
+
+bool respond(int32_t fd, const sockaddr_in& peer) {
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    const auto status = getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    if (status || len != sizeof(addr)) {
+        return false;
+    }
+    if (!addr.sin_port || addr.sin_port != peer.sin_port) {
+        return false;
+    }
+    if (addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+        return false;
+    }
+    const auto flags = fcntl(fd, F_GETFD);
+    if (flags != FD_CLOEXEC) {
+        return false;
+    }
+    const auto valid = match(fd, MINIOS_LAB_HTTP_REQUEST_TEXT);
+    if (!valid) {
+        return false;
+    }
+    char bytes[1024];
+    const auto eof = read(fd, bytes, 1);
+    if (eof != 0) {
+        return false;
+    }
+    const auto header = transmit(fd, MINIOS_LAB_HTTP_RESPONSE_HEADER, strlen(MINIOS_LAB_HTTP_RESPONSE_HEADER));
+    if (!header) {
+        return false;
+    }
+    static_assert(MINIOS_LAB_HTTP_BODY_BYTES % sizeof(bytes) == 0);
+    for (size_t off = 0; off < MINIOS_LAB_HTTP_BODY_BYTES; off += sizeof(bytes)) {
+        for (size_t j = 0; j < sizeof(bytes); ++j) {
+            bytes[j] = payload(off + j);
+        }
+        const auto sent = transmit(fd, bytes, sizeof(bytes));
+        if (!sent) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool bind_local(int32_t fd, sockaddr_in& addr) {
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* const name = reinterpret_cast<sockaddr*>(&addr);
+    const auto bound = bind(fd, name, sizeof(addr));
+    if (bound < 0) {
+        return false;
+    }
+    socklen_t size = sizeof(addr);
+    const auto status = getsockname(fd, name, &size);
+    if (status < 0 || size != sizeof(addr)) {
+        return false;
+    }
+    return addr.sin_port != 0 && addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+}
+
+bool datagram() {
+    const auto fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_UDP);
+    sockaddr_in address{};
+    const auto ok = bind_local(fd, address);
+    if (!ok) {
+        return false;
+    }
+    char bytes[8];
+    const auto empty = recv(fd, bytes, sizeof(bytes), 0);
+    if (empty != -1 || errno != EAGAIN) {
+        return false;
+    }
+    auto* const name = reinterpret_cast<sockaddr*>(&address);
+    const auto sent = sendto(fd, "data", 4, 0, name, sizeof(address));
+    if (sent != 4) {
+        return false;
+    }
+    const auto port = address.sin_port;
+    socklen_t len = sizeof(address);
+    address = {};
+    const auto received = recvfrom(fd, bytes, 3, 0, name, &len);
+    close(fd);
+    if (received != 3 || memcmp(bytes, "dat", 3)) {
+        return false;
+    }
+    return len == sizeof(address) && address.sin_port == port;
+}
+}  // namespace
+
+int32_t run() {
+    constexpr size_t MINIOS_LAB_HTTP_BACKGROUND_SOCKETS = 128;
+    int32_t idle[MINIOS_LAB_HTTP_BACKGROUND_SOCKETS];
+    for (auto& fd : idle) {
+        fd = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in local{};
+        const auto ok = bind_local(fd, local);
+        if (!ok) {
+            return 18;
+        }
+    }
+    const auto udp = datagram();
+    if (!udp) {
+        return 1;
+    }
+    const auto fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    sockaddr_in address{};
+    const auto bound = bind_local(fd, address);
+    if (!bound) {
+        return 2;
+    }
+    const auto active = listen(fd, MINIOS_LAB_HTTP_CLIENT_COUNT);
+    if (active) {
+        return 3;
+    }
+    const auto duplicate = socket(AF_INET, SOCK_STREAM, 0);
+    const auto collision = bind(duplicate, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    if (collision != -1 || errno != EADDRINUSE) {
+        return 4;
+    }
+    close(duplicate);
+    int32_t value = 0;
+    socklen_t size = sizeof(value);
+    const auto fetched = getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &value, &size);
+    if (fetched || value != 1) {
+        return 19;
+    }
+    const auto bad = sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(1), sizeof(address));
+    if (bad != -1 || errno != EFAULT) {
+        return 20;
+    }
+    pid_t children[MINIOS_LAB_HTTP_CLIENT_COUNT];
+    for (auto& pid : children) {
+        pid = fork();
+        if (pid < 0) {
+            return 5;
+        }
+        if (!pid) {
+            close(fd);
+            _exit(client(address));
+        }
+    }
+    for (size_t i = 0; i < MINIOS_LAB_HTTP_CLIENT_COUNT; ++i) {
+        sockaddr_in peer{};
+        socklen_t len = sizeof(peer);
+        const auto stream = accept4(fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
+        if (stream < 0) {
+            return 6;
+        }
+        const auto ok = respond(stream, peer);
+        close(stream);
+        if (!ok) {
+            return 7;
+        }
+    }
+    close(fd);
+    for (const auto pid : children) {
+        int32_t status = 0;
+        const auto reaped = waitpid(pid, &status, 0);
+        if (reaped != pid || !WIFEXITED(status)) {
+            return 8;
+        }
+        if (WEXITSTATUS(status)) {
+            return WEXITSTATUS(status);
+        }
+    }
+    for (const auto socket : idle) {
+        close(socket);
+    }
+    constexpr char MINIOS_LAB_HTTP_SUCCESS_LINE[] = "http-ok\n";
+    const auto count = write(STDOUT_FILENO, MINIOS_LAB_HTTP_SUCCESS_LINE, strlen(MINIOS_LAB_HTTP_SUCCESS_LINE));
+    return count == static_cast<ssize_t>(strlen(MINIOS_LAB_HTTP_SUCCESS_LINE)) ? 0 : 9;
+}
+}  // namespace http_tests

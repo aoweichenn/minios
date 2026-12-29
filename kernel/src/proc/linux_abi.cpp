@@ -5,6 +5,7 @@
 #include <mm/vma.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_io.hpp>
+#include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/linux_abi.hpp>
@@ -76,6 +77,7 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
 constexpr u32 MINIOS_PROC_LINUX_PIPE_MODE = 0010600;
 constexpr u32 MINIOS_PROC_LINUX_CHARACTER_MODE = 0020600;
 constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
+constexpr u32 MINIOS_PROC_LINUX_SOCKET_MODE = 0140777;
 constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
 constexpr u64 MINIOS_PROC_LINUX_STAT_BLOCK_BYTES = 512;
 struct Limit {
@@ -109,6 +111,9 @@ u32 inode_mode(fs::InodeType type) {
         }
         case fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE: {
             return MINIOS_PROC_LINUX_CHARACTER_MODE;
+        }
+        case fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE: {
+            return MINIOS_PROC_LINUX_SOCKET_MODE;
         }
         case fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE: {
             return MINIOS_PROC_LINUX_DIRECTORY_MODE;
@@ -277,6 +282,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
     const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
+    if (detail::is_socket_call(nr)) {
+        return detail::socket_call(frame);
+    }
     switch (nr) {
         case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
             return detail::create_pipe(*task->fd_table, a, b);

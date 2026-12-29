@@ -23,6 +23,29 @@ public:
         this->size_ += count;
         return count;
     }
+    // 只在两个连续区均复制成功后移动读指针。失败时用户缓冲区可能已写入前缀。
+    template<typename Copy>
+    [[nodiscard]] bool consume(vaddr_t dst, usize length, Copy copy, usize& count) {
+        count = length < this->size_ ? length : this->size_;
+        if (!count) {
+            return true;
+        }
+        const auto tail = Capacity - this->head_;
+        const auto first = count < tail ? count : tail;
+        const auto copied = copy(dst, this->bytes_ + this->head_, first);
+        if (!copied) {
+            return false;
+        }
+        if (count > first) {
+            const auto rest = copy(dst + first, this->bytes_, count - first);
+            if (!rest) {
+                return false;
+            }
+        }
+        this->head_ = (this->head_ + count) % Capacity;
+        this->size_ -= count;
+        return true;
+    }
     [[nodiscard]] usize read(u8* out, usize length) {
         const auto count = length < this->size_ ? length : this->size_;
         for (usize i = 0; i < count; ++i) {

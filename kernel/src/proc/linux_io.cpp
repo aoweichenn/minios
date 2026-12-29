@@ -5,6 +5,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <proc/detail/linux_io.hpp>
+#include <proc/detail/linux_socket.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
@@ -24,14 +25,10 @@ constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 // RV64 的 MAX_RW_COUNT 为有符号 32 位最大值向下对齐到页边界。
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
-constexpr usize MINIOS_PROC_LINUX_IOV_LIMIT = 1024;
 constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
 constexpr i32 MINIOS_PROC_LINUX_STDIN_FD = 0;
-struct IoVec {
-    u64 base;
-    u64 length;
-};
-
+using detail::IoVec;
+using detail::MINIOS_PROC_LINUX_IOV_LIMIT;
 isize write_stdout(fs::File*, const void* buffer, usize bytes) {
     const auto sent = fs::output::write(static_cast<const char*>(buffer), bytes);
     return sent ? static_cast<isize>(bytes) : MINIOS_PROC_LINUX_EIO_CODE;
@@ -48,26 +45,6 @@ const fs::FileOps MINIOS_PROC_LINUX_STDERR_OPS{.write = write_stderr};
 sync::IrqSpinLock g_usage_lock;
 PipePageUsage g_usage;
 #endif
-
-// 数据只写入本次请求的有效范围。页归当前线程独占，不随 fork 或 clone 复制。
-static_assert(fs::MINIOS_FS_PIPE_ATOMIC_BYTES == mm::MINIOS_MM_PAGE_SIZE_BYTES);
-u8* pipe_buffer() {
-    auto& page = sched::current()->pipe_page;
-    if (!page) {
-        page = mm::buddy::alloc_kernel_pages(0, false);
-#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
-        if (page) {
-            sync::IrqLockGuard guard(g_usage_lock);
-            ++g_usage.allocations;
-            ++g_usage.active;
-            if (g_usage.active > g_usage.peak) {
-                g_usage.peak = g_usage.active;
-            }
-        }
-#endif
-    }
-    return page ? arch::direct_ptr<u8>(page) : nullptr;
-}
 
 // 跨 iovec 累积到一页后统一提交。不能在 16 KiB 内核栈中放置整页数组。
 class PipeWrite {
@@ -127,7 +104,7 @@ i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
     if (!count) {
         return 0;
     }
-    auto* const buffer = pipe_buffer();
+    auto* const buffer = detail::io_buffer();
     if (!buffer) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
@@ -266,6 +243,26 @@ fs::FdTable* standard_files() {
 }
 
 namespace detail {
+// 数据只写入本次请求的有效范围。页归当前线程独占，不随 fork 或 clone 复制。
+static_assert(fs::MINIOS_FS_PIPE_ATOMIC_BYTES == mm::MINIOS_MM_PAGE_SIZE_BYTES);
+u8* io_buffer() {
+    auto& page = sched::current()->pipe_page;
+    if (!page) {
+        page = mm::buddy::alloc_kernel_pages(0, false);
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        if (page) {
+            sync::IrqLockGuard guard(g_usage_lock);
+            ++g_usage.allocations;
+            ++g_usage.active;
+            if (g_usage.active > g_usage.peak) {
+                g_usage.peak = g_usage.active;
+            }
+        }
+#endif
+    }
+    return page ? arch::direct_ptr<u8>(page) : nullptr;
+}
+
 FileRef lookup(u64 number) {
     auto* const table = sched::current()->fd_table;
     if (!table || number > INT32_MAX) {
@@ -337,6 +334,9 @@ i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
     if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
         return pipe_output(*file, source, count, vectored);
     }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return socket_write(*file, source, count, vectored);
+    }
     fs::FileWriter writer(*file);
     if (vectored) {
         return output_vec(writer, source, count);
@@ -350,6 +350,9 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     }
     if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return socket_read(*file, dst, count);
     }
     if (!console && file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
         return pipe_input(*file, dst, count);

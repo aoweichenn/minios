@@ -26,6 +26,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("short", "/musl short", "short-ok", 0),
     ("bulk", "/musl bulk", "bulk-ok", 0),
     ("records", "/musl records", "records-ok", 0),
+    ("http", "/musl http", "http-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c 'exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && test ! -s /tmp/err && /bin/cat /tmp/count'", "2", 0),
 )
@@ -42,7 +43,7 @@ def initramfs(programs):
         archive.extend(data)
         archive.extend(bytes(-len(archive) % 4))
 
-    script = ["#!/busybox sh", "export PATH=/"]
+    script = ["#!/busybox sh", "export PATH=/", "/busybox ip link set lo up"]
     for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
         script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
     script.append("/busybox poweroff -f")
@@ -122,13 +123,14 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    for source in ("hello", "pipe"):
+    sources = ("hello", "pipe", "http")
+    for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
                         "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I.", "-c", f"linux-lab/{source}.cpp",
                         "-o", build / f"{source}.o"], check=True)
     subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",
-                    lib / "crti.o", build / "hello.o", build / "pipe.o", lib / "libc.a", lib / "crtn.o"], check=True)
+                    lib / "crti.o", *(build / f"{source}.o" for source in sources), lib / "libc.a", lib / "crtn.o"], check=True)
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
     for name, path in programs.items():

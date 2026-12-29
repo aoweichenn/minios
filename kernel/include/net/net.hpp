@@ -58,6 +58,43 @@ bool sock_bind(fs::File* sock_file, SockAddr addr);
 constexpr i32 MINIOS_NET_SOCKET_BACKLOG_LIMIT = 4096;
 bool sock_listen(fs::File* sock_file, i32 backlog = MINIOS_NET_SOCKET_BACKLOG_LIMIT);
 fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer = nullptr);
+// file 由调用线程持有。套接字地址按主机字节序返回，读取快照不分配。
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+struct LookupSample {
+    u64 packets;
+    u64 probes;
+};
+LookupSample take_lookup_sample();
+#endif
+struct SocketInfo {
+    i32 type;
+    SockAddr local;
+    SockAddr peer;
+    bool listening;
+    bool connecting;
+    bool connected;
+};
+SocketInfo socket_info(fs::File& file);
+enum class AcceptStatus : u8 {
+    MINIOS_NET_ACCEPT_READY_STATUS,
+    MINIOS_NET_ACCEPT_AGAIN_STATUS,
+    MINIOS_NET_ACCEPT_ABORTED_STATUS,
+    MINIOS_NET_ACCEPT_INTERRUPTED_STATUS,
+    MINIOS_NET_ACCEPT_NOMEMORY_STATUS,
+    MINIOS_NET_ACCEPT_INVALID_STATUS
+};
+// 成功时调用者接管新文件。等待期间不持锁，非阻塞模式只消费已完成握手的连接。
+[[nodiscard]] AcceptStatus accept_stream(fs::File& listener, bool nonblocking, fs::File*& result);
+// 返回 false 表示等待被取消。可写和终止状态都由发送方在获取锁后复查。
+[[nodiscard]] bool wait_writable(fs::File& file);
+// 半关闭不转移文件所有权。发送 FIN 需要分配重传记录。
+[[nodiscard]] bool shutdown_stream(fs::File& file, bool read_end, bool write_end);
+using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
+constexpr isize MINIOS_NET_RECEIVE_RETRY_RESULT = -2;
+constexpr isize MINIOS_NET_RECEIVE_FAULT_RESULT = -3;
+// copy 在套接字锁下执行，要求不睡眠、不分配。失败保留数据。UDP 一次至多消费一个报文。
+[[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize len, ReceiveCopy copy, SockAddr* source,
+                                 bool nonblocking);
 bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks = 500);
 // Returns bytes owned by the retransmission queue. A full window gives
 // a short write or zero. Retry the unsent suffix after POLLOUT.

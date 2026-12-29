@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#include <linux-lab/http.hpp>
 #include <linux-lab/pipe.hpp>
 
 namespace {
@@ -330,6 +331,9 @@ int32_t check_group_exit() {
 int main(int32_t argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "exit-group")) {
         return check_group_exit();
+    }
+    if (argc == 2 && !strcmp(argv[1], "http")) {
+        return http_tests::run();
     }
     if (argc > 1) {
         return pipe_tests::run(argc, argv);

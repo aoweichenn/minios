@@ -18,6 +18,14 @@ constexpr u64 MINIOS_PROC_LINUX_DUPFD_COMMAND = 0;
 constexpr u64 MINIOS_PROC_LINUX_ACCESS_MASK = 3;
 
 namespace detail {
+constexpr usize MINIOS_PROC_LINUX_IOV_LIMIT = 1024;
+struct IoVec {
+    u64 base;
+    u64 length;
+};
+
+// 当前线程独占的一页 I/O 暂存区，第一次使用时分配，失败返回空。不可跨线程或递归使用。
+[[nodiscard]] u8* io_buffer();
 using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
 // 只从当前任务表获取引用。查找为 O(1)，调用者持有到系统调用返回，再次阻塞也无需持有表锁。
 [[nodiscard]] FileRef lookup(u64 number);

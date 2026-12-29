@@ -22,7 +22,7 @@ BUILD_DIR ?= build
 # 单独的输出目录避免在切换自测配置时复用旧目标文件。
 BOOT_TESTS ?= 1
 ifeq ($(BOOT_TESTS),0)
-override BUILD_DIR := $(BUILD_DIR)/no-boot-tests
+override BUILD_DIR := $(if $(filter %/no-boot-tests,$(BUILD_DIR)),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
 else ifneq ($(BOOT_TESTS),1)
 $(error BOOT_TESTS must be 0 or 1)
 endif
@@ -71,6 +71,8 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/init/boot.cpp \
 	kernel/src/tests/memory.cpp \
+	kernel/src/tests/smp.cpp \
+	kernel/src/tests/scheduler.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
@@ -131,6 +133,11 @@ $(PHASE_TARGETS): test-p%: build
 test-all: test-dtb build check-layers check-headers check-contracts check-constants test-host compdb
 	@QEMU="$(QEMU)" $(PYTHON) scripts/qemu_test.py "$(KERNEL_ELF)"
 
+.PHONY: test-boot
+test-boot:
+	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke
+	@QEMU="$(QEMU)" $(PYTHON) scripts/check_boot.py "$(BUILD_DIR)/smoke/no-boot-tests/kernel.elf"
+
 .PHONY: test-dtb
 test-dtb: build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_dtb.py "$(KERNEL_ELF)"
@@ -181,10 +188,11 @@ clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map
 
 help:
-	@echo "make build BOOT_TESTS=0  - omit kernel/src/tests and its startup probes"
+	@echo "make build BOOT_TESTS=0  - skip the course self-tests at startup"
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 4"
+	@echo "make test-boot  - boot a 128 MiB image without course tests"
 	@echo "make test-dtb   - check split RAM and reserved physical pages"
 	@echo "make test-pN    - select checks for N in $(PHASES)"
 	@echo "make test-all   - run every phase available in this lesson"

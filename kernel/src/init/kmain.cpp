@@ -13,6 +13,7 @@
 #include <mm/dtb.hpp>
 #include <mm/mm.hpp>
 #include <sched/sched.hpp>
+#include <tests/boot.hpp>
 #include <tests/interrupts.hpp>
 #include <tests/memory.hpp>
 
@@ -71,12 +72,13 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 #endif
 
     arch::smp::init(hardware.cpu_count, hartid);
-    arch::smp::run_selftests();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_smp();
+#endif
 
     sched::init();
-    sched::run_selftests();
-
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    tests::check_scheduler();
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
 #else
     lib::kprintf("\n[minios] Startup probes disabled. Shutting down via OpenSBI SRST...\n");

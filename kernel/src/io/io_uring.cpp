@@ -24,7 +24,7 @@ i64 execute_sqe(const Sqe& sqe) {
             if (!sqe.file) {
                 return -1;
             }
-            if (sqe.offset != ~0ULL) {
+            if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
                 sqe.file->offset = sqe.offset;
             }
             return static_cast<i64>(fs::read(sqe.file, sqe.buf, sqe.len));
@@ -33,7 +33,7 @@ i64 execute_sqe(const Sqe& sqe) {
             if (!sqe.file) {
                 return -1;
             }
-            if (sqe.offset != ~0ULL) {
+            if (sqe.offset != MINIOS_IO_URING_CURRENT_OFFSET) {
                 sqe.file->offset = sqe.offset;
             }
             return static_cast<i64>(fs::write(sqe.file, sqe.buf, sqe.len));

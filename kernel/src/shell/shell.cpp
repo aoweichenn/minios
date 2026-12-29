@@ -3,6 +3,7 @@
 #include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <net/net.hpp>
@@ -13,6 +14,11 @@ namespace shell {
 
 namespace {
 
+constexpr usize MINIOS_SHELL_LIST_ENTRY_LIMIT = 32;
+constexpr usize MINIOS_SHELL_CAT_BUFFER_BYTES = 256;
+constexpr u32 MINIOS_SHELL_WRITE_OPEN_FLAGS =
+    fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_TRUNCATE_MASK;
+using OpenFile = lib::ScopedOwner<fs::File, fs::close>;
 constexpr bool space(char c) {
     const auto horizontal = c == ' ' || c == '\t';
     const auto vertical = c == '\n' || c == '\r';
@@ -41,8 +47,12 @@ i32 tokenize(char* line, char* argv[], i32 max_args) {
 }
 
 void cmd_ls(const char* path) {
-    auto* ents = new fs::DirEntryInfo[32];
-    usize n = fs::readdir(path, ents, 32);
+    auto* ents = new fs::DirEntryInfo[MINIOS_SHELL_LIST_ENTRY_LIMIT];
+    if (!ents) {
+        lib::kprintf("ls: no memory\n");
+        return;
+    }
+    usize n = fs::readdir(path, ents, MINIOS_SHELL_LIST_ENTRY_LIMIT);
     for (usize i = 0; i < n; ++i) {
         const char* kind = (ents[i].type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) ? "DIR " : "FILE";
         lib::kprintf("  %s  ino=%3lu  size=%6lu  %s\n", kind, ents[i].ino, ents[i].size, ents[i].name);
@@ -51,30 +61,59 @@ void cmd_ls(const char* path) {
 }
 
 void cmd_cat(const char* path) {
-    fs::File* f = fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE);
+    OpenFile f(fs::open(path, fs::MINIOS_FS_OPEN_RDONLY_MODE));
     if (!f) {
         lib::kprintf("cat: cannot open '%s'\n", path);
         return;
     }
-    char buf[256];
-    while (true) {
-        isize n = fs::read(f, buf, sizeof(buf) - 1);
-        if (n <= 0) {
+    char buf[MINIOS_SHELL_CAT_BUFFER_BYTES];
+    for (;;) {
+        const auto count = fs::read(f.get(), buf, sizeof(buf));
+        if (count < 0) {
+            lib::kprintf("cat: read failed\n");
+            return;
+        }
+        if (!count) {
             break;
         }
-        buf[n] = '\0';
-        lib::kprintf("%s", buf);
+        for (isize i = 0; i < count; ++i) {
+            lib::kprintf("%c", buf[i]);
+        }
     }
-    fs::close(f);
     lib::kprintf("\n");
 }
 
+void cmd_write(const char* path, const char* text) {
+    OpenFile file(fs::open(path, MINIOS_SHELL_WRITE_OPEN_FLAGS));
+    if (!file) {
+        lib::kprintf("write: failed to open '%s'\n", path);
+        return;
+    }
+    const auto length = strlen(text);
+    usize done = 0;
+    while (done < length) {
+        const auto count = fs::write(file.get(), text + done, length - done);
+        if (count <= 0) {
+            lib::kprintf("write: incomplete\n");
+            return;
+        }
+        done += static_cast<usize>(count);
+    }
+    if (!fs::fsync(file.get())) {
+        lib::kprintf("write: sync failed\n");
+    }
+}
 }  // namespace
 
 bool exec_line(const char* raw_line) {
     static char buf[abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES];
-    strncpy(buf, raw_line, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    const auto length = strlen(raw_line);
+    if (length >= sizeof(buf)) {
+        lib::kprintf("command too long\n");
+        return true;
+    }
+    // tokenize 会原地修改副本，必须连同末尾的零一起复制。
+    memcpy(buf, raw_line, length + 1);
 
     char* argv[abi::MINIOS_ABI_EXEC_ARG_LIMIT];
     i32 argc = tokenize(buf, argv, abi::MINIOS_ABI_EXEC_ARG_LIMIT);
@@ -109,22 +148,22 @@ bool exec_line(const char* raw_line) {
         if (argc < 3) {
             lib::kprintf("usage: write <path> <text>\n");
         } else {
-            fs::File* f = fs::open(argv[1], fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
-                                                fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
-            if (!f) {
-                lib::kprintf("write: failed to open '%s'\n", argv[1]);
-            } else {
-                fs::write(f, argv[2], strlen(argv[2]));
-                fs::fsync(f);
-                fs::close(f);
-            }
+            cmd_write(argv[1], argv[2]);
         }
     } else if (strcmp(cmd, "mkdir") == 0) {
-        if (argc < 2 || !fs::mkdir(argv[1])) {
+        if (argc < 2) {
+            lib::kprintf("usage: mkdir <path>\n");
+            return true;
+        }
+        if (!fs::mkdir(argv[1])) {
             lib::kprintf("mkdir failed\n");
         }
     } else if (strcmp(cmd, "rm") == 0) {
-        if (argc < 2 || !fs::unlink(argv[1])) {
+        if (argc < 2) {
+            lib::kprintf("usage: rm <path>\n");
+            return true;
+        }
+        if (!fs::unlink(argv[1])) {
             lib::kprintf("rm failed\n");
         }
     } else if (strcmp(cmd, "ps") == 0) {

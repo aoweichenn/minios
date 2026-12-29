@@ -446,16 +446,15 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
             return false;
         }
     }
-    int32_t out = open(dst, MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK | MINIOS_USER_OPEN_TRUNCATE_MASK);
+    int32_t out = open(dst, MINIOS_USER_OPEN_RDWR_MODE | MINIOS_USER_OPEN_CREATE_MASK);
     if (out < 0) {
         close(in);
         uprintf("%scp: cannot create '%s'%s\n", MINIOS_USER_SHELL_ANSI_RED_CODE, dst,
                 MINIOS_USER_SHELL_ANSI_RESET_CODE);
         return false;
     }
-    const auto copied = command::copy_stream([&](char* data, uint64_t size) { return read(in, data, size); },
-                                             [&](const char* data, uint64_t size) { return write(out, data, size); },
-                                             [&]() { return fsync(out) == 0; });
+    const auto result = replace_contents(in, out);
+    const auto copied = result == 0;
     close(out);
     close(in);
     if (!copied) {

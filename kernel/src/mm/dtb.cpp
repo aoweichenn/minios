@@ -63,12 +63,20 @@ struct PendingRegion {
     bool disabled = false;
 };
 
+struct PendingCpu {
+    bool processor = false;
+    bool disabled = false;
+    void record(const Property& property);
+    [[nodiscard]] bool enabled() const { return this->processor && !this->disabled; }
+};
+
 struct Tree {
     ParseResult& result;
     MemoryMap reserved{};
     CellLayout cells{};
     NodePath path{};
     PendingRegion region{};
+    PendingCpu cpu{};
     bool seen_root = false;
 };
 
@@ -121,6 +129,8 @@ void begin_node(Tree& tree, Bytes name) {
     }
     if (tree.path.is_region()) {
         tree.region = {};
+    } else if (tree.path.is_cpu()) {
+        tree.cpu = {};
     }
 }
 
@@ -160,8 +170,12 @@ void record_region_property(PendingRegion& region, const Property& property) {
     }
 }
 
-bool describes_cpu(const Property& property) {
-    return equals(property.name, MINIOS_MM_DTB_TYPE_PROPERTY) && equals(property.value, MINIOS_MM_DTB_CPU_TYPE);
+void PendingCpu::record(const Property& property) {
+    if (equals(property.name, MINIOS_MM_DTB_TYPE_PROPERTY)) {
+        this->processor = equals(property.value, MINIOS_MM_DTB_CPU_TYPE);
+    } else if (equals(property.name, MINIOS_MM_DTB_STATUS_PROPERTY)) {
+        this->disabled = equals(property.value, MINIOS_MM_DTB_DISABLED_STATUS);
+    }
 }
 
 bool apply_property(Tree& tree, const Property& property) {
@@ -172,8 +186,8 @@ bool apply_property(Tree& tree, const Property& property) {
         record_region_property(tree.region, property);
         return true;
     }
-    if (tree.path.is_cpu() && describes_cpu(property)) {
-        ++tree.result.cpu_count;
+    if (tree.path.is_cpu()) {
+        tree.cpu.record(property);
     }
     return true;
 }
@@ -238,7 +252,13 @@ ParseError end_node(Tree& tree) {
     if (tree.path.depth == 0) {
         return ParseError::MINIOS_MM_DTB_INVALID_STRUCTURE;
     }
-    const auto error = tree.path.is_region() ? commit_region(tree) : ParseError::MINIOS_MM_DTB_PARSE_SUCCESS;
+    auto error = ParseError::MINIOS_MM_DTB_PARSE_SUCCESS;
+    if (tree.path.is_region()) {
+        error = commit_region(tree);
+    } else if (tree.path.is_cpu() && tree.cpu.enabled()) {
+        // 到 END_NODE 才能确定 status 与 device_type，每个节点最多贡献一个 CPU。
+        ++tree.result.cpu_count;
+    }
     --tree.path.depth;
     return error;
 }

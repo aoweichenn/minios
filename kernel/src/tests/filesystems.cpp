@@ -10,6 +10,7 @@
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <mm/slub.hpp>
 #include <tests/boot.hpp>
 
 namespace tests {
@@ -119,7 +120,7 @@ static void test_dirty_retry() {
     ops.write_page = [](Inode* inode, u64, const void* ptr) {
         return inode->size != 0 && *static_cast<const u8*>(ptr) == 0x5a;
     };
-    auto* page = page_cache::get_page(&node, 0, true);
+    auto* page = page_cache::get_page(&node, 0);
     KASSERT(page, "dirty retry allocation");
     *arch::direct_ptr<u8>(page->data_pa) = 0x5a;
     page_cache::mark_dirty(page);
@@ -133,10 +134,141 @@ static void test_dirty_retry() {
     lib::kprintf("[storage] dirty retry: PASS\n");
 }
 
+static void test_read_failure_not_cached() {
+    page_cache::shrink_lru(0);
+    Inode node{};
+    node.init_lists();
+    node.size = 1;
+    InodeOps ops{};
+    node.iops = &ops;
+    ops.read_page = [](Inode*, u64, void*) { return false; };
+    File file{};
+    file.inode = &node;
+    file.fops = &MINIOS_FS_CACHE_FILE_OPS;
+    constexpr u8 MINIOS_FS_TEST_SENTINEL_BYTE = 0xcc;
+    u8 value = MINIOS_FS_TEST_SENTINEL_BYTE;
+    const auto failed = read(&file, &value, 1);
+    KASSERT(failed < 0, "read failure must return error");
+    KASSERT(file.offset == 0, "read failure must not advance offset");
+    KASSERT(value == MINIOS_FS_TEST_SENTINEL_BYTE, "read failure must not modify buffer");
+    KASSERT(node.cached_pages.empty(), "read failure must not populate page cache");
+
+    constexpr u8 MINIOS_FS_TEST_RECOVERED_BYTE = 0x5a;
+    ops.read_page = [](Inode*, u64, void* dst) {
+        memset(dst, MINIOS_FS_TEST_RECOVERED_BYTE, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        return true;
+    };
+    value = MINIOS_FS_TEST_SENTINEL_BYTE;
+    const auto retried = read(&file, &value, 1);
+    KASSERT(retried == 1, "retry after read failure must succeed");
+    KASSERT(value == MINIOS_FS_TEST_RECOVERED_BYTE, "retry must read backing data");
+    page_cache::invalidate_inode(&node);
+    lib::kprintf("[storage] read failure propagation: PASS\n");
+}
+
+static void test_unlink_directory_rules() {
+    constexpr char MINIOS_FS_TEST_DIR_PATH[] = "/tmp/review_dir_rule";
+    constexpr char MINIOS_FS_TEST_CHILD_PATH[] = "/tmp/review_dir_rule/child";
+    constexpr char MINIOS_FS_TEST_CHILD_TEXT[] = "kept";
+    KASSERT(mkdir(MINIOS_FS_TEST_DIR_PATH), "create directory rule fixture");
+    File* child = open(MINIOS_FS_TEST_CHILD_PATH,
+                       MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+    KASSERT(child != nullptr, "create directory child");
+    KASSERT(write(child, MINIOS_FS_TEST_CHILD_TEXT, strlen(MINIOS_FS_TEST_CHILD_TEXT)) ==
+                static_cast<isize>(strlen(MINIOS_FS_TEST_CHILD_TEXT)),
+            "write directory child");
+    close(child);
+    KASSERT(!unlink(MINIOS_FS_TEST_DIR_PATH), "non-empty directory must not unlink");
+    KASSERT(path_lookup(MINIOS_FS_TEST_DIR_PATH) != nullptr, "directory kept after rejected unlink");
+    KASSERT(path_lookup(MINIOS_FS_TEST_CHILD_PATH) != nullptr, "child kept after rejected unlink");
+    KASSERT(unlink(MINIOS_FS_TEST_CHILD_PATH), "remove directory child");
+    KASSERT(unlink(MINIOS_FS_TEST_DIR_PATH), "remove empty directory");
+    KASSERT(path_lookup(MINIOS_FS_TEST_DIR_PATH) == nullptr, "directory removed after unlink");
+    lib::kprintf("[storage] unlink directory rules: PASS\n");
+}
+
+static void test_tmpfs_reclaim() {
+    constexpr char MINIOS_FS_TEST_RECYCLE_PATH[] = "/tmp/review_recycle";
+    constexpr usize MINIOS_FS_TEST_RECYCLE_ROUNDS = 8;
+    constexpr u8 MINIOS_FS_TEST_RECYCLE_BYTE = 0x5a;
+    auto round = [&]() {
+        File* file = open(MINIOS_FS_TEST_RECYCLE_PATH,
+                          MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+        KASSERT(file != nullptr, "create recycle file");
+        const u8 value = MINIOS_FS_TEST_RECYCLE_BYTE;
+        KASSERT(write(file, &value, 1) == 1, "write recycle file");
+        KASSERT(fsync(file), "sync recycle file");
+        close(file);
+        KASSERT(unlink(MINIOS_FS_TEST_RECYCLE_PATH), "unlink recycle file");
+    };
+    round();
+    page_cache::shrink_lru(0);
+    const auto free_before = mm::buddy::stats().free_pages;
+    const auto live_before = mm::slub::stats().live_objects;
+    for (usize i = 0; i < MINIOS_FS_TEST_RECYCLE_ROUNDS; ++i) {
+        round();
+    }
+    page_cache::shrink_lru(0);
+    KASSERT(mm::buddy::stats().free_pages == free_before, "tmpfs unlink leaked pages");
+    KASSERT(mm::slub::stats().live_objects == live_before, "tmpfs unlink leaked inodes");
+    lib::kprintf("[storage] tmpfs unlink reclaim: PASS\n");
+}
+
+static void test_minifs_lifecycle() {
+    constexpr char MINIOS_FS_TEST_OLD_PATH[] = "/mnt/review_reuse_old";
+    constexpr char MINIOS_FS_TEST_NEW_PATH[] = "/mnt/review_reuse_new";
+    constexpr char MINIOS_FS_TEST_OLD_TEXT[] = "old-content";
+    constexpr char MINIOS_FS_TEST_NEW_TEXT[] = "fresh";
+    constexpr char MINIOS_FS_TEST_FAILED_PATH[] = "/mnt/review_failed_create";
+    File* old_file = open(MINIOS_FS_TEST_OLD_PATH,
+                          MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+    KASSERT(old_file != nullptr, "create minifs reuse old");
+    KASSERT(write(old_file, MINIOS_FS_TEST_OLD_TEXT, strlen(MINIOS_FS_TEST_OLD_TEXT)) ==
+                static_cast<isize>(strlen(MINIOS_FS_TEST_OLD_TEXT)),
+            "write minifs reuse old");
+    KASSERT(fsync(old_file), "sync minifs reuse old");
+    close(old_file);
+    KASSERT(unlink(MINIOS_FS_TEST_OLD_PATH), "unlink minifs reuse old");
+
+    File* new_file = open(MINIOS_FS_TEST_NEW_PATH,
+                          MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+    KASSERT(new_file != nullptr, "create minifs reuse new");
+    KASSERT(write(new_file, MINIOS_FS_TEST_NEW_TEXT, strlen(MINIOS_FS_TEST_NEW_TEXT)) ==
+                static_cast<isize>(strlen(MINIOS_FS_TEST_NEW_TEXT)),
+            "write minifs reuse new");
+    KASSERT(fsync(new_file), "sync minifs reuse new");
+    close(new_file);
+    File* read_back = open(MINIOS_FS_TEST_NEW_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
+    KASSERT(read_back != nullptr, "reopen minifs reuse new");
+    char content[32]{};
+    KASSERT(read(read_back, content, sizeof(content) - 1) == static_cast<isize>(strlen(MINIOS_FS_TEST_NEW_TEXT)),
+            "read minifs reuse new");
+    close(read_back);
+    KASSERT(strcmp(content, MINIOS_FS_TEST_NEW_TEXT) == 0, "reused inode must not expose old data");
+    KASSERT(unlink(MINIOS_FS_TEST_NEW_PATH), "cleanup minifs reuse new");
+
+    MiniFsStats before{};
+    MiniFsStats after{};
+    KASSERT(get_minifs_stats(before), "read stats before failed create");
+    drivers::virtio_blk::set_crash_after_writes(1);
+    File* failed = open(MINIOS_FS_TEST_FAILED_PATH,
+                        MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
+    drivers::virtio_blk::clear_crash_injection();
+    KASSERT(failed == nullptr, "create should fail under crash injection");
+    KASSERT(get_minifs_stats(after), "read stats after failed create");
+    KASSERT(after.free_inodes == before.free_inodes, "failed create leaked inode");
+    KASSERT(path_lookup(MINIOS_FS_TEST_FAILED_PATH) == nullptr, "failed create must not appear");
+    lib::kprintf("[storage] minifs inode lifecycle: PASS\n");
+}
+
 void check_filesystems() {
     test_dirty_retry();
     test_tmpfs_limits();
     test_vfs_limits();
+    test_read_failure_not_cached();
+    test_unlink_directory_rules();
+    test_tmpfs_reclaim();
+    test_minifs_lifecycle();
     // --- Test 1: tmpfs + hard links + negative dentry ---
     File* f =
         open("/tmp/hello.txt", MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);

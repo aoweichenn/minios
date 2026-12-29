@@ -41,8 +41,13 @@ isize pc_file_read(File* file, void* buf, usize len) {
             if (chunk > to_read - done) {
                 chunk = to_read - done;
             }
-            if (!ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa))) {
-                break;
+            const auto loaded = ino->iops->read_page(ino, page_idx, arch::direct_ptr<void>(tmp_pa));
+            if (!loaded) {
+                mm::buddy::free_page(tmp_pa);
+                if (done == 0) {
+                    return -1;
+                }
+                return static_cast<isize>(done);
             }
             memcpy(dst + done, arch::direct_ptr<const u8>(tmp_pa) + page_off, chunk);
             file->offset += chunk;
@@ -60,9 +65,12 @@ isize pc_file_read(File* file, void* buf, usize len) {
             chunk = to_read - done;
         }
 
-        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
+        CachedPage* cp = page_cache::get_page(ino, page_idx);
         if (!cp) {
-            break;
+            if (done == 0) {
+                return -1;
+            }
+            return static_cast<isize>(done);
         }
         memcpy(dst + done, arch::direct_ptr<const u8>(cp->data_pa) + page_off, chunk);
         page_cache::release_page(cp);
@@ -107,9 +115,12 @@ isize pc_file_write(File* file, const void* buf, usize len) {
             chunk = len - done;
         }
 
-        CachedPage* cp = page_cache::get_page(ino, page_idx, /*create_zero_if_eof=*/true);
+        CachedPage* cp = page_cache::get_page(ino, page_idx);
         if (!cp) {
-            break;
+            if (done == 0) {
+                return -1;
+            }
+            return static_cast<isize>(done);
         }
         memcpy(arch::direct_ptr<u8>(cp->data_pa) + page_off, src + done, chunk);
         page_cache::mark_dirty(cp);

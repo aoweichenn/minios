@@ -70,7 +70,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
 }
 
 bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write) {
-    auto* const page = fs::page_cache::get_page(mapping.inode, mapping.page_index, /*create_zero_if_eof=*/true);
+    auto* const page = fs::page_cache::get_page(mapping.inode, mapping.page_index);
     if (!page) {
         return false;
     }

@@ -679,7 +679,8 @@ File* open(const char* path, u32 flags) {
     }
     f->dentry = d;
     f->inode = ino;
-    f->offset = (flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : 0;
+    // O_APPEND selects EOF for each write under the backend lock, never for reads.
+    f->offset = 0;
     f->flags = flags;
     f->fops = ino->fops ? ino->fops : &MINIOS_FS_CACHE_FILE_OPS;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);

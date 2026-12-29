@@ -349,16 +349,14 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     put_file_node_locked(new_root->files[idx]);
     new_root->files[idx] = new_fn;
 
-    if (file->flags & MINIOS_FS_OPEN_APPEND_MASK) {
-        file->offset = new_fn->size;
-    }
+    auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? new_fn->size : file->offset;
 
     usize done = 0;
     const auto* src = static_cast<const u8*>(buf);
 
     while (done < len) {
-        u64 blk_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize blk_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
+        u64 blk_idx = position >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+        usize blk_off = static_cast<usize>(position & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
         usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - blk_off;
         if (chunk > len - done) {
             chunk = len - done;
@@ -388,16 +386,17 @@ isize cow_file_write(File* file, const void* buf, usize len) {
         *slot = fresh_blk;
 
         memcpy(arch::direct_ptr<u8>(g_blocks[fresh_blk].pa) + blk_off, src + done, chunk);
-        file->offset += chunk;
+        position += chunk;
         done += chunk;
-        if (file->offset > new_fn->size) {
-            new_fn->size = file->offset;
+        if (position > new_fn->size) {
+            new_fn->size = position;
         }
     }
 
     if (!done && len) {
         return -1;
     }
+    file->offset = position;
     file->inode->size = new_fn->size;
     commit_new_root_locked(new_root.release());
     return static_cast<isize>(done);

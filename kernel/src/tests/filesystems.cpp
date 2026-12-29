@@ -464,6 +464,28 @@ void write_fixture_text(File* file, const char* text) {
     KASSERT(count == static_cast<isize>(strlen(text)), "review fixture write");
 }
 
+void test_append_positions(const char* path) {
+    {
+        TestFile initial(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_TRUNCATE_MASK));
+        KASSERT(initial, "create append fixture");
+        write_fixture_text(initial.get(), "abc");
+    }
+    {
+        TestFile file(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_APPEND_MASK));
+        KASSERT(file, "open read-write append");
+        char first{};
+        const auto got = read(file.get(), &first, 1);
+        KASSERT(got == 1 && first == 'a', "append changed initial read position");
+        const auto empty = write(file.get(), "x", 0);
+        KASSERT(empty == 0 && file->offset == 1, "empty append moved offset");
+        write_fixture_text(file.get(), "d");
+        KASSERT(file->offset == 4, "append offset did not follow written bytes");
+        expect_text(file.get(), "abcd", strlen("abcd"));
+    }
+    const auto removed = unlink(path);
+    KASSERT(removed, "remove append fixture");
+}
+
 void test_resize_overlay() {
     constexpr char MINIOS_FS_RESIZE_OVERLAY_PATH[] = "/overlay/review";
     TestFile file(open(MINIOS_FS_RESIZE_OVERLAY_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_TRUNCATE_MASK));
@@ -973,6 +995,9 @@ void check_filesystems() {
     test_directory_batches();
     test_syscall_read_error();
     test_partial_truncate("/cow/partial");
+    test_append_positions("/tmp/append_position");
+    test_append_positions("/mnt/append_position");
+    test_append_positions("/overlay/append_position");
     test_file_modes();
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window

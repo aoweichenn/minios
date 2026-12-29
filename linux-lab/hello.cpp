@@ -17,7 +17,8 @@ constexpr int32_t MINIOS_LAB_FD_DUPLICATE_START = 1024;
 bool check_file_io() {
     constexpr size_t MINIOS_LAB_FILE_HEAD_BYTES = 65537;
     static char payload[MINIOS_LAB_FILE_HEAD_BYTES]{};
-    static char result[MINIOS_LAB_FILE_HEAD_BYTES + 1]{};
+    // 两个尾字节分别来自 writev 的第二段和读写描述符的追加操作。
+    static char result[MINIOS_LAB_FILE_HEAD_BYTES + 2]{};
     payload[0] = 'a';
     payload[MINIOS_LAB_FILE_HEAD_BYTES - 1] = 'b';
     char tail = 'c';
@@ -28,7 +29,23 @@ bool check_file_io() {
     }
     const auto written = writev(out, parts, 2);
     const auto closed = close(out);
-    if (closed || written != static_cast<ssize_t>(sizeof(result))) {
+    if (closed || written != static_cast<ssize_t>(sizeof(payload) + sizeof(tail))) {
+        return false;
+    }
+    // O_APPEND only moves the write position. An initial read starts at byte zero.
+    const auto both = open("/tmp/linux-sample", O_RDWR | O_APPEND);
+    if (both < 0) {
+        return false;
+    }
+    char first{};
+    const auto initial = read(both, &first, sizeof(first));
+    const char marker = 'd';
+    const auto appended = write(both, &marker, sizeof(marker));
+    const auto done = close(both);
+    if (initial != 1 || first != payload[0]) {
+        return false;
+    }
+    if (done || appended != 1) {
         return false;
     }
     const auto in = open("/tmp/linux-sample", O_RDONLY);
@@ -37,10 +54,13 @@ bool check_file_io() {
     }
     const auto count = read(in, result, sizeof(result));
     const auto released = close(in);
-    if (released || count != written) {
+    if (released || count != written + appended) {
         return false;
     }
-    return memcmp(result, payload, sizeof(payload)) == 0 && result[sizeof(payload)] == tail;
+    if (memcmp(result, payload, sizeof(payload)) != 0) {
+        return false;
+    }
+    return result[sizeof(payload)] == tail && result[sizeof(payload) + 1] == marker;
 }
 }  // namespace
 

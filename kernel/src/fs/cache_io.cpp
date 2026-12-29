@@ -99,10 +99,8 @@ isize pc_file_write(File* file, const void* buf, usize len) {
     }
     auto* const ino = file->inode;
     sync::IrqLockGuard io(ino->io_lock);
-    if (file->flags & MINIOS_FS_OPEN_APPEND_MASK) {
-        file->offset = ino->size;
-    }
-    if (file->offset > ino->max_bytes || len > ino->max_bytes - file->offset) {
+    auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : file->offset;
+    if (position > ino->max_bytes || len > ino->max_bytes - position) {
         return -1;
     }
 
@@ -110,8 +108,8 @@ isize pc_file_write(File* file, const void* buf, usize len) {
     const auto* src = static_cast<const u8*>(buf);
 
     while (done < len) {
-        u64 page_idx = file->offset >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
-        usize page_off = static_cast<usize>(file->offset & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
+        u64 page_idx = position >> mm::MINIOS_MM_PAGE_OFFSET_BITS;
+        usize page_off = static_cast<usize>(position & (mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL));
         usize chunk = mm::MINIOS_MM_PAGE_SIZE_BYTES - page_off;
         if (chunk > len - done) {
             chunk = len - done;
@@ -129,10 +127,11 @@ isize pc_file_write(File* file, const void* buf, usize len) {
         page_cache::mark_dirty(cp);
         page_cache::release_page(cp);
 
-        file->offset += chunk;
+        position += chunk;
+        file->offset = position;
         done += chunk;
-        if (file->offset > ino->size) {
-            ino->size = file->offset;
+        if (position > ino->size) {
+            ino->size = position;
         }
     }
     return static_cast<isize>(done);

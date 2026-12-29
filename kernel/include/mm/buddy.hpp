@@ -16,7 +16,7 @@ constexpr u8 MINIOS_MM_PAGE_SLAB_MASK = 1U << 2;
 constexpr u8 MINIOS_MM_PAGE_DIRTY_MASK = 1U << 3;
 constexpr u8 MINIOS_MM_PAGE_PINNED_MASK = 1U << 4;
 
-// Per-physical-page descriptor (analogous to Linux `struct page`).
+// 只有 SLUB 持有该页时这组字段有效，整页归还时一起重置。
 struct SlabMetadata {
     u16 inuse = 0;
     u16 capacity = 0;
@@ -29,7 +29,9 @@ struct Page {
     lib::Atomic<u32> refcount{0};
     u8 order = 0;
     u8 flags = 0;
+    u16 bank = 0;  // 稀疏索引号占用原有填充，Page 总大小不变。
     SlabMetadata slab{};
+
     bool is_free() const { return (this->flags & MINIOS_MM_PAGE_FREE_MASK) != 0; }
     bool is_reserved() const { return (this->flags & MINIOS_MM_PAGE_RESERVED_MASK) != 0; }
     bool is_slab() const { return (this->flags & MINIOS_MM_PAGE_SLAB_MASK) != 0; }
@@ -49,7 +51,7 @@ struct BuddyStats {
 namespace buddy {
 
 // 仅由启动核调用。预留内核与页描述符，跳过固件、DTB 和内存空洞。
-// 缺少足够的连续元数据空间时中止启动。
+// 每个 RAM 段独立申请一块描述符存储，规划失败时中止启动。
 void init(const MemoryLayout& layout, paddr_t kernel_end_pa);
 
 // Allocate 2^order contiguous physical pages (zero-initialized if zeroed=true).
@@ -68,7 +70,7 @@ inline void free_page(paddr_t pa) {
     free_pages(pa, 0);
 }
 
-// Physical address <-> struct Page descriptor conversion
+// 正向按物理段二分，空洞或保留页返回空。反向 O(1)，只接受本分配器的有效描述符。
 Page* pa_to_page(paddr_t pa);
 paddr_t page_to_pa(const Page* page);
 
@@ -76,11 +78,10 @@ paddr_t page_to_pa(const Page* page);
 u32 get_page(paddr_t pa);
 u32 put_page(paddr_t pa);  // Frees the page automatically when refcount drops to 0
 
-// Query physical RAM bounds and live allocator statistics
-paddr_t ram_base();
-u64 ram_size();
-paddr_t reserved_end();  // End of kernel + Page[] metadata array
-BuddyStats stats();
+// 只在启动核切换最终页表时验证半开区间，支持跨越多段 RAM 的空洞。
+bool has_managed_page(Range interval);
 
+/// 关本地中断后在锁内取得一致快照，无堆分配。
+BuddyStats stats();
 }  // namespace buddy
 }  // namespace mm

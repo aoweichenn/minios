@@ -26,12 +26,13 @@ void print_page_stats(const MemoryLayout& layout) {
                  reserved_pages, stats.metadata_bytes);
 }
 
-void check_gap(paddr_t pa) {
-    const auto* page = buddy::pa_to_page(pa);
-    KASSERT(page == nullptr, "Buddy manages excluded RAM");
-    paddr_t translated = 0;
-    const auto mapped = sv39::translate(sv39::kernel_root(), arch::direct_address(pa), translated);
-    KASSERT(!mapped, "Sv39 maps excluded RAM");
+void check_gap(Range gap) {
+    const auto managed = buddy::has_managed_page(gap);
+    KASSERT(!managed, "Buddy manages excluded RAM");
+    const auto start = arch::direct_address(gap.start);
+    const auto end = arch::direct_address(gap.end);
+    const auto mapped = sv39::next_populated(sv39::kernel_root(), start, end);
+    KASSERT(mapped == end, "Sv39 maps excluded RAM");
 }
 
 // 仅检查内核末尾以后的直映区，内核和 Page 数组必须保留映射。
@@ -40,11 +41,15 @@ void verify_layout(const MemoryLayout& layout, paddr_t kernel_end) {
     for (usize i = 0; i < layout.usable.count; ++i) {
         const auto range = layout.usable.ranges[i];
         if (cursor < range.start) {
-            check_gap(cursor);
+            check_gap({cursor, range.start});
         }
         if (cursor < range.end) {
             cursor = range.end;
         }
+    }
+    const auto end = layout.ram.ranges[layout.ram.count - 1].end;
+    if (cursor < end) {
+        check_gap({cursor, end});
     }
 }
 }  // namespace

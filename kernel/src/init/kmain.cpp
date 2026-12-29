@@ -52,10 +52,14 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 
     drivers::plic::init_global();
     drivers::plic::init_hart(hartid);
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     const auto previous_vector = arch::read_stvec();
+#endif
     arch::trap::init();
     arch::timer::init();
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_interrupts(previous_vector);
+#endif
 
     lib::kprintf("\n[minios] Self-checks complete. Shutting down via OpenSBI SRST...\n");
     sbi::shutdown();

@@ -6,6 +6,8 @@ import re
 import sys
 from pathlib import Path
 
+from cpp_source import mask_literals
+
 MINIOS_TEST_CONSTANT_NAME_PATTERN = re.compile(r"MINIOS_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){3,}")
 
 
@@ -28,9 +30,7 @@ def source_names(path, source):
         yield from python_names(source)
         return
 
-    # 屏蔽注释、字符串和字符，保留行号。数字分隔符（如 10'000）不属于字符字面量。
-    ignored = r"""//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"|(?<!\w)'(?:[^'\\\n]|\\.)*'"""
-    code = re.sub(ignored, lambda m: "\n" * m[0].count("\n") + " ", source, flags=re.S)
+    code = mask_literals(source)
     # 用户程序镜像由汇编导出，其起止地址由链接器决定。
     code = re.sub(r"\bextern +const +\w+ +_binary_\w+\[\];", "", code)
     patterns = [r"^\s*#\s*define\s+(\w+)\b(?!\()"]

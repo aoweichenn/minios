@@ -31,12 +31,20 @@ def exercise(command):
                 output.extend(chunk)
             # 同时跨过旧的 63 字节分量和 256 字节路径限制，验证写入和读取。
             name = b"/tmp/" + b"x" * 255
-            commands = b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
+            # 先故意给出非法选项和过长路径，再执行同一条链上的正常命令。
+            probes = (b"head -n\rwrite /tmp/from move-check\rmv /tmp/from /tmp/to\rcat /tmp/to\r"
+                      b"cat /tmp/" + b"z" * 256 + b"\r")
+            commands = probes + b'echo "q;ok"\recho missing >\r' + b"echo uart-ok\recho long-ok > " + name + b"\rcat " + name + b"\r"
             # 单独验证 execve 替换映像后保留带空格的参数，并验证失败后仍能继续运行。
             commands += b'hello first "two words"\r/tmp/' + b'x' * 255 + b'\recho after-exec\rpoweroff\r'
             tail, _ = vm.communicate(commands, timeout=deadline - time.monotonic())
             output.extend(tail)
             prompt = output.index(b"root@minios")
+            expected = (b"usage: head", b"invalid or overlong path")
+            if any(marker not in tail for marker in expected):
+                raise RuntimeError("参数或路径失败没有按约定返回")
+            if not re.search(rb"\nmove-check\r*\n", tail):
+                raise RuntimeError("write、mv、cat 链路失败")
             if b"[timer] tick #" in output[prompt:]:
                 raise RuntimeError("时钟中断日志侵入 Shell 会话")
             if b"argv[2] = 'two words'" not in output:

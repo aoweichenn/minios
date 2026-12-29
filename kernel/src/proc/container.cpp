@@ -1,15 +1,13 @@
-#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
-#include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
-#include <sched/sched.hpp>
 
 namespace proc {
 
 bool Cgroup::try_charge_memory(u64 pages) {
     sync::IrqLockGuard g(this->lock);
-    if (this->memory_max_pages > 0 && this->memory_current_pages + pages > this->memory_max_pages) {
+    const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
+    if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
         ++this->memory_oom_rejects;
         return false;
     }
@@ -28,7 +26,8 @@ void Cgroup::uncharge_memory(u64 pages) {
 
 bool Cgroup::account_cpu(u64 ticks) {
     sync::IrqLockGuard g(this->lock);
-    this->cpu_used_ticks += ticks;
+    const auto remaining = UINT64_MAX - this->cpu_used_ticks;
+    this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
     if (this->cpu_quota_ticks > 0 && this->cpu_used_ticks >= this->cpu_quota_ticks) {
         ++this->cpu_throttles;
         return false;  // Throttled!
@@ -49,90 +48,6 @@ Cgroup g_root_cgroup{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
 
-struct ContainerArg {
-    PidNamespace* pid_ns;
-    MountNamespace* mnt_ns;
-    Cgroup* cg;
-    bool verbose;
-    lib::Atomic<bool> passed{false};
-    u32 observed_ns_pid{0};
-    u32 observed_global_pid{0};
-    bool cgroup_enforced{false};
-    bool rootfs_isolated{false};
-};
-
-void container_init_entry(void* raw) {
-    auto* arg = static_cast<ContainerArg*>(raw);
-    sched::Task* self = sched::current();
-
-    // Attach task to isolated PID Namespace, Mount Namespace, and Cgroup v2!
-    self->pid_ns = arg->pid_ns;
-    self->ns_pid = arg->pid_ns->next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
-    arg->pid_ns->task_count.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    self->mnt_ns = arg->mnt_ns;
-    self->cgroup = arg->cg;
-    {
-        sync::IrqLockGuard g(arg->cg->lock);
-        ++arg->cg->nr_tasks;
-    }
-
-    arg->observed_ns_pid = self->ns_pid;
-    arg->observed_global_pid = self->pid;
-
-    // 1. Verify PID Namespace isolation: container init sees itself as PID 1!
-    bool pid_ok = (self->ns_pid == 1 && self->pid > 1);
-
-    // 2. Verify Cgroup v2 memory.max & cpu.max enforcement:
-    bool mem_ok_small = arg->cg->try_charge_memory(8);
-    bool mem_rejected_over = !arg->cg->try_charge_memory(arg->cg->memory_max_pages + 4);  // Must be rejected!
-    arg->cg->uncharge_memory(8);
-    bool cpu_ok1 = arg->cg->account_cpu(5);
-    bool cpu_throttled = !arg->cg->account_cpu(arg->cg->cpu_quota_ticks);
-    const auto memory_enforced = mem_ok_small && mem_rejected_over;
-    const auto cpu_enforced = cpu_ok1 && cpu_throttled;
-    arg->cgroup_enforced = memory_enforced && cpu_enforced;
-
-    // 3. Verify Mount Namespace + OverlayFS isolated rootfs write (writes into
-    // /overlay without mutating host /lower!)
-    char cfile[96];
-    lib::ksnprintf(cfile, sizeof(cfile), "%s/container_%s.txt", arg->mnt_ns->root_path, arg->pid_ns->name);
-    fs::File* cf = fs::open(cfile, fs::MINIOS_FS_OPEN_RDWR_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK |
-                                       fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
-    bool fs_ok = false;
-    if (cf) {
-        const char* payload = "isolated-container-rootfs";
-        fs::write(cf, payload, strlen(payload));
-        fs::close(cf);
-
-        // Confirm host /lower does NOT have this file
-        char lower_check[96];
-        lib::ksnprintf(lower_check, sizeof(lower_check), "/lower/container_%s.txt", arg->pid_ns->name);
-        fs_ok = (fs::open(lower_check, fs::MINIOS_FS_OPEN_RDONLY_MODE) == nullptr);
-        fs::unlink(cfile);
-    }
-    arg->rootfs_isolated = fs_ok;
-
-    if (arg->verbose) {
-        lib::kprintf(
-            "[container:%s] ns_pid=%u (host_pid=%u), rootfs=%s (isolated=%s), "
-            "cgroup(mem_max=%lu pg, rejects=%lu, cpu_quota=%lu, "
-            "throttles=%lu)\n",
-            arg->pid_ns->name, self->ns_pid, self->pid, arg->mnt_ns->root_path, fs_ok ? "yes" : "no",
-            arg->cg->memory_max_pages, arg->cg->memory_oom_rejects, arg->cg->cpu_quota_ticks, arg->cg->cpu_throttles);
-    }
-
-    const auto isolated = pid_ok && arg->rootfs_isolated;
-    arg->passed.store(isolated && arg->cgroup_enforced, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    {
-        sync::IrqLockGuard g(arg->cg->lock);
-        if (arg->cg->nr_tasks > 0) {
-            --arg->cg->nr_tasks;
-        }
-    }
-    arg->pid_ns->task_count.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    sched::exit_current(0);
-}
-
 }  // namespace
 
 void init() {
@@ -151,6 +66,9 @@ void init() {
 
 PidNamespace* create_pid_ns(const char* name) {
     auto* ns = new PidNamespace();
+    if (!ns) {
+        return nullptr;
+    }
     strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
     ns->parent = &g_root_pid_ns;
     ns->next_pid.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
@@ -160,6 +78,9 @@ PidNamespace* create_pid_ns(const char* name) {
 
 MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     auto* ns = new MountNamespace();
+    if (!ns) {
+        return nullptr;
+    }
     strncpy(ns->name, name ? name : "mnt", sizeof(ns->name) - 1);
     strncpy(ns->root_path, root_path ? root_path : "/overlay", sizeof(ns->root_path) - 1);
     return ns;
@@ -209,34 +130,6 @@ usize format_proc_cgroups(char* buf, usize cap) {
                               cg->cpu_used_ticks, cg->cpu_quota_ticks, cg->cpu_throttles, cg->nr_tasks);
     }
     return pos;
-}
-
-bool run_container_demo(const char* name, u64 mem_limit_pages, u64 cpu_quota_ticks, bool verbose) {
-    PidNamespace* pns = create_pid_ns(name);
-    MountNamespace* mns = create_mnt_ns(name, "/overlay");
-    Cgroup* cg = create_cgroup(name, mem_limit_pages, cpu_quota_ticks);
-
-    if (!cg) {
-        delete pns;
-        delete mns;
-        return false;
-    }
-    auto* arg = new ContainerArg();
-    arg->pid_ns = pns;
-    arg->mnt_ns = mns;
-    arg->cg = cg;
-    arg->verbose = verbose;
-
-    sched::Task* t = sched::kthread_create(name, container_init_entry, arg);
-    KASSERT(t != nullptr, "container: failed to spawn container init");
-    i32 code = sched::wait_pid(t->pid);
-    bool ok = (code == 0) && arg->passed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-
-    delete arg;
-    destroy_cgroup(cg);
-    delete pns;
-    delete mns;
-    return ok;
 }
 
 usize group_count() {

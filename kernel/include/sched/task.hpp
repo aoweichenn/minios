@@ -109,6 +109,7 @@ struct Task {
     lib::Atomic<i32> group_exit{MINIOS_SCHED_GROUP_RUNNING_STATUS};
     Task& group_leader() { return this->leader ? *this->leader : *this; }
     u64 signal_mask = 0;
+    paddr_t pipe_page = 0;        // 仅当前线程在管道系统调用中复用，首次传输时借一页，exec 或退出时归还。
     vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;
     u32 ns_ppid = 0;

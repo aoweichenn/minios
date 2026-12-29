@@ -894,6 +894,10 @@ void wake_up_task(Task* task) {
         if (self->clear_child_tid) {
             proc::linux_abi::clear_tid(self->clear_child_tid);
         }
+        if (self->pipe_page) {
+            mm::buddy::free_pages(self->pipe_page);
+            self->pipe_page = 0;
+        }
         auto& leader = self->group_leader();
         const auto members = leader.active_members.fetch_sub(1);
         if (members == 1) {

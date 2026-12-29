@@ -8,6 +8,7 @@
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/buddy.hpp>
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_threads.hpp>
@@ -207,15 +208,25 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
     return slot;
 }
 
-// 跨 iovec 累积到一页后统一提交。等待期间只占用调用者的定长内核栈。
+// 数据只写入本次请求的有效范围。页归当前线程独占，不随 fork 或 clone 复制。
+static_assert(fs::MINIOS_FS_PIPE_ATOMIC_BYTES == mm::MINIOS_MM_PAGE_SIZE_BYTES);
+u8* pipe_buffer() {
+    auto& page = sched::current()->pipe_page;
+    if (!page) {
+        page = mm::buddy::alloc_kernel_pages(0, false);
+    }
+    return page ? arch::direct_ptr<u8>(page) : nullptr;
+}
+
+// 跨 iovec 累积到一页后统一提交。不能在 16 KiB 内核栈中放置整页数组。
 class PipeWrite {
 public:
-    explicit PipeWrite(fs::File& file) : file_(file) {}
+    PipeWrite(fs::File& file, u8* data) : file_(file), data_(data) {}
     bool append(IoVec part) {
         const auto room = MINIOS_PROC_LINUX_IO_BYTES - static_cast<usize>(this->done_) - this->used_;
         auto left = part.length < room ? part.length : room;
         while (left) {
-            const auto free = sizeof(this->data_) - this->used_;
+            const auto free = fs::MINIOS_FS_PIPE_ATOMIC_BYTES - this->used_;
             const auto bytes = left < free ? left : free;
             const auto copied = copy_from_user(this->data_ + this->used_, part.base, bytes);
             if (!copied) {
@@ -225,7 +236,7 @@ public:
             this->used_ += bytes;
             left -= bytes;
             part.base += bytes;
-            if (this->used_ == sizeof(this->data_)) {
+            if (this->used_ == fs::MINIOS_FS_PIPE_ATOMIC_BYTES) {
                 const auto sent = this->flush();
                 if (!sent) {
                     return false;
@@ -255,14 +266,21 @@ private:
     usize used_ = 0;
     i64 done_ = 0;
     i64 error_ = 0;
-    u8 data_[fs::MINIOS_FS_PIPE_ATOMIC_BYTES];
+    u8* data_;
 };
 
 i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
     if (vectored && count > MINIOS_PROC_LINUX_IOV_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    PipeWrite batch(file);
+    if (!count) {
+        return 0;
+    }
+    auto* const buffer = pipe_buffer();
+    if (!buffer) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    PipeWrite batch(file, buffer);
     const auto parts = vectored ? count : 1;
     for (usize i = 0; i < parts; ++i) {
         IoVec part{source, count};
@@ -351,13 +369,15 @@ i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
 }
 
 i64 pipe_input(fs::File& file, vaddr_t dst, usize count) {
-    u8 buffer[fs::MINIOS_FS_PIPE_ATOMIC_BYTES];
-    const auto size = count < sizeof(buffer) ? count : sizeof(buffer);
+    if (!count) {
+        return 0;
+    }
+    const auto size = count < fs::MINIOS_FS_PIPE_ATOMIC_BYTES ? count : fs::MINIOS_FS_PIPE_ATOMIC_BYTES;
     const auto prepared = syscall::prepare_user_write(dst, size);
     if (!prepared) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    return fs::read_pipe(&file, buffer, size, dst, syscall::copy_to_present_user);
+    return fs::read_pipe(file, size, dst, syscall::copy_to_present_user);
 }
 
 i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {

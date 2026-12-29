@@ -11,7 +11,8 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
-#include <sys/wait.h>
+
+#include <linux-lab/pipe.hpp>
 
 namespace {
 constexpr uint64_t MINIOS_LAB_AUXV_PAGE_BYTES = 4096;
@@ -324,64 +325,14 @@ int32_t check_group_exit() {
     syscall(SYS_futex, &gate, MINIOS_LAB_FUTEX_WAIT_PRIVATE, 1, nullptr);
     return 12;
 }
-int32_t check_pipes() {
-    int32_t ends[2]{};
-    const auto created = pipe2(ends, O_CLOEXEC);
-    if (created) {
-        return 31;
-    }
-    const auto marked = fcntl(ends[1], F_GETFD);
-    const auto spare = dup(ends[1]);
-    const auto unmarked = fcntl(spare, F_GETFD);
-    close(spare);
-    if (marked != FD_CLOEXEC || unmarked) {
-        return 32;
-    }
-    const auto child = fork();
-    if (child < 0) {
-        return 33;
-    }
-    if (!child) {
-        close(ends[0]);
-        const auto redirected = dup2(ends[1], STDOUT_FILENO);
-        close(ends[1]);
-        if (redirected != STDOUT_FILENO) {
-            _exit(34);
-        }
-        char first[] = "pipe";
-        char second[] = "-ok\n";
-        iovec parts[] = {{first, strlen(first)}, {second, strlen(second)}};
-        const auto sent = writev(STDOUT_FILENO, parts, 2);
-        _exit(sent == 8 ? 19 : 35);
-    }
-    close(ends[1]);
-    char result[16]{};
-    const auto received = read(ends[0], result, sizeof(result));
-    char extra{};
-    const auto eof = read(ends[0], &extra, 1);
-    close(ends[0]);
-    int32_t status{};
-    const auto waited = waitpid(child, &status, 0);
-    if (waited != child || !WIFEXITED(status)) {
-        return 36;
-    }
-    if (WEXITSTATUS(status) != 19 || eof) {
-        return 37;
-    }
-    if (received != 8 || memcmp(result, "pipe-ok\n", 8)) {
-        return 38;
-    }
-    const auto sent = write(STDOUT_FILENO, result, static_cast<size_t>(received));
-    return sent == received ? 0 : 39;
-}
 }  // namespace
 
 int main(int32_t argc, char** argv) {
-    if (argc == 2 && !strcmp(argv[1], "pipes")) {
-        return check_pipes();
-    }
     if (argc == 2 && !strcmp(argv[1], "exit-group")) {
         return check_group_exit();
+    }
+    if (argc > 1) {
+        return pipe_tests::run(argc, argv);
     }
     if (getauxval(AT_PAGESZ) != MINIOS_LAB_AUXV_PAGE_BYTES) {
         return 1;

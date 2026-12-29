@@ -1,9 +1,9 @@
-#include <arch/address.hpp>
+#include <arch/csr.hpp>
+#include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
-#include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <proc/elf.hpp>
 #include <sched/sched.hpp>
@@ -26,6 +26,10 @@ using namespace ::proc;
 namespace {
 template<usize Count>
 void execute(const char* name, const u8* first, const u8* end, const char* const (&args)[Count], i32 expected) {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    (void)fs::take_pipe_sample();
+    const auto begin = arch::read_time();
+#endif
     auto* const space = mm::mm_create();
     KASSERT(space, "Linux address space");
     const auto image = elf::load(space, first, static_cast<usize>(end - first));
@@ -39,6 +43,13 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
     const auto code = sched::wait_pid(child->pid);
     lib::kprintf("[abi] exit %d\n", code);
     KASSERT(code == expected, "Linux process exit");
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    const auto elapsed = arch::read_time() - begin;
+    const auto sample = fs::take_pipe_sample();
+    const auto ticks = sample.end > sample.begin ? sample.end - sample.begin : 0;
+    lib::kprintf("[abi-perf] %s total=%lu bytes=%lu writes=%lu reads=%lu blocked=%lu peak=%lu transfer=%lu\n", name,
+                 elapsed, sample.bytes, sample.writes, sample.reads, sample.blocked, sample.peak, ticks);
+#endif
 }
 }  // namespace
 
@@ -70,8 +81,12 @@ void check_linux_abi() {
     execute("echo", _binary_linux_busybox_start, _binary_linux_busybox_end, echo, 0);
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
-    const char* const pipes[] = {"/musl", "pipes"};
-    execute("pipes", _binary_linux_musl_start, _binary_linux_musl_end, pipes, 0);
+    constexpr const char* MINIOS_TEST_PIPE_CASE_NAMES[]{"pipes", "faults", "short", "bulk", "records"};
+    for (const auto* const name : MINIOS_TEST_PIPE_CASE_NAMES) {
+        const char* const args[] = {"/musl", name};
+        execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);
+        KASSERT(sched::total_tasks() == before, "pipe child leak");
+    }
     execute("sh", _binary_linux_busybox_start, _binary_linux_busybox_end, sh, 0);
     auto* const colors = fs::open("/tmp/colors", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_WRONLY_MODE);
     KASSERT(colors, "pipeline input");

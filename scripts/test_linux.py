@@ -22,6 +22,10 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("cat", "/busybox cat /tmp/abi/input", "busybox-cat", 0),
     ("ls", "/busybox ls -1 --color=never /tmp/abi", "input", 0),
     ("pipes", "/musl pipes", "pipe-ok", 0),
+    ("faults", "/musl faults", "faults-ok", 0),
+    ("short", "/musl short", "short-ok", 0),
+    ("bulk", "/musl bulk", "bulk-ok", 0),
+    ("records", "/musl records", "records-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c '/bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && /bin/cat /tmp/count'", "2", 0),
 )
@@ -58,6 +62,23 @@ def initramfs(programs):
     return archive
 
 
+def check_pipe_samples(text, log):
+    samples = {}
+    for line in text.splitlines():
+        if line.startswith("[abi-perf] "):
+            _, key, *fields = line.split()
+            samples[key] = {k: int(v) for k, v in (field.split("=") for field in fields)}
+    # records 每种尺寸有 2 × 48 条，最大的是 4097 字节，恰好需要两次后端提交。
+    for name, size, writes in (("short", 1024, 1), ("bulk", 8 << 20, 2048),
+                               ("records", 2 * 48 * 4097, 2 * 48 * 2), ("pipeline", 13, 1)):
+        sample = samples.get(name, {})
+        if (sample.get("bytes"), sample.get("writes")) != (size, writes):
+            raise RuntimeError(f"{name} 数据量或提交次数异常 {sample}，见 {log}")
+        if not 0 < sample["peak"] <= 65536 or not 0 < sample["transfer"] <= sample["total"]:
+            raise RuntimeError(f"{name} 峰值或时间异常 {sample}，见 {log}")
+        print(f"[measure] {name} {sample}")
+
+
 def boot(command, log, cpus=None):
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
@@ -72,6 +93,8 @@ def boot(command, log, cpus=None):
             raise RuntimeError(f"CPU 数量或关机前自检不匹配，见 {log}")
     if "[KERNEL PANIC]" in text or ": FAIL" in text:
         raise RuntimeError(f"内核异常，见 {log}")
+    if cpus is not None:
+        check_pipe_samples(text, log)
     values = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
     return [(name, data, int(status)) for name, data, status in values]
 
@@ -92,12 +115,13 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
-                    "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
-                    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-c", "linux-lab/hello.cpp",
-                    "-o", build / "hello.o"], check=True)
+    for source in ("hello", "pipe"):
+        subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
+                        "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
+                        "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I.", "-c", f"linux-lab/{source}.cpp",
+                        "-o", build / f"{source}.o"], check=True)
     subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",
-                    lib / "crti.o", build / "hello.o", lib / "libc.a", lib / "crtn.o"], check=True)
+                    lib / "crti.o", build / "hello.o", build / "pipe.o", lib / "libc.a", lib / "crtn.o"], check=True)
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
     for name, path in programs.items():

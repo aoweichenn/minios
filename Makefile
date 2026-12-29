@@ -351,7 +351,7 @@ tidy: compdb
 	$(TIDY) -p . $(CXX_SRCS) $(USER_SRCS)
 
 check-format:
-	$(FORMAT) --dry-run --Werror linux-lab/hello.cpp $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp kernel/include/*/detail/*.hpp user/include/*.hpp shared/include/*/*.hpp)
+	$(FORMAT) --dry-run --Werror $(wildcard linux-lab/*.cpp linux-lab/*.hpp) $(CXX_SRCS) $(USER_SRCS) $(wildcard kernel/include/*/*.hpp kernel/include/*/detail/*.hpp user/include/*.hpp shared/include/*/*.hpp)
 
 format:
 	@find kernel user shared linux-lab -type f \( -name '*.cpp' -o -name '*.hpp' \) -exec $(FORMAT) -i {} +

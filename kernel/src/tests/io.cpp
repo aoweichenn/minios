@@ -4,8 +4,10 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/vma.hpp>
 #include <net/net.hpp>
 #include <proc/container.hpp>
+#include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
 
@@ -137,6 +139,86 @@ void wait_for_blocked_io(IoUring& ring) {
         }
         sched::yield();
     }
+}
+
+struct DelayedRead {
+    fs::FdTable table;
+    mm::MmStruct* space = nullptr;
+    vaddr_t address = 0;
+    isize result = 0;
+};
+
+void delayed_reader(void* arg) {
+    auto& test = *static_cast<DelayedRead*>(arg);
+    // 此测试线程独占地址空间，退出后由 wait_pid 销毁。父任务只在读端阻塞时操作映射。
+    sched::current()->mm = test.space;
+    auto* const retained = test.table.acquire(0);
+    KASSERT(retained, "fd reference");
+    const auto prepared = proc::syscall::prepare_user_write(test.address, 1);
+    KASSERT(prepared, "pipe target preflight");
+    test.result = fs::read_pipe(*retained, 1, test.address, proc::syscall::copy_to_present_user);
+    fs::file_put(retained);
+}
+
+void test_pipe_reuse() {
+    DelayedRead test{};
+    test.space = mm::mm_create();
+    KASSERT(test.space, "pipe target space");
+    test.address = mm::mm_mmap_anon(test.space, 0, 1, mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(test.address, "pipe target mapping");
+    fs::File* reader = nullptr;
+    fs::File* writer = nullptr;
+    const auto created = fs::create_pipe(reader, writer);
+    KASSERT(created, "pipe endpoints");
+    fs::file_get(reader);
+    const auto fd = test.table.alloc_fd(reader);
+    KASSERT(fd == 0, "pipe fd number");
+    auto* const worker = sched::kthread_create("pipe-read", delayed_reader, &test);
+    KASSERT(worker, "pipe read worker");
+    for (;;) {
+        {
+            sync::IrqLockGuard guard(worker->state_lock);
+            if (worker->state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
+                break;
+            }
+        }
+        sched::yield();
+    }
+    const auto closed = test.table.close(fd);
+    const auto reused = test.table.alloc_fd(writer);
+    KASSERT(closed && reused == fd, "pipe fd reuse");
+    const auto removed = mm::mm_munmap(test.space, test.address, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(removed, "revoke pending read target");
+    const auto sent = fs::write(writer, "z", 1);
+    KASSERT(sent == 1, "wake original read");
+    const auto code = sched::wait_pid(worker->pid);
+    KASSERT(!code && test.result == -14, "revoked destination did not report EFAULT");
+    char remaining{};
+    const auto fetched = fs::read(reader, &remaining, 1);
+    KASSERT(fetched == 1 && remaining == 'z', "failed copy consumed pipe data");
+    fs::file_put(reader);
+    lib::kprintf("[phase9] pipe blocked read + fd reuse + munmap rollback: PASS\n");
+}
+
+bool reject_pair(vaddr_t, const void*, usize) {
+    return false;
+}
+
+void test_pair_rollback() {
+    fs::FdTable table;
+    fs::File* reader = nullptr;
+    fs::File* writer = nullptr;
+    const auto created = fs::create_pipe(reader, writer);
+    KASSERT(created, "pipe rollback");
+    sched::current()->heap_fault.remaining = 1;
+    const auto failed = table.install_pair(*reader, *writer, true, 0, reject_pair);
+    KASSERT(failed == static_cast<i32>(fs::FileError::MINIOS_FS_ERROR_MEMORY_CODE), "pair growth failure");
+    const auto rejected = table.install_pair(*reader, *writer, true, 0, reject_pair);
+    KASSERT(rejected == -14, "pair publish error");
+    const auto first = table.alloc_fd(reader);
+    const auto second = table.alloc_fd(writer);
+    KASSERT(first == 0 && second == 1, "partial pair published");
+    KASSERT(reader->refcount.load() == 1 && writer->refcount.load() == 1, "pair leaked references");
 }
 
 void test_allocation_failures() {
@@ -274,6 +356,8 @@ void test_ring_cancel() {
 }  // namespace
 
 void check_io() {
+    test_pipe_reuse();
+    test_pair_rollback();
     test_allocation_failures();
     test_parallel_ring(0);
     test_parallel_ring(MINIOS_IO_URING_SQPOLL_MASK);

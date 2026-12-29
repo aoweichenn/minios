@@ -10,9 +10,24 @@ constexpr usize MINIOS_FS_PIPE_ATOMIC_BYTES = 4096;
 constexpr u32 MINIOS_FS_PIPE_NONBLOCK_MASK = 0x800;
 bool create_pipe(File*& out_read, File*& out_write, bool nonblocking = false);
 
-// 调用者持有读端引用并提供 len 字节暂存区。等待时不持锁，提交时锁内回调不得阻塞或缺页。
+// 调用者持有读端引用。等待时不持锁。锁内向回调借出连续前缀，回调不得阻塞、缺页或保留指针。
 // 回调失败不消费数据。返回实际字节数或负 errno，O(len)，不分配。
 using PipeSink = bool (*)(vaddr_t, const void*, usize);
-[[nodiscard]] isize read_pipe(File* file, void* buf, usize len, vaddr_t dst, PipeSink publish);
+[[nodiscard]] isize read_pipe(File& file, usize len, vaddr_t dst, PipeSink publish);
+
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+// 单次实验结束并回收子进程后调用，返回已完成管道中传输量最大的一根并清空样本。
+// 时间从首次实际提交至最后一次读出。等待计数为首次就绪检查失败次数。
+struct PipeSample {
+    u64 bytes = 0;
+    u64 writes = 0;
+    u64 reads = 0;
+    u64 blocked = 0;
+    u64 begin = 0;
+    u64 end = 0;
+    usize peak = 0;
+};
+[[nodiscard]] PipeSample take_pipe_sample();
+#endif
 
 }  // namespace fs

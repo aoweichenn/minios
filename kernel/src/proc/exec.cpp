@@ -5,6 +5,7 @@
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
+#include <mm/buddy.hpp>
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/user_path.hpp>
@@ -93,7 +94,8 @@ vaddr_t linux_stack(const mm::MmStruct& space, const LoadResult& image, const ch
                             {MINIOS_PROC_AUXV_END_KEY, 0}};
 
     // argc、两个向量的空指针、各字符串的地址和 AT_NULL 结尾的辅助向量。
-    constexpr usize MINIOS_PROC_EXEC_TABLE_WORDS = abi::MINIOS_ABI_EXEC_ARG_LIMIT + 3 + sizeof(aux) / sizeof(u64);
+    constexpr usize MINIOS_PROC_EXEC_TABLE_WORDS =
+        abi::MINIOS_ABI_EXEC_ARG_LIMIT + 3 + 2 * (sizeof(aux) / sizeof(AuxEntry));
     u64 words[MINIOS_PROC_EXEC_TABLE_WORDS]{};
     usize n = 0;
     words[n++] = argc;
@@ -303,6 +305,10 @@ public:
             }
         }
         if (task.mm->linux_abi) {
+            if (task.pipe_page) {
+                mm::buddy::free_pages(task.pipe_page);
+                task.pipe_page = 0;
+            }
             task.fd_table->close_on_exec();
         }
         if (previous) {

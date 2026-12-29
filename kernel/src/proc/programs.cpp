@@ -11,6 +11,8 @@
 
 extern "C" {
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+extern const u8 _binary_linux_musl_start[];
+extern const u8 _binary_linux_musl_end[];
 extern const u8 _binary_linux_busybox_start[];
 extern const u8 _binary_linux_busybox_end[];
 #endif
@@ -48,6 +50,8 @@ bool write_embedded_bin(const char* vfs_path, const u8* start, const u8* end) {
 void install_user_binaries() {
     fs::mkdir("/bin");
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    const auto musl = write_embedded_bin("/musl", _binary_linux_musl_start, _binary_linux_musl_end);
+    KASSERT(musl, "install Linux exec test");
     const auto installed = write_embedded_bin("/bin/cat", _binary_linux_busybox_start, _binary_linux_busybox_end);
     KASSERT(installed, "install Linux applet");
     const auto grep = fs::link("/bin/cat", "/bin/grep");

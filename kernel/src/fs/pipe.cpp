@@ -1,4 +1,5 @@
 #include <arch/address.hpp>
+#include <arch/csr.hpp>
 #include <fs/pipe.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -18,7 +19,15 @@ constexpr isize MINIOS_FS_PIPE_RETRY_ERROR = -11;
 constexpr isize MINIOS_FS_PIPE_FAULT_ERROR = -14;
 static_assert(MINIOS_FS_PIPE_ATOMIC_BYTES <= MINIOS_FS_PIPE_BUFFER_BYTES);
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+sync::IrqSpinLock g_sample_lock;
+PipeSample g_sample;
+#endif
+
 struct PipeBuf {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    PipeSample sample;
+#endif
     sync::IrqSpinLock lock;
     u8* data = nullptr;
     usize head = 0;
@@ -33,6 +42,14 @@ struct PipeBuf {
     PipeBuf(const PipeBuf&) = delete;
     PipeBuf& operator=(const PipeBuf&) = delete;
     ~PipeBuf() {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        {
+            sync::IrqLockGuard guard(g_sample_lock);
+            if (this->sample.bytes > g_sample.bytes) {
+                g_sample = this->sample;
+            }
+        }
+#endif
         if (this->data) {
             mm::buddy::free_pages(arch::physical_address(this->data), MINIOS_FS_PIPE_PAGE_ORDER);
         }
@@ -44,9 +61,39 @@ struct PipeEnd {
     bool is_write;
 };
 
+template<typename Ready>
+bool wait_for_pipe(PipeBuf& pipe, bool nonblocking, Ready ready) {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    bool recorded = false;
+#endif
+    return sched::wait_for_io(pipe.poll_wq, [&]() {
+        if (nonblocking) {
+            return true;
+        }
+        sync::IrqLockGuard guard(pipe.lock);
+        const auto available = ready();
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        if (!available && !recorded) {
+            ++pipe.sample.blocked;
+            recorded = true;
+        }
+#endif
+        return available;
+    });
+}
 }  // namespace
 
-isize read_pipe(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+PipeSample take_pipe_sample() {
+    sync::IrqLockGuard guard(g_sample_lock);
+    const auto sample = g_sample;
+    g_sample = {};
+    return sample;
+}
+#endif
+
+namespace {
+isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) {
     auto* end = static_cast<PipeEnd*>(f->priv);
     if (!end || end->is_write) {
         return -1;
@@ -60,13 +107,7 @@ isize read_pipe(File* f, void* buf, usize len, vaddr_t address, PipeSink publish
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
     for (;;) {
-        const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
-            sync::IrqLockGuard g(p->lock);
-            if (nonblocking) {
-                return true;
-            }
-            return p->count > 0 || p->writers == 0;
-        });
+        const auto ready = wait_for_pipe(*p, nonblocking, [&]() { return p->count > 0 || p->writers == 0; });
         if (!ready) {
             return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
         }
@@ -82,18 +123,27 @@ isize read_pipe(File* f, void* buf, usize len, vaddr_t address, PipeSink publish
         got = len < p->count ? len : p->count;
         const auto tail_bytes = MINIOS_FS_PIPE_BUFFER_BYTES - p->head;
         const auto first = got < tail_bytes ? got : tail_bytes;
-        memcpy(dst, p->data + p->head, first);
-        if (got > first) {
-            memcpy(dst + first, p->data, got - first);
-        }
-        if (publish && got) {
-            const auto copied = publish(address, dst, got);
+        if (publish) {
+            // 单次只提交连续的前缀。回绕部分留给下次调用，避免复制第二段失败时丢数据。
+            got = first;
+            const auto copied = publish(address, p->data + p->head, got);
             if (!copied) {
                 return MINIOS_FS_PIPE_FAULT_ERROR;
+            }
+        } else {
+            memcpy(dst, p->data + p->head, first);
+            if (got > first) {
+                memcpy(dst + first, p->data, got - first);
             }
         }
         p->head = (p->head + got) % MINIOS_FS_PIPE_BUFFER_BYTES;
         p->count -= got;
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        if (got) {
+            ++p->sample.reads;
+            p->sample.end = arch::read_time();
+        }
+#endif
         break;
     }
     if (got > 0) {
@@ -102,9 +152,8 @@ isize read_pipe(File* f, void* buf, usize len, vaddr_t address, PipeSink publish
     return static_cast<isize>(got);
 }
 
-namespace {
 isize pipe_read(File* file, void* buf, usize len) {
-    return read_pipe(file, buf, len, 0, nullptr);
+    return receive(file, buf, len, 0, nullptr);
 }
 
 isize pipe_write(File* f, const void* buf, usize len) {
@@ -119,11 +168,7 @@ isize pipe_write(File* f, const void* buf, usize len) {
     const auto required = len <= MINIOS_FS_PIPE_ATOMIC_BYTES ? len : 1;
     usize written = 0;
     while (written < len) {
-        const auto ready = sched::wait_for_io(p->poll_wq, [&]() {
-            sync::IrqLockGuard g(p->lock);
-            if (nonblocking) {
-                return true;
-            }
+        const auto ready = wait_for_pipe(*p, nonblocking, [&]() {
             return MINIOS_FS_PIPE_BUFFER_BYTES - p->count >= required || p->readers == 0;
         });
         if (!ready) {
@@ -137,12 +182,24 @@ isize pipe_write(File* f, const void* buf, usize len) {
             if (p->readers == 0) {
                 broken = true;
             } else if (MINIOS_FS_PIPE_BUFFER_BYTES - p->count >= required) {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+                if (!p->sample.writes) {
+                    p->sample.begin = arch::read_time();
+                }
+#endif
                 while (written + chunk < len && p->count < MINIOS_FS_PIPE_BUFFER_BYTES) {
                     p->data[p->tail] = src[written + chunk];
                     p->tail = (p->tail + 1) % MINIOS_FS_PIPE_BUFFER_BYTES;
                     ++p->count;
                     ++chunk;
                 }
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+                ++p->sample.writes;
+                p->sample.bytes += chunk;
+                if (p->count > p->sample.peak) {
+                    p->sample.peak = p->count;
+                }
+#endif
             }
         }
         if (broken) {
@@ -240,6 +297,13 @@ File* attach_end(PipeBuf* pipe, bool is_write) {
     return file;
 }
 }  // namespace
+
+isize read_pipe(File& file, usize len, vaddr_t address, PipeSink publish) {
+    if (file.fops != &MINIOS_FS_PIPE_FILE_OPS || !publish) {
+        return -1;
+    }
+    return receive(&file, nullptr, len, address, publish);
+}
 
 bool create_pipe(File*& out_read, File*& out_write, bool nonblocking) {
     if (&out_read == &out_write) {

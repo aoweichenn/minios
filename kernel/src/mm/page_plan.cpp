@@ -9,7 +9,7 @@ constexpr u64 MINIOS_MM_PLAN_PAGE_MASK = MINIOS_MM_PAGE_SIZE_BYTES - 1;
 // 每个候选区间都已经按页对齐。只从首部划出空间，不会增加剩余区间的数量。
 bool reserve_storage(MemoryMap& available, u64 bytes, Range& storage) {
     for (const auto range : available) {
-        if (range.end - range.start < bytes) {
+        if (range.size_bytes() < bytes) {
             continue;
         }
         storage = {range.start, range.start + bytes};
@@ -60,7 +60,7 @@ PlanError plan_pages(const MemoryLayout& layout, paddr_t kernel_end, PagePlan& p
     }
     for (usize i = 0; i < layout.ram.size(); ++i) {
         const auto range = layout.ram[i];
-        const auto count = (range.end - range.start) >> MINIOS_MM_PAGE_OFFSET_BITS;
+        const auto count = range.size_bytes() >> MINIOS_MM_PAGE_OFFSET_BITS;
         const auto bytes = (count * sizeof(Page) + MINIOS_MM_PLAN_PAGE_MASK) & ~MINIOS_MM_PLAN_PAGE_MASK;
         if (!reserve_storage(plan.available, bytes, plan.storage[i])) {
             return PlanError::MINIOS_MM_PLAN_MISSING_STORAGE;

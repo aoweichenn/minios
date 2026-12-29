@@ -1,7 +1,6 @@
 #include <arch/csr.hpp>
 #include <arch/sbi.hpp>
 #include <arch/timer.hpp>
-#include <lib/kprintf.hpp>
 
 namespace arch::timer {
 
@@ -26,15 +25,10 @@ void init() {
 }
 
 void on_tick() {
-    u64 now = g_ticks + 1;
-    g_ticks = now;
+    g_ticks = g_ticks + 1;
 
     // Rearm the next timer interrupt (also clears pending STIP)
     sbi::set_timer(arch::read_time() + MINIOS_ARCH_TIMER_INTERVAL_CYCLES);
-
-    if (now <= 5) {
-        lib::kprintf("[timer] tick #%lu (time=%lu)\n", now, arch::read_time());
-    }
 }
 
 }  // namespace arch::timer

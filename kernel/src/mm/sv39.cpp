@@ -20,7 +20,6 @@ namespace mm::sv39 {
 namespace {
 
 constexpr i32 MINIOS_MM_SV39_ROOT_LEVEL = 2;
-constexpr i32 MINIOS_MM_SV39_INDEX_BITS = 9;
 constexpr u64 MINIOS_MM_SV39_INDEX_MASK = (1ULL << MINIOS_MM_SV39_INDEX_BITS) - 1;
 constexpr vaddr_t MINIOS_MM_SV39_USER_END = 1ULL << 38;
 constexpr u64 MINIOS_MM_SV39_PCI_WINDOW_BYTES = 16ULL << 20;
@@ -102,7 +101,7 @@ PageTable* create_user_page_table() {
         return nullptr;
     }
     // 根页表低 256 项归进程所有，高 256 项只共享内核映射。
-    for (usize i = 256; i < 512; ++i) {
+    for (usize i = MINIOS_MM_SV39_USER_ENTRIES; i < MINIOS_MM_SV39_TABLE_ENTRIES; ++i) {
         pt->entries[i] = g_kernel_root->entries[i];
     }
     return pt;
@@ -113,21 +112,21 @@ void destroy_user_page_table(PageTable* root) {
         return;
     }
     // Only free top-level entries NOT shared with g_kernel_root
-    for (usize i2 = 0; i2 < 256; ++i2) {
+    for (usize i2 = 0; i2 < MINIOS_MM_SV39_USER_ENTRIES; ++i2) {
         u64 pte2 = root->entries[i2];
         if ((pte2 & MINIOS_MM_PTE_VALID_MASK) == 0) {
             continue;
         }
         if (!pte_is_leaf(pte2)) {
             auto* l1 = arch::direct_ptr<PageTable>(pte_to_pa(pte2));
-            for (usize i1 = 0; i1 < 512; ++i1) {
+            for (usize i1 = 0; i1 < MINIOS_MM_SV39_TABLE_ENTRIES; ++i1) {
                 u64 pte1 = l1->entries[i1];
                 if ((pte1 & MINIOS_MM_PTE_VALID_MASK) == 0) {
                     continue;
                 }
                 if (!pte_is_leaf(pte1)) {
                     auto* l0 = arch::direct_ptr<PageTable>(pte_to_pa(pte1));
-                    for (usize i0 = 0; i0 < 512; ++i0) {
+                    for (usize i0 = 0; i0 < MINIOS_MM_SV39_TABLE_ENTRIES; ++i0) {
                         u64 pte0 = l0->entries[i0];
                         if ((pte0 & MINIOS_MM_PTE_VALID_MASK) && (pte0 & MINIOS_MM_PTE_USER_MASK)) {
                             buddy::put_page(pte_to_pa(pte0));
@@ -226,7 +225,7 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
             u64 offset_mask = (1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + MINIOS_MM_SV39_INDEX_BITS * level)) - 1ULL;
             out_pa = (pte_to_pa(pte) & ~offset_mask) | (va & offset_mask);
             if (out_flags) {
-                *out_flags = pte & 0x3FFULL;
+                *out_flags = pte & MINIOS_MM_PTE_FLAGS_MASK;
             }
             return true;
         }
@@ -236,7 +235,7 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
 }
 
 bool clone_user_cow(PageTable* dst, PageTable* src) {
-    for (usize i2 = 0; i2 < 256; ++i2) {
+    for (usize i2 = 0; i2 < MINIOS_MM_SV39_USER_ENTRIES; ++i2) {
         u64 pte2 = src->entries[i2];
         if ((pte2 & MINIOS_MM_PTE_VALID_MASK) == 0) {
             continue;
@@ -246,14 +245,14 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
         }
 
         auto* src_l1 = arch::direct_ptr<PageTable>(pte_to_pa(pte2));
-        for (usize i1 = 0; i1 < 512; ++i1) {
+        for (usize i1 = 0; i1 < MINIOS_MM_SV39_TABLE_ENTRIES; ++i1) {
             u64 pte1 = src_l1->entries[i1];
             if ((pte1 & MINIOS_MM_PTE_VALID_MASK) == 0 || pte_is_leaf(pte1)) {
                 continue;
             }
 
             auto* src_l0 = arch::direct_ptr<PageTable>(pte_to_pa(pte1));
-            for (usize i0 = 0; i0 < 512; ++i0) {
+            for (usize i0 = 0; i0 < MINIOS_MM_SV39_TABLE_ENTRIES; ++i0) {
                 u64& src_pte = src_l0->entries[i0];
                 if ((src_pte & MINIOS_MM_PTE_VALID_MASK) == 0 || (src_pte & MINIOS_MM_PTE_USER_MASK) == 0) {
                     continue;
@@ -265,7 +264,7 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                 }
 
                 paddr_t page_pa = pte_to_pa(src_pte);
-                u64 flags = src_pte & 0x3FFULL;
+                u64 flags = src_pte & MINIOS_MM_PTE_FLAGS_MASK;
                 vaddr_t va = (static_cast<u64>(i2) << 30) | (static_cast<u64>(i1) << 21) | (static_cast<u64>(i0) << 12);
 
                 buddy::get_page(page_pa);

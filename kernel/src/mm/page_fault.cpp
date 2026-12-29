@@ -91,11 +91,33 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
     }
     auto flags = detail::vma_to_pte_flags(mapping.flags);
     const auto shared = (mapping.flags & MINIOS_MM_VMA_SHARED_MASK) != 0;
+    auto* const pte = sv39::lookup_pte_raw(mm->page_table, va);
+    if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+        // 另一个线程可能已装页，重新使用同一翻译，不重复计费。
+        if (shared && write) {
+            if (sv39::pte_to_pa(*pte) != page->data_pa) {
+                return false;
+            }
+            fs::page_cache::mark_dirty(page);
+            *pte |= sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        }
+        return !write || (*pte & sv39::MINIOS_MM_PTE_WRITE_MASK);
+    }
+    ResidentCharge charge(*mm);
+    if (!charge) {
+        return false;
+    }
     if (!shared && write) {
-        return map_private_copy(mm, va, page->data_pa, flags);
+        const auto copied = map_private_copy(mm, va, page->data_pa, flags);
+        if (copied) {
+            charge.commit();
+        }
+        return copied;
+    }
+    if (!write) {
+        flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
     }
     if (!shared) {
-        flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
         flags |= sv39::MINIOS_MM_PTE_COW_MASK;
     }
     // 页表与缓存各持一份引用，安装失败只退回页表的那一份。
@@ -104,8 +126,8 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
         buddy::put_page(page->data_pa);
         return false;
     }
-    // 可升级的只读映射以后可能通过 mprotect 取得写权限。
-    if (shared && !(mapping.flags & MINIOS_MM_VMA_READONLY_SHARED_MASK)) {
+    charge.commit();
+    if (write) {
         fs::page_cache::mark_dirty(page);
     }
     return true;
@@ -117,22 +139,18 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
     if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
         return false;
     }
-    ResidentCharge charge(*mm);
-    if (!charge) {
-        return false;
-    }
     auto* const page = fs::page_cache::get_page(inode, mapping.page_index);
     if (!page) {
         return false;
     }
     bool installed = false;
     {
+        sync::IrqLockGuard writer(inode->writeback_lock);
         sync::IrqLockGuard guard(mm->lock);
         installed = install_file_page_locked(mm, va, mapping, page, write);
         if (installed) {
             arch::sfence_vma_addr(va);
             ++mm->file_faults;
-            charge.commit();
             vmscan::note_file_fault();
         }
     }
@@ -335,7 +353,9 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
             if (!write) {
                 return false;
             }
-            return resolve_cow_locked(mm, page_va, pte, level);
+            if (!(*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
+                return resolve_cow_locked(mm, page_va, pte, level);
+            }
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
             return map_anonymous_locked(mm, page_va, vma);

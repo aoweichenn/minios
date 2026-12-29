@@ -474,6 +474,40 @@ static void discard_cache_translations(MmStruct* space, const VmArea& area) {
     }
 }
 
+static void protect_alias(MmStruct& space, const VmArea& area, u64 index, paddr_t pa) {
+    if (!(area.flags & MINIOS_MM_VMA_SHARED_MASK) || index < area.vm_pgoff) {
+        return;
+    }
+    const auto offset = index - area.vm_pgoff;
+    if (offset >= ((area.end - area.start) >> MINIOS_MM_PAGE_OFFSET_BITS)) {
+        return;
+    }
+    const auto va = area.start + (offset << MINIOS_MM_PAGE_OFFSET_BITS);
+    auto* const pte = sv39::lookup_pte_raw(space.page_table, va);
+    if (!pte || !(*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+        return;
+    }
+    if (sv39::pte_to_pa(*pte) != pa || !(*pte & sv39::MINIOS_MM_PTE_WRITE_MASK)) {
+        return;
+    }
+    *pte &= ~(sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK);
+    arch::smp::tlb_shootdown_mask(space.cpu_mask, va, MINIOS_MM_PAGE_SIZE_BYTES);
+}
+
+void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa) {
+    sync::IrqLockGuard registry(g_spaces_lock);
+    for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
+        auto* const space = lib::container_of(link, &MmStruct::registry_link);
+        sync::IrqLockGuard guard(space->lock);
+        for (auto* it = space->vmas.next; it != &space->vmas; it = it->next) {
+            const auto* const area = area_of(it);
+            if (area->vm_inode.get() == inode) {
+                protect_alias(*space, *area, page_index, pa);
+            }
+        }
+    }
+}
+
 void unmap_cached_pages(fs::Inode* inode) {
     // 最后一次 inode_put 可在释放 VMA 时触发，此时没有映射，不能重入地址空间锁。
     if (!inode->refcount.load()) {
@@ -658,7 +692,8 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
         auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
         if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
             auto flags = detail::vma_to_pte_flags(prot);
-            if (*pte & sv39::MINIOS_MM_PTE_COW_MASK) {
+            // 共享缓存页首次写入须经缺页处理，私有页则由 COW 处理。
+            if (*pte & (sv39::MINIOS_MM_PTE_COW_MASK | sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
                 flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
             }
             *pte = (*pte &

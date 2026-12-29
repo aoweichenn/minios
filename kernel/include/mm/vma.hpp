@@ -96,6 +96,9 @@ struct MmStruct {
 // 调用方持有 inode 的 io_lock，尚未取得后端锁。按地址空间锁顺序撤销文件缓存翻译。
 // 不分配，扫描活动映射和已安装的页表项。失败的截断可从原缓存重新缺页。
 void unmap_cached_pages(fs::Inode* inode);
+// 调用者持有 inode 写回锁和页引用。遍历所有共享别名，撤销写许可并完成跨核 TLB 刷新。
+// 不分配，耗时与 VMA 和活动处理器数量有关。
+void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa);
 // 仅用于尚未发布的地址空间。按当前 RSS 一次记账，超限时保持原所有权和计数。
 [[nodiscard]] bool bind_memory_group(MmStruct* space, proc::Cgroup* group);
 MmStruct* mm_create();

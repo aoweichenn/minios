@@ -294,6 +294,8 @@ void check_file_mappings() {
             "deep-mm: shared file mmap content mismatch");
 
     // Mutate shared mapping in-place -> VFS read() sees it immediately!
+    const auto stored = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(stored, "first shared store fault");
     arch::direct_ptr<char>(shared_pa)[0] = 'Z';
     char first_byte{};
     rf->offset = 0;
@@ -323,6 +325,18 @@ void check_file_mappings() {
     check_file_split(fmm, rf);
     const auto first_sync = fs::fsync(rf);
     KASSERT(first_sync, "initial mapped sync");
+    const auto writes = fs::page_cache::stats().writebacks;
+    const auto clean = fs::fsync(rf);
+    KASSERT(clean && writes == fs::page_cache::stats().writebacks, "clean shared mapping written twice");
+    const auto reset =
+        mm_mprotect(fmm, shared_va, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(reset, "shared permissions");
+    u64 flags = 0;
+    const auto valid = sv39::translate(fmm->page_table, shared_va, shared_pa, &flags);
+    KASSERT(valid && !(flags & sv39::MINIOS_MM_PTE_WRITE_MASK), "shared mapping bypassed dirty tracking");
+    const auto resident = fmm->rss_pages;
+    const auto resumed = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(resumed && fmm->rss_pages == resident, "repeat store must not allocate");
     arch::direct_ptr<char>(shared_pa)[0] = 'S';
     const auto second_sync = fs::fsync(rf);
     KASSERT(second_sync, "repeat mapped sync");

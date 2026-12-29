@@ -6,6 +6,7 @@
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 
 namespace fs::page_cache {
@@ -41,18 +42,18 @@ bool writeback_page_unlocked(CachedPage* cp) {
         cp->dirty = false;
         --g_dirty_pages;
     }
+    // 安装可写共享映射也经过写回锁。撤销所有已有写权限后，写回期间页内容稳定。
+    if (mm::buddy::pa_to_page(cp->data_pa)->refcount.load() > 1) {
+        mm::protect_cached_page(inode, cp->page_index, cp->data_pa);
+    }
     const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
-    // 可写 PTE 安装后，后续用户写入不会再经过 mark_dirty。保守地保留脏标志直到解除映射。
-    const auto mapped = mm::buddy::pa_to_page(cp->data_pa)->refcount.load() > 1;
-    if (!ok || mapped) {
+    if (!ok) {
         if (!cp->invalidated && !cp->dirty) {
             cp->dirty = true;
             ++g_dirty_pages;
         }
-    }
-    if (!ok) {
         return false;
     }
     ++g_writebacks;

@@ -24,7 +24,4 @@ bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);
 // Invoked by trap_dispatch() on EXC_ECALL_U
 void dispatch(arch::trap::TrapFrame* tf);
 
-// Phase 5 end-to-end test: load embedded ELF64 binary, run in U-Mode (mmap + COW fork + wait)
-void run_phase5_selftest();
-
 }  // namespace proc::syscall

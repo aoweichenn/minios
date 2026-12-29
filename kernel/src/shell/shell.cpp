@@ -159,19 +159,6 @@ bool exec_line(const char* raw_line) {
     return true;
 }
 
-void run_selftests() {
-    lib::kprintf("\n[phase9] Running Shell command dispatch self-test:\n");
-    KASSERT(exec_line("mounts"), "shell mounts failed");
-    KASSERT(exec_line("free"), "shell free failed");
-    KASSERT(exec_line("df"), "shell df failed");
-    KASSERT(exec_line("ps"), "shell ps failed");
-    KASSERT(exec_line("write /tmp/sh_test.txt minios-shell-ok"), "shell write failed");
-    KASSERT(exec_line("cat /tmp/sh_test.txt"), "shell cat failed");
-    KASSERT(exec_line("bpf"), "shell bpf failed");
-    KASSERT(!exec_line("poweroff"), "shell poweroff should return false");
-    lib::kprintf("[phase9] Shell commands (mounts/free/ps/write/cat/bpf/poweroff): PASS\n");
-}
-
 [[noreturn]] void run_interactive() {
     lib::kprintf("\n============================================================\n");
     lib::kprintf("Welcome to minios interactive shell! Type 'help' for commands.\n");

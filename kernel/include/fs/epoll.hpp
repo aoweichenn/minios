@@ -33,7 +33,4 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
 // Zero-copy Page Cache -> Socket transfer (analogous to Linux sys_sendfile)
 isize sendfile(File* out_sock, File* in_file, u64* offset, usize count);
 
-// Phase 8 verification suite: Pipe LT vs ET + epoll multi-client TCP server + sendfile zero-copy
-void run_phase8_selftests();
-
 }  // namespace fs

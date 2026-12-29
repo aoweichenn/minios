@@ -19,7 +19,7 @@ def main():
             create_disk(disk)
         result = subprocess.run(qemu_command(kernel, disk), capture_output=True, timeout=45)
     output = (result.stdout + result.stderr).decode(errors="replace")
-    forbidden = ("[KERNEL PANIC]", "[phase1]", "[phase3]", "[phase4]", "[phase5]", "[phase6]",
+    forbidden = ("[KERNEL PANIC]", "[timer] tick #", "[phase1]", "[phase3]", "[phase4]", "[phase5]", "[phase6]",
                  "[phase7]", "[phase8]", "[phase9]", "[deep-mm]", "[abi] begin", ": PASS")
     required = ("[mm] Sv39 paging enabled", "Startup probes disabled. Shutting down via OpenSBI")
     unexpected = [marker for marker in forbidden if marker in output]

@@ -50,8 +50,9 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     const auto elapsed = arch::read_time() - begin;
     const auto lookup = net::take_lookup_sample();
-    if (lookup.packets) {
-        lib::kprintf("[socket-perf] %s packets=%lu probes=%lu\n", name, lookup.packets, lookup.probes);
+    if (lookup.searches) {
+        lib::kprintf("[socket-perf] %s searches=%lu probes=%lu contended=%lu buckets=%lu bytes=%lu\n", name,
+                     lookup.searches, lookup.probes, lookup.contended, lookup.buckets, lookup.bytes);
     }
     const auto sample = fs::take_pipe_sample();
     const auto ticks = sample.end > sample.begin ? sample.end - sample.begin : 0;
@@ -94,7 +95,8 @@ void check_linux_abi() {
     execute("echo", _binary_linux_busybox_start, _binary_linux_busybox_end, echo, 0);
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
-    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes", "faults", "short", "bulk", "records", "http"};
+    constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{"pipes",   "faults", "short", "bulk",
+                                                         "records", "http",   "routes"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);

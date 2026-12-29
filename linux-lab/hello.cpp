@@ -332,6 +332,9 @@ int main(int32_t argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "exit-group")) {
         return check_group_exit();
     }
+    if (argc == 2 && !strcmp(argv[1], "routes")) {
+        return http_tests::routes();
+    }
     if (argc == 2 && !strcmp(argv[1], "http")) {
         return http_tests::run();
     }

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""交替启动两种套接字索引。时间只用于比较，正确性和查找工作量作为验收门槛。"""
+
+import argparse
+import os
+import re
+import statistics
+import subprocess
+from pathlib import Path
+
+
+def sample(text, tag, case):
+    prefix = f"[{tag}] {case} "
+    rows = [line for line in text.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise RuntimeError(f"缺失或重复的样本 {prefix}")
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", rows[0])}
+
+
+def boot(root, backend, cpus, run):
+    kernel = root / backend / "linux/kernel.elf"
+    log = root / f"{backend}-{cpus}-{run}.log"
+    command = [os.environ.get("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
+               "-nographic", "-smp", str(cpus), "-m", "128M", "-kernel", kernel]
+    with log.open("wb") as output:
+        subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=60, check=True)
+    text = log.read_text(errors="replace")
+    if f"Online CPUs: {cpus} / {cpus} " not in text or "self-checks PASSED!" not in text:
+        raise RuntimeError(f"启动或自检失败，见 {log}")
+    for case in ("routes", "http"):
+        if f"[abi] begin {case}\n{case}-ok\n[abi] exit 0\n" not in text:
+            raise RuntimeError(f"{case} 输出不匹配，见 {log}")
+    index = sample(text, "socket-perf", "routes")
+    expected = 1 if backend == "serial" else 128
+    if index["buckets"] != expected or index["searches"] != 256 + 8 * 1024:
+        raise RuntimeError(f"索引配置或查找次数异常 {index}，见 {log}")
+    # QEMU virt 时间基准为 10 MHz。总时间包含进程创建、端口绑定、校验和退出。
+    return {**index, **{case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
+                       for case in ("routes", "http", "bulk")}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--rounds", type=int, default=5)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("至少需要一轮")
+    for cpus in (1, 4, 8):
+        samples = {"serial": [], "sharded": []}
+        for run in range(args.rounds + 1):
+            order = list(samples)
+            if run % 2:
+                order.reverse()
+            for backend in order:
+                result = boot(args.root, backend, cpus, run)
+                if run:
+                    samples[backend].append(result)
+        for name, rows in samples.items():
+            medians = {key: statistics.median(row[key] for row in rows) for key in rows[0]}
+            print(f"[scale] {cpus} CPUs {name} {medians}", flush=True)
+        for before, after in zip(samples["serial"], samples["sharded"]):
+            if not 8192 <= after["probes"] < before["probes"] // 10:
+                raise RuntimeError(f"分桶查找工作量异常 {before} {after}")
+
+
+if __name__ == "__main__":
+    main()

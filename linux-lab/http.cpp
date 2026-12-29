@@ -178,7 +178,84 @@ bool datagram() {
     }
     return len == sizeof(address) && address.sin_port == port;
 }
+constexpr size_t MINIOS_LAB_ROUTES_WORKER_COUNT = 8;
+constexpr uint32_t MINIOS_LAB_ROUTES_PACKET_COUNT = 1024;
+constexpr size_t MINIOS_LAB_ROUTES_SOCKET_COUNT = 256;
+struct Route {
+    int32_t fd;
+    sockaddr_in address;
+};
+
+int32_t exercise(Route route, int32_t gate) {
+    char start = 0;
+    const auto opened = read(gate, &start, 1);
+    if (opened != 1) {
+        return 1;
+    }
+    auto* const target = reinterpret_cast<sockaddr*>(&route.address);
+    for (uint32_t seq = 0; seq < MINIOS_LAB_ROUTES_PACKET_COUNT; ++seq) {
+        const auto sent = sendto(route.fd, &seq, sizeof(seq), 0, target, sizeof(route.address));
+        if (sent != sizeof(seq)) {
+            return 2;
+        }
+        uint32_t value = 0;
+        const auto bytes = recv(route.fd, &value, sizeof(value), MSG_DONTWAIT);
+        if (bytes != sizeof(value) || value != seq) {
+            return 3;
+        }
+    }
+    return 0;
+}
 }  // namespace
+
+int32_t routes() {
+    static Route receivers[MINIOS_LAB_ROUTES_SOCKET_COUNT]{};
+    for (auto& receiver : receivers) {
+        receiver.fd = socket(AF_INET, SOCK_DGRAM, 0);
+        const auto bound = bind_local(receiver.fd, receiver.address);
+        if (!bound) {
+            return 1;
+        }
+    }
+    int32_t gate[2]{};
+    const auto created = pipe(gate);
+    if (created) {
+        return 2;
+    }
+    pid_t workers[MINIOS_LAB_ROUTES_WORKER_COUNT];
+    size_t i = 0;
+    for (auto& worker : workers) {
+        worker = fork();
+        if (worker < 0) {
+            return 3;
+        }
+        if (!worker) {
+            close(gate[1]);
+            _exit(exercise(receivers[i], gate[0]));
+        }
+        ++i;
+    }
+    close(gate[0]);
+    char bytes[MINIOS_LAB_ROUTES_WORKER_COUNT]{};
+    const auto released = write(gate[1], bytes, sizeof(bytes));
+    close(gate[1]);
+    if (released != sizeof(bytes)) {
+        return 4;
+    }
+    for (const auto pid : workers) {
+        int32_t status = 0;
+        const auto reaped = waitpid(pid, &status, 0);
+        if (reaped != pid || status) {
+            return 5;
+        }
+    }
+    for (const auto& receiver : receivers) {
+        close(receiver.fd);
+    }
+    constexpr char MINIOS_LAB_ROUTES_SUCCESS_LINE[] = "routes-ok\n";
+    const auto written = write(STDOUT_FILENO, MINIOS_LAB_ROUTES_SUCCESS_LINE, strlen(MINIOS_LAB_ROUTES_SUCCESS_LINE));
+    return written == static_cast<ssize_t>(strlen(MINIOS_LAB_ROUTES_SUCCESS_LINE)) ? 0 : 6;
+}
 
 int32_t run() {
     constexpr size_t MINIOS_LAB_HTTP_BACKGROUND_SOCKETS = 128;

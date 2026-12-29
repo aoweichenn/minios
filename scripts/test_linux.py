@@ -27,6 +27,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("bulk", "/musl bulk", "bulk-ok", 0),
     ("records", "/musl records", "records-ok", 0),
     ("http", "/musl http", "http-ok", 0),
+    ("routes", "/musl routes", "routes-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c 'exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && test ! -s /tmp/err && /bin/cat /tmp/count'", "2", 0),
 )

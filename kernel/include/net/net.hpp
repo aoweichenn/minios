@@ -61,8 +61,11 @@ fs::File* sock_accept(fs::File* listen_file, SockAddr* out_peer = nullptr);
 // file 由调用线程持有。套接字地址按主机字节序返回，读取快照不分配。
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
 struct LookupSample {
-    u64 packets;
+    u64 searches;
     u64 probes;
+    u64 contended;
+    usize buckets;
+    usize bytes;
 };
 LookupSample take_lookup_sample();
 #endif

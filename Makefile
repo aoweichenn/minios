@@ -404,6 +404,10 @@ $(BUILD_DIR)/linux_raw.elf: linux-lab/smoke.S Makefile
 	$(CXX) $(TARGET_FLAGS) -nostdlib -static -fuse-ld=lld -Wl,-e,_start $< -o $@
 
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_raw.elf
+ifeq ($(SERIAL_INDEX),1)
+CXXFLAGS += -DMINIOS_NET_INDEX_SERIAL_ENABLED
+endif
+
 ifeq ($(LINUX_TEST),1)
 CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
@@ -417,3 +421,10 @@ prepare-linux:
 
 test-linux:
 	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"
+
+SCALE_ROUNDS ?= 5
+.PHONY: test-scale
+test-scale:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/serial" SERIAL_INDEX=1 test-linux
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/sharded" SERIAL_INDEX=0 test-linux
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_scale.py "$(BUILD_DIR)/scale" --rounds "$(SCALE_ROUNDS)"

@@ -12,6 +12,7 @@
 #include <net/detail/transport.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
+#include <sync/intrusive_index.hpp>
 #include <sync/spinlock.hpp>
 
 namespace net {
@@ -171,6 +172,7 @@ struct Socket {
     sched::WaitQueueHead poll_wq;
     lib::Atomic<i32> refcnt{1};  // Linux sock_hold() / sock_put() lifetime guard
     lib::ListHead table_link{};
+    lib::ListHead route_link{};
 
     void init_fields(i32 t) {
         this->type = t;
@@ -207,9 +209,28 @@ struct Socket {
 
 sync::IrqSpinLock g_sock_table_lock;
 lib::ListHead g_sockets{};
-#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
-LookupSample g_lookup;
+// 主动端和监听端按本地端口查找。被动子连接加入远端端口，防止同一服务的连接挤入同一桶。
+struct Routes {
+#ifdef MINIOS_NET_INDEX_SERIAL_ENABLED
+    static constexpr usize MINIOS_SYNC_INDEX_BUCKET_COUNT = 1;
+#else
+    static constexpr usize MINIOS_SYNC_INDEX_BUCKET_COUNT = 128;
 #endif
+    static usize local(u16 port) { return static_cast<usize>(port) * 2; }
+    static usize child(u16 port, u16 peer) { return local(port ^ peer) + 1; }
+    static usize key(const Socket& socket) {
+        if (socket.accepted_child) {
+            return child(socket.local.port, socket.peer.port);
+        }
+        return local(socket.local.port);
+    }
+};
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+constexpr bool MINIOS_NET_INDEX_MEASURE_ENABLED = true;
+#else
+constexpr bool MINIOS_NET_INDEX_MEASURE_ENABLED = false;
+#endif
+constinit sync::IntrusiveIndex<Socket, &Socket::route_link, Routes, MINIOS_NET_INDEX_MEASURE_ENABLED> g_routes;
 u16 g_ephemeral_port = MINIOS_NET_SOCKET_EPHEMERAL_START;  // guarded by g_sock_table_lock
 
 // Global TCP reliability telemetry
@@ -232,26 +253,22 @@ bool matches_address(const Socket& s, u32 ip, u16 port) {
 
 // The table lock serializes all address reservations, including automatic binds.
 bool port_busy_locked(const Socket& socket, SockAddr addr) {
-    for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
-        auto* const other = lib::container_of(node, &Socket::table_link);
-        if (other->network != socket.network) {
-            continue;
-        }
-        if (other == &socket || other->type != socket.type) {
-            continue;
-        }
-        sync::IrqLockGuard guard(other->lock);
-        if (other->accepted_child || other->detached) {
-            continue;
-        }
-        if (!other->bound || other->local.port != addr.port) {
-            continue;
-        }
-        if (!addr.ip || matches_address(*other, addr.ip, addr.port)) {
-            return true;
-        }
-    }
-    return false;
+    return g_routes.find(
+        Routes::local(addr.port),
+        [&](Socket& other) {
+            if (other.network != socket.network || other.type != socket.type) {
+                return false;
+            }
+            if (other.accepted_child || other.local.port != addr.port) {
+                return false;
+            }
+            sync::IrqLockGuard guard(other.lock);
+            if (other.detached) {
+                return false;
+            }
+            return !addr.ip || matches_address(other, addr.ip, addr.port);
+        },
+        [](Socket&) {});
 }
 
 bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
@@ -262,7 +279,6 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
         }
     }
     sync::IrqLockGuard table(g_sock_table_lock);
-    sync::IrqLockGuard guard(socket.lock);
     if (socket.bound) {
         return automatic;
     }
@@ -290,14 +306,25 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
             return false;
         }
     }
-    socket.local = addr;
-    socket.bound = true;
+    {
+        sync::IrqLockGuard guard(socket.lock);
+        socket.local = addr;
+        socket.bound = true;
+    }
+    g_routes.insert(socket);
     return true;
 }
 
 bool bind_for_peer(Socket& socket, u32 peer) {
     if (socket.network.get() && (peer >> 24) != 127) {
         return false;
+    }
+    // 首次绑定后本地地址保持不变。已绑定的 UDP 发送不再进入端口分配器。
+    {
+        sync::IrqLockGuard guard(socket.lock);
+        if (socket.bound) {
+            return true;
+        }
     }
     const auto loopback = (peer >> 24) == 127 || peer == MINIOS_NET_IPV4_LOCAL_ADDR;
     return bind_local(socket, SockAddr{loopback ? MINIOS_NET_IPV4_LOOPBACK_ADDR : MINIOS_NET_IPV4_LOCAL_ADDR, 0}, true);
@@ -380,21 +407,29 @@ void sock_put(Socket* s) {
 
 void unregister_socket(Socket* s) {
     sync::IrqLockGuard guard(g_sock_table_lock);
+    if (s->bound) {
+        g_routes.erase(*s);
+    }
     s->table_link.unlink();
 }
 
 // 同时发布到全局查找表和监听队列。先取表锁，顺序与定时器扫描相同。
 bool enqueue_child(Socket* listener, Socket* child) {
     sync::IrqLockGuard table_guard(g_sock_table_lock);
-    sync::IrqLockGuard guard(listener->lock);
-    if (listener->table_link.empty() || listener->accept.count >= listener->accept.backlog) {
-        return false;
+    {
+        sync::IrqLockGuard guard(listener->lock);
+        if (listener->table_link.empty() || listener->accept.count >= listener->accept.backlog) {
+            return false;
+        }
+        g_sockets.push_back(&child->table_link);
+        sock_get(listener);
+        child->listener = listener;
+        listener->accept.pending.push_back(&child->accept_link);
+        ++listener->accept.count;
     }
-    g_sockets.push_back(&child->table_link);
-    sock_get(listener);
-    child->listener = listener;
-    listener->accept.pending.push_back(&child->accept_link);
-    ++listener->accept.count;
+    if (child->bound) {
+        g_routes.insert(*child);
+    }
     return true;
 }
 
@@ -805,25 +840,20 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb) {
     skb->dst_port = dport;
 
     Socket* target = nullptr;
-    {
-        sync::IrqLockGuard g(g_sock_table_lock);
-        for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
-            auto* const s = lib::container_of(node, &Socket::table_link);
-            if (s->network != skb->network) {
-                continue;
+    const auto found = g_routes.find(
+        Routes::local(dport),
+        [&](Socket& s) {
+            if (s.network != skb->network || s.type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
+                return false;
             }
-            if (s->type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
-                continue;
-            }
-            if (matches_address(*s, dst_ip, dport)) {
-                target = s;
-                sock_get(target);
-                break;
-            }
-        }
-    }
+            return matches_address(s, dst_ip, dport);
+        },
+        [&](Socket& s) {
+            sock_get(&s);
+            target = &s;
+        });
 
-    if (!target) {
+    if (!found) {
         SkBuff::free(skb);
         return;
     }
@@ -910,51 +940,43 @@ bool decode_segment(u32 src_ip, u32 dst_ip, SkBuff* skb, IncomingSegment& segmen
     segment = {src_ip, sport, dport, seq, ack, flags, win};
     return true;
 }
-// 查表时已持有一个引用，离开全局锁后由调用者归还。
+// 命中时在桶锁内固定引用，释放桶锁以后才发送回复或唤醒等待者。
 ConnectionMatch match_connection(const IncomingSegment& segment, u32 dst_ip, const NetworkRef& network) {
-    const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
-    Socket* exact = nullptr;
-    Socket* listener = nullptr;
-    {
-        sync::IrqLockGuard g(g_sock_table_lock);
-#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
-        ++g_lookup.packets;
-#endif
-        for (auto* node = g_sockets.next; node != &g_sockets; node = node->next) {
-#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
-            ++g_lookup.probes;
-#endif
-            auto* const s = lib::container_of(node, &Socket::table_link);
-            if (s->network != network) {
-                continue;
-            }
-            if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
-                continue;
-            }
-            if (!matches_address(*s, dst_ip, dport)) {
-                continue;
-            }
-            sync::IrqLockGuard guard(s->lock);
-            if (s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSED_STATE) {
-                continue;
-            }
-            const auto matches_peer = s->peer.port == sport && s->peer.ip == src_ip;
-            if (matches_peer && s->tcp_state != TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
-                exact = s;
-                sock_get(exact);
-                break;
-            }
-            if (s->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE && !listener) {
-                listener = s;
-            }
+    ConnectionMatch result{};
+    const auto select = [&](Socket& s) {
+        sock_get(&s);
+        result.socket = &s;
+    };
+    const auto matches = [&](Socket& s, bool child) {
+        if (s.network != network || s.type != MINIOS_NET_SOCKET_STREAM_TYPE) {
+            return false;
         }
-        if (!exact && listener) {
-            sock_get(listener);
+        if (s.accepted_child != child || !matches_address(s, dst_ip, segment.dport)) {
+            return false;
         }
+        sync::IrqLockGuard guard(s.lock);
+        if (s.tcp_state == TcpState::MINIOS_NET_TCP_CLOSED_STATE) {
+            return false;
+        }
+        if (s.tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE) {
+            return true;
+        }
+        return s.peer.port == segment.sport && s.peer.ip == segment.source;
+    };
+    const auto found =
+        g_routes.find(Routes::child(segment.dport, segment.sport), [&](Socket& s) { return matches(s, true); }, select);
+    if (!found) {
+        const auto bound =
+            g_routes.find(Routes::local(segment.dport), [&](Socket& s) { return matches(s, false); }, select);
+        if (!bound) {
+            return {};
+        }
+        sync::IrqLockGuard guard(result.socket->lock);
+        result.passive = result.socket->tcp_state == TcpState::MINIOS_NET_TCP_LISTEN_STATE;
     }
-
-    return {exact ? exact : listener, !exact};
+    return result;
 }
+
 void accept_syn(Socket* listener, const IncomingSegment& segment) {
     const auto [src_ip, sport, dport, seq, ack, flags, win] = segment;
     constexpr u8 MINIOS_NET_TCP_OPEN_FLAGS = MINIOS_NET_TCP_SYN_MASK | MINIOS_NET_TCP_ACK_MASK;
@@ -1263,6 +1285,8 @@ void tcp_timer_tick() {
             if (s->detached) {
                 const auto expired = now - s->close_tick >= MINIOS_NET_TCP_CLOSE_TIMEOUT_TICKS;
                 if (expired || s->tcp_state == TcpState::MINIOS_NET_TCP_CLOSED_STATE) {
+                    // 退休列表仍持有引用。桶锁在 socket 锁外获取。
+                    s->tcp_state = TcpState::MINIOS_NET_TCP_CLOSED_STATE;
                     s->table_link.unlink();
                     retired.push_back(&s->table_link);
                     continue;
@@ -1325,6 +1349,7 @@ void tcp_timer_tick() {
     }
     while (!retired.empty()) {
         auto* const socket = lib::container_of(retired.pop_front(), &Socket::table_link);
+        g_routes.erase(*socket);
         sock_put(socket);
     }
 
@@ -1431,10 +1456,8 @@ bool sock_listen(fs::File* sock_file, i32 backlog) {
 
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
 LookupSample take_lookup_sample() {
-    sync::IrqLockGuard guard(g_sock_table_lock);
-    const auto sample = g_lookup;
-    g_lookup = {};
-    return sample;
+    const auto stats = g_routes.take_sample();
+    return {stats.searches, stats.probes, stats.contended, Routes::MINIOS_SYNC_INDEX_BUCKET_COUNT, sizeof(g_routes)};
 }
 #endif
 

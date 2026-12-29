@@ -22,7 +22,7 @@ BUILD_DIR ?= build
 # 单独的输出目录避免在切换自测配置时复用旧目标文件。
 BOOT_TESTS ?= 1
 ifeq ($(BOOT_TESTS),0)
-override BUILD_DIR := $(if $(filter %/no-boot-tests,$(BUILD_DIR)),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
+override BUILD_DIR := $(if $(findstring /no-boot-tests/,$(BUILD_DIR)/),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
 else ifneq ($(BOOT_TESTS),1)
 $(error BOOT_TESTS must be 0 or 1)
 endif
@@ -135,7 +135,7 @@ test-all: test-dtb build check-layers check-headers check-contracts check-consta
 
 .PHONY: test-boot
 test-boot:
-	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke
+	$(MAKE) --no-print-directory build BOOT_TESTS=0 INTERACTIVE=0 BUILD_DIR=$(BUILD_DIR)/smoke/no-boot-tests
 	@QEMU="$(QEMU)" $(PYTHON) scripts/check_boot.py "$(BUILD_DIR)/smoke/no-boot-tests/kernel.elf"
 
 .PHONY: test-dtb

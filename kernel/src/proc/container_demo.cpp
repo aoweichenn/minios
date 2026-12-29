@@ -30,13 +30,15 @@ bool check_limits(Cgroup& group) {
     }
     const auto over = group.try_charge_memory(group.memory_max_pages);
     group.uncharge_memory(MINIOS_PROC_CONTAINER_PROBE_PAGES);
-    if (over) {
+    if (over != (group.memory_max_pages == 0)) {
         return false;
     }
-    if (!group.account_cpu(MINIOS_PROC_CONTAINER_PROBE_TICKS)) {
+    const auto allowed = group.account_cpu(MINIOS_PROC_CONTAINER_PROBE_TICKS);
+    if (!allowed) {
         return false;
     }
-    return !group.account_cpu(group.cpu_quota_ticks);
+    const auto within_budget = group.account_cpu(group.cpu_quota_ticks);
+    return within_budget == (group.cpu_quota_ticks == 0);
 }
 
 bool write_probe(const char* path) {

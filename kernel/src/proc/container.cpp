@@ -125,6 +125,7 @@ usize format_proc_cgroups(char* buf, usize cap) {
     sync::IrqLockGuard g(g_ct_lock);
     for (usize i = 0; i < g_num_cgroups && pos < cap; ++i) {
         Cgroup* cg = g_cgroups[i];
+        sync::IrqLockGuard group_guard(cg->lock);
         pos += lib::ksnprintf(buf + pos, cap - pos, "%-12s  %4lu / %-8lu  %7lu  %6lu / %-6lu  %9lu  %5u\n", cg->name,
                               cg->memory_current_pages, cg->memory_max_pages, cg->memory_oom_rejects,
                               cg->cpu_used_ticks, cg->cpu_quota_ticks, cg->cpu_throttles, cg->nr_tasks);

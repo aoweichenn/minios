@@ -8,6 +8,9 @@ using namespace ::proc;
 using namespace ::proc::container;
 
 void check_containers() {
+    const auto mem = run_container_demo("qa-mem", 0, 20, true);
+    const auto cpu = run_container_demo("qa-cpu", 16, 0, true);
+    KASSERT(mem && cpu, "unlimited cgroup rejected");
     Cgroup group{};
     group.memory_max_pages = UINT64_MAX;
     const auto initial = group.try_charge_memory(1);

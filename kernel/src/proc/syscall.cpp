@@ -23,11 +23,9 @@ i64 write_console(vaddr_t address, usize length) {
         const auto bytes = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
         const auto copied = copy_from_user(chunk, address + sent, bytes);
         if (!copied) {
-            return MINIOS_PROC_CALL_FAILED_RESULT;
+            return sent ? static_cast<i64>(sent) : MINIOS_PROC_CALL_FAILED_RESULT;
         }
-        for (usize i = 0; i < bytes; ++i) {
-            drivers::uart::putc(chunk[i]);
-        }
+        lib::console_write(chunk, bytes);
         sent += bytes;
     }
     return static_cast<i64>(sent);

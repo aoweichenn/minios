@@ -25,9 +25,10 @@ u64 g_readahead_pages = 0;
 
 bool writeback_page_unlocked(CachedPage* cp) {
     auto* const inode = cp->inode;
+    sync::IrqLockGuard writer(inode->writeback_lock);
     {
         sync::IrqLockGuard guard(g_pc_lock);
-        if (cp->writing) {
+        if (cp->writing || cp->invalidated) {
             return false;
         }
         if (!cp->dirty) {
@@ -54,6 +55,18 @@ bool writeback_page_unlocked(CachedPage* cp) {
     return true;
 }
 
+// 最后一次 put 可能正在等待页缓存锁。仅当仍有外部引用时才能固定对象。
+bool pin_cached_inode(Inode* inode) {
+    auto refs = inode->refcount.load();
+    while (refs && refs < UINT32_MAX) {
+        const auto pinned = inode->refcount.compare_exchange_weak(refs, refs + 1);
+        if (pinned) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 锁内固定候选页，锁外写回。失败、重新变脏或重新被引用时保留缓存。
 bool evict_one(usize target) {
     CachedPage* page = nullptr;
@@ -65,6 +78,10 @@ bool evict_one(usize target) {
         for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
             auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
             if (candidate->refcount == 0) {
+                const auto pinned = pin_cached_inode(candidate->inode);
+                if (!pinned) {
+                    continue;
+                }
                 page = candidate;
                 ++page->refcount;
                 break;
@@ -89,7 +106,9 @@ bool evict_one(usize target) {
             evicted = true;
         }
     }
+    auto* const inode = page->inode;
     release_page(page);
+    inode_put_ref(inode);
     return evicted;
 }
 
@@ -112,8 +131,10 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
         return nullptr;
     }
 
+    u64 generation{};
     {
         sync::IrqLockGuard g(g_pc_lock);
+        generation = inode->cache_generation;
         for (lib::ListHead* cur = inode->cached_pages.next; cur != &inode->cached_pages; cur = cur->next) {
             CachedPage* cp = lib::container_of(cur, &CachedPage::inode_link);
             if (cp->page_index == page_index) {
@@ -160,6 +181,12 @@ CachedPage* get_page(Inode* inode, u64 page_index) {
         shrink_lru(g_max_pages - 1);
     }
     const auto irq = g_pc_lock.lock_irqsave();
+    if (generation != inode->cache_generation) {
+        g_pc_lock.unlock_irqrestore(irq);
+        mm::buddy::free_page(pa);
+        delete cp;
+        return nullptr;
+    }
     // 从磁盘读入期间另一个核可能已发布同一页。
     for (auto* it = inode->cached_pages.next; it != &inode->cached_pages; it = it->next) {
         auto* const current = lib::container_of(it, &CachedPage::inode_link);
@@ -251,6 +278,7 @@ void invalidate_inode(Inode* inode) {
         return;
     }
     sync::IrqLockGuard g(g_pc_lock);
+    ++inode->cache_generation;
     while (!inode->cached_pages.empty()) {
         lib::ListHead* node = inode->cached_pages.pop_front();
         CachedPage* cp = lib::container_of(node, &CachedPage::inode_link);

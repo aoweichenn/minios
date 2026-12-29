@@ -29,6 +29,8 @@ bool create_snapshot(const char* snap_name);
 bool reflink(const char* src_name, const char* dst_name);
 
 // Atomic 1-click rollback of /cow live root to a previously taken snapshot
+// 回滚后句柄继续按原 inode 编号访问当前根。编号已消失时读写返回 -1，
+// 即使同名文件被重新创建也不会改指向。
 bool rollback_snapshot(const char* snap_name);
 
 // Read a file directly from a read-only snapshot (without mutating live root)

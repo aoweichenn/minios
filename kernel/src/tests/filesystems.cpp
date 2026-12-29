@@ -1,3 +1,4 @@
+#include <abi/limits.hpp>
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
@@ -7,11 +8,14 @@
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
+#include <proc/detail/calls.hpp>
+#include <sched/task.hpp>
 #include <tests/boot.hpp>
 
 namespace tests {
@@ -106,7 +110,8 @@ static void test_tmpfs_limits() {
     file->offset = MINIOS_FS_TEST_PAGE_COUNT * mm::MINIOS_MM_PAGE_SIZE_BYTES;
     KASSERT(read(file, &got, 1) == 1, "文件空洞未填零");
     KASSERT(got == 0, "文件空洞未填零");
-    file->inode->iops->truncate(file->inode, 0);
+    const auto truncated = file->inode->iops->truncate(file->inode, 0);
+    KASSERT(truncated, "tmpfs truncate failed");
     close(file);
     KASSERT(unlink(MINIOS_FS_TEST_FILE_PATH), "删除临时文件失败");
     lib::kprintf("[limits] tmpfs sparse 1 GiB + sync: PASS\n");
@@ -335,7 +340,10 @@ void test_open_unlink() {
     KASSERT(bytes == 1 && value == MINIOS_FS_TEST_DISK_BYTE, "旧句柄无法读回磁盘内容");
     write_disk_byte(held, 1);
     const auto old_number = held->inode->ino;
+    // 最后一次 close 没有返回值。第一次回收读盘失败后，下次创建应重试。
+    drivers::virtio_blk::fail_read_once(1);
     close(held);
+    drivers::virtio_blk::fail_read_once(0);
     constexpr char MINIOS_FS_TEST_RELEASE_PATH[] = "/mnt/check_released";
     auto* const reused = open(MINIOS_FS_TEST_RELEASE_PATH, MINIOS_FS_TEST_NEW_FLAGS);
     KASSERT(reused, "最后关闭后创建文件失败");
@@ -431,6 +439,180 @@ void test_growth_rollback() {
     remove_fixture(MINIOS_FS_TEST_GROW_DIR);
 }
 
+}  // namespace
+
+namespace {
+constexpr u32 MINIOS_FS_RESIZE_CREATE_FLAGS = MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
+constexpr u32 MINIOS_FS_RESIZE_TRUNCATE_FLAGS = MINIOS_FS_OPEN_TRUNCATE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
+constexpr char MINIOS_FS_RESIZE_ORIGINAL_TEXT[] = "AAA";
+constexpr char MINIOS_FS_RESIZE_OVERWRITE_TEXT[] = "B";
+constexpr usize MINIOS_FS_RESIZE_RESULT_BYTES = 8;
+constexpr i32 MINIOS_FS_RESIZE_FIRST_FD = 3;
+using TestFile = lib::ScopedOwner<File, close>;
+
+void expect_text(File* file, const char* expected, usize size) {
+    file->offset = 0;
+    char text[MINIOS_FS_RESIZE_RESULT_BYTES]{};
+    const auto got = read(file, text, sizeof(text));
+    KASSERT(got == static_cast<isize>(size), "unexpected length");
+    KASSERT(memcmp(text, expected, size) == 0, "unexpected content");
+}
+
+void write_fixture_text(File* file, const char* text) {
+    const auto count = write(file, text, strlen(text));
+    KASSERT(count == static_cast<isize>(strlen(text)), "review fixture write");
+}
+
+void test_resize_overlay() {
+    constexpr char MINIOS_FS_RESIZE_OVERLAY_PATH[] = "/overlay/review";
+    TestFile file(open(MINIOS_FS_RESIZE_OVERLAY_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS | MINIOS_FS_OPEN_TRUNCATE_MASK));
+    KASSERT(file, "overlay fixture");
+    write_fixture_text(file.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT);
+    file->offset = 0;
+    write_fixture_text(file.get(), MINIOS_FS_RESIZE_OVERWRITE_TEXT);
+    expect_text(file.get(), "BAA", strlen("BAA"));
+}
+
+void test_resize_cow() {
+    constexpr char MINIOS_FS_RESIZE_COW_PATH[] = "/cow/review";
+    {
+        TestFile file(open(MINIOS_FS_RESIZE_COW_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(file, "cow fixture");
+        write_fixture_text(file.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT);
+    }
+    TestFile file(open(MINIOS_FS_RESIZE_COW_PATH, MINIOS_FS_RESIZE_TRUNCATE_FLAGS));
+    KASSERT(file, "cow reopen");
+    KASSERT(file->inode->size == 0, "cow size");
+    write_fixture_text(file.get(), MINIOS_FS_RESIZE_OVERWRITE_TEXT);
+    expect_text(file.get(), MINIOS_FS_RESIZE_OVERWRITE_TEXT, strlen(MINIOS_FS_RESIZE_OVERWRITE_TEXT));
+}
+
+void test_partial_truncate(const char* path) {
+    TestFile file(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(file, "size fixture");
+    write_fixture_text(file.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT);
+    const auto saved = fsync(file.get());
+    KASSERT(saved, "sync fixture");
+    auto* const inode = file->inode;
+    const auto shrunk = inode->iops->truncate(inode, 1);
+    KASSERT(shrunk && inode->size == 1, "shrink fixture");
+    const auto grown = inode->iops->truncate(inode, strlen(MINIOS_FS_RESIZE_ORIGINAL_TEXT));
+    KASSERT(grown, "extend truncated file");
+    constexpr char MINIOS_FS_TEST_PREFIX_BYTES[] = {'A', '\0', '\0'};
+    expect_text(file.get(), MINIOS_FS_TEST_PREFIX_BYTES, sizeof(MINIOS_FS_TEST_PREFIX_BYTES));
+}
+
+void test_failed_truncate() {
+    constexpr char MINIOS_FS_RESIZE_DISK_PATH[] = "/mnt/review";
+    // test_partial_truncate 已把长度为 3 的文件同步到内存盘，路径在缓存中。
+    drivers::virtio_blk::fail_read_once(1);
+    TestFile failed(open(MINIOS_FS_RESIZE_DISK_PATH, MINIOS_FS_RESIZE_TRUNCATE_FLAGS));
+    drivers::virtio_blk::fail_read_once(0);
+    KASSERT(!failed, "open ignored truncate error");
+    TestFile preserved(open(MINIOS_FS_RESIZE_DISK_PATH));
+    KASSERT(preserved, "reopen after failed truncate");
+    constexpr char MINIOS_FS_TEST_RETAINED_BYTES[] = {'A', '\0', '\0'};
+    expect_text(preserved.get(), MINIOS_FS_TEST_RETAINED_BYTES, sizeof(MINIOS_FS_TEST_RETAINED_BYTES));
+    TestFile control(open(MINIOS_FS_RESIZE_DISK_PATH, MINIOS_FS_RESIZE_TRUNCATE_FLAGS));
+    KASSERT(control, "reopen fixture");
+    KASSERT(control->inode->size == 0, "successful truncate left old size");
+}
+
+void test_resize_overlay_directory() {
+    constexpr char MINIOS_FS_RESIZE_LOWER_DIR[] = "/lower/reviewdir";
+    constexpr char MINIOS_FS_RESIZE_LOWER_FILE[] = "/lower/reviewdir/file";
+    constexpr char MINIOS_FS_RESIZE_OVERLAY_FILE[] = "/overlay/reviewdir/file";
+    const auto made = mkdir(MINIOS_FS_RESIZE_LOWER_DIR);
+    KASSERT(made, "create lower directory");
+    TestFile lower(open(MINIOS_FS_RESIZE_LOWER_FILE, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "create lower file");
+    TestFile overlay(open(MINIOS_FS_RESIZE_OVERLAY_FILE));
+    KASSERT(overlay, "resolve lower subdirectory");
+    TestFile upper(open("/overlay/reviewdir/new", MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(upper, "create in overlay subdirectory");
+    write_fixture_text(upper.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT);
+    TestFile stored(open("/upper/reviewdir/new"));
+    KASSERT(stored, "new subdirectory file missing from upper layer");
+    expect_text(stored.get(), MINIOS_FS_RESIZE_ORIGINAL_TEXT, strlen(MINIOS_FS_RESIZE_ORIGINAL_TEXT));
+    const auto* lower_copy = path_lookup("/lower/reviewdir/new");
+    KASSERT(!lower_copy, "overlay creation changed the lower layer");
+}
+
+void test_directory_batches() {
+    constexpr usize MINIOS_FS_TEST_DIRECTORY_BATCH = 64;
+    constexpr char MINIOS_FS_TEST_LAYER_PATH[] = "/lower/batch";
+    const auto created = mkdir(MINIOS_FS_TEST_LAYER_PATH);
+    KASSERT(created, "create lower layer directory");
+    char path[64]{};
+    for (usize i = 0; i <= MINIOS_FS_TEST_DIRECTORY_BATCH; ++i) {
+        lib::ksnprintf(path, sizeof(path), "%s/f%lu", MINIOS_FS_TEST_LAYER_PATH, i);
+        TestFile file(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(file, "create batched directory entry");
+    }
+    auto* const entries = new DirEntryInfo[MINIOS_FS_TEST_DIRECTORY_BATCH];
+    KASSERT(entries, "directory fixture");
+    const auto first = readdir("/overlay/batch", entries, MINIOS_FS_TEST_DIRECTORY_BATCH);
+    KASSERT(first == MINIOS_FS_TEST_DIRECTORY_BATCH, "first directory batch incomplete");
+    const auto tail = readdir("/overlay/batch", entries, MINIOS_FS_TEST_DIRECTORY_BATCH, first);
+    KASSERT(tail == 1 && strcmp(entries[0].name, "f64") == 0, "missing entry after first directory batch");
+    const auto end = readdir("/overlay/batch", entries, MINIOS_FS_TEST_DIRECTORY_BATCH, first + tail);
+    KASSERT(end == 0, "directory end not stable");
+    delete[] entries;
+    for (usize i = 0; i <= MINIOS_FS_TEST_DIRECTORY_BATCH; ++i) {
+        lib::ksnprintf(path, sizeof(path), "%s/f%lu", MINIOS_FS_TEST_LAYER_PATH, i);
+        remove_fixture(path);
+    }
+}
+
+void test_file_modes() {
+    auto* const dir = open("/tmp", MINIOS_FS_OPEN_RDWR_MODE);
+    KASSERT(!dir, "writable directory");
+    const auto reserved = mkdir("/tmp/.");
+    KASSERT(!reserved, "reserved name accepted");
+    const auto cross = link("/mnt/review", "/tmp/foreign");
+    KASSERT(!cross, "cross-device hard link");
+    TestFile readonly(open("/tmp/review"));
+    KASSERT(readonly, "test open");
+    const auto denied = write(readonly.get(), "x", 1);
+    KASSERT(denied < 0 && readonly->offset == 0, "write through read-only descriptor");
+
+    const auto trailing = link("/tmp/review", "/tmp/alias-with-slash/");
+    KASSERT(!trailing, "regular file hard link with trailing slash");
+    TestFile unsupported(open("/proc/stat", MINIOS_FS_RESIZE_TRUNCATE_FLAGS));
+    KASSERT(!unsupported, "truncate succeeded without backend support");
+    TestFile writer(open("/tmp/review", MINIOS_FS_OPEN_WRONLY_MODE));
+    KASSERT(writer, "open write-only descriptor");
+    u8 byte{};
+    const auto unreadable = read(writer.get(), &byte, 1);
+    KASSERT(unreadable < 0 && !writer->offset, "read through write-only descriptor");
+}
+
+void test_syscall_read_error() {
+    InodeOps ops{};
+    ops.read_page = [](Inode*, u64, void*) { return false; };
+    FdTable table;
+    sched::Task task{};
+    task.fd_table = &table;
+    TestFile file(create_anon_file(InodeType::MINIOS_FS_INODE_REGULAR_TYPE, &MINIOS_FS_CACHE_FILE_OPS, nullptr));
+    KASSERT(file, "error fixture");
+    file->inode->iops = &ops;
+    file->inode->size = 1;
+    u8 value{};
+    const auto raw = read(file.get(), &value, 1);
+    const auto fd = table.alloc_fd_from(file.get(), MINIOS_FS_RESIZE_FIRST_FD);
+    KASSERT(fd >= MINIOS_FS_RESIZE_FIRST_FD, "install read-error descriptor");
+    auto* const opened = file.release();
+    // 与 test_read_failure_not_cached 同样使首次读失败，数据复制阶段不会执行。
+    const auto result = proc::syscall::detail::read_file(task, fd, abi::MINIOS_ABI_USER_STACK_TOP - 1, 1);
+    KASSERT(raw == -1 && result == -1, "read_page");
+    KASSERT(opened->offset == 0, "read failure changed offset");
+    const auto bad = proc::syscall::detail::seek_file(task, fd, 0, 3);
+    KASSERT(bad < 0 && opened->offset == 0, "invalid seek accepted");
+    ops.read_page = [](Inode*, u64, void*) { return true; };
+    const auto invalid_output = proc::syscall::detail::read_file(task, fd, 0, 1);
+    KASSERT(invalid_output < 0 && opened->offset == 0, "failed user copy consumed a file byte");
+    page_cache::invalidate_inode(opened->inode);
+}
 }  // namespace
 
 void check_filesystems() {
@@ -740,6 +922,16 @@ void check_filesystems() {
     // --- Topic A3: Copy-on-Write Filesystem (B-Tree + O(1) Snapshots +
     // Reflink + Rollback) ---
     check_snapshots();
+    test_resize_overlay();
+    test_resize_cow();
+    test_partial_truncate("/tmp/review");
+    test_partial_truncate("/mnt/review");
+    test_failed_truncate();
+    test_resize_overlay_directory();
+    test_directory_batches();
+    test_syscall_read_error();
+    test_partial_truncate("/cow/partial");
+    test_file_modes();
 
     // --- Topic A4: O_DIRECT Page-Cache Bypass + Sequential Readahead Window
     // ---

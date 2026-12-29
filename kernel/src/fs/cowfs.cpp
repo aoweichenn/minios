@@ -141,8 +141,9 @@ i32 lookup_block_locked(const CowFileNode* file, usize index) {
     return leaf ? leaf->blocks[index % MINIOS_FS_COWFS_LEAF_ENTRIES] : -1;
 }
 
-void clear_leaves_locked(CowFileNode* file) {
-    for (auto*& leaf : file->leaves) {
+void clear_leaves_locked(CowFileNode* file, usize first = 0) {
+    for (auto i = first; i < MINIOS_FS_COWFS_LEAF_ENTRIES; ++i) {
+        auto*& leaf = file->leaves[i];
         if (!leaf) {
             continue;
         }
@@ -300,9 +301,10 @@ isize cow_file_read(File* file, void* buf, usize len) {
     }
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* root = active_root_locked();
-    i32 idx = find_file_by_ino_locked(root, file->inode->ino);
+    const auto idx = find_file_by_ino_locked(root, file->inode->ino);
     if (idx < 0) {
-        return 0;
+        // A rollback can remove the file. Same-name creation gets a new number.
+        return -1;
     }
 
     CowFileNode* fn = root->files[idx];
@@ -453,8 +455,11 @@ bool cow_replace(Inode* target, Inode* stage) {
     return true;
 }
 
+bool cow_truncate(Inode* inode, u64 new_size);
 const InodeOps MINIOS_FS_COWFS_FILE_INODE_OPS = {
+    .truncate = cow_truncate,
     .replace = cow_replace,
+    .destroy = [](Inode* node) { delete node; },
 };
 
 Inode* make_vfs_inode(u64 ino, u64 size) {
@@ -479,7 +484,8 @@ LookupResult cow_lookup(Inode*, const char* name) {
     if (idx < 0) {
         return {};
     }
-    return {make_vfs_inode(root->files[idx]->ino, root->files[idx]->size)};
+    auto* const inode = make_vfs_inode(root->files[idx]->ino, root->files[idx]->size);
+    return {inode, !inode};
 }
 
 Inode* cow_create(Inode*, const char* name) {
@@ -511,45 +517,90 @@ Inode* cow_create(Inode*, const char* name) {
     return inode;
 }
 
-void cow_truncate(Inode* inode, u64 new_size) {
+// 在候选根上修改。整叶直接解除引用，边界叶和边界数据块按需复制。
+bool shrink_node_locked(CowFileNode* file, u64 bytes) {
+    constexpr usize MINIOS_FS_COWFS_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto page = bytes / MINIOS_FS_COWFS_PAGE_BYTES;
+    const auto tail = bytes % MINIOS_FS_COWFS_PAGE_BYTES;
+    const auto leaf = page / MINIOS_FS_COWFS_LEAF_ENTRIES;
+    const auto within = page % MINIOS_FS_COWFS_LEAF_ENTRIES;
+    if (!within && !tail) {
+        clear_leaves_locked(file, leaf);
+        return true;
+    }
+    clear_leaves_locked(file, leaf + 1);
+    if (!file->leaves[leaf]) {
+        return true;
+    }
+    auto* const slot = writable_slot_locked(file, page);
+    if (!slot) {
+        return false;
+    }
+    if (tail && *slot >= 0) {
+        const auto fresh = alloc_block_locked(arch::direct_ptr<const void>(g_blocks[*slot].pa));
+        if (fresh < 0) {
+            return false;
+        }
+        memset(arch::direct_ptr<u8>(g_blocks[fresh].pa) + tail, 0, MINIOS_FS_COWFS_PAGE_BYTES - tail);
+        put_block_locked(*slot);
+        *slot = fresh;
+    }
+    const auto first = within + (tail != 0);
+    for (auto i = first; i < MINIOS_FS_COWFS_LEAF_ENTRIES; ++i) {
+        auto& block = file->leaves[leaf]->blocks[i];
+        put_block_locked(block);
+        block = -1;
+    }
+    return true;
+}
+
+bool cow_truncate(Inode* inode, u64 new_size) {
     if (!inode || new_size > MINIOS_FS_COWFS_FILE_BLOCK_LIMIT * mm::MINIOS_MM_PAGE_SIZE_BYTES) {
-        return;
+        return false;
     }
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* old_root = active_root_locked();
     i32 idx = find_file_by_ino_locked(old_root, inode->ino);
     if (idx < 0) {
-        return;
+        return false;
     }
 
     lib::ScopedOwner<CowRoot, put_root_locked> new_root(clone_root_locked(old_root));
     if (!new_root) {
-        return;
+        return false;
     }
     CowFileNode* new_fn = clone_file_node_locked(old_root->files[idx]);
     if (!new_fn) {
-        return;
+        return false;
     }
     put_file_node_locked(new_root->files[idx]);
     new_root->files[idx] = new_fn;
 
-    if (!new_size) {
-        clear_leaves_locked(new_fn);
+    if (new_size < new_fn->size) {
+        const auto trimmed = shrink_node_locked(new_fn, new_size);
+        if (!trimmed) {
+            return false;
+        }
     }
     new_fn->size = new_size;
     inode->size = new_size;
     commit_new_root_locked(new_root.release());
+    return true;
 }
 
-usize cow_readdir(Inode*, DirEntryInfo* out, usize max_entries) {
+isize cow_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* root = active_root_locked();
-    usize n = root->num_files < max_entries ? root->num_files : max_entries;
+    if (skip >= root->num_files) {
+        return 0;
+    }
+    const auto available = root->num_files - skip;
+    const auto n = available < max_entries ? available : max_entries;
     for (usize i = 0; i < n; ++i) {
-        memcpy(out[i].name, root->files[i]->name, sizeof(out[i].name));
-        out[i].ino = root->files[i]->ino;
+        memcpy(out[i].name, root->files[skip + i]->name, sizeof(out[i].name));
+        out[i].ino = root->files[skip + i]->ino;
         out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
-        out[i].size = root->files[i]->size;
+        out[i].size = root->files[skip + i]->size;
     }
     return n;
 }
@@ -558,38 +609,45 @@ const InodeOps MINIOS_FS_COWFS_DIR_OPS = {
     .lookup = cow_lookup,
     .create = cow_create,
     .readdir = cow_readdir,
-    .truncate = cow_truncate,
 };
 
 }  // namespace
 
 Superblock* create_cowfs() {
-    auto* sb = new Superblock();
-    strncpy(sb->fs_type, "cowfs", sizeof(sb->fs_type) - 1);
-    g_cow_sb = sb;
-
-    auto* init_root = new CowRoot();
+    if (g_cow_sb) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Superblock> sb(new Superblock());
+    lib::ScopedOwner<CowRoot> init_root(new CowRoot());
+    lib::ScopedOwner<Inode> root_ino(new Inode());
+    lib::ScopedOwner<Dentry> root_d(new Dentry());
+    if (!sb || !init_root) {
+        return nullptr;
+    }
+    if (!root_ino || !root_d) {
+        return nullptr;
+    }
+    memcpy(sb->fs_type, "cowfs", sizeof("cowfs"));
     init_root->generation = 1;
     init_root->refcount = 1;
-    g_sb_slots[0] = init_root;
+    g_sb_slots[0] = init_root.release();
     g_sb_slots[1] = nullptr;
     g_active_slot = 0;
     g_generation = 1;
 
-    auto* root_ino = new Inode();
     root_ino->ino = 4999;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
-    root_ino->sb = sb;
+    root_ino->sb = sb.get();
     root_ino->iops = &MINIOS_FS_COWFS_DIR_OPS;
     root_ino->init_lists();
 
-    auto* root_d = new Dentry();
     strncpy(root_d->name, "cow", sizeof(root_d->name) - 1);
-    root_d->inode.store(root_ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    root_d->inode.store(root_ino.release(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     root_d->init_lists();
 
-    sb->root = root_d;
-    return sb;
+    sb->root = root_d.release();
+    g_cow_sb = sb.release();
+    return g_cow_sb;
 }
 
 bool create_snapshot(const char* snap_name) {
@@ -657,6 +715,7 @@ bool reflink(const char* src_name, const char* dst_name) {
     new_root->files[new_root->num_files++] = clone_fn;
 
     commit_new_root_locked(new_root.release());
+    g_cow_sb->namespace_version.fetch_add(1);
     ++g_reflinks;
     return true;
 }
@@ -673,6 +732,7 @@ bool rollback_snapshot(const char* snap_name) {
                 return false;
             }
             commit_new_root_locked(restored);
+            g_cow_sb->namespace_version.fetch_add(1);
             ++g_rollbacks;
             return true;
         }

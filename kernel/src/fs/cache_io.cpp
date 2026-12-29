@@ -15,7 +15,8 @@ isize pc_file_read(File* file, void* buf, usize len) {
     if (!file || !file->inode) {
         return -1;
     }
-    Inode* ino = file->inode;
+    auto* const ino = file->inode;
+    sync::IrqLockGuard io(ino->io_lock);
     if (file->offset >= ino->size) {
         return 0;
     }
@@ -96,7 +97,8 @@ isize pc_file_write(File* file, const void* buf, usize len) {
     if (!file || !file->inode) {
         return -1;
     }
-    Inode* ino = file->inode;
+    auto* const ino = file->inode;
+    sync::IrqLockGuard io(ino->io_lock);
     if (file->flags & MINIOS_FS_OPEN_APPEND_MASK) {
         file->offset = ino->size;
     }
@@ -122,6 +124,7 @@ isize pc_file_write(File* file, const void* buf, usize len) {
             }
             return static_cast<isize>(done);
         }
+        sync::IrqLockGuard writer(ino->writeback_lock);
         memcpy(arch::direct_ptr<u8>(cp->data_pa) + page_off, src + done, chunk);
         page_cache::mark_dirty(cp);
         page_cache::release_page(cp);

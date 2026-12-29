@@ -14,6 +14,13 @@ void uart_emit(void*, char c) {
 }
 }  // namespace
 
+void console_write(const char* data, usize bytes) {
+    sync::IrqLockGuard lock(g_console_lock);
+    for (usize i = 0; i < bytes; ++i) {
+        drivers::uart::putc(data[i]);
+    }
+}
+
 void kprintf(const char* fmt, ...) {
     sync::IrqLockGuard lock(g_console_lock);
     va_list args;

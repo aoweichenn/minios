@@ -56,7 +56,6 @@ void check_snapshots() {
     const char* cl_patch = "CLONE_ONLY_WRITE___";
     KASSERT(write(fc, cl_patch, strlen(cl_patch)) == static_cast<isize>(strlen(cl_patch)),
             "cowfs: clone CoW write failed");
-    close(fc);
 
     // Live data.bin must still start with "COW_MODIFIED_BLOCK0"
     File* f3 = open("/cow/data.bin", MINIOS_FS_OPEN_RDONLY_MODE);
@@ -67,6 +66,17 @@ void check_snapshots() {
 
     // 6. Atomic 1-click rollback to "snap1" -> restores original 'A's!
     KASSERT(rollback_snapshot("snap1"), "cowfs: rollback_snapshot failed");
+    const auto* const entry = path_lookup("/cow/clone.bin");
+    KASSERT(!entry, "rollback retained clone name");
+    auto* const replacement = open("/cow/clone.bin", MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_RDWR_MODE);
+    KASSERT(replacement, "recreate rolled back clone");
+    KASSERT(replacement->inode->ino != fc->inode->ino, "rollback reused a live inode number");
+    const auto stale_read = read(fc, check, 1);
+    KASSERT(stale_read < 0, "stale snapshot handle reported EOF");
+    const auto stale_write = write(fc, patch, 1);
+    KASSERT(stale_write < 0 && replacement->inode->size == 0, "stale snapshot handle wrote to replacement");
+    close(fc);
+    close(replacement);
     File* f4 = open("/cow/data.bin", MINIOS_FS_OPEN_RDONLY_MODE);
     memset(check, 0, sizeof(check));
     read(f4, check, 19);

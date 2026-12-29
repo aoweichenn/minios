@@ -23,6 +23,8 @@ struct PipeBuf {
     usize head = 0;
     usize tail = 0;
     usize count = 0;
+    // 端点的最后一个引用在唤醒结束后释放，不能只按已关闭的读写端数决定析构。
+    lib::Atomic<u32> endpoints{2};
     u32 readers = 1;
     u32 writers = 1;
     sched::WaitQueueHead poll_wq;
@@ -166,10 +168,12 @@ void pipe_close(File* f) {
         should_free = (p->readers == 0 && p->writers == 0);
     }
 
-    if (should_free) {
-        delete p;
-    } else {
+    if (!should_free) {
         p->poll_wq.wake_all(is_write ? (MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_HUP_MASK) : MINIOS_FS_POLL_ERR_MASK);
+    }
+    const auto previous = p->endpoints.fetch_sub(1);
+    if (previous == 1) {
+        delete p;
     }
 }
 
@@ -217,6 +221,7 @@ bool create_pipe(File*& out_read, File*& out_write) {
     auto* writer = attach_end(pipe, true);
     if (!writer) {
         pipe->writers = 0;
+        pipe->endpoints.store(1);
         file_put(reader);
         return false;
     }

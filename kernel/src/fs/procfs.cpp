@@ -3,6 +3,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/kasan.hpp>
@@ -127,6 +128,9 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
 
 Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind) {
     auto* ino = new Inode();
+    if (!ino) {
+        return nullptr;
+    }
     ino->ino = ino_num;
     ino->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     ino->sb = sb;
@@ -162,12 +166,19 @@ LookupResult proc_lookup(Inode* dir, const char* name) {
     return {};
 }
 
-usize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries) {
-    const char* names[5] = {"meminfo", "stat", "mounts", "vmstat", "cgroups"};
-    usize n = max_entries < 5 ? max_entries : 5;
+isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    constexpr usize MINIOS_FS_PROCFS_FILE_COUNT = 5;
+    const char* const names[MINIOS_FS_PROCFS_FILE_COUNT] = {"meminfo", "stat", "mounts", "vmstat", "cgroups"};
+    if (skip >= MINIOS_FS_PROCFS_FILE_COUNT) {
+        return 0;
+    }
+    const auto available = MINIOS_FS_PROCFS_FILE_COUNT - skip;
+    const auto n = max_entries < available ? max_entries : available;
     for (usize i = 0; i < n; ++i) {
-        strncpy(out[i].name, names[i], sizeof(out[i].name) - 1);
-        out[i].ino = 100 + i;
+        const auto* const name = names[skip + i];
+        // These built-in names fit in the ABI field. Include the terminator.
+        memcpy(out[i].name, name, strlen(name) + 1);
+        out[i].ino = 100 + skip + i;
         out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
         out[i].size = 0;
     }
@@ -182,29 +193,56 @@ const InodeOps MINIOS_FS_PROCFS_DIR_INODE_OPS = {
 }  // namespace
 
 Superblock* create_procfs() {
-    auto* sb = new Superblock();
-    strncpy(sb->fs_type, "procfs", sizeof(sb->fs_type) - 1);
-
-    g_proc_meminfo = make_proc_file(sb, 100, ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND);
-    g_proc_stat = make_proc_file(sb, 101, ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND);
-    g_proc_mounts = make_proc_file(sb, 102, ProcEntryKind::MINIOS_FS_PROCFS_MOUNTS_KIND);
-    g_proc_vmstat = make_proc_file(sb, 103, ProcEntryKind::MINIOS_FS_PROCFS_VM_STAT_KIND);
-    g_proc_cgroups = make_proc_file(sb, 104, ProcEntryKind::MINIOS_FS_PROCFS_CGROUPS_KIND);
-
-    auto* root_ino = new Inode();
+    if (g_proc_meminfo) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Superblock> sb(new Superblock());
+    lib::ScopedOwner<Inode> root_ino(new Inode());
+    lib::ScopedOwner<Dentry> root_d(new Dentry());
+    if (!sb) {
+        return nullptr;
+    }
+    if (!root_ino || !root_d) {
+        return nullptr;
+    }
+    memcpy(sb->fs_type, "procfs", sizeof("procfs"));
+    lib::ScopedOwner<Inode> meminfo(make_proc_file(sb.get(), 100, ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND));
+    if (!meminfo) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> stat(make_proc_file(sb.get(), 101, ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND));
+    if (!stat) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> mounts(make_proc_file(sb.get(), 102, ProcEntryKind::MINIOS_FS_PROCFS_MOUNTS_KIND));
+    if (!mounts) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> vmstat(make_proc_file(sb.get(), 103, ProcEntryKind::MINIOS_FS_PROCFS_VM_STAT_KIND));
+    if (!vmstat) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> cgroups(make_proc_file(sb.get(), 104, ProcEntryKind::MINIOS_FS_PROCFS_CGROUPS_KIND));
+    if (!cgroups) {
+        return nullptr;
+    }
+    g_proc_meminfo = meminfo.release();
+    g_proc_stat = stat.release();
+    g_proc_mounts = mounts.release();
+    g_proc_vmstat = vmstat.release();
+    g_proc_cgroups = cgroups.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
-    root_ino->sb = sb;
+    root_ino->sb = sb.get();
     root_ino->iops = &MINIOS_FS_PROCFS_DIR_INODE_OPS;
     root_ino->init_lists();
 
-    auto* root_d = new Dentry();
     strncpy(root_d->name, "proc", sizeof(root_d->name) - 1);
-    root_d->inode.store(root_ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    root_d->inode.store(root_ino.release(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     root_d->init_lists();
 
-    sb->root = root_d;
-    return sb;
+    sb->root = root_d.release();
+    return sb.release();
 }
 
 }  // namespace fs

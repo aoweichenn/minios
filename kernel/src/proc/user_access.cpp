@@ -69,8 +69,13 @@ bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len) {
     return true;
 }
 
+bool prepare_user_write(vaddr_t dst_user, usize len) {
+    return user_range_valid(dst_user, len, true);
+}
+
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
-    if (!user_range_valid(dst_user, len, true)) {
+    const auto prepared = prepare_user_write(dst_user, len);
+    if (!prepared) {
         return false;
     }
     UserAccessGuard sum;

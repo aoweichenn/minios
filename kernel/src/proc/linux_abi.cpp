@@ -1,7 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/ecall.hpp>
-#include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -50,7 +49,6 @@ constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr i64 MINIOS_PROC_LINUX_ENOTDIR_CODE = -20;
 constexpr i64 MINIOS_PROC_LINUX_EMFILE_CODE = -24;
 constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
-constexpr i64 MINIOS_PROC_LINUX_EOVERFLOW_CODE = -75;
 constexpr i64 MINIOS_PROC_LINUX_EFAULT_CODE = -14;
 constexpr i64 MINIOS_PROC_LINUX_EBADF_CODE = -9;
 constexpr i64 MINIOS_PROC_LINUX_EINVAL_CODE = -22;
@@ -119,9 +117,7 @@ i64 output(i32 fd, vaddr_t address, usize bytes) {
         if (!copy_from_user(buf, address + written, count)) {
             return written ? static_cast<i64>(written) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        for (usize j = 0; j < count; ++j) {
-            drivers::uart::putc(buf[j]);
-        }
+        lib::console_write(buf, count);
         written += count;
     }
     return static_cast<i64>(written);
@@ -160,9 +156,7 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, bool send) {
         return amount < 0 ? MINIOS_PROC_LINUX_EIO_CODE : 0;
     }
     if (send) {
-        for (isize i = 0; i < amount; ++i) {
-            drivers::uart::putc(buf[i]);
-        }
+        lib::console_write(buf, static_cast<usize>(amount));
     } else if (!copy_to_user(dst, buf, amount)) {
         file->offset -= static_cast<u64>(amount);
         return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -226,20 +220,20 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
     if (!dir->iops || !dir->iops->readdir) {
         return MINIOS_PROC_LINUX_ENOTDIR_CODE;
     }
-    auto* const entries = new fs::DirEntryInfo[MINIOS_PROC_LINUX_DIRENT_LIMIT + 1];
+    auto* const entries = new fs::DirEntryInfo[MINIOS_PROC_LINUX_DIRENT_LIMIT];
     if (!entries) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto count = dir->iops->readdir(dir, entries, MINIOS_PROC_LINUX_DIRENT_LIMIT + 1);
-    if (count > MINIOS_PROC_LINUX_DIRENT_LIMIT) {
+    const auto count = dir->iops->readdir(dir, entries, MINIOS_PROC_LINUX_DIRENT_LIMIT, file->offset);
+    if (count < 0) {
         delete[] entries;
-        return MINIOS_PROC_LINUX_EOVERFLOW_CODE;
+        return MINIOS_PROC_LINUX_EIO_CODE;
     }
     usize used = 0;
     i64 error = 0;
     // linux_dirent64 的名称从第 19 字节开始，记录长度按 8 字节对齐。
-    while (file->offset < count) {
-        const auto& entry = entries[file->offset];
+    for (isize i = 0; i < count; ++i) {
+        const auto& entry = entries[i];
         const auto next = file->offset + 1;
         const auto name_bytes = strlen(entry.name) + 1;
         const auto size = static_cast<u16>((19 + name_bytes + 7) & ~7ULL);

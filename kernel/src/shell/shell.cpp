@@ -10,6 +10,7 @@
 #include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <net/net.hpp>
@@ -195,6 +196,10 @@ void cmd_ls(const char* raw_path, bool long_fmt) {
     }
 
     auto* ents = new fs::DirEntryInfo[64];
+    if (!ents) {
+        lib::kprintf("ls: out of memory\n");
+        return;
+    }
     usize n = fs::readdir(path, ents, 64);
     if (n == 0) {
         fs::Dentry* d = fs::path_lookup(path, false);
@@ -247,14 +252,13 @@ void cmd_cd(const char* target) {
         }
     }
 
-    fs::Dentry* d = fs::path_lookup(next, false);
-    if (!d) {
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> ino(fs::lookup_inode(next));
+    if (!ino) {
         lib::kprintf("%scd: %s: No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next,
                      MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
-    fs::Inode* ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!ino || ino->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+    if (ino->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         lib::kprintf("%scd: %s: Not a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, next, MINIOS_SHELL_ANSI_RESET_CODE);
         return;
     }
@@ -280,12 +284,16 @@ void cmd_cat(const char* raw_path) {
     char buf[256];
     char last_ch = '\n';
     while (true) {
-        isize n = fs::read(f, buf, sizeof(buf) - 1);
-        if (n <= 0) {
+        isize n = fs::read(f, buf, sizeof(buf));
+        if (n < 0) {
+            fs::close(f);
+            lib::kprintf("cat: read failed for %s\n", path);
+            return;
+        }
+        if (!n) {
             break;
         }
-        buf[n] = '\0';
-        lib::kprintf("%s", buf);
+        lib::console_write(buf, static_cast<usize>(n));
         last_ch = buf[n - 1];
     }
     fs::close(f);
@@ -309,7 +317,12 @@ void cmd_head(const char* raw_path, i32 max_lines) {
     bool printed_nl = true;
     while (lines < max_lines) {
         isize n = fs::read(f, buf, sizeof(buf));
-        if (n <= 0) {
+        if (n < 0) {
+            fs::close(f);
+            lib::kprintf("head: read failed for %s\n", path);
+            return;
+        }
+        if (!n) {
             break;
         }
         for (isize i = 0; i < n && lines < max_lines; ++i) {
@@ -341,7 +354,12 @@ void cmd_wc(const char* raw_path) {
     bool in_word = false;
     while (true) {
         isize n = fs::read(f, buf, sizeof(buf));
-        if (n <= 0) {
+        if (n < 0) {
+            fs::close(f);
+            lib::kprintf("wc: read failed for %s\n", path);
+            return;
+        }
+        if (!n) {
             break;
         }
         bytes += static_cast<u64>(n);
@@ -375,7 +393,11 @@ void cmd_hexdump(const char* raw_path) {
     u8 buf[256];
     isize n = fs::read(f, buf, sizeof(buf));
     fs::close(f);
-    if (n <= 0) {
+    if (n < 0) {
+        lib::kprintf("hexdump: read failed for %s\n", path);
+        return;
+    }
+    if (!n) {
         lib::kprintf("(empty file)\n");
         return;
     }
@@ -405,14 +427,10 @@ void cmd_stat(const char* raw_path) {
     if (!resolve_path(raw_path, path, sizeof(path))) {
         return;
     }
-    fs::Dentry* d = fs::path_lookup(path, false);
-    if (!d) {
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> ino(fs::lookup_inode(path));
+    if (!ino) {
         lib::kprintf("%sstat: cannot stat '%s': No such file or directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, path,
                      MINIOS_SHELL_ANSI_RESET_CODE);
-        return;
-    }
-    fs::Inode* ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!ino) {
         return;
     }
     const char* tname = (ino->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) ? "directory"
@@ -453,9 +471,8 @@ bool cmd_cp(const char* raw_src, const char* raw_dst) {
                      MINIOS_SHELL_ANSI_RESET_CODE);
         return false;
     }
-    fs::Dentry* dst_d = fs::path_lookup(dst, /*allow_negative=*/false);
-    if (dst_d) {
-        fs::Inode* dst_ino = dst_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    {
+        lib::ScopedOwner<fs::Inode, fs::inode_put_ref> dst_ino(fs::lookup_inode(dst));
         if (dst_ino && dst_ino->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
             fs::close(in);
             lib::kprintf("%scp/mv: destination '%s' is a directory%s\n", MINIOS_SHELL_ANSI_RED_CODE, dst,
@@ -867,6 +884,10 @@ void handle_tab_complete(bool show_all_on_tie) {
         }
 
         auto* ents = new fs::DirEntryInfo[64];
+        if (!ents) {
+            lib::kprintf("ls: out of memory\n");
+            return;
+        }
         usize n = fs::readdir(resolved_dir, ents, 64);
         for (usize i = 0; i < n && matches < MINIOS_SHELL_INPUT_COMPLETION_LIMIT; ++i) {
             if (starts_with(ents[i].name, base_part)) {

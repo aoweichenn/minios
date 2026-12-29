@@ -18,6 +18,7 @@ struct InodeHashNode {
     Inode* inode;
     InodeHashNode* next;
 };
+constexpr u64 MINIOS_FS_MINIFS_FILE_LIMIT_BYTES = (static_cast<u64>(UINT32_MAX) + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
 constexpr usize MINIOS_FS_MINIFS_INODE_BUCKETS = 256;
 
 sync::IrqSpinLock g_fs_lock;
@@ -26,6 +27,8 @@ GroupDesc* g_gdt = nullptr;
 Superblock* g_vfs_sb = nullptr;
 InodeHashNode* g_inode_ht[MINIOS_FS_MINIFS_INODE_BUCKETS]{};
 bool g_mounted = false;
+// Reuse the detached hash node. Final close can fail under memory pressure.
+InodeHashNode* g_pending_reclaims = nullptr;
 
 u32 g_blk_group_hint = 0;
 u32 g_ino_group_hint = 0;
@@ -67,6 +70,7 @@ void inode_ht_clear_locked() {
         InodeHashNode* cur = g_inode_ht[i];
         while (cur) {
             InodeHashNode* next = cur->next;
+            delete cur->inode;
             delete cur;
             cur = next;
         }
@@ -84,12 +88,16 @@ Inode* inode_ht_find_locked(u32 ino) {
     return nullptr;
 }
 
-void inode_ht_insert_locked(Inode* inode) {
+bool inode_ht_insert_locked(Inode* inode) {
     usize bucket = static_cast<usize>(inode->ino) & (MINIOS_FS_MINIFS_INODE_BUCKETS - 1);
     auto* node = new InodeHashNode{inode, g_inode_ht[bucket]};
+    if (!node) {
+        return false;
+    }
     g_inode_ht[bucket] = node;
+    return true;
 }
-void inode_ht_remove_locked(u32 ino) {
+InodeHashNode* inode_ht_detach_locked(u32 ino) {
     const auto bucket = static_cast<usize>(ino) & (MINIOS_FS_MINIFS_INODE_BUCKETS - 1);
     InodeHashNode** link = &g_inode_ht[bucket];
     while (*link != nullptr) {
@@ -99,10 +107,18 @@ void inode_ht_remove_locked(u32 ino) {
             continue;
         }
         *link = node->next;
-        delete node;
-        return;
+        node->next = nullptr;
+        return node;
     }
+    return nullptr;
 }
+
+enum class CommitResult : u8 {
+    MINIOS_FS_MINIFS_COMMIT_ABORTED,
+    MINIOS_FS_MINIFS_COMMIT_PENDING,
+    MINIOS_FS_MINIFS_COMMIT_COMPLETE,
+};
+using enum CommitResult;
 
 // 位图由 WAL 撤销。组描述符、分配提示和统计量只在内存中修改，必须一起恢复。
 // 每个改动的组至少占一个日志块，故快照的上界与日志一致。调用者持有 g_fs_lock。
@@ -124,11 +140,14 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool commit() {
+    [[nodiscard]] CommitResult commit() {
         const auto complete = this->journal_.commit();
         // 提交记录落盘后只能重放，不能再恢复旧计数。
         this->durable_ = complete || journal::pending();
-        return complete;
+        if (complete) {
+            return MINIOS_FS_MINIFS_COMMIT_COMPLETE;
+        }
+        return this->durable_ ? MINIOS_FS_MINIFS_COMMIT_PENDING : MINIOS_FS_MINIFS_COMMIT_ABORTED;
     }
 
     ~MetadataTransaction() {
@@ -160,7 +179,7 @@ private:
     bool durable_ = false;
 };
 
-void flush_group_desc_wal_locked(u32 group) {
+[[nodiscard]] bool flush_group_desc_wal_locked(u32 group) {
     u64 blk_idx = group / MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS;
     u32 base_g = static_cast<u32>(blk_idx * MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS);
     u32 count = g_sb_disk.num_groups - base_g;
@@ -170,23 +189,31 @@ void flush_group_desc_wal_locked(u32 group) {
 
     memset(g_gdt_blk_buf, 0, sizeof(g_gdt_blk_buf));
     memcpy(g_gdt_blk_buf, &g_gdt[base_g], count * sizeof(GroupDesc));
-    journal::log_write(g_sb_disk.gdt_start + blk_idx, g_gdt_blk_buf);
+    return journal::log_write(g_sb_disk.gdt_start + blk_idx, g_gdt_blk_buf);
 }
 
-void ensure_group_block_bitmap_wal_locked(u32 group) {
+[[nodiscard]] bool ensure_group_block_bitmap_wal_locked(u32 group) {
     if ((g_gdt[group].flags & MINIOS_FS_MINIFS_GROUP_BLOCK_UNINIT_MASK) != 0) {
-        journal::log_write(g_gdt[group].block_bitmap_blk, g_zero_blk);
+        const auto initialized = journal::log_write(g_gdt[group].block_bitmap_blk, g_zero_blk);
+        if (!initialized) {
+            return false;
+        }
         g_gdt[group].flags &= ~MINIOS_FS_MINIFS_GROUP_BLOCK_UNINIT_MASK;
-        flush_group_desc_wal_locked(group);
+        return flush_group_desc_wal_locked(group);
     }
+    return true;
 }
 
-void ensure_group_inode_bitmap_wal_locked(u32 group) {
+[[nodiscard]] bool ensure_group_inode_bitmap_wal_locked(u32 group) {
     if ((g_gdt[group].flags & MINIOS_FS_MINIFS_GROUP_INODE_UNINIT_MASK) != 0) {
-        journal::log_write(g_gdt[group].inode_bitmap_blk, g_zero_blk);
+        const auto initialized = journal::log_write(g_gdt[group].inode_bitmap_blk, g_zero_blk);
+        if (!initialized) {
+            return false;
+        }
         g_gdt[group].flags &= ~MINIOS_FS_MINIFS_GROUP_INODE_UNINIT_MASK;
-        flush_group_desc_wal_locked(group);
+        return flush_group_desc_wal_locked(group);
     }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +262,17 @@ bool write_disk_inode_wal_locked(MetadataTransaction& tx, const DiskInode& di) {
             return false;
         }
         for (u32 b = g_gdt[group].itable_zeroed_blks; b < tbl_blk_off; ++b) {
-            journal::log_write(g_gdt[group].inode_table_blk + b, g_zero_blk);
+            const auto zeroed = journal::log_write(g_gdt[group].inode_table_blk + b, g_zero_blk);
+            if (!zeroed) {
+                return false;
+            }
         }
         memset(g_blk_buf, 0, sizeof(g_blk_buf));
         g_gdt[group].itable_zeroed_blks = tbl_blk_off + 1;
-        flush_group_desc_wal_locked(group);
+        const auto flushed = flush_group_desc_wal_locked(group);
+        if (!flushed) {
+            return false;
+        }
     } else {
         u64 disk_blk = g_gdt[group].inode_table_blk + tbl_blk_off;
         const auto loaded = read_meta_blk(disk_blk, g_blk_buf);
@@ -272,7 +305,10 @@ u64 alloc_block_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS
         if (!saved_group) {
             return 0;
         }
-        ensure_group_block_bitmap_wal_locked(g);
+        const auto initialized = ensure_group_block_bitmap_wal_locked(g);
+        if (!initialized) {
+            return 0;
+        }
         const auto loaded = read_meta_blk(g_gdt[g].block_bitmap_blk, g_blk_buf);
         if (!loaded) {
             return 0;
@@ -296,9 +332,15 @@ u64 alloc_block_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS
                 }
 
                 words[w] |= (1ULL << bit);
-                journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
+                const auto staged = journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
+                if (!staged) {
+                    return 0;
+                }
                 --g_gdt[g].free_blocks_cnt;
-                flush_group_desc_wal_locked(g);
+                const auto flushed = flush_group_desc_wal_locked(g);
+                if (!flushed) {
+                    return 0;
+                }
                 g_blk_group_hint = g;
                 return g_gdt[g].data_start_blk + local_blk;
             }
@@ -341,10 +383,12 @@ bool free_block_wal_locked(MetadataTransaction& tx, u64 phys_blk) {
         return false;
     }
     g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
-    journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
+    const auto staged = journal::log_write(g_gdt[g].block_bitmap_blk, g_blk_buf);
+    if (!staged) {
+        return false;
+    }
     ++g_gdt[g].free_blocks_cnt;
-    flush_group_desc_wal_locked(g);
-    return true;
+    return flush_group_desc_wal_locked(g);
 }
 
 u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS_FS_MINIFS_ANY_GROUP) {
@@ -362,7 +406,10 @@ u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS
         if (!saved_group) {
             return 0;
         }
-        ensure_group_inode_bitmap_wal_locked(g);
+        const auto initialized = ensure_group_inode_bitmap_wal_locked(g);
+        if (!initialized) {
+            return 0;
+        }
         const auto loaded = read_meta_blk(g_gdt[g].inode_bitmap_blk, g_blk_buf);
         if (!loaded) {
             return 0;
@@ -386,9 +433,15 @@ u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group = MINIOS
                 }
 
                 words[w] |= (1ULL << bit);
-                journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+                const auto staged = journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+                if (!staged) {
+                    return 0;
+                }
                 --g_gdt[g].free_inodes_cnt;
-                flush_group_desc_wal_locked(g);
+                const auto flushed = flush_group_desc_wal_locked(g);
+                if (!flushed) {
+                    return 0;
+                }
                 g_ino_group_hint = g;
                 return g * g_sb_disk.inodes_per_group + local_ino + 1U;
             }
@@ -422,10 +475,12 @@ bool free_inode_wal_locked(MetadataTransaction& tx, u32 ino) {
         return false;
     }
     g_blk_buf[byte_idx] &= static_cast<u8>(~mask);
-    journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+    const auto staged = journal::log_write(g_gdt[g].inode_bitmap_blk, g_blk_buf);
+    if (!staged) {
+        return false;
+    }
     ++g_gdt[g].free_inodes_cnt;
-    flush_group_desc_wal_locked(g);
-    return true;
+    return flush_group_desc_wal_locked(g);
 }
 
 void init_inode_extents(DiskInode& di) {
@@ -506,7 +561,10 @@ bool extent_insert_wal_locked(MetadataTransaction& tx, DiskInode& di, u32 logica
         if (!promoted) {
             return false;
         }
-        journal::log_write(leaf_blk, g_ext_buf);
+        const auto staged = journal::log_write(leaf_blk, g_ext_buf);
+        if (!staged) {
+            return false;
+        }
 
         di.eh.depth = 1;
         di.eh.entries = 1;
@@ -539,8 +597,7 @@ bool extent_insert_wal_locked(MetadataTransaction& tx, DiskInode& di, u32 logica
     const auto inserted = insert_extent(eb->extents, eb->eh.entries, logical_blk, phys_blk, g_ext_coalesces);
     if (inserted) {
         di.indices[idx_i].logical_blk = eb->extents[0].logical_blk;
-        journal::log_write(leaf_blk, g_ext_buf);
-        return true;
+        return journal::log_write(leaf_blk, g_ext_buf);
     }
 
     // Leaf block full (255/255) -> split into two leaf blocks if index root has
@@ -571,8 +628,14 @@ bool extent_insert_wal_locked(MetadataTransaction& tx, DiskInode& di, u32 logica
         return false;
     }
 
-    journal::log_write(leaf_blk, g_ext_buf);
-    journal::log_write(new_leaf_blk, g_ext_buf2);
+    const auto staged = journal::log_write(leaf_blk, g_ext_buf);
+    if (!staged) {
+        return false;
+    }
+    const auto split_staged = journal::log_write(new_leaf_blk, g_ext_buf2);
+    if (!split_staged) {
+        return false;
+    }
 
     di.indices[idx_i].logical_blk = eb->extents[0].logical_blk;
     u16 ins = static_cast<u16>(idx_i + 1);
@@ -628,6 +691,10 @@ bool free_data_locked(MetadataTransaction& tx, const DiskInode& di) {
 
 Inode* cache_inode_locked(const DiskInode& di) {
     auto* v = new Inode();
+    if (!v) {
+        return nullptr;
+    }
+    v->max_bytes = MINIOS_FS_MINIFS_FILE_LIMIT_BYTES;
     v->ino = di.ino;
     v->type = static_cast<InodeType>(di.type);
     v->size = di.size;
@@ -635,7 +702,11 @@ Inode* cache_inode_locked(const DiskInode& di) {
     v->sb = g_vfs_sb;
     v->iops = &MINIOS_FS_MINIFS_INODE_OPS;
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
-    inode_ht_insert_locked(v);
+    const auto inserted = inode_ht_insert_locked(v);
+    if (!inserted) {
+        delete v;
+        return nullptr;
+    }
     return v;
 }
 
@@ -662,6 +733,65 @@ Inode* load_vfs_inode_locked(u32 ino) {
 // ---------------------------------------------------------------------------
 // Disk Formatting (Block Groups + Lazy UNINIT Groups -> ~14 blocks for 64 GiB!)
 // ---------------------------------------------------------------------------
+
+bool valid_layout(const MiniSuperblock& sb, u64 capacity) {
+    if (capacity < 64 || sb.total_blocks != capacity - 1) {
+        return false;
+    }
+    if (sb.root_ino != 1 || sb.blocks_per_group != MINIOS_FS_MINIFS_GROUP_BLOCKS) {
+        return false;
+    }
+    if (sb.journal_start != MINIOS_FS_MINIFS_JOURNAL_BLOCK || sb.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS) {
+        return false;
+    }
+    const auto groups = 1 + (sb.total_blocks - 1) / MINIOS_FS_MINIFS_GROUP_BLOCKS;
+    if (groups != sb.num_groups || sb.gdt_start != MINIOS_FS_MINIFS_GDT_BLOCK) {
+        return false;
+    }
+    const auto tables = 1 + (groups - 1) / MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS;
+    if (sb.gdt_blocks != tables || sb.gdt_start + tables >= MINIOS_FS_MINIFS_GROUP_BLOCKS) {
+        return false;
+    }
+    if (!sb.inodes_per_group || sb.inodes_per_group > MINIOS_FS_MINIFS_GROUP_BLOCKS) {
+        return false;
+    }
+    if (sb.itable_blocks_per_group * MINIOS_FS_MINIFS_BLOCK_INODES != sb.inodes_per_group) {
+        return false;
+    }
+    if (sb.total_inodes > UINT32_MAX || sb.total_inodes != groups * sb.inodes_per_group) {
+        return false;
+    }
+    const auto metadata = 2ULL + sb.itable_blocks_per_group;
+    const auto last = (groups - 1) * MINIOS_FS_MINIFS_GROUP_BLOCKS;
+    if (last + metadata > sb.total_blocks) {
+        return false;
+    }
+    const auto first_end = groups == 1 ? sb.total_blocks : MINIOS_FS_MINIFS_GROUP_BLOCKS;
+    return sb.gdt_start + tables + metadata < first_end;
+}
+
+bool valid_group(const GroupDesc& group, u64 index) {
+    const auto start = index ? index * MINIOS_FS_MINIFS_GROUP_BLOCKS : g_sb_disk.gdt_start + g_sb_disk.gdt_blocks;
+    const auto end =
+        index + 1 == g_sb_disk.num_groups ? g_sb_disk.total_blocks : (index + 1) * MINIOS_FS_MINIFS_GROUP_BLOCKS;
+    if (group.block_bitmap_blk != start || group.inode_bitmap_blk != start + 1) {
+        return false;
+    }
+    const auto data = start + 2 + g_sb_disk.itable_blocks_per_group;
+    if (group.inode_table_blk != start + 2 || group.data_start_blk != data) {
+        return false;
+    }
+    if (data > end || group.data_blocks_cnt != end - data) {
+        return false;
+    }
+    if (group.free_blocks_cnt > group.data_blocks_cnt || group.free_inodes_cnt > g_sb_disk.inodes_per_group) {
+        return false;
+    }
+    constexpr u32 MINIOS_FS_MINIFS_KNOWN_GROUP_FLAGS =
+        MINIOS_FS_MINIFS_GROUP_BLOCK_UNINIT_MASK | MINIOS_FS_MINIFS_GROUP_INODE_UNINIT_MASK;
+    return !(group.flags & ~MINIOS_FS_MINIFS_KNOWN_GROUP_FLAGS) &&
+           group.itable_zeroed_blks <= g_sb_disk.itable_blocks_per_group;
+}
 
 bool format_disk() {
     u64 raw_blocks = drivers::virtio_blk::total_blocks();
@@ -708,8 +838,13 @@ bool format_disk() {
     g_sb_disk.journal_blocks = MINIOS_FS_MINIFS_JOURNAL_BLOCKS;
     g_sb_disk.root_ino = 1;
 
-    delete[] g_gdt;
+    if (!valid_layout(g_sb_disk, raw_blocks)) {
+        return false;
+    }
     g_gdt = new GroupDesc[num_groups];
+    if (!g_gdt) {
+        return false;
+    }
     memset(g_gdt, 0, num_groups * sizeof(GroupDesc));
 
     for (u32 g = 0; g < num_groups; ++g) {
@@ -740,27 +875,25 @@ bool format_disk() {
         g_gdt[g].itable_zeroed_blks = (g == 0) ? 1U : 0U;
     }
 
-    // 1. Write Superblock (Block 0) & format WAL Journal (Blocks 1..32)
-    memset(g_blk_buf, 0, sizeof(g_blk_buf));
-    memcpy(g_blk_buf, &g_sb_disk, sizeof(MiniSuperblock));
-    if (!drivers::virtio_blk::write_block(MINIOS_FS_MINIFS_SUPER_BLOCK, g_blk_buf)) {
-        return false;
-    }
-
+    // Publish the superblock last, so an interrupted format remains unmounted.
     if (!journal::init(MINIOS_FS_MINIFS_JOURNAL_BLOCK, MINIOS_FS_MINIFS_JOURNAL_BLOCKS, /*format=*/true)) {
         return false;
     }
 
     // 2. Initialize Group 0's bitmaps & first inode-table block + root
     // directory (ino 1)
-    drivers::virtio_blk::write_block(g_gdt[0].block_bitmap_blk, g_zero_blk);
-    drivers::virtio_blk::write_block(g_gdt[0].inode_bitmap_blk, g_zero_blk);
-    drivers::virtio_blk::write_block(g_gdt[0].inode_table_blk, g_zero_blk);
+    const auto cleared = drivers::virtio_blk::write_block(g_gdt[0].block_bitmap_blk, g_zero_blk);
+    if (!cleared) {
+        return false;
+    }
 
     // Mark ino 1 (bit 0) allocated in Group 0's inode bitmap
     memset(g_blk_buf, 0, sizeof(g_blk_buf));
     g_blk_buf[0] = 0x01U;
-    drivers::virtio_blk::write_block(g_gdt[0].inode_bitmap_blk, g_blk_buf);
+    const auto inode_bitmap_written = drivers::virtio_blk::write_block(g_gdt[0].inode_bitmap_blk, g_blk_buf);
+    if (!inode_bitmap_written) {
+        return false;
+    }
     --g_gdt[0].free_inodes_cnt;
 
     // Write root directory DiskInode (ino = 1)
@@ -775,7 +908,10 @@ bool format_disk() {
 
     memset(g_blk_buf, 0, sizeof(g_blk_buf));
     reinterpret_cast<DiskInode*>(g_blk_buf)[0] = root_di;
-    drivers::virtio_blk::write_block(g_gdt[0].inode_table_blk, g_blk_buf);
+    const auto inode_table_written = drivers::virtio_blk::write_block(g_gdt[0].inode_table_blk, g_blk_buf);
+    if (!inode_table_written) {
+        return false;
+    }
 
     // 3. Persist Group Descriptor Table (just 1..8 blocks even for 64 GiB!)
     for (u64 b = 0; b < gdt_blocks; ++b) {
@@ -789,6 +925,13 @@ bool format_disk() {
         if (!drivers::virtio_blk::write_block(MINIOS_FS_MINIFS_GDT_BLOCK + b, g_gdt_blk_buf)) {
             return false;
         }
+    }
+
+    memset(g_blk_buf, 0, sizeof(g_blk_buf));
+    memcpy(g_blk_buf, &g_sb_disk, sizeof(MiniSuperblock));
+    const auto published = drivers::virtio_blk::write_block(MINIOS_FS_MINIFS_SUPER_BLOCK, g_blk_buf);
+    if (!published) {
+        return false;
     }
 
     u64 size_mib = (raw_blocks * static_cast<u64>(4)) / static_cast<u64>(1024);
@@ -901,12 +1044,16 @@ bool insert_child_locked(MetadataTransaction& tx, DiskInode& parent, const DiskI
     return journal::log_write(slot.block, g_dir_buf);
 }
 
+void retry_reclaim_locked();
+
 Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     // 磁盘目录项的宽度由格式版本决定，不能把不同长名称静默截成同一个名字。
     if (strlen(name) >= sizeof(DiskDirEntry::name)) {
         return nullptr;
     }
     sync::IrqLockGuard g(g_fs_lock);
+    // Retry one final-close failure before starting another transaction.
+    retry_reclaim_locked();
     DiskInode parent_di{};
     const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(dir->ino), parent_di);
     if (!loaded_inode) {
@@ -951,12 +1098,19 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type) {
     if (!placed) {
         return nullptr;
     }
+    // 锁内先准备所有会分配内存的对象。提交前失败可直接撤回哈希索引。
+    auto* const child = cache_inode_locked(child_di);
+    if (!child) {
+        return nullptr;
+    }
     const auto committed = tx.commit();
-    if (!committed) {
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        delete inode_ht_detach_locked(child_di.ino);
+        delete child;
         return nullptr;
     }
     dir->size = parent_di.size;
-    return cache_inode_locked(child_di);
+    return child;
 }
 
 Inode* mini_create(Inode* dir, const char* name) {
@@ -992,6 +1146,9 @@ bool detachable_locked(const DiskInode& di) {
 }
 
 bool mini_unlink(Inode* dir, const char* name, Inode* target) {
+    // Serialize the last reference check with cache eviction. A late eviction
+    // must see invalidation before this number can refer to another file.
+    sync::IrqLockGuard writer(target->writeback_lock);
     sync::IrqLockGuard guard(g_fs_lock);
     const auto number = static_cast<u32>(target->ino);
     DiskInode di{};
@@ -1044,12 +1201,13 @@ bool mini_unlink(Inode* dir, const char* name, Inode* target) {
         }
     }
     const auto committed = tx.commit();
-    if (!committed) {
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
         return false;
     }
     target->nlink = 0;
     if (!held) {
-        inode_ht_remove_locked(number);
+        page_cache::invalidate_inode(target);
+        delete inode_ht_detach_locked(number);
     }
     return true;
 }
@@ -1071,7 +1229,21 @@ bool reclaim_unlinked_locked(u32 number) {
     if (!freed) {
         return false;
     }
-    return tx.commit();
+    const auto outcome = tx.commit();
+    return outcome != MINIOS_FS_MINIFS_COMMIT_ABORTED;
+}
+
+void retry_reclaim_locked() {
+    auto* const node = g_pending_reclaims;
+    if (!node || journal::pending()) {
+        return;
+    }
+    const auto freed = reclaim_unlinked_locked(static_cast<u32>(node->inode->ino));
+    if (freed) {
+        g_pending_reclaims = node->next;
+        delete node->inode;
+        delete node;
+    }
 }
 
 void mini_destroy_inode(Inode* inode) {
@@ -1081,22 +1253,25 @@ void mini_destroy_inode(Inode* inode) {
         const auto number = static_cast<u32>(inode->ino);
         // 已同步回收的编号可能已被新文件复用，必须比较对象身份。
         if (inode_ht_find_locked(number) == inode) {
+            auto* const node = inode_ht_detach_locked(number);
             const auto freed = reclaim_unlinked_locked(number);
             if (!freed) {
-                lib::kprintf("[minifs] deferred reclaim failed for inode %u\n", number);
+                node->next = g_pending_reclaims;
+                g_pending_reclaims = node;
+                return;
             }
-            inode_ht_remove_locked(number);
+            delete node;
         }
     }
     delete inode;
 }
 
-usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
+isize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
     sync::IrqLockGuard g(g_fs_lock);
     DiskInode di{};
     const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(dir->ino), di);
     if (!loaded_inode) {
-        return 0;
+        return -1;
     }
 
     usize count = 0;
@@ -1105,22 +1280,36 @@ usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
         u64 pblk{};
         const auto mapped = extent_lookup_locked(di, lb, pblk);
         if (!mapped || !pblk) {
-            return count;
+            return -1;
         }
         const auto loaded = read_meta_blk(pblk, g_dir_buf);
         if (!loaded) {
-            return count;
+            return -1;
         }
         auto* ents = reinterpret_cast<const DiskDirEntry*>(g_dir_buf);
         for (usize j = 0; j < MINIOS_FS_MINIFS_BLOCK_DIRENTS && count < max_entries; ++j) {
             if (ents[j].ino != 0) {
+                if (skip) {
+                    --skip;
+                    continue;
+                }
+                usize length = 0;
+                while (length < sizeof(ents[j].name) && ents[j].name[length]) {
+                    ++length;
+                }
+                if (length == sizeof(ents[j].name)) {
+                    return -1;
+                }
                 memset(&out[count], 0, sizeof(DirEntryInfo));
-                strncpy(out[count].name, ents[j].name, sizeof(out[count].name) - 1);
+                memcpy(out[count].name, ents[j].name, length);
                 out[count].ino = ents[j].ino;
                 out[count].type = static_cast<InodeType>(ents[j].type);
                 DiskInode ci{};
                 const auto child_loaded = read_disk_inode_locked(ents[j].ino, ci);
-                out[count].size = child_loaded ? ci.size : 0;
+                if (!child_loaded) {
+                    return -1;
+                }
+                out[count].size = ci.size;
                 ++count;
             }
         }
@@ -1133,6 +1322,9 @@ usize mini_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
 // ---------------------------------------------------------------------------
 
 bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
+    if (page_idx > UINT32_MAX) {
+        return false;
+    }
     sync::IrqLockGuard g(g_fs_lock);
     DiskInode di{};
     const auto loaded_inode = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
@@ -1153,6 +1345,9 @@ bool mini_read_page(Inode* ino, u64 page_idx, void* buf) {
 }
 
 bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
+    if (page_idx > UINT32_MAX) {
+        return false;
+    }
     sync::IrqLockGuard guard(g_fs_lock);
     DiskInode di{};
     const auto loaded = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
@@ -1193,39 +1388,132 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
     if (!saved) {
         return false;
     }
-    return tx.commit();
+    return tx.commit() == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
 }
 
-void mini_truncate(Inode* ino, u64 new_size) {
+// 只删除文件末尾的映射。已保留的 extent 顺序不变，页内剩余字节和索引同时记入日志。
+bool trim_extents_locked(MetadataTransaction& tx, MiniExtent* extents, u16& count, u64 pages) {
+    while (count) {
+        auto& last = extents[count - 1];
+        const auto end = static_cast<u64>(last.logical_blk) + last.len;
+        if (end <= pages) {
+            break;
+        }
+        const auto keep = pages > last.logical_blk ? pages - last.logical_blk : 0;
+        for (auto i = keep; i < last.len; ++i) {
+            const auto released = free_block_wal_locked(tx, last.phys_blk + i);
+            if (!released) {
+                return false;
+            }
+        }
+        last.len = static_cast<u16>(keep);
+        if (keep) {
+            break;
+        }
+        --count;
+    }
+    return true;
+}
+
+bool trim_tree_locked(MetadataTransaction& tx, DiskInode& di, u64 pages) {
+    if (!valid_root(di.eh)) {
+        return false;
+    }
+    if (!di.eh.depth) {
+        return trim_extents_locked(tx, di.extents, di.eh.entries, pages);
+    }
+    while (di.eh.entries) {
+        const auto block = di.indices[di.eh.entries - 1].leaf_blk;
+        const auto loaded = read_meta_blk(block, g_ext_buf);
+        if (!loaded) {
+            return false;
+        }
+        auto* const leaf = reinterpret_cast<ExtentBlock*>(g_ext_buf);
+        if (!valid_leaf(leaf->eh)) {
+            return false;
+        }
+        const auto trimmed = trim_extents_locked(tx, leaf->extents, leaf->eh.entries, pages);
+        if (!trimmed) {
+            return false;
+        }
+        if (leaf->eh.entries) {
+            return journal::log_write(block, g_ext_buf);
+        }
+        const auto released = free_block_wal_locked(tx, block);
+        if (!released) {
+            return false;
+        }
+        --di.eh.entries;
+    }
+    init_inode_extents(di);
+    return true;
+}
+
+bool shrink_disk_locked(MetadataTransaction& tx, DiskInode& di, u64 size) {
+    const auto page = size / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto tail = size % mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    if (tail) {
+        u64 block{};
+        const auto mapped = extent_lookup_locked(di, static_cast<u32>(page), block);
+        if (!mapped) {
+            return false;
+        }
+        if (block) {
+            const auto loaded = read_meta_blk(block, g_copy_buf);
+            if (!loaded) {
+                return false;
+            }
+            memset(g_copy_buf + tail, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES - tail);
+            const auto logged = journal::log_write(block, g_copy_buf);
+            if (!logged) {
+                return false;
+            }
+        }
+    }
+    return trim_tree_locked(tx, di, page + (tail != 0));
+}
+
+bool mini_truncate(Inode* ino, u64 new_size) {
+    if (new_size > ino->max_bytes) {
+        return false;
+    }
+    sync::IrqLockGuard io(ino->io_lock);
+    if (new_size) {
+        const auto synced = page_cache::sync_inode(ino);
+        if (!synced) {
+            return false;
+        }
+    }
+    sync::IrqLockGuard writer(ino->writeback_lock);
     sync::IrqLockGuard guard(g_fs_lock);
     DiskInode di{};
     const auto loaded = read_disk_inode_locked(static_cast<u32>(ino->ino), di);
-    if (!loaded) {
-        return;
+    if (!loaded || di.ino != ino->ino) {
+        return false;
     }
     MetadataTransaction tx;
     if (!tx) {
-        return;
+        return false;
     }
-    if (new_size == 0) {
-        const auto freed = free_data_locked(tx, di);
-        if (!freed) {
-            return;
+    if (!new_size || new_size < di.size) {
+        const auto trimmed = shrink_disk_locked(tx, di, new_size);
+        if (!trimmed) {
+            return false;
         }
-        init_inode_extents(di);
-        di.mtime_tick = arch::timer::ticks();
     }
+    di.mtime_tick = arch::timer::ticks();
     di.size = new_size;
     const auto saved = write_disk_inode_wal_locked(tx, di);
     if (!saved) {
-        return;
+        return false;
     }
-    const auto committed = tx.commit();
-    if (!committed) {
-        return;
+    const auto complete = tx.commit();
+    if (complete == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
     }
     page_cache::invalidate_inode(ino);
     ino->size = new_size;
+    return complete == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
 }
 
 // 全部数据只写到新块。旧映射一直保留到同一笔 WAL 事务切换 inode 并归还旧块。
@@ -1253,6 +1541,8 @@ bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage)
 }
 
 bool mini_replace(Inode* target, Inode* stage) {
+    sync::IrqLockGuard io(target->io_lock);
+    sync::IrqLockGuard writer(target->writeback_lock);
     sync::IrqLockGuard guard(g_fs_lock);
     DiskInode old{};
     const auto loaded = read_disk_inode_locked(static_cast<u32>(target->ino), old);
@@ -1280,13 +1570,13 @@ bool mini_replace(Inode* target, Inode* stage) {
         return false;
     }
     const auto committed = tx.commit();
-    if (!committed && !journal::pending()) {
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
         return false;
     }
     // 已经持久化但写回失败时仍报告失败，mv 必须保留源文件。回放后使用新版本。
     page_cache::invalidate_inode(target);
     target->size = next.size;
-    return committed;
+    return committed == MINIOS_FS_MINIFS_COMMIT_COMPLETE;
 }
 
 const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
@@ -1305,8 +1595,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
 
 }  // namespace
 
-Superblock* create_minifs(bool format_if_needed) {
-    inode_ht_clear_locked();
+static Superblock* mount_minifs(bool format_if_needed) {
     g_blk_group_hint = 0;
     g_ino_group_hint = 0;
     g_ext_coalesces = 0;
@@ -1332,8 +1621,7 @@ Superblock* create_minifs(bool format_if_needed) {
             return nullptr;
         }
     } else {
-        if (g_sb_disk.journal_start != MINIOS_FS_MINIFS_JOURNAL_BLOCK ||
-            g_sb_disk.journal_blocks != MINIOS_FS_MINIFS_JOURNAL_BLOCKS) {
+        if (!valid_layout(g_sb_disk, drivers::virtio_blk::total_blocks())) {
             return nullptr;
         }
         if (!journal::init(g_sb_disk.journal_start, g_sb_disk.journal_blocks, false)) {
@@ -1345,18 +1633,28 @@ Superblock* create_minifs(bool format_if_needed) {
         }
 
         // Reload Group Descriptor Table into RAM after WAL replay
-        delete[] g_gdt;
         g_gdt = new GroupDesc[g_sb_disk.num_groups];
+        if (!g_gdt) {
+            return nullptr;
+        }
         for (u64 b = 0; b < g_sb_disk.gdt_blocks; ++b) {
             if (!drivers::virtio_blk::read_block(g_sb_disk.gdt_start + b, g_gdt_blk_buf)) {
                 return nullptr;
             }
             u32 base_g = static_cast<u32>(b * MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS);
+            if (base_g >= g_sb_disk.num_groups) {
+                return nullptr;
+            }
             u32 cnt = g_sb_disk.num_groups - base_g;
             if (cnt > MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS) {
                 cnt = static_cast<u32>(MINIOS_FS_MINIFS_BLOCK_DESCRIPTORS);
             }
             memcpy(&g_gdt[base_g], g_gdt_blk_buf, cnt * sizeof(GroupDesc));
+            for (u32 i = 0; i < cnt; ++i) {
+                if (!valid_group(g_gdt[base_g + i], base_g + i)) {
+                    return nullptr;
+                }
+            }
         }
 
         u64 size_mib = ((g_sb_disk.total_blocks + 1ULL) * static_cast<u64>(4)) / static_cast<u64>(1024);
@@ -1367,6 +1665,9 @@ Superblock* create_minifs(bool format_if_needed) {
     }
 
     g_vfs_sb = new Superblock();
+    if (!g_vfs_sb) {
+        return nullptr;
+    }
     strncpy(g_vfs_sb->fs_type, "minifs", sizeof(g_vfs_sb->fs_type) - 1);
 
     Inode* root_ino = load_vfs_inode_locked(g_sb_disk.root_ino);
@@ -1374,7 +1675,13 @@ Superblock* create_minifs(bool format_if_needed) {
         return nullptr;
     }
 
+    if (root_ino->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return nullptr;
+    }
     auto* root_d = new Dentry();
+    if (!root_d) {
+        return nullptr;
+    }
     strncpy(root_d->name, "mnt", sizeof(root_d->name) - 1);
     root_d->inode.store(root_ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     root_d->init_lists();
@@ -1382,6 +1689,21 @@ Superblock* create_minifs(bool format_if_needed) {
     g_vfs_sb->root = root_d;
     g_mounted = true;
     return g_vfs_sb;
+}
+
+Superblock* create_minifs(bool format_if_needed) {
+    if (g_mounted) {
+        return nullptr;
+    }
+    auto* const mounted = mount_minifs(format_if_needed);
+    if (!mounted) {
+        inode_ht_clear_locked();
+        delete[] g_gdt;
+        g_gdt = nullptr;
+        delete g_vfs_sb;
+        g_vfs_sb = nullptr;
+    }
+    return mounted;
 }
 
 bool get_minifs_stats(MiniFsStats& out) {

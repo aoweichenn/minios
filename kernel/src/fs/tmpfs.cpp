@@ -65,9 +65,7 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     return ino;
 }
 
-LookupResult tmp_lookup(Inode* dir, const char* name) {
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
-    sync::IrqLockGuard g(d->lock);
+LookupResult lookup_locked(TmpInodeData* d, const char* name) {
     for (lib::ListHead* cur = d->entries.next; cur != &d->entries; cur = cur->next) {
         TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
         if (strcmp(e->name, name) == 0) {
@@ -77,22 +75,31 @@ LookupResult tmp_lookup(Inode* dir, const char* name) {
     return {};
 }
 
+LookupResult tmp_lookup(Inode* dir, const char* name) {
+    auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
+    sync::IrqLockGuard guard(d->lock);
+    return lookup_locked(d, name);
+}
+
 Inode* tmp_create_common(Inode* dir, const char* name, InodeType type) {
-    if (tmp_lookup(dir, name).inode != nullptr) {
+    auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
+    sync::IrqLockGuard guard(d->lock);
+    if (lookup_locked(d, name).inode) {
         return nullptr;
     }
-    Inode* child = make_tmp_inode(dir->sb, type);
+    lib::ScopedOwner<TmpDirEntry> ent(new TmpDirEntry());
+    if (!ent) {
+        return nullptr;
+    }
+    auto* const child = make_tmp_inode(dir->sb, type);
     if (!child) {
         return nullptr;
     }
-    auto* ent = new TmpDirEntry();
     strncpy(ent->name, name, sizeof(ent->name) - 1);
     ent->inode = child;
     ent->link.init();
 
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
-    sync::IrqLockGuard g(d->lock);
-    d->entries.push_back(&ent->link);
+    d->entries.push_back(&ent.release()->link);
     return child;
 }
 
@@ -105,17 +112,20 @@ Inode* tmp_mkdir(Inode* dir, const char* name) {
 }
 
 bool tmp_link(Inode* dir, const char* name, Inode* target) {
-    if (tmp_lookup(dir, name).inode != nullptr) {
+    auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
+    sync::IrqLockGuard guard(d->lock);
+    if (dir->sb != target->sb || lookup_locked(d, name).inode) {
         return false;
     }
     auto* ent = new TmpDirEntry();
+    if (!ent) {
+        return false;
+    }
     strncpy(ent->name, name, sizeof(ent->name) - 1);
     ent->inode = target;
     ent->link.init();
     ++target->nlink;
 
-    auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
-    sync::IrqLockGuard g(d->lock);
     d->entries.push_back(&ent->link);
     return true;
 }
@@ -154,11 +164,15 @@ bool tmp_unlink(Inode* dir, const char* name, Inode* target) {
     return true;
 }
 
-usize tmp_readdir(Inode* dir, DirEntryInfo* out, usize max_entries) {
+isize tmp_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
     auto* d = static_cast<TmpInodeData*>(dir->fs_priv);
     usize count = 0;
     sync::IrqLockGuard g(d->lock);
     for (lib::ListHead* cur = d->entries.next; cur != &d->entries && count < max_entries; cur = cur->next) {
+        if (skip) {
+            --skip;
+            continue;
+        }
         TmpDirEntry* e = lib::container_of(cur, &TmpDirEntry::link);
         memcpy(out[count].name, e->name, sizeof(e->name));
         out[count].ino = e->inode->ino;
@@ -215,33 +229,63 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     return true;
 }
 
-void tmp_truncate(Inode* ino, u64 new_size) {
-    page_cache::invalidate_inode(ino);
-    auto* const d = static_cast<TmpInodeData*>(ino->fs_priv);
-    PageIndex* removed = nullptr;
-    {
-        sync::IrqLockGuard guard(d->lock);
-        if (!new_size) {
-            removed = d->index;
-            d->index = nullptr;
-        }
-        ino->size = new_size;
-    }
-    if (!removed) {
-        return;
-    }
-    for (auto* table : removed->tables) {
+// 锁内只遍历已分配的二级表，保留边界页的前缀，释放不再使用的页和表。
+void trim_index(PageIndex* index, u64 size) {
+    const auto first = size / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto tail = size % mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    for (usize i = first / MINIOS_FS_TMPFS_TABLE_ENTRIES; i < MINIOS_FS_TMPFS_TABLE_ENTRIES; ++i) {
+        auto*& table = index->tables[i];
         if (!table) {
             continue;
         }
-        for (const auto page : table->pages) {
-            if (page) {
-                mm::buddy::free_page(page);
+        bool used = false;
+        for (usize j = 0; j < MINIOS_FS_TMPFS_TABLE_ENTRIES; ++j) {
+            auto& pa = table->pages[j];
+            if (!pa) {
+                continue;
+            }
+            const auto page = i * MINIOS_FS_TMPFS_TABLE_ENTRIES + j;
+            if (page == first && tail) {
+                memset(arch::direct_ptr<u8>(pa) + tail, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES - tail);
+                used = true;
+            } else if (page >= first) {
+                mm::buddy::free_page(pa);
+                pa = 0;
+            } else {
+                used = true;
             }
         }
-        delete table;
+        if (!used) {
+            delete table;
+            table = nullptr;
+        }
     }
-    delete removed;
+}
+
+bool tmp_truncate(Inode* ino, u64 new_size) {
+    if (new_size > ino->max_bytes) {
+        return false;
+    }
+    sync::IrqLockGuard io(ino->io_lock);
+    if (new_size) {
+        const auto synced = page_cache::sync_inode(ino);
+        if (!synced) {
+            return false;
+        }
+    }
+    sync::IrqLockGuard writer(ino->writeback_lock);
+    auto* const d = static_cast<TmpInodeData*>(ino->fs_priv);
+    sync::IrqLockGuard guard(d->lock);
+    if (d->index && new_size <= ino->size) {
+        trim_index(d->index, new_size);
+    }
+    if (!new_size) {
+        delete d->index;
+        d->index = nullptr;
+    }
+    ino->size = new_size;
+    page_cache::invalidate_inode(ino);
+    return true;
 }
 
 void tmp_destroy_inode(Inode* ino) {
@@ -258,13 +302,15 @@ void tmp_destroy_inode(Inode* ino) {
 bool tmp_replace(Inode* target, Inode* stage) {
     auto* const current = static_cast<TmpInodeData*>(target->fs_priv);
     auto* const pending = static_cast<TmpInodeData*>(stage->fs_priv);
-    page_cache::invalidate_inode(target);
+    sync::IrqLockGuard io(target->io_lock);
+    sync::IrqLockGuard writer(target->writeback_lock);
     sync::IrqLockGuard guard(current->lock);
     // 只交换页索引，不替换 inode。已有打开句柄和硬链接仍指向同一文件。
     auto* const previous = current->index;
     current->index = pending->index;
     pending->index = previous;
     target->size = stage->size;
+    page_cache::invalidate_inode(target);
     return true;
 }
 
@@ -360,22 +406,23 @@ bool replace_contents(File* source, File* destination) {
 }
 
 Superblock* create_tmpfs() {
-    auto* sb = new Superblock();
-    strncpy(sb->fs_type, "tmpfs", sizeof(sb->fs_type) - 1);
-
-    Inode* root_ino = make_tmp_inode(sb, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
-    if (!root_ino) {
-        delete sb;
+    lib::ScopedOwner<Superblock> sb(new Superblock());
+    lib::ScopedOwner<Dentry> root_d(new Dentry());
+    if (!sb || !root_d) {
         return nullptr;
     }
-    auto* root_d = new Dentry();
+    memcpy(sb->fs_type, "tmpfs", sizeof("tmpfs"));
+    auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
+    if (!root_ino) {
+        return nullptr;
+    }
     strncpy(root_d->name, "/", sizeof(root_d->name) - 1);
-    root_d->parent = root_d;
+    root_d->parent = root_d.get();
     root_d->inode.store(root_ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     root_d->init_lists();
 
-    sb->root = root_d;
-    return sb;
+    sb->root = root_d.release();
+    return sb.release();
 }
 
 }  // namespace fs

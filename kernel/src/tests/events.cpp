@@ -178,6 +178,16 @@ static void test_registration_race() {
     KASSERT(epoll_wait(ep, events, 2, 0) == 0, "stale event");
     close(ep);
     lib::kprintf("[epoll] registration race: PASS\n");
+    auto* const separate = epoll_create();
+    KASSERT(separate, "epoll fixture");
+    const auto first = epoll_ctl(separate, MINIOS_FS_EPOLL_ADD_OP, &target, &ev);
+    const auto second = epoll_ctl(separate, MINIOS_FS_EPOLL_ADD_OP, &target, &ev);
+    KASSERT(first && !second, "duplicate epoll registration");
+    const auto removed = epoll_ctl(separate, MINIOS_FS_EPOLL_DEL_OP, &target, nullptr);
+    const auto again = epoll_ctl(separate, MINIOS_FS_EPOLL_DEL_OP, &target, nullptr);
+    KASSERT(removed && !again, "duplicate epoll removal");
+    close(separate);
+    KASSERT(target.refcount.load() == 1, "epoll leaked reference");
 }
 
 void check_events() {
@@ -200,6 +210,9 @@ void check_events() {
         // Initially empty -> 0 ready events
         EpollEvent out[4];
         KASSERT(epoll_wait(ep, out, 4, 0) == 0, "empty pipe should not be readable");
+        const auto expired = epoll_wait(ep, out, 4, 1);
+        KASSERT(expired == 0, "finite epoll wait must expire on an empty pipe");
+        KASSERT(sched::current()->sleep_link.empty(), "timed wait left a timer attached");
 
         // Write 10 bytes -> LT fires EPOLLIN
         KASSERT(write(pw, "0123456789", 10) == 10, "pipe write failed");

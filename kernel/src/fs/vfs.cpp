@@ -41,7 +41,7 @@ struct MountPoint {
 constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
 
 sync::IrqSpinLock g_dcache_lock;
-lib::ListHead g_dcache_buckets[MINIOS_FS_DCACHE_HASH_BUCKETS];
+lib::Atomic<Dentry*> g_dcache_buckets[MINIOS_FS_DCACHE_HASH_BUCKETS];
 Dentry* g_root_dentry = nullptr;
 
 MountPoint g_mounts[MINIOS_FS_VFS_MOUNT_LIMIT];
@@ -68,8 +68,8 @@ Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
     usize bucket = dcache_hash(parent, name);
     sync::rcu::ReadGuard rcu_guard;
 
-    for (lib::ListHead* cur = g_dcache_buckets[bucket].next; cur != &g_dcache_buckets[bucket]; cur = cur->next) {
-        Dentry* d = lib::container_of(cur, &Dentry::hash_link);
+    auto* const head = g_dcache_buckets[bucket].load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    for (auto* d = head; d; d = d->hash_next) {
         u64 seq = d->d_seq.read_begin();
         bool match = (d->parent == parent && strcmp(d->name, name) == 0);
         if (d->d_seq.read_retry(seq)) {
@@ -89,8 +89,8 @@ Dentry* dcache_lookup_rcu(Dentry* parent, const char* name) {
 Dentry* dcache_lookup_ref(Dentry* parent, const char* name) {
     usize bucket = dcache_hash(parent, name);
     sync::IrqLockGuard g(g_dcache_lock);
-    for (lib::ListHead* cur = g_dcache_buckets[bucket].next; cur != &g_dcache_buckets[bucket]; cur = cur->next) {
-        Dentry* d = lib::container_of(cur, &Dentry::hash_link);
+    auto* const head = g_dcache_buckets[bucket].load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    for (auto* d = head; d; d = d->hash_next) {
         if (d->parent == parent && strcmp(d->name, name) == 0) {
             g_ref_hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
             if (d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == nullptr) {
@@ -105,8 +105,8 @@ Dentry* dcache_lookup_ref(Dentry* parent, const char* name) {
 void dcache_insert(Dentry* d) {
     usize bucket = dcache_hash(d->parent, d->name);
     sync::IrqLockGuard g(g_dcache_lock);
-    d->hash_link.init();
-    g_dcache_buckets[bucket].push_front(&d->hash_link);
+    d->hash_next = g_dcache_buckets[bucket].load();
+    g_dcache_buckets[bucket].store(d, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
 void dcache_drop(Dentry* d) {
@@ -137,48 +137,64 @@ Dentry* lookup_child(Dentry* parent, const char* name, bool allow_negative) {
         return nullptr;
     }
 
-    Inode* dir_ino = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!dir_ino || dir_ino->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return nullptr;
-    }
-
-    // 1. Try lock-free RCU-walk in Dcache first!
-    Dentry* d = dcache_lookup_rcu(parent, name);
-    if (!d) {
-        // 2. Fallback to locked REF-walk in Dcache
-        d = dcache_lookup_ref(parent, name);
-    }
-
-    if (d) {
-        Inode* ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (ino != nullptr || allow_negative) {
+    // Cached names and their superblock are immutable. Check the version
+    // after reading the cached result, so a concurrent rollback forces retry.
+    auto* d = dcache_lookup_rcu(parent, name);
+    if (d && d->owner_sb) {
+        const auto version = d->namespace_version.load();
+        const auto present = d->inode.load() != nullptr;
+        if (version == d->owner_sb->namespace_version.load()) {
+            if (!allow_negative && !present) {
+                return nullptr;
+            }
             return follow_mount(d);
         }
-        return nullptr;  // Cached negative dentry!
     }
-
-    // 3. Dcache miss: ask underlying filesystem's InodeOps::lookup()
-    g_misses.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    if (!dir_ino->iops || !dir_ino->iops->lookup) {
+    // 同一父目录下只允许一个发布者。先取父锁，再取子项锁。
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    auto* const dir = parent->inode.load();
+    if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return nullptr;
     }
-    const auto result = dir_ino->iops->lookup(dir_ino, name);
-    if (result.failed) {
+    // Recheck the bucket after taking the lock, even on a previous miss.
+    d = dcache_lookup_ref(parent, name);
+    const auto version = dir->sb ? dir->sb->namespace_version.load() : 0;
+    if (!d || d->namespace_version.load() != version) {
+        if (!dir->iops || !dir->iops->lookup) {
+            return nullptr;
+        }
+        g_misses.fetch_add(1);
+        lib::ScopedOwner<Dentry> pending(d ? nullptr : new Dentry());
+        if (!d && !pending) {
+            return nullptr;
+        }
+        const auto result = dir->iops->lookup(dir, name);
+        if (result.failed) {
+            return nullptr;
+        }
+        if (d) {
+            sync::IrqLockGuard guard(d->lifetime_lock);
+            auto* const old = d->inode.exchange(result.inode);
+            d->namespace_version.store(version);
+            if (old && old != result.inode) {
+                old->nlink = 0;
+                inode_put_ref(old);
+            }
+        } else {
+            d = pending.release();
+            memcpy(d->name, name, strlen(name) + 1);
+            d->parent = parent;
+            d->owner_sb = dir->sb;
+            d->namespace_version.store(version);
+            d->inode.store(result.inode);
+            d->init_lists();
+            dcache_insert(d);
+        }
+    }
+    if (!allow_negative && !d->inode.load()) {
         return nullptr;
     }
-    auto* const child_ino = result.inode;
-
-    auto* nd = new Dentry();
-    strncpy(nd->name, name, sizeof(nd->name) - 1);
-    nd->parent = parent;
-    nd->inode.store(child_ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    nd->init_lists();
-    dcache_insert(nd);
-
-    if (child_ino == nullptr && !allow_negative) {
-        return nullptr;
-    }
-    return follow_mount(nd);
+    return follow_mount(d);
 }
 
 // Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
@@ -218,6 +234,9 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
         }
 
         if (*next == '\0') {
+            if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
+                return false;
+            }
             out_parent = follow_mount(cur);
             memcpy(out_name, comp, len + 1);
             return out_parent != nullptr;
@@ -235,6 +254,13 @@ bool resolve_parent(const char* path, Dentry*& out_parent, char out_name[abi::MI
                 return false;
             }
         }
+        {
+            sync::IrqLockGuard guard(cur->lifetime_lock);
+            const auto* const node = cur->inode.load();
+            if (!node || node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+                return false;
+            }
+        }
         p = next;
     }
 }
@@ -245,6 +271,8 @@ bool has_inode_ops(const Inode* inode) {
 bool has_file_ops(const File* file) {
     return file && file->fops;
 }
+}  // namespace
+
 void inode_get_ref(Inode* inode) {
     if (inode) {
         inode->refcount.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
@@ -263,12 +291,18 @@ void inode_put_ref(Inode* inode) {
     if (inode->nlink != 0) {
         return;
     }
+    if (inode->anonymous) {
+        page_cache::invalidate_inode(inode);
+        delete inode;
+        return;
+    }
     sync::rcu::synchronize();
     if (inode->iops && inode->iops->destroy) {
         inode->iops->destroy(inode);
     }
 }
 
+namespace {
 void mount_required(const char* path, Superblock* sb, const char* driver) {
     if (!sb) {
         KPANIC("Failed to mount %s (%s)", path, driver);
@@ -308,15 +342,21 @@ bool mount(const char* mountpoint, Superblock* sb) {
     if (!mountpoint || !sb) {
         return false;
     }
-    if (!sb->root) {
+    if (!sb->root || sb->root->mount_root) {
         return false;
     }
     if (g_num_mounts >= MINIOS_FS_VFS_MOUNT_LIMIT) {
         return false;
     }
 
+    for (usize i = 0; i < g_num_mounts; ++i) {
+        if (strcmp(g_mounts[i].path, mountpoint) == 0) {
+            return false;
+        }
+    }
     if (strcmp(mountpoint, "/") == 0) {
         g_root_dentry = sb->root;
+        g_root_dentry->mount_root = true;
         strncpy(g_mounts[g_num_mounts].path, "/", sizeof(g_mounts[0].path) - 1);
         g_mounts[g_num_mounts].sb = sb;
         g_mounts[g_num_mounts].mountpoint_dentry = g_root_dentry;
@@ -325,11 +365,17 @@ bool mount(const char* mountpoint, Superblock* sb) {
     }
 
     Dentry* mp = path_lookup(mountpoint, /*allow_negative=*/false);
-    if (!mp) {
+    if (!mp || mp->mount_root) {
         return false;
     }
-    mp->mounted.store(sb, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    sync::IrqLockGuard guard(mp->lifetime_lock);
+    const auto* const dir = mp->inode.load();
+    if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return false;
+    }
+    sb->root->mount_root = true;
     sb->root->parent = mp->parent;
+    mp->mounted.store(sb, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 
     strncpy(g_mounts[g_num_mounts].path, mountpoint, sizeof(g_mounts[0].path) - 1);
     g_mounts[g_num_mounts].sb = sb;
@@ -384,9 +430,27 @@ Dentry* path_lookup(const char* path, bool allow_negative) {
                 return nullptr;
             }
         }
+        if (slash != next) {
+            sync::IrqLockGuard guard(cur->lifetime_lock);
+            const auto* const node = cur->inode.load();
+            if (!node || node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+                return nullptr;
+            }
+        }
         p = next;
     }
     return cur;
+}
+
+Inode* lookup_inode(const char* path) {
+    auto* const d = path_lookup(path);
+    if (!d) {
+        return nullptr;
+    }
+    sync::IrqLockGuard guard(d->lifetime_lock);
+    auto* const inode = d->inode.load();
+    inode_get_ref(inode);
+    return inode;
 }
 
 File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
@@ -395,6 +459,8 @@ File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
         return nullptr;
     }
     ino->type = type;
+    ino->anonymous = true;
+    ino->nlink = 0;
     ino->fops = fops;
     ino->init_lists();
 
@@ -403,6 +469,7 @@ File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
         return nullptr;
     }
     f->inode = ino.release();
+    f->flags = MINIOS_FS_OPEN_RDWR_MODE;
     f->fops = fops;
     f->priv = priv;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
@@ -424,56 +491,94 @@ void file_put(File* f) {
         if (f->fops && f->fops->close) {
             f->fops->close(f);
         }
-        // Anonymous files own their lightweight inode.
-        if (f->dentry == nullptr) {
-            if (f->inode != nullptr) {
-                delete f->inode;
-            }
-        } else {
-            inode_put_ref(f->inode);
-        }
+        inode_put_ref(f->inode);
         delete f;
     }
 }
 
+namespace {
+bool can_open(const Inode& inode, u32 mode, bool truncate) {
+    if (inode.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return mode == MINIOS_FS_OPEN_RDONLY_MODE && !truncate;
+    }
+    if (truncate) {
+        return inode.iops && inode.iops->truncate;
+    }
+    return true;
+}
+// Creation requires the caller to hold the parent lock before the child lock.
+Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool truncate) {
+    const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
+    sync::IrqLockGuard guard(d->lifetime_lock);
+    auto* ino = d->inode.load();
+    if (ino && create) {
+        if (flags & MINIOS_FS_OPEN_EXCLUSIVE_MASK) {
+            return nullptr;
+        }
+    }
+    if (!ino) {
+        if (!create || !d->parent) {
+            return nullptr;
+        }
+        if (d->parent == d) {
+            return nullptr;
+        }
+        auto* const dir = d->parent->inode.load();
+        if (!has_inode_ops(dir) || !dir->iops->create) {
+            return nullptr;
+        }
+        ino = dir->iops->create(dir, d->name);
+        if (!ino) {
+            return nullptr;
+        }
+        sync::SeqWriteGuard writer(d->d_seq);
+        d->inode.store(ino);
+    }
+    if (!can_open(*ino, mode, truncate)) {
+        return nullptr;
+    }
+    inode_get_ref(ino);
+    return ino;
+}
+}  // namespace
+
 File* open(const char* path, u32 flags) {
+    constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
+    const auto mode = flags & MINIOS_FS_OPEN_ACCESS_MASK;
+    const auto truncate = (flags & MINIOS_FS_OPEN_TRUNCATE_MASK) != 0;
+    if (mode == MINIOS_FS_OPEN_ACCESS_MASK) {
+        return nullptr;
+    }
+    if (truncate && mode == MINIOS_FS_OPEN_RDONLY_MODE) {
+        return nullptr;
+    }
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
     auto* const d = path_lookup(path, create);
     if (!d) {
         return nullptr;
     }
-    Inode* ino = nullptr;
-    {
-        sync::IrqLockGuard guard(d->lifetime_lock);
-        ino = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (!ino) {
-            if (!create || !d->parent) {
-                return nullptr;
-            }
-            auto* const dir = d->parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-            if (!has_inode_ops(dir) || !dir->iops->create) {
-                return nullptr;
-            }
-            // 只有确认不存在的末级分量才有负目录项，失败的查找不能触发创建。
-            ino = dir->iops->create(dir, d->name);
-            if (!ino) {
-                return nullptr;
-            }
-            sync::SeqWriteGuard writer(d->d_seq);
-            d->inode.store(ino, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        }
-        inode_get_ref(ino);
-    }
-
-    const auto can_truncate = ino->iops && ino->iops->truncate;
-    if ((flags & MINIOS_FS_OPEN_TRUNCATE_MASK) && can_truncate) {
-        ino->iops->truncate(ino, 0);
-    }
-
-    auto* f = new File();
+    lib::ScopedOwner<File> f(new File());
     if (!f) {
-        inode_put_ref(ino);
         return nullptr;
+    }
+    Inode* ino = nullptr;
+    const auto has_parent = d->parent && d->parent != d;
+    const auto can_create = has_parent && !d->mount_root;
+    if (create && can_create) {
+        sync::IrqLockGuard parent(d->parent->lifetime_lock);
+        ino = acquire_open_inode(d, flags, mode, truncate);
+    } else {
+        ino = acquire_open_inode(d, flags, mode, truncate);
+    }
+    if (!ino) {
+        return nullptr;
+    }
+    if (truncate) {
+        const auto resized = ino->iops->truncate(ino, 0);
+        if (!resized) {
+            inode_put_ref(ino);
+            return nullptr;
+        }
     }
     f->dentry = d;
     f->inode = ino;
@@ -481,11 +586,17 @@ File* open(const char* path, u32 flags) {
     f->flags = flags;
     f->fops = ino->fops ? ino->fops : &MINIOS_FS_CACHE_FILE_OPS;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    return f;
+    return f.release();
 }
 
 isize read(File* file, void* buf, usize len) {
     if (!has_file_ops(file) || !file->fops->read) {
+        return -1;
+    }
+    if (file->flags & MINIOS_FS_OPEN_WRONLY_MODE) {
+        return -1;
+    }
+    if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
     }
     u64 t0 = arch::read_time();
@@ -496,6 +607,12 @@ isize read(File* file, void* buf, usize len) {
 
 isize write(File* file, const void* buf, usize len) {
     if (!has_file_ops(file) || !file->fops->write) {
+        return -1;
+    }
+    if (!(file->flags & (MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE))) {
+        return -1;
+    }
+    if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
     }
     return file->fops->write(file, buf, len);
@@ -515,32 +632,33 @@ void close(File* file) {
 bool mkdir(const char* path) {
     Dentry* parent = nullptr;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
-    if (!resolve_parent(path, parent, name)) {
+    const auto resolved = resolve_parent(path, parent, name);
+    if (!resolved) {
         return false;
     }
 
-    Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    auto* const entry = lookup_child(parent, name, true);
+    if (!entry || entry->mount_root) {
+        return false;
+    }
+    if (entry->parent != parent) {
+        return false;
+    }
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    sync::IrqLockGuard guard(entry->lifetime_lock);
+    auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->mkdir) {
         return false;
     }
-
-    Inode* created = dir->iops->mkdir(dir, name);
+    if (entry->inode.load()) {
+        return false;
+    }
+    auto* const created = dir->iops->mkdir(dir, name);
     if (!created) {
         return false;
     }
-
-    Dentry* existing = dcache_lookup_ref(parent, name);
-    if (existing) {
-        sync::SeqWriteGuard sw(existing->d_seq);
-        existing->inode.store(created, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    } else {
-        auto* d = new Dentry();
-        strncpy(d->name, name, sizeof(d->name) - 1);
-        d->parent = parent;
-        d->inode.store(created, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        d->init_lists();
-        dcache_insert(d);
-    }
+    sync::SeqWriteGuard writer(entry->d_seq);
+    entry->inode.store(created);
     return true;
 }
 
@@ -553,10 +671,14 @@ bool unlink(const char* path) {
     }
 
     Dentry* target_d = path_lookup(path, /*allow_negative=*/false);
-    if (!target_d) {
+    if (!target_d || target_d->mount_root) {
         return false;
     }
-    auto* const dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (target_d->parent != parent || target_d == parent) {
+        return false;
+    }
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->unlink) {
         return false;
     }
@@ -570,6 +692,7 @@ bool unlink(const char* path) {
         if (!target || target->sb != dir->sb) {
             return false;
         }
+        sync::IrqLockGuard links(target->links_lock);
         const auto removed = dir->iops->unlink(dir, name, target);
         if (!removed) {
             return false;
@@ -584,49 +707,62 @@ bool unlink(const char* path) {
 }
 
 bool link(const char* old_path, const char* new_path) {
-    Dentry* old_d = path_lookup(old_path, /*allow_negative=*/false);
-    if (!old_d) {
+    lib::ScopedOwner<Inode, inode_put_ref> source(lookup_inode(old_path));
+    auto* const target = source.get();
+    if (!target || target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return false;
     }
-    Inode* target = old_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!target || target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return false;
-    }
-
     Dentry* parent = nullptr;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
-    if (!resolve_parent(new_path, parent, name)) {
+    if (!valid_path(new_path)) {
         return false;
     }
-
-    Inode* dir = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    const auto length = strlen(new_path);
+    if (!length || new_path[length - 1] == '/') {
+        return false;
+    }
+    const auto resolved = resolve_parent(new_path, parent, name);
+    if (!resolved) {
+        return false;
+    }
+    auto* const entry = lookup_child(parent, name, true);
+    if (!entry || entry->mount_root) {
+        return false;
+    }
+    if (entry->parent != parent) {
+        return false;
+    }
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    sync::IrqLockGuard guard(entry->lifetime_lock);
+    auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->link) {
         return false;
     }
-    if (!dir->iops->link(dir, name, target)) {
+    if (target->sb != dir->sb || entry->inode.load()) {
         return false;
     }
-
-    Dentry* existing = dcache_lookup_ref(parent, name);
-    if (existing) {
-        sync::SeqWriteGuard sw(existing->d_seq);
-        existing->inode.store(target, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    } else {
-        auto* d = new Dentry();
-        strncpy(d->name, name, sizeof(d->name) - 1);
-        d->parent = parent;
-        d->inode.store(target, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-        d->init_lists();
-        dcache_insert(d);
+    sync::IrqLockGuard links(target->links_lock);
+    if (!target->nlink || target->nlink == UINT32_MAX) {
+        return false;
     }
+    const auto linked = dir->iops->link(dir, name, target);
+    if (!linked) {
+        return false;
+    }
+    sync::SeqWriteGuard writer(entry->d_seq);
+    entry->inode.store(target);
     return true;
 }
 
-usize readdir(const char* path, DirEntryInfo* out, usize max_entries) {
+usize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip) {
+    if (!out || !max_entries) {
+        return 0;
+    }
     Dentry* d = path_lookup(path, /*allow_negative=*/false);
     if (!d) {
         return 0;
     }
+    sync::IrqLockGuard guard(d->lifetime_lock);
     Inode* dir = d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return 0;
@@ -634,7 +770,8 @@ usize readdir(const char* path, DirEntryInfo* out, usize max_entries) {
     if (!dir->iops || !dir->iops->readdir) {
         return 0;
     }
-    return dir->iops->readdir(dir, out, max_entries);
+    const auto count = dir->iops->readdir(dir, out, max_entries, skip);
+    return count > 0 ? static_cast<usize>(count) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -645,7 +782,7 @@ void init() {
     g_kernel_fdt = new FdTable();
     KASSERT(g_kernel_fdt, "kernel fd table");
     for (usize i = 0; i < MINIOS_FS_DCACHE_HASH_BUCKETS; ++i) {
-        g_dcache_buckets[i].init();
+        g_dcache_buckets[i].store(nullptr);
     }
     g_num_mounts = 0;
     page_cache::init();
@@ -665,7 +802,8 @@ void init() {
     }
     mount_required("/proc", create_procfs(), "procfs");
 
-    drivers::virtio_blk::init();
+    const auto disk_ready = drivers::virtio_blk::init();
+    KASSERT(disk_ready, "VirtIO block negotiation failed");
     mount_required("/mnt", create_minifs(/*format_if_needed=*/true), "minifs");
     mount_required("/overlay", create_overlayfs("/lower", "/upper"), "overlayfs");
     mount_required("/cow", cowfs::create_cowfs(), "cowfs");

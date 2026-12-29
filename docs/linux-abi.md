@@ -38,7 +38,7 @@ make -s -j6 test-linux
 | 接口 | 当前行为与缺口 |
 | --- | --- |
 | `openat`、`newfstatat`、`fstat` | 绝对路径和只读文件子集，尚无完整相对路径、权限与时间戳语义 |
-| `read`、`sendfile`、`getdents64` | 单次文件读最多 512 字节，`sendfile` 仅支持向串口输出且未指定偏移，目录最多 64 项 |
+| `read`、`sendfile`、`getdents64` | 单次文件读最多 512 字节，`sendfile` 仅支持向串口输出且未指定偏移，目录每批最多 64 项，目录未变动时可按已返回的项数继续读取 |
 | `write`、`writev`、`ioctl` | 标准输出和标准错误共用串口。`ioctl` 返回 `-ENOTTY` |
 | `fcntl`、`prlimit64` | 支持 `F_DUPFD` 和当前进程的 `RLIMIT_NOFILE`，硬限制固定为 65,536 |
 | `brk`、`mmap`、`munmap` | 仅支持课程堆和部分私有匿名映射，缺少动态链接器和完整映射标志 |

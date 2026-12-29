@@ -55,6 +55,7 @@ struct EpItem {
 // Core epoll kernel object (analogous to Linux `struct eventpoll` in
 // fs/eventpoll.c)
 struct EventPoll {
+    sync::IrqSpinLock registration_lock;
     sync::IrqSpinLock lock;
     lib::ListHead items;
     lib::ListHead ready_list;
@@ -158,6 +159,16 @@ const FileOps MINIOS_FS_EPOLL_FILE_OPS = {
 bool add_interest(EventPoll* ep, File* target_file, const EpollEvent* ev) {
     if (!ev) {
         return false;
+    }
+    // 只串行化同一 epoll 的 ADD。回调只取 lock，挂接到目标等待队列时不持有 lock。
+    sync::IrqLockGuard registration(ep->registration_lock);
+    {
+        sync::IrqLockGuard guard(ep->lock);
+        for (auto* link = ep->items.next; link != &ep->items; link = link->next) {
+            if (lib::container_of(link, &EpItem::item_link)->target == target_file) {
+                return false;
+            }
+        }
     }
     auto* item = new EpItem();
     if (!item) {
@@ -353,16 +364,21 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return 0;
         }
 
-        // Sleep briefly on ep->wq or yield until a callback populates
-        // ready_list
-        if (timeout_ticks > 0) {
-            sched::sleep_ticks(1);
-        } else {
-            sched::sleep_until(ep->wq, [&]() {
-                sync::IrqLockGuard g(ep->lock);
-                return !ep->ready_list.empty();
-            });
+        sched::WaitEntry entry{};
+        sched::prepare_to_wait(ep->wq, &entry);
+        bool pending = false;
+        {
+            sync::IrqLockGuard guard(ep->lock);
+            pending = !ep->ready_list.empty();
         }
+        if (!pending) {
+            if (timeout_ticks > 0) {
+                sched::schedule_sleep_until(deadline);
+            } else {
+                sched::schedule_sleep();
+            }
+        }
+        sched::finish_wait(ep->wq, &entry);
     }
 }
 
@@ -372,6 +388,12 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
         return -1;
     }
     if (!in_file->inode) {
+        return -1;
+    }
+    if (in_file->flags & MINIOS_FS_OPEN_WRONLY_MODE) {
+        return -1;
+    }
+    if (!in_file->inode->iops || !in_file->inode->iops->read_page) {
         return -1;
     }
     if (!out_sock->fops || !out_sock->fops->write) {
@@ -398,12 +420,18 @@ isize sendfile(File* out_sock, File* in_file, u64* offset, usize count) {
         // into Socket!
         CachedPage* cp = page_cache::get_page(in_file->inode, page_idx);
         if (!cp) {
+            if (!sent) {
+                return -1;
+            }
             break;
         }
         const u8* page_ptr = arch::direct_ptr<const u8>(cp->data_pa) + page_off;
-        isize w = out_sock->fops->write(out_sock, page_ptr, chunk);
+        const auto w = write(out_sock, page_ptr, chunk);
         page_cache::release_page(cp);
 
+        if (w < 0 && !sent) {
+            return -1;
+        }
         if (w <= 0) {
             break;
         }

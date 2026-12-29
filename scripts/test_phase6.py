@@ -26,6 +26,14 @@ def prepare_recovery(disk, command, timeout_sec):
             if any(image.read(block_bytes)):
                 raise RuntimeError("成功重放后日志头未清空")
         print("[OK] WAL replayed after reboot")
+        # 只调整 v3 超级块的组数。声明的容量与组数必须对应，拒绝时不改盘。
+        group_count_offset = struct.calcsize("<IIQQIII")
+        with disk.open("r+b") as image:
+            image.seek(group_count_offset)
+            image.write(struct.pack("<I", 0))
+        verify_refusal("inconsistent group count")
+        with disk.open("r+b") as image:
+            image.write(page)
         # 损坏已提交的数据页。挂载必须失败，不能清空损坏的日志或自动格式化旧盘。
         with disk.open("r+b") as image:
             image.seek(2 * block_bytes)
@@ -39,12 +47,12 @@ def prepare_recovery(disk, command, timeout_sec):
     def verify_refusal(reason):
         def read_metadata():
             with disk.open("rb") as image:
-                return image.read(5 * block_bytes)
+                return image.read(34 * block_bytes)
 
         before = read_metadata()
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout_sec)
         if b"Failed to mount /mnt (minifs)" not in result.stdout or read_metadata() != before:
-            raise RuntimeError(f"{reason} 挂载保护失败，检查超级块与日志的前五个块")
+            raise RuntimeError(f"{reason} 挂载保护失败，检查超级块、日志与首个组描述符块")
         print(f"[OK] mount refused, metadata preserved ({reason})")
 
     return verify_recovery

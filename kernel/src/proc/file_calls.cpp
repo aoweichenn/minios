@@ -1,5 +1,6 @@
 #include <drivers/uart.hpp>
 #include <fs/vfs.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/user_path.hpp>
@@ -14,6 +15,10 @@ constexpr i32 MINIOS_PROC_FILE_FIRST_FD = 3;
 constexpr u64 MINIOS_PROC_UART_RETRY_TICKS = 1;
 
 i64 read_console(vaddr_t dst) {
+    const auto prepared = prepare_user_write(dst, 1);
+    if (!prepared) {
+        return -1;
+    }
     for (;;) {
         const auto ch = drivers::uart::getc();
         if (ch >= 0) {
@@ -23,6 +28,45 @@ i64 read_console(vaddr_t dst) {
         }
         sched::sleep_ticks(MINIOS_PROC_UART_RETRY_TICKS);
     }
+}
+bool regular_file(const fs::File& file) {
+    return file.inode && file.inode->type == fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+}
+
+isize read_chunk(fs::File& file, vaddr_t dst, char* chunk, usize request) {
+    if (regular_file(file)) {
+        sync::IrqLockGuard guard(file.position_lock);
+        const auto offset = file.offset;
+        const auto count = fs::read(&file, chunk, request);
+        if (count <= 0) {
+            return count;
+        }
+        const auto copied = copy_to_user(dst, chunk, static_cast<usize>(count));
+        if (!copied) {
+            file.offset = offset;
+            return -1;
+        }
+        return count;
+    }
+    // A stream cannot rewind, and a blocking read must not hold a spinlock.
+    const auto prepared = prepare_user_write(dst, request);
+    if (!prepared) {
+        return -1;
+    }
+    const auto count = fs::read(&file, chunk, request);
+    if (count <= 0) {
+        return count;
+    }
+    const auto copied = copy_to_user(dst, chunk, static_cast<usize>(count));
+    return copied ? count : -1;
+}
+
+isize write_chunk(fs::File& file, const char* chunk, usize request) {
+    if (!regular_file(file)) {
+        return fs::write(&file, chunk, request);
+    }
+    sync::IrqLockGuard guard(file.position_lock);
+    return fs::write(&file, chunk, request);
 }
 }  // namespace
 
@@ -46,15 +90,14 @@ i64 read_file(sched::Task& task, i32 fd, vaddr_t dst, usize bytes) {
     while (received < bytes) {
         const auto remaining = bytes - received;
         const auto request = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-        const auto count = fs::read(file, chunk, request);
-        if (count <= 0) {
+        const auto count = read_chunk(*file, dst + received, chunk, request);
+        if (count < 0) {
+            return received ? static_cast<i64>(received) : -1;
+        }
+        if (!count) {
             break;
         }
         const auto actual = static_cast<usize>(count);
-        const auto copied = copy_to_user(dst + received, chunk, actual);
-        if (!copied) {
-            return -1;
-        }
         received += actual;
         if (actual < request) {
             break;
@@ -75,10 +118,13 @@ i64 write_file(sched::Task& task, i32 fd, vaddr_t src, usize bytes) {
         const auto request = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
         const auto copied = copy_from_user(chunk, src + written, request);
         if (!copied) {
-            return -1;
+            return written ? static_cast<i64>(written) : -1;
         }
-        const auto count = fs::write(file, chunk, request);
-        if (count <= 0) {
+        const auto count = write_chunk(*file, chunk, request);
+        if (count < 0) {
+            return written ? static_cast<i64>(written) : -1;
+        }
+        if (!count) {
             break;
         }
         written += static_cast<usize>(count);
@@ -115,14 +161,24 @@ i64 seek_file(sched::Task& task, i32 fd, i64 offset, i32 whence) {
     if (!file || !file->inode) {
         return -1;
     }
-    i64 base = 0;
-    if (whence == 1) {
-        base = static_cast<i64>(file->offset);
-    } else if (whence != 0) {
-        base = static_cast<i64>(file->inode->size);
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return -1;
     }
-    const auto next = base + offset;
-    if (next < 0) {
+    sync::IrqLockGuard guard(file->position_lock);
+    u64 base = 0;
+    if (whence == 1) {
+        base = file->offset;
+    } else if (whence == 2) {
+        base = file->inode->size;
+    } else if (whence != 0) {
+        return -1;
+    }
+    i64 next{};
+    if (base > INT64_MAX) {
+        return -1;
+    }
+    const auto overflow = __builtin_add_overflow(static_cast<i64>(base), offset, &next);
+    if (overflow || next < 0) {
         return -1;
     }
     file->offset = static_cast<u64>(next);
@@ -143,11 +199,7 @@ i64 stat_file(vaddr_t name, vaddr_t dst) {
     if (!path.load(name)) {
         return -1;
     }
-    auto* const entry = fs::path_lookup(path.data(), false);
-    if (!entry) {
-        return -1;
-    }
-    const auto* const node = entry->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> node(fs::lookup_inode(path.data()));
     if (!node) {
         return -1;
     }

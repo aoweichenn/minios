@@ -17,6 +17,7 @@ constexpr u32 MINIOS_FS_OPEN_RDONLY_MODE = 0x000;
 constexpr u32 MINIOS_FS_OPEN_WRONLY_MODE = 0x001;
 constexpr u32 MINIOS_FS_OPEN_RDWR_MODE = 0x002;
 constexpr u32 MINIOS_FS_OPEN_CREATE_MASK = 0x040;
+constexpr u32 MINIOS_FS_OPEN_EXCLUSIVE_MASK = 0x080;
 constexpr u32 MINIOS_FS_OPEN_TRUNCATE_MASK = 0x200;
 constexpr u32 MINIOS_FS_OPEN_APPEND_MASK = 0x400;
 constexpr u32 MINIOS_FS_OPEN_DIRECT_MASK = 0x4000;  // Bypass Page Cache directly to backing store
@@ -61,10 +62,11 @@ struct InodeOps {
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     bool (*link)(Inode* dir, const char* name, Inode* target) = nullptr;
-    usize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries) = nullptr;
+    // skip 按可见目录项计数。成功返回填入的数量，末尾为零，后端 I/O 错误返回负值。
+    isize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) = nullptr;
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
-    void (*truncate)(Inode* inode, u64 new_size) = nullptr;
+    bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
     // stage 是调用者独占的、已写完的临时 tmpfs 文件。仅在成功时发布新内容。
     bool (*replace)(Inode* target, Inode* stage) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
@@ -83,6 +85,8 @@ struct FileOps {
 struct Superblock {
     char fs_type[24]{};
     Dentry* root = nullptr;
+    // 快照切换或后端直接创建名字后增长，旧目录项下次访问时重查。
+    lib::Atomic<u64> namespace_version{0};
     bool (*sync_fs)(Superblock* sb) = nullptr;
     void* fs_priv = nullptr;
 };
@@ -94,11 +98,19 @@ struct Inode {
     u64 size = 0;
     u64 max_bytes = ~0ULL;
     u32 nlink = 1;
+    bool anonymous = false;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;
     const FileOps* fops = nullptr;
     void* fs_priv = nullptr;
+
+    // 普通缓存文件按 io_lock → writeback_lock → 后端锁的顺序进入。
+    // 淘汰路径不获取 io_lock，避免在分配新页时重入。
+    sync::IrqSpinLock links_lock;
+    sync::IrqSpinLock io_lock;
+    sync::IrqSpinLock writeback_lock;
+    u64 cache_generation = 0;  // 由页缓存锁保护。失效时递增，禁止发布旧读结果。
 
     // Embedded Page Cache list head for this inode (AddressSpace)
     lib::ListHead cached_pages{};
@@ -115,12 +127,14 @@ struct Dentry {
     lib::Atomic<Superblock*> mounted{nullptr};  // Non-null if another FS is mounted here
     sync::SeqLock d_seq;
     sync::IrqSpinLock lifetime_lock;  // 串行化打开取引用和删除最后一个名字。
-    lib::ListHead hash_link{};
+    Dentry* hash_next = nullptr;      // 通过桶头发布后不再修改。
+    Superblock* owner_sb = nullptr;   // 发布后固定，独立于可被替换的 inode。
+    lib::Atomic<u64> namespace_version{0};
+    bool mount_root = false;
     lib::ListHead sibling_link{};
     lib::ListHead children{};
 
     void init_lists() {
-        this->hash_link.init();
         this->sibling_link.init();
         this->children.init();
     }
@@ -131,6 +145,8 @@ struct Dentry {
 struct File {
     Dentry* dentry = nullptr;
     Inode* inode = nullptr;
+    // 共享描述符的普通文件系统调用按块串行，包括用户复制失败时的偏移回退。
+    sync::IrqSpinLock position_lock;
     u64 offset = 0;
     u32 flags = 0;
     lib::Atomic<u32> refcount{1};
@@ -195,12 +211,19 @@ void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt
 bool mount(const char* mountpoint, Superblock* sb);
 Dentry* root_dentry();
 
-// Path resolution (uses lock-free RCU-walk fast path with SeqLock validation!)
+// 目录项在本次启动内有效。跨删除操作访问 inode 时必须持有独立引用。
 Dentry* path_lookup(const char* path, bool allow_negative = false);
 
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
 [[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
+// 调用者先持有有效引用。get 为 O(1)，最后一次 put 可能等待 RCU 和回收磁盘块。
+// 空指针无操作。在目录树和打开文件以外，文件映射和异步 I/O 也必须持有引用。
+// 与 path_lookup 同样遍历路径，缓存未命中可能分配。成功返回一个
+// 独立引用，调用者用 inode_put_ref 释放。不存在或后端失败时返回空。
+[[nodiscard]] Inode* lookup_inode(const char* path);
+void inode_get_ref(Inode* inode);
+void inode_put_ref(Inode* inode);
 void file_get(File* f);
 void file_put(File* f);
 
@@ -215,7 +238,8 @@ void close(File* file);
 bool mkdir(const char* path);
 bool unlink(const char* path);
 bool link(const char* old_path, const char* new_path);
-usize readdir(const char* path, DirEntryInfo* out, usize max_entries);
+// 路径接口供 Shell 使用，未找到或读取失败返回零。稳定目录可按累计数量分批枚举。
+usize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip = 0);
 
 // Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
 FdTable& kernel_fd_table();

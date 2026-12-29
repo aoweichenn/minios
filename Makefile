@@ -19,6 +19,13 @@ QEMU_MACHINE := -machine virt,memory-backend=ram -object memory-backend-ram,id=r
 endif
 GDB_PORT  ?= 1234
 BUILD_DIR ?= build
+# 单独的输出目录避免在切换自测配置时复用旧目标文件。
+BOOT_TESTS ?= 1
+ifeq ($(BOOT_TESTS),0)
+override BUILD_DIR := $(BUILD_DIR)/no-boot-tests
+else ifneq ($(BOOT_TESTS),1)
+$(error BOOT_TESTS must be 0 or 1)
+endif
 
 KERNEL_ELF    := $(BUILD_DIR)/kernel.elf
 KERNEL_BIN    := $(BUILD_DIR)/kernel.bin
@@ -64,6 +71,12 @@ CXX_SRCS := \
 	kernel/src/tests/memory.cpp \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
+
+ifeq ($(BOOT_TESTS),0)
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
+else
+CXXFLAGS += -DMINIOS_INIT_BOOT_TESTS_ENABLED=1
+endif
 
 OBJS := $(patsubst %.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
@@ -163,6 +176,7 @@ clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map
 
 help:
+	@echo "make build BOOT_TESTS=0  - omit kernel/src/tests and its startup probes"
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 3"

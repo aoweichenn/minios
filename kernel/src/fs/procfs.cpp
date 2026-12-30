@@ -11,6 +11,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <proc/coredump.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -70,7 +71,9 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_NS_TIME_KIND = 46,
     MINIOS_FS_PROCFS_NS_TIME_FOR_CHILDREN_KIND = 47,
     MINIOS_FS_PROCFS_NS_CGROUP_KIND = 48,
-    MINIOS_FS_PROCFS_CGROUP_PID_KIND = 49
+    MINIOS_FS_PROCFS_CGROUP_PID_KIND = 49,
+    MINIOS_FS_PROCFS_CORE_PATTERN_KIND = 50,
+    MINIOS_FS_PROCFS_CORE_USES_PID_KIND = 51
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -652,6 +655,12 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         memcpy(tmp, task->process->saved_auxv, bytes);
         return bytes;
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND) {
+        return proc::coredump::format_core_pattern(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND) {
+        return proc::coredump::format_core_uses_pid(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
         const auto* const task = sched::current();
@@ -814,6 +823,12 @@ bool writable_proc_kind(ProcEntryKind kind) {
         return true;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
+        return true;
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND) {
+        return true;
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND) {
         return true;
     }
     return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
@@ -1069,6 +1084,16 @@ isize proc_write(File* file, const void* buf, usize len) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
         target->process->coredump_filter = value & sched::MINIOS_PROC_COREDUMP_FILTER_MASK;
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND ||
+               kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND) {
+        const auto allowed =
+            proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        result = kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND
+                     ? proc::coredump::set_core_pattern(text, len)
+                     : proc::coredump::set_core_uses_pid(text, len);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND) {
         auto* const ns = proc::container::task_time_for_children_namespace(target);
         result = proc::container::write_time_namespace_offsets(ns, *writer_task->process, text, len);
@@ -1452,6 +1477,8 @@ Inode* g_proc_sys_dir = nullptr;
 Inode* g_proc_sys_kernel_dir = nullptr;
 Inode* g_proc_hostname = nullptr;
 Inode* g_proc_domainname = nullptr;
+Inode* g_proc_core_pattern = nullptr;
+Inode* g_proc_core_uses_pid = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1514,11 +1541,17 @@ LookupResult proc_sys_kernel_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "domainname") == 0) {
         return {g_proc_domainname};
     }
+    if (strcmp(name, "core_pattern") == 0) {
+        return {g_proc_core_pattern};
+    }
+    if (strcmp(name, "core_uses_pid") == 0) {
+        return {g_proc_core_uses_pid};
+    }
     return {};
 }
 
 isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"hostname", "domainname"};
+    const char* const names[] = {"hostname", "domainname", "core_pattern", "core_uses_pid"};
     constexpr usize MINIOS_FS_PROCFS_SYS_KERNEL_COUNT = sizeof(names) / sizeof(names[0]);
     if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_KERNEL_COUNT) {
         return 0;
@@ -2331,6 +2364,16 @@ Superblock* create_procfs() {
     if (!domainname) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> core_pattern(
+        make_proc_file(sb.get(), 112, ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND));
+    if (!core_pattern) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> core_uses_pid(
+        make_proc_file(sb.get(), 113, ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND));
+    if (!core_uses_pid) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -2343,6 +2386,8 @@ Superblock* create_procfs() {
     g_proc_sys_kernel_dir = sys_kernel_dir.release();
     g_proc_hostname = hostname.release();
     g_proc_domainname = domainname.release();
+    g_proc_core_pattern = core_pattern.release();
+    g_proc_core_uses_pid = core_uses_pid.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

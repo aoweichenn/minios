@@ -1,7 +1,9 @@
+#include <arch/csr.hpp>
 #include <arch/ecall.hpp>
 #include <arch/timer.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
+#include <proc/coredump.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/elf.hpp>
@@ -179,15 +181,30 @@ i64 action(u64 signal, vaddr_t input, vaddr_t output, u64 size) {
     return 0;
 }
 
+void maybe_dump_core(sched::Task& task, u32 signal, arch::trap::TrapFrame& frame) {
+    if (!task.process || !proc::coredump::signal_dumps_core(signal)) {
+        return;
+    }
+    const auto irq_was_enabled = arch::irq_enabled();
+    if (!irq_was_enabled) {
+        arch::enable_irq();
+    }
+    proc::coredump::dump(task, signal, &frame);
+    if (!irq_was_enabled) {
+        arch::disable_irq();
+    }
+}
+
 void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool synchronous) {
+    auto& task = *sched::current();
     const auto handler = delivery.action.handler;
     if (!handler) {
+        maybe_dump_core(task, delivery.number, regs);
         sched::exit_current(-static_cast<i32>(delivery.number));
     }
     if (!valid_user_address(handler) || (handler & 1)) {
         sched::exit_current(-static_cast<i32>(MINIOS_PROC_SIGNAL_SEGMENT_NUMBER));
     }
-    auto& task = *sched::current();
     auto sp = regs.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER];
     SignalFrame frame{};
     if (synchronous) {
@@ -286,11 +303,15 @@ void deliver(arch::trap::TrapFrame& frame) {
 void fault(arch::trap::TrapFrame& frame, u32 number) {
     auto& task = *sched::current();
     if (task.signals->signal_mask.load() & sched::signal_bit(number)) {
+        maybe_dump_core(task, number, frame);
         sched::exit_current(-static_cast<i32>(number));
     }
     sched::SignalAction handler;
     sched::change_action(number, nullptr, handler);
     if (handler.handler <= sched::MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+        if (handler.handler == 0) {
+            maybe_dump_core(task, number, frame);
+        }
         sched::exit_current(-static_cast<i32>(number));
     }
     install(frame, {handler, number}, true);

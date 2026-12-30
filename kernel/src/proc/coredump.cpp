@@ -1,0 +1,905 @@
+#include <abi/limits.hpp>
+#include <arch/address.hpp>
+#include <fs/vfs.hpp>
+#include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
+#include <lib/string.hpp>
+#include <mm/sv39.hpp>
+#include <mm/vma.hpp>
+#include <proc/container.hpp>
+#include <proc/coredump.hpp>
+#include <sched/process.hpp>
+#include <sched/sched.hpp>
+#include <sync/spinlock.hpp>
+
+namespace proc::coredump {
+namespace {
+
+constexpr i64 MINIOS_PROC_COREDUMP_EINVAL_CODE = -22;
+constexpr usize MINIOS_PROC_COREDUMP_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+constexpr usize MINIOS_PROC_COREDUMP_SEGMENT_LIMIT = 128;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES = 16ULL * 1024ULL * 1024ULL;
+constexpr usize MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES = 2048;
+constexpr usize MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES = abi::MINIOS_ABI_FILE_PATH_BYTES;
+constexpr u8 MINIOS_PROC_COREDUMP_ELF_CLASS_64 = 2;
+constexpr u8 MINIOS_PROC_COREDUMP_ELF_DATA_LSB = 1;
+constexpr u8 MINIOS_PROC_COREDUMP_ELF_VERSION = 1;
+constexpr u16 MINIOS_PROC_COREDUMP_ET_CORE = 4;
+constexpr u16 MINIOS_PROC_COREDUMP_EM_RISCV = 243;
+constexpr u16 MINIOS_PROC_COREDUMP_PT_LOAD = 1;
+constexpr u16 MINIOS_PROC_COREDUMP_PT_NOTE = 4;
+constexpr u32 MINIOS_PROC_COREDUMP_PF_X = 1;
+constexpr u32 MINIOS_PROC_COREDUMP_PF_W = 2;
+constexpr u32 MINIOS_PROC_COREDUMP_PF_R = 4;
+constexpr u16 MINIOS_PROC_COREDUMP_ELF_VERSION_CURRENT = 1;
+constexpr u16 MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES = 64;
+constexpr u16 MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES = 56;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_PRSTATUS = 1;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_PRPSINFO = 3;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_AUXV = 6;
+constexpr usize MINIOS_PROC_COREDUMP_AUXV_BYTES = abi::MINIOS_ABI_EXEC_AUXV_WORDS * sizeof(u64);
+constexpr usize MINIOS_PROC_COREDUMP_FNAME_BYTES = 16;
+constexpr usize MINIOS_PROC_COREDUMP_PSARGS_BYTES = 80;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_QUIT = 3;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_ILL = 4;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_TRAP = 5;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_ABRT = 6;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_BUS = 7;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_FPE = 8;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_SEGV = 11;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_XCPU = 24;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_XFSZ = 25;
+constexpr u32 MINIOS_PROC_COREDUMP_SIGNAL_SYS = 31;
+constexpr u64 MINIOS_PROC_COREDUMP_SECONDS_NS = 1'000'000'000ULL;
+constexpr u8 MINIOS_PROC_COREDUMP_BIT_ANON_PRIVATE = 0;
+constexpr u8 MINIOS_PROC_COREDUMP_BIT_ANON_SHARED = 1;
+constexpr u8 MINIOS_PROC_COREDUMP_BIT_FILE_PRIVATE = 2;
+constexpr u8 MINIOS_PROC_COREDUMP_BIT_FILE_SHARED = 3;
+constexpr u8 MINIOS_PROC_COREDUMP_BIT_ELF_HEADER = 4;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_MODE = 0600;
+
+sync::IrqSpinLock g_coredump_config_lock;
+char g_core_pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES] = "core";
+bool g_core_uses_pid = false;
+
+template<typename T>
+void destroy_array(T* value) {
+    delete[] value;
+}
+
+struct HeapBytes {
+    u8* data = nullptr;
+    usize size = 0;
+
+    explicit HeapBytes(usize bytes) : data(new u8[bytes]{}), size(bytes) {}
+    ~HeapBytes() { delete[] this->data; }
+    HeapBytes(const HeapBytes&) = delete;
+    HeapBytes& operator=(const HeapBytes&) = delete;
+    explicit operator bool() const { return this->data != nullptr; }
+};
+
+struct CoreElfHeader {
+    u8 ident[16];
+    u16 type;
+    u16 machine;
+    u32 version;
+    u64 entry;
+    u64 phoff;
+    u64 shoff;
+    u32 flags;
+    u16 ehsize;
+    u16 phentsize;
+    u16 phnum;
+    u16 shentsize;
+    u16 shnum;
+    u16 shstrndx;
+};
+static_assert(sizeof(CoreElfHeader) == MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES);
+
+struct CorePhdr {
+    u32 type;
+    u32 flags;
+    u64 offset;
+    u64 vaddr;
+    u64 paddr;
+    u64 filesz;
+    u64 memsz;
+    u64 align;
+};
+static_assert(sizeof(CorePhdr) == MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES);
+
+struct CoreNoteHeader {
+    u32 namesz;
+    u32 descsz;
+    u32 type;
+};
+static_assert(sizeof(CoreNoteHeader) == 12);
+
+struct CoreSiginfo {
+    i32 signo;
+    i32 code;
+    i32 error;
+};
+static_assert(sizeof(CoreSiginfo) == 12);
+
+struct CoreRegs {
+    u64 pc;
+    u64 ra;
+    u64 sp;
+    u64 gp;
+    u64 tp;
+    u64 t0;
+    u64 t1;
+    u64 t2;
+    u64 s0;
+    u64 s1;
+    u64 a0;
+    u64 a1;
+    u64 a2;
+    u64 a3;
+    u64 a4;
+    u64 a5;
+    u64 a6;
+    u64 a7;
+    u64 s2;
+    u64 s3;
+    u64 s4;
+    u64 s5;
+    u64 s6;
+    u64 s7;
+    u64 s8;
+    u64 s9;
+    u64 s10;
+    u64 s11;
+    u64 t3;
+    u64 t4;
+    u64 t5;
+    u64 t6;
+};
+static_assert(sizeof(CoreRegs) == 32 * sizeof(u64));
+
+struct CorePrstatus {
+    CoreSiginfo info;
+    i16 cursig;
+    u16 padding;
+    u64 sigpend;
+    u64 sighold;
+    i32 pid;
+    i32 ppid;
+    i32 pgrp;
+    i32 sid;
+    i64 utime_sec;
+    i64 utime_usec;
+    i64 stime_sec;
+    i64 stime_usec;
+    i64 cutime_sec;
+    i64 cutime_usec;
+    i64 cstime_sec;
+    i64 cstime_usec;
+    CoreRegs regs;
+    i32 fpvalid;
+    i32 padding_end;
+};
+static_assert(sizeof(CorePrstatus) == 376);
+static_assert(offsetof(CorePrstatus, regs) == 112);
+
+struct CorePrpsinfo {
+    char state;
+    char sname;
+    char zomb;
+    char nice;
+    u32 padding;
+    u64 flag;
+    u32 uid;
+    u32 gid;
+    i32 pid;
+    i32 ppid;
+    i32 pgrp;
+    i32 sid;
+    char fname[MINIOS_PROC_COREDUMP_FNAME_BYTES];
+    char psargs[MINIOS_PROC_COREDUMP_PSARGS_BYTES];
+};
+static_assert(sizeof(CorePrpsinfo) == 136);
+
+struct CoreSegment {
+    vaddr_t start = 0;
+    vaddr_t end = 0;
+    vaddr_t dump_end = 0;
+    u32 flags = 0;
+    u64 file_offset = 0;
+};
+
+bool signal_has_core_dump(u32 number) {
+    switch (number) {
+        case MINIOS_PROC_COREDUMP_SIGNAL_QUIT:
+        case MINIOS_PROC_COREDUMP_SIGNAL_ILL:
+        case MINIOS_PROC_COREDUMP_SIGNAL_TRAP:
+        case MINIOS_PROC_COREDUMP_SIGNAL_ABRT:
+        case MINIOS_PROC_COREDUMP_SIGNAL_BUS:
+        case MINIOS_PROC_COREDUMP_SIGNAL_FPE:
+        case MINIOS_PROC_COREDUMP_SIGNAL_SEGV:
+        case MINIOS_PROC_COREDUMP_SIGNAL_XCPU:
+        case MINIOS_PROC_COREDUMP_SIGNAL_XFSZ:
+        case MINIOS_PROC_COREDUMP_SIGNAL_SYS: {
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
+bool valid_pattern(const char* text, usize length) {
+    if (!text) {
+        return false;
+    }
+    if (!length || length >= MINIOS_PROC_COREDUMP_PATTERN_BYTES) {
+        return false;
+    }
+    if (text[0] == '|' || text[0] == '@') {
+        return false;
+    }
+    for (usize i = 0; i < length; ++i) {
+        if (text[i] == '\0' || text[i] == '\n') {
+            return false;
+        }
+        if (text[i] == '\r') {
+            return false;
+        }
+        if (text[i] != '%') {
+            continue;
+        }
+        if (i + 1 == length) {
+            return false;
+        }
+        ++i;
+        switch (text[i]) {
+            case '%':
+            case 'p':
+            case 'P':
+            case 'i':
+            case 'I':
+            case 'u':
+            case 'g':
+            case 's':
+            case 't':
+            case 'h':
+            case 'e': {
+                break;
+            }
+            default: {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool append_bytes(char* out, usize capacity, usize& used, const char* value, usize length) {
+    if (used >= capacity || length > capacity - used - 1) {
+        return false;
+    }
+    memcpy(out + used, value, length);
+    used += length;
+    out[used] = '\0';
+    return true;
+}
+
+bool append_text(char* out, usize capacity, usize& used, const char* value) {
+    return append_bytes(out, capacity, used, value, strlen(value));
+}
+
+bool append_number(char* out, usize capacity, usize& used, u64 value) {
+    char digits[24]{};
+    usize count = 0;
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+    if (used >= capacity || count > capacity - used - 1) {
+        return false;
+    }
+    for (usize i = 0; i < count; ++i) {
+        out[used++] = digits[count - 1 - i];
+    }
+    out[used] = '\0';
+    return true;
+}
+
+bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
+    char pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES]{};
+    bool uses_pid = false;
+    {
+        sync::IrqLockGuard guard(g_coredump_config_lock);
+        memcpy(pattern, g_core_pattern, sizeof(pattern));
+        uses_pid = g_core_uses_pid;
+    }
+    if (!pattern[0]) {
+        return false;
+    }
+    usize used = 0;
+    out[0] = '\0';
+    bool pid_in_pattern = false;
+    bool absolute = pattern[0] == '/';
+    if (!absolute) {
+        auto* const process = task.process;
+        if (!process || !process->cwd[0]) {
+            return false;
+        }
+        if (!append_text(out, capacity, used, process->cwd)) {
+            return false;
+        }
+        if (out[used - 1] != '/' && !append_text(out, capacity, used, "/")) {
+            return false;
+        }
+    }
+    for (usize i = 0; pattern[i] != '\0'; ++i) {
+        if (pattern[i] != '%') {
+            const char text[2] = {pattern[i], '\0'};
+            if (!append_text(out, capacity, used, text)) {
+                return false;
+            }
+            continue;
+        }
+        ++i;
+        const auto* const process = task.process;
+        switch (pattern[i]) {
+            case '%': {
+                if (!append_text(out, capacity, used, "%")) {
+                    return false;
+                }
+                break;
+            }
+            case 'p': {
+                pid_in_pattern = true;
+                if (!append_number(out, capacity, used, task.visible_pid())) {
+                    return false;
+                }
+                break;
+            }
+            case 'P': {
+                pid_in_pattern = true;
+                if (!append_number(out, capacity, used, task.pid)) {
+                    return false;
+                }
+                break;
+            }
+            case 'i': {
+                if (!append_number(out, capacity, used, task.visible_pid())) {
+                    return false;
+                }
+                break;
+            }
+            case 'I': {
+                if (!append_number(out, capacity, used, task.pid)) {
+                    return false;
+                }
+                break;
+            }
+            case 'u': {
+                if (!append_number(out, capacity, used, process ? process->uid : 0)) {
+                    return false;
+                }
+                break;
+            }
+            case 'g': {
+                if (!append_number(out, capacity, used, process ? process->gid : 0)) {
+                    return false;
+                }
+                break;
+            }
+            case 's': {
+                if (!append_number(out, capacity, used, signal)) {
+                    return false;
+                }
+                break;
+            }
+            case 't': {
+                if (!append_number(out, capacity, used, fs::current_time_ns() / MINIOS_PROC_COREDUMP_SECONDS_NS)) {
+                    return false;
+                }
+                break;
+            }
+            case 'h': {
+                auto* const ns = task.uts_ns ? task.uts_ns : proc::container::root_uts_namespace();
+                char hostname[proc::MINIOS_PROC_CONTAINER_UTS_NAME_BYTES]{};
+                {
+                    sync::IrqLockGuard guard(ns->lock);
+                    memcpy(hostname, ns->hostname, sizeof(hostname));
+                }
+                hostname[proc::MINIOS_PROC_CONTAINER_UTS_NAME_CHARS] = '\0';
+                if (!append_text(out, capacity, used, hostname)) {
+                    return false;
+                }
+                break;
+            }
+            case 'e': {
+                char name[32]{};
+                memcpy(name, task.name, sizeof(task.name));
+                name[sizeof(task.name) - 1] = '\0';
+                for (usize j = 0; name[j] != '\0'; ++j) {
+                    if (name[j] == '/') {
+                        name[j] = '!';
+                    }
+                }
+                if (!append_text(out, capacity, used, name)) {
+                    return false;
+                }
+                break;
+            }
+            default: {
+                return false;
+            }
+        }
+    }
+    if (uses_pid && !pid_in_pattern) {
+        if (!append_text(out, capacity, used, ".") || !append_number(out, capacity, used, task.visible_pid())) {
+            return false;
+        }
+    }
+    return used != 0;
+}
+
+bool append_note(u8* out, usize capacity, usize& used, u32 type, const void* desc, usize desc_size) {
+    constexpr usize MINIOS_PROC_COREDUMP_NOTE_NAME_BYTES = 5;
+    constexpr usize MINIOS_PROC_COREDUMP_NOTE_NAME_STORAGE = 8;
+    const auto total = sizeof(CoreNoteHeader) + MINIOS_PROC_COREDUMP_NOTE_NAME_STORAGE + ((desc_size + 3) & ~3ULL);
+    if (used > capacity || total > capacity - used) {
+        return false;
+    }
+    CoreNoteHeader header{};
+    header.namesz = MINIOS_PROC_COREDUMP_NOTE_NAME_BYTES;
+    header.descsz = static_cast<u32>(desc_size);
+    header.type = type;
+    memcpy(out + used, &header, sizeof(header));
+    used += sizeof(header);
+    const char note_name[MINIOS_PROC_COREDUMP_NOTE_NAME_STORAGE] = {'C', 'O', 'R', 'E', '\0', '\0', '\0', '\0'};
+    memcpy(out + used, note_name, sizeof(note_name));
+    used += sizeof(note_name);
+    if (desc_size) {
+        memcpy(out + used, desc, desc_size);
+        used += desc_size;
+    }
+    const auto padded = (desc_size + 3) & ~3ULL;
+    if (padded > desc_size) {
+        memset(out + used, 0, padded - desc_size);
+        used += padded - desc_size;
+    }
+    return true;
+}
+
+void capture_registers(CoreRegs& regs, const arch::trap::TrapFrame* frame) {
+    if (!frame) {
+        return;
+    }
+    regs.pc = frame->sepc;
+    regs.ra = frame->regs[1];
+    regs.sp = frame->regs[2];
+    regs.gp = frame->regs[3];
+    regs.tp = frame->regs[4];
+    regs.t0 = frame->regs[5];
+    regs.t1 = frame->regs[6];
+    regs.t2 = frame->regs[7];
+    regs.s0 = frame->regs[8];
+    regs.s1 = frame->regs[9];
+    regs.a0 = frame->regs[10];
+    regs.a1 = frame->regs[11];
+    regs.a2 = frame->regs[12];
+    regs.a3 = frame->regs[13];
+    regs.a4 = frame->regs[14];
+    regs.a5 = frame->regs[15];
+    regs.a6 = frame->regs[16];
+    regs.a7 = frame->regs[17];
+    regs.s2 = frame->regs[18];
+    regs.s3 = frame->regs[19];
+    regs.s4 = frame->regs[20];
+    regs.s5 = frame->regs[21];
+    regs.s6 = frame->regs[22];
+    regs.s7 = frame->regs[23];
+    regs.s8 = frame->regs[24];
+    regs.s9 = frame->regs[25];
+    regs.s10 = frame->regs[26];
+    regs.s11 = frame->regs[27];
+    regs.t3 = frame->regs[28];
+    regs.t4 = frame->regs[29];
+    regs.t5 = frame->regs[30];
+    regs.t6 = frame->regs[31];
+}
+
+bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame, u8* out, usize capacity,
+                 usize& used) {
+    auto* const process = task.process;
+    if (!process) {
+        return false;
+    }
+    CorePrstatus status{};
+    status.info.signo = static_cast<i32>(signal);
+    status.info.code = 0;
+    status.info.error = 0;
+    status.cursig = static_cast<i16>(signal);
+    status.sigpend = process->pending.load();
+    if (task.signals) {
+        status.sighold = task.signals->signal_mask.load();
+    }
+    status.pid = static_cast<i32>(task.visible_pid());
+    status.ppid = static_cast<i32>(task.visible_ppid());
+    status.pgrp = static_cast<i32>(process->pgid);
+    status.sid = static_cast<i32>(process->sid);
+    capture_registers(status.regs, frame);
+    CorePrpsinfo info{};
+    const auto state_char = [](sched::TaskState state) -> char {
+        if (state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
+            return 'S';
+        }
+        if (state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+            return 'Z';
+        }
+        return 'R';
+    };
+    info.state = state_char(task.state);
+    info.sname = info.state;
+    info.nice = 0;
+    info.flag = 0;
+    info.uid = process->uid;
+    info.gid = process->gid;
+    info.pid = status.pid;
+    info.ppid = status.ppid;
+    info.pgrp = status.pgrp;
+    info.sid = status.sid;
+    const auto name_copy = strlen(task.name) < MINIOS_PROC_COREDUMP_FNAME_BYTES - 1
+                               ? strlen(task.name)
+                               : MINIOS_PROC_COREDUMP_FNAME_BYTES - 1;
+    memcpy(info.fname, task.name, name_copy);
+    usize args_used = 0;
+    for (u32 i = 0; i < process->cmdline_len && args_used < MINIOS_PROC_COREDUMP_PSARGS_BYTES - 1; ++i) {
+        const auto byte = process->cmdline[i];
+        info.psargs[args_used++] = byte ? byte : ' ';
+    }
+    used = 0;
+    if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_PRSTATUS, &status, sizeof(status))) {
+        return false;
+    }
+    if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_PRPSINFO, &info, sizeof(info))) {
+        return false;
+    }
+    return append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_AUXV, process->saved_auxv,
+                       MINIOS_PROC_COREDUMP_AUXV_BYTES);
+}
+
+bool vma_matches_filter(const mm::MmStruct& mm, const mm::VmArea& area, u64 filter) {
+    const bool shared = (area.flags & mm::MINIOS_MM_VMA_SHARED_MASK) != 0;
+    if (area.flags & mm::MINIOS_MM_VMA_ANON_MASK) {
+        const auto bit = shared ? MINIOS_PROC_COREDUMP_BIT_ANON_SHARED : MINIOS_PROC_COREDUMP_BIT_ANON_PRIVATE;
+        return (filter & (1ULL << bit)) != 0;
+    }
+    if ((area.flags & mm::MINIOS_MM_VMA_FILE_MASK) == 0) {
+        return false;
+    }
+    const auto bit = shared ? MINIOS_PROC_COREDUMP_BIT_FILE_SHARED : MINIOS_PROC_COREDUMP_BIT_FILE_PRIVATE;
+    if (filter & (1ULL << bit)) {
+        return true;
+    }
+    if (shared || (filter & (1ULL << MINIOS_PROC_COREDUMP_BIT_ELF_HEADER)) == 0) {
+        return false;
+    }
+    paddr_t pa = 0;
+    if (!mm::sv39::translate(mm.page_table, area.start, pa)) {
+        return false;
+    }
+    const auto* const bytes = arch::direct_ptr<const u8>(pa);
+    return bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
+}
+
+vaddr_t last_present_page_end(const mm::MmStruct& mm, const mm::VmArea& area) {
+    const auto pages = (area.end - area.start) / MINIOS_PROC_COREDUMP_PAGE_BYTES;
+    for (usize i = pages; i > 0; --i) {
+        const auto page = area.start + (i - 1) * MINIOS_PROC_COREDUMP_PAGE_BYTES;
+        paddr_t pa = 0;
+        if (mm::sv39::translate(mm.page_table, page, pa)) {
+            return page + MINIOS_PROC_COREDUMP_PAGE_BYTES;
+        }
+    }
+    return area.start;
+}
+
+usize collect_segments(mm::MmStruct& mm, u64 filter, CoreSegment* segments, usize capacity) {
+    usize count = 0;
+    sync::IrqLockGuard guard(mm.lock);
+    for (auto* node = mm.vmas.next; node != &mm.vmas && count < capacity; node = node->next) {
+        const auto* const area = lib::container_of(node, &mm::VmArea::link);
+        if (!vma_matches_filter(mm, *area, filter)) {
+            continue;
+        }
+        const auto dump_end = last_present_page_end(mm, *area);
+        if (dump_end <= area->start) {
+            continue;
+        }
+        segments[count].start = area->start;
+        segments[count].end = area->end;
+        segments[count].dump_end = dump_end;
+        segments[count].flags = area->flags;
+        segments[count].file_offset = 0;
+        ++count;
+    }
+    return count;
+}
+
+u64 align_up(u64 value, u64 alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+bool write_exact(fs::File* file, const u8* data, usize bytes) {
+    usize written = 0;
+    while (written < bytes) {
+        const auto result = fs::write(file, data + written, bytes - written);
+        if (result <= 0) {
+            return false;
+        }
+        written += static_cast<usize>(result);
+    }
+    return true;
+}
+
+bool write_zeros(fs::File* file, usize bytes, const u8* zero_page) {
+    while (bytes) {
+        const auto chunk = bytes < MINIOS_PROC_COREDUMP_PAGE_BYTES ? bytes : MINIOS_PROC_COREDUMP_PAGE_BYTES;
+        if (!write_exact(file, zero_page, chunk)) {
+            return false;
+        }
+        bytes -= chunk;
+    }
+    return true;
+}
+
+bool layout_segments(CoreSegment* segments, usize initial_count, usize note_len, usize& out_count,
+                     u64& out_note_offset) {
+    usize phnum = 1 + initial_count;
+    for (;;) {
+        const auto note_offset = MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES + phnum * MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES;
+        auto cursor = align_up(note_offset + note_len, MINIOS_PROC_COREDUMP_PAGE_BYTES);
+        usize kept = 0;
+        for (usize i = 0; i < initial_count; ++i) {
+            if (cursor >= MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES) {
+                break;
+            }
+            auto file_bytes = segments[i].dump_end - segments[i].start;
+            const auto room = MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES - cursor;
+            const auto max_bytes = room & ~(MINIOS_PROC_COREDUMP_PAGE_BYTES - 1);
+            if (file_bytes > max_bytes) {
+                file_bytes = max_bytes;
+            }
+            if (!file_bytes) {
+                continue;
+            }
+            segments[kept] = segments[i];
+            segments[kept].dump_end = segments[kept].start + file_bytes;
+            segments[kept].file_offset = cursor;
+            ++kept;
+            cursor += file_bytes;
+        }
+        if (kept + 1 == phnum || kept == 0) {
+            out_count = kept;
+            out_note_offset = note_offset;
+            return true;
+        }
+        phnum = 1 + kept;
+        initial_count = kept;
+    }
+}
+
+void build_elf_headers(u8* buffer, usize note_offset, usize note_len, const CoreSegment* segments, usize count) {
+    CoreElfHeader header{};
+    header.ident[0] = 0x7f;
+    header.ident[1] = 'E';
+    header.ident[2] = 'L';
+    header.ident[3] = 'F';
+    header.ident[4] = MINIOS_PROC_COREDUMP_ELF_CLASS_64;
+    header.ident[5] = MINIOS_PROC_COREDUMP_ELF_DATA_LSB;
+    header.ident[6] = MINIOS_PROC_COREDUMP_ELF_VERSION;
+    header.type = MINIOS_PROC_COREDUMP_ET_CORE;
+    header.machine = MINIOS_PROC_COREDUMP_EM_RISCV;
+    header.version = MINIOS_PROC_COREDUMP_ELF_VERSION_CURRENT;
+    header.ehsize = MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES;
+    header.phentsize = MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES;
+    header.phoff = MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES;
+    header.phnum = static_cast<u16>(1 + count);
+    memcpy(buffer, &header, sizeof(header));
+    CorePhdr note{};
+    note.type = MINIOS_PROC_COREDUMP_PT_NOTE;
+    note.flags = MINIOS_PROC_COREDUMP_PF_R;
+    note.offset = note_offset;
+    note.filesz = note_len;
+    note.align = 4;
+    memcpy(buffer + sizeof(header), &note, sizeof(note));
+    for (usize i = 0; i < count; ++i) {
+        CorePhdr load{};
+        load.type = MINIOS_PROC_COREDUMP_PT_LOAD;
+        if (segments[i].flags & mm::MINIOS_MM_VMA_READ_MASK) {
+            load.flags |= MINIOS_PROC_COREDUMP_PF_R;
+        }
+        if (segments[i].flags & mm::MINIOS_MM_VMA_WRITE_MASK) {
+            load.flags |= MINIOS_PROC_COREDUMP_PF_W;
+        }
+        if (segments[i].flags & mm::MINIOS_MM_VMA_EXEC_MASK) {
+            load.flags |= MINIOS_PROC_COREDUMP_PF_X;
+        }
+        load.offset = segments[i].file_offset;
+        load.vaddr = segments[i].start;
+        load.filesz = segments[i].dump_end - segments[i].start;
+        load.memsz = segments[i].end - segments[i].start;
+        load.align = MINIOS_PROC_COREDUMP_PAGE_BYTES;
+        memcpy(buffer + sizeof(header) + (i + 1) * sizeof(CorePhdr), &load, sizeof(load));
+    }
+}
+
+bool write_segment(fs::File* file, mm::MmStruct& mm, const CoreSegment& segment, u8* page_buffer) {
+    for (auto va = segment.start; va < segment.dump_end; va += MINIOS_PROC_COREDUMP_PAGE_BYTES) {
+        {
+            paddr_t pa = 0;
+            sync::IrqLockGuard guard(mm.lock);
+            if (mm::sv39::translate(mm.page_table, va, pa)) {
+                memcpy(page_buffer, arch::direct_ptr<const u8>(pa), MINIOS_PROC_COREDUMP_PAGE_BYTES);
+            } else {
+                memset(page_buffer, 0, MINIOS_PROC_COREDUMP_PAGE_BYTES);
+            }
+        }
+        if (!write_exact(file, page_buffer, MINIOS_PROC_COREDUMP_PAGE_BYTES)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool signal_dumps_core(u32 number) {
+    return signal_has_core_dump(number);
+}
+
+void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
+    if (!task.process || !task.mm) {
+        return;
+    }
+    if (!task.process->dumpable || !signal_has_core_dump(signal)) {
+        return;
+    }
+    HeapBytes path(MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES);
+    if (!path) {
+        return;
+    }
+    auto* const path_text = reinterpret_cast<char*>(path.data);
+    if (!build_core_path(task, signal, path_text, path.size)) {
+        return;
+    }
+    HeapBytes notes(MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES);
+    if (!notes) {
+        return;
+    }
+    usize note_len = 0;
+    if (!build_notes(task, signal, frame, notes.data, notes.size, note_len)) {
+        return;
+    }
+    lib::ScopedOwner<CoreSegment, destroy_array<CoreSegment>> segments(
+        new CoreSegment[MINIOS_PROC_COREDUMP_SEGMENT_LIMIT]);
+    if (!segments) {
+        return;
+    }
+    usize segment_count =
+        collect_segments(*task.mm, task.process->coredump_filter, segments.get(), MINIOS_PROC_COREDUMP_SEGMENT_LIMIT);
+    usize note_offset = 0;
+    if (!layout_segments(segments.get(), segment_count, note_len, segment_count, note_offset)) {
+        return;
+    }
+    const auto header_bytes = note_offset;
+    HeapBytes headers(header_bytes);
+    if (!headers) {
+        return;
+    }
+    build_elf_headers(headers.data, note_offset, note_len, segments.get(), segment_count);
+
+    fs::FileError lookup_error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> existing(fs::lookup_inode(path_text, &lookup_error, false));
+    if (existing) {
+        if (existing->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE || existing->nlink != 1) {
+            return;
+        }
+    } else if (lookup_error != fs::FileError::MINIOS_FS_ERROR_MISSING_CODE) {
+        return;
+    }
+
+    fs::FileError open_error{};
+    const auto flags =
+        fs::MINIOS_FS_OPEN_WRONLY_MODE | fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_TRUNCATE_MASK;
+    HeapBytes zero_page(MINIOS_PROC_COREDUMP_PAGE_BYTES);
+    HeapBytes page_buffer(MINIOS_PROC_COREDUMP_PAGE_BYTES);
+    if (!zero_page || !page_buffer) {
+        return;
+    }
+    bool ok = false;
+    {
+        lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(
+            path_text, flags, open_error, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY, MINIOS_PROC_COREDUMP_FILE_MODE));
+        if (!file) {
+            return;
+        }
+        ok = write_exact(file.get(), headers.data, header_bytes) && write_exact(file.get(), notes.data, note_len);
+        u64 cursor = static_cast<u64>(note_offset) + note_len;
+        const auto* const segment_list = segments.get();
+        for (usize i = 0; ok && i < segment_count; ++i) {
+            if (segment_list[i].file_offset < cursor) {
+                ok = false;
+                break;
+            }
+            const auto padding = segment_list[i].file_offset - cursor;
+            ok = write_zeros(file.get(), static_cast<usize>(padding), zero_page.data);
+            if (ok) {
+                ok = write_segment(file.get(), *task.mm, segment_list[i], page_buffer.data);
+            }
+            cursor = segment_list[i].file_offset + (segment_list[i].dump_end - segment_list[i].start);
+        }
+    }
+    if (!ok) {
+        (void)fs::unlink(path_text);
+    }
+}
+
+i64 set_core_pattern(const char* text, usize length) {
+    if (!text) {
+        return MINIOS_PROC_COREDUMP_EINVAL_CODE;
+    }
+    if (length && text[length - 1] == '\n') {
+        --length;
+    }
+    if (!valid_pattern(text, length)) {
+        return MINIOS_PROC_COREDUMP_EINVAL_CODE;
+    }
+    sync::IrqLockGuard guard(g_coredump_config_lock);
+    memset(g_core_pattern, 0, sizeof(g_core_pattern));
+    memcpy(g_core_pattern, text, length);
+    g_core_pattern[length] = '\0';
+    return 0;
+}
+
+usize format_core_pattern(char* out, usize capacity) {
+    if (!out || !capacity) {
+        return 0;
+    }
+    char pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES]{};
+    {
+        sync::IrqLockGuard guard(g_coredump_config_lock);
+        memcpy(pattern, g_core_pattern, sizeof(pattern));
+    }
+    return lib::ksnprintf(out, capacity, "%s\n", pattern);
+}
+
+i64 set_core_uses_pid(const char* text, usize length) {
+    if (!text) {
+        return MINIOS_PROC_COREDUMP_EINVAL_CODE;
+    }
+    if (length && text[length - 1] == '\n') {
+        --length;
+    }
+    if (length != 1) {
+        return MINIOS_PROC_COREDUMP_EINVAL_CODE;
+    }
+    if (text[0] != '0' && text[0] != '1') {
+        return MINIOS_PROC_COREDUMP_EINVAL_CODE;
+    }
+    sync::IrqLockGuard guard(g_coredump_config_lock);
+    g_core_uses_pid = text[0] == '1';
+    return 0;
+}
+
+usize format_core_uses_pid(char* out, usize capacity) {
+    if (!out || !capacity) {
+        return 0;
+    }
+    bool enabled = false;
+    {
+        sync::IrqLockGuard guard(g_coredump_config_lock);
+        enabled = g_core_uses_pid;
+    }
+    return lib::ksnprintf(out, capacity, "%u\n", enabled ? 1U : 0U);
+}
+
+}  // namespace proc::coredump

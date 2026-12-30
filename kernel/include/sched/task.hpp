@@ -143,6 +143,7 @@ struct Task {
     AllocationFault page_fault;
 #endif
     i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    u32 pdeath_signal = 0;                 // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
     lib::Atomic<bool> io_canceled{false};  // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};
 

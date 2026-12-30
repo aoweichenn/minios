@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -1898,6 +1899,14 @@ int32_t procinfo_child() {
     if (!status_contains_number(value, 5000) || !status_contains_number(value, 6000)) {
         return 16;
     }
+    char oom[64]{};
+    size_t oom_length = 0;
+    if (!read_status_text("/proc/self/oom_score_adj", oom, sizeof(oom), oom_length)) {
+        return 20;
+    }
+    if (strcmp(oom, "-300\n") != 0) {
+        return 21;
+    }
     char cmdline[256]{};
     size_t cmdline_length = 0;
     if (!read_status_text("/proc/self/cmdline", cmdline, sizeof(cmdline), cmdline_length)) {
@@ -2133,6 +2142,35 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     if (numbers[1] != static_cast<uint64_t>(nofile.rlim_max)) {
         return 70;
     }
+    char oom[64]{};
+    size_t oom_length = 0;
+    if (!read_status_text("/proc/self/oom_score_adj", oom, sizeof(oom), oom_length)) {
+        return 101;
+    }
+    if (strcmp(oom, "0\n") != 0) {
+        return 102;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "-250\n")) {
+        return 103;
+    }
+    if (!read_status_text("/proc/self/oom_score_adj", oom, sizeof(oom), oom_length)) {
+        return 104;
+    }
+    if (strcmp(oom, "-250\n") != 0) {
+        return 105;
+    }
+    if (!write_text_to_path_errno("/proc/self/oom_score_adj", "1001\n", EINVAL)) {
+        return 106;
+    }
+    if (!write_text_to_path_errno("/proc/self/oom_score_adj", "-1001\n", EINVAL)) {
+        return 107;
+    }
+    if (!write_text_to_path_errno("/proc/self/oom_score_adj", "abc\n", EINVAL)) {
+        return 108;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "0\n")) {
+        return 109;
+    }
     char cmdline[256]{};
     size_t cmdline_length = 0;
     if (!read_status_text("/proc/self/cmdline", cmdline, sizeof(cmdline), cmdline_length)) {
@@ -2284,6 +2322,120 @@ int32_t procinfo_exec_marker() {
         return 93 + WEXITSTATUS(status);
     }
     return 0;
+}
+
+volatile sig_atomic_t g_pdeath_received = 0;
+
+void procinfo_pdeath_handler(int32_t) {
+    g_pdeath_received = 1;
+}
+
+bool wait_pdeath_signal(int32_t timeout_ms) {
+    timespec start{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return false;
+    }
+    while (!g_pdeath_received) {
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return false;
+        }
+        const auto elapsed_ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000LL;
+        if (elapsed_ms >= timeout_ms) {
+            return false;
+        }
+        sched_yield();
+    }
+    return true;
+}
+
+int32_t procinfo_pdeathsig_grandchild(int ready_fd, int ack_fd) {
+    struct sigaction action{};
+    action.sa_handler = procinfo_pdeath_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, nullptr) != 0) {
+        return 1;
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) != 0) {
+        return 2;
+    }
+    int reported = 0;
+    if (prctl(PR_GET_PDEATHSIG, &reported, 0, 0, 0) != 0) {
+        return 3;
+    }
+    if (reported != SIGUSR1) {
+        return 4;
+    }
+    const char ready = 'r';
+    if (write(ready_fd, &ready, 1) != 1) {
+        return 5;
+    }
+    close(ready_fd);
+    const auto received = wait_pdeath_signal(1000);
+    const char result = received ? '1' : '0';
+    if (write(ack_fd, &result, 1) != 1) {
+        return 6;
+    }
+    close(ack_fd);
+    return received ? 0 : 7;
+}
+
+int32_t procinfo_pdeathsig() {
+    int ready[2]{};
+    int ack[2]{};
+    if (pipe(ready) != 0) {
+        return 1;
+    }
+    if (pipe(ack) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return 1;
+    }
+    const auto middle = fork();
+    if (middle < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        close(ack[0]);
+        close(ack[1]);
+        return 2;
+    }
+    if (!middle) {
+        close(ack[0]);
+        const auto grandchild = fork();
+        if (grandchild < 0) {
+            _exit(3);
+        }
+        if (!grandchild) {
+            close(ready[0]);
+            _exit(procinfo_pdeathsig_grandchild(ready[1], ack[1]));
+        }
+        close(ready[1]);
+        close(ack[1]);
+        char byte = 0;
+        if (read(ready[0], &byte, 1) != 1 || byte != 'r') {
+            _exit(4);
+        }
+        close(ready[0]);
+        _exit(0);
+    }
+    close(ready[0]);
+    close(ready[1]);
+    close(ack[1]);
+    int32_t middle_status = 0;
+    if (waitpid(middle, &middle_status, 0) != middle) {
+        close(ack[0]);
+        return 5;
+    }
+    char byte = 0;
+    const auto got = read(ack[0], &byte, 1);
+    close(ack[0]);
+    if (got != 1) {
+        return 6;
+    }
+    if (!WIFEXITED(middle_status) || WEXITSTATUS(middle_status) != 0) {
+        return 7;
+    }
+    return byte == '1' ? 0 : 8;
 }
 
 int32_t procinfo() {
@@ -2491,6 +2643,10 @@ int32_t procinfo() {
         umask(saved_mask);
         return 46;
     }
+    if (!directory_has_entry("/proc/self", "oom_score_adj")) {
+        umask(saved_mask);
+        return 47;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -2501,9 +2657,18 @@ int32_t procinfo() {
         umask(saved_mask);
         return marker;
     }
+    const auto pdeath = procinfo_pdeathsig();
+    if (pdeath) {
+        umask(saved_mask);
+        return 500 + pdeath;
+    }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);
         return 26;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "-300\n")) {
+        umask(saved_mask);
+        return 48;
     }
     umask(saved_mask);
     const auto child = fork();
@@ -2516,6 +2681,9 @@ int32_t procinfo() {
     int32_t status = 0;
     if (waitpid(child, &status, 0) != child) {
         return 28;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "0\n")) {
+        return 49;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return 29;

@@ -140,11 +140,16 @@ void release_thread(Task* task) {
 
 // 末线程离开后，活着的孤儿转交给内核 init，僵尸在锁外立即收割。
 void adopt_locked(Process& parent, lib::ListHead& retired) {
+    const auto sender_pid = parent.owner ? parent.owner->visible_pid() : 0;
     while (!parent.children.empty()) {
         auto* const child = lib::container_of(parent.children.pop_front(), &Process::sibling);
+        if (child->owner && child->owner->pdeath_signal) {
+            queue_signal_locked(*child, child->owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid,
+                                parent.uid);
+        }
         child->parent = nullptr;
         child->adopted = true;
-        if (child->owner->reap_ready) {
+        if (child->owner && child->owner->reap_ready) {
             child->owner->all_link.unlink();
             retired.push_back(&child->owner->all_link);
         }
@@ -903,6 +908,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
                 process.cmdline_len = parent->cmdline_len;
                 memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
+                child->oom_score_adj = current()->oom_score_adj;
                 process.environ_len = parent->environ_len;
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));

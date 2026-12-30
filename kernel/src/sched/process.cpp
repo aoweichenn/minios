@@ -552,6 +552,14 @@ i64 send_signal(i32 pid, u32 number, i32 tid) {
     return send_signal_info(pid, number, tid, code, uid, 0);
 }
 
+void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, u32 sender_uid) {
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return;
+    }
+    const SignalRecord record{number, code, sender_pid, sender_uid, 0};
+    (void)post_locked(*target.owner, record, false);
+}
+
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous) {
     auto& p = *current()->process;
     detail::Registry registry;

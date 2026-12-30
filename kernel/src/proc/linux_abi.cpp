@@ -39,6 +39,8 @@ constexpr u64 MINIOS_PROC_LINUX_REMOVEXATTR_NUMBER = 14;
 constexpr u64 MINIOS_PROC_LINUX_LREMOVEXATTR_NUMBER = 15;
 constexpr u64 MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER = 16;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_NUMBER = 167;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PDEATHSIG = 1;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_PDEATHSIG = 2;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NAME = 15;
@@ -646,6 +648,17 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_PDEATHSIG) {
+        if (arg2 > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        task.pdeath_signal = static_cast<u32>(arg2);
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_PDEATHSIG) {
+        u32 signal = task.pdeath_signal;
+        return copy_to_user(arg2, &signal, sizeof(signal)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NAME) {
         char name[MINIOS_PROC_LINUX_PRCTL_NAME_BYTES]{};
         for (usize i = 0; i < MINIOS_PROC_LINUX_PRCTL_NAME_CHARS; ++i) {

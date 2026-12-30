@@ -192,6 +192,8 @@ void finish_exec();
 [[nodiscard]] bool take_signal(u64 wanted, Delivery& out);
 [[nodiscard]] bool next_signal(Delivery& out);
 [[nodiscard]] u64 pending_signals();
+// 调用者已持任务表锁，向目标进程投递内核产生的信号（如 PDEATHSIG）。
+void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, u32 sender_uid);
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous);
 u32 parent_id();
 }  // namespace sched

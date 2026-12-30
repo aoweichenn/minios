@@ -476,6 +476,10 @@ public:
         }
         if (task.mm->linux_abi) {
             if (task.process) {
+                if (this->identity_.mode &
+                    (fs::MINIOS_FS_PERMISSION_SETUID_MASK | fs::MINIOS_FS_PERMISSION_SETGID_MASK)) {
+                    task.pdeath_signal = 0;
+                }
                 apply_exec_capabilities(*task.process, this->identity_, this->capabilities_);
                 sched::set_cmdline(*task.process, args.values, args.argc);
                 const auto env_count = args.count - args.argc;

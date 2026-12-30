@@ -14,11 +14,16 @@ MINIOS_IPV6_PEER_SLAAC_PREFIX = socket.inet_pton(socket.AF_INET6, "fd00:2::")
 MINIOS_IPV6_PEER_SLAAC_DNS_ADDR = socket.inet_pton(socket.AF_INET6, "fd00:2::53")
 MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR = socket.inet_pton(socket.AF_INET6, "fd00:2::1234")
 MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR = socket.inet_pton(socket.AF_INET6, "fd00:3::1234")
+MINIOS_IPV6_PEER_AGING_PREFIX = socket.inet_pton(socket.AF_INET6, "fd00:4::")
+MINIOS_IPV6_PEER_AGING_ECHO_ADDR = socket.inet_pton(socket.AF_INET6, "fd00:4::1234")
+MINIOS_IPV6_PEER_CONTROL_ADDR = socket.inet_pton(socket.AF_INET6, "fd00::c0de")
 MINIOS_IPV6_PEER_LL_ADDR = socket.inet_pton(socket.AF_INET6, "fe80::ff:fe00:2")
 MINIOS_IPV6_PEER_NA_FLAGS = 0x60000000
 MINIOS_IPV6_PEER_DNS_PORT = 53
 MINIOS_IPV6_PEER_ECHO_PORT = 5353
 MINIOS_IPV6_PEER_TCP_PORT = 5354
+MINIOS_IPV6_PEER_CONTROL_PORT = 5355
+MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS = 2
 MINIOS_IPV6_PEER_ETH_IPV4 = 0x0800
 MINIOS_IPV6_PEER_ETH_ARP = 0x0806
 MINIOS_IPV6_PEER_ETH_IPV6 = 0x86DD
@@ -48,6 +53,7 @@ class Peer:
         self.running = threading.Event()
         self.running.set()
         self.tcp_connections = {}
+        self.aging_started = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -175,13 +181,15 @@ class Peer:
             return
         msg_type = body[0]
         if msg_type == 133:
-            self._send_ra(addr, src_mac)
+            if not self.aging_started:
+                self._send_ra(addr, src_mac)
         elif msg_type == 135 and len(body) >= 32:
             target = body[8:24]
+            # 静态回退网关 fd00::2 不在离线 peer 上提供邻居应答；默认路由是否可用只由 RA 生命周期决定。
             if target not in (MINIOS_IPV6_PEER_DNS_ADDR, MINIOS_IPV6_PEER_ECHO_ADDR,
-                              MINIOS_IPV6_PEER_GATEWAY_ADDR, MINIOS_IPV6_PEER_SLAAC_DNS_ADDR,
-                              MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR, MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR,
-                              MINIOS_IPV6_PEER_LL_ADDR):
+                              MINIOS_IPV6_PEER_SLAAC_DNS_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR,
+                              MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR, MINIOS_IPV6_PEER_LL_ADDR,
+                              MINIOS_IPV6_PEER_AGING_ECHO_ADDR, MINIOS_IPV6_PEER_CONTROL_ADDR):
                 return
             if target in (MINIOS_IPV6_PEER_SLAAC_DNS_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR):
                 if src[:8] != MINIOS_IPV6_PEER_SLAAC_PREFIX[:8]:
@@ -207,11 +215,12 @@ class Peer:
             reply[2:4] = struct.pack("!H", ipv6_checksum(dst, src, 58, bytes(reply)))
             self._ipv6_send(dst, src, 58, bytes(reply), src_mac, addr, 64)
 
-    def _send_ra(self, addr, guest_mac=None):
+    def _send_ra(self, addr, guest_mac=None, router_lifetime=1800,
+                 prefix=MINIOS_IPV6_PEER_SLAAC_PREFIX, valid_lifetime=3600, preferred_lifetime=1800):
         body = bytearray(56)
         body[0] = 134
         body[4] = 64
-        body[6:8] = struct.pack("!H", 1800)
+        body[6:8] = struct.pack("!H", router_lifetime)
         body[16] = 1
         body[17] = 1
         body[18:24] = MINIOS_IPV6_PEER_PEER_MAC
@@ -219,9 +228,9 @@ class Peer:
         body[25] = 4
         body[26] = 64
         body[27] = 0xC0
-        body[28:32] = struct.pack("!I", 3600)
-        body[32:36] = struct.pack("!I", 1800)
-        body[40:56] = MINIOS_IPV6_PEER_SLAAC_PREFIX
+        body[28:32] = struct.pack("!I", valid_lifetime)
+        body[32:36] = struct.pack("!I", preferred_lifetime)
+        body[40:56] = prefix
         dst = bytes.fromhex("ff020000000000000000000000000001")
         mac = bytes((0x33, 0x33, 0x00, 0x00, 0x00, 0x01))
         for target, target_mac in ((dst, mac), (bytes.fromhex("fd000000000000000000000000000001"), guest_mac)):
@@ -241,8 +250,19 @@ class Peer:
         payload = body[8:ulen]
         if csum != 0 and ipv6_checksum(src, dst, 17, body[:ulen]) != 0:
             return
+        if dst == MINIOS_IPV6_PEER_CONTROL_ADDR and dport == MINIOS_IPV6_PEER_CONTROL_PORT and payload == b"ra-short":
+            self.aging_started = True
+            self._send_ra(addr, src_mac, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
+                          MINIOS_IPV6_PEER_AGING_PREFIX, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
+                          MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS)
+            return
         is_slaac = dst in (MINIOS_IPV6_PEER_SLAAC_DNS_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR)
         if is_slaac and src[:8] != MINIOS_IPV6_PEER_SLAAC_PREFIX[:8]:
+            return
+        if dst == MINIOS_IPV6_PEER_AGING_ECHO_ADDR and dport == MINIOS_IPV6_PEER_ECHO_PORT:
+            if src[:8] != MINIOS_IPV6_PEER_AGING_PREFIX[:8]:
+                return
+            self._send_udp6(dst, src, dport, sport, payload, src_mac, addr)
             return
         source_prefix = src[:8]
         is_local_source = source_prefix in (MINIOS_IPV6_PEER_STATIC_PREFIX[:8], MINIOS_IPV6_PEER_SLAAC_PREFIX[:8])

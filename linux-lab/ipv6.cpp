@@ -519,6 +519,119 @@ int32_t slaac() {
     }
     return 0;
 }
+bool elapsed_since_ms(const timespec& start, int32_t& elapsed_ms) {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return false;
+    }
+    elapsed_ms = static_cast<int32_t>((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000LL);
+    return true;
+}
+
+bool send_ipv6_datagram(const uint8_t address[16], uint16_t port, const void* payload, size_t size) {
+    const auto fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in6 destination{};
+    destination.sin6_family = AF_INET6;
+    destination.sin6_port = htons(port);
+    memcpy(&destination.sin6_addr, address, 16);
+    const auto sent = sendto(fd, payload, size, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
+    close(fd);
+    return sent == static_cast<ssize_t>(size);
+}
+
+bool ipv6_datagram_echoed(const uint8_t address[16], uint16_t port, const void* payload, size_t size,
+                          int32_t timeout_ms) {
+    const auto fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in6 destination{};
+    destination.sin6_family = AF_INET6;
+    destination.sin6_port = htons(port);
+    memcpy(&destination.sin6_addr, address, 16);
+    bool echoed = false;
+    if (sendto(fd, payload, size, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination)) ==
+        static_cast<ssize_t>(size)) {
+        uint8_t reply[64]{};
+        ssize_t received = 0;
+        if (wait_receive(fd, reply, sizeof(reply), timeout_ms, received)) {
+            echoed =
+                received == static_cast<ssize_t>(size) && memcmp(reply, payload, static_cast<size_t>(received)) == 0;
+        }
+    }
+    close(fd);
+    return echoed;
+}
+
+int32_t aging() {
+    constexpr uint8_t MINIOS_LAB_IPV6_AGING_CONTROL_ADDR[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0xde};
+    constexpr uint8_t MINIOS_LAB_IPV6_AGING_ECHO_ADDR[] = {0xfd, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint8_t MINIOS_LAB_IPV6_AGING_ROUTED_ADDR[] = {0xfd, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint16_t MINIOS_LAB_IPV6_AGING_CONTROL_PORT = 5355;
+    constexpr uint16_t MINIOS_LAB_IPV6_AGING_ECHO_PORT = 5353;
+    constexpr int32_t MINIOS_LAB_IPV6_AGING_CONFIGURE_MS = 1500;
+    constexpr int32_t MINIOS_LAB_IPV6_AGING_EXPIRE_MS = 3000;
+    constexpr int32_t MINIOS_LAB_IPV6_AGING_ATTEMPT_MS = 100;
+    constexpr int32_t MINIOS_LAB_IPV6_AGING_POST_EXPIRY_MS = 500;
+    timespec start{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return 1;
+    }
+    constexpr char MINIOS_LAB_IPV6_AGING_REQUEST[] = "ra-short";
+    if (!send_ipv6_datagram(MINIOS_LAB_IPV6_AGING_CONTROL_ADDR, MINIOS_LAB_IPV6_AGING_CONTROL_PORT,
+                            MINIOS_LAB_IPV6_AGING_REQUEST, sizeof(MINIOS_LAB_IPV6_AGING_REQUEST) - 1)) {
+        return 2;
+    }
+    bool configured = false;
+    constexpr char MINIOS_LAB_IPV6_AGING_PAYLOAD[] = "aging-echo";
+    while (true) {
+        int32_t elapsed = 0;
+        if (!elapsed_since_ms(start, elapsed)) {
+            return 3;
+        }
+        if (elapsed >= MINIOS_LAB_IPV6_AGING_CONFIGURE_MS) {
+            break;
+        }
+        if (ipv6_datagram_echoed(MINIOS_LAB_IPV6_AGING_ECHO_ADDR, MINIOS_LAB_IPV6_AGING_ECHO_PORT,
+                                 MINIOS_LAB_IPV6_AGING_PAYLOAD, sizeof(MINIOS_LAB_IPV6_AGING_PAYLOAD) - 1,
+                                 MINIOS_LAB_IPV6_AGING_ATTEMPT_MS)) {
+            configured = true;
+            break;
+        }
+    }
+    if (!configured) {
+        return 4;
+    }
+    // 从新前缀首次可用开始等待完整 lifetime 加一秒余量，避免控制报文/NA 解析较慢时提前检查。
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return 5;
+    }
+    while (true) {
+        int32_t elapsed = 0;
+        if (!elapsed_since_ms(start, elapsed)) {
+            return 5;
+        }
+        if (elapsed >= MINIOS_LAB_IPV6_AGING_EXPIRE_MS) {
+            break;
+        }
+        sched_yield();
+    }
+    if (ipv6_datagram_echoed(MINIOS_LAB_IPV6_AGING_ECHO_ADDR, MINIOS_LAB_IPV6_AGING_ECHO_PORT,
+                             MINIOS_LAB_IPV6_AGING_PAYLOAD, sizeof(MINIOS_LAB_IPV6_AGING_PAYLOAD) - 1,
+                             MINIOS_LAB_IPV6_AGING_POST_EXPIRY_MS)) {
+        return 6;
+    }
+    if (ipv6_datagram_echoed(MINIOS_LAB_IPV6_AGING_ROUTED_ADDR, MINIOS_LAB_IPV6_AGING_ECHO_PORT,
+                             MINIOS_LAB_IPV6_AGING_PAYLOAD, sizeof(MINIOS_LAB_IPV6_AGING_PAYLOAD) - 1,
+                             MINIOS_LAB_IPV6_AGING_POST_EXPIRY_MS)) {
+        return 7;
+    }
+    return 0;
+}
+
 int32_t stream() {
     const auto listener = socket(AF_INET6, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -610,6 +723,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto slaac_result = slaac();
     if (slaac_result) {
         return 60 + slaac_result;
+    }
+    const auto aging_result = aging();
+    if (aging_result) {
+        return 80 + aging_result;
     }
     return report("ipv6-ok\n");
 }

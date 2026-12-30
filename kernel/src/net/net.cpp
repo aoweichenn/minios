@@ -134,10 +134,13 @@ struct Ipv6PrefixEntry {
     bool has_address = false;
     u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES]{};
     u8 address[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u64 valid_until_tick = 0;
+    u64 preferred_until_tick = 0;
 };
 struct Ipv6RouterEntry {
     bool valid = false;
     u8 address[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u64 expires_tick = 0;
 };
 sync::IrqSpinLock g_ipv6_config_lock;
 Ipv6PrefixEntry g_ipv6_prefixes[MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
@@ -267,22 +270,64 @@ void ipv6_build_eui64(u8 out[8]) {
     out[7] = g_local_mac[5];
 }
 
-void ipv6_configure_ra_prefix(const u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES], u8 prefix_length, u8 flags) {
+u64 ipv6_lifetime_deadline(u64 now, u32 seconds) {
+    const auto duration = static_cast<u64>(seconds) * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    return duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
+}
+
+u32 ipv6_read_u32_be(const u8* data) {
+    return (static_cast<u32>(data[0]) << 24) | (static_cast<u32>(data[1]) << 16) | (static_cast<u32>(data[2]) << 8) |
+           static_cast<u32>(data[3]);
+}
+
+void ipv6_expire_config_locked(u64 now) {
+    for (auto& entry : g_ipv6_prefixes) {
+        if (!entry.valid) {
+            continue;
+        }
+        if (now >= entry.valid_until_tick) {
+            entry = Ipv6PrefixEntry{};
+        }
+    }
+    for (auto& entry : g_ipv6_routers) {
+        if (!entry.valid) {
+            continue;
+        }
+        if (now >= entry.expires_tick) {
+            entry = Ipv6RouterEntry{};
+        }
+    }
+}
+
+void ipv6_expire_configuration() {
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(arch::timer::ticks());
+}
+
+void ipv6_configure_ra_prefix(const u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES], u8 prefix_length, u8 flags,
+                              u32 valid_seconds, u32 preferred_seconds, u64 now) {
     if (prefix_length != MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH) {
         return;
     }
     const auto on_link = (flags & MINIOS_NET_IPV6_PREFIX_FLAG_ON_LINK) != 0;
     const auto autonomous = (flags & MINIOS_NET_IPV6_PREFIX_FLAG_AUTONOMOUS) != 0;
-    if (!on_link && !autonomous) {
-        return;
-    }
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(now);
     Ipv6PrefixEntry* slot = nullptr;
     for (auto& entry : g_ipv6_prefixes) {
         if (entry.valid && ipv6_prefix_matches(entry.prefix, prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
             slot = &entry;
             break;
         }
+    }
+    if (!valid_seconds) {
+        if (slot) {
+            *slot = Ipv6PrefixEntry{};
+        }
+        return;
+    }
+    if (!on_link && !autonomous) {
+        return;
     }
     if (!slot) {
         for (auto& entry : g_ipv6_prefixes) {
@@ -297,23 +342,31 @@ void ipv6_configure_ra_prefix(const u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES], u8 pr
         ++g_ipv6_prefix_cursor;
     }
     if (!slot->valid || !ipv6_prefix_matches(slot->prefix, prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
-        memset(slot, 0, sizeof(*slot));
+        *slot = Ipv6PrefixEntry{};
         memcpy(slot->prefix, prefix, MINIOS_NET_IPV6_ADDR_BYTES);
         for (usize i = MINIOS_NET_IPV6_PREFIX_BYTES; i < MINIOS_NET_IPV6_ADDR_BYTES; ++i) {
             slot->prefix[i] = 0;
         }
     }
     slot->valid = true;
-    slot->on_link = slot->on_link || on_link;
-    if (autonomous && !slot->has_address) {
-        memcpy(slot->address, slot->prefix, MINIOS_NET_IPV6_PREFIX_BYTES);
-        ipv6_build_eui64(slot->address + MINIOS_NET_IPV6_PREFIX_BYTES);
-        slot->has_address = true;
+    slot->on_link = on_link;
+    slot->valid_until_tick = ipv6_lifetime_deadline(now, valid_seconds);
+    const auto preferred = preferred_seconds < valid_seconds ? preferred_seconds : valid_seconds;
+    slot->preferred_until_tick = ipv6_lifetime_deadline(now, preferred);
+    if (autonomous) {
+        if (!slot->has_address) {
+            memcpy(slot->address, slot->prefix, MINIOS_NET_IPV6_PREFIX_BYTES);
+            ipv6_build_eui64(slot->address + MINIOS_NET_IPV6_PREFIX_BYTES);
+            slot->has_address = true;
+        }
+    } else {
+        slot->has_address = false;
     }
 }
 
-void ipv6_update_router(const u8 router[MINIOS_NET_IPV6_ADDR_BYTES], bool active) {
+void ipv6_update_router(const u8 router[MINIOS_NET_IPV6_ADDR_BYTES], u16 lifetime_seconds, u64 now) {
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(now);
     Ipv6RouterEntry* slot = nullptr;
     for (auto& entry : g_ipv6_routers) {
         if (entry.valid && ipv6_bytes_equal(entry.address, router)) {
@@ -321,9 +374,9 @@ void ipv6_update_router(const u8 router[MINIOS_NET_IPV6_ADDR_BYTES], bool active
             break;
         }
     }
-    if (!active) {
+    if (!lifetime_seconds) {
         if (slot) {
-            slot->valid = false;
+            *slot = Ipv6RouterEntry{};
         }
         return;
     }
@@ -341,10 +394,12 @@ void ipv6_update_router(const u8 router[MINIOS_NET_IPV6_ADDR_BYTES], bool active
     }
     slot->valid = true;
     memcpy(slot->address, router, MINIOS_NET_IPV6_ADDR_BYTES);
+    slot->expires_tick = ipv6_lifetime_deadline(now, lifetime_seconds);
 }
 
 bool ipv6_default_router(u8 out[MINIOS_NET_IPV6_ADDR_BYTES]) {
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(arch::timer::ticks());
     for (const auto& entry : g_ipv6_routers) {
         if (entry.valid) {
             memcpy(out, entry.address, MINIOS_NET_IPV6_ADDR_BYTES);
@@ -356,6 +411,7 @@ bool ipv6_default_router(u8 out[MINIOS_NET_IPV6_ADDR_BYTES]) {
 
 bool ipv6_configuration_present() {
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(arch::timer::ticks());
     for (const auto& entry : g_ipv6_prefixes) {
         if (entry.valid) {
             return true;
@@ -374,6 +430,7 @@ bool ipv6_prefix_on_link(const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
         return true;
     }
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(arch::timer::ticks());
     for (const auto& entry : g_ipv6_prefixes) {
         if (!entry.valid || !entry.on_link) {
             continue;
@@ -662,8 +719,9 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
             SkBuff::free(skb);
             return;
         }
+        const auto now = arch::timer::ticks();
         const auto router_lifetime = static_cast<u16>((payload[6] << 8) | payload[7]);
-        ipv6_update_router(src, router_lifetime != 0);
+        ipv6_update_router(src, router_lifetime, now);
         usize offset = MINIOS_NET_IPV6_RA_HEADER_BYTES;
         while (offset + 2 <= skb->len()) {
             const auto option_type = payload[offset];
@@ -675,7 +733,10 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
                 option_length >= MINIOS_NET_IPV6_PREFIX_OPTION_BYTES) {
                 const auto prefix_length = payload[offset + 2];
                 const auto flags = payload[offset + 3];
-                ipv6_configure_ra_prefix(payload + offset + 16, prefix_length, flags);
+                const auto valid_lifetime = ipv6_read_u32_be(payload + offset + 4);
+                const auto preferred_lifetime = ipv6_read_u32_be(payload + offset + 8);
+                ipv6_configure_ra_prefix(payload + offset + 16, prefix_length, flags, valid_lifetime,
+                                         preferred_lifetime, now);
             }
             offset += option_length;
         }
@@ -1104,6 +1165,7 @@ void net_napi_thread(void*) {
 
         // 2. Drive TCP RTO retransmission timer every ~5 ticks (50 ms)
         u64 now = arch::timer::ticks();
+        ipv6_expire_configuration();
         for (auto& neighbor : g_pending) {
             service_neighbor(neighbor, now);
         }
@@ -1204,13 +1266,20 @@ u16 ipv6_transport_checksum(u8 proto, const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_B
 
 void ipv6_source_address(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
     sync::IrqLockGuard guard(g_ipv6_config_lock);
-    for (const auto& entry : g_ipv6_prefixes) {
-        if (!entry.valid || !entry.has_address) {
-            continue;
-        }
-        if (ipv6_prefix_matches(dst, entry.prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
-            memcpy(out, entry.address, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
-            return;
+    const auto now = arch::timer::ticks();
+    ipv6_expire_config_locked(now);
+    for (u32 pass = 0; pass < 2; ++pass) {
+        for (const auto& entry : g_ipv6_prefixes) {
+            if (!entry.valid || !entry.has_address) {
+                continue;
+            }
+            if (pass == 0 && now >= entry.preferred_until_tick) {
+                continue;
+            }
+            if (ipv6_prefix_matches(dst, entry.prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+                memcpy(out, entry.address, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+                return;
+            }
         }
     }
     memcpy(out, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
@@ -1221,6 +1290,7 @@ bool ipv6_local_address_matches(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]
         return true;
     }
     sync::IrqLockGuard guard(g_ipv6_config_lock);
+    ipv6_expire_config_locked(arch::timer::ticks());
     for (const auto& entry : g_ipv6_prefixes) {
         if (!entry.valid || !entry.has_address) {
             continue;

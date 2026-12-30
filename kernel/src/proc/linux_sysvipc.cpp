@@ -34,6 +34,16 @@ constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_UNDO_FLAG = 0x1000;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_RMID_COMMAND = 0;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SET_COMMAND = 1;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_STAT_COMMAND = 2;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_INFO_COMMAND = 3;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_STAT_COMMAND = 18;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_INFO_COMMAND = 19;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_STAT_ANY_COMMAND = 20;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND = 11;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_UNLOCK_COMMAND = 12;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_COMMAND = 13;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_INFO_COMMAND = 14;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_ANY_COMMAND = 15;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCKED_MODE = 02000;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETPID_COMMAND = 11;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETVAL_COMMAND = 12;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETALL_COMMAND = 13;
@@ -98,6 +108,41 @@ struct LinuxSembuf {
     i16 sem_flg = 0;
 };
 static_assert(sizeof(LinuxSembuf) == 6);
+
+struct LinuxSemInfo {
+    i32 semmap = 0;
+    i32 semmni = 0;
+    i32 semmns = 0;
+    i32 semmnu = 0;
+    i32 semmsl = 0;
+    i32 semopm = 0;
+    i32 semume = 0;
+    i32 semusz = 0;
+    i32 semvmx = 0;
+    i32 semaem = 0;
+};
+static_assert(sizeof(LinuxSemInfo) == 40);
+
+struct LinuxShmInfo {
+    i32 used_ids = 0;
+    u32 used_ids_pad = 0;
+    u64 shm_tot = 0;
+    u64 shm_rss = 0;
+    u64 shm_swp = 0;
+    u64 swap_attempts = 0;
+    u64 swap_successes = 0;
+};
+static_assert(sizeof(LinuxShmInfo) == 48);
+
+struct LinuxShmControlInfo {
+    u64 shmmax = 0;
+    u64 shmmin = 0;
+    u64 shmmni = 0;
+    u64 shmseg = 0;
+    u64 shmall = 0;
+    u64 unused[4]{};
+};
+static_assert(sizeof(LinuxShmControlInfo) == 72);
 
 struct LinuxTimespec {
     i64 seconds = 0;
@@ -209,6 +254,72 @@ IpcSemSet* find_sem_key_locked(IpcNamespace& ns, i32 key) {
         }
     }
     return nullptr;
+}
+
+IpcSemSet* sem_at_locked(IpcNamespace& ns, usize index) {
+    if (index >= MINIOS_PROC_IPC_SEM_SET_LIMIT) {
+        return nullptr;
+    }
+    auto& set = ns.sem_sets[index];
+    return set.used ? &set : nullptr;
+}
+
+i64 highest_sem_index_locked(const IpcNamespace& ns) {
+    i64 highest = -1;
+    for (usize i = 0; i < MINIOS_PROC_IPC_SEM_SET_LIMIT; ++i) {
+        if (ns.sem_sets[i].used) {
+            highest = static_cast<i64>(i);
+        }
+    }
+    return highest;
+}
+
+void fill_sem_info(const IpcNamespace& ns, LinuxSemInfo& info, bool active_counts) {
+    i32 active = 0;
+    for (const auto& set : ns.sem_sets) {
+        if (set.used) {
+            ++active;
+        }
+    }
+    info.semmap = active_counts ? active : static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT);
+    info.semmni = static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT);
+    info.semmns = static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT * MINIOS_PROC_IPC_SEM_COUNT_LIMIT);
+    info.semmnu = static_cast<i32>(MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT);
+    info.semmsl = static_cast<i32>(MINIOS_PROC_IPC_SEM_COUNT_LIMIT);
+    info.semopm = static_cast<i32>(MINIOS_PROC_IPC_SEM_OP_LIMIT);
+    info.semume = static_cast<i32>(MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT);
+    info.semusz = info.semume;
+    info.semvmx = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
+    info.semaem = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
+}
+
+IpcShmSegment* shm_at_locked(IpcNamespace& ns, usize index) {
+    if (index >= MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT) {
+        return nullptr;
+    }
+    auto& segment = ns.shm_segments[index];
+    return segment.used ? &segment : nullptr;
+}
+
+i64 highest_shm_index_locked(const IpcNamespace& ns) {
+    i64 highest = -1;
+    for (usize i = 0; i < MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT; ++i) {
+        if (ns.shm_segments[i].used) {
+            highest = static_cast<i64>(i);
+        }
+    }
+    return highest;
+}
+
+void fill_shm_info(const IpcNamespace& ns, LinuxShmInfo& info) {
+    for (const auto& segment : ns.shm_segments) {
+        if (!segment.used) {
+            continue;
+        }
+        ++info.used_ids;
+        info.shm_tot += segment.mapping_bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        info.shm_rss += segment.mapping_bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    }
 }
 
 IpcSemSet* free_sem_slot_locked(IpcNamespace& ns) {
@@ -323,7 +434,8 @@ void fill_shm_status(const IpcShmSegment& segment, usize attach_count, LinuxShmI
     status.shm_perm.gid = segment.gid;
     status.shm_perm.cuid = segment.cuid;
     status.shm_perm.cgid = segment.cgid;
-    status.shm_perm.mode = segment.mode | (segment.removed ? MINIOS_PROC_LINUX_SYSVIPC_SHM_DEST_MODE : 0);
+    status.shm_perm.mode = segment.mode | (segment.removed ? MINIOS_PROC_LINUX_SYSVIPC_SHM_DEST_MODE : 0) |
+                           (segment.locked ? MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCKED_MODE : 0);
     status.shm_segsz = segment.size;
     status.shm_atime = static_cast<i64>(segment.atime);
     status.shm_dtime = static_cast<i64>(segment.dtime);
@@ -739,6 +851,52 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
     auto& process = *task.process;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     const auto normalized = command & ~MINIOS_PROC_LINUX_SYSVIPC_IPC_64_FLAG;
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_INFO_COMMAND ||
+        normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_INFO_COMMAND) {
+        LinuxSemInfo info{};
+        i64 highest = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            const auto active_counts = normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_INFO_COMMAND;
+            fill_sem_info(*ns, info, active_counts);
+            highest = highest_sem_index_locked(*ns);
+        }
+        if (!argument) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(argument, &info, sizeof(info))) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        return highest;
+    }
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_STAT_COMMAND ||
+        normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_STAT_ANY_COMMAND) {
+        LinuxSemIdDs status{};
+        i64 result = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            if (semid < 0) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+            }
+            auto* const set = sem_at_locked(*ns, static_cast<usize>(semid));
+            const auto any = normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_STAT_ANY_COMMAND;
+            if (!set) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+            }
+            if (!any && !ipc_allowed_set(*ns, *set, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
+            }
+            fill_sem_status(*set, status);
+            result = static_cast<i64>(set->id);
+        }
+        if (!argument) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(argument, &status, sizeof(status))) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        return result;
+    }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_STAT_COMMAND) {
         LinuxSemIdDs status{};
         {
@@ -1142,6 +1300,84 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     const auto normalized = command & ~MINIOS_PROC_LINUX_SYSVIPC_IPC_64_FLAG;
     reap_removed_shm(*ns);
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_INFO_COMMAND) {
+        LinuxShmControlInfo info{};
+        i64 highest = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            info.shmmax = MINIOS_PROC_IPC_SHM_MAX_BYTES;
+            info.shmmin = 1;
+            info.shmmni = MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT;
+            info.shmseg = MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT;
+            info.shmall = MINIOS_PROC_IPC_SHM_MAX_PAGES * MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT;
+            highest = highest_shm_index_locked(*ns);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(buffer, &info, sizeof(info))) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        return highest;
+    }
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_INFO_COMMAND) {
+        LinuxShmInfo info{};
+        i64 highest = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            fill_shm_info(*ns, info);
+            highest = highest_shm_index_locked(*ns);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(buffer, &info, sizeof(info))) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        return highest;
+    }
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_COMMAND ||
+        normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_ANY_COMMAND) {
+        LinuxShmIdDs status{};
+        i64 result = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            if (shmid < 0) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+            }
+            auto* const segment = shm_at_locked(*ns, static_cast<usize>(shmid));
+            const auto any = normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_ANY_COMMAND;
+            if (!segment) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+            }
+            if (!any && !ipc_allowed_segment(*ns, *segment, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
+            }
+            fill_shm_status(*segment, shm_nattch(*segment), status);
+            result = static_cast<i64>(segment->id);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(buffer, &status, sizeof(status))) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
+        }
+        return result;
+    }
+    if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND ||
+        normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_UNLOCK_COMMAND) {
+        sync::IrqLockGuard guard(ns->lock);
+        auto* const segment = find_shm_segment_locked(*ns, shmid);
+        if (!segment) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+        }
+        const auto allowed = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
+        }
+        segment->locked = normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND;
+        return 0;
+    }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_STAT_COMMAND) {
         LinuxShmIdDs status{};
         {

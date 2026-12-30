@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <sys/ipc.h>
+#include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/syscall.h>
@@ -22,6 +23,11 @@ constexpr uint32_t MINIOS_LAB_SYSVIPC_CLONE_NEWIPC_FLAG = 0x08000000UL;
 constexpr key_t MINIOS_LAB_SYSVIPC_SEM_KEY = 0x51000001;
 constexpr key_t MINIOS_LAB_SYSVIPC_SHM_KEY = 0x51000002;
 constexpr key_t MINIOS_LAB_SYSVIPC_MISSING_KEY = 0x51000003;
+constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_MSG_KEY = 0x51000004;
+constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_SEM_KEY = 0x51000005;
+constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_SHM_KEY = 0x51000006;
+constexpr int32_t MINIOS_LAB_SYSVIPC_STATUS_SCAN_LIMIT = 64;
+constexpr int32_t MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES = 4096;
 constexpr int32_t MINIOS_LAB_SYSVIPC_TIMEOUT_NANOSECONDS = 10000000;
 constexpr uint8_t MINIOS_LAB_SYSVIPC_MARKER_BYTE = 0xA5;
 
@@ -607,6 +613,148 @@ int32_t namespace_isolation() {
     return 0;
 }
 
+int32_t status_commands() {
+    const auto msgid = msgget(MINIOS_LAB_SYSVIPC_STATUS_MSG_KEY, IPC_CREAT | IPC_EXCL | 0600);
+    if (msgid < 0) {
+        return 1;
+    }
+    msginfo msg_info{};
+    const auto msg_high = msgctl(0, IPC_INFO, reinterpret_cast<msqid_ds*>(&msg_info));
+    if (msg_high < 0) {
+        return 2;
+    }
+    if (msg_info.msgmax <= 0 || msg_info.msgmnb <= 0) {
+        return 3;
+    }
+    if (msg_info.msgmni <= 0) {
+        return 3;
+    }
+    msginfo msg_active{};
+    if (msgctl(0, MSG_INFO, reinterpret_cast<msqid_ds*>(&msg_active)) < 0) {
+        return 4;
+    }
+    if (msg_active.msgpool < 1) {
+        return 5;
+    }
+    bool msg_found = false;
+    msqid_ds msg_status{};
+    for (int32_t index = 0; index <= msg_high && index < MINIOS_LAB_SYSVIPC_STATUS_SCAN_LIMIT; ++index) {
+        if (msgctl(index, MSG_STAT, &msg_status) == msgid) {
+            msg_found = true;
+            break;
+        }
+    }
+    if (!msg_found) {
+        return 6;
+    }
+    if ((msg_status.msg_perm.mode & 0777) != 0600) {
+        return 7;
+    }
+    if (msgctl(msgid, IPC_RMID, nullptr) != 0) {
+        return 8;
+    }
+
+    const auto semid = semget(MINIOS_LAB_SYSVIPC_STATUS_SEM_KEY, 2, IPC_CREAT | IPC_EXCL | 0600);
+    if (semid < 0) {
+        return 9;
+    }
+    seminfo sem_info{};
+    const auto sem_high = semctl(0, 0, IPC_INFO, &sem_info);
+    if (sem_high < 0) {
+        return 10;
+    }
+    if (sem_info.semmni <= 0 || sem_info.semmsl <= 0) {
+        return 11;
+    }
+    if (sem_info.semvmx <= 0) {
+        return 11;
+    }
+    seminfo sem_active{};
+    if (semctl(0, 0, SEM_INFO, &sem_active) < 0) {
+        return 12;
+    }
+    if (sem_active.semmap < 1) {
+        return 13;
+    }
+    bool sem_found = false;
+    semid_ds sem_status{};
+    for (int32_t index = 0; index <= sem_high && index < MINIOS_LAB_SYSVIPC_STATUS_SCAN_LIMIT; ++index) {
+        if (semctl(index, 0, SEM_STAT, &sem_status) == semid) {
+            sem_found = true;
+            break;
+        }
+    }
+    if (!sem_found) {
+        return 14;
+    }
+    if (sem_status.sem_nsems != 2) {
+        return 15;
+    }
+    if (semctl(semid, 0, IPC_RMID) != 0) {
+        return 16;
+    }
+
+    const auto shmid =
+        shmget(MINIOS_LAB_SYSVIPC_STATUS_SHM_KEY, MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES, IPC_CREAT | IPC_EXCL | 0600);
+    if (shmid < 0) {
+        return 17;
+    }
+    shminfo shm_control{};
+    const auto shm_high = shmctl(0, IPC_INFO, reinterpret_cast<shmid_ds*>(&shm_control));
+    if (shm_high < 0) {
+        return 18;
+    }
+    if (shm_control.shmmax == 0 || shm_control.shmmni == 0) {
+        return 19;
+    }
+    if (shm_control.shmall == 0) {
+        return 19;
+    }
+    shm_info shm_active{};
+    if (shmctl(0, SHM_INFO, reinterpret_cast<shmid_ds*>(&shm_active)) < 0) {
+        return 20;
+    }
+    if (shm_active.__used_ids < 1 || shm_active.shm_tot < 1) {
+        return 21;
+    }
+    bool shm_found = false;
+    shmid_ds shm_status{};
+    for (int32_t index = 0; index <= shm_high && index < MINIOS_LAB_SYSVIPC_STATUS_SCAN_LIMIT; ++index) {
+        if (shmctl(index, SHM_STAT, &shm_status) == shmid) {
+            shm_found = true;
+            break;
+        }
+    }
+    if (!shm_found) {
+        return 22;
+    }
+    if (shm_status.shm_segsz != static_cast<size_t>(MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES)) {
+        return 23;
+    }
+    if (shmctl(shmid, SHM_LOCK, nullptr) != 0) {
+        return 24;
+    }
+    if (shmctl(shmid, IPC_STAT, &shm_status) != 0) {
+        return 25;
+    }
+    if ((shm_status.shm_perm.mode & SHM_LOCKED) == 0) {
+        return 26;
+    }
+    if (shmctl(shmid, SHM_UNLOCK, nullptr) != 0) {
+        return 27;
+    }
+    if (shmctl(shmid, IPC_STAT, &shm_status) != 0) {
+        return 28;
+    }
+    if ((shm_status.shm_perm.mode & SHM_LOCKED) != 0) {
+        return 29;
+    }
+    if (shmctl(shmid, IPC_RMID, nullptr) != 0) {
+        return 30;
+    }
+    return 0;
+}
+
 int32_t run_tests() {
     const auto shared = shared_memory();
     if (shared) {
@@ -619,6 +767,10 @@ int32_t run_tests() {
     const auto namespace_result = namespace_isolation();
     if (namespace_result) {
         return 400 + namespace_result;
+    }
+    const auto status_result = status_commands();
+    if (status_result) {
+        return 600 + status_result;
     }
     return report("sysvipc-ok\n");
 }

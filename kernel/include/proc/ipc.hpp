@@ -88,6 +88,7 @@ struct IpcShmSegment {
     u64 ctime = 0;
     u32 cpid = 0;
     u32 lpid = 0;
+    bool locked = false;
     fs::File* file = nullptr;
 };
 

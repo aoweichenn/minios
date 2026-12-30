@@ -31,7 +31,13 @@ constexpr i32 MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG = 020000;
 constexpr i32 MINIOS_PROC_LINUX_IPC_RMID_COMMAND = 0;
 constexpr i32 MINIOS_PROC_LINUX_IPC_SET_COMMAND = 1;
 constexpr i32 MINIOS_PROC_LINUX_IPC_STAT_COMMAND = 2;
+constexpr i32 MINIOS_PROC_LINUX_IPC_INFO_COMMAND = 3;
+constexpr i32 MINIOS_PROC_LINUX_IPC_MSG_STAT_COMMAND = 11;
+constexpr i32 MINIOS_PROC_LINUX_IPC_MSG_INFO_COMMAND = 12;
+constexpr i32 MINIOS_PROC_LINUX_IPC_MSG_STAT_ANY_COMMAND = 13;
 constexpr i32 MINIOS_PROC_LINUX_IPC_64_FLAG = 0x100;
+constexpr u32 MINIOS_PROC_LINUX_IPC_MSG_SSIZE = 16;
+constexpr u16 MINIOS_PROC_LINUX_IPC_MSG_SEG = 0xFFFF;
 constexpr u32 MINIOS_PROC_LINUX_IPC_MODE_MASK = 0777;
 constexpr u32 MINIOS_PROC_LINUX_IPC_READ_PERMISSION = 4;
 constexpr u32 MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION = 2;
@@ -65,8 +71,59 @@ struct LinuxMsgQueueDs {
 };
 static_assert(sizeof(LinuxMsgQueueDs) == 120);
 
+struct LinuxMsgInfo {
+    i32 msgpool = 0;
+    i32 msgmap = 0;
+    i32 msgmax = 0;
+    i32 msgmnb = 0;
+    i32 msgmni = 0;
+    i32 msgssz = 0;
+    i32 msgtql = 0;
+    u16 msgseg = 0;
+    u16 msgseg_pad = 0;
+};
+static_assert(sizeof(LinuxMsgInfo) == 32);
+
 u64 ipc_seconds() {
     return arch::timer::ticks() / MINIOS_PROC_LINUX_IPC_TIMER_HZ;
+}
+
+IpcMessageQueue* queue_at_locked(IpcNamespace& ns, usize index) {
+    if (index >= MINIOS_PROC_IPC_MSG_QUEUE_LIMIT) {
+        return nullptr;
+    }
+    auto& queue = ns.queues[index];
+    return queue.used ? &queue : nullptr;
+}
+
+i64 highest_queue_index_locked(const IpcNamespace& ns) {
+    i64 highest = -1;
+    for (usize i = 0; i < MINIOS_PROC_IPC_MSG_QUEUE_LIMIT; ++i) {
+        if (ns.queues[i].used) {
+            highest = static_cast<i64>(i);
+        }
+    }
+    return highest;
+}
+
+void fill_queue_info(const IpcNamespace& ns, LinuxMsgInfo& info, bool active_counts) {
+    i32 active = 0;
+    i32 messages = 0;
+    for (const auto& queue : ns.queues) {
+        if (!queue.used) {
+            continue;
+        }
+        ++active;
+        messages += static_cast<i32>(queue.count);
+    }
+    info.msgpool = active_counts ? active : static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT);
+    info.msgmap = messages;
+    info.msgmax = static_cast<i32>(MINIOS_PROC_IPC_MSG_TEXT_BYTES);
+    info.msgmnb = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_BYTES);
+    info.msgmni = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT);
+    info.msgssz = static_cast<i32>(MINIOS_PROC_LINUX_IPC_MSG_SSIZE);
+    info.msgtql = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT * MINIOS_PROC_IPC_MSG_COUNT_LIMIT);
+    info.msgseg = MINIOS_PROC_LINUX_IPC_MSG_SEG;
 }
 
 IpcMessageQueue* find_queue_locked(IpcNamespace& ns, i32 msqid) {
@@ -405,6 +462,51 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
     const auto normalized = command & ~MINIOS_PROC_LINUX_IPC_64_FLAG;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     auto& process = *task.process;
+    if (normalized == MINIOS_PROC_LINUX_IPC_INFO_COMMAND || normalized == MINIOS_PROC_LINUX_IPC_MSG_INFO_COMMAND) {
+        LinuxMsgInfo info{};
+        i64 result = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            const auto active_counts = normalized == MINIOS_PROC_LINUX_IPC_MSG_INFO_COMMAND;
+            fill_queue_info(*ns, info, active_counts);
+            result = highest_queue_index_locked(*ns);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(buffer, &info, sizeof(info))) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        return result;
+    }
+    if (normalized == MINIOS_PROC_LINUX_IPC_MSG_STAT_COMMAND ||
+        normalized == MINIOS_PROC_LINUX_IPC_MSG_STAT_ANY_COMMAND) {
+        LinuxMsgQueueDs status{};
+        i64 result = 0;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            if (msqid < 0) {
+                return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            auto* const queue = queue_at_locked(*ns, static_cast<usize>(msqid));
+            const auto any = normalized == MINIOS_PROC_LINUX_IPC_MSG_STAT_ANY_COMMAND;
+            if (!queue) {
+                return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            if (!any && !ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+                return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
+            }
+            fill_status(*queue, status);
+            result = static_cast<i64>(queue->id);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(buffer, &status, sizeof(status))) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        return result;
+    }
     if (normalized == MINIOS_PROC_LINUX_IPC_STAT_COMMAND) {
         LinuxMsgQueueDs status{};
         {

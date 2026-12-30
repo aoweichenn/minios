@@ -2903,10 +2903,14 @@ isize readlink(const char* path, char* out, usize capacity) {
         return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
     }
     lib::ScopedOwner<Inode, inode_put_ref> pinned(pin_entry(entry));
-    if (!pinned || pinned->type != InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+    if (!pinned) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
-    if (!pinned->iops || !pinned->iops->readlink) {
+    if (pinned->type != InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        if (!pinned->iops || !pinned->iops->readlink) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+    } else if (!pinned->iops || !pinned->iops->readlink) {
         return static_cast<isize>(MINIOS_FS_ERROR_UNSUPPORTED_CODE);
     }
     return pinned->iops->readlink(pinned.get(), out, capacity);

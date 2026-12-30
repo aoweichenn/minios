@@ -668,6 +668,7 @@ const FileOps MINIOS_FS_PROCFS_NS_FILE_OPS = {
 
 extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_DIR_INODE_OPS;
+extern const InodeOps MINIOS_FS_PROCFS_NS_USER_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS;
@@ -738,6 +739,7 @@ Inode* make_proc_ns_user(Superblock* sb, u64 ino_num, u32 pid) {
     ino->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     ino->sb = sb;
+    ino->iops = &MINIOS_FS_PROCFS_NS_USER_INODE_OPS;
     ino->fops = &MINIOS_FS_PROCFS_NS_FILE_OPS;
     ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_NS_USER_KIND, pid));
     ino->init_lists();
@@ -1139,6 +1141,27 @@ isize proc_ns_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) 
 const InodeOps MINIOS_FS_PROCFS_NS_DIR_INODE_OPS = {
     .lookup = proc_ns_lookup,
     .readdir = proc_ns_readdir,
+};
+
+isize proc_ns_readlink(Inode* inode, char* out, usize capacity) {
+    if (!inode || !out) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!capacity) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    auto* const task = resolve_visible_task(proc_key_pid(inode));
+    if (!task || !task->process) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    const auto namespace_id = proc::userns::id(task->process->user_ns);
+    const auto length = lib::ksnprintf(out, capacity, "user:[%lu]", namespace_id);
+    const auto copied = length < capacity ? length : capacity;
+    return static_cast<isize>(copied);
+}
+
+const InodeOps MINIOS_FS_PROCFS_NS_USER_INODE_OPS = {
+    .readlink = proc_ns_readlink,
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {

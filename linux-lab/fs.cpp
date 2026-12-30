@@ -2487,6 +2487,10 @@ int32_t procinfo() {
         umask(saved_mask);
         return 45;
     }
+    if (!directory_has_entry("/proc/self/ns", "user")) {
+        umask(saved_mask);
+        return 46;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -3640,10 +3644,46 @@ int32_t userns_setns_owner(int ready_fd, int go_fd, int done_fd) {
     return 0;
 }
 
+bool valid_user_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_PREFIX[] = "user:[";
+    if (strncmp(text, MINIOS_LAB_FS_PROC_NS_PREFIX, sizeof(MINIOS_LAB_FS_PROC_NS_PREFIX) - 1) != 0) {
+        return false;
+    }
+    const auto* p = text + sizeof(MINIOS_LAB_FS_PROC_NS_PREFIX) - 1;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        ++p;
+    }
+    return *p == ']' && p[1] == '\0';
+}
+
 int32_t userns_setns_joiner(uint32_t owner_pid) {
     char ns_path[64]{};
     if (!format_pid_subpath(ns_path, sizeof(ns_path), owner_pid, "/ns/user")) {
         return 1;
+    }
+    char root_link[64]{};
+    const auto root_link_length = readlink("/proc/self/ns/user", root_link, sizeof(root_link) - 1);
+    if (root_link_length <= 0) {
+        return 21;
+    }
+    root_link[root_link_length] = '\0';
+    if (!valid_user_ns_link(root_link)) {
+        return 22;
+    }
+    char target_link[64]{};
+    const auto target_link_length = readlink(ns_path, target_link, sizeof(target_link) - 1);
+    if (target_link_length <= 0) {
+        return 23;
+    }
+    target_link[target_link_length] = '\0';
+    if (!valid_user_ns_link(target_link)) {
+        return 24;
+    }
+    if (strcmp(root_link, target_link) == 0) {
+        return 25;
     }
     const auto target_fd = open(ns_path, O_RDONLY);
     if (target_fd < 0) {

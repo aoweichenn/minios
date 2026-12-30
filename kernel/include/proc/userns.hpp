@@ -17,6 +17,7 @@ constexpr u64 MINIOS_PROC_USERNS_CAP_SYS_ADMIN = 1ULL << 21;
 constexpr u64 MINIOS_PROC_USERNS_CAP_SETUID = 1ULL << 7;
 constexpr u64 MINIOS_PROC_USERNS_CAP_SETGID = 1ULL << 6;
 constexpr u64 MINIOS_PROC_USERNS_CAP_SETFCAP = 1ULL << 31;
+constexpr u64 MINIOS_PROC_USERNS_ROOT_ID = 4026531837ULL;
 
 enum class MapKind : u8 { MINIOS_PROC_USERNS_UID_MAP_KIND, MINIOS_PROC_USERNS_GID_MAP_KIND };
 
@@ -37,6 +38,7 @@ struct UserNamespace {
     UserNamespace* parent = nullptr;
     char name[32]{};
     u32 level = 0;
+    u64 id = 0;
     u32 owner_uid = 0;
     u32 owner_gid = 0;
     bool parent_could_setfcap = false;
@@ -49,6 +51,7 @@ struct UserNamespace {
 UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool parent_could_setfcap);
 void get(UserNamespace* ns);
 void put(UserNamespace* ns);
+u64 id(const UserNamespace* ns);
 
 // 命名空间内 ID 与内核全局 ID 的转换。root 命名空间身份映射。
 bool to_kernel(const UserNamespace* ns, u32 id, MapKind kind, u32& out);

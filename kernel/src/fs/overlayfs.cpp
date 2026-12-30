@@ -176,6 +176,7 @@ char* join(const char* base, const char* name, const char* prefix = "") {
 struct OverlayConfig {
     OverlayCreateOptions options{};
     usize lower_count = 0;
+    usize normal_lower_count = 0;
     char* lower_roots[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
 
     OverlayConfig() = default;
@@ -219,6 +220,14 @@ struct OverlayNode {
 
 OverlayNode& node_of(Inode* inode) {
     return *static_cast<OverlayNode*>(inode->fs_priv);
+}
+
+usize visible_lower_count(const OverlayNode& node) {
+    if (!node.config) {
+        return node.lower_count;
+    }
+    const auto count = node.config->normal_lower_count;
+    return count < node.lower_count ? count : node.lower_count;
 }
 
 const char* overlay_xattr_name(const OverlayNode& node, const char* user_name, const char* trusted_name) {
@@ -435,7 +444,8 @@ bool probe(const char* path, bool& present) {
 
 bool probe_any_lower(const OverlayNode& node, bool& present) {
     present = false;
-    for (usize i = 0; i < node.lower_count; ++i) {
+    const auto count = visible_lower_count(node);
+    for (usize i = 0; i < count; ++i) {
         if (!probe(node.lowers[i], present)) {
             return false;
         }
@@ -448,7 +458,8 @@ bool probe_any_lower(const OverlayNode& node, bool& present) {
 
 Inode* lookup_effective_lower(const OverlayNode& node, FileError& error) {
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
-    for (usize i = 0; i < node.lower_count; ++i) {
+    const auto count = visible_lower_count(node);
+    for (usize i = 0; i < count; ++i) {
         FileError current{};
         auto* const inode = lookup_inode(node.lowers[i], &current);
         if (inode) {
@@ -508,7 +519,45 @@ bool open_metacopy_data(OverlayNode& node, FileError& error) {
     if (node.data_backing) {
         return true;
     }
-    for (usize i = 0; i < node.lower_count; ++i) {
+    if (node.backing && node.backing->inode) {
+        Path redirect(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]{});
+        if (redirect &&
+            read_overlay_redirect(node, *node.backing->inode, redirect.get(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+            if (redirect.get()[0] == '/' && node.config) {
+                for (usize i = 0; i < node.lower_count; ++i) {
+                    const char* const root = node.config->lower_roots[i];
+                    if (!root) {
+                        continue;
+                    }
+                    Path candidate(append_path(root, redirect.get()));
+                    if (!candidate) {
+                        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+                        return false;
+                    }
+                    bool exists = false;
+                    if (!probe(candidate.get(), exists)) {
+                        error = FileError::MINIOS_FS_ERROR_IO_CODE;
+                        return false;
+                    }
+                    if (!exists) {
+                        continue;
+                    }
+                    FileError current{};
+                    auto* const data = open_checked(candidate.get(), MINIOS_FS_OPEN_RDONLY_MODE, current);
+                    if (data) {
+                        node.data_backing = data;
+                        return true;
+                    }
+                    error = current;
+                    return false;
+                }
+                error = FileError::MINIOS_FS_ERROR_MISSING_CODE;
+                return false;
+            }
+        }
+    }
+    const auto count = visible_lower_count(node);
+    for (usize i = 0; i < count; ++i) {
         bool exists = false;
         if (!probe(node.lowers[i], exists)) {
             error = FileError::MINIOS_FS_ERROR_IO_CODE;
@@ -1088,7 +1137,8 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             path = node->upper.get();
             mode = MINIOS_FS_OPEN_RDWR_MODE;
         } else if (!parent_opaque) {
-            for (usize i = 0; i < node->lower_count; ++i) {
+            const auto count = visible_lower_count(*node);
+            for (usize i = 0; i < count; ++i) {
                 bool exists = false;
                 if (!probe(node->lowers[i], exists)) {
                     return {.failed = true};
@@ -1138,7 +1188,8 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
                     char* redirected[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
                     bool ok = true;
                     const bool absolute = redirect.get()[0] == '/';
-                    for (usize i = 0; i < node->lower_count; ++i) {
+                    const auto redirect_count = visible_lower_count(*node);
+                    for (usize i = 0; i < redirect_count; ++i) {
                         const char* const base = absolute ? node->config->lower_roots[i] : parent.lowers[i];
                         redirected[i] = append_path(base, redirect.get());
                         if (!redirected[i]) {
@@ -1156,9 +1207,12 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
                     if (!ok) {
                         free_lower_paths(redirected, node->lower_count);
                     } else {
-                        for (usize i = 0; i < node->lower_count; ++i) {
+                        for (usize i = 0; i < redirect_count; ++i) {
                             delete[] node->lowers[i];
                             node->lowers[i] = redirected[i];
+                        }
+                        for (usize i = redirect_count; i < node->lower_count; ++i) {
+                            redirected[i] = nullptr;
                         }
                         node->data_rel.reset(next_data_rel.release());
                     }
@@ -1166,16 +1220,14 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             }
         }
         if (type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-            if (node->copied && node->config) {
-                if (upper_is_metacopy(*node, *backing)) {
-                    if (!node->config->options.metacopy) {
-                        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
-                    }
-                    node->metacopy = true;
-                    FileError data_error{};
-                    if (!open_metacopy_data(*node, data_error)) {
-                        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
-                    }
+            if (node->config && upper_is_metacopy(*node, *backing)) {
+                if (!node->config->options.metacopy) {
+                    return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
+                }
+                node->metacopy = true;
+                FileError data_error{};
+                if (!open_metacopy_data(*node, data_error)) {
+                    return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
                 }
             }
         }
@@ -1431,7 +1483,8 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
         return -1;
     }
     if (!directory_opaque(node)) {
-        for (usize i = 0; i < node.lower_count && batch.count < limit; ++i) {
+        const auto count = visible_lower_count(node);
+        for (usize i = 0; i < count && batch.count < limit; ++i) {
             if (!merge_layer(node, i + 1, batch, entries.get())) {
                 return -1;
             }
@@ -1700,6 +1753,12 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         return nullptr;
     }
     config->options = options;
+    const auto normal_lower_count = options.data_lower_start < lower_count ? options.data_lower_start : lower_count;
+    if (!normal_lower_count) {
+        free_lower_paths(lower_copies, lower_count);
+        return nullptr;
+    }
+    config->normal_lower_count = normal_lower_count;
     for (usize i = 0; i < lower_count; ++i) {
         config->lower_roots[i] = copy(lower_paths[i]);
         if (!config->lower_roots[i]) {

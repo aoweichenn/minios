@@ -3963,10 +3963,13 @@ bool overlay_option_key(const char* token, usize length, const char* key) {
 struct OverlayMountOptions {
     PathText lower[MINIOS_FS_OVERLAY_LOWER_LIMIT];
     usize lower_count = 0;
+    usize data_lower_start = MINIOS_FS_OVERLAY_LOWER_LIMIT;
     PathText upper;
     PathText work;
     bool userxattr = false;
     bool metacopy = false;
+    bool metacopy_explicit = false;
+    bool redirect_explicit = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
 };
 
@@ -4015,6 +4018,10 @@ bool overlay_redirect_value(const char* value, usize length, OverlayRedirectMode
         mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_NOFOLLOW;
         return true;
     }
+    if (length == 10 && strncmp(value, "followdata", length) == 0) {
+        mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA;
+        return true;
+    }
     bool bool_mode = false;
     if (!overlay_bool_value(value, length, bool_mode)) {
         return false;
@@ -4052,11 +4059,15 @@ bool append_overlay_lower(OverlayMountOptions& options, const char* value, usize
         return false;
     }
     usize start = 0;
+    bool data_only = false;
     for (usize i = 0; i <= length; ++i) {
         if (i != length && value[i] != ':') {
             continue;
         }
-        if (i == start || options.lower_count >= MINIOS_FS_OVERLAY_LOWER_LIMIT) {
+        if (i == start) {
+            return false;
+        }
+        if (options.lower_count >= MINIOS_FS_OVERLAY_LOWER_LIMIT) {
             return false;
         }
         auto present = false;
@@ -4065,9 +4076,30 @@ bool append_overlay_lower(OverlayMountOptions& options, const char* value, usize
             return false;
         }
         ++options.lower_count;
+        if (data_only && options.data_lower_start == MINIOS_FS_OVERLAY_LOWER_LIMIT) {
+            options.data_lower_start = options.lower_count - 1;
+        }
+        if (i == length) {
+            break;
+        }
+        if (i + 1 < length && value[i + 1] == ':') {
+            data_only = true;
+            if (options.data_lower_start == MINIOS_FS_OVERLAY_LOWER_LIMIT) {
+                options.data_lower_start = options.lower_count;
+            }
+            ++i;
+        } else if (data_only) {
+            return false;
+        }
         start = i + 1;
     }
-    return options.lower_count != 0;
+    if (options.lower_count == 0) {
+        return false;
+    }
+    if (options.data_lower_start == 0) {
+        return false;
+    }
+    return true;
 }
 
 bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
@@ -4104,6 +4136,7 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             if (!overlay_bool_value(equals + 1, static_cast<usize>(end - equals - 1), options.metacopy)) {
                 return false;
             }
+            options.metacopy_explicit = true;
             have_metacopy = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, "redirect_dir")) {
             if (have_redirect) {
@@ -4112,6 +4145,7 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             if (!overlay_redirect_value(equals + 1, static_cast<usize>(end - equals - 1), options.redirect)) {
                 return false;
             }
+            options.redirect_explicit = true;
             have_redirect = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
             if (have_lower) {
@@ -4146,14 +4180,37 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     if (!have_work) {
         return false;
     }
-    if (options.metacopy && options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON) {
-        return false;
-    }
-    if (options.userxattr) {
-        if (options.metacopy) {
+    const auto has_data_only = options.data_lower_start < options.lower_count;
+    if (has_data_only) {
+        if (!options.metacopy_explicit) {
+            options.metacopy = true;
+        }
+        if (!options.redirect_explicit) {
+            options.redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA;
+        }
+        if (options.redirect == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF ||
+            options.redirect == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_NOFOLLOW) {
             return false;
         }
-        if (options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF) {
+    }
+    if (options.redirect == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA && !has_data_only) {
+        return false;
+    }
+    if (options.metacopy && options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON) {
+        if (!has_data_only) {
+            return false;
+        }
+        if (options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA &&
+            options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW) {
+            return false;
+        }
+    }
+    if (options.userxattr) {
+        if (options.metacopy && options.metacopy_explicit) {
+            return false;
+        }
+        if (options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF &&
+            options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA) {
             return false;
         }
     }
@@ -4266,6 +4323,7 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     create_options.userxattr = options->userxattr;
     create_options.metacopy = options->metacopy;
     create_options.redirect = options->redirect;
+    create_options.data_lower_start = options->data_lower_start;
     auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;

@@ -231,6 +231,7 @@ constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
 enum class OverlayRedirectMode : u8 {
     MINIOS_FS_OVERLAY_REDIRECT_OFF,
     MINIOS_FS_OVERLAY_REDIRECT_FOLLOW,
+    MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA,
     MINIOS_FS_OVERLAY_REDIRECT_NOFOLLOW,
     MINIOS_FS_OVERLAY_REDIRECT_ON,
 };
@@ -238,6 +239,8 @@ struct OverlayCreateOptions {
     bool userxattr = false;
     bool metacopy = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
+    // 第一个 data-only lower 的下标；未启用时为 lower 总数或上限。
+    usize data_lower_start = MINIOS_FS_OVERLAY_LOWER_LIMIT;
 };
 
 // Layer 4: Superblock (represents a mounted filesystem instance)

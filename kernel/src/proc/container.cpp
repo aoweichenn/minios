@@ -974,6 +974,88 @@ void inherit(sched::Task& child, const sched::Task* parent) {
     }
 }
 
+void release_clone_namespaces(CloneNamespaces& namespaces) {
+    if (namespaces.pid_ns) {
+        put_pid_ns(namespaces.pid_ns);
+        namespaces.pid_ns = nullptr;
+    }
+    if (namespaces.mnt_ns) {
+        put_mnt_ns(namespaces.mnt_ns);
+        namespaces.mnt_ns = nullptr;
+    }
+    if (namespaces.uts_ns) {
+        put_uts_ns(namespaces.uts_ns);
+        namespaces.uts_ns = nullptr;
+    }
+    if (namespaces.ipc_ns) {
+        ipc::put(namespaces.ipc_ns);
+        namespaces.ipc_ns = nullptr;
+    }
+    if (namespaces.net_ns) {
+        put_net_ns(namespaces.net_ns);
+        namespaces.net_ns = nullptr;
+    }
+    if (namespaces.time_ns) {
+        put_time_ns(namespaces.time_ns);
+        namespaces.time_ns = nullptr;
+    }
+    if (namespaces.cgroup_ns) {
+        put_cgroup_namespace(namespaces.cgroup_ns);
+        namespaces.cgroup_ns = nullptr;
+    }
+    if (namespaces.user_ns) {
+        userns::put(namespaces.user_ns);
+        namespaces.user_ns = nullptr;
+    }
+}
+
+void attach_child_namespaces(sched::Task& child, CloneNamespaces& namespaces) {
+    if (namespaces.pid_ns) {
+        if (child.pid_ns) {
+            child.pid_ns->task_count.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            put_pid_ns(child.pid_ns);
+            child.pid_ns = nullptr;
+        }
+        attach_pid_namespace(child, *namespaces.pid_ns);
+        put_pid_ns(namespaces.pid_ns);
+        namespaces.pid_ns = nullptr;
+        child.ns_ppid = 0;
+    }
+    if (namespaces.mnt_ns) {
+        put_mnt_ns(child.mnt_ns);
+        child.mnt_ns = namespaces.mnt_ns;
+        namespaces.mnt_ns = nullptr;
+    }
+    if (namespaces.uts_ns) {
+        put_uts_ns(child.uts_ns);
+        child.uts_ns = namespaces.uts_ns;
+        namespaces.uts_ns = nullptr;
+    }
+    if (namespaces.ipc_ns) {
+        ipc::put(child.ipc_ns);
+        child.ipc_ns = namespaces.ipc_ns;
+        namespaces.ipc_ns = nullptr;
+    }
+    if (namespaces.net_ns) {
+        put_net_ns(child.net_ns);
+        child.net_ns = namespaces.net_ns;
+        namespaces.net_ns = nullptr;
+    }
+    if (namespaces.cgroup_ns) {
+        put_cgroup_namespace(child.cgroup_ns);
+        child.cgroup_ns = namespaces.cgroup_ns;
+        namespaces.cgroup_ns = nullptr;
+    }
+    if (namespaces.time_ns) {
+        put_time_ns(child.time_ns);
+        put_time_ns(child.time_for_children_ns);
+        child.time_ns = namespaces.time_ns;
+        child.time_for_children_ns = nullptr;
+        namespaces.time_ns = nullptr;
+        seal_time_namespace(child.time_ns);
+    }
+}
+
 void detach(sched::Task& task) {
     if (task.pid_ns) {
         task.pid_ns->task_count.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);

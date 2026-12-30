@@ -14,6 +14,7 @@ struct Task;
 struct Process;
 }  // namespace sched
 namespace proc {
+struct IpcNamespace;
 namespace userns {
 struct UserNamespace;
 }
@@ -199,6 +200,23 @@ void put_mnt_ns(MountNamespace* ns);
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group);
 void inherit(sched::Task& child, const sched::Task* parent);
 void detach(sched::Task& task);
+
+// 一次 clone/unshare 请求中已创建但尚未交给任务的命名空间引用集合。
+// 每个非空指针持有一个创建引用；失败时由 release_clone_namespaces 回收。
+struct CloneNamespaces {
+    userns::UserNamespace* user_ns = nullptr;
+    PidNamespace* pid_ns = nullptr;
+    MountNamespace* mnt_ns = nullptr;
+    UtsNamespace* uts_ns = nullptr;
+    IpcNamespace* ipc_ns = nullptr;
+    NetworkNamespace* net_ns = nullptr;
+    TimeNamespace* time_ns = nullptr;
+    CgroupNamespace* cgroup_ns = nullptr;
+};
+void release_clone_namespaces(CloneNamespaces& namespaces);
+// 用集合中的命名空间替换未发布子任务的继承值，并转移其非用户命名空间引用。
+// 用户命名空间由发布进程凭据时接管。
+void attach_child_namespaces(sched::Task& child, CloneNamespaces& namespaces);
 
 // Format active Cgroups & Namespaces for /proc/cgroups
 usize format_proc_cgroups(char* buf, usize cap);

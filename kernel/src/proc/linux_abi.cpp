@@ -162,6 +162,11 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG = 0x40000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG = 0x20000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG = 0x02000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK =
+    MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
+    MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG |
+    MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT = 64;
 constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
@@ -2716,30 +2721,8 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
-i64 unshare_call(sched::Task& task, u64 flags) {
-    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
-        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
-        MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG |
-        MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
-        MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
-    if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (!task.process) {
-        return MINIOS_PROC_LINUX_EPERM_CODE;
-    }
-    auto& process = *task.process;
-    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
+i64 validate_namespace_creation(const sched::Process& process, u64 flags) {
     const auto create_user = (flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0;
-    const auto create_pid = (flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0;
-    const auto create_mount = (flags & MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG) != 0;
-    const auto create_uts = (flags & MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG) != 0;
-    const auto create_ipc = (flags & MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG) != 0;
-    const auto create_net = (flags & MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG) != 0;
-    const auto create_time = (flags & MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG) != 0;
-    const auto create_cgroup_ns = (flags & MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG) != 0;
     if (create_user && process.user_ns) {
         u32 mapped = 0;
         if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
@@ -2751,175 +2734,118 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
-    if (create_pid) {
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0 && !create_user) {
         const auto allowed =
             proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
-    const auto creates_other_namespace =
-        create_mount || create_uts || create_ipc || create_net || create_time || create_cgroup_ns;
-    if (!create_user) {
-        if (creates_other_namespace) {
-            const auto allowed =
-                proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
-            if (!allowed) {
-                return MINIOS_PROC_LINUX_EPERM_CODE;
-            }
+    constexpr u64 MINIOS_PROC_LINUX_OTHER_NAMESPACE_MASK =
+        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
+        MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
+        MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
+    if (!create_user && (flags & MINIOS_PROC_LINUX_OTHER_NAMESPACE_MASK) != 0) {
+        const auto allowed =
+            proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
-    proc::userns::UserNamespace* created_user = nullptr;
-    if (create_user) {
+    return 0;
+}
+
+i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::CloneNamespaces& namespaces) {
+    auto& process = *task.process;
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0) {
         const auto can_setfcap = (process.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
-        created_user = userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
-        if (!created_user) {
+        namespaces.user_ns = userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
+        if (!namespaces.user_ns) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::PidNamespace* created_pid = nullptr;
-    if (create_pid) {
-        auto* const active_pid_ns = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
-        created_pid = proc::container::create_pid_ns("pid", active_pid_ns);
-        if (!created_pid) {
-            if (created_user) {
-                userns::put(created_user);
-            }
+    auto* const owner = namespaces.user_ns ? namespaces.user_ns : process.user_ns;
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0) {
+        auto* const active = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
+        namespaces.pid_ns = proc::container::create_pid_ns("pid", active);
+        if (!namespaces.pid_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::MountNamespace* created_mount = nullptr;
-    if (create_mount) {
-        auto* const owner = created_user ? created_user : process.user_ns;
-        created_mount = proc::container::clone_mnt_ns(task.mnt_ns, owner);
-        if (!created_mount) {
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG) != 0) {
+        namespaces.mnt_ns = proc::container::clone_mnt_ns(task.mnt_ns, owner);
+        if (!namespaces.mnt_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::UtsNamespace* created_uts = nullptr;
-    if (create_uts) {
-        auto* const owner = created_user ? created_user : process.user_ns;
-        created_uts = proc::container::clone_uts_ns(task.uts_ns, owner);
-        if (!created_uts) {
-            if (created_mount) {
-                proc::container::put_mnt_ns(created_mount);
-            }
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG) != 0) {
+        namespaces.uts_ns = proc::container::clone_uts_ns(task.uts_ns, owner);
+        if (!namespaces.uts_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::IpcNamespace* created_ipc = nullptr;
-    if (create_ipc) {
-        auto* const owner = created_user ? created_user : process.user_ns;
-        created_ipc = proc::ipc::clone(task.ipc_ns, owner);
-        if (!created_ipc) {
-            if (created_uts) {
-                proc::container::put_uts_ns(created_uts);
-            }
-            if (created_mount) {
-                proc::container::put_mnt_ns(created_mount);
-            }
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG) != 0) {
+        namespaces.ipc_ns = proc::ipc::clone(task.ipc_ns, owner);
+        if (!namespaces.ipc_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::NetworkNamespace* created_net = nullptr;
-    if (create_net) {
-        auto* const owner = created_user ? created_user : process.user_ns;
-        created_net = proc::container::create_net_ns("net", owner);
-        if (!created_net) {
-            if (created_ipc) {
-                proc::ipc::put(created_ipc);
-            }
-            if (created_uts) {
-                proc::container::put_uts_ns(created_uts);
-            }
-            if (created_mount) {
-                proc::container::put_mnt_ns(created_mount);
-            }
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG) != 0) {
+        namespaces.net_ns = proc::container::create_net_ns("net", owner);
+        if (!namespaces.net_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::TimeNamespace* created_time = nullptr;
-    if (create_time) {
-        auto* const owner = created_user ? created_user : process.user_ns;
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG) != 0) {
         auto* const source = proc::container::task_time_for_children_namespace(&task);
-        created_time = proc::container::clone_time_ns(source, owner);
-        if (!created_time) {
-            if (created_net) {
-                proc::container::put_net_ns(created_net);
-            }
-            if (created_ipc) {
-                proc::ipc::put(created_ipc);
-            }
-            if (created_uts) {
-                proc::container::put_uts_ns(created_uts);
-            }
-            if (created_mount) {
-                proc::container::put_mnt_ns(created_mount);
-            }
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+        namespaces.time_ns = proc::container::clone_time_ns(source, owner);
+        if (!namespaces.time_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    proc::CgroupNamespace* created_cgroup_namespace = nullptr;
-    if (create_cgroup_ns) {
-        auto* const owner = created_user ? created_user : process.user_ns;
+    if ((flags & MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG) != 0) {
         auto* const root = task.cgroup ? task.cgroup : proc::container::root_cgroup();
-        created_cgroup_namespace = proc::container::create_cgroup_namespace(root, owner);
-        if (!created_cgroup_namespace) {
-            proc::container::put_time_ns(created_time);
-            if (created_net) {
-                proc::container::put_net_ns(created_net);
-            }
-            if (created_ipc) {
-                proc::ipc::put(created_ipc);
-            }
-            if (created_uts) {
-                proc::container::put_uts_ns(created_uts);
-            }
-            if (created_mount) {
-                proc::container::put_mnt_ns(created_mount);
-            }
-            if (created_pid) {
-                proc::container::put_pid_ns(created_pid);
-            }
-            if (created_user) {
-                userns::put(created_user);
-            }
+        namespaces.cgroup_ns = proc::container::create_cgroup_namespace(root, owner);
+        if (!namespaces.cgroup_ns) {
+            proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    if (created_user) {
+    return 0;
+}
+
+i64 unshare_call(sched::Task& task, u64 flags) {
+    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
+        MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
+    if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    auto& process = *task.process;
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto validation = validate_namespace_creation(process, flags);
+    if (validation) {
+        return validation;
+    }
+    proc::container::CloneNamespaces namespaces{};
+    const auto created = create_clone_namespaces(task, flags, namespaces);
+    if (created) {
+        return created;
+    }
+    if (namespaces.user_ns) {
         userns::put(process.user_ns);
-        process.user_ns = created_user;
+        process.user_ns = namespaces.user_ns;
+        namespaces.user_ns = nullptr;
         process.securebits = 0;
         process.cap_inheritable = 0;
         process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
@@ -2927,37 +2853,40 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         process.cap_ambient = 0;
         process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     }
-    if (created_pid) {
+    if (namespaces.pid_ns) {
         proc::container::put_pid_ns(process.child_pid_ns);
-        process.child_pid_ns = created_pid;
+        process.child_pid_ns = namespaces.pid_ns;
+        namespaces.pid_ns = nullptr;
     }
-    if (created_mount) {
-        auto* const previous = task.mnt_ns;
-        task.mnt_ns = created_mount;
-        proc::container::put_mnt_ns(previous);
+    if (namespaces.mnt_ns) {
+        proc::container::put_mnt_ns(task.mnt_ns);
+        task.mnt_ns = namespaces.mnt_ns;
+        namespaces.mnt_ns = nullptr;
     }
-    if (created_uts) {
-        auto* const previous = task.uts_ns;
-        task.uts_ns = created_uts;
-        proc::container::put_uts_ns(previous);
+    if (namespaces.uts_ns) {
+        proc::container::put_uts_ns(task.uts_ns);
+        task.uts_ns = namespaces.uts_ns;
+        namespaces.uts_ns = nullptr;
     }
-    if (created_ipc) {
-        auto* const previous = task.ipc_ns;
-        task.ipc_ns = created_ipc;
-        proc::ipc::put(previous);
+    if (namespaces.ipc_ns) {
+        proc::ipc::put(task.ipc_ns);
+        task.ipc_ns = namespaces.ipc_ns;
+        namespaces.ipc_ns = nullptr;
     }
-    if (created_net) {
-        auto* const previous = task.net_ns;
-        task.net_ns = created_net;
-        proc::container::put_net_ns(previous);
+    if (namespaces.net_ns) {
+        proc::container::put_net_ns(task.net_ns);
+        task.net_ns = namespaces.net_ns;
+        namespaces.net_ns = nullptr;
     }
-    if (created_time) {
+    if (namespaces.time_ns) {
         proc::container::put_time_ns(task.time_for_children_ns);
-        task.time_for_children_ns = created_time;
+        task.time_for_children_ns = namespaces.time_ns;
+        namespaces.time_ns = nullptr;
     }
-    if (created_cgroup_namespace) {
+    if (namespaces.cgroup_ns) {
         proc::container::put_cgroup_namespace(task.cgroup_ns);
-        task.cgroup_ns = created_cgroup_namespace;
+        task.cgroup_ns = namespaces.cgroup_ns;
+        namespaces.cgroup_ns = nullptr;
     }
     return 0;
 }
@@ -3689,12 +3618,14 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
                 const auto child = sched::fork_current_task(&frame);
                 return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
             }
-            if ((a & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0) {
-                const auto allowed = MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
-                if (a & ~allowed) {
+            const auto namespace_flags = a & MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK;
+            if (namespace_flags != 0) {
+                const auto allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
+                if ((a & ~allowed) != 0) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                if (!(a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK)) {
+                const auto signal = a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
+                if (!signal || signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
                 if (b || c) {
@@ -3703,8 +3634,22 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
                 if (d || e) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                const auto child = sched::fork_current_task(&frame, true);
-                return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
+                auto& process = *task->process;
+                const auto validation = validate_namespace_creation(process, namespace_flags);
+                if (validation) {
+                    return validation;
+                }
+                proc::container::CloneNamespaces namespaces{};
+                const auto created = create_clone_namespaces(*task, namespace_flags, namespaces);
+                if (created) {
+                    return created;
+                }
+                const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces);
+                if (!child) {
+                    proc::container::release_clone_namespaces(namespaces);
+                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
+                }
+                return static_cast<i64>(child);
             }
             return detail::clone_thread(frame);
         }

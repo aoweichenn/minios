@@ -975,7 +975,8 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     return child;
 }
 
-static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr) {
+static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr,
+                          bool new_pid_namespace = false) {
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const parent = current()->process;
@@ -1020,8 +1021,10 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 if (process.seccomp_filter) {
                     proc::seccomp::get(process.seccomp_filter);
                 }
-                process.child_pid_ns = parent->child_pid_ns;
-                proc::container::get_pid_ns(process.child_pid_ns);
+                if (!new_pid_namespace) {
+                    process.child_pid_ns = parent->child_pid_ns;
+                    proc::container::get_pid_ns(process.child_pid_ns);
+                }
                 memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
                 if (new_user_ns) {
                     process.user_ns = new_user_ns;
@@ -1089,6 +1092,29 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) 
         detail::reap_child(child);
         return 0;
     }
+    return pid;
+}
+
+u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
+                                      proc::container::CloneNamespaces& namespaces) {
+    const auto* const parent_task = current();
+    auto* const child = prepare_user_child(parent_tf, false);
+    if (!child) {
+        return 0;
+    }
+    const auto new_pid_namespace = namespaces.pid_ns != nullptr;
+    proc::container::attach_child_namespaces(*child, namespaces);
+    const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
+    const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace);
+    if (!published) {
+        if (namespaces.user_ns) {
+            proc::userns::put(namespaces.user_ns);
+            namespaces.user_ns = nullptr;
+        }
+        detail::reap_child(child);
+        return 0;
+    }
+    namespaces.user_ns = nullptr;
     return pid;
 }
 

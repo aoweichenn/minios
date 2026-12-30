@@ -4825,6 +4825,18 @@ constexpr char MINIOS_LAB_FS_USERNS_UNMAPPED_PATH[] = "/tmp/abi/userns-unmapped"
 constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
 constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-created";
+constexpr char MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_DIR[] = "/tmp/abi/userns-combined-mount";
+constexpr char MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_FILE[] = "/tmp/abi/userns-combined-mount/probe";
+constexpr char MINIOS_LAB_FS_USERNS_COMBINED_TEXT[] = "combined-ns";
+constexpr char MINIOS_LAB_FS_USERNS_COMBINED_HOSTNAME[] = "combined-host";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_USER_LINK[] = "user:[4026531837]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_MNT_LINK[] = "mnt:[4026531841]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_UTS_LINK[] = "uts:[4026531838]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_IPC_LINK[] = "ipc:[4026531839]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_NET_LINK[] = "net:[4026531840]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_PID_LINK[] = "pid:[4026531836]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_TIME_LINK[] = "time:[4026531834]";
+constexpr char MINIOS_LAB_FS_USERNS_ROOT_CGROUP_LINK[] = "cgroup:[4026531835]";
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNS_FLAG = 0x00020000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUTS_FLAG = 0x04000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWIPC_FLAG = 0x08000000UL;
@@ -5485,6 +5497,99 @@ bool valid_time_ns_link(const char* text) {
 bool valid_cgroup_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_CGROUP_PREFIX[] = "cgroup:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_CGROUP_PREFIX);
+}
+
+bool valid_pid_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_PID_PREFIX[] = "pid:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_PID_PREFIX);
+}
+
+bool readlink_text(const char* path, char* out, size_t capacity);
+
+struct LabNamespaceLinks {
+    char user[64]{};
+    char mnt[64]{};
+    char uts[64]{};
+    char ipc[64]{};
+    char net[64]{};
+    char pid[64]{};
+    char time[64]{};
+    char cgroup[64]{};
+};
+
+bool read_namespace_links(LabNamespaceLinks& links) {
+    if (!readlink_text("/proc/self/ns/user", links.user, sizeof(links.user))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/mnt", links.mnt, sizeof(links.mnt))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/uts", links.uts, sizeof(links.uts))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/ipc", links.ipc, sizeof(links.ipc))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/net", links.net, sizeof(links.net))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/pid", links.pid, sizeof(links.pid))) {
+        return false;
+    }
+    if (!readlink_text("/proc/self/ns/time", links.time, sizeof(links.time))) {
+        return false;
+    }
+    return readlink_text("/proc/self/ns/cgroup", links.cgroup, sizeof(links.cgroup));
+}
+
+bool namespace_links_equal(const LabNamespaceLinks& left, const LabNamespaceLinks& right) {
+    if (strcmp(left.user, right.user) != 0 || strcmp(left.mnt, right.mnt) != 0) {
+        return false;
+    }
+    if (strcmp(left.uts, right.uts) != 0 || strcmp(left.ipc, right.ipc) != 0) {
+        return false;
+    }
+    if (strcmp(left.net, right.net) != 0 || strcmp(left.pid, right.pid) != 0) {
+        return false;
+    }
+    return strcmp(left.time, right.time) == 0 && strcmp(left.cgroup, right.cgroup) == 0;
+}
+
+bool clone_namespace_links_valid(const LabNamespaceLinks& links) {
+    if (!valid_user_ns_link(links.user) || !valid_mnt_ns_link(links.mnt)) {
+        return false;
+    }
+    if (!valid_uts_ns_link(links.uts) || !valid_ipc_ns_link(links.ipc)) {
+        return false;
+    }
+    if (!valid_net_ns_link(links.net) || !valid_pid_ns_link(links.pid)) {
+        return false;
+    }
+    if (!valid_time_ns_link(links.time) || !valid_cgroup_ns_link(links.cgroup)) {
+        return false;
+    }
+    if (strcmp(links.user, MINIOS_LAB_FS_USERNS_ROOT_USER_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.mnt, MINIOS_LAB_FS_USERNS_ROOT_MNT_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.uts, MINIOS_LAB_FS_USERNS_ROOT_UTS_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.ipc, MINIOS_LAB_FS_USERNS_ROOT_IPC_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.net, MINIOS_LAB_FS_USERNS_ROOT_NET_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.pid, MINIOS_LAB_FS_USERNS_ROOT_PID_LINK) == 0) {
+        return false;
+    }
+    if (strcmp(links.cgroup, MINIOS_LAB_FS_USERNS_ROOT_CGROUP_LINK) == 0) {
+        return false;
+    }
+    return strcmp(links.time, MINIOS_LAB_FS_USERNS_ROOT_TIME_LINK) == 0;
 }
 
 bool cgroup_view_ok() {
@@ -9116,6 +9221,331 @@ int32_t run_cgroup_namespace_setns() {
     return 0;
 }
 
+int32_t userns_combined_clone_child(int ready_fd, int go_fd, int up_fd, int finish_fd) {
+    if (!pipe_write_byte(ready_fd)) {
+        return 1;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 2;
+    }
+    if (!userns_ids_equal(3000)) {
+        return 3;
+    }
+    char status[2048]{};
+    size_t status_length = 0;
+    if (!read_status_text("/proc/self/status", status, sizeof(status), status_length)) {
+        return 4;
+    }
+    if (!status_capability_equals(status, "CapEff:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 5;
+    }
+    LabNamespaceLinks links{};
+    if (!read_namespace_links(links)) {
+        return 6;
+    }
+    if (!clone_namespace_links_valid(links)) {
+        return 7;
+    }
+    if (getpid() != 1 || getppid() != 0) {
+        return 8;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_DIR, "tmpfs", 0, "") != 0) {
+        return 9;
+    }
+    const auto file = open(MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (file < 0) {
+        return 10;
+    }
+    const auto written = write_text(file, MINIOS_LAB_FS_USERNS_COMBINED_TEXT);
+    close(file);
+    if (!written) {
+        return 11;
+    }
+    const auto hostname_length = strlen(MINIOS_LAB_FS_USERNS_COMBINED_HOSTNAME);
+    if (syscall(SYS_sethostname, MINIOS_LAB_FS_USERNS_COMBINED_HOSTNAME, hostname_length) != 0) {
+        return 12;
+    }
+    if (!pipe_write_byte(up_fd)) {
+        return 13;
+    }
+    if (!pipe_read_byte(finish_fd)) {
+        return 14;
+    }
+    char text[64]{};
+    size_t text_length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_FILE, text, sizeof(text), text_length)) {
+        return 15;
+    }
+    if (strcmp(text, MINIOS_LAB_FS_USERNS_COMBINED_TEXT) != 0) {
+        return 16;
+    }
+    char hostname[65]{};
+    if (gethostname(hostname, sizeof(hostname)) != 0) {
+        return 17;
+    }
+    return strcmp(hostname, MINIOS_LAB_FS_USERNS_COMBINED_HOSTNAME) == 0 ? 0 : 18;
+}
+
+int32_t run_userns_combined_clone() {
+    (void)mkdir(MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_DIR, 0755);
+    LabNamespaceLinks parent_before{};
+    if (!read_namespace_links(parent_before)) {
+        return 1;
+    }
+    char root_hostname[65]{};
+    if (gethostname(root_hostname, sizeof(root_hostname)) != 0) {
+        return 2;
+    }
+    int ready[2]{};
+    int go[2]{};
+    int up[2]{};
+    int finish[2]{};
+    if (pipe(ready) != 0) {
+        return 3;
+    }
+    if (pipe(go) != 0) {
+        return 3;
+    }
+    if (pipe(up) != 0) {
+        return 3;
+    }
+    if (pipe(finish) != 0) {
+        return 3;
+    }
+    const auto flags = MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_NEWNS_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWUTS_FLAG | MINIOS_LAB_FS_USERNS_NEWIPC_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWNET_FLAG | MINIOS_LAB_FS_USERNS_NEWPID_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG | MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    const auto cloned = syscall(SYS_clone, flags, 0, 0, 0, 0);
+    if (cloned < 0) {
+        return 4;
+    }
+    if (!cloned) {
+        close(ready[0]);
+        close(go[1]);
+        close(up[0]);
+        close(finish[1]);
+        _exit(userns_combined_clone_child(ready[1], go[0], up[1], finish[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    close(up[1]);
+    close(finish[0]);
+    int32_t result = 0;
+    if (!pipe_read_byte(ready[0])) {
+        result = 5;
+    }
+    if (!result) {
+        char uid_path[64]{};
+        char gid_path[64]{};
+        if (!format_pid_subpath(uid_path, sizeof(uid_path), static_cast<uint32_t>(cloned), "/uid_map")) {
+            result = 6;
+        } else if (!format_pid_subpath(gid_path, sizeof(gid_path), static_cast<uint32_t>(cloned), "/gid_map")) {
+            result = 6;
+        } else if (!write_text_to_path(uid_path, "3000 0 1\n")) {
+            result = 7;
+        } else if (!write_text_to_path(gid_path, "3000 0 1\n")) {
+            result = 8;
+        }
+    }
+    (void)pipe_write_byte(go[1]);
+    if (!result && !pipe_read_byte(up[0])) {
+        result = 9;
+    }
+    if (!result) {
+        if (open(MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+            result = 10;
+        }
+    }
+    if (!result) {
+        char hostname[65]{};
+        if (gethostname(hostname, sizeof(hostname)) != 0 || strcmp(hostname, root_hostname) != 0) {
+            result = 11;
+        }
+    }
+    if (!result) {
+        LabNamespaceLinks parent_after{};
+        if (!read_namespace_links(parent_after) || !namespace_links_equal(parent_before, parent_after)) {
+            result = 12;
+        }
+    }
+    (void)pipe_write_byte(finish[1]);
+    close(ready[0]);
+    close(go[1]);
+    close(up[0]);
+    close(finish[1]);
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(cloned), &status, 0) != static_cast<pid_t>(cloned)) {
+        result = result ? result : 13;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result = result ? result : 14;
+    }
+    (void)rmdir(MINIOS_LAB_FS_USERNS_COMBINED_MOUNT_DIR);
+    return result;
+}
+
+int32_t userns_combined_unshare_child(int ready_fd, int go_fd) {
+    const auto flags = MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_NEWNS_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWUTS_FLAG | MINIOS_LAB_FS_USERNS_NEWIPC_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWNET_FLAG | MINIOS_LAB_FS_USERNS_NEWPID_FLAG |
+                       MINIOS_LAB_FS_USERNS_NEWTIME_FLAG | MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG;
+    if (syscall(SYS_unshare, flags) != 0) {
+        return 1;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 2;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 3;
+    }
+    if (!userns_ids_equal(4000)) {
+        return 4;
+    }
+    LabNamespaceLinks links{};
+    if (!read_namespace_links(links)) {
+        return 5;
+    }
+    if (!valid_user_ns_link(links.user) || !valid_mnt_ns_link(links.mnt)) {
+        return 6;
+    }
+    if (!valid_uts_ns_link(links.uts) || !valid_ipc_ns_link(links.ipc)) {
+        return 6;
+    }
+    if (!valid_net_ns_link(links.net) || !valid_cgroup_ns_link(links.cgroup)) {
+        return 7;
+    }
+    if (strcmp(links.user, MINIOS_LAB_FS_USERNS_ROOT_USER_LINK) == 0) {
+        return 8;
+    }
+    if (strcmp(links.mnt, MINIOS_LAB_FS_USERNS_ROOT_MNT_LINK) == 0) {
+        return 9;
+    }
+    if (strcmp(links.uts, MINIOS_LAB_FS_USERNS_ROOT_UTS_LINK) == 0) {
+        return 10;
+    }
+    if (strcmp(links.ipc, MINIOS_LAB_FS_USERNS_ROOT_IPC_LINK) == 0) {
+        return 11;
+    }
+    if (strcmp(links.net, MINIOS_LAB_FS_USERNS_ROOT_NET_LINK) == 0) {
+        return 12;
+    }
+    if (strcmp(links.cgroup, MINIOS_LAB_FS_USERNS_ROOT_CGROUP_LINK) == 0) {
+        return 13;
+    }
+    if (strcmp(links.pid, MINIOS_LAB_FS_USERNS_ROOT_PID_LINK) != 0) {
+        return 14;
+    }
+    if (strcmp(links.time, MINIOS_LAB_FS_USERNS_ROOT_TIME_LINK) != 0) {
+        return 15;
+    }
+    char time_children[64]{};
+    if (!readlink_text("/proc/self/ns/time_for_children", time_children, sizeof(time_children))) {
+        return 16;
+    }
+    if (!valid_time_ns_link(time_children) || strcmp(time_children, MINIOS_LAB_FS_USERNS_ROOT_TIME_LINK) == 0) {
+        return 17;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 18;
+    }
+    if (!grandchild) {
+        if (getpid() != 1 || getppid() != 0) {
+            _exit(1);
+        }
+        LabNamespaceLinks child_links{};
+        if (!read_namespace_links(child_links)) {
+            _exit(2);
+        }
+        if (!valid_pid_ns_link(child_links.pid)) {
+            _exit(3);
+        }
+        if (strcmp(child_links.pid, MINIOS_LAB_FS_USERNS_ROOT_PID_LINK) == 0) {
+            _exit(4);
+        }
+        if (strcmp(child_links.user, links.user) != 0 || strcmp(child_links.mnt, links.mnt) != 0) {
+            _exit(5);
+        }
+        if (strcmp(child_links.uts, links.uts) != 0 || strcmp(child_links.ipc, links.ipc) != 0) {
+            _exit(6);
+        }
+        if (strcmp(child_links.net, links.net) != 0 || strcmp(child_links.cgroup, links.cgroup) != 0) {
+            _exit(7);
+        }
+        if (strcmp(child_links.time, time_children) != 0) {
+            _exit(8);
+        }
+        if (!userns_ids_equal(4000)) {
+            _exit(9);
+        }
+        _exit(0);
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 19;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 20;
+    }
+    return 0;
+}
+
+int32_t run_userns_combined_unshare() {
+    LabNamespaceLinks before{};
+    if (!read_namespace_links(before)) {
+        return 1;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 2;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 3;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(userns_combined_unshare_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    int32_t result = 0;
+    if (!pipe_read_byte(ready[0])) {
+        result = 4;
+    }
+    if (!result) {
+        char uid_path[64]{};
+        char gid_path[64]{};
+        if (!format_pid_subpath(uid_path, sizeof(uid_path), static_cast<uint32_t>(child), "/uid_map")) {
+            result = 5;
+        } else if (!format_pid_subpath(gid_path, sizeof(gid_path), static_cast<uint32_t>(child), "/gid_map")) {
+            result = 5;
+        } else if (!write_text_to_path(uid_path, "4000 0 1\n")) {
+            result = 6;
+        } else if (!write_text_to_path(gid_path, "4000 0 1\n")) {
+            result = 7;
+        }
+    }
+    (void)pipe_write_byte(go[1]);
+    close(ready[0]);
+    close(go[1]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        result = result ? result : 8;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result = result ? result : 9;
+    }
+    if (!result) {
+        LabNamespaceLinks after{};
+        if (!read_namespace_links(after) || !namespace_links_equal(before, after)) {
+            result = 10;
+        }
+    }
+    return result;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -9358,6 +9788,18 @@ int32_t userns() {
         const auto pid_ns_result = run_pid_namespace_setns();
         if (pid_ns_result) {
             result = 600 + pid_ns_result;
+        }
+    }
+    if (!result) {
+        const auto combined_clone_result = run_userns_combined_clone();
+        if (combined_clone_result) {
+            result = 1700 + combined_clone_result;
+        }
+    }
+    if (!result) {
+        const auto combined_unshare_result = run_userns_combined_unshare();
+        if (combined_unshare_result) {
+            result = 1800 + combined_unshare_result;
         }
     }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);

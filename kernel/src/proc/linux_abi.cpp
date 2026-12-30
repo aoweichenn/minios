@@ -1,5 +1,7 @@
 #include <abi/path.hpp>
 #include <arch/ecall.hpp>
+#include <fs/pipe.hpp>
+#include <fs/tty.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -124,7 +126,8 @@ constexpr i64 MINIOS_PROC_LINUX_ENODEV_CODE = -19;
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
 constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_CREATE_MASK |
                                             fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK |
-                                            fs::MINIOS_FS_OPEN_TRUNCATE_MASK | fs::MINIOS_FS_OPEN_DIRECTORY_MASK;
+                                            fs::MINIOS_FS_OPEN_TRUNCATE_MASK | fs::MINIOS_FS_OPEN_DIRECTORY_MASK |
+                                            fs::MINIOS_FS_PIPE_NONBLOCK_MASK;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
 constexpr u32 MINIOS_PROC_LINUX_PIPE_MODE = 0010000;
 constexpr u32 MINIOS_PROC_LINUX_CHARACTER_MODE = 0020000;
@@ -139,6 +142,7 @@ constexpr u64 MINIOS_PROC_LINUX_AT_REMOVEDIR_FLAG = 0x200;
 constexpr u64 MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG = 0x400;
 constexpr u64 MINIOS_PROC_LINUX_AT_EACCESS_FLAG = 0x200;
 constexpr u64 MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG = 0x1000;
+constexpr u64 MINIOS_PROC_LINUX_O_NOCTTY_FLAG = 0x100;
 constexpr u64 MINIOS_PROC_LINUX_O_NOFOLLOW_FLAG = 0x20000;
 constexpr u64 MINIOS_PROC_LINUX_O_PATH_FLAG = 0x200000;
 constexpr u64 MINIOS_PROC_LINUX_RENAME_NOREPLACE_FLAG = 1;
@@ -319,9 +323,19 @@ i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
         }
     }
     const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
-    return task.fd_table->open_fd(path.get(), requested, 0, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY,
-                                  flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG,
-                                  static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+    const auto opened = task.fd_table->open_fd(path.get(), requested, 0, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY,
+                                               flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG,
+                                               static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+    if (opened < 0) {
+        return opened;
+    }
+    if ((flags & MINIOS_PROC_LINUX_O_NOCTTY_FLAG) == 0) {
+        const auto file = detail::lookup(static_cast<u64>(opened));
+        if (file) {
+            fs::tty_auto_acquire(*file);
+        }
+    }
+    return opened;
 }
 
 i64 rename_paths(sched::Task& task, i32 olddirfd, vaddr_t first, i32 newdirfd, vaddr_t second, u64 flags) {
@@ -1227,7 +1241,14 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return detail::control_fd(*task->fd_table, fd, b, c);
         }
         case MINIOS_PROC_LINUX_IOCTL_NUMBER: {
-            return MINIOS_PROC_LINUX_ENOTTY_CODE;
+            const auto file = detail::lookup(a);
+            if (!file) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            if (!file->fops || !file->fops->ioctl) {
+                return MINIOS_PROC_LINUX_ENOTTY_CODE;
+            }
+            return file->fops->ioctl(file.get(), static_cast<u32>(b), c);
         }
         case MINIOS_PROC_LINUX_GETCWD_NUMBER: {
             return getcwd_call(*task, a, b);

@@ -444,12 +444,17 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     auto& own = *caller.process;
     if (operation == MINIOS_SCHED_JOB_SETSID_NUMBER) {
         const auto id = own.owner->visible_pid();
+        if (own.pgid == id) {
+            return MINIOS_SCHED_JOB_EPERM_CODE;
+        }
         if (session_group(tasks, caller, id)) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
         detail::leave_session_locked(own);
         own.sid = id;
         own.pgid = id;
+        own.tty_index = MINIOS_PROC_TTY_NONE_INDEX;
+        own.tty_generation = 0;
         return id;
     }
     auto* const target = find_process(tasks, caller, pid);

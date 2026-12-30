@@ -150,6 +150,10 @@ struct FileOps {
     // cursor 属于调用者的打开文件，联合文件系统必须将它转发给实际写回的后端。
     bool (*sync)(Inode* inode, u64& cursor) = nullptr;
     void (*close)(File* file) = nullptr;
+    // 每次打开为文件建立私有状态；返回 0 或负 FileError。
+    i64 (*open)(File* file) = nullptr;
+    // 设备私有控制命令；用户地址由实现按需复制，返回 0 或负 errno。
+    i64 (*ioctl)(File* file, u64 request, u64 argument) = nullptr;
 };
 
 // Layer 4: Superblock (represents a mounted filesystem instance)
@@ -470,6 +474,7 @@ constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
 // 无新分配，等待 RCU 宽限期。允许 view 为空以回滚初始化。
 void release_private_mount(Dentry* view, Superblock* upper);
 Superblock* create_procfs();
+Superblock* create_devfs();
 Superblock* create_minifs(bool format_if_needed = true);
 // 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr);

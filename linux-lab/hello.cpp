@@ -14,9 +14,11 @@
 
 #include <linux-lab/fs.hpp>
 #include <linux-lab/http.hpp>
+#include <linux-lab/ipv6.hpp>
 #include <linux-lab/mmap.hpp>
 #include <linux-lab/pipe.hpp>
 #include <linux-lab/process.hpp>
+#include <linux-lab/tty.hpp>
 
 namespace {
 constexpr uint64_t MINIOS_LAB_AUXV_PAGE_BYTES = 4096;
@@ -397,6 +399,14 @@ int main(int32_t argc, char** argv) {
         return http_tests::run();
     }
     if (argc > 1) {
+        const auto ipv6_result = ipv6_tests::run(argc, argv);
+        if (ipv6_result >= 0) {
+            return ipv6_result;
+        }
+        const auto tty_result = tty_tests::run(argc, argv);
+        if (tty_result >= 0) {
+            return tty_result;
+        }
         const auto mmap_result = mmap_tests::run(argc, argv);
         if (mmap_result >= 0) {
             return mmap_result;

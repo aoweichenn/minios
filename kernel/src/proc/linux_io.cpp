@@ -20,6 +20,7 @@ using syscall::copy_to_user;
 constexpr u64 MINIOS_PROC_LINUX_GETFD_COMMAND = 1;
 constexpr u64 MINIOS_PROC_LINUX_SETFD_COMMAND = 2;
 constexpr u64 MINIOS_PROC_LINUX_GETFL_COMMAND = 3;
+constexpr u64 MINIOS_PROC_LINUX_SETFL_COMMAND = 4;
 constexpr u64 MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND = 1030;
 constexpr i64 MINIOS_PROC_LINUX_EPIPE_CODE = -32;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
@@ -315,6 +316,14 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
         return file->flags &
                (MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK | fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
     }
+    if (command == MINIOS_PROC_LINUX_SETFL_COMMAND) {
+        if (value & ~fs::MINIOS_FS_PIPE_NONBLOCK_MASK) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        file->flags = (file->flags & ~fs::MINIOS_FS_PIPE_NONBLOCK_MASK) |
+                      (static_cast<u32>(value) & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+        return 0;
+    }
     const auto marked = command == MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND;
     if (!marked && command != MINIOS_PROC_LINUX_DUPFD_COMMAND) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -363,6 +372,25 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     }
     if (!console && file->fops == &MINIOS_PROC_LINUX_STDIN_OPS) {
         return 0;  // 非交互实验没有输入终端，初始 stdin 始终为 EOF。
+    }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE) {
+        if (!file->fops || !file->fops->read) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!count) {
+            return 0;
+        }
+        char buf[512];
+        const auto limit = count < sizeof(buf) ? count : sizeof(buf);
+        const auto n = fs::read(file, buf, limit);
+        if (n < 0) {
+            return n == -1 ? MINIOS_PROC_LINUX_EIO_CODE : n;
+        }
+        if (!n) {
+            return 0;
+        }
+        const auto stored = copy_to_user(dst, buf, static_cast<usize>(n));
+        return stored ? n : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

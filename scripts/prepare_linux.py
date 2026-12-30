@@ -9,7 +9,10 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-MINIOS_TEST_LINUX_MIRROR_URL = "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.22/main/riscv64/"
+MINIOS_TEST_LINUX_MIRROR_URLS = (
+    "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.22/main/riscv64/",
+    "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/",
+)
 MINIOS_TEST_LINUX_PACKAGE_HASHES = {
     "musl-dev-1.2.5-r13.apk": "f6f83e77065bfdd1a918f1a906d768357024f6d0c5dec6a486597c4726dfc638",
     "busybox-static-1.37.0-r24.apk": "50766cd2503a79116c4dd3b4b5763771dfc4bf15f27c90c99f2b48637ab76a98",
@@ -58,8 +61,17 @@ def fetch_package(args, name, digest):
     if args.packages:
         data = (args.packages / name).read_bytes()
     else:
-        with urllib.request.urlopen(MINIOS_TEST_LINUX_MIRROR_URL + name, timeout=60) as response:
-            data = response.read(32 * 1024 * 1024)
+        failure = None
+        data = None
+        for base in MINIOS_TEST_LINUX_MIRROR_URLS:
+            try:
+                with urllib.request.urlopen(base + name, timeout=60) as response:
+                    data = response.read(32 * 1024 * 1024)
+                break
+            except OSError as error:
+                failure = error
+        if data is None:
+            raise failure if failure else OSError(f"无法下载 {name}")
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{name} SHA-256 校验失败")
     print(f"[OK] SHA-256 {name}")

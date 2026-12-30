@@ -870,6 +870,8 @@ static bool publish_child(Task* child) {
                 process.egid = parent->egid;
                 process.sgid = parent->sgid;
                 process.umask = parent->umask;
+                process.tty_index = parent->tty_index;
+                process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
                 parent->children.push_back(&process.sibling);

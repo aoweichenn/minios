@@ -26,6 +26,8 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("symlinks", "/musl symlinks", "symlinks-ok", 0),
     ("permissions", "/musl permissions", "permissions-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
+    ("tty", "/musl tty", "tty-ok", 0),
+    ("ipv6", "/musl ipv6", "ipv6-ok", 0),
     ("pipes", "/musl pipes", "pipe-ok", 0),
     ("faults", "/musl faults", "faults-ok", 0),
     ("short", "/musl short", "short-ok", 0),
@@ -58,13 +60,18 @@ def initramfs(programs, dynamic_files):
         archive.extend(data)
         archive.extend(bytes(-len(archive) % 4))
 
-    script = ["#!/busybox sh", "export PATH=/", "/busybox ip link set lo up"]
+    script = ["#!/busybox sh", "export PATH=/", "/busybox ip link set lo up",
+              "/busybox mount -t devpts devpts /dev/pts"]
     for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
         script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
     script.append("/busybox poweroff -f")
-    for path in ("dev", "tmp", "tmp/abi"):
+    for path in ("dev", "dev/pts", "tmp", "tmp/abi"):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
+    entry("dev/tty", 0o020666, major=5, minor=0)
+    entry("dev/ptmx", 0o020666, major=5, minor=2)
+    entry("dev/null", 0o020666, major=1, minor=3)
+    entry("dev/zero", 0o020666, major=1, minor=5)
     entry("bin", 0o040755)
     entry("lib", 0o040755)
     for applet in ("cat", "grep", "wc"):
@@ -146,7 +153,7 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    sources = ("hello", "pipe", "http", "process", "fs", "mmap")
+    sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6")
     for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,

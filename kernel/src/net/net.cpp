@@ -51,6 +51,16 @@ struct __attribute__((packed)) Ipv4Hdr {
     u32 dst_ip;
 };
 
+struct __attribute__((packed)) Ipv6Hdr {
+    u32 version_flow;
+    u16 payload_len;
+    u8 next_header;
+    u8 hop_limit;
+    u8 src[16];
+    u8 dst[16];
+};
+static_assert(sizeof(Ipv6Hdr) == 40);
+
 struct __attribute__((packed)) IcmpHdr {
     u8 type;
     u8 code;
@@ -282,6 +292,54 @@ void ipv4_input(SkBuff* skb) {
     }
 }
 
+bool is_ipv6_loopback(const u8 addr[16]) {
+    for (usize i = 0; i < 15; ++i) {
+        if (addr[i] != 0) {
+            return false;
+        }
+    }
+    return addr[15] == 1;
+}
+
+void ipv6_fill_loopback(u8 addr[16]) {
+    memset(addr, 0, 16);
+    addr[15] = 1;
+}
+
+void ipv6_input(SkBuff* skb) {
+    if (skb->len() < sizeof(Ipv6Hdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    auto* const ip = reinterpret_cast<const Ipv6Hdr*>(skb->data);
+    const auto version = static_cast<u8>((ntohl(ip->version_flow) >> 28) & 0x0FU);
+    const auto payload_len = ntohs(ip->payload_len);
+    if (version != 6) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (static_cast<usize>(payload_len) + sizeof(Ipv6Hdr) > skb->len()) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (!is_ipv6_loopback(ip->src) || !is_ipv6_loopback(ip->dst)) {
+        SkBuff::free(skb);
+        return;
+    }
+    const auto next = ip->next_header;
+    skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
+    skb->pull(sizeof(Ipv6Hdr));
+    if (next == MINIOS_NET_IP_UDP_PROTOCOL) {
+        udp_input(MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, skb,
+                  MINIOS_NET_SOCKET_FAMILY_IPV6);
+    } else if (next == MINIOS_NET_IP_TCP_PROTOCOL) {
+        tcp_input(MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, skb,
+                  MINIOS_NET_SOCKET_FAMILY_IPV6);
+    } else {
+        SkBuff::free(skb);
+    }
+}
+
 void eth_input(SkBuff* skb) {
     if (skb->len() < sizeof(EthHdr)) {
         SkBuff::free(skb);
@@ -501,6 +559,33 @@ void init() {
         "[net] Interfaces: lo=127.0.0.1, eth0=10.0.2.15 (gw=10.0.2.2, "
         "dns=10.0.2.3, virtio=%s)\n",
         drivers::virtio_net::is_available() ? "up" : "off");
+}
+
+bool ipv6_send_loopback(u8 proto, SkBuff* skb) {
+    auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
+    if (!ip) {
+        SkBuff::free(skb);
+        return false;
+    }
+    ip->version_flow = htonl(0x60000000U);
+    ip->payload_len = htons(static_cast<u16>(skb->len() - sizeof(Ipv6Hdr)));
+    ip->next_header = proto;
+    ip->hop_limit = 64;
+    ipv6_fill_loopback(ip->src);
+    ipv6_fill_loopback(ip->dst);
+    auto* const domain = skb->network.get();
+    if (domain) {
+        domain->packets.fetch_add(1);
+        domain->bytes.fetch_add(skb->len());
+        ipv6_input(skb);
+        return true;
+    }
+    g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    g_rx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    g_rx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ipv6_input(skb);
+    return true;
 }
 
 void poll_rx() {

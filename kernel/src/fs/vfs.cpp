@@ -236,7 +236,8 @@ bool valid_path(const char* path) {
     return false;
 }
 
-constexpr const char* MINIOS_FS_BOOT_MOUNT_PATHS[] = {"/proc", "/tmp", "/mnt", "/lower", "/upper", "/overlay", "/cow"};
+constexpr const char* MINIOS_FS_BOOT_MOUNT_PATHS[] = {"/proc",  "/dev",   "/tmp",     "/mnt",
+                                                      "/lower", "/upper", "/overlay", "/cow"};
 constexpr usize MINIOS_FS_DCACHE_HASH_BUCKETS = 128;
 
 struct MountPoint {
@@ -1123,6 +1124,15 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     f->flags = flags;
     f->fops = ino->fops ? ino->fops : &MINIOS_FS_CACHE_FILE_OPS;
     f->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (f->fops->open) {
+        const auto opened = f->fops->open(f.get());
+        if (opened) {
+            error = static_cast<FileError>(opened);
+            inode_put_ref(ino);
+            f->inode = nullptr;
+            return nullptr;
+        }
+    }
     return f.release();
 }
 
@@ -1985,6 +1995,7 @@ void init() {
         }
     }
     mount_required("/proc", create_procfs(), "procfs");
+    mount_required("/dev", create_devfs(), "devfs");
 
     const auto disk_ready = drivers::virtio_blk::init();
     KASSERT(disk_ready, "VirtIO block negotiation failed");
@@ -1993,7 +2004,7 @@ void init() {
     mount_required("/cow", cowfs::create_cowfs(), "cowfs");
 
     lib::kprintf(
-        "[vfs] Mounted: / (tmpfs), /proc (procfs), /mnt (minifs+WAL), "
+        "[vfs] Mounted: / (tmpfs), /proc (procfs), /dev (devfs), /mnt (minifs+WAL), "
         "/overlay (overlayfs), /cow (cowfs)\n");
 }
 

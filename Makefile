@@ -134,6 +134,7 @@ CXX_SRCS := \
 	kernel/src/fs/output.cpp \
 	kernel/src/fs/tmpfs.cpp \
 	kernel/src/fs/procfs.cpp \
+	kernel/src/fs/devfs.cpp \
 	kernel/src/fs/minifs.cpp \
 	kernel/src/fs/overlayfs.cpp \
 	kernel/src/fs/cowfs.cpp \

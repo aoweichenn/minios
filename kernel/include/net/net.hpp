@@ -15,10 +15,14 @@ constexpr u32 MINIOS_NET_IPV4_DNS_ADDR = make_ipv4(10, 0, 2, 3);
 // Socket types
 constexpr i32 MINIOS_NET_SOCKET_STREAM_TYPE = 1;  // TCP
 constexpr i32 MINIOS_NET_SOCKET_DGRAM_TYPE = 2;   // UDP
+constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV4 = 4;
+constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV6 = 6;
+constexpr u32 MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY = 1;
 
 struct SockAddr {
-    u32 ip = 0;    // Host byte order (use make_ipv4)
+    u32 ip = 0;    // Host byte order (use make_ipv4); IPv6 使用回环键值。
     u16 port = 0;  // Host byte order
+    u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4;
 };
 
 struct NetStats {
@@ -44,6 +48,8 @@ void poll_rx();
 // 接管 skb，失败时也释放。成功表示直接发送或进入有界 ARP 等待队列。
 // 缺少地址时不阻塞调用方，队列已满返回 false，重试耗尽时由 NAPI 丢弃。
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
+// IPv6 当前只支持回环 ::1；构建 IPv6 首部后同步送入本机套接字层。
+bool ipv6_send_loopback(u8 proto, SkBuff* skb);
 
 // ICMP Echo ping (returns RTT in ticks >= 0 on reply, or -1 on timeout)
 i64 ping(u32 dst_ip, u16 seq = 1, u64 timeout_ticks = 100);
@@ -53,6 +59,7 @@ i64 ping(u32 dst_ip, u16 seq = 1, u64 timeout_ticks = 100);
 // io_uring!)
 // ---------------------------------------------------------------------------
 fs::File* sock_create(i32 sock_type);
+fs::File* sock_create_family(i32 sock_type, u8 family);
 bool sock_bind(fs::File* sock_file, SockAddr addr);
 // 半连接和待 accept 连接分别排队，共用总容量。有效长度限制在 1 到 MINIOS_NET_SOCKET_BACKLOG_LIMIT。
 constexpr i32 MINIOS_NET_SOCKET_BACKLOG_LIMIT = 4096;
@@ -124,8 +131,8 @@ isize sock_recvfrom_timeout(fs::File* sock_file, void* buf, usize len, SockAddr*
 void sock_close(fs::File* sock_file);
 
 // Internal L4 receive & timer hooks
-void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb);
-void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb);
+void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4);
+void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4);
 void tcp_timer_tick();
 void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u64& bad_csum);
 

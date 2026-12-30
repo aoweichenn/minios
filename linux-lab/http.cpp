@@ -269,11 +269,74 @@ bool datagram() {
     socklen_t len = sizeof(address);
     address = {};
     const auto received = recvfrom(fd, bytes, 3, 0, name, &len);
-    close(fd);
     if (received != 3 || memcmp(bytes, "dat", 3)) {
+        close(fd);
         return false;
     }
-    return len == sizeof(address) && address.sin_port == port;
+    if (len != sizeof(address) || address.sin_port != port) {
+        close(fd);
+        return false;
+    }
+    const auto peer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (peer < 0) {
+        close(fd);
+        return false;
+    }
+    sockaddr_in peer_address{};
+    if (!bind_local(peer, peer_address)) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    auto* const peer_name = reinterpret_cast<sockaddr*>(&peer_address);
+    if (connect(fd, peer_name, sizeof(peer_address)) != 0) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    sockaddr_in connected{};
+    socklen_t connected_len = sizeof(connected);
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&connected), &connected_len) != 0) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    if (connected_len != sizeof(connected) || connected.sin_port != peer_address.sin_port) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    if (send(fd, "peer", 4, 0) != 4) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    char peer_bytes[8]{};
+    sockaddr_in source{};
+    len = sizeof(source);
+    if (recvfrom(peer, peer_bytes, sizeof(peer_bytes), 0, reinterpret_cast<sockaddr*>(&source), &len) != 4) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    if (memcmp(peer_bytes, "peer", 4) || source.sin_port != address.sin_port) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    if (sendto(peer, "back", 4, 0, reinterpret_cast<sockaddr*>(&source), sizeof(source)) != 4) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    if (recv(fd, bytes, sizeof(bytes), 0) != 4 || memcmp(bytes, "back", 4)) {
+        close(fd);
+        close(peer);
+        return false;
+    }
+    close(fd);
+    close(peer);
+    return true;
 }
 constexpr size_t MINIOS_LAB_ROUTES_WORKER_COUNT = 8;
 constexpr uint32_t MINIOS_LAB_ROUTES_PACKET_COUNT = 1024;

@@ -43,6 +43,8 @@ constexpr i64 MINIOS_PROC_SOCKET_EINPROGRESS_CODE = -115;
 constexpr i64 MINIOS_PROC_SOCKET_ECONNABORTED_CODE = -103;
 constexpr i64 MINIOS_PROC_SOCKET_ENOBUFS_CODE = -105;
 constexpr u16 MINIOS_PROC_SOCKET_IPV4_FAMILY = 2;
+constexpr u16 MINIOS_PROC_SOCKET_IPV6_FAMILY = 10;
+constexpr usize MINIOS_PROC_SOCKET_ADDRESS6_BYTES = 28;
 constexpr u64 MINIOS_PROC_SOCKET_NONBLOCK_FLAG = 0x800;
 constexpr u64 MINIOS_PROC_SOCKET_OPEN_FLAGS = MINIOS_PROC_SOCKET_NONBLOCK_FLAG | MINIOS_PROC_LINUX_CLOEXEC_FLAG;
 constexpr u64 MINIOS_PROC_SOCKET_DONTWAIT_FLAG = 0x40;
@@ -63,20 +65,59 @@ struct Address {
     u8 padding[8];
 };
 static_assert(sizeof(Address) == 16);
+struct Address6 {
+    u16 family;
+    u16 port;
+    u32 flowinfo;
+    u8 address[16];
+    u32 scope_id;
+};
+static_assert(sizeof(Address6) == MINIOS_PROC_SOCKET_ADDRESS6_BYTES);
 
 i64 address_in(vaddr_t src, u32 len, net::SockAddr& result) {
-    if (len < sizeof(Address) || len > 128) {
+    if (len < sizeof(u16) || len > 128) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    Address addr{};
-    const auto ok = syscall::copy_from_user(&addr, src, sizeof(addr));
-    if (!ok) {
+    u16 family = 0;
+    if (!syscall::copy_from_user(&family, src, sizeof(family))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (addr.family != MINIOS_PROC_SOCKET_IPV4_FAMILY) {
+    if (family == MINIOS_PROC_SOCKET_IPV4_FAMILY) {
+        if (len < sizeof(Address)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        Address addr{};
+        if (!syscall::copy_from_user(&addr, src, sizeof(addr))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        result = {net::ntohl(addr.ip), net::ntohs(addr.port), net::MINIOS_NET_SOCKET_FAMILY_IPV4};
+        return 0;
+    }
+    if (family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
         return MINIOS_PROC_SOCKET_EAFNOSUPPORT_CODE;
     }
-    result = {net::ntohl(addr.ip), net::ntohs(addr.port)};
+    if (len < sizeof(Address6)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    Address6 addr{};
+    if (!syscall::copy_from_user(&addr, src, sizeof(addr))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    bool any = false;
+    for (usize i = 0; i < 15; ++i) {
+        if (addr.address[i]) {
+            any = true;
+        }
+    }
+    const bool loopback = !any && addr.address[15] == 1;
+    if (any) {
+        return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+    }
+    if (addr.address[15] && !loopback) {
+        return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+    }
+    const u32 key = loopback ? net::MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY : 0;
+    result = {key, net::ntohs(addr.port), net::MINIOS_NET_SOCKET_FAMILY_IPV6};
     return 0;
 }
 
@@ -95,8 +136,8 @@ public:
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
         this->capacity_ = static_cast<usize>(size);
-        if (this->capacity_ > sizeof(Address)) {
-            this->capacity_ = sizeof(Address);
+        if (this->capacity_ > sizeof(Address6)) {
+            this->capacity_ = sizeof(Address6);
         }
         const auto valid = syscall::prepare_user_write(length, sizeof(size));
         if (!valid) {
@@ -115,6 +156,26 @@ public:
 
     i64 store(net::SockAddr endpoint) const {
         if (!this->length_) {
+            return 0;
+        }
+        if (endpoint.family == net::MINIOS_NET_SOCKET_FAMILY_IPV6) {
+            Address6 addr{};
+            addr.family = MINIOS_PROC_SOCKET_IPV6_FAMILY;
+            addr.port = net::htons(endpoint.port);
+            if (endpoint.ip == net::MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
+                addr.address[15] = 1;
+            }
+            if (this->capacity_) {
+                const auto ok = syscall::copy_to_present_user(this->dst_, &addr, this->capacity_);
+                if (!ok) {
+                    return MINIOS_PROC_LINUX_EFAULT_CODE;
+                }
+            }
+            const u32 len = sizeof(addr);
+            const auto copied = syscall::copy_to_present_user(this->length_, &len, sizeof(len));
+            if (!copied) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
             return 0;
         }
         const Address addr{MINIOS_PROC_SOCKET_IPV4_FAMILY, net::htons(endpoint.port), net::htonl(endpoint.ip), {}};
@@ -152,7 +213,7 @@ i64 install(FileRef& file, u64 flags) {
 }
 
 i64 create_socket(u64 family, u64 flags, u64 protocol) {
-    if (family != MINIOS_PROC_SOCKET_IPV4_FAMILY) {
+    if (family != MINIOS_PROC_SOCKET_IPV4_FAMILY && family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
         return MINIOS_PROC_SOCKET_EAFNOSUPPORT_CODE;
     }
     const auto type = flags & ~MINIOS_PROC_SOCKET_OPEN_FLAGS;
@@ -164,7 +225,9 @@ i64 create_socket(u64 family, u64 flags, u64 protocol) {
     if (protocol && protocol != expected) {
         return MINIOS_PROC_SOCKET_EPROTONOSUPPORT_CODE;
     }
-    FileRef file(net::sock_create(static_cast<i32>(type)));
+    const auto net_family = family == MINIOS_PROC_SOCKET_IPV6_FAMILY ? net::MINIOS_NET_SOCKET_FAMILY_IPV6
+                                                                     : net::MINIOS_NET_SOCKET_FAMILY_IPV4;
+    FileRef file(net::sock_create_family(static_cast<i32>(type), net_family));
     return install(file, flags);
 }
 
@@ -240,23 +303,34 @@ i64 endpoint(fs::File& file, u64 op, vaddr_t src, u64 length) {
         return error;
     }
     const auto state = net::socket_info(file);
+    if (addr.family != state.local.family) {
+        return MINIOS_PROC_SOCKET_EAFNOSUPPORT_CODE;
+    }
     if (op == MINIOS_PROC_LINUX_BIND_NUMBER) {
         if (state.local.port) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        if (addr.ip && addr.ip != net::MINIOS_NET_IPV4_LOCAL_ADDR) {
-            if (addr.ip != net::MINIOS_NET_IPV4_LOOPBACK_ADDR) {
-                return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+        if (addr.family == net::MINIOS_NET_SOCKET_FAMILY_IPV4) {
+            if (addr.ip && addr.ip != net::MINIOS_NET_IPV4_LOCAL_ADDR) {
+                if (addr.ip != net::MINIOS_NET_IPV4_LOOPBACK_ADDR) {
+                    return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+                }
             }
         }
         const auto bound = net::sock_bind(&file, addr);
         return bound ? 0 : MINIOS_PROC_SOCKET_EADDRINUSE_CODE;
     }
-    if (state.type != net::MINIOS_NET_SOCKET_STREAM_TYPE) {
-        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
-    }
     if (state.connected) {
         return MINIOS_PROC_SOCKET_EISCONN_CODE;
+    }
+    if (state.type == net::MINIOS_NET_SOCKET_DGRAM_TYPE) {
+        if (!addr.port) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return net::sock_connect(&file, addr, 0) ? 0 : MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+    }
+    if (state.type != net::MINIOS_NET_SOCKET_STREAM_TYPE) {
+        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
     if (state.connecting) {
         return MINIOS_PROC_SOCKET_EALREADY_CODE;
@@ -408,7 +482,15 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
     const auto info = net::socket_info(file);
     const auto udp = info.type == net::MINIOS_NET_SOCKET_DGRAM_TYPE;
     if (udp && !target.port) {
-        return MINIOS_PROC_SOCKET_EDESTADDRREQ_CODE;
+        if (!info.connected) {
+            return MINIOS_PROC_SOCKET_EDESTADDRREQ_CODE;
+        }
+        target = info.peer;
+    }
+    if (udp && target.port) {
+        if (target.family != info.local.family) {
+            return MINIOS_PROC_SOCKET_EAFNOSUPPORT_CODE;
+        }
     }
     auto* const buffer = io_buffer();
     if (!buffer) {

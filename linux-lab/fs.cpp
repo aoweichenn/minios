@@ -1751,6 +1751,9 @@ int32_t procinfo_child() {
     if (!status_contains_number(value, 5000) || !status_contains_number(value, 6000)) {
         return 16;
     }
+    if (prctl(PR_CAPBSET_DROP, 11, 0, 0, 0) != -1 || errno != EPERM) {
+        return 17;
+    }
     return 0;
 }
 
@@ -1859,6 +1862,19 @@ int32_t procinfo() {
     if (!parse_status_hex(value, bounding) || bounding == 0) {
         umask(saved_mask);
         return 20;
+    }
+    constexpr uint32_t MINIOS_LAB_FS_CAP_BOUND_INDEX = 10;
+    if (prctl(PR_CAPBSET_READ, MINIOS_LAB_FS_CAP_BOUND_INDEX, 0, 0, 0) != 1) {
+        umask(saved_mask);
+        return 30;
+    }
+    if (prctl(PR_CAPBSET_DROP, MINIOS_LAB_FS_CAP_BOUND_INDEX, 0, 0, 0) != 0) {
+        umask(saved_mask);
+        return 31;
+    }
+    if (prctl(PR_CAPBSET_READ, MINIOS_LAB_FS_CAP_BOUND_INDEX, 0, 0, 0) != 0) {
+        umask(saved_mask);
+        return 32;
     }
     char path[64]{};
     if (!format_pid_status_path(path, sizeof(path), static_cast<uint32_t>(getpid()))) {

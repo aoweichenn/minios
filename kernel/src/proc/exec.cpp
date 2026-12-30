@@ -278,8 +278,9 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
 
 void apply_exec_capabilities(sched::Process& process, const fs::detail::FileCapabilities& capabilities) {
     if (process.euid == 0) {
-        process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-        process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        const auto bounded = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK & process.cap_bounding;
+        process.cap_permitted = bounded;
+        process.cap_effective = bounded;
         return;
     }
     const auto privileged = capabilities.present && (capabilities.permitted != 0 || capabilities.inheritable != 0);

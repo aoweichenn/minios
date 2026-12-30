@@ -38,6 +38,8 @@ constexpr u64 MINIOS_PROC_LINUX_REMOVEXATTR_NUMBER = 14;
 constexpr u64 MINIOS_PROC_LINUX_LREMOVEXATTR_NUMBER = 15;
 constexpr u64 MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER = 16;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_NUMBER = 167;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP = 24;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT = 47;
 constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_IS_SET = 1;
 constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE = 2;
@@ -572,13 +574,32 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (option != MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ) {
+        if (arg3 || !valid_ambient_capability(arg2)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return (process.cap_bounding & (1ULL << arg2)) != 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP) {
+        if (arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!valid_ambient_capability(arg2)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if ((process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        process.cap_bounding &= ~(1ULL << arg2);
+        return 0;
+    }
+    if (option != MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_CLEAR_ALL) {
         if (arg3) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -1288,7 +1309,13 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     if (permitted & ~(old_permitted | old_inheritable)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
+    if (permitted & ~process.cap_bounding) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
     if (inheritable & ~(old_permitted | old_inheritable)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (inheritable & ~process.cap_bounding) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     process.cap_effective = effective;

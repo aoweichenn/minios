@@ -57,6 +57,8 @@ struct ThreadStart {
 [[nodiscard]] i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start);
 // 首次请求决定全组退出状态。遍历任务并唤醒组内等待者，不分配。
 void terminate_group(i32 status);
+// 核心转储前终止同进程其他线程并等待其切出（有界等待）；不取消当前线程。
+void stop_other_threads_for_coredump(Task& current, i32 status);
 // 在任务表与 seccomp 状态锁内把已准备过滤链接到当前线程，必要时同步整组。
 // 成功时接管 filter 引用并返回 0；失败返回负 errno 或无法同步线程的正 TID，filter 仍归调用者。
 [[nodiscard]] i64 seccomp_attach_filter(Task& caller, proc::seccomp::Filter* filter, bool tsync, bool tsync_esrch);
@@ -107,6 +109,7 @@ inline void sleep_until(WaitQueueHead& wq, Pred pred) {
 }
 
 constexpr isize MINIOS_SCHED_IO_CANCELED_ERROR = -125;
+constexpr u64 MINIOS_SCHED_COREDUMP_STOP_TIMEOUT_TICKS = 100;
 
 // 请求发起者先置位，再唤醒执行任务。入队后的第二次检查覆盖取消和阻塞的竞争窗口。
 template<typename Pred>

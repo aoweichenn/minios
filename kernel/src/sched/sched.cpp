@@ -1241,6 +1241,48 @@ void terminate_group(i32 status) {
     }
 }
 
+void stop_other_threads_for_coredump(Task& current, i32 status) {
+    auto* const process = current.process;
+    if (!process) {
+        return;
+    }
+    auto& leader = current.group_leader();
+    {
+        sync::IrqLockGuard registry(g_all_tasks_lock);
+        if (leader.group_exit.load() == MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+            leader.group_exit.store(status);
+        }
+        for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+            auto* const task = lib::container_of(link, &Task::all_link);
+            if (task == &current) {
+                continue;
+            }
+            if (task->process != process) {
+                continue;
+            }
+            task->io_canceled.store(true);
+            wake_up_task(task);
+        }
+    }
+    if (!g_sched_ready.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    const auto deadline = arch::timer::ticks() + MINIOS_SCHED_COREDUMP_STOP_TIMEOUT_TICKS;
+    const auto irq_was_enabled = arch::irq_enabled();
+    if (!irq_was_enabled) {
+        arch::enable_irq();
+    }
+    while (leader.active_members.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1) {
+        if (arch::timer::ticks() >= deadline) {
+            break;
+        }
+        yield();
+    }
+    if (!irq_was_enabled) {
+        arch::disable_irq();
+    }
+}
+
 namespace {
 constexpr i64 MINIOS_SCHED_SECCOMP_ESRCH_CODE = -3;
 constexpr i64 MINIOS_SCHED_SECCOMP_EINVAL_CODE = -22;

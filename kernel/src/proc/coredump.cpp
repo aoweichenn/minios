@@ -19,7 +19,7 @@ constexpr i64 MINIOS_PROC_COREDUMP_EINVAL_CODE = -22;
 constexpr usize MINIOS_PROC_COREDUMP_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
 constexpr usize MINIOS_PROC_COREDUMP_SEGMENT_LIMIT = 128;
 constexpr usize MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES = 16ULL * 1024ULL * 1024ULL;
-constexpr usize MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES = 2048;
+constexpr usize MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES = 4096;
 constexpr usize MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES = abi::MINIOS_ABI_FILE_PATH_BYTES;
 constexpr u8 MINIOS_PROC_COREDUMP_ELF_CLASS_64 = 2;
 constexpr u8 MINIOS_PROC_COREDUMP_ELF_DATA_LSB = 1;
@@ -35,8 +35,13 @@ constexpr u16 MINIOS_PROC_COREDUMP_ELF_VERSION_CURRENT = 1;
 constexpr u16 MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES = 64;
 constexpr u16 MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES = 56;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_PRSTATUS = 1;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_FPREGSET = 2;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_PRPSINFO = 3;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_AUXV = 6;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_SIGINFO = 0x53494749U;
+constexpr usize MINIOS_PROC_COREDUMP_SIGINFO_BYTES = 128;
+constexpr usize MINIOS_PROC_COREDUMP_FPSTATE_BYTES = 264;
+constexpr i32 MINIOS_PROC_COREDUMP_SIGINFO_SEGV_MAPERR = 1;
 constexpr usize MINIOS_PROC_COREDUMP_AUXV_BYTES = abi::MINIOS_ABI_EXEC_AUXV_WORDS * sizeof(u64);
 constexpr usize MINIOS_PROC_COREDUMP_FNAME_BYTES = 16;
 constexpr usize MINIOS_PROC_COREDUMP_PSARGS_BYTES = 80;
@@ -200,6 +205,21 @@ struct CorePrpsinfo {
     char psargs[MINIOS_PROC_COREDUMP_PSARGS_BYTES];
 };
 static_assert(sizeof(CorePrpsinfo) == 136);
+
+struct CoreFpstate {
+    u64 f[32];
+    u32 fcsr;
+    u32 padding;
+};
+static_assert(sizeof(CoreFpstate) == MINIOS_PROC_COREDUMP_FPSTATE_BYTES);
+
+struct CoreSiginfoNote {
+    i32 signo;
+    i32 error;
+    i32 code;
+    u8 padding[MINIOS_PROC_COREDUMP_SIGINFO_BYTES - 3 * sizeof(i32)];
+};
+static_assert(sizeof(CoreSiginfoNote) == MINIOS_PROC_COREDUMP_SIGINFO_BYTES);
 
 struct CoreSegment {
     vaddr_t start = 0;
@@ -562,6 +582,20 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_PRPSINFO, &info, sizeof(info))) {
         return false;
     }
+    CoreFpstate fpstate{};
+    if (frame) {
+        memcpy(fpstate.f, frame->fp, sizeof(fpstate.f));
+        fpstate.fcsr = static_cast<u32>(frame->fcsr);
+    }
+    if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_FPREGSET, &fpstate, sizeof(fpstate))) {
+        return false;
+    }
+    CoreSiginfoNote signote{};
+    signote.signo = static_cast<i32>(signal);
+    signote.code = signal == MINIOS_PROC_COREDUMP_SIGNAL_SEGV ? MINIOS_PROC_COREDUMP_SIGINFO_SEGV_MAPERR : 0;
+    if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_SIGINFO, &signote, sizeof(signote))) {
+        return false;
+    }
     return append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_AUXV, process->saved_auxv,
                        MINIOS_PROC_COREDUMP_AUXV_BYTES);
 }
@@ -763,6 +797,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     if (!task.process->dumpable || !signal_has_core_dump(signal)) {
         return;
     }
+    sched::stop_other_threads_for_coredump(task, -static_cast<i32>(signal));
     HeapBytes path(MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES);
     if (!path) {
         return;

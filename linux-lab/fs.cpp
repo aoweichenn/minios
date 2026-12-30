@@ -2831,8 +2831,14 @@ constexpr uint16_t MINIOS_LAB_FS_ELF_MACHINE_RISCV = 243;
 constexpr uint16_t MINIOS_LAB_FS_ELF_PT_LOAD = 1;
 constexpr uint16_t MINIOS_LAB_FS_ELF_PT_NOTE = 4;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_PRSTATUS = 1;
+constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_FPREGSET = 2;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_PRPSINFO = 3;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_AUXV = 6;
+constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_SIGINFO = 0x53494749U;
+constexpr uint32_t MINIOS_LAB_FS_ELF_FPREGSET_BYTES = 264;
+constexpr uint32_t MINIOS_LAB_FS_ELF_SIGINFO_BYTES = 128;
+constexpr uint64_t MINIOS_LAB_FS_ELF_FP_MARKER = 0x3FF0000000000000ULL;
+constexpr uint32_t MINIOS_LAB_FS_CORE_MULTITHREAD_SCENARIO = 3;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTES_REQUIRED = (1U << MINIOS_LAB_FS_ELF_NOTE_PRSTATUS) |
                                                       (1U << MINIOS_LAB_FS_ELF_NOTE_PRPSINFO) |
                                                       (1U << MINIOS_LAB_FS_ELF_NOTE_AUXV);
@@ -2891,7 +2897,8 @@ bool read_file_at(int fd, uint64_t offset, void* buffer, size_t size) {
     return true;
 }
 
-int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_marker) {
+int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_marker, int32_t expected_signal,
+                         bool expect_fp_marker) {
     const auto fd = open(path, O_RDONLY);
     if (fd < 0) {
         return 1;
@@ -2935,6 +2942,10 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
     }
     uint32_t note_types = 0;
     bool marker_matches = false;
+    bool fpregs_seen = false;
+    bool fp_marker_matches = false;
+    bool siginfo_seen = false;
+    bool siginfo_matches = false;
     for (uint16_t i = 0; i < header.phnum; ++i) {
         LabCorePhdr phdr{};
         if (!read_file_at(fd, header.phoff + static_cast<uint64_t>(i) * sizeof(LabCorePhdr), &phdr, sizeof(phdr))) {
@@ -2965,6 +2976,36 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
                     note_types |= 1U << MINIOS_LAB_FS_ELF_NOTE_PRPSINFO;
                 } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_AUXV) {
                     note_types |= 1U << MINIOS_LAB_FS_ELF_NOTE_AUXV;
+                } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_FPREGSET) {
+                    if (note.descsz != MINIOS_LAB_FS_ELF_FPREGSET_BYTES) {
+                        close(fd);
+                        return 12;
+                    }
+                    uint64_t fp0 = 0;
+                    const auto desc_offset = phdr.offset + position + sizeof(note) + name_bytes;
+                    if (!read_file_at(fd, desc_offset, &fp0, sizeof(fp0))) {
+                        close(fd);
+                        return 12;
+                    }
+                    fpregs_seen = true;
+                    if (fp0 == MINIOS_LAB_FS_ELF_FP_MARKER) {
+                        fp_marker_matches = true;
+                    }
+                } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_SIGINFO) {
+                    if (note.descsz != MINIOS_LAB_FS_ELF_SIGINFO_BYTES) {
+                        close(fd);
+                        return 13;
+                    }
+                    int32_t signo = 0;
+                    const auto desc_offset = phdr.offset + position + sizeof(note) + name_bytes;
+                    if (!read_file_at(fd, desc_offset, &signo, sizeof(signo))) {
+                        close(fd);
+                        return 13;
+                    }
+                    siginfo_seen = true;
+                    if (signo == expected_signal) {
+                        siginfo_matches = true;
+                    }
                 }
                 position += sizeof(note) + name_bytes + desc_bytes;
             }
@@ -2989,6 +3030,15 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
     }
     if (expect_marker != marker_matches) {
         return 11;
+    }
+    if (!fpregs_seen || !siginfo_seen) {
+        return 14;
+    }
+    if (!siginfo_matches) {
+        return 15;
+    }
+    if (expect_fp_marker != fp_marker_matches) {
+        return 16;
     }
     return 0;
 }
@@ -3043,7 +3093,17 @@ bool format_uses_pid_core_path(char* out, size_t capacity, uint32_t pid) {
     return append_decimal(out, capacity, used, pid);
 }
 
-void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, int abort_self) {
+volatile int32_t g_lab_coredump_worker_stage = 0;
+
+void* lab_coredump_worker(void* raw) {
+    const auto read_fd = *static_cast<int32_t*>(raw);
+    g_lab_coredump_worker_stage = 1;
+    char byte = 0;
+    (void)read(read_fd, &byte, 1);
+    return nullptr;
+}
+
+void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, int abort_self, int multithread) {
     if (prctl(PR_SET_NAME, "corechild", 0, 0, 0) != 0) {
         _exit(1);
     }
@@ -3059,6 +3119,23 @@ void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, in
     }
     memcpy(page, MINIOS_LAB_FS_CORE_MARKER, sizeof(MINIOS_LAB_FS_CORE_MARKER));
     const auto address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(page));
+    if (multithread) {
+        int32_t worker_pipe[2]{};
+        if (pipe(worker_pipe) != 0) {
+            _exit(8);
+        }
+        g_lab_coredump_worker_stage = 0;
+        pthread_t worker{};
+        if (pthread_create(&worker, nullptr, lab_coredump_worker, &worker_pipe[0]) != 0) {
+            _exit(9);
+        }
+        for (int32_t attempt = 0; attempt < 1000000 && g_lab_coredump_worker_stage == 0; ++attempt) {
+            sched_yield();
+        }
+        if (g_lab_coredump_worker_stage == 0) {
+            _exit(10);
+        }
+    }
     if (write(ready_fd, &address, sizeof(address)) != static_cast<ssize_t>(sizeof(address))) {
         _exit(5);
     }
@@ -3066,6 +3143,8 @@ void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, in
         raise(SIGABRT);
         _exit(7);
     }
+    const auto fp_marker = MINIOS_LAB_FS_ELF_FP_MARKER;
+    asm volatile("fmv.d.x f0, %0" : : "r"(fp_marker) : "f0");
     *reinterpret_cast<volatile int*>(0) = 1;
     _exit(6);
 }
@@ -3110,9 +3189,10 @@ int32_t procinfo_coredump() {
         return 6;
     }
     int32_t result = 0;
-    for (int32_t scenario = 0; scenario < 3 && result == 0; ++scenario) {
+    for (int32_t scenario = 0; scenario < 4 && result == 0; ++scenario) {
         const auto filter_zero = scenario == MINIOS_LAB_FS_CORE_FILTER_ZERO ? 1 : 0;
         const auto not_dumpable = scenario == 2 ? MINIOS_LAB_FS_CORE_NOT_DUMPABLE : 0;
+        const auto multithread = scenario == MINIOS_LAB_FS_CORE_MULTITHREAD_SCENARIO ? 1 : 0;
         int pipe_fds[2]{};
         if (pipe(pipe_fds) != 0) {
             result = 7;
@@ -3127,7 +3207,7 @@ int32_t procinfo_coredump() {
         }
         if (!child) {
             close(pipe_fds[0]);
-            procinfo_coredump_child(pipe_fds[1], filter_zero, not_dumpable, 0);
+            procinfo_coredump_child(pipe_fds[1], filter_zero, not_dumpable, 0, multithread);
         }
         close(pipe_fds[1]);
         uint64_t address = 0;
@@ -3171,7 +3251,7 @@ int32_t procinfo_coredump() {
                 break;
             }
         } else {
-            const auto verified = verify_core_file(core_path, address, filter_zero == 0);
+            const auto verified = verify_core_file(core_path, address, filter_zero == 0, SIGSEGV, true);
             if (verified) {
                 unlink(core_path);
                 result = 100 + verified;
@@ -3197,7 +3277,7 @@ int32_t procinfo_coredump() {
                 } else {
                     if (!child) {
                         close(pipe_fds[0]);
-                        procinfo_coredump_child(pipe_fds[1], 0, 0, 1);
+                        procinfo_coredump_child(pipe_fds[1], 0, 0, 1, 0);
                     }
                     close(pipe_fds[1]);
                     uint64_t address = 0;
@@ -3221,7 +3301,7 @@ int32_t procinfo_coredump() {
                         if (!format_uses_pid_core_path(core_path, sizeof(core_path), static_cast<uint32_t>(child))) {
                             result = 21;
                         } else {
-                            const auto verified = verify_core_file(core_path, address, true);
+                            const auto verified = verify_core_file(core_path, address, true, SIGABRT, false);
                             if (verified) {
                                 result = 120 + verified;
                             }

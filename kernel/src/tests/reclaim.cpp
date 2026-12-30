@@ -100,6 +100,7 @@ void check_swap_io() {
     }
 
     u64 free_before = buddy::stats().free_pages;
+    const auto slabs_before = slub::stats().active_slabs;
     VmScanStats vs_before = vmscan::stats();
 
     // Pass 1: Clear MINIOS_MM_PTE_ACCESSED_MASK (second-chance clock aging)
@@ -114,7 +115,11 @@ void check_swap_io() {
     KASSERT(swapped >= 2, "deep-mm: expected >= 2 pages swapped out");
 
     u64 free_after = buddy::stats().free_pages;
-    KASSERT(free_after >= free_before + 2, "deep-mm: swap-out must return reclaimed frames to Buddy!");
+    const auto slabs_after = slub::stats().active_slabs;
+    // zswap 压缩缓冲由 SLUB 持有；新申请的 slab 页也是从 Buddy 取走的一页。
+    // 用空闲页加活跃 slab 页的总量验证两个换出帧确实归还，不让缓存增长掩盖回收结果。
+    KASSERT(free_after + slabs_after >= free_before + slabs_before + 2,
+            "deep-mm: swap-out must return reclaimed frames to Buddy!");
 
     // Verify Swap PTEs installed in page table
     i32 lvl0 = -1, lvl1 = -1;

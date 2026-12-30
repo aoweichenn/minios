@@ -133,6 +133,8 @@ struct StatusInfo {
     u64 cap_ambient = 0;
     u32 threads = 1;
     bool no_new_privs = false;
+    u32 seccomp = 0;
+    u32 seccomp_filters = 0;
 };
 
 u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns) {
@@ -186,6 +188,8 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         info.threads = process->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) + 1;
     }
     info.no_new_privs = task->no_new_privs;
+    info.seccomp = process->seccomp_mode;
+    info.seccomp_filters = process->seccomp_filter_count;
 }
 
 struct StatusSearch {
@@ -290,7 +294,8 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("CapBnd:\t%016lx\n", info.cap_bounding);
     append("CapAmb:\t%016lx\n", info.cap_ambient);
     append("NoNewPrivs:\t%u\n", info.no_new_privs ? 1U : 0U);
-    append("Seccomp:\t%s\n", "0");
+    append("Seccomp:\t%u\n", info.seccomp);
+    append("Seccomp_filters:\t%u\n", info.seccomp_filters);
     append("Threads:\t%u\n", info.threads);
     return used;
 }

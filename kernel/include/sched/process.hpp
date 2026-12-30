@@ -7,7 +7,10 @@ struct UserNamespace;
 }
 namespace proc {
 struct PidNamespace;
+namespace seccomp {
+struct Filter;
 }
+}  // namespace proc
 
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
@@ -170,6 +173,9 @@ struct Process {
     u64 securebits = 0;
     proc::userns::UserNamespace* user_ns = nullptr;  // 空指针表示初始用户命名空间。
     proc::PidNamespace* child_pid_ns = nullptr;      // 下一次 fork 使用的 PID 命名空间（含根命名空间哨兵）。
+    proc::seccomp::Filter* seccomp_filter = nullptr;
+    u32 seccomp_mode = 0;
+    u32 seccomp_filter_count = 0;
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";

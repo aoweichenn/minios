@@ -111,6 +111,7 @@ CXX_SRCS := \
 	kernel/src/sched/fair_queue.cpp \
 	kernel/src/sched/process.cpp \
 	kernel/src/sched/sched.cpp \
+	kernel/src/proc/seccomp.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/linux_ipc.cpp \
 	kernel/src/proc/linux_sysvipc.cpp \

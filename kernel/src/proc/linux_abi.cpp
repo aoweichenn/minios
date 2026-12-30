@@ -18,6 +18,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/ipc.hpp>
 #include <proc/linux_abi.hpp>
+#include <proc/seccomp.hpp>
 #include <proc/syscall.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -52,6 +53,7 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_DUMPABLE = 4;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TIMING = 13;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMING = 14;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECCOMP = 21;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECCOMP = 22;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NAME = 15;
@@ -199,6 +201,17 @@ constexpr u64 MINIOS_PROC_LINUX_FDATASYNC_NUMBER = 83;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
 constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
 constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
+constexpr u64 MINIOS_PROC_LINUX_SECCOMP_NUMBER = 277;
+constexpr u32 MINIOS_PROC_LINUX_SIGSYS_NUMBER = 31;
+constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_STRICT = 0;
+constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_FILTER = 1;
+constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_GET_ACTION_AVAIL = 2;
+constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_GET_NOTIF_SIZES = 3;
+constexpr u32 MINIOS_PROC_LINUX_SIGKILL_NUMBER = 9;
+constexpr u16 MINIOS_PROC_LINUX_SECCOMP_NOTIF_BYTES = 80;
+constexpr u16 MINIOS_PROC_LINUX_SECCOMP_NOTIF_RESP_BYTES = 24;
+constexpr u16 MINIOS_PROC_LINUX_SECCOMP_DATA_BYTES = 64;
+constexpr i64 MINIOS_PROC_LINUX_EOPNOTSUPP_CODE = -95;
 constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC = 1;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW = 4;
@@ -732,6 +745,151 @@ bool valid_ambient_capability(u64 capability) {
     return capability <= sched::MINIOS_SCHED_CAPABILITY_FULL_CAPABILITY_INDEX;
 }
 
+struct LinuxSockFprog {
+    u16 len;
+    u16 padding[3];
+    u64 filter;
+};
+static_assert(sizeof(LinuxSockFprog) == 16);
+
+struct LinuxSeccompNotifSizes {
+    u16 seccomp_notif;
+    u16 seccomp_notif_resp;
+    u16 seccomp_data;
+};
+static_assert(sizeof(LinuxSeccompNotifSizes) == 6);
+
+i64 install_seccomp_strict(sched::Task& task) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (process.seccomp_mode == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_STRICT) {
+        return 0;
+    }
+    if (process.seccomp_mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    process.seccomp_mode = proc::seccomp::MINIOS_PROC_SECCOMP_MODE_STRICT;
+    return 0;
+}
+
+i64 install_seccomp_filter(sched::Task& task, vaddr_t address) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    auto& process = *task.process;
+    LinuxSockFprog program{};
+    if (!copy_from_user(&program, address, sizeof(program))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!program.len || program.len > proc::seccomp::MINIOS_PROC_SECCOMP_MAX_INSNS) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto allowed =
+        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!task.no_new_privs && !allowed) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    if (!program.filter) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto* const insns = new proc::seccomp::SockFilter[program.len];
+    if (!insns) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto bytes = static_cast<usize>(program.len) * sizeof(proc::seccomp::SockFilter);
+    if (!copy_from_user(insns, program.filter, bytes)) {
+        delete[] insns;
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    i64 error = 0;
+    auto* const filter = proc::seccomp::create(program.len, insns, error);
+    delete[] insns;
+    if (!filter) {
+        return error;
+    }
+    if (process.seccomp_mode == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_STRICT) {
+        proc::seccomp::put(filter);
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (process.seccomp_filter_count >= proc::seccomp::MINIOS_PROC_SECCOMP_MAX_FILTERS) {
+        proc::seccomp::put(filter);
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto* const previous = process.seccomp_filter;
+    filter->next = previous;
+    if (previous) {
+        proc::seccomp::get(previous);
+    }
+    process.seccomp_filter = filter;
+    process.seccomp_mode = proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER;
+    ++process.seccomp_filter_count;
+    proc::seccomp::put(previous);
+    return 0;
+}
+
+i64 seccomp_action_available(vaddr_t address) {
+    u32 action = 0;
+    if (!copy_from_user(&action, address, sizeof(action))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    switch (action) {
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_ALLOW:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_ERRNO:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_TRAP:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_TRACE:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_LOG:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_USER_NOTIF:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_KILL_PROCESS:
+        case proc::seccomp::MINIOS_PROC_SECCOMP_RET_KILL_THREAD: {
+            return 0;
+        }
+        default: {
+            return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
+        }
+    }
+}
+
+i64 seccomp_notif_sizes(vaddr_t address) {
+    LinuxSeccompNotifSizes sizes{};
+    sizes.seccomp_notif = MINIOS_PROC_LINUX_SECCOMP_NOTIF_BYTES;
+    sizes.seccomp_notif_resp = MINIOS_PROC_LINUX_SECCOMP_NOTIF_RESP_BYTES;
+    sizes.seccomp_data = MINIOS_PROC_LINUX_SECCOMP_DATA_BYTES;
+    if (!copy_to_user(address, &sizes, sizeof(sizes))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return 0;
+}
+
+i64 seccomp_call(sched::Task& task, u64 operation, u64 flags, vaddr_t args) {
+    if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_STRICT) {
+        if (flags || args) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return install_seccomp_strict(task);
+    }
+    if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_FILTER) {
+        if (flags) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return install_seccomp_filter(task, args);
+    }
+    if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_GET_ACTION_AVAIL) {
+        if (flags) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return seccomp_action_available(args);
+    }
+    if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_GET_NOTIF_SIZES) {
+        if (flags) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return seccomp_notif_sizes(args);
+    }
+    return MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -772,7 +930,16 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return arg2 == 0 ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_SECCOMP) {
-        return 0;
+        return static_cast<i64>(process.seccomp_mode);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_SECCOMP) {
+        if (arg2 == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_STRICT) {
+            return install_seccomp_strict(task);
+        }
+        if (arg2 == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER) {
+            return install_seccomp_filter(task, arg3);
+        }
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE) {
         if (arg2 || arg3) {
@@ -3219,6 +3386,9 @@ bool can_restart(u64 nr) {
 
 i64 dispatch(arch::trap::TrapFrame& frame) {
     auto* const task = sched::current();
+    if (!task || !task->process) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     const auto nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
     const auto a = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
     const auto b = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
@@ -3226,6 +3396,32 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
     const auto e = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
     const auto f = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
+    if (task->process->seccomp_mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+        proc::seccomp::SeccompData data{};
+        data.nr = static_cast<i32>(nr);
+        data.arch = proc::seccomp::MINIOS_PROC_SECCOMP_AUDIT_ARCH_RISCV64;
+        data.instruction_pointer = frame.sepc;
+        data.args[0] = a;
+        data.args[1] = b;
+        data.args[2] = c;
+        data.args[3] = d;
+        data.args[4] = e;
+        data.args[5] = f;
+        const auto decision = proc::seccomp::evaluate(task->process->seccomp_mode, task->process->seccomp_filter, data);
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO) {
+            return -static_cast<i64>(decision.data);
+        }
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRACE) {
+            return MINIOS_PROC_LINUX_ENOSYS_CODE;
+        }
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
+            sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
+        }
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL ||
+            decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
+            sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+        }
+    }
     const auto fd = static_cast<i32>(a);
     if (nr >= detail::MINIOS_PROC_LINUX_KILL_NUMBER && nr <= detail::MINIOS_PROC_LINUX_SIGRETURN_NUMBER) {
         return detail::signal_call(frame);
@@ -3295,6 +3491,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_PRCTL_NUMBER: {
             return prctl_call(*task, a, b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_SECCOMP_NUMBER: {
+            return seccomp_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
             return detail::create_pipe(*task->fd_table, a, b);

@@ -20,6 +20,7 @@
 #include <proc/detail/linux_ipc.hpp>
 #include <proc/detail/linux_lock.hpp>
 #include <proc/linux_abi.hpp>
+#include <proc/seccomp.hpp>
 #include <proc/syscall.hpp>
 #include <proc/userns.hpp>
 #include <sched/detail/fair_queue.hpp>
@@ -1013,6 +1014,12 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
                 process.thp_disable = parent->thp_disable;
+                process.seccomp_mode = parent->seccomp_mode;
+                process.seccomp_filter_count = parent->seccomp_filter_count;
+                process.seccomp_filter = parent->seccomp_filter;
+                if (process.seccomp_filter) {
+                    proc::seccomp::get(process.seccomp_filter);
+                }
                 process.child_pid_ns = parent->child_pid_ns;
                 proc::container::get_pid_ns(process.child_pid_ns);
                 memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
@@ -1422,6 +1429,7 @@ void detail::reap_child(Task* target) {
     if (target->process) {
         proc::userns::put(target->process->user_ns);
         proc::container::put_pid_ns(target->process->child_pid_ns);
+        proc::seccomp::put(target->process->seccomp_filter);
     }
     delete target->process;
     fs::close(target->command_output);

@@ -1,4 +1,4 @@
-# minios — RV64GC, C++20
+#minios — RV64GC, C++ 20
 LLVM_BIN ?= $(if $(wildcard /opt/homebrew/opt/llvm/bin/clang++),/opt/homebrew/opt/llvm/bin,/usr/bin)
 CXX      := $(LLVM_BIN)/clang++
 LD       := $(if $(wildcard $(LLVM_BIN)/ld.lld),$(LLVM_BIN)/ld.lld,ld.lld)
@@ -21,7 +21,7 @@ endif
 GDB_PORT  ?= 1234
 INTERACTIVE ?= 0
 BUILD_DIR ?= $(if $(filter 1,$(INTERACTIVE)),build/interactive,build)
-# 单独的输出目录避免在切换自测配置时复用旧目标文件。
+#单独的输出目录避免在切换自测配置时复用旧目标文件。
 BOOT_TESTS ?= 1
 ifeq ($(BOOT_TESTS),0)
 override BUILD_DIR := $(if $(findstring /no-boot-tests/,$(BUILD_DIR)/),$(BUILD_DIR),$(BUILD_DIR)/no-boot-tests)
@@ -49,7 +49,7 @@ ifeq ($(INTERACTIVE),1)
 CXXFLAGS += -DMINIOS_SHELL_UART_INTERACTIVE_ENABLED=1
 endif
 
-# Compile-time data-structure plugins. Set to 0 to keep the simple baseline.
+#Compile - time data - structure plugins.Set to 0 to keep the simple baseline.
 VMA_RB_TREE ?= 1
 PAGE_CACHE_RADIX_TREE ?= 1
 ifneq ($(filter 0 1,$(VMA_RB_TREE)),)
@@ -72,7 +72,7 @@ ifeq ($(PAGE_CACHE_BENCH),1)
 CXXFLAGS += -DMINIOS_FS_PAGE_CACHE_BENCH_ENABLED
 endif
 
-# 显式列出本课参与链接的源文件，保留入口和对象的次序。
+#显式列出本课参与链接的源文件，保留入口和对象的次序。
 ASM_SRCS := \
 	kernel/src/arch/riscv64/boot/entry.S \
 	kernel/src/arch/riscv64/trap/trap_entry.S \
@@ -112,6 +112,7 @@ CXX_SRCS := \
 	kernel/src/sched/process.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
+	kernel/src/proc/linux_ipc.cpp \
 	kernel/src/proc/linux_epoll.cpp \
 	kernel/src/proc/linux_socket.cpp \
 	kernel/src/proc/linux_io.cpp \
@@ -121,6 +122,7 @@ CXX_SRCS := \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container_demo.cpp \
 	kernel/src/proc/container.cpp \
+	kernel/src/proc/ipc.cpp \
 	kernel/src/proc/userns.cpp \
 	kernel/src/proc/user_access.cpp \
 	kernel/src/proc/file_calls.cpp \
@@ -211,7 +213,7 @@ $(BUILD_DIR)/user_runtime.o: user/src/runtime.cpp shared/include/abi/shell_io.hp
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-# phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
+#phase5_test.cpp 对应的镜像名称由 user_embed.S 约定。
 $(BUILD_DIR)/user_phase5.elf: user/src/phase5_test.cpp
 $(BUILD_DIR)/user_container.elf: user/src/container_test.cpp
 $(BUILD_DIR)/user_ush.elf: user/src/ush.cpp shared/include/abi/number.hpp $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
@@ -243,7 +245,7 @@ $(BUILD_DIR)/%.o: %.cpp Makefile
 
 QEMU_FLAGS := $(QEMU_MACHINE) -bios default -nographic -smp $(SMP) -m $(MEM) -kernel $(KERNEL_ELF)
 
-# 交互调试使用单独的磁盘。自动测试始终使用临时磁盘。
+#交互调试使用单独的磁盘。自动测试始终使用临时磁盘。
 $(RUN_IMG):
 	@mkdir -p $(dir $@)
 	@$(PYTHON) scripts/disk.py "$@"
@@ -280,7 +282,7 @@ utm:
 	$(MAKE) build INTERACTIVE=1 BUILD_DIR=$(BUILD_DIR)/interactive
 	@$(PYTHON) scripts/make_utm.py --kernel "$(BUILD_DIR)/interactive/kernel.elf" "$(BUILD_DIR)/minios.utm"
 
-# 每个阶段的断言独立，按本课内核实际需要选择设备。
+#每个阶段的断言独立，按本课内核实际需要选择设备。
 PHASES := 0 1 2 3 4 5 6 7 8 9
 PHASE_TARGETS := $(addprefix test-p,$(PHASES))
 .PHONY: test test-all $(PHASE_TARGETS)
@@ -354,7 +356,7 @@ test-shell:
 test-lab: build
 	@$(PYTHON) scripts/test_lab.py "$(KERNEL_ELF)"
 
-# 大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
+#大核数实验隔离编译产物，C++ 与汇编必须使用相同的启动栈数量。
 ifeq ($(WIDE_SMP),1)
 CXXFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
 ASFLAGS += -DMINIOS_ARCH_SMP_HART_LIMIT=128
@@ -395,7 +397,7 @@ format:
 pdf:
 	@$(PYTHON) scripts/export_pdf.py
 
-# 教材排版需要两遍。把辅助文件留在构建目录，第二遍成功后再更新成书。
+#教材排版需要两遍。把辅助文件留在构建目录，第二遍成功后再更新成书。
 book:
 	@mkdir -p "$(BUILD_DIR)/book"
 	@cd docs/book && "$(XELATEX)" -interaction=nonstopmode -halt-on-error -output-directory="$(abspath $(BUILD_DIR)/book)" main.tex
@@ -403,7 +405,7 @@ book:
 	@cp "$(BUILD_DIR)/book/main.pdf" docs/minios-book.pdf
 	@echo "[BOOK] Built docs/minios-book.pdf (XeLaTeX + TikZ)"
 
-# 只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
+#只清理构建产物，保留用户的磁盘、UTM 包和调试笔记。
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_ASM) $(BUILD_DIR)/kernel.map $(USER_ELFS) $(USER_ELFS:.elf=.o) $(BUILD_DIR)/user_runtime.o $(BUILD_DIR)/user_path.o $(BUILD_DIR)/user_command.o
 ifeq ($(INTERACTIVE),0)

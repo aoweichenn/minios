@@ -11,10 +11,12 @@
 #include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_io.hpp>
+#include <proc/detail/linux_ipc.hpp>
 #include <proc/detail/linux_lock.hpp>
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/detail/user_path.hpp>
+#include <proc/ipc.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <proc/userns.hpp>
@@ -102,6 +104,10 @@ constexpr u64 MINIOS_PROC_LINUX_GETRESGID_NUMBER = 150;
 constexpr u64 MINIOS_PROC_LINUX_GETGROUPS_NUMBER = 158;
 constexpr u64 MINIOS_PROC_LINUX_SETGROUPS_NUMBER = 159;
 constexpr u64 MINIOS_PROC_LINUX_UNAME_NUMBER = 160;
+constexpr u64 MINIOS_PROC_LINUX_MSG_GET_NUMBER = 186;
+constexpr u64 MINIOS_PROC_LINUX_MSG_CTL_NUMBER = 187;
+constexpr u64 MINIOS_PROC_LINUX_MSG_RCV_NUMBER = 188;
+constexpr u64 MINIOS_PROC_LINUX_MSG_SND_NUMBER = 189;
 constexpr u64 MINIOS_PROC_LINUX_SETHOSTNAME_NUMBER = 161;
 constexpr u64 MINIOS_PROC_LINUX_SETDOMAINNAME_NUMBER = 162;
 constexpr u64 MINIOS_PROC_LINUX_UMASK_NUMBER = 166;
@@ -136,6 +142,7 @@ constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG = 0x00020000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG = 0x04000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG = 0x08000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG = 0x20000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
@@ -2166,6 +2173,35 @@ i64 setns_uts_namespace(sched::Task& task, proc::UtsNamespace* target) {
     return 0;
 }
 
+i64 setns_ipc_namespace(sched::Task& task, proc::IpcNamespace* target) {
+    if (!target) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto target_admin =
+        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!target_admin) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    const auto current_admin =
+        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!current_admin) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    auto* const root = proc::ipc::root();
+    auto* const replacement = target == root ? nullptr : target;
+    if (replacement) {
+        proc::ipc::get(replacement);
+    }
+    auto* const previous = task.ipc_ns;
+    task.ipc_ns = replacement;
+    proc::ipc::put(previous);
+    return 0;
+}
+
 i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2199,7 +2235,7 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     constexpr u64 MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS =
-        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG |
+        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
         MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
     if ((nstype & ~MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2215,10 +2251,12 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     proc::PidNamespace* pid_target = nullptr;
     proc::MountNamespace* mnt_target = nullptr;
     proc::UtsNamespace* uts_target = nullptr;
+    proc::IpcNamespace* ipc_target = nullptr;
     const auto is_user = fs::proc_user_namespace_from_file(*file, user_target);
     const auto is_pid = fs::proc_pid_namespace_from_file(*file, pid_target);
     const auto is_mnt = fs::proc_mnt_namespace_from_file(*file, mnt_target);
     const auto is_uts = fs::proc_uts_namespace_from_file(*file, uts_target);
+    const auto is_ipc = fs::proc_ipc_namespace_from_file(*file, ipc_target);
     if (nstype == MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) {
         if (!is_user) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2243,6 +2281,12 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
         }
         return setns_uts_namespace(task, uts_target);
     }
+    if (nstype == MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG) {
+        if (!is_ipc) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return setns_ipc_namespace(task, ipc_target);
+    }
     if (nstype == 0) {
         if (is_user) {
             return setns_user_namespace(task, user_target);
@@ -2256,13 +2300,16 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
         if (is_uts) {
             return setns_uts_namespace(task, uts_target);
         }
+        if (is_ipc) {
+            return setns_ipc_namespace(task, ipc_target);
+        }
     }
     return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
 i64 unshare_call(sched::Task& task, u64 flags) {
     constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
-        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG |
+        MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
         MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
     if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2278,6 +2325,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     const auto create_pid = (flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0;
     const auto create_mount = (flags & MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG) != 0;
     const auto create_uts = (flags & MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG) != 0;
+    const auto create_ipc = (flags & MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG) != 0;
     if (create_user && process.user_ns) {
         u32 mapped = 0;
         if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
@@ -2299,8 +2347,9 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
+    const auto creates_other_namespace = create_mount || create_uts || create_ipc;
     if (!create_user) {
-        if (create_mount || create_uts) {
+        if (creates_other_namespace) {
             const auto allowed =
                 proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
             if (!allowed) {
@@ -2357,6 +2406,26 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
+    proc::IpcNamespace* created_ipc = nullptr;
+    if (create_ipc) {
+        auto* const owner = created_user ? created_user : process.user_ns;
+        created_ipc = proc::ipc::clone(task.ipc_ns, owner);
+        if (!created_ipc) {
+            if (created_uts) {
+                proc::container::put_uts_ns(created_uts);
+            }
+            if (created_mount) {
+                proc::container::put_mnt_ns(created_mount);
+            }
+            if (created_pid) {
+                proc::container::put_pid_ns(created_pid);
+            }
+            if (created_user) {
+                userns::put(created_user);
+            }
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
     if (created_user) {
         userns::put(process.user_ns);
         process.user_ns = created_user;
@@ -2380,6 +2449,11 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         auto* const previous = task.uts_ns;
         task.uts_ns = created_uts;
         proc::container::put_uts_ns(previous);
+    }
+    if (created_ipc) {
+        auto* const previous = task.ipc_ns;
+        task.ipc_ns = created_ipc;
+        proc::ipc::put(previous);
     }
     return 0;
 }
@@ -3097,6 +3171,18 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_SETDOMAINNAME_NUMBER: {
             return set_uts_name_call(*task, a, b, true);
+        }
+        case MINIOS_PROC_LINUX_MSG_GET_NUMBER: {
+            return detail::ipc_msgget(*task, static_cast<i32>(a), static_cast<i32>(b));
+        }
+        case MINIOS_PROC_LINUX_MSG_CTL_NUMBER: {
+            return detail::ipc_msgctl(*task, static_cast<i32>(a), static_cast<i32>(b), c);
+        }
+        case MINIOS_PROC_LINUX_MSG_RCV_NUMBER: {
+            return detail::ipc_msgrcv(*task, static_cast<i32>(a), b, c, static_cast<i64>(d), static_cast<i32>(e));
+        }
+        case MINIOS_PROC_LINUX_MSG_SND_NUMBER: {
+            return detail::ipc_msgsnd(*task, static_cast<i32>(a), b, c, static_cast<i32>(d));
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
             return task->group_leader().visible_pid();

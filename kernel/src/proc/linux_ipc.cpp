@@ -1,0 +1,473 @@
+#include <arch/timer.hpp>
+#include <lib/string.hpp>
+#include <proc/detail/linux_ipc.hpp>
+#include <proc/ipc.hpp>
+#include <proc/syscall.hpp>
+#include <proc/userns.hpp>
+#include <sched/process.hpp>
+#include <sched/sched.hpp>
+#include <sync/spinlock.hpp>
+
+namespace proc::linux_abi::detail {
+namespace {
+
+constexpr i64 MINIOS_PROC_LINUX_IPC_EPERM_CODE = -1;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EEXIST_CODE = -17;
+constexpr i64 MINIOS_PROC_LINUX_IPC_ENOENT_CODE = -2;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EINTR_CODE = -4;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EAGAIN_CODE = -11;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EACCES_CODE = -13;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EFAULT_CODE = -14;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EINVAL_CODE = -22;
+constexpr i64 MINIOS_PROC_LINUX_IPC_E2BIG_CODE = -7;
+constexpr i64 MINIOS_PROC_LINUX_IPC_ENOMSG_CODE = -42;
+constexpr i64 MINIOS_PROC_LINUX_IPC_EIDRM_CODE = -43;
+constexpr i64 MINIOS_PROC_LINUX_IPC_ENOSPC_CODE = -28;
+constexpr i32 MINIOS_PROC_LINUX_IPC_CREATE_FLAG = 01000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_EXCL_FLAG = 02000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG = 04000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_NOERROR_FLAG = 010000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG = 020000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_RMID_COMMAND = 0;
+constexpr i32 MINIOS_PROC_LINUX_IPC_SET_COMMAND = 1;
+constexpr i32 MINIOS_PROC_LINUX_IPC_STAT_COMMAND = 2;
+constexpr i32 MINIOS_PROC_LINUX_IPC_64_FLAG = 0x100;
+constexpr u32 MINIOS_PROC_LINUX_IPC_MODE_MASK = 0777;
+constexpr u32 MINIOS_PROC_LINUX_IPC_READ_PERMISSION = 4;
+constexpr u32 MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION = 2;
+constexpr u64 MINIOS_PROC_LINUX_IPC_TIMER_HZ = 100;
+constexpr usize MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES = sizeof(i64);
+
+struct LinuxIpcPerm {
+    i32 key = 0;
+    u32 uid = 0;
+    u32 gid = 0;
+    u32 cuid = 0;
+    u32 cgid = 0;
+    u32 mode = 0;
+    i32 seq = 0;
+    i64 pad1 = 0;
+    i64 pad2 = 0;
+};
+static_assert(sizeof(LinuxIpcPerm) == 48);
+
+struct LinuxMsgQueueDs {
+    LinuxIpcPerm msg_perm{};
+    i64 msg_stime = 0;
+    i64 msg_rtime = 0;
+    i64 msg_ctime = 0;
+    u64 msg_cbytes = 0;
+    u64 msg_qnum = 0;
+    u64 msg_qbytes = 0;
+    i32 msg_lspid = 0;
+    i32 msg_lrpid = 0;
+    u64 unused[2]{};
+};
+static_assert(sizeof(LinuxMsgQueueDs) == 120);
+
+u64 ipc_seconds() {
+    return arch::timer::ticks() / MINIOS_PROC_LINUX_IPC_TIMER_HZ;
+}
+
+IpcMessageQueue* find_queue_locked(IpcNamespace& ns, i32 msqid) {
+    if (msqid < 0) {
+        return nullptr;
+    }
+    const auto wanted = static_cast<u32>(msqid);
+    for (auto& queue : ns.queues) {
+        if (queue.used && queue.id == wanted) {
+            return &queue;
+        }
+    }
+    return nullptr;
+}
+
+IpcMessageQueue* find_key_locked(IpcNamespace& ns, i32 key) {
+    for (auto& queue : ns.queues) {
+        if (queue.used && queue.key == key) {
+            return &queue;
+        }
+    }
+    return nullptr;
+}
+
+bool group_contains(const sched::Process& process, u32 gid) {
+    if (process.egid == gid) {
+        return true;
+    }
+    for (u32 i = 0; i < process.group_count; ++i) {
+        if (process.groups[i] == gid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ipc_allowed(const IpcNamespace& ns, const IpcMessageQueue& queue, const sched::Process& process, u32 need) {
+    if (proc::userns::capable(process, ns.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_IPC_OWNER)) {
+        return true;
+    }
+    u32 granted = queue.mode & 7;
+    if (process.euid == queue.uid) {
+        granted = (queue.mode >> 6) & 7;
+    } else if (group_contains(process, queue.gid)) {
+        granted = (queue.mode >> 3) & 7;
+    }
+    return (granted & need) == need;
+}
+
+bool queue_has_space(const IpcMessageQueue& queue, usize length) {
+    if (queue.count >= MINIOS_PROC_IPC_MSG_COUNT_LIMIT) {
+        return false;
+    }
+    if (length > queue.qbytes) {
+        return false;
+    }
+    return queue.cbytes <= queue.qbytes - length;
+}
+
+IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const sched::Process& process) {
+    for (auto& queue : ns.queues) {
+        if (queue.used) {
+            continue;
+        }
+        memset(&queue, 0, sizeof(queue));
+        queue.used = true;
+        queue.key = key;
+        queue.id = ns.next_msg_id++;
+        queue.uid = process.euid;
+        queue.gid = process.egid;
+        queue.cuid = process.euid;
+        queue.cgid = process.egid;
+        queue.mode = mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
+        queue.ctime = static_cast<i64>(ipc_seconds());
+        queue.qbytes = MINIOS_PROC_IPC_MSG_QUEUE_BYTES;
+        return &queue;
+    }
+    return nullptr;
+}
+
+bool selected_message(const IpcMessageQueue& queue, i64 type, i32 flags, usize& index) {
+    bool found = false;
+    i64 best_type = 0;
+    const auto except = (flags & MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG) != 0;
+    for (usize i = 0; i < queue.count; ++i) {
+        const auto& message = queue.messages[i];
+        if (type == 0) {
+            index = i;
+            return true;
+        }
+        if (type > 0) {
+            const auto matches = except ? message.type != type : message.type == type;
+            if (matches) {
+                index = i;
+                return true;
+            }
+            continue;
+        }
+        if (except) {
+            continue;
+        }
+        if (message.type > -type) {
+            continue;
+        }
+        if (!found || message.type < best_type) {
+            found = true;
+            best_type = message.type;
+            index = i;
+        }
+    }
+    return found;
+}
+
+bool has_matching_message_locked(IpcNamespace& ns, i32 msqid, i64 type, i32 flags, i64& return_code) {
+    auto* const queue = find_queue_locked(ns, msqid);
+    if (!queue) {
+        return_code = MINIOS_PROC_LINUX_IPC_EIDRM_CODE;
+        return true;
+    }
+    usize index = 0;
+    if (selected_message(*queue, type, flags, index)) {
+        return true;
+    }
+    return false;
+}
+
+void fill_status(const IpcMessageQueue& queue, LinuxMsgQueueDs& status) {
+    status.msg_perm.key = queue.key;
+    status.msg_perm.uid = queue.uid;
+    status.msg_perm.gid = queue.gid;
+    status.msg_perm.cuid = queue.cuid;
+    status.msg_perm.cgid = queue.cgid;
+    status.msg_perm.mode = queue.mode;
+    status.msg_stime = static_cast<i64>(queue.stime);
+    status.msg_rtime = static_cast<i64>(queue.rtime);
+    status.msg_ctime = static_cast<i64>(queue.ctime);
+    status.msg_cbytes = queue.cbytes;
+    status.msg_qnum = queue.count;
+    status.msg_qbytes = queue.qbytes;
+    status.msg_lspid = static_cast<i32>(queue.lspid);
+    status.msg_lrpid = static_cast<i32>(queue.lrpid);
+}
+
+}  // namespace
+
+i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+    }
+    auto& process = *task.process;
+    auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
+    const auto create = (flags & MINIOS_PROC_LINUX_IPC_CREATE_FLAG) != 0;
+    const auto exclusive = (flags & MINIOS_PROC_LINUX_IPC_EXCL_FLAG) != 0;
+    const auto mode = static_cast<u32>(flags) & MINIOS_PROC_LINUX_IPC_MODE_MASK;
+    sync::IrqLockGuard guard(ns->lock);
+    if (key != 0) {
+        if (auto* const existing = find_key_locked(*ns, key)) {
+            if (!ipc_allowed(*ns, *existing, process, mode)) {
+                return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
+            }
+            if (exclusive) {
+                return MINIOS_PROC_LINUX_IPC_EEXIST_CODE;
+            }
+            return static_cast<i64>(existing->id);
+        }
+        if (!create) {
+            return MINIOS_PROC_LINUX_IPC_ENOENT_CODE;
+        }
+    }
+    auto* const created = create_queue_locked(*ns, key, mode, process);
+    if (!created) {
+        return MINIOS_PROC_LINUX_IPC_ENOSPC_CODE;
+    }
+    return static_cast<i64>(created->id);
+}
+
+i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 flags) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+    }
+    if (size > MINIOS_PROC_IPC_MSG_TEXT_BYTES) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
+    if ((flags & ~MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG) != 0) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
+    IpcMessage pending{};
+    if (!syscall::copy_from_user(&pending.type, message, MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES)) {
+        return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+    }
+    if (pending.type <= 0) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
+    if (size) {
+        if (!syscall::copy_from_user(pending.text, message + MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES, size)) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+    }
+    pending.length = size;
+    auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
+    auto& process = *task.process;
+    bool waited = false;
+    for (;;) {
+        bool full = false;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            auto* const queue = find_queue_locked(*ns, msqid);
+            if (!queue) {
+                return waited ? MINIOS_PROC_LINUX_IPC_EIDRM_CODE : MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
+                return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
+            }
+            if (size > queue->qbytes) {
+                return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            if (queue_has_space(*queue, size)) {
+                queue->messages[queue->count++] = pending;
+                queue->cbytes += size;
+                queue->stime = ipc_seconds();
+                queue->lspid = task.group_leader().visible_pid();
+                ns->waiters.wake_all();
+                return 0;
+            }
+            full = true;
+        }
+        if (full && (flags & MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG) != 0) {
+            return MINIOS_PROC_LINUX_IPC_EAGAIN_CODE;
+        }
+        if (task.canceled()) {
+            return MINIOS_PROC_LINUX_IPC_EINTR_CODE;
+        }
+        waited = true;
+        sched::sleep_until(ns->waiters, [&] {
+            if (task.canceled()) {
+                return true;
+            }
+            sync::IrqLockGuard guard(ns->lock);
+            auto* const queue = find_queue_locked(*ns, msqid);
+            if (!queue) {
+                return true;
+            }
+            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
+                return true;
+            }
+            return queue_has_space(*queue, size);
+        });
+    }
+}
+
+i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 type, i32 flags) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+    }
+    constexpr i32 MINIOS_PROC_LINUX_IPC_RECV_FLAGS =
+        MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG | MINIOS_PROC_LINUX_IPC_NOERROR_FLAG | MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG;
+    if ((flags & ~MINIOS_PROC_LINUX_IPC_RECV_FLAGS) != 0) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
+    if ((flags & MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG) != 0 && type <= 0) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
+    auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
+    auto& process = *task.process;
+    bool waited = false;
+    for (;;) {
+        IpcMessage received{};
+        usize copy_length = 0;
+        bool found = false;
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            auto* const queue = find_queue_locked(*ns, msqid);
+            if (!queue) {
+                return waited ? MINIOS_PROC_LINUX_IPC_EIDRM_CODE : MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+                return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
+            }
+            usize index = 0;
+            if (selected_message(*queue, type, flags, index)) {
+                const auto& selected = queue->messages[index];
+                if (selected.length > size && (flags & MINIOS_PROC_LINUX_IPC_NOERROR_FLAG) == 0) {
+                    return MINIOS_PROC_LINUX_IPC_E2BIG_CODE;
+                }
+                received = selected;
+                copy_length = selected.length < size ? selected.length : size;
+                for (usize i = index + 1; i < queue->count; ++i) {
+                    queue->messages[i - 1] = queue->messages[i];
+                }
+                --queue->count;
+                memset(&queue->messages[queue->count], 0, sizeof(queue->messages[queue->count]));
+                queue->cbytes -= received.length;
+                queue->rtime = ipc_seconds();
+                queue->lrpid = task.group_leader().visible_pid();
+                ns->waiters.wake_all();
+                found = true;
+            }
+        }
+        if (found) {
+            if (!syscall::copy_to_user(message, &received.type, MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES)) {
+                return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+            }
+            if (copy_length) {
+                if (!syscall::copy_to_user(message + MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES, received.text,
+                                           copy_length)) {
+                    return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+                }
+            }
+            return static_cast<i64>(copy_length);
+        }
+        if ((flags & MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG) != 0) {
+            return MINIOS_PROC_LINUX_IPC_ENOMSG_CODE;
+        }
+        if (task.canceled()) {
+            return MINIOS_PROC_LINUX_IPC_EINTR_CODE;
+        }
+        waited = true;
+        i64 return_code = 0;
+        sched::sleep_until(ns->waiters, [&] {
+            if (task.canceled()) {
+                return true;
+            }
+            sync::IrqLockGuard guard(ns->lock);
+            return has_matching_message_locked(*ns, msqid, type, flags, return_code);
+        });
+        if (return_code != 0) {
+            return return_code;
+        }
+    }
+}
+
+i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+    }
+    const auto normalized = command & ~MINIOS_PROC_LINUX_IPC_64_FLAG;
+    auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
+    auto& process = *task.process;
+    if (normalized == MINIOS_PROC_LINUX_IPC_STAT_COMMAND) {
+        LinuxMsgQueueDs status{};
+        {
+            sync::IrqLockGuard guard(ns->lock);
+            auto* const queue = find_queue_locked(*ns, msqid);
+            if (!queue) {
+                return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+            }
+            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+                return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
+            }
+            fill_status(*queue, status);
+        }
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        return syscall::copy_to_user(buffer, &status, sizeof(status)) ? 0 : MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+    }
+    if (normalized == MINIOS_PROC_LINUX_IPC_SET_COMMAND) {
+        if (!buffer) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        LinuxMsgQueueDs requested{};
+        if (!syscall::copy_from_user(&requested, buffer, sizeof(requested))) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
+        if (requested.msg_qbytes == 0 || requested.msg_qbytes > MINIOS_PROC_IPC_MSG_QUEUE_BYTES) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
+        sync::IrqLockGuard guard(ns->lock);
+        auto* const queue = find_queue_locked(*ns, msqid);
+        if (!queue) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
+        const auto owner = process.euid == queue->uid || process.euid == queue->cuid;
+        const auto admin = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!owner && !admin) {
+            return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+        }
+        queue->uid = requested.msg_perm.uid;
+        queue->gid = requested.msg_perm.gid;
+        queue->mode = requested.msg_perm.mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
+        queue->qbytes = requested.msg_qbytes;
+        queue->ctime = static_cast<i64>(ipc_seconds());
+        ns->waiters.wake_all();
+        return 0;
+    }
+    if (normalized == MINIOS_PROC_LINUX_IPC_RMID_COMMAND) {
+        sync::IrqLockGuard guard(ns->lock);
+        auto* const queue = find_queue_locked(*ns, msqid);
+        if (!queue) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
+        const auto owner = process.euid == queue->uid || process.euid == queue->cuid;
+        const auto admin = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!owner && !admin) {
+            return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
+        }
+        memset(queue, 0, sizeof(*queue));
+        ns->waiters.wake_all();
+        return 0;
+    }
+    return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+}
+
+}  // namespace proc::linux_abi::detail

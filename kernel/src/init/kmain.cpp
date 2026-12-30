@@ -17,6 +17,7 @@
 #include <mm/vmscan.hpp>
 #include <net/net.hpp>
 #include <proc/container.hpp>
+#include <proc/ipc.hpp>
 #include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
@@ -98,6 +99,7 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     tests::check_cold_mount();
 #endif
     proc::container::init();
+    proc::ipc::init();
     proc::syscall::install_user_binaries();
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_reclaim();

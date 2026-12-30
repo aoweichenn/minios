@@ -9,7 +9,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -4162,6 +4164,7 @@ constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-created";
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNS_FLAG = 0x00020000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUTS_FLAG = 0x04000000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWIPC_FLAG = 0x08000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
@@ -4171,6 +4174,19 @@ constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
 constexpr size_t MINIOS_LAB_FS_UTS_FIELD_BYTES = 65;
 constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
 constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
+constexpr key_t MINIOS_LAB_FS_IPC_KEY = 0x49504331;
+constexpr long MINIOS_LAB_FS_IPC_ROOT_TYPE = 1;
+constexpr long MINIOS_LAB_FS_IPC_CHILD_TYPE = 7;
+constexpr long MINIOS_LAB_FS_IPC_REPLY_TYPE = 2;
+constexpr long MINIOS_LAB_FS_IPC_PRIVATE_TYPE = 8;
+constexpr char MINIOS_LAB_FS_IPC_ROOT_TEXT[] = "root-parent";
+constexpr char MINIOS_LAB_FS_IPC_CHILD_TEXT[] = "ipc-child";
+constexpr char MINIOS_LAB_FS_IPC_REPLY_TEXT[] = "from-child";
+constexpr char MINIOS_LAB_FS_IPC_PRIVATE_TEXT[] = "ipc-own";
+struct LabIpcMessage {
+    long type;
+    char text[64];
+};
 struct LabUtsName {
     char sysname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
     char nodename[MINIOS_LAB_FS_UTS_FIELD_BYTES];
@@ -4670,6 +4686,11 @@ bool valid_mnt_ns_link(const char* text) {
 bool valid_uts_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_UTS_PREFIX[] = "uts:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_UTS_PREFIX);
+}
+
+bool valid_ipc_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_IPC_PREFIX[] = "ipc:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_IPC_PREFIX);
 }
 
 int32_t userns_setns_joiner(uint32_t owner_pid) {
@@ -5487,6 +5508,273 @@ int32_t run_uts_namespace_setns() {
     return 0;
 }
 
+int32_t ipc_namespace_grandchild(const char* expected_link, int32_t queue_id) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", link, sizeof(link))) {
+        return 1;
+    }
+    if (strcmp(link, expected_link) != 0) {
+        return 2;
+    }
+    if (msgget(MINIOS_LAB_FS_IPC_KEY, 0) != queue_id) {
+        return 3;
+    }
+    LabIpcMessage message{};
+    const auto length = strlen(MINIOS_LAB_FS_IPC_CHILD_TEXT);
+    if (msgrcv(queue_id, &message, sizeof(message.text), MINIOS_LAB_FS_IPC_CHILD_TYPE, 0) !=
+        static_cast<ssize_t>(length)) {
+        return 4;
+    }
+    if (message.type != MINIOS_LAB_FS_IPC_CHILD_TYPE) {
+        return 5;
+    }
+    if (memcmp(message.text, MINIOS_LAB_FS_IPC_CHILD_TEXT, length) != 0) {
+        return 6;
+    }
+    return 0;
+}
+
+int32_t ipc_namespace_child() {
+    if (!directory_has_entry("/proc/self/ns", "ipc")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (!valid_ipc_ns_link(root_ns)) {
+        return 3;
+    }
+    const auto root_fd = open("/proc/self/ns/ipc", O_RDONLY);
+    if (root_fd < 0) {
+        return 4;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        return 5;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != -1 || errno != EINVAL) {
+        return 6;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != -1 || errno != EINVAL) {
+        return 7;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != -1 || errno != EINVAL) {
+        return 8;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        return 9;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        return 10;
+    }
+    char unshared_ns[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", unshared_ns, sizeof(unshared_ns))) {
+        return 11;
+    }
+    if (!valid_ipc_ns_link(unshared_ns)) {
+        return 12;
+    }
+    if (strcmp(unshared_ns, root_ns) == 0) {
+        return 13;
+    }
+    const auto unshared_fd = open("/proc/self/ns/ipc", O_RDONLY);
+    if (unshared_fd < 0) {
+        return 14;
+    }
+    const auto queue = msgget(MINIOS_LAB_FS_IPC_KEY, IPC_CREAT | IPC_EXCL | 0600);
+    if (queue < 0) {
+        return 15;
+    }
+    if (msgget(MINIOS_LAB_FS_IPC_KEY, IPC_CREAT | IPC_EXCL | 0600) != -1 || errno != EEXIST) {
+        return 16;
+    }
+    LabIpcMessage message{};
+    if (msgrcv(queue, &message, sizeof(message.text), 0, IPC_NOWAIT) != -1 || errno != ENOMSG) {
+        return 17;
+    }
+    message.type = MINIOS_LAB_FS_IPC_CHILD_TYPE;
+    const auto child_length = strlen(MINIOS_LAB_FS_IPC_CHILD_TEXT);
+    memcpy(message.text, MINIOS_LAB_FS_IPC_CHILD_TEXT, child_length + 1);
+    if (msgsnd(queue, &message, child_length, 0) != 0) {
+        return 18;
+    }
+    msqid_ds status{};
+    if (msgctl(queue, IPC_STAT, &status) != 0) {
+        return 19;
+    }
+    if (status.msg_qnum != 1 || status.msg_cbytes != child_length) {
+        return 20;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 21;
+    }
+    if (!grandchild) {
+        _exit(ipc_namespace_grandchild(unshared_ns, queue));
+    }
+    int32_t wait_status = 0;
+    if (waitpid(grandchild, &wait_status, 0) != grandchild) {
+        return 22;
+    }
+    if (!WIFEXITED(wait_status) || WEXITSTATUS(wait_status) != 0) {
+        return 23;
+    }
+    if (msgctl(queue, IPC_STAT, &status) != 0) {
+        return 24;
+    }
+    if (status.msg_qnum != 0 || status.msg_cbytes != 0) {
+        return 25;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        return 26;
+    }
+    char restored_ns[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", restored_ns, sizeof(restored_ns))) {
+        return 27;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 28;
+    }
+    const auto root_queue = msgget(MINIOS_LAB_FS_IPC_KEY, 0);
+    if (root_queue < 0) {
+        return 29;
+    }
+    if (msgctl(root_queue, IPC_STAT, &status) != 0) {
+        return 30;
+    }
+    if (status.msg_qnum != 1) {
+        return 31;
+    }
+    memset(&message, 0, sizeof(message));
+    message.type = MINIOS_LAB_FS_IPC_REPLY_TYPE;
+    const auto reply_length = strlen(MINIOS_LAB_FS_IPC_REPLY_TEXT);
+    memcpy(message.text, MINIOS_LAB_FS_IPC_REPLY_TEXT, reply_length + 1);
+    if (msgsnd(root_queue, &message, reply_length, 0) != 0) {
+        return 32;
+    }
+    if (syscall(SYS_setns, unshared_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        return 33;
+    }
+    if (!readlink_text("/proc/self/ns/ipc", restored_ns, sizeof(restored_ns))) {
+        return 34;
+    }
+    if (strcmp(restored_ns, unshared_ns) != 0) {
+        return 35;
+    }
+    if (msgget(MINIOS_LAB_FS_IPC_KEY, 0) != queue) {
+        return 36;
+    }
+    memset(&message, 0, sizeof(message));
+    message.type = MINIOS_LAB_FS_IPC_PRIVATE_TYPE;
+    const auto private_length = strlen(MINIOS_LAB_FS_IPC_PRIVATE_TEXT);
+    memcpy(message.text, MINIOS_LAB_FS_IPC_PRIVATE_TEXT, private_length + 1);
+    if (msgsnd(queue, &message, private_length, 0) != 0) {
+        return 37;
+    }
+    memset(&message, 0, sizeof(message));
+    if (msgrcv(queue, &message, sizeof(message.text), MINIOS_LAB_FS_IPC_PRIVATE_TYPE, 0) !=
+        static_cast<ssize_t>(private_length)) {
+        return 38;
+    }
+    if (memcmp(message.text, MINIOS_LAB_FS_IPC_PRIVATE_TEXT, private_length) != 0) {
+        return 39;
+    }
+    if (msgctl(queue, IPC_RMID, nullptr) != 0) {
+        return 40;
+    }
+    if (msgctl(queue, IPC_STAT, &status) != -1 || errno != EINVAL) {
+        return 41;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        return 42;
+    }
+    if (!readlink_text("/proc/self/ns/ipc", restored_ns, sizeof(restored_ns))) {
+        return 43;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 44;
+    }
+    close(root_fd);
+    close(regular_fd);
+    close(unshared_fd);
+    return 0;
+}
+
+int32_t run_ipc_namespace_setns() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_ipc_ns_link(root_ns)) {
+        return 2;
+    }
+    const auto queue = msgget(MINIOS_LAB_FS_IPC_KEY, IPC_CREAT | IPC_EXCL | 0600);
+    if (queue < 0) {
+        return 3;
+    }
+    LabIpcMessage message{};
+    message.type = MINIOS_LAB_FS_IPC_ROOT_TYPE;
+    const auto root_length = strlen(MINIOS_LAB_FS_IPC_ROOT_TEXT);
+    memcpy(message.text, MINIOS_LAB_FS_IPC_ROOT_TEXT, root_length + 1);
+    if (msgsnd(queue, &message, root_length, 0) != 0) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 5;
+    }
+    if (!child) {
+        _exit(ipc_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 100 + (WIFEXITED(status) ? WEXITSTATUS(status) : 100);
+    }
+    memset(&message, 0, sizeof(message));
+    if (msgrcv(queue, &message, sizeof(message.text), MINIOS_LAB_FS_IPC_ROOT_TYPE, 0) !=
+        static_cast<ssize_t>(root_length)) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 7;
+    }
+    if (memcmp(message.text, MINIOS_LAB_FS_IPC_ROOT_TEXT, root_length) != 0) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 8;
+    }
+    memset(&message, 0, sizeof(message));
+    const auto reply_length = strlen(MINIOS_LAB_FS_IPC_REPLY_TEXT);
+    if (msgrcv(queue, &message, sizeof(message.text), MINIOS_LAB_FS_IPC_REPLY_TYPE, 0) !=
+        static_cast<ssize_t>(reply_length)) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 9;
+    }
+    if (memcmp(message.text, MINIOS_LAB_FS_IPC_REPLY_TEXT, reply_length) != 0) {
+        msgctl(queue, IPC_RMID, nullptr);
+        return 10;
+    }
+    if (msgctl(queue, IPC_RMID, nullptr) != 0) {
+        return 11;
+    }
+    if (msgget(MINIOS_LAB_FS_IPC_KEY, 0) != -1 || errno != ENOENT) {
+        return 12;
+    }
+    char after_ns[64]{};
+    if (!readlink_text("/proc/self/ns/ipc", after_ns, sizeof(after_ns))) {
+        return 13;
+    }
+    if (strcmp(after_ns, root_ns) != 0) {
+        return 14;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -5687,6 +5975,12 @@ int32_t userns() {
         const auto uts_ns_result = run_uts_namespace_setns();
         if (uts_ns_result) {
             result = 900 + uts_ns_result;
+        }
+    }
+    if (!result) {
+        const auto ipc_ns_result = run_ipc_namespace_setns();
+        if (ipc_ns_result) {
+            result = 1000 + ipc_ns_result;
         }
     }
     if (!result) {

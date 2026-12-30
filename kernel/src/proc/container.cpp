@@ -4,6 +4,7 @@
 #include <lib/string.hpp>
 #include <mm/page.hpp>
 #include <proc/container.hpp>
+#include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
@@ -458,6 +459,10 @@ void inherit(sched::Task& child, const sched::Task* parent) {
         get_uts_ns(parent->uts_ns);
         child.uts_ns = parent->uts_ns;
     }
+    if (parent->ipc_ns) {
+        ipc::get(parent->ipc_ns);
+        child.ipc_ns = parent->ipc_ns;
+    }
 }
 
 void detach(sched::Task& task) {
@@ -473,6 +478,10 @@ void detach(sched::Task& task) {
     if (task.uts_ns) {
         put_uts_ns(task.uts_ns);
         task.uts_ns = nullptr;
+    }
+    if (task.ipc_ns) {
+        ipc::put(task.ipc_ns);
+        task.ipc_ns = nullptr;
     }
     if (task.cgroup) {
         {

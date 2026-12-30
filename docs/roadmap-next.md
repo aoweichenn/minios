@@ -12,13 +12,13 @@
 
 **第二轮已通过回环、存储和进程实验。** [验收记录](services-storage-process.md)列出多核索引对照、调度实测、MiniFS 冷恢复和进程组测试。控制终端、动态加载与设备断电模型仍需单独实验。
 
-**第三轮进展见 [逐项验收记录](next-progress.md)。** 相对路径/权限（含补充组）/符号链接、文件映射、动态 ELF 与最小 `/lib`、PTY 控制终端与作业控制、实时信号队列、IPv6 回环/UDP 连接、SQLite WAL/多进程记录锁、非零 `stat`/`statx` 时间戳与 `utimensat`、外部 IPv6 NDP 与离线 DNS/UDP、8 MiB 稀疏映射、trace 三模式、固定到达速率尾延迟与 32 连接慢读者、存储写入乱序/扇区撕裂模型、来宾内 TinyCC 编译并运行 C 程序已纳入回归；外部 IPv6 TCP/SLAAC/公网 DNS、ACL/capabilities/用户命名空间、SQLite 真实掉电压力和 C++20 自举仍是明确的剩余边界。
+**第三轮进展见 [逐项验收记录](next-progress.md)。** 相对路径/权限（含补充组）/符号链接、文件映射、动态 ELF 与最小 `/lib`、PTY 控制终端与作业控制、实时信号队列、IPv6 回环/UDP 连接、SQLite WAL/多进程记录锁、非零 `stat`/`statx` 时间戳与 `utimensat`、进程 capabilities、外部 IPv6 NDP 与离线 DNS/UDP、8 MiB 稀疏映射、trace 三模式、固定到达速率尾延迟与 32 连接慢读者、存储写入乱序/扇区撕裂模型、来宾内 TinyCC 编译并运行 C 程序已纳入回归；外部 IPv6 TCP/SLAAC/公网 DNS、ACL/文件 capabilities/用户命名空间、SQLite 真实掉电压力和 C++20 自举仍是明确的剩余边界。
 
 ### 从哪里出发
 
 | 已有的基础 | 下一步要跨过的边界 |
 | --- | --- |
-| [Linux 对照框架](linux-abi.md)（当前 36 个用例），包括信号、孤儿托管、作业组、多线程执行新程序、动态加载、SQLite WAL/多进程记录锁、外部 IPv6 NDP/DNS/UDP 和来宾内 TinyCC 编译 | 外部 IPv6 TCP/SLAAC/公网 DNS、ACL/capabilities/用户命名空间、真实掉电压力和 C++20 自举。 |
+| [Linux 对照框架](linux-abi.md)（当前 37 个用例），包括信号、孤儿托管、作业组、多线程执行新程序、动态加载、SQLite WAL/多进程记录锁、外部 IPv6 NDP/DNS/UDP 和来宾内 TinyCC 编译 | 外部 IPv6 TCP/SLAAC/公网 DNS、ACL/文件 capabilities/用户命名空间、真实掉电压力和 C++20 自举。 |
 | 用户态 epoll、IPv4 套接字与 HTTP 回环服务，外部 IPv6 NDP/ICMPv6/UDP 与离线 DNS peer，套接字索引支持编译期切换，32 条快连接加慢读者尾延迟已采样 | 外部 IPv6 TCP/SLAAC/公网路由与真实外网 DNS、外部网络环境。 |
 | tmpfs 和 MiniFS 同文件系统改名已通过并发读取、[MiniFS 冷恢复](services-storage-process.md)与乱序/撕裂写回模型实验 | 真实设备缓存和介质故障、跨文件系统原子保证。 |
 | 具备多核调度、缺页处理、内存回收、部分容器隔离和计费 | 已分别保留 1/4/8 核 `test-scale`、调度让出分布、尾延迟和容器配额自检；真机扩展性和更多隔离负载仍需独立测量。 |

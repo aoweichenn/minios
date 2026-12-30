@@ -873,6 +873,9 @@ static bool publish_child(Task* child) {
                 process.umask = parent->umask;
                 process.group_count = parent->group_count;
                 memcpy(process.groups, parent->groups, sizeof(process.groups));
+                process.cap_inheritable = parent->cap_inheritable;
+                process.cap_permitted = parent->cap_permitted;
+                process.cap_effective = parent->cap_effective;
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));

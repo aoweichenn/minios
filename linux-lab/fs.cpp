@@ -393,6 +393,43 @@ int32_t permissions() {
     }
     return report("permissions-ok\n");
 }
+struct LabCapHeader {
+    uint32_t version;
+    int32_t pid;
+};
+
+struct LabCapData {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+};
+static_assert(sizeof(LabCapHeader) == 8);
+static_assert(sizeof(LabCapData) == 12);
+
+constexpr uint32_t MINIOS_LAB_FS_CAP_VERSION = 0x20080522U;
+constexpr uint32_t MINIOS_LAB_FS_CAP_CHOWN = 1U << 0;
+constexpr uint32_t MINIOS_LAB_FS_CAP_DAC_OVERRIDE = 1U << 1;
+constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
+constexpr uint32_t MINIOS_LAB_FS_CAP_SETGID = 1U << 6;
+constexpr uint32_t MINIOS_LAB_FS_CAP_SETUID = 1U << 7;
+
+bool get_capabilities(LabCapData data[2]) {
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
+    data[0] = {};
+    data[1] = {};
+    return syscall(SYS_capget, &header, data) == 0;
+}
+
+bool set_effective_capabilities(uint32_t effective_low) {
+    LabCapData current[2]{};
+    if (!get_capabilities(current)) {
+        return false;
+    }
+    current[0].effective = effective_low;
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
+    return syscall(SYS_capset, &header, current) == 0;
+}
+
 struct LabStatxTimestamp {
     int64_t seconds;
     uint32_t nanoseconds;
@@ -545,6 +582,93 @@ int32_t timestamps() {
     unlink(MINIOS_LAB_FS_TIME_PATH);
     return report("timestamps-ok\n");
 }
+int32_t capabilities() {
+    constexpr char MINIOS_LAB_FS_CAP_PATH[] = "/tmp/abi/fs-capabilities";
+    constexpr uint32_t MINIOS_LAB_FS_CAP_OWNER = 1000;
+    LabCapData caps[2]{};
+    if (!get_capabilities(caps)) {
+        return 1;
+    }
+    const auto required = MINIOS_LAB_FS_CAP_CHOWN | MINIOS_LAB_FS_CAP_DAC_OVERRIDE | MINIOS_LAB_FS_CAP_FOWNER |
+                          MINIOS_LAB_FS_CAP_SETGID | MINIOS_LAB_FS_CAP_SETUID;
+    if ((caps[0].effective & required) != required || (caps[0].permitted & required) != required) {
+        return 2;
+    }
+    unlink(MINIOS_LAB_FS_CAP_PATH);
+    auto fd = open(MINIOS_LAB_FS_CAP_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0 || !write_text(fd, "cap")) {
+        return 3;
+    }
+    close(fd);
+    if (chown(MINIOS_LAB_FS_CAP_PATH, MINIOS_LAB_FS_CAP_OWNER, MINIOS_LAB_FS_CAP_OWNER) != 0) {
+        return 4;
+    }
+    const auto low_effective = caps[0].effective;
+    if (!set_effective_capabilities(low_effective & ~MINIOS_LAB_FS_CAP_DAC_OVERRIDE)) {
+        return 5;
+    }
+    if (open(MINIOS_LAB_FS_CAP_PATH, O_WRONLY) != -1 || errno != EACCES) {
+        return 6;
+    }
+    if (!set_effective_capabilities(low_effective)) {
+        return 7;
+    }
+    fd = open(MINIOS_LAB_FS_CAP_PATH, O_RDONLY);
+    if (fd < 0) {
+        return 8;
+    }
+    close(fd);
+    if (!set_effective_capabilities(low_effective & ~MINIOS_LAB_FS_CAP_CHOWN)) {
+        return 9;
+    }
+    if (chown(MINIOS_LAB_FS_CAP_PATH, 0, 0) != -1 || errno != EPERM) {
+        return 10;
+    }
+    if (!set_effective_capabilities(low_effective)) {
+        return 11;
+    }
+    if (chown(MINIOS_LAB_FS_CAP_PATH, 0, 0) != 0) {
+        return 12;
+    }
+    if (chown(MINIOS_LAB_FS_CAP_PATH, MINIOS_LAB_FS_CAP_OWNER, MINIOS_LAB_FS_CAP_OWNER) != 0) {
+        return 24;
+    }
+    if (!set_effective_capabilities(low_effective & ~MINIOS_LAB_FS_CAP_FOWNER)) {
+        return 13;
+    }
+    if (chmod(MINIOS_LAB_FS_CAP_PATH, 0644) != -1 || errno != EPERM) {
+        return 14;
+    }
+    if (!set_effective_capabilities(low_effective)) {
+        return 15;
+    }
+    if (chmod(MINIOS_LAB_FS_CAP_PATH, 0644) != 0) {
+        return 16;
+    }
+    if (!set_effective_capabilities(low_effective & ~MINIOS_LAB_FS_CAP_SETUID)) {
+        return 17;
+    }
+    if (setuid(MINIOS_LAB_FS_CAP_OWNER) != -1 || errno != EPERM) {
+        return 18;
+    }
+    if (!set_effective_capabilities(low_effective)) {
+        return 19;
+    }
+    if (!set_effective_capabilities(low_effective & ~MINIOS_LAB_FS_CAP_SETGID)) {
+        return 20;
+    }
+    if (setgid(MINIOS_LAB_FS_CAP_OWNER) != -1 || errno != EPERM) {
+        return 21;
+    }
+    if (!set_effective_capabilities(low_effective)) {
+        return 22;
+    }
+    if (!get_capabilities(caps) || (caps[0].effective & required) != required) {
+        return 23;
+    }
+    unlink(MINIOS_LAB_FS_CAP_PATH);
+    return report("capabilities-ok\n");
+}
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
@@ -562,6 +686,9 @@ int32_t run(int32_t argc, char** argv) {
     }
     if (!strcmp(argv[1], "timestamps")) {
         return timestamps();
+    }
+    if (!strcmp(argv[1], "capabilities")) {
+        return capabilities();
     }
     return -1;
 }

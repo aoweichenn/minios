@@ -56,9 +56,21 @@ bool group_matches(const Credentials& credentials, u32 gid) {
     return false;
 }
 
-bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Credentials& credentials) {
-    if (credentials.euid == 0) {
+bool capability_allowed(const Credentials& credentials, u64 capability) {
+    if (!credentials.process) {
         return true;
+    }
+    return (credentials.process->cap_effective & capability) != 0;
+}
+
+bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Credentials& credentials) {
+    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_OVERRIDE)) {
+        return true;
+    }
+    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_READ_SEARCH)) {
+        if ((permission_mask & MINIOS_FS_PERMISSION_WRITE_MASK) == 0) {
+            return true;
+        }
     }
     auto shift = MINIOS_FS_PERMISSION_OTHER_SHIFT;
     if (inode.uid == credentials.euid) {
@@ -125,7 +137,7 @@ bool change_mode(Inode* inode, u32 mode) {
         return false;
     }
     const auto credentials = current_credentials();
-    if (credentials.euid != 0 && inode->uid != credentials.euid) {
+    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) && inode->uid != credentials.euid) {
         return false;
     }
     const auto next_mode = mode & MINIOS_FS_PERMISSION_MODE_MASK;
@@ -145,7 +157,7 @@ bool change_owner(Inode* inode, u32 uid, u32 gid) {
         return false;
     }
     const auto credentials = current_credentials();
-    if (credentials.euid != 0) {
+    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_CHOWN)) {
         if (uid != inode->uid || gid != inode->gid) {
             return false;
         }

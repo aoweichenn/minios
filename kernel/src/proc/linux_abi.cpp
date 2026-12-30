@@ -53,6 +53,11 @@ constexpr u64 MINIOS_PROC_LINUX_SETGROUPS_NUMBER = 159;
 constexpr u64 MINIOS_PROC_LINUX_UMASK_NUMBER = 166;
 constexpr u64 MINIOS_PROC_LINUX_STATX_NUMBER = 291;
 constexpr u64 MINIOS_PROC_LINUX_UTIMENSAT_NUMBER = 88;
+constexpr u64 MINIOS_PROC_LINUX_CAPGET_NUMBER = 90;
+constexpr u64 MINIOS_PROC_LINUX_CAPSET_NUMBER = 91;
+constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_1 = 0x19980330U;
+constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_2 = 0x20071026U;
+constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_3 = 0x20080522U;
 constexpr i64 MINIOS_PROC_LINUX_UTIME_NOW_VALUE = 0x3fffffff;
 constexpr i64 MINIOS_PROC_LINUX_UTIME_OMIT_VALUE = 0x3ffffffe;
 constexpr u64 MINIOS_PROC_LINUX_RENAMEAT2_NUMBER = 276;
@@ -555,6 +560,8 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
+bool has_capability(const sched::Process& process, u64 capability);
+
 i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_address, u64 flags) {
     if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -576,7 +583,7 @@ i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_a
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (task.process->euid != 0 && task.process->euid != inode->uid) {
+    if (!has_capability(*task.process, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) && task.process->euid != inode->uid) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto now = fs::current_time_ns();
@@ -909,24 +916,140 @@ i64 umask_call(sched::Task& task, u64 mask) {
     return previous;
 }
 
+struct CapabilityUserHeader {
+    u32 version;
+    i32 pid;
+};
+struct CapabilityUserData {
+    u32 effective;
+    u32 permitted;
+    u32 inheritable;
+};
+
+bool has_capability(const sched::Process& process, u64 capability) {
+    return (process.cap_effective & capability) != 0;
+}
+
+void clear_capabilities(sched::Process& process) {
+    process.cap_inheritable = 0;
+    process.cap_permitted = 0;
+    process.cap_effective = 0;
+}
+
+void sync_capabilities_after_uid(sched::Process& process) {
+    if (process.euid != 0) {
+        clear_capabilities(process);
+    }
+}
+
+i64 capget_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address) {
+    if (!header_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    CapabilityUserHeader header{};
+    if (!copy_from_user(&header, header_address, sizeof(header))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    usize entries = 0;
+    if (header.version == MINIOS_PROC_LINUX_CAP_VERSION_1) {
+        entries = 1;
+    } else if (header.version == MINIOS_PROC_LINUX_CAP_VERSION_2 || header.version == MINIOS_PROC_LINUX_CAP_VERSION_3) {
+        entries = 2;
+    } else {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (header.pid != 0 && header.pid != static_cast<i32>(task.group_leader().visible_pid())) {
+        return MINIOS_PROC_LINUX_ESRCH_CODE;
+    }
+    const auto& process = *task.process;
+    CapabilityUserData data[2]{};
+    data[0].effective = static_cast<u32>(process.cap_effective);
+    data[0].permitted = static_cast<u32>(process.cap_permitted);
+    data[0].inheritable = static_cast<u32>(process.cap_inheritable);
+    data[1].effective = static_cast<u32>(process.cap_effective >> 32);
+    data[1].permitted = static_cast<u32>(process.cap_permitted >> 32);
+    data[1].inheritable = static_cast<u32>(process.cap_inheritable >> 32);
+    if (!data_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return copy_to_user(data_address, data, entries * sizeof(CapabilityUserData)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address) {
+    if (!header_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    CapabilityUserHeader header{};
+    if (!copy_from_user(&header, header_address, sizeof(header))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (header.pid != 0) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    usize entries = 0;
+    if (header.version == MINIOS_PROC_LINUX_CAP_VERSION_1) {
+        entries = 1;
+    } else if (header.version == MINIOS_PROC_LINUX_CAP_VERSION_2 || header.version == MINIOS_PROC_LINUX_CAP_VERSION_3) {
+        entries = 2;
+    } else {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!data_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    CapabilityUserData data[2]{};
+    if (!copy_from_user(data, data_address, entries * sizeof(CapabilityUserData))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    u64 effective = data[0].effective;
+    u64 permitted = data[0].permitted;
+    u64 inheritable = data[0].inheritable;
+    if (entries == 2) {
+        effective |= static_cast<u64>(data[1].effective) << 32;
+        permitted |= static_cast<u64>(data[1].permitted) << 32;
+        inheritable |= static_cast<u64>(data[1].inheritable) << 32;
+    }
+    effective &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    permitted &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    inheritable &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    auto& process = *task.process;
+    const auto old_permitted = process.cap_permitted;
+    const auto old_inheritable = process.cap_inheritable;
+    if (effective & ~permitted) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (permitted & ~(old_permitted | old_inheritable)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (inheritable & ~(old_permitted | old_inheritable)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    process.cap_effective = effective;
+    process.cap_permitted = permitted;
+    process.cap_inheritable = inheritable;
+    return 0;
+}
+
 i64 set_uid_call(sched::Task& task, u32 id) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (id != process.uid && id != process.euid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.euid = id;
+        sync_capabilities_after_uid(process);
         return 0;
     }
     process.uid = id;
     process.euid = id;
     process.suid = id;
+    sync_capabilities_after_uid(process);
     return 0;
 }
 
 i64 set_gid_call(sched::Task& task, u32 id) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (id != process.gid && id != process.egid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -945,7 +1068,7 @@ bool valid_id(u32 id, u32 a, u32 b, u32 c) {
 
 i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -960,12 +1083,13 @@ i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
         process.euid = euid;
         process.suid = euid;
     }
+    sync_capabilities_after_uid(process);
     return 0;
 }
 
 i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -985,7 +1109,7 @@ i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
 
 i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -1005,12 +1129,13 @@ i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     if (suid != UINT32_MAX) {
         process.suid = suid;
     }
+    sync_capabilities_after_uid(process);
     return 0;
 }
 
 i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -1054,7 +1179,7 @@ i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
 
 i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
     auto& process = *task.process;
-    if (process.euid != 0) {
+    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     if (size > sched::MINIOS_PROC_CRED_GROUP_LIMIT) {
@@ -1693,6 +1818,12 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
             return stat_at(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_CAPGET_NUMBER: {
+            return task->process ? capget_call(*task, a, b) : MINIOS_PROC_LINUX_ESRCH_CODE;
+        }
+        case MINIOS_PROC_LINUX_CAPSET_NUMBER: {
+            return task->process ? capset_call(*task, a, b) : MINIOS_PROC_LINUX_ESRCH_CODE;
         }
         case MINIOS_PROC_LINUX_UTIMENSAT_NUMBER: {
             return utimensat_call(*task, static_cast<i32>(a), b, c, d);

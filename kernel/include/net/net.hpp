@@ -37,6 +37,10 @@ inline bool ipv6_addr_is_zero(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) 
     return true;
 }
 
+inline bool ipv6_addr_is_multicast(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    return addr[0] == 0xFF;
+}
+
 inline bool ipv6_addr_is_loopback(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
     for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1; ++i) {
         if (addr[i]) {
@@ -112,7 +116,7 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
 // IPv6 回环 ::1 构建 IPv6 首部后同步送入本机套接字层。
 bool ipv6_send_loopback(u8 proto, SkBuff* skb);
 // 外部 IPv6 使用静态本地地址 fd00::1/64、RA/SLAAC 动态前缀地址和 NDP 邻居解析。
-bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb);
+bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb, u8 hop_limit = 0);
 void ipv6_local_address(u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
 // 根据目的地址选择静态地址或 RA/SLAAC 学到的前缀地址；未知前缀回退静态地址。
 void ipv6_source_address(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
@@ -166,6 +170,31 @@ enum class SocketError : u8 {
 // 调用者持有套接字文件。读错误会原子清空记录，选项操作不分配内存。
 [[nodiscard]] SocketError take_socket_error(fs::File& file);
 void set_reuse_address(fs::File& file, bool enabled);
+constexpr usize MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT = 8;
+constexpr u8 MINIOS_NET_IPV6_MULTICAST_DEFAULT_HOPS = 1;
+constexpr u32 MINIOS_NET_SOCKET_IFINDEX_LOOPBACK = 1;
+constexpr u32 MINIOS_NET_SOCKET_IFINDEX_ETHERNET = 2;
+enum class MulticastOptionResult : u8 {
+    MINIOS_NET_MULTICAST_RESULT_OK,
+    MINIOS_NET_MULTICAST_RESULT_INVALID,
+    MINIOS_NET_MULTICAST_RESULT_NO_DEVICE,
+    MINIOS_NET_MULTICAST_RESULT_ADDRESS_IN_USE,
+    MINIOS_NET_MULTICAST_RESULT_ADDRESS_NOT_AVAILABLE,
+    MINIOS_NET_MULTICAST_RESULT_RESOURCE,
+    MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED
+};
+enum class Ipv6MulticastOption : u8 {
+    MINIOS_NET_IPV6_MULTICAST_OPTION_INTERFACE,
+    MINIOS_NET_IPV6_MULTICAST_OPTION_HOPS,
+    MINIOS_NET_IPV6_MULTICAST_OPTION_LOOP
+};
+// 仅支持单外部接口；ifindex 0/1/2 分别表示默认、lo 与 eth0，成员按组记录。
+MulticastOptionResult join_ipv6_multicast(fs::File& file, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                                          u32 ifindex);
+MulticastOptionResult leave_ipv6_multicast(fs::File& file, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                                           u32 ifindex);
+bool set_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32 value);
+bool get_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32& value);
 
 struct SocketInfo {
     i32 type;

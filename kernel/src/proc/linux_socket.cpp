@@ -24,6 +24,7 @@ constexpr u64 MINIOS_PROC_LINUX_GETSOCKOPT_NUMBER = 209;
 constexpr i64 MINIOS_PROC_SOCKET_EINTR_CODE = -4;
 constexpr i64 MINIOS_PROC_SOCKET_EAGAIN_CODE = -11;
 constexpr i64 MINIOS_PROC_SOCKET_EPIPE_CODE = -32;
+constexpr i64 MINIOS_PROC_SOCKET_ENODEV_CODE = -19;
 constexpr i64 MINIOS_PROC_SOCKET_ENOTSOCK_CODE = -88;
 constexpr i64 MINIOS_PROC_SOCKET_EDESTADDRREQ_CODE = -89;
 constexpr i64 MINIOS_PROC_SOCKET_EMSGSIZE_CODE = -90;
@@ -55,6 +56,13 @@ constexpr u64 MINIOS_PROC_SOCKET_ERROR_OPTION = 4;
 constexpr u64 MINIOS_PROC_SOCKET_CONNECT_TICKS = 500;
 constexpr u64 MINIOS_PROC_SOCKET_TYPE_OPTION = 3;
 constexpr u64 MINIOS_PROC_SOCKET_LISTEN_OPTION = 30;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL = 41;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_MULTICAST_IF_OPTION = 17;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_MULTICAST_HOPS_OPTION = 18;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_MULTICAST_LOOP_OPTION = 19;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_JOIN_GROUP_OPTION = 20;
+constexpr u64 MINIOS_PROC_SOCKET_IPV6_LEAVE_GROUP_OPTION = 21;
+constexpr usize MINIOS_PROC_SOCKET_IPV6_MREQ_BYTES = 20;
 constexpr u64 MINIOS_PROC_SOCKET_SHUT_BOTH = 2;
 constexpr u64 MINIOS_PROC_SOCKET_SHUT_WRITE = 1;
 constexpr usize MINIOS_PROC_SOCKET_DATAGRAM_BYTES = 1472;  // 1500 字节 MTU 扣除 IPv4 和 UDP 首部。
@@ -73,6 +81,58 @@ struct Address6 {
     u32 scope_id;
 };
 static_assert(sizeof(Address6) == MINIOS_PROC_SOCKET_ADDRESS6_BYTES);
+struct Ipv6MulticastRequest {
+    u8 group[net::MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+    u32 ifindex;
+};
+static_assert(sizeof(Ipv6MulticastRequest) == MINIOS_PROC_SOCKET_IPV6_MREQ_BYTES);
+
+i64 multicast_result_code(net::MulticastOptionResult result) {
+    switch (result) {
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK: {
+            return 0;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_INVALID: {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_NO_DEVICE: {
+            return MINIOS_PROC_SOCKET_ENODEV_CODE;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_IN_USE: {
+            return MINIOS_PROC_SOCKET_EADDRINUSE_CODE;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_NOT_AVAILABLE: {
+            return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_RESOURCE: {
+            return MINIOS_PROC_SOCKET_ENOBUFS_CODE;
+        }
+        case net::MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED: {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+    }
+    return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+}
+
+bool ipv6_multicast_option(u64 option, net::Ipv6MulticastOption& mapped) {
+    switch (option) {
+        case MINIOS_PROC_SOCKET_IPV6_MULTICAST_IF_OPTION: {
+            mapped = net::Ipv6MulticastOption::MINIOS_NET_IPV6_MULTICAST_OPTION_INTERFACE;
+            return true;
+        }
+        case MINIOS_PROC_SOCKET_IPV6_MULTICAST_HOPS_OPTION: {
+            mapped = net::Ipv6MulticastOption::MINIOS_NET_IPV6_MULTICAST_OPTION_HOPS;
+            return true;
+        }
+        case MINIOS_PROC_SOCKET_IPV6_MULTICAST_LOOP_OPTION: {
+            mapped = net::Ipv6MulticastOption::MINIOS_NET_IPV6_MULTICAST_OPTION_LOOP;
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
 
 i64 address_in(vaddr_t src, u32 len, net::SockAddr& result) {
     if (len < sizeof(u16) || len > 128) {
@@ -362,7 +422,41 @@ i64 get_name(fs::File& file, vaddr_t dst, vaddr_t len, bool peer) {
     return out.store(peer ? info.peer : info.local);
 }
 
+i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
+    if (option == MINIOS_PROC_SOCKET_IPV6_JOIN_GROUP_OPTION || option == MINIOS_PROC_SOCKET_IPV6_LEAVE_GROUP_OPTION) {
+        if (len < sizeof(Ipv6MulticastRequest)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        Ipv6MulticastRequest request{};
+        if (!syscall::copy_from_user(&request, src, sizeof(request))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (option == MINIOS_PROC_SOCKET_IPV6_JOIN_GROUP_OPTION) {
+            return multicast_result_code(net::join_ipv6_multicast(file, request.group, request.ifindex));
+        }
+        return multicast_result_code(net::leave_ipv6_multicast(file, request.group, request.ifindex));
+    }
+    net::Ipv6MulticastOption mapped{};
+    if (!ipv6_multicast_option(option, mapped)) {
+        return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+    }
+    if (len < sizeof(i32)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    i32 value = 0;
+    if (!syscall::copy_from_user(&value, src, sizeof(value))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (value < 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    return net::set_ipv6_multicast_option(file, mapped, static_cast<u32>(value)) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
 i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
+    if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
+        return set_ipv6_option(file, option, src, len);
+    }
     if (level != MINIOS_PROC_SOCKET_OPTION_LEVEL || option != MINIOS_PROC_SOCKET_REUSE_OPTION) {
         return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
     }
@@ -379,30 +473,41 @@ i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
 }
 
 i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) {
-    if (level != MINIOS_PROC_SOCKET_OPTION_LEVEL) {
-        return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
-    }
-    const auto info = net::socket_info(file);
     i32 value = 0;
-    switch (option) {
-        case MINIOS_PROC_SOCKET_REUSE_OPTION: {
-            value = info.reuse;
-            break;
-        }
-        case MINIOS_PROC_SOCKET_ERROR_OPTION: {
-            break;
-        }
-        case MINIOS_PROC_SOCKET_TYPE_OPTION: {
-            value = info.type;
-            break;
-        }
-        case MINIOS_PROC_SOCKET_LISTEN_OPTION: {
-            value = info.listening;
-            break;
-        }
-        default: {
+    if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
+        net::Ipv6MulticastOption mapped{};
+        if (!ipv6_multicast_option(option, mapped)) {
             return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
         }
+        u32 stored = 0;
+        if (!net::get_ipv6_multicast_option(file, mapped, stored)) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        value = static_cast<i32>(stored);
+    } else if (level == MINIOS_PROC_SOCKET_OPTION_LEVEL) {
+        const auto info = net::socket_info(file);
+        switch (option) {
+            case MINIOS_PROC_SOCKET_REUSE_OPTION: {
+                value = info.reuse;
+                break;
+            }
+            case MINIOS_PROC_SOCKET_ERROR_OPTION: {
+                break;
+            }
+            case MINIOS_PROC_SOCKET_TYPE_OPTION: {
+                value = info.type;
+                break;
+            }
+            case MINIOS_PROC_SOCKET_LISTEN_OPTION: {
+                value = info.listening;
+                break;
+            }
+            default: {
+                return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+            }
+        }
+    } else {
+        return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
     }
     i32 size = 0;
     const auto loaded = syscall::copy_from_user(&size, len, sizeof(size));

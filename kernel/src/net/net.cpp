@@ -1053,7 +1053,7 @@ void ipv6_input(SkBuff* skb) {
     memcpy(skb->src_ip6, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(skb->dst_ip6, destination, MINIOS_NET_IPV6_ADDR_BYTES);
     if (next == MINIOS_NET_IP_UDP_PROTOCOL) {
-        if (!ipv6_local_address_matches(destination)) {
+        if (!ipv6_local_address_matches(destination) && !ipv6_addr_is_multicast(destination)) {
             SkBuff::free(skb);
             return;
         }
@@ -1535,7 +1535,7 @@ bool ipv6_local_address_matches(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]
     return false;
 }
 
-bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb) {
+bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb, u8 hop_limit) {
     if (!skb) {
         return false;
     }
@@ -1549,12 +1549,15 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
     }
     u8 source[MINIOS_NET_IPV6_ADDR_BYTES];
     ipv6_source_address(dst, source);
-    u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES];
-    if (ipv6_prefix_on_link(dst)) {
-        memcpy(next_hop, dst, MINIOS_NET_IPV6_ADDR_BYTES);
-    } else {
-        if (!ipv6_default_router(next_hop)) {
-            memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+    const bool multicast = ipv6_addr_is_multicast(dst);
+    u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    if (!multicast) {
+        if (ipv6_prefix_on_link(dst)) {
+            memcpy(next_hop, dst, MINIOS_NET_IPV6_ADDR_BYTES);
+        } else {
+            if (!ipv6_default_router(next_hop)) {
+                memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+            }
         }
     }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
@@ -1565,10 +1568,18 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
     ip->version_flow = htonl(0x60000000U);
     ip->payload_len = htons(static_cast<u16>(skb->len() - sizeof(Ipv6Hdr)));
     ip->next_header = proto;
-    ip->hop_limit =
-        proto == MINIOS_NET_IPV6_ICMP_PROTOCOL ? MINIOS_NET_IPV6_NDP_HOP_LIMIT : MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT;
+    if (hop_limit) {
+        ip->hop_limit = hop_limit;
+    } else {
+        ip->hop_limit =
+            proto == MINIOS_NET_IPV6_ICMP_PROTOCOL ? MINIOS_NET_IPV6_NDP_HOP_LIMIT : MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT;
+    }
     memcpy(ip->src, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(ip->dst, dst, MINIOS_NET_IPV6_ADDR_BYTES);
+    if (multicast) {
+        const u8 multicast_mac[6] = {0x33, 0x33, dst[12], dst[13], dst[14], dst[15]};
+        return emit_ipv6(skb, multicast_mac);
+    }
     u8 mac[6]{};
     bool resolved = false;
     bool queued = false;

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -423,6 +424,233 @@ int32_t fragments() {
     return 0;
 }
 
+int32_t multicast() {
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_UNICAST[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    constexpr uint16_t MINIOS_LAB_IPV6_MCAST_LOCAL_PORT = 54546;
+    constexpr uint16_t MINIOS_LAB_IPV6_MCAST_ECHO_PORT = 54545;
+    constexpr int32_t MINIOS_LAB_IPV6_MCAST_WAIT_MS = 500;
+    constexpr int32_t MINIOS_LAB_IPV6_MCAST_DROP_MS = 200;
+    constexpr uint32_t MINIOS_LAB_IPV6_MCAST_DEFAULT_IFINDEX = 2;
+    constexpr uint32_t MINIOS_LAB_IPV6_MCAST_BAD_IFINDEX = 99;
+    auto ifindex = if_nametoindex("eth0");
+    if (!ifindex) {
+        ifindex = MINIOS_LAB_IPV6_MCAST_DEFAULT_IFINDEX;
+    }
+    const auto rx = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (rx < 0) {
+        return 1;
+    }
+    int32_t loop = -1;
+    socklen_t optlen = sizeof(loop);
+    if (getsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, &optlen) != 0 || loop != 1) {
+        close(rx);
+        return 2;
+    }
+    loop = 0;
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop)) != 0) {
+        close(rx);
+        return 3;
+    }
+    optlen = sizeof(loop);
+    if (getsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, &optlen) != 0 || loop != 0) {
+        close(rx);
+        return 4;
+    }
+    loop = 1;
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop)) != 0) {
+        close(rx);
+        return 5;
+    }
+    int32_t hops = -1;
+    optlen = sizeof(hops);
+    if (getsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, &optlen) != 0 || hops != 1) {
+        close(rx);
+        return 6;
+    }
+    hops = 2;
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops)) != 0) {
+        close(rx);
+        return 7;
+    }
+    optlen = sizeof(hops);
+    if (getsockopt(rx, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, &optlen) != 0 || hops != 2) {
+        close(rx);
+        return 8;
+    }
+    ipv6_mreq join{};
+    memcpy(&join.ipv6mr_multiaddr, MINIOS_LAB_IPV6_MCAST_GROUP, 16);
+    join.ipv6mr_interface = ifindex;
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &join, sizeof(join)) != 0) {
+        close(rx);
+        return 9;
+    }
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &join, sizeof(join)) != -1 || errno != EADDRINUSE) {
+        close(rx);
+        return 10;
+    }
+    auto invalid = join;
+    memcpy(&invalid.ipv6mr_multiaddr, MINIOS_LAB_IPV6_MCAST_UNICAST, 16);
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &invalid, sizeof(invalid)) != -1 || errno != EINVAL) {
+        close(rx);
+        return 11;
+    }
+    invalid = join;
+    invalid.ipv6mr_interface = MINIOS_LAB_IPV6_MCAST_BAD_IFINDEX;
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &invalid, sizeof(invalid)) != -1 || errno != ENODEV) {
+        close(rx);
+        return 12;
+    }
+    sockaddr_in6 rx_addr{};
+    rx_addr.sin6_family = AF_INET6;
+    rx_addr.sin6_port = htons(MINIOS_LAB_IPV6_MCAST_LOCAL_PORT);
+    rx_addr.sin6_addr = in6addr_any;
+    if (bind(rx, reinterpret_cast<sockaddr*>(&rx_addr), sizeof(rx_addr)) != 0) {
+        close(rx);
+        return 13;
+    }
+    const auto tx = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (tx < 0) {
+        close(rx);
+        return 14;
+    }
+    const auto interface_index = static_cast<uint32_t>(ifindex);
+    if (setsockopt(tx, IPPROTO_IPV6, IPV6_MULTICAST_IF, &interface_index, sizeof(interface_index)) != 0) {
+        close(tx);
+        close(rx);
+        return 15;
+    }
+    sockaddr_in6 group{};
+    group.sin6_family = AF_INET6;
+    group.sin6_port = htons(MINIOS_LAB_IPV6_MCAST_LOCAL_PORT);
+    memcpy(&group.sin6_addr, MINIOS_LAB_IPV6_MCAST_GROUP, 16);
+    constexpr char MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD[] = "local-mcast";
+    if (sendto(tx, MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD, sizeof(MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&group),
+               sizeof(group)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD) - 1)) {
+        close(tx);
+        close(rx);
+        return 16;
+    }
+    uint8_t reply[64]{};
+    ssize_t received = 0;
+    if (!wait_receive(rx, reply, sizeof(reply), MINIOS_LAB_IPV6_MCAST_WAIT_MS, received)) {
+        close(tx);
+        close(rx);
+        return 17;
+    }
+    if (received != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD) - 1)) {
+        close(tx);
+        close(rx);
+        return 18;
+    }
+    if (memcmp(reply, MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(tx);
+        close(rx);
+        return 18;
+    }
+    if (setsockopt(rx, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &join, sizeof(join)) != 0) {
+        close(tx);
+        close(rx);
+        return 31;
+    }
+    const auto echo_rx = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (echo_rx < 0) {
+        close(tx);
+        close(rx);
+        return 19;
+    }
+    if (setsockopt(echo_rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &join, sizeof(join)) != 0) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 20;
+    }
+    sockaddr_in6 echo_addr{};
+    echo_addr.sin6_family = AF_INET6;
+    echo_addr.sin6_port = htons(MINIOS_LAB_IPV6_MCAST_ECHO_PORT);
+    echo_addr.sin6_addr = in6addr_any;
+    if (bind(echo_rx, reinterpret_cast<sockaddr*>(&echo_addr), sizeof(echo_addr)) != 0) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 21;
+    }
+    loop = 0;
+    if (setsockopt(tx, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop)) != 0) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 22;
+    }
+    group.sin6_port = htons(MINIOS_LAB_IPV6_MCAST_ECHO_PORT);
+    constexpr char MINIOS_LAB_IPV6_MCAST_REQUEST[] = "mcast-req";
+    if (sendto(tx, MINIOS_LAB_IPV6_MCAST_REQUEST, sizeof(MINIOS_LAB_IPV6_MCAST_REQUEST) - 1, 0,
+               reinterpret_cast<sockaddr*>(&group),
+               sizeof(group)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_REQUEST) - 1)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 23;
+    }
+    sockaddr_in6 source{};
+    if (!wait_receive_from(echo_rx, reply, sizeof(reply), MINIOS_LAB_IPV6_MCAST_WAIT_MS, received, source)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 24;
+    }
+    constexpr char MINIOS_LAB_IPV6_MCAST_RESPONSE[] = "mcast-echo";
+    if (received != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_RESPONSE) - 1)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 25;
+    }
+    if (memcmp(reply, MINIOS_LAB_IPV6_MCAST_RESPONSE, static_cast<size_t>(received)) != 0) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 25;
+    }
+    if (source.sin6_family != AF_INET6 || source.sin6_port != htons(MINIOS_LAB_IPV6_MCAST_ECHO_PORT)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 26;
+    }
+    if (setsockopt(echo_rx, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &join, sizeof(join)) != 0) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 27;
+    }
+    if (setsockopt(echo_rx, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &join, sizeof(join)) != -1 || errno != EADDRNOTAVAIL) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 28;
+    }
+    if (sendto(tx, MINIOS_LAB_IPV6_MCAST_REQUEST, sizeof(MINIOS_LAB_IPV6_MCAST_REQUEST) - 1, 0,
+               reinterpret_cast<sockaddr*>(&group),
+               sizeof(group)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_REQUEST) - 1)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 29;
+    }
+    if (wait_receive(echo_rx, reply, sizeof(reply), MINIOS_LAB_IPV6_MCAST_DROP_MS, received)) {
+        close(echo_rx);
+        close(tx);
+        close(rx);
+        return 30;
+    }
+    close(echo_rx);
+    close(tx);
+    close(rx);
+    return 0;
+}
+
 int32_t slaac() {
     constexpr uint8_t MINIOS_LAB_IPV6_SLAAC_DNS_ADDR[] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53};
     constexpr uint8_t MINIOS_LAB_IPV6_SLAAC_ECHO_ADDR[] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
@@ -797,6 +1025,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto fragment_result = fragments();
     if (fragment_result) {
         return 50 + fragment_result;
+    }
+    const auto multicast_result = multicast();
+    if (multicast_result) {
+        return 120 + multicast_result;
     }
     const auto slaac_result = slaac();
     if (slaac_result) {

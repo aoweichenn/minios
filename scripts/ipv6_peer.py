@@ -31,6 +31,11 @@ MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD = b"ext-echo"
 MINIOS_IPV6_PEER_FRAGMENT_ECHO_PAYLOAD = b"fragmented-echo"
 MINIOS_IPV6_PEER_FRAGMENT_ID = 0x12345678
 MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES = 24
+MINIOS_IPV6_PEER_MULTICAST_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::1234")
+MINIOS_IPV6_PEER_MULTICAST_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x12, 0x34))
+MINIOS_IPV6_PEER_MULTICAST_PORT = 54545
+MINIOS_IPV6_PEER_MULTICAST_REQUEST = b"mcast-req"
+MINIOS_IPV6_PEER_MULTICAST_RESPONSE = b"mcast-echo"
 
 
 def checksum(data):
@@ -264,6 +269,12 @@ class Peer:
             return
         payload = body[8:ulen]
         if csum != 0 and ipv6_checksum(src, dst, 17, body[:ulen]) != 0:
+            return
+        if dst == MINIOS_IPV6_PEER_MULTICAST_GROUP and dport == MINIOS_IPV6_PEER_MULTICAST_PORT:
+            if payload == MINIOS_IPV6_PEER_MULTICAST_REQUEST:
+                self._send_udp6(MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_MULTICAST_GROUP,
+                                MINIOS_IPV6_PEER_MULTICAST_PORT, MINIOS_IPV6_PEER_MULTICAST_PORT,
+                                MINIOS_IPV6_PEER_MULTICAST_RESPONSE, MINIOS_IPV6_PEER_MULTICAST_MAC, addr)
             return
         if dst == MINIOS_IPV6_PEER_CONTROL_ADDR and dport == MINIOS_IPV6_PEER_CONTROL_PORT and payload == b"ra-short":
             self.aging_started = True

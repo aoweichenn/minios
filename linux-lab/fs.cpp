@@ -2859,6 +2859,29 @@ int32_t credential_child(int32_t argc, char** argv) {
         }
         return 0;
     }
+    if (!strcmp(mode, "no-new-privs-after") || !strcmp(mode, "no-new-privs-plain")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 1000, 1000)) {
+            return 40;
+        }
+        if (!credential_ids_match(gid, egid, sgid, 2000, 2000, 2000)) {
+            return 41;
+        }
+        if (!capability_sets_equal(caps, 0, 0, 0)) {
+            return 42;
+        }
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+            return 43;
+        }
+        int32_t pdeath = 0;
+        if (prctl(PR_GET_PDEATHSIG, &pdeath, 0, 0, 0) != 0) {
+            return 44;
+        }
+        const auto expected_pdeath = !strcmp(mode, "no-new-privs-plain") ? SIGUSR2 : 0;
+        if (pdeath != expected_pdeath) {
+            return 45;
+        }
+        return 0;
+    }
     if (!strcmp(mode, "noroot-after")) {
         if (!credential_ids_match(uid, euid, suid, 0, 0, 0)) {
             return 22;
@@ -2962,6 +2985,101 @@ int32_t run_exec_child(uint32_t uid, uint32_t gid, bool drop_ids, const char* mo
         const char* const env[] = {nullptr};
         execve(MINIOS_LAB_FS_CRED_EXEC_PATH, const_cast<char* const*>(args), const_cast<char* const*>(env));
         _exit(113);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return -1;
+    }
+    if (!WIFEXITED(status)) {
+        return -2;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t run_no_new_privs_exec(const char* path, const char* mode) {
+    const auto child = fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (!child) {
+        if (setgroups(0, nullptr) != 0) {
+            _exit(18);
+        }
+        if (setresgid(2000, 2000, 2000) != 0) {
+            _exit(19);
+        }
+        if (setresuid(1000, 1000, 1000) != 0) {
+            _exit(20);
+        }
+        if (prctl(PR_SET_PDEATHSIG, SIGUSR2, 0, 0, 0) != 0) {
+            _exit(21);
+        }
+        const char* const args[] = {path, "credchild", mode, nullptr};
+        const char* const env[] = {nullptr};
+        execve(path, const_cast<char* const*>(args), const_cast<char* const*>(env));
+        _exit(22);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return -1;
+    }
+    if (!WIFEXITED(status)) {
+        return -2;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t run_no_new_privs_worker() {
+    const auto child = fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (!child) {
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) != -1 || errno != EINVAL) {
+            _exit(2);
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 2, 0, 0, 0) != -1 || errno != EINVAL) {
+            _exit(3);
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 1, 0, 0) != -1 || errno != EINVAL) {
+            _exit(4);
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            _exit(5);
+        }
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+            _exit(6);
+        }
+        if (prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) != -1 || errno != EINVAL) {
+            _exit(7);
+        }
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+            _exit(8);
+        }
+        const auto inherited = fork();
+        if (inherited < 0) {
+            _exit(9);
+        }
+        if (!inherited) {
+            _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ? 0 : 10);
+        }
+        int32_t status = 0;
+        if (waitpid(inherited, &status, 0) != inherited) {
+            _exit(11);
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            _exit(12);
+        }
+        if (run_no_new_privs_exec(MINIOS_LAB_FS_CRED_EXEC_PATH, "no-new-privs-after") != 0) {
+            _exit(17);
+        }
+        if (run_no_new_privs_exec("/musl", "no-new-privs-plain") != 0) {
+            _exit(23);
+        }
+        _exit(0);
     }
     int32_t status = 0;
     if (waitpid(child, &status, 0) != child) {
@@ -3296,6 +3414,10 @@ int32_t securebits() {
     }
     if (run_exec_child(1000, 2000, true, "setuid-fcap") != 0) {
         return 23;
+    }
+    const auto no_new_privs_result = run_no_new_privs_worker();
+    if (no_new_privs_result != 0) {
+        return 100 + no_new_privs_result;
     }
     if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
         return 24;

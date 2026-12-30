@@ -288,23 +288,27 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     return 0;
 }
 
-void apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& identity,
-                             const fs::detail::FileCapabilities& capabilities) {
+bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& identity,
+                             const fs::detail::FileCapabilities& capabilities, bool no_new_privs) {
     const auto old_uid = process.uid;
+    const auto old_euid = process.euid;
     const auto old_gid = process.gid;
-    const bool setuid = (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
+    const auto old_egid = process.egid;
+    const auto old_permitted = process.cap_permitted;
+    const bool setuid = !no_new_privs && (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
     constexpr u32 MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK = fs::MINIOS_FS_PERMISSION_EXECUTE_MASK
                                                         << fs::MINIOS_FS_PERMISSION_GROUP_SHIFT;
     const bool setgid =
+        !no_new_privs &&
         (identity.mode & (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK)) ==
-        (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK);
+            (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK);
     if (setuid) {
         process.euid = identity.uid;
     }
     if (setgid) {
         process.egid = identity.gid;
     }
-    const auto has_fcap = capabilities.present;
+    const bool has_fcap = capabilities.present;
     auto effective = has_fcap && capabilities.effective;
     auto permitted = 0ULL;
     if (has_fcap) {
@@ -325,18 +329,25 @@ void apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
             }
         }
     }
-    const auto is_setid = process.euid != old_uid || process.egid != old_gid;
-    if (has_fcap || is_setid) {
+    // Linux 在 no_new_privs 下保留旧 permitted 的交集，阻止文件 capability 提权。
+    if (no_new_privs && (permitted & ~old_permitted) != 0) {
+        permitted &= old_permitted;
+    }
+    const auto id_changed = process.euid != old_euid || process.egid != old_egid;
+    if (has_fcap || id_changed) {
         process.cap_ambient = 0;
     }
     permitted |= process.cap_ambient;
     process.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    const bool secureexec = id_changed || process.euid != old_uid || process.egid != old_gid ||
+                            (process.uid != 0 && (effective || (process.cap_permitted & ~process.cap_ambient) != 0));
     process.suid = process.euid;
     process.sgid = process.egid;
     process.fsuid = process.euid;
     process.fsgid = process.egid;
     process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+    return secureexec;
 }
 
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
@@ -476,11 +487,11 @@ public:
         }
         if (task.mm->linux_abi) {
             if (task.process) {
-                if (this->identity_.mode &
-                    (fs::MINIOS_FS_PERMISSION_SETUID_MASK | fs::MINIOS_FS_PERMISSION_SETGID_MASK)) {
+                const auto secureexec =
+                    apply_exec_capabilities(*task.process, this->identity_, this->capabilities_, task.no_new_privs);
+                if (secureexec) {
                     task.pdeath_signal = 0;
                 }
-                apply_exec_capabilities(*task.process, this->identity_, this->capabilities_);
                 sched::set_cmdline(*task.process, args.values, args.argc);
                 const auto env_count = args.count - args.argc;
                 sched::set_environ(*task.process, args.values + args.argc, env_count);

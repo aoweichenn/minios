@@ -49,6 +49,8 @@ constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_BYTES = 16;
 constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_CHARS = 15;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS = 27;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS = 28;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS = 39;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP = 24;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT = 47;
@@ -648,6 +650,16 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS) {
+        if (arg2 != 1 || arg3 != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        task.no_new_privs = true;
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS) {
+        return task.no_new_privs ? 1 : 0;
+    }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_PDEATHSIG) {
         if (arg2 > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;

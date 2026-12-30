@@ -27,6 +27,20 @@ constexpr u8 MINIOS_NET_IPV6_ICMP_NEIGHBOR_SOLICITATION = 135;
 constexpr u8 MINIOS_NET_IPV6_ICMP_NEIGHBOR_ADVERTISEMENT = 136;
 constexpr u8 MINIOS_NET_IPV6_ICMP_ECHO_REQUEST = 128;
 constexpr u8 MINIOS_NET_IPV6_ICMP_ECHO_REPLY = 129;
+constexpr u8 MINIOS_NET_IPV6_ICMP_ROUTER_SOLICITATION = 133;
+constexpr u8 MINIOS_NET_IPV6_ICMP_ROUTER_ADVERTISEMENT = 134;
+constexpr u8 MINIOS_NET_IPV6_NDP_OPTION_PREFIX_INFO = 3;
+constexpr u8 MINIOS_NET_IPV6_PREFIX_FLAG_ON_LINK = 0x80;
+constexpr u8 MINIOS_NET_IPV6_PREFIX_FLAG_AUTONOMOUS = 0x40;
+constexpr u8 MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH = 64;
+constexpr usize MINIOS_NET_IPV6_PREFIX_OPTION_BYTES = 32;
+constexpr usize MINIOS_NET_IPV6_RS_BYTES = 16;
+constexpr usize MINIOS_NET_IPV6_RA_HEADER_BYTES = 16;
+constexpr usize MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES = 8;
+constexpr usize MINIOS_NET_IPV6_ROUTER_ENTRIES = 8;
+constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_PREFIX_BYTE = 0xFE;
+constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_MASK = 0xC0;
+constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_VALUE = 0x80;
 constexpr u8 MINIOS_NET_IPV6_NDP_OPTION_SOURCE_LINK_LAYER = 1;
 constexpr u8 MINIOS_NET_IPV6_NDP_OPTION_TARGET_LINK_LAYER = 2;
 constexpr u32 MINIOS_NET_IPV6_NA_FLAGS = 0x60000000U;
@@ -112,6 +126,22 @@ sync::IrqSpinLock g_arp_lock;
 ArpEntry g_arp_table[MINIOS_NET_ARP_TABLE_ENTRIES];
 sync::IrqSpinLock g_ndp_lock;
 Ipv6NeighborEntry g_ndp_table[MINIOS_NET_IPV6_NEIGHBOR_ENTRIES];
+struct Ipv6PrefixEntry {
+    bool valid = false;
+    bool on_link = false;
+    bool has_address = false;
+    u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u8 address[MINIOS_NET_IPV6_ADDR_BYTES]{};
+};
+struct Ipv6RouterEntry {
+    bool valid = false;
+    u8 address[MINIOS_NET_IPV6_ADDR_BYTES]{};
+};
+sync::IrqSpinLock g_ipv6_config_lock;
+Ipv6PrefixEntry g_ipv6_prefixes[MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
+Ipv6RouterEntry g_ipv6_routers[MINIOS_NET_IPV6_ROUTER_ENTRIES];
+usize g_ipv6_prefix_cursor = 0;
+usize g_ipv6_router_cursor = 0;
 u8 g_local_mac[6]{};
 lib::Atomic<u16> g_ip_id{1};
 
@@ -199,13 +229,141 @@ bool ipv6_bytes_equal(const u8 first[MINIOS_NET_IPV6_ADDR_BYTES], const u8 secon
     return true;
 }
 
-bool ipv6_prefix_on_link(const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
-    for (usize i = 0; i < MINIOS_NET_IPV6_PREFIX_BYTES; ++i) {
-        if (dst[i] != MINIOS_NET_IPV6_LOCAL_ADDR_BYTES[i]) {
+bool ipv6_prefix_matches(const u8 addr[MINIOS_NET_IPV6_ADDR_BYTES], const u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES],
+                         u8 prefix_length) {
+    const auto full_bytes = static_cast<usize>(prefix_length / 8);
+    const auto remaining_bits = static_cast<usize>(prefix_length % 8);
+    for (usize i = 0; i < full_bytes; ++i) {
+        if (addr[i] != prefix[i]) {
+            return false;
+        }
+    }
+    if (remaining_bits) {
+        const u8 mask = static_cast<u8>(0xFFU << (8U - remaining_bits));
+        if ((addr[full_bytes] & mask) != (prefix[full_bytes] & mask)) {
             return false;
         }
     }
     return true;
+}
+
+bool ipv6_addr_is_link_local(const u8 addr[MINIOS_NET_IPV6_ADDR_BYTES]) {
+    const auto second = static_cast<u8>(addr[1] & MINIOS_NET_IPV6_LINK_LOCAL_MASK);
+    return addr[0] == MINIOS_NET_IPV6_LINK_LOCAL_PREFIX_BYTE && second == MINIOS_NET_IPV6_LINK_LOCAL_VALUE;
+}
+
+void ipv6_build_eui64(u8 out[8]) {
+    out[0] = static_cast<u8>(g_local_mac[0] ^ 0x02U);
+    out[1] = g_local_mac[1];
+    out[2] = g_local_mac[2];
+    out[3] = 0xFF;
+    out[4] = 0xFE;
+    out[5] = g_local_mac[3];
+    out[6] = g_local_mac[4];
+    out[7] = g_local_mac[5];
+}
+
+void ipv6_configure_ra_prefix(const u8 prefix[MINIOS_NET_IPV6_ADDR_BYTES], u8 prefix_length, u8 flags) {
+    if (prefix_length != MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH) {
+        return;
+    }
+    const auto on_link = (flags & MINIOS_NET_IPV6_PREFIX_FLAG_ON_LINK) != 0;
+    const auto autonomous = (flags & MINIOS_NET_IPV6_PREFIX_FLAG_AUTONOMOUS) != 0;
+    if (!on_link && !autonomous) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    Ipv6PrefixEntry* slot = nullptr;
+    for (auto& entry : g_ipv6_prefixes) {
+        if (entry.valid && ipv6_prefix_matches(entry.prefix, prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+            slot = &entry;
+            break;
+        }
+    }
+    if (!slot) {
+        for (auto& entry : g_ipv6_prefixes) {
+            if (!entry.valid) {
+                slot = &entry;
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &g_ipv6_prefixes[g_ipv6_prefix_cursor % MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
+        ++g_ipv6_prefix_cursor;
+    }
+    if (!slot->valid || !ipv6_prefix_matches(slot->prefix, prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+        memset(slot, 0, sizeof(*slot));
+        memcpy(slot->prefix, prefix, MINIOS_NET_IPV6_ADDR_BYTES);
+        for (usize i = MINIOS_NET_IPV6_PREFIX_BYTES; i < MINIOS_NET_IPV6_ADDR_BYTES; ++i) {
+            slot->prefix[i] = 0;
+        }
+    }
+    slot->valid = true;
+    slot->on_link = slot->on_link || on_link;
+    if (autonomous && !slot->has_address) {
+        memcpy(slot->address, slot->prefix, MINIOS_NET_IPV6_PREFIX_BYTES);
+        ipv6_build_eui64(slot->address + MINIOS_NET_IPV6_PREFIX_BYTES);
+        slot->has_address = true;
+    }
+}
+
+void ipv6_update_router(const u8 router[MINIOS_NET_IPV6_ADDR_BYTES], bool active) {
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    Ipv6RouterEntry* slot = nullptr;
+    for (auto& entry : g_ipv6_routers) {
+        if (entry.valid && ipv6_bytes_equal(entry.address, router)) {
+            slot = &entry;
+            break;
+        }
+    }
+    if (!active) {
+        if (slot) {
+            slot->valid = false;
+        }
+        return;
+    }
+    if (!slot) {
+        for (auto& entry : g_ipv6_routers) {
+            if (!entry.valid) {
+                slot = &entry;
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &g_ipv6_routers[g_ipv6_router_cursor % MINIOS_NET_IPV6_ROUTER_ENTRIES];
+        ++g_ipv6_router_cursor;
+    }
+    slot->valid = true;
+    memcpy(slot->address, router, MINIOS_NET_IPV6_ADDR_BYTES);
+}
+
+bool ipv6_default_router(u8 out[MINIOS_NET_IPV6_ADDR_BYTES]) {
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    for (const auto& entry : g_ipv6_routers) {
+        if (entry.valid) {
+            memcpy(out, entry.address, MINIOS_NET_IPV6_ADDR_BYTES);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ipv6_prefix_on_link(const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
+    if (ipv6_prefix_matches(dst, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+        return true;
+    }
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    for (const auto& entry : g_ipv6_prefixes) {
+        if (!entry.valid || !entry.on_link) {
+            continue;
+        }
+        if (ipv6_prefix_matches(dst, entry.prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void ipv6_neighbor_update(const u8 ip[MINIOS_NET_IPV6_ADDR_BYTES], const u8 mac[6]) {
@@ -406,7 +564,7 @@ bool emit_ipv6_packet(SkBuff* skb, u8 proto, const u8 src[MINIOS_NET_IPV6_ADDR_B
                       const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES], const u8* dst_mac, u8 hop_limit);
 
 bool ipv6_destination_is_local_or_multicast(const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
-    if (ipv6_bytes_equal(dst, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+    if (ipv6_local_address_matches(dst)) {
         return true;
     }
     if (dst[0] == 0xFF) {
@@ -434,7 +592,7 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
             return;
         }
         const auto* const target = payload + MINIOS_NET_IPV6_ICMP_HDR_BYTES;
-        if (!ipv6_bytes_equal(target, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+        if (!ipv6_local_address_matches(target)) {
             SkBuff::free(skb);
             return;
         }
@@ -453,7 +611,7 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
         out[0] = MINIOS_NET_IPV6_ICMP_NEIGHBOR_ADVERTISEMENT;
         const auto flags = htonl(MINIOS_NET_IPV6_NA_FLAGS);
         memcpy(out + 4, &flags, sizeof(flags));
-        memcpy(out + MINIOS_NET_IPV6_ICMP_HDR_BYTES, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+        memcpy(out + MINIOS_NET_IPV6_ICMP_HDR_BYTES, target, MINIOS_NET_IPV6_ADDR_BYTES);
         out[MINIOS_NET_IPV6_ICMP_HDR_BYTES + MINIOS_NET_IPV6_ADDR_BYTES] = MINIOS_NET_IPV6_NDP_OPTION_TARGET_LINK_LAYER;
         out[MINIOS_NET_IPV6_ICMP_HDR_BYTES + MINIOS_NET_IPV6_ADDR_BYTES + 1] = 1;
         memcpy(out + MINIOS_NET_IPV6_ICMP_HDR_BYTES + MINIOS_NET_IPV6_ADDR_BYTES + 2, g_local_mac, 6);
@@ -465,14 +623,43 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
             reply_dst[1] = 0x02;
             reply_dst[15] = 0x01;
         }
-        const auto csum = ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES,
-                                                  reply_dst, reply->data, reply->len());
+        const auto csum =
+            ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, target, reply_dst, reply->data, reply->len());
         const auto checksum_bytes = htons(csum);
         memcpy(out + 2, &checksum_bytes, sizeof(checksum_bytes));
         const u8 multicast_mac[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x01};
         const auto* const mac = ipv6_addr_is_zero(src) ? multicast_mac : skb->src_mac;
-        (void)emit_ipv6_packet(reply, MINIOS_NET_IPV6_ICMP_PROTOCOL, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, reply_dst, mac,
+        (void)emit_ipv6_packet(reply, MINIOS_NET_IPV6_ICMP_PROTOCOL, target, reply_dst, mac,
                                MINIOS_NET_IPV6_NDP_HOP_LIMIT);
+        SkBuff::free(skb);
+        return;
+    }
+    if (type == MINIOS_NET_IPV6_ICMP_ROUTER_ADVERTISEMENT) {
+        if (skb->len() < MINIOS_NET_IPV6_RA_HEADER_BYTES) {
+            SkBuff::free(skb);
+            return;
+        }
+        if (!ipv6_addr_is_link_local(src)) {
+            SkBuff::free(skb);
+            return;
+        }
+        const auto router_lifetime = static_cast<u16>((payload[6] << 8) | payload[7]);
+        ipv6_update_router(src, router_lifetime != 0);
+        usize offset = MINIOS_NET_IPV6_RA_HEADER_BYTES;
+        while (offset + 2 <= skb->len()) {
+            const auto option_type = payload[offset];
+            const auto option_length = static_cast<usize>(payload[offset + 1]) * 8;
+            if (option_length < 8 || offset + option_length > skb->len()) {
+                break;
+            }
+            if (option_type == MINIOS_NET_IPV6_NDP_OPTION_PREFIX_INFO &&
+                option_length >= MINIOS_NET_IPV6_PREFIX_OPTION_BYTES) {
+                const auto prefix_length = payload[offset + 2];
+                const auto flags = payload[offset + 3];
+                ipv6_configure_ra_prefix(payload + offset + 16, prefix_length, flags);
+            }
+            offset += option_length;
+        }
         SkBuff::free(skb);
         return;
     }
@@ -499,8 +686,9 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
         payload[1] = 0;
         payload[2] = 0;
         payload[3] = 0;
-        const auto csum = ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, src,
-                                                  payload, length);
+        u8 reply_src[MINIOS_NET_IPV6_ADDR_BYTES];
+        ipv6_source_address(src, reply_src);
+        const auto csum = ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, reply_src, src, payload, length);
         const auto checksum_bytes = htons(csum);
         memcpy(payload + 2, &checksum_bytes, sizeof(checksum_bytes));
         skb->tail = skb->data + length;
@@ -552,7 +740,7 @@ void ipv6_input(SkBuff* skb) {
     memcpy(skb->src_ip6, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(skb->dst_ip6, destination, MINIOS_NET_IPV6_ADDR_BYTES);
     if (next == MINIOS_NET_IP_UDP_PROTOCOL) {
-        if (!ipv6_bytes_equal(destination, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+        if (!ipv6_local_address_matches(destination)) {
             SkBuff::free(skb);
             return;
         }
@@ -560,7 +748,7 @@ void ipv6_input(SkBuff* skb) {
     } else if (next == MINIOS_NET_IPV6_ICMP_PROTOCOL) {
         icmpv6_input(source, destination, skb);
     } else if (next == MINIOS_NET_IP_TCP_PROTOCOL) {
-        if (!ipv6_bytes_equal(destination, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+        if (!ipv6_local_address_matches(destination)) {
             SkBuff::free(skb);
             return;
         }
@@ -679,6 +867,36 @@ bool emit_ipv6_packet(SkBuff* skb, u8 proto, const u8 src[MINIOS_NET_IPV6_ADDR_B
     return emit_ipv6(skb, dst_mac);
 }
 
+void ipv6_send_router_solicitation() {
+    if (!drivers::virtio_net::is_available()) {
+        return;
+    }
+    SkBuff* skb = SkBuff::alloc();
+    if (!skb) {
+        return;
+    }
+    auto* payload = skb->put(MINIOS_NET_IPV6_RS_BYTES);
+    if (!payload) {
+        SkBuff::free(skb);
+        return;
+    }
+    memset(payload, 0, MINIOS_NET_IPV6_RS_BYTES);
+    payload[0] = MINIOS_NET_IPV6_ICMP_ROUTER_SOLICITATION;
+    payload[8] = MINIOS_NET_IPV6_NDP_OPTION_SOURCE_LINK_LAYER;
+    payload[9] = 1;
+    memcpy(payload + 10, g_local_mac, 6);
+    u8 source[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u8 dest[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    dest[0] = 0xFF;
+    dest[1] = 0x02;
+    dest[15] = 0x02;
+    const auto csum = ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, source, dest, skb->data, skb->len());
+    const auto checksum = htons(csum);
+    memcpy(payload + 2, &checksum, sizeof(checksum));
+    const u8 mac[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x02};
+    (void)emit_ipv6_packet(skb, MINIOS_NET_IPV6_ICMP_PROTOCOL, source, dest, mac, MINIOS_NET_IPV6_NDP_HOP_LIMIT);
+}
+
 void ipv6_send_neighbor_solicitation(const u8 target[MINIOS_NET_IPV6_ADDR_BYTES]) {
     SkBuff* skb = SkBuff::alloc();
     if (!skb) {
@@ -698,7 +916,7 @@ void ipv6_send_neighbor_solicitation(const u8 target[MINIOS_NET_IPV6_ADDR_BYTES]
     u8 multicast[MINIOS_NET_IPV6_ADDR_BYTES]{};
     ipv6_fill_solicited_multicast(target, multicast);
     u8 src[MINIOS_NET_IPV6_ADDR_BYTES];
-    ipv6_local_address(src);
+    ipv6_source_address(target, src);
     const auto csum = ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, src, multicast, skb->data, skb->len());
     const auto checksum = htons(csum);
     memcpy(payload + 2, &checksum, sizeof(checksum));
@@ -920,6 +1138,7 @@ void init() {
     if (drivers::virtio_net::init()) {
         drivers::virtio_net::get_mac(g_local_mac);
         drivers::virtio_net::set_napi_callback(napi_irq_callback);
+        ipv6_send_router_solicitation();
     }
     // Always launch `net-napi` thread (drives both NAPI RX & TCP RTO
     // retransmission timers!)
@@ -954,6 +1173,36 @@ u16 ipv6_transport_checksum(u8 proto, const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_B
     return inet_checksum(data, len, sum);
 }
 
+void ipv6_source_address(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    for (const auto& entry : g_ipv6_prefixes) {
+        if (!entry.valid || !entry.has_address) {
+            continue;
+        }
+        if (ipv6_prefix_matches(dst, entry.prefix, MINIOS_NET_IPV6_SLAAC_PREFIX_LENGTH)) {
+            memcpy(out, entry.address, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+            return;
+        }
+    }
+    memcpy(out, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+}
+
+bool ipv6_local_address_matches(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    if (ipv6_bytes_equal(addr, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+        return true;
+    }
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    for (const auto& entry : g_ipv6_prefixes) {
+        if (!entry.valid || !entry.has_address) {
+            continue;
+        }
+        if (ipv6_bytes_equal(addr, entry.address)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb) {
     if (!skb) {
         return false;
@@ -967,12 +1216,14 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
         return false;
     }
     u8 source[MINIOS_NET_IPV6_ADDR_BYTES];
-    ipv6_local_address(source);
+    ipv6_source_address(dst, source);
     u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES];
     if (ipv6_prefix_on_link(dst)) {
         memcpy(next_hop, dst, MINIOS_NET_IPV6_ADDR_BYTES);
     } else {
-        memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+        if (!ipv6_default_router(next_hop)) {
+            memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+        }
     }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
     if (!ip) {

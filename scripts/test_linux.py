@@ -92,7 +92,7 @@ def initramfs(programs, dynamic_files, tool_files):
                    "echo 0 > /proc/sys/net/ipv6/conf/all/accept_dad",
                    "echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_dad",
                    "/busybox ip link set lo up", "/busybox ip link set eth0 up",
-                   "/busybox ip -6 addr add fd00::1/64 dev eth0",
+                   "/busybox ip -6 addr add fd00::1/64 dev eth0", "/busybox sleep 3",
                    "/busybox mount -t devpts devpts /dev/pts"])
     for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
         script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
@@ -294,7 +294,7 @@ def main():
         linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
                       "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
                       "-append", "console=ttyS0 rdinit=/init quiet panic=-1",
-                      "-netdev", "user,id=net0",
+                      "-netdev", "user,id=net0,ipv6=off",
                       "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
                       "-netdev", "hubport,id=hub0,hubid=0",
                       "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",
@@ -313,7 +313,7 @@ def main():
             with Peer(ipv4=False) as peer:
                 netdev = command.index("-netdev")
                 command[netdev:netdev + 4] = [
-                    "-netdev", "user,id=net0",
+                    "-netdev", "user,id=net0,ipv6=off",
                     "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
                     "-netdev", "hubport,id=hub0,hubid=0",
                     "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",

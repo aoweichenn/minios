@@ -111,9 +111,12 @@ void poll_rx();
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
 // IPv6 回环 ::1 构建 IPv6 首部后同步送入本机套接字层。
 bool ipv6_send_loopback(u8 proto, SkBuff* skb);
-// 外部 IPv6 使用固定本地地址 fd00::1/64 和 NDP 邻居解析。
+// 外部 IPv6 使用静态本地地址 fd00::1/64、RA/SLAAC 动态前缀地址和 NDP 邻居解析。
 bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb);
 void ipv6_local_address(u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
+// 根据目的地址选择静态地址或 RA/SLAAC 学到的前缀地址；未知前缀回退静态地址。
+void ipv6_source_address(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
+bool ipv6_local_address_matches(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
 u16 ipv6_transport_checksum(u8 proto, const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
                             const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const void* data, usize len);
 

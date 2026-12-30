@@ -327,11 +327,7 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
     auto* const network = socket.network.get();
     if (socket.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
         if (!sockaddr_is_unspecified(addr) && !sockaddr_is_ipv6_loopback(addr)) {
-            u8 local_bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
-            ipv6_local_address(local_bytes);
-            SockAddr configured{};
-            sockaddr_fill_ipv6(configured, local_bytes);
-            if (!sockaddr_equal(addr, configured)) {
+            if (!ipv6_local_address_matches(addr.ipv6)) {
                 return false;
             }
         }
@@ -401,7 +397,9 @@ bool bind_for_peer(Socket& socket, SockAddr peer) {
             local.ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
         } else {
             u8 local_bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
-            ipv6_local_address(local_bytes);
+            u8 peer_bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+            memcpy(peer_bytes, peer.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+            ipv6_source_address(peer_bytes, local_bytes);
             sockaddr_fill_ipv6(local, local_bytes);
         }
         local.port = 0;
@@ -679,12 +677,12 @@ bool tcp_send_segment(const NetworkRef& network, const SockAddr& local, const So
         }
         u8 src6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
         u8 dst6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+        sockaddr_ipv6_bytes(peer, dst6);
         if (sockaddr_is_unspecified(local) || sockaddr_is_ipv6_loopback(local)) {
-            ipv6_local_address(src6);
+            ipv6_source_address(dst6, src6);
         } else {
             sockaddr_ipv6_bytes(local, src6);
         }
-        sockaddr_ipv6_bytes(peer, dst6);
         const auto csum = ipv6_transport_checksum(MINIOS_NET_SOCKET_TCP_PROTOCOL, src6, dst6, th, skb->len());
         th->checksum = htons(csum);
         return ipv6_send(dst6, MINIOS_NET_SOCKET_TCP_PROTOCOL, skb);
@@ -2105,13 +2103,13 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
             return ipv6_send_loopback(MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;
         }
         u8 src6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+        u8 dst6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+        memcpy(dst6, dst.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
         if (sockaddr_is_unspecified(s->local) || sockaddr_is_ipv6_loopback(s->local)) {
-            ipv6_local_address(src6);
+            ipv6_source_address(dst6, src6);
         } else {
             memcpy(src6, s->local.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
         }
-        u8 dst6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
-        memcpy(dst6, dst.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
         u16 csum = ipv6_transport_checksum(MINIOS_NET_SOCKET_UDP_PROTOCOL, src6, dst6, uh, skb->len());
         uh->checksum = htons(csum == 0 ? 0xFFFFU : csum);
         return ipv6_send(dst6, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;

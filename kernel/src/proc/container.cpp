@@ -4,6 +4,7 @@
 #include <lib/string.hpp>
 #include <mm/page.hpp>
 #include <proc/container.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sched/task.hpp>
@@ -90,6 +91,14 @@ u64 Cgroup::charge_tick(u64 now) {
     return this->cpu_period_ticks - (now - this->period_start);
 }
 
+// 挂载命名空间共享同一棵视图树；只有创建私有 OverlayFS 时 owned 才在最后一个持有者退出时释放。
+struct MountBacking {
+    lib::Atomic<u32> refs{1};
+    fs::Dentry* root = nullptr;
+    fs::Superblock* upper = nullptr;
+    bool owned = false;
+};
+
 namespace container {
 
 Cgroup* allocation_group() {
@@ -109,10 +118,12 @@ namespace {
 
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
 constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID = 4026532000ULL;
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
 lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
+lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
@@ -140,6 +151,9 @@ void init() {
     g_root_pid_ns.level = 0;
     strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
     strncpy(g_root_mnt_ns.root_path, "/", sizeof(g_root_mnt_ns.root_path) - 1);
+    g_root_mnt_ns.id = MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID;
+    g_root_mnt_ns.user_ns = nullptr;
+    g_root_mnt_ns.backing = nullptr;
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
@@ -175,25 +189,37 @@ void get_pid_ns(PidNamespace* ns) {
     ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
+MountNamespace* root_mnt_namespace() {
+    return &g_root_mnt_ns;
+}
+
 MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
-    auto* ns = new MountNamespace();
+    auto* const ns = new MountNamespace();
     if (!ns) {
+        return nullptr;
+    }
+    auto* const backing = new MountBacking();
+    if (!backing) {
+        delete ns;
         return nullptr;
     }
     strncpy(ns->name, name ? name : "mnt", sizeof(ns->name) - 1);
     const auto* const path = root_path ? root_path : "/overlay";
     const auto bytes = strlen(path) + 1;
     if (bytes > sizeof(ns->root_path)) {
+        delete backing;
         delete ns;
         return nullptr;
     }
     const auto root = fs::path_lookup(path);
     if (!root || !root->mount_root) {
+        delete backing;
         delete ns;
         return nullptr;
     }
     ns->upper = fs::create_tmpfs();
     if (!ns->upper) {
+        delete backing;
         delete ns;
         return nullptr;
     }
@@ -202,6 +228,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH, ns->upper);
     if (!view) {
         fs::release_private_mount(nullptr, ns->upper);
+        delete backing;
         delete ns;
         return nullptr;
     }
@@ -212,6 +239,51 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     ns->root->parent = ns->root;
     ns->root->mount_root = true;
     memcpy(ns->root_path, path, bytes);
+    backing->root = ns->root;
+    backing->upper = ns->upper;
+    backing->owned = true;
+    ns->backing = backing;
+    ns->id = g_next_mnt_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const auto* const task = sched::current();
+    if (task) {
+        if (task->process && task->process->user_ns) {
+            userns::get(task->process->user_ns);
+            ns->user_ns = task->process->user_ns;
+        }
+    }
+    return ns;
+}
+
+MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace* owner) {
+    auto* const ns = new MountNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    const auto* const active = source && source != &g_root_mnt_ns ? source : nullptr;
+    MountBacking* backing = nullptr;
+    if (active && active->backing) {
+        backing = active->backing;
+        backing->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    } else {
+        backing = new MountBacking();
+        if (!backing) {
+            delete ns;
+            return nullptr;
+        }
+        backing->root = fs::root_dentry();
+        backing->upper = nullptr;
+        backing->owned = false;
+    }
+    ns->backing = backing;
+    ns->root = backing->root;
+    ns->upper = backing->upper;
+    strncpy(ns->root_path, active ? active->root_path : g_root_mnt_ns.root_path, sizeof(ns->root_path) - 1);
+    strncpy(ns->name, active ? active->name : g_root_mnt_ns.name, sizeof(ns->name) - 1);
+    ns->id = g_next_mnt_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
+    }
     return ns;
 }
 
@@ -248,18 +320,44 @@ void put_pid_ns(PidNamespace* ns) {
     }
 }
 
-void put_mnt_ns(MountNamespace* ns) {
-    const auto refs = ns->refs.fetch_sub(1);
-    if (refs == 1) {
-        fs::release_private_mount(ns->root, ns->upper);
-        delete ns;
+void get_mnt_ns(MountNamespace* ns) {
+    if (!ns || ns == &g_root_mnt_ns) {
+        return;
     }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void put_mnt_ns(MountNamespace* ns) {
+    if (!ns || ns == &g_root_mnt_ns) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (refs != 1) {
+        return;
+    }
+    auto* const backing = ns->backing;
+    auto* const owner = ns->user_ns;
+    delete ns;
+    if (owner) {
+        userns::put(owner);
+    }
+    if (!backing) {
+        return;
+    }
+    const auto backing_refs = backing->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (backing_refs != 1) {
+        return;
+    }
+    if (backing->owned) {
+        fs::release_private_mount(backing->root, backing->upper);
+    }
+    delete backing;
 }
 
 namespace {
 void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group) {
     if (mount) {
-        mount->refs.fetch_add(1);
+        get_mnt_ns(mount);
         task.mnt_ns = mount;
     }
     if (group) {

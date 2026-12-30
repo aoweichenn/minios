@@ -92,7 +92,30 @@ void leave_private_file(void*) {
     KASSERT(removed && empty, "private directory cleanup");
 }
 
+void check_mount_clone_lifetime() {
+    auto* const original = create_mnt_ns("clone-origin", "/overlay");
+    KASSERT(original, "clone origin");
+    auto* const first_clone = clone_mnt_ns(original, nullptr);
+    KASSERT(first_clone && first_clone->root == original->root, "clone view");
+    KASSERT(first_clone->id != original->id, "clone id");
+    auto* const shared_root = first_clone->root;
+    put_mnt_ns(original);
+    KASSERT(first_clone->root == shared_root, "clone backing released early");
+    auto* const second_clone = clone_mnt_ns(first_clone, nullptr);
+    KASSERT(second_clone && second_clone->root == shared_root, "second clone view");
+    KASSERT(second_clone->id != first_clone->id, "second clone id");
+    put_mnt_ns(first_clone);
+    KASSERT(second_clone->root == shared_root, "second clone backing released early");
+    put_mnt_ns(second_clone);
+    auto* const root_clone = clone_mnt_ns(nullptr, nullptr);
+    KASSERT(root_clone, "root clone");
+    KASSERT(root_clone->root == fs::root_dentry(), "root clone view");
+    KASSERT(root_clone->id != root_mnt_namespace()->id, "root clone id");
+    put_mnt_ns(root_clone);
+}
+
 void check_private_mounts() {
+    check_mount_clone_lifetime();
     for (usize i = 0; i < 2; ++i) {
         auto* const child = sched::kthread_create("private", leave_private_file);
         KASSERT(child, "private init");

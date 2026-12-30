@@ -12,6 +12,9 @@ namespace sched {
 struct Task;
 }
 namespace proc {
+namespace userns {
+struct UserNamespace;
+}
 
 // 本课程为每个 PID 命名空间配一个仅含回环接口的网络。端口游标由套接字表锁保护。
 struct NetworkNamespace {
@@ -25,6 +28,7 @@ struct NetworkNamespace {
 };
 
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID = 4026531836ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID = 4026531841ULL;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
@@ -38,13 +42,18 @@ struct PidNamespace {
     lib::Atomic<u32> task_count{0};
 };
 
+struct MountBacking;
+
 // Mount Namespace (analogous to Linux fs/namespace.c)
 struct MountNamespace {
     lib::Atomic<u32> refs{1};
     char name[32]{};
     fs::Dentry* root = nullptr;
     fs::Superblock* upper = nullptr;
+    MountBacking* backing = nullptr;
     char root_path[64]{};
+    u64 id = 0;
+    userns::UserNamespace* user_ns = nullptr;
 };
 
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
@@ -96,9 +105,14 @@ void init();
 PidNamespace* root_pid_namespace();
 PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
 void get_pid_ns(PidNamespace* ns);
+MountNamespace* root_mnt_namespace();
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);
+// 复制当前挂载视图并分配新命名空间 ID；source 为空表示初始挂载命名空间。
+// 新命名空间与 source 共享只读/私有后备视图，最后一个命名空间释放时才回收私有上层。
+MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace* owner);
+void get_mnt_ns(MountNamespace* ns);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 // 各释放一个持有引用。最后一个引用撤销注册并释放对象。

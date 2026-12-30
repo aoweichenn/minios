@@ -4062,6 +4062,7 @@ constexpr char MINIOS_LAB_FS_USERNS_UNMAPPED_PATH[] = "/tmp/abi/userns-unmapped"
 constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
 constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-created";
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNS_FLAG = 0x00020000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
@@ -4531,12 +4532,12 @@ int32_t userns_setns_owner(int ready_fd, int go_fd, int done_fd) {
     return 0;
 }
 
-bool valid_user_ns_link(const char* text) {
-    constexpr char MINIOS_LAB_FS_PROC_NS_PREFIX[] = "user:[";
-    if (strncmp(text, MINIOS_LAB_FS_PROC_NS_PREFIX, sizeof(MINIOS_LAB_FS_PROC_NS_PREFIX) - 1) != 0) {
+bool valid_ns_link(const char* text, const char* prefix) {
+    const auto prefix_length = strlen(prefix);
+    if (strncmp(text, prefix, prefix_length) != 0) {
         return false;
     }
-    const auto* p = text + sizeof(MINIOS_LAB_FS_PROC_NS_PREFIX) - 1;
+    const auto* p = text + prefix_length;
     if (*p < '0' || *p > '9') {
         return false;
     }
@@ -4544,6 +4545,16 @@ bool valid_user_ns_link(const char* text) {
         ++p;
     }
     return *p == ']' && p[1] == '\0';
+}
+
+bool valid_user_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_USER_PREFIX[] = "user:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_USER_PREFIX);
+}
+
+bool valid_mnt_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_MNT_PREFIX[] = "mnt:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_MNT_PREFIX);
 }
 
 int32_t userns_setns_joiner(uint32_t owner_pid) {
@@ -4946,6 +4957,193 @@ int32_t run_pid_namespace_setns() {
     return 0;
 }
 
+int32_t mount_namespace_grandchild(const char* expected_link) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", link, sizeof(link))) {
+        return 1;
+    }
+    return strcmp(link, expected_link) == 0 ? 0 : 2;
+}
+
+int32_t mount_namespace_child() {
+    if (!directory_has_entry("/proc/self/ns", "mnt")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (!valid_mnt_ns_link(root_ns)) {
+        return 3;
+    }
+    const auto root_fd = open("/proc/self/ns/mnt", O_RDONLY);
+    if (root_fd < 0) {
+        return 4;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        close(root_fd);
+        return 5;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != -1 || errno != EINVAL) {
+        close(root_fd);
+        close(regular_fd);
+        return 6;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != -1 || errno != EINVAL) {
+        close(root_fd);
+        close(regular_fd);
+        return 7;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        return 8;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        return 9;
+    }
+    char unshared_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", unshared_ns, sizeof(unshared_ns))) {
+        close(root_fd);
+        close(regular_fd);
+        return 10;
+    }
+    if (!valid_mnt_ns_link(unshared_ns)) {
+        close(root_fd);
+        close(regular_fd);
+        return 11;
+    }
+    if (strcmp(unshared_ns, root_ns) == 0) {
+        close(root_fd);
+        close(regular_fd);
+        return 12;
+    }
+    const auto unshared_fd = open("/proc/self/ns/mnt", O_RDONLY);
+    if (unshared_fd < 0) {
+        close(root_fd);
+        close(regular_fd);
+        return 13;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 14;
+    }
+    if (!grandchild) {
+        _exit(mount_namespace_grandchild(unshared_ns));
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 15;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 16;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 17;
+    }
+    char restored_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", restored_ns, sizeof(restored_ns))) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 18;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 19;
+    }
+    if (syscall(SYS_setns, unshared_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 20;
+    }
+    char reentered_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", reentered_ns, sizeof(reentered_ns))) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 21;
+    }
+    if (strcmp(reentered_ns, unshared_ns) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 22;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 23;
+    }
+    if (!readlink_text("/proc/self/ns/mnt", restored_ns, sizeof(restored_ns))) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 24;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        close(root_fd);
+        close(regular_fd);
+        close(unshared_fd);
+        return 25;
+    }
+    close(root_fd);
+    close(regular_fd);
+    close(unshared_fd);
+    return 0;
+}
+
+int32_t run_mount_namespace_setns() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_mnt_ns_link(root_ns)) {
+        return 2;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 3;
+    }
+    if (!child) {
+        _exit(mount_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 4;
+    }
+    if (!WIFEXITED(status)) {
+        return 5;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 100 + WEXITSTATUS(status);
+    }
+    char after_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", after_ns, sizeof(after_ns))) {
+        return 6;
+    }
+    return strcmp(after_ns, root_ns) == 0 ? 0 : 7;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -5140,6 +5338,12 @@ int32_t userns() {
         const auto pid_ns_result = run_pid_namespace_setns();
         if (pid_ns_result) {
             result = 600 + pid_ns_result;
+        }
+    }
+    if (!result) {
+        const auto mnt_ns_result = run_mount_namespace_setns();
+        if (mnt_ns_result) {
+            result = 800 + mnt_ns_result;
         }
     }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);

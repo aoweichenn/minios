@@ -1922,6 +1922,9 @@ int32_t procinfo_child() {
     if (prctl(PR_CAPBSET_DROP, 11, 0, 0, 0) != -1 || errno != EPERM) {
         return 17;
     }
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        return 22;
+    }
     return 0;
 }
 
@@ -2297,6 +2300,9 @@ int32_t procmarker() {
     if (!strstr(stats, " (markerproc) ")) {
         return 18;
     }
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
+        return 19;
+    }
     return 0;
 }
 
@@ -2306,6 +2312,9 @@ int32_t procinfo_exec_marker() {
         return 90;
     }
     if (!child) {
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            _exit(2);
+        }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
         execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(environment));
@@ -2436,6 +2445,42 @@ int32_t procinfo_pdeathsig() {
         return 7;
     }
     return byte == '1' ? 0 : 8;
+}
+
+int32_t procinfo_dumpable() {
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
+        return 1;
+    }
+    if (prctl(PR_SET_DUMPABLE, 2, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 2;
+    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        return 3;
+    }
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        _exit(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0 ? 0 : 6);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 7;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 8;
+    }
+    if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+        return 9;
+    }
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
+        return 10;
+    }
+    return 0;
 }
 
 int32_t procinfo() {
@@ -2661,6 +2706,11 @@ int32_t procinfo() {
     if (pdeath) {
         umask(saved_mask);
         return 500 + pdeath;
+    }
+    const auto dumpable = procinfo_dumpable();
+    if (dumpable) {
+        umask(saved_mask);
+        return 60 + dumpable;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);
@@ -3203,11 +3253,23 @@ int32_t securebits_worker(const char* scenario) {
         return 0;
     }
     if (!strcmp(scenario, "fsuid")) {
+        if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+            return 89;
+        }
         if (syscall(SYS_setfsgid, 5000) != 0) {
             return 70;
         }
+        if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            return 90;
+        }
+        if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+            return 91;
+        }
         if (syscall(SYS_setfsuid, 1000) != 0) {
             return 71;
+        }
+        if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            return 92;
         }
         const auto group_read = open(MINIOS_LAB_FS_CRED_FSUID_PATH, O_RDONLY);
         if (group_read < 0) {

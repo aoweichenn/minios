@@ -41,6 +41,8 @@ constexpr u64 MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER = 16;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_NUMBER = 167;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PDEATHSIG = 1;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_PDEATHSIG = 2;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_DUMPABLE = 3;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_DUMPABLE = 4;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NAME = 15;
@@ -49,6 +51,8 @@ constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_BYTES = 16;
 constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_CHARS = 15;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS = 27;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS = 28;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER = 36;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS = 39;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
@@ -650,6 +654,24 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_DUMPABLE) {
+        return process.dumpable ? 1 : 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_DUMPABLE) {
+        if (arg2 > 1) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        process.dumpable = arg2 != 0;
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER) {
+        process.child_subreaper = arg2 != 0;
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER) {
+        i32 value = process.child_subreaper ? 1 : 0;
+        return copy_to_user(arg2, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS) {
         if (arg2 != 1 || arg3 != 0) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -1406,6 +1428,25 @@ bool has_inode_capability(const sched::Process& process, const fs::Inode& inode,
     return userns::from_kernel(process.user_ns, inode.gid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped);
 }
 
+bool credential_ids_changed(sched::Process& process, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
+    if (process.euid != old_euid) {
+        return true;
+    }
+    if (process.egid != old_egid) {
+        return true;
+    }
+    if (process.fsuid != old_fsuid) {
+        return true;
+    }
+    return process.fsgid != old_fsgid;
+}
+
+void reset_dumpable_on_credentials(sched::Process& process, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
+    if (credential_ids_changed(process, old_euid, old_egid, old_fsuid, old_fsgid)) {
+        process.dumpable = false;
+    }
+}
+
 void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_euid, u32 old_suid) {
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return;
@@ -1545,6 +1586,9 @@ i64 set_uid_call(sched::Task& task, u32 inside_id) {
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         const auto valid_uid = id == process.uid || id == process.euid || id == process.suid;
         if (!valid_uid) {
@@ -1553,6 +1597,7 @@ i64 set_uid_call(sched::Task& task, u32 inside_id) {
         process.euid = id;
         process.fsuid = process.euid;
         apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
+        reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
         return 0;
     }
     process.uid = id;
@@ -1560,6 +1605,7 @@ i64 set_uid_call(sched::Task& task, u32 inside_id) {
     process.suid = id;
     process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1569,18 +1615,24 @@ i64 set_gid_call(sched::Task& task, u32 inside_id) {
     if (!map_gid_input(process, inside_id, id)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    const auto old_euid = process.euid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (id != process.gid && id != process.egid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.egid = id;
         process.fsgid = process.egid;
+        reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
         return 0;
     }
     process.gid = id;
     process.egid = id;
     process.sgid = id;
     process.fsgid = process.egid;
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1601,6 +1653,9 @@ i64 setreuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid) {
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1618,6 +1673,7 @@ i64 setreuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid) {
     }
     process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1631,6 +1687,10 @@ i64 setregid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid) {
     if (!map_optional_gid(process, inside_egid, egid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    const auto old_euid = process.euid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1647,6 +1707,7 @@ i64 setregid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid) {
         process.sgid = egid;
     }
     process.fsgid = process.egid;
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1667,6 +1728,9 @@ i64 setresuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid, u32 insi
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1689,6 +1753,7 @@ i64 setresuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid, u32 insi
     }
     process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1706,6 +1771,10 @@ i64 setresgid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid, u32 insi
     if (!map_optional_gid(process, inside_sgid, sgid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    const auto old_euid = process.euid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1727,6 +1796,7 @@ i64 setresgid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid, u32 insi
         process.sgid = sgid;
     }
     process.fsgid = process.egid;
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -1735,6 +1805,9 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
         return 0;
     }
     auto& process = *task.process;
+    const auto old_euid = process.euid;
+    const auto old_egid = process.egid;
+    const auto old_fsgid = process.fsgid;
     const auto old_fsuid = process.fsuid;
     const auto result = namespace_uid(process, old_fsuid);
     u32 id = 0;
@@ -1747,6 +1820,7 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
         return result;
     }
     process.fsuid = id;
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return result;
     }
@@ -1763,6 +1837,9 @@ i64 setfsgid_call(sched::Task& task, u32 inside_id) {
         return 0;
     }
     auto& process = *task.process;
+    const auto old_euid = process.euid;
+    const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
     const auto old_fsgid = process.fsgid;
     const auto result = namespace_gid(process, old_fsgid);
     u32 id = 0;
@@ -1775,6 +1852,7 @@ i64 setfsgid_call(sched::Task& task, u32 inside_id) {
         return result;
     }
     process.fsgid = id;
+    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
     return result;
 }
 

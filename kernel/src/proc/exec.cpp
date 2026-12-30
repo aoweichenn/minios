@@ -294,6 +294,8 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     const auto old_euid = process.euid;
     const auto old_gid = process.gid;
     const auto old_egid = process.egid;
+    const auto old_fsuid = process.fsuid;
+    const auto old_fsgid = process.fsgid;
     const auto old_permitted = process.cap_permitted;
     const bool setuid = !no_new_privs && (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
     constexpr u32 MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK = fs::MINIOS_FS_PERMISSION_EXECUTE_MASK
@@ -342,10 +344,15 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     const bool secureexec = id_changed || process.euid != old_uid || process.egid != old_gid ||
                             (process.uid != 0 && (effective || (process.cap_permitted & ~process.cap_ambient) != 0));
+    const bool credentials_changed = process.euid != old_euid || process.egid != old_egid ||
+                                     process.fsuid != old_fsuid || process.fsgid != old_fsgid;
+    const bool caps_gained = (process.cap_permitted & ~old_permitted) != 0;
+    const bool real_ids_match = process.euid == process.uid && process.egid == process.gid;
     process.suid = process.euid;
     process.sgid = process.egid;
     process.fsuid = process.euid;
     process.fsgid = process.egid;
+    process.dumpable = !credentials_changed && !caps_gained && real_ids_match;
     process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
     return secureexec;
 }

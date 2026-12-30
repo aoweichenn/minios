@@ -138,18 +138,83 @@ void release_thread(Task* task) {
     delete task;
 }
 
-// 末线程离开后，活着的孤儿转交给内核 init，僵尸在锁外立即收割。
+bool process_is_alive_locked(const Process& process) {
+    if (!process.owner) {
+        return false;
+    }
+    if (!process.leader_done) {
+        return true;
+    }
+    return process.owner->workers.load() != 0;
+}
+
+Process* nearest_subreaper_locked(Process* parent) {
+    if (!parent) {
+        return nullptr;
+    }
+    auto* candidate = parent->parent;
+    while (candidate) {
+        if (process_is_alive_locked(*candidate) && candidate->child_subreaper) {
+            return candidate;
+        }
+        candidate = candidate->parent;
+    }
+    return nullptr;
+}
+
+bool child_exit_ready(const Process& child) {
+    return child.owner && child.owner->reap_ready;
+}
+
+bool reaper_reaps_automatically(const Process& reaper) {
+    const auto& action = reaper.actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+    if (action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+        return true;
+    }
+    return (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG) != 0;
+}
+
+void reparent_child_locked(Process& child, Process& reaper) {
+    child.parent = &reaper;
+    child.adopted = false;
+    if (child.owner) {
+        child.owner->ppid = reaper.owner->pid;
+        child.owner->ns_ppid = reaper.owner->ns_pid;
+    }
+    auto& members = child.members;
+    for (auto* node = members.next; node != &members; node = node->next) {
+        auto* const member = lib::container_of(node, &Task::member_link);
+        member->ppid = reaper.owner->pid;
+        member->ns_ppid = reaper.owner->ns_pid;
+    }
+}
+
+// 末线程离开后，孤儿优先转交给最近的存活 subreaper；否则交给内核 init 自动收割。
 void adopt_locked(Process& parent, lib::ListHead& retired) {
     const auto sender_pid = parent.owner ? parent.owner->visible_pid() : 0;
+    auto* const reaper = nearest_subreaper_locked(&parent);
     while (!parent.children.empty()) {
         auto* const child = lib::container_of(parent.children.pop_front(), &Process::sibling);
         if (child->owner && child->owner->pdeath_signal) {
             queue_signal_locked(*child, child->owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid,
                                 parent.uid);
         }
+        if (reaper && reaper != &parent) {
+            if (child_exit_ready(*child) && reaper_reaps_automatically(*reaper)) {
+                child->owner->all_link.unlink();
+                retired.push_back(&child->owner->all_link);
+                continue;
+            }
+            reparent_child_locked(*child, *reaper);
+            reaper->children.push_back(&child->sibling);
+            if (child_exit_ready(*child)) {
+                detail::notify_parent_locked(*child, true);
+            }
+            continue;
+        }
         child->parent = nullptr;
         child->adopted = true;
-        if (child->owner && child->owner->reap_ready) {
+        if (child_exit_ready(*child)) {
             child->owner->all_link.unlink();
             retired.push_back(&child->owner->all_link);
         }
@@ -890,6 +955,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.cap_bounding = parent->cap_bounding;
                 process.cap_ambient = parent->cap_ambient;
                 process.securebits = parent->securebits;
+                process.dumpable = parent->dumpable;
                 if (new_user_ns) {
                     process.user_ns = new_user_ns;
                     process.cap_inheritable = 0;

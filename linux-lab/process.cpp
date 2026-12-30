@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -560,6 +561,94 @@ bool orphaned_job() {
     return eof == 0;
 }
 
+int32_t subreaper_case() {
+    int32_t value = -1;
+    if (prctl(PR_GET_CHILD_SUBREAPER, &value, 0, 0, 0) != 0 || value != 0) {
+        return 1;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        return 2;
+    }
+    value = -1;
+    if (prctl(PR_GET_CHILD_SUBREAPER, &value, 0, 0, 0) != 0 || value != 1) {
+        return 3;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 2, 0, 0, 0) != 0) {
+        return 4;
+    }
+    value = 0;
+    if (prctl(PR_GET_CHILD_SUBREAPER, &value, 0, 0, 0) != 0 || value != 1) {
+        return 5;
+    }
+    if (prctl(PR_GET_CHILD_SUBREAPER, reinterpret_cast<int32_t*>(0), 0, 0, 0) != -1 || errno != EFAULT) {
+        return 6;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        return 7;
+    }
+    int32_t gate[2]{};
+    if (pipe(gate) != 0) {
+        return 8;
+    }
+    const auto parent_pid = getpid();
+    const auto middle = fork();
+    if (middle < 0) {
+        close(gate[0]);
+        close(gate[1]);
+        return 9;
+    }
+    if (!middle) {
+        int32_t inherited = -1;
+        if (prctl(PR_GET_CHILD_SUBREAPER, &inherited, 0, 0, 0) != 0 || inherited != 0) {
+            _exit(21);
+        }
+        const auto grandchild = fork();
+        if (grandchild < 0) {
+            _exit(22);
+        }
+        if (!grandchild) {
+            const char ready = 'x';
+            if (write(gate[1], &ready, 1) != 1) {
+                _exit(23);
+            }
+            while (getppid() != parent_pid) {
+                sched_yield();
+            }
+            _exit(42);
+        }
+        close(gate[1]);
+        char byte = 0;
+        if (read(gate[0], &byte, 1) != 1 || byte != 'x') {
+            _exit(24);
+        }
+        _exit(0);
+    }
+    close(gate[0]);
+    close(gate[1]);
+    int32_t status = 0;
+    if (waitpid(middle, &status, 0) != middle) {
+        return 10;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    const auto adopted = waitpid(-1, &status, 0);
+    if (adopted <= 0) {
+        return 12;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) {
+        return 13;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) != 0) {
+        return 14;
+    }
+    value = -1;
+    if (prctl(PR_GET_CHILD_SUBREAPER, &value, 0, 0, 0) != 0 || value != 0) {
+        return 15;
+    }
+    return 0;
+}
+
 int32_t orphan() {
     const auto continued = orphaned_job();
     if (!continued) {
@@ -604,6 +693,10 @@ int32_t orphan() {
     close(gate[0]);
     if (eof) {
         return 5;
+    }
+    const auto subreaper = subreaper_case();
+    if (subreaper) {
+        return 10 + subreaper;
     }
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;

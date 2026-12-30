@@ -132,6 +132,8 @@ struct Process {
     bool adopted = false;
     bool executed = false;
     bool leader_done = false;
+    bool dumpable = true;
+    bool child_subreaper = false;
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};
     u32 stop_event = 0;

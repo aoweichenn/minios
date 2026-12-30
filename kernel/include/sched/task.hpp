@@ -19,6 +19,7 @@ struct File;
 namespace proc {
 struct PidNamespace;
 struct MountNamespace;
+struct UtsNamespace;
 struct Cgroup;
 }  // namespace proc
 
@@ -126,6 +127,7 @@ struct Task {
     u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }
     u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }
     proc::MountNamespace* mnt_ns = nullptr;
+    proc::UtsNamespace* uts_ns = nullptr;
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

@@ -118,12 +118,15 @@ namespace {
 
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
 constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID = 4026532000ULL;
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
 lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
+lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
+UtsNamespace g_root_uts_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
@@ -154,6 +157,11 @@ void init() {
     g_root_mnt_ns.id = MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID;
     g_root_mnt_ns.user_ns = nullptr;
     g_root_mnt_ns.backing = nullptr;
+    strncpy(g_root_uts_ns.name, "root", sizeof(g_root_uts_ns.name) - 1);
+    strncpy(g_root_uts_ns.hostname, "minios", sizeof(g_root_uts_ns.hostname) - 1);
+    strncpy(g_root_uts_ns.domainname, "(none)", sizeof(g_root_uts_ns.domainname) - 1);
+    g_root_uts_ns.id = MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID;
+    g_root_uts_ns.user_ns = nullptr;
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
@@ -187,6 +195,52 @@ void get_pid_ns(PidNamespace* ns) {
         return;
     }
     ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+UtsNamespace* root_uts_namespace() {
+    return &g_root_uts_ns;
+}
+
+UtsNamespace* clone_uts_ns(UtsNamespace* source, userns::UserNamespace* owner) {
+    auto* const ns = new UtsNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    auto* const active = source && source != &g_root_uts_ns ? source : &g_root_uts_ns;
+    {
+        sync::IrqLockGuard guard(active->lock);
+        memcpy(ns->hostname, active->hostname, sizeof(ns->hostname));
+        memcpy(ns->domainname, active->domainname, sizeof(ns->domainname));
+    }
+    strncpy(ns->name, active->name, sizeof(ns->name) - 1);
+    ns->id = g_next_uts_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
+    }
+    return ns;
+}
+
+void get_uts_ns(UtsNamespace* ns) {
+    if (!ns || ns == &g_root_uts_ns) {
+        return;
+    }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void put_uts_ns(UtsNamespace* ns) {
+    if (!ns || ns == &g_root_uts_ns) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (refs != 1) {
+        return;
+    }
+    auto* const owner = ns->user_ns;
+    delete ns;
+    if (owner) {
+        userns::put(owner);
+    }
 }
 
 MountNamespace* root_mnt_namespace() {
@@ -394,15 +448,16 @@ void inherit(sched::Task& child, const sched::Task* parent) {
         if (pending != root_pid_namespace()) {
             attach_pid_namespace(child, *pending);
         }
-        attach_shared(child, parent->mnt_ns, parent->cgroup);
         child.ns_ppid = 0;
-        return;
+    } else if (parent->pid_ns) {
+        attach_pid_namespace(child, *parent->pid_ns);
+        child.ns_ppid = parent->ns_pid;
     }
-    if (!parent->pid_ns) {
-        return;
+    attach_shared(child, parent->mnt_ns, parent->cgroup);
+    if (parent->uts_ns) {
+        get_uts_ns(parent->uts_ns);
+        child.uts_ns = parent->uts_ns;
     }
-    attach(child, *parent->pid_ns, *parent->mnt_ns, *parent->cgroup);
-    child.ns_ppid = parent->ns_pid;
 }
 
 void detach(sched::Task& task) {
@@ -414,6 +469,10 @@ void detach(sched::Task& task) {
     if (task.mnt_ns) {
         put_mnt_ns(task.mnt_ns);
         task.mnt_ns = nullptr;
+    }
+    if (task.uts_ns) {
+        put_uts_ns(task.uts_ns);
+        task.uts_ns = nullptr;
     }
     if (task.cgroup) {
         {

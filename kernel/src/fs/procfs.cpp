@@ -49,7 +49,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_OOM_SCORE_KIND = 26,
     MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND = 27,
     MINIOS_FS_PROCFS_NS_PID_KIND = 28,
-    MINIOS_FS_PROCFS_NS_MNT_KIND = 29
+    MINIOS_FS_PROCFS_NS_MNT_KIND = 29,
+    MINIOS_FS_PROCFS_NS_UTS_KIND = 30
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -953,6 +954,12 @@ i64 proc_ns_open(File* file) {
         file->priv = ns;
         return 0;
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_UTS_KIND) {
+        auto* const ns = task->uts_ns ? task->uts_ns : proc::container::root_uts_namespace();
+        proc::container::get_uts_ns(ns);
+        file->priv = ns;
+        return 0;
+    }
     return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
 }
 
@@ -965,6 +972,8 @@ void proc_ns_close(File* file) {
         proc::container::put_pid_ns(static_cast<proc::PidNamespace*>(file->priv));
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_MNT_KIND) {
         proc::container::put_mnt_ns(static_cast<proc::MountNamespace*>(file->priv));
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_UTS_KIND) {
+        proc::container::put_uts_ns(static_cast<proc::UtsNamespace*>(file->priv));
     } else {
         proc::userns::put(static_cast<proc::userns::UserNamespace*>(file->priv));
     }
@@ -985,6 +994,7 @@ extern const InodeOps MINIOS_FS_PROCFS_NS_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_USER_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_PID_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_MNT_INODE_OPS;
+extern const InodeOps MINIOS_FS_PROCFS_NS_UTS_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS;
@@ -1090,6 +1100,22 @@ Inode* make_proc_ns_mnt(Superblock* sb, u64 ino_num, u32 pid) {
     ino->iops = &MINIOS_FS_PROCFS_NS_MNT_INODE_OPS;
     ino->fops = &MINIOS_FS_PROCFS_NS_FILE_OPS;
     ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_NS_MNT_KIND, pid));
+    ino->init_lists();
+    return ino;
+}
+
+Inode* make_proc_ns_uts(Superblock* sb, u64 ino_num, u32 pid) {
+    auto* const ino = new Inode();
+    if (!ino) {
+        return nullptr;
+    }
+    ino->ino = ino_num;
+    ino->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
+    ino->sb = sb;
+    ino->iops = &MINIOS_FS_PROCFS_NS_UTS_INODE_OPS;
+    ino->fops = &MINIOS_FS_PROCFS_NS_FILE_OPS;
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_NS_UTS_KIND, pid));
     ino->init_lists();
     return ino;
 }
@@ -1490,11 +1516,14 @@ LookupResult proc_ns_lookup(Inode* dir, const char* name, Inode*) {
     if (strcmp(name, "mnt") == 0) {
         return {make_proc_ns_mnt(dir->sb, g_proc_next_ino.fetch_add(1), pid)};
     }
+    if (strcmp(name, "uts") == 0) {
+        return {make_proc_ns_uts(dir->sb, g_proc_next_ino.fetch_add(1), pid)};
+    }
     return {};
 }
 
 isize proc_ns_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"user", "pid", "mnt"};
+    const char* const names[] = {"user", "pid", "mnt", "uts"};
     constexpr usize MINIOS_FS_PROCFS_NS_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_NS_ENTRY_COUNT || !max_entries) {
         return 0;
@@ -1540,6 +1569,12 @@ isize proc_ns_readlink(Inode* inode, char* out, usize capacity) {
         const auto copied = length < capacity ? length : capacity;
         return static_cast<isize>(copied);
     }
+    if (proc_key_kind(inode) == ProcEntryKind::MINIOS_FS_PROCFS_NS_UTS_KIND) {
+        const auto namespace_id = task->uts_ns ? task->uts_ns->id : proc::MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID;
+        const auto length = lib::ksnprintf(out, capacity, "uts:[%lu]", namespace_id);
+        const auto copied = length < capacity ? length : capacity;
+        return static_cast<isize>(copied);
+    }
     const auto namespace_id = proc::userns::id(task->process->user_ns);
     const auto length = lib::ksnprintf(out, capacity, "user:[%lu]", namespace_id);
     const auto copied = length < capacity ? length : capacity;
@@ -1555,6 +1590,10 @@ const InodeOps MINIOS_FS_PROCFS_NS_PID_INODE_OPS = {
 };
 
 const InodeOps MINIOS_FS_PROCFS_NS_MNT_INODE_OPS = {
+    .readlink = proc_ns_readlink,
+};
+
+const InodeOps MINIOS_FS_PROCFS_NS_UTS_INODE_OPS = {
     .readlink = proc_ns_readlink,
 };
 
@@ -1628,6 +1667,17 @@ bool proc_mnt_namespace_from_file(File& file, proc::MountNamespace*& ns) {
         return false;
     }
     ns = static_cast<proc::MountNamespace*>(file.priv);
+    return true;
+}
+
+bool proc_uts_namespace_from_file(File& file, proc::UtsNamespace*& ns) {
+    if (!file.inode || file.inode->fops != &MINIOS_FS_PROCFS_NS_FILE_OPS) {
+        return false;
+    }
+    if (proc_key_kind(file.inode) != ProcEntryKind::MINIOS_FS_PROCFS_NS_UTS_KIND) {
+        return false;
+    }
+    ns = static_cast<proc::UtsNamespace*>(file.priv);
     return true;
 }
 

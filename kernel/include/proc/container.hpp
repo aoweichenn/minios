@@ -28,7 +28,10 @@ struct NetworkNamespace {
 };
 
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID = 4026531836ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID = 4026531838ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID = 4026531841ULL;
+constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_CHARS = 64;
+constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_BYTES = MINIOS_PROC_CONTAINER_UTS_NAME_CHARS + 1;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
@@ -43,6 +46,17 @@ struct PidNamespace {
 };
 
 struct MountBacking;
+
+// UTS Namespace (analogous to Linux kernel/utsname.c)
+struct UtsNamespace {
+    lib::Atomic<u32> refs{1};
+    char name[32]{};
+    char hostname[MINIOS_PROC_CONTAINER_UTS_NAME_BYTES]{};
+    char domainname[MINIOS_PROC_CONTAINER_UTS_NAME_BYTES]{};
+    u64 id = 0;
+    userns::UserNamespace* user_ns = nullptr;
+    sync::IrqSpinLock lock{};
+};
 
 // Mount Namespace (analogous to Linux fs/namespace.c)
 struct MountNamespace {
@@ -106,6 +120,11 @@ PidNamespace* root_pid_namespace();
 PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
 void get_pid_ns(PidNamespace* ns);
 MountNamespace* root_mnt_namespace();
+UtsNamespace* root_uts_namespace();
+// 复制当前 UTS 主机名/域名并分配新命名空间 ID；source 为空表示初始 UTS 命名空间。
+UtsNamespace* clone_uts_ns(UtsNamespace* source, userns::UserNamespace* owner);
+void get_uts_ns(UtsNamespace* ns);
+void put_uts_ns(UtsNamespace* ns);
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);

@@ -4063,12 +4063,24 @@ constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
 constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-created";
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNS_FLAG = 0x00020000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUTS_FLAG = 0x04000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
+constexpr size_t MINIOS_LAB_FS_UTS_FIELD_BYTES = 65;
+constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
+constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
+struct LabUtsName {
+    char sysname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char nodename[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char release[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char version[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char machine[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char domainname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+};
 
 bool pipe_write_byte(int fd) {
     const char value = 'x';
@@ -4555,6 +4567,11 @@ bool valid_user_ns_link(const char* text) {
 bool valid_mnt_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_MNT_PREFIX[] = "mnt:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_MNT_PREFIX);
+}
+
+bool valid_uts_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_UTS_PREFIX[] = "uts:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_UTS_PREFIX);
 }
 
 int32_t userns_setns_joiner(uint32_t owner_pid) {
@@ -5144,6 +5161,234 @@ int32_t run_mount_namespace_setns() {
     return strcmp(after_ns, root_ns) == 0 ? 0 : 7;
 }
 
+int32_t uts_namespace_grandchild(const char* expected_link) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/uts", link, sizeof(link))) {
+        return 1;
+    }
+    if (strcmp(link, expected_link) != 0) {
+        return 2;
+    }
+    LabUtsName info{};
+    if (syscall(SYS_uname, &info) != 0) {
+        return 3;
+    }
+    if (strcmp(info.nodename, MINIOS_LAB_FS_UTS_HOSTNAME) != 0) {
+        return 4;
+    }
+    if (strcmp(info.domainname, MINIOS_LAB_FS_UTS_DOMAINNAME) != 0) {
+        return 5;
+    }
+    return 0;
+}
+
+int32_t uts_namespace_child() {
+    if (!directory_has_entry("/proc/self/ns", "uts")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (!valid_uts_ns_link(root_ns)) {
+        return 3;
+    }
+    LabUtsName root_info{};
+    if (syscall(SYS_uname, &root_info) != 0) {
+        return 4;
+    }
+    if (strcmp(root_info.sysname, "Linux") != 0) {
+        return 5;
+    }
+    if (strcmp(root_info.machine, "riscv64") != 0) {
+        return 6;
+    }
+    if (!root_info.release[0] || !root_info.version[0]) {
+        return 7;
+    }
+    const auto root_fd = open("/proc/self/ns/uts", O_RDONLY);
+    if (root_fd < 0) {
+        return 8;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        return 9;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != -1 || errno != EINVAL) {
+        return 10;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != -1 || errno != EINVAL) {
+        return 11;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != -1 || errno != EINVAL) {
+        return 12;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != 0) {
+        return 13;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != 0) {
+        return 14;
+    }
+    char unshared_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", unshared_ns, sizeof(unshared_ns))) {
+        return 15;
+    }
+    if (!valid_uts_ns_link(unshared_ns)) {
+        return 16;
+    }
+    if (strcmp(unshared_ns, root_ns) == 0) {
+        return 17;
+    }
+    const auto unshared_fd = open("/proc/self/ns/uts", O_RDONLY);
+    if (unshared_fd < 0) {
+        return 18;
+    }
+    LabUtsName inherited{};
+    if (syscall(SYS_uname, &inherited) != 0) {
+        return 19;
+    }
+    if (strcmp(inherited.nodename, root_info.nodename) != 0) {
+        return 20;
+    }
+    if (strcmp(inherited.domainname, root_info.domainname) != 0) {
+        return 21;
+    }
+    if (syscall(SYS_sethostname, MINIOS_LAB_FS_UTS_HOSTNAME, MINIOS_LAB_FS_UTS_FIELD_BYTES) != -1 || errno != EINVAL) {
+        return 22;
+    }
+    if (syscall(SYS_sethostname, nullptr, 5) != -1 || errno != EFAULT) {
+        return 23;
+    }
+    const auto hostname_length = strlen(MINIOS_LAB_FS_UTS_HOSTNAME);
+    const auto domain_length = strlen(MINIOS_LAB_FS_UTS_DOMAINNAME);
+    if (syscall(SYS_sethostname, MINIOS_LAB_FS_UTS_HOSTNAME, hostname_length) != 0) {
+        return 24;
+    }
+    if (syscall(SYS_setdomainname, MINIOS_LAB_FS_UTS_DOMAINNAME, domain_length) != 0) {
+        return 25;
+    }
+    LabUtsName updated{};
+    if (syscall(SYS_uname, &updated) != 0) {
+        return 26;
+    }
+    if (strcmp(updated.nodename, MINIOS_LAB_FS_UTS_HOSTNAME) != 0) {
+        return 27;
+    }
+    if (strcmp(updated.domainname, MINIOS_LAB_FS_UTS_DOMAINNAME) != 0) {
+        return 28;
+    }
+    char hostname[MINIOS_LAB_FS_UTS_FIELD_BYTES]{};
+    if (gethostname(hostname, sizeof(hostname)) != 0) {
+        return 29;
+    }
+    if (strcmp(hostname, MINIOS_LAB_FS_UTS_HOSTNAME) != 0) {
+        return 30;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 31;
+    }
+    if (!grandchild) {
+        _exit(uts_namespace_grandchild(unshared_ns));
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 32;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 33;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != 0) {
+        return 34;
+    }
+    LabUtsName restored{};
+    if (syscall(SYS_uname, &restored) != 0) {
+        return 35;
+    }
+    if (strcmp(restored.nodename, root_info.nodename) != 0) {
+        return 36;
+    }
+    if (strcmp(restored.domainname, root_info.domainname) != 0) {
+        return 37;
+    }
+    char restored_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", restored_ns, sizeof(restored_ns))) {
+        return 38;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 39;
+    }
+    if (syscall(SYS_setns, unshared_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != 0) {
+        return 40;
+    }
+    char reentered_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", reentered_ns, sizeof(reentered_ns))) {
+        return 41;
+    }
+    if (strcmp(reentered_ns, unshared_ns) != 0) {
+        return 42;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) != 0) {
+        return 43;
+    }
+    if (!readlink_text("/proc/self/ns/uts", restored_ns, sizeof(restored_ns))) {
+        return 44;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 45;
+    }
+    close(root_fd);
+    close(regular_fd);
+    close(unshared_fd);
+    return 0;
+}
+
+int32_t run_uts_namespace_setns() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_uts_ns_link(root_ns)) {
+        return 2;
+    }
+    LabUtsName root_info{};
+    if (syscall(SYS_uname, &root_info) != 0) {
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 4;
+    }
+    if (!child) {
+        _exit(uts_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 5;
+    }
+    if (!WIFEXITED(status)) {
+        return 6;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 100 + WEXITSTATUS(status);
+    }
+    char after_ns[64]{};
+    if (!readlink_text("/proc/self/ns/uts", after_ns, sizeof(after_ns))) {
+        return 7;
+    }
+    if (strcmp(after_ns, root_ns) != 0) {
+        return 8;
+    }
+    LabUtsName after{};
+    if (syscall(SYS_uname, &after) != 0) {
+        return 9;
+    }
+    if (strcmp(after.nodename, root_info.nodename) != 0 || strcmp(after.domainname, root_info.domainname) != 0) {
+        return 10;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -5335,15 +5580,21 @@ int32_t userns() {
         }
     }
     if (!result) {
-        const auto pid_ns_result = run_pid_namespace_setns();
-        if (pid_ns_result) {
-            result = 600 + pid_ns_result;
-        }
-    }
-    if (!result) {
         const auto mnt_ns_result = run_mount_namespace_setns();
         if (mnt_ns_result) {
             result = 800 + mnt_ns_result;
+        }
+    }
+    if (!result) {
+        const auto uts_ns_result = run_uts_namespace_setns();
+        if (uts_ns_result) {
+            result = 900 + uts_ns_result;
+        }
+    }
+    if (!result) {
+        const auto pid_ns_result = run_pid_namespace_setns();
+        if (pid_ns_result) {
+            result = 600 + pid_ns_result;
         }
     }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);

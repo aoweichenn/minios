@@ -4303,6 +4303,54 @@ constexpr char MINIOS_LAB_FS_MOUNT_NEW_DIR[] = "/tmp/abi/fs-mount-point/new-dir"
 constexpr char MINIOS_LAB_FS_MOUNT_TEXT[] = "mounted-tmpfs";
 constexpr char MINIOS_LAB_FS_MOUNT_DETACH_TEXT[] = "detached-open";
 constexpr char MINIOS_LAB_FS_MOUNT_DETACH_CHANGED[] = "changed";
+constexpr char MINIOS_LAB_FS_BIND_SOURCE[] = "/tmp/abi/fs-mount-point/bind-src";
+constexpr char MINIOS_LAB_FS_BIND_SOURCE_FILE[] = "/tmp/abi/fs-mount-point/bind-src/value";
+constexpr char MINIOS_LAB_FS_BIND_TARGET[] = "/tmp/abi/fs-bind-target";
+constexpr char MINIOS_LAB_FS_BIND_TARGET_FILE[] = "/tmp/abi/fs-bind-target/value";
+constexpr char MINIOS_LAB_FS_BIND_TARGET_NEW[] = "/tmp/abi/fs-bind-target/new-value";
+constexpr char MINIOS_LAB_FS_BIND_FILE_SOURCE[] = "/tmp/abi/fs-mount-point/bind-file-src";
+constexpr char MINIOS_LAB_FS_BIND_FILE_TARGET[] = "/tmp/abi/fs-mount-point/bind-file-target";
+constexpr char MINIOS_LAB_FS_BIND_FILE_WRITTEN[] = "file-bound";
+constexpr char MINIOS_LAB_FS_BIND_TREE[] = "/tmp/abi/fs-mount-point/bind-tree";
+constexpr char MINIOS_LAB_FS_BIND_TREE_SOURCE[] = "/tmp/abi/fs-mount-point/bind-tree/src";
+constexpr char MINIOS_LAB_FS_BIND_TREE_NESTED[] = "/tmp/abi/fs-mount-point/bind-tree/src/nested";
+constexpr char MINIOS_LAB_FS_BIND_TREE_VALUE[] = "/tmp/abi/fs-mount-point/bind-tree/src/nested/value";
+constexpr char MINIOS_LAB_FS_BIND_TREE_NESTED_NEW[] = "/tmp/abi/fs-mount-point/bind-tree/src/nested/new";
+constexpr char MINIOS_LAB_FS_BIND_TREE_REC_NESTED_NEW[] = "/tmp/abi/fs-mount-point/bind-tree/rec/nested/new";
+constexpr char MINIOS_LAB_FS_BIND_TREE_SOURCE_TOP[] = "/tmp/abi/fs-mount-point/bind-tree/src/top";
+constexpr char MINIOS_LAB_FS_BIND_TREE_NONREC[] = "/tmp/abi/fs-mount-point/bind-tree/nonrec";
+constexpr char MINIOS_LAB_FS_BIND_TREE_NONREC_NESTED[] = "/tmp/abi/fs-mount-point/bind-tree/nonrec/nested";
+constexpr char MINIOS_LAB_FS_BIND_TREE_NONREC_VALUE[] = "/tmp/abi/fs-mount-point/bind-tree/nonrec/nested/value";
+constexpr char MINIOS_LAB_FS_BIND_TREE_REC[] = "/tmp/abi/fs-mount-point/bind-tree/rec";
+constexpr char MINIOS_LAB_FS_BIND_TREE_REC_TOP[] = "/tmp/abi/fs-mount-point/bind-tree/rec/top";
+constexpr char MINIOS_LAB_FS_BIND_TREE_REC_NESTED[] = "/tmp/abi/fs-mount-point/bind-tree/rec/nested";
+constexpr char MINIOS_LAB_FS_BIND_TREE_REC_VALUE[] = "/tmp/abi/fs-mount-point/bind-tree/rec/nested/value";
+constexpr char MINIOS_LAB_FS_MOVE_SOURCE[] = "/tmp/abi/fs-move-source";
+constexpr char MINIOS_LAB_FS_MOVE_SOURCE_CHILD[] = "/tmp/abi/fs-move-source/child";
+constexpr char MINIOS_LAB_FS_MOVE_SOURCE_CHILD_VALUE[] = "/tmp/abi/fs-move-source/child/value";
+constexpr char MINIOS_LAB_FS_MOVE_SOURCE_TOP[] = "/tmp/abi/fs-move-source/top";
+constexpr char MINIOS_LAB_FS_MOVE_PARENT[] = "/tmp/abi/fs-move-parent";
+constexpr char MINIOS_LAB_FS_MOVE_TARGET[] = "/tmp/abi/fs-move-parent/target";
+constexpr char MINIOS_LAB_FS_MOVE_TARGET_CHILD[] = "/tmp/abi/fs-move-parent/target/child";
+constexpr char MINIOS_LAB_FS_MOVE_TARGET_CHILD_VALUE[] = "/tmp/abi/fs-move-parent/target/child/value";
+constexpr char MINIOS_LAB_FS_MOVE_TARGET_TOP[] = "/tmp/abi/fs-move-parent/target/top";
+constexpr char MINIOS_LAB_FS_UNBIND_POINT[] = "/tmp/abi/fs-unbindable";
+constexpr char MINIOS_LAB_FS_UNBIND_SUB[] = "/tmp/abi/fs-unbindable/sub";
+constexpr char MINIOS_LAB_FS_UNBIND_TARGET[] = "/tmp/abi/fs-unbindable-target";
+constexpr char MINIOS_LAB_FS_PROP_POINT[] = "/tmp/abi/fs-prop";
+constexpr char MINIOS_LAB_FS_PROP_CHILD[] = "/tmp/abi/fs-prop/child";
+constexpr char MINIOS_LAB_FS_PROP_MARKER[] = "/tmp/abi/fs-prop/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_TEXT[] = "propagated";
+constexpr char MINIOS_LAB_FS_PROP_PRIVATE_POINT[] = "/tmp/abi/fs-prop-private";
+constexpr char MINIOS_LAB_FS_PROP_PRIVATE_CHILD[] = "/tmp/abi/fs-prop-private/child";
+constexpr char MINIOS_LAB_FS_PROP_PRIVATE_MARKER[] = "/tmp/abi/fs-prop-private/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_POINT[] = "/tmp/abi/fs-prop-slave";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT[] = "/tmp/abi/fs-prop-slave/from-parent";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT_FILE[] = "/tmp/abi/fs-prop-slave/from-parent/value";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD[] = "/tmp/abi/fs-prop-slave/from-child";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD_FILE[] = "/tmp/abi/fs-prop-slave/from-child/value";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_PARENT_TEXT[] = "slave-parent";
+constexpr char MINIOS_LAB_FS_PROP_SLAVE_CHILD_TEXT[] = "slave-child";
 constexpr key_t MINIOS_LAB_FS_IPC_KEY = 0x49504331;
 constexpr long MINIOS_LAB_FS_IPC_ROOT_TYPE = 1;
 constexpr long MINIOS_LAB_FS_IPC_CHILD_TYPE = 7;
@@ -5615,6 +5663,675 @@ bool mount_file_matches() {
     return length == expected && memcmp(text, MINIOS_LAB_FS_MOUNT_TEXT, expected) == 0;
 }
 
+int32_t mount_bind_check() {
+    (void)mkdir(MINIOS_LAB_FS_BIND_TARGET, 0755);
+    (void)mkdir(MINIOS_LAB_FS_BIND_SOURCE, 0755);
+    const auto source_file = open(MINIOS_LAB_FS_BIND_SOURCE_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (source_file < 0) {
+        return 1;
+    }
+    if (!write_text(source_file, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(source_file);
+        return 2;
+    }
+    close(source_file);
+    if (syscall(SYS_mount, MINIOS_LAB_FS_BIND_SOURCE, MINIOS_LAB_FS_BIND_TARGET, nullptr, MS_BIND, nullptr) != 0) {
+        return 3;
+    }
+    const auto read_bound = open(MINIOS_LAB_FS_BIND_TARGET_FILE, O_RDONLY);
+    if (read_bound < 0) {
+        return 4;
+    }
+    const auto content_ok = read_text(read_bound, MINIOS_LAB_FS_MOUNT_TEXT);
+    close(read_bound);
+    if (!content_ok) {
+        return 5;
+    }
+    const auto target_new = open(MINIOS_LAB_FS_BIND_TARGET_NEW, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (target_new < 0) {
+        return 6;
+    }
+    if (!write_text(target_new, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED)) {
+        close(target_new);
+        return 7;
+    }
+    close(target_new);
+    const auto source_visible = open("/tmp/abi/fs-mount-point/bind-src/new-value", O_RDONLY);
+    if (source_visible < 0) {
+        return 8;
+    }
+    const auto source_content_ok = read_text(source_visible, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED);
+    close(source_visible);
+    if (!source_content_ok) {
+        return 9;
+    }
+    struct stat bind_parent{};
+    struct stat abi_parent{};
+    if (stat("/tmp/abi/fs-bind-target/..", &bind_parent) != 0) {
+        return 12;
+    }
+    if (stat("/tmp/abi", &abi_parent) != 0) {
+        return 12;
+    }
+    if (bind_parent.st_ino != abi_parent.st_ino || bind_parent.st_dev != abi_parent.st_dev) {
+        return 13;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_TARGET, 0) != 0) {
+        return 10;
+    }
+    const auto gone = open(MINIOS_LAB_FS_BIND_TARGET_FILE, O_RDONLY);
+    if (gone != -1 || errno != ENOENT) {
+        return 11;
+    }
+    unlink(MINIOS_LAB_FS_BIND_TARGET_NEW);
+    unlink(MINIOS_LAB_FS_BIND_SOURCE_FILE);
+    rmdir(MINIOS_LAB_FS_BIND_SOURCE);
+    rmdir(MINIOS_LAB_FS_BIND_TARGET);
+
+    const auto file_source = open(MINIOS_LAB_FS_BIND_FILE_SOURCE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (file_source < 0) {
+        return 14;
+    }
+    if (!write_text(file_source, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(file_source);
+        return 15;
+    }
+    close(file_source);
+    const auto file_target = open(MINIOS_LAB_FS_BIND_FILE_TARGET, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (file_target < 0) {
+        return 16;
+    }
+    if (!write_text(file_target, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED)) {
+        close(file_target);
+        return 17;
+    }
+    close(file_target);
+    if (syscall(SYS_mount, MINIOS_LAB_FS_BIND_FILE_SOURCE, MINIOS_LAB_FS_BIND_FILE_TARGET, nullptr, MS_BIND, nullptr) !=
+        0) {
+        return 18;
+    }
+    const auto bound_file = open(MINIOS_LAB_FS_BIND_FILE_TARGET, O_RDONLY);
+    if (bound_file < 0) {
+        return 19;
+    }
+    const auto bound_file_ok = read_text(bound_file, MINIOS_LAB_FS_MOUNT_TEXT);
+    close(bound_file);
+    if (!bound_file_ok) {
+        return 20;
+    }
+    const auto bound_write = open(MINIOS_LAB_FS_BIND_FILE_TARGET, O_WRONLY | O_TRUNC);
+    if (bound_write < 0) {
+        return 21;
+    }
+    if (!write_text(bound_write, MINIOS_LAB_FS_BIND_FILE_WRITTEN)) {
+        close(bound_write);
+        return 22;
+    }
+    close(bound_write);
+    const auto file_source_check = open(MINIOS_LAB_FS_BIND_FILE_SOURCE, O_RDONLY);
+    if (file_source_check < 0) {
+        return 23;
+    }
+    const auto file_source_ok = read_text(file_source_check, MINIOS_LAB_FS_BIND_FILE_WRITTEN);
+    close(file_source_check);
+    if (!file_source_ok) {
+        return 24;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_FILE_TARGET, 0) != 0) {
+        return 25;
+    }
+    const auto file_target_restored = open(MINIOS_LAB_FS_BIND_FILE_TARGET, O_RDONLY);
+    if (file_target_restored < 0) {
+        return 26;
+    }
+    const auto file_target_ok = read_text(file_target_restored, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED);
+    close(file_target_restored);
+    if (!file_target_ok) {
+        return 27;
+    }
+    unlink(MINIOS_LAB_FS_BIND_FILE_SOURCE);
+    unlink(MINIOS_LAB_FS_BIND_FILE_TARGET);
+    return 0;
+}
+
+int32_t mount_recursive_bind_check() {
+    (void)mkdir(MINIOS_LAB_FS_BIND_TREE, 0755);
+    (void)mkdir(MINIOS_LAB_FS_BIND_TREE_SOURCE, 0755);
+    (void)mkdir(MINIOS_LAB_FS_BIND_TREE_NESTED, 0755);
+    (void)mkdir(MINIOS_LAB_FS_BIND_TREE_NONREC, 0755);
+    (void)mkdir(MINIOS_LAB_FS_BIND_TREE_REC, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_BIND_TREE_NESTED, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    const auto value = open(MINIOS_LAB_FS_BIND_TREE_VALUE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (value < 0) {
+        return 2;
+    }
+    if (!write_text(value, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(value);
+        return 3;
+    }
+    close(value);
+    if (syscall(SYS_mount, MINIOS_LAB_FS_BIND_TREE_SOURCE, MINIOS_LAB_FS_BIND_TREE_NONREC, nullptr, MS_BIND, nullptr) !=
+        0) {
+        return 4;
+    }
+    struct stat nonrec_nested{};
+    if (stat(MINIOS_LAB_FS_BIND_TREE_NONREC_NESTED, &nonrec_nested) != 0) {
+        return 5;
+    }
+    if (!S_ISDIR(nonrec_nested.st_mode)) {
+        return 5;
+    }
+    if (open(MINIOS_LAB_FS_BIND_TREE_NONREC_VALUE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 6;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_TREE_NONREC, 0) != 0) {
+        return 7;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_BIND_TREE_SOURCE, MINIOS_LAB_FS_BIND_TREE_REC, nullptr, MS_BIND | MS_REC,
+                nullptr) != 0) {
+        return 8;
+    }
+    const auto rec_value = open(MINIOS_LAB_FS_BIND_TREE_REC_VALUE, O_RDONLY);
+    if (rec_value < 0) {
+        return 9;
+    }
+    const auto rec_value_ok = read_text(rec_value, MINIOS_LAB_FS_MOUNT_TEXT);
+    close(rec_value);
+    if (!rec_value_ok) {
+        return 10;
+    }
+    const auto rec_top = open(MINIOS_LAB_FS_BIND_TREE_REC_TOP, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (rec_top < 0) {
+        return 11;
+    }
+    if (!write_text(rec_top, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED)) {
+        close(rec_top);
+        return 12;
+    }
+    close(rec_top);
+    const auto source_top = open(MINIOS_LAB_FS_BIND_TREE_SOURCE_TOP, O_RDONLY);
+    if (source_top < 0) {
+        return 13;
+    }
+    const auto source_top_ok = read_text(source_top, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED);
+    close(source_top);
+    if (!source_top_ok) {
+        return 14;
+    }
+    const auto nested_new = open(MINIOS_LAB_FS_BIND_TREE_REC_NESTED_NEW, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (nested_new < 0) {
+        return 15;
+    }
+    if (!write_text(nested_new, MINIOS_LAB_FS_BIND_FILE_WRITTEN)) {
+        close(nested_new);
+        return 16;
+    }
+    close(nested_new);
+    const auto source_nested_new = open(MINIOS_LAB_FS_BIND_TREE_NESTED_NEW, O_RDONLY);
+    if (source_nested_new < 0) {
+        return 17;
+    }
+    const auto source_nested_ok = read_text(source_nested_new, MINIOS_LAB_FS_BIND_FILE_WRITTEN);
+    close(source_nested_new);
+    if (!source_nested_ok) {
+        return 18;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_TREE_REC_NESTED, 0) != 0) {
+        return 19;
+    }
+    if (open(MINIOS_LAB_FS_BIND_TREE_REC_VALUE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 20;
+    }
+    const auto source_still = open(MINIOS_LAB_FS_BIND_TREE_VALUE, O_RDONLY);
+    if (source_still < 0) {
+        return 21;
+    }
+    const auto source_still_ok = read_text(source_still, MINIOS_LAB_FS_MOUNT_TEXT);
+    close(source_still);
+    if (!source_still_ok) {
+        return 22;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_TREE_REC, 0) != 0) {
+        return 23;
+    }
+    if (open(MINIOS_LAB_FS_BIND_TREE_REC_TOP, O_RDONLY) != -1 || errno != ENOENT) {
+        return 24;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_BIND_TREE_NESTED, 0) != 0) {
+        return 25;
+    }
+    unlink(MINIOS_LAB_FS_BIND_TREE_SOURCE_TOP);
+    rmdir(MINIOS_LAB_FS_BIND_TREE_NESTED);
+    rmdir(MINIOS_LAB_FS_BIND_TREE_SOURCE);
+    rmdir(MINIOS_LAB_FS_BIND_TREE_NONREC);
+    rmdir(MINIOS_LAB_FS_BIND_TREE_REC);
+    rmdir(MINIOS_LAB_FS_BIND_TREE);
+    return 0;
+}
+
+int32_t mount_move_check() {
+    (void)mkdir(MINIOS_LAB_FS_MOVE_SOURCE, 0755);
+    (void)mkdir(MINIOS_LAB_FS_MOVE_PARENT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_MOVE_TARGET, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOVE_SOURCE, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_MOVE_SOURCE_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOVE_SOURCE_CHILD, "tmpfs", 0, "") != 0) {
+        return 3;
+    }
+    const auto child_value = open(MINIOS_LAB_FS_MOVE_SOURCE_CHILD_VALUE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (child_value < 0) {
+        return 4;
+    }
+    if (!write_text(child_value, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(child_value);
+        return 5;
+    }
+    close(child_value);
+    const auto top_value = open(MINIOS_LAB_FS_MOVE_SOURCE_TOP, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (top_value < 0) {
+        return 6;
+    }
+    if (!write_text(top_value, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED)) {
+        close(top_value);
+        return 7;
+    }
+    close(top_value);
+    if (syscall(SYS_mount, MINIOS_LAB_FS_MOVE_SOURCE, MINIOS_LAB_FS_MOVE_TARGET, nullptr, MS_MOVE, nullptr) != 0) {
+        return 8;
+    }
+    if (open(MINIOS_LAB_FS_MOVE_SOURCE_TOP, O_RDONLY) != -1 || errno != ENOENT) {
+        return 9;
+    }
+    const auto moved_top = open(MINIOS_LAB_FS_MOVE_TARGET_TOP, O_RDONLY);
+    if (moved_top < 0) {
+        return 10;
+    }
+    const auto moved_top_ok = read_text(moved_top, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED);
+    close(moved_top);
+    if (!moved_top_ok) {
+        return 11;
+    }
+    const auto moved_child = open(MINIOS_LAB_FS_MOVE_TARGET_CHILD_VALUE, O_RDONLY);
+    if (moved_child < 0) {
+        return 12;
+    }
+    const auto moved_child_ok = read_text(moved_child, MINIOS_LAB_FS_MOUNT_TEXT);
+    close(moved_child);
+    if (!moved_child_ok) {
+        return 13;
+    }
+    struct stat moved_parent{};
+    struct stat expected_parent{};
+    if (stat("/tmp/abi/fs-move-parent/target/..", &moved_parent) != 0) {
+        return 14;
+    }
+    if (stat(MINIOS_LAB_FS_MOVE_PARENT, &expected_parent) != 0) {
+        return 14;
+    }
+    if (moved_parent.st_ino != expected_parent.st_ino || moved_parent.st_dev != expected_parent.st_dev) {
+        return 15;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOVE_SOURCE, 0) != -1 || errno != EINVAL) {
+        return 16;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOVE_TARGET_CHILD, 0) != 0) {
+        return 17;
+    }
+    if (open(MINIOS_LAB_FS_MOVE_TARGET_CHILD_VALUE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 18;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOVE_TARGET, 0) != 0) {
+        return 19;
+    }
+    if (open(MINIOS_LAB_FS_MOVE_TARGET_TOP, O_RDONLY) != -1 || errno != ENOENT) {
+        return 20;
+    }
+    rmdir(MINIOS_LAB_FS_MOVE_TARGET);
+    rmdir(MINIOS_LAB_FS_MOVE_PARENT);
+    rmdir(MINIOS_LAB_FS_MOVE_SOURCE);
+    return 0;
+}
+
+int32_t mount_unbindable_check() {
+    (void)mkdir(MINIOS_LAB_FS_UNBIND_POINT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_UNBIND_TARGET, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UNBIND_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_UNBIND_SUB, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_UNBIND_POINT, nullptr, MS_UNBINDABLE, nullptr) != 0) {
+        return 3;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_UNBIND_SUB, MINIOS_LAB_FS_UNBIND_TARGET, nullptr, MS_BIND, nullptr) != -1 ||
+        errno != EINVAL) {
+        return 4;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_UNBIND_POINT, nullptr, MS_PRIVATE, nullptr) != 0) {
+        return 5;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_UNBIND_SUB, MINIOS_LAB_FS_UNBIND_TARGET, nullptr, MS_BIND, nullptr) != 0) {
+        return 6;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UNBIND_TARGET, 0) != 0) {
+        return 7;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UNBIND_POINT, 0) != 0) {
+        return 8;
+    }
+    rmdir(MINIOS_LAB_FS_UNBIND_POINT);
+    rmdir(MINIOS_LAB_FS_UNBIND_TARGET);
+    return 0;
+}
+
+int32_t mount_propagation_private_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_PRIVATE_POINT, nullptr, MS_PRIVATE, nullptr) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_PRIVATE_CHILD, "tmpfs", 0, "") != 0) {
+        return 3;
+    }
+    const auto marker = open(MINIOS_LAB_FS_PROP_PRIVATE_MARKER, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (marker < 0) {
+        return 4;
+    }
+    const auto written = write_text(marker, MINIOS_LAB_FS_PROP_TEXT);
+    close(marker);
+    if (!written) {
+        return 5;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 6;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 7;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_PRIVATE_CHILD, 0) != 0) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t mount_propagation_private_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_PRIVATE_POINT, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_PRIVATE_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_PRIVATE_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_PRIVATE_POINT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_propagation_private_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    if (open(MINIOS_LAB_FS_PROP_PRIVATE_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 7;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 8;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 9;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 10;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_PRIVATE_POINT, 0) != 0) {
+        return 11;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_PRIVATE_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_PRIVATE_POINT);
+    return 0;
+}
+
+int32_t mount_propagation_slave_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_SLAVE_POINT, nullptr, MS_SLAVE, nullptr) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD, "tmpfs", 0, "") != 0) {
+        return 3;
+    }
+    const auto child_file = open(MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (child_file < 0) {
+        return 4;
+    }
+    const auto child_written = write_text(child_file, MINIOS_LAB_FS_PROP_SLAVE_CHILD_TEXT);
+    close(child_file);
+    if (!child_written) {
+        return 5;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 6;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 7;
+    }
+    const auto parent_file = open(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT_FILE, O_RDONLY);
+    if (parent_file < 0) {
+        return 8;
+    }
+    const auto parent_ok = read_text(parent_file, MINIOS_LAB_FS_PROP_SLAVE_PARENT_TEXT);
+    close(parent_file);
+    if (!parent_ok) {
+        return 9;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT, 0) != 0) {
+        return 10;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD, 0) != 0) {
+        return 11;
+    }
+    return 0;
+}
+
+int32_t mount_propagation_slave_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_SLAVE_POINT, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_SLAVE_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT, 0755) != 0) {
+        return 2;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD, 0755) != 0) {
+        return 3;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_SLAVE_POINT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 4;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 5;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 6;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_propagation_slave_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 7;
+    }
+    if (open(MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 8;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT, "tmpfs", 0, "") != 0) {
+        return 9;
+    }
+    const auto parent_file = open(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (parent_file < 0) {
+        return 10;
+    }
+    const auto parent_written = write_text(parent_file, MINIOS_LAB_FS_PROP_SLAVE_PARENT_TEXT);
+    close(parent_file);
+    if (!parent_written) {
+        return 11;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 12;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 13;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 14;
+    }
+    const auto parent_still = open(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT_FILE, O_RDONLY);
+    if (parent_still < 0) {
+        return 15;
+    }
+    const auto parent_still_ok = read_text(parent_still, MINIOS_LAB_FS_PROP_SLAVE_PARENT_TEXT);
+    close(parent_still);
+    if (!parent_still_ok) {
+        return 16;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT, 0) != 0) {
+        return 17;
+    }
+    if (open(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 18;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SLAVE_POINT, 0) != 0) {
+        return 19;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_SLAVE_FROM_PARENT);
+    rmdir(MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_SLAVE_POINT);
+    return 0;
+}
+
+int32_t mount_propagation_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_CHILD, "tmpfs", 0, "") != 0) {
+        return 2;
+    }
+    const auto marker = open(MINIOS_LAB_FS_PROP_MARKER, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (marker < 0) {
+        return 3;
+    }
+    const auto written = write_text(marker, MINIOS_LAB_FS_PROP_TEXT);
+    close(marker);
+    if (!written) {
+        return 4;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 5;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 6;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_CHILD, 0) != 0) {
+        return 7;
+    }
+    return 0;
+}
+
+int32_t mount_propagation_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_POINT, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_POINT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_propagation_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    char text[64]{};
+    size_t text_length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_PROP_MARKER, text, sizeof(text), text_length)) {
+        return 7;
+    }
+    if (strcmp(text, MINIOS_LAB_FS_PROP_TEXT) != 0) {
+        return 8;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 9;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 10;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    const auto gone = open(MINIOS_LAB_FS_PROP_MARKER, O_RDONLY);
+    if (gone != -1 || errno != ENOENT) {
+        return 12;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_POINT, 0) != 0) {
+        return 13;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_POINT);
+    return 0;
+}
+
 int32_t mount_flags_check() {
     if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_RDONLY, nullptr) != 0) {
         return 1;
@@ -5875,6 +6592,34 @@ int32_t mount_filesystem_child() {
     const auto flags_result = mount_flags_check();
     if (flags_result) {
         return 40 + flags_result;
+    }
+    const auto bind_result = mount_bind_check();
+    if (bind_result) {
+        return 60 + bind_result;
+    }
+    const auto recursive_bind_result = mount_recursive_bind_check();
+    if (recursive_bind_result) {
+        return 90 + recursive_bind_result;
+    }
+    const auto move_result = mount_move_check();
+    if (move_result) {
+        return 120 + move_result;
+    }
+    const auto unbindable_result = mount_unbindable_check();
+    if (unbindable_result) {
+        return 150 + unbindable_result;
+    }
+    const auto propagation_result = mount_propagation_check();
+    if (propagation_result) {
+        return 70 + propagation_result;
+    }
+    const auto propagation_private_result = mount_propagation_private_check();
+    if (propagation_private_result) {
+        return 180 + propagation_private_result;
+    }
+    const auto propagation_slave_result = mount_propagation_slave_check();
+    if (propagation_slave_result) {
+        return 200 + propagation_slave_result;
     }
     const auto grandchild = fork();
     if (grandchild < 0) {

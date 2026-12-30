@@ -343,10 +343,10 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     }
     ns->upper->private_mount = true;
     view->private_mount = true;
-    ns->upper->root->mount_root = true;
+    fs::mark_mount_root(ns->upper->root);
     ns->root = view->root;
     ns->root->parent = ns->root;
-    ns->root->mount_root = true;
+    fs::mark_mount_root(ns->root);
     memcpy(ns->root_path, path, bytes);
     ns->mount_table = fs::create_private_mount_table(ns->root);
     if (!ns->mount_table) {

@@ -499,6 +499,24 @@ i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out) {
     return 0;
 }
 
+i64 normalize_mount_argument(sched::Task& task, vaddr_t address, FullPath& out) {
+    if (!out.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    FullPath raw;
+    if (!raw.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto resolved = resolve_path(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), address, raw);
+    if (resolved) {
+        return resolved;
+    }
+    if (!paths::normalize("/", raw.get(), out.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    return 0;
+}
+
 fs::Inode* lookup_xattr_inode_at(sched::Task& task, i32 dirfd, vaddr_t source, bool follow, i64& error) {
     FullPath path;
     const auto resolved = resolve_path(task, dirfd, source, path);
@@ -2089,23 +2107,28 @@ i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
 }
 
 i64 mount_call(sched::Task& task, vaddr_t source, vaddr_t target, vaddr_t fs_type, u64 flags, vaddr_t data) {
-    (void)task;
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto remount = (flags & fs::MINIOS_FS_MOUNT_REMOUNT_FLAG) != 0;
-    if (!fs_type && !remount) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    FullPath target_path;
+    const auto target_result = normalize_mount_argument(task, target, target_path);
+    if (target_result) {
+        return target_result;
     }
-    syscall::detail::UserPath source_path;
+    FullPath source_path;
+    const char* source_text = "";
     if (source) {
-        if (!source_path.load(source)) {
+        char first = 0;
+        if (!copy_from_user(&first, source, 1)) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-    }
-    syscall::detail::UserPath target_path;
-    if (!target_path.load(target)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
+        if (first != '\0') {
+            const auto source_result = normalize_mount_argument(task, source, source_path);
+            if (source_result) {
+                return source_result;
+            }
+            source_text = source_path.get();
+        }
     }
     char filesystem[32]{};
     if (fs_type) {
@@ -2119,21 +2142,21 @@ i64 mount_call(sched::Task& task, vaddr_t source, vaddr_t target, vaddr_t fs_typ
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
-    const auto result = fs::mount_filesystem(source ? source_path.data() : "", target_path.data(), filesystem, flags,
-                                             data ? data_path.data() : "");
+    const auto result =
+        fs::mount_filesystem(source_text, target_path.get(), filesystem, flags, data ? data_path.data() : "");
     return static_cast<i64>(result);
 }
 
 i64 umount2_call(sched::Task& task, vaddr_t target, u32 flags) {
-    (void)task;
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    syscall::detail::UserPath target_path;
-    if (!target_path.load(target)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    FullPath target_path;
+    const auto target_result = normalize_mount_argument(task, target, target_path);
+    if (target_result) {
+        return target_result;
     }
-    return static_cast<i64>(fs::unmount_filesystem(target_path.data(), flags));
+    return static_cast<i64>(fs::unmount_filesystem(target_path.get(), flags));
 }
 
 i64 uname_call(sched::Task& task, vaddr_t destination) {

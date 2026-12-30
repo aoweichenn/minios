@@ -59,6 +59,13 @@ constexpr u64 MINIOS_FS_MOUNT_NODEV_FLAG = 4ULL;
 constexpr u64 MINIOS_FS_MOUNT_NOEXEC_FLAG = 8ULL;
 constexpr u64 MINIOS_FS_MOUNT_SYNCHRONOUS_FLAG = 16ULL;
 constexpr u64 MINIOS_FS_MOUNT_REMOUNT_FLAG = 32ULL;
+constexpr u64 MINIOS_FS_MOUNT_BIND_FLAG = 4096ULL;
+constexpr u64 MINIOS_FS_MOUNT_MOVE_FLAG = 8192ULL;
+constexpr u64 MINIOS_FS_MOUNT_REC_FLAG = 16384ULL;
+constexpr u64 MINIOS_FS_MOUNT_PRIVATE_FLAG = 1ULL << 18;
+constexpr u64 MINIOS_FS_MOUNT_SLAVE_FLAG = 1ULL << 19;
+constexpr u64 MINIOS_FS_MOUNT_SHARED_FLAG = 1ULL << 20;
+constexpr u64 MINIOS_FS_MOUNT_UNBINDABLE_FLAG = 1ULL << 17;
 constexpr u64 MINIOS_FS_UMOUNT_DETACH_FLAG = 2ULL;
 constexpr u64 MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG = 256ULL;
 constexpr u64 MINIOS_FS_MOUNT_NOATIME_FLAG = 1024ULL;
@@ -293,6 +300,8 @@ struct Dentry {
     Superblock* owner_sb = nullptr;  // 发布后固定，独立于可被替换的 inode。
     lib::Atomic<u64> namespace_version{0};
     bool mount_root = false;
+    bool mount_root_permanent = false;
+    u32 mount_pin_count = 0;
     lib::ListHead negative_link{};
     void init_lists() { this->negative_link.init(); }
 };
@@ -475,6 +484,9 @@ File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 [[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr, bool follow_final = true);
 void inode_get_ref(Inode* inode);
 void inode_put_ref(Inode* inode);
+void mark_mount_root(Dentry* dentry);
+void pin_mount_root(Dentry* dentry);
+void unpin_mount_root(Dentry* dentry);
 void superblock_retain_user(Superblock* sb);
 void superblock_release_user(Superblock* sb);
 [[nodiscard]] bool mount_readonly(const Inode& inode);

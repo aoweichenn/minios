@@ -780,7 +780,14 @@ i64 install_seccomp_strict(sched::Task& task) {
     return 0;
 }
 
-i64 install_seccomp_filter(sched::Task& task, vaddr_t address) {
+i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
+    constexpr u64 MINIOS_PROC_LINUX_SECCOMP_FILTER_FLAG_TSYNC = 1ULL << 0;
+    constexpr u64 MINIOS_PROC_LINUX_SECCOMP_FILTER_FLAG_SPEC_ALLOW = 1ULL << 2;
+    constexpr u64 MINIOS_PROC_LINUX_SECCOMP_FILTER_KNOWN_FLAGS =
+        MINIOS_PROC_LINUX_SECCOMP_FILTER_FLAG_TSYNC | MINIOS_PROC_LINUX_SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+    if ((flags & ~MINIOS_PROC_LINUX_SECCOMP_FILTER_KNOWN_FLAGS) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if (!task.process) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
@@ -876,10 +883,7 @@ i64 seccomp_call(sched::Task& task, u64 operation, u64 flags, vaddr_t args) {
         return install_seccomp_strict(task);
     }
     if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_FILTER) {
-        if (flags) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        return install_seccomp_filter(task, args);
+        return install_seccomp_filter(task, flags, args);
     }
     if (operation == MINIOS_PROC_LINUX_SECCOMP_OP_GET_ACTION_AVAIL) {
         if (flags) {
@@ -943,7 +947,7 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
             return install_seccomp_strict(task);
         }
         if (arg2 == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER) {
-            return install_seccomp_filter(task, arg3);
+            return install_seccomp_filter(task, 0, arg3);
         }
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }

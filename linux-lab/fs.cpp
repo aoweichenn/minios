@@ -60,6 +60,8 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_GET_ACTION_AVAIL = 2;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_GET_NOTIF_SIZES = 3;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_UNKNOWN = 0xF0;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_UNKNOWN_FLAG = 0x40;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_SPEC_ALLOW = 4U;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_STRICT = 1;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_FILTER = 2;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_NOTIF_BYTES = 80;
@@ -4187,6 +4189,32 @@ int32_t procinfo_seccomp_trap_handler_child() {
     return syscall(SYS_getppid) >= 0 ? 0 : 7;
 }
 
+int32_t procinfo_seccomp_flags_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSockFilter filter[] = {
+        {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, 0},
+        {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ERRNO | 1U},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+    };
+    auto program = make_sock_fprog(filter, 4);
+    const auto flags = MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC | MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, flags,
+                reinterpret_cast<unsigned long>(&program)) != 0) {
+        return 2;
+    }
+    errno = 0;
+    if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+        return 3;
+    }
+    if (syscall(SYS_getppid) < 0) {
+        return 4;
+    }
+    return 0;
+}
+
 int32_t procinfo_seccomp_action_filter_child(uint32_t action) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return 1;
@@ -4288,6 +4316,20 @@ int32_t procinfo_seccomp() {
     }
     if (!WIFSIGNALED(kill_status) || WTERMSIG(kill_status) != SIGKILL) {
         return 14;
+    }
+    const auto filter_flags_child = fork();
+    if (filter_flags_child < 0) {
+        return 36;
+    }
+    if (!filter_flags_child) {
+        _exit(procinfo_seccomp_flags_child());
+    }
+    int32_t filter_flags_status = 0;
+    if (waitpid(filter_flags_child, &filter_flags_status, 0) != filter_flags_child) {
+        return 37;
+    }
+    if (!WIFEXITED(filter_flags_status) || WEXITSTATUS(filter_flags_status) != 0) {
+        return 38;
     }
     const auto filter_kill = fork();
     if (filter_kill < 0) {

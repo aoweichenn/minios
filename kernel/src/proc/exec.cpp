@@ -520,6 +520,8 @@ public:
                     task.pdeath_signal = 0;
                 }
                 sched::set_cmdline(*task.process, args.values, args.argc);
+                memset(task.process->exe_path, 0, sizeof(task.process->exe_path));
+                strncpy(task.process->exe_path, path, sizeof(task.process->exe_path) - 1);
                 const auto env_count = args.count - args.argc;
                 sched::set_environ(*task.process, args.values + args.argc, env_count);
                 memcpy(task.process->saved_auxv, this->auxv_, sizeof(task.process->saved_auxv));

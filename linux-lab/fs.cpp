@@ -3071,6 +3071,110 @@ int32_t procinfo_wchan() {
     return 0;
 }
 
+int32_t procinfo_extra_views() {
+    if (!directory_has_entry("/proc/self", "auxv")) {
+        return 1;
+    }
+    if (!directory_has_entry("/proc/self", "cwd")) {
+        return 2;
+    }
+    if (!directory_has_entry("/proc/self", "root")) {
+        return 3;
+    }
+    if (!directory_has_entry("/proc/self", "exe")) {
+        return 4;
+    }
+    if (!directory_has_entry("/proc", "uptime")) {
+        return 5;
+    }
+    if (!directory_has_entry("/proc", "version")) {
+        return 6;
+    }
+    if (!directory_has_entry("/proc", "filesystems")) {
+        return 7;
+    }
+    if (!directory_has_entry("/proc/sys/kernel", "hostname")) {
+        return 8;
+    }
+    if (!directory_has_entry("/proc/sys/kernel", "domainname")) {
+        return 9;
+    }
+    char cwd[128]{};
+    if (!getcwd(cwd, sizeof(cwd))) {
+        return 10;
+    }
+    char link[256]{};
+    const auto cwd_length = readlink("/proc/self/cwd", link, sizeof(link) - 1);
+    if (cwd_length != static_cast<ssize_t>(strlen(cwd))) {
+        return 11;
+    }
+    if (memcmp(link, cwd, static_cast<size_t>(cwd_length)) != 0) {
+        return 12;
+    }
+    link[cwd_length] = '\0';
+    const auto root_length = readlink("/proc/self/root", link, sizeof(link) - 1);
+    if (root_length != 1 || link[0] != '/') {
+        return 13;
+    }
+    const auto exe_length = readlink("/proc/self/exe", link, sizeof(link) - 1);
+    if (exe_length <= 0) {
+        return 14;
+    }
+    link[exe_length] = '\0';
+    if (strcmp(link, "/musl") != 0) {
+        return 15;
+    }
+    char auxv[1024]{};
+    size_t auxv_length = 0;
+    if (!read_status_text("/proc/self/auxv", auxv, sizeof(auxv), auxv_length)) {
+        return 16;
+    }
+    if (auxv_length % 16 != 0) {
+        return 17;
+    }
+    bool pagesz_found = false;
+    bool null_found = false;
+    for (size_t i = 0; i + 16 <= auxv_length; i += 16) {
+        uint64_t key = 0;
+        uint64_t value = 0;
+        memcpy(&key, auxv + i, sizeof(key));
+        memcpy(&value, auxv + i + 8, sizeof(value));
+        if (key == 6 && value == 4096) {
+            pagesz_found = true;
+        }
+        if (key == 0) {
+            null_found = true;
+            break;
+        }
+    }
+    if (!pagesz_found || !null_found) {
+        return 18;
+    }
+    char text[256]{};
+    size_t text_length = 0;
+    if (!read_status_text("/proc/uptime", text, sizeof(text), text_length)) {
+        return 19;
+    }
+    if (strchr(text, '.') == nullptr || strchr(text, ' ') == nullptr) {
+        return 20;
+    }
+    memset(text, 0, sizeof(text));
+    if (!read_status_text("/proc/version", text, sizeof(text), text_length)) {
+        return 21;
+    }
+    if (strncmp(text, "Linux version ", 14) != 0) {
+        return 22;
+    }
+    memset(text, 0, sizeof(text));
+    if (!read_status_text("/proc/filesystems", text, sizeof(text), text_length)) {
+        return 23;
+    }
+    if (strstr(text, "tmpfs") == nullptr) {
+        return 24;
+    }
+    return 0;
+}
+
 int32_t procinfo() {
     const auto saved_mask = umask(0022);
     char buffer[2048]{};
@@ -3344,6 +3448,11 @@ int32_t procinfo() {
     if (auxv) {
         umask(saved_mask);
         return 200 + auxv;
+    }
+    const auto extra_views = procinfo_extra_views();
+    if (extra_views) {
+        umask(saved_mask);
+        return 280 + extra_views;
     }
     const auto misc_prctls = procinfo_misc_prctls();
     if (misc_prctls) {
@@ -4179,6 +4288,12 @@ constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
 constexpr size_t MINIOS_LAB_FS_UTS_FIELD_BYTES = 65;
 constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
 constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
+constexpr char MINIOS_LAB_FS_UTS_HOSTNAME_LINE[] = "minios-uts\n";
+constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME_LINE[] = "minios.domain\n";
+constexpr char MINIOS_LAB_FS_UTS_PROC_HOSTNAME[] = "proc-host";
+constexpr char MINIOS_LAB_FS_UTS_PROC_DOMAINNAME[] = "proc.domain";
+constexpr char MINIOS_LAB_FS_UTS_PROC_HOSTNAME_LINE[] = "proc-host\n";
+constexpr char MINIOS_LAB_FS_UTS_PROC_DOMAINNAME_LINE[] = "proc.domain\n";
 constexpr char MINIOS_LAB_FS_MOUNT_POINT[] = "/tmp/abi/fs-mount-point";
 constexpr char MINIOS_LAB_FS_MOUNT_FILE[] = "/tmp/abi/fs-mount-point/mounted";
 constexpr char MINIOS_LAB_FS_MOUNT_LINK[] = "/tmp/abi/fs-mount-point/link";
@@ -6007,6 +6122,54 @@ int32_t uts_namespace_child() {
     }
     if (strcmp(hostname, MINIOS_LAB_FS_UTS_HOSTNAME) != 0) {
         return 30;
+    }
+    char proc_name[256]{};
+    size_t proc_length = 0;
+    if (!read_status_text("/proc/sys/kernel/hostname", proc_name, sizeof(proc_name), proc_length)) {
+        return 46;
+    }
+    if (strcmp(proc_name, MINIOS_LAB_FS_UTS_HOSTNAME_LINE) != 0) {
+        return 47;
+    }
+    memset(proc_name, 0, sizeof(proc_name));
+    if (!read_status_text("/proc/sys/kernel/domainname", proc_name, sizeof(proc_name), proc_length)) {
+        return 48;
+    }
+    if (strcmp(proc_name, MINIOS_LAB_FS_UTS_DOMAINNAME_LINE) != 0) {
+        return 49;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/hostname", MINIOS_LAB_FS_UTS_PROC_HOSTNAME_LINE)) {
+        return 50;
+    }
+    if (syscall(SYS_uname, &updated) != 0) {
+        return 51;
+    }
+    if (strcmp(updated.nodename, MINIOS_LAB_FS_UTS_PROC_HOSTNAME) != 0) {
+        return 52;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/domainname", MINIOS_LAB_FS_UTS_PROC_DOMAINNAME_LINE)) {
+        return 53;
+    }
+    if (syscall(SYS_uname, &updated) != 0) {
+        return 54;
+    }
+    if (strcmp(updated.domainname, MINIOS_LAB_FS_UTS_PROC_DOMAINNAME) != 0) {
+        return 55;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/hostname", MINIOS_LAB_FS_UTS_HOSTNAME_LINE)) {
+        return 56;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/domainname", MINIOS_LAB_FS_UTS_DOMAINNAME_LINE)) {
+        return 57;
+    }
+    if (syscall(SYS_uname, &updated) != 0) {
+        return 58;
+    }
+    if (strcmp(updated.nodename, MINIOS_LAB_FS_UTS_HOSTNAME) != 0) {
+        return 59;
+    }
+    if (strcmp(updated.domainname, MINIOS_LAB_FS_UTS_DOMAINNAME) != 0) {
+        return 60;
     }
     const auto grandchild = fork();
     if (grandchild < 0) {

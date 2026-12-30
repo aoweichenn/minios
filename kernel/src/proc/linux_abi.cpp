@@ -71,6 +71,7 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER = 57;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_IO_FLUSHER = 58;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS = 39;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TID_ADDRESS = 40;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP = 24;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT = 47;
@@ -792,6 +793,13 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
             }
         }
         return static_cast<i64>(bytes);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_TID_ADDRESS) {
+        if (arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        u64 address = task.clear_child_tid;
+        return copy_to_user(arg2, &address, sizeof(address)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS) {
         if (arg2 != 1 || arg3 != 0) {

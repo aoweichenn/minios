@@ -838,6 +838,11 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->process->pgid = task->pid;
         task->process->sid = task->pid;
         set_cmdline(*task->process, cmdline, cmdline_count);
+        if (cmdline_count && cmdline) {
+            if (cmdline[0]) {
+                strncpy(task->process->exe_path, cmdline[0], sizeof(task->process->exe_path) - 1);
+            }
+        }
         if (saved_auxv && saved_auxv_words) {
             const auto words = saved_auxv_words < abi::MINIOS_ABI_EXEC_AUXV_WORDS
                                    ? saved_auxv_words
@@ -1028,6 +1033,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
+                memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));
                 process.cmdline_len = parent->cmdline_len;
                 memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
                 child->oom_score_adj = current()->oom_score_adj;

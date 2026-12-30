@@ -173,6 +173,7 @@ struct Process {
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
+    char exe_path[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
     char cmdline[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
     u32 cmdline_len = 0;
     char environ[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};

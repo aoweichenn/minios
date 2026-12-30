@@ -256,9 +256,10 @@ void dispatch(arch::trap::TrapFrame* frame) {
     frame->sepc += arch::MINIOS_ARCH_ECALL_INSTRUCTION_BYTES;
     auto& task = *sched::current();
     if (task.mm && task.mm->linux_abi) {
+        const auto entry = sched::ptrace_syscall_entry(task, *frame);
         const auto argument = frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
         const auto nr = frame->regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
-        const auto result = linux_abi::dispatch(*frame);
+        const auto result = entry.skip ? entry.result : linux_abi::dispatch(*frame);
         constexpr i64 MINIOS_PROC_LINUX_INTERRUPTED_ERROR = -4;
         const auto canceled = result == sched::MINIOS_SCHED_IO_CANCELED_ERROR && task.canceled();
         const auto interrupted = canceled || result == MINIOS_PROC_LINUX_INTERRUPTED_ERROR;
@@ -268,6 +269,7 @@ void dispatch(arch::trap::TrapFrame* frame) {
         }
         frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] =
             static_cast<u64>(canceled ? MINIOS_PROC_LINUX_INTERRUPTED_ERROR : result);
+        sched::ptrace_syscall_exit(task, *frame);
         return;
     }
     const auto result = invoke(task, *frame);

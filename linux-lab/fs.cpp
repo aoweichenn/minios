@@ -42,6 +42,45 @@ lab_riscv_clone3:
 .size lab_riscv_clone3, .-lab_riscv_clone3
 )");
 
+extern "C" long lab_riscv_ptrace_getpid();
+extern "C" long lab_riscv_ptrace_stop_and_step(int32_t tgid, int32_t tid);
+extern "C" void lab_riscv_ptrace_step_site();
+extern "C" void lab_riscv_ptrace_branch_target();
+asm(R"(
+.text
+.globl lab_riscv_ptrace_getpid
+.type lab_riscv_ptrace_getpid,@function
+lab_riscv_ptrace_getpid:
+    li a7, 172
+    ecall
+    ret
+.size lab_riscv_ptrace_getpid, .-lab_riscv_ptrace_getpid
+
+.globl lab_riscv_ptrace_stop_and_step
+.type lab_riscv_ptrace_stop_and_step,@function
+lab_riscv_ptrace_stop_and_step:
+    mv t0, a0
+    mv t1, a1
+    li a7, 131
+    mv a0, t0
+    mv a1, t1
+    li a2, 19
+    ecall
+.globl lab_riscv_ptrace_step_site
+.type lab_riscv_ptrace_step_site,@function
+lab_riscv_ptrace_step_site:
+    addi a0, zero, 3
+    addi a1, zero, 4
+    bne a0, a1, lab_riscv_ptrace_branch_target
+    addi a0, zero, 99
+.globl lab_riscv_ptrace_branch_target
+.type lab_riscv_ptrace_branch_target,@function
+lab_riscv_ptrace_branch_target:
+    addi a0, zero, 7
+    ret
+.size lab_riscv_ptrace_step_site, .-lab_riscv_ptrace_step_site
+)");
+
 namespace fs_tests {
 namespace {
 constexpr int32_t MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST = 0x41555856;
@@ -76,6 +115,31 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_TRACE_DATA = 0x1234U;
 constexpr uint64_t MINIOS_LAB_FS_SECCOMP_PTRACE_SPOOF_VALUE = 0x5A5AULL;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER = 17U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER = 10U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_PEEKDATA_REQUEST = 2U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_POKEDATA_REQUEST = 5U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_REQUEST = 9U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST = 16U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_DETACH_REQUEST = 17U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SYSCALL_REQUEST = 24U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SEIZE_REQUEST = 0x4206U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_INTERRUPT_REQUEST = 0x4207U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACESYSGOOD = 1U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_STOP = 128U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SYSCALL_STOP_SIGNAL = 0x85U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_NEXT_PC_OFFSET = 2U;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_ATTACH_EXIT_CODE = 9;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_SEIZE_EXIT_CODE = 10;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_SIGNAL_EXIT_CODE = 55;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_DETACH_SIGNAL_EXIT_CODE = 77;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_PEEK_EXIT_CODE = 42;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_EXIT_CODE = 7;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_A0_VALUE = 3U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_A1_VALUE = 4U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_BRANCH_VALUE = 7U;
+constexpr int32_t MINIOS_LAB_FS_PTRACE_WORKER_EXIT_CODE = 0;
+constexpr uint64_t MINIOS_LAB_FS_PTRACE_SHARED_INITIAL = 0x1122334455667788ULL;
+constexpr uint64_t MINIOS_LAB_FS_PTRACE_SHARED_POKED = 0x8877665544332211ULL;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_MAX_SYSCALL_STOPS = 200U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_LOG = 0x7FFC0000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_ALLOW = 0x7FFF0000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_AUDIT_ARCH_RISCV64 = 0xC00000F3U;
@@ -173,6 +237,10 @@ struct LabSeccompNotifAddFd {
     uint32_t srcfd;
     uint32_t newfd;
     uint32_t newfd_flags;
+};
+struct LabPtraceIovec {
+    uint64_t base;
+    uint64_t length;
 };
 static_assert(sizeof(LabSockFilter) == 8);
 static_assert(sizeof(LabSockFprog) == 16);
@@ -5631,10 +5699,6 @@ int32_t procinfo_seccomp_trace_tracer_scenario() {
     if (message != MINIOS_LAB_FS_SECCOMP_PTRACE_TRACE_DATA) {
         return 10;
     }
-    struct LabPtraceIovec {
-        uint64_t base;
-        uint64_t length;
-    };
     uint64_t regs[32]{};
     LabPtraceIovec iovec{reinterpret_cast<uint64_t>(regs), sizeof(regs)};
     if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_GETREGSET, child,
@@ -5660,6 +5724,487 @@ int32_t procinfo_seccomp_trace_tracer_scenario() {
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return 16;
+    }
+    return 0;
+}
+
+volatile uint64_t g_lab_ptrace_shared_value = 0;
+volatile uint64_t g_lab_ptrace_attach_flag = 0;
+volatile uint64_t g_lab_ptrace_seize_flag = 0;
+volatile sig_atomic_t g_lab_ptrace_usr1_seen = 0;
+
+void lab_ptrace_usr1_handler(int32_t) {
+    g_lab_ptrace_usr1_seen = 1;
+}
+
+long procinfo_ptrace_call(uint32_t request, int32_t pid, uint64_t address, uint64_t data) {
+    return syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, static_cast<long>(request), static_cast<long>(pid),
+                   static_cast<long>(address), static_cast<long>(data));
+}
+
+bool procinfo_ptrace_get_regs(int32_t pid, uint64_t (&regs)[32]) {
+    LabPtraceIovec iovec{reinterpret_cast<uint64_t>(regs), sizeof(regs)};
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETREGSET, pid, MINIOS_LAB_FS_SECCOMP_PTRACE_NT_PRSTATUS,
+                             reinterpret_cast<uint64_t>(&iovec)) != 0) {
+        return false;
+    }
+    return iovec.length == sizeof(regs);
+}
+
+bool procinfo_ptrace_set_regs(int32_t pid, uint64_t (&regs)[32]) {
+    LabPtraceIovec iovec{reinterpret_cast<uint64_t>(regs), sizeof(regs)};
+    return procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETREGSET, pid, MINIOS_LAB_FS_SECCOMP_PTRACE_NT_PRSTATUS,
+                                reinterpret_cast<uint64_t>(&iovec)) == 0;
+}
+
+bool procinfo_wait_stopped(pid_t child, int32_t expected_signal, int32_t& status) {
+    status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    if (!WIFSTOPPED(status)) {
+        return false;
+    }
+    return WSTOPSIG(status) == expected_signal;
+}
+
+bool procinfo_wait_exited(pid_t child, int32_t expected_code, int32_t& status) {
+    status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    if (!WIFEXITED(status)) {
+        return false;
+    }
+    return WEXITSTATUS(status) == expected_code;
+}
+
+int32_t procinfo_ptrace_peek_scenario() {
+    g_lab_ptrace_shared_value = MINIOS_LAB_FS_PTRACE_SHARED_INITIAL;
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(2);
+        }
+        _exit(g_lab_ptrace_shared_value == MINIOS_LAB_FS_PTRACE_SHARED_POKED ? MINIOS_LAB_FS_PTRACE_PEEK_EXIT_CODE : 3);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGSTOP, status)) {
+        return 2;
+    }
+    uint64_t value = 0;
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_PEEKDATA_REQUEST, child,
+                             reinterpret_cast<uint64_t>(&g_lab_ptrace_shared_value),
+                             reinterpret_cast<uint64_t>(&value)) != 0) {
+        return 3;
+    }
+    if (value != MINIOS_LAB_FS_PTRACE_SHARED_INITIAL) {
+        return 4;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_POKEDATA_REQUEST, child,
+                             reinterpret_cast<uint64_t>(&g_lab_ptrace_shared_value),
+                             MINIOS_LAB_FS_PTRACE_SHARED_POKED) != 0) {
+        return 5;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+        return 6;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_PEEK_EXIT_CODE, status)) {
+        return 7;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_signal_scenario() {
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        signal(SIGUSR1, SIG_IGN);
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (kill(getpid(), SIGUSR1) != 0) {
+            _exit(2);
+        }
+        _exit(MINIOS_LAB_FS_PTRACE_SIGNAL_EXIT_CODE);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGUSR1, status)) {
+        return 2;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+        return 3;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_SIGNAL_EXIT_CODE, status)) {
+        return 4;
+    }
+    g_lab_ptrace_usr1_seen = 0;
+    const auto detached = fork();
+    if (detached < 0) {
+        return 5;
+    }
+    if (!detached) {
+        signal(SIGUSR1, lab_ptrace_usr1_handler);
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(2);
+        }
+        while (!g_lab_ptrace_usr1_seen) {
+            pause();
+        }
+        _exit(MINIOS_LAB_FS_PTRACE_DETACH_SIGNAL_EXIT_CODE);
+    }
+    if (!procinfo_wait_stopped(detached, SIGSTOP, status)) {
+        return 6;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, detached, 0, SIGUSR1) != 0) {
+        return 7;
+    }
+    if (!procinfo_wait_exited(detached, MINIOS_LAB_FS_PTRACE_DETACH_SIGNAL_EXIT_CODE, status)) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_attach_scenario() {
+    g_lab_ptrace_attach_flag = 0;
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        while (!g_lab_ptrace_attach_flag) {
+        }
+        _exit(MINIOS_LAB_FS_PTRACE_ATTACH_EXIT_CODE);
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST, child, 0, 0) != 0) {
+        return 2;
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGSTOP, status)) {
+        return 3;
+    }
+    if ((static_cast<uint32_t>(status) >> 16) != 0) {
+        return 4;
+    }
+    errno = 0;
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_INTERRUPT_REQUEST, child, 0, 0) != -1 || errno != EIO) {
+        return 5;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_POKEDATA_REQUEST, child,
+                             reinterpret_cast<uint64_t>(&g_lab_ptrace_attach_flag), 1) != 0) {
+        return 6;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, child, 0, 0) != 0) {
+        return 7;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_ATTACH_EXIT_CODE, status)) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_seize_scenario() {
+    g_lab_ptrace_seize_flag = 0;
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        while (!g_lab_ptrace_seize_flag) {
+        }
+        _exit(MINIOS_LAB_FS_PTRACE_SEIZE_EXIT_CODE);
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SEIZE_REQUEST, child, 0, MINIOS_LAB_FS_PTRACE_O_TRACESYSGOOD) != 0) {
+        return 2;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_INTERRUPT_REQUEST, child, 0, 0) != 0) {
+        return 3;
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGTRAP, status)) {
+        return 4;
+    }
+    if ((static_cast<uint32_t>(status) >> 16) != MINIOS_LAB_FS_PTRACE_EVENT_STOP) {
+        return 5;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_POKEDATA_REQUEST, child,
+                             reinterpret_cast<uint64_t>(&g_lab_ptrace_seize_flag), 1) != 0) {
+        return 6;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, child, 0, 0) != 0) {
+        return 7;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_SEIZE_EXIT_CODE, status)) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_syscall_scenario() {
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(2);
+        }
+        (void)lab_riscv_ptrace_getpid();
+        _exit(0);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGSTOP, status)) {
+        return 2;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, child, 0, MINIOS_LAB_FS_PTRACE_O_TRACESYSGOOD) !=
+        0) {
+        return 3;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SYSCALL_REQUEST, child, 0, 0) != 0) {
+        return 4;
+    }
+    bool saw_entry = false;
+    bool saw_exit = false;
+    bool finished = false;
+    for (uint32_t stop = 0; stop < MINIOS_LAB_FS_PTRACE_MAX_SYSCALL_STOPS; ++stop) {
+        status = 0;
+        if (waitpid(child, &status, 0) != child) {
+            return 5;
+        }
+        if (!WIFSTOPPED(status)) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                return 6;
+            }
+            finished = true;
+            break;
+        }
+        if (WSTOPSIG(status) != static_cast<int32_t>(MINIOS_LAB_FS_PTRACE_SYSCALL_STOP_SIGNAL)) {
+            return 7;
+        }
+        uint64_t regs[32]{};
+        if (!procinfo_ptrace_get_regs(child, regs)) {
+            return 8;
+        }
+        if (!saw_entry) {
+            if (regs[MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER] == MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID) {
+                saw_entry = true;
+                regs[MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER] = MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPPID;
+                if (!procinfo_ptrace_set_regs(child, regs)) {
+                    return 9;
+                }
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SYSCALL_REQUEST, child, 0, 0) != 0) {
+                    return 10;
+                }
+                continue;
+            }
+        } else if (!saw_exit) {
+            if (regs[MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER] == MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPPID) {
+                saw_exit = true;
+                if (regs[MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER] != static_cast<uint64_t>(getpid())) {
+                    return 11;
+                }
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+                    return 12;
+                }
+                continue;
+            }
+        }
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SYSCALL_REQUEST, child, 0, 0) != 0) {
+            return 13;
+        }
+    }
+    if (!finished) {
+        return 14;
+    }
+    if (!saw_entry) {
+        return 14;
+    }
+    if (!saw_exit) {
+        return 14;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_singlestep_scenario() {
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        const auto result = lab_riscv_ptrace_stop_and_step(getpid(), static_cast<int32_t>(syscall(SYS_gettid)));
+        _exit(static_cast<int32_t>(result));
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(child, SIGSTOP, status)) {
+        return 2;
+    }
+    const auto site = reinterpret_cast<uint64_t>(&lab_riscv_ptrace_step_site);
+    const auto target = reinterpret_cast<uint64_t>(&lab_riscv_ptrace_branch_target);
+    uint64_t regs[32]{};
+    if (!procinfo_ptrace_get_regs(child, regs)) {
+        return 3;
+    }
+    if (running_minios()) {
+        if (regs[0] != site) {
+            return 4;
+        }
+        const auto step = MINIOS_LAB_FS_PTRACE_SINGLESTEP_NEXT_PC_OFFSET;
+        const uint64_t expected_pcs[] = {site + step, site + 2 * step, site + 4 * step, target, target + step};
+        const uint64_t expected_a0[] = {MINIOS_LAB_FS_PTRACE_SINGLESTEP_A0_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A0_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A0_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A0_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_BRANCH_VALUE};
+        const uint64_t expected_a1[] = {0, MINIOS_LAB_FS_PTRACE_SINGLESTEP_A1_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A1_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A1_VALUE,
+                                        MINIOS_LAB_FS_PTRACE_SINGLESTEP_A1_VALUE};
+        for (size_t i = 0; i < sizeof(expected_pcs) / sizeof(expected_pcs[0]); ++i) {
+            if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SINGLESTEP_REQUEST, child, 0, 0) != 0) {
+                return 5;
+            }
+            if (!procinfo_wait_stopped(child, SIGTRAP, status)) {
+                return 6;
+            }
+            if ((static_cast<uint32_t>(status) >> 16) != 0) {
+                return 7;
+            }
+            uint64_t stepped[32]{};
+            if (!procinfo_ptrace_get_regs(child, stepped)) {
+                return 8;
+            }
+            if (stepped[0] != expected_pcs[i]) {
+                return 9;
+            }
+            if (stepped[MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER] != expected_a0[i]) {
+                return 10;
+            }
+            if (i > 0 && stepped[MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER + 1] != expected_a1[i]) {
+                return 11;
+            }
+        }
+    } else {
+        errno = 0;
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_SINGLESTEP_REQUEST, child, 0, 0) != -1 || errno != EIO) {
+            return 11;
+        }
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+        return 12;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_SINGLESTEP_EXIT_CODE, status)) {
+        return 13;
+    }
+    return 0;
+}
+
+volatile int32_t g_lab_ptrace_worker_ready = 0;
+volatile int32_t g_lab_ptrace_worker_tid = 0;
+volatile uint64_t g_lab_ptrace_worker_loop = 1;
+
+void* lab_ptrace_worker(void*) {
+    g_lab_ptrace_worker_tid = static_cast<int32_t>(syscall(SYS_gettid));
+    g_lab_ptrace_worker_ready = 1;
+    while (g_lab_ptrace_worker_loop) {
+    }
+    return nullptr;
+}
+
+int32_t procinfo_ptrace_thread_scenario() {
+    g_lab_ptrace_worker_ready = 0;
+    g_lab_ptrace_worker_tid = 0;
+    g_lab_ptrace_worker_loop = 1;
+    int32_t pipefd[2]{};
+    if (pipe(pipefd) != 0) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 2;
+    }
+    if (!child) {
+        close(pipefd[0]);
+        pthread_t worker{};
+        if (pthread_create(&worker, nullptr, lab_ptrace_worker, nullptr) != 0) {
+            _exit(1);
+        }
+        while (!g_lab_ptrace_worker_ready) {
+        }
+        const auto tid = g_lab_ptrace_worker_tid;
+        if (write(pipefd[1], &tid, sizeof(tid)) != static_cast<ssize_t>(sizeof(tid))) {
+            _exit(2);
+        }
+        close(pipefd[1]);
+        if (pthread_join(worker, nullptr) != 0) {
+            _exit(3);
+        }
+        _exit(MINIOS_LAB_FS_PTRACE_WORKER_EXIT_CODE);
+    }
+    close(pipefd[1]);
+    int32_t tid = 0;
+    const auto received = read(pipefd[0], &tid, sizeof(tid));
+    close(pipefd[0]);
+    if (received != static_cast<ssize_t>(sizeof(tid)) || tid <= 0) {
+        kill(child, SIGKILL);
+        return 3;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST, tid, 0, 0) != 0) {
+        kill(child, SIGKILL);
+        return 4;
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(tid, SIGSTOP, status)) {
+        kill(child, SIGKILL);
+        return 5;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_POKEDATA_REQUEST, tid,
+                             reinterpret_cast<uint64_t>(&g_lab_ptrace_worker_loop), 0) != 0) {
+        kill(child, SIGKILL);
+        return 6;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tid, 0, 0) != 0) {
+        kill(child, SIGKILL);
+        return 7;
+    }
+    if (!procinfo_wait_exited(tid, MINIOS_LAB_FS_PTRACE_WORKER_EXIT_CODE, status)) {
+        kill(child, SIGKILL);
+        return 8;
+    }
+    if (!procinfo_wait_exited(child, MINIOS_LAB_FS_PTRACE_WORKER_EXIT_CODE, status)) {
+        return 9;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_core() {
+    const int32_t checks[] = {
+        procinfo_ptrace_peek_scenario(),   procinfo_ptrace_signal_scenario(),  procinfo_ptrace_attach_scenario(),
+        procinfo_ptrace_seize_scenario(),  procinfo_ptrace_syscall_scenario(), procinfo_ptrace_singlestep_scenario(),
+        procinfo_ptrace_thread_scenario(),
+    };
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
+        if (checks[i] != 0) {
+            return static_cast<int32_t>(10 * (i + 1)) + checks[i];
+        }
     }
     return 0;
 }
@@ -7031,6 +7576,10 @@ int32_t procinfo_seccomp() {
     const auto trace_tracer_status = procinfo_seccomp_trace_tracer_scenario();
     if (trace_tracer_status != 0) {
         return 50 + trace_tracer_status;
+    }
+    const auto ptrace_status = procinfo_ptrace_core();
+    if (ptrace_status != 0) {
+        return 70 + ptrace_status;
     }
     const auto filter_log = fork();
     if (filter_log < 0) {

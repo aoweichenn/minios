@@ -6,6 +6,7 @@ class Registry {
 public:
     Registry();
     lib::ListHead& tasks() const;
+    lib::ListHead& ptrace_zombies() const;
 
 private:
     sync::IrqLockGuard guard_;

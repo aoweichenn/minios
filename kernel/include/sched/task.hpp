@@ -17,6 +17,9 @@ namespace fs {
 class FdTable;
 struct File;
 }  // namespace fs
+namespace arch::trap {
+struct TrapFrame;
+}
 namespace proc {
 struct PidNamespace;
 struct MountNamespace;
@@ -158,10 +161,45 @@ struct Task {
     AllocationFault heap_fault;
     AllocationFault page_fault;
 #endif
-    i32 oom_score_adj = 0;                                     // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
-    u32 pdeath_signal = 0;                                     // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
-    bool no_new_privs = false;                                 // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
-    proc::seccomp::ThreadState seccomp{};                      // 每线程独立的 seccomp 模式与过滤链头引用
+    i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    u32 pdeath_signal = 0;                 // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
+    bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
+    proc::seccomp::ThreadState seccomp{};  // 每线程独立的 seccomp 模式与过滤链头引用
+
+    // Linux ptrace 状态按线程独立。tracer 进程对象在跟踪关系存续期间由任务表保护。
+    Process* ptrace_tracer = nullptr;
+    u32 ptrace_options = 0;
+    bool ptrace_seized = false;
+    bool ptrace_stopped = false;
+    bool ptrace_stop_reported = false;
+    u32 ptrace_event = 0;
+    u32 ptrace_stop_signal = 5;
+    u64 ptrace_message = 0;
+    arch::trap::TrapFrame* ptrace_frame = nullptr;
+    bool ptrace_syscall_trace = false;
+    bool ptrace_syscall_active = false;
+    bool ptrace_at_syscall_entry = false;
+    bool ptrace_step_syscall = false;
+    bool ptrace_step_armed = false;
+    vaddr_t ptrace_step_addr = 0;
+    u16 ptrace_step_original = 0;
+    u32 ptrace_pending_stop = 0;
+    u32 ptrace_resume_signal = 0;
+    bool ptrace_pending_signal_valid = false;
+    u32 ptrace_pending_signal_number = 0;
+    i32 ptrace_pending_signal_code = 0;
+    u32 ptrace_pending_signal_sender = 0;
+    u32 ptrace_pending_signal_sender_uid = 0;
+    u64 ptrace_pending_signal_value = 0;
+    i32 ptrace_pending_signal_error = 0;
+    u64 ptrace_pending_signal_payload0 = 0;
+    u64 ptrace_pending_signal_payload1 = 0;
+    bool ptrace_pending_signal_custom = false;
+    u32 ptrace_busy = 0;
+    bool ptrace_worker_zombie = false;
+    u32 ptrace_zombie_pid = 0;
+    u32 ptrace_zombie_pgid = 0;
+    lib::ListHead ptrace_zombie_link{};
     bool io_flusher = false;                                   // PR_SET_IO_FLUSHER; 仅保存状态
     u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口
     lib::Atomic<bool> io_canceled{false};                      // 仅在执行可取消请求期间有效。

@@ -64,6 +64,7 @@ Task g_boot_tasks[arch::MINIOS_ARCH_SMP_CPU_LIMIT];  // PID 1 (init) on boot har
 
 sync::IrqSpinLock g_all_tasks_lock;
 lib::ListHead g_all_tasks;
+lib::ListHead g_ptrace_zombies;
 WaitQueueHead g_child_wait;
 lib::Atomic<u64> g_child_events{0};
 
@@ -132,13 +133,22 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
 }
 
 // 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
-void release_thread(Task* task) {
+void release_thread_resources(Task* task) {
     delete task->signals;
+    task->signals = nullptr;
     proc::seccomp::put(task->seccomp.filter);
     task->seccomp.filter = nullptr;
     fs::close(task->command_output);
+    task->command_output = nullptr;
     proc::container::detach(*task);
-    mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+    if (task->kstack_base) {
+        mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+        task->kstack_base = 0;
+    }
+}
+
+void release_thread(Task* task) {
+    release_thread_resources(task);
     delete task;
 }
 
@@ -195,23 +205,6 @@ void reparent_child_locked(Process& child, Process& reaper) {
 
 // 末线程离开后，孤儿优先转交给最近的存活 subreaper；否则交给内核 init 自动收割。
 void adopt_locked(Process& parent, lib::ListHead& retired) {
-    auto& traced_children = parent.children;
-    for (auto* node = traced_children.next; node != &traced_children; node = node->next) {
-        auto* const child = lib::container_of(node, &Process::sibling);
-        if (child->tracer != &parent) {
-            continue;
-        }
-        child->tracer = nullptr;
-        child->trace_options = 0;
-        if (!child->ptrace_stopped) {
-            continue;
-        }
-        child->ptrace_stopped = false;
-        child->ptrace_stop_reported = false;
-        child->ptrace_event = 0;
-        child->ptrace_frame = nullptr;
-        detail::notify_change_locked(*child);
-    }
     const auto sender_pid = parent.owner ? parent.owner->visible_pid() : 0;
     auto* const reaper = nearest_subreaper_locked(&parent);
     while (!parent.children.empty()) {
@@ -275,6 +268,49 @@ void terminate_pid_namespace_locked(Task& pid1_task) {
     }
 }
 
+// 跟踪者进程最后一个线程退出时解除全部跟踪关系；已停止的跟踪对象恢复执行，
+// 已退出的被跟踪线程僵尸随 retired 一并释放。
+void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
+    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+        auto* const task = lib::container_of(link, &Task::all_link);
+        if (task->ptrace_tracer != &tracer) {
+            continue;
+        }
+        task->ptrace_tracer = nullptr;
+        task->ptrace_options = 0;
+        task->ptrace_seized = false;
+        task->ptrace_syscall_trace = false;
+        task->ptrace_syscall_active = false;
+        task->ptrace_at_syscall_entry = false;
+        task->ptrace_step_syscall = false;
+        task->ptrace_pending_stop = 0;
+        const auto was_stopped = task->ptrace_stopped;
+        task->ptrace_stopped = false;
+        task->ptrace_stop_reported = false;
+        task->ptrace_event = 0;
+        task->ptrace_stop_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
+        task->ptrace_frame = nullptr;
+        if (was_stopped) {
+            task->ptrace_resume_signal = task->ptrace_pending_signal_valid ? task->ptrace_pending_signal_number : 0;
+            if (task->process) {
+                detail::notify_change_locked(*task->process);
+            }
+        }
+    }
+    auto* node = g_ptrace_zombies.next;
+    while (node != &g_ptrace_zombies) {
+        auto* const next = node->next;
+        auto* const task = lib::container_of(node, &Task::ptrace_zombie_link);
+        if (task->ptrace_tracer == &tracer) {
+            node->unlink();
+            task->ptrace_tracer = nullptr;
+            task->all_link.init();
+            retired.push_back(&task->all_link);
+        }
+        node = next;
+    }
+}
+
 bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     if (worker) {
         task.workers.fetch_sub(1);
@@ -293,6 +329,7 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     if (!p->leader_done || task.workers.load()) {
         return false;
     }
+    release_ptrace_tracer_locked(*p, retired);
     detail::leave_session_locked(*p);
     adopt_locked(*p, retired);
     if (p->owner && p->owner->pid_ns) {
@@ -320,12 +357,35 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
 
 void finish_exit(Task* prev, Task* leader) {
     if (leader) {
+        bool traced_zombie = false;
         {
             sync::IrqLockGuard registry(g_all_tasks_lock);
+            auto* const tracer = prev->ptrace_tracer;
+            traced_zombie = tracer != nullptr;
             prev->member_link.unlink();
             prev->all_link.unlink();
+            if (traced_zombie) {
+                prev->ptrace_worker_zombie = true;
+                prev->ptrace_zombie_pid = tracer->owner
+                                              ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
+                                              : prev->visible_pid();
+                prev->ptrace_zombie_pgid = prev->process ? prev->process->pgid : 0;
+                prev->reap_ready = true;
+                prev->ptrace_stopped = false;
+                prev->ptrace_stop_reported = false;
+                prev->ptrace_zombie_link.init();
+                g_ptrace_zombies.push_back(&prev->ptrace_zombie_link);
+                detail::notify_change_locked(*tracer);
+            }
         }
-        release_thread(prev);
+        if (traced_zombie) {
+            release_thread_resources(prev);
+            prev->process = nullptr;
+            prev->mm = nullptr;
+            prev->fd_table = nullptr;
+        } else {
+            release_thread(prev);
+        }
     }
     lib::ListHead retired;
     bool kernel_waiter = false;
@@ -690,6 +750,10 @@ void init() {
 detail::Registry::Registry() : guard_(g_all_tasks_lock) {}
 lib::ListHead& detail::Registry::tasks() const {
     return g_all_tasks;
+}
+
+lib::ListHead& detail::Registry::ptrace_zombies() const {
+    return g_ptrace_zombies;
 }
 
 Task* current() {
@@ -1709,6 +1773,10 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
 }
 
 void detail::reap_child(Task* target) {
+    if (target->ptrace_worker_zombie) {
+        delete target;
+        return;
+    }
     delete target->signals;
     proc::seccomp::put(target->seccomp.filter);
     target->seccomp.filter = nullptr;

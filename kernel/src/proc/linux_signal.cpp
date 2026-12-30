@@ -287,7 +287,7 @@ i64 restore(arch::trap::TrapFrame& regs) {
 
 void deliver(arch::trap::TrapFrame& frame) {
     sched::Delivery delivery;
-    const auto available = sched::next_signal(delivery);
+    const auto available = sched::next_signal(delivery, &frame);
     auto& task = *sched::current();
     auto& pending = task.signals->signal_return;
     if (pending.restart) {
@@ -308,6 +308,17 @@ void deliver(arch::trap::TrapFrame& frame) {
 
 void fault(arch::trap::TrapFrame& frame, u32 number) {
     auto& task = *sched::current();
+    if (task.ptrace_tracer) {
+        const auto injected = sched::ptrace_fault_stop(task, frame, number);
+        if (task.io_canceled.load() ||
+            task.group_leader().group_exit.load() != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+            return;
+        }
+        if (!injected) {
+            return;
+        }
+        number = injected;
+    }
     if (task.signals->signal_mask.load() & sched::signal_bit(number)) {
         maybe_dump_core(task, number, frame);
         sched::exit_current(-static_cast<i32>(number));

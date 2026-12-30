@@ -13,11 +13,14 @@
 #include <mm/vmscan.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 extern "C" void kernel_trap_entry();
 
 namespace arch::trap {
+
+constexpr u32 MINIOS_ARCH_TRAP_SIGNAL_TRAP = 5;
 
 namespace {
 
@@ -144,6 +147,13 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
         }
         --cpu.irq_depth;
     } else {
+        sched::Task* const user_task = sched::current();
+        if (user_task && user_task->process) {
+            const bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+            if (from_user && code != MINIOS_ARCH_EXC_BREAKPOINT_CODE) {
+                sched::ptrace_cancel_orphan_step(*user_task, *tf);
+            }
+        }
         switch (code) {
             case MINIOS_ARCH_EXC_ECALL_USER_CODE: {
                 // Enable interrupts while servicing blocking syscalls
@@ -195,8 +205,18 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     arch::trap::cause_name(tf->scause), tf->scause, tf->sepc, tf->stval);
             }
             case MINIOS_ARCH_EXC_BREAKPOINT_CODE: {
-                u16 first{};
                 const auto user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                if (user) {
+                    auto* const cur = sched::current();
+                    if (cur && cur->process) {
+                        if (sched::ptrace_handle_breakpoint(*cur, *tf)) {
+                            break;
+                        }
+                        proc::linux_abi::fault(*tf, arch::trap::MINIOS_ARCH_TRAP_SIGNAL_TRAP);
+                        break;
+                    }
+                }
+                u16 first{};
                 if (user) {
                     const auto loaded = proc::syscall::copy_from_user(&first, tf->sepc, sizeof(first));
                     if (!loaded) {

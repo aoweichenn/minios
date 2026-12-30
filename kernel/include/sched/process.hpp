@@ -152,13 +152,6 @@ struct Process {
     bool executed = false;
     bool leader_done = false;
     bool dumpable = true;
-    Process* tracer = nullptr;
-    u32 trace_options = 0;
-    bool ptrace_stopped = false;
-    bool ptrace_stop_reported = false;
-    u32 ptrace_event = 0;
-    u64 ptrace_message = 0;
-    arch::trap::TrapFrame* ptrace_frame = nullptr;
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
     bool thp_disable = false;
@@ -213,14 +206,29 @@ struct WaitOptions {
 
 // 只从活跃的 Linux 线程调用。按本进程的子链扫描，退出状态已经编码，失败返回负 errno。
 [[nodiscard]] i64 wait_process(WaitOptions options, i32& status);
-// 最小 ptrace 子集：父进程跟踪直接子进程的 seccomp TRACE 停止与寄存器。
+// ptrace 核心：按线程保存跟踪关系、停止状态与恢复模式。目标停止时允许检查/改写。
 [[nodiscard]] i64 ptrace_traceme(Task& caller);
 [[nodiscard]] i64 ptrace_set_options(Task& caller, i32 pid, u64 options);
 [[nodiscard]] i64 ptrace_get_eventmsg(Task& caller, i32 pid, u64& message);
 [[nodiscard]] i64 ptrace_get_regs(Task& caller, i32 pid, u64* regs);
 [[nodiscard]] i64 ptrace_set_regs(Task& caller, i32 pid, const u64* regs);
+[[nodiscard]] i64 ptrace_peek(Task& caller, i32 pid, vaddr_t address, u64& value);
+[[nodiscard]] i64 ptrace_poke(Task& caller, i32 pid, vaddr_t address, u64 value);
 [[nodiscard]] i64 ptrace_continue(Task& caller, i32 pid, u32 signal);
+[[nodiscard]] i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address);
+[[nodiscard]] i64 ptrace_detach(Task& caller, i32 pid, u32 signal);
+[[nodiscard]] i64 ptrace_interrupt(Task& caller, i32 pid);
+[[nodiscard]] i64 ptrace_resume(Task& caller, i32 pid, u32 signal, u32 mode);
+struct PtraceSyscallEntry {
+    bool skip = false;
+    i64 result = 0;
+};
+[[nodiscard]] PtraceSyscallEntry ptrace_syscall_entry(Task& task, arch::trap::TrapFrame& frame);
+void ptrace_syscall_exit(Task& task, arch::trap::TrapFrame& frame);
 [[nodiscard]] bool ptrace_seccomp_trace(Task& task, u32 data, arch::trap::TrapFrame& frame);
+[[nodiscard]] bool ptrace_handle_breakpoint(Task& task, arch::trap::TrapFrame& frame);
+[[nodiscard]] u32 ptrace_fault_stop(Task& task, arch::trap::TrapFrame& frame, u32 signal);
+void ptrace_cancel_orphan_step(Task& task, arch::trap::TrapFrame& frame);
 // 候选映像已全部准备好。选举唯一 exec 调用者，取消其他成员并等待其真正切离内核栈。
 // 失败不改变用户映像。成功后调用方必须立即提交新地址空间。
 [[nodiscard]] bool begin_exec();
@@ -233,7 +241,7 @@ void finish_exec();
 [[nodiscard]] bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64 payload0, u64 payload1);
 // 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。
 [[nodiscard]] bool take_signal(u64 wanted, Delivery& out);
-[[nodiscard]] bool next_signal(Delivery& out);
+[[nodiscard]] bool next_signal(Delivery& out, arch::trap::TrapFrame* frame = nullptr);
 [[nodiscard]] u64 pending_signals();
 // 调用者已持任务表锁，向目标进程投递内核产生的信号（如 PDEATHSIG）。
 void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, u32 sender_uid);

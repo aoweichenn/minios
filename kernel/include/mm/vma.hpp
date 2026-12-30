@@ -180,4 +180,9 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // should be retried; false if SIGSEGV.
 bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause);
 
+// 调试器访问另一地址空间的用户内存。读取按需缺页并复制；写入遵循 FOLL_FORCE
+// 语义：私有只读映射会先打破 COW，共享只读映射拒绝写入。可睡眠，调用方不得持锁。
+[[nodiscard]] bool ptrace_read_memory(MmStruct* mm, vaddr_t addr, void* dst, usize len);
+[[nodiscard]] bool ptrace_write_memory(MmStruct* mm, vaddr_t addr, const void* src, usize len);
+
 }  // namespace mm

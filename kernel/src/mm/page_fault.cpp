@@ -251,12 +251,12 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
     return true;
 }
 
-bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
-    if (!(*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
+// 将私有页变为可被内核改写的独占页。writable=false 时仍可复制 COW 页，
+// 但保留只读 PTE（用于 ptrace 写只读代码页和临时断点）。
+bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level, bool writable) {
+    if (!(*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
         return false;
     }
-    // If COW fault hits a shared 2 MiB HugePage, split it to 4 KiB
-    // first!
     if (level == 1 && sv39::pte_is_leaf(*pte)) {
         if (!sv39::split_huge_page(mm->page_table, page_va)) {
             return false;
@@ -268,19 +268,30 @@ bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
             return false;
         }
     }
+    if (*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK) {
+        if (!writable) {
+            return false;
+        }
+        *pte |= sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        arch::sfence_vma_addr(page_va);
+        return true;
+    }
 
     paddr_t old_pa = sv39::pte_to_pa(*pte);
     Page* old_page = buddy::pa_to_page(old_pa);
     u32 refs = old_page->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-
     if (refs > 1) {
         paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
         if (new_pa == 0) {
             return false;
         }
         memcpy(arch::direct_ptr<void>(new_pa), arch::direct_ptr<const void>(old_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES);
-        u64 new_flags = (*pte & sv39::MINIOS_MM_PTE_FLAGS_MASK & ~sv39::MINIOS_MM_PTE_COW_MASK) |
-                        sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        u64 new_flags = *pte & sv39::MINIOS_MM_PTE_FLAGS_MASK & ~sv39::MINIOS_MM_PTE_COW_MASK;
+        if (writable) {
+            new_flags |= sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        } else {
+            new_flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
+        }
         const auto tracked = vmscan::rmap_add(new_pa, mm, page_va);
         if (!tracked) {
             buddy::free_page(new_pa);
@@ -291,10 +302,82 @@ bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
         arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);
         buddy::put_page(old_pa);
     } else {
-        *pte = (*pte & ~sv39::MINIOS_MM_PTE_COW_MASK) | sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        *pte &= ~sv39::MINIOS_MM_PTE_COW_MASK;
+        if (writable) {
+            *pte |= sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_DIRTY_MASK;
+        } else {
+            *pte &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
+        }
     }
     arch::sfence_vma_addr(page_va);
+    return true;
+}
+
+bool resolve_cow_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 level) {
+    if (!(*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
+        return false;
+    }
+    if (!break_private_page_locked(mm, page_va, pte, level, true)) {
+        return false;
+    }
     ++mm->cow_faults;
+    return true;
+}
+
+bool ensure_ptrace_page_present(MmStruct* mm, vaddr_t page_va) {
+    {
+        sync::IrqLockGuard guard(mm->lock);
+        const auto* vma = mm_find_vma(mm, page_va);
+        if (!vma || !(vma->flags & MINIOS_MM_VMA_READ_MASK)) {
+            return false;
+        }
+        paddr_t pa = 0;
+        u64 flags = 0;
+        if (sv39::translate(mm->page_table, page_va, pa, &flags)) {
+            if ((flags & sv39::MINIOS_MM_PTE_USER_MASK) && (flags & sv39::MINIOS_MM_PTE_READ_MASK)) {
+                return true;
+            }
+        }
+    }
+    return do_page_fault(mm, page_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+}
+
+bool translate_ptrace_page_locked(MmStruct* mm, vaddr_t page_va, paddr_t& pa) {
+    u64 flags = 0;
+    if (!sv39::translate(mm->page_table, page_va, pa, &flags)) {
+        return false;
+    }
+    if (!(flags & sv39::MINIOS_MM_PTE_USER_MASK)) {
+        return false;
+    }
+    return (flags & sv39::MINIOS_MM_PTE_READ_MASK) != 0;
+}
+
+bool read_ptrace_page(MmStruct* mm, vaddr_t page_va, vaddr_t addr, void* buffer, usize bytes) {
+    sync::IrqLockGuard guard(mm->lock);
+    paddr_t pa = 0;
+    if (!translate_ptrace_page_locked(mm, page_va, pa)) {
+        return false;
+    }
+    const auto offset = static_cast<usize>(addr - page_va);
+    if (offset + bytes > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return false;
+    }
+    memcpy(buffer, arch::direct_ptr<const u8>(pa) + offset, bytes);
+    return true;
+}
+
+bool write_ptrace_page(MmStruct* mm, vaddr_t page_va, vaddr_t addr, const void* buffer, usize bytes) {
+    sync::IrqLockGuard guard(mm->lock);
+    paddr_t pa = 0;
+    if (!translate_ptrace_page_locked(mm, page_va, pa)) {
+        return false;
+    }
+    const auto offset = static_cast<usize>(addr - page_va);
+    if (offset + bytes > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return false;
+    }
+    memcpy(arch::direct_ptr<u8>(pa) + offset, buffer, bytes);
     return true;
 }
 
@@ -370,5 +453,106 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
     }
     // 文件读取可阻塞，退出地址空间锁后再访问页缓存。
     return resolve_file_fault(mm, page_va, mapping, write);
+}
+
+bool ptrace_read_memory(MmStruct* mm, vaddr_t addr, void* dst, usize len) {
+    if (len == 0) {
+        return true;
+    }
+    if (!mm || !dst) {
+        return false;
+    }
+    if (addr < MINIOS_MM_USER_SPACE_START || addr >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    if (len > MINIOS_MM_USER_SPACE_END - addr) {
+        return false;
+    }
+    auto* out = static_cast<u8*>(dst);
+    usize remaining = len;
+    while (remaining) {
+        const auto page_va = addr & ~(MINIOS_MM_PAGE_SIZE_BYTES - 1);
+        if (!ensure_ptrace_page_present(mm, page_va)) {
+            return false;
+        }
+        const auto chunk = remaining < MINIOS_MM_PAGE_SIZE_BYTES - (addr - page_va)
+                               ? remaining
+                               : MINIOS_MM_PAGE_SIZE_BYTES - (addr - page_va);
+        if (!read_ptrace_page(mm, page_va, addr, out, chunk)) {
+            return false;
+        }
+        addr += chunk;
+        out += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+bool ptrace_write_memory(MmStruct* mm, vaddr_t addr, const void* src, usize len) {
+    if (len == 0) {
+        return true;
+    }
+    if (!mm || !src) {
+        return false;
+    }
+    if (addr < MINIOS_MM_USER_SPACE_START || addr >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    if (len > MINIOS_MM_USER_SPACE_END - addr) {
+        return false;
+    }
+    auto* in = static_cast<const u8*>(src);
+    usize remaining = len;
+    while (remaining) {
+        const auto page_va = addr & ~(MINIOS_MM_PAGE_SIZE_BYTES - 1);
+        bool vma_writable = false;
+        bool vma_shared_file = false;
+        {
+            sync::IrqLockGuard guard(mm->lock);
+            const auto* vma = mm_find_vma(mm, page_va);
+            if (!vma || !(vma->flags & MINIOS_MM_VMA_READ_MASK)) {
+                return false;
+            }
+            vma_writable = (vma->flags & MINIOS_MM_VMA_WRITE_MASK) != 0;
+            vma_shared_file = (vma->flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK)) ==
+                              (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK);
+            if (vma_shared_file && !vma_writable) {
+                return false;
+            }
+        }
+        if (vma_writable) {
+            if (!do_page_fault(mm, page_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE)) {
+                return false;
+            }
+        } else {
+            if (!ensure_ptrace_page_present(mm, page_va)) {
+                return false;
+            }
+            sync::IrqLockGuard guard(mm->lock);
+            i32 level = 0;
+            auto* pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
+            if (!pte || !(*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+                return false;
+            }
+            const auto old_pa = sv39::pte_to_pa(*pte);
+            const auto refs =
+                buddy::pa_to_page(old_pa)->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+            if ((*pte & sv39::MINIOS_MM_PTE_COW_MASK) || refs > 1) {
+                if (!break_private_page_locked(mm, page_va, pte, level, false)) {
+                    return false;
+                }
+            }
+        }
+        const auto chunk = remaining < MINIOS_MM_PAGE_SIZE_BYTES - (addr - page_va)
+                               ? remaining
+                               : MINIOS_MM_PAGE_SIZE_BYTES - (addr - page_va);
+        if (!write_ptrace_page(mm, page_va, addr, in, chunk)) {
+            return false;
+        }
+        addr += chunk;
+        in += chunk;
+        remaining -= chunk;
+    }
+    return true;
 }
 }  // namespace mm

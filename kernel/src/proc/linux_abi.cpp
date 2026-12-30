@@ -3636,7 +3636,7 @@ i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_ad
     if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (iovec.length < proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT * sizeof(u64)) {
+    if (iovec.length == 0 || iovec.length % sizeof(u64) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
@@ -3644,10 +3644,12 @@ i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_ad
     if (result < 0) {
         return result;
     }
-    if (!copy_to_user(iovec.base, regs, sizeof(regs))) {
+    const auto total = sizeof(regs);
+    const auto copied = iovec.length < total ? static_cast<usize>(iovec.length) : total;
+    if (!copy_to_user(iovec.base, regs, copied)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    iovec.length = sizeof(regs);
+    iovec.length = copied;
     if (!copy_to_user(iovec_address, &iovec, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
@@ -3662,18 +3664,24 @@ i64 ptrace_regset_set(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_ad
     if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (iovec.length < proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT * sizeof(u64)) {
+    if (iovec.length == 0 || iovec.length % sizeof(u64) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
-    if (!copy_from_user(regs, iovec.base, sizeof(regs))) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
-    const auto result = sched::ptrace_set_regs(task, pid, regs);
+    const auto result = sched::ptrace_get_regs(task, pid, regs);
     if (result < 0) {
         return result;
     }
-    iovec.length = sizeof(regs);
+    const auto total = sizeof(regs);
+    const auto copied = iovec.length < total ? static_cast<usize>(iovec.length) : total;
+    if (!copy_from_user(regs, iovec.base, copied)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    const auto updated = sched::ptrace_set_regs(task, pid, regs);
+    if (updated < 0) {
+        return updated;
+    }
+    iovec.length = copied;
     if (!copy_to_user(iovec_address, &iovec, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
@@ -3690,6 +3698,59 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_CONT) {
         return sched::ptrace_continue(task, pid, static_cast<u32>(data));
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_PEEKTEXT ||
+        request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_PEEKDATA) {
+        u64 value = 0;
+        const auto result = sched::ptrace_peek(task, pid, address, value);
+        if (result < 0) {
+            return result;
+        }
+        if (!copy_to_user(data, &value, sizeof(value))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_POKETEXT ||
+        request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_POKEDATA) {
+        return sched::ptrace_poke(task, pid, address, data);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_ATTACH) {
+        return sched::ptrace_attach(task, pid, false, 0, 0);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SEIZE) {
+        return sched::ptrace_attach(task, pid, true, data, address);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_DETACH) {
+        return sched::ptrace_detach(task, pid, static_cast<u32>(data));
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_INTERRUPT) {
+        return sched::ptrace_interrupt(task, pid);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SYSCALL) {
+        return sched::ptrace_resume(task, pid, static_cast<u32>(data), proc::ptrace::MINIOS_PROC_PTRACE_RESUME_SYSCALL);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SINGLESTEP) {
+        return sched::ptrace_resume(task, pid, static_cast<u32>(data),
+                                    proc::ptrace::MINIOS_PROC_PTRACE_RESUME_SINGLESTEP);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETREGS ||
+        request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETREGS) {
+        u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
+        if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETREGS) {
+            if (!copy_from_user(regs, address, sizeof(regs))) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            return sched::ptrace_set_regs(task, pid, regs);
+        }
+        const auto result = sched::ptrace_get_regs(task, pid, regs);
+        if (result < 0) {
+            return result;
+        }
+        if (!copy_to_user(address, regs, sizeof(regs))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETOPTIONS) {
         return sched::ptrace_set_options(task, pid, data);
@@ -3711,7 +3772,7 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETREGSET) {
         return ptrace_regset_set(task, pid, address, data);
     }
-    return MINIOS_PROC_LINUX_EINVAL_CODE;
+    return MINIOS_PROC_LINUX_EIO_CODE;
 }
 }  // namespace
 

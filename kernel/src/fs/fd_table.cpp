@@ -61,7 +61,7 @@ i32 FdTable::alloc_fd_from(File* file, i32 min_fd, bool close_exec) {
     if (slot < 0) {
         return slot;
     }
-    this->files_[slot] = {file, close_exec};
+    this->files_[slot] = {file, close_exec, false};
     return slot;
 }
 
@@ -81,8 +81,8 @@ i32 FdTable::install_pair(File& reader, File& writer, bool close_exec, vaddr_t d
     if (!copied) {
         return MINIOS_FS_FD_ADDRESS_ERROR;
     }
-    this->files_[first] = {&reader, close_exec};
-    this->files_[second] = {&writer, close_exec};
+    this->files_[first] = {&reader, close_exec, false};
+    this->files_[second] = {&writer, close_exec, false};
     return 0;
 }
 
@@ -134,7 +134,7 @@ i32 FdTable::find_slot_locked(usize minimum) {
         if (!ready) {
             return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
-        if (!this->files_[i].file) {
+        if (!this->files_[i].file && !this->files_[i].reserved) {
             return static_cast<i32>(i);
         }
         if (i == this->next_fd_) {
@@ -148,17 +148,26 @@ i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy
     if (minimum < 0) {
         return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
-    sync::IrqLockGuard guard(this->lock_);
-    const auto slot = this->find_slot_locked(static_cast<usize>(minimum));
-    if (slot < 0) {
-        return slot;
+    i32 slot = 0;
+    {
+        sync::IrqLockGuard guard(this->lock_);
+        slot = this->find_slot_locked(static_cast<usize>(minimum));
+        if (slot < 0) {
+            return slot;
+        }
+        this->files_[slot].reserved = true;
     }
     FileError error{};
     auto* const file = open_checked(path, flags, error, policy, create_mode);
     if (!file) {
+        sync::IrqLockGuard guard(this->lock_);
+        this->files_[slot] = {};
         return static_cast<i32>(error);
     }
-    this->files_[slot] = {file, close_exec};
+    {
+        sync::IrqLockGuard guard(this->lock_);
+        this->files_[slot] = {file, close_exec, false};
+    }
     return slot;
 }
 
@@ -279,9 +288,12 @@ i32 FdTable::dup2(i32 old_fd, i32 new_fd, bool close_exec) {
         if (!grown) {
             return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
+        if (this->files_[new_fd].reserved) {
+            return -1;
+        }
         file_get(this->files_[old_fd].file);
         replaced = this->files_[new_fd].file;
-        this->files_[new_fd] = {this->files_[old_fd].file, close_exec};
+        this->files_[new_fd] = {this->files_[old_fd].file, close_exec, false};
     }
     if (replaced) {
         file_put(replaced);

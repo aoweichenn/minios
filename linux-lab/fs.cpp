@@ -1740,6 +1740,89 @@ bool parse_leading_numbers(const char* text, uint64_t* values, size_t count) {
     return true;
 }
 
+bool parse_octal_number(const char* text, uint64_t& out) {
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p < '0' || *p > '7') {
+        return false;
+    }
+    uint64_t value = 0;
+    while (*p >= '0' && *p <= '7') {
+        value = value * 8 + static_cast<uint64_t>(*p - '0');
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p != '\0' && *p != '\n') {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse_proc_stat(const char* text, uint64_t& pid, char& state, uint64_t* tail, size_t& tail_count) {
+    const char* open = strchr(text, '(');
+    if (!open) {
+        return false;
+    }
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    pid = 0;
+    while (*p >= '0' && *p <= '9') {
+        pid = pid * 10 + static_cast<uint64_t>(*p - '0');
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (p != open || open[1] == ')') {
+        return false;
+    }
+    const char* close = strrchr(text, ')');
+    if (!close) {
+        return false;
+    }
+    if (close[1] != ' ' || close[2] == '\0') {
+        return false;
+    }
+    state = close[2];
+    p = close + 3;
+    size_t count = 0;
+    while (*p && *p != '\n') {
+        while (*p == ' ') {
+            ++p;
+        }
+        if (*p == '\0' || *p == '\n') {
+            break;
+        }
+        if (*p == '-') {
+            ++p;
+        }
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint64_t value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + static_cast<uint64_t>(*p - '0');
+            ++p;
+        }
+        if (count < 64) {
+            tail[count] = value;
+        }
+        ++count;
+    }
+    tail_count = count;
+    return true;
+}
+
 int32_t procinfo_child() {
     const auto child_pid = getpid();
     if (setgroups(2, nullptr) == 0) {
@@ -1814,6 +1897,18 @@ int32_t procinfo_child() {
     }
     if (!status_contains_number(value, 5000) || !status_contains_number(value, 6000)) {
         return 16;
+    }
+    char cmdline[256]{};
+    size_t cmdline_length = 0;
+    if (!read_status_text("/proc/self/cmdline", cmdline, sizeof(cmdline), cmdline_length)) {
+        return 18;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_CMD_PROCINFO[] = "/musl\0procinfo\0";
+    if (cmdline_length != sizeof(MINIOS_LAB_FS_PROC_CMD_PROCINFO) - 1) {
+        return 19;
+    }
+    if (memcmp(cmdline, MINIOS_LAB_FS_PROC_CMD_PROCINFO, cmdline_length) != 0) {
+        return 19;
     }
     if (prctl(PR_CAPBSET_DROP, 11, 0, 0, 0) != -1 || errno != EPERM) {
         return 17;
@@ -1901,7 +1996,85 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
         close(target_fd);
         return 55;
     }
+    if (!directory_has_entry("/proc/self/fdinfo", fd_name)) {
+        close(target_fd);
+        return 71;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_FDINFO_PREFIX[] = "/proc/self/fdinfo/";
+    char fdinfo_path[96]{};
+    const auto info_prefix_length = strlen(MINIOS_LAB_FS_PROC_FDINFO_PREFIX);
+    if (info_prefix_length + fd_length + 1 > sizeof(fdinfo_path)) {
+        close(target_fd);
+        return 72;
+    }
+    memcpy(fdinfo_path, MINIOS_LAB_FS_PROC_FDINFO_PREFIX, info_prefix_length);
+    memcpy(fdinfo_path + info_prefix_length, fd_name, fd_length + 1);
+    if (write(target_fd, "abc", 3) != 3) {
+        close(target_fd);
+        return 73;
+    }
+    if (lseek(target_fd, 2, SEEK_SET) != 2) {
+        close(target_fd);
+        return 74;
+    }
+    struct stat target_info{};
+    if (fstat(target_fd, &target_info) != 0) {
+        close(target_fd);
+        return 75;
+    }
+    char fdinfo[1024]{};
+    char fdinfo_value[256]{};
+    size_t fdinfo_length = 0;
+    if (!read_status_text(fdinfo_path, fdinfo, sizeof(fdinfo), fdinfo_length)) {
+        close(target_fd);
+        return 76;
+    }
+    if (!status_line(fdinfo, "pos:", fdinfo_value, sizeof(fdinfo_value))) {
+        close(target_fd);
+        return 77;
+    }
+    uint64_t fdinfo_values[1]{};
+    if (!parse_leading_numbers(fdinfo_value, fdinfo_values, 1) || fdinfo_values[0] != 2) {
+        close(target_fd);
+        return 78;
+    }
+    if (!status_line(fdinfo, "flags:", fdinfo_value, sizeof(fdinfo_value))) {
+        close(target_fd);
+        return 79;
+    }
+    uint64_t fdinfo_flags = 0;
+    if (!parse_octal_number(fdinfo_value, fdinfo_flags)) {
+        close(target_fd);
+        return 80;
+    }
+    if ((fdinfo_flags & O_ACCMODE) != O_RDWR || (fdinfo_flags & O_APPEND) != 0) {
+        close(target_fd);
+        return 81;
+    }
+    if (!status_line(fdinfo, "mnt_id:", fdinfo_value, sizeof(fdinfo_value))) {
+        close(target_fd);
+        return 82;
+    }
+    if (!parse_leading_numbers(fdinfo_value, fdinfo_values, 1)) {
+        close(target_fd);
+        return 83;
+    }
+    if (!status_line(fdinfo, "ino:", fdinfo_value, sizeof(fdinfo_value))) {
+        close(target_fd);
+        return 84;
+    }
+    if (!parse_leading_numbers(fdinfo_value, fdinfo_values, 1)) {
+        close(target_fd);
+        return 85;
+    }
+    if (fdinfo_values[0] != static_cast<uint64_t>(target_info.st_ino)) {
+        close(target_fd);
+        return 86;
+    }
     close(target_fd);
+    if (open("/proc/self/fdinfo/1000", O_RDONLY) != -1 || errno != ENOENT) {
+        return 87;
+    }
     if (readlink(link_path, link_target, sizeof(link_target) - 1) != -1 || errno != ENOENT) {
         return 56;
     }
@@ -1960,7 +2133,109 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     if (numbers[1] != static_cast<uint64_t>(nofile.rlim_max)) {
         return 70;
     }
+    char cmdline[256]{};
+    size_t cmdline_length = 0;
+    if (!read_status_text("/proc/self/cmdline", cmdline, sizeof(cmdline), cmdline_length)) {
+        return 88;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_CMD_PROCINFO[] = "/musl\0procinfo\0";
+    if (cmdline_length != sizeof(MINIOS_LAB_FS_PROC_CMD_PROCINFO) - 1) {
+        return 89;
+    }
+    if (memcmp(cmdline, MINIOS_LAB_FS_PROC_CMD_PROCINFO, cmdline_length) != 0) {
+        return 89;
+    }
+    char pid_stat_path[64]{};
+    if (!format_pid_subpath(pid_stat_path, sizeof(pid_stat_path), own_pid, "/stat")) {
+        return 90;
+    }
+    char stats[2048]{};
+    size_t stats_length = 0;
+    if (!read_status_text(pid_stat_path, stats, sizeof(stats), stats_length)) {
+        return 91;
+    }
+    uint64_t stat_pid = 0;
+    char stat_state = 0;
+    uint64_t stat_tail[64]{};
+    size_t stat_tail_count = 0;
+    if (!parse_proc_stat(stats, stat_pid, stat_state, stat_tail, stat_tail_count)) {
+        return 92;
+    }
+    if (stat_pid != static_cast<uint64_t>(getpid()) || stat_tail_count != 49) {
+        return 93;
+    }
+    if (stat_state == 0) {
+        return 94;
+    }
+    if (stat_tail[0] != static_cast<uint64_t>(getppid())) {
+        return 95;
+    }
+    if (stat_tail[1] != static_cast<uint64_t>(getpgrp())) {
+        return 96;
+    }
+    if (stat_tail[2] != static_cast<uint64_t>(getsid(0))) {
+        return 97;
+    }
+    if (stat_tail[16] < 1) {
+        return 98;
+    }
+    char status_text[2048]{};
+    size_t status_length = 0;
+    if (!read_status_text("/proc/self/status", status_text, sizeof(status_text), status_length)) {
+        return 99;
+    }
+    if (!status_line(status_text, "State:", value, sizeof(value)) || value[0] != stat_state) {
+        return 100;
+    }
     unlink(MINIOS_LAB_FS_PROC_TARGET);
+    return 0;
+}
+
+int32_t procmarker() {
+    char buffer[256]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/cmdline", buffer, sizeof(buffer), length)) {
+        return 1;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_CMD_MARKER[] = "/musl\0procmarker\0";
+    if (length != sizeof(MINIOS_LAB_FS_PROC_CMD_MARKER) - 1) {
+        return 2;
+    }
+    if (memcmp(buffer, MINIOS_LAB_FS_PROC_CMD_MARKER, length) != 0) {
+        return 3;
+    }
+    char stats[1024]{};
+    size_t stats_length = 0;
+    if (!read_status_text("/proc/self/stat", stats, sizeof(stats), stats_length)) {
+        return 4;
+    }
+    if (!strstr(stats, " (musl) ")) {
+        return 5;
+    }
+    return 0;
+}
+
+int32_t procinfo_exec_marker() {
+    const auto child = fork();
+    if (child < 0) {
+        return 90;
+    }
+    if (!child) {
+        const char* const args[] = {"/musl", "procmarker", nullptr};
+        const char* const environment[] = {nullptr};
+        execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(environment));
+        _exit(1);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 91;
+    }
+    if (!WIFEXITED(status)) {
+        return 92;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 93 + WEXITSTATUS(status);
+    }
     return 0;
 }
 
@@ -2145,10 +2420,27 @@ int32_t procinfo() {
         umask(saved_mask);
         return 40;
     }
+    if (!directory_has_entry("/proc/self", "fdinfo")) {
+        umask(saved_mask);
+        return 41;
+    }
+    if (!directory_has_entry("/proc/self", "cmdline")) {
+        umask(saved_mask);
+        return 42;
+    }
+    if (!directory_has_entry("/proc/self", "stat")) {
+        umask(saved_mask);
+        return 43;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
         return dynamic;
+    }
+    const auto marker = procinfo_exec_marker();
+    if (marker) {
+        umask(saved_mask);
+        return marker;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);
@@ -3457,6 +3749,9 @@ int32_t userns() {
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "procmarker")) {
+        return procmarker();
+    }
     if (argc >= 2 && !strcmp(argv[1], "filecapschild")) {
         return filecaps_child(argc, argv);
     }

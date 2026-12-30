@@ -46,7 +46,7 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
     KASSERT(sp, "Linux initial stack");
     space->linux_abi = true;
     lib::kprintf("[abi] begin %s\n", name);
-    auto* const child = sched::spawn_user_task(name, space, image.entry_pc, sp);
+    auto* const child = sched::spawn_user_task(name, space, image.entry_pc, sp, args, Count);
     KASSERT(child, "Linux process");
     const auto code = sched::wait_pid(child->pid);
     lib::kprintf("[abi] exit %d\n", code);

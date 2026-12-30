@@ -673,7 +673,8 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     return task;
 }
 
-Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp) {
+Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp, const char* const* cmdline,
+                      usize cmdline_count) {
     auto* task = new Task();
     if (!task) {
         return nullptr;
@@ -725,6 +726,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->process->owner = task;
         task->process->pgid = task->pid;
         task->process->sid = task->pid;
+        set_cmdline(*task->process, cmdline, cmdline_count);
         tf->sstatus |= arch::MINIOS_ARCH_SSTATUS_FS_INITIAL;
     }  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
 
@@ -899,6 +901,8 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
+                process.cmdline_len = parent->cmdline_len;
+                memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
                 parent->children.push_back(&process.sibling);
                 child->ns_ppid = parent->owner->ns_pid;

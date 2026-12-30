@@ -1,3 +1,4 @@
+#include <lib/string.hpp>
 #include <sched/detail/registry.hpp>
 #include <sched/sched.hpp>
 
@@ -641,4 +642,27 @@ bool next_signal(Delivery& out) {
         return true;
     }
 }
+void set_cmdline(Process& process, const char* const* values, usize count) {
+    usize used = 0;
+    if (values) {
+        for (usize i = 0; i < count; ++i) {
+            const auto* const value = values[i];
+            if (!value) {
+                break;
+            }
+            const auto length = strlen(value);
+            if (used + length + 1 > sizeof(process.cmdline)) {
+                break;
+            }
+            memcpy(process.cmdline + used, value, length);
+            used += length;
+            process.cmdline[used++] = '\0';
+        }
+    }
+    process.cmdline_len = static_cast<u32>(used);
+    if (used < sizeof(process.cmdline)) {
+        process.cmdline[used] = '\0';
+    }
+}
+
 }  // namespace sched

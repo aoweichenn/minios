@@ -9,6 +9,7 @@ struct UserNamespace;
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
 constexpr u32 MINIOS_PROC_CRED_GROUP_LIMIT = 64;
+constexpr usize MINIOS_PROC_EXEC_CMDLINE_BYTES = abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES;
 constexpr u64 MINIOS_SCHED_CAPABILITY_BIT_CHOWN = 1ULL << 0;
 constexpr u64 MINIOS_SCHED_CAPABILITY_DAC_OVERRIDE = 1ULL << 1;
 constexpr u64 MINIOS_SCHED_CAPABILITY_DAC_READ_SEARCH = 1ULL << 2;
@@ -160,7 +161,12 @@ struct Process {
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
+    char cmdline[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
+    u32 cmdline_len = 0;
 };
+
+// 以 NUL 分隔复制 argv（不含 env）到定长 cmdline 缓冲；放不下时在完整参数边界截断。
+void set_cmdline(Process& process, const char* const* values, usize count);
 
 struct WaitOptions {
     i32 pid;

@@ -380,6 +380,7 @@ private:
     struct Slot {
         File* file;
         bool close_exec;
+        bool reserved;  // open_checked 期间预留编号，避免持表锁进入 VFS 查询自身描述符表。
     };
     Slot* files_ = nullptr;
     i32 find_slot_locked(usize minimum);

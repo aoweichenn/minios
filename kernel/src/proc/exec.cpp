@@ -449,7 +449,7 @@ public:
     }
 
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
-    void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count) {
+    void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count, const ExecArgs& args) {
         auto* const previous = task.mm;
         {
             arch::IrqGuard guard;
@@ -477,6 +477,7 @@ public:
         if (task.mm->linux_abi) {
             if (task.process) {
                 apply_exec_capabilities(*task.process, this->identity_, this->capabilities_);
+                sched::set_cmdline(*task.process, args.values, args.argc);
             }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(
@@ -531,7 +532,7 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
     if (!elected) {
         return MINIOS_PROC_EXEC_BUSY_ERROR;
     }
-    next.commit(task, frame, path.data(), 0);
+    next.commit(task, frame, path.data(), 0, *args);
     sched::finish_exec();
     return 0;
 }
@@ -557,7 +558,7 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
     if (error) {
         return false;
     }
-    next.commit(task, frame, path.data(), count);
+    next.commit(task, frame, path.data(), count, *args);
     return true;
 }
 }  // namespace proc::syscall::detail

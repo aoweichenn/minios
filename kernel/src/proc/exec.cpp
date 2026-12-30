@@ -236,7 +236,14 @@ struct FileBytes {
     FileBytes& operator=(const FileBytes&) = delete;
 };
 
-i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabilities* capabilities = nullptr) {
+struct ExecFileIdentity {
+    u32 uid = 0;
+    u32 gid = 0;
+    u32 mode = 0;
+};
+
+i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabilities* capabilities = nullptr,
+                    ExecFileIdentity* identity = nullptr) {
     fs::FileError error{};
     lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
     if (!file) {
@@ -250,6 +257,11 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     }
     if (capabilities) {
         (void)fs::read_file_capabilities(*file->inode, *capabilities);
+    }
+    if (identity) {
+        identity->uid = file->inode->uid;
+        identity->gid = file->inode->gid;
+        identity->mode = file->inode->mode;
     }
     const auto size = fs::file_size(*file->inode);
     if (!size || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
@@ -276,28 +288,53 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     return 0;
 }
 
-void apply_exec_capabilities(sched::Process& process, const fs::detail::FileCapabilities& capabilities) {
-    if (process.euid == 0) {
-        const auto bounded = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK & process.cap_bounding;
-        process.cap_permitted = bounded;
-        process.cap_effective = bounded;
-        return;
+void apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& identity,
+                             const fs::detail::FileCapabilities& capabilities) {
+    const auto old_uid = process.uid;
+    const auto old_gid = process.gid;
+    const bool setuid = (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
+    constexpr u32 MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK = fs::MINIOS_FS_PERMISSION_EXECUTE_MASK
+                                                        << fs::MINIOS_FS_PERMISSION_GROUP_SHIFT;
+    const bool setgid =
+        (identity.mode & (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK)) ==
+        (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK);
+    if (setuid) {
+        process.euid = identity.uid;
     }
-    const auto privileged = capabilities.present && (capabilities.permitted != 0 || capabilities.inheritable != 0);
-    const auto ambient = privileged ? 0ULL : process.cap_ambient;
-    auto permitted = ambient;
-    auto effective = ambient;
-    if (capabilities.present) {
+    if (setgid) {
+        process.egid = identity.gid;
+    }
+    const auto has_fcap = capabilities.present;
+    auto effective = has_fcap && capabilities.effective;
+    auto permitted = 0ULL;
+    if (has_fcap) {
         const auto file_permitted = capabilities.permitted & process.cap_bounding;
         const auto inherited = process.cap_inheritable & capabilities.inheritable;
-        permitted |= file_permitted | inherited;
-        if (capabilities.effective) {
-            effective = permitted;
+        permitted = file_permitted | inherited;
+    }
+    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NOROOT_MASK) == 0) {
+        const auto new_effective_root = process.euid == 0;
+        const auto new_real_root = process.uid == 0;
+        const auto setuid_root = has_fcap && old_uid != 0 && new_effective_root;
+        if (!setuid_root) {
+            if (new_effective_root || new_real_root) {
+                permitted = process.cap_bounding | process.cap_inheritable;
+            }
+            if (new_effective_root) {
+                effective = true;
+            }
         }
     }
+    const auto is_setid = process.euid != old_uid || process.egid != old_gid;
+    if (has_fcap || is_setid) {
+        process.cap_ambient = 0;
+    }
+    permitted |= process.cap_ambient;
     process.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_effective = effective & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_ambient = ambient & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.suid = process.euid;
+    process.sgid = process.egid;
+    process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
 }
 
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
@@ -308,7 +345,8 @@ public:
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
         FileBytes main_file;
-        const auto read = read_file_bytes(path, main_file, linux_abi ? &this->capabilities_ : nullptr);
+        const auto read = read_file_bytes(path, main_file, linux_abi ? &this->capabilities_ : nullptr,
+                                          linux_abi ? &this->identity_ : nullptr);
         if (read) {
             return read;
         }
@@ -436,7 +474,7 @@ public:
         }
         if (task.mm->linux_abi) {
             if (task.process) {
-                apply_exec_capabilities(*task.process, this->capabilities_);
+                apply_exec_capabilities(*task.process, this->identity_, this->capabilities_);
             }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(
@@ -455,6 +493,7 @@ private:
     lib::ScopedOwner<mm::MmStruct, mm::mm_destroy> space_{mm::mm_create()};
     elf::LoadResult image_{};
     fs::detail::FileCapabilities capabilities_{};
+    ExecFileIdentity identity_{};
 };
 
 }  // namespace

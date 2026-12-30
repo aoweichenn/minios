@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -362,6 +363,101 @@ int32_t check_wal_recovery() {
     return 0;
 }
 
+int32_t check_writer_killed() {
+    char wal_path[128]{};
+    char shm_path[128]{};
+    build_path(wal_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_WAL_SUFFIX);
+    build_path(shm_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_SHM_SUFFIX);
+    unlink(MINIOS_LAB_SQLITE_DB_PATH);
+    unlink(wal_path);
+    unlink(shm_path);
+    sqlite3* db = nullptr;
+    if (open_wal_database(&db) != 0) {
+        return 1;
+    }
+    if (!query_text(db, "PRAGMA journal_mode=WAL;", "wal")) {
+        sqlite3_close(db);
+        return 2;
+    }
+    if (!exec_sql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES('base');")) {
+        sqlite3_close(db);
+        return 3;
+    }
+    sqlite3_close(db);
+    int32_t ready[2]{};
+    if (pipe(ready) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        sqlite3* child_db = nullptr;
+        if (open_wal_database(&child_db) != 0) {
+            _exit(1);
+        }
+        if (exec_sql_retry(child_db, "BEGIN IMMEDIATE; INSERT INTO t(name) VALUES('uncommitted');") != SQLITE_OK) {
+            _exit(2);
+        }
+        const char token = 'r';
+        if (!write_all(ready[1], &token, 1)) {
+            _exit(3);
+        }
+        for (;;) {
+            sched_yield();
+        }
+    }
+    close(ready[1]);
+    char token = 0;
+    if (read(ready[0], &token, 1) != 1 || token != 'r') {
+        close(ready[0]);
+        return 6;
+    }
+    close(ready[0]);
+    if (kill(child, SIGKILL) != 0) {
+        return 7;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 8;
+    }
+    if (!WIFSIGNALED(status)) {
+        return 8;
+    }
+    if (WTERMSIG(status) != SIGKILL) {
+        return 8;
+    }
+    sqlite3* check = nullptr;
+    if (open_wal_database(&check) != 0) {
+        return 9;
+    }
+    int32_t count = 0;
+    if (!query_int(check, "SELECT COUNT(*) FROM t;", count) || count != 1) {
+        sqlite3_close(check);
+        return 10;
+    }
+    if (!query_text(check, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(check);
+        return 11;
+    }
+    if (exec_sql_retry(check, "BEGIN IMMEDIATE; INSERT INTO t(name) VALUES('recovered'); COMMIT;") != SQLITE_OK) {
+        sqlite3_close(check);
+        return 12;
+    }
+    if (!query_int(check, "SELECT COUNT(*) FROM t;", count) || count != 2) {
+        sqlite3_close(check);
+        return 13;
+    }
+    if (!query_text(check, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(check);
+        return 14;
+    }
+    sqlite3_close(check);
+    return 0;
+}
+
 int32_t writer_child(int32_t worker) {
     sqlite3* db = nullptr;
     if (open_wal_database(&db) != 0) {
@@ -587,6 +683,10 @@ int main() {
     const auto wal = check_wal_recovery();
     if (wal) {
         return 200 + wal;
+    }
+    const auto killed = check_writer_killed();
+    if (killed) {
+        return 400 + killed;
     }
     const auto writers = check_wal_writers();
     if (writers) {

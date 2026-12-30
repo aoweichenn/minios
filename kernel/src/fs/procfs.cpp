@@ -29,6 +29,8 @@ enum class ProcEntryKind : u8 {
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 1536;
+constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
+constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 6;
 constexpr usize MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 32;
 constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = 0xFFFFFFFFULL;
 struct Snapshot {
@@ -406,6 +408,49 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     return {inode};
 }
 
+struct ProcPidList {
+    u32 pids[MINIOS_FS_PROCFS_PID_ENTRY_LIMIT]{};
+    usize count = 0;
+    const proc::PidNamespace* pid_ns = nullptr;
+};
+
+void collect_proc_pid(sched::Task* task, void* raw) {
+    auto& list = *static_cast<ProcPidList*>(raw);
+    if (!task) {
+        return;
+    }
+    if (task->pid_ns != list.pid_ns) {
+        return;
+    }
+    const auto pid = task->visible_pid();
+    if (!pid) {
+        return;
+    }
+    for (usize i = 0; i < list.count; ++i) {
+        if (list.pids[i] == pid) {
+            return;
+        }
+    }
+    if (list.count < MINIOS_FS_PROCFS_PID_ENTRY_LIMIT) {
+        list.pids[list.count++] = pid;
+    }
+}
+
+usize format_pid_name(char* out, u32 pid) {
+    char digits[16]{};
+    usize count = 0;
+    auto value = pid;
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+    for (usize i = 0; i < count; ++i) {
+        out[i] = digits[count - 1 - i];
+    }
+    out[count] = '\0';
+    return count;
+}
+
 LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
     if (strcmp(name, "status") != 0) {
         return {};
@@ -419,24 +464,51 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
     return {inode};
 }
 
+isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    if (skip || !max_entries) {
+        return 0;
+    }
+    memset(&out[0], 0, sizeof(out[0]));
+    memcpy(out[0].name, "status", sizeof("status"));
+    out[0].ino = 300;
+    out[0].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    out[0].size = 0;
+    return 1;
+}
+
 const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS = {
     .lookup = proc_pid_lookup,
+    .readdir = proc_pid_readdir,
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    constexpr usize MINIOS_FS_PROCFS_FILE_COUNT = 6;
-    const char* const names[MINIOS_FS_PROCFS_FILE_COUNT] = {"meminfo", "stat", "mounts", "vmstat", "cgroups", "self"};
-    if (skip >= MINIOS_FS_PROCFS_FILE_COUNT) {
+    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {"meminfo", "stat",    "mounts",
+                                                                    "vmstat",  "cgroups", "self"};
+    ProcPidList pids{};
+    const auto* const viewer = sched::current();
+    pids.pid_ns = viewer ? viewer->pid_ns : nullptr;
+    sched::for_each_task(collect_proc_pid, &pids);
+    const auto total = MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT + pids.count;
+    if (skip >= total) {
         return 0;
     }
-    const auto available = MINIOS_FS_PROCFS_FILE_COUNT - skip;
+    const auto available = total - skip;
     const auto n = max_entries < available ? max_entries : available;
     for (usize i = 0; i < n; ++i) {
-        const auto* const name = names[skip + i];
-        memcpy(out[i].name, name, strlen(name) + 1);
-        out[i].ino = 100 + skip + i;
-        out[i].type =
-            skip + i == 5 ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto index = skip + i;
+        if (index < MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT) {
+            const auto* const name = names[index];
+            memcpy(out[i].name, name, strlen(name) + 1);
+            out[i].ino = 100 + index;
+            out[i].type = index == MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT - 1 ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE
+                                                                           : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        } else {
+            const auto pid = pids.pids[index - MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT];
+            (void)format_pid_name(out[i].name, pid);
+            out[i].ino = 1000 + pid;
+            out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+        }
         out[i].size = 0;
     }
     return n;

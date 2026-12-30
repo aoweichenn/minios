@@ -723,6 +723,41 @@ bool persist_mode(Inode* inode, u32 next_mode) {
     return inode->iops->set_metadata(inode, next_mode, inode->uid, inode->gid);
 }
 
+bool clear_security_capability(Inode* inode) {
+    sync::IrqLockGuard guard(inode->xattr_lock);
+    if (!inode->xattrs) {
+        return true;
+    }
+    const auto* const existing = find_xattr_entry(inode->xattrs, detail::MINIOS_FS_XATTR_NAME_SECURITY_CAPABILITY);
+    if (!existing) {
+        return true;
+    }
+    auto* const candidate = clone_xattr_set(inode->xattrs);
+    if (!candidate) {
+        return false;
+    }
+    (void)xattr_set_remove(*candidate, detail::MINIOS_FS_XATTR_NAME_SECURITY_CAPABILITY);
+    return commit_xattr_set_locked(inode, candidate);
+}
+
+void remove_privileged_mode_bits(Inode* inode) {
+    if (!inode || inode->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return;
+    }
+    const auto credentials = current_credentials();
+    const auto keep_setid = capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FSETID);
+    const auto has_setid = (inode->mode & (MINIOS_FS_PERMISSION_SETUID_MASK | MINIOS_FS_PERMISSION_SETGID_MASK)) != 0;
+    if (has_setid && !keep_setid) {
+        sync::IrqLockGuard guard(inode->xattr_lock);
+        const auto next_mode = inode->mode & ~(MINIOS_FS_PERMISSION_SETUID_MASK | MINIOS_FS_PERMISSION_SETGID_MASK);
+        if (persist_mode(inode, next_mode)) {
+            inode->mode = next_mode;
+            inode_touch_change(inode);
+        }
+    }
+    (void)clear_security_capability(inode);
+}
+
 bool xattr_namespace_allows_set(const Inode& inode, const char* name, const Credentials& credentials) {
     using namespace detail;
     using enum FileError;
@@ -901,14 +936,22 @@ bool change_owner(Inode* inode, u32 uid, u32 gid) {
             return false;
         }
     }
+    auto next_mode = inode->mode;
+    if (inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        next_mode &= ~(MINIOS_FS_PERMISSION_SETUID_MASK | MINIOS_FS_PERMISSION_SETGID_MASK);
+    }
     if (inode->iops && inode->iops->set_metadata) {
-        const auto stored = inode->iops->set_metadata(inode, inode->mode, uid, gid);
+        const auto stored = inode->iops->set_metadata(inode, next_mode, uid, gid);
         if (!stored) {
             return false;
         }
     }
+    inode->mode = next_mode;
     inode->uid = uid;
     inode->gid = gid;
+    if (inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        (void)clear_security_capability(inode);
+    }
     inode_touch_change(inode);
     return true;
 }
@@ -2279,6 +2322,7 @@ static isize write_chunk(File* file, const void* buf, usize len) {
     const auto written = file->fops->write(file, buf, len);
     if (written > 0) {
         inode_touch_write(file->inode);
+        remove_privileged_mode_bits(file->inode);
     }
     return written;
 }

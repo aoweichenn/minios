@@ -1757,6 +1757,46 @@ int32_t procinfo_child() {
     return 0;
 }
 
+bool directory_has_entry(const char* path, const char* wanted) {
+    const auto fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        return false;
+    }
+    char buffer[2048]{};
+    for (;;) {
+        const auto bytes = syscall(SYS_getdents64, fd, buffer, sizeof(buffer));
+        if (bytes <= 0) {
+            break;
+        }
+        size_t offset = 0;
+        while (offset + 19 <= static_cast<size_t>(bytes)) {
+            const auto* const entry = buffer + offset;
+            uint64_t ino = 0;
+            uint16_t records = 0;
+            memcpy(&ino, entry, sizeof(ino));
+            memcpy(&records, entry + 16, sizeof(records));
+            (void)ino;
+            if (records < 19 || offset + records > static_cast<size_t>(bytes)) {
+                close(fd);
+                return false;
+            }
+            const auto* const name = entry + 19;
+            const auto max_name = static_cast<size_t>(records - 19);
+            size_t name_len = 0;
+            while (name_len < max_name && name[name_len]) {
+                ++name_len;
+            }
+            if (name_len == strlen(wanted) && memcmp(name, wanted, name_len) == 0) {
+                close(fd);
+                return true;
+            }
+            offset += records;
+        }
+    }
+    close(fd);
+    return false;
+}
+
 int32_t procinfo() {
     const auto saved_mask = umask(0022);
     char buffer[2048]{};
@@ -1902,6 +1942,30 @@ int32_t procinfo() {
             return 25;
         }
     }
+    if (!directory_has_entry("/proc", "self")) {
+        umask(saved_mask);
+        return 35;
+    }
+    char own_pid[32]{};
+    auto own_pid_value = static_cast<uint32_t>(getpid());
+    size_t own_pid_len = 0;
+    char pid_digits[16]{};
+    do {
+        pid_digits[own_pid_len++] = static_cast<char>('0' + own_pid_value % 10);
+        own_pid_value /= 10;
+    } while (own_pid_value);
+    for (size_t i = 0; i < own_pid_len; ++i) {
+        own_pid[i] = pid_digits[own_pid_len - 1 - i];
+    }
+    own_pid[own_pid_len] = '\0';
+    if (!directory_has_entry("/proc", own_pid)) {
+        umask(saved_mask);
+        return 36;
+    }
+    if (!directory_has_entry("/proc/self", "status")) {
+        umask(saved_mask);
+        return 37;
+    }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);
         return 26;
@@ -1924,11 +1988,567 @@ int32_t procinfo() {
     return report("procinfo-ok\n");
 }
 
+constexpr char MINIOS_LAB_FS_CRED_EXEC_PATH[] = "/tmp/abi/fs-setid-exec";
+constexpr char MINIOS_LAB_FS_CRED_CAP_XATTR[] = "security.capability";
+constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_LOW_FULL = 0xFFFFFFFFULL;
+constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_HIGH_FULL = 0x1FFULL;
+constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_BIT10 = 1ULL << 10;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_NOROOT = 1U << 0;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED = 1U << 1;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_NO_SETUID_FIXUP = 1U << 2;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS = 1U << 4;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS_LOCKED = 1U << 5;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_NO_CAP_AMBIENT_RAISE = 1U << 6;
+constexpr uint32_t MINIOS_LAB_FS_CRED_SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED = 1U << 7;
+
+bool copy_file_with_mode(const char* source_path, const char* destination_path, mode_t mode) {
+    const auto source = open(source_path, O_RDONLY);
+    if (source < 0) {
+        return false;
+    }
+    const auto destination = open(destination_path, O_CREAT | O_RDWR | O_TRUNC, mode);
+    if (destination < 0) {
+        close(source);
+        return false;
+    }
+    char buffer[4096]{};
+    bool ok = true;
+    for (;;) {
+        const auto count = read(source, buffer, sizeof(buffer));
+        if (count < 0) {
+            ok = false;
+            break;
+        }
+        if (count == 0) {
+            break;
+        }
+        if (write(destination, buffer, static_cast<size_t>(count)) != count) {
+            ok = false;
+            break;
+        }
+    }
+    close(source);
+    close(destination);
+    if (!ok) {
+        return false;
+    }
+    return chmod(destination_path, mode) == 0;
+}
+
+bool capability_sets_equal(const LabCapData data[2], uint64_t permitted, uint64_t effective, uint64_t inheritable) {
+    const auto actual_permitted = (static_cast<uint64_t>(data[1].permitted) << 32) | data[0].permitted;
+    const auto actual_effective = (static_cast<uint64_t>(data[1].effective) << 32) | data[0].effective;
+    const auto actual_inheritable = (static_cast<uint64_t>(data[1].inheritable) << 32) | data[0].inheritable;
+    return actual_permitted == permitted && actual_effective == effective && actual_inheritable == inheritable;
+}
+
+bool ambient_bit_is_set(uint32_t index) {
+    return prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, index, 0, 0) == 1;
+}
+
+bool credential_ids_match(uint32_t first, uint32_t second, uint32_t third, uint32_t expected_first,
+                          uint32_t expected_second, uint32_t expected_third) {
+    return first == expected_first && second == expected_second && third == expected_third;
+}
+
+bool exec_securebits_scenario(const char* scenario) {
+    if (!strcmp(scenario, "noroot-exec")) {
+        return true;
+    }
+    if (!strcmp(scenario, "keepcaps-exec")) {
+        return true;
+    }
+    return !strcmp(scenario, "nofixup-exec");
+}
+
+int32_t credential_child(int32_t argc, char** argv) {
+    if (argc != 3) {
+        return 1;
+    }
+    const char* const mode = argv[2];
+    uint32_t uid = 0;
+    uint32_t euid = 0;
+    uint32_t suid = 0;
+    uint32_t gid = 0;
+    uint32_t egid = 0;
+    uint32_t sgid = 0;
+    if (getresuid(&uid, &euid, &suid) != 0) {
+        return 2;
+    }
+    if (getresgid(&gid, &egid, &sgid) != 0) {
+        return 2;
+    }
+    LabCapData caps[2]{};
+    if (!get_capabilities(caps)) {
+        return 3;
+    }
+    if (!strcmp(mode, "setuid-root")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 0, 0)) {
+            return 4;
+        }
+        if (!credential_ids_match(gid, egid, sgid, 2000, 2000, 2000)) {
+            return 5;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, MINIOS_LAB_FS_CRED_FULL, 0)) {
+            return 6;
+        }
+        if (ambient_bit_is_set(10)) {
+            return 7;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "setgid")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 1000, 1000)) {
+            return 8;
+        }
+        if (!credential_ids_match(gid, egid, sgid, 2000, 5000, 5000)) {
+            return 9;
+        }
+        return capability_sets_equal(caps, 0, 0, 0) ? 0 : 10;
+    }
+    if (!strcmp(mode, "setgid-noexec")) {
+        if (!credential_ids_match(gid, egid, sgid, 2000, 2000, 2000)) {
+            return 11;
+        }
+        return capability_sets_equal(caps, 0, 0, 0) ? 0 : 12;
+    }
+    if (!strcmp(mode, "setuid-nonroot")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 1234, 1234)) {
+            return 13;
+        }
+        if (!credential_ids_match(gid, egid, sgid, 2000, 2000, 2000)) {
+            return 14;
+        }
+        return capability_sets_equal(caps, 0, 0, 0) ? 0 : 15;
+    }
+    if (!strcmp(mode, "root-setuid")) {
+        if (!credential_ids_match(uid, euid, suid, 0, 1234, 1234)) {
+            return 16;
+        }
+        if (!credential_ids_match(gid, egid, sgid, 0, 0, 0)) {
+            return 17;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        return capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, 0, 0) ? 0 : 18;
+    }
+    if (!strcmp(mode, "setuid-fcap")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 0, 0)) {
+            return 19;
+        }
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_CAP_BIT10, MINIOS_LAB_FS_CRED_CAP_BIT10, 0)) {
+            return 20;
+        }
+        if (ambient_bit_is_set(10)) {
+            return 21;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "noroot-after")) {
+        if (!credential_ids_match(uid, euid, suid, 0, 0, 0)) {
+            return 22;
+        }
+        if (!capability_sets_equal(caps, 0, 0, 0)) {
+            return 23;
+        }
+        const auto bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if (bits != static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_NOROOT | MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED)) {
+            return 24;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "keepcaps-after")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 1000, 1000)) {
+            return 25;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, 0, 0)) {
+            return 26;
+        }
+        const auto bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if ((bits & static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS)) == 0) {
+            return 27;
+        }
+        if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 1) {
+            return 28;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "keepcaps-exec-after")) {
+        if (!credential_ids_match(uid, euid, suid, 0, 0, 0)) {
+            return 29;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, MINIOS_LAB_FS_CRED_FULL, 0)) {
+            return 30;
+        }
+        if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0) {
+            return 31;
+        }
+        const auto bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if ((bits & static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS)) != 0) {
+            return 32;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "nofixup-after")) {
+        if (!credential_ids_match(uid, euid, suid, 1000, 1000, 1000)) {
+            return 33;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, MINIOS_LAB_FS_CRED_FULL, 0)) {
+            return 34;
+        }
+        const auto bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if ((bits & static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_NO_SETUID_FIXUP)) == 0) {
+            return 35;
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "nofixup-exec-after")) {
+        if (!credential_ids_match(uid, euid, suid, 0, 0, 0)) {
+            return 36;
+        }
+        constexpr uint64_t MINIOS_LAB_FS_CRED_FULL =
+            (MINIOS_LAB_FS_CRED_CAP_HIGH_FULL << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+        if (!capability_sets_equal(caps, MINIOS_LAB_FS_CRED_FULL, MINIOS_LAB_FS_CRED_FULL, 0)) {
+            return 37;
+        }
+        const auto bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if (bits != static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_NO_SETUID_FIXUP)) {
+            return 38;
+        }
+        return 0;
+    }
+    return 39;
+}
+
+int32_t run_exec_child(uint32_t uid, uint32_t gid, bool drop_ids, const char* mode) {
+    const auto child = fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (!child) {
+        if (drop_ids) {
+            if (setgroups(0, nullptr) != 0) {
+                _exit(110);
+            }
+            if (setresgid(gid, gid, gid) != 0) {
+                _exit(111);
+            }
+            if (setresuid(uid, uid, uid) != 0) {
+                _exit(112);
+            }
+        }
+        const char* const args[] = {MINIOS_LAB_FS_CRED_EXEC_PATH, "credchild", mode, nullptr};
+        const char* const env[] = {nullptr};
+        execve(MINIOS_LAB_FS_CRED_EXEC_PATH, const_cast<char* const*>(args), const_cast<char* const*>(env));
+        _exit(113);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return -1;
+    }
+    if (!WIFEXITED(status)) {
+        return -2;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t securebits_worker(const char* scenario) {
+    if (!strcmp(scenario, "locks")) {
+        if (prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != 0) {
+            return 1;
+        }
+        if (prctl(PR_SET_SECUREBITS, 0x100, 0, 0, 0) != -1 || errno != EPERM) {
+            return 2;
+        }
+        if (prctl(PR_SET_SECUREBITS, MINIOS_LAB_FS_CRED_SECBIT_NOROOT, 0, 0, 0) != 0) {
+            return 3;
+        }
+        if (prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != static_cast<int32_t>(MINIOS_LAB_FS_CRED_SECBIT_NOROOT)) {
+            return 4;
+        }
+        const auto noroot_locked = MINIOS_LAB_FS_CRED_SECBIT_NOROOT | MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED;
+        if (prctl(PR_SET_SECUREBITS, noroot_locked, 0, 0, 0) != 0) {
+            return 5;
+        }
+        if (prctl(PR_SET_SECUREBITS, MINIOS_LAB_FS_CRED_SECBIT_NOROOT, 0, 0, 0) != -1 || errno != EPERM) {
+            return 6;
+        }
+        if (prctl(PR_SET_SECUREBITS, 0, 0, 0, 0) != -1 || errno != EPERM) {
+            return 7;
+        }
+        if (prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != static_cast<int32_t>(noroot_locked)) {
+            return 8;
+        }
+        const auto with_nofixup = noroot_locked | MINIOS_LAB_FS_CRED_SECBIT_NO_SETUID_FIXUP;
+        if (prctl(PR_SET_SECUREBITS, with_nofixup, 0, 0, 0) != 0) {
+            return 9;
+        }
+        if (prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != static_cast<int32_t>(with_nofixup)) {
+            return 10;
+        }
+        if (prctl(PR_SET_SECUREBITS, noroot_locked, 0, 0, 0) != 0) {
+            return 11;
+        }
+        if (prctl(PR_SET_SECUREBITS, noroot_locked | MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS_LOCKED, 0, 0, 0) != 0) {
+            return 12;
+        }
+        if (prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0) != -1 || errno != EINVAL) {
+            return 13;
+        }
+        return 0;
+    }
+    if (!strcmp(scenario, "keepcaps-prctl")) {
+        if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0) {
+            return 20;
+        }
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 || prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 1) {
+            return 21;
+        }
+        const auto keep_locked = MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS | MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS_LOCKED;
+        if (prctl(PR_SET_SECUREBITS, keep_locked, 0, 0, 0) != 0) {
+            return 22;
+        }
+        if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) != -1 || errno != EPERM) {
+            return 23;
+        }
+        if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 1) {
+            return 24;
+        }
+        return 0;
+    }
+    if (!strcmp(scenario, "ambient")) {
+        if (!set_low_capability_sets(0xFFFFFFFFU, 0xFFFFFFFFU, MINIOS_LAB_FS_CRED_CAP_BIT10)) {
+            return 30;
+        }
+        if (prctl(PR_SET_SECUREBITS, MINIOS_LAB_FS_CRED_SECBIT_NO_CAP_AMBIENT_RAISE, 0, 0, 0) != 0) {
+            return 31;
+        }
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 10, 0, 0) != -1 || errno != EPERM) {
+            return 32;
+        }
+        if (prctl(PR_SET_SECUREBITS, 0, 0, 0, 0) != 0) {
+            return 33;
+        }
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 10, 0, 0) != 0) {
+            return 34;
+        }
+        if (!ambient_bit_is_set(10)) {
+            return 35;
+        }
+        const auto locked_ambient =
+            MINIOS_LAB_FS_CRED_SECBIT_NO_CAP_AMBIENT_RAISE | MINIOS_LAB_FS_CRED_SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+        if (prctl(PR_SET_SECUREBITS, locked_ambient, 0, 0, 0) != 0) {
+            return 36;
+        }
+        if (prctl(PR_SET_SECUREBITS, 0, 0, 0, 0) != -1 || errno != EPERM) {
+            return 37;
+        }
+        return 0;
+    }
+    if (!strcmp(scenario, "nonroot-denied")) {
+        if (setgroups(0, nullptr) != 0) {
+            return 40;
+        }
+        if (setresgid(2000, 2000, 2000) != 0) {
+            return 41;
+        }
+        if (setresuid(1000, 1000, 1000) != 0) {
+            return 42;
+        }
+        if (prctl(PR_SET_SECUREBITS, MINIOS_LAB_FS_CRED_SECBIT_NOROOT, 0, 0, 0) != -1 || errno != EPERM) {
+            return 43;
+        }
+        if (prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != 0) {
+            return 44;
+        }
+        return 0;
+    }
+    if (!strcmp(scenario, "fork-inherit")) {
+        const auto bits = MINIOS_LAB_FS_CRED_SECBIT_NOROOT | MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED;
+        if (prctl(PR_SET_SECUREBITS, bits, 0, 0, 0) != 0) {
+            return 50;
+        }
+        const auto child = fork();
+        if (child < 0) {
+            return 51;
+        }
+        if (!child) {
+            const auto seen = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+            _exit(seen == static_cast<int32_t>(bits) ? 0 : 52);
+        }
+        int32_t status = 0;
+        if (waitpid(child, &status, 0) != child) {
+            return 53;
+        }
+        if (!WIFEXITED(status)) {
+            return 53;
+        }
+        if (WEXITSTATUS(status) != 0) {
+            return 53;
+        }
+        return 0;
+    }
+    if (exec_securebits_scenario(scenario)) {
+        uint32_t bits = MINIOS_LAB_FS_CRED_SECBIT_NOROOT | MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED;
+        const char* child_mode = "noroot-after";
+        if (!strcmp(scenario, "keepcaps-exec")) {
+            bits = MINIOS_LAB_FS_CRED_SECBIT_KEEP_CAPS;
+            child_mode = "keepcaps-exec-after";
+        } else if (!strcmp(scenario, "nofixup-exec")) {
+            bits = MINIOS_LAB_FS_CRED_SECBIT_NO_SETUID_FIXUP;
+            child_mode = "nofixup-exec-after";
+        }
+        if (prctl(PR_SET_SECUREBITS, bits, 0, 0, 0) != 0) {
+            return 60;
+        }
+        const char* const args[] = {MINIOS_LAB_FS_CRED_EXEC_PATH, "credchild", child_mode, nullptr};
+        const char* const env[] = {nullptr};
+        execve(MINIOS_LAB_FS_CRED_EXEC_PATH, const_cast<char* const*>(args), const_cast<char* const*>(env));
+        return 61;
+    }
+    return 99;
+}
+
+int32_t run_securebits_worker(const char* scenario) {
+    const auto child = fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (!child) {
+        _exit(securebits_worker(scenario));
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return -1;
+    }
+    if (!WIFEXITED(status)) {
+        return -2;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t securebits() {
+    unlink(MINIOS_LAB_FS_CRED_EXEC_PATH);
+    if (!copy_file_with_mode("/musl", MINIOS_LAB_FS_CRED_EXEC_PATH, 0755)) {
+        return 1;
+    }
+    struct stat info{};
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
+        return 2;
+    }
+    if (stat(MINIOS_LAB_FS_CRED_EXEC_PATH, &info) != 0) {
+        return 3;
+    }
+    if ((info.st_mode & 07777) != 04755) {
+        return 4;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 0755) != 0) {
+        return 5;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 0, 0) != 0) {
+        return 6;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
+        return 7;
+    }
+    if (run_exec_child(1000, 2000, true, "setuid-root") != 0) {
+        return 10;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 0, 5000) != 0) {
+        return 11;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 02755) != 0) {
+        return 12;
+    }
+    if (run_exec_child(1000, 2000, true, "setgid") != 0) {
+        return 13;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 02745) != 0) {
+        return 14;
+    }
+    if (run_exec_child(1000, 2000, true, "setgid-noexec") != 0) {
+        return 15;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 1234, 1234) != 0) {
+        return 16;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
+        return 17;
+    }
+    if (run_exec_child(1000, 2000, true, "setuid-nonroot") != 0) {
+        return 18;
+    }
+    if (run_exec_child(0, 0, false, "root-setuid") != 0) {
+        return 19;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 0, 0) != 0) {
+        return 20;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
+        return 21;
+    }
+    const auto fcap = make_file_cap(MINIOS_LAB_FS_CAP_EFFECTIVE_MAGIC, 1U << 10, 0);
+    if (setxattr(MINIOS_LAB_FS_CRED_EXEC_PATH, MINIOS_LAB_FS_CRED_CAP_XATTR, &fcap, sizeof(fcap), 0) != 0) {
+        return 22;
+    }
+    if (run_exec_child(1000, 2000, true, "setuid-fcap") != 0) {
+        return 23;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 04755) != 0) {
+        return 24;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 0, 5000) != 0) {
+        return 25;
+    }
+    if (stat(MINIOS_LAB_FS_CRED_EXEC_PATH, &info) != 0) {
+        return 66;
+    }
+    if ((info.st_mode & 04000U) != 0) {
+        return 67;
+    }
+    if (getxattr(MINIOS_LAB_FS_CRED_EXEC_PATH, MINIOS_LAB_FS_CRED_CAP_XATTR, nullptr, 0) != -1 || errno != ENODATA) {
+        return 68;
+    }
+    if (chown(MINIOS_LAB_FS_CRED_EXEC_PATH, 0, 0) != 0) {
+        return 24;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 0755) != 0) {
+        return 25;
+    }
+    const char* const worker_scenarios[] = {"locks", "keepcaps-prctl", "ambient", "nonroot-denied", "fork-inherit"};
+    for (const auto* const scenario : worker_scenarios) {
+        const auto result = run_securebits_worker(scenario);
+        if (result != 0) {
+            return 30 + result;
+        }
+    }
+    const char* const exec_scenarios[] = {"noroot-exec", "keepcaps-exec", "nofixup-exec"};
+    for (const auto* const scenario : exec_scenarios) {
+        const auto result = run_securebits_worker(scenario);
+        if (result != 0) {
+            return 60 + result;
+        }
+    }
+    unlink(MINIOS_LAB_FS_CRED_EXEC_PATH);
+    return report("securebits-ok\n");
+}
+
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "filecapschild")) {
         return filecaps_child(argc, argv);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "credchild")) {
+        return credential_child(argc, argv);
     }
     if (argc != 2) {
         return -1;
@@ -1956,6 +2576,9 @@ int32_t run(int32_t argc, char** argv) {
     }
     if (!strcmp(argv[1], "procinfo")) {
         return procinfo();
+    }
+    if (!strcmp(argv[1], "securebits")) {
+        return securebits();
     }
     return -1;
 }

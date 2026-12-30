@@ -38,6 +38,10 @@ constexpr u64 MINIOS_PROC_LINUX_REMOVEXATTR_NUMBER = 14;
 constexpr u64 MINIOS_PROC_LINUX_LREMOVEXATTR_NUMBER = 15;
 constexpr u64 MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER = 16;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_NUMBER = 167;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS = 27;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS = 28;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP = 24;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT = 47;
@@ -578,6 +582,44 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS) {
+        return (process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) != 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS) {
+        if (arg2 > 1) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK_LOCKED) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (arg2) {
+            process.securebits |= sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+        } else {
+            process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+        }
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS) {
+        return static_cast<i64>(process.securebits);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS) {
+        const auto lock_change =
+            ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK) >> 1) & (process.securebits ^ arg2);
+        if (lock_change != 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK & ~arg2) != 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if ((arg2 & ~sched::MINIOS_SCHED_SECUREBITS_ALL_MASK) != 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if ((process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        process.securebits = arg2;
+        return 0;
+    }
     if (option == MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ) {
         if (arg3 || !valid_ambient_capability(arg2)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -615,7 +657,12 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return (process.cap_ambient & mask) != 0;
     }
     if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE) {
-        if ((process.cap_permitted & mask) == 0 || (process.cap_inheritable & mask) == 0) {
+        const auto ambient_blocked =
+            (process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_CAP_AMBIENT_RAISE_MASK) != 0;
+        if (ambient_blocked || (process.cap_permitted & mask) == 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if ((process.cap_inheritable & mask) == 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.cap_ambient |= mask;
@@ -1199,7 +1246,7 @@ i64 fchown_call(u64 number, u64 uid_arg, u64 gid_arg) {
 i64 umask_call(sched::Task& task, u64 mask) {
     auto& process = *task.process;
     const auto previous = process.umask;
-    process.umask = static_cast<u32>(mask) & fs::MINIOS_FS_PERMISSION_MODE_MASK;
+    process.umask = static_cast<u32>(mask) & fs::MINIOS_FS_PERMISSION_UMASK_MASK;
     return previous;
 }
 
@@ -1217,16 +1264,24 @@ bool has_capability(const sched::Process& process, u64 capability) {
     return (process.cap_effective & capability) != 0;
 }
 
-void clear_capabilities(sched::Process& process) {
-    process.cap_inheritable = 0;
-    process.cap_permitted = 0;
-    process.cap_effective = 0;
-    process.cap_ambient = 0;
-}
-
-void sync_capabilities_after_uid(sched::Process& process) {
-    if (process.euid != 0) {
-        clear_capabilities(process);
+void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_euid, u32 old_suid) {
+    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
+        return;
+    }
+    const auto old_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
+    const auto new_nonroot = process.uid != 0 && process.euid != 0 && process.suid != 0;
+    if (old_root && new_nonroot) {
+        if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) == 0) {
+            process.cap_permitted = 0;
+            process.cap_effective = 0;
+        }
+        process.cap_ambient = 0;
+    }
+    if (old_euid == 0 && process.euid != 0) {
+        process.cap_effective = 0;
+    }
+    if (old_euid != 0 && process.euid == 0) {
+        process.cap_effective = process.cap_permitted;
     }
 }
 
@@ -1303,19 +1358,17 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     auto& process = *task.process;
     const auto old_permitted = process.cap_permitted;
     const auto old_inheritable = process.cap_inheritable;
+    const auto setpcap_allowed = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) != 0;
     if (effective & ~permitted) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (permitted & ~(old_permitted | old_inheritable)) {
+    if (permitted & ~old_permitted) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (permitted & ~process.cap_bounding) {
+    if (!setpcap_allowed && (inheritable & ~(old_inheritable | old_permitted)) != 0) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (inheritable & ~(old_permitted | old_inheritable)) {
-        return MINIOS_PROC_LINUX_EPERM_CODE;
-    }
-    if (inheritable & ~process.cap_bounding) {
+    if (inheritable & ~(old_inheritable | process.cap_bounding)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     process.cap_effective = effective;
@@ -1327,18 +1380,22 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
 
 i64 set_uid_call(sched::Task& task, u32 id) {
     auto& process = *task.process;
+    const auto old_uid = process.uid;
+    const auto old_euid = process.euid;
+    const auto old_suid = process.suid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
-        if (id != process.uid && id != process.euid) {
+        const auto valid_uid = id == process.uid || id == process.euid || id == process.suid;
+        if (!valid_uid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.euid = id;
-        sync_capabilities_after_uid(process);
+        apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
         return 0;
     }
     process.uid = id;
     process.euid = id;
     process.suid = id;
-    sync_capabilities_after_uid(process);
+    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
 
@@ -1363,6 +1420,9 @@ bool valid_id(u32 id, u32 a, u32 b, u32 c) {
 
 i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
     auto& process = *task.process;
+    const auto old_uid = process.uid;
+    const auto old_euid = process.euid;
+    const auto old_suid = process.suid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1378,7 +1438,7 @@ i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
         process.euid = euid;
         process.suid = euid;
     }
-    sync_capabilities_after_uid(process);
+    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
 
@@ -1404,6 +1464,9 @@ i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
 
 i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     auto& process = *task.process;
+    const auto old_uid = process.uid;
+    const auto old_euid = process.euid;
+    const auto old_suid = process.suid;
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
         if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1424,7 +1487,7 @@ i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     if (suid != UINT32_MAX) {
         process.suid = suid;
     }
-    sync_capabilities_after_uid(process);
+    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
 

@@ -12,6 +12,9 @@ namespace seccomp {
 struct Filter;
 }
 }  // namespace proc
+namespace fs {
+struct File;
+}
 
 namespace sched {
 
@@ -35,7 +38,7 @@ void fail_next_kthread_stack();
 // 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp,
                       const char* const* cmdline = nullptr, usize cmdline_count = 0, const u64* saved_auxv = nullptr,
-                      usize saved_auxv_words = 0);
+                      usize saved_auxv_words = 0, fs::File* stdin_file = nullptr);
 
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
@@ -122,6 +125,8 @@ template<typename Pred>
 // Wait for a specific child/thread PID to reach Zombie state and reap its
 // stack/Task
 i32 wait_pid(u32 pid);
+// 内核代启的用户任务没有 Process 父链，按全局 PID 等待并回收其 Task。
+[[nodiscard]] i64 wait_spawned_task(u32 pid, bool nonblocking, i32& status);
 // pid 为 0 时等待任一子进程。扫描任务表，独占摘除已停机的任务，锁外销毁。
 // 成功返回可见 PID 并设置退出码。非阻塞未就绪返回 0，没有匹配返回 -1，取消返回 -4。
 [[nodiscard]] i64 wait_child(u32 pid, bool nonblocking, i32& status);

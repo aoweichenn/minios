@@ -2839,6 +2839,13 @@ constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_NT_FILE = 0x46494C45U;
 constexpr uint32_t MINIOS_LAB_FS_ELF_FPREGSET_BYTES = 264;
 constexpr uint32_t MINIOS_LAB_FS_ELF_SIGINFO_BYTES = 128;
 constexpr char MINIOS_LAB_FS_CORE_NT_FILE_PATH[] = "/tmp/abi/core-nt-file";
+constexpr char MINIOS_LAB_FS_CORE_PIPE_PATTERN_LINE[] =
+    "|/musl corehelper /tmp/abi/core-pipe-core /tmp/abi/core-pipe-done %p %s\n";
+constexpr char MINIOS_LAB_FS_CORE_PIPE_CORE_PATH[] = "/tmp/abi/core-pipe-core";
+constexpr char MINIOS_LAB_FS_CORE_PIPE_DONE_PATH[] = "/tmp/abi/core-pipe-done";
+constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_POLL_NS = 1000000;
+constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_WAIT_ITERATIONS = 2000;
+constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_ARG_COUNT = 6;
 constexpr uint64_t MINIOS_LAB_FS_CORE_NT_FILE_BYTES = 8192;
 constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_MAX_ENTRIES = 64;
 constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES = 16;
@@ -3411,12 +3418,144 @@ int32_t procinfo_coredump() {
             }
         }
     }
+    if (!result) {
+        unlink(MINIOS_LAB_FS_CORE_PIPE_CORE_PATH);
+        unlink(MINIOS_LAB_FS_CORE_PIPE_DONE_PATH);
+        if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_PIPE_PATTERN_LINE)) {
+            result = 22;
+        } else {
+            int pipe_fds[2]{};
+            if (pipe(pipe_fds) != 0) {
+                result = 23;
+            } else {
+                const auto child = fork();
+                if (child < 0) {
+                    close(pipe_fds[0]);
+                    close(pipe_fds[1]);
+                    result = 24;
+                } else {
+                    if (!child) {
+                        close(pipe_fds[0]);
+                        procinfo_coredump_child(pipe_fds[1], 0, 0, 0, 0);
+                    }
+                    close(pipe_fds[1]);
+                    uint64_t address = 0;
+                    size_t got = 0;
+                    while (got < sizeof(address)) {
+                        const auto count =
+                            read(pipe_fds[0], reinterpret_cast<char*>(&address) + got, sizeof(address) - got);
+                        if (count <= 0) {
+                            break;
+                        }
+                        got += static_cast<size_t>(count);
+                    }
+                    close(pipe_fds[0]);
+                    int32_t status = 0;
+                    if (waitpid(child, &status, 0) != child || got != sizeof(address)) {
+                        result = 25;
+                    } else if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) {
+                        result = 26;
+                    } else {
+                        char done_text[64]{};
+                        size_t done_length = 0;
+                        bool done = false;
+                        for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_CORE_PIPE_WAIT_ITERATIONS; ++attempt) {
+                            if (read_status_text(MINIOS_LAB_FS_CORE_PIPE_DONE_PATH, done_text, sizeof(done_text),
+                                                 done_length)) {
+                                done = true;
+                                break;
+                            }
+                            wait_monotonic_ns(MINIOS_LAB_FS_CORE_PIPE_POLL_NS);
+                        }
+                        if (!done) {
+                            result = 27;
+                        } else {
+                            char pid_text[16]{};
+                            char signal_text[16]{};
+                            (void)format_decimal(pid_text, sizeof(pid_text), static_cast<uint32_t>(child));
+                            (void)format_decimal(signal_text, sizeof(signal_text), SIGSEGV);
+                            char expected[64]{};
+                            size_t used = 0;
+                            const auto pid_length = strlen(pid_text);
+                            memcpy(expected, pid_text, pid_length);
+                            used += pid_length;
+                            expected[used++] = ' ';
+                            const auto signal_length = strlen(signal_text);
+                            memcpy(expected + used, signal_text, signal_length);
+                            used += signal_length;
+                            expected[used++] = '\n';
+                            expected[used] = '\0';
+                            if (strcmp(done_text, expected) != 0) {
+                                result = 28;
+                            } else {
+                                const auto verified =
+                                    verify_core_file(MINIOS_LAB_FS_CORE_PIPE_CORE_PATH, address, true, SIGSEGV, true);
+                                if (verified) {
+                                    result = 240 + verified;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unlink(MINIOS_LAB_FS_CORE_PIPE_CORE_PATH);
+        unlink(MINIOS_LAB_FS_CORE_PIPE_DONE_PATH);
+    }
     unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
     if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern) ||
         !write_text_to_path(MINIOS_LAB_FS_CORE_USES_PID_PATH, original_uses_pid)) {
         result = result ? result : 15;
     }
     return result;
+}
+
+int32_t corehelper(int32_t argc, char** argv) {
+    if (argc < MINIOS_LAB_FS_CORE_PIPE_ARG_COUNT) {
+        return 1;
+    }
+    const auto input_fd = open(argv[2], O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (input_fd < 0) {
+        return 2;
+    }
+    char buffer[512]{};
+    bool ok = true;
+    for (;;) {
+        const auto count = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (count < 0) {
+            ok = false;
+            break;
+        }
+        if (!count) {
+            break;
+        }
+        size_t written = 0;
+        while (written < static_cast<size_t>(count)) {
+            const auto sent = write(input_fd, buffer + written, static_cast<size_t>(count) - written);
+            if (sent <= 0) {
+                ok = false;
+                break;
+            }
+            written += static_cast<size_t>(sent);
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    close(input_fd);
+    if (!ok) {
+        return 3;
+    }
+    const auto done_fd = open(argv[3], O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (done_fd < 0) {
+        return 4;
+    }
+    const auto wrote_pid = write_text(done_fd, argv[4]);
+    const auto wrote_space = wrote_pid && write_text(done_fd, " ");
+    const auto wrote_signal = wrote_space && write_text(done_fd, argv[5]);
+    const auto wrote_newline = wrote_signal && write_text(done_fd, "\n");
+    close(done_fd);
+    return wrote_newline ? 0 : 5;
 }
 
 int32_t procinfo_coredump_filter() {
@@ -13108,6 +13247,9 @@ int32_t userns() {
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "corehelper")) {
+        return corehelper(argc, argv);
+    }
     if (argc >= 2 && !strcmp(argv[1], "procmarker")) {
         return procmarker();
     }

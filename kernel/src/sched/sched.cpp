@@ -788,7 +788,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
 }
 
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp, const char* const* cmdline,
-                      usize cmdline_count, const u64* saved_auxv, usize saved_auxv_words) {
+                      usize cmdline_count, const u64* saved_auxv, usize saved_auxv_words, fs::File* stdin_file) {
     auto* task = new Task();
     if (!task) {
         return nullptr;
@@ -840,6 +840,20 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->process->owner = task;
         task->process->pgid = task->pid;
         task->process->sid = task->pid;
+        if (stdin_file) {
+            (void)task->fd_table->close(0);
+            fs::file_get(stdin_file);
+            if (task->fd_table->alloc_fd_from(stdin_file, 0, false) != 0) {
+                fs::file_put(stdin_file);
+                delete task->signals;
+                delete task->process;
+                delete task->fd_table;
+                mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+                delete task;
+                return nullptr;
+            }
+            task->process->dumpable = false;
+        }
         set_cmdline(*task->process, cmdline, cmdline_count);
         if (cmdline_count && cmdline) {
             if (cmdline[0]) {
@@ -1690,6 +1704,57 @@ i32 wait_pid(u32 pid) {
     i32 status = 0;
     const auto result = wait_child(pid, false, status);
     return result < 0 ? -1 : status;
+}
+
+i64 wait_spawned_task(u32 pid, bool nonblocking, i32& status) {
+    auto* const self = current();
+    for (;;) {
+        const auto observed = g_child_events.load();
+        Task* target = nullptr;
+        bool found = false;
+        {
+            sync::IrqLockGuard registry(g_all_tasks_lock);
+            for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+                auto* const task = lib::container_of(link, &Task::all_link);
+                if (task->pid != pid) {
+                    continue;
+                }
+                if (!task->process) {
+                    continue;
+                }
+                if (task->leader) {
+                    continue;
+                }
+                found = true;
+                sync::IrqLockGuard state(task->state_lock);
+                if (task->state != TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+                    continue;
+                }
+                if (!task->reap_ready) {
+                    continue;
+                }
+                target = task;
+                target->all_link.unlink();
+                break;
+            }
+        }
+        if (!found) {
+            return -1;
+        }
+        if (target) {
+            const auto group_code = target->group_exit.load();
+            status = group_code == MINIOS_SCHED_GROUP_RUNNING_STATUS ? target->exit_code : group_code;
+            detail::reap_child(target);
+            return static_cast<i64>(pid);
+        }
+        if (nonblocking) {
+            return 0;
+        }
+        sleep_until(g_child_wait, [&] { return g_child_events.load() != observed || self->io_canceled.load(); });
+        if (self->io_canceled.load()) {
+            return -4;
+        }
+    }
 }
 
 void on_timer_tick() {

@@ -580,6 +580,25 @@ void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, 
     (void)post_locked(*target.owner, record, false);
 }
 
+bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64 payload0, u64 payload1) {
+    if (!target.process || !target.signals) {
+        return false;
+    }
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return false;
+    }
+    detail::Registry registry;
+    const SignalRecord record{number, code, 0, 0, 0, error, payload0, payload1, true};
+    auto& signals = *target.signals;
+    if (!push_record(signals.thread_queue, record)) {
+        return false;
+    }
+    const auto bit = signal_bit(number);
+    signals.thread_senders[number - 1] = 0;
+    signals.thread_pending.store(signals.thread_pending.load() | bit);
+    return true;
+}
+
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous) {
     auto& p = *current()->process;
     detail::Registry registry;
@@ -624,6 +643,10 @@ static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     out.code = record.code;
     out.value = record.value;
     out.directed = local != 0;
+    out.error = record.error;
+    out.payload0 = record.payload0;
+    out.payload1 = record.payload1;
+    out.custom_payload = record.custom_payload;
     return true;
 }
 

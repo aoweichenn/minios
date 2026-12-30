@@ -208,6 +208,7 @@ constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
 constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_NUMBER = 277;
 constexpr u32 MINIOS_PROC_LINUX_SIGSYS_NUMBER = 31;
+constexpr i32 MINIOS_PROC_LINUX_SECCOMP_SYS_CODE = 1;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_STRICT = 0;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_FILTER = 1;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_GET_ACTION_AVAIL = 2;
@@ -3354,9 +3355,19 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
             sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
         }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL ||
-            decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL) {
             sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+        }
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
+            const auto payload1 =
+                (static_cast<u64>(proc::seccomp::MINIOS_PROC_SECCOMP_AUDIT_ARCH_RISCV64) << 32) | static_cast<u32>(nr);
+            const auto queued = sched::queue_synchronous_signal(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER,
+                                                                MINIOS_PROC_LINUX_SECCOMP_SYS_CODE,
+                                                                static_cast<i32>(decision.data), frame.sepc, payload1);
+            if (!queued) {
+                sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+            }
+            return static_cast<i64>(a);
         }
     }
     const auto fd = static_cast<i32>(a);

@@ -78,6 +78,12 @@ void fill_signal_info(SignalInfo& info, const sched::Delivery& delivery) {
     info = {};
     info.number = static_cast<i32>(delivery.number);
     info.code = delivery.code;
+    if (delivery.custom_payload) {
+        info.error = delivery.error;
+        info.payload[0] = delivery.payload0;
+        info.payload[1] = delivery.payload1;
+        return;
+    }
     info.payload[0] = static_cast<u64>(delivery.sender) | (static_cast<u64>(delivery.sender_uid) << 32);
     info.payload[1] = delivery.value;
 }

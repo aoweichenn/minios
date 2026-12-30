@@ -87,6 +87,10 @@ struct SignalRecord {
     u32 sender_pid = 0;
     u32 sender_uid = 0;
     u64 value = 0;
+    i32 error = 0;
+    u64 payload0 = 0;
+    u64 payload1 = 0;
+    bool custom_payload = false;
 };
 struct SignalQueue {
     SignalRecord records[MINIOS_SCHED_SIGNAL_QUEUE_LIMIT]{};
@@ -121,6 +125,10 @@ struct Delivery {
     i32 code = 0;
     u64 value = 0;
     bool directed = false;
+    i32 error = 0;
+    u64 payload0 = 0;
+    u64 payload1 = 0;
+    bool custom_payload = false;
 };
 
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
@@ -208,6 +216,8 @@ void finish_exec();
 [[nodiscard]] i64 group_operation(u64 operation, i32 pid, i32 pgid);
 [[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
 [[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
+// 向当前线程投递带自定义 siginfo 载荷的同步信号（如 seccomp SIGSYS），不覆盖调用者动作。
+[[nodiscard]] bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64 payload0, u64 payload1);
 // 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。
 [[nodiscard]] bool take_signal(u64 wanted, Delivery& out);
 [[nodiscard]] bool next_signal(Delivery& out);

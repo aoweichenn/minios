@@ -321,10 +321,10 @@ Decision decide_action(u32 ret) {
         return {Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
     }
     if (action == MINIOS_PROC_SECCOMP_RET_TRAP) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRAP, 0};
+        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRAP, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
     }
     if (action == MINIOS_PROC_SECCOMP_RET_TRACE || action == MINIOS_PROC_SECCOMP_RET_USER_NOTIF) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRACE, 0};
+        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRACE, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
     }
     if (action == MINIOS_PROC_SECCOMP_RET_LOG) {
         return {Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW, 0};

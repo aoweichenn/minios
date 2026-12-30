@@ -41,6 +41,7 @@ constexpr uint16_t MINIOS_LAB_FS_SECCOMP_RET_K = 0x06;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_KILL_THREAD = 0x00000000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_KILL_PROCESS = 0x80000000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_TRAP = 0x00030000U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_TRAP_SI_CODE = 1U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_ERRNO = 0x00050000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_USER_NOTIF = 0x7FC00000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_TRACE = 0x7FF00000U;
@@ -3983,6 +3984,78 @@ int32_t procinfo_seccomp_strict_kill_child() {
     return 2;
 }
 
+struct LabSeccompTrapRecord {
+    volatile sig_atomic_t count;
+    volatile sig_atomic_t number;
+    volatile sig_atomic_t code;
+    volatile sig_atomic_t error;
+    volatile sig_atomic_t syscall;
+    volatile sig_atomic_t arch;
+    volatile uintptr_t call_addr;
+};
+
+LabSeccompTrapRecord g_lab_seccomp_trap{};
+
+void lab_seccomp_trap_handler(int32_t sig, siginfo_t* info, void*) {
+    g_lab_seccomp_trap.number = sig;
+    g_lab_seccomp_trap.code = info->si_code;
+    g_lab_seccomp_trap.error = info->si_errno;
+    g_lab_seccomp_trap.syscall = info->si_syscall;
+    g_lab_seccomp_trap.arch = static_cast<sig_atomic_t>(info->si_arch);
+    g_lab_seccomp_trap.call_addr = reinterpret_cast<uintptr_t>(info->si_call_addr);
+    g_lab_seccomp_trap.count = g_lab_seccomp_trap.count + 1;
+}
+
+int32_t procinfo_seccomp_trap_handler_child() {
+    constexpr uint32_t MINIOS_LAB_FS_SECCOMP_TRAP_DATA = 0x1234U;
+    constexpr uint32_t MINIOS_LAB_FS_SECCOMP_TRAP_ARCH = 0xC00000F3U;
+    g_lab_seccomp_trap = {};
+    struct sigaction action{};
+    action.sa_sigaction = lab_seccomp_trap_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSYS, &action, nullptr) != 0) {
+        return 1;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 2;
+    }
+    LabSockFilter filter[] = {
+        {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, 0},
+        {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_TRAP | MINIOS_LAB_FS_SECCOMP_TRAP_DATA},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+    };
+    auto program = make_sock_fprog(filter, 4);
+    if (prctl(PR_SET_SECCOMP, MINIOS_LAB_FS_SECCOMP_MODE_FILTER, reinterpret_cast<unsigned long>(&program), 0, 0) !=
+        0) {
+        return 3;
+    }
+    const auto first_argument = static_cast<unsigned long>(0x12345678UL);
+    const auto second_argument = static_cast<unsigned long>(0x23456789UL);
+    if (syscall(SYS_getpid, first_argument) != static_cast<long>(first_argument)) {
+        return 4;
+    }
+    if (g_lab_seccomp_trap.count != 1 || g_lab_seccomp_trap.number != SIGSYS) {
+        return 5;
+    }
+    if (g_lab_seccomp_trap.code != static_cast<sig_atomic_t>(MINIOS_LAB_FS_SECCOMP_TRAP_SI_CODE) ||
+        g_lab_seccomp_trap.error != static_cast<sig_atomic_t>(MINIOS_LAB_FS_SECCOMP_TRAP_DATA)) {
+        return 5;
+    }
+    if (g_lab_seccomp_trap.syscall != static_cast<sig_atomic_t>(MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID) ||
+        static_cast<uint32_t>(g_lab_seccomp_trap.arch) != MINIOS_LAB_FS_SECCOMP_TRAP_ARCH) {
+        return 5;
+    }
+    if (g_lab_seccomp_trap.call_addr == 0) {
+        return 5;
+    }
+    if (syscall(SYS_getpid, second_argument) != static_cast<long>(second_argument) || g_lab_seccomp_trap.count != 2) {
+        return 6;
+    }
+    return syscall(SYS_getppid) >= 0 ? 0 : 7;
+}
+
 int32_t procinfo_seccomp_action_filter_child(uint32_t action) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return 1;
@@ -4112,6 +4185,20 @@ int32_t procinfo_seccomp() {
     }
     if (!WIFSIGNALED(filter_trap_status) || WTERMSIG(filter_trap_status) != SIGSYS) {
         return 20;
+    }
+    const auto filter_trap_handler = fork();
+    if (filter_trap_handler < 0) {
+        return 33;
+    }
+    if (!filter_trap_handler) {
+        _exit(procinfo_seccomp_trap_handler_child());
+    }
+    int32_t filter_trap_handler_status = 0;
+    if (waitpid(filter_trap_handler, &filter_trap_handler_status, 0) != filter_trap_handler) {
+        return 34;
+    }
+    if (!WIFEXITED(filter_trap_handler_status) || WEXITSTATUS(filter_trap_handler_status) != 0) {
+        return 35;
     }
     const auto filter_trace = fork();
     if (filter_trace < 0) {

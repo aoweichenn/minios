@@ -195,6 +195,23 @@ void reparent_child_locked(Process& child, Process& reaper) {
 
 // 末线程离开后，孤儿优先转交给最近的存活 subreaper；否则交给内核 init 自动收割。
 void adopt_locked(Process& parent, lib::ListHead& retired) {
+    auto& traced_children = parent.children;
+    for (auto* node = traced_children.next; node != &traced_children; node = node->next) {
+        auto* const child = lib::container_of(node, &Process::sibling);
+        if (child->tracer != &parent) {
+            continue;
+        }
+        child->tracer = nullptr;
+        child->trace_options = 0;
+        if (!child->ptrace_stopped) {
+            continue;
+        }
+        child->ptrace_stopped = false;
+        child->ptrace_stop_reported = false;
+        child->ptrace_event = 0;
+        child->ptrace_frame = nullptr;
+        detail::notify_change_locked(*child);
+    }
     const auto sender_pid = parent.owner ? parent.owner->visible_pid() : 0;
     auto* const reaper = nearest_subreaper_locked(&parent);
     while (!parent.children.empty()) {
@@ -526,9 +543,9 @@ void WaitQueueHead::remove(WaitEntry* entry) {
 }
 
 // 在队列锁内先摘除等待项再唤醒，返回后不再访问等待者的内核栈。
-static void wake_waiter(WaitQueueHead& queue, WaitEntry& entry) {
+static void wake_waiter(WaitQueueHead& queue, WaitEntry& entry, bool on_current_cpu) {
     entry.link.unlink();
-    const auto changed = wake_up_task(entry.task);
+    const auto changed = on_current_cpu ? wake_up_task_on_current_cpu(entry.task) : wake_up_task(entry.task);
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     if (changed) {
         ++queue.wakeups;
@@ -549,7 +566,7 @@ void WaitQueueHead::wake_one(u32 events) {
         entry->callback(entry, events);
         return;
     }
-    wake_waiter(*this, *entry);
+    wake_waiter(*this, *entry, false);
 }
 
 void WaitQueueHead::wake_all(u32 events) {
@@ -562,7 +579,20 @@ void WaitQueueHead::wake_all(u32 events) {
         if (entry->callback != nullptr) {
             entry->callback(entry, events);
         } else {
-            wake_waiter(*this, *entry);
+            wake_waiter(*this, *entry, false);
+        }
+    }
+}
+
+void WaitQueueHead::wake_all_on_current_cpu(u32 events) {
+    sync::IrqLockGuard guard(this->lock);
+    for (auto* node = this->waiters.next; node != &this->waiters;) {
+        auto* const entry = lib::container_of(node, &WaitEntry::link);
+        node = node->next;
+        if (entry->callback != nullptr) {
+            entry->callback(entry, events);
+        } else {
+            wake_waiter(*this, *entry, true);
         }
     }
 }
@@ -1534,11 +1564,13 @@ void schedule_sleep_until(u64 deadline) {
     }
 }
 
-bool wake_up_task(Task* task) {
+namespace {
+bool wake_up_task_impl(Task* task, bool on_current_cpu) {
     if (!task) {
         return false;
     }
     bool should_enqueue = false;
+    u32 target = 0;
     {
         sync::IrqLockGuard sg(task->state_lock);
         if (task->state != TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
@@ -1553,10 +1585,16 @@ bool wake_up_task(Task* task) {
         if (!task->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) && !task->on_rq) {
             task->on_rq = true;
             should_enqueue = true;
+            if (on_current_cpu) {
+                target = static_cast<u32>(arch::current_cpu().cpu_index);
+                task->last_cpu = target;
+            }
         }
     }
     if (should_enqueue) {
-        const auto target = select_cpu(static_cast<i32>(task->last_cpu));
+        if (!on_current_cpu) {
+            target = select_cpu(static_cast<i32>(task->last_cpu));
+        }
         {
             arch::IrqGuard irq;
             g_rqs[target].lock.lock();
@@ -1568,6 +1606,15 @@ bool wake_up_task(Task* task) {
         }
     }
     return true;
+}
+}  // namespace
+
+bool wake_up_task(Task* task) {
+    return wake_up_task_impl(task, false);
+}
+
+bool wake_up_task_on_current_cpu(Task* task) {
+    return wake_up_task_impl(task, true);
 }
 
 namespace {

@@ -208,6 +208,8 @@ struct WaitQueueHead {
     void remove(WaitEntry* entry);
     void wake_one(u32 events = 0);
     void wake_all(u32 events = 0);
+    // 同步唤醒队列中的睡眠任务，优先在当前 CPU 上运行。
+    void wake_all_on_current_cpu(u32 events = 0);
 };
 
 }  // namespace sched

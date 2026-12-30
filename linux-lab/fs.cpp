@@ -61,6 +61,20 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_TRAP_SI_CODE = 1U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_ERRNO = 0x00050000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_USER_NOTIF = 0x7FC00000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_TRACE = 0x7FF00000U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE = 117U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME = 0U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_CONT = 7U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS = 0x4200U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG = 0x4201U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_GETREGSET = 0x4204U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_SETREGSET = 0x4205U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_O_TRACESECCOMP = 0x80U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_EVENT_SECCOMP = 7U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_NT_PRSTATUS = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_TRACE_DATA = 0x1234U;
+constexpr uint64_t MINIOS_LAB_FS_SECCOMP_PTRACE_SPOOF_VALUE = 0x5A5AULL;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER = 17U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER = 10U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_LOG = 0x7FFC0000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_ALLOW = 0x7FFF0000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_AUDIT_ARCH_RISCV64 = 0xC00000F3U;
@@ -5216,6 +5230,108 @@ int32_t procinfo_seccomp_action_filter_child(uint32_t action) {
     return 0;
 }
 
+int32_t procinfo_seccomp_trace_target_child() {
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+        return 1;
+    }
+    if (raise(SIGSTOP) != 0) {
+        return 2;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 3;
+    }
+    LabSockFilter filter[] = {
+        {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, 0},
+        {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_TRACE | MINIOS_LAB_FS_SECCOMP_PTRACE_TRACE_DATA},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+    };
+    auto program = make_sock_fprog(filter, 4);
+    if (prctl(PR_SET_SECCOMP, MINIOS_LAB_FS_SECCOMP_MODE_FILTER, reinterpret_cast<unsigned long>(&program), 0, 0) !=
+        0) {
+        return 4;
+    }
+    errno = 0;
+    const auto result = syscall(SYS_getpid);
+    if (result != static_cast<long>(MINIOS_LAB_FS_SECCOMP_PTRACE_SPOOF_VALUE)) {
+        return 5;
+    }
+    return 0;
+}
+
+int32_t procinfo_seccomp_trace_tracer_scenario() {
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        _exit(procinfo_seccomp_trace_target_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, WUNTRACED) != child) {
+        return 2;
+    }
+    if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        return 3;
+    }
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, child, 0,
+                MINIOS_LAB_FS_SECCOMP_PTRACE_O_TRACESECCOMP) != 0) {
+        return 4;
+    }
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+        return 5;
+    }
+    status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 6;
+    }
+    if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+        return 7;
+    }
+    if ((static_cast<uint32_t>(status) >> 16) != MINIOS_LAB_FS_SECCOMP_PTRACE_EVENT_SECCOMP) {
+        return 8;
+    }
+    uint64_t message = 0;
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, child, 0, &message) !=
+        0) {
+        return 9;
+    }
+    if (message != MINIOS_LAB_FS_SECCOMP_PTRACE_TRACE_DATA) {
+        return 10;
+    }
+    struct LabPtraceIovec {
+        uint64_t base;
+        uint64_t length;
+    };
+    uint64_t regs[32]{};
+    LabPtraceIovec iovec{reinterpret_cast<uint64_t>(regs), sizeof(regs)};
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_GETREGSET, child,
+                MINIOS_LAB_FS_SECCOMP_PTRACE_NT_PRSTATUS, &iovec) != 0) {
+        return 11;
+    }
+    if (iovec.length != sizeof(regs) || regs[MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER] != SYS_getpid) {
+        return 12;
+    }
+    regs[MINIOS_LAB_FS_SECCOMP_PTRACE_NUMBER_REGISTER] = static_cast<uint64_t>(-1);
+    regs[MINIOS_LAB_FS_SECCOMP_PTRACE_RETURN_REGISTER] = MINIOS_LAB_FS_SECCOMP_PTRACE_SPOOF_VALUE;
+    iovec.length = sizeof(regs);
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_SETREGSET, child,
+                MINIOS_LAB_FS_SECCOMP_PTRACE_NT_PRSTATUS, &iovec) != 0) {
+        return 13;
+    }
+    if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_PTRACE, MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, child, 0, 0) != 0) {
+        return 14;
+    }
+    status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 15;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 16;
+    }
+    return 0;
+}
+
 long install_seccomp_filter_program(LabSockFilter* filter, size_t length, unsigned long flags) {
     auto program = make_sock_fprog(filter, length);
     return syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, flags,
@@ -5880,6 +5996,13 @@ int32_t procinfo_seccomp_notify_basic_child() {
     }
     if (errno != EINVAL) {
         return 7;
+    }
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS,
+                static_cast<unsigned long>(MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)) != 0) {
+        return 8;
+    }
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS, 0) != 0) {
+        return 8;
     }
     if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS,
                 static_cast<unsigned long>(MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)) != 0) {
@@ -6572,6 +6695,10 @@ int32_t procinfo_seccomp() {
     }
     if (!WIFEXITED(filter_trace_status) || WEXITSTATUS(filter_trace_status) != 0) {
         return 23;
+    }
+    const auto trace_tracer_status = procinfo_seccomp_trace_tracer_scenario();
+    if (trace_tracer_status != 0) {
+        return 50 + trace_tracer_status;
     }
     const auto filter_log = fork();
     if (filter_log < 0) {

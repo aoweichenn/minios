@@ -187,7 +187,11 @@ void clear_pending(PendingNotification& pending) {
     pending.state = MINIOS_PROC_SECCOMP_NOTIFY_STATE_FREE;
 }
 
-void wake_all_locked(Notify& notify) {
+void wake_all_locked(Notify& notify, bool sync_wakeup = false) {
+    if (sync_wakeup && (notify.flags & MINIOS_PROC_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) != 0) {
+        notify.wait_queue.wake_all_on_current_cpu();
+        return;
+    }
     notify.wait_queue.wake_all();
 }
 
@@ -282,7 +286,7 @@ i64 listener_send(Notify& notify, vaddr_t address) {
     pending->response_value = response.value;
     pending->response_flags = response.flags;
     pending->state = MINIOS_PROC_SECCOMP_NOTIFY_STATE_REPLIED;
-    wake_all_locked(notify);
+    wake_all_locked(notify, true);
     return 0;
 }
 
@@ -550,7 +554,7 @@ NotificationOutcome handle_notification(sched::Task& task, Filter* filter, const
         pending->response_error = 0;
         pending->response_value = 0;
         pending->response_flags = 0;
-        wake_all_locked(*notify);
+        wake_all_locked(*notify, true);
     }
     for (;;) {
         {

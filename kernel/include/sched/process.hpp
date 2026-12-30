@@ -8,6 +8,9 @@ struct UserNamespace;
 namespace proc {
 struct PidNamespace;
 }  // namespace proc
+namespace arch::trap {
+struct TrapFrame;
+}
 
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
@@ -52,6 +55,7 @@ constexpr u64 MINIOS_SCHED_JOB_GETSID_NUMBER = 156;
 constexpr u64 MINIOS_SCHED_JOB_SETSID_NUMBER = 157;
 constexpr usize MINIOS_SCHED_SIGNAL_NUMBER_LIMIT = 64;
 constexpr u32 MINIOS_SCHED_SIGNAL_KILL_NUMBER = 9;
+constexpr u32 MINIOS_SCHED_SIGNAL_TRAP_NUMBER = 5;
 constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr u32 MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER = 18;
 constexpr u32 MINIOS_SCHED_SIGNAL_STOP_NUMBER = 19;
@@ -148,6 +152,13 @@ struct Process {
     bool executed = false;
     bool leader_done = false;
     bool dumpable = true;
+    Process* tracer = nullptr;
+    u32 trace_options = 0;
+    bool ptrace_stopped = false;
+    bool ptrace_stop_reported = false;
+    u32 ptrace_event = 0;
+    u64 ptrace_message = 0;
+    arch::trap::TrapFrame* ptrace_frame = nullptr;
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
     bool thp_disable = false;
@@ -202,6 +213,14 @@ struct WaitOptions {
 
 // 只从活跃的 Linux 线程调用。按本进程的子链扫描，退出状态已经编码，失败返回负 errno。
 [[nodiscard]] i64 wait_process(WaitOptions options, i32& status);
+// 最小 ptrace 子集：父进程跟踪直接子进程的 seccomp TRACE 停止与寄存器。
+[[nodiscard]] i64 ptrace_traceme(Task& caller);
+[[nodiscard]] i64 ptrace_set_options(Task& caller, i32 pid, u64 options);
+[[nodiscard]] i64 ptrace_get_eventmsg(Task& caller, i32 pid, u64& message);
+[[nodiscard]] i64 ptrace_get_regs(Task& caller, i32 pid, u64* regs);
+[[nodiscard]] i64 ptrace_set_regs(Task& caller, i32 pid, const u64* regs);
+[[nodiscard]] i64 ptrace_continue(Task& caller, i32 pid, u32 signal);
+[[nodiscard]] bool ptrace_seccomp_trace(Task& task, u32 data, arch::trap::TrapFrame& frame);
 // 候选映像已全部准备好。选举唯一 exec 调用者，取消其他成员并等待其真正切离内核栈。
 // 失败不改变用户映像。成功后调用方必须立即提交新地址空间。
 [[nodiscard]] bool begin_exec();

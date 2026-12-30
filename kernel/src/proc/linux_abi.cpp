@@ -19,6 +19,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/ipc.hpp>
 #include <proc/linux_abi.hpp>
+#include <proc/ptrace.hpp>
 #include <proc/seccomp.hpp>
 #include <proc/syscall.hpp>
 #include <proc/userns.hpp>
@@ -249,6 +250,7 @@ constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
 constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
 constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_NUMBER = 277;
+constexpr u64 MINIOS_PROC_LINUX_PTRACE_NUMBER = 117;
 constexpr u32 MINIOS_PROC_LINUX_SIGSYS_NUMBER = 31;
 constexpr i32 MINIOS_PROC_LINUX_SECCOMP_SYS_CODE = 1;
 constexpr u64 MINIOS_PROC_LINUX_SECCOMP_OP_STRICT = 0;
@@ -3503,6 +3505,98 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
     }
     return 0;
 }
+
+struct PtraceIovec {
+    vaddr_t base;
+    usize length;
+};
+static_assert(sizeof(PtraceIovec) == 2 * sizeof(u64));
+
+i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
+    if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    PtraceIovec iovec{};
+    if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (iovec.length < proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT * sizeof(u64)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
+    const auto result = sched::ptrace_get_regs(task, pid, regs);
+    if (result < 0) {
+        return result;
+    }
+    if (!copy_to_user(iovec.base, regs, sizeof(regs))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    iovec.length = sizeof(regs);
+    if (!copy_to_user(iovec_address, &iovec, sizeof(iovec))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return 0;
+}
+
+i64 ptrace_regset_set(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
+    if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    PtraceIovec iovec{};
+    if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (iovec.length < proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT * sizeof(u64)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
+    if (!copy_from_user(regs, iovec.base, sizeof(regs))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    const auto result = sched::ptrace_set_regs(task, pid, regs);
+    if (result < 0) {
+        return result;
+    }
+    iovec.length = sizeof(regs);
+    if (!copy_to_user(iovec_address, &iovec, sizeof(iovec))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return 0;
+}
+
+i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 data) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto pid = static_cast<i32>(pid_arg);
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_TRACEME) {
+        return sched::ptrace_traceme(task);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_CONT) {
+        return sched::ptrace_continue(task, pid, static_cast<u32>(data));
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETOPTIONS) {
+        return sched::ptrace_set_options(task, pid, data);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETEVENTMSG) {
+        u64 message = 0;
+        const auto result = sched::ptrace_get_eventmsg(task, pid, message);
+        if (result < 0) {
+            return result;
+        }
+        if (!copy_to_user(data, &message, sizeof(message))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETREGSET) {
+        return ptrace_regset_get(task, pid, address, data);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETREGSET) {
+        return ptrace_regset_set(task, pid, address, data);
+    }
+    return MINIOS_PROC_LINUX_EINVAL_CODE;
+}
 }  // namespace
 
 bool can_restart(u64 nr) {
@@ -3525,7 +3619,9 @@ bool can_restart(u64 nr) {
     }
 }
 
-i64 dispatch(arch::trap::TrapFrame& frame) {
+i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck);
+
+i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
     auto* const task = sched::current();
     if (!task || !task->process) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3580,7 +3676,15 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
                 return -static_cast<i64>(decision.data);
             }
             if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRACE) {
-                return MINIOS_PROC_LINUX_ENOSYS_CODE;
+                if (!trace_recheck) {
+                    if (!sched::ptrace_seccomp_trace(*task, decision.data, frame)) {
+                        return MINIOS_PROC_LINUX_ENOSYS_CODE;
+                    }
+                    if (static_cast<i64>(frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER]) < 0) {
+                        return static_cast<i64>(frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT]);
+                    }
+                    return dispatch_inner(frame, true);
+                }
             }
             if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
                 sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
@@ -3684,6 +3788,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_SECCOMP_NUMBER: {
             return seccomp_call(*task, a, b, c);
+        }
+        case MINIOS_PROC_LINUX_PTRACE_NUMBER: {
+            return ptrace_call(*task, a, b, c, d);
         }
         case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
             return detail::create_pipe(*task->fd_table, a, b);
@@ -4064,6 +4171,10 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return MINIOS_PROC_LINUX_ENOSYS_CODE;
         }
     }
+}
+
+i64 dispatch(arch::trap::TrapFrame& frame) {
+    return dispatch_inner(frame, false);
 }
 
 }  // namespace proc::linux_abi

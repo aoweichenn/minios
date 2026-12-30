@@ -5408,6 +5408,7 @@ constexpr char MINIOS_LAB_FS_UTS_PROC_DOMAINNAME[] = "proc.domain";
 constexpr char MINIOS_LAB_FS_UTS_PROC_HOSTNAME_LINE[] = "proc-host\n";
 constexpr char MINIOS_LAB_FS_UTS_PROC_DOMAINNAME_LINE[] = "proc.domain\n";
 constexpr char MINIOS_LAB_FS_MOUNT_POINT[] = "/tmp/abi/fs-mount-point";
+constexpr char MINIOS_LAB_FS_MOUNT_SYMLINK[] = "/tmp/abi/fs-mount-link";
 constexpr char MINIOS_LAB_FS_MOUNT_FILE[] = "/tmp/abi/fs-mount-point/mounted";
 constexpr char MINIOS_LAB_FS_MOUNT_LINK[] = "/tmp/abi/fs-mount-point/link";
 constexpr char MINIOS_LAB_FS_MOUNT_NOEXEC[] = "/tmp/abi/fs-mount-point/noexec";
@@ -7836,6 +7837,42 @@ int32_t mount_detach_check() {
     if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, 0) != 0) {
         return 18;
     }
+    unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+    if (symlink("fs-mount-point", MINIOS_LAB_FS_MOUNT_SYMLINK) != 0) {
+        return 19;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOUNT_POINT, "tmpfs", 0, "") != 0) {
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 20;
+    }
+    const auto noref = open(MINIOS_LAB_FS_MOUNT_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (noref < 0 || !write_text(noref, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        if (noref >= 0) {
+            close(noref);
+        }
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 21;
+    }
+    close(noref);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_SYMLINK, UMOUNT_NOFOLLOW) != -1 || errno != EINVAL) {
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 22;
+    }
+    const auto still_mounted = open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY);
+    if (still_mounted < 0) {
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 23;
+    }
+    close(still_mounted);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_SYMLINK, 0) != 0) {
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 24;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
+        return 25;
+    }
+    unlink(MINIOS_LAB_FS_MOUNT_SYMLINK);
     return 0;
 }
 

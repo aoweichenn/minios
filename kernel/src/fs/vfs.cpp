@@ -3050,7 +3050,7 @@ void apply_propagation_change(MountPoint& entry, u8 requested, u32* old_groups, 
     entry.peer_group = allocate_peer_group();
 }
 
-FileError resolve_existing_mount_path(const char* path, PathText& canonical) {
+FileError resolve_existing_mount_path(const char* path, PathText& canonical, bool follow_final = true) {
     using enum FileError;
     if (!normalize_mount_path(path, canonical)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
@@ -3063,9 +3063,15 @@ FileError resolve_existing_mount_path(const char* path, PathText& canonical) {
         }
     }
     FileError failure = MINIOS_FS_ERROR_MISSING_CODE;
-    auto dentry = path_lookup(path, false, &failure, true);
+    auto dentry = path_lookup(path, false, &failure, follow_final);
     if (!dentry) {
         return failure;
+    }
+    if (!follow_final) {
+        const auto* const inode = dentry->inode.load();
+        if (inode && inode->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
     }
     PathText resolved;
     if (!resolved.from_dentry(dentry.get())) {
@@ -3576,11 +3582,13 @@ FileError unmount_filesystem(const char* target, u32 flags) {
     if (expire && (flags & (MINIOS_FS_UMOUNT_FORCE_FLAG | MINIOS_FS_UMOUNT_DETACH_FLAG)) != 0) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    const auto allowed = MINIOS_FS_UMOUNT_FORCE_FLAG | MINIOS_FS_UMOUNT_DETACH_FLAG | MINIOS_FS_UMOUNT_EXPIRE_FLAG;
+    const auto allowed = MINIOS_FS_UMOUNT_FORCE_FLAG | MINIOS_FS_UMOUNT_DETACH_FLAG | MINIOS_FS_UMOUNT_EXPIRE_FLAG |
+                         MINIOS_FS_UMOUNT_NOFOLLOW_FLAG;
     if ((flags & ~allowed) != 0) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     const auto detach = (flags & MINIOS_FS_UMOUNT_DETACH_FLAG) != 0;
+    const auto nofollow = (flags & MINIOS_FS_UMOUNT_NOFOLLOW_FLAG) != 0;
     auto* const task = sched::current();
     auto* const active_ns = task && task->mnt_ns ? task->mnt_ns : proc::container::root_mnt_namespace();
     if (!can_manage_mounts(task, active_ns)) {
@@ -3588,7 +3596,7 @@ FileError unmount_filesystem(const char* target, u32 flags) {
     }
     PathWrite paths;
     PathText canonical;
-    const auto resolved = resolve_existing_mount_path(target, canonical);
+    const auto resolved = resolve_existing_mount_path(target, canonical, !nofollow);
     if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
         return resolved;
     }

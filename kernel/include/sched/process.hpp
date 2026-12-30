@@ -123,6 +123,8 @@ struct Delivery {
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
+    Process() { this->changes.init("process"); }
+
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
     lib::ListHead job_link;

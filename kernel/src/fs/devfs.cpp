@@ -1440,8 +1440,8 @@ Superblock* create_devfs() {
     g_dev_urandom = urandom_node.get();
     g_dev_random = random_node.get();
     for (usize i = 0; i < MINIOS_FS_TTY_SLOT_COUNT; ++i) {
-        g_slots[i].in_wq.init();
-        g_slots[i].out_wq.init();
+        g_slots[i].in_wq.init("tty_in");
+        g_slots[i].out_wq.init("tty_out");
         g_slots[i].index = static_cast<u32>(i);
         g_slots[i].sb = sb.get();
         g_slots[i].active = false;

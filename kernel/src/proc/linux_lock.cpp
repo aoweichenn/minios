@@ -252,7 +252,7 @@ void init_file_locks() {
     if (g_lock_wait_ready) {
         return;
     }
-    g_lock_wait.init();
+    g_lock_wait.init("file_lock");
     g_lock_wait_ready = true;
 }
 

@@ -214,7 +214,7 @@ struct Socket {
         this->retrans_queue.init();
         this->ooo_queue.init();
         this->udp_rx_queue.init();
-        this->poll_wq.init();
+        this->poll_wq.init("socket");
     }
 
     void clear_segments() {

@@ -531,7 +531,7 @@ void WaitQueueHead::wake_all(u32 events) {
 
 void init() {
     g_all_tasks.init();
-    g_child_wait.init();
+    g_child_wait.init("wait_child");
     g_sleep_list.init();
 
     for (usize c = 0; c < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++c) {
@@ -1198,6 +1198,7 @@ void sleep_ticks(u64 ticks) {
         {
             sync::IrqLockGuard sg(self->state_lock);
             self->state = TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE;
+            self->wait_channel = "sleep_ticks";
         }
         g_sleep_list.push_back(&self->sleep_link);
     }
@@ -1220,6 +1221,7 @@ void prepare_to_wait(WaitQueueHead& wq, WaitEntry* entry) {
     {
         sync::IrqLockGuard sg(self->state_lock);
         self->state = TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE;
+        self->wait_channel = wq.name ? wq.name : "wait_queue";
     }
     wq.waiters.push_back(&entry->link);
 }
@@ -1234,6 +1236,7 @@ void finish_wait(WaitQueueHead& wq, WaitEntry* entry) {
     }
     {
         sync::IrqLockGuard sg(self->state_lock);
+        self->wait_channel = nullptr;
         if (self->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE ||
             self->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) {
             self->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
@@ -1251,6 +1254,7 @@ void schedule_sleep() {
             still_sleeping = true;
         } else {
             self->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
+            self->wait_channel = nullptr;
         }
     }
     if (still_sleeping) {
@@ -1288,6 +1292,7 @@ bool wake_up_task(Task* task) {
             return false;
         }
         task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
+        task->wait_channel = nullptr;
         // If `task` is still on a CPU (hasn't finished context switching out
         // yet), do NOT enqueue it here: either `schedule_sleep()` will notice
         // `Runnable` and abort sleeping, or `finish_task_switch()` will enqueue
@@ -1334,6 +1339,7 @@ bool wake_up_task(Task* task) {
     self->exit_code = exit_code;
     {
         sync::IrqLockGuard sg(self->state_lock);
+        self->wait_channel = nullptr;
         self->state = TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE;
     }
     schedule_irqoff(/*prev_stays_runnable=*/false);

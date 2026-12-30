@@ -60,6 +60,7 @@ i64 wait_word(vaddr_t address, u32 expected, vaddr_t timeout) {
     }
     FutexWaiter waiter{sched::current(), address};
     sched::WaitQueueHead queue{};
+    queue.init("futex");
     sched::WaitEntry entry{};
     {
         // 在同一把锁内检查用户字、发布睡眠状态和挂接等待者。先唤醒时 schedule_sleep 会复核状态。

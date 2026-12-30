@@ -2976,6 +2976,95 @@ int32_t procinfo_dumpable() {
     return 0;
 }
 
+int32_t procinfo_wchan() {
+    char self_wchan[64]{};
+    size_t self_length = 0;
+    if (!read_status_text("/proc/self/wchan", self_wchan, sizeof(self_wchan), self_length)) {
+        return 1;
+    }
+    if (strcmp(self_wchan, "0") != 0) {
+        return 2;
+    }
+    int ready[2]{};
+    int block[2]{};
+    if (pipe(ready) != 0) {
+        return 3;
+    }
+    if (pipe(block) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        close(block[0]);
+        close(block[1]);
+        return 4;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(block[1]);
+        const char ready_byte = 'r';
+        if (write(ready[1], &ready_byte, 1) != 1) {
+            _exit(1);
+        }
+        char input = 0;
+        (void)read(block[0], &input, 1);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(block[0]);
+    char ready_byte = 0;
+    if (read(ready[0], &ready_byte, 1) != 1) {
+        close(ready[0]);
+        close(block[1]);
+        return 5;
+    }
+    char wchan_path[64]{};
+    if (!format_pid_subpath(wchan_path, sizeof(wchan_path), static_cast<uint32_t>(child), "/wchan")) {
+        close(ready[0]);
+        close(block[1]);
+        return 6;
+    }
+    bool observed = false;
+    char wchan[128]{};
+    size_t wchan_length = 0;
+    for (int32_t attempt = 0; attempt < 200; ++attempt) {
+        if (read_status_text(wchan_path, wchan, sizeof(wchan), wchan_length)) {
+            if (strcmp(wchan, "0") != 0) {
+                observed = true;
+                break;
+            }
+        }
+        wait_monotonic_ns(1000000);
+    }
+    const char wake_byte = 'w';
+    const auto wrote = write(block[1], &wake_byte, 1);
+    close(block[1]);
+    close(ready[0]);
+    int32_t status = 0;
+    const auto waited = waitpid(child, &status, 0);
+    if (wrote != 1 || waited != child) {
+        return 7;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 8;
+    }
+    if (!observed) {
+        return 9;
+    }
+    const auto length = strlen(wchan);
+    if (length < 1) {
+        return 10;
+    }
+    if (wchan[length - 1] == '\n') {
+        return 11;
+    }
+    return 0;
+}
+
 int32_t procinfo() {
     const auto saved_mask = umask(0022);
     char buffer[2048]{};
@@ -3201,6 +3290,10 @@ int32_t procinfo() {
         umask(saved_mask);
         return 123;
     }
+    if (!directory_has_entry("/proc/self", "wchan")) {
+        umask(saved_mask);
+        return 124;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -3235,6 +3328,11 @@ int32_t procinfo() {
     if (coredump_filter) {
         umask(saved_mask);
         return 160 + coredump_filter;
+    }
+    const auto wchan = procinfo_wchan();
+    if (wchan) {
+        umask(saved_mask);
+        return 260 + wchan;
     }
     const auto auxv = procinfo_auxv();
     if (auxv) {

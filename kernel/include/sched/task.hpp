@@ -89,6 +89,7 @@ struct Task {
     u64 slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     u64 runtime_ticks = 0;
     u64 wake_tick = 0;
+    const char* wait_channel = nullptr;  // 当前睡眠等待通道（由 state_lock 保护）。
 
     // Context & kernel stack
     CalleeContext ctx{};
@@ -184,8 +185,12 @@ struct WaitQueueHead {
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     u64 wakeups = 0;  // 队列锁内统计睡眠到就绪的转换，排除事件回调。
 #endif
+    const char* name = nullptr;
 
-    void init() { this->waiters.init(); }
+    void init(const char* queue_name = nullptr) {
+        this->waiters.init();
+        this->name = queue_name;
+    }
     void add(WaitEntry* entry);
     void remove(WaitEntry* entry);
     void wake_one(u32 events = 0);

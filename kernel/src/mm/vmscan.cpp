@@ -775,7 +775,7 @@ static void reclaim_worker(void*) {
 }
 
 void start_reclaimer() {
-    g_reclaim_wait.init();
+    g_reclaim_wait.init("reclaim");
     auto* const worker = sched::kthread_create("kswapd", reclaim_worker);
     KASSERT(worker, "missing required reclaim worker at boot");
 }

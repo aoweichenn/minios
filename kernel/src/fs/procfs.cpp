@@ -50,7 +50,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND = 27,
     MINIOS_FS_PROCFS_NS_PID_KIND = 28,
     MINIOS_FS_PROCFS_NS_MNT_KIND = 29,
-    MINIOS_FS_PROCFS_NS_UTS_KIND = 30
+    MINIOS_FS_PROCFS_NS_UTS_KIND = 30,
+    MINIOS_FS_PROCFS_WCHAN_KIND = 31
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -385,6 +386,24 @@ usize render_coredump_filter(char* tmp, usize capacity, u32 pid) {
     return lib::ksnprintf(tmp, capacity, "%08x\n", static_cast<u32>(task->process->coredump_filter));
 }
 
+usize render_wchan(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task) {
+        return 0;
+    }
+    const char* channel = nullptr;
+    {
+        sync::IrqLockGuard guard(task->state_lock);
+        if (task->state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
+            channel = task->wait_channel;
+        }
+    }
+    if (!channel) {
+        return lib::ksnprintf(tmp, capacity, "0");
+    }
+    return lib::ksnprintf(tmp, capacity, "%s", channel);
+}
+
 usize render_statm(char* tmp, usize capacity, u32 pid) {
     auto* const task = resolve_visible_task(pid);
     if (!task || !task->mm) {
@@ -535,6 +554,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
         return render_coredump_filter(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_WCHAN_KIND) {
+        return render_wchan(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_FILE_KIND) {
         return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux);
@@ -1288,6 +1310,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND;
     } else if (strcmp(name, "coredump_filter") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND;
+    } else if (strcmp(name, "wchan") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_WCHAN_KIND;
     } else if (pid_subdirectory(name)) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1312,11 +1336,25 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"status",    "stat",           "cmdline",       "environ",
-                                 "comm",      "maps",           "limits",        "fd",
-                                 "fdinfo",    "uid_map",        "gid_map",       "setgroups",
-                                 "ns",        "oom_score_adj",  "timerslack_ns", "statm",
-                                 "oom_score", "coredump_filter"};
+    const char* const names[] = {"status",
+                                 "stat",
+                                 "cmdline",
+                                 "environ",
+                                 "comm",
+                                 "maps",
+                                 "limits",
+                                 "fd",
+                                 "fdinfo",
+                                 "uid_map",
+                                 "gid_map",
+                                 "setgroups",
+                                 "ns",
+                                 "oom_score_adj",
+                                 "timerslack_ns",
+                                 "statm",
+                                 "oom_score",
+                                 "coredump_filter",
+                                 "wchan"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

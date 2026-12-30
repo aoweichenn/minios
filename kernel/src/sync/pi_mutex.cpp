@@ -15,7 +15,7 @@ void PiMutex::init() {
     this->next_ = nullptr;
     this->donation_ = 0;
     this->pi_boosts_.store(0);
-    this->waiters_.init();
+    this->waiters_.init("mutex");
 }
 
 sched::Task* PiMutex::owner() const {

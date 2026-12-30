@@ -1449,7 +1449,7 @@ void format_ipv4(u32 ip, char* buf, usize cap) {
 }
 
 void init() {
-    g_napi_wq.init();
+    g_napi_wq.init("napi");
     for (auto& neighbor : g_ipv6_pending) {
         neighbor.packets.init();
     }

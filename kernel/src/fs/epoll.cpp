@@ -74,7 +74,7 @@ struct EventPoll {
     EventPoll() {
         this->items.init();
         this->ready_list.init();
-        this->wq.init();
+        this->wq.init("epoll");
     }
 };
 

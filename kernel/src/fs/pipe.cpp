@@ -321,7 +321,7 @@ bool create_pipe(File*& out_read, File*& out_write, bool nonblocking) {
         return false;
     }
     buffer->data = arch::direct_ptr<u8>(pa);
-    buffer->poll_wq.init();
+    buffer->poll_wq.init("pipe");
     auto* reader = attach_end(buffer.get(), false);
     if (!reader) {
         return false;

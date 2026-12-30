@@ -54,6 +54,13 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_NR_DATA_OFFSET = 0;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_RET_INVALID = 0x12340000U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID = 172;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPPID = 173;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_SYSCALL_GETTID = 178;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_LOG_ERRNO_DATA = 77U;
+constexpr char MINIOS_LAB_FS_SECCOMP_ACTIONS_AVAIL_TEXT[] =
+    "kill_process kill_thread trap errno user_notif trace log allow\n";
+constexpr char MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_DEFAULT[] =
+    "kill_process kill_thread trap errno user_notif trace log\n";
+constexpr char MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_SUBSET[] = "errno log\n";
 constexpr long MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER = 277;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_STRICT = 0;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_FILTER = 1;
@@ -62,7 +69,10 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_GET_NOTIF_SIZES = 3;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_OP_UNKNOWN = 0xF0;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_UNKNOWN_FLAG = 0x40;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_LOG = 2U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_SPEC_ALLOW = 4U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC_ESRCH = 16U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV = 32U;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_STRICT = 1;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_FILTER = 2;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_NOTIF_BYTES = 80;
@@ -88,6 +98,17 @@ struct LabSeccompNotifSizes {
 static_assert(sizeof(LabSockFilter) == 8);
 static_assert(sizeof(LabSockFprog) == 16);
 static_assert(sizeof(LabSeccompNotifSizes) == 6);
+
+bool waited_child_ok(pid_t child) {
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    if (!WIFEXITED(status)) {
+        return false;
+    }
+    return WEXITSTATUS(status) == 0;
+}
 
 int32_t report(const char* line) {
     const auto size = strlen(line);
@@ -4341,6 +4362,544 @@ int32_t procinfo_seccomp_action_filter_child(uint32_t action) {
     return 0;
 }
 
+long install_seccomp_filter_program(LabSockFilter* filter, size_t length, unsigned long flags) {
+    auto program = make_sock_fprog(filter, length);
+    return syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, flags,
+                   reinterpret_cast<unsigned long>(&program));
+}
+
+LabSockFilter* make_deny_syscall_filter(LabSockFilter (&storage)[4], uint32_t number, uint32_t action) {
+    storage[0] = {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, MINIOS_LAB_FS_SECCOMP_NR_DATA_OFFSET};
+    storage[1] = {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, number};
+    storage[2] = {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, action};
+    storage[3] = {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW};
+    return storage;
+}
+
+bool read_tid_status(int32_t tid, char* buffer, size_t capacity, size_t& length) {
+    constexpr char MINIOS_LAB_FS_SECCOMP_PROC_PREFIX[] = "/proc/";
+    constexpr char MINIOS_LAB_FS_SECCOMP_STATUS_SUFFIX[] = "/status";
+    if (tid <= 0) {
+        return false;
+    }
+    char path[64]{};
+    size_t used = 0;
+    const auto prefix_length = strlen(MINIOS_LAB_FS_SECCOMP_PROC_PREFIX);
+    memcpy(path, MINIOS_LAB_FS_SECCOMP_PROC_PREFIX, prefix_length);
+    used += prefix_length;
+    char digits[16]{};
+    size_t count = 0;
+    auto value = static_cast<uint32_t>(tid);
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+    for (size_t i = 0; i < count; ++i) {
+        path[used++] = digits[count - 1 - i];
+    }
+    const auto suffix_length = strlen(MINIOS_LAB_FS_SECCOMP_STATUS_SUFFIX);
+    if (used + suffix_length >= sizeof(path)) {
+        return false;
+    }
+    memcpy(path + used, MINIOS_LAB_FS_SECCOMP_STATUS_SUFFIX, suffix_length + 1);
+    return read_status_text(path, buffer, capacity, length);
+}
+
+struct LabSeccompThreadState {
+    volatile int32_t stage = 0;
+    volatile int32_t go = 0;
+    volatile int32_t done = 0;
+    int32_t tid = 0;
+    int32_t result = 0;
+    int32_t result2 = 0;
+};
+
+void* lab_seccomp_independent_worker(void* raw) {
+    auto* state = static_cast<LabSeccompThreadState*>(raw);
+    state->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    errno = 0;
+    if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+        state->result = -1;
+        state->stage = 1;
+        return nullptr;
+    }
+    LabSockFilter filter[4]{};
+    auto* program = make_deny_syscall_filter(filter, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPPID,
+                                             MINIOS_LAB_FS_SECCOMP_RET_ERRNO | ENOENT);
+    if (install_seccomp_filter_program(program, 4, 0) != 0) {
+        state->result = -2;
+        state->stage = 1;
+        return nullptr;
+    }
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || errno != ENOENT) {
+        state->result2 = -3;
+    } else {
+        state->result2 = 1;
+    }
+    state->result = 1;
+    state->stage = 2;
+    while (!state->go) {
+        sched_yield();
+    }
+    return nullptr;
+}
+
+int32_t procinfo_seccomp_thread_independent_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSockFilter filter[4]{};
+    auto* program =
+        make_deny_syscall_filter(filter, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID, MINIOS_LAB_FS_SECCOMP_RET_ERRNO | EPERM);
+    if (install_seccomp_filter_program(program, 4, 0) != 0) {
+        return 2;
+    }
+    errno = 0;
+    if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+        return 3;
+    }
+    if (syscall(SYS_getppid) < 0) {
+        return 4;
+    }
+    LabSeccompThreadState state{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_seccomp_independent_worker, &state) != 0) {
+        return 5;
+    }
+    for (int32_t attempt = 0; attempt < 1000000 && state.stage == 0; ++attempt) {
+        sched_yield();
+    }
+    if (state.stage != 2) {
+        return 6;
+    }
+    if (state.tid <= 0) {
+        return 7;
+    }
+    char status[2048]{};
+    size_t status_length = 0;
+    if (!read_tid_status(state.tid, status, sizeof(status), status_length)) {
+        return 8;
+    }
+    if (!status_number_equals(status, "Seccomp:", 2)) {
+        return 8;
+    }
+    if (!status_number_equals(status, "Seccomp_filters:", 2)) {
+        return 8;
+    }
+    if (!read_status_text("/proc/self/status", status, sizeof(status), status_length)) {
+        return 9;
+    }
+    if (!status_number_equals(status, "Seccomp_filters:", 1)) {
+        return 9;
+    }
+    if (syscall(SYS_getppid) < 0) {
+        return 10;
+    }
+    state.go = 1;
+    if (pthread_join(worker, nullptr) != 0) {
+        return 11;
+    }
+    if (state.result != 1) {
+        return 11;
+    }
+    if (state.result2 != 1) {
+        return 11;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 12;
+    }
+    if (!child) {
+        errno = 0;
+        if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+            _exit(1);
+        }
+        if (syscall(SYS_getppid) < 0) {
+            _exit(2);
+        }
+        _exit(0);
+    }
+    if (!waited_child_ok(child)) {
+        return 13;
+    }
+    return 0;
+}
+
+void* lab_seccomp_tsync_worker(void* raw) {
+    auto* state = static_cast<LabSeccompThreadState*>(raw);
+    state->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    state->stage = 1;
+    while (!state->go) {
+        sched_yield();
+    }
+    errno = 0;
+    state->result = (syscall(SYS_getpid) == -1 && errno == EPERM) ? 1 : 0;
+    state->result2 = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ? 1 : 0;
+    state->stage = 2;
+    return nullptr;
+}
+
+int32_t procinfo_seccomp_tsync_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSeccompThreadState state{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_seccomp_tsync_worker, &state) != 0) {
+        return 2;
+    }
+    for (int32_t attempt = 0; attempt < 1000000 && state.stage == 0; ++attempt) {
+        sched_yield();
+    }
+    if (state.stage != 1) {
+        return 3;
+    }
+    LabSockFilter filter[4]{};
+    auto* program =
+        make_deny_syscall_filter(filter, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID, MINIOS_LAB_FS_SECCOMP_RET_ERRNO | EPERM);
+    if (install_seccomp_filter_program(program, 4, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC) != 0) {
+        return 4;
+    }
+    state.go = 1;
+    if (pthread_join(worker, nullptr) != 0) {
+        return 5;
+    }
+    if (state.result != 1) {
+        return 5;
+    }
+    if (state.result2 != 1) {
+        return 5;
+    }
+    errno = 0;
+    if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+        return 6;
+    }
+    return 0;
+}
+
+void* lab_seccomp_tsync_diverge_worker(void* raw) {
+    auto* state = static_cast<LabSeccompThreadState*>(raw);
+    state->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    LabSockFilter filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+    state->result = install_seccomp_filter_program(filter, 1, 0) == 0 ? 1 : -1;
+    state->stage = 1;
+    while (!state->go) {
+        sched_yield();
+    }
+    state->result2 = syscall(SYS_getpid) >= 0 ? 1 : 0;
+    return nullptr;
+}
+
+int32_t procinfo_seccomp_tsync_diverge_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSockFilter base_filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+    if (install_seccomp_filter_program(base_filter, 1, 0) != 0) {
+        return 2;
+    }
+    LabSeccompThreadState state{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_seccomp_tsync_diverge_worker, &state) != 0) {
+        return 3;
+    }
+    for (int32_t attempt = 0; attempt < 1000000 && state.stage == 0; ++attempt) {
+        sched_yield();
+    }
+    if (state.stage != 1) {
+        return 4;
+    }
+    if (state.result != 1) {
+        return 4;
+    }
+    if (state.tid <= 0) {
+        return 4;
+    }
+    LabSockFilter filter[4]{};
+    auto* program =
+        make_deny_syscall_filter(filter, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID, MINIOS_LAB_FS_SECCOMP_RET_ERRNO | EPERM);
+    const auto failed = install_seccomp_filter_program(program, 4, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC);
+    if (failed != state.tid) {
+        return 5;
+    }
+    errno = 0;
+    if (syscall(SYS_getpid) < 0) {
+        return 6;
+    }
+    errno = 0;
+    const auto failed_esrch = install_seccomp_filter_program(
+        program, 4, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC | MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+    if (failed_esrch != -1 || errno != ESRCH) {
+        return 7;
+    }
+    if (syscall(SYS_getpid) < 0) {
+        return 8;
+    }
+    state.go = 1;
+    if (pthread_join(worker, nullptr) != 0) {
+        return 9;
+    }
+    if (state.result2 != 1) {
+        return 9;
+    }
+    LabSockFilter allow_filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+    if (install_seccomp_filter_program(allow_filter, 1, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0) {
+        return 10;
+    }
+    if (syscall(SYS_getpid) < 0) {
+        return 11;
+    }
+    return 0;
+}
+
+void* lab_seccomp_strict_thread_worker(void* raw) {
+    auto* state = static_cast<LabSeccompThreadState*>(raw);
+    state->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    if (prctl(PR_SET_SECCOMP, MINIOS_LAB_FS_SECCOMP_MODE_STRICT, 0, 0, 0) != 0) {
+        state->result = -1;
+        state->stage = 2;
+        return nullptr;
+    }
+    state->result = 1;
+    state->stage = 1;
+    while (!state->go) {
+    }
+    (void)syscall(SYS_getpid);
+    state->result = 2;
+    state->done = 1;
+    return nullptr;
+}
+
+int32_t procinfo_seccomp_strict_thread_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSeccompThreadState state{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_seccomp_strict_thread_worker, &state) != 0) {
+        return 2;
+    }
+    for (int32_t attempt = 0; attempt < 1000000 && state.stage == 0; ++attempt) {
+        sched_yield();
+    }
+    if (state.stage != 1) {
+        return 3;
+    }
+    if (state.result != 1) {
+        return 3;
+    }
+    if (state.tid <= 0) {
+        return 3;
+    }
+    LabSockFilter allow_filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+    const auto failed = install_seccomp_filter_program(allow_filter, 1, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC);
+    if (failed != state.tid) {
+        return 4;
+    }
+    state.go = 1;
+    wait_monotonic_ns(5000000);
+    if (state.done != 0) {
+        return 5;
+    }
+    if (syscall(SYS_getpid) <= 0) {
+        return 6;
+    }
+    return 0;
+}
+
+int32_t procinfo_seccomp_log_child(uint32_t action, uint32_t number, uint32_t flags) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSockFilter filter[4]{};
+    auto* program = make_deny_syscall_filter(filter, number, action);
+    if (install_seccomp_filter_program(program, 4, flags) != 0) {
+        return 2;
+    }
+    errno = 0;
+    const auto result = syscall(number);
+    if (action == MINIOS_LAB_FS_SECCOMP_RET_LOG) {
+        return result >= 0 ? 0 : 3;
+    }
+    if (result != -1 || errno != MINIOS_LAB_FS_SECCOMP_LOG_ERRNO_DATA) {
+        return 4;
+    }
+    return syscall(SYS_getppid) >= 0 ? 0 : 5;
+}
+
+int32_t procinfo_seccomp_sysctl() {
+    if (!directory_has_entry("/proc/sys/kernel", "seccomp")) {
+        return 1;
+    }
+    if (!directory_has_entry("/proc/sys/kernel/seccomp", "actions_avail")) {
+        return 1;
+    }
+    if (!directory_has_entry("/proc/sys/kernel/seccomp", "actions_logged")) {
+        return 1;
+    }
+    char avail[256]{};
+    size_t avail_length = 0;
+    if (!read_status_text("/proc/sys/kernel/seccomp/actions_avail", avail, sizeof(avail), avail_length)) {
+        return 2;
+    }
+    if (strcmp(avail, MINIOS_LAB_FS_SECCOMP_ACTIONS_AVAIL_TEXT) != 0) {
+        return 2;
+    }
+    char original[256]{};
+    size_t original_length = 0;
+    if (!read_status_text("/proc/sys/kernel/seccomp/actions_logged", original, sizeof(original), original_length)) {
+        return 3;
+    }
+    if (strcmp(original, MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_DEFAULT) != 0) {
+        return 3;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/seccomp/actions_logged", MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_SUBSET)) {
+        return 4;
+    }
+    char updated[256]{};
+    size_t updated_length = 0;
+    if (!read_status_text("/proc/sys/kernel/seccomp/actions_logged", updated, sizeof(updated), updated_length)) {
+        return 5;
+    }
+    if (strcmp(updated, MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_SUBSET) != 0) {
+        return 5;
+    }
+    if (!write_text_to_path_errno("/proc/sys/kernel/seccomp/actions_logged", "unknown\n", EINVAL)) {
+        return 6;
+    }
+    if (!write_text_to_path_errno("/proc/sys/kernel/seccomp/actions_logged", "allow\n", EINVAL)) {
+        return 7;
+    }
+    if (!write_text_to_path("/proc/sys/kernel/seccomp/actions_logged", original)) {
+        return 8;
+    }
+    char restored[256]{};
+    size_t restored_length = 0;
+    if (!read_status_text("/proc/sys/kernel/seccomp/actions_logged", restored, sizeof(restored), restored_length)) {
+        return 9;
+    }
+    if (strcmp(restored, original) != 0) {
+        return 9;
+    }
+    return 0;
+}
+
+int32_t procinfo_seccomp_audit() {
+    if (!write_text_to_path("/proc/sys/kernel/seccomp/actions_logged", MINIOS_LAB_FS_SECCOMP_ACTIONS_LOGGED_DEFAULT)) {
+        return 1;
+    }
+    const auto errno_child = fork();
+    if (errno_child < 0) {
+        return 2;
+    }
+    if (!errno_child) {
+        _exit(procinfo_seccomp_log_child(MINIOS_LAB_FS_SECCOMP_RET_ERRNO | MINIOS_LAB_FS_SECCOMP_LOG_ERRNO_DATA,
+                                         MINIOS_LAB_FS_SECCOMP_SYSCALL_GETTID, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_LOG));
+    }
+    if (!waited_child_ok(errno_child)) {
+        return 3;
+    }
+    const auto log_child = fork();
+    if (log_child < 0) {
+        return 4;
+    }
+    if (!log_child) {
+        _exit(procinfo_seccomp_log_child(MINIOS_LAB_FS_SECCOMP_RET_LOG, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETTID, 0));
+    }
+    if (!waited_child_ok(log_child)) {
+        return 5;
+    }
+    if (access("/proc/seccomp_audit", F_OK) != 0) {
+        return errno == ENOENT ? 0 : 6;
+    }
+    char audit[4096]{};
+    size_t audit_length = 0;
+    if (!read_status_text("/proc/seccomp_audit", audit, sizeof(audit), audit_length)) {
+        return 7;
+    }
+    if (strstr(audit, "nr=178") == nullptr) {
+        return 8;
+    }
+    if (strstr(audit, "action=0x50000") == nullptr) {
+        return 8;
+    }
+    if (strstr(audit, "data=77") == nullptr) {
+        return 8;
+    }
+    if (strstr(audit, "requested=1") == nullptr) {
+        return 8;
+    }
+    if (strstr(audit, "action=0x7ffc0000") == nullptr) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t procinfo_seccomp_extended() {
+    if (procinfo_seccomp_sysctl() != 0) {
+        return 1;
+    }
+    if (procinfo_seccomp_audit() != 0) {
+        return 2;
+    }
+    const struct {
+        int32_t (*fn)();
+        int32_t code;
+    } cases[] = {{procinfo_seccomp_thread_independent_child, 10},
+                 {procinfo_seccomp_tsync_child, 11},
+                 {procinfo_seccomp_tsync_diverge_child, 12},
+                 {procinfo_seccomp_strict_thread_child, 13}};
+    for (const auto& entry : cases) {
+        const auto child = fork();
+        if (child < 0) {
+            return entry.code;
+        }
+        if (!child) {
+            _exit(entry.fn());
+        }
+        if (!waited_child_ok(child)) {
+            return entry.code + 20;
+        }
+    }
+    const auto flags_child = fork();
+    if (flags_child < 0) {
+        return 70;
+    }
+    if (!flags_child) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        LabSockFilter allow_filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+        const auto killable =
+            install_seccomp_filter_program(allow_filter, 1, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+        if (killable != -1) {
+            _exit(2);
+        }
+        if (errno != EINVAL) {
+            _exit(2);
+        }
+        LabSockFilter deny_filter[4]{};
+        auto* program = make_deny_syscall_filter(deny_filter, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID,
+                                                 MINIOS_LAB_FS_SECCOMP_RET_ERRNO | EPERM);
+        if (install_seccomp_filter_program(program, 4, MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_LOG) != 0) {
+            _exit(3);
+        }
+        errno = 0;
+        if (syscall(SYS_getpid) != -1 || errno != EPERM) {
+            _exit(4);
+        }
+        if (syscall(SYS_getppid) < 0) {
+            _exit(5);
+        }
+        _exit(0);
+    }
+    if (!waited_child_ok(flags_child)) {
+        return 71;
+    }
+    return 0;
+}
+
 int32_t procinfo_seccomp() {
     const auto filter_child = fork();
     if (filter_child < 0) {
@@ -4564,6 +5123,10 @@ int32_t procinfo_seccomp() {
     }
     if (!WIFEXITED(filter_kill_thread_multithread_status) || WEXITSTATUS(filter_kill_thread_multithread_status) != 0) {
         return 45;
+    }
+    const auto extended = procinfo_seccomp_extended();
+    if (extended != 0) {
+        return 60 + extended;
     }
     return 0;
 }

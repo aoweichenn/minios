@@ -134,6 +134,8 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
 // 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
 void release_thread(Task* task) {
     delete task->signals;
+    proc::seccomp::put(task->seccomp.filter);
+    task->seccomp.filter = nullptr;
     fs::close(task->command_output);
     proc::container::detach(*task);
     mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
@@ -972,6 +974,15 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     child->inherited_output = child->command_output != nullptr;
     child->signals = signals.release();
     proc::container::inherit(*child, parent);
+    {
+        sync::IrqLockGuard guard(proc::seccomp::state_lock());
+        child->seccomp.mode = parent->seccomp.mode;
+        child->seccomp.filter_count = parent->seccomp.filter_count;
+        child->seccomp.filter = parent->seccomp.filter;
+        if (child->seccomp.filter) {
+            proc::seccomp::get(child->seccomp.filter);
+        }
+    }
     return child;
 }
 
@@ -1015,12 +1026,6 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
                 process.thp_disable = parent->thp_disable;
-                process.seccomp_mode = parent->seccomp_mode;
-                process.seccomp_filter_count = parent->seccomp_filter_count;
-                process.seccomp_filter = parent->seccomp_filter;
-                if (process.seccomp_filter) {
-                    proc::seccomp::get(process.seccomp_filter);
-                }
                 if (!new_pid_namespace) {
                     process.child_pid_ns = parent->child_pid_ns;
                     proc::container::get_pid_ns(process.child_pid_ns);
@@ -1234,6 +1239,114 @@ void terminate_group(i32 status) {
             wake_up_task(task);
         }
     }
+}
+
+namespace {
+constexpr i64 MINIOS_SCHED_SECCOMP_ESRCH_CODE = -3;
+constexpr i64 MINIOS_SCHED_SECCOMP_EINVAL_CODE = -22;
+
+bool seccomp_filter_is_ancestor(const proc::seccomp::Filter* ancestor, const proc::seccomp::Filter* child) {
+    if (!ancestor) {
+        return true;
+    }
+    for (auto* cursor = child; cursor; cursor = cursor->next) {
+        if (cursor == ancestor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool seccomp_thread_live(const Task& task) {
+    if (task.reap_ready) {
+        return false;
+    }
+    return task.state != TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE;
+}
+}  // namespace
+
+i64 seccomp_attach_filter(Task& caller, proc::seccomp::Filter* filter, bool tsync, bool tsync_esrch) {
+    if (!filter || !caller.process) {
+        return MINIOS_SCHED_SECCOMP_EINVAL_CODE;
+    }
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    sync::IrqLockGuard seccomp_guard(proc::seccomp::state_lock());
+    if (caller.seccomp.mode == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_STRICT) {
+        return MINIOS_SCHED_SECCOMP_EINVAL_CODE;
+    }
+    if (caller.seccomp.filter_count >= proc::seccomp::MINIOS_PROC_SECCOMP_MAX_FILTERS) {
+        return MINIOS_SCHED_SECCOMP_EINVAL_CODE;
+    }
+    if (tsync) {
+        for (auto* node = g_all_tasks.next; node != &g_all_tasks; node = node->next) {
+            auto* const task = lib::container_of(node, &Task::all_link);
+            if (task == &caller) {
+                continue;
+            }
+            if (!task->process) {
+                continue;
+            }
+            if (task->process != caller.process) {
+                continue;
+            }
+            if (!seccomp_thread_live(*task)) {
+                continue;
+            }
+            if (task->seccomp.mode == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+                continue;
+            }
+            const auto filter_mode = task->seccomp.mode == proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER;
+            if (filter_mode && seccomp_filter_is_ancestor(task->seccomp.filter, caller.seccomp.filter)) {
+                continue;
+            }
+            if (tsync_esrch) {
+                return MINIOS_SCHED_SECCOMP_ESRCH_CODE;
+            }
+            const auto tid = proc::container::pid_in_namespace(*task, caller.pid_ns);
+            return tid ? static_cast<i64>(tid) : MINIOS_SCHED_SECCOMP_ESRCH_CODE;
+        }
+    }
+    auto* const previous = caller.seccomp.filter;
+    filter->next = previous;
+    if (previous) {
+        proc::seccomp::get(previous);
+    }
+    caller.seccomp.filter = filter;
+    caller.seccomp.mode = proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER;
+    ++caller.seccomp.filter_count;
+    if (previous) {
+        proc::seccomp::put(previous);
+    }
+    if (!tsync) {
+        return 0;
+    }
+    for (auto* node = g_all_tasks.next; node != &g_all_tasks; node = node->next) {
+        auto* const task = lib::container_of(node, &Task::all_link);
+        if (task == &caller) {
+            continue;
+        }
+        if (!task->process) {
+            continue;
+        }
+        if (task->process != caller.process) {
+            continue;
+        }
+        if (!seccomp_thread_live(*task)) {
+            continue;
+        }
+        auto* const old = task->seccomp.filter;
+        proc::seccomp::get(filter);
+        task->seccomp.filter = filter;
+        task->seccomp.mode = proc::seccomp::MINIOS_PROC_SECCOMP_MODE_FILTER;
+        task->seccomp.filter_count = caller.seccomp.filter_count;
+        if (old) {
+            proc::seccomp::put(old);
+        }
+        if (caller.no_new_privs) {
+            task->no_new_privs = true;
+        }
+    }
+    return 0;
 }
 
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
@@ -1462,10 +1575,11 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
 
 void detail::reap_child(Task* target) {
     delete target->signals;
+    proc::seccomp::put(target->seccomp.filter);
+    target->seccomp.filter = nullptr;
     if (target->process) {
         proc::userns::put(target->process->user_ns);
         proc::container::put_pid_ns(target->process->child_pid_ns);
-        proc::seccomp::put(target->process->seccomp_filter);
     }
     delete target->process;
     fs::close(target->command_output);

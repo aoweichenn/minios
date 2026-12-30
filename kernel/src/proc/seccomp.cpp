@@ -1,8 +1,18 @@
+#include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <proc/seccomp.hpp>
+#include <sync/spinlock.hpp>
 
 namespace proc::seccomp {
 namespace {
+sync::IrqSpinLock g_state_lock;
+sync::IrqSpinLock g_audit_lock;
+lib::Atomic<u32> g_actions_logged{MINIOS_PROC_SECCOMP_LOG_DEFAULT_MASK};
+AuditRecord g_audit_records[MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT]{};
+usize g_audit_next = 0;
+usize g_audit_count = 0;
+u64 g_audit_total = 0;
+u64 g_audit_dropped = 0;
 constexpr u16 MINIOS_PROC_SECCOMP_BPF_CLASS_MASK = 0x07;
 constexpr u16 MINIOS_PROC_SECCOMP_BPF_SOURCE_MASK = 0x08;
 constexpr u16 MINIOS_PROC_SECCOMP_BPF_LD_CLASS = 0x00;
@@ -44,6 +54,20 @@ constexpr u16 MINIOS_PROC_SECCOMP_BPF_MISC_TXA = 0x80;
 constexpr u32 MINIOS_PROC_SECCOMP_BPF_MEM_WORDS = 16;
 constexpr u16 MINIOS_PROC_SECCOMP_BPF_MEM_VALID_ALL = 0xFFFFU;
 constexpr u32 MINIOS_PROC_SECCOMP_BPF_ALU_SHIFT_LIMIT = 32;
+
+bool log_whitespace(char value) {
+    switch (value) {
+        case ' ':
+        case '\t':
+        case '\n':
+        case '\r': {
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
 
 bool valid_alu_op(u16 op) {
     switch (op) {
@@ -314,28 +338,36 @@ u32 execute_filter(const Filter* filter, const SeccompData& data) {
 
 Decision decide_action(u32 ret) {
     const auto action = ret & MINIOS_PROC_SECCOMP_RET_ACTION_MASK;
+    Decision decision{};
+    decision.raw_action = action;
+    decision.data = ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK;
     if (action == MINIOS_PROC_SECCOMP_RET_ALLOW) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW, 0};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW;
+        return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_ERRNO) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO;
+        return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_TRAP) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRAP, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_TRAP;
+        return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_TRACE || action == MINIOS_PROC_SECCOMP_RET_USER_NOTIF) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_TRACE, ret & MINIOS_PROC_SECCOMP_RET_DATA_MASK};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_TRACE;
+        return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_LOG) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW, 0};
-    }
-    if (action == MINIOS_PROC_SECCOMP_RET_KILL_PROCESS) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW;
+        return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_KILL_THREAD) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD, 0};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD;
+        return decision;
     }
-    return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
+    decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS;
+    decision.raw_action = MINIOS_PROC_SECCOMP_RET_KILL_PROCESS;
+    return decision;
 }
 
 bool strict_allows(u64 number) {
@@ -421,21 +453,270 @@ Decision evaluate(u32 mode, const Filter* filter, const SeccompData& data) {
         if (strict_allows(static_cast<u64>(data.nr))) {
             return {};
         }
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL, 0};
+        Decision decision{};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL;
+        decision.raw_action = MINIOS_PROC_SECCOMP_RET_KILL_THREAD;
+        return decision;
     }
     if (mode != MINIOS_PROC_SECCOMP_MODE_FILTER || !filter) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
+        Decision decision{};
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS;
+        decision.raw_action = MINIOS_PROC_SECCOMP_RET_KILL_PROCESS;
+        return decision;
     }
     u32 selected = MINIOS_PROC_SECCOMP_RET_ALLOW;
+    bool selected_log_requested = false;
     for (const auto* cursor = filter; cursor; cursor = cursor->next) {
         const auto result = execute_filter(cursor, data);
         const auto candidate_action = static_cast<i32>(result & MINIOS_PROC_SECCOMP_RET_ACTION_MASK);
         const auto selected_action = static_cast<i32>(selected & MINIOS_PROC_SECCOMP_RET_ACTION_MASK);
         if (candidate_action < selected_action) {
             selected = result;
+            selected_log_requested = cursor->log_requested;
         }
     }
-    return decide_action(selected);
+    auto decision = decide_action(selected);
+    decision.requested = selected_log_requested;
+    return decision;
+}
+
+sync::IrqSpinLock& state_lock() {
+    return g_state_lock;
+}
+
+void snapshot(const ThreadState& state, Snapshot& out) {
+    sync::IrqLockGuard guard(g_state_lock);
+    out.mode = state.mode;
+    out.filter_count = state.filter_count;
+    out.filter = state.filter;
+    if (out.filter) {
+        get(out.filter);
+    }
+}
+
+void snapshot_status(const ThreadState& state, u32& mode, u32& filter_count) {
+    sync::IrqLockGuard guard(g_state_lock);
+    mode = state.mode;
+    filter_count = state.filter_count;
+}
+
+namespace {
+u32 log_bit_for_action(u32 raw_action) {
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_KILL_PROCESS) {
+        return MINIOS_PROC_SECCOMP_LOG_KILL_PROCESS;
+    }
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_KILL_THREAD) {
+        return MINIOS_PROC_SECCOMP_LOG_KILL_THREAD;
+    }
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_TRAP) {
+        return MINIOS_PROC_SECCOMP_LOG_TRAP;
+    }
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_ERRNO) {
+        return MINIOS_PROC_SECCOMP_LOG_ERRNO;
+    }
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_USER_NOTIF) {
+        return MINIOS_PROC_SECCOMP_LOG_USER_NOTIF;
+    }
+    if (raw_action == MINIOS_PROC_SECCOMP_RET_TRACE) {
+        return MINIOS_PROC_SECCOMP_LOG_TRACE;
+    }
+    return MINIOS_PROC_SECCOMP_LOG_LOG;
+}
+
+u32 lookup_log_name(const char* name, usize length) {
+    const struct {
+        const char* text;
+        usize length;
+        u32 bit;
+    } names[] = {{"kill_process", sizeof("kill_process") - 1, MINIOS_PROC_SECCOMP_LOG_KILL_PROCESS},
+                 {"kill_thread", sizeof("kill_thread") - 1, MINIOS_PROC_SECCOMP_LOG_KILL_THREAD},
+                 {"trap", sizeof("trap") - 1, MINIOS_PROC_SECCOMP_LOG_TRAP},
+                 {"errno", sizeof("errno") - 1, MINIOS_PROC_SECCOMP_LOG_ERRNO},
+                 {"user_notif", sizeof("user_notif") - 1, MINIOS_PROC_SECCOMP_LOG_USER_NOTIF},
+                 {"trace", sizeof("trace") - 1, MINIOS_PROC_SECCOMP_LOG_TRACE},
+                 {"log", sizeof("log") - 1, MINIOS_PROC_SECCOMP_LOG_LOG},
+                 {"allow", sizeof("allow") - 1, MINIOS_PROC_SECCOMP_LOG_ALLOW}};
+    for (const auto& entry : names) {
+        if (length == entry.length && memcmp(name, entry.text, length) == 0) {
+            return entry.bit;
+        }
+    }
+    return 0;
+}
+
+usize append_text(char* out, usize capacity, usize used, const char* text) {
+    if (!out || used >= capacity) {
+        return used;
+    }
+    const auto length = strlen(text);
+    const auto available = capacity - used;
+    const auto copied = length < available ? length : available;
+    memcpy(out + used, text, copied);
+    return used + copied;
+}
+}  // namespace
+
+void audit(const SeccompData& data, const Decision& decision, u32 pid, u32 tgid) {
+    const auto action = decision.raw_action;
+    if (action == MINIOS_PROC_SECCOMP_RET_ALLOW) {
+        return;
+    }
+    const auto mask = g_actions_logged.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    bool should_log = false;
+    if (action == MINIOS_PROC_SECCOMP_RET_LOG) {
+        should_log = (mask & MINIOS_PROC_SECCOMP_LOG_LOG) != 0;
+    } else if (action == MINIOS_PROC_SECCOMP_RET_KILL_THREAD || action == MINIOS_PROC_SECCOMP_RET_KILL_PROCESS) {
+        should_log = (mask & log_bit_for_action(action)) != 0;
+    } else {
+        should_log = decision.requested && (mask & log_bit_for_action(action)) != 0;
+    }
+    if (!should_log) {
+        return;
+    }
+    AuditRecord record{};
+    record.pid = pid;
+    record.tgid = tgid;
+    record.nr = data.nr;
+    record.arch = data.arch;
+    record.instruction_pointer = data.instruction_pointer;
+    record.raw_action = action;
+    record.data = decision.data;
+    record.requested = decision.requested ? 1U : 0U;
+    sync::IrqLockGuard guard(g_audit_lock);
+    g_audit_records[g_audit_next] = record;
+    g_audit_next = (g_audit_next + 1) % MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT;
+    ++g_audit_total;
+    if (g_audit_count < MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT) {
+        ++g_audit_count;
+    } else {
+        ++g_audit_dropped;
+    }
+}
+
+usize format_actions_logged(char* out, usize capacity) {
+    if (!out || !capacity) {
+        return 0;
+    }
+    const auto mask = g_actions_logged.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const struct {
+        u32 bit;
+        const char* name;
+    } names[] = {{MINIOS_PROC_SECCOMP_LOG_KILL_PROCESS, "kill_process"},
+                 {MINIOS_PROC_SECCOMP_LOG_KILL_THREAD, "kill_thread"},
+                 {MINIOS_PROC_SECCOMP_LOG_TRAP, "trap"},
+                 {MINIOS_PROC_SECCOMP_LOG_ERRNO, "errno"},
+                 {MINIOS_PROC_SECCOMP_LOG_USER_NOTIF, "user_notif"},
+                 {MINIOS_PROC_SECCOMP_LOG_TRACE, "trace"},
+                 {MINIOS_PROC_SECCOMP_LOG_LOG, "log"}};
+    usize used = 0;
+    bool first = true;
+    for (const auto& entry : names) {
+        if ((mask & entry.bit) == 0) {
+            continue;
+        }
+        if (!first) {
+            used = append_text(out, capacity - 1, used, " ");
+        }
+        used = append_text(out, capacity - 1, used, entry.name);
+        first = false;
+    }
+    if (used < capacity - 1) {
+        out[used++] = '\n';
+    }
+    if (used < capacity) {
+        out[used] = '\0';
+    }
+    return used;
+}
+
+usize format_actions_avail(char* out, usize capacity) {
+    if (!out || !capacity) {
+        return 0;
+    }
+    constexpr char MINIOS_PROC_SECCOMP_ACTIONS_AVAIL_TEXT[] =
+        "kill_process kill_thread trap errno user_notif trace log allow\n";
+    const auto length = strlen(MINIOS_PROC_SECCOMP_ACTIONS_AVAIL_TEXT);
+    const auto copied = length < capacity ? length : capacity - 1;
+    memcpy(out, MINIOS_PROC_SECCOMP_ACTIONS_AVAIL_TEXT, copied);
+    out[copied] = '\0';
+    return copied;
+}
+
+i64 set_actions_logged(const char* text, usize length) {
+    if (!text) {
+        return MINIOS_PROC_SECCOMP_EINVAL_CODE;
+    }
+    u32 mask = 0;
+    usize position = 0;
+    while (position < length) {
+        while (position < length) {
+            const auto c = text[position];
+            if (!log_whitespace(c)) {
+                break;
+            }
+            ++position;
+        }
+        if (position >= length) {
+            break;
+        }
+        const auto start = position;
+        while (position < length) {
+            const auto c = text[position];
+            if (log_whitespace(c)) {
+                break;
+            }
+            ++position;
+        }
+        const auto bit = lookup_log_name(text + start, position - start);
+        if (bit == 0) {
+            return MINIOS_PROC_SECCOMP_EINVAL_CODE;
+        }
+        mask |= bit;
+    }
+    if ((mask & MINIOS_PROC_SECCOMP_LOG_ALLOW) != 0) {
+        return MINIOS_PROC_SECCOMP_EINVAL_CODE;
+    }
+    g_actions_logged.store(mask, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return static_cast<i64>(length);
+}
+
+usize format_audit(char* out, usize capacity) {
+    if (!out || !capacity) {
+        return 0;
+    }
+    AuditRecord records[MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT]{};
+    usize count = 0;
+    u64 total = 0;
+    u64 dropped = 0;
+    {
+        sync::IrqLockGuard guard(g_audit_lock);
+        count = g_audit_count;
+        total = g_audit_total;
+        dropped = g_audit_dropped;
+        const auto oldest = (g_audit_next + MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT - g_audit_count) %
+                            MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT;
+        for (usize i = 0; i < count; ++i) {
+            records[i] = g_audit_records[(oldest + i) % MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT];
+        }
+    }
+    usize used = 0;
+    auto append = [&](const char* format, const auto&... values) {
+        if (used >= capacity) {
+            return;
+        }
+        const auto written = lib::ksnprintf(out + used, capacity - used, format, values...);
+        used += written;
+        if (used >= capacity) {
+            used = capacity - 1;
+        }
+    };
+    append("events=%lu dropped=%lu\n", total, dropped);
+    for (usize i = 0; i < count; ++i) {
+        const auto& record = records[i];
+        append("pid=%u tgid=%u nr=%d arch=0x%x ip=0x%lx action=0x%x data=%u requested=%u\n", record.pid, record.tgid,
+               record.nr, record.arch, record.instruction_pointer, record.raw_action, record.data, record.requested);
+    }
+    return used < capacity ? used : capacity - 1;
 }
 
 }  // namespace proc::seccomp

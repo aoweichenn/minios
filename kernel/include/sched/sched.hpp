@@ -8,6 +8,9 @@ namespace proc {
 namespace container {
 struct CloneNamespaces;
 }
+namespace seccomp {
+struct Filter;
+}
 }  // namespace proc
 
 namespace sched {
@@ -54,6 +57,9 @@ struct ThreadStart {
 [[nodiscard]] i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start);
 // 首次请求决定全组退出状态。遍历任务并唤醒组内等待者，不分配。
 void terminate_group(i32 status);
+// 在任务表与 seccomp 状态锁内把已准备过滤链接到当前线程，必要时同步整组。
+// 成功时接管 filter 引用并返回 0；失败返回负 errno 或无法同步线程的正 TID，filter 仍归调用者。
+[[nodiscard]] i64 seccomp_attach_filter(Task& caller, proc::seccomp::Filter* filter, bool tsync, bool tsync_esrch);
 
 // Enqueue an already-constructed runnable task (used by fork / wakeups)
 void enqueue_task(Task* task, i32 preferred_cpu = -1);

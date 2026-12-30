@@ -14,6 +14,7 @@
 #include <proc/coredump.hpp>
 #include <proc/detail/linux_lock.hpp>
 #include <proc/ipc.hpp>
+#include <proc/seccomp.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
@@ -77,13 +78,17 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_CORE_USES_PID_KIND = 51,
     MINIOS_FS_PROCFS_LOCKS_KIND = 52,
     MINIOS_FS_PROCFS_MOUNTINFO_KIND = 53,
-    MINIOS_FS_PROCFS_PID_MOUNTS_KIND = 54
+    MINIOS_FS_PROCFS_PID_MOUNTS_KIND = 54,
+    MINIOS_FS_PROCFS_SECCOMP_AUDIT_KIND = 55,
+    MINIOS_FS_PROCFS_SYS_SECCOMP_DIR_KIND = 56,
+    MINIOS_FS_PROCFS_SECCOMP_ACTIONS_AVAIL_KIND = 57,
+    MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND = 58
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
 constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
-constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 11;
+constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 12;
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
 constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
@@ -196,8 +201,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         info.threads = process->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) + 1;
     }
     info.no_new_privs = task->no_new_privs;
-    info.seccomp = process->seccomp_mode;
-    info.seccomp_filters = process->seccomp_filter_count;
+    proc::seccomp::snapshot_status(task->seccomp, info.seccomp, info.seccomp_filters);
 }
 
 struct StatusSearch {
@@ -708,6 +712,15 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_LOCKS_KIND) {
         return render_locks(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_AUDIT_KIND) {
+        return proc::seccomp::format_audit(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_AVAIL_KIND) {
+        return proc::seccomp::format_actions_avail(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
+        return proc::seccomp::format_actions_logged(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
         const auto* const task = sched::current();
@@ -882,6 +895,9 @@ bool writable_proc_kind(ProcEntryKind kind) {
         return true;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND) {
+        return true;
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
         return true;
     }
     return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
@@ -1147,6 +1163,13 @@ isize proc_write(File* file, const void* buf, usize len) {
         result = kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND
                      ? proc::coredump::set_core_pattern(text, len)
                      : proc::coredump::set_core_uses_pid(text, len);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
+        const auto allowed =
+            proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        result = proc::seccomp::set_actions_logged(text, len);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND) {
         auto* const ns = proc::container::task_time_for_children_namespace(target);
         result = proc::container::write_time_namespace_offsets(ns, *writer_task->process, text, len);
@@ -1533,6 +1556,10 @@ Inode* g_proc_domainname = nullptr;
 Inode* g_proc_core_pattern = nullptr;
 Inode* g_proc_core_uses_pid = nullptr;
 Inode* g_proc_locks = nullptr;
+Inode* g_proc_seccomp_audit = nullptr;
+Inode* g_proc_sys_seccomp_dir = nullptr;
+Inode* g_proc_seccomp_actions_avail = nullptr;
+Inode* g_proc_seccomp_actions_logged = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1601,11 +1628,14 @@ LookupResult proc_sys_kernel_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "core_uses_pid") == 0) {
         return {g_proc_core_uses_pid};
     }
+    if (strcmp(name, "seccomp") == 0) {
+        return {g_proc_sys_seccomp_dir};
+    }
     return {};
 }
 
 isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"hostname", "domainname", "core_pattern", "core_uses_pid"};
+    const char* const names[] = {"hostname", "domainname", "core_pattern", "core_uses_pid", "seccomp"};
     constexpr usize MINIOS_FS_PROCFS_SYS_KERNEL_COUNT = sizeof(names) / sizeof(names[0]);
     if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_KERNEL_COUNT) {
         return 0;
@@ -1617,10 +1647,47 @@ isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usiz
         const auto index = skip + i;
         memcpy(out[i].name, names[index], strlen(names[index]) + 1);
         out[i].ino = 530 + index;
+        if (strcmp(names[index], "seccomp") == 0) {
+            out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+        } else {
+            out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        }
+    }
+    return static_cast<isize>(n);
+}
+
+LookupResult proc_sys_seccomp_lookup(Inode*, const char* name, Inode*) {
+    if (strcmp(name, "actions_avail") == 0) {
+        return {g_proc_seccomp_actions_avail};
+    }
+    if (strcmp(name, "actions_logged") == 0) {
+        return {g_proc_seccomp_actions_logged};
+    }
+    return {};
+}
+
+isize proc_sys_seccomp_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    const char* const names[] = {"actions_avail", "actions_logged"};
+    constexpr usize MINIOS_FS_PROCFS_SYS_SECCOMP_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_SECCOMP_COUNT) {
+        return 0;
+    }
+    const auto available = MINIOS_FS_PROCFS_SYS_SECCOMP_COUNT - skip;
+    const auto n = max_entries < available ? max_entries : available;
+    for (usize i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto index = skip + i;
+        memcpy(out[i].name, names[index], strlen(names[index]) + 1);
+        out[i].ino = 560 + index;
         out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     }
     return static_cast<isize>(n);
 }
+
+const InodeOps MINIOS_FS_PROCFS_SYS_SECCOMP_INODE_OPS = {
+    .lookup = proc_sys_seccomp_lookup,
+    .readdir = proc_sys_seccomp_readdir,
+};
 
 const InodeOps MINIOS_FS_PROCFS_SYS_KERNEL_INODE_OPS = {
     .lookup = proc_sys_kernel_lookup,
@@ -1645,6 +1712,9 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     }
     if (strcmp(name, "locks") == 0) {
         return {g_proc_locks};
+    }
+    if (strcmp(name, "seccomp_audit") == 0) {
+        return {g_proc_seccomp_audit};
     }
     if (strcmp(name, "uptime") == 0) {
         return {g_proc_uptime};
@@ -2230,8 +2300,10 @@ const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS = {
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
-        "meminfo", "stat", "mounts", "vmstat", "cgroups", "uptime", "version", "filesystems", "locks", "sys", "self"};
+    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {"meminfo",       "stat",        "mounts",
+                                                                    "vmstat",        "cgroups",     "uptime",
+                                                                    "version",       "filesystems", "locks",
+                                                                    "seccomp_audit", "sys",         "self"};
     ProcPidList pids{};
     const auto* const viewer = sched::current();
     pids.pid_ns = viewer ? viewer->pid_ns : nullptr;
@@ -2441,6 +2513,27 @@ Superblock* create_procfs() {
     if (!locks) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> seccomp_audit(
+        make_proc_file(sb.get(), 115, ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_AUDIT_KIND));
+    if (!seccomp_audit) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> sys_seccomp_dir(make_proc_dir(sb.get(), 116,
+                                                          ProcEntryKind::MINIOS_FS_PROCFS_SYS_SECCOMP_DIR_KIND,
+                                                          &MINIOS_FS_PROCFS_SYS_SECCOMP_INODE_OPS, 0));
+    if (!sys_seccomp_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> seccomp_actions_avail(
+        make_proc_file(sb.get(), 117, ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_AVAIL_KIND));
+    if (!seccomp_actions_avail) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> seccomp_actions_logged(
+        make_proc_file(sb.get(), 118, ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND));
+    if (!seccomp_actions_logged) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -2456,6 +2549,10 @@ Superblock* create_procfs() {
     g_proc_core_pattern = core_pattern.release();
     g_proc_core_uses_pid = core_uses_pid.release();
     g_proc_locks = locks.release();
+    g_proc_seccomp_audit = seccomp_audit.release();
+    g_proc_sys_seccomp_dir = sys_seccomp_dir.release();
+    g_proc_seccomp_actions_avail = seccomp_actions_avail.release();
+    g_proc_seccomp_actions_logged = seccomp_actions_logged.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

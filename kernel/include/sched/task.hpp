@@ -146,6 +146,7 @@ struct Task {
     i32 oom_score_adj = 0;                                     // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
     u32 pdeath_signal = 0;                                     // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
     bool no_new_privs = false;                                 // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
+    bool io_flusher = false;                                   // PR_SET_IO_FLUSHER; 仅保存状态
     u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口
     lib::Atomic<bool> io_canceled{false};                      // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};

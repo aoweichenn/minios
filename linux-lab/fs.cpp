@@ -1633,6 +1633,18 @@ bool parse_status_numbers(const char* text, uint64_t* values, size_t count) {
     return *p == '\0';
 }
 
+bool status_number_equals(const char* text, const char* key, uint64_t expected) {
+    char value[64]{};
+    uint64_t numbers[1]{};
+    if (!status_line(text, key, value, sizeof(value))) {
+        return false;
+    }
+    if (!parse_status_numbers(value, numbers, 1)) {
+        return false;
+    }
+    return numbers[0] == expected;
+}
+
 bool parse_status_hex(const char* text, uint64_t& value) {
     value = 0;
     if (!text[0]) {
@@ -1925,6 +1937,12 @@ int32_t procinfo_child() {
     }
     if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
         return 22;
+    }
+    if (prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) != -1 || errno != EPERM) {
+        return 23;
+    }
+    if (prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) != -1 || errno != EPERM) {
+        return 24;
     }
     return 0;
 }
@@ -2229,6 +2247,15 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     if (!status_line(status_text, "State:", value, sizeof(value)) || value[0] != stat_state) {
         return 100;
     }
+    if (!status_number_equals(status_text, "Threads:", 1)) {
+        return 110;
+    }
+    if (!status_number_equals(status_text, "NoNewPrivs:", 0)) {
+        return 111;
+    }
+    if (!status_number_equals(status_text, "Seccomp:", 0)) {
+        return 112;
+    }
     unlink(MINIOS_LAB_FS_PROC_TARGET);
     return 0;
 }
@@ -2323,6 +2350,26 @@ int32_t procmarker() {
     if (!pagesz) {
         return 22;
     }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
+        return 23;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 24;
+    }
+    char status[2048]{};
+    size_t status_length = 0;
+    if (!read_status_text("/proc/self/status", status, sizeof(status), status_length)) {
+        return 25;
+    }
+    if (!status_number_equals(status, "Threads:", 1)) {
+        return 26;
+    }
+    if (!status_number_equals(status, "NoNewPrivs:", 1)) {
+        return 27;
+    }
+    if (!status_number_equals(status, "Seccomp:", 0)) {
+        return 28;
+    }
     return 0;
 }
 
@@ -2337,6 +2384,9 @@ int32_t procinfo_exec_marker() {
         }
         if (prctl(PR_SET_TIMERSLACK, 67890, 0, 0, 0) != 0) {
             _exit(3);
+        }
+        if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+            _exit(4);
         }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
@@ -2497,6 +2547,75 @@ bool parse_decimal_fields(const char* text, uint64_t* values, size_t count) {
         ++p;
     }
     return *p == '\0';
+}
+
+int32_t procinfo_misc_prctls() {
+    if (prctl(PR_GET_TIMING, 0, 0, 0, 0) != 0) {
+        return 1;
+    }
+    if (prctl(PR_SET_TIMING, 1, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 2;
+    }
+    if (prctl(PR_SET_TIMING, 0, 0, 0, 0) != 0) {
+        return 3;
+    }
+    if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) != 0) {
+        return 4;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 0) {
+        return 5;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 1, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 6;
+    }
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+        return 7;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
+        return 8;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 9;
+    }
+    if (!child) {
+        _exit(prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1 ? 0 : 10);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 11;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 12;
+    }
+    if (prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0) {
+        return 13;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 0) {
+        return 14;
+    }
+    if (prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) != 0) {
+        return 15;
+    }
+    if (prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) != 0) {
+        return 16;
+    }
+    if (prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) != 1) {
+        return 17;
+    }
+    if (prctl(PR_SET_IO_FLUSHER, 2, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 18;
+    }
+    if (prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0) != 0) {
+        return 19;
+    }
+    if (prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) != 0) {
+        return 20;
+    }
+    if (prctl(PR_GET_IO_FLUSHER, 1, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 21;
+    }
+    return 0;
 }
 
 bool valid_coredump_filter_text(const char* text, size_t length) {
@@ -3121,6 +3240,11 @@ int32_t procinfo() {
     if (auxv) {
         umask(saved_mask);
         return 200 + auxv;
+    }
+    const auto misc_prctls = procinfo_misc_prctls();
+    if (misc_prctls) {
+        umask(saved_mask);
+        return 220 + misc_prctls;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

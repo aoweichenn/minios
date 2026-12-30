@@ -43,6 +43,9 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PDEATHSIG = 1;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_PDEATHSIG = 2;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_DUMPABLE = 3;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_DUMPABLE = 4;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TIMING = 13;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMING = 14;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECCOMP = 21;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NAME = 15;
@@ -55,7 +58,11 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK = 29;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TIMERSLACK = 30;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER = 36;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE = 41;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE = 42;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER = 57;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_IO_FLUSHER = 58;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS = 39;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
@@ -681,6 +688,49 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK) {
         task.timer_slack_ns = arg2 ? arg2 : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
         return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_TIMING) {
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_TIMING) {
+        return arg2 == 0 ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_SECCOMP) {
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE) {
+        if (arg2 || arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return process.thp_disable ? 1 : 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE) {
+        if (arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        process.thp_disable = arg2 != 0;
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER) {
+        const auto allowed = proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+        if (!allowed || arg3) {
+            return allowed ? MINIOS_PROC_LINUX_EINVAL_CODE : MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (arg2 > 1) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        task.io_flusher = arg2 != 0;
+        return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_IO_FLUSHER) {
+        const auto allowed = proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (arg2 || arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return task.io_flusher ? 1 : 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_AUXV) {
         const auto bytes = static_cast<usize>(sizeof(process.saved_auxv));

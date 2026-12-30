@@ -145,7 +145,7 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
 namespace proc::syscall::detail {
 using elf::write_stack;
 namespace {
-constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 1024 * 1024;
+constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 2 * 1024 * 1024;
 constexpr vaddr_t MINIOS_PROC_EXEC_PIE_BASE = 0x20000000ULL;
 constexpr vaddr_t MINIOS_PROC_EXEC_INTERP_BASE = 4ULL << 30;
 constexpr i64 MINIOS_PROC_EXEC_TOO_BIG_ERROR = -7;

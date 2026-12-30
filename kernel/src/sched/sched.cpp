@@ -838,6 +838,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
     child->no_new_privs = parent->no_new_privs;
+    child->io_flusher = parent->io_flusher;
     child->timer_slack_ns = parent->timer_slack_ns;
 
     child->base_weight = parent->base_weight;
@@ -964,6 +965,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.securebits = parent->securebits;
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
+                process.thp_disable = parent->thp_disable;
                 memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
                 if (new_user_ns) {
                     process.user_ns = new_user_ns;

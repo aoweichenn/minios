@@ -137,6 +137,7 @@ struct Process {
     bool dumpable = true;
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
+    bool thp_disable = false;
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};
     u32 stop_event = 0;

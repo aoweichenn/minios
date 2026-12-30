@@ -4908,6 +4908,50 @@ constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD[] = "/tmp/abi/fs-prop-slave/f
 constexpr char MINIOS_LAB_FS_PROP_SLAVE_FROM_CHILD_FILE[] = "/tmp/abi/fs-prop-slave/from-child/value";
 constexpr char MINIOS_LAB_FS_PROP_SLAVE_PARENT_TEXT[] = "slave-parent";
 constexpr char MINIOS_LAB_FS_PROP_SLAVE_CHILD_TEXT[] = "slave-child";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_ROOT[] = "/tmp/abi/fs-prop-cross";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_CHILD[] = "/tmp/abi/fs-prop-cross/child";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_MARKER[] = "/tmp/abi/fs-prop-cross/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_PEER[] = "/tmp/abi/fs-prop-cross-peer";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_PEER_CHILD[] = "/tmp/abi/fs-prop-cross-peer/child";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_PEER_MARKER[] = "/tmp/abi/fs-prop-cross-peer/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_CROSS_TEXT[] = "cross-path";
+constexpr char MINIOS_LAB_FS_PROP_SUB_ROOT[] = "/tmp/abi/fs-prop-subroot";
+constexpr char MINIOS_LAB_FS_PROP_SUB_DIR[] = "/tmp/abi/fs-prop-subroot/sub";
+constexpr char MINIOS_LAB_FS_PROP_SUB_CHILD[] = "/tmp/abi/fs-prop-subroot/sub/child";
+constexpr char MINIOS_LAB_FS_PROP_SUB_MARKER[] = "/tmp/abi/fs-prop-subroot/sub/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_SUB_PEER[] = "/tmp/abi/fs-prop-subpeer";
+constexpr char MINIOS_LAB_FS_PROP_SUB_PEER_MARKER[] = "/tmp/abi/fs-prop-subpeer/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_SUB_TEXT[] = "subdir-path";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_ROOT[] = "/tmp/abi/fs-prop-move-shared";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_CHILD[] = "/tmp/abi/fs-prop-move-shared/child";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_MARKER[] = "/tmp/abi/fs-prop-move-shared/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_TARGET[] = "/tmp/abi/fs-prop-move-shared-target";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_TARGET_MARKER[] = "/tmp/abi/fs-prop-move-shared-target/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_MOVE_TEXT[] = "moved-shared";
+constexpr char MINIOS_LAB_FS_PROP_MIX_ROOT[] = "/tmp/abi/fs-prop-mix-shared";
+constexpr char MINIOS_LAB_FS_PROP_MIX_CHILD[] = "/tmp/abi/fs-prop-mix-shared/child";
+constexpr char MINIOS_LAB_FS_PROP_MIX_MARKER[] = "/tmp/abi/fs-prop-mix-shared/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_MIX_PEER[] = "/tmp/abi/fs-prop-mix-peer";
+constexpr char MINIOS_LAB_FS_PROP_MIX_PEER_CHILD[] = "/tmp/abi/fs-prop-mix-peer/child";
+constexpr char MINIOS_LAB_FS_PROP_MIX_PEER_MARKER[] = "/tmp/abi/fs-prop-mix-peer/child/marker";
+constexpr char MINIOS_LAB_FS_PROP_MIX_TEXT[] = "mixed-shared-slave";
+constexpr char MINIOS_LAB_FS_PROP_REC_ROOT[] = "/tmp/abi/fs-prop-rec-root";
+constexpr char MINIOS_LAB_FS_PROP_REC_NESTED[] = "/tmp/abi/fs-prop-rec-root/nested";
+constexpr char MINIOS_LAB_FS_PROP_REC_DEEP[] = "/tmp/abi/fs-prop-rec-root/nested/deep";
+constexpr char MINIOS_LAB_FS_PROP_REC_MARKER[] = "/tmp/abi/fs-prop-rec-root/nested/deep/marker";
+constexpr char MINIOS_LAB_FS_PROP_REC_COPY[] = "/tmp/abi/fs-prop-rec-copy";
+constexpr char MINIOS_LAB_FS_PROP_REC_COPY_DEEP[] = "/tmp/abi/fs-prop-rec-copy/nested/deep";
+constexpr char MINIOS_LAB_FS_PROP_REC_COPY_MARKER[] = "/tmp/abi/fs-prop-rec-copy/nested/deep/marker";
+constexpr char MINIOS_LAB_FS_PROP_REC_TEXT[] = "recursive-nested";
+constexpr char MINIOS_LAB_FS_UMOUNT_CONTROL_POINT[] = "/tmp/abi/fs-umount-control";
+constexpr char MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE[] = "/tmp/abi/fs-umount-control/probe";
+constexpr char MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT[] = "umount-control";
+constexpr uint32_t MINIOS_LAB_FS_PROP_CROSS_RETURN_BASE = 100;
+constexpr uint32_t MINIOS_LAB_FS_PROP_SUB_RETURN_BASE = 130;
+constexpr uint32_t MINIOS_LAB_FS_PROP_MOVE_RETURN_BASE = 140;
+constexpr uint32_t MINIOS_LAB_FS_PROP_MIX_RETURN_BASE = 150;
+constexpr uint32_t MINIOS_LAB_FS_PROP_REC_RETURN_BASE = 160;
+constexpr uint32_t MINIOS_LAB_FS_UMOUNT_RETURN_BASE = 170;
 constexpr key_t MINIOS_LAB_FS_IPC_KEY = 0x49504331;
 constexpr long MINIOS_LAB_FS_IPC_ROOT_TYPE = 1;
 constexpr long MINIOS_LAB_FS_IPC_CHILD_TYPE = 7;
@@ -7157,6 +7201,555 @@ int32_t mount_filesystem_grandchild(const char* expected_link) {
     return mount_file_matches() ? 0 : 3;
 }
 
+bool mount_marker_matches(const char* path, const char* expected) {
+    char text[64]{};
+    size_t length = 0;
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    return strcmp(text, expected) == 0;
+}
+
+bool mount_write_marker(const char* path, const char* text) {
+    const auto fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    const auto written = write_text(fd, text);
+    close(fd);
+    return written;
+}
+
+int32_t mount_cross_path_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_PROP_CROSS_ROOT, MINIOS_LAB_FS_PROP_CROSS_PEER, nullptr, MS_BIND, nullptr) !=
+        0) {
+        return 2;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 3;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 4;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_CROSS_MARKER, MINIOS_LAB_FS_PROP_CROSS_TEXT)) {
+        return 5;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_CROSS_PEER_MARKER, MINIOS_LAB_FS_PROP_CROSS_TEXT)) {
+        return 6;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_CROSS_PEER_CHILD, 0) != 0) {
+        return 7;
+    }
+    if (open(MINIOS_LAB_FS_PROP_CROSS_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 8;
+    }
+    if (open(MINIOS_LAB_FS_PROP_CROSS_PEER_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 9;
+    }
+    return 0;
+}
+
+int32_t mount_cross_path_peer_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_CROSS_ROOT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_PROP_CROSS_PEER, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_CROSS_ROOT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_CROSS_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_CROSS_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_cross_path_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_CROSS_CHILD, "tmpfs", 0, "") != 0) {
+        return 7;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_PROP_CROSS_MARKER, MINIOS_LAB_FS_PROP_CROSS_TEXT)) {
+        return 8;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 9;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 10;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    if (open(MINIOS_LAB_FS_PROP_CROSS_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 12;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_CROSS_ROOT, 0) != 0) {
+        return 13;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_CROSS_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_CROSS_PEER);
+    rmdir(MINIOS_LAB_FS_PROP_CROSS_ROOT);
+    return 0;
+}
+
+int32_t mount_subdir_path_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_PROP_SUB_DIR, MINIOS_LAB_FS_PROP_SUB_PEER, nullptr, MS_BIND, nullptr) != 0) {
+        return 2;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 3;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 4;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_SUB_MARKER, MINIOS_LAB_FS_PROP_SUB_TEXT)) {
+        return 5;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_SUB_PEER_MARKER, MINIOS_LAB_FS_PROP_SUB_TEXT)) {
+        return 6;
+    }
+    return 0;
+}
+
+int32_t mount_subdir_path_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_SUB_ROOT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_PROP_SUB_PEER, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_SUB_ROOT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_SUB_DIR, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_SUB_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_subdir_path_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_SUB_CHILD, 0755) != 0) {
+        return 7;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_SUB_CHILD, "tmpfs", 0, "") != 0) {
+        return 8;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_PROP_SUB_MARKER, MINIOS_LAB_FS_PROP_SUB_TEXT)) {
+        return 9;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 10;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 11;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 12;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_SUB_MARKER, MINIOS_LAB_FS_PROP_SUB_TEXT)) {
+        return 13;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SUB_CHILD, 0) != 0) {
+        return 14;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_SUB_ROOT, 0) != 0) {
+        return 15;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_SUB_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_SUB_DIR);
+    rmdir(MINIOS_LAB_FS_PROP_SUB_PEER);
+    rmdir(MINIOS_LAB_FS_PROP_SUB_ROOT);
+    return 0;
+}
+
+int32_t mount_moved_shared_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_PROP_MOVE_ROOT, MINIOS_LAB_FS_PROP_MOVE_TARGET, nullptr, MS_MOVE, nullptr) !=
+        0) {
+        return 2;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 3;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 4;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_MOVE_TARGET_MARKER, MINIOS_LAB_FS_PROP_MOVE_TEXT)) {
+        return 5;
+    }
+    return 0;
+}
+
+int32_t mount_moved_shared_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_MOVE_ROOT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_PROP_MOVE_TARGET, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_MOVE_ROOT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_MOVE_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_MOVE_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_moved_shared_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_MOVE_CHILD, "tmpfs", 0, "") != 0) {
+        return 7;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_PROP_MOVE_MARKER, MINIOS_LAB_FS_PROP_MOVE_TEXT)) {
+        return 8;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 9;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 10;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_MOVE_CHILD, 0) != 0) {
+        return 12;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_MOVE_ROOT, 0) != 0) {
+        return 13;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_MOVE_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_MOVE_TARGET);
+    rmdir(MINIOS_LAB_FS_PROP_MOVE_ROOT);
+    return 0;
+}
+
+int32_t mount_mixed_slave_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_MIX_ROOT, nullptr, MS_SLAVE, nullptr) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_MIX_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_PROP_MIX_ROOT, MINIOS_LAB_FS_PROP_MIX_PEER, nullptr, MS_BIND, nullptr) != 0) {
+        return 4;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 5;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 6;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_MIX_MARKER, MINIOS_LAB_FS_PROP_MIX_TEXT)) {
+        return 7;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_MIX_PEER_MARKER, MINIOS_LAB_FS_PROP_MIX_TEXT)) {
+        return 8;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_MIX_PEER_CHILD, 0) != 0) {
+        return 9;
+    }
+    if (open(MINIOS_LAB_FS_PROP_MIX_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 10;
+    }
+    if (open(MINIOS_LAB_FS_PROP_MIX_PEER_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 11;
+    }
+    return 0;
+}
+
+int32_t mount_mixed_slave_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_MIX_ROOT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_PROP_MIX_PEER, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_MIX_ROOT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_MIX_CHILD, 0755) != 0) {
+        return 2;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_MIX_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 3;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(mount_mixed_slave_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    if (!pipe_read_byte(ready[0])) {
+        return 6;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_MIX_CHILD, "tmpfs", 0, "") != 0) {
+        return 7;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_PROP_MIX_MARKER, MINIOS_LAB_FS_PROP_MIX_TEXT)) {
+        return 8;
+    }
+    if (!pipe_write_byte(go[1])) {
+        return 9;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 10;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_MIX_MARKER, MINIOS_LAB_FS_PROP_MIX_TEXT)) {
+        return 12;
+    }
+    close(ready[0]);
+    close(go[1]);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_MIX_CHILD, 0) != 0) {
+        return 13;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_MIX_ROOT, 0) != 0) {
+        return 14;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_MIX_CHILD);
+    rmdir(MINIOS_LAB_FS_PROP_MIX_PEER);
+    rmdir(MINIOS_LAB_FS_PROP_MIX_ROOT);
+    return 0;
+}
+
+int32_t mount_recursive_nested_child() {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_REC_ROOT, "tmpfs", 0, "") != 0) {
+        return 2;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_REC_NESTED, 0755) != 0) {
+        return 3;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_PROP_REC_ROOT, nullptr, MS_SHARED, nullptr) != 0) {
+        return 4;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_REC_NESTED, "tmpfs", 0, "") != 0) {
+        return 5;
+    }
+    if (mkdir(MINIOS_LAB_FS_PROP_REC_DEEP, 0755) != 0) {
+        return 6;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_PROP_REC_ROOT, MINIOS_LAB_FS_PROP_REC_COPY, nullptr, MS_BIND | MS_REC,
+                nullptr) != 0) {
+        return 7;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_PROP_REC_DEEP, "tmpfs", 0, "") != 0) {
+        return 8;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_PROP_REC_MARKER, MINIOS_LAB_FS_PROP_REC_TEXT)) {
+        return 9;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_PROP_REC_COPY_MARKER, MINIOS_LAB_FS_PROP_REC_TEXT)) {
+        return 10;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_PROP_REC_COPY_DEEP, 0) != 0) {
+        return 11;
+    }
+    if (open(MINIOS_LAB_FS_PROP_REC_MARKER, O_RDONLY) != -1 || errno != ENOENT) {
+        return 12;
+    }
+    return 0;
+}
+
+int32_t mount_recursive_nested_check() {
+    (void)mkdir(MINIOS_LAB_FS_PROP_REC_ROOT, 0755);
+    (void)mkdir(MINIOS_LAB_FS_PROP_REC_COPY, 0755);
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        _exit(mount_recursive_nested_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 2;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 3;
+    }
+    rmdir(MINIOS_LAB_FS_PROP_REC_COPY);
+    rmdir(MINIOS_LAB_FS_PROP_REC_ROOT);
+    return 0;
+}
+
+int32_t mount_umount_control_check() {
+    (void)mkdir(MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, 0755);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT)) {
+        return 2;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != -1 || errno != EAGAIN) {
+        return 3;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != 0) {
+        return 4;
+    }
+    if (open(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 5;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, "tmpfs", 0, "") != 0) {
+        return 6;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT)) {
+        return 7;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != -1 || errno != EAGAIN) {
+        return 8;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT)) {
+        return 9;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != -1 || errno != EAGAIN) {
+        return 10;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != 0) {
+        return 11;
+    }
+    if (open(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 12;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, "tmpfs", 0, "") != 0) {
+        return 13;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT)) {
+        return 14;
+    }
+    if (chdir(MINIOS_LAB_FS_UMOUNT_CONTROL_POINT) != 0) {
+        return 15;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != -1 || errno != EBUSY) {
+        return 16;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_FORCE) != -1 || errno != EBUSY) {
+        return 17;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, 0) != -1 || errno != EBUSY) {
+        return 18;
+    }
+    if (chdir("/") != 0) {
+        return 19;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != -1 || errno != EAGAIN) {
+        return 20;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE) != 0) {
+        return 21;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, "tmpfs", 0, "") != 0) {
+        return 22;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE | MNT_DETACH) != -1 || errno != EINVAL) {
+        return 23;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_EXPIRE | MNT_FORCE) != -1 || errno != EINVAL) {
+        return 24;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_FORCE) != 0) {
+        return 25;
+    }
+    if (open(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 26;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, "tmpfs", 0, "") != 0) {
+        return 27;
+    }
+    if (!mount_write_marker(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, MINIOS_LAB_FS_UMOUNT_CONTROL_TEXT)) {
+        return 28;
+    }
+    if (chdir(MINIOS_LAB_FS_UMOUNT_CONTROL_POINT) != 0) {
+        return 29;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_UMOUNT_CONTROL_POINT, MNT_DETACH) != 0) {
+        return 30;
+    }
+    if (chdir("/") != 0) {
+        return 31;
+    }
+    if (open(MINIOS_LAB_FS_UMOUNT_CONTROL_PROBE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 32;
+    }
+    rmdir(MINIOS_LAB_FS_UMOUNT_CONTROL_POINT);
+    return 0;
+}
+
 int32_t mount_filesystem_child() {
     char root_ns[64]{};
     if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
@@ -7240,6 +7833,30 @@ int32_t mount_filesystem_child() {
     const auto propagation_slave_result = mount_propagation_slave_check();
     if (propagation_slave_result) {
         return 200 + propagation_slave_result;
+    }
+    const auto cross_path_result = mount_cross_path_peer_check();
+    if (cross_path_result) {
+        return MINIOS_LAB_FS_PROP_CROSS_RETURN_BASE + cross_path_result;
+    }
+    const auto subdir_path_result = mount_subdir_path_check();
+    if (subdir_path_result) {
+        return MINIOS_LAB_FS_PROP_SUB_RETURN_BASE + subdir_path_result;
+    }
+    const auto moved_shared_result = mount_moved_shared_check();
+    if (moved_shared_result) {
+        return MINIOS_LAB_FS_PROP_MOVE_RETURN_BASE + moved_shared_result;
+    }
+    const auto mixed_slave_result = mount_mixed_slave_check();
+    if (mixed_slave_result) {
+        return MINIOS_LAB_FS_PROP_MIX_RETURN_BASE + mixed_slave_result;
+    }
+    const auto recursive_nested_result = mount_recursive_nested_check();
+    if (recursive_nested_result) {
+        return MINIOS_LAB_FS_PROP_REC_RETURN_BASE + recursive_nested_result;
+    }
+    const auto umount_control_result = mount_umount_control_check();
+    if (umount_control_result) {
+        return MINIOS_LAB_FS_UMOUNT_RETURN_BASE + umount_control_result;
     }
     const auto grandchild = fork();
     if (grandchild < 0) {

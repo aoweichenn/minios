@@ -1301,15 +1301,20 @@ constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_SLAVE = 2;
 constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE = 3;
 constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
 constexpr usize MINIOS_FS_VFS_PATH_TEXT_INLINE_BYTES = 512;
+constexpr usize MINIOS_FS_MOUNT_PROPAGATION_LEVEL_LIMIT = 16;
+constexpr usize MINIOS_FS_MOUNT_PROPAGATION_GROUP_LIMIT = 32;
 
 struct MountPoint {
     char path[abi::MINIOS_ABI_FILE_PATH_BYTES]{};
+    char fs_root[abi::MINIOS_ABI_FILE_PATH_BYTES]{'/', '\0'};
     Superblock* sb = nullptr;
     Dentry* mountpoint_dentry = nullptr;
     Dentry* root = nullptr;
     u32 peer_group = 0;
     u32 master_group = 0;
-    u8 propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
+    bool shared = false;
+    bool unbindable = false;
+    bool expired = false;
 };
 
 struct MountTable {
@@ -1348,6 +1353,28 @@ public:
         }
         memcpy(this->buffer_, text, length + 1);
         this->length_ = length;
+        return true;
+    }
+    [[nodiscard]] bool from_parts(const char* base, const char* suffix) {
+        if (!suffix || !suffix[0]) {
+            return this->assign(base);
+        }
+        const auto base_length = strlen(base);
+        const auto suffix_length = strlen(suffix);
+        const auto root_base = base_length == 1 && base[0] == '/';
+        const auto prefix_length = root_base ? 0 : base_length;
+        const auto needed = prefix_length + suffix_length + 1;
+        if (needed > abi::MINIOS_ABI_FILE_PATH_BYTES) {
+            return false;
+        }
+        if (!this->reserve(needed)) {
+            return false;
+        }
+        if (!root_base) {
+            memcpy(this->buffer_, base, base_length);
+        }
+        memcpy(this->buffer_ + prefix_length, suffix, suffix_length + 1);
+        this->length_ = prefix_length + suffix_length;
         return true;
     }
     [[nodiscard]] bool from_dentry(const Dentry* entry) {
@@ -1420,6 +1447,12 @@ private:
     char* buffer_ = this->inline_buffer_;
     usize capacity_ = MINIOS_FS_VFS_PATH_TEXT_INLINE_BYTES;
     usize length_ = 1;
+};
+
+struct MountPropagationPaths {
+    PathText parent;
+    PathText target_fs;
+    PathText source_fs;
 };
 
 DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_negative, FileError& error,
@@ -1732,7 +1765,7 @@ Dentry* follow_mount_at(Dentry* d, const char* parent_path, const char* name, De
         {
             sync::IrqLockGuard guard(table->lock);
             for (usize i = 0; i < table->count; ++i) {
-                const auto& entry = table->entries[i];
+                auto& entry = table->entries[i];
                 if (entry.mountpoint_dentry != d) {
                     continue;
                 }
@@ -1745,6 +1778,7 @@ Dentry* follow_mount_at(Dentry* d, const char* parent_path, const char* name, De
                 if (!mount_entry_path_matches(entry.path, parent_path, name)) {
                     continue;
                 }
+                entry.expired = false;
                 mounted_root = entry.root;
                 parent = entry.mountpoint_dentry ? entry.mountpoint_dentry->parent : nullptr;
                 break;
@@ -2224,6 +2258,40 @@ bool mount_path_matches_subtree(const char* path, const char* target) {
     return mount_path_is_descendant(path, target);
 }
 
+bool mount_path_suffix(const char* path, const char* base, const char*& suffix) {
+    if (!path || !base) {
+        return false;
+    }
+    if (strcmp(path, base) == 0) {
+        suffix = path + strlen(path);
+        return true;
+    }
+    if (strcmp(base, "/") == 0) {
+        if (path[0] != '/') {
+            return false;
+        }
+        suffix = path;
+        return true;
+    }
+    const auto length = strlen(base);
+    if (strncmp(path, base, length) != 0) {
+        return false;
+    }
+    if (path[length] != '/') {
+        return false;
+    }
+    suffix = path + length;
+    return true;
+}
+
+bool mount_resolve_fs_path(const char* mount_path, const char* mount_fs_root, const char* target_path, PathText& out) {
+    const char* suffix = nullptr;
+    if (!mount_path_suffix(target_path, mount_path, suffix)) {
+        return false;
+    }
+    return out.from_parts(mount_fs_root, suffix);
+}
+
 bool can_manage_mounts(sched::Task* task, proc::MountNamespace* mount_namespace) {
     if (!task || !task->process) {
         return false;
@@ -2254,26 +2322,18 @@ void unregister_mount_table(MountTable* table) {
 }
 
 struct RemovedMountInfo {
-    char* path = nullptr;
     u32 peer_group = 0;
-    Superblock* sb = nullptr;
-    Dentry* root = nullptr;
 };
 
 class RemovedMountBatch {
 public:
     RemovedMountBatch() = default;
-    ~RemovedMountBatch() {
-        for (auto& item : this->items_) {
-            delete[] item.path;
-        }
-    }
     RemovedMountBatch(const RemovedMountBatch&) = delete;
     RemovedMountBatch& operator=(const RemovedMountBatch&) = delete;
     usize count() const { return this->count_; }
     const RemovedMountInfo& operator[](usize index) const { return this->items_[index]; }
     [[nodiscard]] bool add(const MountPoint& entry) {
-        if (entry.propagation != MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
+        if (!entry.shared && entry.master_group == 0) {
             return true;
         }
         if (!entry.peer_group) {
@@ -2282,17 +2342,7 @@ public:
         if (this->count_ >= MINIOS_FS_VFS_MOUNT_LIMIT) {
             return false;
         }
-        auto* const copied = new char[abi::MINIOS_ABI_FILE_PATH_BYTES];
-        if (!copied) {
-            return false;
-        }
-        strncpy(copied, entry.path, abi::MINIOS_ABI_FILE_PATH_BYTES - 1);
-        copied[abi::MINIOS_ABI_FILE_PATH_BYTES - 1] = '\0';
-        auto& item = this->items_[this->count_++];
-        item.path = copied;
-        item.peer_group = entry.peer_group;
-        item.sb = entry.sb;
-        item.root = entry.root;
+        this->items_[this->count_++].peer_group = entry.peer_group;
         return true;
     }
 
@@ -2303,12 +2353,16 @@ private:
 
 void clear_mount_point(MountPoint& entry) {
     entry.path[0] = '\0';
+    memset(entry.fs_root, 0, sizeof(entry.fs_root));
+    entry.fs_root[0] = '/';
     entry.sb = nullptr;
     entry.mountpoint_dentry = nullptr;
     entry.root = nullptr;
     entry.peer_group = 0;
     entry.master_group = 0;
-    entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
+    entry.shared = false;
+    entry.unbindable = false;
+    entry.expired = false;
 }
 
 void release_mount_point(MountPoint& entry, Superblock** released, usize& released_count) {
@@ -2324,18 +2378,21 @@ void release_mount_point(MountPoint& entry, Superblock** released, usize& releas
     }
 }
 
-bool add_mount_entry_locked(MountTable& table, const char* path, Superblock* sb, Dentry* root,
-                            Dentry* mountpoint_dentry, u8 propagation, u32 peer_group, u32 master_group) {
+u32 allocate_peer_group();
+
+bool add_mount_entry_locked(MountTable& table, const char* path, const char* fs_root, Superblock* sb, Dentry* root,
+                            Dentry* mountpoint_dentry, bool shared, u32 peer_group, u32 master_group,
+                            bool unbindable = false) {
     if (!sb || !root) {
         return false;
     }
-    if (!mountpoint_dentry) {
+    if (!mountpoint_dentry || !valid_path(fs_root)) {
         return false;
     }
     if (table.count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
         return false;
     }
-    if (strlen(path) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+    if (strlen(path) >= abi::MINIOS_ABI_FILE_PATH_BYTES || strlen(fs_root) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
         return false;
     }
     if (mount_table_has_path_locked(table, path)) {
@@ -2343,12 +2400,17 @@ bool add_mount_entry_locked(MountTable& table, const char* path, Superblock* sb,
     }
     auto& entry = table.entries[table.count];
     strncpy(entry.path, path, sizeof(entry.path) - 1);
+    entry.path[sizeof(entry.path) - 1] = '\0';
+    strncpy(entry.fs_root, fs_root, sizeof(entry.fs_root) - 1);
+    entry.fs_root[sizeof(entry.fs_root) - 1] = '\0';
     entry.sb = sb;
     entry.root = root;
     entry.mountpoint_dentry = mountpoint_dentry;
-    entry.peer_group = peer_group;
+    entry.peer_group = peer_group ? peer_group : allocate_peer_group();
     entry.master_group = master_group;
-    entry.propagation = propagation;
+    entry.shared = shared;
+    entry.unbindable = unbindable;
+    entry.expired = false;
     if (root != sb->root) {
         pin_mount_root(root);
     }
@@ -2408,181 +2470,369 @@ u32 allocate_peer_group() {
 }
 
 struct MountPropagationSnapshot {
-    u8 propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
     u32 peer_group = 0;
     u32 master_group = 0;
+    bool shared = false;
+    bool unbindable = false;
     Superblock* sb = nullptr;
     Dentry* root = nullptr;
 };
 
 bool capture_parent_propagation_locked(MountTable& table, const char* target_path, MountPropagationSnapshot& snapshot,
-                                       PathText& parent_path) {
+                                       PathText& parent_path, PathText& target_fs) {
+    parent_path.reset_root();
+    target_fs.reset_root();
     auto* const parent = find_containing_mount_locked(table, target_path);
     if (!parent) {
         return true;
     }
-    snapshot.propagation = parent->propagation;
     snapshot.peer_group = parent->peer_group;
     snapshot.master_group = parent->master_group;
+    snapshot.shared = parent->shared;
+    snapshot.unbindable = parent->unbindable;
     snapshot.sb = parent->sb;
     snapshot.root = parent->root;
-    if (parent->propagation != MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
-        return true;
+    if (!parent_path.assign(parent->path)) {
+        return false;
     }
-    if (!parent->peer_group) {
-        return true;
-    }
-    return parent_path.assign(parent->path);
+    return mount_resolve_fs_path(parent->path, parent->fs_root, target_path, target_fs);
 }
 
-void prepare_new_mount_propagation(const MountPropagationSnapshot& parent, u8& propagation, u32& peer_group,
-                                   u32& master_group) {
-    if (parent.propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED && parent.peer_group != 0) {
-        propagation = MINIOS_FS_MOUNT_PROPAGATION_SHARED;
-        peer_group = allocate_peer_group();
-        master_group = 0;
-        return;
-    }
-    propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
-    peer_group = 0;
+void prepare_new_mount_propagation(const MountPropagationSnapshot& parent, bool& shared, u32& peer_group,
+                                   u32& master_group, bool& unbindable) {
+    shared = parent.shared;
+    peer_group = allocate_peer_group();
     master_group = 0;
+    unbindable = false;
 }
 
-void propagate_new_mount(MountTable* origin, const char* target, Superblock* sb, Dentry* root,
-                         Dentry* mountpoint_dentry, const MountPropagationSnapshot& parent, const char* parent_path,
-                         u32 new_group) {
-    if (parent.propagation != MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
+void prepare_bind_mount_propagation(const MountPropagationSnapshot& source, const MountPropagationSnapshot& parent,
+                                    bool& shared, u32& peer_group, u32& master_group, bool& unbindable) {
+    unbindable = false;
+    if (parent.shared) {
+        shared = true;
+        if (source.shared && source.peer_group) {
+            peer_group = source.peer_group;
+        } else {
+            peer_group = allocate_peer_group();
+        }
+        master_group = source.master_group;
         return;
     }
-    if (!parent.peer_group || !parent.sb) {
+    shared = source.shared;
+    master_group = source.master_group;
+    if (source.shared && source.peer_group) {
+        peer_group = source.peer_group;
+    } else {
+        peer_group = allocate_peer_group();
+    }
+}
+
+bool map_propagated_path(const MountPoint& receiver, const char* target_fs, PathText& out) {
+    const char* suffix = nullptr;
+    if (!mount_path_suffix(target_fs, receiver.fs_root, suffix)) {
+        return false;
+    }
+    if (!out.from_parts(receiver.path, suffix)) {
+        return false;
+    }
+    return strcmp(out.data(), receiver.path) != 0;
+}
+
+void add_propagated_mount_locked(MountTable& table, const MountPoint& receiver, const char* target_fs,
+                                 const char* child_fs_root, Superblock* child_sb, Dentry* child_root,
+                                 Dentry* child_mountpoint, bool child_shared, u32 child_group, u32 child_master) {
+    PathText destination;
+    if (!map_propagated_path(receiver, target_fs, destination)) {
         return;
     }
-    if (!parent.root) {
-        return;
+    (void)add_mount_entry_locked(table, destination.data(), child_fs_root, child_sb, child_root, child_mountpoint,
+                                 child_shared, child_group, child_master);
+}
+
+struct PropagationGroupSet {
+    u32 groups[MINIOS_FS_MOUNT_PROPAGATION_GROUP_LIMIT]{};
+    usize count = 0;
+
+    bool contains(u32 group) const {
+        for (usize i = 0; i < this->count; ++i) {
+            if (this->groups[i] == group) {
+                return true;
+            }
+        }
+        return false;
     }
-    sync::IrqLockGuard registry(g_mount_registry_lock);
+    bool add(u32 group) {
+        if (!group || this->contains(group)) {
+            return true;
+        }
+        if (this->count >= MINIOS_FS_MOUNT_PROPAGATION_GROUP_LIMIT) {
+            return false;
+        }
+        this->groups[this->count++] = group;
+        return true;
+    }
+};
+
+struct PropagationLevel {
+    u32 source_group = 0;
+    u32 child_group = 0;
+    u32 child_master = 0;
+};
+
+void discover_propagation_slave_levels_locked(u32 source_group, u32 source_child_group, Superblock* sb,
+                                              PropagationLevel* levels, usize& level_count,
+                                              PropagationGroupSet& visited) {
     for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
         auto* const table = lib::container_of(link, &MountTable::registry_link);
-        if (table == origin || !table->registered) {
+        if (!table->registered) {
             continue;
         }
         sync::IrqLockGuard guard(table->lock);
-        bool matched = false;
-        u8 propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
-        u32 peer_group = 0;
-        u32 master_group = 0;
-        for (usize i = 0; i < table->count; ++i) {
+        const auto count = table->count;
+        for (usize i = 0; i < count; ++i) {
             const auto& entry = table->entries[i];
-            if (entry.sb != parent.sb || entry.root != parent.root) {
+            if (entry.master_group != source_group || entry.sb != sb) {
                 continue;
             }
-            if (strcmp(entry.path, parent_path) != 0) {
+            if (visited.contains(entry.peer_group)) {
                 continue;
             }
-            if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED && entry.peer_group == parent.peer_group) {
-                matched = true;
-                propagation = MINIOS_FS_MOUNT_PROPAGATION_SHARED;
-                peer_group = new_group;
-                master_group = 0;
-                break;
+            if (visited.count >= MINIOS_FS_MOUNT_PROPAGATION_GROUP_LIMIT) {
+                return;
             }
-            if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SLAVE && entry.master_group == parent.peer_group) {
-                matched = true;
-                propagation = MINIOS_FS_MOUNT_PROPAGATION_SLAVE;
-                peer_group = 0;
-                master_group = new_group;
-                break;
+            if (level_count >= MINIOS_FS_MOUNT_PROPAGATION_LEVEL_LIMIT) {
+                return;
             }
+            visited.groups[visited.count++] = entry.peer_group;
+            levels[level_count].source_group = entry.peer_group;
+            levels[level_count].child_group = allocate_peer_group();
+            levels[level_count].child_master = source_child_group;
+            ++level_count;
         }
-        if (!matched) {
-            continue;
-        }
-        (void)add_mount_entry_locked(*table, target, sb, root, mountpoint_dentry, propagation, peer_group,
-                                     master_group);
     }
 }
 
-void propagate_unmount(MountTable* origin, const RemovedMountInfo& info) {
-    if (!info.peer_group || !info.path) {
+void propagate_new_mount(MountTable* origin, const char* parent_path, const char* target_fs, Superblock* child_sb,
+                         Dentry* child_root, const char* child_fs_root, Dentry* child_mountpoint,
+                         const MountPropagationSnapshot& parent, bool child_shared, u32 child_group, u32 child_master) {
+    if (!parent.shared || !parent.peer_group) {
+        return;
+    }
+    if (!parent.sb) {
         return;
     }
     sync::IrqLockGuard registry(g_mount_registry_lock);
     for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
         auto* const table = lib::container_of(link, &MountTable::registry_link);
-        if (table == origin || !table->registered) {
+        if (!table->registered) {
             continue;
         }
-        Superblock* released[MINIOS_FS_VFS_MOUNT_LIMIT]{};
-        usize released_count = 0;
-        {
+        sync::IrqLockGuard guard(table->lock);
+        const auto count = table->count;
+        for (usize i = 0; i < count; ++i) {
+            const auto& entry = table->entries[i];
+            if (!entry.shared) {
+                continue;
+            }
+            if (entry.peer_group != parent.peer_group || entry.sb != parent.sb) {
+                continue;
+            }
+            if (table == origin && strcmp(entry.path, parent_path) == 0) {
+                continue;
+            }
+            add_propagated_mount_locked(*table, entry, target_fs, child_fs_root, child_sb, child_root, child_mountpoint,
+                                        child_shared, child_group, child_master);
+        }
+    }
+    PropagationLevel levels[MINIOS_FS_MOUNT_PROPAGATION_LEVEL_LIMIT]{};
+    usize level_count = 0;
+    PropagationGroupSet visited;
+    (void)visited.add(parent.peer_group);
+    discover_propagation_slave_levels_locked(parent.peer_group, child_group, parent.sb, levels, level_count, visited);
+    for (usize level_index = 0; level_index < level_count; ++level_index) {
+        const auto level = levels[level_index];
+        for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
+            auto* const table = lib::container_of(link, &MountTable::registry_link);
+            if (!table->registered) {
+                continue;
+            }
             sync::IrqLockGuard guard(table->lock);
-            for (usize i = 0; i < table->count;) {
-                auto& entry = table->entries[i];
-                bool matched = false;
-                if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
-                    matched = entry.peer_group == info.peer_group;
-                } else if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SLAVE) {
-                    matched = entry.master_group == info.peer_group;
-                }
-                if (!matched) {
-                    ++i;
+            const auto count = table->count;
+            for (usize i = 0; i < count; ++i) {
+                const auto& entry = table->entries[i];
+                if (entry.peer_group != level.source_group || entry.sb != parent.sb) {
                     continue;
                 }
-                if (entry.sb != info.sb || entry.root != info.root) {
-                    ++i;
-                    continue;
-                }
-                if (strcmp(entry.path, info.path) != 0) {
-                    ++i;
-                    continue;
-                }
-                release_mount_point(entry, released, released_count);
-                for (usize j = i + 1; j < table->count; ++j) {
-                    memcpy(&table->entries[j - 1], &table->entries[j], sizeof(MountPoint));
-                }
-                --table->count;
-                clear_mount_point(table->entries[table->count]);
+                add_propagated_mount_locked(*table, entry, target_fs, child_fs_root, child_sb, child_root,
+                                            child_mountpoint, entry.shared, level.child_group, level.child_master);
             }
         }
-        for (usize i = 0; i < released_count; ++i) {
-            queue_mount_for_release(released[i]);
+        discover_propagation_slave_levels_locked(level.source_group, level.child_group, parent.sb, levels, level_count,
+                                                 visited);
+    }
+}
+
+void remove_propagated_groups_locked(u32 root_group) {
+    if (!root_group) {
+        return;
+    }
+    PropagationGroupSet queue;
+    queue.add(root_group);
+    usize head = 0;
+    while (head < queue.count) {
+        const auto group = queue.groups[head++];
+        for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
+            auto* const table = lib::container_of(link, &MountTable::registry_link);
+            if (!table->registered) {
+                continue;
+            }
+            Superblock* released[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+            usize released_count = 0;
+            {
+                sync::IrqLockGuard guard(table->lock);
+                for (usize i = 0; i < table->count;) {
+                    auto& entry = table->entries[i];
+                    bool remove = entry.peer_group == group;
+                    if (entry.master_group == group) {
+                        (void)queue.add(entry.peer_group);
+                        remove = true;
+                    }
+                    if (!remove) {
+                        ++i;
+                        continue;
+                    }
+                    release_mount_point(entry, released, released_count);
+                    for (usize j = i + 1; j < table->count; ++j) {
+                        memcpy(&table->entries[j - 1], &table->entries[j], sizeof(MountPoint));
+                    }
+                    --table->count;
+                    clear_mount_point(table->entries[table->count]);
+                }
+            }
+            for (usize i = 0; i < released_count; ++i) {
+                queue_mount_for_release(released[i]);
+            }
         }
     }
 }
 
-void apply_propagation_change(MountPoint& entry, u8 requested) {
-    if (requested == MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
-        if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
+void propagate_unmount(const RemovedMountInfo& info) {
+    if (!info.peer_group) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_mount_registry_lock);
+    remove_propagated_groups_locked(info.peer_group);
+}
+
+void remember_propagation_group(u32 group, u32* groups, usize& count) {
+    if (!group) {
+        return;
+    }
+    for (usize i = 0; i < count; ++i) {
+        if (groups[i] == group) {
             return;
         }
-        entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_SHARED;
+    }
+    if (count < MINIOS_FS_VFS_MOUNT_LIMIT) {
+        groups[count++] = group;
+    }
+}
+
+void cleanup_dead_master_groups_locked(const u32* old_groups, usize old_count) {
+    if (!old_count) {
+        return;
+    }
+    bool alive[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
+        auto* const table = lib::container_of(link, &MountTable::registry_link);
+        if (!table->registered) {
+            continue;
+        }
+        sync::IrqLockGuard guard(table->lock);
+        for (usize i = 0; i < table->count; ++i) {
+            const auto& entry = table->entries[i];
+            if (!entry.shared) {
+                continue;
+            }
+            for (usize g = 0; g < old_count; ++g) {
+                if (entry.peer_group == old_groups[g]) {
+                    alive[g] = true;
+                }
+            }
+        }
+    }
+    for (auto* link = g_mount_tables.next; link != &g_mount_tables; link = link->next) {
+        auto* const table = lib::container_of(link, &MountTable::registry_link);
+        if (!table->registered) {
+            continue;
+        }
+        sync::IrqLockGuard guard(table->lock);
+        for (usize i = 0; i < table->count; ++i) {
+            auto& entry = table->entries[i];
+            if (!entry.master_group) {
+                continue;
+            }
+            for (usize g = 0; g < old_count; ++g) {
+                if (!alive[g] && entry.master_group == old_groups[g]) {
+                    entry.master_group = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void apply_propagation_change(MountPoint& entry, u8 requested, u32* old_groups, usize& old_group_count) {
+    if (requested == MINIOS_FS_MOUNT_PROPAGATION_SHARED) {
+        if (entry.shared) {
+            entry.unbindable = false;
+            return;
+        }
+        entry.unbindable = false;
+        entry.shared = true;
         entry.peer_group = allocate_peer_group();
-        entry.master_group = 0;
         return;
     }
     if (requested == MINIOS_FS_MOUNT_PROPAGATION_SLAVE) {
-        if (entry.propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED && entry.peer_group) {
-            entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_SLAVE;
-            entry.master_group = entry.peer_group;
-            entry.peer_group = 0;
+        if (!entry.shared) {
             return;
         }
-        if (entry.propagation != MINIOS_FS_MOUNT_PROPAGATION_SLAVE) {
-            entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
-            entry.peer_group = 0;
-            entry.master_group = 0;
+        const auto old_group = entry.peer_group;
+        remember_propagation_group(old_group, old_groups, old_group_count);
+        entry.shared = false;
+        entry.peer_group = allocate_peer_group();
+        if (!entry.master_group) {
+            entry.master_group = old_group;
         }
+        entry.unbindable = false;
         return;
     }
     if (requested == MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE) {
-        entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE;
-        entry.peer_group = 0;
+        if (entry.unbindable) {
+            return;
+        }
+        if (entry.shared) {
+            remember_propagation_group(entry.peer_group, old_groups, old_group_count);
+        }
+        entry.shared = false;
         entry.master_group = 0;
+        entry.unbindable = true;
+        entry.peer_group = allocate_peer_group();
         return;
     }
-    entry.propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
-    entry.peer_group = 0;
+    if (!entry.shared && !entry.unbindable) {
+        if (!entry.master_group) {
+            return;
+        }
+    }
+    if (entry.shared) {
+        remember_propagation_group(entry.peer_group, old_groups, old_group_count);
+    }
+    entry.shared = false;
     entry.master_group = 0;
+    entry.unbindable = false;
+    entry.peer_group = allocate_peer_group();
 }
 
 FileError resolve_existing_mount_path(const char* path, PathText& canonical) {
@@ -2641,20 +2891,28 @@ FileError change_mount_propagation(const char* target, u64 flags) {
         return resolved;
     }
     auto* const table = current_mount_table();
-    sync::IrqLockGuard guard(table->lock);
-    const auto index = find_exact_mount_locked(*table, canonical.data());
-    if (index == MINIOS_FS_VFS_MOUNT_LIMIT) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (!recursive) {
-        apply_propagation_change(table->entries[index], requested);
-        return MINIOS_FS_ERROR_NONE_CODE;
-    }
-    for (usize i = 0; i < table->count; ++i) {
-        auto& entry = table->entries[i];
-        if (mount_path_in_subtree(entry.path, canonical.data())) {
-            apply_propagation_change(entry, requested);
+    u32 old_groups[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    usize old_group_count = 0;
+    {
+        sync::IrqLockGuard registry(g_mount_registry_lock);
+        {
+            sync::IrqLockGuard guard(table->lock);
+            const auto index = find_exact_mount_locked(*table, canonical.data());
+            if (index == MINIOS_FS_VFS_MOUNT_LIMIT) {
+                return MINIOS_FS_ERROR_INVALID_CODE;
+            }
+            if (!recursive) {
+                apply_propagation_change(table->entries[index], requested, old_groups, old_group_count);
+            } else {
+                for (usize i = 0; i < table->count; ++i) {
+                    auto& entry = table->entries[i];
+                    if (mount_path_in_subtree(entry.path, canonical.data())) {
+                        apply_propagation_change(entry, requested, old_groups, old_group_count);
+                    }
+                }
+            }
         }
+        cleanup_dead_master_groups_locked(old_groups, old_group_count);
     }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
@@ -2727,8 +2985,17 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
     }
     auto* const table = current_mount_table();
     MountPropagationSnapshot parent;
-    PathText parent_path;
-    u8 propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
+    auto* const propagation_paths = new MountPropagationPaths();
+    lib::ScopedOwner<MountPropagationPaths> paths_owner(propagation_paths);
+    if (!propagation_paths) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    auto& parent_path = propagation_paths->parent;
+    auto& target_fs = propagation_paths->target_fs;
+    auto& source_fs = propagation_paths->source_fs;
+    MountPropagationSnapshot source_props;
+    bool shared = false;
+    bool unbindable = false;
     u32 peer_group = 0;
     u32 master_group = 0;
     char* const mapped_path = recursive ? new char[abi::MINIOS_ABI_FILE_PATH_BYTES] : nullptr;
@@ -2741,14 +3008,27 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
         if (mount_table_has_path_locked(*table, target_path.data())) {
             return MINIOS_FS_ERROR_BUSY_CODE;
         }
-        if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path)) {
+        if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path, target_fs)) {
             return MINIOS_FS_ERROR_MEMORY_CODE;
         }
         auto* const containing = find_containing_mount_locked(*table, source_base.data());
-        if (containing && containing->propagation == MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE) {
-            return MINIOS_FS_ERROR_INVALID_CODE;
+        if (containing) {
+            if (containing->unbindable) {
+                return MINIOS_FS_ERROR_INVALID_CODE;
+            }
+            source_props.peer_group = containing->peer_group;
+            source_props.master_group = containing->master_group;
+            source_props.shared = containing->shared;
+            source_props.unbindable = containing->unbindable;
+            source_props.sb = containing->sb;
+            source_props.root = containing->root;
+            if (!mount_resolve_fs_path(containing->path, containing->fs_root, source_base.data(), source_fs)) {
+                return MINIOS_FS_ERROR_MEMORY_CODE;
+            }
+        } else {
+            source_fs.reset_root();
         }
-        prepare_new_mount_propagation(parent, propagation, peer_group, master_group);
+        prepare_bind_mount_propagation(source_props, parent, shared, peer_group, master_group, unbindable);
         usize needed = 1;
         if (recursive) {
             const auto source_length = source_base.length();
@@ -2776,8 +3056,8 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
         if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
             return MINIOS_FS_ERROR_FULL_CODE;
         }
-        if (!add_mount_entry_locked(*table, target_path.data(), sb, source_dentry.get(), target_dentry.get(),
-                                    propagation, peer_group, master_group)) {
+        if (!add_mount_entry_locked(*table, target_path.data(), source_fs.data(), sb, source_dentry.get(),
+                                    target_dentry.get(), shared, peer_group, master_group, unbindable)) {
             return MINIOS_FS_ERROR_BUSY_CODE;
         }
         if (recursive) {
@@ -2792,14 +3072,17 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
                 const auto suffix_length = strlen(entry.path) - source_length;
                 memcpy(mapped_path, target_path.data(), target_length);
                 memcpy(mapped_path + target_length, entry.path + source_length, suffix_length + 1);
-                (void)add_mount_entry_locked(*table, mapped_path, entry.sb, entry.root, entry.mountpoint_dentry,
-                                             entry.propagation, entry.peer_group, entry.master_group);
+                const auto copy_group = entry.shared ? entry.peer_group : allocate_peer_group();
+                (void)add_mount_entry_locked(*table, mapped_path, entry.fs_root, entry.sb, entry.root,
+                                             entry.mountpoint_dentry, entry.shared, copy_group, entry.master_group,
+                                             entry.unbindable);
             }
         }
     }
-    const auto new_group = propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED ? peer_group : 0;
-    propagate_new_mount(table, target_path.data(), sb, source_dentry.get(), target_dentry.get(), parent,
-                        parent_path.data(), new_group);
+    if (parent.shared) {
+        propagate_new_mount(table, parent_path.data(), target_fs.data(), sb, source_dentry.get(), source_fs.data(),
+                            target_dentry.get(), parent, shared, peer_group, master_group);
+    }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -2877,10 +3160,6 @@ FileError move_mount(const char* source, const char* target, u64 flags) {
             continue;
         }
         const auto is_source_root = strcmp(entry.path, source_path.data()) == 0;
-        if (entry.propagation != MINIOS_FS_MOUNT_PROPAGATION_PRIVATE &&
-            entry.propagation != MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE) {
-            return MINIOS_FS_ERROR_INVALID_CODE;
-        }
         const auto suffix_length = strlen(entry.path) - source_length;
         if (target_length + suffix_length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
             return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
@@ -2987,8 +3266,15 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     }
     auto* const table = current_mount_table();
     MountPropagationSnapshot parent;
-    PathText parent_path;
-    u8 propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
+    auto* const propagation_paths = new MountPropagationPaths();
+    lib::ScopedOwner<MountPropagationPaths> paths_owner(propagation_paths);
+    if (!propagation_paths) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    auto& parent_path = propagation_paths->parent;
+    auto& target_fs = propagation_paths->target_fs;
+    bool shared = false;
+    bool unbindable = false;
     u32 peer_group = 0;
     u32 master_group = 0;
     {
@@ -2999,10 +3285,10 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
         if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
             return MINIOS_FS_ERROR_FULL_CODE;
         }
-        if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path)) {
+        if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path, target_fs)) {
             return MINIOS_FS_ERROR_MEMORY_CODE;
         }
-        prepare_new_mount_propagation(parent, propagation, peer_group, master_group);
+        prepare_new_mount_propagation(parent, shared, peer_group, master_group, unbindable);
     }
     auto* const sb = create_tmpfs();
     if (!sb) {
@@ -3014,16 +3300,52 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     bool added = false;
     {
         sync::IrqLockGuard guard(table->lock);
-        added = add_mount_entry_locked(*table, target_path.data(), sb, sb->root, mp.get(), propagation, peer_group,
-                                       master_group);
+        added = add_mount_entry_locked(*table, target_path.data(), "/", sb, sb->root, mp.get(), shared, peer_group,
+                                       master_group, unbindable);
     }
     if (!added) {
         release_private_tree(sb);
         return MINIOS_FS_ERROR_BUSY_CODE;
     }
-    const auto new_group = propagation == MINIOS_FS_MOUNT_PROPAGATION_SHARED ? peer_group : 0;
-    propagate_new_mount(table, target_path.data(), sb, sb->root, mp.get(), parent, parent_path.data(), new_group);
+    if (parent.shared) {
+        propagate_new_mount(table, parent_path.data(), target_fs.data(), sb, sb->root, "/", mp.get(), parent, shared,
+                            peer_group, master_group);
+    }
     return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+struct CwdMountSearch {
+    const MountTable* table = nullptr;
+    const char* target = nullptr;
+    bool busy = false;
+};
+
+void find_cwd_mount_user(sched::Task* task, void* raw) {
+    auto& search = *static_cast<CwdMountSearch*>(raw);
+    if (!task || search.busy) {
+        return;
+    }
+    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return;
+    }
+    const auto* const process = task->process;
+    if (!process) {
+        return;
+    }
+    const auto* const table =
+        task->mnt_ns && task->mnt_ns->mount_table ? task->mnt_ns->mount_table : &g_root_mount_table;
+    if (table != search.table) {
+        return;
+    }
+    if (mount_path_in_subtree(process->cwd, search.target)) {
+        search.busy = true;
+    }
+}
+
+bool mount_in_use_by_cwd(const MountTable* table, const char* target) {
+    CwdMountSearch search{table, target, false};
+    sched::for_each_task(find_cwd_mount_user, &search);
+    return search.busy;
 }
 
 }  // namespace
@@ -3033,7 +3355,12 @@ FileError unmount_filesystem(const char* target, u32 flags) {
     if (!target || !valid_path(target)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if ((flags & ~MINIOS_FS_UMOUNT_DETACH_FLAG) != 0) {
+    const auto expire = (flags & MINIOS_FS_UMOUNT_EXPIRE_FLAG) != 0;
+    if (expire && (flags & (MINIOS_FS_UMOUNT_FORCE_FLAG | MINIOS_FS_UMOUNT_DETACH_FLAG)) != 0) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto allowed = MINIOS_FS_UMOUNT_FORCE_FLAG | MINIOS_FS_UMOUNT_DETACH_FLAG | MINIOS_FS_UMOUNT_EXPIRE_FLAG;
+    if ((flags & ~allowed) != 0) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     const auto detach = (flags & MINIOS_FS_UMOUNT_DETACH_FLAG) != 0;
@@ -3049,6 +3376,7 @@ FileError unmount_filesystem(const char* target, u32 flags) {
         return resolved;
     }
     auto* const table = current_mount_table();
+    const auto cwd_busy = !detach && mount_in_use_by_cwd(table, canonical.data());
     Superblock* released[MINIOS_FS_VFS_MOUNT_LIMIT]{};
     usize released_count = 0;
     RemovedMountBatch removed;
@@ -3062,16 +3390,26 @@ FileError unmount_filesystem(const char* target, u32 flags) {
             return MINIOS_FS_ERROR_BUSY_CODE;
         }
         if (!detach) {
+            bool busy = cwd_busy;
             for (usize i = 0; i < table->count; ++i) {
                 if (i == index) {
                     continue;
                 }
                 if (mount_path_is_descendant(table->entries[i].path, canonical.data())) {
-                    return MINIOS_FS_ERROR_BUSY_CODE;
+                    busy = true;
+                    break;
                 }
             }
             if (table->entries[index].sb->active_users.load() != 0) {
+                busy = true;
+            }
+            if (busy) {
+                table->entries[index].expired = false;
                 return MINIOS_FS_ERROR_BUSY_CODE;
+            }
+            if (expire && !table->entries[index].expired) {
+                table->entries[index].expired = true;
+                return MINIOS_FS_ERROR_AGAIN_CODE;
             }
             if (!removed.add(table->entries[index])) {
                 return MINIOS_FS_ERROR_MEMORY_CODE;
@@ -3110,7 +3448,7 @@ FileError unmount_filesystem(const char* target, u32 flags) {
         }
     }
     for (usize i = 0; i < removed.count(); ++i) {
-        propagate_unmount(table, removed[i]);
+        propagate_unmount(removed[i]);
     }
     for (usize i = 0; i < released_count; ++i) {
         queue_mount_for_release(released[i]);
@@ -3159,6 +3497,9 @@ MountTable* clone_mount_table(MountTable* source) {
         table->count = from->count;
         for (usize i = 0; i < from->count; ++i) {
             memcpy(&table->entries[i], &from->entries[i], sizeof(MountPoint));
+            if (!table->entries[i].shared) {
+                table->entries[i].peer_group = allocate_peer_group();
+            }
             retain_mount_sb(table->entries[i].sb);
             if (table->entries[i].root && table->entries[i].root != table->entries[i].sb->root) {
                 pin_mount_root(table->entries[i].root);
@@ -3183,12 +3524,15 @@ MountTable* create_private_mount_table(Dentry* root) {
         return nullptr;
     }
     strncpy(table->entries[0].path, "/", sizeof(table->entries[0].path) - 1);
+    strncpy(table->entries[0].fs_root, "/", sizeof(table->entries[0].fs_root) - 1);
     table->entries[0].sb = sb;
     table->entries[0].root = root;
     table->entries[0].mountpoint_dentry = root;
-    table->entries[0].peer_group = 0;
+    table->entries[0].peer_group = allocate_peer_group();
     table->entries[0].master_group = 0;
-    table->entries[0].propagation = MINIOS_FS_MOUNT_PROPAGATION_PRIVATE;
+    table->entries[0].shared = false;
+    table->entries[0].unbindable = false;
+    table->entries[0].expired = false;
     table->count = 1;
     retain_mount_sb(sb);
     sync::IrqLockGuard registry(g_mount_registry_lock);
@@ -3242,7 +3586,7 @@ bool mount(const char* mountpoint, Superblock* sb) {
         }
         sync::IrqLockGuard guard(table->lock);
         mark_mount_root(sb->root);
-        if (!add_mount_entry_locked(*table, "/", sb, sb->root, sb->root, MINIOS_FS_MOUNT_PROPAGATION_PRIVATE, 0, 0)) {
+        if (!add_mount_entry_locked(*table, "/", "/", sb, sb->root, sb->root, false, 0, 0)) {
             return false;
         }
         g_root_dentry = sb->root;
@@ -3264,8 +3608,7 @@ bool mount(const char* mountpoint, Superblock* sb) {
         }
         mark_mount_root(sb->root);
         sb->root->parent = mp->parent;
-        if (!add_mount_entry_locked(*table, mountpoint, sb, sb->root, mp.get(), MINIOS_FS_MOUNT_PROPAGATION_PRIVATE, 0,
-                                    0)) {
+        if (!add_mount_entry_locked(*table, mountpoint, "/", sb, sb->root, mp.get(), false, 0, 0)) {
             return false;
         }
     }
@@ -4414,10 +4757,9 @@ bool get_dentry_path(const Dentry* entry, char* out, usize capacity) {
                 matched = true;
                 break;
             }
-            if (!matched) {
-                return false;
+            if (matched) {
+                break;
             }
-            break;
         }
         const auto length = strlen(cursor->name);
         if (length + 1 > position) {

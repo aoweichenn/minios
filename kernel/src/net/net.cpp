@@ -26,6 +26,18 @@ constexpr u8 MINIOS_NET_IPV6_EXT_ROUTING = 43;
 constexpr u8 MINIOS_NET_IPV6_EXT_FRAGMENT = 44;
 constexpr u8 MINIOS_NET_IPV6_EXT_DESTINATION = 60;
 constexpr u8 MINIOS_NET_IPV6_EXT_HEADER_LIMIT = 8;
+constexpr usize MINIOS_NET_IPV6_EXT_HEADER_BYTES = 8;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES = 8;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_SLOTS = 4;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES = 1600;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_BITMAP_BYTES = (MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES + 7) / 8;
+constexpr u32 MINIOS_NET_IPV6_FRAGMENT_TIMEOUT_SECONDS = 10;
+constexpr u16 MINIOS_NET_IPV6_FRAGMENT_MORE_MASK = 0x0001;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_OFFSET_SHIFT = 3;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_ALIGN_BYTES = 8;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_ID_SHIFT = 24;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_ID_BYTE_SHIFT = 16;
+constexpr usize MINIOS_NET_IPV6_FRAGMENT_ID_BYTE2_SHIFT = 8;
 constexpr u8 MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT = 64;
 constexpr u8 MINIOS_NET_IPV6_NDP_HOP_LIMIT = 255;
 constexpr u8 MINIOS_NET_IPV6_ICMP_NEIGHBOR_SOLICITATION = 135;
@@ -152,6 +164,22 @@ Ipv6PrefixEntry g_ipv6_prefixes[MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
 Ipv6RouterEntry g_ipv6_routers[MINIOS_NET_IPV6_ROUTER_ENTRIES];
 usize g_ipv6_prefix_cursor = 0;
 usize g_ipv6_router_cursor = 0;
+struct Ipv6FragmentSlot {
+    bool active = false;
+    u8 src[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u32 id = 0;
+    u8 next_header = 0;
+    u16 total_length = 0;
+    u16 received = 0;
+    u64 expires_tick = 0;
+    u8 data[MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES]{};
+    u8 covered[MINIOS_NET_IPV6_FRAGMENT_BITMAP_BYTES]{};
+};
+static_assert(MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES <= SkBuff::MINIOS_NET_SKB_STORAGE_BYTES,
+              "IPv6 reassembly must fit in one SkBuff");
+Ipv6FragmentSlot g_ipv6_fragments[MINIOS_NET_IPV6_FRAGMENT_SLOTS];
+usize g_ipv6_fragment_cursor = 0;
 u64 g_ipv6_rs_last_tick = 0;
 u32 g_ipv6_rs_attempts = 0;
 u8 g_local_mac[6]{};
@@ -790,31 +818,190 @@ bool ipv6_extension_header(u8 next_header) {
     return next_header == MINIOS_NET_IPV6_EXT_FRAGMENT || next_header == MINIOS_NET_IPV6_EXT_DESTINATION;
 }
 
-bool ipv6_skip_extension_headers(SkBuff* skb, u8& next_header) {
+u16 ipv6_fragment_field(const u8* header) {
+    return static_cast<u16>((static_cast<u16>(header[2]) << 8) | header[3]);
+}
+
+u32 ipv6_fragment_id(const u8* header) {
+    return (static_cast<u32>(header[4]) << MINIOS_NET_IPV6_FRAGMENT_ID_SHIFT) |
+           (static_cast<u32>(header[5]) << MINIOS_NET_IPV6_FRAGMENT_ID_BYTE_SHIFT) |
+           (static_cast<u32>(header[6]) << MINIOS_NET_IPV6_FRAGMENT_ID_BYTE2_SHIFT) | static_cast<u32>(header[7]);
+}
+
+void ipv6_expire_fragments(u64 now) {
+    for (auto& slot : g_ipv6_fragments) {
+        if (slot.active && now >= slot.expires_tick) {
+            memset(&slot, 0, sizeof(slot));
+        }
+    }
+}
+
+bool ipv6_fragment_slot_matches(const Ipv6FragmentSlot& slot, const u8 src[MINIOS_NET_IPV6_ADDR_BYTES],
+                                const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES], u32 id, u8 next_header) {
+    if (!slot.active) {
+        return false;
+    }
+    if (slot.id != id) {
+        return false;
+    }
+    if (slot.next_header != next_header) {
+        return false;
+    }
+    if (!ipv6_bytes_equal(slot.src, src)) {
+        return false;
+    }
+    return ipv6_bytes_equal(slot.dst, dst);
+}
+
+Ipv6FragmentSlot* ipv6_find_fragment_slot(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES],
+                                          const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES], u32 id, u8 next_header, u64 now) {
+    for (auto& slot : g_ipv6_fragments) {
+        if (ipv6_fragment_slot_matches(slot, src, dst, id, next_header)) {
+            slot.expires_tick = ipv6_lifetime_deadline(now, MINIOS_NET_IPV6_FRAGMENT_TIMEOUT_SECONDS);
+            return &slot;
+        }
+    }
+    Ipv6FragmentSlot* slot = nullptr;
+    for (auto& entry : g_ipv6_fragments) {
+        if (!entry.active) {
+            slot = &entry;
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &g_ipv6_fragments[g_ipv6_fragment_cursor % MINIOS_NET_IPV6_FRAGMENT_SLOTS];
+        ++g_ipv6_fragment_cursor;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->active = true;
+    memcpy(slot->src, src, MINIOS_NET_IPV6_ADDR_BYTES);
+    memcpy(slot->dst, dst, MINIOS_NET_IPV6_ADDR_BYTES);
+    slot->id = id;
+    slot->next_header = next_header;
+    slot->expires_tick = ipv6_lifetime_deadline(now, MINIOS_NET_IPV6_FRAGMENT_TIMEOUT_SECONDS);
+    return slot;
+}
+
+bool ipv6_fragment_overlaps(const Ipv6FragmentSlot& slot, usize offset, usize length) {
+    for (usize i = 0; i < length; ++i) {
+        if (slot.covered[offset + i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ipv6_fragment_tail_empty(const Ipv6FragmentSlot& slot, usize total_length) {
+    for (usize i = total_length; i < MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES; ++i) {
+        if (slot.covered[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+SkBuff* ipv6_reassemble_fragment(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES],
+                                 u32 id, u8 next_header, usize offset, bool more, const u8* payload,
+                                 usize payload_length, const SkBuff& origin) {
+    if (!payload_length) {
+        return nullptr;
+    }
+    if (offset + payload_length > MINIOS_NET_IPV6_FRAGMENT_MAX_BYTES) {
+        return nullptr;
+    }
+    if (more && payload_length % MINIOS_NET_IPV6_FRAGMENT_ALIGN_BYTES != 0) {
+        return nullptr;
+    }
+    const auto now = arch::timer::ticks();
+    ipv6_expire_fragments(now);
+    auto* slot = ipv6_find_fragment_slot(src, dst, id, next_header, now);
+    if (!slot) {
+        return nullptr;
+    }
+    const auto end = offset + payload_length;
+    if (slot->total_length != 0 && end > slot->total_length) {
+        memset(slot, 0, sizeof(*slot));
+        return nullptr;
+    }
+    if (!more) {
+        const auto inconsistent = slot->total_length != 0 && slot->total_length != end;
+        if (inconsistent || !ipv6_fragment_tail_empty(*slot, end)) {
+            memset(slot, 0, sizeof(*slot));
+            return nullptr;
+        }
+        slot->total_length = static_cast<u16>(end);
+    }
+    if (ipv6_fragment_overlaps(*slot, offset, payload_length)) {
+        memset(slot, 0, sizeof(*slot));
+        return nullptr;
+    }
+    memcpy(slot->data + offset, payload, payload_length);
+    for (usize i = 0; i < payload_length; ++i) {
+        slot->covered[offset + i] = 1;
+    }
+    slot->received = static_cast<u16>(slot->received + payload_length);
+    if (slot->total_length == 0 || slot->received != slot->total_length) {
+        return nullptr;
+    }
+    auto* const reassembled = SkBuff::alloc(0);
+    if (!reassembled) {
+        memset(slot, 0, sizeof(*slot));
+        return nullptr;
+    }
+    if (!reassembled->put_bytes(slot->data, slot->total_length)) {
+        SkBuff::free(reassembled);
+        memset(slot, 0, sizeof(*slot));
+        return nullptr;
+    }
+    reassembled->network = origin.network;
+    memcpy(reassembled->src_mac, origin.src_mac, sizeof(reassembled->src_mac));
+    memset(slot, 0, sizeof(*slot));
+    return reassembled;
+}
+
+bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MINIOS_NET_IPV6_ADDR_BYTES],
+                                  const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
     u8 count = 0;
     while (ipv6_extension_header(next_header)) {
         if (count == MINIOS_NET_IPV6_EXT_HEADER_LIMIT) {
             return false;
         }
         ++count;
-        if (skb->len() < 8) {
+        if (skb->len() < MINIOS_NET_IPV6_EXT_HEADER_BYTES) {
             return false;
         }
         const auto* const header = skb->data;
         const auto following = header[0];
         if (next_header == MINIOS_NET_IPV6_EXT_FRAGMENT) {
-            const auto fragment = static_cast<u16>((static_cast<u16>(header[2]) << 8) | header[3]);
-            if ((fragment & 0xFFF9U) != 0) {
+            if (skb->len() < MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES) {
                 return false;
             }
-            skb->pull(8);
-        } else {
-            const auto header_bytes = (static_cast<usize>(header[1]) + 1) * 8;
-            if (header_bytes > skb->len()) {
+            const auto field = ipv6_fragment_field(header);
+            const auto offset = static_cast<usize>(field >> MINIOS_NET_IPV6_FRAGMENT_OFFSET_SHIFT) *
+                                MINIOS_NET_IPV6_FRAGMENT_ALIGN_BYTES;
+            const bool more = (field & MINIOS_NET_IPV6_FRAGMENT_MORE_MASK) != 0;
+            if (!offset && !more) {
+                skb->pull(MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES);
+                next_header = following;
+                continue;
+            }
+            const auto payload_length = skb->len() - MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES;
+            auto* const reassembled =
+                ipv6_reassemble_fragment(src, dst, ipv6_fragment_id(header), following, offset, more,
+                                         header + MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES, payload_length, *skb);
+            SkBuff::free(skb);
+            skb = reassembled;
+            if (!skb) {
                 return false;
             }
-            skb->pull(header_bytes);
+            next_header = following;
+            continue;
         }
+        const auto header_bytes = (static_cast<usize>(header[1]) + 1) * MINIOS_NET_IPV6_EXT_HEADER_BYTES;
+        if (header_bytes > skb->len()) {
+            return false;
+        }
+        skb->pull(header_bytes);
         next_header = following;
     }
     return true;
@@ -843,7 +1030,7 @@ void ipv6_input(SkBuff* skb) {
     memcpy(destination, ip->dst, MINIOS_NET_IPV6_ADDR_BYTES);
     skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
     skb->pull(sizeof(Ipv6Hdr));
-    if (!ipv6_skip_extension_headers(skb, next)) {
+    if (!ipv6_parse_extension_headers(skb, next, source, destination)) {
         SkBuff::free(skb);
         return;
     }

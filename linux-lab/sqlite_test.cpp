@@ -1,15 +1,36 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <sys/wait.h>
 
 #include <sqlite3.h>
 
 namespace {
+constexpr char MINIOS_LAB_SQLITE_DB_PATH[] = "/tmp/abi/sqlite-rv64.db";
+constexpr char MINIOS_LAB_SQLITE_LOCK_PATH[] = "/tmp/abi/sqlite-lock";
+constexpr char MINIOS_LAB_SQLITE_WAL_SUFFIX[] = "-wal";
+constexpr char MINIOS_LAB_SQLITE_SHM_SUFFIX[] = "-shm";
+constexpr int32_t MINIOS_LAB_SQLITE_LOCK_START = 10;
+constexpr int32_t MINIOS_LAB_SQLITE_LOCK_LENGTH = 10;
+constexpr int32_t MINIOS_LAB_SQLITE_WRITER_COUNT = 2;
+constexpr int32_t MINIOS_LAB_SQLITE_ROWS_PER_WRITER = 12;
+constexpr int32_t MINIOS_LAB_SQLITE_TOTAL_ROWS = MINIOS_LAB_SQLITE_WRITER_COUNT * MINIOS_LAB_SQLITE_ROWS_PER_WRITER;
+
 int32_t report(const char* line) {
     const auto size = strlen(line);
     const auto n = write(STDOUT_FILENO, line, size);
     return n == static_cast<ssize_t>(size) ? 0 : 99;
+}
+
+void build_path(char* out, const char* base, const char* suffix) {
+    const auto base_length = strlen(base);
+    const auto suffix_length = strlen(suffix);
+    memcpy(out, base, base_length);
+    memcpy(out + base_length, suffix, suffix_length + 1);
 }
 
 bool exec_sql(sqlite3* db, const char* sql) {
@@ -22,51 +43,460 @@ bool exec_sql(sqlite3* db, const char* sql) {
     }
     return true;
 }
+
+int32_t exec_sql_retry(sqlite3* db, const char* sql) {
+    int32_t result = SQLITE_BUSY;
+    for (int32_t attempt = 0; attempt < 200000; ++attempt) {
+        char* error = nullptr;
+        result = sqlite3_exec(db, sql, nullptr, nullptr, &error);
+        if (error) {
+            sqlite3_free(error);
+        }
+        if (result != SQLITE_BUSY && result != SQLITE_LOCKED) {
+            return result;
+        }
+        sched_yield();
+    }
+    return result;
+}
+
+bool query_int(sqlite3* db, const char* sql, int32_t& value) {
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    const auto stepped = sqlite3_step(statement);
+    if (stepped != SQLITE_ROW) {
+        sqlite3_finalize(statement);
+        return false;
+    }
+    value = sqlite3_column_int(statement, 0);
+    sqlite3_finalize(statement);
+    return true;
+}
+
+bool query_text(sqlite3* db, const char* sql, const char* expected) {
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &statement, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    const auto stepped = sqlite3_step(statement);
+    if (stepped != SQLITE_ROW) {
+        sqlite3_finalize(statement);
+        return false;
+    }
+    const auto* const text = sqlite3_column_text(statement, 0);
+    const auto matches = text && strcmp(reinterpret_cast<const char*>(text), expected) == 0;
+    sqlite3_finalize(statement);
+    return matches;
+}
+
+bool write_all(int32_t fd, const char* data, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        const auto count = write(fd, data + done, length - done);
+        if (count <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool wait_ok(int32_t child) {
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+int32_t check_fcntl_locks() {
+    unlink(MINIOS_LAB_SQLITE_LOCK_PATH);
+    const auto fd = open(MINIOS_LAB_SQLITE_LOCK_PATH, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+        return 1;
+    }
+    char bytes[64]{};
+    if (!write_all(fd, bytes, sizeof(bytes))) {
+        close(fd);
+        return 2;
+    }
+    int32_t ready[2]{};
+    int32_t gate[2]{};
+    if (pipe(ready) != 0 || pipe(gate) != 0) {
+        close(fd);
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(fd);
+        return 4;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(gate[1]);
+        flock lock{};
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        lock.l_start = MINIOS_LAB_SQLITE_LOCK_START;
+        lock.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+        if (fcntl(fd, F_SETLK, &lock) != 0) {
+            _exit(1);
+        }
+        const char token = 'r';
+        if (!write_all(ready[1], &token, 1)) {
+            _exit(2);
+        }
+        char release = 0;
+        if (read(gate[0], &release, 1) != 1) {
+            _exit(3);
+        }
+        // 不显式解锁，进程退出时内核必须释放该记录锁。
+        _exit(0);
+    }
+    close(ready[1]);
+    close(gate[0]);
+    char token = 0;
+    if (read(ready[0], &token, 1) != 1 || token != 'r') {
+        return 5;
+    }
+    flock query{};
+    query.l_type = F_WRLCK;
+    query.l_whence = SEEK_SET;
+    query.l_start = MINIOS_LAB_SQLITE_LOCK_START + 2;
+    query.l_len = 2;
+    if (fcntl(fd, F_GETLK, &query) != 0) {
+        return 6;
+    }
+    if (query.l_type != F_WRLCK || query.l_pid != child) {
+        return 7;
+    }
+    if (query.l_whence != SEEK_SET) {
+        return 8;
+    }
+    if (query.l_start != MINIOS_LAB_SQLITE_LOCK_START || query.l_len != MINIOS_LAB_SQLITE_LOCK_LENGTH) {
+        return 8;
+    }
+    flock conflict{};
+    conflict.l_type = F_RDLCK;
+    conflict.l_whence = SEEK_SET;
+    conflict.l_start = MINIOS_LAB_SQLITE_LOCK_START;
+    conflict.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    if (fcntl(fd, F_SETLK, &conflict) != -1) {
+        return 9;
+    }
+    if (errno != EAGAIN && errno != EACCES) {
+        return 9;
+    }
+    conflict.l_type = F_WRLCK;
+    conflict.l_start = MINIOS_LAB_SQLITE_LOCK_START + MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    conflict.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    if (fcntl(fd, F_SETLK, &conflict) != 0) {
+        return 10;
+    }
+    query = {};
+    query.l_type = F_WRLCK;
+    query.l_whence = SEEK_SET;
+    query.l_start = MINIOS_LAB_SQLITE_LOCK_START;
+    query.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    if (fcntl(fd, F_GETLK, &query) != 0) {
+        return 11;
+    }
+    if (query.l_type != F_WRLCK || query.l_pid != child) {
+        return 11;
+    }
+    const char release = 'g';
+    if (!write_all(gate[1], &release, 1)) {
+        return 12;
+    }
+    close(gate[1]);
+    if (!wait_ok(child)) {
+        return 13;
+    }
+    query = {};
+    query.l_type = F_WRLCK;
+    query.l_whence = SEEK_SET;
+    query.l_start = MINIOS_LAB_SQLITE_LOCK_START;
+    query.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    if (fcntl(fd, F_GETLK, &query) != 0 || query.l_type != F_UNLCK) {
+        return 14;
+    }
+    const auto fd2 = open(MINIOS_LAB_SQLITE_LOCK_PATH, O_RDWR);
+    if (fd2 < 0) {
+        return 15;
+    }
+    conflict = {};
+    conflict.l_type = F_WRLCK;
+    conflict.l_whence = SEEK_SET;
+    conflict.l_start = MINIOS_LAB_SQLITE_LOCK_START + MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    conflict.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+    if (fcntl(fd, F_SETLK, &conflict) != 0) {
+        return 16;
+    }
+    int32_t ready2[2]{};
+    int32_t gate2[2]{};
+    if (pipe(ready2) != 0 || pipe(gate2) != 0) {
+        return 17;
+    }
+    const auto observer = fork();
+    if (observer < 0) {
+        return 18;
+    }
+    if (!observer) {
+        close(ready2[0]);
+        close(gate2[1]);
+        char ready_token = 'r';
+        if (!write_all(ready2[1], &ready_token, 1)) {
+            _exit(1);
+        }
+        char gate_token = 0;
+        if (read(gate2[0], &gate_token, 1) != 1) {
+            _exit(2);
+        }
+        flock check{};
+        check.l_type = F_WRLCK;
+        check.l_whence = SEEK_SET;
+        check.l_start = MINIOS_LAB_SQLITE_LOCK_START + MINIOS_LAB_SQLITE_LOCK_LENGTH;
+        check.l_len = MINIOS_LAB_SQLITE_LOCK_LENGTH;
+        if (fcntl(fd2, F_GETLK, &check) != 0) {
+            _exit(3);
+        }
+        _exit(check.l_type == F_UNLCK ? 0 : 4);
+    }
+    close(ready2[1]);
+    close(gate2[0]);
+    char ready_token = 0;
+    if (read(ready2[0], &ready_token, 1) != 1 || ready_token != 'r') {
+        return 19;
+    }
+    if (close(fd) != 0) {
+        return 20;
+    }
+    const char gate_token = 'g';
+    if (!write_all(gate2[1], &gate_token, 1)) {
+        return 21;
+    }
+    close(gate2[1]);
+    if (!wait_ok(observer)) {
+        return 22;
+    }
+    close(fd2);
+    unlink(MINIOS_LAB_SQLITE_LOCK_PATH);
+    return 0;
+}
+
+int32_t open_wal_database(sqlite3** db) {
+    if (sqlite3_open(MINIOS_LAB_SQLITE_DB_PATH, db) != SQLITE_OK) {
+        return 1;
+    }
+    if (exec_sql_retry(*db, "PRAGMA busy_timeout=0;") != SQLITE_OK) {
+        return 2;
+    }
+    return 0;
+}
+
+int32_t check_wal_recovery() {
+    char wal_path[128]{};
+    char shm_path[128]{};
+    build_path(wal_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_WAL_SUFFIX);
+    build_path(shm_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_SHM_SUFFIX);
+    unlink(MINIOS_LAB_SQLITE_DB_PATH);
+    unlink(wal_path);
+    unlink(shm_path);
+    sqlite3* db = nullptr;
+    if (open_wal_database(&db) != 0) {
+        return 10;
+    }
+    if (!query_text(db, "PRAGMA journal_mode=WAL;", "wal")) {
+        sqlite3_close(db);
+        return 11;
+    }
+    if (!exec_sql(db,
+                  "PRAGMA synchronous=FULL; CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);"
+                  "INSERT INTO t(name) VALUES('base');")) {
+        sqlite3_close(db);
+        return 12;
+    }
+    sqlite3_close(db);
+    db = nullptr;
+    const auto child = fork();
+    if (child < 0) {
+        return 13;
+    }
+    if (!child) {
+        sqlite3* child_db = nullptr;
+        if (open_wal_database(&child_db) != 0) {
+            _exit(1);
+        }
+        const auto inserted = exec_sql_retry(child_db,
+                                             "BEGIN IMMEDIATE;"
+                                             "INSERT INTO t(name) VALUES('wal1'),('wal2');"
+                                             "COMMIT;");
+        if (inserted != SQLITE_OK) {
+            _exit(2);
+        }
+        // 不调用 sqlite3_close，保留仅存在于 WAL 中的已提交事务。
+        _exit(0);
+    }
+    if (!wait_ok(child)) {
+        return 14;
+    }
+    if (unlink(shm_path) != 0) {
+        return 15;
+    }
+    sqlite3* recovered = nullptr;
+    if (open_wal_database(&recovered) != 0) {
+        return 16;
+    }
+    int32_t count = 0;
+    if (!query_int(recovered, "SELECT COUNT(*) FROM t;", count) || count != 3) {
+        sqlite3_close(recovered);
+        return 17;
+    }
+    if (!query_text(recovered, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(recovered);
+        return 18;
+    }
+    sqlite3_close(recovered);
+    return 0;
+}
+
+int32_t writer_child(int32_t worker) {
+    sqlite3* db = nullptr;
+    if (open_wal_database(&db) != 0) {
+        return 1;
+    }
+    sqlite3_stmt* insert = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO t(name) VALUES(?);", -1, &insert, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return 2;
+    }
+    for (int32_t row = 0; row < MINIOS_LAB_SQLITE_ROWS_PER_WRITER; ++row) {
+        if (exec_sql_retry(db, "BEGIN IMMEDIATE;") != SQLITE_OK) {
+            sqlite3_finalize(insert);
+            sqlite3_close(db);
+            return 3;
+        }
+        char name[16]{};
+        const auto worker_length = static_cast<size_t>(worker < 10 ? 1 : 2);
+        if (worker_length == 1) {
+            name[0] = static_cast<char>('0' + worker);
+        } else {
+            name[0] = static_cast<char>('0' + worker / 10);
+            name[1] = static_cast<char>('0' + worker % 10);
+        }
+        name[worker_length] = '-';
+        name[worker_length + 1] = static_cast<char>('0' + row / 10);
+        name[worker_length + 2] = static_cast<char>('0' + row % 10);
+        name[worker_length + 3] = '\0';
+        sqlite3_reset(insert);
+        sqlite3_clear_bindings(insert);
+        if (sqlite3_bind_text(insert, 1, name, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+            sqlite3_finalize(insert);
+            sqlite3_close(db);
+            return 4;
+        }
+        if (sqlite3_step(insert) != SQLITE_DONE) {
+            sqlite3_finalize(insert);
+            sqlite3_close(db);
+            return 5;
+        }
+        if (exec_sql_retry(db, "COMMIT;") != SQLITE_OK) {
+            sqlite3_finalize(insert);
+            sqlite3_close(db);
+            return 6;
+        }
+    }
+    sqlite3_finalize(insert);
+    sqlite3_close(db);
+    return 0;
+}
+
+int32_t check_wal_writers() {
+    char wal_path[128]{};
+    char shm_path[128]{};
+    build_path(wal_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_WAL_SUFFIX);
+    build_path(shm_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_SHM_SUFFIX);
+    unlink(MINIOS_LAB_SQLITE_DB_PATH);
+    unlink(wal_path);
+    unlink(shm_path);
+    sqlite3* db = nullptr;
+    if (open_wal_database(&db) != 0) {
+        return 20;
+    }
+    if (!exec_sql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES('base');")) {
+        sqlite3_close(db);
+        return 21;
+    }
+    sqlite3_close(db);
+    int32_t gate[2]{};
+    if (pipe(gate) != 0) {
+        return 22;
+    }
+    int32_t workers[MINIOS_LAB_SQLITE_WRITER_COUNT]{};
+    for (int32_t i = 0; i < MINIOS_LAB_SQLITE_WRITER_COUNT; ++i) {
+        workers[i] = fork();
+        if (workers[i] < 0) {
+            return 23;
+        }
+        if (!workers[i]) {
+            close(gate[1]);
+            char token = 0;
+            if (read(gate[0], &token, 1) != 1) {
+                _exit(3);
+            }
+            _exit(writer_child(i));
+        }
+    }
+    close(gate[0]);
+    const char release[MINIOS_LAB_SQLITE_WRITER_COUNT] = {'g', 'g'};
+    if (!write_all(gate[1], release, sizeof(release))) {
+        return 24;
+    }
+    close(gate[1]);
+    for (const auto worker : workers) {
+        if (!wait_ok(worker)) {
+            return 25;
+        }
+    }
+    sqlite3* check = nullptr;
+    if (open_wal_database(&check) != 0) {
+        return 26;
+    }
+    int32_t count = 0;
+    if (!query_int(check, "SELECT COUNT(*) FROM t;", count) || count != MINIOS_LAB_SQLITE_TOTAL_ROWS + 1) {
+        sqlite3_close(check);
+        return 27;
+    }
+    if (!query_text(check, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(check);
+        return 28;
+    }
+    sqlite3_close(check);
+    return 0;
+}
 }  // namespace
 
 int main() {
-    constexpr char MINIOS_LAB_SQLITE_DB_PATH[] = "/tmp/abi/sqlite-rv64.db";
+    const auto locks = check_fcntl_locks();
+    if (locks) {
+        return 100 + locks;
+    }
+    const auto wal = check_wal_recovery();
+    if (wal) {
+        return 200 + wal;
+    }
+    const auto writers = check_wal_writers();
+    if (writers) {
+        return 300 + writers;
+    }
     unlink(MINIOS_LAB_SQLITE_DB_PATH);
-    sqlite3* db = nullptr;
-    if (sqlite3_open(MINIOS_LAB_SQLITE_DB_PATH, &db) != SQLITE_OK) {
-        return 1;
-    }
-    const auto created = exec_sql(db,
-                                  "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);"
-                                  "INSERT INTO t(name) VALUES('alpha'),('beta');"
-                                  "UPDATE t SET name='gamma' WHERE id=2;");
-    sqlite3_close(db);
-    db = nullptr;
-    if (!created) {
-        return 2;
-    }
-    if (sqlite3_open(MINIOS_LAB_SQLITE_DB_PATH, &db) != SQLITE_OK) {
-        return 3;
-    }
-    sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT id, name FROM t ORDER BY id;", -1, &statement, nullptr) != SQLITE_OK) {
-        sqlite3_close(db);
-        return 4;
-    }
-    const char* const expected[] = {"alpha", "gamma"};
-    int32_t rows = 0;
-    bool ok = true;
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const auto* const name = sqlite3_column_text(statement, 1);
-        if (rows >= 2) {
-            ok = false;
-            break;
-        }
-        if (!name || strcmp(reinterpret_cast<const char*>(name), expected[rows]) != 0) {
-            ok = false;
-        }
-        ++rows;
-    }
-    sqlite3_finalize(statement);
-    sqlite3_close(db);
-    unlink(MINIOS_LAB_SQLITE_DB_PATH);
-    if (!ok || rows != 2) {
-        return 5;
-    }
+    char wal_path[128]{};
+    char shm_path[128]{};
+    build_path(wal_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_WAL_SUFFIX);
+    build_path(shm_path, MINIOS_LAB_SQLITE_DB_PATH, MINIOS_LAB_SQLITE_SHM_SUFFIX);
+    unlink(wal_path);
+    unlink(shm_path);
     return report("sqlite-ok\n");
 }

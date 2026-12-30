@@ -235,7 +235,7 @@ def main():
         parser.error(f"缺少 SQLite amalgamation，请在 {sqlite_root} 运行 make prepare-sqlite")
     subprocess.run([compiler / "clang", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d", "-Os",
                     "--sysroot", str(root), "-I", str(sqlite_root), "-w", "-ffunction-sections", "-fdata-sections",
-                    "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_OMIT_WAL",
+                    "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION",
                     "-DSQLITE_OMIT_SHARED_CACHE", "-DSQLITE_DISABLE_LFS", "-DSQLITE_OMIT_DEPRECATED",
                     "-DSQLITE_OMIT_GET_TABLE", "-DSQLITE_OMIT_TRACE", "-DSQLITE_OS_UNIX=1", "-c", str(sqlite_source),
                     "-o", build / "sqlite3.o"], check=True)

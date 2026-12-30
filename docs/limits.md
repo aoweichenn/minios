@@ -134,7 +134,8 @@ Python 只操作临时盘。第一次开机后写入一笔带 CRC 的已提交�
 | 补充组 | 每进程最多 16 个附加组 | `setgroups` 仅 root 可改，fork/exec 继承；VFS 权限检查同时匹配主组和附加组；无用户命名空间、ACL 或 capabilities |
 | IPv6 | 仅回环 `::1` 的 TCP/UDP | 不支持外部 IPv6、NDP、组播、扩展首部；IPv4 仍支持 QEMU/UTM 用户网络和回环 |
 | TCP/UDP 套接字 | 每个流式套接字固定 32,784 字节接收环，对象本身 328 字节 | 接收窗口受 32 KiB 环限制；正常关闭后的 TIME_WAIT 套接字保留到 30 秒定时器。尾延迟测试同时建立 32 条快连接和 1 条慢连接，峰值多出 67 个流套接字，固定内存峰值 2,218,504 字节（每连接 33,112 字节）；不计重传/乱序临时分段 |
-| 动态 ELF、SQLite 与 TinyCC | 单个可执行文件最大 1 MiB；动态解释器、共享库、头和静态归档经 VFS 提供 | `prepare-linux` 准备 `/lib/ld-musl-riscv64.so.1`；`prepare-sqlite` 准备 SQLite 3.50.4 amalgamation；`prepare-tcc` 准备 TinyCC 0.9.27（`tcc` 22 KiB、`libtcc.so` 266 KiB）、`libtcc1.a` 63 KiB、裁剪后的静态 musl `libc.a` 79 KiB 和 6 个最小头文件。来宾编译产物约 9 KiB；SQLite 测试为单进程、无 WAL；TCC 只编译 C 子集，不是 C++20/自举工具链 |
+| 动态 ELF、SQLite 与 TinyCC | 单个可执行文件最大 1 MiB；动态解释器、共享库、头和静态归档经 VFS 提供 | `prepare-linux` 准备 `/lib/ld-musl-riscv64.so.1`；`prepare-sqlite` 准备 SQLite 3.50.4 amalgamation；`prepare-tcc` 准备 TinyCC 0.9.27（`tcc` 22 KiB、`libtcc.so` 266 KiB）、`libtcc1.a` 63 KiB、裁剪后的静态 musl `libc.a` 79 KiB 和 6 个最小头文件。来宾编译产物约 9 KiB；SQLite 测试 605 KiB，覆盖 WAL、多进程锁、删除 `-shm` 后恢复和 `integrity_check`，但不覆盖真实掉电；TCC 只编译 C 子集，不是 C++20/自举工具链 |
+| POSIX 记录锁 | 256 条全局记录；每条记录为进程拥有者的半开字节区间 | `fcntl` 的 `F_GETLK`/`F_SETLK`/`F_SETLKW` 支持冲突查询、非阻塞失败和等待；区间可拆分/截断，锁在关闭任一相关 fd、`dup3` 替换、`CLOEXEC` 关闭或最后一个线程退出时释放；`F_SETLKW` 在信号/取消时返回 `EINTR`；不含 OFD 锁和 `/proc/locks` |
 | trace 模式 | 每类 tracepoint 有界 64 条记录 | `OFF`/`COUNT`/`FULL` 三种模式，`FULL` 超限累计丢失数；记录缓冲是固定内存，不分配堆内存 |
 | 写入乱序与扇区撕裂模型 | 最多 20 个脏块的确定性写回缓存；4 KiB 块由 8 个 512 字节扇区组成 | 测试模型在每次屏障内逆序写回；故障模式在前 N 个完整块后停止，并可只写入前 2 KiB 模拟撕裂。`test-cold-cache` 覆盖 20 个中断位置、22 次独立启动；这是软件设备模型，不等同于真实磁盘/虚拟化缓存掉电验证 |
 | 设备节点 | devfs 提供 null、zero、tty、console、ptmx、pts、urandom、random | `urandom`/`random` 为内核伪随机 xorshift 源，不承诺外部熵质量或阻塞语义 |

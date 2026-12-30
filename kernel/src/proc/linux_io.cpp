@@ -5,6 +5,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <proc/detail/linux_io.hpp>
+#include <proc/detail/linux_lock.hpp>
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/linux_abi.hpp>
@@ -21,10 +22,6 @@ constexpr u64 MINIOS_PROC_LINUX_GETFD_COMMAND = 1;
 constexpr u64 MINIOS_PROC_LINUX_SETFD_COMMAND = 2;
 constexpr u64 MINIOS_PROC_LINUX_GETFL_COMMAND = 3;
 constexpr u64 MINIOS_PROC_LINUX_SETFL_COMMAND = 4;
-constexpr u64 MINIOS_PROC_LINUX_GETLK_COMMAND = 5;
-constexpr u64 MINIOS_PROC_LINUX_SETLKW_COMMAND = 7;
-constexpr usize MINIOS_PROC_LINUX_FLOCK_BYTES = 32;
-constexpr u16 MINIOS_PROC_LINUX_F_UNLCK = 2;
 constexpr u64 MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND = 1030;
 constexpr i64 MINIOS_PROC_LINUX_EPIPE_CODE = -32;
 constexpr i64 MINIOS_PROC_LINUX_ESPIPE_CODE = -29;
@@ -230,6 +227,7 @@ PipePageUsage take_pipe_usage() {
 #endif
 
 fs::FdTable* standard_files() {
+    detail::init_file_locks();
     lib::ScopedOwner<fs::FdTable> files(new fs::FdTable());
     if (!files) {
         return nullptr;
@@ -329,22 +327,26 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
                       (static_cast<u32>(value) & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
         return 0;
     }
-    if (command >= MINIOS_PROC_LINUX_GETLK_COMMAND && command <= MINIOS_PROC_LINUX_SETLKW_COMMAND) {
+    if (command >= detail::MINIOS_PROC_LINUX_LOCK_GET_COMMAND &&
+        command <= detail::MINIOS_PROC_LINUX_LOCK_SET_WAIT_COMMAND) {
         if (!value) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        u8 bytes[MINIOS_PROC_LINUX_FLOCK_BYTES]{};
-        if (!syscall::copy_from_user(bytes, static_cast<vaddr_t>(value), sizeof(bytes))) {
+        detail::FileLockData data{};
+        if (!syscall::copy_from_user(&data, static_cast<vaddr_t>(value), sizeof(data))) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        if (command == MINIOS_PROC_LINUX_GETLK_COMMAND) {
-            bytes[0] = static_cast<u8>(MINIOS_PROC_LINUX_F_UNLCK);
-            bytes[1] = 0;
-            if (!syscall::copy_to_user(static_cast<vaddr_t>(value), bytes, sizeof(bytes))) {
-                return MINIOS_PROC_LINUX_EFAULT_CODE;
-            }
+        auto* const task = sched::current();
+        if (!task->process) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        return 0;
+        const auto result =
+            detail::file_lock_control(file.get(), task->process, static_cast<i32>(task->visible_pid()), command, data);
+        if (result < 0) {
+            return result;
+        }
+        const auto stored = syscall::copy_to_user(static_cast<vaddr_t>(value), &data, sizeof(data));
+        return stored ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     const auto marked = command == MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND;
     if (!marked && command != MINIOS_PROC_LINUX_DUPFD_COMMAND) {

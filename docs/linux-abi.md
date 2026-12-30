@@ -16,7 +16,7 @@ make -s -j6 test-linux
 
 - `test-all` 离线运行，包括原始汇编程序在 minios 上的自检。`-s` 省去构建命令回显，`-j6` 允许同时运行 6 个构建任务。
 - `prepare-linux` 只在缺少缓存时下载并校验固定版本的 Alpine 3.22 riscv64 `musl-dev`、`musl`（动态加载器和共享 libc）、`busybox-static` 与 `linux-lts` 包。[准备脚本](../scripts/prepare_linux.py)核对每个包的 SHA-256，只提取指定的头文件、启动文件、库、BusyBox、动态加载器和内核。缓存默认位于 `~/.cache/minios/rv64-alpine-3.22`。已有不完整缓存会只补齐缺少的白名单文件；镜像源失败时回退到 Alpine 官方 CDN。不会把外部二进制加入仓库。
-- `prepare-sqlite` 准备固定版本的 SQLite 3.50.4 amalgamation（`sqlite3.c`、`sqlite3.h`），核对 ZIP 的 SHA-256 后解包到 `~/.cache/minios/sqlite-amalgamation-3500400`；也可用 `SQLITE_ARCHIVE=/path/to/sqlite-amalgamation-3500400.zip` 完全离线准备。`test-linux` 编译时用 `-DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_WAL` 等选项生成静态 RV64 测试程序。
+- `prepare-sqlite` 准备固定版本的 SQLite 3.50.4 amalgamation（`sqlite3.c`、`sqlite3.h`），核对 ZIP 的 SHA-256 后解包到 `~/.cache/minios/sqlite-amalgamation-3500400`；也可用 `SQLITE_ARCHIVE=/path/to/sqlite-amalgamation-3500400.zip` 完全离线准备。`test-linux` 编译时用 `-DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE` 等选项生成静态 RV64 测试程序，保留 SQLite 的 WAL 支持。
 - `prepare-tcc` 下载并校验固定版本的 Alpine 3.22 riscv64 `tcc`、`tcc-libs` 和 `tcc-libs-static`，从 `prepare-linux` 的缓存复制 `crt1.o`/`crti.o`/`crtn.o` 和最小头文件集合，并用 `llvm-ar`/`llvm-strip` 从固定 musl 的 `libc.a` 裁剪出 19 个对象组成最小静态运行库。缓存默认位于 `~/.cache/minios/rv64-tcc-0.9.27`；`TCC_ROOT` 和 `TCC_PACKAGES` 可分别指定缓存和离线 APK 目录，`LLVM_BIN` 指定工具链。
 - 如果镜像已轮换版本，用 `make prepare-linux LINUX_PACKAGES=/path/to/apks` 指向包含上述三个原版 APK 的目录。另选解包路径时，准备和运行都传 `LINUX_ROOT=/path/to/root`。已有解包目录视为用户提供的可信输入。`LLVM_BIN` 可指定 LLVM 的可执行文件目录，`QEMU` 可指定模拟器路径。
 - `test-linux` 使用来宾内部的回环网络，不依赖外部服务。[Python 驱动](../scripts/test_linux.py)把静态程序、BusyBox 和动态程序的 SHA-256 打到终端。它先把程序、动态加载器、共享库、TinyCC、最小 musl 静态运行库和头文件装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对 35 个案例的名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
@@ -57,9 +57,9 @@ make -s -j6 test-linux
 | `/musl spread` | `spread-ok` | 0 | 16 个进程共 4,096 次主动让出 CPU |
 | `/musl recycle` | `recycle-ok` | 0 | 32 轮 fork/exec `/bin/cat`/wait 后任务数回收，用于较长轮次资源检查 |
 | BusyBox 三段管道 | `2` | 0 | 核对错误文件为空，读回计数文件，检查子进程已回收 |
-| `/sqlite` | `sqlite-ok` | 0 | SQLite 3.50.4 静态单进程：建表、插入、更新、关闭重开、排序查询和删除库文件 |
+| `/sqlite` | `sqlite-ok` | 0 | SQLite 3.50.4：直接 `fcntl` 记录锁冲突/`F_GETLK`/`F_SETLK`/关闭和进程退出释放；WAL 模式下未关闭子进程保留 WAL、删除 `-shm` 后重建恢复；两个并发进程各提交 12 笔写事务后核对行数和 `integrity_check` |
 
-用户态网络、文件系统、动态加载、终端、信号、进程、尾延迟和来宾编译测试分别见 [http.cpp](../linux-lab/http.cpp)、[fs.cpp](../linux-lab/fs.cpp)、[mmap.cpp](../linux-lab/mmap.cpp)、[ipv6.cpp](../linux-lab/ipv6.cpp)、[tty.cpp](../linux-lab/tty.cpp)、[process.cpp](../linux-lab/process.cpp)、[tail.cpp](../linux-lab/tail.cpp) 与 [compile.cpp](../linux-lab/compile.cpp)。[逐项验收记录](next-progress.md)汇总这些新增能力、SQLite 单进程目标、来宾内编译和仍未覆盖的边界。
+用户态网络、文件系统、动态加载、终端、信号、进程、尾延迟和来宾编译测试分别见 [http.cpp](../linux-lab/http.cpp)、[fs.cpp](../linux-lab/fs.cpp)、[mmap.cpp](../linux-lab/mmap.cpp)、[ipv6.cpp](../linux-lab/ipv6.cpp)、[tty.cpp](../linux-lab/tty.cpp)、[process.cpp](../linux-lab/process.cpp)、[tail.cpp](../linux-lab/tail.cpp) 与 [compile.cpp](../linux-lab/compile.cpp)。[逐项验收记录](next-progress.md)汇总这些新增能力、SQLite WAL/多进程锁、来宾内编译和仍未覆盖的边界。
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
@@ -95,7 +95,7 @@ make -s -j6 test-linux
 | --- | --- |
 | `openat`、`newfstatat`、`fstat`、`statx` | 支持相对于当前工作目录或目录 fd 的路径、`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_APPEND`/`O_DIRECTORY`/`O_NOFOLLOW`/`O_NONBLOCK`、`AT_SYMLINK_NOFOLLOW`、`AT_EMPTY_PATH`、符号链接解析与 `ELOOP`。权限按所有者/主组/最多 16 个附加组/其他位和 `umask` 检查，`chmod`/`chown` 可持久化到 tmpfs 与 MiniFS。时间戳字段仍为零；未实现 ACL、capabilities 和用户命名空间 |
 | `read`、`write`、`pread64`、`pwrite64`、`fsync`、`ftruncate`、`truncate`、`sendfile` | 管道一次最多读取一页连续前缀，普通文件按显式偏移读写并保留共享打开描述符位置。`fsync`/`fdatasync` 触发页缓存写回。`sendfile` 仅支持未指定偏移、输出到字符设备；输出到管道返回 `EINVAL` |
-| `getdents64`、`lseek`、`fcntl` | 目录快照按 8 字节对齐并只在完整复制后推进。`fcntl` 支持描述符标志、部分 `F_GETFL`/`F_SETFL`、`F_DUPFD`、`F_DUPFD_CLOEXEC`；`F_GETLK` 报告未加锁、`F_SETLK`/`F_SETLKW` 接受单进程请求，不提供跨进程锁表或冲突等待 |
+| `getdents64`、`lseek`、`fcntl` | 目录快照按 8 字节对齐并只在完整复制后推进。`fcntl` 支持描述符标志、部分 `F_GETFL`/`F_SETFL`、`F_DUPFD`、`F_DUPFD_CLOEXEC`；POSIX 记录锁支持按进程归属的字节范围 `F_GETLK`/`F_SETLK`/`F_SETLKW`，冲突返回 `EAGAIN` 或报告 `l_pid`/范围，解锁可拆分区间；关闭任一指向该 inode 的描述符、替换目标、执行 `CLOEXEC` 关闭或进程退出时释放；固定 256 条记录，不分配堆内存；未实现 OFD 锁、进程共享可等待的 `/proc/locks` 枚举或完整 POSIX 锁继承语义 |
 | `ioctl` | 支持终端 `TCGETS`/`TCSETS*`、`TIOCGPGRP`/`TIOCSPGRP`/`TIOCSCTTY`、`TIOCGWINSZ`/`TIOCSWINSZ`、`TIOCGPTN`/`TIOCSPTLCK`、`TIOCGSID`、`TIOCNOTTY`、`FIONREAD` 和 `TCFLSH`；其他设备命令返回 `-ENOTTY` |
 | `pipe2`、`dup`、`dup3` | 管道创建支持 `O_CLOEXEC`、`O_NONBLOCK`。没有读者时投递 SIGPIPE，忽略或屏蔽该信号时写入返回 EPIPE |
 | `execve`、`wait4` | 支持 ET_EXEC 与 ET_DYN/PIE、`PT_INTERP` 动态解释器（`AT_BASE`、`AT_ENTRY`）和最小 `/lib` 根文件系统；解释器或共享库缺失在执行前失败并保留原进程。程序文件最大 1 MiB，参数和环境合计最多 128 项、4 KiB 文本，须装入两页初始栈。可按 PID/进程组等待或等待任一子进程，支持 `WNOHANG`/`WUNTRACED`/`WCONTINUED`；不返回资源统计，不实现 shebang 脚本。来宾内 TinyCC 使用自带头文件和裁剪后的静态 musl 对象编译 C 子集，不支持 C++20 内核自举 |
@@ -108,4 +108,4 @@ make -s -j6 test-linux
 | renameat2、unlinkat、mkdirat、symlinkat、linkat、readlinkat | 支持相对路径和目录 fd，支持普通改名/RENAME_NOREPLACE、符号链接和硬链接、`AT_REMOVEDIR`、`AT_SYMLINK_FOLLOW`/`AT_SYMLINK_NOFOLLOW`；tmpfs 与 MiniFS 可原子替换，跨文件系统返回 `EXDEV` |
 | 进程组、会话与控制终端 | 支持 `setsid` 的组首约束、PTY 主/从端、`/dev/pts/N` 动态节点、termios 规范化/原始模式/回显/ISIG、`/dev/tty`、`TIOCSCTTY`、前台进程组和 `SIGTTIN`/`SIGTTOU` 作业控制。PTY 槽位固定 8 个，输入/输出各 4 KiB；未实现 packet mode、所有 termios 控制字符和外部串口终端 |
 | `/dev` 设备 | devfs 提供 `/dev/null`、`/dev/zero`、`/dev/tty`、`/dev/console`、`/dev/ptmx`、`/dev/pts/N`、`/dev/urandom` 和 `/dev/random`（伪随机源，非硬件熵）；无 devtmpfs 动态设备枚举 |
-| 其他调用 | 未实现的编号返回 `-ENOSYS`。SQLite 测试限制为单进程普通文件模式，不验证多进程 `fcntl` 锁冲突、WAL 或真实掉电；来宾内 TinyCC 只覆盖小 C 程序和最小根文件系统，不构成 C++20/自举工具链，也不保证任意发行版动态程序 |
+| 其他调用 | 未实现的编号返回 `-ENOSYS`。SQLite 验证已覆盖 WAL、多进程 `fcntl` 锁与未关闭连接后重建共享内存恢复，但未验证真实设备掉电、WAL 并发检查点压力和多进程锁竞争下的性能；来宾内 TinyCC 只覆盖小 C 程序和最小根文件系统，不构成 C++20/自举工具链，也不保证任意发行版动态程序 |

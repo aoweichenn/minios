@@ -8,6 +8,7 @@
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/elf_image.hpp>
+#include <proc/detail/linux_lock.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
 #include <proc/linux_abi.hpp>
@@ -408,7 +409,12 @@ public:
         }
         if (task.mm->linux_abi) {
             linux_abi::release_pipe_page();
-            task.fd_table->close_on_exec();
+            task.fd_table->close_on_exec(
+                [](void* context, fs::File* file) {
+                    auto* const process = static_cast<sched::Process*>(context);
+                    linux_abi::detail::release_file_locks(process, file->inode);
+                },
+                task.process);
         }
         if (previous) {
             mm::mm_destroy(previous);

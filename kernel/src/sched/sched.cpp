@@ -17,6 +17,7 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/detail/linux_lock.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/detail/fair_queue.hpp>
@@ -1187,6 +1188,7 @@ bool wake_up_task(Task* task) {
         auto& leader = self->group_leader();
         const auto members = leader.active_members.fetch_sub(1);
         if (members == 1) {
+            proc::linux_abi::detail::release_process_locks(self->process);
             delete leader.fd_table;
             leader.fd_table = nullptr;
         }

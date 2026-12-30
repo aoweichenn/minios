@@ -111,6 +111,22 @@ void FdTable::close_on_exec() {
     }
 }
 
+void FdTable::close_on_exec(void (*before_close)(void*, File*), void* context) {
+    for (usize i = 0; i < this->capacity_; ++i) {
+        if (!this->files_[i].close_exec) {
+            continue;
+        }
+        if (before_close) {
+            auto* const file = this->acquire(static_cast<i32>(i));
+            if (file) {
+                before_close(context, file);
+                file_put(file);
+            }
+        }
+        this->close(static_cast<i32>(i));
+    }
+}
+
 i32 FdTable::find_slot_locked(usize minimum) {
     const auto start = minimum > this->next_fd_ ? minimum : this->next_fd_;
     for (auto i = start; i < this->limit_; ++i) {

@@ -10,6 +10,7 @@
 #include <mm/vma.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_io.hpp>
+#include <proc/detail/linux_lock.hpp>
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/detail/user_path.hpp>
@@ -1429,6 +1430,14 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             if (fd == static_cast<i32>(b) || (c & ~MINIOS_PROC_LINUX_CLOEXEC_FLAG)) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
+            const auto source = detail::lookup(static_cast<u64>(fd));
+            if (!source) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto replaced = detail::lookup(b);
+            if (replaced && task->process) {
+                detail::release_file_locks(task->process, replaced->inode);
+            }
             const auto dest = task->fd_table->dup2(fd, static_cast<i32>(b), c & MINIOS_PROC_LINUX_CLOEXEC_FLAG);
             return dest == -1 ? MINIOS_PROC_LINUX_EBADF_CODE : dest;
         }
@@ -1496,6 +1505,10 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
             if (!task->fd_table) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto file = detail::lookup(static_cast<u64>(fd));
+            if (file && task->process) {
+                detail::release_file_locks(task->process, file->inode);
             }
             const auto closed = task->fd_table->close(fd);
             return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;

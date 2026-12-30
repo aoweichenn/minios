@@ -8,7 +8,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1652,9 +1654,25 @@ bool status_contains_number(const char* text, uint64_t wanted) {
     return false;
 }
 
-bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
+bool format_decimal(char* out, size_t capacity, uint32_t value) {
+    char digits[16]{};
+    size_t count = 0;
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+    if (count + 1 > capacity) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = digits[count - 1 - i];
+    }
+    out[count] = '\0';
+    return true;
+}
+
+bool format_pid_subpath(char* out, size_t capacity, uint32_t pid, const char* suffix) {
     constexpr char MINIOS_LAB_FS_PROC_PREFIX[] = "/proc/";
-    constexpr char MINIOS_LAB_FS_PROC_SUFFIX[] = "/status";
     char digits[16]{};
     size_t count = 0;
     uint32_t value = pid;
@@ -1663,7 +1681,7 @@ bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
         value /= 10;
     } while (value);
     const auto prefix_length = strlen(MINIOS_LAB_FS_PROC_PREFIX);
-    const auto suffix_length = strlen(MINIOS_LAB_FS_PROC_SUFFIX);
+    const auto suffix_length = strlen(suffix);
     const auto needed = prefix_length + count + suffix_length;
     if (needed + 1 > capacity) {
         return false;
@@ -1672,7 +1690,30 @@ bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
     for (size_t i = 0; i < count; ++i) {
         out[prefix_length + i] = digits[count - 1 - i];
     }
-    memcpy(out + prefix_length + count, MINIOS_LAB_FS_PROC_SUFFIX, suffix_length + 1);
+    memcpy(out + prefix_length + count, suffix, suffix_length + 1);
+    return true;
+}
+
+bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
+    return format_pid_subpath(out, capacity, pid, "/status");
+}
+
+bool parse_leading_numbers(const char* text, uint64_t* values, size_t count) {
+    const char* p = text;
+    for (size_t i = 0; i < count; ++i) {
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint64_t value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + static_cast<uint64_t>(*p - '0');
+            ++p;
+        }
+        values[i] = value;
+    }
     return true;
 }
 
@@ -1795,6 +1836,109 @@ bool directory_has_entry(const char* path, const char* wanted) {
     }
     close(fd);
     return false;
+}
+
+int32_t procinfo_dynamic_files(uint32_t own_pid) {
+    constexpr char MINIOS_LAB_FS_PROC_TARGET[] = "/tmp/abi/procinfo-fd-target";
+    constexpr uintptr_t MINIOS_LAB_FS_PROC_MAP_ADDRESS = 0x30000000ULL;
+    constexpr size_t MINIOS_LAB_FS_PROC_MAP_BYTES = 8192;
+    constexpr size_t MINIOS_LAB_FS_PROC_MAPS_CAPACITY = 4096;
+    unlink(MINIOS_LAB_FS_PROC_TARGET);
+    const auto target_fd = open(MINIOS_LAB_FS_PROC_TARGET, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (target_fd < 0) {
+        return 50;
+    }
+    char fd_name[16]{};
+    if (!format_decimal(fd_name, sizeof(fd_name), static_cast<uint32_t>(target_fd))) {
+        close(target_fd);
+        return 51;
+    }
+    if (!directory_has_entry("/proc/self/fd", fd_name)) {
+        close(target_fd);
+        return 52;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_FD_PREFIX[] = "/proc/self/fd/";
+    char link_path[96]{};
+    const auto prefix_length = strlen(MINIOS_LAB_FS_PROC_FD_PREFIX);
+    const auto fd_length = strlen(fd_name);
+    if (prefix_length + fd_length + 1 > sizeof(link_path)) {
+        close(target_fd);
+        return 53;
+    }
+    memcpy(link_path, MINIOS_LAB_FS_PROC_FD_PREFIX, prefix_length);
+    memcpy(link_path + prefix_length, fd_name, fd_length + 1);
+    char link_target[256]{};
+    const auto target_length = strlen(MINIOS_LAB_FS_PROC_TARGET);
+    const auto linked = readlink(link_path, link_target, sizeof(link_target) - 1);
+    if (linked != static_cast<ssize_t>(target_length)) {
+        close(target_fd);
+        return 54;
+    }
+    if (memcmp(link_target, MINIOS_LAB_FS_PROC_TARGET, target_length) != 0) {
+        close(target_fd);
+        return 55;
+    }
+    close(target_fd);
+    if (readlink(link_path, link_target, sizeof(link_target) - 1) != -1 || errno != ENOENT) {
+        return 56;
+    }
+    char maps_path[64]{};
+    if (!format_pid_subpath(maps_path, sizeof(maps_path), own_pid, "/maps")) {
+        return 57;
+    }
+    auto* const mapped = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_PROC_MAP_ADDRESS), MINIOS_LAB_FS_PROC_MAP_BYTES,
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapped == MAP_FAILED) {
+        return 59;
+    }
+    char maps[MINIOS_LAB_FS_PROC_MAPS_CAPACITY]{};
+    size_t maps_length = 0;
+    if (!read_status_text("/proc/self/maps", maps, sizeof(maps), maps_length)) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+        return 60;
+    }
+    if (!strstr(maps, "30000000-30002000 rw-p")) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+        return 61;
+    }
+    if (mprotect(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES, PROT_READ) != 0) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+        return 62;
+    }
+    if (!read_status_text(maps_path, maps, sizeof(maps), maps_length)) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+        return 63;
+    }
+    if (!strstr(maps, "30000000-30002000 r--p")) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+        return 64;
+    }
+    munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+    struct rlimit nofile{};
+    if (getrlimit(RLIMIT_NOFILE, &nofile) != 0) {
+        return 65;
+    }
+    char limits[1024]{};
+    size_t limits_length = 0;
+    if (!read_status_text("/proc/self/limits", limits, sizeof(limits), limits_length)) {
+        return 66;
+    }
+    char value[256]{};
+    if (!status_line(limits, "Max open files", value, sizeof(value))) {
+        return 67;
+    }
+    uint64_t numbers[2]{};
+    if (!parse_leading_numbers(value, numbers, 2)) {
+        return 68;
+    }
+    if (numbers[0] != static_cast<uint64_t>(nofile.rlim_cur)) {
+        return 69;
+    }
+    if (numbers[1] != static_cast<uint64_t>(nofile.rlim_max)) {
+        return 70;
+    }
+    unlink(MINIOS_LAB_FS_PROC_TARGET);
+    return 0;
 }
 
 int32_t procinfo() {
@@ -1965,6 +2109,23 @@ int32_t procinfo() {
     if (!directory_has_entry("/proc/self", "status")) {
         umask(saved_mask);
         return 37;
+    }
+    if (!directory_has_entry("/proc/self", "maps")) {
+        umask(saved_mask);
+        return 38;
+    }
+    if (!directory_has_entry("/proc/self", "limits")) {
+        umask(saved_mask);
+        return 39;
+    }
+    if (!directory_has_entry("/proc/self", "fd")) {
+        umask(saved_mask);
+        return 40;
+    }
+    const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
+    if (dynamic) {
+        umask(saved_mask);
+        return dynamic;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

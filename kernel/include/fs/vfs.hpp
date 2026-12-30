@@ -358,6 +358,8 @@ public:
     void close_on_exec(void (*before_close)(void*, File*), void* context);
     // 借用引用，调用者须保证使用期间描述符不会被并发关闭。
     File* get(i32 fd);
+    // 原子快照当前占用槽位，按编号升序写入 out（最多 capacity 项），返回总占用数。不分配。
+    usize snapshot_fds(i32* out, usize capacity);
     // 与 close 互斥，成功返回独立引用，调用者必须 file_put。越界或未占用返回空，O(1) 不分配。
     [[nodiscard]] File* acquire(i32 fd);
     bool close(i32 fd);

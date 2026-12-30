@@ -8,6 +8,7 @@
 #include <mm/buddy.hpp>
 #include <mm/kasan.hpp>
 #include <mm/slub.hpp>
+#include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
 #include <sched/process.hpp>
@@ -25,22 +26,30 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_VM_STAT_KIND = 4,
     MINIOS_FS_PROCFS_CGROUPS_KIND = 5,
     MINIOS_FS_PROCFS_STATUS_KIND = 6,
-    MINIOS_FS_PROCFS_PID_DIR_KIND = 7
+    MINIOS_FS_PROCFS_PID_DIR_KIND = 7,
+    MINIOS_FS_PROCFS_MAPS_KIND = 8,
+    MINIOS_FS_PROCFS_LIMITS_KIND = 9,
+    MINIOS_FS_PROCFS_FD_DIR_KIND = 10,
+    MINIOS_FS_PROCFS_FD_LINK_KIND = 11
 };
 
-constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 1536;
+constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
+constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
 constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 6;
-constexpr usize MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 32;
-constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = 0xFFFFFFFFULL;
+constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 60;
+constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 30;
+constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
+constexpr u64 MINIOS_FS_PROCFS_KEY_AUX_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
 struct Snapshot {
     char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
     usize size = 0;
 };
 
-usize proc_key(ProcEntryKind kind, u32 pid = 0) {
+usize proc_key(ProcEntryKind kind, u32 pid = 0, u32 aux = 0) {
     return (static_cast<usize>(kind) << MINIOS_FS_PROCFS_KEY_KIND_SHIFT) |
-           (static_cast<usize>(pid) & MINIOS_FS_PROCFS_KEY_PID_MASK);
+           ((static_cast<usize>(pid) & MINIOS_FS_PROCFS_KEY_PID_MASK) << MINIOS_FS_PROCFS_KEY_PID_SHIFT) |
+           (static_cast<usize>(aux) & MINIOS_FS_PROCFS_KEY_AUX_MASK);
 }
 
 ProcEntryKind proc_key_kind(const Inode* inode) {
@@ -50,7 +59,12 @@ ProcEntryKind proc_key_kind(const Inode* inode) {
 
 u32 proc_key_pid(const Inode* inode) {
     const auto value = reinterpret_cast<usize>(inode->fs_priv);
-    return static_cast<u32>(value & MINIOS_FS_PROCFS_KEY_PID_MASK);
+    return static_cast<u32>((value >> MINIOS_FS_PROCFS_KEY_PID_SHIFT) & MINIOS_FS_PROCFS_KEY_PID_MASK);
+}
+
+u32 proc_key_aux(const Inode* inode) {
+    const auto value = reinterpret_cast<usize>(inode->fs_priv);
+    return static_cast<u32>(value & MINIOS_FS_PROCFS_KEY_AUX_MASK);
 }
 
 struct StatusInfo {
@@ -113,6 +127,7 @@ void capture_status(sched::Task* task, StatusInfo& info) {
 struct StatusSearch {
     u32 pid = 0;
     const proc::PidNamespace* pid_ns = nullptr;
+    sched::Task* task = nullptr;
     StatusInfo info{};
 };
 
@@ -127,6 +142,7 @@ void find_status_task(sched::Task* task, void* raw) {
     if (task->visible_pid() != search.pid) {
         return;
     }
+    search.task = task;
     capture_status(task, search.info);
 }
 
@@ -203,9 +219,82 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     return used;
 }
 
+sched::Task* resolve_visible_task(u32 pid) {
+    if (!pid) {
+        return sched::current();
+    }
+    const auto* const viewer = sched::current();
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
+    sched::for_each_task(find_status_task, &search);
+    return search.info.present ? search.task : nullptr;
+}
+
+usize render_maps(char* tmp, usize capacity, u32 pid) {
+    usize used = 0;
+    auto append = [&](const char* format, const auto&... values) {
+        if (used >= capacity) {
+            return;
+        }
+        const auto written = lib::ksnprintf(tmp + used, capacity - used, format, values...);
+        used += written;
+        if (used >= capacity) {
+            used = capacity - 1;
+        }
+    };
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->mm) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(task->mm->lock);
+    for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
+        auto* const area = lib::container_of(node, &mm::VmArea::link);
+        char permissions[5] = {'-', '-', '-', '-', '\0'};
+        if (area->flags & mm::MINIOS_MM_VMA_READ_MASK) {
+            permissions[0] = 'r';
+        }
+        if (area->flags & mm::MINIOS_MM_VMA_WRITE_MASK) {
+            permissions[1] = 'w';
+        }
+        if (area->flags & mm::MINIOS_MM_VMA_EXEC_MASK) {
+            permissions[2] = 'x';
+        }
+        if (area->flags & mm::MINIOS_MM_VMA_SHARED_MASK) {
+            permissions[3] = 's';
+        } else {
+            permissions[3] = 'p';
+        }
+        const auto* const inode = area->vm_inode.get();
+        const auto inode_number = inode ? inode->ino : 0;
+        const auto offset = area->vm_pgoff * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        append("%lx-%lx %s %08lx 00:00 %lu\n", static_cast<u64>(area->start), static_cast<u64>(area->end), permissions,
+               offset, inode_number);
+    }
+    return used;
+}
+
+usize render_limits(char* tmp, usize capacity, u32 pid) {
+    u64 soft = 0;
+    u64 hard = 0;
+    auto* const task = resolve_visible_task(pid);
+    if (task && task->fd_table) {
+        soft = task->fd_table->limit();
+        hard = FdTable::MINIOS_FS_FD_HARD_LIMIT;
+    }
+    return lib::ksnprintf(tmp, capacity,
+                          "Limit                     Soft Limit           Hard Limit           Units\n"
+                          "Max open files            %-20lu %-20lu files\n",
+                          soft, hard);
+}
+
 usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
         return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
+        return render_maps(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND) {
+        return render_limits(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     usize total = 0;
 
@@ -321,8 +410,10 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
 };
 
 extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
+extern const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS;
+extern const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS;
 
-Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid = 0) {
+Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid = 0, u32 aux = 0) {
     auto* const ino = new Inode();
     if (!ino) {
         return nullptr;
@@ -332,12 +423,12 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     ino->sb = sb;
     ino->fops = &MINIOS_FS_PROCFS_FILE_OPS;
-    ino->fs_priv = reinterpret_cast<void*>(proc_key(kind, pid));
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(kind, pid, aux));
     ino->init_lists();
     return ino;
 }
 
-Inode* make_proc_pid_dir(Superblock* sb, u64 ino_num, u32 pid) {
+Inode* make_proc_dir(Superblock* sb, u64 ino_num, ProcEntryKind kind, const InodeOps* iops, u32 pid) {
     auto* const ino = new Inode();
     if (!ino) {
         return nullptr;
@@ -346,8 +437,33 @@ Inode* make_proc_pid_dir(Superblock* sb, u64 ino_num, u32 pid) {
     ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
     ino->sb = sb;
-    ino->iops = &MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
-    ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_PID_DIR_KIND, pid));
+    ino->iops = iops;
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(kind, pid));
+    ino->init_lists();
+    return ino;
+}
+
+Inode* make_proc_pid_dir(Superblock* sb, u64 ino_num, u32 pid) {
+    return make_proc_dir(sb, ino_num, ProcEntryKind::MINIOS_FS_PROCFS_PID_DIR_KIND, &MINIOS_FS_PROCFS_PID_DIR_INODE_OPS,
+                         pid);
+}
+
+Inode* make_proc_fd_dir(Superblock* sb, u64 ino_num, u32 pid) {
+    return make_proc_dir(sb, ino_num, ProcEntryKind::MINIOS_FS_PROCFS_FD_DIR_KIND, &MINIOS_FS_PROCFS_FD_DIR_INODE_OPS,
+                         pid);
+}
+
+Inode* make_proc_fd_link(Superblock* sb, u64 ino_num, u32 pid, u32 fd) {
+    auto* const ino = new Inode();
+    if (!ino) {
+        return nullptr;
+    }
+    ino->ino = ino_num;
+    ino->type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+    ino->mode = MINIOS_FS_MODE_SYMLINK_DEFAULT;
+    ino->sb = sb;
+    ino->iops = &MINIOS_FS_PROCFS_FD_LINK_INODE_OPS;
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_FD_LINK_KIND, pid, fd));
     ino->init_lists();
     return ino;
 }
@@ -360,7 +476,7 @@ Inode* g_proc_cgroups = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
-bool parse_pid(const char* text, u32& out) {
+bool parse_u32_text(const char* text, u32& out, bool allow_zero) {
     if (!text || !text[0]) {
         return false;
     }
@@ -374,11 +490,19 @@ bool parse_pid(const char* text, u32& out) {
             return false;
         }
     }
-    if (!value) {
+    if (!allow_zero && !value) {
         return false;
     }
     out = static_cast<u32>(value);
     return true;
+}
+
+bool parse_pid(const char* text, u32& out) {
+    return parse_u32_text(text, out, false);
+}
+
+bool parse_fd(const char* text, u32& out) {
+    return parse_u32_text(text, out, true);
 }
 
 LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
@@ -456,33 +580,157 @@ usize format_pid_name(char* out, u32 pid) {
 }
 
 LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
-    if (strcmp(name, "status") != 0) {
+    ProcEntryKind kind = ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND;
+    if (strcmp(name, "status") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND;
+    } else if (strcmp(name, "maps") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND;
+    } else if (strcmp(name, "limits") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND;
+    } else if (strcmp(name, "fd") != 0) {
         return {};
+    } else {
+        const auto pid = proc_key_pid(dir);
+        if (pid != 0 && !status_task_exists(pid)) {
+            return {};
+        }
+        return {make_proc_fd_dir(dir->sb, g_proc_next_ino.fetch_add(1), pid)};
     }
     const auto pid = proc_key_pid(dir);
     if (pid != 0 && !status_task_exists(pid)) {
         return {};
     }
-    auto* const inode =
-        make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND, pid);
+    auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid);
     return {inode};
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    if (skip || !max_entries) {
+    const char* const names[] = {"status", "maps", "limits", "fd"};
+    constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
+    if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;
     }
-    memset(&out[0], 0, sizeof(out[0]));
-    memcpy(out[0].name, "status", sizeof("status"));
-    out[0].ino = 300;
-    out[0].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
-    out[0].size = 0;
-    return 1;
+    const auto available = MINIOS_FS_PROCFS_PID_ENTRY_COUNT - skip;
+    const auto n = max_entries < available ? max_entries : available;
+    for (usize i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto index = skip + i;
+        memcpy(out[i].name, names[index], strlen(names[index]) + 1);
+        out[i].ino = 300 + index;
+        out[i].type = index == 3 ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        out[i].size = 0;
+    }
+    return static_cast<isize>(n);
 }
 
 const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS = {
     .lookup = proc_pid_lookup,
     .readdir = proc_pid_readdir,
+};
+
+isize proc_fd_readlink(Inode* inode, char* out, usize capacity) {
+    if (!inode || !out) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!capacity) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    const auto pid = proc_key_pid(inode);
+    const auto fd = proc_key_aux(inode);
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->fd_table) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    if (!file) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    auto length = 0UL;
+    const auto usable = capacity < abi::MINIOS_ABI_FILE_PATH_BYTES ? capacity : abi::MINIOS_ABI_FILE_PATH_BYTES;
+    if (file->dentry) {
+        if (get_dentry_path(file->dentry.get(), out, usable)) {
+            length = strlen(out);
+        }
+    }
+    if (!length) {
+        const char* prefix = "anon_inode";
+        if (file->inode) {
+            switch (file->inode->type) {
+                case InodeType::MINIOS_FS_INODE_PIPE_TYPE: {
+                    prefix = "pipe";
+                    break;
+                }
+                case InodeType::MINIOS_FS_INODE_SOCKET_TYPE: {
+                    prefix = "socket";
+                    break;
+                }
+                default: {
+                    break;
+                }
+            }
+        }
+        const u64 inode_number = file->inode ? static_cast<u64>(file->inode->ino) : 0;
+        length = lib::ksnprintf(out, capacity, "%s:[%lu]", prefix, inode_number);
+    }
+    file_put(file);
+    return static_cast<isize>(length < capacity ? length : capacity);
+}
+
+const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS = {
+    .readlink = proc_fd_readlink,
+};
+
+LookupResult proc_fd_lookup(Inode* dir, const char* name, Inode*) {
+    u32 fd = 0;
+    if (!parse_fd(name, fd)) {
+        return {};
+    }
+    if (fd >= FdTable::MINIOS_FS_FD_HARD_LIMIT) {
+        return {};
+    }
+    const auto pid = proc_key_pid(dir);
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->fd_table) {
+        return {};
+    }
+    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    if (!file) {
+        return {};
+    }
+    file_put(file);
+    return {make_proc_fd_link(dir->sb, g_proc_next_ino.fetch_add(1), pid, fd)};
+}
+
+isize proc_fd_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+    if (!max_entries) {
+        return 0;
+    }
+    auto* const task = resolve_visible_task(proc_key_pid(dir));
+    if (!task || !task->fd_table) {
+        return 0;
+    }
+    i32 fds[MINIOS_FS_PROCFS_FD_ENTRY_LIMIT]{};
+    const auto total = task->fd_table->snapshot_fds(fds, MINIOS_FS_PROCFS_FD_ENTRY_LIMIT);
+    const auto visible = total < MINIOS_FS_PROCFS_FD_ENTRY_LIMIT ? total : MINIOS_FS_PROCFS_FD_ENTRY_LIMIT;
+    if (skip >= visible) {
+        return 0;
+    }
+    const auto available = visible - skip;
+    const auto n = max_entries < available ? max_entries : available;
+    for (usize i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto fd = static_cast<u32>(fds[skip + i]);
+        (void)format_pid_name(out[i].name, fd);
+        out[i].ino = 4000 + fd;
+        out[i].type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+        out[i].size = 0;
+    }
+    return static_cast<isize>(n);
+}
+
+const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS = {
+    .lookup = proc_fd_lookup,
+    .readdir = proc_fd_readdir,
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {

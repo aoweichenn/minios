@@ -198,6 +198,21 @@ File* FdTable::get(i32 fd) {
     return static_cast<usize>(fd) < this->capacity_ ? this->files_[fd].file : nullptr;
 }
 
+usize FdTable::snapshot_fds(i32* out, usize capacity) {
+    sync::IrqLockGuard guard(this->lock_);
+    usize total = 0;
+    for (usize i = 0; i < this->capacity_; ++i) {
+        if (!this->files_[i].file) {
+            continue;
+        }
+        if (out && total < capacity) {
+            out[total] = static_cast<i32>(i);
+        }
+        ++total;
+    }
+    return total;
+}
+
 File* FdTable::acquire(i32 fd) {
     sync::IrqLockGuard guard(this->lock_);
     if (static_cast<usize>(fd) >= this->capacity_) {

@@ -71,8 +71,22 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_UNKNOWN_FLAG = 0x40;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC = 1U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_LOG = 2U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_SPEC_ALLOW = 4U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_NEW_LISTENER = 8U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_TSYNC_ESRCH = 16U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV = 32U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FLAG_CONTINUE = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ID_VALID = 0x40082102U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS = 0x40082104U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_BAD_FLAGS = 2U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_INVALID_SEND_FLAG = 0x40U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_NOTIFY_GETTID_ARG = 0x1111U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_NOTIFY_CONTINUE_ARG = 0x2222U;
+constexpr int64_t MINIOS_LAB_FS_SECCOMP_NOTIFY_VALUE = 0x12345678LL;
+constexpr int64_t MINIOS_LAB_FS_SECCOMP_NOTIFY_ERROR_VALUE = 0x4321LL;
+constexpr int32_t MINIOS_LAB_FS_SECCOMP_NOTIFY_BLOCK_NS = 20000000;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_STRICT = 1;
 constexpr int32_t MINIOS_LAB_FS_SECCOMP_MODE_FILTER = 2;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_NOTIF_BYTES = 80;
@@ -90,6 +104,24 @@ struct LabSockFprog {
     uint16_t padding[3];
     LabSockFilter* filter;
 };
+struct LabSeccompData {
+    int32_t nr;
+    uint32_t arch;
+    uint64_t instruction_pointer;
+    uint64_t args[6];
+};
+struct LabSeccompNotif {
+    uint64_t id;
+    uint32_t pid;
+    uint32_t flags;
+    LabSeccompData data;
+};
+struct LabSeccompNotifResp {
+    uint64_t id;
+    int64_t val;
+    int32_t error;
+    uint32_t flags;
+};
 struct LabSeccompNotifSizes {
     uint16_t seccomp_notif;
     uint16_t seccomp_notif_resp;
@@ -97,6 +129,9 @@ struct LabSeccompNotifSizes {
 };
 static_assert(sizeof(LabSockFilter) == 8);
 static_assert(sizeof(LabSockFprog) == 16);
+static_assert(sizeof(LabSeccompData) == 64);
+static_assert(sizeof(LabSeccompNotif) == 80);
+static_assert(sizeof(LabSeccompNotifResp) == 24);
 static_assert(sizeof(LabSeccompNotifSizes) == 6);
 
 bool waited_child_ok(pid_t child) {
@@ -4836,6 +4871,8 @@ int32_t procinfo_seccomp_audit() {
     return 0;
 }
 
+int32_t procinfo_seccomp_notify_extended();
+
 int32_t procinfo_seccomp_extended() {
     if (procinfo_seccomp_sysctl() != 0) {
         return 1;
@@ -4896,6 +4933,396 @@ int32_t procinfo_seccomp_extended() {
     }
     if (!waited_child_ok(flags_child)) {
         return 71;
+    }
+    const auto notify = procinfo_seccomp_notify_extended();
+    if (notify != 0) {
+        return 80 + notify;
+    }
+    return 0;
+}
+
+int32_t receive_seccomp_notification(int32_t listener_fd, LabSeccompNotif& request) {
+    constexpr int32_t MINIOS_LAB_FS_SECCOMP_NOTIFY_RECV_RETRIES = 8;
+    for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_SECCOMP_NOTIFY_RECV_RETRIES; ++attempt) {
+        memset(&request, 0, sizeof(request));
+        errno = 0;
+        const auto result = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_RECV,
+                                    reinterpret_cast<unsigned long>(&request));
+        if (result == 0) {
+            return 0;
+        }
+        if (errno != ENOENT) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+long install_seccomp_notify_filter(unsigned long flags) {
+    LabSockFilter filter[] = {
+        {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, MINIOS_LAB_FS_SECCOMP_NR_DATA_OFFSET},
+        {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETTID},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_USER_NOTIF},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+    };
+    auto program = make_sock_fprog(filter, 4);
+    return syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, flags,
+                   reinterpret_cast<unsigned long>(&program));
+}
+
+volatile sig_atomic_t g_lab_seccomp_notify_signal = 0;
+
+void lab_seccomp_notify_signal_handler(int32_t signal) {
+    (void)signal;
+    g_lab_seccomp_notify_signal = 1;
+}
+
+int32_t procinfo_seccomp_notify_value_child(int32_t listener_fd, int64_t expected, int32_t expected_errno,
+                                            long argument) {
+    close(listener_fd);
+    errno = 0;
+    const auto result = syscall(SYS_gettid, argument);
+    if (expected_errno) {
+        if (result != -1) {
+            return 1;
+        }
+        return errno == expected_errno ? 0 : 2;
+    }
+    return result == expected ? 0 : 3;
+}
+
+int32_t procinfo_seccomp_notify_continue_child(int32_t listener_fd) {
+    close(listener_fd);
+    const auto tid = syscall(SYS_gettid, MINIOS_LAB_FS_SECCOMP_NOTIFY_CONTINUE_ARG);
+    const auto pid = syscall(SYS_getpid);
+    if (tid <= 0) {
+        return 1;
+    }
+    return tid == pid ? 0 : 2;
+}
+
+int32_t procinfo_seccomp_notify_signal_child(int32_t listener_fd, int32_t sync_fd, int64_t expected_value) {
+    close(listener_fd);
+    g_lab_seccomp_notify_signal = 0;
+    struct sigaction action{};
+    action.sa_handler = lab_seccomp_notify_signal_handler;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, nullptr) != 0) {
+        return 1;
+    }
+    if (sync_fd >= 0) {
+        const char byte = 'x';
+        if (write(sync_fd, &byte, 1) != 1) {
+            return 2;
+        }
+    }
+    errno = 0;
+    const auto result = syscall(SYS_gettid, 0x1234UL);
+    if (expected_value) {
+        if (result != expected_value) {
+            return 3;
+        }
+        return g_lab_seccomp_notify_signal == 1 ? 0 : 4;
+    }
+    if (result != -1) {
+        return 5;
+    }
+    if (errno != EINTR) {
+        return 6;
+    }
+    return g_lab_seccomp_notify_signal == 1 ? 0 : 7;
+}
+
+int32_t procinfo_seccomp_notify_basic_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    const auto listener = install_seccomp_notify_filter(MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    if (listener < 0) {
+        return 2;
+    }
+    const auto listener_fd = static_cast<int32_t>(listener);
+    if ((fcntl(listener_fd, F_GETFD) & FD_CLOEXEC) == 0) {
+        return 3;
+    }
+    errno = 0;
+    const auto duplicate = install_seccomp_notify_filter(MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    if (duplicate != -1) {
+        return 4;
+    }
+    if (errno != EBUSY) {
+        return 5;
+    }
+    errno = 0;
+    const auto bad_flags = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS,
+                                   static_cast<unsigned long>(MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_BAD_FLAGS));
+    if (bad_flags != -1) {
+        return 6;
+    }
+    if (errno != EINVAL) {
+        return 7;
+    }
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS,
+                static_cast<unsigned long>(MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)) != 0) {
+        return 8;
+    }
+    LabSeccompNotif request{};
+    memset(&request, 0x55, sizeof(request));
+    errno = 0;
+    const auto nonzero_receive = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_RECV,
+                                         reinterpret_cast<unsigned long>(&request));
+    if (nonzero_receive != -1) {
+        return 9;
+    }
+    if (errno != EINVAL) {
+        return 10;
+    }
+    const auto value_child = fork();
+    if (value_child < 0) {
+        return 11;
+    }
+    if (!value_child) {
+        _exit(procinfo_seccomp_notify_value_child(listener_fd, MINIOS_LAB_FS_SECCOMP_NOTIFY_VALUE, 0,
+                                                  MINIOS_LAB_FS_SECCOMP_NOTIFY_GETTID_ARG));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 12;
+    }
+    if (request.id == 0 || request.flags != 0) {
+        return 13;
+    }
+    if (request.pid != static_cast<uint32_t>(value_child)) {
+        return 14;
+    }
+    if (request.data.nr != static_cast<int32_t>(MINIOS_LAB_FS_SECCOMP_SYSCALL_GETTID)) {
+        return 15;
+    }
+    if (request.data.arch != MINIOS_LAB_FS_SECCOMP_AUDIT_ARCH_RISCV64) {
+        return 16;
+    }
+    if (request.data.args[0] != MINIOS_LAB_FS_SECCOMP_NOTIFY_GETTID_ARG) {
+        return 17;
+    }
+    if (request.data.instruction_pointer == 0) {
+        return 18;
+    }
+    auto request_id = request.id;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ID_VALID,
+                reinterpret_cast<unsigned long>(&request_id)) != 0) {
+        return 19;
+    }
+    LabSeccompNotifResp response{};
+    response.id = request.id;
+    response.flags = MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_INVALID_SEND_FLAG;
+    errno = 0;
+    const auto bad_response = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                                      reinterpret_cast<unsigned long>(&response));
+    if (bad_response != -1) {
+        return 20;
+    }
+    if (errno != EINVAL) {
+        return 21;
+    }
+    response.flags = MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+    response.val = 1;
+    errno = 0;
+    const auto invalid_continue = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                                          reinterpret_cast<unsigned long>(&response));
+    if (invalid_continue != -1) {
+        return 22;
+    }
+    if (errno != EINVAL) {
+        return 23;
+    }
+    response = {};
+    response.id = request.id;
+    response.val = MINIOS_LAB_FS_SECCOMP_NOTIFY_VALUE;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                reinterpret_cast<unsigned long>(&response)) != 0) {
+        return 24;
+    }
+    if (!waited_child_ok(value_child)) {
+        return 25;
+    }
+    errno = 0;
+    const auto expired_id = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ID_VALID,
+                                    reinterpret_cast<unsigned long>(&request_id));
+    if (expired_id != -1) {
+        return 26;
+    }
+    if (errno != ENOENT) {
+        return 27;
+    }
+    const auto error_child = fork();
+    if (error_child < 0) {
+        return 28;
+    }
+    if (!error_child) {
+        _exit(procinfo_seccomp_notify_value_child(listener_fd, 0, EPERM, 0));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 29;
+    }
+    response = {};
+    response.id = request.id;
+    response.error = -EPERM;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                reinterpret_cast<unsigned long>(&response)) != 0) {
+        return 30;
+    }
+    if (!waited_child_ok(error_child)) {
+        return 31;
+    }
+    const auto continue_child = fork();
+    if (continue_child < 0) {
+        return 32;
+    }
+    if (!continue_child) {
+        _exit(procinfo_seccomp_notify_continue_child(listener_fd));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 33;
+    }
+    if (request.data.args[0] != MINIOS_LAB_FS_SECCOMP_NOTIFY_CONTINUE_ARG) {
+        return 34;
+    }
+    response = {};
+    response.id = request.id;
+    response.flags = MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                reinterpret_cast<unsigned long>(&response)) != 0) {
+        return 35;
+    }
+    if (!waited_child_ok(continue_child)) {
+        return 36;
+    }
+    int32_t sync_pipe[2]{};
+    if (pipe(sync_pipe) != 0) {
+        return 37;
+    }
+    const auto interrupt_child = fork();
+    if (interrupt_child < 0) {
+        return 38;
+    }
+    if (!interrupt_child) {
+        close(sync_pipe[0]);
+        _exit(procinfo_seccomp_notify_signal_child(listener_fd, sync_pipe[1], 0));
+    }
+    close(sync_pipe[1]);
+    char sync_byte = 0;
+    if (read(sync_pipe[0], &sync_byte, 1) != 1) {
+        return 39;
+    }
+    close(sync_pipe[0]);
+    wait_monotonic_ns(MINIOS_LAB_FS_SECCOMP_NOTIFY_BLOCK_NS);
+    if (kill(interrupt_child, SIGUSR1) != 0) {
+        return 40;
+    }
+    if (!waited_child_ok(interrupt_child)) {
+        return 41;
+    }
+    const auto close_child = fork();
+    if (close_child < 0) {
+        return 42;
+    }
+    if (!close_child) {
+        _exit(procinfo_seccomp_notify_value_child(listener_fd, 0, ENOSYS, 0));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 43;
+    }
+    close(listener_fd);
+    if (!waited_child_ok(close_child)) {
+        return 44;
+    }
+    return 0;
+}
+
+int32_t procinfo_seccomp_notify_killable_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    const auto listener = install_seccomp_notify_filter(MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_NEW_LISTENER |
+                                                        MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+    if (listener < 0) {
+        return 2;
+    }
+    const auto listener_fd = static_cast<int32_t>(listener);
+    const auto ignored_child = fork();
+    if (ignored_child < 0) {
+        return 3;
+    }
+    if (!ignored_child) {
+        _exit(procinfo_seccomp_notify_signal_child(listener_fd, -1, MINIOS_LAB_FS_SECCOMP_NOTIFY_ERROR_VALUE));
+    }
+    LabSeccompNotif request{};
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 4;
+    }
+    if (kill(ignored_child, SIGUSR1) != 0) {
+        return 5;
+    }
+    wait_monotonic_ns(MINIOS_LAB_FS_SECCOMP_NOTIFY_BLOCK_NS);
+    int32_t status = 0;
+    const auto observed = waitpid(ignored_child, &status, WNOHANG);
+    if (observed != 0) {
+        return 6;
+    }
+    LabSeccompNotifResp response{};
+    response.id = request.id;
+    response.val = MINIOS_LAB_FS_SECCOMP_NOTIFY_ERROR_VALUE;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                reinterpret_cast<unsigned long>(&response)) != 0) {
+        return 7;
+    }
+    if (!waited_child_ok(ignored_child)) {
+        return 8;
+    }
+    int32_t sync_pipe[2]{};
+    if (pipe(sync_pipe) != 0) {
+        return 9;
+    }
+    const auto early_child = fork();
+    if (early_child < 0) {
+        return 10;
+    }
+    if (!early_child) {
+        close(sync_pipe[0]);
+        _exit(procinfo_seccomp_notify_signal_child(listener_fd, sync_pipe[1], 0));
+    }
+    close(sync_pipe[1]);
+    char sync_byte = 0;
+    if (read(sync_pipe[0], &sync_byte, 1) != 1) {
+        return 11;
+    }
+    close(sync_pipe[0]);
+    wait_monotonic_ns(MINIOS_LAB_FS_SECCOMP_NOTIFY_BLOCK_NS);
+    if (kill(early_child, SIGUSR1) != 0) {
+        return 12;
+    }
+    if (!waited_child_ok(early_child)) {
+        return 13;
+    }
+    close(listener_fd);
+    return 0;
+}
+
+int32_t procinfo_seccomp_notify_extended() {
+    const struct {
+        int32_t (*fn)();
+        int32_t code;
+    } scenarios[] = {{procinfo_seccomp_notify_basic_child, 1}, {procinfo_seccomp_notify_killable_child, 2}};
+    for (const auto& scenario : scenarios) {
+        const auto child = fork();
+        if (child < 0) {
+            return scenario.code;
+        }
+        if (!child) {
+            _exit(scenario.fn());
+        }
+        if (!waited_child_ok(child)) {
+            return scenario.code + 4;
+        }
     }
     return 0;
 }

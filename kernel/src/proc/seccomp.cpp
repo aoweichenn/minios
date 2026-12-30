@@ -353,8 +353,12 @@ Decision decide_action(u32 ret) {
         decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_TRAP;
         return decision;
     }
-    if (action == MINIOS_PROC_SECCOMP_RET_TRACE || action == MINIOS_PROC_SECCOMP_RET_USER_NOTIF) {
+    if (action == MINIOS_PROC_SECCOMP_RET_TRACE) {
         decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_TRACE;
+        return decision;
+    }
+    if (action == MINIOS_PROC_SECCOMP_RET_USER_NOTIF) {
+        decision.action = Action::MINIOS_PROC_SECCOMP_ACTION_USER_NOTIF;
         return decision;
     }
     if (action == MINIOS_PROC_SECCOMP_RET_LOG) {
@@ -439,13 +443,18 @@ void put(Filter* filter) {
             return;
         }
         auto* const next = filter->next;
+        if (filter->notify) {
+            auto* const notify = filter->notify;
+            filter->notify = nullptr;
+            notify_destroy(notify);
+        }
         delete[] filter->insns;
         delete filter;
         filter = next;
     }
 }
 
-Decision evaluate(u32 mode, const Filter* filter, const SeccompData& data) {
+Decision evaluate(u32 mode, Filter* filter, const SeccompData& data) {
     if (mode == MINIOS_PROC_SECCOMP_MODE_DISABLED) {
         return {};
     }
@@ -466,17 +475,20 @@ Decision evaluate(u32 mode, const Filter* filter, const SeccompData& data) {
     }
     u32 selected = MINIOS_PROC_SECCOMP_RET_ALLOW;
     bool selected_log_requested = false;
-    for (const auto* cursor = filter; cursor; cursor = cursor->next) {
+    Filter* selected_filter = nullptr;
+    for (auto* cursor = filter; cursor; cursor = cursor->next) {
         const auto result = execute_filter(cursor, data);
         const auto candidate_action = static_cast<i32>(result & MINIOS_PROC_SECCOMP_RET_ACTION_MASK);
         const auto selected_action = static_cast<i32>(selected & MINIOS_PROC_SECCOMP_RET_ACTION_MASK);
         if (candidate_action < selected_action) {
             selected = result;
             selected_log_requested = cursor->log_requested;
+            selected_filter = cursor;
         }
     }
     auto decision = decide_action(selected);
     decision.requested = selected_log_requested;
+    decision.matched = selected_filter;
     return decision;
 }
 

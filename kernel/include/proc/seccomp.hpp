@@ -6,6 +6,9 @@
 namespace sync {
 class IrqSpinLock;
 }
+namespace sched {
+struct Task;
+}
 
 namespace proc::seccomp {
 
@@ -55,6 +58,17 @@ constexpr u32 MINIOS_PROC_SECCOMP_LOG_DEFAULT_MASK =
     MINIOS_PROC_SECCOMP_LOG_ERRNO | MINIOS_PROC_SECCOMP_LOG_USER_NOTIF | MINIOS_PROC_SECCOMP_LOG_TRACE |
     MINIOS_PROC_SECCOMP_LOG_LOG;
 constexpr usize MINIOS_PROC_SECCOMP_AUDIT_RECORD_LIMIT = 32;
+constexpr u32 MINIOS_PROC_SECCOMP_USER_NOTIF_FLAG_CONTINUE = 1U << 0;
+constexpr u32 MINIOS_PROC_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP = 1U << 0;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100U;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101U;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_ID_VALID = 0x40082102U;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_ID_VALID_WRONG_DIR = 0x80082102U;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_ADDFD = 0x40182103U;
+constexpr u32 MINIOS_PROC_SECCOMP_IOCTL_NOTIF_SET_FLAGS = 0x40082104U;
+constexpr usize MINIOS_PROC_SECCOMP_NOTIF_BYTES = 80;
+constexpr usize MINIOS_PROC_SECCOMP_NOTIF_RESP_BYTES = 24;
+constexpr usize MINIOS_PROC_SECCOMP_MAX_NOTIFICATIONS = 16;
 
 struct SeccompData {
     i32 nr = 0;
@@ -72,11 +86,14 @@ struct SockFilter {
 };
 static_assert(sizeof(SockFilter) == 8);
 
+struct Notify;
+
 struct Filter {
     lib::Atomic<u32> refs{1};
     usize count = 0;
     SockFilter* insns = nullptr;
     Filter* next = nullptr;
+    Notify* notify = nullptr;
     bool log_requested = false;
     bool wait_killable_recv = false;
 };
@@ -112,7 +129,8 @@ enum class Action : u8 {
     MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD,
     MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL,
     MINIOS_PROC_SECCOMP_ACTION_TRAP,
-    MINIOS_PROC_SECCOMP_ACTION_TRACE
+    MINIOS_PROC_SECCOMP_ACTION_TRACE,
+    MINIOS_PROC_SECCOMP_ACTION_USER_NOTIF
 };
 
 struct Decision {
@@ -120,6 +138,12 @@ struct Decision {
     u32 data = 0;
     u32 raw_action = MINIOS_PROC_SECCOMP_RET_ALLOW;
     bool requested = false;
+    Filter* matched = nullptr;
+};
+
+struct NotificationOutcome {
+    bool continue_syscall = false;
+    i64 value = 0;
 };
 
 // 保护所有 ThreadState 与 Filter 链的修改和快照。
@@ -131,7 +155,15 @@ Filter* create(usize count, const SockFilter* insns, i64& error);
 void get(Filter* filter);
 void put(Filter* filter);
 // 评估当前线程的严格模式或过滤链。过滤链从最新到最旧依次执行，取约束最严的动作。
-Decision evaluate(u32 mode, const Filter* filter, const SeccompData& data);
+Decision evaluate(u32 mode, Filter* filter, const SeccompData& data);
+Notify* notify_create();
+void notify_destroy(Notify* notify);
+void notify_close(Notify* notify);
+bool notify_active(const Notify* notify);
+// 在当前任务描述符表中安装监听 fd 并取得 filter 的额外引用；失败返回负 errno。
+i64 install_listener(sched::Task& task, Filter* filter);
+// 阻塞目标线程直到监听者回复、监听关闭、信号中断或任务取消。
+NotificationOutcome handle_notification(sched::Task& task, Filter* filter, const SeccompData& data);
 // 按 actions_logged 与 filter 的 LOG flag 记录审计项；不分配，满环覆盖最旧项。
 void audit(const SeccompData& data, const Decision& decision, u32 pid, u32 tgid);
 usize format_actions_logged(char* out, usize capacity);

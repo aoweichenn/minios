@@ -240,6 +240,7 @@ constexpr u16 MINIOS_PROC_LINUX_SECCOMP_NOTIF_BYTES = 80;
 constexpr u16 MINIOS_PROC_LINUX_SECCOMP_NOTIF_RESP_BYTES = 24;
 constexpr u16 MINIOS_PROC_LINUX_SECCOMP_DATA_BYTES = 64;
 constexpr i64 MINIOS_PROC_LINUX_EOPNOTSUPP_CODE = -95;
+constexpr i64 MINIOS_PROC_LINUX_EBUSY_CODE = -16;
 constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC = 1;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW = 4;
@@ -818,9 +819,6 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     if (killable_flag && !listener_flag) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (listener_flag) {
-        return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
-    }
     if (!task.process) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
@@ -859,12 +857,42 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     filter->wait_killable_recv = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
     const auto tsync = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC) != 0;
     const auto tsync_esrch = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0;
+    if (!listener_flag) {
+        const auto attached = sched::seccomp_attach_filter(task, filter, tsync, tsync_esrch);
+        if (attached != 0) {
+            proc::seccomp::put(filter);
+            return attached;
+        }
+        return 0;
+    }
+    {
+        sync::IrqLockGuard guard(proc::seccomp::state_lock());
+        for (auto* cursor = task.seccomp.filter; cursor; cursor = cursor->next) {
+            if (proc::seccomp::notify_active(cursor->notify)) {
+                proc::seccomp::put(filter);
+                return MINIOS_PROC_LINUX_EBUSY_CODE;
+            }
+        }
+    }
+    filter->notify = proc::seccomp::notify_create();
+    if (!filter->notify) {
+        proc::seccomp::put(filter);
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto listener_fd = proc::seccomp::install_listener(task, filter);
+    if (listener_fd < 0) {
+        proc::seccomp::put(filter);
+        return listener_fd;
+    }
     const auto attached = sched::seccomp_attach_filter(task, filter, tsync, tsync_esrch);
     if (attached != 0) {
+        if (task.fd_table) {
+            (void)task.fd_table->close(static_cast<i32>(listener_fd));
+        }
         proc::seccomp::put(filter);
         return attached;
     }
-    return 0;
+    return listener_fd;
 }
 
 i64 seccomp_action_available(vaddr_t address) {
@@ -3411,6 +3439,7 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
     const auto f = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
     proc::seccomp::Decision decision{};
     proc::seccomp::SeccompData seccomp_data{};
+    proc::seccomp::Filter* seccomp_filter = nullptr;
     bool seccomp_active = false;
     {
         proc::seccomp::Snapshot snapshot{};
@@ -3428,42 +3457,60 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             decision = proc::seccomp::evaluate(snapshot.mode, snapshot.filter, seccomp_data);
             seccomp_active = true;
         }
-        if (snapshot.filter) {
-            proc::seccomp::put(snapshot.filter);
-        }
+        seccomp_filter = snapshot.filter;
     }
     if (seccomp_active) {
         proc::seccomp::audit(seccomp_data, decision, task->pid, task->group_leader().pid);
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO) {
-            return -static_cast<i64>(decision.data);
-        }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRACE) {
-            return MINIOS_PROC_LINUX_ENOSYS_CODE;
-        }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
-            sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
-        }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS) {
-            proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
-            sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
-        }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD) {
-            if (task->group_leader().active_members.load() == 1) {
-                proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_USER_NOTIF) {
+            proc::seccomp::NotificationOutcome outcome{};
+            {
+                lib::ScopedOwner<proc::seccomp::Filter, proc::seccomp::put> held(seccomp_filter);
+                seccomp_filter = nullptr;
+                outcome = proc::seccomp::handle_notification(*task, decision.matched, seccomp_data);
             }
-            sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
-        }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
-            const auto payload1 =
-                (static_cast<u64>(proc::seccomp::MINIOS_PROC_SECCOMP_AUDIT_ARCH_RISCV64) << 32) | static_cast<u32>(nr);
-            const auto queued = sched::queue_synchronous_signal(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER,
-                                                                MINIOS_PROC_LINUX_SECCOMP_SYS_CODE,
-                                                                static_cast<i32>(decision.data), frame.sepc, payload1);
-            if (!queued) {
+            if (!outcome.continue_syscall) {
+                return outcome.value;
+            }
+        } else {
+            if (seccomp_filter) {
+                proc::seccomp::put(seccomp_filter);
+                seccomp_filter = nullptr;
+            }
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_ERRNO) {
+                return -static_cast<i64>(decision.data);
+            }
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRACE) {
+                return MINIOS_PROC_LINUX_ENOSYS_CODE;
+            }
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
+                sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
+            }
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS) {
+                proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
                 sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
             }
-            return static_cast<i64>(a);
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD) {
+                if (task->group_leader().active_members.load() == 1) {
+                    proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
+                }
+                sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+            }
+            if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
+                const auto payload1 = (static_cast<u64>(proc::seccomp::MINIOS_PROC_SECCOMP_AUDIT_ARCH_RISCV64) << 32) |
+                                      static_cast<u32>(nr);
+                const auto queued =
+                    sched::queue_synchronous_signal(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER,
+                                                    MINIOS_PROC_LINUX_SECCOMP_SYS_CODE, static_cast<i32>(decision.data),
+                                                    frame.sepc, payload1);
+                if (!queued) {
+                    sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+                }
+                return static_cast<i64>(a);
+            }
         }
+    }
+    if (seccomp_filter) {
+        proc::seccomp::put(seccomp_filter);
     }
     const auto fd = static_cast<i32>(a);
     if (nr >= detail::MINIOS_PROC_LINUX_KILL_NUMBER && nr <= detail::MINIOS_PROC_LINUX_SIGRETURN_NUMBER) {

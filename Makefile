@@ -112,6 +112,7 @@ CXX_SRCS := \
 	kernel/src/sched/process.cpp \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/seccomp.cpp \
+	kernel/src/proc/seccomp_notify.cpp \
 	kernel/src/proc/coredump.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/linux_ipc.cpp \

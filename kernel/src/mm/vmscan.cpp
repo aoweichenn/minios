@@ -843,6 +843,40 @@ u64 oom_badness(const sched::Task* task) {
     return adj > 1 ? static_cast<u64>(adj) : 1ULL;
 }
 
+u64 oom_score(const sched::Task* task) {
+    if (!task) {
+        return 0;
+    }
+    if (task->is_idle || task->pid <= 1) {
+        return 0;
+    }
+    if (!task->mm) {
+        return 0;
+    }
+    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return 0;
+    }
+    if (task->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return 0;
+    }
+    if (task->oom_score_adj <= MINIOS_MM_OOM_IMMUNE_SCORE) {
+        return 0;
+    }
+    const auto stats = buddy::stats();
+    const auto total = stats.managed_pages ? stats.managed_pages : 1ULL;
+    const auto points = task->mm->rss_pages + task->mm->swap_pages;
+    const auto adj_scaled = static_cast<i64>(task->oom_score_adj) * static_cast<i64>(total / 1000ULL);
+    const auto badness = static_cast<i64>(points) + adj_scaled;
+    auto score = (1000 + badness * 1000 / static_cast<i64>(total)) * 2 / 3;
+    if (score < 0) {
+        score = 0;
+    }
+    if (score > 2000) {
+        score = 2000;
+    }
+    return static_cast<u64>(score);
+}
+
 OomCandidate select_oom_victim() {
     OomCandidate best{};
     sched::for_each_task(

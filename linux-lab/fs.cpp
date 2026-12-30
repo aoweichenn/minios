@@ -2453,6 +2453,109 @@ int32_t procinfo_pdeathsig() {
     return byte == '1' ? 0 : 8;
 }
 
+bool decimal_whitespace(char value) {
+    if (value == ' ' || value == '\t') {
+        return true;
+    }
+    return value == '\n';
+}
+
+bool parse_decimal_fields(const char* text, uint64_t* values, size_t count) {
+    const char* p = text;
+    for (size_t i = 0; i < count; ++i) {
+        while (decimal_whitespace(*p)) {
+            ++p;
+        }
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint64_t value = 0;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + static_cast<uint64_t>(*p - '0');
+            ++p;
+        }
+        values[i] = value;
+    }
+    while (decimal_whitespace(*p)) {
+        ++p;
+    }
+    return *p == '\0';
+}
+
+int32_t procinfo_memory_views() {
+    char text[256]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/statm", text, sizeof(text), length)) {
+        return 1;
+    }
+    uint64_t fields[7]{};
+    if (!parse_decimal_fields(text, fields, 7)) {
+        return 2;
+    }
+    if (!fields[0] || !fields[1]) {
+        return 3;
+    }
+    if (fields[0] < fields[1]) {
+        return 3;
+    }
+    constexpr size_t MINIOS_LAB_FS_PROC_GROW_BYTES = 8192;
+    constexpr size_t MINIOS_LAB_FS_PROC_GROW_STRIDE = 4096;
+    const auto mapped =
+        mmap(nullptr, MINIOS_LAB_FS_PROC_GROW_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) {
+        return 4;
+    }
+    auto* const bytes = static_cast<volatile uint8_t*>(mapped);
+    bytes[0] = 1;
+    bytes[MINIOS_LAB_FS_PROC_GROW_STRIDE] = 2;
+    if (!read_status_text("/proc/self/statm", text, sizeof(text), length)) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_GROW_BYTES);
+        return 5;
+    }
+    uint64_t grown[7]{};
+    if (!parse_decimal_fields(text, grown, 7)) {
+        munmap(mapped, MINIOS_LAB_FS_PROC_GROW_BYTES);
+        return 6;
+    }
+    munmap(mapped, MINIOS_LAB_FS_PROC_GROW_BYTES);
+    if (grown[0] < fields[0] + 2) {
+        return 7;
+    }
+    if (grown[1] < fields[1] + 2) {
+        return 7;
+    }
+    if (!read_status_text("/proc/self/oom_score", text, sizeof(text), length)) {
+        return 8;
+    }
+    uint64_t score[1]{};
+    if (!parse_decimal_fields(text, score, 1) || score[0] > 2000) {
+        return 9;
+    }
+    const auto base_score = score[0];
+    if (!write_text_to_path("/proc/self/oom_score_adj", "-1000\n")) {
+        return 10;
+    }
+    if (!read_status_text("/proc/self/oom_score", text, sizeof(text), length)) {
+        return 11;
+    }
+    if (!parse_decimal_fields(text, score, 1) || score[0] != 0) {
+        return 12;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "1000\n")) {
+        return 13;
+    }
+    if (!read_status_text("/proc/self/oom_score", text, sizeof(text), length)) {
+        return 14;
+    }
+    if (!parse_decimal_fields(text, score, 1) || score[0] <= base_score) {
+        return 15;
+    }
+    if (!write_text_to_path("/proc/self/oom_score_adj", "0\n")) {
+        return 16;
+    }
+    return 0;
+}
+
 int32_t procinfo_timer_controls() {
     if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 50000) {
         return 1;
@@ -2764,6 +2867,14 @@ int32_t procinfo() {
         umask(saved_mask);
         return 120;
     }
+    if (!directory_has_entry("/proc/self", "statm")) {
+        umask(saved_mask);
+        return 121;
+    }
+    if (!directory_has_entry("/proc/self", "oom_score")) {
+        umask(saved_mask);
+        return 122;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -2788,6 +2899,11 @@ int32_t procinfo() {
     if (timer_controls) {
         umask(saved_mask);
         return 180 + timer_controls;
+    }
+    const auto memory_views = procinfo_memory_views();
+    if (memory_views) {
+        umask(saved_mask);
+        return 140 + memory_views;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

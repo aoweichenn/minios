@@ -44,7 +44,9 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_NS_DIR_KIND = 21,
     MINIOS_FS_PROCFS_NS_USER_KIND = 22,
     MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND = 23,
-    MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND = 24
+    MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND = 24,
+    MINIOS_FS_PROCFS_STATM_KIND = 25,
+    MINIOS_FS_PROCFS_OOM_SCORE_KIND = 26
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -362,6 +364,30 @@ usize render_oom_score_adj(char* tmp, usize capacity, u32 pid) {
     return lib::ksnprintf(tmp, capacity, "%d\n", task->oom_score_adj);
 }
 
+usize render_statm(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->mm) {
+        return 0;
+    }
+    u64 virtual_pages = 0;
+    {
+        sync::IrqLockGuard guard(task->mm->lock);
+        for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
+            const auto* const area = lib::container_of(node, &mm::VmArea::link);
+            virtual_pages += (area->end - area->start) / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+    }
+    return lib::ksnprintf(tmp, capacity, "%lu %lu 0 0 0 0 0\n", virtual_pages, task->mm->rss_pages);
+}
+
+usize render_oom_score(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task) {
+        return 0;
+    }
+    return lib::ksnprintf(tmp, capacity, "%lu\n", mm::vmscan::oom_score(task));
+}
+
 usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
     auto* const task = resolve_visible_task(pid);
     if (!task) {
@@ -479,6 +505,12 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
         return render_timer_slack_ns(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATM_KIND) {
+        return render_statm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND) {
+        return render_oom_score(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_FILE_KIND) {
         return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux);
@@ -1049,6 +1081,10 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
     } else if (strcmp(name, "timerslack_ns") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
+    } else if (strcmp(name, "statm") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_STATM_KIND;
+    } else if (strcmp(name, "oom_score") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND;
     } else if (pid_subdirectory(name)) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1075,7 +1111,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const char* const names[] = {"status",  "stat",      "cmdline", "environ",       "comm",
                                  "maps",    "limits",    "fd",      "fdinfo",        "uid_map",
-                                 "gid_map", "setgroups", "ns",      "oom_score_adj", "timerslack_ns"};
+                                 "gid_map", "setgroups", "ns",      "oom_score_adj", "timerslack_ns",
+                                 "statm",   "oom_score"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

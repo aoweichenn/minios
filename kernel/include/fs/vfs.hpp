@@ -225,6 +225,17 @@ struct FileOps {
 };
 
 constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
+enum class OverlayRedirectMode : u8 {
+    MINIOS_FS_OVERLAY_REDIRECT_OFF,
+    MINIOS_FS_OVERLAY_REDIRECT_FOLLOW,
+    MINIOS_FS_OVERLAY_REDIRECT_NOFOLLOW,
+    MINIOS_FS_OVERLAY_REDIRECT_ON,
+};
+struct OverlayCreateOptions {
+    bool userxattr = false;
+    bool metacopy = false;
+    OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
+};
 
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
@@ -251,6 +262,7 @@ struct Superblock {
     const lib::Atomic<u64>* external_version = nullptr;
     [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
+    void (*destroy_fs_priv)(Superblock* sb) = nullptr;
     void* fs_priv = nullptr;
 };
 
@@ -637,10 +649,11 @@ Superblock* create_devfs();
 Superblock* create_minifs(bool format_if_needed = true);
 // 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr,
-                             proc::userns::UserNamespace* owner = nullptr);
+                             proc::userns::UserNamespace* owner = nullptr, const OverlayCreateOptions& options = {});
 // 多下层联合视图：lower_paths[0] 优先级最高，层数不超过 MINIOS_FS_OVERLAY_LOWER_LIMIT。
 Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
-                             Superblock* private_upper = nullptr, proc::userns::UserNamespace* owner = nullptr);
+                             Superblock* private_upper = nullptr, proc::userns::UserNamespace* owner = nullptr,
+                             const OverlayCreateOptions& options = {});
 // 创建以 root 为视图根的 cgroup2 挂载 superblock；调用者持有挂载表引用。
 Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner = nullptr);
 

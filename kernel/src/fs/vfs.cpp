@@ -1831,6 +1831,7 @@ namespace {
 struct alignas(arch::MINIOS_ARCH_CACHE_LINE_BYTES) PathSlot {
     sync::TicketSpinLock lock;
     usize depth = 0;
+    bool writing = false;
 };
 PathSlot g_path_slots[arch::MINIOS_ARCH_SMP_CPU_LIMIT];
 u64 g_rename_epoch = 0;  // 只在路径读写区内访问。
@@ -1864,8 +1865,15 @@ private:
 
 class PathWrite {
 public:
-    PathWrite() : enabled_(arch::irq_enabled()) {
+    PathWrite() : enabled_(arch::irq_enabled()), nested_(false) {
         arch::disable_irq();
+        auto& current = g_path_slots[arch::current_cpu().cpu_index];
+        // 联合文件系统可能在改名回调内对后备文件系统执行嵌套改名，同一写者只累加深度。
+        if (current.depth && current.writing) {
+            this->nested_ = true;
+            ++current.depth;
+            return;
+        }
         // overlay 写入路径可能已持有 inode 锁再进入路径查找。不能持有部分槽等待它退出。
         for (;;) {
             usize acquired = 0;
@@ -1885,12 +1893,17 @@ public:
             }
             arch::cpu_relax();
         }
-        ++g_path_slots[arch::current_cpu().cpu_index].depth;
+        current.writing = true;
+        ++current.depth;
     }
     ~PathWrite() {
-        --g_path_slots[arch::current_cpu().cpu_index].depth;
-        for (auto& slot : g_path_slots) {
-            slot.lock.unlock();
+        auto& current = g_path_slots[arch::current_cpu().cpu_index];
+        --current.depth;
+        if (!this->nested_) {
+            current.writing = false;
+            for (auto& slot : g_path_slots) {
+                slot.lock.unlock();
+            }
         }
         if (this->enabled_) {
             arch::enable_irq();
@@ -1901,6 +1914,7 @@ public:
 
 private:
     bool enabled_;
+    bool nested_;
 };
 
 bool valid_path(const char* path) {
@@ -2511,6 +2525,11 @@ void release_private_tree(Superblock* sb) {
             }
         }
         delete entry;
+    }
+    if (sb->destroy_fs_priv) {
+        sb->destroy_fs_priv(sb);
+        sb->destroy_fs_priv = nullptr;
+        sb->fs_priv = nullptr;
     }
     proc::userns::put(sb->user_ns);
     sb->user_ns = nullptr;
@@ -3697,7 +3716,64 @@ struct OverlayMountOptions {
     usize lower_count = 0;
     PathText upper;
     PathText work;
+    bool userxattr = false;
+    bool metacopy = false;
+    OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
 };
+
+bool overlay_bool_value(const char* value, usize length, bool& enabled) {
+    if (length == 2 && strncmp(value, "on", length) == 0) {
+        enabled = true;
+        return true;
+    }
+    if (length == 3 && strncmp(value, "off", length) == 0) {
+        enabled = false;
+        return true;
+    }
+    if (length == 1 && value[0] == '1') {
+        enabled = true;
+        return true;
+    }
+    if (length == 1 && value[0] == '0') {
+        enabled = false;
+        return true;
+    }
+    if (length == 3 && strncmp(value, "yes", length) == 0) {
+        enabled = true;
+        return true;
+    }
+    if (length == 2 && strncmp(value, "no", length) == 0) {
+        enabled = false;
+        return true;
+    }
+    return false;
+}
+
+bool overlay_redirect_value(const char* value, usize length, OverlayRedirectMode& mode) {
+    if (length == 2 && strncmp(value, "on", length) == 0) {
+        mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON;
+        return true;
+    }
+    if (length == 3 && strncmp(value, "off", length) == 0) {
+        mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
+        return true;
+    }
+    if (length == 6 && strncmp(value, "follow", length) == 0) {
+        mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW;
+        return true;
+    }
+    if (length == 8 && strncmp(value, "nofollow", length) == 0) {
+        mode = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_NOFOLLOW;
+        return true;
+    }
+    bool bool_mode = false;
+    if (!overlay_bool_value(value, length, bool_mode)) {
+        return false;
+    }
+    mode = bool_mode ? OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON
+                     : OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
+    return true;
+}
 
 bool assign_overlay_path(PathText& target, const char* value, usize length, bool& present) {
     if (present) {
@@ -3752,6 +3828,9 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     bool have_lower = false;
     bool have_upper = false;
     bool have_work = false;
+    bool have_userxattr = false;
+    bool have_metacopy = false;
+    bool have_redirect = false;
     const char* cursor = data;
     while (*cursor) {
         const char* end = cursor;
@@ -3764,7 +3843,27 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
         }
         const auto key_length = static_cast<usize>(equals - cursor);
         if (overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY) && equals == end) {
-            // 课程 overlayfs 直接使用内存 xattr，无需额外命名空间开关。
+            if (have_userxattr) {
+                return false;
+            }
+            options.userxattr = true;
+            have_userxattr = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, "metacopy")) {
+            if (have_metacopy) {
+                return false;
+            }
+            if (!overlay_bool_value(equals + 1, static_cast<usize>(end - equals - 1), options.metacopy)) {
+                return false;
+            }
+            have_metacopy = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, "redirect_dir")) {
+            if (have_redirect) {
+                return false;
+            }
+            if (!overlay_redirect_value(equals + 1, static_cast<usize>(end - equals - 1), options.redirect)) {
+                return false;
+            }
+            have_redirect = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
             if (have_lower) {
                 return false;
@@ -3792,7 +3891,24 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
         }
     }
-    return have_lower && have_upper && have_work;
+    if (!have_lower || !have_upper) {
+        return false;
+    }
+    if (!have_work) {
+        return false;
+    }
+    if (options.metacopy && options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON) {
+        return false;
+    }
+    if (options.userxattr) {
+        if (options.metacopy) {
+            return false;
+        }
+        if (options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF) {
+            return false;
+        }
+    }
+    return true;
 }
 
 FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, const char* data) {
@@ -3897,7 +4013,11 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     }
     auto* const current_task = sched::current();
     auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
-    auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner);
+    OverlayCreateOptions create_options{};
+    create_options.userxattr = options->userxattr;
+    create_options.metacopy = options->metacopy;
+    create_options.redirect = options->redirect;
+    auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }

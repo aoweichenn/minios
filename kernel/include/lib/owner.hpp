@@ -30,6 +30,16 @@ public:
         this->owned_ = nullptr;
         return borrowed;
     }
+    void reset(T* owned = nullptr) {
+        if (this->owned_ == owned) {
+            return;
+        }
+        auto* const previous = this->owned_;
+        this->owned_ = owned;
+        if (previous) {
+            Dispose(previous);
+        }
+    }
 
 private:
     T* owned_;

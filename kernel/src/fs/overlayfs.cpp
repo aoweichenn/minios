@@ -13,8 +13,14 @@ namespace {
 constexpr char MINIOS_FS_OVERLAY_WHITEOUT_PREFIX[] = ".wh.";
 constexpr char MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR[] = "user.overlay.opaque";
 constexpr char MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR[] = "trusted.overlay.opaque";
+constexpr char MINIOS_FS_OVERLAY_REDIRECT_USER_XATTR[] = "user.overlay.redirect";
+constexpr char MINIOS_FS_OVERLAY_REDIRECT_TRUSTED_XATTR[] = "trusted.overlay.redirect";
+constexpr char MINIOS_FS_OVERLAY_METACOPY_USER_XATTR[] = "user.overlay.metacopy";
+constexpr char MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR[] = "trusted.overlay.metacopy";
 constexpr char MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE = 'y';
 constexpr usize MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES = 2;
+constexpr char MINIOS_FS_OVERLAY_XATTR_PREFIX_USER[] = "user.overlay.";
+constexpr char MINIOS_FS_OVERLAY_XATTR_PREFIX_TRUSTED[] = "trusted.overlay.";
 constexpr u32 MINIOS_FS_OVERLAY_CREATE_FLAGS =
     MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
 constexpr usize MINIOS_FS_OVERLAY_BATCH_ENTRIES = 32;
@@ -45,7 +51,106 @@ void free_path(char* path) {
 using Path = lib::ScopedOwner<char, free_path>;
 using Handle = lib::ScopedOwner<File, close>;
 
-// 路径按实际长度分配，避免每层目录在内核栈上保留 PATH_MAX 字节。
+char* empty_path() {
+    auto* const path = new char[1];
+    if (path) {
+        path[0] = '\0';
+    }
+    return path;
+}
+
+char* append_path(const char* base, const char* suffix) {
+    if (!base || !suffix) {
+        return nullptr;
+    }
+    const auto base_length = strlen(base);
+    const auto suffix_length = strlen(suffix);
+    const auto separator = base_length && (suffix_length == 0 || suffix[0] != '/') ? 1 : 0;
+    if (base_length > abi::MINIOS_ABI_FILE_PATH_BYTES - 1) {
+        return nullptr;
+    }
+    if (suffix_length > abi::MINIOS_ABI_FILE_PATH_BYTES - 1 - base_length - separator) {
+        return nullptr;
+    }
+    const auto bytes = base_length + separator + suffix_length + 1;
+    auto* const path = new char[bytes];
+    if (!path) {
+        return nullptr;
+    }
+    memcpy(path, base, base_length);
+    if (separator) {
+        path[base_length] = '/';
+    }
+    memcpy(path + base_length + separator, suffix, suffix_length + 1);
+    return path;
+}
+
+char* join_data_path(const char* base, const char* rel) {
+    if (!base || !rel) {
+        return nullptr;
+    }
+    if (rel[0] == '/') {
+        const auto bytes = strlen(rel) + 1;
+        auto* const path = new char[bytes];
+        if (path) {
+            memcpy(path, rel, bytes);
+        }
+        return path;
+    }
+    const auto base_length = strlen(base);
+    const auto rel_length = strlen(rel);
+    if (base_length > abi::MINIOS_ABI_FILE_PATH_BYTES - 2) {
+        return nullptr;
+    }
+    if (rel_length > abi::MINIOS_ABI_FILE_PATH_BYTES - 2 - base_length) {
+        return nullptr;
+    }
+    auto* const path = new char[base_length + 1 + rel_length + 1];
+    if (!path) {
+        return nullptr;
+    }
+    memcpy(path, base, base_length);
+    path[base_length] = '/';
+    memcpy(path + base_length + 1, rel, rel_length + 1);
+    return path;
+}
+
+bool valid_redirect_path(const char* value) {
+    if (!value || !value[0]) {
+        return false;
+    }
+    const auto length = strlen(value);
+    if (length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return false;
+    }
+    usize offset = value[0] == '/' ? 1 : 0;
+    if (offset == length) {
+        return false;
+    }
+    while (offset < length) {
+        const auto start = offset;
+        while (offset < length && value[offset] != '/') {
+            ++offset;
+        }
+        const auto component = offset - start;
+        if (!component) {
+            return false;
+        }
+        if (component == 1 && value[start] == '.') {
+            return false;
+        }
+        if (component == 2) {
+            if (value[start] == '.' && value[start + 1] == '.') {
+                return false;
+            }
+        }
+        if (offset < length) {
+            ++offset;
+        }
+    }
+    return true;
+}
+
 char* join(const char* base, const char* name, const char* prefix = "") {
     const auto parent = strlen(base);
     const auto extra = strlen(prefix);
@@ -68,13 +173,35 @@ char* join(const char* base, const char* name, const char* prefix = "") {
     return path;
 }
 
+struct OverlayConfig {
+    OverlayCreateOptions options{};
+    usize lower_count = 0;
+    char* lower_roots[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+
+    OverlayConfig() = default;
+    ~OverlayConfig() {
+        for (usize i = 0; i < this->lower_count; ++i) {
+            delete[] this->lower_roots[i];
+        }
+    }
+    OverlayConfig(const OverlayConfig&) = delete;
+    OverlayConfig& operator=(const OverlayConfig&) = delete;
+};
+
 struct OverlayNode {
     Path upper;
+    Path rel;
+    Path data_rel;
     char* lowers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     usize lower_count = 0;
+    OverlayConfig* config = nullptr;
     File* backing = nullptr;
+    File* data_backing = nullptr;
     bool copied = false;
-    OverlayNode(char* up, char* const* low_paths, usize count) : upper(up), lower_count(count) {
+    bool metacopy = false;
+    OverlayNode(char* up, char* relative, char* data_relative, char* const* low_paths, usize count,
+                OverlayConfig* overlay_config)
+            : upper(up), rel(relative), data_rel(data_relative), lower_count(count), config(overlay_config) {
         for (usize i = 0; i < count && i < MINIOS_FS_OVERLAY_LOWER_LIMIT; ++i) {
             this->lowers[i] = low_paths[i];
         }
@@ -83,6 +210,7 @@ struct OverlayNode {
         for (usize i = 0; i < this->lower_count; ++i) {
             delete[] this->lowers[i];
         }
+        close(this->data_backing);
         close(this->backing);
     }
     OverlayNode(const OverlayNode&) = delete;
@@ -91,6 +219,59 @@ struct OverlayNode {
 
 OverlayNode& node_of(Inode* inode) {
     return *static_cast<OverlayNode*>(inode->fs_priv);
+}
+
+const char* overlay_xattr_name(const OverlayNode& node, const char* user_name, const char* trusted_name) {
+    return node.config && node.config->options.userxattr ? user_name : trusted_name;
+}
+
+i64 get_overlay_xattr(const OverlayNode& node, Inode& inode, const char* user_name, const char* trusted_name, void* out,
+                      usize capacity) {
+    return get_xattr(inode, overlay_xattr_name(node, user_name, trusted_name), out, capacity);
+}
+
+bool set_overlay_xattr(const OverlayNode& node, Inode& inode, const char* user_name, const char* trusted_name,
+                       const void* value, usize size) {
+    const auto result = set_xattr(&inode, overlay_xattr_name(node, user_name, trusted_name), value, size, 0);
+    return result == 0;
+}
+
+bool remove_overlay_xattr(const OverlayNode& node, Inode& inode, const char* user_name, const char* trusted_name) {
+    const auto result = remove_xattr(&inode, overlay_xattr_name(node, user_name, trusted_name));
+    return result == 0 || result == static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_DATA_CODE);
+}
+
+bool is_internal_overlay_xattr(const char* name) {
+    return strncmp(name, MINIOS_FS_OVERLAY_XATTR_PREFIX_USER, strlen(MINIOS_FS_OVERLAY_XATTR_PREFIX_USER)) == 0 ||
+           strncmp(name, MINIOS_FS_OVERLAY_XATTR_PREFIX_TRUSTED, strlen(MINIOS_FS_OVERLAY_XATTR_PREFIX_TRUSTED)) == 0;
+}
+
+void strip_internal_overlay_xattrs(Inode& inode) {
+    sync::IrqLockGuard guard(inode.xattr_lock);
+    if (!inode.xattrs) {
+        return;
+    }
+    usize kept = 0;
+    for (usize i = 0; i < inode.xattrs->count; ++i) {
+        if (is_internal_overlay_xattr(inode.xattrs->entries[i].name)) {
+            continue;
+        }
+        if (kept != i) {
+            inode.xattrs->entries[kept] = inode.xattrs->entries[i];
+        }
+        ++kept;
+    }
+    inode.xattrs->count = static_cast<u32>(kept);
+}
+
+bool read_overlay_redirect(const OverlayNode& node, Inode& inode, char* out, usize capacity) {
+    const auto length = get_overlay_xattr(node, inode, MINIOS_FS_OVERLAY_REDIRECT_USER_XATTR,
+                                          MINIOS_FS_OVERLAY_REDIRECT_TRUSTED_XATTR, out, capacity);
+    if (length <= 0 || static_cast<usize>(length) >= capacity) {
+        return false;
+    }
+    out[length] = '\0';
+    return valid_redirect_path(out);
 }
 
 bool directory_opaque(const OverlayNode& node) {
@@ -103,15 +284,10 @@ bool directory_opaque(const OverlayNode& node) {
     if (!node.backing->inode) {
         return false;
     }
-    const char* const names[]{MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR, MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR};
-    for (const auto* const name : names) {
-        char value[MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES]{};
-        const auto length = get_xattr(*node.backing->inode, name, value, sizeof(value));
-        if (length >= 1 && value[0] == MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE) {
-            return true;
-        }
-    }
-    return false;
+    char value[MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES]{};
+    const auto length = get_overlay_xattr(node, *node.backing->inode, MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR,
+                                          MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR, value, sizeof(value));
+    return length >= 1 && value[0] == MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE;
 }
 
 void free_lower_paths(char* const* paths, usize count) {
@@ -331,15 +507,154 @@ void install_copy(Inode& inode, File* copy, CopyTarget target) {
     }
 }
 
+bool open_metacopy_data(OverlayNode& node, FileError& error) {
+    if (node.data_backing) {
+        return true;
+    }
+    for (usize i = 0; i < node.lower_count; ++i) {
+        bool exists = false;
+        if (!probe(node.lowers[i], exists)) {
+            error = FileError::MINIOS_FS_ERROR_IO_CODE;
+            return false;
+        }
+        if (!exists) {
+            continue;
+        }
+        FileError current{};
+        auto* const data = open_checked(node.lowers[i], MINIOS_FS_OPEN_RDONLY_MODE, current);
+        if (data) {
+            node.data_backing = data;
+            return true;
+        }
+        error = current;
+        return false;
+    }
+    error = FileError::MINIOS_FS_ERROR_MISSING_CODE;
+    return false;
+}
+
+bool upper_is_metacopy(const OverlayNode& node, Inode& upper) {
+    if (upper.type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return false;
+    }
+    const auto length = get_overlay_xattr(node, upper, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                                          MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, nullptr, 0);
+    return length >= 0;
+}
+
+bool metadata_copy_up(Inode& inode) {
+    auto& node = node_of(&inode);
+    if (!node.backing || !node.backing->inode) {
+        return false;
+    }
+    Handle upper(create_upper(node.upper.get(), nullptr));
+    if (!upper) {
+        return false;
+    }
+    if (!copy_backing_state(*node.backing->inode, *upper->inode)) {
+        close(upper.release());
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    const u8 empty = 0;
+    if (!set_overlay_xattr(node, *upper->inode, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                           MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, &empty, 0)) {
+        close(upper.release());
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    if (!upper->inode->iops || !upper->inode->iops->truncate) {
+        close(upper.release());
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    {
+        sync::IrqLockGuard mutation(upper->inode->mutation_lock);
+        if (!upper->inode->iops->truncate(upper->inode, node.backing->inode->size)) {
+            close(upper.release());
+            (void)unlink(node.upper.get());
+            return false;
+        }
+    }
+    File* const data_backing = node.backing;
+    node.backing = upper.release();
+    node.data_backing = data_backing;
+    node.copied = true;
+    node.metacopy = true;
+    return true;
+}
+
+bool materialize_metacopy(Inode& inode) {
+    auto& node = node_of(&inode);
+    if (!node.metacopy) {
+        return true;
+    }
+    if (!node.data_backing) {
+        FileError error{};
+        if (!open_metacopy_data(node, error)) {
+            return false;
+        }
+    }
+    if (!node.backing || !node.backing->inode) {
+        return false;
+    }
+    Handle stage(open_temporary());
+    if (!stage) {
+        return false;
+    }
+    node.data_backing->offset = 0;
+    const auto complete = replace_contents(node.data_backing, stage.get());
+    if (complete != MINIOS_ABI_FILE_PUBLISH_COMPLETE) {
+        return false;
+    }
+    auto* const upper = node.backing->inode;
+    if (!upper->iops || !upper->iops->replace) {
+        return false;
+    }
+    sync::IrqLockGuard mutation(upper->mutation_lock);
+    const auto outcome = upper->iops->replace(upper, stage->inode);
+    if (outcome == MINIOS_ABI_FILE_NOT_PUBLISHED) {
+        return false;
+    }
+    if (!remove_overlay_xattr(node, *upper, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                              MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR)) {
+        return false;
+    }
+    close(node.data_backing);
+    node.data_backing = nullptr;
+    node.metacopy = false;
+    inode.size = upper->size;
+    return true;
+}
+
 // 调用者持有联合 inode 的 io_lock。已有句柄始终指向完整版本。
-bool copy_up(Inode* inode) {
+bool copy_up(Inode* inode, bool metadata_only = false) {
     BackingPaths paths;
     auto& node = node_of(inode);
     if (node.copied) {
+        if (node.metacopy && !metadata_only) {
+            return materialize_metacopy(*inode);
+        }
         return true;
     }
     if (!node.backing) {
         return false;
+    }
+    if (metadata_only) {
+        if (node.config) {
+            const auto metacopy = node.config->options.metacopy;
+            if (metacopy && inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+                if (node.backing->inode && node.backing->inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+                    const auto target = copy_target(*inode);
+                    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_ERROR) {
+                        return false;
+                    }
+                    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_UPPER) {
+                        return metadata_copy_up(*inode);
+                    }
+                }
+            }
+        }
     }
     Handle stage(open_temporary());
     if (!stage) {
@@ -374,7 +689,11 @@ bool copy_up(Inode* inode) {
 
 isize ovl_file_read(File* file, void* buf, usize bytes) {
     sync::IrqLockGuard guard(file->inode->io_lock);
-    auto* const backing = node_of(file->inode).backing;
+    auto& node = node_of(file->inode);
+    auto* const backing = node.metacopy ? node.data_backing : node.backing;
+    if (!backing) {
+        return -1;
+    }
     backing->offset = file->offset;
     const auto flags = backing->flags;
     backing->flags |= file->flags & MINIOS_FS_OPEN_DIRECT_MASK;
@@ -486,6 +805,9 @@ abi::PublishResult ovl_replace(Inode* target, Inode* stage) {
     if (!node.copied) {
         return replace_lower(*target, stage);
     }
+    if (node.metacopy && !materialize_metacopy(*target)) {
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
+    }
     auto* const upper = node.backing->inode;
     if (!upper->iops || !upper->iops->replace) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
@@ -510,7 +832,7 @@ bool ovl_set_metadata(Inode* inode, u32 mode, u32 uid, u32 gid) {
         return false;
     }
     sync::IrqLockGuard guard(inode->io_lock);
-    if (!copy_up(inode)) {
+    if (!copy_up(inode, true)) {
         return false;
     }
     auto* const backing = node_of(inode).backing;
@@ -525,7 +847,7 @@ bool ovl_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
         return false;
     }
     sync::IrqLockGuard guard(inode->io_lock);
-    if (!copy_up(inode)) {
+    if (!copy_up(inode, true)) {
         return false;
     }
     auto* const backing = node_of(inode).backing;
@@ -539,20 +861,88 @@ bool ovl_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
     return true;
 }
 
+struct SavedOverlayXattrs {
+    struct Entry {
+        const char* user_name;
+        const char* trusted_name;
+        u8* data = nullptr;
+        usize size = 0;
+        bool present = false;
+    };
+    Entry entries[3]{
+        {MINIOS_FS_OVERLAY_REDIRECT_USER_XATTR, MINIOS_FS_OVERLAY_REDIRECT_TRUSTED_XATTR, nullptr, 0, false},
+        {MINIOS_FS_OVERLAY_METACOPY_USER_XATTR, MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, nullptr, 0, false},
+        {MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR, MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR, nullptr, 0, false}};
+
+    ~SavedOverlayXattrs() {
+        for (auto& entry : this->entries) {
+            delete[] entry.data;
+        }
+    }
+    SavedOverlayXattrs() = default;
+    SavedOverlayXattrs(const SavedOverlayXattrs&) = delete;
+    SavedOverlayXattrs& operator=(const SavedOverlayXattrs&) = delete;
+
+    [[nodiscard]] bool save(const OverlayNode& node, Inode& backing) {
+        for (auto& entry : this->entries) {
+            const auto length = get_overlay_xattr(node, backing, entry.user_name, entry.trusted_name, nullptr, 0);
+            if (length < 0) {
+                continue;
+            }
+            entry.present = true;
+            entry.size = static_cast<usize>(length);
+            if (!entry.size) {
+                continue;
+            }
+            entry.data = new u8[entry.size];
+            if (!entry.data) {
+                return false;
+            }
+            if (get_overlay_xattr(node, backing, entry.user_name, entry.trusted_name, entry.data, entry.size) !=
+                length) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool restore(const OverlayNode& node, Inode& backing) const {
+        const u8 empty = 0;
+        for (const auto& entry : this->entries) {
+            if (!entry.present) {
+                continue;
+            }
+            const void* const value = entry.data ? static_cast<const void*>(entry.data) : &empty;
+            if (!set_overlay_xattr(node, backing, entry.user_name, entry.trusted_name, value, entry.size)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 bool ovl_store_xattrs(Inode* inode, const u8* data, usize length) {
     if (!inode) {
         return false;
     }
     sync::IrqLockGuard guard(inode->io_lock);
-    if (!copy_up(inode)) {
+    if (!copy_up(inode, true)) {
         return false;
     }
-    auto* const backing = node_of(inode).backing;
+    auto& node = node_of(inode);
+    auto* const backing = node.backing;
     if (!backing || !backing->inode) {
         return false;
     }
+    SavedOverlayXattrs saved;
+    if (!saved.save(node, *backing->inode)) {
+        return false;
+    }
     const auto* const source_ns = inode->sb ? inode->sb->user_ns : nullptr;
-    return replace_inode_xattrs(*backing->inode, data, length, source_ns);
+    if (!replace_inode_xattrs(*backing->inode, data, length, source_ns)) {
+        return false;
+    }
+    return saved.restore(node, *backing->inode);
 }
 
 void destroy_overlay(Inode* inode) {
@@ -650,8 +1040,16 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
     }
     auto& parent = node_of(dir);
     Path upper(join(parent.upper.get(), name));
+    Path rel(join(parent.rel.get(), name));
+    Path data_rel(join(parent.data_rel.get(), name));
     char* lowers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
-    if (!upper || !join_lower_paths(parent, name, lowers)) {
+    const auto lowers_ready = join_lower_paths(parent, name, lowers);
+    if (!upper || !rel) {
+        free_lower_paths(lowers, parent.lower_count);
+        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
+    }
+    if (!data_rel || !lowers_ready) {
+        free_lower_paths(lowers, parent.lower_count);
         return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
     const auto marker = locate_whiteout(parent.upper.get(), name);
@@ -663,12 +1061,15 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             marker.error == FileError::MINIOS_FS_ERROR_NONE_CODE ? FileError::MINIOS_FS_ERROR_IO_CODE : marker.error;
         return {.failed = true, .error = error};
     }
-    auto* const raw_node = new OverlayNode(upper.get(), lowers, parent.lower_count);
+    auto* const raw_node =
+        new OverlayNode(upper.get(), rel.get(), data_rel.get(), lowers, parent.lower_count, parent.config);
     if (!raw_node) {
         free_lower_paths(lowers, parent.lower_count);
         return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
     }
     (void)upper.release();
+    (void)rel.release();
+    (void)data_rel.release();
     for (usize i = 0; i < parent.lower_count; ++i) {
         lowers[i] = nullptr;
     }
@@ -722,11 +1123,70 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         }
         auto* const backing = node->backing->inode;
         type = backing->type;
+        if (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            if (node->copied && node->config) {
+                const auto redirect_mode = node->config->options.redirect;
+                const auto follows = redirect_mode == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW ||
+                                     redirect_mode == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON;
+                Path redirect(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]{});
+                bool has_redirect = false;
+                if (redirect) {
+                    has_redirect =
+                        read_overlay_redirect(*node, *backing, redirect.get(), abi::MINIOS_ABI_FILE_PATH_BYTES);
+                }
+                if (has_redirect && !follows) {
+                    return {.failed = true, .error = FileError::MINIOS_FS_ERROR_PERMISSION_CODE};
+                }
+                if (has_redirect) {
+                    char* redirected[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+                    bool ok = true;
+                    const bool absolute = redirect.get()[0] == '/';
+                    for (usize i = 0; i < node->lower_count; ++i) {
+                        const char* const base = absolute ? node->config->lower_roots[i] : parent.lowers[i];
+                        redirected[i] = append_path(base, redirect.get());
+                        if (!redirected[i]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Path next_data_rel(absolute ? (new char[strlen(redirect.get()) + 1]{})
+                                                : join_data_path(parent.data_rel.get(), redirect.get()));
+                    if (!next_data_rel) {
+                        ok = false;
+                    } else if (absolute) {
+                        memcpy(next_data_rel.get(), redirect.get(), strlen(redirect.get()) + 1);
+                    }
+                    if (!ok) {
+                        free_lower_paths(redirected, node->lower_count);
+                    } else {
+                        for (usize i = 0; i < node->lower_count; ++i) {
+                            delete[] node->lowers[i];
+                            node->lowers[i] = redirected[i];
+                        }
+                        node->data_rel.reset(next_data_rel.release());
+                    }
+                }
+            }
+        }
+        if (type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+            if (node->copied && node->config) {
+                if (upper_is_metacopy(*node, *backing)) {
+                    if (!node->config->options.metacopy) {
+                        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
+                    }
+                    node->metacopy = true;
+                    FileError data_error{};
+                    if (!open_metacopy_data(*node, data_error)) {
+                        return {.failed = true, .error = FileError::MINIOS_FS_ERROR_IO_CODE};
+                    }
+                }
+            }
+        }
         if (cached && cached->type == type) {
             sync::IrqLockGuard guard(cached->io_lock);
             const auto& previous = node_of(cached);
             if (previous.backing && previous.backing->inode == backing) {
-                cached->size = backing->size;
+                cached->size = node->metacopy && node->data_backing ? node->data_backing->inode->size : backing->size;
                 adopt_backing_metadata(*cached, *backing);
                 return {cached};
             }
@@ -765,6 +1225,9 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             return {.failed = true};
         }
     }
+    if (!node->backing) {
+        return {.failed = true};
+    }
     if (masked) {
         const auto cleared = marker.clear();
         if (!cleared) {
@@ -778,7 +1241,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         }
     }
     inode->ino = node->backing->inode->ino;
-    inode->size = node->backing->inode->size;
+    inode->size = node->metacopy && node->data_backing ? node->data_backing->inode->size : node->backing->inode->size;
     adopt_backing_metadata(*inode, *node->backing->inode);
     if (!copy_inode_xattrs(*node->backing->inode, *inode)) {
         if (op != Operation::MINIOS_FS_OVERLAY_LOOKUP_OP) {
@@ -786,6 +1249,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         }
         return {.failed = true};
     }
+    strip_internal_overlay_xattrs(*inode);
     (void)node.release();
     return {inode.release()};
 }
@@ -978,6 +1442,159 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     }
     return static_cast<isize>(batch.count);
 }
+FileError ovl_rename(const RenameEntry& from, const RenameEntry& to) {
+    using enum FileError;
+    BackingPaths paths;
+    if (!from.inode || !from.directory) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (!to.directory) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (from.inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    if (to.inode) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    auto& src_parent = node_of(from.directory);
+    auto& dst_parent = node_of(to.directory);
+    auto& node = node_of(from.inode);
+    if (!node.config) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const bool same_parent = from.directory == to.directory;
+    bool lower = false;
+    if (!probe_any_lower(node, lower)) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const auto redirect_mode = node.config->options.redirect;
+    const bool redirect_enabled = redirect_mode == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON;
+    const bool needs_redirect = lower || !node.copied;
+    if (needs_redirect && !redirect_enabled) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    Path upper_src(join(src_parent.upper.get(), from.name));
+    Path upper_dst(join(dst_parent.upper.get(), to.name));
+    if (!upper_src || !upper_dst) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    bool created_upper = false;
+    Handle upper_dir(nullptr);
+    if (!node.copied) {
+        const auto prepared = prepare_parent(upper_src.get());
+        if (!prepared) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+        if (!mkdir(upper_src.get())) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+        created_upper = true;
+        FileError open_error{};
+        upper_dir.reset(open_checked(upper_src.get(), MINIOS_FS_OPEN_DIRECTORY_MASK, open_error));
+        if (!upper_dir) {
+            (void)unlink(upper_src.get());
+            return open_error;
+        }
+        if (!node.backing || !node.backing->inode) {
+            close(upper_dir.release());
+            (void)unlink(upper_src.get());
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+        if (!copy_backing_state(*node.backing->inode, *upper_dir->inode)) {
+            close(upper_dir.release());
+            (void)unlink(upper_src.get());
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    } else {
+        FileError open_error{};
+        upper_dir.reset(open_checked(upper_src.get(), MINIOS_FS_OPEN_DIRECTORY_MASK, open_error));
+        if (!upper_dir) {
+            return open_error;
+        }
+    }
+    if (needs_redirect) {
+        Path existing(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]{});
+        if (!existing) {
+            close(upper_dir.release());
+            if (created_upper) {
+                (void)unlink(upper_src.get());
+            }
+            return MINIOS_FS_ERROR_MEMORY_CODE;
+        }
+        const bool has_existing =
+            read_overlay_redirect(node, *upper_dir->inode, existing.get(), abi::MINIOS_ABI_FILE_PATH_BYTES);
+        const bool keep_existing = has_existing && (same_parent || existing.get()[0] == '/');
+        if (!keep_existing) {
+            const char* const value = same_parent ? from.name : node.data_rel.get();
+            if (!value || !value[0]) {
+                close(upper_dir.release());
+                if (created_upper) {
+                    (void)unlink(upper_src.get());
+                }
+                return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+            }
+            const auto redirect_set = set_overlay_xattr(node, *upper_dir->inode, MINIOS_FS_OVERLAY_REDIRECT_USER_XATTR,
+                                                        MINIOS_FS_OVERLAY_REDIRECT_TRUSTED_XATTR, value, strlen(value));
+            if (!redirect_set) {
+                close(upper_dir.release());
+                if (created_upper) {
+                    (void)unlink(upper_src.get());
+                }
+                return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+            }
+        }
+    }
+    Path new_upper(join(dst_parent.upper.get(), to.name));
+    Path new_rel(join(dst_parent.rel.get(), to.name));
+    if (!new_upper || !new_rel) {
+        close(upper_dir.release());
+        if (created_upper) {
+            (void)unlink(upper_src.get());
+        }
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    const auto prepared_parent = prepare_parent(upper_dst.get());
+    if (!prepared_parent) {
+        close(upper_dir.release());
+        if (created_upper) {
+            (void)unlink(upper_src.get());
+        }
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const auto moved = rename(upper_src.get(), upper_dst.get(), false);
+    if (moved != MINIOS_FS_ERROR_NONE_CODE) {
+        close(upper_dir.release());
+        if (created_upper) {
+            (void)unlink(upper_src.get());
+        }
+        return moved;
+    }
+    if (lower) {
+        const auto marker = locate_whiteout(src_parent.upper.get(), from.name);
+        if (!marker.create()) {
+            const auto rolled_back = rename(upper_dst.get(), upper_src.get(), false);
+            close(upper_dir.release());
+            if (rolled_back != MINIOS_FS_ERROR_NONE_CODE) {
+                (void)unlink(upper_dst.get());
+            }
+            if (created_upper) {
+                (void)unlink(upper_src.get());
+            }
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    }
+    node.upper.reset(new_upper.release());
+    node.rel.reset(new_rel.release());
+    close(node.data_backing);
+    node.data_backing = nullptr;
+    node.metacopy = false;
+    close(node.backing);
+    node.backing = upper_dir.release();
+    node.copied = true;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 bool separate_upper_name(Inode* dir, const char* name, const Dentry& other) {
     BackingPaths paths;
     Path upper(join(node_of(dir).upper.get(), name));
@@ -994,10 +1611,16 @@ bool separate_upper_name(Inode* dir, const char* name, const Dentry& other) {
     return candidate.get() != &other;
 }
 
+void destroy_overlay_config(Superblock* sb) {
+    delete static_cast<OverlayConfig*>(sb->fs_priv);
+    sb->fs_priv = nullptr;
+}
+
 const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .create = ovl_create,
                                                   .mkdir = ovl_mkdir,
                                                   .unlink = ovl_unlink,
+                                                  .rename = ovl_rename,
                                                   .readdir = ovl_readdir,
                                                   .separate_write_name = separate_upper_name,
                                                   .set_metadata = ovl_set_metadata,
@@ -1007,7 +1630,8 @@ const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
 }  // namespace
 
 Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
-                             Superblock* private_upper, proc::userns::UserNamespace* owner) {
+                             Superblock* private_upper, proc::userns::UserNamespace* owner,
+                             const OverlayCreateOptions& options) {
     if (!lower_paths) {
         return nullptr;
     }
@@ -1073,13 +1697,31 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
             return nullptr;
         }
     }
-    auto* const raw_node = new OverlayNode(copy(upper_path), lower_copies, lower_count);
+    lib::ScopedOwner<OverlayConfig> config(new OverlayConfig());
+    if (!config) {
+        free_lower_paths(lower_copies, lower_count);
+        return nullptr;
+    }
+    config->options = options;
+    for (usize i = 0; i < lower_count; ++i) {
+        config->lower_roots[i] = copy(lower_paths[i]);
+        if (!config->lower_roots[i]) {
+            free_lower_paths(lower_copies, lower_count);
+            return nullptr;
+        }
+        config->lower_count = i + 1;
+    }
+    auto* const raw_node =
+        new OverlayNode(copy(upper_path), empty_path(), empty_path(), lower_copies, lower_count, config.get());
     if (!raw_node) {
         free_lower_paths(lower_copies, lower_count);
         return nullptr;
     }
     lib::ScopedOwner<OverlayNode> node(raw_node);
-    if (!node->upper) {
+    if (!node->upper || !node->rel) {
+        return nullptr;
+    }
+    if (!node->data_rel) {
         return nullptr;
     }
     for (usize i = 0; i < lower_count; ++i) {
@@ -1102,6 +1744,7 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         destroy_overlay(inode);
         return nullptr;
     }
+    strip_internal_overlay_xattrs(*inode);
     inode->ino = 500;
     memcpy(sb->fs_type, "overlayfs", sizeof("overlayfs"));
     memcpy(root->name, "overlay", sizeof("overlay"));
@@ -1109,6 +1752,8 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
     root->init_lists();
     sb->root = root.release();
     sb->mount_release = true;
+    sb->fs_priv = config.release();
+    sb->destroy_fs_priv = destroy_overlay_config;
     if (owner) {
         proc::userns::get(owner);
         sb->user_ns = owner;
@@ -1117,11 +1762,11 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
 }
 
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper,
-                             proc::userns::UserNamespace* owner) {
+                             proc::userns::UserNamespace* owner, const OverlayCreateOptions& options) {
     if (!lower_path) {
         return nullptr;
     }
     const char* lower_paths[]{lower_path};
-    return create_overlayfs(lower_paths, 1, upper_path, private_upper, owner);
+    return create_overlayfs(lower_paths, 1, upper_path, private_upper, owner, options);
 }
 }  // namespace fs

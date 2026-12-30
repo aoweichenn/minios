@@ -39,6 +39,11 @@ constexpr u32 MINIOS_PROC_COREDUMP_NOTE_FPREGSET = 2;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_PRPSINFO = 3;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_AUXV = 6;
 constexpr u32 MINIOS_PROC_COREDUMP_NOTE_SIGINFO = 0x53494749U;
+constexpr u32 MINIOS_PROC_COREDUMP_NOTE_NT_FILE = 0x46494C45U;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_NOTE_LIMIT_BYTES = 2048;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_ENTRY_LIMIT = 32;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_NOTE_HEADER_BYTES = 16;
+constexpr usize MINIOS_PROC_COREDUMP_FILE_NOTE_ENTRY_BYTES = 24;
 constexpr usize MINIOS_PROC_COREDUMP_SIGINFO_BYTES = 128;
 constexpr usize MINIOS_PROC_COREDUMP_FPSTATE_BYTES = 264;
 constexpr i32 MINIOS_PROC_COREDUMP_SIGINFO_SEGV_MAPERR = 1;
@@ -220,6 +225,14 @@ struct CoreSiginfoNote {
     u8 padding[MINIOS_PROC_COREDUMP_SIGINFO_BYTES - 3 * sizeof(i32)];
 };
 static_assert(sizeof(CoreSiginfoNote) == MINIOS_PROC_COREDUMP_SIGINFO_BYTES);
+
+struct CoreFileEntry {
+    u64 start;
+    u64 end;
+    u64 page_offset;
+    const char* path;
+    usize name_bytes;
+};
 
 struct CoreSegment {
     vaddr_t start = 0;
@@ -526,6 +539,62 @@ void capture_registers(CoreRegs& regs, const arch::trap::TrapFrame* frame) {
     regs.t6 = frame->regs[31];
 }
 
+bool build_file_note(mm::MmStruct& mm, u8* out, usize capacity, usize& used) {
+    CoreFileEntry entries[MINIOS_PROC_COREDUMP_FILE_ENTRY_LIMIT]{};
+    usize count = 0;
+    usize name_total = 0;
+    {
+        sync::IrqLockGuard guard(mm.lock);
+        for (auto* node = mm.vmas.next; node != &mm.vmas && count < MINIOS_PROC_COREDUMP_FILE_ENTRY_LIMIT;
+             node = node->next) {
+            const auto* const area = lib::container_of(node, &mm::VmArea::link);
+            if (!area->vm_inode.get()) {
+                continue;
+            }
+            const auto* path = area->vm_inode.path();
+            if (!path) {
+                path = "";
+            }
+            const auto name_bytes = strlen(path) + 1;
+            entries[count].start = area->start;
+            entries[count].end = area->end;
+            entries[count].page_offset = area->vm_pgoff;
+            entries[count].path = path;
+            entries[count].name_bytes = name_bytes;
+            name_total += name_bytes;
+            ++count;
+        }
+        while (count > 0) {
+            const auto total = MINIOS_PROC_COREDUMP_FILE_NOTE_HEADER_BYTES +
+                               count * MINIOS_PROC_COREDUMP_FILE_NOTE_ENTRY_BYTES + name_total;
+            if (total <= capacity) {
+                break;
+            }
+            --count;
+            name_total -= entries[count].name_bytes;
+        }
+        if (count == 0) {
+            return false;
+        }
+        const auto total = MINIOS_PROC_COREDUMP_FILE_NOTE_HEADER_BYTES +
+                           count * MINIOS_PROC_COREDUMP_FILE_NOTE_ENTRY_BYTES + name_total;
+        u64 header[2] = {count, MINIOS_PROC_COREDUMP_PAGE_BYTES};
+        memcpy(out, header, sizeof(header));
+        usize position = MINIOS_PROC_COREDUMP_FILE_NOTE_HEADER_BYTES;
+        for (usize i = 0; i < count; ++i) {
+            u64 entry[3] = {entries[i].start, entries[i].end, entries[i].page_offset};
+            memcpy(out + position, entry, sizeof(entry));
+            position += sizeof(entry);
+        }
+        for (usize i = 0; i < count; ++i) {
+            memcpy(out + position, entries[i].path, entries[i].name_bytes);
+            position += entries[i].name_bytes;
+        }
+        used = total;
+    }
+    return true;
+}
+
 bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame, u8* out, usize capacity,
                  usize& used) {
     auto* const process = task.process;
@@ -595,6 +664,18 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     signote.code = signal == MINIOS_PROC_COREDUMP_SIGNAL_SEGV ? MINIOS_PROC_COREDUMP_SIGINFO_SEGV_MAPERR : 0;
     if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_SIGINFO, &signote, sizeof(signote))) {
         return false;
+    }
+    if (task.mm) {
+        HeapBytes file_note(MINIOS_PROC_COREDUMP_FILE_NOTE_LIMIT_BYTES);
+        if (!file_note) {
+            return false;
+        }
+        usize file_note_len = 0;
+        const auto has_file_note = build_file_note(*task.mm, file_note.data, file_note.size, file_note_len);
+        if (has_file_note &&
+            !append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_NT_FILE, file_note.data, file_note_len)) {
+            return false;
+        }
     }
     return append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_AUXV, process->saved_auxv,
                        MINIOS_PROC_COREDUMP_AUXV_BYTES);

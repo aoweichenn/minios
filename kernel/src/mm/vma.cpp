@@ -18,16 +18,40 @@ namespace mm {
 MappedInode::MappedInode(fs::Inode* inode) : inode_(inode) {
     fs::inode_get_ref(this->inode_);
 }
-MappedInode::MappedInode(const MappedInode& other) : MappedInode(other.get()) {}
+MappedInode::MappedInode(const MappedInode& other) : MappedInode(other.get()) {
+    this->set_path(other.path());
+}
 MappedInode& MappedInode::operator=(const MappedInode& other) {
+    if (this == &other) {
+        return *this;
+    }
     if (this->inode_ != other.get()) {
         fs::inode_get_ref(other.get());
         fs::inode_put_ref(this->inode_);
         this->inode_ = other.get();
     }
+    this->set_path(other.path());
     return *this;
 }
+void MappedInode::set_path(const char* path) {
+    delete[] this->path_;
+    this->path_ = nullptr;
+    if (!path || !path[0]) {
+        return;
+    }
+    const auto bytes = strlen(path) + 1;
+    if (bytes > abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return;
+    }
+    auto* const copy = new char[bytes];
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, path, bytes);
+    this->path_ = copy;
+}
 MappedInode::~MappedInode() {
+    delete[] this->path_;
     fs::inode_put_ref(this->inode_);
 }
 
@@ -955,6 +979,13 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
         area.flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
     }
     area.vm_inode = MappedInode(file->inode);
+    auto* const file_path = new char[abi::MINIOS_ABI_FILE_PATH_BYTES]();
+    if (file_path) {
+        if (file->dentry && fs::get_dentry_path(file->dentry.get(), file_path, abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+            area.vm_inode.set_path(file_path);
+        }
+        delete[] file_path;
+    }
     area.vm_pgoff = file_offset >> MINIOS_MM_PAGE_OFFSET_BITS;
     return map_area(mm, area, hint, length, MINIOS_MM_PAGE_SIZE_BYTES, fixed, no_replace);
 }

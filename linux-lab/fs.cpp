@@ -2835,8 +2835,14 @@ constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_FPREGSET = 2;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_PRPSINFO = 3;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_AUXV = 6;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_SIGINFO = 0x53494749U;
+constexpr uint32_t MINIOS_LAB_FS_ELF_NOTE_NT_FILE = 0x46494C45U;
 constexpr uint32_t MINIOS_LAB_FS_ELF_FPREGSET_BYTES = 264;
 constexpr uint32_t MINIOS_LAB_FS_ELF_SIGINFO_BYTES = 128;
+constexpr char MINIOS_LAB_FS_CORE_NT_FILE_PATH[] = "/tmp/abi/core-nt-file";
+constexpr uint64_t MINIOS_LAB_FS_CORE_NT_FILE_BYTES = 8192;
+constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_MAX_ENTRIES = 64;
+constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES = 16;
+constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_ENTRY_BYTES = 24;
 constexpr uint64_t MINIOS_LAB_FS_ELF_FP_MARKER = 0x3FF0000000000000ULL;
 constexpr uint32_t MINIOS_LAB_FS_CORE_MULTITHREAD_SCENARIO = 3;
 constexpr uint32_t MINIOS_LAB_FS_ELF_NOTES_REQUIRED = (1U << MINIOS_LAB_FS_ELF_NOTE_PRSTATUS) |
@@ -2946,6 +2952,8 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
     bool fp_marker_matches = false;
     bool siginfo_seen = false;
     bool siginfo_matches = false;
+    bool nt_file_seen = false;
+    bool nt_file_matches = false;
     for (uint16_t i = 0; i < header.phnum; ++i) {
         LabCorePhdr phdr{};
         if (!read_file_at(fd, header.phoff + static_cast<uint64_t>(i) * sizeof(LabCorePhdr), &phdr, sizeof(phdr))) {
@@ -3006,6 +3014,69 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
                     if (signo == expected_signal) {
                         siginfo_matches = true;
                     }
+                } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_NT_FILE) {
+                    constexpr size_t MINIOS_LAB_FS_CORE_NT_FILE_BUFFER_BYTES = 4096;
+                    if (note.descsz < MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES ||
+                        note.descsz > MINIOS_LAB_FS_CORE_NT_FILE_BUFFER_BYTES) {
+                        close(fd);
+                        return 17;
+                    }
+                    uint8_t data[MINIOS_LAB_FS_CORE_NT_FILE_BUFFER_BYTES]{};
+                    const auto desc_offset = phdr.offset + position + sizeof(note) + name_bytes;
+                    if (!read_file_at(fd, desc_offset, data, note.descsz)) {
+                        close(fd);
+                        return 17;
+                    }
+                    uint64_t count = 0;
+                    uint64_t pagesize = 0;
+                    memcpy(&count, data, sizeof(count));
+                    memcpy(&pagesize, data + sizeof(count), sizeof(pagesize));
+                    const auto tables = count * MINIOS_LAB_FS_CORE_NT_FILE_ENTRY_BYTES;
+                    if (count == 0) {
+                        close(fd);
+                        return 17;
+                    }
+                    if (count > MINIOS_LAB_FS_CORE_NT_FILE_MAX_ENTRIES) {
+                        close(fd);
+                        return 17;
+                    }
+                    if (tables > note.descsz - MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES) {
+                        close(fd);
+                        return 17;
+                    }
+                    if (pagesize != 4096) {
+                        close(fd);
+                        return 17;
+                    }
+                    nt_file_seen = true;
+                    size_t name_offset = MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES + static_cast<size_t>(tables);
+                    for (uint64_t entry = 0; entry < count; ++entry) {
+                        const auto entry_offset = MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES +
+                                                  static_cast<size_t>(entry) * MINIOS_LAB_FS_CORE_NT_FILE_ENTRY_BYTES;
+                        uint64_t fields[3]{};
+                        memcpy(fields, data + entry_offset, sizeof(fields));
+                        if (name_offset >= note.descsz) {
+                            close(fd);
+                            return 17;
+                        }
+                        const char* name = reinterpret_cast<const char*>(data + name_offset);
+                        size_t name_length = 0;
+                        while (name_offset + name_length < note.descsz && name[name_length]) {
+                            ++name_length;
+                        }
+                        if (name_offset + name_length >= note.descsz) {
+                            close(fd);
+                            return 17;
+                        }
+                        if (strcmp(name, MINIOS_LAB_FS_CORE_NT_FILE_PATH) == 0) {
+                            if (fields[1] > fields[0] && fields[2] == 0) {
+                                if (fields[1] - fields[0] >= MINIOS_LAB_FS_CORE_NT_FILE_BYTES) {
+                                    nt_file_matches = true;
+                                }
+                            }
+                        }
+                        name_offset += name_length + 1;
+                    }
                 }
                 position += sizeof(note) + name_bytes + desc_bytes;
             }
@@ -3039,6 +3110,12 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
     }
     if (expect_fp_marker != fp_marker_matches) {
         return 16;
+    }
+    if (!nt_file_seen) {
+        return 17;
+    }
+    if (!nt_file_matches) {
+        return 18;
     }
     return 0;
 }
@@ -3113,6 +3190,17 @@ void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, in
     if (filter_zero && !write_text_to_path("/proc/self/coredump_filter", "0\n")) {
         _exit(3);
     }
+    const auto mapping_fd = open(MINIOS_LAB_FS_CORE_NT_FILE_PATH, O_RDONLY);
+    if (mapping_fd < 0) {
+        _exit(11);
+    }
+    const auto* const file_mapping =
+        mmap(nullptr, MINIOS_LAB_FS_CORE_NT_FILE_BYTES, PROT_READ, MAP_PRIVATE, mapping_fd, 0);
+    close(mapping_fd);
+    if (file_mapping == MAP_FAILED) {
+        _exit(12);
+    }
+    (void)file_mapping;
     auto* const page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (page == MAP_FAILED) {
         _exit(4);
@@ -3188,6 +3276,17 @@ int32_t procinfo_coredump() {
         strcmp(uses_pid_readback, "0\n") != 0) {
         return 6;
     }
+    unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
+    const auto mapping_file = open(MINIOS_LAB_FS_CORE_NT_FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (mapping_file < 0) {
+        return 30;
+    }
+    if (ftruncate(mapping_file, static_cast<off_t>(MINIOS_LAB_FS_CORE_NT_FILE_BYTES)) != 0) {
+        close(mapping_file);
+        unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
+        return 31;
+    }
+    close(mapping_file);
     int32_t result = 0;
     for (int32_t scenario = 0; scenario < 4 && result == 0; ++scenario) {
         const auto filter_zero = scenario == MINIOS_LAB_FS_CORE_FILTER_ZERO ? 1 : 0;
@@ -3312,6 +3411,7 @@ int32_t procinfo_coredump() {
             }
         }
     }
+    unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
     if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern) ||
         !write_text_to_path(MINIOS_LAB_FS_CORE_USES_PID_PATH, original_uses_pid)) {
         result = result ? result : 15;

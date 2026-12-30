@@ -47,10 +47,13 @@ public:
     MappedInode& operator=(const MappedInode& other);
     ~MappedInode();
     fs::Inode* get() const { return this->inode_; }
-    bool operator==(const MappedInode&) const = default;
+    const char* path() const { return this->path_; }
+    void set_path(const char* path);
+    bool operator==(const MappedInode& other) const { return this->inode_ == other.inode_; }
 
 private:
     fs::Inode* inode_ = nullptr;
+    char* path_ = nullptr;
 };
 
 // Virtual Memory Area (analogous to Linux `struct vm_area_struct`)

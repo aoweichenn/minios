@@ -291,8 +291,12 @@ void deliver(arch::trap::TrapFrame& frame) {
     auto& task = *sched::current();
     auto& pending = task.signals->signal_return;
     if (pending.restart) {
+        const auto restart_no_interrupt = pending.restart_no_interrupt;
         pending.restart = false;
-        if (!available || (delivery.action.flags & sched::MINIOS_SCHED_SIGNAL_RESTART_FLAG)) {
+        pending.restart_no_interrupt = false;
+        const auto restart_action =
+            !available || (delivery.action.flags & sched::MINIOS_SCHED_SIGNAL_RESTART_FLAG) != 0;
+        if (restart_no_interrupt || restart_action) {
             frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = pending.argument;
             frame.sepc -= arch::MINIOS_ARCH_ECALL_INSTRUCTION_BYTES;
         }

@@ -859,12 +859,16 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     const auto listener_flag = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0;
     const auto esrch_flag = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0;
     const auto killable_flag = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
+    const auto restart_flag = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_RESTART_BEFORE_RECV) != 0;
     if (tsync_flag && listener_flag) {
         if (!esrch_flag) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
     if (killable_flag && !listener_flag) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (restart_flag && !listener_flag) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (!task.process) {
@@ -903,6 +907,7 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     }
     filter->log_requested = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_LOG) != 0;
     filter->wait_killable_recv = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
+    filter->restart_before_recv = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_RESTART_BEFORE_RECV) != 0;
     const auto tsync = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC) != 0;
     const auto tsync_esrch = (flags & proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0;
     if (!listener_flag) {
@@ -3899,6 +3904,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 lib::ScopedOwner<proc::seccomp::Filter, proc::seccomp::put> held(seccomp_filter);
                 seccomp_filter = nullptr;
                 outcome = proc::seccomp::handle_notification(*task, decision.matched, seccomp_data);
+            }
+            if (outcome.restart_syscall) {
+                return MINIOS_PROC_LINUX_RESTART_NO_INTERRUPT_CODE;
             }
             if (!outcome.continue_syscall) {
                 return outcome.value;

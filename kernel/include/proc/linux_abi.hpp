@@ -4,6 +4,9 @@ namespace fs {
 class FdTable;
 }
 namespace proc::linux_abi {
+// 仅用于内核 syscall 返回链的 ERESTARTNOINTR：用户态永远看不到该值，
+// 信号处理器正常返回后无条件重入原 syscall。
+constexpr i64 MINIOS_PROC_LINUX_RESTART_NO_INTERRUPT_CODE = -513;
 // 新进程发布前安装 0、1、2。固定三项，失败返回空并释放全部引用。调用者独占返回的表。
 [[nodiscard]] fs::FdTable* standard_files();
 // 只接受已选择 Linux ABI 的当前用户任务。返回值是成功结果或负 errno。

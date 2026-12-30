@@ -48,6 +48,7 @@ struct Notify {
     sched::WaitQueueHead wait_queue;
     lib::Atomic<bool> closed{false};
     u64 next_id = 1;
+    u64 init_generation = 0;
     u32 flags = 0;
     PendingNotification pending[MINIOS_PROC_SECCOMP_MAX_NOTIFICATIONS]{};
 
@@ -206,9 +207,15 @@ i64 listener_recv(Notify& notify, vaddr_t address, sched::Task& task) {
             return MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE;
         }
     }
+    u64 observed_generation = 0;
+    {
+        sync::IrqLockGuard guard(notify.lock);
+        observed_generation = notify.init_generation;
+    }
     for (;;) {
         PendingNotification* pending = nullptr;
         UserNotification result{};
+        auto stale_wakeup = false;
         {
             sync::IrqLockGuard guard(notify.lock);
             if (notify.closed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
@@ -226,6 +233,9 @@ i64 listener_recv(Notify& notify, vaddr_t address, sched::Task& task) {
                 wake_all_locked(notify);
                 break;
             }
+            if (!pending && notify.init_generation != observed_generation) {
+                stale_wakeup = true;
+            }
         }
         if (pending) {
             if (!syscall::copy_to_user(address, &result, sizeof(result))) {
@@ -238,6 +248,9 @@ i64 listener_recv(Notify& notify, vaddr_t address, sched::Task& task) {
                 return MINIOS_PROC_SECCOMP_NOTIFY_EFAULT_CODE;
             }
             return 0;
+        }
+        if (stale_wakeup) {
+            return MINIOS_PROC_SECCOMP_NOTIFY_ENOENT_CODE;
         }
         if (task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
             return MINIOS_PROC_SECCOMP_NOTIFY_EINTR_CODE;
@@ -254,6 +267,9 @@ i64 listener_recv(Notify& notify, vaddr_t address, sched::Task& task) {
             }
             sync::IrqLockGuard guard(notify.lock);
             if (notify.closed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+                return true;
+            }
+            if (notify.init_generation != observed_generation) {
                 return true;
             }
             return has_pending_state(notify, MINIOS_PROC_SECCOMP_NOTIFY_STATE_INIT);
@@ -554,6 +570,7 @@ NotificationOutcome handle_notification(sched::Task& task, Filter* filter, const
         pending->response_error = 0;
         pending->response_value = 0;
         pending->response_flags = 0;
+        ++notify->init_generation;
         wake_all_locked(*notify, true);
     }
     for (;;) {
@@ -578,8 +595,14 @@ NotificationOutcome handle_notification(sched::Task& task, Filter* filter, const
                 return outcome;
             }
             if (notification_canceled(task, filter, pending->state)) {
+                const auto state = pending->state;
+                const auto canceled = task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+                const auto restart_before_receive = !canceled && filter->restart_before_recv;
                 clear_pending(*pending);
                 outcome.value = MINIOS_PROC_SECCOMP_NOTIFY_EINTR_CODE;
+                if (restart_before_receive && state == MINIOS_PROC_SECCOMP_NOTIFY_STATE_INIT) {
+                    outcome.restart_syscall = true;
+                }
                 return outcome;
             }
         }

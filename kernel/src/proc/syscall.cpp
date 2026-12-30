@@ -262,9 +262,13 @@ void dispatch(arch::trap::TrapFrame* frame) {
         const auto result = entry.skip ? entry.result : linux_abi::dispatch(*frame);
         constexpr i64 MINIOS_PROC_LINUX_INTERRUPTED_ERROR = -4;
         const auto canceled = result == sched::MINIOS_SCHED_IO_CANCELED_ERROR && task.canceled();
-        const auto interrupted = canceled || result == MINIOS_PROC_LINUX_INTERRUPTED_ERROR;
-        if (interrupted && linux_abi::can_restart(nr)) {
+        const auto restart_no_interrupt = result == linux_abi::MINIOS_PROC_LINUX_RESTART_NO_INTERRUPT_CODE;
+        const auto interrupted_error = result == MINIOS_PROC_LINUX_INTERRUPTED_ERROR || restart_no_interrupt;
+        const auto interrupted = canceled || interrupted_error;
+        const auto should_restart = restart_no_interrupt || linux_abi::can_restart(nr);
+        if (interrupted && should_restart) {
             task.signals->signal_return.restart = true;
+            task.signals->signal_return.restart_no_interrupt = restart_no_interrupt;
             task.signals->signal_return.argument = argument;
         }
         frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] =

@@ -107,6 +107,7 @@ struct ThreadSignals {
         bool suspended = false;
         u64 saved_mask = 0;
         bool restart = false;
+        bool restart_no_interrupt = false;
         u64 argument = 0;
     } signal_return;
     vaddr_t alt_stack = 0;

@@ -167,6 +167,10 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // 检查范围是否与现有 VMA 重叠或完全被 VMA 覆盖；用于 Linux mmap/msync 参数校验。
 [[nodiscard]] bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length);
 [[nodiscard]] bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length);
+// 统计指定 inode 在所有地址空间中的共享文件映射数量，用于 SysV shm_nattch。
+[[nodiscard]] usize mm_count_shared_mappings(const fs::Inode* inode);
+// 仅解除从 start 起始、标记为 SysV 共享内存的整段共享文件映射；成功由调用者释放返回的 inode 引用。
+[[nodiscard]] bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode);
 
 // Core page fault handler (Swap-In + COW + File Page Cache + 2 MiB HugePage +
 // Anonymous Demand Paging) Returns true if fault was resolved and instruction

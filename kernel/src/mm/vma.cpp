@@ -836,6 +836,67 @@ bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length) {
     return false;
 }
 
+usize mm_count_shared_mappings(const fs::Inode* inode) {
+    if (!inode) {
+        return 0;
+    }
+    usize count = 0;
+    sync::IrqLockGuard registry(g_spaces_lock);
+    for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
+        auto* const space = lib::container_of(link, &MmStruct::registry_link);
+        sync::IrqLockGuard guard(space->lock);
+        for (auto* cur = space->vmas.next; cur != &space->vmas; cur = cur->next) {
+            const auto* const area = area_of(cur);
+            if (!(area->flags & MINIOS_MM_VMA_FILE_MASK)) {
+                continue;
+            }
+            if (!(area->flags & MINIOS_MM_VMA_SHARED_MASK)) {
+                continue;
+            }
+            if (area->vm_inode.get() == inode) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode) {
+    detached_inode = nullptr;
+    if (!mm || !start) {
+        return false;
+    }
+    if (start % MINIOS_MM_PAGE_SIZE_BYTES) {
+        return false;
+    }
+    sync::IrqLockGuard guard(mm->lock);
+    if (start < MINIOS_MM_USER_SPACE_START) {
+        return false;
+    }
+    auto* const area = mm_find_vma(mm, start);
+    if (!area || area->start != start) {
+        return false;
+    }
+    if (!(area->flags & MINIOS_MM_VMA_FILE_MASK)) {
+        return false;
+    }
+    if (!(area->flags & MINIOS_MM_VMA_SHARED_MASK)) {
+        return false;
+    }
+    auto* const inode = area->vm_inode.get();
+    if (!inode || !inode->shm_segment) {
+        return false;
+    }
+    fs::inode_get_ref(inode);
+    const auto end = area->end;
+    if (!erase_locked(mm, start, end)) {
+        fs::inode_put_ref(inode);
+        return false;
+    }
+    detached_inode = inode;
+    return true;
+}
+
 bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length) {
     if (!mm || !valid_range(start, length)) {
         return false;

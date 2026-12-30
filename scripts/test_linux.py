@@ -34,6 +34,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("procinfo", "/musl procinfo", "procinfo-ok", 0),
     ("securebits", "/musl securebits", "securebits-ok", 0),
     ("userns", "/musl userns", "userns-ok", 0),
+    ("sysvipc", "/musl sysvipc", "sysvipc-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
     ("compile", "/musl compile", "guest-c-ok\ncompile-ok", 0),
     ("tty", "/musl tty", "tty-ok", 0),
@@ -225,7 +226,7 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6", "tail", "compile")
+    sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6", "tail", "compile", "sysvipc")
     for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,

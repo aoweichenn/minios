@@ -1,0 +1,638 @@
+#include <errno.h>
+#include <sched.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+
+#include <linux-lab/sysvipc.hpp>
+
+namespace sysvipc_tests {
+namespace {
+constexpr int32_t MINIOS_LAB_SYSVIPC_SHM_BYTES = 5000;
+constexpr int32_t MINIOS_LAB_SYSVIPC_SEM_VALUE = 5;
+constexpr int32_t MINIOS_LAB_SYSVIPC_POLL_LIMIT = 200000;
+constexpr uint32_t MINIOS_LAB_SYSVIPC_CLONE_NEWIPC_FLAG = 0x08000000UL;
+constexpr key_t MINIOS_LAB_SYSVIPC_SEM_KEY = 0x51000001;
+constexpr key_t MINIOS_LAB_SYSVIPC_SHM_KEY = 0x51000002;
+constexpr key_t MINIOS_LAB_SYSVIPC_MISSING_KEY = 0x51000003;
+constexpr int32_t MINIOS_LAB_SYSVIPC_TIMEOUT_NANOSECONDS = 10000000;
+constexpr uint8_t MINIOS_LAB_SYSVIPC_MARKER_BYTE = 0xA5;
+
+int32_t report(const char* line) {
+    const auto size = strlen(line);
+    const auto written = write(STDOUT_FILENO, line, size);
+    return written == static_cast<ssize_t>(size) ? 0 : 99;
+}
+
+bool is_error(long result, int expected) {
+    return result == -1 && errno == expected;
+}
+
+bool wait_sem_count(int32_t semid, int32_t member, int32_t command, int32_t expected) {
+    for (int32_t i = 0; i < MINIOS_LAB_SYSVIPC_POLL_LIMIT; ++i) {
+        const auto count = semctl(semid, member, command);
+        if (count == expected) {
+            return true;
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+int32_t shared_memory_child(int32_t shmid, int32_t inherited, uint8_t* inherited_address) {
+    if (inherited_address[0] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return 1;
+    }
+    if (inherited_address[MINIOS_LAB_SYSVIPC_SHM_BYTES - 1] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return 2;
+    }
+    shmid_ds status{};
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 3;
+    }
+    if (status.shm_nattch != 2) {
+        return 4;
+    }
+    void* const attached = shmat(shmid, nullptr, 0);
+    if (attached == reinterpret_cast<void*>(-1)) {
+        return 5;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 6;
+    }
+    if (status.shm_nattch != 3) {
+        return 7;
+    }
+    auto* const bytes = static_cast<uint8_t*>(attached);
+    bytes[1] = 0x3c;
+    if (shmdt(attached) != 0) {
+        return 8;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 9;
+    }
+    if (status.shm_nattch != 2) {
+        return 10;
+    }
+    if (inherited) {
+        inherited_address[0] = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    }
+    return 0;
+}
+
+int32_t shared_memory() {
+    const auto shmid = shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, MINIOS_LAB_SYSVIPC_SHM_BYTES, IPC_CREAT | IPC_EXCL | 0600);
+    if (shmid < 0) {
+        return 1;
+    }
+    shmid_ds status{};
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 2;
+    }
+    if (status.shm_segsz != static_cast<size_t>(MINIOS_LAB_SYSVIPC_SHM_BYTES)) {
+        return 3;
+    }
+    if (status.shm_nattch != 0) {
+        return 4;
+    }
+    if ((status.shm_perm.mode & 0777) != 0600) {
+        return 5;
+    }
+    if (status.shm_cpid != getpid()) {
+        return 6;
+    }
+    if (shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, MINIOS_LAB_SYSVIPC_SHM_BYTES, 0) != shmid) {
+        return 7;
+    }
+    if (!is_error(shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, MINIOS_LAB_SYSVIPC_SHM_BYTES, IPC_CREAT | IPC_EXCL | 0600),
+                  EEXIST)) {
+        return 8;
+    }
+    if (!is_error(shmget(IPC_PRIVATE, 0, IPC_CREAT | 0600), EINVAL)) {
+        return 9;
+    }
+    void* const mapping = shmat(shmid, nullptr, 0);
+    if (mapping == reinterpret_cast<void*>(-1)) {
+        return 10;
+    }
+    auto* const bytes = static_cast<uint8_t*>(mapping);
+    for (int32_t i = 0; i < MINIOS_LAB_SYSVIPC_SHM_BYTES; ++i) {
+        bytes[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 11;
+    }
+    if (status.shm_nattch != 1) {
+        return 12;
+    }
+    if (status.shm_lpid != getpid()) {
+        return 13;
+    }
+    shmid_ds update = status;
+    update.shm_perm.mode = 0640;
+    if (shmctl(shmid, IPC_SET, &update) != 0) {
+        return 14;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 15;
+    }
+    if ((status.shm_perm.mode & 0777) != 0640) {
+        return 16;
+    }
+    if (!is_error(shmdt(bytes + 4096), EINVAL)) {
+        return 17;
+    }
+    bytes[0] = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    bytes[MINIOS_LAB_SYSVIPC_SHM_BYTES - 1] = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    const auto child = fork();
+    if (child < 0) {
+        return 18;
+    }
+    if (!child) {
+        _exit(shared_memory_child(shmid, 1, bytes));
+    }
+    int32_t child_status = 0;
+    if (waitpid(child, &child_status, 0) != child) {
+        return 19;
+    }
+    if (!WIFEXITED(child_status)) {
+        return 20;
+    }
+    if (WEXITSTATUS(child_status) != 0) {
+        return 100 + WEXITSTATUS(child_status);
+    }
+    if (bytes[0] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return 21;
+    }
+    if (bytes[1] != 0x3c) {
+        return 22;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 22;
+    }
+    if (status.shm_nattch != 1) {
+        return 23;
+    }
+    void* const readonly = shmat(shmid, nullptr, SHM_RDONLY);
+    if (readonly == reinterpret_cast<void*>(-1)) {
+        return 24;
+    }
+    if (static_cast<uint8_t*>(readonly)[0] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return 25;
+    }
+    if (shmdt(readonly) != 0) {
+        return 26;
+    }
+    if (shmdt(bytes) != 0) {
+        return 27;
+    }
+    if (!is_error(shmdt(bytes), EINVAL)) {
+        return 28;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 29;
+    }
+    if (status.shm_nattch != 0) {
+        return 30;
+    }
+    void* const detached_mapping = shmat(shmid, nullptr, 0);
+    if (detached_mapping == reinterpret_cast<void*>(-1)) {
+        return 31;
+    }
+    auto* const detached_bytes = static_cast<uint8_t*>(detached_mapping);
+    if (shmctl(shmid, IPC_RMID, nullptr) != 0) {
+        return 32;
+    }
+    if (shmctl(shmid, IPC_STAT, &status) != 0) {
+        return 33;
+    }
+    if ((status.shm_perm.mode & SHM_DEST) == 0) {
+        return 34;
+    }
+    if (status.shm_nattch != 1) {
+        return 35;
+    }
+    const auto replacement =
+        shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, MINIOS_LAB_SYSVIPC_SHM_BYTES, IPC_CREAT | IPC_EXCL | 0600);
+    if (replacement < 0) {
+        return 36;
+    }
+    if (replacement == shmid) {
+        return 37;
+    }
+    if (shmctl(replacement, IPC_RMID, nullptr) != 0) {
+        return 38;
+    }
+    void* const second = shmat(shmid, nullptr, 0);
+    if (second == reinterpret_cast<void*>(-1)) {
+        return 39;
+    }
+    if (static_cast<uint8_t*>(second)[0] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return 40;
+    }
+    if (shmdt(second) != 0) {
+        return 41;
+    }
+    if (shmdt(detached_bytes) != 0) {
+        return 42;
+    }
+    if (!is_error(shmctl(shmid, IPC_STAT, &status), EINVAL)) {
+        return 43;
+    }
+    const auto missing = shmat(shmid, nullptr, 0);
+    if (missing != reinterpret_cast<void*>(-1)) {
+        return 44;
+    }
+    if (errno != EINVAL) {
+        return 45;
+    }
+    if (!is_error(shmget(MINIOS_LAB_SYSVIPC_MISSING_KEY, 1, 0), ENOENT)) {
+        return 46;
+    }
+    return 0;
+}
+
+bool set_sem_values(int32_t semid, uint16_t first, uint16_t second) {
+    uint16_t values[2] = {first, second};
+    return semctl(semid, 0, SETALL, values) == 0;
+}
+
+int32_t semaphore_waiter(int32_t semid, bool zero_wait) {
+    sembuf operation{};
+    operation.sem_num = 0;
+    operation.sem_op = zero_wait ? 0 : static_cast<short>(-1);
+    operation.sem_flg = 0;
+    return semop(semid, &operation, 1) == 0 ? 0 : 1;
+}
+
+int32_t semaphore_undo_child(int32_t semid) {
+    sembuf operation{};
+    operation.sem_num = 0;
+    operation.sem_op = -1;
+    operation.sem_flg = SEM_UNDO;
+    if (semop(semid, &operation, 1) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int32_t semaphore() {
+    const auto semid = semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 2, IPC_CREAT | IPC_EXCL | 0600);
+    if (semid < 0) {
+        return 1;
+    }
+    if (semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 2, 0) != semid) {
+        return 2;
+    }
+    if (!is_error(semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 2, IPC_CREAT | IPC_EXCL | 0600), EEXIST)) {
+        return 3;
+    }
+    if (!is_error(semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 3, 0), EINVAL)) {
+        return 4;
+    }
+    if (!is_error(semget(IPC_PRIVATE, 0, IPC_CREAT | 0600), EINVAL)) {
+        return 5;
+    }
+    semid_ds status{};
+    if (semctl(semid, 0, IPC_STAT, &status) != 0) {
+        return 6;
+    }
+    if (status.sem_nsems != 2) {
+        return 7;
+    }
+    if ((status.sem_perm.mode & 0777) != 0600) {
+        return 8;
+    }
+    if (semctl(semid, 0, GETVAL) != 0) {
+        return 9;
+    }
+    uint16_t values[2] = {7, 7};
+    if (semctl(semid, 0, GETALL, values) != 0) {
+        return 11;
+    }
+    if (values[0] != 0 || values[1] != 0) {
+        return 12;
+    }
+    if (semctl(semid, 0, SETVAL, MINIOS_LAB_SYSVIPC_SEM_VALUE) != 0) {
+        return 13;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_SEM_VALUE) {
+        return 14;
+    }
+    if (!is_error(semctl(semid, 0, SETVAL, 32768), ERANGE)) {
+        return 15;
+    }
+    if (!is_error(semctl(semid, 2, GETVAL), EINVAL)) {
+        return 16;
+    }
+    if (!set_sem_values(semid, 1, 2)) {
+        return 17;
+    }
+    memset(values, 0, sizeof(values));
+    if (semctl(semid, 0, GETALL, values) != 0) {
+        return 18;
+    }
+    if (values[0] != 1 || values[1] != 2) {
+        return 19;
+    }
+    semid_ds update = status;
+    update.sem_perm.mode = 0640;
+    if (semctl(semid, 0, IPC_SET, &update) != 0) {
+        return 20;
+    }
+    if (semctl(semid, 0, IPC_STAT, &status) != 0) {
+        return 21;
+    }
+    if ((status.sem_perm.mode & 0777) != 0640) {
+        return 22;
+    }
+    sembuf operation{};
+    operation.sem_num = 0;
+    operation.sem_op = -1;
+    operation.sem_flg = IPC_NOWAIT;
+    if (semop(semid, &operation, 1) != 0) {
+        return 23;
+    }
+    if (semctl(semid, 0, GETVAL) != 0) {
+        return 24;
+    }
+    if (!is_error(semop(semid, &operation, 1), EAGAIN)) {
+        return 25;
+    }
+    operation.sem_op = 0;
+    if (semop(semid, &operation, 1) != 0) {
+        return 26;
+    }
+    operation.sem_num = 1;
+    if (!is_error(semop(semid, &operation, 1), EAGAIN)) {
+        return 27;
+    }
+    operation.sem_num = 1;
+    operation.sem_op = 1;
+    operation.sem_flg = 0;
+    if (semop(semid, &operation, 1) != 0) {
+        return 28;
+    }
+    if (semctl(semid, 1, GETVAL) != 3) {
+        return 29;
+    }
+    if (semctl(semid, 0, GETPID) != getpid()) {
+        return 30;
+    }
+    if (!set_sem_values(semid, 1, 0)) {
+        return 31;
+    }
+    sembuf multi[2]{};
+    multi[0].sem_num = 0;
+    multi[0].sem_op = -1;
+    multi[0].sem_flg = IPC_NOWAIT;
+    multi[1].sem_num = 1;
+    multi[1].sem_op = -1;
+    multi[1].sem_flg = IPC_NOWAIT;
+    if (!is_error(semop(semid, multi, 2), EAGAIN)) {
+        return 32;
+    }
+    if (semctl(semid, 0, GETVAL) != 1 || semctl(semid, 1, GETVAL) != 0) {
+        return 33;
+    }
+    if (!set_sem_values(semid, 1, 1)) {
+        return 36;
+    }
+    if (semop(semid, multi, 2) != 0) {
+        return 37;
+    }
+    if (semctl(semid, 0, GETVAL) != 0 || semctl(semid, 1, GETVAL) != 0) {
+        return 38;
+    }
+    if (!set_sem_values(semid, 0, 0)) {
+        return 39;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 40;
+    }
+    if (!child) {
+        _exit(semaphore_waiter(semid, false));
+    }
+    if (!wait_sem_count(semid, 0, GETNCNT, 1)) {
+        return 41;
+    }
+    sembuf increment{};
+    increment.sem_num = 0;
+    increment.sem_op = 1;
+    increment.sem_flg = 0;
+    if (semop(semid, &increment, 1) != 0) {
+        return 42;
+    }
+    int32_t child_status = 0;
+    if (waitpid(child, &child_status, 0) != child) {
+        return 43;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 44;
+    }
+    if (semctl(semid, 0, GETVAL) != 0) {
+        return 45;
+    }
+    if (!set_sem_values(semid, 1, 0)) {
+        return 46;
+    }
+    const auto zero_child = fork();
+    if (zero_child < 0) {
+        return 47;
+    }
+    if (!zero_child) {
+        _exit(semaphore_waiter(semid, true));
+    }
+    if (!wait_sem_count(semid, 0, GETZCNT, 1)) {
+        return 48;
+    }
+    sembuf decrement{};
+    decrement.sem_num = 0;
+    decrement.sem_op = -1;
+    decrement.sem_flg = 0;
+    if (semop(semid, &decrement, 1) != 0) {
+        return 49;
+    }
+    int32_t zero_status = 0;
+    if (waitpid(zero_child, &zero_status, 0) != zero_child) {
+        return 50;
+    }
+    if (!WIFEXITED(zero_status) || WEXITSTATUS(zero_status) != 0) {
+        return 51;
+    }
+    if (!set_sem_values(semid, 1, 0)) {
+        return 52;
+    }
+    const auto undo_child = fork();
+    if (undo_child < 0) {
+        return 53;
+    }
+    if (!undo_child) {
+        _exit(semaphore_undo_child(semid));
+    }
+    int32_t undo_status = 0;
+    if (waitpid(undo_child, &undo_status, 0) != undo_child) {
+        return 54;
+    }
+    if (!WIFEXITED(undo_status) || WEXITSTATUS(undo_status) != 0) {
+        return 55;
+    }
+    if (semctl(semid, 0, GETVAL) != 1) {
+        return 56;
+    }
+    if (!set_sem_values(semid, 0, 0)) {
+        return 57;
+    }
+    sembuf down{};
+    down.sem_num = 0;
+    down.sem_op = -1;
+    down.sem_flg = 0;
+    timespec timeout{};
+    timeout.tv_sec = 0;
+    timeout.tv_nsec = MINIOS_LAB_SYSVIPC_TIMEOUT_NANOSECONDS;
+    if (!is_error(syscall(SYS_semtimedop, semid, &down, 1, &timeout), EAGAIN)) {
+        return 58;
+    }
+    sembuf invalid{};
+    invalid.sem_num = 2;
+    invalid.sem_op = 1;
+    invalid.sem_flg = 0;
+    if (!is_error(semop(semid, &invalid, 1), EFBIG)) {
+        return 59;
+    }
+    if (semctl(semid, 0, IPC_RMID) != 0) {
+        return 60;
+    }
+    if (!is_error(semctl(semid, 0, GETVAL), EINVAL)) {
+        return 61;
+    }
+    if (!is_error(semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 1, 0), ENOENT)) {
+        return 62;
+    }
+    return 0;
+}
+
+int32_t namespace_child() {
+    if (unshare(MINIOS_LAB_SYSVIPC_CLONE_NEWIPC_FLAG) != 0) {
+        return 1;
+    }
+    if (!is_error(semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 1, 0), ENOENT)) {
+        return 2;
+    }
+    if (!is_error(shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, 4096, 0), ENOENT)) {
+        return 3;
+    }
+    const auto semid = semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 1, IPC_CREAT | IPC_EXCL | 0600);
+    if (semid < 0) {
+        return 4;
+    }
+    if (semctl(semid, 0, SETVAL, 9) != 0) {
+        return 5;
+    }
+    const auto shmid = shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    if (shmid < 0) {
+        return 6;
+    }
+    void* const mapping = shmat(shmid, nullptr, 0);
+    if (mapping == reinterpret_cast<void*>(-1)) {
+        return 7;
+    }
+    static_cast<uint8_t*>(mapping)[0] = 'C';
+    if (shmdt(mapping) != 0) {
+        return 8;
+    }
+    if (shmctl(shmid, IPC_RMID, nullptr) != 0) {
+        return 9;
+    }
+    if (semctl(semid, 0, IPC_RMID) != 0) {
+        return 10;
+    }
+    return 0;
+}
+
+int32_t namespace_isolation() {
+    const auto semid = semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 1, IPC_CREAT | IPC_EXCL | 0600);
+    if (semid < 0) {
+        return 1;
+    }
+    if (semctl(semid, 0, SETVAL, MINIOS_LAB_SYSVIPC_SEM_VALUE) != 0) {
+        return 2;
+    }
+    const auto shmid = shmget(MINIOS_LAB_SYSVIPC_SHM_KEY, 4096, IPC_CREAT | IPC_EXCL | 0600);
+    if (shmid < 0) {
+        return 3;
+    }
+    void* const mapping = shmat(shmid, nullptr, 0);
+    if (mapping == reinterpret_cast<void*>(-1)) {
+        return 4;
+    }
+    static_cast<uint8_t*>(mapping)[0] = 'R';
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        _exit(namespace_child());
+    }
+    int32_t child_status = 0;
+    if (waitpid(child, &child_status, 0) != child) {
+        return 6;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 100 + (WIFEXITED(child_status) ? WEXITSTATUS(child_status) : 90);
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_SEM_VALUE) {
+        return 7;
+    }
+    if (static_cast<uint8_t*>(mapping)[0] != 'R') {
+        return 8;
+    }
+    if (shmdt(mapping) != 0) {
+        return 9;
+    }
+    if (shmctl(shmid, IPC_RMID, nullptr) != 0) {
+        return 10;
+    }
+    if (semctl(semid, 0, IPC_RMID) != 0) {
+        return 11;
+    }
+    return 0;
+}
+
+int32_t run_tests() {
+    const auto shared = shared_memory();
+    if (shared) {
+        return shared;
+    }
+    const auto semaphore_result = semaphore();
+    if (semaphore_result) {
+        return 200 + semaphore_result;
+    }
+    const auto namespace_result = namespace_isolation();
+    if (namespace_result) {
+        return 400 + namespace_result;
+    }
+    return report("sysvipc-ok\n");
+}
+
+}  // namespace
+
+int32_t run(int32_t argc, char** argv) {
+    if (argc != 2) {
+        return -1;
+    }
+    if (!strcmp(argv[1], "sysvipc")) {
+        return run_tests();
+    }
+    return -1;
+}
+
+}  // namespace sysvipc_tests

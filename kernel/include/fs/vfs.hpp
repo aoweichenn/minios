@@ -225,6 +225,8 @@ struct Inode {
     u64 ctime_ns = 0;
     bool atime_dirty = false;
     bool anonymous = false;
+    // 仅由 System V 共享内存段持有并映射的无名 tmpfs inode，用于 shmdt 识别。
+    bool shm_segment = false;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;

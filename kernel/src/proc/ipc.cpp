@@ -1,3 +1,4 @@
+#include <fs/vfs.hpp>
 #include <lib/string.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
@@ -50,6 +51,12 @@ void put(IpcNamespace* ns) {
         return;
     }
     auto* const owner = ns->user_ns;
+    for (auto& segment : ns->shm_segments) {
+        if (segment.used && segment.file) {
+            fs::close(segment.file);
+            segment.file = nullptr;
+        }
+    }
     delete ns;
     if (owner) {
         userns::put(owner);

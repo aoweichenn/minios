@@ -19,6 +19,7 @@
 #include <linux-lab/mmap.hpp>
 #include <linux-lab/pipe.hpp>
 #include <linux-lab/process.hpp>
+#include <linux-lab/sysvipc.hpp>
 #include <linux-lab/tail.hpp>
 #include <linux-lab/tty.hpp>
 
@@ -416,6 +417,10 @@ int main(int32_t argc, char** argv) {
         const auto tty_result = tty_tests::run(argc, argv);
         if (tty_result >= 0) {
             return tty_result;
+        }
+        const auto sysvipc_result = sysvipc_tests::run(argc, argv);
+        if (sysvipc_result >= 0) {
+            return sysvipc_result;
         }
         const auto mmap_result = mmap_tests::run(argc, argv);
         if (mmap_result >= 0) {

@@ -113,6 +113,7 @@ CXX_SRCS := \
 	kernel/src/sched/sched.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/linux_ipc.cpp \
+	kernel/src/proc/linux_sysvipc.cpp \
 	kernel/src/proc/linux_epoll.cpp \
 	kernel/src/proc/linux_socket.cpp \
 	kernel/src/proc/linux_io.cpp \

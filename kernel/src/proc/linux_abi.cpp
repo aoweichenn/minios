@@ -110,6 +110,14 @@ constexpr u64 MINIOS_PROC_LINUX_MSG_GET_NUMBER = 186;
 constexpr u64 MINIOS_PROC_LINUX_MSG_CTL_NUMBER = 187;
 constexpr u64 MINIOS_PROC_LINUX_MSG_RCV_NUMBER = 188;
 constexpr u64 MINIOS_PROC_LINUX_MSG_SND_NUMBER = 189;
+constexpr u64 MINIOS_PROC_LINUX_SEM_GET_NUMBER = 190;
+constexpr u64 MINIOS_PROC_LINUX_SEM_CTL_NUMBER = 191;
+constexpr u64 MINIOS_PROC_LINUX_SEM_TIMEDOP_NUMBER = 192;
+constexpr u64 MINIOS_PROC_LINUX_SEM_OP_NUMBER = 193;
+constexpr u64 MINIOS_PROC_LINUX_SHM_GET_NUMBER = 194;
+constexpr u64 MINIOS_PROC_LINUX_SHM_CTL_NUMBER = 195;
+constexpr u64 MINIOS_PROC_LINUX_SHM_AT_NUMBER = 196;
+constexpr u64 MINIOS_PROC_LINUX_SHM_DT_NUMBER = 197;
 constexpr u64 MINIOS_PROC_LINUX_SETHOSTNAME_NUMBER = 161;
 constexpr u64 MINIOS_PROC_LINUX_SETDOMAINNAME_NUMBER = 162;
 constexpr u64 MINIOS_PROC_LINUX_UMASK_NUMBER = 166;
@@ -3303,6 +3311,30 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_MSG_SND_NUMBER: {
             return detail::ipc_msgsnd(*task, static_cast<i32>(a), b, c, static_cast<i32>(d));
+        }
+        case MINIOS_PROC_LINUX_SEM_GET_NUMBER: {
+            return detail::ipc_semget(*task, static_cast<i32>(a), static_cast<i32>(b), static_cast<i32>(c));
+        }
+        case MINIOS_PROC_LINUX_SEM_CTL_NUMBER: {
+            return detail::ipc_semctl(*task, static_cast<i32>(a), static_cast<i32>(b), static_cast<i32>(c), d);
+        }
+        case MINIOS_PROC_LINUX_SEM_TIMEDOP_NUMBER: {
+            return detail::ipc_semop(*task, static_cast<i32>(a), b, static_cast<usize>(c), d);
+        }
+        case MINIOS_PROC_LINUX_SEM_OP_NUMBER: {
+            return detail::ipc_semop(*task, static_cast<i32>(a), b, static_cast<usize>(c), 0);
+        }
+        case MINIOS_PROC_LINUX_SHM_GET_NUMBER: {
+            return detail::ipc_shmget(*task, static_cast<i32>(a), static_cast<usize>(b), static_cast<i32>(c));
+        }
+        case MINIOS_PROC_LINUX_SHM_CTL_NUMBER: {
+            return detail::ipc_shmctl(*task, static_cast<i32>(a), static_cast<i32>(b), c);
+        }
+        case MINIOS_PROC_LINUX_SHM_AT_NUMBER: {
+            return detail::ipc_shmat(*task, static_cast<i32>(a), b, static_cast<i32>(c));
+        }
+        case MINIOS_PROC_LINUX_SHM_DT_NUMBER: {
+            return detail::ipc_shmdt(*task, a);
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
             return task->group_leader().visible_pid();

@@ -5,6 +5,9 @@
 #include <sched/task.hpp>
 #include <sync/spinlock.hpp>
 
+namespace fs {
+struct File;
+}
 namespace proc {
 namespace userns {
 struct UserNamespace;
@@ -16,6 +19,13 @@ constexpr usize MINIOS_PROC_IPC_MSG_QUEUE_LIMIT = 8;
 constexpr usize MINIOS_PROC_IPC_MSG_COUNT_LIMIT = 8;
 constexpr usize MINIOS_PROC_IPC_MSG_TEXT_BYTES = 256;
 constexpr usize MINIOS_PROC_IPC_MSG_QUEUE_BYTES = 1024;
+constexpr usize MINIOS_PROC_IPC_SEM_SET_LIMIT = 8;
+constexpr usize MINIOS_PROC_IPC_SEM_COUNT_LIMIT = 8;
+constexpr i32 MINIOS_PROC_IPC_SEM_VALUE_LIMIT = 32767;
+constexpr usize MINIOS_PROC_IPC_SEM_OP_LIMIT = 32;
+constexpr usize MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT = 8;
+constexpr usize MINIOS_PROC_IPC_SHM_MAX_PAGES = 64;
+constexpr u64 MINIOS_PROC_IPC_SHM_MAX_BYTES = MINIOS_PROC_IPC_SHM_MAX_PAGES * 4096ULL;
 
 struct IpcMessage {
     i64 type = 0;
@@ -43,6 +53,44 @@ struct IpcMessageQueue {
     IpcMessage messages[MINIOS_PROC_IPC_MSG_COUNT_LIMIT]{};
 };
 
+struct IpcSemSet {
+    bool used = false;
+    i32 key = 0;
+    u32 id = 0;
+    u32 uid = 0;
+    u32 gid = 0;
+    u32 cuid = 0;
+    u32 cgid = 0;
+    u32 mode = 0;
+    u64 otime = 0;
+    u64 ctime = 0;
+    u32 last_pid = 0;
+    u32 nsems = 0;
+    i32 values[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+    u32 increase_waiters[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+    u32 zero_waiters[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+};
+
+struct IpcShmSegment {
+    bool used = false;
+    bool removed = false;
+    i32 key = 0;
+    u32 id = 0;
+    u32 uid = 0;
+    u32 gid = 0;
+    u32 cuid = 0;
+    u32 cgid = 0;
+    u32 mode = 0;
+    u64 size = 0;
+    u64 mapping_bytes = 0;
+    u64 atime = 0;
+    u64 dtime = 0;
+    u64 ctime = 0;
+    u32 cpid = 0;
+    u32 lpid = 0;
+    fs::File* file = nullptr;
+};
+
 struct IpcNamespace {
     IpcNamespace() { this->waiters.init("ipc"); }
 
@@ -50,10 +98,14 @@ struct IpcNamespace {
     char name[32]{};
     u64 id = 0;
     u32 next_msg_id = 0;
+    u32 next_sem_id = 0;
+    u32 next_shm_id = 0;
     userns::UserNamespace* user_ns = nullptr;
     sync::IrqSpinLock lock{};
     sched::WaitQueueHead waiters;
     IpcMessageQueue queues[MINIOS_PROC_IPC_MSG_QUEUE_LIMIT]{};
+    IpcSemSet sem_sets[MINIOS_PROC_IPC_SEM_SET_LIMIT]{};
+    IpcShmSegment shm_segments[MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT]{};
 };
 
 namespace ipc {

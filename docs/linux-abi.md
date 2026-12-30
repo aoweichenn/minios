@@ -19,7 +19,7 @@ make -s -j6 test-linux
 - `prepare-sqlite` 准备固定版本的 SQLite 3.50.4 amalgamation（`sqlite3.c`、`sqlite3.h`），核对 ZIP 的 SHA-256 后解包到 `~/.cache/minios/sqlite-amalgamation-3500400`；也可用 `SQLITE_ARCHIVE=/path/to/sqlite-amalgamation-3500400.zip` 完全离线准备。`test-linux` 编译时用 `-DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE` 等选项生成静态 RV64 测试程序，保留 SQLite 的 WAL 支持。
 - `prepare-tcc` 下载并校验固定版本的 Alpine 3.22 riscv64 `tcc`、`tcc-libs` 和 `tcc-libs-static`，从 `prepare-linux` 的缓存复制 `crt1.o`/`crti.o`/`crtn.o` 和最小头文件集合，并用 `llvm-ar`/`llvm-strip` 从固定 musl 的 `libc.a` 裁剪出 19 个对象组成最小静态运行库。缓存默认位于 `~/.cache/minios/rv64-tcc-0.9.27`；`TCC_ROOT` 和 `TCC_PACKAGES` 可分别指定缓存和离线 APK 目录，`LLVM_BIN` 指定工具链。
 - 如果镜像已轮换版本，用 `make prepare-linux LINUX_PACKAGES=/path/to/apks` 指向包含上述三个原版 APK 的目录。另选解包路径时，准备和运行都传 `LINUX_ROOT=/path/to/root`。已有解包目录视为用户提供的可信输入。`LLVM_BIN` 可指定 LLVM 的可执行文件目录，`QEMU` 可指定模拟器路径。
-- `test-linux` 使用来宾内部的回环网络，不依赖外部服务。[Python 驱动](../scripts/test_linux.py)把静态程序、BusyBox 和动态程序的 SHA-256 打到终端。它先把程序、动态加载器、共享库、TinyCC、最小 musl 静态运行库和头文件装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对 35 个案例的名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
+- `test-linux` 使用来宾内部的回环网络，不依赖外部服务。[Python 驱动](../scripts/test_linux.py)把静态程序、BusyBox 和动态程序的 SHA-256 打到终端。它先把程序、动态加载器、共享库、TinyCC、最小 musl 静态运行库和头文件装进 initramfs 并启动 RV64 Linux，再把同一批文件嵌入实验内核启动 minios。两边都运行用户态代码。脚本核对 36 个案例的名称、顺序、换行和退出码，串口的回车符会统一去除。Linux 启动一次作为参照。MiniOS 在 1、4、8 核各用一块新磁盘运行，还会检查实际上线的 CPU 数和全部自检完成标记。四份日志位于 `build/linux/` 下，依次是 `linux.log`、`minios-1.log`、`minios.log`、`minios-8.log`。
 
 | 程序 | 期望输出，均含末尾换行 | 退出码 | 可以发现的问题 |
 | --- | --- | --- | --- |
@@ -33,6 +33,7 @@ make -s -j6 test-linux
 | `/musl mmap` | `mmap-ok` | 0 | 匿名与文件映射、私有/共享、保护变更、`PROT_NONE`、`MAP_FIXED`/`MAP_FIXED_NOREPLACE`、`msync` 和解除映射 |
 | `/musl symlinks` | `symlinks-ok` | 0 | 符号链接创建、读取、相对与目录遍历、悬空链接配合 `O_CREAT`、环路 `ELOOP`、硬链接和 `lstat` |
 | `/musl permissions` | `permissions-ok` | 0 | `setresuid`/`setresgid`/`setuid`、`setgroups`/`getgroups`、所有者/主组/附加组权限、`umask`、`chmod`/`fchmodat`、`chown` 拒绝和 `access` |
+| `/musl timestamps` | `timestamps-ok` | 0 | `stat`/`statx` 返回非零 atime/mtime/ctime；`utimensat` 精确设置、`UTIME_OMIT`、读更新 atime、写更新 mtime/ctime、`chmod` 更新 ctime |
 | `/musl dynamic` | `dyn-ok` 后 `dynamic-ok` | 0 | ELF `PT_INTERP`、`AT_BASE`、`ld-musl` 加载共享 `libdyn.so`，以及解释器缺失返回 `ENOENT` |
 | `/musl compile` | `guest-c-ok` 后 `compile-ok` | 0 | 来宾内写入 C 源文件，调用动态 `/usr/bin/tcc` 和最小头文件/静态 musl 运行库生成 `/tmp/guest-out`，再执行并输出 `guest-c-ok` |
 | `/musl tty` | `tty-ok` | 0 | `/dev/ptmx`、`/dev/pts/N`、termios 与原始/规范读写、`/dev/tty`、`TIOCSCTTY`、前台组、Ctrl-C 与后台 `SIGTTIN`/`SIGCONT` |
@@ -93,7 +94,7 @@ make -s -j6 test-linux
 
 | 接口 | 当前行为与缺口 |
 | --- | --- |
-| `openat`、`newfstatat`、`fstat`、`statx` | 支持相对于当前工作目录或目录 fd 的路径、`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_APPEND`/`O_DIRECTORY`/`O_NOFOLLOW`/`O_NONBLOCK`、`AT_SYMLINK_NOFOLLOW`、`AT_EMPTY_PATH`、符号链接解析与 `ELOOP`。权限按所有者/主组/最多 16 个附加组/其他位和 `umask` 检查，`chmod`/`chown` 可持久化到 tmpfs 与 MiniFS。时间戳字段仍为零；未实现 ACL、capabilities 和用户命名空间 |
+| `openat`、`newfstatat`、`fstat`、`statx` | 支持相对于当前工作目录或目录 fd 的路径、`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_APPEND`/`O_DIRECTORY`/`O_NOFOLLOW`/`O_NONBLOCK`、`AT_SYMLINK_NOFOLLOW`、`AT_EMPTY_PATH`、符号链接解析与 `ELOOP`。权限按所有者/主组/最多 16 个附加组/其他位和 `umask` 检查，`chmod`/`chown` 可持久化到 tmpfs 与 MiniFS。`stat`/`statx` 的 atime/mtime/ctime 由单调时钟提供非零纳秒时间戳，读、写、截断、创建、链接和元数据变更分别刷新；`utimensat` 支持 `UTIME_NOW`/`UTIME_OMIT` 和 owner/root 权限检查；MiniFS 持久化 mtime/ctime 节拍，atime 只在内存中。未实现 ACL、capabilities 和用户命名空间 |
 | `read`、`write`、`pread64`、`pwrite64`、`fsync`、`ftruncate`、`truncate`、`sendfile` | 管道一次最多读取一页连续前缀，普通文件按显式偏移读写并保留共享打开描述符位置。`fsync`/`fdatasync` 触发页缓存写回。`sendfile` 仅支持未指定偏移、输出到字符设备；输出到管道返回 `EINVAL` |
 | `getdents64`、`lseek`、`fcntl` | 目录快照按 8 字节对齐并只在完整复制后推进。`fcntl` 支持描述符标志、部分 `F_GETFL`/`F_SETFL`、`F_DUPFD`、`F_DUPFD_CLOEXEC`；POSIX 记录锁支持按进程归属的字节范围 `F_GETLK`/`F_SETLK`/`F_SETLKW`，冲突返回 `EAGAIN` 或报告 `l_pid`/范围，解锁可拆分区间；关闭任一指向该 inode 的描述符、替换目标、执行 `CLOEXEC` 关闭或进程退出时释放；固定 256 条记录，不分配堆内存；未实现 OFD 锁、进程共享可等待的 `/proc/locks` 枚举或完整 POSIX 锁继承语义 |
 | `ioctl` | 支持终端 `TCGETS`/`TCSETS*`、`TIOCGPGRP`/`TIOCSPGRP`/`TIOCSCTTY`、`TIOCGWINSZ`/`TIOCSWINSZ`、`TIOCGPTN`/`TIOCSPTLCK`、`TIOCGSID`、`TIOCNOTTY`、`FIONREAD` 和 `TCFLSH`；其他设备命令返回 `-ENOTTY` |

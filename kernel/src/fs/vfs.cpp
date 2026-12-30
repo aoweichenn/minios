@@ -79,6 +79,47 @@ bool access_allowed(const Inode& inode, u32 permission_mask) {
     return permission_allowed(inode, permission_mask);
 }
 
+u64 current_time_ns() {
+    const auto now = arch::read_time() * MINIOS_FS_TIME_NS_PER_READ_TICK;
+    return now ? now : 1;
+}
+
+void inode_touch_read(Inode* inode) {
+    if (inode) {
+        inode->atime_ns = current_time_ns();
+    }
+}
+
+void inode_touch_write(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    const auto now = current_time_ns();
+    inode->mtime_ns = now;
+    inode->ctime_ns = now;
+}
+
+void inode_touch_change(Inode* inode) {
+    if (inode) {
+        inode->ctime_ns = current_time_ns();
+    }
+}
+
+bool change_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
+    if (!inode) {
+        return false;
+    }
+    if (inode->iops && inode->iops->set_times) {
+        if (!inode->iops->set_times(inode, atime_ns, mtime_ns)) {
+            return false;
+        }
+    }
+    inode->atime_ns = atime_ns;
+    inode->mtime_ns = mtime_ns;
+    inode->ctime_ns = current_time_ns();
+    return true;
+}
+
 bool change_mode(Inode* inode, u32 mode) {
     if (!inode) {
         return false;
@@ -95,6 +136,7 @@ bool change_mode(Inode* inode, u32 mode) {
         }
     }
     inode->mode = next_mode;
+    inode_touch_change(inode);
     return true;
 }
 
@@ -116,6 +158,7 @@ bool change_owner(Inode* inode, u32 uid, u32 gid) {
     }
     inode->uid = uid;
     inode->gid = gid;
+    inode_touch_change(inode);
     return true;
 }
 
@@ -1045,9 +1088,11 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
         ino->uid = attributes.uid;
         ino->gid = attributes.gid;
         ino->mode = attributes.mode;
+        inode_touch_write(ino);
         // 新建普通文件已在创建事务中设置长度。再次截断会产生第二个独立提交点。
         truncate = false;
         publish_name(d, ino);
+        inode_touch_write(d->parent ? d->parent->inode.load() : nullptr);
     }
     const auto directory = ino->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     if ((flags & MINIOS_FS_OPEN_DIRECTORY_MASK) && !directory) {
@@ -1131,6 +1176,7 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
             inode_put_ref(ino);
             return nullptr;
         }
+        inode_touch_write(ino);
     }
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
     f->dentry = d;
@@ -1187,6 +1233,9 @@ isize read(File* file, void* buf, usize len) {
     }
     u64 t0 = arch::read_time();
     isize r = file->fops->read(file, buf, len);
+    if (r > 0) {
+        inode_touch_read(file->inode);
+    }
     bpf::trace_event(bpf::TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, arch::read_time() - t0);
     return r;
 }
@@ -1201,7 +1250,11 @@ static isize write_chunk(File* file, const void* buf, usize len) {
     if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
     }
-    return file->fops->write(file, buf, len);
+    const auto written = file->fops->write(file, buf, len);
+    if (written > 0) {
+        inode_touch_write(file->inode);
+    }
+    return written;
 }
 
 isize write(File* file, const void* buf, usize len) {
@@ -1291,7 +1344,9 @@ FileError make_directory(const char* path, u32 mode) {
     created->uid = attributes.uid;
     created->gid = attributes.gid;
     created->mode = attributes.mode;
+    inode_touch_write(created);
     publish_name(entry.get(), created);
+    inode_touch_write(dir);
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -1390,6 +1445,10 @@ FileError unlink_entry(const char* path, bool require_directory, bool require_no
         }
         publish_name(target_d.get(), nullptr);
         last_link = target->nlink == 0;
+        inode_touch_change(target);
+        if (!last_link) {
+            inode_touch_write(dir);
+        }
     }
     if (last_link) {
         inode_put_ref(target);
@@ -1728,7 +1787,9 @@ FileError create_symlink(const char* target, const char* path) {
     created->mode = MINIOS_FS_MODE_SYMLINK_DEFAULT;
     created->nlink = 1;
     created->size = strlen(target);
+    inode_touch_write(created);
     publish_name(entry.get(), created);
+    inode_touch_write(dir);
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -1879,6 +1940,8 @@ FileError create_link(const char* old_path, const char* new_path, bool follow) {
         return MINIOS_FS_ERROR_IO_CODE;
     }
     publish_name(entry.get(), target);
+    inode_touch_change(target);
+    inode_touch_write(dir);
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 

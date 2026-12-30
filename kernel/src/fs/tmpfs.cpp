@@ -65,6 +65,10 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     ino->size = 0;
     ino->nlink = 1;
     ino->sb = sb;
+    const auto now = current_time_ns();
+    ino->atime_ns = now;
+    ino->mtime_ns = now;
+    ino->ctime_ns = now;
     ino->iops = &MINIOS_FS_TMPFS_INODE_OPS;
     ino->max_bytes = MINIOS_FS_TMPFS_PAGE_LIMIT * mm::MINIOS_MM_PAGE_SIZE_BYTES;
     if (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {

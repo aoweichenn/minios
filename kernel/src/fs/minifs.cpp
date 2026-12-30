@@ -716,6 +716,11 @@ Inode* cache_inode_locked(const DiskInode& di) {
     v->mode = di.pad2 & MINIOS_FS_PERMISSION_MODE_MASK;
     v->uid = static_cast<u32>(di.reserved_u64 >> MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS);
     v->gid = static_cast<u32>(di.reserved_u64 & MINIOS_FS_MINIFS_OWNER_ID_MASK);
+    const auto mtime = di.mtime_tick * MINIOS_FS_TIME_NS_PER_TIMER_TICK;
+    const auto ctime = di.ctime_tick * MINIOS_FS_TIME_NS_PER_TIMER_TICK;
+    v->mtime_ns = mtime ? mtime : current_time_ns();
+    v->ctime_ns = ctime ? ctime : v->mtime_ns;
+    v->atime_ns = v->mtime_ns;
     v->sb = g_vfs_sb;
     v->iops = &MINIOS_FS_MINIFS_INODE_OPS;
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
@@ -744,6 +749,42 @@ bool mini_set_metadata(Inode* inode, u32 mode, u32 uid, u32 gid) {
     di.pad2 = mode & MINIOS_FS_PERMISSION_MODE_MASK;
     di.reserved_u64 = (static_cast<u64>(uid) << MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS) |
                       (static_cast<u64>(gid) & MINIOS_FS_MINIFS_OWNER_ID_MASK);
+    di.ctime_tick = arch::timer::ticks();
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return false;
+    }
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
+    }
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*inode);
+    }
+    return true;
+}
+
+bool mini_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
+    (void)atime_ns;
+    if (!inode) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto ready = recover_locked();
+    if (!ready) {
+        return false;
+    }
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(inode->ino), di);
+    if (!loaded || di.ino != inode->ino) {
+        return false;
+    }
+    di.mtime_tick = mtime_ns / MINIOS_FS_TIME_NS_PER_TIMER_TICK;
+    di.ctime_tick = arch::timer::ticks();
     MetadataTransaction tx;
     if (!tx) {
         return false;
@@ -1659,6 +1700,7 @@ bool mini_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
     di.size = ino->size;
     di.mtime_tick = arch::timer::ticks();
+    di.ctime_tick = di.mtime_tick;
     const auto saved = write_disk_inode_wal_locked(tx, di);
     if (!saved) {
         return false;
@@ -1782,6 +1824,7 @@ bool mini_truncate(Inode* ino, u64 new_size) {
         }
     }
     di.mtime_tick = arch::timer::ticks();
+    di.ctime_tick = di.mtime_tick;
     di.size = new_size;
     const auto saved = write_disk_inode_wal_locked(tx, di);
     if (!saved) {
@@ -1850,6 +1893,7 @@ abi::PublishResult mini_replace(Inode* target, Inode* stage) {
     }
     next.size = stage->size;
     next.mtime_tick = arch::timer::ticks();
+    next.ctime_tick = next.mtime_tick;
     const auto saved = write_disk_inode_wal_locked(tx, next);
     if (!saved) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
@@ -1880,6 +1924,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .truncate = mini_truncate,
     .replace = mini_replace,
     .set_metadata = mini_set_metadata,
+    .set_times = mini_set_times,
     .destroy = mini_destroy_inode,
 };
 

@@ -126,9 +126,10 @@ void check_linux_abi() {
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
     constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{
-        "paths",    "mmap",  "symlinks", "permissions", "dynamic",    "compile",    "tty",    "ipv6",   "pipes",
-        "faults",   "short", "bulk",     "records",     "http",       "tail",       "routes", "rename", "signals",
-        "realtime", "jobs",  "orphan",   "execleader",  "execworker", "threadfork", "spread", "recycle"};
+        "paths",  "mmap",       "symlinks",   "permissions", "timestamps", "dynamic",  "compile",
+        "tty",    "ipv6",       "pipes",      "faults",      "short",      "bulk",     "records",
+        "http",   "tail",       "routes",     "rename",      "signals",    "realtime", "jobs",
+        "orphan", "execleader", "execworker", "threadfork",  "spread",     "recycle"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);

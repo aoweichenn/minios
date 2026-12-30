@@ -25,6 +25,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("mmap", "/musl mmap", "mmap-ok", 0),
     ("symlinks", "/musl symlinks", "symlinks-ok", 0),
     ("permissions", "/musl permissions", "permissions-ok", 0),
+    ("timestamps", "/musl timestamps", "timestamps-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
     ("compile", "/musl compile", "guest-c-ok\ncompile-ok", 0),
     ("tty", "/musl tty", "tty-ok", 0),

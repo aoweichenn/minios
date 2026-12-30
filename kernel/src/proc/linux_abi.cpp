@@ -52,6 +52,9 @@ constexpr u64 MINIOS_PROC_LINUX_GETGROUPS_NUMBER = 158;
 constexpr u64 MINIOS_PROC_LINUX_SETGROUPS_NUMBER = 159;
 constexpr u64 MINIOS_PROC_LINUX_UMASK_NUMBER = 166;
 constexpr u64 MINIOS_PROC_LINUX_STATX_NUMBER = 291;
+constexpr u64 MINIOS_PROC_LINUX_UTIMENSAT_NUMBER = 88;
+constexpr i64 MINIOS_PROC_LINUX_UTIME_NOW_VALUE = 0x3fffffff;
+constexpr i64 MINIOS_PROC_LINUX_UTIME_OMIT_VALUE = 0x3ffffffe;
 constexpr u64 MINIOS_PROC_LINUX_RENAMEAT2_NUMBER = 276;
 constexpr u64 MINIOS_PROC_LINUX_DUP_NUMBER = 23;
 constexpr u64 MINIOS_PROC_LINUX_DUP3_NUMBER = 24;
@@ -218,6 +221,27 @@ u32 inode_mode(fs::InodeType type) {
     }
 }
 
+u64 effective_inode_time(u64 value) {
+    return value ? value : fs::current_time_ns();
+}
+
+void split_time_ns(u64 ns, i64& seconds, u64& nanoseconds) {
+    seconds = static_cast<i64>(ns / fs::MINIOS_FS_TIME_NS_PER_SECOND);
+    nanoseconds = ns % fs::MINIOS_FS_TIME_NS_PER_SECOND;
+}
+
+void fill_stat_times(Stat& data, const fs::Inode& inode) {
+    const u64 values[] = {effective_inode_time(inode.atime_ns), effective_inode_time(inode.mtime_ns),
+                          effective_inode_time(inode.ctime_ns)};
+    for (usize i = 0; i < 3; ++i) {
+        i64 seconds = 0;
+        u64 nanoseconds = 0;
+        split_time_ns(values[i], seconds, nanoseconds);
+        data.times[i * 2] = static_cast<u64>(seconds);
+        data.times[i * 2 + 1] = nanoseconds;
+    }
+}
+
 i64 describe(fs::Inode* inode, vaddr_t dst) {
     if (!inode) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
@@ -234,6 +258,7 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     data.blocks =
         data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
+    fill_stat_times(data, *inode);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
@@ -404,6 +429,17 @@ struct Statx {
 };
 static_assert(sizeof(Statx) == 256);
 
+void fill_statx_times(Statx& data, const fs::Inode& inode) {
+    i64 seconds = 0;
+    u64 nanoseconds = 0;
+    split_time_ns(effective_inode_time(inode.atime_ns), seconds, nanoseconds);
+    data.atime = {seconds, static_cast<u32>(nanoseconds), 0};
+    split_time_ns(effective_inode_time(inode.ctime_ns), seconds, nanoseconds);
+    data.ctime = {seconds, static_cast<u32>(nanoseconds), 0};
+    split_time_ns(effective_inode_time(inode.mtime_ns), seconds, nanoseconds);
+    data.mtime = {seconds, static_cast<u32>(nanoseconds), 0};
+}
+
 i64 stat_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t stat_address, u64 flags) {
     if (flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -484,6 +520,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
             data.blocks =
                 size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
             data.device_minor = 1;
+            fill_statx_times(data, *file->inode);
             return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
@@ -514,7 +551,74 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
     data.blocks =
         size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
     data.device_minor = 1;
+    fill_statx_times(data, *inode);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_address, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (task.process->euid != 0 && task.process->euid != inode->uid) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    const auto now = fs::current_time_ns();
+    auto atime = effective_inode_time(inode->atime_ns);
+    auto mtime = effective_inode_time(inode->mtime_ns);
+    if (times_address) {
+        struct UserTimespec {
+            i64 seconds;
+            i64 nanoseconds;
+        };
+        UserTimespec times[2]{};
+        if (!copy_from_user(times, times_address, sizeof(times))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        const auto convert = [now](const UserTimespec& value, u64 current, u64& out) -> bool {
+            if (value.nanoseconds == MINIOS_PROC_LINUX_UTIME_NOW_VALUE) {
+                out = now;
+                return true;
+            }
+            if (value.nanoseconds == MINIOS_PROC_LINUX_UTIME_OMIT_VALUE) {
+                out = current;
+                return true;
+            }
+            if (value.seconds < 0 || value.nanoseconds < 0) {
+                return false;
+            }
+            if (value.nanoseconds >= static_cast<i64>(fs::MINIOS_FS_TIME_NS_PER_SECOND)) {
+                return false;
+            }
+            const auto seconds = static_cast<u64>(value.seconds);
+            const auto nanos = static_cast<u64>(value.nanoseconds);
+            if (seconds > (UINT64_MAX - nanos) / fs::MINIOS_FS_TIME_NS_PER_SECOND) {
+                return false;
+            }
+            out = seconds * fs::MINIOS_FS_TIME_NS_PER_SECOND + nanos;
+            return true;
+        };
+        if (!convert(times[0], atime, atime) || !convert(times[1], mtime, mtime)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    return fs::change_times(inode.get(), atime, mtime) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
 }
 
 i64 mkdir_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 mode) {
@@ -1188,7 +1292,11 @@ i64 truncate_path(sched::Task& task, vaddr_t source, u64 length) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     sync::IrqLockGuard mutation(inode->mutation_lock);
-    return inode->iops->truncate(inode.get(), length) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
+    if (!inode->iops->truncate(inode.get(), length)) {
+        return MINIOS_PROC_LINUX_EIO_CODE;
+    }
+    fs::inode_touch_write(inode.get());
+    return 0;
 }
 
 i64 ftruncate_call(u64 number, u64 length) {
@@ -1209,7 +1317,11 @@ i64 ftruncate_call(u64 number, u64 length) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     sync::IrqLockGuard mutation(file->inode->mutation_lock);
-    return file->inode->iops->truncate(file->inode, length) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
+    if (!file->inode->iops->truncate(file->inode, length)) {
+        return MINIOS_PROC_LINUX_EIO_CODE;
+    }
+    fs::inode_touch_write(file->inode);
+    return 0;
 }
 
 i64 clock_gettime_call(u64 clock, vaddr_t dst) {
@@ -1581,6 +1693,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
             return stat_at(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_UTIMENSAT_NUMBER: {
+            return utimensat_call(*task, static_cast<i32>(a), b, c, d);
         }
         case MINIOS_PROC_LINUX_STATX_NUMBER: {
             return statx_at(*task, static_cast<i32>(a), b, c, d, e);

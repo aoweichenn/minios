@@ -1,9 +1,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/stat.h>
@@ -18,6 +20,21 @@ int32_t report(const char* line) {
     const auto size = strlen(line);
     const auto n = write(STDOUT_FILENO, line, size);
     return n == static_cast<ssize_t>(size) ? 0 : 99;
+}
+
+void wait_monotonic_ns(int64_t duration_ns) {
+    timespec start{};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const auto elapsed = static_cast<int64_t>(now.tv_sec - start.tv_sec) * 1000000000LL +
+                             static_cast<int64_t>(now.tv_nsec - start.tv_nsec);
+        if (elapsed >= duration_ns) {
+            return;
+        }
+        sched_yield();
+    }
 }
 
 bool write_text(int fd, const char* text) {
@@ -376,6 +393,158 @@ int32_t permissions() {
     }
     return report("permissions-ok\n");
 }
+struct LabStatxTimestamp {
+    int64_t seconds;
+    uint32_t nanoseconds;
+    uint32_t reserved;
+};
+
+struct LabStatx {
+    uint32_t mask;
+    uint32_t block_size;
+    uint64_t attributes;
+    uint32_t links;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t mode;
+    uint16_t reserved0;
+    uint64_t ino;
+    uint64_t size;
+    uint64_t blocks;
+    uint64_t attributes_mask;
+    LabStatxTimestamp atime;
+    LabStatxTimestamp btime;
+    LabStatxTimestamp ctime;
+    LabStatxTimestamp mtime;
+    uint32_t device_major;
+    uint32_t device_minor;
+    uint32_t rdevice_major;
+    uint32_t rdevice_minor;
+    uint64_t reserved[14];
+};
+static_assert(sizeof(LabStatx) == 256);
+
+int32_t timestamps() {
+    constexpr char MINIOS_LAB_FS_TIME_PATH[] = "/tmp/abi/fs-times";
+    constexpr int64_t MINIOS_LAB_FS_TIME_WAIT_NS = 5000000LL;
+    constexpr uint32_t MINIOS_LAB_FS_TIME_STATX_BASIC_MASK = 0x7ff;
+    constexpr uint32_t MINIOS_LAB_FS_TIME_STATX_ATIME_BIT = 0x20;
+    constexpr uint32_t MINIOS_LAB_FS_TIME_STATX_MTIME_BIT = 0x40;
+    constexpr uint32_t MINIOS_LAB_FS_TIME_STATX_CTIME_BIT = 0x80;
+    unlink(MINIOS_LAB_FS_TIME_PATH);
+    auto fd = open(MINIOS_LAB_FS_TIME_PATH, O_CREAT | O_RDWR | O_TRUNC, 0640);
+    if (fd < 0 || !write_text(fd, "a")) {
+        return 1;
+    }
+    close(fd);
+    struct stat info{};
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 2;
+    }
+    if (info.st_atim.tv_sec == 0 && info.st_atim.tv_nsec == 0) {
+        return 3;
+    }
+    if (info.st_mtim.tv_sec == 0 && info.st_mtim.tv_nsec == 0) {
+        return 4;
+    }
+    if (info.st_ctim.tv_sec == 0 && info.st_ctim.tv_nsec == 0) {
+        return 5;
+    }
+    const timespec fixed[2] = {{100, 123456789}, {200, 987654321}};
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_TIME_PATH, fixed, 0) != 0) {
+        return 6;
+    }
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 7;
+    }
+    if (info.st_atim.tv_sec != 100 || info.st_atim.tv_nsec != 123456789) {
+        return 8;
+    }
+    if (info.st_mtim.tv_sec != 200 || info.st_mtim.tv_nsec != 987654321) {
+        return 9;
+    }
+    if (info.st_ctim.tv_sec == 0 && info.st_ctim.tv_nsec == 0) {
+        return 10;
+    }
+    LabStatx extended{};
+    if (syscall(SYS_statx, AT_FDCWD, MINIOS_LAB_FS_TIME_PATH, 0, MINIOS_LAB_FS_TIME_STATX_BASIC_MASK, &extended) != 0) {
+        return 11;
+    }
+    const auto time_mask =
+        MINIOS_LAB_FS_TIME_STATX_ATIME_BIT | MINIOS_LAB_FS_TIME_STATX_MTIME_BIT | MINIOS_LAB_FS_TIME_STATX_CTIME_BIT;
+    if ((extended.mask & time_mask) != time_mask) {
+        return 12;
+    }
+    if (extended.atime.seconds != 100 || extended.atime.nanoseconds != 123456789) {
+        return 13;
+    }
+    if (extended.mtime.seconds != 200 || extended.mtime.nanoseconds != 987654321) {
+        return 14;
+    }
+    const timespec partial[2] = {{0, UTIME_OMIT}, {300, 0}};
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_TIME_PATH, partial, 0) != 0) {
+        return 15;
+    }
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 16;
+    }
+    if (info.st_atim.tv_sec != 100 || info.st_mtim.tv_sec != 300) {
+        return 17;
+    }
+    const timespec old[2] = {{0, 1}, {0, 1}};
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_TIME_PATH, old, 0) != 0) {
+        return 18;
+    }
+    wait_monotonic_ns(MINIOS_LAB_FS_TIME_WAIT_NS);
+    fd = open(MINIOS_LAB_FS_TIME_PATH, O_RDWR);
+    if (fd < 0) {
+        return 19;
+    }
+    char byte = 0;
+    if (read(fd, &byte, 1) != 1 || byte != 'a') {
+        return 20;
+    }
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 21;
+    }
+    if (info.st_atim.tv_sec == 0 && info.st_atim.tv_nsec == 1) {
+        return 22;
+    }
+    if (write_text(fd, "b") == false) {
+        return 23;
+    }
+    if (fstat(fd, &info) != 0) {
+        return 24;
+    }
+    const auto changed_mtime = info.st_mtim.tv_sec != 0 || info.st_mtim.tv_nsec != 1;
+    if (!changed_mtime) {
+        return 25;
+    }
+    close(fd);
+    const timespec earlier[2] = {{1, 1}, {1, 1}};
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_TIME_PATH, earlier, 0) != 0) {
+        return 26;
+    }
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 27;
+    }
+    const auto before_ctime = info.st_ctim;
+    wait_monotonic_ns(MINIOS_LAB_FS_TIME_WAIT_NS);
+    if (chmod(MINIOS_LAB_FS_TIME_PATH, 0600) != 0) {
+        return 28;
+    }
+    if (stat(MINIOS_LAB_FS_TIME_PATH, &info) != 0) {
+        return 29;
+    }
+    if (info.st_ctim.tv_sec == before_ctime.tv_sec && info.st_ctim.tv_nsec == before_ctime.tv_nsec) {
+        return 30;
+    }
+    if (info.st_mtim.tv_sec != 1 || info.st_mtim.tv_nsec != 1) {
+        return 31;
+    }
+    unlink(MINIOS_LAB_FS_TIME_PATH);
+    return report("timestamps-ok\n");
+}
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
@@ -390,6 +559,9 @@ int32_t run(int32_t argc, char** argv) {
     }
     if (!strcmp(argv[1], "permissions")) {
         return permissions();
+    }
+    if (!strcmp(argv[1], "timestamps")) {
+        return timestamps();
     }
     return -1;
 }

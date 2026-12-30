@@ -35,6 +35,11 @@ constexpr u32 MINIOS_FS_PERMISSION_WRITE_MASK = 1U << 1;
 constexpr u32 MINIOS_FS_PERMISSION_READ_MASK = 1U << 2;
 constexpr u32 MINIOS_FS_PERMISSION_ACCESS_MASK = 7U;
 constexpr u32 MINIOS_FS_PERMISSION_MODE_MASK = 0777U;
+constexpr u64 MINIOS_FS_TIME_NS_PER_SECOND = 1'000'000'000ULL;
+// QEMU virt 的 timebase 为 10 MHz，read_time 的每个计数等于 100 ns。
+constexpr u64 MINIOS_FS_TIME_NS_PER_READ_TICK = 100ULL;
+// arch::timer::ticks() 为 100 Hz，每个节拍等于 10 ms。
+constexpr u64 MINIOS_FS_TIME_NS_PER_TIMER_TICK = 10'000'000ULL;
 constexpr u32 MINIOS_FS_MODE_REGULAR_DEFAULT = 0644U;
 constexpr u32 MINIOS_FS_MODE_DIRECTORY_DEFAULT = 0755U;
 constexpr u32 MINIOS_FS_MODE_SYMLINK_DEFAULT = 0777U;
@@ -135,6 +140,8 @@ struct InodeOps {
     bool (*separate_write_name)(Inode* dir, const char* name, const Dentry& other) = nullptr;
     // 后端持久化 inode 权限元数据。失败时返回 false，VFS 恢复原内存值。
     bool (*set_metadata)(Inode* inode, u32 mode, u32 uid, u32 gid) = nullptr;
+    // 后端持久化可调整的访问/修改时间。失败时 VFS 保留原内存值。
+    bool (*set_times)(Inode* inode, u64 atime_ns, u64 mtime_ns) = nullptr;
     // 创建符号链接并返回对应的 inode；后端分配失败返回空。
     Inode* (*symlink)(Inode* dir, const char* name, const char* target) = nullptr;
     // 读取符号链接目标，返回写入 out 的字节数（不含终止零），失败返回负值。
@@ -182,6 +189,9 @@ struct Inode {
     u32 mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     u32 uid = 0;
     u32 gid = 0;
+    u64 atime_ns = 0;
+    u64 mtime_ns = 0;
+    u64 ctime_ns = 0;
     bool anonymous = false;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
@@ -443,6 +453,12 @@ bool unlink(const char* path);
 [[nodiscard]] bool permission_allowed(const Inode& inode, u32 permission_mask);
 // 修改权限和所有者。普通用户只能修改自己文件的权限，只有 root 能修改所有者。
 [[nodiscard]] bool change_mode(Inode* inode, u32 mode);
+[[nodiscard]] u64 current_time_ns();
+void inode_touch_read(Inode* inode);
+void inode_touch_write(Inode* inode);
+void inode_touch_change(Inode* inode);
+// 设置 atime/mtime 为纳秒值，并刷新 ctime。权限检查由调用者完成。
+[[nodiscard]] bool change_times(Inode* inode, u64 atime_ns, u64 mtime_ns);
 [[nodiscard]] bool change_owner(Inode* inode, u32 uid, u32 gid);
 // 借用两个活动 inode，按实际后备对象识别别名。一次只固定一个后备对象，不分配。
 [[nodiscard]] bool same_file(Inode& left, Inode& right);

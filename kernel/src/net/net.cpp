@@ -559,6 +559,12 @@ void ipv6_input(SkBuff* skb) {
         udp_input6(source, destination, skb);
     } else if (next == MINIOS_NET_IPV6_ICMP_PROTOCOL) {
         icmpv6_input(source, destination, skb);
+    } else if (next == MINIOS_NET_IP_TCP_PROTOCOL) {
+        if (!ipv6_bytes_equal(destination, MINIOS_NET_IPV6_LOCAL_ADDR_BYTES)) {
+            SkBuff::free(skb);
+            return;
+        }
+        tcp_input6(source, destination, skb);
     } else {
         SkBuff::free(skb);
     }

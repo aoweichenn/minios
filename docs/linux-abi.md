@@ -38,7 +38,7 @@ make -s -j6 test-linux
 | `/musl dynamic` | `dyn-ok` 后 `dynamic-ok` | 0 | ELF `PT_INTERP`、`AT_BASE`、`ld-musl` 加载共享 `libdyn.so`，以及解释器缺失返回 `ENOENT` |
 | `/musl compile` | `guest-c-ok` 后 `compile-ok` | 0 | 来宾内写入 C 源文件，调用动态 `/usr/bin/tcc` 和最小头文件/静态 musl 运行库生成 `/tmp/guest-out`，再执行并输出 `guest-c-ok` |
 | `/musl tty` | `tty-ok` | 0 | `/dev/ptmx`、`/dev/pts/N`、termios 与原始/规范读写、`/dev/tty`、`TIOCSCTTY`、前台组、Ctrl-C 与后台 `SIGTTIN`/`SIGCONT` |
-| `/musl ipv6` | `ipv6-ok` | 0 | AF_INET6 回环 `::1` 的 UDP/TCP；外部 IPv6 `fd00::1/64` 上通过 NDP 邻居发现访问 `fd00::53` 的离线 DNS 应答和 `fd00::1234` 的 UDP 回显（测试使用 QEMU socket 网卡与 Python Ethernet peer，Linux 来宾加载 virtio-net 模块） |
+| `/musl ipv6` | `ipv6-ok` | 0 | AF_INET6 回环 `::1` 的 UDP/TCP；外部 IPv6 `fd00::1/64` 上通过 NDP 邻居发现访问 `fd00::53` 的离线 DNS 应答、`fd00::1234` 的 UDP 回显和 TCP 回显（测试使用 QEMU socket 网卡与 Python Ethernet peer，Linux 来宾加载 virtio-net 模块） |
 | `/busybox sh -c 'echo busybox-shell'` | `busybox-shell` | 0 | `-c` 执行一条内建命令，使用浮点指令的代码能正常返回 |
 | `/musl pipes` | `pipe-ok` | 0 | 复制标准输出，最后一个写端关闭后，父进程在 wait 前读到 EOF |
 | `/musl faults` | `faults-ok` | 0 | 错误方向、非法地址、共享偏移、表满、执行失败、非阻塞和读端提前关闭 |
@@ -105,9 +105,9 @@ make -s -j6 test-linux
 | `clone`、`gettid`、`set_tid_address`、`exit_group` | 组长或工作线程可用 `clone(SIGCHLD, 0)` 创建写时复制子进程。支持静态 musl 使用的同组线程、TLS、父子 TID 写入、退出清零和唤醒。其他 `clone` 组合受限 |
 | `futex`、`rt_sigprocmask` | 对齐的 32 位用户字支持 WAIT 和 WAKE，按地址空间和地址匹配，超时向上取整到时钟节拍。缺少跨进程共享键和 PI futex |
 | `kill`、`tkill`、`tgkill`、`rt_sig*`、`sigaltstack` | 支持捕获、忽略、屏蔽、等待、备用栈、处理函数返回和 `sigqueue` 载荷。标准信号按编号合并，实时信号（32..64）逐条排队，每进程/线程队列最多 64 项；完整传递 `si_pid`/`si_uid`/`si_value`/`si_code` 并计数溢出失败（`EAGAIN`）。`SA_RESTART` 和阻塞调用中断规则覆盖读写、等待和套接字路径；缺少 POSIX 消息队列、timer_create 和全部 `sigaction` 标志 |
-| TCP 与 UDP | 支持 IPv4 与 IPv6 回环 `::1`；外部 IPv6 支持静态 `fd00::1/64`、Ethernet 收发、NDP 邻居请求/通告、ICMPv6 Echo 和 UDP 收发（包括离线 DNS 查询与回显），默认网关 `fd00::2`，邻居表 16 项、待解析队列每邻居 8 包。外部 IPv6 TCP 仍只支持回环（尚未扩展 TCP 的 128 位地址状态机）；IPv4/IPv6 流支持 bind/listen/accept/accept4/connect/shutdown/收发及地址查询；UDP 支持 sendto/recvfrom 和 connect 后 send/recv 过滤，发送上限 1,472 字节。支持 `SO_REUSEADDR`、`SO_ERROR`、`SO_TYPE`、`SO_ACCEPTCONN` 等部分选项；未覆盖 UDP connect 之外的完整 UDP 错误队列、IPv6 扩展首部、组播、PMTU、拥塞控制高级选项 |
+| TCP 与 UDP | 支持 IPv4 与 IPv6 回环 `::1`；外部 IPv6 支持静态 `fd00::1/64`、Ethernet 收发、NDP 邻居请求/通告、ICMPv6 Echo、UDP 收发（包括离线 DNS 查询与回显）和 TCP 客户端/服务端收发与重传（包括离线 TCP 回显），默认网关 `fd00::2`，邻居表 16 项、待解析队列每邻居 8 包。外部 IPv6 的 SLAAC/RA、组播路由和公网路由尚未实现；IPv4/IPv6 流支持 bind/listen/accept/accept4/connect/shutdown/收发及地址查询；UDP 支持 sendto/recvfrom 和 connect 后 send/recv 过滤，发送上限 1,472 字节。支持 `SO_REUSEADDR`、`SO_ERROR`、`SO_TYPE`、`SO_ACCEPTCONN` 等部分选项；未覆盖 UDP connect 之外的完整 UDP 错误队列、IPv6 扩展首部、组播、PMTU、拥塞控制高级选项 |
 | epoll_create1、epoll_ctl、epoll_pwait | 支持管道、终端和套接字，水平与边沿触发，一次返回至多 32 项。临时信号屏蔽字按 RV64 内核的 8 字节接收。未实现嵌套、ONESHOT 和 pwait2 |
 | renameat2、unlinkat、mkdirat、symlinkat、linkat、readlinkat | 支持相对路径和目录 fd，支持普通改名/RENAME_NOREPLACE、符号链接和硬链接、`AT_REMOVEDIR`、`AT_SYMLINK_FOLLOW`/`AT_SYMLINK_NOFOLLOW`；tmpfs 与 MiniFS 可原子替换，跨文件系统返回 `EXDEV` |
 | 进程组、会话与控制终端 | 支持 `setsid` 的组首约束、PTY 主/从端、`/dev/pts/N` 动态节点、termios 规范化/原始模式/回显/ISIG、`/dev/tty`、`TIOCSCTTY`、前台进程组和 `SIGTTIN`/`SIGTTOU` 作业控制。PTY 槽位固定 8 个，输入/输出各 4 KiB；未实现 packet mode、所有 termios 控制字符和外部串口终端 |
 | `/dev` 设备 | devfs 提供 `/dev/null`、`/dev/zero`、`/dev/tty`、`/dev/console`、`/dev/ptmx`、`/dev/pts/N`、`/dev/urandom` 和 `/dev/random`（伪随机源，非硬件熵）；无 devtmpfs 动态设备枚举 |
-| 其他调用 | 未实现的编号返回 `-ENOSYS`。SQLite 验证已覆盖 WAL、多进程 `fcntl` 锁与未关闭连接后重建共享内存恢复，但未验证真实设备掉电、WAL 并发检查点压力和多进程锁竞争下的性能；来宾内 TinyCC 只覆盖小 C 程序和最小根文件系统，不构成 C++20/自举工具链，也不保证任意发行版动态程序；外部 IPv6 仅覆盖静态配置的离线 Ethernet peer 与 UDP/NDP，未覆盖公网路由、SLAAC/RA 和外部 TCP；capability 集合覆盖进程级检查，未实现文件 capability xattr、ambient capability 和完整 exec 规则 |
+| 其他调用 | 未实现的编号返回 `-ENOSYS`。SQLite 验证已覆盖 WAL、多进程 `fcntl` 锁与未关闭连接后重建共享内存恢复，但未验证真实设备掉电、WAL 并发检查点压力和多进程锁竞争下的性能；来宾内 TinyCC 只覆盖小 C 程序和最小根文件系统，不构成 C++20/自举工具链，也不保证任意发行版动态程序；外部 IPv6 仅覆盖静态配置的离线 Ethernet peer 与 UDP/NDP，未覆盖公网路由和 SLAAC/RA；capability 集合覆盖进程级检查，未实现文件 capability xattr、ambient capability 和完整 exec 规则 |

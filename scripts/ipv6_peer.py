@@ -12,6 +12,7 @@ MINIOS_IPV6_PEER_GATEWAY_ADDR = bytes.fromhex("fd000000000000000000000000000002"
 MINIOS_IPV6_PEER_NA_FLAGS = 0x60000000
 MINIOS_IPV6_PEER_DNS_PORT = 53
 MINIOS_IPV6_PEER_ECHO_PORT = 5353
+MINIOS_IPV6_PEER_TCP_PORT = 5354
 MINIOS_IPV6_PEER_ETH_IPV4 = 0x0800
 MINIOS_IPV6_PEER_ETH_ARP = 0x0806
 MINIOS_IPV6_PEER_ETH_IPV6 = 0x86DD
@@ -40,6 +41,7 @@ class Peer:
         self.port = self.sock.getsockname()[1]
         self.running = threading.Event()
         self.running.set()
+        self.tcp_connections = {}
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -152,6 +154,8 @@ class Peer:
             self._handle_icmpv6(src, dst, body, addr, src_mac)
         elif next_header == 17:
             self._handle_udp6(src, dst, body, addr, src_mac)
+        elif next_header == 6:
+            self._handle_tcp6(src, dst, body, addr, src_mac)
 
     def _ipv6_send(self, src, dst, next_header, body, dst_mac, addr, hop_limit=255):
         header = struct.pack("!IHBB", 0x60000000, len(body), next_header, hop_limit) + src + dst
@@ -212,6 +216,64 @@ class Peer:
             csum = 0xFFFF
         udp = udp[:6] + struct.pack("!H", csum) + udp[8:]
         self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64)
+
+    def _send_tcp6(self, src, dst, sport, dport, seq, ack, flags, payload, dst_mac, addr):
+        offset = 5 << 4
+        header = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
+                             offset, flags, 65535, 0, 0)
+        segment = header + payload
+        csum = ipv6_checksum(src, dst, 6, segment)
+        segment = segment[:16] + struct.pack("!H", csum) + segment[18:]
+        self._ipv6_send(src, dst, 6, segment, dst_mac, addr, 64)
+
+    def _handle_tcp6(self, src, dst, body, addr, src_mac):
+        if len(body) < 20:
+            return
+        if ipv6_checksum(src, dst, 6, body) != 0:
+            return
+        sport, dport, seq, ack = struct.unpack("!HHII", body[:12])
+        data_offset = (body[12] >> 4) * 4
+        flags = body[13]
+        if data_offset < 20 or data_offset > len(body):
+            return
+        payload = body[data_offset:]
+        key = (src, dst, sport, dport)
+        if dst != MINIOS_IPV6_PEER_ECHO_ADDR or dport != MINIOS_IPV6_PEER_TCP_PORT:
+            if flags & 0x04:
+                return
+            self._send_tcp6(dst, src, dport, sport, 0, (seq + 1) & 0xFFFFFFFF, 0x14, b"", src_mac, addr)
+            return
+        if flags & 0x02 and not flags & 0x10:
+            server_seq = 0x40000000 + sport
+            self.tcp_connections[key] = {"client_next": (seq + 1) & 0xFFFFFFFF,
+                                         "server_next": (server_seq + 1) & 0xFFFFFFFF}
+            self._send_tcp6(dst, src, dport, sport, server_seq, (seq + 1) & 0xFFFFFFFF, 0x12, b"", src_mac, addr)
+            return
+        if flags & 0x04:
+            return
+        conn = self.tcp_connections.get(key)
+        if conn is None:
+            if flags & 0x02:
+                server_seq = 0x40000000 + sport
+                self.tcp_connections[key] = {"client_next": (seq + 1) & 0xFFFFFFFF,
+                                             "server_next": (server_seq + 1) & 0xFFFFFFFF}
+                self._send_tcp6(dst, src, dport, sport, server_seq, (seq + 1) & 0xFFFFFFFF, 0x12, b"", src_mac, addr)
+            return
+        if flags & 0x01:
+            conn["client_next"] = (seq + len(payload) + 1) & 0xFFFFFFFF
+            self._send_tcp6(dst, src, dport, sport, conn["server_next"], conn["client_next"], 0x11, b"",
+                            src_mac, addr)
+            conn["server_next"] = (conn["server_next"] + 1) & 0xFFFFFFFF
+            self.tcp_connections.pop(key, None)
+            return
+        if payload:
+            conn["client_next"] = (seq + len(payload)) & 0xFFFFFFFF
+            self._send_tcp6(dst, src, dport, sport, conn["server_next"], conn["client_next"], 0x18, payload,
+                            src_mac, addr)
+            conn["server_next"] = (conn["server_next"] + len(payload)) & 0xFFFFFFFF
+            return
+        if flags & 0x10:
+            conn["client_next"] = (seq + len(payload)) & 0xFFFFFFFF
 
     def _dns_response(self, query):
         if len(query) < 12:

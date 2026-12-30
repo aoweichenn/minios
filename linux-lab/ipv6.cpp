@@ -288,7 +288,41 @@ int32_t external() {
         sched_yield();
     }
     close(fd);
-    return echoed ? 0 : 5;
+    if (!echoed) {
+        return 5;
+    }
+    constexpr uint8_t MINIOS_LAB_IPV6_TCP_ADDR_BYTES[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint16_t MINIOS_LAB_IPV6_TCP_PORT = 5354;
+    const auto stream_fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (stream_fd < 0) {
+        return 6;
+    }
+    sockaddr_in6 tcp_peer{};
+    tcp_peer.sin6_family = AF_INET6;
+    tcp_peer.sin6_port = htons(MINIOS_LAB_IPV6_TCP_PORT);
+    memcpy(&tcp_peer.sin6_addr, MINIOS_LAB_IPV6_TCP_ADDR_BYTES, 16);
+    if (connect(stream_fd, reinterpret_cast<sockaddr*>(&tcp_peer), sizeof(tcp_peer)) != 0) {
+        close(stream_fd);
+        return 7;
+    }
+    const char tcp_payload[] = "tcp6";
+    if (send(stream_fd, tcp_payload, sizeof(tcp_payload) - 1, 0) != static_cast<ssize_t>(sizeof(tcp_payload) - 1)) {
+        close(stream_fd);
+        return 8;
+    }
+    uint8_t tcp_reply[16]{};
+    ssize_t tcp_received = 0;
+    if (!wait_receive(stream_fd, tcp_reply, sizeof(tcp_reply), MINIOS_LAB_IPV6_WAIT_MS, tcp_received)) {
+        close(stream_fd);
+        return 9;
+    }
+    if (tcp_received != static_cast<ssize_t>(sizeof(tcp_payload) - 1) ||
+        memcmp(tcp_reply, tcp_payload, static_cast<size_t>(tcp_received)) != 0) {
+        close(stream_fd);
+        return 9;
+    }
+    close(stream_fd);
+    return 0;
 }
 
 int32_t stream() {

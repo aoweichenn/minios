@@ -212,6 +212,8 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKE
 void udp_input6(const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
                 SkBuff* skb);
 void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4);
+void tcp_input6(const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                SkBuff* skb);
 void tcp_timer_tick();
 void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u64& bad_csum);
 

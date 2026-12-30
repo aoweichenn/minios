@@ -63,9 +63,11 @@ struct StatusInfo {
     u32 uid = 0;
     u32 euid = 0;
     u32 suid = 0;
+    u32 fsuid = 0;
     u32 gid = 0;
     u32 egid = 0;
     u32 sgid = 0;
+    u32 fsgid = 0;
     u32 umask = 0;
     u32 group_count = 0;
     u32 groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
@@ -93,9 +95,11 @@ void capture_status(sched::Task* task, StatusInfo& info) {
     info.uid = process->uid;
     info.euid = process->euid;
     info.suid = process->suid;
+    info.fsuid = process->fsuid;
     info.gid = process->gid;
     info.egid = process->egid;
     info.sgid = process->sgid;
+    info.fsgid = process->fsgid;
     info.umask = process->umask;
     info.group_count = process->group_count;
     memcpy(info.groups, process->groups, sizeof(info.groups));
@@ -184,8 +188,8 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("Tgid:\t%u\n", info.tgid);
     append("Pid:\t%u\n", info.pid);
     append("PPid:\t%u\n", info.ppid);
-    append("Uid:\t%u\t%u\t%u\t%u\n", info.uid, info.euid, info.suid, info.euid);
-    append("Gid:\t%u\t%u\t%u\t%u\n", info.gid, info.egid, info.sgid, info.egid);
+    append("Uid:\t%u\t%u\t%u\t%u\n", info.uid, info.euid, info.suid, info.fsuid);
+    append("Gid:\t%u\t%u\t%u\t%u\n", info.gid, info.egid, info.sgid, info.fsgid);
     append("%s", "Groups:");
     for (u32 i = 0; i < info.group_count; ++i) {
         append("\t%u", info.groups[i]);

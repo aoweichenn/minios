@@ -28,8 +28,8 @@ constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
 constexpr usize MINIOS_FS_PATH_SYMLINK_LIMIT = 40;
 
 struct Credentials {
-    u32 euid;
-    u32 egid;
+    u32 fsuid;
+    u32 fsgid;
     u32 umask;
     const sched::Process* process;
 };
@@ -40,11 +40,11 @@ Credentials current_credentials() {
         return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT, nullptr};
     }
     const auto& process = *task->process;
-    return {process.euid, process.egid, process.umask, &process};
+    return {process.fsuid, process.fsgid, process.umask, &process};
 }
 
 bool group_matches(const Credentials& credentials, u32 gid) {
-    if (gid == credentials.egid) {
+    if (gid == credentials.fsgid) {
         return true;
     }
     if (!credentials.process) {
@@ -571,12 +571,12 @@ bool acl_permission_allows(const detail::PosixAcl& acl, const Inode& inode, u32 
     }
     decided = true;
     u32 permitted = 0;
-    if (inode.uid == credentials.euid) {
+    if (inode.uid == credentials.fsuid) {
         permitted = user_obj->permission;
     } else {
         const PosixAclEntry* named_user = nullptr;
         for (usize i = 0; i < acl.count; ++i) {
-            if (acl.entries[i].tag == MINIOS_FS_POSIX_ACL_TAG_USER && acl.entries[i].id == credentials.euid) {
+            if (acl.entries[i].tag == MINIOS_FS_POSIX_ACL_TAG_USER && acl.entries[i].id == credentials.fsuid) {
                 named_user = &acl.entries[i];
                 break;
             }
@@ -632,7 +632,7 @@ bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Cred
         }
     }
     auto shift = MINIOS_FS_PERMISSION_OTHER_SHIFT;
-    if (inode.uid == credentials.euid) {
+    if (inode.uid == credentials.fsuid) {
         shift = MINIOS_FS_PERMISSION_OWNER_SHIFT;
     } else if (group_matches(credentials, inode.gid)) {
         shift = MINIOS_FS_PERMISSION_GROUP_SHIFT;
@@ -763,7 +763,7 @@ bool xattr_namespace_allows_set(const Inode& inode, const char* name, const Cred
     using enum FileError;
     if (xattr_is_acl_access(name) || xattr_is_acl_default(name)) {
         if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
-            inode.uid != credentials.euid) {
+            inode.uid != credentials.fsuid) {
             return false;
         }
         return true;
@@ -872,7 +872,8 @@ bool change_mode(Inode* inode, u32 mode) {
         return false;
     }
     const auto credentials = current_credentials();
-    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) && inode->uid != credentials.euid) {
+    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+        inode->uid != credentials.fsuid) {
         return false;
     }
     const auto next_mode = mode & MINIOS_FS_PERMISSION_MODE_MASK;
@@ -2146,7 +2147,7 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
         (void)parent_default_acl(dir, default_acl, has_default_acl);
         const auto requested_mode = create_mode & MINIOS_FS_PERMISSION_MODE_MASK;
         const auto permitted_mode = has_default_acl ? requested_mode : requested_mode & ~credentials.umask;
-        const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.euid, .gid = credentials.egid};
+        const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.fsuid, .gid = credentials.fsgid};
         ino = dir->iops->create(dir, d->name, stage, error, attributes);
         if (!ino) {
             return nullptr;
@@ -2412,7 +2413,7 @@ FileError make_directory(const char* path, u32 mode) {
     (void)parent_default_acl(dir, default_acl, has_default_acl);
     const auto requested_mode = mode & MINIOS_FS_PERMISSION_MODE_MASK;
     const auto permitted_mode = has_default_acl ? requested_mode : requested_mode & ~credentials.umask;
-    const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.euid, .gid = credentials.egid};
+    const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.fsuid, .gid = credentials.fsgid};
     auto* const created = dir->iops->mkdir(dir, name, attributes);
     if (!created) {
         return MINIOS_FS_ERROR_IO_CODE;
@@ -2861,8 +2862,8 @@ FileError create_symlink(const char* target, const char* path) {
     }
     const auto credentials = current_credentials();
     created->type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
-    created->uid = credentials.euid;
-    created->gid = credentials.egid;
+    created->uid = credentials.fsuid;
+    created->gid = credentials.fsgid;
     created->mode = MINIOS_FS_MODE_SYMLINK_DEFAULT;
     created->nlink = 1;
     created->size = strlen(target);

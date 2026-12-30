@@ -1990,6 +1990,7 @@ int32_t procinfo() {
 
 constexpr char MINIOS_LAB_FS_CRED_EXEC_PATH[] = "/tmp/abi/fs-setid-exec";
 constexpr char MINIOS_LAB_FS_CRED_CAP_XATTR[] = "security.capability";
+constexpr char MINIOS_LAB_FS_CRED_FSUID_PATH[] = "/tmp/abi/fs-fsuid-secret";
 constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_LOW_FULL = 0xFFFFFFFFULL;
 constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_HIGH_FULL = 0x1FFULL;
 constexpr uint64_t MINIOS_LAB_FS_CRED_CAP_BIT10 = 1ULL << 10;
@@ -2049,6 +2050,15 @@ bool ambient_bit_is_set(uint32_t index) {
 bool credential_ids_match(uint32_t first, uint32_t second, uint32_t third, uint32_t expected_first,
                           uint32_t expected_second, uint32_t expected_third) {
     return first == expected_first && second == expected_second && third == expected_third;
+}
+
+bool status_projection_matches(const uint64_t* numbers, uint64_t expected_last) {
+    for (size_t i = 0; i < 3; ++i) {
+        if (numbers[i] != 0) {
+            return false;
+        }
+    }
+    return numbers[3] == expected_last;
 }
 
 bool exec_securebits_scenario(const char* scenario) {
@@ -2371,6 +2381,76 @@ int32_t securebits_worker(const char* scenario) {
         }
         return 0;
     }
+    if (!strcmp(scenario, "fsuid")) {
+        if (syscall(SYS_setfsgid, 5000) != 0) {
+            return 70;
+        }
+        if (syscall(SYS_setfsuid, 1000) != 0) {
+            return 71;
+        }
+        const auto group_read = open(MINIOS_LAB_FS_CRED_FSUID_PATH, O_RDONLY);
+        if (group_read < 0) {
+            return 72;
+        }
+        close(group_read);
+        char status_text[2048]{};
+        size_t status_len = 0;
+        if (!read_status_text("/proc/self/status", status_text, sizeof(status_text), status_len)) {
+            return 73;
+        }
+        char value[256]{};
+        if (!status_line(status_text, "Uid:", value, sizeof(value))) {
+            return 74;
+        }
+        uint64_t numbers[4]{};
+        if (!parse_status_numbers(value, numbers, 4)) {
+            return 75;
+        }
+        if (!status_projection_matches(numbers, 1000)) {
+            return 76;
+        }
+        if (!status_line(status_text, "Gid:", value, sizeof(value))) {
+            return 77;
+        }
+        if (!parse_status_numbers(value, numbers, 4)) {
+            return 78;
+        }
+        if (!status_projection_matches(numbers, 5000)) {
+            return 79;
+        }
+        if (syscall(SYS_setfsgid, 2000) != 5000) {
+            return 80;
+        }
+        const auto denied_group = open(MINIOS_LAB_FS_CRED_FSUID_PATH, O_RDONLY);
+        if (denied_group >= 0) {
+            close(denied_group);
+            return 81;
+        }
+        if (errno != EACCES) {
+            return 82;
+        }
+        if (!set_low_capability_sets(0, 0xFFFFFFFFU, 0)) {
+            return 83;
+        }
+        if (syscall(SYS_setfsgid, 5000) != 2000) {
+            return 84;
+        }
+        if (syscall(SYS_setfsuid, 5000) != 1000) {
+            return 85;
+        }
+        if (syscall(SYS_setfsgid, 0) != 2000) {
+            return 86;
+        }
+        if (syscall(SYS_setfsuid, 0) != 1000) {
+            return 87;
+        }
+        const auto restored = open(MINIOS_LAB_FS_CRED_FSUID_PATH, O_RDONLY);
+        if (restored < 0) {
+            return 88;
+        }
+        close(restored);
+        return 0;
+    }
     if (!strcmp(scenario, "fork-inherit")) {
         const auto bits = MINIOS_LAB_FS_CRED_SECBIT_NOROOT | MINIOS_LAB_FS_CRED_SECBIT_NOROOT_LOCKED;
         if (prctl(PR_SET_SECUREBITS, bits, 0, 0, 0) != 0) {
@@ -2437,7 +2517,19 @@ int32_t run_securebits_worker(const char* scenario) {
 
 int32_t securebits() {
     unlink(MINIOS_LAB_FS_CRED_EXEC_PATH);
+    unlink(MINIOS_LAB_FS_CRED_FSUID_PATH);
     if (!copy_file_with_mode("/musl", MINIOS_LAB_FS_CRED_EXEC_PATH, 0755)) {
+        return 1;
+    }
+    const auto secret_fd = open(MINIOS_LAB_FS_CRED_FSUID_PATH, O_CREAT | O_RDWR | O_TRUNC, 0640);
+    if (secret_fd < 0) {
+        return 1;
+    }
+    close(secret_fd);
+    if (chown(MINIOS_LAB_FS_CRED_FSUID_PATH, 0, 5000) != 0) {
+        return 1;
+    }
+    if (chmod(MINIOS_LAB_FS_CRED_FSUID_PATH, 0040) != 0) {
         return 1;
     }
     struct stat info{};
@@ -2523,7 +2615,8 @@ int32_t securebits() {
     if (chmod(MINIOS_LAB_FS_CRED_EXEC_PATH, 0755) != 0) {
         return 25;
     }
-    const char* const worker_scenarios[] = {"locks", "keepcaps-prctl", "ambient", "nonroot-denied", "fork-inherit"};
+    const char* const worker_scenarios[] = {"locks",          "keepcaps-prctl", "ambient",
+                                            "nonroot-denied", "fsuid",          "fork-inherit"};
     for (const auto* const scenario : worker_scenarios) {
         const auto result = run_securebits_worker(scenario);
         if (result != 0) {
@@ -2538,6 +2631,7 @@ int32_t securebits() {
         }
     }
     unlink(MINIOS_LAB_FS_CRED_EXEC_PATH);
+    unlink(MINIOS_LAB_FS_CRED_FSUID_PATH);
     return report("securebits-ok\n");
 }
 

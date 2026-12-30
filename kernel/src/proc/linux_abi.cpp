@@ -69,6 +69,8 @@ constexpr u64 MINIOS_PROC_LINUX_SETGID_NUMBER = 144;
 constexpr u64 MINIOS_PROC_LINUX_SETREUID_NUMBER = 145;
 constexpr u64 MINIOS_PROC_LINUX_SETUID_NUMBER = 146;
 constexpr u64 MINIOS_PROC_LINUX_SETRESUID_NUMBER = 147;
+constexpr u64 MINIOS_PROC_LINUX_SETFSUID_NUMBER = 151;
+constexpr u64 MINIOS_PROC_LINUX_SETFSGID_NUMBER = 152;
 constexpr u64 MINIOS_PROC_LINUX_GETRESUID_NUMBER = 148;
 constexpr u64 MINIOS_PROC_LINUX_SETRESGID_NUMBER = 149;
 constexpr u64 MINIOS_PROC_LINUX_GETRESGID_NUMBER = 150;
@@ -917,7 +919,8 @@ i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_a
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (!has_capability(*task.process, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) && task.process->euid != inode->uid) {
+    if (!has_capability(*task.process, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+        task.process->fsuid != inode->uid) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto now = fs::current_time_ns();
@@ -1389,12 +1392,14 @@ i64 set_uid_call(sched::Task& task, u32 id) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.euid = id;
+        process.fsuid = process.euid;
         apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
         return 0;
     }
     process.uid = id;
     process.euid = id;
     process.suid = id;
+    process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
@@ -1406,11 +1411,13 @@ i64 set_gid_call(sched::Task& task, u32 id) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         process.egid = id;
+        process.fsgid = process.egid;
         return 0;
     }
     process.gid = id;
     process.egid = id;
     process.sgid = id;
+    process.fsgid = process.egid;
     return 0;
 }
 
@@ -1438,6 +1445,7 @@ i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
         process.euid = euid;
         process.suid = euid;
     }
+    process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
@@ -1459,6 +1467,7 @@ i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
         process.egid = egid;
         process.sgid = egid;
     }
+    process.fsgid = process.egid;
     return 0;
 }
 
@@ -1487,6 +1496,7 @@ i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     if (suid != UINT32_MAX) {
         process.suid = suid;
     }
+    process.fsuid = process.euid;
     apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
     return 0;
 }
@@ -1513,7 +1523,46 @@ i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
     if (sgid != UINT32_MAX) {
         process.sgid = sgid;
     }
+    process.fsgid = process.egid;
     return 0;
+}
+
+i64 setfsuid_call(sched::Task& task, u32 id) {
+    if (!task.process) {
+        return 0;
+    }
+    auto& process = *task.process;
+    const auto old_fsuid = process.fsuid;
+    const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID) != 0;
+    const auto allowed = id == process.uid || id == process.euid || id == process.suid || id == old_fsuid || capability;
+    if (!allowed || id == old_fsuid) {
+        return old_fsuid;
+    }
+    process.fsuid = id;
+    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
+        return old_fsuid;
+    }
+    if (old_fsuid == 0 && id != 0) {
+        process.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
+    } else if (old_fsuid != 0 && id == 0) {
+        process.cap_effective |= process.cap_permitted & sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
+    }
+    return old_fsuid;
+}
+
+i64 setfsgid_call(sched::Task& task, u32 id) {
+    if (!task.process) {
+        return 0;
+    }
+    auto& process = *task.process;
+    const auto old_fsgid = process.fsgid;
+    const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID) != 0;
+    const auto allowed = id == process.gid || id == process.egid || id == process.sgid || id == old_fsgid || capability;
+    if (!allowed || id == old_fsgid) {
+        return old_fsgid;
+    }
+    process.fsgid = id;
+    return old_fsgid;
 }
 
 i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
@@ -2287,6 +2336,12 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_SETRESUID_NUMBER: {
             return setresuid_call(*task, static_cast<u32>(a), static_cast<u32>(b), static_cast<u32>(c));
+        }
+        case MINIOS_PROC_LINUX_SETFSUID_NUMBER: {
+            return setfsuid_call(*task, static_cast<u32>(a));
+        }
+        case MINIOS_PROC_LINUX_SETFSGID_NUMBER: {
+            return setfsgid_call(*task, static_cast<u32>(a));
         }
         case MINIOS_PROC_LINUX_GETRESUID_NUMBER: {
             return getresuid_call(*task, a, b, c);

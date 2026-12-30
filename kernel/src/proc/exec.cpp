@@ -334,6 +334,8 @@ void apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     process.suid = process.euid;
     process.sgid = process.egid;
+    process.fsuid = process.euid;
+    process.fsgid = process.egid;
     process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
 }
 

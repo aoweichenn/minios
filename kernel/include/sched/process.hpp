@@ -4,6 +4,7 @@
 
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
+constexpr u32 MINIOS_PROC_CRED_GROUP_LIMIT = 16;
 constexpr u32 MINIOS_PROC_TTY_NONE_INDEX = UINT32_MAX;
 constexpr u32 MINIOS_SCHED_JOB_INIT_PID = 1;
 constexpr u64 MINIOS_SCHED_JOB_SETPGID_NUMBER = 154;
@@ -112,6 +113,8 @@ struct Process {
     u32 egid = 0;
     u32 sgid = 0;
     u32 umask = MINIOS_PROC_CRED_UMASK_DEFAULT;
+    u32 groups[MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    u32 group_count = 0;
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";

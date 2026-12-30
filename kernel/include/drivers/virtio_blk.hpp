@@ -32,4 +32,12 @@ void set_crash_after_writes(u32 n);
 void fail_read_once(u32 nth);
 void clear_crash_injection();
 
+// 确定性写回缓存与扇区撕裂模型，仅用于冷启动恢复测试。
+// 启用后 write_block 只更新易失缓存，flush 按写入的逆序把脏块写回设备。
+// 武装故障时，前 persisted_before_fault 个脏块完整写回，随后中止：
+// torn=true 时再向设备写入半个 4 KiB 块并模拟掉电；否则不写该块并模拟掉电。
+void enable_reordered_write_cache();
+void arm_reordered_cache_fault(u32 persisted_before_fault, bool torn);
+void disable_reordered_write_cache();
+
 }  // namespace drivers::virtio_blk

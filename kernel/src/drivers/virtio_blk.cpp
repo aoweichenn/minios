@@ -156,6 +156,17 @@ bool g_flush_supported = false;
 u32 g_flush_countdown = 0;
 u32 g_read_countdown = 0;
 
+// Deterministic write-back cache used by the reordered/torn-write recovery test.
+constexpr usize MINIOS_DRIVERS_VIRTIO_BLK_CACHE_ENTRIES = 20;
+constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_TORN_WRITE_BYTES = 2048U;
+u64 g_cache_blocks[MINIOS_DRIVERS_VIRTIO_BLK_CACHE_ENTRIES]{};
+u8 g_cache_data[MINIOS_DRIVERS_VIRTIO_BLK_CACHE_ENTRIES][MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+usize g_cache_count = 0;
+bool g_reorder_cache = false;
+bool g_reorder_fault_armed = false;
+u32 g_reorder_fault_remaining = 0;
+bool g_reorder_fault_torn = false;
+
 inline volatile u32& mmio32(u64 off) {
     return *arch::direct_ptr<volatile u32>(g_mmio_base + off);
 }
@@ -163,7 +174,7 @@ inline volatile u32& mmio32(u64 off) {
 bool configure_pci();
 bool configure_mmio();
 
-bool do_virtio_io(u64 block_no, void* buf, u32 type) {
+bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES) {
     const auto is_write = type == MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE;
     if (g_queue_stalled) {
         bool ready = false;
@@ -178,7 +189,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type) {
         g_queue_stalled = false;
     }
     if (is_write) {
-        memcpy(g_dma_buf, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        memcpy(g_dma_buf, buf, length);
     }
 
     g_req_hdr->type = type;
@@ -195,7 +206,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type) {
     g_desc[0].next = type == MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE ? 2 : 1;
 
     g_desc[1].addr = arch::physical_address(g_dma_buf);
-    g_desc[1].len = MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES;
+    g_desc[1].len = length;
     g_desc[1].flags = MINIOS_DRIVERS_VIRTIO_BLK_NEXT_MASK | (is_write ? 0U : MINIOS_DRIVERS_VIRTIO_BLK_WRITE_MASK);
     g_desc[1].next = 2;
 
@@ -244,7 +255,73 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type) {
         return false;
     }
     if (type == MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE) {
-        memcpy(buf, g_dma_buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        memcpy(buf, g_dma_buf, length);
+    }
+    return true;
+}
+
+bool cache_find_locked(u64 block_no, void* buf) {
+    for (usize i = 0; i < g_cache_count; ++i) {
+        if (g_cache_blocks[i] != block_no) {
+            continue;
+        }
+        memcpy(buf, g_cache_data[i], MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        return true;
+    }
+    return false;
+}
+
+bool cache_store_locked(u64 block_no, const void* buf) {
+    for (usize i = 0; i < g_cache_count; ++i) {
+        if (g_cache_blocks[i] != block_no) {
+            continue;
+        }
+        memcpy(g_cache_data[i], buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        return true;
+    }
+    if (g_cache_count >= MINIOS_DRIVERS_VIRTIO_BLK_CACHE_ENTRIES) {
+        return false;
+    }
+    g_cache_blocks[g_cache_count] = block_no;
+    memcpy(g_cache_data[g_cache_count], buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+    ++g_cache_count;
+    return true;
+}
+
+bool write_cache_block_locked(u64 block_no, const void* buf, u32 length) {
+    if (g_real_virtio) {
+        return do_virtio_io(block_no, const_cast<void*>(buf), MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE, length);
+    }
+    memcpy(g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, buf, length);
+    return true;
+}
+
+// 设备可以按任意顺序提交同一屏障前的脏块；这里固定为逆序。
+bool persist_write_cache_locked() {
+    for (usize remaining = g_cache_count; remaining > 0; --remaining) {
+        const auto slot = remaining - 1;
+        const auto block = g_cache_blocks[slot];
+        const auto* const data = g_cache_data[slot];
+        if (g_reorder_fault_armed) {
+            if (g_reorder_fault_remaining > 0) {
+                --g_reorder_fault_remaining;
+            } else {
+                if (g_reorder_fault_torn) {
+                    (void)write_cache_block_locked(block, data, MINIOS_DRIVERS_VIRTIO_BLK_TORN_WRITE_BYTES);
+                }
+                g_reorder_fault_armed = false;
+                g_crashed = true;
+                return false;
+            }
+        }
+        const auto stored = write_cache_block_locked(block, data, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        if (!stored) {
+            return false;
+        }
+    }
+    g_cache_count = 0;
+    if (g_real_virtio && g_flush_supported) {
+        return do_virtio_io(0, nullptr, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
     }
     return true;
 }
@@ -607,6 +684,9 @@ bool read_block(u64 block_no, void* buf) {
         return false;
     }
     sync::IrqLockGuard g(g_blk_lock);
+    if (g_reorder_cache && cache_find_locked(block_no, buf)) {
+        return true;
+    }
     if (g_read_countdown != 0) {
         --g_read_countdown;
         if (g_read_countdown == 0) {
@@ -637,6 +717,9 @@ bool write_block(u64 block_no, const void* buf) {
         }
     }
 
+    if (g_reorder_cache) {
+        return cache_store_locked(block_no, buf);
+    }
     if (g_real_virtio) {
         return do_virtio_io(block_no, const_cast<void*>(buf), MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE);
     }
@@ -654,6 +737,9 @@ bool flush() {
         if (!g_flush_countdown) {
             return false;
         }
+    }
+    if (g_reorder_cache) {
+        return persist_write_cache_locked();
     }
     if (!g_real_virtio || !g_flush_supported) {
         return true;
@@ -676,6 +762,31 @@ void clear_crash_injection() {
     sync::IrqLockGuard g(g_blk_lock);
     g_crash_countdown = 0;
     g_crashed = false;
+}
+
+void enable_reordered_write_cache() {
+    sync::IrqLockGuard g(g_blk_lock);
+    g_cache_count = 0;
+    g_reorder_cache = true;
+    g_reorder_fault_armed = false;
+    g_reorder_fault_remaining = 0;
+    g_reorder_fault_torn = false;
+    g_crashed = false;
+}
+
+void arm_reordered_cache_fault(u32 persisted_before_fault, bool torn) {
+    sync::IrqLockGuard g(g_blk_lock);
+    g_reorder_fault_remaining = persisted_before_fault;
+    g_reorder_fault_torn = torn;
+    g_reorder_fault_armed = true;
+    g_crashed = false;
+}
+
+void disable_reordered_write_cache() {
+    sync::IrqLockGuard g(g_blk_lock);
+    g_cache_count = 0;
+    g_reorder_cache = false;
+    g_reorder_fault_armed = false;
 }
 
 }  // namespace drivers::virtio_blk

@@ -26,6 +26,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("symlinks", "/musl symlinks", "symlinks-ok", 0),
     ("permissions", "/musl permissions", "permissions-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
+    ("compile", "/musl compile", "guest-c-ok\ncompile-ok", 0),
     ("tty", "/musl tty", "tty-ok", 0),
     ("ipv6", "/musl ipv6", "ipv6-ok", 0),
     ("pipes", "/musl pipes", "pipe-ok", 0),
@@ -34,6 +35,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("bulk", "/musl bulk", "bulk-ok", 0),
     ("records", "/musl records", "records-ok", 0),
     ("http", "/musl http", "http-ok", 0),
+    ("tail", "/musl tail", "tail-ok", 0),
     ("routes", "/musl routes", "routes-ok", 0),
     ("rename", "/musl rename", "rename-ok", 0),
     ("signals","/musl signals","signals-ok",0),
@@ -51,7 +53,24 @@ MINIOS_TEST_LINUX_CASE_LIST = (
 )
 
 
-def initramfs(programs, dynamic_files):
+MINIOS_TEST_LINUX_TCC_FILE_MAP = (
+    ("usr/bin/tcc", "linux_tcc_bin", 0o100755),
+    ("usr/lib/libtcc.so", "linux_tcc_lib", 0o100755),
+    ("usr/lib/libtcc1.a", "linux_tcc_lib1", 0o100644),
+    ("usr/lib/libc.a", "linux_tcc_libc", 0o100644),
+    ("usr/lib/crt1.o", "linux_tcc_crt1", 0o100644),
+    ("usr/lib/crti.o", "linux_tcc_crti", 0o100644),
+    ("usr/lib/crtn.o", "linux_tcc_crtn", 0o100644),
+    ("usr/include/unistd.h", "linux_tcc_unistd_h", 0o100644),
+    ("usr/include/string.h", "linux_tcc_string_h", 0o100644),
+    ("usr/include/strings.h", "linux_tcc_strings_h", 0o100644),
+    ("usr/include/features.h", "linux_tcc_features_h", 0o100644),
+    ("usr/include/bits/alltypes.h", "linux_tcc_alltypes_h", 0o100644),
+    ("usr/include/bits/posix.h", "linux_tcc_posix_h", 0o100644),
+)
+
+
+def initramfs(programs, dynamic_files, tool_files):
     # newc 的每个头部含 13 个定长十六进制字段。文件名和载荷分别对齐至 4 字节。
     archive = bytearray()
 
@@ -66,8 +85,10 @@ def initramfs(programs, dynamic_files):
               "/busybox mount -t devpts devpts /dev/pts"]
     for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
         script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
+        if name == "tail":
+            script.append("/bin/cat /tmp/abi/tail-report")
     script.append("/busybox poweroff -f")
-    for path in ("dev", "dev/pts", "tmp", "tmp/abi"):
+    for path in ("dev", "dev/pts", "tmp", "tmp/abi", "usr", "usr/bin", "usr/lib", "usr/include", "usr/include/bits"):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
     entry("dev/tty", 0o020666, major=5, minor=0)
@@ -78,6 +99,7 @@ def initramfs(programs, dynamic_files):
     entry("dev/random", 0o020666, major=1, minor=8)
     entry("bin", 0o040755)
     entry("lib", 0o040755)
+    entry("lib/libc.musl-riscv64.so.1", 0o120777, b"ld-musl-riscv64.so.1")
     for applet in ("cat", "grep", "wc"):
         entry(f"bin/{applet}", 0o120777, b"/busybox")
     entry("tmp/colors", 0o100644, b"red\nblue\nred\n")
@@ -88,6 +110,8 @@ def initramfs(programs, dynamic_files):
         entry(name, 0o100755, path.read_bytes())
     for name, path in dynamic_files.items():
         entry(name, 0o100755, path.read_bytes())
+    for name, (path, mode) in tool_files.items():
+        entry(name, mode, path.read_bytes())
     entry("TRAILER!!!", 0)
     return archive
 
@@ -137,6 +161,32 @@ def boot(command, log, cpus=None):
             raise RuntimeError(f"调度操作计数错误，见 {log}")
         print(spread[0])
     values = re.findall(r"^\[abi\] begin (\w+)\n(.*?)^\[abi\] exit (-?\d+)$", text, re.M | re.S)
+    reports = [line for line in text.splitlines() if line.startswith("[tail-perf] ")]
+    if len(reports) != 1:
+        raise RuntimeError(f"缺少或重复的尾延迟报告 {reports}，见 {log}")
+    report = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", reports[0])}
+    expected_fast = 32
+    expected_requests = 512
+    if (report.get("fast_connections"), report.get("requests"), report.get("slow_bytes"), report.get("timeouts")) != (
+            expected_fast, expected_requests, 262144, 0):
+        raise RuntimeError(f"尾延迟报告字段异常 {report}，见 {log}")
+    if not 0 < report.get("p50_us", 0) <= report.get("p99_us", 0) <= report.get("max_us", 0):
+        raise RuntimeError(f"尾延迟分位异常 {report}，见 {log}")
+    print(reports[0], flush=True)
+    if cpus is not None:
+        usages = re.findall(r"^\[socket-usage\] tail (.*)$", text, re.M)
+        if len(usages) != 1:
+            raise RuntimeError(f"缺少或重复的套接字内存样本 {usages}，见 {log}")
+        usage = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", usages[0])}
+        peak_delta = usage.get("peak", 0) - usage.get("base", -1)
+        rx_peak_delta = usage.get("rx_peak", 0) - usage.get("rx_base", -1)
+        expected_peak = 2 * (expected_fast + 1) + 1
+        if usage.get("active", -1) < usage.get("base", 0) or peak_delta != expected_peak or rx_peak_delta != expected_peak:
+            raise RuntimeError(f"套接字内存样本异常 {usage}，见 {log}")
+        fixed = peak_delta * usage["socket_bytes"] + rx_peak_delta * usage["ring_bytes"]
+        per_connection = usage["socket_bytes"] + usage["ring_bytes"]
+        print(f"[measure] tail-memory {usage} peak_delta={peak_delta} fixed_bytes={fixed} "
+              f"per_connection_bytes={per_connection}", flush=True)
     return [(name, data, int(status)) for name, data, status in values]
 
 
@@ -157,7 +207,7 @@ def main():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6")
+    sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6", "tail", "compile")
     for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
@@ -197,6 +247,15 @@ def main():
                     lib / "crti.o", build / "sqlite_test.o", build / "sqlite3.o", lib / "libc.a", lib / "crtn.o"],
                    check=True)
     subprocess.run([compiler / "llvm-strip", "--strip-all", str(build / "linux_sqlite.elf")], check=True)
+    tcc_root = Path(os.getenv("TCC_ROOT") or Path.home() / ".cache/minios/rv64-tcc-0.9.27")
+    tool_files = {}
+    for guest_path, build_name, mode in MINIOS_TEST_LINUX_TCC_FILE_MAP:
+        source_path = tcc_root / guest_path
+        if not source_path.is_file():
+            parser.error(f"缺少 {source_path}，请先运行 make prepare-tcc")
+        target_path = build / build_name
+        target_path.write_bytes(source_path.read_bytes())
+        tool_files[guest_path] = (target_path, mode)
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
     dynamic_files = {
@@ -210,7 +269,7 @@ def main():
         print(f"{name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
     image = kernel.read_bytes()
     (build / "Image").write_bytes(gzip.decompress(image) if image.startswith(b"\x1f\x8b") else image)
-    (build / "initramfs").write_bytes(initramfs(programs, dynamic_files))
+    (build / "initramfs").write_bytes(initramfs(programs, dynamic_files, tool_files))
     linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
                   "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
                   "-append", "console=ttyS0 rdinit=/init quiet panic=-1"], build / "linux.log")

@@ -75,6 +75,17 @@ struct LookupSample {
     usize bytes;
 };
 LookupSample take_lookup_sample();
+struct SocketUsageSample {
+    u64 active;
+    u64 peak_active;
+    u64 baseline_active;
+    u64 rx_rings;
+    u64 peak_rx_rings;
+    u64 baseline_rx_rings;
+    usize socket_bytes;
+    usize rx_ring_bytes;
+};
+SocketUsageSample take_socket_usage();
 #endif
 enum class SocketError : u8 {
     MINIOS_NET_SOCKET_ERROR_NONE,

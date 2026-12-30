@@ -6,17 +6,21 @@
 
 | 规划项 | 实现与行为 | 回归入口与证据 |
 | --- | --- | --- |
-| 相对路径、工作目录、目录 fd | 进程保存规范化 `cwd`；`openat`/`newfstatat`/`unlinkat`/`mkdirat`/`symlinkat`/`linkat`/`readlinkat`/`renameat2`/`fchmodat`/`fchownat` 支持 `AT_FDCWD` 和目录 fd；`chdir`/`fchdir`/`getcwd` 校验目录与搜索权限；路径解析支持 `.`、`..`、跨越挂载与 `/dev` 节点 | `linux-lab/fs.cpp` 的 `paths` 用例；`make -s -j6 test-linux` 在 1/4/8 核通过与 Linux 相同的 33 个案例 |
+| 相对路径、工作目录、目录 fd | 进程保存规范化 `cwd`；`openat`/`newfstatat`/`unlinkat`/`mkdirat`/`symlinkat`/`linkat`/`readlinkat`/`renameat2`/`fchmodat`/`fchownat` 支持 `AT_FDCWD` 和目录 fd；`chdir`/`fchdir`/`getcwd` 校验目录与搜索权限；路径解析支持 `.`、`..`、跨越挂载与 `/dev` 节点 | `linux-lab/fs.cpp` 的 `paths` 用例；`make -s -j6 test-linux` 在 1/4/8 核通过与 Linux 相同的 35 个案例 |
 | 符号链接 | Inode 新增符号链接类型；tmpfs 持久化目标字符串；VFS 在打开和中间路径跟随，`lstat`/`readlinkat`/`unlinkat` 可观察或删除链接本身；支持相对目标、悬空链接 `O_CREAT`、目录链接、40 层 `ELOOP` 限制和硬链接 | `linux-lab/fs.cpp` 的 `symlinks` 用例；内核 `make check-*` 和 Linux 对照通过 |
-| 用户、组、权限与元数据 | 进程保存 `uid/euid/suid/gid/egid/sgid/umask`，fork 继承；VFS 按所有者/主组/其他位检查搜索、读写、创建、删除、改名和链接；`chmod`/`fchmod`/`fchmodat`/`chown`/`fchownat`/`access`/`setuid`/`setgid`/`setresuid`/`setresgid` 可用；MiniFS 在 inode 元数据中持久化 mode/uid/gid | `linux-lab/fs.cpp` 的 `permissions` 用例（root 创建文件后降权到 1000，验证 `EACCES`、`umask`、`fchmodat`、`chown` 拒绝）；`make -s -j6 test-linux` 通过 |
+| 用户、组、权限与元数据 | 进程保存 `uid/euid/suid/gid/egid/sgid/umask` 和最多 16 个附加组，fork 继承；VFS 按所有者/主组/附加组/其他位检查搜索、读写、创建、删除、改名和链接；`chmod`/`fchmod`/`fchmodat`/`chown`/`fchownat`/`access`/`setuid`/`setgid`/`setresuid`/`setresgid`/`setgroups`/`getgroups` 可用；MiniFS 在 inode 元数据中持久化 mode/uid/gid | `linux-lab/fs.cpp` 的 `permissions` 用例（root 设置附加组后降权到 1000，验证附加组可读、非 root 改组被拒、`getgroups` 计数/列表/`EINVAL`、`EACCES`、`umask`、`fchmodat`、`chown` 拒绝）；`make -s -j6 test-linux` 通过 |
 | Linux 文件映射 | `mmap` 支持匿名/文件、私有/共享、`MAP_FIXED`/`MAP_FIXED_NOREPLACE`、`PROT_NONE`、`mmap` hint 回退；`mprotect`、`munmap`、`msync` 校验范围，文件页使用 Page Cache，私有写走 COW；保留课程 W^X 限制 | `linux-lab/mmap.cpp` 的 `mmap` 用例（匿名读写/权限/`PROT_NONE`、文件共享和私有、固定地址替换与 `EEXIST`、错误参数）；`make -s -j6 test-linux` 通过 |
-| ELF 解释器、共享库与最小根文件系统 | `elf::load_binary` 支持 ET_EXEC/ET_DYN 与 load bias；`exec` 解析 `PT_INTERP`，先装载解释器再装载主程序，缺失解释器返回 `ENOENT` 并保留原进程；`linux_stack` 提供 `AT_BASE`/`AT_ENTRY`/主程序 `AT_PHDR`；devfs 与 tmpfs 提供 `/lib/ld-musl-riscv64.so.1`、`/lib/libdyn.so` 和 `/dyn` | `linux-lab/dyn.cpp`、`dynlib.cpp` 与 `process.cpp` 的 `dynamic` 用例；Linux 与 MiniOS 均输出 `dyn-ok`/`dynamic-ok`，`dyn_missing` 返回 `ENOENT` |
+| ELF 解释器、共享库与最小根文件系统 | `elf::load_binary` 支持 ET_EXEC/ET_DYN 与 load bias；`exec` 解析 `PT_INTERP`，先装载解释器再装载主程序，缺失解释器返回 `ENOENT` 并保留原进程；`linux_stack` 提供 `AT_BASE`/`AT_ENTRY`/主程序 `AT_PHDR`；tmpfs 提供 `/lib/ld-musl-riscv64.so.1`、`/lib/libdyn.so` 和 `/dyn` | `linux-lab/dyn.cpp`、`dynlib.cpp` 与 `process.cpp` 的 `dynamic` 用例；Linux 与 MiniOS 均输出 `dyn-ok`/`dynamic-ok`，`dyn_missing` 返回 `ENOENT` |
+| 来宾内编译并运行 C 程序 | 新增 `scripts/prepare_tcc.py` 和 `make prepare-tcc`：准备固定版本 Alpine `tcc` 0.9.27（动态 `/usr/bin/tcc` + `libtcc.so`）、`libtcc1.a`、最小头文件（`unistd.h`/`string.h`/`strings.h`/`features.h`/`bits/{alltypes,posix}.h`）以及从固定 musl `libc.a` 裁剪并去掉调试信息的 19 个目标组成的最小静态运行库。来宾程序 `/musl compile` 写入 `/tmp/guest.c`，执行 `/usr/bin/tcc -B/usr/lib -I/usr/include -L/usr/lib -o /tmp/guest-out /tmp/guest.c`，再执行产物并核对输出 | `linux-lab/compile.cpp`；`make prepare-tcc && make -s -j6 test-linux`，Linux 与 MiniOS 1/4/8 核均输出 `guest-c-ok`、`compile-ok` 并退出 0。产物约 9 KiB，验证了编译器、汇编器/链接器、头文件和运行库协作 |
 | 控制终端、PTY 与作业控制 | 新增 devfs、8 个固定 PTY 槽位（每槽 4 KiB 输入/输出缓冲）、`/dev/ptmx`、动态 `/dev/pts/N`、`/dev/tty`、termios 规范/原始模式、回显、ISIG 控制字符、EOF/擦除；`setsid` 清除控制终端，`TIOCSCTTY` 建立会话控制终端，`tcgetpgrp`/`tcsetpgrp` 设置前台组；后台读发送 `SIGTTIN`、`TOSTOP` 写发送 `SIGTTOU` | `linux-lab/tty.cpp` 的 `tty` 用例（原始/规范 I/O、`/dev/tty`、前台组、Ctrl-C、后台 `SIGTTIN` 停止/`SIGCONT` 继续、`/dev/null`/`/dev/zero`）；`make -s -j6 test-linux` 1/4/8 核通过 |
 | 实时信号队列与重启 | 每进程和每线程有 64 项信号队列；标准信号合并、实时信号逐条 FIFO；保存并传递 `si_code`/`si_pid`/`si_uid`/`si_value`；支持 `rt_sigqueueinfo`/`rt_tgsigqueueinfo`、队列溢出 `EAGAIN`；阻塞读写的中断与 `SA_RESTART` 规则已补充回归 | `linux-lab/process.cpp` 的 `realtime` 用例（同一实时信号 FIFO 值、直接 `rt_tgsigqueueinfo`、不同信号分开投递、`SA_RESTART` 重启与无重启 `EINTR`）；Linux/MiniOS 输出一致 |
+| 固定到达速率尾延迟、慢读者与更大连接规模 | `linux-lab/tail.cpp` 建立 32 条快连接和 1 条慢连接（慢读者读取 256 KiB）；32 个客户端按 2 ms 目标间隔各发 16 个 4 KiB 请求，共 512 个样本；逐请求记录延迟、分位和超时数。内核 `net::take_socket_usage` 统计活跃/峰值流套接字与接收环，测试校验峰值新增 67 个流套接字、无超时，并输出固定内存峰值 | `make -s -j6 test-linux` 每轮输出 `[tail-perf] fast_connections=32 requests=512 slow_bytes=262144 ... timeouts=0` 和 `[measure] tail-memory ... fixed_bytes=2218504 per_connection_bytes=33112`。该轮记录：1 核 p50=2813 us、p99=12556 us、max=37880 us；4 核 p50=354 us、p99=10248 us、max=23795 us；8 核 p50=200 us、p99=7329 us、max=9780 us；Linux 单核参照 p50=2274 us、p99=95634 us。超时门槛为 0，分位只记录不断言固定阈值 |
 | IPv6 回环与 UDP 连接 | `SockAddr` 增加地址族；新增 IPv6 `::1` 回环 TCP/UDP 收发和 IPv6 伪首部校验；UDP `connect` 后 `send`/`recv` 使用对端并且接收侧过滤来源，`getsockname`/`getpeername` 返回 IPv6 地址 | `linux-lab/ipv6.cpp` 的 `ipv6` 用例；`linux-lab/http.cpp` 的 `datagram` 扩充 UDP `connect` 检查；`make -s -j6 test-linux` 通过 |
+| 存储写入乱序与扇区撕裂模型 | `drivers::virtio_blk` 新增测试专用易失写回缓存：最多 20 个脏块，`flush` 逆序提交；可让前 N 个完整块成功，随后中止并模拟掉电，`torn=true` 时只写入当前 4 KiB 块的前 2 KiB。新增 `COLD_SRC=kernel/src/tests/cold_cache.cpp` 构建和宿主驱动 `scripts/test_cold_cache.py`，覆盖 10 个乱序截断位置、10 个撕裂位置，再加无故障完成；启动后检查日志回放、旧/新名字和内容、空闲块/inode 与幂等重放 | `make -s -j6 test-cold-cache` 输出 20 个 `[cold-cache] recovered cut=... committed=...` 和 `[OK] 20 cuts, 22 independent boots, reordered/torn write cache`；原 `make -s -j6 test-cold` 保持通过 |
 | SQLite 单进程 | 新增固定版本 SQLite 3.50.4 amalgamation 准备脚本和 RV64 静态单进程测试程序；补齐 `pread64`/`pwrite64`、`fsync`/`fdatasync`、`ftruncate`/`truncate`、`fcntl` 锁查询、`clock_gettime`、`gettimeofday`、`getrandom`、`/dev/urandom` 等路径；测试建表、插入、更新、关闭重开、排序查询和清理 | `linux-lab/sqlite_test.cpp`；`make prepare-sqlite && make -s -j6 test-linux`，Linux 与 MiniOS 1/4/8 核输出 `sqlite-ok` |
 | 8 MiB 稀疏映射实验 | 独立页表申请 8 MiB（2,048 个虚拟页），只写第一、中间、最后一页；分别统计数据页和用户页表页；解除映射后验证无残留翻译与数据页 | 内核 `kernel/src/tests/process.cpp` 的 `test_sparse_8mib`；`make -s -j6 test-all MEM=128M` 输出 `[limits] sparse 8 MiB (virtual=2048 data=3 tables=1/5/5): PASS` |
 | 可观测性三种模式与长期轮次检查 | 追加 trace 模式：`OFF` 不计数、`COUNT` 只累计命中、`FULL` 执行 BPF 并在 64 项有界环形缓冲记录，超过容量累计丢失数；提供重置、计数查询和记录复制；Linux 增加 32 轮 fork/exec/wait 资源回收用例；保留既有 WAL 故障重放和 `test-stress` 重复启动 | `kernel/src/tests/bpf.cpp` 的 `trace modes` 检查输出 `[observe] trace modes ...: PASS`；`linux-lab/process.cpp` 的 `recycle` 用例；`make -s -j6 test-all MEM=128M` 与 `make -s -j6 test-linux` 通过 |
+| 多核与资源隔离分项证据 | 保留 [服务、存储与进程实验](services-storage-process.md) 的 1/4/8 核 `test-scale` 吞吐/查找/调度让出数据，以及 cgroup 内存/CPU 配额自检和私有挂载隔离；本轮增加 `tail` 预请求分位与套接字固定内存样本，使任务等待和每连接成本可与吞吐量分项报告 | `make -s -j6 test-scale SCALE_ROUNDS=5`、`make -s -j6 test-stress STRESS_ROUNDS=5 MEM=128M`、`make -s -j6 test-all MEM=128M`；`[container] private mounts and kernel memory charges: PASS` |
 
 ## 尚未完成或仍受限的规划边界
 
@@ -24,11 +28,11 @@
 
 | 规划项 | 当前状态与证据 |
 | --- | --- |
-| 存储写入重排与扇区撕裂模型 | 已有 WAL 逐写入失败点注入、冷启动 11 个中断位置和损坏元数据拒挂测试（`test-cold`、`test_phase6.py`），但块设备仍是同步请求，没有在主机/驱动中实现写入重排、部分扇区写入（torn sector）或设备乱序刷新的确定性模型 |
-| 固定到达速率尾延迟与外部网络 | 已有慢读者 HTTP、256 端口/8 进程 UDP 路由和 1/4/8 核 `test-scale` 端到端数据；尚未增加按固定请求间隔采样逐请求 p50/p99、连接数放大到更大规模以及公网 IPv6/NDP/外网 DNS 的可重复离线实验脚本。IPv6 当前仅支持回环 `::1`，不支持外部 IPv6 路由 |
-| 附加组与完整身份语义 | 主组和有效组已保存并参与权限检查；`setgroups`/`getgroups` 尚未维护附加组表，`stat` 时间戳保持零，未实现 ACL、capabilities 或用户命名空间 |
-| 来宾内编译 C 与自举 | 当前缓存只提供 musl 静态/动态运行库和 SQLite amalgamation，没有可嵌入来宾的 RV64 C 编译器、汇编器、链接器、头文件和构建驱动器；因此规划中的“来宾内编译一个 C 程序”和“用 MiniOS 构建自身”未完成，也没有以大目标为名降低上述功能验证标准 |
-| SQLite 多进程与掉电保证 | 当前验证为单进程、禁用 WAL 的普通文件建表/提交/重开；`fcntl` 锁查询是单进程接受语义，不能据此推出多进程锁冲突、WAL 并发或真实掉电恢复正确 |
+| 外部 IPv6、NDP 与外网 DNS | IPv6 目前仅支持回环 `::1` TCP/UDP，不支持外部 IPv6 路由、邻居发现、组播和扩展首部；`linux-lab/http.cpp` 的 DNS 与 UDP 用例完全离线，没有公网 DNS 或外部网络服务验证 |
+| SQLite 多进程与真实掉电 | 当前验证为单进程、禁用 WAL 的普通文件建表/提交/重开；`fcntl` 锁查询是单进程接受语义，不能据此推出多进程锁冲突、WAL 并发或真实掉电恢复正确 |
+| 真实设备缓存与介质故障 | `test-cold-cache` 用确定性软件模型覆盖屏障内逆序和 4 KiB 块部分扇区落盘；真实 SD/SSD 的缓存策略、介质坏块和错误报告仍需硬件或 QEMU 块层故障工具对照 |
+| 完整身份语义 | 支持主组、有效组和最多 16 个附加组；尚未实现 ACL、capabilities、用户命名空间以及非零 `stat` 时间戳，也没有组列表扩容或 `/proc/<pid>/status` 的完整身份字段 |
+| 用 MiniOS 构建自身（自举） | 来宾内已有可编译并运行小 C 程序的 TinyCC + 最小 musl 静态运行库，但当前镜像没有 C++20 编译器、LLD、`make`、完整内核源码树和构建所需的头文件/磁盘空间；单个可执行文件上限仍为 1 MiB，内核通过 `user_embed.S` 嵌入工具链。自举需要另行设计大工具链注入（磁盘或共享文件系统）和分阶段构建，不在本轮伪造 |
 
 ## 复现命令
 
@@ -36,9 +40,12 @@
 make -s -j6 test-all MEM=128M
 make prepare-linux
 make prepare-sqlite
+make prepare-tcc
 make -s -j6 test-linux
+make -s -j6 test-cold
+make -s -j6 test-cold-cache
 make -s -j6 check-format check-constants check-flow check-layers check-headers check-contracts
 make -s tidy LLVM_BIN=/opt/llvm-23/bin
 ```
 
-一次记录的 `make -s -j6 test-all MEM=128M` 结果为 75 个宿主测试、123 项串口检查和全部阶段自检通过；其中 8 MiB 实验输出 `virtual=2048 data=3 tables=1/5/5`，trace 512 次事件的一次采样为 `off/count/full ticks=199/614/665`（不同启动会有波动，测试只要求记录数/丢失数正确，不把计时当门槛）。`make -s -j6 test-linux` 在同一轮验证 Linux 与 MiniOS 1/4/8 核的 33 个案例全部一致，包含 `tty-ok`、`ipv6-ok`、`recycle-ok` 和 `sqlite-ok`。`test-scale`、`test-stress`、`test-cold` 可按 [limits.md](limits.md) 和 [services-storage-process.md](services-storage-process.md) 继续复测。SQLite 和 Linux 测试文件只通过准备脚本写入用户缓存，不把外部二进制纳入仓库。
+一次记录的 `make -s -j6 test-all MEM=128M` 结果为 75 个宿主测试、123 项串口检查和全部阶段自检通过；其中 8 MiB 实验输出 `virtual=2048 data=3 tables=1/5/5`，trace 512 次事件的一次采样为 `off/count/full ticks=199/614/665`（不同启动会有波动，测试只要求记录数/丢失数正确，不把计时当门槛）。`make -s -j6 test-linux` 在同一轮验证 Linux 与 MiniOS 1/4/8 核的 35 个案例全部一致，包含 `compile-ok`、`tty-ok`、`ipv6-ok`、`recycle-ok` 和 `sqlite-ok`。`test-scale`、`test-stress` 和 `test-cold` 可按 [limits.md](limits.md) 和 [services-storage-process.md](services-storage-process.md) 复测。SQLite、TinyCC 和 Linux 测试材料只通过准备脚本写入用户缓存，不把外部二进制纳入仓库。

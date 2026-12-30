@@ -33,6 +33,7 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     (void)sched::take_yield_sample();
     (void)net::take_lookup_sample();
+    (void)net::take_socket_usage();
     (void)fs::take_pipe_sample();
     (void)linux_abi::take_pipe_usage();
     const auto begin = arch::read_time();
@@ -62,6 +63,14 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
         lib::kprintf("[socket-perf] %s searches=%lu probes=%lu contended=%lu buckets=%lu bytes=%lu\n", name,
                      lookup.searches, lookup.probes, lookup.contended, lookup.buckets, lookup.bytes);
     }
+    const auto sockets = net::take_socket_usage();
+    if (sockets.peak_active) {
+        lib::kprintf(
+            "[socket-usage] %s active=%lu peak=%lu base=%lu rx_active=%lu rx_peak=%lu rx_base=%lu "
+            "socket_bytes=%lu ring_bytes=%lu\n",
+            name, sockets.active, sockets.peak_active, sockets.baseline_active, sockets.rx_rings, sockets.peak_rx_rings,
+            sockets.baseline_rx_rings, sockets.socket_bytes, sockets.rx_ring_bytes);
+    }
     const auto sample = fs::take_pipe_sample();
     const auto ticks = sample.end > sample.begin ? sample.end - sample.begin : 0;
     const auto usage = linux_abi::take_pipe_usage();
@@ -74,6 +83,19 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
 #endif
 }
 }  // namespace
+
+void print_tail_report() {
+    auto* const file = fs::open("/tmp/abi/tail-report", fs::MINIOS_FS_OPEN_RDONLY_MODE);
+    if (!file) {
+        return;
+    }
+    char buffer[384]{};
+    const auto count = fs::read(file, buffer, sizeof(buffer) - 1);
+    fs::close(file);
+    if (count > 0) {
+        lib::kprintf("%s", buffer);
+    }
+}
 
 void check_linux_abi() {
     const char* const raw[] = {"/raw"};
@@ -104,12 +126,15 @@ void check_linux_abi() {
     execute("cat", _binary_linux_busybox_start, _binary_linux_busybox_end, cat, 0);
     execute("ls", _binary_linux_busybox_start, _binary_linux_busybox_end, ls, 0);
     constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{
-        "paths",    "mmap",  "symlinks", "permissions", "dynamic",    "tty",        "ipv6",   "pipes",
-        "faults",   "short", "bulk",     "records",     "http",       "routes",     "rename", "signals",
+        "paths",    "mmap",  "symlinks", "permissions", "dynamic",    "compile",    "tty",    "ipv6",   "pipes",
+        "faults",   "short", "bulk",     "records",     "http",       "tail",       "routes", "rename", "signals",
         "realtime", "jobs",  "orphan",   "execleader",  "execworker", "threadfork", "spread", "recycle"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);
+        if (strcmp(name, "tail") == 0) {
+            print_tail_report();
+        }
         KASSERT(sched::total_tasks() == before, "Linux child leak");
     }
     execute("sh", _binary_linux_busybox_start, _binary_linux_busybox_end, sh, 0);

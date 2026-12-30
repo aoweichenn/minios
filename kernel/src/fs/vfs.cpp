@@ -29,15 +29,31 @@ struct Credentials {
     u32 euid;
     u32 egid;
     u32 umask;
+    const sched::Process* process;
 };
 
 Credentials current_credentials() {
     const auto* const task = sched::current();
     if (!task || !task->process) {
-        return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT};
+        return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT, nullptr};
     }
     const auto& process = *task->process;
-    return {process.euid, process.egid, process.umask};
+    return {process.euid, process.egid, process.umask, &process};
+}
+
+bool group_matches(const Credentials& credentials, u32 gid) {
+    if (gid == credentials.egid) {
+        return true;
+    }
+    if (!credentials.process) {
+        return false;
+    }
+    for (u32 i = 0; i < credentials.process->group_count; ++i) {
+        if (credentials.process->groups[i] == gid) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Credentials& credentials) {
@@ -47,7 +63,7 @@ bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Cred
     auto shift = MINIOS_FS_PERMISSION_OTHER_SHIFT;
     if (inode.uid == credentials.euid) {
         shift = MINIOS_FS_PERMISSION_OWNER_SHIFT;
-    } else if (inode.gid == credentials.egid) {
+    } else if (group_matches(credentials, inode.gid)) {
         shift = MINIOS_FS_PERMISSION_GROUP_SHIFT;
     }
     const auto bits = (inode.mode >> shift) & MINIOS_FS_PERMISSION_ACCESS_MASK;

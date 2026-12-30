@@ -1,4 +1,5 @@
 #include <abi/path.hpp>
+#include <arch/csr.hpp>
 #include <arch/ecall.hpp>
 #include <arch/timer.hpp>
 #include <fs/pipe.hpp>
@@ -927,6 +928,47 @@ i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
     return 0;
 }
 
+i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
+    const auto& process = *task.process;
+    if (size == 0) {
+        return process.group_count;
+    }
+    if (size < process.group_count) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (list == 0) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (process.group_count == 0) {
+        return 0;
+    }
+    const auto bytes = process.group_count * sizeof(u32);
+    return copy_to_user(list, process.groups, bytes) ? static_cast<i64>(process.group_count)
+                                                     : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (size > sched::MINIOS_PROC_CRED_GROUP_LIMIT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    u32 groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    if (size) {
+        if (list == 0) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!copy_from_user(groups, list, size * sizeof(u32))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    memcpy(process.groups, groups, size * sizeof(u32));
+    process.group_count = static_cast<u32>(size);
+    return 0;
+}
+
 i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     const auto& process = *task.process;
     if (!copy_to_user(r, &process.uid, sizeof(u32))) {
@@ -1171,8 +1213,8 @@ i64 ftruncate_call(u64 number, u64 length) {
 
 i64 clock_gettime_call(u64 clock, vaddr_t dst) {
     (void)clock;
-    const auto ticks = arch::timer::ticks();
-    const auto hz = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    const auto ticks = arch::read_time();
+    const auto hz = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
     Timespec value{};
     value.seconds = static_cast<i64>(ticks / hz);
     value.nanoseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz));
@@ -1181,8 +1223,8 @@ i64 clock_gettime_call(u64 clock, vaddr_t dst) {
 
 i64 gettimeofday_call(vaddr_t tv, vaddr_t tz) {
     if (tv) {
-        const auto ticks = arch::timer::ticks();
-        const auto hz = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+        const auto ticks = arch::read_time();
+        const auto hz = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
         Timeval value{};
         value.seconds = static_cast<i64>(ticks / hz);
         value.microseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz / 1000));
@@ -1600,16 +1642,10 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return getresgid_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_GETGROUPS_NUMBER: {
-            if (!a) {
-                return 0;
-            }
-            if (!b) {
-                return MINIOS_PROC_LINUX_EFAULT_CODE;
-            }
-            return 0;
+            return task->process ? getgroups_call(*task, a, b) : 0;
         }
         case MINIOS_PROC_LINUX_SETGROUPS_NUMBER: {
-            return task->process && task->process->euid == 0 ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
+            return task->process ? setgroups_call(*task, a, b) : MINIOS_PROC_LINUX_EPERM_CODE;
         }
         case MINIOS_PROC_LINUX_UMASK_NUMBER: {
             return umask_call(*task, a);

@@ -99,7 +99,7 @@ python3 scripts/check_course.py -j 6
 | 06 | `make -s -j6 test-p6` | 描述符增长、脏页写回失败后重试、日志恢复与磁盘保护 |
 | 08 | `make -s -j6 test-p8` | 在回调已挂接时触发一次就绪通知，检查同一个节点只入队一次。再检查 LT、ET 和多连接 TCP |
 | 16 | `make -s -j6 test-reclaim` | `128M` 来宾中运行子进程、换出、读回、回收交换槽、后台写回文件，最后正常关机 |
-| 20 | `make -s -j6 test-linux` | 先执行一次 `make prepare-linux`。同一批静态 ELF 在 Linux 和 1、4、8 核 MiniOS 上比较 13 个案例的输出与退出状态 |
+| 20 | `make -s -j6 test-linux` | 先执行 `make prepare-linux`、`make prepare-sqlite` 和 `make prepare-tcc`。同一批静态/动态 ELF 与 TinyCC 工具链在 Linux 和 1、4、8 核 MiniOS 上比较 35 个案例的输出与退出状态 |
 | 20 | `make -s -j6 test-stress STRESS_ROUNDS=5 MEM=128M` | 每轮用新磁盘在 1、4、8 核分别启动一次。检查在线核数、阶段自检和关机结果 |
 
 ### 为什么要分别测查找和释放
@@ -131,7 +131,10 @@ Python 只操作临时盘。第一次开机后写入一笔带 CRC 的已提交�
 | 用户页表稀疏映射 | 8 MiB = 2,048 个虚拟页；测试只写 3 页 | 测试页表页单独计数：申请后 1（根表），三页缺页后 5（根表 + 1 个一级表 + 3 个二级表），解除映射后数据页为 0、表页保留到地址空间销毁 |
 | PTY/控制终端 | 8 个槽位；每槽输入和输出各 4 KiB；每会话一个控制终端 | `/dev/ptmx`、`/dev/pts/N`、`/dev/tty`；默认规范模式、回显、ISIG，支持原始模式、`TIOCSCTTY`、前台进程组、`SIGTTIN`/`SIGTTOU`；非 packet mode |
 | 信号队列 | 每进程和每线程最多 64 条；标准信号按位合并 | 实时信号 32..64 按到达顺序排队，传递 `siginfo` 的 pid/uid/value/code；队列满返回 `EAGAIN` |
+| 补充组 | 每进程最多 16 个附加组 | `setgroups` 仅 root 可改，fork/exec 继承；VFS 权限检查同时匹配主组和附加组；无用户命名空间、ACL 或 capabilities |
 | IPv6 | 仅回环 `::1` 的 TCP/UDP | 不支持外部 IPv6、NDP、组播、扩展首部；IPv4 仍支持 QEMU/UTM 用户网络和回环 |
-| 动态 ELF 与 SQLite | 单个可执行文件最大 1 MiB；动态解释器/共享库经 VFS 加载 | `prepare-linux` 准备 `/lib/ld-musl-riscv64.so.1`；`prepare-sqlite` 准备 SQLite 3.50.4 amalgamation；SQLite 测试为单进程、无 WAL |
+| TCP/UDP 套接字 | 每个流式套接字固定 32,784 字节接收环，对象本身 328 字节 | 接收窗口受 32 KiB 环限制；正常关闭后的 TIME_WAIT 套接字保留到 30 秒定时器。尾延迟测试同时建立 32 条快连接和 1 条慢连接，峰值多出 67 个流套接字，固定内存峰值 2,218,504 字节（每连接 33,112 字节）；不计重传/乱序临时分段 |
+| 动态 ELF、SQLite 与 TinyCC | 单个可执行文件最大 1 MiB；动态解释器、共享库、头和静态归档经 VFS 提供 | `prepare-linux` 准备 `/lib/ld-musl-riscv64.so.1`；`prepare-sqlite` 准备 SQLite 3.50.4 amalgamation；`prepare-tcc` 准备 TinyCC 0.9.27（`tcc` 22 KiB、`libtcc.so` 266 KiB）、`libtcc1.a` 63 KiB、裁剪后的静态 musl `libc.a` 79 KiB 和 6 个最小头文件。来宾编译产物约 9 KiB；SQLite 测试为单进程、无 WAL；TCC 只编译 C 子集，不是 C++20/自举工具链 |
 | trace 模式 | 每类 tracepoint 有界 64 条记录 | `OFF`/`COUNT`/`FULL` 三种模式，`FULL` 超限累计丢失数；记录缓冲是固定内存，不分配堆内存 |
+| 写入乱序与扇区撕裂模型 | 最多 20 个脏块的确定性写回缓存；4 KiB 块由 8 个 512 字节扇区组成 | 测试模型在每次屏障内逆序写回；故障模式在前 N 个完整块后停止，并可只写入前 2 KiB 模拟撕裂。`test-cold-cache` 覆盖 20 个中断位置、22 次独立启动；这是软件设备模型，不等同于真实磁盘/虚拟化缓存掉电验证 |
 | 设备节点 | devfs 提供 null、zero、tty、console、ptmx、pts、urandom、random | `urandom`/`random` 为内核伪随机 xorshift 源，不承诺外部熵质量或阻塞语义 |

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -240,6 +241,8 @@ int32_t permissions() {
     constexpr char MINIOS_LAB_FS_PERM_DIR[] = "/tmp/abi/fs-perm";
     constexpr uint32_t MINIOS_LAB_FS_USER_ID = 1000;
     constexpr uint32_t MINIOS_LAB_FS_GROUP_ID = 1000;
+    constexpr uint32_t MINIOS_LAB_FS_EXTRA_GROUP_ID = 5000;
+    constexpr uint32_t MINIOS_LAB_FS_OTHER_GROUP_ID = 6000;
     constexpr mode_t MINIOS_LAB_FS_OWNED_MODE = 0644;
     const auto made = mkdir(MINIOS_LAB_FS_PERM_DIR, 0777);
     if (made && errno != EEXIST) {
@@ -258,6 +261,14 @@ int32_t permissions() {
         return 4;
     }
     close(fd);
+    fd = open("/tmp/abi/fs-perm/group-readable", O_CREAT | O_RDWR | O_TRUNC, 0640);
+    if (fd < 0 || !write_text(fd, "group")) {
+        return 30;
+    }
+    close(fd);
+    if (chown("/tmp/abi/fs-perm/group-readable", 0, MINIOS_LAB_FS_EXTRA_GROUP_ID) != 0) {
+        return 31;
+    }
     const auto child = fork();
     if (child < 0) {
         return 5;
@@ -265,6 +276,20 @@ int32_t permissions() {
     if (!child) {
         if (chdir(MINIOS_LAB_FS_PERM_DIR) != 0) {
             _exit(1);
+        }
+        const gid_t supplementary[2] = {MINIOS_LAB_FS_EXTRA_GROUP_ID, MINIOS_LAB_FS_OTHER_GROUP_ID};
+        if (setgroups(2, supplementary) != 0) {
+            _exit(20);
+        }
+        if (getgroups(0, nullptr) != 2) {
+            _exit(21);
+        }
+        gid_t listed[2]{};
+        if (getgroups(2, listed) != 2 || listed[1] != MINIOS_LAB_FS_OTHER_GROUP_ID) {
+            _exit(22);
+        }
+        if (getgroups(1, listed) != -1 || errno != EINVAL) {
+            _exit(23);
         }
         if (setresgid(MINIOS_LAB_FS_GROUP_ID, MINIOS_LAB_FS_GROUP_ID, MINIOS_LAB_FS_GROUP_ID) != 0) {
             _exit(2);
@@ -280,6 +305,14 @@ int32_t permissions() {
         }
         if (setuid(0) != -1 || errno != EPERM) {
             _exit(6);
+        }
+        const auto readable = open("group-readable", O_RDONLY);
+        if (readable < 0 || !read_text(readable, "group")) {
+            _exit(24);
+        }
+        close(readable);
+        if (setgroups(0, nullptr) != -1 || errno != EPERM) {
+            _exit(25);
         }
         if (open("root-only", O_RDONLY) != -1 || errno != EACCES) {
             _exit(7);

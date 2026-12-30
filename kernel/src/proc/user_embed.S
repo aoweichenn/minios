@@ -94,4 +94,95 @@ _binary_linux_ld_musl_end:
 _binary_linux_sqlite_start:
     .incbin "linux_sqlite.elf"
 _binary_linux_sqlite_end:
+
+.align 4
+.global _binary_linux_tcc_bin_start
+.global _binary_linux_tcc_bin_end
+_binary_linux_tcc_bin_start:
+    .incbin "linux_tcc_bin"
+_binary_linux_tcc_bin_end:
+
+.align 4
+.global _binary_linux_tcc_lib_start
+.global _binary_linux_tcc_lib_end
+_binary_linux_tcc_lib_start:
+    .incbin "linux_tcc_lib"
+_binary_linux_tcc_lib_end:
+
+.align 4
+.global _binary_linux_tcc_lib1_start
+.global _binary_linux_tcc_lib1_end
+_binary_linux_tcc_lib1_start:
+    .incbin "linux_tcc_lib1"
+_binary_linux_tcc_lib1_end:
+
+.align 4
+.global _binary_linux_tcc_libc_start
+.global _binary_linux_tcc_libc_end
+_binary_linux_tcc_libc_start:
+    .incbin "linux_tcc_libc"
+_binary_linux_tcc_libc_end:
+
+.align 4
+.global _binary_linux_tcc_crt1_start
+.global _binary_linux_tcc_crt1_end
+_binary_linux_tcc_crt1_start:
+    .incbin "linux_tcc_crt1"
+_binary_linux_tcc_crt1_end:
+
+.align 4
+.global _binary_linux_tcc_crti_start
+.global _binary_linux_tcc_crti_end
+_binary_linux_tcc_crti_start:
+    .incbin "linux_tcc_crti"
+_binary_linux_tcc_crti_end:
+
+.align 4
+.global _binary_linux_tcc_crtn_start
+.global _binary_linux_tcc_crtn_end
+_binary_linux_tcc_crtn_start:
+    .incbin "linux_tcc_crtn"
+_binary_linux_tcc_crtn_end:
+
+.align 4
+.global _binary_linux_tcc_unistd_h_start
+.global _binary_linux_tcc_unistd_h_end
+_binary_linux_tcc_unistd_h_start:
+    .incbin "linux_tcc_unistd_h"
+_binary_linux_tcc_unistd_h_end:
+
+.align 4
+.global _binary_linux_tcc_string_h_start
+.global _binary_linux_tcc_string_h_end
+_binary_linux_tcc_string_h_start:
+    .incbin "linux_tcc_string_h"
+_binary_linux_tcc_string_h_end:
+
+.align 4
+.global _binary_linux_tcc_strings_h_start
+.global _binary_linux_tcc_strings_h_end
+_binary_linux_tcc_strings_h_start:
+    .incbin "linux_tcc_strings_h"
+_binary_linux_tcc_strings_h_end:
+
+.align 4
+.global _binary_linux_tcc_features_h_start
+.global _binary_linux_tcc_features_h_end
+_binary_linux_tcc_features_h_start:
+    .incbin "linux_tcc_features_h"
+_binary_linux_tcc_features_h_end:
+
+.align 4
+.global _binary_linux_tcc_alltypes_h_start
+.global _binary_linux_tcc_alltypes_h_end
+_binary_linux_tcc_alltypes_h_start:
+    .incbin "linux_tcc_alltypes_h"
+_binary_linux_tcc_alltypes_h_end:
+
+.align 4
+.global _binary_linux_tcc_posix_h_start
+.global _binary_linux_tcc_posix_h_end
+_binary_linux_tcc_posix_h_start:
+    .incbin "linux_tcc_posix_h"
+_binary_linux_tcc_posix_h_end:
 #endif

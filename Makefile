@@ -171,9 +171,10 @@ CXX_SRCS := \
 	kernel/src/tests/interrupts.cpp \
 	kernel/src/init/kmain.cpp
 
+COLD_SRC ?= kernel/src/tests/cold.cpp
 ifeq ($(COLD_TEST),1)
 CXXFLAGS += -DMINIOS_FS_COLD_TEST_ENABLED
-CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS)) kernel/src/tests/cold.cpp
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS)) $(COLD_SRC)
 else ifeq ($(BOOT_TESTS),0)
 CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
 else
@@ -414,7 +415,8 @@ help:
 	@echo "make test-smp SMP=64 / test-smp-wide - check CPU bring-up and cross-word IPI"
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"
-	@echo "make prepare-linux / test-linux - fetch pinned packages once, then compare two kernels"
+	@echo "make prepare-linux / prepare-sqlite / prepare-tcc - fetch pinned test materials once"
+	@echo "make test-linux - compare Linux and MiniOS outputs; make test-cold-cache - reordered/torn write recovery"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
@@ -445,20 +447,28 @@ CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf \
 	$(BUILD_DIR)/linux_dyn.elf $(BUILD_DIR)/linux_dyn_missing.elf $(BUILD_DIR)/linux_dyn_lib.so \
-	$(BUILD_DIR)/linux_ld_musl.so $(BUILD_DIR)/linux_sqlite.elf
+	$(BUILD_DIR)/linux_ld_musl.so $(BUILD_DIR)/linux_sqlite.elf $(BUILD_DIR)/linux_tcc_bin \
+	$(BUILD_DIR)/linux_tcc_lib $(BUILD_DIR)/linux_tcc_lib1 $(BUILD_DIR)/linux_tcc_libc \
+	$(BUILD_DIR)/linux_tcc_crt1 $(BUILD_DIR)/linux_tcc_crti $(BUILD_DIR)/linux_tcc_crtn \
+	$(BUILD_DIR)/linux_tcc_unistd_h $(BUILD_DIR)/linux_tcc_string_h $(BUILD_DIR)/linux_tcc_strings_h \
+	$(BUILD_DIR)/linux_tcc_features_h $(BUILD_DIR)/linux_tcc_alltypes_h $(BUILD_DIR)/linux_tcc_posix_h
 endif
 
 LINUX_ROOT ?= $(HOME)/.cache/minios/rv64-alpine-3.22
 SQLITE_ROOT ?= $(HOME)/.cache/minios/sqlite-amalgamation-3500400
-.PHONY: prepare-linux prepare-sqlite test-linux
+TCC_ROOT ?= $(HOME)/.cache/minios/rv64-tcc-0.9.27
+.PHONY: prepare-linux prepare-sqlite prepare-tcc test-linux
 prepare-linux:
 	@$(PYTHON) scripts/prepare_linux.py "$(LINUX_ROOT)" $(if $(LINUX_PACKAGES),--packages "$(LINUX_PACKAGES)")
 
 prepare-sqlite:
 	@$(PYTHON) scripts/prepare_sqlite.py "$(SQLITE_ROOT)" $(if $(SQLITE_ARCHIVE),--archive "$(SQLITE_ARCHIVE)")
 
+prepare-tcc:
+	@LLVM_BIN="$(LLVM_BIN)" $(PYTHON) scripts/prepare_tcc.py "$(TCC_ROOT)" --linux-root "$(LINUX_ROOT)" $(if $(TCC_PACKAGES),--packages "$(TCC_PACKAGES)")
+
 test-linux:
-	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" SQLITE_ROOT="$(SQLITE_ROOT)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"
+	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" SQLITE_ROOT="$(SQLITE_ROOT)" TCC_ROOT="$(TCC_ROOT)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"
 
 SCALE_ROUNDS ?= 5
 .PHONY: test-scale
@@ -467,7 +477,11 @@ test-scale:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/sharded" SERIAL_INDEX=0 test-linux
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_scale.py "$(BUILD_DIR)/scale" --rounds "$(SCALE_ROUNDS)"
 
-.PHONY: test-cold
+.PHONY: test-cold test-cold-cache
 test-cold:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/cold" COLD_TEST=1 build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_cold.py "$(BUILD_DIR)/cold/kernel.elf"
+
+test-cold-cache:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/cold-cache" COLD_TEST=1 COLD_SRC=kernel/src/tests/cold_cache.cpp build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_cold_cache.py "$(BUILD_DIR)/cold-cache/kernel.elf"

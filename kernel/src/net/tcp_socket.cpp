@@ -125,6 +125,25 @@ struct PendingFin {
     u32 sequence = 0;
 };
 
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+lib::Atomic<u64> g_active_sockets{0};
+lib::Atomic<u64> g_peak_sockets{0};
+lib::Atomic<u64> g_active_rx_rings{0};
+lib::Atomic<u64> g_peak_rx_rings{0};
+u64 g_usage_baseline_active = 0;
+u64 g_usage_baseline_rx_rings = 0;
+
+void update_socket_peak(lib::Atomic<u64>& peak, u64 value) {
+    auto current = peak.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    while (value > current) {
+        if (peak.compare_exchange_weak(current, value, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER,
+                                       lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
+            return;
+        }
+    }
+}
+#endif
+
 struct Socket {
     NetworkRef network;
     i32 type = MINIOS_NET_SOCKET_STREAM_TYPE;
@@ -175,6 +194,9 @@ struct Socket {
     // Unified WaitQueue for blocking recv/accept AND Phase 8 epoll poll_table!
     sched::WaitQueueHead poll_wq;
     lib::Atomic<i32> refcnt{1};  // Linux sock_hold() / sock_put() lifetime guard
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    bool tracked_usage = false;
+#endif
     lib::ListHead table_link{};
     lib::ListHead route_link{};
 
@@ -202,6 +224,14 @@ struct Socket {
     }
 
     ~Socket() {
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+        if (this->tracked_usage) {
+            if (this->rx) {
+                g_active_rx_rings.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            }
+            g_active_sockets.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        }
+#endif
         delete this->rx;
         this->clear_segments();
         while (!this->udp_rx_queue.empty()) {
@@ -516,6 +546,15 @@ Socket* allocate_socket(i32 type, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4) {
         delete s;
         return nullptr;
     }
+#ifdef MINIOS_PROC_LINUX_LAB_ENABLED
+    s->tracked_usage = true;
+    const auto active = g_active_sockets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) + 1;
+    update_socket_peak(g_peak_sockets, active);
+    if (s->rx) {
+        const auto rings = g_active_rx_rings.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) + 1;
+        update_socket_peak(g_peak_rx_rings, rings);
+    }
+#endif
     return s;
 }
 
@@ -1559,6 +1598,19 @@ bool sock_listen(fs::File* sock_file, i32 backlog) {
 LookupSample take_lookup_sample() {
     const auto stats = g_routes.take_sample();
     return {stats.searches, stats.probes, stats.contended, Routes::MINIOS_SYNC_INDEX_BUCKET_COUNT, sizeof(g_routes)};
+}
+
+SocketUsageSample take_socket_usage() {
+    const auto active = g_active_sockets.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const auto rings = g_active_rx_rings.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const auto peak_active = g_peak_sockets.exchange(active, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const auto peak_rings = g_peak_rx_rings.exchange(rings, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    const auto baseline_active = g_usage_baseline_active;
+    const auto baseline_rings = g_usage_baseline_rx_rings;
+    g_usage_baseline_active = active;
+    g_usage_baseline_rx_rings = rings;
+    return {active,     peak_active,    baseline_active, rings,
+            peak_rings, baseline_rings, sizeof(Socket),  sizeof(StreamBuffer)};
 }
 #endif
 

@@ -12,12 +12,14 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#include <linux-lab/compile.hpp>
 #include <linux-lab/fs.hpp>
 #include <linux-lab/http.hpp>
 #include <linux-lab/ipv6.hpp>
 #include <linux-lab/mmap.hpp>
 #include <linux-lab/pipe.hpp>
 #include <linux-lab/process.hpp>
+#include <linux-lab/tail.hpp>
 #include <linux-lab/tty.hpp>
 
 namespace {
@@ -402,6 +404,14 @@ int main(int32_t argc, char** argv) {
         const auto ipv6_result = ipv6_tests::run(argc, argv);
         if (ipv6_result >= 0) {
             return ipv6_result;
+        }
+        const auto compile_result = compile_tests::run(argc, argv);
+        if (compile_result >= 0) {
+            return compile_result;
+        }
+        const auto tail_result = tail_tests::run(argc, argv);
+        if (tail_result >= 0) {
+            return tail_result;
         }
         const auto tty_result = tty_tests::run(argc, argv);
         if (tty_result >= 0) {

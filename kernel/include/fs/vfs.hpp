@@ -559,6 +559,11 @@ bool unlink(const char* path);
 [[nodiscard]] i64 list_xattrs(Inode& inode, char* out, usize capacity);
 // 从后端读取的 4 KiB 编码块恢复扩展属性，仅供挂载和 inode 缓存装载调用。
 [[nodiscard]] bool load_xattr_block(Inode* inode, const u8* data, usize length);
+// 在分层文件系统与后备 inode 之间复制扩展属性，按双方 superblock 用户命名空间转换 capability rootid。
+[[nodiscard]] bool copy_inode_xattrs(Inode& source, Inode& target);
+// 将按 source_ns 编码的扩展属性块替换到 target；无法映射的 capability 返回 false。
+[[nodiscard]] bool replace_inode_xattrs(Inode& target, const u8* data, usize length,
+                                        const proc::userns::UserNamespace* source_ns);
 // 读取并解析 security.capability；缺失或格式无效返回 false。
 [[nodiscard]] bool read_file_capabilities(Inode& inode, detail::FileCapabilities& out);
 [[nodiscard]] u64 current_time_ns();
@@ -621,7 +626,8 @@ Superblock* create_procfs();
 Superblock* create_devfs();
 Superblock* create_minifs(bool format_if_needed = true);
 // 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
-Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr);
+Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr,
+                             proc::userns::UserNamespace* owner = nullptr);
 
 using MiniFsStats = abi::UserMiniFsStats;
 bool get_minifs_stats(MiniFsStats& out);

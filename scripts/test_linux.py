@@ -12,7 +12,7 @@ from pathlib import Path
 
 from disk import create_disk
 from ipv6_peer import Peer
-from prepare_linux import MINIOS_TEST_LINUX_VIRTIO_MODULES
+from prepare_linux import MINIOS_TEST_LINUX_PACKAGE_MODULES
 from qemu_test import qemu_command
 
 
@@ -92,7 +92,7 @@ def initramfs(programs, dynamic_files, tool_files):
         archive.extend(bytes(-len(archive) % 4))
 
     script = ["#!/busybox sh", "export PATH=/"]
-    for module in ("virtio_ring", "virtio", "virtio_mmio", "failover", "net_failover", "virtio_net"):
+    for module in ("virtio_ring", "virtio", "virtio_mmio", "failover", "net_failover", "virtio_net", "overlay"):
         script.append(f"/busybox insmod /lib/modules/{module}.ko")
     script.extend(["/busybox mount -t proc proc /proc", "/busybox mount -t sysfs sys /sys",
                    "echo 0 > /proc/sys/net/ipv6/conf/all/accept_dad",
@@ -275,7 +275,7 @@ def main():
         target_path = build / build_name
         target_path.write_bytes(source_path.read_bytes())
         tool_files[guest_path] = (target_path, mode)
-    for module_path in MINIOS_TEST_LINUX_VIRTIO_MODULES:
+    for module_path in MINIOS_TEST_LINUX_PACKAGE_MODULES:
         source_path = root / module_path
         if not source_path.is_file():
             parser.error(f"缺少 {source_path}，请先运行 make prepare-linux")

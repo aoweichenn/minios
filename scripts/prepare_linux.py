@@ -27,18 +27,22 @@ MINIOS_TEST_LINUX_VIRTIO_MODULES = (
     "lib/modules/6.12.123-0-lts/kernel/drivers/net/net_failover.ko.gz",
     "lib/modules/6.12.123-0-lts/kernel/drivers/net/virtio_net.ko.gz",
 )
+MINIOS_TEST_LINUX_OVERLAY_MODULES = (
+    "lib/modules/6.12.123-0-lts/kernel/fs/overlayfs/overlay.ko.gz",
+)
+MINIOS_TEST_LINUX_PACKAGE_MODULES = (*MINIOS_TEST_LINUX_VIRTIO_MODULES, *MINIOS_TEST_LINUX_OVERLAY_MODULES)
 MINIOS_TEST_LINUX_PACKAGE_FILES = {
     "musl-dev-1.2.5-r13.apk": {
         "usr/lib/libc.a", "usr/lib/crt1.o", "usr/lib/crti.o", "usr/lib/crtn.o", "usr/include/unistd.h",
     },
     "busybox-static-1.37.0-r24.apk": {"bin/busybox.static"},
-    "linux-lts-6.12.123-r0.apk": {"boot/vmlinuz-lts", *MINIOS_TEST_LINUX_VIRTIO_MODULES},
+    "linux-lts-6.12.123-r0.apk": {"boot/vmlinuz-lts", *MINIOS_TEST_LINUX_PACKAGE_MODULES},
     "musl-1.2.5-r13.apk": {"lib/ld-musl-riscv64.so.1"},
 }
 MINIOS_TEST_LINUX_REQUIRED_FILES = {
     "usr/lib/libc.a", "usr/lib/crt1.o", "usr/lib/crti.o", "usr/lib/crtn.o",
     "bin/busybox.static", "boot/vmlinuz-lts", "usr/include/unistd.h", "lib/ld-musl-riscv64.so.1",
-    *MINIOS_TEST_LINUX_VIRTIO_MODULES,
+    *MINIOS_TEST_LINUX_PACKAGE_MODULES,
 }
 
 

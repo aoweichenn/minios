@@ -690,7 +690,9 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         delete ns;
         return nullptr;
     }
-    ns->upper = fs::create_tmpfs();
+    const auto* const task = sched::current();
+    auto* const owner = task && task->process ? task->process->user_ns : nullptr;
+    ns->upper = fs::create_tmpfs(owner);
     if (!ns->upper) {
         delete backing;
         delete ns;
@@ -698,7 +700,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     }
     // /overlay 的只读镜像位于 /lower。宿主自己的 /upper 不属于新容器。
     const auto* const image = !strcmp(path, "/overlay") ? "/lower" : path;
-    auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH, ns->upper);
+    auto* const view = fs::create_overlayfs(image, fs::MINIOS_FS_PRIVATE_UPPER_PATH, ns->upper, owner);
     if (!view) {
         fs::release_private_mount(nullptr, ns->upper);
         delete backing;
@@ -724,12 +726,9 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     backing->owned = true;
     ns->backing = backing;
     ns->id = g_next_mnt_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    const auto* const task = sched::current();
-    if (task) {
-        if (task->process && task->process->user_ns) {
-            userns::get(task->process->user_ns);
-            ns->user_ns = task->process->user_ns;
-        }
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
     }
     return ns;
 }

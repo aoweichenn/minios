@@ -685,6 +685,79 @@ bool parse_file_capabilities(const u8* data, usize length, detail::FileCapabilit
     return true;
 }
 
+bool convert_capability_value(const proc::userns::UserNamespace* source_ns,
+                              const proc::userns::UserNamespace* target_ns, const u8* data, usize length, u8* out,
+                              usize capacity, usize& out_length) {
+    using namespace detail;
+    if (source_ns == target_ns) {
+        if (!data || length > capacity) {
+            return false;
+        }
+        if (length) {
+            memcpy(out, data, length);
+        }
+        out_length = length;
+        return true;
+    }
+    FileCapabilities capabilities;
+    if (!parse_file_capabilities(data, length, capabilities)) {
+        return false;
+    }
+    if (capabilities.revision == MINIOS_FS_FILECAP_REVISION_1) {
+        if (length > capacity) {
+            return false;
+        }
+        memcpy(out, data, length);
+        out_length = length;
+        return true;
+    }
+    const auto source_root =
+        capabilities.revision == MINIOS_FS_FILECAP_REVISION_3 ? capabilities.root_id : static_cast<u32>(0);
+    u32 global_root = 0;
+    if (!proc::userns::to_kernel(source_ns, source_root, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                 global_root)) {
+        return false;
+    }
+    u32 target_root = 0;
+    if (!proc::userns::from_kernel(target_ns, global_root, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                   target_root)) {
+        return false;
+    }
+    return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_3, target_root, out, capacity, out_length);
+}
+
+bool convert_xattr_set_namespace(detail::XattrSet& set, const proc::userns::UserNamespace* source_ns,
+                                 const proc::userns::UserNamespace* target_ns, bool drop_unconvertible) {
+    using namespace detail;
+    usize index = 0;
+    while (index < set.count) {
+        auto& entry = set.entries[index];
+        if (!xattr_is_capability(entry.name)) {
+            ++index;
+            continue;
+        }
+        u8 converted[MINIOS_FS_FILECAP_V3_BYTES]{};
+        usize converted_length = 0;
+        const auto ok = convert_capability_value(source_ns, target_ns, entry.value, entry.value_len, converted,
+                                                 sizeof(converted), converted_length);
+        if (ok) {
+            entry.value_len = static_cast<u16>(converted_length);
+            memcpy(entry.value, converted, converted_length);
+            ++index;
+            continue;
+        }
+        if (!drop_unconvertible) {
+            return false;
+        }
+        for (usize move = index + 1; move < set.count; ++move) {
+            set.entries[move - 1] = set.entries[move];
+        }
+        --set.count;
+        set.entries[set.count] = {};
+    }
+    return true;
+}
+
 bool commit_xattr_set_locked(Inode* inode, detail::XattrSet* candidate) {
     if (candidate && candidate->count == 0) {
         delete candidate;
@@ -1157,6 +1230,62 @@ bool load_xattr_block(Inode* inode, const u8* data, usize length) {
     return true;
 }
 
+bool copy_inode_xattrs(Inode& source, Inode& target) {
+    if (&source == &target) {
+        return true;
+    }
+    auto* snapshot = new detail::XattrSet();
+    if (!snapshot) {
+        return false;
+    }
+    lib::ScopedOwner<detail::XattrSet> snapshot_owner(snapshot);
+    {
+        sync::IrqLockGuard guard(source.xattr_lock);
+        if (source.xattrs) {
+            *snapshot = *source.xattrs;
+        }
+    }
+    if (!convert_xattr_set_namespace(*snapshot, inode_user_namespace(source), inode_user_namespace(target), true)) {
+        return false;
+    }
+    detail::XattrSet* replacement = nullptr;
+    if (snapshot->count) {
+        replacement = new detail::XattrSet();
+        if (!replacement) {
+            return false;
+        }
+        *replacement = *snapshot;
+    }
+    sync::IrqLockGuard guard(target.xattr_lock);
+    delete target.xattrs;
+    target.xattrs = replacement;
+    return true;
+}
+
+bool replace_inode_xattrs(Inode& target, const u8* data, usize length, const proc::userns::UserNamespace* source_ns) {
+    auto* replacement = new detail::XattrSet();
+    if (!replacement) {
+        return false;
+    }
+    if (data && length) {
+        if (!decode_xattr_set(data, length, *replacement)) {
+            delete replacement;
+            return false;
+        }
+    }
+    if (!convert_xattr_set_namespace(*replacement, source_ns, inode_user_namespace(target), false)) {
+        delete replacement;
+        return false;
+    }
+    sync::IrqLockGuard guard(target.xattr_lock);
+    delete target.xattrs;
+    target.xattrs = replacement->count ? replacement : nullptr;
+    if (!replacement->count) {
+        delete replacement;
+    }
+    return true;
+}
+
 bool read_file_capabilities(Inode& inode, detail::FileCapabilities& out) {
     out = {};
     sync::IrqLockGuard guard(inode.xattr_lock);
@@ -1565,6 +1694,20 @@ public:
             return false;
         }
         memcpy(this->buffer_, text, length + 1);
+        this->length_ = length;
+        return true;
+    }
+    [[nodiscard]] bool assign_range(const char* text, usize length) {
+        if (!text || length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+            return false;
+        }
+        if (!this->reserve(length + 1)) {
+            return false;
+        }
+        if (length) {
+            memcpy(this->buffer_, text, length);
+        }
+        this->buffer_[length] = '\0';
         this->length_ = length;
         return true;
     }
@@ -3409,6 +3552,13 @@ FileError move_mount(const char* source, const char* target, u64 flags) {
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
+constexpr char MINIOS_FS_MOUNT_TMPFS_TYPE[] = "tmpfs";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_TYPE[] = "overlay";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY[] = "lowerdir";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY[] = "upperdir";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_WORK_KEY[] = "workdir";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY[] = "userxattr";
+
 FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     using enum FileError;
     const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
@@ -3417,7 +3567,7 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     if (fs_type && fs_type[0]) {
-        if (strcmp(fs_type, "tmpfs") != 0) {
+        if (strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0 && strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
             return MINIOS_FS_ERROR_INVALID_CODE;
         }
     }
@@ -3437,23 +3587,10 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
-FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, const char* data) {
+FileError resolve_new_mount_target(const char* target, PathText& target_path, DentryRef& mp) {
     using enum FileError;
-    (void)data;
-    const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
-    const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
-    if ((flags & ~allowed) != 0) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (!fs_type) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (strcmp(fs_type, "tmpfs") != 0) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    PathWrite paths;
     FileError failure = MINIOS_FS_ERROR_MISSING_CODE;
-    auto mp = path_lookup(target, false, &failure, true);
+    mp = path_lookup(target, false, &failure, true);
     if (!mp) {
         return failure;
     }
@@ -3464,38 +3601,59 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     if (directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
     }
-    PathText target_path;
     if (!target_path.from_dentry(mp.get())) {
         return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
     }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError lookup_mount_directory(const char* path, DentryRef& directory) {
+    using enum FileError;
+    FileError failure = MINIOS_FS_ERROR_MISSING_CODE;
+    directory = path_lookup(path, false, &failure, true);
+    if (!directory) {
+        return failure;
+    }
+    auto* const inode = directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError mount_attach_superblock(PathText& target_path, DentryRef& mp, Superblock* sb, u64 stored_flags) {
+    using enum FileError;
     auto* const table = current_mount_table();
-    MountPropagationSnapshot parent;
     auto* const propagation_paths = new MountPropagationPaths();
     lib::ScopedOwner<MountPropagationPaths> paths_owner(propagation_paths);
     if (!propagation_paths) {
+        release_private_tree(sb);
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }
-    auto& parent_path = propagation_paths->parent;
-    auto& target_fs = propagation_paths->target_fs;
+    MountPropagationSnapshot parent;
     bool shared = false;
     bool unbindable = false;
     u32 peer_group = 0;
     u32 master_group = 0;
+    auto& parent_path = propagation_paths->parent;
+    auto& target_fs = propagation_paths->target_fs;
+    auto result = MINIOS_FS_ERROR_NONE_CODE;
     {
         sync::IrqLockGuard guard(table->lock);
         if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
-            return MINIOS_FS_ERROR_FULL_CODE;
+            result = MINIOS_FS_ERROR_FULL_CODE;
+        } else if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path, target_fs)) {
+            result = MINIOS_FS_ERROR_MEMORY_CODE;
+        } else {
+            prepare_new_mount_propagation(parent, shared, peer_group, master_group, unbindable);
         }
-        if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path, target_fs)) {
-            return MINIOS_FS_ERROR_MEMORY_CODE;
-        }
-        prepare_new_mount_propagation(parent, shared, peer_group, master_group, unbindable);
     }
-    auto* const current_task = sched::current();
-    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
-    auto* const sb = create_tmpfs(owner);
-    if (!sb) {
-        return MINIOS_FS_ERROR_MEMORY_CODE;
+    if (result != MINIOS_FS_ERROR_NONE_CODE) {
+        release_private_tree(sb);
+        return result;
     }
     sb->mount_flags = stored_flags;
     mark_mount_root(sb->root);
@@ -3515,6 +3673,189 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
                             peer_group, master_group);
     }
     return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool overlay_option_key(const char* token, usize length, const char* key) {
+    return strlen(key) == length && strncmp(token, key, length) == 0;
+}
+
+struct OverlayMountOptions {
+    PathText lower;
+    PathText upper;
+    PathText work;
+};
+
+bool assign_overlay_path(PathText& target, const char* value, usize length, bool& present) {
+    if (present) {
+        return false;
+    }
+    if (!length) {
+        return false;
+    }
+    if (length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return false;
+    }
+    if (value[0] != '/') {
+        return false;
+    }
+    if (!target.assign_range(value, length)) {
+        return false;
+    }
+    if (!valid_path(target.data())) {
+        return false;
+    }
+    present = true;
+    return true;
+}
+
+bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
+    if (!data || !data[0]) {
+        return false;
+    }
+    bool have_lower = false;
+    bool have_upper = false;
+    bool have_work = false;
+    const char* cursor = data;
+    while (*cursor) {
+        const char* end = cursor;
+        while (*end && *end != ',') {
+            ++end;
+        }
+        const char* equals = cursor;
+        while (equals < end && *equals != '=') {
+            ++equals;
+        }
+        const auto key_length = static_cast<usize>(equals - cursor);
+        if (overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY) && equals == end) {
+            // 课程 overlayfs 直接使用内存 xattr，无需额外命名空间开关。
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
+            if (!assign_overlay_path(options.lower, equals + 1, static_cast<usize>(end - equals - 1), have_lower)) {
+                return false;
+            }
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY)) {
+            if (!assign_overlay_path(options.upper, equals + 1, static_cast<usize>(end - equals - 1), have_upper)) {
+                return false;
+            }
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_WORK_KEY)) {
+            if (!assign_overlay_path(options.work, equals + 1, static_cast<usize>(end - equals - 1), have_work)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        cursor = end;
+        if (*cursor == ',') {
+            ++cursor;
+            if (!*cursor) {
+                return false;
+            }
+        }
+    }
+    return have_lower && have_upper && have_work;
+}
+
+FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, const char* data) {
+    using enum FileError;
+    (void)data;
+    const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
+    const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
+    if ((flags & ~allowed) != 0) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!fs_type || strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    PathWrite paths;
+    PathText target_path;
+    DentryRef mp;
+    auto resolved = resolve_new_mount_target(target, target_path, mp);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    auto* const current_task = sched::current();
+    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
+    auto* const sb = create_tmpfs(owner);
+    if (!sb) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    return mount_attach_superblock(target_path, mp, sb, stored_flags);
+}
+
+FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
+    using enum FileError;
+    const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
+    const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
+    if ((flags & ~allowed) != 0) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    auto* const options = new OverlayMountOptions();
+    lib::ScopedOwner<OverlayMountOptions> options_owner(options);
+    if (!options || !parse_overlay_options(data, *options)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto& lower = options->lower;
+    const auto& upper = options->upper;
+    const auto& work = options->work;
+    PathWrite paths;
+    PathText target_path;
+    DentryRef mp;
+    auto resolved = resolve_new_mount_target(target, target_path, mp);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    DentryRef lower_directory;
+    DentryRef upper_directory;
+    DentryRef work_directory;
+    resolved = lookup_mount_directory(lower.data(), lower_directory);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    resolved = lookup_mount_directory(upper.data(), upper_directory);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    resolved = lookup_mount_directory(work.data(), work_directory);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    auto* const lower_inode = lower_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    auto* const upper_inode = upper_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    auto* const work_inode = work_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!lower_inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (!upper_inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (!work_inode) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (upper_inode->sb != work_inode->sb) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (upper_inode == work_inode) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (lower_inode == upper_inode) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (lower_inode == work_inode) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!work_inode->iops || !work_inode->iops->readdir) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    DirEntryInfo work_entry{};
+    if (work_inode->iops->readdir(work_inode, &work_entry, 1, 0) != 0) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    auto* const current_task = sched::current();
+    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
+    auto* const sb = create_overlayfs(lower.data(), upper.data(), nullptr, owner);
+    if (!sb) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    return mount_attach_superblock(target_path, mp, sb, stored_flags);
 }
 
 struct CwdMountSearch {
@@ -3686,6 +4027,9 @@ FileError mount_filesystem(const char* source, const char* target, const char* f
     }
     if ((flags & MINIOS_FS_MOUNT_REMOUNT_FLAG) != 0) {
         return remount_mount(target, fs_type, flags);
+    }
+    if (fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) == 0) {
+        return mount_new_overlay(target, flags, data);
     }
     return mount_new_tmpfs(target, fs_type, flags, data);
 }

@@ -329,10 +329,13 @@ Decision decide_action(u32 ret) {
     if (action == MINIOS_PROC_SECCOMP_RET_LOG) {
         return {Action::MINIOS_PROC_SECCOMP_ACTION_ALLOW, 0};
     }
-    if (action == MINIOS_PROC_SECCOMP_RET_KILL_PROCESS || action == MINIOS_PROC_SECCOMP_RET_KILL_THREAD) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL, 0};
+    if (action == MINIOS_PROC_SECCOMP_RET_KILL_PROCESS) {
+        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
     }
-    return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL, 0};
+    if (action == MINIOS_PROC_SECCOMP_RET_KILL_THREAD) {
+        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD, 0};
+    }
+    return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
 }
 
 bool strict_allows(u64 number) {
@@ -421,7 +424,7 @@ Decision evaluate(u32 mode, const Filter* filter, const SeccompData& data) {
         return {Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL, 0};
     }
     if (mode != MINIOS_PROC_SECCOMP_MODE_FILTER || !filter) {
-        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL, 0};
+        return {Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS, 0};
     }
     u32 selected = MINIOS_PROC_SECCOMP_RET_ALLOW;
     for (const auto* cursor = filter; cursor; cursor = cursor->next) {

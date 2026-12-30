@@ -1401,10 +1401,11 @@ bool wake_up_task(Task* task) {
     return true;
 }
 
-[[noreturn]] void exit_current(i32 exit_code) {
+namespace {
+[[noreturn]] void exit_current_impl(i32 exit_code, bool terminate_process) {
     Task* self = current();
     if (self->mm && self->mm->linux_abi) {
-        if (exit_code < 0) {
+        if (terminate_process && exit_code < 0) {
             terminate_group(exit_code);
         }
         if (self->clear_child_tid) {
@@ -1429,6 +1430,15 @@ bool wake_up_task(Task* task) {
     }
     schedule_irqoff(/*prev_stays_runnable=*/false);
     KPANIC("Zombie task unexpectedly resumed!");
+}
+}  // namespace
+
+[[noreturn]] void exit_current(i32 exit_code) {
+    exit_current_impl(exit_code, true);
+}
+
+[[noreturn]] void exit_current_thread(i32 exit_code) {
+    exit_current_impl(exit_code, false);
 }
 
 static bool matches_child(const Task& parent, const Task& task, u32 requested) {

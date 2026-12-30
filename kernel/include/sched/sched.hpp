@@ -82,6 +82,8 @@ void schedule_sleep_until(u64 deadline);
 // 成功把睡眠任务变为就绪才返回 true。无分配，可能入队并发出跨核中断。
 bool wake_up_task(Task* task);
 [[noreturn]] void exit_current(i32 exit_code = 0);
+// 仅结束当前线程，不向同进程其他线程传播 group_exit；最后一个线程退出时进程仍正常结算。
+[[noreturn]] void exit_current_thread(i32 exit_code = 0);
 
 // Lost-wakeup-free condition wait (Linux wait_event() pattern)
 template<typename Pred>

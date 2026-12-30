@@ -9,6 +9,7 @@
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/coredump.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_ipc.hpp>
@@ -3359,8 +3360,15 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_STRICT_KILL) {
             sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGKILL_NUMBER));
         }
-        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL) {
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_PROCESS) {
+            proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
             sched::exit_current(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
+        }
+        if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_KILL_THREAD) {
+            if (task->group_leader().active_members.load() == 1) {
+                proc::coredump::dump(*task, MINIOS_PROC_LINUX_SIGSYS_NUMBER, &frame);
+            }
+            sched::exit_current_thread(-static_cast<i32>(MINIOS_PROC_LINUX_SIGSYS_NUMBER));
         }
         if (decision.action == proc::seccomp::Action::MINIOS_PROC_SECCOMP_ACTION_TRAP) {
             const auto payload1 =

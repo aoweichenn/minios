@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -4248,6 +4249,45 @@ int32_t procinfo_seccomp_flags_child() {
     return 0;
 }
 
+volatile sig_atomic_t g_lab_kill_thread_stage = 0;
+
+void* lab_kill_thread_worker(void*) {
+    g_lab_kill_thread_stage = 1;
+    (void)syscall(SYS_getpid);
+    g_lab_kill_thread_stage = 2;
+    return nullptr;
+}
+
+int32_t procinfo_seccomp_kill_thread_multithread_child() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    LabSockFilter filter[] = {
+        {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, 0},
+        {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_KILL_THREAD},
+        {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+    };
+    auto program = make_sock_fprog(filter, 4);
+    if (prctl(PR_SET_SECCOMP, MINIOS_LAB_FS_SECCOMP_MODE_FILTER, reinterpret_cast<unsigned long>(&program), 0, 0) !=
+        0) {
+        return 2;
+    }
+    g_lab_kill_thread_stage = 0;
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_kill_thread_worker, nullptr) != 0) {
+        return 3;
+    }
+    for (int32_t attempt = 0; attempt < 1000 && g_lab_kill_thread_stage == 0; ++attempt) {
+        sched_yield();
+    }
+    if (g_lab_kill_thread_stage == 0) {
+        return 4;
+    }
+    wait_monotonic_ns(5000000);
+    return g_lab_kill_thread_stage == 1 ? 0 : 5;
+}
+
 int32_t procinfo_seccomp_action_filter_child(uint32_t action) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return 1;
@@ -4364,6 +4404,17 @@ int32_t procinfo_seccomp() {
     if (!WIFEXITED(filter_flags_status) || WEXITSTATUS(filter_flags_status) != 0) {
         return 38;
     }
+    constexpr char MINIOS_LAB_FS_SECCOMP_KILL_CORE_PATH[] = "/tmp/abi/seccomp-kill-core";
+    char original_core_pattern[256]{};
+    size_t original_core_pattern_length = 0;
+    if (!read_status_text("/proc/sys/kernel/core_pattern", original_core_pattern, sizeof(original_core_pattern),
+                          original_core_pattern_length)) {
+        return 39;
+    }
+    unlink(MINIOS_LAB_FS_SECCOMP_KILL_CORE_PATH);
+    if (!write_text_to_path("/proc/sys/kernel/core_pattern", "/tmp/abi/seccomp-kill-core\n")) {
+        return 40;
+    }
     const auto filter_kill = fork();
     if (filter_kill < 0) {
         return 15;
@@ -4375,8 +4426,23 @@ int32_t procinfo_seccomp() {
     if (waitpid(filter_kill, &filter_kill_status, 0) != filter_kill) {
         return 16;
     }
+    int32_t core_result = 0;
     if (!WIFSIGNALED(filter_kill_status) || WTERMSIG(filter_kill_status) != SIGSYS) {
-        return 17;
+        core_result = 17;
+    }
+    const auto core_fd = open(MINIOS_LAB_FS_SECCOMP_KILL_CORE_PATH, O_RDONLY);
+    if (core_result == 0 && core_fd < 0) {
+        core_result = 41;
+    }
+    if (core_fd >= 0) {
+        close(core_fd);
+    }
+    unlink(MINIOS_LAB_FS_SECCOMP_KILL_CORE_PATH);
+    if (!write_text_to_path("/proc/sys/kernel/core_pattern", original_core_pattern)) {
+        return 42;
+    }
+    if (core_result != 0) {
+        return core_result;
     }
     const auto filter_trap = fork();
     if (filter_trap < 0) {
@@ -4461,6 +4527,21 @@ int32_t procinfo_seccomp() {
     }
     if (!WIFSIGNALED(filter_kill_thread_status) || WTERMSIG(filter_kill_thread_status) != SIGSYS) {
         return 32;
+    }
+    const auto filter_kill_thread_multithread = fork();
+    if (filter_kill_thread_multithread < 0) {
+        return 43;
+    }
+    if (!filter_kill_thread_multithread) {
+        _exit(procinfo_seccomp_kill_thread_multithread_child());
+    }
+    int32_t filter_kill_thread_multithread_status = 0;
+    if (waitpid(filter_kill_thread_multithread, &filter_kill_thread_multithread_status, 0) !=
+        filter_kill_thread_multithread) {
+        return 44;
+    }
+    if (!WIFEXITED(filter_kill_thread_multithread_status) || WEXITSTATUS(filter_kill_thread_multithread_status) != 0) {
+        return 45;
     }
     return 0;
 }

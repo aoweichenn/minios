@@ -2907,6 +2907,11 @@ constexpr char MINIOS_LAB_FS_CORE_PIPE_PATTERN_LINE[] =
     "|/musl corehelper /tmp/abi/core-pipe-core /tmp/abi/core-pipe-done %p %s\n";
 constexpr char MINIOS_LAB_FS_CORE_PIPE_CORE_PATH[] = "/tmp/abi/core-pipe-core";
 constexpr char MINIOS_LAB_FS_CORE_PIPE_DONE_PATH[] = "/tmp/abi/core-pipe-done";
+constexpr char MINIOS_LAB_FS_CORE_DYN_PATTERN_LINE[] =
+    "|/dyn corehelper /tmp/abi/core-dyn-core /tmp/abi/core-dyn-done %p %s\n";
+constexpr char MINIOS_LAB_FS_CORE_DYN_CORE_PATH[] = "/tmp/abi/core-dyn-core";
+constexpr char MINIOS_LAB_FS_CORE_DYN_DONE_PATH[] = "/tmp/abi/core-dyn-done";
+constexpr char MINIOS_LAB_FS_CORE_DYN_DONE_TEXT[] = "dynamic-helper\n";
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_POLL_NS = 1000000;
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_WAIT_ITERATIONS = 2000;
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_ARG_COUNT = 6;
@@ -3741,6 +3746,73 @@ int32_t procinfo_coredump() {
         }
         unlink(MINIOS_LAB_FS_CORE_PIPE_CORE_PATH);
         unlink(MINIOS_LAB_FS_CORE_PIPE_DONE_PATH);
+    }
+    if (!result) {
+        unlink(MINIOS_LAB_FS_CORE_DYN_CORE_PATH);
+        unlink(MINIOS_LAB_FS_CORE_DYN_DONE_PATH);
+        if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_DYN_PATTERN_LINE)) {
+            result = 50;
+        } else {
+            int pipe_fds[2]{};
+            if (pipe(pipe_fds) != 0) {
+                result = 51;
+            } else {
+                const auto child = fork();
+                if (child < 0) {
+                    close(pipe_fds[0]);
+                    close(pipe_fds[1]);
+                    result = 52;
+                } else {
+                    if (!child) {
+                        close(pipe_fds[0]);
+                        procinfo_coredump_child(pipe_fds[1], 0, 0, 0, 0);
+                    }
+                    close(pipe_fds[1]);
+                    uint64_t address = 0;
+                    size_t got = 0;
+                    while (got < sizeof(address)) {
+                        const auto count =
+                            read(pipe_fds[0], reinterpret_cast<char*>(&address) + got, sizeof(address) - got);
+                        if (count <= 0) {
+                            break;
+                        }
+                        got += static_cast<size_t>(count);
+                    }
+                    close(pipe_fds[0]);
+                    int32_t status = 0;
+                    if (waitpid(child, &status, 0) != child || got != sizeof(address)) {
+                        result = 53;
+                    } else if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) {
+                        result = 54;
+                    } else {
+                        char done_text[64]{};
+                        size_t done_length = 0;
+                        bool done = false;
+                        for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_CORE_PIPE_WAIT_ITERATIONS; ++attempt) {
+                            if (read_status_text(MINIOS_LAB_FS_CORE_DYN_DONE_PATH, done_text, sizeof(done_text),
+                                                 done_length)) {
+                                done = true;
+                                break;
+                            }
+                            wait_monotonic_ns(MINIOS_LAB_FS_CORE_PIPE_POLL_NS);
+                        }
+                        if (!done) {
+                            result = 55;
+                        } else if (strcmp(done_text, MINIOS_LAB_FS_CORE_DYN_DONE_TEXT) != 0) {
+                            result = 56;
+                        } else {
+                            const auto verified =
+                                verify_core_file(MINIOS_LAB_FS_CORE_DYN_CORE_PATH, address, true, SIGSEGV, true);
+                            if (verified) {
+                                result = 240 + verified;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unlink(MINIOS_LAB_FS_CORE_DYN_CORE_PATH);
+        unlink(MINIOS_LAB_FS_CORE_DYN_DONE_PATH);
     }
     unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
     if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern) ||

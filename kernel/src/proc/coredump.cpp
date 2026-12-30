@@ -12,6 +12,7 @@
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
+#include <proc/detail/elf_image.hpp>
 #include <proc/elf.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
@@ -1000,6 +1001,119 @@ private:
     bool was_enabled_;
 };
 
+struct CoreHelperImage {
+    u8* data = nullptr;
+    usize size = 0;
+
+    ~CoreHelperImage() { delete[] this->data; }
+    CoreHelperImage(const CoreHelperImage&) = delete;
+    CoreHelperImage& operator=(const CoreHelperImage&) = delete;
+    CoreHelperImage() = default;
+
+    [[nodiscard]] bool read(const char* path) {
+        delete[] this->data;
+        this->data = nullptr;
+        this->size = 0;
+        fs::FileError open_error{};
+        lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, open_error,
+                                                                    fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY));
+        if (!file) {
+            return false;
+        }
+        if (!file->inode || file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+            return false;
+        }
+        const auto bytes = file->inode->size;
+        if (!bytes || bytes > MINIOS_PROC_COREDUMP_HELPER_IMAGE_BYTES) {
+            return false;
+        }
+        auto* const data = new u8[bytes];
+        if (!data) {
+            return false;
+        }
+        usize offset = 0;
+        file->offset = 0;
+        while (offset < bytes) {
+            const auto count = fs::read(file.get(), data + offset, bytes - offset);
+            if (count <= 0) {
+                delete[] data;
+                return false;
+            }
+            offset += static_cast<usize>(count);
+        }
+        this->data = data;
+        this->size = bytes;
+        return true;
+    }
+};
+
+bool load_core_helper(mm::MmStruct& space, const CoreHelperImage& main, proc::elf::LoadResult& loaded) {
+    using namespace proc::elf::detail;
+    if (!main.data || main.size < sizeof(Elf64Ehdr)) {
+        return false;
+    }
+    Elf64Ehdr header{};
+    memcpy(&header, main.data, sizeof(header));
+    if (!valid_header(header, main.size)) {
+        return false;
+    }
+    HeapBytes interpreter(abi::MINIOS_ABI_FILE_PATH_BYTES);
+    if (!interpreter) {
+        return false;
+    }
+    auto* const interpreter_path = reinterpret_cast<char*>(interpreter.data);
+    bool dynamic = false;
+    for (u16 i = 0; i < header.e_phnum; ++i) {
+        Elf64Phdr segment{};
+        memcpy(&segment, main.data + header.e_phoff + i * sizeof(segment), sizeof(segment));
+        if (segment.p_type != MINIOS_PROC_ELF_INTERP_TYPE) {
+            continue;
+        }
+        if (!segment.p_filesz || segment.p_filesz >= interpreter.size) {
+            return false;
+        }
+        if (segment.p_offset > main.size || segment.p_filesz > main.size - segment.p_offset) {
+            return false;
+        }
+        memcpy(interpreter_path, main.data + segment.p_offset, static_cast<usize>(segment.p_filesz));
+        interpreter_path[segment.p_filesz] = '\0';
+        if (interpreter_path[0] != '/') {
+            return false;
+        }
+        dynamic = true;
+        break;
+    }
+    const auto main_bias = header.e_type == MINIOS_PROC_ELF_SHARED_TYPE ? elf::MINIOS_PROC_ELF_PIE_LOAD_BASE : 0;
+    if (!dynamic) {
+        loaded = proc::elf::load_binary(&space, main.data, main.size, main_bias, true);
+        return loaded.ok;
+    }
+    CoreHelperImage loader;
+    if (!loader.read(interpreter_path) || loader.size < sizeof(Elf64Ehdr)) {
+        return false;
+    }
+    Elf64Ehdr loader_header{};
+    memcpy(&loader_header, loader.data, sizeof(loader_header));
+    if (!valid_header(loader_header, loader.size)) {
+        return false;
+    }
+    const auto loader_bias =
+        loader_header.e_type == MINIOS_PROC_ELF_SHARED_TYPE ? elf::MINIOS_PROC_ELF_INTERP_LOAD_BASE : 0;
+    const auto loader_image = proc::elf::load_binary(&space, loader.data, loader.size, loader_bias, true);
+    if (!loader_image.ok) {
+        return false;
+    }
+    const auto main_image = proc::elf::load_binary(&space, main.data, main.size, main_bias, false);
+    if (!main_image.ok) {
+        return false;
+    }
+    loaded = main_image;
+    loaded.entry_pc = loader_image.entry_pc;
+    loaded.aux_entry = main_image.aux_entry;
+    loaded.interp_base = loader_bias;
+    return true;
+}
+
 bool spawn_core_helper(char* command, usize argc, fs::File*& write_end, u32& helper_pid) {
     if (!command) {
         return false;
@@ -1022,38 +1136,16 @@ bool spawn_core_helper(char* command, usize argc, fs::File*& write_end, u32& hel
     if (argv[0][0] != '/') {
         return false;
     }
-    fs::FileError open_error{};
-    lib::ScopedOwner<fs::File, fs::close> helper_file(fs::open_checked(
-        argv[0], fs::MINIOS_FS_OPEN_RDONLY_MODE, open_error, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY));
-    if (!helper_file) {
+    CoreHelperImage image;
+    if (!image.read(argv[0])) {
         return false;
-    }
-    if (!helper_file->inode || helper_file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        return false;
-    }
-    const auto image_size = helper_file->inode->size;
-    if (!image_size || image_size > MINIOS_PROC_COREDUMP_HELPER_IMAGE_BYTES) {
-        return false;
-    }
-    HeapBytes image(image_size);
-    if (!image) {
-        return false;
-    }
-    usize offset = 0;
-    helper_file->offset = 0;
-    while (offset < image_size) {
-        const auto count = fs::read(helper_file.get(), image.data + offset, image_size - offset);
-        if (count <= 0) {
-            return false;
-        }
-        offset += static_cast<usize>(count);
     }
     lib::ScopedOwner<mm::MmStruct, mm::mm_destroy> space(mm::mm_create());
     if (!space) {
         return false;
     }
-    const auto loaded = proc::elf::load(space.get(), image.data, image.size);
-    if (!loaded.ok) {
+    proc::elf::LoadResult loaded{};
+    if (!load_core_helper(*space, image, loaded)) {
         return false;
     }
     space->linux_abi = true;

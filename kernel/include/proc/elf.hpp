@@ -5,6 +5,9 @@
 
 namespace proc::elf {
 
+constexpr vaddr_t MINIOS_PROC_ELF_PIE_LOAD_BASE = 0x20000000ULL;
+constexpr vaddr_t MINIOS_PROC_ELF_INTERP_LOAD_BASE = 4ULL << 30;
+
 struct LoadResult {
     bool ok = false;
     vaddr_t phdr = 0;

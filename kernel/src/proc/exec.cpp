@@ -147,8 +147,6 @@ namespace proc::syscall::detail {
 using elf::write_stack;
 namespace {
 constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 2 * 1024 * 1024;
-constexpr vaddr_t MINIOS_PROC_EXEC_PIE_BASE = 0x20000000ULL;
-constexpr vaddr_t MINIOS_PROC_EXEC_INTERP_BASE = 4ULL << 30;
 constexpr i64 MINIOS_PROC_EXEC_TOO_BIG_ERROR = -7;
 constexpr i64 MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR = -8;
 constexpr i64 MINIOS_PROC_EXEC_MEMORY_ERROR = -12;
@@ -459,7 +457,7 @@ public:
                 break;
             }
             const auto main_bias =
-                header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE ? MINIOS_PROC_EXEC_PIE_BASE : 0;
+                header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE ? elf::MINIOS_PROC_ELF_PIE_LOAD_BASE : 0;
             if (dynamic) {
                 FileBytes loader_file;
                 const auto loader_read = read_file_bytes(interpreter.get(), loader_file);
@@ -474,8 +472,9 @@ public:
                 if (!elf::detail::valid_header(loader_header, loader_file.size)) {
                     return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
                 }
-                const auto loader_bias =
-                    loader_header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE ? MINIOS_PROC_EXEC_INTERP_BASE : 0;
+                const auto loader_bias = loader_header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE
+                                             ? elf::MINIOS_PROC_ELF_INTERP_LOAD_BASE
+                                             : 0;
                 const auto loader_image =
                     elf::load_binary(this->space_.get(), loader_file.data, loader_file.size, loader_bias, true);
                 if (!loader_image.ok) {

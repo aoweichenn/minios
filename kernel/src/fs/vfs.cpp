@@ -84,6 +84,7 @@ void queue_mount_for_release(Superblock* sb);
 
 namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
+constexpr u64 MINIOS_FS_TIME_RELATIME_WINDOW_NS = 24ULL * 60ULL * 60ULL * 1'000'000'000ULL;
 constexpr usize MINIOS_FS_PATH_SYMLINK_LIMIT = 40;
 
 struct HeapBytes {
@@ -1298,7 +1299,22 @@ void inode_touch_read(Inode* inode) {
     if (!inode) {
         return;
     }
-    inode->atime_ns = current_time_ns();
+    const auto flags = inode->sb ? inode->sb->mount_flags : 0;
+    if (flags & MINIOS_FS_MOUNT_NOATIME_FLAG) {
+        return;
+    }
+    if (inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE && (flags & MINIOS_FS_MOUNT_NODIRATIME_FLAG)) {
+        return;
+    }
+    const auto now = current_time_ns();
+    if ((flags & MINIOS_FS_MOUNT_STRICTATIME_FLAG) == 0 && inode->atime_ns) {
+        if (inode->atime_ns > inode->mtime_ns && inode->atime_ns > inode->ctime_ns) {
+            if (now < inode->atime_ns || now - inode->atime_ns < MINIOS_FS_TIME_RELATIME_WINDOW_NS) {
+                return;
+            }
+        }
+    }
+    inode->atime_ns = now;
     if (inode->iops && inode->iops->set_atime) {
         inode->atime_dirty = true;
     }
@@ -6081,6 +6097,7 @@ FileError snapshot_directory(File& file) {
         }
         if (static_cast<usize>(count) < capacity) {
             file.directory = {entries, static_cast<usize>(count)};
+            inode_touch_read(dir);
             return FileError::MINIOS_FS_ERROR_NONE_CODE;
         }
         delete[] entries;

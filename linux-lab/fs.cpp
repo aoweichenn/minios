@@ -10543,6 +10543,21 @@ int32_t mount_propagation_check() {
     return 0;
 }
 
+constexpr int64_t MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS = 2000000000LL;
+constexpr int64_t MINIOS_LAB_FS_MOUNT_PAST_SECONDS = 1000000000LL;
+constexpr int64_t MINIOS_LAB_FS_MOUNT_FUTURE_NANOSECONDS = 123456789LL;
+
+bool mount_read_file_and_stat(const char* path, struct stat& info) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char buffer[64]{};
+    const auto count = read(fd, buffer, sizeof(buffer));
+    close(fd);
+    return count > 0 && stat(path, &info) == 0;
+}
+
 int32_t mount_flags_check() {
     if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_RDONLY, nullptr) != 0) {
         return 1;
@@ -10653,6 +10668,58 @@ int32_t mount_flags_check() {
     }
     if (unlink(MINIOS_LAB_FS_MOUNT_NOEXEC) != 0) {
         return 31;
+    }
+    const timespec future_times[2] = {{MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS, MINIOS_LAB_FS_MOUNT_FUTURE_NANOSECONDS},
+                                      {MINIOS_LAB_FS_MOUNT_PAST_SECONDS, 0}};
+    struct stat time_info{};
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_MOUNT_FILE, future_times, 0) != 0) {
+        return 32;
+    }
+    if (!mount_read_file_and_stat(MINIOS_LAB_FS_MOUNT_FILE, time_info)) {
+        return 33;
+    }
+    if (time_info.st_atim.tv_sec != MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS ||
+        time_info.st_atim.tv_nsec != MINIOS_LAB_FS_MOUNT_FUTURE_NANOSECONDS) {
+        return 34;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_NOATIME, nullptr) != 0) {
+        return 35;
+    }
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_MOUNT_FILE, future_times, 0) != 0) {
+        return 36;
+    }
+    if (!mount_read_file_and_stat(MINIOS_LAB_FS_MOUNT_FILE, time_info)) {
+        return 37;
+    }
+    if (time_info.st_atim.tv_sec != MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS) {
+        return 38;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_STRICTATIME, nullptr) != 0) {
+        return 39;
+    }
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_MOUNT_FILE, future_times, 0) != 0) {
+        return 40;
+    }
+    if (!mount_read_file_and_stat(MINIOS_LAB_FS_MOUNT_FILE, time_info)) {
+        return 41;
+    }
+    if (time_info.st_atim.tv_sec == MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS) {
+        return 42;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_RELATIME, nullptr) != 0) {
+        return 43;
+    }
+    if (utimensat(AT_FDCWD, MINIOS_LAB_FS_MOUNT_FILE, future_times, 0) != 0) {
+        return 44;
+    }
+    if (!mount_read_file_and_stat(MINIOS_LAB_FS_MOUNT_FILE, time_info)) {
+        return 45;
+    }
+    if (time_info.st_atim.tv_sec != MINIOS_LAB_FS_MOUNT_FUTURE_SECONDS) {
+        return 46;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT, nullptr) != 0) {
+        return 56;
     }
     return 0;
 }

@@ -51,6 +51,8 @@ constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_BYTES = 16;
 constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_CHARS = 15;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS = 27;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS = 28;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK = 29;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TIMERSLACK = 30;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER = 36;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
@@ -671,6 +673,13 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER) {
         i32 value = process.child_subreaper ? 1 : 0;
         return copy_to_user(arg2, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_TIMERSLACK) {
+        return static_cast<i64>(task.timer_slack_ns);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK) {
+        task.timer_slack_ns = arg2 ? arg2 : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
+        return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS) {
         if (arg2 != 1 || arg3 != 0) {

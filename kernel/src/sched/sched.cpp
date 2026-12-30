@@ -832,6 +832,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
     child->no_new_privs = parent->no_new_privs;
+    child->timer_slack_ns = parent->timer_slack_ns;
 
     child->base_weight = parent->base_weight;
     child->weight.store(child->base_weight);

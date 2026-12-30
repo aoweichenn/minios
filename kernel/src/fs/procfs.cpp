@@ -43,7 +43,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_ENVIRON_KIND = 20,
     MINIOS_FS_PROCFS_NS_DIR_KIND = 21,
     MINIOS_FS_PROCFS_NS_USER_KIND = 22,
-    MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND = 23
+    MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND = 23,
+    MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND = 24
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -361,6 +362,14 @@ usize render_oom_score_adj(char* tmp, usize capacity, u32 pid) {
     return lib::ksnprintf(tmp, capacity, "%d\n", task->oom_score_adj);
 }
 
+usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task) {
+        return 0;
+    }
+    return lib::ksnprintf(tmp, capacity, "%lu\n", task->timer_slack_ns);
+}
+
 usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
     auto* const task = resolve_visible_task(pid);
     if (!task) {
@@ -467,6 +476,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
         return render_oom_score_adj(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
+        return render_timer_slack_ns(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_FILE_KIND) {
         return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux);
@@ -590,7 +602,10 @@ bool writable_proc_kind(ProcEntryKind kind) {
     if (writable_map_kind(kind)) {
         return true;
     }
-    return kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
+        return true;
+    }
+    return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
 }
 
 bool oom_digit(char value) {
@@ -603,6 +618,36 @@ bool oom_space(char value) {
 
 bool oom_trailing_space(char value) {
     return oom_space(value) || value == '\r';
+}
+
+bool parse_timer_slack_ns(const char* text, usize length, u64& out) {
+    usize position = 0;
+    while (position < length && oom_space(text[position])) {
+        ++position;
+    }
+    if (position >= length || !oom_digit(text[position])) {
+        return false;
+    }
+    u64 value = 0;
+    while (position < length && oom_digit(text[position])) {
+        const auto digit = static_cast<u64>(text[position] - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+        ++position;
+    }
+    while (position < length && oom_trailing_space(text[position])) {
+        ++position;
+    }
+    if (position < length && text[position] != '\n') {
+        return false;
+    }
+    if (position + 1 < length) {
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 bool parse_oom_score_adj(const char* text, usize length, i32& out) {
@@ -681,6 +726,19 @@ isize proc_write(File* file, const void* buf, usize len) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
         target->oom_score_adj = value;
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
+        if (writer_task->process != target->process) {
+            const auto allowed = proc::userns::capable(*writer_task->process, target->process->user_ns,
+                                                       proc::userns::MINIOS_PROC_USERNS_CAP_SYS_NICE);
+            if (!allowed) {
+                return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+            }
+        }
+        u64 value = 0;
+        if (!parse_timer_slack_ns(text, len, value)) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        target->timer_slack_ns = value ? value : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND) {
         result = proc::userns::write_uid_map(target->process->user_ns, *writer_task->process, text, len);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND) {
@@ -989,6 +1047,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID;
     } else if (strcmp(name, "oom_score_adj") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
+    } else if (strcmp(name, "timerslack_ns") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
     } else if (pid_subdirectory(name)) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1013,8 +1073,9 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"status", "stat",   "cmdline", "environ", "comm",      "maps", "limits",
-                                 "fd",     "fdinfo", "uid_map", "gid_map", "setgroups", "ns",   "oom_score_adj"};
+    const char* const names[] = {"status",  "stat",      "cmdline", "environ",       "comm",
+                                 "maps",    "limits",    "fd",      "fdinfo",        "uid_map",
+                                 "gid_map", "setgroups", "ns",      "oom_score_adj", "timerslack_ns"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

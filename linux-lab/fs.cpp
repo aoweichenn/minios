@@ -2303,6 +2303,9 @@ int32_t procmarker() {
     if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
         return 19;
     }
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 67890) {
+        return 20;
+    }
     return 0;
 }
 
@@ -2314,6 +2317,9 @@ int32_t procinfo_exec_marker() {
     if (!child) {
         if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
             _exit(2);
+        }
+        if (prctl(PR_SET_TIMERSLACK, 67890, 0, 0, 0) != 0) {
+            _exit(3);
         }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
@@ -2445,6 +2451,68 @@ int32_t procinfo_pdeathsig() {
         return 7;
     }
     return byte == '1' ? 0 : 8;
+}
+
+int32_t procinfo_timer_controls() {
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 50000) {
+        return 1;
+    }
+    if (prctl(PR_SET_TIMERSLACK, 12345, 0, 0, 0) != 0) {
+        return 2;
+    }
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 12345) {
+        return 3;
+    }
+    char text[64]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/timerslack_ns", text, sizeof(text), length)) {
+        return 4;
+    }
+    if (strcmp(text, "12345\n") != 0) {
+        return 5;
+    }
+    if (!write_text_to_path("/proc/self/timerslack_ns", "777\n")) {
+        return 6;
+    }
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 777) {
+        return 7;
+    }
+    if (!write_text_to_path_errno("/proc/self/timerslack_ns", "abc\n", EINVAL)) {
+        return 8;
+    }
+    if (!write_text_to_path_errno("/proc/self/timerslack_ns", "-1\n", EINVAL)) {
+        return 9;
+    }
+    if (!write_text_to_path("/proc/self/timerslack_ns", "0\n")) {
+        return 10;
+    }
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 50000) {
+        return 11;
+    }
+    if (prctl(PR_SET_TIMERSLACK, 12345, 0, 0, 0) != 0) {
+        return 12;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 13;
+    }
+    if (!child) {
+        _exit(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 12345 ? 0 : 14);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 15;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 15;
+    }
+    if (prctl(PR_SET_TIMERSLACK, 0, 0, 0, 0) != 0) {
+        return 16;
+    }
+    if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 50000) {
+        return 17;
+    }
+    return 0;
 }
 
 int32_t procinfo_dumpable() {
@@ -2692,6 +2760,10 @@ int32_t procinfo() {
         umask(saved_mask);
         return 47;
     }
+    if (!directory_has_entry("/proc/self", "timerslack_ns")) {
+        umask(saved_mask);
+        return 120;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -2711,6 +2783,11 @@ int32_t procinfo() {
     if (dumpable) {
         umask(saved_mask);
         return 60 + dumpable;
+    }
+    const auto timer_controls = procinfo_timer_controls();
+    if (timer_controls) {
+        umask(saved_mask);
+        return 180 + timer_controls;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

@@ -29,6 +29,7 @@ constexpr u64 MINIOS_SCHED_TASK_NICE0_WEIGHT = 1024ULL;
 constexpr u64 MINIOS_SCHED_TASK_SLICE_TICKS = 2ULL;  // 2 ticks = 20 ms
 constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB kernel stack per task
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
+constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
 
 // RISC-V callee-saved registers persisted across `context_switch(prev, next)`.
 // Layout MUST match kernel/src/sched/switch.S!
@@ -142,10 +143,11 @@ struct Task {
     AllocationFault heap_fault;
     AllocationFault page_fault;
 #endif
-    i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
-    u32 pdeath_signal = 0;                 // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
-    bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
-    lib::Atomic<bool> io_canceled{false};  // 仅在执行可取消请求期间有效。
+    i32 oom_score_adj = 0;                                     // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    u32 pdeath_signal = 0;                                     // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
+    bool no_new_privs = false;                                 // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
+    u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口
+    lib::Atomic<bool> io_canceled{false};                      // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};
 
     // Intrusive list links

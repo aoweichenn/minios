@@ -424,11 +424,19 @@ int32_t fragments() {
     return 0;
 }
 
+bool ipv6_control_reply(const uint8_t address[16], uint16_t port, const char* request, const char* expected,
+                        int32_t timeout_ms);
+bool ipv6_mld_wait_state(const uint8_t address[16], uint16_t port, const char* request, const char* expected,
+                         int32_t attempts);
+bool ipv6_mld_query_absent(const uint8_t address[16], uint16_t port, int32_t duration_ms);
+
 int32_t multicast() {
     constexpr uint8_t MINIOS_LAB_IPV6_MCAST_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
     constexpr uint8_t MINIOS_LAB_IPV6_MCAST_UNICAST[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0xde};
     constexpr uint16_t MINIOS_LAB_IPV6_MCAST_LOCAL_PORT = 54546;
     constexpr uint16_t MINIOS_LAB_IPV6_MCAST_ECHO_PORT = 54545;
+    constexpr uint16_t MINIOS_LAB_IPV6_MCAST_CONTROL_PORT = 5355;
     constexpr int32_t MINIOS_LAB_IPV6_MCAST_WAIT_MS = 500;
     constexpr int32_t MINIOS_LAB_IPV6_MCAST_DROP_MS = 200;
     constexpr uint32_t MINIOS_LAB_IPV6_MCAST_DEFAULT_IFINDEX = 2;
@@ -648,6 +656,53 @@ int32_t multicast() {
     close(echo_rx);
     close(tx);
     close(rx);
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_MLD_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x56, 0x78};
+    constexpr int32_t MINIOS_LAB_IPV6_MCAST_MLD_JOIN_ATTEMPTS = 30;
+    const auto mld_rx = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (mld_rx < 0) {
+        return 36;
+    }
+    ipv6_mreq mld_join{};
+    memcpy(&mld_join.ipv6mr_multiaddr, MINIOS_LAB_IPV6_MCAST_MLD_GROUP, 16);
+    mld_join.ipv6mr_interface = ifindex;
+    if (setsockopt(mld_rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mld_join, sizeof(mld_join)) != 0) {
+        close(mld_rx);
+        return 37;
+    }
+    if (!ipv6_mld_wait_state(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-active",
+                             "mld-yes", MINIOS_LAB_IPV6_MCAST_MLD_JOIN_ATTEMPTS)) {
+        close(mld_rx);
+        return 38;
+    }
+    if (!ipv6_control_reply(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-query",
+                            "mld-sent", 500)) {
+        close(mld_rx);
+        return 39;
+    }
+    if (!ipv6_mld_wait_state(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-query-status",
+                             "mld-query-yes", MINIOS_LAB_IPV6_MCAST_MLD_JOIN_ATTEMPTS)) {
+        close(mld_rx);
+        return 40;
+    }
+    if (setsockopt(mld_rx, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &mld_join, sizeof(mld_join)) != 0) {
+        close(mld_rx);
+        return 41;
+    }
+    if (!ipv6_mld_wait_state(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-active",
+                             "mld-no", MINIOS_LAB_IPV6_MCAST_MLD_JOIN_ATTEMPTS)) {
+        close(mld_rx);
+        return 42;
+    }
+    if (!ipv6_control_reply(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-query",
+                            "mld-sent", 500)) {
+        close(mld_rx);
+        return 43;
+    }
+    if (!ipv6_mld_query_absent(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, 1000)) {
+        close(mld_rx);
+        return 44;
+    }
+    close(mld_rx);
     return 0;
 }
 
@@ -838,6 +893,76 @@ bool send_ipv6_datagram(const uint8_t address[16], uint16_t port, const void* pa
     const auto sent = sendto(fd, payload, size, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination));
     close(fd);
     return sent == static_cast<ssize_t>(size);
+}
+
+bool ipv6_control_reply(const uint8_t address[16], uint16_t port, const char* request, const char* expected,
+                        int32_t timeout_ms) {
+    const auto fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_in6 destination{};
+    destination.sin6_family = AF_INET6;
+    destination.sin6_port = htons(port);
+    memcpy(&destination.sin6_addr, address, 16);
+    bool matched = false;
+    const auto request_size = strlen(request);
+    if (sendto(fd, request, request_size, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination)) ==
+        static_cast<ssize_t>(request_size)) {
+        char reply[64]{};
+        ssize_t received = 0;
+        if (wait_receive(fd, reply, sizeof(reply), timeout_ms, received)) {
+            matched = received == static_cast<ssize_t>(strlen(expected)) &&
+                      memcmp(reply, expected, static_cast<size_t>(received)) == 0;
+        }
+    }
+    close(fd);
+    return matched;
+}
+
+bool ipv6_mld_wait_state(const uint8_t address[16], uint16_t port, const char* request, const char* expected,
+                         int32_t attempts) {
+    for (int32_t attempt = 0; attempt < attempts; ++attempt) {
+        if (ipv6_control_reply(address, port, request, expected, 100)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ipv6_mld_query_absent(const uint8_t address[16], uint16_t port, int32_t duration_ms) {
+    timespec start{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return false;
+    }
+    while (true) {
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return false;
+        }
+        const auto elapsed =
+            static_cast<int32_t>((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000LL);
+        if (elapsed >= duration_ms) {
+            return true;
+        }
+        if (ipv6_control_reply(address, port, "mld-query-status", "mld-query-yes", 50)) {
+            return false;
+        }
+        timespec pause_start{};
+        if (clock_gettime(CLOCK_MONOTONIC, &pause_start) != 0) {
+            return false;
+        }
+        int32_t paused = 0;
+        while (paused < 100) {
+            timespec pause_now{};
+            if (clock_gettime(CLOCK_MONOTONIC, &pause_now) != 0) {
+                return false;
+            }
+            paused = static_cast<int32_t>((pause_now.tv_sec - pause_start.tv_sec) * 1000 +
+                                          (pause_now.tv_nsec - pause_start.tv_nsec) / 1000000LL);
+            sched_yield();
+        }
+    }
 }
 
 bool ipv6_datagram_echoed(const uint8_t address[16], uint16_t port, const void* payload, size_t size,

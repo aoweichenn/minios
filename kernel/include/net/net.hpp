@@ -171,6 +171,7 @@ enum class SocketError : u8 {
 [[nodiscard]] SocketError take_socket_error(fs::File& file);
 void set_reuse_address(fs::File& file, bool enabled);
 constexpr usize MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT = 8;
+constexpr usize MINIOS_NET_IPV6_MLD_GROUP_LIMIT = 16;
 constexpr u8 MINIOS_NET_IPV6_MULTICAST_DEFAULT_HOPS = 1;
 constexpr u32 MINIOS_NET_SOCKET_IFINDEX_LOOPBACK = 1;
 constexpr u32 MINIOS_NET_SOCKET_IFINDEX_ETHERNET = 2;
@@ -193,6 +194,9 @@ MulticastOptionResult join_ipv6_multicast(fs::File& file, const u8 group[MINIOS_
                                           u32 ifindex);
 MulticastOptionResult leave_ipv6_multicast(fs::File& file, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
                                            u32 ifindex);
+// 首个/最后一个外部接口组成员触发 MLDv2 Join/Leave 报告；只跟踪 eth0（ifindex=2）。
+void ipv6_multicast_membership_join(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex);
+void ipv6_multicast_membership_leave(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex);
 bool set_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32 value);
 bool get_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32& value);
 

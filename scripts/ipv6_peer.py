@@ -32,10 +32,15 @@ MINIOS_IPV6_PEER_FRAGMENT_ECHO_PAYLOAD = b"fragmented-echo"
 MINIOS_IPV6_PEER_FRAGMENT_ID = 0x12345678
 MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES = 24
 MINIOS_IPV6_PEER_MULTICAST_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::1234")
+MINIOS_IPV6_PEER_MLD_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::5678")
 MINIOS_IPV6_PEER_MULTICAST_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x12, 0x34))
 MINIOS_IPV6_PEER_MULTICAST_PORT = 54545
 MINIOS_IPV6_PEER_MULTICAST_REQUEST = b"mcast-req"
 MINIOS_IPV6_PEER_MULTICAST_RESPONSE = b"mcast-echo"
+MINIOS_IPV6_PEER_MLD_QUERY_DEST = socket.inet_pton(socket.AF_INET6, "ff02::1")
+MINIOS_IPV6_PEER_MLD_REPORT_DEST = socket.inet_pton(socket.AF_INET6, "ff02::16")
+MINIOS_IPV6_PEER_MLD_QUERY_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x00, 0x01))
+MINIOS_IPV6_PEER_MLD_MAX_RESPONSE_CODE = 5
 
 
 def checksum(data):
@@ -63,6 +68,9 @@ class Peer:
         self.running.set()
         self.tcp_connections = {}
         self.aging_started = False
+        self.mld_active = False
+        self.mld_query_pending = False
+        self.mld_query_reports = 0
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -159,6 +167,29 @@ class Peer:
         self._send(self._ethernet(src_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_IPV4,
                                   bytes(ip) + bytes(reply)), addr)
 
+    def _strip_ipv6_extensions(self, next_header, body):
+        for _ in range(8):
+            if next_header in (0, 43, 60):
+                if len(body) < 8:
+                    return None, b""
+                header_bytes = (body[1] + 1) * 8
+                if header_bytes > len(body):
+                    return None, b""
+                next_header = body[0]
+                body = body[header_bytes:]
+                continue
+            if next_header == 44:
+                if len(body) < 8:
+                    return None, b""
+                fragment = struct.unpack("!H", body[2:4])[0]
+                if fragment & 0xFFF8:
+                    return None, b""
+                next_header = body[0]
+                body = body[8:]
+                continue
+            return next_header, body
+        return None, b""
+
     def _handle_ipv6(self, payload, addr, src_mac):
         if len(payload) < 40:
             return
@@ -170,6 +201,9 @@ class Peer:
         dst = payload[24:40]
         body = payload[40:40 + payload_len]
         if len(body) < payload_len:
+            return
+        next_header, body = self._strip_ipv6_extensions(next_header, body)
+        if next_header is None:
             return
         if next_header == 58:
             self._handle_icmpv6(src, dst, body, addr, src_mac)
@@ -194,12 +228,72 @@ class Peer:
         destination = bytes((upper_next_header, 0, 1, 4, 0, 0, 0, 0))
         return hop_by_hop + routing + fragment + destination, 0
 
+    def _mld_query_response_seen(self):
+        self.mld_active = True
+        if self.mld_query_pending:
+            self.mld_query_pending = False
+            self.mld_query_reports += 1
+
+    def _mld_active_seen(self):
+        self.mld_active = True
+
+    def _handle_mldv2_report(self, body):
+        if len(body) < 8:
+            return
+        count = struct.unpack("!H", body[6:8])[0]
+        offset = 8
+        for _ in range(count):
+            if offset + 20 > len(body):
+                return
+            record_type = body[offset]
+            aux_bytes = body[offset + 1] * 4
+            sources = struct.unpack("!H", body[offset + 2:offset + 4])[0]
+            group = body[offset + 4:offset + 20]
+            next_offset = offset + 20 + aux_bytes + sources * 16
+            if next_offset > len(body):
+                return
+            if group == MINIOS_IPV6_PEER_MLD_GROUP:
+                if record_type == 2:
+                    self._mld_query_response_seen()
+                elif record_type in (4, 5):
+                    self._mld_active_seen()
+                elif record_type == 1:
+                    if sources:
+                        self._mld_query_response_seen()
+                    else:
+                        self.mld_active = False
+                elif record_type == 3:
+                    self.mld_active = False
+            offset = next_offset
+
+    def _send_mldv2_query(self, addr):
+        body = bytearray(28)
+        body[0] = 130
+        body[4:6] = struct.pack("!H", MINIOS_IPV6_PEER_MLD_MAX_RESPONSE_CODE)
+        csum = ipv6_checksum(MINIOS_IPV6_PEER_LL_ADDR, MINIOS_IPV6_PEER_MLD_QUERY_DEST, 58, bytes(body))
+        body[2:4] = struct.pack("!H", csum)
+        hop_by_hop = bytes((58, 0, 5, 2, 0, 0, 1, 0))
+        self._ipv6_send(MINIOS_IPV6_PEER_LL_ADDR, MINIOS_IPV6_PEER_MLD_QUERY_DEST, 58, bytes(body),
+                        MINIOS_IPV6_PEER_MLD_QUERY_MAC, addr, hop_limit=1, extensions=hop_by_hop,
+                        first_next_header=0)
+
     def _handle_icmpv6(self, src, dst, body, addr, src_mac):
         if len(body) < 8:
             return
         if ipv6_checksum(src, dst, 58, body) != 0:
             return
         msg_type = body[0]
+        if msg_type == 143:
+            self._handle_mldv2_report(body)
+            return
+        if msg_type == 131 and len(body) >= 24:
+            if body[8:24] == MINIOS_IPV6_PEER_MLD_GROUP:
+                self._mld_query_response_seen()
+            return
+        if msg_type == 132 and len(body) >= 24:
+            if body[8:24] == MINIOS_IPV6_PEER_MLD_GROUP:
+                self.mld_active = False
+            return
         if msg_type == 133:
             if not self.aging_started:
                 self._send_ra(addr, src_mac)
@@ -276,11 +370,26 @@ class Peer:
                                 MINIOS_IPV6_PEER_MULTICAST_PORT, MINIOS_IPV6_PEER_MULTICAST_PORT,
                                 MINIOS_IPV6_PEER_MULTICAST_RESPONSE, MINIOS_IPV6_PEER_MULTICAST_MAC, addr)
             return
-        if dst == MINIOS_IPV6_PEER_CONTROL_ADDR and dport == MINIOS_IPV6_PEER_CONTROL_PORT and payload == b"ra-short":
-            self.aging_started = True
-            self._send_ra(addr, src_mac, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
-                          MINIOS_IPV6_PEER_AGING_PREFIX, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
-                          MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS)
+        if dst == MINIOS_IPV6_PEER_CONTROL_ADDR and dport == MINIOS_IPV6_PEER_CONTROL_PORT:
+            if payload == b"ra-short":
+                self.aging_started = True
+                self._send_ra(addr, src_mac, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
+                              MINIOS_IPV6_PEER_AGING_PREFIX, MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS,
+                              MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS)
+                return
+            if payload == b"mld-active":
+                reply = b"mld-yes" if self.mld_active else b"mld-no"
+            elif payload == b"mld-query":
+                self.mld_query_pending = True
+                self.mld_query_reports = 0
+                self._send_mldv2_query(addr)
+                reply = b"mld-sent"
+            elif payload == b"mld-query-status":
+                reply = b"mld-query-yes" if self.mld_query_reports else b"mld-query-no"
+            else:
+                return
+            self._send_udp6(MINIOS_IPV6_PEER_CONTROL_ADDR, src, MINIOS_IPV6_PEER_CONTROL_PORT, sport,
+                            reply, src_mac, addr)
             return
         is_slaac = dst in (MINIOS_IPV6_PEER_SLAAC_DNS_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR)
         if is_slaac and src[:8] != MINIOS_IPV6_PEER_SLAAC_PREFIX[:8]:

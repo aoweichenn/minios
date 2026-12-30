@@ -138,6 +138,7 @@ enum class InodeType : u8 {
     MINIOS_FS_INODE_SOCKET_TYPE = 5,
     MINIOS_FS_INODE_EPOLL_TYPE = 6,
     MINIOS_FS_INODE_SYMLINK_TYPE = 7,
+    MINIOS_FS_INODE_PIDFD_TYPE = 8,
 };
 
 struct Superblock;
@@ -642,6 +643,8 @@ FdTable& kernel_fd_table();
 [[nodiscard]] bool proc_time_namespace_from_file(File& file, proc::TimeNamespace*& ns);
 // 识别由 /proc/<pid>/ns/cgroup 打开的 cgroup 命名空间描述符；根命名空间返回其哨兵对象。
 [[nodiscard]] bool proc_cgroup_namespace_from_file(File& file, proc::CgroupNamespace*& ns);
+// 识别 cgroup2 目录 fd 并返回其所属 cgroup；借用指针，调用者持有文件引用。
+[[nodiscard]] bool cgroup_from_file(File& file, proc::Cgroup*& group);
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

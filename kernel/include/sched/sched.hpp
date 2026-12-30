@@ -5,6 +5,7 @@
 #include <sched/task.hpp>
 
 namespace proc {
+struct Cgroup;
 namespace container {
 struct CloneNamespaces;
 }
@@ -42,10 +43,12 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
 
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
-[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns = false);
+[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
+                                    proc::Cgroup* cgroup = nullptr, u32 requested_pid = 0);
 // 将已创建的命名空间集合应用到未发布子进程；成功接管集合引用，失败保留集合供调用方释放。
 [[nodiscard]] u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
-                                                    proc::container::CloneNamespaces& namespaces);
+                                                    proc::container::CloneNamespaces& namespaces,
+                                                    proc::Cgroup* cgroup = nullptr, u32 requested_pid = 0);
 
 struct ThreadStart {
     vaddr_t stack;

@@ -260,6 +260,7 @@ usize format_cgroup_relative_path(const Cgroup* root, const Cgroup* group, char*
 const lib::Atomic<u64>* cgroup_hierarchy_version();
 // 把当前任务 PID 命名空间内的 pid 移入 target；threads_only=false 移动整个进程。
 bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
+void assign_task_cgroup(sched::Task& task, Cgroup* target);
 
 }  // namespace container
 }  // namespace proc

@@ -1511,6 +1511,12 @@ bool is_valid_cgroup_move_target(Cgroup* target) {
 }
 }  // namespace
 
+void assign_task_cgroup(sched::Task& task, Cgroup* target) {
+    if (is_valid_cgroup_move_target(target)) {
+        move_one_task_to_cgroup(task, target);
+    }
+}
+
 bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
     if (!pid || !is_valid_cgroup_move_target(target)) {
         return false;

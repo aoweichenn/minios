@@ -1111,11 +1111,27 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
     return true;
 }
 
-u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) {
+u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
+                      u32 requested_pid) {
     const auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
+    }
+    if (cgroup) {
+        proc::container::assign_task_cgroup(*child, cgroup);
+    }
+    if (requested_pid) {
+        child->pid = requested_pid;
+        child->pid_by_level[0] = requested_pid;
+        child->ns_pid = requested_pid;
+        auto* const ns = child->pid_ns ? child->pid_ns : proc::container::root_pid_namespace();
+        auto next = ns->next_pid.load();
+        while (next <= requested_pid) {
+            if (ns->next_pid.compare_exchange_weak(next, requested_pid + 1)) {
+                break;
+            }
+        }
     }
     proc::userns::UserNamespace* namespace_created = nullptr;
     if (new_user_ns) {
@@ -1145,14 +1161,30 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) 
 }
 
 u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
-                                      proc::container::CloneNamespaces& namespaces) {
+                                      proc::container::CloneNamespaces& namespaces, proc::Cgroup* cgroup,
+                                      u32 requested_pid) {
     const auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
     }
+    if (cgroup) {
+        proc::container::assign_task_cgroup(*child, cgroup);
+    }
     const auto new_pid_namespace = namespaces.pid_ns != nullptr;
     proc::container::attach_child_namespaces(*child, namespaces);
+    if (requested_pid) {
+        child->pid = requested_pid;
+        child->pid_by_level[0] = requested_pid;
+        child->ns_pid = requested_pid;
+        auto* const ns = child->pid_ns ? child->pid_ns : proc::container::root_pid_namespace();
+        auto next = ns->next_pid.load();
+        while (next <= requested_pid) {
+            if (ns->next_pid.compare_exchange_weak(next, requested_pid + 1)) {
+                break;
+            }
+        }
+    }
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace);
     if (!published) {

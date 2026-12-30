@@ -1984,6 +1984,10 @@ isize proc_fd_readlink(Inode* inode, char* out, usize capacity) {
                     prefix = "socket";
                     break;
                 }
+                case InodeType::MINIOS_FS_INODE_PIDFD_TYPE: {
+                    prefix = "pidfd";
+                    break;
+                }
                 default: {
                     break;
                 }

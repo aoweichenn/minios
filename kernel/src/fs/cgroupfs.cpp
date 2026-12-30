@@ -901,6 +901,22 @@ const InodeOps MINIOS_FS_CGROUPFS_FILE_INODE_OPS = {
 
 }  // namespace
 
+bool cgroup_from_file(File& file, proc::Cgroup*& group) {
+    group = nullptr;
+    if (!file.inode || file.inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return false;
+    }
+    if (file.inode->iops != &MINIOS_FS_CGROUPFS_DIR_INODE_OPS) {
+        return false;
+    }
+    auto* const data = static_cast<CgroupDirData*>(file.inode->fs_priv);
+    if (!data || !data->group) {
+        return false;
+    }
+    group = data->group;
+    return true;
+}
+
 Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner) {
     if (!root) {
         root = proc::container::root_cgroup();

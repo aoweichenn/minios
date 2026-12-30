@@ -957,6 +957,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.cap_ambient = parent->cap_ambient;
                 process.securebits = parent->securebits;
                 process.dumpable = parent->dumpable;
+                process.coredump_filter = parent->coredump_filter;
                 if (new_user_ns) {
                     process.user_ns = new_user_ns;
                     process.cap_inheritable = 0;

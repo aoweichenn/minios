@@ -46,7 +46,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND = 23,
     MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND = 24,
     MINIOS_FS_PROCFS_STATM_KIND = 25,
-    MINIOS_FS_PROCFS_OOM_SCORE_KIND = 26
+    MINIOS_FS_PROCFS_OOM_SCORE_KIND = 26,
+    MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND = 27
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -364,6 +365,14 @@ usize render_oom_score_adj(char* tmp, usize capacity, u32 pid) {
     return lib::ksnprintf(tmp, capacity, "%d\n", task->oom_score_adj);
 }
 
+usize render_coredump_filter(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->process) {
+        return 0;
+    }
+    return lib::ksnprintf(tmp, capacity, "%08x\n", static_cast<u32>(task->process->coredump_filter));
+}
+
 usize render_statm(char* tmp, usize capacity, u32 pid) {
     auto* const task = resolve_visible_task(pid);
     if (!task || !task->mm) {
@@ -512,6 +521,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND) {
         return render_oom_score(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
+        return render_coredump_filter(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_FILE_KIND) {
         return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux);
     }
@@ -637,7 +649,10 @@ bool writable_proc_kind(ProcEntryKind kind) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
         return true;
     }
-    return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
+        return true;
+    }
+    return kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND;
 }
 
 bool oom_digit(char value) {
@@ -650,6 +665,81 @@ bool oom_space(char value) {
 
 bool oom_trailing_space(char value) {
     return oom_space(value) || value == '\r';
+}
+
+bool coredump_space(char value) {
+    if (oom_trailing_space(value)) {
+        return true;
+    }
+    return value == '\n';
+}
+
+bool coredump_hex_prefix(char value) {
+    return value == 'x' || value == 'X';
+}
+
+u32 coredump_digit_value(char value) {
+    if (value >= '0' && value <= '9') {
+        return static_cast<u32>(value - '0');
+    }
+    if (value >= 'a' && value <= 'f') {
+        return static_cast<u32>(value - 'a' + 10);
+    }
+    if (value >= 'A' && value <= 'F') {
+        return static_cast<u32>(value - 'A' + 10);
+    }
+    return UINT32_MAX;
+}
+
+bool parse_coredump_filter(const char* text, usize length, u64& out, bool& range_error) {
+    range_error = false;
+    usize position = 0;
+    while (position < length && coredump_space(text[position])) {
+        ++position;
+    }
+    if (position < length && text[position] == '+') {
+        ++position;
+    }
+    u32 base = 10;
+    u64 value = 0;
+    bool digits = false;
+    if (position < length && text[position] == '0') {
+        digits = true;
+        ++position;
+        if (position < length) {
+            if (coredump_hex_prefix(text[position])) {
+                base = 16;
+                digits = false;
+                ++position;
+            } else {
+                base = 8;
+            }
+        }
+    }
+    while (position < length) {
+        const auto digit = coredump_digit_value(text[position]);
+        if (digit == UINT32_MAX || digit >= base) {
+            break;
+        }
+        digits = true;
+        value = value * base + digit;
+        if (value > UINT32_MAX) {
+            range_error = true;
+            return false;
+        }
+        ++position;
+    }
+    if (!digits) {
+        return false;
+    }
+    while (position < length && coredump_space(text[position])) {
+        ++position;
+    }
+    if (position != length) {
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 bool parse_timer_slack_ns(const char* text, usize length, u64& out) {
@@ -771,6 +861,23 @@ isize proc_write(File* file, const void* buf, usize len) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
         target->timer_slack_ns = value ? value : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
+        if (writer_task->process != target->process) {
+            const auto allowed = proc::userns::capable(*writer_task->process, target->process->user_ns,
+                                                       proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+            if (!allowed) {
+                return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+            }
+        }
+        u64 value = 0;
+        bool range_error = false;
+        if (!parse_coredump_filter(text, len, value, range_error)) {
+            if (range_error) {
+                return static_cast<isize>(FileError::MINIOS_FS_ERROR_RANGE_CODE);
+            }
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        target->process->coredump_filter = value & sched::MINIOS_PROC_COREDUMP_FILTER_MASK;
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND) {
         result = proc::userns::write_uid_map(target->process->user_ns, *writer_task->process, text, len);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND) {
@@ -1085,6 +1192,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STATM_KIND;
     } else if (strcmp(name, "oom_score") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND;
+    } else if (strcmp(name, "coredump_filter") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND;
     } else if (pid_subdirectory(name)) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1109,10 +1218,11 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"status",  "stat",      "cmdline", "environ",       "comm",
-                                 "maps",    "limits",    "fd",      "fdinfo",        "uid_map",
-                                 "gid_map", "setgroups", "ns",      "oom_score_adj", "timerslack_ns",
-                                 "statm",   "oom_score"};
+    const char* const names[] = {"status",    "stat",           "cmdline",       "environ",
+                                 "comm",      "maps",           "limits",        "fd",
+                                 "fdinfo",    "uid_map",        "gid_map",       "setgroups",
+                                 "ns",        "oom_score_adj",  "timerslack_ns", "statm",
+                                 "oom_score", "coredump_filter"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

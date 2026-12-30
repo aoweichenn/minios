@@ -8,6 +8,8 @@ struct UserNamespace;
 
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
+constexpr u64 MINIOS_PROC_COREDUMP_FILTER_DEFAULT = 0x33ULL;
+constexpr u64 MINIOS_PROC_COREDUMP_FILTER_MASK = 0x1FFULL;
 constexpr u32 MINIOS_PROC_CRED_GROUP_LIMIT = 64;
 constexpr usize MINIOS_PROC_EXEC_CMDLINE_BYTES = abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES;
 constexpr u64 MINIOS_SCHED_CAPABILITY_BIT_CHOWN = 1ULL << 0;
@@ -134,6 +136,7 @@ struct Process {
     bool leader_done = false;
     bool dumpable = true;
     bool child_subreaper = false;
+    u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};
     u32 stop_event = 0;

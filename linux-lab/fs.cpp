@@ -2482,6 +2482,110 @@ bool parse_decimal_fields(const char* text, uint64_t* values, size_t count) {
     return *p == '\0';
 }
 
+bool valid_coredump_filter_text(const char* text, size_t length) {
+    if (length != 9 || text[8] != '\n') {
+        return false;
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        const auto ch = text[i];
+        const auto digit = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        if (!digit) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t procinfo_coredump_filter() {
+    char text[64]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length)) {
+        return 1;
+    }
+    if (!valid_coredump_filter_text(text, length)) {
+        return 2;
+    }
+    char initial[16]{};
+    memcpy(initial, text, length);
+    if (!write_text_to_path("/proc/self/coredump_filter", "0x7f\n")) {
+        return 3;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "0000007f\n") != 0) {
+        return 4;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "077\n")) {
+        return 5;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "0000003f\n") != 0) {
+        return 6;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "33\n")) {
+        return 7;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "00000021\n") != 0) {
+        return 8;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "0x1ff\n")) {
+        return 9;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "000001ff\n") != 0) {
+        return 10;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "0xffffffff\n")) {
+        return 11;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "000001ff\n") != 0) {
+        return 12;
+    }
+    if (!write_text_to_path_errno("/proc/self/coredump_filter", "0x100000000\n", ERANGE)) {
+        return 13;
+    }
+    if (!write_text_to_path_errno("/proc/self/coredump_filter", "7f\n", EINVAL)) {
+        return 14;
+    }
+    if (!write_text_to_path_errno("/proc/self/coredump_filter", "abc\n", EINVAL)) {
+        return 15;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "0\n")) {
+        return 16;
+    }
+    if (!read_status_text("/proc/self/coredump_filter", text, sizeof(text), length) ||
+        strcmp(text, "00000000\n") != 0) {
+        return 17;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "0x55\n")) {
+        return 18;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 19;
+    }
+    if (!child) {
+        char inherited[64]{};
+        size_t inherited_length = 0;
+        if (!read_status_text("/proc/self/coredump_filter", inherited, sizeof(inherited), inherited_length)) {
+            _exit(20);
+        }
+        _exit(strcmp(inherited, "00000055\n") == 0 ? 0 : 21);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 22;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 23;
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", initial)) {
+        return 24;
+    }
+    return 0;
+}
+
 int32_t procinfo_memory_views() {
     char text[256]{};
     size_t length = 0;
@@ -2875,6 +2979,10 @@ int32_t procinfo() {
         umask(saved_mask);
         return 122;
     }
+    if (!directory_has_entry("/proc/self", "coredump_filter")) {
+        umask(saved_mask);
+        return 123;
+    }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {
         umask(saved_mask);
@@ -2904,6 +3012,11 @@ int32_t procinfo() {
     if (memory_views) {
         umask(saved_mask);
         return 140 + memory_views;
+    }
+    const auto coredump_filter = procinfo_coredump_filter();
+    if (coredump_filter) {
+        umask(saved_mask);
+        return 160 + coredump_filter;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

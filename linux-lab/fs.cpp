@@ -2823,7 +2823,9 @@ constexpr char MINIOS_LAB_FS_USERNS_OWNED_PATH[] = "/tmp/abi/userns-owned";
 constexpr char MINIOS_LAB_FS_USERNS_OTHER_PATH[] = "/tmp/abi/userns-other";
 constexpr char MINIOS_LAB_FS_USERNS_UNMAPPED_PATH[] = "/tmp/abi/userns-unmapped";
 constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
+constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
@@ -3172,11 +3174,98 @@ int32_t userns_self_child() {
     return 0;
 }
 
+int32_t userns_cloned_child(int ready_fd, int go_fd) {
+    if (getuid() != static_cast<uid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 50;
+    }
+    if (getgid() != static_cast<gid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 50;
+    }
+    char buffer[2048]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/status", buffer, sizeof(buffer), length)) {
+        return 51;
+    }
+    if (!status_fields_all_equal(buffer, "Uid:", 4, MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 52;
+    }
+    if (!status_capability_equals(buffer, "CapEff:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 53;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 54;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 55;
+    }
+    if (getuid() != 3000 || geteuid() != 3000) {
+        return 56;
+    }
+    if (getgid() != 3000 || getegid() != 3000) {
+        return 56;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 57;
+    }
+    if (!grandchild) {
+        if (getuid() != 3000 || geteuid() != 3000) {
+            _exit(1);
+        }
+        if (getgid() != 3000 || getegid() != 3000) {
+            _exit(2);
+        }
+        _exit(0);
+    }
+    int32_t grandchild_status = 0;
+    if (waitpid(grandchild, &grandchild_status, 0) != grandchild) {
+        return 58;
+    }
+    if (!WIFEXITED(grandchild_status) || WEXITSTATUS(grandchild_status) != 0) {
+        return 59;
+    }
+    char map_path[64]{};
+    if (!format_pid_subpath(map_path, sizeof(map_path), static_cast<uint32_t>(getpid()), "/uid_map")) {
+        return 60;
+    }
+    if (!read_status_text(map_path, buffer, sizeof(buffer), length)) {
+        return 61;
+    }
+    uint64_t triples[3]{};
+    if (!parse_map_triples(buffer, triples, 1)) {
+        return 62;
+    }
+    if (!map_entry_equals(triples, 3000, 0, 1)) {
+        return 63;
+    }
+    const auto fd = open(MINIOS_LAB_FS_USERNS_CLONED_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 64;
+    }
+    if (!write_text(fd, "cloned")) {
+        close(fd);
+        return 65;
+    }
+    close(fd);
+    struct stat info{};
+    if (stat(MINIOS_LAB_FS_USERNS_CLONED_PATH, &info) != 0) {
+        return 66;
+    }
+    if (info.st_uid != 3000 || info.st_gid != 3000) {
+        return 67;
+    }
+    if (!write_text_to_path_errno("/proc/self/uid_map", "0 0 1\n", EPERM)) {
+        return 68;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
     unlink(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_CREATED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_CLONED_PATH);
     auto fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_CREAT | O_RDWR | O_TRUNC, 0640);
     if (fd < 0) {
         return 1;
@@ -3292,10 +3381,73 @@ int32_t userns() {
             result = result ? result : 200 + WEXITSTATUS(self_status);
         }
     }
+    if (!result) {
+        int clone_ready[2]{};
+        int clone_go[2]{};
+        if (pipe(clone_ready) != 0 || pipe(clone_go) != 0) {
+            result = 34;
+        } else {
+            const auto cloned =
+                syscall(SYS_clone, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG, 0, 0, 0, 0);
+            if (cloned < 0) {
+                close(clone_ready[0]);
+                close(clone_ready[1]);
+                close(clone_go[0]);
+                close(clone_go[1]);
+                result = 35;
+            } else if (!cloned) {
+                close(clone_ready[0]);
+                close(clone_go[1]);
+                _exit(userns_cloned_child(clone_ready[1], clone_go[0]));
+            } else {
+                close(clone_ready[1]);
+                close(clone_go[0]);
+                if (!pipe_read_byte(clone_ready[0])) {
+                    result = 36;
+                }
+                if (!result) {
+                    char uid_path[64]{};
+                    char gid_path[64]{};
+                    if (!format_pid_subpath(uid_path, sizeof(uid_path), static_cast<uint32_t>(cloned), "/uid_map")) {
+                        result = 37;
+                    } else if (!format_pid_subpath(gid_path, sizeof(gid_path), static_cast<uint32_t>(cloned),
+                                                   "/gid_map")) {
+                        result = 37;
+                    } else if (!write_text_to_path(uid_path, "3000 0 1\n")) {
+                        result = 38;
+                    } else if (!write_text_to_path(gid_path, "3000 0 1\n")) {
+                        result = 39;
+                    }
+                }
+                if (!result) {
+                    if (!pipe_write_byte(clone_go[1])) {
+                        result = 40;
+                    }
+                }
+                close(clone_ready[0]);
+                close(clone_go[1]);
+                int32_t clone_status = 0;
+                if (waitpid(static_cast<pid_t>(cloned), &clone_status, 0) != static_cast<pid_t>(cloned)) {
+                    result = result ? result : 41;
+                } else if (!WIFEXITED(clone_status) || WEXITSTATUS(clone_status) != 0) {
+                    result = result ? result : 300 + (WIFEXITED(clone_status) ? WEXITSTATUS(clone_status) : 100);
+                }
+                if (!result) {
+                    struct stat info{};
+                    if (stat(MINIOS_LAB_FS_USERNS_CLONED_PATH, &info) != 0) {
+                        result = 42;
+                    } else if (info.st_uid != 0 || info.st_gid != 0) {
+                        result = 43;
+                    }
+                }
+            }
+        }
+    }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
     unlink(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_CREATED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_CLONED_PATH);
     if (result) {
         return result;
     }

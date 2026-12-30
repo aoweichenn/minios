@@ -846,7 +846,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     return child;
 }
 
-static bool publish_child(Task* child) {
+static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr) {
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const parent = current()->process;
@@ -882,9 +882,19 @@ static bool publish_child(Task* child) {
                 process.cap_bounding = parent->cap_bounding;
                 process.cap_ambient = parent->cap_ambient;
                 process.securebits = parent->securebits;
-                process.user_ns = parent->user_ns;
-                if (process.user_ns) {
-                    proc::userns::get(process.user_ns);
+                if (new_user_ns) {
+                    process.user_ns = new_user_ns;
+                    process.cap_inheritable = 0;
+                    process.cap_permitted = MINIOS_SCHED_CAPABILITY_FULL_MASK;
+                    process.cap_effective = MINIOS_SCHED_CAPABILITY_FULL_MASK;
+                    process.cap_bounding = MINIOS_SCHED_CAPABILITY_FULL_MASK;
+                    process.cap_ambient = 0;
+                    process.securebits = 0;
+                } else {
+                    process.user_ns = parent->user_ns;
+                    if (process.user_ns) {
+                        proc::userns::get(process.user_ns);
+                    }
                 }
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
@@ -900,14 +910,32 @@ static bool publish_child(Task* child) {
     return true;
 }
 
-u32 fork_current_task(const arch::trap::TrapFrame* parent_tf) {
+u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) {
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
     }
+    proc::userns::UserNamespace* namespace_created = nullptr;
+    if (new_user_ns) {
+        auto* const parent = current();
+        if (!parent || !parent->process) {
+            detail::reap_child(child);
+            return 0;
+        }
+        auto& process = *parent->process;
+        const auto can_setfcap = (process.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
+        namespace_created = proc::userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
+        if (!namespace_created) {
+            detail::reap_child(child);
+            return 0;
+        }
+    }
     const auto pid = child->visible_pid();
-    const auto published = publish_child(child);
+    const auto published = publish_child(child, namespace_created);
     if (!published) {
+        if (namespace_created) {
+            proc::userns::put(namespace_created);
+        }
         detail::reap_child(child);
         return 0;
     }

@@ -27,7 +27,8 @@ void fail_next_kthread_stack();
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp);
 
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
-[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf);
+// new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
+[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns = false);
 
 struct ThreadStart {
     vaddr_t stack;

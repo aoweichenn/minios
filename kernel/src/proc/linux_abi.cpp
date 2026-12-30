@@ -114,6 +114,7 @@ constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
 constexpr u64 MINIOS_PROC_LINUX_EXECVE_NUMBER = 221;
 constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
 constexpr u64 MINIOS_PROC_LINUX_FORK_FLAGS = 17;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK = 0xFFULL;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_NOHANG = 1;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
@@ -2504,6 +2505,23 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
             if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {
                 const auto child = sched::fork_current_task(&frame);
+                return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
+            }
+            if ((a & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0) {
+                const auto allowed = MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
+                if (a & ~allowed) {
+                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                }
+                if (!(a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK)) {
+                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                }
+                if (b || c) {
+                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                }
+                if (d || e) {
+                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                }
+                const auto child = sched::fork_current_task(&frame, true);
                 return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
             }
             return detail::clone_thread(frame);

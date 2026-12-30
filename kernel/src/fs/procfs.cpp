@@ -12,6 +12,7 @@
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
+#include <proc/detail/linux_lock.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -73,13 +74,15 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_NS_CGROUP_KIND = 48,
     MINIOS_FS_PROCFS_CGROUP_PID_KIND = 49,
     MINIOS_FS_PROCFS_CORE_PATTERN_KIND = 50,
-    MINIOS_FS_PROCFS_CORE_USES_PID_KIND = 51
+    MINIOS_FS_PROCFS_CORE_USES_PID_KIND = 51,
+    MINIOS_FS_PROCFS_LOCKS_KIND = 52
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
 constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
-constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 10;
+constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 11;
+constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
 constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
 constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
@@ -580,6 +583,45 @@ usize render_timens_offsets(char* tmp, usize capacity, u32 pid) {
                           boot_nsec);
 }
 
+usize render_locks(char* tmp, usize capacity) {
+    auto* const locks = new proc::linux_abi::detail::FileLockSnapshot[MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT];
+    if (!locks) {
+        return 0;
+    }
+    const auto total = proc::linux_abi::detail::snapshot_file_locks(locks, MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT);
+    const auto count = total < MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT ? total : MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT;
+    usize used = 0;
+    for (usize i = 0; i < count; ++i) {
+        if (used >= capacity) {
+            break;
+        }
+        const auto& lock = locks[i];
+        const auto written =
+            lib::ksnprintf(tmp + used, capacity - used, "%u: POSIX  ADVISORY  %s %d 00:01:%lu %lu ",
+                           static_cast<u32>(i + 1),
+                           lock.type == proc::linux_abi::detail::MINIOS_PROC_LINUX_LOCK_TYPE_WRITE ? "WRITE" : "READ",
+                           lock.pid, lock.inode_number, lock.start);
+        used += written;
+        if (used >= capacity) {
+            used = capacity - 1;
+            break;
+        }
+        if (lock.infinite) {
+            const auto tail = lib::ksnprintf(tmp + used, capacity - used, "EOF\n");
+            used += tail;
+        } else {
+            const auto tail = lib::ksnprintf(tmp + used, capacity - used, "%lu\n", lock.end - 1);
+            used += tail;
+        }
+        if (used >= capacity) {
+            used = capacity - 1;
+            break;
+        }
+    }
+    delete[] locks;
+    return used;
+}
+
 usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
         return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
@@ -660,6 +702,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_USES_PID_KIND) {
         return proc::coredump::format_core_uses_pid(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_LOCKS_KIND) {
+        return render_locks(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
@@ -1479,6 +1524,7 @@ Inode* g_proc_hostname = nullptr;
 Inode* g_proc_domainname = nullptr;
 Inode* g_proc_core_pattern = nullptr;
 Inode* g_proc_core_uses_pid = nullptr;
+Inode* g_proc_locks = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1588,6 +1634,9 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     }
     if (strcmp(name, "cgroups") == 0) {
         return {g_proc_cgroups};
+    }
+    if (strcmp(name, "locks") == 0) {
+        return {g_proc_locks};
     }
     if (strcmp(name, "uptime") == 0) {
         return {g_proc_uptime};
@@ -2168,7 +2217,7 @@ const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS = {
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
-        "meminfo", "stat", "mounts", "vmstat", "cgroups", "uptime", "version", "filesystems", "sys", "self"};
+        "meminfo", "stat", "mounts", "vmstat", "cgroups", "uptime", "version", "filesystems", "locks", "sys", "self"};
     ProcPidList pids{};
     const auto* const viewer = sched::current();
     pids.pid_ns = viewer ? viewer->pid_ns : nullptr;
@@ -2374,6 +2423,10 @@ Superblock* create_procfs() {
     if (!core_uses_pid) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> locks(make_proc_file(sb.get(), 114, ProcEntryKind::MINIOS_FS_PROCFS_LOCKS_KIND));
+    if (!locks) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -2388,6 +2441,7 @@ Superblock* create_procfs() {
     g_proc_domainname = domainname.release();
     g_proc_core_pattern = core_pattern.release();
     g_proc_core_uses_pid = core_uses_pid.release();
+    g_proc_locks = locks.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

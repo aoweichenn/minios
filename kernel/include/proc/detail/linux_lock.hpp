@@ -37,6 +37,15 @@ struct FileLockData {
 };
 static_assert(sizeof(FileLockData) == 32);
 
+struct FileLockSnapshot {
+    u64 inode_number = 0;
+    u64 start = 0;
+    u64 end = 0;
+    i32 pid = 0;
+    i16 type = MINIOS_PROC_LINUX_LOCK_TYPE_UNLOCK;
+    bool infinite = false;
+};
+
 // 只由 Linux ABI 初始化一次，在第一次发行标准描述符表前完成等待队列初始化。
 void init_file_locks();
 // 成功返回 0 或负 errno；阻塞命令只在无冲突或信号/取消时返回。
@@ -44,6 +53,8 @@ void init_file_locks();
                                     FileLockData& data);
 // 关闭某个文件时释放该进程在该 inode 上的全部 POSIX 记录锁。
 void release_file_locks(sched::Process* owner, fs::Inode* inode);
+// 供 /proc/locks 使用的无分配锁快照，只复制可打印字段。返回总占用锁数。
+usize snapshot_file_locks(FileLockSnapshot* out, usize capacity);
 // 进程最后一个线程退出时释放其全部记录锁。
 void release_process_locks(sched::Process* owner);
 }  // namespace proc::linux_abi::detail

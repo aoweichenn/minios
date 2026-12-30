@@ -256,6 +256,29 @@ void init_file_locks() {
     g_lock_wait_ready = true;
 }
 
+usize snapshot_file_locks(FileLockSnapshot* out, usize capacity) {
+    sync::IrqLockGuard guard(g_lock_table);
+    usize copied = 0;
+    for (usize i = 0; i < g_lock_count; ++i) {
+        const auto& lock = g_locks[i];
+        if (!lock.used) {
+            continue;
+        }
+        if (out && copied < capacity) {
+            out[copied] = {
+                .inode_number = lock.inode ? lock.inode->ino : 0,
+                .start = lock.start,
+                .end = lock.end,
+                .pid = lock.pid,
+                .type = lock.type,
+                .infinite = lock.end == MINIOS_PROC_LINUX_LOCK_RANGE_INFINITY,
+            };
+        }
+        ++copied;
+    }
+    return copied;
+}
+
 i64 file_lock_control(fs::File* file, sched::Process* owner, i32 owner_pid, u64 command, FileLockData& data) {
     if (!file || !file->inode) {
         return MINIOS_PROC_LINUX_LOCK_EBADF_CODE;

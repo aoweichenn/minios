@@ -1667,7 +1667,7 @@ int32_t filecaps() {
     return report("filecaps-ok\n");
 }
 
-bool read_status_text(const char* path, char* buffer, size_t capacity, size_t& length) {
+bool read_file_text(const char* path, char* buffer, size_t capacity, size_t& length) {
     const auto fd = open(path, O_RDONLY);
     if (fd < 0) {
         return false;
@@ -1682,7 +1682,11 @@ bool read_status_text(const char* path, char* buffer, size_t capacity, size_t& l
     }
     close(fd);
     buffer[length] = '\0';
-    return length > 0;
+    return true;
+}
+
+bool read_status_text(const char* path, char* buffer, size_t capacity, size_t& length) {
+    return read_file_text(path, buffer, capacity, length) && length > 0;
 }
 
 bool status_line(const char* text, const char* key, char* out, size_t capacity) {
@@ -3587,6 +3591,90 @@ int32_t procinfo_wchan() {
     return 0;
 }
 
+bool parse_u64_token(const char* token, size_t length, uint64_t& value) {
+    if (!length) {
+        return false;
+    }
+    value = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (token[i] < '0' || token[i] > '9') {
+            return false;
+        }
+        value = value * 10 + static_cast<uint64_t>(token[i] - '0');
+    }
+    return true;
+}
+
+bool is_lock_space(char value) {
+    return value == ' ' || value == '\t';
+}
+
+bool lock_token_equals(const char* token, size_t length, const char* expected) {
+    const auto expected_length = strlen(expected);
+    return length == expected_length && memcmp(token, expected, length) == 0;
+}
+
+bool locks_text_has(const char* text, uint64_t expected_pid, uint64_t expected_ino, uint64_t expected_start,
+                    bool expect_infinite, uint64_t expected_end) {
+    for (const char* line = text; line && *line;) {
+        const char* end = strchr(line, '\n');
+        const char* line_end = end ? end : line + strlen(line);
+        const char* tokens[8]{};
+        size_t lengths[8]{};
+        size_t count = 0;
+        const char* cursor = line;
+        while (cursor < line_end && count < 8) {
+            while (cursor < line_end && is_lock_space(*cursor)) {
+                ++cursor;
+            }
+            if (cursor >= line_end) {
+                break;
+            }
+            const auto* start = cursor;
+            while (cursor < line_end && !is_lock_space(*cursor)) {
+                ++cursor;
+            }
+            tokens[count] = start;
+            lengths[count] = static_cast<size_t>(cursor - start);
+            ++count;
+        }
+        if (count == 8) {
+            const auto header_matches = lock_token_equals(tokens[1], lengths[1], "POSIX") &&
+                                        lock_token_equals(tokens[2], lengths[2], "ADVISORY") &&
+                                        lock_token_equals(tokens[3], lengths[3], "WRITE");
+            if (header_matches) {
+                uint64_t pid = 0;
+                uint64_t inode = 0;
+                uint64_t start = 0;
+                uint64_t finish = 0;
+                bool ok = parse_u64_token(tokens[4], lengths[4], pid) && pid == expected_pid;
+                if (ok) {
+                    const char* colon = nullptr;
+                    for (size_t i = 0; i < lengths[5]; ++i) {
+                        if (tokens[5][i] == ':') {
+                            colon = tokens[5] + i;
+                        }
+                    }
+                    ok = colon != nullptr &&
+                         parse_u64_token(colon + 1, static_cast<size_t>(tokens[5] + lengths[5] - colon - 1), inode) &&
+                         inode == expected_ino;
+                }
+                ok = ok && parse_u64_token(tokens[6], lengths[6], start) && start == expected_start;
+                if (ok && expect_infinite) {
+                    ok = lengths[7] == 3 && memcmp(tokens[7], "EOF", 3) == 0;
+                } else if (ok) {
+                    ok = parse_u64_token(tokens[7], lengths[7], finish) && finish == expected_end;
+                }
+                if (ok) {
+                    return true;
+                }
+            }
+        }
+        line = end ? end + 1 : nullptr;
+    }
+    return false;
+}
+
 int32_t procinfo_extra_views() {
     if (!directory_has_entry("/proc/self", "auxv")) {
         return 1;
@@ -3688,6 +3776,49 @@ int32_t procinfo_extra_views() {
     if (strstr(text, "tmpfs") == nullptr) {
         return 24;
     }
+    if (!directory_has_entry("/proc", "locks")) {
+        return 25;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_LOCK_PATH[] = "/tmp/abi/proc-locks-file";
+    unlink(MINIOS_LAB_FS_PROC_LOCK_PATH);
+    const auto lock_fd = open(MINIOS_LAB_FS_PROC_LOCK_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (lock_fd < 0) {
+        return 26;
+    }
+    struct stat lock_stat{};
+    if (fstat(lock_fd, &lock_stat) != 0) {
+        close(lock_fd);
+        return 27;
+    }
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    lock.l_start = 100;
+    lock.l_len = 200;
+    if (fcntl(lock_fd, F_SETLK, &lock) != 0) {
+        close(lock_fd);
+        return 28;
+    }
+    char locks_text[4096]{};
+    size_t locks_length = 0;
+    if (!read_file_text("/proc/locks", locks_text, sizeof(locks_text), locks_length) ||
+        !locks_text_has(locks_text, static_cast<uint64_t>(getpid()), lock_stat.st_ino, 100, false, 299)) {
+        close(lock_fd);
+        return 29;
+    }
+    lock.l_type = F_UNLCK;
+    if (fcntl(lock_fd, F_SETLK, &lock) != 0) {
+        close(lock_fd);
+        return 30;
+    }
+    memset(locks_text, 0, sizeof(locks_text));
+    if (!read_file_text("/proc/locks", locks_text, sizeof(locks_text), locks_length) ||
+        locks_text_has(locks_text, static_cast<uint64_t>(getpid()), lock_stat.st_ino, 100, false, 299)) {
+        close(lock_fd);
+        return 31;
+    }
+    close(lock_fd);
+    unlink(MINIOS_LAB_FS_PROC_LOCK_PATH);
     return 0;
 }
 

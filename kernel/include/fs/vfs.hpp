@@ -176,6 +176,8 @@ struct FileOps {
     i64 (*open)(File* file) = nullptr;
     // 设备私有控制命令；用户地址由实现按需复制，返回 0 或负 errno。
     i64 (*ioctl)(File* file, u64 request, u64 argument) = nullptr;
+    // 为真时 write 直接返回负 errno，调用方不再把 -1 统一解释为 EIO。
+    bool write_returns_errno = false;
 };
 
 // Layer 4: Superblock (represents a mounted filesystem instance)

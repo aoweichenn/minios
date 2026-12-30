@@ -11,6 +11,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 
@@ -30,7 +31,10 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_MAPS_KIND = 8,
     MINIOS_FS_PROCFS_LIMITS_KIND = 9,
     MINIOS_FS_PROCFS_FD_DIR_KIND = 10,
-    MINIOS_FS_PROCFS_FD_LINK_KIND = 11
+    MINIOS_FS_PROCFS_FD_LINK_KIND = 11,
+    MINIOS_FS_PROCFS_UID_MAP_KIND = 12,
+    MINIOS_FS_PROCFS_GID_MAP_KIND = 13,
+    MINIOS_FS_PROCFS_SETGROUPS_KIND = 14
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -198,17 +202,27 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
+    const auto* const viewer_task = sched::current();
+    const auto* const viewer_ns = viewer_task && viewer_task->process ? viewer_task->process->user_ns : nullptr;
+    auto map_uid = [&](u32 id) {
+        return proc::userns::from_kernel_or_overflow(viewer_ns, id,
+                                                     proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+    };
+    auto map_gid = [&](u32 id) {
+        return proc::userns::from_kernel_or_overflow(viewer_ns, id,
+                                                     proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
+    };
     append("Name:\t%s\n", info.name);
     append("Umask:\t%04o\n", info.umask);
     append("State:\t%s\n", state);
     append("Tgid:\t%u\n", info.tgid);
     append("Pid:\t%u\n", info.pid);
     append("PPid:\t%u\n", info.ppid);
-    append("Uid:\t%u\t%u\t%u\t%u\n", info.uid, info.euid, info.suid, info.fsuid);
-    append("Gid:\t%u\t%u\t%u\t%u\n", info.gid, info.egid, info.sgid, info.fsgid);
+    append("Uid:\t%u\t%u\t%u\t%u\n", map_uid(info.uid), map_uid(info.euid), map_uid(info.suid), map_uid(info.fsuid));
+    append("Gid:\t%u\t%u\t%u\t%u\n", map_gid(info.gid), map_gid(info.egid), map_gid(info.sgid), map_gid(info.fsgid));
     append("%s", "Groups:");
     for (u32 i = 0; i < info.group_count; ++i) {
-        append("\t%u", info.groups[i]);
+        append("\t%u", map_gid(info.groups[i]));
     }
     append("%s", "\n");
     append("CapInh:\t%016lx\n", info.cap_inheritable);
@@ -289,6 +303,23 @@ usize render_limits(char* tmp, usize capacity, u32 pid) {
 usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
         return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND) {
+        const auto* const task = resolve_visible_task(pid);
+        const auto* const ns = task && task->process ? task->process->user_ns : nullptr;
+        return proc::userns::format_id_map(ns, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, tmp,
+                                           MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND) {
+        const auto* const task = resolve_visible_task(pid);
+        const auto* const ns = task && task->process ? task->process->user_ns : nullptr;
+        return proc::userns::format_id_map(ns, proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, tmp,
+                                           MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SETGROUPS_KIND) {
+        const auto* const task = resolve_visible_task(pid);
+        const auto* const ns = task && task->process ? task->process->user_ns : nullptr;
+        return proc::userns::format_setgroups(ns, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
         return render_maps(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
@@ -401,12 +432,72 @@ void proc_close(File* file) {
     delete static_cast<Snapshot*>(file->priv);
 }
 
+bool writable_map_kind(ProcEntryKind kind) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND) {
+        return true;
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND) {
+        return true;
+    }
+    return kind == ProcEntryKind::MINIOS_FS_PROCFS_SETGROUPS_KIND;
+}
+
+isize proc_write(File* file, const void* buf, usize len) {
+    if (!file || !file->inode) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!buf) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    const auto kind = proc_key_kind(file->inode);
+    if (!writable_map_kind(kind)) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (file->offset != 0) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    auto* const writer_task = sched::current();
+    if (!writer_task || !writer_task->process) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+    }
+    auto* const target = resolve_visible_task(proc_key_pid(file->inode));
+    if (!target || !target->process) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    const auto* const text = static_cast<const char*>(buf);
+    i64 result = 0;
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND) {
+        result = proc::userns::write_uid_map(target->process->user_ns, *writer_task->process, text, len);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND) {
+        result = proc::userns::write_gid_map(target->process->user_ns, *writer_task->process, text, len);
+    } else {
+        result = proc::userns::write_setgroups(target->process->user_ns, *writer_task->process, text, len);
+    }
+    if (result < 0) {
+        return static_cast<isize>(result);
+    }
+    sync::IrqLockGuard io(file->inode->io_lock);
+    delete static_cast<Snapshot*>(file->priv);
+    file->priv = nullptr;
+    file->offset += len;
+    return static_cast<isize>(len);
+}
+
 const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .read = proc_read,
     .write = nullptr,
     .poll = nullptr,
     .sync = nullptr,
     .close = proc_close,
+};
+
+const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
+    .read = proc_read,
+    .write = proc_write,
+    .poll = nullptr,
+    .sync = nullptr,
+    .close = proc_close,
+    .write_returns_errno = true,
 };
 
 extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
@@ -422,7 +513,14 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     ino->sb = sb;
-    ino->fops = &MINIOS_FS_PROCFS_FILE_OPS;
+    ino->fops = writable_map_kind(kind) ? &MINIOS_FS_PROCFS_WRITABLE_FILE_OPS : &MINIOS_FS_PROCFS_FILE_OPS;
+    if (writable_map_kind(kind)) {
+        auto* const task = resolve_visible_task(pid);
+        if (task && task->process) {
+            ino->uid = task->process->euid;
+            ino->gid = task->process->egid;
+        }
+    }
     ino->fs_priv = reinterpret_cast<void*>(proc_key(kind, pid, aux));
     ino->init_lists();
     return ino;
@@ -587,6 +685,12 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND;
     } else if (strcmp(name, "limits") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND;
+    } else if (strcmp(name, "uid_map") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND;
+    } else if (strcmp(name, "gid_map") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND;
+    } else if (strcmp(name, "setgroups") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_SETGROUPS_KIND;
     } else if (strcmp(name, "fd") != 0) {
         return {};
     } else {
@@ -605,7 +709,7 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"status", "maps", "limits", "fd"};
+    const char* const names[] = {"status", "maps", "limits", "fd", "uid_map", "gid_map", "setgroups"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

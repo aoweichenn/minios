@@ -16,6 +16,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 
@@ -105,6 +106,8 @@ constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_NUMBER = 93;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
+constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
@@ -230,6 +233,59 @@ struct Stat {
 };
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
+u32 namespace_uid(const sched::Process& process, u32 global_id) {
+    return userns::from_kernel_or_overflow(process.user_ns, global_id,
+                                           userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+}
+
+u32 namespace_gid(const sched::Process& process, u32 global_id) {
+    return userns::from_kernel_or_overflow(process.user_ns, global_id,
+                                           userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
+}
+
+u32 stat_uid(const fs::Inode& inode) {
+    const auto* const task = sched::current();
+    if (!task || !task->process) {
+        return inode.uid;
+    }
+    return namespace_uid(*task->process, inode.uid);
+}
+
+u32 stat_gid(const fs::Inode& inode) {
+    const auto* const task = sched::current();
+    if (!task || !task->process) {
+        return inode.gid;
+    }
+    return namespace_gid(*task->process, inode.gid);
+}
+
+bool map_uid_input(const sched::Process& process, u32 inside, u32& global) {
+    return userns::to_kernel(process.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, global);
+}
+
+bool map_gid_input(const sched::Process& process, u32 inside, u32& global) {
+    return userns::to_kernel(process.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, global);
+}
+
+i64 map_chown_ids(const sched::Process& process, u64 uid_arg, u64 gid_arg, u32 current_uid, u32 current_gid, u32& uid,
+                  u32& gid) {
+    uid = current_uid;
+    gid = current_gid;
+    const auto uid_in = static_cast<u32>(uid_arg);
+    const auto gid_in = static_cast<u32>(gid_arg);
+    if (uid_in != UINT32_MAX) {
+        if (!map_uid_input(process, uid_in, uid)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    if (gid_in != UINT32_MAX) {
+        if (!map_gid_input(process, gid_in, gid)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    return 0;
+}
+
 u32 inode_mode(fs::InodeType type) {
     switch (type) {
         case fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE: {
@@ -283,8 +339,8 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.ino = inode->ino;
     data.links = inode->nlink;
     data.mode = inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK);
-    data.uid = inode->uid;
-    data.gid = inode->gid;
+    data.uid = stat_uid(*inode);
+    data.gid = stat_gid(*inode);
     data.size = static_cast<i64>(inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode->size
                                                                                             : fs::file_size(*inode));
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
@@ -849,8 +905,8 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
             data.mask = MINIOS_PROC_LINUX_STATX_BASIC_MASK;
             data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
             data.links = file->inode->nlink;
-            data.uid = file->inode->uid;
-            data.gid = file->inode->gid;
+            data.uid = stat_uid(*file->inode);
+            data.gid = stat_gid(*file->inode);
             data.mode = static_cast<u16>(inode_mode(file->inode->type) |
                                          (file->inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
             data.ino = file->inode->ino;
@@ -883,8 +939,8 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
     data.mask = MINIOS_PROC_LINUX_STATX_BASIC_MASK;
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     data.links = inode->nlink;
-    data.uid = inode->uid;
-    data.gid = inode->gid;
+    data.uid = stat_uid(*inode);
+    data.gid = stat_gid(*inode);
     data.mode = static_cast<u16>(inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
     data.ino = inode->ino;
     const auto size = inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode->size : fs::file_size(*inode);
@@ -897,6 +953,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
 }
 
 bool has_capability(const sched::Process& process, u64 capability);
+bool has_inode_capability(const sched::Process& process, const fs::Inode& inode, u64 capability);
 
 i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_address, u64 flags) {
     if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) {
@@ -919,7 +976,7 @@ i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_a
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (!has_capability(*task.process, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+    if (!has_inode_capability(*task.process, *inode, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
         task.process->fsuid != inode->uid) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -1212,8 +1269,13 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
             if (!file || !file->inode) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
             }
-            const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? file->inode->uid : static_cast<u32>(uid_arg);
-            const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? file->inode->gid : static_cast<u32>(gid_arg);
+            u32 uid = 0;
+            u32 gid = 0;
+            const auto mapped =
+                map_chown_ids(*task.process, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
+            if (mapped) {
+                return mapped;
+            }
             return fs::change_owner(file->inode, uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
@@ -1231,18 +1293,26 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
     if (!inode) {
         return static_cast<i64>(error);
     }
-    const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? inode->uid : static_cast<u32>(uid_arg);
-    const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? inode->gid : static_cast<u32>(gid_arg);
+    u32 uid = 0;
+    u32 gid = 0;
+    const auto mapped = map_chown_ids(*task.process, uid_arg, gid_arg, inode->uid, inode->gid, uid, gid);
+    if (mapped) {
+        return mapped;
+    }
     return fs::change_owner(inode.get(), uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
 }
 
-i64 fchown_call(u64 number, u64 uid_arg, u64 gid_arg) {
+i64 fchown_call(sched::Task& task, u64 number, u64 uid_arg, u64 gid_arg) {
     const auto file = detail::lookup(number);
     if (!file) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
-    const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? file->inode->uid : static_cast<u32>(uid_arg);
-    const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? file->inode->gid : static_cast<u32>(gid_arg);
+    u32 uid = 0;
+    u32 gid = 0;
+    const auto mapped = map_chown_ids(*task.process, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
+    if (mapped) {
+        return mapped;
+    }
     return fs::change_owner(file->inode, uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
 }
 
@@ -1265,6 +1335,20 @@ struct CapabilityUserData {
 
 bool has_capability(const sched::Process& process, u64 capability) {
     return (process.cap_effective & capability) != 0;
+}
+
+bool has_inode_capability(const sched::Process& process, const fs::Inode& inode, u64 capability) {
+    if ((process.cap_effective & capability) == 0) {
+        return false;
+    }
+    if (!process.user_ns) {
+        return true;
+    }
+    u32 mapped = 0;
+    if (!userns::from_kernel(process.user_ns, inode.uid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, mapped)) {
+        return false;
+    }
+    return userns::from_kernel(process.user_ns, inode.gid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped);
 }
 
 void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_euid, u32 old_suid) {
@@ -1381,8 +1465,28 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     return 0;
 }
 
-i64 set_uid_call(sched::Task& task, u32 id) {
+bool map_optional_uid(const sched::Process& process, u32 inside, u32& global) {
+    if (inside == UINT32_MAX) {
+        global = UINT32_MAX;
+        return true;
+    }
+    return map_uid_input(process, inside, global);
+}
+
+bool map_optional_gid(const sched::Process& process, u32 inside, u32& global) {
+    if (inside == UINT32_MAX) {
+        global = UINT32_MAX;
+        return true;
+    }
+    return map_gid_input(process, inside, global);
+}
+
+i64 set_uid_call(sched::Task& task, u32 inside_id) {
     auto& process = *task.process;
+    u32 id = 0;
+    if (!map_uid_input(process, inside_id, id)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
@@ -1404,8 +1508,12 @@ i64 set_uid_call(sched::Task& task, u32 id) {
     return 0;
 }
 
-i64 set_gid_call(sched::Task& task, u32 id) {
+i64 set_gid_call(sched::Task& task, u32 inside_id) {
     auto& process = *task.process;
+    u32 id = 0;
+    if (!map_gid_input(process, inside_id, id)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (id != process.gid && id != process.egid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1425,8 +1533,16 @@ bool valid_id(u32 id, u32 a, u32 b, u32 c) {
     return id == a || id == b || id == c;
 }
 
-i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
+i64 setreuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid) {
     auto& process = *task.process;
+    u32 ruid = 0;
+    u32 euid = 0;
+    if (!map_optional_uid(process, inside_ruid, ruid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_uid(process, inside_euid, euid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
@@ -1450,8 +1566,16 @@ i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
     return 0;
 }
 
-i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
+i64 setregid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid) {
     auto& process = *task.process;
+    u32 rgid = 0;
+    u32 egid = 0;
+    if (!map_optional_gid(process, inside_rgid, rgid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_gid(process, inside_egid, egid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1471,8 +1595,20 @@ i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
     return 0;
 }
 
-i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
+i64 setresuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid, u32 inside_suid) {
     auto& process = *task.process;
+    u32 ruid = 0;
+    u32 euid = 0;
+    u32 suid = 0;
+    if (!map_optional_uid(process, inside_ruid, ruid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_uid(process, inside_euid, euid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_uid(process, inside_suid, suid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_suid = process.suid;
@@ -1501,8 +1637,20 @@ i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
     return 0;
 }
 
-i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
+i64 setresgid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid, u32 inside_sgid) {
     auto& process = *task.process;
+    u32 rgid = 0;
+    u32 egid = 0;
+    u32 sgid = 0;
+    if (!map_optional_gid(process, inside_rgid, rgid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_gid(process, inside_egid, egid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!map_optional_gid(process, inside_sgid, sgid)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1527,42 +1675,52 @@ i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
     return 0;
 }
 
-i64 setfsuid_call(sched::Task& task, u32 id) {
+i64 setfsuid_call(sched::Task& task, u32 inside_id) {
     if (!task.process) {
         return 0;
     }
     auto& process = *task.process;
     const auto old_fsuid = process.fsuid;
+    const auto result = namespace_uid(process, old_fsuid);
+    u32 id = 0;
+    if (!map_uid_input(process, inside_id, id)) {
+        return result;
+    }
     const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID) != 0;
     const auto allowed = id == process.uid || id == process.euid || id == process.suid || id == old_fsuid || capability;
     if (!allowed || id == old_fsuid) {
-        return old_fsuid;
+        return result;
     }
     process.fsuid = id;
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
-        return old_fsuid;
+        return result;
     }
     if (old_fsuid == 0 && id != 0) {
         process.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     } else if (old_fsuid != 0 && id == 0) {
         process.cap_effective |= process.cap_permitted & sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     }
-    return old_fsuid;
+    return result;
 }
 
-i64 setfsgid_call(sched::Task& task, u32 id) {
+i64 setfsgid_call(sched::Task& task, u32 inside_id) {
     if (!task.process) {
         return 0;
     }
     auto& process = *task.process;
     const auto old_fsgid = process.fsgid;
+    const auto result = namespace_gid(process, old_fsgid);
+    u32 id = 0;
+    if (!map_gid_input(process, inside_id, id)) {
+        return result;
+    }
     const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID) != 0;
     const auto allowed = id == process.gid || id == process.egid || id == process.sgid || id == old_fsgid || capability;
     if (!allowed || id == old_fsgid) {
-        return old_fsgid;
+        return result;
     }
     process.fsgid = id;
-    return old_fsgid;
+    return result;
 }
 
 i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
@@ -1579,9 +1737,12 @@ i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
     if (process.group_count == 0) {
         return 0;
     }
+    u32 mapped[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    for (u32 i = 0; i < process.group_count; ++i) {
+        mapped[i] = namespace_gid(process, process.groups[i]);
+    }
     const auto bytes = process.group_count * sizeof(u32);
-    return copy_to_user(list, process.groups, bytes) ? static_cast<i64>(process.group_count)
-                                                     : MINIOS_PROC_LINUX_EFAULT_CODE;
+    return copy_to_user(list, mapped, bytes) ? static_cast<i64>(process.group_count) : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
 i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
@@ -1589,32 +1750,43 @@ i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
     if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
+    if (!userns::setgroups_allowed(process.user_ns)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
     if (size > sched::MINIOS_PROC_CRED_GROUP_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    u32 groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    u32 inside_groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
     if (size) {
         if (list == 0) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        if (!copy_from_user(groups, list, size * sizeof(u32))) {
+        if (!copy_from_user(inside_groups, list, size * sizeof(u32))) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
-    memcpy(process.groups, groups, size * sizeof(u32));
+    u32 global_groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    for (u64 i = 0; i < size; ++i) {
+        if (!map_gid_input(process, inside_groups[i], global_groups[i])) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    memcpy(process.groups, global_groups, size * sizeof(u32));
     process.group_count = static_cast<u32>(size);
     return 0;
 }
 
 i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     const auto& process = *task.process;
-    if (!copy_to_user(r, &process.uid, sizeof(u32))) {
+    const u32 values[3]{namespace_uid(process, process.uid), namespace_uid(process, process.euid),
+                        namespace_uid(process, process.suid)};
+    if (!copy_to_user(r, &values[0], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (!copy_to_user(e, &process.euid, sizeof(u32))) {
+    if (!copy_to_user(e, &values[1], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (!copy_to_user(s, &process.suid, sizeof(u32))) {
+    if (!copy_to_user(s, &values[2], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     return 0;
@@ -1622,15 +1794,52 @@ i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
 
 i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     const auto& process = *task.process;
-    if (!copy_to_user(r, &process.gid, sizeof(u32))) {
+    const u32 values[3]{namespace_gid(process, process.gid), namespace_gid(process, process.egid),
+                        namespace_gid(process, process.sgid)};
+    if (!copy_to_user(r, &values[0], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (!copy_to_user(e, &process.egid, sizeof(u32))) {
+    if (!copy_to_user(e, &values[1], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (!copy_to_user(s, &process.sgid, sizeof(u32))) {
+    if (!copy_to_user(s, &values[2], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
+    return 0;
+}
+
+i64 unshare_call(sched::Task& task, u64 flags) {
+    if (!flags || (flags & ~MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    auto& process = *task.process;
+    if (process.user_ns) {
+        u32 mapped = 0;
+        if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                 mapped)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (!userns::from_kernel(process.user_ns, process.egid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND,
+                                 mapped)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    const auto can_setfcap = (process.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
+    auto* const ns = userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
+    if (!ns) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    userns::put(process.user_ns);
+    process.user_ns = ns;
+    process.securebits = 0;
+    process.cap_inheritable = 0;
+    process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_ambient = 0;
+    process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     return 0;
 }
 
@@ -2177,7 +2386,7 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return chown_call(*task, static_cast<i32>(a), b, c, d, e);
         }
         case MINIOS_PROC_LINUX_FCHOWN_NUMBER: {
-            return fchown_call(a, b, c);
+            return fchown_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_RENAMEAT2_NUMBER: {
             return rename_paths(*task, static_cast<i32>(a), b, static_cast<i32>(c), d, e);
@@ -2316,6 +2525,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             task->clear_child_tid = a;
             return task->visible_pid();
         }
+        case MINIOS_PROC_LINUX_UNSHARE_NUMBER: {
+            return unshare_call(*task, a);
+        }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
             return task->group_leader().visible_pid();
         }
@@ -2362,16 +2574,16 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return umask_call(*task, a);
         }
         case MINIOS_PROC_LINUX_GETUID_NUMBER: {
-            return task->process ? task->process->uid : 0;
+            return task->process ? namespace_uid(*task->process, task->process->uid) : 0;
         }
         case MINIOS_PROC_LINUX_GETEUID_NUMBER: {
-            return task->process ? task->process->euid : 0;
+            return task->process ? namespace_uid(*task->process, task->process->euid) : 0;
         }
         case MINIOS_PROC_LINUX_GETGID_NUMBER: {
-            return task->process ? task->process->gid : 0;
+            return task->process ? namespace_gid(*task->process, task->process->gid) : 0;
         }
         case MINIOS_PROC_LINUX_GETEGID_NUMBER: {
-            return task->process ? task->process->egid : 0;
+            return task->process ? namespace_gid(*task->process, task->process->egid) : 0;
         }
         case MINIOS_PROC_LINUX_BRK_NUMBER: {
             return static_cast<i64>(mm::mm_brk(task->mm, a));

@@ -135,7 +135,7 @@ i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
     return batch.result();
 }
 
-i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes) {
+i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes, bool write_returns_errno) {
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
         bytes = MINIOS_PROC_LINUX_IO_BYTES;
     }
@@ -149,7 +149,7 @@ i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes) {
         }
         const auto sent = writer.write(buf, count);
         if (sent < 0) {
-            const auto error = sent == -1 ? MINIOS_PROC_LINUX_EIO_CODE : sent;
+            const auto error = sent == -1 && !write_returns_errno ? MINIOS_PROC_LINUX_EIO_CODE : sent;
             return written ? static_cast<i64>(written) : error;
         }
         written += static_cast<usize>(sent);
@@ -160,7 +160,7 @@ i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes) {
     return static_cast<i64>(written);
 }
 
-i64 output_vec(fs::FileWriter& writer, vaddr_t list, usize count) {
+i64 output_vec(fs::FileWriter& writer, vaddr_t list, usize count, bool write_returns_errno) {
     if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -176,7 +176,7 @@ i64 output_vec(fs::FileWriter& writer, vaddr_t list, usize count) {
             return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         const auto request = vec.length < remaining ? vec.length : remaining;
-        const auto amount = output_buffer(writer, vec.base, request);
+        const auto amount = output_buffer(writer, vec.base, request, write_returns_errno);
         if (amount < 0) {
             return total ? total : amount;
         }
@@ -375,10 +375,11 @@ i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
         return socket_write(*file, source, count, vectored);
     }
     fs::FileWriter writer(*file);
+    const auto write_returns_errno = file->fops && file->fops->write_returns_errno;
     if (vectored) {
-        return output_vec(writer, source, count);
+        return output_vec(writer, source, count, write_returns_errno);
     }
-    return output_buffer(writer, source, count);
+    return output_buffer(writer, source, count, write_returns_errno);
 }
 
 i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {

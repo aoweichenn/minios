@@ -2,6 +2,10 @@
 #include <abi/limits.hpp>
 #include <sched/task.hpp>
 
+namespace proc::userns {
+struct UserNamespace;
+}
+
 namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
 constexpr u32 MINIOS_PROC_CRED_GROUP_LIMIT = 64;
@@ -152,6 +156,7 @@ struct Process {
     u64 cap_bounding = MINIOS_SCHED_CAPABILITY_FULL_MASK;
     u64 cap_ambient = 0;
     u64 securebits = 0;
+    proc::userns::UserNamespace* user_ns = nullptr;  // 空指针表示初始用户命名空间。
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";

@@ -16,6 +16,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sync/rcu.hpp>
@@ -58,11 +59,22 @@ bool group_matches(const Credentials& credentials, u32 gid) {
     return false;
 }
 
-bool capability_allowed(const Credentials& credentials, u64 capability) {
+bool capability_allowed(const Credentials& credentials, u64 capability, const Inode& inode) {
     if (!credentials.process) {
         return true;
     }
-    return (credentials.process->cap_effective & capability) != 0;
+    if ((credentials.process->cap_effective & capability) == 0) {
+        return false;
+    }
+    const auto* const ns = credentials.process->user_ns;
+    if (!ns) {
+        return true;
+    }
+    u32 mapped = 0;
+    if (!proc::userns::from_kernel(ns, inode.uid, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, mapped)) {
+        return false;
+    }
+    return proc::userns::from_kernel(ns, inode.gid, proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped);
 }
 
 u16 xattr_load_u16(const u8* data) {
@@ -612,10 +624,10 @@ bool acl_permission_allows(const detail::PosixAcl& acl, const Inode& inode, u32 
 }
 
 bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Credentials& credentials) {
-    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_OVERRIDE)) {
+    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_OVERRIDE, inode)) {
         return true;
     }
-    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_READ_SEARCH)) {
+    if (capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_DAC_READ_SEARCH, inode)) {
         if ((permission_mask & MINIOS_FS_PERMISSION_WRITE_MASK) == 0) {
             return true;
         }
@@ -745,7 +757,7 @@ void remove_privileged_mode_bits(Inode* inode) {
         return;
     }
     const auto credentials = current_credentials();
-    const auto keep_setid = capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FSETID);
+    const auto keep_setid = capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FSETID, *inode);
     const auto has_setid = (inode->mode & (MINIOS_FS_PERMISSION_SETUID_MASK | MINIOS_FS_PERMISSION_SETGID_MASK)) != 0;
     if (has_setid && !keep_setid) {
         sync::IrqLockGuard guard(inode->xattr_lock);
@@ -762,14 +774,14 @@ bool xattr_namespace_allows_set(const Inode& inode, const char* name, const Cred
     using namespace detail;
     using enum FileError;
     if (xattr_is_acl_access(name) || xattr_is_acl_default(name)) {
-        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER, inode) &&
             inode.uid != credentials.fsuid) {
             return false;
         }
         return true;
     }
     if (xattr_is_capability(name)) {
-        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SETFCAP)) {
+        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SETFCAP, inode)) {
             return false;
         }
         return inode.type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
@@ -778,7 +790,7 @@ bool xattr_namespace_allows_set(const Inode& inode, const char* name, const Cred
         return true;
     }
     if (xattr_starts_with(name, MINIOS_FS_XATTR_PREFIX_TRUSTED)) {
-        return capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SYS_ADMIN);
+        return capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SYS_ADMIN, inode);
     }
     return false;
 }
@@ -872,7 +884,7 @@ bool change_mode(Inode* inode, u32 mode) {
         return false;
     }
     const auto credentials = current_credentials();
-    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER, *inode) &&
         inode->uid != credentials.fsuid) {
         return false;
     }
@@ -932,7 +944,7 @@ bool change_owner(Inode* inode, u32 uid, u32 gid) {
         return false;
     }
     const auto credentials = current_credentials();
-    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_CHOWN)) {
+    if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_CHOWN, *inode)) {
         if (uid != inode->uid || gid != inode->gid) {
             return false;
         }
@@ -1008,7 +1020,7 @@ i64 get_xattr(Inode& inode, const char* name, void* out, usize capacity) {
             return static_cast<i64>(MINIOS_FS_ERROR_ACCESS_CODE);
         }
     } else if (xattr_starts_with(name, detail::MINIOS_FS_XATTR_PREFIX_TRUSTED)) {
-        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SYS_ADMIN)) {
+        if (!capability_allowed(credentials, sched::MINIOS_SCHED_CAPABILITY_BIT_SYS_ADMIN, inode)) {
             return static_cast<i64>(MINIOS_FS_ERROR_PERMISSION_CODE);
         }
     }

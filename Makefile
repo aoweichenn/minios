@@ -121,6 +121,7 @@ CXX_SRCS := \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container_demo.cpp \
 	kernel/src/proc/container.cpp \
+	kernel/src/proc/userns.cpp \
 	kernel/src/proc/user_access.cpp \
 	kernel/src/proc/file_calls.cpp \
 	kernel/src/proc/system_info.cpp \

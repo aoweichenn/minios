@@ -54,6 +54,29 @@ bool read_text(int fd, const char* expected) {
     return got == static_cast<ssize_t>(length) && memcmp(buffer, expected, length) == 0;
 }
 
+bool write_text_to_path(const char* path, const char* text) {
+    const auto fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto length = strlen(text);
+    const auto written = write(fd, text, length);
+    close(fd);
+    return written == static_cast<ssize_t>(length);
+}
+
+bool write_text_to_path_errno(const char* path, const char* text, int wanted_errno) {
+    const auto fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto length = strlen(text);
+    const auto written = write(fd, text, length);
+    const auto error = errno;
+    close(fd);
+    return written == -1 && error == wanted_errno;
+}
+
 int32_t paths() {
     constexpr char MINIOS_LAB_FS_PATHS_DIR[] = "/tmp/abi/fs-paths";
     const auto made = mkdir(MINIOS_LAB_FS_PATHS_DIR, 0777);
@@ -2796,6 +2819,489 @@ int32_t securebits() {
     return report("securebits-ok\n");
 }
 
+constexpr char MINIOS_LAB_FS_USERNS_OWNED_PATH[] = "/tmp/abi/userns-owned";
+constexpr char MINIOS_LAB_FS_USERNS_OTHER_PATH[] = "/tmp/abi/userns-other";
+constexpr char MINIOS_LAB_FS_USERNS_UNMAPPED_PATH[] = "/tmp/abi/userns-unmapped";
+constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
+    (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
+constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
+
+bool pipe_write_byte(int fd) {
+    const char value = 'x';
+    return write(fd, &value, 1) == 1;
+}
+
+bool pipe_read_byte(int fd) {
+    char value = 0;
+    return read(fd, &value, 1) == 1;
+}
+
+bool parse_map_triples(const char* text, uint64_t* values, size_t line_count) {
+    const char* p = text;
+    for (size_t line = 0; line < line_count; ++line) {
+        for (size_t column = 0; column < 3; ++column) {
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            if (*p < '0' || *p > '9') {
+                return false;
+            }
+            uint64_t value = 0;
+            while (*p >= '0' && *p <= '9') {
+                value = value * 10 + static_cast<uint64_t>(*p - '0');
+                ++p;
+            }
+            values[line * 3 + column] = value;
+        }
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p == '\r') {
+            ++p;
+        }
+        if (*p == '\n') {
+            ++p;
+            continue;
+        }
+        if (*p == '\0' && line + 1 == line_count) {
+            return true;
+        }
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    while (*p == '\n' || *p == '\r') {
+        ++p;
+    }
+    return *p == '\0';
+}
+
+bool map_entry_equals(const uint64_t* triples, uint64_t inside, uint64_t outside, uint64_t count) {
+    if (triples[0] != inside) {
+        return false;
+    }
+    if (triples[1] != outside) {
+        return false;
+    }
+    return triples[2] == count;
+}
+
+bool status_fields_all_equal(const char* text, const char* key, size_t count, uint64_t expected) {
+    char value[256]{};
+    if (!status_line(text, key, value, sizeof(value))) {
+        return false;
+    }
+    uint64_t numbers[4]{};
+    if (!parse_status_numbers(value, numbers, count)) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (numbers[i] != expected) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool status_capability_equals(const char* text, const char* key, uint64_t expected) {
+    char value[256]{};
+    if (!status_line(text, key, value, sizeof(value))) {
+        return false;
+    }
+    uint64_t parsed = 0;
+    return parse_status_hex(value, parsed) && parsed == expected;
+}
+
+int32_t userns_mapped_child(int ready_fd, int go_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != 0) {
+        return 1;
+    }
+    if (getuid() != static_cast<uid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 2;
+    }
+    if (geteuid() != static_cast<uid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 2;
+    }
+    if (getgid() != static_cast<gid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 2;
+    }
+    if (getegid() != static_cast<gid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 2;
+    }
+    char buffer[2048]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/status", buffer, sizeof(buffer), length)) {
+        return 3;
+    }
+    if (!status_fields_all_equal(buffer, "Uid:", 4, MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 4;
+    }
+    if (!status_capability_equals(buffer, "CapEff:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 5;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 6;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 7;
+    }
+    if (getuid() != 1000 || geteuid() != 1000) {
+        return 8;
+    }
+    if (getgid() != 1000 || getegid() != 1000) {
+        return 8;
+    }
+    uint32_t ids[3]{};
+    if (getresuid(&ids[0], &ids[1], &ids[2]) != 0) {
+        return 9;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (ids[i] != 1000) {
+            return 9;
+        }
+    }
+    if (getresgid(&ids[0], &ids[1], &ids[2]) != 0) {
+        return 10;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (ids[i] != 1000) {
+            return 10;
+        }
+    }
+    if (!read_status_text("/proc/self/status", buffer, sizeof(buffer), length)) {
+        return 11;
+    }
+    if (!status_fields_all_equal(buffer, "Uid:", 4, 1000)) {
+        return 12;
+    }
+    if (!status_fields_all_equal(buffer, "Gid:", 4, 1000)) {
+        return 12;
+    }
+    if (!status_capability_equals(buffer, "CapPrm:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 13;
+    }
+    if (!status_capability_equals(buffer, "CapEff:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 13;
+    }
+    if (!status_capability_equals(buffer, "CapBnd:", MINIOS_LAB_FS_USERNS_CAP_FULL)) {
+        return 13;
+    }
+    char map_path[64]{};
+    if (!format_pid_subpath(map_path, sizeof(map_path), static_cast<uint32_t>(getpid()), "/uid_map")) {
+        return 14;
+    }
+    if (!read_status_text(map_path, buffer, sizeof(buffer), length)) {
+        return 15;
+    }
+    uint64_t triples[6]{};
+    if (!parse_map_triples(buffer, triples, 2)) {
+        return 16;
+    }
+    if (!map_entry_equals(triples, 1000, 0, 1)) {
+        return 17;
+    }
+    if (!map_entry_equals(triples + 3, 2000, 1, 1)) {
+        return 17;
+    }
+    if (!read_status_text("/proc/self/gid_map", buffer, sizeof(buffer), length)) {
+        return 18;
+    }
+    if (!parse_map_triples(buffer, triples, 2)) {
+        return 19;
+    }
+    if (!map_entry_equals(triples, 1000, 0, 1)) {
+        return 20;
+    }
+    if (!map_entry_equals(triples + 3, 2000, 1, 1)) {
+        return 20;
+    }
+    if (!read_status_text("/proc/self/setgroups", buffer, sizeof(buffer), length)) {
+        return 21;
+    }
+    if (strncmp(buffer, "allow", 5) != 0) {
+        return 22;
+    }
+    struct stat info{};
+    if (stat(MINIOS_LAB_FS_USERNS_OWNED_PATH, &info) != 0) {
+        return 23;
+    }
+    if (info.st_uid != 1000 || info.st_gid != 1000) {
+        return 24;
+    }
+    auto fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (fd < 0) {
+        return 25;
+    }
+    close(fd);
+    if (stat(MINIOS_LAB_FS_USERNS_OTHER_PATH, &info) != 0) {
+        return 26;
+    }
+    if (info.st_uid != 2000 || info.st_gid != 2000) {
+        return 27;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_OTHER_PATH, O_RDONLY);
+    if (fd < 0) {
+        return 28;
+    }
+    close(fd);
+    if (stat(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH, &info) != 0) {
+        return 29;
+    }
+    if (info.st_uid != MINIOS_LAB_FS_USERNS_OVERFLOW_ID) {
+        return 30;
+    }
+    if (info.st_gid != MINIOS_LAB_FS_USERNS_OVERFLOW_ID) {
+        return 30;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH, O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+        return 31;
+    }
+    if (errno != EACCES) {
+        return 32;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_CREATED_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 33;
+    }
+    if (!write_text(fd, "mapped")) {
+        close(fd);
+        return 34;
+    }
+    close(fd);
+    if (stat(MINIOS_LAB_FS_USERNS_CREATED_PATH, &info) != 0) {
+        return 35;
+    }
+    if (info.st_uid != 1000 || info.st_gid != 1000) {
+        return 36;
+    }
+    if (chown(MINIOS_LAB_FS_USERNS_CREATED_PATH, 2000, 1000) != 0) {
+        return 37;
+    }
+    if (stat(MINIOS_LAB_FS_USERNS_CREATED_PATH, &info) != 0) {
+        return 38;
+    }
+    if (info.st_uid != 2000 || info.st_gid != 1000) {
+        return 39;
+    }
+    if (chown(MINIOS_LAB_FS_USERNS_CREATED_PATH, 3000, 1000) != -1 || errno != EINVAL) {
+        return 40;
+    }
+    if (!write_text_to_path_errno("/proc/self/uid_map", "0 0 1\n", EPERM)) {
+        return 41;
+    }
+    gid_t group = 2000;
+    if (setgroups(1, &group) != 0) {
+        return 42;
+    }
+    gid_t listed{};
+    if (getgroups(1, &listed) != 1) {
+        return 43;
+    }
+    if (listed != group) {
+        return 44;
+    }
+    if (setresuid(2000, 2000, 2000) != 0) {
+        return 45;
+    }
+    if (getuid() != 2000 || geteuid() != 2000) {
+        return 46;
+    }
+    if (getresuid(&ids[0], &ids[1], &ids[2]) != 0) {
+        return 47;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (ids[i] != 2000) {
+            return 48;
+        }
+    }
+    return 0;
+}
+
+int32_t userns_self_child() {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != 0) {
+        return 1;
+    }
+    if (getuid() != static_cast<uid_t>(MINIOS_LAB_FS_USERNS_OVERFLOW_ID)) {
+        return 2;
+    }
+    if (!write_text_to_path("/proc/self/uid_map", "0 0 1\n")) {
+        return 3;
+    }
+    if (getuid() != 0 || geteuid() != 0) {
+        return 4;
+    }
+    if (!write_text_to_path("/proc/self/setgroups", "deny\n")) {
+        return 5;
+    }
+    if (!write_text_to_path("/proc/self/gid_map", "0 0 1\n")) {
+        return 6;
+    }
+    if (getgid() != 0 || getegid() != 0) {
+        return 7;
+    }
+    gid_t group = 0;
+    if (setgroups(1, &group) != -1 || errno != EPERM) {
+        return 8;
+    }
+    if (!write_text_to_path_errno("/proc/self/setgroups", "allow\n", EPERM)) {
+        return 9;
+    }
+    char buffer[2048]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/uid_map", buffer, sizeof(buffer), length)) {
+        return 10;
+    }
+    uint64_t triples[3]{};
+    if (!parse_map_triples(buffer, triples, 1)) {
+        return 11;
+    }
+    if (!map_entry_equals(triples, 0, 0, 1)) {
+        return 12;
+    }
+    if (!read_status_text("/proc/self/setgroups", buffer, sizeof(buffer), length)) {
+        return 13;
+    }
+    if (strncmp(buffer, "deny", 4) != 0) {
+        return 14;
+    }
+    return 0;
+}
+
+int32_t userns() {
+    unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_CREATED_PATH);
+    auto fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_CREAT | O_RDWR | O_TRUNC, 0640);
+    if (fd < 0) {
+        return 1;
+    }
+    if (!write_text(fd, "owned")) {
+        close(fd);
+        return 2;
+    }
+    close(fd);
+    if (chown(MINIOS_LAB_FS_USERNS_OWNED_PATH, 0, 0) != 0) {
+        return 3;
+    }
+    if (chmod(MINIOS_LAB_FS_USERNS_OWNED_PATH, 0640) != 0) {
+        return 4;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_OTHER_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 5;
+    }
+    close(fd);
+    if (chown(MINIOS_LAB_FS_USERNS_OTHER_PATH, 1, 1) != 0) {
+        return 6;
+    }
+    if (chmod(MINIOS_LAB_FS_USERNS_OTHER_PATH, 0000) != 0) {
+        return 7;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 10;
+    }
+    close(fd);
+    if (chown(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH, 2, 2) != 0) {
+        return 11;
+    }
+    if (chmod(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH, 0000) != 0) {
+        return 12;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 8;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 9;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(userns_mapped_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    int32_t result = 0;
+    if (!pipe_read_byte(ready[0])) {
+        result = 20;
+    }
+    if (!result) {
+        char uid_path[64]{};
+        char gid_path[64]{};
+        if (!format_pid_subpath(uid_path, sizeof(uid_path), static_cast<uint32_t>(child), "/uid_map")) {
+            result = 21;
+        } else if (!format_pid_subpath(gid_path, sizeof(gid_path), static_cast<uint32_t>(child), "/gid_map")) {
+            result = 21;
+        } else if (!write_text_to_path(uid_path, "1000 0 1\n2000 1 1\n")) {
+            result = 22;
+        } else if (!write_text_to_path_errno(uid_path, "0 0 1\n", EPERM)) {
+            result = 23;
+        } else if (!write_text_to_path(gid_path, "1000 0 1\n2000 1 1\n")) {
+            result = 24;
+        } else if (!write_text_to_path_errno(gid_path, "0 0 1\n", EPERM)) {
+            result = 25;
+        }
+    }
+    if (!result) {
+        if (!pipe_write_byte(go[1])) {
+            result = 26;
+        }
+    }
+    close(ready[0]);
+    close(go[1]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 27;
+    }
+    if (!result) {
+        if (!WIFEXITED(status)) {
+            result = 28;
+        } else if (WEXITSTATUS(status) != 0) {
+            result = 100 + WEXITSTATUS(status);
+        }
+    }
+    if (!result) {
+        struct stat info{};
+        if (stat(MINIOS_LAB_FS_USERNS_CREATED_PATH, &info) != 0) {
+            result = 29;
+        } else if (info.st_uid != 1 || info.st_gid != 0) {
+            result = 30;
+        }
+    }
+    const auto self_child = fork();
+    if (self_child < 0) {
+        result = result ? result : 31;
+    } else if (!self_child) {
+        _exit(userns_self_child());
+    } else {
+        int32_t self_status = 0;
+        if (waitpid(self_child, &self_status, 0) != self_child) {
+            result = result ? result : 32;
+        } else if (!WIFEXITED(self_status)) {
+            result = result ? result : 33;
+        } else if (WEXITSTATUS(self_status) != 0) {
+            result = result ? result : 200 + WEXITSTATUS(self_status);
+        }
+    }
+    unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_UNMAPPED_PATH);
+    unlink(MINIOS_LAB_FS_USERNS_CREATED_PATH);
+    if (result) {
+        return result;
+    }
+    return report("userns-ok\n");
+}
+
 }  // namespace
 
 int32_t run(int32_t argc, char** argv) {
@@ -2834,6 +3340,9 @@ int32_t run(int32_t argc, char** argv) {
     }
     if (!strcmp(argv[1], "securebits")) {
         return securebits();
+    }
+    if (!strcmp(argv[1], "userns")) {
+        return userns();
     }
     return -1;
 }

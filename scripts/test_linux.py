@@ -33,6 +33,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("filecaps", "/musl filecaps", "filecaps-ok", 0),
     ("procinfo", "/musl procinfo", "procinfo-ok", 0),
     ("securebits", "/musl securebits", "securebits-ok", 0),
+    ("userns", "/musl userns", "userns-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
     ("compile", "/musl compile", "guest-c-ok\ncompile-ok", 0),
     ("tty", "/musl tty", "tty-ok", 0),

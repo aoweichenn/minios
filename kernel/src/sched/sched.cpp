@@ -20,6 +20,7 @@
 #include <proc/detail/linux_lock.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
+#include <proc/userns.hpp>
 #include <sched/detail/fair_queue.hpp>
 #include <sched/detail/registry.hpp>
 #include <sched/sched.hpp>
@@ -881,6 +882,10 @@ static bool publish_child(Task* child) {
                 process.cap_bounding = parent->cap_bounding;
                 process.cap_ambient = parent->cap_ambient;
                 process.securebits = parent->securebits;
+                process.user_ns = parent->user_ns;
+                if (process.user_ns) {
+                    proc::userns::get(process.user_ns);
+                }
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
@@ -1232,6 +1237,9 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
 
 void detail::reap_child(Task* target) {
     delete target->signals;
+    if (target->process) {
+        proc::userns::put(target->process->user_ns);
+    }
     delete target->process;
     fs::close(target->command_output);
     delete target->fd_table;

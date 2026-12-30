@@ -809,8 +809,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_VERSION_KIND) {
         total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, "Linux version 6.12.0-minios (riscv64)\n");
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FILESYSTEMS_KIND) {
-        total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
-                               "nodev\ttmpfs\nnodev\tproc\nnodev\tdevfs\nnodev\toverlayfs\nnodev\tcowfs\n\text4\n");
+        total = lib::ksnprintf(
+            tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
+            "nodev\ttmpfs\nnodev\tproc\nnodev\tdevfs\nnodev\toverlayfs\nnodev\tcowfs\nnodev\tcgroup2\n\text4\n");
     }
 
     // ksnprintf 的容量包含末尾零，read 只返回正文。

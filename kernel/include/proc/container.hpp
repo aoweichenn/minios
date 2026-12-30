@@ -1,6 +1,7 @@
 #pragma once
 
 #include <lib/atomic.hpp>
+#include <lib/list.hpp>
 #include <lib/types.hpp>
 #include <sync/spinlock.hpp>
 
@@ -46,6 +47,8 @@ constexpr u64 MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND = 1'000'000'000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS = 1ULL << 62;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_CHARS = 64;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_BYTES = MINIOS_PROC_CONTAINER_UTS_NAME_CHARS + 1;
+constexpr usize MINIOS_PROC_CONTAINER_CGROUP_NAME_BYTES = 32;
+constexpr usize MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT = 16;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
@@ -99,7 +102,13 @@ struct MountNamespace {
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
-    char name[32]{};
+    char name[MINIOS_PROC_CONTAINER_CGROUP_NAME_BYTES]{};
+    Cgroup* parent = nullptr;
+    lib::ListHead child_link{};
+    lib::ListHead children{};
+    u64 id = 0;
+    bool hierarchy_ref = false;
+    u32 subtree_controls = 0;
     sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
@@ -236,6 +245,21 @@ void put_cgroup_namespace(CgroupNamespace* ns);
 u64 cgroup_namespace_id(const CgroupNamespace* ns);
 CgroupNamespace* task_cgroup_namespace(const sched::Task* task);
 usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity);
+// 增加一个组引用；根组不需要引用计数。
+void get_cgroup(Cgroup* group);
+// 返回子组并持有一个调用者引用（释放用 destroy_cgroup）；未找到返回空。
+Cgroup* cgroup_lookup_child(Cgroup* parent, const char* name);
+// 创建层级子组；成功后层级持有基础引用，同时返回一个调用者引用。
+Cgroup* cgroup_create_child(Cgroup* parent, const char* name);
+// 删除空且无任务的子组并释放层级基础引用。
+bool cgroup_remove_child(Cgroup* parent, const char* name);
+using CgroupChildVisitor = void (*)(void* context, const char* name, u64 id);
+usize visit_cgroup_children(const Cgroup* parent, usize skip, usize limit, CgroupChildVisitor visitor, void* context);
+// 返回从 root 到 group 的相对路径（以 '/' 开头）；group 不在 root 子树返回 0。
+usize format_cgroup_relative_path(const Cgroup* root, const Cgroup* group, char* out, usize capacity);
+const lib::Atomic<u64>* cgroup_hierarchy_version();
+// 把当前任务 PID 命名空间内的 pid 移入 target；threads_only=false 移动整个进程。
+bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
 
 }  // namespace container
 }  // namespace proc

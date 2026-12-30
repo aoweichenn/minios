@@ -1600,6 +1600,9 @@ i64 remove_xattr(Inode* inode, const char* name) {
 
 u64 Superblock::lookup_version() const {
     auto version = this->namespace_version.load();
+    if (this->external_version) {
+        version += this->external_version->load();
+    }
     // 任一层发布名字或切换快照后，旧的正、负目录项都必须重查。
     const Superblock* layers[]{this->lower, this->upper == this->lower ? nullptr : this->upper};
     for (const auto* layer : layers) {
@@ -3554,6 +3557,7 @@ FileError move_mount(const char* source, const char* target, u64 flags) {
 
 constexpr char MINIOS_FS_MOUNT_TMPFS_TYPE[] = "tmpfs";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_TYPE[] = "overlay";
+constexpr char MINIOS_FS_MOUNT_CGROUP2_TYPE[] = "cgroup2";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY[] = "lowerdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY[] = "upperdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_WORK_KEY[] = "workdir";
@@ -3567,8 +3571,12 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     if (fs_type && fs_type[0]) {
-        if (strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0 && strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
-            return MINIOS_FS_ERROR_INVALID_CODE;
+        if (strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0) {
+            if (strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
+                if (strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) != 0) {
+                    return MINIOS_FS_ERROR_INVALID_CODE;
+                }
+            }
         }
     }
     PathWrite paths;
@@ -3858,6 +3866,41 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     return mount_attach_superblock(target_path, mp, sb, stored_flags);
 }
 
+FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
+    using enum FileError;
+    (void)data;
+    const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
+    const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
+    if ((flags & ~allowed) != 0) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    PathWrite paths;
+    PathText target_path;
+    DentryRef mp;
+    auto resolved = resolve_new_mount_target(target, target_path, mp);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    auto* const task = sched::current();
+    if (!task || !task->process) {
+        return MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    auto* const cgroup_ns = proc::container::task_cgroup_namespace(task);
+    const auto* const cgroup_owner = cgroup_ns ? cgroup_ns->user_ns : nullptr;
+    const auto allowed_mount =
+        proc::userns::capable(*task->process, cgroup_owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!allowed_mount) {
+        return MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    auto* const view_root = cgroup_ns && cgroup_ns->root ? cgroup_ns->root : proc::container::root_cgroup();
+    auto* const owner = task->process->user_ns;
+    auto* const sb = create_cgroupfs(view_root, owner);
+    if (!sb) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    return mount_attach_superblock(target_path, mp, sb, stored_flags);
+}
+
 struct CwdMountSearch {
     const MountTable* table = nullptr;
     const char* target = nullptr;
@@ -4030,6 +4073,9 @@ FileError mount_filesystem(const char* source, const char* target, const char* f
     }
     if (fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) == 0) {
         return mount_new_overlay(target, flags, data);
+    }
+    if (fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) {
+        return mount_new_cgroupfs(target, flags, data);
     }
     return mount_new_tmpfs(target, fs_type, flags, data);
 }

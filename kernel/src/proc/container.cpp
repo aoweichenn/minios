@@ -147,6 +147,8 @@ Cgroup g_root_cgroup{};
 CgroupNamespace g_root_cgroup_namespace{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
+lib::Atomic<u64> g_cgroup_hierarchy_version{1};
+lib::Atomic<u64> g_next_cgroup_id{2};
 
 }  // namespace
 
@@ -188,6 +190,11 @@ void init() {
     g_root_time_ns.boottime_offset_ns = 0;
     g_root_time_ns.sealed = false;
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
+    g_root_cgroup.parent = nullptr;
+    g_root_cgroup.child_link.init();
+    g_root_cgroup.children.init();
+    g_root_cgroup.id = 1;
+    g_root_cgroup.hierarchy_ref = false;
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
     strncpy(g_root_cgroup_namespace.name, "root", sizeof(g_root_cgroup_namespace.name) - 1);
@@ -776,24 +783,247 @@ Cgroup* root_cgroup() {
     return &g_root_cgroup;
 }
 
-Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
-    auto* cg = new Cgroup();
+void get_cgroup(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    group->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+const lib::Atomic<u64>* cgroup_hierarchy_version() {
+    return &g_cgroup_hierarchy_version;
+}
+
+namespace {
+bool valid_cgroup_name(const char* name) {
+    if (!name || !name[0]) {
+        return false;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return false;
+    }
+    for (const char* cursor = name; *cursor; ++cursor) {
+        if (*cursor == '/') {
+            return false;
+        }
+    }
+    const auto length = strlen(name);
+    return length < MINIOS_PROC_CONTAINER_CGROUP_NAME_BYTES;
+}
+
+Cgroup* find_cgroup_child_locked(const Cgroup* parent, const char* name) {
+    if (!parent || !name) {
+        return nullptr;
+    }
+    for (auto* link = parent->children.next; link != &parent->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        if (strcmp(child->name, name) == 0) {
+            return child;
+        }
+    }
+    return nullptr;
+}
+
+void unregister_cgroup_locked(Cgroup* group) {
+    for (usize i = 1; i < g_num_cgroups; ++i) {
+        if (g_cgroups[i] == group) {
+            g_cgroups[i] = g_cgroups[--g_num_cgroups];
+            g_cgroups[g_num_cgroups] = nullptr;
+            return;
+        }
+    }
+}
+
+Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks, Cgroup* parent, bool hierarchy_ref) {
+    auto* const cg = new Cgroup();
     if (!cg) {
         return nullptr;
     }
-    strncpy(cg->name, name ? name : "cg", sizeof(cg->name) - 1);
+    strncpy(cg->name, name, sizeof(cg->name) - 1);
+    cg->parent = parent;
+    cg->child_link.init();
+    cg->children.init();
+    cg->id = g_next_cgroup_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    cg->hierarchy_ref = hierarchy_ref;
     cg->memory_max_pages = mem_max_pages;
     cg->cpu_quota_ticks = cpu_quota_ticks;
+    return cg;
+}
+}  // namespace
 
+Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
+    const auto* const resolved_name = name ? name : "cg";
+    if (!valid_cgroup_name(resolved_name)) {
+        return nullptr;
+    }
+    auto* const cg = allocate_cgroup(resolved_name, mem_max_pages, cpu_quota_ticks, &g_root_cgroup, false);
+    if (!cg) {
+        return nullptr;
+    }
     {
         sync::IrqLockGuard guard(g_ct_lock);
-        if (g_num_cgroups < MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
-            g_cgroups[g_num_cgroups++] = cg;
-            return cg;
+        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
+            delete cg;
+            return nullptr;
+        }
+        if (find_cgroup_child_locked(&g_root_cgroup, resolved_name)) {
+            delete cg;
+            return nullptr;
+        }
+        g_root_cgroup.children.push_back(&cg->child_link);
+        g_cgroups[g_num_cgroups++] = cg;
+        g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    return cg;
+}
+
+Cgroup* cgroup_lookup_child(Cgroup* parent, const char* name) {
+    if (!parent || !name) {
+        return nullptr;
+    }
+    sync::IrqLockGuard guard(g_ct_lock);
+    auto* const child = find_cgroup_child_locked(parent, name);
+    if (!child) {
+        return nullptr;
+    }
+    get_cgroup(child);
+    return child;
+}
+
+Cgroup* cgroup_create_child(Cgroup* parent, const char* name) {
+    if (!parent || !valid_cgroup_name(name)) {
+        return nullptr;
+    }
+    auto* const cg = allocate_cgroup(name, 0, 0, parent, true);
+    if (!cg) {
+        return nullptr;
+    }
+    {
+        sync::IrqLockGuard guard(g_ct_lock);
+        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
+            delete cg;
+            return nullptr;
+        }
+        if (find_cgroup_child_locked(parent, name)) {
+            delete cg;
+            return nullptr;
+        }
+        parent->children.push_back(&cg->child_link);
+        g_cgroups[g_num_cgroups++] = cg;
+        get_cgroup(cg);
+        g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    return cg;
+}
+
+bool cgroup_remove_child(Cgroup* parent, const char* name) {
+    if (!parent || !name) {
+        return false;
+    }
+    Cgroup* child = nullptr;
+    bool had_hierarchy_ref = false;
+    {
+        sync::IrqLockGuard guard(g_ct_lock);
+        child = find_cgroup_child_locked(parent, name);
+        if (!child) {
+            return false;
+        }
+        if (!child->children.empty()) {
+            return false;
+        }
+        {
+            sync::IrqLockGuard group_guard(child->lock);
+            if (child->nr_tasks != 0) {
+                return false;
+            }
+        }
+        had_hierarchy_ref = child->hierarchy_ref;
+        child->hierarchy_ref = false;
+        child->child_link.unlink();
+        child->parent = nullptr;
+        unregister_cgroup_locked(child);
+        g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    if (had_hierarchy_ref) {
+        destroy_cgroup(child);
+    }
+    return true;
+}
+
+usize visit_cgroup_children(const Cgroup* parent, usize skip, usize limit, CgroupChildVisitor visitor, void* context) {
+    if (!parent) {
+        return 0;
+    }
+    if (!limit) {
+        return 0;
+    }
+    if (!visitor) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(g_ct_lock);
+    usize visited = 0;
+    for (auto* link = parent->children.next; link != &parent->children && visited < limit; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        if (skip) {
+            --skip;
+            continue;
+        }
+        visitor(context, child->name, child->id);
+        ++visited;
+    }
+    return visited;
+}
+
+usize format_cgroup_relative_path(const Cgroup* root, const Cgroup* group, char* out, usize capacity) {
+    if (!root) {
+        return 0;
+    }
+    if (!group) {
+        return 0;
+    }
+    if (!out) {
+        return 0;
+    }
+    if (!capacity) {
+        return 0;
+    }
+    const char* parts[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
+    usize depth = 0;
+    {
+        sync::IrqLockGuard guard(g_ct_lock);
+        const Cgroup* cursor = group;
+        while (cursor && cursor != root) {
+            if (depth == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+                return 0;
+            }
+            parts[depth++] = cursor->name;
+            cursor = cursor->parent;
+        }
+        if (cursor != root) {
+            return 0;
         }
     }
-    delete cg;
-    return nullptr;
+    if (!depth) {
+        if (capacity < 2) {
+            return 0;
+        }
+        out[0] = '/';
+        out[1] = '\0';
+        return 1;
+    }
+    usize length = 0;
+    for (usize i = depth; i > 0; --i) {
+        const auto* const part = parts[i - 1];
+        const auto part_length = strlen(part);
+        if (length + 1 + part_length + 1 > capacity) {
+            return 0;
+        }
+        out[length++] = '/';
+        memcpy(out + length, part, part_length);
+        length += part_length;
+    }
+    out[length] = '\0';
+    return length;
 }
 
 void put_pid_ns(PidNamespace* ns) {
@@ -1104,19 +1334,18 @@ void destroy_cgroup(Cgroup* group) {
     if (!group || group == &g_root_cgroup) {
         return;
     }
-    const auto refs = group->refs.fetch_sub(1);
+    const auto refs = group->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     if (refs != 1) {
         return;
     }
     {
         sync::IrqLockGuard guard(g_ct_lock);
-        for (usize i = 1; i < g_num_cgroups; ++i) {
-            if (g_cgroups[i] == group) {
-                g_cgroups[i] = g_cgroups[--g_num_cgroups];
-                g_cgroups[g_num_cgroups] = nullptr;
-                break;
-            }
+        if (group->parent) {
+            group->child_link.unlink();
+            group->parent = nullptr;
         }
+        unregister_cgroup_locked(group);
+        g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
     // 组本身可能由父组付费。释放它可以递归销毁父组，必须先退出注册表锁。
     delete group;
@@ -1182,15 +1411,129 @@ CgroupNamespace* task_cgroup_namespace(const sched::Task* task) {
     return &g_root_cgroup_namespace;
 }
 
+namespace {
+struct CgroupMoveSearch {
+    const sched::Task* caller = nullptr;
+    u32 pid = 0;
+    sched::Task* anchor = nullptr;
+    sched::Process* process = nullptr;
+};
+
+void find_cgroup_move_task(sched::Task* task, void* raw) {
+    auto& search = *static_cast<CgroupMoveSearch*>(raw);
+    if (search.anchor) {
+        return;
+    }
+    if (!task) {
+        return;
+    }
+    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return;
+    }
+    if (pid_in_namespace(*task, search.caller ? search.caller->pid_ns : nullptr) == search.pid) {
+        search.anchor = task;
+        search.process = task->process;
+    }
+}
+
+void move_one_task_to_cgroup(sched::Task& task, Cgroup* target) {
+    auto* const old = task.cgroup ? task.cgroup : &g_root_cgroup;
+    if (old == target) {
+        return;
+    }
+    if (target != &g_root_cgroup) {
+        get_cgroup(target);
+        sync::IrqLockGuard guard(target->lock);
+        ++target->nr_tasks;
+    }
+    if (task.cgroup) {
+        {
+            sync::IrqLockGuard guard(task.cgroup->lock);
+            if (task.cgroup->nr_tasks) {
+                --task.cgroup->nr_tasks;
+            }
+        }
+        auto* const previous = task.cgroup;
+        task.cgroup = target == &g_root_cgroup ? nullptr : target;
+        task.allocation_group = task.cgroup;
+        destroy_cgroup(previous);
+        return;
+    }
+    task.cgroup = target == &g_root_cgroup ? nullptr : target;
+    task.allocation_group = task.cgroup;
+}
+
+struct CgroupMoveApply {
+    sched::Task* anchor = nullptr;
+    sched::Process* process = nullptr;
+    Cgroup* target = nullptr;
+    bool threads_only = false;
+    bool moved = false;
+};
+
+void apply_cgroup_move(sched::Task* task, void* raw) {
+    auto& apply = *static_cast<CgroupMoveApply*>(raw);
+    if (!task || task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return;
+    }
+    if (apply.threads_only) {
+        if (task != apply.anchor) {
+            return;
+        }
+    } else if (apply.process) {
+        if (task->process != apply.process) {
+            return;
+        }
+    } else if (task != apply.anchor) {
+        return;
+    }
+    move_one_task_to_cgroup(*task, apply.target);
+    apply.moved = true;
+}
+
+bool is_valid_cgroup_move_target(Cgroup* target) {
+    if (!target) {
+        return false;
+    }
+    if (target == &g_root_cgroup) {
+        return true;
+    }
+    // 目标需要仍在层级中，父链可到达根。
+    const auto* cursor = target;
+    usize depth = 0;
+    while (cursor && cursor != &g_root_cgroup) {
+        if (depth++ == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+            return false;
+        }
+        cursor = cursor->parent;
+    }
+    return cursor == &g_root_cgroup;
+}
+}  // namespace
+
+bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
+    if (!pid || !is_valid_cgroup_move_target(target)) {
+        return false;
+    }
+    CgroupMoveSearch search{&caller, pid, nullptr, nullptr};
+    sched::for_each_task(find_cgroup_move_task, &search);
+    if (!search.anchor) {
+        return false;
+    }
+    CgroupMoveApply apply{search.anchor, search.process, target, threads_only, false};
+    sched::for_each_task(apply_cgroup_move, &apply);
+    return apply.moved;
+}
+
 usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity) {
     auto* const ns = task_cgroup_namespace(task);
     auto* const root = ns && ns->root ? ns->root : &g_root_cgroup;
     auto* const group = task && task->cgroup ? task->cgroup : &g_root_cgroup;
-    if (group == root) {
+    char relative[512]{};
+    if (!format_cgroup_relative_path(root, group, relative, sizeof(relative))) {
         return lib::ksnprintf(out, capacity, "0::/\n");
     }
-    const auto* const name = group->name[0] ? group->name : "cgroup";
-    return lib::ksnprintf(out, capacity, "0::/%s\n", name);
+    return lib::ksnprintf(out, capacity, "0::%s\n", relative);
 }
 
 usize format_proc_cgroups(char* buf, usize cap) {

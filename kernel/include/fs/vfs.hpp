@@ -25,6 +25,7 @@ struct IpcNamespace;
 struct NetworkNamespace;
 struct TimeNamespace;
 struct CgroupNamespace;
+struct Cgroup;
 }  // namespace proc
 
 namespace fs {
@@ -242,6 +243,7 @@ struct Superblock {
     lib::Atomic<u64> name_changes{0};
     const Superblock* lower = nullptr;
     const Superblock* upper = nullptr;
+    const lib::Atomic<u64>* external_version = nullptr;
     [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
     void* fs_priv = nullptr;
@@ -628,6 +630,8 @@ Superblock* create_minifs(bool format_if_needed = true);
 // 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr,
                              proc::userns::UserNamespace* owner = nullptr);
+// 创建以 root 为视图根的 cgroup2 挂载 superblock；调用者持有挂载表引用。
+Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner = nullptr);
 
 using MiniFsStats = abi::UserMiniFsStats;
 bool get_minifs_stats(MiniFsStats& out);

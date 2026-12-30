@@ -3692,6 +3692,13 @@ struct PtraceIovec {
 };
 static_assert(sizeof(PtraceIovec) == 2 * sizeof(u64));
 
+struct PtracePeeksiginfoArgs {
+    u64 offset;
+    u32 flags;
+    i32 nr;
+};
+static_assert(sizeof(PtracePeeksiginfoArgs) == 16);
+
 i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
     if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3829,6 +3836,89 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         return 0;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETSIGINFO) {
+        sched::SignalInfo info{};
+        const auto result = sched::ptrace_get_siginfo(task, pid, info);
+        if (result < 0) {
+            return result;
+        }
+        if (!copy_to_user(data, &info, sizeof(info))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETSIGINFO) {
+        sched::SignalInfo info{};
+        if (!copy_from_user(&info, data, sizeof(info))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return sched::ptrace_set_siginfo(task, pid, info);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_PEEKSIGINFO) {
+        PtracePeeksiginfoArgs arguments{};
+        if (!copy_from_user(&arguments, address, sizeof(arguments))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if ((arguments.flags & ~proc::ptrace::MINIOS_PROC_PTRACE_PEEKSIGINFO_FLAG_SHARED) != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (arguments.nr < 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        const auto shared = (arguments.flags & proc::ptrace::MINIOS_PROC_PTRACE_PEEKSIGINFO_FLAG_SHARED) != 0;
+        if (arguments.nr == 0) {
+            sched::SignalInfo ignored{};
+            bool found = false;
+            const auto result = sched::ptrace_peek_siginfo(task, pid, shared, arguments.offset, ignored, found);
+            return result < 0 ? result : 0;
+        }
+        i32 written = 0;
+        for (i32 i = 0; i < arguments.nr; ++i) {
+            sched::SignalInfo info{};
+            bool found = false;
+            const auto offset = arguments.offset + static_cast<u64>(i);
+            const auto result = sched::ptrace_peek_siginfo(task, pid, shared, offset, info, found);
+            if (result < 0) {
+                return written > 0 ? written : result;
+            }
+            if (!found) {
+                break;
+            }
+            const auto slot = static_cast<u64>(i) * static_cast<u64>(sizeof(info));
+            if (slot > UINT64_MAX - data) {
+                return written > 0 ? written : MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            if (!copy_to_user(data + slot, &info, sizeof(info))) {
+                return written > 0 ? written : MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            ++written;
+        }
+        return written;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETSIGMASK) {
+        if (address != sizeof(u64)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        u64 mask = 0;
+        const auto result = sched::ptrace_get_sigmask(task, pid, mask);
+        if (result < 0) {
+            return result;
+        }
+        if (!copy_to_user(data, &mask, sizeof(mask))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SETSIGMASK) {
+        if (address != sizeof(u64)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        u64 mask = 0;
+        if (!copy_from_user(&mask, data, sizeof(mask))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return sched::ptrace_set_sigmask(task, pid, mask);
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETREGSET) {
         return ptrace_regset_get(task, pid, address, data);

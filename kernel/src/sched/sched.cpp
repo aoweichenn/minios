@@ -290,8 +290,10 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         task->ptrace_event = 0;
         task->ptrace_stop_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
         task->ptrace_frame = nullptr;
+        task->ptrace_siginfo_valid = false;
         if (was_stopped) {
-            task->ptrace_resume_signal = task->ptrace_pending_signal_valid ? task->ptrace_pending_signal_number : 0;
+            task->ptrace_resume_signal =
+                task->ptrace_pending_signal_valid ? static_cast<u32>(task->ptrace_signal_info.number) : 0;
             if (task->process) {
                 detail::notify_change_locked(*task->process);
             }

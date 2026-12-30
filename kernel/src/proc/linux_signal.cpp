@@ -37,13 +37,7 @@ constexpr usize MINIOS_PROC_SIGNAL_RETURN_REGISTER = 1;
 constexpr u64 MINIOS_PROC_SIGNAL_FCSR_MASK = 0xff;
 constexpr usize MINIOS_PROC_SIGNAL_STACK_ALIGNMENT = 16;
 
-struct SignalInfo {
-    i32 number;
-    i32 error;
-    i32 code;
-    u32 padding;
-    u64 payload[14];
-};
+using SignalInfo = sched::SignalInfo;
 struct AltStack {
     vaddr_t base;
     i32 flags;
@@ -73,20 +67,6 @@ static_assert(sizeof(sched::SignalAction) == 24);
 static_assert(sizeof(SignalInfo) == 128);
 static_assert(offsetof(UserContext, machine) == 176);
 static_assert(sizeof(MachineContext) == 784);
-
-void fill_signal_info(SignalInfo& info, const sched::Delivery& delivery) {
-    info = {};
-    info.number = static_cast<i32>(delivery.number);
-    info.code = delivery.code;
-    if (delivery.custom_payload) {
-        info.error = delivery.error;
-        info.payload[0] = delivery.payload0;
-        info.payload[1] = delivery.payload1;
-        return;
-    }
-    info.payload[0] = static_cast<u64>(delivery.sender) | (static_cast<u64>(delivery.sender_uid) << 32);
-    info.payload[1] = delivery.value;
-}
 
 bool valid_user_address(vaddr_t address) {
     return address >= mm::MINIOS_MM_USER_SPACE_START && address < mm::MINIOS_MM_USER_SPACE_END;
@@ -213,12 +193,12 @@ void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool 
     }
     auto sp = regs.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER];
     SignalFrame frame{};
-    if (synchronous) {
+    if (!delivery.has_info && synchronous) {
         frame.info.number = static_cast<i32>(delivery.number);
         frame.info.code = 1;
         frame.info.payload[0] = regs.stval;
     } else {
-        fill_signal_info(frame.info, delivery);
+        sched::fill_signal_info(frame.info, delivery);
     }
     auto& context = frame.context;
     const auto current_mask = task.signals->signal_mask.load();
@@ -312,8 +292,10 @@ void deliver(arch::trap::TrapFrame& frame) {
 
 void fault(arch::trap::TrapFrame& frame, u32 number) {
     auto& task = *sched::current();
-    if (task.ptrace_tracer) {
-        const auto injected = sched::ptrace_fault_stop(task, frame, number);
+    sched::Delivery delivery{};
+    const auto traced = task.ptrace_tracer != nullptr;
+    if (traced) {
+        const auto injected = sched::ptrace_fault_stop(task, frame, number, delivery);
         if (task.io_canceled.load() ||
             task.group_leader().group_exit.load() != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
             return;
@@ -335,7 +317,9 @@ void fault(arch::trap::TrapFrame& frame, u32 number) {
         }
         sched::exit_current(-static_cast<i32>(number));
     }
-    install(frame, {handler, number}, true);
+    delivery.number = number;
+    delivery.action = handler;
+    install(frame, delivery, !traced);
 }
 
 namespace detail {
@@ -422,7 +406,7 @@ static i64 timed_wait(vaddr_t set, vaddr_t dst, vaddr_t timeout, u64 size) {
         return result;
     }
     SignalInfo info{};
-    fill_signal_info(info, delivery);
+    sched::fill_signal_info(info, delivery);
     const auto copied = syscall::copy_to_present_user(dst, &info, sizeof(info));
     if (!copied) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;

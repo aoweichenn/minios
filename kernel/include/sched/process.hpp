@@ -69,6 +69,7 @@ constexpr u32 MINIOS_SCHED_SIGNAL_REALTIME_FIRST = 32;
 constexpr i32 MINIOS_SCHED_SIGNAL_USER_CODE = 0;
 constexpr i32 MINIOS_SCHED_SIGNAL_TKILL_CODE = -6;
 constexpr i32 MINIOS_SCHED_SIGNAL_QUEUE_CODE = -1;
+constexpr i32 MINIOS_SCHED_SIGNAL_KERNEL_CODE = 0x80;
 constexpr usize MINIOS_SCHED_SIGNAL_QUEUE_LIMIT = 64;
 constexpr u64 MINIOS_SCHED_SIGNAL_IGNORE_HANDLER = 1;
 constexpr u64 MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG = 1;
@@ -131,6 +132,8 @@ struct Delivery {
     u64 payload0 = 0;
     u64 payload1 = 0;
     bool custom_payload = false;
+    bool has_info = false;
+    SignalInfo info{};
 };
 
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
@@ -211,6 +214,11 @@ struct WaitOptions {
 [[nodiscard]] i64 ptrace_traceme(Task& caller);
 [[nodiscard]] i64 ptrace_set_options(Task& caller, i32 pid, u64 options);
 [[nodiscard]] i64 ptrace_get_eventmsg(Task& caller, i32 pid, u64& message);
+[[nodiscard]] i64 ptrace_get_siginfo(Task& caller, i32 pid, SignalInfo& info);
+[[nodiscard]] i64 ptrace_set_siginfo(Task& caller, i32 pid, const SignalInfo& info);
+[[nodiscard]] i64 ptrace_peek_siginfo(Task& caller, i32 pid, bool shared, u64 offset, SignalInfo& info, bool& found);
+[[nodiscard]] i64 ptrace_get_sigmask(Task& caller, i32 pid, u64& mask);
+[[nodiscard]] i64 ptrace_set_sigmask(Task& caller, i32 pid, u64 mask);
 [[nodiscard]] i64 ptrace_get_regs(Task& caller, i32 pid, u64* regs);
 [[nodiscard]] i64 ptrace_set_regs(Task& caller, i32 pid, const u64* regs);
 [[nodiscard]] i64 ptrace_peek(Task& caller, i32 pid, vaddr_t address, u64& value);
@@ -228,8 +236,10 @@ struct PtraceSyscallEntry {
 void ptrace_syscall_exit(Task& task, arch::trap::TrapFrame& frame);
 [[nodiscard]] bool ptrace_seccomp_trace(Task& task, u32 data, arch::trap::TrapFrame& frame);
 [[nodiscard]] bool ptrace_handle_breakpoint(Task& task, arch::trap::TrapFrame& frame);
-[[nodiscard]] u32 ptrace_fault_stop(Task& task, arch::trap::TrapFrame& frame, u32 signal);
+[[nodiscard]] u32 ptrace_fault_stop(Task& task, arch::trap::TrapFrame& frame, u32 signal, Delivery& delivery);
 void ptrace_cancel_orphan_step(Task& task, arch::trap::TrapFrame& frame);
+// 将 Delivery 规范化为 128 字节 Linux siginfo_t；显式携带的 info 优先。
+void fill_signal_info(SignalInfo& info, const Delivery& delivery);
 // 候选映像已全部准备好。选举唯一 exec 调用者，取消其他成员并等待其真正切离内核栈。
 // 失败不改变用户映像。成功后调用方必须立即提交新地址空间。
 [[nodiscard]] bool begin_exec();

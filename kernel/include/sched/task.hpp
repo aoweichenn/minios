@@ -40,6 +40,17 @@ constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB ker
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
 constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
 constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
+constexpr usize MINIOS_SCHED_SIGNAL_INFO_BYTES = 128;
+constexpr usize MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS = 14;
+
+struct SignalInfo {
+    i32 number = 0;
+    i32 error = 0;
+    i32 code = 0;
+    u32 padding = 0;
+    u64 payload[MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS]{};
+};
+static_assert(sizeof(SignalInfo) == MINIOS_SCHED_SIGNAL_INFO_BYTES);
 
 // RISC-V callee-saved registers persisted across `context_switch(prev, next)`.
 // Layout MUST match kernel/src/sched/switch.S!
@@ -186,15 +197,8 @@ struct Task {
     u32 ptrace_pending_stop = 0;
     u32 ptrace_resume_signal = 0;
     bool ptrace_pending_signal_valid = false;
-    u32 ptrace_pending_signal_number = 0;
-    i32 ptrace_pending_signal_code = 0;
-    u32 ptrace_pending_signal_sender = 0;
-    u32 ptrace_pending_signal_sender_uid = 0;
-    u64 ptrace_pending_signal_value = 0;
-    i32 ptrace_pending_signal_error = 0;
-    u64 ptrace_pending_signal_payload0 = 0;
-    u64 ptrace_pending_signal_payload1 = 0;
-    bool ptrace_pending_signal_custom = false;
+    bool ptrace_siginfo_valid = false;
+    SignalInfo ptrace_signal_info{};
     u32 ptrace_busy = 0;
     bool ptrace_worker_zombie = false;
     u32 ptrace_zombie_pid = 0;

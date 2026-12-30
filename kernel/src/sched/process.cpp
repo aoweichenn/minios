@@ -642,7 +642,9 @@ bool next_signal(Delivery& out) {
         return true;
     }
 }
-void set_cmdline(Process& process, const char* const* values, usize count) {
+namespace {
+void set_argument_block(char* destination, usize capacity, u32& destination_len, const char* const* values,
+                        usize count) {
     usize used = 0;
     if (values) {
         for (usize i = 0; i < count; ++i) {
@@ -651,18 +653,27 @@ void set_cmdline(Process& process, const char* const* values, usize count) {
                 break;
             }
             const auto length = strlen(value);
-            if (used + length + 1 > sizeof(process.cmdline)) {
+            if (used + length + 1 > capacity) {
                 break;
             }
-            memcpy(process.cmdline + used, value, length);
+            memcpy(destination + used, value, length);
             used += length;
-            process.cmdline[used++] = '\0';
+            destination[used++] = '\0';
         }
     }
-    process.cmdline_len = static_cast<u32>(used);
-    if (used < sizeof(process.cmdline)) {
-        process.cmdline[used] = '\0';
+    destination_len = static_cast<u32>(used);
+    if (used < capacity) {
+        destination[used] = '\0';
     }
+}
+}  // namespace
+
+void set_cmdline(Process& process, const char* const* values, usize count) {
+    set_argument_block(process.cmdline, sizeof(process.cmdline), process.cmdline_len, values, count);
+}
+
+void set_environ(Process& process, const char* const* values, usize count) {
+    set_argument_block(process.environ, sizeof(process.environ), process.environ_len, values, count);
 }
 
 }  // namespace sched

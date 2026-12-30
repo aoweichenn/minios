@@ -903,6 +903,8 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
                 process.cmdline_len = parent->cmdline_len;
                 memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
+                process.environ_len = parent->environ_len;
+                memcpy(process.environ, parent->environ, sizeof(process.environ));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
                 parent->children.push_back(&process.sibling);
                 child->ns_ppid = parent->owner->ns_pid;

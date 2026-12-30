@@ -12,7 +12,7 @@
 
 **第二轮已通过回环、存储和进程实验。** [验收记录](services-storage-process.md)列出多核索引对照、调度实测、MiniFS 冷恢复和进程组测试。控制终端、动态加载与设备断电模型仍需单独实验。
 
-**第三轮进展见 [逐项验收记录](next-progress.md)。** 相对路径/权限（64 项补充组）/符号链接、文件映射、动态 ELF 与最小 `/lib`、PTY 控制终端与作业控制、实时信号队列、IPv6 回环/UDP 连接、SQLite WAL/多进程记录锁与读者快照/检查点/强杀回滚、非零 `stat`/`statx` 时间戳与 `utimensat`、进程 capabilities、POSIX ACL/扩展属性、文件 capability xattr、ambient capabilities 与 exec 转换、securebits/setuid/setgid 执行规则、独立 fsuid/fsgid、用户命名空间（unshare/clone(CLONE_NEWUSER)/uid_map/gid_map/setgroups）、`/proc` PID 目录枚举与 `/proc/<pid>` 的 status/stat/cmdline/maps/limits/fd/fdinfo、外部 IPv6 NDP/TCP、RA/SLAAC、RA 生命周期老化与离线 DNS/UDP、8 MiB 稀疏映射、trace 三模式、固定到达速率尾延迟与 32 连接慢读者、存储写入乱序/扇区撕裂模型、来宾内 TinyCC 编译并运行 C 程序已纳入回归；外部 IPv6 公网路由/真实 DNS/组播与扩展首部、完整用户命名空间隔离（setns/挂载与文件 capability 命名空间语义）、SQLite 真实掉电压力和 C++20 自举仍是明确的剩余边界。
+**第三轮进展见 [逐项验收记录](next-progress.md)。** 相对路径/权限（64 项补充组）/符号链接、文件映射、动态 ELF 与最小 `/lib`、PTY 控制终端与作业控制、实时信号队列、IPv6 回环/UDP 连接、SQLite WAL/多进程记录锁与读者快照/检查点/强杀回滚、非零 `stat`/`statx` 时间戳与 `utimensat`、进程 capabilities、POSIX ACL/扩展属性、文件 capability xattr、ambient capabilities 与 exec 转换、securebits/setuid/setgid 执行规则、独立 fsuid/fsgid、用户命名空间（unshare/clone(CLONE_NEWUSER)/uid_map/gid_map/setgroups）、`/proc` PID 目录枚举与 `/proc/<pid>` 的 status/stat/comm/cmdline/environ/maps/limits/fd/fdinfo、外部 IPv6 NDP/TCP、RA/SLAAC、RA 生命周期老化与离线 DNS/UDP、8 MiB 稀疏映射、trace 三模式、固定到达速率尾延迟与 32 连接慢读者、存储写入乱序/扇区撕裂模型、来宾内 TinyCC 编译并运行 C 程序已纳入回归；外部 IPv6 公网路由/真实 DNS/组播与扩展首部、完整用户命名空间隔离（setns/挂载与文件 capability 命名空间语义）、SQLite 真实掉电压力和 C++20 自举仍是明确的剩余边界。
 
 ### 从哪里出发
 

@@ -38,7 +38,9 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_CMDLINE_KIND = 15,
     MINIOS_FS_PROCFS_STAT_KIND_PID = 16,
     MINIOS_FS_PROCFS_FDINFO_DIR_KIND = 17,
-    MINIOS_FS_PROCFS_FDINFO_FILE_KIND = 18
+    MINIOS_FS_PROCFS_FDINFO_FILE_KIND = 18,
+    MINIOS_FS_PROCFS_COMM_KIND = 19,
+    MINIOS_FS_PROCFS_ENVIRON_KIND = 20
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -329,6 +331,25 @@ usize render_cmdline(char* tmp, usize capacity, u32 pid) {
     return copied;
 }
 
+usize render_environ(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task || !task->process) {
+        return 0;
+    }
+    const auto length = task->process->environ_len;
+    const auto copied = length < capacity ? static_cast<usize>(length) : capacity;
+    memcpy(tmp, task->process->environ, copied);
+    return copied;
+}
+
+usize render_comm(char* tmp, usize capacity, u32 pid) {
+    auto* const task = resolve_visible_task(pid);
+    if (!task) {
+        return 0;
+    }
+    return lib::ksnprintf(tmp, capacity, "%s\n", task->name);
+}
+
 usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
     auto* const task = resolve_visible_task(pid);
     if (!task) {
@@ -423,6 +444,12 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND) {
         return render_cmdline(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
+        return render_environ(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND) {
+        return render_comm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
         return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
@@ -802,6 +829,10 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_SETGROUPS_KIND;
     } else if (strcmp(name, "cmdline") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND;
+    } else if (strcmp(name, "environ") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+    } else if (strcmp(name, "comm") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
     } else if (strcmp(name, "stat") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID;
     } else if (strcmp(name, "fd") == 0 || strcmp(name, "fdinfo") == 0) {
@@ -825,8 +856,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"status", "stat",   "cmdline", "maps",    "limits",
-                                 "fd",     "fdinfo", "uid_map", "gid_map", "setgroups"};
+    const char* const names[] = {"status", "stat", "cmdline", "environ", "comm",    "maps",
+                                 "limits", "fd",   "fdinfo",  "uid_map", "gid_map", "setgroups"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;
@@ -838,7 +869,7 @@ isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
         const auto index = skip + i;
         memcpy(out[i].name, names[index], strlen(names[index]) + 1);
         out[i].ino = 300 + index;
-        const auto directory = index == 5 || index == 6;
+        const auto directory = index == 7 || index == 8;
         out[i].type = directory ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
         out[i].size = 0;
     }

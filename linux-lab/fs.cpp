@@ -2212,6 +2212,53 @@ int32_t procmarker() {
     if (!strstr(stats, " (musl) ")) {
         return 5;
     }
+    if (!read_status_text("/proc/self/environ", buffer, sizeof(buffer), length)) {
+        return 6;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_ENV_MARKER[] = "MINIOS_ENV=one\0SECOND=two\0";
+    if (length != sizeof(MINIOS_LAB_FS_PROC_ENV_MARKER) - 1) {
+        return 7;
+    }
+    if (memcmp(buffer, MINIOS_LAB_FS_PROC_ENV_MARKER, length) != 0) {
+        return 7;
+    }
+    char comm[64]{};
+    size_t comm_length = 0;
+    if (!read_status_text("/proc/self/comm", comm, sizeof(comm), comm_length)) {
+        return 8;
+    }
+    if (strcmp(comm, "musl\n") != 0) {
+        return 9;
+    }
+    char old_name[16]{};
+    if (prctl(PR_GET_NAME, old_name, 0, 0, 0) != 0) {
+        return 10;
+    }
+    if (strcmp(old_name, "musl") != 0) {
+        return 11;
+    }
+    if (prctl(PR_SET_NAME, "markerproc", 0, 0, 0) != 0) {
+        return 12;
+    }
+    char new_name[16]{};
+    if (prctl(PR_GET_NAME, new_name, 0, 0, 0) != 0) {
+        return 13;
+    }
+    if (strcmp(new_name, "markerproc") != 0) {
+        return 14;
+    }
+    if (!read_status_text("/proc/self/comm", comm, sizeof(comm), comm_length)) {
+        return 15;
+    }
+    if (strcmp(comm, "markerproc\n") != 0) {
+        return 16;
+    }
+    if (!read_status_text("/proc/self/stat", stats, sizeof(stats), stats_length)) {
+        return 17;
+    }
+    if (!strstr(stats, " (markerproc) ")) {
+        return 18;
+    }
     return 0;
 }
 
@@ -2222,7 +2269,7 @@ int32_t procinfo_exec_marker() {
     }
     if (!child) {
         const char* const args[] = {"/musl", "procmarker", nullptr};
-        const char* const environment[] = {nullptr};
+        const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
         execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(environment));
         _exit(1);
     }
@@ -2431,6 +2478,14 @@ int32_t procinfo() {
     if (!directory_has_entry("/proc/self", "stat")) {
         umask(saved_mask);
         return 43;
+    }
+    if (!directory_has_entry("/proc/self", "environ")) {
+        umask(saved_mask);
+        return 44;
+    }
+    if (!directory_has_entry("/proc/self", "comm")) {
+        umask(saved_mask);
+        return 45;
     }
     const auto dynamic = procinfo_dynamic_files(static_cast<uint32_t>(pid));
     if (dynamic) {

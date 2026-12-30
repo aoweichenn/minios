@@ -163,10 +163,13 @@ struct Process {
     char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
     char cmdline[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
     u32 cmdline_len = 0;
+    char environ[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
+    u32 environ_len = 0;
 };
 
-// 以 NUL 分隔复制 argv（不含 env）到定长 cmdline 缓冲；放不下时在完整参数边界截断。
+// 以 NUL 分隔复制 argv/envp 到定长缓冲；放不下时在完整参数边界截断。
 void set_cmdline(Process& process, const char* const* values, usize count);
+void set_environ(Process& process, const char* const* values, usize count);
 
 struct WaitOptions {
     i32 pid;

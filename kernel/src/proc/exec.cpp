@@ -478,6 +478,8 @@ public:
             if (task.process) {
                 apply_exec_capabilities(*task.process, this->identity_, this->capabilities_);
                 sched::set_cmdline(*task.process, args.values, args.argc);
+                const auto env_count = args.count - args.argc;
+                sched::set_environ(*task.process, args.values + args.argc, env_count);
             }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(

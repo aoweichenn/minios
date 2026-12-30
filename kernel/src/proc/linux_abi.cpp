@@ -2382,9 +2382,6 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         }
     }
     if (create_pid) {
-        if (task.pid_ns) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
         const auto allowed =
             proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
@@ -2411,7 +2408,8 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     }
     proc::PidNamespace* created_pid = nullptr;
     if (create_pid) {
-        created_pid = proc::container::create_pid_ns("pid", proc::container::root_pid_namespace());
+        auto* const active_pid_ns = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
+        created_pid = proc::container::create_pid_ns("pid", active_pid_ns);
         if (!created_pid) {
             if (created_user) {
                 userns::put(created_user);

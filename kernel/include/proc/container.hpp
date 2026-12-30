@@ -121,6 +121,9 @@ void init();
 PidNamespace* root_pid_namespace();
 PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
 void get_pid_ns(PidNamespace* ns);
+// 返回 task 在 ns 中的 PID；不在该命名空间或其子树中返回 0。ns 为空表示根命名空间。
+u32 pid_in_namespace(const sched::Task& task, const PidNamespace* ns);
+bool pid_namespace_descendant_of(const PidNamespace* child, const PidNamespace* ancestor);
 MountNamespace* root_mnt_namespace();
 UtsNamespace* root_uts_namespace();
 // 复制当前 UTS 主机名/域名并分配新命名空间 ID；source 为空表示初始 UTS 命名空间。

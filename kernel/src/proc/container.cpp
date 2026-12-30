@@ -181,6 +181,10 @@ PidNamespace* create_pid_ns(const char* name, PidNamespace* parent) {
         return nullptr;
     }
     auto* const effective_parent = parent ? parent : &g_root_pid_ns;
+    if (effective_parent->level >= sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT) {
+        delete ns;
+        return nullptr;
+    }
     ns->parent = effective_parent;
     get_pid_ns(effective_parent);
     ns->level = effective_parent->level + 1;
@@ -444,10 +448,53 @@ void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group) {
 void attach_pid_namespace(sched::Task& task, PidNamespace& pid) {
     get_pid_ns(&pid);
     task.pid_ns = &pid;
-    task.ns_pid = pid.next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    task.pid_by_level[0] = task.pid;
+    for (auto* cursor = &pid; cursor && cursor != root_pid_namespace(); cursor = cursor->parent) {
+        if (cursor->level > sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT) {
+            break;
+        }
+        task.pid_by_level[cursor->level] =
+            cursor->next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    task.ns_pid = task.pid_by_level[pid.level];
     pid.task_count.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 }  // namespace
+
+u32 pid_in_namespace(const sched::Task& task, const PidNamespace* ns) {
+    if (!ns || ns == root_pid_namespace()) {
+        return task.pid;
+    }
+    if (!task.pid_ns || task.pid_ns->level < ns->level) {
+        return 0;
+    }
+    const auto* cursor = task.pid_ns;
+    while (cursor && cursor->level > ns->level) {
+        cursor = cursor->parent;
+    }
+    if (cursor != ns) {
+        return 0;
+    }
+    if (ns->level > sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT) {
+        return 0;
+    }
+    return task.pid_by_level[ns->level];
+}
+
+bool pid_namespace_descendant_of(const PidNamespace* child, const PidNamespace* ancestor) {
+    if (!ancestor) {
+        return true;
+    }
+    if (!child) {
+        return false;
+    }
+    for (const auto* cursor = child; cursor; cursor = cursor->parent) {
+        if (cursor == ancestor) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
     attach_pid_namespace(task, pid);
@@ -470,6 +517,8 @@ void inherit(sched::Task& child, const sched::Task* parent) {
     } else if (parent->pid_ns) {
         attach_pid_namespace(child, *parent->pid_ns);
         child.ns_ppid = parent->ns_pid;
+    } else {
+        child.ns_ppid = 0;
     }
     attach_shared(child, parent->mnt_ns, parent->cgroup);
     if (parent->uts_ns) {

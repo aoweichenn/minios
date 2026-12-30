@@ -117,16 +117,33 @@ struct StatusInfo {
     bool no_new_privs = false;
 };
 
-void capture_status(sched::Task* task, StatusInfo& info) {
+u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns) {
+    if (!task) {
+        return 0;
+    }
+    const auto* const process = task->process;
+    if (!process) {
+        return task->pid_ns == viewer_ns ? task->visible_ppid() : 0;
+    }
+    if (process->adopted) {
+        return 1;
+    }
+    if (process->parent && process->parent->owner) {
+        return proc::container::pid_in_namespace(*process->parent->owner, viewer_ns);
+    }
+    return task->pid_ns == viewer_ns ? task->visible_ppid() : 0;
+}
+
+void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespace* viewer_ns) {
     if (!task) {
         return;
     }
     info.present = true;
     memcpy(info.name, task->name, sizeof(info.name));
     info.state = task->state;
-    info.pid = task->visible_pid();
-    info.tgid = task->group_leader().visible_pid();
-    info.ppid = task->visible_ppid();
+    info.pid = proc::container::pid_in_namespace(*task, viewer_ns);
+    info.tgid = proc::container::pid_in_namespace(task->group_leader(), viewer_ns);
+    info.ppid = task_parent_pid(task, viewer_ns);
     const auto* const process = task->process;
     if (!process) {
         return;
@@ -165,14 +182,11 @@ void find_status_task(sched::Task* task, void* raw) {
     if (search.info.present || !task) {
         return;
     }
-    if (task->pid_ns != search.pid_ns) {
-        return;
-    }
-    if (task->visible_pid() != search.pid) {
+    if (proc::container::pid_in_namespace(*task, search.pid_ns) != search.pid) {
         return;
     }
     search.task = task;
-    capture_status(task, search.info);
+    capture_status(task, search.info, search.pid_ns);
 }
 
 bool status_task_exists(u32 pid) {
@@ -187,8 +201,10 @@ bool status_task_exists(u32 pid) {
 
 usize render_status(char* tmp, usize capacity, u32 pid) {
     StatusInfo info{};
+    const auto* const viewer_task_for_self = sched::current();
+    const auto* const viewer_ns_for_self = viewer_task_for_self ? viewer_task_for_self->pid_ns : nullptr;
     if (pid == 0) {
-        capture_status(sched::current(), info);
+        capture_status(sched::current(), info, viewer_ns_for_self);
     } else {
         const auto* const viewer = sched::current();
         StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
@@ -461,8 +477,11 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
-    append("%u (%s) %c %u %u %u ", task->visible_pid(), task->name, task_state_char(task->state), task->visible_ppid(),
-           pgid, sid);
+    const auto* const viewer = sched::current();
+    const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
+    const auto pid_in_view = proc::container::pid_in_namespace(*task, viewer_ns);
+    const auto ppid_in_view = task_parent_pid(task, viewer_ns);
+    append("%u (%s) %c %u %u %u ", pid_in_view, task->name, task_state_char(task->state), ppid_in_view, pgid, sid);
     for (u32 field = 7; field <= 52; ++field) {
         if (field == 8) {
             append("%s", "-1");
@@ -1263,10 +1282,7 @@ void collect_proc_pid(sched::Task* task, void* raw) {
     if (!task) {
         return;
     }
-    if (task->pid_ns != list.pid_ns) {
-        return;
-    }
-    const auto pid = task->visible_pid();
+    const auto pid = proc::container::pid_in_namespace(*task, list.pid_ns);
     if (!pid) {
         return;
     }

@@ -32,6 +32,7 @@ constexpr u64 MINIOS_SCHED_TASK_SLICE_TICKS = 2ULL;  // 2 ticks = 20 ms
 constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB kernel stack per task
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
 constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
+constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
 
 // RISC-V callee-saved registers persisted across `context_switch(prev, next)`.
 // Layout MUST match kernel/src/sched/switch.S!
@@ -124,6 +125,7 @@ struct Task {
     vaddr_t clear_child_tid = 0;  // Linux 兼容任务退出时尝试清零的用户地址。
     u32 ns_pid = 0;
     u32 ns_ppid = 0;
+    u32 pid_by_level[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};  // 0 为全局 PID，1.. 为本级祖先命名空间 PID。
     u32 backing_path_depth = 0;
     u64 throttle_until = 0;
     u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }

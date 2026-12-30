@@ -5002,6 +5002,228 @@ int32_t pid_namespace_child() {
     return 0;
 }
 
+int32_t nested_pid_level2() {
+    if (getpid() != 1) {
+        return 1;
+    }
+    if (getppid() != 0) {
+        return 2;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 3;
+    }
+    if (!child) {
+        if (getpid() != 2) {
+            _exit(4);
+        }
+        if (getppid() != 1) {
+            _exit(5);
+        }
+        _exit(33);
+    }
+    if (child != 2) {
+        return 6;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 7;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 33) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t nested_pid_level1() {
+    if (getpid() != 1) {
+        return 1;
+    }
+    if (getppid() != 0) {
+        return 2;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 4;
+    }
+    if (!child) {
+        _exit(nested_pid_level2());
+    }
+    if (child != 2) {
+        return 5;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 7;
+    }
+    return 0;
+}
+
+int32_t nested_pid_root_child() {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 2;
+    }
+    if (!child) {
+        _exit(nested_pid_level1());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 3;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 4;
+    }
+    return 0;
+}
+
+int32_t run_nested_pid_namespace() {
+    const auto child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (!child) {
+        _exit(nested_pid_root_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 2;
+    }
+    if (!WIFEXITED(status)) {
+        return 3;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 100 + WEXITSTATUS(status);
+    }
+    return 0;
+}
+
+int32_t pid_cleanup_level1(int alive_write_fd) {
+    if (getpid() != 1) {
+        return 1;
+    }
+    int ready[2]{};
+    int block[2]{};
+    if (pipe(ready) != 0) {
+        return 2;
+    }
+    if (pipe(block) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return 2;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        close(block[0]);
+        close(block[1]);
+        return 3;
+    }
+    if (!child) {
+        close(ready[0]);
+        const char marker = 'R';
+        if (write(ready[1], &marker, 1) != 1) {
+            _exit(1);
+        }
+        close(ready[1]);
+        char byte = 0;
+        (void)read(block[0], &byte, 1);
+        _exit(2);
+    }
+    close(ready[1]);
+    close(block[0]);
+    close(block[1]);
+    close(alive_write_fd);
+    char marker = 0;
+    if (read(ready[0], &marker, 1) != 1) {
+        close(ready[0]);
+        return 4;
+    }
+    close(ready[0]);
+    return 0;
+}
+
+int32_t pid_cleanup_root_child(int alive_write_fd) {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 2;
+    }
+    if (!child) {
+        _exit(pid_cleanup_level1(alive_write_fd));
+    }
+    close(alive_write_fd);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 3;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 4;
+    }
+    return 0;
+}
+
+int32_t run_pid1_cleanup() {
+    int alive[2]{};
+    if (pipe2(alive, O_NONBLOCK) != 0) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(alive[0]);
+        close(alive[1]);
+        return 2;
+    }
+    if (!child) {
+        close(alive[0]);
+        _exit(pid_cleanup_root_child(alive[1]));
+    }
+    close(alive[1]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        close(alive[0]);
+        return 4;
+    }
+    if (!WIFEXITED(status)) {
+        close(alive[0]);
+        return 5;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        close(alive[0]);
+        return 100 + WEXITSTATUS(status);
+    }
+    bool closed = false;
+    char byte = 0;
+    for (int32_t attempt = 0; attempt < 500; ++attempt) {
+        const auto result = read(alive[0], &byte, 1);
+        if (result == 0) {
+            closed = true;
+            break;
+        }
+        if (result < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                wait_monotonic_ns(1000000);
+                continue;
+            }
+        }
+        break;
+    }
+    close(alive[0]);
+    return closed ? 0 : 6;
+}
+
 int32_t run_pid_namespace_setns() {
     if (!directory_has_entry("/proc/self/ns", "pid")) {
         return 1;
@@ -6145,6 +6367,18 @@ int32_t userns() {
         const auto ipc_ns_result = run_ipc_namespace_setns();
         if (ipc_ns_result) {
             result = 1000 + ipc_ns_result;
+        }
+    }
+    if (!result) {
+        const auto nested_pid_result = run_nested_pid_namespace();
+        if (nested_pid_result) {
+            result = 1100 + nested_pid_result;
+        }
+    }
+    if (!result) {
+        const auto cleanup_result = run_pid1_cleanup();
+        if (cleanup_result) {
+            result = 1300 + cleanup_result;
         }
     }
     if (!result) {

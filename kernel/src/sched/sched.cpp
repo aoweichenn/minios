@@ -179,13 +179,13 @@ void reparent_child_locked(Process& child, Process& reaper) {
     child.adopted = false;
     if (child.owner) {
         child.owner->ppid = reaper.owner->pid;
-        child.owner->ns_ppid = reaper.owner->ns_pid;
+        child.owner->ns_ppid = proc::container::pid_in_namespace(*reaper.owner, child.owner->pid_ns);
     }
     auto& members = child.members;
     for (auto* node = members.next; node != &members; node = node->next) {
         auto* const member = lib::container_of(node, &Task::member_link);
         member->ppid = reaper.owner->pid;
-        member->ns_ppid = reaper.owner->ns_pid;
+        member->ns_ppid = proc::container::pid_in_namespace(*reaper.owner, member->pid_ns);
     }
 }
 
@@ -221,6 +221,39 @@ void adopt_locked(Process& parent, lib::ListHead& retired) {
     }
 }
 
+void terminate_pid_namespace_locked(Task& pid1_task) {
+    auto* const ns = pid1_task.pid_ns;
+    if (!ns) {
+        return;
+    }
+    const auto kill_status = -static_cast<i32>(MINIOS_SCHED_SIGNAL_KILL_NUMBER);
+    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+        auto* const task = lib::container_of(link, &Task::all_link);
+        if (!task->process) {
+            continue;
+        }
+        if (task->process == pid1_task.process) {
+            continue;
+        }
+        if (!proc::container::pid_namespace_descendant_of(task->pid_ns, ns)) {
+            continue;
+        }
+        auto* const process = task->process;
+        auto* const owner = process->owner;
+        if (!owner || owner->reap_ready) {
+            continue;
+        }
+        owner->group_exit.store(kill_status);
+        process->stopped.store(false);
+        owner->io_canceled.store(true);
+        task->io_canceled.store(true);
+        wake_up_task(task);
+        if (owner != task) {
+            wake_up_task(owner);
+        }
+    }
+}
+
 bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     if (worker) {
         task.workers.fetch_sub(1);
@@ -241,6 +274,11 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     }
     detail::leave_session_locked(*p);
     adopt_locked(*p, retired);
+    if (p->owner && p->owner->pid_ns) {
+        if (p->owner->visible_pid() == MINIOS_SCHED_JOB_INIT_PID) {
+            terminate_pid_namespace_locked(*p->owner);
+        }
+    }
     task.reap_ready = true;
     if (p->parent) {
         detail::notify_parent_locked(*p, true);
@@ -547,6 +585,7 @@ void init() {
     // Wrap the boot hart's execution context as PID 1 ("init")
     Task* init_task = &g_boot_tasks[boot_cpu];
     init_task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);  // PID 1
+    init_task->pid_by_level[0] = init_task->pid;
     init_task->ppid = 0;
     copy_name(init_task->name, "init");
     init_task->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
@@ -713,6 +752,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     }
 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    task->pid_by_level[0] = task->pid;
     task->ppid = current() ? current()->pid : 0;
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
@@ -833,6 +873,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         return nullptr;
     }
     child->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    child->pid_by_level[0] = child->pid;
     child->ppid = parent->group_leader().pid;
     copy_name(child->name, parent->name);
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
@@ -1006,7 +1047,6 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
 
 u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) {
     const auto* const parent_task = current();
-    const bool parent_pid_ns_null = parent_task && !parent_task->pid_ns;
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
@@ -1026,7 +1066,7 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) 
             return 0;
         }
     }
-    const auto pid = parent_pid_ns_null ? child->pid : child->visible_pid();
+    const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto published = publish_child(child, namespace_created);
     if (!published) {
         if (namespace_created) {
@@ -1104,6 +1144,10 @@ bool begin_exec() {
                     owner->all_link.unlink();
                     self->pid = owner->pid;
                     self->ns_pid = owner->ns_pid;
+                    self->ns_ppid = owner->ns_ppid;
+                    self->ppid = owner->ppid;
+                    self->pid_ns = owner->pid_ns;
+                    memcpy(self->pid_by_level, owner->pid_by_level, sizeof(self->pid_by_level));
                     self->member_link.unlink();
                     self->leader = nullptr;
                     self->group_exit.store(owner->group_exit.load());
@@ -1532,11 +1576,15 @@ void dump_ps() {
     for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::all_link);
         const auto* const viewer = current();
-        if (viewer->pid_ns && t->pid_ns != viewer->pid_ns) {
+        const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
+        const auto pid = proc::container::pid_in_namespace(*t, viewer_ns);
+        if (!pid) {
             continue;
         }
-        const auto pid = viewer->pid_ns ? t->ns_pid : t->pid;
-        auto ppid = viewer->pid_ns ? t->ns_ppid : t->ppid;
+        auto ppid = viewer_ns ? t->ns_ppid : t->ppid;
+        if (t->process && t->process->parent) {
+            ppid = proc::container::pid_in_namespace(*t->process->parent->owner, viewer_ns);
+        }
         if (t->process && t->process->adopted) {
             ppid = MINIOS_SCHED_JOB_INIT_PID;
         }

@@ -1,4 +1,5 @@
 #include <lib/string.hpp>
+#include <proc/container.hpp>
 #include <sched/detail/registry.hpp>
 #include <sched/sched.hpp>
 
@@ -35,13 +36,7 @@ u32 pid_in_parent_namespace(const Process& parent, const Task& child_owner) {
     if (!parent.owner) {
         return child_owner.visible_pid();
     }
-    if (parent.owner->pid_ns == child_owner.pid_ns) {
-        return child_owner.visible_pid();
-    }
-    if (!parent.owner->pid_ns) {
-        return child_owner.pid;
-    }
-    return child_owner.visible_pid();
+    return proc::container::pid_in_namespace(child_owner, parent.owner->pid_ns);
 }
 
 bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
@@ -283,14 +278,22 @@ bool post_locked(Task& target, const SignalRecord& record, bool directed) {
 }
 
 bool signal_target(Task& caller, Task& task, i32 pid, i32 tid) {
-    if (!task.process || task.pid_ns != caller.pid_ns) {
+    if (!task.process) {
+        return false;
+    }
+    const auto target_pid = proc::container::pid_in_namespace(task, caller.pid_ns);
+    if (!target_pid) {
         return false;
     }
     if (tid) {
-        if (task.visible_pid() != static_cast<u32>(tid)) {
+        if (target_pid != static_cast<u32>(tid)) {
             return false;
         }
-        return pid == 0 || task.group_leader().visible_pid() == static_cast<u32>(pid);
+        if (!pid) {
+            return true;
+        }
+        const auto leader_pid = proc::container::pid_in_namespace(task.group_leader(), caller.pid_ns);
+        return leader_pid == static_cast<u32>(pid);
     }
     if (task.leader) {
         return false;
@@ -307,10 +310,10 @@ Process* find_process(lib::ListHead& tasks, Task& caller, i32 pid) {
     }
     for (auto* node = tasks.next; node != &tasks; node = node->next) {
         auto* const task = lib::container_of(node, &Task::all_link);
-        if (!task->process || task->pid_ns != caller.pid_ns) {
+        if (!task->process) {
             continue;
         }
-        if (task->visible_pid() == static_cast<u32>(pid)) {
+        if (proc::container::pid_in_namespace(*task, caller.pid_ns) == static_cast<u32>(pid)) {
             return task->process;
         }
     }
@@ -320,7 +323,10 @@ Process* find_process(lib::ListHead& tasks, Task& caller, i32 pid) {
 Process* session_group(lib::ListHead& tasks, Task& caller, u32 pgid) {
     for (auto* node = tasks.next; node != &tasks; node = node->next) {
         auto* const task = lib::container_of(node, &Task::all_link);
-        if (!task->process || task->pid_ns != caller.pid_ns) {
+        if (!task->process) {
+            continue;
+        }
+        if (proc::container::pid_in_namespace(*task, caller.pid_ns) == 0) {
             continue;
         }
         if (task->leader || task->reap_ready) {
@@ -410,8 +416,9 @@ void detail::notify_parent_locked(Process& child, bool exiting) {
     if (!exiting && (flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
         return;
     }
-    const SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE,
-                              child.owner->visible_pid(), 0, 0};
+    const auto sender_pid =
+        proc::container::pid_in_namespace(*child.owner, parent.owner ? parent.owner->pid_ns : nullptr);
+    const SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid, 0, 0};
     (void)queue_process_locked(parent, record);
 }
 
@@ -446,10 +453,7 @@ u32 parent_id() {
         return MINIOS_SCHED_JOB_INIT_PID;
     }
     if (process.parent) {
-        if (process.parent->owner->pid_ns != process.owner->pid_ns) {
-            return 0;
-        }
-        return process.parent->owner->visible_pid();
+        return proc::container::pid_in_namespace(*process.parent->owner, process.owner->pid_ns);
     }
     return process.owner->visible_ppid();
 }

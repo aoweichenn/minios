@@ -96,8 +96,8 @@ struct ExtentHeader {
     u16 magic;
     u16 entries;
     u16 max_entries;
-    u16 depth;  // 0 = leaf extents, 1 = index pointers to leaf blocks
-    u64 reserved;
+    u16 depth;     // 0 = leaf extents, 1 = index pointers to leaf blocks
+    u64 reserved;  // DiskInode.eh.reserved 保存扩展属性块号，叶子块保持零
 };
 static_assert(sizeof(ExtentHeader) == 16, "ExtentHeader must be 16 bytes");
 

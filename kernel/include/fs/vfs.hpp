@@ -3,6 +3,8 @@
 #include <abi/file_result.hpp>
 #include <abi/limits.hpp>
 #include <abi/stat.hpp>
+#include <fs/detail/file_caps.hpp>
+#include <fs/detail/xattr.hpp>
 #include <fs/page_cache.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
@@ -49,8 +51,10 @@ constexpr u32 MINIOS_FS_PERMISSION_UMASK_DEFAULT = 0022U;
 
 enum class FileError : i32 {
     MINIOS_FS_ERROR_NONE_CODE = 0,
+    MINIOS_FS_ERROR_PERMISSION_CODE = -1,
     MINIOS_FS_ERROR_MISSING_CODE = -2,
     MINIOS_FS_ERROR_IO_CODE = -5,
+    MINIOS_FS_ERROR_ARGUMENT_TOO_LONG_CODE = -7,
     MINIOS_FS_ERROR_ACCESS_CODE = -13,
     MINIOS_FS_ERROR_MEMORY_CODE = -12,
     MINIOS_FS_ERROR_BUSY_CODE = -16,
@@ -63,9 +67,11 @@ enum class FileError : i32 {
     MINIOS_FS_ERROR_TOO_LARGE_CODE = -27,
     MINIOS_FS_ERROR_FULL_CODE = -28,
     MINIOS_FS_ERROR_READ_ONLY_CODE = -30,
+    MINIOS_FS_ERROR_RANGE_CODE = -34,
     MINIOS_FS_ERROR_NAME_LENGTH_CODE = -36,
     MINIOS_FS_ERROR_NOT_EMPTY_CODE = -39,
     MINIOS_FS_ERROR_LOOP_CODE = -40,
+    MINIOS_FS_ERROR_NO_DATA_CODE = -61,
     MINIOS_FS_ERROR_UNSUPPORTED_CODE = -95,
 };
 
@@ -142,6 +148,10 @@ struct InodeOps {
     bool (*set_metadata)(Inode* inode, u32 mode, u32 uid, u32 gid) = nullptr;
     // 后端持久化可调整的访问/修改时间。失败时 VFS 保留原内存值。
     bool (*set_times)(Inode* inode, u64 atime_ns, u64 mtime_ns) = nullptr;
+    // 后端只刷新访问时间，供读路径延迟写回，不修改 ctime。
+    bool (*set_atime)(Inode* inode, u64 atime_ns) = nullptr;
+    // 后端持久化扩展属性编码块；data 为空表示删除全部扩展属性。失败保留原值。
+    bool (*store_xattrs)(Inode* inode, const u8* data, usize length) = nullptr;
     // 创建符号链接并返回对应的 inode；后端分配失败返回空。
     Inode* (*symlink)(Inode* dir, const char* name, const char* target) = nullptr;
     // 读取符号链接目标，返回写入 out 的字节数（不含终止零），失败返回负值。
@@ -192,12 +202,18 @@ struct Inode {
     u64 atime_ns = 0;
     u64 mtime_ns = 0;
     u64 ctime_ns = 0;
+    bool atime_dirty = false;
     bool anonymous = false;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;
     const FileOps* fops = nullptr;
     void* fs_priv = nullptr;
+    detail::XattrSet* xattrs = nullptr;
+    // 只读权限检查也读取 ACL，故锁对象允许在 const 接口中串行化访问。
+    mutable sync::IrqSpinLock xattr_lock;
+
+    ~Inode();
 
     // 普通缓存文件按 mutation_lock → io_lock → writeback_lock → 后端锁的顺序进入。
     // 淘汰路径不获取 io_lock，避免在分配新页时重入。
@@ -453,6 +469,15 @@ bool unlink(const char* path);
 [[nodiscard]] bool permission_allowed(const Inode& inode, u32 permission_mask);
 // 修改权限和所有者。普通用户只能修改自己文件的权限，只有 root 能修改所有者。
 [[nodiscard]] bool change_mode(Inode* inode, u32 mode);
+// 扩展属性接口返回字节数或负 errno。允许的命名空间与权限规则见各实现注释。
+[[nodiscard]] i64 get_xattr(Inode& inode, const char* name, void* out, usize capacity);
+[[nodiscard]] i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32 flags);
+[[nodiscard]] i64 remove_xattr(Inode* inode, const char* name);
+[[nodiscard]] i64 list_xattrs(Inode& inode, char* out, usize capacity);
+// 从后端读取的 4 KiB 编码块恢复扩展属性，仅供挂载和 inode 缓存装载调用。
+[[nodiscard]] bool load_xattr_block(Inode* inode, const u8* data, usize length);
+// 读取并解析 security.capability；缺失或格式无效返回 false。
+[[nodiscard]] bool read_file_capabilities(Inode& inode, detail::FileCapabilities& out);
 [[nodiscard]] u64 current_time_ns();
 void inode_touch_read(Inode* inode);
 void inode_touch_write(Inode* inode);

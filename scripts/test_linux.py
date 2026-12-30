@@ -29,6 +29,9 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("permissions", "/musl permissions", "permissions-ok", 0),
     ("timestamps", "/musl timestamps", "timestamps-ok", 0),
     ("capabilities", "/musl capabilities", "capabilities-ok", 0),
+    ("xattr", "/musl xattr", "xattr-ok", 0),
+    ("filecaps", "/musl filecaps", "filecaps-ok", 0),
+    ("procinfo", "/musl procinfo", "procinfo-ok", 0),
     ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
     ("compile", "/musl compile", "guest-c-ok\ncompile-ok", 0),
     ("tty", "/musl tty", "tty-ok", 0),
@@ -99,8 +102,8 @@ def initramfs(programs, dynamic_files, tool_files):
         if name == "tail":
             script.append("/bin/cat /tmp/abi/tail-report")
     script.append("/busybox poweroff -f")
-    for path in ("dev", "dev/pts", "proc", "sys", "tmp", "tmp/abi", "usr", "usr/bin", "usr/lib", "usr/include",
-                 "usr/include/bits"):
+    for path in ("dev", "dev/pts", "proc", "sys", "tmp", "tmp/abi", "mnt", "usr", "usr/bin", "usr/lib",
+                 "usr/include", "usr/include/bits"):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
     entry("dev/tty", 0o020666, major=5, minor=0)

@@ -38,6 +38,8 @@ constexpr usize MINIOS_NET_IPV6_RS_BYTES = 16;
 constexpr usize MINIOS_NET_IPV6_RA_HEADER_BYTES = 16;
 constexpr usize MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES = 8;
 constexpr usize MINIOS_NET_IPV6_ROUTER_ENTRIES = 8;
+constexpr u64 MINIOS_NET_IPV6_RS_RETRY_TICKS = 100;
+constexpr u32 MINIOS_NET_IPV6_RS_ATTEMPT_LIMIT = 4;
 constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_PREFIX_BYTE = 0xFE;
 constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_MASK = 0xC0;
 constexpr u8 MINIOS_NET_IPV6_LINK_LOCAL_VALUE = 0x80;
@@ -142,6 +144,8 @@ Ipv6PrefixEntry g_ipv6_prefixes[MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
 Ipv6RouterEntry g_ipv6_routers[MINIOS_NET_IPV6_ROUTER_ENTRIES];
 usize g_ipv6_prefix_cursor = 0;
 usize g_ipv6_router_cursor = 0;
+u64 g_ipv6_rs_last_tick = 0;
+u32 g_ipv6_rs_attempts = 0;
 u8 g_local_mac[6]{};
 lib::Atomic<u16> g_ip_id{1};
 
@@ -344,6 +348,21 @@ bool ipv6_default_router(u8 out[MINIOS_NET_IPV6_ADDR_BYTES]) {
     for (const auto& entry : g_ipv6_routers) {
         if (entry.valid) {
             memcpy(out, entry.address, MINIOS_NET_IPV6_ADDR_BYTES);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ipv6_configuration_present() {
+    sync::IrqLockGuard guard(g_ipv6_config_lock);
+    for (const auto& entry : g_ipv6_prefixes) {
+        if (entry.valid) {
+            return true;
+        }
+    }
+    for (const auto& entry : g_ipv6_routers) {
+        if (entry.valid) {
             return true;
         }
     }
@@ -871,6 +890,8 @@ void ipv6_send_router_solicitation() {
     if (!drivers::virtio_net::is_available()) {
         return;
     }
+    g_ipv6_rs_last_tick = arch::timer::ticks();
+    ++g_ipv6_rs_attempts;
     SkBuff* skb = SkBuff::alloc();
     if (!skb) {
         return;
@@ -1088,6 +1109,14 @@ void net_napi_thread(void*) {
         }
         for (auto& neighbor : g_ipv6_pending) {
             service_ipv6_neighbor(neighbor, now);
+        }
+        if (drivers::virtio_net::is_available()) {
+            const auto rs_due = now - g_ipv6_rs_last_tick >= MINIOS_NET_IPV6_RS_RETRY_TICKS;
+            if (rs_due && g_ipv6_rs_attempts < MINIOS_NET_IPV6_RS_ATTEMPT_LIMIT) {
+                if (!ipv6_configuration_present()) {
+                    ipv6_send_router_solicitation();
+                }
+            }
         }
         if (now - last_timer_tick >= 5ULL) {
             last_timer_tick = now;

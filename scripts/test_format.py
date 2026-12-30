@@ -44,6 +44,7 @@ int main() {
     assert(memcmp(text, "12\0?", 4) == 0);
     check("  -42|-0042|-42  ", "%5d|%05d|%-5d", -42, -42, -42);
     check("0/ff/AB/%/  @", "%u/%x/%X/%%/%3c", 0U, 255U, 171U, '@');
+    check("0/777/0022", "%o/%o/%04o", 0U, 511U, 022U);
     check(" xy|xy |(null)", "%3s|%-3s|%s", "xy", "xy", static_cast<const char*>(nullptr));
     check("-9223372036854775808", "%ld", INT64_MIN);
     check("18446744073709551615", "%lu", UINT64_MAX);

@@ -876,6 +876,8 @@ static bool publish_child(Task* child) {
                 process.cap_inheritable = parent->cap_inheritable;
                 process.cap_permitted = parent->cap_permitted;
                 process.cap_effective = parent->cap_effective;
+                process.cap_bounding = parent->cap_bounding;
+                process.cap_ambient = parent->cap_ambient;
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.cwd, parent->cwd, sizeof(process.cwd));

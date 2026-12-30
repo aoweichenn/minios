@@ -25,6 +25,24 @@ using syscall::copy_from_user;
 using syscall::copy_to_user;
 
 // RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
+constexpr u64 MINIOS_PROC_LINUX_SETXATTR_NUMBER = 5;
+constexpr u64 MINIOS_PROC_LINUX_LSETXATTR_NUMBER = 6;
+constexpr u64 MINIOS_PROC_LINUX_FSETXATTR_NUMBER = 7;
+constexpr u64 MINIOS_PROC_LINUX_GETXATTR_NUMBER = 8;
+constexpr u64 MINIOS_PROC_LINUX_LGETXATTR_NUMBER = 9;
+constexpr u64 MINIOS_PROC_LINUX_FGETXATTR_NUMBER = 10;
+constexpr u64 MINIOS_PROC_LINUX_LISTXATTR_NUMBER = 11;
+constexpr u64 MINIOS_PROC_LINUX_LLISTXATTR_NUMBER = 12;
+constexpr u64 MINIOS_PROC_LINUX_FLISTXATTR_NUMBER = 13;
+constexpr u64 MINIOS_PROC_LINUX_REMOVEXATTR_NUMBER = 14;
+constexpr u64 MINIOS_PROC_LINUX_LREMOVEXATTR_NUMBER = 15;
+constexpr u64 MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER = 16;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_NUMBER = 167;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT = 47;
+constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_IS_SET = 1;
+constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE = 2;
+constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_LOWER = 3;
+constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_CLEAR_ALL = 4;
 constexpr u64 MINIOS_PROC_LINUX_GETCWD_NUMBER = 17;
 constexpr u64 MINIOS_PROC_LINUX_MKDIRAT_NUMBER = 34;
 constexpr u64 MINIOS_PROC_LINUX_UNLINKAT_NUMBER = 35;
@@ -176,6 +194,7 @@ constexpr i64 MINIOS_PROC_LINUX_ERANGE_CODE = -34;
 constexpr i64 MINIOS_PROC_LINUX_ENAMETOOLONG_CODE = -36;
 constexpr i64 MINIOS_PROC_LINUX_ELOOP_CODE = -40;
 constexpr i64 MINIOS_PROC_LINUX_EPERM_CODE = -1;
+constexpr i64 MINIOS_PROC_LINUX_E2BIG_CODE = -7;
 constexpr u32 MINIOS_PROC_LINUX_STATX_BASIC_MASK = 0x7ff;
 constexpr u64 MINIOS_PROC_LINUX_STATX_SYNC_TYPE_MASK = 0x6000;
 constexpr u64 MINIOS_PROC_LINUX_STATX_BLOCK_BYTES = 512;
@@ -339,6 +358,253 @@ i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out) {
         return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
     }
     return 0;
+}
+
+fs::Inode* lookup_xattr_inode_at(sched::Task& task, i32 dirfd, vaddr_t source, bool follow, i64& error) {
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        error = resolved;
+        return nullptr;
+    }
+    if (!path.get()[0]) {
+        error = MINIOS_PROC_LINUX_ENOENT_CODE;
+        return nullptr;
+    }
+    fs::FileError failure{};
+    auto* const inode = fs::lookup_inode(path.get(), &failure, follow);
+    if (!inode) {
+        error = static_cast<i64>(failure);
+    }
+    return inode;
+}
+
+fs::Inode* lookup_xattr_inode_fd(u64 number, i64& error) {
+    const auto file = detail::lookup(number);
+    if (!file || !file->inode) {
+        error = MINIOS_PROC_LINUX_EBADF_CODE;
+        return nullptr;
+    }
+    fs::inode_get_ref(file->inode);
+    return file->inode;
+}
+
+i64 copy_xattr_name(vaddr_t address, char* out) {
+    const auto loaded = syscall::copy_str_from_user(out, address, fs::detail::MINIOS_FS_XATTR_NAME_LIMIT + 1);
+    if (!loaded) {
+        return MINIOS_PROC_LINUX_ERANGE_CODE;
+    }
+    if (!out[0]) {
+        return MINIOS_PROC_LINUX_ERANGE_CODE;
+    }
+    return 0;
+}
+
+i64 setxattr_inode(fs::Inode* inode, vaddr_t name_address, vaddr_t value_address, u64 size, u64 flags) {
+    char name[fs::detail::MINIOS_FS_XATTR_NAME_LIMIT + 1]{};
+    const auto named = copy_xattr_name(name_address, name);
+    if (named) {
+        return named;
+    }
+    if (size > fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT) {
+        return MINIOS_PROC_LINUX_E2BIG_CODE;
+    }
+    u8 value[fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT]{};
+    if (size) {
+        if (!value_address) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!copy_from_user(value, value_address, static_cast<usize>(size))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return fs::set_xattr(inode, name, size ? value : nullptr, static_cast<usize>(size), static_cast<u32>(flags));
+}
+
+i64 setxattr_path(sched::Task& task, vaddr_t path_address, vaddr_t name_address, vaddr_t value_address, u64 size,
+                  u64 flags, bool follow) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(
+        lookup_xattr_inode_at(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), path_address, follow, error));
+    if (!inode) {
+        return error;
+    }
+    return setxattr_inode(inode.get(), name_address, value_address, size, flags);
+}
+
+i64 setxattr_fd(u64 fd, vaddr_t name_address, vaddr_t value_address, u64 size, u64 flags) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(lookup_xattr_inode_fd(fd, error));
+    if (!inode) {
+        return error;
+    }
+    return setxattr_inode(inode.get(), name_address, value_address, size, flags);
+}
+
+i64 getxattr_inode(fs::Inode& inode, vaddr_t name_address, vaddr_t value_address, u64 size) {
+    char name[fs::detail::MINIOS_FS_XATTR_NAME_LIMIT + 1]{};
+    const auto named = copy_xattr_name(name_address, name);
+    if (named) {
+        return named;
+    }
+    u8 value[fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT]{};
+    const auto length = fs::get_xattr(inode, name, value, sizeof(value));
+    if (length < 0) {
+        return length;
+    }
+    if (!size) {
+        return length;
+    }
+    if (size < static_cast<u64>(length)) {
+        return MINIOS_PROC_LINUX_ERANGE_CODE;
+    }
+    if (length) {
+        if (!copy_to_user(value_address, value, static_cast<usize>(length))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return length;
+}
+
+i64 getxattr_path(sched::Task& task, vaddr_t path_address, vaddr_t name_address, vaddr_t value_address, u64 size,
+                  bool follow) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(
+        lookup_xattr_inode_at(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), path_address, follow, error));
+    if (!inode) {
+        return error;
+    }
+    return getxattr_inode(*inode, name_address, value_address, size);
+}
+
+i64 getxattr_fd(u64 fd, vaddr_t name_address, vaddr_t value_address, u64 size) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(lookup_xattr_inode_fd(fd, error));
+    if (!inode) {
+        return error;
+    }
+    return getxattr_inode(*inode, name_address, value_address, size);
+}
+
+i64 listxattr_inode(fs::Inode& inode, vaddr_t list_address, u64 size) {
+    const auto total = fs::list_xattrs(inode, nullptr, 0);
+    if (total < 0) {
+        return total;
+    }
+    if (!size) {
+        return total;
+    }
+    if (size < static_cast<u64>(total)) {
+        return MINIOS_PROC_LINUX_ERANGE_CODE;
+    }
+    if (!total) {
+        return 0;
+    }
+    auto* const names = new char[static_cast<usize>(total)];
+    if (!names) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto copied = fs::list_xattrs(inode, names, static_cast<usize>(total));
+    if (copied < 0) {
+        delete[] names;
+        return copied;
+    }
+    if (!copy_to_user(list_address, names, static_cast<usize>(copied))) {
+        delete[] names;
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    delete[] names;
+    return copied;
+}
+
+i64 listxattr_path(sched::Task& task, vaddr_t path_address, vaddr_t list_address, u64 size, bool follow) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(
+        lookup_xattr_inode_at(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), path_address, follow, error));
+    if (!inode) {
+        return error;
+    }
+    return listxattr_inode(*inode, list_address, size);
+}
+
+i64 listxattr_fd(u64 fd, vaddr_t list_address, u64 size) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(lookup_xattr_inode_fd(fd, error));
+    if (!inode) {
+        return error;
+    }
+    return listxattr_inode(*inode, list_address, size);
+}
+
+i64 removexattr_inode(fs::Inode* inode, vaddr_t name_address) {
+    char name[fs::detail::MINIOS_FS_XATTR_NAME_LIMIT + 1]{};
+    const auto named = copy_xattr_name(name_address, name);
+    if (named) {
+        return named;
+    }
+    return fs::remove_xattr(inode, name);
+}
+
+i64 removexattr_path(sched::Task& task, vaddr_t path_address, vaddr_t name_address, bool follow) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(
+        lookup_xattr_inode_at(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), path_address, follow, error));
+    if (!inode) {
+        return error;
+    }
+    return removexattr_inode(inode.get(), name_address);
+}
+
+i64 removexattr_fd(u64 fd, vaddr_t name_address) {
+    i64 error = 0;
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(lookup_xattr_inode_fd(fd, error));
+    if (!inode) {
+        return error;
+    }
+    return removexattr_inode(inode.get(), name_address);
+}
+
+bool valid_ambient_capability(u64 capability) {
+    return capability <= sched::MINIOS_SCHED_CAPABILITY_FULL_CAPABILITY_INDEX;
+}
+
+i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (option != MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (arg4 || arg5) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_CLEAR_ALL) {
+        if (arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        process.cap_ambient = 0;
+        return 0;
+    }
+    if (!valid_ambient_capability(arg3)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto mask = 1ULL << arg3;
+    if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_IS_SET) {
+        return (process.cap_ambient & mask) != 0;
+    }
+    if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE) {
+        if ((process.cap_permitted & mask) == 0 || (process.cap_inheritable & mask) == 0) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        process.cap_ambient |= mask;
+        return 0;
+    }
+    if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_LOWER) {
+        process.cap_ambient &= ~mask;
+        return 0;
+    }
+    return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
 i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
@@ -934,6 +1200,7 @@ void clear_capabilities(sched::Process& process) {
     process.cap_inheritable = 0;
     process.cap_permitted = 0;
     process.cap_effective = 0;
+    process.cap_ambient = 0;
 }
 
 void sync_capabilities_after_uid(sched::Process& process) {
@@ -1027,6 +1294,7 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     process.cap_effective = effective;
     process.cap_permitted = permitted;
     process.cap_inheritable = inheritable;
+    process.cap_ambient &= permitted & inheritable;
     return 0;
 }
 
@@ -1656,6 +1924,45 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             const auto mask = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
             const auto size = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
             return detail::epoll_wait(a, b, static_cast<i32>(c), static_cast<i32>(d), mask, size);
+        }
+        case MINIOS_PROC_LINUX_SETXATTR_NUMBER: {
+            return setxattr_path(*task, a, b, c, d, e, true);
+        }
+        case MINIOS_PROC_LINUX_LSETXATTR_NUMBER: {
+            return setxattr_path(*task, a, b, c, d, e, false);
+        }
+        case MINIOS_PROC_LINUX_FSETXATTR_NUMBER: {
+            return setxattr_fd(a, b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_GETXATTR_NUMBER: {
+            return getxattr_path(*task, a, b, c, d, true);
+        }
+        case MINIOS_PROC_LINUX_LGETXATTR_NUMBER: {
+            return getxattr_path(*task, a, b, c, d, false);
+        }
+        case MINIOS_PROC_LINUX_FGETXATTR_NUMBER: {
+            return getxattr_fd(a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_LISTXATTR_NUMBER: {
+            return listxattr_path(*task, a, b, c, true);
+        }
+        case MINIOS_PROC_LINUX_LLISTXATTR_NUMBER: {
+            return listxattr_path(*task, a, b, c, false);
+        }
+        case MINIOS_PROC_LINUX_FLISTXATTR_NUMBER: {
+            return listxattr_fd(a, b, c);
+        }
+        case MINIOS_PROC_LINUX_REMOVEXATTR_NUMBER: {
+            return removexattr_path(*task, a, b, true);
+        }
+        case MINIOS_PROC_LINUX_LREMOVEXATTR_NUMBER: {
+            return removexattr_path(*task, a, b, false);
+        }
+        case MINIOS_PROC_LINUX_FREMOVEXATTR_NUMBER: {
+            return removexattr_fd(a, b);
+        }
+        case MINIOS_PROC_LINUX_PRCTL_NUMBER: {
+            return prctl_call(*task, a, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_PIPE2_NUMBER: {
             return detail::create_pipe(*task->fd_table, a, b);

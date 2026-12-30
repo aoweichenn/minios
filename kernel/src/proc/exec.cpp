@@ -236,7 +236,7 @@ struct FileBytes {
     FileBytes& operator=(const FileBytes&) = delete;
 };
 
-i64 read_file_bytes(const char* path, FileBytes& out) {
+i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabilities* capabilities = nullptr) {
     fs::FileError error{};
     lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
     if (!file) {
@@ -247,6 +247,9 @@ i64 read_file_bytes(const char* path, FileBytes& out) {
     }
     if (!fs::permission_allowed(*file->inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
         return MINIOS_PROC_EXEC_ACCESS_ERROR;
+    }
+    if (capabilities) {
+        (void)fs::read_file_capabilities(*file->inode, *capabilities);
     }
     const auto size = fs::file_size(*file->inode);
     if (!size || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
@@ -273,6 +276,29 @@ i64 read_file_bytes(const char* path, FileBytes& out) {
     return 0;
 }
 
+void apply_exec_capabilities(sched::Process& process, const fs::detail::FileCapabilities& capabilities) {
+    if (process.euid == 0) {
+        process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        return;
+    }
+    const auto privileged = capabilities.present && (capabilities.permitted != 0 || capabilities.inheritable != 0);
+    const auto ambient = privileged ? 0ULL : process.cap_ambient;
+    auto permitted = ambient;
+    auto effective = ambient;
+    if (capabilities.present) {
+        const auto file_permitted = capabilities.permitted & process.cap_bounding;
+        const auto inherited = process.cap_inheritable & capabilities.inheritable;
+        permitted |= file_permitted | inherited;
+        if (capabilities.effective) {
+            effective = permitted;
+        }
+    }
+    process.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_effective = effective & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_ambient = ambient & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+}
+
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
 class PendingImage {
 public:
@@ -281,7 +307,7 @@ public:
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
         FileBytes main_file;
-        const auto read = read_file_bytes(path, main_file);
+        const auto read = read_file_bytes(path, main_file, linux_abi ? &this->capabilities_ : nullptr);
         if (read) {
             return read;
         }
@@ -408,6 +434,9 @@ public:
             }
         }
         if (task.mm->linux_abi) {
+            if (task.process) {
+                apply_exec_capabilities(*task.process, this->capabilities_);
+            }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(
                 [](void* context, fs::File* file) {
@@ -424,7 +453,9 @@ public:
 private:
     lib::ScopedOwner<mm::MmStruct, mm::mm_destroy> space_{mm::mm_create()};
     elf::LoadResult image_{};
+    fs::detail::FileCapabilities capabilities_{};
 };
+
 }  // namespace
 
 i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, vaddr_t envp) {

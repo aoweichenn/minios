@@ -16,8 +16,8 @@ constexpr char MINIOS_LAB_SQLITE_WAL_SUFFIX[] = "-wal";
 constexpr char MINIOS_LAB_SQLITE_SHM_SUFFIX[] = "-shm";
 constexpr int32_t MINIOS_LAB_SQLITE_LOCK_START = 10;
 constexpr int32_t MINIOS_LAB_SQLITE_LOCK_LENGTH = 10;
-constexpr int32_t MINIOS_LAB_SQLITE_WRITER_COUNT = 2;
-constexpr int32_t MINIOS_LAB_SQLITE_ROWS_PER_WRITER = 12;
+constexpr int32_t MINIOS_LAB_SQLITE_WRITER_COUNT = 3;
+constexpr int32_t MINIOS_LAB_SQLITE_ROWS_PER_WRITER = 8;
 constexpr int32_t MINIOS_LAB_SQLITE_TOTAL_ROWS = MINIOS_LAB_SQLITE_WRITER_COUNT * MINIOS_LAB_SQLITE_ROWS_PER_WRITER;
 
 int32_t report(const char* line) {
@@ -413,6 +413,51 @@ int32_t writer_child(int32_t worker) {
     return 0;
 }
 
+int32_t reader_child(int32_t ready_fd, int32_t done_fd) {
+    sqlite3* db = nullptr;
+    if (open_wal_database(&db) != 0) {
+        return 1;
+    }
+    if (exec_sql_retry(db, "BEGIN;") != SQLITE_OK) {
+        sqlite3_close(db);
+        return 2;
+    }
+    int32_t count = 0;
+    if (!query_int(db, "SELECT COUNT(*) FROM t;", count) || count != 1) {
+        sqlite3_close(db);
+        return 3;
+    }
+    const char ready = 'r';
+    if (!write_all(ready_fd, &ready, 1)) {
+        sqlite3_close(db);
+        return 4;
+    }
+    char done = 0;
+    if (read(done_fd, &done, 1) != 1 || done != 'd') {
+        sqlite3_close(db);
+        return 5;
+    }
+    int32_t snapshot_count = 0;
+    if (!query_int(db, "SELECT COUNT(*) FROM t;", snapshot_count) || snapshot_count != 1) {
+        sqlite3_close(db);
+        return 6;
+    }
+    if (exec_sql_retry(db, "COMMIT;") != SQLITE_OK) {
+        sqlite3_close(db);
+        return 7;
+    }
+    if (!query_int(db, "SELECT COUNT(*) FROM t;", count) || count != MINIOS_LAB_SQLITE_TOTAL_ROWS + 1) {
+        sqlite3_close(db);
+        return 8;
+    }
+    if (!query_text(db, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(db);
+        return 9;
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
 int32_t check_wal_writers() {
     char wal_path[128]{};
     char shm_path[128]{};
@@ -425,15 +470,43 @@ int32_t check_wal_writers() {
     if (open_wal_database(&db) != 0) {
         return 20;
     }
+    if (!query_text(db, "PRAGMA journal_mode=WAL;", "wal")) {
+        sqlite3_close(db);
+        return 20;
+    }
     if (!exec_sql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES('base');")) {
         sqlite3_close(db);
         return 21;
     }
     sqlite3_close(db);
     int32_t gate[2]{};
+    int32_t reader_ready[2]{};
+    int32_t reader_done[2]{};
     if (pipe(gate) != 0) {
         return 22;
     }
+    if (pipe(reader_ready) != 0) {
+        return 22;
+    }
+    if (pipe(reader_done) != 0) {
+        return 22;
+    }
+    const auto reader = fork();
+    if (reader < 0) {
+        return 22;
+    }
+    if (!reader) {
+        close(gate[0]);
+        close(gate[1]);
+        close(reader_ready[0]);
+        close(reader_done[1]);
+        const auto code = reader_child(reader_ready[1], reader_done[0]);
+        close(reader_ready[1]);
+        close(reader_done[0]);
+        _exit(code);
+    }
+    close(reader_ready[1]);
+    close(reader_done[0]);
     int32_t workers[MINIOS_LAB_SQLITE_WRITER_COUNT]{};
     for (int32_t i = 0; i < MINIOS_LAB_SQLITE_WRITER_COUNT; ++i) {
         workers[i] = fork();
@@ -450,15 +523,31 @@ int32_t check_wal_writers() {
         }
     }
     close(gate[0]);
-    const char release[MINIOS_LAB_SQLITE_WRITER_COUNT] = {'g', 'g'};
+    char ready = 0;
+    if (read(reader_ready[0], &ready, 1) != 1 || ready != 'r') {
+        return 24;
+    }
+    close(reader_ready[0]);
+    char release[MINIOS_LAB_SQLITE_WRITER_COUNT]{};
+    for (auto& token : release) {
+        token = 'g';
+    }
     if (!write_all(gate[1], release, sizeof(release))) {
         return 24;
     }
     close(gate[1]);
     for (const auto worker : workers) {
         if (!wait_ok(worker)) {
-            return 25;
+            return 32;
         }
+    }
+    const char done = 'd';
+    if (!write_all(reader_done[1], &done, 1)) {
+        return 33;
+    }
+    close(reader_done[1]);
+    if (!wait_ok(reader)) {
+        return 34;
     }
     sqlite3* check = nullptr;
     if (open_wal_database(&check) != 0) {
@@ -472,6 +561,18 @@ int32_t check_wal_writers() {
     if (!query_text(check, "PRAGMA integrity_check;", "ok")) {
         sqlite3_close(check);
         return 28;
+    }
+    if (exec_sql_retry(check, "PRAGMA wal_checkpoint(TRUNCATE);") != SQLITE_OK) {
+        sqlite3_close(check);
+        return 29;
+    }
+    if (!query_int(check, "SELECT COUNT(*) FROM t;", count) || count != MINIOS_LAB_SQLITE_TOTAL_ROWS + 1) {
+        sqlite3_close(check);
+        return 30;
+    }
+    if (!query_text(check, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(check);
+        return 31;
     }
     sqlite3_close(check);
     return 0;

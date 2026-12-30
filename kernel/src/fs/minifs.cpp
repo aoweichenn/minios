@@ -25,6 +25,8 @@ constexpr u64 MINIOS_FS_MINIFS_FILE_LIMIT_BYTES = (static_cast<u64>(UINT32_MAX) 
 constexpr usize MINIOS_FS_MINIFS_INODE_BUCKETS = 256;
 constexpr u32 MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS = 32;
 constexpr u64 MINIOS_FS_MINIFS_OWNER_ID_MASK = 0xFFFFFFFFULL;
+constexpr u32 MINIOS_FS_MINIFS_RESERVED_ATIME_SHIFT_BITS = 32;
+constexpr u64 MINIOS_FS_MINIFS_RESERVED_XATTR_MASK = 0xFFFFFFFFULL;
 
 sync::IrqSpinLock g_fs_lock;
 MiniSuperblock g_sb_disk{};
@@ -48,9 +50,23 @@ alignas(u64) u8 g_ext_buf2[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTE
 alignas(u64) u8 g_gdt_blk_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 alignas(u64) u8 g_copy_buf[mm::MINIOS_MM_PAGE_SIZE_BYTES];
 alignas(u64) u8 g_dir_buf[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
+alignas(u64) u8 g_xattr_buf[detail::MINIOS_FS_XATTR_BLOCK_BYTES];
 alignas(u64) u8 g_zero_blk[drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES];
 
 extern const InodeOps MINIOS_FS_MINIFS_INODE_OPS;
+
+u64 inode_xattr_block(const DiskInode& di) {
+    return di.eh.reserved & MINIOS_FS_MINIFS_RESERVED_XATTR_MASK;
+}
+
+u32 inode_atime_tick(const DiskInode& di) {
+    return static_cast<u32>(di.eh.reserved >> MINIOS_FS_MINIFS_RESERVED_ATIME_SHIFT_BITS);
+}
+
+void set_inode_reserved(DiskInode& di, u64 xattr_block, u32 atime_tick) {
+    di.eh.reserved = (xattr_block & MINIOS_FS_MINIFS_RESERVED_XATTR_MASK) |
+                     (static_cast<u64>(atime_tick) << MINIOS_FS_MINIFS_RESERVED_ATIME_SHIFT_BITS);
+}
 
 // 挂载后持有 g_fs_lock。提交时已保留组描述符和 inode 的新版本，
 // 只需重放日志，不得在原位置混有新旧块时读取元数据或覆盖日志。
@@ -718,12 +734,21 @@ Inode* cache_inode_locked(const DiskInode& di) {
     v->gid = static_cast<u32>(di.reserved_u64 & MINIOS_FS_MINIFS_OWNER_ID_MASK);
     const auto mtime = di.mtime_tick * MINIOS_FS_TIME_NS_PER_TIMER_TICK;
     const auto ctime = di.ctime_tick * MINIOS_FS_TIME_NS_PER_TIMER_TICK;
+    const auto atime = static_cast<u64>(inode_atime_tick(di)) * MINIOS_FS_TIME_NS_PER_TIMER_TICK;
     v->mtime_ns = mtime ? mtime : current_time_ns();
     v->ctime_ns = ctime ? ctime : v->mtime_ns;
-    v->atime_ns = v->mtime_ns;
+    v->atime_ns = atime ? atime : v->mtime_ns;
     v->sb = g_vfs_sb;
     v->iops = &MINIOS_FS_MINIFS_INODE_OPS;
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
+    const auto xattr_block = inode_xattr_block(di);
+    if (xattr_block) {
+        const auto loaded_xattrs = read_meta_blk(xattr_block, g_xattr_buf);
+        if (!loaded_xattrs || !load_xattr_block(v, g_xattr_buf, sizeof(g_xattr_buf))) {
+            delete v;
+            return nullptr;
+        }
+    }
     const auto inserted = inode_ht_insert_locked(v);
     if (!inserted) {
         delete v;
@@ -769,7 +794,6 @@ bool mini_set_metadata(Inode* inode, u32 mode, u32 uid, u32 gid) {
 }
 
 bool mini_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
-    (void)atime_ns;
     if (!inode) {
         return false;
     }
@@ -784,6 +808,8 @@ bool mini_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
         return false;
     }
     di.mtime_tick = mtime_ns / MINIOS_FS_TIME_NS_PER_TIMER_TICK;
+    const auto atime_tick = static_cast<u32>(atime_ns / MINIOS_FS_TIME_NS_PER_TIMER_TICK);
+    set_inode_reserved(di, inode_xattr_block(di), atime_tick);
     di.ctime_tick = arch::timer::ticks();
     MetadataTransaction tx;
     if (!tx) {
@@ -792,6 +818,101 @@ bool mini_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
     const auto saved = write_disk_inode_wal_locked(tx, di);
     if (!saved) {
         return false;
+    }
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
+    }
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*inode);
+    }
+    return true;
+}
+
+bool mini_set_atime(Inode* inode, u64 atime_ns) {
+    if (!inode) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto ready = recover_locked();
+    if (!ready) {
+        return false;
+    }
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(inode->ino), di);
+    if (!loaded || di.ino != inode->ino) {
+        return false;
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    const auto atime_tick = static_cast<u32>(atime_ns / MINIOS_FS_TIME_NS_PER_TIMER_TICK);
+    set_inode_reserved(di, inode_xattr_block(di), atime_tick);
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return false;
+    }
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
+    }
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*inode);
+    }
+    return true;
+}
+
+bool mini_store_xattrs(Inode* inode, const u8* data, usize length) {
+    if (!inode) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto ready = recover_locked();
+    if (!ready) {
+        return false;
+    }
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(inode->ino), di);
+    if (!loaded || di.ino != inode->ino) {
+        return false;
+    }
+    if (length > detail::MINIOS_FS_XATTR_BLOCK_BYTES) {
+        return false;
+    }
+    if (length && !data) {
+        return false;
+    }
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    const auto old_block = inode_xattr_block(di);
+    const auto atime_tick = inode_atime_tick(di);
+    auto new_block = 0ULL;
+    if (length) {
+        const auto group = (di.ino - 1) / g_sb_disk.inodes_per_group;
+        new_block = alloc_block_wal_locked(tx, group);
+        if (!new_block) {
+            return false;
+        }
+        memset(g_xattr_buf, 0, sizeof(g_xattr_buf));
+        memcpy(g_xattr_buf, data, length);
+        if (!journal::log_write(new_block, g_xattr_buf)) {
+            return false;
+        }
+    }
+    set_inode_reserved(di, new_block, atime_tick);
+    di.ctime_tick = arch::timer::ticks();
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return false;
+    }
+    if (old_block && old_block != new_block) {
+        const auto released = free_block_wal_locked(tx, old_block);
+        if (!released) {
+            return false;
+        }
     }
     const auto committed = tx.commit();
     if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
@@ -1242,6 +1363,13 @@ bool reclaim_inode_locked(MetadataTransaction& tx, const DiskInode& di) {
     const auto freed = free_data_locked(tx, di);
     if (!freed) {
         return false;
+    }
+    const auto xattr_block = inode_xattr_block(di);
+    if (xattr_block) {
+        const auto released = free_block_wal_locked(tx, xattr_block);
+        if (!released) {
+            return false;
+        }
     }
     // 写回时仍需要原编号定位 inode 表中的槽位。
     DiskInode cleared{};
@@ -1766,7 +1894,9 @@ bool trim_tree_locked(MetadataTransaction& tx, DiskInode& di, u64 pages) {
         }
         --di.eh.entries;
     }
+    const auto xattr_block = di.eh.reserved;
     init_inode_extents(di);
+    di.eh.reserved = xattr_block;
     return true;
 }
 
@@ -1881,8 +2011,10 @@ abi::PublishResult mini_replace(Inode* target, Inode* stage) {
     if (!tx) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
     }
+    const auto xattr_block = old.eh.reserved;
     auto next = old;
     init_inode_extents(next);
+    next.eh.reserved = xattr_block;
     const auto staged = stage_blocks_locked(tx, next, stage);
     if (!staged) {
         return MINIOS_ABI_FILE_NOT_PUBLISHED;
@@ -1925,6 +2057,8 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .replace = mini_replace,
     .set_metadata = mini_set_metadata,
     .set_times = mini_set_times,
+    .set_atime = mini_set_atime,
+    .store_xattrs = mini_store_xattrs,
     .destroy = mini_destroy_inode,
 };
 

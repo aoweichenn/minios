@@ -28,7 +28,7 @@ def boot(root, backend, cpus, run):
     with Peer(ipv4=False) as peer:
         command = [os.environ.get("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
                    "-nographic", "-smp", str(cpus), "-m", "128M", "-kernel", kernel,
-                   "-netdev", "user,id=net0",
+                   "-netdev", "user,id=net0,ipv6=off",
                    "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
                    "-netdev", "hubport,id=hub0,hubid=0",
                    "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",

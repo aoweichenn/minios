@@ -7,6 +7,7 @@ namespace lib::detail {
 namespace {
 constexpr usize MINIOS_LIB_FORMAT_MAX_FIELD_WIDTH = 4096;
 constexpr u32 MINIOS_LIB_FORMAT_DECIMAL_BASE = 10;
+constexpr u32 MINIOS_LIB_FORMAT_OCTAL_BASE = 8;
 constexpr u32 MINIOS_LIB_FORMAT_HEX_BASE = 16;
 constexpr usize MINIOS_LIB_FORMAT_HEX_DIGITS_PER_BYTE = 2;
 constexpr usize MINIOS_LIB_FORMAT_POINTER_DIGITS = sizeof(void*) * MINIOS_LIB_FORMAT_HEX_DIGITS_PER_BYTE;
@@ -146,6 +147,9 @@ void vformat(Sink out, const char* fmt, va_list args) {
                 write_signed(out, field, value);
                 break;
             }
+            case 'o': {
+                [[fallthrough]];
+            }
             case 'x': {
                 [[fallthrough]];
             }
@@ -154,7 +158,12 @@ void vformat(Sink out, const char* fmt, va_list args) {
             }
             case 'u': {
                 const auto value = field.wide ? va_arg(args, u64) : static_cast<u64>(va_arg(args, u32));
-                const auto base = field.conversion == 'u' ? MINIOS_LIB_FORMAT_DECIMAL_BASE : MINIOS_LIB_FORMAT_HEX_BASE;
+                auto base = MINIOS_LIB_FORMAT_HEX_BASE;
+                if (field.conversion == 'u') {
+                    base = MINIOS_LIB_FORMAT_DECIMAL_BASE;
+                } else if (field.conversion == 'o') {
+                    base = MINIOS_LIB_FORMAT_OCTAL_BASE;
+                }
                 write_number(out, field, value, base);
                 break;
             }

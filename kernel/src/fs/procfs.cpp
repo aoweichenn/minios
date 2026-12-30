@@ -10,6 +10,7 @@
 #include <mm/slub.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace fs {
@@ -22,16 +23,184 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_STAT_KIND = 2,
     MINIOS_FS_PROCFS_MOUNTS_KIND = 3,
     MINIOS_FS_PROCFS_VM_STAT_KIND = 4,
-    MINIOS_FS_PROCFS_CGROUPS_KIND = 5
+    MINIOS_FS_PROCFS_CGROUPS_KIND = 5,
+    MINIOS_FS_PROCFS_STATUS_KIND = 6,
+    MINIOS_FS_PROCFS_PID_DIR_KIND = 7
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 1536;
+constexpr usize MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 32;
+constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = 0xFFFFFFFFULL;
 struct Snapshot {
     char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
     usize size = 0;
 };
 
-usize render_snapshot(ProcEntryKind kind, char* tmp) {
+usize proc_key(ProcEntryKind kind, u32 pid = 0) {
+    return (static_cast<usize>(kind) << MINIOS_FS_PROCFS_KEY_KIND_SHIFT) |
+           (static_cast<usize>(pid) & MINIOS_FS_PROCFS_KEY_PID_MASK);
+}
+
+ProcEntryKind proc_key_kind(const Inode* inode) {
+    const auto value = reinterpret_cast<usize>(inode->fs_priv);
+    return static_cast<ProcEntryKind>(value >> MINIOS_FS_PROCFS_KEY_KIND_SHIFT);
+}
+
+u32 proc_key_pid(const Inode* inode) {
+    const auto value = reinterpret_cast<usize>(inode->fs_priv);
+    return static_cast<u32>(value & MINIOS_FS_PROCFS_KEY_PID_MASK);
+}
+
+struct StatusInfo {
+    bool present = false;
+    char name[32]{};
+    sched::TaskState state = sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
+    u32 pid = 0;
+    u32 tgid = 0;
+    u32 ppid = 0;
+    u32 uid = 0;
+    u32 euid = 0;
+    u32 suid = 0;
+    u32 gid = 0;
+    u32 egid = 0;
+    u32 sgid = 0;
+    u32 umask = 0;
+    u32 group_count = 0;
+    u32 groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
+    u64 cap_inheritable = 0;
+    u64 cap_permitted = 0;
+    u64 cap_effective = 0;
+    u64 cap_bounding = 0;
+    u64 cap_ambient = 0;
+};
+
+void capture_status(sched::Task* task, StatusInfo& info) {
+    if (!task) {
+        return;
+    }
+    info.present = true;
+    memcpy(info.name, task->name, sizeof(info.name));
+    info.state = task->state;
+    info.pid = task->visible_pid();
+    info.tgid = task->group_leader().visible_pid();
+    info.ppid = task->visible_ppid();
+    const auto* const process = task->process;
+    if (!process) {
+        return;
+    }
+    info.uid = process->uid;
+    info.euid = process->euid;
+    info.suid = process->suid;
+    info.gid = process->gid;
+    info.egid = process->egid;
+    info.sgid = process->sgid;
+    info.umask = process->umask;
+    info.group_count = process->group_count;
+    memcpy(info.groups, process->groups, sizeof(info.groups));
+    info.cap_inheritable = process->cap_inheritable;
+    info.cap_permitted = process->cap_permitted;
+    info.cap_effective = process->cap_effective;
+    info.cap_bounding = process->cap_bounding;
+    info.cap_ambient = process->cap_ambient;
+}
+
+struct StatusSearch {
+    u32 pid = 0;
+    const proc::PidNamespace* pid_ns = nullptr;
+    StatusInfo info{};
+};
+
+void find_status_task(sched::Task* task, void* raw) {
+    auto& search = *static_cast<StatusSearch*>(raw);
+    if (search.info.present || !task) {
+        return;
+    }
+    if (task->pid_ns != search.pid_ns) {
+        return;
+    }
+    if (task->visible_pid() != search.pid) {
+        return;
+    }
+    capture_status(task, search.info);
+}
+
+bool status_task_exists(u32 pid) {
+    if (!pid) {
+        return true;
+    }
+    const auto* const viewer = sched::current();
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
+    sched::for_each_task(find_status_task, &search);
+    return search.info.present;
+}
+
+usize render_status(char* tmp, usize capacity, u32 pid) {
+    StatusInfo info{};
+    if (pid == 0) {
+        capture_status(sched::current(), info);
+    } else {
+        const auto* const viewer = sched::current();
+        StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
+        sched::for_each_task(find_status_task, &search);
+        info = search.info;
+    }
+    if (!info.present) {
+        return lib::ksnprintf(tmp, capacity, "Name:\t-\n");
+    }
+    const char* state = "R (running)";
+    switch (info.state) {
+        case sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE: {
+            state = "S (sleeping)";
+            break;
+        }
+        case sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE: {
+            state = "Z (zombie)";
+            break;
+        }
+        case sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE: {
+            state = "R (runnable)";
+            break;
+        }
+        default: {
+            break;
+        }
+    }
+    usize used = 0;
+    auto append = [&](const char* format, const auto&... values) {
+        if (used >= capacity) {
+            return;
+        }
+        const auto written = lib::ksnprintf(tmp + used, capacity - used, format, values...);
+        used += written;
+        if (used >= capacity) {
+            used = capacity - 1;
+        }
+    };
+    append("Name:\t%s\n", info.name);
+    append("Umask:\t%04o\n", info.umask);
+    append("State:\t%s\n", state);
+    append("Tgid:\t%u\n", info.tgid);
+    append("Pid:\t%u\n", info.pid);
+    append("PPid:\t%u\n", info.ppid);
+    append("Uid:\t%u\t%u\t%u\t%u\n", info.uid, info.euid, info.suid, info.euid);
+    append("Gid:\t%u\t%u\t%u\t%u\n", info.gid, info.egid, info.sgid, info.egid);
+    append("%s", "Groups:");
+    for (u32 i = 0; i < info.group_count; ++i) {
+        append("\t%u", info.groups[i]);
+    }
+    append("%s", "\n");
+    append("CapInh:\t%016lx\n", info.cap_inheritable);
+    append("CapPrm:\t%016lx\n", info.cap_permitted);
+    append("CapEff:\t%016lx\n", info.cap_effective);
+    append("CapBnd:\t%016lx\n", info.cap_bounding);
+    append("CapAmb:\t%016lx\n", info.cap_ambient);
+    return used;
+}
+
+usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
+        return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
     usize total = 0;
 
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND) {
@@ -120,8 +289,8 @@ isize proc_read(File* file, void* buf, usize len) {
         file->priv = snapshot;
     }
     if (!file->offset || !snapshot->size) {
-        const auto kind = static_cast<ProcEntryKind>(reinterpret_cast<usize>(file->inode->fs_priv));
-        snapshot->size = render_snapshot(kind, snapshot->bytes);
+        const auto kind = proc_key_kind(file->inode);
+        snapshot->size = render_snapshot(kind, snapshot->bytes, proc_key_pid(file->inode));
     }
     if (file->offset >= snapshot->size) {
         return 0;
@@ -145,16 +314,34 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .close = proc_close,
 };
 
-Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind) {
-    auto* ino = new Inode();
+extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
+
+Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid = 0) {
+    auto* const ino = new Inode();
     if (!ino) {
         return nullptr;
     }
     ino->ino = ino_num;
     ino->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     ino->sb = sb;
     ino->fops = &MINIOS_FS_PROCFS_FILE_OPS;
-    ino->fs_priv = reinterpret_cast<void*>(static_cast<usize>(kind));
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(kind, pid));
+    ino->init_lists();
+    return ino;
+}
+
+Inode* make_proc_pid_dir(Superblock* sb, u64 ino_num, u32 pid) {
+    auto* const ino = new Inode();
+    if (!ino) {
+        return nullptr;
+    }
+    ino->ino = ino_num;
+    ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
+    ino->sb = sb;
+    ino->iops = &MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
+    ino->fs_priv = reinterpret_cast<void*>(proc_key(ProcEntryKind::MINIOS_FS_PROCFS_PID_DIR_KIND, pid));
     ino->init_lists();
     return ino;
 }
@@ -165,8 +352,30 @@ Inode* g_proc_mounts = nullptr;
 Inode* g_proc_vmstat = nullptr;
 Inode* g_proc_cgroups = nullptr;
 
+lib::Atomic<u64> g_proc_next_ino{200};
+
+bool parse_pid(const char* text, u32& out) {
+    if (!text || !text[0]) {
+        return false;
+    }
+    u64 value = 0;
+    for (const char* p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        value = value * 10 + static_cast<u64>(*p - '0');
+        if (value > UINT32_MAX) {
+            return false;
+        }
+    }
+    if (!value) {
+        return false;
+    }
+    out = static_cast<u32>(value);
+    return true;
+}
+
 LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
-    (void)dir;
     if (strcmp(name, "meminfo") == 0) {
         return {g_proc_meminfo};
     }
@@ -182,12 +391,41 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     if (strcmp(name, "cgroups") == 0) {
         return {g_proc_cgroups};
     }
-    return {};
+    if (strcmp(name, "self") == 0) {
+        auto* const inode = make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), 0);
+        return {inode};
+    }
+    u32 pid = 0;
+    if (!parse_pid(name, pid)) {
+        return {};
+    }
+    if (!status_task_exists(pid)) {
+        return {};
+    }
+    auto* const inode = make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), pid);
+    return {inode};
 }
 
+LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
+    if (strcmp(name, "status") != 0) {
+        return {};
+    }
+    const auto pid = proc_key_pid(dir);
+    if (pid != 0 && !status_task_exists(pid)) {
+        return {};
+    }
+    auto* const inode =
+        make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND, pid);
+    return {inode};
+}
+
+const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS = {
+    .lookup = proc_pid_lookup,
+};
+
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    constexpr usize MINIOS_FS_PROCFS_FILE_COUNT = 5;
-    const char* const names[MINIOS_FS_PROCFS_FILE_COUNT] = {"meminfo", "stat", "mounts", "vmstat", "cgroups"};
+    constexpr usize MINIOS_FS_PROCFS_FILE_COUNT = 6;
+    const char* const names[MINIOS_FS_PROCFS_FILE_COUNT] = {"meminfo", "stat", "mounts", "vmstat", "cgroups", "self"};
     if (skip >= MINIOS_FS_PROCFS_FILE_COUNT) {
         return 0;
     }
@@ -195,10 +433,10 @@ isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const auto n = max_entries < available ? max_entries : available;
     for (usize i = 0; i < n; ++i) {
         const auto* const name = names[skip + i];
-        // These built-in names fit in the ABI field. Include the terminator.
         memcpy(out[i].name, name, strlen(name) + 1);
         out[i].ino = 100 + skip + i;
-        out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        out[i].type =
+            skip + i == 5 ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
         out[i].size = 0;
     }
     return n;
@@ -252,6 +490,7 @@ Superblock* create_procfs() {
     g_proc_cgroups = cgroups.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
     root_ino->sb = sb.get();
     root_ino->iops = &MINIOS_FS_PROCFS_DIR_INODE_OPS;
     root_ino->init_lists();

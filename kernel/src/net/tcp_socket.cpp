@@ -1159,6 +1159,9 @@ ConnectionMatch match_connection(const IncomingSegment& segment, const SockAddr&
         if (s.accepted_child != child || !matches_address_sock(s, dest)) {
             return false;
         }
+        if (child && s.peer.port != segment.sport) {
+            return false;
+        }
         sync::IrqLockGuard guard(s.lock);
         if (s.tcp_state == TcpState::MINIOS_NET_TCP_CLOSED_STATE) {
             return false;

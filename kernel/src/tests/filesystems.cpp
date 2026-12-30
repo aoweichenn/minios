@@ -1739,8 +1739,20 @@ void check_filesystems() {
     auto* const interrupted = open(MINIOS_FS_TEST_MARKER_PATH);
     drivers::virtio_blk::fail_read_once(0);
     KASSERT(!interrupted, "注入目录读取错误未生效");
+    constexpr char MINIOS_FS_TEST_MARKER_XATTR_NAME[] = "user.reboot";
+    constexpr char MINIOS_FS_TEST_MARKER_XATTR_VALUE[] = "kept";
+    constexpr u64 MINIOS_FS_TEST_MARKER_XATTR_BYTES = 4;
+    constexpr u64 MINIOS_FS_TEST_MARKER_ATIME_NS = 500ULL * MINIOS_FS_TIME_NS_PER_SECOND;
+    constexpr u64 MINIOS_FS_TEST_MARKER_MTIME_NS = 600ULL * MINIOS_FS_TIME_NS_PER_SECOND;
     File* persist_check = open(MINIOS_FS_TEST_MARKER_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
     if (persist_check != nullptr) {
+        char xbuf[8]{};
+        const auto xlen = get_xattr(*persist_check->inode, MINIOS_FS_TEST_MARKER_XATTR_NAME, xbuf, sizeof(xbuf));
+        KASSERT(xlen == static_cast<i64>(MINIOS_FS_TEST_MARKER_XATTR_BYTES) &&
+                    memcmp(xbuf, MINIOS_FS_TEST_MARKER_XATTR_VALUE, MINIOS_FS_TEST_MARKER_XATTR_BYTES) == 0,
+                "minifs xattr lost across reboot");
+        KASSERT(persist_check->inode->atime_ns == MINIOS_FS_TEST_MARKER_ATIME_NS, "minifs atime lost across reboot");
+        KASSERT(persist_check->inode->mtime_ns == MINIOS_FS_TEST_MARKER_MTIME_NS, "minifs mtime lost across reboot");
         char mbuf[64]{};
         isize mn = read(persist_check, mbuf, sizeof(mbuf) - 1);
         close(persist_check);
@@ -1748,6 +1760,7 @@ void check_filesystems() {
             "[phase6] minifs persistence across reboot: PASS (read '%s', "
             "%ld B)\n",
             mbuf, mn);
+        lib::kprintf("[phase6] minifs xattr and times across reboot: PASS\n");
     } else {
         File* mf = open("/mnt/boot_marker.txt",
                         MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);
@@ -1768,6 +1781,16 @@ void check_filesystems() {
         close(mf2);
         KASSERT(mn == static_cast<isize>(strlen(marker)) && strcmp(mbuf, marker) == 0,
                 "minifs read-back after LRU eviction mismatch");
+        // 最后写入扩展属性和时间，避免数据回写或跨重启读回刷新覆盖测试值。
+        File* meta = open(MINIOS_FS_TEST_MARKER_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
+        KASSERT(meta != nullptr, "reopen /mnt/boot_marker.txt for metadata failed");
+        KASSERT(set_xattr(meta->inode, MINIOS_FS_TEST_MARKER_XATTR_NAME, MINIOS_FS_TEST_MARKER_XATTR_VALUE,
+                          MINIOS_FS_TEST_MARKER_XATTR_BYTES, 0) == 0,
+                "set /mnt/boot_marker.txt xattr failed");
+        KASSERT(change_times(meta->inode, MINIOS_FS_TEST_MARKER_ATIME_NS, MINIOS_FS_TEST_MARKER_MTIME_NS),
+                "set /mnt/boot_marker.txt times failed");
+        KASSERT(fsync(meta), "fsync /mnt/boot_marker.txt metadata failed");
+        close(meta);
         lib::kprintf("[phase6] minifs + Page Cache + LRU eviction + VirtIO-Blk: PASS\n");
     }
 

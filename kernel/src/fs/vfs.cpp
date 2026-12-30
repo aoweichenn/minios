@@ -3782,15 +3782,51 @@ void destroy_mount_table(MountTable* table) {
     }
 }
 
-usize list_mounts(char* buf, usize cap) {
+usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed) {
+    if (!buf || !cap) {
+        return 0;
+    }
+    auto* const table =
+        task && task->mnt_ns && task->mnt_ns->mount_table ? task->mnt_ns->mount_table : &g_root_mount_table;
     usize pos = 0;
-    auto* const table = current_mount_table();
     sync::IrqLockGuard guard(table->lock);
     for (usize i = 0; i < table->count && pos < cap; ++i) {
-        pos +=
-            lib::ksnprintf(buf + pos, cap - pos, "%s on %s\n", table->entries[i].sb->fs_type, table->entries[i].path);
+        const auto& entry = table->entries[i];
+        if (!entry.sb) {
+            continue;
+        }
+        if (!detailed) {
+            const auto written = lib::ksnprintf(buf + pos, cap - pos, "%s on %s\n", entry.sb->fs_type, entry.path);
+            pos += written < cap - pos ? written : cap - pos - 1;
+            continue;
+        }
+        usize parent_id = 0;
+        usize parent_length = 0;
+        for (usize j = 0; j < table->count; ++j) {
+            if (j == i || !table->entries[j].sb) {
+                continue;
+            }
+            const auto* const candidate = table->entries[j].path;
+            if (!mount_path_is_descendant(entry.path, candidate)) {
+                continue;
+            }
+            const auto candidate_length = strlen(candidate);
+            if (candidate_length > parent_length) {
+                parent_length = candidate_length;
+                parent_id = j + 1;
+            }
+        }
+        const auto readonly = (entry.sb->mount_flags & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
+        const auto* const options = readonly ? "ro" : "rw";
+        const auto written = lib::ksnprintf(buf + pos, cap - pos, "%lu %lu 0:1 %s %s %s - %s none %s\n", i + 1,
+                                            parent_id, entry.fs_root, entry.path, options, entry.sb->fs_type, options);
+        pos += written < cap - pos ? written : cap - pos - 1;
     }
     return pos;
+}
+
+usize list_mounts(char* buf, usize cap) {
+    return list_task_mounts(sched::current(), buf, cap, false);
 }
 
 bool mount(const char* mountpoint, Superblock* sb) {

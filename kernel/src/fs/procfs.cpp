@@ -75,7 +75,9 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_CGROUP_PID_KIND = 49,
     MINIOS_FS_PROCFS_CORE_PATTERN_KIND = 50,
     MINIOS_FS_PROCFS_CORE_USES_PID_KIND = 51,
-    MINIOS_FS_PROCFS_LOCKS_KIND = 52
+    MINIOS_FS_PROCFS_LOCKS_KIND = 52,
+    MINIOS_FS_PROCFS_MOUNTINFO_KIND = 53,
+    MINIOS_FS_PROCFS_PID_MOUNTS_KIND = 54
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -748,6 +750,11 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                sched::total_switches(), ds.rcu_hits);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTS_KIND) {
         total = list_mounts(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND ||
+               kind == ProcEntryKind::MINIOS_FS_PROCFS_PID_MOUNTS_KIND) {
+        const auto* const task = resolve_visible_task(pid);
+        total = list_task_mounts(task, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
+                                 kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_VM_STAT_KIND) {
         mm::BuddyStats bs = mm::buddy::stats();
         mm::VmScanStats vs = mm::vmscan::stats();
@@ -1765,6 +1772,10 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
     } else if (strcmp(name, "cgroup") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_CGROUP_PID_KIND;
+    } else if (strcmp(name, "mountinfo") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND;
+    } else if (strcmp(name, "mounts") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_PID_MOUNTS_KIND;
     } else if (strcmp(name, "cwd") == 0) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1834,7 +1845,9 @@ isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
                                  "root",
                                  "exe",
                                  "timens_offsets",
-                                 "cgroup"};
+                                 "cgroup",
+                                 "mounts",
+                                 "mountinfo"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;

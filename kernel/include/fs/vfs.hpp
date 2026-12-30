@@ -607,6 +607,8 @@ FdTable& kernel_fd_table();
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);
+// 列出指定任务的挂载表（空任务回退初始挂载表）；detailed 输出 mountinfo 格式。
+usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed);
 
 // Built-in filesystem factories
 Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr);

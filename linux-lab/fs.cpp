@@ -3778,6 +3778,39 @@ int32_t procinfo_extra_views() {
     if (strstr(text, "tmpfs") == nullptr) {
         return 24;
     }
+    if (!directory_has_entry("/proc/self", "mountinfo") || !directory_has_entry("/proc/self", "mounts")) {
+        return 32;
+    }
+    char mountinfo[4096]{};
+    size_t mountinfo_length = 0;
+    if (!read_status_text("/proc/self/mountinfo", mountinfo, sizeof(mountinfo), mountinfo_length)) {
+        return 33;
+    }
+    if (strstr(mountinfo, " - ") == nullptr || strstr(mountinfo, " / ") == nullptr) {
+        return 34;
+    }
+    char pid_mountinfo_path[64]{};
+    if (!format_pid_subpath(pid_mountinfo_path, sizeof(pid_mountinfo_path), static_cast<uint32_t>(getpid()),
+                            "/mountinfo")) {
+        return 35;
+    }
+    char pid_mountinfo[4096]{};
+    size_t pid_mountinfo_length = 0;
+    if (!read_status_text(pid_mountinfo_path, pid_mountinfo, sizeof(pid_mountinfo), pid_mountinfo_length) ||
+        strcmp(pid_mountinfo, mountinfo) != 0) {
+        return 36;
+    }
+    char mounts_text[4096]{};
+    size_t mounts_text_length = 0;
+    char global_mounts[4096]{};
+    size_t global_mounts_length = 0;
+    if (!read_status_text("/proc/self/mounts", mounts_text, sizeof(mounts_text), mounts_text_length) ||
+        !read_status_text("/proc/mounts", global_mounts, sizeof(global_mounts), global_mounts_length)) {
+        return 37;
+    }
+    if (strcmp(mounts_text, global_mounts) != 0 || strchr(mounts_text, '/') == nullptr) {
+        return 37;
+    }
     if (!directory_has_entry("/proc", "locks")) {
         return 25;
     }

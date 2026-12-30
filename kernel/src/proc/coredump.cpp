@@ -10,6 +10,7 @@
 #include <lib/string.hpp>
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
+#include <net/unix_socket.hpp>
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
 #include <proc/detail/elf_image.hpp>
@@ -27,6 +28,27 @@ constexpr usize MINIOS_PROC_COREDUMP_SEGMENT_LIMIT = 128;
 constexpr usize MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr usize MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES = 4096;
 constexpr usize MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES = abi::MINIOS_ABI_FILE_PATH_BYTES;
+constexpr usize MINIOS_PROC_COREDUMP_SOCKET_PATH_BYTES = net::unix_socket::MINIOS_NET_UNIX_SOCKET_PATH_BYTES;
+constexpr usize MINIOS_PROC_COREDUMP_SOCKET_REQUEST_BYTES = 32;
+constexpr usize MINIOS_PROC_COREDUMP_SOCKET_ACK_V0_BYTES = 16;
+constexpr usize MINIOS_PROC_COREDUMP_SOCKET_ACK_V1_BYTES = 24;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_KERNEL = 1ULL << 0;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_USERSPACE = 1ULL << 1;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_REJECT = 1ULL << 2;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_WAIT = 1ULL << 3;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_RECORDS = 1ULL << 4;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_SPARSE = 1ULL << 5;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_MEMORY_TYPES = 1ULL << 6;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_MASK_SUPPORTED =
+    MINIOS_PROC_COREDUMP_SOCKET_MASK_KERNEL | MINIOS_PROC_COREDUMP_SOCKET_MASK_USERSPACE |
+    MINIOS_PROC_COREDUMP_SOCKET_MASK_REJECT | MINIOS_PROC_COREDUMP_SOCKET_MASK_WAIT |
+    MINIOS_PROC_COREDUMP_SOCKET_MASK_MEMORY_TYPES;
+constexpr u32 MINIOS_PROC_COREDUMP_SOCKET_MARK_REQACK = 0;
+constexpr u32 MINIOS_PROC_COREDUMP_SOCKET_MARK_MINSIZE = 1;
+constexpr u32 MINIOS_PROC_COREDUMP_SOCKET_MARK_MAXSIZE = 2;
+constexpr u32 MINIOS_PROC_COREDUMP_SOCKET_MARK_UNSUPPORTED = 3;
+constexpr u32 MINIOS_PROC_COREDUMP_SOCKET_MARK_CONFLICTING = 4;
+constexpr u64 MINIOS_PROC_COREDUMP_SOCKET_WAIT_TICKS = 500;
 constexpr u8 MINIOS_PROC_COREDUMP_ELF_CLASS_64 = 2;
 constexpr u8 MINIOS_PROC_COREDUMP_ELF_DATA_LSB = 1;
 constexpr u8 MINIOS_PROC_COREDUMP_ELF_VERSION = 1;
@@ -245,6 +267,23 @@ struct CoreFileEntry {
     usize name_bytes;
 };
 
+struct CoreDumpSocketRequest {
+    u32 size;
+    u32 size_ack;
+    u64 mask;
+    u64 memory_types;
+    u64 memory_types_mask;
+};
+static_assert(sizeof(CoreDumpSocketRequest) == MINIOS_PROC_COREDUMP_SOCKET_REQUEST_BYTES);
+
+struct CoreDumpSocketAck {
+    u32 size;
+    u32 spare;
+    u64 mask;
+    u64 memory_types;
+};
+static_assert(sizeof(CoreDumpSocketAck) == MINIOS_PROC_COREDUMP_SOCKET_ACK_V1_BYTES);
+
 struct CoreSegment {
     vaddr_t start = 0;
     vaddr_t end = 0;
@@ -275,6 +314,54 @@ bool signal_has_core_dump(u32 number) {
     }
 }
 
+bool socket_pattern_info(const char* text, usize length, usize& path_offset) {
+    if (!text || !length) {
+        return false;
+    }
+    if (text[0] != '@') {
+        return false;
+    }
+    usize offset = 1;
+    if (offset < length && text[offset] == '@') {
+        ++offset;
+    }
+    if (offset >= length || text[offset] != '/') {
+        return false;
+    }
+    const auto path_length = length - offset;
+    if (path_length >= MINIOS_PROC_COREDUMP_SOCKET_PATH_BYTES) {
+        return false;
+    }
+    for (usize i = 0; i < path_length; ++i) {
+        const auto value = text[offset + i];
+        if (value == '\0' || value == '\n') {
+            return false;
+        }
+        if (value == '\r' || value == ' ') {
+            return false;
+        }
+        if (value == '\t') {
+            return false;
+        }
+        if (value != '.') {
+            continue;
+        }
+        if (i + 1 >= path_length) {
+            continue;
+        }
+        if (text[offset + i + 1] != '.') {
+            continue;
+        }
+        const auto left = i == 0 || text[offset + i - 1] == '/';
+        const auto right = i + 2 == path_length || text[offset + i + 2] == '/';
+        if (left && right) {
+            return false;
+        }
+    }
+    path_offset = offset;
+    return true;
+}
+
 bool valid_pattern(const char* text, usize length) {
     if (!text) {
         return false;
@@ -283,7 +370,8 @@ bool valid_pattern(const char* text, usize length) {
         return false;
     }
     if (text[0] == '@') {
-        return false;
+        usize offset = 0;
+        return socket_pattern_info(text, length, offset);
     }
     if (text[0] == '|') {
         if (length <= 1) {
@@ -444,7 +532,10 @@ bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
         memcpy(pattern, g_core_pattern, sizeof(pattern));
         uses_pid = g_core_uses_pid;
     }
-    if (!pattern[0] || pattern[0] == '|') {
+    if (!pattern[0]) {
+        return false;
+    }
+    if (pattern[0] == '|' || pattern[0] == '@') {
         return false;
     }
     usize used = 0;
@@ -534,6 +625,27 @@ bool build_pipe_command(sched::Task& task, u32 signal, char* out, usize capacity
         out[used++] = '\0';
     }
     return argc != 0;
+}
+
+bool build_socket_path(char* out, usize capacity, bool& request) {
+    char pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES]{};
+    {
+        sync::IrqLockGuard guard(g_coredump_config_lock);
+        memcpy(pattern, g_core_pattern, sizeof(pattern));
+    }
+    usize offset = 0;
+    const auto length = strlen(pattern);
+    if (!socket_pattern_info(pattern, length, offset)) {
+        return false;
+    }
+    request = pattern[1] == '@';
+    const auto path_length = length - offset;
+    if (!capacity || path_length + 1 > capacity) {
+        return false;
+    }
+    memcpy(out, pattern + offset, path_length);
+    out[path_length] = '\0';
+    return true;
 }
 
 bool append_note(u8* out, usize capacity, usize& used, u32 type, const void* desc, usize desc_size) {
@@ -1190,6 +1302,122 @@ void finish_core_helper(u32 helper_pid) {
     (void)sched::wait_spawned_task(helper_pid, false, status);
 }
 
+u32 popcount64(u64 value) {
+    u32 count = 0;
+    while (value) {
+        value &= value - 1;
+        ++count;
+    }
+    return count;
+}
+
+bool send_socket_mark(fs::File& socket, u32 mark) {
+    return net::unix_socket::write_all(socket, &mark, sizeof(mark));
+}
+
+enum class SocketAction : u8 {
+    MINIOS_PROC_COREDUMP_SOCKET_ACTION_INVALID,
+    MINIOS_PROC_COREDUMP_SOCKET_ACTION_REJECT,
+    MINIOS_PROC_COREDUMP_SOCKET_ACTION_USERSPACE,
+    MINIOS_PROC_COREDUMP_SOCKET_ACTION_KERNEL,
+};
+
+struct SocketNegotiation {
+    SocketAction action = SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_INVALID;
+    u64 filter = 0;
+    bool wait = false;
+};
+
+SocketNegotiation negotiate_coredump_socket(fs::File& socket, u64 task_filter) {
+    SocketNegotiation result{};
+    CoreDumpSocketRequest request{};
+    request.size = sizeof(CoreDumpSocketRequest);
+    request.size_ack = sizeof(CoreDumpSocketAck);
+    request.mask = MINIOS_PROC_COREDUMP_SOCKET_MASK_SUPPORTED;
+    request.memory_types = task_filter & sched::MINIOS_PROC_COREDUMP_FILTER_MASK;
+    request.memory_types_mask = sched::MINIOS_PROC_COREDUMP_FILTER_MASK;
+    if (!net::unix_socket::write_all(socket, &request, sizeof(request))) {
+        return result;
+    }
+    u32 ack_size = 0;
+    if (!net::unix_socket::read_exact(socket, &ack_size, sizeof(ack_size))) {
+        return result;
+    }
+    if (ack_size < MINIOS_PROC_COREDUMP_SOCKET_ACK_V0_BYTES) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_MINSIZE);
+        return result;
+    }
+    if (ack_size > sizeof(CoreDumpSocketAck)) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_MAXSIZE);
+        return result;
+    }
+    CoreDumpSocketAck ack{};
+    memcpy(&ack, &ack_size, sizeof(ack_size));
+    if (ack_size > sizeof(ack_size)) {
+        if (!net::unix_socket::read_exact(socket, reinterpret_cast<u8*>(&ack) + sizeof(ack_size),
+                                          ack_size - sizeof(ack_size))) {
+            return result;
+        }
+    }
+    if (ack.mask & ~request.mask) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_UNSUPPORTED);
+        return result;
+    }
+    const auto exclusive =
+        ack.mask & (MINIOS_PROC_COREDUMP_SOCKET_MASK_USERSPACE | MINIOS_PROC_COREDUMP_SOCKET_MASK_KERNEL |
+                    MINIOS_PROC_COREDUMP_SOCKET_MASK_REJECT);
+    if (popcount64(exclusive) != 1) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_CONFLICTING);
+        return result;
+    }
+    if (ack.spare != 0) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_UNSUPPORTED);
+        return result;
+    }
+    if ((ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_RECORDS) &&
+        !(ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_KERNEL)) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_CONFLICTING);
+        return result;
+    }
+    if ((ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_SPARSE) &&
+        !(ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_RECORDS)) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_CONFLICTING);
+        return result;
+    }
+    if (ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_MEMORY_TYPES) {
+        if (ack_size < MINIOS_PROC_COREDUMP_SOCKET_ACK_V1_BYTES) {
+            (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_MINSIZE);
+            return result;
+        }
+        if (!(ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_KERNEL)) {
+            (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_CONFLICTING);
+            return result;
+        }
+        if (ack.memory_types & ~request.memory_types_mask) {
+            (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_UNSUPPORTED);
+            return result;
+        }
+    } else if (ack.memory_types) {
+        (void)send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_UNSUPPORTED);
+        return result;
+    }
+    if (!send_socket_mark(socket, MINIOS_PROC_COREDUMP_SOCKET_MARK_REQACK)) {
+        return result;
+    }
+    result.wait = (ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_WAIT) != 0;
+    if (ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_REJECT) {
+        result.action = SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_REJECT;
+        return result;
+    }
+    if (ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_USERSPACE) {
+        result.action = SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_USERSPACE;
+        return result;
+    }
+    result.action = SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_KERNEL;
+    result.filter = (ack.mask & MINIOS_PROC_COREDUMP_SOCKET_MASK_MEMORY_TYPES) ? ack.memory_types : task_filter;
+    return result;
+}
+
 }  // namespace
 
 bool signal_dumps_core(u32 number) {
@@ -1206,9 +1434,11 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     DumpIrqGuard irq_guard;
     sched::stop_other_threads_for_coredump(task, -static_cast<i32>(signal));
     bool pipe_mode = false;
+    bool socket_mode = false;
     {
         sync::IrqLockGuard guard(g_coredump_config_lock);
         pipe_mode = g_core_pattern[0] == '|';
+        socket_mode = g_core_pattern[0] == '@';
     }
     HeapBytes path(MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES);
     if (!path) {
@@ -1216,12 +1446,49 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     }
     auto* const path_text = reinterpret_cast<char*>(path.data);
     usize helper_argc = MINIOS_PROC_COREDUMP_HELPER_ARG_NONE;
+    bool socket_request = false;
     if (pipe_mode) {
         if (!build_pipe_command(task, signal, path_text, path.size, helper_argc)) {
             return;
         }
+    } else if (socket_mode) {
+        if (!build_socket_path(path_text, path.size, socket_request)) {
+            return;
+        }
     } else if (!build_core_path(task, signal, path_text, path.size)) {
         return;
+    }
+    lib::ScopedOwner<fs::File, fs::close> socket_owner(nullptr);
+    u64 effective_filter = task.process->coredump_filter;
+    bool socket_wait = false;
+    if (socket_mode) {
+        auto* const socket_file = net::unix_socket::create_stream();
+        if (!socket_file) {
+            return;
+        }
+        socket_owner.reset(socket_file);
+        const auto connected = net::unix_socket::connect(*socket_owner, path_text, strlen(path_text));
+        if (connected != net::unix_socket::Error::MINIOS_NET_UNIX_ERROR_NONE) {
+            return;
+        }
+        if (socket_request) {
+            const auto negotiation = negotiate_coredump_socket(*socket_owner, effective_filter);
+            if (negotiation.action == SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_INVALID) {
+                return;
+            }
+            if (negotiation.action == SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_REJECT) {
+                return;
+            }
+            if (negotiation.action == SocketAction::MINIOS_PROC_COREDUMP_SOCKET_ACTION_USERSPACE) {
+                (void)net::unix_socket::shutdown(*socket_owner, false, true);
+                if (negotiation.wait) {
+                    (void)net::unix_socket::wait_peer_close(*socket_owner, MINIOS_PROC_COREDUMP_SOCKET_WAIT_TICKS);
+                }
+                return;
+            }
+            effective_filter = negotiation.filter;
+            socket_wait = negotiation.wait;
+        }
     }
     HeapBytes notes(MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES);
     if (!notes) {
@@ -1237,7 +1504,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
         return;
     }
     usize segment_count =
-        collect_segments(*task.mm, task.process->coredump_filter, segments.get(), MINIOS_PROC_COREDUMP_SEGMENT_LIMIT);
+        collect_segments(*task.mm, effective_filter, segments.get(), MINIOS_PROC_COREDUMP_SEGMENT_LIMIT);
     usize note_offset = 0;
     if (!layout_segments(segments.get(), segment_count, note_len, segment_count, note_offset)) {
         return;
@@ -1251,6 +1518,19 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     HeapBytes zero_page(MINIOS_PROC_COREDUMP_PAGE_BYTES);
     HeapBytes page_buffer(MINIOS_PROC_COREDUMP_PAGE_BYTES);
     if (!zero_page || !page_buffer) {
+        return;
+    }
+    if (socket_mode) {
+        const auto ok =
+            write_core_stream(socket_owner.get(), headers.data, header_bytes, notes.data, note_len, note_offset,
+                              segments.get(), segment_count, *task.mm, zero_page.data, page_buffer.data);
+        if (!ok) {
+            return;
+        }
+        (void)net::unix_socket::shutdown(*socket_owner, false, true);
+        if (socket_wait) {
+            (void)net::unix_socket::wait_peer_close(*socket_owner, MINIOS_PROC_COREDUMP_SOCKET_WAIT_TICKS);
+        }
         return;
     }
     if (pipe_mode) {

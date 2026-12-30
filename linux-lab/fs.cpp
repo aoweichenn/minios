@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 
@@ -3129,6 +3130,37 @@ constexpr uint32_t MINIOS_LAB_FS_ELF_NOTES_REQUIRED = (1U << MINIOS_LAB_FS_ELF_N
                                                       (1U << MINIOS_LAB_FS_ELF_NOTE_AUXV);
 constexpr int32_t MINIOS_LAB_FS_CORE_FILTER_ZERO = 1;
 constexpr int32_t MINIOS_LAB_FS_CORE_NOT_DUMPABLE = 1;
+constexpr char MINIOS_LAB_FS_VERSION_PATH[] = "/proc/version";
+constexpr char MINIOS_LAB_FS_VERSION_MINIOS[] = "-minios";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_PATH[] = "/tmp/abi/core-socket";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_PATTERN[] = "@/tmp/abi/core-socket\n";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_CORE_PATH[] = "/tmp/abi/core-socket-core";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_REQ_PATH[] = "/tmp/abi/core-socket-req";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_REQ_PATTERN[] = "@@/tmp/abi/core-socket-req\n";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_REQ_CORE_PATH[] = "/tmp/abi/core-socket-req-core";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_INVALID_DOTDOT[] = "@/tmp/abi/../core-socket\n";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_INVALID_RELATIVE[] = "@relative-socket\n";
+constexpr char MINIOS_LAB_FS_CORE_SOCKET_INVALID_SPACE[] = "@/tmp/abi/core socket\n";
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_AF_UNIX = 1;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_STREAM = 1;
+constexpr int32_t MINIOS_LAB_FS_CORE_SOCKET_BACKLOG = 1;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_REQ_BYTES = 32;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_ACK_BYTES = 24;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_BAD_ACK_BYTES = 8;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_KERNEL = 1U << 0;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_USERSPACE = 1U << 1;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_REJECT = 1U << 2;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_WAIT = 1U << 3;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_MEMORY_TYPES = 1U << 6;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MASK_REQUIRED =
+    MINIOS_LAB_FS_CORE_SOCKET_MASK_KERNEL | MINIOS_LAB_FS_CORE_SOCKET_MASK_USERSPACE |
+    MINIOS_LAB_FS_CORE_SOCKET_MASK_REJECT | MINIOS_LAB_FS_CORE_SOCKET_MASK_WAIT |
+    MINIOS_LAB_FS_CORE_SOCKET_MASK_MEMORY_TYPES;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MARK_REQACK = 0;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MARK_MINSIZE = 1;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MEMORY_TYPES_MASK = 0x1FFU;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_IO_BUFFER_BYTES = 512;
+constexpr uint32_t MINIOS_LAB_FS_CORE_SOCKET_MODE = 0600;
 
 struct LabCoreElfHeader {
     uint8_t ident[16];
@@ -3166,6 +3198,23 @@ struct LabCoreNoteHeader {
     uint32_t type;
 };
 static_assert(sizeof(LabCoreNoteHeader) == 12);
+
+struct LabCoreSocketRequest {
+    uint32_t size;
+    uint32_t size_ack;
+    uint64_t mask;
+    uint64_t memory_types;
+    uint64_t memory_types_mask;
+};
+static_assert(sizeof(LabCoreSocketRequest) == MINIOS_LAB_FS_CORE_SOCKET_REQ_BYTES);
+
+struct LabCoreSocketAck {
+    uint32_t size;
+    uint32_t spare;
+    uint64_t mask;
+    uint64_t memory_types;
+};
+static_assert(sizeof(LabCoreSocketAck) == MINIOS_LAB_FS_CORE_SOCKET_ACK_BYTES);
 
 bool read_file_at(int fd, uint64_t offset, void* buffer, size_t size) {
     if (lseek(fd, static_cast<off_t>(offset), SEEK_SET) != static_cast<off_t>(offset)) {
@@ -3622,6 +3671,241 @@ void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, in
     _exit(6);
 }
 
+bool running_minios() {
+    char version[128]{};
+    size_t length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_VERSION_PATH, version, sizeof(version), length)) {
+        return false;
+    }
+    return strstr(version, MINIOS_LAB_FS_VERSION_MINIOS) != nullptr;
+}
+
+bool write_all_fd(int fd, const void* data, size_t length) {
+    const auto* const bytes = static_cast<const uint8_t*>(data);
+    size_t done = 0;
+    while (done < length) {
+        const auto count = write(fd, bytes + done, length - done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool read_exact_fd(int fd, void* data, size_t length) {
+    auto* const bytes = static_cast<uint8_t*>(data);
+    size_t done = 0;
+    while (done < length) {
+        const auto count = read(fd, bytes + done, length - done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+int32_t create_unix_listener(const char* path) {
+    unlink(path);
+    const auto fd = socket(MINIOS_LAB_FS_CORE_SOCKET_AF_UNIX, MINIOS_LAB_FS_CORE_SOCKET_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un address{};
+    address.sun_family = MINIOS_LAB_FS_CORE_SOCKET_AF_UNIX;
+    const auto path_length = strlen(path);
+    if (path_length + 1 > sizeof(address.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    memcpy(address.sun_path, path, path_length + 1);
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, MINIOS_LAB_FS_CORE_SOCKET_BACKLOG) != 0) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+int32_t receive_core_stream(int conn, const char* core_path) {
+    const auto core_fd = open(core_path, O_CREAT | O_WRONLY | O_TRUNC, MINIOS_LAB_FS_CORE_SOCKET_MODE);
+    if (core_fd < 0) {
+        return 1;
+    }
+    char buffer[MINIOS_LAB_FS_CORE_SOCKET_IO_BUFFER_BYTES]{};
+    int32_t result = 0;
+    for (;;) {
+        const auto count = read(conn, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < 0) {
+            result = 2;
+            break;
+        }
+        if (!count) {
+            break;
+        }
+        if (!write_all_fd(core_fd, buffer, static_cast<size_t>(count))) {
+            result = 3;
+            break;
+        }
+    }
+    close(core_fd);
+    return result;
+}
+
+int32_t run_core_socket_scenario(const char* socket_path, const char* pattern, const char* core_path, bool request,
+                                 bool invalid_ack) {
+    unlink(socket_path);
+    unlink(core_path);
+    if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, pattern)) {
+        return 1;
+    }
+    const auto listener = create_unix_listener(socket_path);
+    if (listener < 0) {
+        return 2;
+    }
+    int pipe_fds[2]{};
+    if (pipe(pipe_fds) != 0) {
+        close(listener);
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        close(listener);
+        return 4;
+    }
+    if (!child) {
+        close(pipe_fds[0]);
+        procinfo_coredump_child(pipe_fds[1], 0, 0, 0, 0);
+    }
+    close(pipe_fds[1]);
+    uint64_t address = 0;
+    const auto got_address = read_exact_fd(pipe_fds[0], &address, sizeof(address));
+    close(pipe_fds[0]);
+    if (!got_address) {
+        close(listener);
+        int32_t status = 0;
+        (void)waitpid(child, &status, 0);
+        return 5;
+    }
+    sockaddr_un peer{};
+    socklen_t peer_length = sizeof(peer);
+    const auto conn = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    close(listener);
+    if (conn < 0) {
+        int32_t status = 0;
+        (void)waitpid(child, &status, 0);
+        return 6;
+    }
+    if (request) {
+        LabCoreSocketRequest req{};
+        int32_t request_error = 0;
+        if (!read_exact_fd(conn, &req, sizeof(req))) {
+            request_error = 7;
+        } else if (req.size != sizeof(req)) {
+            request_error = 16;
+        } else if (req.size_ack != sizeof(LabCoreSocketAck)) {
+            request_error = 17;
+        } else if ((req.memory_types & 1U) == 0) {
+            request_error = 18;
+        } else if (req.memory_types_mask != MINIOS_LAB_FS_CORE_SOCKET_MEMORY_TYPES_MASK) {
+            request_error = 19;
+        } else if ((req.mask & MINIOS_LAB_FS_CORE_SOCKET_MASK_REQUIRED) != MINIOS_LAB_FS_CORE_SOCKET_MASK_REQUIRED) {
+            request_error = 20;
+        }
+        if (request_error) {
+            close(conn);
+            int32_t status = 0;
+            (void)waitpid(child, &status, 0);
+            return request_error;
+        }
+        if (invalid_ack) {
+            const uint32_t ack_size = MINIOS_LAB_FS_CORE_SOCKET_BAD_ACK_BYTES;
+            if (!write_all_fd(conn, &ack_size, sizeof(ack_size))) {
+                close(conn);
+                int32_t status = 0;
+                (void)waitpid(child, &status, 0);
+                return 8;
+            }
+            uint32_t mark = 0;
+            const auto got_mark = read_exact_fd(conn, &mark, sizeof(mark));
+            close(conn);
+            int32_t status = 0;
+            (void)waitpid(child, &status, 0);
+            const auto core_fd = open(core_path, O_RDONLY);
+            const auto absent = core_fd < 0 && errno == ENOENT;
+            if (core_fd >= 0) {
+                close(core_fd);
+            }
+            unlink(socket_path);
+            unlink(core_path);
+            return got_mark && mark == MINIOS_LAB_FS_CORE_SOCKET_MARK_MINSIZE && absent ? 0 : 9;
+        }
+        LabCoreSocketAck ack{};
+        ack.size = sizeof(ack);
+        ack.spare = 0;
+        ack.mask = MINIOS_LAB_FS_CORE_SOCKET_MASK_KERNEL | MINIOS_LAB_FS_CORE_SOCKET_MASK_MEMORY_TYPES |
+                   MINIOS_LAB_FS_CORE_SOCKET_MASK_WAIT;
+        ack.memory_types = 0;
+        if (!write_all_fd(conn, &ack, sizeof(ack))) {
+            close(conn);
+            int32_t status = 0;
+            (void)waitpid(child, &status, 0);
+            return 10;
+        }
+        uint32_t mark = 0;
+        if (!read_exact_fd(conn, &mark, sizeof(mark)) || mark != MINIOS_LAB_FS_CORE_SOCKET_MARK_REQACK) {
+            close(conn);
+            int32_t status = 0;
+            (void)waitpid(child, &status, 0);
+            return 11;
+        }
+    }
+    const auto received = receive_core_stream(conn, core_path);
+    close(conn);
+    int32_t status = 0;
+    const auto waited = waitpid(child, &status, 0) == child;
+    if (received != 0) {
+        unlink(socket_path);
+        unlink(core_path);
+        return 11 + received;
+    }
+    if (!waited) {
+        unlink(socket_path);
+        unlink(core_path);
+        return 13;
+    }
+    if (!WIFSIGNALED(status)) {
+        unlink(socket_path);
+        unlink(core_path);
+        return 14;
+    }
+    if (WTERMSIG(status) != SIGSEGV) {
+        unlink(socket_path);
+        unlink(core_path);
+        return 15;
+    }
+    const auto verified = verify_core_file(core_path, address, !request, SIGSEGV, true);
+    unlink(socket_path);
+    unlink(core_path);
+    return verified ? 100 + verified : 0;
+}
+
 int32_t procinfo_coredump() {
     rlimit core_limit{};
     core_limit.rlim_cur = RLIM_INFINITY;
@@ -4015,6 +4299,40 @@ int32_t procinfo_coredump() {
         }
         unlink(MINIOS_LAB_FS_CORE_DYN_CORE_PATH);
         unlink(MINIOS_LAB_FS_CORE_DYN_DONE_PATH);
+    }
+    if (!result && running_minios()) {
+        if (!write_text_to_path_errno(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_SOCKET_INVALID_DOTDOT,
+                                      EINVAL)) {
+            result = 60;
+        } else if (!write_text_to_path_errno(MINIOS_LAB_FS_CORE_PATTERN_PATH,
+                                             MINIOS_LAB_FS_CORE_SOCKET_INVALID_RELATIVE, EINVAL)) {
+            result = 61;
+        } else if (!write_text_to_path_errno(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_SOCKET_INVALID_SPACE,
+                                             EINVAL)) {
+            result = 62;
+        } else {
+            const auto socket_result =
+                run_core_socket_scenario(MINIOS_LAB_FS_CORE_SOCKET_PATH, MINIOS_LAB_FS_CORE_SOCKET_PATTERN,
+                                         MINIOS_LAB_FS_CORE_SOCKET_CORE_PATH, false, false);
+            if (socket_result) {
+                result = 300 + socket_result;
+            } else {
+                const auto request_result =
+                    run_core_socket_scenario(MINIOS_LAB_FS_CORE_SOCKET_REQ_PATH, MINIOS_LAB_FS_CORE_SOCKET_REQ_PATTERN,
+                                             MINIOS_LAB_FS_CORE_SOCKET_REQ_CORE_PATH, true, false);
+                if (request_result) {
+                    result = 320 + request_result;
+                } else {
+                    const auto invalid_result =
+                        run_core_socket_scenario(MINIOS_LAB_FS_CORE_SOCKET_REQ_PATH,
+                                                 MINIOS_LAB_FS_CORE_SOCKET_REQ_PATTERN,
+                                                 MINIOS_LAB_FS_CORE_SOCKET_REQ_CORE_PATH, true, true);
+                    if (invalid_result) {
+                        result = 340 + invalid_result;
+                    }
+                }
+            }
+        }
     }
     unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
     if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern) ||

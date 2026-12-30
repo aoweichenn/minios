@@ -91,6 +91,7 @@ constexpr u64 MINIOS_FS_TIME_NS_PER_TIMER_TICK = 10'000'000ULL;
 constexpr u32 MINIOS_FS_MODE_REGULAR_DEFAULT = 0644U;
 constexpr u32 MINIOS_FS_MODE_DIRECTORY_DEFAULT = 0755U;
 constexpr u32 MINIOS_FS_MODE_SYMLINK_DEFAULT = 0777U;
+constexpr u32 MINIOS_FS_MODE_SOCKET_DEFAULT = 0777U;
 constexpr u32 MINIOS_FS_MODE_CREATE_DEFAULT = 0666U;
 constexpr u32 MINIOS_FS_MODE_DIRECTORY_CREATE_DEFAULT = 0777U;
 constexpr u32 MINIOS_FS_PERMISSION_UMASK_DEFAULT = 0022U;
@@ -177,6 +178,8 @@ struct InodeOps {
     Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error,
                      const InodeAttributes& attributes) = nullptr;
     Inode* (*mkdir)(Inode* dir, const char* name, const InodeAttributes& attributes) = nullptr;
+    // 创建 socket 类型节点；调用者负责后续绑定传输对象。
+    Inode* (*create_socket)(Inode* dir, const char* name, const InodeAttributes& attributes) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     // 两端均由 VFS 固定。后端必须复核身份，一次性修改两端并减少被替换者的链接数。
@@ -288,6 +291,9 @@ struct Inode {
     const InodeOps* iops = nullptr;
     const FileOps* fops = nullptr;
     void* fs_priv = nullptr;
+    // AF_UNIX 路径名绑定指向监听 socket；锁保护发布、连接取引用与关闭解绑。
+    void* unix_socket = nullptr;
+    sync::IrqSpinLock socket_lock;
     detail::XattrSet* xattrs = nullptr;
     // 只读权限检查也读取 ACL，故锁对象允许在 const 接口中串行化访问。
     mutable sync::IrqSpinLock xattr_lock;
@@ -559,6 +565,8 @@ bool mkdir_mode(const char* path, u32 mode);
 // 创建符号链接。父目录必须可写且可搜索，末尾名字必须不存在。
 bool symlink(const char* target, const char* path);
 [[nodiscard]] FileError create_symlink(const char* target, const char* path);
+// 创建 socket 类型文件节点并返回独立 inode 引用；失败不发布名字。
+[[nodiscard]] FileError create_socket_node(const char* path, Inode*& out);
 // 读取符号链接本身，不跟随最后一级；返回写入 out 的字节数或负错误码。
 isize readlink(const char* path, char* out, usize capacity);
 // 查询当前目录项对应的绝对路径，用于 dirfd 相对路径与 getcwd。

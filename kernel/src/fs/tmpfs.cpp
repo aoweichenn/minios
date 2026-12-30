@@ -152,6 +152,10 @@ Inode* tmp_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes
     return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, &attributes);
 }
 
+Inode* tmp_create_socket(Inode* dir, const char* name, const InodeAttributes& attributes) {
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &attributes);
+}
+
 Inode* tmp_symlink(Inode* dir, const char* name, const char* target) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
@@ -538,6 +542,7 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .lookup = tmp_lookup,
     .create = tmp_create,
     .mkdir = tmp_mkdir,
+    .create_socket = tmp_create_socket,
     .unlink = tmp_unlink,
     .rename = tmp_rename,
     .link = tmp_link,

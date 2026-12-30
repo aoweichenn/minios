@@ -5726,6 +5726,63 @@ FileError create_symlink(const char* target, const char* path) {
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
+FileError create_socket_node(const char* path, Inode*& out) {
+    using enum FileError;
+    out = nullptr;
+    if (!path) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    PathRead paths;
+    DentryRef parent;
+    PathText parent_path;
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    const auto resolved = resolve_parent(path, parent, name, parent_path);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
+    const auto entry = lookup_child(parent.get(), name, true, error, parent_path.data());
+    if (!entry) {
+        return error;
+    }
+    if (entry->mount_root || entry->parent != parent) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    sync::IrqLockGuard guard(entry->lifetime_lock);
+    auto* const dir = parent->inode.load();
+    if (dir && mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
+    if (!has_inode_ops(dir) || !dir->iops->create_socket) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+    if (!allowed) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
+    }
+    if (entry->inode.load()) {
+        return MINIOS_FS_ERROR_EXISTS_CODE;
+    }
+    const auto credentials = current_credentials();
+    const auto requested_mode = MINIOS_FS_MODE_SOCKET_DEFAULT & MINIOS_FS_PERMISSION_MODE_MASK;
+    const auto permitted_mode = requested_mode & ~credentials.umask;
+    const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.fsuid, .gid = credentials.fsgid};
+    auto* const created = dir->iops->create_socket(dir, name, attributes);
+    if (!created) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    created->uid = attributes.uid;
+    created->gid = attributes.gid;
+    created->mode = attributes.mode;
+    inode_touch_write(created);
+    publish_name(entry.get(), created);
+    inode_touch_write(dir);
+    inode_get_ref(created);
+    out = created;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 bool symlink(const char* target, const char* path) {
     return create_symlink(target, path) == FileError::MINIOS_FS_ERROR_NONE_CODE;
 }

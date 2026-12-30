@@ -151,6 +151,7 @@ CXX_SRCS := \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/tcp_socket.cpp \
+	kernel/src/net/unix_socket.cpp \
 	kernel/src/net/dns.cpp \
 	kernel/src/net/dns_wire.cpp \
 	kernel/src/net/http_server.cpp \

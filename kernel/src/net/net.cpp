@@ -1712,7 +1712,7 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
     hdr->type = 8;  // Echo Request
     hdr->code = 0;
     hdr->checksum = 0;
-    skb->network = NetworkRef(sched::current()->pid_ns);
+    skb->network = NetworkRef(sched::current()->net_ns);
     PingRequest request{skb->network, dst_ip, seq, 0};
     {
         sync::IrqLockGuard guard(g_ping_lock);
@@ -1748,7 +1748,7 @@ i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {
 
 NetStats get_stats() {
     NetStats st{};
-    const NetworkRef network(sched::current()->pid_ns);
+    const NetworkRef network(sched::current()->net_ns);
     if (auto* const domain = network.get()) {
         st.rx_packets = domain->packets.load();
         st.tx_packets = st.rx_packets;
@@ -1775,7 +1775,7 @@ void dump_ifconfig() {
     fs::output::print("lo: flags=UP,LOOPBACK  mtu 65536\n");
     fs::output::print("    inet 127.0.0.1  netmask 255.0.0.0\n\n");
 
-    if (sched::current()->pid_ns) {
+    if (sched::current()->net_ns) {
         fs::output::print("    RX/TX packets %lu bytes %lu\n", st.rx_packets, st.rx_bytes);
         return;
     }
@@ -1797,7 +1797,7 @@ void dump_ifconfig() {
 }
 
 void dump_arp() {
-    if (sched::current()->pid_ns) {
+    if (sched::current()->net_ns) {
         fs::output::print("(no ARP on loopback)\n");
         return;
     }

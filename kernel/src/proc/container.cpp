@@ -119,14 +119,17 @@ namespace {
 
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
 constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID = 4026532000ULL;
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
 lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
+lib::Atomic<u64> g_next_net_namespace_id{MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
+NetworkNamespace g_root_net_ns{};
 UtsNamespace g_root_uts_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
@@ -153,6 +156,9 @@ void init() {
     g_root_pid_ns.parent = nullptr;
     g_root_pid_ns.id = MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID;
     g_root_pid_ns.level = 0;
+    strncpy(g_root_net_ns.name, "root", sizeof(g_root_net_ns.name) - 1);
+    g_root_net_ns.id = MINIOS_PROC_CONTAINER_ROOT_NET_NAMESPACE_ID;
+    g_root_net_ns.user_ns = nullptr;
     strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
     strncpy(g_root_mnt_ns.root_path, "/", sizeof(g_root_mnt_ns.root_path) - 1);
     g_root_mnt_ns.id = MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID;
@@ -200,6 +206,50 @@ void get_pid_ns(PidNamespace* ns) {
         return;
     }
     ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+NetworkNamespace* root_net_namespace() {
+    return &g_root_net_ns;
+}
+
+NetworkNamespace* create_net_ns(const char* name, userns::UserNamespace* owner) {
+    auto* const ns = new NetworkNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    strncpy(ns->name, name ? name : "net", sizeof(ns->name) - 1);
+    ns->id = g_next_net_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
+    }
+    return ns;
+}
+
+void get_net_ns(NetworkNamespace* ns) {
+    if (!ns || ns == &g_root_net_ns) {
+        return;
+    }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void put_net_ns(NetworkNamespace* ns) {
+    if (!ns || ns == &g_root_net_ns) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (refs != 1) {
+        return;
+    }
+    auto* const owner = ns->user_ns;
+    delete ns;
+    if (owner) {
+        userns::put(owner);
+    }
+}
+
+u64 net_namespace_id(const NetworkNamespace* ns) {
+    return ns ? ns->id : MINIOS_PROC_CONTAINER_ROOT_NET_NAMESPACE_ID;
 }
 
 UtsNamespace* root_uts_namespace() {
@@ -529,6 +579,10 @@ void inherit(sched::Task& child, const sched::Task* parent) {
         ipc::get(parent->ipc_ns);
         child.ipc_ns = parent->ipc_ns;
     }
+    if (parent->net_ns) {
+        get_net_ns(parent->net_ns);
+        child.net_ns = parent->net_ns;
+    }
 }
 
 void detach(sched::Task& task) {
@@ -548,6 +602,10 @@ void detach(sched::Task& task) {
     if (task.ipc_ns) {
         ipc::put(task.ipc_ns);
         task.ipc_ns = nullptr;
+    }
+    if (task.net_ns) {
+        put_net_ns(task.net_ns);
+        task.net_ns = nullptr;
     }
     if (task.cgroup) {
         {

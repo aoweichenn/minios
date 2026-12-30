@@ -13,9 +13,9 @@ namespace net {
 class NetworkRef {
 public:
     NetworkRef() = default;
-    explicit NetworkRef(proc::PidNamespace* owner) : owner_(owner) {
+    explicit NetworkRef(proc::NetworkNamespace* owner) : owner_(owner) {
         if (owner) {
-            owner->refs.fetch_add(1);
+            proc::container::get_net_ns(owner);
         }
     }
     NetworkRef(const NetworkRef& other) : NetworkRef(other.owner_) {}
@@ -27,14 +27,14 @@ public:
     }
     ~NetworkRef() {
         if (this->owner_) {
-            proc::container::put_pid_ns(this->owner_);
+            proc::container::put_net_ns(this->owner_);
         }
     }
-    proc::NetworkNamespace* get() const { return this->owner_ ? &this->owner_->network : nullptr; }
+    proc::NetworkNamespace* get() const { return this->owner_; }
     bool operator==(const NetworkRef&) const = default;
 
 private:
-    proc::PidNamespace* owner_ = nullptr;
+    proc::NetworkNamespace* owner_ = nullptr;
 };
 
 // Network byte-order helpers (big-endian on wire, little-endian on RISC-V)

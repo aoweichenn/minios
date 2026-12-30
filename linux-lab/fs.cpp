@@ -9,11 +9,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -4165,6 +4168,7 @@ constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-create
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNS_FLAG = 0x00020000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUTS_FLAG = 0x04000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWIPC_FLAG = 0x08000000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNET_FLAG = 0x40000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
@@ -4186,6 +4190,7 @@ constexpr char MINIOS_LAB_FS_IPC_ROOT_TEXT[] = "root-parent";
 constexpr char MINIOS_LAB_FS_IPC_CHILD_TEXT[] = "ipc-child";
 constexpr char MINIOS_LAB_FS_IPC_REPLY_TEXT[] = "from-child";
 constexpr char MINIOS_LAB_FS_IPC_PRIVATE_TEXT[] = "ipc-own";
+constexpr uint16_t MINIOS_LAB_FS_NET_PORT = 39555;
 struct LabIpcMessage {
     long type;
     char text[64];
@@ -4694,6 +4699,11 @@ bool valid_uts_ns_link(const char* text) {
 bool valid_ipc_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_IPC_PREFIX[] = "ipc:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_IPC_PREFIX);
+}
+
+bool valid_net_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_NET_PREFIX[] = "net:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_NET_PREFIX);
 }
 
 int32_t userns_setns_joiner(uint32_t owner_pid) {
@@ -6161,6 +6171,210 @@ int32_t run_ipc_namespace_setns() {
     return 0;
 }
 
+int32_t expect_udp_bind(uint16_t port, bool should_succeed, int* kept_fd = nullptr) {
+    const auto fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 1;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    const auto bound = bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    if (should_succeed) {
+        if (bound != 0) {
+            close(fd);
+            return 2;
+        }
+        if (kept_fd) {
+            *kept_fd = fd;
+        } else {
+            close(fd);
+        }
+        return 0;
+    }
+    if (bound != -1 || errno != EADDRINUSE) {
+        close(fd);
+        return 3;
+    }
+    close(fd);
+    return 0;
+}
+
+int32_t net_namespace_grandchild(const char* expected_link) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/net", link, sizeof(link))) {
+        return 1;
+    }
+    if (strcmp(link, expected_link) != 0) {
+        return 2;
+    }
+    return expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false);
+}
+
+int32_t net_namespace_child(int root_socket_fd) {
+    close(root_socket_fd);
+    if (!directory_has_entry("/proc/self/ns", "net")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/net", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (!valid_net_ns_link(root_ns)) {
+        return 3;
+    }
+    const auto root_fd = open("/proc/self/ns/net", O_RDONLY);
+    if (root_fd < 0) {
+        return 4;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        return 5;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != -1 || errno != EINVAL) {
+        return 6;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != -1 || errno != EINVAL) {
+        return 7;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != -1 || errno != EINVAL) {
+        return 8;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
+        return 9;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
+        return 10;
+    }
+    char child_ns[64]{};
+    if (!readlink_text("/proc/self/ns/net", child_ns, sizeof(child_ns))) {
+        return 11;
+    }
+    if (!valid_net_ns_link(child_ns)) {
+        return 12;
+    }
+    if (strcmp(child_ns, root_ns) == 0) {
+        return 13;
+    }
+    const auto child_fd = open("/proc/self/ns/net", O_RDONLY);
+    if (child_fd < 0) {
+        return 14;
+    }
+    int ns_socket = -1;
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, true, &ns_socket) != 0) {
+        return 15;
+    }
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false) != 0) {
+        return 16;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 17;
+    }
+    if (!grandchild) {
+        _exit(net_namespace_grandchild(child_ns));
+    }
+    int32_t wait_status = 0;
+    if (waitpid(grandchild, &wait_status, 0) != grandchild) {
+        return 18;
+    }
+    if (!WIFEXITED(wait_status) || WEXITSTATUS(wait_status) != 0) {
+        return 19;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
+        return 20;
+    }
+    char restored_ns[64]{};
+    if (!readlink_text("/proc/self/ns/net", restored_ns, sizeof(restored_ns))) {
+        return 21;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 22;
+    }
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false) != 0) {
+        return 23;
+    }
+    if (syscall(SYS_setns, child_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
+        return 24;
+    }
+    if (!readlink_text("/proc/self/ns/net", restored_ns, sizeof(restored_ns))) {
+        return 25;
+    }
+    if (strcmp(restored_ns, child_ns) != 0) {
+        return 26;
+    }
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false) != 0) {
+        return 27;
+    }
+    close(ns_socket);
+    ns_socket = -1;
+    int rebound = -1;
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, true, &rebound) != 0) {
+        return 28;
+    }
+    close(rebound);
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
+        return 29;
+    }
+    if (!readlink_text("/proc/self/ns/net", restored_ns, sizeof(restored_ns))) {
+        return 30;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        return 31;
+    }
+    close(root_fd);
+    close(regular_fd);
+    close(child_fd);
+    return 0;
+}
+
+int32_t run_net_namespace_setns() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/net", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_net_ns_link(root_ns)) {
+        return 2;
+    }
+    int root_socket = -1;
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, true, &root_socket) != 0) {
+        return 3;
+    }
+    if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false) != 0) {
+        close(root_socket);
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(root_socket);
+        return 5;
+    }
+    if (!child) {
+        _exit(net_namespace_child(root_socket));
+    }
+    int32_t status = 0;
+    const auto waited = waitpid(child, &status, 0);
+    close(root_socket);
+    if (waited != child) {
+        return 6;
+    }
+    if (!WIFEXITED(status)) {
+        return 7;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 100 + WEXITSTATUS(status);
+    }
+    char after_ns[64]{};
+    if (!readlink_text("/proc/self/ns/net", after_ns, sizeof(after_ns))) {
+        return 8;
+    }
+    if (strcmp(after_ns, root_ns) != 0) {
+        return 9;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -6367,6 +6581,12 @@ int32_t userns() {
         const auto ipc_ns_result = run_ipc_namespace_setns();
         if (ipc_ns_result) {
             result = 1000 + ipc_ns_result;
+        }
+    }
+    if (!result) {
+        const auto net_ns_result = run_net_namespace_setns();
+        if (net_ns_result) {
+            result = 1400 + net_ns_result;
         }
     }
     if (!result) {

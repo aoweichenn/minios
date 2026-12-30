@@ -17,8 +17,12 @@ namespace userns {
 struct UserNamespace;
 }
 
-// 本课程为每个 PID 命名空间配一个仅含回环接口的网络。端口游标由套接字表锁保护。
+// 网络命名空间提供独立回环接口与端口游标；端口游标由套接字表锁保护。
 struct NetworkNamespace {
+    lib::Atomic<u32> refs{1};
+    char name[32]{};
+    u64 id = 0;
+    userns::UserNamespace* user_ns = nullptr;
     u16 next_port = 0;
     lib::Atomic<u64> packets{0};
     lib::Atomic<u64> bytes{0};
@@ -29,6 +33,7 @@ struct NetworkNamespace {
 };
 
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID = 4026531836ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_NET_NAMESPACE_ID = 4026531840ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID = 4026531838ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID = 4026531841ULL;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_CHARS = 64;
@@ -36,7 +41,6 @@ constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_BYTES = MINIOS_PROC_CONTAINER_UTS
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
-    NetworkNamespace network;
     lib::Atomic<u32> refs{1};
     char name[32]{};
     PidNamespace* parent = nullptr;
@@ -121,6 +125,11 @@ void init();
 PidNamespace* root_pid_namespace();
 PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
 void get_pid_ns(PidNamespace* ns);
+NetworkNamespace* root_net_namespace();
+NetworkNamespace* create_net_ns(const char* name, userns::UserNamespace* owner = nullptr);
+void get_net_ns(NetworkNamespace* ns);
+void put_net_ns(NetworkNamespace* ns);
+u64 net_namespace_id(const NetworkNamespace* ns);
 // 返回 task 在 ns 中的 PID；不在该命名空间或其子树中返回 0。ns 为空表示根命名空间。
 u32 pid_in_namespace(const sched::Task& task, const PidNamespace* ns);
 bool pid_namespace_descendant_of(const PidNamespace* child, const PidNamespace* ancestor);

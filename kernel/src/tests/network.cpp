@@ -222,9 +222,12 @@ void private_network(void*) {
     auto* const pid = create_pid_ns("net");
     auto* const mount = create_mnt_ns("net", "/overlay");
     auto* const group = create_cgroup("net", 128, 0);
-    KASSERT(pid && mount, "network namespaces");
-    KASSERT(group, "network group");
+    auto* const net = create_net_ns("net");
+    KASSERT(pid && mount, "network container namespaces");
+    KASSERT(group, "network container group");
+    KASSERT(net, "network namespace");
     attach(*sched::current(), *pid, *mount, *group);
+    sched::current()->net_ns = net;
     put_pid_ns(pid);
     put_mnt_ns(mount);
     destroy_cgroup(group);

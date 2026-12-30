@@ -1744,7 +1744,7 @@ void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u6
 }
 
 void dump_netstat() {
-    const NetworkRef network(sched::current()->pid_ns);
+    const NetworkRef network(sched::current()->net_ns);
     sync::IrqLockGuard tg(g_sock_table_lock);
     fs::output::print(
         "Proto  Local Address          Peer Address           State        "
@@ -1785,7 +1785,7 @@ fs::File* sock_create_family(i32 sock_type, u8 family) {
     if (!s) {
         return nullptr;
     }
-    s->network = NetworkRef(sched::current()->pid_ns);
+    s->network = NetworkRef(sched::current()->net_ns);
     {
         sync::IrqLockGuard guard(g_sock_table_lock);
         g_sockets.push_back(&s->table_link);

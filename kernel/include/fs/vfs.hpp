@@ -22,6 +22,7 @@ struct MountNamespace;
 struct PidNamespace;
 struct UtsNamespace;
 struct IpcNamespace;
+struct NetworkNamespace;
 }  // namespace proc
 
 namespace fs {
@@ -545,6 +546,8 @@ FdTable& kernel_fd_table();
 [[nodiscard]] bool proc_uts_namespace_from_file(File& file, proc::UtsNamespace*& ns);
 // 识别由 /proc/<pid>/ns/ipc 打开的 IPC 命名空间描述符；根命名空间返回其哨兵对象。
 [[nodiscard]] bool proc_ipc_namespace_from_file(File& file, proc::IpcNamespace*& ns);
+// 识别由 /proc/<pid>/ns/net 打开的网络命名空间描述符；根命名空间返回其哨兵对象。
+[[nodiscard]] bool proc_net_namespace_from_file(File& file, proc::NetworkNamespace*& ns);
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

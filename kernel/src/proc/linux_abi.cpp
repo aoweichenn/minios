@@ -152,6 +152,7 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_NUMBER = 93;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG = 0x00000080ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG = 0x00020000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG = 0x04000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG = 0x08000000ULL;
@@ -198,6 +199,11 @@ constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
 constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
 constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
 constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC = 1;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW = 4;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_COARSE = 6;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME = 7;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME_ALARM = 9;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr u64 MINIOS_PROC_LINUX_MSYNC_NUMBER = 227;
 constexpr u64 MINIOS_PROC_LINUX_MAP_SHARED_FLAG = 0x01;
@@ -2340,6 +2346,39 @@ i64 setns_net_namespace(sched::Task& task, proc::NetworkNamespace* target) {
     return 0;
 }
 
+i64 setns_time_namespace(sched::Task& task, proc::TimeNamespace* target) {
+    if (!target) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto target_admin =
+        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!target_admin) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    const auto current_admin =
+        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    if (!current_admin) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    auto* const root = proc::container::root_time_namespace();
+    auto* const replacement = target == root ? nullptr : target;
+    if (replacement) {
+        proc::container::get_time_ns(replacement);
+    }
+    proc::container::seal_time_namespace(target);
+    auto* const previous = task.time_ns;
+    auto* const previous_children = task.time_for_children_ns;
+    task.time_ns = replacement;
+    task.time_for_children_ns = nullptr;
+    proc::container::put_time_ns(previous);
+    proc::container::put_time_ns(previous_children);
+    return 0;
+}
+
 i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2375,7 +2414,7 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     constexpr u64 MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS =
         MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
         MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG |
-        MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
+        MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
     if ((nstype & ~MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -2392,12 +2431,14 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     proc::UtsNamespace* uts_target = nullptr;
     proc::IpcNamespace* ipc_target = nullptr;
     proc::NetworkNamespace* net_target = nullptr;
+    proc::TimeNamespace* time_target = nullptr;
     const auto is_user = fs::proc_user_namespace_from_file(*file, user_target);
     const auto is_pid = fs::proc_pid_namespace_from_file(*file, pid_target);
     const auto is_mnt = fs::proc_mnt_namespace_from_file(*file, mnt_target);
     const auto is_uts = fs::proc_uts_namespace_from_file(*file, uts_target);
     const auto is_ipc = fs::proc_ipc_namespace_from_file(*file, ipc_target);
     const auto is_net = fs::proc_net_namespace_from_file(*file, net_target);
+    const auto is_time = fs::proc_time_namespace_from_file(*file, time_target);
     if (nstype == MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) {
         if (!is_user) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2434,6 +2475,12 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
         }
         return setns_net_namespace(task, net_target);
     }
+    if (nstype == MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG) {
+        if (!is_time) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return setns_time_namespace(task, time_target);
+    }
     if (nstype == 0) {
         if (is_user) {
             return setns_user_namespace(task, user_target);
@@ -2453,6 +2500,9 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
         if (is_net) {
             return setns_net_namespace(task, net_target);
         }
+        if (is_time) {
+            return setns_time_namespace(task, time_target);
+        }
     }
     return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
@@ -2461,7 +2511,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
         MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
         MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG |
-        MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
+        MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
     if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -2478,6 +2528,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     const auto create_uts = (flags & MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG) != 0;
     const auto create_ipc = (flags & MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG) != 0;
     const auto create_net = (flags & MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG) != 0;
+    const auto create_time = (flags & MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG) != 0;
     if (create_user && process.user_ns) {
         u32 mapped = 0;
         if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
@@ -2496,7 +2547,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
-    const auto creates_other_namespace = create_mount || create_uts || create_ipc || create_net;
+    const auto creates_other_namespace = create_mount || create_uts || create_ipc || create_net || create_time;
     if (!create_user) {
         if (creates_other_namespace) {
             const auto allowed =
@@ -2599,6 +2650,33 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
+    proc::TimeNamespace* created_time = nullptr;
+    if (create_time) {
+        auto* const owner = created_user ? created_user : process.user_ns;
+        auto* const source = proc::container::task_time_for_children_namespace(&task);
+        created_time = proc::container::clone_time_ns(source, owner);
+        if (!created_time) {
+            if (created_net) {
+                proc::container::put_net_ns(created_net);
+            }
+            if (created_ipc) {
+                proc::ipc::put(created_ipc);
+            }
+            if (created_uts) {
+                proc::container::put_uts_ns(created_uts);
+            }
+            if (created_mount) {
+                proc::container::put_mnt_ns(created_mount);
+            }
+            if (created_pid) {
+                proc::container::put_pid_ns(created_pid);
+            }
+            if (created_user) {
+                userns::put(created_user);
+            }
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
     if (created_user) {
         userns::put(process.user_ns);
         process.user_ns = created_user;
@@ -2632,6 +2710,10 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         auto* const previous = task.net_ns;
         task.net_ns = created_net;
         proc::container::put_net_ns(previous);
+    }
+    if (created_time) {
+        proc::container::put_time_ns(task.time_for_children_ns);
+        task.time_for_children_ns = created_time;
     }
     return 0;
 }
@@ -2864,13 +2946,33 @@ i64 ftruncate_call(u64 number, u64 length) {
     return 0;
 }
 
-i64 clock_gettime_call(u64 clock, vaddr_t dst) {
-    (void)clock;
-    const auto ticks = arch::read_time();
-    const auto hz = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+bool clock_is_monotonic(u64 clock) {
+    if (clock == MINIOS_PROC_LINUX_CLOCK_MONOTONIC || clock == MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW) {
+        return true;
+    }
+    return clock == MINIOS_PROC_LINUX_CLOCK_MONOTONIC_COARSE;
+}
+
+bool clock_is_boottime(u64 clock) {
+    if (clock == MINIOS_PROC_LINUX_CLOCK_BOOTTIME) {
+        return true;
+    }
+    return clock == MINIOS_PROC_LINUX_CLOCK_BOOTTIME_ALARM;
+}
+
+i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
+    auto* const ns = proc::container::task_time_namespace(&task);
+    i64 offset = 0;
+    if (clock_is_monotonic(clock)) {
+        offset = proc::container::read_time_namespace_offsets(ns, false);
+    } else if (clock_is_boottime(clock)) {
+        offset = proc::container::read_time_namespace_offsets(ns, true);
+    }
+    const auto base = proc::container::time_namespace_base_ns();
+    const auto adjusted = proc::container::time_namespace_apply_offset(base, offset);
     Timespec value{};
-    value.seconds = static_cast<i64>(ticks / hz);
-    value.nanoseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz));
+    value.seconds = static_cast<i64>(adjusted / MINIOS_PROC_LINUX_NANOS_PER_SECOND);
+    value.nanoseconds = static_cast<i64>(adjusted % MINIOS_PROC_LINUX_NANOS_PER_SECOND);
     return copy_to_user(dst, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
@@ -3231,7 +3333,7 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             return detail::file_write_at(file.get(), b, c, d);
         }
         case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
-            return clock_gettime_call(a, b);
+            return clock_gettime_call(*task, a, b);
         }
         case MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER: {
             return gettimeofday_call(a, b);

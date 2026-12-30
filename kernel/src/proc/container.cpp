@@ -1,3 +1,4 @@
+#include <arch/timer.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -122,6 +123,13 @@ constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID = 4026532000ULL;
+constexpr i64 MINIOS_PROC_CONTAINER_TIME_EACCES_CODE = -13;
+constexpr i64 MINIOS_PROC_CONTAINER_TIME_EPERM_CODE = -1;
+constexpr i64 MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE = -22;
+constexpr i64 MINIOS_PROC_CONTAINER_TIME_ERANGE_CODE = -34;
+constexpr usize MINIOS_PROC_CONTAINER_TIME_OFFSETS_WRITE_LIMIT = 512;
+constexpr u64 MINIOS_PROC_CONTAINER_TIME_MAX_OFFSET_SECONDS =
+    MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS / MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND;
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
@@ -129,8 +137,10 @@ lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIR
 lib::Atomic<u64> g_next_net_namespace_id{MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
+lib::Atomic<u64> g_next_time_namespace_id{MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID};
 NetworkNamespace g_root_net_ns{};
 UtsNamespace g_root_uts_ns{};
+TimeNamespace g_root_time_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
@@ -169,6 +179,12 @@ void init() {
     strncpy(g_root_uts_ns.domainname, "(none)", sizeof(g_root_uts_ns.domainname) - 1);
     g_root_uts_ns.id = MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID;
     g_root_uts_ns.user_ns = nullptr;
+    strncpy(g_root_time_ns.name, "root", sizeof(g_root_time_ns.name) - 1);
+    g_root_time_ns.id = MINIOS_PROC_CONTAINER_ROOT_TIME_NAMESPACE_ID;
+    g_root_time_ns.user_ns = nullptr;
+    g_root_time_ns.monotonic_offset_ns = 0;
+    g_root_time_ns.boottime_offset_ns = 0;
+    g_root_time_ns.sealed = false;
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
@@ -296,6 +312,348 @@ void put_uts_ns(UtsNamespace* ns) {
     if (owner) {
         userns::put(owner);
     }
+}
+
+TimeNamespace* root_time_namespace() {
+    return &g_root_time_ns;
+}
+
+TimeNamespace* clone_time_ns(TimeNamespace* source, userns::UserNamespace* owner) {
+    auto* const ns = new TimeNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    auto* const active = source ? source : &g_root_time_ns;
+    {
+        sync::IrqLockGuard guard(active->lock);
+        ns->monotonic_offset_ns = active->monotonic_offset_ns;
+        ns->boottime_offset_ns = active->boottime_offset_ns;
+    }
+    strncpy(ns->name, active->name, sizeof(ns->name) - 1);
+    ns->id = g_next_time_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
+    }
+    return ns;
+}
+
+void get_time_ns(TimeNamespace* ns) {
+    if (!ns || ns == &g_root_time_ns) {
+        return;
+    }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void put_time_ns(TimeNamespace* ns) {
+    if (!ns || ns == &g_root_time_ns) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (refs != 1) {
+        return;
+    }
+    auto* const owner = ns->user_ns;
+    delete ns;
+    if (owner) {
+        userns::put(owner);
+    }
+}
+
+u64 time_namespace_id(const TimeNamespace* ns) {
+    return ns ? ns->id : MINIOS_PROC_CONTAINER_ROOT_TIME_NAMESPACE_ID;
+}
+
+TimeNamespace* task_time_namespace(const sched::Task* task) {
+    if (task && task->time_ns) {
+        return task->time_ns;
+    }
+    return &g_root_time_ns;
+}
+
+TimeNamespace* task_time_for_children_namespace(const sched::Task* task) {
+    if (task && task->time_for_children_ns) {
+        return task->time_for_children_ns;
+    }
+    return task_time_namespace(task);
+}
+
+void seal_time_namespace(TimeNamespace* ns) {
+    if (!ns || ns == &g_root_time_ns) {
+        return;
+    }
+    sync::IrqLockGuard guard(ns->lock);
+    ns->sealed = true;
+}
+
+i64 read_time_namespace_offsets(TimeNamespace* ns, bool boottime) {
+    if (!ns || ns == &g_root_time_ns) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(ns->lock);
+    return boottime ? ns->boottime_offset_ns : ns->monotonic_offset_ns;
+}
+
+u64 time_namespace_base_ns() {
+    const auto ticks = arch::read_time();
+    const auto hz = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+    const auto per_tick = MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND / hz;
+    return (ticks / hz) * MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND + (ticks % hz) * per_tick;
+}
+
+u64 time_namespace_apply_offset(u64 base_ns, i64 offset_ns) {
+    if (offset_ns >= 0) {
+        const auto add = static_cast<u64>(offset_ns);
+        if (base_ns > UINT64_MAX - add) {
+            return UINT64_MAX;
+        }
+        return base_ns + add;
+    }
+    const auto magnitude = static_cast<u64>(0) - static_cast<u64>(offset_ns);
+    return magnitude >= base_ns ? 0 : base_ns - magnitude;
+}
+
+namespace {
+bool time_parse_space(char value) {
+    return value == ' ' || value == '\t';
+}
+
+bool time_parse_delimiter(char value) {
+    if (time_parse_space(value)) {
+        return true;
+    }
+    return value == '\n' || value == '\r';
+}
+
+bool time_parse_token(const char*& cursor, const char* end, const char*& start, usize& length) {
+    while (cursor < end && time_parse_space(*cursor)) {
+        ++cursor;
+    }
+    if (cursor >= end) {
+        return false;
+    }
+    if (time_parse_delimiter(*cursor)) {
+        return false;
+    }
+    start = cursor;
+    while (cursor < end && !time_parse_delimiter(*cursor)) {
+        ++cursor;
+    }
+    length = static_cast<usize>(cursor - start);
+    return length != 0;
+}
+
+bool time_parse_i64(const char* start, usize length, i64& out) {
+    if (!length) {
+        return false;
+    }
+    usize index = 0;
+    bool negative = false;
+    if (start[index] == '+' || start[index] == '-') {
+        negative = start[index] == '-';
+        ++index;
+    }
+    if (index == length) {
+        return false;
+    }
+    u64 value = 0;
+    for (; index < length; ++index) {
+        const auto ch = start[index];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const auto digit = static_cast<u64>(ch - '0');
+        if (value > (static_cast<u64>(INT64_MAX) - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    if (negative) {
+        if (value > static_cast<u64>(INT64_MAX)) {
+            return false;
+        }
+        out = -static_cast<i64>(value);
+    } else {
+        out = static_cast<i64>(value);
+    }
+    return true;
+}
+
+bool time_parse_u64(const char* start, usize length, u64& out) {
+    if (!length) {
+        return false;
+    }
+    u64 value = 0;
+    for (usize i = 0; i < length; ++i) {
+        const auto ch = start[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const auto digit = static_cast<u64>(ch - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    out = value;
+    return true;
+}
+
+bool time_clock_kind(const char* start, usize length, bool& boottime) {
+    if (length == 9 && memcmp(start, "monotonic", 9) == 0) {
+        boottime = false;
+        return true;
+    }
+    if (length == 1 && start[0] == '1') {
+        boottime = false;
+        return true;
+    }
+    if (length == 8 && memcmp(start, "boottime", 8) == 0) {
+        boottime = true;
+        return true;
+    }
+    if (length == 1 && start[0] == '7') {
+        boottime = true;
+        return true;
+    }
+    return false;
+}
+
+bool time_combine_offset(i64 seconds, u64 nanoseconds, i64& offset) {
+    if (nanoseconds >= MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND) {
+        return false;
+    }
+    if (seconds > static_cast<i64>(MINIOS_PROC_CONTAINER_TIME_MAX_OFFSET_SECONDS)) {
+        return false;
+    }
+    if (seconds < -static_cast<i64>(MINIOS_PROC_CONTAINER_TIME_MAX_OFFSET_SECONDS)) {
+        return false;
+    }
+    if (seconds >= 0) {
+        const auto sec_ns = static_cast<u64>(seconds) * MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND;
+        if (sec_ns > MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS - nanoseconds) {
+            return false;
+        }
+        offset = static_cast<i64>(sec_ns + nanoseconds);
+        return true;
+    }
+    const auto magnitude_seconds = static_cast<u64>(-(seconds + 1)) + 1;
+    const auto magnitude_ns = magnitude_seconds * MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND;
+    if (magnitude_ns < nanoseconds) {
+        return false;
+    }
+    const auto result_magnitude = magnitude_ns - nanoseconds;
+    if (result_magnitude > MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS) {
+        return false;
+    }
+    offset = -static_cast<i64>(result_magnitude);
+    return true;
+}
+
+bool time_offset_against_base(i64 offset, u64 base) {
+    if (base > MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS) {
+        return false;
+    }
+    if (offset >= 0) {
+        return static_cast<u64>(offset) <= MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS - base;
+    }
+    const auto magnitude = static_cast<u64>(-(offset + 1)) + 1;
+    return magnitude <= base;
+}
+}  // namespace
+
+i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Process& writer, const char* text, usize length) {
+    if (!ns || ns == &g_root_time_ns) {
+        return MINIOS_PROC_CONTAINER_TIME_EACCES_CODE;
+    }
+    if (!userns::capable(writer, ns->user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_TIME)) {
+        return MINIOS_PROC_CONTAINER_TIME_EPERM_CODE;
+    }
+    if (!text || !length) {
+        return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+    }
+    if (length >= MINIOS_PROC_CONTAINER_TIME_OFFSETS_WRITE_LIMIT) {
+        return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+    }
+    i64 monotonic = 0;
+    i64 boottime = 0;
+    bool has_monotonic = false;
+    bool has_boottime = false;
+    const char* cursor = text;
+    const char* const end = text + length;
+    while (cursor < end) {
+        const char* clock_start = nullptr;
+        usize clock_length = 0;
+        if (!time_parse_token(cursor, end, clock_start, clock_length)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        bool is_boottime = false;
+        if (!time_clock_kind(clock_start, clock_length, is_boottime)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        const char* seconds_start = nullptr;
+        usize seconds_length = 0;
+        if (!time_parse_token(cursor, end, seconds_start, seconds_length)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        const char* nanos_start = nullptr;
+        usize nanos_length = 0;
+        if (!time_parse_token(cursor, end, nanos_start, nanos_length)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        while (cursor < end && time_parse_space(*cursor)) {
+            ++cursor;
+        }
+        if (cursor < end && *cursor != '\n') {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        if (cursor < end) {
+            ++cursor;
+        }
+        i64 seconds = 0;
+        u64 nanoseconds = 0;
+        if (!time_parse_i64(seconds_start, seconds_length, seconds)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        if (!time_parse_u64(nanos_start, nanos_length, nanoseconds)) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        if (nanoseconds >= MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND) {
+            return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+        }
+        i64 offset = 0;
+        if (!time_combine_offset(seconds, nanoseconds, offset)) {
+            return MINIOS_PROC_CONTAINER_TIME_ERANGE_CODE;
+        }
+        if (is_boottime) {
+            boottime = offset;
+            has_boottime = true;
+        } else {
+            monotonic = offset;
+            has_monotonic = true;
+        }
+    }
+    if (!has_monotonic && !has_boottime) {
+        return MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE;
+    }
+    const auto base = time_namespace_base_ns();
+    sync::IrqLockGuard guard(ns->lock);
+    if (ns->sealed) {
+        return MINIOS_PROC_CONTAINER_TIME_EACCES_CODE;
+    }
+    if (has_monotonic) {
+        if (!time_offset_against_base(monotonic, base)) {
+            return MINIOS_PROC_CONTAINER_TIME_ERANGE_CODE;
+        }
+        ns->monotonic_offset_ns = monotonic;
+    }
+    if (has_boottime) {
+        if (!time_offset_against_base(boottime, base)) {
+            return MINIOS_PROC_CONTAINER_TIME_ERANGE_CODE;
+        }
+        ns->boottime_offset_ns = boottime;
+    }
+    return 0;
 }
 
 MountNamespace* root_mnt_namespace() {
@@ -583,6 +941,23 @@ void inherit(sched::Task& child, const sched::Task* parent) {
         get_net_ns(parent->net_ns);
         child.net_ns = parent->net_ns;
     }
+    if (child.leader) {
+        if (parent->time_ns) {
+            get_time_ns(parent->time_ns);
+            child.time_ns = parent->time_ns;
+        }
+        if (parent->time_for_children_ns) {
+            get_time_ns(parent->time_for_children_ns);
+            child.time_for_children_ns = parent->time_for_children_ns;
+        }
+    } else {
+        auto* const child_time = task_time_for_children_namespace(parent);
+        if (child_time != &g_root_time_ns) {
+            get_time_ns(child_time);
+            child.time_ns = child_time;
+            seal_time_namespace(child_time);
+        }
+    }
 }
 
 void detach(sched::Task& task) {
@@ -606,6 +981,14 @@ void detach(sched::Task& task) {
     if (task.net_ns) {
         put_net_ns(task.net_ns);
         task.net_ns = nullptr;
+    }
+    if (task.time_ns) {
+        put_time_ns(task.time_ns);
+        task.time_ns = nullptr;
+    }
+    if (task.time_for_children_ns) {
+        put_time_ns(task.time_for_children_ns);
+        task.time_for_children_ns = nullptr;
     }
     if (task.cgroup) {
         {

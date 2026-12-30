@@ -4281,6 +4281,12 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWIPC_FLAG = 0x08000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNET_FLAG = 0x40000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWTIME_FLAG = 0x00000080UL;
+constexpr int64_t MINIOS_LAB_FS_TIME_NS_PER_SECOND = 1000000000LL;
+constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_SECONDS = 1000000;
+constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS = 500000000;
+constexpr int64_t MINIOS_LAB_FS_TIME_BOOT_OFFSET_SECONDS = 2000000;
+constexpr int64_t MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS = 60000000000LL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
@@ -4874,6 +4880,47 @@ bool valid_ipc_ns_link(const char* text) {
 bool valid_net_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_NET_PREFIX[] = "net:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_NET_PREFIX);
+}
+
+bool valid_time_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_TIME_PREFIX[] = "time:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_TIME_PREFIX);
+}
+
+bool read_clock_ns(clockid_t clock, int64_t& out) {
+    timespec value{};
+    if (clock_gettime(clock, &value) != 0) {
+        return false;
+    }
+    out = static_cast<int64_t>(value.tv_sec) * MINIOS_LAB_FS_TIME_NS_PER_SECOND + value.tv_nsec;
+    return true;
+}
+
+bool parse_uptime_seconds(const char* text, uint64_t& out) {
+    if (!text) {
+        return false;
+    }
+    if (*text < '0' || *text > '9') {
+        return false;
+    }
+    uint64_t value = 0;
+    const char* cursor = text;
+    while (*cursor >= '0' && *cursor <= '9') {
+        value = value * 10 + static_cast<uint64_t>(*cursor - '0');
+        ++cursor;
+    }
+    out = value;
+    return *cursor == '.';
+}
+
+bool time_offsets_text_matches(const char* text) {
+    if (!strstr(text, "monotonic") || !strstr(text, "1000000")) {
+        return false;
+    }
+    if (!strstr(text, "500000000") || !strstr(text, "boottime")) {
+        return false;
+    }
+    return strstr(text, "2000000") != nullptr;
 }
 
 int32_t userns_setns_joiner(uint32_t owner_pid) {
@@ -7492,6 +7539,239 @@ int32_t run_net_namespace_setns() {
     return 0;
 }
 
+int32_t time_namespace_grandchild(const char* expected_time, int64_t base_real, int64_t base_mono, int64_t base_boot) {
+    char current[64]{};
+    char children[64]{};
+    if (!readlink_text("/proc/self/ns/time", current, sizeof(current))) {
+        return 1;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", children, sizeof(children))) {
+        return 2;
+    }
+    if (strcmp(current, expected_time) != 0 || strcmp(children, expected_time) != 0) {
+        return 3;
+    }
+    char buffer[512]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/timens_offsets", buffer, sizeof(buffer), length)) {
+        return 4;
+    }
+    if (!time_offsets_text_matches(buffer)) {
+        return 5;
+    }
+    memset(buffer, 0, sizeof(buffer));
+    if (!read_status_text("/proc/uptime", buffer, sizeof(buffer), length)) {
+        return 7;
+    }
+    uint64_t uptime = 0;
+    if (!parse_uptime_seconds(buffer, uptime)) {
+        return 8;
+    }
+    if (uptime < 1900000) {
+        return 8;
+    }
+    int64_t real = 0;
+    int64_t mono = 0;
+    int64_t boot = 0;
+    if (!read_clock_ns(CLOCK_REALTIME, real)) {
+        return 9;
+    }
+    if (!read_clock_ns(CLOCK_MONOTONIC, mono)) {
+        return 9;
+    }
+    if (!read_clock_ns(CLOCK_BOOTTIME, boot)) {
+        return 9;
+    }
+    if (real < base_real || real > base_real + MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS) {
+        return 10;
+    }
+    const auto mono_offset = MINIOS_LAB_FS_TIME_MONO_OFFSET_SECONDS * MINIOS_LAB_FS_TIME_NS_PER_SECOND +
+                             MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS;
+    const auto boot_offset = MINIOS_LAB_FS_TIME_BOOT_OFFSET_SECONDS * MINIOS_LAB_FS_TIME_NS_PER_SECOND;
+    if (mono < base_mono + mono_offset || mono > base_mono + mono_offset + MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS) {
+        return 11;
+    }
+    if (boot < base_boot + boot_offset || boot > base_boot + boot_offset + MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS) {
+        return 12;
+    }
+    return 0;
+}
+
+int32_t time_namespace_child() {
+    if (!directory_has_entry("/proc/self/ns", "time") || !directory_has_entry("/proc/self/ns", "time_for_children")) {
+        return 1;
+    }
+    char root_time[64]{};
+    char root_children[64]{};
+    if (!readlink_text("/proc/self/ns/time", root_time, sizeof(root_time))) {
+        return 2;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", root_children, sizeof(root_children))) {
+        return 2;
+    }
+    if (!valid_time_ns_link(root_time) || !valid_time_ns_link(root_children)) {
+        return 3;
+    }
+    if (strcmp(root_time, root_children) != 0) {
+        return 4;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        return 5;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWTIME_FLAG) != -1 || errno != EINVAL) {
+        close(regular_fd);
+        return 6;
+    }
+    close(regular_fd);
+    int64_t base_real = 0;
+    int64_t base_mono = 0;
+    int64_t base_boot = 0;
+    if (!read_clock_ns(CLOCK_REALTIME, base_real)) {
+        return 7;
+    }
+    if (!read_clock_ns(CLOCK_MONOTONIC, base_mono)) {
+        return 7;
+    }
+    if (!read_clock_ns(CLOCK_BOOTTIME, base_boot)) {
+        return 7;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWTIME_FLAG) != 0) {
+        return 8;
+    }
+    char current_time[64]{};
+    char child_time[64]{};
+    if (!readlink_text("/proc/self/ns/time", current_time, sizeof(current_time))) {
+        return 9;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", child_time, sizeof(child_time))) {
+        return 9;
+    }
+    if (strcmp(current_time, root_time) != 0) {
+        return 10;
+    }
+    if (!valid_time_ns_link(child_time) || strcmp(child_time, root_children) == 0) {
+        return 11;
+    }
+    if (!write_text_to_path_errno("/proc/self/timens_offsets", "monotonic 1 1000000000\n", EINVAL)) {
+        return 12;
+    }
+    if (!write_text_to_path_errno("/proc/self/timens_offsets", "bogus 1 0\n", EINVAL)) {
+        return 13;
+    }
+    if (!write_text_to_path_errno("/proc/self/timens_offsets", "monotonic -100000000 0\n", ERANGE)) {
+        return 14;
+    }
+    if (!write_text_to_path("/proc/self/timens_offsets", "monotonic 1000000 500000000\nboottime 2000000 0\n")) {
+        return 15;
+    }
+    char buffer[512]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/timens_offsets", buffer, sizeof(buffer), length)) {
+        return 16;
+    }
+    if (!time_offsets_text_matches(buffer)) {
+        return 17;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 19;
+    }
+    if (!grandchild) {
+        _exit(time_namespace_grandchild(child_time, base_real, base_mono, base_boot));
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 20;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 21;
+    }
+    if (!write_text_to_path_errno("/proc/self/timens_offsets", "monotonic 1 0\n", EACCES)) {
+        return 22;
+    }
+    const auto child_fd = open("/proc/self/ns/time_for_children", O_RDONLY);
+    if (child_fd < 0) {
+        return 23;
+    }
+    if (syscall(SYS_setns, child_fd, MINIOS_LAB_FS_USERNS_NEWTIME_FLAG) != 0) {
+        close(child_fd);
+        return 24;
+    }
+    if (!readlink_text("/proc/self/ns/time", current_time, sizeof(current_time))) {
+        close(child_fd);
+        return 25;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", child_time, sizeof(child_time))) {
+        close(child_fd);
+        return 25;
+    }
+    if (strcmp(current_time, child_time) != 0 || strcmp(current_time, root_time) == 0) {
+        close(child_fd);
+        return 26;
+    }
+    int64_t mono = 0;
+    int64_t boot = 0;
+    if (!read_clock_ns(CLOCK_MONOTONIC, mono) || !read_clock_ns(CLOCK_BOOTTIME, boot)) {
+        close(child_fd);
+        return 27;
+    }
+    const auto mono_offset = MINIOS_LAB_FS_TIME_MONO_OFFSET_SECONDS * MINIOS_LAB_FS_TIME_NS_PER_SECOND +
+                             MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS;
+    const auto boot_offset = MINIOS_LAB_FS_TIME_BOOT_OFFSET_SECONDS * MINIOS_LAB_FS_TIME_NS_PER_SECOND;
+    if (mono < base_mono + mono_offset || mono > base_mono + mono_offset + MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS) {
+        close(child_fd);
+        return 28;
+    }
+    if (boot < base_boot + boot_offset || boot > base_boot + boot_offset + MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS) {
+        close(child_fd);
+        return 29;
+    }
+    close(child_fd);
+    return 0;
+}
+
+int32_t run_time_namespace_setns() {
+    char root_time[64]{};
+    char root_children[64]{};
+    if (!readlink_text("/proc/self/ns/time", root_time, sizeof(root_time)) ||
+        !readlink_text("/proc/self/ns/time_for_children", root_children, sizeof(root_children))) {
+        return 1;
+    }
+    if (!valid_time_ns_link(root_time) || !valid_time_ns_link(root_children)) {
+        return 2;
+    }
+    if (strcmp(root_time, root_children) != 0) {
+        return 3;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 4;
+    }
+    if (!child) {
+        _exit(time_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 5;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 100 + (WIFEXITED(status) ? WEXITSTATUS(status) : 100);
+    }
+    char after_time[64]{};
+    char after_children[64]{};
+    if (!readlink_text("/proc/self/ns/time", after_time, sizeof(after_time))) {
+        return 6;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", after_children, sizeof(after_children))) {
+        return 6;
+    }
+    if (strcmp(after_time, root_time) != 0 || strcmp(after_children, root_children) != 0) {
+        return 7;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -7704,6 +7984,12 @@ int32_t userns() {
         const auto net_ns_result = run_net_namespace_setns();
         if (net_ns_result) {
             result = 1400 + net_ns_result;
+        }
+    }
+    if (!result) {
+        const auto time_ns_result = run_time_namespace_setns();
+        if (time_ns_result) {
+            result = 1500 + time_ns_result;
         }
     }
     if (!result) {

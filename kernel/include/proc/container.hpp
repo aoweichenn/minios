@@ -11,7 +11,8 @@ struct MountTable;
 }  // namespace fs
 namespace sched {
 struct Task;
-}
+struct Process;
+}  // namespace sched
 namespace proc {
 namespace userns {
 struct UserNamespace;
@@ -36,6 +37,10 @@ constexpr u64 MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID = 4026531836ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_NET_NAMESPACE_ID = 4026531840ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID = 4026531838ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID = 4026531841ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_TIME_NAMESPACE_ID = 4026531834ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID = 4026532000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND = 1'000'000'000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS = 1ULL << 62;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_CHARS = 64;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_BYTES = MINIOS_PROC_CONTAINER_UTS_NAME_CHARS + 1;
 
@@ -61,6 +66,18 @@ struct UtsNamespace {
     u64 id = 0;
     userns::UserNamespace* user_ns = nullptr;
     sync::IrqSpinLock lock{};
+};
+
+// Time Namespace (analogous to Linux kernel/time/namespace.c)
+struct TimeNamespace {
+    lib::Atomic<u32> refs{1};
+    char name[32]{};
+    u64 id = 0;
+    userns::UserNamespace* user_ns = nullptr;
+    sync::IrqSpinLock lock{};
+    i64 monotonic_offset_ns = 0;
+    i64 boottime_offset_ns = 0;
+    bool sealed = false;
 };
 
 // Mount Namespace (analogous to Linux fs/namespace.c)
@@ -139,6 +156,19 @@ UtsNamespace* root_uts_namespace();
 UtsNamespace* clone_uts_ns(UtsNamespace* source, userns::UserNamespace* owner);
 void get_uts_ns(UtsNamespace* ns);
 void put_uts_ns(UtsNamespace* ns);
+TimeNamespace* root_time_namespace();
+// 复制时间偏移并分配新时间命名空间 ID；source 为空表示初始时间命名空间。
+TimeNamespace* clone_time_ns(TimeNamespace* source, userns::UserNamespace* owner);
+void get_time_ns(TimeNamespace* ns);
+void put_time_ns(TimeNamespace* ns);
+u64 time_namespace_id(const TimeNamespace* ns);
+TimeNamespace* task_time_namespace(const sched::Task* task);
+TimeNamespace* task_time_for_children_namespace(const sched::Task* task);
+void seal_time_namespace(TimeNamespace* ns);
+i64 read_time_namespace_offsets(TimeNamespace* ns, bool boottime);
+u64 time_namespace_base_ns();
+u64 time_namespace_apply_offset(u64 base_ns, i64 offset_ns);
+i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Process& writer, const char* text, usize length);
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);

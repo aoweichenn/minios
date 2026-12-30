@@ -22,6 +22,7 @@ struct MountNamespace;
 struct UtsNamespace;
 struct IpcNamespace;
 struct NetworkNamespace;
+struct TimeNamespace;
 struct Cgroup;
 }  // namespace proc
 
@@ -135,6 +136,8 @@ struct Task {
     proc::UtsNamespace* uts_ns = nullptr;
     proc::IpcNamespace* ipc_ns = nullptr;
     proc::NetworkNamespace* net_ns = nullptr;
+    proc::TimeNamespace* time_ns = nullptr;
+    proc::TimeNamespace* time_for_children_ns = nullptr;
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

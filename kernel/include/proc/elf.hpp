@@ -32,6 +32,8 @@ constexpr vaddr_t MINIOS_PROC_ELF_SIGRETURN_PAGE =
 
 // 向未发布的已装载地址空间写入 RV64 参数、环境及辅助向量。values 前 argc 项为参数，后续为环境。
 // 输入为已验证的内核 C 字符串。线性复制，映射信号返回页。失败返回 0，调用者丢弃该候选空间。
+// 可选输出按 key/value 顺序排列的 56 项辅助向量（末尾补零），供 PR_GET_AUXV 使用。
 [[nodiscard]] vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* path,
-                                  const char* const* values, usize argc, usize total);
+                                  const char* const* values, usize argc, usize total, u64* saved_auxv = nullptr,
+                                  usize saved_auxv_words = 0);
 }  // namespace proc::elf

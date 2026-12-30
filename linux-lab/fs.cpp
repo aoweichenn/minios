@@ -21,6 +21,7 @@
 
 namespace fs_tests {
 namespace {
+constexpr int32_t MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST = 0x41555856;
 int32_t report(const char* line) {
     const auto size = strlen(line);
     const auto n = write(STDOUT_FILENO, line, size);
@@ -2306,6 +2307,22 @@ int32_t procmarker() {
     if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 67890) {
         return 20;
     }
+    uint64_t auxv[66]{};
+    if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, auxv, sizeof(auxv), 0, 0) != static_cast<int32_t>(sizeof(auxv))) {
+        return 21;
+    }
+    bool pagesz = false;
+    for (size_t i = 0; i + 1 < 66; i += 2) {
+        if (!auxv[i]) {
+            break;
+        }
+        if (auxv[i] == 6 && auxv[i + 1] == 4096) {
+            pagesz = true;
+        }
+    }
+    if (!pagesz) {
+        return 22;
+    }
     return 0;
 }
 
@@ -2582,6 +2599,88 @@ int32_t procinfo_coredump_filter() {
     }
     if (!write_text_to_path("/proc/self/coredump_filter", initial)) {
         return 24;
+    }
+    return 0;
+}
+
+int32_t procinfo_auxv() {
+    constexpr size_t MINIOS_LAB_FS_PROC_AUXV_WORDS = 66;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_NULL = 0;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PHDR = 3;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PHENT = 4;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PHNUM = 5;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PAGESZ = 6;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_ENTRY = 9;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_UID = 11;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EUID = 12;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_GID = 13;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EGID = 14;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EXECFN = 31;
+    uint64_t auxv[MINIOS_LAB_FS_PROC_AUXV_WORDS]{};
+    const auto size = prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, auxv, sizeof(auxv), 0, 0);
+    if (size != static_cast<int32_t>(sizeof(auxv))) {
+        return 1;
+    }
+    bool seen_phdr = false;
+    bool seen_phent = false;
+    bool seen_phnum = false;
+    bool seen_pagesz = false;
+    bool seen_entry = false;
+    bool seen_uid = false;
+    bool seen_euid = false;
+    bool seen_gid = false;
+    bool seen_egid = false;
+    bool seen_execfn = false;
+    bool seen_null = false;
+    for (size_t i = 0; i + 1 < MINIOS_LAB_FS_PROC_AUXV_WORDS; i += 2) {
+        const auto key = auxv[i];
+        const auto value = auxv[i + 1];
+        if (key == MINIOS_LAB_FS_PROC_AT_NULL) {
+            seen_null = true;
+            break;
+        }
+        if (key == MINIOS_LAB_FS_PROC_AT_PHDR) {
+            seen_phdr = value != 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_PHENT) {
+            seen_phent = value != 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_PHNUM) {
+            seen_phnum = value != 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_PAGESZ) {
+            seen_pagesz = value == 4096;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_ENTRY) {
+            seen_entry = value != 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_UID) {
+            seen_uid = value == 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_EUID) {
+            seen_euid = value == 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_GID) {
+            seen_gid = value == 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_EGID) {
+            seen_egid = value == 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_EXECFN) {
+            seen_execfn = value != 0;
+        }
+    }
+    const auto complete = seen_phdr && seen_phent && seen_phnum && seen_pagesz && seen_entry && seen_uid && seen_euid &&
+                          seen_gid && seen_egid && seen_execfn && seen_null;
+    if (!complete) {
+        return 2;
+    }
+    uint64_t small[2]{};
+    if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, small, sizeof(small), 0, 0) != static_cast<int32_t>(sizeof(auxv))) {
+        return 3;
+    }
+    if (small[0] != auxv[0] || small[1] != auxv[1]) {
+        return 4;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, nullptr, 0, 0, 0) != static_cast<int32_t>(sizeof(auxv))) {
+        return 5;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, auxv, 0, 0, 0) != static_cast<int32_t>(sizeof(auxv))) {
+        return 6;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, nullptr, 8, 0, 0) != -1 || errno != EFAULT) {
+        return 7;
     }
     return 0;
 }
@@ -3017,6 +3116,11 @@ int32_t procinfo() {
     if (coredump_filter) {
         umask(saved_mask);
         return 160 + coredump_filter;
+    }
+    const auto auxv = procinfo_auxv();
+    if (auxv) {
+        umask(saved_mask);
+        return 200 + auxv;
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

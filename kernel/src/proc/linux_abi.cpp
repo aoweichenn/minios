@@ -55,6 +55,7 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK = 29;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_TIMERSLACK = 30;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER = 36;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NO_NEW_PRIVS = 39;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ = 23;
@@ -680,6 +681,17 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK) {
         task.timer_slack_ns = arg2 ? arg2 : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
         return 0;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_AUXV) {
+        const auto bytes = static_cast<usize>(sizeof(process.saved_auxv));
+        const auto requested = static_cast<usize>(arg3);
+        const auto copy_bytes = requested < bytes ? requested : bytes;
+        if (copy_bytes) {
+            if (!copy_to_user(arg2, process.saved_auxv, copy_bytes)) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        return static_cast<i64>(bytes);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS) {
         if (arg2 != 1 || arg3 != 0) {

@@ -18,5 +18,7 @@ constexpr uint64_t MINIOS_ABI_FILE_OPEN_LIMIT = 1024;
 // 课程命令行和 execve 共用的参数预算，包括字符串末尾的零字节。
 constexpr uint64_t MINIOS_ABI_EXEC_ARGUMENT_BYTES = 4096;
 constexpr uint64_t MINIOS_ABI_EXEC_ARG_LIMIT = 128;
+// 与 RV64 Linux AT_VECTOR_SIZE(2*(10+22+1)) 对齐：66 个 u64，共 528 字节。
+constexpr uint64_t MINIOS_ABI_EXEC_AUXV_WORDS = 66;
 
 }  // namespace abi

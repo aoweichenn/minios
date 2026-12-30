@@ -1,3 +1,4 @@
+#include <abi/limits.hpp>
 #include <arch/csr.hpp>
 #include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
@@ -42,11 +43,13 @@ void execute(const char* name, const u8* first, const u8* end, const char* const
     KASSERT(space, "Linux address space");
     const auto image = elf::load(space, first, static_cast<usize>(end - first));
     KASSERT(image.ok, "static ELF load");
-    const auto sp = elf::linux_stack(*space, image, args[0], args, Count, Count);
+    u64 auxv[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
+    const auto sp = elf::linux_stack(*space, image, args[0], args, Count, Count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
     KASSERT(sp, "Linux initial stack");
     space->linux_abi = true;
     lib::kprintf("[abi] begin %s\n", name);
-    auto* const child = sched::spawn_user_task(name, space, image.entry_pc, sp, args, Count);
+    auto* const child =
+        sched::spawn_user_task(name, space, image.entry_pc, sp, args, Count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
     KASSERT(child, "Linux process");
     const auto code = sched::wait_pid(child->pid);
     lib::kprintf("[abi] exit %d\n", code);

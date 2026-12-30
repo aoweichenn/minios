@@ -170,6 +170,7 @@ struct Process {
     u32 cmdline_len = 0;
     char environ[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
     u32 environ_len = 0;
+    u64 saved_auxv[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
 };
 
 // 以 NUL 分隔复制 argv/envp 到定长缓冲；放不下时在完整参数边界截断。

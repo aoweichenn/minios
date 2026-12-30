@@ -112,6 +112,7 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
@@ -1837,6 +1838,46 @@ i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     return 0;
 }
 
+i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (nstype != 0 && nstype != MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (fd < 0) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto file = detail::lookup(static_cast<u64>(fd));
+    if (!file || !file->inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    proc::userns::UserNamespace* target = nullptr;
+    if (!fs::proc_user_namespace_from_file(*file, target)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (target == process.user_ns) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!proc::userns::capable(process, target, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    proc::userns::get(target);
+    proc::userns::put(process.user_ns);
+    process.user_ns = target;
+    process.securebits = 0;
+    process.cap_inheritable = 0;
+    process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    process.cap_ambient = 0;
+    process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    return 0;
+}
+
 i64 unshare_call(sched::Task& task, u64 flags) {
     if (!flags || (flags & ~MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2573,6 +2614,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_UNSHARE_NUMBER: {
             return unshare_call(*task, a);
+        }
+        case MINIOS_PROC_LINUX_SETNS_NUMBER: {
+            return setns_call(*task, fd, b);
         }
         case MINIOS_PROC_LINUX_GETPID_NUMBER: {
             return task->group_leader().visible_pid();

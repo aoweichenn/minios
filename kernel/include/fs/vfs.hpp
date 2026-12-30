@@ -14,6 +14,10 @@
 #include <sync/seqlock.hpp>
 #include <sync/spinlock.hpp>
 
+namespace proc::userns {
+struct UserNamespace;
+}
+
 namespace fs {
 
 // Open flags
@@ -515,6 +519,8 @@ isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip
 
 // Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
 FdTable& kernel_fd_table();
+// 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
+[[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

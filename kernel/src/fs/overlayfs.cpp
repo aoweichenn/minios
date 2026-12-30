@@ -11,6 +11,10 @@ using enum abi::PublishResult;
 
 namespace {
 constexpr char MINIOS_FS_OVERLAY_WHITEOUT_PREFIX[] = ".wh.";
+constexpr char MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR[] = "user.overlay.opaque";
+constexpr char MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR[] = "trusted.overlay.opaque";
+constexpr char MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE = 'y';
+constexpr usize MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES = 2;
 constexpr u32 MINIOS_FS_OVERLAY_CREATE_FLAGS =
     MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
 constexpr usize MINIOS_FS_OVERLAY_BATCH_ENTRIES = 32;
@@ -87,6 +91,27 @@ struct OverlayNode {
 
 OverlayNode& node_of(Inode* inode) {
     return *static_cast<OverlayNode*>(inode->fs_priv);
+}
+
+bool directory_opaque(const OverlayNode& node) {
+    if (!node.copied) {
+        return false;
+    }
+    if (!node.backing) {
+        return false;
+    }
+    if (!node.backing->inode) {
+        return false;
+    }
+    const char* const names[]{MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR, MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR};
+    for (const auto* const name : names) {
+        char value[MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES]{};
+        const auto length = get_xattr(*node.backing->inode, name, value, sizeof(value));
+        if (length >= 1 && value[0] == MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void free_lower_paths(char* const* paths, usize count) {
@@ -657,13 +682,14 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         if (!upper_checked) {
             return {.failed = true};
         }
+        const bool parent_opaque = directory_opaque(parent);
         FileError error = FileError::MINIOS_FS_ERROR_MISSING_CODE;
         const char* path = nullptr;
         auto mode = MINIOS_FS_OPEN_RDONLY_MODE;
         if (node->copied) {
             path = node->upper.get();
             mode = MINIOS_FS_OPEN_RDWR_MODE;
-        } else {
+        } else if (!parent_opaque) {
             for (usize i = 0; i < node->lower_count; ++i) {
                 bool exists = false;
                 if (!probe(node->lowers[i], exists)) {
@@ -943,9 +969,11 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     if (!upper) {
         return -1;
     }
-    for (usize i = 0; i < node.lower_count && batch.count < limit; ++i) {
-        if (!merge_layer(node, i + 1, batch, entries.get())) {
-            return -1;
+    if (!directory_opaque(node)) {
+        for (usize i = 0; i < node.lower_count && batch.count < limit; ++i) {
+            if (!merge_layer(node, i + 1, batch, entries.get())) {
+                return -1;
+            }
         }
     }
     return static_cast<isize>(batch.count);

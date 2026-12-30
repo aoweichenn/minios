@@ -1447,6 +1447,9 @@ constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_C2_TEXT[] = "c-two";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_C3_TEXT[] = "c-three";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_D_TEXT[] = "d-three";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_REBORN_TEXT[] = "shared-reborn";
+constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_LOWER_ONLY[] = "opaque-lower-hidden";
+constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_UPPER_ONLY[] = "opaque-upper-visible";
+constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_XATTR[] = "user.overlay.opaque";
 
 struct LabFileCapData {
     uint32_t magic_etc;
@@ -13253,6 +13256,26 @@ int32_t userns_overlay_multi_checks() {
     if (mkdir(MINIOS_LAB_FS_USERNS_OVL_MULTI_MERGED, 0755) != 0) {
         return 3;
     }
+    {
+        char upper_multi[256]{};
+        strcpy(upper_multi, MINIOS_LAB_FS_USERNS_OVL_MULTI_UPPER_ROOT);
+        strcat(upper_multi, "/multi");
+        if (mkdir(upper_multi, 0755) != 0) {
+            return 3;
+        }
+        char upper_opaque[256]{};
+        strcpy(upper_opaque, upper_multi);
+        strcat(upper_opaque, "/opaque");
+        if (mkdir(upper_opaque, 0755) != 0) {
+            return 3;
+        }
+        if (!overlay_make_multi_file(upper_opaque, "upper-only", MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_UPPER_ONLY)) {
+            return 3;
+        }
+        if (setxattr(upper_opaque, MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_XATTR, "y", 1, 0) != 0) {
+            return 3;
+        }
+    }
     // Create merged hierarchy and files explicitly with helper subdirectories.
     {
         char dir[256]{};
@@ -13269,6 +13292,12 @@ int32_t userns_overlay_multi_checks() {
             return 4;
         }
         if (!overlay_make_multi_file(dir, "b", MINIOS_LAB_FS_USERNS_OVL_MULTI_B_TEXT)) {
+            return 4;
+        }
+        char opaque_lower[256]{};
+        strcpy(opaque_lower, MINIOS_LAB_FS_USERNS_OVL_MULTI_LOWER1);
+        strcat(opaque_lower, "/multi/opaque");
+        if (!overlay_make_multi_file(opaque_lower, "lower-only", MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_LOWER_ONLY)) {
             return 4;
         }
     }
@@ -13322,6 +13351,33 @@ int32_t userns_overlay_multi_checks() {
     strcat(options, ",userxattr");
     if (syscall(SYS_mount, "overlay", MINIOS_LAB_FS_USERNS_OVL_MULTI_MERGED, "overlay", 0, options) != 0) {
         return 7;
+    }
+    {
+        char opaque_dir[256]{};
+        char opaque_upper[256]{};
+        char opaque_lower[256]{};
+        strcpy(opaque_dir, MINIOS_LAB_FS_USERNS_OVL_MULTI_MERGED);
+        strcat(opaque_dir, "/multi/opaque");
+        strcpy(opaque_upper, opaque_dir);
+        strcat(opaque_upper, "/upper-only");
+        strcpy(opaque_lower, opaque_dir);
+        strcat(opaque_lower, "/lower-only");
+        if (!mount_marker_matches(opaque_upper, MINIOS_LAB_FS_USERNS_OVL_MULTI_OPAQUE_UPPER_ONLY)) {
+            return 11;
+        }
+        struct stat opaque_info{};
+        if (stat(opaque_lower, &opaque_info) == 0) {
+            return 11;
+        }
+        if (errno != ENOENT) {
+            return 11;
+        }
+        if (!directory_has_entry(opaque_dir, "upper-only")) {
+            return 11;
+        }
+        if (directory_has_entry(opaque_dir, "lower-only")) {
+            return 11;
+        }
     }
     if (!mount_marker_matches(MINIOS_LAB_FS_USERNS_OVL_MULTI_MERGED_SHARED, MINIOS_LAB_FS_USERNS_OVL_MULTI_SHARED1)) {
         return 8;

@@ -7,6 +7,7 @@
 namespace fs {
 struct Dentry;
 struct Superblock;
+struct MountTable;
 }  // namespace fs
 namespace sched {
 struct Task;
@@ -65,6 +66,7 @@ struct MountNamespace {
     fs::Dentry* root = nullptr;
     fs::Superblock* upper = nullptr;
     MountBacking* backing = nullptr;
+    fs::MountTable* mount_table = nullptr;
     char root_path[64]{};
     u64 id = 0;
     userns::UserNamespace* user_ns = nullptr;

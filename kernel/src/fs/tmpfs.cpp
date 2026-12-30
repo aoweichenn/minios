@@ -688,6 +688,7 @@ Superblock* create_tmpfs() {
         return nullptr;
     }
     memcpy(sb->fs_type, "tmpfs", sizeof("tmpfs"));
+    sb->mount_release = true;
     auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     if (!root_ino) {
         return nullptr;

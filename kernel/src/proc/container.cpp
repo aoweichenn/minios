@@ -294,6 +294,13 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     ns->root->parent = ns->root;
     ns->root->mount_root = true;
     memcpy(ns->root_path, path, bytes);
+    ns->mount_table = fs::create_private_mount_table(ns->root);
+    if (!ns->mount_table) {
+        fs::release_private_mount(ns->root, ns->upper);
+        delete backing;
+        delete ns;
+        return nullptr;
+    }
     backing->root = ns->root;
     backing->upper = ns->upper;
     backing->owned = true;
@@ -315,6 +322,11 @@ MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace
         return nullptr;
     }
     const auto* const active = source && source != &g_root_mnt_ns ? source : nullptr;
+    ns->mount_table = fs::clone_mount_table(active ? active->mount_table : nullptr);
+    if (!ns->mount_table) {
+        delete ns;
+        return nullptr;
+    }
     MountBacking* backing = nullptr;
     if (active && active->backing) {
         backing = active->backing;
@@ -322,6 +334,7 @@ MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace
     } else {
         backing = new MountBacking();
         if (!backing) {
+            fs::destroy_mount_table(ns->mount_table);
             delete ns;
             return nullptr;
         }
@@ -391,8 +404,12 @@ void put_mnt_ns(MountNamespace* ns) {
         return;
     }
     auto* const backing = ns->backing;
+    auto* const table = ns->mount_table;
     auto* const owner = ns->user_ns;
     delete ns;
+    if (table) {
+        fs::destroy_mount_table(table);
+    }
     if (owner) {
         userns::put(owner);
     }

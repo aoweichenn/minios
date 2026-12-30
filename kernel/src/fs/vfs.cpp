@@ -1278,6 +1278,20 @@ DentryRef::~DentryRef() {
 
 DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error);
 
+struct MountPoint {
+    char path[abi::MINIOS_ABI_FILE_PATH_BYTES];
+    Superblock* sb;
+    Dentry* mountpoint_dentry;
+};
+
+constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
+
+struct MountTable {
+    sync::IrqSpinLock lock{};
+    MountPoint entries[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    usize count = 0;
+};
+
 namespace {
 
 // 路径遍历可以嵌套。同核读者只写本核缓存行，改名按固定顺序排空所有读者。
@@ -1374,20 +1388,43 @@ constexpr const char* MINIOS_FS_BOOT_MOUNT_PATHS[] = {"/proc",  "/dev",   "/tmp"
                                                       "/lower", "/upper", "/overlay", "/cow"};
 constexpr usize MINIOS_FS_DCACHE_HASH_BUCKETS = 128;
 
-struct MountPoint {
-    char path[abi::MINIOS_ABI_FILE_PATH_BYTES];
-    Superblock* sb;
-    Dentry* mountpoint_dentry;
-};
-
-constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
-
 sync::IrqSpinLock g_dcache_lock;
 lib::Atomic<Dentry*> g_dcache_buckets[MINIOS_FS_DCACHE_HASH_BUCKETS];
 Dentry* g_root_dentry = nullptr;
 
-MountPoint g_mounts[MINIOS_FS_VFS_MOUNT_LIMIT];
-usize g_num_mounts = 0;
+MountTable g_root_mount_table{};
+
+MountTable* current_mount_table() {
+    const auto* const task = sched::current();
+    if (!task) {
+        return &g_root_mount_table;
+    }
+    if (task->mnt_ns && task->mnt_ns->mount_table) {
+        return task->mnt_ns->mount_table;
+    }
+    return &g_root_mount_table;
+}
+
+Dentry* current_root_dentry() {
+    const auto* const task = sched::current();
+    if (!task) {
+        return g_root_dentry;
+    }
+    if (task->mnt_ns && task->mnt_ns->root) {
+        return task->mnt_ns->root;
+    }
+    return g_root_dentry;
+}
+
+bool mount_entry_matches(const MountPoint& entry, Dentry* dentry) {
+    if (entry.mountpoint_dentry != dentry) {
+        return false;
+    }
+    if (!entry.sb || entry.sb->root == dentry) {
+        return false;
+    }
+    return entry.sb->root != nullptr;
+}
 
 lib::Atomic<u64> g_rcu_hits{0};
 lib::Atomic<u64> g_ref_hits{0};
@@ -1513,15 +1550,28 @@ void publish_name(Dentry* name, Inode* inode) {
     account_name(name);
 }
 
-// Resolve mountpoint crossing: if `d` has a mounted filesystem, jump to its
-// root dentry
+// Resolve mountpoint crossing in the caller's mount namespace.
 Dentry* follow_mount(Dentry* d) {
-    while (d != nullptr) {
-        Superblock* msb = d->mounted.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-        if (!msb || !msb->root) {
+    if (!d) {
+        return nullptr;
+    }
+    auto* const table = current_mount_table();
+    for (usize depth = 0; depth < MINIOS_FS_VFS_MOUNT_LIMIT; ++depth) {
+        Superblock* mounted = nullptr;
+        {
+            sync::IrqLockGuard guard(table->lock);
+            for (usize i = 0; i < table->count; ++i) {
+                const auto& entry = table->entries[i];
+                if (mount_entry_matches(entry, d)) {
+                    mounted = entry.sb;
+                    break;
+                }
+            }
+        }
+        if (!mounted) {
             break;
         }
-        d = msb->root;
+        d = mounted->root;
     }
     return d;
 }
@@ -1832,38 +1882,134 @@ DcacheStats dcache_stats() {
     };
 }
 
+namespace {
+void retain_mount_sb(Superblock* sb) {
+    if (sb) {
+        sb->mount_refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+bool drop_mount_sb(Superblock* sb) {
+    if (!sb) {
+        return false;
+    }
+    const auto previous = sb->mount_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    return previous == 1 && sb->mount_release && !sb->private_mount;
+}
+
+bool mount_table_has_path_locked(const MountTable& table, const char* path) {
+    for (usize i = 0; i < table.count; ++i) {
+        if (strcmp(table.entries[i].path, path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mount_table_has_dentry_locked(const MountTable& table, const Dentry* dentry) {
+    for (usize i = 0; i < table.count; ++i) {
+        if (table.entries[i].mountpoint_dentry == dentry) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool can_manage_mounts(sched::Task* task, proc::MountNamespace* mount_namespace) {
+    if (!task || !task->process) {
+        return false;
+    }
+    const auto* const owner = mount_namespace ? mount_namespace->user_ns : nullptr;
+    return proc::userns::capable(*task->process, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+}
+}  // namespace
+
+MountTable* clone_mount_table(MountTable* source) {
+    auto* const from = source ? source : &g_root_mount_table;
+    auto* const table = new MountTable();
+    if (!table) {
+        return nullptr;
+    }
+    sync::IrqLockGuard guard(from->lock);
+    table->count = from->count;
+    for (usize i = 0; i < from->count; ++i) {
+        table->entries[i] = from->entries[i];
+        retain_mount_sb(table->entries[i].sb);
+    }
+    return table;
+}
+
+MountTable* create_private_mount_table(Dentry* root) {
+    if (!root) {
+        return nullptr;
+    }
+    const auto* const inode = root->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    auto* const sb = inode ? inode->sb : nullptr;
+    if (!sb) {
+        return nullptr;
+    }
+    auto* const table = new MountTable();
+    if (!table) {
+        return nullptr;
+    }
+    strncpy(table->entries[0].path, "/", sizeof(table->entries[0].path) - 1);
+    table->entries[0].sb = sb;
+    table->entries[0].mountpoint_dentry = root;
+    table->count = 1;
+    retain_mount_sb(sb);
+    return table;
+}
+
+void destroy_mount_table(MountTable* table) {
+    if (!table) {
+        return;
+    }
+    for (usize i = 0; i < table->count; ++i) {
+        auto* const sb = table->entries[i].sb;
+        if (drop_mount_sb(sb)) {
+            release_private_tree(sb);
+        }
+        table->entries[i] = {};
+    }
+    table->count = 0;
+    delete table;
+}
+
 usize list_mounts(char* buf, usize cap) {
     usize pos = 0;
-    for (usize i = 0; i < g_num_mounts && pos < cap; ++i) {
-        pos += lib::ksnprintf(buf + pos, cap - pos, "%s on %s\n", g_mounts[i].sb->fs_type, g_mounts[i].path);
+    auto* const table = current_mount_table();
+    sync::IrqLockGuard guard(table->lock);
+    for (usize i = 0; i < table->count && pos < cap; ++i) {
+        pos +=
+            lib::ksnprintf(buf + pos, cap - pos, "%s on %s\n", table->entries[i].sb->fs_type, table->entries[i].path);
     }
     return pos;
 }
 
 bool mount(const char* mountpoint, Superblock* sb) {
-    PathRead paths;
+    PathWrite paths;
     if (!mountpoint || !sb) {
         return false;
     }
     if (!sb->root || sb->root->mount_root) {
         return false;
     }
-    if (g_num_mounts >= MINIOS_FS_VFS_MOUNT_LIMIT) {
-        return false;
-    }
-
-    for (usize i = 0; i < g_num_mounts; ++i) {
-        if (strcmp(g_mounts[i].path, mountpoint) == 0) {
+    auto* const table = current_mount_table();
+    if (strcmp(mountpoint, "/") == 0) {
+        if (g_root_dentry) {
             return false;
         }
-    }
-    if (strcmp(mountpoint, "/") == 0) {
+        sync::IrqLockGuard guard(table->lock);
+        if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
+            return false;
+        }
         g_root_dentry = sb->root;
         g_root_dentry->mount_root = true;
-        strncpy(g_mounts[g_num_mounts].path, "/", sizeof(g_mounts[0].path) - 1);
-        g_mounts[g_num_mounts].sb = sb;
-        g_mounts[g_num_mounts].mountpoint_dentry = g_root_dentry;
-        ++g_num_mounts;
+        strncpy(table->entries[table->count].path, "/", sizeof(table->entries[0].path) - 1);
+        table->entries[table->count].sb = sb;
+        table->entries[table->count].mountpoint_dentry = g_root_dentry;
+        retain_mount_sb(sb);
+        ++table->count;
         return true;
     }
 
@@ -1876,15 +2022,132 @@ bool mount(const char* mountpoint, Superblock* sb) {
     if (!dir || dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return false;
     }
+    {
+        sync::IrqLockGuard table_guard(table->lock);
+        if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
+            return false;
+        }
+        if (mount_table_has_path_locked(*table, mountpoint) || mount_table_has_dentry_locked(*table, mp.get())) {
+            return false;
+        }
+        sb->root->mount_root = true;
+        sb->root->parent = mp->parent;
+        strncpy(table->entries[table->count].path, mountpoint, sizeof(table->entries[0].path) - 1);
+        table->entries[table->count].sb = sb;
+        table->entries[table->count].mountpoint_dentry = mp.get();
+        retain_mount_sb(sb);
+        ++table->count;
+    }
+    return true;
+}
+
+FileError mount_filesystem(const char* source, const char* target, const char* fs_type, u64 flags, const char* data) {
+    (void)source;
+    (void)data;
+    if (!target || !fs_type) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!valid_path(target)) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (strcmp(target, "/") == 0) {
+        return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    if (flags != 0) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (strcmp(fs_type, "tmpfs") != 0) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    auto* const task = sched::current();
+    auto* const active_ns = task && task->mnt_ns ? task->mnt_ns : proc::container::root_mnt_namespace();
+    if (!can_manage_mounts(task, active_ns)) {
+        return FileError::MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    PathWrite paths;
+    FileError failure = FileError::MINIOS_FS_ERROR_MISSING_CODE;
+    const auto mp = path_lookup(target, /*allow_negative=*/false, &failure);
+    if (!mp) {
+        return failure;
+    }
+    if (mp->mount_root) {
+        return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    const auto* const directory = mp->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!directory || directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return FileError::MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    auto* const table = current_mount_table();
+    {
+        sync::IrqLockGuard guard(table->lock);
+        if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
+            return FileError::MINIOS_FS_ERROR_FULL_CODE;
+        }
+        if (mount_table_has_path_locked(*table, target) || mount_table_has_dentry_locked(*table, mp.get())) {
+            return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+        }
+    }
+    auto* const sb = create_tmpfs();
+    if (!sb) {
+        return FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+    }
     sb->root->mount_root = true;
     sb->root->parent = mp->parent;
-    mp->mounted.store(sb, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    {
+        sync::IrqLockGuard guard(table->lock);
+        strncpy(table->entries[table->count].path, target, sizeof(table->entries[0].path) - 1);
+        table->entries[table->count].sb = sb;
+        table->entries[table->count].mountpoint_dentry = mp.get();
+        retain_mount_sb(sb);
+        ++table->count;
+    }
+    return FileError::MINIOS_FS_ERROR_NONE_CODE;
+}
 
-    strncpy(g_mounts[g_num_mounts].path, mountpoint, sizeof(g_mounts[0].path) - 1);
-    g_mounts[g_num_mounts].sb = sb;
-    g_mounts[g_num_mounts].mountpoint_dentry = mp.get();
-    ++g_num_mounts;
-    return true;
+FileError unmount_filesystem(const char* target, u32 flags) {
+    if (!target || !valid_path(target)) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (flags != 0) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    auto* const task = sched::current();
+    auto* const active_ns = task && task->mnt_ns ? task->mnt_ns : proc::container::root_mnt_namespace();
+    if (!can_manage_mounts(task, active_ns)) {
+        return FileError::MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    Superblock* release_sb = nullptr;
+    {
+        PathWrite paths;
+        auto* const table = current_mount_table();
+        sync::IrqLockGuard guard(table->lock);
+        usize index = MINIOS_FS_VFS_MOUNT_LIMIT;
+        for (usize i = 0; i < table->count; ++i) {
+            if (strcmp(table->entries[i].path, target) == 0) {
+                index = i;
+                break;
+            }
+        }
+        if (index == MINIOS_FS_VFS_MOUNT_LIMIT) {
+            return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (strcmp(table->entries[index].path, "/") == 0) {
+            return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+        }
+        auto* const sb = table->entries[index].sb;
+        for (usize i = index + 1; i < table->count; ++i) {
+            table->entries[i - 1] = table->entries[i];
+        }
+        --table->count;
+        memset(&table->entries[table->count], 0, sizeof(table->entries[table->count]));
+        if (drop_mount_sb(sb)) {
+            release_sb = sb;
+        }
+    }
+    if (release_sb) {
+        release_private_tree(release_sb);
+    }
+    return FileError::MINIOS_FS_ERROR_NONE_CODE;
 }
 
 DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error) {
@@ -2927,22 +3190,29 @@ bool get_dentry_path(const Dentry* entry, char* out, usize capacity) {
     usize position = capacity;
     out[--position] = '\0';
     auto* cursor = entry;
+    const auto* const root = current_root_dentry();
     for (;;) {
-        if (cursor == g_root_dentry) {
+        if (cursor == root) {
             break;
         }
         if (cursor->mount_root) {
             bool matched = false;
-            for (usize i = 0; i < g_num_mounts; ++i) {
-                if (g_mounts[i].sb && g_mounts[i].sb->root != cursor) {
+            auto* const table = current_mount_table();
+            sync::IrqLockGuard guard(table->lock);
+            for (usize i = 0; i < table->count; ++i) {
+                const auto& mount_point = table->entries[i];
+                if (!mount_point.sb) {
                     continue;
                 }
-                const auto length = strlen(g_mounts[i].path);
+                if (mount_point.sb->root != cursor) {
+                    continue;
+                }
+                const auto length = strlen(mount_point.path);
                 if (length + 1 > position) {
                     return false;
                 }
                 for (usize j = length; j > 0; --j) {
-                    out[--position] = g_mounts[i].path[j - 1];
+                    out[--position] = mount_point.path[j - 1];
                 }
                 matched = true;
                 break;
@@ -3153,7 +3423,7 @@ void init() {
     for (usize i = 0; i < MINIOS_FS_DCACHE_HASH_BUCKETS; ++i) {
         g_dcache_buckets[i].store(nullptr);
     }
-    g_num_mounts = 0;
+    g_root_mount_table.count = 0;
     page_cache::init();
 
     lib::kprintf("\n------------------------------------------------------------\n");

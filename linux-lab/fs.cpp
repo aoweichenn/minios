@@ -4174,6 +4174,9 @@ constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
 constexpr size_t MINIOS_LAB_FS_UTS_FIELD_BYTES = 65;
 constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
 constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
+constexpr char MINIOS_LAB_FS_MOUNT_POINT[] = "/tmp/abi/fs-mount-point";
+constexpr char MINIOS_LAB_FS_MOUNT_FILE[] = "/tmp/abi/fs-mount-point/mounted";
+constexpr char MINIOS_LAB_FS_MOUNT_TEXT[] = "mounted-tmpfs";
 constexpr key_t MINIOS_LAB_FS_IPC_KEY = 0x49504331;
 constexpr long MINIOS_LAB_FS_IPC_ROOT_TYPE = 1;
 constexpr long MINIOS_LAB_FS_IPC_CHILD_TYPE = 7;
@@ -5248,6 +5251,132 @@ int32_t mount_namespace_child() {
     return 0;
 }
 
+bool mount_file_matches() {
+    char text[64]{};
+    size_t length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_MOUNT_FILE, text, sizeof(text), length)) {
+        return false;
+    }
+    const auto expected = strlen(MINIOS_LAB_FS_MOUNT_TEXT);
+    return length == expected && memcmp(text, MINIOS_LAB_FS_MOUNT_TEXT, expected) == 0;
+}
+
+int32_t mount_filesystem_grandchild(const char* expected_link) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", link, sizeof(link))) {
+        return 1;
+    }
+    if (strcmp(link, expected_link) != 0) {
+        return 2;
+    }
+    return mount_file_matches() ? 0 : 3;
+}
+
+int32_t mount_filesystem_child() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_mnt_ns_link(root_ns)) {
+        return 2;
+    }
+    const auto root_fd = open("/proc/self/ns/mnt", O_RDONLY);
+    if (root_fd < 0) {
+        return 3;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 4;
+    }
+    char child_ns[64]{};
+    if (!readlink_text("/proc/self/ns/mnt", child_ns, sizeof(child_ns))) {
+        return 5;
+    }
+    if (!valid_mnt_ns_link(child_ns)) {
+        return 6;
+    }
+    if (strcmp(child_ns, root_ns) == 0) {
+        return 7;
+    }
+    const auto child_fd = open("/proc/self/ns/mnt", O_RDONLY);
+    if (child_fd < 0) {
+        return 8;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOUNT_POINT, "tmpfs", 0, "") != 0) {
+        return 9;
+    }
+    const auto file = open(MINIOS_LAB_FS_MOUNT_FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (file < 0) {
+        return 10;
+    }
+    if (!write_text(file, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(file);
+        return 11;
+    }
+    close(file);
+    if (!mount_file_matches()) {
+        return 12;
+    }
+    char mounts[4096]{};
+    size_t mounts_length = 0;
+    if (!read_status_text("/proc/mounts", mounts, sizeof(mounts), mounts_length)) {
+        return 13;
+    }
+    if (!strstr(mounts, MINIOS_LAB_FS_MOUNT_POINT)) {
+        return 14;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 15;
+    }
+    if (!grandchild) {
+        _exit(mount_filesystem_grandchild(child_ns));
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 16;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 17;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 18;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 19;
+    }
+    if (syscall(SYS_setns, child_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 20;
+    }
+    if (!mount_file_matches()) {
+        return 21;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, 0) != 0) {
+        return 22;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 23;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, 0) != -1 || errno != EINVAL) {
+        return 24;
+    }
+    struct stat target_info{};
+    if (stat(MINIOS_LAB_FS_MOUNT_POINT, &target_info) != 0) {
+        return 25;
+    }
+    if (!S_ISDIR(target_info.st_mode)) {
+        return 25;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 26;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 27;
+    }
+    close(root_fd);
+    close(child_fd);
+    return 0;
+}
+
 int32_t run_mount_namespace_setns() {
     char root_ns[64]{};
     if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
@@ -5277,7 +5406,42 @@ int32_t run_mount_namespace_setns() {
     if (!readlink_text("/proc/self/ns/mnt", after_ns, sizeof(after_ns))) {
         return 6;
     }
-    return strcmp(after_ns, root_ns) == 0 ? 0 : 7;
+    if (strcmp(after_ns, root_ns) != 0) {
+        return 7;
+    }
+    unlink(MINIOS_LAB_FS_MOUNT_FILE);
+    (void)rmdir(MINIOS_LAB_FS_MOUNT_POINT);
+    if (mkdir(MINIOS_LAB_FS_MOUNT_POINT, 0755) != 0) {
+        return 8;
+    }
+    const auto filesystem_child = fork();
+    if (filesystem_child < 0) {
+        (void)rmdir(MINIOS_LAB_FS_MOUNT_POINT);
+        return 9;
+    }
+    if (!filesystem_child) {
+        _exit(mount_filesystem_child());
+    }
+    int32_t fs_status = 0;
+    if (waitpid(filesystem_child, &fs_status, 0) != filesystem_child) {
+        (void)rmdir(MINIOS_LAB_FS_MOUNT_POINT);
+        return 10;
+    }
+    if (!WIFEXITED(fs_status) || WEXITSTATUS(fs_status) != 0) {
+        (void)rmdir(MINIOS_LAB_FS_MOUNT_POINT);
+        return 100 + (WIFEXITED(fs_status) ? WEXITSTATUS(fs_status) : 100);
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        (void)rmdir(MINIOS_LAB_FS_MOUNT_POINT);
+        return 11;
+    }
+    if (rmdir(MINIOS_LAB_FS_MOUNT_POINT) != 0) {
+        return 12;
+    }
+    if (!readlink_text("/proc/self/ns/mnt", after_ns, sizeof(after_ns))) {
+        return 13;
+    }
+    return strcmp(after_ns, root_ns) == 0 ? 0 : 14;
 }
 
 int32_t uts_namespace_grandchild(const char* expected_link) {

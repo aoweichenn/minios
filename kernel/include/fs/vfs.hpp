@@ -110,6 +110,7 @@ struct Superblock;
 struct Inode;
 struct Dentry;
 struct File;
+struct MountTable;
 
 struct DirEntryInfo {
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
@@ -194,6 +195,8 @@ struct FileOps {
 struct Superblock {
     char fs_type[24]{};
     bool private_mount = false;  // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
+    bool mount_release = false;  // 最后一个挂载引用消失时回收独立挂载的文件树。
+    lib::Atomic<u32> mount_refs{0};
     Dentry* root = nullptr;
     // 快照切换或后端直接创建名字后增长，旧目录项下次访问时重查。
     lib::Atomic<u64> namespace_version{0};
@@ -420,6 +423,13 @@ void init();  // Initializes Page Cache, Dcache, root tmpfs, /proc, /mnt
               // (minifs), /overlay
 
 bool mount(const char* mountpoint, Superblock* sb);
+// 挂载命名空间独立持有挂载表。source 为空表示复制初始挂载表。
+MountTable* clone_mount_table(MountTable* source);
+MountTable* create_private_mount_table(Dentry* root);
+void destroy_mount_table(MountTable* table);
+// 用户挂载/卸载当前任务挂载表中的 tmpfs；失败返回负 FileError。
+FileError mount_filesystem(const char* source, const char* target, const char* fs_type, u64 flags, const char* data);
+FileError unmount_filesystem(const char* target, u32 flags);
 Dentry* root_dentry();
 
 // 路径解析成功返回持有引用的名字。查找失败返回空，允许负项时仅最后一级可以不存在。

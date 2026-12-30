@@ -31,6 +31,8 @@ using syscall::copy_to_user;
 
 // RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
 constexpr u64 MINIOS_PROC_LINUX_SETXATTR_NUMBER = 5;
+constexpr u64 MINIOS_PROC_LINUX_UMOUNT2_NUMBER = 39;
+constexpr u64 MINIOS_PROC_LINUX_MOUNT_NUMBER = 40;
 constexpr u64 MINIOS_PROC_LINUX_LSETXATTR_NUMBER = 6;
 constexpr u64 MINIOS_PROC_LINUX_FSETXATTR_NUMBER = 7;
 constexpr u64 MINIOS_PROC_LINUX_GETXATTR_NUMBER = 8;
@@ -2050,6 +2052,48 @@ i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     return 0;
 }
 
+i64 mount_call(sched::Task& task, vaddr_t source, vaddr_t target, vaddr_t fs_type, u64 flags, vaddr_t data) {
+    (void)task;
+    if (!target || !fs_type) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    syscall::detail::UserPath source_path;
+    if (source) {
+        if (!source_path.load(source)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    syscall::detail::UserPath target_path;
+    if (!target_path.load(target)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    char filesystem[32]{};
+    if (!syscall::copy_str_from_user(filesystem, fs_type, sizeof(filesystem))) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    syscall::detail::UserPath data_path;
+    if (data) {
+        if (!data_path.load(data)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    const auto result = fs::mount_filesystem(source ? source_path.data() : "", target_path.data(), filesystem, flags,
+                                             data ? data_path.data() : "");
+    return static_cast<i64>(result);
+}
+
+i64 umount2_call(sched::Task& task, vaddr_t target, u32 flags) {
+    (void)task;
+    if (!target) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    syscall::detail::UserPath target_path;
+    if (!target_path.load(target)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return static_cast<i64>(fs::unmount_filesystem(target_path.data(), flags));
+}
+
 i64 uname_call(sched::Task& task, vaddr_t destination) {
     LinuxUtsName name{};
     copy_uts_field(name.sysname, MINIOS_PROC_LINUX_UTS_SYSNAME);
@@ -2887,6 +2931,12 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             const auto mask = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
             const auto size = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
             return detail::epoll_wait(a, b, static_cast<i32>(c), static_cast<i32>(d), mask, size);
+        }
+        case MINIOS_PROC_LINUX_UMOUNT2_NUMBER: {
+            return umount2_call(*task, a, static_cast<u32>(b));
+        }
+        case MINIOS_PROC_LINUX_MOUNT_NUMBER: {
+            return mount_call(*task, a, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_SETXATTR_NUMBER: {
             return setxattr_path(*task, a, b, c, d, e, true);

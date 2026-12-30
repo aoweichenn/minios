@@ -44,8 +44,10 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("execworker","/musl execworker","exec-ok",0),
     ("threadfork","/musl threadfork","threadfork-ok",0),
     ("spread", "/musl spread", "spread-ok", 0),
+    ("recycle", "/musl recycle", "recycle-ok", 0),
     ("sh", "/busybox sh -c 'echo busybox-shell'", "busybox-shell", 0),
     ("pipeline", "/busybox sh -c 'exec 2>/tmp/err; /bin/cat /tmp/colors | /bin/grep red | /bin/wc -l > /tmp/count && test ! -s /tmp/err && /bin/cat /tmp/count'", "2", 0),
+    ("sqlite", "/sqlite", "sqlite-ok", 0),
 )
 
 
@@ -72,6 +74,8 @@ def initramfs(programs, dynamic_files):
     entry("dev/ptmx", 0o020666, major=5, minor=2)
     entry("dev/null", 0o020666, major=1, minor=3)
     entry("dev/zero", 0o020666, major=1, minor=5)
+    entry("dev/urandom", 0o020666, major=1, minor=9)
+    entry("dev/random", 0o020666, major=1, minor=8)
     entry("bin", 0o040755)
     entry("lib", 0o040755)
     for applet in ("cat", "grep", "wc"):
@@ -174,6 +178,25 @@ def main():
                         "-o", build / name, lib / "crt1.o", lib / "crti.o", build / "dyn.o",
                         build / "linux_dyn_lib.so", lib / "crtn.o", loader], check=True)
     (build / "linux_ld_musl.so").write_bytes(loader.read_bytes())
+    sqlite_root = Path(os.getenv("SQLITE_ROOT") or Path.home() / ".cache/minios/sqlite-amalgamation-3500400")
+    sqlite_source = sqlite_root / "sqlite3.c"
+    sqlite_header = sqlite_root / "sqlite3.h"
+    if not sqlite_source.is_file() or not sqlite_header.is_file():
+        parser.error(f"缺少 SQLite amalgamation，请在 {sqlite_root} 运行 make prepare-sqlite")
+    subprocess.run([compiler / "clang", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d", "-Os",
+                    "--sysroot", str(root), "-I", str(sqlite_root), "-w", "-ffunction-sections", "-fdata-sections",
+                    "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_OMIT_WAL",
+                    "-DSQLITE_OMIT_SHARED_CACHE", "-DSQLITE_DISABLE_LFS", "-DSQLITE_OMIT_DEPRECATED",
+                    "-DSQLITE_OMIT_GET_TABLE", "-DSQLITE_OMIT_TRACE", "-DSQLITE_OS_UNIX=1", "-c", str(sqlite_source),
+                    "-o", build / "sqlite3.o"], check=True)
+    subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
+                    "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-Os", "--sysroot", str(root),
+                    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I.", "-I", str(sqlite_root), "-c",
+                    "linux-lab/sqlite_test.cpp", "-o", build / "sqlite_test.o"], check=True)
+    subprocess.run([compiler / "ld.lld", "-static", "--gc-sections", "-o", build / "linux_sqlite.elf", lib / "crt1.o",
+                    lib / "crti.o", build / "sqlite_test.o", build / "sqlite3.o", lib / "libc.a", lib / "crtn.o"],
+                   check=True)
+    subprocess.run([compiler / "llvm-strip", "--strip-all", str(build / "linux_sqlite.elf")], check=True)
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
     dynamic_files = {
@@ -181,6 +204,7 @@ def main():
         "dyn_missing": build / "linux_dyn_missing.elf",
         "lib/libdyn.so": build / "linux_dyn_lib.so",
         "lib/ld-musl-riscv64.so.1": build / "linux_ld_musl.so",
+        "sqlite": build / "linux_sqlite.elf",
     }
     for name, path in programs.items():
         print(f"{name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)

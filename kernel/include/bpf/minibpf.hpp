@@ -57,9 +57,21 @@ enum class TracePoint : u8 {
     MINIOS_BPF_TRACE_POINT_COUNT = 3,
 };
 
+enum class TraceMode : u8 {
+    MINIOS_BPF_TRACE_OFF_MODE = 0,
+    MINIOS_BPF_TRACE_COUNT_MODE = 1,
+    MINIOS_BPF_TRACE_FULL_MODE = 2,
+};
+constexpr usize MINIOS_BPF_TRACE_RECORD_LIMIT = 64;
+
 bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len);
 void detach_tracepoint(TracePoint tp);
 void trace_event(TracePoint tp, u64 ctx_value);
 u64 tracepoint_hits(TracePoint tp);
+// 关闭、只计数和完整跟踪三种模式。完整模式有界记录最近 64 个事件并累计丢失数。
+bool set_trace_mode(TracePoint tp, TraceMode mode);
+void reset_trace(TracePoint tp);
+u64 trace_dropped(TracePoint tp);
+usize trace_records(TracePoint tp, u64* out, usize capacity);
 
 }  // namespace bpf

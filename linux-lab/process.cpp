@@ -693,6 +693,40 @@ int32_t spread_worker(int32_t gate) {
     return 0;
 }
 
+int32_t recycle() {
+    constexpr int32_t MINIOS_LAB_RECYCLE_TEST_ROUNDS = 32;
+    for (int32_t round = 0; round < MINIOS_LAB_RECYCLE_TEST_ROUNDS; ++round) {
+        const auto child = fork();
+        if (child < 0) {
+            return 1;
+        }
+        if (!child) {
+            const auto devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) {
+                    close(devnull);
+                }
+            }
+            char path[] = "/bin/cat";
+            char input[] = "/tmp/abi/input";
+            char* args[] = {path, input, nullptr};
+            char* env[] = {nullptr};
+            execve(path, args, env);
+            _exit(127);
+        }
+        int32_t status = 0;
+        if (waitpid(child, &status, 0) != child) {
+            return 2;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return 3;
+        }
+    }
+    return report("recycle-ok\n");
+}
+
 int32_t spread() {
     int32_t gate[2];
     const auto created = pipe(gate);
@@ -813,6 +847,9 @@ int32_t execute(bool worker) {
 int32_t run(int32_t argc, char** argv) {
     if (!strcmp(argv[1], "spread")) {
         return spread();
+    }
+    if (!strcmp(argv[1], "recycle")) {
+        return recycle();
     }
     if (!strcmp(argv[1], "threadfork")) {
         return threadfork();

@@ -162,7 +162,69 @@ void test_vma_costs() {
 }  // namespace
 #endif
 
+usize count_user_page_tables(const mm::sv39::PageTable* root) {
+    usize tables = 1;
+    for (usize i = 0; i < mm::sv39::MINIOS_MM_SV39_USER_ENTRIES; ++i) {
+        const auto entry = root->entries[i];
+        if (!(entry & mm::sv39::MINIOS_MM_PTE_VALID_MASK)) {
+            continue;
+        }
+        if (mm::sv39::pte_is_leaf(entry)) {
+            continue;
+        }
+        ++tables;
+        const auto* const level1 = arch::direct_ptr<mm::sv39::PageTable>(mm::sv39::pte_to_pa(entry));
+        for (usize j = 0; j < mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES; ++j) {
+            const auto leaf_entry = level1->entries[j];
+            if (!(leaf_entry & mm::sv39::MINIOS_MM_PTE_VALID_MASK)) {
+                continue;
+            }
+            if (!mm::sv39::pte_is_leaf(leaf_entry)) {
+                ++tables;
+            }
+        }
+    }
+    return tables;
+}
+
+void test_sparse_8mib() {
+    constexpr usize MINIOS_PROC_TEST_SPARSE8_BYTES = 8ULL * 1024 * 1024;
+    constexpr usize MINIOS_PROC_TEST_SPARSE8_PAGES = MINIOS_PROC_TEST_SPARSE8_BYTES / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    constexpr u32 MINIOS_PROC_TEST_SPARSE8_RW = mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK;
+    auto* const space = mm::mm_create();
+    KASSERT(space, "sparse 8 MiB address space");
+    const auto base = mm::mm_mmap_anon(space, 0, MINIOS_PROC_TEST_SPARSE8_BYTES, MINIOS_PROC_TEST_SPARSE8_RW);
+    KASSERT(base == mm::MINIOS_MM_USER_MMAP_BASE, "sparse 8 MiB mapping address");
+    const auto* const area = mm::mm_find_vma(space, base);
+    KASSERT(area, "sparse 8 MiB VMA");
+    KASSERT(area->start == base, "sparse 8 MiB VMA start");
+    KASSERT(area->end == base + MINIOS_PROC_TEST_SPARSE8_BYTES, "sparse 8 MiB VMA end");
+    KASSERT(space->rss_pages == 0, "sparse 8 MiB eager data allocation");
+    const auto tables_before = count_user_page_tables(space->page_table);
+    KASSERT(tables_before == 1, "sparse 8 MiB eager page tables");
+    const vaddr_t probes[] = {base, base + MINIOS_PROC_TEST_SPARSE8_BYTES / 2,
+                              base + MINIOS_PROC_TEST_SPARSE8_BYTES - mm::MINIOS_MM_PAGE_SIZE_BYTES};
+    for (const auto address : probes) {
+        KASSERT(mm::do_page_fault(space, address, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE), "sparse 8 MiB fault");
+    }
+    const auto tables_after = count_user_page_tables(space->page_table);
+    KASSERT(space->rss_pages == 3 && space->demand_faults == 3, "sparse 8 MiB data page count");
+    KASSERT(tables_after == 5, "sparse 8 MiB page table count");
+    KASSERT(space->rss_pages < MINIOS_PROC_TEST_SPARSE8_PAGES, "sparse 8 MiB resident page count");
+    KASSERT(mm::mm_munmap(space, base, MINIOS_PROC_TEST_SPARSE8_BYTES), "sparse 8 MiB unmap");
+    const auto tables_unmapped = count_user_page_tables(space->page_table);
+    KASSERT(space->rss_pages == 0, "sparse 8 MiB data pages after unmap");
+    KASSERT(mm::sv39::next_populated(space->page_table, base, base + MINIOS_PROC_TEST_SPARSE8_BYTES) ==
+                base + MINIOS_PROC_TEST_SPARSE8_BYTES,
+            "sparse 8 MiB translation after unmap");
+    lib::kprintf("[limits] sparse 8 MiB (virtual=%lu data=%u tables=%lu/%lu/%lu): PASS\n",
+                 static_cast<u64>(MINIOS_PROC_TEST_SPARSE8_PAGES), 3U, static_cast<u64>(tables_before),
+                 static_cast<u64>(tables_after), static_cast<u64>(tables_unmapped));
+    mm::mm_destroy(space);
+}
+
 void check_process() {
+    test_sparse_8mib();
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
     test_vma_costs();
 #endif

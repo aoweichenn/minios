@@ -19,6 +19,8 @@ extern const u8 _binary_linux_musl_start[];
 extern const u8 _binary_linux_musl_end[];
 extern const u8 _binary_linux_busybox_start[];
 extern const u8 _binary_linux_busybox_end[];
+extern const u8 _binary_linux_sqlite_start[];
+extern const u8 _binary_linux_sqlite_end[];
 #endif
 }
 
@@ -104,7 +106,7 @@ void check_linux_abi() {
     constexpr const char* MINIOS_TEST_LINUX_CASE_NAMES[]{
         "paths",    "mmap",  "symlinks", "permissions", "dynamic",    "tty",        "ipv6",   "pipes",
         "faults",   "short", "bulk",     "records",     "http",       "routes",     "rename", "signals",
-        "realtime", "jobs",  "orphan",   "execleader",  "execworker", "threadfork", "spread"};
+        "realtime", "jobs",  "orphan",   "execleader",  "execworker", "threadfork", "spread", "recycle"};
     for (const auto* const name : MINIOS_TEST_LINUX_CASE_NAMES) {
         const char* const args[] = {"/musl", name};
         execute(name, _binary_linux_musl_start, _binary_linux_musl_end, args, 0);
@@ -124,6 +126,8 @@ void check_linux_abi() {
     const char* const pipeline[] = {"/busybox", "sh", "-c", MINIOS_TEST_PIPELINE_COMMAND_TEXT};
     execute("pipeline", _binary_linux_busybox_start, _binary_linux_busybox_end, pipeline, 0);
     KASSERT(sched::total_tasks() == before, "Linux pipeline child leak");
+    const char* const sqlite_args[] = {"/sqlite"};
+    execute("sqlite", _binary_linux_sqlite_start, _binary_linux_sqlite_end, sqlite_args, 0);
 #endif
 }
 }  // namespace tests

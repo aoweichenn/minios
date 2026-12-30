@@ -21,8 +21,13 @@ constexpr u64 MINIOS_PROC_LINUX_GETFD_COMMAND = 1;
 constexpr u64 MINIOS_PROC_LINUX_SETFD_COMMAND = 2;
 constexpr u64 MINIOS_PROC_LINUX_GETFL_COMMAND = 3;
 constexpr u64 MINIOS_PROC_LINUX_SETFL_COMMAND = 4;
+constexpr u64 MINIOS_PROC_LINUX_GETLK_COMMAND = 5;
+constexpr u64 MINIOS_PROC_LINUX_SETLKW_COMMAND = 7;
+constexpr usize MINIOS_PROC_LINUX_FLOCK_BYTES = 32;
+constexpr u16 MINIOS_PROC_LINUX_F_UNLCK = 2;
 constexpr u64 MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND = 1030;
 constexpr i64 MINIOS_PROC_LINUX_EPIPE_CODE = -32;
+constexpr i64 MINIOS_PROC_LINUX_ESPIPE_CODE = -29;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 // RV64 的 MAX_RW_COUNT 为有符号 32 位最大值向下对齐到页边界。
@@ -324,6 +329,23 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
                       (static_cast<u32>(value) & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
         return 0;
     }
+    if (command >= MINIOS_PROC_LINUX_GETLK_COMMAND && command <= MINIOS_PROC_LINUX_SETLKW_COMMAND) {
+        if (!value) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        u8 bytes[MINIOS_PROC_LINUX_FLOCK_BYTES]{};
+        if (!syscall::copy_from_user(bytes, static_cast<vaddr_t>(value), sizeof(bytes))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (command == MINIOS_PROC_LINUX_GETLK_COMMAND) {
+            bytes[0] = static_cast<u8>(MINIOS_PROC_LINUX_F_UNLCK);
+            bytes[1] = 0;
+            if (!syscall::copy_to_user(static_cast<vaddr_t>(value), bytes, sizeof(bytes))) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        return 0;
+    }
     const auto marked = command == MINIOS_PROC_LINUX_DUPFD_CLOEXEC_COMMAND;
     if (!marked && command != MINIOS_PROC_LINUX_DUPFD_COMMAND) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -431,6 +453,93 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
         }
     }
     return static_cast<i64>(received);
+}
+
+i64 file_read_at(fs::File* file, vaddr_t dst, usize count, u64 offset) {
+    if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_ESPIPE_CODE;
+    }
+    if (!count) {
+        return 0;
+    }
+    char buf[512];
+    const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
+    usize received = 0;
+    sync::IrqLockGuard position(file->position_lock);
+    const auto saved = file->offset;
+    file->offset = offset;
+    while (received < limit) {
+        const auto left = limit - received;
+        const auto length = left < sizeof(buf) ? left : sizeof(buf);
+        const auto amount = fs::read(file, buf, length);
+        if (amount < 0) {
+            file->offset = saved;
+            const auto error = amount == -1 ? MINIOS_PROC_LINUX_EIO_CODE : amount;
+            return received ? static_cast<i64>(received) : error;
+        }
+        if (!amount) {
+            break;
+        }
+        const auto bytes = static_cast<usize>(amount);
+        if (!copy_to_user(dst + received, buf, bytes)) {
+            file->offset = saved;
+            return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        received += bytes;
+        if (bytes < length) {
+            break;
+        }
+    }
+    file->offset = saved;
+    return static_cast<i64>(received);
+}
+
+i64 file_write_at(fs::File* file, vaddr_t src, usize count, u64 offset) {
+    if (!file || !(file->flags & (fs::MINIOS_FS_OPEN_WRONLY_MODE | fs::MINIOS_FS_OPEN_RDWR_MODE))) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_ESPIPE_CODE;
+    }
+    if (!count) {
+        return 0;
+    }
+    char buf[512];
+    const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
+    usize sent = 0;
+    sync::IrqLockGuard position(file->position_lock);
+    const auto saved = file->offset;
+    file->offset = offset;
+    while (sent < limit) {
+        const auto left = limit - sent;
+        const auto length = left < sizeof(buf) ? left : sizeof(buf);
+        if (!copy_from_user(buf, src + sent, length)) {
+            file->offset = saved;
+            return sent ? static_cast<i64>(sent) : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        const auto amount = fs::write(file, buf, length);
+        if (amount < 0) {
+            file->offset = saved;
+            const auto error = amount == -1 ? MINIOS_PROC_LINUX_EIO_CODE : amount;
+            return sent ? static_cast<i64>(sent) : error;
+        }
+        const auto bytes = static_cast<usize>(amount);
+        sent += bytes;
+        if (bytes < length) {
+            break;
+        }
+    }
+    file->offset = saved;
+    return static_cast<i64>(sent);
 }
 
 }  // namespace detail

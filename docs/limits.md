@@ -121,3 +121,17 @@ Python 只操作临时盘。第一次开机后写入一笔带 CRC 的已提交�
 3. 没有足够可用页时结束当前缺页任务，状态为 `-9`，保留内核用页。这个路径和单独演示的全局 OOM 打分函数分开。压力实验让子进程逐页写入 160 MiB 映射并回读，父进程检查退出码、交换槽归还和后续运行。文件实验确认从后端重新读取时数据一致且缓存未命中次数增加。
 
 磁盘格式、Sv39 和一个地址空间对应一个用户任务的约束保持不变。跨版本迁移、Sv48、NUMA 和完整 Linux 用户态仍在本系列实验之外。
+
+
+## 第三轮 Linux 兼容新增预算
+
+| 资源 | 当前值 | 边界 |
+| --- | --- | --- |
+| 路径解析 | 4,096 字节路径，255 字节分量；符号链接最多 40 层 | VFS 跟随中间链接和打开/stat 的末级链接；`lstat`/`readlinkat`/`unlinkat` 保留链接本身 |
+| 用户页表稀疏映射 | 8 MiB = 2,048 个虚拟页；测试只写 3 页 | 测试页表页单独计数：申请后 1（根表），三页缺页后 5（根表 + 1 个一级表 + 3 个二级表），解除映射后数据页为 0、表页保留到地址空间销毁 |
+| PTY/控制终端 | 8 个槽位；每槽输入和输出各 4 KiB；每会话一个控制终端 | `/dev/ptmx`、`/dev/pts/N`、`/dev/tty`；默认规范模式、回显、ISIG，支持原始模式、`TIOCSCTTY`、前台进程组、`SIGTTIN`/`SIGTTOU`；非 packet mode |
+| 信号队列 | 每进程和每线程最多 64 条；标准信号按位合并 | 实时信号 32..64 按到达顺序排队，传递 `siginfo` 的 pid/uid/value/code；队列满返回 `EAGAIN` |
+| IPv6 | 仅回环 `::1` 的 TCP/UDP | 不支持外部 IPv6、NDP、组播、扩展首部；IPv4 仍支持 QEMU/UTM 用户网络和回环 |
+| 动态 ELF 与 SQLite | 单个可执行文件最大 1 MiB；动态解释器/共享库经 VFS 加载 | `prepare-linux` 准备 `/lib/ld-musl-riscv64.so.1`；`prepare-sqlite` 准备 SQLite 3.50.4 amalgamation；SQLite 测试为单进程、无 WAL |
+| trace 模式 | 每类 tracepoint 有界 64 条记录 | `OFF`/`COUNT`/`FULL` 三种模式，`FULL` 超限累计丢失数；记录缓冲是固定内存，不分配堆内存 |
+| 设备节点 | devfs 提供 null、zero、tty、console、ptmx、pts、urandom、random | `urandom`/`random` 为内核伪随机 xorshift 源，不承诺外部熵质量或阻塞语义 |

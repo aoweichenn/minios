@@ -1,3 +1,4 @@
+#include <arch/timer.hpp>
 #include <fs/output.hpp>
 #include <fs/pipe.hpp>
 #include <fs/tty.hpp>
@@ -98,6 +99,8 @@ constexpr u32 MINIOS_FS_TTY_DEV_TTY_INO = 202;
 constexpr u32 MINIOS_FS_TTY_DEV_CONSOLE_INO = 203;
 constexpr u32 MINIOS_FS_TTY_DEV_PTMX_INO = 204;
 constexpr u32 MINIOS_FS_TTY_DEV_PTS_INO = 205;
+constexpr u32 MINIOS_FS_TTY_DEV_URANDOM_INO = 206;
+constexpr u32 MINIOS_FS_TTY_DEV_RANDOM_INO = 207;
 constexpr u32 MINIOS_FS_TTY_DEV_ROOT_INO = 199;
 constexpr u32 MINIOS_FS_TTY_SLAVE_INO_BASE = 1000;
 constexpr u32 MINIOS_FS_TTY_MODE_0666 = 0666U;
@@ -156,6 +159,10 @@ Inode* g_dev_zero = nullptr;
 Inode* g_dev_tty = nullptr;
 Inode* g_dev_console = nullptr;
 Inode* g_dev_ptmx = nullptr;
+Inode* g_dev_urandom = nullptr;
+Inode* g_dev_random = nullptr;
+sync::IrqSpinLock g_random_lock;
+u64 g_random_state = 0;
 lib::Atomic<u64> g_tty_namespace_version{0};
 
 extern const InodeOps MINIOS_FS_TTY_SLAVE_INODE_OPS;
@@ -167,6 +174,7 @@ extern const FileOps MINIOS_FS_TTY_CONTROLLING_OPS;
 extern const FileOps MINIOS_FS_TTY_NULL_OPS;
 extern const FileOps MINIOS_FS_TTY_ZERO_OPS;
 extern const FileOps MINIOS_FS_TTY_CONSOLE_OPS;
+extern const FileOps MINIOS_FS_TTY_RANDOM_OPS;
 
 Inode* make_dev_inode(Superblock* sb, u32 ino, InodeType type, const InodeOps* iops, const FileOps* fops, u32 mode) {
     auto* const inode = new Inode();
@@ -1089,6 +1097,40 @@ isize tty_console_write(File*, const void* buffer, usize bytes) {
     return static_cast<isize>(bytes);
 }
 
+u8 random_byte_locked() {
+    if (!g_random_state) {
+        g_random_state = arch::timer::ticks() ^ reinterpret_cast<u64>(&g_random_state) ^ 0x9E3779B97F4A7C15ULL;
+        if (!g_random_state) {
+            g_random_state = 1;
+        }
+    }
+    auto x = g_random_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    g_random_state = x;
+    return static_cast<u8>(x >> 56);
+}
+
+isize tty_random_read(File*, void* buffer, usize bytes) {
+    auto* const dst = static_cast<u8*>(buffer);
+    sync::IrqLockGuard guard(g_random_lock);
+    for (usize i = 0; i < bytes; ++i) {
+        dst[i] = random_byte_locked();
+    }
+    return static_cast<isize>(bytes);
+}
+
+const FileOps MINIOS_FS_TTY_RANDOM_OPS = {
+    .read = tty_random_read,
+    .write = tty_null_write,
+    .poll = tty_null_poll,
+    .sync = nullptr,
+    .close = nullptr,
+    .open = nullptr,
+    .ioctl = nullptr,
+};
+
 const FileOps MINIOS_FS_TTY_MASTER_OPS = {
     .read = tty_master_read,
     .write = tty_master_write,
@@ -1192,6 +1234,12 @@ LookupResult dev_lookup(Inode* dir, const char* name, Inode*) {
         }
         if (strcmp(name, "pts") == 0) {
             return {g_dev_pts};
+        }
+        if (strcmp(name, "urandom") == 0) {
+            return {g_dev_urandom};
+        }
+        if (strcmp(name, "random") == 0) {
+            return {g_dev_random};
         }
         return {};
     }
@@ -1356,6 +1404,12 @@ Superblock* create_devfs() {
     lib::ScopedOwner<Inode> ptmx_node(make_dev_inode(sb.get(), MINIOS_FS_TTY_DEV_PTMX_INO,
                                                      InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE, nullptr,
                                                      &MINIOS_FS_TTY_MASTER_OPS, MINIOS_FS_TTY_MODE_0666));
+    lib::ScopedOwner<Inode> urandom_node(make_dev_inode(sb.get(), MINIOS_FS_TTY_DEV_URANDOM_INO,
+                                                        InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE, nullptr,
+                                                        &MINIOS_FS_TTY_RANDOM_OPS, MINIOS_FS_TTY_MODE_0666));
+    lib::ScopedOwner<Inode> random_node(make_dev_inode(sb.get(), MINIOS_FS_TTY_DEV_RANDOM_INO,
+                                                       InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE, nullptr,
+                                                       &MINIOS_FS_TTY_RANDOM_OPS, MINIOS_FS_TTY_MODE_0666));
     if (!root) {
         return nullptr;
     }
@@ -1366,6 +1420,9 @@ Superblock* create_devfs() {
         return nullptr;
     }
     if (!console_node || !ptmx_node) {
+        return nullptr;
+    }
+    if (!urandom_node || !random_node) {
         return nullptr;
     }
     lib::ScopedOwner<Dentry> root_d(new Dentry());
@@ -1380,6 +1437,8 @@ Superblock* create_devfs() {
     g_dev_tty = tty_node.get();
     g_dev_console = console_node.get();
     g_dev_ptmx = ptmx_node.get();
+    g_dev_urandom = urandom_node.get();
+    g_dev_random = random_node.get();
     for (usize i = 0; i < MINIOS_FS_TTY_SLOT_COUNT; ++i) {
         g_slots[i].in_wq.init();
         g_slots[i].out_wq.init();
@@ -1398,6 +1457,8 @@ Superblock* create_devfs() {
     (void)tty_node.release();
     (void)console_node.release();
     (void)ptmx_node.release();
+    (void)urandom_node.release();
+    (void)random_node.release();
     return sb.release();
 }
 

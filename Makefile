@@ -445,16 +445,20 @@ CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf \
 	$(BUILD_DIR)/linux_dyn.elf $(BUILD_DIR)/linux_dyn_missing.elf $(BUILD_DIR)/linux_dyn_lib.so \
-	$(BUILD_DIR)/linux_ld_musl.so
+	$(BUILD_DIR)/linux_ld_musl.so $(BUILD_DIR)/linux_sqlite.elf
 endif
 
 LINUX_ROOT ?= $(HOME)/.cache/minios/rv64-alpine-3.22
-.PHONY: prepare-linux test-linux
+SQLITE_ROOT ?= $(HOME)/.cache/minios/sqlite-amalgamation-3500400
+.PHONY: prepare-linux prepare-sqlite test-linux
 prepare-linux:
 	@$(PYTHON) scripts/prepare_linux.py "$(LINUX_ROOT)" $(if $(LINUX_PACKAGES),--packages "$(LINUX_PACKAGES)")
 
+prepare-sqlite:
+	@$(PYTHON) scripts/prepare_sqlite.py "$(SQLITE_ROOT)" $(if $(SQLITE_ARCHIVE),--archive "$(SQLITE_ARCHIVE)")
+
 test-linux:
-	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"
+	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" SQLITE_ROOT="$(SQLITE_ROOT)" $(PYTHON) scripts/test_linux.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/linux"
 
 SCALE_ROUNDS ?= 5
 .PHONY: test-scale

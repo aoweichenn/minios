@@ -87,4 +87,11 @@ _binary_linux_dyn_lib_end:
 _binary_linux_ld_musl_start:
     .incbin "linux_ld_musl.so"
 _binary_linux_ld_musl_end:
+
+.align 4
+.global _binary_linux_sqlite_start
+.global _binary_linux_sqlite_end
+_binary_linux_sqlite_start:
+    .incbin "linux_sqlite.elf"
+_binary_linux_sqlite_end:
 #endif

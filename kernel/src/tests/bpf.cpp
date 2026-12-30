@@ -1,3 +1,4 @@
+#include <arch/timer.hpp>
 #include <bpf/minibpf.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -102,5 +103,65 @@ void check_bpf() {
         "[topic-d] D3 Dynamic eBPF Tracepoint (vfs_read hits=%lu, "
         "map[10]=%lu): PASS\n",
         tp_hits, tp_map);
+
+    // 5. Trace modes: OFF, COUNT and bounded FULL with drop accounting.
+    constexpr u64 MINIOS_BPF_TEST_TRACE_EVENTS = 80;
+    constexpr usize MINIOS_BPF_TEST_TRACE_OUT = 4;
+    KASSERT(set_trace_mode(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, TraceMode::MINIOS_BPF_TRACE_OFF_MODE),
+            "trace mode off");
+    reset_trace(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    for (u64 i = 0; i < MINIOS_BPF_TEST_TRACE_EVENTS; ++i) {
+        trace_event(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, 1000 + i);
+    }
+    KASSERT(tracepoint_hits(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID) == 0, "trace off counted events");
+    KASSERT(set_trace_mode(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, TraceMode::MINIOS_BPF_TRACE_COUNT_MODE),
+            "trace mode count");
+    reset_trace(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    for (u64 i = 0; i < MINIOS_BPF_TEST_TRACE_EVENTS; ++i) {
+        trace_event(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, 1000 + i);
+    }
+    KASSERT(tracepoint_hits(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID) == MINIOS_BPF_TEST_TRACE_EVENTS,
+            "trace count hits");
+    KASSERT(trace_records(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, nullptr, 0) == 0, "trace count retained records");
+    KASSERT(set_trace_mode(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, TraceMode::MINIOS_BPF_TRACE_FULL_MODE),
+            "trace mode full");
+    reset_trace(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    for (u64 i = 0; i < MINIOS_BPF_TEST_TRACE_EVENTS; ++i) {
+        trace_event(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, 1000 + i);
+    }
+    const auto recorded = trace_records(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, nullptr, 0);
+    KASSERT(recorded == MINIOS_BPF_TRACE_RECORD_LIMIT, "trace full record count");
+    KASSERT(trace_dropped(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID) ==
+                MINIOS_BPF_TEST_TRACE_EVENTS - MINIOS_BPF_TRACE_RECORD_LIMIT,
+            "trace full drop count");
+    u64 sample[MINIOS_BPF_TEST_TRACE_OUT]{};
+    KASSERT(trace_records(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, sample, MINIOS_BPF_TEST_TRACE_OUT) ==
+                MINIOS_BPF_TEST_TRACE_OUT,
+            "trace record copy");
+    KASSERT(sample[0] == 1000 && sample[MINIOS_BPF_TEST_TRACE_OUT - 1] == 1000 + MINIOS_BPF_TEST_TRACE_OUT - 1,
+            "trace record content");
+    detach_tracepoint(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    constexpr u64 MINIOS_BPF_TEST_TIMING_EVENTS = 512;
+    const auto measure = [&](TraceMode mode) {
+        KASSERT(set_trace_mode(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, mode), "trace timing mode");
+        reset_trace(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+        const auto start = arch::read_time();
+        for (u64 i = 0; i < MINIOS_BPF_TEST_TIMING_EVENTS; ++i) {
+            trace_event(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, i);
+        }
+        const auto elapsed = arch::read_time() - start;
+        KASSERT(set_trace_mode(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, TraceMode::MINIOS_BPF_TRACE_OFF_MODE),
+                "trace timing off");
+        return elapsed;
+    };
+    const auto off_ticks = measure(TraceMode::MINIOS_BPF_TRACE_OFF_MODE);
+    const auto count_ticks = measure(TraceMode::MINIOS_BPF_TRACE_COUNT_MODE);
+    const auto full_ticks = measure(TraceMode::MINIOS_BPF_TRACE_FULL_MODE);
+    const auto timed_records = trace_records(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID, nullptr, 0);
+    const auto timed_dropped = trace_dropped(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID);
+    KASSERT(timed_records == MINIOS_BPF_TRACE_RECORD_LIMIT, "trace timing records");
+    KASSERT(timed_dropped == MINIOS_BPF_TEST_TIMING_EVENTS - MINIOS_BPF_TRACE_RECORD_LIMIT, "trace timing dropped");
+    lib::kprintf("[observe] trace modes off/count/full records=%lu dropped=%lu ticks=%lu/%lu/%lu: PASS\n", recorded,
+                 trace_dropped(TracePoint::MINIOS_BPF_TRACE_VFS_READ_ID), off_ticks, count_ticks, full_ticks);
 }
 }  // namespace tests

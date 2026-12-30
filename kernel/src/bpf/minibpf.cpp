@@ -30,6 +30,10 @@ struct AttachedProg {
     usize len = 0;
     Insn insns[MINIOS_BPF_PROGRAM_INSN_LIMIT]{};
     lib::Atomic<u64> hits{0};
+    lib::Atomic<u8> mode{0};
+    u64 records[MINIOS_BPF_TRACE_RECORD_LIMIT]{};
+    usize record_count = 0;
+    u64 dropped = 0;
 };
 
 AttachedProg g_tracepoints[static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)];
@@ -234,6 +238,10 @@ bool attach_tracepoint(TracePoint tp, const Insn* prog, usize len) {
     memcpy(slot.insns, prog, len * sizeof(Insn));
     slot.len = len;
     slot.hits.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    slot.record_count = 0;
+    slot.dropped = 0;
+    slot.mode.store(static_cast<u8>(TraceMode::MINIOS_BPF_TRACE_FULL_MODE),
+                    lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     slot.active.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return true;
 }
@@ -243,6 +251,8 @@ void detach_tracepoint(TracePoint tp) {
     if (idx < static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
         sync::IrqLockGuard guard(g_tracepoints[idx].lock);
         g_tracepoints[idx].active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        g_tracepoints[idx].mode.store(static_cast<u8>(TraceMode::MINIOS_BPF_TRACE_OFF_MODE),
+                                      lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     }
 }
 
@@ -252,15 +262,77 @@ void trace_event(TracePoint tp, u64 ctx_value) {
         return;
     }
     AttachedProg& slot = g_tracepoints[idx];
-    if (!slot.active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+    const auto mode = static_cast<TraceMode>(slot.mode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
+    if (mode == TraceMode::MINIOS_BPF_TRACE_OFF_MODE) {
         return;
     }
     sync::IrqLockGuard guard(slot.lock);
-    if (!slot.active.load()) {
+    const auto active_mode = static_cast<TraceMode>(slot.mode.load());
+    if (active_mode == TraceMode::MINIOS_BPF_TRACE_OFF_MODE) {
         return;
     }
     slot.hits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    execute_verified(slot.insns, slot.len, ctx_value);
+    if (active_mode == TraceMode::MINIOS_BPF_TRACE_COUNT_MODE) {
+        return;
+    }
+    if (slot.active.load()) {
+        execute_verified(slot.insns, slot.len, ctx_value);
+    }
+    if (slot.record_count < MINIOS_BPF_TRACE_RECORD_LIMIT) {
+        slot.records[slot.record_count++] = ctx_value;
+    } else {
+        ++slot.dropped;
+    }
+}
+
+bool set_trace_mode(TracePoint tp, TraceMode mode) {
+    const auto idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        return false;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    sync::IrqLockGuard guard(slot.lock);
+    slot.mode.store(static_cast<u8>(mode), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return true;
+}
+
+void reset_trace(TracePoint tp) {
+    const auto idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        return;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    sync::IrqLockGuard guard(slot.lock);
+    slot.hits.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    slot.record_count = 0;
+    slot.dropped = 0;
+}
+
+u64 trace_dropped(TracePoint tp) {
+    const auto idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        return 0;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    sync::IrqLockGuard guard(slot.lock);
+    return slot.dropped;
+}
+
+usize trace_records(TracePoint tp, u64* out, usize capacity) {
+    const auto idx = static_cast<usize>(tp);
+    if (idx >= static_cast<usize>(TracePoint::MINIOS_BPF_TRACE_POINT_COUNT)) {
+        return 0;
+    }
+    AttachedProg& slot = g_tracepoints[idx];
+    sync::IrqLockGuard guard(slot.lock);
+    if (!out || !capacity) {
+        return slot.record_count;
+    }
+    const auto count = capacity < slot.record_count ? capacity : slot.record_count;
+    if (count) {
+        memcpy(out, slot.records, count * sizeof(u64));
+    }
+    return count;
 }
 
 u64 tracepoint_hits(TracePoint tp) {

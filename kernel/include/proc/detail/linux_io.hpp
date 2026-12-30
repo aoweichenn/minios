@@ -47,5 +47,8 @@ using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
 // 每线程首次向管道写入时分配一页，后续复用。已有进度返回短计数，否则返回负 errno。
 [[nodiscard]] i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console);
 [[nodiscard]] i64 output(i32 fd, vaddr_t source, usize count, bool vectored);
+// 按显式文件偏移读写普通文件；偏移限制在函数内，不改变共享打开描述符的位置。
+[[nodiscard]] i64 file_read_at(fs::File* file, vaddr_t dst, usize count, u64 offset);
+[[nodiscard]] i64 file_write_at(fs::File* file, vaddr_t src, usize count, u64 offset);
 }  // namespace detail
 }  // namespace proc::linux_abi

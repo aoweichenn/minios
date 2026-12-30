@@ -1,5 +1,6 @@
 #include <abi/path.hpp>
 #include <arch/ecall.hpp>
+#include <arch/timer.hpp>
 #include <fs/pipe.hpp>
 #include <fs/tty.hpp>
 #include <fs/vfs.hpp>
@@ -96,6 +97,17 @@ constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
 constexpr i64 MINIOS_PROC_LINUX_ENOSYS_CODE = -38;
 constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
 constexpr u64 MINIOS_PROC_LINUX_LSEEK_NUMBER = 62;
+constexpr u64 MINIOS_PROC_LINUX_TRUNCATE_NUMBER = 45;
+constexpr u64 MINIOS_PROC_LINUX_FTRUNCATE_NUMBER = 46;
+constexpr u64 MINIOS_PROC_LINUX_PREAD64_NUMBER = 67;
+constexpr u64 MINIOS_PROC_LINUX_PWRITE64_NUMBER = 68;
+constexpr u64 MINIOS_PROC_LINUX_FSYNC_NUMBER = 82;
+constexpr u64 MINIOS_PROC_LINUX_FDATASYNC_NUMBER = 83;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
+constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
+constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
+constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
+constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr u64 MINIOS_PROC_LINUX_MSYNC_NUMBER = 227;
 constexpr u64 MINIOS_PROC_LINUX_MAP_SHARED_FLAG = 0x01;
 constexpr u64 MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG = 0x02;
@@ -149,6 +161,7 @@ constexpr u64 MINIOS_PROC_LINUX_RENAME_NOREPLACE_FLAG = 1;
 constexpr u64 MINIOS_PROC_LINUX_ACCESS_MODE_MASK = 7;
 constexpr i64 MINIOS_PROC_LINUX_EACCES_CODE = -13;
 constexpr i64 MINIOS_PROC_LINUX_ENOTDIR_CODE = -20;
+constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
 constexpr i64 MINIOS_PROC_LINUX_ERANGE_CODE = -34;
 constexpr i64 MINIOS_PROC_LINUX_ENAMETOOLONG_CODE = -36;
 constexpr i64 MINIOS_PROC_LINUX_ELOOP_CODE = -40;
@@ -315,11 +328,11 @@ i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
     if (flags & MINIOS_PROC_LINUX_O_NOFOLLOW_FLAG) {
         fs::FileError error = fs::FileError::MINIOS_FS_ERROR_NONE_CODE;
         lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, false));
-        if (!inode) {
-            return static_cast<i64>(error);
-        }
-        if (inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        if (inode && inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
             return MINIOS_PROC_LINUX_ELOOP_CODE;
+        }
+        if (!inode && error != fs::FileError::MINIOS_FS_ERROR_MISSING_CODE) {
+            return static_cast<i64>(error);
         }
     }
     const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
@@ -1067,6 +1080,146 @@ i64 msync_call(sched::Task& task, u64 address, u64 length, u64 flags) {
     return 0;
 }
 
+struct Timespec {
+    i64 seconds;
+    i64 nanoseconds;
+};
+struct Timeval {
+    i64 seconds;
+    i64 microseconds;
+};
+struct Flock {
+    u8 bytes[32];
+};
+
+sync::IrqSpinLock g_linux_random_lock;
+u64 g_linux_random_state = 0;
+
+u8 next_random_byte() {
+    sync::IrqLockGuard guard(g_linux_random_lock);
+    if (!g_linux_random_state) {
+        g_linux_random_state =
+            arch::timer::ticks() ^ reinterpret_cast<u64>(&g_linux_random_state) ^ 0x9E3779B97F4A7C15ULL;
+        if (!g_linux_random_state) {
+            g_linux_random_state = 1;
+        }
+    }
+    auto x = g_linux_random_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    g_linux_random_state = x;
+    return static_cast<u8>(x >> 56);
+}
+
+i64 fsync_fd(u64 number) {
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    return fs::fsync(file.get()) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
+}
+
+i64 truncate_path(sched::Task& task, vaddr_t source, u64 length) {
+    FullPath path;
+    const auto resolved = resolve_path(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, true));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    if (inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? MINIOS_PROC_LINUX_EISDIR_CODE
+                                                                            : MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!fs::permission_allowed(*inode, fs::MINIOS_FS_PERMISSION_WRITE_MASK)) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    if (!inode->iops || !inode->iops->truncate) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    sync::IrqLockGuard mutation(inode->mutation_lock);
+    return inode->iops->truncate(inode.get(), length) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
+}
+
+i64 ftruncate_call(u64 number, u64 length) {
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (!(file->flags & (fs::MINIOS_FS_OPEN_WRONLY_MODE | fs::MINIOS_FS_OPEN_RDWR_MODE))) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!file->inode->iops || !file->inode->iops->truncate) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    sync::IrqLockGuard mutation(file->inode->mutation_lock);
+    return file->inode->iops->truncate(file->inode, length) ? 0 : MINIOS_PROC_LINUX_EIO_CODE;
+}
+
+i64 clock_gettime_call(u64 clock, vaddr_t dst) {
+    (void)clock;
+    const auto ticks = arch::timer::ticks();
+    const auto hz = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    Timespec value{};
+    value.seconds = static_cast<i64>(ticks / hz);
+    value.nanoseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz));
+    return copy_to_user(dst, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 gettimeofday_call(vaddr_t tv, vaddr_t tz) {
+    if (tv) {
+        const auto ticks = arch::timer::ticks();
+        const auto hz = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+        Timeval value{};
+        value.seconds = static_cast<i64>(ticks / hz);
+        value.microseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz / 1000));
+        if (!copy_to_user(tv, &value, sizeof(value))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    if (tz) {
+        i32 zone[2]{};
+        if (!copy_to_user(tz, zone, sizeof(zone))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return 0;
+}
+
+i64 getrandom_call(vaddr_t dst, u64 length, u64 flags) {
+    (void)flags;
+    if (length > 1024) {
+        length = 1024;
+    }
+    char buffer[256];
+    usize done = 0;
+    while (done < length) {
+        const auto count =
+            static_cast<usize>(length - done) < sizeof(buffer) ? static_cast<usize>(length - done) : sizeof(buffer);
+        for (usize i = 0; i < count; ++i) {
+            buffer[i] = static_cast<char>(next_random_byte());
+        }
+        if (!copy_to_user(dst + done, buffer, count)) {
+            return done ? static_cast<i64>(done) : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        done += count;
+    }
+    return static_cast<i64>(done);
+}
+
 i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
     if (!file) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
@@ -1304,6 +1457,35 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             }
             const auto closed = task->fd_table->close(fd);
             return closed ? 0 : MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        case MINIOS_PROC_LINUX_TRUNCATE_NUMBER: {
+            return truncate_path(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_FTRUNCATE_NUMBER: {
+            return ftruncate_call(a, b);
+        }
+        case MINIOS_PROC_LINUX_FSYNC_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_FDATASYNC_NUMBER: {
+            return fsync_fd(a);
+        }
+        case MINIOS_PROC_LINUX_PREAD64_NUMBER: {
+            const auto file = detail::lookup(a);
+            return detail::file_read_at(file.get(), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_PWRITE64_NUMBER: {
+            const auto file = detail::lookup(a);
+            return detail::file_write_at(file.get(), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
+            return clock_gettime_call(a, b);
+        }
+        case MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER: {
+            return gettimeofday_call(a, b);
+        }
+        case MINIOS_PROC_LINUX_GETRANDOM_NUMBER: {
+            return getrandom_call(a, b, c);
         }
         case MINIOS_PROC_LINUX_LSEEK_NUMBER: {
             const auto file = detail::lookup(a);

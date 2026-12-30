@@ -5704,6 +5704,25 @@ constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS = 500000000;
 constexpr int64_t MINIOS_LAB_FS_TIME_BOOT_OFFSET_SECONDS = 2000000;
 constexpr int64_t MINIOS_LAB_FS_TIME_TEST_TOLERANCE_NS = 60000000000LL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_ARGS_BYTES = 88;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIZE = 63;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIGNAL = 65;
+constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_FORK_CODE = 42;
+constexpr char MINIOS_LAB_FS_USERNS_CLONE3_HOSTNAME[] = "clone3-time";
+struct LabCloneArgs {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
+static_assert(sizeof(LabCloneArgs) == MINIOS_LAB_FS_USERNS_CLONE3_ARGS_BYTES);
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
@@ -9815,6 +9834,229 @@ int32_t run_net_namespace_setns() {
     return 0;
 }
 
+int32_t clone3_time_plain_child() {
+    char current[64]{};
+    char children[64]{};
+    if (!readlink_text("/proc/self/ns/time", current, sizeof(current))) {
+        return 1;
+    }
+    if (!valid_time_ns_link(current)) {
+        return 2;
+    }
+    if (strcmp(current, MINIOS_LAB_FS_USERNS_ROOT_TIME_LINK) == 0) {
+        return 3;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", children, sizeof(children))) {
+        return 4;
+    }
+    if (!valid_time_ns_link(children)) {
+        return 5;
+    }
+    if (strcmp(children, current) != 0) {
+        return 5;
+    }
+    char offsets[256]{};
+    size_t offsets_length = 0;
+    if (!read_status_text("/proc/self/timens_offsets", offsets, sizeof(offsets), offsets_length)) {
+        return 6;
+    }
+    if (strstr(offsets, "monotonic") == nullptr) {
+        return 7;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 8;
+    }
+    if (!grandchild) {
+        char inherited[64]{};
+        if (!readlink_text("/proc/self/ns/time", inherited, sizeof(inherited))) {
+            _exit(1);
+        }
+        _exit(strcmp(inherited, current) == 0 ? 0 : 2);
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 9;
+    }
+    if (!WIFEXITED(status)) {
+        return 10;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return 11;
+    }
+    return 0;
+}
+
+int32_t clone3_time_combined_child(const char* root_time, const char* root_mnt, const char* root_uts) {
+    char time_link[64]{};
+    char time_children[64]{};
+    char mnt_link[64]{};
+    char uts_link[64]{};
+    if (!readlink_text("/proc/self/ns/time", time_link, sizeof(time_link))) {
+        return 1;
+    }
+    if (!readlink_text("/proc/self/ns/time_for_children", time_children, sizeof(time_children))) {
+        return 2;
+    }
+    if (!readlink_text("/proc/self/ns/mnt", mnt_link, sizeof(mnt_link))) {
+        return 3;
+    }
+    if (!readlink_text("/proc/self/ns/uts", uts_link, sizeof(uts_link))) {
+        return 4;
+    }
+    if (strcmp(time_link, root_time) == 0) {
+        return 5;
+    }
+    if (strcmp(time_link, time_children) != 0) {
+        return 6;
+    }
+    if (strcmp(mnt_link, root_mnt) == 0) {
+        return 7;
+    }
+    if (strcmp(uts_link, root_uts) == 0) {
+        return 8;
+    }
+    const auto hostname_length = strlen(MINIOS_LAB_FS_USERNS_CLONE3_HOSTNAME);
+    if (syscall(SYS_sethostname, MINIOS_LAB_FS_USERNS_CLONE3_HOSTNAME, hostname_length) != 0) {
+        return 9;
+    }
+    char hostname[65]{};
+    if (gethostname(hostname, sizeof(hostname)) != 0) {
+        return 10;
+    }
+    return strcmp(hostname, MINIOS_LAB_FS_USERNS_CLONE3_HOSTNAME) == 0 ? 0 : 11;
+}
+
+int32_t wait_clone3_child(pid_t child, int32_t base_code) {
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return base_code;
+    }
+    if (!WIFEXITED(status)) {
+        return base_code + 1;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        return base_code + WEXITSTATUS(status);
+    }
+    return 0;
+}
+
+int32_t run_clone3_time_namespace() {
+    char root_time[64]{};
+    char root_mnt[64]{};
+    char root_uts[64]{};
+    char root_hostname[65]{};
+    if (!readlink_text("/proc/self/ns/time", root_time, sizeof(root_time))) {
+        return 1;
+    }
+    if (!valid_time_ns_link(root_time)) {
+        return 2;
+    }
+    if (!readlink_text("/proc/self/ns/mnt", root_mnt, sizeof(root_mnt))) {
+        return 3;
+    }
+    if (!readlink_text("/proc/self/ns/uts", root_uts, sizeof(root_uts))) {
+        return 3;
+    }
+    if (gethostname(root_hostname, sizeof(root_hostname)) != 0) {
+        return 4;
+    }
+    LabCloneArgs args{};
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    if (syscall(SYS_clone3, &args, MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIZE) != -1 || errno != EINVAL) {
+        return 5;
+    }
+    args.flags = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EINVAL) {
+        return 6;
+    }
+    args.flags = 0;
+    args.exit_signal = MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIGNAL;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EINVAL) {
+        return 7;
+    }
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    if (syscall(SYS_clone3, nullptr, sizeof(args)) != -1 || errno != EFAULT) {
+        return 8;
+    }
+    const auto plain = syscall(SYS_clone3, &args, sizeof(args));
+    if (plain < 0) {
+        return 9;
+    }
+    if (!plain) {
+        _exit(MINIOS_LAB_FS_USERNS_CLONE3_FORK_CODE);
+    }
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(plain), &status, 0) != static_cast<pid_t>(plain)) {
+        return 10;
+    }
+    if (!WIFEXITED(status)) {
+        return 11;
+    }
+    if (WEXITSTATUS(status) != MINIOS_LAB_FS_USERNS_CLONE3_FORK_CODE) {
+        return 12;
+    }
+    args.flags = MINIOS_LAB_FS_USERNS_NEWTIME_FLAG;
+    const auto basic = syscall(SYS_clone3, &args, sizeof(args));
+    if (basic < 0) {
+        return 13;
+    }
+    if (!basic) {
+        _exit(clone3_time_plain_child());
+    }
+    const auto basic_result = wait_clone3_child(static_cast<pid_t>(basic), 100);
+    if (basic_result != 0) {
+        return basic_result;
+    }
+    char after_time[64]{};
+    if (!readlink_text("/proc/self/ns/time", after_time, sizeof(after_time))) {
+        return 14;
+    }
+    if (strcmp(after_time, root_time) != 0) {
+        return 15;
+    }
+    args.flags = MINIOS_LAB_FS_USERNS_NEWTIME_FLAG | MINIOS_LAB_FS_USERNS_NEWNS_FLAG | MINIOS_LAB_FS_USERNS_NEWUTS_FLAG;
+    const auto combined = syscall(SYS_clone3, &args, sizeof(args));
+    if (combined < 0) {
+        return 16;
+    }
+    if (!combined) {
+        _exit(clone3_time_combined_child(root_time, root_mnt, root_uts));
+    }
+    const auto combined_result = wait_clone3_child(static_cast<pid_t>(combined), 200);
+    if (combined_result != 0) {
+        return combined_result;
+    }
+    char after_mnt[64]{};
+    char after_uts[64]{};
+    char after_hostname[65]{};
+    if (!readlink_text("/proc/self/ns/mnt", after_mnt, sizeof(after_mnt))) {
+        return 17;
+    }
+    if (!readlink_text("/proc/self/ns/uts", after_uts, sizeof(after_uts))) {
+        return 17;
+    }
+    if (gethostname(after_hostname, sizeof(after_hostname)) != 0) {
+        return 18;
+    }
+    if (strcmp(after_mnt, root_mnt) != 0) {
+        return 19;
+    }
+    if (strcmp(after_uts, root_uts) != 0) {
+        return 20;
+    }
+    if (strcmp(after_hostname, root_hostname) != 0) {
+        return 21;
+    }
+    if (!readlink_text("/proc/self/ns/time", after_time, sizeof(after_time))) {
+        return 22;
+    }
+    if (strcmp(after_time, root_time) != 0) {
+        return 23;
+    }
+    return 0;
+}
+
 int32_t time_namespace_grandchild(const char* expected_time, int64_t base_real, int64_t base_mono, int64_t base_boot) {
     char current[64]{};
     char children[64]{};
@@ -11319,6 +11561,12 @@ int32_t userns() {
         const auto time_ns_result = run_time_namespace_setns();
         if (time_ns_result) {
             result = 1500 + time_ns_result;
+        }
+    }
+    if (!result) {
+        const auto clone3_time_result = run_clone3_time_namespace();
+        if (clone3_time_result) {
+            result = 1900 + clone3_time_result;
         }
     }
     if (!result) {

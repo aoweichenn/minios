@@ -181,6 +181,27 @@ constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
 constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
+constexpr u64 MINIOS_PROC_LINUX_CLONE3_NUMBER = 435;
+constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_MIN_BYTES = 64;
+constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_BYTES = 88;
+constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_MAX_BYTES = 4096;
+constexpr u64 MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK =
+    MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
+
+struct Clone3Arguments {
+    u64 flags;
+    u64 pidfd;
+    u64 child_tid;
+    u64 parent_tid;
+    u64 exit_signal;
+    u64 stack;
+    u64 stack_size;
+    u64 tls;
+    u64 set_tid;
+    u64 set_tid_size;
+    u64 cgroup;
+};
+static_assert(sizeof(Clone3Arguments) == MINIOS_PROC_LINUX_CLONE3_ARGS_BYTES);
 constexpr u64 MINIOS_PROC_LINUX_MPROTECT_NUMBER = 226;
 constexpr u64 MINIOS_PROC_LINUX_GETPID_NUMBER = 172;
 constexpr u64 MINIOS_PROC_LINUX_GETPPID_NUMBER = 173;
@@ -2834,6 +2855,49 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
     return 0;
 }
 
+i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address, u64 size) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (size < MINIOS_PROC_LINUX_CLONE3_ARGS_MIN_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (size > MINIOS_PROC_LINUX_CLONE3_ARGS_MAX_BYTES) {
+        return MINIOS_PROC_LINUX_E2BIG_CODE;
+    }
+    Clone3Arguments args{};
+    const auto copy_bytes = size < sizeof(args) ? static_cast<usize>(size) : sizeof(args);
+    if (!copy_from_user(&args, address, copy_bytes)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (args.exit_signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if ((args.flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (args.flags == 0) {
+        const auto child = sched::fork_current_task(&frame);
+        return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
+    }
+    auto& process = *task.process;
+    const auto validation = validate_namespace_creation(process, args.flags);
+    if (validation) {
+        return validation;
+    }
+    proc::container::CloneNamespaces namespaces{};
+    const auto created = create_clone_namespaces(task, args.flags, namespaces);
+    if (created) {
+        return created;
+    }
+    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces);
+    if (!child) {
+        proc::container::release_clone_namespaces(namespaces);
+        return MINIOS_PROC_LINUX_EAGAIN_CODE;
+    }
+    return static_cast<i64>(child);
+}
+
 i64 unshare_call(sched::Task& task, u64 flags) {
     constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
         MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
@@ -3643,6 +3707,9 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_FUTEX_NUMBER: {
             return detail::futex(a, b, static_cast<u32>(c), d);
+        }
+        case MINIOS_PROC_LINUX_CLONE3_NUMBER: {
+            return clone3_call(*task, frame, a, b);
         }
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
             if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {

@@ -135,6 +135,7 @@ constexpr u64 MINIOS_PROC_LINUX_DUP_NUMBER = 23;
 constexpr u64 MINIOS_PROC_LINUX_DUP3_NUMBER = 24;
 constexpr u64 MINIOS_PROC_LINUX_PIPE2_NUMBER = 59;
 constexpr i64 MINIOS_PROC_LINUX_ESPIPE_CODE = -29;
+constexpr i64 MINIOS_PROC_LINUX_EROFS_CODE = -30;
 constexpr u64 MINIOS_PROC_LINUX_FCNTL_NUMBER = 25;
 constexpr u64 MINIOS_PROC_LINUX_IOCTL_NUMBER = 29;
 constexpr u64 MINIOS_PROC_LINUX_OPENAT_NUMBER = 56;
@@ -1173,6 +1174,9 @@ i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_a
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
+    if (fs::mount_readonly(*inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
+    }
     if (!has_inode_capability(*task.process, *inode, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
         task.process->fsuid != inode->uid) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1430,6 +1434,9 @@ i64 chmod_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 mode, u64 flags
     if (inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    if (fs::mount_readonly(*inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
+    }
     return fs::change_mode(inode.get(), static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK))
                ? 0
                : MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1439,6 +1446,9 @@ i64 fchmod_call(u64 number, u64 mode) {
     const auto file = detail::lookup(number);
     if (!file) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (fs::mount_readonly(*file->inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
     }
     return fs::change_mode(file->inode, static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK))
                ? 0
@@ -1466,6 +1476,9 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
             if (!file || !file->inode) {
                 return MINIOS_PROC_LINUX_EBADF_CODE;
             }
+            if (fs::mount_readonly(*file->inode)) {
+                return MINIOS_PROC_LINUX_EROFS_CODE;
+            }
             u32 uid = 0;
             u32 gid = 0;
             const auto mapped =
@@ -1490,6 +1503,9 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
     if (!inode) {
         return static_cast<i64>(error);
     }
+    if (fs::mount_readonly(*inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
+    }
     u32 uid = 0;
     u32 gid = 0;
     const auto mapped = map_chown_ids(*task.process, uid_arg, gid_arg, inode->uid, inode->gid, uid, gid);
@@ -1503,6 +1519,9 @@ i64 fchown_call(sched::Task& task, u64 number, u64 uid_arg, u64 gid_arg) {
     const auto file = detail::lookup(number);
     if (!file) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (fs::mount_readonly(*file->inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
     }
     u32 uid = 0;
     u32 gid = 0;
@@ -2063,7 +2082,11 @@ i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
 
 i64 mount_call(sched::Task& task, vaddr_t source, vaddr_t target, vaddr_t fs_type, u64 flags, vaddr_t data) {
     (void)task;
-    if (!target || !fs_type) {
+    if (!target) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto remount = (flags & fs::MINIOS_FS_MOUNT_REMOUNT_FLAG) != 0;
+    if (!fs_type && !remount) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     syscall::detail::UserPath source_path;
@@ -2077,8 +2100,10 @@ i64 mount_call(sched::Task& task, vaddr_t source, vaddr_t target, vaddr_t fs_typ
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     char filesystem[32]{};
-    if (!syscall::copy_str_from_user(filesystem, fs_type, sizeof(filesystem))) {
-        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    if (fs_type) {
+        if (!syscall::copy_str_from_user(filesystem, fs_type, sizeof(filesystem))) {
+            return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+        }
     }
     syscall::detail::UserPath data_path;
     if (data) {
@@ -2763,6 +2788,9 @@ i64 truncate_path(sched::Task& task, vaddr_t source, u64 length) {
         return inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? MINIOS_PROC_LINUX_EISDIR_CODE
                                                                             : MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    if (fs::mount_readonly(*inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
+    }
     if (!fs::permission_allowed(*inode, fs::MINIOS_FS_PERMISSION_WRITE_MASK)) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
@@ -2790,6 +2818,9 @@ i64 ftruncate_call(u64 number, u64 length) {
     }
     if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (fs::mount_readonly(*file->inode)) {
+        return MINIOS_PROC_LINUX_EROFS_CODE;
     }
     if (!file->inode->iops || !file->inode->iops->truncate) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

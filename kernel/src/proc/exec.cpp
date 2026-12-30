@@ -254,6 +254,7 @@ struct ExecFileIdentity {
     u32 uid = 0;
     u32 gid = 0;
     u32 mode = 0;
+    bool nosuid = false;
 };
 
 i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabilities* capabilities = nullptr,
@@ -269,6 +270,9 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     if (!fs::permission_allowed(*file->inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
         return MINIOS_PROC_EXEC_ACCESS_ERROR;
     }
+    if (fs::mount_noexec(*file->inode)) {
+        return MINIOS_PROC_EXEC_ACCESS_ERROR;
+    }
     if (capabilities) {
         (void)fs::read_file_capabilities(*file->inode, *capabilities);
     }
@@ -276,6 +280,7 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
         identity->uid = file->inode->uid;
         identity->gid = file->inode->gid;
         identity->mode = file->inode->mode;
+        identity->nosuid = fs::mount_nosuid(*file->inode);
     }
     const auto size = fs::file_size(*file->inode);
     if (!size || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
@@ -311,11 +316,12 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     const auto old_fsuid = process.fsuid;
     const auto old_fsgid = process.fsgid;
     const auto old_permitted = process.cap_permitted;
-    const bool setuid = !no_new_privs && (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
+    const bool setuid =
+        !no_new_privs && !identity.nosuid && (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
     constexpr u32 MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK = fs::MINIOS_FS_PERMISSION_EXECUTE_MASK
                                                         << fs::MINIOS_FS_PERMISSION_GROUP_SHIFT;
     const bool setgid =
-        !no_new_privs &&
+        !no_new_privs && !identity.nosuid &&
         (identity.mode & (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK)) ==
             (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK);
     if (setuid) {
@@ -324,7 +330,7 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     if (setgid) {
         process.egid = identity.gid;
     }
-    const bool has_fcap = capabilities.present;
+    const bool has_fcap = capabilities.present && !identity.nosuid;
     auto effective = has_fcap && capabilities.effective;
     auto permitted = 0ULL;
     if (has_fcap) {

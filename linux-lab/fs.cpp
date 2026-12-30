@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -4180,7 +4181,13 @@ constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
 constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
 constexpr char MINIOS_LAB_FS_MOUNT_POINT[] = "/tmp/abi/fs-mount-point";
 constexpr char MINIOS_LAB_FS_MOUNT_FILE[] = "/tmp/abi/fs-mount-point/mounted";
+constexpr char MINIOS_LAB_FS_MOUNT_LINK[] = "/tmp/abi/fs-mount-point/link";
+constexpr char MINIOS_LAB_FS_MOUNT_NOEXEC[] = "/tmp/abi/fs-mount-point/noexec";
+constexpr char MINIOS_LAB_FS_MOUNT_NEW_FILE[] = "/tmp/abi/fs-mount-point/new-file";
+constexpr char MINIOS_LAB_FS_MOUNT_NEW_DIR[] = "/tmp/abi/fs-mount-point/new-dir";
 constexpr char MINIOS_LAB_FS_MOUNT_TEXT[] = "mounted-tmpfs";
+constexpr char MINIOS_LAB_FS_MOUNT_DETACH_TEXT[] = "detached-open";
+constexpr char MINIOS_LAB_FS_MOUNT_DETACH_CHANGED[] = "changed";
 constexpr key_t MINIOS_LAB_FS_IPC_KEY = 0x49504331;
 constexpr long MINIOS_LAB_FS_IPC_ROOT_TYPE = 1;
 constexpr long MINIOS_LAB_FS_IPC_CHILD_TYPE = 7;
@@ -5493,6 +5500,200 @@ bool mount_file_matches() {
     return length == expected && memcmp(text, MINIOS_LAB_FS_MOUNT_TEXT, expected) == 0;
 }
 
+int32_t mount_flags_check() {
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_RDONLY, nullptr) != 0) {
+        return 1;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_WRONLY) != -1 || errno != EROFS) {
+        return 2;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_NEW_FILE, O_CREAT | O_WRONLY, 0600) != -1 || errno != EROFS) {
+        return 3;
+    }
+    const auto created_dir = mkdir(MINIOS_LAB_FS_MOUNT_NEW_DIR, 0755);
+    if (created_dir != -1 || errno != EROFS) {
+        return 6;
+    }
+    const auto removed_file = unlink(MINIOS_LAB_FS_MOUNT_FILE);
+    if (removed_file != -1 || errno != EROFS) {
+        return 7;
+    }
+    if (chmod(MINIOS_LAB_FS_MOUNT_FILE, 0600) != -1 || errno != EROFS) {
+        return 8;
+    }
+    if (truncate(MINIOS_LAB_FS_MOUNT_FILE, 0) != -1 || errno != EROFS) {
+        return 9;
+    }
+    const auto readonly_fd = open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY);
+    if (readonly_fd < 0) {
+        return 10;
+    }
+    if (!read_text(readonly_fd, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(readonly_fd);
+        return 11;
+    }
+    close(readonly_fd);
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT, nullptr) != 0) {
+        return 12;
+    }
+    const auto writable_fd = open(MINIOS_LAB_FS_MOUNT_NEW_FILE, O_CREAT | O_RDWR, 0600);
+    if (writable_fd < 0) {
+        return 13;
+    }
+    close(writable_fd);
+    if (unlink(MINIOS_LAB_FS_MOUNT_NEW_FILE) != 0) {
+        return 14;
+    }
+    if (symlink("mounted", MINIOS_LAB_FS_MOUNT_LINK) != 0) {
+        return 15;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_NOSYMFOLLOW, nullptr) != 0) {
+        return 16;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_LINK, O_RDONLY) != -1 || errno != ELOOP) {
+        return 17;
+    }
+    char target[16]{};
+    const auto target_length = readlink(MINIOS_LAB_FS_MOUNT_LINK, target, sizeof(target));
+    if (target_length != 7 || memcmp(target, "mounted", 7) != 0) {
+        return 18;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT, nullptr) != 0) {
+        return 19;
+    }
+    const auto link_fd = open(MINIOS_LAB_FS_MOUNT_LINK, O_RDONLY);
+    if (link_fd < 0) {
+        return 20;
+    }
+    if (!read_text(link_fd, MINIOS_LAB_FS_MOUNT_TEXT)) {
+        close(link_fd);
+        return 21;
+    }
+    close(link_fd);
+    if (unlink(MINIOS_LAB_FS_MOUNT_LINK) != 0) {
+        return 22;
+    }
+    const auto noexec_fd = open(MINIOS_LAB_FS_MOUNT_NOEXEC, O_CREAT | O_RDWR | O_TRUNC, 0755);
+    if (noexec_fd < 0) {
+        return 23;
+    }
+    if (!write_text(noexec_fd, "not-an-elf")) {
+        close(noexec_fd);
+        return 24;
+    }
+    close(noexec_fd);
+    if (chmod(MINIOS_LAB_FS_MOUNT_NOEXEC, 0755) != 0) {
+        return 25;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT | MS_NOEXEC, nullptr) != 0) {
+        return 26;
+    }
+    const auto noexec_child = fork();
+    if (noexec_child < 0) {
+        return 27;
+    }
+    if (!noexec_child) {
+        char* const argv[] = {const_cast<char*>(MINIOS_LAB_FS_MOUNT_NOEXEC), nullptr};
+        char* const envp[] = {const_cast<char*>("PATH=/"), nullptr};
+        execve(MINIOS_LAB_FS_MOUNT_NOEXEC, argv, envp);
+        _exit(errno == EACCES ? 0 : 1);
+    }
+    int32_t noexec_status = 0;
+    if (waitpid(noexec_child, &noexec_status, 0) != noexec_child) {
+        return 28;
+    }
+    if (!WIFEXITED(noexec_status) || WEXITSTATUS(noexec_status) != 0) {
+        return 29;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_MOUNT_POINT, nullptr, MS_REMOUNT, nullptr) != 0) {
+        return 30;
+    }
+    if (unlink(MINIOS_LAB_FS_MOUNT_NOEXEC) != 0) {
+        return 31;
+    }
+    return 0;
+}
+
+int32_t mount_detach_check() {
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOUNT_POINT, "tmpfs", 0, "") != 0) {
+        return 1;
+    }
+    const auto created = open(MINIOS_LAB_FS_MOUNT_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (created < 0) {
+        return 2;
+    }
+    if (!write_text(created, MINIOS_LAB_FS_MOUNT_DETACH_TEXT)) {
+        close(created);
+        return 3;
+    }
+    close(created);
+    const auto held = open(MINIOS_LAB_FS_MOUNT_FILE, O_RDWR);
+    if (held < 0) {
+        return 4;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, 0) != -1 || errno != EBUSY) {
+        close(held);
+        return 5;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, MNT_DETACH) != 0) {
+        close(held);
+        return 6;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        close(held);
+        return 7;
+    }
+    if (lseek(held, 0, SEEK_SET) != 0) {
+        close(held);
+        return 8;
+    }
+    char buffer[32]{};
+    const auto expected = strlen(MINIOS_LAB_FS_MOUNT_DETACH_TEXT);
+    const auto count = read(held, buffer, sizeof(buffer) - 1);
+    if (count != static_cast<ssize_t>(expected)) {
+        close(held);
+        return 9;
+    }
+    if (memcmp(buffer, MINIOS_LAB_FS_MOUNT_DETACH_TEXT, expected) != 0) {
+        close(held);
+        return 10;
+    }
+    if (lseek(held, 0, SEEK_SET) != 0) {
+        close(held);
+        return 11;
+    }
+    if (!write_text(held, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED)) {
+        close(held);
+        return 12;
+    }
+    if (lseek(held, 0, SEEK_SET) != 0) {
+        close(held);
+        return 13;
+    }
+    memset(buffer, 0, sizeof(buffer));
+    const auto changed = strlen(MINIOS_LAB_FS_MOUNT_DETACH_CHANGED);
+    const auto changed_count = read(held, buffer, changed);
+    if (changed_count != static_cast<ssize_t>(changed)) {
+        close(held);
+        return 14;
+    }
+    if (memcmp(buffer, MINIOS_LAB_FS_MOUNT_DETACH_CHANGED, changed) != 0) {
+        close(held);
+        return 15;
+    }
+    close(held);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_MOUNT_POINT, "tmpfs", 0, "") != 0) {
+        return 16;
+    }
+    if (open(MINIOS_LAB_FS_MOUNT_FILE, O_RDONLY) != -1 || errno != ENOENT) {
+        return 17;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_MOUNT_POINT, 0) != 0) {
+        return 18;
+    }
+    return 0;
+}
+
 int32_t mount_filesystem_grandchild(const char* expected_link) {
     char link[64]{};
     if (!readlink_text("/proc/self/ns/mnt", link, sizeof(link))) {
@@ -5556,6 +5757,10 @@ int32_t mount_filesystem_child() {
     if (!strstr(mounts, MINIOS_LAB_FS_MOUNT_POINT)) {
         return 14;
     }
+    const auto flags_result = mount_flags_check();
+    if (flags_result) {
+        return 40 + flags_result;
+    }
     const auto grandchild = fork();
     if (grandchild < 0) {
         return 15;
@@ -5597,6 +5802,10 @@ int32_t mount_filesystem_child() {
     }
     if (!S_ISDIR(target_info.st_mode)) {
         return 25;
+    }
+    const auto detach_result = mount_detach_check();
+    if (detach_result) {
+        return 80 + detach_result;
     }
     if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
         return 26;

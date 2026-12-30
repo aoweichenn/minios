@@ -24,6 +24,9 @@
 namespace fs {
 using enum abi::PublishResult;
 
+void inode_put_tree_ref(Inode* inode);
+void queue_mount_for_release(Superblock* sb);
+
 namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
 constexpr usize MINIOS_FS_PATH_SYMLINK_LIMIT = 40;
@@ -863,6 +866,9 @@ bool change_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
     if (!inode) {
         return false;
     }
+    if (mount_readonly(*inode)) {
+        return false;
+    }
     if (inode->iops && inode->iops->set_times) {
         if (!inode->iops->set_times(inode, atime_ns, mtime_ns)) {
             return false;
@@ -881,6 +887,9 @@ Inode::~Inode() {
 
 bool change_mode(Inode* inode, u32 mode) {
     if (!inode) {
+        return false;
+    }
+    if (mount_readonly(*inode)) {
         return false;
     }
     const auto credentials = current_credentials();
@@ -941,6 +950,9 @@ bool change_mode(Inode* inode, u32 mode) {
 
 bool change_owner(Inode* inode, u32 uid, u32 gid) {
     if (!inode) {
+        return false;
+    }
+    if (mount_readonly(*inode)) {
         return false;
     }
     const auto credentials = current_credentials();
@@ -1081,6 +1093,9 @@ i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32
     if (!inode) {
         return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
     }
+    if (mount_readonly(*inode)) {
+        return static_cast<i64>(MINIOS_FS_ERROR_READ_ONLY_CODE);
+    }
     if (!name || !name[0]) {
         return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
     }
@@ -1201,6 +1216,9 @@ i64 remove_xattr(Inode* inode, const char* name) {
     using namespace detail;
     if (!inode) {
         return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (mount_readonly(*inode)) {
+        return static_cast<i64>(MINIOS_FS_ERROR_READ_ONLY_CODE);
     }
     if (!name || !name[0]) {
         return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
@@ -1643,7 +1661,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
             account_name(d.get());
             if (old && old != result.inode) {
                 old->nlink = 0;
-                inode_put_ref(old);
+                inode_put_tree_ref(old);
             }
         } else {
             d = DentryRef(pending.release());
@@ -1769,17 +1787,40 @@ bool has_file_ops(const File* file) {
 }
 }  // namespace
 
-void inode_get_ref(Inode* inode) {
-    if (inode) {
-        inode->refcount.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+void superblock_retain_user(Superblock* sb) {
+    if (sb) {
+        sb->active_users.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     }
 }
 
-// 目录树持有初始引用，每个打开文件额外持有一个。最后一次释放要等待 RCU 读者退出。
-void inode_put_ref(Inode* inode) {
-    if (!inode) {
+void superblock_release_user(Superblock* sb) {
+    if (!sb) {
         return;
     }
+    const auto previous = sb->active_users.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        queue_mount_for_release(sb);
+    }
+}
+
+bool mount_readonly(const Inode& inode) {
+    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
+}
+
+bool mount_noexec(const Inode& inode) {
+    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOEXEC_FLAG) != 0;
+}
+
+bool mount_nosuid(const Inode& inode) {
+    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOSUID_FLAG) != 0;
+}
+
+bool mount_nosymfollow(const Inode& inode) {
+    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG) != 0;
+}
+
+namespace {
+void release_inode_ref(Inode* inode) {
     const auto previous = inode->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     if (previous != 1) {
         return;
@@ -1796,6 +1837,33 @@ void inode_put_ref(Inode* inode) {
     if (inode->iops && inode->iops->destroy) {
         inode->iops->destroy(inode);
     }
+}
+}  // namespace
+
+void inode_get_ref(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    inode->refcount.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    superblock_retain_user(inode->sb);
+}
+
+// 目录树持有初始引用，每个打开文件额外持有一个。最后一次释放要等待 RCU 读者退出。
+void inode_put_ref(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    auto* const sb = inode->sb;
+    release_inode_ref(inode);
+    superblock_release_user(sb);
+}
+
+// 目录树自身的初始引用不计入外部持有者。
+void inode_put_tree_ref(Inode* inode) {
+    if (!inode) {
+        return;
+    }
+    release_inode_ref(inode);
 }
 
 namespace {
@@ -1845,14 +1913,53 @@ void release_private_tree(Superblock* sb) {
             // 私有视图的正目录项常驻缓存，每个硬链接只撤销一次。
             --inode->nlink;
             if (!inode->nlink) {
-                inode_put_ref(inode);
+                inode_put_tree_ref(inode);
             }
         }
         delete entry;
     }
     delete sb;
 }
+
+sync::IrqSpinLock g_detached_mount_lock;
+lib::ListHead g_detached_mounts;
 }  // namespace
+
+void queue_mount_for_release(Superblock* sb) {
+    if (!sb || !sb->mount_release) {
+        return;
+    }
+    if (sb->private_mount) {
+        return;
+    }
+    if (sb->mount_refs.load() != 0) {
+        return;
+    }
+    if (sb->active_users.load() != 0) {
+        return;
+    }
+    const auto was_queued = sb->release_queued.exchange(true);
+    if (was_queued) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_detached_mount_lock);
+    g_detached_mounts.push_back(&sb->release_link);
+}
+
+void reap_detached_mounts() {
+    for (;;) {
+        Superblock* sb = nullptr;
+        {
+            sync::IrqLockGuard guard(g_detached_mount_lock);
+            if (g_detached_mounts.empty()) {
+                break;
+            }
+            auto* const link = g_detached_mounts.pop_front();
+            sb = lib::container_of(link, &Superblock::release_link);
+        }
+        release_private_tree(sb);
+    }
+}
 
 void release_private_mount(Dentry* view, Superblock* upper) {
     if (view) {
@@ -1915,6 +2022,21 @@ bool mount_table_has_dentry_locked(const MountTable& table, const Dentry* dentry
     return false;
 }
 
+bool mount_path_is_descendant(const char* path, const char* ancestor) {
+    const auto length = strlen(ancestor);
+    if (!length || path[length] != '/') {
+        return false;
+    }
+    return strncmp(path, ancestor, length) == 0;
+}
+
+bool mount_path_matches_subtree(const char* path, const char* target) {
+    if (strcmp(path, target) == 0) {
+        return true;
+    }
+    return mount_path_is_descendant(path, target);
+}
+
 bool can_manage_mounts(sched::Task* task, proc::MountNamespace* mount_namespace) {
     if (!task || !task->process) {
         return false;
@@ -1967,7 +2089,7 @@ void destroy_mount_table(MountTable* table) {
     for (usize i = 0; i < table->count; ++i) {
         auto* const sb = table->entries[i].sb;
         if (drop_mount_sb(sb)) {
-            release_private_tree(sb);
+            queue_mount_for_release(sb);
         }
         table->entries[i] = {};
     }
@@ -2044,25 +2166,46 @@ bool mount(const char* mountpoint, Superblock* sb) {
 FileError mount_filesystem(const char* source, const char* target, const char* fs_type, u64 flags, const char* data) {
     (void)source;
     (void)data;
-    if (!target || !fs_type) {
+    reap_detached_mounts();
+    if (!target || !valid_path(target)) {
         return FileError::MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (!valid_path(target)) {
-        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (strcmp(target, "/") == 0) {
-        return FileError::MINIOS_FS_ERROR_BUSY_CODE;
-    }
-    if (flags != 0) {
-        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (strcmp(fs_type, "tmpfs") != 0) {
+    const auto remount = (flags & MINIOS_FS_MOUNT_REMOUNT_FLAG) != 0;
+    const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
+    const auto allowed = MINIOS_FS_MOUNT_STORED_MASK | MINIOS_FS_MOUNT_REMOUNT_FLAG;
+    if ((flags & ~allowed) != 0) {
         return FileError::MINIOS_FS_ERROR_INVALID_CODE;
     }
     auto* const task = sched::current();
     auto* const active_ns = task && task->mnt_ns ? task->mnt_ns : proc::container::root_mnt_namespace();
     if (!can_manage_mounts(task, active_ns)) {
         return FileError::MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    if (remount) {
+        if (fs_type && fs_type[0]) {
+            if (strcmp(fs_type, "tmpfs") != 0) {
+                return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+            }
+        }
+        PathWrite paths;
+        auto* const table = current_mount_table();
+        sync::IrqLockGuard guard(table->lock);
+        for (usize i = 0; i < table->count; ++i) {
+            if (strcmp(table->entries[i].path, target) == 0) {
+                table->entries[i].sb->mount_flags = stored_flags;
+                return FileError::MINIOS_FS_ERROR_NONE_CODE;
+            }
+        }
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!fs_type) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (strcmp(target, "/") == 0) {
+        return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    if (strcmp(fs_type, "tmpfs") != 0) {
+        return FileError::MINIOS_FS_ERROR_INVALID_CODE;
     }
     PathWrite paths;
     FileError failure = FileError::MINIOS_FS_ERROR_MISSING_CODE;
@@ -2091,6 +2234,7 @@ FileError mount_filesystem(const char* source, const char* target, const char* f
     if (!sb) {
         return FileError::MINIOS_FS_ERROR_MEMORY_CODE;
     }
+    sb->mount_flags = stored_flags;
     sb->root->mount_root = true;
     sb->root->parent = mp->parent;
     {
@@ -2108,15 +2252,17 @@ FileError unmount_filesystem(const char* target, u32 flags) {
     if (!target || !valid_path(target)) {
         return FileError::MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (flags != 0) {
+    if ((flags & ~MINIOS_FS_UMOUNT_DETACH_FLAG) != 0) {
         return FileError::MINIOS_FS_ERROR_INVALID_CODE;
     }
+    const auto detach = (flags & MINIOS_FS_UMOUNT_DETACH_FLAG) != 0;
     auto* const task = sched::current();
     auto* const active_ns = task && task->mnt_ns ? task->mnt_ns : proc::container::root_mnt_namespace();
     if (!can_manage_mounts(task, active_ns)) {
         return FileError::MINIOS_FS_ERROR_PERMISSION_CODE;
     }
-    Superblock* release_sb = nullptr;
+    Superblock* released[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    usize released_count = 0;
     {
         PathWrite paths;
         auto* const table = current_mount_table();
@@ -2134,19 +2280,50 @@ FileError unmount_filesystem(const char* target, u32 flags) {
         if (strcmp(table->entries[index].path, "/") == 0) {
             return FileError::MINIOS_FS_ERROR_BUSY_CODE;
         }
-        auto* const sb = table->entries[index].sb;
-        for (usize i = index + 1; i < table->count; ++i) {
-            table->entries[i - 1] = table->entries[i];
-        }
-        --table->count;
-        memset(&table->entries[table->count], 0, sizeof(table->entries[table->count]));
-        if (drop_mount_sb(sb)) {
-            release_sb = sb;
+        if (detach) {
+            const auto previous_count = table->count;
+            usize kept = 0;
+            for (usize i = 0; i < previous_count; ++i) {
+                if (!mount_path_matches_subtree(table->entries[i].path, target)) {
+                    if (kept != i) {
+                        table->entries[kept] = table->entries[i];
+                    }
+                    ++kept;
+                    continue;
+                }
+                auto* const sb = table->entries[i].sb;
+                if (drop_mount_sb(sb)) {
+                    released[released_count++] = sb;
+                }
+            }
+            for (usize i = kept; i < previous_count; ++i) {
+                table->entries[i] = {};
+            }
+            table->count = kept;
+        } else {
+            for (usize i = 0; i < table->count; ++i) {
+                if (i != index && mount_path_is_descendant(table->entries[i].path, target)) {
+                    return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+                }
+            }
+            if (table->entries[index].sb->active_users.load() != 0) {
+                return FileError::MINIOS_FS_ERROR_BUSY_CODE;
+            }
+            auto* const sb = table->entries[index].sb;
+            for (usize i = index + 1; i < table->count; ++i) {
+                table->entries[i - 1] = table->entries[i];
+            }
+            --table->count;
+            table->entries[table->count] = {};
+            if (drop_mount_sb(sb)) {
+                released[released_count++] = sb;
+            }
         }
     }
-    if (release_sb) {
-        release_private_tree(release_sb);
+    for (usize i = 0; i < released_count; ++i) {
+        queue_mount_for_release(released[i]);
     }
+    reap_detached_mounts();
     return FileError::MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -2232,6 +2409,11 @@ DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, Fi
         const auto follow_this =
             node->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE && (!last || trailing || follow_final);
         if (follow_this) {
+            if (mount_nosymfollow(*node)) {
+                error = MINIOS_FS_ERROR_LOOP_CODE;
+                delete[] owned;
+                return nullptr;
+            }
             if (symlinks == MINIOS_FS_PATH_SYMLINK_LIMIT) {
                 error = MINIOS_FS_ERROR_LOOP_CODE;
                 delete[] owned;
@@ -2405,6 +2587,14 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
             return nullptr;
         }
         auto* const dir = d->parent->inode.load();
+        if (!dir) {
+            error = FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
+            return nullptr;
+        }
+        if (mount_readonly(*dir)) {
+            error = FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
+            return nullptr;
+        }
         if (!has_inode_ops(dir) || !dir->iops->create) {
             error = FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
             return nullptr;
@@ -2451,6 +2641,12 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
     if (!can_open(*ino, mode, truncate)) {
         error = directory ? FileError::MINIOS_FS_ERROR_DIRECTORY_CODE : FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
         return nullptr;
+    }
+    if (mount_readonly(*ino)) {
+        if (mode != MINIOS_FS_OPEN_RDONLY_MODE || truncate) {
+            error = FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
+            return nullptr;
+        }
     }
     auto required = 0U;
     if (mode != MINIOS_FS_OPEN_WRONLY_MODE) {
@@ -2595,6 +2791,9 @@ static isize write_chunk(File* file, const void* buf, usize len) {
     if (file->inode && file->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return -1;
     }
+    if (file->inode && mount_readonly(*file->inode)) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_READ_ONLY_CODE);
+    }
     const auto written = file->fops->write(file, buf, len);
     if (written > 0) {
         inode_touch_write(file->inode);
@@ -2672,6 +2871,9 @@ FileError make_directory(const char* path, u32 mode) {
     sync::IrqLockGuard directory(parent->lifetime_lock);
     sync::IrqLockGuard guard(entry->lifetime_lock);
     auto* const dir = parent->inode.load();
+    if (dir && mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
     if (!has_inode_ops(dir) || !dir->iops->mkdir) {
         return MINIOS_FS_ERROR_READ_ONLY_CODE;
     }
@@ -2758,6 +2960,9 @@ FileError unlink_entry(const char* path, bool require_directory, bool require_no
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
     auto* const dir = parent->inode.load();
+    if (dir && mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
     if (!has_inode_ops(dir) || !dir->iops->unlink) {
         return MINIOS_FS_ERROR_READ_ONLY_CODE;
     }
@@ -2806,7 +3011,7 @@ FileError unlink_entry(const char* path, bool require_directory, bool require_no
         }
     }
     if (last_link) {
-        inode_put_ref(target);
+        inode_put_tree_ref(target);
     }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
@@ -2940,6 +3145,9 @@ FileError move_names(Dentry& source, Dentry& destination, bool no_replace, const
     if (below(source.parent, &destination)) {
         return MINIOS_FS_ERROR_NOT_EMPTY_CODE;
     }
+    if (mount_readonly(*from.directory) || mount_readonly(*to.directory)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
     if (!has_inode_ops(from.directory) || !from.directory->iops->rename) {
         return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
     }
@@ -2951,7 +3159,7 @@ FileError move_names(Dentry& source, Dentry& destination, bool no_replace, const
     ++g_rename_epoch;
     publish_name(&destination, nullptr);
     if (to.inode && !to.inode->nlink) {
-        inode_put_ref(to.inode);
+        inode_put_tree_ref(to.inode);
     }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
@@ -3121,6 +3329,9 @@ FileError create_symlink(const char* target, const char* path) {
     sync::IrqLockGuard directory(parent->lifetime_lock);
     sync::IrqLockGuard guard(entry->lifetime_lock);
     auto* const dir = parent->inode.load();
+    if (dir && mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
     if (!has_inode_ops(dir) || !dir->iops->symlink) {
         return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
     }
@@ -3284,6 +3495,9 @@ FileError create_link(const char* old_path, const char* new_path, bool follow) {
     sync::IrqLockGuard directory(parent->lifetime_lock);
     sync::IrqLockGuard guard(entry->lifetime_lock);
     auto* const dir = parent->inode.load();
+    if (dir && mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
     if (!has_inode_ops(dir) || !dir->iops->link) {
         return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
     }

@@ -53,6 +53,23 @@ constexpr u32 MINIOS_FS_PERMISSION_SETGID_MASK = 02000U;
 constexpr u32 MINIOS_FS_PERMISSION_STICKY_MASK = 01000U;
 constexpr u32 MINIOS_FS_PERMISSION_SPECIAL_MASK = 07000U;
 constexpr u32 MINIOS_FS_PERMISSION_MODE_MASK = 07777U;
+constexpr u64 MINIOS_FS_MOUNT_READONLY_FLAG = 1ULL;
+constexpr u64 MINIOS_FS_MOUNT_NOSUID_FLAG = 2ULL;
+constexpr u64 MINIOS_FS_MOUNT_NODEV_FLAG = 4ULL;
+constexpr u64 MINIOS_FS_MOUNT_NOEXEC_FLAG = 8ULL;
+constexpr u64 MINIOS_FS_MOUNT_SYNCHRONOUS_FLAG = 16ULL;
+constexpr u64 MINIOS_FS_MOUNT_REMOUNT_FLAG = 32ULL;
+constexpr u64 MINIOS_FS_UMOUNT_DETACH_FLAG = 2ULL;
+constexpr u64 MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG = 256ULL;
+constexpr u64 MINIOS_FS_MOUNT_NOATIME_FLAG = 1024ULL;
+constexpr u64 MINIOS_FS_MOUNT_NODIRATIME_FLAG = 2048ULL;
+constexpr u64 MINIOS_FS_MOUNT_RELATIME_FLAG = 1ULL << 21;
+constexpr u64 MINIOS_FS_MOUNT_STRICTATIME_FLAG = 1ULL << 24;
+constexpr u64 MINIOS_FS_MOUNT_STORED_MASK = MINIOS_FS_MOUNT_READONLY_FLAG | MINIOS_FS_MOUNT_NOSUID_FLAG |
+                                            MINIOS_FS_MOUNT_NODEV_FLAG | MINIOS_FS_MOUNT_NOEXEC_FLAG |
+                                            MINIOS_FS_MOUNT_SYNCHRONOUS_FLAG | MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG |
+                                            MINIOS_FS_MOUNT_NOATIME_FLAG | MINIOS_FS_MOUNT_NODIRATIME_FLAG |
+                                            MINIOS_FS_MOUNT_RELATIME_FLAG | MINIOS_FS_MOUNT_STRICTATIME_FLAG;
 constexpr u64 MINIOS_FS_TIME_NS_PER_SECOND = 1'000'000'000ULL;
 // QEMU virt 的 timebase 为 10 MHz，read_time 的每个计数等于 100 ns。
 constexpr u64 MINIOS_FS_TIME_NS_PER_READ_TICK = 100ULL;
@@ -198,6 +215,10 @@ struct Superblock {
     bool private_mount = false;  // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
     bool mount_release = false;  // 最后一个挂载引用消失时回收独立挂载的文件树。
     lib::Atomic<u32> mount_refs{0};
+    u64 mount_flags = 0;
+    lib::Atomic<u32> active_users{0};  // 打开文件、映射与路径查找持有的外部 inode 引用。
+    lib::Atomic<bool> release_queued{false};
+    lib::ListHead release_link{};
     Dentry* root = nullptr;
     // 快照切换或后端直接创建名字后增长，旧目录项下次访问时重查。
     lib::Atomic<u64> namespace_version{0};
@@ -454,6 +475,14 @@ File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 [[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr, bool follow_final = true);
 void inode_get_ref(Inode* inode);
 void inode_put_ref(Inode* inode);
+void superblock_retain_user(Superblock* sb);
+void superblock_release_user(Superblock* sb);
+[[nodiscard]] bool mount_readonly(const Inode& inode);
+[[nodiscard]] bool mount_noexec(const Inode& inode);
+[[nodiscard]] bool mount_nosuid(const Inode& inode);
+[[nodiscard]] bool mount_nosymfollow(const Inode& inode);
+// 在安全的系统调用上下文回收已脱离挂载表且无外部持有者的独立挂载树。
+void reap_detached_mounts();
 void file_get(File* f);
 void file_put(File* f);
 

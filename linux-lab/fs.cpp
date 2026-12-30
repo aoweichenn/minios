@@ -4063,6 +4063,7 @@ constexpr char MINIOS_LAB_FS_USERNS_CREATED_PATH[] = "/tmp/abi/userns-created";
 constexpr char MINIOS_LAB_FS_USERNS_CLONED_PATH[] = "/tmp/abi/userns-cloned";
 constexpr char MINIOS_LAB_FS_USERNS_SETNS_PATH[] = "/tmp/abi/userns-setns-created";
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG = 17UL;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
@@ -4802,6 +4803,149 @@ int32_t run_userns_setns() {
     return result;
 }
 
+bool readlink_text(const char* path, char* out, size_t capacity) {
+    if (!capacity) {
+        return false;
+    }
+    const auto length = readlink(path, out, capacity - 1);
+    if (length < 0 || static_cast<size_t>(length) >= capacity) {
+        return false;
+    }
+    out[length] = '\0';
+    return true;
+}
+
+int32_t pid_namespace_child() {
+    if (getpid() != 1) {
+        return 1;
+    }
+    if (getppid() != 0) {
+        return 2;
+    }
+    char self_ns[64]{};
+    if (!readlink_text("/proc/self/ns/pid", self_ns, sizeof(self_ns))) {
+        return 3;
+    }
+    if (strncmp(self_ns, "pid:[", 5) != 0 || self_ns[strlen(self_ns) - 1] != ']') {
+        return 4;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        return 5;
+    }
+    if (!grandchild) {
+        if (getpid() != 2) {
+            _exit(6);
+        }
+        if (getppid() != 1) {
+            _exit(7);
+        }
+        _exit(42);
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        return 8;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) {
+        return 9;
+    }
+    return 0;
+}
+
+int32_t run_pid_namespace_setns() {
+    if (!directory_has_entry("/proc/self/ns", "pid")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/pid", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (strncmp(root_ns, "pid:[", 5) != 0 || root_ns[strlen(root_ns) - 1] != ']') {
+        return 3;
+    }
+    const auto root_fd = open("/proc/self/ns/pid", O_RDONLY);
+    if (root_fd < 0) {
+        return 4;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG) != -1 || errno != EINVAL) {
+        close(root_fd);
+        return 5;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        close(root_fd);
+        return 6;
+    }
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        close(root_fd);
+        return 7;
+    }
+    char after_unshare[64]{};
+    if (!readlink_text("/proc/self/ns/pid", after_unshare, sizeof(after_unshare))) {
+        close(root_fd);
+        return 8;
+    }
+    if (strcmp(root_ns, after_unshare) != 0) {
+        close(root_fd);
+        return 9;
+    }
+    const auto parent_pid = getpid();
+    const auto child = fork();
+    if (child < 0) {
+        close(root_fd);
+        return 10;
+    }
+    if (!child) {
+        char child_ns[64]{};
+        if (!readlink_text("/proc/self/ns/pid", child_ns, sizeof(child_ns))) {
+            _exit(10);
+        }
+        if (strcmp(child_ns, root_ns) == 0) {
+            _exit(11);
+        }
+        _exit(pid_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        close(root_fd);
+        return 12;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(root_fd);
+        return 13;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
+        close(root_fd);
+        return 14;
+    }
+    const auto second = fork();
+    if (second < 0) {
+        close(root_fd);
+        return 15;
+    }
+    if (!second) {
+        if (getpid() == 1) {
+            _exit(16);
+        }
+        if (getppid() != parent_pid) {
+            _exit(17);
+        }
+        char second_ns[64]{};
+        if (!readlink_text("/proc/self/ns/pid", second_ns, sizeof(second_ns))) {
+            _exit(18);
+        }
+        _exit(strcmp(second_ns, root_ns) == 0 ? 0 : 19);
+    }
+    if (waitpid(second, &status, 0) != second) {
+        close(root_fd);
+        return 20;
+    }
+    close(root_fd);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 21;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -4990,6 +5134,12 @@ int32_t userns() {
         const auto setns_result = run_userns_setns();
         if (setns_result) {
             result = 400 + setns_result;
+        }
+    }
+    if (!result) {
+        const auto pid_ns_result = run_pid_namespace_setns();
+        if (pid_ns_result) {
+            result = 600 + pid_ns_result;
         }
     }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);

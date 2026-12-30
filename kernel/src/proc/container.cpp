@@ -4,6 +4,7 @@
 #include <lib/string.hpp>
 #include <mm/page.hpp>
 #include <proc/container.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sched/task.hpp>
 
@@ -107,9 +108,11 @@ AllocationScope::~AllocationScope() {
 namespace {
 
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
+constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
+lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
@@ -133,6 +136,8 @@ void init() {
     g_root_cgroup.nr_tasks = 0;
     strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
     g_root_pid_ns.parent = nullptr;
+    g_root_pid_ns.id = MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID;
+    g_root_pid_ns.level = 0;
     strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
     strncpy(g_root_mnt_ns.root_path, "/", sizeof(g_root_mnt_ns.root_path) - 1);
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
@@ -143,16 +148,31 @@ void init() {
     g_num_cgroups = 1;
 }
 
-PidNamespace* create_pid_ns(const char* name) {
+PidNamespace* root_pid_namespace() {
+    return &g_root_pid_ns;
+}
+
+PidNamespace* create_pid_ns(const char* name, PidNamespace* parent) {
     auto* ns = new PidNamespace();
     if (!ns) {
         return nullptr;
     }
+    auto* const effective_parent = parent ? parent : &g_root_pid_ns;
+    ns->parent = effective_parent;
+    get_pid_ns(effective_parent);
+    ns->level = effective_parent->level + 1;
+    ns->id = g_next_pid_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
-    ns->parent = &g_root_pid_ns;
     ns->next_pid.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     ns->task_count.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return ns;
+}
+
+void get_pid_ns(PidNamespace* ns) {
+    if (!ns || ns == &g_root_pid_ns) {
+        return;
+    }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
 MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
@@ -216,9 +236,15 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
 }
 
 void put_pid_ns(PidNamespace* ns) {
-    const auto refs = ns->refs.fetch_sub(1);
+    if (!ns || ns == &g_root_pid_ns) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     if (refs == 1) {
+        auto* const parent = ns->parent;
+        ns->parent = nullptr;
         delete ns;
+        put_pid_ns(parent);
     }
 }
 
@@ -230,22 +256,51 @@ void put_mnt_ns(MountNamespace* ns) {
     }
 }
 
-void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
-    pid.refs.fetch_add(1);
-    mount.refs.fetch_add(1);
-    group.refs.fetch_add(1);
+namespace {
+void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group) {
+    if (mount) {
+        mount->refs.fetch_add(1);
+        task.mnt_ns = mount;
+    }
+    if (group) {
+        group->refs.fetch_add(1);
+        task.cgroup = group;
+        task.allocation_group = group;
+        sync::IrqLockGuard guard(group->lock);
+        ++group->nr_tasks;
+    }
+}
+
+void attach_pid_namespace(sched::Task& task, PidNamespace& pid) {
+    get_pid_ns(&pid);
     task.pid_ns = &pid;
-    task.mnt_ns = &mount;
-    task.cgroup = &group;
-    task.allocation_group = &group;
-    task.ns_pid = pid.next_pid.fetch_add(1);
-    pid.task_count.fetch_add(1);
-    sync::IrqLockGuard guard(group.lock);
-    ++group.nr_tasks;
+    task.ns_pid = pid.next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    pid.task_count.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+}  // namespace
+
+void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
+    attach_pid_namespace(task, pid);
+    attach_shared(task, &mount, &group);
 }
 
 void inherit(sched::Task& child, const sched::Task* parent) {
-    if (!parent || !parent->pid_ns) {
+    if (!parent) {
+        return;
+    }
+    PidNamespace* pending = nullptr;
+    if (!child.leader && parent->process) {
+        pending = parent->process->child_pid_ns;
+    }
+    if (pending) {
+        if (pending != root_pid_namespace()) {
+            attach_pid_namespace(child, *pending);
+        }
+        attach_shared(child, parent->mnt_ns, parent->cgroup);
+        child.ns_ppid = 0;
+        return;
+    }
+    if (!parent->pid_ns) {
         return;
     }
     attach(child, *parent->pid_ns, *parent->mnt_ns, *parent->cgroup);
@@ -253,21 +308,24 @@ void inherit(sched::Task& child, const sched::Task* parent) {
 }
 
 void detach(sched::Task& task) {
-    if (!task.pid_ns) {
-        return;
+    if (task.pid_ns) {
+        task.pid_ns->task_count.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        put_pid_ns(task.pid_ns);
+        task.pid_ns = nullptr;
     }
-    task.pid_ns->task_count.fetch_sub(1);
-    {
-        sync::IrqLockGuard guard(task.cgroup->lock);
-        --task.cgroup->nr_tasks;
+    if (task.mnt_ns) {
+        put_mnt_ns(task.mnt_ns);
+        task.mnt_ns = nullptr;
+    }
+    if (task.cgroup) {
+        {
+            sync::IrqLockGuard guard(task.cgroup->lock);
+            --task.cgroup->nr_tasks;
+        }
+        destroy_cgroup(task.cgroup);
+        task.cgroup = nullptr;
     }
     task.allocation_group = nullptr;
-    put_pid_ns(task.pid_ns);
-    put_mnt_ns(task.mnt_ns);
-    destroy_cgroup(task.cgroup);
-    task.pid_ns = nullptr;
-    task.mnt_ns = nullptr;
-    task.cgroup = nullptr;
 }
 
 void destroy_cgroup(Cgroup* group) {

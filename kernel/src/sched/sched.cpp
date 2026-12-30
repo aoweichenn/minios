@@ -966,6 +966,8 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
                 process.thp_disable = parent->thp_disable;
+                process.child_pid_ns = parent->child_pid_ns;
+                proc::container::get_pid_ns(process.child_pid_ns);
                 memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
                 if (new_user_ns) {
                     process.user_ns = new_user_ns;
@@ -991,7 +993,9 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
                 parent->children.push_back(&process.sibling);
-                child->ns_ppid = parent->owner->ns_pid;
+                if (child->pid_ns == parent->owner->pid_ns) {
+                    child->ns_ppid = parent->owner->ns_pid;
+                }
             }
         }
         g_all_tasks.push_back(&child->all_link);
@@ -1001,6 +1005,8 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
 }
 
 u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) {
+    const auto* const parent_task = current();
+    const bool parent_pid_ns_null = parent_task && !parent_task->pid_ns;
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
@@ -1020,7 +1026,7 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns) 
             return 0;
         }
     }
-    const auto pid = child->visible_pid();
+    const auto pid = parent_pid_ns_null ? child->pid : child->visible_pid();
     const auto published = publish_child(child, namespace_created);
     if (!published) {
         if (namespace_created) {
@@ -1357,6 +1363,7 @@ void detail::reap_child(Task* target) {
     delete target->signals;
     if (target->process) {
         proc::userns::put(target->process->user_ns);
+        proc::container::put_pid_ns(target->process->child_pid_ns);
     }
     delete target->process;
     fs::close(target->command_output);

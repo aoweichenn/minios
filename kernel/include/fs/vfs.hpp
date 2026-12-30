@@ -17,6 +17,9 @@
 namespace proc::userns {
 struct UserNamespace;
 }
+namespace proc {
+struct PidNamespace;
+}
 
 namespace fs {
 
@@ -521,6 +524,8 @@ isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip
 FdTable& kernel_fd_table();
 // 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
 [[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
+// 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。
+[[nodiscard]] bool proc_pid_namespace_from_file(File& file, proc::PidNamespace*& ns);
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

@@ -31,6 +31,19 @@ bool ignored(u32 sig, const SignalAction& action) {
     return sig == MINIOS_SCHED_SIGNAL_URG_NUMBER || sig == MINIOS_SCHED_SIGNAL_WINCH_NUMBER;
 }
 
+u32 pid_in_parent_namespace(const Process& parent, const Task& child_owner) {
+    if (!parent.owner) {
+        return child_owner.visible_pid();
+    }
+    if (parent.owner->pid_ns == child_owner.pid_ns) {
+        return child_owner.visible_pid();
+    }
+    if (!parent.owner->pid_ns) {
+        return child_owner.pid;
+    }
+    return child_owner.visible_pid();
+}
+
 bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
     if (pid == -1) {
         return true;
@@ -41,7 +54,7 @@ bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
     if (pid < 0) {
         return candidate.pgid == static_cast<u32>(-static_cast<i64>(pid));
     }
-    return candidate.owner->visible_pid() == static_cast<u32>(pid);
+    return pid_in_parent_namespace(parent, *candidate.owner) == static_cast<u32>(pid);
 }
 
 bool consume_status(Process& child, WaitOptions options, i32& status, Task*& retired) {
@@ -83,7 +96,7 @@ i64 collect_locked(Process& parent, WaitOptions options, i32& status, Task*& ret
         found = true;
         const auto consumed = consume_status(child, options, status, retired);
         if (consumed) {
-            return child.owner->visible_pid();
+            return pid_in_parent_namespace(parent, *child.owner);
         }
     }
     return found ? 0 : MINIOS_SCHED_JOB_ECHILD_CODE;
@@ -433,6 +446,9 @@ u32 parent_id() {
         return MINIOS_SCHED_JOB_INIT_PID;
     }
     if (process.parent) {
+        if (process.parent->owner->pid_ns != process.owner->pid_ns) {
+            return 0;
+        }
         return process.parent->owner->visible_pid();
     }
     return process.owner->visible_ppid();

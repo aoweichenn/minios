@@ -8,6 +8,7 @@
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
+#include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_lock.hpp>
@@ -130,6 +131,7 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG = 0x20000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
@@ -2012,24 +2014,7 @@ i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
     return 0;
 }
 
-i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
-    if (!task.process) {
-        return MINIOS_PROC_LINUX_EPERM_CODE;
-    }
-    if (nstype != 0 && nstype != MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (fd < 0) {
-        return MINIOS_PROC_LINUX_EBADF_CODE;
-    }
-    const auto file = detail::lookup(static_cast<u64>(fd));
-    if (!file || !file->inode) {
-        return MINIOS_PROC_LINUX_EBADF_CODE;
-    }
-    proc::userns::UserNamespace* target = nullptr;
-    if (!fs::proc_user_namespace_from_file(*file, target)) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
+i64 setns_user_namespace(sched::Task& task, proc::userns::UserNamespace* target) {
     auto& process = *task.process;
     if (target == process.user_ns) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2052,15 +2037,93 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     return 0;
 }
 
+i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
+    if (!target) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& process = *task.process;
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto* const active = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
+    if (target->level < active->level) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto* cursor = target;
+    while (cursor && cursor->level > active->level) {
+        cursor = cursor->parent;
+    }
+    if (cursor != active) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    proc::container::get_pid_ns(target);
+    proc::container::put_pid_ns(process.child_pid_ns);
+    process.child_pid_ns = target;
+    return 0;
+}
+
+i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    constexpr u64 MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS =
+        MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
+    if ((nstype & ~MINIOS_PROC_LINUX_SETNS_KNOWN_FLAGS) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (fd < 0) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto file = detail::lookup(static_cast<u64>(fd));
+    if (!file || !file->inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    proc::userns::UserNamespace* user_target = nullptr;
+    proc::PidNamespace* pid_target = nullptr;
+    const auto is_user = fs::proc_user_namespace_from_file(*file, user_target);
+    const auto is_pid = fs::proc_pid_namespace_from_file(*file, pid_target);
+    if (nstype == MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) {
+        if (!is_user) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return setns_user_namespace(task, user_target);
+    }
+    if (nstype == MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) {
+        if (!is_pid) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return setns_pid_namespace(task, pid_target);
+    }
+    if (nstype == 0) {
+        if (is_user) {
+            return setns_user_namespace(task, user_target);
+        }
+        if (is_pid) {
+            return setns_pid_namespace(task, pid_target);
+        }
+    }
+    return MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
 i64 unshare_call(sched::Task& task, u64 flags) {
-    if (!flags || (flags & ~MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG)) {
+    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
+        MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
+    if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     auto& process = *task.process;
-    if (process.user_ns) {
+    if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto create_user = (flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0;
+    const auto create_pid = (flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0;
+    if (create_user && process.user_ns) {
         u32 mapped = 0;
         if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
                                  mapped)) {
@@ -2071,19 +2134,48 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
-    const auto can_setfcap = (process.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
-    auto* const ns = userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
-    if (!ns) {
-        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    if (create_pid) {
+        if (task.pid_ns) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        const auto allowed =
+            proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
     }
-    userns::put(process.user_ns);
-    process.user_ns = ns;
-    process.securebits = 0;
-    process.cap_inheritable = 0;
-    process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_ambient = 0;
-    process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    proc::userns::UserNamespace* created_user = nullptr;
+    if (create_user) {
+        const auto can_setfcap = (process.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
+        created_user = userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
+        if (!created_user) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
+    proc::PidNamespace* created_pid = nullptr;
+    if (create_pid) {
+        created_pid = proc::container::create_pid_ns("pid", proc::container::root_pid_namespace());
+        if (!created_pid) {
+            if (created_user) {
+                userns::put(created_user);
+            }
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
+    if (created_user) {
+        userns::put(process.user_ns);
+        process.user_ns = created_user;
+        process.securebits = 0;
+        process.cap_inheritable = 0;
+        process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        process.cap_ambient = 0;
+        process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    }
+    if (created_pid) {
+        proc::container::put_pid_ns(process.child_pid_ns);
+        process.child_pid_ns = created_pid;
+    }
     return 0;
 }
 

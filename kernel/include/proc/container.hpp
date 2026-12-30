@@ -24,12 +24,16 @@ struct NetworkNamespace {
     lib::Atomic<u64> bad_checksum{0};
 };
 
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID = 4026531836ULL;
+
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
     NetworkNamespace network;
     lib::Atomic<u32> refs{1};
     char name[32]{};
     PidNamespace* parent = nullptr;
+    u64 id = 0;
+    u32 level = 0;
     lib::Atomic<u32> next_pid{1};  // First task inside namespace gets PID 1!
     lib::Atomic<u32> task_count{0};
 };
@@ -89,7 +93,9 @@ private:
 // Initialize root PID/Mount namespaces and root Cgroup v2
 void init();
 
-PidNamespace* create_pid_ns(const char* name);
+PidNamespace* root_pid_namespace();
+PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
+void get_pid_ns(PidNamespace* ns);
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);

@@ -117,6 +117,7 @@ enum class FileError : i32 {
     MINIOS_FS_ERROR_NOT_EMPTY_CODE = -39,
     MINIOS_FS_ERROR_LOOP_CODE = -40,
     MINIOS_FS_ERROR_NO_DATA_CODE = -61,
+    MINIOS_FS_ERROR_OVERFLOW_CODE = -75,
     MINIOS_FS_ERROR_UNSUPPORTED_CODE = -95,
 };
 
@@ -224,6 +225,8 @@ struct FileOps {
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
+    // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
+    proc::userns::UserNamespace* user_ns = nullptr;
     bool private_mount = false;  // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
     bool mount_release = false;  // 最后一个挂载引用消失时回收独立挂载的文件树。
     lib::Atomic<u32> mount_refs{0};
@@ -605,7 +608,7 @@ DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);
 
 // Built-in filesystem factories
-Superblock* create_tmpfs();
+Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr);
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。
 constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
 // 最后一个挂载命名空间持有者关闭文件后调用。回收全部私有名字、缓存和文件数据。

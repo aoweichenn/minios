@@ -253,6 +253,157 @@ bool encode_posix_acl(const detail::PosixAcl& acl, u8* out, usize capacity, usiz
     return true;
 }
 
+const proc::userns::UserNamespace* credentials_user_namespace(const Credentials& credentials) {
+    return credentials.process ? credentials.process->user_ns : nullptr;
+}
+
+const proc::userns::UserNamespace* inode_user_namespace(const Inode& inode) {
+    return inode.sb ? inode.sb->user_ns : nullptr;
+}
+
+bool map_acl_ids_to_kernel(detail::PosixAcl& acl, const Credentials& credentials, const Inode& inode) {
+    using namespace detail;
+    const auto* const caller_ns = credentials_user_namespace(credentials);
+    const auto* const fs_ns = inode_user_namespace(inode);
+    for (usize i = 0; i < acl.count; ++i) {
+        auto& entry = acl.entries[i];
+        if (entry.tag != MINIOS_FS_POSIX_ACL_TAG_USER && entry.tag != MINIOS_FS_POSIX_ACL_TAG_GROUP) {
+            continue;
+        }
+        const auto kind = entry.tag == MINIOS_FS_POSIX_ACL_TAG_USER
+                              ? proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND
+                              : proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND;
+        u32 global = 0;
+        u32 in_fs = 0;
+        if (!proc::userns::to_kernel(caller_ns, entry.id, kind, global)) {
+            return false;
+        }
+        if (!proc::userns::from_kernel(fs_ns, global, kind, in_fs)) {
+            return false;
+        }
+        entry.id = global;
+    }
+    return true;
+}
+
+bool map_acl_ids_to_caller(detail::PosixAcl& acl, const Credentials& credentials) {
+    using namespace detail;
+    const auto* const caller_ns = credentials_user_namespace(credentials);
+    for (usize i = 0; i < acl.count; ++i) {
+        auto& entry = acl.entries[i];
+        if (entry.tag != MINIOS_FS_POSIX_ACL_TAG_USER && entry.tag != MINIOS_FS_POSIX_ACL_TAG_GROUP) {
+            continue;
+        }
+        const auto kind = entry.tag == MINIOS_FS_POSIX_ACL_TAG_USER
+                              ? proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND
+                              : proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND;
+        u32 visible = 0;
+        entry.id = proc::userns::from_kernel(caller_ns, entry.id, kind, visible) ? visible : UINT32_MAX;
+    }
+    return true;
+}
+
+bool encode_file_capabilities(const detail::FileCapabilities& capabilities, u32 revision, u32 root_id, u8* out,
+                              usize capacity, usize& length) {
+    using namespace detail;
+    usize needed = MINIOS_FS_FILECAP_V1_BYTES;
+    if (revision == MINIOS_FS_FILECAP_REVISION_2) {
+        needed = MINIOS_FS_FILECAP_V2_BYTES;
+    } else if (revision == MINIOS_FS_FILECAP_REVISION_3) {
+        needed = MINIOS_FS_FILECAP_V3_BYTES;
+    } else if (revision != MINIOS_FS_FILECAP_REVISION_1) {
+        return false;
+    }
+    if (!out || capacity < needed) {
+        return false;
+    }
+    memset(out, 0, needed);
+    const auto magic = revision | (capabilities.effective ? MINIOS_FS_FILECAP_EFFECTIVE_FLAG : 0U);
+    xattr_store_u32(out, magic);
+    xattr_store_u32(out + 4, static_cast<u32>(capabilities.permitted));
+    xattr_store_u32(out + 8, static_cast<u32>(capabilities.inheritable));
+    if (revision != MINIOS_FS_FILECAP_REVISION_1) {
+        xattr_store_u32(out + 12, static_cast<u32>(capabilities.permitted >> 32));
+        xattr_store_u32(out + 16, static_cast<u32>(capabilities.inheritable >> 32));
+    }
+    if (revision == MINIOS_FS_FILECAP_REVISION_3) {
+        xattr_store_u32(out + 20, root_id);
+    }
+    length = needed;
+    return true;
+}
+
+i64 prepare_file_capabilities_for_storage(const Inode& inode, const Credentials& credentials,
+                                          const detail::FileCapabilities& capabilities, u8* out, usize capacity,
+                                          usize& length) {
+    using namespace detail;
+    const auto invalid = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    if (capabilities.revision == MINIOS_FS_FILECAP_REVISION_1) {
+        return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_1, 0, out, capacity, length) ? 0
+                                                                                                              : invalid;
+    }
+    const auto* const fs_ns = inode_user_namespace(inode);
+    const auto* const caller_ns = credentials_user_namespace(credentials);
+    if (capabilities.revision == MINIOS_FS_FILECAP_REVISION_2) {
+        const auto allowed =
+            !credentials.process ||
+            proc::userns::capable(*credentials.process, fs_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP);
+        if (allowed) {
+            return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_2, 0, out, capacity, length)
+                       ? 0
+                       : invalid;
+        }
+    }
+    const auto raw_root = capabilities.revision == MINIOS_FS_FILECAP_REVISION_3 ? capabilities.root_id : 0;
+    u32 root_global = 0;
+    u32 fs_root = 0;
+    if (!proc::userns::to_kernel(caller_ns, raw_root, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                 root_global)) {
+        return invalid;
+    }
+    if (!proc::userns::from_kernel(fs_ns, root_global, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                   fs_root)) {
+        return invalid;
+    }
+    return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_3, fs_root, out, capacity, length)
+               ? 0
+               : invalid;
+}
+
+i64 format_user_file_capabilities(const Inode& inode, const Credentials& credentials,
+                                  const detail::FileCapabilities& capabilities, u8* out, usize capacity,
+                                  usize& length) {
+    using namespace detail;
+    const auto invalid = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    if (capabilities.revision == MINIOS_FS_FILECAP_REVISION_1) {
+        return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_1, 0, out, capacity, length) ? 0
+                                                                                                              : invalid;
+    }
+    const auto* const fs_ns = inode_user_namespace(inode);
+    const auto* const caller_ns = credentials_user_namespace(credentials);
+    const auto raw_root = capabilities.revision == MINIOS_FS_FILECAP_REVISION_3 ? capabilities.root_id : 0;
+    u32 root_global = 0;
+    if (!proc::userns::to_kernel(fs_ns, raw_root, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                 root_global)) {
+        return invalid;
+    }
+    u32 mapped = 0;
+    if (proc::userns::from_kernel(caller_ns, root_global, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                  mapped) &&
+        mapped != 0) {
+        return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_3, mapped, out, capacity, length)
+                   ? 0
+                   : invalid;
+    }
+    u32 current_root = 0;
+    if (proc::userns::to_kernel(caller_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, current_root) &&
+        root_global == current_root) {
+        return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_2, 0, out, capacity, length) ? 0
+                                                                                                              : invalid;
+    }
+    return static_cast<i64>(FileError::MINIOS_FS_ERROR_OVERFLOW_CODE);
+}
+
 bool posix_acl_is_equivalent(const detail::PosixAcl& acl) {
     using namespace detail;
     for (usize i = 0; i < acl.count; ++i) {
@@ -528,6 +679,7 @@ bool parse_file_capabilities(const u8* data, usize length, detail::FileCapabilit
     }
     out.present = true;
     out.effective = flags != 0;
+    out.revision = revision;
     out.permitted = permitted;
     out.inheritable = inheritable;
     return true;
@@ -1042,6 +1194,53 @@ i64 get_xattr(Inode& inode, const char* name, void* out, usize capacity) {
     if (!entry) {
         return static_cast<i64>(MINIOS_FS_ERROR_NO_DATA_CODE);
     }
+    if (xattr_is_capability(name)) {
+        detail::FileCapabilities capabilities;
+        if (!parse_file_capabilities(entry->value, entry->value_len, capabilities)) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        u8 encoded[detail::MINIOS_FS_FILECAP_V3_BYTES]{};
+        usize encoded_length = 0;
+        const auto formatted =
+            format_user_file_capabilities(inode, credentials, capabilities, encoded, sizeof(encoded), encoded_length);
+        if (formatted < 0) {
+            return formatted;
+        }
+        if (!capacity) {
+            return static_cast<i64>(encoded_length);
+        }
+        if (capacity < encoded_length) {
+            return static_cast<i64>(MINIOS_FS_ERROR_RANGE_CODE);
+        }
+        if (!out) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        memcpy(out, encoded, encoded_length);
+        return static_cast<i64>(encoded_length);
+    }
+    if (xattr_is_acl_access(name) || xattr_is_acl_default(name)) {
+        detail::PosixAcl acl;
+        if (!parse_posix_acl(entry->value, entry->value_len, acl)) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        (void)map_acl_ids_to_caller(acl, credentials);
+        u8 encoded[detail::MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES]{};
+        usize encoded_length = 0;
+        if (!encode_posix_acl(acl, encoded, sizeof(encoded), encoded_length)) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        if (!capacity) {
+            return static_cast<i64>(encoded_length);
+        }
+        if (capacity < encoded_length) {
+            return static_cast<i64>(MINIOS_FS_ERROR_RANGE_CODE);
+        }
+        if (!out) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        memcpy(out, encoded, encoded_length);
+        return static_cast<i64>(encoded_length);
+    }
     if (!capacity) {
         return entry->value_len;
     }
@@ -1141,15 +1340,29 @@ i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32
         if (!parse_posix_acl(static_cast<const u8*>(value), size, parsed_acl)) {
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
+        if (!map_acl_ids_to_kernel(parsed_acl, credentials, *inode)) {
+            return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
     }
     if (acl_default && inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return static_cast<i64>(MINIOS_FS_ERROR_ACCESS_CODE);
     }
+    u8 stored_capability[detail::MINIOS_FS_FILECAP_V3_BYTES]{};
+    usize stored_capability_length = 0;
+    const auto* stored_value = static_cast<const u8*>(value);
+    auto stored_size = size;
     if (xattr_is_capability(name)) {
         detail::FileCapabilities capabilities;
         if (!parse_file_capabilities(static_cast<const u8*>(value), size, capabilities)) {
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
+        const auto prepared = prepare_file_capabilities_for_storage(
+            *inode, credentials, capabilities, stored_capability, sizeof(stored_capability), stored_capability_length);
+        if (prepared < 0) {
+            return prepared;
+        }
+        stored_value = stored_capability;
+        stored_size = stored_capability_length;
     }
     sync::IrqLockGuard guard(inode->xattr_lock);
     const auto* const existing = find_xattr_entry(inode->xattrs, name);
@@ -1201,7 +1414,7 @@ i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32
         inode_touch_change(inode);
         return 0;
     }
-    if (!xattr_set_put(*candidate, name, static_cast<const u8*>(value), size)) {
+    if (!xattr_set_put(*candidate, name, stored_value, stored_size)) {
         delete candidate;
         return static_cast<i64>(MINIOS_FS_ERROR_ARGUMENT_TOO_LONG_CODE);
     }
@@ -2148,6 +2361,8 @@ void release_private_tree(Superblock* sb) {
         }
         delete entry;
     }
+    proc::userns::put(sb->user_ns);
+    sb->user_ns = nullptr;
     delete sb;
 }
 
@@ -3290,7 +3505,9 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
         }
         prepare_new_mount_propagation(parent, shared, peer_group, master_group, unbindable);
     }
-    auto* const sb = create_tmpfs();
+    auto* const current_task = sched::current();
+    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
+    auto* const sb = create_tmpfs(owner);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }

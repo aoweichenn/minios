@@ -1295,6 +1295,12 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_NET_BIND_SERVICE = 1U << 10;
 constexpr uint32_t MINIOS_LAB_FS_CAP_NET_BIND_SERVICE_INDEX = 10;
 constexpr uint32_t MINIOS_LAB_FS_CAP_EFFECTIVE_MAGIC = 0x03000001U;
 constexpr uint32_t MINIOS_LAB_FS_CAP_PLAIN_MAGIC = 0x03000000U;
+constexpr uint32_t MINIOS_LAB_FS_CAP_V2_EFFECTIVE_MAGIC = 0x02000001U;
+constexpr char MINIOS_LAB_FS_USERNS_FS_DIR[] = "/tmp/abi/userns-fs";
+constexpr char MINIOS_LAB_FS_USERNS_FS_SECRET[] = "/tmp/abi/userns-fs/secret";
+constexpr char MINIOS_LAB_FS_USERNS_FS_EXEC[] = "/tmp/abi/userns-fs/userns-exec";
+constexpr char MINIOS_LAB_FS_USERNS_FS_ACL[] = "/tmp/abi/userns-fs/acl-target";
+constexpr char MINIOS_LAB_FS_USERNS_FS_SECRET_TEXT[] = "userns-secret";
 
 struct LabFileCapData {
     uint32_t magic_etc;
@@ -1463,6 +1469,34 @@ int32_t filecaps_child(int32_t argc, char** argv) {
             return 33;
         }
         return 0;
+    }
+    if (!strcmp(mode, "userns-cap") || !strcmp(mode, "userns-nocap")) {
+        LabCapData caps[2]{};
+        if (!get_capabilities(caps)) {
+            return 35;
+        }
+        const auto effective = (caps[0].effective & MINIOS_LAB_FS_CAP_DAC_OVERRIDE) != 0;
+        if (!strcmp(mode, "userns-cap")) {
+            if (!effective) {
+                return 36;
+            }
+            const auto fd = open(MINIOS_LAB_FS_USERNS_FS_SECRET, O_RDONLY);
+            if (fd < 0) {
+                return 37;
+            }
+            const auto ok = read_text(fd, MINIOS_LAB_FS_USERNS_FS_SECRET_TEXT);
+            close(fd);
+            return ok ? 0 : 38;
+        }
+        if (effective) {
+            return 39;
+        }
+        const auto fd = open(MINIOS_LAB_FS_USERNS_FS_SECRET, O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            return 40;
+        }
+        return errno == EACCES ? 0 : 41;
     }
     return 34;
 }
@@ -9969,6 +10003,240 @@ int32_t run_userns_combined_unshare() {
     return result;
 }
 
+int32_t run_userns_fs_exec(uint32_t uid, const char* mode) {
+    const auto child = fork();
+    if (child < 0) {
+        return -1;
+    }
+    if (!child) {
+        if (setgroups(0, nullptr) != 0) {
+            _exit(1);
+        }
+        if (setresgid(uid, uid, uid) != 0) {
+            _exit(2);
+        }
+        if (setresuid(uid, uid, uid) != 0) {
+            _exit(3);
+        }
+        const char* const args[] = {MINIOS_LAB_FS_USERNS_FS_EXEC, "filecapschild", mode, nullptr};
+        const char* const env[] = {nullptr};
+        execve(MINIOS_LAB_FS_USERNS_FS_EXEC, const_cast<char* const*>(args), const_cast<char* const*>(env));
+        _exit(4);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return -2;
+    }
+    if (!WIFEXITED(status)) {
+        return -3;
+    }
+    return WEXITSTATUS(status);
+}
+
+int32_t userns_fs_child(int ready_fd, int go_fd) {
+    constexpr char MINIOS_LAB_FS_USERNS_FS_ACL_NAME[] = "system.posix_acl_access";
+    constexpr char MINIOS_LAB_FS_USERNS_FS_CAP_NAME[] = "security.capability";
+    constexpr uint16_t MINIOS_LAB_FS_USERNS_FS_ACL_USER_OBJ = 0x01;
+    constexpr uint16_t MINIOS_LAB_FS_USERNS_FS_ACL_USER = 0x02;
+    constexpr uint16_t MINIOS_LAB_FS_USERNS_FS_ACL_GROUP_OBJ = 0x04;
+    constexpr uint16_t MINIOS_LAB_FS_USERNS_FS_ACL_MASK = 0x10;
+    constexpr uint16_t MINIOS_LAB_FS_USERNS_FS_ACL_OTHER = 0x20;
+    constexpr uint32_t MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL = 0xFFFFFFFFU;
+    constexpr uint32_t MINIOS_LAB_FS_USERNS_FS_ROOT_GID = 0;
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
+        return 1;
+    }
+    if (!pipe_write_byte(ready_fd)) {
+        return 2;
+    }
+    if (!pipe_read_byte(go_fd)) {
+        return 3;
+    }
+    if (setresgid(MINIOS_LAB_FS_USERNS_FS_ROOT_GID, MINIOS_LAB_FS_USERNS_FS_ROOT_GID,
+                  MINIOS_LAB_FS_USERNS_FS_ROOT_GID) != 0) {
+        return 4;
+    }
+    if (setresuid(0, 0, 0) != 0) {
+        return 5;
+    }
+    if (getuid() != 0 || getgid() != 0) {
+        return 6;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_USERNS_FS_DIR, "tmpfs", 0, "") != 0) {
+        return 7;
+    }
+    auto fd = open(MINIOS_LAB_FS_USERNS_FS_SECRET, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0 || !write_text(fd, MINIOS_LAB_FS_USERNS_FS_SECRET_TEXT)) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 8;
+    }
+    close(fd);
+    if (!copy_file_with_mode("/musl", MINIOS_LAB_FS_USERNS_FS_EXEC, 0755)) {
+        return 9;
+    }
+    fd = open(MINIOS_LAB_FS_USERNS_FS_ACL, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 10;
+    }
+    close(fd);
+    const LabAclEntry acl[] = {{MINIOS_LAB_FS_USERNS_FS_ACL_USER_OBJ, 6, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                               {MINIOS_LAB_FS_USERNS_FS_ACL_USER, 4, 2},
+                               {MINIOS_LAB_FS_USERNS_FS_ACL_GROUP_OBJ, 0, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                               {MINIOS_LAB_FS_USERNS_FS_ACL_MASK, 4, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                               {MINIOS_LAB_FS_USERNS_FS_ACL_OTHER, 0, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL}};
+    uint8_t acl_buffer[128]{};
+    size_t acl_length = 0;
+    encode_acl(acl, sizeof(acl) / sizeof(acl[0]), acl_buffer, acl_length);
+    if (setxattr(MINIOS_LAB_FS_USERNS_FS_ACL, MINIOS_LAB_FS_USERNS_FS_ACL_NAME, acl_buffer, acl_length, 0) != 0) {
+        return 11;
+    }
+    uint8_t acl_read[128]{};
+    if (getxattr(MINIOS_LAB_FS_USERNS_FS_ACL, MINIOS_LAB_FS_USERNS_FS_ACL_NAME, acl_read, sizeof(acl_read)) !=
+            static_cast<ssize_t>(acl_length) ||
+        memcmp(acl_read, acl_buffer, acl_length) != 0) {
+        return 12;
+    }
+    const LabAclEntry unmapped_acl[] = {{MINIOS_LAB_FS_USERNS_FS_ACL_USER_OBJ, 6, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                                        {MINIOS_LAB_FS_USERNS_FS_ACL_USER, 4, 3},
+                                        {MINIOS_LAB_FS_USERNS_FS_ACL_GROUP_OBJ, 0, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                                        {MINIOS_LAB_FS_USERNS_FS_ACL_MASK, 4, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL},
+                                        {MINIOS_LAB_FS_USERNS_FS_ACL_OTHER, 0, MINIOS_LAB_FS_USERNS_FS_ACL_SPECIAL}};
+    encode_acl(unmapped_acl, sizeof(unmapped_acl) / sizeof(unmapped_acl[0]), acl_buffer, acl_length);
+    if (setxattr(MINIOS_LAB_FS_USERNS_FS_ACL, MINIOS_LAB_FS_USERNS_FS_ACL_NAME, acl_buffer, acl_length, 0) != -1 ||
+        errno != EINVAL) {
+        return 13;
+    }
+    const auto acl_worker = fork();
+    if (acl_worker < 0) {
+        return 14;
+    }
+    if (!acl_worker) {
+        if (setgroups(0, nullptr) != 0) {
+            _exit(1);
+        }
+        if (setresgid(2, 2, 2) != 0) {
+            _exit(2);
+        }
+        if (setresuid(2, 2, 2) != 0) {
+            _exit(3);
+        }
+        const auto readable = open(MINIOS_LAB_FS_USERNS_FS_ACL, O_RDONLY);
+        if (readable < 0) {
+            _exit(4);
+        }
+        close(readable);
+        const auto writable = open(MINIOS_LAB_FS_USERNS_FS_ACL, O_WRONLY);
+        if (writable >= 0) {
+            close(writable);
+            _exit(5);
+        }
+        _exit(errno == EACCES ? 0 : 6);
+    }
+    int32_t status = 0;
+    if (waitpid(acl_worker, &status, 0) != acl_worker) {
+        return 15;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 15;
+    }
+    LabFileCapData capability{};
+    capability.magic_etc = MINIOS_LAB_FS_CAP_V2_EFFECTIVE_MAGIC;
+    capability.permitted_low = MINIOS_LAB_FS_CAP_DAC_OVERRIDE;
+    if (setxattr(MINIOS_LAB_FS_USERNS_FS_EXEC, MINIOS_LAB_FS_USERNS_FS_CAP_NAME, &capability, 20, 0) != 0) {
+        return 16;
+    }
+    uint8_t capability_read[32]{};
+    const auto capability_length = getxattr(MINIOS_LAB_FS_USERNS_FS_EXEC, MINIOS_LAB_FS_USERNS_FS_CAP_NAME,
+                                            capability_read, sizeof(capability_read));
+    if (capability_length != 20) {
+        return 17;
+    }
+    uint32_t capability_magic = 0;
+    uint32_t capability_permitted = 0;
+    memcpy(&capability_magic, capability_read, sizeof(capability_magic));
+    memcpy(&capability_permitted, capability_read + 4, sizeof(capability_permitted));
+    if (capability_magic != MINIOS_LAB_FS_CAP_V2_EFFECTIVE_MAGIC ||
+        (capability_permitted & MINIOS_LAB_FS_CAP_DAC_OVERRIDE) == 0) {
+        return 18;
+    }
+    const auto exec_result = run_userns_fs_exec(2, "userns-cap");
+    if (exec_result != 0) {
+        return 100 + exec_result;
+    }
+    capability.magic_etc = MINIOS_LAB_FS_CAP_EFFECTIVE_MAGIC;
+    capability.root_id = 2;
+    if (setxattr(MINIOS_LAB_FS_USERNS_FS_EXEC, MINIOS_LAB_FS_USERNS_FS_CAP_NAME, &capability, sizeof(capability), 0) !=
+        0) {
+        return 19;
+    }
+    memset(capability_read, 0, sizeof(capability_read));
+    const auto v3_length = getxattr(MINIOS_LAB_FS_USERNS_FS_EXEC, MINIOS_LAB_FS_USERNS_FS_CAP_NAME, capability_read,
+                                    sizeof(capability_read));
+    if (v3_length != 24) {
+        return 20;
+    }
+    uint32_t root_id = 0;
+    memcpy(&root_id, capability_read + 20, sizeof(root_id));
+    if (root_id != 2) {
+        return 21;
+    }
+    const auto no_cap_result = run_userns_fs_exec(2, "userns-nocap");
+    if (no_cap_result != 0) {
+        return 120 + no_cap_result;
+    }
+    return 0;
+}
+
+int32_t run_userns_fs_semantics() {
+    (void)mkdir(MINIOS_LAB_FS_USERNS_FS_DIR, 0755);
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 2;
+    }
+    if (!child) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(userns_fs_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    int32_t result = 0;
+    if (!pipe_read_byte(ready[0])) {
+        result = 3;
+    }
+    if (!result) {
+        char uid_path[64]{};
+        char gid_path[64]{};
+        if (!format_pid_subpath(uid_path, sizeof(uid_path), static_cast<uint32_t>(child), "/uid_map")) {
+            result = 4;
+        } else if (!format_pid_subpath(gid_path, sizeof(gid_path), static_cast<uint32_t>(child), "/gid_map")) {
+            result = 4;
+        } else if (!write_text_to_path(uid_path, "0 1000 1\n2 1001 1\n")) {
+            result = 5;
+        } else if (!write_text_to_path(gid_path, "0 1000 1\n2 1001 1\n")) {
+            result = 6;
+        }
+    }
+    (void)pipe_write_byte(go[1]);
+    close(ready[0]);
+    close(go[1]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        result = result ? result : 7;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result = result ? result : (WIFEXITED(status) ? 100 + WEXITSTATUS(status) : 8);
+    }
+    (void)rmdir(MINIOS_LAB_FS_USERNS_FS_DIR);
+    return result;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -10223,6 +10491,12 @@ int32_t userns() {
         const auto combined_unshare_result = run_userns_combined_unshare();
         if (combined_unshare_result) {
             result = 1800 + combined_unshare_result;
+        }
+    }
+    if (!result) {
+        const auto fs_semantics_result = run_userns_fs_semantics();
+        if (fs_semantics_result) {
+            result = 2000 + fs_semantics_result;
         }
     }
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);

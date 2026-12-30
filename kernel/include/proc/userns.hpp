@@ -76,5 +76,7 @@ i64 write_setgroups(UserNamespace* target, const sched::Process& writer, const c
 // 当前进程凭据是否在 target 所代表的命名空间内拥有 capability。
 bool capable(const sched::Process& process, const UserNamespace* target, u64 capability);
 bool setgroups_allowed(const UserNamespace* ns);
+// ancestor 为空表示初始用户命名空间，它是所有命名空间的祖先。
+bool in_userns(const UserNamespace* ancestor, const UserNamespace* descendant);
 
 }  // namespace proc::userns

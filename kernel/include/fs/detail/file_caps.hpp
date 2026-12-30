@@ -18,6 +18,7 @@ constexpr usize MINIOS_FS_FILECAP_V3_BYTES = 24;
 struct FileCapabilities {
     bool present = false;
     bool effective = false;
+    u32 revision = 0;
     u64 permitted = 0;
     u64 inheritable = 0;
     u32 root_id = 0;

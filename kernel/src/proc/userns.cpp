@@ -481,6 +481,21 @@ i64 write_setgroups(UserNamespace* target, const sched::Process& writer, const c
     return 0;
 }
 
+bool in_userns(const UserNamespace* ancestor, const UserNamespace* descendant) {
+    if (!ancestor) {
+        return true;
+    }
+    if (!descendant) {
+        return false;
+    }
+    for (auto* cursor = descendant; cursor; cursor = cursor->parent) {
+        if (cursor == ancestor) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool capable(const sched::Process& process, const UserNamespace* target, u64 capability) {
     const auto* const current_ns = process.user_ns;
     if (is_root(target)) {

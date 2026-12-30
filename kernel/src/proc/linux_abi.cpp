@@ -1795,8 +1795,12 @@ void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_eu
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return;
     }
-    const auto old_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
-    const auto new_nonroot = process.uid != 0 && process.euid != 0 && process.suid != 0;
+    u32 root_uid = 0;
+    if (!userns::to_kernel(process.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
+        return;
+    }
+    const auto old_root = old_uid == root_uid || old_euid == root_uid || old_suid == root_uid;
+    const auto new_nonroot = process.uid != root_uid && process.euid != root_uid && process.suid != root_uid;
     if (old_root && new_nonroot) {
         if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) == 0) {
             process.cap_permitted = 0;
@@ -1804,10 +1808,10 @@ void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_eu
         }
         process.cap_ambient = 0;
     }
-    if (old_euid == 0 && process.euid != 0) {
+    if (old_euid == root_uid && process.euid != root_uid) {
         process.cap_effective = 0;
     }
-    if (old_euid != 0 && process.euid == 0) {
+    if (old_euid != root_uid && process.euid == root_uid) {
         process.cap_effective = process.cap_permitted;
     }
 }
@@ -2168,9 +2172,13 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return result;
     }
-    if (old_fsuid == 0 && id != 0) {
+    u32 root_uid = 0;
+    if (!userns::to_kernel(process.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
+        return result;
+    }
+    if (old_fsuid == root_uid && id != root_uid) {
         process.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
-    } else if (old_fsuid != 0 && id == 0) {
+    } else if (old_fsuid != root_uid && id == root_uid) {
         process.cap_effective |= process.cap_permitted & sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     }
     return result;

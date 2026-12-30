@@ -12,6 +12,7 @@
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
 #include <proc/linux_abi.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 
@@ -255,6 +256,7 @@ struct ExecFileIdentity {
     u32 gid = 0;
     u32 mode = 0;
     bool nosuid = false;
+    bool file_caps_allowed = false;
 };
 
 i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabilities* capabilities = nullptr,
@@ -281,6 +283,25 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
         identity->gid = file->inode->gid;
         identity->mode = file->inode->mode;
         identity->nosuid = fs::mount_nosuid(*file->inode);
+        if (capabilities) {
+            const auto* const fs_ns = file->inode->sb ? file->inode->sb->user_ns : nullptr;
+            const auto* const current_task = sched::current();
+            const auto* const process = current_task ? current_task->process : nullptr;
+            const auto* const current_ns = process ? process->user_ns : nullptr;
+            bool allowed = proc::userns::in_userns(fs_ns, current_ns);
+            if (allowed) {
+                const auto raw_root =
+                    capabilities->revision == fs::detail::MINIOS_FS_FILECAP_REVISION_3 ? capabilities->root_id : 0;
+                u32 root_global = 0;
+                u32 current_root = 0;
+                allowed = proc::userns::to_kernel(
+                              fs_ns, raw_root, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_global) &&
+                          proc::userns::to_kernel(current_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
+                                                  current_root) &&
+                          root_global == current_root;
+            }
+            identity->file_caps_allowed = allowed;
+        }
     }
     const auto size = fs::file_size(*file->inode);
     if (!size || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
@@ -330,7 +351,7 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     if (setgid) {
         process.egid = identity.gid;
     }
-    const bool has_fcap = capabilities.present && !identity.nosuid;
+    const bool has_fcap = capabilities.present && !identity.nosuid && identity.file_caps_allowed;
     auto effective = has_fcap && capabilities.effective;
     auto permitted = 0ULL;
     if (has_fcap) {
@@ -339,9 +360,12 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
         permitted = file_permitted | inherited;
     }
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NOROOT_MASK) == 0) {
-        const auto new_effective_root = process.euid == 0;
-        const auto new_real_root = process.uid == 0;
-        const auto setuid_root = has_fcap && old_uid != 0 && new_effective_root;
+        u32 root_uid = 0;
+        const auto has_root = proc::userns::to_kernel(process.user_ns, 0,
+                                                      proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid);
+        const auto new_effective_root = has_root && process.euid == root_uid;
+        const auto new_real_root = has_root && process.uid == root_uid;
+        const auto setuid_root = has_fcap && (!has_root || old_uid != root_uid) && new_effective_root;
         if (!setuid_root) {
             if (new_effective_root || new_real_root) {
                 permitted = process.cap_bounding | process.cap_inheritable;
@@ -362,8 +386,12 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     permitted |= process.cap_ambient;
     process.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    u32 exec_root_uid = 0;
+    const auto exec_has_root = proc::userns::to_kernel(
+        process.user_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, exec_root_uid);
+    const bool gained_or_effective = effective || (process.cap_permitted & ~process.cap_ambient) != 0;
     const bool secureexec = id_changed || process.euid != old_uid || process.egid != old_gid ||
-                            (process.uid != 0 && (effective || (process.cap_permitted & ~process.cap_ambient) != 0));
+                            ((!exec_has_root || process.uid != exec_root_uid) && gained_or_effective);
     const bool credentials_changed = process.euid != old_euid || process.egid != old_egid ||
                                      process.fsuid != old_fsuid || process.fsgid != old_fsgid;
     const bool caps_gained = (process.cap_permitted & ~old_permitted) != 0;

@@ -8,6 +8,9 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
+#include <proc/userns.hpp>
+#include <sched/process.hpp>
+#include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs {
@@ -681,7 +684,7 @@ abi::PublishResult replace_contents(File* source, File* destination, bool append
     return target->iops->replace(target, stage.get());
 }
 
-Superblock* create_tmpfs() {
+Superblock* create_tmpfs(proc::userns::UserNamespace* owner) {
     lib::ScopedOwner<Superblock> sb(new Superblock());
     lib::ScopedOwner<Dentry> root_d(new Dentry());
     if (!sb || !root_d) {
@@ -692,6 +695,15 @@ Superblock* create_tmpfs() {
     auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     if (!root_ino) {
         return nullptr;
+    }
+    const auto* const task = sched::current();
+    if (task && task->process) {
+        root_ino->uid = task->process->fsuid;
+        root_ino->gid = task->process->fsgid;
+    }
+    if (owner) {
+        proc::userns::get(owner);
+        sb->user_ns = owner;
     }
     strncpy(root_d->name, "/", sizeof(root_d->name) - 1);
     root_d->parent = root_d.get();

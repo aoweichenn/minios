@@ -4282,6 +4282,7 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWNET_FLAG = 0x40000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWUSER_FLAG = 0x10000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWTIME_FLAG = 0x00000080UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG = 0x02000000UL;
 constexpr int64_t MINIOS_LAB_FS_TIME_NS_PER_SECOND = 1000000000LL;
 constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_SECONDS = 1000000;
 constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS = 500000000;
@@ -4885,6 +4886,28 @@ bool valid_net_ns_link(const char* text) {
 bool valid_time_ns_link(const char* text) {
     constexpr char MINIOS_LAB_FS_PROC_NS_TIME_PREFIX[] = "time:[";
     return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_TIME_PREFIX);
+}
+
+bool valid_cgroup_ns_link(const char* text) {
+    constexpr char MINIOS_LAB_FS_PROC_NS_CGROUP_PREFIX[] = "cgroup:[";
+    return valid_ns_link(text, MINIOS_LAB_FS_PROC_NS_CGROUP_PREFIX);
+}
+
+bool cgroup_view_ok() {
+    const auto fd = open("/proc/self/cgroup", O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char buffer[256]{};
+    const auto count = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (count < 0) {
+        return false;
+    }
+    if (count == 0) {
+        return true;
+    }
+    return count >= 4 && memcmp(buffer, "0::/", 4) == 0;
 }
 
 bool read_clock_ns(clockid_t clock, int64_t& out) {
@@ -7772,6 +7795,160 @@ int32_t run_time_namespace_setns() {
     return 0;
 }
 
+int32_t cgroup_namespace_grandchild(const char* expected_link) {
+    char link[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", link, sizeof(link))) {
+        return 1;
+    }
+    if (strcmp(link, expected_link) != 0) {
+        return 2;
+    }
+    return cgroup_view_ok() ? 0 : 4;
+}
+
+int32_t cgroup_namespace_child() {
+    if (!directory_has_entry("/proc/self/ns", "cgroup") || !directory_has_entry("/proc/self", "cgroup")) {
+        return 1;
+    }
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", root_ns, sizeof(root_ns))) {
+        return 2;
+    }
+    if (!valid_cgroup_ns_link(root_ns)) {
+        return 3;
+    }
+    if (!cgroup_view_ok()) {
+        return 5;
+    }
+    const auto root_fd = open("/proc/self/ns/cgroup", O_RDONLY);
+    if (root_fd < 0) {
+        return 6;
+    }
+    const auto regular_fd = open(MINIOS_LAB_FS_USERNS_OWNED_PATH, O_RDONLY);
+    if (regular_fd < 0) {
+        close(root_fd);
+        return 7;
+    }
+    if (syscall(SYS_setns, regular_fd, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG) != -1 || errno != EINVAL) {
+        close(root_fd);
+        close(regular_fd);
+        return 8;
+    }
+    close(regular_fd);
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG) != 0) {
+        close(root_fd);
+        return 9;
+    }
+    char unshared_ns[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", unshared_ns, sizeof(unshared_ns))) {
+        close(root_fd);
+        return 10;
+    }
+    if (!valid_cgroup_ns_link(unshared_ns) || strcmp(unshared_ns, root_ns) == 0) {
+        close(root_fd);
+        return 11;
+    }
+    const auto unshared_fd = open("/proc/self/ns/cgroup", O_RDONLY);
+    if (unshared_fd < 0) {
+        close(root_fd);
+        return 12;
+    }
+    if (!cgroup_view_ok()) {
+        close(root_fd);
+        close(unshared_fd);
+        return 14;
+    }
+    const auto grandchild = fork();
+    if (grandchild < 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 15;
+    }
+    if (!grandchild) {
+        _exit(cgroup_namespace_grandchild(unshared_ns));
+    }
+    int32_t status = 0;
+    if (waitpid(grandchild, &status, 0) != grandchild) {
+        close(root_fd);
+        close(unshared_fd);
+        return 16;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 17;
+    }
+    if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG) != 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 18;
+    }
+    char restored_ns[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", restored_ns, sizeof(restored_ns))) {
+        close(root_fd);
+        close(unshared_fd);
+        return 19;
+    }
+    if (strcmp(restored_ns, root_ns) != 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 20;
+    }
+    if (syscall(SYS_setns, unshared_fd, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG) != 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 21;
+    }
+    if (!readlink_text("/proc/self/ns/cgroup", restored_ns, sizeof(restored_ns))) {
+        close(root_fd);
+        close(unshared_fd);
+        return 22;
+    }
+    if (strcmp(restored_ns, unshared_ns) != 0) {
+        close(root_fd);
+        close(unshared_fd);
+        return 23;
+    }
+    close(root_fd);
+    close(unshared_fd);
+    return 0;
+}
+
+int32_t run_cgroup_namespace_setns() {
+    char root_ns[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", root_ns, sizeof(root_ns))) {
+        return 1;
+    }
+    if (!valid_cgroup_ns_link(root_ns)) {
+        return 2;
+    }
+    if (!cgroup_view_ok()) {
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 5;
+    }
+    if (!child) {
+        _exit(cgroup_namespace_child());
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 100 + (WIFEXITED(status) ? WEXITSTATUS(status) : 100);
+    }
+    char after_ns[64]{};
+    if (!readlink_text("/proc/self/ns/cgroup", after_ns, sizeof(after_ns))) {
+        return 7;
+    }
+    if (strcmp(after_ns, root_ns) != 0) {
+        return 8;
+    }
+    return 0;
+}
+
 int32_t userns() {
     unlink(MINIOS_LAB_FS_USERNS_OWNED_PATH);
     unlink(MINIOS_LAB_FS_USERNS_OTHER_PATH);
@@ -7990,6 +8167,12 @@ int32_t userns() {
         const auto time_ns_result = run_time_namespace_setns();
         if (time_ns_result) {
             result = 1500 + time_ns_result;
+        }
+    }
+    if (!result) {
+        const auto cgroup_ns_result = run_cgroup_namespace_setns();
+        if (cgroup_ns_result) {
+            result = 1600 + cgroup_ns_result;
         }
     }
     if (!result) {

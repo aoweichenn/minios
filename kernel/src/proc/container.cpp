@@ -138,11 +138,13 @@ lib::Atomic<u64> g_next_net_namespace_id{MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIR
 lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_time_namespace_id{MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID};
+lib::Atomic<u64> g_next_cgroup_namespace_id{MINIOS_PROC_CONTAINER_CGROUP_NAMESPACE_FIRST_ID};
 NetworkNamespace g_root_net_ns{};
 UtsNamespace g_root_uts_ns{};
 TimeNamespace g_root_time_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
+CgroupNamespace g_root_cgroup_namespace{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
 
@@ -188,6 +190,10 @@ void init() {
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
+    strncpy(g_root_cgroup_namespace.name, "root", sizeof(g_root_cgroup_namespace.name) - 1);
+    g_root_cgroup_namespace.id = MINIOS_PROC_CONTAINER_ROOT_CGROUP_NAMESPACE_ID;
+    g_root_cgroup_namespace.user_ns = nullptr;
+    g_root_cgroup_namespace.root = &g_root_cgroup;
 
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
@@ -767,6 +773,10 @@ MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace
     return ns;
 }
 
+Cgroup* root_cgroup() {
+    return &g_root_cgroup;
+}
+
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
     auto* cg = new Cgroup();
     if (!cg) {
@@ -941,6 +951,10 @@ void inherit(sched::Task& child, const sched::Task* parent) {
         get_net_ns(parent->net_ns);
         child.net_ns = parent->net_ns;
     }
+    if (parent->cgroup_ns) {
+        get_cgroup_namespace(parent->cgroup_ns);
+        child.cgroup_ns = parent->cgroup_ns;
+    }
     if (child.leader) {
         if (parent->time_ns) {
             get_time_ns(parent->time_ns);
@@ -990,6 +1004,10 @@ void detach(sched::Task& task) {
         put_time_ns(task.time_for_children_ns);
         task.time_for_children_ns = nullptr;
     }
+    if (task.cgroup_ns) {
+        put_cgroup_namespace(task.cgroup_ns);
+        task.cgroup_ns = nullptr;
+    }
     if (task.cgroup) {
         {
             sync::IrqLockGuard guard(task.cgroup->lock);
@@ -1021,6 +1039,77 @@ void destroy_cgroup(Cgroup* group) {
     }
     // 组本身可能由父组付费。释放它可以递归销毁父组，必须先退出注册表锁。
     delete group;
+}
+
+CgroupNamespace* root_cgroup_namespace() {
+    return &g_root_cgroup_namespace;
+}
+
+CgroupNamespace* create_cgroup_namespace(Cgroup* root, userns::UserNamespace* owner) {
+    auto* const ns = new CgroupNamespace();
+    if (!ns) {
+        return nullptr;
+    }
+    auto* const selected = root ? root : &g_root_cgroup;
+    strncpy(ns->name, selected->name, sizeof(ns->name) - 1);
+    ns->id = g_next_cgroup_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->root = selected;
+    if (selected != &g_root_cgroup) {
+        selected->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    if (owner) {
+        userns::get(owner);
+        ns->user_ns = owner;
+    }
+    return ns;
+}
+
+void get_cgroup_namespace(CgroupNamespace* ns) {
+    if (!ns || ns == &g_root_cgroup_namespace) {
+        return;
+    }
+    ns->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void put_cgroup_namespace(CgroupNamespace* ns) {
+    if (!ns || ns == &g_root_cgroup_namespace) {
+        return;
+    }
+    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (refs != 1) {
+        return;
+    }
+    auto* const root = ns->root;
+    auto* const owner = ns->user_ns;
+    delete ns;
+    if (owner) {
+        userns::put(owner);
+    }
+    if (root && root != &g_root_cgroup) {
+        destroy_cgroup(root);
+    }
+}
+
+u64 cgroup_namespace_id(const CgroupNamespace* ns) {
+    return ns ? ns->id : MINIOS_PROC_CONTAINER_ROOT_CGROUP_NAMESPACE_ID;
+}
+
+CgroupNamespace* task_cgroup_namespace(const sched::Task* task) {
+    if (task && task->cgroup_ns) {
+        return task->cgroup_ns;
+    }
+    return &g_root_cgroup_namespace;
+}
+
+usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity) {
+    auto* const ns = task_cgroup_namespace(task);
+    auto* const root = ns && ns->root ? ns->root : &g_root_cgroup;
+    auto* const group = task && task->cgroup ? task->cgroup : &g_root_cgroup;
+    if (group == root) {
+        return lib::ksnprintf(out, capacity, "0::/\n");
+    }
+    const auto* const name = group->name[0] ? group->name : "cgroup";
+    return lib::ksnprintf(out, capacity, "0::/%s\n", name);
 }
 
 usize format_proc_cgroups(char* buf, usize cap) {

@@ -38,6 +38,8 @@ constexpr u64 MINIOS_PROC_CONTAINER_ROOT_NET_NAMESPACE_ID = 4026531840ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_UTS_NAMESPACE_ID = 4026531838ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID = 4026531841ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_ROOT_TIME_NAMESPACE_ID = 4026531834ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_ROOT_CGROUP_NAMESPACE_ID = 4026531835ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND = 1'000'000'000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_TIME_MAX_CLOCK_NS = 1ULL << 62;
@@ -120,6 +122,15 @@ struct Cgroup {
     u64 charge_tick(u64 now);
 };
 
+// Cgroup Namespace (analogous to Linux kernel/cgroup/namespace.c)
+struct CgroupNamespace {
+    lib::Atomic<u32> refs{1};
+    char name[32]{};
+    u64 id = 0;
+    userns::UserNamespace* user_ns = nullptr;
+    Cgroup* root = nullptr;
+};
+
 namespace container {
 
 // 当前任务的内核分配归属。全局共享缓存不计入第一个查找者，延后写回沿用原页归属。
@@ -177,6 +188,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path);
 MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace* owner);
 void get_mnt_ns(MountNamespace* ns);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
+Cgroup* root_cgroup();
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 // 各释放一个持有引用。最后一个引用撤销注册并释放对象。
 void destroy_cgroup(Cgroup* group);
@@ -199,6 +211,13 @@ bool run_container_demo(const char* name = "box0", u64 mem_limit_pages = 16, u64
 
 // 对加锁后的注册表取快照，包含根组。常数时间，无分配。
 usize group_count();
+CgroupNamespace* root_cgroup_namespace();
+CgroupNamespace* create_cgroup_namespace(Cgroup* root, userns::UserNamespace* owner);
+void get_cgroup_namespace(CgroupNamespace* ns);
+void put_cgroup_namespace(CgroupNamespace* ns);
+u64 cgroup_namespace_id(const CgroupNamespace* ns);
+CgroupNamespace* task_cgroup_namespace(const sched::Task* task);
+usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity);
 
 }  // namespace container
 }  // namespace proc

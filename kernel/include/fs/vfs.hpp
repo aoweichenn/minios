@@ -24,6 +24,7 @@ struct UtsNamespace;
 struct IpcNamespace;
 struct NetworkNamespace;
 struct TimeNamespace;
+struct CgroupNamespace;
 }  // namespace proc
 
 namespace fs {
@@ -594,6 +595,8 @@ FdTable& kernel_fd_table();
 [[nodiscard]] bool proc_net_namespace_from_file(File& file, proc::NetworkNamespace*& ns);
 // 识别由 /proc/<pid>/ns/time 或 time_for_children 打开的时间命名空间描述符；根命名空间返回其哨兵对象。
 [[nodiscard]] bool proc_time_namespace_from_file(File& file, proc::TimeNamespace*& ns);
+// 识别由 /proc/<pid>/ns/cgroup 打开的 cgroup 命名空间描述符；根命名空间返回其哨兵对象。
+[[nodiscard]] bool proc_cgroup_namespace_from_file(File& file, proc::CgroupNamespace*& ns);
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

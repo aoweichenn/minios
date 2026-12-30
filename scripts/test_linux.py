@@ -11,6 +11,8 @@ import tempfile
 from pathlib import Path
 
 from disk import create_disk
+from ipv6_peer import Peer
+from prepare_linux import MINIOS_TEST_LINUX_VIRTIO_MODULES
 from qemu_test import qemu_command
 
 
@@ -82,14 +84,22 @@ def initramfs(programs, dynamic_files, tool_files):
         archive.extend(data)
         archive.extend(bytes(-len(archive) % 4))
 
-    script = ["#!/busybox sh", "export PATH=/", "/busybox ip link set lo up",
-              "/busybox mount -t devpts devpts /dev/pts"]
+    script = ["#!/busybox sh", "export PATH=/"]
+    for module in ("virtio_ring", "virtio", "virtio_mmio", "failover", "net_failover", "virtio_net"):
+        script.append(f"/busybox insmod /lib/modules/{module}.ko")
+    script.extend(["/busybox mount -t proc proc /proc", "/busybox mount -t sysfs sys /sys",
+                   "echo 0 > /proc/sys/net/ipv6/conf/all/accept_dad",
+                   "echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_dad",
+                   "/busybox ip link set lo up", "/busybox ip link set eth0 up",
+                   "/busybox ip -6 addr add fd00::1/64 dev eth0",
+                   "/busybox mount -t devpts devpts /dev/pts"])
     for name, command, _, _ in MINIOS_TEST_LINUX_CASE_LIST:
         script.extend([f"echo '[abi] begin {name}'", command, 'echo "[abi] exit $?"'])
         if name == "tail":
             script.append("/bin/cat /tmp/abi/tail-report")
     script.append("/busybox poweroff -f")
-    for path in ("dev", "dev/pts", "tmp", "tmp/abi", "usr", "usr/bin", "usr/lib", "usr/include", "usr/include/bits"):
+    for path in ("dev", "dev/pts", "proc", "sys", "tmp", "tmp/abi", "usr", "usr/bin", "usr/lib", "usr/include",
+                 "usr/include/bits"):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
     entry("dev/tty", 0o020666, major=5, minor=0)
@@ -100,6 +110,7 @@ def initramfs(programs, dynamic_files, tool_files):
     entry("dev/random", 0o020666, major=1, minor=8)
     entry("bin", 0o040755)
     entry("lib", 0o040755)
+    entry("lib/modules", 0o040755)
     entry("lib/libc.musl-riscv64.so.1", 0o120777, b"ld-musl-riscv64.so.1")
     for applet in ("cat", "grep", "wc"):
         entry(f"bin/{applet}", 0o120777, b"/busybox")
@@ -257,6 +268,13 @@ def main():
         target_path = build / build_name
         target_path.write_bytes(source_path.read_bytes())
         tool_files[guest_path] = (target_path, mode)
+    for module_path in MINIOS_TEST_LINUX_VIRTIO_MODULES:
+        source_path = root / module_path
+        if not source_path.is_file():
+            parser.error(f"缺少 {source_path}，请先运行 make prepare-linux")
+        target_path = build / Path(module_path).name
+        target_path.write_bytes(gzip.decompress(source_path.read_bytes()))
+        tool_files[f"lib/modules/{Path(module_path).stem}"] = (target_path, 0o100644)
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
     dynamic_files = {
@@ -271,9 +289,16 @@ def main():
     image = kernel.read_bytes()
     (build / "Image").write_bytes(gzip.decompress(image) if image.startswith(b"\x1f\x8b") else image)
     (build / "initramfs").write_bytes(initramfs(programs, dynamic_files, tool_files))
-    linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
-                  "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
-                  "-append", "console=ttyS0 rdinit=/init quiet panic=-1"], build / "linux.log")
+    with Peer(ipv4=False) as peer:
+        linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
+                      "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
+                      "-append", "console=ttyS0 rdinit=/init quiet panic=-1",
+                      "-netdev", "user,id=net0",
+                      "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
+                      "-netdev", "hubport,id=hub0,hubid=0",
+                      "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",
+                      "-netdev", "hubport,id=hub2,hubid=0,netdev=net1",
+                      "-device", "virtio-net-device,netdev=hub0"], build / "linux.log")
     expected = [(key, text + "\n", status) for key, _, text, status in MINIOS_TEST_LINUX_CASE_LIST]
     if linux != expected:
         raise RuntimeError(f"Linux 参考输出异常 {linux!r}，见 {build}/linux.log")
@@ -284,8 +309,18 @@ def main():
             create_disk(disk)
             command = qemu_command(build / "kernel.elf", disk)
             command[command.index("-smp") + 1] = str(cpus)
-            log = build / ("minios.log" if cpus == 4 else f"minios-{cpus}.log")
-            actual = boot(command, log, cpus)
+            with Peer(ipv4=False) as peer:
+                netdev = command.index("-netdev")
+                command[netdev:netdev + 4] = [
+                    "-netdev", "user,id=net0",
+                    "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
+                    "-netdev", "hubport,id=hub0,hubid=0",
+                    "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",
+                    "-netdev", "hubport,id=hub2,hubid=0,netdev=net1",
+                    "-device", "virtio-net-device,netdev=hub0",
+                ]
+                log = build / ("minios.log" if cpus == 4 else f"minios-{cpus}.log")
+                actual = boot(command, log, cpus)
             if actual != linux:
                 raise RuntimeError(f"minios 与 Linux 输出或退出码不同 {actual!r}，见 {log}")
             print(f"[OK] {cpus} CPUs, {len(actual)} Linux ABI cases")

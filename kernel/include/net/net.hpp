@@ -19,11 +19,72 @@ constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV4 = 4;
 constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV6 = 6;
 constexpr u32 MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY = 1;
 
+constexpr usize MINIOS_NET_SOCKET_IPV6_ADDR_BYTES = 16;
+
 struct SockAddr {
-    u32 ip = 0;    // Host byte order (use make_ipv4); IPv6 使用回环键值。
+    u32 ip = 0;    // IPv4 主机字节序；IPv6 回环继续保留兼容键值。
     u16 port = 0;  // Host byte order
     u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4;
+    u8 ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]{};
 };
+
+inline bool ipv6_addr_is_zero(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES; ++i) {
+        if (addr[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool ipv6_addr_is_loopback(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1; ++i) {
+        if (addr[i]) {
+            return false;
+        }
+    }
+    return addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] == 1;
+}
+
+inline bool sockaddr_is_ipv6_loopback(const SockAddr& addr) {
+    if (addr.family != MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        return false;
+    }
+    return addr.ip == MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY || ipv6_addr_is_loopback(addr.ipv6);
+}
+
+inline bool sockaddr_is_unspecified(const SockAddr& addr) {
+    if (addr.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        return addr.ip != MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY && ipv6_addr_is_zero(addr.ipv6);
+    }
+    return addr.ip == 0;
+}
+
+inline bool sockaddr_equal(const SockAddr& left, const SockAddr& right) {
+    if (left.family != right.family) {
+        return false;
+    }
+    if (left.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        if (sockaddr_is_ipv6_loopback(left) || sockaddr_is_ipv6_loopback(right)) {
+            return sockaddr_is_ipv6_loopback(left) && sockaddr_is_ipv6_loopback(right);
+        }
+        for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES; ++i) {
+            if (left.ipv6[i] != right.ipv6[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return left.ip == right.ip;
+}
+
+inline void sockaddr_fill_ipv6(SockAddr& addr, const u8 bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    addr.family = MINIOS_NET_SOCKET_FAMILY_IPV6;
+    addr.ip = ipv6_addr_is_loopback(bytes) ? MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY : 0;
+    for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES; ++i) {
+        addr.ipv6[i] = bytes[i];
+    }
+}
 
 struct NetStats {
     u64 rx_packets;
@@ -48,8 +109,13 @@ void poll_rx();
 // 接管 skb，失败时也释放。成功表示直接发送或进入有界 ARP 等待队列。
 // 缺少地址时不阻塞调用方，队列已满返回 false，重试耗尽时由 NAPI 丢弃。
 bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
-// IPv6 当前只支持回环 ::1；构建 IPv6 首部后同步送入本机套接字层。
+// IPv6 回环 ::1 构建 IPv6 首部后同步送入本机套接字层。
 bool ipv6_send_loopback(u8 proto, SkBuff* skb);
+// 外部 IPv6 使用固定本地地址 fd00::1/64 和 NDP 邻居解析。
+bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb);
+void ipv6_local_address(u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
+u16 ipv6_transport_checksum(u8 proto, const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                            const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const void* data, usize len);
 
 // ICMP Echo ping (returns RTT in ticks >= 0 on reply, or -1 on timeout)
 i64 ping(u32 dst_ip, u16 seq = 1, u64 timeout_ticks = 100);
@@ -143,6 +209,8 @@ void sock_close(fs::File* sock_file);
 
 // Internal L4 receive & timer hooks
 void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4);
+void udp_input6(const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                SkBuff* skb);
 void tcp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family = MINIOS_NET_SOCKET_FAMILY_IPV4);
 void tcp_timer_tick();
 void get_tcp_stats(u64& rto_retrans, u64& fast_retrans, u64& ooo_reassembled, u64& bad_csum);

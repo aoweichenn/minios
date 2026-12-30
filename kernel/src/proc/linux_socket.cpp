@@ -103,21 +103,10 @@ i64 address_in(vaddr_t src, u32 len, net::SockAddr& result) {
     if (!syscall::copy_from_user(&addr, src, sizeof(addr))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    bool any = false;
-    for (usize i = 0; i < 15; ++i) {
-        if (addr.address[i]) {
-            any = true;
-        }
-    }
-    const bool loopback = !any && addr.address[15] == 1;
-    if (any) {
-        return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
-    }
-    if (addr.address[15] && !loopback) {
-        return MINIOS_PROC_SOCKET_EADDRNOTAVAIL_CODE;
-    }
-    const u32 key = loopback ? net::MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY : 0;
-    result = {key, net::ntohs(addr.port), net::MINIOS_NET_SOCKET_FAMILY_IPV6};
+    net::SockAddr parsed{};
+    net::sockaddr_fill_ipv6(parsed, addr.address);
+    parsed.port = net::ntohs(addr.port);
+    result = parsed;
     return 0;
 }
 
@@ -162,8 +151,10 @@ public:
             Address6 addr{};
             addr.family = MINIOS_PROC_SOCKET_IPV6_FAMILY;
             addr.port = net::htons(endpoint.port);
-            if (endpoint.ip == net::MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
-                addr.address[15] = 1;
+            if (net::sockaddr_is_ipv6_loopback(endpoint)) {
+                addr.address[net::MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
+            } else {
+                memcpy(addr.address, endpoint.ipv6, net::MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
             }
             if (this->capacity_) {
                 const auto ok = syscall::copy_to_present_user(this->dst_, &addr, this->capacity_);

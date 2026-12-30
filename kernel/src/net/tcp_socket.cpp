@@ -278,14 +278,28 @@ lib::Atomic<bool> g_drop_next_tx_data{false};
 lib::Atomic<u64> g_final_acks{0};
 #endif
 
+bool matches_address_sock(const Socket& s, const SockAddr& addr) {
+    if (s.family != addr.family) {
+        return false;
+    }
+    if (!s.bound || s.local.port != addr.port) {
+        return false;
+    }
+    if (sockaddr_is_unspecified(s.local)) {
+        return true;
+    }
+    return sockaddr_equal(s.local, addr);
+}
+
 bool matches_address(const Socket& s, u32 ip, u16 port, u8 family) {
-    if (s.family != family) {
-        return false;
+    SockAddr addr{};
+    addr.ip = ip;
+    addr.port = port;
+    addr.family = family;
+    if (family == MINIOS_NET_SOCKET_FAMILY_IPV6 && ip == MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
+        addr.ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
     }
-    if (!s.bound || s.local.port != port) {
-        return false;
-    }
-    return !s.local.ip || s.local.ip == ip;
+    return matches_address_sock(s, addr);
 }
 
 // The table lock serializes all address reservations, including automatic binds.
@@ -312,7 +326,7 @@ bool port_busy_locked(const Socket& socket, SockAddr addr, bool reuse) {
                     return false;
                 }
             }
-            return !addr.ip || matches_address(other, addr.ip, addr.port, socket.family);
+            return sockaddr_is_unspecified(addr) || matches_address_sock(other, addr);
         },
         [](Socket&) {});
 }
@@ -323,8 +337,12 @@ bool bind_local(Socket& socket, SockAddr addr, bool automatic) {
     }
     auto* const network = socket.network.get();
     if (socket.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
-        if (addr.ip != 0) {
-            if (addr.ip != MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
+        if (!sockaddr_is_unspecified(addr) && !sockaddr_is_ipv6_loopback(addr)) {
+            u8 local_bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+            ipv6_local_address(local_bytes);
+            SockAddr configured{};
+            sockaddr_fill_ipv6(configured, local_bytes);
+            if (!sockaddr_equal(addr, configured)) {
                 return false;
             }
         }
@@ -374,12 +392,10 @@ bool bind_for_peer(Socket& socket, SockAddr peer) {
     if (peer.family != socket.family) {
         return false;
     }
-    if (socket.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
-        if (peer.ip != MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
+    if (socket.family != MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        if (socket.network.get() && (peer.ip >> 24) != 127) {
             return false;
         }
-    } else if (socket.network.get() && (peer.ip >> 24) != 127) {
-        return false;
     }
     // 首次绑定后本地地址保持不变。已绑定的 UDP 发送不再进入端口分配器。
     {
@@ -389,7 +405,18 @@ bool bind_for_peer(Socket& socket, SockAddr peer) {
         }
     }
     if (socket.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
-        return bind_local(socket, SockAddr{MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, 0, socket.family}, true);
+        SockAddr local{};
+        local.family = MINIOS_NET_SOCKET_FAMILY_IPV6;
+        if (sockaddr_is_ipv6_loopback(peer)) {
+            local.ip = MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY;
+            local.ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
+        } else {
+            u8 local_bytes[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+            ipv6_local_address(local_bytes);
+            sockaddr_fill_ipv6(local, local_bytes);
+        }
+        local.port = 0;
+        return bind_local(socket, local, true);
     }
     const auto loopback = (peer.ip >> 24) == 127 || peer.ip == MINIOS_NET_IPV4_LOCAL_ADDR;
     return bind_local(socket, SockAddr{loopback ? MINIOS_NET_IPV4_LOOPBACK_ADDR : MINIOS_NET_IPV4_LOCAL_ADDR, 0}, true);
@@ -915,41 +942,23 @@ const fs::FileOps MINIOS_NET_SOCKET_FILE_OPS = {
 // L4 Demux Hooks & TCP Retransmission Timer
 // ---------------------------------------------------------------------------
 
-void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family) {
-    if (skb->len() < sizeof(UdpHdr)) {
-        SkBuff::free(skb);
-        return;
-    }
-    auto* uh = reinterpret_cast<const UdpHdr*>(skb->data);
-    u16 sport = ntohs(uh->src_port);
-    u16 dport = ntohs(uh->dst_port);
-    u16 ulen = ntohs(uh->length);
-    if (ulen < sizeof(UdpHdr) || ulen > skb->len()) {
-        SkBuff::free(skb);
-        return;
-    }
-    const auto checksum_ok =
-        family == MINIOS_NET_SOCKET_FAMILY_IPV6
-            ? (!uh->checksum || l4_checksum6(MINIOS_NET_SOCKET_UDP_PROTOCOL, skb->data, ulen) == 0)
-            : (!uh->checksum || l4_checksum(src_ip, dst_ip, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb->data, ulen) == 0);
-    if (!checksum_ok) {
-        SkBuff::free(skb);
-        return;
-    }
+void udp_deliver(SkBuff* skb, SockAddr source, SockAddr dest) {
     skb->pull(sizeof(UdpHdr));
-    skb->tail = skb->data + (ulen - sizeof(UdpHdr));
-    skb->src_ip = src_ip;
-    skb->src_port = sport;
-    skb->dst_port = dport;
-
+    skb->src_ip = source.ip;
+    skb->src_port = source.port;
+    skb->dst_port = dest.port;
+    if (source.family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        memcpy(skb->src_ip6, source.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        memcpy(skb->dst_ip6, dest.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+    }
     Socket* target = nullptr;
     const auto found = g_routes.find(
-        Routes::local(dport),
+        Routes::local(dest.port),
         [&](Socket& s) {
             if (s.network != skb->network || s.type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
                 return false;
             }
-            return matches_address(s, dst_ip, dport, family);
+            return matches_address_sock(s, dest);
         },
         [&](Socket& s) {
             sock_get(&s);
@@ -966,7 +975,7 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family) {
         sync::IrqLockGuard g(target->lock);
         bool accepted = true;
         if (target->udp_connected) {
-            if (target->peer.ip != src_ip || target->peer.port != sport) {
+            if (!sockaddr_equal(target->peer, source)) {
                 accepted = false;
             }
         }
@@ -982,6 +991,71 @@ void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family) {
         SkBuff::free(skb);
     }
     sock_put(target);
+}
+
+void udp_input(u32 src_ip, u32 dst_ip, SkBuff* skb, u8 family) {
+    if (skb->len() < sizeof(UdpHdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    auto* uh = reinterpret_cast<const UdpHdr*>(skb->data);
+    const auto sport = ntohs(uh->src_port);
+    const auto dport = ntohs(uh->dst_port);
+    const auto ulen = ntohs(uh->length);
+    if (ulen < sizeof(UdpHdr) || ulen > skb->len()) {
+        SkBuff::free(skb);
+        return;
+    }
+    const auto checksum_ok =
+        family == MINIOS_NET_SOCKET_FAMILY_IPV6
+            ? (!uh->checksum || l4_checksum6(MINIOS_NET_SOCKET_UDP_PROTOCOL, skb->data, ulen) == 0)
+            : (!uh->checksum || l4_checksum(src_ip, dst_ip, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb->data, ulen) == 0);
+    if (!checksum_ok) {
+        SkBuff::free(skb);
+        return;
+    }
+    skb->tail = skb->data + ulen;
+    SockAddr source{};
+    source.ip = src_ip;
+    source.port = sport;
+    source.family = family;
+    SockAddr dest{};
+    dest.ip = dst_ip;
+    dest.port = dport;
+    dest.family = family;
+    if (family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
+        source.ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
+        dest.ipv6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES - 1] = 1;
+    }
+    udp_deliver(skb, source, dest);
+}
+
+void udp_input6(const u8 src[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                SkBuff* skb) {
+    if (skb->len() < sizeof(UdpHdr)) {
+        SkBuff::free(skb);
+        return;
+    }
+    auto* uh = reinterpret_cast<const UdpHdr*>(skb->data);
+    const auto sport = ntohs(uh->src_port);
+    const auto dport = ntohs(uh->dst_port);
+    const auto ulen = ntohs(uh->length);
+    if (ulen < sizeof(UdpHdr) || ulen > skb->len()) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (uh->checksum && ipv6_transport_checksum(MINIOS_NET_SOCKET_UDP_PROTOCOL, src, dst, skb->data, ulen) != 0) {
+        SkBuff::free(skb);
+        return;
+    }
+    skb->tail = skb->data + ulen;
+    SockAddr source{};
+    sockaddr_fill_ipv6(source, src);
+    source.port = sport;
+    SockAddr dest{};
+    sockaddr_fill_ipv6(dest, dst);
+    dest.port = dport;
+    udp_deliver(skb, source, dest);
 }
 
 namespace {
@@ -1740,6 +1814,9 @@ bool sock_connect(fs::File* sock_file, SockAddr peer, u64 timeout_ticks) {
     if (s->type != MINIOS_NET_SOCKET_STREAM_TYPE) {
         return false;
     }
+    if (s->family == MINIOS_NET_SOCKET_FAMILY_IPV6 && !sockaddr_is_ipv6_loopback(peer)) {
+        return false;
+    }
 
     // 被动连接的远端端口属于路由索引键，发布后直到摘除都不能改变。
     if (s->accepted_child) {
@@ -1959,10 +2036,8 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
     if (!bound) {
         return -1;
     }
-    if (s->family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
-        if (dst.ip != MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY) {
-            return -1;
-        }
+    if (s->family == MINIOS_NET_SOCKET_FAMILY_IPV6 && sockaddr_is_unspecified(dst)) {
+        return -1;
     }
 
     SkBuff* skb = SkBuff::alloc();
@@ -1981,9 +2056,22 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
     uh->checksum = 0;
 
     if (s->family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
-        u16 csum = l4_checksum6(MINIOS_NET_SOCKET_UDP_PROTOCOL, uh, skb->len());
+        if (sockaddr_is_ipv6_loopback(dst)) {
+            u16 csum = l4_checksum6(MINIOS_NET_SOCKET_UDP_PROTOCOL, uh, skb->len());
+            uh->checksum = htons(csum == 0 ? 0xFFFFU : csum);
+            return ipv6_send_loopback(MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;
+        }
+        u8 src6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+        if (sockaddr_is_unspecified(s->local) || sockaddr_is_ipv6_loopback(s->local)) {
+            ipv6_local_address(src6);
+        } else {
+            memcpy(src6, s->local.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        }
+        u8 dst6[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES];
+        memcpy(dst6, dst.ipv6, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        u16 csum = ipv6_transport_checksum(MINIOS_NET_SOCKET_UDP_PROTOCOL, src6, dst6, uh, skb->len());
         uh->checksum = htons(csum == 0 ? 0xFFFFU : csum);
-        return ipv6_send_loopback(MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;
+        return ipv6_send(dst6, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;
     }
     u32 src_ip = ((dst.ip >> 24) == 127 || dst.ip == MINIOS_NET_IPV4_LOCAL_ADDR) ? MINIOS_NET_IPV4_LOOPBACK_ADDR
                                                                                  : MINIOS_NET_IPV4_LOCAL_ADDR;
@@ -2013,7 +2101,12 @@ static isize read_datagram(Socket* s, vaddr_t dst, usize len, ReceiveCopy copy, 
         --s->udp_queued;
     }
     if (source) {
-        *source = {skb->src_ip, skb->src_port, s->family};
+        if (s->family == MINIOS_NET_SOCKET_FAMILY_IPV6) {
+            sockaddr_fill_ipv6(*source, skb->src_ip6);
+            source->port = skb->src_port;
+        } else {
+            *source = SockAddr{skb->src_ip, skb->src_port, s->family};
+        }
     }
     SkBuff::free(skb);
     return static_cast<isize>(count);

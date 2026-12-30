@@ -92,6 +92,9 @@ struct SkBuff {
     u32 dst_ip = 0;
     u16 src_port = 0;
     u16 dst_port = 0;
+    u8 src_mac[6]{};
+    u8 src_ip6[16]{};
+    u8 dst_ip6[16]{};
 
     static SkBuff* alloc(usize reserve_headroom = MINIOS_NET_SKB_HEADROOM_BYTES) {
         auto* skb = new SkBuff();

@@ -1,0 +1,240 @@
+"""Offline Ethernet peer for IPv4 self-tests and IPv6 NDP/DNS/UDP case."""
+
+import socket
+import struct
+import threading
+
+MINIOS_IPV6_PEER_GUEST_IPV4 = bytes((10, 0, 2, 2))
+MINIOS_IPV6_PEER_PEER_MAC = bytes((0x02, 0x00, 0x00, 0x00, 0x00, 0x02))
+MINIOS_IPV6_PEER_DNS_ADDR = bytes.fromhex("fd000000000000000000000000000053")
+MINIOS_IPV6_PEER_ECHO_ADDR = bytes.fromhex("fd000000000000000000000000001234")
+MINIOS_IPV6_PEER_GATEWAY_ADDR = bytes.fromhex("fd000000000000000000000000000002")
+MINIOS_IPV6_PEER_NA_FLAGS = 0x60000000
+MINIOS_IPV6_PEER_DNS_PORT = 53
+MINIOS_IPV6_PEER_ECHO_PORT = 5353
+MINIOS_IPV6_PEER_ETH_IPV4 = 0x0800
+MINIOS_IPV6_PEER_ETH_ARP = 0x0806
+MINIOS_IPV6_PEER_ETH_IPV6 = 0x86DD
+
+
+def checksum(data):
+    if len(data) & 1:
+        data = data + b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv6_checksum(src, dst, next_header, payload):
+    pseudo = src + dst + struct.pack("!I", len(payload)) + b"\0\0\0" + bytes((next_header,))
+    return checksum(pseudo + payload)
+
+
+class Peer:
+    def __init__(self, ipv4=True):
+        self.ipv4 = ipv4
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.running = threading.Event()
+        self.running.set()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.running.clear()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def _serve(self):
+        while self.running.is_set():
+            try:
+                frame, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(frame, addr)
+            except (IndexError, ValueError, struct.error):
+                continue
+
+    def _send(self, frame, addr):
+        try:
+            self.sock.sendto(frame, addr)
+        except OSError:
+            pass
+
+    def _ethernet(self, dst_mac, src_mac, eth_type, payload):
+        return dst_mac + src_mac + struct.pack("!H", eth_type) + payload
+
+    def _handle(self, frame, addr):
+        if len(frame) < 14:
+            return
+        dst_mac = frame[0:6]
+        src_mac = frame[6:12]
+        eth_type = struct.unpack("!H", frame[12:14])[0]
+        payload = frame[14:]
+        if eth_type == MINIOS_IPV6_PEER_ETH_ARP:
+            if self.ipv4:
+                self._handle_arp(payload, addr, src_mac)
+        elif eth_type == MINIOS_IPV6_PEER_ETH_IPV4:
+            if self.ipv4:
+                self._handle_ipv4(payload, addr, src_mac)
+        elif eth_type == MINIOS_IPV6_PEER_ETH_IPV6:
+            self._handle_ipv6(payload, addr, src_mac)
+
+    def _handle_arp(self, payload, addr, src_mac):
+        if len(payload) < 28:
+            return
+        htype, ptype, hlen, plen, oper = struct.unpack("!HHBBH", payload[:8])
+        if htype != 1 or ptype != MINIOS_IPV6_PEER_ETH_IPV4 or hlen != 6 or plen != 4 or oper != 1:
+            return
+        sha = payload[8:14]
+        spa = payload[14:18]
+        tpa = payload[24:28]
+        if tpa != MINIOS_IPV6_PEER_GUEST_IPV4:
+            return
+        arp = struct.pack("!HHBBH", 1, MINIOS_IPV6_PEER_ETH_IPV4, 6, 4, 2)
+        arp += MINIOS_IPV6_PEER_PEER_MAC + MINIOS_IPV6_PEER_GUEST_IPV4 + sha + spa
+        self._send(self._ethernet(src_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_ARP, arp), addr)
+
+    def _handle_ipv4(self, payload, addr, src_mac):
+        if len(payload) < 20:
+            return
+        ihl = (payload[0] & 0x0F) * 4
+        if ihl < 20 or len(payload) < ihl:
+            return
+        total_len = struct.unpack("!H", payload[2:4])[0]
+        if total_len < ihl or total_len > len(payload):
+            return
+        proto = payload[9]
+        src_ip = payload[12:16]
+        dst_ip = payload[16:20]
+        body = payload[ihl:total_len]
+        if proto != 1 or dst_ip != MINIOS_IPV6_PEER_GUEST_IPV4 or len(body) < 8 or body[0] != 8:
+            return
+        reply = bytearray(body)
+        reply[0] = 0
+        reply[2] = 0
+        reply[3] = 0
+        reply[2:4] = struct.pack("!H", checksum(bytes(reply)))
+        ip = bytearray(payload[:ihl])
+        ip[12:16], ip[16:20] = dst_ip, src_ip
+        ip[8] = 64
+        ip[10] = 0
+        ip[11] = 0
+        ip[10:12] = struct.pack("!H", checksum(bytes(ip)))
+        self._send(self._ethernet(src_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_IPV4,
+                                  bytes(ip) + bytes(reply)), addr)
+
+    def _handle_ipv6(self, payload, addr, src_mac):
+        if len(payload) < 40:
+            return
+        if (payload[0] >> 4) != 6:
+            return
+        payload_len = struct.unpack("!H", payload[4:6])[0]
+        next_header = payload[6]
+        src = payload[8:24]
+        dst = payload[24:40]
+        body = payload[40:40 + payload_len]
+        if len(body) < payload_len:
+            return
+        if next_header == 58:
+            self._handle_icmpv6(src, dst, body, addr, src_mac)
+        elif next_header == 17:
+            self._handle_udp6(src, dst, body, addr, src_mac)
+
+    def _ipv6_send(self, src, dst, next_header, body, dst_mac, addr, hop_limit=255):
+        header = struct.pack("!IHBB", 0x60000000, len(body), next_header, hop_limit) + src + dst
+        frame = self._ethernet(dst_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_IPV6, header + body)
+        self._send(frame, addr)
+
+    def _handle_icmpv6(self, src, dst, body, addr, src_mac):
+        if len(body) < 8:
+            return
+        if ipv6_checksum(src, dst, 58, body) != 0:
+            return
+        msg_type = body[0]
+        if msg_type == 135 and len(body) >= 32:
+            target = body[8:24]
+            if target not in (MINIOS_IPV6_PEER_DNS_ADDR, MINIOS_IPV6_PEER_ECHO_ADDR,
+                              MINIOS_IPV6_PEER_GATEWAY_ADDR):
+                return
+            response_dst = src if any(src) else bytes.fromhex("ff020000000000000000000000000001")
+            na = bytearray(32)
+            na[0] = 136
+            na[1] = 0
+            na[4:8] = struct.pack("!I", MINIOS_IPV6_PEER_NA_FLAGS)
+            na[8:24] = target
+            na[24] = 2
+            na[25] = 1
+            na[26:32] = MINIOS_IPV6_PEER_PEER_MAC
+            csum = ipv6_checksum(target, response_dst, 58, bytes(na))
+            na[2:4] = struct.pack("!H", csum)
+            peer_mac = bytes((0x33, 0x33, 0x00, 0x00, 0x00, 0x01)) if not any(src) else src_mac
+            self._ipv6_send(target, response_dst, 58, bytes(na), peer_mac, addr)
+        elif msg_type == 128 and len(body) >= 8:
+            reply = bytearray(body)
+            reply[0] = 129
+            reply[1] = 0
+            reply[2:4] = b"\0\0"
+            reply[2:4] = struct.pack("!H", ipv6_checksum(dst, src, 58, bytes(reply)))
+            self._ipv6_send(dst, src, 58, bytes(reply), src_mac, addr, 64)
+
+    def _handle_udp6(self, src, dst, body, addr, src_mac):
+        if len(body) < 8:
+            return
+        sport, dport, ulen, csum = struct.unpack("!HHHH", body[:8])
+        if ulen < 8 or ulen > len(body):
+            return
+        payload = body[8:ulen]
+        if csum != 0 and ipv6_checksum(src, dst, 17, body[:ulen]) != 0:
+            return
+        if dst == MINIOS_IPV6_PEER_DNS_ADDR and dport == MINIOS_IPV6_PEER_DNS_PORT:
+            reply = self._dns_response(payload)
+            self._send_udp6(dst, src, dport, sport, reply, src_mac, addr)
+        elif dst == MINIOS_IPV6_PEER_ECHO_ADDR and dport == MINIOS_IPV6_PEER_ECHO_PORT:
+            self._send_udp6(dst, src, dport, sport, payload, src_mac, addr)
+
+    def _send_udp6(self, src, dst, sport, dport, payload, dst_mac, addr):
+        udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload
+        csum = ipv6_checksum(src, dst, 17, udp)
+        if csum == 0:
+            csum = 0xFFFF
+        udp = udp[:6] + struct.pack("!H", csum) + udp[8:]
+        self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64)
+
+    def _dns_response(self, query):
+        if len(query) < 12:
+            return b""
+        ident, flags, qdcount = struct.unpack("!HHH", query[:6])
+        if qdcount != 1:
+            return b""
+        offset = 12
+        while offset < len(query) and query[offset] != 0:
+            label_len = query[offset]
+            offset += 1 + label_len
+        if offset + 5 > len(query):
+            return b""
+        qtype, qclass = struct.unpack("!HH", query[offset + 1:offset + 5])
+        question = query[12:offset + 5]
+        answer_type = qtype
+        if qtype == 28:
+            rdata = MINIOS_IPV6_PEER_ECHO_ADDR
+        elif qtype == 1:
+            rdata = bytes((127, 0, 0, 1))
+            answer_type = 1
+        else:
+            return struct.pack("!HHHHHH", ident, 0x8180, 1, 0, 0, 0) + question
+        header = struct.pack("!HHHHHH", ident, 0x8180, 1, 1, 0, 0)
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", answer_type, 1, 60, len(rdata)) + rdata
+        return header + question + answer

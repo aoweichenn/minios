@@ -1,6 +1,8 @@
 #include <errno.h>
+#include <sched.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
@@ -111,6 +113,184 @@ int32_t udp() {
     return 0;
 }
 
+bool wait_receive(int32_t fd, void* buffer, size_t size, int32_t timeout_ms, ssize_t& received) {
+    timespec start{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return false;
+    }
+    constexpr int32_t MINIOS_LAB_IPV6_NS_PER_MS = 1000000LL;
+    while (true) {
+        received = recvfrom(fd, buffer, size, MSG_DONTWAIT, nullptr, nullptr);
+        if (received >= 0) {
+            return true;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return false;
+        }
+        timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return false;
+        }
+        const auto elapsed_ms =
+            (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / MINIOS_LAB_IPV6_NS_PER_MS;
+        if (elapsed_ms >= timeout_ms) {
+            return false;
+        }
+        sched_yield();
+    }
+}
+
+bool dns_answer_is_echo_address(const uint8_t* data, size_t size) {
+    if (size < 12) {
+        return false;
+    }
+    const auto id = (static_cast<uint16_t>(data[0]) << 8) | data[1];
+    if (id != 0x1234) {
+        return false;
+    }
+    const auto flags = (static_cast<uint16_t>(data[2]) << 8) | data[3];
+    if ((flags & 0x800FU) != 0x8000U) {
+        return false;
+    }
+    const auto qdcount = (static_cast<uint16_t>(data[4]) << 8) | data[5];
+    const auto ancount = (static_cast<uint16_t>(data[6]) << 8) | data[7];
+    if (qdcount != 1 || ancount == 0) {
+        return false;
+    }
+    size_t offset = 12;
+    while (offset < size && data[offset] != 0) {
+        const auto label = data[offset];
+        if (label == 0 || offset + 1 + label > size) {
+            return false;
+        }
+        offset += 1 + label;
+    }
+    if (offset + 5 > size) {
+        return false;
+    }
+    offset += 5;
+    for (uint16_t answer = 0; answer < ancount; ++answer) {
+        if (offset >= size) {
+            return false;
+        }
+        if ((data[offset] & 0xC0) == 0xC0) {
+            offset += 2;
+        } else {
+            while (offset < size && data[offset] != 0) {
+                offset += 1 + data[offset];
+            }
+            ++offset;
+        }
+        if (offset + 10 > size) {
+            return false;
+        }
+        const auto type = (static_cast<uint16_t>(data[offset]) << 8) | data[offset + 1];
+        const auto rdlength = (static_cast<uint16_t>(data[offset + 8]) << 8) | data[offset + 9];
+        offset += 10;
+        if (offset + rdlength > size) {
+            return false;
+        }
+        if (type == 28 && rdlength == 16) {
+            constexpr uint8_t MINIOS_LAB_IPV6_ECHO_ADDR[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+            return memcmp(data + offset, MINIOS_LAB_IPV6_ECHO_ADDR, 16) == 0;
+        }
+        offset += rdlength;
+    }
+    return false;
+}
+
+int32_t external() {
+    constexpr uint8_t MINIOS_LAB_IPV6_DNS_ADDR_BYTES[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53};
+    constexpr uint8_t MINIOS_LAB_IPV6_ECHO_ADDR_BYTES[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint16_t MINIOS_LAB_IPV6_DNS_PORT = 53;
+    constexpr uint16_t MINIOS_LAB_IPV6_ECHO_PORT = 5353;
+    constexpr int32_t MINIOS_LAB_IPV6_WAIT_MS = 500;
+    sockaddr_in6 dns{};
+    dns.sin6_family = AF_INET6;
+    dns.sin6_port = htons(MINIOS_LAB_IPV6_DNS_PORT);
+    memcpy(&dns.sin6_addr, MINIOS_LAB_IPV6_DNS_ADDR_BYTES, 16);
+    sockaddr_in6 echo{};
+    echo.sin6_family = AF_INET6;
+    echo.sin6_port = htons(MINIOS_LAB_IPV6_ECHO_PORT);
+    memcpy(&echo.sin6_addr, MINIOS_LAB_IPV6_ECHO_ADDR_BYTES, 16);
+    const auto fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 1;
+    }
+    uint8_t query[64]{};
+    query[0] = 0x12;
+    query[1] = 0x34;
+    query[2] = 0x01;
+    query[3] = 0x00;
+    query[5] = 1;
+    size_t offset = 12;
+    const char* const labels[] = {"ipv6", "test"};
+    for (const auto* label : labels) {
+        const auto length = strlen(label);
+        query[offset++] = static_cast<uint8_t>(length);
+        memcpy(query + offset, label, length);
+        offset += length;
+    }
+    query[offset++] = 0;
+    query[offset++] = 0;
+    query[offset++] = 28;
+    query[offset++] = 0;
+    query[offset++] = 1;
+    if (sendto(fd, query, offset, 0, reinterpret_cast<sockaddr*>(&dns), sizeof(dns)) != static_cast<ssize_t>(offset)) {
+        close(fd);
+        return 2;
+    }
+    uint8_t reply[512]{};
+    ssize_t received = 0;
+    if (!wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_WAIT_MS, received) ||
+        !dns_answer_is_echo_address(reply, static_cast<size_t>(received))) {
+        close(fd);
+        return 3;
+    }
+    const char payload[] = "ipv6-external";
+    if (sendto(fd, payload, sizeof(payload) - 1, 0, reinterpret_cast<sockaddr*>(&echo), sizeof(echo)) !=
+        static_cast<ssize_t>(sizeof(payload) - 1)) {
+        close(fd);
+        return 4;
+    }
+    sockaddr_in6 source{};
+    timespec start{};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    bool echoed = false;
+    while (true) {
+        socklen_t source_length = sizeof(source);
+        received =
+            recvfrom(fd, reply, sizeof(reply), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&source), &source_length);
+        if (received == static_cast<ssize_t>(sizeof(payload) - 1) && memcmp(reply, payload, received) == 0) {
+            if (source.sin6_family != AF_INET6 || source.sin6_port != htons(MINIOS_LAB_IPV6_ECHO_PORT)) {
+                close(fd);
+                return 5;
+            }
+            if (memcmp(&source.sin6_addr, MINIOS_LAB_IPV6_ECHO_ADDR_BYTES, 16) != 0) {
+                close(fd);
+                return 5;
+            }
+            echoed = true;
+            break;
+        }
+        if (received >= 0) {
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            break;
+        }
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const auto elapsed_ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000LL;
+        if (elapsed_ms >= MINIOS_LAB_IPV6_WAIT_MS) {
+            break;
+        }
+        sched_yield();
+    }
+    close(fd);
+    return echoed ? 0 : 5;
+}
+
 int32_t stream() {
     const auto listener = socket(AF_INET6, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -194,6 +374,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto stream_result = stream();
     if (stream_result) {
         return 20 + stream_result;
+    }
+    const auto external_result = external();
+    if (external_result) {
+        return 40 + external_result;
     }
     return report("ipv6-ok\n");
 }

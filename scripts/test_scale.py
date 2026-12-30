@@ -8,7 +8,10 @@ import statistics
 import subprocess
 from pathlib import Path
 
+from ipv6_peer import Peer
 from test_linux import MINIOS_TEST_LINUX_CASE_LIST
+
+MINIOS_TEST_SCALE_ROUTE_SEARCH_TOLERANCE = 16
 
 
 def sample(text, tag, case):
@@ -22,10 +25,17 @@ def sample(text, tag, case):
 def boot(root, backend, cpus, run):
     kernel = root / backend / "linux/kernel.elf"
     log = root / f"{backend}-{cpus}-{run}.log"
-    command = [os.environ.get("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
-               "-nographic", "-smp", str(cpus), "-m", "128M", "-kernel", kernel]
-    with log.open("wb") as output:
-        subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=60, check=True)
+    with Peer(ipv4=False) as peer:
+        command = [os.environ.get("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
+                   "-nographic", "-smp", str(cpus), "-m", "128M", "-kernel", kernel,
+                   "-netdev", "user,id=net0",
+                   "-netdev", f"socket,id=net1,udp=127.0.0.1:{peer.port},localaddr=127.0.0.1:0",
+                   "-netdev", "hubport,id=hub0,hubid=0",
+                   "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",
+                   "-netdev", "hubport,id=hub2,hubid=0,netdev=net1",
+                   "-device", "virtio-net-device,netdev=hub0"]
+        with log.open("wb") as output:
+            subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=60, check=True)
     text = log.read_text(errors="replace")
     if f"Online CPUs: {cpus} / {cpus} " not in text or "self-checks PASSED!" not in text:
         raise RuntimeError(f"启动或自检失败，见 {log}")
@@ -38,8 +48,13 @@ def boot(root, backend, cpus, run):
         raise RuntimeError(f"负载分布记录异常 {spread}，见 {log}")
     index = sample(text, "socket-perf", "routes")
     expected = 1 if backend == "serial" else 128
-    if index["buckets"] != expected or index["searches"] != 256 + 8 * 1024:
-        raise RuntimeError(f"索引配置或查找次数异常 {index}，见 {log}")
+    minimum_searches = 256 + 8 * 1024
+    if index["buckets"] != expected:
+        raise RuntimeError(f"索引配置异常 {index}，见 {log}")
+    if index["searches"] < minimum_searches:
+        raise RuntimeError(f"路由查找次数不足 {index}，见 {log}")
+    if index["searches"] > minimum_searches + MINIOS_TEST_SCALE_ROUTE_SEARCH_TOLERANCE:
+        raise RuntimeError(f"路由查找次数异常 {index}，见 {log}")
     # QEMU virt 时间基准为 10 MHz。总时间包含进程创建、端口绑定、校验和退出。
     times = {case + "_ms": sample(text, "abi-perf", case)["total"] / 10000
              for case in ("routes", "http", "bulk", "spread")}

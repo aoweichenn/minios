@@ -432,6 +432,9 @@ public:
     i32 dup(i32 old_fd);
     // 同一把表锁内检查并替换。非法编号返回 -1，扩容失败返回负的内存错误，旧目标不变。
     i32 dup2(i32 old_fd, i32 new_fd, bool close_exec = false);
+    // 把 file 额外引用安装到指定编号，替换时输出旧文件引用供表锁外回收。
+    // 成功返回 0 并接管 file 的一个引用；失败返回负 errno，不改变旧目标。
+    i32 install_fixed(File* file, i32 new_fd, bool close_exec, File*& replaced);
 
 private:
     sync::IrqSpinLock lock_;

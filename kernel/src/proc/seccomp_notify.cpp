@@ -10,13 +10,14 @@
 
 namespace proc::seccomp {
 namespace {
+constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE = -9;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_ENOENT_CODE = -2;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EINTR_CODE = -4;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_ENOMEM_CODE = -12;
+constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EMFILE_CODE = -24;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EFAULT_CODE = -14;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EINPROGRESS_CODE = -115;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE = -22;
-constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_EOPNOTSUPP_CODE = -95;
 constexpr i64 MINIOS_PROC_SECCOMP_NOTIFY_ENOSYS_CODE = -38;
 constexpr u32 MINIOS_PROC_SECCOMP_NOTIFY_MAX_SIGNAL_NUMBER = 64;
 constexpr u8 MINIOS_PROC_SECCOMP_NOTIFY_STATE_FREE = 0;
@@ -72,6 +73,15 @@ struct UserNotificationResponse {
     u32 flags = 0;
 };
 static_assert(sizeof(UserNotificationResponse) == MINIOS_PROC_SECCOMP_NOTIF_RESP_BYTES);
+
+struct UserNotificationAddFd {
+    u64 id = 0;
+    u32 flags = 0;
+    u32 srcfd = 0;
+    u32 newfd = 0;
+    u32 newfd_flags = 0;
+};
+static_assert(sizeof(UserNotificationAddFd) == MINIOS_PROC_SECCOMP_NOTIF_ADDFD_BYTES);
 
 struct Listener {
     Filter* filter = nullptr;
@@ -298,6 +308,88 @@ i64 listener_set_flags(Notify& notify, u64 flags) {
     return 0;
 }
 
+i64 listener_addfd(Notify& notify, vaddr_t address, sched::Task& listener_task) {
+    UserNotificationAddFd addfd{};
+    if (!syscall::copy_from_user(&addfd, address, sizeof(addfd))) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EFAULT_CODE;
+    }
+    const auto flags = addfd.flags;
+    const auto allowed_flags = MINIOS_PROC_SECCOMP_ADDFD_FLAG_SETFD | MINIOS_PROC_SECCOMP_ADDFD_FLAG_SEND;
+    if ((flags & ~allowed_flags) != 0) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE;
+    }
+    if ((addfd.newfd_flags & ~MINIOS_PROC_SECCOMP_ADDFD_O_CLOEXEC) != 0) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE;
+    }
+    if ((flags & MINIOS_PROC_SECCOMP_ADDFD_FLAG_SETFD) == 0 && addfd.newfd != 0) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE;
+    }
+    if (!listener_task.fd_table) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE;
+    }
+    lib::ScopedOwner<fs::File, fs::file_put> source(listener_task.fd_table->acquire(static_cast<i32>(addfd.srcfd)));
+    if (!source) {
+        return MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE;
+    }
+    const auto close_exec = (addfd.newfd_flags & MINIOS_PROC_SECCOMP_ADDFD_O_CLOEXEC) != 0;
+    fs::File* replaced = nullptr;
+    i64 installed = 0;
+    {
+        sync::IrqLockGuard guard(notify.lock);
+        auto* const pending = find_pending(notify, addfd.id);
+        if (!pending) {
+            return MINIOS_PROC_SECCOMP_NOTIFY_ENOENT_CODE;
+        }
+        if (pending->state != MINIOS_PROC_SECCOMP_NOTIFY_STATE_SENT) {
+            return MINIOS_PROC_SECCOMP_NOTIFY_EINPROGRESS_CODE;
+        }
+        if (!pending->task || !pending->task->fd_table) {
+            return MINIOS_PROC_SECCOMP_NOTIFY_ENOENT_CODE;
+        }
+        if ((flags & MINIOS_PROC_SECCOMP_ADDFD_FLAG_SETFD) != 0) {
+            const auto fixed = static_cast<u64>(addfd.newfd);
+            const auto limit = pending->task->fd_table->limit();
+            if (fixed >= limit) {
+                return MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE;
+            }
+            if (fixed >= fs::FdTable::MINIOS_FS_FD_HARD_LIMIT) {
+                return MINIOS_PROC_SECCOMP_NOTIFY_EMFILE_CODE;
+            }
+            const auto fixed_fd = static_cast<i32>(fixed);
+            const auto status = pending->task->fd_table->install_fixed(source.get(), fixed_fd, close_exec, replaced);
+            if (status == static_cast<i32>(fs::FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE)) {
+                return MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE;
+            }
+            if (status < 0) {
+                return status;
+            }
+            installed = fixed_fd;
+        } else {
+            const auto allocated = pending->task->fd_table->alloc_fd_from(source.get(), 0, close_exec);
+            if (allocated == static_cast<i32>(fs::FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE)) {
+                return MINIOS_PROC_SECCOMP_NOTIFY_EBADF_CODE;
+            }
+            if (allocated < 0) {
+                return allocated;
+            }
+            // alloc_fd_from 接管 source 持有的引用，避免 ScopedOwner 再次释放。
+            (void)source.release();
+            installed = allocated;
+        }
+        if ((flags & MINIOS_PROC_SECCOMP_ADDFD_FLAG_SEND) != 0) {
+            pending->response_error = 0;
+            pending->response_value = installed;
+            pending->response_flags = 0;
+            pending->state = MINIOS_PROC_SECCOMP_NOTIFY_STATE_REPLIED;
+            wake_all_locked(notify);
+        }
+    }
+    if (replaced) {
+        fs::file_put(replaced);
+    }
+    return installed;
+}
+
 i64 listener_ioctl_inner(Listener& listener, u64 request, u64 argument) {
     if (request == MINIOS_PROC_SECCOMP_IOCTL_NOTIF_RECV) {
         return listener_recv(*listener.notify, argument, *sched::current());
@@ -313,7 +405,7 @@ i64 listener_ioctl_inner(Listener& listener, u64 request, u64 argument) {
         return listener_set_flags(*listener.notify, argument);
     }
     if (request == MINIOS_PROC_SECCOMP_IOCTL_NOTIF_ADDFD) {
-        return MINIOS_PROC_SECCOMP_NOTIFY_EOPNOTSUPP_CODE;
+        return listener_addfd(*listener.notify, argument, *sched::current());
     }
     return MINIOS_PROC_SECCOMP_NOTIFY_EINVAL_CODE;
 }

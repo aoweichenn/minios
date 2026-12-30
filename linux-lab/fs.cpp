@@ -79,7 +79,17 @@ constexpr uint32_t MINIOS_LAB_FS_SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP = 1U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ID_VALID = 0x40082102U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD = 0x40182103U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SET_FLAGS = 0x40082104U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SETFD = 1U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SEND = 2U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_O_CLOEXEC = 0x80000U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_BAD_FLAG = 4U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_BAD_FD_FLAG = 0x1000U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_FIXED_FD = 23U;
+constexpr uint32_t MINIOS_LAB_FS_SECCOMP_ADDFD_TOO_LARGE_FD = 2000000U;
+constexpr char MINIOS_LAB_FS_SECCOMP_ADDFD_PATH[] = "/tmp/abi/seccomp-addfd";
+constexpr char MINIOS_LAB_FS_SECCOMP_ADDFD_TEXT[] = "seccomp-addfd-data";
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_BAD_FLAGS = 2U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_INVALID_SEND_FLAG = 0x40U;
 constexpr uint32_t MINIOS_LAB_FS_SECCOMP_NOTIFY_GETTID_ARG = 0x1111U;
@@ -127,12 +137,20 @@ struct LabSeccompNotifSizes {
     uint16_t seccomp_notif_resp;
     uint16_t seccomp_data;
 };
+struct LabSeccompNotifAddFd {
+    uint64_t id;
+    uint32_t flags;
+    uint32_t srcfd;
+    uint32_t newfd;
+    uint32_t newfd_flags;
+};
 static_assert(sizeof(LabSockFilter) == 8);
 static_assert(sizeof(LabSockFprog) == 16);
 static_assert(sizeof(LabSeccompData) == 64);
 static_assert(sizeof(LabSeccompNotif) == 80);
 static_assert(sizeof(LabSeccompNotifResp) == 24);
 static_assert(sizeof(LabSeccompNotifSizes) == 6);
+static_assert(sizeof(LabSeccompNotifAddFd) == 24);
 
 bool waited_child_ok(pid_t child) {
     int32_t status = 0;
@@ -5657,11 +5675,271 @@ int32_t procinfo_seccomp_notify_killable_child() {
     return 0;
 }
 
+int32_t procinfo_seccomp_notify_addfd_target_child(int32_t listener_fd, int32_t expected_fd, int32_t expect_cloexec) {
+    close(listener_fd);
+    if (expected_fd >= 0) {
+        const auto dummy = open("/dev/null", O_RDONLY);
+        if (dummy < 0) {
+            return 1;
+        }
+        if (dup2(dummy, expected_fd) != expected_fd) {
+            close(dummy);
+            return 2;
+        }
+        if (dummy != expected_fd) {
+            close(dummy);
+        }
+    }
+    errno = 0;
+    const auto fd = syscall(SYS_gettid, 0);
+    if (fd < 0) {
+        return 3;
+    }
+    if (expected_fd >= 0 && fd != expected_fd) {
+        return 4;
+    }
+    char buffer[64]{};
+    const auto count = read(static_cast<int32_t>(fd), buffer, sizeof(buffer) - 1);
+    if (count != static_cast<ssize_t>(strlen(MINIOS_LAB_FS_SECCOMP_ADDFD_TEXT))) {
+        return 5;
+    }
+    if (strcmp(buffer, MINIOS_LAB_FS_SECCOMP_ADDFD_TEXT) != 0) {
+        return 6;
+    }
+    const auto fd_flags = fcntl(static_cast<int32_t>(fd), F_GETFD);
+    if (fd_flags < 0) {
+        return 7;
+    }
+    const auto cloexec = (fd_flags & FD_CLOEXEC) != 0;
+    if (cloexec != (expect_cloexec != 0)) {
+        return 8;
+    }
+    return 0;
+}
+
+bool seccomp_addfd_errno_equal(long result, int32_t wanted) {
+    if (result != -1) {
+        return false;
+    }
+    return errno == wanted;
+}
+
+int32_t procinfo_seccomp_notify_addfd_scenario() {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return 1;
+    }
+    const auto listener = install_seccomp_notify_filter(MINIOS_LAB_FS_SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    if (listener < 0) {
+        return 2;
+    }
+    const auto listener_fd = static_cast<int32_t>(listener);
+    const auto addfd_setup = open(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (addfd_setup < 0) {
+        return 3;
+    }
+    const auto addfd_setup_ok = write_text(addfd_setup, MINIOS_LAB_FS_SECCOMP_ADDFD_TEXT);
+    close(addfd_setup);
+    if (!addfd_setup_ok) {
+        return 3;
+    }
+    LabSeccompNotif request{};
+    LabSeccompNotifAddFd addfd{};
+    LabSeccompNotifResp response{};
+
+    // flags=0: allocate lowest fd, then reply separately with the installed number.
+    const auto first_child = fork();
+    if (first_child < 0) {
+        return 4;
+    }
+    if (!first_child) {
+        _exit(procinfo_seccomp_notify_addfd_target_child(listener_fd, -1, 0));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 5;
+    }
+    const auto source = open(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH, O_RDONLY);
+    if (source < 0) {
+        return 6;
+    }
+    addfd = {};
+    addfd.id = request.id + 1000;
+    addfd.flags = 0;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   ENOENT)) {
+        close(source);
+        return 7;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.flags = MINIOS_LAB_FS_SECCOMP_ADDFD_BAD_FLAG;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   EINVAL)) {
+        close(source);
+        return 8;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    addfd.newfd_flags = MINIOS_LAB_FS_SECCOMP_ADDFD_BAD_FD_FLAG;
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   EINVAL)) {
+        close(source);
+        return 9;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    addfd.newfd = 7;
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   EINVAL)) {
+        close(source);
+        return 10;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.srcfd = 9000;
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   EBADF)) {
+        close(source);
+        return 11;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.flags = MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SETFD;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    addfd.newfd = MINIOS_LAB_FS_SECCOMP_ADDFD_TOO_LARGE_FD;
+    errno = 0;
+    if (!seccomp_addfd_errno_equal(syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                           reinterpret_cast<unsigned long>(&addfd)),
+                                   EBADF)) {
+        close(source);
+        return 12;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.srcfd = static_cast<uint32_t>(source);
+    const auto first_added = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                     reinterpret_cast<unsigned long>(&addfd));
+    if (first_added < 0) {
+        close(source);
+        return 13;
+    }
+    close(source);
+    response = {};
+    response.id = request.id;
+    response.val = first_added;
+    if (syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_SEND,
+                reinterpret_cast<unsigned long>(&response)) != 0) {
+        return 14;
+    }
+    if (!waited_child_ok(first_child)) {
+        return 15;
+    }
+
+    // flags=SEND: atomically install at the lowest free target fd with O_CLOEXEC.
+    const auto send_child = fork();
+    if (send_child < 0) {
+        return 16;
+    }
+    if (!send_child) {
+        _exit(procinfo_seccomp_notify_addfd_target_child(listener_fd, -1, 1));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 17;
+    }
+    const auto send_source = open(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH, O_RDONLY);
+    if (send_source < 0) {
+        return 18;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.flags = MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SEND;
+    addfd.srcfd = static_cast<uint32_t>(send_source);
+    addfd.newfd_flags = MINIOS_LAB_FS_SECCOMP_ADDFD_O_CLOEXEC;
+    const auto send_added = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                    reinterpret_cast<unsigned long>(&addfd));
+    close(send_source);
+    if (send_added < 0) {
+        return 19;
+    }
+    if (!waited_child_ok(send_child)) {
+        return 20;
+    }
+    // Already replied by ADDFD|SEND; a later ADDFD with the same id must fail.
+    const auto after_source = open(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH, O_RDONLY);
+    if (after_source < 0) {
+        return 21;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.flags = 0;
+    addfd.srcfd = static_cast<uint32_t>(after_source);
+    errno = 0;
+    const auto after_send = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                    reinterpret_cast<unsigned long>(&addfd));
+    close(after_source);
+    if (after_send != -1) {
+        return 21;
+    }
+    if (errno != ENOENT && errno != EINPROGRESS) {
+        return 22;
+    }
+
+    // SETFD|SEND: replace a pre-opened target descriptor with the supervisor's file.
+    const auto fixed_child = fork();
+    if (fixed_child < 0) {
+        return 23;
+    }
+    if (!fixed_child) {
+        _exit(procinfo_seccomp_notify_addfd_target_child(
+            listener_fd, static_cast<int32_t>(MINIOS_LAB_FS_SECCOMP_ADDFD_FIXED_FD), 1));
+    }
+    if (receive_seccomp_notification(listener_fd, request) != 0) {
+        return 24;
+    }
+    const auto fixed_source = open(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH, O_RDONLY);
+    if (fixed_source < 0) {
+        return 25;
+    }
+    addfd = {};
+    addfd.id = request.id;
+    addfd.flags = MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SETFD | MINIOS_LAB_FS_SECCOMP_ADDFD_FLAG_SEND;
+    addfd.srcfd = static_cast<uint32_t>(fixed_source);
+    addfd.newfd = MINIOS_LAB_FS_SECCOMP_ADDFD_FIXED_FD;
+    addfd.newfd_flags = MINIOS_LAB_FS_SECCOMP_ADDFD_O_CLOEXEC;
+    const auto fixed_added = syscall(SYS_ioctl, listener_fd, MINIOS_LAB_FS_SECCOMP_IOCTL_NOTIF_ADDFD,
+                                     reinterpret_cast<unsigned long>(&addfd));
+    close(fixed_source);
+    if (fixed_added != static_cast<long>(MINIOS_LAB_FS_SECCOMP_ADDFD_FIXED_FD)) {
+        return 26;
+    }
+    if (!waited_child_ok(fixed_child)) {
+        return 27;
+    }
+    unlink(MINIOS_LAB_FS_SECCOMP_ADDFD_PATH);
+    close(listener_fd);
+    return 0;
+}
+
 int32_t procinfo_seccomp_notify_extended() {
     const struct {
         int32_t (*fn)();
         int32_t code;
-    } scenarios[] = {{procinfo_seccomp_notify_basic_child, 1}, {procinfo_seccomp_notify_killable_child, 2}};
+    } scenarios[] = {{procinfo_seccomp_notify_basic_child, 1},
+                     {procinfo_seccomp_notify_killable_child, 2},
+                     {procinfo_seccomp_notify_addfd_scenario, 3}};
     for (const auto& scenario : scenarios) {
         const auto child = fork();
         if (child < 0) {

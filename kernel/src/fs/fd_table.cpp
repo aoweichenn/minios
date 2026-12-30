@@ -270,6 +270,31 @@ i32 FdTable::dup(i32 old_fd) {
     return result;
 }
 
+i32 FdTable::install_fixed(File* file, i32 new_fd, bool close_exec, File*& replaced) {
+    replaced = nullptr;
+    if (!file || new_fd < 0) {
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    sync::IrqLockGuard guard(this->lock_);
+    const auto dest = static_cast<usize>(new_fd);
+    if (dest >= this->limit_) {
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE);
+    }
+    if (!this->grow_locked(dest)) {
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    if (this->files_[dest].reserved) {
+        return static_cast<i32>(FileError::MINIOS_FS_ERROR_BUSY_CODE);
+    }
+    file_get(file);
+    replaced = this->files_[dest].file;
+    this->files_[dest] = {file, close_exec, false};
+    if (dest == this->next_fd_) {
+        ++this->next_fd_;
+    }
+    return 0;
+}
+
 i32 FdTable::dup2(i32 old_fd, i32 new_fd, bool close_exec) {
     File* replaced = nullptr;
     {

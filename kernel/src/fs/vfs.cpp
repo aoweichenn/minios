@@ -2610,9 +2610,6 @@ bool add_mount_entry_locked(MountTable& table, const char* path, const char* fs_
     if (strlen(path) >= abi::MINIOS_ABI_FILE_PATH_BYTES || strlen(fs_root) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
         return false;
     }
-    if (mount_table_has_path_locked(table, path)) {
-        return false;
-    }
     auto& entry = table.entries[table.count];
     strncpy(entry.path, path, sizeof(entry.path) - 1);
     entry.path[sizeof(entry.path) - 1] = '\0';
@@ -2635,9 +2632,9 @@ bool add_mount_entry_locked(MountTable& table, const char* path, const char* fs_
 }
 
 usize find_exact_mount_locked(const MountTable& table, const char* path) {
-    for (usize i = 0; i < table.count; ++i) {
-        if (strcmp(table.entries[i].path, path) == 0) {
-            return i;
+    for (usize i = table.count; i > 0; --i) {
+        if (strcmp(table.entries[i - 1].path, path) == 0) {
+            return i - 1;
         }
     }
     return MINIOS_FS_VFS_MOUNT_LIMIT;
@@ -2657,7 +2654,7 @@ MountPoint* find_containing_mount_locked(MountTable& table, const char* path) {
             continue;
         }
         const auto length = strlen(entry.path);
-        if (!best || length > best_length) {
+        if (!best || length >= best_length) {
             best = &entry;
             best_length = length;
         }
@@ -2748,10 +2745,7 @@ bool map_propagated_path(const MountPoint& receiver, const char* target_fs, Path
     if (!mount_path_suffix(target_fs, receiver.fs_root, suffix)) {
         return false;
     }
-    if (!out.from_parts(receiver.path, suffix)) {
-        return false;
-    }
-    return strcmp(out.data(), receiver.path) != 0;
+    return out.from_parts(receiver.path, suffix);
 }
 
 void add_propagated_mount_locked(MountTable& table, const MountPoint& receiver, const char* target_fs,
@@ -2761,7 +2755,8 @@ void add_propagated_mount_locked(MountTable& table, const MountPoint& receiver, 
     if (!map_propagated_path(receiver, target_fs, destination)) {
         return;
     }
-    (void)add_mount_entry_locked(table, destination.data(), child_fs_root, child_sb, child_root, child_mountpoint,
+    auto* const mountpoint = strcmp(destination.data(), receiver.path) == 0 ? receiver.root : child_mountpoint;
+    (void)add_mount_entry_locked(table, destination.data(), child_fs_root, child_sb, child_root, mountpoint,
                                  child_shared, child_group, child_master);
 }
 
@@ -3187,9 +3182,6 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
     if (recursive && !source_is_dir) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (target_dentry->mount_root) {
-        return MINIOS_FS_ERROR_BUSY_CODE;
-    }
     PathText target_path;
     if (!target_path.from_dentry(target_dentry.get())) {
         return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
@@ -3226,9 +3218,6 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
     }
     {
         sync::IrqLockGuard guard(table->lock);
-        if (mount_table_has_path_locked(*table, target_path.data())) {
-            return MINIOS_FS_ERROR_BUSY_CODE;
-        }
         if (!capture_parent_propagation_locked(*table, target_path.data(), parent, parent_path, target_fs)) {
             return MINIOS_FS_ERROR_MEMORY_CODE;
         }
@@ -3265,9 +3254,6 @@ FileError bind_mount(const char* source, const char* target, u64 flags) {
                 }
                 memcpy(mapped_path, target_path.data(), target_length);
                 memcpy(mapped_path + target_length, entry.path + source_length, suffix_length + 1);
-                if (mount_table_has_path_locked(*table, mapped_path)) {
-                    return MINIOS_FS_ERROR_BUSY_CODE;
-                }
                 ++needed;
             }
             if (table->count + needed > MINIOS_FS_VFS_MOUNT_LIMIT) {
@@ -3471,9 +3457,6 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     if (!mp) {
         return failure;
     }
-    if (mp->mount_root) {
-        return MINIOS_FS_ERROR_BUSY_CODE;
-    }
     const auto* const directory = mp->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (!directory) {
         return MINIOS_FS_ERROR_MISSING_CODE;
@@ -3500,9 +3483,6 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     u32 master_group = 0;
     {
         sync::IrqLockGuard guard(table->lock);
-        if (mount_table_has_path_locked(*table, target_path.data())) {
-            return MINIOS_FS_ERROR_BUSY_CODE;
-        }
         if (table->count >= MINIOS_FS_VFS_MOUNT_LIMIT) {
             return MINIOS_FS_ERROR_FULL_CODE;
         }
@@ -3647,7 +3627,7 @@ FileError unmount_filesystem(const char* target, u32 flags) {
             clear_mount_point(table->entries[table->count]);
         } else {
             for (usize i = 0; i < table->count; ++i) {
-                if (!mount_path_matches_subtree(table->entries[i].path, canonical.data())) {
+                if (i != index && !mount_path_is_descendant(table->entries[i].path, canonical.data())) {
                     continue;
                 }
                 if (!removed.add(table->entries[i])) {
@@ -3657,7 +3637,7 @@ FileError unmount_filesystem(const char* target, u32 flags) {
             const auto previous_count = table->count;
             usize kept = 0;
             for (usize i = 0; i < previous_count; ++i) {
-                if (!mount_path_matches_subtree(table->entries[i].path, canonical.data())) {
+                if (i != index && !mount_path_is_descendant(table->entries[i].path, canonical.data())) {
                     if (kept != i) {
                         memcpy(&table->entries[kept], &table->entries[i], sizeof(MountPoint));
                     }

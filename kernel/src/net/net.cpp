@@ -21,6 +21,11 @@ constexpr u8 MINIOS_NET_IP_ICMP_PROTOCOL = 1;
 constexpr u8 MINIOS_NET_IP_TCP_PROTOCOL = 6;
 constexpr u8 MINIOS_NET_IP_UDP_PROTOCOL = 17;
 constexpr u8 MINIOS_NET_IPV6_ICMP_PROTOCOL = 58;
+constexpr u8 MINIOS_NET_IPV6_EXT_HOP_BY_HOP = 0;
+constexpr u8 MINIOS_NET_IPV6_EXT_ROUTING = 43;
+constexpr u8 MINIOS_NET_IPV6_EXT_FRAGMENT = 44;
+constexpr u8 MINIOS_NET_IPV6_EXT_DESTINATION = 60;
+constexpr u8 MINIOS_NET_IPV6_EXT_HEADER_LIMIT = 8;
 constexpr u8 MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT = 64;
 constexpr u8 MINIOS_NET_IPV6_NDP_HOP_LIMIT = 255;
 constexpr u8 MINIOS_NET_IPV6_ICMP_NEIGHBOR_SOLICITATION = 135;
@@ -778,6 +783,43 @@ void icmpv6_input(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const u8 dst[MINIOS_
     SkBuff::free(skb);
 }
 
+bool ipv6_extension_header(u8 next_header) {
+    if (next_header == MINIOS_NET_IPV6_EXT_HOP_BY_HOP || next_header == MINIOS_NET_IPV6_EXT_ROUTING) {
+        return true;
+    }
+    return next_header == MINIOS_NET_IPV6_EXT_FRAGMENT || next_header == MINIOS_NET_IPV6_EXT_DESTINATION;
+}
+
+bool ipv6_skip_extension_headers(SkBuff* skb, u8& next_header) {
+    u8 count = 0;
+    while (ipv6_extension_header(next_header)) {
+        if (count == MINIOS_NET_IPV6_EXT_HEADER_LIMIT) {
+            return false;
+        }
+        ++count;
+        if (skb->len() < 8) {
+            return false;
+        }
+        const auto* const header = skb->data;
+        const auto following = header[0];
+        if (next_header == MINIOS_NET_IPV6_EXT_FRAGMENT) {
+            const auto fragment = static_cast<u16>((static_cast<u16>(header[2]) << 8) | header[3]);
+            if ((fragment & 0xFFF9U) != 0) {
+                return false;
+            }
+            skb->pull(8);
+        } else {
+            const auto header_bytes = (static_cast<usize>(header[1]) + 1) * 8;
+            if (header_bytes > skb->len()) {
+                return false;
+            }
+            skb->pull(header_bytes);
+        }
+        next_header = following;
+    }
+    return true;
+}
+
 void ipv6_input(SkBuff* skb) {
     if (skb->len() < sizeof(Ipv6Hdr)) {
         SkBuff::free(skb);
@@ -794,13 +836,17 @@ void ipv6_input(SkBuff* skb) {
         SkBuff::free(skb);
         return;
     }
-    const auto next = ip->next_header;
+    auto next = ip->next_header;
     u8 source[MINIOS_NET_IPV6_ADDR_BYTES];
     u8 destination[MINIOS_NET_IPV6_ADDR_BYTES];
     memcpy(source, ip->src, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(destination, ip->dst, MINIOS_NET_IPV6_ADDR_BYTES);
     skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
     skb->pull(sizeof(Ipv6Hdr));
+    if (!ipv6_skip_extension_headers(skb, next)) {
+        SkBuff::free(skb);
+        return;
+    }
     if (is_ipv6_loopback(source) && is_ipv6_loopback(destination)) {
         if (next == MINIOS_NET_IP_UDP_PROTOCOL) {
             udp_input(MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY, skb,

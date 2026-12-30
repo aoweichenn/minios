@@ -27,6 +27,7 @@ MINIOS_IPV6_PEER_AGING_LIFETIME_SECONDS = 2
 MINIOS_IPV6_PEER_ETH_IPV4 = 0x0800
 MINIOS_IPV6_PEER_ETH_ARP = 0x0806
 MINIOS_IPV6_PEER_ETH_IPV6 = 0x86DD
+MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD = b"ext-echo"
 
 
 def checksum(data):
@@ -169,10 +170,21 @@ class Peer:
         elif next_header == 6:
             self._handle_tcp6(src, dst, body, addr, src_mac)
 
-    def _ipv6_send(self, src, dst, next_header, body, dst_mac, addr, hop_limit=255):
-        header = struct.pack("!IHBB", 0x60000000, len(body), next_header, hop_limit) + src + dst
-        frame = self._ethernet(dst_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_IPV6, header + body)
+    def _ipv6_send(self, src, dst, next_header, body, dst_mac, addr, hop_limit=255, extensions=b"",
+                   first_next_header=0):
+        payload = extensions + body
+        header_next = first_next_header if extensions else next_header
+        header = struct.pack("!IHBB", 0x60000000, len(payload), header_next, hop_limit) + src + dst
+        frame = self._ethernet(dst_mac, MINIOS_IPV6_PEER_PEER_MAC, MINIOS_IPV6_PEER_ETH_IPV6, header + payload)
         self._send(frame, addr)
+
+    def _ipv6_extension_chain(self, upper_next_header):
+        # Hop-by-Hop -> Routing(segments_left=0) -> atomic Fragment -> Destination Options -> upper layer。
+        hop_by_hop = bytes((43, 0, 1, 4, 0, 0, 0, 0))
+        routing = bytes((44, 0, 0, 0, 0, 0, 0, 0))
+        fragment = bytes((60, 0, 0, 0, 0, 0, 0, 1))
+        destination = bytes((upper_next_header, 0, 1, 4, 0, 0, 0, 0))
+        return hop_by_hop + routing + fragment + destination, 0
 
     def _handle_icmpv6(self, src, dst, body, addr, src_mac):
         if len(body) < 8:
@@ -271,17 +283,22 @@ class Peer:
             reply = self._dns_response(payload, answer)
             self._send_udp6(dst, src, dport, sport, reply, src_mac, addr)
         elif dst in (MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR) and dport == MINIOS_IPV6_PEER_ECHO_PORT:
-            self._send_udp6(dst, src, dport, sport, payload, src_mac, addr)
+            self._send_udp6(dst, src, dport, sport, payload, src_mac, addr,
+                            extensions=payload == MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD)
         elif dst == MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR and dport == MINIOS_IPV6_PEER_ECHO_PORT and is_local_source:
             self._send_udp6(dst, src, dport, sport, payload, src_mac, addr)
 
-    def _send_udp6(self, src, dst, sport, dport, payload, dst_mac, addr):
+    def _send_udp6(self, src, dst, sport, dport, payload, dst_mac, addr, extensions=False):
         udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload
         csum = ipv6_checksum(src, dst, 17, udp)
         if csum == 0:
             csum = 0xFFFF
         udp = udp[:6] + struct.pack("!H", csum) + udp[8:]
-        self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64)
+        if extensions:
+            extension_bytes, first_next = self._ipv6_extension_chain(17)
+            self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64, extension_bytes, first_next)
+        else:
+            self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64)
 
     def _send_tcp6(self, src, dst, sport, dport, seq, ack, flags, payload, dst_mac, addr):
         offset = 5 << 4

@@ -353,6 +353,41 @@ int32_t external() {
     return 0;
 }
 
+int32_t extensions() {
+    constexpr uint8_t MINIOS_LAB_IPV6_EXT_ECHO_ADDR[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
+    constexpr uint16_t MINIOS_LAB_IPV6_EXT_ECHO_PORT = 5353;
+    constexpr int32_t MINIOS_LAB_IPV6_EXT_WAIT_MS = 500;
+    const auto fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return 1;
+    }
+    sockaddr_in6 echo{};
+    echo.sin6_family = AF_INET6;
+    echo.sin6_port = htons(MINIOS_LAB_IPV6_EXT_ECHO_PORT);
+    memcpy(&echo.sin6_addr, MINIOS_LAB_IPV6_EXT_ECHO_ADDR, 16);
+    constexpr char MINIOS_LAB_IPV6_EXT_PAYLOAD[] = "ext-echo";
+    if (sendto(fd, MINIOS_LAB_IPV6_EXT_PAYLOAD, sizeof(MINIOS_LAB_IPV6_EXT_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_EXT_PAYLOAD) - 1)) {
+        close(fd);
+        return 2;
+    }
+    uint8_t reply[64]{};
+    ssize_t received = 0;
+    if (!wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 3;
+    }
+    close(fd);
+    if (received != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_EXT_PAYLOAD) - 1)) {
+        return 4;
+    }
+    if (memcmp(reply, MINIOS_LAB_IPV6_EXT_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        return 4;
+    }
+    return 0;
+}
+
 int32_t slaac() {
     constexpr uint8_t MINIOS_LAB_IPV6_SLAAC_DNS_ADDR[] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53};
     constexpr uint8_t MINIOS_LAB_IPV6_SLAAC_ECHO_ADDR[] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
@@ -719,6 +754,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto external_result = external();
     if (external_result) {
         return 40 + external_result;
+    }
+    const auto extension_result = extensions();
+    if (extension_result) {
+        return 45 + extension_result;
     }
     const auto slaac_result = slaac();
     if (slaac_result) {

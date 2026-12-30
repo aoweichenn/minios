@@ -224,6 +224,8 @@ struct FileOps {
     bool write_returns_errno = false;
 };
 
+constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
+
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
@@ -243,6 +245,9 @@ struct Superblock {
     lib::Atomic<u64> name_changes{0};
     const Superblock* lower = nullptr;
     const Superblock* upper = nullptr;
+    // 多层联合视图的全部下层 superblock，用于名字发布后的目录项失效。
+    const Superblock* lower_layers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+    usize lower_layer_count = 0;
     const lib::Atomic<u64>* external_version = nullptr;
     [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
@@ -630,6 +635,9 @@ Superblock* create_minifs(bool format_if_needed = true);
 // 后备挂载的生存期必须覆盖联合视图，容器私有上层由调用者提供。
 Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Superblock* private_upper = nullptr,
                              proc::userns::UserNamespace* owner = nullptr);
+// 多下层联合视图：lower_paths[0] 优先级最高，层数不超过 MINIOS_FS_OVERLAY_LOWER_LIMIT。
+Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
+                             Superblock* private_upper = nullptr, proc::userns::UserNamespace* owner = nullptr);
 // 创建以 root 为视图根的 cgroup2 挂载 superblock；调用者持有挂载表引用。
 Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner = nullptr);
 

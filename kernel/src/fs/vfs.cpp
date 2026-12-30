@@ -1604,11 +1604,16 @@ u64 Superblock::lookup_version() const {
         version += this->external_version->load();
     }
     // 任一层发布名字或切换快照后，旧的正、负目录项都必须重查。
-    const Superblock* layers[]{this->lower, this->upper == this->lower ? nullptr : this->upper};
-    for (const auto* layer : layers) {
-        if (layer) {
+    for (usize i = 0; i < this->lower_layer_count; ++i) {
+        if (const auto* layer = this->lower_layers[i]) {
             version += layer->name_changes.load() + layer->namespace_version.load();
         }
+    }
+    if (!this->lower_layer_count && this->lower) {
+        version += this->lower->name_changes.load() + this->lower->namespace_version.load();
+    }
+    if (this->upper && this->upper != this->lower) {
+        version += this->upper->name_changes.load() + this->upper->namespace_version.load();
     }
     return version;
 }
@@ -3688,7 +3693,8 @@ bool overlay_option_key(const char* token, usize length, const char* key) {
 }
 
 struct OverlayMountOptions {
-    PathText lower;
+    PathText lower[MINIOS_FS_OVERLAY_LOWER_LIMIT];
+    usize lower_count = 0;
     PathText upper;
     PathText work;
 };
@@ -3716,6 +3722,29 @@ bool assign_overlay_path(PathText& target, const char* value, usize length, bool
     return true;
 }
 
+bool append_overlay_lower(OverlayMountOptions& options, const char* value, usize length) {
+    if (!length) {
+        return false;
+    }
+    usize start = 0;
+    for (usize i = 0; i <= length; ++i) {
+        if (i != length && value[i] != ':') {
+            continue;
+        }
+        if (i == start || options.lower_count >= MINIOS_FS_OVERLAY_LOWER_LIMIT) {
+            return false;
+        }
+        auto present = false;
+        auto& target = options.lower[options.lower_count];
+        if (!assign_overlay_path(target, value + start, i - start, present) || !present) {
+            return false;
+        }
+        ++options.lower_count;
+        start = i + 1;
+    }
+    return options.lower_count != 0;
+}
+
 bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     if (!data || !data[0]) {
         return false;
@@ -3737,9 +3766,13 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
         if (overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY) && equals == end) {
             // 课程 overlayfs 直接使用内存 xattr，无需额外命名空间开关。
         } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
-            if (!assign_overlay_path(options.lower, equals + 1, static_cast<usize>(end - equals - 1), have_lower)) {
+            if (have_lower) {
                 return false;
             }
+            if (!append_overlay_lower(options, equals + 1, static_cast<usize>(end - equals - 1))) {
+                return false;
+            }
+            have_lower = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY)) {
             if (!assign_overlay_path(options.upper, equals + 1, static_cast<usize>(end - equals - 1), have_upper)) {
                 return false;
@@ -3801,7 +3834,6 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (!options || !parse_overlay_options(data, *options)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    const auto& lower = options->lower;
     const auto& upper = options->upper;
     const auto& work = options->work;
     PathWrite paths;
@@ -3811,12 +3843,14 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
         return resolved;
     }
-    DentryRef lower_directory;
+    DentryRef lower_directories[MINIOS_FS_OVERLAY_LOWER_LIMIT];
     DentryRef upper_directory;
     DentryRef work_directory;
-    resolved = lookup_mount_directory(lower.data(), lower_directory);
-    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
-        return resolved;
+    for (usize i = 0; i < options->lower_count; ++i) {
+        resolved = lookup_mount_directory(options->lower[i].data(), lower_directories[i]);
+        if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+            return resolved;
+        }
     }
     resolved = lookup_mount_directory(upper.data(), upper_directory);
     if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
@@ -3826,12 +3860,8 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
         return resolved;
     }
-    auto* const lower_inode = lower_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     auto* const upper_inode = upper_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     auto* const work_inode = work_directory->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
-    if (!lower_inode) {
-        return MINIOS_FS_ERROR_MISSING_CODE;
-    }
     if (!upper_inode) {
         return MINIOS_FS_ERROR_MISSING_CODE;
     }
@@ -3844,11 +3874,19 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (upper_inode == work_inode) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (lower_inode == upper_inode) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
-    }
-    if (lower_inode == work_inode) {
-        return MINIOS_FS_ERROR_INVALID_CODE;
+    const char* lower_paths[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+    for (usize i = 0; i < options->lower_count; ++i) {
+        auto* const lower_inode = lower_directories[i]->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!lower_inode) {
+            return MINIOS_FS_ERROR_MISSING_CODE;
+        }
+        if (lower_inode == upper_inode) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (lower_inode == work_inode) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        lower_paths[i] = options->lower[i].data();
     }
     if (!work_inode->iops || !work_inode->iops->readdir) {
         return MINIOS_FS_ERROR_INVALID_CODE;
@@ -3859,7 +3897,7 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     }
     auto* const current_task = sched::current();
     auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
-    auto* const sb = create_overlayfs(lower.data(), upper.data(), nullptr, owner);
+    auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }

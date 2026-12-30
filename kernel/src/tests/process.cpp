@@ -57,18 +57,31 @@ void check_area(mm::MmStruct* space, usize index) {
     KASSERT(area->flags & mm::MINIOS_MM_VMA_READ_MASK, "VMA permissions");
 }
 
-usize check_index(const mm::VmArea* node, usize& visited) {
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+void check_index(const mm::MmStruct* space, usize expected) {
+    KASSERT(space->vma_index.valid(), "invalid VMA red-black tree");
+    KASSERT(space->vma_index.size() == expected, "VMA index lost nodes");
+}
+#else
+usize check_avl_index(const mm::VmArea* node, usize& visited) {
     if (!node) {
         return 0;
     }
     ++visited;
-    const auto left = check_index(node->lower, visited);
-    const auto right = check_index(node->higher, visited);
+    const auto left = check_avl_index(node->lower, visited);
+    const auto right = check_avl_index(node->higher, visited);
     KASSERT(left <= right + 1 && right <= left + 1, "unbalanced VMA index");
     const auto height = 1 + (left > right ? left : right);
     KASSERT(height == node->height, "incorrect VMA index height");
     return height;
 }
+
+void check_index(const mm::MmStruct* space, usize expected) {
+    usize visited = 0;
+    check_avl_index(space->lookup_root, visited);
+    KASSERT(visited == expected, "VMA index lost nodes");
+}
+#endif
 
 void measure_vmas(usize count, Order order, const char* label, bool alternate = false) {
     auto* const space = mm::mm_create();
@@ -96,9 +109,7 @@ void measure_vmas(usize count, Order order, const char* label, bool alternate = 
         const auto* const hole = mm::mm_find_vma(space, probe_address(i) + mm::MINIOS_MM_PAGE_SIZE_BYTES);
         KASSERT(!hole, "VMA gap filled");
     }
-    usize visited = 0;
-    check_index(space->lookup_root, visited);
-    KASSERT(visited == count, "VMA index lost nodes");
+    check_index(space, count);
     const auto release = arch::read_time();
     const auto unmapped = mm::mm_munmap(space, probe_address(0), count * MINIOS_MM_VMA_STRIDE_BYTES);
     KASSERT(unmapped && space->vmas.empty(), "VMA unmap");
@@ -111,7 +122,7 @@ void measure_vmas(usize count, Order order, const char* label, bool alternate = 
         "first=%lu next1023=%lu visits=%lu builds=%lu\n",
         count, lookup - begin, checked - lookup, end - release, label, warm - lookup, checked - warm, visits, builds);
     KASSERT(builds == 1, "VMA index rebuilt during stable lookups");
-    constexpr usize MINIOS_MM_VMA_SEARCH_LIMIT = 40;  // 低 256 GiB 最多 2^26 页，AVL 高度不超过 38。
+    constexpr usize MINIOS_MM_VMA_SEARCH_LIMIT = 128;  // Covers AVL/RB worst-case paths for at most 2^26 pages.
     KASSERT(visits <= MINIOS_MM_VMA_SEARCH_LIMIT * count, "VMA insertion exceeds bounded search");
     if (order != MINIOS_MM_VMA_ORDER_MIXED) {
         KASSERT(visits <= 2 * count, "ordered VMA insertion scanned the address space");
@@ -133,6 +144,7 @@ void check_vma_gap() {
     const auto* const joined = mm::mm_find_vma(space, middle);
     KASSERT(joined && joined->start == first, "VMA left merge");
     KASSERT(joined->end == last + MINIOS_MM_VMA_TEST_BYTES, "VMA right merge");
+    check_index(space, 1);
     mm::mm_destroy(space);
 }
 

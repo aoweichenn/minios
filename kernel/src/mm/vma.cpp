@@ -94,6 +94,11 @@ void mm_destroy(MmStruct* mm) {
     }
     // Remove all rmap references to `mm` BEFORE freeing page tables & MmStruct
     vmscan::rmap_remove_all_mm(mm);
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    mm->vma_index.clear();
+#else
+    mm->lookup_root = nullptr;
+#endif
 
     while (!mm->vmas.empty()) {
         lib::ListHead* node = mm->vmas.pop_front();
@@ -246,6 +251,60 @@ void merge_neighbors(MmStruct* mm) {
 
 // 显式地址必须可用，不覆盖旧映射。自动分配从头找第一个能放下的空隙。
 // 找到可用区间后才分配描述符，失败时不改变原地址空间。
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+void clear_index(MmStruct& mm) {
+    mm.vma_index.clear();
+}
+
+void ensure_index(MmStruct* mm) {
+    if (!mm->vma_index.empty()) {
+        return;
+    }
+    for (auto* it = mm->vmas.next; it != &mm->vmas; it = it->next) {
+        const auto inserted = mm->vma_index.insert(*area_of(it));
+        KASSERT(inserted, "duplicate VMA index key");
+    }
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    if (!mm->vmas.empty()) {
+        ++mm->index_builds;
+    }
+#endif
+}
+
+// 定位第一个结束地址超过 hint 的区域。顺序构建只查链表两端，乱序时才启用索引。
+lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
+    if (mm->vmas.empty()) {
+        return mm->vmas.next;
+    }
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    ++mm->insertion_visits;
+#endif
+    if (hint < area_of(mm->vmas.next)->end) {
+        return mm->vmas.next;
+    }
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    ++mm->insertion_visits;
+#endif
+    if (hint >= area_of(mm->vmas.prev)->end) {
+        return &mm->vmas;
+    }
+    ensure_index(mm);
+#ifdef MINIOS_MM_VMA_BENCH_ENABLED
+    auto* const visits = &mm->insertion_visits;
+#else
+    auto* const visits = static_cast<usize*>(nullptr);
+#endif
+    auto* const floor = mm->vma_index.floor(hint, visits);
+    if (floor != nullptr && floor->end > hint) {
+        return &floor->link;
+    }
+    auto* const next = mm->vma_index.upper_bound(hint, visits);
+    if (next != nullptr) {
+        return &next->link;
+    }
+    return &mm->vmas;
+}
+#else
 i32 height(const VmArea* node) {
     return node ? node->height : 0;
 }
@@ -316,6 +375,10 @@ static VmArea* build_index(lib::ListHead*& next, usize count) {
     return node;
 }
 
+void clear_index(MmStruct& mm) {
+    mm.lookup_root = nullptr;
+}
+
 void ensure_index(MmStruct* mm) {
     if (!mm->lookup_root) {
         usize count = 0;
@@ -363,6 +426,7 @@ lib::ListHead* insertion_position(MmStruct* mm, vaddr_t hint) {
     }
     return candidate;
 }
+#endif
 
 bool fits_before(const VmArea& next, vaddr_t start, usize bytes) {
     return next.start >= start && bytes <= next.start - start;
@@ -413,6 +477,9 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     node->start = start;
     node->end = start + bytes;
     pos->push_back(&node->link);
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    const auto index_active = !mm->vma_index.empty();
+#endif
     // 插入只改变两条相邻边，无需重新扫描整张链表。
     auto* joined = node;
     bool inserted = true;
@@ -429,15 +496,29 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     if (pos != &mm->vmas) {
         auto* const right = area_of(pos);
         if (mergeable(*joined, *right)) {
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+            if (index_active) {
+                const auto removed = mm->vma_index.erase(right->start);
+                KASSERT(removed == right, "VMA index erase mismatch");
+            }
+#else
             mm->lookup_root = nullptr;  // 即将释放索引中的已有节点。
+#endif
             joined->end = right->end;
             right->link.unlink();
             delete right;
         }
     }
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    if (inserted && index_active) {
+        const auto inserted_index = mm->vma_index.insert(*joined);
+        KASSERT(inserted_index, "duplicate VMA index key");
+    }
+#else
     if (inserted && mm->lookup_root) {
         mm->lookup_root = index_insert(mm->lookup_root, joined);
     }
+#endif
     return start;
 }
 
@@ -570,7 +651,7 @@ bool isolate_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
         return false;
     }
     // 先切右边，让两条边界落在同一 VMA 的情况也保留原 first。
-    mm->lookup_root = nullptr;
+    clear_index(*mm);
     if (right) {
         split_area(last, end, right);
     }
@@ -694,6 +775,13 @@ bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
 
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
     ensure_index(mm);
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    auto* const candidate = mm->vma_index.floor(va);
+    if (candidate != nullptr && va < candidate->end) {
+        return candidate;
+    }
+    return nullptr;
+#else
     auto* node = mm->lookup_root;
     while (node) {
         if (va < node->start) {
@@ -705,6 +793,7 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
         }
     }
     return nullptr;
+#endif
 }
 
 vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags) {

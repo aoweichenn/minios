@@ -33,6 +33,48 @@ void record_error_locked(Inode& inode) {
     inode.writeback_error = g_writeback_sequence;
 }
 
+CachedPage* find_page_locked(Inode& inode, u64 page_index) {
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+    return inode.page_cache_tree.find(page_index);
+#else
+    for (auto* cur = inode.cached_pages.next; cur != &inode.cached_pages; cur = cur->next) {
+        auto* const page = lib::container_of(cur, &CachedPage::inode_link);
+        if (page->page_index == page_index) {
+            return page;
+        }
+    }
+    return nullptr;
+#endif
+}
+
+bool insert_page_locked(Inode& inode, CachedPage& page) {
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+    return inode.page_cache_tree.insert(page.page_index, &page);
+#else
+    (void)inode;
+    (void)page;
+    return true;
+#endif
+}
+
+void erase_page_locked(Inode& inode, CachedPage& page) {
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+    const auto removed = inode.page_cache_tree.erase(page.page_index);
+    KASSERT(removed == &page, "page cache index erase mismatch");
+#else
+    (void)inode;
+    (void)page;
+#endif
+}
+
+void clear_page_index_locked(Inode& inode) {
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+    inode.page_cache_tree.clear();
+#else
+    (void)inode;
+#endif
+}
+
 bool writeback_page_unlocked(CachedPage* cp) {
     auto* const inode = cp->inode;
     sync::IrqLockGuard writer(inode->writeback_lock);
@@ -122,6 +164,7 @@ bool evict_one(usize target) {
         const auto clean = !page->invalidated && !page->dirty;
         const auto ready = ok && clean;
         if (exclusive && ready) {
+            erase_page_locked(*page->inode, *page);
             page->lru_link.unlink();
             page->inode_link.unlink();
             page->invalidated = true;
@@ -159,16 +202,14 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
     {
         sync::IrqLockGuard g(g_pc_lock);
         generation = inode->cache_generation;
-        for (lib::ListHead* cur = inode->cached_pages.next; cur != &inode->cached_pages; cur = cur->next) {
-            CachedPage* cp = lib::container_of(cur, &CachedPage::inode_link);
-            if (cp->page_index == page_index) {
-                ++cp->refcount;
-                // Promote to MRU head
-                cp->lru_link.unlink();
-                g_lru_list.push_front(&cp->lru_link);
-                ++g_hits;
-                return cp;
-            }
+        auto* const cached = find_page_locked(*inode, page_index);
+        if (cached != nullptr) {
+            ++cached->refcount;
+            // Promote to MRU head
+            cached->lru_link.unlink();
+            g_lru_list.push_front(&cached->lru_link);
+            ++g_hits;
+            return cached;
         }
         ++g_misses;
     }
@@ -221,15 +262,22 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
         return nullptr;
     }
     // 从磁盘读入期间另一个核可能已发布同一页。
-    for (auto* it = inode->cached_pages.next; it != &inode->cached_pages; it = it->next) {
-        auto* const current = lib::container_of(it, &CachedPage::inode_link);
-        if (current->page_index == page_index) {
-            ++current->refcount;
-            g_pc_lock.unlock_irqrestore(irq);
-            mm::buddy::free_page(pa);
-            delete cp;
-            return current;
+    auto* const current = find_page_locked(*inode, page_index);
+    if (current != nullptr) {
+        ++current->refcount;
+        g_pc_lock.unlock_irqrestore(irq);
+        mm::buddy::free_page(pa);
+        delete cp;
+        return current;
+    }
+    if (!insert_page_locked(*inode, *cp)) {
+        g_pc_lock.unlock_irqrestore(irq);
+        mm::buddy::free_page(pa);
+        delete cp;
+        if (failure) {
+            *failure = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         }
+        return nullptr;
     }
     mm::buddy::pa_to_page(pa)->flags |= mm::MINIOS_MM_PAGE_CACHE_MASK;
     inode->cached_pages.push_back(&cp->inode_link);
@@ -269,14 +317,10 @@ bool prepare_direct(Inode& inode, u64 index, CachedPage*& pinned) {
     pinned = nullptr;
     {
         sync::IrqLockGuard guard(g_pc_lock);
-        const auto& pages = inode.cached_pages;
-        for (auto* it = pages.next; it != &pages; it = it->next) {
-            auto* const page = lib::container_of(it, &CachedPage::inode_link);
-            if (page->page_index == index) {
-                ++page->refcount;
-                pinned = page;
-                break;
-            }
+        auto* const page = find_page_locked(inode, index);
+        if (page != nullptr) {
+            ++page->refcount;
+            pinned = page;
         }
     }
     if (!pinned) {
@@ -354,6 +398,7 @@ bool sync_inode(Inode* inode) {
 namespace {
 void discard_locked(Inode* inode) {
     ++inode->cache_generation;
+    clear_page_index_locked(*inode);
     while (!inode->cached_pages.empty()) {
         lib::ListHead* node = inode->cached_pages.pop_front();
         CachedPage* cp = lib::container_of(node, &CachedPage::inode_link);
@@ -434,13 +479,7 @@ usize readahead(Inode* inode, u64 start_page, usize nr_pages) {
         bool exists = false;
         {
             sync::IrqLockGuard g(g_pc_lock);
-            for (lib::ListHead* cur = inode->cached_pages.next; cur != &inode->cached_pages; cur = cur->next) {
-                CachedPage* cp = lib::container_of(cur, &CachedPage::inode_link);
-                if (cp->page_index == idx) {
-                    exists = true;
-                    break;
-                }
-            }
+            exists = find_page_locked(*inode, idx) != nullptr;
         }
         if (exists) {
             continue;

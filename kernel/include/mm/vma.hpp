@@ -4,6 +4,7 @@
 #include <arch/cpu_set.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
+#include <lib/rb_tree.hpp>
 #include <lib/types.hpp>
 #include <mm/sv39.hpp>
 #include <sync/spinlock.hpp>
@@ -54,17 +55,34 @@ private:
 
 // Virtual Memory Area (analogous to Linux `struct vm_area_struct`)
 struct VmArea {
-    // 查找索引不拥有节点。插入时按需维护 AVL 索引，删除和拆分后按需重建。
-    VmArea* lower = nullptr;
-    VmArea* higher = nullptr;
     vaddr_t start = 0;  // Page-aligned inclusive
     vaddr_t end = 0;    // Page-aligned exclusive
     u32 flags = 0;
-    u8 height = 1;           // 使用原有对齐空隙。
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    // The intrusive red-black index node is owned by the VMA and maintained by
+    // MmStruct::vma_index while the index is active.
+    lib::RbNode rb_node{};
+#else
+    // The AVL lookup index does not own nodes. Inserts maintain it on demand;
+    // deletion and splitting drop the root so the next lookup rebuilds it.
+    VmArea* lower = nullptr;
+    VmArea* higher = nullptr;
+    u8 height = 1;  // 使用原有对齐空隙。
+#endif
     MappedInode vm_inode{};  // Backing VFS inode (when VM_FILE is set)
     u64 vm_pgoff = 0;        // Page offset within file (4 KiB units)
     lib::ListHead link{};
 };
+
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+namespace detail {
+struct VmaIndexKey {
+    using Key = vaddr_t;
+    static Key key(const VmArea& area) { return area.start; }
+};
+using VmaIndex = lib::RbTree<VmArea, &VmArea::rb_node, VmaIndexKey>;
+}  // namespace detail
+#endif
 
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
 struct MmStruct {
@@ -72,7 +90,11 @@ struct MmStruct {
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
     lib::ListHead registry_link{};
+#ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
+    detail::VmaIndex vma_index{};
+#else
     VmArea* lookup_root = nullptr;
+#endif
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
     // 只统计定位插入点和重建查询索引的工作量。调用者独占地址空间或持有 lock。
     u64 insertion_visits = 0;

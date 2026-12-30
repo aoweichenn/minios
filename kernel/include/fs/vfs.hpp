@@ -6,6 +6,7 @@
 #include <fs/page_cache.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
+#include <lib/radix_tree.hpp>
 #include <lib/types.hpp>
 #include <sched/task.hpp>
 #include <sync/seqlock.hpp>
@@ -161,6 +162,11 @@ struct Inode {
 
     // Embedded Page Cache list head for this inode (AddressSpace)
     lib::ListHead cached_pages{};
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+    // Optional O(log n) page-index lookup plugin; the list remains the
+    // traversal and lifetime owner for invalidation and writeback.
+    lib::RadixTree<CachedPage> page_cache_tree{};
+#endif
 
     void init_lists() { this->cached_pages.init(); }
 };

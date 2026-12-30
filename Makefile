@@ -49,6 +49,29 @@ ifeq ($(INTERACTIVE),1)
 CXXFLAGS += -DMINIOS_SHELL_UART_INTERACTIVE_ENABLED=1
 endif
 
+# Compile-time data-structure plugins. Set to 0 to keep the simple baseline.
+VMA_RB_TREE ?= 1
+PAGE_CACHE_RADIX_TREE ?= 1
+ifneq ($(filter 0 1,$(VMA_RB_TREE)),)
+else
+$(error VMA_RB_TREE must be 0 or 1)
+endif
+ifneq ($(filter 0 1,$(PAGE_CACHE_RADIX_TREE)),)
+else
+$(error PAGE_CACHE_RADIX_TREE must be 0 or 1)
+endif
+ifeq ($(VMA_RB_TREE),1)
+CXXFLAGS += -DMINIOS_MM_VMA_RB_TREE_ENABLED
+endif
+ifeq ($(PAGE_CACHE_RADIX_TREE),1)
+CXXFLAGS += -DMINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+endif
+
+PAGE_CACHE_BENCH ?= 0
+ifeq ($(PAGE_CACHE_BENCH),1)
+CXXFLAGS += -DMINIOS_FS_PAGE_CACHE_BENCH_ENABLED
+endif
+
 # 显式列出本课参与链接的源文件，保留入口和对象的次序。
 ASM_SRCS := \
 	kernel/src/arch/riscv64/boot/entry.S \
@@ -401,6 +424,8 @@ help:
 	@echo "make check-flow - check branch and loop conditions"
 	@echo "make check-constants - validate constant names"
 	@echo "make check-layers / check-headers / check-contracts / compdb / tidy / check-format / format / test-host / test-shell / test-lab"
+	@echo "VMA_RB_TREE=0 / PAGE_CACHE_RADIX_TREE=0 - disable compile-time data-structure plugins"
+	@echo "PAGE_CACHE_BENCH=1 - print page-cache lookup benchmark ticks at boot"
 	@echo "make shell / utm    - build a separate interactive image"
 
 -include $(OBJS:.o=.d)

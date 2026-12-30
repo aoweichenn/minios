@@ -123,6 +123,54 @@ static void test_tmpfs_limits() {
     lib::kprintf("[limits] tmpfs sparse 1 GiB + sync: PASS\n");
 }
 
+static void test_page_cache_sparse_index() {
+    page_cache::shrink_lru(0);
+    Inode node{};
+    node.init_lists();
+    node.max_bytes = ~0ULL;
+    node.size = 1ULL << 40;
+    InodeOps ops{};
+    ops.read_page = [](Inode*, u64 index, void* dst) {
+        memset(dst, static_cast<u8>(index & 0xFFU), mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        return true;
+    };
+    node.iops = &ops;
+    constexpr u64 MINIOS_FS_TEST_SPARSE_KEYS[] = {0, 1, 63, 64, 4095, 4096, 1ULL << 32};
+    constexpr usize MINIOS_FS_TEST_SPARSE_COUNT =
+        sizeof(MINIOS_FS_TEST_SPARSE_KEYS) / sizeof(MINIOS_FS_TEST_SPARSE_KEYS[0]);
+    CachedPage* cached[MINIOS_FS_TEST_SPARSE_COUNT]{};
+    for (usize i = 0; i < MINIOS_FS_TEST_SPARSE_COUNT; ++i) {
+        FileError failure = FileError::MINIOS_FS_ERROR_NONE_CODE;
+        auto* const page = page_cache::get_page(&node, MINIOS_FS_TEST_SPARSE_KEYS[i], &failure);
+        KASSERT(page != nullptr, "sparse page cache miss failed");
+        KASSERT(page->page_index == MINIOS_FS_TEST_SPARSE_KEYS[i], "page cache index mismatch");
+        cached[i] = page;
+    }
+    for (usize i = 0; i < MINIOS_FS_TEST_SPARSE_COUNT; ++i) {
+        auto* const page = page_cache::get_page(&node, MINIOS_FS_TEST_SPARSE_KEYS[i]);
+        KASSERT(page == cached[i], "sparse page cache lookup mismatch");
+        page_cache::release_page(page);
+        page_cache::release_page(cached[i]);
+    }
+#ifdef MINIOS_FS_PAGE_CACHE_RADIX_TREE_ENABLED
+#ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
+    const auto live_before = mm::slub::stats().live_objects;
+    const auto free_before = mm::buddy::stats().free_pages;
+    auto& fault = sched::current()->heap_fault;
+    fault.remaining = 2;
+    FileError failure = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    auto* const failed = page_cache::get_page(&node, 1ULL << 34, &failure);
+    fault.remaining = 0;
+    KASSERT(failed == nullptr, "radix tree allocation failure published a page");
+    KASSERT(failure == FileError::MINIOS_FS_ERROR_MEMORY_CODE, "radix tree allocation failure error");
+    KASSERT(mm::slub::stats().live_objects == live_before, "radix tree failure leaked heap objects");
+    KASSERT(mm::buddy::stats().free_pages == free_before, "radix tree failure leaked pages");
+#endif
+#endif
+    KASSERT(page_cache::invalidate_inode(&node), "sparse cache invalidation failed");
+    KASSERT(node.cached_pages.empty(), "sparse cache retained pages after invalidation");
+}
+
 static void test_dirty_retry() {
     page_cache::shrink_lru(0);
     Inode node{};
@@ -1545,13 +1593,59 @@ static void check_queue_deadline() {
     KASSERT(ready && time == 2, "virtio completion not observed");
 }
 
+#ifdef MINIOS_FS_PAGE_CACHE_BENCH_ENABLED
+namespace {
+void bench_page_cache_index() {
+    page_cache::shrink_lru(0);
+    Inode node{};
+    node.init_lists();
+    node.max_bytes = ~0ULL;
+    InodeOps ops{};
+    ops.read_page = [](Inode*, u64, void* dst) {
+        memset(dst, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        return true;
+    };
+    node.iops = &ops;
+    constexpr usize MINIOS_FS_TEST_BENCH_PAGES = 1024;
+    constexpr usize MINIOS_FS_TEST_BENCH_LOOKUPS = 4096;
+    constexpr u64 MINIOS_FS_TEST_BENCH_MULTIPLIER = 4051;
+    constexpr u64 MINIOS_FS_TEST_BENCH_OFFSET = 17;
+    node.size = static_cast<u64>(MINIOS_FS_TEST_BENCH_PAGES) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    for (usize i = 0; i < MINIOS_FS_TEST_BENCH_PAGES; ++i) {
+        auto* const page = page_cache::get_page(&node, static_cast<u64>(i));
+        KASSERT(page != nullptr, "page cache benchmark fill failed");
+        page_cache::release_page(page);
+    }
+    const auto begin = arch::read_time();
+    u64 checksum = 0;
+    for (usize i = 0; i < MINIOS_FS_TEST_BENCH_LOOKUPS; ++i) {
+        const auto index =
+            (i * MINIOS_FS_TEST_BENCH_MULTIPLIER + MINIOS_FS_TEST_BENCH_OFFSET) % MINIOS_FS_TEST_BENCH_PAGES;
+        auto* const page = page_cache::get_page(&node, static_cast<u64>(index));
+        KASSERT(page != nullptr && page->page_index == static_cast<u64>(index), "page cache benchmark lookup failed");
+        checksum += page->page_index;
+        page_cache::release_page(page);
+    }
+    const auto end = arch::read_time();
+    KASSERT(page_cache::invalidate_inode(&node), "page cache benchmark cleanup failed");
+    lib::kprintf("[page-cache-bench] pages=%lu lookups=%lu ticks=%lu checksum=%lu\n",
+                 static_cast<u64>(MINIOS_FS_TEST_BENCH_PAGES), static_cast<u64>(MINIOS_FS_TEST_BENCH_LOOKUPS),
+                 end - begin, checksum);
+}
+}  // namespace
+#endif
+
 void check_filesystems() {
+#ifdef MINIOS_FS_PAGE_CACHE_BENCH_ENABLED
+    bench_page_cache_index();
+#endif
     check_queue_deadline();
     test_directory_io();
     test_open_unlink();
     test_index_io();
     test_growth_rollback();
     lib::kprintf("[storage] directory I/O, last close and index retry: PASS\n");
+    test_page_cache_sparse_index();
     test_dirty_retry();
     test_writeback_history("/tmp/wb-history", fail_tmpfs_eviction);
     test_writeback_history("/overlay/wb-history", fail_tmpfs_eviction);

@@ -1742,6 +1742,9 @@ void check_filesystems() {
     constexpr char MINIOS_FS_TEST_MARKER_XATTR_NAME[] = "user.reboot";
     constexpr char MINIOS_FS_TEST_MARKER_XATTR_VALUE[] = "kept";
     constexpr u64 MINIOS_FS_TEST_MARKER_XATTR_BYTES = 4;
+    constexpr char MINIOS_FS_TEST_MARKER_LARGE_XATTR_NAME[] = "user.reboot.large";
+    constexpr u64 MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES = 8192;
+    constexpr u32 MINIOS_FS_TEST_MARKER_DYNAMIC_XATTR_COUNT = 16;
     constexpr u64 MINIOS_FS_TEST_MARKER_ATIME_NS = 500ULL * MINIOS_FS_TIME_NS_PER_SECOND;
     constexpr u64 MINIOS_FS_TEST_MARKER_MTIME_NS = 600ULL * MINIOS_FS_TIME_NS_PER_SECOND;
     File* persist_check = open(MINIOS_FS_TEST_MARKER_PATH, MINIOS_FS_OPEN_RDONLY_MODE);
@@ -1751,6 +1754,27 @@ void check_filesystems() {
         KASSERT(xlen == static_cast<i64>(MINIOS_FS_TEST_MARKER_XATTR_BYTES) &&
                     memcmp(xbuf, MINIOS_FS_TEST_MARKER_XATTR_VALUE, MINIOS_FS_TEST_MARKER_XATTR_BYTES) == 0,
                 "minifs xattr lost across reboot");
+        auto* const large_read = new u8[MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES];
+        KASSERT(large_read, "minifs large xattr read buffer");
+        const auto large_length = get_xattr(*persist_check->inode, MINIOS_FS_TEST_MARKER_LARGE_XATTR_NAME, large_read,
+                                            MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES);
+        KASSERT(large_length == static_cast<i64>(MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES),
+                "minifs large xattr lost across reboot");
+        for (u64 i = 0; i < MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES; ++i) {
+            KASSERT(large_read[i] == static_cast<u8>((i * 13U + 5U) & 0xFFU),
+                    "minifs large xattr content changed across reboot");
+        }
+        delete[] large_read;
+        for (u32 i = 0; i < MINIOS_FS_TEST_MARKER_DYNAMIC_XATTR_COUNT; ++i) {
+            char dynamic_name[32]{};
+            lib::ksnprintf(dynamic_name, sizeof(dynamic_name), "user.reboot%lu", static_cast<u64>(i));
+            u32 dynamic_value = 0;
+            const auto dynamic_length =
+                get_xattr(*persist_check->inode, dynamic_name, &dynamic_value, sizeof(dynamic_value));
+            const auto expected = static_cast<u32>(0x100U + i);
+            KASSERT(dynamic_length == static_cast<i64>(sizeof(dynamic_value)) && dynamic_value == expected,
+                    "minifs dynamic xattr lost across reboot");
+        }
         KASSERT(persist_check->inode->atime_ns == MINIOS_FS_TEST_MARKER_ATIME_NS, "minifs atime lost across reboot");
         KASSERT(persist_check->inode->mtime_ns == MINIOS_FS_TEST_MARKER_MTIME_NS, "minifs mtime lost across reboot");
         char mbuf[64]{};
@@ -1787,6 +1811,22 @@ void check_filesystems() {
         KASSERT(set_xattr(meta->inode, MINIOS_FS_TEST_MARKER_XATTR_NAME, MINIOS_FS_TEST_MARKER_XATTR_VALUE,
                           MINIOS_FS_TEST_MARKER_XATTR_BYTES, 0) == 0,
                 "set /mnt/boot_marker.txt xattr failed");
+        auto* const large_value = new u8[MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES];
+        KASSERT(large_value, "minifs large xattr write buffer");
+        for (u64 i = 0; i < MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES; ++i) {
+            large_value[i] = static_cast<u8>((i * 13U + 5U) & 0xFFU);
+        }
+        KASSERT(set_xattr(meta->inode, MINIOS_FS_TEST_MARKER_LARGE_XATTR_NAME, large_value,
+                          MINIOS_FS_TEST_MARKER_LARGE_XATTR_BYTES, 0) == 0,
+                "set /mnt/boot_marker.txt large xattr failed");
+        delete[] large_value;
+        for (u32 i = 0; i < MINIOS_FS_TEST_MARKER_DYNAMIC_XATTR_COUNT; ++i) {
+            char dynamic_name[32]{};
+            lib::ksnprintf(dynamic_name, sizeof(dynamic_name), "user.reboot%lu", static_cast<u64>(i));
+            const auto dynamic_value = static_cast<u32>(0x100U + i);
+            KASSERT(set_xattr(meta->inode, dynamic_name, &dynamic_value, sizeof(dynamic_value), 0) == 0,
+                    "set /mnt/boot_marker.txt dynamic xattr failed");
+        }
         KASSERT(change_times(meta->inode, MINIOS_FS_TEST_MARKER_ATIME_NS, MINIOS_FS_TEST_MARKER_MTIME_NS),
                 "set /mnt/boot_marker.txt times failed");
         KASSERT(fsync(meta), "fsync /mnt/boot_marker.txt metadata failed");

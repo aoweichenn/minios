@@ -251,17 +251,14 @@ void strip_internal_overlay_xattrs(Inode& inode) {
     if (!inode.xattrs) {
         return;
     }
-    usize kept = 0;
-    for (usize i = 0; i < inode.xattrs->count; ++i) {
-        if (is_internal_overlay_xattr(inode.xattrs->entries[i].name)) {
+    usize index = 0;
+    while (index < inode.xattrs->count) {
+        if (is_internal_overlay_xattr(inode.xattrs->entries[index].name)) {
+            inode.xattrs->remove_entry(index);
             continue;
         }
-        if (kept != i) {
-            inode.xattrs->entries[kept] = inode.xattrs->entries[i];
-        }
-        ++kept;
+        ++index;
     }
-    inode.xattrs->count = static_cast<u32>(kept);
 }
 
 bool read_overlay_redirect(const OverlayNode& node, Inode& inode, char* out, usize capacity) {

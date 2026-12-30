@@ -420,6 +420,138 @@ bool free_block_wal_locked(MetadataTransaction& tx, u64 phys_blk) {
     return flush_group_desc_wal_locked(g);
 }
 
+bool parse_xattr_chain_header(const u8* block, detail::XattrChainHeader& out) {
+    detail::XattrChainHeader header{};
+    memcpy(&header, block, sizeof(header));
+    if (header.magic != detail::MINIOS_FS_XATTR_CHAIN_MAGIC ||
+        header.version != detail::MINIOS_FS_XATTR_CHAIN_VERSION) {
+        return false;
+    }
+    if (!header.payload_len || header.payload_len > detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES) {
+        return false;
+    }
+    if (!header.total_length || header.total_length > detail::MINIOS_FS_XATTR_MAX_ENCODED_BYTES) {
+        return false;
+    }
+    out = header;
+    return true;
+}
+
+bool load_minifs_xattrs(Inode* v, u64 root_block) {
+    if (!root_block) {
+        return true;
+    }
+    if (!read_meta_blk(root_block, g_xattr_buf)) {
+        return false;
+    }
+    u32 magic = 0;
+    memcpy(&magic, g_xattr_buf, sizeof(magic));
+    if (magic != detail::MINIOS_FS_XATTR_CHAIN_MAGIC) {
+        return load_xattr_block(v, g_xattr_buf, sizeof(g_xattr_buf));
+    }
+    detail::XattrChainHeader header{};
+    if (!parse_xattr_chain_header(g_xattr_buf, header)) {
+        return false;
+    }
+    const auto total = static_cast<usize>(header.total_length);
+    auto* const logical = new u8[total];
+    if (!logical) {
+        return false;
+    }
+    u64 visited[detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT]{};
+    usize visited_count = 0;
+    usize offset = 0;
+    u64 current = root_block;
+    while (true) {
+        if (visited_count >= detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT) {
+            delete[] logical;
+            return false;
+        }
+        for (usize i = 0; i < visited_count; ++i) {
+            if (visited[i] == current) {
+                delete[] logical;
+                return false;
+            }
+        }
+        visited[visited_count++] = current;
+        if (!parse_xattr_chain_header(g_xattr_buf, header) || header.total_length != total) {
+            delete[] logical;
+            return false;
+        }
+        const auto payload = static_cast<usize>(header.payload_len);
+        if (offset + payload > total) {
+            delete[] logical;
+            return false;
+        }
+        memcpy(logical + offset, g_xattr_buf + detail::MINIOS_FS_XATTR_CHAIN_HEADER_BYTES, payload);
+        offset += payload;
+        const auto next = header.next_block;
+        if (!next) {
+            break;
+        }
+        if (offset == total || next >= g_sb_disk.total_blocks) {
+            delete[] logical;
+            return false;
+        }
+        if (!read_meta_blk(next, g_xattr_buf)) {
+            delete[] logical;
+            return false;
+        }
+        current = next;
+    }
+    if (offset != total) {
+        delete[] logical;
+        return false;
+    }
+    const auto loaded = load_xattr_block(v, logical, total);
+    delete[] logical;
+    return loaded;
+}
+
+bool free_xattr_chain_wal_locked(MetadataTransaction& tx, u64 root_block) {
+    if (!root_block) {
+        return true;
+    }
+    if (!read_meta_blk(root_block, g_xattr_buf)) {
+        return false;
+    }
+    u32 magic = 0;
+    memcpy(&magic, g_xattr_buf, sizeof(magic));
+    if (magic != detail::MINIOS_FS_XATTR_CHAIN_MAGIC) {
+        return free_block_wal_locked(tx, root_block);
+    }
+    u64 visited[detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT]{};
+    usize visited_count = 0;
+    u64 current = root_block;
+    while (current) {
+        if (visited_count >= detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT) {
+            return false;
+        }
+        for (usize i = 0; i < visited_count; ++i) {
+            if (visited[i] == current) {
+                return false;
+            }
+        }
+        if (visited_count && current >= g_sb_disk.total_blocks) {
+            return false;
+        }
+        if (visited_count && !read_meta_blk(current, g_xattr_buf)) {
+            return false;
+        }
+        detail::XattrChainHeader header{};
+        if (!parse_xattr_chain_header(g_xattr_buf, header)) {
+            return false;
+        }
+        const auto next = header.next_block;
+        if (!free_block_wal_locked(tx, current)) {
+            return false;
+        }
+        visited[visited_count++] = current;
+        current = next;
+    }
+    return true;
+}
+
 u32 alloc_inode_wal_locked(MetadataTransaction& tx, u32 preferred_group, FileError& error) {
     constexpr usize MINIOS_FS_MINIFS_BLOCK_WORDS = drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES / sizeof(u64);
     u32 ng = g_sb_disk.num_groups;
@@ -742,12 +874,9 @@ Inode* cache_inode_locked(const DiskInode& di) {
     v->iops = &MINIOS_FS_MINIFS_INODE_OPS;
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
     const auto xattr_block = inode_xattr_block(di);
-    if (xattr_block) {
-        const auto loaded_xattrs = read_meta_blk(xattr_block, g_xattr_buf);
-        if (!loaded_xattrs || !load_xattr_block(v, g_xattr_buf, sizeof(g_xattr_buf))) {
-            delete v;
-            return nullptr;
-        }
+    if (xattr_block && !load_minifs_xattrs(v, xattr_block)) {
+        delete v;
+        return nullptr;
     }
     const auto inserted = inode_ht_insert_locked(v);
     if (!inserted) {
@@ -877,10 +1006,15 @@ bool mini_store_xattrs(Inode* inode, const u8* data, usize length) {
     if (!loaded || di.ino != inode->ino) {
         return false;
     }
-    if (length > detail::MINIOS_FS_XATTR_BLOCK_BYTES) {
+    if (length > detail::MINIOS_FS_XATTR_MAX_ENCODED_BYTES) {
         return false;
     }
     if (length && !data) {
+        return false;
+    }
+    const auto block_count =
+        (length + detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES - 1) / detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES;
+    if (block_count > detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT) {
         return false;
     }
     MetadataTransaction tx;
@@ -889,30 +1023,45 @@ bool mini_store_xattrs(Inode* inode, const u8* data, usize length) {
     }
     const auto old_block = inode_xattr_block(di);
     const auto atime_tick = inode_atime_tick(di);
-    auto new_block = 0ULL;
-    if (length) {
+    u64 blocks[detail::MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT]{};
+    if (block_count) {
         const auto group = (di.ino - 1) / g_sb_disk.inodes_per_group;
-        new_block = alloc_block_wal_locked(tx, group);
-        if (!new_block) {
-            return false;
+        for (usize i = 0; i < block_count; ++i) {
+            blocks[i] = alloc_block_wal_locked(tx, group);
+            if (!blocks[i]) {
+                return false;
+            }
         }
-        memset(g_xattr_buf, 0, sizeof(g_xattr_buf));
-        memcpy(g_xattr_buf, data, length);
-        if (!journal::log_write(new_block, g_xattr_buf)) {
-            return false;
+        for (usize i = 0; i < block_count; ++i) {
+            const auto offset = i * detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES;
+            auto chunk = length - offset;
+            if (chunk > detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES) {
+                chunk = detail::MINIOS_FS_XATTR_CHAIN_PAYLOAD_BYTES;
+            }
+            memset(g_xattr_buf, 0, sizeof(g_xattr_buf));
+            detail::XattrChainHeader header{
+                .magic = detail::MINIOS_FS_XATTR_CHAIN_MAGIC,
+                .version = detail::MINIOS_FS_XATTR_CHAIN_VERSION,
+                .next_block = i + 1 < block_count ? blocks[i + 1] : 0,
+                .payload_len = static_cast<u32>(chunk),
+                .total_length = static_cast<u32>(length),
+            };
+            memcpy(g_xattr_buf, &header, sizeof(header));
+            memcpy(g_xattr_buf + detail::MINIOS_FS_XATTR_CHAIN_HEADER_BYTES, data + offset, chunk);
+            if (!drivers::virtio_blk::write_block(blocks[i], g_xattr_buf)) {
+                return false;
+            }
         }
     }
+    const auto new_block = block_count ? blocks[0] : 0ULL;
     set_inode_reserved(di, new_block, atime_tick);
     di.ctime_tick = arch::timer::ticks();
     const auto saved = write_disk_inode_wal_locked(tx, di);
     if (!saved) {
         return false;
     }
-    if (old_block && old_block != new_block) {
-        const auto released = free_block_wal_locked(tx, old_block);
-        if (!released) {
-            return false;
-        }
+    if (old_block && !free_xattr_chain_wal_locked(tx, old_block)) {
+        return false;
     }
     const auto committed = tx.commit();
     if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
@@ -1365,11 +1514,8 @@ bool reclaim_inode_locked(MetadataTransaction& tx, const DiskInode& di) {
         return false;
     }
     const auto xattr_block = inode_xattr_block(di);
-    if (xattr_block) {
-        const auto released = free_block_wal_locked(tx, xattr_block);
-        if (!released) {
-            return false;
-        }
+    if (xattr_block && !free_xattr_chain_wal_locked(tx, xattr_block)) {
+        return false;
     }
     // 写回时仍需要原编号定位 inode 表中的槽位。
     DiskInode cleared{};

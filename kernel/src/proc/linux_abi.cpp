@@ -635,16 +635,23 @@ i64 setxattr_inode(fs::Inode* inode, vaddr_t name_address, vaddr_t value_address
     if (size > fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT) {
         return MINIOS_PROC_LINUX_E2BIG_CODE;
     }
-    u8 value[fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT]{};
-    if (size) {
-        if (!value_address) {
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        if (!copy_from_user(value, value_address, static_cast<usize>(size))) {
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
+    if (!size) {
+        return fs::set_xattr(inode, name, nullptr, 0, static_cast<u32>(flags));
     }
-    return fs::set_xattr(inode, name, size ? value : nullptr, static_cast<usize>(size), static_cast<u32>(flags));
+    if (!value_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    auto* const value = new u8[static_cast<usize>(size)];
+    if (!value) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    if (!copy_from_user(value, value_address, static_cast<usize>(size))) {
+        delete[] value;
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    const auto result = fs::set_xattr(inode, name, value, static_cast<usize>(size), static_cast<u32>(flags));
+    delete[] value;
+    return result;
 }
 
 i64 setxattr_path(sched::Task& task, vaddr_t path_address, vaddr_t name_address, vaddr_t value_address, u64 size,
@@ -673,8 +680,7 @@ i64 getxattr_inode(fs::Inode& inode, vaddr_t name_address, vaddr_t value_address
     if (named) {
         return named;
     }
-    u8 value[fs::detail::MINIOS_FS_XATTR_VALUE_LIMIT]{};
-    const auto length = fs::get_xattr(inode, name, value, sizeof(value));
+    const auto length = fs::get_xattr(inode, name, nullptr, 0);
     if (length < 0) {
         return length;
     }
@@ -684,11 +690,23 @@ i64 getxattr_inode(fs::Inode& inode, vaddr_t name_address, vaddr_t value_address
     if (size < static_cast<u64>(length)) {
         return MINIOS_PROC_LINUX_ERANGE_CODE;
     }
-    if (length) {
-        if (!copy_to_user(value_address, value, static_cast<usize>(length))) {
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
+    if (!length) {
+        return 0;
     }
+    auto* const value = new u8[static_cast<usize>(length)];
+    if (!value) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto copied = fs::get_xattr(inode, name, value, static_cast<usize>(length));
+    if (copied != length) {
+        delete[] value;
+        return copied < 0 ? copied : MINIOS_PROC_LINUX_EIO_CODE;
+    }
+    if (!copy_to_user(value_address, value, static_cast<usize>(length))) {
+        delete[] value;
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    delete[] value;
     return length;
 }
 

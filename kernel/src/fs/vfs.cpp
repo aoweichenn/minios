@@ -22,6 +22,60 @@
 #include <sched/sched.hpp>
 #include <sync/rcu.hpp>
 
+namespace fs::detail {
+XattrSet::~XattrSet() {
+    this->clear();
+}
+
+void XattrSet::clear() {
+    for (u32 i = 0; i < this->count; ++i) {
+        delete[] this->entries[i].name;
+        delete[] this->entries[i].value;
+    }
+    delete[] this->entries;
+    this->entries = nullptr;
+    this->count = 0;
+    this->capacity = 0;
+}
+
+void XattrSet::remove_entry(usize index) {
+    if (index >= this->count) {
+        return;
+    }
+    delete[] this->entries[index].name;
+    delete[] this->entries[index].value;
+    for (usize i = index + 1; i < this->count; ++i) {
+        this->entries[i - 1] = this->entries[i];
+    }
+    --this->count;
+    this->entries[this->count] = {};
+}
+
+PosixAcl::~PosixAcl() {
+    this->clear();
+}
+
+void PosixAcl::clear() {
+    delete[] this->entries;
+    this->entries = nullptr;
+    this->count = 0;
+}
+
+bool PosixAcl::allocate(usize count) {
+    this->clear();
+    if (!count || count > MINIOS_FS_POSIX_ACL_ENTRY_LIMIT) {
+        return false;
+    }
+    auto* const entries = new PosixAclEntry[count]();
+    if (!entries) {
+        return false;
+    }
+    this->entries = entries;
+    this->count = count;
+    return true;
+}
+}  // namespace fs::detail
+
 namespace fs {
 using enum abi::PublishResult;
 
@@ -31,6 +85,31 @@ void queue_mount_for_release(Superblock* sb);
 namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
 constexpr usize MINIOS_FS_PATH_SYMLINK_LIMIT = 40;
+
+struct HeapBytes {
+    u8* data = nullptr;
+    usize size = 0;
+
+    HeapBytes() = default;
+    HeapBytes(const HeapBytes&) = delete;
+    HeapBytes& operator=(const HeapBytes&) = delete;
+    ~HeapBytes() { delete[] this->data; }
+
+    [[nodiscard]] bool allocate(usize bytes) {
+        delete[] this->data;
+        this->data = nullptr;
+        this->size = 0;
+        if (!bytes) {
+            return true;
+        }
+        this->data = new u8[bytes];
+        if (!this->data) {
+            return false;
+        }
+        this->size = bytes;
+        return true;
+    }
+};
 
 struct Credentials {
     u32 fsuid;
@@ -148,6 +227,7 @@ u16 posix_acl_tag_rank(u16 tag, bool& valid) {
 
 bool parse_posix_acl(const u8* data, usize length, detail::PosixAcl& out) {
     using namespace detail;
+    out.clear();
     if (!data || length < MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES) {
         return false;
     }
@@ -161,7 +241,9 @@ bool parse_posix_acl(const u8* data, usize length, detail::PosixAcl& out) {
     if (!count || count > MINIOS_FS_POSIX_ACL_ENTRY_LIMIT) {
         return false;
     }
-    out.count = count;
+    if (!out.allocate(count)) {
+        return false;
+    }
     u16 previous_rank = 0;
     u32 previous_id = 0;
     bool have_mask = false;
@@ -235,9 +317,28 @@ bool parse_posix_acl(const u8* data, usize length, detail::PosixAcl& out) {
     return !(have_named && !have_mask);
 }
 
+bool posix_acl_encoded_size(const detail::PosixAcl& acl, usize& length) {
+    using namespace detail;
+    if (!acl.count) {
+        return false;
+    }
+    if (acl.count > MINIOS_FS_POSIX_ACL_ENTRY_LIMIT || !acl.entries) {
+        return false;
+    }
+    const auto needed = MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES + acl.count * MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES;
+    if (needed > MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES) {
+        return false;
+    }
+    length = needed;
+    return true;
+}
+
 bool encode_posix_acl(const detail::PosixAcl& acl, u8* out, usize capacity, usize& length) {
     using namespace detail;
-    const auto needed = MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES + acl.count * MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES;
+    usize needed = 0;
+    if (!posix_acl_encoded_size(acl, needed)) {
+        return false;
+    }
     if (!out || capacity < needed) {
         return false;
     }
@@ -250,6 +351,17 @@ bool encode_posix_acl(const detail::PosixAcl& acl, u8* out, usize capacity, usiz
         offset += MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES;
     }
     length = needed;
+    return true;
+}
+
+bool clone_posix_acl(const detail::PosixAcl& source, detail::PosixAcl& target) {
+    if (!source.count || !source.entries) {
+        return false;
+    }
+    if (!target.allocate(source.count)) {
+        return false;
+    }
+    memcpy(target.entries, source.entries, source.count * sizeof(detail::PosixAclEntry));
     return true;
 }
 
@@ -463,17 +575,6 @@ detail::PosixAclEntry* find_acl_entries_mutable(detail::PosixAcl& acl, u16 tag) 
     return nullptr;
 }
 
-detail::XattrSet* clone_xattr_set(const detail::XattrSet* source) {
-    auto* copy = new detail::XattrSet();
-    if (!copy) {
-        return nullptr;
-    }
-    if (source) {
-        *copy = *source;
-    }
-    return copy;
-}
-
 const detail::XattrEntry* find_xattr_entry(const detail::XattrSet* set, const char* name, usize name_length = 0) {
     if (!set) {
         return nullptr;
@@ -490,13 +591,21 @@ const detail::XattrEntry* find_xattr_entry(const detail::XattrSet* set, const ch
     return nullptr;
 }
 
-bool xattr_set_put(detail::XattrSet& set, const char* name, const u8* value, usize value_length) {
-    const auto name_length = strlen(name);
-    if (!name_length || name_length > detail::MINIOS_FS_XATTR_NAME_LIMIT) {
-        return false;
+FileError xattr_set_put(detail::XattrSet& set, const char* name, const u8* value, usize value_length) {
+    using enum FileError;
+    using namespace detail;
+    if (!name) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (value_length > detail::MINIOS_FS_XATTR_VALUE_LIMIT) {
-        return false;
+    const auto name_length = strlen(name);
+    if (!name_length || name_length > MINIOS_FS_XATTR_NAME_LIMIT) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (value_length > MINIOS_FS_XATTR_VALUE_LIMIT) {
+        return MINIOS_FS_ERROR_ARGUMENT_TOO_LONG_CODE;
+    }
+    if (value_length && !value) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
     }
     usize index = set.count;
     for (usize i = 0; i < set.count; ++i) {
@@ -505,78 +614,171 @@ bool xattr_set_put(detail::XattrSet& set, const char* name, const u8* value, usi
             break;
         }
     }
-    if (index == set.count && set.count == detail::MINIOS_FS_XATTR_ENTRY_LIMIT) {
-        return false;
+    if (index == set.count && set.count >= MINIOS_FS_XATTR_ENTRY_LIMIT) {
+        return MINIOS_FS_ERROR_FULL_CODE;
+    }
+    usize total = name_length + value_length;
+    for (usize i = 0; i < set.count; ++i) {
+        if (i == index) {
+            continue;
+        }
+        total += set.entries[i].name_len + set.entries[i].value_len;
+        if (total > MINIOS_FS_XATTR_TOTAL_BYTES_LIMIT) {
+            return MINIOS_FS_ERROR_FULL_CODE;
+        }
+    }
+    if (total > MINIOS_FS_XATTR_TOTAL_BYTES_LIMIT) {
+        return MINIOS_FS_ERROR_FULL_CODE;
+    }
+    char* new_name = nullptr;
+    if (index == set.count) {
+        new_name = new char[name_length + 1];
+        if (!new_name) {
+            return MINIOS_FS_ERROR_MEMORY_CODE;
+        }
+        memcpy(new_name, name, name_length);
+        new_name[name_length] = '\0';
+    }
+    u8* new_value = nullptr;
+    if (value_length) {
+        new_value = new u8[value_length];
+        if (!new_value) {
+            delete[] new_name;
+            return MINIOS_FS_ERROR_MEMORY_CODE;
+        }
+        memcpy(new_value, value, value_length);
+    }
+    if (index == set.count) {
+        if (set.count == set.capacity) {
+            usize next_capacity = set.capacity ? static_cast<usize>(set.capacity) * 2 : 4;
+            if (next_capacity > MINIOS_FS_XATTR_ENTRY_LIMIT) {
+                next_capacity = MINIOS_FS_XATTR_ENTRY_LIMIT;
+            }
+            auto* const entries = new XattrEntry[next_capacity]();
+            if (!entries) {
+                delete[] new_name;
+                delete[] new_value;
+                return MINIOS_FS_ERROR_MEMORY_CODE;
+            }
+            for (usize i = 0; i < set.count; ++i) {
+                entries[i] = set.entries[i];
+            }
+            delete[] set.entries;
+            set.entries = entries;
+            set.capacity = static_cast<u32>(next_capacity);
+        }
+        auto& entry = set.entries[set.count];
+        entry.name_len = static_cast<u32>(name_length);
+        entry.value_len = static_cast<u32>(value_length);
+        entry.name = new_name;
+        entry.value = new_value;
+        ++set.count;
+        return MINIOS_FS_ERROR_NONE_CODE;
     }
     auto& entry = set.entries[index];
-    if (index == set.count) {
-        entry = {};
-        ++set.count;
+    delete[] entry.value;
+    entry.value = new_value;
+    entry.value_len = static_cast<u32>(value_length);
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+detail::XattrSet* clone_xattr_set(const detail::XattrSet* source) {
+    auto* copy = new detail::XattrSet();
+    if (!copy) {
+        return nullptr;
     }
-    entry.name_len = static_cast<u16>(name_length);
-    entry.value_len = static_cast<u16>(value_length);
-    memcpy(entry.name, name, name_length);
-    entry.name[name_length] = '\0';
-    if (value_length) {
-        memcpy(entry.value, value, value_length);
+    if (!source) {
+        return copy;
     }
-    usize total = 0;
-    for (usize i = 0; i < set.count; ++i) {
-        total += set.entries[i].name_len + set.entries[i].value_len;
+    for (u32 i = 0; i < source->count; ++i) {
+        const auto& entry = source->entries[i];
+        const auto put = xattr_set_put(*copy, entry.name, entry.value, entry.value_len);
+        if (put != FileError::MINIOS_FS_ERROR_NONE_CODE) {
+            delete copy;
+            return nullptr;
+        }
     }
-    return total <= detail::MINIOS_FS_XATTR_TOTAL_BYTES_LIMIT;
+    return copy;
 }
 
 bool xattr_set_remove(detail::XattrSet& set, const char* name) {
     const auto name_length = strlen(name);
     for (usize i = 0; i < set.count; ++i) {
         if (set.entries[i].name_len == name_length && strncmp(set.entries[i].name, name, name_length) == 0) {
-            for (usize j = i + 1; j < set.count; ++j) {
-                set.entries[j - 1] = set.entries[j];
-            }
-            --set.count;
-            set.entries[set.count] = {};
+            set.remove_entry(i);
             return true;
         }
     }
     return false;
 }
 
-bool encode_xattr_set(const detail::XattrSet* set, u8* out, usize capacity, usize& length) {
+bool xattr_set_encoded_size(const detail::XattrSet* set, usize& length) {
     using namespace detail;
     length = 0;
     if (!set || !set->count) {
         return true;
     }
+    if (set->count > MINIOS_FS_XATTR_ENTRY_LIMIT) {
+        return false;
+    }
     usize needed = MINIOS_FS_XATTR_DISK_HEADER_BYTES;
+    usize total = 0;
     for (usize i = 0; i < set->count; ++i) {
         const auto& entry = set->entries[i];
-        if (!entry.name_len || entry.name_len > MINIOS_FS_XATTR_NAME_LIMIT) {
+        if (!entry.name || !entry.name_len) {
+            return false;
+        }
+        if (entry.name_len > MINIOS_FS_XATTR_NAME_LIMIT) {
             return false;
         }
         if (entry.value_len > MINIOS_FS_XATTR_VALUE_LIMIT) {
             return false;
         }
+        if (entry.value_len && !entry.value) {
+            return false;
+        }
+        total += entry.name_len + entry.value_len;
+        if (total > MINIOS_FS_XATTR_TOTAL_BYTES_LIMIT) {
+            return false;
+        }
         needed += MINIOS_FS_XATTR_DISK_ENTRY_BYTES + entry.name_len + entry.value_len;
+        if (needed > MINIOS_FS_XATTR_MAX_ENCODED_BYTES) {
+            return false;
+        }
     }
-    if (!out || needed > capacity) {
+    length = needed;
+    return true;
+}
+
+bool encode_xattr_set(const detail::XattrSet* set, u8* out, usize capacity, usize& length) {
+    using namespace detail;
+    usize needed = 0;
+    if (!xattr_set_encoded_size(set, needed)) {
         return false;
     }
-    if (needed > MINIOS_FS_XATTR_BLOCK_BYTES) {
+    length = 0;
+    if (!needed) {
+        return true;
+    }
+    if (!out || capacity < needed) {
         return false;
     }
-    auto* header = reinterpret_cast<XattrDiskHeader*>(out);
-    header->magic = MINIOS_FS_XATTR_BLOCK_MAGIC;
-    header->version = MINIOS_FS_XATTR_BLOCK_VERSION;
-    header->count = static_cast<u32>(set->count);
-    header->reserved = 0;
+    XattrDiskHeader header{
+        .magic = MINIOS_FS_XATTR_BLOCK_MAGIC,
+        .version = MINIOS_FS_XATTR_BLOCK_VERSION,
+        .count = set->count,
+        .reserved = 0,
+    };
+    memcpy(out, &header, sizeof(header));
     usize offset = MINIOS_FS_XATTR_DISK_HEADER_BYTES;
     for (usize i = 0; i < set->count; ++i) {
         const auto& entry = set->entries[i];
-        auto* disk_entry = reinterpret_cast<XattrDiskEntry*>(out + offset);
-        disk_entry->name_len = entry.name_len;
-        disk_entry->value_len = entry.value_len;
-        disk_entry->reserved = 0;
+        XattrDiskEntry disk_entry{
+            .name_len = static_cast<u16>(entry.name_len),
+            .reserved = 0,
+            .value_len = entry.value_len,
+        };
+        memcpy(out + offset, &disk_entry, sizeof(disk_entry));
         offset += MINIOS_FS_XATTR_DISK_ENTRY_BYTES;
         memcpy(out + offset, entry.name, entry.name_len);
         offset += entry.name_len;
@@ -591,55 +793,66 @@ bool encode_xattr_set(const detail::XattrSet* set, u8* out, usize capacity, usiz
 
 bool decode_xattr_set(const u8* data, usize length, detail::XattrSet& out) {
     using namespace detail;
-    memset(&out, 0, sizeof(out));
+    out.clear();
     if (!data || length < MINIOS_FS_XATTR_DISK_HEADER_BYTES) {
         return false;
     }
     XattrDiskHeader header{};
     memcpy(&header, data, sizeof(header));
-    if (header.magic != MINIOS_FS_XATTR_BLOCK_MAGIC || header.version != MINIOS_FS_XATTR_BLOCK_VERSION) {
+    if (header.magic != MINIOS_FS_XATTR_BLOCK_MAGIC) {
         return false;
     }
-    if (header.count > MINIOS_FS_XATTR_ENTRY_LIMIT) {
+    if (header.version != MINIOS_FS_XATTR_BLOCK_VERSION && header.version != MINIOS_FS_XATTR_BLOCK_LEGACY_VERSION) {
+        return false;
+    }
+    if (!header.count || header.count > MINIOS_FS_XATTR_ENTRY_LIMIT) {
         return false;
     }
     usize offset = MINIOS_FS_XATTR_DISK_HEADER_BYTES;
     usize total = 0;
+    char name[MINIOS_FS_XATTR_NAME_LIMIT + 1]{};
     for (u32 i = 0; i < header.count; ++i) {
         if (offset + MINIOS_FS_XATTR_DISK_ENTRY_BYTES > length) {
             return false;
         }
-        XattrDiskEntry disk_entry{};
-        memcpy(&disk_entry, data + offset, sizeof(disk_entry));
+        u16 name_len = 0;
+        u32 value_len = 0;
+        if (header.version == MINIOS_FS_XATTR_BLOCK_LEGACY_VERSION) {
+            u16 legacy_value_len = 0;
+            memcpy(&name_len, data + offset, sizeof(name_len));
+            memcpy(&legacy_value_len, data + offset + 2, sizeof(legacy_value_len));
+            value_len = legacy_value_len;
+        } else {
+            XattrDiskEntry disk_entry{};
+            memcpy(&disk_entry, data + offset, sizeof(disk_entry));
+            name_len = disk_entry.name_len;
+            value_len = disk_entry.value_len;
+        }
         offset += MINIOS_FS_XATTR_DISK_ENTRY_BYTES;
-        if (!disk_entry.name_len || disk_entry.name_len > MINIOS_FS_XATTR_NAME_LIMIT) {
+        if (!name_len || name_len > MINIOS_FS_XATTR_NAME_LIMIT) {
             return false;
         }
-        if (disk_entry.value_len > MINIOS_FS_XATTR_VALUE_LIMIT) {
+        if (value_len > MINIOS_FS_XATTR_VALUE_LIMIT) {
             return false;
         }
-        if (offset + disk_entry.name_len + disk_entry.value_len > length) {
+        if (offset + name_len + value_len > length) {
             return false;
         }
-        if (find_xattr_entry(&out, reinterpret_cast<const char*>(data + offset), disk_entry.name_len)) {
+        memcpy(name, data + offset, name_len);
+        name[name_len] = '\0';
+        if (find_xattr_entry(&out, name, name_len)) {
             return false;
         }
-        auto& entry = out.entries[i];
-        entry.name_len = disk_entry.name_len;
-        entry.value_len = disk_entry.value_len;
-        memcpy(entry.name, data + offset, disk_entry.name_len);
-        entry.name[disk_entry.name_len] = '\0';
-        offset += disk_entry.name_len;
-        if (disk_entry.value_len) {
-            memcpy(entry.value, data + offset, disk_entry.value_len);
-        }
-        offset += disk_entry.value_len;
-        total += disk_entry.name_len + disk_entry.value_len;
+        total += name_len + value_len;
         if (total > MINIOS_FS_XATTR_TOTAL_BYTES_LIMIT) {
             return false;
         }
+        const auto put = xattr_set_put(out, name, value_len ? data + offset + name_len : nullptr, value_len);
+        if (put != FileError::MINIOS_FS_ERROR_NONE_CODE) {
+            return false;
+        }
+        offset += name_len + value_len;
     }
-    out.count = header.count;
     return offset <= length;
 }
 
@@ -741,19 +954,25 @@ bool convert_xattr_set_namespace(detail::XattrSet& set, const proc::userns::User
         const auto ok = convert_capability_value(source_ns, target_ns, entry.value, entry.value_len, converted,
                                                  sizeof(converted), converted_length);
         if (ok) {
-            entry.value_len = static_cast<u16>(converted_length);
-            memcpy(entry.value, converted, converted_length);
+            if (converted_length > entry.value_len) {
+                auto* const value = new u8[converted_length];
+                if (!value) {
+                    return false;
+                }
+                delete[] entry.value;
+                entry.value = value;
+            }
+            entry.value_len = static_cast<u32>(converted_length);
+            if (converted_length) {
+                memcpy(entry.value, converted, converted_length);
+            }
             ++index;
             continue;
         }
         if (!drop_unconvertible) {
             return false;
         }
-        for (usize move = index + 1; move < set.count; ++move) {
-            set.entries[move - 1] = set.entries[move];
-        }
-        --set.count;
-        set.entries[set.count] = {};
+        set.remove_entry(index);
     }
     return true;
 }
@@ -767,8 +986,12 @@ bool commit_xattr_set_locked(Inode* inode, detail::XattrSet* candidate) {
         u8* block = nullptr;
         usize length = 0;
         if (candidate) {
-            block = new u8[detail::MINIOS_FS_XATTR_BLOCK_BYTES];
-            if (!block || !encode_xattr_set(candidate, block, detail::MINIOS_FS_XATTR_BLOCK_BYTES, length)) {
+            if (!xattr_set_encoded_size(candidate, length)) {
+                delete candidate;
+                return false;
+            }
+            block = new u8[length];
+            if (!block || !encode_xattr_set(candidate, block, length, length)) {
                 delete[] block;
                 delete candidate;
                 return false;
@@ -902,7 +1125,10 @@ bool apply_inherited_acl(Inode* dir, Inode* child, u32 requested_mode, bool dire
         return true;
     }
     using namespace detail;
-    auto child_acl = parent_acl;
+    detail::PosixAcl child_acl;
+    if (!clone_posix_acl(parent_acl, child_acl)) {
+        return false;
+    }
     const auto* const mask = find_acl_entries(child_acl, MINIOS_FS_POSIX_ACL_TAG_MASK);
     const auto owner_bits = (requested_mode >> MINIOS_FS_PERMISSION_OWNER_SHIFT) & MINIOS_FS_PERMISSION_ACCESS_MASK;
     const auto group_bits = (requested_mode >> MINIOS_FS_PERMISSION_GROUP_SHIFT) & MINIOS_FS_PERMISSION_ACCESS_MASK;
@@ -927,19 +1153,37 @@ bool apply_inherited_acl(Inode* dir, Inode* child, u32 requested_mode, bool dire
     if (!candidate) {
         return false;
     }
-    u8 encoded[MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES]{};
+    HeapBytes encoded;
     usize encoded_length = 0;
     (void)xattr_set_remove(*candidate, MINIOS_FS_XATTR_NAME_ACL_ACCESS);
     if (!posix_acl_is_equivalent(child_acl)) {
-        const auto written = encode_posix_acl(child_acl, encoded, sizeof(encoded), encoded_length);
-        if (!written || !xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_ACCESS, encoded, encoded_length)) {
+        if (!posix_acl_encoded_size(child_acl, encoded_length)) {
+            delete candidate;
+            return false;
+        }
+        if (!encoded.allocate(encoded_length) ||
+            !encode_posix_acl(child_acl, encoded.data, encoded.size, encoded_length)) {
+            delete candidate;
+            return false;
+        }
+        const auto put = xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_ACCESS, encoded.data, encoded_length);
+        if (put != FileError::MINIOS_FS_ERROR_NONE_CODE) {
             delete candidate;
             return false;
         }
     }
     if (directory) {
-        const auto written = encode_posix_acl(parent_acl, encoded, sizeof(encoded), encoded_length);
-        if (!written || !xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_DEFAULT, encoded, encoded_length)) {
+        if (!posix_acl_encoded_size(parent_acl, encoded_length)) {
+            delete candidate;
+            return false;
+        }
+        if (!encoded.allocate(encoded_length) ||
+            !encode_posix_acl(parent_acl, encoded.data, encoded.size, encoded_length)) {
+            delete candidate;
+            return false;
+        }
+        const auto put = xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_DEFAULT, encoded.data, encoded_length);
+        if (put != FileError::MINIOS_FS_ERROR_NONE_CODE) {
             delete candidate;
             return false;
         }
@@ -1148,14 +1392,16 @@ bool change_mode(Inode* inode, u32 mode) {
                                                          MINIOS_FS_PERMISSION_ACCESS_MASK);
             }
             other->permission = static_cast<u16>(next_mode & MINIOS_FS_PERMISSION_ACCESS_MASK);
-            u8 encoded[MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES]{};
+            HeapBytes encoded;
             usize encoded_length = 0;
-            const auto encoded_ok = encode_posix_acl(acl, encoded, sizeof(encoded), encoded_length);
+            const auto encoded_ok = posix_acl_encoded_size(acl, encoded_length) && encoded.allocate(encoded_length) &&
+                                    encode_posix_acl(acl, encoded.data, encoded.size, encoded_length);
             candidate = encoded_ok ? clone_xattr_set(inode->xattrs) : nullptr;
             if (!candidate) {
                 return false;
             }
-            if (!xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_ACCESS, encoded, encoded_length)) {
+            const auto put = xattr_set_put(*candidate, MINIOS_FS_XATTR_NAME_ACL_ACCESS, encoded.data, encoded_length);
+            if (put != FileError::MINIOS_FS_ERROR_NONE_CODE) {
                 delete candidate;
                 return false;
             }
@@ -1234,27 +1480,24 @@ bool copy_inode_xattrs(Inode& source, Inode& target) {
     if (&source == &target) {
         return true;
     }
-    auto* snapshot = new detail::XattrSet();
+    detail::XattrSet* snapshot = nullptr;
+    {
+        sync::IrqLockGuard guard(source.xattr_lock);
+        snapshot = clone_xattr_set(source.xattrs);
+    }
     if (!snapshot) {
         return false;
     }
     lib::ScopedOwner<detail::XattrSet> snapshot_owner(snapshot);
-    {
-        sync::IrqLockGuard guard(source.xattr_lock);
-        if (source.xattrs) {
-            *snapshot = *source.xattrs;
-        }
-    }
     if (!convert_xattr_set_namespace(*snapshot, inode_user_namespace(source), inode_user_namespace(target), true)) {
         return false;
     }
     detail::XattrSet* replacement = nullptr;
     if (snapshot->count) {
-        replacement = new detail::XattrSet();
+        replacement = clone_xattr_set(snapshot);
         if (!replacement) {
             return false;
         }
-        *replacement = *snapshot;
     }
     sync::IrqLockGuard guard(target.xattr_lock);
     delete target.xattrs;
@@ -1353,9 +1596,8 @@ i64 get_xattr(Inode& inode, const char* name, void* out, usize capacity) {
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         (void)map_acl_ids_to_caller(acl, credentials);
-        u8 encoded[detail::MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES]{};
         usize encoded_length = 0;
-        if (!encode_posix_acl(acl, encoded, sizeof(encoded), encoded_length)) {
+        if (!posix_acl_encoded_size(acl, encoded_length)) {
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         if (!capacity) {
@@ -1367,7 +1609,11 @@ i64 get_xattr(Inode& inode, const char* name, void* out, usize capacity) {
         if (!out) {
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        memcpy(out, encoded, encoded_length);
+        HeapBytes encoded;
+        if (!encoded.allocate(encoded_length) || !encode_posix_acl(acl, encoded.data, encoded.size, encoded_length)) {
+            return static_cast<i64>(MINIOS_FS_ERROR_MEMORY_CODE);
+        }
+        memcpy(out, encoded.data, encoded_length);
         return static_cast<i64>(encoded_length);
     }
     if (!capacity) {
@@ -1506,21 +1752,23 @@ i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32
         return static_cast<i64>(MINIOS_FS_ERROR_MEMORY_CODE);
     }
     if (acl_xattr) {
-        u8 encoded[MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES]{};
+        HeapBytes encoded;
         usize encoded_length = 0;
-        const auto encoded_ok = encode_posix_acl(parsed_acl, encoded, sizeof(encoded), encoded_length);
+        const auto encoded_ok = posix_acl_encoded_size(parsed_acl, encoded_length) &&
+                                encoded.allocate(encoded_length) &&
+                                encode_posix_acl(parsed_acl, encoded.data, encoded.size, encoded_length);
         if (!encoded_ok) {
             delete candidate;
             return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         const auto equivalent = acl_access && posix_acl_is_equivalent(parsed_acl);
-        const auto put_ok = equivalent ? true : xattr_set_put(*candidate, name, encoded, encoded_length);
-        if (!put_ok || equivalent) {
-            if (equivalent) {
-                (void)xattr_set_remove(*candidate, name);
-            } else if (!put_ok) {
+        if (equivalent) {
+            (void)xattr_set_remove(*candidate, name);
+        } else {
+            const auto put = xattr_set_put(*candidate, name, encoded.data, encoded_length);
+            if (put != MINIOS_FS_ERROR_NONE_CODE) {
                 delete candidate;
-                return static_cast<i64>(MINIOS_FS_ERROR_FULL_CODE);
+                return static_cast<i64>(put);
             }
         }
         if (acl_access) {
@@ -1543,9 +1791,10 @@ i64 set_xattr(Inode* inode, const char* name, const void* value, usize size, u32
         inode_touch_change(inode);
         return 0;
     }
-    if (!xattr_set_put(*candidate, name, stored_value, stored_size)) {
+    const auto put = xattr_set_put(*candidate, name, stored_value, stored_size);
+    if (put != MINIOS_FS_ERROR_NONE_CODE) {
         delete candidate;
-        return static_cast<i64>(MINIOS_FS_ERROR_ARGUMENT_TOO_LONG_CODE);
+        return static_cast<i64>(put);
     }
     if (!commit_xattr_set_locked(inode, candidate)) {
         return static_cast<i64>(MINIOS_FS_ERROR_IO_CODE);

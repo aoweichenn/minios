@@ -930,6 +930,71 @@ bool list_contains(const char* path, const char* wanted) {
     return false;
 }
 
+constexpr size_t MINIOS_LAB_FS_XATTR_DYNAMIC_ENTRY_COUNT = 24;
+constexpr size_t MINIOS_LAB_FS_XATTR_LARGE_BYTES = 20000;
+
+bool dynamic_xattr_roundtrip(const char* path) {
+    static uint8_t large_value[MINIOS_LAB_FS_XATTR_LARGE_BYTES];
+    static uint8_t readback[MINIOS_LAB_FS_XATTR_LARGE_BYTES];
+    for (size_t i = 0; i < sizeof(large_value); ++i) {
+        large_value[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+    }
+    if (setxattr(path, "user.large", large_value, sizeof(large_value), 0) != 0) {
+        return false;
+    }
+    if (getxattr(path, "user.large", nullptr, 0) != static_cast<ssize_t>(sizeof(large_value))) {
+        return false;
+    }
+    uint8_t small[64]{};
+    if (getxattr(path, "user.large", small, sizeof(small)) != -1 || errno != ERANGE) {
+        return false;
+    }
+    memset(readback, 0, sizeof(readback));
+    if (getxattr(path, "user.large", readback, sizeof(readback)) != static_cast<ssize_t>(sizeof(large_value)) ||
+        memcmp(readback, large_value, sizeof(large_value)) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_FS_XATTR_DYNAMIC_ENTRY_COUNT; ++i) {
+        char name[11] = "user.dyn00";
+        char value[9] = "value-00";
+        name[8] = static_cast<char>('0' + (i / 10));
+        name[9] = static_cast<char>('0' + (i % 10));
+        value[6] = static_cast<char>('0' + (i / 10));
+        value[7] = static_cast<char>('0' + (i % 10));
+        if (setxattr(path, name, value, 8, 0) != 0) {
+            return false;
+        }
+        if (!xattr_matches(path, name, reinterpret_cast<const uint8_t*>(value), 8)) {
+            return false;
+        }
+        if (!list_contains(path, name)) {
+            return false;
+        }
+    }
+    const char small_value[] = "small";
+    if (setxattr(path, "user.large", small_value, sizeof(small_value) - 1, XATTR_REPLACE) != 0) {
+        return false;
+    }
+    if (!xattr_matches(path, "user.large", reinterpret_cast<const uint8_t*>(small_value), sizeof(small_value) - 1)) {
+        return false;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_FS_XATTR_DYNAMIC_ENTRY_COUNT; ++i) {
+        char name[11] = "user.dyn00";
+        name[8] = static_cast<char>('0' + (i / 10));
+        name[9] = static_cast<char>('0' + (i % 10));
+        if (removexattr(path, name) != 0) {
+            return false;
+        }
+    }
+    if (removexattr(path, "user.large") != 0) {
+        return false;
+    }
+    if (getxattr(path, "user.large", nullptr, 0) != -1 || errno != ENODATA) {
+        return false;
+    }
+    return true;
+}
+
 int32_t run_as_uid_gid(uint32_t uid, uint32_t gid, const char* const* paths, const int* flags, size_t count) {
     const auto child = fork();
     if (child < 0) {
@@ -1221,6 +1286,92 @@ int32_t xattr() {
         umask(saved_mask);
         return 43;
     }
+    // Dynamic ACL capacity: more than 16 entries with named IDs at the tail.
+    LabAclEntry dynamic_acl[] = {
+        {MINIOS_LAB_FS_ACL_USER_OBJ, 7, MINIOS_LAB_FS_ACL_SPECIAL_ID},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1001},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1002},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1003},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1004},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1005},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1006},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1007},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1008},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1009},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1010},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1011},
+        {MINIOS_LAB_FS_ACL_USER, 4, 1012},
+        {MINIOS_LAB_FS_ACL_GROUP_OBJ, 4, MINIOS_LAB_FS_ACL_SPECIAL_ID},
+        {MINIOS_LAB_FS_ACL_GROUP, 4, 5001},
+        {MINIOS_LAB_FS_ACL_GROUP, 4, 5002},
+        {MINIOS_LAB_FS_ACL_GROUP, 4, 5003},
+        {MINIOS_LAB_FS_ACL_GROUP, 4, 5004},
+        {MINIOS_LAB_FS_ACL_GROUP, 4, 5005},
+        {MINIOS_LAB_FS_ACL_MASK, 6, MINIOS_LAB_FS_ACL_SPECIAL_ID},
+        {MINIOS_LAB_FS_ACL_OTHER, 0, MINIOS_LAB_FS_ACL_SPECIAL_ID},
+    };
+    uint8_t dynamic_acl_buffer[256]{};
+    size_t dynamic_acl_length = 0;
+    encode_acl(dynamic_acl, sizeof(dynamic_acl) / sizeof(dynamic_acl[0]), dynamic_acl_buffer, dynamic_acl_length);
+    if (setxattr(MINIOS_LAB_FS_XATTR_FILE, MINIOS_LAB_FS_XATTR_ACL_ACCESS, dynamic_acl_buffer, dynamic_acl_length, 0) !=
+        0) {
+        umask(saved_mask);
+        return 63;
+    }
+    if (!xattr_matches(MINIOS_LAB_FS_XATTR_FILE, MINIOS_LAB_FS_XATTR_ACL_ACCESS, dynamic_acl_buffer,
+                       dynamic_acl_length)) {
+        umask(saved_mask);
+        return 63;
+    }
+    if (stat(MINIOS_LAB_FS_XATTR_FILE, &info) != 0) {
+        umask(saved_mask);
+        return 64;
+    }
+    if ((info.st_mode & 0777) != 0760) {
+        umask(saved_mask);
+        return 64;
+    }
+    const char* const dynamic_user_read[] = {MINIOS_LAB_FS_XATTR_FILE};
+    const int dynamic_user_read_flags[] = {O_RDONLY};
+    if (run_as_uid_gid(1012, 2000, dynamic_user_read, dynamic_user_read_flags, 1) != 0) {
+        umask(saved_mask);
+        return 65;
+    }
+    const int dynamic_user_write_flags[] = {O_WRONLY};
+    if (run_as_uid_gid(1012, 2000, dynamic_user_read, dynamic_user_write_flags, 1) != 0) {
+        umask(saved_mask);
+        return 65;
+    }
+    if (run_as_uid_gid(3000, 5005, dynamic_user_read, dynamic_user_read_flags, 1) != 0) {
+        umask(saved_mask);
+        return 66;
+    }
+    if (run_as_uid_gid(3000, 5005, dynamic_user_read, dynamic_user_write_flags, 1) != 0) {
+        umask(saved_mask);
+        return 66;
+    }
+    if (chmod(MINIOS_LAB_FS_XATTR_FILE, 0640) != 0) {
+        umask(saved_mask);
+        return 67;
+    }
+    dynamic_acl[0].permission = 6;
+    dynamic_acl[19].permission = 4;
+    encode_acl(dynamic_acl, sizeof(dynamic_acl) / sizeof(dynamic_acl[0]), dynamic_acl_buffer, dynamic_acl_length);
+    if (!xattr_matches(MINIOS_LAB_FS_XATTR_FILE, MINIOS_LAB_FS_XATTR_ACL_ACCESS, dynamic_acl_buffer,
+                       dynamic_acl_length)) {
+        umask(saved_mask);
+        return 67;
+    }
+    encode_acl(minimal_entries, 3, acl_buffer, acl_length);
+    if (setxattr(MINIOS_LAB_FS_XATTR_FILE, MINIOS_LAB_FS_XATTR_ACL_ACCESS, acl_buffer, acl_length, 0) != 0) {
+        umask(saved_mask);
+        return 68;
+    }
+    if (getxattr(MINIOS_LAB_FS_XATTR_FILE, MINIOS_LAB_FS_XATTR_ACL_ACCESS, acl_buffer, sizeof(acl_buffer)) != -1 ||
+        errno != ENODATA) {
+        umask(saved_mask);
+        return 68;
+    }
     // Invalid ACLs.
     const LabAclEntry missing_mask[] = {
         {MINIOS_LAB_FS_ACL_USER_OBJ, 6, MINIOS_LAB_FS_ACL_SPECIAL_ID},
@@ -1375,6 +1526,12 @@ int32_t xattr() {
     if (removexattr(MINIOS_LAB_FS_XATTR_MINI_FILE, "user.mini") != 0) {
         return 61;
     }
+    if (!dynamic_xattr_roundtrip(MINIOS_LAB_FS_XATTR_MINI_FILE)) {
+        return 69;
+    }
+    if (!dynamic_xattr_roundtrip(MINIOS_LAB_FS_XATTR_FILE)) {
+        return 70;
+    }
     if (unlink(MINIOS_LAB_FS_XATTR_MINI_FILE) != 0) {
         return 62;
     }
@@ -1416,6 +1573,8 @@ constexpr char MINIOS_LAB_FS_USERNS_OVL_LOWER_EXEC[] = "/tmp/abi/userns-fs/ovl-l
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MERGED_LOWER_EXEC[] = "/tmp/abi/userns-fs/ovl-merged/userns-lexec";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_NOTE_NAME[] = "user.note";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_NOTE_TEXT[] = "note-value";
+constexpr char MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME[] = "user.large";
+constexpr size_t MINIOS_LAB_FS_USERNS_OVL_LARGE_BYTES = 8192;
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_LOWER1[] = "/tmp/abi/userns-fs/ovl-lower";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_LOWER2[] = "/tmp/abi/userns-fs/ovl-lower2";
 constexpr char MINIOS_LAB_FS_USERNS_OVL_MULTI_LOWER3[] = "/tmp/abi/userns-fs/ovl-lower3";
@@ -13833,6 +13992,15 @@ int32_t userns_overlay_checks() {
                  MINIOS_LAB_FS_USERNS_OVL_NOTE_TEXT, strlen(MINIOS_LAB_FS_USERNS_OVL_NOTE_TEXT), 0) != 0) {
         return 10;
     }
+    static uint8_t overlay_large_value[MINIOS_LAB_FS_USERNS_OVL_LARGE_BYTES];
+    static uint8_t overlay_large_read[MINIOS_LAB_FS_USERNS_OVL_LARGE_BYTES];
+    for (size_t i = 0; i < MINIOS_LAB_FS_USERNS_OVL_LARGE_BYTES; ++i) {
+        overlay_large_value[i] = static_cast<uint8_t>((i * 17U + 3U) & 0xFFU);
+    }
+    if (setxattr(MINIOS_LAB_FS_USERNS_OVL_LOWER_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_value,
+                 sizeof(overlay_large_value), 0) != 0) {
+        return 10;
+    }
     auto fd = open(MINIOS_LAB_FS_USERNS_OVL_MERGED_COPY, O_RDWR | O_TRUNC);
     if (fd < 0) {
         return 11;
@@ -13859,6 +14027,37 @@ int32_t userns_overlay_checks() {
     }
     if (strcmp(note, MINIOS_LAB_FS_USERNS_OVL_NOTE_TEXT) != 0) {
         return 15;
+    }
+    memset(overlay_large_read, 0, sizeof(overlay_large_read));
+    if (getxattr(MINIOS_LAB_FS_USERNS_OVL_MERGED_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_read,
+                 sizeof(overlay_large_read)) != static_cast<ssize_t>(sizeof(overlay_large_value)) ||
+        memcmp(overlay_large_read, overlay_large_value, sizeof(overlay_large_value)) != 0) {
+        return 40;
+    }
+    memset(overlay_large_read, 0, sizeof(overlay_large_read));
+    if (getxattr(MINIOS_LAB_FS_USERNS_OVL_UPPER_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_read,
+                 sizeof(overlay_large_read)) != static_cast<ssize_t>(sizeof(overlay_large_value)) ||
+        memcmp(overlay_large_read, overlay_large_value, sizeof(overlay_large_value)) != 0) {
+        return 41;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_FS_USERNS_OVL_LARGE_BYTES; ++i) {
+        overlay_large_value[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+    if (setxattr(MINIOS_LAB_FS_USERNS_OVL_MERGED_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_value,
+                 sizeof(overlay_large_value), 0) != 0) {
+        return 42;
+    }
+    memset(overlay_large_read, 0, sizeof(overlay_large_read));
+    if (getxattr(MINIOS_LAB_FS_USERNS_OVL_MERGED_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_read,
+                 sizeof(overlay_large_read)) != static_cast<ssize_t>(sizeof(overlay_large_value)) ||
+        memcmp(overlay_large_read, overlay_large_value, sizeof(overlay_large_value)) != 0) {
+        return 42;
+    }
+    memset(overlay_large_read, 0, sizeof(overlay_large_read));
+    if (getxattr(MINIOS_LAB_FS_USERNS_OVL_UPPER_COPY, MINIOS_LAB_FS_USERNS_OVL_LARGE_NAME, overlay_large_read,
+                 sizeof(overlay_large_read)) != static_cast<ssize_t>(sizeof(overlay_large_value)) ||
+        memcmp(overlay_large_read, overlay_large_value, sizeof(overlay_large_value)) != 0) {
+        return 43;
     }
     if (chmod(MINIOS_LAB_FS_USERNS_OVL_MERGED_COPY, 0700) != 0) {
         return 16;

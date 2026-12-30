@@ -1,5 +1,6 @@
 #pragma once
 
+#include <fs/detail/xattr.hpp>
 #include <lib/types.hpp>
 
 namespace fs::detail {
@@ -8,8 +9,9 @@ namespace fs::detail {
 constexpr u32 MINIOS_FS_POSIX_ACL_XATTR_VERSION = 2U;
 constexpr u32 MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES = 4;
 constexpr u32 MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES = 8;
-constexpr usize MINIOS_FS_POSIX_ACL_ENTRY_LIMIT = 16;
-constexpr u32 MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES =
+constexpr usize MINIOS_FS_POSIX_ACL_ENTRY_LIMIT =
+    (MINIOS_FS_XATTR_VALUE_LIMIT - MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES) / MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES;
+constexpr usize MINIOS_FS_POSIX_ACL_XATTR_MAX_BYTES =
     MINIOS_FS_POSIX_ACL_XATTR_HEADER_BYTES + MINIOS_FS_POSIX_ACL_ENTRY_LIMIT * MINIOS_FS_POSIX_ACL_XATTR_ENTRY_BYTES;
 
 constexpr u16 MINIOS_FS_POSIX_ACL_TAG_USER_OBJ = 0x01;
@@ -35,7 +37,14 @@ struct PosixAclEntry {
 
 struct PosixAcl {
     usize count = 0;
-    PosixAclEntry entries[MINIOS_FS_POSIX_ACL_ENTRY_LIMIT]{};
+    PosixAclEntry* entries = nullptr;
+
+    PosixAcl() = default;
+    ~PosixAcl();
+    PosixAcl(const PosixAcl&) = delete;
+    PosixAcl& operator=(const PosixAcl&) = delete;
+    void clear();
+    [[nodiscard]] bool allocate(usize count);
 };
 
 }  // namespace fs::detail

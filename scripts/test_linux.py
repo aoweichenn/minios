@@ -21,6 +21,11 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("echo", "/busybox echo busybox-echo", "busybox-echo", 0),
     ("cat", "/busybox cat /tmp/abi/input", "busybox-cat", 0),
     ("ls", "/busybox ls -1 --color=never /tmp/abi", "input", 0),
+    ("paths", "/musl paths", "paths-ok", 0),
+    ("mmap", "/musl mmap", "mmap-ok", 0),
+    ("symlinks", "/musl symlinks", "symlinks-ok", 0),
+    ("permissions", "/musl permissions", "permissions-ok", 0),
+    ("dynamic", "/musl dynamic", "dyn-ok\ndynamic-ok", 0),
     ("pipes", "/musl pipes", "pipe-ok", 0),
     ("faults", "/musl faults", "faults-ok", 0),
     ("short", "/musl short", "short-ok", 0),
@@ -30,6 +35,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
     ("routes", "/musl routes", "routes-ok", 0),
     ("rename", "/musl rename", "rename-ok", 0),
     ("signals","/musl signals","signals-ok",0),
+    ("realtime","/musl realtime","realtime-ok",0),
     ("jobs","/musl jobs","jobs-ok",0),
     ("orphan","/musl orphan","orphan-ok",0),
     ("execleader","/musl execleader","exec-ok",0),
@@ -41,7 +47,7 @@ MINIOS_TEST_LINUX_CASE_LIST = (
 )
 
 
-def initramfs(programs):
+def initramfs(programs, dynamic_files):
     # newc 的每个头部含 13 个定长十六进制字段。文件名和载荷分别对齐至 4 字节。
     archive = bytearray()
 
@@ -60,6 +66,7 @@ def initramfs(programs):
         entry(path, 0o040755)
     entry("dev/console", 0o020600, major=5, minor=1)
     entry("bin", 0o040755)
+    entry("lib", 0o040755)
     for applet in ("cat", "grep", "wc"):
         entry(f"bin/{applet}", 0o120777, b"/busybox")
     entry("tmp/colors", 0o100644, b"red\nblue\nred\n")
@@ -67,6 +74,8 @@ def initramfs(programs):
     entry("tmp/abi/input", 0o100644, b"busybox-cat\n")
     entry("init", 0o100755, ("\n".join(script) + "\n").encode())
     for name, path in programs.items():
+        entry(name, 0o100755, path.read_bytes())
+    for name, path in dynamic_files.items():
         entry(name, 0o100755, path.read_bytes())
     entry("TRAILER!!!", 0)
     return archive
@@ -131,12 +140,13 @@ def main():
     lib = root / "usr/lib"
     busybox = root / "bin/busybox.static"
     kernel = root / "boot/vmlinuz-lts"
-    for path in (busybox, kernel, lib / "libc.a", lib / "crt1.o"):
+    loader = root / "lib/ld-musl-riscv64.so.1"
+    for path in (busybox, kernel, lib / "libc.a", lib / "crt1.o", loader):
         if not path.is_file():
             parser.error(f"缺少 {path}，请参考 docs/linux-abi.md")
     compiler = Path(os.getenv("LLVM_BIN") or "/usr/bin")
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
-    sources = ("hello", "pipe", "http", "process")
+    sources = ("hello", "pipe", "http", "process", "fs", "mmap")
     for source in sources:
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
@@ -144,13 +154,32 @@ def main():
                         "-o", build / f"{source}.o"], check=True)
     subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",
                     lib / "crti.o", *(build / f"{source}.o" for source in sources), lib / "libc.a", lib / "crtn.o"], check=True)
+    engine_flags = [compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
+                    "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", str(root),
+                    "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I."]
+    subprocess.run([*engine_flags, "-fPIC", "-c", "linux-lab/dynlib.cpp", "-o", build / "dynlib.o"], check=True)
+    subprocess.run([compiler / "ld.lld", "-shared", "-soname", "libdyn.so", "-o", build / "linux_dyn_lib.so",
+                    build / "dynlib.o"], check=True)
+    subprocess.run([*engine_flags, "-fPIE", "-c", "linux-lab/dyn.cpp", "-o", build / "dyn.o"], check=True)
+    for name, interpreter_path in (("linux_dyn.elf", "/lib/ld-musl-riscv64.so.1"),
+                                   ("linux_dyn_missing.elf", "/lib/ld-missing.so")):
+        subprocess.run([compiler / "ld.lld", "-pie", f"--dynamic-linker={interpreter_path}",
+                        "-o", build / name, lib / "crt1.o", lib / "crti.o", build / "dyn.o",
+                        build / "linux_dyn_lib.so", lib / "crtn.o", loader], check=True)
+    (build / "linux_ld_musl.so").write_bytes(loader.read_bytes())
     (build / "linux_busybox.elf").write_bytes(busybox.read_bytes())
     programs = {name: build / f"linux_{name}.elf" for name in ("raw", "musl", "busybox")}
+    dynamic_files = {
+        "dyn": build / "linux_dyn.elf",
+        "dyn_missing": build / "linux_dyn_missing.elf",
+        "lib/libdyn.so": build / "linux_dyn_lib.so",
+        "lib/ld-musl-riscv64.so.1": build / "linux_ld_musl.so",
+    }
     for name, path in programs.items():
         print(f"{name} SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}", flush=True)
     image = kernel.read_bytes()
     (build / "Image").write_bytes(gzip.decompress(image) if image.startswith(b"\x1f\x8b") else image)
-    (build / "initramfs").write_bytes(initramfs(programs))
+    (build / "initramfs").write_bytes(initramfs(programs, dynamic_files))
     linux = boot([os.getenv("QEMU") or "qemu-system-riscv64", "-machine", "virt", "-bios", "default", "-nographic",
                   "-m", "512M", "-kernel", build / "Image", "-initrd", build / "initramfs",
                   "-append", "console=ttyS0 rdinit=/init quiet panic=-1"], build / "linux.log")

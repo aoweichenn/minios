@@ -205,7 +205,7 @@ bool valid_permissions(u32 flags) {
         // Sv39 要求写页可读，课程禁止同时写入和执行。
         return readable && !executable;
     }
-    return readable || executable;
+    return readable || executable || !(flags & (MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_EXEC_MASK));
 }
 
 bool valid_range(vaddr_t start, usize bytes) {
@@ -522,16 +522,17 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     return start;
 }
 
-vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, usize alignment) {
+bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end);
+
+vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, usize alignment, bool fixed = false,
+                 bool no_replace = false) {
     if (!mm) {
         return 0;
     }
     if (!length || length > MINIOS_MM_VMA_MAP_END) {
         return 0;
     }
-    // Linux pthread 栈先保留不可访问的匿名区间，再用 mprotect 开放保护页上方的部分。
-    const auto reservation = mm->linux_abi && area.flags == MINIOS_MM_VMA_ANON_MASK;
-    if (!reservation && !valid_permissions(area.flags)) {
+    if (!valid_permissions(area.flags)) {
         return 0;
     }
     if (hint && hint < MINIOS_MM_USER_SPACE_START) {
@@ -540,8 +541,18 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
     if (hint >= MINIOS_MM_VMA_MAP_END) {
         return 0;
     }
+    if (fixed || no_replace) {
+        if (!hint || hint != align_down_page(hint)) {
+            return 0;
+        }
+    }
     const auto bytes = (length + alignment - 1) & ~(alignment - 1);
     sync::IrqLockGuard guard(mm->lock);
+    if (fixed) {
+        if (!erase_locked(mm, hint, hint + bytes)) {
+            return 0;
+        }
+    }
     return insert_locked(mm, area, align_down_page(hint), bytes, alignment, MINIOS_MM_VMA_MAP_END);
 }
 
@@ -796,10 +807,10 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
 #endif
 }
 
-vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags) {
+vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed, bool no_replace) {
     VmArea area{};
     area.flags = (prot_flags & (MINIOS_MM_VMA_PERMISSION_MASK | MINIOS_MM_VMA_SHARED_MASK)) | MINIOS_MM_VMA_ANON_MASK;
-    return map_area(mm, area, hint, length, MINIOS_MM_PAGE_SIZE_BYTES);
+    return map_area(mm, area, hint, length, MINIOS_MM_PAGE_SIZE_BYTES, fixed, no_replace);
 }
 
 bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
@@ -810,7 +821,42 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
     return erase_locked(mm, start, align_up_page(start + length));
 }
 
-vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared) {
+bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length) {
+    if (!mm || !valid_range(start, length)) {
+        return true;
+    }
+    const auto end = align_up_page(start + length);
+    sync::IrqLockGuard guard(mm->lock);
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {
+        const auto* const area = area_of(cur);
+        if (area->start < end && area->end > start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length) {
+    if (!mm || !valid_range(start, length)) {
+        return false;
+    }
+    const auto end = align_up_page(start + length);
+    sync::IrqLockGuard guard(mm->lock);
+    auto covered = start;
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas && covered < end; cur = cur->next) {
+        const auto* const area = area_of(cur);
+        if (area->start > covered) {
+            return false;
+        }
+        if (area->end > covered) {
+            covered = area->end;
+        }
+    }
+    return covered >= end;
+}
+
+vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared,
+                     vaddr_t hint, bool fixed, bool no_replace) {
     if (!file) {
         return 0;
     }
@@ -849,7 +895,7 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     }
     area.vm_inode = MappedInode(file->inode);
     area.vm_pgoff = file_offset >> MINIOS_MM_PAGE_OFFSET_BITS;
-    return map_area(mm, area, 0, length, MINIOS_MM_PAGE_SIZE_BYTES);
+    return map_area(mm, area, hint, length, MINIOS_MM_PAGE_SIZE_BYTES, fixed, no_replace);
 }
 
 vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags) {

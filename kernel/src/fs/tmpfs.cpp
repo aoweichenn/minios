@@ -44,6 +44,8 @@ struct TmpInodeData {
     lib::ListHead whiteouts;  // 不占用可见目录项或文件名长度，与上层目录一起回收。
     // For regular files:
     PageIndex* index = nullptr;
+    // For symlinks:
+    char* target = nullptr;
 
     TmpInodeData() { this->entries.init(); }
 };
@@ -51,6 +53,7 @@ struct TmpInodeData {
 lib::Atomic<u64> g_tmp_next_ino{1};
 
 extern const InodeOps MINIOS_FS_TMPFS_INODE_OPS;
+void tmp_destroy_inode(Inode* ino);
 
 Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     auto* ino = new Inode();
@@ -64,6 +67,13 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     ino->sb = sb;
     ino->iops = &MINIOS_FS_TMPFS_INODE_OPS;
     ino->max_bytes = MINIOS_FS_TMPFS_PAGE_LIMIT * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    if (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
+    } else if (type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        ino->mode = MINIOS_FS_MODE_SYMLINK_DEFAULT;
+    } else {
+        ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
+    }
     ino->fops = &MINIOS_FS_CACHE_FILE_OPS;
     ino->fs_priv = new TmpInodeData();
     if (!ino->fs_priv) {
@@ -90,7 +100,8 @@ LookupResult tmp_lookup(Inode* dir, const char* name, Inode*) {
     return lookup_locked(d, name);
 }
 
-Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, Inode* stage = nullptr) {
+Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, const InodeAttributes* attributes,
+                         Inode* stage = nullptr) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     if (lookup_locked(d, name).inode) {
@@ -103,6 +114,11 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, Inode* st
     auto* const child = make_tmp_inode(dir->sb, type);
     if (!child) {
         return nullptr;
+    }
+    if (attributes) {
+        child->mode = attributes->mode;
+        child->uid = attributes->uid;
+        child->gid = attributes->gid;
     }
     if (stage) {
         auto* const prepared = static_cast<TmpInodeData*>(stage->fs_priv);
@@ -120,13 +136,63 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, Inode* st
     return child;
 }
 
-Inode* tmp_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
+Inode* tmp_create(Inode* dir, const char* name, Inode* stage, FileError& error, const InodeAttributes& attributes) {
     error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, stage);
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, &attributes, stage);
 }
 
-Inode* tmp_mkdir(Inode* dir, const char* name) {
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
+Inode* tmp_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes) {
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, &attributes);
+}
+
+Inode* tmp_symlink(Inode* dir, const char* name, const char* target) {
+    auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
+    sync::IrqLockGuard guard(d->lock);
+    if (lookup_locked(d, name).inode) {
+        return nullptr;
+    }
+    lib::ScopedOwner<TmpDirEntry> ent(new TmpDirEntry());
+    if (!ent) {
+        return nullptr;
+    }
+    auto* const child = make_tmp_inode(dir->sb, InodeType::MINIOS_FS_INODE_SYMLINK_TYPE);
+    if (!child) {
+        return nullptr;
+    }
+    const auto length = strlen(target);
+    auto* const copy = new char[length + 1];
+    if (!copy) {
+        tmp_destroy_inode(child);
+        return nullptr;
+    }
+    memcpy(copy, target, length + 1);
+    auto* const data = static_cast<TmpInodeData*>(child->fs_priv);
+    data->target = copy;
+    child->size = length;
+    child->nlink = 1;
+    memcpy(ent->name, name, strlen(name) + 1);
+    ent->inode = child;
+    ent->link.init();
+    d->entries.push_back(&ent.release()->link);
+    return child;
+}
+
+isize tmp_readlink(Inode* ino, char* out, usize capacity) {
+    auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
+    sync::IrqLockGuard guard(data->lock);
+    if (!data->target) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    const auto length = strlen(data->target);
+    const auto copied = length < capacity ? length : capacity;
+    if (copied) {
+        memcpy(out, data->target, copied);
+    }
+    return static_cast<isize>(copied);
+}
+
+bool tmp_set_metadata(Inode*, u32, u32, u32) {
+    return true;
 }
 
 bool tmp_link(Inode* dir, const char* name, Inode* target) {
@@ -385,6 +451,7 @@ void tmp_destroy_inode(Inode* ino) {
         auto* const link = data->whiteouts.pop_front();
         delete lib::container_of(link, &TmpWhiteout::link);
     }
+    delete[] data->target;
     delete data;
     ino->fs_priv = nullptr;
     delete ino;
@@ -472,6 +539,9 @@ const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .write_page = tmp_write_page,
     .truncate = tmp_truncate,
     .replace = tmp_replace,
+    .set_metadata = tmp_set_metadata,
+    .symlink = tmp_symlink,
+    .readlink = tmp_readlink,
     .destroy = tmp_destroy_inode,
 };
 

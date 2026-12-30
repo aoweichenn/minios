@@ -535,7 +535,7 @@ LookupResult cow_lookup(Inode*, const char* name, Inode* cached) {
     return {inode, !inode, FileError::MINIOS_FS_ERROR_MEMORY_CODE};
 }
 
-Inode* cow_create(Inode*, const char* name, Inode* stage, FileError& error) {
+Inode* cow_create(Inode*, const char* name, Inode* stage, FileError& error, const InodeAttributes&) {
     sync::IrqLockGuard g(g_cow_lock);
     CowRoot* old_root = active_root_locked();
     if (find_file_idx_locked(old_root, name) >= 0) {

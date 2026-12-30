@@ -26,6 +26,14 @@ alignas(16) char g_alt_stack[16384];
 volatile sig_atomic_t g_alternate = 0;
 volatile sig_atomic_t g_count = 0;
 volatile sig_atomic_t g_sender = 0;
+volatile sig_atomic_t g_rt_count = 0;
+volatile sig_atomic_t g_rt_signals[8]{};
+volatile sig_atomic_t g_rt_values[8]{};
+volatile sig_atomic_t g_rt_codes[8]{};
+volatile sig_atomic_t g_rt_pids[8]{};
+volatile sig_atomic_t g_rt_uids[8]{};
+volatile sig_atomic_t g_restart_count = 0;
+int32_t g_ack_fd = -1;
 void record(int32_t sig, siginfo_t* info, void* frame) {
     const auto* const context = static_cast<ucontext_t*>(frame);
     if (sig != SIGUSR1 || !context->uc_mcontext.__gregs[REG_PC]) {
@@ -38,6 +46,242 @@ void record(int32_t sig, siginfo_t* info, void* frame) {
     }
     g_sender = info->si_pid;
     g_count = g_count + 1;
+}
+
+void record_rt(int32_t sig, siginfo_t* info, void*) {
+    const auto index = g_rt_count;
+    if (index >= 8) {
+        return;
+    }
+    g_rt_signals[index] = sig;
+    g_rt_values[index] = info->si_value.sival_int;
+    g_rt_codes[index] = info->si_code;
+    g_rt_pids[index] = info->si_pid;
+    g_rt_uids[index] = info->si_uid;
+    g_rt_count = index + 1;
+}
+
+void count_signal(int32_t) {
+    const auto saved = errno;
+    g_restart_count = g_restart_count + 1;
+    if (g_ack_fd >= 0) {
+        const char marker = 'a';
+        (void)write(g_ack_fd, &marker, 1);
+    }
+    errno = saved;
+}
+
+int32_t realtime() {
+    constexpr int32_t MINIOS_LAB_RESTART_SPIN_COUNT = 100000;
+    const auto first_signal = static_cast<int32_t>(SIGRTMIN);
+    const auto second_signal = static_cast<int32_t>(SIGRTMIN) + 1;
+    struct sigaction action{};
+    action.sa_sigaction = record_rt;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(first_signal, &action, nullptr) != 0) {
+        return 1;
+    }
+    if (sigaction(second_signal, &action, nullptr) != 0) {
+        return 2;
+    }
+    sigset_t blocked{};
+    sigemptyset(&blocked);
+    sigaddset(&blocked, first_signal);
+    if (sigprocmask(SIG_BLOCK, &blocked, nullptr) != 0) {
+        return 3;
+    }
+    const auto self = getpid();
+    const auto expected_uid = static_cast<int32_t>(getuid());
+    for (int32_t value = 1; value <= 3; ++value) {
+        union sigval payload{};
+        payload.sival_int = value * 10;
+        if (sigqueue(self, first_signal, payload) != 0) {
+            return 4;
+        }
+    }
+    sigset_t pending{};
+    if (sigpending(&pending) != 0) {
+        return 5;
+    }
+    if (!sigismember(&pending, first_signal)) {
+        return 6;
+    }
+    if (sigprocmask(SIG_UNBLOCK, &blocked, nullptr) != 0) {
+        return 7;
+    }
+    if (g_rt_count != 3) {
+        return 8;
+    }
+    const int32_t expected_values[] = {10, 20, 30};
+    for (int32_t i = 0; i < 3; ++i) {
+        if (g_rt_values[i] != expected_values[i] || g_rt_signals[i] != first_signal) {
+            return 9;
+        }
+        if (g_rt_codes[i] != SI_QUEUE || g_rt_pids[i] != self) {
+            return 10;
+        }
+        if (g_rt_uids[i] != expected_uid) {
+            return 11;
+        }
+    }
+    siginfo_t direct{};
+    direct.si_signo = first_signal;
+    direct.si_code = SI_QUEUE;
+    direct.si_pid = self;
+    direct.si_uid = static_cast<uid_t>(expected_uid);
+    direct.si_value.sival_int = 55;
+    if (syscall(SYS_rt_tgsigqueueinfo, self, syscall(SYS_gettid), first_signal, &direct) != 0) {
+        return 12;
+    }
+    if (g_rt_count != 4) {
+        return 13;
+    }
+    if (g_rt_values[3] != 55 || g_rt_signals[3] != first_signal) {
+        return 14;
+    }
+    if (g_rt_codes[3] != SI_QUEUE || g_rt_pids[3] != self) {
+        return 15;
+    }
+    if (g_rt_uids[3] != expected_uid) {
+        return 15;
+    }
+    sigset_t second_blocked{};
+    sigemptyset(&second_blocked);
+    sigaddset(&second_blocked, second_signal);
+    if (sigprocmask(SIG_BLOCK, &second_blocked, nullptr) != 0) {
+        return 16;
+    }
+    union sigval second_payload{};
+    second_payload.sival_int = 40;
+    if (sigqueue(self, second_signal, second_payload) != 0) {
+        return 17;
+    }
+    if (sigprocmask(SIG_UNBLOCK, &second_blocked, nullptr) != 0) {
+        return 18;
+    }
+    if (g_rt_count != 5) {
+        return 19;
+    }
+    if (g_rt_values[4] != 40 || g_rt_signals[4] != second_signal) {
+        return 20;
+    }
+    if (g_rt_codes[4] != SI_QUEUE || g_rt_pids[4] != self) {
+        return 21;
+    }
+    if (g_rt_uids[4] != expected_uid) {
+        return 21;
+    }
+    struct sigaction restart_action{};
+    restart_action.sa_handler = count_signal;
+    restart_action.sa_flags = SA_RESTART;
+    sigemptyset(&restart_action.sa_mask);
+    if (sigaction(SIGUSR2, &restart_action, nullptr) != 0) {
+        return 14;
+    }
+    int32_t data[2];
+    int32_t gate[2];
+    if (pipe(data) != 0 || pipe(gate) != 0) {
+        return 15;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 16;
+    }
+    if (!child) {
+        close(data[0]);
+        close(gate[1]);
+        char byte = 0;
+        if (read(gate[0], &byte, 1) != 1) {
+            _exit(1);
+        }
+        for (int32_t spin = 0; spin < MINIOS_LAB_RESTART_SPIN_COUNT; ++spin) {
+            sched_yield();
+        }
+        kill(getppid(), SIGUSR2);
+        write(data[1], "R", 1);
+        _exit(0);
+    }
+    close(data[1]);
+    close(gate[0]);
+    if (write(gate[1], "g", 1) != 1) {
+        return 17;
+    }
+    close(gate[1]);
+    char byte = 0;
+    const auto count = read(data[0], &byte, 1);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 18;
+    }
+    close(data[0]);
+    if (count != 1 || byte != 'R') {
+        return 19;
+    }
+    if (g_restart_count != 1) {
+        return 19;
+    }
+    action.sa_handler = count_signal;
+    action.sa_flags = 0;
+    if (sigaction(SIGUSR2, &action, nullptr) != 0) {
+        return 20;
+    }
+    g_restart_count = 0;
+    int32_t data2[2];
+    int32_t gate2[2];
+    int32_t ack[2];
+    if (pipe(data2) != 0 || pipe(gate2) != 0) {
+        return 21;
+    }
+    if (pipe(ack) != 0) {
+        return 21;
+    }
+    g_ack_fd = ack[1];
+    const auto child2 = fork();
+    if (child2 < 0) {
+        return 22;
+    }
+    if (!child2) {
+        close(data2[0]);
+        close(gate2[1]);
+        close(ack[1]);
+        char token = 0;
+        if (read(gate2[0], &token, 1) != 1) {
+            _exit(1);
+        }
+        for (int32_t spin = 0; spin < MINIOS_LAB_RESTART_SPIN_COUNT; ++spin) {
+            sched_yield();
+        }
+        kill(getppid(), SIGUSR2);
+        char marker = 0;
+        const auto acknowledged = read(ack[0], &marker, 1);
+        _exit(acknowledged == 1 ? 0 : 2);
+    }
+    close(data2[1]);
+    close(gate2[0]);
+    close(ack[0]);
+    if (write(gate2[1], "g", 1) != 1) {
+        return 23;
+    }
+    close(gate2[1]);
+    byte = 0;
+    const auto interrupted = read(data2[0], &byte, 1);
+    const auto saved_errno = errno;
+    int32_t status2 = 0;
+    if (waitpid(child2, &status2, 0) != child2) {
+        g_ack_fd = -1;
+        return 24;
+    }
+    close(data2[0]);
+    close(ack[1]);
+    g_ack_fd = -1;
+    if (interrupted != -1 || saved_errno != EINTR) {
+        return 25;
+    }
+    if (g_restart_count != 1) {
+        return 25;
+    }
+    return report("realtime-ok\n");
 }
 
 int32_t signals() {
@@ -483,6 +727,45 @@ int32_t spread() {
     return report("spread-ok\n");
 }
 
+int32_t dynamic() {
+    int32_t status = 0;
+    const auto first = fork();
+    if (first < 0) {
+        return 1;
+    }
+    if (!first) {
+        char path[] = "/dyn";
+        char* args[] = {path, nullptr};
+        char* env[] = {nullptr};
+        execve(path, args, env);
+        _exit(100);
+    }
+    if (waitpid(first, &status, 0) != first) {
+        return 2;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 2;
+    }
+    const auto second = fork();
+    if (second < 0) {
+        return 3;
+    }
+    if (!second) {
+        char path[] = "/dyn_missing";
+        char* args[] = {path, nullptr};
+        char* env[] = {nullptr};
+        const auto result = execve(path, args, env);
+        _exit(result == -1 && errno == ENOENT ? 0 : 1);
+    }
+    if (waitpid(second, &status, 0) != second) {
+        return 4;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 4;
+    }
+    return report("dynamic-ok\n");
+}
+
 int32_t threadfork() {
     pthread_t thread{};
     const auto made = pthread_create(&thread, nullptr, fork_worker, nullptr);
@@ -534,8 +817,14 @@ int32_t run(int32_t argc, char** argv) {
     if (!strcmp(argv[1], "threadfork")) {
         return threadfork();
     }
+    if (!strcmp(argv[1], "dynamic")) {
+        return dynamic();
+    }
     if (!strcmp(argv[1], "signals")) {
         return signals();
+    }
+    if (!strcmp(argv[1], "realtime")) {
+        return realtime();
     }
     if (!strcmp(argv[1], "jobs")) {
         return jobs();

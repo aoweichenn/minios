@@ -863,6 +863,14 @@ static bool publish_child(Task* child) {
                 parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
+                process.uid = parent->uid;
+                process.euid = parent->euid;
+                process.suid = parent->suid;
+                process.gid = parent->gid;
+                process.egid = parent->egid;
+                process.sgid = parent->sgid;
+                process.umask = parent->umask;
+                memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
                 parent->children.push_back(&process.sibling);
                 child->ns_ppid = parent->owner->ns_pid;

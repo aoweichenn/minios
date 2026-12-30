@@ -6,16 +6,12 @@ namespace {
 constexpr i64 MINIOS_SCHED_JOB_EPERM_CODE = -1;
 constexpr i64 MINIOS_SCHED_JOB_ESRCH_CODE = -3;
 constexpr i64 MINIOS_SCHED_JOB_EINTR_CODE = -4;
+constexpr i64 MINIOS_SCHED_JOB_EAGAIN_CODE = -11;
 constexpr i64 MINIOS_SCHED_JOB_ECHILD_CODE = -10;
 constexpr i64 MINIOS_SCHED_JOB_EACCES_CODE = -13;
 constexpr i64 MINIOS_SCHED_JOB_EINVAL_CODE = -22;
-constexpr u32 MINIOS_SCHED_SIGNAL_HANGUP_NUMBER = 1;
 constexpr i32 MINIOS_SCHED_JOB_STOP_STATUS = 0x7f;
 constexpr i32 MINIOS_SCHED_JOB_CONTINUED_STATUS = 0xffff;
-constexpr u32 MINIOS_SCHED_SIGNAL_TSTP_NUMBER = 20;
-constexpr u32 MINIOS_SCHED_SIGNAL_TTOU_NUMBER = 22;
-constexpr u32 MINIOS_SCHED_SIGNAL_URG_NUMBER = 23;
-constexpr u32 MINIOS_SCHED_SIGNAL_WINCH_NUMBER = 28;
 
 bool default_stop(u32 sig) {
     if (sig == MINIOS_SCHED_SIGNAL_STOP_NUMBER) {
@@ -97,21 +93,70 @@ void interrupt(Task& task) {
     wake_up_task(&task);
 }
 
-void queue_process_locked(Process& process, u32 number, u32 sender) {
+bool push_record(SignalQueue& queue, const SignalRecord& record) {
+    if (queue.count == MINIOS_SCHED_SIGNAL_QUEUE_LIMIT) {
+        return false;
+    }
+    queue.records[queue.count++] = record;
+    return true;
+}
+
+bool pop_record(SignalQueue& queue, u32 number, SignalRecord& out) {
+    for (usize i = 0; i < queue.count; ++i) {
+        if (queue.records[i].number != number) {
+            continue;
+        }
+        out = queue.records[i];
+        for (usize j = i + 1; j < queue.count; ++j) {
+            queue.records[j - 1] = queue.records[j];
+        }
+        --queue.count;
+        return true;
+    }
+    return false;
+}
+
+bool has_record(const SignalQueue& queue, u32 number) {
+    for (usize i = 0; i < queue.count; ++i) {
+        if (queue.records[i].number == number) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void drop_records(SignalQueue& queue, u32 number) {
+    usize out = 0;
+    for (usize i = 0; i < queue.count; ++i) {
+        if (queue.records[i].number != number) {
+            queue.records[out++] = queue.records[i];
+        }
+    }
+    queue.count = out;
+}
+
+bool queue_process_locked(Process& process, const SignalRecord& record) {
+    const auto number = record.number;
     const auto& action = process.actions[number - 1];
     if (ignored(number, action)) {
-        return;
+        return true;
     }
     const auto bit = signal_bit(number);
     const auto pending = process.pending.load();
+    const auto realtime = number >= MINIOS_SCHED_SIGNAL_REALTIME_FIRST;
+    if (realtime || !(pending & bit)) {
+        if (!push_record(process.queue, record)) {
+            return false;
+        }
+    }
     if (!(pending & bit)) {
-        process.senders[number - 1] = sender;
+        process.senders[number - 1] = record.sender_pid;
         process.pending.store(pending | bit);
     }
     auto& owner = *process.owner;
     if (!process.leader_done && !(owner.signals->signal_mask.load() & bit)) {
         interrupt(owner);
-        return;
+        return true;
     }
     // 组长屏蔽时寻找同组未屏蔽线程。若无人可接收，保持组级 pending，解屏蔽时再投递。
     if (owner.workers.load()) {
@@ -120,10 +165,35 @@ void queue_process_locked(Process& process, u32 number, u32 sender) {
             auto& candidate = *lib::container_of(link, &Task::member_link);
             if (!(candidate.signals->signal_mask.load() & bit)) {
                 interrupt(candidate);
-                return;
+                return true;
             }
         }
     }
+    return true;
+}
+
+bool queue_thread_locked(Task& target, const SignalRecord& record) {
+    const auto number = record.number;
+    auto& p = *target.process;
+    if (ignored(number, p.actions[number - 1])) {
+        return true;
+    }
+    const auto bit = signal_bit(number);
+    const auto pending = target.signals->thread_pending.load();
+    const auto realtime = number >= MINIOS_SCHED_SIGNAL_REALTIME_FIRST;
+    if (realtime || !(pending & bit)) {
+        if (!push_record(target.signals->thread_queue, record)) {
+            return false;
+        }
+    }
+    if (!(pending & bit)) {
+        target.signals->thread_senders[number - 1] = record.sender_pid;
+        target.signals->thread_pending.store(pending | bit);
+    }
+    if (!(target.signals->signal_mask.load() & bit)) {
+        interrupt(target);
+    }
+    return true;
 }
 
 void transition_locked(Process& p, u32 number) {
@@ -140,21 +210,31 @@ void transition_locked(Process& p, u32 number) {
     }
 }
 
-void drop_locked(Process& p, u64 bit) {
-    p.pending.store(p.pending.load() & ~bit);
-    auto* const owner = p.owner;
-    owner->signals->thread_pending.store(owner->signals->thread_pending.load() & ~bit);
-    auto& head = p.members;
-    for (auto* link = head.next; link != &head; link = link->next) {
-        auto& member = *lib::container_of(link, &Task::member_link);
-        member.signals->thread_pending.store(member.signals->thread_pending.load() & ~bit);
+void drop_locked(Process& p, u64 bits) {
+    for (u32 number = 1; number <= MINIOS_SCHED_SIGNAL_NUMBER_LIMIT; ++number) {
+        const auto bit = signal_bit(number);
+        if (!(bits & bit)) {
+            continue;
+        }
+        drop_records(p.queue, number);
+        auto* const owner = p.owner;
+        drop_records(owner->signals->thread_queue, number);
+        owner->signals->thread_pending.store(owner->signals->thread_pending.load() & ~bit);
+        auto& head = p.members;
+        for (auto* link = head.next; link != &head; link = link->next) {
+            auto& member = *lib::container_of(link, &Task::member_link);
+            drop_records(member.signals->thread_queue, number);
+            member.signals->thread_pending.store(member.signals->thread_pending.load() & ~bit);
+        }
     }
+    p.pending.store(p.pending.load() & ~bits);
 }
 
-void post_locked(Task& target, u32 sig, bool directed, u32 sender) {
+bool post_locked(Task& target, const SignalRecord& record, bool directed) {
     auto& p = *target.process;
+    const auto sig = record.number;
     if (!sig || p.owner->reap_ready) {
-        return;
+        return true;
     }
     if (sig == MINIOS_SCHED_SIGNAL_KILL_NUMBER) {
         p.owner->group_exit.store(-static_cast<i32>(sig));
@@ -167,10 +247,10 @@ void post_locked(Task& target, u32 sig, bool directed, u32 sender) {
             member->io_canceled.store(true);
             wake_up_task(member);
         }
-        return;
+        return true;
     }
     if (sig == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER) {
-        for (auto n = MINIOS_SCHED_SIGNAL_STOP_NUMBER; n <= MINIOS_SCHED_SIGNAL_TTOU_NUMBER; ++n) {
+        for (u32 n = MINIOS_SCHED_SIGNAL_STOP_NUMBER; n <= MINIOS_SCHED_SIGNAL_TTOU_NUMBER; ++n) {
             drop_locked(p, signal_bit(n));
         }
         transition_locked(p, sig);
@@ -179,25 +259,13 @@ void post_locked(Task& target, u32 sig, bool directed, u32 sender) {
         drop_locked(p, signal_bit(MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER));
         if (sig == MINIOS_SCHED_SIGNAL_STOP_NUMBER) {
             transition_locked(p, sig);
-            return;
+            return true;
         }
     }
     if (!directed) {
-        queue_process_locked(p, sig, sender);
-        return;
+        return queue_process_locked(p, record);
     }
-    if (ignored(sig, p.actions[sig - 1])) {
-        return;
-    }
-    const auto bit = signal_bit(sig);
-    const auto pending = target.signals->thread_pending.load();
-    if (!(pending & bit)) {
-        target.signals->thread_senders[sig - 1] = sender;
-        target.signals->thread_pending.store(pending | bit);
-    }
-    if (!(target.signals->signal_mask.load() & bit)) {
-        interrupt(target);
-    }
+    return queue_thread_locked(target, record);
 }
 
 bool signal_target(Task& caller, Task& task, i32 pid, i32 tid) {
@@ -251,11 +319,11 @@ Process* session_group(lib::ListHead& tasks, Task& caller, u32 pgid) {
     return nullptr;
 }
 
-void post_job_locked(Process& first, u32 number, u32 sender) {
+void post_job_locked(Process& first, const SignalRecord& record) {
     auto* link = &first.job_link;
     do {
         auto* const member = lib::container_of(link, &Process::job_link);
-        post_locked(*member->owner, number, false, sender);
+        (void)post_locked(*member->owner, record, false);
         link = link->next;
     } while (link != &first.job_link);
 }
@@ -284,8 +352,10 @@ void resume_if_orphaned(Process& first, const Process* leaving) {
         link = link->next;
     } while (link != &first.job_link);
     if (stopped) {
-        post_job_locked(first, MINIOS_SCHED_SIGNAL_HANGUP_NUMBER, 0);
-        post_job_locked(first, MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER, 0);
+        const SignalRecord hangup{MINIOS_SCHED_SIGNAL_HANGUP_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE, 0, 0, 0};
+        post_job_locked(first, hangup);
+        const SignalRecord resume{MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE, 0, 0, 0};
+        post_job_locked(first, resume);
     }
 }
 
@@ -326,7 +396,9 @@ void detail::notify_parent_locked(Process& child, bool exiting) {
     if (!exiting && (flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
         return;
     }
-    queue_process_locked(parent, MINIOS_SCHED_SIGNAL_CHILD_NUMBER, child.owner->visible_pid());
+    const SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE,
+                              child.owner->visible_pid(), 0, 0};
+    (void)queue_process_locked(parent, record);
 }
 
 i64 wait_process(WaitOptions options, i32& status) {
@@ -434,14 +506,18 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     return 0;
 }
 
-i64 send_signal(i32 pid, u32 number, i32 tid) {
+i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value) {
+    if (!number) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
     if (number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT || tid < 0) {
         return MINIOS_SCHED_JOB_EINVAL_CODE;
     }
     auto& caller = *current();
     detail::Registry registry;
+    const SignalRecord record{number, code, caller.group_leader().visible_pid(), sender_uid, value};
     if (!pid && !tid) {
-        post_job_locked(*caller.process, number, caller.group_leader().visible_pid());
+        (void)post_job_locked(*caller.process, record);
         return 0;
     }
     auto& head = registry.tasks();
@@ -451,13 +527,23 @@ i64 send_signal(i32 pid, u32 number, i32 tid) {
         if (!signal_target(caller, task, pid, tid)) {
             continue;
         }
-        post_locked(task, number, tid != 0, caller.group_leader().visible_pid());
+        const auto posted = post_locked(task, record, tid != 0);
+        if (!posted) {
+            return MINIOS_SCHED_JOB_EAGAIN_CODE;
+        }
         found = true;
         if (pid > 0 || tid) {
             break;
         }
     }
     return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
+}
+
+i64 send_signal(i32 pid, u32 number, i32 tid) {
+    const auto code = tid ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
+    auto& caller = *current();
+    const auto uid = caller.process ? caller.process->uid : 0;
+    return send_signal_info(pid, number, tid, code, uid, 0);
 }
 
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous) {
@@ -482,15 +568,28 @@ u64 pending_signals() {
 static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     auto& p = *task.process;
     const auto local = task.signals->thread_pending.load() & wanted;
-    auto& queue = local ? task.signals->thread_pending : p.pending;
-    const auto ready = queue.load() & wanted;
+    auto& queue_mask = local ? task.signals->thread_pending : p.pending;
+    const auto ready = queue_mask.load() & wanted;
     if (!ready) {
         return false;
     }
     const auto index = static_cast<u32>(__builtin_ctzll(ready));
     const auto number = index + 1;
-    queue.store(queue.load() & ~signal_bit(number));
-    out = {p.actions[index], number, local ? task.signals->thread_senders[index] : p.senders[index], local != 0};
+    const auto bit = signal_bit(number);
+    auto& queue = local ? task.signals->thread_queue : p.queue;
+    SignalRecord record{number, local ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE,
+                        local ? task.signals->thread_senders[index] : p.senders[index], 0, 0};
+    (void)pop_record(queue, number, record);
+    if (!has_record(queue, number)) {
+        queue_mask.store(queue_mask.load() & ~bit);
+    }
+    out.action = p.actions[index];
+    out.number = number;
+    out.sender = record.sender_pid;
+    out.sender_uid = record.sender_uid;
+    out.code = record.code;
+    out.value = record.value;
+    out.directed = local != 0;
     return true;
 }
 

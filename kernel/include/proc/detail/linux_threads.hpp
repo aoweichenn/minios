@@ -7,6 +7,7 @@ namespace proc::linux_abi::detail {
 // 信号调用使用 RV64 的内核 sigset 大小，负值为 errno。返回现场只接受用户寄存器。
 constexpr u64 MINIOS_PROC_LINUX_KILL_NUMBER = 129;
 constexpr u64 MINIOS_PROC_LINUX_SIGRETURN_NUMBER = 139;
+constexpr u64 MINIOS_PROC_LINUX_TGSIGQUEUEINFO_NUMBER = 240;
 [[nodiscard]] i64 signal_call(arch::trap::TrapFrame& frame);
 void broken_pipe();
 [[nodiscard]] i64 clone_thread(const arch::trap::TrapFrame& frame);

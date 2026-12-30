@@ -26,10 +26,27 @@ constexpr u32 MINIOS_FS_OPEN_DIRECT_MASK = 0x4000;  // Bypass Page Cache directl
 
 constexpr u32 MINIOS_FS_OPEN_DIRECTORY_MASK = 0x10000;
 
+// Permission bits follow the POSIX owner/group/other layout.
+constexpr u32 MINIOS_FS_PERMISSION_OTHER_SHIFT = 0;
+constexpr u32 MINIOS_FS_PERMISSION_GROUP_SHIFT = 3;
+constexpr u32 MINIOS_FS_PERMISSION_OWNER_SHIFT = 6;
+constexpr u32 MINIOS_FS_PERMISSION_EXECUTE_MASK = 1U << 0;
+constexpr u32 MINIOS_FS_PERMISSION_WRITE_MASK = 1U << 1;
+constexpr u32 MINIOS_FS_PERMISSION_READ_MASK = 1U << 2;
+constexpr u32 MINIOS_FS_PERMISSION_ACCESS_MASK = 7U;
+constexpr u32 MINIOS_FS_PERMISSION_MODE_MASK = 0777U;
+constexpr u32 MINIOS_FS_MODE_REGULAR_DEFAULT = 0644U;
+constexpr u32 MINIOS_FS_MODE_DIRECTORY_DEFAULT = 0755U;
+constexpr u32 MINIOS_FS_MODE_SYMLINK_DEFAULT = 0777U;
+constexpr u32 MINIOS_FS_MODE_CREATE_DEFAULT = 0666U;
+constexpr u32 MINIOS_FS_MODE_DIRECTORY_CREATE_DEFAULT = 0777U;
+constexpr u32 MINIOS_FS_PERMISSION_UMASK_DEFAULT = 0022U;
+
 enum class FileError : i32 {
     MINIOS_FS_ERROR_NONE_CODE = 0,
     MINIOS_FS_ERROR_MISSING_CODE = -2,
     MINIOS_FS_ERROR_IO_CODE = -5,
+    MINIOS_FS_ERROR_ACCESS_CODE = -13,
     MINIOS_FS_ERROR_MEMORY_CODE = -12,
     MINIOS_FS_ERROR_BUSY_CODE = -16,
     MINIOS_FS_ERROR_EXISTS_CODE = -17,
@@ -43,6 +60,7 @@ enum class FileError : i32 {
     MINIOS_FS_ERROR_READ_ONLY_CODE = -30,
     MINIOS_FS_ERROR_NAME_LENGTH_CODE = -36,
     MINIOS_FS_ERROR_NOT_EMPTY_CODE = -39,
+    MINIOS_FS_ERROR_LOOP_CODE = -40,
     MINIOS_FS_ERROR_UNSUPPORTED_CODE = -95,
 };
 
@@ -59,6 +77,7 @@ enum class InodeType : u8 {
     MINIOS_FS_INODE_PIPE_TYPE = 4,
     MINIOS_FS_INODE_SOCKET_TYPE = 5,
     MINIOS_FS_INODE_EPOLL_TYPE = 6,
+    MINIOS_FS_INODE_SYMLINK_TYPE = 7,
 };
 
 struct Superblock;
@@ -85,13 +104,19 @@ struct RenameEntry {
     const char* name;
     Inode* inode;  // 仅目标允许为空。
 };
+struct InodeAttributes {
+    u32 mode;
+    u32 uid;
+    u32 gid;
+};
 struct InodeOps {
     // 父目录锁保证旧名字在查询期间有效。重新校验时若仍是同一对象，直接返回 cached，
     // 保留已有句柄、锁和链接状态。未命中或首次查询时 cached 为空。
     LookupResult (*lookup)(Inode* dir, const char* name, Inode* cached) = nullptr;
     // stage 为空时创建空文件，否则在同一次目录发布中接收独占 tmpfs 暂存内容。
-    Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error) = nullptr;
-    Inode* (*mkdir)(Inode* dir, const char* name) = nullptr;
+    Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error,
+                     const InodeAttributes& attributes) = nullptr;
+    Inode* (*mkdir)(Inode* dir, const char* name, const InodeAttributes& attributes) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     // 两端均由 VFS 固定。后端必须复核身份，一次性修改两端并减少被替换者的链接数。
@@ -108,6 +133,12 @@ struct InodeOps {
     Inode* (*pin_backing)(Inode* inode) = nullptr;
     // 判断写入将占用的名字与已固定的另一个目录项是否不同。查找失败也拒绝执行。
     bool (*separate_write_name)(Inode* dir, const char* name, const Dentry& other) = nullptr;
+    // 后端持久化 inode 权限元数据。失败时返回 false，VFS 恢复原内存值。
+    bool (*set_metadata)(Inode* inode, u32 mode, u32 uid, u32 gid) = nullptr;
+    // 创建符号链接并返回对应的 inode；后端分配失败返回空。
+    Inode* (*symlink)(Inode* dir, const char* name, const char* target) = nullptr;
+    // 读取符号链接目标，返回写入 out 的字节数（不含终止零），失败返回负值。
+    isize (*readlink)(Inode* inode, char* out, usize capacity) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
 };
@@ -144,6 +175,9 @@ struct Inode {
     u64 size = 0;
     u64 max_bytes = ~0ULL;
     u32 nlink = 1;
+    u32 mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
+    u32 uid = 0;
+    u32 gid = 0;
     bool anonymous = false;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
@@ -271,7 +305,8 @@ public:
     // 表锁内先扩容并选择空位，再执行可能截断文件的 open。返回新编号或负的 FileError。
     // 可能分配文件、路径与描述符数组，寻找空位最坏与软限制成正比。
     [[nodiscard]] i32 open_fd(const char* path, u32 flags, i32 minimum,
-                              OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY, bool close_exec = false);
+                              OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY, bool close_exec = false,
+                              u32 create_mode = MINIOS_FS_MODE_CREATE_DEFAULT);
     i32 alloc_fd(File* file);
     // 返回编号或负 FileError。只有成功时接管引用。alloc_fd 保留课程接口的统一 -1。
     i32 alloc_fd_from(File* file, i32 min_fd, bool close_exec = false);
@@ -337,11 +372,13 @@ Dentry* root_dentry();
 
 // 路径解析成功返回持有引用的名字。查找失败返回空，允许负项时仅最后一级可以不存在。
 // 可选错误码只在失败时写入，调用者必须区分缺失和内存或后端出错。
-DentryRef path_lookup(const char* path, bool allow_negative = false, FileError* failure = nullptr);
+DentryRef path_lookup(const char* path, bool allow_negative = false, FileError* failure = nullptr,
+                      bool follow_final = true);
 
 // 借用路径，成功由调用方 close，失败提供负错误码。锁和分配开销随路径及后端变化。
 [[nodiscard]] File* open_checked(const char* path, u32 flags, FileError& error,
-                                 OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
+                                 OpenPolicy policy = OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY,
+                                 u32 create_mode = MINIOS_FS_MODE_CREATE_DEFAULT);
 File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 成功时返回一个独占的文件引用，最终由 close 回调回收 priv。分配失败返回空，priv 仍归调用者。
 [[nodiscard]] File* create_anon_file(InodeType type, const FileOps* fops, void* priv);
@@ -349,7 +386,7 @@ File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 空指针无操作。在目录树和打开文件以外，文件映射和异步 I/O 也必须持有引用。
 // 与 path_lookup 同样遍历路径，缓存未命中可能分配。成功返回一个
 // 独立引用，调用者用 inode_put_ref 释放。不存在或后端失败时返回空。
-[[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr);
+[[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr, bool follow_final = true);
 void inode_get_ref(Inode* inode);
 void inode_put_ref(Inode* inode);
 void file_get(File* f);
@@ -374,15 +411,33 @@ bool fsync(File* file);
 void close(File* file);
 
 bool mkdir(const char* path);
+bool mkdir_mode(const char* path, u32 mode);
+[[nodiscard]] FileError make_directory(const char* path, u32 mode);
 // 限同一挂载，路径为已终止的绝对路径。expected 非空时只移动该对象且不接受自身别名。
 // 路径查找可能分配目录项。改名独占路径遍历，成本为目录扫描、CPU 槽同步及后端元数据提交。
 // 失败保持两个名字，成功后被覆盖的对象仍由旧描述符持有。已提交的日志允许延迟写回。
 [[nodiscard]] FileError rename(const char* source, const char* destination, bool no_replace = false,
                                const Inode* expected = nullptr);
 [[nodiscard]] abi::RenameResult rename_matching(const char* source, const char* destination, const Inode& expected);
+// 创建符号链接。父目录必须可写且可搜索，末尾名字必须不存在。
+bool symlink(const char* target, const char* path);
+[[nodiscard]] FileError create_symlink(const char* target, const char* path);
+// 读取符号链接本身，不跟随最后一级；返回写入 out 的字节数或负错误码。
+isize readlink(const char* path, char* out, usize capacity);
+// 查询当前目录项对应的绝对路径，用于 dirfd 相对路径与 getcwd。
+[[nodiscard]] bool get_dentry_path(const Dentry* entry, char* out, usize capacity);
+// 当前凭据是否可以访问 inode；mask 使用 POSIX R/W/X 位。
+[[nodiscard]] bool access_allowed(const Inode& inode, u32 permission_mask);
+// 删除路径项，directory 为真时只允许目录；失败返回负 FileError。
+[[nodiscard]] FileError unlink_path(const char* path, bool directory, const Inode* expected = nullptr);
 bool unlink(const char* path);
 // 同一目录项锁内确认名字仍指向持有引用的 expected 再删除。失败不删除同名替代文件。
 [[nodiscard]] bool unlink_matching(const char* path, const Inode& expected);
+// 当前任务凭据下的权限检查。内核任务没有 Process 时视为 root；供 VFS 与 Linux ABI 复用。
+[[nodiscard]] bool permission_allowed(const Inode& inode, u32 permission_mask);
+// 修改权限和所有者。普通用户只能修改自己文件的权限，只有 root 能修改所有者。
+[[nodiscard]] bool change_mode(Inode* inode, u32 mode);
+[[nodiscard]] bool change_owner(Inode* inode, u32 uid, u32 gid);
 // 借用两个活动 inode，按实际后备对象识别别名。一次只固定一个后备对象，不分配。
 [[nodiscard]] bool same_file(Inode& left, Inode& right);
 // 查询当前可见长度。借用活动 inode，在持有后备引用期间取值，不分配。
@@ -391,7 +446,8 @@ bool unlink(const char* path);
 // 用于命令执行前的检查。逐个固定目录项，可能分配路径和缓存对象。失败或别名均返回 false。
 // 只检查当前命名空间，不保留名字。删除仍需 unlink_matching 在锁内复核。
 [[nodiscard]] bool distinct_targets(const char* first, const char* second);
-bool link(const char* old_path, const char* new_path);
+bool link(const char* old_path, const char* new_path, bool follow = true);
+[[nodiscard]] FileError create_link(const char* old_path, const char* new_path, bool follow = true);
 // 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
 // 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。
 [[nodiscard]] FileError snapshot_directory(File& file);

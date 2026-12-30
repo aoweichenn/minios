@@ -18,6 +18,8 @@ constexpr usize MINIOS_PROC_ELF_PROGRAM_BYTES = 56;
 constexpr u8 MINIOS_PROC_ELF_LITTLE_ENDIAN = 1;
 constexpr u32 MINIOS_PROC_ELF_CURRENT_VERSION = 1;
 constexpr u16 MINIOS_PROC_ELF_EXECUTABLE_TYPE = 2;
+constexpr u16 MINIOS_PROC_ELF_SHARED_TYPE = 3;
+constexpr u32 MINIOS_PROC_ELF_INTERP_TYPE = 3;
 // 必须逐字段匹配磁盘结构，不能为组织字段而插入额外填充。
 struct Elf64Ehdr {
     u32 e_ident_magic;
@@ -63,7 +65,10 @@ constexpr bool valid_header(const Elf64Ehdr& header, usize size) {
     if (header.e_ident_class != MINIOS_PROC_ELF_CLASS64_ID || header.e_machine != MINIOS_PROC_ELF_RISCV_MACHINE) {
         return false;
     }
-    if (header.e_ident_data != MINIOS_PROC_ELF_LITTLE_ENDIAN || header.e_type != MINIOS_PROC_ELF_EXECUTABLE_TYPE) {
+    if (header.e_ident_data != MINIOS_PROC_ELF_LITTLE_ENDIAN) {
+        return false;
+    }
+    if (header.e_type != MINIOS_PROC_ELF_EXECUTABLE_TYPE && header.e_type != MINIOS_PROC_ELF_SHARED_TYPE) {
         return false;
     }
     if (header.e_ident_version != MINIOS_PROC_ELF_CURRENT_VERSION ||

@@ -14,6 +14,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sync/rcu.hpp>
 
@@ -22,6 +23,84 @@ using enum abi::PublishResult;
 
 namespace {
 constexpr u32 MINIOS_FS_DCACHE_RETIRED_COUNT = UINT32_MAX;
+constexpr usize MINIOS_FS_PATH_SYMLINK_LIMIT = 40;
+
+struct Credentials {
+    u32 euid;
+    u32 egid;
+    u32 umask;
+};
+
+Credentials current_credentials() {
+    const auto* const task = sched::current();
+    if (!task || !task->process) {
+        return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT};
+    }
+    const auto& process = *task->process;
+    return {process.euid, process.egid, process.umask};
+}
+
+bool permission_bits_allowed(const Inode& inode, u32 permission_mask, const Credentials& credentials) {
+    if (credentials.euid == 0) {
+        return true;
+    }
+    auto shift = MINIOS_FS_PERMISSION_OTHER_SHIFT;
+    if (inode.uid == credentials.euid) {
+        shift = MINIOS_FS_PERMISSION_OWNER_SHIFT;
+    } else if (inode.gid == credentials.egid) {
+        shift = MINIOS_FS_PERMISSION_GROUP_SHIFT;
+    }
+    const auto bits = (inode.mode >> shift) & MINIOS_FS_PERMISSION_ACCESS_MASK;
+    return (bits & permission_mask) == permission_mask;
+}
+}  // namespace
+
+bool permission_allowed(const Inode& inode, u32 permission_mask) {
+    return permission_bits_allowed(inode, permission_mask, current_credentials());
+}
+
+bool access_allowed(const Inode& inode, u32 permission_mask) {
+    return permission_allowed(inode, permission_mask);
+}
+
+bool change_mode(Inode* inode, u32 mode) {
+    if (!inode) {
+        return false;
+    }
+    const auto credentials = current_credentials();
+    if (credentials.euid != 0 && inode->uid != credentials.euid) {
+        return false;
+    }
+    const auto next_mode = mode & MINIOS_FS_PERMISSION_MODE_MASK;
+    if (inode->iops && inode->iops->set_metadata) {
+        const auto stored = inode->iops->set_metadata(inode, next_mode, inode->uid, inode->gid);
+        if (!stored) {
+            return false;
+        }
+    }
+    inode->mode = next_mode;
+    return true;
+}
+
+bool change_owner(Inode* inode, u32 uid, u32 gid) {
+    if (!inode) {
+        return false;
+    }
+    const auto credentials = current_credentials();
+    if (credentials.euid != 0) {
+        if (uid != inode->uid || gid != inode->gid) {
+            return false;
+        }
+    }
+    if (inode->iops && inode->iops->set_metadata) {
+        const auto stored = inode->iops->set_metadata(inode, inode->mode, uid, gid);
+        if (!stored) {
+            return false;
+        }
+    }
+    inode->uid = uid;
+    inode->gid = gid;
+    return true;
 }
 
 u64 Superblock::lookup_version() const {
@@ -62,6 +141,8 @@ DentryRef::~DentryRef() {
         this->entry_->pins.fetch_sub(1);
     }
 }
+
+DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error);
 
 namespace {
 
@@ -315,6 +396,15 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     if (!parent) {
         return nullptr;
     }
+    {
+        const auto* const directory = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (directory && directory->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            if (!permission_allowed(*directory, MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+                error = FileError::MINIOS_FS_ERROR_ACCESS_CODE;
+                return nullptr;
+            }
+        }
+    }
 
     // A path reader pins topology and names. Check the version
     // after reading the cached result, so a concurrent rollback forces retry.
@@ -408,74 +498,82 @@ Dentry* path_root(const char*& path) {
 }
 
 // Split "/a/b/c" into parent directory Dentry ("/a/b") and final component name
-// ("c")
+// ("c"). Intermediate symbolic links are followed; the final component is not.
 FileError resolve_parent(const char* path, DentryRef& out_parent, char out_name[abi::MINIOS_ABI_FILE_NAME_BYTES]) {
     using enum FileError;
     if (!valid_path(path)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-
-    auto* const root = path_root(path);
-    DentryRef cur(root);
-    const char* p = path;
-    while (*p == '/') {
-        ++p;
+    const auto* const end = path + strlen(path);
+    const auto* cursor = end;
+    while (cursor > path + 1 && cursor[-1] == '/') {
+        --cursor;
     }
-    if (*p == '\0') {
+    if (cursor == path + 1) {
         return MINIOS_FS_ERROR_BUSY_CODE;
     }
-
-    while (true) {
-        const char* slash = p;
-        while (*slash != '\0' && *slash != '/') {
-            ++slash;
-        }
-
-        usize len = static_cast<usize>(slash - p);
-        if (len == 0 || len > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
+    const auto* start = cursor;
+    while (start > path && start[-1] != '/') {
+        --start;
+    }
+    const auto length = static_cast<usize>(cursor - start);
+    if (length == 0 || length > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
+        return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+    }
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    memcpy(name, start, length);
+    name[length] = '\0';
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    char dir_path[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    const auto* const prefix_end = start;
+    const auto prefix_length = static_cast<usize>(prefix_end - path);
+    if (prefix_length == 0) {
+        dir_path[0] = '/';
+        dir_path[1] = '\0';
+    } else {
+        if (prefix_length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
             return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
         }
-
-        char comp[abi::MINIOS_ABI_FILE_NAME_BYTES];
-        memcpy(comp, p, len);
-        comp[len] = '\0';
-
-        const char* next = slash;
-        while (*next == '/') {
-            ++next;
+        char* const heap_path = new char[abi::MINIOS_ABI_FILE_PATH_BYTES];
+        if (!heap_path) {
+            return MINIOS_FS_ERROR_MEMORY_CODE;
         }
-
-        if (*next == '\0') {
-            if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
-                return MINIOS_FS_ERROR_BUSY_CODE;
-            }
-            out_parent = DentryRef(follow_mount(cur.get()));
-            memcpy(out_name, comp, len + 1);
-            return out_parent ? MINIOS_FS_ERROR_NONE_CODE : MINIOS_FS_ERROR_MISSING_CODE;
+        lib::ScopedOwner<char> guard(heap_path);
+        memcpy(heap_path, path, prefix_length);
+        heap_path[prefix_length] = '\0';
+        FileError error = MINIOS_FS_ERROR_MISSING_CODE;
+        auto parent = walk_path(heap_path, true, false, error);
+        if (!parent) {
+            return error;
         }
-
-        if (strcmp(comp, ".") == 0) {
-            // stay
-        } else if (strcmp(comp, "..") == 0) {
-            if (cur != root && cur->parent) {
-                cur = DentryRef(cur->parent);
-            }
-        } else {
-            FileError error = MINIOS_FS_ERROR_MISSING_CODE;
-            cur = lookup_child(cur.get(), comp, false, error);
-            if (!cur) {
-                return error;
-            }
+        const auto* const directory = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!directory) {
+            return MINIOS_FS_ERROR_MISSING_CODE;
         }
-        {
-            sync::IrqLockGuard guard(cur->lifetime_lock);
-            const auto* const node = cur->inode.load();
-            if (!node || node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-                return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
-            }
+        if (directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
         }
-        p = next;
+        out_parent = parent;
+        memcpy(out_name, name, length + 1);
+        return MINIOS_FS_ERROR_NONE_CODE;
     }
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
+    auto parent = walk_path(dir_path, true, false, error);
+    if (!parent) {
+        return error;
+    }
+    const auto* const directory = parent->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!directory) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (directory->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+    }
+    out_parent = parent;
+    memcpy(out_name, name, length + 1);
+    return MINIOS_FS_ERROR_NONE_CODE;
 }
 
 bool has_inode_ops(const Inode* inode) {
@@ -654,75 +752,160 @@ bool mount(const char* mountpoint, Superblock* sb) {
     return true;
 }
 
-static DentryRef walk_path(const char* path, bool allow_negative, FileError& error) {
-    error = FileError::MINIOS_FS_ERROR_MISSING_CODE;
+DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error) {
+    using enum FileError;
+    error = MINIOS_FS_ERROR_MISSING_CODE;
     if (!valid_path(path) || !g_root_dentry) {
+        error = valid_path(path) ? MINIOS_FS_ERROR_MISSING_CODE : MINIOS_FS_ERROR_INVALID_CODE;
         return nullptr;
     }
-
     auto* const root = path_root(path);
     DentryRef cur(root);
-    const char* p = path;
-    while (*p == '/') {
-        ++p;
+    if (!cur) {
+        return nullptr;
     }
-    if (*p == '\0') {
-        return cur;
-    }
-
-    while (*p != '\0') {
-        const char* slash = p;
+    const char* remaining = path;
+    char* owned = nullptr;
+    usize symlinks = 0;
+    for (;;) {
+        while (*remaining == '/') {
+            ++remaining;
+        }
+        if (*remaining == '\0') {
+            delete[] owned;
+            return cur;
+        }
+        const char* slash = remaining;
         while (*slash != '\0' && *slash != '/') {
             ++slash;
         }
-        usize len = static_cast<usize>(slash - p);
+        const auto len = static_cast<usize>(slash - remaining);
         if (len > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
-            error = FileError::MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+            error = MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+            delete[] owned;
             return nullptr;
         }
-
         char comp[abi::MINIOS_ABI_FILE_NAME_BYTES];
-        memcpy(comp, p, len);
+        memcpy(comp, remaining, len);
         comp[len] = '\0';
-
         const char* next = slash;
         while (*next == '/') {
             ++next;
         }
-        bool is_last = (*next == '\0');
-
-        if (strcmp(comp, ".") == 0) {
-            // no-op
-        } else if (strcmp(comp, "..") == 0) {
-            if (cur != root && cur->parent) {
-                cur = DentryRef(cur->parent);
+        const auto last = *next == '\0';
+        const auto trailing = slash != next;
+        if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
+            if (strcmp(comp, "..") == 0) {
+                if (cur.get() != root && cur->parent) {
+                    cur = DentryRef(cur->parent);
+                }
             }
-        } else {
-            cur = lookup_child(cur.get(), comp, is_last && allow_negative, error);
-            if (!cur) {
-                return nullptr;
+            if (last) {
+                if (trailing) {
+                    const auto* const node = cur->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+                    if (!node || node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+                        error = node ? MINIOS_FS_ERROR_NOT_DIRECTORY_CODE : MINIOS_FS_ERROR_MISSING_CODE;
+                        delete[] owned;
+                        return nullptr;
+                    }
+                }
+                delete[] owned;
+                return cur;
             }
+            remaining = next;
+            continue;
         }
-        if (slash != next) {
-            sync::IrqLockGuard guard(cur->lifetime_lock);
-            const auto* const node = cur->inode.load();
-            if (!node) {
-                return nullptr;
-            }
-            if (node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-                error = FileError::MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
-                return nullptr;
-            }
+        const auto allow_negative_here = allow_negative && last && !trailing;
+        auto child = lookup_child(cur.get(), comp, allow_negative_here, error);
+        if (!child) {
+            delete[] owned;
+            return nullptr;
         }
-        p = next;
+        const auto* const node = child->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!node) {
+            if (last && !trailing) {
+                delete[] owned;
+                return child;
+            }
+            error = MINIOS_FS_ERROR_MISSING_CODE;
+            delete[] owned;
+            return nullptr;
+        }
+        const auto follow_this =
+            node->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE && (!last || trailing || follow_final);
+        if (follow_this) {
+            if (symlinks == MINIOS_FS_PATH_SYMLINK_LIMIT) {
+                error = MINIOS_FS_ERROR_LOOP_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            ++symlinks;
+            auto* const target = new char[abi::MINIOS_ABI_FILE_PATH_BYTES];
+            if (!target) {
+                error = MINIOS_FS_ERROR_MEMORY_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            lib::ScopedOwner<char> target_owner(target);
+            if (!node->iops || !node->iops->readlink) {
+                error = MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            const auto target_len =
+                node->iops->readlink(child->inode.load(), target, abi::MINIOS_ABI_FILE_PATH_BYTES - 1);
+            if (target_len <= 0 || static_cast<usize>(target_len) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+                error = target_len < 0 ? static_cast<FileError>(target_len) : MINIOS_FS_ERROR_MISSING_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            const char* const rest = slash;
+            const auto rest_bytes = strlen(rest);
+            const auto target_bytes = static_cast<usize>(target_len);
+            if (target_bytes + rest_bytes + 1 > abi::MINIOS_ABI_FILE_PATH_BYTES) {
+                error = MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            auto* const combined = new char[abi::MINIOS_ABI_FILE_PATH_BYTES];
+            if (!combined) {
+                error = MINIOS_FS_ERROR_MEMORY_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            memcpy(combined, target, target_bytes);
+            memcpy(combined + target_bytes, rest, rest_bytes + 1);
+            if (target[0] == '/') {
+                cur = DentryRef(root);
+            }
+            delete[] owned;
+            owned = combined;
+            remaining = combined;
+            continue;
+        }
+        cur = child;
+        if (last) {
+            if (trailing && node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+                error = MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+                delete[] owned;
+                return nullptr;
+            }
+            delete[] owned;
+            return cur;
+        }
+        if (node->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            error = MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+            delete[] owned;
+            return nullptr;
+        }
+        remaining = next;
     }
-    return cur;
 }
 
-DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure) {
+DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure, bool follow_final) {
     PathRead paths;
     FileError error{};
-    auto result = walk_path(path, allow_negative, error);
+    auto result = walk_path(path, follow_final, allow_negative, error);
     if (!result && failure) {
         *failure = error;
     }
@@ -741,9 +924,9 @@ Inode* pin_entry(const DentryRef& entry) {
 }
 }  // namespace
 
-Inode* lookup_inode(const char* path, FileError* failure) {
+Inode* lookup_inode(const char* path, FileError* failure, bool follow_final) {
     PathRead paths;
-    return pin_entry(path_lookup(path, false, failure));
+    return pin_entry(path_lookup(path, false, failure, follow_final));
 }
 
 File* create_anon_file(InodeType type, const FileOps* fops, void* priv) {
@@ -804,7 +987,8 @@ bool can_open(const Inode& inode, u32 mode, bool truncate) {
     return true;
 }
 // Creation requires the caller to hold the parent lock before the child lock.
-Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode* stage, FileError& error) {
+Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode* stage, FileError& error,
+                          u32 create_mode) {
     const auto create = (flags & MINIOS_FS_OPEN_CREATE_MASK) != 0;
     sync::IrqLockGuard guard(d->lifetime_lock);
     auto* ino = d->inode.load();
@@ -826,11 +1010,24 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
             error = FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
             return nullptr;
         }
+        const auto allowed =
+            permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+        if (!allowed) {
+            error = FileError::MINIOS_FS_ERROR_ACCESS_CODE;
+            return nullptr;
+        }
         error = FileError::MINIOS_FS_ERROR_IO_CODE;
-        ino = dir->iops->create(dir, d->name, stage, error);
+        const auto credentials = current_credentials();
+        const InodeAttributes attributes{.mode = create_mode & ~credentials.umask & MINIOS_FS_PERMISSION_MODE_MASK,
+                                         .uid = credentials.euid,
+                                         .gid = credentials.egid};
+        ino = dir->iops->create(dir, d->name, stage, error, attributes);
         if (!ino) {
             return nullptr;
         }
+        ino->uid = attributes.uid;
+        ino->gid = attributes.gid;
+        ino->mode = attributes.mode;
         // 新建普通文件已在创建事务中设置长度。再次截断会产生第二个独立提交点。
         truncate = false;
         publish_name(d, ino);
@@ -848,12 +1045,24 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
         error = directory ? FileError::MINIOS_FS_ERROR_DIRECTORY_CODE : FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
         return nullptr;
     }
+    auto required = 0U;
+    if (mode != MINIOS_FS_OPEN_WRONLY_MODE) {
+        required |= MINIOS_FS_PERMISSION_READ_MASK;
+    }
+    if (mode != MINIOS_FS_OPEN_RDONLY_MODE || truncate) {
+        required |= MINIOS_FS_PERMISSION_WRITE_MASK;
+    }
+    if (required && !permission_allowed(*ino, required)) {
+        error = FileError::MINIOS_FS_ERROR_ACCESS_CODE;
+        return nullptr;
+    }
     inode_get_ref(ino);
     return ino;
 }
 }  // namespace
 
-static File* open_file(const char* path, u32 flags, Inode* stage, FileError& error, OpenPolicy policy) {
+static File* open_file(const char* path, u32 flags, Inode* stage, FileError& error, OpenPolicy policy,
+                       u32 create_mode) {
     PathRead paths;
     error = FileError::MINIOS_FS_ERROR_INVALID_CODE;
     constexpr u32 MINIOS_FS_OPEN_ACCESS_MASK = MINIOS_FS_OPEN_WRONLY_MODE | MINIOS_FS_OPEN_RDWR_MODE;
@@ -871,7 +1080,7 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     if (create && (flags & MINIOS_FS_OPEN_DIRECTORY_MASK)) {
         return nullptr;
     }
-    const auto d = walk_path(path, create, error);
+    const auto d = walk_path(path, true, create, error);
     if (!d) {
         return nullptr;
     }
@@ -887,9 +1096,9 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     const auto can_create = has_parent && !d->mount_root;
     if (create && can_create) {
         sync::IrqLockGuard parent(d->parent->lifetime_lock);
-        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage, error);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage, error, create_mode);
     } else {
-        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage, error);
+        ino = acquire_open_inode(d.get(), flags, mode, truncate, stage, error, create_mode);
     }
     if (!ino) {
         return nullptr;
@@ -917,8 +1126,8 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
     return f.release();
 }
 
-File* open_checked(const char* path, u32 flags, FileError& error, OpenPolicy policy) {
-    return open_file(path, flags, nullptr, error, policy);
+File* open_checked(const char* path, u32 flags, FileError& error, OpenPolicy policy, u32 create_mode) {
+    return open_file(path, flags, nullptr, error, policy, create_mode);
 }
 
 File* open(const char* path, u32 flags) {
@@ -936,7 +1145,8 @@ File* create_from_stage(const char* path, Inode* stage) {
     constexpr u32 MINIOS_FS_COPY_CREATE_FLAGS =
         MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_EXCLUSIVE_MASK | MINIOS_FS_OPEN_RDWR_MODE;
     FileError error{};
-    return open_file(path, MINIOS_FS_COPY_CREATE_FLAGS, stage, error, OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY);
+    return open_file(path, MINIOS_FS_COPY_CREATE_FLAGS, stage, error, OpenPolicy::MINIOS_FS_OPEN_NATIVE_POLICY,
+                     MINIOS_FS_MODE_CREATE_DEFAULT);
 }
 
 isize read(File* file, void* buf, usize len) {
@@ -1010,37 +1220,57 @@ void close(File* file) {
 }
 
 bool mkdir(const char* path) {
+    return mkdir_mode(path, MINIOS_FS_MODE_DIRECTORY_CREATE_DEFAULT);
+}
+
+FileError make_directory(const char* path, u32 mode) {
+    using enum FileError;
     PathRead paths;
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
-    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
-        return false;
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
     }
 
-    FileError error{};
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
     const auto entry = lookup_child(parent.get(), name, true, error);
-    if (!entry || entry->mount_root) {
-        return false;
+    if (!entry) {
+        return error;
     }
-    if (entry->parent != parent) {
-        return false;
+    if (entry->mount_root || entry->parent != parent) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
     sync::IrqLockGuard guard(entry->lifetime_lock);
     auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->mkdir) {
-        return false;
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
+    const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+    if (!allowed) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
     }
     if (entry->inode.load()) {
-        return false;
+        return MINIOS_FS_ERROR_EXISTS_CODE;
     }
-    auto* const created = dir->iops->mkdir(dir, name);
+    const auto credentials = current_credentials();
+    const InodeAttributes attributes{.mode = mode & ~credentials.umask & MINIOS_FS_PERMISSION_MODE_MASK,
+                                     .uid = credentials.euid,
+                                     .gid = credentials.egid};
+    auto* const created = dir->iops->mkdir(dir, name, attributes);
     if (!created) {
-        return false;
+        return MINIOS_FS_ERROR_IO_CODE;
     }
+    created->uid = attributes.uid;
+    created->gid = attributes.gid;
+    created->mode = attributes.mode;
     publish_name(entry.get(), created);
-    return true;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool mkdir_mode(const char* path, u32 mode) {
+    return make_directory(path, mode) == FileError::MINIOS_FS_ERROR_NONE_CODE;
 }
 
 namespace {
@@ -1070,26 +1300,34 @@ bool separate_write_name(const DentryRef& view, const DentryRef& other) {
     return parent->iops->separate_write_name(parent.get(), view->name, *other.get());
 }
 
-bool unlink_name(const char* path, const Inode* expected) {
+FileError unlink_entry(const char* path, bool require_directory, bool require_nondirectory, const Inode* expected) {
+    using enum FileError;
     PathRead paths;
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
     const auto resolved = resolve_parent(path, parent, name);
-    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
-        return false;
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
     }
-
-    const auto target_d = path_lookup(path, /*allow_negative=*/false);
-    if (!target_d || target_d->mount_root) {
-        return false;
+    FileError lookup_error = MINIOS_FS_ERROR_MISSING_CODE;
+    const auto target_d = lookup_child(parent.get(), name, false, lookup_error);
+    if (!target_d) {
+        return lookup_error;
+    }
+    if (target_d->mount_root) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
     if (target_d->parent != parent || target_d == parent.get()) {
-        return false;
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
     auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->unlink) {
-        return false;
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
+    const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+    if (!allowed) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
     }
 
     Inode* target = nullptr;
@@ -1099,15 +1337,30 @@ bool unlink_name(const char* path, const Inode* expected) {
         sync::IrqLockGuard guard(target_d->lifetime_lock);
         target = target_d->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
         if (!target || target->sb != dir->sb) {
-            return false;
+            return MINIOS_FS_ERROR_MISSING_CODE;
         }
         if (expected && expected != target) {
-            return false;
+            return MINIOS_FS_ERROR_MISSING_CODE;
+        }
+        const auto directory = target->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+        const auto path_length = strlen(path);
+        bool trailing_slash = false;
+        if (path_length) {
+            trailing_slash = path[path_length - 1] == '/';
+        }
+        if (trailing_slash && !directory) {
+            return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+        }
+        if (require_directory && !directory) {
+            return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+        }
+        if (require_nondirectory && directory) {
+            return MINIOS_FS_ERROR_DIRECTORY_CODE;
         }
         sync::IrqLockGuard links(target->links_lock);
         const auto removed = dir->iops->unlink(dir, name, target);
         if (!removed) {
-            return false;
+            return directory ? MINIOS_FS_ERROR_NOT_EMPTY_CODE : MINIOS_FS_ERROR_IO_CODE;
         }
         publish_name(target_d.get(), nullptr);
         last_link = target->nlink == 0;
@@ -1115,7 +1368,11 @@ bool unlink_name(const char* path, const Inode* expected) {
     if (last_link) {
         inode_put_ref(target);
     }
-    return true;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool unlink_name(const char* path, const Inode* expected) {
+    return unlink_entry(path, false, false, expected) == FileError::MINIOS_FS_ERROR_NONE_CODE;
 }
 
 }  // namespace
@@ -1225,6 +1482,12 @@ FileError move_names(Dentry& source, Dentry& destination, bool no_replace, const
     if (validation != MINIOS_FS_ERROR_NONE_CODE) {
         return validation;
     }
+    if (!permission_allowed(*from.directory, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
+    }
+    if (!permission_allowed(*to.directory, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
+    }
     if (trailing && from.inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
     }
@@ -1301,6 +1564,13 @@ abi::RenameResult rename_matching(const char* source, const char* destination, c
 
 bool unlink(const char* path) {
     return unlink_name(path, nullptr);
+}
+
+FileError unlink_path(const char* path, bool directory, const Inode* expected) {
+    if (directory) {
+        return unlink_entry(path, true, false, expected);
+    }
+    return unlink_entry(path, false, true, expected);
 }
 
 bool unlink_matching(const char* path, const Inode& expected) {
@@ -1384,53 +1654,210 @@ abi::PublishResult copy_to_path(File* source, const char* path, bool append) {
     return replace_contents(source, existing.get(), true);
 }
 
-bool link(const char* old_path, const char* new_path) {
+FileError create_symlink(const char* target, const char* path) {
+    using enum FileError;
+    if (!target) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto target_length = strlen(target);
+    if (!target_length || target_length >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
     PathRead paths;
-    lib::ScopedOwner<Inode, inode_put_ref> source(lookup_inode(old_path));
-    auto* const target = source.get();
-    if (!target || target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+    DentryRef parent;
+    char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
+    const auto resolved = resolve_parent(path, parent, name);
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
+    }
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
+    const auto entry = lookup_child(parent.get(), name, true, error);
+    if (!entry) {
+        return error;
+    }
+    if (entry->mount_root || entry->parent != parent) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    sync::IrqLockGuard directory(parent->lifetime_lock);
+    sync::IrqLockGuard guard(entry->lifetime_lock);
+    auto* const dir = parent->inode.load();
+    if (!has_inode_ops(dir) || !dir->iops->symlink) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+    if (!allowed) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
+    }
+    if (entry->inode.load()) {
+        return MINIOS_FS_ERROR_EXISTS_CODE;
+    }
+    auto* const created = dir->iops->symlink(dir, name, target);
+    if (!created) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    const auto credentials = current_credentials();
+    created->type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+    created->uid = credentials.euid;
+    created->gid = credentials.egid;
+    created->mode = MINIOS_FS_MODE_SYMLINK_DEFAULT;
+    created->nlink = 1;
+    created->size = strlen(target);
+    publish_name(entry.get(), created);
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool symlink(const char* target, const char* path) {
+    return create_symlink(target, path) == FileError::MINIOS_FS_ERROR_NONE_CODE;
+}
+
+isize readlink(const char* path, char* out, usize capacity) {
+    using enum FileError;
+    if (!out || !capacity) {
+        return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (capacity > abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    PathRead paths;
+    const auto entry = path_lookup(path, false, nullptr, false);
+    if (!entry) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> pinned(pin_entry(entry));
+    if (!pinned || pinned->type != InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!pinned->iops || !pinned->iops->readlink) {
+        return static_cast<isize>(MINIOS_FS_ERROR_UNSUPPORTED_CODE);
+    }
+    return pinned->iops->readlink(pinned.get(), out, capacity);
+}
+
+bool get_dentry_path(const Dentry* entry, char* out, usize capacity) {
+    if (!entry || !out) {
         return false;
+    }
+    if (capacity < 2 || capacity > abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return false;
+    }
+    PathRead paths;
+    usize position = capacity;
+    out[--position] = '\0';
+    auto* cursor = entry;
+    for (;;) {
+        if (cursor == g_root_dentry) {
+            break;
+        }
+        if (cursor->mount_root) {
+            bool matched = false;
+            for (usize i = 0; i < g_num_mounts; ++i) {
+                if (g_mounts[i].sb && g_mounts[i].sb->root != cursor) {
+                    continue;
+                }
+                const auto length = strlen(g_mounts[i].path);
+                if (length + 1 > position) {
+                    return false;
+                }
+                for (usize j = length; j > 0; --j) {
+                    out[--position] = g_mounts[i].path[j - 1];
+                }
+                matched = true;
+                break;
+            }
+            if (!matched) {
+                return false;
+            }
+            break;
+        }
+        const auto length = strlen(cursor->name);
+        if (length + 1 > position) {
+            return false;
+        }
+        for (usize i = length; i > 0; --i) {
+            out[--position] = cursor->name[i - 1];
+        }
+        out[--position] = '/';
+        cursor = cursor->parent;
+        if (!cursor) {
+            return false;
+        }
+    }
+    if (position == capacity - 1) {
+        if (capacity < 2) {
+            return false;
+        }
+        out[0] = '/';
+        out[1] = '\0';
+        return true;
+    }
+    const auto length = capacity - position;
+    memmove(out, out + position, length);
+    return true;
+}
+
+FileError create_link(const char* old_path, const char* new_path, bool follow) {
+    using enum FileError;
+    if (!valid_path(old_path) || !valid_path(new_path)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    PathRead paths;
+    FileError source_error = MINIOS_FS_ERROR_MISSING_CODE;
+    lib::ScopedOwner<Inode, inode_put_ref> source(lookup_inode(old_path, &source_error, follow));
+    auto* const target = source.get();
+    if (!target) {
+        return source_error;
+    }
+    if (target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
     }
     DentryRef parent;
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
-    if (!valid_path(new_path)) {
-        return false;
-    }
     const auto length = strlen(new_path);
     if (!length || new_path[length - 1] == '/') {
-        return false;
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
     const auto resolved = resolve_parent(new_path, parent, name);
-    if (resolved != FileError::MINIOS_FS_ERROR_NONE_CODE) {
-        return false;
+    if (resolved != MINIOS_FS_ERROR_NONE_CODE) {
+        return resolved;
     }
-    FileError error{};
+    FileError error = MINIOS_FS_ERROR_MISSING_CODE;
     const auto entry = lookup_child(parent.get(), name, true, error);
-    if (!entry || entry->mount_root) {
-        return false;
+    if (!entry) {
+        return error;
     }
-    if (entry->parent != parent) {
-        return false;
+    if (entry->mount_root || entry->parent != parent) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
     sync::IrqLockGuard guard(entry->lifetime_lock);
     auto* const dir = parent->inode.load();
     if (!has_inode_ops(dir) || !dir->iops->link) {
-        return false;
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
     }
-    if (target->sb != dir->sb || entry->inode.load()) {
-        return false;
+    const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);
+    if (!allowed) {
+        return MINIOS_FS_ERROR_ACCESS_CODE;
+    }
+    if (target->sb != dir->sb) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    if (entry->inode.load()) {
+        return MINIOS_FS_ERROR_EXISTS_CODE;
     }
     sync::IrqLockGuard links(target->links_lock);
     if (!target->nlink || target->nlink == UINT32_MAX) {
-        return false;
+        return MINIOS_FS_ERROR_IO_CODE;
     }
     const auto linked = dir->iops->link(dir, name, target);
     if (!linked) {
-        return false;
+        return MINIOS_FS_ERROR_IO_CODE;
     }
     publish_name(entry.get(), target);
-    return true;
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool link(const char* old_path, const char* new_path, bool follow) {
+    return create_link(old_path, new_path, follow) == FileError::MINIOS_FS_ERROR_NONE_CODE;
 }
 
 i64 seek(File* file, i64 offset, i32 whence) {

@@ -509,13 +509,13 @@ LookupResult ovl_lookup(Inode* dir, const char* name, Inode* cached) {
     return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_LOOKUP_OP, nullptr, cached);
 }
 
-Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
+Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error, const InodeAttributes&) {
     const auto result = resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_CREATE_OP, stage);
     error = result.error;
     return result.inode;
 }
 
-Inode* ovl_mkdir(Inode* dir, const char* name) {
+Inode* ovl_mkdir(Inode* dir, const char* name, const InodeAttributes&) {
     return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_MKDIR_OP).inode;
 }
 

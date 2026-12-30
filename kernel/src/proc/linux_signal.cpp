@@ -17,6 +17,7 @@ constexpr u64 MINIOS_PROC_LINUX_TGKILL_NUMBER = 131;
 constexpr u64 MINIOS_PROC_LINUX_ALTSTACK_NUMBER = 132;
 constexpr u64 MINIOS_PROC_LINUX_SUSPEND_NUMBER = 133;
 constexpr u64 MINIOS_PROC_LINUX_TIMEDWAIT_NUMBER = 137;
+constexpr u64 MINIOS_PROC_LINUX_SIGQUEUEINFO_NUMBER = 138;
 constexpr i64 MINIOS_PROC_SIGNAL_INTERRUPTED_ERROR = -4;
 constexpr i64 MINIOS_PROC_SIGNAL_AGAIN_ERROR = -11;
 constexpr u64 MINIOS_PROC_LINUX_SIGACTION_NUMBER = 134;
@@ -31,7 +32,6 @@ constexpr i32 MINIOS_PROC_STACK_DISABLED_FLAG = 2;
 constexpr i32 MINIOS_PROC_STACK_ACTIVE_FLAG = 1;
 constexpr usize MINIOS_PROC_STACK_MINIMUM_BYTES = 2048;
 constexpr usize MINIOS_PROC_SIGNAL_RETURN_REGISTER = 1;
-constexpr i32 MINIOS_PROC_SIGNAL_TKILL_CODE = -6;
 constexpr u64 MINIOS_PROC_SIGNAL_FCSR_MASK = 0xff;
 constexpr usize MINIOS_PROC_SIGNAL_STACK_ALIGNMENT = 16;
 
@@ -71,6 +71,14 @@ static_assert(sizeof(sched::SignalAction) == 24);
 static_assert(sizeof(SignalInfo) == 128);
 static_assert(offsetof(UserContext, machine) == 176);
 static_assert(sizeof(MachineContext) == 784);
+
+void fill_signal_info(SignalInfo& info, const sched::Delivery& delivery) {
+    info = {};
+    info.number = static_cast<i32>(delivery.number);
+    info.code = delivery.code;
+    info.payload[0] = static_cast<u64>(delivery.sender) | (static_cast<u64>(delivery.sender_uid) << 32);
+    info.payload[1] = delivery.value;
+}
 
 bool valid_user_address(vaddr_t address) {
     return address >= mm::MINIOS_MM_USER_SPACE_START && address < mm::MINIOS_MM_USER_SPACE_END;
@@ -182,13 +190,12 @@ void install(arch::trap::TrapFrame& regs, const sched::Delivery& delivery, bool 
     auto& task = *sched::current();
     auto sp = regs.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER];
     SignalFrame frame{};
-    frame.info.number = delivery.number;
     if (synchronous) {
+        frame.info.number = static_cast<i32>(delivery.number);
         frame.info.code = 1;
         frame.info.payload[0] = regs.stval;
     } else {
-        frame.info.code = delivery.directed ? MINIOS_PROC_SIGNAL_TKILL_CODE : 0;
-        frame.info.payload[0] = delivery.sender;
+        fill_signal_info(frame.info, delivery);
     }
     auto& context = frame.context;
     const auto current_mask = task.signals->signal_mask.load();
@@ -373,14 +380,29 @@ static i64 timed_wait(vaddr_t set, vaddr_t dst, vaddr_t timeout, u64 size) {
         return result;
     }
     SignalInfo info{};
-    info.number = delivery.number;
-    info.code = delivery.directed ? MINIOS_PROC_SIGNAL_TKILL_CODE : 0;
-    info.payload[0] = delivery.sender;
+    fill_signal_info(info, delivery);
     const auto copied = syscall::copy_to_present_user(dst, &info, sizeof(info));
     if (!copied) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     return result;
+}
+
+i64 queue_signal_info(i32 pid, i32 tid, u64 signal, vaddr_t address) {
+    if (!signal || signal > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    SignalInfo info{};
+    const auto loaded = syscall::copy_from_user(&info, address, sizeof(info));
+    if (!loaded) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (info.number != static_cast<i32>(signal)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& caller = *sched::current();
+    const auto uid = caller.process ? caller.process->uid : 0;
+    return sched::send_signal_info(pid, static_cast<u32>(signal), tid, info.code, uid, info.payload[1]);
 }
 
 i64 signal_call(arch::trap::TrapFrame& frame) {
@@ -416,6 +438,15 @@ i64 signal_call(arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_LINUX_TIMEDWAIT_NUMBER: {
             return timed_wait(a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_SIGQUEUEINFO_NUMBER: {
+            return queue_signal_info(static_cast<i32>(a), 0, b, c);
+        }
+        case MINIOS_PROC_LINUX_TGSIGQUEUEINFO_NUMBER: {
+            if (static_cast<i32>(a) <= 0 || static_cast<i32>(b) <= 0) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            return queue_signal_info(static_cast<i32>(a), static_cast<i32>(b), c, d);
         }
         case MINIOS_PROC_LINUX_SIGMASK_NUMBER: {
             return signal_mask(a, b, c, d);

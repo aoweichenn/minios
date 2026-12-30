@@ -442,7 +442,9 @@ endif
 ifeq ($(LINUX_TEST),1)
 CXXFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
 ASFLAGS += -DMINIOS_PROC_LINUX_LAB_ENABLED
-$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_musl.elf $(BUILD_DIR)/linux_busybox.elf \
+	$(BUILD_DIR)/linux_dyn.elf $(BUILD_DIR)/linux_dyn_missing.elf $(BUILD_DIR)/linux_dyn_lib.so \
+	$(BUILD_DIR)/linux_ld_musl.so
 endif
 
 LINUX_ROOT ?= $(HOME)/.cache/minios/rv64-alpine-3.22

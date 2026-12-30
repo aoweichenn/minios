@@ -23,6 +23,8 @@ struct InodeHashNode {
 };
 constexpr u64 MINIOS_FS_MINIFS_FILE_LIMIT_BYTES = (static_cast<u64>(UINT32_MAX) + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
 constexpr usize MINIOS_FS_MINIFS_INODE_BUCKETS = 256;
+constexpr u32 MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS = 32;
+constexpr u64 MINIOS_FS_MINIFS_OWNER_ID_MASK = 0xFFFFFFFFULL;
 
 sync::IrqSpinLock g_fs_lock;
 MiniSuperblock g_sb_disk{};
@@ -711,6 +713,9 @@ Inode* cache_inode_locked(const DiskInode& di) {
     v->type = static_cast<InodeType>(di.type);
     v->size = di.size;
     v->nlink = di.nlink;
+    v->mode = di.pad2 & MINIOS_FS_PERMISSION_MODE_MASK;
+    v->uid = static_cast<u32>(di.reserved_u64 >> MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS);
+    v->gid = static_cast<u32>(di.reserved_u64 & MINIOS_FS_MINIFS_OWNER_ID_MASK);
     v->sb = g_vfs_sb;
     v->iops = &MINIOS_FS_MINIFS_INODE_OPS;
     v->fops = &MINIOS_FS_CACHE_FILE_OPS;
@@ -720,6 +725,41 @@ Inode* cache_inode_locked(const DiskInode& di) {
         return nullptr;
     }
     return v;
+}
+
+bool mini_set_metadata(Inode* inode, u32 mode, u32 uid, u32 gid) {
+    if (!inode) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_fs_lock);
+    const auto ready = recover_locked();
+    if (!ready) {
+        return false;
+    }
+    DiskInode di{};
+    const auto loaded = read_disk_inode_locked(static_cast<u32>(inode->ino), di);
+    if (!loaded || di.ino != inode->ino) {
+        return false;
+    }
+    di.pad2 = mode & MINIOS_FS_PERMISSION_MODE_MASK;
+    di.reserved_u64 = (static_cast<u64>(uid) << MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS) |
+                      (static_cast<u64>(gid) & MINIOS_FS_MINIFS_OWNER_ID_MASK);
+    MetadataTransaction tx;
+    if (!tx) {
+        return false;
+    }
+    const auto saved = write_disk_inode_wal_locked(tx, di);
+    if (!saved) {
+        return false;
+    }
+    const auto committed = tx.commit();
+    if (committed == MINIOS_FS_MINIFS_COMMIT_ABORTED) {
+        return false;
+    }
+    if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
+        page_cache::record_writeback_error(*inode);
+    }
+    return true;
 }
 
 Inode* load_vfs_inode_locked(u32 ino) {
@@ -913,6 +953,7 @@ bool format_disk() {
     root_di.ino = 1;
     root_di.type = static_cast<u8>(InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     root_di.nlink = 2;
+    root_di.pad2 = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
     root_di.size = 0;
     root_di.ctime_tick = arch::timer::ticks();
     root_di.mtime_tick = root_di.ctime_tick;
@@ -1060,7 +1101,8 @@ void retry_reclaim_locked();
 
 bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage);
 
-Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError& error, Inode* stage = nullptr) {
+Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError& error, Inode* stage,
+                         const InodeAttributes& attributes) {
     // 磁盘目录项的宽度由格式版本决定，不能把不同长名称静默截成同一个名字。
     if (strlen(name) >= sizeof(DiskDirEntry::name)) {
         error = FileError::MINIOS_FS_ERROR_NAME_LENGTH_CODE;
@@ -1100,6 +1142,9 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError
     child_di.ino = new_ino;
     child_di.type = static_cast<u8>(type);
     child_di.nlink = (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) ? 2 : 1;
+    child_di.pad2 = attributes.mode;
+    child_di.reserved_u64 = (static_cast<u64>(attributes.uid) << MINIOS_FS_MINIFS_OWNER_ID_SHIFT_BITS) |
+                            (static_cast<u64>(attributes.gid) & MINIOS_FS_MINIFS_OWNER_ID_MASK);
     child_di.size = 0;
     child_di.ctime_tick = arch::timer::ticks();
     child_di.mtime_tick = child_di.ctime_tick;
@@ -1143,13 +1188,13 @@ Inode* mini_create_entry(Inode* dir, const char* name, InodeType type, FileError
     return child;
 }
 
-Inode* mini_create(Inode* dir, const char* name, Inode* stage, FileError& error) {
-    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, error, stage);
+Inode* mini_create(Inode* dir, const char* name, Inode* stage, FileError& error, const InodeAttributes& attributes) {
+    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, error, stage, attributes);
 }
 
-Inode* mini_mkdir(Inode* dir, const char* name) {
+Inode* mini_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes) {
     FileError error{};
-    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, error);
+    return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, error, nullptr, attributes);
 }
 
 bool reclaim_inode_locked(MetadataTransaction& tx, const DiskInode& di) {
@@ -1834,6 +1879,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .write_page = mini_write_page,
     .truncate = mini_truncate,
     .replace = mini_replace,
+    .set_metadata = mini_set_metadata,
     .destroy = mini_destroy_inode,
 };
 

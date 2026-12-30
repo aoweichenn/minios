@@ -59,4 +59,32 @@ _binary_linux_musl_end:
 _binary_linux_busybox_start:
     .incbin "linux_busybox.elf"
 _binary_linux_busybox_end:
+
+.align 4
+.global _binary_linux_dyn_start
+.global _binary_linux_dyn_end
+_binary_linux_dyn_start:
+    .incbin "linux_dyn.elf"
+_binary_linux_dyn_end:
+
+.align 4
+.global _binary_linux_dyn_missing_start
+.global _binary_linux_dyn_missing_end
+_binary_linux_dyn_missing_start:
+    .incbin "linux_dyn_missing.elf"
+_binary_linux_dyn_missing_end:
+
+.align 4
+.global _binary_linux_dyn_lib_start
+.global _binary_linux_dyn_lib_end
+_binary_linux_dyn_lib_start:
+    .incbin "linux_dyn_lib.so"
+_binary_linux_dyn_lib_end:
+
+.align 4
+.global _binary_linux_ld_musl_start
+.global _binary_linux_ld_musl_end
+_binary_linux_ld_musl_start:
+    .incbin "linux_ld_musl.so"
+_binary_linux_ld_musl_end:
 #endif

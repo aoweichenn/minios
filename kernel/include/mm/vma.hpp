@@ -145,11 +145,13 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
 // Anonymous mmap (lazy demand paging — only records VMA, allocates physical
 // pages on fault!)
 // 非零 hint 指定所需起点，冲突时返回 0。持锁线性查找，至多分配一个 VMA。
-vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags);
+vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed = false,
+                     bool no_replace = false);
 
 // File-backed mmap (zero-copy Page Cache sharing for VM_SHARED, COW for
 // MAP_PRIVATE)
-vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared);
+vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared,
+                     vaddr_t hint = 0, bool fixed = false, bool no_replace = false);
 
 // 2 MiB User-Space HugePage mmap (Sv39 Level-1 megapage on demand fault!)
 vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags);
@@ -162,6 +164,9 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot);
 vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk);
 
 bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
+// 检查范围是否与现有 VMA 重叠或完全被 VMA 覆盖；用于 Linux mmap/msync 参数校验。
+[[nodiscard]] bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length);
+[[nodiscard]] bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length);
 
 // Core page fault handler (Swap-In + COW + File Page Cache + 2 MiB HugePage +
 // Anonymous Demand Paging) Returns true if fault was resolved and instruction

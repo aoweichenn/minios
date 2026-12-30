@@ -1,3 +1,4 @@
+#include <abi/path.hpp>
 #include <arch/ecall.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
@@ -19,8 +20,34 @@ using syscall::copy_from_user;
 using syscall::copy_to_user;
 
 // RV64 系统调用号来自 Linux 6.12 的 asm-generic/unistd.h，独立于课程私有编号。
+constexpr u64 MINIOS_PROC_LINUX_GETCWD_NUMBER = 17;
+constexpr u64 MINIOS_PROC_LINUX_MKDIRAT_NUMBER = 34;
+constexpr u64 MINIOS_PROC_LINUX_UNLINKAT_NUMBER = 35;
+constexpr u64 MINIOS_PROC_LINUX_SYMLINKAT_NUMBER = 36;
+constexpr u64 MINIOS_PROC_LINUX_LINKAT_NUMBER = 37;
+constexpr u64 MINIOS_PROC_LINUX_FACCESSAT_NUMBER = 48;
+constexpr u64 MINIOS_PROC_LINUX_FACCESSAT2_NUMBER = 439;
+constexpr u64 MINIOS_PROC_LINUX_CHDIR_NUMBER = 49;
+constexpr u64 MINIOS_PROC_LINUX_FCHDIR_NUMBER = 50;
+constexpr u64 MINIOS_PROC_LINUX_FCHMOD_NUMBER = 52;
+constexpr u64 MINIOS_PROC_LINUX_FCHMODAT_NUMBER = 53;
+constexpr u64 MINIOS_PROC_LINUX_FCHMODAT2_NUMBER = 452;
+constexpr u64 MINIOS_PROC_LINUX_FCHOWNAT_NUMBER = 54;
+constexpr u64 MINIOS_PROC_LINUX_FCHOWN_NUMBER = 55;
+constexpr u64 MINIOS_PROC_LINUX_READLINKAT_NUMBER = 78;
+constexpr u64 MINIOS_PROC_LINUX_SETREGID_NUMBER = 143;
+constexpr u64 MINIOS_PROC_LINUX_SETGID_NUMBER = 144;
+constexpr u64 MINIOS_PROC_LINUX_SETREUID_NUMBER = 145;
+constexpr u64 MINIOS_PROC_LINUX_SETUID_NUMBER = 146;
+constexpr u64 MINIOS_PROC_LINUX_SETRESUID_NUMBER = 147;
+constexpr u64 MINIOS_PROC_LINUX_GETRESUID_NUMBER = 148;
+constexpr u64 MINIOS_PROC_LINUX_SETRESGID_NUMBER = 149;
+constexpr u64 MINIOS_PROC_LINUX_GETRESGID_NUMBER = 150;
+constexpr u64 MINIOS_PROC_LINUX_GETGROUPS_NUMBER = 158;
+constexpr u64 MINIOS_PROC_LINUX_SETGROUPS_NUMBER = 159;
+constexpr u64 MINIOS_PROC_LINUX_UMASK_NUMBER = 166;
+constexpr u64 MINIOS_PROC_LINUX_STATX_NUMBER = 291;
 constexpr u64 MINIOS_PROC_LINUX_RENAMEAT2_NUMBER = 276;
-constexpr u64 MINIOS_PROC_LINUX_RENAME_NOREPLACE = 1;
 constexpr u64 MINIOS_PROC_LINUX_DUP_NUMBER = 23;
 constexpr u64 MINIOS_PROC_LINUX_DUP3_NUMBER = 24;
 constexpr u64 MINIOS_PROC_LINUX_PIPE2_NUMBER = 59;
@@ -51,7 +78,6 @@ constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
 constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_MPROTECT_NUMBER = 226;
-constexpr u64 MINIOS_PROC_LINUX_STACK_FLAG = 0x20000;
 constexpr u64 MINIOS_PROC_LINUX_GETPID_NUMBER = 172;
 constexpr u64 MINIOS_PROC_LINUX_GETPPID_NUMBER = 173;
 constexpr u64 MINIOS_PROC_LINUX_GETUID_NUMBER = 174;
@@ -67,21 +93,65 @@ constexpr i64 MINIOS_PROC_LINUX_ESRCH_CODE = -3;
 constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
 constexpr i64 MINIOS_PROC_LINUX_ENOSYS_CODE = -38;
 constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
-constexpr u64 MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS = 0x22;
-constexpr u64 MINIOS_PROC_LINUX_READ_WRITE_MASK = 3;
 constexpr u64 MINIOS_PROC_LINUX_LSEEK_NUMBER = 62;
+constexpr u64 MINIOS_PROC_LINUX_MSYNC_NUMBER = 227;
+constexpr u64 MINIOS_PROC_LINUX_MAP_SHARED_FLAG = 0x01;
+constexpr u64 MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG = 0x02;
+constexpr u64 MINIOS_PROC_LINUX_MAP_TYPE_MASK = 0x0f;
+constexpr u64 MINIOS_PROC_LINUX_MAP_FIXED_FLAG = 0x10;
+constexpr u64 MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG = 0x20;
+constexpr u64 MINIOS_PROC_LINUX_MAP_GROWSDOWN_FLAG = 0x100;
+constexpr u64 MINIOS_PROC_LINUX_MAP_DENYWRITE_FLAG = 0x800;
+constexpr u64 MINIOS_PROC_LINUX_MAP_EXECUTABLE_FLAG = 0x1000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_LOCKED_FLAG = 0x2000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG = 0x4000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_POPULATE_FLAG = 0x8000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_NONBLOCK_FLAG = 0x10000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_STACK_FLAG = 0x20000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG = 0x100000;
+constexpr u64 MINIOS_PROC_LINUX_MAP_ALLOWED_FLAGS =
+    MINIOS_PROC_LINUX_MAP_SHARED_FLAG | MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG | MINIOS_PROC_LINUX_MAP_TYPE_MASK |
+    MINIOS_PROC_LINUX_MAP_FIXED_FLAG | MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG | MINIOS_PROC_LINUX_MAP_GROWSDOWN_FLAG |
+    MINIOS_PROC_LINUX_MAP_DENYWRITE_FLAG | MINIOS_PROC_LINUX_MAP_EXECUTABLE_FLAG | MINIOS_PROC_LINUX_MAP_LOCKED_FLAG |
+    MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG | MINIOS_PROC_LINUX_MAP_POPULATE_FLAG | MINIOS_PROC_LINUX_MAP_NONBLOCK_FLAG |
+    MINIOS_PROC_LINUX_MAP_STACK_FLAG | MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_PROTECTION_MASK = 7;
+constexpr u64 MINIOS_PROC_LINUX_MSYNC_SYNC_FLAG = 4;
+constexpr u64 MINIOS_PROC_LINUX_MSYNC_ASYNC_FLAG = 1;
+constexpr u64 MINIOS_PROC_LINUX_MSYNC_INVALIDATE_FLAG = 2;
+constexpr i64 MINIOS_PROC_LINUX_ENODEV_CODE = -19;
 
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
 constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_CREATE_MASK |
                                             fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK |
                                             fs::MINIOS_FS_OPEN_TRUNCATE_MASK | fs::MINIOS_FS_OPEN_DIRECTORY_MASK;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_MASK = 0xff;
-constexpr u32 MINIOS_PROC_LINUX_PIPE_MODE = 0010600;
-constexpr u32 MINIOS_PROC_LINUX_CHARACTER_MODE = 0020600;
-constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040755;
-constexpr u32 MINIOS_PROC_LINUX_SOCKET_MODE = 0140777;
-constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100644;
+constexpr u32 MINIOS_PROC_LINUX_PIPE_MODE = 0010000;
+constexpr u32 MINIOS_PROC_LINUX_CHARACTER_MODE = 0020000;
+constexpr u32 MINIOS_PROC_LINUX_DIRECTORY_MODE = 0040000;
+constexpr u32 MINIOS_PROC_LINUX_SOCKET_MODE = 0140000;
+constexpr u32 MINIOS_PROC_LINUX_REGULAR_MODE = 0100000;
+constexpr u32 MINIOS_PROC_LINUX_SYMLINK_MODE = 0120000;
 constexpr u64 MINIOS_PROC_LINUX_STAT_BLOCK_BYTES = 512;
+constexpr u32 MINIOS_PROC_LINUX_AT_FDCWD = static_cast<u32>(-100);
+constexpr u64 MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG = 0x100;
+constexpr u64 MINIOS_PROC_LINUX_AT_REMOVEDIR_FLAG = 0x200;
+constexpr u64 MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG = 0x400;
+constexpr u64 MINIOS_PROC_LINUX_AT_EACCESS_FLAG = 0x200;
+constexpr u64 MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG = 0x1000;
+constexpr u64 MINIOS_PROC_LINUX_O_NOFOLLOW_FLAG = 0x20000;
+constexpr u64 MINIOS_PROC_LINUX_O_PATH_FLAG = 0x200000;
+constexpr u64 MINIOS_PROC_LINUX_RENAME_NOREPLACE_FLAG = 1;
+constexpr u64 MINIOS_PROC_LINUX_ACCESS_MODE_MASK = 7;
+constexpr i64 MINIOS_PROC_LINUX_EACCES_CODE = -13;
+constexpr i64 MINIOS_PROC_LINUX_ENOTDIR_CODE = -20;
+constexpr i64 MINIOS_PROC_LINUX_ERANGE_CODE = -34;
+constexpr i64 MINIOS_PROC_LINUX_ENAMETOOLONG_CODE = -36;
+constexpr i64 MINIOS_PROC_LINUX_ELOOP_CODE = -40;
+constexpr i64 MINIOS_PROC_LINUX_EPERM_CODE = -1;
+constexpr u32 MINIOS_PROC_LINUX_STATX_BASIC_MASK = 0x7ff;
+constexpr u64 MINIOS_PROC_LINUX_STATX_SYNC_TYPE_MASK = 0x6000;
+constexpr u64 MINIOS_PROC_LINUX_STATX_BLOCK_BYTES = 512;
 struct Limit {
     u64 soft;
     u64 hard;
@@ -120,6 +190,9 @@ u32 inode_mode(fs::InodeType type) {
         case fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE: {
             return MINIOS_PROC_LINUX_DIRECTORY_MODE;
         }
+        case fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE: {
+            return MINIOS_PROC_LINUX_SYMLINK_MODE;
+        }
         default: {
             return MINIOS_PROC_LINUX_REGULAR_MODE;
         }
@@ -134,61 +207,850 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.device = 1;
     data.ino = inode->ino;
     data.links = inode->nlink;
-    data.mode = inode_mode(inode->type);
-    data.size = static_cast<i64>(fs::file_size(*inode));
+    data.mode = inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK);
+    data.uid = inode->uid;
+    data.gid = inode->gid;
+    data.size = static_cast<i64>(inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode->size
+                                                                                            : fs::file_size(*inode));
     data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
     data.blocks =
         data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
-i64 rename_paths(vaddr_t first, vaddr_t second, u64 flags) {
-    if (flags & ~MINIOS_PROC_LINUX_RENAME_NOREPLACE) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
+class FullPath {
+public:
+    FullPath() : data_(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]) {}
+    ~FullPath() { delete[] this->data_; }
+    FullPath(const FullPath&) = delete;
+    FullPath& operator=(const FullPath&) = delete;
+    char* data() { return this->data_; }
+    const char* get() const { return this->data_; }
+
+private:
+    char* data_;
+};
+
+i64 current_directory(const sched::Task& task, const char*& out) {
+    if (task.process) {
+        out = task.process->cwd;
+        return 0;
     }
-    syscall::detail::UserPath source;
-    syscall::detail::UserPath destination;
-    if (!source.data() || !destination.data()) {
-        return MINIOS_PROC_LINUX_ENOMEM_CODE;
-    }
-    const auto src = source.load(first);
-    if (!src) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
-    const auto dst = destination.load(second);
-    if (!dst) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
-    return static_cast<i64>(fs::rename(source.data(), destination.data(), flags != 0));
+    out = "/";
+    return 0;
 }
 
-i64 by_path(fs::FdTable& table, vaddr_t source, u64 flags, vaddr_t stat_address, bool stat) {
+i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out) {
+    if (!out.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
     syscall::detail::UserPath path;
     if (!path.data()) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto loaded = path.load(source);
+    const auto loaded = path.load(address);
     if (!loaded) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (path.data()[0] != '/') {
-        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    if (path.data()[0] == '/') {
+        if (!paths::absolute("/", path.data(), out.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+            return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+        }
+        return 0;
     }
-    const auto mode = flags & MINIOS_PROC_LINUX_ACCESS_MASK;
-    if (mode == MINIOS_PROC_LINUX_ACCESS_MASK) {
+    if (static_cast<u32>(dirfd) == MINIOS_PROC_LINUX_AT_FDCWD) {
+        const char* base = "/";
+        (void)current_directory(task, base);
+        if (!paths::absolute(base, path.data(), out.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+            return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+        }
+        return 0;
+    }
+    if (dirfd < 0) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto directory = detail::lookup(static_cast<u64>(dirfd));
+    if (!directory) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (!directory->inode || directory->inode->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    if (!directory->dentry) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    FullPath base;
+    if (!base.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    if (!fs::get_dentry_path(directory->dentry.get(), base.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    if (!paths::absolute(base.get(), path.data(), out.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    return 0;
+}
+
+i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
+    const auto access = flags & MINIOS_PROC_LINUX_ACCESS_MASK;
+    if (access == MINIOS_PROC_LINUX_ACCESS_MASK) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!stat) {
-        const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
-        return table.open_fd(path.data(), requested, 0, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY,
-                             flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG);
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
     }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    if (flags & MINIOS_PROC_LINUX_O_PATH_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & MINIOS_PROC_LINUX_O_NOFOLLOW_FLAG) {
+        fs::FileError error = fs::FileError::MINIOS_FS_ERROR_NONE_CODE;
+        lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, false));
+        if (!inode) {
+            return static_cast<i64>(error);
+        }
+        if (inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+            return MINIOS_PROC_LINUX_ELOOP_CODE;
+        }
+    }
+    const auto requested = static_cast<u32>(flags & MINIOS_PROC_LINUX_OPEN_MASK);
+    return task.fd_table->open_fd(path.get(), requested, 0, fs::OpenPolicy::MINIOS_FS_OPEN_LINUX_POLICY,
+                                  flags & MINIOS_PROC_LINUX_CLOEXEC_FLAG,
+                                  static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+}
+
+i64 rename_paths(sched::Task& task, i32 olddirfd, vaddr_t first, i32 newdirfd, vaddr_t second, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_RENAME_NOREPLACE_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath source;
+    FullPath destination;
+    const auto src = resolve_path(task, olddirfd, first, source);
+    if (src) {
+        return src;
+    }
+    const auto dst = resolve_path(task, newdirfd, second, destination);
+    if (dst) {
+        return dst;
+    }
+    if (!source.get()[0] || !destination.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto renamed = fs::rename(source.get(), destination.get(), flags != 0);
+    return static_cast<i64>(renamed);
+}
+
+struct StatxTimestamp {
+    i64 seconds;
+    u32 nanos;
+    u32 reserved;
+};
+struct Statx {
+    u32 mask;
+    u32 block_size;
+    u64 attributes;
+    u32 links;
+    u32 uid;
+    u32 gid;
+    u16 mode;
+    u16 reserved0;
+    u64 ino;
+    u64 size;
+    u64 blocks;
+    u64 attributes_mask;
+    StatxTimestamp atime;
+    StatxTimestamp btime;
+    StatxTimestamp ctime;
+    StatxTimestamp mtime;
+    u32 device_major;
+    u32 device_minor;
+    u32 rdevice_major;
+    u32 rdevice_minor;
+    u64 reserved[14];
+};
+static_assert(sizeof(Statx) == 256);
+
+i64 stat_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t stat_address, u64 flags) {
+    if (flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG) {
+        syscall::detail::UserPath raw;
+        if (!raw.data()) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        const auto loaded = raw.load(source);
+        if (!loaded) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!raw.data()[0]) {
+            if (dirfd < 0) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto file = detail::lookup(static_cast<u64>(dirfd));
+            if (!file) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            return describe(file->inode, stat_address);
+        }
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
     fs::FileError error{};
-    lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path.data(), fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
-    if (!file) {
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
         return static_cast<i64>(error);
     }
-    return describe(file->inode, stat_address);
+    return describe(inode.get(), stat_address);
+}
+
+i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, vaddr_t dst) {
+    (void)mask;
+    if (flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG |
+                  MINIOS_PROC_LINUX_STATX_SYNC_TYPE_MASK)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG) {
+        syscall::detail::UserPath raw;
+        if (!raw.data()) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        const auto loaded = raw.load(source);
+        if (!loaded) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!raw.data()[0]) {
+            if (dirfd < 0) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto file = detail::lookup(static_cast<u64>(dirfd));
+            if (!file || !file->inode) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            Statx data{};
+            data.mask = MINIOS_PROC_LINUX_STATX_BASIC_MASK;
+            data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+            data.links = file->inode->nlink;
+            data.uid = file->inode->uid;
+            data.gid = file->inode->gid;
+            data.mode = static_cast<u16>(inode_mode(file->inode->type) |
+                                         (file->inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+            data.ino = file->inode->ino;
+            const auto size = file->inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE
+                                  ? file->inode->size
+                                  : fs::file_size(*file->inode);
+            data.size = size;
+            data.blocks =
+                size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
+            data.device_minor = 1;
+            return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    Statx data{};
+    data.mask = MINIOS_PROC_LINUX_STATX_BASIC_MASK;
+    data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    data.links = inode->nlink;
+    data.uid = inode->uid;
+    data.gid = inode->gid;
+    data.mode = static_cast<u16>(inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+    data.ino = inode->ino;
+    const auto size = inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode->size : fs::file_size(*inode);
+    data.size = size;
+    data.blocks =
+        size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
+    data.device_minor = 1;
+    return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 mkdir_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 mode) {
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto created = fs::make_directory(path.get(), static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
+    return static_cast<i64>(created);
+}
+
+i64 unlink_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_AT_REMOVEDIR_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto removed = fs::unlink_path(path.get(), (flags & MINIOS_PROC_LINUX_AT_REMOVEDIR_FLAG) != 0, nullptr);
+    return static_cast<i64>(removed);
+}
+
+i64 symlink_at(sched::Task& task, vaddr_t target_address, i32 dirfd, vaddr_t link_address) {
+    syscall::detail::UserPath target;
+    if (!target.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto loaded = target.load(target_address);
+    if (!loaded) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!target.data()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    FullPath link;
+    const auto resolved = resolve_path(task, dirfd, link_address, link);
+    if (resolved) {
+        return resolved;
+    }
+    if (!link.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto created = fs::create_symlink(target.data(), link.get());
+    return static_cast<i64>(created);
+}
+
+i64 readlink_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t dst, u64 capacity) {
+    if (!capacity) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    FullPath target;
+    if (!target.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto length = fs::readlink(path.get(), target.data(), abi::MINIOS_ABI_FILE_PATH_BYTES);
+    if (length < 0) {
+        return length;
+    }
+    const auto copied =
+        static_cast<usize>(length) < capacity ? static_cast<usize>(length) : static_cast<usize>(capacity);
+    if (!copied) {
+        return 0;
+    }
+    if (!copy_to_user(dst, target.data(), copied)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return static_cast<i64>(copied);
+}
+
+i64 link_at(sched::Task& task, i32 olddirfd, vaddr_t old_address, i32 newdirfd, vaddr_t new_address, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath source;
+    FullPath destination;
+    const auto src = resolve_path(task, olddirfd, old_address, source);
+    if (src) {
+        return src;
+    }
+    const auto dst = resolve_path(task, newdirfd, new_address, destination);
+    if (dst) {
+        return dst;
+    }
+    if (!source.get()[0] || !destination.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto linked =
+        fs::create_link(source.get(), destination.get(), (flags & MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG) != 0);
+    return static_cast<i64>(linked);
+}
+
+i64 access_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 mode, u64 flags) {
+    if (mode & ~MINIOS_PROC_LINUX_ACCESS_MODE_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & ~(MINIOS_PROC_LINUX_AT_EACCESS_FLAG | MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    if (!mode) {
+        return 0;
+    }
+    return fs::access_allowed(*inode, static_cast<u32>(mode)) ? 0 : MINIOS_PROC_LINUX_EACCES_CODE;
+}
+
+i64 getcwd_call(sched::Task& task, vaddr_t dst, u64 size) {
+    if (!size) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const char* cwd = "/";
+    (void)current_directory(task, cwd);
+    const auto length = strlen(cwd) + 1;
+    if (length > size) {
+        return MINIOS_PROC_LINUX_ERANGE_CODE;
+    }
+    if (!copy_to_user(dst, cwd, length)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return static_cast<i64>(length);
+}
+
+i64 chdir_call(sched::Task& task, vaddr_t source) {
+    FullPath path;
+    const auto resolved = resolve_path(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    fs::FileError error{};
+    const auto entry = fs::path_lookup(path.get(), false, &error);
+    if (!entry) {
+        return static_cast<i64>(error);
+    }
+    const auto* const inode = entry->inode.load();
+    if (!inode || inode->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    if (!fs::permission_allowed(*inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    if (!fs::get_dentry_path(entry.get(), task.process->cwd, abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    return 0;
+}
+
+i64 fchdir_call(sched::Task& task, u64 number) {
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (!file->inode || file->inode->type != fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_ENOTDIR_CODE;
+    }
+    if (!file->dentry || !fs::get_dentry_path(file->dentry.get(), task.process->cwd, abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        return MINIOS_PROC_LINUX_ENAMETOOLONG_CODE;
+    }
+    return 0;
+}
+
+i64 chmod_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 mode, u64 flags) {
+    if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    if (inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    return fs::change_mode(inode.get(), static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK))
+               ? 0
+               : MINIOS_PROC_LINUX_EPERM_CODE;
+}
+
+i64 fchmod_call(u64 number, u64 mode) {
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    return fs::change_mode(file->inode, static_cast<u32>(mode & fs::MINIOS_FS_PERMISSION_MODE_MASK))
+               ? 0
+               : MINIOS_PROC_LINUX_EPERM_CODE;
+}
+
+i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gid_arg, u64 flags) {
+    if (flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG) {
+        syscall::detail::UserPath raw;
+        if (!raw.data()) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        const auto loaded = raw.load(source);
+        if (!loaded) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!raw.data()[0]) {
+            if (dirfd < 0) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto file = detail::lookup(static_cast<u64>(dirfd));
+            if (!file || !file->inode) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? file->inode->uid : static_cast<u32>(uid_arg);
+            const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? file->inode->gid : static_cast<u32>(gid_arg);
+            return fs::change_owner(file->inode, uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    if (!path.get()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    const auto follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) == 0;
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, follow));
+    if (!inode) {
+        return static_cast<i64>(error);
+    }
+    const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? inode->uid : static_cast<u32>(uid_arg);
+    const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? inode->gid : static_cast<u32>(gid_arg);
+    return fs::change_owner(inode.get(), uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
+}
+
+i64 fchown_call(u64 number, u64 uid_arg, u64 gid_arg) {
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto uid = static_cast<u32>(uid_arg) == UINT32_MAX ? file->inode->uid : static_cast<u32>(uid_arg);
+    const auto gid = static_cast<u32>(gid_arg) == UINT32_MAX ? file->inode->gid : static_cast<u32>(gid_arg);
+    return fs::change_owner(file->inode, uid, gid) ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
+}
+
+i64 umask_call(sched::Task& task, u64 mask) {
+    auto& process = *task.process;
+    const auto previous = process.umask;
+    process.umask = static_cast<u32>(mask) & fs::MINIOS_FS_PERMISSION_MODE_MASK;
+    return previous;
+}
+
+i64 set_uid_call(sched::Task& task, u32 id) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (id != process.uid && id != process.euid) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        process.euid = id;
+        return 0;
+    }
+    process.uid = id;
+    process.euid = id;
+    process.suid = id;
+    return 0;
+}
+
+i64 set_gid_call(sched::Task& task, u32 id) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (id != process.gid && id != process.egid) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        process.egid = id;
+        return 0;
+    }
+    process.gid = id;
+    process.egid = id;
+    process.sgid = id;
+    return 0;
+}
+
+bool valid_id(u32 id, u32 a, u32 b, u32 c) {
+    return id == a || id == b || id == c;
+}
+
+i64 setreuid_call(sched::Task& task, u32 ruid, u32 euid) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (euid != UINT32_MAX && !valid_id(euid, process.uid, process.euid, process.suid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    if (ruid != UINT32_MAX) {
+        process.uid = ruid;
+    }
+    if (euid != UINT32_MAX) {
+        process.euid = euid;
+        process.suid = euid;
+    }
+    return 0;
+}
+
+i64 setregid_call(sched::Task& task, u32 rgid, u32 egid) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (egid != UINT32_MAX && !valid_id(egid, process.gid, process.egid, process.sgid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    if (rgid != UINT32_MAX) {
+        process.gid = rgid;
+    }
+    if (egid != UINT32_MAX) {
+        process.egid = egid;
+        process.sgid = egid;
+    }
+    return 0;
+}
+
+i64 setresuid_call(sched::Task& task, u32 ruid, u32 euid, u32 suid) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (euid != UINT32_MAX && !valid_id(euid, process.uid, process.euid, process.suid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (suid != UINT32_MAX && !valid_id(suid, process.uid, process.euid, process.suid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    if (ruid != UINT32_MAX) {
+        process.uid = ruid;
+    }
+    if (euid != UINT32_MAX) {
+        process.euid = euid;
+    }
+    if (suid != UINT32_MAX) {
+        process.suid = suid;
+    }
+    return 0;
+}
+
+i64 setresgid_call(sched::Task& task, u32 rgid, u32 egid, u32 sgid) {
+    auto& process = *task.process;
+    if (process.euid != 0) {
+        if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (egid != UINT32_MAX && !valid_id(egid, process.gid, process.egid, process.sgid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        if (sgid != UINT32_MAX && !valid_id(sgid, process.gid, process.egid, process.sgid)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    }
+    if (rgid != UINT32_MAX) {
+        process.gid = rgid;
+    }
+    if (egid != UINT32_MAX) {
+        process.egid = egid;
+    }
+    if (sgid != UINT32_MAX) {
+        process.sgid = sgid;
+    }
+    return 0;
+}
+
+i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
+    const auto& process = *task.process;
+    if (!copy_to_user(r, &process.uid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!copy_to_user(e, &process.euid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!copy_to_user(s, &process.suid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return 0;
+}
+
+i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
+    const auto& process = *task.process;
+    if (!copy_to_user(r, &process.gid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!copy_to_user(e, &process.egid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!copy_to_user(s, &process.sgid, sizeof(u32))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return 0;
+}
+
+i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i64 fd, u64 offset) {
+    if (!length) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (prot & ~MINIOS_PROC_LINUX_PROTECTION_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto type = flags & MINIOS_PROC_LINUX_MAP_TYPE_MASK;
+    if (type != MINIOS_PROC_LINUX_MAP_SHARED_FLAG && type != MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (flags & ~MINIOS_PROC_LINUX_MAP_ALLOWED_FLAGS) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto shared = type == MINIOS_PROC_LINUX_MAP_SHARED_FLAG;
+    const auto anonymous = (flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG) != 0;
+    const auto fixed = (flags & MINIOS_PROC_LINUX_MAP_FIXED_FLAG) != 0;
+    const auto no_replace = (flags & MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG) != 0;
+    if (fixed && no_replace) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (offset % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (fixed || no_replace) {
+        if (!address || address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    if (length > static_cast<u64>(INTPTR_MAX)) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto prot_flags = static_cast<u32>(prot);
+    const auto hint = static_cast<vaddr_t>(address);
+    if (anonymous) {
+        const auto vm_flags = prot_flags | (shared ? mm::MINIOS_MM_VMA_SHARED_MASK : 0U);
+        auto mapped = mm::mm_mmap_anon(task.mm, hint, static_cast<usize>(length), vm_flags, fixed, no_replace);
+        bool retry_hint = false;
+        if (!mapped && !fixed) {
+            retry_hint = !no_replace && hint != 0;
+        }
+        if (retry_hint) {
+            mapped = mm::mm_mmap_anon(task.mm, 0, static_cast<usize>(length), vm_flags);
+        }
+        if (!mapped) {
+            if (no_replace && mm::mm_range_overlaps(task.mm, hint, static_cast<usize>(length))) {
+                return static_cast<i64>(fs::FileError::MINIOS_FS_ERROR_EXISTS_CODE);
+            }
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        return static_cast<i64>(mapped);
+    }
+    if (fd < 0) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto file = detail::lookup(static_cast<u64>(fd));
+    if (!file || !file->inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_ENODEV_CODE;
+    }
+    if (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    if (shared) {
+        if ((prot_flags & mm::MINIOS_MM_VMA_WRITE_MASK) != 0) {
+            if ((file->flags & fs::MINIOS_FS_OPEN_RDWR_MODE) == 0) {
+                return MINIOS_PROC_LINUX_EACCES_CODE;
+            }
+        }
+    }
+    auto mapped = mm::mm_mmap_file(task.mm, file.get(), offset, static_cast<usize>(length), prot_flags, shared, hint,
+                                   fixed, no_replace);
+    bool retry_hint = false;
+    if (!mapped && !fixed) {
+        retry_hint = !no_replace && hint != 0;
+    }
+    if (retry_hint) {
+        mapped = mm::mm_mmap_file(task.mm, file.get(), offset, static_cast<usize>(length), prot_flags, shared);
+    }
+    if (!mapped) {
+        if (no_replace && mm::mm_range_overlaps(task.mm, hint, static_cast<usize>(length))) {
+            return static_cast<i64>(fs::FileError::MINIOS_FS_ERROR_EXISTS_CODE);
+        }
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    return static_cast<i64>(mapped);
+}
+
+i64 mprotect_call(sched::Task& task, u64 address, u64 length, u64 prot) {
+    if (!length || prot & ~MINIOS_PROC_LINUX_PROTECTION_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto changed =
+        mm::mm_mprotect(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length), static_cast<u32>(prot));
+    return changed ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
+i64 munmap_call(sched::Task& task, u64 address, u64 length) {
+    if (!length || address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto removed = mm::mm_munmap(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length));
+    return removed ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
+i64 msync_call(sched::Task& task, u64 address, u64 length, u64 flags) {
+    if (!length || address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto allowed = MINIOS_PROC_LINUX_MSYNC_SYNC_FLAG | MINIOS_PROC_LINUX_MSYNC_ASYNC_FLAG |
+                         MINIOS_PROC_LINUX_MSYNC_INVALIDATE_FLAG;
+    if (flags & ~allowed) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!mm::mm_range_mapped(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length))) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    return 0;
 }
 
 i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
@@ -321,8 +1183,13 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
     const auto b = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
     const auto c = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
     const auto d = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
+    const auto e = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
+    const auto f = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
     const auto fd = static_cast<i32>(a);
     if (nr >= detail::MINIOS_PROC_LINUX_KILL_NUMBER && nr <= detail::MINIOS_PROC_LINUX_SIGRETURN_NUMBER) {
+        return detail::signal_call(frame);
+    }
+    if (nr == detail::MINIOS_PROC_LINUX_TGSIGQUEUEINFO_NUMBER) {
         return detail::signal_call(frame);
     }
     if (nr >= sched::MINIOS_SCHED_JOB_SETPGID_NUMBER && nr <= sched::MINIOS_SCHED_JOB_SETSID_NUMBER) {
@@ -362,11 +1229,53 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_LINUX_IOCTL_NUMBER: {
             return MINIOS_PROC_LINUX_ENOTTY_CODE;
         }
+        case MINIOS_PROC_LINUX_GETCWD_NUMBER: {
+            return getcwd_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_MKDIRAT_NUMBER: {
+            return mkdir_at(*task, static_cast<i32>(a), b, c);
+        }
+        case MINIOS_PROC_LINUX_UNLINKAT_NUMBER: {
+            return unlink_at(*task, static_cast<i32>(a), b, c);
+        }
+        case MINIOS_PROC_LINUX_SYMLINKAT_NUMBER: {
+            return symlink_at(*task, a, static_cast<i32>(b), c);
+        }
+        case MINIOS_PROC_LINUX_LINKAT_NUMBER: {
+            return link_at(*task, static_cast<i32>(a), b, static_cast<i32>(c), d, e);
+        }
+        case MINIOS_PROC_LINUX_FACCESSAT_NUMBER: {
+            return access_at(*task, static_cast<i32>(a), b, c, 0);
+        }
+        case MINIOS_PROC_LINUX_FACCESSAT2_NUMBER: {
+            return access_at(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_CHDIR_NUMBER: {
+            return chdir_call(*task, a);
+        }
+        case MINIOS_PROC_LINUX_FCHDIR_NUMBER: {
+            return fchdir_call(*task, a);
+        }
+        case MINIOS_PROC_LINUX_FCHMOD_NUMBER: {
+            return fchmod_call(a, b);
+        }
+        case MINIOS_PROC_LINUX_FCHMODAT_NUMBER: {
+            return chmod_call(*task, static_cast<i32>(a), b, c, 0);
+        }
+        case MINIOS_PROC_LINUX_FCHMODAT2_NUMBER: {
+            return chmod_call(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_FCHOWNAT_NUMBER: {
+            return chown_call(*task, static_cast<i32>(a), b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_FCHOWN_NUMBER: {
+            return fchown_call(a, b, c);
+        }
         case MINIOS_PROC_LINUX_RENAMEAT2_NUMBER: {
-            return rename_paths(b, d, frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT]);
+            return rename_paths(*task, static_cast<i32>(a), b, static_cast<i32>(c), d, e);
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
-            return by_path(*task->fd_table, b, c, 0, false);
+            return open_at(*task, static_cast<i32>(a), b, c, d);
         }
         case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
             if (!task->fd_table) {
@@ -409,8 +1318,14 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
             }
             return detail::file_read(detail::lookup(b).get(), 0, d, sink.get());
         }
+        case MINIOS_PROC_LINUX_READLINKAT_NUMBER: {
+            return readlink_at(*task, static_cast<i32>(a), b, c, d);
+        }
         case MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER: {
-            return by_path(*task->fd_table, b, 0, c, true);
+            return stat_at(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_STATX_NUMBER: {
+            return statx_at(*task, static_cast<i32>(a), b, c, d, e);
         }
         case MINIOS_PROC_LINUX_FSTAT_NUMBER: {
             const auto file = detail::lookup(a);
@@ -457,41 +1372,71 @@ i64 dispatch(arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_LINUX_GETPPID_NUMBER: {
             return sched::parent_id();
         }
+        case MINIOS_PROC_LINUX_SETREGID_NUMBER: {
+            return setregid_call(*task, static_cast<u32>(a), static_cast<u32>(b));
+        }
+        case MINIOS_PROC_LINUX_SETGID_NUMBER: {
+            return set_gid_call(*task, static_cast<u32>(a));
+        }
+        case MINIOS_PROC_LINUX_SETREUID_NUMBER: {
+            return setreuid_call(*task, static_cast<u32>(a), static_cast<u32>(b));
+        }
+        case MINIOS_PROC_LINUX_SETUID_NUMBER: {
+            return set_uid_call(*task, static_cast<u32>(a));
+        }
+        case MINIOS_PROC_LINUX_SETRESUID_NUMBER: {
+            return setresuid_call(*task, static_cast<u32>(a), static_cast<u32>(b), static_cast<u32>(c));
+        }
+        case MINIOS_PROC_LINUX_GETRESUID_NUMBER: {
+            return getresuid_call(*task, a, b, c);
+        }
+        case MINIOS_PROC_LINUX_SETRESGID_NUMBER: {
+            return setresgid_call(*task, static_cast<u32>(a), static_cast<u32>(b), static_cast<u32>(c));
+        }
+        case MINIOS_PROC_LINUX_GETRESGID_NUMBER: {
+            return getresgid_call(*task, a, b, c);
+        }
+        case MINIOS_PROC_LINUX_GETGROUPS_NUMBER: {
+            if (!a) {
+                return 0;
+            }
+            if (!b) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            return 0;
+        }
+        case MINIOS_PROC_LINUX_SETGROUPS_NUMBER: {
+            return task->process && task->process->euid == 0 ? 0 : MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        case MINIOS_PROC_LINUX_UMASK_NUMBER: {
+            return umask_call(*task, a);
+        }
         case MINIOS_PROC_LINUX_GETUID_NUMBER: {
-            [[fallthrough]];
+            return task->process ? task->process->uid : 0;
         }
         case MINIOS_PROC_LINUX_GETEUID_NUMBER: {
-            [[fallthrough]];
+            return task->process ? task->process->euid : 0;
         }
         case MINIOS_PROC_LINUX_GETGID_NUMBER: {
-            [[fallthrough]];
+            return task->process ? task->process->gid : 0;
         }
         case MINIOS_PROC_LINUX_GETEGID_NUMBER: {
-            return 0;
+            return task->process ? task->process->egid : 0;
         }
         case MINIOS_PROC_LINUX_BRK_NUMBER: {
             return static_cast<i64>(mm::mm_brk(task->mm, a));
         }
         case MINIOS_PROC_LINUX_MUNMAP_NUMBER: {
-            const auto unmapped = mm::mm_munmap(task->mm, a, b);
-            return unmapped ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+            return munmap_call(*task, a, b);
         }
         case MINIOS_PROC_LINUX_MPROTECT_NUMBER: {
-            if (!c || c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
-                return MINIOS_PROC_LINUX_EINVAL_CODE;
-            }
-            const auto changed = mm::mm_mprotect(task->mm, a, b, static_cast<u32>(c));
-            return changed ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+            return mprotect_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_MMAP_NUMBER: {
-            if ((d & ~MINIOS_PROC_LINUX_STACK_FLAG) != MINIOS_PROC_LINUX_PRIVATE_ANON_FLAGS) {
-                return MINIOS_PROC_LINUX_EINVAL_CODE;
-            }
-            if (c > MINIOS_PROC_LINUX_READ_WRITE_MASK) {
-                return MINIOS_PROC_LINUX_EINVAL_CODE;
-            }
-            const auto va = mm::mm_mmap_anon(task->mm, a, b, static_cast<u32>(c));
-            return va ? static_cast<i64>(va) : MINIOS_PROC_LINUX_ENOMEM_CODE;
+            return mmap_call(*task, a, b, c, d, static_cast<i64>(e), f);
+        }
+        case MINIOS_PROC_LINUX_MSYNC_NUMBER: {
+            return msync_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_PRLIMIT64_NUMBER: {
             return update_limit(*task, a, b, c, d);

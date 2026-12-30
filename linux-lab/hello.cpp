@@ -12,7 +12,9 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#include <linux-lab/fs.hpp>
 #include <linux-lab/http.hpp>
+#include <linux-lab/mmap.hpp>
 #include <linux-lab/pipe.hpp>
 #include <linux-lab/process.hpp>
 
@@ -395,6 +397,14 @@ int main(int32_t argc, char** argv) {
         return http_tests::run();
     }
     if (argc > 1) {
+        const auto mmap_result = mmap_tests::run(argc, argv);
+        if (mmap_result >= 0) {
+            return mmap_result;
+        }
+        const auto fs_result = fs_tests::run(argc, argv);
+        if (fs_result >= 0) {
+            return fs_result;
+        }
         const auto result = process_tests::run(argc, argv);
         if (result >= 0) {
             return result;

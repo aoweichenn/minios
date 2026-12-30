@@ -7,6 +7,7 @@
 #include <lib/string.hpp>
 #include <mm/sv39.hpp>
 #include <proc/detail/calls.hpp>
+#include <proc/detail/elf_image.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/elf.hpp>
 #include <proc/linux_abi.hpp>
@@ -20,6 +21,7 @@ constexpr u64 MINIOS_PROC_AUXV_PHDR_KEY = 3;
 constexpr u64 MINIOS_PROC_AUXV_PHENT_KEY = 4;
 constexpr u64 MINIOS_PROC_AUXV_PHNUM_KEY = 5;
 constexpr u64 MINIOS_PROC_AUXV_PAGESZ_KEY = 6;
+constexpr u64 MINIOS_PROC_AUXV_BASE_KEY = 7;
 constexpr u64 MINIOS_PROC_AUXV_ENTRY_KEY = 9;
 constexpr u64 MINIOS_PROC_AUXV_UID_KEY = 11;
 constexpr u64 MINIOS_PROC_AUXV_EUID_KEY = 12;
@@ -90,7 +92,8 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
                             {MINIOS_PROC_AUXV_PHENT_KEY, image.phent},
                             {MINIOS_PROC_AUXV_PHNUM_KEY, image.phnum},
                             {MINIOS_PROC_AUXV_PAGESZ_KEY, mm::MINIOS_MM_PAGE_SIZE_BYTES},
-                            {MINIOS_PROC_AUXV_ENTRY_KEY, image.entry_pc},
+                            {MINIOS_PROC_AUXV_BASE_KEY, image.interp_base},
+                            {MINIOS_PROC_AUXV_ENTRY_KEY, image.aux_entry ? image.aux_entry : image.entry_pc},
                             {MINIOS_PROC_AUXV_UID_KEY, 0},
                             {MINIOS_PROC_AUXV_EUID_KEY, 0},
                             {MINIOS_PROC_AUXV_GID_KEY, 0},
@@ -128,12 +131,15 @@ namespace proc::syscall::detail {
 using elf::write_stack;
 namespace {
 constexpr usize MINIOS_PROC_EXEC_IMAGE_BYTES = 1024 * 1024;
+constexpr vaddr_t MINIOS_PROC_EXEC_PIE_BASE = 0x20000000ULL;
+constexpr vaddr_t MINIOS_PROC_EXEC_INTERP_BASE = 4ULL << 30;
 constexpr i64 MINIOS_PROC_EXEC_TOO_BIG_ERROR = -7;
 constexpr i64 MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR = -8;
 constexpr i64 MINIOS_PROC_EXEC_MEMORY_ERROR = -12;
 constexpr i64 MINIOS_PROC_EXEC_FAULT_ERROR = -14;
 constexpr i64 MINIOS_PROC_EXEC_BUSY_ERROR = -16;
 constexpr i64 MINIOS_PROC_EXEC_IO_ERROR = -5;
+constexpr i64 MINIOS_PROC_EXEC_ACCESS_ERROR = -13;
 constexpr usize MINIOS_PROC_EXEC_STACK_ALIGNMENT = 16;
 constexpr usize MINIOS_PROC_EXEC_STACK_MASK = MINIOS_PROC_EXEC_STACK_ALIGNMENT - 1;
 
@@ -220,12 +226,29 @@ bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
     return write_stack(space, sp, args.addresses, table_bytes);
 }
 
-i64 read_image(mm::MmStruct& space, fs::File& file, elf::LoadResult& image) {
-    if (!file.inode) {
+struct FileBytes {
+    u8* data = nullptr;
+    usize size = 0;
+    ~FileBytes() { delete[] this->data; }
+    FileBytes() = default;
+    FileBytes(const FileBytes&) = delete;
+    FileBytes& operator=(const FileBytes&) = delete;
+};
+
+i64 read_file_bytes(const char* path, FileBytes& out) {
+    fs::FileError error{};
+    lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
+    if (!file) {
+        return static_cast<i64>(error);
+    }
+    if (!file->inode) {
         return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
     }
-    const auto size = fs::file_size(*file.inode);
-    if (size == 0 || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
+    if (!fs::permission_allowed(*file->inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+        return MINIOS_PROC_EXEC_ACCESS_ERROR;
+    }
+    const auto size = fs::file_size(*file->inode);
+    if (!size || size > MINIOS_PROC_EXEC_IMAGE_BYTES) {
         return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
     }
     auto* const bytes = new u8[size];
@@ -234,20 +257,19 @@ i64 read_image(mm::MmStruct& space, fs::File& file, elf::LoadResult& image) {
     }
     usize used = 0;
     while (used < size) {
-        const auto count = fs::read(&file, bytes + used, size - used);
+        const auto count = fs::read(file.get(), bytes + used, size - used);
         if (count <= 0) {
             break;
         }
         used += static_cast<usize>(count);
     }
-    if (used == size) {
-        image = elf::load(&space, bytes, size);
-    }
-    delete[] bytes;
     if (used != size) {
+        delete[] bytes;
         return MINIOS_PROC_EXEC_IO_ERROR;
     }
-    return image.ok ? 0 : MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+    out.data = bytes;
+    out.size = size;
+    return 0;
 }
 
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
@@ -257,14 +279,89 @@ public:
         if (!this->space_) {
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
-        fs::FileError error{};
-        lib::ScopedOwner<fs::File, fs::close> file(fs::open_checked(path, fs::MINIOS_FS_OPEN_RDONLY_MODE, error));
-        if (!file) {
-            return static_cast<i64>(error);
+        FileBytes main_file;
+        const auto read = read_file_bytes(path, main_file);
+        if (read) {
+            return read;
         }
-        const auto loaded = read_image(*this->space_, *file, this->image_);
-        if (loaded) {
-            return loaded;
+        if (!linux_abi) {
+            this->image_ = elf::load(this->space_.get(), main_file.data, main_file.size);
+            if (!this->image_.ok) {
+                return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+            }
+        } else {
+            if (main_file.size < sizeof(elf::detail::Elf64Ehdr)) {
+                return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+            }
+            elf::detail::Elf64Ehdr header{};
+            memcpy(&header, main_file.data, sizeof(header));
+            if (!elf::detail::valid_header(header, main_file.size)) {
+                return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+            }
+            lib::ScopedOwner<char> interpreter(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]);
+            if (!interpreter) {
+                return MINIOS_PROC_EXEC_MEMORY_ERROR;
+            }
+            memset(interpreter.get(), 0, abi::MINIOS_ABI_FILE_PATH_BYTES);
+            bool dynamic = false;
+            for (u16 i = 0; i < header.e_phnum; ++i) {
+                elf::detail::Elf64Phdr segment{};
+                memcpy(&segment, main_file.data + header.e_phoff + i * sizeof(segment), sizeof(segment));
+                if (segment.p_type != elf::detail::MINIOS_PROC_ELF_INTERP_TYPE) {
+                    continue;
+                }
+                if (!segment.p_filesz || segment.p_filesz >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                if (segment.p_offset > main_file.size || segment.p_filesz > main_file.size - segment.p_offset) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                memcpy(interpreter.get(), main_file.data + segment.p_offset, static_cast<usize>(segment.p_filesz));
+                interpreter.get()[segment.p_filesz] = '\0';
+                if (!interpreter.get()[0] || interpreter.get()[0] != '/') {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                dynamic = true;
+                break;
+            }
+            const auto main_bias =
+                header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE ? MINIOS_PROC_EXEC_PIE_BASE : 0;
+            if (dynamic) {
+                FileBytes loader_file;
+                const auto loader_read = read_file_bytes(interpreter.get(), loader_file);
+                if (loader_read) {
+                    return loader_read;
+                }
+                if (loader_file.size < sizeof(elf::detail::Elf64Ehdr)) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                elf::detail::Elf64Ehdr loader_header{};
+                memcpy(&loader_header, loader_file.data, sizeof(loader_header));
+                if (!elf::detail::valid_header(loader_header, loader_file.size)) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                const auto loader_bias =
+                    loader_header.e_type == elf::detail::MINIOS_PROC_ELF_SHARED_TYPE ? MINIOS_PROC_EXEC_INTERP_BASE : 0;
+                const auto loader_image =
+                    elf::load_binary(this->space_.get(), loader_file.data, loader_file.size, loader_bias, true);
+                if (!loader_image.ok) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                const auto main_image =
+                    elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias, false);
+                if (!main_image.ok) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+                this->image_ = main_image;
+                this->image_.entry_pc = loader_image.entry_pc;
+                this->image_.aux_entry = main_image.aux_entry;
+                this->image_.interp_base = loader_bias;
+            } else {
+                this->image_ = elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias, true);
+                if (!this->image_.ok) {
+                    return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
+                }
+            }
         }
         this->space_->linux_abi = linux_abi;
         if (linux_abi) {

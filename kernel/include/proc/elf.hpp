@@ -11,6 +11,8 @@ struct LoadResult {
     u16 phent = 0;
     u16 phnum = 0;
     vaddr_t entry_pc = 0;
+    vaddr_t aux_entry = 0;
+    vaddr_t interp_base = 0;
     vaddr_t user_sp = 0;
     vaddr_t brk = 0;
 };
@@ -19,6 +21,9 @@ struct LoadResult {
 // 仅成功时可使用返回字段。映射失败可能已提交部分 VMA，调用者必须丢弃整个新地址空间。
 // 两遍扫描程序头，额外空间固定。映射成本随段占用的页数增长，不能在中断上下文调用。
 [[nodiscard]] LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size);
+// 按给定 load_bias 装载 ET_EXEC/ET_DYN。map_stack 为假时由同一地址空间的另一个模块负责。
+[[nodiscard]] LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vaddr_t load_bias,
+                                     bool map_stack);
 
 // Linux 静态程序使用一页只读可执行的信号返回代码，和用户栈之间仍保留保护页。
 constexpr vaddr_t MINIOS_PROC_ELF_SIGRETURN_PAGE =

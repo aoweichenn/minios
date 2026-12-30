@@ -1,7 +1,9 @@
 #pragma once
+#include <abi/limits.hpp>
 #include <sched/task.hpp>
 
 namespace sched {
+constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
 constexpr u32 MINIOS_SCHED_JOB_INIT_PID = 1;
 constexpr u64 MINIOS_SCHED_JOB_SETPGID_NUMBER = 154;
 constexpr u64 MINIOS_SCHED_JOB_GETPGID_NUMBER = 155;
@@ -12,6 +14,17 @@ constexpr u32 MINIOS_SCHED_SIGNAL_KILL_NUMBER = 9;
 constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr u32 MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER = 18;
 constexpr u32 MINIOS_SCHED_SIGNAL_STOP_NUMBER = 19;
+constexpr u32 MINIOS_SCHED_SIGNAL_TSTP_NUMBER = 20;
+constexpr u32 MINIOS_SCHED_SIGNAL_TTOU_NUMBER = 22;
+constexpr u32 MINIOS_SCHED_SIGNAL_URG_NUMBER = 23;
+constexpr u32 MINIOS_SCHED_SIGNAL_WINCH_NUMBER = 28;
+constexpr u32 MINIOS_SCHED_SIGNAL_TTYIN_NUMBER = 21;
+constexpr u32 MINIOS_SCHED_SIGNAL_HANGUP_NUMBER = 1;
+constexpr u32 MINIOS_SCHED_SIGNAL_REALTIME_FIRST = 32;
+constexpr i32 MINIOS_SCHED_SIGNAL_USER_CODE = 0;
+constexpr i32 MINIOS_SCHED_SIGNAL_TKILL_CODE = -6;
+constexpr i32 MINIOS_SCHED_SIGNAL_QUEUE_CODE = -1;
+constexpr usize MINIOS_SCHED_SIGNAL_QUEUE_LIMIT = 64;
 constexpr u64 MINIOS_SCHED_SIGNAL_IGNORE_HANDLER = 1;
 constexpr u64 MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG = 1;
 constexpr u64 MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG = 2;
@@ -24,10 +37,23 @@ constexpr u64 signal_bit(u32 number) {
 constexpr u64 MINIOS_SCHED_SIGNAL_FIXED_MASK =
     signal_bit(MINIOS_SCHED_SIGNAL_KILL_NUMBER) | signal_bit(MINIOS_SCHED_SIGNAL_STOP_NUMBER);
 
+struct SignalRecord {
+    u32 number = 0;
+    i32 code = 0;
+    u32 sender_pid = 0;
+    u32 sender_uid = 0;
+    u64 value = 0;
+};
+struct SignalQueue {
+    SignalRecord records[MINIOS_SCHED_SIGNAL_QUEUE_LIMIT]{};
+    usize count = 0;
+};
+
 struct ThreadSignals {
     lib::Atomic<u64> signal_mask{0};
     lib::Atomic<u64> thread_pending{0};
     u32 thread_senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+    SignalQueue thread_queue;
     struct SignalReturn {
         bool suspended = false;
         u64 saved_mask = 0;
@@ -47,6 +73,9 @@ struct Delivery {
     SignalAction action{};
     u32 number = 0;
     u32 sender = 0;
+    u32 sender_uid = 0;
+    i32 code = 0;
+    u64 value = 0;
     bool directed = false;
 };
 
@@ -74,6 +103,15 @@ struct Process {
     SignalAction actions[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
     lib::Atomic<u64> pending{0};
     u32 senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+    SignalQueue queue;
+    u32 uid = 0;
+    u32 euid = 0;
+    u32 suid = 0;
+    u32 gid = 0;
+    u32 egid = 0;
+    u32 sgid = 0;
+    u32 umask = MINIOS_PROC_CRED_UMASK_DEFAULT;
+    char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
 };
 
 struct WaitOptions {
@@ -92,6 +130,7 @@ void finish_exec();
 // 进程组和信号只在同一 PID 命名空间生效。查找至多线性扫描任务表，返回负 errno 表示失败。
 [[nodiscard]] i64 group_operation(u64 operation, i32 pid, i32 pgid);
 [[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
+[[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
 // 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。
 [[nodiscard]] bool take_signal(u64 wanted, Delivery& out);
 [[nodiscard]] bool next_signal(Delivery& out);

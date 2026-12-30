@@ -2,6 +2,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/timer.hpp>
+#include <fs/page_cache.hpp>
 #include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -249,6 +250,8 @@ struct CoreSegment {
     vaddr_t dump_end = 0;
     u32 flags = 0;
     u64 file_offset = 0;
+    fs::Inode* inode = nullptr;
+    u64 page_offset = 0;
 };
 
 bool signal_has_core_dump(u32 number) {
@@ -784,7 +787,8 @@ usize collect_segments(mm::MmStruct& mm, u64 filter, CoreSegment* segments, usiz
         if (!vma_matches_filter(mm, *area, filter)) {
             continue;
         }
-        const auto dump_end = last_present_page_end(mm, *area);
+        auto* const inode = (area->flags & mm::MINIOS_MM_VMA_FILE_MASK) ? area->vm_inode.get() : nullptr;
+        const auto dump_end = inode ? area->end : last_present_page_end(mm, *area);
         if (dump_end <= area->start) {
             continue;
         }
@@ -793,6 +797,8 @@ usize collect_segments(mm::MmStruct& mm, u64 filter, CoreSegment* segments, usiz
         segments[count].dump_end = dump_end;
         segments[count].flags = area->flags;
         segments[count].file_offset = 0;
+        segments[count].inode = inode;
+        segments[count].page_offset = inode ? area->vm_pgoff : 0;
         ++count;
     }
     return count;
@@ -906,14 +912,42 @@ void build_elf_headers(u8* buffer, usize note_offset, usize note_len, const Core
     }
 }
 
+bool read_file_page(const CoreSegment& segment, vaddr_t va, u8* page_buffer) {
+    if (!segment.inode || !segment.inode->size) {
+        return false;
+    }
+    const auto page_delta = (va - segment.start) / MINIOS_PROC_COREDUMP_PAGE_BYTES;
+    if (segment.page_offset > ~0ULL - page_delta) {
+        return false;
+    }
+    const auto page_index = segment.page_offset + page_delta;
+    const auto last_page = (segment.inode->size - 1) / MINIOS_PROC_COREDUMP_PAGE_BYTES;
+    if (page_index > last_page) {
+        return false;
+    }
+    sync::IrqLockGuard io(segment.inode->io_lock);
+    auto* const page = fs::page_cache::get_page(segment.inode, page_index);
+    if (!page) {
+        return false;
+    }
+    memcpy(page_buffer, arch::direct_ptr<const u8>(page->data_pa), MINIOS_PROC_COREDUMP_PAGE_BYTES);
+    fs::page_cache::release_page(page);
+    return true;
+}
+
 bool write_segment(fs::File* file, mm::MmStruct& mm, const CoreSegment& segment, u8* page_buffer) {
     for (auto va = segment.start; va < segment.dump_end; va += MINIOS_PROC_COREDUMP_PAGE_BYTES) {
+        bool present = false;
         {
             paddr_t pa = 0;
             sync::IrqLockGuard guard(mm.lock);
             if (mm::sv39::translate(mm.page_table, va, pa)) {
                 memcpy(page_buffer, arch::direct_ptr<const u8>(pa), MINIOS_PROC_COREDUMP_PAGE_BYTES);
-            } else {
+                present = true;
+            }
+        }
+        if (!present) {
+            if (!read_file_page(segment, va, page_buffer)) {
                 memset(page_buffer, 0, MINIOS_PROC_COREDUMP_PAGE_BYTES);
             }
         }

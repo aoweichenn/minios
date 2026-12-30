@@ -2910,7 +2910,8 @@ constexpr char MINIOS_LAB_FS_CORE_PIPE_DONE_PATH[] = "/tmp/abi/core-pipe-done";
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_POLL_NS = 1000000;
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_WAIT_ITERATIONS = 2000;
 constexpr int32_t MINIOS_LAB_FS_CORE_PIPE_ARG_COUNT = 6;
-constexpr uint64_t MINIOS_LAB_FS_CORE_NT_FILE_BYTES = 8192;
+constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_PAGES = 3;
+constexpr uint64_t MINIOS_LAB_FS_CORE_NT_FILE_BYTES = static_cast<uint64_t>(MINIOS_LAB_FS_CORE_NT_FILE_PAGES) * 4096ULL;
 constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_MAX_ENTRIES = 64;
 constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_HEADER_BYTES = 16;
 constexpr uint32_t MINIOS_LAB_FS_CORE_NT_FILE_ENTRY_BYTES = 24;
@@ -2972,6 +2973,84 @@ bool read_file_at(int fd, uint64_t offset, void* buffer, size_t size) {
         done += static_cast<size_t>(count);
     }
     return true;
+}
+
+uint8_t lab_core_file_byte(uint32_t page, uint32_t offset) {
+    return static_cast<uint8_t>((page * 53U + offset * 17U + 0x5AU) & 0xFFU);
+}
+
+bool write_core_file_pattern(const char* path) {
+    const auto fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    uint8_t buffer[256]{};
+    for (uint32_t page = 0; page < MINIOS_LAB_FS_CORE_NT_FILE_PAGES; ++page) {
+        for (uint32_t chunk = 0; chunk < 4096U; chunk += sizeof(buffer)) {
+            for (size_t i = 0; i < sizeof(buffer); ++i) {
+                buffer[i] = lab_core_file_byte(page, chunk + static_cast<uint32_t>(i));
+            }
+            size_t written = 0;
+            while (written < sizeof(buffer)) {
+                const auto count = write(fd, buffer + written, sizeof(buffer) - written);
+                if (count <= 0) {
+                    close(fd);
+                    return false;
+                }
+                written += static_cast<size_t>(count);
+            }
+        }
+    }
+    close(fd);
+    return true;
+}
+
+bool verify_core_file_mapping_data(const char* path, uint64_t mapping_address) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    LabCoreElfHeader header{};
+    if (!read_file_at(fd, 0, &header, sizeof(header)) || header.phoff != sizeof(header)) {
+        close(fd);
+        return false;
+    }
+    for (uint16_t i = 0; i < header.phnum; ++i) {
+        LabCorePhdr phdr{};
+        if (!read_file_at(fd, header.phoff + static_cast<uint64_t>(i) * sizeof(phdr), &phdr, sizeof(phdr))) {
+            close(fd);
+            return false;
+        }
+        if (phdr.type != MINIOS_LAB_FS_ELF_PT_LOAD) {
+            continue;
+        }
+        if (mapping_address < phdr.vaddr ||
+            mapping_address + MINIOS_LAB_FS_CORE_NT_FILE_BYTES > phdr.vaddr + phdr.filesz) {
+            continue;
+        }
+        const auto base = phdr.offset + (mapping_address - phdr.vaddr);
+        uint8_t buffer[256]{};
+        bool matches = true;
+        for (uint32_t page = 0; page < MINIOS_LAB_FS_CORE_NT_FILE_PAGES && matches; ++page) {
+            for (uint32_t chunk = 0; chunk < 4096U && matches; chunk += sizeof(buffer)) {
+                const auto offset = base + static_cast<uint64_t>(page) * 4096ULL + chunk;
+                if (!read_file_at(fd, offset, buffer, sizeof(buffer))) {
+                    matches = false;
+                    break;
+                }
+                for (size_t j = 0; j < sizeof(buffer); ++j) {
+                    if (buffer[j] != lab_core_file_byte(page, chunk + static_cast<uint32_t>(j))) {
+                        matches = false;
+                        break;
+                    }
+                }
+            }
+        }
+        close(fd);
+        return matches;
+    }
+    close(fd);
+    return false;
 }
 
 int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_marker, int32_t expected_signal,
@@ -3251,6 +3330,34 @@ void* lab_coredump_worker(void* raw) {
     return nullptr;
 }
 
+void procinfo_coredump_file_mapping_child(int ready_fd, int go_fd) {
+    if (prctl(PR_SET_NAME, "corechild", 0, 0, 0) != 0) {
+        _exit(1);
+    }
+    if (!write_text_to_path("/proc/self/coredump_filter", "0x37\n")) {
+        _exit(2);
+    }
+    const auto mapping_fd = open(MINIOS_LAB_FS_CORE_NT_FILE_PATH, O_RDONLY);
+    if (mapping_fd < 0) {
+        _exit(3);
+    }
+    const auto* const mapping = mmap(nullptr, MINIOS_LAB_FS_CORE_NT_FILE_BYTES, PROT_READ, MAP_PRIVATE, mapping_fd, 0);
+    close(mapping_fd);
+    if (mapping == MAP_FAILED) {
+        _exit(4);
+    }
+    const auto address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mapping));
+    if (write(ready_fd, &address, sizeof(address)) != static_cast<ssize_t>(sizeof(address))) {
+        _exit(5);
+    }
+    char go = 0;
+    if (read(go_fd, &go, 1) != 1) {
+        _exit(6);
+    }
+    *reinterpret_cast<volatile int*>(0) = 1;
+    _exit(7);
+}
+
 void procinfo_coredump_child(int ready_fd, int filter_zero, int not_dumpable, int abort_self, int multithread) {
     if (prctl(PR_SET_NAME, "corechild", 0, 0, 0) != 0) {
         _exit(1);
@@ -3358,6 +3465,10 @@ int32_t procinfo_coredump() {
         return 31;
     }
     close(mapping_file);
+    if (!write_core_file_pattern(MINIOS_LAB_FS_CORE_NT_FILE_PATH)) {
+        unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
+        return 32;
+    }
     int32_t result = 0;
     for (int32_t scenario = 0; scenario < 4 && result == 0; ++scenario) {
         const auto filter_zero = scenario == MINIOS_LAB_FS_CORE_FILTER_ZERO ? 1 : 0;
@@ -3428,6 +3539,71 @@ int32_t procinfo_coredump() {
                 break;
             }
             unlink(core_path);
+        }
+    }
+    if (!result) {
+        int ready_pipe[2]{};
+        int go_pipe[2]{};
+        if (pipe(ready_pipe) != 0 || pipe(go_pipe) != 0) {
+            result = 33;
+        } else {
+            const auto file_child = fork();
+            if (file_child < 0) {
+                close(ready_pipe[0]);
+                close(ready_pipe[1]);
+                close(go_pipe[0]);
+                close(go_pipe[1]);
+                result = 34;
+            } else if (!file_child) {
+                close(ready_pipe[0]);
+                close(go_pipe[1]);
+                procinfo_coredump_file_mapping_child(ready_pipe[1], go_pipe[0]);
+            } else {
+                close(ready_pipe[1]);
+                close(go_pipe[0]);
+                uint64_t mapping_address = 0;
+                size_t address_got = 0;
+                while (address_got < sizeof(mapping_address)) {
+                    const auto count = read(ready_pipe[0], reinterpret_cast<char*>(&mapping_address) + address_got,
+                                            sizeof(mapping_address) - address_got);
+                    if (count <= 0) {
+                        break;
+                    }
+                    address_got += static_cast<size_t>(count);
+                }
+                close(ready_pipe[0]);
+                const char go = 'g';
+                if (write(go_pipe[1], &go, 1) != 1) {
+                    result = 35;
+                }
+                close(go_pipe[1]);
+                if (result == 0) {
+                    if (address_got != sizeof(mapping_address)) {
+                        result = 36;
+                    } else {
+                        int32_t file_status = 0;
+                        if (waitpid(file_child, &file_status, 0) != file_child) {
+                            result = 37;
+                        } else if (!WIFSIGNALED(file_status) || WTERMSIG(file_status) != SIGSEGV) {
+                            result = 38;
+                        } else {
+                            char core_path[128]{};
+                            if (!format_core_path(core_path, sizeof(core_path), static_cast<uint32_t>(file_child),
+                                                  11)) {
+                                result = 39;
+                            } else {
+                                const auto verified = verify_core_file(core_path, 0, false, SIGSEGV, false);
+                                if (verified) {
+                                    result = 120 + verified;
+                                } else if (!verify_core_file_mapping_data(core_path, mapping_address)) {
+                                    result = 40;
+                                }
+                                unlink(core_path);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if (result == 0) {

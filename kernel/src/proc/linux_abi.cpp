@@ -183,10 +183,30 @@ constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_CLONE3_NUMBER = 435;
 constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_MIN_BYTES = 64;
+constexpr usize MINIOS_PROC_LINUX_CLONE_STACK_ALIGNMENT = sizeof(u64);
 constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_BYTES = 88;
 constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_MAX_BYTES = 4096;
 constexpr u64 MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK =
     MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_VM_FLAG = 0x00000100ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_FS_FLAG = 0x00000200ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_FILES_FLAG = 0x00000400ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG = 0x00000800ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_THREAD_FLAG = 0x00010000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG = 0x00040000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_SETTLS_FLAG = 0x00080000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG = 0x00100000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_CLEARTID_FLAG = 0x00200000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_DETACHED_FLAG = 0x00400000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG = 0x01000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK =
+    MINIOS_PROC_LINUX_CLONE_VM_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG | MINIOS_PROC_LINUX_CLONE_FILES_FLAG |
+    MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_THREAD_FLAG;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK =
+    MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK | MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG |
+    MINIOS_PROC_LINUX_CLONE_DETACHED_FLAG | MINIOS_PROC_LINUX_CLONE_SETTLS_FLAG |
+    MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG | MINIOS_PROC_LINUX_CLONE_CHILD_CLEARTID_FLAG |
+    MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG;
 
 struct Clone3Arguments {
     u64 flags;
@@ -2889,6 +2909,56 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
     return 0;
 }
 
+i64 clone3_thread_call(const arch::trap::TrapFrame& frame, const Clone3Arguments& args) {
+    const auto flags = args.flags;
+    if ((flags & ~MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK) != MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (args.exit_signal != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!args.stack || !args.stack_size) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto stack_top = args.stack + args.stack_size;
+    if (stack_top <= args.stack) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (stack_top % MINIOS_PROC_LINUX_CLONE_STACK_ALIGNMENT != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!syscall::prepare_user_write(stack_top - 1, 1)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    const auto parent = (flags & MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG) != 0 ? args.parent_tid : 0;
+    const auto child_set = (flags & MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG) != 0 ? args.child_tid : 0;
+    const auto child_clear = (flags & MINIOS_PROC_LINUX_CLONE_CHILD_CLEARTID_FLAG) != 0 ? args.child_tid : 0;
+    const vaddr_t tid_addresses[] = {parent, child_set, child_clear};
+    for (const auto address : tid_addresses) {
+        if (!address) {
+            continue;
+        }
+        if (address % alignof(u32) != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!syscall::prepare_user_write(address, sizeof(u32))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    const sched::ThreadStart start{
+        .stack = stack_top,
+        .tls = (flags & MINIOS_PROC_LINUX_CLONE_SETTLS_FLAG) != 0 ? args.tls
+                                                                  : frame.regs[arch::MINIOS_ARCH_ECALL_TLS_REGISTER],
+        .parent_tid = parent,
+        .child_tid = child_set,
+        .clear_tid = child_clear,
+    };
+    return sched::spawn_user_thread(frame, start);
+}
+
 i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address, u64 size) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -2906,6 +2976,18 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     }
     if (args.exit_signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto namespace_flags = args.flags & MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
+    const auto allowed_thread = args.flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
+    const auto has_thread = allowed_thread != 0;
+    if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK)) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (has_thread) {
+        if (namespace_flags != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return clone3_thread_call(frame, args);
     }
     if ((args.flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

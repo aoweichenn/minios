@@ -26,6 +26,21 @@
 
 #include <linux-lab/fs.hpp>
 
+extern "C" long lab_riscv_clone3(const void* args, uint64_t size);
+asm(R"(
+.text
+.globl lab_riscv_clone3
+.type lab_riscv_clone3,@function
+lab_riscv_clone3:
+    li a7, 435
+    ecall
+    bnez a0, 1f
+    call lab_clone3_thread_child_main
+1:
+    ret
+.size lab_riscv_clone3, .-lab_riscv_clone3
+)");
+
 namespace fs_tests {
 namespace {
 constexpr int32_t MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST = 0x41555856;
@@ -7327,6 +7342,19 @@ constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIZE = 63;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_BAD_SIGNAL = 65;
 constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_FORK_CODE = 42;
 constexpr char MINIOS_LAB_FS_USERNS_CLONE3_HOSTNAME[] = "clone3-time";
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM = 0x00000100UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS = 0x00000200UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES = 0x00000400UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND = 0x00000800UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_THREAD = 0x00010000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SYSVSEM = 0x00040000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SETTLS = 0x00080000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PARENT_SETTID = 0x00100000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CHILD_CLEARTID = 0x00200000UL;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CHILD_SETTID = 0x01000000UL;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE = 0x123456789ABCDEF0ULL;
+constexpr size_t MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES = 65536;
+constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS = 1000000;
 constexpr char MINIOS_LAB_FS_CGROUP_MOUNT[] = "/tmp/abi/cgroup-mount";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_MOUNT[] = "/tmp/abi/cgroup-ns-mount";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PROCS[] = "/tmp/abi/cgroup-mount/cgroup.procs";
@@ -11470,6 +11498,127 @@ int32_t run_net_namespace_setns() {
     return 0;
 }
 
+volatile uint64_t g_lab_clone3_expected_tls = 0;
+volatile uint32_t g_lab_clone3_parent_pid = 0;
+volatile uint32_t g_lab_clone3_parent_tid = 0;
+volatile uint32_t* g_lab_clone3_child_tid = nullptr;
+volatile int32_t g_lab_clone3_stage = 0;
+volatile int32_t g_lab_clone3_go = 0;
+volatile int32_t g_lab_clone3_result = 0;
+
+long lab_raw_noarg_syscall(long number) {
+    register long a7 asm("a7") = number;
+    register long a0 asm("a0") = 0;
+    asm volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+    return a0;
+}
+
+[[noreturn]] void lab_raw_exit(long code) {
+    register long a7 asm("a7") = SYS_exit;
+    register long a0 asm("a0") = code;
+    asm volatile("ecall" : : "r"(a0), "r"(a7) : "memory");
+    __builtin_unreachable();
+}
+
+extern "C" [[noreturn]] void lab_clone3_thread_child_main() {
+    uint64_t tls = 0;
+    asm volatile("mv %0, tp" : "=r"(tls));
+    int32_t result = 0;
+    if (tls != g_lab_clone3_expected_tls) {
+        result |= 1;
+    }
+    const auto pid = static_cast<uint32_t>(lab_raw_noarg_syscall(SYS_getpid));
+    const auto tid = static_cast<uint32_t>(lab_raw_noarg_syscall(SYS_gettid));
+    if (pid != g_lab_clone3_parent_pid) {
+        result |= 2;
+    }
+    if (tid == g_lab_clone3_parent_tid) {
+        result |= 4;
+    }
+    if (!g_lab_clone3_child_tid) {
+        result |= 8;
+    } else if (*g_lab_clone3_child_tid != tid) {
+        result |= 8;
+    }
+    g_lab_clone3_result = result;
+    g_lab_clone3_stage = 1;
+    while (!g_lab_clone3_go) {
+        asm volatile("" ::: "memory");
+    }
+    lab_raw_exit(result);
+}
+
+int32_t run_clone3_thread_checks() {
+    auto* const stack = mmap(nullptr, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) {
+        return 1;
+    }
+    volatile uint32_t parent_tid = 0xFFFFFFFFU;
+    volatile uint32_t child_tid = 0xFFFFFFFFU;
+    g_lab_clone3_expected_tls = MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE;
+    g_lab_clone3_parent_pid = static_cast<uint32_t>(getpid());
+    g_lab_clone3_parent_tid = static_cast<uint32_t>(syscall(SYS_gettid));
+    g_lab_clone3_child_tid = &child_tid;
+    g_lab_clone3_stage = 0;
+    g_lab_clone3_go = 0;
+    g_lab_clone3_result = 0;
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS |
+                 MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND |
+                 MINIOS_LAB_FS_USERNS_CLONE3_CLONE_THREAD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SYSVSEM |
+                 MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SETTLS | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PARENT_SETTID |
+                 MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CHILD_SETTID | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CHILD_CLEARTID;
+    args.exit_signal = 0;
+    args.stack = reinterpret_cast<uint64_t>(stack);
+    args.stack_size = MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES;
+    args.tls = MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE;
+    args.parent_tid = reinterpret_cast<uint64_t>(&parent_tid);
+    args.child_tid = reinterpret_cast<uint64_t>(&child_tid);
+    const auto child = lab_riscv_clone3(&args, sizeof(args));
+    if (child < 0) {
+        (void)munmap(stack, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES);
+        return 2;
+    }
+    int32_t result = 0;
+    if (parent_tid != static_cast<uint32_t>(child)) {
+        result = 3;
+    }
+    if (!result) {
+        for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
+            if (g_lab_clone3_stage == 1) {
+                break;
+            }
+            sched_yield();
+        }
+        if (g_lab_clone3_stage != 1) {
+            result = 5;
+        } else if (child_tid != static_cast<uint32_t>(child)) {
+            result = 4;
+        } else if (g_lab_clone3_result != 0) {
+            result = 20 + g_lab_clone3_result;
+        }
+    }
+    if (!result) {
+        g_lab_clone3_go = 1;
+        asm volatile("" ::: "memory");
+        for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
+            if (child_tid == 0) {
+                break;
+            }
+            sched_yield();
+        }
+        if (child_tid != 0) {
+            result = 6;
+        } else if (g_lab_clone3_result != 0) {
+            result = 20 + g_lab_clone3_result;
+        }
+    }
+    g_lab_clone3_go = 1;
+    (void)munmap(stack, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES);
+    return result;
+}
+
 int32_t clone3_time_plain_child() {
     char current[64]{};
     char children[64]{};
@@ -11689,6 +11838,10 @@ int32_t run_clone3_time_namespace() {
     }
     if (strcmp(after_time, root_time) != 0) {
         return 23;
+    }
+    const auto thread_result = run_clone3_thread_checks();
+    if (thread_result != 0) {
+        return 300 + thread_result;
     }
     return 0;
 }

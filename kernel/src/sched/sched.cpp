@@ -285,13 +285,15 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         task->ptrace_step_syscall = false;
         task->ptrace_pending_stop = 0;
         const auto was_stopped = task->ptrace_stopped;
+        const auto was_listening = task->ptrace_listening;
         task->ptrace_stopped = false;
+        task->ptrace_listening = false;
         task->ptrace_stop_reported = false;
         task->ptrace_event = 0;
         task->ptrace_stop_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
         task->ptrace_frame = nullptr;
         task->ptrace_siginfo_valid = false;
-        if (was_stopped) {
+        if (was_stopped || was_listening) {
             task->ptrace_resume_signal =
                 task->ptrace_pending_signal_valid ? static_cast<u32>(task->ptrace_signal_info.number) : 0;
             if (task->process) {

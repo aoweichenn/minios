@@ -198,6 +198,7 @@ struct Task {
     u32 ptrace_resume_signal = 0;
     bool ptrace_pending_signal_valid = false;
     bool ptrace_siginfo_valid = false;
+    bool ptrace_listening = false;
     SignalInfo ptrace_signal_info{};
     u32 ptrace_busy = 0;
     bool ptrace_worker_zombie = false;

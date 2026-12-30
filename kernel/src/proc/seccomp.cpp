@@ -1,6 +1,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <proc/seccomp.hpp>
+#include <sched/task.hpp>
 #include <sync/spinlock.hpp>
 
 namespace proc::seccomp {
@@ -510,6 +511,33 @@ void snapshot_status(const ThreadState& state, u32& mode, u32& filter_count) {
     sync::IrqLockGuard guard(g_state_lock);
     mode = state.mode;
     filter_count = state.filter_count;
+}
+
+Filter* get_filter_for_ptrace(const sched::Task& target, u64 filter_off, i64& error) {
+    error = 0;
+    sync::IrqLockGuard guard(g_state_lock);
+    if (target.seccomp.mode != MINIOS_PROC_SECCOMP_MODE_FILTER) {
+        error = MINIOS_PROC_SECCOMP_EINVAL_CODE;
+        return nullptr;
+    }
+    usize count = 0;
+    for (auto* cursor = target.seccomp.filter; cursor; cursor = cursor->next) {
+        ++count;
+    }
+    if (filter_off >= static_cast<u64>(count)) {
+        error = MINIOS_PROC_SECCOMP_ENOENT_CODE;
+        return nullptr;
+    }
+    auto* filter = target.seccomp.filter;
+    for (u64 i = 0; i < filter_off; ++i) {
+        filter = filter->next;
+    }
+    if (!filter) {
+        error = MINIOS_PROC_SECCOMP_ENOENT_CODE;
+        return nullptr;
+    }
+    get(filter);
+    return filter;
 }
 
 namespace {

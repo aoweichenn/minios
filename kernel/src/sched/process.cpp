@@ -1196,6 +1196,91 @@ i64 ptrace_set_sigmask(Task& caller, i32 pid, u64 mask) {
     return 0;
 }
 
+i64 ptrace_get_syscall_info(Task& caller, i32 pid, proc::ptrace::SyscallInfo& info, usize& actual_size) {
+    detail::Registry registry;
+    auto* const target = find_ptrace_target_locked(registry.tasks(), caller, pid);
+    if (!target) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (target->ptrace_tracer != caller.process) {
+        return target->ptrace_tracer ? MINIOS_SCHED_PTRACE_EPERM_CODE : MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (!target->ptrace_stopped || target->ptrace_busy) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (!target->ptrace_frame) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    const auto& frame = *target->ptrace_frame;
+    info = {};
+    info.arch = proc::ptrace::MINIOS_PROC_PTRACE_AUDIT_ARCH_RISCV64;
+    info.instruction_pointer = frame.sepc;
+    info.stack_pointer = frame.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER];
+    actual_size = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_NONE_BYTES;
+    if (!target->ptrace_siginfo_valid) {
+        return 0;
+    }
+    const auto code = target->ptrace_signal_info.code;
+    const auto syscall_code = static_cast<i32>(MINIOS_SCHED_SIGNAL_TRAP_NUMBER) |
+                              static_cast<i32>(proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_STOP_CODE);
+    if (code == syscall_code) {
+        if (target->ptrace_message == proc::ptrace::MINIOS_PROC_PTRACE_EVENTMSG_SYSCALL_ENTRY) {
+            info.op = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_ENTRY;
+            info.entry.nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
+            info.entry.args[0] = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
+            info.entry.args[1] = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
+            info.entry.args[2] = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
+            info.entry.args[3] = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
+            info.entry.args[4] = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
+            info.entry.args[5] = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
+            actual_size = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_ENTRY_BYTES;
+            return 0;
+        }
+        if (target->ptrace_message == proc::ptrace::MINIOS_PROC_PTRACE_EVENTMSG_SYSCALL_EXIT) {
+            info.op = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_EXIT;
+            const auto value = static_cast<i64>(frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT]);
+            info.exit.rval = value;
+            const auto error = static_cast<u64>(value) >= (0ULL - proc::ptrace::MINIOS_PROC_PTRACE_MAX_ERRNO);
+            info.exit.is_error = error ? 1 : 0;
+            actual_size = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_EXIT_BYTES;
+            return 0;
+        }
+    }
+    const auto seccomp_code = static_cast<i32>(MINIOS_SCHED_SIGNAL_TRAP_NUMBER) |
+                              static_cast<i32>(proc::ptrace::MINIOS_PROC_PTRACE_EVENT_SECCOMP << 8);
+    if (code == seccomp_code) {
+        info.op = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_SECCOMP;
+        info.seccomp.nr = frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER];
+        info.seccomp.args[0] = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
+        info.seccomp.args[1] = frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT];
+        info.seccomp.args[2] = frame.regs[arch::MINIOS_ARCH_ECALL_THIRD_ARGUMENT];
+        info.seccomp.args[3] = frame.regs[arch::MINIOS_ARCH_ECALL_FOURTH_ARGUMENT];
+        info.seccomp.args[4] = frame.regs[arch::MINIOS_ARCH_ECALL_FIFTH_ARGUMENT];
+        info.seccomp.args[5] = frame.regs[arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT];
+        info.seccomp.ret_data = static_cast<u32>(target->ptrace_message);
+        actual_size = proc::ptrace::MINIOS_PROC_PTRACE_SYSCALL_INFO_SECCOMP_BYTES;
+    }
+    return 0;
+}
+
+i64 ptrace_get_seccomp_filter(Task& caller, i32 pid, u64 filter_off, proc::seccomp::Filter*& filter) {
+    filter = nullptr;
+    detail::Registry registry;
+    auto* const target = find_ptrace_target_locked(registry.tasks(), caller, pid);
+    if (!target) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (target->ptrace_tracer != caller.process) {
+        return target->ptrace_tracer ? MINIOS_SCHED_PTRACE_EPERM_CODE : MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (!target->ptrace_stopped || target->ptrace_busy) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    i64 error = 0;
+    filter = proc::seccomp::get_filter_for_ptrace(*target, filter_off, error);
+    return filter ? 0 : error;
+}
+
 i64 ptrace_get_regs(Task& caller, i32 pid, u64* regs) {
     if (!regs) {
         return MINIOS_SCHED_PTRACE_EINVAL_CODE;
@@ -1362,6 +1447,7 @@ i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address) {
     target->ptrace_step_syscall = false;
     target->ptrace_pending_signal_valid = false;
     target->ptrace_siginfo_valid = false;
+    target->ptrace_listening = false;
     target->ptrace_resume_signal = 0;
     if (seize) {
         target->ptrace_pending_stop = 0;
@@ -1443,6 +1529,7 @@ i64 ptrace_detach(Task& caller, i32 pid, u32 signal) {
         target->ptrace_message = 0;
         target->ptrace_frame = nullptr;
         target->ptrace_siginfo_valid = false;
+        target->ptrace_listening = false;
         if (target->process) {
             detail::notify_change_locked(*target->process);
         }
@@ -1470,6 +1557,62 @@ i64 ptrace_interrupt(Task& caller, i32 pid) {
     }
     target->ptrace_pending_stop = MINIOS_SCHED_PTRACE_PENDING_INTERRUPT;
     target->interrupted.store(true);
+    wake_up_task(target);
+    if (target->ptrace_listening && target->process) {
+        detail::notify_change_locked(*target->process);
+    }
+    return 0;
+}
+
+i64 ptrace_listen(Task& caller, i32 pid) {
+    if (!caller.process) {
+        return MINIOS_SCHED_PTRACE_EINVAL_CODE;
+    }
+    detail::Registry registry;
+    auto* const target = find_ptrace_target_locked(registry.tasks(), caller, pid);
+    if (!target) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (target->ptrace_tracer != caller.process) {
+        return target->ptrace_tracer ? MINIOS_SCHED_PTRACE_EPERM_CODE : MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (!target->ptrace_stopped || target->ptrace_busy) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (!target->ptrace_seized || !target->ptrace_siginfo_valid) {
+        return MINIOS_SCHED_PTRACE_EIO_CODE;
+    }
+    if ((target->ptrace_signal_info.code >> 8) != static_cast<i32>(proc::ptrace::MINIOS_PROC_PTRACE_EVENT_STOP)) {
+        return MINIOS_SCHED_PTRACE_EIO_CODE;
+    }
+    target->ptrace_listening = true;
+    target->ptrace_stopped = false;
+    target->ptrace_stop_reported = false;
+    target->ptrace_siginfo_valid = false;
+    target->ptrace_frame = nullptr;
+    if (target->process) {
+        detail::notify_change_locked(*target->process);
+    }
+    return 0;
+}
+
+i64 ptrace_kill(Task& caller, i32 pid) {
+    if (!caller.process) {
+        return MINIOS_SCHED_PTRACE_EINVAL_CODE;
+    }
+    detail::Registry registry;
+    auto* const target = find_ptrace_target_locked(registry.tasks(), caller, pid);
+    if (!target) {
+        return MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    if (target->ptrace_tracer != caller.process) {
+        return target->ptrace_tracer ? MINIOS_SCHED_PTRACE_EPERM_CODE : MINIOS_SCHED_PTRACE_ESRCH_CODE;
+    }
+    target->io_canceled.store(true);
+    target->group_leader().group_exit.store(-static_cast<i32>(MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+    if (target->process) {
+        detail::notify_change_locked(*target->process);
+    }
     wake_up_task(target);
     return 0;
 }
@@ -1585,6 +1728,7 @@ i64 ptrace_resume(Task& caller, i32 pid, u32 signal, u32 mode) {
         target->ptrace_message = 0;
         target->ptrace_frame = nullptr;
         target->ptrace_siginfo_valid = false;
+        target->ptrace_listening = false;
         if (target->process) {
             detail::notify_change_locked(*target->process);
         }
@@ -1890,6 +2034,30 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             const auto keep = ptrace_stop_task(task, *frame, stop_signal, event, 0);
             if (!keep || task.io_canceled.load()) {
                 return false;
+            }
+            if (task.ptrace_listening) {
+                while (task.ptrace_listening) {
+                    if (task.ptrace_pending_stop != 0) {
+                        break;
+                    }
+                    if (task.io_canceled.load()) {
+                        return false;
+                    }
+                    sleep_until(p.changes, [&]() {
+                        if (!task.ptrace_listening) {
+                            return true;
+                        }
+                        if (task.ptrace_pending_stop != 0) {
+                            return true;
+                        }
+                        return task.io_canceled.load();
+                    });
+                }
+                if (task.io_canceled.load()) {
+                    return false;
+                }
+                task.ptrace_listening = false;
+                continue;
             }
             if (task.ptrace_resume_signal) {
                 const auto injected = task.ptrace_resume_signal;

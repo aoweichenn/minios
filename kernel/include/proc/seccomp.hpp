@@ -34,6 +34,7 @@ constexpr u64 MINIOS_PROC_SECCOMP_STRICT_WRITE_NUMBER = 64;
 constexpr u64 MINIOS_PROC_SECCOMP_STRICT_EXIT_NUMBER = 93;
 constexpr u64 MINIOS_PROC_SECCOMP_STRICT_SIGRETURN_NUMBER = 139;
 constexpr i64 MINIOS_PROC_SECCOMP_ENOMEM_CODE = -12;
+constexpr i64 MINIOS_PROC_SECCOMP_ENOENT_CODE = -2;
 constexpr i64 MINIOS_PROC_SECCOMP_EINVAL_CODE = -22;
 constexpr u64 MINIOS_PROC_SECCOMP_FILTER_FLAG_TSYNC = 1ULL << 0;
 constexpr u64 MINIOS_PROC_SECCOMP_FILTER_FLAG_LOG = 1ULL << 1;
@@ -164,6 +165,8 @@ void get(Filter* filter);
 void put(Filter* filter);
 // 评估当前线程的严格模式或过滤链。过滤链从最新到最旧依次执行，取约束最严的动作。
 Decision evaluate(u32 mode, Filter* filter, const SeccompData& data);
+// 按 Linux 过滤器顺序（0 为最新）取得带引用的 Filter；失败返回空并写入负 errno。
+Filter* get_filter_for_ptrace(const sched::Task& target, u64 filter_off, i64& error);
 Notify* notify_create();
 void notify_destroy(Notify* notify);
 void notify_close(Notify* notify);

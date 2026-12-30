@@ -1,5 +1,6 @@
 #pragma once
 #include <abi/limits.hpp>
+#include <proc/ptrace.hpp>
 #include <sched/task.hpp>
 
 namespace proc::userns {
@@ -227,6 +228,10 @@ struct WaitOptions {
 [[nodiscard]] i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address);
 [[nodiscard]] i64 ptrace_detach(Task& caller, i32 pid, u32 signal);
 [[nodiscard]] i64 ptrace_interrupt(Task& caller, i32 pid);
+[[nodiscard]] i64 ptrace_listen(Task& caller, i32 pid);
+[[nodiscard]] i64 ptrace_kill(Task& caller, i32 pid);
+[[nodiscard]] i64 ptrace_get_syscall_info(Task& caller, i32 pid, proc::ptrace::SyscallInfo& info, usize& actual_size);
+[[nodiscard]] i64 ptrace_get_seccomp_filter(Task& caller, i32 pid, u64 filter_off, proc::seccomp::Filter*& filter);
 [[nodiscard]] i64 ptrace_resume(Task& caller, i32 pid, u32 signal, u32 mode);
 struct PtraceSyscallEntry {
     bool skip = false;

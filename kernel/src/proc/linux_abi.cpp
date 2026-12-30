@@ -3699,6 +3699,12 @@ struct PtracePeeksiginfoArgs {
 };
 static_assert(sizeof(PtracePeeksiginfoArgs) == 16);
 
+struct PtraceSeccompMetadata {
+    u64 filter_off;
+    u64 flags;
+};
+static_assert(sizeof(PtraceSeccompMetadata) == 16);
+
 i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
     if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3770,6 +3776,9 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_CONT) {
         return sched::ptrace_continue(task, pid, static_cast<u32>(data));
     }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_KILL) {
+        return sched::ptrace_kill(task, pid);
+    }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_PEEKTEXT ||
         request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_PEEKDATA) {
         u64 value = 0;
@@ -3797,6 +3806,9 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_INTERRUPT) {
         return sched::ptrace_interrupt(task, pid);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_LISTEN) {
+        return sched::ptrace_listen(task, pid);
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SYSCALL) {
         return sched::ptrace_resume(task, pid, static_cast<u32>(data), proc::ptrace::MINIOS_PROC_PTRACE_RESUME_SYSCALL);
@@ -3919,6 +3931,91 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         return sched::ptrace_set_sigmask(task, pid, mask);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GET_SYSCALL_INFO) {
+        proc::ptrace::SyscallInfo info{};
+        usize actual_size = 0;
+        const auto result = sched::ptrace_get_syscall_info(task, pid, info, actual_size);
+        if (result < 0) {
+            return result;
+        }
+        const auto requested = static_cast<usize>(address);
+        const auto write_size = requested < actual_size ? requested : actual_size;
+        if (write_size != 0) {
+            if (!copy_to_user(data, &info, write_size)) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        return static_cast<i64>(actual_size);
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SECCOMP_GET_FILTER) {
+        u32 mode = 0;
+        u32 filter_count = 0;
+        proc::seccomp::snapshot_status(task.seccomp, mode, filter_count);
+        if (mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        if (!task.process) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        const auto allowed =
+            proc::userns::capable(*task.process, task.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        proc::seccomp::Filter* filter = nullptr;
+        const auto result = sched::ptrace_get_seccomp_filter(task, pid, address, filter);
+        if (result < 0) {
+            return result;
+        }
+        const auto length = static_cast<i64>(filter->count);
+        if (data) {
+            const auto bytes = filter->count * sizeof(proc::seccomp::SockFilter);
+            if (!copy_to_user(data, filter->insns, bytes)) {
+                proc::seccomp::put(filter);
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        proc::seccomp::put(filter);
+        return length;
+    }
+    if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_SECCOMP_GET_METADATA) {
+        u32 mode = 0;
+        u32 filter_count = 0;
+        proc::seccomp::snapshot_status(task.seccomp, mode, filter_count);
+        if (mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        if (!task.process) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        const auto allowed =
+            proc::userns::capable(*task.process, task.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        const auto size =
+            address < sizeof(PtraceSeccompMetadata) ? static_cast<usize>(address) : sizeof(PtraceSeccompMetadata);
+        if (size < sizeof(u64)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        PtraceSeccompMetadata metadata{};
+        if (!copy_from_user(&metadata.filter_off, data, sizeof(metadata.filter_off))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        proc::seccomp::Filter* filter = nullptr;
+        const auto result = sched::ptrace_get_seccomp_filter(task, pid, metadata.filter_off, filter);
+        if (result < 0) {
+            return result;
+        }
+        if (filter->log_requested) {
+            metadata.flags |= proc::seccomp::MINIOS_PROC_SECCOMP_FILTER_FLAG_LOG;
+        }
+        proc::seccomp::put(filter);
+        if (!copy_to_user(data, &metadata, size)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return static_cast<i64>(size);
     }
     if (request == proc::ptrace::MINIOS_PROC_PTRACE_REQUEST_GETREGSET) {
         return ptrace_regset_get(task, pid, address, data);

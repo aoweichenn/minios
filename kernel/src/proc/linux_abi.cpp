@@ -186,6 +186,7 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_CLONE3_NUMBER = 435;
 constexpr u64 MINIOS_PROC_LINUX_PIDFD_SEND_SIGNAL_NUMBER = 424;
 constexpr u64 MINIOS_PROC_LINUX_PIDFD_OPEN_NUMBER = 434;
+constexpr u64 MINIOS_PROC_LINUX_PIDFD_GETFD_NUMBER = 438;
 constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_MIN_BYTES = 64;
 constexpr usize MINIOS_PROC_LINUX_CLONE_STACK_ALIGNMENT = sizeof(u64);
 constexpr usize MINIOS_PROC_LINUX_CLONE3_ARGS_BYTES = 88;
@@ -204,7 +205,7 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_CLEARTID_FLAG = 0x00200000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_DETACHED_FLAG = 0x00400000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG = 0x00001000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG = 1ULL << 33;
-constexpr u32 MINIOS_PROC_LINUX_SET_TID_MIN_PID = 2;
+constexpr usize MINIOS_PROC_LINUX_SET_TID_MAX_COUNT = sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG = 0x01000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK =
     MINIOS_PROC_LINUX_CLONE_VM_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG | MINIOS_PROC_LINUX_CLONE_FILES_FLAG |
@@ -2986,6 +2987,74 @@ i64 clone3_thread_call(const arch::trap::TrapFrame& frame, const Clone3Arguments
     return sched::spawn_user_thread(frame, start);
 }
 
+struct SetTidArray {
+    u32 values[MINIOS_PROC_LINUX_SET_TID_MAX_COUNT]{};
+    usize count = 0;
+};
+
+struct SetTidCheck {
+    const proc::PidNamespace* ns = nullptr;
+    u32 pid = 0;
+    bool has_init = false;
+    bool exists = false;
+};
+
+void scan_set_tid_task(sched::Task* candidate, void* raw) {
+    auto& check = *static_cast<SetTidCheck*>(raw);
+    if (!candidate || candidate->reap_ready) {
+        return;
+    }
+    if (candidate->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return;
+    }
+    const auto visible = proc::container::pid_in_namespace(*candidate, check.ns);
+    if (visible == 1) {
+        check.has_init = true;
+    }
+    if (visible == check.pid) {
+        check.exists = true;
+    }
+}
+
+i64 validate_set_tid_request(sched::Task& task, const SetTidArray& request, const proc::PidNamespace* target_ns) {
+    if (request.count == 0) {
+        return 0;
+    }
+    if (!task.process || !target_ns) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (!userns::capable(*task.process, task.process->user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    const auto target_level = target_ns->level;
+    if (request.count > static_cast<usize>(target_level) + 1) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    for (usize i = 0; i < request.count; ++i) {
+        const auto value = request.values[i];
+        if (value == 0 || value == UINT32_MAX) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        const auto* ns = target_ns;
+        for (usize step = 0; step < i; ++step) {
+            ns = ns ? ns->parent : nullptr;
+        }
+        if (!ns) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        SetTidCheck check{ns, value, false, false};
+        sched::for_each_task(scan_set_tid_task, &check);
+        if (!check.has_init) {
+            if (value != 1) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+        } else if (value == 1 || check.exists) {
+            return MINIOS_PROC_LINUX_EEXIST_CODE;
+        }
+    }
+    return 0;
+}
+
 i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address, u64 size) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -3027,45 +3096,23 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     if ((effective_flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    u32 requested_pid = 0;
+    const auto* const active_pid_ns = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
+    const auto new_pid_namespace_requested = (namespace_flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0;
+    const auto target_level = active_pid_ns->level + (new_pid_namespace_requested ? 1U : 0U);
+    SetTidArray requested_tids{};
     if (args.set_tid_size != 0) {
-        if (args.set_tid_size != 1 || !args.set_tid) {
+        if (!args.set_tid) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        if (namespace_flags != 0) {
+        if (args.set_tid_size > static_cast<u64>(target_level) + 1 ||
+            args.set_tid_size > MINIOS_PROC_LINUX_SET_TID_MAX_COUNT) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        if (!task.process || (task.process->cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SYS_ADMIN) == 0) {
-            return MINIOS_PROC_LINUX_EPERM_CODE;
-        }
-        if (!copy_from_user(&requested_pid, args.set_tid, sizeof(requested_pid))) {
+        const auto bytes = static_cast<usize>(args.set_tid_size) * sizeof(u32);
+        if (!copy_from_user(requested_tids.values, args.set_tid, bytes)) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        if (requested_pid < MINIOS_PROC_LINUX_SET_TID_MIN_PID) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        struct ExistingPid {
-            const sched::Task* caller = nullptr;
-            u32 pid = 0;
-            bool found = false;
-        } existing{&task, requested_pid, false};
-        sched::for_each_task(
-            [](sched::Task* candidate, void* raw) {
-                auto& search = *static_cast<ExistingPid*>(raw);
-                if (search.found || !candidate) {
-                    return;
-                }
-                if (!candidate->process || candidate->reap_ready) {
-                    return;
-                }
-                if (proc::container::pid_in_namespace(*candidate, search.caller->pid_ns) == search.pid) {
-                    search.found = true;
-                }
-            },
-            &existing);
-        if (existing.found) {
-            return MINIOS_PROC_LINUX_EEXIST_CODE;
-        }
+        requested_tids.count = static_cast<usize>(args.set_tid_size);
     } else if (args.set_tid != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3104,7 +3151,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         if (!pidfd_file) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
-        pidfd_fd = task.fd_table ? task.fd_table->alloc_fd_from(pidfd_file, 0, false) : -1;
+        pidfd_fd = task.fd_table ? task.fd_table->alloc_fd_from(pidfd_file, 0, true) : -1;
         if (pidfd_fd < 0) {
             fs::file_put(pidfd_file);
             return pidfd_fd < 0 ? pidfd_fd : MINIOS_PROC_LINUX_EBADF_CODE;
@@ -3128,8 +3175,14 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         return result;
     };
+    const sched::PidRequest pid_request{requested_tids.values, requested_tids.count};
+    const sched::PidRequest* const request = requested_tids.count != 0 ? &pid_request : nullptr;
     if (effective_flags == 0) {
-        const auto child = sched::fork_current_task(&frame, false, target_cgroup, requested_pid);
+        const auto validation = validate_set_tid_request(task, requested_tids, active_pid_ns);
+        if (validation) {
+            return finish_pidfd(validation);
+        }
+        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request);
         return finish_pidfd(child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE);
     }
     auto& process = *task.process;
@@ -3142,7 +3195,13 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     if (created) {
         return finish_pidfd(created);
     }
-    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, requested_pid);
+    auto* const target_ns = namespaces.pid_ns ? namespaces.pid_ns : active_pid_ns;
+    const auto tid_validation = validate_set_tid_request(task, requested_tids, target_ns);
+    if (tid_validation) {
+        proc::container::release_clone_namespaces(namespaces);
+        return finish_pidfd(tid_validation);
+    }
+    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request);
     if (!child) {
         proc::container::release_clone_namespaces(namespaces);
         return finish_pidfd(MINIOS_PROC_LINUX_EAGAIN_CODE);
@@ -4170,6 +4229,13 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_PIDFD_OPEN_NUMBER: {
             return proc::pidfd::open_call(static_cast<u32>(a), b);
+        }
+        case MINIOS_PROC_LINUX_PIDFD_GETFD_NUMBER: {
+            const auto file = detail::lookup(a);
+            if (!file) {
+                return MINIOS_PROC_LINUX_EBADF_CODE;
+            }
+            return proc::pidfd::getfd_call(*file, static_cast<i32>(b), c);
         }
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
             if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {

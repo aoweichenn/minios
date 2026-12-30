@@ -8800,6 +8800,13 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PIDFD = 0x00001000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_INTO_CGROUP = 1ULL << 33;
 constexpr int32_t MINIOS_LAB_FS_USERNS_PIDFD_CHILD_CODE = 43;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_SET_TID_VALUE = 5000;
+constexpr uint32_t MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE = 6000;
+constexpr uint32_t MINIOS_LAB_FS_USERNS_SET_TID_NESTED_MID_VALUE = 77;
+constexpr uint32_t MINIOS_LAB_FS_USERNS_SET_TID_NESTED_ROOT_VALUE = 6001;
+constexpr char MINIOS_LAB_FS_PIDFD_GETFD_PATH[] = "/tmp/abi/pidfd-getfd";
+constexpr char MINIOS_LAB_FS_PIDFD_GETFD_TEXT[] = "pidfd-getfd-data";
+constexpr int32_t MINIOS_LAB_FS_PIDFD_GETFD_OFFSET = 6;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_GETFD_INVALID_FD = 9999;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE = 0x123456789ABCDEF0ULL;
 constexpr size_t MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES = 65536;
 constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS = 1000000;
@@ -13268,6 +13275,11 @@ int32_t run_clone3_pidfd_checks() {
         close(ready[1]);
         return 2;
     }
+    if ((fcntl(static_cast<int32_t>(pidfd), F_GETFD) & FD_CLOEXEC) == 0) {
+        close(ready[1]);
+        close(static_cast<int32_t>(pidfd));
+        return 16;
+    }
     if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(pidfd), 0, 0, 0) != 0) {
         close(ready[1]);
         close(static_cast<int32_t>(pidfd));
@@ -13293,6 +13305,10 @@ int32_t run_clone3_pidfd_checks() {
     const auto self_fd = syscall(SYS_pidfd_open, getpid(), 0);
     if (self_fd < 0) {
         return 7;
+    }
+    if ((fcntl(static_cast<int32_t>(self_fd), F_GETFD) & FD_CLOEXEC) == 0) {
+        close(static_cast<int32_t>(self_fd));
+        return 17;
     }
     if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), 0, 0, 0) != 0) {
         close(static_cast<int32_t>(self_fd));
@@ -13331,6 +13347,218 @@ int32_t run_clone3_pidfd_checks() {
     args.set_tid_size = 2;
     if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EINVAL) {
         return 15;
+    }
+    return 0;
+}
+
+int32_t run_pidfd_getfd_checks() {
+    int sync_pipe[2]{};
+    if (pipe(sync_pipe) != 0) {
+        return 1;
+    }
+    const auto file_fd = open(MINIOS_LAB_FS_PIDFD_GETFD_PATH, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (file_fd < 0) {
+        close(sync_pipe[0]);
+        close(sync_pipe[1]);
+        return 2;
+    }
+    const auto text_length = strlen(MINIOS_LAB_FS_PIDFD_GETFD_TEXT);
+    if (write(file_fd, MINIOS_LAB_FS_PIDFD_GETFD_TEXT, text_length) != static_cast<ssize_t>(text_length)) {
+        close(file_fd);
+        close(sync_pipe[0]);
+        close(sync_pipe[1]);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 3;
+    }
+    if (lseek(file_fd, MINIOS_LAB_FS_PIDFD_GETFD_OFFSET, SEEK_SET) != MINIOS_LAB_FS_PIDFD_GETFD_OFFSET) {
+        close(file_fd);
+        close(sync_pipe[0]);
+        close(sync_pipe[1]);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 4;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        close(file_fd);
+        close(sync_pipe[0]);
+        close(sync_pipe[1]);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 5;
+    }
+    if (!child) {
+        close(sync_pipe[1]);
+        char byte = 0;
+        (void)read(sync_pipe[0], &byte, 1);
+        _exit(0);
+    }
+    close(sync_pipe[0]);
+    const auto pidfd = syscall(SYS_pidfd_open, child, 0);
+    if (pidfd < 0) {
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 6;
+    }
+    const auto duplicate = syscall(SYS_pidfd_getfd, static_cast<int32_t>(pidfd), file_fd, 0);
+    if (duplicate < 0) {
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 7;
+    }
+    if ((fcntl(static_cast<int32_t>(duplicate), F_GETFD) & FD_CLOEXEC) == 0) {
+        close(static_cast<int32_t>(duplicate));
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 8;
+    }
+    char buffer[64]{};
+    const auto remaining = text_length - MINIOS_LAB_FS_PIDFD_GETFD_OFFSET;
+    const auto received = read(static_cast<int32_t>(duplicate), buffer, remaining);
+    if (received != static_cast<ssize_t>(remaining) ||
+        strcmp(buffer, MINIOS_LAB_FS_PIDFD_GETFD_TEXT + MINIOS_LAB_FS_PIDFD_GETFD_OFFSET) != 0) {
+        close(static_cast<int32_t>(duplicate));
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 9;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_getfd, static_cast<int32_t>(pidfd), file_fd, 1) != -1 || errno != EINVAL) {
+        close(static_cast<int32_t>(duplicate));
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_getfd, static_cast<int32_t>(pidfd), MINIOS_LAB_FS_PIDFD_GETFD_INVALID_FD, 0) != -1 ||
+        errno != EBADF) {
+        close(static_cast<int32_t>(duplicate));
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 11;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_getfd, file_fd, file_fd, 0) != -1 || errno != EBADF) {
+        close(static_cast<int32_t>(duplicate));
+        close(static_cast<int32_t>(pidfd));
+        close(sync_pipe[1]);
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 12;
+    }
+    close(static_cast<int32_t>(duplicate));
+    const char go = 1;
+    (void)write(sync_pipe[1], &go, 1);
+    close(sync_pipe[1]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        close(static_cast<int32_t>(pidfd));
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 13;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(static_cast<int32_t>(pidfd));
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 13;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_getfd, static_cast<int32_t>(pidfd), file_fd, 0) != -1 || errno != ESRCH) {
+        close(static_cast<int32_t>(pidfd));
+        close(file_fd);
+        unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+        return 14;
+    }
+    close(static_cast<int32_t>(pidfd));
+    close(file_fd);
+    unlink(MINIOS_LAB_FS_PIDFD_GETFD_PATH);
+    return 0;
+}
+
+int32_t run_clone3_multilevel_set_tid_checks() {
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    uint32_t bad_new_ns[2] = {MINIOS_LAB_FS_USERNS_SET_TID_VALUE, MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE};
+    args.set_tid = reinterpret_cast<uint64_t>(bad_new_ns);
+    args.set_tid_size = 2;
+    errno = 0;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EINVAL) {
+        return 1;
+    }
+    uint32_t duplicate_root[2] = {1, 1};
+    args.set_tid = reinterpret_cast<uint64_t>(duplicate_root);
+    errno = 0;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EEXIST) {
+        return 2;
+    }
+    uint32_t too_many[3] = {1, MINIOS_LAB_FS_USERNS_SET_TID_VALUE, MINIOS_LAB_FS_USERNS_SET_TID_NESTED_ROOT_VALUE};
+    args.set_tid = reinterpret_cast<uint64_t>(too_many);
+    args.set_tid_size = 3;
+    errno = 0;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 || errno != EINVAL) {
+        return 3;
+    }
+    uint32_t root_request[2] = {1, MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE};
+    args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    args.set_tid = reinterpret_cast<uint64_t>(root_request);
+    args.set_tid_size = 2;
+    const auto child = syscall(SYS_clone3, &args, sizeof(args));
+    if (child < 0) {
+        return 4;
+    }
+    if (!child) {
+        if (getpid() != 1 || getppid() != 0) {
+            _exit(1);
+        }
+        uint32_t nested[3] = {1, MINIOS_LAB_FS_USERNS_SET_TID_NESTED_MID_VALUE,
+                              MINIOS_LAB_FS_USERNS_SET_TID_NESTED_ROOT_VALUE};
+        LabCloneArgs nested_args{};
+        nested_args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+        nested_args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+        nested_args.set_tid = reinterpret_cast<uint64_t>(nested);
+        nested_args.set_tid_size = 3;
+        const auto nested_child = syscall(SYS_clone3, &nested_args, sizeof(nested_args));
+        if (nested_child < 0) {
+            _exit(2);
+        }
+        if (!nested_child) {
+            _exit(getpid() == 1 && getppid() == 0 ? 0 : 3);
+        }
+        if (nested_child != static_cast<long>(MINIOS_LAB_FS_USERNS_SET_TID_NESTED_MID_VALUE)) {
+            _exit(2);
+        }
+        int32_t status = 0;
+        if (waitpid(static_cast<pid_t>(MINIOS_LAB_FS_USERNS_SET_TID_NESTED_MID_VALUE), &status, 0) !=
+            static_cast<pid_t>(MINIOS_LAB_FS_USERNS_SET_TID_NESTED_MID_VALUE)) {
+            _exit(4);
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            _exit(5);
+        }
+        _exit(0);
+    }
+    if (child != static_cast<long>(MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE)) {
+        return 5;
+    }
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE), &status, 0) !=
+        static_cast<pid_t>(MINIOS_LAB_FS_USERNS_SET_TID_NEW_ROOT_VALUE)) {
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 7;
     }
     return 0;
 }
@@ -13455,6 +13683,14 @@ int32_t run_clone3_time_namespace() {
     const auto pidfd_result = run_clone3_pidfd_checks();
     if (pidfd_result != 0) {
         return 400 + pidfd_result;
+    }
+    const auto getfd_result = run_pidfd_getfd_checks();
+    if (getfd_result != 0) {
+        return 500 + getfd_result;
+    }
+    const auto multilevel_result = run_clone3_multilevel_set_tid_checks();
+    if (multilevel_result != 0) {
+        return 600 + multilevel_result;
     }
     return 0;
 }

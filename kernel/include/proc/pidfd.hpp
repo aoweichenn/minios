@@ -15,5 +15,6 @@ void set_pid(fs::File& file, u32 visible_pid);
 // pid 按当前任务的 PID 命名空间解释。成功返回 fd，失败返回负 errno。
 [[nodiscard]] i64 open_call(u32 pid, u64 flags);
 [[nodiscard]] i64 send_signal_call(fs::File& file, i32 signal, vaddr_t info, u64 flags);
+[[nodiscard]] i64 getfd_call(fs::File& file, i32 target_fd, u64 flags);
 
 }  // namespace proc::pidfd

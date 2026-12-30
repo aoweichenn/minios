@@ -41,14 +41,21 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
                       const char* const* cmdline = nullptr, usize cmdline_count = 0, const u64* saved_auxv = nullptr,
                       usize saved_auxv_words = 0, fs::File* stdin_file = nullptr);
 
+// clone3 set_tid 请求：values[0] 为最深层目标 PID 命名空间，依次向祖先命名空间排列。
+// 调用方须保证数组在 fork 返回前有效，且数量不超过目标命名空间链长度。
+struct PidRequest {
+    const u32* values = nullptr;
+    usize count = 0;
+};
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
 [[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
-                                    proc::Cgroup* cgroup = nullptr, u32 requested_pid = 0);
+                                    proc::Cgroup* cgroup = nullptr, const PidRequest* requested_pids = nullptr);
 // 将已创建的命名空间集合应用到未发布子进程；成功接管集合引用，失败保留集合供调用方释放。
 [[nodiscard]] u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
                                                     proc::container::CloneNamespaces& namespaces,
-                                                    proc::Cgroup* cgroup = nullptr, u32 requested_pid = 0);
+                                                    proc::Cgroup* cgroup = nullptr,
+                                                    const PidRequest* requested_pids = nullptr);
 
 struct ThreadStart {
     vaddr_t stack;

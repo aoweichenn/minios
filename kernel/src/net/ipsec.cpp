@@ -2004,6 +2004,98 @@ i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, c
     return 0;
 }
 
+i64 ipsec_migrate(const IpsecMigrateRequest& request) {
+    if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_IN &&
+        request.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && request.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && request.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    IpsecPolicyEntry selector{};
+    selector.used = true;
+    selector.family = request.family;
+    selector.direction = request.direction;
+    memcpy(selector.source, request.selector_source, sizeof(selector.source));
+    memcpy(selector.destination, request.selector_destination, sizeof(selector.destination));
+    selector.source_prefix = request.source_prefix;
+    selector.destination_prefix = request.destination_prefix;
+    selector.protocol = request.selector_protocol;
+    selector.source_port = request.source_port;
+    selector.destination_port = request.destination_port;
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    usize policy_slot = MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES;
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+        const auto& policy = g_ipsec_policies[i];
+        if (!policy.used || policy.action != MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+            continue;
+        }
+        if (policy_selectors_equal(policy, selector)) {
+            policy_slot = i;
+            break;
+        }
+    }
+    if (policy_slot == MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+        return MINIOS_NET_IPSEC_ERR_ENOENT;
+    }
+    usize state_slot = MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+        const auto& entry = g_ipsec_entries[i];
+        if (!entry.used || entry.state != MINIOS_NET_IPSEC_STATE_MATURE) {
+            continue;
+        }
+        if (entry.family != request.family || entry.protocol != request.protocol) {
+            continue;
+        }
+        if (entry.mode != request.mode) {
+            continue;
+        }
+        if (memcmp(entry.source, request.old_source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+            continue;
+        }
+        if (memcmp(entry.destination, request.old_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
+            state_slot = i;
+            break;
+        }
+    }
+    if (state_slot != MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        const auto& migrating = g_ipsec_entries[state_slot];
+        for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+            if (i == state_slot || !g_ipsec_entries[i].used) {
+                continue;
+            }
+            if (g_ipsec_entries[i].family != migrating.family || g_ipsec_entries[i].protocol != migrating.protocol) {
+                continue;
+            }
+            if (g_ipsec_entries[i].spi != migrating.spi) {
+                continue;
+            }
+            if (memcmp(g_ipsec_entries[i].destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
+                return MINIOS_NET_IPSEC_ERR_EEXIST;
+            }
+        }
+        auto& entry = g_ipsec_entries[state_slot];
+        memcpy(entry.source, request.new_source, sizeof(entry.source));
+        memcpy(entry.destination, request.new_destination, sizeof(entry.destination));
+        if (request.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+            memcpy(entry.tunnel_source, request.new_source, sizeof(entry.tunnel_source));
+            memcpy(entry.tunnel_destination, request.new_destination, sizeof(entry.tunnel_destination));
+        }
+    }
+    auto& policy = g_ipsec_policies[policy_slot];
+    policy.facade_protocol = request.protocol;
+    policy.facade_mode = request.mode;
+    memcpy(policy.template_source, request.new_source, sizeof(policy.template_source));
+    memcpy(policy.template_destination, request.new_destination, sizeof(policy.template_destination));
+    return 0;
+}
+
 i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi, IpsecStateSnapshot& out) {
     if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;

@@ -123,6 +123,25 @@ struct IpsecPolicySnapshot {
                                               IpsecStateSnapshot& out);
 [[nodiscard]] i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi,
                                   const IpsecAeUpdate& update);
+
+struct IpsecMigrateRequest {
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    u8 direction = 0;
+    u8 selector_source[16]{};
+    u8 selector_destination[16]{};
+    u8 source_prefix = 0;
+    u8 destination_prefix = 0;
+    u8 selector_protocol = 0;
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    u8 protocol = 0;
+    u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    u8 old_source[16]{};
+    u8 old_destination[16]{};
+    u8 new_source[16]{};
+    u8 new_destination[16]{};
+};
+[[nodiscard]] i64 ipsec_migrate(const IpsecMigrateRequest& request);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);

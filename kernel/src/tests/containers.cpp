@@ -161,10 +161,12 @@ void check_memory_limit() {
     const auto second =
         mm::do_page_fault(space, base + mm::MINIOS_MM_PAGE_SIZE_BYTES, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(first && !second, "fault bypassed memory group");
+    KASSERT(group->memory_peak_pages == 1 && group->memory_peak_local_pages == 1, "memory peak not recorded");
     auto* const clone = mm::mm_clone_cow(space);
     KASSERT(!clone && group->memory_current_pages == 1, "failed clone charge");
     const auto unmapped = mm::mm_munmap(space, base, mm::MINIOS_MM_PAGE_SIZE_BYTES);
     KASSERT(unmapped && group->memory_current_pages == 0, "unmap charge");
+    KASSERT(group->memory_peak_pages == 1 && group->memory_peak_local_pages == 1, "memory peak lost on unmap");
     mm::mm_destroy(space);
     destroy_cgroup(group);
 }

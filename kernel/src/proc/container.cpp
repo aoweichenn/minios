@@ -40,6 +40,9 @@ bool Cgroup::charge_kernel(u64 bytes) {
     if (this->memory_current_pages > this->memory_peak_pages) {
         this->memory_peak_pages = this->memory_current_pages;
     }
+    if (this->memory_current_pages > this->memory_peak_local_pages) {
+        this->memory_peak_local_pages = this->memory_current_pages;
+    }
     this->refs.fetch_add(1);
     return true;
 }
@@ -65,6 +68,9 @@ bool Cgroup::try_charge_memory(u64 pages) {
     this->memory_current_pages += pages;
     if (this->memory_current_pages > this->memory_peak_pages) {
         this->memory_peak_pages = this->memory_current_pages;
+    }
+    if (this->memory_current_pages > this->memory_peak_local_pages) {
+        this->memory_peak_local_pages = this->memory_current_pages;
     }
     return true;
 }
@@ -95,6 +101,9 @@ bool Cgroup::try_charge_swap(u64 pages) {
     this->memory_swap_current_pages += pages;
     if (this->memory_swap_current_pages > this->memory_swap_peak_pages) {
         this->memory_swap_peak_pages = this->memory_swap_current_pages;
+    }
+    if (this->memory_swap_current_pages > this->memory_swap_peak_local_pages) {
+        this->memory_swap_peak_local_pages = this->memory_swap_current_pages;
     }
     return true;
 }
@@ -214,11 +223,15 @@ void init() {
     sync::IrqLockGuard root(g_root_cgroup.lock);
     g_root_cgroup.memory_current_pages = 0;
     g_root_cgroup.memory_peak_pages = 0;
+    g_root_cgroup.memory_peak_local_pages = 0;
+    g_root_cgroup.memory_peak_watchers.init();
     g_root_cgroup.memory_oom_rejects = 0;
     g_root_cgroup.memory_swap_max_set = false;
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
     g_root_cgroup.memory_swap_peak_pages = 0;
+    g_root_cgroup.memory_swap_peak_local_pages = 0;
+    g_root_cgroup.memory_swap_peak_watchers.init();
     g_root_cgroup.memory_swap_high_set = false;
     g_root_cgroup.memory_swap_high_pages = 0;
     g_root_cgroup.memory_swap_high_events = 0;

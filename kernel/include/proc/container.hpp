@@ -120,12 +120,18 @@ struct Cgroup {
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
     u64 memory_peak_pages = 0;
+    // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
+    u64 memory_peak_local_pages = 0;
+    // 已写入重置的 memory.peak 打开文件描述符链表，受 lock 保护。
+    lib::ListHead memory_peak_watchers{};
     u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
     u64 memory_oom_rejects = 0;
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
     u64 memory_swap_peak_pages = 0;
+    u64 memory_swap_peak_local_pages = 0;
+    lib::ListHead memory_swap_peak_watchers{};
     bool memory_swap_high_set = false;
     u64 memory_swap_high_pages = 0;
     u64 memory_swap_high_events = 0;

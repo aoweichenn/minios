@@ -214,6 +214,7 @@ void check_cgroup_swap_limit() {
     KASSERT(swapped == 1, "swap: allowed page not swapped out");
     KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak not recorded");
+    KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak not recorded");
     KASSERT(group->memory_swap_high_events == 1, "swap: high event not counted");
     i32 level = -1;
     u64* const pte = sv39::lookup_pte_raw(space->page_table, base, &level);
@@ -224,6 +225,7 @@ void check_cgroup_swap_limit() {
     KASSERT(restored, "swap: cgroup swap-in failed");
     KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak lost after swap-in");
+    KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
     const auto* const restored_ptr = reinterpret_cast<const u8*>(still_resident);
     (void)restored_ptr;

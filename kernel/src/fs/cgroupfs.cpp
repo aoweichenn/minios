@@ -1,5 +1,6 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
+#include <lib/list.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
@@ -63,6 +64,17 @@ struct CgroupFileData {
 struct CgroupSnapshot {
     char bytes[MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES]{};
     usize size = 0;
+};
+
+// 每个打开文件描述符独立的渲染与峰值局部水位状态；dup/fork 共享同一 File 对象。
+struct CgroupFileState {
+    CgroupSnapshot snapshot;
+    bool has_snapshot = false;
+    bool peak_registered = false;
+    proc::Cgroup* peak_group = nullptr;
+    CgroupFileKind peak_kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND;
+    u64 peak_pages = 0;
+    lib::ListHead peak_link{};
 };
 
 struct CgroupOutput {
@@ -426,11 +438,18 @@ void render_memory_events(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text("\noom 0\noom_kill 0\noom_group_kill 0\n");
 }
 
-void render_memory_peak(proc::Cgroup* group, CgroupOutput& out) {
+void render_memory_peak(proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
     u64 pages = 0;
     {
         sync::IrqLockGuard guard(group->lock);
-        pages = group->memory_peak_pages;
+        if (state && state->peak_registered) {
+            pages = state->peak_pages;
+            if (group->memory_peak_local_pages > pages) {
+                pages = group->memory_peak_local_pages;
+            }
+        } else {
+            pages = group->memory_peak_pages;
+        }
     }
     out.append_u64(pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_text("\n");
@@ -594,11 +613,18 @@ void render_memory_swap_high(proc::Cgroup* group, CgroupOutput& out) {
     out.append_char('\n');
 }
 
-void render_memory_swap_peak(proc::Cgroup* group, CgroupOutput& out) {
+void render_memory_swap_peak(proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
     u64 pages = 0;
     {
         sync::IrqLockGuard guard(group->lock);
-        pages = group->memory_swap_peak_pages;
+        if (state && state->peak_registered) {
+            pages = state->peak_pages;
+            if (group->memory_swap_peak_local_pages > pages) {
+                pages = group->memory_swap_peak_local_pages;
+            }
+        } else {
+            pages = group->memory_swap_peak_pages;
+        }
     }
     out.append_u64(pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_char('\n');
@@ -666,7 +692,7 @@ void render_freeze(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text(frozen ? "1\n" : "0\n");
 }
 
-void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out) {
+void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
     const CgroupFileData data{group, kind};
     switch (kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND: {
@@ -719,7 +745,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND: {
-            render_memory_peak(group, out);
+            render_memory_peak(group, out, state);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
@@ -779,7 +805,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND: {
-            render_memory_swap_peak(group, out);
+            render_memory_swap_peak(group, out, state);
             break;
         }
         default: {
@@ -1110,17 +1136,21 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
         return static_cast<isize>(MINIOS_FS_ERROR_ACCESS_CODE);
     }
     sync::IrqLockGuard guard(file->inode->io_lock);
-    auto* snapshot = static_cast<CgroupSnapshot*>(file->priv);
-    if (!snapshot) {
-        snapshot = new CgroupSnapshot();
-        if (!snapshot) {
+    auto* state = static_cast<CgroupFileState*>(file->priv);
+    if (!state) {
+        state = new CgroupFileState();
+        if (!state) {
             return static_cast<isize>(MINIOS_FS_ERROR_MEMORY_CODE);
         }
-        CgroupOutput output{snapshot->bytes, sizeof(snapshot->bytes), 0};
-        render_cgroup_snapshot(data->kind, data->group, output);
-        snapshot->size = output.size;
-        file->priv = snapshot;
+        file->priv = state;
     }
+    if (!state->has_snapshot || file->offset == 0) {
+        CgroupOutput output{state->snapshot.bytes, sizeof(state->snapshot.bytes), 0};
+        render_cgroup_snapshot(data->kind, data->group, output, state);
+        state->snapshot.size = output.size;
+        state->has_snapshot = true;
+    }
+    auto* const snapshot = &state->snapshot;
     if (file->offset >= snapshot->size) {
         return 0;
     }
@@ -1135,7 +1165,16 @@ void cgroupfs_close(File* file) {
     if (!file) {
         return;
     }
-    delete static_cast<CgroupSnapshot*>(file->priv);
+    auto* const state = static_cast<CgroupFileState*>(file->priv);
+    if (!state) {
+        return;
+    }
+    if (state->peak_registered && state->peak_group) {
+        auto* const group = state->peak_group;
+        sync::IrqLockGuard guard(group->lock);
+        state->peak_link.unlink();
+    }
+    delete state;
     file->priv = nullptr;
 }
 
@@ -1425,6 +1464,53 @@ bool parse_cpu_max(const char* text, usize length, u64& quota_ticks, u64& period
     return quota_ticks != 0 && period_ticks != 0;
 }
 
+bool reset_peak_file(proc::Cgroup* group, CgroupFileKind kind, CgroupFileState* state) {
+    if (!group || !state) {
+        return false;
+    }
+    u64* current = nullptr;
+    u64* local = nullptr;
+    lib::ListHead* list = nullptr;
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
+        current = &group->memory_current_pages;
+        local = &group->memory_peak_local_pages;
+        list = &group->memory_peak_watchers;
+    } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
+        current = &group->memory_swap_current_pages;
+        local = &group->memory_swap_peak_local_pages;
+        list = &group->memory_swap_peak_watchers;
+    } else {
+        return false;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    if (state->peak_registered) {
+        if (state->peak_group != group || state->peak_kind != kind) {
+            return false;
+        }
+    }
+    const auto usage = *current;
+    const auto old_local = *local;
+    *local = usage;
+    // 保留其他已重置描述符已经观察到的峰值，再为当前描述符建立新基线。
+    for (auto* link = list->next; link != list; link = link->next) {
+        auto* const peer = lib::container_of(link, &CgroupFileState::peak_link);
+        if (peer == state) {
+            continue;
+        }
+        if (old_local > peer->peak_pages) {
+            peer->peak_pages = old_local;
+        }
+    }
+    if (!state->peak_registered) {
+        state->peak_group = group;
+        state->peak_kind = kind;
+        state->peak_registered = true;
+        list->push_back(&state->peak_link);
+    }
+    state->peak_pages = usage;
+    return true;
+}
+
 isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!file) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
@@ -1520,18 +1606,22 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->memory_swap_high_set = limited;
         data->group->memory_swap_high_pages = pages;
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND ||
+               data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
         if (!length) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        sync::IrqLockGuard guard(data->group->lock);
-        data->group->memory_peak_pages = data->group->memory_current_pages;
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
-        if (!length) {
+        auto* state = static_cast<CgroupFileState*>(file->priv);
+        if (!state) {
+            state = new CgroupFileState();
+            if (!state) {
+                return static_cast<isize>(MINIOS_FS_ERROR_MEMORY_CODE);
+            }
+            file->priv = state;
+        }
+        if (!reset_peak_file(data->group, data->kind, state)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        sync::IrqLockGuard guard(data->group->lock);
-        data->group->memory_swap_peak_pages = data->group->memory_swap_current_pages;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND) {
         i64 value = 0;
         if (!parse_cgroup_control_int(text, length, value)) {
@@ -1553,8 +1643,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     } else {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }
-    delete static_cast<CgroupSnapshot*>(file->priv);
-    file->priv = nullptr;
+    auto* const state = static_cast<CgroupFileState*>(file->priv);
+    if (state) {
+        state->has_snapshot = false;
+        state->snapshot.size = 0;
+    }
     file->offset += length;
     return static_cast<isize>(length);
 }

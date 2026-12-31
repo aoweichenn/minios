@@ -89,13 +89,6 @@ _binary_linux_ld_musl_start:
 _binary_linux_ld_musl_end:
 
 .align 4
-.global _binary_linux_sqlite_start
-.global _binary_linux_sqlite_end
-_binary_linux_sqlite_start:
-    .incbin "linux_sqlite.elf"
-_binary_linux_sqlite_end:
-
-.align 4
 .global _binary_linux_tcc_bin_start
 .global _binary_linux_tcc_bin_end
 _binary_linux_tcc_bin_start:
@@ -185,4 +178,13 @@ _binary_linux_tcc_alltypes_h_end:
 _binary_linux_tcc_posix_h_start:
     .incbin "linux_tcc_posix_h"
 _binary_linux_tcc_posix_h_end:
+#endif
+
+#if defined(MINIOS_PROC_LINUX_LAB_ENABLED) || defined(MINIOS_PROC_LINUX_SQLITE_LAB_ENABLED)
+.align 4
+.global _binary_linux_sqlite_start
+.global _binary_linux_sqlite_end
+_binary_linux_sqlite_start:
+    .incbin "linux_sqlite.elf"
+_binary_linux_sqlite_end:
 #endif

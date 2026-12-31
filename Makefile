@@ -190,6 +190,10 @@ COLD_SRC ?= kernel/src/tests/cold.cpp
 ifeq ($(COLD_TEST),1)
 CXXFLAGS += -DMINIOS_FS_COLD_TEST_ENABLED
 CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS)) $(COLD_SRC)
+else ifeq ($(SQLITE_FAULT_TEST),1)
+CXXFLAGS += -DMINIOS_FS_SQLITE_FAULT_TEST_ENABLED=1 -DMINIOS_PROC_LINUX_SQLITE_LAB_ENABLED=1
+ASFLAGS += -DMINIOS_PROC_LINUX_SQLITE_LAB_ENABLED=1
+CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS)) kernel/src/tests/sqlite_fault.cpp
 else ifeq ($(BOOT_TESTS),0)
 CXX_SRCS := $(filter-out kernel/src/tests/%,$(CXX_SRCS))
 else
@@ -431,7 +435,7 @@ help:
 	@echo "make test-vma   - measure 64, 1024 and 16384 mappings"
 	@echo "make test-reclaim - low-memory writeback, swap and OOM on a 128 MiB guest"
 	@echo "make prepare-linux / prepare-sqlite / prepare-tcc - fetch pinned test materials once"
-	@echo "make test-linux - compare Linux and MiniOS outputs; make test-cold-cache - reordered/torn write recovery"
+	@echo "make test-linux - compare Linux and MiniOS outputs; make test-cold-cache - reordered/torn write recovery; make test-sqlite-fault - SQLite WAL power-loss faults"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
@@ -455,6 +459,10 @@ $(BUILD_DIR)/linux_raw.elf: linux-lab/smoke.S Makefile
 $(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_raw.elf
 ifeq ($(SERIAL_INDEX),1)
 CXXFLAGS += -DMINIOS_NET_INDEX_SERIAL_ENABLED
+endif
+
+ifeq ($(SQLITE_FAULT_TEST),1)
+$(BUILD_DIR)/kernel/src/proc/user_embed.o: $(BUILD_DIR)/linux_sqlite.elf
 endif
 
 ifeq ($(LINUX_TEST),1)
@@ -491,6 +499,10 @@ test-scale:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/serial" SERIAL_INDEX=1 test-linux
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/scale/sharded" SERIAL_INDEX=0 test-linux
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_scale.py "$(BUILD_DIR)/scale" --rounds "$(SCALE_ROUNDS)"
+
+.PHONY: test-sqlite-fault
+test-sqlite-fault:
+	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" SQLITE_ROOT="$(SQLITE_ROOT)" $(PYTHON) scripts/test_sqlite_fault.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/sqlite-fault"
 
 .PHONY: test-cold test-cold-cache
 test-cold:

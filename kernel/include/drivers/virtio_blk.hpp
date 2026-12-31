@@ -39,5 +39,7 @@ void clear_crash_injection();
 void enable_reordered_write_cache();
 void arm_reordered_cache_fault(u32 persisted_before_fault, bool torn);
 void disable_reordered_write_cache();
+// 查询最近一次注入的掉电/撕裂故障是否已经触发（成功写入前未触发返回 false）。
+[[nodiscard]] bool fault_triggered();
 
 }  // namespace drivers::virtio_blk

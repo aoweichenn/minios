@@ -7,6 +7,7 @@ void check_scheduler();
 void check_process();
 void check_filesystems();
 [[noreturn]] void check_cold_mount();
+[[noreturn]] void check_sqlite_fault_mount();
 void check_network();
 void check_events();
 void check_bpf();

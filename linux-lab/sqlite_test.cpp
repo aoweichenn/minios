@@ -15,6 +15,9 @@ constexpr char MINIOS_LAB_SQLITE_DB_PATH[] = "/tmp/abi/sqlite-rv64.db";
 constexpr char MINIOS_LAB_SQLITE_LOCK_PATH[] = "/tmp/abi/sqlite-lock";
 constexpr char MINIOS_LAB_SQLITE_WAL_SUFFIX[] = "-wal";
 constexpr char MINIOS_LAB_SQLITE_SHM_SUFFIX[] = "-shm";
+constexpr char MINIOS_LAB_SQLITE_FAULT_DB_PATH[] = "/mnt/sqlite-fault.db";
+constexpr char MINIOS_LAB_SQLITE_FAULT_WAL_PATH[] = "/mnt/sqlite-fault.db-wal";
+constexpr char MINIOS_LAB_SQLITE_FAULT_SHM_PATH[] = "/mnt/sqlite-fault.db-shm";
 constexpr int32_t MINIOS_LAB_SQLITE_LOCK_START = 10;
 constexpr int32_t MINIOS_LAB_SQLITE_LOCK_LENGTH = 10;
 constexpr int32_t MINIOS_LAB_SQLITE_WRITER_COUNT = 3;
@@ -673,9 +676,207 @@ int32_t check_wal_writers() {
     sqlite3_close(check);
     return 0;
 }
+int32_t parse_fault_int(const char* text, int32_t& value) {
+    if (!text || !text[0]) {
+        return 1;
+    }
+    bool negative = false;
+    size_t index = 0;
+    if (text[0] == '-') {
+        negative = true;
+        index = 1;
+    }
+    if (!text[index]) {
+        return 1;
+    }
+    int64_t parsed = 0;
+    for (; text[index]; ++index) {
+        if (text[index] < '0' || text[index] > '9') {
+            return 1;
+        }
+        parsed = parsed * 10 + (text[index] - '0');
+        if (parsed > 1000000) {
+            return 1;
+        }
+    }
+    value = static_cast<int32_t>(negative ? -parsed : parsed);
+    return 0;
+}
+
+void format_fault_sql(char* sql, size_t capacity, const char* prefix, int32_t value, const char* suffix) {
+    size_t used = 0;
+    const auto append = [&](const char* text) {
+        while (*text && used + 1 < capacity) {
+            sql[used++] = *text++;
+        }
+    };
+    append(prefix);
+    char digits[16]{};
+    size_t count = 0;
+    const auto negative = value < 0;
+    auto magnitude = negative ? -value : value;
+    do {
+        digits[count++] = static_cast<char>('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude && count < sizeof(digits));
+    if (negative && used + 1 < capacity) {
+        sql[used++] = '-';
+    }
+    while (count && used + 1 < capacity) {
+        sql[used++] = digits[--count];
+    }
+    append(suffix);
+    sql[used] = '\0';
+}
+
+void report_fault_sqlite_error(const char* stage, sqlite3* db) {
+    (void)write(STDOUT_FILENO, "[sqlite-fault] ", 15);
+    (void)write(STDOUT_FILENO, stage, strlen(stage));
+    (void)write(STDOUT_FILENO, ": ", 2);
+    const auto* const message = db ? sqlite3_errmsg(db) : "no-db";
+    (void)write(STDOUT_FILENO, message, strlen(message));
+    (void)write(STDOUT_FILENO, "\n", 1);
+}
+
+int32_t fault_init_database() {
+    unlink(MINIOS_LAB_SQLITE_FAULT_DB_PATH);
+    unlink(MINIOS_LAB_SQLITE_FAULT_WAL_PATH);
+    unlink(MINIOS_LAB_SQLITE_FAULT_SHM_PATH);
+    sqlite3* db = nullptr;
+    if (sqlite3_open(MINIOS_LAB_SQLITE_FAULT_DB_PATH, &db) != SQLITE_OK) {
+        report_fault_sqlite_error("open", db);
+        return 1;
+    }
+    if (!exec_sql(db, "PRAGMA busy_timeout=0;")) {
+        report_fault_sqlite_error("busy_timeout", db);
+        sqlite3_close(db);
+        return 2;
+    }
+    if (!query_text(db, "PRAGMA journal_mode=WAL;", "wal")) {
+        report_fault_sqlite_error("wal", db);
+        sqlite3_close(db);
+        return 3;
+    }
+    if (!exec_sql(db,
+                  "PRAGMA synchronous=FULL; CREATE TABLE kv(k INTEGER PRIMARY KEY, v INTEGER NOT NULL);"
+                  "INSERT INTO kv(k, v) VALUES(1, 0); PRAGMA wal_checkpoint(TRUNCATE);")) {
+        report_fault_sqlite_error("schema", db);
+        sqlite3_close(db);
+        return 4;
+    }
+    sqlite3_close(db);
+    return 0;
+}
+
+int32_t fault_commit(int32_t value) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(MINIOS_LAB_SQLITE_FAULT_DB_PATH, &db) != SQLITE_OK) {
+        return 10;
+    }
+    if (!exec_sql(db, "PRAGMA busy_timeout=0; PRAGMA synchronous=FULL;")) {
+        sqlite3_close(db);
+        return 11;
+    }
+    char sql[160]{};
+    format_fault_sql(sql, sizeof(sql), "BEGIN IMMEDIATE; INSERT OR REPLACE INTO kv(k, v) VALUES(1, ", value,
+                     "); COMMIT;");
+    const auto result = exec_sql(db, sql);
+    char line[96]{};
+    size_t used = 0;
+    const auto append = [&](const char* text) {
+        while (*text && used + 1 < sizeof(line)) {
+            line[used++] = *text++;
+        }
+    };
+    append("[sqlite-fault] commit result=");
+    append(result ? "ok\n" : "error\n");
+    (void)write(STDOUT_FILENO, line, used);
+    if (!result) {
+        _exit(12);
+    }
+    _exit(0);
+}
+
+int32_t fault_verify(int32_t max_value, int32_t expected_value) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(MINIOS_LAB_SQLITE_FAULT_DB_PATH, &db) != SQLITE_OK) {
+        return 20;
+    }
+    if (!exec_sql(db, "PRAGMA busy_timeout=0;")) {
+        sqlite3_close(db);
+        return 21;
+    }
+    if (!query_text(db, "PRAGMA integrity_check;", "ok")) {
+        sqlite3_close(db);
+        return 22;
+    }
+    int32_t value = -1;
+    if (!query_int(db, "SELECT v FROM kv WHERE k=1;", value)) {
+        sqlite3_close(db);
+        return 23;
+    }
+    if (value > max_value) {
+        sqlite3_close(db);
+        return 24;
+    }
+    if (expected_value >= 0 && value != expected_value) {
+        sqlite3_close(db);
+        return 25;
+    }
+    char line[96]{};
+    size_t used = 0;
+    const auto append = [&](const char* text) {
+        while (*text && used + 1 < sizeof(line)) {
+            line[used++] = *text++;
+        }
+    };
+    append("[sqlite-fault] verify value=");
+    char digits[16]{};
+    size_t count = 0;
+    auto magnitude = value;
+    do {
+        digits[count++] = static_cast<char>('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude && count < sizeof(digits));
+    while (count && used + 1 < sizeof(line)) {
+        line[used++] = digits[--count];
+    }
+    append(" ok\n");
+    (void)write(STDOUT_FILENO, line, used);
+    sqlite3_close(db);
+    return 0;
+}
+
+int32_t run_fault_mode(int32_t argc, char** argv) {
+    if (argc < 3) {
+        return 30;
+    }
+    if (!strcmp(argv[2], "init")) {
+        return fault_init_database();
+    }
+    if (!strcmp(argv[2], "commit") && argc == 4) {
+        int32_t value = 0;
+        if (parse_fault_int(argv[3], value) != 0) {
+            return 31;
+        }
+        return fault_commit(value);
+    }
+    if (!strcmp(argv[2], "verify") && argc == 5) {
+        int32_t max_value = 0;
+        int32_t expected_value = 0;
+        if (parse_fault_int(argv[3], max_value) != 0 || parse_fault_int(argv[4], expected_value) != 0) {
+            return 31;
+        }
+        return fault_verify(max_value, expected_value);
+    }
+    return 32;
+}
 }  // namespace
 
-int main() {
+int main(int32_t argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "fault")) {
+        return run_fault_mode(argc, argv);
+    }
     const auto locks = check_fcntl_locks();
     if (locks) {
         return 100 + locks;

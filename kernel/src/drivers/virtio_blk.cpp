@@ -789,4 +789,9 @@ void disable_reordered_write_cache() {
     g_reorder_fault_armed = false;
 }
 
+bool fault_triggered() {
+    sync::IrqLockGuard g(g_blk_lock);
+    return g_crashed;
+}
+
 }  // namespace drivers::virtio_blk

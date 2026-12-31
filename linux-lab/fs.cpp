@@ -1996,6 +1996,28 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_MARKER[] =
     "/tmp/abi/ovl-adv/storage/option-volatile-work/work/incompat/volatile/dirty";
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK = (1ULL << 61) - 1;
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT = 62;
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR[] = "/tmp/abi/ovl-adv/lower/plus-one";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_FILE[] = "/tmp/abi/ovl-adv/lower/plus-one/one";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DUP[] = "/tmp/abi/ovl-adv/lower/plus-one/dup";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_META[] = "/tmp/abi/ovl-adv/lower/plus-one/meta";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_TEXT[] = "plus-one-data";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_TOP_TEXT[] = "plus-top-dup";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR[] = "/tmp/abi/ovl-adv/lower/plus-two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_FILE[] = "/tmp/abi/ovl-adv/lower/plus-two/two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DUP[] = "/tmp/abi/ovl-adv/lower/plus-two/dup";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_TEXT[] = "plus-two-data";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_SECOND_TEXT[] = "plus-second-dup";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR[] = "/tmp/abi/ovl-adv/lower/plus-data";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_FILE[] = "/tmp/abi/ovl-adv/lower/plus-data/payload";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_TEXT[] = "plus-data-payload";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER[] = "/tmp/abi/ovl-adv/storage/plus-upper";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_WORK[] = "/tmp/abi/ovl-adv/storage/plus-work";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED[] = "/tmp/abi/ovl-adv/plus-merged";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_ONE[] = "/tmp/abi/ovl-adv/plus-merged/one";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_TWO[] = "/tmp/abi/ovl-adv/plus-merged/two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_DUP[] = "/tmp/abi/ovl-adv/plus-merged/dup";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_META[] = "/tmp/abi/ovl-adv/plus-merged/meta";
+constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_PAYLOAD[] = "/tmp/abi/ovl-adv/plus-merged/payload";
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_MAX_ENTRIES = 8;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_NAME_MIN_BYTES = 32;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_PATH_BYTES = 256;
@@ -20080,6 +20102,10 @@ int32_t userns_overlay_multi_checks() {
     return 0;
 }
 
+bool overlay_mount_raw(const char* target, const char* options) {
+    return syscall(SYS_mount, "overlay", target, "overlay", 0, options) == 0;
+}
+
 bool overlay_mount_options(const char* target, const char* lower, const char* upper, const char* work,
                            const char* extra) {
     char options[512]{};
@@ -20716,6 +20742,171 @@ int32_t run_overlay_option_checks() {
     return 0;
 }
 
+int32_t run_overlay_layer_option_checks() {
+    if (mkdir(MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR, 0755) != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR, 0755) != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR, 0755) != 0) {
+        return 1;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_FILE, 0644, MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_TEXT)) {
+        return 2;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DUP, 0644, MINIOS_LAB_FS_OVL_ADV_PLUS_TOP_TEXT)) {
+        return 2;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_FILE, 0644, MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_TEXT)) {
+        return 2;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DUP, 0644, MINIOS_LAB_FS_OVL_ADV_PLUS_SECOND_TEXT)) {
+        return 2;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_FILE, 0644, MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_TEXT)) {
+        return 2;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_PLUS_META, 0644, "")) {
+        return 2;
+    }
+    if (setxattr(MINIOS_LAB_FS_OVL_ADV_PLUS_META, MINIOS_LAB_FS_OVL_ADV_META_XATTR, "", 0, 0) != 0 ||
+        setxattr(MINIOS_LAB_FS_OVL_ADV_PLUS_META, MINIOS_LAB_FS_OVL_ADV_REDIR_XATTR,
+                 MINIOS_LAB_FS_OVL_ADV_DATA_REDIRECT_VALUE, strlen(MINIOS_LAB_FS_OVL_ADV_DATA_REDIRECT_VALUE),
+                 0) != 0) {
+        return 2;
+    }
+    if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER, MINIOS_LAB_FS_OVL_ADV_PLUS_WORK,
+                           MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED)) {
+        return 3;
+    }
+    char options[1024]{};
+    strcpy(options, "lowerdir+=");
+    strcat(options, MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+    strcat(options, ",lowerdir+=");
+    strcat(options, MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR);
+    strcat(options, ",datadir+=");
+    strcat(options, MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+    strcat(options, ",upperdir=");
+    strcat(options, MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+    strcat(options, ",workdir=");
+    strcat(options, MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+    strcat(options, ",metacopy=on,redirect_dir=on,default_permissions");
+    if (!overlay_mount_raw(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, options)) {
+        return 4;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_ONE, MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_TEXT)) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 5;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_TWO, MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_TEXT)) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 5;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_DUP, MINIOS_LAB_FS_OVL_ADV_PLUS_TOP_TEXT)) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 5;
+    }
+    if (!mount_marker_matches(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_META, MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_TEXT)) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 5;
+    }
+    struct stat payload_info{};
+    if (stat(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED_PAYLOAD, &payload_info) == 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 6;
+    }
+    if (errno != ENOENT) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0);
+        return 6;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, 0) != 0) {
+        return 7;
+    }
+    if (running_minios()) {
+        constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_BAD_COUNT = 7;
+        char bad_options[MINIOS_LAB_FS_OVL_ADV_PLUS_BAD_COUNT][1024]{};
+        auto reset = [&](size_t index) { bad_options[index][0] = '\0'; };
+        reset(0);
+        strcpy(bad_options[0], "lowerdir=");
+        strcat(bad_options[0], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[0], ",lowerdir+=");
+        strcat(bad_options[0], MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR);
+        strcat(bad_options[0], ",upperdir=");
+        strcat(bad_options[0], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[0], ",workdir=");
+        strcat(bad_options[0], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        reset(1);
+        strcpy(bad_options[1], "lowerdir+=");
+        strcat(bad_options[1], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[1], ",datadir+=");
+        strcat(bad_options[1], MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+        strcat(bad_options[1], ",lowerdir+=");
+        strcat(bad_options[1], MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR);
+        strcat(bad_options[1], ",upperdir=");
+        strcat(bad_options[1], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[1], ",workdir=");
+        strcat(bad_options[1], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        strcat(bad_options[1], ",metacopy=on,redirect_dir=on");
+        reset(2);
+        strcpy(bad_options[2], "lowerdir+=");
+        strcat(bad_options[2], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[2], ",datadir+=");
+        strcat(bad_options[2], MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+        strcat(bad_options[2], ",upperdir=");
+        strcat(bad_options[2], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[2], ",workdir=");
+        strcat(bad_options[2], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        strcat(bad_options[2], ",metacopy=off");
+        reset(3);
+        strcpy(bad_options[3], "datadir+=");
+        strcat(bad_options[3], MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+        strcat(bad_options[3], ",lowerdir+=");
+        strcat(bad_options[3], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[3], ",upperdir=");
+        strcat(bad_options[3], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[3], ",workdir=");
+        strcat(bad_options[3], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        strcat(bad_options[3], ",metacopy=on,redirect_dir=on");
+        reset(4);
+        strcpy(bad_options[4], "lowerdir+=");
+        strcat(bad_options[4], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[4], ",datadir+=");
+        strcat(bad_options[4], MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+        strcat(bad_options[4], ",upperdir=");
+        strcat(bad_options[4], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[4], ",workdir=");
+        strcat(bad_options[4], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        reset(5);
+        strcpy(bad_options[5], "lowerdir+=");
+        strcat(bad_options[5], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[5], ",lowerdir+=");
+        strcat(bad_options[5], MINIOS_LAB_FS_OVL_ADV_PLUS_TWO_DIR);
+        strcat(bad_options[5], ",upperdir=");
+        strcat(bad_options[5], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[5], ",workdir=");
+        strcat(bad_options[5], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        strcat(bad_options[5], ",default_permissions=on");
+        reset(6);
+        strcpy(bad_options[6], "lowerdir+=");
+        strcat(bad_options[6], MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR);
+        strcat(bad_options[6], ",datadir+=");
+        strcat(bad_options[6], MINIOS_LAB_FS_OVL_ADV_PLUS_DATA_DIR);
+        strcat(bad_options[6], ",upperdir=");
+        strcat(bad_options[6], MINIOS_LAB_FS_OVL_ADV_PLUS_UPPER);
+        strcat(bad_options[6], ",workdir=");
+        strcat(bad_options[6], MINIOS_LAB_FS_OVL_ADV_PLUS_WORK);
+        strcat(bad_options[6], ",metacopy=on,redirect_dir=nofollow");
+        for (size_t i = 0; i < MINIOS_LAB_FS_OVL_ADV_PLUS_BAD_COUNT; ++i) {
+            errno = 0;
+            if (overlay_mount_raw(MINIOS_LAB_FS_OVL_ADV_PLUS_MERGED, bad_options[i]) || errno != EINVAL) {
+                return 20;
+            }
+        }
+    }
+    return 0;
+}
+
 int32_t run_overlay_advanced_features() {
     (void)mkdir(MINIOS_LAB_FS_OVL_ADV_BASE, 0755);
     (void)mkdir(MINIOS_LAB_FS_OVL_ADV_LOWER, 0755);
@@ -21118,6 +21309,10 @@ int32_t run_overlay_advanced_features() {
     const auto option_result = run_overlay_option_checks();
     if (option_result) {
         return 100 + option_result;
+    }
+    const auto layer_option_result = run_overlay_layer_option_checks();
+    if (layer_option_result) {
+        return 200 + layer_option_result;
     }
     (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_STORAGE, 0);
     (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_LOWER, 0);

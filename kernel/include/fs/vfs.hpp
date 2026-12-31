@@ -263,6 +263,7 @@ struct OverlayCreateOptions {
     bool index = false;
     bool nfs_export = false;
     bool mount_volatile = false;
+    bool default_permissions = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
     OverlayVerityMode verity = OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF;
     OverlayUuidMode uuid = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_AUTO;

@@ -53,6 +53,8 @@ struct ForkOptions {
     bool inherit_ptrace = false;
     bool untraced = false;
     bool vfork = false;
+    bool share_vm = false;
+    vaddr_t user_stack = 0;
 };
 // 子任务 exec 成功或退出时结束父任务的 CLONE_VFORK 等待；无等待者时无操作。
 void complete_vfork(Task& child);

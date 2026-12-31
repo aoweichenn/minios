@@ -3295,15 +3295,13 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         args.flags & ~(MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG | MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG);
     const auto namespace_flags = effective_flags & MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
     const auto fork_flags = effective_flags & MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
-    const auto allowed_thread =
-        effective_flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK);
-    const auto has_thread = allowed_thread != 0;
+    const auto thread_mode = (effective_flags & MINIOS_PROC_LINUX_CLONE_THREAD_FLAG) != 0;
     if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK |
                         MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK | MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG |
                         MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG)) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (has_thread) {
+    if (thread_mode) {
         if (namespace_flags != 0 || pidfd_requested) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
@@ -3315,9 +3313,24 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         return clone3_thread_call(frame, args);
     }
-    if ((effective_flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK)) !=
-        0) {
+    const auto non_thread_allowed = MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK |
+                                    MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG;
+    if ((effective_flags & ~non_thread_allowed) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    vaddr_t user_stack = 0;
+    if (args.stack != 0 || args.stack_size != 0) {
+        if (!args.stack || !args.stack_size) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        const auto stack_top = args.stack + args.stack_size;
+        if (stack_top <= args.stack) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!syscall::prepare_user_write(stack_top - 1, 1)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        user_stack = stack_top;
     }
     if (!validate_clone_parent(task, fork_flags)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3413,7 +3426,9 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         if (validation) {
             return finish_pidfd(validation);
         }
-        const auto options = clone_fork_options(fork_flags);
+        auto options = clone_fork_options(fork_flags);
+        options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+        options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
         const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
         return finish_pidfd(child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE);
@@ -3434,7 +3449,9 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         proc::container::release_clone_namespaces(namespaces);
         return finish_pidfd(tid_validation);
     }
-    const auto options = clone_fork_options(fork_flags);
+    auto options = clone_fork_options(fork_flags);
+    options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+    options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
     const auto child =
         sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event, options);
@@ -4801,8 +4818,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
             const auto signal = a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
             const auto non_signal = a & ~MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
-            const auto fork_allowed =
-                MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
+            const auto vm_share = (non_signal & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+            const auto fork_allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
+                                      MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG;
             if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
                 if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -4811,11 +4829,18 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                     if (b) {
                         return MINIOS_PROC_LINUX_EINVAL_CODE;
                     }
-                } else {
+                } else if (!vm_share) {
                     if (b || c) {
                         return MINIOS_PROC_LINUX_EINVAL_CODE;
                     }
                     if (d || e) {
+                        return MINIOS_PROC_LINUX_EINVAL_CODE;
+                    }
+                } else {
+                    if (c || d) {
+                        return MINIOS_PROC_LINUX_EINVAL_CODE;
+                    }
+                    if (e) {
                         return MINIOS_PROC_LINUX_EINVAL_CODE;
                     }
                 }
@@ -4824,7 +4849,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 if (!validate_clone_parent(*task, fork_flags)) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                const auto options = clone_fork_options(fork_flags);
+                auto options = clone_fork_options(fork_flags);
+                options.share_vm = vm_share;
+                options.user_stack = vm_share ? b : 0;
                 const auto event = fork_ptrace_event(options, signal);
                 if (namespace_flags == 0) {
                     const auto child = sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);

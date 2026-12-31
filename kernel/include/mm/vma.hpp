@@ -95,6 +95,8 @@ using VmaIndex = lib::RbTree<VmArea, &VmArea::rb_node, VmaIndexKey>;
 
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
 struct MmStruct {
+    // 多个非线程进程可通过 CLONE_VM 共享地址空间，最后一个引用释放页表。
+    lib::Atomic<u32> refs{1};
     sync::IrqSpinLock lock;
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
@@ -139,7 +141,11 @@ void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa);
 // 仅用于尚未发布的地址空间。按当前 RSS 一次记账，超限时保持原所有权和计数。
 [[nodiscard]] bool bind_memory_group(MmStruct* space, proc::Cgroup* group);
 MmStruct* mm_create();
+// 低层释放：调用者必须拥有最后一个引用或独占新地址空间。
 void mm_destroy(MmStruct* mm);
+// 共享地址空间引用计数。mm_put 在最后一个引用释放时销毁。
+void mm_get(MmStruct* mm);
+void mm_put(MmStruct* mm);
 MmStruct* mm_clone_cow(MmStruct* src);
 
 // 调用方持有地址空间锁，传入独占的新页。成功时页表接管物理页，失败时由调用者释放。

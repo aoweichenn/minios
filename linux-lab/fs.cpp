@@ -44,6 +44,51 @@ lab_riscv_clone3:
 .size lab_riscv_clone3, .-lab_riscv_clone3
 )");
 
+extern "C" long lab_riscv_clone_vm_legacy(unsigned long flags, void* stack, int32_t (*fn)(void*), void* arg);
+asm(R"(
+.text
+.globl lab_riscv_clone_vm_legacy
+.type lab_riscv_clone_vm_legacy,@function
+lab_riscv_clone_vm_legacy:
+    mv t0, a2
+    mv t1, a3
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a7, 220
+    ecall
+    bnez a0, 1f
+    mv a0, t1
+    jalr ra, t0, 0
+    li a0, 0
+    li a7, 93
+    ecall
+1:
+    ret
+.size lab_riscv_clone_vm_legacy, .-lab_riscv_clone_vm_legacy
+)");
+
+extern "C" long lab_riscv_clone_vm_clone3(const void* args, uint64_t size, int32_t (*fn)(void*), void* arg);
+asm(R"(
+.text
+.globl lab_riscv_clone_vm_clone3
+.type lab_riscv_clone_vm_clone3,@function
+lab_riscv_clone_vm_clone3:
+    mv t0, a2
+    mv t1, a3
+    li a7, 435
+    ecall
+    bnez a0, 1f
+    mv a0, t1
+    jalr ra, t0, 0
+    li a0, 0
+    li a7, 93
+    ecall
+1:
+    ret
+.size lab_riscv_clone_vm_clone3, .-lab_riscv_clone_vm_clone3
+)");
+
 extern "C" long lab_riscv_ptrace_getpid();
 extern "C" long lab_riscv_ptrace_stop_and_step(int32_t tgid, int32_t tid);
 extern "C" void lab_riscv_ptrace_step_site();
@@ -18678,6 +18723,241 @@ int32_t run_clone3_multilevel_set_tid_checks() {
     return 0;
 }
 
+constexpr size_t MINIOS_LAB_FS_CLONE_VM_STACK_BYTES = 64 * 1024;
+constexpr size_t MINIOS_LAB_FS_CLONE_VM_MAP_BYTES = 4096;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_STAGE_EMPTY = 0;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_MAPPED = 1;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_STAGE_PARENT_READY = 2;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE = 3;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_PARENT_VALUE = 0x1234ABCDU;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE = 0xABCD1234U;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE = 0x55AA55AAU;
+constexpr uint8_t MINIOS_LAB_FS_CLONE_VM_CHILD_MARKER = 0xA5;
+constexpr uint32_t MINIOS_LAB_FS_CLONE_VM_WAIT_ATTEMPTS = 1000000U;
+
+struct LabCloneVmShared {
+    volatile uint32_t stage = MINIOS_LAB_FS_CLONE_VM_STAGE_EMPTY;
+    volatile int32_t parent_pid = 0;
+    volatile int32_t child_pid = 0;
+    volatile uint64_t child_mapping = 0;
+    volatile uint32_t parent_value = 0;
+    volatile uint32_t child_value = 0;
+    volatile uint32_t vfork_value = 0;
+};
+
+int32_t lab_clone_vm_child_entry(void* raw) {
+    auto& shared = *static_cast<LabCloneVmShared*>(raw);
+    const auto parent_pid = shared.parent_pid;
+    if (getpid() == parent_pid) {
+        _exit(1);
+    }
+    if (getppid() != parent_pid) {
+        _exit(2);
+    }
+    auto* const mapping =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        _exit(3);
+    }
+    static_cast<volatile uint8_t*>(mapping)[0] = MINIOS_LAB_FS_CLONE_VM_CHILD_MARKER;
+    shared.child_mapping = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mapping));
+    shared.child_pid = static_cast<int32_t>(getpid());
+    __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_MAPPED, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&shared.stage, __ATOMIC_ACQUIRE) != MINIOS_LAB_FS_CLONE_VM_STAGE_PARENT_READY) {
+        sched_yield();
+    }
+    if (shared.parent_value != MINIOS_LAB_FS_CLONE_VM_PARENT_VALUE) {
+        _exit(4);
+    }
+    shared.child_value = MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE;
+    __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE, __ATOMIC_RELEASE);
+    _exit(0);
+}
+
+int32_t lab_clone_vm_vfork_child_entry(void* raw) {
+    auto& shared = *static_cast<LabCloneVmShared*>(raw);
+    shared.vfork_value = MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE;
+    char path[] = "/musl";
+    char argument[] = "ptraceexec";
+    char* args[] = {path, argument, nullptr};
+    char* env[] = {nullptr};
+    execve(path, args, env);
+    _exit(5);
+}
+
+int32_t run_clone_vm_case(bool use_clone3) {
+    auto* const shared_map =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* const stack_map =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (shared_map == MAP_FAILED || stack_map == MAP_FAILED) {
+        if (shared_map != MAP_FAILED) {
+            munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        }
+        if (stack_map != MAP_FAILED) {
+            munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        }
+        return 1;
+    }
+    auto& shared = *static_cast<LabCloneVmShared*>(shared_map);
+    shared = {};
+    shared.parent_pid = static_cast<int32_t>(getpid());
+    long child = -1;
+    if (use_clone3) {
+        LabCloneArgs args{};
+        args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM;
+        args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+        args.stack = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stack_map));
+        args.stack_size = MINIOS_LAB_FS_CLONE_VM_STACK_BYTES;
+        child = lab_riscv_clone_vm_clone3(&args, sizeof(args), lab_clone_vm_child_entry, &shared);
+    } else {
+        const auto stack_top =
+            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stack_map) + MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        child = lab_riscv_clone_vm_legacy(static_cast<unsigned long>(MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG |
+                                                                     MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM),
+                                          stack_top, lab_clone_vm_child_entry, &shared);
+    }
+    if (child < 0) {
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 2;
+    }
+    uint32_t attempts = 0;
+    while (__atomic_load_n(&shared.stage, __ATOMIC_ACQUIRE) != MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_MAPPED &&
+           attempts < MINIOS_LAB_FS_CLONE_VM_WAIT_ATTEMPTS) {
+        ++attempts;
+        sched_yield();
+    }
+    if (attempts >= MINIOS_LAB_FS_CLONE_VM_WAIT_ATTEMPTS) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 3;
+    }
+    if (shared.child_pid == shared.parent_pid) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 4;
+    }
+    const auto mapping = reinterpret_cast<const volatile uint8_t*>(static_cast<uintptr_t>(shared.child_mapping));
+    if (!mapping || mapping[0] != MINIOS_LAB_FS_CLONE_VM_CHILD_MARKER) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 5;
+    }
+    shared.parent_value = MINIOS_LAB_FS_CLONE_VM_PARENT_VALUE;
+    __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_PARENT_READY, __ATOMIC_RELEASE);
+    attempts = 0;
+    while (__atomic_load_n(&shared.stage, __ATOMIC_ACQUIRE) != MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE &&
+           attempts < MINIOS_LAB_FS_CLONE_VM_WAIT_ATTEMPTS) {
+        ++attempts;
+        sched_yield();
+    }
+    if (attempts >= MINIOS_LAB_FS_CLONE_VM_WAIT_ATTEMPTS || shared.child_value != MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 6;
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+    munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+    if (reaped != static_cast<pid_t>(child)) {
+        return 7;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t run_clone_vm_vfork_case() {
+    auto* const shared_map =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* const stack_map =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (shared_map == MAP_FAILED || stack_map == MAP_FAILED) {
+        if (shared_map != MAP_FAILED) {
+            munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        }
+        if (stack_map != MAP_FAILED) {
+            munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        }
+        return 1;
+    }
+    auto& shared = *static_cast<LabCloneVmShared*>(shared_map);
+    shared = {};
+    const auto stack_top =
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(stack_map) + MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+    const auto child = lab_riscv_clone_vm_legacy(static_cast<unsigned long>(MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG |
+                                                                            MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM |
+                                                                            MINIOS_LAB_FS_CLONE_VFORK_FLAG),
+                                                 stack_top, lab_clone_vm_vfork_child_entry, &shared);
+    if (child < 0) {
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 2;
+    }
+    if (shared.vfork_value != MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 3;
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    munmap(shared_map, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES);
+    munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+    if (reaped != static_cast<pid_t>(child)) {
+        return 4;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 5;
+    }
+    return 0;
+}
+
+int32_t run_clone_vm_checks() {
+    LabCloneArgs invalid{};
+    invalid.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM;
+    invalid.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    invalid.stack = 1;
+    invalid.stack_size = 0;
+    if (syscall(SYS_clone3, &invalid, sizeof(invalid)) != -1 || errno != EINVAL) {
+        return 1;
+    }
+    if (syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND), 0, 0, 0, 0) != -1 ||
+        errno != EINVAL) {
+        return 2;
+    }
+    const auto legacy = run_clone_vm_case(false);
+    if (legacy) {
+        return 100 + legacy;
+    }
+    const auto cloned = run_clone_vm_case(true);
+    if (cloned) {
+        return 200 + cloned;
+    }
+    const auto vforked = run_clone_vm_vfork_case();
+    if (vforked) {
+        return 300 + vforked;
+    }
+    return 0;
+}
+
 int32_t run_clone_parent_case(bool legacy) {
     int32_t pid_pipe[2]{};
     int32_t ppid_pipe[2]{};
@@ -18920,6 +19200,10 @@ int32_t run_clone3_time_namespace() {
     const auto fork_flag_result = run_clone3_fork_flag_checks();
     if (fork_flag_result != 0) {
         return 800 + fork_flag_result;
+    }
+    const auto clone_vm_result = run_clone_vm_checks();
+    if (clone_vm_result != 0) {
+        return 900 + clone_vm_result;
     }
     return 0;
 }

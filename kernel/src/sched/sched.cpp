@@ -1010,7 +1010,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
 }
 
 static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread,
-                                proc::Cgroup* target_cgroup = nullptr) {
+                                proc::Cgroup* target_cgroup = nullptr, bool share_vm = false, vaddr_t user_stack = 0) {
     auto* const parent = current();
     if (!parent || !parent->mm) {
         return nullptr;
@@ -1041,7 +1041,12 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         child->fd_table = parent->fd_table;
 
     } else {
-        child->mm = mm::mm_clone_cow(parent->mm);
+        if (share_vm) {
+            child->mm = parent->mm;
+            mm::mm_get(child->mm);
+        } else {
+            child->mm = mm::mm_clone_cow(parent->mm);
+        }
         if (!child->mm) {
             delete child;
             return nullptr;
@@ -1049,7 +1054,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         if (parent->fd_table) {
             child->fd_table = parent->fd_table->clone();
             if (!child->fd_table) {
-                mm::mm_destroy(child->mm);
+                mm::mm_put(child->mm);
                 delete child;
                 return nullptr;
             }
@@ -1064,7 +1069,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         if (!signals) {
             if (!thread) {
                 delete child->fd_table;
-                mm::mm_destroy(child->mm);
+                mm::mm_put(child->mm);
             }
             delete child;
             return nullptr;
@@ -1078,7 +1083,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
             child->process = new Process();
             if (!child->process) {
                 delete child->fd_table;
-                mm::mm_destroy(child->mm);
+                mm::mm_put(child->mm);
                 delete child;
                 return nullptr;
             }
@@ -1089,7 +1094,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         if (!thread) {
             delete child->process;
             delete child->fd_table;
-            mm::mm_destroy(child->mm);
+            mm::mm_put(child->mm);
         }
         delete child;
         return nullptr;
@@ -1099,7 +1104,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         if (!thread) {
             delete child->process;
             delete child->fd_table;
-            mm::mm_destroy(child->mm);
+            mm::mm_put(child->mm);
         }
         mm::buddy::free_pages(child->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
         delete child;
@@ -1111,6 +1116,9 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     auto* child_tf = reinterpret_cast<arch::trap::TrapFrame*>(child->kstack_top - sizeof(arch::trap::TrapFrame));
     memcpy(child_tf, parent_tf, sizeof(*child_tf));
     child_tf->regs[10] = 0;  // Child return value = 0
+    if (user_stack) {
+        child_tf->regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = user_stack;
+    }
 
     child->ctx.ra = reinterpret_cast<u64>(&ret_from_fork_trampoline);
     child->ctx.sp = reinterpret_cast<u64>(child_tf);
@@ -1350,7 +1358,7 @@ void dispatch_fork_ptrace_events(Task& parent, arch::trap::TrapFrame* parent_tf,
 u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
                       const PidRequest* requested_pids, u32 ptrace_event, ForkOptions options) {
     auto* const parent_task = current();
-    auto* const child = prepare_user_child(parent_tf, false, cgroup);
+    auto* const child = prepare_user_child(parent_tf, false, cgroup, options.share_vm, options.user_stack);
     if (!child) {
         return 0;
     }
@@ -1394,7 +1402,7 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
                                       proc::Cgroup* cgroup, const PidRequest* requested_pids, u32 ptrace_event,
                                       ForkOptions options) {
     auto* const parent_task = current();
-    auto* const child = prepare_user_child(parent_tf, false, cgroup);
+    auto* const child = prepare_user_child(parent_tf, false, cgroup, options.share_vm, options.user_stack);
     if (!child) {
         return 0;
     }
@@ -1956,7 +1964,7 @@ void detail::reap_child(Task* target) {
     fs::close(target->command_output);
     delete target->fd_table;
     if (target->mm) {
-        mm::mm_destroy(target->mm);
+        mm::mm_put(target->mm);
     }
     if (target->kstack_base) {
         mm::buddy::free_pages(target->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);

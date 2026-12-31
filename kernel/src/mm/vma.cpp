@@ -107,6 +107,22 @@ MmStruct* mm_create() {
     return mm.release();
 }
 
+void mm_get(MmStruct* mm) {
+    if (mm) {
+        mm->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+void mm_put(MmStruct* mm) {
+    if (!mm) {
+        return;
+    }
+    const auto previous = mm->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        mm_destroy(mm);
+    }
+}
+
 void mm_destroy(MmStruct* mm) {
     if (!mm) {
         return;

@@ -562,12 +562,12 @@ public:
                 task.process);
         }
         if (previous) {
-            mm::mm_destroy(previous);
+            mm::mm_put(previous);
         }
     }
 
 private:
-    lib::ScopedOwner<mm::MmStruct, mm::mm_destroy> space_{mm::mm_create()};
+    lib::ScopedOwner<mm::MmStruct, mm::mm_put> space_{mm::mm_create()};
     elf::LoadResult image_{};
     fs::detail::FileCapabilities capabilities_{};
     ExecFileIdentity identity_{};

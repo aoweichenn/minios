@@ -2161,6 +2161,10 @@ constexpr char MINIOS_LAB_FS_HUGE_MOUNT[] = "/tmp/abi/tmpfs-huge";
 constexpr char MINIOS_LAB_FS_HUGE_FILE[] = "/tmp/abi/tmpfs-huge/file";
 constexpr char MINIOS_LAB_FS_HUGE_NEVER_FILE[] = "/tmp/abi/tmpfs-huge/never";
 constexpr char MINIOS_LAB_FS_HUGE_ADVISE_FILE[] = "/tmp/abi/tmpfs-huge/advise";
+constexpr char MINIOS_LAB_FS_HUGE_ADVISE_HUGE_FILE[] = "/tmp/abi/tmpfs-huge/advise-huge";
+constexpr char MINIOS_LAB_FS_HUGE_ADVISE_NOHUGE_FILE[] = "/tmp/abi/tmpfs-huge/advise-nohuge";
+constexpr int MINIOS_LAB_FS_HUGE_ADVISE_HUGEPAGE_ADVICE = 14;
+constexpr int MINIOS_LAB_FS_HUGE_ADVISE_NOHUGEPAGE_ADVICE = 15;
 constexpr char MINIOS_LAB_FS_HUGE_WITHIN_SMALL_FILE[] = "/tmp/abi/tmpfs-huge/within-small";
 constexpr char MINIOS_LAB_FS_HUGE_WITHIN_LARGE_FILE[] = "/tmp/abi/tmpfs-huge/within-large";
 constexpr char MINIOS_LAB_FS_HUGE_LIMIT_FILE[] = "/tmp/abi/tmpfs-huge/limit";
@@ -28456,8 +28460,104 @@ int32_t run_tmpfs_huge_checks() {
     if (total != baseline_total + 2 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
         return 30;
     }
-    if (syscall(SYS_umount2, MINIOS_LAB_FS_HUGE_MOUNT, 0) != 0) {
+    fd = open(MINIOS_LAB_FS_HUGE_ADVISE_HUGE_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
         return 31;
+    }
+    if (ftruncate(fd, static_cast<off_t>(MINIOS_LAB_FS_HUGE_PAGE_BYTES)) != 0) {
+        close(fd);
+        return 31;
+    }
+    auto* const advise_mapping =
+        mmap(nullptr, MINIOS_LAB_FS_HUGE_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (advise_mapping == MAP_FAILED) {
+        close(fd);
+        return 32;
+    }
+    if (syscall(SYS_madvise, advise_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES,
+                MINIOS_LAB_FS_HUGE_ADVISE_HUGEPAGE_ADVICE) != 0) {
+        (void)munmap(advise_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 33;
+    }
+    memset(advise_mapping, 0x66, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+    if (fsync(fd) != 0) {
+        (void)munmap(advise_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 34;
+    }
+    if (!tmpfs_huge_check_page(fd, 0, 0x66)) {
+        (void)munmap(advise_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 34;
+    }
+    if (munmap(advise_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES) != 0) {
+        close(fd);
+        return 34;
+    }
+    close(fd);
+    if (!read_tmpfs_huge_metrics(active, total, fallback)) {
+        return 35;
+    }
+    if (active != baseline_active + MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+        return 35;
+    }
+    if (total != baseline_total + 3 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+        return 35;
+    }
+    fd = open(MINIOS_LAB_FS_HUGE_ADVISE_NOHUGE_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 36;
+    }
+    if (ftruncate(fd, static_cast<off_t>(MINIOS_LAB_FS_HUGE_PAGE_BYTES)) != 0) {
+        close(fd);
+        return 36;
+    }
+    auto* const nohuge_mapping =
+        mmap(nullptr, MINIOS_LAB_FS_HUGE_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (nohuge_mapping == MAP_FAILED) {
+        close(fd);
+        return 37;
+    }
+    if (syscall(SYS_madvise, nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES,
+                MINIOS_LAB_FS_HUGE_ADVISE_HUGEPAGE_ADVICE) != 0) {
+        (void)munmap(nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 37;
+    }
+    if (syscall(SYS_madvise, nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES,
+                MINIOS_LAB_FS_HUGE_ADVISE_NOHUGEPAGE_ADVICE) != 0) {
+        (void)munmap(nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 38;
+    }
+    memset(nohuge_mapping, 0x77, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+    if (fsync(fd) != 0) {
+        (void)munmap(nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 39;
+    }
+    if (!tmpfs_huge_check_page(fd, 0, 0x77)) {
+        (void)munmap(nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES);
+        close(fd);
+        return 39;
+    }
+    if (munmap(nohuge_mapping, MINIOS_LAB_FS_HUGE_PAGE_BYTES) != 0) {
+        close(fd);
+        return 39;
+    }
+    close(fd);
+    if (!read_tmpfs_huge_metrics(active, total, fallback)) {
+        return 40;
+    }
+    if (active != baseline_active + MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+        return 40;
+    }
+    if (total != baseline_total + 3 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+        return 40;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_HUGE_MOUNT, 0) != 0) {
+        return 41;
     }
     if (syscall(SYS_mount, "none", MINIOS_LAB_FS_HUGE_MOUNT, "tmpfs", 0, "huge=within_size") != 0) {
         return 32;
@@ -28512,7 +28612,7 @@ int32_t run_tmpfs_huge_checks() {
     if (active != baseline_active + MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
         return 38;
     }
-    if (total != baseline_total + 3 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+    if (total != baseline_total + 4 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
         return 38;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_HUGE_MOUNT, 0) != 0) {
@@ -28543,7 +28643,7 @@ int32_t run_tmpfs_huge_checks() {
     if (fallback != baseline_fallback + MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
         return 42;
     }
-    if (total != baseline_total + 3 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
+    if (total != baseline_total + 4 * MINIOS_LAB_FS_HUGE_BASELINE_DELTA) {
         return 42;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_HUGE_MOUNT, 0) != 0) {

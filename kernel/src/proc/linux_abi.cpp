@@ -349,6 +349,8 @@ constexpr u64 MINIOS_PROC_LINUX_MADVISE_SEQUENTIAL = 2;
 constexpr u64 MINIOS_PROC_LINUX_MADVISE_WILLNEED = 3;
 constexpr u64 MINIOS_PROC_LINUX_MADVISE_DONTNEED = 4;
 constexpr u64 MINIOS_PROC_LINUX_MADVISE_FREE = 8;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_HUGEPAGE = 14;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_NOHUGEPAGE = 15;
 constexpr u64 MINIOS_PROC_LINUX_MAP_SHARED_FLAG = 0x01;
 constexpr u64 MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG = 0x02;
 constexpr u64 MINIOS_PROC_LINUX_MAP_TYPE_MASK = 0x0f;
@@ -3756,8 +3758,9 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
 
 bool valid_madvise_advice(u64 advice) {
     constexpr u64 MINIOS_PROC_LINUX_MADVISE_SUPPORTED[] = {
-        MINIOS_PROC_LINUX_MADVISE_NORMAL,   MINIOS_PROC_LINUX_MADVISE_RANDOM,   MINIOS_PROC_LINUX_MADVISE_SEQUENTIAL,
-        MINIOS_PROC_LINUX_MADVISE_WILLNEED, MINIOS_PROC_LINUX_MADVISE_DONTNEED, MINIOS_PROC_LINUX_MADVISE_FREE,
+        MINIOS_PROC_LINUX_MADVISE_NORMAL,   MINIOS_PROC_LINUX_MADVISE_RANDOM,     MINIOS_PROC_LINUX_MADVISE_SEQUENTIAL,
+        MINIOS_PROC_LINUX_MADVISE_WILLNEED, MINIOS_PROC_LINUX_MADVISE_DONTNEED,   MINIOS_PROC_LINUX_MADVISE_FREE,
+        MINIOS_PROC_LINUX_MADVISE_HUGEPAGE, MINIOS_PROC_LINUX_MADVISE_NOHUGEPAGE,
     };
     for (const auto supported : MINIOS_PROC_LINUX_MADVISE_SUPPORTED) {
         if (advice == supported) {
@@ -3792,6 +3795,12 @@ i64 madvise_call(sched::Task& task, u64 address, u64 length_in, u64 advice) {
         const auto dropped =
             mm::mm_madvise_dontneed(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length));
         return dropped ? 0 : MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    if (advice == MINIOS_PROC_LINUX_MADVISE_HUGEPAGE || advice == MINIOS_PROC_LINUX_MADVISE_NOHUGEPAGE) {
+        const auto enabled = advice == MINIOS_PROC_LINUX_MADVISE_HUGEPAGE;
+        const auto updated =
+            mm::mm_madvise_hugepage(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length), enabled);
+        return updated ? 0 : MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
     return 0;
 }

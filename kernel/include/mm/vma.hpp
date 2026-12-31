@@ -187,6 +187,9 @@ vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk);
 bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // MADV_DONTNEED：要求范围被现有 VMA 完全覆盖；撤销页表映射并释放驻留页，VMA 保留。
 [[nodiscard]] bool mm_madvise_dontneed(MmStruct* mm, vaddr_t start, usize length);
+// MADV_HUGEPAGE/MADV_NOHUGEPAGE：整段必须已映射；匿名 VMA 记录 HUGEPAGE 标志，
+// 文件映射设置/清除 inode 级 hugepage_advised 提示（tmpfs huge=advise 使用）。
+[[nodiscard]] bool mm_madvise_hugepage(MmStruct* mm, vaddr_t start, usize length, bool enabled);
 // 检查范围是否与现有 VMA 重叠或完全被 VMA 覆盖；用于 Linux mmap/msync 参数校验。
 [[nodiscard]] bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length);
 [[nodiscard]] bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length);

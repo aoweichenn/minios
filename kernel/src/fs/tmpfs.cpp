@@ -102,6 +102,9 @@ bool tmpfs_huge_policy_allows(const Inode* ino, u64 page_idx) {
     if (data->huge_policy == TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_ALWAYS) {
         return true;
     }
+    if (data->huge_policy == TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_ADVISE) {
+        return ino->hugepage_advised.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    }
     if (data->huge_policy != TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_WITHIN_SIZE) {
         return false;
     }

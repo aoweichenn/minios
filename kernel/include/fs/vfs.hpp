@@ -334,6 +334,8 @@ struct Inode {
     bool shm_segment = false;
     bool verity_capable = false;
     bool verity_active = false;
+    // tmpfs MADV_HUGEPAGE/MADV_NOHUGEPAGE 文件映射提示（inode 级，供 huge=advise 使用）。
+    lib::Atomic<bool> hugepage_advised{false};
     // 支持通过内部 xattr 跨重启保存 verity 元数据，并在首次访问时重建 Merkle 树。
     bool verity_persist = false;
     bool verity_tree_invalid = false;

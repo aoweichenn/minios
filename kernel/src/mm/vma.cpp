@@ -1007,6 +1007,56 @@ bool mm_madvise_dontneed(MmStruct* mm, vaddr_t start, usize length) {
     return true;
 }
 
+bool mm_madvise_hugepage(MmStruct* mm, vaddr_t start, usize length, bool enabled) {
+    if (!mm) {
+        return false;
+    }
+    if (!length) {
+        return true;
+    }
+    if (start < MINIOS_MM_USER_SPACE_START || start >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    if (length > MINIOS_MM_USER_SPACE_END - start) {
+        return false;
+    }
+    const auto end = align_up_page(start + length);
+    sync::IrqLockGuard guard(mm->lock);
+    auto covered = start;
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas && covered < end; cur = cur->next) {
+        const auto* const area = area_of(cur);
+        if (area->end <= covered) {
+            continue;
+        }
+        if (area->start > covered) {
+            return false;
+        }
+        covered = area->end > covered ? area->end : covered;
+    }
+    if (covered < end) {
+        return false;
+    }
+    if (!isolate_locked(mm, start, end)) {
+        return false;
+    }
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {
+        auto* const area = area_of(cur);
+        if (area->start < start || area->end > end) {
+            continue;
+        }
+        if (enabled) {
+            area->flags |= MINIOS_MM_VMA_HUGEPAGE_MASK;
+        } else {
+            area->flags &= ~MINIOS_MM_VMA_HUGEPAGE_MASK;
+        }
+        auto* const inode = area->vm_inode.get();
+        if (inode) {
+            inode->hugepage_advised.store(enabled, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        }
+    }
+    return true;
+}
+
 bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length) {
     if (!mm || !valid_range(start, length)) {
         return true;

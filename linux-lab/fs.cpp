@@ -14922,6 +14922,7 @@ constexpr char MINIOS_LAB_FS_INODES_LINK[] = "/tmp/abi/fs-inodes/link";
 constexpr char MINIOS_LAB_FS_SIZE_POINT[] = "/tmp/abi/fs-size";
 constexpr char MINIOS_LAB_FS_SIZE_FILE_A[] = "/tmp/abi/fs-size/a";
 constexpr char MINIOS_LAB_FS_SIZE_FILE_B[] = "/tmp/abi/fs-size/b";
+constexpr char MINIOS_LAB_FS_SIZE_FILE_C[] = "/tmp/abi/fs-size/c";
 constexpr size_t MINIOS_LAB_FS_SIZE_PAGE_BYTES = 4096;
 constexpr size_t MINIOS_LAB_FS_SIZE_PAYLOAD_BYTES = 5000;
 constexpr ssize_t MINIOS_LAB_FS_SIZE_INITIAL_BYTES = 3;
@@ -18176,6 +18177,112 @@ int32_t mount_size_limit_check() {
     return 0;
 }
 
+int32_t mount_extra_options_cleanup(int fd, int32_t code) {
+    if (fd >= 0) {
+        close(fd);
+    }
+    (void)syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0);
+    (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+    return code;
+}
+
+int32_t mount_extra_options_check() {
+    static char page[MINIOS_LAB_FS_SIZE_PAGE_BYTES]{};
+    for (size_t i = 0; i < sizeof(page); ++i) {
+        page[i] = 'b';
+    }
+    (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+    if (mkdir(MINIOS_LAB_FS_SIZE_POINT, 0755) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_SIZE_POINT, "tmpfs", 0, "nr_blocks=2") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+        return 2;
+    }
+    auto fd = open(MINIOS_LAB_FS_SIZE_FILE_A, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 3);
+    }
+    if (write(fd, page, sizeof(page)) != static_cast<ssize_t>(sizeof(page))) {
+        return mount_extra_options_cleanup(fd, 4);
+    }
+    if (write(fd, page, sizeof(page)) != static_cast<ssize_t>(sizeof(page))) {
+        return mount_extra_options_cleanup(fd, 5);
+    }
+    errno = 0;
+    if (write(fd, page, 1) != -1 || errno != ENOSPC) {
+        return mount_extra_options_cleanup(fd, 6);
+    }
+    close(fd);
+    fd = -1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0) != 0) {
+        return mount_extra_options_cleanup(fd, 7);
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_SIZE_POINT, "tmpfs", 0, "nr_blocks=1k") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+        return 8;
+    }
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_A, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 9);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (write(fd, page, sizeof(page)) != static_cast<ssize_t>(sizeof(page))) {
+            return mount_extra_options_cleanup(fd, 10);
+        }
+    }
+    close(fd);
+    fd = -1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0) != 0) {
+        return mount_extra_options_cleanup(fd, 11);
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_SIZE_POINT, "tmpfs", 0, "nr_inodes=1k") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+        return 12;
+    }
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_A, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 13);
+    }
+    close(fd);
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_B, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 14);
+    }
+    close(fd);
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_C, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 15);
+    }
+    close(fd);
+    fd = -1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0) != 0) {
+        return mount_extra_options_cleanup(fd, 16);
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_SIZE_POINT, "tmpfs", 0, "nr_inodes=0") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+        return 17;
+    }
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_A, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 18);
+    }
+    close(fd);
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_B, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_extra_options_cleanup(fd, 19);
+    }
+    close(fd);
+    fd = -1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0) != 0) {
+        return mount_extra_options_cleanup(fd, 20);
+    }
+    if (rmdir(MINIOS_LAB_FS_SIZE_POINT) != 0) {
+        return 21;
+    }
+    return 0;
+}
+
 int32_t mount_fstype_options_check() {
     if (!directory_has_entry("/proc", "filesystems")) {
         return 1;
@@ -18356,6 +18463,10 @@ int32_t mount_fstype_options_check() {
     const auto size_result = mount_size_limit_check();
     if (size_result) {
         return 40 + size_result;
+    }
+    const auto extra_result = mount_extra_options_check();
+    if (extra_result) {
+        return 60 + extra_result;
     }
     return 0;
 }

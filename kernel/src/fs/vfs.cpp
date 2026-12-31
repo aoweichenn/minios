@@ -4713,7 +4713,7 @@ u64 tmpfs_size_suffix_shift(char ch) {
     return 0;
 }
 
-bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
+bool parse_tmpfs_number(const char* text, usize length, u64& value, bool& percent) {
     if (!text || !length) {
         return false;
     }
@@ -4727,17 +4727,17 @@ bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
             base = MINIOS_FS_TMPFS_SIZE_OCTAL_BASE;
         }
     }
-    u64 value = 0;
+    u64 parsed = 0;
     bool any_digit = false;
     while (cursor < length) {
         u32 digit = 0;
         if (!tmpfs_size_digit(text[cursor], base, digit)) {
             break;
         }
-        if (value > (UINT64_MAX - digit) / base) {
+        if (parsed > (UINT64_MAX - digit) / base) {
             return false;
         }
-        value = value * base + digit;
+        parsed = parsed * base + digit;
         any_digit = true;
         ++cursor;
     }
@@ -4747,19 +4747,29 @@ bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
     if (cursor < length) {
         const auto shift = tmpfs_size_suffix_shift(text[cursor]);
         if (shift > 0) {
-            if (value > (UINT64_MAX >> shift)) {
+            if (parsed > (UINT64_MAX >> shift)) {
                 return false;
             }
-            value <<= shift;
+            parsed <<= shift;
             ++cursor;
         }
     }
-    auto percent = false;
+    percent = false;
     if (cursor < length && text[cursor] == '%') {
         percent = true;
         ++cursor;
     }
     if (cursor != length) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
+    u64 value = 0;
+    bool percent = false;
+    if (!parse_tmpfs_number(text, length, value, percent)) {
         return false;
     }
     if (!percent) {
@@ -4796,7 +4806,6 @@ bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
     out_pages = pages;
     return true;
 }
-
 bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool allow_uid_gid) {
     if (!data || !data[0]) {
         return true;
@@ -4847,14 +4856,25 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             if (!allow_uid_gid) {
                 return false;
             }
-            u32 inodes = 0;
-            if (!parse_unsigned_token(value, value_length, 10, UINT32_MAX, inodes)) {
+            u64 inodes = 0;
+            bool percent = false;
+            if (!parse_tmpfs_number(value, value_length, inodes, percent) || percent) {
                 return false;
             }
-            if (!inodes) {
+            if (inodes > UINT32_MAX) {
                 return false;
             }
-            config.max_inodes = inodes;
+            config.max_inodes = static_cast<u32>(inodes);
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "nr_blocks")) {
+            if (!allow_uid_gid) {
+                return false;
+            }
+            u64 blocks = 0;
+            bool percent = false;
+            if (!parse_tmpfs_number(value, value_length, blocks, percent) || percent) {
+                return false;
+            }
+            config.max_pages = blocks;
         } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "size")) {
             if (!allow_uid_gid) {
                 return false;

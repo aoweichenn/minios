@@ -1964,6 +1964,8 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_UUID_AUTO_MERGED[] = "/tmp/abi/ovl-adv/
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOWER2[] = "/tmp/abi/ovl-adv/lower2";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_FILE[] = "/tmp/abi/ovl-adv/lower/xino-one";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_FILE[] = "/tmp/abi/ovl-adv/lower2/xino-two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR[] = "/tmp/abi/ovl-adv/lower/xino-one-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR[] = "/tmp/abi/ovl-adv/lower2/xino-two-dir";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_TEXT[] = "xino-one-data";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_TEXT[] = "xino-two-data";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_OFF_UPPER[] = "/tmp/abi/ovl-adv/storage/option-xino-off-upper";
@@ -1979,8 +1981,20 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_MERGED[] = "/tmp/abi/ovl-adv/o
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_MERGED[] = "/tmp/abi/ovl-adv/option-xino-on-merged/xino-two";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_OFF_MERGED[] = "/tmp/abi/ovl-adv/option-xino-off-merged/xino-one";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_OFF_MERGED[] = "/tmp/abi/ovl-adv/option-xino-off-merged/xino-two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_OFF_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-off-merged/xino-one-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_OFF_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-off-merged/xino-two-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_ON_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-on-merged/xino-one-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_ON_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-on-merged/xino-two-dir";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_AUTO_MERGED[] = "/tmp/abi/ovl-adv/option-xino-auto-merged/xino-one";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_AUTO_MERGED[] = "/tmp/abi/ovl-adv/option-xino-auto-merged/xino-two";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_AUTO_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-auto-merged/xino-one-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_AUTO_MERGED[] =
+    "/tmp/abi/ovl-adv/option-xino-auto-merged/xino-two-dir";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_FILE[] = "/tmp/abi/ovl-adv/lower/option-volatile-file";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_TEXT[] = "option-volatile-data";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_UPDATED_TEXT[] = "option-volatile-updated";
@@ -22192,6 +22206,14 @@ int32_t run_overlay_xino_checks(const char* lower) {
     if (!overlay_mount_tmpfs(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOWER2)) {
         return 2;
     }
+    const auto xino_one_dir_made = mkdir(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR, 0755);
+    if (xino_one_dir_made != 0) {
+        return 3;
+    }
+    const auto xino_two_dir_made = mkdir(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR, 0755);
+    if (xino_two_dir_made != 0) {
+        return 3;
+    }
     if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_FILE, 0644,
                                 MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_TEXT) ||
         !overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_FILE, 0644,
@@ -22204,10 +22226,18 @@ int32_t run_overlay_xino_checks(const char* lower) {
     strcat(multi_lower, MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOWER2);
     struct stat lower_one{};
     struct stat lower_two{};
+    struct stat lower_one_dir{};
+    struct stat lower_two_dir{};
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_FILE, &lower_one) != 0) {
         return 4;
     }
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_FILE, &lower_two) != 0) {
+        return 4;
+    }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR, &lower_one_dir) != 0) {
+        return 4;
+    }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR, &lower_two_dir) != 0) {
         return 4;
     }
     if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_OFF_UPPER, MINIOS_LAB_FS_OVL_ADV_OPT_XINO_OFF_WORK,
@@ -22221,13 +22251,27 @@ int32_t run_overlay_xino_checks(const char* lower) {
     }
     struct stat merged_one{};
     struct stat merged_two{};
+    struct stat merged_one_dir{};
+    struct stat merged_two_dir{};
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_OFF_MERGED, &merged_one) != 0) {
         return 7;
     }
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_OFF_MERGED, &merged_two) != 0) {
         return 7;
     }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_OFF_MERGED, &merged_one_dir) != 0) {
+        return 7;
+    }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_OFF_MERGED, &merged_two_dir) != 0) {
+        return 7;
+    }
     if (merged_one.st_ino != lower_one.st_ino || merged_two.st_ino != lower_two.st_ino) {
+        return 8;
+    }
+    if (merged_one_dir.st_ino == lower_one_dir.st_ino || merged_two_dir.st_ino == lower_two_dir.st_ino) {
+        return 8;
+    }
+    if (merged_one_dir.st_ino == merged_two_dir.st_ino) {
         return 8;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_OPT_XINO_OFF_MERGED, 0) != 0) {
@@ -22248,12 +22292,26 @@ int32_t run_overlay_xino_checks(const char* lower) {
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_MERGED, &merged_two) != 0) {
         return 12;
     }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_ON_MERGED, &merged_one_dir) != 0) {
+        return 12;
+    }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_ON_MERGED, &merged_two_dir) != 0) {
+        return 12;
+    }
     if ((merged_one.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 1 ||
         (merged_two.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 2) {
         return 13;
     }
+    if ((merged_one_dir.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 1 ||
+        (merged_two_dir.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 2) {
+        return 13;
+    }
     if ((merged_one.st_ino & MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK) != lower_one.st_ino ||
         (merged_two.st_ino & MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK) != lower_two.st_ino) {
+        return 14;
+    }
+    if ((merged_one_dir.st_ino & MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK) != lower_one_dir.st_ino ||
+        (merged_two_dir.st_ino & MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK) != lower_two_dir.st_ino) {
         return 14;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ON_MERGED, 0) != 0) {
@@ -22274,8 +22332,18 @@ int32_t run_overlay_xino_checks(const char* lower) {
     if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_AUTO_MERGED, &merged_two) != 0) {
         return 18;
     }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_ONE_DIR_AUTO_MERGED, &merged_one_dir) != 0) {
+        return 18;
+    }
+    if (stat(MINIOS_LAB_FS_OVL_ADV_OPT_XINO_TWO_DIR_AUTO_MERGED, &merged_two_dir) != 0) {
+        return 18;
+    }
     if ((merged_one.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 1 ||
         (merged_two.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 2) {
+        return 19;
+    }
+    if ((merged_one_dir.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 1 ||
+        (merged_two_dir.st_ino >> MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT) != 2) {
         return 19;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_OPT_XINO_AUTO_MERGED, 0) != 0) {

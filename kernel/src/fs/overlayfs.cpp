@@ -2,6 +2,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
+#include <lib/atomic.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <proc/userns.hpp>
@@ -230,8 +231,10 @@ struct OverlayConfig {
     u8 uuid_value[MINIOS_FS_OVERLAY_UUID_BYTES]{};
     usize lower_fsids[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     usize fs_count = 1;
+    bool same_fs = true;
     usize xino_bits = 0;
     usize xino_shift = 0;
+    lib::Atomic<u64> next_ino{1};
 
     OverlayConfig() = default;
     ~OverlayConfig() {
@@ -537,14 +540,37 @@ bool setup_overlay_work_mount(const OverlayConfig& config, const char* work_path
     return marker.get() != nullptr;
 }
 
-u64 map_overlay_inode(const OverlayConfig* config, u64 ino, usize fsid) {
-    if (!config || !config->xino_bits) {
+u64 allocate_overlay_inode(OverlayConfig& config) {
+    auto value = config.next_ino.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) + 1;
+    if (!value) {
+        value = config.next_ino.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER) + 1;
+    }
+    return value;
+}
+
+u64 map_overlay_inode(OverlayConfig* config, u64 ino, usize fsid, InodeType type) {
+    if (!config) {
         return ino;
     }
-    if ((ino >> config->xino_shift) != 0) {
+    if (config->same_fs) {
         return ino;
     }
-    return ino | (static_cast<u64>(fsid) << (config->xino_shift + 1));
+    const bool directory = type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    if (config->xino_bits) {
+        if ((ino >> config->xino_shift) == 0) {
+            return ino | (static_cast<u64>(fsid) << (config->xino_shift + 1));
+        }
+        if (!directory) {
+            return ino;
+        }
+        const auto low_mask = (~0ULL) >> config->xino_bits;
+        const auto allocated = allocate_overlay_inode(*config);
+        return (allocated & low_mask) | (1ULL << config->xino_shift);
+    }
+    if (!directory) {
+        return ino;
+    }
+    return allocate_overlay_inode(*config);
 }
 
 bool setup_overlay_index_mount(OverlayConfig& config, Inode& upper_root, const char* lower_path,
@@ -1992,7 +2018,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             return {.failed = true};
         }
     }
-    inode->ino = map_overlay_inode(node->config, node->backing->inode->ino, node->source_fsid);
+    inode->ino = map_overlay_inode(node->config, node->backing->inode->ino, node->source_fsid, type);
     inode->size = node->metacopy && node->data_backing ? node->data_backing->inode->size : node->backing->inode->size;
     adopt_backing_metadata(*inode, *node->backing->inode);
     if (!copy_inode_xattrs(*node->backing->inode, *inode)) {
@@ -2928,6 +2954,7 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         }
     }
     config->fs_count = next_fsid;
+    config->same_fs = same_fs;
     if (!same_fs && options.xino != OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_OFF) {
         usize span = config->fs_count - 1;
         usize bits = 0;
@@ -2998,7 +3025,7 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         destroy_overlay(inode);
         return nullptr;
     }
-    inode->ino = 500;
+    inode->ino = map_overlay_inode(config.get(), upper->ino, 0, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     memcpy(sb->fs_type, "overlayfs", sizeof("overlayfs"));
     memcpy(root->name, "overlay", sizeof("overlay"));
     root->inode.store(inode);

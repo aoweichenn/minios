@@ -642,8 +642,8 @@ u32 trim_index(PageIndex* index, u64 size) {
     return freed;
 }
 
-bool tmp_truncate(Inode* ino, u64 new_size) {
-    if (ino->verity_active) {
+bool tmp_truncate_impl(Inode* ino, u64 new_size, bool destroying) {
+    if (ino->verity_active && !destroying) {
         return false;
     }
     if (new_size > ino->max_bytes) {
@@ -682,11 +682,16 @@ bool tmp_truncate(Inode* ino, u64 new_size) {
     return true;
 }
 
+bool tmp_truncate(Inode* ino, u64 new_size) {
+    return tmp_truncate_impl(ino, new_size, false);
+}
+
 void tmp_destroy_inode(Inode* ino) {
     if (!ino) {
         return;
     }
-    tmp_truncate(ino, 0);
+    // 销毁必须释放只读 verity 文件的缓存页和数据，不能因只读保护遗留悬空页。
+    (void)tmp_truncate_impl(ino, 0, true);
     auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
     // 私有挂载整体释放时，子 inode 由各自的 VFS 名字清理，只需释放目录记录。
     while (!data->entries.empty()) {

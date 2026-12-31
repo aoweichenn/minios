@@ -1536,6 +1536,89 @@ void test_verity_page_validation() {
     lib::kprintf("[storage] fs-verity page/mmap validation: PASS\n");
 }
 
+void test_overlay_xino_overflow() {
+    constexpr char MINIOS_FS_TEST_XINO_LOWER[] = "/tmp/xino-ovl-lower";
+    constexpr char MINIOS_FS_TEST_XINO_OTHER[] = "/tmp/xino-ovl-other";
+    constexpr char MINIOS_FS_TEST_XINO_UPPER[] = "/tmp/xino-ovl-upper";
+    constexpr char MINIOS_FS_TEST_XINO_WORK_ON[] = "/tmp/xino-ovl-work-on";
+    constexpr char MINIOS_FS_TEST_XINO_WORK_OFF[] = "/tmp/xino-ovl-work-off";
+    constexpr char MINIOS_FS_TEST_XINO_DIR_ONE[] = "/tmp/xino-ovl-other/overflow-dir";
+    constexpr char MINIOS_FS_TEST_XINO_DIR_TWO[] = "/tmp/xino-ovl-other/overflow-dir-two";
+    constexpr char MINIOS_FS_TEST_XINO_FILE[] = "/tmp/xino-ovl-other/overflow-file";
+    constexpr char MINIOS_FS_TEST_XINO_DIR_ONE_NAME[] = "overflow-dir";
+    constexpr char MINIOS_FS_TEST_XINO_DIR_TWO_NAME[] = "overflow-dir-two";
+    constexpr char MINIOS_FS_TEST_XINO_FILE_NAME[] = "overflow-file";
+    constexpr u64 MINIOS_FS_TEST_XINO_HIGH_SHIFT = 62;
+    constexpr u64 MINIOS_FS_TEST_XINO_OVERFLOW_PREFIX = 1ULL << 63;
+    constexpr u64 MINIOS_FS_TEST_XINO_DIR_ONE_INO = MINIOS_FS_TEST_XINO_OVERFLOW_PREFIX | 0x1111ULL;
+    constexpr u64 MINIOS_FS_TEST_XINO_DIR_TWO_INO = MINIOS_FS_TEST_XINO_OVERFLOW_PREFIX | 0x3333ULL;
+    constexpr u64 MINIOS_FS_TEST_XINO_FILE_INO = MINIOS_FS_TEST_XINO_OVERFLOW_PREFIX | 0x2222ULL;
+    constexpr u64 MINIOS_FS_TEST_XINO_RESERVED_PREFIX = 1;
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_LOWER), "xino overflow lower fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_OTHER), "xino overflow other fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_UPPER), "xino overflow upper fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_WORK_ON), "xino overflow work fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_WORK_OFF), "xino overflow off work fixture");
+    auto* const other_sb = create_tmpfs();
+    KASSERT(other_sb != nullptr, "xino overflow second tmpfs");
+    KASSERT(mount(MINIOS_FS_TEST_XINO_OTHER, other_sb), "xino overflow second tmpfs mount");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_DIR_ONE), "xino overflow directory one");
+    KASSERT(mkdir(MINIOS_FS_TEST_XINO_DIR_TWO), "xino overflow directory two");
+    {
+        TestFile file(open(MINIOS_FS_TEST_XINO_FILE, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(file, "xino overflow file fixture");
+    }
+    auto* raw_dir_one = lookup_inode(MINIOS_FS_TEST_XINO_DIR_ONE);
+    KASSERT(raw_dir_one != nullptr, "xino overflow raw directory one");
+    raw_dir_one->ino = MINIOS_FS_TEST_XINO_DIR_ONE_INO;
+    inode_put_ref(raw_dir_one);
+    auto* raw_dir_two = lookup_inode(MINIOS_FS_TEST_XINO_DIR_TWO);
+    KASSERT(raw_dir_two != nullptr, "xino overflow raw directory two");
+    raw_dir_two->ino = MINIOS_FS_TEST_XINO_DIR_TWO_INO;
+    inode_put_ref(raw_dir_two);
+    auto* raw_file = lookup_inode(MINIOS_FS_TEST_XINO_FILE);
+    KASSERT(raw_file != nullptr, "xino overflow raw file");
+    raw_file->ino = MINIOS_FS_TEST_XINO_FILE_INO;
+    inode_put_ref(raw_file);
+    const char* const lower_paths[] = {MINIOS_FS_TEST_XINO_LOWER, MINIOS_FS_TEST_XINO_OTHER};
+    OverlayCreateOptions on_options{};
+    on_options.xino = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_ON;
+    auto* const sb_on = create_overlayfs(lower_paths, 2, MINIOS_FS_TEST_XINO_UPPER, nullptr, nullptr, on_options,
+                                         MINIOS_FS_TEST_XINO_WORK_ON, nullptr);
+    KASSERT(sb_on != nullptr, "xino overflow on overlay create");
+    KASSERT(sb_on->root != nullptr, "xino overflow on overlay root");
+    auto* const on_root = sb_on->root->inode.load();
+    KASSERT(on_root != nullptr, "xino overflow on overlay root inode");
+    const auto dir_one = on_root->iops->lookup(on_root, MINIOS_FS_TEST_XINO_DIR_ONE_NAME, nullptr);
+    const auto dir_two = on_root->iops->lookup(on_root, MINIOS_FS_TEST_XINO_DIR_TWO_NAME, nullptr);
+    const auto dir_file = on_root->iops->lookup(on_root, MINIOS_FS_TEST_XINO_FILE_NAME, nullptr);
+    KASSERT(!dir_one.failed && dir_one.inode != nullptr, "xino overflow first directory lookup");
+    KASSERT(!dir_two.failed && dir_two.inode != nullptr, "xino overflow second directory lookup");
+    KASSERT(!dir_file.failed && dir_file.inode != nullptr, "xino overflow file lookup");
+    KASSERT((dir_one.inode->ino >> MINIOS_FS_TEST_XINO_HIGH_SHIFT) == MINIOS_FS_TEST_XINO_RESERVED_PREFIX,
+            "xino overflow directory did not use reserved range");
+    KASSERT((dir_two.inode->ino >> MINIOS_FS_TEST_XINO_HIGH_SHIFT) == MINIOS_FS_TEST_XINO_RESERVED_PREFIX,
+            "xino second overflow directory did not use reserved range");
+    KASSERT(dir_one.inode->ino != dir_two.inode->ino, "xino overflow directories shared inode number");
+    KASSERT(dir_file.inode->ino == MINIOS_FS_TEST_XINO_FILE_INO, "xino overflow file changed inode number");
+    OverlayCreateOptions off_options{};
+    off_options.xino = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_OFF;
+    auto* const sb_off = create_overlayfs(lower_paths, 2, MINIOS_FS_TEST_XINO_UPPER, nullptr, nullptr, off_options,
+                                          MINIOS_FS_TEST_XINO_WORK_OFF, nullptr);
+    KASSERT(sb_off != nullptr, "xino overflow off overlay create");
+    KASSERT(sb_off->root != nullptr, "xino overflow off overlay root");
+    auto* const off_root = sb_off->root->inode.load();
+    KASSERT(off_root != nullptr, "xino overflow off overlay root inode");
+    const auto off_dir = off_root->iops->lookup(off_root, MINIOS_FS_TEST_XINO_DIR_ONE_NAME, nullptr);
+    const auto off_file = off_root->iops->lookup(off_root, MINIOS_FS_TEST_XINO_FILE_NAME, nullptr);
+    KASSERT(!off_dir.failed && off_dir.inode != nullptr, "xino overflow off directory lookup");
+    KASSERT(!off_file.failed && off_file.inode != nullptr, "xino overflow off file lookup");
+    KASSERT((off_dir.inode->ino >> MINIOS_FS_TEST_XINO_HIGH_SHIFT) == 0, "xino off directory entered xino range");
+    KASSERT(off_dir.inode->ino != MINIOS_FS_TEST_XINO_DIR_ONE_INO, "xino off directory kept backing inode");
+    KASSERT(off_file.inode->ino == MINIOS_FS_TEST_XINO_FILE_INO, "xino off file changed inode number");
+    lib::kprintf("[storage] overlay xino overflow directory inode range: PASS\n");
+}
+
 void test_direct_consistency(const char* path, bool disk) {
     TestFile buffered(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
     TestFile direct(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
@@ -1809,6 +1892,7 @@ void check_filesystems() {
     test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_overlay_volatile_writeback();
+    test_overlay_xino_overflow();
     test_verity_page_validation();
     test_tmpfs_limits();
     test_vfs_limits();

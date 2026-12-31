@@ -33,5 +33,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
 [[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
 [[nodiscard]] bool notify_expire(const IpsecStateSnapshot& state, bool hard);
+[[nodiscard]] bool notify_policy_expire(const IpsecPolicySnapshot& policy, usize slot, bool hard);
 
 }  // namespace net::pfkey

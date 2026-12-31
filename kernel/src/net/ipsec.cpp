@@ -62,6 +62,7 @@ constexpr u8 MINIOS_NET_IPSEC_POLICY_PROTOCOL_ANY = 0;
 constexpr usize MINIOS_NET_IPSEC_SELECTOR_TEXT_BYTES = 8;
 constexpr usize MINIOS_NET_IPSEC_FACADE_TEXT_BYTES = 16;
 constexpr u64 MINIOS_NET_IPSEC_ACQUIRE_THROTTLE_TICKS = 100;
+constexpr u64 MINIOS_NET_IPSEC_POLICY_SOFT_NOTIFY_SECONDS = 30;
 constexpr u32 MINIOS_NET_IPSEC_SPI_CURSOR_START = 0x00001000U;
 constexpr u64 MINIOS_NET_IPSEC_TICKS_PER_SECOND = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
 constexpr u64 MINIOS_NET_IPSEC_SEQUENCE_INITIAL = 1;
@@ -176,6 +177,21 @@ struct IpsecPolicyEntry {
     u8 template_destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u32 priority = 0;
     u64 last_acquire_tick = 0;
+    u64 soft_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 current_bytes = 0;
+    u64 current_packets = 0;
+    u64 add_tick = 0;
+    u64 use_tick = 0;
+    u64 soft_notify_tick = 0;
+    bool use_started = false;
+    bool soft_expired = false;
 };
 
 struct ConfigToken {
@@ -219,6 +235,17 @@ struct PendingAevent {
 };
 
 PendingAevent g_pending_aevents[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
+
+struct PendingPolicyExpire {
+    bool valid = false;
+    bool hard = false;
+    usize slot = 0;
+    IpsecPolicySnapshot policy{};
+};
+
+PendingPolicyExpire g_pending_policy_expires[MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES]{};
+
+void snapshot_policy(const IpsecPolicyEntry& entry, IpsecPolicySnapshot& out);
 
 void fill_state_snapshot_locked(const IpsecSaEntry& entry, IpsecStateSnapshot& out) {
     out = {};
@@ -288,11 +315,26 @@ void queue_aevent_locked(const IpsecSaEntry& entry, u32 flags) {
     }
 }
 
+void queue_policy_expire_locked(const IpsecPolicyEntry& entry, usize slot, bool hard) {
+    for (auto& pending : g_pending_policy_expires) {
+        if (pending.valid) {
+            continue;
+        }
+        pending.valid = true;
+        pending.hard = hard;
+        pending.slot = slot;
+        snapshot_policy(entry, pending.policy);
+        return;
+    }
+}
+
 void drain_pending_notifications() {
     for (;;) {
         PendingExpire expire{};
+        PendingPolicyExpire policy_expire{};
         PendingAevent aevent{};
         bool has_expire = false;
+        bool has_policy_expire = false;
         bool has_aevent = false;
         {
             sync::IrqLockGuard guard(g_ipsec_lock);
@@ -306,6 +348,17 @@ void drain_pending_notifications() {
                 break;
             }
             if (!has_expire) {
+                for (auto& slot : g_pending_policy_expires) {
+                    if (!slot.valid) {
+                        continue;
+                    }
+                    policy_expire = slot;
+                    slot = {};
+                    has_policy_expire = true;
+                    break;
+                }
+            }
+            if (!has_expire && !has_policy_expire) {
                 for (auto& slot : g_pending_aevents) {
                     if (!slot.valid) {
                         continue;
@@ -320,6 +373,11 @@ void drain_pending_notifications() {
         if (has_expire) {
             (void)pfkey::notify_expire(expire.state, expire.hard);
             (void)netlink_xfrm::notify_expire(expire.state, expire.hard);
+            continue;
+        }
+        if (has_policy_expire) {
+            (void)pfkey::notify_policy_expire(policy_expire.policy, policy_expire.slot, policy_expire.hard);
+            (void)netlink_xfrm::notify_policy_expire(policy_expire.policy, policy_expire.slot, policy_expire.hard);
             continue;
         }
         if (!has_aevent) {
@@ -344,6 +402,83 @@ bool elapsed_reached(u64 now, u64 start, u64 seconds) {
         return true;
     }
     return now - start >= seconds * MINIOS_NET_IPSEC_TICKS_PER_SECOND;
+}
+
+bool policy_lifetime_limit_valid(u64 value) {
+    return value != 0 && value != MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+}
+
+u64 normalize_policy_lifetime_limit(u64 value) {
+    return policy_lifetime_limit_valid(value) ? value : MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+}
+
+bool evaluate_policy_lifetime_locked(usize index, u64 now) {
+    auto& entry = g_ipsec_policies[index];
+    if (!entry.used) {
+        return false;
+    }
+    bool hard = limit_reached(entry.current_packets, entry.hard_packet_limit);
+    if (limit_reached(entry.current_bytes, entry.hard_byte_limit)) {
+        hard = true;
+    }
+    if (elapsed_reached(now, entry.add_tick, entry.hard_add_expires_seconds)) {
+        hard = true;
+    }
+    const auto use_base = entry.use_started ? entry.use_tick : entry.add_tick;
+    if (elapsed_reached(now, use_base, entry.hard_use_expires_seconds)) {
+        hard = true;
+    }
+    if (hard) {
+        queue_policy_expire_locked(entry, index, true);
+        entry = {};
+        return false;
+    }
+    bool soft = limit_reached(entry.current_packets, entry.soft_packet_limit);
+    if (limit_reached(entry.current_bytes, entry.soft_byte_limit)) {
+        soft = true;
+    }
+    if (elapsed_reached(now, entry.add_tick, entry.soft_add_expires_seconds)) {
+        soft = true;
+    }
+    if (elapsed_reached(now, use_base, entry.soft_use_expires_seconds)) {
+        soft = true;
+    }
+    if (soft) {
+        const auto notify_due = !entry.soft_expired || elapsed_reached(now, entry.soft_notify_tick,
+                                                                       MINIOS_NET_IPSEC_POLICY_SOFT_NOTIFY_SECONDS);
+        if (notify_due) {
+            entry.soft_expired = true;
+            entry.soft_notify_tick = now;
+            queue_policy_expire_locked(entry, index, false);
+        }
+    }
+    return true;
+}
+
+void evaluate_all_policies_locked(u64 now) {
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+        if (g_ipsec_policies[i].used) {
+            (void)evaluate_policy_lifetime_locked(i, now);
+        }
+    }
+}
+
+void account_policy_locked(usize index, u64 bytes, u64 now) {
+    auto& entry = g_ipsec_policies[index];
+    if (!entry.used) {
+        return;
+    }
+    if (!entry.use_started) {
+        entry.use_started = true;
+    }
+    entry.use_tick = now;
+    ++entry.current_packets;
+    if (UINT64_MAX - entry.current_bytes < bytes) {
+        entry.current_bytes = UINT64_MAX;
+    } else {
+        entry.current_bytes += bytes;
+    }
+    (void)evaluate_policy_lifetime_locked(index, now);
 }
 
 void check_aevent_locked(usize index, u64 now) {
@@ -1178,6 +1313,9 @@ i64 apply_policy_command(const ConfigToken* tokens, usize count) {
         for (auto& entry : g_ipsec_policies) {
             entry = {};
         }
+        for (auto& pending : g_pending_policy_expires) {
+            pending = {};
+        }
         return 0;
     }
     const bool adding = token_equals(tokens[1], MINIOS_NET_IPSEC_POLICY_ADD_WORD);
@@ -1211,6 +1349,7 @@ i64 apply_policy_command(const ConfigToken* tokens, usize count) {
     if (!parse_policy_action(tokens[8], entry.action)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    entry.add_tick = arch::timer::ticks();
     if (count == 10) {
         if (entry.action != MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC || !parse_protocol(tokens[9], entry.facade_protocol)) {
             return MINIOS_NET_IPSEC_ERR_EINVAL;
@@ -1257,6 +1396,9 @@ i64 apply_line(const char* line, usize length) {
         }
         for (auto& entry : g_ipsec_policies) {
             entry = {};
+        }
+        for (auto& pending : g_pending_policy_expires) {
+            pending = {};
         }
         return 0;
     }
@@ -1384,6 +1526,18 @@ void snapshot_policy(const IpsecPolicyEntry& entry, IpsecPolicySnapshot& out) {
     memcpy(out.template_source, entry.template_source, sizeof(out.template_source));
     memcpy(out.template_destination, entry.template_destination, sizeof(out.template_destination));
     out.priority = entry.priority;
+    out.soft_byte_limit = entry.soft_byte_limit;
+    out.hard_byte_limit = entry.hard_byte_limit;
+    out.soft_packet_limit = entry.soft_packet_limit;
+    out.hard_packet_limit = entry.hard_packet_limit;
+    out.soft_add_expires_seconds = entry.soft_add_expires_seconds;
+    out.hard_add_expires_seconds = entry.hard_add_expires_seconds;
+    out.soft_use_expires_seconds = entry.soft_use_expires_seconds;
+    out.hard_use_expires_seconds = entry.hard_use_expires_seconds;
+    out.current_bytes = entry.current_bytes;
+    out.current_packets = entry.current_packets;
+    out.add_time_seconds = entry.add_tick / MINIOS_NET_IPSEC_TICKS_PER_SECOND;
+    out.use_time_seconds = entry.use_started ? entry.use_tick / MINIOS_NET_IPSEC_TICKS_PER_SECOND : 0;
 }
 
 bool lookup_policy_sa_locked(const IpsecPolicyEntry& policy, u8 family, const u8* flow_destination, IpsecSaEntry& out,
@@ -1446,6 +1600,8 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
     bool notify_acquire = false;
     {
         sync::IrqLockGuard guard(g_ipsec_lock);
+        const auto now = arch::timer::ticks();
+        evaluate_all_policies_locked(now);
         if (!any_policy_locked(family)) {
             if (g_ipsec_default_block_out) {
                 record_policy_drop();
@@ -1468,7 +1624,6 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
                 if (!found) {
                     record_policy_drop();
                     drop = true;
-                    const auto now = arch::timer::ticks();
                     if (matched->last_acquire_tick == 0 ||
                         now >= matched->last_acquire_tick + MINIOS_NET_IPSEC_ACQUIRE_THROTTLE_TICKS) {
                         matched->last_acquire_tick = now ? now : 1;
@@ -1476,6 +1631,10 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
                         notify_acquire = true;
                     }
                 }
+            }
+            if (matched) {
+                const auto policy_index = static_cast<usize>(matched - g_ipsec_policies);
+                account_policy_locked(policy_index, upper_length, now);
             }
         }
     }
@@ -1757,6 +1916,23 @@ bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
     return true;
 }
 
+bool inbound_ipsec_policy_rejects(const IpsecPolicyEntry& policy, bool decapsulated, u8 applied_protocol,
+                                  bool tunneled) {
+    if (!decapsulated) {
+        return true;
+    }
+    if (policy.facade_protocol != 0 && policy.facade_protocol != applied_protocol) {
+        return true;
+    }
+    if (policy.facade_mode == MINIOS_NET_IPSEC_MODE_TUNNEL && !tunneled) {
+        return true;
+    }
+    if (policy.facade_mode == MINIOS_NET_IPSEC_MODE_TRANSPORT && tunneled) {
+        return true;
+    }
+    return false;
+}
+
 bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
                           usize upper_length, bool decapsulated, u8 applied_protocol, bool tunneled) {
     if (!src || !dst) {
@@ -1765,47 +1941,41 @@ bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_prot
     u16 source_port = 0;
     u16 destination_port = 0;
     extract_ports(upper_header, upper_length, upper_protocol, source_port, destination_port);
-    sync::IrqLockGuard guard(g_ipsec_lock);
-    if (!any_policy_locked(family)) {
-        if (g_ipsec_default_block_in) {
-            record_policy_drop();
-            return false;
+    bool allowed = true;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        const auto now = arch::timer::ticks();
+        evaluate_all_policies_locked(now);
+        if (!any_policy_locked(family)) {
+            if (g_ipsec_default_block_in) {
+                record_policy_drop();
+                allowed = false;
+            }
+        } else {
+            auto* const policy = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
+                                                             upper_protocol, source_port, destination_port);
+            if (!policy) {
+                if (g_ipsec_default_block_in) {
+                    record_policy_drop();
+                    allowed = false;
+                }
+            } else {
+                const auto policy_index = static_cast<usize>(policy - g_ipsec_policies);
+                const auto action = policy->action;
+                bool reject = action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
+                if (!reject && action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+                    reject = inbound_ipsec_policy_rejects(*policy, decapsulated, applied_protocol, tunneled);
+                }
+                if (reject) {
+                    record_policy_drop();
+                    allowed = false;
+                }
+                account_policy_locked(policy_index, upper_length, now);
+            }
         }
-        return true;
     }
-    const auto* const policy = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
-                                                           upper_protocol, source_port, destination_port);
-    if (!policy) {
-        if (g_ipsec_default_block_in) {
-            record_policy_drop();
-            return false;
-        }
-        return true;
-    }
-    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
-        return true;
-    }
-    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
-        record_policy_drop();
-        return false;
-    }
-    if (!decapsulated) {
-        record_policy_drop();
-        return false;
-    }
-    if (policy->facade_protocol != 0 && policy->facade_protocol != applied_protocol) {
-        record_policy_drop();
-        return false;
-    }
-    if (policy->facade_mode == MINIOS_NET_IPSEC_MODE_TUNNEL && !tunneled) {
-        record_policy_drop();
-        return false;
-    }
-    if (policy->facade_mode == MINIOS_NET_IPSEC_MODE_TRANSPORT && tunneled) {
-        record_policy_drop();
-        return false;
-    }
-    return true;
+    drain_pending_notifications();
+    return allowed;
 }
 
 }  // namespace
@@ -1841,6 +2011,9 @@ void ipsec_reset_all() {
         pending = {};
     }
     for (auto& pending : g_pending_aevents) {
+        pending = {};
+    }
+    for (auto& pending : g_pending_policy_expires) {
         pending = {};
     }
     g_ipsec_default_block_in = false;
@@ -1921,29 +2094,20 @@ bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out) {
     if (slot >= MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
         return false;
     }
-    sync::IrqLockGuard guard(g_ipsec_lock);
-    const auto& entry = g_ipsec_policies[slot];
-    out = {};
-    if (!entry.used) {
-        return false;
+    bool available = false;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        out = {};
+        if (g_ipsec_policies[slot].used) {
+            (void)evaluate_policy_lifetime_locked(slot, arch::timer::ticks());
+        }
+        if (g_ipsec_policies[slot].used) {
+            snapshot_policy(g_ipsec_policies[slot], out);
+            available = true;
+        }
     }
-    out.used = true;
-    out.family = entry.family;
-    out.direction = entry.direction;
-    memcpy(out.source, entry.source, sizeof(out.source));
-    memcpy(out.destination, entry.destination, sizeof(out.destination));
-    out.source_prefix = entry.source_prefix;
-    out.destination_prefix = entry.destination_prefix;
-    out.protocol = entry.protocol;
-    out.source_port = entry.source_port;
-    out.destination_port = entry.destination_port;
-    out.action = entry.action;
-    out.facade_protocol = entry.facade_protocol;
-    out.template_mode = entry.facade_mode;
-    memcpy(out.template_source, entry.template_source, sizeof(out.template_source));
-    memcpy(out.template_destination, entry.template_destination, sizeof(out.template_destination));
-    out.priority = entry.priority;
-    return true;
+    drain_pending_notifications();
+    return available;
 }
 
 i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
@@ -2371,34 +2535,50 @@ i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, 
     memcpy(entry.template_source, policy.template_source, sizeof(entry.template_source));
     memcpy(entry.template_destination, policy.template_destination, sizeof(entry.template_destination));
     entry.priority = policy.priority;
-    sync::IrqLockGuard guard(g_ipsec_lock);
-    usize existing = MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES;
-    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
-        if (!g_ipsec_policies[i].used) {
-            continue;
+    entry.soft_byte_limit = normalize_policy_lifetime_limit(policy.soft_byte_limit);
+    entry.hard_byte_limit = normalize_policy_lifetime_limit(policy.hard_byte_limit);
+    entry.soft_packet_limit = normalize_policy_lifetime_limit(policy.soft_packet_limit);
+    entry.hard_packet_limit = normalize_policy_lifetime_limit(policy.hard_packet_limit);
+    entry.soft_add_expires_seconds = normalize_policy_lifetime_limit(policy.soft_add_expires_seconds);
+    entry.hard_add_expires_seconds = normalize_policy_lifetime_limit(policy.hard_add_expires_seconds);
+    entry.soft_use_expires_seconds = normalize_policy_lifetime_limit(policy.soft_use_expires_seconds);
+    entry.hard_use_expires_seconds = normalize_policy_lifetime_limit(policy.hard_use_expires_seconds);
+    entry.add_tick = arch::timer::ticks();
+    i64 result = MINIOS_NET_IPSEC_ERR_ENOSPC;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        evaluate_all_policies_locked(entry.add_tick);
+        usize existing = MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES;
+        for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+            if (!g_ipsec_policies[i].used) {
+                continue;
+            }
+            if (policy_selectors_equal(g_ipsec_policies[i], entry)) {
+                existing = i;
+                break;
+            }
         }
-        if (policy_selectors_equal(g_ipsec_policies[i], entry)) {
-            existing = i;
-            break;
+        if (update_existing) {
+            if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+                g_ipsec_policies[existing] = entry;
+                slot = existing;
+                result = 0;
+            }
+        } else if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+            result = MINIOS_NET_IPSEC_ERR_EEXIST;
+        } else {
+            for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+                if (!g_ipsec_policies[i].used) {
+                    g_ipsec_policies[i] = entry;
+                    slot = i;
+                    result = 0;
+                    break;
+                }
+            }
         }
     }
-    if (update_existing) {
-        if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
-            g_ipsec_policies[existing] = entry;
-            slot = existing;
-            return 0;
-        }
-    } else if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
-        return MINIOS_NET_IPSEC_ERR_EEXIST;
-    }
-    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
-        if (!g_ipsec_policies[i].used) {
-            g_ipsec_policies[i] = entry;
-            slot = i;
-            return 0;
-        }
-    }
-    return MINIOS_NET_IPSEC_ERR_ENOSPC;
+    drain_pending_notifications();
+    return result;
 }
 
 bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi) {
@@ -2447,6 +2627,9 @@ void ipsec_flush_policies() {
     for (auto& entry : g_ipsec_policies) {
         entry = {};
     }
+    for (auto& pending : g_pending_policy_expires) {
+        pending = {};
+    }
 }
 
 bool ipsec_delete_policy_slot(usize slot) {
@@ -2458,6 +2641,11 @@ bool ipsec_delete_policy_slot(usize slot) {
         return false;
     }
     g_ipsec_policies[slot] = {};
+    for (auto& pending : g_pending_policy_expires) {
+        if (pending.valid && pending.slot == slot) {
+            pending = {};
+        }
+    }
     return true;
 }
 

@@ -63,6 +63,7 @@ constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDDELETE = 15;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDGET = 16;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDDUMP = 18;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDFLUSH = 19;
+constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDEXPIRE = 21;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDDELETE2 = 22;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_MIGRATE = 24;
 constexpr u16 MINIOS_NET_PFKEY_SADB_MAX = 24;
@@ -529,37 +530,6 @@ i64 parse_extensions(const u8* data, usize length, ParsedExtensions& out) {
     return 0;
 }
 
-bool lifetime_is_zero(const SadbLifetime& lifetime) {
-    if (lifetime.allocations != 0) {
-        return false;
-    }
-    if (lifetime.bytes != 0) {
-        return false;
-    }
-    if (lifetime.add_time != 0) {
-        return false;
-    }
-    return lifetime.use_time == 0;
-}
-
-i64 check_infinite_lifetimes(const ParsedExtensions& extensions) {
-    const u16 types[] = {MINIOS_NET_PFKEY_EXT_LIFETIME_HARD, MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT};
-    for (const auto type : types) {
-        if (!extensions.present[type]) {
-            continue;
-        }
-        if (extensions.length[type] < MINIOS_NET_PFKEY_LIFETIME_EXT_BYTES) {
-            return MINIOS_NET_PFKEY_ERR_EINVAL;
-        }
-        SadbLifetime lifetime{};
-        memcpy(&lifetime, extensions.data[type], sizeof(lifetime));
-        if (!lifetime_is_zero(lifetime)) {
-            return MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-        }
-    }
-    return 0;
-}
-
 u64 lifetime_packets_limit(u32 value) {
     if (value == 0 || value == UINT32_MAX) {
         return MINIOS_NET_IPSEC_LIFETIME_INFINITE;
@@ -612,6 +582,27 @@ bool parse_state_lifetimes(const ParsedExtensions& extensions, IpsecStateSnapsho
                                   out.soft_byte_limit, out.soft_add_expires_seconds, out.soft_use_expires_seconds,
                                   error)) {
         return false;
+    }
+    return true;
+}
+
+bool parse_policy_lifetimes(const ParsedExtensions& extensions, IpsecPolicySnapshot& out, i64& error) {
+    error = 0;
+    if (extensions.present[MINIOS_NET_PFKEY_EXT_LIFETIME_HARD]) {
+        if (!parse_lifetime_extension(extensions.data[MINIOS_NET_PFKEY_EXT_LIFETIME_HARD],
+                                      extensions.length[MINIOS_NET_PFKEY_EXT_LIFETIME_HARD], out.hard_packet_limit,
+                                      out.hard_byte_limit, out.hard_add_expires_seconds, out.hard_use_expires_seconds,
+                                      error)) {
+            return false;
+        }
+    }
+    if (extensions.present[MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT]) {
+        if (!parse_lifetime_extension(extensions.data[MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT],
+                                      extensions.length[MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT], out.soft_packet_limit,
+                                      out.soft_byte_limit, out.soft_add_expires_seconds, out.soft_use_expires_seconds,
+                                      error)) {
+            return false;
+        }
     }
     return true;
 }
@@ -854,10 +845,6 @@ bool parse_policy_request(const ParsedExtensions& extensions, IpsecPolicySnapsho
     if (error < 0) {
         return false;
     }
-    error = check_infinite_lifetimes(extensions);
-    if (error < 0) {
-        return false;
-    }
     if (!extensions.present[MINIOS_NET_PFKEY_EXT_POLICY]) {
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
@@ -877,6 +864,9 @@ bool parse_policy_request(const ParsedExtensions& extensions, IpsecPolicySnapsho
     }
     out = {};
     if (!parse_policy_selector(extensions, direction, out, error)) {
+        return false;
+    }
+    if (!parse_policy_lifetimes(extensions, out, error)) {
         return false;
     }
     out.priority = policy.priority;
@@ -1335,17 +1325,16 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
                         policy.destination_prefix, policy.destination_port, policy.destination)) {
         return false;
     }
-    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_HARD, MINIOS_NET_IPSEC_LIFETIME_INFINITE,
-                         MINIOS_NET_IPSEC_LIFETIME_INFINITE, MINIOS_NET_IPSEC_LIFETIME_INFINITE,
-                         MINIOS_NET_IPSEC_LIFETIME_INFINITE)) {
+    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_HARD, policy.hard_packet_limit,
+                         policy.hard_byte_limit, policy.hard_add_expires_seconds, policy.hard_use_expires_seconds)) {
         return false;
     }
-    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT, MINIOS_NET_IPSEC_LIFETIME_INFINITE,
-                         MINIOS_NET_IPSEC_LIFETIME_INFINITE, MINIOS_NET_IPSEC_LIFETIME_INFINITE,
-                         MINIOS_NET_IPSEC_LIFETIME_INFINITE)) {
+    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT, policy.soft_packet_limit,
+                         policy.soft_byte_limit, policy.soft_add_expires_seconds, policy.soft_use_expires_seconds)) {
         return false;
     }
-    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_CURRENT, 0, 0, 0, 0)) {
+    if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_CURRENT, policy.current_packets,
+                         policy.current_bytes, policy.add_time_seconds, policy.use_time_seconds)) {
         return false;
     }
     if (!append_policy_extension(buffer, capacity, used, policy, static_cast<u32>(slot + 1))) {
@@ -2348,6 +2337,24 @@ bool notify_expire(const IpsecStateSnapshot& state, bool hard) {
         if ((socket->registered_mask & bit) == 0) {
             continue;
         }
+        if (enqueue_message(*socket, buffer, length)) {
+            delivered = true;
+        }
+    }
+    return delivered;
+}
+
+bool notify_policy_expire(const IpsecPolicySnapshot& policy, usize slot, bool hard) {
+    (void)hard;
+    u8 buffer[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_policy_message(policy, slot, MINIOS_NET_PFKEY_SADB_X_SPDEXPIRE, 0, 0, buffer, sizeof(buffer), length)) {
+        return false;
+    }
+    bool delivered = false;
+    sync::IrqLockGuard guard(g_pfkey_registry_lock);
+    for (auto* node = g_pfkey_sockets.next; node != &g_pfkey_sockets; node = node->next) {
+        auto* const socket = lib::container_of(node, &PfkeySocket::registry_link);
         if (enqueue_message(*socket, buffer, length)) {
             delivered = true;
         }

@@ -136,6 +136,18 @@ struct IpsecPolicySnapshot {
     u8 template_source[16]{};
     u8 template_destination[16]{};
     u32 priority = 0;
+    u64 soft_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 current_bytes = 0;
+    u64 current_packets = 0;
+    u64 add_time_seconds = 0;
+    u64 use_time_seconds = 0;
 };
 
 [[nodiscard]] bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out);

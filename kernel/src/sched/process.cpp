@@ -27,6 +27,7 @@ constexpr i64 MINIOS_SCHED_PTRACE_EIO_CODE = -5;
 constexpr i64 MINIOS_SCHED_PTRACE_ENOSYS_CODE = -38;
 constexpr u32 MINIOS_SCHED_PTRACE_PENDING_ATTACH = 1;
 constexpr u32 MINIOS_SCHED_PTRACE_PENDING_INTERRUPT = 2;
+constexpr u32 MINIOS_SCHED_PTRACE_PENDING_NOTIFY = 3;
 constexpr u32 MINIOS_SCHED_PTRACE_EBREAK_INSN = 0x9002;
 constexpr u32 MINIOS_SCHED_PTRACE_SYSCALL_ECALL_INSN = 0x00000073;
 constexpr u32 MINIOS_SCHED_PTRACE_EBREAK_32_INSN = 0x00100073;
@@ -298,6 +299,15 @@ void synthesize_ptrace_siginfo(Task& task, u32 stop_signal, u32 event) {
     if (stop_signal == MINIOS_SCHED_SIGNAL_STOP_NUMBER && event == 0) {
         info.number = static_cast<i32>(MINIOS_SCHED_SIGNAL_STOP_NUMBER);
         info.code = MINIOS_SCHED_SIGNAL_KERNEL_CODE;
+        task.ptrace_siginfo_valid = true;
+        return;
+    }
+    if (event == proc::ptrace::MINIOS_PROC_PTRACE_EVENT_STOP && stop_signal != MINIOS_SCHED_SIGNAL_TRAP_NUMBER) {
+        info.number = static_cast<i32>(stop_signal);
+        info.code = static_cast<i32>(stop_signal | (event << 8));
+        if (task.process) {
+            info.payload[0] = static_cast<u64>(task.visible_pid()) | (static_cast<u64>(task.process->uid) << 32);
+        }
         task.ptrace_siginfo_valid = true;
         return;
     }
@@ -722,6 +732,61 @@ void drop_locked(Process& p, u64 bits) {
     p.pending.store(p.pending.load() & ~bits);
 }
 
+bool ptrace_mark_async_notify(Task& task) {
+    if (!task.ptrace_tracer || !task.ptrace_seized) {
+        return false;
+    }
+    if (!task.ptrace_pending_stop) {
+        task.ptrace_pending_stop = MINIOS_SCHED_PTRACE_PENDING_NOTIFY;
+    }
+    task.interrupted.store(true);
+    wake_up_task(&task);
+    return true;
+}
+
+bool ptrace_notify_seized_locked(Process& process, const Task* skip = nullptr) {
+    bool marked = false;
+    if (process.owner && process.owner != skip) {
+        marked = ptrace_mark_async_notify(*process.owner);
+    }
+    auto& head = process.members;
+    for (auto* link = head.next; link != &head; link = link->next) {
+        auto* const member = lib::container_of(link, &Task::member_link);
+        if (member == skip) {
+            continue;
+        }
+        if (ptrace_mark_async_notify(*member)) {
+            marked = true;
+        }
+    }
+    return marked;
+}
+
+bool ptrace_wait_while_listening(Task& task, Process& process) {
+    while (task.ptrace_listening) {
+        if (task.ptrace_pending_stop != 0) {
+            break;
+        }
+        if (task.io_canceled.load()) {
+            return false;
+        }
+        sleep_until(process.changes, [&]() {
+            if (!task.ptrace_listening) {
+                return true;
+            }
+            if (task.ptrace_pending_stop != 0) {
+                return true;
+            }
+            return task.io_canceled.load();
+        });
+    }
+    if (task.io_canceled.load()) {
+        return false;
+    }
+    task.ptrace_listening = false;
+    return true;
+}
+
 bool post_locked(Task& target, const SignalRecord& record, bool directed) {
     auto& p = *target.process;
     const auto sig = record.number;
@@ -747,9 +812,16 @@ bool post_locked(Task& target, const SignalRecord& record, bool directed) {
             drop_locked(p, signal_bit(n));
         }
         if (traced) {
+            auto changed = false;
             if (p.stopped.exchange(false)) {
                 p.stop_event = 0;
                 p.continued = true;
+                changed = true;
+            }
+            if (ptrace_notify_seized_locked(p)) {
+                changed = true;
+            }
+            if (changed) {
                 detail::notify_change_locked(p);
             }
             return directed ? queue_thread_locked(target, record) : queue_process_locked(p, record);
@@ -2263,33 +2335,17 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             const auto stop_signal = kind == MINIOS_SCHED_PTRACE_PENDING_ATTACH ? MINIOS_SCHED_SIGNAL_STOP_NUMBER
                                                                                 : MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
             const auto event =
-                kind == MINIOS_SCHED_PTRACE_PENDING_INTERRUPT ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_STOP : 0;
+                (kind == MINIOS_SCHED_PTRACE_PENDING_INTERRUPT || kind == MINIOS_SCHED_PTRACE_PENDING_NOTIFY)
+                    ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_STOP
+                    : 0;
             const auto keep = ptrace_stop_task(task, *frame, stop_signal, event, 0);
             if (!keep || task.io_canceled.load()) {
                 return false;
             }
             if (task.ptrace_listening) {
-                while (task.ptrace_listening) {
-                    if (task.ptrace_pending_stop != 0) {
-                        break;
-                    }
-                    if (task.io_canceled.load()) {
-                        return false;
-                    }
-                    sleep_until(p.changes, [&]() {
-                        if (!task.ptrace_listening) {
-                            return true;
-                        }
-                        if (task.ptrace_pending_stop != 0) {
-                            return true;
-                        }
-                        return task.io_canceled.load();
-                    });
-                }
-                if (task.io_canceled.load()) {
+                if (!ptrace_wait_while_listening(task, p)) {
                     return false;
                 }
-                task.ptrace_listening = false;
                 continue;
             }
             if (task.ptrace_resume_signal) {
@@ -2371,7 +2427,31 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             continue;
         }
         if (default_stop(number) && !action.handler) {
+            const auto was_stopped = p.stopped.load();
             transition_locked(p, number);
+            if (task.ptrace_seized) {
+                if (!was_stopped) {
+                    if (ptrace_notify_seized_locked(p, &task)) {
+                        detail::notify_change_locked(p);
+                    }
+                }
+                auto trap_signal = number;
+                if (!p.stopped.load()) {
+                    trap_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
+                }
+                task.ptrace_pending_stop = 0;
+                task.ptrace_siginfo_valid = false;
+                const auto keep =
+                    ptrace_stop_task(task, *frame, trap_signal, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_STOP, 0);
+                if (!keep || task.io_canceled.load()) {
+                    return false;
+                }
+                if (task.ptrace_listening) {
+                    if (!ptrace_wait_while_listening(task, p)) {
+                        return false;
+                    }
+                }
+            }
             continue;
         }
         if (action.flags & MINIOS_SCHED_SIGNAL_RESET_FLAG) {

@@ -273,14 +273,17 @@ constexpr u64 MINIOS_PROC_LINUX_PRLIMIT64_NUMBER = 261;
 constexpr u64 MINIOS_PROC_LINUX_ADD_KEY_NUMBER = 217;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_NUMBER = 219;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_KEYRING_ID = 0;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_REVOKE = 3;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_DESCRIBE = 6;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_CLEAR = 7;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_UNLINK = 9;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SEARCH = 10;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_READ = 11;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INVALIDATE = 21;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr usize MINIOS_PROC_LINUX_KEY_TYPE_BYTES = 32;
 constexpr usize MINIOS_PROC_LINUX_KEY_DESC_BYTES = 64;
+constexpr usize MINIOS_PROC_LINUX_KEY_DESCRIBE_LINE_BYTES = 128;
 constexpr usize MINIOS_PROC_LINUX_KEY_RESTRICTION_BYTES = 64;
 constexpr i64 MINIOS_PROC_LINUX_EBADMSG_CODE = -74;
 constexpr i64 MINIOS_PROC_LINUX_ENOKEY_CODE = -126;
@@ -4633,10 +4636,28 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
         return fs::MINIOS_FS_VERITY_KEYRING_SERIAL;
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_DESCRIBE) {
-        if (!keyring_id_matches(arg2)) {
+        if (keyring_id_matches(arg2)) {
+            return keyctl_describe_ring(arg3, arg4);
+        }
+        const auto serial = static_cast<i64>(arg2);
+        if (serial <= 0) {
             return MINIOS_PROC_LINUX_ENOKEY_CODE;
         }
-        return keyctl_describe_ring(arg3, arg4);
+        char line[MINIOS_PROC_LINUX_KEY_DESCRIBE_LINE_BYTES]{};
+        const auto length = fs::verity_keyring_describe_cert(static_cast<u32>(serial), line, sizeof(line));
+        if (length < 0) {
+            return length;
+        }
+        if (!arg3) {
+            return length;
+        }
+        if (arg4 < static_cast<u64>(length)) {
+            return MINIOS_PROC_LINUX_ERANGE_CODE;
+        }
+        if (!copy_to_user(arg3, line, static_cast<usize>(length))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return length;
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_CLEAR) {
         if (!keyring_id_matches(arg2)) {
@@ -4658,26 +4679,68 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
         return keyctl_search_call(arg2, arg3, arg4);
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_READ) {
-        if (!keyring_id_matches(arg2)) {
+        if (keyring_id_matches(arg2)) {
+            usize required = 0;
+            (void)fs::verity_keyring_read_serials(nullptr, 0, required);
+            if (!arg3) {
+                return static_cast<i64>(required);
+            }
+            if (arg4 < required) {
+                return MINIOS_PROC_LINUX_ERANGE_CODE;
+            }
+            u32 serials[fs::MINIOS_FS_VERITY_KEYRING_CERT_LIMIT]{};
+            const auto read = fs::verity_keyring_read_serials(serials, sizeof(serials), required);
+            if (read < 0) {
+                return read;
+            }
+            if (!copy_to_user(arg3, serials, required)) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            return static_cast<i64>(required);
+        }
+        const auto serial = static_cast<i64>(arg2);
+        if (serial <= 0) {
             return MINIOS_PROC_LINUX_ENOKEY_CODE;
         }
         usize required = 0;
-        (void)fs::verity_keyring_read_serials(nullptr, 0, required);
+        const auto status = fs::verity_keyring_read_cert(static_cast<u32>(serial), nullptr, 0, required);
+        if (status < 0) {
+            return status;
+        }
         if (!arg3) {
             return static_cast<i64>(required);
         }
         if (arg4 < required) {
             return MINIOS_PROC_LINUX_ERANGE_CODE;
         }
-        u32 serials[fs::MINIOS_FS_VERITY_KEYRING_CERT_LIMIT]{};
-        const auto read = fs::verity_keyring_read_serials(serials, sizeof(serials), required);
+        auto* const certificate = new u8[required]();
+        if (!certificate) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        const auto read = fs::verity_keyring_read_cert(static_cast<u32>(serial), certificate, required, required);
         if (read < 0) {
+            delete[] certificate;
             return read;
         }
-        if (!copy_to_user(arg3, serials, required)) {
+        const auto copied = copy_to_user(arg3, certificate, required);
+        delete[] certificate;
+        if (!copied) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         return static_cast<i64>(required);
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_REVOKE || option == MINIOS_PROC_LINUX_KEYCTL_INVALIDATE) {
+        const auto serial = static_cast<i64>(arg2);
+        if (serial <= 0) {
+            return MINIOS_PROC_LINUX_ENOKEY_CODE;
+        }
+        if (keyring_id_matches(arg2)) {
+            return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
+        }
+        if (option == MINIOS_PROC_LINUX_KEYCTL_REVOKE) {
+            return fs::verity_keyring_revoke(static_cast<u32>(serial));
+        }
+        return fs::verity_keyring_invalidate(static_cast<u32>(serial));
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING) {
         if (!keyring_id_matches(arg2)) {

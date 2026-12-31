@@ -76,11 +76,15 @@ constexpr i64 MINIOS_FS_VERITY_ERR_ERANGE = -34;
 constexpr i64 MINIOS_FS_VERITY_ERR_EBADMSG = -74;
 constexpr i64 MINIOS_FS_VERITY_ERR_ENOKEY = -126;
 constexpr i64 MINIOS_FS_VERITY_ERR_EKEYREJECTED = -129;
+constexpr i64 MINIOS_FS_VERITY_ERR_EKEYREVOKED = -128;
+constexpr char MINIOS_FS_VERITY_CERT_DESCRIBE_PREFIX[] = "asymmetric;0;0;3f010000;";
+constexpr char MINIOS_FS_VERITY_CERT_DESCRIBE_SUFFIX = '\n';
 constexpr u32 MINIOS_FS_VERITY_KEYRING_FIRST_CERT_SERIAL = 0x40000001U;
 constexpr usize MINIOS_FS_VERITY_FORMATTED_DIGEST_PREFIX = 12;
 
 struct VerityKeyringSlot {
     bool used = false;
+    bool revoked = false;
     u32 serial = 0;
     u32 size = 0;
     char description[MINIOS_FS_VERITY_KEYRING_DESC_BYTES]{};
@@ -122,7 +126,7 @@ i64 verify_digest_signature(u8 algorithm, const u8* digest, usize digest_size, c
         sync::IrqLockGuard guard(g_verity_keyring_lock);
         for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
             const auto& slot = g_verity_keyring_slots[i];
-            if (!slot.used) {
+            if (!slot.used || slot.revoked) {
                 continue;
             }
             memcpy(snapshot + snapshot_offset, slot.der, slot.size);
@@ -1316,6 +1320,9 @@ i64 verity_keyring_add(const char* description, const u8* cert, usize cert_size)
         if (strcmp(slot.description, description) != 0) {
             continue;
         }
+        if (slot.revoked) {
+            return MINIOS_FS_VERITY_ERR_EKEYREVOKED;
+        }
         memcpy(slot.der, cert, cert_size);
         slot.size = static_cast<u32>(cert_size);
         return static_cast<i64>(slot.serial);
@@ -1326,6 +1333,7 @@ i64 verity_keyring_add(const char* description, const u8* cert, usize cert_size)
             continue;
         }
         slot.used = true;
+        slot.revoked = false;
         slot.serial = g_verity_keyring_next_serial++;
         slot.size = static_cast<u32>(cert_size);
         memset(slot.description, 0, sizeof(slot.description));
@@ -1341,6 +1349,7 @@ i64 verity_keyring_clear() {
     for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
         auto& slot = g_verity_keyring_slots[i];
         slot.used = false;
+        slot.revoked = false;
         slot.serial = 0;
         slot.size = 0;
         memset(slot.description, 0, sizeof(slot.description));
@@ -1357,6 +1366,7 @@ i64 verity_keyring_remove(u32 serial) {
             continue;
         }
         slot.used = false;
+        slot.revoked = false;
         slot.serial = 0;
         slot.size = 0;
         memset(slot.description, 0, sizeof(slot.description));
@@ -1364,6 +1374,108 @@ i64 verity_keyring_remove(u32 serial) {
         return 0;
     }
     return MINIOS_FS_VERITY_ERR_ENOKEY;
+}
+
+i64 verity_keyring_revoke(u32 serial) {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        if (!g_verity_keyring_slots[i].used || g_verity_keyring_slots[i].serial != serial) {
+            continue;
+        }
+        g_verity_keyring_slots[i].revoked = true;
+        return 0;
+    }
+    return MINIOS_FS_VERITY_ERR_ENOKEY;
+}
+
+i64 verity_keyring_invalidate(u32 serial) {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        auto& slot = g_verity_keyring_slots[i];
+        if (!slot.used || slot.serial != serial) {
+            continue;
+        }
+        if (slot.revoked) {
+            return MINIOS_FS_VERITY_ERR_EKEYREVOKED;
+        }
+        slot.revoked = true;
+        return 0;
+    }
+    return MINIOS_FS_VERITY_ERR_ENOKEY;
+}
+
+i64 verity_keyring_describe_cert(u32 serial, char* out, usize capacity) {
+    char description[MINIOS_FS_VERITY_KEYRING_DESC_BYTES]{};
+    bool revoked = false;
+    bool found = false;
+    {
+        sync::IrqLockGuard guard(g_verity_keyring_lock);
+        for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+            const auto& slot = g_verity_keyring_slots[i];
+            if (!slot.used || slot.serial != serial) {
+                continue;
+            }
+            memcpy(description, slot.description, sizeof(description));
+            revoked = slot.revoked;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return MINIOS_FS_VERITY_ERR_ENOKEY;
+    }
+    if (revoked) {
+        return MINIOS_FS_VERITY_ERR_EKEYREVOKED;
+    }
+    const auto prefix_length = strlen(MINIOS_FS_VERITY_CERT_DESCRIBE_PREFIX);
+    const auto description_length = strlen(description);
+    const auto length = prefix_length + description_length + 1;
+    if (!out) {
+        return static_cast<i64>(length);
+    }
+    if (capacity < length) {
+        return MINIOS_FS_VERITY_ERR_ERANGE;
+    }
+    memcpy(out, MINIOS_FS_VERITY_CERT_DESCRIBE_PREFIX, prefix_length);
+    memcpy(out + prefix_length, description, description_length);
+    out[prefix_length + description_length] = MINIOS_FS_VERITY_CERT_DESCRIBE_SUFFIX;
+    return static_cast<i64>(length);
+}
+
+i64 verity_keyring_read_cert(u32 serial, u8* out, usize capacity, usize& required) {
+    u8 der[MINIOS_FS_VERITY_KEYRING_CERT_BYTES]{};
+    usize size = 0;
+    bool revoked = false;
+    bool found = false;
+    {
+        sync::IrqLockGuard guard(g_verity_keyring_lock);
+        for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+            const auto& slot = g_verity_keyring_slots[i];
+            if (!slot.used || slot.serial != serial) {
+                continue;
+            }
+            size = slot.size;
+            memcpy(der, slot.der, size);
+            revoked = slot.revoked;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return MINIOS_FS_VERITY_ERR_ENOKEY;
+    }
+    if (revoked) {
+        return MINIOS_FS_VERITY_ERR_EKEYREVOKED;
+    }
+    required = size;
+    if (!out) {
+        return 0;
+    }
+    if (capacity < size) {
+        return MINIOS_FS_VERITY_ERR_ERANGE;
+    }
+    memcpy(out, der, size);
+    return 0;
 }
 
 i64 verity_keyring_find(const char* description) {
@@ -1374,7 +1486,7 @@ i64 verity_keyring_find(const char* description) {
     for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
         const auto& slot = g_verity_keyring_slots[i];
         if (slot.used && strcmp(slot.description, description) == 0) {
-            return static_cast<i64>(slot.serial);
+            return slot.revoked ? MINIOS_FS_VERITY_ERR_EKEYREVOKED : static_cast<i64>(slot.serial);
         }
     }
     return MINIOS_FS_VERITY_ERR_ENOKEY;

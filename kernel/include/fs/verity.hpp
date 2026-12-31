@@ -39,6 +39,12 @@ i64 verity_ioctl(File* file, u64 request, u64 argument);
 i64 verity_keyring_clear();
 // 从 ".fs-verity" 密钥环移除指定证书序列号。
 i64 verity_keyring_remove(u32 serial);
+// 撤销或失效指定证书；撤销后不再参与验签，仍可通过 unlink 移除。
+i64 verity_keyring_revoke(u32 serial);
+i64 verity_keyring_invalidate(u32 serial);
+// 描述/读取指定证书；out 为空时返回长度，吊销返回 -EKEYREVOKED。
+i64 verity_keyring_describe_cert(u32 serial, char* out, usize capacity);
+i64 verity_keyring_read_cert(u32 serial, u8* out, usize capacity, usize& required);
 // 按描述查找 ".fs-verity" 密钥环中的证书序列号。
 [[nodiscard]] i64 verity_keyring_find(const char* description);
 // 将 ".fs-verity" 密钥环置为禁止继续添加证书。

@@ -2118,10 +2118,13 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_CRL28_FILE[] = "/tmp/abi/ovl-adv/l
 constexpr char MINIOS_LAB_FS_REQUIRE_SIGNATURES_PATH[] = "/proc/sys/fs/verity/require_signatures";
 constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_FS_VERITY_KEYRING = -11;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID = 0;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_REVOKE = 3;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_DESCRIBE = 6;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CLEAR = 7;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_UNLINK = 9;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SEARCH = 10;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_READ = 11;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INVALIDATE = 21;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_UPPER[] = "/tmp/abi/ovl-adv/storage/fsverity-upper";
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_WORK[] = "/tmp/abi/ovl-adv/storage/fsverity-work";
@@ -28700,6 +28703,116 @@ int32_t run_overlay_fsverity_checks() {
                                           MINIOS_LAB_FS_OVL_ADV_FSVERITY_CRL28_SIG,
                                           MINIOS_LAB_FS_OVL_ADV_FSVERITY_CRL28_SIG_SIZE, EKEYREJECTED)) {
         return 72;
+    }
+    char cert_describe[128]{};
+    const auto certificate_describe_length =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, chain_root_serial, cert_describe, sizeof(cert_describe), 0);
+    if (certificate_describe_length !=
+        static_cast<long>(strlen("asymmetric;0;0;3f010000;minios-fsverity-chain-root\n"))) {
+        return 73;
+    }
+    if (strcmp(cert_describe, "asymmetric;0;0;3f010000;minios-fsverity-chain-root\n") != 0) {
+        return 73;
+    }
+    const auto certificate_read_required = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, chain_root_serial, 0, 0, 0);
+    if (certificate_read_required != static_cast<long>(MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT_SIZE)) {
+        return 74;
+    }
+    uint8_t certificate_readback[MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT_SIZE]{};
+    const auto certificate_read = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, chain_root_serial,
+                                          certificate_readback, sizeof(certificate_readback), 0);
+    if (certificate_read != static_cast<long>(sizeof(certificate_readback))) {
+        return 74;
+    }
+    if (memcmp(certificate_readback, MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT, sizeof(certificate_readback)) !=
+        0) {
+        return 74;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_REVOKE, chain_root_serial, 0, 0, 0) != 0) {
+        return 75;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, chain_root_serial, cert_describe, sizeof(cert_describe),
+                0) != -1 ||
+        errno != EKEYREVOKED) {
+        return 76;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, chain_root_serial, certificate_readback,
+                sizeof(certificate_readback), 0) != -1 ||
+        errno != EKEYREVOKED) {
+        return 76;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring_serial, "asymmetric", "minios-fsverity-chain-root", 0) !=
+            -1 ||
+        errno != EKEYREVOKED) {
+        return 76;
+    }
+    errno = 0;
+    if (syscall(SYS_add_key, "asymmetric", "minios-fsverity-chain-root", MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT,
+                MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT_SIZE,
+                static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_FS_VERITY_KEYRING)) != -1 ||
+        errno != EKEYREVOKED) {
+        return 76;
+    }
+    const auto revoked_chain_fd = open(MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_FILE, O_RDONLY);
+    if (revoked_chain_fd >= 0 || errno != ENOKEY) {
+        if (revoked_chain_fd >= 0) {
+            close(revoked_chain_fd);
+        }
+        return 77;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, chain_root_serial, ring_serial, 0, 0) != 0) {
+        return 78;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring_serial, "asymmetric", "minios-fsverity-chain-root", 0) !=
+            -1 ||
+        errno != ENOKEY) {
+        return 78;
+    }
+    const auto replacement_root_serial =
+        syscall(SYS_add_key, "asymmetric", "minios-fsverity-chain-root", MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT,
+                MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT_CERT_SIZE,
+                static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_FS_VERITY_KEYRING));
+    if (replacement_root_serial <= 0) {
+        return 79;
+    }
+    const auto replacement_chain_fd = open(MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_FILE, O_RDONLY);
+    if (replacement_chain_fd < 0) {
+        return 79;
+    }
+    close(replacement_chain_fd);
+    const auto invalidation_serial =
+        syscall(SYS_add_key, "asymmetric", "minios-fsverity-invalidate",
+                MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT0_CERT, MINIOS_LAB_FS_OVL_ADV_FSVERITY_CHAIN_ROOT0_CERT_SIZE,
+                static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_FS_VERITY_KEYRING));
+    if (invalidation_serial <= 0) {
+        return 80;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_INVALIDATE, invalidation_serial, 0, 0, 0) != 0) {
+        return 80;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, invalidation_serial, cert_describe, sizeof(cert_describe),
+                0) != -1 ||
+        errno != EKEYREVOKED) {
+        return 81;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_INVALIDATE, invalidation_serial, 0, 0, 0) != -1 ||
+        errno != EKEYREVOKED) {
+        return 81;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, invalidation_serial, ring_serial, 0, 0) != 0) {
+        return 82;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring_serial, "asymmetric", "minios-fsverity-invalidate", 0) !=
+            -1 ||
+        errno != ENOKEY) {
+        return 82;
     }
     if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING, ring_serial, 0, 0, 0) != 0) {
         return 68;

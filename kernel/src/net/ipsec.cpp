@@ -2244,7 +2244,33 @@ i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, c
     return 0;
 }
 
-i64 ipsec_migrate(const IpsecMigrateRequest& request) {
+bool migrate_bundle_valid(const IpsecMigrateBundle& bundle) {
+    if (bundle.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && bundle.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    if (bundle.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && bundle.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return false;
+    }
+    if (address_is_zero(bundle.new_source) || address_is_zero(bundle.new_destination)) {
+        return false;
+    }
+    return true;
+}
+
+bool migrate_bundle_old_equal(const IpsecMigrateBundle& left, const IpsecMigrateBundle& right) {
+    if (left.protocol != right.protocol || left.mode != right.mode) {
+        return false;
+    }
+    if (left.reqid != right.reqid) {
+        return false;
+    }
+    if (memcmp(left.old_source, right.old_source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+        return false;
+    }
+    return memcmp(left.old_destination, right.old_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0;
+}
+
+i64 validate_migrate_request(const IpsecMigrateRequest& request) {
     if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
@@ -2252,11 +2278,90 @@ i64 ipsec_migrate(const IpsecMigrateRequest& request) {
         request.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    if (request.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && request.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+    if (request.bundle_count == 0 || request.bundle_count > MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    if (request.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && request.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        if (!migrate_bundle_valid(request.bundles[i])) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        for (usize j = i + 1; j < request.bundle_count; ++j) {
+            if (migrate_bundle_old_equal(request.bundles[i], request.bundles[j])) {
+                return MINIOS_NET_IPSEC_ERR_EINVAL;
+            }
+        }
+    }
+    return 0;
+}
+
+bool migrate_bundle_matches_policy(const IpsecPolicyEntry& policy, const IpsecMigrateBundle& bundle) {
+    if (policy.facade_protocol != bundle.protocol || policy.facade_mode != bundle.mode) {
+        return false;
+    }
+    if (bundle.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return true;
+    }
+    if (!address_is_zero(policy.template_source) &&
+        memcmp(policy.template_source, bundle.old_source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+        return false;
+    }
+    if (!address_is_zero(policy.template_destination) &&
+        memcmp(policy.template_destination, bundle.old_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+        return false;
+    }
+    return true;
+}
+
+usize find_migrate_state_locked(u8 family, const IpsecMigrateBundle& bundle) {
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+        const auto& entry = g_ipsec_entries[i];
+        if (!entry.used || entry.state != MINIOS_NET_IPSEC_STATE_MATURE) {
+            continue;
+        }
+        if (entry.family != family || entry.protocol != bundle.protocol) {
+            continue;
+        }
+        if (entry.mode != bundle.mode) {
+            continue;
+        }
+        if (bundle.reqid != 0 && entry.reqid != bundle.reqid) {
+            continue;
+        }
+        if (memcmp(entry.source, bundle.old_source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+            continue;
+        }
+        if (memcmp(entry.destination, bundle.old_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+            continue;
+        }
+        return i;
+    }
+    return MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
+}
+
+bool migrate_state_slot_collides_locked(usize slot, const IpsecMigrateBundle& bundle) {
+    const auto& migrating = g_ipsec_entries[slot];
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+        if (i == slot || !g_ipsec_entries[i].used) {
+            continue;
+        }
+        const auto& candidate = g_ipsec_entries[i];
+        if (candidate.family != migrating.family || candidate.protocol != migrating.protocol) {
+            continue;
+        }
+        if (candidate.spi != migrating.spi) {
+            continue;
+        }
+        if (memcmp(candidate.destination, bundle.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+i64 ipsec_migrate(const IpsecMigrateRequest& request) {
+    const auto validation = validate_migrate_request(request);
+    if (validation < 0) {
+        return validation;
     }
     IpsecPolicyEntry selector{};
     selector.used = true;
@@ -2284,55 +2389,75 @@ i64 ipsec_migrate(const IpsecMigrateRequest& request) {
     if (policy_slot == MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
         return MINIOS_NET_IPSEC_ERR_ENOENT;
     }
-    usize state_slot = MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
-    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
-        const auto& entry = g_ipsec_entries[i];
-        if (!entry.used || entry.state != MINIOS_NET_IPSEC_STATE_MATURE) {
+    usize state_slots[MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES]{};
+    for (auto& slot : state_slots) {
+        slot = MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
+    }
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        const auto slot = find_migrate_state_locked(request.family, request.bundles[i]);
+        for (usize j = 0; j < i; ++j) {
+            if (state_slots[j] == slot && slot != MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+                return MINIOS_NET_IPSEC_ERR_EINVAL;
+            }
+        }
+        state_slots[i] = slot;
+    }
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        if (state_slots[i] == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
             continue;
         }
-        if (entry.family != request.family || entry.protocol != request.protocol) {
-            continue;
-        }
-        if (entry.mode != request.mode) {
-            continue;
-        }
-        if (memcmp(entry.source, request.old_source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
-            continue;
-        }
-        if (memcmp(entry.destination, request.old_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
-            state_slot = i;
-            break;
+        if (migrate_state_slot_collides_locked(state_slots[i], request.bundles[i])) {
+            return MINIOS_NET_IPSEC_ERR_EEXIST;
         }
     }
-    if (state_slot != MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
-        const auto& migrating = g_ipsec_entries[state_slot];
-        for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
-            if (i == state_slot || !g_ipsec_entries[i].used) {
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        if (state_slots[i] == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+            continue;
+        }
+        for (usize j = i + 1; j < request.bundle_count; ++j) {
+            if (state_slots[j] == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
                 continue;
             }
-            if (g_ipsec_entries[i].family != migrating.family || g_ipsec_entries[i].protocol != migrating.protocol) {
+            const auto& left = g_ipsec_entries[state_slots[i]];
+            const auto& right = g_ipsec_entries[state_slots[j]];
+            if (left.protocol != right.protocol || left.spi != right.spi) {
                 continue;
             }
-            if (g_ipsec_entries[i].spi != migrating.spi) {
-                continue;
-            }
-            if (memcmp(g_ipsec_entries[i].destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
+            if (memcmp(request.bundles[i].new_destination, request.bundles[j].new_destination,
+                       MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
                 return MINIOS_NET_IPSEC_ERR_EEXIST;
             }
         }
-        auto& entry = g_ipsec_entries[state_slot];
-        memcpy(entry.source, request.new_source, sizeof(entry.source));
-        memcpy(entry.destination, request.new_destination, sizeof(entry.destination));
-        if (request.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
-            memcpy(entry.tunnel_source, request.new_source, sizeof(entry.tunnel_source));
-            memcpy(entry.tunnel_destination, request.new_destination, sizeof(entry.tunnel_destination));
+    }
+    usize matched_bundle = MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES;
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        if (migrate_bundle_matches_policy(g_ipsec_policies[policy_slot], request.bundles[i])) {
+            matched_bundle = i;
+            break;
         }
     }
+    if (matched_bundle == MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
+        return MINIOS_NET_IPSEC_ERR_ENODATA;
+    }
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        if (state_slots[i] == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+            continue;
+        }
+        const auto& bundle = request.bundles[i];
+        auto& entry = g_ipsec_entries[state_slots[i]];
+        memcpy(entry.source, bundle.new_source, sizeof(entry.source));
+        memcpy(entry.destination, bundle.new_destination, sizeof(entry.destination));
+        if (bundle.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+            memcpy(entry.tunnel_source, bundle.new_source, sizeof(entry.tunnel_source));
+            memcpy(entry.tunnel_destination, bundle.new_destination, sizeof(entry.tunnel_destination));
+        }
+    }
+    const auto& matched = request.bundles[matched_bundle];
     auto& policy = g_ipsec_policies[policy_slot];
-    policy.facade_protocol = request.protocol;
-    policy.facade_mode = request.mode;
-    memcpy(policy.template_source, request.new_source, sizeof(policy.template_source));
-    memcpy(policy.template_destination, request.new_destination, sizeof(policy.template_destination));
+    policy.facade_protocol = matched.protocol;
+    policy.facade_mode = matched.mode;
+    memcpy(policy.template_source, matched.new_source, sizeof(policy.template_source));
+    memcpy(policy.template_destination, matched.new_destination, sizeof(policy.template_destination));
     return 0;
 }
 

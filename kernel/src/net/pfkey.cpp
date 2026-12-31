@@ -301,11 +301,25 @@ struct __attribute__((packed)) SadbXKmaddress {
 };
 static_assert(sizeof(SadbXKmaddress) == 8);
 constexpr usize MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES = 2;
+constexpr usize MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV4_BYTES =
+    sizeof(SadbSockaddrIn) * MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES;
+constexpr usize MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES =
+    sizeof(SadbSockaddrIn6) * MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES;
+constexpr usize MINIOS_NET_PFKEY_MIGRATE_REQUEST_BYTES =
+    MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+constexpr usize MINIOS_NET_PFKEY_MIGRATE_MESSAGE_BYTES =
+    MINIOS_NET_PFKEY_HEADER_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES * MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES +
+    (MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES) +
+    MINIOS_NET_PFKEY_POLICY_EXT_BYTES +
+    MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES * MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES *
+        (MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES);
+constexpr usize MINIOS_NET_PFKEY_MESSAGE_CAPACITY_BYTES = MINIOS_NET_PFKEY_MIGRATE_MESSAGE_BYTES;
 
 struct PfkeyMessage {
     lib::ListHead link{};
     usize length = 0;
-    u8 data[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};
+    u8 data[MINIOS_NET_PFKEY_MESSAGE_CAPACITY_BYTES]{};
 
     PfkeyMessage() { this->link.init(); }
 };
@@ -340,6 +354,14 @@ struct ParsedAddress {
     u8 protocol = 0;
     u8 prefix_len = 0;
     u16 port = 0;
+};
+
+struct ParsedMigrate {
+    IpsecMigrateRequest request{};
+    bool kmaddress_present = false;
+    u32 kmaddress_reserved = 0;
+    u8 kmaddress_local[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+    u8 kmaddress_remote[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
 };
 
 u16 swap_bytes16(u16 value) {
@@ -394,7 +416,7 @@ bool current_has_net_admin() {
 }
 
 bool enqueue_message(PfkeySocket& socket, const u8* data, usize length) {
-    if (!length || length > MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES) {
+    if (!length || length > MINIOS_NET_PFKEY_MESSAGE_CAPACITY_BYTES) {
         return false;
     }
     auto* const message = new PfkeyMessage();
@@ -1469,7 +1491,142 @@ bool state_lookup_from_extensions(const SadbMessage& header, const ParsedExtensi
     return true;
 }
 
-bool parse_migrate_request(const ParsedExtensions& extensions, IpsecMigrateRequest& out, i64& error) {
+bool parse_migrate_endpoint(const u8* data, usize available, SadbXIpsecRequest& request, u8& family,
+                            u8 source[MINIOS_NET_PFKEY_ADDRESS_BYTES], u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES],
+                            usize& consumed, i64& error) {
+    error = 0;
+    if (available < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    memcpy(&request, data, sizeof(request));
+    const auto request_bytes = static_cast<usize>(request.length);
+    if (request_bytes < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES || request_bytes > available) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    if ((request_bytes % MINIOS_NET_PFKEY_ALIGN_BYTES) != 0) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    if (!parse_sockaddr_pair(data + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES,
+                             request_bytes - MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES, family, source, destination,
+                             error)) {
+        return false;
+    }
+    consumed = request_bytes;
+    return true;
+}
+
+bool parse_migrate_policy_pairs(const u8* data, usize bytes, u8 family, IpsecMigrateRequest& request, i64& error) {
+    usize offset = 0;
+    while (offset < bytes) {
+        if (request.bundle_count >= MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        SadbXIpsecRequest first{};
+        u8 old_family = 0;
+        u8 old_source[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+        u8 old_destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+        usize first_bytes = 0;
+        if (!parse_migrate_endpoint(data + offset, bytes - offset, first, old_family, old_source, old_destination,
+                                    first_bytes, error)) {
+            return false;
+        }
+        offset += first_bytes;
+        if (offset >= bytes) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        SadbXIpsecRequest second{};
+        u8 new_family = 0;
+        u8 new_source[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+        u8 new_destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+        usize second_bytes = 0;
+        if (!parse_migrate_endpoint(data + offset, bytes - offset, second, new_family, new_source, new_destination,
+                                    second_bytes, error)) {
+            return false;
+        }
+        offset += second_bytes;
+        if (first.protocol != second.protocol || first.mode != second.mode) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        if (first.reqid != second.reqid) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        if (old_family != family || new_family != family) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        if (first.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && first.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+            error = MINIOS_NET_PFKEY_ERR_EPROTONOSUPPORT;
+            return false;
+        }
+        u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+        if (first.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT) {
+            mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+        } else if (first.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL) {
+            mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
+        } else {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        auto& bundle = request.bundles[request.bundle_count];
+        bundle = {};
+        bundle.reqid = first.reqid;
+        bundle.protocol = static_cast<u8>(first.protocol);
+        bundle.mode = mode;
+        memcpy(bundle.old_source, old_source, sizeof(bundle.old_source));
+        memcpy(bundle.old_destination, old_destination, sizeof(bundle.old_destination));
+        memcpy(bundle.new_source, new_source, sizeof(bundle.new_source));
+        memcpy(bundle.new_destination, new_destination, sizeof(bundle.new_destination));
+        ++request.bundle_count;
+    }
+    if (request.bundle_count == 0) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    return true;
+}
+
+bool parse_migrate_kmaddress(const ParsedExtensions& extensions, u8 family, ParsedMigrate& out, i64& error) {
+    error = 0;
+    if (!extensions.present[MINIOS_NET_PFKEY_EXT_KMADDRESS]) {
+        return true;
+    }
+    const auto km_bytes = extensions.length[MINIOS_NET_PFKEY_EXT_KMADDRESS];
+    if (km_bytes < MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    SadbXKmaddress km{};
+    memcpy(&km, extensions.data[MINIOS_NET_PFKEY_EXT_KMADDRESS], sizeof(km));
+    if (static_cast<usize>(km.length) * MINIOS_NET_PFKEY_ALIGN_BYTES != km_bytes) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    u8 km_family = 0;
+    u8 local[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+    u8 remote[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+    if (!parse_sockaddr_pair(extensions.data[MINIOS_NET_PFKEY_EXT_KMADDRESS] + MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES,
+                             km_bytes - MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES, km_family, local, remote, error)) {
+        return false;
+    }
+    if (km_family != family) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    out.kmaddress_present = true;
+    out.kmaddress_reserved = km.reserved;
+    memcpy(out.kmaddress_local, local, sizeof(out.kmaddress_local));
+    memcpy(out.kmaddress_remote, remote, sizeof(out.kmaddress_remote));
+    return true;
+}
+
+bool parse_migrate_request(const ParsedExtensions& extensions, ParsedMigrate& out, i64& error) {
     error = check_allowed_extensions(extensions, MINIOS_NET_PFKEY_EXT_MASK_STATE_MIGRATE);
     if (error < 0) {
         return false;
@@ -1510,137 +1667,185 @@ bool parse_migrate_request(const ParsedExtensions& extensions, IpsecMigrateReque
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
-    const auto* const first_data = extensions.data[MINIOS_NET_PFKEY_EXT_POLICY] + MINIOS_NET_PFKEY_POLICY_EXT_BYTES;
-    SadbXIpsecRequest first{};
-    memcpy(&first, first_data, sizeof(first));
-    if (first.length < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES ||
-        first.length > declared_bytes - MINIOS_NET_PFKEY_POLICY_EXT_BYTES) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if ((first.length % MINIOS_NET_PFKEY_ALIGN_BYTES) != 0) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    u8 old_family = 0;
-    u8 old_source[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-    u8 old_destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-    if (!parse_sockaddr_pair(first_data + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES,
-                             static_cast<usize>(first.length) - MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES, old_family,
-                             old_source, old_destination, error)) {
-        return false;
-    }
-    const auto* const second_data = first_data + first.length;
-    const auto second_available = declared_bytes - MINIOS_NET_PFKEY_POLICY_EXT_BYTES - first.length;
-    if (second_available < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    SadbXIpsecRequest second{};
-    memcpy(&second, second_data, sizeof(second));
-    if (second.length < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES || second.length > second_available) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if ((second.length % MINIOS_NET_PFKEY_ALIGN_BYTES) != 0) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if (first.length + second.length != declared_bytes - MINIOS_NET_PFKEY_POLICY_EXT_BYTES) {
-        error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-        return false;
-    }
-    if (first.protocol != second.protocol || first.mode != second.mode) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if (first.reqid != second.reqid) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if (first.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && first.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
-        error = MINIOS_NET_PFKEY_ERR_EPROTONOSUPPORT;
-        return false;
-    }
-    u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
-    if (first.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT) {
-        mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
-    } else if (first.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL) {
-        mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
-    } else {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    u8 new_family = 0;
-    u8 new_source[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-    u8 new_destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-    if (!parse_sockaddr_pair(second_data + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES,
-                             static_cast<usize>(second.length) - MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES, new_family,
-                             new_source, new_destination, error)) {
-        return false;
-    }
-    if (old_family != new_family || old_family != selector.family) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
-    }
-    if (extensions.present[MINIOS_NET_PFKEY_EXT_KMADDRESS]) {
-        const auto km_bytes = extensions.length[MINIOS_NET_PFKEY_EXT_KMADDRESS];
-        if (km_bytes < MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + 2 * MINIOS_NET_PFKEY_ALIGN_BYTES) {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-        SadbXKmaddress km{};
-        memcpy(&km, extensions.data[MINIOS_NET_PFKEY_EXT_KMADDRESS], sizeof(km));
-        if (km.length * MINIOS_NET_PFKEY_ALIGN_BYTES != km_bytes) {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-        u8 km_family = 0;
-        u8 km_local[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-        u8 km_remote[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
-        if (!parse_sockaddr_pair(
-                extensions.data[MINIOS_NET_PFKEY_EXT_KMADDRESS] + MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES,
-                km_bytes - MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES, km_family, km_local, km_remote, error)) {
-            return false;
-        }
-        if (km_family != selector.family) {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-    }
     out = {};
-    out.family = selector.family;
-    out.direction = selector.direction;
-    memcpy(out.selector_source, selector.source, sizeof(out.selector_source));
-    memcpy(out.selector_destination, selector.destination, sizeof(out.selector_destination));
-    out.source_prefix = selector.source_prefix;
-    out.destination_prefix = selector.destination_prefix;
-    out.selector_protocol = selector.protocol;
-    out.source_port = selector.source_port;
-    out.destination_port = selector.destination_port;
-    out.protocol = first.protocol;
-    out.mode = mode;
-    memcpy(out.old_source, old_source, sizeof(out.old_source));
-    memcpy(out.old_destination, old_destination, sizeof(out.old_destination));
-    memcpy(out.new_source, new_source, sizeof(out.new_source));
-    memcpy(out.new_destination, new_destination, sizeof(out.new_destination));
+    const auto* const requests = extensions.data[MINIOS_NET_PFKEY_EXT_POLICY] + MINIOS_NET_PFKEY_POLICY_EXT_BYTES;
+    if (!parse_migrate_policy_pairs(requests, declared_bytes - MINIOS_NET_PFKEY_POLICY_EXT_BYTES, selector.family,
+                                    out.request, error)) {
+        return false;
+    }
+    if (!parse_migrate_kmaddress(extensions, selector.family, out, error)) {
+        return false;
+    }
+    auto& request = out.request;
+    request.family = selector.family;
+    request.direction = selector.direction;
+    memcpy(request.selector_source, selector.source, sizeof(request.selector_source));
+    memcpy(request.selector_destination, selector.destination, sizeof(request.selector_destination));
+    request.source_prefix = selector.source_prefix;
+    request.destination_prefix = selector.destination_prefix;
+    request.selector_protocol = selector.protocol;
+    request.source_port = selector.source_port;
+    request.destination_port = selector.destination_port;
     return true;
+}
+
+usize write_sockaddr_pair(u8* out, u8 family, const u8 source[MINIOS_NET_PFKEY_ADDRESS_BYTES],
+                          const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]) {
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        SadbSockaddrIn source_address{};
+        source_address.family = MINIOS_NET_PFKEY_AF_INET;
+        memcpy(source_address.address, source, 4);
+        SadbSockaddrIn destination_address{};
+        destination_address.family = MINIOS_NET_PFKEY_AF_INET;
+        memcpy(destination_address.address, destination, 4);
+        memcpy(out, &source_address, sizeof(source_address));
+        memcpy(out + sizeof(source_address), &destination_address, sizeof(destination_address));
+        return sizeof(source_address) + sizeof(destination_address);
+    }
+    SadbSockaddrIn6 source_address{};
+    source_address.family = MINIOS_NET_PFKEY_AF_INET6;
+    memcpy(source_address.address, source, MINIOS_NET_PFKEY_ADDRESS_BYTES);
+    SadbSockaddrIn6 destination_address{};
+    destination_address.family = MINIOS_NET_PFKEY_AF_INET6;
+    memcpy(destination_address.address, destination, MINIOS_NET_PFKEY_ADDRESS_BYTES);
+    memcpy(out, &source_address, sizeof(source_address));
+    memcpy(out + sizeof(source_address), &destination_address, sizeof(destination_address));
+    return sizeof(source_address) + sizeof(destination_address);
+}
+
+bool append_migrate_request(u8* buffer, usize capacity, usize& used, u8 family, u8 protocol, u8 mode, u32 reqid,
+                            const u8 source[MINIOS_NET_PFKEY_ADDRESS_BYTES],
+                            const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]) {
+    u8 bytes[MINIOS_NET_PFKEY_MIGRATE_REQUEST_BYTES]{};
+    const auto pair_size = family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV4_BYTES
+                                                                  : MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+    SadbXIpsecRequest request{};
+    request.length = static_cast<u16>(MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + pair_size);
+    request.protocol = protocol;
+    request.mode = mode;
+    request.level = reqid != 0 ? MINIOS_NET_PFKEY_IPSEC_LEVEL_UNIQUE : MINIOS_NET_PFKEY_IPSEC_LEVEL_REQUIRE;
+    request.reqid = reqid;
+    memcpy(bytes, &request, sizeof(request));
+    const auto written = write_sockaddr_pair(bytes + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES, family, source, destination);
+    if (written != pair_size) {
+        return false;
+    }
+    return append_bytes(buffer, capacity, used, bytes, request.length);
+}
+
+bool append_migrate_policy(u8* buffer, usize capacity, usize& used, const IpsecMigrateRequest& request) {
+    const auto pair_size = request.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV4_BYTES
+                                                                          : MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+    const auto request_bytes = MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + pair_size;
+    const auto total_requests = request.bundle_count * MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES * request_bytes;
+    SadbXPolicy policy{};
+    policy.length =
+        static_cast<u16>((MINIOS_NET_PFKEY_POLICY_EXT_BYTES + total_requests) / MINIOS_NET_PFKEY_ALIGN_BYTES);
+    policy.ext_type = MINIOS_NET_PFKEY_EXT_POLICY;
+    policy.policy_type = MINIOS_NET_PFKEY_IPSEC_POLICY_IPSEC;
+    policy.direction = pfkey_policy_direction(request.direction);
+    policy.id = 0;
+    policy.priority = 0;
+    if (!append_bytes(buffer, capacity, used, &policy, sizeof(policy))) {
+        return false;
+    }
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        const auto& bundle = request.bundles[i];
+        const auto mode = bundle.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL
+                                                                      : MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT;
+        if (!append_migrate_request(buffer, capacity, used, request.family, bundle.protocol, mode, bundle.reqid,
+                                    bundle.old_source, bundle.old_destination)) {
+            return false;
+        }
+        if (!append_migrate_request(buffer, capacity, used, request.family, bundle.protocol, mode, bundle.reqid,
+                                    bundle.new_source, bundle.new_destination)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool append_migrate_kmaddress(u8* buffer, usize capacity, usize& used, const ParsedMigrate& parsed) {
+    const auto& request = parsed.request;
+    if (!parsed.kmaddress_present) {
+        return true;
+    }
+    u8 bytes[MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES]{};
+    const auto pair_size = request.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV4_BYTES
+                                                                          : MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+    SadbXKmaddress km{};
+    km.length = static_cast<u16>((MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + pair_size) / MINIOS_NET_PFKEY_ALIGN_BYTES);
+    km.ext_type = MINIOS_NET_PFKEY_EXT_KMADDRESS;
+    km.reserved = parsed.kmaddress_reserved;
+    memcpy(bytes, &km, sizeof(km));
+    const auto written = write_sockaddr_pair(bytes + MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES, request.family,
+                                             parsed.kmaddress_local, parsed.kmaddress_remote);
+    if (written != pair_size) {
+        return false;
+    }
+    return append_bytes(buffer, capacity, used, bytes, MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + pair_size);
+}
+
+bool build_migrate_message(const ParsedMigrate& parsed, u8* buffer, usize capacity, usize& length) {
+    const auto& request = parsed.request;
+    if (request.bundle_count == 0 || request.bundle_count > MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
+        return false;
+    }
+    usize used = MINIOS_NET_PFKEY_HEADER_BYTES;
+    if (!append_migrate_kmaddress(buffer, capacity, used, parsed)) {
+        return false;
+    }
+    const auto protocol = pfkey_policy_protocol(request.selector_protocol);
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, request.family, protocol,
+                        request.source_prefix, request.source_port, request.selector_source)) {
+        return false;
+    }
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, request.family, protocol,
+                        request.destination_prefix, request.destination_port, request.selector_destination)) {
+        return false;
+    }
+    if (!append_migrate_policy(buffer, capacity, used, request)) {
+        return false;
+    }
+    fill_header(buffer, MINIOS_NET_PFKEY_SADB_X_MIGRATE, satype_from_protocol(request.bundles[0].protocol), 0, 0, used);
+    length = used;
+    return true;
+}
+
+bool broadcast_migrate(const ParsedMigrate& parsed) {
+    auto* const buffer = new u8[MINIOS_NET_PFKEY_MIGRATE_MESSAGE_BYTES];
+    if (!buffer) {
+        return false;
+    }
+    usize length = 0;
+    bool delivered = false;
+    if (build_migrate_message(parsed, buffer, MINIOS_NET_PFKEY_MIGRATE_MESSAGE_BYTES, length)) {
+        sync::IrqLockGuard guard(g_pfkey_registry_lock);
+        for (auto* node = g_pfkey_sockets.next; node != &g_pfkey_sockets; node = node->next) {
+            auto* const socket = lib::container_of(node, &PfkeySocket::registry_link);
+            if (enqueue_message(*socket, buffer, length)) {
+                delivered = true;
+            }
+        }
+    }
+    delete[] buffer;
+    return delivered;
 }
 
 __attribute__((noinline)) i64 process_migrate(PfkeySocket& socket, const SadbMessage& header,
                                               const ParsedExtensions& extensions) {
-    IpsecMigrateRequest request{};
+    (void)socket;
+    (void)header;
+    ParsedMigrate parsed{};
     i64 error = 0;
-    if (!parse_migrate_request(extensions, request, error)) {
+    if (!parse_migrate_request(extensions, parsed, error)) {
         return error;
     }
-    const auto result = ipsec_migrate(request);
+    const auto result = ipsec_migrate(parsed.request);
     if (result < 0) {
         return result;
     }
-    if (!emit_base_message(socket, header, MINIOS_NET_PFKEY_SADB_X_MIGRATE, header.satype, header.sequence, 0)) {
-        return MINIOS_NET_PFKEY_ERR_ENOBUFS;
-    }
+    (void)broadcast_migrate(parsed);
     return 0;
 }
 

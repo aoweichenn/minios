@@ -1061,9 +1061,27 @@ bool broadcast_aevent(const IpsecStateSnapshot& state, u32 flags) {
     return delivered;
 }
 
-bool build_migrate_event(const XfrmUserpolicyId& policy_id, const XfrmUserMigrate& entry,
+void fill_user_migrate_entry(u8 family, const IpsecMigrateBundle& bundle, XfrmUserMigrate& out) {
+    out = {};
+    copy_to_xfrm_address(family, bundle.old_destination, out.old_daddr);
+    copy_to_xfrm_address(family, bundle.old_source, out.old_saddr);
+    copy_to_xfrm_address(family, bundle.new_destination, out.new_daddr);
+    copy_to_xfrm_address(family, bundle.new_source, out.new_saddr);
+    out.proto = bundle.protocol;
+    out.mode = bundle.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL
+                                                           : MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT;
+    out.reserved = 0;
+    out.reqid = bundle.reqid;
+    out.old_family = ipsec_family_to_xfrm(family);
+    out.new_family = ipsec_family_to_xfrm(family);
+}
+
+bool build_migrate_event(const XfrmUserpolicyId& policy_id, const IpsecMigrateRequest& request,
                          const XfrmUserKmaddress* kmaddress, bool has_kmaddress, u8* buffer, usize capacity,
                          usize& length) {
+    if (request.bundle_count == 0 || request.bundle_count > MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
+        return false;
+    }
     usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
     XfrmUserpolicyId id = policy_id;
     id.index = 0;
@@ -1081,8 +1099,12 @@ bool build_migrate_event(const XfrmUserpolicyId& policy_id, const XfrmUserMigrat
                          sizeof(policy_type))) {
         return false;
     }
-    if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_MIGRATE, &entry, sizeof(entry))) {
-        return false;
+    for (usize i = 0; i < request.bundle_count; ++i) {
+        XfrmUserMigrate entry{};
+        fill_user_migrate_entry(request.family, request.bundles[i], entry);
+        if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_MIGRATE, &entry, sizeof(entry))) {
+            return false;
+        }
     }
     NetlinkHeader header{};
     header.length = static_cast<u32>(used);
@@ -1095,11 +1117,11 @@ bool build_migrate_event(const XfrmUserpolicyId& policy_id, const XfrmUserMigrat
     return true;
 }
 
-bool broadcast_migrate(const XfrmUserpolicyId& policy_id, const XfrmUserMigrate& entry,
+bool broadcast_migrate(const XfrmUserpolicyId& policy_id, const IpsecMigrateRequest& request,
                        const XfrmUserKmaddress* kmaddress, bool has_kmaddress) {
     u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
     usize length = 0;
-    if (!build_migrate_event(policy_id, entry, kmaddress, has_kmaddress, buffer, sizeof(buffer), length)) {
+    if (!build_migrate_event(policy_id, request, kmaddress, has_kmaddress, buffer, sizeof(buffer), length)) {
         return false;
     }
     bool delivered = false;
@@ -2403,6 +2425,38 @@ __attribute__((noinline)) bool process_get_ae(NetlinkSocket& socket, const Netli
     return enqueue_message(socket, buffer, length);
 }
 
+i64 parse_migrate_entry(const XfrmUserMigrate& migrate, u8 family, IpsecMigrateBundle& out) {
+    if (migrate.reserved != 0) {
+        return MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP;
+    }
+    u8 old_family = 0;
+    u8 new_family = 0;
+    if (!xfrm_family_to_ipsec(migrate.old_family, old_family) ||
+        !xfrm_family_to_ipsec(migrate.new_family, new_family)) {
+        return MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT;
+    }
+    if (old_family != family || new_family != family) {
+        return MINIOS_NET_NETLINK_XFRM_ERR_EINVAL;
+    }
+    if (migrate.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && migrate.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT;
+    }
+    if (migrate.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT &&
+        migrate.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL) {
+        return MINIOS_NET_NETLINK_XFRM_ERR_EINVAL;
+    }
+    out = {};
+    out.reqid = migrate.reqid;
+    out.protocol = migrate.proto;
+    out.mode = migrate.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
+                                                                        : MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    copy_xfrm_address(family, migrate.old_saddr, out.old_source);
+    copy_xfrm_address(family, migrate.old_daddr, out.old_destination);
+    copy_xfrm_address(family, migrate.new_saddr, out.new_source);
+    copy_xfrm_address(family, migrate.new_daddr, out.new_destination);
+    return 0;
+}
+
 bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
     if (!current_has_admin()) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
@@ -2438,9 +2492,18 @@ bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u
         !parse_port(&policy_id.sel.dport, policy_id.sel.dport_mask, destination_port)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
+    IpsecMigrateRequest request{};
+    request.family = family;
+    request.direction = direction;
+    copy_xfrm_address(family, policy_id.sel.saddr, request.selector_source);
+    copy_xfrm_address(family, policy_id.sel.daddr, request.selector_destination);
+    request.source_prefix = policy_id.sel.prefixlen_s;
+    request.destination_prefix = policy_id.sel.prefixlen_d;
+    request.selector_protocol = policy_id.sel.proto;
+    request.source_port = source_port;
+    request.destination_port = destination_port;
     bool migrate_present = false;
     bool kmaddress_present = false;
-    XfrmUserMigrate migrate{};
     XfrmUserKmaddress kmaddress{};
     const auto* const attributes = payload + sizeof(XfrmUserpolicyId);
     const auto attributes_length = payload_length - sizeof(XfrmUserpolicyId);
@@ -2463,13 +2526,22 @@ bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u
             if (migrate_present) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
-            if (attribute_payload_length < sizeof(XfrmUserMigrate)) {
+            const auto max_bytes = MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES * sizeof(XfrmUserMigrate);
+            if (attribute_payload_length == 0 || attribute_payload_length > max_bytes) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
-            if (attribute_payload_length > sizeof(XfrmUserMigrate)) {
-                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
+            if ((attribute_payload_length % sizeof(XfrmUserMigrate)) != 0) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
-            memcpy(&migrate, attribute_payload, sizeof(migrate));
+            request.bundle_count = attribute_payload_length / sizeof(XfrmUserMigrate);
+            for (usize index = 0; index < request.bundle_count; ++index) {
+                XfrmUserMigrate migrate{};
+                memcpy(&migrate, attribute_payload + index * sizeof(XfrmUserMigrate), sizeof(migrate));
+                const auto parsed = parse_migrate_entry(migrate, family, request.bundles[index]);
+                if (parsed < 0) {
+                    return emit_error(socket, header, static_cast<i32>(parsed));
+                }
+            }
             migrate_present = true;
         } else if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_KMADDRESS) {
             if (kmaddress_present || attribute_payload_length < sizeof(XfrmUserKmaddress)) {
@@ -2496,47 +2568,11 @@ bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u
     if (!migrate_present) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
-    u8 old_family = 0;
-    u8 new_family = 0;
-    if (!xfrm_family_to_ipsec(migrate.old_family, old_family) ||
-        !xfrm_family_to_ipsec(migrate.new_family, new_family)) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
-    }
-    if (old_family != family || new_family != family) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
-    }
-    if (migrate.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && migrate.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
-    }
-    if (migrate.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT &&
-        migrate.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
-    }
-    if (migrate.reserved != 0 || migrate.reqid != 0) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
-    }
-    IpsecMigrateRequest request{};
-    request.family = family;
-    request.direction = direction;
-    copy_xfrm_address(family, policy_id.sel.saddr, request.selector_source);
-    copy_xfrm_address(family, policy_id.sel.daddr, request.selector_destination);
-    request.source_prefix = policy_id.sel.prefixlen_s;
-    request.destination_prefix = policy_id.sel.prefixlen_d;
-    request.selector_protocol = policy_id.sel.proto;
-    request.source_port = source_port;
-    request.destination_port = destination_port;
-    request.protocol = migrate.proto;
-    request.mode = migrate.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
-                                                                            : MINIOS_NET_IPSEC_MODE_TRANSPORT;
-    copy_xfrm_address(family, migrate.old_saddr, request.old_source);
-    copy_xfrm_address(family, migrate.old_daddr, request.old_destination);
-    copy_xfrm_address(family, migrate.new_saddr, request.new_source);
-    copy_xfrm_address(family, migrate.new_daddr, request.new_destination);
     const auto result = ipsec_migrate(request);
     if (result < 0) {
         return emit_error(socket, header, static_cast<i32>(result));
     }
-    (void)broadcast_migrate(policy_id, migrate, &kmaddress, kmaddress_present);
+    (void)broadcast_migrate(policy_id, request, &kmaddress, kmaddress_present);
     if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_ACK) {
         return emit_ack(socket, header);
     }

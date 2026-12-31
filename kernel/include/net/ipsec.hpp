@@ -48,6 +48,7 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_EINVAL = -22;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOSPC = -28;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOENT = -2;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EEXIST = -17;
+constexpr i64 MINIOS_NET_IPSEC_ERR_ENODATA = -61;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
@@ -158,6 +159,18 @@ struct IpsecPolicySnapshot {
 [[nodiscard]] i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi,
                                   const IpsecAeUpdate& update);
 
+constexpr usize MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES = 6;
+
+struct IpsecMigrateBundle {
+    u32 reqid = 0;
+    u8 protocol = 0;
+    u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    u8 old_source[16]{};
+    u8 old_destination[16]{};
+    u8 new_source[16]{};
+    u8 new_destination[16]{};
+};
+
 struct IpsecMigrateRequest {
     u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 direction = 0;
@@ -168,12 +181,8 @@ struct IpsecMigrateRequest {
     u8 selector_protocol = 0;
     u16 source_port = 0;
     u16 destination_port = 0;
-    u8 protocol = 0;
-    u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
-    u8 old_source[16]{};
-    u8 old_destination[16]{};
-    u8 new_source[16]{};
-    u8 new_destination[16]{};
+    usize bundle_count = 0;
+    IpsecMigrateBundle bundles[MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES]{};
 };
 [[nodiscard]] i64 ipsec_migrate(const IpsecMigrateRequest& request);
 

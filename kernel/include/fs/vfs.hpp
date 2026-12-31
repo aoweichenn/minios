@@ -627,6 +627,20 @@ isize readdir(const char* path, DirEntryInfo* out, usize max_entries, usize skip
 
 // Kernel global FdTable (used by kernel tests, epoll, io_uring, shell)
 FdTable& kernel_fd_table();
+enum class NamespaceFileKind : u8 {
+    MINIOS_FS_NAMESPACE_USER_KIND = 0,
+    MINIOS_FS_NAMESPACE_PID_KIND = 1,
+    MINIOS_FS_NAMESPACE_PID_FOR_CHILDREN_KIND = 2,
+    MINIOS_FS_NAMESPACE_MNT_KIND = 3,
+    MINIOS_FS_NAMESPACE_UTS_KIND = 4,
+    MINIOS_FS_NAMESPACE_IPC_KIND = 5,
+    MINIOS_FS_NAMESPACE_NET_KIND = 6,
+    MINIOS_FS_NAMESPACE_TIME_KIND = 7,
+    MINIOS_FS_NAMESPACE_TIME_FOR_CHILDREN_KIND = 8,
+    MINIOS_FS_NAMESPACE_CGROUP_KIND = 9,
+};
+// 为目标任务创建独立的命名空间描述符（持有对应命名空间引用）。
+[[nodiscard]] File* create_task_namespace_file(const sched::Task& task, NamespaceFileKind kind);
 // 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
 [[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
 // 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。

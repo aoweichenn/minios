@@ -2391,6 +2391,30 @@ bool format_pid_subpath(char* out, size_t capacity, uint32_t pid, const char* su
     return true;
 }
 
+bool format_pid_fd_subpath(char* out, size_t capacity, uint32_t pid, const char* suffix, uint32_t fd) {
+    char base[128]{};
+    if (!format_pid_subpath(base, sizeof(base), pid, suffix)) {
+        return false;
+    }
+    char digits[16]{};
+    size_t count = 0;
+    uint32_t value = fd;
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value);
+    const auto prefix_length = strlen(base);
+    if (prefix_length + count + 1 > capacity) {
+        return false;
+    }
+    memcpy(out, base, prefix_length);
+    for (size_t i = 0; i < count; ++i) {
+        out[prefix_length + i] = digits[count - 1 - i];
+    }
+    out[prefix_length + count] = '\0';
+    return true;
+}
+
 bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
     return format_pid_subpath(out, capacity, pid, "/status");
 }
@@ -11320,6 +11344,18 @@ constexpr int32_t MINIOS_LAB_FS_PIDFD_BAD_SIGNAL = 65;
 constexpr int32_t MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS = 0;
 constexpr uint32_t MINIOS_LAB_FS_PIDFD_THREAD_WAIT_LIMIT = 1000000U;
 constexpr uint32_t MINIOS_LAB_FS_PIDFD_POLL_RETRY_LIMIT = 1000000U;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_CGROUP_NS = 0xFF01UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_IPC_NS = 0xFF02UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_MNT_NS = 0xFF03UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_NET_NS = 0xFF04UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS = 0xFF05UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_PID_FOR_CHILDREN_NS = 0xFF06UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_TIME_NS = 0xFF07UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_TIME_FOR_CHILDREN_NS = 0xFF08UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_USER_NS = 0xFF09UL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS = 0xFF0AUL;
+constexpr unsigned long MINIOS_LAB_FS_PIDFD_IOCTL_BAD = 0xFF7FUL;
+constexpr char MINIOS_LAB_FS_PIDFD_UTS_CHILD_HOSTNAME[] = "pidfd-uts";
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE = 0x123456789ABCDEF0ULL;
 constexpr size_t MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES = 65536;
 constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS = 1000000;
@@ -16500,6 +16536,244 @@ int32_t run_pidfd_extended_checks() {
     close(joined_pipe[0]);
     close(hold_pipe[1]);
     close(notify_pipe[0]);
+
+    const auto ns_self_fd = syscall(SYS_pidfd_open, getpid(), 0);
+    if (ns_self_fd < 0) {
+        return 55;
+    }
+    struct LabPidfdNamespaceCase {
+        unsigned long request;
+        const char* proc_path;
+    };
+    const LabPidfdNamespaceCase namespace_cases[] = {
+        {MINIOS_LAB_FS_PIDFD_IOCTL_CGROUP_NS, "/proc/self/ns/cgroup"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_IPC_NS, "/proc/self/ns/ipc"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_MNT_NS, "/proc/self/ns/mnt"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_NET_NS, "/proc/self/ns/net"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, "/proc/self/ns/pid"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_FOR_CHILDREN_NS, "/proc/self/ns/pid_for_children"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_NS, "/proc/self/ns/time"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_FOR_CHILDREN_NS, "/proc/self/ns/time_for_children"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_USER_NS, "/proc/self/ns/user"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, "/proc/self/ns/uts"},
+    };
+    for (const auto& entry : namespace_cases) {
+        const auto nsfd = syscall(SYS_ioctl, static_cast<int32_t>(ns_self_fd), entry.request, 0);
+        if (nsfd < 0) {
+            close(static_cast<int32_t>(ns_self_fd));
+            return 56;
+        }
+        if ((fcntl(static_cast<int32_t>(nsfd), F_GETFD) & FD_CLOEXEC) == 0) {
+            close(static_cast<int32_t>(nsfd));
+            close(static_cast<int32_t>(ns_self_fd));
+            return 57;
+        }
+        char expected[128]{};
+        char actual[128]{};
+        char fd_path[128]{};
+        if (!format_pid_fd_subpath(fd_path, sizeof(fd_path), static_cast<uint32_t>(getpid()), "/fd/",
+                                   static_cast<uint32_t>(nsfd))) {
+            close(static_cast<int32_t>(nsfd));
+            close(static_cast<int32_t>(ns_self_fd));
+            return 58;
+        }
+        if (!readlink_text(entry.proc_path, expected, sizeof(expected))) {
+            close(static_cast<int32_t>(nsfd));
+            close(static_cast<int32_t>(ns_self_fd));
+            return 58;
+        }
+        if (!readlink_text(fd_path, actual, sizeof(actual))) {
+            close(static_cast<int32_t>(nsfd));
+            close(static_cast<int32_t>(ns_self_fd));
+            return 58;
+        }
+        if (strcmp(expected, actual) != 0) {
+            close(static_cast<int32_t>(nsfd));
+            close(static_cast<int32_t>(ns_self_fd));
+            return 58;
+        }
+        close(static_cast<int32_t>(nsfd));
+    }
+    char self_fdinfo_path[128]{};
+    char self_fdinfo[1024]{};
+    size_t self_fdinfo_length = 0;
+    if (!format_pid_fd_subpath(self_fdinfo_path, sizeof(self_fdinfo_path), static_cast<uint32_t>(getpid()), "/fdinfo/",
+                               static_cast<uint32_t>(ns_self_fd))) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    if (!read_status_text(self_fdinfo_path, self_fdinfo, sizeof(self_fdinfo), self_fdinfo_length)) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    char pid_value[64]{};
+    char nspid_value[64]{};
+    uint64_t parsed_pid[1]{};
+    uint64_t parsed_nspid[1]{};
+    if (!status_line(self_fdinfo, "Pid:", pid_value, sizeof(pid_value))) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    if (!status_line(self_fdinfo, "NSpid:", nspid_value, sizeof(nspid_value))) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    if (!parse_leading_numbers(pid_value, parsed_pid, 1)) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    if (!parse_leading_numbers(nspid_value, parsed_nspid, 1)) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    if (parsed_pid[0] != static_cast<uint64_t>(getpid()) || parsed_nspid[0] != static_cast<uint64_t>(getpid())) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 59;
+    }
+    errno = 0;
+    if (syscall(SYS_ioctl, static_cast<int32_t>(ns_self_fd), MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, 1) != -1 ||
+        errno != EINVAL) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 60;
+    }
+    errno = 0;
+    if (syscall(SYS_ioctl, static_cast<int32_t>(ns_self_fd), MINIOS_LAB_FS_PIDFD_IOCTL_BAD, 0) != -1 ||
+        errno != ENOTTY) {
+        close(static_cast<int32_t>(ns_self_fd));
+        return 61;
+    }
+    close(static_cast<int32_t>(ns_self_fd));
+    int32_t uts_ready[2]{};
+    int32_t uts_release[2]{};
+    if (pipe(uts_ready) != 0 || pipe(uts_release) != 0) {
+        return 62;
+    }
+    const auto uts_child = fork();
+    if (uts_child < 0) {
+        close(uts_ready[0]);
+        close(uts_ready[1]);
+        close(uts_release[0]);
+        close(uts_release[1]);
+        return 63;
+    }
+    if (!uts_child) {
+        close(uts_ready[0]);
+        close(uts_release[1]);
+        if (syscall(SYS_unshare, CLONE_NEWUTS) != 0 ||
+            sethostname(MINIOS_LAB_FS_PIDFD_UTS_CHILD_HOSTNAME, strlen(MINIOS_LAB_FS_PIDFD_UTS_CHILD_HOSTNAME)) != 0) {
+            _exit(1);
+        }
+        const char ready = 1;
+        if (write(uts_ready[1], &ready, 1) != 1) {
+            _exit(2);
+        }
+        char byte = 0;
+        ssize_t result = 0;
+        do {
+            result = read(uts_release[0], &byte, 1);
+        } while (result < 0 && errno == EINTR);
+        _exit(0);
+    }
+    close(uts_ready[1]);
+    close(uts_release[0]);
+    char ready_byte = 0;
+    if (read(uts_ready[0], &ready_byte, 1) != 1) {
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 64;
+    }
+    const auto uts_pidfd = syscall(SYS_pidfd_open, uts_child, 0);
+    if (uts_pidfd < 0) {
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 65;
+    }
+    const auto uts_nsfd = syscall(SYS_ioctl, static_cast<int32_t>(uts_pidfd), MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, 0);
+    if (uts_nsfd < 0) {
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 66;
+    }
+    char child_uts_path[128]{};
+    char child_uts_fd_path[128]{};
+    char child_uts_link[128]{};
+    char child_uts_fd_link[128]{};
+    char self_uts_link[128]{};
+    if (!format_pid_subpath(child_uts_path, sizeof(child_uts_path), static_cast<uint32_t>(uts_child), "/ns/uts")) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (!format_pid_fd_subpath(child_uts_fd_path, sizeof(child_uts_fd_path), static_cast<uint32_t>(getpid()), "/fd/",
+                               static_cast<uint32_t>(uts_nsfd))) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (!readlink_text(child_uts_path, child_uts_link, sizeof(child_uts_link))) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (!readlink_text(child_uts_fd_path, child_uts_fd_link, sizeof(child_uts_fd_link))) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (strcmp(child_uts_link, child_uts_fd_link) != 0) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (!readlink_text("/proc/self/ns/uts", self_uts_link, sizeof(self_uts_link))) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    if (strcmp(self_uts_link, child_uts_link) == 0) {
+        close(static_cast<int32_t>(uts_nsfd));
+        close(static_cast<int32_t>(uts_pidfd));
+        kill(uts_child, SIGKILL);
+        (void)waitpid(uts_child, nullptr, 0);
+        return 67;
+    }
+    close(static_cast<int32_t>(uts_nsfd));
+    const char release_byte = 1;
+    (void)write(uts_release[1], &release_byte, 1);
+    close(uts_release[1]);
+    int32_t uts_status = 0;
+    if (waitpid(uts_child, &uts_status, 0) != uts_child) {
+        close(static_cast<int32_t>(uts_pidfd));
+        return 68;
+    }
+    if (!WIFEXITED(uts_status)) {
+        close(static_cast<int32_t>(uts_pidfd));
+        return 68;
+    }
+    if (WEXITSTATUS(uts_status) != 0) {
+        close(static_cast<int32_t>(uts_pidfd));
+        return 68;
+    }
+    errno = 0;
+    if (syscall(SYS_ioctl, static_cast<int32_t>(uts_pidfd), MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, 0) != -1 ||
+        errno != ESRCH) {
+        close(static_cast<int32_t>(uts_pidfd));
+        return 69;
+    }
+    close(static_cast<int32_t>(uts_pidfd));
     return 0;
 }
 

@@ -1379,6 +1379,60 @@ void test_writeback_history(const char* path, void (*fail_eviction)()) {
     KASSERT(removed, "cleanup writeback fixture");
 }
 
+void test_overlay_volatile_writeback() {
+    constexpr char MINIOS_FS_TEST_VOL_LOWER[] = "/tmp/ovl-vol-lower";
+    constexpr char MINIOS_FS_TEST_VOL_UPPER[] = "/tmp/ovl-vol-upper";
+    constexpr char MINIOS_FS_TEST_VOL_WORK[] = "/tmp/ovl-vol-work";
+    constexpr char MINIOS_FS_TEST_VOL_WORK_TREE[] = "/tmp/ovl-vol-work/work";
+    constexpr char MINIOS_FS_TEST_VOL_MERGED[] = "/tmp/ovl-vol-merged";
+    constexpr char MINIOS_FS_TEST_VOL_MERGED_FILE[] = "/tmp/ovl-vol-merged/errfile";
+    constexpr char MINIOS_FS_TEST_VOL_UPPER_FILE[] = "/tmp/ovl-vol-upper/errfile";
+    constexpr char MINIOS_FS_TEST_VOL_SYNC[] = "/tmp/ovl-vol-sync";
+    constexpr char MINIOS_FS_TEST_VOL_WORK2[] = "/tmp/ovl-vol-work2";
+    constexpr char MINIOS_FS_TEST_VOL_MERGED2[] = "/tmp/ovl-vol-merged2";
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_LOWER), "overlay volatile lower fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_UPPER), "overlay volatile upper fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_WORK), "overlay volatile work fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_MERGED), "overlay volatile mount fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_WORK2), "overlay volatile retry work fixture");
+    KASSERT(mkdir(MINIOS_FS_TEST_VOL_MERGED2), "overlay volatile retry mount fixture");
+    page_cache::shrink_lru(0);
+    {
+        TestFile clear(open(MINIOS_FS_TEST_VOL_SYNC, MINIOS_FS_RESIZE_CREATE_FLAGS));
+        KASSERT(clear, "overlay volatile sync fixture");
+        KASSERT(fsync(clear.get()), "overlay volatile sync fixture fsync");
+    }
+    const char* const lower_paths[] = {MINIOS_FS_TEST_VOL_LOWER};
+    OverlayCreateOptions options{};
+    options.mount_volatile = true;
+    auto* const sb = create_overlayfs(lower_paths, 1, MINIOS_FS_TEST_VOL_UPPER, nullptr, nullptr, options,
+                                      MINIOS_FS_TEST_VOL_WORK, MINIOS_FS_TEST_VOL_MERGED);
+    KASSERT(sb != nullptr, "volatile overlay create failed");
+    KASSERT(mount(MINIOS_FS_TEST_VOL_MERGED, sb), "volatile overlay mount failed");
+    const auto work_tree = path_lookup(MINIOS_FS_TEST_VOL_WORK_TREE);
+    KASSERT(work_tree, "volatile overlay work directory missing");
+    TestFile overlay(open(MINIOS_FS_TEST_VOL_MERGED_FILE, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(overlay, "volatile overlay write fixture");
+    write_fixture_text(overlay.get(), "A");
+    fail_tmpfs_eviction();
+    KASSERT(!fsync(overlay.get()), "volatile fsync ignored upper writeback error");
+    KASSERT(page_cache::shrink_lru(0) == 1, "volatile retry did not flush dirty page");
+    KASSERT(!fsync(overlay.get()), "volatile writeback error did not stick");
+    overlay.reset();
+    auto* const refused = create_overlayfs(lower_paths, 1, MINIOS_FS_TEST_VOL_UPPER, nullptr, nullptr, options,
+                                           MINIOS_FS_TEST_VOL_WORK2, MINIOS_FS_TEST_VOL_MERGED2);
+    KASSERT(refused == nullptr, "volatile create ignored unseen upper writeback error");
+    TestFile upper(open(MINIOS_FS_TEST_VOL_UPPER_FILE));
+    KASSERT(upper, "volatile direct upper sync fixture");
+    KASSERT(fsync(upper.get()), "direct upper sync failed to clear unseen error");
+    auto* const retry = create_overlayfs(lower_paths, 1, MINIOS_FS_TEST_VOL_UPPER, nullptr, nullptr, options,
+                                         MINIOS_FS_TEST_VOL_WORK2, MINIOS_FS_TEST_VOL_MERGED2);
+    KASSERT(retry != nullptr, "volatile create after upper sync failed");
+    KASSERT(mount(MINIOS_FS_TEST_VOL_MERGED2, retry), "volatile retry mount failed");
+    upper.reset();
+    lib::kprintf("[storage] overlay volatile writeback errseq: PASS\n");
+}
+
 void test_direct_consistency(const char* path, bool disk) {
     TestFile buffered(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
     TestFile direct(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
@@ -1651,6 +1705,7 @@ void check_filesystems() {
     test_writeback_history("/overlay/wb-history", fail_tmpfs_eviction);
     test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
+    test_overlay_volatile_writeback();
     test_tmpfs_limits();
     test_vfs_limits();
     test_read_failure_not_cached();

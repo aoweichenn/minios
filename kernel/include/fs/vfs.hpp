@@ -308,6 +308,9 @@ struct Superblock {
     const ExportOps* export_ops = nullptr;
     [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
+    // 页缓存锁保护：超级块最新写回错误序号及是否已由上层直接同步观察。
+    u64 superblock_writeback_error = 0;
+    bool superblock_writeback_error_seen = true;
     void (*destroy_fs_priv)(Superblock* sb) = nullptr;
     void* fs_priv = nullptr;
 };

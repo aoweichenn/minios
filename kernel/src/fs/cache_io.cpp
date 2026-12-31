@@ -253,7 +253,14 @@ bool pc_file_sync(Inode* inode, u64& cursor) {
     // 本次同步自身产生的写回错误在本次报告并消费，不能让下一次成功重试再报一次。
     const auto failed = page_cache::take_writeback_error(*inode, cursor);
     const auto complete = written && flushed;
-    return complete && !failed;
+    const auto clean = complete && !failed;
+    if (!clean) {
+        return false;
+    }
+    if (inode->sb) {
+        page_cache::acknowledge_superblock_writeback_error(*inode->sb);
+    }
+    return true;
 }
 
 u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {

@@ -1,4 +1,5 @@
 #include <fs/detail/whiteout.hpp>
+#include <fs/page_cache.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
@@ -25,6 +26,7 @@ constexpr char MINIOS_FS_OVERLAY_UPPER_TRUSTED_XATTR[] = "trusted.overlay.upper"
 constexpr char MINIOS_FS_OVERLAY_INDEX_DIR_NAME[] = "index";
 constexpr char MINIOS_FS_OVERLAY_UUID_USER_XATTR[] = "user.overlay.uuid";
 constexpr char MINIOS_FS_OVERLAY_UUID_TRUSTED_XATTR[] = "trusted.overlay.uuid";
+constexpr char MINIOS_FS_OVERLAY_WORK_DIR_NAME[] = "work";
 constexpr char MINIOS_FS_OVERLAY_VOLATILE_MARKER_REL[] = "work/incompat/volatile/dirty";
 constexpr i32 MINIOS_FS_OVERLAY_EXPORT_HANDLE_TYPE = 248;
 constexpr usize MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES = 36;
@@ -222,6 +224,8 @@ struct OverlayConfig {
     char* lower_roots[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     char* index_root = nullptr;
     char* upper_root = nullptr;
+    Superblock* upper_sb = nullptr;
+    u64 volatile_writeback_cursor = 0;
     char* mount_path = nullptr;
     u8 uuid_value[MINIOS_FS_OVERLAY_UUID_BYTES]{};
     usize lower_fsids[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
@@ -485,23 +489,46 @@ bool setup_overlay_uuid_mount(OverlayConfig& config, Inode& upper_root) {
     return true;
 }
 
-bool setup_overlay_volatile_mount(const OverlayConfig& config, const char* work_path) {
+bool setup_overlay_work_mount(const OverlayConfig& config, const char* work_path) {
+    if (!work_path) {
+        return !config.options.mount_volatile;
+    }
+    Path work_root(append_path(work_path, MINIOS_FS_OVERLAY_WORK_DIR_NAME));
+    if (!work_root) {
+        return false;
+    }
+    bool exists = false;
+    if (!probe(work_root.get(), exists)) {
+        return false;
+    }
+    if (!exists) {
+        if (!mkdir(work_root.get())) {
+            return false;
+        }
+    } else {
+        FileError error{};
+        auto* const inode = lookup_inode(work_root.get(), &error, false);
+        if (!inode) {
+            return false;
+        }
+        const auto is_directory = inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+        inode_put_ref(inode);
+        if (!is_directory) {
+            return false;
+        }
+    }
     if (!config.options.mount_volatile) {
         return true;
-    }
-    if (!work_path) {
-        return false;
     }
     Path marker_path(append_path(work_path, MINIOS_FS_OVERLAY_VOLATILE_MARKER_REL));
     if (!marker_path) {
         return false;
     }
-    bool exists = false;
     if (!probe(marker_path.get(), exists)) {
         return false;
     }
     if (exists) {
-        return true;
+        return false;
     }
     if (!prepare_parent(marker_path.get())) {
         return false;
@@ -1368,7 +1395,11 @@ bool ovl_sync(Inode* inode, u64& cursor) {
     sync::IrqLockGuard guard(inode->io_lock);
     auto& node = node_of(inode);
     if (node.config && node.config->options.mount_volatile) {
-        return true;
+        if (!node.config->upper_sb) {
+            return false;
+        }
+        return !page_cache::superblock_writeback_error_since(*node.config->upper_sb,
+                                                             node.config->volatile_writeback_cursor);
     }
     const auto* const backing = node.backing;
     if (!backing || !backing->fops) {
@@ -2855,6 +2886,15 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         return nullptr;
     }
     config->options = options;
+    config->upper_sb = upper->sb;
+    if (options.mount_volatile) {
+        u64 cursor = 0;
+        if (!page_cache::sample_superblock_writeback_error(*upper->sb, cursor)) {
+            free_lower_paths(lower_copies, lower_count);
+            return nullptr;
+        }
+        config->volatile_writeback_cursor = cursor;
+    }
     config->upper_root = copy(upper_path);
     if (!config->upper_root) {
         free_lower_paths(lower_copies, lower_count);
@@ -2950,7 +2990,7 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         destroy_overlay(inode);
         return nullptr;
     }
-    if (!setup_overlay_volatile_mount(*config, work_path)) {
+    if (!setup_overlay_work_mount(*config, work_path)) {
         destroy_overlay(inode);
         return nullptr;
     }

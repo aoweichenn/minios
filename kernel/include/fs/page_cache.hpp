@@ -8,6 +8,7 @@
 namespace fs {
 
 struct Inode;
+struct Superblock;
 enum class FileError : i32;
 
 // Cached 4 KiB file page (analogous to Linux Page Cache entry in struct
@@ -58,6 +59,12 @@ void record_writeback_error(Inode& inode);
 // 两者均在页缓存锁内完成，O(1)，不分配，不触发写回。
 [[nodiscard]] u64 writeback_cursor();
 [[nodiscard]] bool take_writeback_error(const Inode& inode, u64& cursor);
+
+// 超级块级写回错误序号：挂载 volatile overlay 时采样上层次序号并拒绝未观察错误，
+// 后续同步检查新错误并保持粘性；上层文件成功同步后确认错误已观察。
+[[nodiscard]] bool sample_superblock_writeback_error(const Superblock& sb, u64& cursor);
+[[nodiscard]] bool superblock_writeback_error_since(const Superblock& sb, u64 cursor);
+void acknowledge_superblock_writeback_error(Superblock& sb);
 
 // Flush all dirty pages of `inode` to backing store via
 // inode->ops->write_page()

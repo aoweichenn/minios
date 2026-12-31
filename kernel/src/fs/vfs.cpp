@@ -4020,8 +4020,50 @@ struct OverlayMountOptions {
     OverlayXinoMode xino = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_AUTO;
 };
 
+constexpr char MINIOS_FS_VFS_OVERLAY_WORK_DIR_NAME[] = "work";
+constexpr char MINIOS_FS_VFS_OVERLAY_INCOMPAT_DIR_NAME[] = "incompat";
+constexpr char MINIOS_FS_VFS_OVERLAY_INDEX_DIR_NAME[] = "index";
+
 bool overlay_workdir_entry_allowed(const OverlayMountOptions& options, const char* name) {
-    return options.index && strcmp(name, "index") == 0;
+    return options.index && strcmp(name, MINIOS_FS_VFS_OVERLAY_INDEX_DIR_NAME) == 0;
+}
+
+// 递归清除 workdir/work 下遗留的临时项。非空 incompat 表示不兼容特性，
+// 必须拒绝挂载；其余对象清理后再由 overlay 创建新的工作目录。
+bool cleanup_overlay_work_path(const char* path, usize level, bool incompat) {
+    using enum FileError;
+    FileError failure{};
+    auto* const inode = lookup_inode(path, &failure, false);
+    if (!inode) {
+        return failure == MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    const auto is_directory = inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    inode_put_ref(inode);
+    if (!is_directory) {
+        return unlink_path(path, false) == MINIOS_FS_ERROR_NONE_CODE;
+    }
+    DirEntryInfo entry{};
+    for (;;) {
+        const auto count = readdir(path, &entry, 1, 0);
+        if (count < 0) {
+            return false;
+        }
+        if (!count) {
+            break;
+        }
+        if (incompat) {
+            return false;
+        }
+        PathText child;
+        if (!child.assign(path) || !child.append(entry.name)) {
+            return false;
+        }
+        const bool child_incompat = level == 0 && strcmp(entry.name, MINIOS_FS_VFS_OVERLAY_INCOMPAT_DIR_NAME) == 0;
+        if (!cleanup_overlay_work_path(child.data(), level + 1, child_incompat)) {
+            return false;
+        }
+    }
+    return unlink_path(path, true) == MINIOS_FS_ERROR_NONE_CODE;
 }
 
 bool overlay_bool_value(const char* value, usize length, bool& enabled) {
@@ -4832,6 +4874,12 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (!work_inode->iops || !work_inode->iops->readdir) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
+    if (options->mount_volatile) {
+        u64 cursor = 0;
+        if (!page_cache::sample_superblock_writeback_error(*upper_inode->sb, cursor)) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+    }
     bool workdir_available = true;
     usize work_skip = 0;
     DirEntryInfo work_entry{};
@@ -4843,8 +4891,15 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
         if (!count) {
             break;
         }
-        if (strcmp(work_entry.name, "work") == 0) {
-            return MINIOS_FS_ERROR_INVALID_CODE;
+        if (strcmp(work_entry.name, MINIOS_FS_VFS_OVERLAY_WORK_DIR_NAME) == 0) {
+            PathText work_tree;
+            if (!work_tree.assign(work.data()) || !work_tree.append(MINIOS_FS_VFS_OVERLAY_WORK_DIR_NAME)) {
+                return MINIOS_FS_ERROR_NAME_LENGTH_CODE;
+            }
+            if (!cleanup_overlay_work_path(work_tree.data(), 0, false)) {
+                return MINIOS_FS_ERROR_INVALID_CODE;
+            }
+            continue;
         }
         if (!overlay_workdir_entry_allowed(*options, work_entry.name)) {
             workdir_available = false;
@@ -6148,10 +6203,13 @@ FileError unlink_entry(const char* path, bool require_directory, bool require_no
     }
     sync::IrqLockGuard directory(parent->lifetime_lock);
     auto* const dir = parent->inode.load();
-    if (dir && mount_readonly(*dir)) {
+    if (!dir) {
         return MINIOS_FS_ERROR_READ_ONLY_CODE;
     }
-    if (!has_inode_ops(dir) || !dir->iops->unlink) {
+    if (mount_readonly(*dir)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
+    if (!dir->iops || !dir->iops->unlink) {
         return MINIOS_FS_ERROR_READ_ONLY_CODE;
     }
     const auto allowed = permission_allowed(*dir, MINIOS_FS_PERMISSION_WRITE_MASK | MINIOS_FS_PERMISSION_EXECUTE_MASK);

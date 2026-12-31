@@ -1995,6 +1995,20 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_DIR[] =
     "/tmp/abi/ovl-adv/storage/option-volatile-work/work/incompat/volatile";
 constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_MARKER[] =
     "/tmp/abi/ovl-adv/storage/option-volatile-work/work/incompat/volatile/dirty";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_UPPER[] = "/tmp/abi/ovl-adv/storage/option-work-clean-upper";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_WORK[] = "/tmp/abi/ovl-adv/storage/option-work-clean-work";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED[] = "/tmp/abi/ovl-adv/option-work-clean-merged";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_TREE[] = "/tmp/abi/ovl-adv/storage/option-work-clean-work/work";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_STALE[] =
+    "/tmp/abi/ovl-adv/storage/option-work-clean-work/work/stale";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_DIR[] =
+    "/tmp/abi/ovl-adv/storage/option-work-clean-work/work/stale-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_NESTED[] =
+    "/tmp/abi/ovl-adv/storage/option-work-clean-work/work/stale-dir/nested";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_INCOMPAT[] =
+    "/tmp/abi/ovl-adv/storage/option-work-clean-work/work/incompat";
+constexpr char MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_INCOMPAT_VOLATILE[] =
+    "/tmp/abi/ovl-adv/storage/option-work-clean-work/work/incompat/volatile";
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_OPT_XINO_LOW_MASK = (1ULL << 61) - 1;
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_OPT_XINO_HIGH_SHIFT = 62;
 constexpr char MINIOS_LAB_FS_OVL_ADV_PLUS_ONE_DIR[] = "/tmp/abi/ovl-adv/lower/plus-one";
@@ -22273,6 +22287,89 @@ int32_t run_overlay_xino_checks(const char* lower) {
     return 0;
 }
 
+int32_t run_overlay_work_cleanup_checks(const char* lower) {
+    if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_UPPER, MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_WORK,
+                           MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED)) {
+        return 1;
+    }
+    if (!overlay_mount_options(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED, lower,
+                               MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_UPPER, MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_WORK,
+                               "")) {
+        return 2;
+    }
+    if (!overlay_path_is_directory(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_TREE)) {
+        return 3;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED, 0) != 0) {
+        return 4;
+    }
+    const auto stale_dir_made = mkdir(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_DIR, 0755);
+    if (stale_dir_made != 0) {
+        return 5;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_STALE, 0644, "stale")) {
+        return 5;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_NESTED, 0644, "nested")) {
+        return 5;
+    }
+    if (!overlay_mount_options(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED, lower,
+                               MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_UPPER, MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_WORK,
+                               "")) {
+        return 6;
+    }
+    struct stat stale_info{};
+    errno = 0;
+    const auto stale_present = stat(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_STALE, &stale_info);
+    if (stale_present == 0) {
+        return 7;
+    }
+    if (errno != ENOENT) {
+        return 7;
+    }
+    errno = 0;
+    const auto nested_present = stat(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_NESTED, &stale_info);
+    if (nested_present == 0) {
+        return 8;
+    }
+    if (errno != ENOENT) {
+        return 8;
+    }
+    errno = 0;
+    const auto dir_present = stat(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_DIR, &stale_info);
+    if (dir_present == 0) {
+        return 9;
+    }
+    if (errno != ENOENT) {
+        return 9;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED, 0) != 0) {
+        return 10;
+    }
+    if (!running_minios()) {
+        return 0;
+    }
+    const auto incompat_made = mkdir(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_INCOMPAT, 0755);
+    if (incompat_made != 0) {
+        return 11;
+    }
+    const auto incompat_volatile_made = mkdir(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_INCOMPAT_VOLATILE, 0755);
+    if (incompat_volatile_made != 0) {
+        return 11;
+    }
+    errno = 0;
+    const auto incompat_mounted = overlay_mount_options(MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_MERGED, lower,
+                                                        MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_UPPER,
+                                                        MINIOS_LAB_FS_OVL_ADV_OPT_WORK_CLEAN_WORK, "");
+    if (incompat_mounted) {
+        return 12;
+    }
+    if (errno != EINVAL) {
+        return 12;
+    }
+    return 0;
+}
+
 int32_t run_overlay_volatile_checks(const char* lower) {
     if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_FILE, 0644,
                                 MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_TEXT)) {
@@ -22337,6 +22434,10 @@ int32_t run_overlay_option_checks() {
     const auto xino_result = run_overlay_xino_checks(lower);
     if (xino_result) {
         return 30 + xino_result;
+    }
+    const auto work_cleanup_result = run_overlay_work_cleanup_checks(lower);
+    if (work_cleanup_result) {
+        return 120 + work_cleanup_result;
     }
     const auto volatile_result = run_overlay_volatile_checks(lower);
     if (volatile_result) {

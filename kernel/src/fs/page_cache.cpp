@@ -31,6 +31,10 @@ u64 g_readahead_pages = 0;
 void record_error_locked(Inode& inode) {
     ++g_writeback_sequence;
     inode.writeback_error = g_writeback_sequence;
+    if (inode.sb) {
+        inode.sb->superblock_writeback_error = g_writeback_sequence;
+        inode.sb->superblock_writeback_error_seen = false;
+    }
 }
 
 CachedPage* find_page_locked(Inode& inode, u64 page_index) {
@@ -351,6 +355,22 @@ bool take_writeback_error(const Inode& inode, u64& cursor) {
     }
     cursor = inode.writeback_error;
     return true;
+}
+
+bool sample_superblock_writeback_error(const Superblock& sb, u64& cursor) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    cursor = sb.superblock_writeback_error;
+    return sb.superblock_writeback_error_seen;
+}
+
+bool superblock_writeback_error_since(const Superblock& sb, u64 cursor) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    return sb.superblock_writeback_error != cursor;
+}
+
+void acknowledge_superblock_writeback_error(Superblock& sb) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    sb.superblock_writeback_error_seen = true;
 }
 
 bool sync_inode(Inode* inode) {

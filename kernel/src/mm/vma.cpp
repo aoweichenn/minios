@@ -221,6 +221,7 @@ constexpr u32 MINIOS_MM_VMA_PERMISSION_MASK =
     MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK | MINIOS_MM_VMA_EXEC_MASK;
 constexpr vaddr_t MINIOS_MM_VMA_MAP_END =
     MINIOS_MM_USER_STACK_TOP - MINIOS_MM_USER_STACK_BYTES - MINIOS_MM_PAGE_SIZE_BYTES;
+constexpr vaddr_t MINIOS_MM_VMA_STACK_GUARD_GAP_BYTES = 256ULL * MINIOS_MM_PAGE_SIZE_BYTES;
 
 bool valid_permissions(u32 flags) {
     const auto readable = (flags & MINIOS_MM_VMA_READ_MASK) != 0;
@@ -831,9 +832,50 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va) {
 #endif
 }
 
-vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed, bool no_replace) {
+VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va) {
+    auto* const existing = mm_find_vma(mm, page_va);
+    if (existing) {
+        return existing;
+    }
+    for (auto* it = mm->vmas.next; it != &mm->vmas; it = it->next) {
+        auto* const candidate = area_of(it);
+        if (candidate->start <= page_va) {
+            continue;
+        }
+        if (!(candidate->flags & MINIOS_MM_VMA_GROWSDOWN_MASK)) {
+            return nullptr;
+        }
+        if (page_va < MINIOS_MM_USER_SPACE_START) {
+            return nullptr;
+        }
+        if (it->prev != &mm->vmas) {
+            const auto* const previous = area_of(it->prev);
+            const auto accessible =
+                (previous->flags & (MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK | MINIOS_MM_VMA_EXEC_MASK)) != 0;
+            const auto growsdown = (previous->flags & MINIOS_MM_VMA_GROWSDOWN_MASK) != 0;
+            if (accessible && !growsdown) {
+                if (previous->end > page_va) {
+                    return nullptr;
+                }
+                if (page_va - previous->end < MINIOS_MM_VMA_STACK_GUARD_GAP_BYTES) {
+                    return nullptr;
+                }
+            }
+        }
+        clear_index(*mm);
+        candidate->start = page_va;
+        return candidate;
+    }
+    return nullptr;
+}
+
+vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed, bool no_replace,
+                     bool growsdown) {
     VmArea area{};
     area.flags = (prot_flags & (MINIOS_MM_VMA_PERMISSION_MASK | MINIOS_MM_VMA_SHARED_MASK)) | MINIOS_MM_VMA_ANON_MASK;
+    if (growsdown) {
+        area.flags |= MINIOS_MM_VMA_GROWSDOWN_MASK;
+    }
     return map_area(mm, area, hint, length, MINIOS_MM_PAGE_SIZE_BYTES, fixed, no_replace);
 }
 

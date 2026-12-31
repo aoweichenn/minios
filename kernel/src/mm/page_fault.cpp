@@ -420,7 +420,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
     FileMapping mapping{};
     {
         sync::IrqLockGuard guard(mm->lock);
-        const auto* vma = mm_find_vma(mm, page_va);
+        const auto* vma = mm_find_or_grow_vma_locked(mm, page_va);
         if (!vma || !(vma->flags & required)) {
             return false;
         }

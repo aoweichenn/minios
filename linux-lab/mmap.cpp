@@ -15,6 +15,8 @@ namespace mmap_tests {
 namespace {
 constexpr size_t MINIOS_LAB_MMAP_PAGE_BYTES = 4096;
 constexpr uintptr_t MINIOS_LAB_MMAP_FIXED_BASE = 0x60000000ULL;
+constexpr uintptr_t MINIOS_LAB_MMAP_GROWSDOWN_BASE = 0x62000000ULL;
+constexpr uintptr_t MINIOS_LAB_MMAP_NONGROW_BASE = 0x63000000ULL;
 
 int32_t report(const char* line) {
     const auto size = strlen(line);
@@ -109,6 +111,45 @@ int32_t check_anonymous() {
     return 0;
 }
 
+int32_t check_growsdown() {
+    auto* const base = static_cast<uint8_t*>(mmap(reinterpret_cast<void*>(MINIOS_LAB_MMAP_GROWSDOWN_BASE),
+                                                  MINIOS_LAB_MMAP_PAGE_BYTES, PROT_READ | PROT_WRITE,
+                                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_GROWSDOWN, -1, 0));
+    if (base != reinterpret_cast<void*>(MINIOS_LAB_MMAP_GROWSDOWN_BASE)) {
+        return 1;
+    }
+    base[0] = 0x11;
+    auto* const lower = base - MINIOS_LAB_MMAP_PAGE_BYTES;
+    lower[0] = 0x22;
+    if (lower[0] != 0x22) {
+        return 2;
+    }
+    auto* const lower_two = base - 2 * MINIOS_LAB_MMAP_PAGE_BYTES;
+    lower_two[0] = 0x33;
+    if (lower_two[0] != 0x33) {
+        return 3;
+    }
+    if (base[0] != 0x11) {
+        return 4;
+    }
+    if (munmap(lower_two, 3 * MINIOS_LAB_MMAP_PAGE_BYTES) != 0) {
+        return 5;
+    }
+    auto* const plain =
+        static_cast<uint8_t*>(mmap(reinterpret_cast<void*>(MINIOS_LAB_MMAP_NONGROW_BASE), MINIOS_LAB_MMAP_PAGE_BYTES,
+                                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
+    if (plain != reinterpret_cast<void*>(MINIOS_LAB_MMAP_NONGROW_BASE)) {
+        return 6;
+    }
+    if (!child_faults(plain - MINIOS_LAB_MMAP_PAGE_BYTES, false)) {
+        return 7;
+    }
+    if (munmap(plain, MINIOS_LAB_MMAP_PAGE_BYTES) != 0) {
+        return 8;
+    }
+    return 0;
+}
+
 int32_t check_file() {
     constexpr char MINIOS_LAB_MMAP_FILE_PATH[] = "/tmp/abi/mmap-file";
     auto fd = open(MINIOS_LAB_MMAP_FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -188,6 +229,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto anonymous = check_anonymous();
     if (anonymous) {
         return anonymous;
+    }
+    const auto growsdown = check_growsdown();
+    if (growsdown) {
+        return 60 + growsdown;
     }
     const auto file = check_file();
     if (file) {

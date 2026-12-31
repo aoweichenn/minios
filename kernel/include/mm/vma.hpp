@@ -36,6 +36,7 @@ constexpr u32 MINIOS_MM_VMA_SHARED_MASK = 1U << 4;
 constexpr u32 MINIOS_MM_VMA_HUGEPAGE_MASK = 1U << 5;         // 2 MiB Sv39 megapage mapping
 constexpr u32 MINIOS_MM_VMA_READONLY_SHARED_MASK = 1U << 7;  // File access ceiling preserved by mprotect.
 constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;             // File-backed Page Cache zero-copy mmap
+constexpr u32 MINIOS_MM_VMA_GROWSDOWN_MASK = 1U << 8;        // Linux MAP_GROWSDOWN 自动向下扩张
 
 // 复制或拆分文件映射时各持一个 inode 引用。最后一个引用释放时可能回收磁盘块。
 // 复制不分配内存。修改已发布映射时由地址空间锁保护。
@@ -144,12 +145,15 @@ bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
 // 返回借用指针，解锁后不得使用。
 // 持有地址空间锁或独占地址空间。未建索引或删除、拆分后首次 O(n)，其余 O(log n)，不分配堆内存。
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
+// 缺页路径专用：查找包含 page_va 的 VMA；若落在 MAP_GROWSDOWN 映射上方空隙且满足 guard gap，
+// 向下扩张该 VMA 的 start 并返回借用指针。调用方持有地址空间锁。
+VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va);
 
 // Anonymous mmap (lazy demand paging — only records VMA, allocates physical
 // pages on fault!)
 // 非零 hint 指定所需起点，冲突时返回 0。持锁线性查找，至多分配一个 VMA。
 vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed = false,
-                     bool no_replace = false);
+                     bool no_replace = false, bool growsdown = false);
 
 // File-backed mmap (zero-copy Page Cache sharing for VM_SHARED, COW for
 // MAP_PRIVATE)

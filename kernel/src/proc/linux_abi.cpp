@@ -3350,6 +3350,7 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     const auto anonymous = (flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG) != 0;
     const auto fixed = (flags & MINIOS_PROC_LINUX_MAP_FIXED_FLAG) != 0;
     const auto no_replace = (flags & MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG) != 0;
+    const auto growsdown = (flags & MINIOS_PROC_LINUX_MAP_GROWSDOWN_FLAG) != 0;
     if (fixed && no_replace) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3368,13 +3369,14 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     const auto hint = static_cast<vaddr_t>(address);
     if (anonymous) {
         const auto vm_flags = prot_flags | (shared ? mm::MINIOS_MM_VMA_SHARED_MASK : 0U);
-        auto mapped = mm::mm_mmap_anon(task.mm, hint, static_cast<usize>(length), vm_flags, fixed, no_replace);
+        auto mapped =
+            mm::mm_mmap_anon(task.mm, hint, static_cast<usize>(length), vm_flags, fixed, no_replace, growsdown);
         bool retry_hint = false;
         if (!mapped && !fixed) {
             retry_hint = !no_replace && hint != 0;
         }
         if (retry_hint) {
-            mapped = mm::mm_mmap_anon(task.mm, 0, static_cast<usize>(length), vm_flags);
+            mapped = mm::mm_mmap_anon(task.mm, 0, static_cast<usize>(length), vm_flags, false, false, growsdown);
         }
         if (!mapped) {
             if (no_replace && mm::mm_range_overlaps(task.mm, hint, static_cast<usize>(length))) {

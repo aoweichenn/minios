@@ -48,7 +48,9 @@ constexpr u8 MINIOS_NET_IPV6_ICMP_ROUTER_SOLICITATION = 133;
 constexpr u8 MINIOS_NET_IPV6_ICMP_ROUTER_ADVERTISEMENT = 134;
 constexpr u8 MINIOS_NET_IPV6_ICMP_MLD_QUERY = 130;
 constexpr u8 MINIOS_NET_IPV6_ICMP_MLD_REPORT_V1 = 131;
+constexpr u8 MINIOS_NET_IPV6_ICMP_MLD_DONE_V1 = 132;
 constexpr u8 MINIOS_NET_IPV6_ICMP_MLD_REPORT_V2 = 143;
+constexpr u64 MINIOS_NET_IPV6_MLD_V1_QUERIER_PRESENT_SECONDS = 260;
 constexpr u8 MINIOS_NET_IPV6_MLD_HOP_LIMIT = 1;
 constexpr usize MINIOS_NET_IPV6_MLD_QUERY_V1_BYTES = 24;
 constexpr usize MINIOS_NET_IPV6_MLD_QUERY_V2_MIN_BYTES = 28;
@@ -180,6 +182,7 @@ struct Ipv6MldGroup {
 sync::IrqSpinLock g_ipv6_config_lock;
 sync::IrqSpinLock g_mld_lock;
 Ipv6MldGroup g_mld_groups[MINIOS_NET_IPV6_MLD_GROUP_LIMIT];
+u64 g_mld_v1_until_tick = 0;
 Ipv6PrefixEntry g_ipv6_prefixes[MINIOS_NET_IPV6_SLAAC_PREFIX_ENTRIES];
 Ipv6RouterEntry g_ipv6_routers[MINIOS_NET_IPV6_ROUTER_ENTRIES];
 usize g_ipv6_prefix_cursor = 0;
@@ -342,6 +345,10 @@ void ipv6_fill_mld_hop_by_hop(u8* out) {
     out[6] = 1;
 }
 
+bool ipv6_mld_v1_mode_locked() {
+    return g_mld_v1_until_tick != 0 && arch::timer::ticks() < g_mld_v1_until_tick;
+}
+
 void ipv6_send_mldv2_report(u8 record_type, const u8 group[MINIOS_NET_IPV6_ADDR_BYTES]) {
     if (!drivers::virtio_net::is_available()) {
         return;
@@ -403,17 +410,55 @@ void ipv6_send_mldv1_report(const u8 group[MINIOS_NET_IPV6_ADDR_BYTES]) {
     (void)emit_ipv6_packet(skb, MINIOS_NET_IPV6_EXT_HOP_BY_HOP, source, group, mac, MINIOS_NET_IPV6_MLD_HOP_LIMIT);
 }
 
+void ipv6_send_mldv1_done(const u8 group[MINIOS_NET_IPV6_ADDR_BYTES]) {
+    if (!drivers::virtio_net::is_available()) {
+        return;
+    }
+    SkBuff* skb = SkBuff::alloc();
+    if (!skb) {
+        return;
+    }
+    auto* packet = skb->put(MINIOS_NET_IPV6_MLD_HBH_BYTES + MINIOS_NET_IPV6_MLD_REPORT_V1_BYTES);
+    if (!packet) {
+        SkBuff::free(skb);
+        return;
+    }
+    ipv6_fill_mld_hop_by_hop(packet);
+    auto* const payload = packet + MINIOS_NET_IPV6_MLD_HBH_BYTES;
+    memset(payload, 0, MINIOS_NET_IPV6_MLD_REPORT_V1_BYTES);
+    payload[0] = MINIOS_NET_IPV6_ICMP_MLD_DONE_V1;
+    memcpy(payload + MINIOS_NET_IPV6_ICMP_HDR_BYTES, group, MINIOS_NET_IPV6_ADDR_BYTES);
+    u8 source[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u8 dest[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    ipv6_fill_mld_link_local(source);
+    dest[0] = 0xFF;
+    dest[1] = 0x02;
+    dest[15] = 0x02;
+    const auto checksum = htons(ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, source, dest, payload,
+                                                        MINIOS_NET_IPV6_MLD_REPORT_V1_BYTES));
+    memcpy(payload + 2, &checksum, sizeof(checksum));
+    const u8 mac[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x02};
+    (void)emit_ipv6_packet(skb, MINIOS_NET_IPV6_EXT_HOP_BY_HOP, source, dest, mac, MINIOS_NET_IPV6_MLD_HOP_LIMIT);
+}
+
 void ipv6_handle_mld_query(const u8* payload, usize length) {
     if (length < MINIOS_NET_IPV6_MLD_QUERY_V1_BYTES) {
         return;
     }
-    const bool version2 = length >= MINIOS_NET_IPV6_MLD_QUERY_V2_MIN_BYTES;
+    if (length == MINIOS_NET_IPV6_MLD_QUERY_V1_BYTES) {
+        sync::IrqLockGuard guard(g_mld_lock);
+        const auto timeout = MINIOS_NET_IPV6_MLD_V1_QUERIER_PRESENT_SECONDS * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+        const auto now = arch::timer::ticks();
+        g_mld_v1_until_tick = now > UINT64_MAX - timeout ? UINT64_MAX : now + timeout;
+    }
     const auto* const query_group = payload + MINIOS_NET_IPV6_ICMP_HDR_BYTES;
     const bool general = ipv6_addr_is_zero(query_group);
     u8 groups[MINIOS_NET_IPV6_MLD_GROUP_LIMIT][MINIOS_NET_IPV6_ADDR_BYTES]{};
     usize count = 0;
+    bool v1_mode = false;
     {
         sync::IrqLockGuard guard(g_mld_lock);
+        v1_mode = ipv6_mld_v1_mode_locked();
         for (const auto& entry : g_mld_groups) {
             if (!entry.active) {
                 continue;
@@ -429,10 +474,10 @@ void ipv6_handle_mld_query(const u8* payload, usize length) {
         }
     }
     for (usize i = 0; i < count; ++i) {
-        if (version2) {
-            ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_MODE_IS_EXCLUDE, groups[i]);
-        } else {
+        if (v1_mode) {
             ipv6_send_mldv1_report(groups[i]);
+        } else {
+            ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_MODE_IS_EXCLUDE, groups[i]);
         }
     }
 }
@@ -1588,9 +1633,11 @@ void ipv6_multicast_membership_join(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_B
         return;
     }
     bool send_report = false;
+    bool v1_mode = false;
     u8 report_group[MINIOS_NET_IPV6_ADDR_BYTES]{};
     {
         sync::IrqLockGuard guard(g_mld_lock);
+        v1_mode = ipv6_mld_v1_mode_locked();
         for (auto& entry : g_mld_groups) {
             if (!entry.active) {
                 continue;
@@ -1618,7 +1665,11 @@ void ipv6_multicast_membership_join(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_B
         }
     }
     if (send_report) {
-        ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_CHANGE_TO_EXCLUDE, report_group);
+        if (v1_mode) {
+            ipv6_send_mldv1_report(report_group);
+        } else {
+            ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_CHANGE_TO_EXCLUDE, report_group);
+        }
     }
 }
 
@@ -1627,9 +1678,11 @@ void ipv6_multicast_membership_leave(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_
         return;
     }
     bool send_report = false;
+    bool v1_mode = false;
     u8 report_group[MINIOS_NET_IPV6_ADDR_BYTES]{};
     {
         sync::IrqLockGuard guard(g_mld_lock);
+        v1_mode = ipv6_mld_v1_mode_locked();
         for (auto& entry : g_mld_groups) {
             if (!entry.active || entry.ifindex != ifindex) {
                 continue;
@@ -1649,7 +1702,11 @@ void ipv6_multicast_membership_leave(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_
         }
     }
     if (send_report) {
-        ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_CHANGE_TO_INCLUDE, report_group);
+        if (v1_mode) {
+            ipv6_send_mldv1_done(report_group);
+        } else {
+            ipv6_send_mldv2_report(MINIOS_NET_IPV6_MLD_RECORD_CHANGE_TO_INCLUDE, report_group);
+        }
     }
 }
 

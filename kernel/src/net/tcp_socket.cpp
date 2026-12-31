@@ -177,6 +177,10 @@ struct Socket {
     u32 multicast_ifindex = 0;
     u8 multicast_groups[MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT][MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]{};
     u8 multicast_group_ifindex[MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT]{};
+    bool multicast_group_include[MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT]{};
+    u8 multicast_group_source_count[MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT]{};
+    u8 multicast_group_sources[MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT][MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT]
+                              [MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]{};
     usize multicast_group_count = 0;
     SocketError error = SocketError::MINIOS_NET_SOCKET_ERROR_NONE;
     bool read_shutdown = false;
@@ -323,6 +327,19 @@ bool socket_multicast_group_index_locked(const Socket& socket, const u8 group[MI
 bool socket_has_multicast_group_locked(const Socket& socket, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
     usize index = 0;
     return socket_multicast_group_index_locked(socket, group, index);
+}
+
+bool socket_accepts_multicast_source_locked(const Socket& socket, usize index,
+                                            const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    if (!socket.multicast_group_include[index]) {
+        return true;
+    }
+    for (usize i = 0; i < socket.multicast_group_source_count[index]; ++i) {
+        if (memcmp(socket.multicast_group_sources[index][i], source, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool port_busy_locked(const Socket& socket, SockAddr addr, bool reuse) {
@@ -1028,7 +1045,11 @@ void udp_deliver_multicast(SkBuff* skb, const SockAddr& source, const SockAddr& 
             if (s->udp_connected && !sockaddr_equal(s->peer, source)) {
                 continue;
             }
-            if (!socket_has_multicast_group_locked(*s, dest.ipv6)) {
+            usize group_index = 0;
+            if (!socket_multicast_group_index_locked(*s, dest.ipv6, group_index)) {
+                continue;
+            }
+            if (!socket_accepts_multicast_source_locked(*s, group_index, source.ipv6)) {
                 continue;
             }
             sock_get(s);
@@ -1906,6 +1927,8 @@ MulticastOptionResult join_ipv6_multicast(fs::File& file, const u8 group[MINIOS_
         const auto slot = s.multicast_group_count++;
         memcpy(s.multicast_groups[slot], group, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
         s.multicast_group_ifindex[slot] = static_cast<u8>(stored_ifindex);
+        s.multicast_group_include[slot] = false;
+        s.multicast_group_source_count[slot] = 0;
     }
     ipv6_multicast_membership_join(group, stored_ifindex);
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
@@ -1937,10 +1960,148 @@ MulticastOptionResult leave_ipv6_multicast(fs::File& file, const u8 group[MINIOS
         if (index != last) {
             memcpy(s.multicast_groups[index], s.multicast_groups[last], MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
             s.multicast_group_ifindex[index] = s.multicast_group_ifindex[last];
+            s.multicast_group_include[index] = s.multicast_group_include[last];
+            s.multicast_group_source_count[index] = s.multicast_group_source_count[last];
+            memcpy(s.multicast_group_sources[index], s.multicast_group_sources[last],
+                   sizeof(s.multicast_group_sources[index]));
         }
         --s.multicast_group_count;
     }
     ipv6_multicast_membership_leave(group, stored_ifindex);
+    return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
+}
+
+bool multicast_source_valid(const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    if (ipv6_addr_is_multicast(source)) {
+        return false;
+    }
+    for (usize i = 0; i < MINIOS_NET_SOCKET_IPV6_ADDR_BYTES; ++i) {
+        if (source[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool multicast_source_index_locked(const Socket& socket, usize group_index,
+                                   const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], usize& source_index) {
+    for (usize i = 0; i < socket.multicast_group_source_count[group_index]; ++i) {
+        if (memcmp(socket.multicast_group_sources[group_index][i], source, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES) == 0) {
+            source_index = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+MulticastOptionResult join_ipv6_multicast_source(fs::File& file, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                                                 const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex) {
+    if (!file.priv) {
+        return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED;
+    }
+    if (!ipv6_addr_is_multicast(group) || !multicast_source_valid(source)) {
+        return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_INVALID;
+    }
+    auto& s = *static_cast<Socket*>(file.priv);
+    const auto stored_ifindex = effective_multicast_ifindex(ifindex);
+    bool new_group = false;
+    {
+        sync::IrqLockGuard guard(s.lock);
+        if (s.family != MINIOS_NET_SOCKET_FAMILY_IPV6) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED;
+        }
+        if (!multicast_interface_allowed(ifindex)) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_NO_DEVICE;
+        }
+        usize index = 0;
+        if (socket_multicast_group_index_locked(s, group, index)) {
+            if (s.multicast_group_ifindex[index] != stored_ifindex) {
+                return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_IN_USE;
+            }
+            if (!s.multicast_group_include[index]) {
+                return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_INVALID;
+            }
+            usize source_index = 0;
+            if (multicast_source_index_locked(s, index, source, source_index)) {
+                return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_IN_USE;
+            }
+            if (s.multicast_group_source_count[index] == MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT) {
+                return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_RESOURCE;
+            }
+            memcpy(s.multicast_group_sources[index][s.multicast_group_source_count[index]++], source,
+                   MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        } else {
+            if (s.multicast_group_count == MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT) {
+                return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_RESOURCE;
+            }
+            const auto slot = s.multicast_group_count++;
+            memcpy(s.multicast_groups[slot], group, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+            s.multicast_group_ifindex[slot] = static_cast<u8>(stored_ifindex);
+            s.multicast_group_include[slot] = true;
+            s.multicast_group_source_count[slot] = 1;
+            memcpy(s.multicast_group_sources[slot][0], source, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+            new_group = true;
+        }
+    }
+    if (new_group) {
+        ipv6_multicast_membership_join(group, stored_ifindex);
+    }
+    return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
+}
+
+MulticastOptionResult leave_ipv6_multicast_source(fs::File& file, const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                                                  const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex) {
+    if (!file.priv) {
+        return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED;
+    }
+    if (!ipv6_addr_is_multicast(group) || !multicast_source_valid(source)) {
+        return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_INVALID;
+    }
+    auto& s = *static_cast<Socket*>(file.priv);
+    const auto stored_ifindex = effective_multicast_ifindex(ifindex);
+    bool removed_group = false;
+    {
+        sync::IrqLockGuard guard(s.lock);
+        if (s.family != MINIOS_NET_SOCKET_FAMILY_IPV6) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_UNSUPPORTED;
+        }
+        if (!multicast_interface_allowed(ifindex)) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_NO_DEVICE;
+        }
+        usize index = 0;
+        if (!socket_multicast_group_index_locked(s, group, index)) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_NOT_AVAILABLE;
+        }
+        if (!s.multicast_group_include[index] || s.multicast_group_ifindex[index] != stored_ifindex) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_NOT_AVAILABLE;
+        }
+        usize source_index = 0;
+        if (!multicast_source_index_locked(s, index, source, source_index)) {
+            return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_ADDRESS_NOT_AVAILABLE;
+        }
+        const auto source_last = s.multicast_group_source_count[index] - 1;
+        if (source_index != source_last) {
+            memcpy(s.multicast_group_sources[index][source_index], s.multicast_group_sources[index][source_last],
+                   MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        }
+        --s.multicast_group_source_count[index];
+        if (s.multicast_group_source_count[index] == 0) {
+            const auto last = s.multicast_group_count - 1;
+            if (index != last) {
+                memcpy(s.multicast_groups[index], s.multicast_groups[last], MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+                s.multicast_group_ifindex[index] = s.multicast_group_ifindex[last];
+                s.multicast_group_include[index] = s.multicast_group_include[last];
+                s.multicast_group_source_count[index] = s.multicast_group_source_count[last];
+                memcpy(s.multicast_group_sources[index], s.multicast_group_sources[last],
+                       sizeof(s.multicast_group_sources[index]));
+            }
+            --s.multicast_group_count;
+            removed_group = true;
+        }
+    }
+    if (removed_group) {
+        ipv6_multicast_membership_leave(group, stored_ifindex);
+    }
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
 }
 

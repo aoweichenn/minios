@@ -33,6 +33,7 @@ MINIOS_IPV6_PEER_FRAGMENT_ID = 0x12345678
 MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES = 24
 MINIOS_IPV6_PEER_MULTICAST_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::1234")
 MINIOS_IPV6_PEER_MLD_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::5678")
+MINIOS_IPV6_PEER_MLD_V1_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::9abc")
 MINIOS_IPV6_PEER_MULTICAST_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x12, 0x34))
 MINIOS_IPV6_PEER_MULTICAST_PORT = 54545
 MINIOS_IPV6_PEER_MULTICAST_REQUEST = b"mcast-req"
@@ -71,6 +72,12 @@ class Peer:
         self.mld_active = False
         self.mld_query_pending = False
         self.mld_query_reports = 0
+        self.mld_v1_seen = False
+        self.mld_v1_query_pending = False
+        self.mld_v1_query_reports = 0
+        self.mld_v1_join_seen = False
+        self.mld_v1_done_seen = False
+        self.mld_v2_after_v1 = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -240,6 +247,8 @@ class Peer:
     def _handle_mldv2_report(self, body):
         if len(body) < 8:
             return
+        if self.mld_v1_seen:
+            self.mld_v2_after_v1 = True
         count = struct.unpack("!H", body[6:8])[0]
         offset = 8
         for _ in range(count):
@@ -277,6 +286,17 @@ class Peer:
                         MINIOS_IPV6_PEER_MLD_QUERY_MAC, addr, hop_limit=1, extensions=hop_by_hop,
                         first_next_header=0)
 
+    def _send_mldv1_query(self, addr):
+        body = bytearray(24)
+        body[0] = 130
+        body[4:6] = struct.pack("!H", 5)
+        csum = ipv6_checksum(MINIOS_IPV6_PEER_LL_ADDR, MINIOS_IPV6_PEER_MLD_QUERY_DEST, 58, bytes(body))
+        body[2:4] = struct.pack("!H", csum)
+        hop_by_hop = bytes((58, 0, 5, 2, 0, 0, 1, 0))
+        self._ipv6_send(MINIOS_IPV6_PEER_LL_ADDR, MINIOS_IPV6_PEER_MLD_QUERY_DEST, 58, bytes(body),
+                        MINIOS_IPV6_PEER_MLD_QUERY_MAC, addr, hop_limit=1, extensions=hop_by_hop,
+                        first_next_header=0)
+
     def _handle_icmpv6(self, src, dst, body, addr, src_mac):
         if len(body) < 8:
             return
@@ -289,10 +309,17 @@ class Peer:
         if msg_type == 131 and len(body) >= 24:
             if body[8:24] == MINIOS_IPV6_PEER_MLD_GROUP:
                 self._mld_query_response_seen()
+                if self.mld_v1_query_pending:
+                    self.mld_v1_query_reports += 1
+                    self.mld_v1_query_pending = False
+            elif body[8:24] == MINIOS_IPV6_PEER_MLD_V1_GROUP:
+                self.mld_v1_join_seen = True
             return
         if msg_type == 132 and len(body) >= 24:
             if body[8:24] == MINIOS_IPV6_PEER_MLD_GROUP:
                 self.mld_active = False
+            elif body[8:24] == MINIOS_IPV6_PEER_MLD_V1_GROUP:
+                self.mld_v1_done_seen = True
             return
         if msg_type == 133:
             if not self.aging_started:
@@ -386,6 +413,23 @@ class Peer:
                 reply = b"mld-sent"
             elif payload == b"mld-query-status":
                 reply = b"mld-query-yes" if self.mld_query_reports else b"mld-query-no"
+            elif payload == b"mld-v1-query":
+                self.mld_v1_seen = True
+                self.mld_v2_after_v1 = False
+                self.mld_v1_query_pending = True
+                self.mld_v1_query_reports = 0
+                self.mld_v1_join_seen = False
+                self.mld_v1_done_seen = False
+                self._send_mldv1_query(addr)
+                reply = b"mld-v1-sent"
+            elif payload == b"mld-v1-query-status":
+                reply = b"mld-v1-query-yes" if self.mld_v1_query_reports else b"mld-v1-query-no"
+            elif payload == b"mld-v1-join-status":
+                reply = b"mld-v1-join-yes" if self.mld_v1_join_seen else b"mld-v1-join-no"
+            elif payload == b"mld-v1-done-status":
+                reply = b"mld-v1-done-yes" if self.mld_v1_done_seen else b"mld-v1-done-no"
+            elif payload == b"mld-v2-after-v1-status":
+                reply = b"mld-v2-after-v1-yes" if self.mld_v2_after_v1 else b"mld-v2-after-v1-no"
             else:
                 return
             self._send_udp6(MINIOS_IPV6_PEER_CONTROL_ADDR, src, MINIOS_IPV6_PEER_CONTROL_PORT, sport,

@@ -28,11 +28,9 @@ constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_BITS = 4096;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MIN_BITS = 1024;
 constexpr usize MINIOS_LIB_PKCS7_RSA_LIMB_BITS = 32;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_LIMBS = MINIOS_LIB_PKCS7_RSA_MAX_BITS / MINIOS_LIB_PKCS7_RSA_LIMB_BITS;
-constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_BYTES = MINIOS_LIB_PKCS7_RSA_MAX_BITS / 8;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_EXPONENT_BYTES = 8;
 constexpr u64 MINIOS_LIB_PKCS7_RSA_PUBLIC_EXPONENT_MIN = 3;
 constexpr u8 MINIOS_LIB_PKCS7_RSA_EM_PADDING_BYTE = 0xff;
-constexpr u8 MINIOS_LIB_PKCS7_RSA_EM_SEPARATOR_BYTE = 0x00;
 constexpr usize MINIOS_LIB_PKCS7_RSA_EM_MIN_PADDING = 8;
 constexpr usize MINIOS_LIB_PKCS7_SHA256_DIGEST_INFO_BYTES = 19;
 constexpr usize MINIOS_LIB_PKCS7_SHA512_DIGEST_INFO_BYTES = 19;
@@ -52,6 +50,7 @@ constexpr u8 MINIOS_LIB_PKCS7_OID_SIGNED_DATA[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
 constexpr u8 MINIOS_LIB_PKCS7_OID_DATA[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01};
 constexpr u8 MINIOS_LIB_PKCS7_OID_MESSAGE_DIGEST[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04};
 constexpr u8 MINIOS_LIB_PKCS7_OID_CONTENT_TYPE[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03};
+constexpr u32 MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS] = {1};
 
 struct DerTlv {
     u8 tag = 0;
@@ -613,11 +612,9 @@ bool montgomery_power(const u32* modulus, usize limbs, u32 n0inv, const u32* bas
     u32 r2[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
     u32 base_mont[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
     u32 acc[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
-    u32 one[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
     calculate_r2(r2, modulus, limbs);
-    one[0] = 1;
     montgomery_multiply(base_mont, base, r2, modulus, limbs, n0inv);
-    montgomery_multiply(acc, one, r2, modulus, limbs, n0inv);
+    montgomery_multiply(acc, MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE, r2, modulus, limbs, n0inv);
     int top_bit = -1;
     for (int bit = 63; bit >= 0; --bit) {
         const auto mask = 1ULL << static_cast<usize>(bit);
@@ -636,7 +633,7 @@ bool montgomery_power(const u32* modulus, usize limbs, u32 n0inv, const u32* bas
             montgomery_multiply(acc, acc, base_mont, modulus, limbs, n0inv);
         }
     }
-    montgomery_multiply(out, acc, one, modulus, limbs, n0inv);
+    montgomery_multiply(out, acc, MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE, modulus, limbs, n0inv);
     return true;
 }
 
@@ -670,17 +667,11 @@ RsaVerifyResult rsa_verify_pkcs1_v15(const X509Info& key, const u8* signature, u
     if (signature_length > modulus_bytes) {
         return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
     }
-    u8 signature_padded[MINIOS_LIB_PKCS7_RSA_MAX_BYTES]{};
-    const auto signature_offset = modulus_bytes - signature_length;
-    memcpy(signature_padded + signature_offset, signature, signature_length);
     u32 base[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
     usize base_limbs = 0;
     usize base_bytes = 0;
-    if (!load_limbs(signature_padded, modulus_bytes, base, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, base_limbs, base_bytes)) {
+    if (!load_limbs(signature, signature_length, base, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, base_limbs, base_bytes)) {
         // 零签名（全部为零）不能通过 PKCS#1 填充检查。
-        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
-    }
-    if (base_bytes > modulus_bytes) {
         return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
     }
     if (base_limbs > limbs) {
@@ -694,16 +685,7 @@ RsaVerifyResult rsa_verify_pkcs1_v15(const X509Info& key, const u8* signature, u
     if (!montgomery_power(modulus, limbs, n0inv, base, exponent, recovered)) {
         return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
     }
-    u8 recovered_bytes[MINIOS_LIB_PKCS7_RSA_MAX_BYTES]{};
     const auto recovered_total = limbs * (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8);
-    for (usize i = 0; i < limbs; ++i) {
-        const auto value = recovered[i];
-        for (usize byte = 0; byte < (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8); ++byte) {
-            recovered_bytes[recovered_total - 1 - (i * (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8) + byte)] =
-                static_cast<u8>(value >> (byte * 8));
-        }
-    }
-    u8 expected[MINIOS_LIB_PKCS7_RSA_MAX_BYTES]{};
     const auto expected_offset = recovered_total - modulus_bytes;
     const auto* digest_info = hash_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256
                                   ? MINIOS_LIB_PKCS7_SHA256_DIGEST_INFO
@@ -715,20 +697,24 @@ RsaVerifyResult rsa_verify_pkcs1_v15(const X509Info& key, const u8* signature, u
     if (modulus_bytes < total_expected + MINIOS_LIB_PKCS7_RSA_EM_MIN_PADDING + 3) {
         return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
     }
-    usize pos = expected_offset;
-    expected[pos++] = 0;
-    expected[pos++] = 1;
     const auto padding_end = recovered_total - total_expected - 1;
-    while (pos < padding_end) {
-        expected[pos++] = MINIOS_LIB_PKCS7_RSA_EM_PADDING_BYTE;
-    }
-    expected[pos++] = MINIOS_LIB_PKCS7_RSA_EM_SEPARATOR_BYTE;
-    memcpy(expected + pos, digest_info, digest_info_length);
-    pos += digest_info_length;
-    memcpy(expected + pos, digest.bytes, digest.size);
+    const auto digest_info_start = padding_end + 1;
     u8 difference = 0;
     for (usize i = 0; i < recovered_total; ++i) {
-        difference |= recovered_bytes[i] ^ expected[i];
+        const auto limb_index = limbs - 1 - i / (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8);
+        const auto shift = (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8 - 1 - i % (MINIOS_LIB_PKCS7_RSA_LIMB_BITS / 8)) * 8;
+        const auto actual = static_cast<u8>(recovered[limb_index] >> shift);
+        u8 expected_byte = 0;
+        if (i == expected_offset + 1) {
+            expected_byte = 1;
+        } else if (i > expected_offset + 1 && i < padding_end) {
+            expected_byte = MINIOS_LIB_PKCS7_RSA_EM_PADDING_BYTE;
+        } else if (i >= digest_info_start && i < digest_info_start + digest_info_length) {
+            expected_byte = digest_info[i - digest_info_start];
+        } else if (i >= digest_info_start + digest_info_length) {
+            expected_byte = digest.bytes[i - digest_info_start - digest_info_length];
+        }
+        difference |= actual ^ expected_byte;
     }
     if (difference != 0) {
         return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;

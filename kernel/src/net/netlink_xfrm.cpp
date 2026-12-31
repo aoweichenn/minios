@@ -18,7 +18,7 @@ constexpr usize MINIOS_NET_NETLINK_XFRM_HEADER_BYTES = 16;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ERROR_BYTES = 20;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES = 4;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ALIGN_BYTES = 4;
-constexpr usize MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES = 1024;
+constexpr usize MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES = 640;
 constexpr usize MINIOS_NET_NETLINK_XFRM_QUEUE_LIMIT = 64;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES = 16;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ALG_NAME_BYTES = 64;
@@ -44,8 +44,11 @@ constexpr usize MINIOS_NET_NETLINK_XFRM_REPLAY_ESN_BYTES =
 constexpr usize MINIOS_NET_NETLINK_XFRM_USER_ACQUIRE_BYTES = 280;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USER_EXPIRE_BYTES = 232;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USER_MIGRATE_BYTES = 76;
+constexpr usize MINIOS_NET_NETLINK_XFRM_USER_MIGRATE_STATE_BYTES = 132;
+constexpr usize MINIOS_NET_NETLINK_XFRM_MARK_BYTES = 8;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USER_KMADDRESS_BYTES = 40;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ADDRESS_FILTER_BYTES = 36;
+constexpr usize MINIOS_NET_NETLINK_XFRM_SPD_HTHRESH_BYTES = 2;
 constexpr usize MINIOS_NET_NETLINK_XFRM_POLICY_DEFAULT_BYTES = 3;
 constexpr u8 MINIOS_NET_NETLINK_XFRM_USERPOLICY_UNSPEC = 0;
 constexpr u8 MINIOS_NET_NETLINK_XFRM_USERPOLICY_BLOCK = 1;
@@ -55,6 +58,8 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SAD_CNT = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SAD_HINFO = 2;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_INFO = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_HINFO = 2;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV4_HTHRESH = 3;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV6_HTHRESH = 4;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_HASH_BUCKETS = 1;
 constexpr usize MINIOS_NET_NETLINK_XFRM_AEVENT_ID_BYTES = 48;
 constexpr usize MINIOS_NET_NETLINK_XFRM_REPLAY_STATE_BYTES = 12;
@@ -74,6 +79,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_NEWSPDINFO = 0x23;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_GETSPDINFO = 0x24;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_SETDEFAULT = 0x26;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_GETDEFAULT = 0x27;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_MIGRATE_STATE = 0x28;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_DELPOLICY = 0x14;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_GETPOLICY = 0x15;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_POLEXPIRE = 0x19;
@@ -120,6 +126,10 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_BLOCK = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR_IN = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR_OUT = 2;
 constexpr u8 MINIOS_NET_NETLINK_XFRM_STATE_ESN = 128;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_CLEAR_OFFLOAD = 1U;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_UPDATE_H2H_SEL = 1U << 1;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_KNOWN_FLAGS =
+    MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_CLEAR_OFFLOAD | MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_UPDATE_H2H_SEL;
 constexpr u8 MINIOS_NET_NETLINK_XFRM_SHARE_ANY = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_PORT_MASK_ANY = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_PORT_MASK_EXACT = 0xffff;
@@ -138,6 +148,7 @@ constexpr u32 MINIOS_NET_NETLINK_XFRM_SPI_DEFAULT_MIN = 0x00000100U;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SPI_DEFAULT_MAX = 0x0FFFFFFFU;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_EPERM = -1;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_ENOENT = -2;
+constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_ESRCH = -3;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_EINTR = -4;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_EIO = -5;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_EEXIST = -17;
@@ -379,6 +390,25 @@ struct XfrmUserMigrate {
 };
 static_assert(sizeof(XfrmUserMigrate) == MINIOS_NET_NETLINK_XFRM_USER_MIGRATE_BYTES);
 
+struct XfrmMark {
+    u32 value;
+    u32 mask;
+};
+static_assert(sizeof(XfrmMark) == MINIOS_NET_NETLINK_XFRM_MARK_BYTES);
+
+struct XfrmUserMigrateState {
+    XfrmUsersaId id;
+    XfrmAddress new_daddr;
+    XfrmAddress new_saddr;
+    XfrmMark old_mark;
+    XfrmSelector new_sel;
+    u32 new_reqid;
+    u32 flags;
+    u16 new_family;
+    u16 reserved;
+};
+static_assert(sizeof(XfrmUserMigrateState) == MINIOS_NET_NETLINK_XFRM_USER_MIGRATE_STATE_BYTES);
+
 struct XfrmUserKmaddress {
     XfrmAddress local;
     XfrmAddress remote;
@@ -418,6 +448,12 @@ struct XfrmuSpdhinfo {
     u32 spdhmcnt;
 };
 static_assert(sizeof(XfrmuSpdhinfo) == 8);
+
+struct XfrmuSpdhthresh {
+    u8 lbits;
+    u8 rbits;
+};
+static_assert(sizeof(XfrmuSpdhthresh) == MINIOS_NET_NETLINK_XFRM_SPD_HTHRESH_BYTES);
 
 struct XfrmAddressFilter {
     XfrmAddress saddr;
@@ -648,8 +684,11 @@ bool emit_done(NetlinkSocket& socket, const NetlinkHeader& request) {
     return enqueue_message(socket, buffer, used);
 }
 
+void fill_user_selector(const IpsecSelector& input, u8 fallback_family, XfrmSelector& out);
+
 void fill_user_sa_info(XfrmUsersaInfo& info, const IpsecStateSnapshot& state) {
     info = {};
+    fill_user_selector(state.selector, state.family, info.sel);
     info.id.spi = lib::bswap32(state.spi);
     info.id.proto = state.protocol;
     copy_to_xfrm_address(state.family, state.destination, info.id.daddr);
@@ -667,6 +706,7 @@ void fill_user_sa_info(XfrmUsersaInfo& info, const IpsecStateSnapshot& state) {
     info.curlft.packets = state.current_packets;
     info.curlft.add_time = state.add_time_seconds;
     info.curlft.use_time = state.use_time_seconds;
+    info.reqid = state.reqid;
     info.family = ipsec_family_to_xfrm(state.family);
     info.mode = state.mode;
     info.replay_window = static_cast<u8>(MINIOS_NET_NETLINK_XFRM_REPLAY_WINDOW_MAX);
@@ -723,6 +763,12 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u16 flags, u
     if (state.extra_flags != 0) {
         if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SA_EXTRA_FLAGS, &state.extra_flags,
                              sizeof(state.extra_flags))) {
+            return false;
+        }
+    }
+    if (state.sa_dir != MINIOS_NET_IPSEC_SA_DIR_UNSPEC) {
+        if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR, &state.sa_dir,
+                             sizeof(state.sa_dir))) {
             return false;
         }
     }
@@ -1005,6 +1051,48 @@ bool broadcast_migrate(const XfrmUserpolicyId& policy_id, const XfrmUserMigrate&
     return delivered;
 }
 
+bool build_migrate_state_event(const XfrmUserMigrateState& entry, u8 sa_dir, u32 sequence, u8* buffer, usize capacity,
+                               usize& length) {
+    usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
+    if (!append_bytes(buffer, capacity, used, &entry, sizeof(entry))) {
+        return false;
+    }
+    if (sa_dir != MINIOS_NET_IPSEC_SA_DIR_UNSPEC) {
+        if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR, &sa_dir, sizeof(sa_dir))) {
+            return false;
+        }
+    }
+    NetlinkHeader header{};
+    header.length = static_cast<u32>(used);
+    header.type = MINIOS_NET_NETLINK_XFRM_MSG_MIGRATE_STATE;
+    header.flags = 0;
+    header.sequence = sequence;
+    header.pid = 0;
+    memcpy(buffer, &header, sizeof(header));
+    length = used;
+    return true;
+}
+
+bool broadcast_migrate_state(const XfrmUserMigrateState& entry, u8 sa_dir, u32 sequence) {
+    u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_migrate_state_event(entry, sa_dir, sequence, buffer, sizeof(buffer), length)) {
+        return false;
+    }
+    bool delivered = false;
+    sync::IrqLockGuard guard(g_netlink_xfrm_registry_lock);
+    for (auto* node = g_netlink_xfrm_sockets.next; node != &g_netlink_xfrm_sockets; node = node->next) {
+        auto* const socket = lib::container_of(node, &NetlinkSocket::registry_link);
+        if ((socket->groups & MINIOS_NET_NETLINK_XFRM_GROUP_MIGRATE) == 0) {
+            continue;
+        }
+        if (enqueue_message(*socket, buffer, length)) {
+            delivered = true;
+        }
+    }
+    return delivered;
+}
+
 bool parse_port(const u16* port_value, u16 mask, u16& out) {
     if (mask == MINIOS_NET_NETLINK_XFRM_PORT_MASK_ANY) {
         out = 0;
@@ -1015,6 +1103,96 @@ bool parse_port(const u16* port_value, u16 mask, u16& out) {
     }
     out = swap16(*port_value);
     return true;
+}
+
+bool selector_prefixes_valid(u16 xfrm_family, u8 source_prefix, u8 destination_prefix) {
+    if (xfrm_family == 0) {
+        return true;
+    }
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(xfrm_family, family)) {
+        return false;
+    }
+    const auto prefix_max = family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4
+                                                                   : MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6;
+    return source_prefix <= prefix_max && destination_prefix <= prefix_max;
+}
+
+bool parse_state_selector(const XfrmSelector& input, u8 state_family, IpsecSelector& out) {
+    if (input.family != 0) {
+        if (!selector_prefixes_valid(input.family, input.prefixlen_s, input.prefixlen_d)) {
+            return false;
+        }
+    }
+    out = {};
+    u8 effective_family = state_family;
+    if (input.family == 0) {
+        out.family = state_family;
+    } else {
+        if (!xfrm_family_to_ipsec(input.family, effective_family)) {
+            return false;
+        }
+        out.family = effective_family;
+    }
+    if (input.family == 0) {
+        const auto prefix_max = state_family == MINIOS_NET_IPSEC_FAMILY_IPV4
+                                    ? MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4
+                                    : MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6;
+        if (input.prefixlen_s > prefix_max || input.prefixlen_d > prefix_max) {
+            return false;
+        }
+    }
+    copy_xfrm_address(effective_family, input.saddr, out.source);
+    copy_xfrm_address(effective_family, input.daddr, out.destination);
+    out.source_prefix = input.prefixlen_s;
+    out.destination_prefix = input.prefixlen_d;
+    out.protocol = input.proto;
+    out.source_port = swap16(input.sport);
+    out.source_port_mask = swap16(input.sport_mask);
+    out.destination_port = swap16(input.dport);
+    out.destination_port_mask = swap16(input.dport_mask);
+    out.ifindex = input.ifindex;
+    out.user = input.user;
+    return true;
+}
+
+void parse_migrate_state_selector(const XfrmSelector& input, u8 new_family, IpsecSelector& out) {
+    out = {};
+    u8 effective_family = new_family;
+    if (input.family != 0) {
+        (void)xfrm_family_to_ipsec(input.family, effective_family);
+        (void)xfrm_family_to_ipsec(input.family, out.family);
+    }
+    copy_xfrm_address(effective_family, input.saddr, out.source);
+    copy_xfrm_address(effective_family, input.daddr, out.destination);
+    out.source_prefix = input.prefixlen_s;
+    out.destination_prefix = input.prefixlen_d;
+    out.protocol = input.proto;
+    out.source_port = swap16(input.sport);
+    out.source_port_mask = swap16(input.sport_mask);
+    out.destination_port = swap16(input.dport);
+    out.destination_port_mask = swap16(input.dport_mask);
+    out.ifindex = input.ifindex;
+    out.user = input.user;
+}
+
+void fill_user_selector(const IpsecSelector& input, u8 fallback_family, XfrmSelector& out) {
+    out = {};
+    const auto effective_family = input.family ? input.family : fallback_family;
+    if (input.family) {
+        out.family = ipsec_family_to_xfrm(input.family);
+    }
+    copy_to_xfrm_address(effective_family, input.source, out.saddr);
+    copy_to_xfrm_address(effective_family, input.destination, out.daddr);
+    out.prefixlen_s = input.source_prefix;
+    out.prefixlen_d = input.destination_prefix;
+    out.proto = input.protocol;
+    out.sport = swap16(input.source_port);
+    out.sport_mask = swap16(input.source_port_mask);
+    out.dport = swap16(input.destination_port);
+    out.dport_mask = swap16(input.destination_port_mask);
+    out.ifindex = input.ifindex;
+    out.user = input.user;
 }
 
 bool prefix_matches(const u8* left, const u8* right, u8 bits) {
@@ -1221,6 +1399,16 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     if (protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
     }
+    if (info.sel.family != 0) {
+        u8 selector_family = 0;
+        if (!xfrm_family_to_ipsec(info.sel.family, selector_family)) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
+        }
+    }
+    IpsecSelector selector{};
+    if (!parse_state_selector(info.sel, family, selector)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
     bool auth_present = false;
     bool crypt_present = false;
     bool esn_attribute_present = false;
@@ -1232,6 +1420,7 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     auto replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
     auto event_timer_threshold = MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS;
     u32 extra_flags = 0;
+    u8 sa_dir = MINIOS_NET_IPSEC_SA_DIR_UNSPEC;
     const auto* const attributes = payload + sizeof(XfrmUsersaInfo);
     const auto attributes_length = payload_length - sizeof(XfrmUsersaInfo);
     usize attribute_offset = 0;
@@ -1315,6 +1504,7 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
             if (attribute_payload[0] > MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR_OUT) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
+            sa_dir = attribute_payload[0];
         } else {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
         }
@@ -1361,6 +1551,9 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     state.protocol = protocol;
     memcpy(state.source, source, sizeof(state.source));
     memcpy(state.destination, destination, sizeof(state.destination));
+    state.selector = selector;
+    state.reqid = info.reqid;
+    state.sa_dir = sa_dir;
     state.spi = spi;
     memcpy(state.auth_key, auth_key, sizeof(state.auth_key));
     state.auth_key_length = auth_key_length;
@@ -1422,7 +1615,8 @@ bool process_del_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     return true;
 }
 
-bool process_alloc_spi(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+__attribute__((noinline)) bool process_alloc_spi(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload,
+                                                 usize payload_length) {
     if (!current_has_admin()) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
     }
@@ -1443,12 +1637,24 @@ bool process_alloc_spi(NetlinkSocket& socket, const NetlinkHeader& header, const
     if (protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
     }
+    if (request.info.sel.family != 0) {
+        u8 selector_family = 0;
+        if (!xfrm_family_to_ipsec(request.info.sel.family, selector_family)) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
+        }
+    }
+    IpsecSelector selector{};
+    if (!parse_state_selector(request.info.sel, family, selector)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
     IpsecStateSnapshot state{};
     state.used = true;
     state.family = family;
     state.protocol = protocol;
     copy_xfrm_address(family, request.info.saddr, state.source);
     copy_xfrm_address(family, request.info.id.daddr, state.destination);
+    state.selector = selector;
+    state.reqid = request.info.reqid;
     state.spi = lib::bswap32(request.info.id.spi);
     state.mode = request.info.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
                                                                                : MINIOS_NET_IPSEC_MODE_TRANSPORT;
@@ -1476,7 +1682,8 @@ bool process_alloc_spi(NetlinkSocket& socket, const NetlinkHeader& header, const
     return enqueue_message(socket, buffer, length);
 }
 
-bool process_get_state(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+__attribute__((noinline)) bool process_get_state(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload,
+                                                 usize payload_length) {
     u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
     if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_DUMP) {
         bool filter_present = false;
@@ -1783,7 +1990,8 @@ bool process_del_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     return true;
 }
 
-bool process_get_policy(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+__attribute__((noinline)) bool process_get_policy(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload,
+                                                  usize payload_length) {
     u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
     if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_DUMP) {
         for (usize slot = 0; slot < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++slot) {
@@ -1983,7 +2191,8 @@ bool process_new_ae(NetlinkSocket& socket, const NetlinkHeader& header, const u8
     return true;
 }
 
-bool process_get_ae(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+__attribute__((noinline)) bool process_get_ae(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload,
+                                              usize payload_length) {
     if (payload_length != sizeof(XfrmAeventId)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
@@ -2180,6 +2389,92 @@ bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u
     return true;
 }
 
+__attribute__((noinline)) bool process_migrate_state(NetlinkSocket& socket, const NetlinkHeader& header,
+                                                     const u8* payload, usize payload_length) {
+    if (!current_has_admin()) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
+    }
+    if (payload_length < sizeof(XfrmUserMigrateState)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    XfrmUserMigrateState request{};
+    memcpy(&request, payload, sizeof(request));
+    if (request.id.spi == 0) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    if (request.reserved != 0) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    if ((request.flags & ~MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_KNOWN_FLAGS) != 0) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    u8 family = 0;
+    u8 new_family = 0;
+    if (!xfrm_family_to_ipsec(request.id.family, family)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
+    }
+    if (!xfrm_family_to_ipsec(request.new_family, new_family)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
+    }
+    if (request.id.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && request.id.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
+    }
+    if (request.old_mark.value != 0 || request.old_mark.mask != 0) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_ESRCH));
+    }
+    const bool update_h2h_selector = (request.flags & MINIOS_NET_NETLINK_XFRM_MIGRATE_STATE_UPDATE_H2H_SEL) != 0;
+    if (!update_h2h_selector) {
+        if (!selector_prefixes_valid(request.new_sel.family, request.new_sel.prefixlen_s,
+                                     request.new_sel.prefixlen_d)) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+    }
+    const auto* const attributes = payload + sizeof(XfrmUserMigrateState);
+    const auto attributes_length = payload_length - sizeof(XfrmUserMigrateState);
+    usize attribute_offset = 0;
+    while (attribute_offset < attributes_length) {
+        if (attributes_length - attribute_offset < MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+        const auto* const current = attributes + attribute_offset;
+        const auto attribute_length = static_cast<usize>(read_le16(current));
+        if (attribute_length < MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+        if (attribute_length > attributes_length - attribute_offset) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
+    }
+    IpsecSelector selector{};
+    if (!update_h2h_selector) {
+        parse_migrate_state_selector(request.new_sel, new_family, selector);
+    }
+    IpsecMigrateStateRequest migration{};
+    migration.family = family;
+    migration.protocol = request.id.proto;
+    copy_xfrm_address(family, request.id.daddr, migration.destination);
+    migration.spi = lib::bswap32(request.id.spi);
+    migration.new_family = new_family;
+    copy_xfrm_address(new_family, request.new_saddr, migration.new_source);
+    copy_xfrm_address(new_family, request.new_daddr, migration.new_destination);
+    migration.new_reqid = request.new_reqid;
+    migration.update_h2h_selector = update_h2h_selector;
+    migration.selector = selector;
+    IpsecStateSnapshot migrated{};
+    const auto result = ipsec_migrate_state(migration, migrated);
+    if (result < 0) {
+        return emit_error(socket, header, static_cast<i32>(result));
+    }
+    XfrmUserMigrateState notification = request;
+    fill_user_selector(migrated.selector, migrated.family, notification.new_sel);
+    (void)broadcast_migrate_state(notification, migrated.sa_dir, header.sequence);
+    if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_ACK) {
+        return emit_ack(socket, header);
+    }
+    return true;
+}
+
 bool build_sadinfo_message(u32 flags, u32 sequence, u8* buffer, usize capacity, usize& length) {
     usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
     if (!append_bytes(buffer, capacity, used, &flags, sizeof(flags))) {
@@ -2237,6 +2532,21 @@ bool build_spdinfo_message(u32 flags, u32 sequence, u8* buffer, usize capacity, 
     if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_HINFO, &hinfo, sizeof(hinfo))) {
         return false;
     }
+    u8 lbits4 = 0;
+    u8 rbits4 = 0;
+    u8 lbits6 = 0;
+    u8 rbits6 = 0;
+    ipsec_get_spd_thresholds(lbits4, rbits4, lbits6, rbits6);
+    XfrmuSpdhthresh thresh4{lbits4, rbits4};
+    if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV4_HTHRESH, &thresh4,
+                         sizeof(thresh4))) {
+        return false;
+    }
+    XfrmuSpdhthresh thresh6{lbits6, rbits6};
+    if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV6_HTHRESH, &thresh6,
+                         sizeof(thresh6))) {
+        return false;
+    }
     NetlinkHeader header{};
     header.length = static_cast<u32>(used);
     header.type = MINIOS_NET_NETLINK_XFRM_MSG_NEWSPDINFO;
@@ -2248,7 +2558,72 @@ bool build_spdinfo_message(u32 flags, u32 sequence, u8* buffer, usize capacity, 
     return true;
 }
 
-bool process_get_sadinfo(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+bool process_new_spdinfo(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+    if (!current_has_admin()) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
+    }
+    if (payload_length < sizeof(u32)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    bool has_v4 = false;
+    bool has_v6 = false;
+    XfrmuSpdhthresh thresh4{};
+    XfrmuSpdhthresh thresh6{};
+    const auto* const attributes = payload + sizeof(u32);
+    const auto attributes_length = payload_length - sizeof(u32);
+    usize attribute_offset = 0;
+    while (attribute_offset < attributes_length) {
+        if (attributes_length - attribute_offset < MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+        const auto* const current = attributes + attribute_offset;
+        const auto attribute_length = static_cast<usize>(read_le16(current));
+        const auto attribute_type =
+            static_cast<u16>(read_le16(current + 2)) & static_cast<u16>(MINIOS_NET_NETLINK_XFRM_ATTR_TYPE_MASK);
+        if (attribute_length < MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES ||
+            attribute_length > attributes_length - attribute_offset) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+        }
+        const auto* const attribute_payload = current + MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES;
+        const auto attribute_payload_length = attribute_length - MINIOS_NET_NETLINK_XFRM_ATTR_HEADER_BYTES;
+        if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV4_HTHRESH) {
+            if (attribute_payload_length < sizeof(XfrmuSpdhthresh)) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            memcpy(&thresh4, attribute_payload, sizeof(thresh4));
+            if (thresh4.lbits > MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4 ||
+                thresh4.rbits > MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            has_v4 = true;
+        } else if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_IPV6_HTHRESH) {
+            if (attribute_payload_length < sizeof(XfrmuSpdhthresh)) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            memcpy(&thresh6, attribute_payload, sizeof(thresh6));
+            if (thresh6.lbits > MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6 ||
+                thresh6.rbits > MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            has_v6 = true;
+        } else if (attribute_type != MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_INFO &&
+                   attribute_type != MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_HINFO) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
+        }
+        attribute_offset += align_up(attribute_length);
+    }
+    if (attribute_offset != attributes_length) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
+    ipsec_set_spd_thresholds(has_v4, thresh4.lbits, thresh4.rbits, has_v6, thresh6.lbits, thresh6.rbits);
+    if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_ACK) {
+        return emit_ack(socket, header);
+    }
+    return true;
+}
+
+__attribute__((noinline)) bool process_get_sadinfo(NetlinkSocket& socket, const NetlinkHeader& header,
+                                                   const u8* payload, usize payload_length) {
     if (payload_length < sizeof(u32)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
@@ -2261,7 +2636,8 @@ bool process_get_sadinfo(NetlinkSocket& socket, const NetlinkHeader& header, con
     return enqueue_message(socket, buffer, length);
 }
 
-bool process_get_spdinfo(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
+__attribute__((noinline)) bool process_get_spdinfo(NetlinkSocket& socket, const NetlinkHeader& header,
+                                                   const u8* payload, usize payload_length) {
     if (payload_length < sizeof(u32)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
@@ -2304,7 +2680,7 @@ bool process_set_default(NetlinkSocket& socket, const NetlinkHeader& header, con
     return true;
 }
 
-bool process_get_default(NetlinkSocket& socket, const NetlinkHeader& header) {
+__attribute__((noinline)) bool process_get_default(NetlinkSocket& socket, const NetlinkHeader& header) {
     bool block_in = false;
     bool block_fwd = false;
     bool block_out = false;
@@ -2360,11 +2736,17 @@ bool process_message(NetlinkSocket& socket, const u8* data, const NetlinkHeader&
         case MINIOS_NET_NETLINK_XFRM_MSG_GETSPDINFO: {
             return process_get_spdinfo(socket, header, payload, payload_length);
         }
+        case MINIOS_NET_NETLINK_XFRM_MSG_NEWSPDINFO: {
+            return process_new_spdinfo(socket, header, payload, payload_length);
+        }
         case MINIOS_NET_NETLINK_XFRM_MSG_SETDEFAULT: {
             return process_set_default(socket, header, payload, payload_length);
         }
         case MINIOS_NET_NETLINK_XFRM_MSG_GETDEFAULT: {
             return process_get_default(socket, header);
+        }
+        case MINIOS_NET_NETLINK_XFRM_MSG_MIGRATE_STATE: {
+            return process_migrate_state(socket, header, payload, payload_length);
         }
         case MINIOS_NET_NETLINK_XFRM_MSG_NEWPOLICY: {
             return process_new_policy(socket, header, payload, payload_length);

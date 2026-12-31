@@ -40,6 +40,10 @@ constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC = 3;
+constexpr u8 MINIOS_NET_IPSEC_SA_DIR_UNSPEC = 0;
+constexpr u8 MINIOS_NET_IPSEC_SA_DIR_IN = 1;
+constexpr u8 MINIOS_NET_IPSEC_SA_DIR_OUT = 2;
+constexpr i64 MINIOS_NET_IPSEC_ERR_ESRCH = -3;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EINVAL = -22;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOSPC = -28;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOENT = -2;
@@ -48,12 +52,30 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
 
+struct IpsecSelector {
+    u8 family = 0;
+    u8 source[16]{};
+    u8 destination[16]{};
+    u8 source_prefix = 0;
+    u8 destination_prefix = 0;
+    u8 protocol = 0;
+    u16 source_port = 0;
+    u16 source_port_mask = 0;
+    u16 destination_port = 0;
+    u16 destination_port_mask = 0;
+    i32 ifindex = 0;
+    u32 user = 0;
+};
+
 struct IpsecStateSnapshot {
     bool used = false;
     u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 protocol = 0;
     u8 source[16]{};
     u8 destination[16]{};
+    IpsecSelector selector{};
+    u32 reqid = 0;
+    u8 sa_dir = MINIOS_NET_IPSEC_SA_DIR_UNSPEC;
     u32 spi = 0;
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
@@ -142,8 +164,24 @@ struct IpsecMigrateRequest {
     u8 new_destination[16]{};
 };
 [[nodiscard]] i64 ipsec_migrate(const IpsecMigrateRequest& request);
+
+struct IpsecMigrateStateRequest {
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    u8 protocol = 0;
+    u8 destination[16]{};
+    u32 spi = 0;
+    u8 new_family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    u8 new_source[16]{};
+    u8 new_destination[16]{};
+    u32 new_reqid = 0;
+    bool update_h2h_selector = false;
+    IpsecSelector selector{};
+};
+[[nodiscard]] i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnapshot& out);
 void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out);
 void ipsec_get_default_policy(bool& block_in, bool& block_fwd, bool& block_out);
+void ipsec_set_spd_thresholds(bool update_v4, u8 lbits4, u8 rbits4, bool update_v6, u8 lbits6, u8 rbits6);
+void ipsec_get_spd_thresholds(u8& lbits4, u8& rbits4, u8& lbits6, u8& rbits6);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);

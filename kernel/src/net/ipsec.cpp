@@ -120,6 +120,9 @@ struct IpsecSaEntry {
     u8 protocol = 0;
     u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    IpsecSelector selector{};
+    u32 reqid = 0;
+    u8 sa_dir = MINIOS_NET_IPSEC_SA_DIR_UNSPEC;
     u32 spi = 0;
     u8 auth_key[MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
@@ -194,6 +197,12 @@ lib::Atomic<u32> g_ipsec_spi_cursor{MINIOS_NET_IPSEC_SPI_CURSOR_START};
 bool g_ipsec_default_block_in = false;
 bool g_ipsec_default_block_fwd = false;
 bool g_ipsec_default_block_out = false;
+constexpr u8 MINIOS_NET_IPSEC_SPD_HTHRESH_IPV4_DEFAULT = 32;
+constexpr u8 MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT = 128;
+u8 g_ipsec_spd_threshold_lbits4 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV4_DEFAULT;
+u8 g_ipsec_spd_threshold_rbits4 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV4_DEFAULT;
+u8 g_ipsec_spd_threshold_lbits6 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT;
+u8 g_ipsec_spd_threshold_rbits6 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT;
 
 struct PendingExpire {
     bool valid = false;
@@ -218,6 +227,9 @@ void fill_state_snapshot_locked(const IpsecSaEntry& entry, IpsecStateSnapshot& o
     out.protocol = entry.protocol;
     memcpy(out.source, entry.source, sizeof(out.source));
     memcpy(out.destination, entry.destination, sizeof(out.destination));
+    out.selector = entry.selector;
+    out.reqid = entry.reqid;
+    out.sa_dir = entry.sa_dir;
     out.spi = entry.spi;
     memcpy(out.auth_key, entry.auth_key, sizeof(out.auth_key));
     out.auth_key_length = entry.auth_key_length;
@@ -1834,6 +1846,10 @@ void ipsec_reset_all() {
     g_ipsec_default_block_in = false;
     g_ipsec_default_block_fwd = false;
     g_ipsec_default_block_out = false;
+    g_ipsec_spd_threshold_lbits4 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV4_DEFAULT;
+    g_ipsec_spd_threshold_rbits4 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV4_DEFAULT;
+    g_ipsec_spd_threshold_lbits6 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT;
+    g_ipsec_spd_threshold_rbits6 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT;
 }
 
 void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out) {
@@ -1848,6 +1864,26 @@ void ipsec_get_default_policy(bool& block_in, bool& block_fwd, bool& block_out) 
     block_in = g_ipsec_default_block_in;
     block_fwd = g_ipsec_default_block_fwd;
     block_out = g_ipsec_default_block_out;
+}
+
+void ipsec_set_spd_thresholds(bool update_v4, u8 lbits4, u8 rbits4, bool update_v6, u8 lbits6, u8 rbits6) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    if (update_v4) {
+        g_ipsec_spd_threshold_lbits4 = lbits4;
+        g_ipsec_spd_threshold_rbits4 = rbits4;
+    }
+    if (update_v6) {
+        g_ipsec_spd_threshold_lbits6 = lbits6;
+        g_ipsec_spd_threshold_rbits6 = rbits6;
+    }
+}
+
+void ipsec_get_spd_thresholds(u8& lbits4, u8& rbits4, u8& lbits6, u8& rbits6) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    lbits4 = g_ipsec_spd_threshold_lbits4;
+    rbits4 = g_ipsec_spd_threshold_rbits4;
+    lbits6 = g_ipsec_spd_threshold_lbits6;
+    rbits6 = g_ipsec_spd_threshold_rbits6;
 }
 
 usize ipsec_sa_count() {
@@ -1944,6 +1980,9 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.protocol = state.protocol;
     memcpy(entry.source, state.source, sizeof(entry.source));
     memcpy(entry.destination, state.destination, sizeof(entry.destination));
+    entry.selector = state.selector;
+    entry.reqid = state.reqid;
+    entry.sa_dir = state.sa_dir;
     entry.spi = state.spi;
     memcpy(entry.auth_key, state.auth_key, sizeof(entry.auth_key));
     entry.auth_key_length = state.auth_key_length;
@@ -2133,6 +2172,79 @@ i64 ipsec_migrate(const IpsecMigrateRequest& request) {
     return 0;
 }
 
+i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnapshot& out) {
+    if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.new_family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.new_family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && request.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.spi == 0) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto index = find_matching_locked(request.family, request.protocol, request.destination, request.spi, 0);
+    if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return MINIOS_NET_IPSEC_ERR_ESRCH;
+    }
+    auto& entry = g_ipsec_entries[index];
+    if (!entry.used) {
+        return MINIOS_NET_IPSEC_ERR_ESRCH;
+    }
+    IpsecSelector new_selector = request.selector;
+    if (request.update_h2h_selector) {
+        const auto old_prefix = entry.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_IPSEC_PREFIX_MAX_BITS_IPV4
+                                                                             : MINIOS_NET_IPSEC_PREFIX_MAX_BITS;
+        if (entry.selector.source_prefix != old_prefix || entry.selector.destination_prefix != old_prefix) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        if (memcmp(entry.selector.source, entry.source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        if (memcmp(entry.selector.destination, entry.destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        const auto new_prefix = request.new_family == MINIOS_NET_IPSEC_FAMILY_IPV4
+                                    ? MINIOS_NET_IPSEC_PREFIX_MAX_BITS_IPV4
+                                    : MINIOS_NET_IPSEC_PREFIX_MAX_BITS;
+        new_selector = entry.selector;
+        new_selector.family = request.new_family;
+        memcpy(new_selector.source, request.new_source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+        memcpy(new_selector.destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+        new_selector.source_prefix = new_prefix;
+        new_selector.destination_prefix = new_prefix;
+    }
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+        if (i == index || !g_ipsec_entries[i].used) {
+            continue;
+        }
+        const auto& candidate = g_ipsec_entries[i];
+        if (candidate.family != request.new_family || candidate.protocol != request.protocol) {
+            continue;
+        }
+        if (candidate.spi != request.spi) {
+            continue;
+        }
+        if (memcmp(candidate.destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0) {
+            return MINIOS_NET_IPSEC_ERR_EEXIST;
+        }
+    }
+    entry.family = request.new_family;
+    memcpy(entry.source, request.new_source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+    memcpy(entry.destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+    entry.selector = new_selector;
+    entry.reqid = request.new_reqid;
+    if (entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        memcpy(entry.tunnel_source, request.new_source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+        memcpy(entry.tunnel_destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+    }
+    fill_state_snapshot_locked(entry, out);
+    return 0;
+}
+
 i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi, IpsecStateSnapshot& out) {
     if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
@@ -2188,6 +2300,9 @@ i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, 
         entry.protocol = request.protocol;
         memcpy(entry.source, request.source, sizeof(entry.source));
         memcpy(entry.destination, request.destination, sizeof(entry.destination));
+        entry.selector = request.selector;
+        entry.reqid = request.reqid;
+        entry.sa_dir = request.sa_dir;
         entry.spi = chosen;
         entry.mode = request.mode;
         memcpy(entry.tunnel_source, request.tunnel_source, sizeof(entry.tunnel_source));

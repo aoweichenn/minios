@@ -4,6 +4,8 @@
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/ptrace.hpp>
+#include <proc/seccomp.hpp>
+#include <proc/userns.hpp>
 #include <sched/detail/registry.hpp>
 #include <sched/sched.hpp>
 
@@ -895,6 +897,37 @@ bool ptrace_resumable(const Task& target, bool exit_stop) {
 
 }  // namespace
 
+i64 ptrace_validate_options(Task& caller, u64 options) {
+    if ((options & ~proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUPPORTED_MASK) != 0) {
+        return MINIOS_SCHED_PTRACE_EINVAL_CODE;
+    }
+    if ((options & proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUSPEND_SECCOMP) == 0) {
+        return 0;
+    }
+    if (!caller.process) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    if (caller.process->user_ns) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    if ((caller.process->cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN) == 0) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    u32 mode = 0;
+    u32 count = 0;
+    proc::seccomp::snapshot_status(caller.seccomp, mode, count);
+    if (mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    if (!caller.ptrace_tracer) {
+        return 0;
+    }
+    if ((caller.ptrace_options & proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUSPEND_SECCOMP) != 0) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    return 0;
+}
+
 bool ptrace_event_stop(Task& task, arch::trap::TrapFrame& frame, u32 event, u64 message) {
     if (!task.process || !task.ptrace_tracer) {
         return false;
@@ -1133,8 +1166,9 @@ i64 ptrace_traceme(Task& caller) {
 }
 
 i64 ptrace_set_options(Task& caller, i32 pid, u64 options) {
-    if ((options & ~proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUPPORTED_MASK) != 0) {
-        return MINIOS_SCHED_PTRACE_EINVAL_CODE;
+    const auto validation = ptrace_validate_options(caller, options);
+    if (validation != 0) {
+        return validation;
     }
     detail::Registry registry;
     auto* const target = find_ptrace_target_locked(registry.tasks(), caller, pid);
@@ -1556,6 +1590,10 @@ i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address) {
         }
         if ((options & ~proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUPPORTED_MASK) != 0) {
             return MINIOS_SCHED_PTRACE_EIO_CODE;
+        }
+        const auto validation = ptrace_validate_options(caller, options);
+        if (validation != 0) {
+            return validation;
         }
     }
     detail::Registry registry;

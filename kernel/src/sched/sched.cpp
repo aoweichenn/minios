@@ -281,6 +281,7 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         if (task->ptrace_tracer != &tracer) {
             continue;
         }
+        const auto exitkill = (task->ptrace_options & proc::ptrace::MINIOS_PROC_PTRACE_OPTION_EXITKILL) != 0;
         task->ptrace_tracer = nullptr;
         task->ptrace_options = 0;
         task->ptrace_seized = false;
@@ -298,12 +299,16 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         task->ptrace_stop_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
         task->ptrace_frame = nullptr;
         task->ptrace_siginfo_valid = false;
-        if (was_stopped || was_listening) {
+        if (exitkill) {
+            task->io_canceled.store(true);
+            task->group_leader().group_exit.store(-static_cast<i32>(MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+            wake_up_task(task);
+        } else if (was_stopped || was_listening) {
             task->ptrace_resume_signal =
                 task->ptrace_pending_signal_valid ? static_cast<u32>(task->ptrace_signal_info.number) : 0;
-            if (task->process) {
-                detail::notify_change_locked(*task->process);
-            }
+        }
+        if (task->process) {
+            detail::notify_change_locked(*task->process);
         }
     }
     auto* node = g_ptrace_zombies.next;

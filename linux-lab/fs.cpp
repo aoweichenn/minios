@@ -194,6 +194,8 @@ constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEFORK = 1U << 1;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACECLONE = 1U << 3;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEEXEC = 1U << 4;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEEXIT = 1U << 6;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_EXITKILL = 1U << 20;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_SUSPEND_SECCOMP = 1U << 21;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_FORK = 1U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_CLONE = 3U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_EXEC = 4U;
@@ -7859,6 +7861,170 @@ int32_t procinfo_ptrace_seize_fork_event_scenario() {
     return 0;
 }
 
+int32_t procinfo_ptrace_exitkill_scenario() {
+    const auto tracee = fork();
+    if (tracee < 0) {
+        return 1;
+    }
+    if (!tracee) {
+        for (;;) {
+            pause();
+        }
+    }
+    const auto tracer = fork();
+    if (tracer < 0) {
+        kill(tracee, SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(tracee, &status, 0);
+        return 2;
+    }
+    if (!tracer) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST, tracee, 0, 0) != 0) {
+            _exit(1);
+        }
+        int32_t status = 0;
+        if (waitpid(tracee, &status, 0) != tracee) {
+            _exit(2);
+        }
+        if (!WIFSTOPPED(status)) {
+            _exit(2);
+        }
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, tracee, 0, MINIOS_LAB_FS_PTRACE_O_EXITKILL) !=
+            0) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    int32_t tracer_status = 0;
+    if (waitpid(tracer, &tracer_status, 0) != tracer) {
+        kill(tracee, SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(tracee, &status, 0);
+        return 3;
+    }
+    if (!WIFEXITED(tracer_status) || WEXITSTATUS(tracer_status) != 0) {
+        kill(tracee, SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(tracee, &status, 0);
+        return 4;
+    }
+    int32_t tracee_status = 0;
+    if (waitpid(tracee, &tracee_status, 0) != tracee) {
+        return 5;
+    }
+    if (!WIFSIGNALED(tracee_status) || WTERMSIG(tracee_status) != SIGKILL) {
+        return 6;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_suspend_seccomp_scenario() {
+    if (!running_minios()) {
+        return 0;
+    }
+    const auto tracee = fork();
+    if (tracee < 0) {
+        return 1;
+    }
+    if (!tracee) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        LabSockFilter filter[4] = {
+            {MINIOS_LAB_FS_SECCOMP_LD_W_ABS, 0, 0, MINIOS_LAB_FS_SECCOMP_NR_DATA_OFFSET},
+            {MINIOS_LAB_FS_SECCOMP_JMP_JEQ_K, 0, 1, MINIOS_LAB_FS_SECCOMP_SYSCALL_GETPID},
+            {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ERRNO | EPERM},
+            {MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW},
+        };
+        auto program = make_sock_fprog(filter, 4);
+        if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, 0, &program) != 0) {
+            _exit(2);
+        }
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(3);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(4);
+        }
+        const auto pid = syscall(SYS_getpid);
+        _exit(pid == getpid() ? 0 : 5);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(tracee, SIGSTOP, status)) {
+        kill(tracee, SIGKILL);
+        (void)waitpid(tracee, &status, 0);
+        return 2;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, tracee, 0,
+                             MINIOS_LAB_FS_PTRACE_O_SUSPEND_SECCOMP) != 0) {
+        kill(tracee, SIGKILL);
+        (void)waitpid(tracee, &status, 0);
+        return 3;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tracee, 0, 0) != 0) {
+        kill(tracee, SIGKILL);
+        (void)waitpid(tracee, &status, 0);
+        return 4;
+    }
+    if (!procinfo_wait_exited(tracee, 0, status)) {
+        return 5;
+    }
+    const auto tracer = fork();
+    if (tracer < 0) {
+        return 6;
+    }
+    if (!tracer) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        LabSockFilter allow_filter[1] = {{MINIOS_LAB_FS_SECCOMP_RET_K, 0, 0, MINIOS_LAB_FS_SECCOMP_RET_ALLOW}};
+        auto program = make_sock_fprog(allow_filter, 1);
+        if (syscall(MINIOS_LAB_FS_SECCOMP_SYSCALL_NUMBER, MINIOS_LAB_FS_SECCOMP_OP_FILTER, 0, &program) != 0) {
+            _exit(2);
+        }
+        const auto child = fork();
+        if (child < 0) {
+            _exit(3);
+        }
+        if (!child) {
+            if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+                _exit(1);
+            }
+            if (raise(SIGSTOP) != 0) {
+                _exit(2);
+            }
+            _exit(0);
+        }
+        int32_t child_status = 0;
+        if (waitpid(child, &child_status, 0) != child) {
+            _exit(4);
+        }
+        if (!WIFSTOPPED(child_status)) {
+            _exit(4);
+        }
+        errno = 0;
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, child, 0,
+                                 MINIOS_LAB_FS_PTRACE_O_SUSPEND_SECCOMP) != -1 ||
+            errno != EPERM) {
+            _exit(5);
+        }
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, child, 0, 0) != 0) {
+            _exit(6);
+        }
+        if (waitpid(child, &child_status, 0) != child) {
+            _exit(7);
+        }
+        if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+            _exit(7);
+        }
+        _exit(0);
+    }
+    if (!waited_child_ok(tracer)) {
+        return 7;
+    }
+    return 0;
+}
+
 int32_t procinfo_ptrace_core() {
     const int32_t checks[] = {
         procinfo_ptrace_peek_scenario(),
@@ -7878,6 +8044,8 @@ int32_t procinfo_ptrace_core() {
         procinfo_ptrace_exec_legacy_scenario(),
         procinfo_ptrace_fpregset_scenario(),
         procinfo_ptrace_seize_fork_event_scenario(),
+        procinfo_ptrace_exitkill_scenario(),
+        procinfo_ptrace_suspend_seccomp_scenario(),
     };
     for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
         if (checks[i] != 0) {

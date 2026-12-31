@@ -4096,7 +4096,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
     proc::seccomp::SeccompData seccomp_data{};
     proc::seccomp::Filter* seccomp_filter = nullptr;
     bool seccomp_active = false;
-    {
+    const auto seccomp_suspended =
+        task->ptrace_tracer && (task->ptrace_options & proc::ptrace::MINIOS_PROC_PTRACE_OPTION_SUSPEND_SECCOMP) != 0;
+    if (!seccomp_suspended) {
         proc::seccomp::Snapshot snapshot{};
         proc::seccomp::snapshot(task->seccomp, snapshot);
         if (snapshot.mode != proc::seccomp::MINIOS_PROC_SECCOMP_MODE_DISABLED) {

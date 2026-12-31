@@ -74,15 +74,6 @@ void scan_open(sched::Task* task, void* raw) {
     }
 }
 
-bool task_exists(u32 pid, bool thread) {
-    if (!pid) {
-        return false;
-    }
-    OpenSearch search{pid, false, false};
-    sched::for_each_task(scan_open, &search);
-    return thread ? search.found_any : search.found_leader;
-}
-
 struct PollSearch {
     u32 pid = 0;
     bool thread = false;

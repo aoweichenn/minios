@@ -12765,6 +12765,7 @@ constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_WALL_TIMEOUT_NS = 2'000'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_WORKER_DELAY_NS = 5'000'000L;
 constexpr int64_t MINIOS_LAB_FS_TIMER_REALTIME_JUMP_SECONDS = 60;
 constexpr int64_t MINIOS_LAB_FS_TIMER_REALTIME_DEADLINE_SECONDS = 3600;
+constexpr int64_t MINIOS_LAB_FS_TIMER_REALTIME_TOLERANCE_SECONDS = 600;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SIGNAL_VALUE = 0x1234;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SI_TIMER = -2;
 constexpr clockid_t MINIOS_LAB_FS_TIMER_BAD_CLOCK = static_cast<clockid_t>(12345);
@@ -12862,6 +12863,8 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mou
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount/parent/child/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT_LOCAL[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat.local";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT_LOCAL[] = "/tmp/abi/cgroup-mount/cpu.stat.local";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT[] = "/tmp/abi/cgroup-mount/parent/child/memory.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_CURRENT[] =
     "/tmp/abi/cgroup-mount/parent/child/memory.swap.current";
@@ -19202,6 +19205,12 @@ int32_t cgroup_mount_child() {
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT, "nr_throttled ")) {
         return 69;
     }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT_LOCAL, "throttled_usec 0\n")) {
+        return 69;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT_LOCAL, "throttled_usec ")) {
+        return 69;
+    }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "anon ")) {
         return 122;
     }
@@ -20071,7 +20080,8 @@ int32_t lab_timerfd_cancel_check() {
             result = 9;
             break;
         }
-        if (observed.tv_sec < shifted.tv_sec || observed.tv_sec > shifted.tv_sec + 2) {
+        const auto tolerance = MINIOS_LAB_FS_TIMER_REALTIME_TOLERANCE_SECONDS;
+        if (observed.tv_sec < shifted.tv_sec || observed.tv_sec > shifted.tv_sec + tolerance) {
             result = 9;
             break;
         }

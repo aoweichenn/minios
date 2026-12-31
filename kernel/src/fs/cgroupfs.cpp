@@ -40,6 +40,7 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND = 23,
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND = 24,
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND = 25,
+    MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND = 26,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -155,6 +156,10 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND;
         return true;
     }
+    if (strcmp(name, "cpu.stat.local") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND;
+        return true;
+    }
     if (strcmp(name, "pids.max") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND;
         return true;
@@ -230,7 +235,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
             return true;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
             return true;
         }
@@ -452,6 +458,17 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(throttles);
     out.append_text("\nthrottled_usec ");
     out.append_u64(throttled_usec);
+    out.append_text("\n");
+}
+
+void render_cpu_stat_local(proc::Cgroup* group, CgroupOutput& out) {
+    u64 throttles = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        throttles = group->cpu_throttles;
+    }
+    out.append_text("throttled_usec ");
+    out.append_u64(throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US);
     out.append_text("\n");
 }
 
@@ -707,6 +724,10 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
             render_cpu_stat(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND: {
+            render_cpu_stat_local(group, out);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND: {
@@ -1006,6 +1027,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "memory.peak",
                                  "cpu.max",
                                  "cpu.stat",
+                                 "cpu.stat.local",
                                  "cgroup.type",
                                  "cgroup.events",
                                  "pids.max",

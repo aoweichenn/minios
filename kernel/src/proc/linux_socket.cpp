@@ -10,6 +10,8 @@
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/syscall.hpp>
+#include <proc/userns.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 
 namespace proc::linux_abi::detail {
@@ -24,6 +26,7 @@ constexpr u64 MINIOS_PROC_LINUX_SENDTO_NUMBER = 206;
 constexpr u64 MINIOS_PROC_LINUX_RECVFROM_NUMBER = 207;
 constexpr u64 MINIOS_PROC_LINUX_SETSOCKOPT_NUMBER = 208;
 constexpr u64 MINIOS_PROC_LINUX_GETSOCKOPT_NUMBER = 209;
+constexpr i64 MINIOS_PROC_SOCKET_EPERM_CODE = -1;
 constexpr i64 MINIOS_PROC_SOCKET_EINTR_CODE = -4;
 constexpr i64 MINIOS_PROC_SOCKET_EAGAIN_CODE = -11;
 constexpr i64 MINIOS_PROC_SOCKET_EPIPE_CODE = -32;
@@ -66,6 +69,8 @@ constexpr u64 MINIOS_PROC_SOCKET_NOSIGNAL_FLAG = 0x4000;
 constexpr u64 MINIOS_PROC_SOCKET_OPTION_LEVEL = 1;
 constexpr u64 MINIOS_PROC_SOCKET_REUSE_OPTION = 2;
 constexpr u64 MINIOS_PROC_SOCKET_ERROR_OPTION = 4;
+constexpr u64 MINIOS_PROC_SOCKET_MARK_OPTION = 36;
+constexpr u64 MINIOS_PROC_SOCKET_CAP_NET_ADMIN = 1ULL << 12;
 constexpr u64 MINIOS_PROC_SOCKET_CONNECT_TICKS = 500;
 constexpr u64 MINIOS_PROC_SOCKET_TYPE_OPTION = 3;
 constexpr u64 MINIOS_PROC_SOCKET_LISTEN_OPTION = 30;
@@ -877,6 +882,17 @@ i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
     return net::set_ipv6_multicast_option(file, mapped, static_cast<u32>(value)) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
+bool current_has_net_admin() {
+    auto* const task = sched::current();
+    if (!task) {
+        return false;
+    }
+    if (!task->process) {
+        return false;
+    }
+    return proc::userns::capable(*task->process, nullptr, MINIOS_PROC_SOCKET_CAP_NET_ADMIN);
+}
+
 i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
     if (net::pfkey::is(file)) {
         return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
@@ -906,6 +922,20 @@ i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         net::unix_socket::set_reuse_address(file, value != 0);
+        return 0;
+    }
+    if (level == MINIOS_PROC_SOCKET_OPTION_LEVEL && option == MINIOS_PROC_SOCKET_MARK_OPTION) {
+        if (!current_has_net_admin()) {
+            return MINIOS_PROC_SOCKET_EPERM_CODE;
+        }
+        i32 value = 0;
+        if (len < sizeof(value)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!syscall::copy_from_user(&value, src, sizeof(value))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        net::set_socket_mark(file, static_cast<u32>(value));
         return 0;
     }
     if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
@@ -1049,6 +1079,14 @@ i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) 
             }
             case MINIOS_PROC_SOCKET_LISTEN_OPTION: {
                 value = info.listening;
+                break;
+            }
+            case MINIOS_PROC_SOCKET_MARK_OPTION: {
+                u32 mark = 0;
+                if (!net::get_socket_mark(file, mark)) {
+                    return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+                }
+                value = static_cast<i32>(mark);
                 break;
             }
             default: {

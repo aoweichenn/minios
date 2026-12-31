@@ -99,6 +99,7 @@ struct SkBuff {
     u8 ipsec_protocol = 0;
     u8 ipsec_tunnel_depth = 0;
     u32 ipsec_esn_high = 0;
+    u32 mark = 0;
 
     static SkBuff* alloc(usize reserve_headroom = MINIOS_NET_SKB_HEADROOM_BYTES) {
         auto* skb = new SkBuff();

@@ -91,6 +91,7 @@ constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_PLAIN_RESPONSE[] = "policy-plain";
 constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE[] = "policy-ipsec";
 constexpr size_t MINIOS_LAB_IPV6_IPSEC_STATE_BYTES = 1024;
 constexpr int32_t MINIOS_LAB_IPV6_REPLAY_DROP_MS = 200;
+constexpr uint32_t MINIOS_LAB_IPV6_UDP_SOCKET_MARK = 0x12345678U;
 
 bool running_minios() {
     const auto fd = open("/proc/version", O_RDONLY);
@@ -224,6 +225,30 @@ int32_t udp() {
         close(server);
         close(client);
         return 11;
+    }
+    const uint32_t socket_mark = MINIOS_LAB_IPV6_UDP_SOCKET_MARK;
+    if (setsockopt(client, SOL_SOCKET, SO_MARK, &socket_mark, sizeof(socket_mark)) != 0) {
+        close(server);
+        close(client);
+        return 12;
+    }
+    uint32_t observed_mark = 0;
+    socklen_t observed_mark_length = sizeof(observed_mark);
+    if (getsockopt(client, SOL_SOCKET, SO_MARK, &observed_mark, &observed_mark_length) != 0) {
+        close(server);
+        close(client);
+        return 13;
+    }
+    if (observed_mark != socket_mark || observed_mark_length != sizeof(observed_mark)) {
+        close(server);
+        close(client);
+        return 13;
+    }
+    const uint8_t short_mark = 0;
+    if (setsockopt(client, SOL_SOCKET, SO_MARK, &short_mark, sizeof(short_mark)) != -1 || errno != EINVAL) {
+        close(server);
+        close(client);
+        return 14;
     }
     close(client);
     close(server);
@@ -5638,6 +5663,31 @@ int32_t netlink_xfrm_attribute_checks(int32_t fd) {
     }
     if (received != static_cast<ssize_t>(policy_payload_length) ||
         memcmp(reply, MINIOS_LAB_IPV6_NL_ATTR_POLICY_PAYLOAD, policy_payload_length) != 0) {
+        close(policy_client);
+        close(policy_server);
+        return fail(38);
+    }
+    const uint32_t policy_socket_mark = MINIOS_LAB_IPV6_NL_ATTR_MARK_VALUE;
+    if (setsockopt(policy_client, SOL_SOCKET, SO_MARK, &policy_socket_mark, sizeof(policy_socket_mark)) != 0) {
+        close(policy_client);
+        close(policy_server);
+        return fail(38);
+    }
+    if (sendto(policy_client, MINIOS_LAB_IPV6_NL_ATTR_POLICY_PAYLOAD, policy_payload_length, 0,
+               reinterpret_cast<const sockaddr*>(&policy_server_address),
+               sizeof(policy_server_address)) != static_cast<ssize_t>(policy_payload_length)) {
+        close(policy_client);
+        close(policy_server);
+        return fail(38);
+    }
+    received = 0;
+    if (wait_receive(policy_server, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_DEFAULT_WAIT_MS, received)) {
+        close(policy_client);
+        close(policy_server);
+        return fail(38);
+    }
+    const uint32_t clear_socket_mark = 0;
+    if (setsockopt(policy_client, SOL_SOCKET, SO_MARK, &clear_socket_mark, sizeof(clear_socket_mark)) != 0) {
         close(policy_client);
         close(policy_server);
         return fail(38);

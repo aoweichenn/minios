@@ -170,6 +170,9 @@ enum class SocketError : u8 {
 // 调用者持有套接字文件。读错误会原子清空记录，选项操作不分配内存。
 [[nodiscard]] SocketError take_socket_error(fs::File& file);
 void set_reuse_address(fs::File& file, bool enabled);
+// 出站套接字 mark（SO_MARK）：用于 IPsec 策略与状态匹配，未设置时为 0。
+void set_socket_mark(fs::File& file, u32 mark);
+[[nodiscard]] bool get_socket_mark(fs::File& file, u32& mark);
 constexpr usize MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT = 8;
 constexpr usize MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT = 4;
 constexpr usize MINIOS_NET_IPV6_MLD_GROUP_LIMIT = 16;

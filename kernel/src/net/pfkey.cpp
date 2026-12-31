@@ -47,6 +47,7 @@ constexpr u8 MINIOS_NET_PFKEY_ERRNO_MAX = 255;
 constexpr u16 MINIOS_NET_PFKEY_EXT_MAX = 26;
 constexpr u16 MINIOS_NET_PFKEY_EXT_COUNT = 27;
 constexpr u16 MINIOS_NET_PFKEY_SADB_RESERVED = 0;
+constexpr u16 MINIOS_NET_PFKEY_SADB_GETSPI = 1;
 constexpr u16 MINIOS_NET_PFKEY_SADB_UPDATE = 2;
 constexpr u16 MINIOS_NET_PFKEY_SADB_ADD = 3;
 constexpr u16 MINIOS_NET_PFKEY_SADB_DELETE = 4;
@@ -76,8 +77,10 @@ constexpr u16 MINIOS_NET_PFKEY_EXT_KEY_AUTH = 8;
 constexpr u16 MINIOS_NET_PFKEY_EXT_KEY_ENCRYPT = 9;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_AUTH = 14;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_ENCRYPT = 15;
+constexpr u16 MINIOS_NET_PFKEY_EXT_SPIRANGE = 16;
 constexpr u16 MINIOS_NET_PFKEY_EXT_POLICY = 18;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SA2 = 19;
+constexpr u8 MINIOS_NET_PFKEY_SASTATE_LARVAL = 0;
 constexpr u8 MINIOS_NET_PFKEY_SASTATE_MATURE = 1;
 constexpr u8 MINIOS_NET_PFKEY_AALG_SHA2_256HMAC = 5;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCBC = 12;
@@ -88,6 +91,9 @@ constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS = 128;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS = 128;
 constexpr usize MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_ALG_EXT_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_SPIRANGE_EXT_BYTES = 16;
+constexpr u32 MINIOS_NET_PFKEY_SPI_DEFAULT_MIN = 0x00000100U;
+constexpr u32 MINIOS_NET_PFKEY_SPI_DEFAULT_MAX = 0x0FFFFFFFU;
 constexpr u8 MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT = 1;
 constexpr u8 MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL = 2;
 constexpr u8 MINIOS_NET_PFKEY_IPSEC_MODE_BEET = 3;
@@ -126,6 +132,9 @@ constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_STATE_WRITE =
 constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_STATE_LOOKUP = (1U << MINIOS_NET_PFKEY_EXT_SA) |
                                                        (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_SRC) |
                                                        (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_DST);
+constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_STATE_GETSPI =
+    (1U << MINIOS_NET_PFKEY_EXT_SA) | (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_SRC) |
+    (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_DST) | (1U << MINIOS_NET_PFKEY_EXT_SA2) | (1U << MINIOS_NET_PFKEY_EXT_SPIRANGE);
 constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_POLICY_WRITE =
     (1U << MINIOS_NET_PFKEY_EXT_LIFETIME_HARD) | (1U << MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT) |
     (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_SRC) | (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_DST) |
@@ -266,6 +275,15 @@ struct __attribute__((packed)) SadbAlg {
     u16 reserved;
 };
 static_assert(sizeof(SadbAlg) == MINIOS_NET_PFKEY_ALG_EXT_BYTES);
+
+struct __attribute__((packed)) SadbSpirange {
+    u16 length;
+    u16 ext_type;
+    u32 min_spi;
+    u32 max_spi;
+    u32 reserved;
+};
+static_assert(sizeof(SadbSpirange) == MINIOS_NET_PFKEY_SPIRANGE_EXT_BYTES);
 
 struct PfkeyMessage {
     lib::ListHead link{};
@@ -1072,7 +1090,8 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
     association.ext_type = MINIOS_NET_PFKEY_EXT_SA;
     association.spi = lib::bswap32(state.spi);
     association.replay = MINIOS_NET_PFKEY_REPLAY_WINDOW_MAX;
-    association.state = MINIOS_NET_PFKEY_SASTATE_MATURE;
+    association.state = state.state == MINIOS_NET_IPSEC_STATE_LARVAL ? MINIOS_NET_PFKEY_SASTATE_LARVAL
+                                                                     : MINIOS_NET_PFKEY_SASTATE_MATURE;
     association.auth = MINIOS_NET_PFKEY_AALG_SHA2_256HMAC;
     association.encrypt = state.protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP ? MINIOS_NET_PFKEY_EALG_AESCBC : 0;
     association.flags = 0;
@@ -1310,6 +1329,108 @@ bool state_lookup_from_extensions(const SadbMessage& header, const ParsedExtensi
     memcpy(destination, destination_address.address, MINIOS_NET_PFKEY_ADDRESS_BYTES);
     spi = lib::bswap32(association.spi);
     return true;
+}
+
+__attribute__((noinline)) i64 process_get_spi(PfkeySocket& socket, const SadbMessage& header,
+                                              const ParsedExtensions& extensions) {
+    i64 error = check_allowed_extensions(extensions, MINIOS_NET_PFKEY_EXT_MASK_STATE_GETSPI);
+    if (error < 0) {
+        return error;
+    }
+    u8 protocol = 0;
+    if (!protocol_from_satype(header.satype, protocol)) {
+        return MINIOS_NET_PFKEY_ERR_EINVAL;
+    }
+    if (!extensions.present[MINIOS_NET_PFKEY_EXT_ADDRESS_SRC] ||
+        !extensions.present[MINIOS_NET_PFKEY_EXT_ADDRESS_DST]) {
+        return MINIOS_NET_PFKEY_ERR_EINVAL;
+    }
+    ParsedAddress source{};
+    ParsedAddress destination{};
+    if (!parse_address_extension(extensions.data[MINIOS_NET_PFKEY_EXT_ADDRESS_SRC],
+                                 extensions.length[MINIOS_NET_PFKEY_EXT_ADDRESS_SRC], source, error)) {
+        return error;
+    }
+    if (!parse_address_extension(extensions.data[MINIOS_NET_PFKEY_EXT_ADDRESS_DST],
+                                 extensions.length[MINIOS_NET_PFKEY_EXT_ADDRESS_DST], destination, error)) {
+        return error;
+    }
+    if (source.family != destination.family) {
+        return MINIOS_NET_PFKEY_ERR_EINVAL;
+    }
+    IpsecStateSnapshot request{};
+    request.used = true;
+    request.family = source.family;
+    request.protocol = protocol;
+    memcpy(request.source, source.address, sizeof(request.source));
+    memcpy(request.destination, destination.address, sizeof(request.destination));
+    request.mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    if (extensions.present[MINIOS_NET_PFKEY_EXT_SA]) {
+        if (extensions.length[MINIOS_NET_PFKEY_EXT_SA] < MINIOS_NET_PFKEY_SA_EXT_BYTES) {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+        SadbSa association{};
+        memcpy(&association, extensions.data[MINIOS_NET_PFKEY_EXT_SA], sizeof(association));
+        request.spi = lib::bswap32(association.spi);
+        if (association.replay > MINIOS_NET_PFKEY_REPLAY_WINDOW_MAX) {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+    }
+    if (extensions.present[MINIOS_NET_PFKEY_EXT_SA2]) {
+        if (extensions.length[MINIOS_NET_PFKEY_EXT_SA2] < MINIOS_NET_PFKEY_SA2_EXT_BYTES) {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+        SadbXSa2 sa2{};
+        memcpy(&sa2, extensions.data[MINIOS_NET_PFKEY_EXT_SA2], sizeof(sa2));
+        if (sa2.mode == 0 || sa2.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT) {
+            request.mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+        } else if (sa2.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL) {
+            request.mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
+        } else if (sa2.mode == MINIOS_NET_PFKEY_IPSEC_MODE_BEET || sa2.mode == MINIOS_NET_PFKEY_IPSEC_MODE_IPTFS) {
+            return MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
+        } else {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+        if (sa2.reqid != 0 || sa2.sequence != 0) {
+            return MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
+        }
+    }
+    if (request.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        memcpy(request.tunnel_source, request.source, sizeof(request.tunnel_source));
+        memcpy(request.tunnel_destination, request.destination, sizeof(request.tunnel_destination));
+    }
+    u32 min_spi = MINIOS_NET_PFKEY_SPI_DEFAULT_MIN;
+    u32 max_spi = MINIOS_NET_PFKEY_SPI_DEFAULT_MAX;
+    if (extensions.present[MINIOS_NET_PFKEY_EXT_SPIRANGE]) {
+        if (extensions.length[MINIOS_NET_PFKEY_EXT_SPIRANGE] < MINIOS_NET_PFKEY_SPIRANGE_EXT_BYTES) {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+        SadbSpirange range{};
+        memcpy(&range, extensions.data[MINIOS_NET_PFKEY_EXT_SPIRANGE], sizeof(range));
+        if (range.reserved != 0) {
+            return MINIOS_NET_PFKEY_ERR_EINVAL;
+        }
+        min_spi = range.min_spi;
+        max_spi = range.max_spi;
+    }
+    IpsecStateSnapshot allocated{};
+    const auto allocated_result = ipsec_allocate_larval_state(request, min_spi, max_spi, allocated);
+    if (allocated_result < 0) {
+        if (allocated_result == MINIOS_NET_IPSEC_ERR_ENOENT) {
+            return MINIOS_NET_PFKEY_ERR_ESRCH;
+        }
+        return allocated_result;
+    }
+    u8 buffer[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_state_message(allocated, MINIOS_NET_PFKEY_SADB_GETSPI, header.satype, header.sequence, header.pid, false,
+                             buffer, sizeof(buffer), length)) {
+        return MINIOS_NET_PFKEY_ERR_ENOBUFS;
+    }
+    if (!enqueue_message(socket, buffer, length)) {
+        return MINIOS_NET_PFKEY_ERR_ENOBUFS;
+    }
+    return 0;
 }
 
 __attribute__((noinline)) i64 process_add_or_update_state(PfkeySocket& socket, const SadbMessage& header,
@@ -1728,6 +1849,9 @@ i64 process_message(PfkeySocket& socket, const u8* message, const SadbMessage& h
         return parsed;
     }
     switch (header.type) {
+        case MINIOS_NET_PFKEY_SADB_GETSPI: {
+            return process_get_spi(socket, header, extensions);
+        }
         case MINIOS_NET_PFKEY_SADB_ADD:
         case MINIOS_NET_PFKEY_SADB_UPDATE: {
             return process_add_or_update_state(socket, header, extensions);

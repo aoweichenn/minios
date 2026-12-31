@@ -22,6 +22,10 @@ constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV6 = 6;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TRANSPORT = 0;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TUNNEL = 1;
 constexpr u8 MINIOS_NET_IPSEC_MODE_ANY = 2;
+constexpr u8 MINIOS_NET_IPSEC_STATE_LARVAL = 0;
+constexpr u8 MINIOS_NET_IPSEC_STATE_MATURE = 1;
+constexpr u8 MINIOS_NET_IPSEC_STATE_DYING = 2;
+constexpr u8 MINIOS_NET_IPSEC_STATE_DEAD = 3;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
@@ -52,6 +56,7 @@ struct IpsecStateSnapshot {
     u8 tunnel_source[16]{};
     u8 tunnel_destination[16]{};
     bool esn = false;
+    u8 state = MINIOS_NET_IPSEC_STATE_MATURE;
 };
 
 struct IpsecPolicySnapshot {
@@ -76,6 +81,8 @@ struct IpsecPolicySnapshot {
 [[nodiscard]] bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out);
 [[nodiscard]] bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out);
 [[nodiscard]] i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing);
+[[nodiscard]] i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi,
+                                              IpsecStateSnapshot& out);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);

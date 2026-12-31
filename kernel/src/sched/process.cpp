@@ -116,6 +116,19 @@ void put_fs_context(FsContext* fs) {
     }
 }
 
+FsContext* clone_fs_context(const FsContext* fs) {
+    if (!fs) {
+        return nullptr;
+    }
+    auto* const copy = new FsContext();
+    if (!copy) {
+        return nullptr;
+    }
+    copy->umask = fs->umask;
+    memcpy(copy->cwd, fs->cwd, sizeof(copy->cwd));
+    return copy;
+}
+
 Delivery default_delivery(Process& process, u32 number);
 namespace {
 constexpr i64 MINIOS_SCHED_JOB_EPERM_CODE = -1;

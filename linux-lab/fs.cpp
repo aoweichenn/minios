@@ -19714,6 +19714,14 @@ int32_t run_clone_sighand_case(bool use_clone3) {
         restore();
         return 5;
     }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND)) != -1 || errno != EINVAL) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        restore();
+        return 9;
+    }
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;
     sigemptyset(&ignore.sa_mask);
@@ -20363,6 +20371,369 @@ int32_t run_clone_fs_checks() {
     return 0;
 }
 
+constexpr mode_t MINIOS_LAB_FS_UNSHARE_PARENT_UMASK = 0027;
+constexpr mode_t MINIOS_LAB_FS_UNSHARE_CHILD_UMASK = 0077;
+constexpr mode_t MINIOS_LAB_FS_UNSHARE_CHILD_LATE_UMASK = 0007;
+constexpr size_t MINIOS_LAB_FS_UNSHARE_PATH_BYTES = 256;
+constexpr char MINIOS_LAB_FS_UNSHARE_BASE_PATH[] = "/tmp/abi/unshare-clone";
+constexpr char MINIOS_LAB_FS_UNSHARE_SUB_PATH[] = "/tmp/abi/unshare-clone/sub";
+constexpr char MINIOS_LAB_FS_UNSHARE_SUB_NAME[] = "sub";
+constexpr char MINIOS_LAB_FS_UNSHARE_FILES_PATH[] = "/tmp/abi/unshare-files-file";
+constexpr char MINIOS_LAB_FS_UNSHARE_FILES_TEXT[] = "unshare-files";
+constexpr int32_t MINIOS_LAB_FS_UNSHARE_FILES_FD = 60;
+constexpr int32_t MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD = 61;
+constexpr char MINIOS_LAB_FS_UNSHARE_READY_BYTE = 'R';
+constexpr char MINIOS_LAB_FS_UNSHARE_GO_BYTE = 'G';
+constexpr char MINIOS_LAB_FS_UNSHARE_DONE_BYTE = 'D';
+
+bool unshare_send_byte(int fd, char value) {
+    return write(fd, &value, 1) == 1;
+}
+
+bool unshare_recv_byte(int fd, char expected) {
+    char value = 0;
+    return read(fd, &value, 1) == 1 && value == expected;
+}
+
+mode_t unshare_read_umask() {
+    const auto current = umask(0);
+    (void)umask(current);
+    return current;
+}
+
+int32_t run_unshare_fs_case() {
+    char original_cwd[MINIOS_LAB_FS_UNSHARE_PATH_BYTES]{};
+    if (!getcwd(original_cwd, sizeof(original_cwd))) {
+        return 1;
+    }
+    const auto original_umask = umask(0);
+    (void)umask(original_umask);
+    (void)mkdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH, 0755);
+    (void)mkdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH, 0755);
+    int32_t child_report[2]{};
+    int32_t parent_go[2]{};
+    if (pipe(child_report) != 0 || pipe(parent_go) != 0) {
+        (void)chdir(original_cwd);
+        (void)umask(original_umask);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH);
+        return 2;
+    }
+    if (chdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH) != 0) {
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)chdir(original_cwd);
+        (void)umask(original_umask);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH);
+        return 2;
+    }
+    (void)umask(MINIOS_LAB_FS_UNSHARE_PARENT_UMASK);
+    const auto child =
+        syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS), 0, 0, 0, 0);
+    if (child < 0) {
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)chdir(original_cwd);
+        (void)umask(original_umask);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH);
+        return 3;
+    }
+    if (!child) {
+        close(child_report[0]);
+        close(parent_go[1]);
+        if (chdir(MINIOS_LAB_FS_UNSHARE_SUB_NAME) != 0) {
+            _exit(10);
+        }
+        (void)umask(MINIOS_LAB_FS_UNSHARE_CHILD_UMASK);
+        if (!unshare_send_byte(child_report[1], MINIOS_LAB_FS_UNSHARE_READY_BYTE)) {
+            _exit(11);
+        }
+        if (!unshare_recv_byte(parent_go[0], MINIOS_LAB_FS_UNSHARE_GO_BYTE)) {
+            _exit(12);
+        }
+        char child_cwd[MINIOS_LAB_FS_UNSHARE_PATH_BYTES]{};
+        if (!getcwd(child_cwd, sizeof(child_cwd))) {
+            _exit(13);
+        }
+        if (strcmp(child_cwd, MINIOS_LAB_FS_UNSHARE_SUB_PATH) != 0) {
+            _exit(14);
+        }
+        if (unshare_read_umask() != MINIOS_LAB_FS_UNSHARE_CHILD_UMASK) {
+            _exit(15);
+        }
+        if (chdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH) != 0) {
+            _exit(16);
+        }
+        (void)umask(MINIOS_LAB_FS_UNSHARE_CHILD_LATE_UMASK);
+        if (!unshare_send_byte(child_report[1], MINIOS_LAB_FS_UNSHARE_DONE_BYTE)) {
+            _exit(17);
+        }
+        _exit(0);
+    }
+    close(child_report[1]);
+    close(parent_go[0]);
+    const auto cleanup_failure = [&](int32_t code) -> int32_t {
+        (void)kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        close(child_report[0]);
+        close(parent_go[1]);
+        (void)chdir(original_cwd);
+        (void)umask(original_umask);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH);
+        (void)rmdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH);
+        return code;
+    };
+    if (!unshare_recv_byte(child_report[0], MINIOS_LAB_FS_UNSHARE_READY_BYTE)) {
+        return cleanup_failure(4);
+    }
+    char shared_cwd[MINIOS_LAB_FS_UNSHARE_PATH_BYTES]{};
+    if (!getcwd(shared_cwd, sizeof(shared_cwd))) {
+        return cleanup_failure(5);
+    }
+    if (strcmp(shared_cwd, MINIOS_LAB_FS_UNSHARE_SUB_PATH) != 0) {
+        return cleanup_failure(6);
+    }
+    if (unshare_read_umask() != MINIOS_LAB_FS_UNSHARE_CHILD_UMASK) {
+        return cleanup_failure(7);
+    }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS)) != 0) {
+        return cleanup_failure(8);
+    }
+    if (chdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH) != 0) {
+        return cleanup_failure(9);
+    }
+    (void)umask(MINIOS_LAB_FS_UNSHARE_PARENT_UMASK);
+    if (!unshare_send_byte(parent_go[1], MINIOS_LAB_FS_UNSHARE_GO_BYTE)) {
+        return cleanup_failure(10);
+    }
+    if (!unshare_recv_byte(child_report[0], MINIOS_LAB_FS_UNSHARE_DONE_BYTE)) {
+        return cleanup_failure(11);
+    }
+    char parent_cwd[MINIOS_LAB_FS_UNSHARE_PATH_BYTES]{};
+    if (!getcwd(parent_cwd, sizeof(parent_cwd))) {
+        return cleanup_failure(12);
+    }
+    if (strcmp(parent_cwd, MINIOS_LAB_FS_UNSHARE_BASE_PATH) != 0) {
+        return cleanup_failure(13);
+    }
+    if (unshare_read_umask() != MINIOS_LAB_FS_UNSHARE_PARENT_UMASK) {
+        return cleanup_failure(14);
+    }
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(child), &status, 0) != static_cast<pid_t>(child)) {
+        return cleanup_failure(15);
+    }
+    close(child_report[0]);
+    close(parent_go[1]);
+    (void)chdir(original_cwd);
+    (void)umask(original_umask);
+    (void)rmdir(MINIOS_LAB_FS_UNSHARE_SUB_PATH);
+    (void)rmdir(MINIOS_LAB_FS_UNSHARE_BASE_PATH);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 16;
+    }
+    return 0;
+}
+
+int32_t run_unshare_files_case() {
+    int32_t child_report[2]{};
+    int32_t parent_go[2]{};
+    if (pipe(child_report) != 0 || pipe(parent_go) != 0) {
+        return 1;
+    }
+    (void)close(MINIOS_LAB_FS_UNSHARE_FILES_FD);
+    const auto opened = open(MINIOS_LAB_FS_UNSHARE_FILES_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (opened < 0) {
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        return 2;
+    }
+    if (!write_text(opened, MINIOS_LAB_FS_UNSHARE_FILES_TEXT) || lseek(opened, 0, SEEK_SET) != 0) {
+        close(opened);
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)unlink(MINIOS_LAB_FS_UNSHARE_FILES_PATH);
+        return 3;
+    }
+    if (dup2(opened, MINIOS_LAB_FS_UNSHARE_FILES_FD) != MINIOS_LAB_FS_UNSHARE_FILES_FD) {
+        close(opened);
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)unlink(MINIOS_LAB_FS_UNSHARE_FILES_PATH);
+        return 3;
+    }
+    if (opened != MINIOS_LAB_FS_UNSHARE_FILES_FD) {
+        close(opened);
+    }
+    const auto child =
+        syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES), 0, 0, 0, 0);
+    if (child < 0) {
+        close(MINIOS_LAB_FS_UNSHARE_FILES_FD);
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)unlink(MINIOS_LAB_FS_UNSHARE_FILES_PATH);
+        return 4;
+    }
+    if (!child) {
+        if (fcntl(MINIOS_LAB_FS_UNSHARE_FILES_FD, F_GETFD) < 0) {
+            _exit(10);
+        }
+        if (!unshare_send_byte(child_report[1], MINIOS_LAB_FS_UNSHARE_READY_BYTE)) {
+            _exit(11);
+        }
+        if (!unshare_recv_byte(parent_go[0], MINIOS_LAB_FS_UNSHARE_GO_BYTE)) {
+            _exit(12);
+        }
+        if (fcntl(MINIOS_LAB_FS_UNSHARE_FILES_FD, F_GETFD) < 0) {
+            _exit(13);
+        }
+        if (lseek(MINIOS_LAB_FS_UNSHARE_FILES_FD, 0, SEEK_SET) != 0) {
+            _exit(14);
+        }
+        if (!read_text(MINIOS_LAB_FS_UNSHARE_FILES_FD, MINIOS_LAB_FS_UNSHARE_FILES_TEXT)) {
+            _exit(15);
+        }
+        const auto null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd < 0) {
+            _exit(16);
+        }
+        if (dup2(null_fd, MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD) != MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD) {
+            _exit(17);
+        }
+        if (null_fd != MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD) {
+            close(null_fd);
+        }
+        if (!unshare_send_byte(child_report[1], MINIOS_LAB_FS_UNSHARE_DONE_BYTE)) {
+            _exit(18);
+        }
+        _exit(0);
+    }
+    const auto cleanup_failure = [&](int32_t code) -> int32_t {
+        (void)kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        close(MINIOS_LAB_FS_UNSHARE_FILES_FD);
+        close(MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD);
+        close(child_report[0]);
+        close(child_report[1]);
+        close(parent_go[0]);
+        close(parent_go[1]);
+        (void)unlink(MINIOS_LAB_FS_UNSHARE_FILES_PATH);
+        return code;
+    };
+    if (!unshare_recv_byte(child_report[0], MINIOS_LAB_FS_UNSHARE_READY_BYTE)) {
+        return cleanup_failure(5);
+    }
+    if (fcntl(MINIOS_LAB_FS_UNSHARE_FILES_FD, F_GETFD) < 0) {
+        return cleanup_failure(6);
+    }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES)) != 0) {
+        return cleanup_failure(7);
+    }
+    if (fcntl(MINIOS_LAB_FS_UNSHARE_FILES_FD, F_GETFD) < 0) {
+        return cleanup_failure(8);
+    }
+    close(MINIOS_LAB_FS_UNSHARE_FILES_FD);
+    if (!unshare_send_byte(parent_go[1], MINIOS_LAB_FS_UNSHARE_GO_BYTE)) {
+        return cleanup_failure(9);
+    }
+    if (!unshare_recv_byte(child_report[0], MINIOS_LAB_FS_UNSHARE_DONE_BYTE)) {
+        return cleanup_failure(10);
+    }
+    errno = 0;
+    if (fcntl(MINIOS_LAB_FS_UNSHARE_FILES_NEW_FD, F_GETFD) != -1 || errno != EBADF) {
+        return cleanup_failure(11);
+    }
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(child), &status, 0) != static_cast<pid_t>(child)) {
+        return cleanup_failure(12);
+    }
+    close(child_report[0]);
+    close(child_report[1]);
+    close(parent_go[0]);
+    close(parent_go[1]);
+    (void)unlink(MINIOS_LAB_FS_UNSHARE_FILES_PATH);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 13;
+    }
+    return 0;
+}
+
+int32_t run_unshare_checks() {
+    errno = 0;
+    if (unshare(0) != 0) {
+        return 1;
+    }
+    errno = 0;
+    if (unshare(1) != -1 || errno != EINVAL) {
+        return 2;
+    }
+    struct sigaction saved{};
+    if (sigaction(SIGUSR1, nullptr, &saved) != 0) {
+        return 3;
+    }
+    struct sigaction caught{};
+    caught.sa_handler = lab_clone_sighand_handler;
+    sigemptyset(&caught.sa_mask);
+    if (sigaction(SIGUSR1, &caught, nullptr) != 0) {
+        return 3;
+    }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND)) != 0) {
+        (void)sigaction(SIGUSR1, &saved, nullptr);
+        return 4;
+    }
+    struct sigaction observed{};
+    if (sigaction(SIGUSR1, nullptr, &observed) != 0) {
+        (void)sigaction(SIGUSR1, &saved, nullptr);
+        return 5;
+    }
+    if (observed.sa_handler != lab_clone_sighand_handler) {
+        (void)sigaction(SIGUSR1, &saved, nullptr);
+        return 5;
+    }
+    (void)sigaction(SIGUSR1, &saved, nullptr);
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM)) != 0) {
+        return 6;
+    }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_THREAD)) != 0) {
+        return 7;
+    }
+    errno = 0;
+    if (unshare(static_cast<int>(MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES |
+                                 MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND)) != 0) {
+        return 8;
+    }
+    const auto fs_result = run_unshare_fs_case();
+    if (fs_result != 0) {
+        return 100 + fs_result;
+    }
+    const auto files_result = run_unshare_files_case();
+    if (files_result != 0) {
+        return 200 + files_result;
+    }
+    return 0;
+}
+
 int32_t run_clone_parent_case(bool legacy) {
     int32_t pid_pipe[2]{};
     int32_t ppid_pipe[2]{};
@@ -20621,6 +20992,10 @@ int32_t run_clone3_time_namespace() {
     const auto clone_sighand_result = run_clone_sighand_checks();
     if (clone_sighand_result != 0) {
         return 1200 + clone_sighand_result;
+    }
+    const auto unshare_result = run_unshare_checks();
+    if (unshare_result != 0) {
+        return 1300 + unshare_result;
     }
     return 0;
 }

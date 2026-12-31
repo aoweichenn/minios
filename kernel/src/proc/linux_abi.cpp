@@ -3519,17 +3519,27 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
 }
 
 i64 unshare_call(sched::Task& task, u64 flags) {
-    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
-                                                          MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
-                                                          MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
-    if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
+    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
+        MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
+        MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG | MINIOS_PROC_LINUX_CLONE_FILES_FLAG |
+        MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_VM_FLAG | MINIOS_PROC_LINUX_CLONE_THREAD_FLAG;
+    if ((flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
+    if (!flags) {
+        return 0;
+    }
     auto& process = *task.process;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto shared_vm_flags = flags & (MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
+                                          MINIOS_PROC_LINUX_CLONE_THREAD_FLAG);
+    const auto mm_shared = task.mm && task.mm->refs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1;
+    if (shared_vm_flags != 0 && mm_shared) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto validation = validate_namespace_creation(process, flags);
@@ -3541,12 +3551,59 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     if (created) {
         return created;
     }
-    if ((flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0) {
+    const auto fs_requested = (flags & (MINIOS_PROC_LINUX_CLONE_FS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG |
+                                        MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG)) != 0;
+    lib::ScopedOwner<sched::FsContext, sched::put_fs_context> unshared_fs(nullptr);
+    const auto fs_shared = process.fs && process.fs->refs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1;
+    if (fs_requested && fs_shared) {
+        unshared_fs.reset(sched::clone_fs_context(process.fs));
+        if (!unshared_fs) {
+            proc::container::release_clone_namespaces(namespaces);
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
+    lib::ScopedOwner<fs::FdTable, fs::fd_table_put> unshared_files(nullptr);
+    const auto files_shared = task.fd_table && task.fd_table->shared();
+    if ((flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0 && files_shared) {
+        unshared_files.reset(task.fd_table->clone());
+        if (!unshared_files) {
+            proc::container::release_clone_namespaces(namespaces);
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
+    lib::ScopedOwner<sched::SignalHandlers, sched::put_signal_handlers> unshared_handlers(nullptr);
+    const auto handlers_shared =
+        process.handlers && process.handlers->refs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1;
+    if ((flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0 && handlers_shared) {
+        unshared_handlers.reset(sched::clone_signal_handlers(process.handlers));
+        if (!unshared_handlers) {
+            proc::container::release_clone_namespaces(namespaces);
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+    }
+    const auto sysvsem_requested =
+        (flags & (MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG)) != 0;
+    if (sysvsem_requested) {
         const auto reset = detail::unshare_process_sysvipc(&process);
         if (reset) {
             proc::container::release_clone_namespaces(namespaces);
             return reset;
         }
+    }
+    if (unshared_fs) {
+        auto* const replacement = unshared_fs.release();
+        sched::put_fs_context(process.fs);
+        process.fs = replacement;
+    }
+    if (unshared_files) {
+        auto* const replacement = unshared_files.release();
+        fs::fd_table_put(task.fd_table);
+        task.fd_table = replacement;
+    }
+    if (unshared_handlers) {
+        auto* const replacement = unshared_handlers.release();
+        sched::put_signal_handlers(process.handlers);
+        process.handlers = replacement;
     }
     if (namespaces.user_ns) {
         userns::put(process.user_ns);

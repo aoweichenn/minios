@@ -124,6 +124,7 @@ struct FsContext {
 };
 void get_fs_context(FsContext* fs);
 void put_fs_context(FsContext* fs);
+[[nodiscard]] FsContext* clone_fs_context(const FsContext* fs);
 
 struct IoContext {
     lib::Atomic<u32> refs{1};

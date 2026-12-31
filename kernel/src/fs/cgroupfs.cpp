@@ -31,6 +31,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND = 14,
     MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND = 15,
     MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND = 16,
+    MINIOS_FS_CGROUPFS_FREEZE_KIND = 17,
+    MINIOS_FS_CGROUPFS_KILL_KIND = 18,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -166,6 +168,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
         return true;
     }
+    if (strcmp(name, "cgroup.freeze") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND;
+        return true;
+    }
+    if (strcmp(name, "cgroup.kill") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND;
+        return true;
+    }
     return false;
 }
 
@@ -197,13 +207,15 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
     }
 }
 
-bool cgroup_kind_is_pids(CgroupFileKind kind) {
+bool cgroup_kind_root_hidden(CgroupFileKind kind) {
     switch (kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND: {
             return true;
         }
         default: {
@@ -213,7 +225,7 @@ bool cgroup_kind_is_pids(CgroupFileKind kind) {
 }
 
 bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
-    if (group == proc::container::root_cgroup() && cgroup_kind_is_pids(kind)) {
+    if (group == proc::container::root_cgroup() && cgroup_kind_root_hidden(kind)) {
         return false;
     }
     u32 bit = 0;
@@ -239,7 +251,13 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
         return true;
     }
-    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND;
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND) {
+        return true;
+    }
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND;
 }
 
 struct CgroupTaskList {
@@ -466,6 +484,11 @@ void render_cpu_max(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text("\n");
 }
 
+void render_freeze(proc::Cgroup* group, CgroupOutput& out) {
+    const auto frozen = group->freeze_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    out.append_text(frozen ? "1\n" : "0\n");
+}
+
 void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out) {
     const CgroupFileData data{group, kind};
     switch (kind) {
@@ -509,7 +532,9 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             }
             out.append_text("populated ");
             out.append_u64(tasks ? 1ULL : 0ULL);
-            out.append_text("\nfrozen 0\n");
+            out.append_text("\nfrozen ");
+            out.append_u64(proc::container::cgroup_is_frozen(group) ? 1ULL : 0ULL);
+            out.append_char('\n');
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND: {
@@ -542,6 +567,10 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
             render_pids_events(group, out, true);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND: {
+            render_freeze(group, out);
             break;
         }
         default: {
@@ -779,11 +808,11 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     if (!limit) {
         return 0;
     }
-    const char* const names[] = {"cgroup.procs",     "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control",
-                                 "memory.max",       "memory.current", "memory.events",      "memory.peak",
-                                 "cpu.max",          "cpu.stat",       "cgroup.type",        "cgroup.events",
-                                 "pids.max",         "pids.current",   "pids.peak",          "pids.events",
-                                 "pids.events.local"};
+    const char* const names[] = {"cgroup.procs",      "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control",
+                                 "memory.max",        "memory.current", "memory.events",      "memory.peak",
+                                 "cpu.max",           "cpu.stat",       "cgroup.type",        "cgroup.events",
+                                 "pids.max",          "pids.current",   "pids.peak",          "pids.events",
+                                 "pids.events.local", "cgroup.freeze",  "cgroup.kill"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
@@ -845,6 +874,9 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
     }
     if (!cgroup_kind_available(data->group, data->kind)) {
         return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND) {
+        return static_cast<isize>(MINIOS_FS_ERROR_ACCESS_CODE);
     }
     sync::IrqLockGuard guard(file->inode->io_lock);
     auto* snapshot = static_cast<CgroupSnapshot*>(file->priv);
@@ -1044,6 +1076,52 @@ bool parse_pids_max(const char* text, usize length, bool& limited, u64& limit) {
     return true;
 }
 
+bool parse_cgroup_control_int(const char* text, usize length, i64& value) {
+    usize position = 0;
+    if (!skip_cgroup_space(text, length, position)) {
+        return false;
+    }
+    bool negative = false;
+    if (text[position] == '-') {
+        negative = true;
+        ++position;
+    }
+    if (position >= length) {
+        return false;
+    }
+    if (text[position] < '0' || text[position] > '9') {
+        return false;
+    }
+    u64 magnitude = 0;
+    while (position < length) {
+        if (text[position] < '0' || text[position] > '9') {
+            break;
+        }
+        const auto digit = static_cast<u64>(text[position] - '0');
+        if (magnitude > (UINT64_MAX - digit) / 10) {
+            return false;
+        }
+        magnitude = magnitude * 10 + digit;
+        ++position;
+    }
+    skip_cgroup_space(text, length, position);
+    if (position != length) {
+        return false;
+    }
+    if (negative) {
+        if (magnitude > static_cast<u64>(INT64_MAX) + 1) {
+            return false;
+        }
+        value = magnitude == static_cast<u64>(INT64_MAX) + 1 ? INT64_MIN : -static_cast<i64>(magnitude);
+    } else {
+        if (magnitude > static_cast<u64>(INT64_MAX)) {
+            return false;
+        }
+        value = static_cast<i64>(magnitude);
+    }
+    return true;
+}
+
 bool parse_cpu_max(const char* text, usize length, u64& quota_ticks, u64& period_ticks) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
@@ -1165,6 +1243,24 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->pids_max_set = limited;
         data->group->pids_max = limit;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND) {
+        i64 value = 0;
+        if (!parse_cgroup_control_int(text, length, value)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        if (value < 0 || value > 1) {
+            return static_cast<isize>(MINIOS_FS_ERROR_RANGE_CODE);
+        }
+        proc::container::cgroup_set_freeze(data->group, value == 1);
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND) {
+        i64 value = 0;
+        if (!parse_cgroup_control_int(text, length, value)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        if (value != 1) {
+            return static_cast<isize>(MINIOS_FS_ERROR_RANGE_CODE);
+        }
+        proc::container::cgroup_kill_all(data->group);
     } else {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }

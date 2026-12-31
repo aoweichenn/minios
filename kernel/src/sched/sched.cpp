@@ -67,6 +67,7 @@ sync::IrqSpinLock g_all_tasks_lock;
 lib::ListHead g_all_tasks;
 lib::ListHead g_ptrace_zombies;
 WaitQueueHead g_child_wait;
+WaitQueueHead g_cgroup_freeze_wait;
 lib::Atomic<u64> g_child_events{0};
 
 sync::IrqSpinLock g_sleep_lock;
@@ -689,6 +690,7 @@ void WaitQueueHead::wake_all_on_current_cpu(u32 events) {
 void init() {
     g_all_tasks.init();
     g_child_wait.init("wait_child");
+    g_cgroup_freeze_wait.init("cgroup_freeze");
     g_sleep_list.init();
 
     for (usize c = 0; c < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++c) {
@@ -2182,6 +2184,49 @@ void dump_ps() {
                                                                                      : "ZOMBIE  ";
         fs::output::print("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
                           t->runtime_ticks, t->name);
+    }
+}
+
+WaitQueueHead& cgroup_freeze_wait_queue() {
+    return g_cgroup_freeze_wait;
+}
+
+void wake_cgroup_freeze_waiters() {
+    g_cgroup_freeze_wait.wake_all();
+}
+
+namespace {
+bool task_in_cgroup_tree(const Task& task, const proc::Cgroup* group) {
+    const auto* cursor = task.cgroup;
+    usize depth = 0;
+    while (cursor && depth <= proc::MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        if (cursor == group) {
+            return true;
+        }
+        cursor = cursor->parent;
+        ++depth;
+    }
+    return false;
+}
+}  // namespace
+
+void kill_cgroup_tasks(const proc::Cgroup* group) {
+    if (!group) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    for (auto* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
+        auto* const task = lib::container_of(cur, &Task::all_link);
+        if (!task->process || !task->process->owner) {
+            continue;
+        }
+        if (task->process->owner->reap_ready) {
+            continue;
+        }
+        if (!task_in_cgroup_tree(*task, group)) {
+            continue;
+        }
+        queue_signal_locked(*task->process, MINIOS_SCHED_SIGNAL_KILL_NUMBER, MINIOS_SCHED_SIGNAL_KERNEL_CODE, 0, 0);
     }
 }
 

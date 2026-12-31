@@ -135,6 +135,8 @@ struct Cgroup {
     u64 pids_peak = 0;
     u64 pids_events = 0;
     u64 pids_events_local = 0;
+    lib::Atomic<bool> freeze_request{false};
+    lib::Atomic<bool> kill_active{false};
     u32 nr_tasks = 0;
 
     // 内核分配合并字节数后向上取整到页，与用户映射共用上限。成功持有一个组引用。
@@ -217,6 +219,10 @@ void get_mnt_ns(MountNamespace* ns);
 Cgroup* root_cgroup();
 u32 cgroup_available_controllers(const Cgroup* group);
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
+bool cgroup_is_frozen(const Cgroup* group);
+bool cgroup_is_kill_active(const Cgroup* group);
+void cgroup_set_freeze(Cgroup* group, bool frozen);
+void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 // 各释放一个持有引用。最后一个引用撤销注册并释放对象。
 void destroy_cgroup(Cgroup* group);

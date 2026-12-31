@@ -2344,6 +2344,13 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
         if (task.io_canceled.load()) {
             return false;
         }
+        if (proc::container::cgroup_is_frozen(task.cgroup)) {
+            sleep_until(cgroup_freeze_wait_queue(),
+                        [&] { return !proc::container::cgroup_is_frozen(task.cgroup) || task.io_canceled.load(); });
+            if (task.io_canceled.load()) {
+                return false;
+            }
+        }
         bool have_delivery = false;
         const bool traced_with_frame = task.ptrace_tracer && frame;
         if (traced_with_frame && task.ptrace_pending_stop) {

@@ -186,6 +186,8 @@ void init() {
     g_root_cgroup.pids_peak = 0;
     g_root_cgroup.pids_events = 0;
     g_root_cgroup.pids_events_local = 0;
+    g_root_cgroup.freeze_request.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_root_cgroup.kill_active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_root_cgroup.nr_tasks = 0;
     strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
     g_root_pid_ns.parent = nullptr;
@@ -973,6 +975,43 @@ u32 cgroup_available_controllers(const Cgroup* group) {
     return group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
 }
 
+bool cgroup_is_frozen(const Cgroup* group) {
+    for (const auto* cursor = group; cursor; cursor = cursor->parent) {
+        if (cursor->freeze_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cgroup_is_kill_active(const Cgroup* group) {
+    for (const auto* cursor = group; cursor; cursor = cursor->parent) {
+        if (cursor->kill_active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void cgroup_set_freeze(Cgroup* group, bool frozen) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    group->freeze_request.store(frozen, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (!frozen) {
+        sched::wake_cgroup_freeze_waiters();
+    }
+}
+
+void cgroup_kill_all(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    group->kill_active.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    sched::kill_cgroup_tasks(group);
+    group->kill_active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
@@ -1373,6 +1412,12 @@ bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool
         get_cgroup_namespace(parent->cgroup_ns);
         child.cgroup_ns = parent->cgroup_ns;
     }
+    if (child.process && group) {
+        if (cgroup_is_kill_active(group)) {
+            child.group_leader().group_exit.store(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+            child.io_canceled.store(true);
+        }
+    }
     if (child.leader) {
         if (parent->time_ns) {
             get_time_ns(parent->time_ns);
@@ -1650,11 +1695,13 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target) {
         task.allocation_group = task.cgroup;
         pids_transfer(previous, target);
         destroy_cgroup(previous);
+        sched::wake_cgroup_freeze_waiters();
         return;
     }
     task.cgroup = target == &g_root_cgroup ? nullptr : target;
     task.allocation_group = task.cgroup;
     pids_transfer(&g_root_cgroup, target);
+    sched::wake_cgroup_freeze_waiters();
 }
 
 struct CgroupMoveApply {

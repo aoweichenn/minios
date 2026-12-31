@@ -221,6 +221,7 @@ u32 cgroup_available_controllers(const Cgroup* group);
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
+usize cgroup_descendant_count(Cgroup* group);
 void cgroup_set_freeze(Cgroup* group, bool frozen);
 void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);

@@ -993,6 +993,26 @@ bool cgroup_is_kill_active(const Cgroup* group) {
     return false;
 }
 
+namespace {
+usize count_cgroup_descendants_locked(Cgroup* group) {
+    usize total = 0;
+    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        ++total;
+        total += count_cgroup_descendants_locked(child);
+    }
+    return total;
+}
+}  // namespace
+
+usize cgroup_descendant_count(Cgroup* group) {
+    if (!group) {
+        return 0;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    return count_cgroup_descendants_locked(group);
+}
+
 void cgroup_set_freeze(Cgroup* group, bool frozen) {
     if (!group || group == &g_root_cgroup) {
         return;

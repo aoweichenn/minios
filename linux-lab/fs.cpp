@@ -12827,6 +12827,12 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mou
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount/parent/child/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT[] = "/tmp/abi/cgroup-mount/parent/child/memory.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_STAT[] = "/tmp/abi/cgroup-mount/cgroup.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_GROUP[] = "/tmp/abi/cgroup-mount/statgroup";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_A[] = "/tmp/abi/cgroup-mount/statgroup/a";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_B[] = "/tmp/abi/cgroup-mount/statgroup/a/b";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_FILE[] = "/tmp/abi/cgroup-mount/statgroup/cgroup.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_PIDS_CONTROLLERS[] = "/tmp/abi/cgroup-mount/parent/child/cgroup.controllers";
 constexpr char MINIOS_LAB_FS_CGROUP_PIDS_GROUP[] = "/tmp/abi/cgroup-mount/parent/pidsgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_PIDS_GROUP_PROCS[] = "/tmp/abi/cgroup-mount/parent/pidsgroup/cgroup.procs";
@@ -19153,6 +19159,51 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT, "nr_throttled ")) {
         return 69;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "anon ")) {
+        return 122;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "file 0")) {
+        return 122;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "kernel ")) {
+        return 122;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "slab ")) {
+        return 122;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "pagetables 0")) {
+        return 122;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_STAT, "nr_descendants ")) {
+        return 123;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_GROUP, 0755) != 0) {
+        return 124;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_A, 0755) != 0) {
+        return 124;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_B, 0755) != 0) {
+        return 124;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_descendants 2")) {
+        return 125;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 0")) {
+        return 125;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_B) != 0) {
+        return 126;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_A) != 0) {
+        return 126;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_descendants 0")) {
+        return 127;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_GROUP) != 0) {
+        return 127;
     }
     if (mkdir(MINIOS_LAB_FS_CGROUP_PIDS_GROUP, 0755) != 0) {
         return 81;

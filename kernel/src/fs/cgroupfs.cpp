@@ -33,6 +33,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND = 16,
     MINIOS_FS_CGROUPFS_FREEZE_KIND = 17,
     MINIOS_FS_CGROUPFS_KILL_KIND = 18,
+    MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND = 19,
+    MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND = 20,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -176,6 +178,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND;
         return true;
     }
+    if (strcmp(name, "memory.stat") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND;
+        return true;
+    }
+    if (strcmp(name, "cgroup.stat") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND;
+        return true;
+    }
     return false;
 }
 
@@ -184,7 +194,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
             return true;
         }
@@ -484,6 +495,42 @@ void render_cpu_max(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text("\n");
 }
 
+void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
+    u64 pages = 0;
+    u64 kernel = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        pages = group->memory_current_pages;
+        kernel = group->kernel_bytes;
+    }
+    const auto total = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
+    const auto anon = total > kernel ? total - kernel : 0;
+    out.append_text("anon ");
+    out.append_u64(anon);
+    out.append_text("\nfile 0\nkernel ");
+    out.append_u64(kernel);
+    out.append_text(
+        "\nkernel_stack 0\npagetables 0\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem 0\n"
+        "zswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\n"
+        "anon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 0\nactive_anon ");
+    out.append_u64(anon);
+    out.append_text("\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable ");
+    out.append_u64(kernel);
+    out.append_text("\nslab ");
+    out.append_u64(kernel);
+    out.append_text(
+        "\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\n"
+        "workingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\n"
+        "workingset_nodereclaim 0\npgscan 0\npgsteal 0\npgscan_direct 0\npgsteal_direct 0\n"
+        "pgscan_kswapd 0\npgsteal_kswapd 0\n");
+}
+
+void render_cgroup_stat(proc::Cgroup* group, CgroupOutput& out) {
+    out.append_text("nr_descendants ");
+    out.append_u64(proc::container::cgroup_descendant_count(group));
+    out.append_text("\nnr_dying_descendants 0\n");
+}
+
 void render_freeze(proc::Cgroup* group, CgroupOutput& out) {
     const auto frozen = group->freeze_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     out.append_text(frozen ? "1\n" : "0\n");
@@ -571,6 +618,14 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND: {
             render_freeze(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND: {
+            render_memory_stat(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND: {
+            render_cgroup_stat(group, out);
             break;
         }
         default: {
@@ -812,7 +867,8 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "memory.max",        "memory.current", "memory.events",      "memory.peak",
                                  "cpu.max",           "cpu.stat",       "cgroup.type",        "cgroup.events",
                                  "pids.max",          "pids.current",   "pids.peak",          "pids.events",
-                                 "pids.events.local", "cgroup.freeze",  "cgroup.kill"};
+                                 "pids.events.local", "cgroup.freeze",  "cgroup.kill",        "memory.stat",
+                                 "cgroup.stat"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {

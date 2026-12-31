@@ -61,6 +61,10 @@ MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD = b"ipsec-replay-ah"
 MINIOS_IPV6_PEER_IPSEC_REPLAY_ESP_PAYLOAD = b"ipsec-replay-esp"
 MINIOS_IPV6_PEER_IPSEC_TUNNEL_AH_ECHO_PAYLOAD = b"ipsec-tunnel-ah-echo"
 MINIOS_IPV6_PEER_IPSEC_TUNNEL_ESP_ECHO_PAYLOAD = b"ipsec-tunnel-esp-echo"
+MINIOS_IPV6_PEER_IPSEC_ESN_AH_PAYLOAD = b"ipsec-esn-ah"
+MINIOS_IPV6_PEER_IPSEC_ESN_ESP_PAYLOAD = b"ipsec-esn-esp"
+MINIOS_IPV6_PEER_IPSEC_ESN_REPLAY_AH_PAYLOAD = b"ipsec-esn-replay-ah"
+MINIOS_IPV6_PEER_IPSEC_ESN_REPLAY_ESP_PAYLOAD = b"ipsec-esn-replay-esp"
 MINIOS_IPV6_PEER_POLICY_PROBE_PAYLOAD = b"policy-probe"
 MINIOS_IPV6_PEER_POLICY_PLAIN_RESPONSE = b"policy-plain"
 MINIOS_IPV6_PEER_POLICY_IPSEC_RESPONSE = b"policy-ipsec"
@@ -70,6 +74,9 @@ MINIOS_IPV6_PEER_IPSEC_ESP_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f"
 MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE = 1
 MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE = 1
 MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX = 0xFFFFFFFF
+MINIOS_IPV6_PEER_IPSEC_ESN_INITIAL_SEQUENCE = 0xFFFFFFFE
+MINIOS_IPV6_PEER_IPSEC_ESN_LOW_MASK = 0xFFFFFFFF
+MINIOS_IPV6_PEER_IPSEC_ESN_HIGH_SHIFT = 32
 
 
 def checksum(data):
@@ -247,7 +254,7 @@ def aes128_cbc_decrypt(key, iv, data):
     return bytes(result)
 
 
-def ipv6_ah_icv(header, ah_bytes, payload, key):
+def ipv6_ah_icv(header, ah_bytes, payload, key, esn_high=None):
     mutable = bytearray(header)
     mutable[0] = 0x60
     mutable[1] = 0
@@ -256,7 +263,10 @@ def ipv6_ah_icv(header, ah_bytes, payload, key):
     mutable[7] = 0
     zeroed_ah = bytearray(ah_bytes)
     zeroed_ah[12:] = b"\0" * (len(zeroed_ah) - 12)
-    return ipv6_hmac_sha256(key, bytes(mutable) + bytes(zeroed_ah) + payload)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
+    data = bytes(mutable) + bytes(zeroed_ah) + payload
+    if esn_high is not None:
+        data += struct.pack("!I", esn_high)
+    return ipv6_hmac_sha256(key, data)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
 
 
 class Peer:
@@ -283,7 +293,10 @@ class Peer:
         self.mld_source_block_seen = False
         self.ipsec_ah_sequence = MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE
         self.ipsec_esp_sequence = MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE
+        self.ipsec_esn_ah_sequence = MINIOS_IPV6_PEER_IPSEC_ESN_INITIAL_SEQUENCE
+        self.ipsec_esn_esp_sequence = MINIOS_IPV6_PEER_IPSEC_ESN_INITIAL_SEQUENCE
         self.inbound_ipsec = False
+        self.inbound_esn = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -406,6 +419,7 @@ class Peer:
     def _handle_ipv6(self, payload, addr, src_mac, tunnel=False):
         if not tunnel:
             self.inbound_ipsec = False
+            self.inbound_esn = False
         if len(payload) < 40:
             return
         if (payload[0] >> 4) != 6:
@@ -453,8 +467,17 @@ class Peer:
             return False
         if struct.unpack("!I", body[4:8])[0] != MINIOS_IPV6_PEER_IPSEC_AH_SPI:
             return False
+        received = body[12:12 + MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
         expected = ipv6_ah_icv(header, body[:ah_length], body[ah_length:], MINIOS_IPV6_PEER_IPSEC_AH_KEY)
-        return expected == body[12:12 + MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
+        if expected == received:
+            self.inbound_esn = False
+            return True
+        expected_esn = ipv6_ah_icv(header, body[:ah_length], body[ah_length:],
+                                   MINIOS_IPV6_PEER_IPSEC_AH_KEY, 0)
+        if expected_esn == received:
+            self.inbound_esn = True
+            return True
+        return False
 
     def _decrypt_inbound_esp(self, body):
         icv_len = MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES
@@ -464,9 +487,16 @@ class Peer:
         if struct.unpack("!I", body[:4])[0] != MINIOS_IPV6_PEER_IPSEC_ESP_SPI:
             return None
         authenticated = body[:-icv_len]
+        received = body[-icv_len:]
         expected = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, authenticated)[:icv_len]
-        if expected != body[-icv_len:]:
-            return None
+        if expected == received:
+            self.inbound_esn = False
+        else:
+            expected_esn = ipv6_hmac_sha256(
+                MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, authenticated + struct.pack("!I", 0))[:icv_len]
+            if expected_esn != received:
+                return None
+            self.inbound_esn = True
         ciphertext = body[prefix:-icv_len]
         plaintext = aes128_cbc_decrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, body[8:24], ciphertext)
         if len(plaintext) < 2:
@@ -758,6 +788,18 @@ class Peer:
                 self._send_udp6_ipsec_tunnel_ah(dst, src, dport, sport, payload, src_mac, addr)
             elif payload == MINIOS_IPV6_PEER_IPSEC_TUNNEL_ESP_ECHO_PAYLOAD:
                 self._send_udp6_ipsec_tunnel_esp(dst, src, dport, sport, payload, src_mac, addr)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_ESN_AH_PAYLOAD:
+                if self.inbound_esn:
+                    self._send_udp6_ipsec_esn_ah(dst, src, dport, sport, payload, src_mac, addr)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_ESN_ESP_PAYLOAD:
+                if self.inbound_esn:
+                    self._send_udp6_ipsec_esn_esp(dst, src, dport, sport, payload, src_mac, addr)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_ESN_REPLAY_AH_PAYLOAD:
+                if self.inbound_esn:
+                    self._send_udp6_ipsec_esn_ah(dst, src, dport, sport, payload, src_mac, addr, True)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_ESN_REPLAY_ESP_PAYLOAD:
+                if self.inbound_esn:
+                    self._send_udp6_ipsec_esn_esp(dst, src, dport, sport, payload, src_mac, addr, True)
             else:
                 self._send_udp6(dst, src, dport, sport, payload, src_mac, addr,
                                 extensions=payload == MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD)
@@ -824,6 +866,48 @@ class Peer:
         icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
         if corrupt:
             icv = icv[:-1] + bytes((icv[-1] ^ 0x5A,))
+        self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)
+        if duplicate:
+            self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)
+
+    def _next_esn_sequence(self, ah):
+        if ah:
+            sequence = self.ipsec_esn_ah_sequence
+            self.ipsec_esn_ah_sequence = (sequence + 1) & 0xFFFFFFFFFFFFFFFF
+            return sequence
+        sequence = self.ipsec_esn_esp_sequence
+        self.ipsec_esn_esp_sequence = (sequence + 1) & 0xFFFFFFFFFFFFFFFF
+        return sequence
+
+    def _send_udp6_ipsec_esn_ah(self, src, dst, sport, dport, payload, dst_mac, addr, duplicate=False):
+        udp = self._udp6_datagram(src, dst, sport, dport, payload)
+        icv_len = MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES
+        ah_length = 12 + icv_len
+        sequence = self._next_esn_sequence(True)
+        low = sequence & MINIOS_IPV6_PEER_IPSEC_ESN_LOW_MASK
+        high = sequence >> MINIOS_IPV6_PEER_IPSEC_ESN_HIGH_SHIFT
+        ah = bytearray(struct.pack("!BBHII", 17, ah_length // 4 - 2, 0, MINIOS_IPV6_PEER_IPSEC_AH_SPI, low))
+        ah.extend(b"\0" * icv_len)
+        header = struct.pack("!IHBB", 0x60000000, ah_length + len(udp), 51, 64) + src + dst
+        icv = ipv6_ah_icv(header, bytes(ah), udp, MINIOS_IPV6_PEER_IPSEC_AH_KEY, high)
+        ah[12:12 + icv_len] = icv
+        self._ipv6_send(src, dst, 51, bytes(ah) + udp, dst_mac, addr, 64)
+        if duplicate:
+            self._ipv6_send(src, dst, 51, bytes(ah) + udp, dst_mac, addr, 64)
+
+    def _send_udp6_ipsec_esn_esp(self, src, dst, sport, dport, payload, dst_mac, addr, duplicate=False):
+        udp = self._udp6_datagram(src, dst, sport, dport, payload)
+        unpadded = len(udp) + 2
+        padding = (16 - (unpadded % 16)) % 16
+        plaintext = udp + b"\0" * padding + bytes((padding, 17))
+        iv = MINIOS_IPV6_PEER_IPSEC_ESP_IV
+        ciphertext = aes128_cbc_encrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, iv, plaintext)
+        sequence = self._next_esn_sequence(False)
+        low = sequence & MINIOS_IPV6_PEER_IPSEC_ESN_LOW_MASK
+        high = sequence >> MINIOS_IPV6_PEER_IPSEC_ESN_HIGH_SHIFT
+        esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, low) + iv + ciphertext
+        icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp + struct.pack("!I", high))[
+            :MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
         self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)
         if duplicate:
             self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)

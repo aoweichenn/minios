@@ -66,6 +66,25 @@ constexpr char MINIOS_LAB_IPV6_IPSEC_TUNNEL_ESP_CONFIG[] =
     "tunnel fd000000000000000000000000001234 fd000000000000000000000000000001\n";
 constexpr char MINIOS_LAB_IPV6_IPSEC_TUNNEL_AH_PAYLOAD[] = "ipsec-tunnel-ah-echo";
 constexpr char MINIOS_LAB_IPV6_IPSEC_TUNNEL_ESP_PAYLOAD[] = "ipsec-tunnel-esp-echo";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_AH_CONFIG[] =
+    "flush\n"
+    "add ah fd000000000000000000000000001234 11223344 "
+    "3031323334353637383961626364656630313233343536373839616263646566 - 128 esn\n"
+    "add ah fd000000000000000000000000000001 11223344 "
+    "3031323334353637383961626364656630313233343536373839616263646566 - 128 esn\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_ESP_CONFIG[] =
+    "flush\n"
+    "add esp fd000000000000000000000000001234 22334455 "
+    "6162636465666768696a6b6c6d6e6f707172737475767778797a303132333435 "
+    "6d696e696f732d69707365632d6b6579 128 esn\n"
+    "add esp fd000000000000000000000000000001 22334455 "
+    "6162636465666768696a6b6c6d6e6f707172737475767778797a303132333435 "
+    "6d696e696f732d69707365632d6b6579 128 esn\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_AH_PAYLOAD[] = "ipsec-esn-ah";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_ESP_PAYLOAD[] = "ipsec-esn-esp";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_AH_PAYLOAD[] = "ipsec-esn-replay-ah";
+constexpr char MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_ESP_PAYLOAD[] = "ipsec-esn-replay-esp";
+constexpr int MINIOS_LAB_IPV6_IPSEC_ESN_STEPS = 4;
 constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD[] = "policy-probe";
 constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_PLAIN_RESPONSE[] = "policy-plain";
 constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE[] = "policy-ipsec";
@@ -860,9 +879,87 @@ int32_t extensions() {
         close(fd);
         return 32;
     }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_ESN_AH_CONFIG)) {
+        close(fd);
+        return 34;
+    }
+    if (!ipsec_state_contains("sa ah fd000000000000000000000000001234 11223344 auth_bits 128 crypt_bits 0 esn")) {
+        close(fd);
+        return 34;
+    }
+    for (int32_t step = 0; step < MINIOS_LAB_IPV6_IPSEC_ESN_STEPS; ++step) {
+        if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_ESN_AH_PAYLOAD, reply, sizeof(reply),
+                                MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+            close(fd);
+            return 35;
+        }
+        if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_ESN_AH_PAYLOAD)) ||
+            memcmp(reply, MINIOS_LAB_IPV6_IPSEC_ESN_AH_PAYLOAD, static_cast<size_t>(received)) != 0) {
+            close(fd);
+            return 35;
+        }
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_AH_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 36;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_AH_PAYLOAD)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_AH_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 36;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 36;
+    }
+    if (!ipsec_state_contains("ah_replay 2")) {
+        close(fd);
+        return 36;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_ESN_ESP_CONFIG)) {
+        close(fd);
+        return 37;
+    }
+    if (!ipsec_state_contains("sa esp fd000000000000000000000000001234 22334455 auth_bits 128 crypt_bits 128 esn")) {
+        close(fd);
+        return 37;
+    }
+    for (int32_t step = 0; step < MINIOS_LAB_IPV6_IPSEC_ESN_STEPS; ++step) {
+        if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_ESN_ESP_PAYLOAD, reply, sizeof(reply),
+                                MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+            close(fd);
+            return 38;
+        }
+        if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_ESN_ESP_PAYLOAD)) ||
+            memcmp(reply, MINIOS_LAB_IPV6_IPSEC_ESN_ESP_PAYLOAD, static_cast<size_t>(received)) != 0) {
+            close(fd);
+            return 38;
+        }
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_ESP_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 39;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_ESP_PAYLOAD)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_ESN_REPLAY_ESP_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 39;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 39;
+    }
+    if (!ipsec_state_contains("esp_replay 2")) {
+        close(fd);
+        return 39;
+    }
     if (!write_ipsec_state("flush\n")) {
         close(fd);
-        return 33;
+        return 40;
     }
     close(fd);
     return 0;

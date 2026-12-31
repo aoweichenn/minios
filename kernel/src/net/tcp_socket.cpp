@@ -1021,6 +1021,7 @@ SkBuff* duplicate_skb(const SkBuff& origin) {
     copy->ipsec_decapsulated = origin.ipsec_decapsulated;
     copy->ipsec_protocol = origin.ipsec_protocol;
     copy->ipsec_tunnel_depth = origin.ipsec_tunnel_depth;
+    copy->ipsec_esn_high = origin.ipsec_esn_high;
     return copy;
 }
 

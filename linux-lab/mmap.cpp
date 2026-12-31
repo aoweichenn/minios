@@ -17,6 +17,14 @@ constexpr size_t MINIOS_LAB_MMAP_PAGE_BYTES = 4096;
 constexpr uintptr_t MINIOS_LAB_MMAP_FIXED_BASE = 0x60000000ULL;
 constexpr uintptr_t MINIOS_LAB_MMAP_GROWSDOWN_BASE = 0x62000000ULL;
 constexpr uintptr_t MINIOS_LAB_MMAP_NONGROW_BASE = 0x63000000ULL;
+constexpr uintptr_t MINIOS_LAB_MMAP_MADVISE_BASE = 0x64000000ULL;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_NORMAL = 0;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_RANDOM = 1;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_SEQUENTIAL = 2;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_WILLNEED = 3;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_DONTNEED = 4;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_FREE = 8;
+constexpr uint64_t MINIOS_LAB_MMAP_MADV_BAD = 99;
 
 int32_t report(const char* line) {
     const auto size = strlen(line);
@@ -150,6 +158,70 @@ int32_t check_growsdown() {
     return 0;
 }
 
+int32_t check_madvise() {
+    auto* const base = static_cast<uint8_t*>(mmap(reinterpret_cast<void*>(MINIOS_LAB_MMAP_MADVISE_BASE),
+                                                  2 * MINIOS_LAB_MMAP_PAGE_BYTES, PROT_READ | PROT_WRITE,
+                                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
+    if (base != reinterpret_cast<void*>(MINIOS_LAB_MMAP_MADVISE_BASE)) {
+        return 1;
+    }
+    memset(base, 0x5a, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+    if (madvise(base, MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_MADV_DONTNEED) != 0) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 2;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_MMAP_PAGE_BYTES; ++i) {
+        if (base[i] != 0) {
+            munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+            return 3;
+        }
+    }
+    if (base[MINIOS_LAB_MMAP_PAGE_BYTES] != 0x5a) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 4;
+    }
+    if (madvise(base + MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_MADV_FREE) != 0) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 5;
+    }
+    if (base[MINIOS_LAB_MMAP_PAGE_BYTES] != 0x5a) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 6;
+    }
+    const uint64_t benign[] = {MINIOS_LAB_MMAP_MADV_NORMAL, MINIOS_LAB_MMAP_MADV_RANDOM,
+                               MINIOS_LAB_MMAP_MADV_SEQUENTIAL, MINIOS_LAB_MMAP_MADV_WILLNEED};
+    for (const auto advice : benign) {
+        if (madvise(base, MINIOS_LAB_MMAP_PAGE_BYTES, static_cast<int32_t>(advice)) != 0) {
+            munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+            return 7;
+        }
+    }
+    errno = 0;
+    if (madvise(base + 1, MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_MADV_DONTNEED) != -1 || errno != EINVAL) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 8;
+    }
+    errno = 0;
+    if (madvise(base, MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_MADV_BAD) != -1 || errno != EINVAL) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 9;
+    }
+    if (madvise(base, 0, MINIOS_LAB_MMAP_MADV_DONTNEED) != 0) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 10;
+    }
+    errno = 0;
+    if (madvise(base - MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_PAGE_BYTES, MINIOS_LAB_MMAP_MADV_DONTNEED) != -1 ||
+        errno != ENOMEM) {
+        munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES);
+        return 11;
+    }
+    if (munmap(base, 2 * MINIOS_LAB_MMAP_PAGE_BYTES) != 0) {
+        return 12;
+    }
+    return 0;
+}
+
 int32_t check_file() {
     constexpr char MINIOS_LAB_MMAP_FILE_PATH[] = "/tmp/abi/mmap-file";
     auto fd = open(MINIOS_LAB_MMAP_FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -233,6 +305,10 @@ int32_t run(int32_t argc, char** argv) {
     const auto growsdown = check_growsdown();
     if (growsdown) {
         return 60 + growsdown;
+    }
+    const auto madvise_result = check_madvise();
+    if (madvise_result) {
+        return 80 + madvise_result;
     }
     const auto file = check_file();
     if (file) {

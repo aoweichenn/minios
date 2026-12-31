@@ -3852,6 +3852,7 @@ FileError move_mount(const char* source, const char* target, u64 flags) {
 }
 
 constexpr char MINIOS_FS_MOUNT_TMPFS_TYPE[] = "tmpfs";
+constexpr char MINIOS_FS_MOUNT_RAMFS_TYPE[] = "ramfs";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_TYPE[] = "overlay";
 constexpr char MINIOS_FS_MOUNT_CGROUP2_TYPE[] = "cgroup2";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY[] = "lowerdir";
@@ -3868,9 +3869,11 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     }
     if (fs_type && fs_type[0]) {
         if (strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0) {
-            if (strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
-                if (strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) != 0) {
-                    return MINIOS_FS_ERROR_INVALID_CODE;
+            if (strcmp(fs_type, MINIOS_FS_MOUNT_RAMFS_TYPE) != 0) {
+                if (strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
+                    if (strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) != 0) {
+                        return MINIOS_FS_ERROR_INVALID_CODE;
+                    }
                 }
             }
         }
@@ -4240,15 +4243,108 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     return true;
 }
 
+bool tmpfs_option_key(const char* token, usize length, const char* key) {
+    return strlen(key) == length && strncmp(token, key, length) == 0;
+}
+
+bool parse_unsigned_token(const char* text, usize length, u32 base, u32 maximum, u32& out) {
+    if (!text || !length) {
+        return false;
+    }
+    u64 value = 0;
+    for (usize i = 0; i < length; ++i) {
+        const char ch = text[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const auto digit = static_cast<u32>(ch - '0');
+        if (digit >= base) {
+            return false;
+        }
+        value = value * base + digit;
+        if (value > maximum) {
+            return false;
+        }
+    }
+    out = static_cast<u32>(value);
+    return true;
+}
+
+bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool allow_uid_gid) {
+    if (!data || !data[0]) {
+        return true;
+    }
+    const char* cursor = data;
+    while (*cursor) {
+        const char* end = cursor;
+        while (*end && *end != ',') {
+            ++end;
+        }
+        const char* equals = cursor;
+        while (equals < end && *equals != '=') {
+            ++equals;
+        }
+        if (equals == end || equals == cursor) {
+            return false;
+        }
+        const auto key_length = static_cast<usize>(equals - cursor);
+        const auto value = equals + 1;
+        const auto value_length = static_cast<usize>(end - value);
+        if (tmpfs_option_key(cursor, key_length, "mode")) {
+            u32 mode = 0;
+            if (!parse_unsigned_token(value, value_length, 8, 07777U, mode)) {
+                return false;
+            }
+            config.mode = mode;
+        } else if (tmpfs_option_key(cursor, key_length, "uid")) {
+            if (!allow_uid_gid) {
+                return false;
+            }
+            u32 uid = 0;
+            if (!parse_unsigned_token(value, value_length, 10, UINT32_MAX, uid)) {
+                return false;
+            }
+            config.uid = uid;
+            config.has_uid = true;
+        } else if (tmpfs_option_key(cursor, key_length, "gid")) {
+            if (!allow_uid_gid) {
+                return false;
+            }
+            u32 gid = 0;
+            if (!parse_unsigned_token(value, value_length, 10, UINT32_MAX, gid)) {
+                return false;
+            }
+            config.gid = gid;
+            config.has_gid = true;
+        } else {
+            return false;
+        }
+        cursor = end;
+        if (*cursor == ',') {
+            ++cursor;
+            if (!*cursor) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, const char* data) {
     using enum FileError;
-    (void)data;
     const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
     const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
     if ((flags & ~allowed) != 0) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (!fs_type || strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0) {
+    TmpfsMountConfig config{};
+    const auto is_tmpfs = fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) == 0;
+    const auto is_ramfs = fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_RAMFS_TYPE) == 0;
+    if (!is_tmpfs && !is_ramfs) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    config.fs_type = is_ramfs ? MINIOS_FS_MOUNT_RAMFS_TYPE : MINIOS_FS_MOUNT_TMPFS_TYPE;
+    if (!parse_tmpfs_mount_options(data, config, is_tmpfs)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     PathWrite paths;
@@ -4260,7 +4356,7 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     }
     auto* const current_task = sched::current();
     auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
-    auto* const sb = create_tmpfs(owner);
+    auto* const sb = create_tmpfs(owner, &config);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }

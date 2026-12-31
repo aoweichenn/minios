@@ -689,21 +689,35 @@ abi::PublishResult replace_contents(File* source, File* destination, bool append
     return target->iops->replace(target, stage.get());
 }
 
-Superblock* create_tmpfs(proc::userns::UserNamespace* owner) {
+Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountConfig* config) {
     lib::ScopedOwner<Superblock> sb(new Superblock());
     lib::ScopedOwner<Dentry> root_d(new Dentry());
     if (!sb || !root_d) {
         return nullptr;
     }
-    memcpy(sb->fs_type, "tmpfs", sizeof("tmpfs"));
+    const auto* const fs_type = config && config->fs_type ? config->fs_type : "tmpfs";
+    const auto fs_type_bytes = strlen(fs_type) + 1;
+    if (fs_type_bytes > sizeof(sb->fs_type)) {
+        return nullptr;
+    }
+    memcpy(sb->fs_type, fs_type, fs_type_bytes);
     sb->mount_release = true;
     auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     if (!root_ino) {
         return nullptr;
     }
+    if (config) {
+        root_ino->mode = config->mode & MINIOS_FS_PERMISSION_MODE_MASK;
+    }
     const auto* const task = sched::current();
-    if (task && task->process) {
+    if (config && config->has_uid) {
+        root_ino->uid = config->uid;
+    } else if (task && task->process) {
         root_ino->uid = task->process->fsuid;
+    }
+    if (config && config->has_gid) {
+        root_ino->gid = config->gid;
+    } else if (task && task->process) {
         root_ino->gid = task->process->fsgid;
     }
     if (owner) {

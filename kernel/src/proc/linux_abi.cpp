@@ -288,6 +288,13 @@ constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME = 7;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME_ALARM = 9;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr u64 MINIOS_PROC_LINUX_MSYNC_NUMBER = 227;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_NUMBER = 233;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_NORMAL = 0;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_RANDOM = 1;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_SEQUENTIAL = 2;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_WILLNEED = 3;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_DONTNEED = 4;
+constexpr u64 MINIOS_PROC_LINUX_MADVISE_FREE = 8;
 constexpr u64 MINIOS_PROC_LINUX_MAP_SHARED_FLAG = 0x01;
 constexpr u64 MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG = 0x02;
 constexpr u64 MINIOS_PROC_LINUX_MAP_TYPE_MASK = 0x0f;
@@ -3497,6 +3504,48 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     return static_cast<i64>(mapped);
 }
 
+bool valid_madvise_advice(u64 advice) {
+    constexpr u64 MINIOS_PROC_LINUX_MADVISE_SUPPORTED[] = {
+        MINIOS_PROC_LINUX_MADVISE_NORMAL,   MINIOS_PROC_LINUX_MADVISE_RANDOM,   MINIOS_PROC_LINUX_MADVISE_SEQUENTIAL,
+        MINIOS_PROC_LINUX_MADVISE_WILLNEED, MINIOS_PROC_LINUX_MADVISE_DONTNEED, MINIOS_PROC_LINUX_MADVISE_FREE,
+    };
+    for (const auto supported : MINIOS_PROC_LINUX_MADVISE_SUPPORTED) {
+        if (advice == supported) {
+            return true;
+        }
+    }
+    return false;
+}
+
+i64 madvise_call(sched::Task& task, u64 address, u64 length_in, u64 advice) {
+    if (!valid_madvise_advice(advice)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto page = static_cast<u64>(mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    if (address % page != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (length_in > UINT64_MAX - (page - 1)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto length = (length_in + page - 1) & ~(page - 1);
+    if (length_in && !length) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (address > UINT64_MAX - length) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!length) {
+        return 0;
+    }
+    if (advice == MINIOS_PROC_LINUX_MADVISE_DONTNEED) {
+        const auto dropped =
+            mm::mm_madvise_dontneed(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length));
+        return dropped ? 0 : MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    return 0;
+}
+
 i64 mprotect_call(sched::Task& task, u64 address, u64 length, u64 prot) {
     if (!length || prot & ~MINIOS_PROC_LINUX_PROTECTION_MASK) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -4764,6 +4813,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_MUNMAP_NUMBER: {
             return munmap_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_MADVISE_NUMBER: {
+            return madvise_call(*task, a, b, c);
         }
         case MINIOS_PROC_LINUX_MPROTECT_NUMBER: {
             return mprotect_call(*task, a, b, c);

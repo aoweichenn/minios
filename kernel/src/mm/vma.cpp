@@ -958,6 +958,39 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
     return erase_locked(mm, start, align_up_page(start + length));
 }
 
+bool mm_madvise_dontneed(MmStruct* mm, vaddr_t start, usize length) {
+    if (!mm) {
+        return false;
+    }
+    if (!length) {
+        return true;
+    }
+    if (start < MINIOS_MM_USER_SPACE_START || start >= MINIOS_MM_USER_SPACE_END) {
+        return false;
+    }
+    if (length > MINIOS_MM_USER_SPACE_END - start) {
+        return false;
+    }
+    const auto end = align_up_page(start + length);
+    sync::IrqLockGuard guard(mm->lock);
+    auto covered = start;
+    for (auto* cur = mm->vmas.next; cur != &mm->vmas && covered < end; cur = cur->next) {
+        const auto* const area = area_of(cur);
+        if (area->end <= covered) {
+            continue;
+        }
+        if (area->start > covered) {
+            return false;
+        }
+        covered = area->end > covered ? area->end : covered;
+    }
+    if (covered < end) {
+        return false;
+    }
+    unmap_range_locked(mm, start, end);
+    return true;
+}
+
 bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length) {
     if (!mm || !valid_range(start, length)) {
         return true;

@@ -667,7 +667,15 @@ usize list_mounts(char* buf, usize cap);
 usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed);
 
 // Built-in filesystem factories
-Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr);
+struct TmpfsMountConfig {
+    const char* fs_type = "tmpfs";
+    u32 mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
+    u32 uid = 0;
+    u32 gid = 0;
+    bool has_uid = false;
+    bool has_gid = false;
+};
+Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr, const TmpfsMountConfig* config = nullptr);
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。
 constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
 // 最后一个挂载命名空间持有者关闭文件后调用。回收全部私有名字、缓存和文件数据。

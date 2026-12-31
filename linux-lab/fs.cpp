@@ -11924,6 +11924,15 @@ constexpr char MINIOS_LAB_FS_STACK_LAYER1[] = "stack-layer1";
 constexpr char MINIOS_LAB_FS_STACK_LAYER2[] = "stack-layer2";
 constexpr char MINIOS_LAB_FS_STACK_LAYER3[] = "stack-layer3";
 constexpr uint32_t MINIOS_LAB_FS_STACK_RETURN_BASE = 240;
+constexpr uint32_t MINIOS_LAB_FS_FSTYPE_RETURN_BASE = 280;
+constexpr char MINIOS_LAB_FS_RAMFS_POINT[] = "/tmp/abi/fs-ramfs";
+constexpr char MINIOS_LAB_FS_RAMFS_FILE[] = "/tmp/abi/fs-ramfs/file";
+constexpr char MINIOS_LAB_FS_RAMFS_TEXT[] = "ramfs-data";
+constexpr char MINIOS_LAB_FS_OPTIONS_POINT[] = "/tmp/abi/fs-options";
+constexpr char MINIOS_LAB_FS_OPTIONS_FILE[] = "/tmp/abi/fs-options/file";
+constexpr uint32_t MINIOS_LAB_FS_OPTIONS_MODE = 0700;
+constexpr uint32_t MINIOS_LAB_FS_OPTIONS_UID = 1234;
+constexpr uint32_t MINIOS_LAB_FS_OPTIONS_GID = 5678;
 constexpr char MINIOS_LAB_FS_BIND_SOURCE[] = "/tmp/abi/fs-mount-point/bind-src";
 constexpr char MINIOS_LAB_FS_BIND_SOURCE_FILE[] = "/tmp/abi/fs-mount-point/bind-src/value";
 constexpr char MINIOS_LAB_FS_BIND_TARGET[] = "/tmp/abi/fs-bind-target";
@@ -15087,6 +15096,133 @@ int32_t mount_stacked_check() {
     return 0;
 }
 
+int32_t mount_fstype_options_check() {
+    if (!directory_has_entry("/proc", "filesystems")) {
+        return 1;
+    }
+    char filesystems[512]{};
+    size_t filesystems_length = 0;
+    if (!read_status_text("/proc/filesystems", filesystems, sizeof(filesystems), filesystems_length) ||
+        strstr(filesystems, "ramfs") == nullptr) {
+        return 2;
+    }
+    (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+    (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+    if (mkdir(MINIOS_LAB_FS_RAMFS_POINT, 0755) != 0) {
+        return 3;
+    }
+    if (mkdir(MINIOS_LAB_FS_OPTIONS_POINT, 0755) != 0) {
+        return 3;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_RAMFS_POINT, "ramfs", 0, "mode=0700") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 4;
+    }
+    struct stat ramfs_info{};
+    const auto ramfs_stat = stat(MINIOS_LAB_FS_RAMFS_POINT, &ramfs_info) == 0;
+    if (!ramfs_stat || (ramfs_info.st_mode & 07777) != MINIOS_LAB_FS_OPTIONS_MODE) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 5;
+    }
+    const auto ramfs_fd = open(MINIOS_LAB_FS_RAMFS_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (ramfs_fd < 0 || !write_text(ramfs_fd, MINIOS_LAB_FS_RAMFS_TEXT)) {
+        if (ramfs_fd >= 0) {
+            close(ramfs_fd);
+        }
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 6;
+    }
+    close(ramfs_fd);
+    const auto ramfs_read = open(MINIOS_LAB_FS_RAMFS_FILE, O_RDONLY);
+    if (ramfs_read < 0 || !read_text(ramfs_read, MINIOS_LAB_FS_RAMFS_TEXT)) {
+        if (ramfs_read >= 0) {
+            close(ramfs_read);
+        }
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 7;
+    }
+    close(ramfs_read);
+    char mounts[4096]{};
+    size_t mounts_length = 0;
+    if (!read_status_text("/proc/self/mounts", mounts, sizeof(mounts), mounts_length) ||
+        strstr(mounts, "ramfs") == nullptr) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 8;
+    }
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_RAMFS_POINT, nullptr, MS_REMOUNT | MS_RDONLY, nullptr) != 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 9;
+    }
+    if (open(MINIOS_LAB_FS_RAMFS_FILE, O_WRONLY) != -1 || errno != EROFS) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 10;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_RAMFS_POINT, 0) != 0) {
+        (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 11;
+    }
+    (void)rmdir(MINIOS_LAB_FS_RAMFS_POINT);
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_OPTIONS_POINT, "tmpfs", 0, "mode=0700,uid=1234,gid=5678") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 12;
+    }
+    struct stat options_info{};
+    if (stat(MINIOS_LAB_FS_OPTIONS_POINT, &options_info) != 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 13;
+    }
+    if ((options_info.st_mode & 07777) != MINIOS_LAB_FS_OPTIONS_MODE) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 14;
+    }
+    if (options_info.st_uid != MINIOS_LAB_FS_OPTIONS_UID || options_info.st_gid != MINIOS_LAB_FS_OPTIONS_GID) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 14;
+    }
+    const auto options_fd = open(MINIOS_LAB_FS_OPTIONS_FILE, O_CREAT | O_RDWR | O_TRUNC, 0640);
+    if (options_fd < 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 15;
+    }
+    close(options_fd);
+    struct stat file_info{};
+    const auto file_stat = stat(MINIOS_LAB_FS_OPTIONS_FILE, &file_info) == 0;
+    if (!file_stat || file_info.st_uid != static_cast<uint32_t>(getuid())) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 16;
+    }
+    if (file_info.st_gid != static_cast<uint32_t>(getgid())) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 16;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OPTIONS_POINT, 0) != 0) {
+        (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+        return 17;
+    }
+    (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+    return 0;
+}
+
 int32_t mount_filesystem_child() {
     char root_ns[64]{};
     if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
@@ -15198,6 +15334,10 @@ int32_t mount_filesystem_child() {
     const auto stacked_result = mount_stacked_check();
     if (stacked_result) {
         return MINIOS_LAB_FS_STACK_RETURN_BASE + stacked_result;
+    }
+    const auto fstype_result = mount_fstype_options_check();
+    if (fstype_result) {
+        return MINIOS_LAB_FS_FSTYPE_RETURN_BASE + fstype_result;
     }
     const auto grandchild = fork();
     if (grandchild < 0) {

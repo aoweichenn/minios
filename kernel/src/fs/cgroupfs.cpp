@@ -470,12 +470,7 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 total_ticks = 0;
     u64 periods = 0;
     u64 throttles = 0;
-    {
-        sync::IrqLockGuard guard(group->lock);
-        total_ticks = group->cpu_total_ticks;
-        periods = group->cpu_periods;
-        throttles = group->cpu_throttles;
-    }
+    proc::container::cgroup_cpu_stats(group, total_ticks, periods, throttles);
     const auto usage_usec = total_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US;
     const auto throttled_usec = throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US;
     out.append_text("usage_usec ");

@@ -17714,6 +17714,13 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/par
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT_LOCAL[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat.local";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT_LOCAL[] = "/tmp/abi/cgroup-mount/cpu.stat.local";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_GROUP[] = "/tmp/abi/cgroup-mount/cpustat";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_GROUP_SUBTREE[] = "/tmp/abi/cgroup-mount/cpustat/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_GROUP_STAT[] = "/tmp/abi/cgroup-mount/cpustat/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_CHILD[] = "/tmp/abi/cgroup-mount/cpustat/child";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_CHILD_PROCS[] = "/tmp/abi/cgroup-mount/cpustat/child/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_CHILD_STAT[] = "/tmp/abi/cgroup-mount/cpustat/child/cpu.stat";
+constexpr uint64_t MINIOS_LAB_FS_CGROUP_CPU_BUSY_MS = 60;
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT[] = "/tmp/abi/cgroup-mount/parent/child/memory.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_CURRENT[] =
     "/tmp/abi/cgroup-mount/parent/child/memory.swap.current";
@@ -25612,6 +25619,30 @@ bool cgroup_read_u64_path(const char* path, uint64_t& value) {
     return parse_u64_token(text, length, value);
 }
 
+bool cgroup_read_stat_field(const char* path, const char* key, uint64_t& value) {
+    char text[512]{};
+    size_t length = 0;
+    if (!read_file_text(path, text, sizeof(text), length) || !length) {
+        return false;
+    }
+    const auto key_length = strlen(key);
+    size_t offset = 0;
+    while (offset < length) {
+        size_t line_end = offset;
+        while (line_end < length && text[line_end] != '\n') {
+            ++line_end;
+        }
+        const auto line_length = line_end - offset;
+        if (line_length > key_length) {
+            if (memcmp(text + offset, key, key_length) == 0 && text[offset + key_length] == ' ') {
+                return parse_u64_token(text + offset + key_length + 1, line_length - key_length - 1, value);
+            }
+        }
+        offset = line_end + (line_end < length ? 1 : 0);
+    }
+    return false;
+}
+
 bool cgroup_read_u64_fd(int fd, uint64_t& value) {
     if (lseek(fd, 0, SEEK_SET) != 0) {
         return false;
@@ -26491,6 +26522,96 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT_LOCAL, "throttled_usec ")) {
         return 69;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_CPU_GROUP, 0755) != 0) {
+        return 70;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_CPU_CHILD, 0755) != 0) {
+        return 70;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CPU_GROUP_SUBTREE, "+cpu\n")) {
+        return 70;
+    }
+    int32_t cpu_go_pipe[2]{};
+    if (pipe(cpu_go_pipe) != 0) {
+        return 70;
+    }
+    const auto cpu_helper = fork();
+    if (cpu_helper < 0) {
+        close(cpu_go_pipe[0]);
+        close(cpu_go_pipe[1]);
+        return 70;
+    }
+    if (!cpu_helper) {
+        close(cpu_go_pipe[1]);
+        char go = 0;
+        if (read(cpu_go_pipe[0], &go, 1) != 1) {
+            _exit(1);
+        }
+        close(cpu_go_pipe[0]);
+        struct timespec start{};
+        if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+            _exit(2);
+        }
+        volatile uint64_t sink = 0;
+        for (;;) {
+            for (uint64_t index = 0; index < 1000; ++index) {
+                sink += index;
+            }
+            struct timespec now{};
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                _exit(3);
+            }
+            const auto elapsed_ms = static_cast<uint64_t>(now.tv_sec - start.tv_sec) * 1000 +
+                                    static_cast<uint64_t>(now.tv_nsec - start.tv_nsec) / 1000000;
+            if (elapsed_ms >= MINIOS_LAB_FS_CGROUP_CPU_BUSY_MS) {
+                break;
+            }
+        }
+        _exit(sink ? 0 : 4);
+    }
+    close(cpu_go_pipe[0]);
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_CPU_CHILD_PROCS, static_cast<uint32_t>(cpu_helper))) {
+        kill(cpu_helper, SIGKILL);
+        close(cpu_go_pipe[1]);
+        int32_t status = 0;
+        (void)waitpid(cpu_helper, &status, 0);
+        return 70;
+    }
+    if (!pipe_write_byte(cpu_go_pipe[1])) {
+        kill(cpu_helper, SIGKILL);
+        close(cpu_go_pipe[1]);
+        int32_t status = 0;
+        (void)waitpid(cpu_helper, &status, 0);
+        return 71;
+    }
+    close(cpu_go_pipe[1]);
+    int32_t cpu_status = 0;
+    if (waitpid(cpu_helper, &cpu_status, 0) != cpu_helper) {
+        return 72;
+    }
+    if (!WIFEXITED(cpu_status)) {
+        return 72;
+    }
+    if (WEXITSTATUS(cpu_status) != 0) {
+        return 72;
+    }
+    uint64_t child_cpu_usage = 0;
+    uint64_t parent_cpu_usage = 0;
+    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_CHILD_STAT, "usage_usec", child_cpu_usage)) {
+        return 73;
+    }
+    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_GROUP_STAT, "usage_usec", parent_cpu_usage)) {
+        return 73;
+    }
+    if (!child_cpu_usage || parent_cpu_usage < child_cpu_usage) {
+        return 74;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_CPU_CHILD) != 0) {
+        return 75;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_CPU_GROUP) != 0) {
+        return 75;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "anon ")) {
         return 122;

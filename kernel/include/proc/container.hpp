@@ -246,6 +246,8 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
 usize cgroup_descendant_count(Cgroup* group);
+// 汇总 group 及其全部后代的 CPU 累计 ticks、周期数与限流次数；任意组件溢出时饱和到 UINT64_MAX。
+void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles);
 void cgroup_set_freeze(Cgroup* group, bool frozen);
 void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);

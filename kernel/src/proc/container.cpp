@@ -1153,6 +1153,39 @@ usize cgroup_descendant_count(Cgroup* group) {
     return count_cgroup_descendants_locked(group);
 }
 
+namespace {
+u64 saturating_add_u64(u64 left, u64 right) {
+    if (right > UINT64_MAX - left) {
+        return UINT64_MAX;
+    }
+    return left + right;
+}
+
+void accumulate_cgroup_cpu_locked(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles) {
+    {
+        sync::IrqLockGuard guard(group->lock);
+        total_ticks = saturating_add_u64(total_ticks, group->cpu_total_ticks);
+        periods = saturating_add_u64(periods, group->cpu_periods);
+        throttles = saturating_add_u64(throttles, group->cpu_throttles);
+    }
+    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        accumulate_cgroup_cpu_locked(child, total_ticks, periods, throttles);
+    }
+}
+}  // namespace
+
+void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles) {
+    total_ticks = 0;
+    periods = 0;
+    throttles = 0;
+    if (!group) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    accumulate_cgroup_cpu_locked(group, total_ticks, periods, throttles);
+}
+
 void cgroup_set_freeze(Cgroup* group, bool frozen) {
     if (!group || group == &g_root_cgroup) {
         return;

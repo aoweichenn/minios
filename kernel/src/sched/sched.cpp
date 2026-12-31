@@ -896,7 +896,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
-    proc::container::inherit(*task, current());
+    (void)proc::container::inherit(*task, current());
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
@@ -996,7 +996,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
-    proc::container::inherit(*task, current());
+    (void)proc::container::inherit(*task, current());
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
@@ -1007,7 +1007,8 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     return task;
 }
 
-static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread) {
+static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread,
+                                proc::Cgroup* target_cgroup = nullptr) {
     auto* const parent = current();
     if (!parent || !parent->mm) {
         return nullptr;
@@ -1092,6 +1093,16 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
         return nullptr;
     }
     child->kstack_top = arch::direct_address(child->kstack_base) + MINIOS_SCHED_STACK_SIZE_BYTES;
+    if (!proc::container::inherit(*child, parent, target_cgroup, true)) {
+        if (!thread) {
+            delete child->process;
+            delete child->fd_table;
+            mm::mm_destroy(child->mm);
+        }
+        mm::buddy::free_pages(child->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+        delete child;
+        return nullptr;
+    }
 
     // Duplicate parent's TrapFrame; fork() returns 0 in child (a0 = regs[10] =
     // 0)
@@ -1109,7 +1120,6 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     fs::file_get(child->command_output);
     child->inherited_output = child->command_output != nullptr;
     child->signals = signals.release();
-    proc::container::inherit(*child, parent);
     {
         sync::IrqLockGuard guard(proc::seccomp::state_lock());
         child->seccomp.mode = parent->seccomp.mode;
@@ -1338,12 +1348,9 @@ void dispatch_fork_ptrace_events(Task& parent, arch::trap::TrapFrame* parent_tf,
 u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
                       const PidRequest* requested_pids, u32 ptrace_event, ForkOptions options) {
     auto* const parent_task = current();
-    auto* const child = prepare_user_child(parent_tf, false);
+    auto* const child = prepare_user_child(parent_tf, false, cgroup);
     if (!child) {
         return 0;
-    }
-    if (cgroup) {
-        proc::container::assign_task_cgroup(*child, cgroup);
     }
     apply_requested_pids(*child, requested_pids);
     proc::userns::UserNamespace* namespace_created = nullptr;
@@ -1385,12 +1392,9 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
                                       proc::Cgroup* cgroup, const PidRequest* requested_pids, u32 ptrace_event,
                                       ForkOptions options) {
     auto* const parent_task = current();
-    auto* const child = prepare_user_child(parent_tf, false);
+    auto* const child = prepare_user_child(parent_tf, false, cgroup);
     if (!child) {
         return 0;
-    }
-    if (cgroup) {
-        proc::container::assign_task_cgroup(*child, cgroup);
     }
     const auto new_pid_namespace = namespaces.pid_ns != nullptr;
     proc::container::attach_child_namespaces(*child, namespaces);
@@ -1421,7 +1425,7 @@ i64 spawn_user_thread(arch::trap::TrapFrame& frame, const ThreadStart& start) {
     constexpr i64 MINIOS_SCHED_THREAD_RETRY_ERROR = -11;
     constexpr i64 MINIOS_SCHED_THREAD_FAULT_ERROR = -14;
     auto* const parent_task = current();
-    auto* const child = prepare_user_child(&frame, true);
+    auto* const child = prepare_user_child(&frame, true, nullptr);
     if (!child) {
         return MINIOS_SCHED_THREAD_RETRY_ERROR;
     }

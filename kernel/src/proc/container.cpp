@@ -180,6 +180,12 @@ void init() {
     g_root_cgroup.cpu_periods = 0;
     g_root_cgroup.cpu_throttles = 0;
     g_root_cgroup.period_start = 0;
+    g_root_cgroup.pids_max_set = false;
+    g_root_cgroup.pids_max = 0;
+    g_root_cgroup.pids_current = 0;
+    g_root_cgroup.pids_peak = 0;
+    g_root_cgroup.pids_events = 0;
+    g_root_cgroup.pids_events_local = 0;
     g_root_cgroup.nr_tasks = 0;
     strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
     g_root_pid_ns.parent = nullptr;
@@ -864,6 +870,96 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     cg->cpu_quota_ticks = cpu_quota_ticks;
     return cg;
 }
+
+void update_pids_peak_locked(Cgroup& group) {
+    if (group.pids_current > group.pids_peak) {
+        group.pids_peak = group.pids_current;
+    }
+}
+
+void pids_charge_hierarchy(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        ++cursor->pids_current;
+        update_pids_peak_locked(*cursor);
+    }
+}
+
+void pids_uncharge_hierarchy(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        if (cursor->pids_current) {
+            --cursor->pids_current;
+        }
+    }
+}
+
+bool pids_try_charge_hierarchy(Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return true;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    Cgroup* over_limit = nullptr;
+    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        if (cursor->pids_max_set && cursor->pids_current >= cursor->pids_max) {
+            over_limit = cursor;
+            break;
+        }
+    }
+    if (over_limit) {
+        for (auto* cursor = over_limit; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+            sync::IrqLockGuard guard(cursor->lock);
+            ++cursor->pids_events;
+            if (cursor == over_limit) {
+                ++cursor->pids_events_local;
+            }
+        }
+        return false;
+    }
+    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        ++cursor->pids_current;
+        update_pids_peak_locked(*cursor);
+    }
+    return true;
+}
+
+void pids_transfer(Cgroup* from, Cgroup* to) {
+    if (from == &g_root_cgroup) {
+        from = nullptr;
+    }
+    if (to == &g_root_cgroup) {
+        to = nullptr;
+    }
+    if (from == to) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (from) {
+        for (auto* cursor = from; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+            sync::IrqLockGuard guard(cursor->lock);
+            if (cursor->pids_current) {
+                --cursor->pids_current;
+            }
+        }
+    }
+    if (to) {
+        for (auto* cursor = to; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+            sync::IrqLockGuard guard(cursor->lock);
+            ++cursor->pids_current;
+            update_pids_peak_locked(*cursor);
+        }
+    }
+}
 }  // namespace
 
 u32 cgroup_available_controllers(const Cgroup* group) {
@@ -1153,7 +1249,7 @@ void put_mnt_ns(MountNamespace* ns) {
 }
 
 namespace {
-void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group) {
+void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group, bool charge_pids = true) {
     if (mount) {
         get_mnt_ns(mount);
         task.mnt_ns = mount;
@@ -1162,8 +1258,13 @@ void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group) {
         group->refs.fetch_add(1);
         task.cgroup = group;
         task.allocation_group = group;
-        sync::IrqLockGuard guard(group->lock);
-        ++group->nr_tasks;
+        {
+            sync::IrqLockGuard guard(group->lock);
+            ++group->nr_tasks;
+        }
+        if (charge_pids) {
+            pids_charge_hierarchy(group);
+        }
     }
 }
 
@@ -1223,9 +1324,22 @@ void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup&
     attach_shared(task, &mount, &group);
 }
 
-void inherit(sched::Task& child, const sched::Task* parent) {
+bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool enforce_pids_limit) {
     if (!parent) {
-        return;
+        return true;
+    }
+    Cgroup* group = target ? target : parent->cgroup;
+    if (group == &g_root_cgroup) {
+        group = nullptr;
+    }
+    if (group) {
+        if (enforce_pids_limit) {
+            if (!pids_try_charge_hierarchy(group)) {
+                return false;
+            }
+        } else {
+            pids_charge_hierarchy(group);
+        }
     }
     PidNamespace* pending = nullptr;
     if (!child.leader && parent->process) {
@@ -1242,7 +1356,7 @@ void inherit(sched::Task& child, const sched::Task* parent) {
     } else {
         child.ns_ppid = 0;
     }
-    attach_shared(child, parent->mnt_ns, parent->cgroup);
+    attach_shared(child, parent->mnt_ns, group, false);
     if (parent->uts_ns) {
         get_uts_ns(parent->uts_ns);
         child.uts_ns = parent->uts_ns;
@@ -1276,6 +1390,7 @@ void inherit(sched::Task& child, const sched::Task* parent) {
             seal_time_namespace(child_time);
         }
     }
+    return true;
 }
 
 void release_clone_namespaces(CloneNamespaces& namespaces) {
@@ -1395,11 +1510,13 @@ void detach(sched::Task& task) {
         task.cgroup_ns = nullptr;
     }
     if (task.cgroup) {
+        auto* const previous = task.cgroup;
         {
-            sync::IrqLockGuard guard(task.cgroup->lock);
-            --task.cgroup->nr_tasks;
+            sync::IrqLockGuard guard(previous->lock);
+            --previous->nr_tasks;
         }
-        destroy_cgroup(task.cgroup);
+        pids_uncharge_hierarchy(previous);
+        destroy_cgroup(previous);
         task.cgroup = nullptr;
     }
     task.allocation_group = nullptr;
@@ -1522,20 +1639,22 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target) {
         ++target->nr_tasks;
     }
     if (task.cgroup) {
+        auto* const previous = task.cgroup;
         {
-            sync::IrqLockGuard guard(task.cgroup->lock);
-            if (task.cgroup->nr_tasks) {
-                --task.cgroup->nr_tasks;
+            sync::IrqLockGuard guard(previous->lock);
+            if (previous->nr_tasks) {
+                --previous->nr_tasks;
             }
         }
-        auto* const previous = task.cgroup;
         task.cgroup = target == &g_root_cgroup ? nullptr : target;
         task.allocation_group = task.cgroup;
+        pids_transfer(previous, target);
         destroy_cgroup(previous);
         return;
     }
     task.cgroup = target == &g_root_cgroup ? nullptr : target;
     task.allocation_group = task.cgroup;
+    pids_transfer(&g_root_cgroup, target);
 }
 
 struct CgroupMoveApply {

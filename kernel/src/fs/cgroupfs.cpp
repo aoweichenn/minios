@@ -26,12 +26,18 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND = 9,
     MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND = 10,
     MINIOS_FS_CGROUPFS_CPU_STAT_KIND = 11,
+    MINIOS_FS_CGROUPFS_PIDS_MAX_KIND = 12,
+    MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND = 13,
+    MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND = 14,
+    MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND = 15,
+    MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND = 16,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
 constexpr usize MINIOS_FS_CGROUPFS_PID_LIMIT = 128;
 constexpr usize MINIOS_FS_CGROUPFS_CPU_TICK_US = 10000;
 constexpr u64 MINIOS_FS_CGROUPFS_BYTES_PER_PAGE = 4096;
+constexpr u64 MINIOS_FS_CGROUPFS_PIDS_MAX_LIMIT = 4'194'305ULL;
 
 lib::Atomic<u64> g_cgroupfs_next_ino{1};
 
@@ -140,6 +146,26 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND;
         return true;
     }
+    if (strcmp(name, "pids.max") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND;
+        return true;
+    }
+    if (strcmp(name, "pids.current") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND;
+        return true;
+    }
+    if (strcmp(name, "pids.peak") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND;
+        return true;
+    }
+    if (strcmp(name, "pids.events") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND;
+        return true;
+    }
+    if (strcmp(name, "pids.events.local") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
+        return true;
+    }
     return false;
 }
 
@@ -157,6 +183,29 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
             return true;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
+bool cgroup_kind_is_pids(CgroupFileKind kind) {
+    switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
+            return true;
+        }
         default: {
             return false;
         }
@@ -164,6 +213,9 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
 }
 
 bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
+    if (group == proc::container::root_cgroup() && cgroup_kind_is_pids(kind)) {
+        return false;
+    }
     u32 bit = 0;
     if (!cgroup_kind_controller_bit(kind, bit)) {
         return true;
@@ -184,7 +236,10 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         return true;
     }
-    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND;
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
+        return true;
+    }
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND;
 }
 
 struct CgroupTaskList {
@@ -247,6 +302,13 @@ void render_subtree_control(proc::Cgroup* group, CgroupOutput& out) {
         out.append_text("memory");
         any = true;
     }
+    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
+        if (any) {
+            out.append_text(" ");
+        }
+        out.append_text("pids");
+        any = true;
+    }
     (void)any;
     out.append_text("\n");
 }
@@ -263,7 +325,16 @@ void render_controllers(proc::Cgroup* group, CgroupOutput& out) {
             out.append_text(" ");
         }
         out.append_text("memory");
+        any = true;
     }
+    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
+        if (any) {
+            out.append_text(" ");
+        }
+        out.append_text("pids");
+        any = true;
+    }
+    (void)any;
     out.append_text("\n");
 }
 
@@ -311,6 +382,43 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text("\nthrottled_usec ");
     out.append_u64(throttled_usec);
     out.append_text("\n");
+}
+
+void render_pids_max(proc::Cgroup* group, CgroupOutput& out) {
+    bool limited = false;
+    u64 limit = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        limited = group->pids_max_set;
+        limit = group->pids_max;
+    }
+    if (!limited) {
+        out.append_text("max\n");
+        return;
+    }
+    out.append_u64(limit);
+    out.append_char('\n');
+}
+
+void render_pids_value(proc::Cgroup* group, CgroupOutput& out, bool peak) {
+    u64 value = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        value = peak ? group->pids_peak : group->pids_current;
+    }
+    out.append_u64(value);
+    out.append_char('\n');
+}
+
+void render_pids_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
+    u64 events = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        events = local ? group->pids_events_local : group->pids_events;
+    }
+    out.append_text("max ");
+    out.append_u64(events);
+    out.append_char('\n');
 }
 
 void render_memory_max(proc::Cgroup* group, CgroupOutput& out) {
@@ -414,6 +522,26 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
             render_cpu_stat(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND: {
+            render_pids_max(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND: {
+            render_pids_value(group, out, false);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND: {
+            render_pids_value(group, out, true);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND: {
+            render_pids_events(group, out, false);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
+            render_pids_events(group, out, true);
             break;
         }
         default: {
@@ -651,9 +779,11 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     if (!limit) {
         return 0;
     }
-    const char* const names[] = {"cgroup.procs", "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control",
-                                 "memory.max",   "memory.current", "memory.events",      "memory.peak",
-                                 "cpu.max",      "cpu.stat",       "cgroup.type",        "cgroup.events"};
+    const char* const names[] = {"cgroup.procs",     "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control",
+                                 "memory.max",       "memory.current", "memory.events",      "memory.peak",
+                                 "cpu.max",          "cpu.stat",       "cgroup.type",        "cgroup.events",
+                                 "pids.max",         "pids.current",   "pids.peak",          "pids.events",
+                                 "pids.events.local"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
@@ -835,6 +965,8 @@ bool parse_subtree_control(const char* text, usize length, u32& enable, u32& dis
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
         } else if (token_length == 6 && strncmp(text + start, "memory", 6) == 0) {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+        } else if (token_length == 4 && strncmp(text + start, "pids", 4) == 0) {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
         } else {
             return false;
         }
@@ -879,6 +1011,37 @@ bool parse_memory_max(const char* text, usize length, u64& pages) {
     }
     pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE + (bytes % MINIOS_FS_CGROUPFS_BYTES_PER_PAGE != 0);
     return pages != 0;
+}
+
+bool parse_pids_max(const char* text, usize length, bool& limited, u64& limit) {
+    usize position = 0;
+    if (!skip_cgroup_space(text, length, position)) {
+        return false;
+    }
+    if (length - position >= 3 && strncmp(text + position, "max", 3) == 0) {
+        position += 3;
+        skip_cgroup_space(text, length, position);
+        if (position != length) {
+            return false;
+        }
+        limited = false;
+        limit = 0;
+        return true;
+    }
+    u64 value = 0;
+    if (!parse_cgroup_u64(text, length, position, value)) {
+        return false;
+    }
+    skip_cgroup_space(text, length, position);
+    if (position != length) {
+        return false;
+    }
+    if (value >= MINIOS_FS_CGROUPFS_PIDS_MAX_LIMIT) {
+        return false;
+    }
+    limited = true;
+    limit = value;
+    return true;
 }
 
 bool parse_cpu_max(const char* text, usize length, u64& quota_ticks, u64& period_ticks) {
@@ -993,6 +1156,15 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->cpu_quota_ticks = quota_ticks;
         data->group->cpu_period_ticks = period_ticks;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND) {
+        bool limited = false;
+        u64 limit = 0;
+        if (!parse_pids_max(text, length, limited, limit)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->pids_max_set = limited;
+        data->group->pids_max = limit;
     } else {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }

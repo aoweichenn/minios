@@ -51,8 +51,10 @@ constexpr usize MINIOS_PROC_CONTAINER_CGROUP_NAME_BYTES = 32;
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT = 16;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT = 1U << 1;
-constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED =
-    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT = 1U << 2;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT |
+                                                               MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
+                                                               MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
@@ -127,6 +129,12 @@ struct Cgroup {
     u64 cpu_total_ticks = 0;
     u64 cpu_periods = 0;
     u64 cpu_throttles = 0;
+    bool pids_max_set = false;
+    u64 pids_max = 0;
+    u64 pids_current = 0;
+    u64 pids_peak = 0;
+    u64 pids_events = 0;
+    u64 pids_events_local = 0;
     u32 nr_tasks = 0;
 
     // 内核分配合并字节数后向上取整到页，与用户映射共用上限。成功持有一个组引用。
@@ -217,7 +225,7 @@ void put_mnt_ns(MountNamespace* ns);
 // 在发布任务前绑定，或由容器首任务在执行其他操作前绑定。每个任务独立持有三份引用。
 // 同步更新所属组，回收僵尸任务时成对释放。常数时间，无分配。
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group);
-void inherit(sched::Task& child, const sched::Task* parent);
+bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target = nullptr, bool enforce_pids_limit = false);
 void detach(sched::Task& task);
 
 // 一次 clone/unshare 请求中已创建但尚未交给任务的命名空间引用集合。

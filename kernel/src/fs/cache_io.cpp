@@ -54,17 +54,38 @@ bool direct_store(Inode& inode, u64 position, const u8* src, usize count, u8* sc
     return true;
 }
 
+bool reserve_write_page(Inode& inode, u64 page_index, FileError& error) {
+    if (!inode.iops || !inode.iops->reserve_page) {
+        return true;
+    }
+    error = inode.iops->reserve_page(&inode, page_index);
+    return error == FileError::MINIOS_FS_ERROR_NONE_CODE;
+}
+
+void cancel_write_page(Inode& inode, u64 page_index) {
+    if (inode.iops && inode.iops->cancel_reserved_page) {
+        inode.iops->cancel_reserved_page(&inode, page_index);
+    }
+}
+
 isize direct_write(File& file, u64 position, const u8* src, usize len) {
     const auto pa = mm::buddy::alloc_kernel_pages(0, false);
     if (!pa) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
     }
     usize done = 0;
+    auto failure = FileError::MINIOS_FS_ERROR_IO_CODE;
     while (done < len) {
+        const auto page_index = position / MINIOS_FS_DIRECT_PAGE_BYTES;
+        if (!reserve_write_page(*file.inode, page_index, failure)) {
+            break;
+        }
         const auto room = MINIOS_FS_DIRECT_PAGE_BYTES - position % MINIOS_FS_DIRECT_PAGE_BYTES;
         const auto chunk = room < len - done ? room : len - done;
         const auto stored = direct_store(*file.inode, position, src + done, chunk, arch::direct_ptr<u8>(pa));
         if (!stored) {
+            cancel_write_page(*file.inode, page_index);
+            failure = FileError::MINIOS_FS_ERROR_IO_CODE;
             break;
         }
         position += chunk;
@@ -72,7 +93,7 @@ isize direct_write(File& file, u64 position, const u8* src, usize len) {
         done += chunk;
     }
     mm::buddy::free_page(pa);
-    return done ? static_cast<isize>(done) : static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE);
+    return done ? static_cast<isize>(done) : static_cast<isize>(failure);
 }
 
 isize pc_file_read(File* file, void* buf, usize len) {
@@ -193,8 +214,12 @@ isize pc_file_write(File* file, const void* buf, usize len) {
         }
 
         FileError failure = FileError::MINIOS_FS_ERROR_IO_CODE;
+        if (!reserve_write_page(*ino, page_idx, failure)) {
+            return done ? static_cast<isize>(done) : static_cast<isize>(failure);
+        }
         auto* const cp = page_cache::get_page(ino, page_idx, &failure);
         if (!cp) {
+            cancel_write_page(*ino, page_idx);
             return done ? static_cast<isize>(done) : static_cast<isize>(failure);
         }
         sync::IrqLockGuard writer(ino->writeback_lock);

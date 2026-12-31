@@ -11935,6 +11935,13 @@ constexpr char MINIOS_LAB_FS_INODES_FILE_A[] = "/tmp/abi/fs-inodes/a";
 constexpr char MINIOS_LAB_FS_INODES_FILE_B[] = "/tmp/abi/fs-inodes/b";
 constexpr char MINIOS_LAB_FS_INODES_DIR[] = "/tmp/abi/fs-inodes/dir";
 constexpr char MINIOS_LAB_FS_INODES_LINK[] = "/tmp/abi/fs-inodes/link";
+constexpr char MINIOS_LAB_FS_SIZE_POINT[] = "/tmp/abi/fs-size";
+constexpr char MINIOS_LAB_FS_SIZE_FILE_A[] = "/tmp/abi/fs-size/a";
+constexpr char MINIOS_LAB_FS_SIZE_FILE_B[] = "/tmp/abi/fs-size/b";
+constexpr size_t MINIOS_LAB_FS_SIZE_PAGE_BYTES = 4096;
+constexpr size_t MINIOS_LAB_FS_SIZE_PAYLOAD_BYTES = 5000;
+constexpr ssize_t MINIOS_LAB_FS_SIZE_INITIAL_BYTES = 3;
+constexpr ssize_t MINIOS_LAB_FS_SIZE_PARTIAL_BYTES = 4093;
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_MODE = 0700;
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_UID = 1234;
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_GID = 5678;
@@ -15101,6 +15108,90 @@ int32_t mount_stacked_check() {
     return 0;
 }
 
+int32_t mount_size_cleanup(int fd, int32_t code) {
+    if (fd >= 0) {
+        close(fd);
+    }
+    (void)syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0);
+    (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+    return code;
+}
+
+int32_t mount_size_limit_check() {
+    (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+    if (mkdir(MINIOS_LAB_FS_SIZE_POINT, 0755) != 0) {
+        return 1;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_SIZE_POINT, "tmpfs", 0, "size=1k") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_SIZE_POINT);
+        return 3;
+    }
+    auto fd = open(MINIOS_LAB_FS_SIZE_FILE_A, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        return mount_size_cleanup(fd, 4);
+    }
+    static char payload[MINIOS_LAB_FS_SIZE_PAYLOAD_BYTES]{};
+    for (size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = 'a';
+    }
+    const auto initial = write(fd, "abc", MINIOS_LAB_FS_SIZE_INITIAL_BYTES);
+    if (initial != MINIOS_LAB_FS_SIZE_INITIAL_BYTES) {
+        return mount_size_cleanup(fd, 5);
+    }
+    const auto partial = write(fd, payload, sizeof(payload));
+    if (partial != MINIOS_LAB_FS_SIZE_PARTIAL_BYTES) {
+        return mount_size_cleanup(fd, 6);
+    }
+    errno = 0;
+    const auto denied = write(fd, payload, 1);
+    if (denied != -1 || errno != ENOSPC) {
+        return mount_size_cleanup(fd, 7);
+    }
+    const auto overwritten = pwrite(fd, "Z", 1, 0);
+    if (overwritten != 1) {
+        return mount_size_cleanup(fd, 8);
+    }
+    if (ftruncate(fd, 0) != 0) {
+        return mount_size_cleanup(fd, 9);
+    }
+    const auto full = pwrite(fd, payload, MINIOS_LAB_FS_SIZE_PAGE_BYTES, 0);
+    if (full != static_cast<ssize_t>(MINIOS_LAB_FS_SIZE_PAGE_BYTES)) {
+        return mount_size_cleanup(fd, 10);
+    }
+    errno = 0;
+    const auto beyond = pwrite(fd, "?", 1, MINIOS_LAB_FS_SIZE_PAGE_BYTES);
+    if (beyond != -1 || errno != ENOSPC) {
+        return mount_size_cleanup(fd, 11);
+    }
+    close(fd);
+    fd = -1;
+    if (unlink(MINIOS_LAB_FS_SIZE_FILE_A) != 0) {
+        return mount_size_cleanup(fd, 12);
+    }
+    fd = open(MINIOS_LAB_FS_SIZE_FILE_B, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return mount_size_cleanup(fd, 13);
+    }
+    const auto second_full = write(fd, payload, MINIOS_LAB_FS_SIZE_PAGE_BYTES);
+    if (second_full != static_cast<ssize_t>(MINIOS_LAB_FS_SIZE_PAGE_BYTES)) {
+        return mount_size_cleanup(fd, 14);
+    }
+    errno = 0;
+    const auto second_beyond = write(fd, payload, 1);
+    if (second_beyond != -1 || errno != ENOSPC) {
+        return mount_size_cleanup(fd, 15);
+    }
+    close(fd);
+    fd = -1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_SIZE_POINT, 0) != 0) {
+        return mount_size_cleanup(fd, 16);
+    }
+    if (rmdir(MINIOS_LAB_FS_SIZE_POINT) != 0) {
+        return 17;
+    }
+    return 0;
+}
+
 int32_t mount_fstype_options_check() {
     if (!directory_has_entry("/proc", "filesystems")) {
         return 1;
@@ -15278,6 +15369,10 @@ int32_t mount_fstype_options_check() {
         return 26;
     }
     (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+    const auto size_result = mount_size_limit_check();
+    if (size_result) {
+        return 40 + size_result;
+    }
     return 0;
 }
 

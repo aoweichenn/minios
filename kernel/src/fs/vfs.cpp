@@ -16,6 +16,7 @@
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <mm/buddy.hpp>
 #include <proc/container.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -4270,6 +4271,141 @@ bool parse_unsigned_token(const char* text, usize length, u32 base, u32 maximum,
     return true;
 }
 
+constexpr u64 MINIOS_FS_TMPFS_SIZE_KIB_SHIFT = 10;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_MIB_SHIFT = 20;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_GIB_SHIFT = 30;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_TIB_SHIFT = 40;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_PIB_SHIFT = 50;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_EIB_SHIFT = 60;
+constexpr u64 MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR = 100;
+constexpr u32 MINIOS_FS_TMPFS_SIZE_DECIMAL_BASE = 10;
+constexpr u32 MINIOS_FS_TMPFS_SIZE_OCTAL_BASE = 8;
+constexpr u32 MINIOS_FS_TMPFS_SIZE_HEX_BASE = 16;
+
+bool tmpfs_size_digit(char ch, u32 base, u32& digit) {
+    u32 value = 0;
+    if (ch >= '0' && ch <= '9') {
+        value = static_cast<u32>(ch - '0');
+    } else if (ch >= 'a' && ch <= 'f') {
+        value = static_cast<u32>(ch - 'a') + MINIOS_FS_TMPFS_SIZE_DECIMAL_BASE;
+    } else if (ch >= 'A' && ch <= 'F') {
+        value = static_cast<u32>(ch - 'A') + MINIOS_FS_TMPFS_SIZE_DECIMAL_BASE;
+    } else {
+        return false;
+    }
+    if (value >= base) {
+        return false;
+    }
+    digit = value;
+    return true;
+}
+
+u64 tmpfs_size_suffix_shift(char ch) {
+    if (ch == 'k' || ch == 'K') {
+        return MINIOS_FS_TMPFS_SIZE_KIB_SHIFT;
+    }
+    if (ch == 'm' || ch == 'M') {
+        return MINIOS_FS_TMPFS_SIZE_MIB_SHIFT;
+    }
+    if (ch == 'g' || ch == 'G') {
+        return MINIOS_FS_TMPFS_SIZE_GIB_SHIFT;
+    }
+    if (ch == 't' || ch == 'T') {
+        return MINIOS_FS_TMPFS_SIZE_TIB_SHIFT;
+    }
+    if (ch == 'p' || ch == 'P') {
+        return MINIOS_FS_TMPFS_SIZE_PIB_SHIFT;
+    }
+    if (ch == 'e' || ch == 'E') {
+        return MINIOS_FS_TMPFS_SIZE_EIB_SHIFT;
+    }
+    return 0;
+}
+
+bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
+    if (!text || !length) {
+        return false;
+    }
+    usize cursor = 0;
+    auto base = MINIOS_FS_TMPFS_SIZE_DECIMAL_BASE;
+    if (length > 1 && text[0] == '0') {
+        if (text[1] == 'x' || text[1] == 'X') {
+            base = MINIOS_FS_TMPFS_SIZE_HEX_BASE;
+            cursor = 2;
+        } else {
+            base = MINIOS_FS_TMPFS_SIZE_OCTAL_BASE;
+        }
+    }
+    u64 value = 0;
+    bool any_digit = false;
+    while (cursor < length) {
+        u32 digit = 0;
+        if (!tmpfs_size_digit(text[cursor], base, digit)) {
+            break;
+        }
+        if (value > (UINT64_MAX - digit) / base) {
+            return false;
+        }
+        value = value * base + digit;
+        any_digit = true;
+        ++cursor;
+    }
+    if (!any_digit) {
+        return false;
+    }
+    if (cursor < length) {
+        const auto shift = tmpfs_size_suffix_shift(text[cursor]);
+        if (shift > 0) {
+            if (value > (UINT64_MAX >> shift)) {
+                return false;
+            }
+            value <<= shift;
+            ++cursor;
+        }
+    }
+    auto percent = false;
+    if (cursor < length && text[cursor] == '%') {
+        percent = true;
+        ++cursor;
+    }
+    if (cursor != length) {
+        return false;
+    }
+    if (!percent) {
+        auto pages = value / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        if (value % mm::MINIOS_MM_PAGE_SIZE_BYTES != 0) {
+            ++pages;
+        }
+        out_pages = pages;
+        return true;
+    }
+    const auto total_pages = mm::buddy::stats().managed_pages;
+    const auto whole = value / MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR;
+    const auto remainder = value % MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR;
+    if (total_pages != 0 && whole > UINT64_MAX / total_pages) {
+        return false;
+    }
+    if (remainder != 0 && total_pages > UINT64_MAX / remainder) {
+        return false;
+    }
+    auto pages = whole * total_pages;
+    const auto scaled = remainder * total_pages;
+    const auto extra = scaled / MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR;
+    const auto fraction = scaled % MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR;
+    if (pages > UINT64_MAX - extra) {
+        return false;
+    }
+    pages += extra;
+    if (fraction != 0) {
+        if (pages == UINT64_MAX) {
+            return false;
+        }
+        ++pages;
+    }
+    out_pages = pages;
+    return true;
+}
+
 bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool allow_uid_gid) {
     if (!data || !data[0]) {
         return true;
@@ -4328,6 +4464,15 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
                 return false;
             }
             config.max_inodes = inodes;
+        } else if (tmpfs_option_key(cursor, key_length, "size")) {
+            if (!allow_uid_gid) {
+                return false;
+            }
+            u64 pages = 0;
+            if (!parse_tmpfs_size(value, value_length, pages)) {
+                return false;
+            }
+            config.max_pages = pages;
         } else {
             return false;
         }

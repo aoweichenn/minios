@@ -191,6 +191,10 @@ struct InodeOps {
     isize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) = nullptr;
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
+    // 写路径在填充页缓存前预留后端存储页；返回 FileError。支持容量上限的后端实现。
+    FileError (*reserve_page)(Inode* inode, u64 page_idx) = nullptr;
+    // 撤销尚未写入数据的页预留；已分配后备页或不存在预留时忽略。
+    void (*cancel_reserved_page)(Inode* inode, u64 page_idx) = nullptr;
     bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
     // stage 是调用者独占的、已写完的临时 tmpfs 文件。返回值区分未发布、已发布待同步和已同步。
     abi::PublishResult (*replace)(Inode* target, Inode* stage) = nullptr;
@@ -676,6 +680,7 @@ struct TmpfsMountConfig {
     bool has_uid = false;
     bool has_gid = false;
     u32 max_inodes = 0;
+    u64 max_pages = 0;
 };
 Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr, const TmpfsMountConfig* config = nullptr);
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。

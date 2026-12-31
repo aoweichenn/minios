@@ -63,6 +63,7 @@ constexpr u8 MINIOS_LIB_PKCS7_OID_EC_PUBLIC_KEY[] = {0x2a, 0x86, 0x48, 0xce, 0x3
 constexpr u8 MINIOS_LIB_PKCS7_OID_PRIME256V1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 constexpr u8 MINIOS_LIB_PKCS7_OID_SECP384R1[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
 constexpr u8 MINIOS_LIB_PKCS7_OID_SECP521R1[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
+constexpr u8 MINIOS_LIB_PKCS7_OID_SECP256K1[] = {0x2b, 0x81, 0x04, 0x00, 0x0a};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04};
 constexpr u8 MINIOS_LIB_PKCS7_OID_RSASSA_PSS[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
@@ -96,6 +97,8 @@ constexpr usize MINIOS_LIB_PKCS7_EC_P521_LIMBS = 17;
 constexpr usize MINIOS_LIB_PKCS7_EC_P256_COORD_BYTES = 32;
 constexpr usize MINIOS_LIB_PKCS7_EC_P384_COORD_BYTES = 48;
 constexpr usize MINIOS_LIB_PKCS7_EC_P521_COORD_BYTES = 66;
+constexpr usize MINIOS_LIB_PKCS7_EC_SECP256K1_LIMBS = 8;
+constexpr usize MINIOS_LIB_PKCS7_EC_SECP256K1_COORD_BYTES = 32;
 constexpr usize MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX = 0x04;
 constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_EVEN_PREFIX = 0x02;
 constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX = 0x03;
@@ -155,6 +158,20 @@ constexpr u32 MINIOS_LIB_PKCS7_SECP521R1_GY[17] = {
     0x9fd16650U, 0x88be9476U, 0xa272c240U, 0x353c7086U, 0x3fad0761U, 0xc550b901U, 0x5ef42640U, 0x97ee7299U, 0x273e662cU,
     0x17afbd17U, 0x579b4468U, 0x98f54449U, 0x2c7d1bd9U, 0x5c8a5fb4U, 0x9a3bc004U, 0x39296a78U, 0x00000118U,
 };
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_PRIME[8] = {
+    0xfffffc2fU, 0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_A[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_B[8] = {7, 0, 0, 0, 0, 0, 0, 0};
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_ORDER[8] = {
+    0xd0364141U, 0xbfd25e8cU, 0xaf48a03bU, 0xbaaedce6U, 0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_GX[8] = {
+    0x16f81798U, 0x59f2815bU, 0x2dce28d9U, 0x029bfcdbU, 0xce870b07U, 0x55a06295U, 0xf9dcbbacU, 0x79be667eU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP256K1_GY[8] = {
+    0xfb10d4b8U, 0x9c47d08fU, 0xa6855419U, 0xfd17b448U, 0x0e1108a8U, 0x5da4fbfcU, 0x26a3c465U, 0x483ada77U,
+};
 constexpr u32 MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS] = {1};
 
 struct DerTlv {
@@ -196,6 +213,7 @@ enum class KeyKind : u8 {
     MINIOS_LIB_PKCS7_KEY_EC_P384 = 3,
     MINIOS_LIB_PKCS7_KEY_ED25519 = 4,
     MINIOS_LIB_PKCS7_KEY_EC_P521 = 5,
+    MINIOS_LIB_PKCS7_KEY_EC_SECP256K1 = 6,
 };
 
 enum class SignatureScheme : u8 {
@@ -265,6 +283,12 @@ constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_P521 = {
     MINIOS_LIB_PKCS7_EC_P521_LIMBS, MINIOS_LIB_PKCS7_EC_P521_COORD_BYTES, MINIOS_LIB_PKCS7_SECP521R1_PRIME,
     MINIOS_LIB_PKCS7_SECP521R1_A,   MINIOS_LIB_PKCS7_SECP521R1_B,         MINIOS_LIB_PKCS7_SECP521R1_ORDER,
     MINIOS_LIB_PKCS7_SECP521R1_GX,  MINIOS_LIB_PKCS7_SECP521R1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_SECP256K1 = {
+    MINIOS_LIB_PKCS7_EC_SECP256K1_LIMBS, MINIOS_LIB_PKCS7_EC_SECP256K1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_SECP256K1_PRIME,    MINIOS_LIB_PKCS7_SECP256K1_A,
+    MINIOS_LIB_PKCS7_SECP256K1_B,        MINIOS_LIB_PKCS7_SECP256K1_ORDER,
+    MINIOS_LIB_PKCS7_SECP256K1_GX,       MINIOS_LIB_PKCS7_SECP256K1_GY,
 };
 constexpr u32 MINIOS_LIB_PKCS7_EC_TWO[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {2};
 
@@ -668,6 +692,10 @@ bool parse_public_key(const DerTlv& spki_tlv, X509Info& out) {
             return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521,
                                        MINIOS_LIB_PKCS7_EC_P521_COORD_BYTES, out);
         }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_SECP256K1, sizeof(MINIOS_LIB_PKCS7_OID_SECP256K1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1,
+                                       MINIOS_LIB_PKCS7_EC_SECP256K1_COORD_BYTES, out);
+        }
         return false;
     }
     if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_ED25519, sizeof(MINIOS_LIB_PKCS7_OID_ED25519))) {
@@ -898,7 +926,8 @@ bool parse_x509(const u8* der, usize size, X509Info& out) {
     } else {
         const auto known_public_key =
             out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
-            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519;
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519;
         if (!known_public_key) {
             return false;
         }
@@ -1804,6 +1833,9 @@ const EcCurve* ec_curve_for_key(KeyKind kind) {
     if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521) {
         return &MINIOS_LIB_PKCS7_CURVE_P521;
     }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1) {
+        return &MINIOS_LIB_PKCS7_CURVE_SECP256K1;
+    }
     return nullptr;
 }
 
@@ -2670,7 +2702,8 @@ CertificateSignatureResult verify_signature_block(const u8* signature_algorithm,
         }
         const auto issuer_is_ecdsa = issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 ||
                                      issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
-                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521;
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1;
         if (!issuer_is_ecdsa) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
         }
@@ -3237,7 +3270,8 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     }
     const auto signer_is_ecdsa = signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 ||
                                  signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
-                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521;
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1;
     if (!signer_is_ecdsa) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
     }

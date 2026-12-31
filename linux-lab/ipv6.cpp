@@ -914,6 +914,90 @@ int32_t multicast() {
         close(mld_rx);
         return 62;
     }
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_BLOCK_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0,    0,
+                                                             0,    0,    0, 0, 0, 0, 0x89, 0xac};
+    ipv6_mreq block_join{};
+    memcpy(&block_join.ipv6mr_multiaddr, MINIOS_LAB_IPV6_MCAST_BLOCK_GROUP, 16);
+    block_join.ipv6mr_interface = ifindex;
+    if (setsockopt(ssm_rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &block_join, sizeof(block_join)) != 0) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 63;
+    }
+    constexpr uint32_t MINIOS_LAB_IPV6_MCAST_BLOCK_SOURCE = 43;
+    constexpr uint32_t MINIOS_LAB_IPV6_MCAST_UNBLOCK_SOURCE = 44;
+    constexpr uint64_t MINIOS_LAB_IPV6_MCAST_MSFILTER = 48;
+    fill_source_request(source_request, MINIOS_LAB_IPV6_MCAST_BLOCK_GROUP, MINIOS_LAB_IPV6_MCAST_UNICAST);
+    if (setsockopt(ssm_rx, IPPROTO_IPV6, MINIOS_LAB_IPV6_MCAST_BLOCK_SOURCE, &source_request, sizeof(source_request)) !=
+        0) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 64;
+    }
+    memcpy(&ssm_destination.sin6_addr, MINIOS_LAB_IPV6_MCAST_BLOCK_GROUP, 16);
+    if (sendto(ssm_tx, MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD, sizeof(MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&ssm_destination),
+               sizeof(ssm_destination)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD) - 1)) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 65;
+    }
+    if (wait_receive(ssm_rx, ssm_reply, sizeof(ssm_reply), MINIOS_LAB_IPV6_MCAST_DROP_MS, ssm_received)) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 65;
+    }
+    if (setsockopt(ssm_rx, IPPROTO_IPV6, MINIOS_LAB_IPV6_MCAST_UNBLOCK_SOURCE, &source_request,
+                   sizeof(source_request)) != 0) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 66;
+    }
+    if (sendto(ssm_tx, MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD, sizeof(MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&ssm_destination),
+               sizeof(ssm_destination)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_SSM_PAYLOAD) - 1)) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 67;
+    }
+    if (!wait_receive(ssm_rx, ssm_reply, sizeof(ssm_reply), MINIOS_LAB_IPV6_MCAST_WAIT_MS, ssm_received)) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 67;
+    }
+    uint8_t group_filter[272]{};
+    const uint32_t filter_interface = static_cast<uint32_t>(ifindex);
+    const uint16_t filter_family = AF_INET6;
+    const uint32_t filter_exclude = 0;
+    const uint32_t filter_sources = 1;
+    memcpy(group_filter, &filter_interface, 4);
+    memcpy(group_filter + 8, &filter_family, 2);
+    memcpy(group_filter + 16, MINIOS_LAB_IPV6_MCAST_BLOCK_GROUP, 16);
+    memcpy(group_filter + 136, &filter_exclude, 4);
+    memcpy(group_filter + 140, &filter_sources, 4);
+    memcpy(group_filter + 144, &filter_family, 2);
+    memcpy(group_filter + 152, MINIOS_LAB_IPV6_MCAST_UNICAST, 16);
+    if (setsockopt(ssm_rx, IPPROTO_IPV6, MINIOS_LAB_IPV6_MCAST_MSFILTER, group_filter, sizeof(group_filter)) != 0) {
+        close(ssm_rx);
+        close(ssm_bad);
+        close(ssm_tx);
+        close(mld_rx);
+        return 68;
+    }
     close(ssm_rx);
     close(ssm_bad);
     close(ssm_tx);

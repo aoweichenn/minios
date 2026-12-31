@@ -67,8 +67,13 @@ constexpr u64 MINIOS_PROC_SOCKET_IPV6_MULTICAST_HOPS_OPTION = 18;
 constexpr u64 MINIOS_PROC_SOCKET_IPV6_MULTICAST_LOOP_OPTION = 19;
 constexpr u64 MINIOS_PROC_SOCKET_IPV6_JOIN_GROUP_OPTION = 20;
 constexpr u64 MINIOS_PROC_SOCKET_IPV6_LEAVE_GROUP_OPTION = 21;
+constexpr u64 MINIOS_PROC_SOCKET_MCAST_BLOCK_SOURCE_OPTION = 43;
+constexpr u64 MINIOS_PROC_SOCKET_MCAST_UNBLOCK_SOURCE_OPTION = 44;
 constexpr u64 MINIOS_PROC_SOCKET_MCAST_JOIN_SOURCE_GROUP_OPTION = 46;
 constexpr u64 MINIOS_PROC_SOCKET_MCAST_LEAVE_SOURCE_GROUP_OPTION = 47;
+constexpr u64 MINIOS_PROC_SOCKET_MCAST_MSFILTER_OPTION = 48;
+constexpr usize MINIOS_PROC_SOCKET_GROUP_FILTER_HEADER_BYTES = 144;
+constexpr usize MINIOS_PROC_SOCKET_GROUP_FILTER_SOURCE_BYTES = 128;
 constexpr usize MINIOS_PROC_SOCKET_GROUP_SOURCE_REQUEST_BYTES = 264;
 constexpr usize MINIOS_PROC_SOCKET_STORAGE_GROUP_OFFSET = 8;
 constexpr usize MINIOS_PROC_SOCKET_STORAGE_ADDRESS_OFFSET = 8;
@@ -627,8 +632,11 @@ i64 get_name(fs::File& file, vaddr_t dst, vaddr_t len, bool peer) {
 }
 
 i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
-    if (option == MINIOS_PROC_SOCKET_MCAST_JOIN_SOURCE_GROUP_OPTION ||
-        option == MINIOS_PROC_SOCKET_MCAST_LEAVE_SOURCE_GROUP_OPTION) {
+    const auto source_channel_option = option == MINIOS_PROC_SOCKET_MCAST_JOIN_SOURCE_GROUP_OPTION ||
+                                       option == MINIOS_PROC_SOCKET_MCAST_LEAVE_SOURCE_GROUP_OPTION;
+    const auto source_filter_option = option == MINIOS_PROC_SOCKET_MCAST_BLOCK_SOURCE_OPTION ||
+                                      option == MINIOS_PROC_SOCKET_MCAST_UNBLOCK_SOURCE_OPTION;
+    if (source_channel_option || source_filter_option) {
         if (len < sizeof(GroupSourceRequest)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
@@ -640,7 +648,10 @@ i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
         u16 source_family = 0;
         memcpy(&group_family, request.group, sizeof(group_family));
         memcpy(&source_family, request.source, sizeof(source_family));
-        if (group_family != MINIOS_PROC_SOCKET_IPV6_FAMILY || source_family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
+        if (group_family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (source_family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
         const auto* const group = request.group + MINIOS_PROC_SOCKET_STORAGE_ADDRESS_OFFSET;
@@ -648,7 +659,66 @@ i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
         if (option == MINIOS_PROC_SOCKET_MCAST_JOIN_SOURCE_GROUP_OPTION) {
             return multicast_result_code(net::join_ipv6_multicast_source(file, group, source, request.interface_index));
         }
-        return multicast_result_code(net::leave_ipv6_multicast_source(file, group, source, request.interface_index));
+        if (option == MINIOS_PROC_SOCKET_MCAST_LEAVE_SOURCE_GROUP_OPTION) {
+            return multicast_result_code(
+                net::leave_ipv6_multicast_source(file, group, source, request.interface_index));
+        }
+        if (option == MINIOS_PROC_SOCKET_MCAST_BLOCK_SOURCE_OPTION) {
+            return multicast_result_code(
+                net::block_ipv6_multicast_source(file, group, source, request.interface_index));
+        }
+        return multicast_result_code(net::unblock_ipv6_multicast_source(file, group, source, request.interface_index));
+    }
+    if (option == MINIOS_PROC_SOCKET_MCAST_MSFILTER_OPTION) {
+        if (len < MINIOS_PROC_SOCKET_GROUP_FILTER_HEADER_BYTES) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        u8 header[MINIOS_PROC_SOCKET_GROUP_FILTER_HEADER_BYTES]{};
+        if (!syscall::copy_from_user(header, src, sizeof(header))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        u32 interface_index = 0;
+        u32 mode = 0;
+        u32 source_count = 0;
+        memcpy(&interface_index, header, sizeof(interface_index));
+        u16 group_family = 0;
+        memcpy(&group_family, header + MINIOS_PROC_SOCKET_STORAGE_GROUP_OFFSET, sizeof(group_family));
+        memcpy(&mode, header + MINIOS_PROC_SOCKET_STORAGE_GROUP_OFFSET + 128, sizeof(mode));
+        memcpy(&source_count, header + MINIOS_PROC_SOCKET_STORAGE_GROUP_OFFSET + 132, sizeof(source_count));
+        if (group_family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (mode != 0 && mode != 1) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (source_count > net::MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        const auto needed = MINIOS_PROC_SOCKET_GROUP_FILTER_HEADER_BYTES +
+                            static_cast<u64>(source_count) * MINIOS_PROC_SOCKET_GROUP_FILTER_SOURCE_BYTES;
+        if (len < needed) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        u8 sources[net::MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT][net::MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]{};
+        for (u32 i = 0; i < source_count; ++i) {
+            u8 storage[MINIOS_PROC_SOCKET_GROUP_FILTER_SOURCE_BYTES]{};
+            const auto offset = MINIOS_PROC_SOCKET_GROUP_FILTER_HEADER_BYTES +
+                                static_cast<u64>(i) * MINIOS_PROC_SOCKET_GROUP_FILTER_SOURCE_BYTES;
+            if (!syscall::copy_from_user(storage, src + offset, sizeof(storage))) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            u16 source_family = 0;
+            memcpy(&source_family, storage, sizeof(source_family));
+            if (source_family != MINIOS_PROC_SOCKET_IPV6_FAMILY) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            memcpy(sources[i], storage + MINIOS_PROC_SOCKET_STORAGE_ADDRESS_OFFSET,
+                   net::MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        }
+        const auto* const group =
+            header + MINIOS_PROC_SOCKET_STORAGE_GROUP_OFFSET + MINIOS_PROC_SOCKET_STORAGE_ADDRESS_OFFSET;
+        return multicast_result_code(
+            net::filter_ipv6_multicast_sources(file, group, sources[0], source_count, mode == 1, interface_index));
     }
     if (option == MINIOS_PROC_SOCKET_IPV6_JOIN_GROUP_OPTION || option == MINIOS_PROC_SOCKET_IPV6_LEAVE_GROUP_OPTION) {
         if (len < sizeof(Ipv6MulticastRequest)) {

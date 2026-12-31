@@ -98,6 +98,7 @@ constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
 constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
 constexpr u64 MINIOS_FS_PROCFS_KEY_AUX_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
 constexpr u64 MINIOS_FS_PROCFS_TIME_NS_PER_HUNDREDTH = 10'000'000ULL;
+constexpr u64 MINIOS_FS_PROCFS_PAGE_BYTES = 4096ULL;
 struct Snapshot {
     char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
     usize size = 0;
@@ -520,6 +521,17 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
+    u64 virtual_pages = 0;
+    u64 rss_pages = 0;
+    if (task->mm) {
+        sync::IrqLockGuard guard(task->mm->lock);
+        for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
+            const auto* const area = lib::container_of(node, &mm::VmArea::link);
+            virtual_pages += (area->end - area->start) / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+        rss_pages = task->mm->rss_pages;
+    }
+    const auto blocked = task->signals ? task->signals->signal_mask.load() : 0;
     const auto* const viewer = sched::current();
     const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
     const auto pid_in_view = proc::container::pid_in_namespace(*task, viewer_ns);
@@ -528,10 +540,26 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
     for (u32 field = 7; field <= 52; ++field) {
         if (field == 8) {
             append("%s", "-1");
+        } else if (field == 14) {
+            append("%lu", task->runtime_ticks);
         } else if (field == 18) {
             append("%s", "20");
         } else if (field == 20) {
             append("%u", threads);
+        } else if (field == 22) {
+            append("%lu", task->start_tick);
+        } else if (field == 23) {
+            append("%lu", virtual_pages * MINIOS_FS_PROCFS_PAGE_BYTES);
+        } else if (field == 24) {
+            append("%lu", rss_pages);
+        } else if (field == 25) {
+            append("%lu", ~0ULL);
+        } else if (field == 32) {
+            append("%lu", blocked);
+        } else if (field == 39) {
+            append("%u", task->last_cpu);
+        } else if (field == 52 && task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+            append("%d", task->exit_code >= 0 ? (task->exit_code & 0xff) << 8 : -task->exit_code);
         } else {
             append("%s", "0");
         }

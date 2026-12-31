@@ -108,6 +108,7 @@ struct Task {
     u64 slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
     u64 slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     u64 runtime_ticks = 0;
+    u64 start_tick = 0;
     u64 wake_tick = 0;
     const char* wait_channel = nullptr;  // 当前睡眠等待通道（由 state_lock 保护）。
 

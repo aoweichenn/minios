@@ -876,6 +876,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     task->pid_by_level[0] = task->pid;
     task->ppid = current() ? current()->pid : 0;
+    task->start_tick = arch::timer::ticks();
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     task->base_weight = weight;
@@ -914,6 +915,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     task->ppid = current() ? current()->pid : 0;
+    task->start_tick = arch::timer::ticks();
     copy_name(task->name, name);
     task->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     task->is_user = true;
@@ -1016,6 +1018,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
     child->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     child->pid_by_level[0] = child->pid;
     child->ppid = parent->group_leader().pid;
+    child->start_tick = arch::timer::ticks();
     copy_name(child->name, parent->name);
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;

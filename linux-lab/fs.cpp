@@ -3327,6 +3327,21 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     if (stat_tail[16] < 1) {
         return 98;
     }
+    if (stat_tail[18] < 1) {
+        return 98;
+    }
+    if (stat_tail[19] < 4096) {
+        return 98;
+    }
+    if (stat_tail[20] < 1) {
+        return 98;
+    }
+    if (stat_tail[21] != ~0ULL) {
+        return 98;
+    }
+    if (stat_tail[35] >= 64) {
+        return 98;
+    }
     char status_text[2048]{};
     size_t status_length = 0;
     if (!read_status_text("/proc/self/status", status_text, sizeof(status_text), status_length)) {

@@ -2035,6 +2035,17 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_UPPER_SHA512[] =
     "/tmp/abi/ovl-adv/storage/fsverity-require-upper/verity-sha512-file";
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_ENABLE = 0x40806685U;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_MEASURE = 0xc0046686U;
+constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_READ_METADATA = 0xc0286687U;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE = 1;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR = 2;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_SIGNATURE = 3;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_UNKNOWN = 4;
+constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_BYTES = 256;
+constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_ROOT_OFFSET = 16;
+constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_SALT_OFFSET = 80;
+constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_TREE_BYTES = 4096;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA256 = 9000;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA512 = 5000;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ALG = 1;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_ALG = 2;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_BLOCK_BYTES = 4096;
@@ -2049,8 +2060,32 @@ constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES = 64;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SALT_BYTES = 16;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_METACOPY_HEADER_BYTES = 4;
 constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_DIGEST[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES] = {
-    0x6e, 0x4c, 0xf8, 0x0a, 0xf7, 0x6d, 0x70, 0xbc, 0x62, 0xdc, 0x34, 0xd6, 0x26, 0xaf, 0x6c, 0x11,
-    0x41, 0xfe, 0xf7, 0x47, 0x50, 0x70, 0xab, 0x68, 0x1d, 0xa4, 0xa6, 0xdd, 0x91, 0x90, 0x76, 0xb9};
+    0x89, 0x51, 0x09, 0x0e, 0x3b, 0xa7, 0x44, 0x8f, 0x61, 0x21, 0xc4, 0x29, 0xaa, 0x13, 0xd7, 0x0e,
+    0xe1, 0xda, 0x79, 0x47, 0x5d, 0x15, 0xd5, 0xa9, 0x9f, 0x77, 0x92, 0x6b, 0x56, 0x70, 0xc6, 0x52};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ROOT[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES] = {
+    0x61, 0x19, 0x35, 0xf8, 0xa5, 0x39, 0x93, 0x16, 0xbf, 0xab, 0xf3, 0x42, 0x60, 0x72, 0xb2, 0x53,
+    0x6a, 0xb5, 0x46, 0x9c, 0xbf, 0xfb, 0x32, 0xe3, 0x34, 0xd1, 0xed, 0x7c, 0x72, 0x65, 0x24, 0xd8};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BLOCK_HASH[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES] = {
+    0xb7, 0x46, 0x1b, 0xe4, 0xd4, 0xaf, 0x44, 0xf9, 0xcb, 0x5b, 0x1c, 0xbf, 0xdd, 0xf3, 0x9d, 0xf6,
+    0x02, 0xc0, 0x5b, 0x61, 0x58, 0x6c, 0xde, 0x78, 0x15, 0x20, 0x1c, 0x77, 0x94, 0x45, 0x5e, 0x00};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_LAST_HASH[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES] = {
+    0x0c, 0xf4, 0x26, 0xde, 0x41, 0x86, 0x78, 0x41, 0xe4, 0x78, 0x3d, 0x4c, 0xcd, 0xbb, 0xf7, 0xd6,
+    0x91, 0x43, 0xf3, 0x81, 0xfb, 0x69, 0xd3, 0x7b, 0x4f, 0x31, 0x28, 0xe3, 0xfc, 0x6a, 0x1e, 0x83};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BLOCK_HASH[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES] = {
+    0xab, 0x4a, 0xd3, 0x49, 0x61, 0xbe, 0x85, 0x1e, 0xd0, 0x4c, 0xf7, 0x64, 0xc5, 0x46, 0x2a, 0xa7,
+    0x09, 0xec, 0xdb, 0x53, 0x84, 0x88, 0x3d, 0xfd, 0x64, 0xfa, 0x6e, 0xaf, 0xc6, 0xbe, 0x0e, 0x70,
+    0xa5, 0xeb, 0x9e, 0x95, 0x5e, 0x7c, 0x63, 0xd8, 0xad, 0xf3, 0x30, 0xf2, 0xba, 0x64, 0x2d, 0xed,
+    0x73, 0x93, 0x46, 0x48, 0xdc, 0x69, 0x4e, 0x2f, 0xad, 0xf5, 0x15, 0xd5, 0x5f, 0xb5, 0x4d, 0xdf};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_SECOND_HASH[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES] = {
+    0x95, 0xc3, 0xa2, 0x9e, 0xf3, 0xf5, 0x46, 0x4a, 0x55, 0xc8, 0xa7, 0xf5, 0x11, 0xca, 0xa0, 0x36,
+    0xbe, 0xa4, 0x5a, 0x17, 0x2c, 0x34, 0x6a, 0xb8, 0x04, 0xcf, 0x34, 0xeb, 0x76, 0x4e, 0x3a, 0x07,
+    0x99, 0x4a, 0xa0, 0x49, 0x93, 0x0e, 0x08, 0x02, 0xeb, 0x78, 0x29, 0xf0, 0x80, 0x5b, 0x34, 0xc0,
+    0x1b, 0x5b, 0xfc, 0xa4, 0xfe, 0xe5, 0xb0, 0xfa, 0x4c, 0xa5, 0x9e, 0x4d, 0xc9, 0x46, 0xde, 0x97};
+constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_ROOT[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES] = {
+    0xd0, 0x58, 0xd0, 0x1e, 0x0e, 0xef, 0x51, 0x0b, 0x4d, 0xe9, 0xb7, 0x30, 0x83, 0xbb, 0x4c, 0xb2,
+    0xaa, 0xe4, 0x31, 0xd8, 0xa2, 0x85, 0xac, 0x93, 0xed, 0x1d, 0x00, 0xa8, 0xc0, 0x19, 0x47, 0xd7,
+    0x92, 0xde, 0x83, 0xd1, 0xe3, 0x79, 0x8c, 0x3a, 0x80, 0xe0, 0xf0, 0x9d, 0x00, 0x24, 0x8b, 0xf4,
+    0x2e, 0x18, 0x8f, 0x5d, 0xdc, 0x90, 0x5f, 0xdb, 0xe2, 0xf4, 0x56, 0xdb, 0x48, 0xb4, 0x09, 0x0a};
 constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_DIGEST[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES] = {
     0x48, 0x43, 0x4c, 0x6b, 0x8c, 0xa1, 0x57, 0xca, 0x94, 0x59, 0x61, 0x47, 0x8c, 0xc6, 0xbb, 0x5d,
     0x08, 0xed, 0xb7, 0x60, 0xb4, 0x47, 0x17, 0x2c, 0x28, 0x68, 0x70, 0x40, 0x69, 0x88, 0x26, 0xb3,
@@ -2097,6 +2132,15 @@ struct LabFsverityDigest {
     uint16_t size;
     uint8_t digest[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES]{};
 };
+
+struct LabFsverityReadMetadataArg {
+    uint64_t metadata_type;
+    uint64_t offset;
+    uint64_t length;
+    uint64_t buf_ptr;
+    uint64_t reserved;
+};
+static_assert(sizeof(LabFsverityReadMetadataArg) == 40);
 
 struct LabFileHandle {
     uint32_t bytes;
@@ -21055,6 +21099,16 @@ bool overlay_measure_verity(int fd, LabFsverityDigest& digest) {
     return syscall(SYS_ioctl, fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_MEASURE, &digest) == 0;
 }
 
+long overlay_read_verity_metadata(int fd, uint64_t type, uint64_t offset, uint64_t length, uint64_t buffer_ptr) {
+    LabFsverityReadMetadataArg arg{};
+    arg.metadata_type = type;
+    arg.offset = offset;
+    arg.length = length;
+    arg.buf_ptr = buffer_ptr;
+    errno = 0;
+    return syscall(SYS_ioctl, fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_READ_METADATA, &arg);
+}
+
 int32_t run_overlay_fsverity_checks() {
     if (!running_minios()) {
         return 0;
@@ -21076,6 +21130,16 @@ int32_t run_overlay_fsverity_checks() {
     LabFsverityDigest measured{};
     errno = 0;
     if (overlay_measure_verity(sha256_fd, measured)) {
+        close(sha256_fd);
+        return 3;
+    }
+    if (errno != ENODATA) {
+        close(sha256_fd);
+        return 3;
+    }
+    uint8_t descriptor[MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_BYTES]{};
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, 0,
+                                     sizeof(descriptor), reinterpret_cast<uint64_t>(descriptor)) != -1) {
         close(sha256_fd);
         return 3;
     }
@@ -21108,6 +21172,159 @@ int32_t run_overlay_fsverity_checks() {
                MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) != 0) {
         close(sha256_fd);
         return 5;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, 0,
+                                     sizeof(descriptor),
+                                     reinterpret_cast<uint64_t>(descriptor)) != static_cast<long>(sizeof(descriptor))) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (descriptor[0] != 1 || descriptor[1] != MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ALG) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (descriptor[2] != 12 || descriptor[3] != MINIOS_LAB_FS_OVL_ADV_FSVERITY_SALT_BYTES) {
+        close(sha256_fd);
+        return 30;
+    }
+    uint64_t descriptor_data_size = 0;
+    for (size_t i = 0; i < sizeof(descriptor_data_size); ++i) {
+        descriptor_data_size |= static_cast<uint64_t>(descriptor[8 + i]) << (i * 8);
+    }
+    if (descriptor_data_size != MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA256) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (memcmp(descriptor + MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_ROOT_OFFSET,
+               MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ROOT, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) != 0) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (memcmp(descriptor + MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_SALT_OFFSET, salt, sizeof(salt)) != 0) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (descriptor[sizeof(descriptor) - 1] != 0) {
+        close(sha256_fd);
+        return 30;
+    }
+    uint8_t root_slice[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES]{};
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR,
+                                     MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_ROOT_OFFSET, sizeof(root_slice),
+                                     reinterpret_cast<uint64_t>(root_slice)) != static_cast<long>(sizeof(root_slice))) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (memcmp(root_slice, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ROOT, sizeof(root_slice)) != 0) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR,
+                                     MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_BYTES, sizeof(root_slice),
+                                     reinterpret_cast<uint64_t>(root_slice)) != 0) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, 0, 512,
+                                     reinterpret_cast<uint64_t>(descriptor)) != static_cast<long>(sizeof(descriptor))) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, 0, 8, 1) != -1) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (errno != EFAULT) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_SIGNATURE, 0, 8,
+                                     reinterpret_cast<uint64_t>(root_slice)) != -1) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (errno != ENODATA) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_UNKNOWN, 0, 8,
+                                     reinterpret_cast<uint64_t>(root_slice)) != -1) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (errno != EINVAL) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, ~0ULL, 2,
+                                     reinterpret_cast<uint64_t>(root_slice)) != -1) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (errno != EINVAL) {
+        close(sha256_fd);
+        return 30;
+    }
+    LabFsverityReadMetadataArg reserved_arg{};
+    reserved_arg.metadata_type = MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR;
+    reserved_arg.length = 8;
+    reserved_arg.buf_ptr = reinterpret_cast<uint64_t>(root_slice);
+    reserved_arg.reserved = 1;
+    errno = 0;
+    if (syscall(SYS_ioctl, sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_READ_METADATA, &reserved_arg) != -1) {
+        close(sha256_fd);
+        return 30;
+    }
+    if (errno != EINVAL) {
+        close(sha256_fd);
+        return 30;
+    }
+    uint8_t merkle[MINIOS_LAB_FS_OVL_ADV_FSVERITY_TREE_BYTES]{};
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE, 0, sizeof(merkle),
+                                     reinterpret_cast<uint64_t>(merkle)) != static_cast<long>(sizeof(merkle))) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (memcmp(merkle, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BLOCK_HASH, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) !=
+        0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (memcmp(merkle + MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BLOCK_HASH,
+               MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) != 0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (memcmp(merkle + MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES * 2,
+               MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_LAST_HASH, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) != 0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (merkle[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES * 3] != 0 || merkle[sizeof(merkle) - 1] != 0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE,
+                                     MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES,
+                                     MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES,
+                                     reinterpret_cast<uint64_t>(root_slice)) != static_cast<long>(sizeof(root_slice))) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (memcmp(root_slice, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BLOCK_HASH, sizeof(root_slice)) != 0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE,
+                                     MINIOS_LAB_FS_OVL_ADV_FSVERITY_TREE_BYTES, 8,
+                                     reinterpret_cast<uint64_t>(root_slice)) != 0) {
+        close(sha256_fd);
+        return 31;
+    }
+    if (overlay_read_verity_metadata(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE, 0, 8192,
+                                     reinterpret_cast<uint64_t>(merkle)) != static_cast<long>(sizeof(merkle))) {
+        close(sha256_fd);
+        return 31;
     }
     errno = 0;
     if (overlay_enable_verity(sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ALG,
@@ -21169,6 +21386,48 @@ int32_t run_overlay_fsverity_checks() {
                MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES) != 0) {
         close(sha512_fd);
         return 11;
+    }
+    if (overlay_read_verity_metadata(sha512_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_DESCRIPTOR, 0,
+                                     sizeof(descriptor),
+                                     reinterpret_cast<uint64_t>(descriptor)) != static_cast<long>(sizeof(descriptor))) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (descriptor[1] != MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_ALG || descriptor[3] != 0) {
+        close(sha512_fd);
+        return 32;
+    }
+    descriptor_data_size = 0;
+    for (size_t i = 0; i < sizeof(descriptor_data_size); ++i) {
+        descriptor_data_size |= static_cast<uint64_t>(descriptor[8 + i]) << (i * 8);
+    }
+    if (descriptor_data_size != MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA512) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (memcmp(descriptor + MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_ROOT_OFFSET,
+               MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_ROOT, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES) != 0) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (overlay_read_verity_metadata(sha512_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_METADATA_MERKLE_TREE, 0, sizeof(merkle),
+                                     reinterpret_cast<uint64_t>(merkle)) != static_cast<long>(sizeof(merkle))) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (memcmp(merkle, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BLOCK_HASH, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES) !=
+        0) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (memcmp(merkle + MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_SECOND_HASH,
+               MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES) != 0) {
+        close(sha512_fd);
+        return 32;
+    }
+    if (merkle[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES * 2] != 0) {
+        close(sha512_fd);
+        return 32;
     }
     close(sha512_fd);
     if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_FSVERITY_UPPER, MINIOS_LAB_FS_OVL_ADV_FSVERITY_WORK,

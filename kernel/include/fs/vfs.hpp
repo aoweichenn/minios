@@ -242,6 +242,7 @@ struct ExportOps {
 
 constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
 constexpr usize MINIOS_FS_INODE_VERITY_DIGEST_BYTES = 64;
+constexpr usize MINIOS_FS_INODE_VERITY_SALT_BYTES = 32;
 enum class OverlayRedirectMode : u8 {
     MINIOS_FS_OVERLAY_REDIRECT_OFF,
     MINIOS_FS_OVERLAY_REDIRECT_FOLLOW,
@@ -333,6 +334,10 @@ struct Inode {
     u8 verity_algorithm = 0;
     u8 verity_digest_size = 0;
     u8 verity_digest[MINIOS_FS_INODE_VERITY_DIGEST_BYTES]{};
+    u8 verity_root_hash[MINIOS_FS_INODE_VERITY_DIGEST_BYTES]{};
+    u8 verity_salt_size = 0;
+    u8 verity_salt[MINIOS_FS_INODE_VERITY_SALT_BYTES]{};
+    u32 verity_block_size = 0;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;

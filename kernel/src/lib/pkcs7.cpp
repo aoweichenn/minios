@@ -20,12 +20,16 @@ constexpr u8 MINIOS_LIB_PKCS7_TAG_SET_REPLACEMENT = 0x31;
 constexpr u8 MINIOS_LIB_PKCS7_HIGH_TAG_MASK = 0x1f;
 constexpr u8 MINIOS_LIB_PKCS7_LENGTH_LONG_FLAG = 0x80;
 constexpr u8 MINIOS_LIB_PKCS7_LENGTH_LOW_MASK = 0x7f;
+constexpr u8 MINIOS_LIB_PKCS7_TAG_BOOLEAN = 0x01;
+constexpr u8 MINIOS_LIB_PKCS7_OID_BASIC_CONSTRAINTS[] = {0x55, 0x1d, 0x13};
+constexpr i32 MINIOS_LIB_PKCS7_CERT_PATH_LEN_UNLIMITED = -1;
+constexpr usize MINIOS_LIB_PKCS7_MAX_CHAIN_DEPTH = 16;
 constexpr usize MINIOS_LIB_PKCS7_LENGTH_MAX_BYTES = 4;
 constexpr usize MINIOS_LIB_PKCS7_HASH_SHA256_BYTES = 32;
 constexpr usize MINIOS_LIB_PKCS7_HASH_SHA512_BYTES = 64;
 constexpr usize MINIOS_LIB_PKCS7_MAX_HASH_BYTES = MINIOS_LIB_PKCS7_HASH_SHA512_BYTES;
 constexpr usize MINIOS_LIB_PKCS7_MAX_INCLUDED_CERTS = 8;
-constexpr usize MINIOS_LIB_PKCS7_MAX_TRUSTED_CERTS = 8;
+constexpr usize MINIOS_LIB_PKCS7_MAX_TRUSTED_CERTS = 16;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_BITS = 4096;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MIN_BITS = 1024;
 constexpr usize MINIOS_LIB_PKCS7_RSA_LIMB_BITS = 32;
@@ -264,10 +268,18 @@ constexpr u32 MINIOS_LIB_PKCS7_EC_TWO[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {2};
 struct X509Info {
     const u8* issuer = nullptr;
     usize issuer_length = 0;
+    const u8* subject = nullptr;
+    usize subject_length = 0;
     const u8* serial = nullptr;
     usize serial_length = 0;
     const u8* spki = nullptr;
     usize spki_length = 0;
+    const u8* tbs = nullptr;
+    usize tbs_length = 0;
+    const u8* signature_algorithm = nullptr;
+    usize signature_algorithm_length = 0;
+    const u8* signature_value = nullptr;
+    usize signature_value_length = 0;
     KeyKind kind = KeyKind::MINIOS_LIB_PKCS7_KEY_NONE;
     const u8* modulus = nullptr;
     usize modulus_length = 0;
@@ -275,6 +287,9 @@ struct X509Info {
     usize exponent_length = 0;
     const u8* ec_point = nullptr;
     usize ec_point_length = 0;
+    i32 path_length = MINIOS_LIB_PKCS7_CERT_PATH_LEN_UNLIMITED;
+    bool is_ca = false;
+    bool has_basic_constraints = false;
 };
 
 struct SignerIdentifier {
@@ -304,6 +319,21 @@ enum class Ed25519VerifyResult : u8 {
     MINIOS_LIB_PKCS7_ED25519_OK,
     MINIOS_LIB_PKCS7_ED25519_MALFORMED,
     MINIOS_LIB_PKCS7_ED25519_MISMATCH,
+};
+
+enum class CertificateSignatureResult : u8 {
+    MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK,
+    MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED,
+    MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH,
+    MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED,
+};
+
+enum class CertificateIssuerResult : u8 {
+    MINIOS_LIB_PKCS7_CERT_ISSUER_OK,
+    MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER,
+    MINIOS_LIB_PKCS7_CERT_ISSUER_CA_INVALID,
+    MINIOS_LIB_PKCS7_CERT_ISSUER_BAD_SIGNATURE,
+    MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED,
 };
 
 bool oid_matches(const DerTlv& tlv, const u8* oid, usize oid_length) {
@@ -629,6 +659,118 @@ bool parse_public_key(const DerTlv& spki_tlv, X509Info& out) {
     return false;
 }
 
+bool parse_basic_constraints_value(const u8* data, usize length, X509Info& out) {
+    DerCursor cursor{data, length, 0};
+    DerTlv sequence{};
+    if (!cursor_expect(cursor, MINIOS_LIB_PKCS7_TAG_SEQUENCE, sequence) || !cursor.empty()) {
+        return false;
+    }
+    DerCursor inner{sequence.value, sequence.length, 0};
+    bool ca = false;
+    i32 path_length = MINIOS_LIB_PKCS7_CERT_PATH_LEN_UNLIMITED;
+    if (!inner.empty()) {
+        DerTlv field{};
+        if (!cursor_read(inner, field)) {
+            return false;
+        }
+        if (field.tag == MINIOS_LIB_PKCS7_TAG_BOOLEAN) {
+            if (field.length != 1) {
+                return false;
+            }
+            ca = field.value[0] != 0;
+            if (!inner.empty()) {
+                if (!cursor_read(inner, field)) {
+                    return false;
+                }
+                if (field.tag != MINIOS_LIB_PKCS7_TAG_INTEGER || !field.length) {
+                    return false;
+                }
+                if (!ca) {
+                    return false;
+                }
+                usize offset = 0;
+                while (offset + 1 < field.length && field.value[offset] == 0) {
+                    ++offset;
+                }
+                if ((field.value[offset] & 0x80U) != 0) {
+                    return false;
+                }
+                const auto bytes = field.length - offset;
+                if (bytes <= sizeof(u32)) {
+                    u64 value = 0;
+                    for (usize i = 0; i < bytes; ++i) {
+                        value = (value << 8) | field.value[offset + i];
+                    }
+                    if (value <= MINIOS_LIB_PKCS7_MAX_CHAIN_DEPTH) {
+                        path_length = static_cast<i32>(value);
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    if (!inner.empty()) {
+        return false;
+    }
+    out.is_ca = ca;
+    out.path_length = path_length;
+    out.has_basic_constraints = true;
+    return true;
+}
+
+bool parse_x509_extensions(const DerTlv& extensions_tlv, X509Info& out) {
+    DerCursor outer{extensions_tlv.value, extensions_tlv.length, 0};
+    DerTlv sequence{};
+    if (!cursor_expect(outer, MINIOS_LIB_PKCS7_TAG_SEQUENCE, sequence) || !outer.empty()) {
+        return false;
+    }
+    DerCursor list{sequence.value, sequence.length, 0};
+    while (!list.empty()) {
+        DerTlv extension{};
+        if (!cursor_expect(list, MINIOS_LIB_PKCS7_TAG_SEQUENCE, extension)) {
+            return false;
+        }
+        DerCursor fields{extension.value, extension.length, 0};
+        DerTlv oid{};
+        if (!cursor_expect(fields, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
+            return false;
+        }
+        if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_BASIC_CONSTRAINTS, sizeof(MINIOS_LIB_PKCS7_OID_BASIC_CONSTRAINTS))) {
+            if (out.has_basic_constraints) {
+                return false;
+            }
+            if (!fields.empty()) {
+                const auto saved = fields.offset;
+                DerTlv critical{};
+                if (!cursor_read(fields, critical)) {
+                    return false;
+                }
+                if (critical.tag != MINIOS_LIB_PKCS7_TAG_BOOLEAN) {
+                    fields.offset = saved;
+                } else if (critical.length != 1) {
+                    return false;
+                }
+            }
+            DerTlv value{};
+            if (!cursor_expect(fields, MINIOS_LIB_PKCS7_TAG_OCTET_STRING, value) || !fields.empty()) {
+                return false;
+            }
+            if (!parse_basic_constraints_value(value.value, value.length, out)) {
+                return false;
+            }
+        } else {
+            while (!fields.empty()) {
+                DerTlv skip{};
+                if (!cursor_read(fields, skip)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool parse_x509(const u8* der, usize size, X509Info& out) {
     if (!der || !size) {
         return false;
@@ -657,8 +799,12 @@ bool parse_x509(const u8* der, usize size, X509Info& out) {
     if (!certificate_body.empty()) {
         return false;
     }
-    (void)signature_algorithm;
-    (void)signature_value;
+    out.tbs = tbs.raw;
+    out.tbs_length = tbs.raw_length;
+    out.signature_algorithm = signature_algorithm.value;
+    out.signature_algorithm_length = signature_algorithm.length;
+    out.signature_value = signature_value.value;
+    out.signature_value_length = signature_value.length;
     DerCursor tbs_cursor{tbs.value, tbs.length, 0};
     DerTlv serial{};
     if (!cursor_read(tbs_cursor, serial)) {
@@ -689,17 +835,29 @@ bool parse_x509(const u8* der, usize size, X509Info& out) {
         return false;
     }
     (void)validity;
-    (void)subject;
     DerTlv spki{};
     if (!cursor_expect(tbs_cursor, MINIOS_LIB_PKCS7_TAG_SEQUENCE, spki)) {
         return false;
     }
     out.issuer = issuer.raw;
     out.issuer_length = issuer.raw_length;
+    out.subject = subject.raw;
+    out.subject_length = subject.raw_length;
     out.serial = serial.value;
     out.serial_length = serial.length;
     out.spki = spki.raw;
     out.spki_length = spki.raw_length;
+    while (!tbs_cursor.empty()) {
+        DerTlv extra{};
+        if (!cursor_read(tbs_cursor, extra)) {
+            return false;
+        }
+        if (extra.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_3) {
+            if (!parse_x509_extensions(extra, out)) {
+                return false;
+            }
+        }
+    }
     if (!parse_public_key(spki, out)) {
         return false;
     }
@@ -2300,6 +2458,223 @@ PssParamsResult parse_pss_params(const DerTlv& parameter, HashAlgorithm digest_a
     }
     return PssParamsResult::MINIOS_LIB_PKCS7_PSS_OK;
 }
+CertificateSignatureResult verify_certificate_signature(const X509Info& child, const X509Info& issuer) {
+    if (!child.tbs || !child.tbs_length) {
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+    }
+    if (!child.signature_algorithm || !child.signature_value) {
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+    }
+    if (child.signature_value_length < 2 || child.signature_value[0] != 0) {
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+    }
+    DerCursor alg{child.signature_algorithm, child.signature_algorithm_length, 0};
+    DerTlv oid{};
+    if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+    }
+    DerTlv parameter{};
+    bool has_parameter = false;
+    if (!alg.empty()) {
+        if (!cursor_read(alg, parameter)) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        has_parameter = true;
+    }
+    if (!alg.empty()) {
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+    }
+    const auto plain_parameter =
+        !has_parameter || (parameter.tag == MINIOS_LIB_PKCS7_TAG_NULL && parameter.length == 0);
+    const auto* const signature = child.signature_value + 1;
+    const auto signature_length = child.signature_value_length - 1;
+    if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA)) ||
+        oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA))) {
+        if (!plain_parameter) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        if (issuer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+        }
+        const auto sha256 =
+            oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA));
+        const auto algorithm =
+            sha256 ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256 : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
+        const auto digest = hash_data(algorithm, child.tbs, child.tbs_length);
+        const auto result = rsa_verify_pkcs1_v15(issuer, signature, signature_length, digest, algorithm);
+        if (result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
+        }
+        if (result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+    }
+    if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256)) ||
+        oid_matches(oid, MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512))) {
+        if (!plain_parameter) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        const auto issuer_is_ecdsa = issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521;
+        if (!issuer_is_ecdsa) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+        }
+        const auto sha256 =
+            oid_matches(oid, MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256));
+        const auto algorithm =
+            sha256 ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256 : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
+        const auto digest = hash_data(algorithm, child.tbs, child.tbs_length);
+        const auto result = ecdsa_verify(issuer, signature, signature_length, digest);
+        if (result == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_OK) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
+        }
+        if (result == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+    }
+    if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_ED25519, sizeof(MINIOS_LIB_PKCS7_OID_ED25519))) {
+        if (!plain_parameter) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        if (issuer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+        }
+        const auto result = ed25519_verify(issuer, child.tbs, child.tbs_length, signature, signature_length);
+        if (result == Ed25519VerifyResult::MINIOS_LIB_PKCS7_ED25519_OK) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
+        }
+        if (result == Ed25519VerifyResult::MINIOS_LIB_PKCS7_ED25519_MALFORMED) {
+            return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
+        }
+        return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
+    }
+    return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED;
+}
+
+bool certificate_names_match(const X509Info& child, const X509Info& issuer) {
+    if (child.issuer_length != issuer.subject_length) {
+        return false;
+    }
+    return memcmp(child.issuer, issuer.subject, child.issuer_length) == 0;
+}
+
+bool certificate_is_same(const X509Info& lhs, const X509Info& rhs) {
+    if (!spki_matches(lhs, rhs)) {
+        return false;
+    }
+    if (lhs.issuer_length != rhs.issuer_length) {
+        return false;
+    }
+    if (memcmp(lhs.issuer, rhs.issuer, lhs.issuer_length) != 0) {
+        return false;
+    }
+    return integers_equal(lhs.serial, lhs.serial_length, rhs.serial, rhs.serial_length);
+}
+
+CertificateIssuerResult validate_certificate_issuer(const X509Info& child, const X509Info& issuer, usize ca_below) {
+    if (!certificate_names_match(child, issuer)) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER;
+    }
+    if (!issuer.is_ca) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_CA_INVALID;
+    }
+    if (issuer.path_length >= 0 && ca_below > static_cast<usize>(issuer.path_length)) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_CA_INVALID;
+    }
+    const auto signature = verify_certificate_signature(child, issuer);
+    if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_OK;
+    }
+    if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED;
+    }
+    return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_BAD_SIGNATURE;
+}
+
+__attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certificate* included, usize included_count,
+                                                               const Pkcs7Certificate* trusted, usize trusted_count,
+                                                               const X509Info& current, usize ca_below, usize depth,
+                                                               u32 used_included_mask) {
+    bool saw_unsupported = false;
+    bool saw_unknown = false;
+    bool saw_invalid = false;
+    for (usize i = 0; i < included_count; ++i) {
+        if ((used_included_mask & (1U << i)) != 0) {
+            continue;
+        }
+        X509Info candidate{};
+        if (!parse_x509(included[i].der, included[i].size, candidate)) {
+            continue;
+        }
+        if (certificate_is_same(candidate, current)) {
+            continue;
+        }
+        const auto validation = validate_certificate_issuer(current, candidate, ca_below);
+        if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER) {
+            continue;
+        }
+        if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED) {
+            saw_unsupported = true;
+            continue;
+        }
+        if (validation != CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_OK) {
+            saw_invalid = true;
+            continue;
+        }
+        if (trusted_matches_spki(trusted, trusted_count, candidate)) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;
+        }
+        if (depth >= MINIOS_LIB_PKCS7_MAX_CHAIN_DEPTH) {
+            saw_invalid = true;
+            continue;
+        }
+        const auto nested = verify_certificate_chain(included, included_count, trusted, trusted_count, candidate,
+                                                     ca_below + 1, depth + 1, used_included_mask | (1U << i));
+        if (nested == Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;
+        }
+        if (nested == Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED) {
+            saw_unsupported = true;
+        } else if (nested == Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY) {
+            saw_unknown = true;
+        } else {
+            saw_invalid = true;
+        }
+    }
+    for (usize i = 0; i < trusted_count; ++i) {
+        X509Info candidate{};
+        if (!parse_x509(trusted[i].der, trusted[i].size, candidate)) {
+            continue;
+        }
+        const auto validation = validate_certificate_issuer(current, candidate, ca_below);
+        if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER) {
+            continue;
+        }
+        if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED) {
+            saw_unsupported = true;
+            continue;
+        }
+        if (validation != CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_OK) {
+            saw_invalid = true;
+            continue;
+        }
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;
+    }
+    if (saw_unsupported) {
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+    }
+    if (saw_unknown) {
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY;
+    }
+    if (saw_invalid) {
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE;
+    }
+    return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY;
+}
+
 }  // namespace
 
 bool pkcs7_validate_certificate(const u8* der, usize size) {
@@ -2555,7 +2930,11 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     if (included_count) {
         if (find_included_signer(included, included_count, sid, signer)) {
             if (!trusted_matches_spki(trusted, trusted_count, signer)) {
-                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY;
+                const auto chain =
+                    verify_certificate_chain(included, included_count, trusted, trusted_count, signer, 0, 0, 0);
+                if (chain != Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
+                    return chain;
+                }
             }
             resolved = true;
         }

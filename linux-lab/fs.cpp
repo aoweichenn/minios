@@ -12828,6 +12828,11 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT[] = "/tmp/abi/cgroup-mount/parent/child/memory.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_CURRENT[] =
+    "/tmp/abi/cgroup-mount/parent/child/memory.swap.current";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX[] = "/tmp/abi/cgroup-mount/parent/child/memory.swap.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_EVENTS[] =
+    "/tmp/abi/cgroup-mount/parent/child/memory.swap.events";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_STAT[] = "/tmp/abi/cgroup-mount/cgroup.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_GROUP[] = "/tmp/abi/cgroup-mount/statgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_A[] = "/tmp/abi/cgroup-mount/statgroup/a";
@@ -19174,6 +19179,42 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "pagetables 0")) {
         return 122;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_CURRENT, "0\n")) {
+        return 128;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "max\n")) {
+        return 128;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_EVENTS, "high 0")) {
+        return 128;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_EVENTS, "max 0")) {
+        return 128;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_EVENTS, "fail 0")) {
+        return 128;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "bogus\n", EINVAL)) {
+        return 129;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "0\n")) {
+        return 129;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "0\n")) {
+        return 129;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "4096\n")) {
+        return 129;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "4096\n")) {
+        return 129;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "max\n")) {
+        return 129;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_SWAP_MAX, "max\n")) {
+        return 129;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_STAT, "nr_descendants ")) {
         return 123;

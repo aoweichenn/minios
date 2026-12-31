@@ -122,6 +122,11 @@ struct Cgroup {
     u64 memory_peak_pages = 0;
     u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
     u64 memory_oom_rejects = 0;
+    bool memory_swap_max_set = false;
+    u64 memory_swap_max_pages = 0;
+    u64 memory_swap_current_pages = 0;
+    u64 memory_swap_max_events = 0;
+    u64 memory_swap_fail_events = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
     u64 cpu_period_ticks = 100;
     u64 period_start = 0;
@@ -145,6 +150,9 @@ struct Cgroup {
     void release_kernel(u64 bytes);
     bool try_charge_memory(u64 pages);
     void uncharge_memory(u64 pages);
+    bool try_charge_swap(u64 pages);
+    void uncharge_swap(u64 pages);
+    void note_swap_fail();
     bool account_cpu(u64 ticks);
     // 在定时中断中按当前时间结算一个用户 tick。返回节流至下一周期所需的 tick 数。
     u64 charge_tick(u64 now);

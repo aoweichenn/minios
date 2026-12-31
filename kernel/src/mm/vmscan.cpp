@@ -57,6 +57,7 @@ struct SwapSlot {
     u16 comp_len = 0;
     u16 raw_frame_idx = 0;
     u8* comp_buf = nullptr;
+    proc::Cgroup* owner_group = nullptr;
 };
 static_assert(MINIOS_MM_SWAP_RESERVED_FRAMES <= UINT16_MAX);
 static_assert(MINIOS_MM_ZSWAP_LIMIT_BYTES <= UINT16_MAX);
@@ -148,9 +149,13 @@ void free_slot_storage_locked(SwapSlot& slot) {
     if (slot.state == MINIOS_MM_SWAP_RAW_STATE) {
         g_raw_frame_used[slot.raw_frame_idx] = false;
     }
+    auto* const owner_group = slot.owner_group;
     slot = {};
     if (g_swap_used_slots > 0) {
         --g_swap_used_slots;
+    }
+    if (owner_group) {
+        owner_group->uncharge_swap(1);
     }
 }
 
@@ -354,18 +359,27 @@ void rmap_remove_all_mm(MmStruct* mm) {
     }
 }
 
-i64 swap_alloc_slot() {
+i64 swap_alloc_slot(proc::Cgroup* owner) {
     sync::IrqLockGuard g(g_swap_lock);
     for (usize offset = 0; offset < MINIOS_MM_SWAP_SLOT_LIMIT; ++offset) {
         const auto i = (g_next_slot + offset) % MINIOS_MM_SWAP_SLOT_LIMIT;
         if (g_swap_slots[i].state == MINIOS_MM_SWAP_FREE_STATE) {
+            if (owner) {
+                if (!owner->try_charge_swap(1)) {
+                    return -1;
+                }
+            }
             g_swap_slots[i] = SwapSlot{};
             g_swap_slots[i].state = MINIOS_MM_SWAP_RESERVED_STATE;
             g_swap_slots[i].refcount = 1;
+            g_swap_slots[i].owner_group = owner;
             ++g_swap_used_slots;
             g_next_slot = (i + 1) % MINIOS_MM_SWAP_SLOT_LIMIT;
             return static_cast<i64>(i);
         }
+    }
+    if (owner) {
+        owner->note_swap_fail();
     }
     return -1;
 }
@@ -570,6 +584,19 @@ static bool split_cold_mapping(RmapEntry& entry, paddr_t pa, u64*& pte, i32& lev
     return maps_frame(pte, level, pa);
 }
 
+static proc::Cgroup* swap_owner_group(TrackedPage* tp, MmStruct* owner) {
+    if (owner && owner->group) {
+        return owner->group;
+    }
+    for (auto* rcur = tp->rmap_list.next; rcur != &tp->rmap_list; rcur = rcur->next) {
+        auto* const ent = lib::container_of(rcur, &RmapEntry::page_link);
+        if (ent->mm && ent->mm->group) {
+            return ent->mm->group;
+        }
+    }
+    return nullptr;
+}
+
 static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
     if (!g_initialized || target_reclaim == 0) {
         return 0;
@@ -659,12 +686,16 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
         }
 
         // Pass 2: Cold page! Allocate swap slot & persist 4 KiB page contents
-        i64 slot = swap_alloc_slot();
+        auto* const swap_owner = swap_owner_group(tp, owner);
+        i64 slot = swap_alloc_slot(swap_owner);
         if (slot < 0) {
-            break;  // Swap space full
+            break;  // Swap space full or cgroup swap.max rejected
         }
         if (!swap_write(static_cast<u64>(slot), tp->pa)) {
             swap_free_slot(static_cast<u64>(slot));
+            if (swap_owner) {
+                swap_owner->note_swap_fail();
+            }
             break;
         }
 

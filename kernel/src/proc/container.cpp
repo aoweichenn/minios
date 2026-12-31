@@ -73,6 +73,32 @@ void Cgroup::uncharge_memory(u64 pages) {
     }
 }
 
+bool Cgroup::try_charge_swap(u64 pages) {
+    sync::IrqLockGuard guard(this->lock);
+    const auto limit = this->memory_swap_max_set ? this->memory_swap_max_pages : UINT64_MAX;
+    if (this->memory_swap_current_pages > limit || pages > limit - this->memory_swap_current_pages) {
+        ++this->memory_swap_max_events;
+        ++this->memory_swap_fail_events;
+        return false;
+    }
+    this->memory_swap_current_pages += pages;
+    return true;
+}
+
+void Cgroup::uncharge_swap(u64 pages) {
+    sync::IrqLockGuard guard(this->lock);
+    if (this->memory_swap_current_pages >= pages) {
+        this->memory_swap_current_pages -= pages;
+    } else {
+        this->memory_swap_current_pages = 0;
+    }
+}
+
+void Cgroup::note_swap_fail() {
+    sync::IrqLockGuard guard(this->lock);
+    ++this->memory_swap_fail_events;
+}
+
 bool Cgroup::account_cpu(u64 ticks) {
     sync::IrqLockGuard g(this->lock);
     const auto remaining = UINT64_MAX - this->cpu_used_ticks;
@@ -175,6 +201,11 @@ void init() {
     g_root_cgroup.memory_current_pages = 0;
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_oom_rejects = 0;
+    g_root_cgroup.memory_swap_max_set = false;
+    g_root_cgroup.memory_swap_max_pages = 0;
+    g_root_cgroup.memory_swap_current_pages = 0;
+    g_root_cgroup.memory_swap_max_events = 0;
+    g_root_cgroup.memory_swap_fail_events = 0;
     g_root_cgroup.cpu_used_ticks = 0;
     g_root_cgroup.cpu_total_ticks = 0;
     g_root_cgroup.cpu_periods = 0;

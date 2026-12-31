@@ -5,6 +5,9 @@
 namespace sched {
 struct Task;
 }
+namespace proc {
+struct Cgroup;
+}
 
 namespace mm {
 
@@ -77,8 +80,8 @@ void rmap_remove_all_mm(MmStruct* mm);
 // Swap-Out / Swap-In Subsystem (RLE zswap + pre-reserved Swap Arena)
 // ---------------------------------------------------------------------------
 
-// Allocate a free swap slot (returns -1 if swap space full)
-i64 swap_alloc_slot();
+// Allocate a free swap slot (returns -1 if swap space full or owner swap.max rejects)
+i64 swap_alloc_slot(proc::Cgroup* owner = nullptr);
 
 // Increment reference count of a swap slot (used when COW-forking a swapped-out
 // PTE)

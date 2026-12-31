@@ -15,6 +15,7 @@
 #include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <tests/memory.hpp>
 
@@ -174,6 +175,61 @@ void check_swap_io() {
         "[deep-mm] B1 rmap + Active/Inactive LRU + zswap/Swap-Out/In: "
         "PASS (out=+%lu, in=+%lu, zswap=4096B->%luB)\n",
         vs_after.swap_outs - vs_before.swap_outs, vs_after.swap_ins - vs_before.swap_ins, vs_mid.zswap_stored_bytes);
+}
+
+void check_cgroup_swap_limit() {
+    constexpr char MINIOS_TESTS_RECLAIM_SWAP_GROUP_NAME[] = "swap-limit";
+    constexpr u8 MINIOS_TESTS_RECLAIM_SWAP_PATTERN = 0xA5;
+    const auto groups_before = proc::container::group_count();
+    auto* const group = proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_SWAP_GROUP_NAME, 0, 0);
+    KASSERT(group != nullptr, "swap: cgroup fixture");
+    MmStruct* space = mm_create();
+    KASSERT(space != nullptr, "swap: mm fixture");
+    const auto bound = mm::bind_memory_group(space, group);
+    KASSERT(bound, "swap: bind memory group");
+    space->cpu_mask.add(arch::current_cpu().cpu_index);
+    const vaddr_t base = mm_mmap_anon(space, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES,
+                                      mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(base != 0, "swap: mmap fixture");
+    const auto faulted = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(faulted, "swap: demand fault fixture");
+    paddr_t resident = 0;
+    KASSERT(sv39::translate(space->page_table, base, resident), "swap: fixture translation");
+    memset(arch::direct_ptr<void>(resident), MINIOS_TESTS_RECLAIM_SWAP_PATTERN, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    group->memory_swap_max_set = true;
+    group->memory_swap_max_pages = 0;
+    vmscan::shrink_active_list(64);
+    vmscan::shrink_active_list(64);
+    const auto rejected = vmscan::shrink_inactive_list(1);
+    KASSERT(rejected == 0, "swap: max=0 still swapped page out");
+    KASSERT(group->memory_swap_current_pages == 0, "swap: rejected page charged");
+    KASSERT(group->memory_swap_max_events == 1, "swap: max event not counted");
+    KASSERT(group->memory_swap_fail_events == 1, "swap: fail event not counted");
+    paddr_t still_resident = 0;
+    KASSERT(sv39::translate(space->page_table, base, still_resident), "swap: rejected page left mapping");
+    group->memory_swap_max_pages = 1;
+    const auto swapped = vmscan::shrink_inactive_list(1);
+    KASSERT(swapped == 1, "swap: allowed page not swapped out");
+    KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
+    i32 level = -1;
+    u64* const pte = sv39::lookup_pte_raw(space->page_table, base, &level);
+    KASSERT(pte != nullptr, "swap: missing PTE after swap-out");
+    KASSERT(level == 0, "swap: unexpected PTE level");
+    KASSERT(sv39::is_swap_pte(*pte), "swap: page not converted to swap PTE");
+    const auto restored = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(restored, "swap: cgroup swap-in failed");
+    KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
+    KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
+    const auto* const restored_ptr = reinterpret_cast<const u8*>(still_resident);
+    (void)restored_ptr;
+    paddr_t restored_pa = 0;
+    KASSERT(sv39::translate(space->page_table, base, restored_pa), "swap: restored translation missing");
+    const auto* const restored_bytes = arch::direct_ptr<const u8>(restored_pa);
+    KASSERT(restored_bytes[0] == MINIOS_TESTS_RECLAIM_SWAP_PATTERN, "swap: cgroup swap-in data mismatch");
+    mm_destroy(space);
+    proc::container::destroy_cgroup(group);
+    KASSERT(proc::container::group_count() == groups_before, "swap: cgroup fixture leaked");
+    lib::kprintf("[reclaim] cgroup memory.swap limit: PASS\n");
 }
 
 void check_oom_selection() {
@@ -610,6 +666,7 @@ void check_reclaim() {
     check_swap_slots();
     check_slot_lifetime();
     check_swap_io();
+    check_cgroup_swap_limit();
     check_oom_selection();
     check_file_mappings();
     check_huge_pages();

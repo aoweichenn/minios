@@ -1277,6 +1277,60 @@ static u64 ptrace_child_message(const Task* parent, const Task& child, u32 fallb
     return fallback_pid;
 }
 
+void complete_vfork(Task& child) {
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    auto* const waiter = child.vfork_parent;
+    if (!waiter) {
+        return;
+    }
+    child.vfork_parent = nullptr;
+    waiter->vfork_completed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (waiter->process) {
+        detail::notify_change_locked(*waiter->process);
+    }
+}
+
+void cancel_vfork_wait(Task& parent) {
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    for (auto* node = g_all_tasks.next; node != &g_all_tasks; node = node->next) {
+        auto* const task = lib::container_of(node, &Task::all_link);
+        if (task->vfork_parent == &parent) {
+            task->vfork_parent = nullptr;
+        }
+    }
+    parent.vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void dispatch_fork_ptrace_events(Task& parent, arch::trap::TrapFrame* parent_tf, u32 ptrace_event, u64 message,
+                                 const ForkOptions& options) {
+    if (!parent_tf && !options.vfork) {
+        return;
+    }
+    if (parent_tf && !options.untraced) {
+        (void)ptrace_event_stop(parent, *parent_tf, ptrace_event, message);
+    }
+    if (!options.vfork) {
+        return;
+    }
+    while (!parent.vfork_completed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        if (parent.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            cancel_vfork_wait(parent);
+            return;
+        }
+        sleep_until(parent.process->changes, [&] {
+            const auto completed = parent.vfork_completed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+            return completed || parent.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        });
+    }
+    parent.vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (parent.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    if (parent_tf) {
+        (void)ptrace_event_stop(parent, *parent_tf, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_VFORK_DONE, message);
+    }
+}
+
 u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
                       const PidRequest* requested_pids, u32 ptrace_event, ForkOptions options) {
     auto* const parent_task = current();
@@ -1305,6 +1359,10 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
     }
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto message = ptrace_child_message(parent_task, *child, pid);
+    if (options.vfork && parent_task) {
+        parent_task->vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        child->vfork_parent = parent_task;
+    }
     const auto published = publish_child(child, namespace_created, false, ptrace_event, options);
     if (!published) {
         if (namespace_created) {
@@ -1314,9 +1372,7 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
         return 0;
     }
     if (parent_task && parent_task->process) {
-        if (parent_tf && !options.untraced) {
-            (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
-        }
+        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, message, options);
     }
     return pid;
 }
@@ -1337,6 +1393,10 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     apply_requested_pids(*child, requested_pids);
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto message = ptrace_child_message(parent_task, *child, pid);
+    if (options.vfork && parent_task) {
+        parent_task->vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        child->vfork_parent = parent_task;
+    }
     const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event, options);
     if (!published) {
         if (namespaces.user_ns) {
@@ -1348,9 +1408,7 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     }
     namespaces.user_ns = nullptr;
     if (parent_task && parent_task->process) {
-        if (parent_tf && !options.untraced) {
-            (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
-        }
+        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, message, options);
     }
     return pid;
 }
@@ -1818,6 +1876,7 @@ namespace {
             terminate_group(exit_code);
         }
         ptrace_exit_event(*self, exit_code);
+        complete_vfork(*self);
         if (self->clear_child_tid) {
             proc::linux_abi::clear_tid(self->clear_child_tid);
         }

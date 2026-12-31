@@ -177,6 +177,10 @@ struct Task {
     bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
     proc::seccomp::ThreadState seccomp{};  // 每线程独立的 seccomp 模式与过滤链头引用
 
+    // CLONE_VFORK 父子同步：子任务保存等待中的父任务，完成后置位父任务的完成标志。
+    Task* vfork_parent = nullptr;
+    lib::Atomic<bool> vfork_completed{false};
+
     // Linux ptrace 状态按线程独立。tracer 进程对象在跟踪关系存续期间由任务表保护。
     Process* ptrace_tracer = nullptr;
     u32 ptrace_options = 0;

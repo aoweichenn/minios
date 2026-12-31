@@ -52,7 +52,12 @@ struct ForkOptions {
     bool same_parent = false;
     bool inherit_ptrace = false;
     bool untraced = false;
+    bool vfork = false;
 };
+// 子任务 exec 成功或退出时结束父任务的 CLONE_VFORK 等待；无等待者时无操作。
+void complete_vfork(Task& child);
+// 取消父任务的 CLONE_VFORK 等待，解除子任务中的等待者指针，避免父任务回收后悬挂。
+void cancel_vfork_wait(Task& parent);
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
 [[nodiscard]] u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,

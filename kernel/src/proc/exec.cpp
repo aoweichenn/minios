@@ -610,6 +610,7 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
     }
     next.commit(task, frame, path.data(), 0, *args);
     sched::finish_exec();
+    sched::complete_vfork(task);
     sched::ptrace_exec_event(task, frame, old_tid);
     return 0;
 }

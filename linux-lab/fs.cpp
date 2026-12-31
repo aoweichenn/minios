@@ -150,6 +150,7 @@ constexpr uint32_t MINIOS_LAB_FS_PTRACE_SECCOMP_GET_METADATA_REQUEST = 0x420DU;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_GET_SYSCALL_INFO_REQUEST = 0x420EU;
 constexpr uint64_t MINIOS_LAB_FS_CLONE_PARENT_FLAG = 0x00008000ULL;
 constexpr uint64_t MINIOS_LAB_FS_CLONE_PTRACE_FLAG = 0x00002000ULL;
+constexpr uint64_t MINIOS_LAB_FS_CLONE_VFORK_FLAG = 0x00004000ULL;
 constexpr uint64_t MINIOS_LAB_FS_CLONE_UNTRACED_FLAG = 0x00800000ULL;
 constexpr uint64_t MINIOS_LAB_FS_CLONE3_ARGS_BYTES = 88;
 struct LabCloneArgs {
@@ -217,14 +218,18 @@ constexpr uint32_t MINIOS_LAB_FS_PTRACE_POKEUSER_REQUEST = 6U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_GETFPREGS_REQUEST = 14U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_SETFPREGS_REQUEST = 15U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEFORK = 1U << 1;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEVFORK = 1U << 2;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACECLONE = 1U << 3;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEEXEC = 1U << 4;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEVFORKDONE = 1U << 5;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_TRACEEXIT = 1U << 6;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_EXITKILL = 1U << 20;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_O_SUSPEND_SECCOMP = 1U << 21;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_FORK = 1U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_VFORK = 2U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_CLONE = 3U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_EXEC = 4U;
+constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_VFORK_DONE = 5U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_EVENT_EXIT = 6U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_NT_PRFPREG = 2U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_REGISTER_COUNT = 32U;
@@ -8563,6 +8568,427 @@ int32_t procinfo_ptrace_clone_untraced_scenario() {
     return 0;
 }
 
+int32_t procinfo_ptrace_vfork_exit_scenario() {
+    const auto tracee = fork();
+    if (tracee < 0) {
+        return 1;
+    }
+    if (!tracee) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(2);
+        }
+        const auto child = syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_CLONE_VFORK_FLAG), 0, 0, 0, 0);
+        if (child < 0) {
+            _exit(3);
+        }
+        if (!child) {
+            _exit(MINIOS_LAB_FS_PTRACE_EVENT_CHILD_EXIT_CODE);
+        }
+        _exit(0);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(tracee, SIGSTOP, status)) {
+        return 2;
+    }
+    const uint32_t options =
+        MINIOS_LAB_FS_PTRACE_O_TRACEVFORK | MINIOS_LAB_FS_PTRACE_O_TRACEVFORKDONE | MINIOS_LAB_FS_PTRACE_O_TRACEEXIT;
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, tracee, 0, options) != 0) {
+        return 3;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tracee, 0, 0) != 0) {
+        return 4;
+    }
+    pid_t child_pid = -1;
+    bool saw_vfork = false;
+    bool saw_vfork_done = false;
+    bool saw_child_initial = false;
+    bool saw_child_exit = false;
+    bool saw_tracee_exit = false;
+    bool saw_child_final = false;
+    bool saw_tracee_final = false;
+    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PTRACE_EVENT_MAX_WAITS; ++attempt) {
+        if (saw_child_final && saw_tracee_final) {
+            break;
+        }
+        status = 0;
+        const auto waited = waitpid(-1, &status, 0);
+        if (waited <= 0) {
+            return 5;
+        }
+        if (waited == tracee) {
+            if (WIFSTOPPED(status)) {
+                const auto signal = WSTOPSIG(status);
+                const auto event = static_cast<uint32_t>(status) >> 16;
+                if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_VFORK) {
+                    unsigned long message = 0;
+                    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, tracee, 0,
+                                             reinterpret_cast<uint64_t>(&message)) != 0) {
+                        return 6;
+                    }
+                    if (message == 0) {
+                        return 6;
+                    }
+                    if (child_pid >= 0 && child_pid != static_cast<pid_t>(message)) {
+                        return 6;
+                    }
+                    child_pid = static_cast<pid_t>(message);
+                    siginfo_t info{};
+                    if (!procinfo_ptrace_get_siginfo(tracee, info)) {
+                        return 7;
+                    }
+                    const auto expected_code =
+                        static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_VFORK << 8) | static_cast<uint32_t>(SIGTRAP));
+                    if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                        return 7;
+                    }
+                    LabPtraceSyscallInfo syscall_info{};
+                    if (procinfo_ptrace_get_syscall_info(tracee, MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_BYTES,
+                                                         syscall_info) !=
+                            MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_NONE_BYTES ||
+                        syscall_info.op != MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_NONE) {
+                        return 8;
+                    }
+                    saw_vfork = true;
+                } else if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_VFORK_DONE) {
+                    unsigned long message = 0;
+                    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, tracee, 0,
+                                             reinterpret_cast<uint64_t>(&message)) != 0) {
+                        return 9;
+                    }
+                    if (message == 0 || static_cast<pid_t>(message) != child_pid) {
+                        return 9;
+                    }
+                    if (!saw_vfork || !saw_child_initial) {
+                        return 10;
+                    }
+                    if (!saw_child_exit) {
+                        return 10;
+                    }
+                    siginfo_t info{};
+                    if (!procinfo_ptrace_get_siginfo(tracee, info)) {
+                        return 11;
+                    }
+                    const auto expected_code = static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_VFORK_DONE << 8) |
+                                                                    static_cast<uint32_t>(SIGTRAP));
+                    if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                        return 11;
+                    }
+                    LabPtraceSyscallInfo syscall_info{};
+                    if (procinfo_ptrace_get_syscall_info(tracee, MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_BYTES,
+                                                         syscall_info) !=
+                            MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_NONE_BYTES ||
+                        syscall_info.op != MINIOS_LAB_FS_PTRACE_SYSCALL_INFO_NONE) {
+                        return 12;
+                    }
+                    saw_vfork_done = true;
+                } else if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_EXIT) {
+                    unsigned long message = 1;
+                    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, tracee, 0,
+                                             reinterpret_cast<uint64_t>(&message)) != 0 ||
+                        message != 0) {
+                        return 13;
+                    }
+                    siginfo_t info{};
+                    if (!procinfo_ptrace_get_siginfo(tracee, info)) {
+                        return 14;
+                    }
+                    const auto expected_code =
+                        static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_EXIT << 8) | static_cast<uint32_t>(SIGTRAP));
+                    if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                        return 14;
+                    }
+                    saw_tracee_exit = true;
+                } else if (signal == SIGCHLD && event == 0) {
+                } else {
+                    return 15;
+                }
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tracee, 0, 0) != 0) {
+                    return 16;
+                }
+            } else if (WIFEXITED(status)) {
+                if (WEXITSTATUS(status) != 0) {
+                    return 17;
+                }
+                saw_tracee_final = true;
+            } else {
+                return 18;
+            }
+            continue;
+        }
+        if (child_pid < 0) {
+            child_pid = waited;
+        }
+        if (waited != child_pid) {
+            return 19;
+        }
+        if (WIFSTOPPED(status)) {
+            const auto signal = WSTOPSIG(status);
+            const auto event = static_cast<uint32_t>(status) >> 16;
+            if (signal == SIGSTOP && event == 0) {
+                unsigned long message = 1;
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, waited, 0,
+                                         reinterpret_cast<uint64_t>(&message)) != 0 ||
+                    message != 0) {
+                    return 20;
+                }
+                siginfo_t info{};
+                if (!procinfo_ptrace_get_siginfo(waited, info)) {
+                    return 21;
+                }
+                if (info.si_signo != SIGSTOP || info.si_code != 0) {
+                    return 21;
+                }
+                saw_child_initial = true;
+            } else if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_EXIT) {
+                unsigned long message = 0;
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, waited, 0,
+                                         reinterpret_cast<uint64_t>(&message)) != 0 ||
+                    message != MINIOS_LAB_FS_PTRACE_EVENT_CHILD_EXIT_MESSAGE) {
+                    return 22;
+                }
+                siginfo_t info{};
+                if (!procinfo_ptrace_get_siginfo(waited, info)) {
+                    return 23;
+                }
+                const auto expected_code =
+                    static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_EXIT << 8) | static_cast<uint32_t>(SIGTRAP));
+                if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                    return 23;
+                }
+                saw_child_exit = true;
+            } else {
+                return 24;
+            }
+            if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, waited, 0, 0) != 0) {
+                return 25;
+            }
+        } else if (WIFEXITED(status)) {
+            if (WEXITSTATUS(status) != MINIOS_LAB_FS_PTRACE_EVENT_CHILD_EXIT_CODE) {
+                return 26;
+            }
+            saw_child_final = true;
+        } else {
+            return 27;
+        }
+    }
+    if (!saw_vfork || !saw_vfork_done) {
+        return 28;
+    }
+    if (!saw_child_initial || !saw_child_exit) {
+        return 28;
+    }
+    if (!saw_tracee_exit || !saw_child_final) {
+        return 28;
+    }
+    if (!saw_tracee_final) {
+        return 28;
+    }
+    return 0;
+}
+
+int32_t procinfo_ptrace_vfork_exec_scenario() {
+    const auto tracee = fork();
+    if (tracee < 0) {
+        return 1;
+    }
+    if (!tracee) {
+        if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        if (raise(SIGSTOP) != 0) {
+            _exit(2);
+        }
+        const auto child = syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_CLONE_VFORK_FLAG), 0, 0, 0, 0);
+        if (child < 0) {
+            _exit(3);
+        }
+        if (!child) {
+            const char* const args[] = {"/musl", "vforkexecchild", nullptr};
+            const char* const environment[] = {"MINIOS_ENV=one", nullptr};
+            execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(environment));
+            _exit(4);
+        }
+        _exit(0);
+    }
+    int32_t status = 0;
+    if (!procinfo_wait_stopped(tracee, SIGSTOP, status)) {
+        return 2;
+    }
+    const uint32_t options =
+        MINIOS_LAB_FS_PTRACE_O_TRACEVFORK | MINIOS_LAB_FS_PTRACE_O_TRACEVFORKDONE | MINIOS_LAB_FS_PTRACE_O_TRACEEXEC;
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_SETOPTIONS, tracee, 0, options) != 0) {
+        return 3;
+    }
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tracee, 0, 0) != 0) {
+        return 4;
+    }
+    pid_t child_pid = -1;
+    bool saw_vfork = false;
+    bool saw_vfork_done = false;
+    bool saw_child_initial = false;
+    bool saw_child_exec = false;
+    bool child_killed = false;
+    bool saw_child_final = false;
+    bool saw_tracee_final = false;
+    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PTRACE_EVENT_MAX_WAITS; ++attempt) {
+        if (saw_child_final && saw_tracee_final) {
+            break;
+        }
+        status = 0;
+        const auto waited = waitpid(-1, &status, 0);
+        if (waited <= 0) {
+            return 5;
+        }
+        if (waited == tracee) {
+            if (WIFSTOPPED(status)) {
+                const auto signal = WSTOPSIG(status);
+                const auto event = static_cast<uint32_t>(status) >> 16;
+                if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_VFORK) {
+                    unsigned long message = 0;
+                    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, tracee, 0,
+                                             reinterpret_cast<uint64_t>(&message)) != 0) {
+                        return 6;
+                    }
+                    if (message == 0) {
+                        return 6;
+                    }
+                    if (child_pid >= 0 && child_pid != static_cast<pid_t>(message)) {
+                        return 6;
+                    }
+                    child_pid = static_cast<pid_t>(message);
+                    saw_vfork = true;
+                } else if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_VFORK_DONE) {
+                    unsigned long message = 0;
+                    if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, tracee, 0,
+                                             reinterpret_cast<uint64_t>(&message)) != 0) {
+                        return 7;
+                    }
+                    if (message == 0 || static_cast<pid_t>(message) != child_pid) {
+                        return 7;
+                    }
+                    if (!saw_vfork || !saw_child_initial) {
+                        return 8;
+                    }
+                    if (saw_child_final) {
+                        return 8;
+                    }
+                    siginfo_t info{};
+                    if (!procinfo_ptrace_get_siginfo(tracee, info)) {
+                        return 9;
+                    }
+                    const auto expected_code = static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_VFORK_DONE << 8) |
+                                                                    static_cast<uint32_t>(SIGTRAP));
+                    if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                        return 9;
+                    }
+                    saw_vfork_done = true;
+                } else if (signal == SIGCHLD && event == 0) {
+                } else {
+                    return 10;
+                }
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, tracee, 0, 0) != 0) {
+                    return 11;
+                }
+                if (saw_vfork_done && saw_child_exec) {
+                    if (!child_killed) {
+                        if (kill(child_pid, SIGKILL) != 0) {
+                            return 23;
+                        }
+                        child_killed = true;
+                    }
+                }
+            } else if (WIFEXITED(status)) {
+                if (WEXITSTATUS(status) != 0) {
+                    return 12;
+                }
+                saw_tracee_final = true;
+            } else {
+                return 13;
+            }
+            continue;
+        }
+        if (child_pid < 0) {
+            child_pid = waited;
+        }
+        if (waited != child_pid) {
+            return 14;
+        }
+        if (WIFSTOPPED(status)) {
+            const auto signal = WSTOPSIG(status);
+            const auto event = static_cast<uint32_t>(status) >> 16;
+            if (signal == SIGSTOP && event == 0) {
+                unsigned long message = 1;
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, waited, 0,
+                                         reinterpret_cast<uint64_t>(&message)) != 0 ||
+                    message != 0) {
+                    return 15;
+                }
+                siginfo_t info{};
+                if (!procinfo_ptrace_get_siginfo(waited, info)) {
+                    return 16;
+                }
+                if (info.si_signo != SIGSTOP || info.si_code != 0) {
+                    return 16;
+                }
+                saw_child_initial = true;
+            } else if (signal == SIGTRAP && event == MINIOS_LAB_FS_PTRACE_EVENT_EXEC) {
+                unsigned long message = 0;
+                if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_GETEVENTMSG, waited, 0,
+                                         reinterpret_cast<uint64_t>(&message)) != 0 ||
+                    static_cast<pid_t>(message) != child_pid) {
+                    return 17;
+                }
+                siginfo_t info{};
+                if (!procinfo_ptrace_get_siginfo(waited, info)) {
+                    return 18;
+                }
+                const auto expected_code =
+                    static_cast<int32_t>((MINIOS_LAB_FS_PTRACE_EVENT_EXEC << 8) | static_cast<uint32_t>(SIGTRAP));
+                if (info.si_signo != SIGTRAP || info.si_code != expected_code) {
+                    return 18;
+                }
+                saw_child_exec = true;
+            } else {
+                return 19;
+            }
+            if (procinfo_ptrace_call(MINIOS_LAB_FS_SECCOMP_PTRACE_CONT, waited, 0, 0) != 0) {
+                return 20;
+            }
+        } else if (WIFSIGNALED(status)) {
+            if (WTERMSIG(status) != SIGKILL) {
+                return 21;
+            }
+            saw_child_final = true;
+        } else {
+            return 22;
+        }
+        if (saw_vfork_done && saw_child_exec) {
+            if (!child_killed) {
+                if (kill(child_pid, SIGKILL) != 0) {
+                    return 23;
+                }
+                child_killed = true;
+            }
+        }
+    }
+    if (!saw_vfork || !saw_vfork_done) {
+        return 24;
+    }
+    if (!saw_child_initial || !saw_child_exec) {
+        return 24;
+    }
+    if (!child_killed || !saw_child_final) {
+        return 24;
+    }
+    if (!saw_tracee_final) {
+        return 24;
+    }
+    return 0;
+}
+
 int32_t procinfo_ptrace_core() {
     const int32_t checks[] = {
         procinfo_ptrace_peek_scenario(),
@@ -8586,6 +9012,8 @@ int32_t procinfo_ptrace_core() {
         procinfo_ptrace_suspend_seccomp_scenario(),
         procinfo_ptrace_clone_ptrace_scenario(),
         procinfo_ptrace_clone_untraced_scenario(),
+        procinfo_ptrace_vfork_exit_scenario(),
+        procinfo_ptrace_vfork_exec_scenario(),
     };
     for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
         if (checks[i] != 0) {
@@ -20421,6 +20849,11 @@ int32_t userns() {
 int32_t run(int32_t argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "ptraceexec")) {
         return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "vforkexecchild")) {
+        for (;;) {
+            pause();
+        }
     }
     if (argc >= 2 && !strcmp(argv[1], "corehelper")) {
         return corehelper(argc, argv);

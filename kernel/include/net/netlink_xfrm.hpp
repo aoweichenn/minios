@@ -10,10 +10,15 @@ namespace sched {
 struct WaitQueueHead;
 }
 
+namespace net {
+struct IpsecPolicySnapshot;
+}
+
 namespace net::netlink_xfrm {
 
 constexpr u16 MINIOS_NET_NETLINK_XFRM_FAMILY = 16;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_PROTOCOL = 6;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE = 1;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_RAW = 3;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_DGRAM = 2;
 constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_RETRY = -2;
@@ -29,5 +34,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] i64 send(fs::File& file, const void* data, usize length, u32 destination_pid, u32 destination_groups);
 [[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize length, ReceiveCopy copy, bool nonblocking);
 [[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
+[[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
 
 }  // namespace net::netlink_xfrm

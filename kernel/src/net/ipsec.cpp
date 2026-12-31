@@ -5,6 +5,7 @@
 #include <lib/string.hpp>
 #include <net/ipsec.hpp>
 #include <net/net.hpp>
+#include <net/netlink_xfrm.hpp>
 #include <net/pfkey.hpp>
 #include <sync/spinlock.hpp>
 
@@ -1163,6 +1164,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
     }
     if (notify_acquire) {
         (void)pfkey::notify_acquire(acquire);
+        (void)netlink_xfrm::notify_acquire(acquire);
     }
     return true;
 }

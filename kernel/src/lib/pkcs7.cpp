@@ -87,6 +87,9 @@ constexpr usize MINIOS_LIB_PKCS7_EC_P384_LIMBS = 12;
 constexpr usize MINIOS_LIB_PKCS7_EC_P256_COORD_BYTES = 32;
 constexpr usize MINIOS_LIB_PKCS7_EC_P384_COORD_BYTES = 48;
 constexpr usize MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX = 0x04;
+constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_EVEN_PREFIX = 0x02;
+constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX = 0x03;
+constexpr u32 MINIOS_LIB_PKCS7_EC_SQRT_DIVISOR_SHIFT = 2;
 constexpr u32 MINIOS_LIB_PKCS7_EC_ONE[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {1};
 constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_PRIME[8] = {0xffffffffU, 0xffffffffU, 0xffffffffU, 0x00000000U,
                                                       0x00000000U, 0x00000000U, 0x00000001U, 0xffffffffU};
@@ -509,10 +512,19 @@ bool parse_ec_public_key(DerCursor& spki, KeyKind kind, usize coordinate_bytes, 
     }
     const auto* const point = bit_string.value + 1;
     const auto point_length = bit_string.length - 1;
-    if (point_length != 1 + 2 * coordinate_bytes) {
-        return false;
-    }
-    if (point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+    const auto uncompressed_length = 1 + 2 * coordinate_bytes;
+    const auto compressed_length = 1 + coordinate_bytes;
+    if (point_length == uncompressed_length) {
+        if (point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+            return false;
+        }
+    } else if (point_length == compressed_length) {
+        const auto compressed_even = point[0] == MINIOS_LIB_PKCS7_EC_COMPRESSED_EVEN_PREFIX;
+        const auto compressed_odd = point[0] == MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX;
+        if (!compressed_even && !compressed_odd) {
+            return false;
+        }
+    } else {
         return false;
     }
     out.ec_point = point;
@@ -1454,18 +1466,105 @@ bool ec_point_on_curve(const EcAffinePoint& point, const EcCurve& curve, const E
     return ec_limbs_equal(lhs.values, rhs.values, field.limbs);
 }
 
+bool ec_sqrt_exponent(u32* out, const u32* prime, usize limbs) {
+    memset(out, 0, MINIOS_LIB_PKCS7_EC_MAX_LIMBS * sizeof(u32));
+    u64 carry = 1;
+    for (usize i = 0; i < limbs; ++i) {
+        const auto sum = static_cast<u64>(prime[i]) + carry;
+        out[i] = static_cast<u32>(sum);
+        carry = sum >> 32;
+    }
+    if (carry != 0) {
+        return false;
+    }
+    u32 upper = 0;
+    for (usize i = limbs; i > 0; --i) {
+        const auto index = i - 1;
+        const auto current = out[index];
+        out[index] = (current >> MINIOS_LIB_PKCS7_EC_SQRT_DIVISOR_SHIFT) |
+                     (upper << (32 - MINIOS_LIB_PKCS7_EC_SQRT_DIVISOR_SHIFT));
+        upper = current & ((1U << MINIOS_LIB_PKCS7_EC_SQRT_DIVISOR_SHIFT) - 1U);
+    }
+    return upper == 0;
+}
+
+__attribute__((noinline)) bool ec_decompress_public_point(const u8* encoded, const EcCurve& curve, EcAffinePoint& out) {
+    const auto prefix = encoded[0];
+    if (!load_unsigned_limbs(encoded + 1, curve.coordinate_bytes, out.x.values, MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+        return false;
+    }
+    if (!ec_limbs_less(out.x.values, curve.prime, curve.limbs)) {
+        return false;
+    }
+    EcModContext field{};
+    ec_mod_context_init(field, curve.prime, curve.limbs);
+    EcElement curve_a{};
+    EcElement curve_b{};
+    EcElement x2{};
+    EcElement x3{};
+    EcElement ax{};
+    EcElement rhs{};
+    EcElement y{};
+    EcElement check{};
+    ec_element_from_limbs(curve_a, curve.a, curve.limbs);
+    ec_element_from_limbs(curve_b, curve.b, curve.limbs);
+    ec_field_mul(x2, out.x, out.x, field);
+    ec_field_mul(x3, x2, out.x, field);
+    ec_field_mul(ax, curve_a, out.x, field);
+    ec_field_add(rhs, x3, ax, field);
+    ec_field_add(rhs, rhs, curve_b, field);
+    u32 exponent[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    if (!ec_sqrt_exponent(exponent, curve.prime, curve.limbs)) {
+        return false;
+    }
+    ec_mod_pow(y.values, rhs.values, exponent, field);
+    ec_field_mul(check, y, y, field);
+    if (!ec_limbs_equal(check.values, rhs.values, field.limbs)) {
+        return false;
+    }
+    if (ec_limbs_zero(y.values, field.limbs)) {
+        return false;
+    }
+    const auto want_odd = prefix == MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX;
+    const auto actual_odd = (y.values[0] & 1U) != 0;
+    if (actual_odd != want_odd) {
+        EcElement zero{};
+        EcElement negated{};
+        ec_field_sub(negated, zero, y, field);
+        y = negated;
+    }
+    const auto final_odd = (y.values[0] & 1U) != 0;
+    if (final_odd != want_odd) {
+        return false;
+    }
+    out.y = y;
+    return true;
+}
+
 bool ec_parse_public_point(const X509Info& key, EcAffinePoint& out, const EcCurve& curve) {
-    if (!key.ec_point || key.ec_point_length != 1 + 2 * curve.coordinate_bytes) {
+    if (!key.ec_point) {
         return false;
     }
-    if (key.ec_point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+    if (key.ec_point_length == 1 + 2 * curve.coordinate_bytes) {
+        if (key.ec_point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+            return false;
+        }
+        if (!load_unsigned_limbs(key.ec_point + 1, curve.coordinate_bytes, out.x.values,
+                                 MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+            return false;
+        }
+        return load_unsigned_limbs(key.ec_point + 1 + curve.coordinate_bytes, curve.coordinate_bytes, out.y.values,
+                                   MINIOS_LIB_PKCS7_EC_MAX_LIMBS);
+    }
+    if (key.ec_point_length != 1 + curve.coordinate_bytes) {
         return false;
     }
-    if (!load_unsigned_limbs(key.ec_point + 1, curve.coordinate_bytes, out.x.values, MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+    const auto compressed_even = key.ec_point[0] == MINIOS_LIB_PKCS7_EC_COMPRESSED_EVEN_PREFIX;
+    const auto compressed_odd = key.ec_point[0] == MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX;
+    if (!compressed_even && !compressed_odd) {
         return false;
     }
-    return load_unsigned_limbs(key.ec_point + 1 + curve.coordinate_bytes, curve.coordinate_bytes, out.y.values,
-                               MINIOS_LIB_PKCS7_EC_MAX_LIMBS);
+    return ec_decompress_public_point(key.ec_point, curve, out);
 }
 
 const EcCurve* ec_curve_for_key(KeyKind kind) {

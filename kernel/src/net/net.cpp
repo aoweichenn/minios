@@ -28,6 +28,8 @@ constexpr u8 MINIOS_NET_IPV6_EXT_FRAGMENT = 44;
 constexpr u8 MINIOS_NET_IPV6_EXT_DESTINATION = 60;
 constexpr u8 MINIOS_NET_IPV6_EXT_AH = 51;
 constexpr u8 MINIOS_NET_IPV6_EXT_ESP = 50;
+constexpr u8 MINIOS_NET_IPV6_EXT_TUNNEL = 41;
+constexpr u8 MINIOS_NET_IPV6_TUNNEL_DEPTH_MAX = 4;
 constexpr usize MINIOS_NET_IPV6_AH_MIN_BYTES = 12;
 constexpr usize MINIOS_NET_IPV6_AH_LENGTH_UNIT = 4;
 constexpr usize MINIOS_NET_IPV6_AH_LENGTH_OFFSET = 2;
@@ -1266,6 +1268,15 @@ void ipv6_input(SkBuff* skb) {
         SkBuff::free(skb);
         return;
     }
+    if (next == MINIOS_NET_IPV6_EXT_TUNNEL) {
+        if (!skb->ipsec_decapsulated || skb->ipsec_tunnel_depth >= MINIOS_NET_IPV6_TUNNEL_DEPTH_MAX) {
+            SkBuff::free(skb);
+            return;
+        }
+        ++skb->ipsec_tunnel_depth;
+        ipv6_input(skb);
+        return;
+    }
     if (!ipsec_inbound_policy_allows(source, destination, next, skb->data, skb->len(), skb->ipsec_decapsulated != 0,
                                      skb->ipsec_protocol)) {
         SkBuff::free(skb);
@@ -1940,26 +1951,28 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
     }
     u8 source[MINIOS_NET_IPV6_ADDR_BYTES];
     ipv6_source_address(dst, source);
-    const bool multicast = ipv6_addr_is_multicast(dst);
-    u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES]{};
-    if (!multicast) {
-        if (ipv6_prefix_on_link(dst)) {
-            memcpy(next_hop, dst, MINIOS_NET_IPV6_ADDR_BYTES);
-        } else {
-            if (!ipv6_default_router(next_hop)) {
-                memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
-            }
-        }
-    }
     u8 wire_protocol = proto;
     bool drop = false;
-    if (!ipsec_outbound_prepare(source, dst, proto, skb, wire_protocol, drop)) {
+    u8 outer_source[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    u8 outer_destination[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    if (!ipsec_outbound_prepare(source, dst, proto, skb, wire_protocol, drop, outer_source, outer_destination)) {
         SkBuff::free(skb);
         return false;
     }
     if (drop) {
         SkBuff::free(skb);
         return true;
+    }
+    const bool multicast = ipv6_addr_is_multicast(outer_destination);
+    u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES]{};
+    if (!multicast) {
+        if (ipv6_prefix_on_link(outer_destination)) {
+            memcpy(next_hop, outer_destination, MINIOS_NET_IPV6_ADDR_BYTES);
+        } else {
+            if (!ipv6_default_router(next_hop)) {
+                memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
+            }
+        }
     }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
     if (!ip) {
@@ -1975,8 +1988,8 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
         ip->hop_limit =
             proto == MINIOS_NET_IPV6_ICMP_PROTOCOL ? MINIOS_NET_IPV6_NDP_HOP_LIMIT : MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT;
     }
-    memcpy(ip->src, source, MINIOS_NET_IPV6_ADDR_BYTES);
-    memcpy(ip->dst, dst, MINIOS_NET_IPV6_ADDR_BYTES);
+    memcpy(ip->src, outer_source, MINIOS_NET_IPV6_ADDR_BYTES);
+    memcpy(ip->dst, outer_destination, MINIOS_NET_IPV6_ADDR_BYTES);
     if (wire_protocol == MINIOS_NET_IPV6_EXT_AH) {
         if (!ipsec_outbound_finish_ah(ip, skb)) {
             SkBuff::free(skb);
@@ -1984,7 +1997,8 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
         }
     }
     if (multicast) {
-        const u8 multicast_mac[6] = {0x33, 0x33, dst[12], dst[13], dst[14], dst[15]};
+        const u8 multicast_mac[6] = {
+            0x33, 0x33, outer_destination[12], outer_destination[13], outer_destination[14], outer_destination[15]};
         return emit_ipv6(skb, multicast_mac);
     }
     u8 mac[6]{};

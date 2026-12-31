@@ -79,7 +79,7 @@ inline u16 inet_checksum(const void* data, usize len, u32 initial_sum = 0) {
 // headers are prepended in O(1) without copying!
 struct SkBuff {
     static constexpr usize MINIOS_NET_SKB_STORAGE_BYTES = 1800;
-    static constexpr usize MINIOS_NET_SKB_HEADROOM_BYTES = 128;
+    static constexpr usize MINIOS_NET_SKB_HEADROOM_BYTES = 192;  // 预留隧道模式 IPv6/AH/ESP/以太网封装头空间。
 
     u8 storage[MINIOS_NET_SKB_STORAGE_BYTES];
     u8* data = nullptr;
@@ -97,6 +97,7 @@ struct SkBuff {
     u8 dst_ip6[16]{};
     u8 ipsec_decapsulated = 0;
     u8 ipsec_protocol = 0;
+    u8 ipsec_tunnel_depth = 0;
 
     static SkBuff* alloc(usize reserve_headroom = MINIOS_NET_SKB_HEADROOM_BYTES) {
         auto* skb = new SkBuff();

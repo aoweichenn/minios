@@ -12,9 +12,9 @@ usize ipsec_format_status(char* out, usize capacity);
 void ipsec_reset_all();
 usize ipsec_sa_count();
 
-// IPv6 传输模式：无策略时出站按目的地址匹配首个 SA，有策略时按首个匹配的 SPD 动作处理。
+// IPv6 传输/隧道模式：无策略时出站按目的地址匹配首个 SA，有策略时按首个匹配的 SPD 动作处理。
 [[nodiscard]] bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protocol, SkBuff* skb,
-                                          u8& wire_protocol, bool& drop);
+                                          u8& wire_protocol, bool& drop, u8 outer_source[16], u8 outer_destination[16]);
 [[nodiscard]] bool ipsec_outbound_finish_ah(const void* ipv6_header, SkBuff* skb);
 [[nodiscard]] bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header);
 [[nodiscard]] bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header);

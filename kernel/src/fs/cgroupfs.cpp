@@ -1573,6 +1573,19 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!cgroupfs_can_manage(file)) {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }
+    if (proc::container::cgroup_nsdelegate_enabled()) {
+        auto* const task = sched::current();
+        auto* const ns = proc::container::task_cgroup_namespace(task);
+        const auto ns_root = ns && ns->root ? ns->root : proc::container::root_cgroup();
+        if (ns_root != proc::container::root_cgroup() && data->group == ns_root) {
+            const auto delegatable = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
+                                     data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND ||
+                                     data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND;
+            if (!delegatable) {
+                return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
+            }
+        }
+    }
     const auto* const text = static_cast<const char*>(buf);
     if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
         data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND) {

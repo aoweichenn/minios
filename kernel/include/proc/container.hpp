@@ -315,6 +315,9 @@ void assign_task_cgroup(sched::Task& task, Cgroup* target);
 [[nodiscard]] bool cgroup_is_threaded(const Cgroup* group);
 [[nodiscard]] Cgroup* cgroup_thread_domain(Cgroup* group);
 i64 cgroup_set_threaded(Cgroup* group);
+// cgroup v2 nsdelegate 系统级挂载标志（仅初始 cgroup 命名空间可设置）。
+[[nodiscard]] bool cgroup_nsdelegate_enabled();
+void set_cgroup_nsdelegate(bool enabled);
 
 // 计算 swap 用量超过 memory.swap.high 时的限流 tick 数（HZ=100，单次最多 2 秒）。
 [[nodiscard]] u64 swap_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);

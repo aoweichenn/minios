@@ -252,6 +252,7 @@ Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
 lib::Atomic<u64> g_cgroup_hierarchy_version{1};
 lib::Atomic<u64> g_next_cgroup_id{2};
+lib::Atomic<bool> g_cgroup_nsdelegate{false};
 
 }  // namespace
 
@@ -1262,6 +1263,22 @@ Cgroup* cgroup_domain_locked(Cgroup* group) {
     return &g_root_cgroup;
 }
 
+bool cgroup_is_descendant_locked(const Cgroup* group, const Cgroup* ancestor) {
+    if (!ancestor || ancestor == &g_root_cgroup) {
+        return true;
+    }
+    const Cgroup* cursor = group ? group : &g_root_cgroup;
+    usize depth = 0;
+    while (cursor && depth < MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        if (cursor == ancestor) {
+            return true;
+        }
+        cursor = cursor->parent;
+        ++depth;
+    }
+    return false;
+}
+
 bool cgroup_can_be_thread_root_locked(const Cgroup* group) {
     if (!group) {
         return false;
@@ -2112,14 +2129,20 @@ void assign_task_cgroup(sched::Task& task, Cgroup* target) {
 
 i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT = -2;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
     if (!is_valid_cgroup_move_target(target)) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
     }
+    auto* const ns = task_cgroup_namespace(&caller);
+    auto* const ns_root = ns && ns->root ? ns->root : &g_root_cgroup;
     {
         sync::IrqLockGuard registry(g_ct_lock);
+        if (cgroup_nsdelegate_enabled() && !cgroup_is_descendant_locked(target, ns_root)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
+        }
         if (!cgroup_is_valid_domain_locked(cgroup_domain_locked(target))) {
             return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
         }
@@ -2140,6 +2163,13 @@ i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool thr
     }
     if (!search.anchor) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
+    }
+    if (cgroup_nsdelegate_enabled()) {
+        sync::IrqLockGuard registry(g_ct_lock);
+        auto* const source = search.anchor->cgroup ? search.anchor->cgroup : &g_root_cgroup;
+        if (!cgroup_is_descendant_locked(source, ns_root)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
+        }
     }
     if (threads_only) {
         sync::IrqLockGuard registry(g_ct_lock);
@@ -2184,6 +2214,14 @@ usize format_proc_cgroups(char* buf, usize cap) {
                               cg->cpu_used_ticks, cg->cpu_quota_ticks, cg->cpu_throttles, cg->nr_tasks);
     }
     return pos;
+}
+
+bool cgroup_nsdelegate_enabled() {
+    return g_cgroup_nsdelegate.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+void set_cgroup_nsdelegate(bool enabled) {
+    g_cgroup_nsdelegate.store(enabled, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
 usize group_count() {

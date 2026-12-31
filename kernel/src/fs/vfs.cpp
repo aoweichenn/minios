@@ -3933,6 +3933,7 @@ constexpr char MINIOS_FS_MOUNT_TMPFS_TYPE[] = "tmpfs";
 constexpr char MINIOS_FS_MOUNT_RAMFS_TYPE[] = "ramfs";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_TYPE[] = "overlay";
 constexpr char MINIOS_FS_MOUNT_CGROUP2_TYPE[] = "cgroup2";
+constexpr char MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY[] = "nsdelegate";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY[] = "lowerdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_ADD_KEY[] = "lowerdir+";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_DATA_ADD_KEY[] = "datadir+";
@@ -3947,7 +3948,9 @@ constexpr char MINIOS_FS_MOUNT_OVERLAY_UUID_KEY[] = "uuid";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_XINO_KEY[] = "xino";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY[] = "volatile";
 
-FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
+FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate);
+
+FileError remount_mount(const char* target, const char* fs_type, u64 flags, const char* data) {
     using enum FileError;
     const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
     const auto allowed = MINIOS_FS_MOUNT_STORED_MASK | MINIOS_FS_MOUNT_REMOUNT_FLAG;
@@ -3977,7 +3980,22 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     if (index == MINIOS_FS_VFS_MOUNT_LIMIT) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    table->entries[index].sb->mount_flags = stored_flags;
+    auto* const sb = table->entries[index].sb;
+    const auto is_cgroup2 = (!fs_type || !fs_type[0] || strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) && sb &&
+                            strcmp(sb->fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0;
+    if (is_cgroup2) {
+        bool nsdelegate = false;
+        if (parse_cgroup2_mount_options(data, nsdelegate) != MINIOS_FS_ERROR_NONE_CODE) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        auto* const task = sched::current();
+        if (proc::container::task_cgroup_namespace(task) == proc::container::root_cgroup_namespace()) {
+            proc::container::set_cgroup_nsdelegate(nsdelegate);
+        }
+    }
+    if (sb) {
+        sb->mount_flags = stored_flags;
+    }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -4371,14 +4389,15 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
         while (equals < end && *equals != '=') {
             ++equals;
         }
-        const auto key_length = static_cast<usize>(equals - cursor);
-        if (overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY) && equals == end) {
+        const auto MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH = static_cast<usize>(equals - cursor);
+        if (overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY) &&
+            equals == end) {
             if (have_userxattr) {
                 return false;
             }
             options.userxattr = true;
             have_userxattr = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, "metacopy")) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "metacopy")) {
             if (have_metacopy) {
                 return false;
             }
@@ -4387,7 +4406,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.metacopy_explicit = true;
             have_metacopy = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_INDEX_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_INDEX_KEY)) {
             if (have_index) {
                 return false;
             }
@@ -4396,7 +4416,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.index_explicit = true;
             have_index = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_NFS_EXPORT_KEY)) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                      MINIOS_FS_MOUNT_OVERLAY_NFS_EXPORT_KEY)) {
             if (have_nfs_export) {
                 return false;
             }
@@ -4405,7 +4426,7 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.nfs_export_explicit = true;
             have_nfs_export = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, "redirect_dir")) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "redirect_dir")) {
             if (have_redirect) {
                 return false;
             }
@@ -4414,7 +4435,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.redirect_explicit = true;
             have_redirect = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_VERITY_KEY)) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                      MINIOS_FS_MOUNT_OVERLAY_VERITY_KEY)) {
             if (have_verity) {
                 return false;
             }
@@ -4423,20 +4445,22 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.verity_explicit = true;
             have_verity = true;
-        } else if (equals == end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY)) {
+        } else if (equals == end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                       MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY)) {
             if (have_mount_volatile) {
                 return false;
             }
             options.mount_volatile = true;
             have_mount_volatile = true;
-        } else if (equals == end &&
-                   overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_DEFAULT_PERMISSIONS_KEY)) {
+        } else if (equals == end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                       MINIOS_FS_MOUNT_OVERLAY_DEFAULT_PERMISSIONS_KEY)) {
             if (have_default_permissions) {
                 return false;
             }
             options.default_permissions = true;
             have_default_permissions = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_ADD_KEY)) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                      MINIOS_FS_MOUNT_OVERLAY_LOWER_ADD_KEY)) {
             if (have_lower) {
                 return false;
             }
@@ -4447,7 +4471,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
                 return false;
             }
             have_lower_plus = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_DATA_ADD_KEY)) {
+        } else if (equals < end && overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH,
+                                                      MINIOS_FS_MOUNT_OVERLAY_DATA_ADD_KEY)) {
             if (have_lower) {
                 return false;
             }
@@ -4455,7 +4480,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
                 return false;
             }
             have_datadir_plus = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_UUID_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_UUID_KEY)) {
             if (have_uuid) {
                 return false;
             }
@@ -4463,7 +4489,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
                 return false;
             }
             have_uuid = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_XINO_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_XINO_KEY)) {
             if (have_xino) {
                 return false;
             }
@@ -4471,7 +4498,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
                 return false;
             }
             have_xino = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
             if (have_lower) {
                 return false;
             }
@@ -4485,11 +4513,13 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
                 return false;
             }
             have_lower = true;
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY)) {
             if (!assign_overlay_path(options.upper, equals + 1, static_cast<usize>(end - equals - 1), have_upper)) {
                 return false;
             }
-        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_WORK_KEY)) {
+        } else if (equals < end &&
+                   overlay_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_MOUNT_OVERLAY_WORK_KEY)) {
             if (!assign_overlay_path(options.work, equals + 1, static_cast<usize>(end - equals - 1), have_work)) {
                 return false;
             }
@@ -4784,16 +4814,16 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
         if (equals == end || equals == cursor) {
             return false;
         }
-        const auto key_length = static_cast<usize>(equals - cursor);
+        const auto MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH = static_cast<usize>(equals - cursor);
         const auto value = equals + 1;
         const auto value_length = static_cast<usize>(end - value);
-        if (tmpfs_option_key(cursor, key_length, "mode")) {
+        if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "mode")) {
             u32 mode = 0;
             if (!parse_unsigned_token(value, value_length, 8, 07777U, mode)) {
                 return false;
             }
             config.mode = mode;
-        } else if (tmpfs_option_key(cursor, key_length, "uid")) {
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "uid")) {
             if (!allow_uid_gid) {
                 return false;
             }
@@ -4803,7 +4833,7 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             }
             config.uid = uid;
             config.has_uid = true;
-        } else if (tmpfs_option_key(cursor, key_length, "gid")) {
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "gid")) {
             if (!allow_uid_gid) {
                 return false;
             }
@@ -4813,7 +4843,7 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             }
             config.gid = gid;
             config.has_gid = true;
-        } else if (tmpfs_option_key(cursor, key_length, "nr_inodes")) {
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "nr_inodes")) {
             if (!allow_uid_gid) {
                 return false;
             }
@@ -4825,7 +4855,7 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
                 return false;
             }
             config.max_inodes = inodes;
-        } else if (tmpfs_option_key(cursor, key_length, "size")) {
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "size")) {
             if (!allow_uid_gid) {
                 return false;
             }
@@ -5008,9 +5038,40 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     return mount_attach_superblock(target_path, mp, sb, stored_flags);
 }
 
+FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate) {
+    using enum FileError;
+    nsdelegate = false;
+    if (!data || !data[0]) {
+        return MINIOS_FS_ERROR_NONE_CODE;
+    }
+    const char* cursor = data;
+    while (*cursor) {
+        const char* start = cursor;
+        while (*cursor && *cursor != ',') {
+            ++cursor;
+        }
+        const auto length = static_cast<usize>(cursor - start);
+        constexpr usize MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH = sizeof(MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY) - 1;
+        if (length != MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (memcmp(start, MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH) != 0) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        nsdelegate = true;
+        if (*cursor == ',') {
+            ++cursor;
+        }
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
     using enum FileError;
-    (void)data;
+    bool nsdelegate = false;
+    if (parse_cgroup2_mount_options(data, nsdelegate) != MINIOS_FS_ERROR_NONE_CODE) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
     const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
     const auto allowed = MINIOS_FS_MOUNT_STORED_MASK;
     if ((flags & ~allowed) != 0) {
@@ -5033,6 +5094,9 @@ FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
         proc::userns::capable(*task->process, cgroup_owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!allowed_mount) {
         return MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    if (proc::container::task_cgroup_namespace(task) == proc::container::root_cgroup_namespace()) {
+        proc::container::set_cgroup_nsdelegate(nsdelegate);
     }
     auto* const view_root = cgroup_ns && cgroup_ns->root ? cgroup_ns->root : proc::container::root_cgroup();
     auto* const owner = task->process->user_ns;
@@ -5211,7 +5275,7 @@ FileError mount_filesystem(const char* source, const char* target, const char* f
         return change_mount_propagation(target, flags);
     }
     if ((flags & MINIOS_FS_MOUNT_REMOUNT_FLAG) != 0) {
-        return remount_mount(target, fs_type, flags);
+        return remount_mount(target, fs_type, flags, data);
     }
     if (fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) == 0) {
         return mount_new_overlay(target, flags, data);

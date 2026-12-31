@@ -66,6 +66,9 @@ struct TmpfsSuperData {
     lib::Atomic<u64> pages_used{0};
     u32 max_inodes = 0;
     u64 max_pages = 0;
+    bool noswap = false;
+    TmpfsHugePolicy huge_policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_NEVER;
+    TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
 };
 
 bool tmpfs_page_limit_enabled(const Superblock* sb) {
@@ -1070,6 +1073,11 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
     }
     super_data->max_inodes = config ? config->max_inodes : 0;
     super_data->max_pages = config ? config->max_pages : 0;
+    if (config) {
+        super_data->noswap = config->noswap;
+        super_data->huge_policy = config->huge_policy;
+        super_data->mpol_policy = config->mpol_policy;
+    }
     memcpy(sb->fs_type, fs_type, fs_type_bytes);
     sb->mount_release = true;
     sb->fs_priv = super_data;

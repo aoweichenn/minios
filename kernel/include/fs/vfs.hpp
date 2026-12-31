@@ -740,6 +740,21 @@ usize list_mounts(char* buf, usize cap);
 usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed);
 
 // Built-in filesystem factories
+enum class TmpfsHugePolicy : u8 {
+    MINIOS_FS_TMPFS_HUGE_NEVER = 0,
+    MINIOS_FS_TMPFS_HUGE_ALWAYS = 1,
+    MINIOS_FS_TMPFS_HUGE_WITHIN_SIZE = 2,
+    MINIOS_FS_TMPFS_HUGE_ADVISE = 3,
+};
+
+enum class TmpfsMpolPolicy : u8 {
+    MINIOS_FS_TMPFS_MPOL_DEFAULT = 0,
+    MINIOS_FS_TMPFS_MPOL_LOCAL = 1,
+    MINIOS_FS_TMPFS_MPOL_PREFER = 2,
+    MINIOS_FS_TMPFS_MPOL_BIND = 3,
+    MINIOS_FS_TMPFS_MPOL_INTERLEAVE = 4,
+};
+
 struct TmpfsMountConfig {
     const char* fs_type = "tmpfs";
     u32 mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;
@@ -749,6 +764,9 @@ struct TmpfsMountConfig {
     bool has_gid = false;
     u32 max_inodes = 0;
     u64 max_pages = 0;
+    bool noswap = false;
+    TmpfsHugePolicy huge_policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_NEVER;
+    TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
 };
 Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr, const TmpfsMountConfig* config = nullptr);
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。

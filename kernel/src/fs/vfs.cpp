@@ -4806,6 +4806,127 @@ bool parse_tmpfs_size(const char* text, usize length, u64& out_pages) {
     out_pages = pages;
     return true;
 }
+bool parse_tmpfs_node(const char* text, usize length) {
+    if (!text || !length) {
+        return false;
+    }
+    u32 value = 0;
+    for (usize i = 0; i < length; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+        value = value * MINIOS_FS_TMPFS_SIZE_DECIMAL_BASE + static_cast<u32>(text[i] - '0');
+        if (value > 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_tmpfs_node_list(const char* text, usize length) {
+    if (!text || !length) {
+        return false;
+    }
+    usize cursor = 0;
+    while (cursor < length) {
+        usize end = cursor;
+        while (end < length && text[end] != ',') {
+            ++end;
+        }
+        if (end == cursor) {
+            return false;
+        }
+        const auto* const item = text + cursor;
+        const auto item_length = end - cursor;
+        usize dash = 0;
+        while (dash < item_length && item[dash] != '-') {
+            ++dash;
+        }
+        if (dash == item_length) {
+            if (!parse_tmpfs_node(item, item_length)) {
+                return false;
+            }
+        } else {
+            const auto first_length = dash;
+            const auto second_length = item_length - dash - 1;
+            if (!parse_tmpfs_node(item, first_length) || !parse_tmpfs_node(item + dash + 1, second_length)) {
+                return false;
+            }
+        }
+        cursor = end;
+        if (cursor < length) {
+            ++cursor;
+        }
+    }
+    return true;
+}
+
+bool parse_tmpfs_huge_policy(const char* value, usize length, TmpfsHugePolicy& policy) {
+    if (tmpfs_option_key(value, length, "never")) {
+        policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_NEVER;
+        return true;
+    }
+    if (tmpfs_option_key(value, length, "always")) {
+        policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_ALWAYS;
+        return true;
+    }
+    if (tmpfs_option_key(value, length, "within_size")) {
+        policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_WITHIN_SIZE;
+        return true;
+    }
+    if (tmpfs_option_key(value, length, "advise")) {
+        policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_ADVISE;
+        return true;
+    }
+    return false;
+}
+
+bool parse_tmpfs_mpol_policy(const char* value, usize length, TmpfsMpolPolicy& policy) {
+    if (tmpfs_option_key(value, length, "default")) {
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
+        return true;
+    }
+    if (tmpfs_option_key(value, length, "local")) {
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_LOCAL;
+        return true;
+    }
+    if (tmpfs_option_key(value, length, "interleave")) {
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_INTERLEAVE;
+        return true;
+    }
+    constexpr usize MINIOS_FS_TMPFS_MPOL_PREFER_PREFIX_LENGTH = 7;
+    constexpr usize MINIOS_FS_TMPFS_MPOL_BIND_PREFIX_LENGTH = 5;
+    constexpr usize MINIOS_FS_TMPFS_MPOL_INTERLEAVE_PREFIX_LENGTH = 11;
+    if (length > MINIOS_FS_TMPFS_MPOL_PREFER_PREFIX_LENGTH &&
+        memcmp(value, "prefer:", MINIOS_FS_TMPFS_MPOL_PREFER_PREFIX_LENGTH) == 0) {
+        if (!parse_tmpfs_node(value + MINIOS_FS_TMPFS_MPOL_PREFER_PREFIX_LENGTH,
+                              length - MINIOS_FS_TMPFS_MPOL_PREFER_PREFIX_LENGTH)) {
+            return false;
+        }
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_PREFER;
+        return true;
+    }
+    if (length > MINIOS_FS_TMPFS_MPOL_BIND_PREFIX_LENGTH &&
+        memcmp(value, "bind:", MINIOS_FS_TMPFS_MPOL_BIND_PREFIX_LENGTH) == 0) {
+        if (!parse_tmpfs_node_list(value + MINIOS_FS_TMPFS_MPOL_BIND_PREFIX_LENGTH,
+                                   length - MINIOS_FS_TMPFS_MPOL_BIND_PREFIX_LENGTH)) {
+            return false;
+        }
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_BIND;
+        return true;
+    }
+    if (length > MINIOS_FS_TMPFS_MPOL_INTERLEAVE_PREFIX_LENGTH &&
+        memcmp(value, "interleave:", MINIOS_FS_TMPFS_MPOL_INTERLEAVE_PREFIX_LENGTH) == 0) {
+        if (!parse_tmpfs_node_list(value + MINIOS_FS_TMPFS_MPOL_INTERLEAVE_PREFIX_LENGTH,
+                                   length - MINIOS_FS_TMPFS_MPOL_INTERLEAVE_PREFIX_LENGTH)) {
+            return false;
+        }
+        policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_INTERLEAVE;
+        return true;
+    }
+    return false;
+}
+
 bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool allow_uid_gid) {
     if (!data || !data[0]) {
         return true;
@@ -4820,7 +4941,25 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
         while (equals < end && *equals != '=') {
             ++equals;
         }
-        if (equals == end || equals == cursor) {
+        const auto token_length = static_cast<usize>(end - cursor);
+        if (equals == end) {
+            if (tmpfs_option_key(cursor, token_length, "noswap")) {
+                if (!allow_uid_gid) {
+                    return false;
+                }
+                config.noswap = true;
+                cursor = end;
+                if (*cursor == ',') {
+                    ++cursor;
+                    if (!*cursor) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            return false;
+        }
+        if (equals == cursor) {
             return false;
         }
         const auto MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH = static_cast<usize>(equals - cursor);
@@ -4884,6 +5023,14 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
                 return false;
             }
             config.max_pages = pages;
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "huge")) {
+            if (!allow_uid_gid || !parse_tmpfs_huge_policy(value, value_length, config.huge_policy)) {
+                return false;
+            }
+        } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "mpol")) {
+            if (!allow_uid_gid || !parse_tmpfs_mpol_policy(value, value_length, config.mpol_policy)) {
+                return false;
+            }
         } else {
             return false;
         }

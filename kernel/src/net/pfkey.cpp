@@ -65,6 +65,7 @@ constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDDUMP = 18;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDFLUSH = 19;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDEXPIRE = 21;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_SPDDELETE2 = 22;
+constexpr u16 MINIOS_NET_PFKEY_SADB_X_NAT_T_NEW_MAPPING = 23;
 constexpr u16 MINIOS_NET_PFKEY_SADB_X_MIGRATE = 24;
 constexpr u16 MINIOS_NET_PFKEY_SADB_MAX = 24;
 constexpr u8 MINIOS_NET_PFKEY_SATYPE_UNSPEC = 0;
@@ -82,6 +83,8 @@ constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_AUTH = 14;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_ENCRYPT = 15;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SPIRANGE = 16;
 constexpr u16 MINIOS_NET_PFKEY_EXT_POLICY = 18;
+constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_SPORT = 21;
+constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_DPORT = 22;
 constexpr u16 MINIOS_NET_PFKEY_EXT_KMADDRESS = 25;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SA2 = 19;
 constexpr u8 MINIOS_NET_PFKEY_SASTATE_LARVAL = 0;
@@ -96,6 +99,8 @@ constexpr u16 MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS = 512;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS = 128;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS = 128;
 constexpr usize MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_NAT_T_PORT_EXT_WORDS = 1;
 constexpr usize MINIOS_NET_PFKEY_ALG_EXT_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_SPIRANGE_EXT_BYTES = 16;
 constexpr u32 MINIOS_NET_PFKEY_SPI_DEFAULT_MIN = 0x00000100U;
@@ -275,6 +280,14 @@ struct __attribute__((packed)) SadbSupported {
     u32 reserved;
 };
 static_assert(sizeof(SadbSupported) == MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES);
+
+struct __attribute__((packed)) SadbXNatTPort {
+    u16 length;
+    u16 ext_type;
+    u16 port;
+    u16 reserved;
+};
+static_assert(sizeof(SadbXNatTPort) == MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES);
 
 struct __attribute__((packed)) SadbAlg {
     u8 id;
@@ -1204,6 +1217,15 @@ bool append_lifetime(u8* buffer, usize capacity, usize& used, u16 type, u64 pack
     return append_bytes(buffer, capacity, used, &lifetime, sizeof(lifetime));
 }
 
+bool append_nat_t_port(u8* buffer, usize capacity, usize& used, u16 type, u16 port) {
+    SadbXNatTPort extension{};
+    extension.length = static_cast<u16>(MINIOS_NET_PFKEY_NAT_T_PORT_EXT_WORDS);
+    extension.ext_type = type;
+    extension.port = swap_bytes16(port);
+    extension.reserved = 0;
+    return append_bytes(buffer, capacity, used, &extension, sizeof(extension));
+}
+
 bool append_key(u8* buffer, usize capacity, usize& used, u16 type, const u8* key, u8 key_length) {
     if (!key_length) {
         return true;
@@ -1292,6 +1314,43 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
         return false;
     }
     fill_header(buffer, type, satype, sequence, pid, used);
+    length = used;
+    return true;
+}
+
+bool build_mapping_message(const IpsecMappingEvent& event, u8* buffer, usize capacity, usize& length) {
+    if (event.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    if (event.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && event.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return false;
+    }
+    usize used = MINIOS_NET_PFKEY_HEADER_BYTES;
+    SadbSa association{};
+    association.length = static_cast<u16>(MINIOS_NET_PFKEY_SA_EXT_WORDS);
+    association.ext_type = MINIOS_NET_PFKEY_EXT_SA;
+    association.spi = lib::bswap32(event.spi);
+    if (!append_bytes(buffer, capacity, used, &association, sizeof(association))) {
+        return false;
+    }
+    const auto full_prefix = event.family == MINIOS_NET_IPSEC_FAMILY_IPV4
+                                 ? static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS_IPV4)
+                                 : static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS);
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, event.family, 0, full_prefix, 0,
+                        event.old_source)) {
+        return false;
+    }
+    if (!append_nat_t_port(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_NAT_T_SPORT, event.old_source_port)) {
+        return false;
+    }
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, event.family, 0, full_prefix, 0,
+                        event.new_source)) {
+        return false;
+    }
+    if (!append_nat_t_port(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_NAT_T_DPORT, event.new_source_port)) {
+        return false;
+    }
+    fill_header(buffer, MINIOS_NET_PFKEY_SADB_X_NAT_T_NEW_MAPPING, MINIOS_NET_PFKEY_SATYPE_ESP, 0, 0, used);
     length = used;
     return true;
 }
@@ -2533,6 +2592,33 @@ bool notify_expire(const IpsecStateSnapshot& state, bool hard) {
     usize length = 0;
     if (!build_state_message(expired, MINIOS_NET_PFKEY_SADB_EXPIRE, satype, 0, 0, false, buffer, sizeof(buffer),
                              length)) {
+        return false;
+    }
+    bool delivered = false;
+    sync::IrqLockGuard guard(g_pfkey_registry_lock);
+    for (auto* node = g_pfkey_sockets.next; node != &g_pfkey_sockets; node = node->next) {
+        auto* const socket = lib::container_of(node, &PfkeySocket::registry_link);
+        if ((socket->registered_mask & bit) == 0) {
+            continue;
+        }
+        if (enqueue_message(*socket, buffer, length)) {
+            delivered = true;
+        }
+    }
+    return delivered;
+}
+
+bool notify_mapping(const IpsecMappingEvent& event) {
+    if (event.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    const auto bit = satype_bit(MINIOS_NET_PFKEY_SATYPE_ESP);
+    if (!bit) {
+        return false;
+    }
+    u8 buffer[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_mapping_message(event, buffer, sizeof(buffer), length)) {
         return false;
     }
     bool delivered = false;

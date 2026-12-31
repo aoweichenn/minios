@@ -137,6 +137,18 @@ struct IpsecStateSnapshot {
     u32 extra_flags = 0;
 };
 
+struct IpsecMappingEvent {
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    u8 protocol = 0;
+    u8 destination[16]{};
+    u32 spi = 0;
+    u32 reqid = 0;
+    u8 old_source[16]{};
+    u8 new_source[16]{};
+    u16 old_source_port = 0;
+    u16 new_source_port = 0;
+};
+
 struct IpsecAeUpdate {
     u32 mask = 0;
     u64 current_bytes = 0;

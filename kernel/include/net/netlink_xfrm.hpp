@@ -11,6 +11,7 @@ struct WaitQueueHead;
 }
 
 namespace net {
+struct IpsecMappingEvent;
 struct IpsecPolicySnapshot;
 struct IpsecStateSnapshot;
 }  // namespace net
@@ -23,6 +24,7 @@ constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE = 1;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_EXPIRE = 2;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_AEVENTS = 1U << 4;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_MIGRATE = 1U << 6;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_MAPPING = 1U << 7;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_RTHR = 1U << 0;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_RVAL = 1U << 1;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_LVAL = 1U << 2;
@@ -49,5 +51,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] bool notify_expire(const IpsecStateSnapshot& state, bool hard);
 [[nodiscard]] bool notify_policy_expire(const IpsecPolicySnapshot& policy, usize slot, bool hard);
 [[nodiscard]] bool notify_aevent(const IpsecStateSnapshot& state, u32 flags);
+[[nodiscard]] bool notify_mapping(const IpsecMappingEvent& event);
 
 }  // namespace net::netlink_xfrm

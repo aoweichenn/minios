@@ -69,6 +69,8 @@ MINIOS_IPV6_PEER_POLICY_PROBE_PAYLOAD = b"policy-probe"
 MINIOS_IPV6_PEER_POLICY_PLAIN_RESPONSE = b"policy-plain"
 MINIOS_IPV6_PEER_POLICY_IPSEC_RESPONSE = b"policy-ipsec"
 MINIOS_IPV6_PEER_NAT_T_PORT = 4500
+MINIOS_IPV6_PEER_NAT_T_MAPPING_PORT = 4501
+MINIOS_IPV6_PEER_NAT_T_MAPPING_PAYLOAD = b"nat-t-mapping"
 MINIOS_IPV6_PEER_IPSEC_AH_NEXT_HEADER = 51
 MINIOS_IPV6_PEER_IPSEC_ESP_NEXT_HEADER = 50
 MINIOS_IPV6_PEER_IPSEC_ESP_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
@@ -822,9 +824,13 @@ class Peer:
             return
         if inner_csum != 0 and ipv6_checksum(src, MINIOS_IPV6_PEER_ECHO_ADDR, 17, inner[:inner_len]) != 0:
             return
-        self._send_udp6_nat_t_esp(src, src_mac, addr, echo_port, client_port, inner[8:inner_len])
+        inner_payload = inner[8:inner_len]
+        outer_source_port = MINIOS_IPV6_PEER_NAT_T_PORT
+        if inner_payload == MINIOS_IPV6_PEER_NAT_T_MAPPING_PAYLOAD:
+            outer_source_port = MINIOS_IPV6_PEER_NAT_T_MAPPING_PORT
+        self._send_udp6_nat_t_esp(src, src_mac, addr, echo_port, client_port, inner_payload, outer_source_port)
 
-    def _send_udp6_nat_t_esp(self, guest_src, dst_mac, addr, sport, dport, payload):
+    def _send_udp6_nat_t_esp(self, guest_src, dst_mac, addr, sport, dport, payload, outer_source_port):
         inner = self._udp6_datagram(MINIOS_IPV6_PEER_ECHO_ADDR, guest_src, sport, dport, payload)
         unpadded = len(inner) + 2
         padding = (16 - (unpadded % 16)) % 16
@@ -836,7 +842,7 @@ class Peer:
         esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, sequence) + iv + ciphertext
         icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
         esp_payload = esp + icv
-        outer = struct.pack("!HHHH", MINIOS_IPV6_PEER_NAT_T_PORT, MINIOS_IPV6_PEER_NAT_T_PORT,
+        outer = struct.pack("!HHHH", outer_source_port, MINIOS_IPV6_PEER_NAT_T_PORT,
                             len(esp_payload) + 8, 0) + esp_payload
         csum = ipv6_checksum(MINIOS_IPV6_PEER_ECHO_ADDR, guest_src, 17, outer)
         if csum == 0:

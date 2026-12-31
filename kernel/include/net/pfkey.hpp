@@ -11,6 +11,7 @@ struct WaitQueueHead;
 }
 
 namespace net {
+struct IpsecMappingEvent;
 struct IpsecPolicySnapshot;
 struct IpsecStateSnapshot;
 }  // namespace net
@@ -34,5 +35,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
 [[nodiscard]] bool notify_expire(const IpsecStateSnapshot& state, bool hard);
 [[nodiscard]] bool notify_policy_expire(const IpsecPolicySnapshot& policy, usize slot, bool hard);
+[[nodiscard]] bool notify_mapping(const IpsecMappingEvent& event);
 
 }  // namespace net::pfkey

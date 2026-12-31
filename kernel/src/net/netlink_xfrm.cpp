@@ -30,6 +30,7 @@ constexpr usize MINIOS_NET_NETLINK_XFRM_LIFETIME_CUR_BYTES = 32;
 constexpr usize MINIOS_NET_NETLINK_XFRM_STATS_BYTES = 12;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USERS_INFO_BYTES = 224;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USERS_ID_BYTES = 24;
+constexpr usize MINIOS_NET_NETLINK_XFRM_USER_MAPPING_BYTES = 64;
 constexpr usize MINIOS_NET_NETLINK_XFRM_USERSPI_INFO_BYTES = 232;
 constexpr usize MINIOS_NET_NETLINK_XFRM_POLICY_INFO_BYTES = 168;
 constexpr usize MINIOS_NET_NETLINK_XFRM_POLICY_ID_BYTES = 64;
@@ -315,6 +316,16 @@ struct XfrmUsersaId {
     u8 reserved;
 };
 static_assert(sizeof(XfrmUsersaId) == MINIOS_NET_NETLINK_XFRM_USERS_ID_BYTES);
+
+struct XfrmUserMapping {
+    XfrmUsersaId id;
+    u32 reqid;
+    XfrmAddress old_saddr;
+    XfrmAddress new_saddr;
+    u16 old_sport;
+    u16 new_sport;
+};
+static_assert(sizeof(XfrmUserMapping) == MINIOS_NET_NETLINK_XFRM_USER_MAPPING_BYTES);
 
 struct XfrmUserspiInfo {
     XfrmUsersaInfo info;
@@ -1148,6 +1159,55 @@ bool build_policy_expire_message(const IpsecPolicySnapshot& policy, usize slot, 
     memcpy(buffer, &header, sizeof(header));
     length = used;
     return true;
+}
+
+bool build_mapping_message(const IpsecMappingEvent& event, u8* buffer, usize capacity, usize& length) {
+    usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
+    XfrmUserMapping mapping{};
+    copy_to_xfrm_address(event.family, event.destination, mapping.id.daddr);
+    mapping.id.spi = lib::bswap32(event.spi);
+    mapping.id.family = ipsec_family_to_xfrm(event.family);
+    mapping.id.proto = event.protocol;
+    mapping.reqid = event.reqid;
+    copy_to_xfrm_address(event.family, event.old_source, mapping.old_saddr);
+    copy_to_xfrm_address(event.family, event.new_source, mapping.new_saddr);
+    mapping.old_sport = swap16(event.old_source_port);
+    mapping.new_sport = swap16(event.new_source_port);
+    if (!append_bytes(buffer, capacity, used, &mapping, sizeof(mapping))) {
+        return false;
+    }
+    NetlinkHeader header{};
+    header.length = static_cast<u32>(used);
+    header.type = MINIOS_NET_NETLINK_XFRM_MSG_MAPPING;
+    header.flags = 0;
+    header.sequence = 0;
+    header.pid = 0;
+    memcpy(buffer, &header, sizeof(header));
+    length = used;
+    return true;
+}
+
+bool broadcast_mapping(const IpsecMappingEvent& event) {
+    if (event.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_mapping_message(event, buffer, sizeof(buffer), length)) {
+        return false;
+    }
+    bool delivered = false;
+    sync::IrqLockGuard guard(g_netlink_xfrm_registry_lock);
+    for (auto* node = g_netlink_xfrm_sockets.next; node != &g_netlink_xfrm_sockets; node = node->next) {
+        auto* const socket = lib::container_of(node, &NetlinkSocket::registry_link);
+        if ((socket->groups & MINIOS_NET_NETLINK_XFRM_GROUP_MAPPING) == 0) {
+            continue;
+        }
+        if (enqueue_message(*socket, buffer, length)) {
+            delivered = true;
+        }
+    }
+    return delivered;
 }
 
 bool broadcast_policy_expire(const IpsecPolicySnapshot& policy, usize slot, bool hard) {
@@ -3663,6 +3723,10 @@ bool notify_aevent(const IpsecStateSnapshot& state, u32 flags) {
     return broadcast_aevent(state, flags);
 }
 
+bool notify_mapping(const IpsecMappingEvent& event) {
+    return broadcast_mapping(event);
+}
+
 fs::File* create(usize protocol) {
     if (protocol != MINIOS_NET_NETLINK_XFRM_PROTOCOL) {
         return nullptr;
@@ -3693,7 +3757,8 @@ i64 bind(fs::File& file, u32 pid, u32 groups) {
         return MINIOS_NET_NETLINK_XFRM_ERR_EINVAL;
     }
     if ((groups & ~(MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE | MINIOS_NET_NETLINK_XFRM_GROUP_EXPIRE |
-                    MINIOS_NET_NETLINK_XFRM_GROUP_AEVENTS | MINIOS_NET_NETLINK_XFRM_GROUP_MIGRATE)) != 0) {
+                    MINIOS_NET_NETLINK_XFRM_GROUP_AEVENTS | MINIOS_NET_NETLINK_XFRM_GROUP_MIGRATE |
+                    MINIOS_NET_NETLINK_XFRM_GROUP_MAPPING)) != 0) {
         return MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP;
     }
     auto* const socket = static_cast<NetlinkSocket*>(file.priv);

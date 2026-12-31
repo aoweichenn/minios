@@ -173,6 +173,8 @@ struct IpsecSaEntry {
     u32 extra_flags = 0;
     u32 ae_last_replay_seq = 0;
     u64 ae_last_timer_tick = 0;
+    u32 mapping_last_second = 0;
+    u16 mapping_last_sport = 0;
 };
 
 struct IpsecPolicyEntry {
@@ -253,6 +255,13 @@ struct PendingAevent {
 };
 
 PendingAevent g_pending_aevents[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
+
+struct PendingMapping {
+    bool valid = false;
+    IpsecMappingEvent event{};
+};
+
+PendingMapping g_pending_mappings[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
 
 struct PendingPolicyExpire {
     bool valid = false;
@@ -357,9 +366,11 @@ void drain_pending_notifications() {
         PendingExpire expire{};
         PendingPolicyExpire policy_expire{};
         PendingAevent aevent{};
+        PendingMapping mapping{};
         bool has_expire = false;
         bool has_policy_expire = false;
         bool has_aevent = false;
+        bool has_mapping = false;
         {
             sync::IrqLockGuard guard(g_ipsec_lock);
             for (auto& slot : g_pending_expires) {
@@ -393,6 +404,21 @@ void drain_pending_notifications() {
                     break;
                 }
             }
+            if (!has_expire) {
+                if (!has_policy_expire) {
+                    if (!has_aevent) {
+                        for (auto& slot : g_pending_mappings) {
+                            if (!slot.valid) {
+                                continue;
+                            }
+                            mapping = slot;
+                            slot = {};
+                            has_mapping = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if (has_expire) {
             (void)pfkey::notify_expire(expire.state, expire.hard);
@@ -404,10 +430,15 @@ void drain_pending_notifications() {
             (void)netlink_xfrm::notify_policy_expire(policy_expire.policy, policy_expire.slot, policy_expire.hard);
             continue;
         }
-        if (!has_aevent) {
+        if (has_aevent) {
+            (void)netlink_xfrm::notify_aevent(aevent.state, aevent.flags);
+            continue;
+        }
+        if (!has_mapping) {
             return;
         }
-        (void)netlink_xfrm::notify_aevent(aevent.state, aevent.flags);
+        (void)pfkey::notify_mapping(mapping.event);
+        (void)netlink_xfrm::notify_mapping(mapping.event);
     }
 }
 
@@ -2769,6 +2800,8 @@ i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnaps
     }
     if (request.update_encap) {
         entry.encap = request.encap;
+        entry.mapping_last_second = 0;
+        entry.mapping_last_sport = 0;
         if (!request.encap.present) {
             entry.mapping_maxage = 0;
             entry.nat_keepalive_interval = 0;
@@ -3454,6 +3487,51 @@ bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header
     return result;
 }
 
+void note_udp_encap_mapping(u8 family, u32 spi, const u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES],
+                            const u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES], u16 source_port) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto index = find_matching_locked(family, MINIOS_NET_IPSEC_PROTOCOL_ESP, destination, spi, 0);
+    if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return;
+    }
+    auto& entry = g_ipsec_entries[index];
+    if (!entry.used || !entry.encap.present) {
+        return;
+    }
+    if (entry.encap.type != MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP) {
+        return;
+    }
+    const bool same_source = memcmp(entry.source, source, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0;
+    if (same_source && entry.encap.source_port == source_port) {
+        return;
+    }
+    const auto now_second = static_cast<u32>(arch::timer::ticks() / MINIOS_NET_IPSEC_TICKS_PER_SECOND);
+    const bool same_port = entry.mapping_last_sport == source_port;
+    const bool within_maxage = now_second - entry.mapping_last_second <= entry.mapping_maxage;
+    if (same_port && within_maxage) {
+        return;
+    }
+    entry.mapping_last_second = now_second;
+    entry.mapping_last_sport = source_port;
+    for (auto& pending : g_pending_mappings) {
+        if (pending.valid) {
+            continue;
+        }
+        pending.valid = true;
+        pending.event = {};
+        pending.event.family = entry.family;
+        pending.event.protocol = entry.protocol;
+        memcpy(pending.event.destination, entry.destination, sizeof(pending.event.destination));
+        pending.event.spi = entry.spi;
+        pending.event.reqid = entry.reqid;
+        memcpy(pending.event.old_source, entry.source, sizeof(pending.event.old_source));
+        memcpy(pending.event.new_source, source, sizeof(pending.event.new_source));
+        pending.event.old_source_port = entry.encap.source_port;
+        pending.event.new_source_port = source_port;
+        return;
+    }
+}
+
 IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header) {
     if (!skb || !ipv4_header) {
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
@@ -3462,6 +3540,7 @@ IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv4(SkBuff*& skb, u8& next_header, co
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
     }
     const auto* const udp = skb->data;
+    const auto source_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_SOURCE_PORT_OFFSET);
     const auto destination_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET);
     const auto udp_length = read_be16(udp + MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET);
     if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES || udp_length > skb->len()) {
@@ -3484,11 +3563,20 @@ IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv4(SkBuff*& skb, u8& next_header, co
     if (encap_type != MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP) {
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
     }
+    if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_HEADER_BYTES) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto spi = read_be32(udp + MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
     skb->tail = skb->data + udp_length;
     skb->pull(MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
     u8 destination_bytes[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     memcpy(destination_bytes, ipv4_header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
+    u8 source_bytes[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    memcpy(source_bytes, ipv4_header + MINIOS_NET_IPSEC_IPV4_SOURCE_OFFSET, 4);
     const auto ok = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination_bytes);
+    if (ok) {
+        note_udp_encap_mapping(MINIOS_NET_IPSEC_FAMILY_IPV4, spi, destination_bytes, source_bytes, source_port);
+    }
     drain_pending_notifications();
     if (!ok) {
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
@@ -3507,6 +3595,7 @@ IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv6(SkBuff*& skb, u8& next_header, co
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
     }
     const auto* const udp = skb->data;
+    const auto source_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_SOURCE_PORT_OFFSET);
     const auto destination_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET);
     const auto udp_length = read_be16(udp + MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET);
     if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES || udp_length > skb->len()) {
@@ -3526,9 +3615,16 @@ IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv6(SkBuff*& skb, u8& next_header, co
     if (encap_type != MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP) {
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
     }
+    if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_HEADER_BYTES) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto spi = read_be32(udp + MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
     skb->tail = skb->data + udp_length;
     skb->pull(MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
     const auto ok = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6, dst);
+    if (ok) {
+        note_udp_encap_mapping(MINIOS_NET_IPSEC_FAMILY_IPV6, spi, dst, src, source_port);
+    }
     drain_pending_notifications();
     if (!ok) {
         return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;

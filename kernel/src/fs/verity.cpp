@@ -3,6 +3,7 @@
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/hash.hpp>
+#include <lib/pkcs7.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
@@ -54,6 +55,7 @@ constexpr usize MINIOS_FS_VERITY_PERSIST_HEADER_BYTES = 184;
 constexpr u32 MINIOS_FS_VERITY_PERSIST_MAGIC = 0x56524631U;
 constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION_V1 = 1;
 constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION_V2 = 2;
+constexpr i64 MINIOS_FS_VERITY_ERR_EPERM = -1;
 constexpr i64 MINIOS_FS_VERITY_ERR_EIO = -5;
 constexpr i64 MINIOS_FS_VERITY_ERR_EBADF = -9;
 constexpr i64 MINIOS_FS_VERITY_ERR_ENOMEM = -12;
@@ -67,6 +69,90 @@ constexpr i64 MINIOS_FS_VERITY_ERR_ENODATA = -61;
 constexpr i64 MINIOS_FS_VERITY_ERR_EOVERFLOW = -75;
 constexpr i64 MINIOS_FS_VERITY_ERR_EMSGSIZE = -90;
 constexpr i64 MINIOS_FS_VERITY_ERR_EOPNOTSUPP = -95;
+constexpr i64 MINIOS_FS_VERITY_ERR_ENOENT = -2;
+constexpr i64 MINIOS_FS_VERITY_ERR_ENAMETOOLONG = -36;
+constexpr i64 MINIOS_FS_VERITY_ERR_ENOSPC = -28;
+constexpr i64 MINIOS_FS_VERITY_ERR_ERANGE = -34;
+constexpr i64 MINIOS_FS_VERITY_ERR_EBADMSG = -74;
+constexpr i64 MINIOS_FS_VERITY_ERR_ENOKEY = -126;
+constexpr i64 MINIOS_FS_VERITY_ERR_EKEYREJECTED = -129;
+constexpr u32 MINIOS_FS_VERITY_KEYRING_FIRST_CERT_SERIAL = 0x40000001U;
+constexpr usize MINIOS_FS_VERITY_FORMATTED_DIGEST_PREFIX = 12;
+
+struct VerityKeyringSlot {
+    bool used = false;
+    u32 serial = 0;
+    u32 size = 0;
+    char description[MINIOS_FS_VERITY_KEYRING_DESC_BYTES]{};
+    u8 der[MINIOS_FS_VERITY_KEYRING_CERT_BYTES]{};
+};
+
+sync::IrqSpinLock g_verity_keyring_lock;
+VerityKeyringSlot g_verity_keyring_slots[MINIOS_FS_VERITY_KEYRING_CERT_LIMIT]{};
+u32 g_verity_keyring_next_serial = MINIOS_FS_VERITY_KEYRING_FIRST_CERT_SERIAL;
+bool g_verity_keyring_restricted = false;
+bool g_verity_require_signatures = false;
+
+void store_le16(u8* out, u16 value) {
+    out[0] = static_cast<u8>(value);
+    out[1] = static_cast<u8>(value >> 8);
+}
+
+i64 verify_digest_signature(u8 algorithm, const u8* digest, usize digest_size, const u8* signature,
+                            usize signature_size) {
+    if (!digest || !signature) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    if (!digest_size || digest_size > MINIOS_FS_VERITY_MAX_DIGEST_BYTES) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    u8 message[MINIOS_FS_VERITY_FORMATTED_DIGEST_PREFIX + MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    memcpy(message, "FSVerity", 8);
+    store_le16(message + 8, static_cast<u16>(algorithm));
+    store_le16(message + 10, static_cast<u16>(digest_size));
+    memcpy(message + MINIOS_FS_VERITY_FORMATTED_DIGEST_PREFIX, digest, digest_size);
+    u8* snapshot = new u8[MINIOS_FS_VERITY_KEYRING_CERT_LIMIT * MINIOS_FS_VERITY_KEYRING_CERT_BYTES]();
+    if (!snapshot) {
+        return MINIOS_FS_VERITY_ERR_ENOMEM;
+    }
+    lib::Pkcs7Certificate trusted[MINIOS_FS_VERITY_KEYRING_CERT_LIMIT]{};
+    usize trusted_count = 0;
+    usize snapshot_offset = 0;
+    {
+        sync::IrqLockGuard guard(g_verity_keyring_lock);
+        for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+            const auto& slot = g_verity_keyring_slots[i];
+            if (!slot.used) {
+                continue;
+            }
+            memcpy(snapshot + snapshot_offset, slot.der, slot.size);
+            trusted[trusted_count].der = snapshot + snapshot_offset;
+            trusted[trusted_count].size = slot.size;
+            snapshot_offset += slot.size;
+            ++trusted_count;
+        }
+    }
+    if (!trusted_count) {
+        delete[] snapshot;
+        return MINIOS_FS_VERITY_ERR_ENOKEY;
+    }
+    const auto result = lib::pkcs7_verify_detached(message, MINIOS_FS_VERITY_FORMATTED_DIGEST_PREFIX + digest_size,
+                                                   signature, signature_size, trusted, trusted_count);
+    delete[] snapshot;
+    if (result == lib::Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
+        return 0;
+    }
+    if (result == lib::Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY) {
+        return MINIOS_FS_VERITY_ERR_ENOKEY;
+    }
+    if (result == lib::Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE) {
+        return MINIOS_FS_VERITY_ERR_EKEYREJECTED;
+    }
+    if (result == lib::Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED) {
+        return MINIOS_FS_VERITY_ERR_EOPNOTSUPP;
+    }
+    return MINIOS_FS_VERITY_ERR_EBADMSG;
+}
 
 struct EnableArg {
     u32 version;
@@ -893,6 +979,17 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
     if (!computed) {
         return allocation_failed ? MINIOS_FS_VERITY_ERR_ENOMEM : MINIOS_FS_VERITY_ERR_EINVAL;
     }
+    if (signature_size) {
+        const auto verified =
+            verify_digest_signature(static_cast<u8>(hash_algorithm), digest, digest_size, signature, signature_size);
+        if (verified < 0) {
+            delete[] tree;
+            return verified;
+        }
+    } else if (verity_signature_required()) {
+        delete[] tree;
+        return MINIOS_FS_VERITY_ERR_EPERM;
+    }
     u8* signature_copy = nullptr;
     if (signature_size) {
         signature_copy = new u8[signature_size]();
@@ -1184,6 +1281,157 @@ i64 verity_ioctl(File* file, u64 request, u64 argument) {
         return 0;
     }
     return MINIOS_FS_VERITY_ERR_ENOTTY;
+}
+
+i64 verity_keyring_id() {
+    return static_cast<i64>(MINIOS_FS_VERITY_KEYRING_SERIAL);
+}
+
+i64 verity_keyring_add(const char* description, const u8* cert, usize cert_size) {
+    if (!description || !cert) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    if (!cert_size) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    if (cert_size > MINIOS_FS_VERITY_KEYRING_CERT_BYTES) {
+        return MINIOS_FS_VERITY_ERR_EMSGSIZE;
+    }
+    const auto description_length = strlen(description);
+    if (description_length >= MINIOS_FS_VERITY_KEYRING_DESC_BYTES) {
+        return MINIOS_FS_VERITY_ERR_ENAMETOOLONG;
+    }
+    if (!lib::pkcs7_validate_certificate(cert, cert_size)) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    if (g_verity_keyring_restricted) {
+        return MINIOS_FS_VERITY_ERR_EPERM;
+    }
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        auto& slot = g_verity_keyring_slots[i];
+        if (!slot.used) {
+            continue;
+        }
+        if (strcmp(slot.description, description) != 0) {
+            continue;
+        }
+        memcpy(slot.der, cert, cert_size);
+        slot.size = static_cast<u32>(cert_size);
+        return static_cast<i64>(slot.serial);
+    }
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        auto& slot = g_verity_keyring_slots[i];
+        if (slot.used) {
+            continue;
+        }
+        slot.used = true;
+        slot.serial = g_verity_keyring_next_serial++;
+        slot.size = static_cast<u32>(cert_size);
+        memset(slot.description, 0, sizeof(slot.description));
+        memcpy(slot.description, description, description_length);
+        memcpy(slot.der, cert, cert_size);
+        return static_cast<i64>(slot.serial);
+    }
+    return MINIOS_FS_VERITY_ERR_ENOSPC;
+}
+
+i64 verity_keyring_clear() {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        auto& slot = g_verity_keyring_slots[i];
+        slot.used = false;
+        slot.serial = 0;
+        slot.size = 0;
+        memset(slot.description, 0, sizeof(slot.description));
+        memset(slot.der, 0, sizeof(slot.der));
+    }
+    return 0;
+}
+
+i64 verity_keyring_remove(u32 serial) {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        auto& slot = g_verity_keyring_slots[i];
+        if (!slot.used || slot.serial != serial) {
+            continue;
+        }
+        slot.used = false;
+        slot.serial = 0;
+        slot.size = 0;
+        memset(slot.description, 0, sizeof(slot.description));
+        memset(slot.der, 0, sizeof(slot.der));
+        return 0;
+    }
+    return MINIOS_FS_VERITY_ERR_ENOKEY;
+}
+
+i64 verity_keyring_find(const char* description) {
+    if (!description) {
+        return MINIOS_FS_VERITY_ERR_ENOENT;
+    }
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        const auto& slot = g_verity_keyring_slots[i];
+        if (slot.used && strcmp(slot.description, description) == 0) {
+            return static_cast<i64>(slot.serial);
+        }
+    }
+    return MINIOS_FS_VERITY_ERR_ENOKEY;
+}
+
+i64 verity_keyring_restrict() {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    g_verity_keyring_restricted = true;
+    return 0;
+}
+
+i64 verity_keyring_read_serials(u32* out, usize capacity_bytes, usize& required_bytes) {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    usize count = 0;
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        if (g_verity_keyring_slots[i].used) {
+            ++count;
+        }
+    }
+    required_bytes = count * sizeof(u32);
+    if (!out) {
+        return 0;
+    }
+    if (capacity_bytes < required_bytes) {
+        return MINIOS_FS_VERITY_ERR_ERANGE;
+    }
+    usize index = 0;
+    for (usize i = 0; i < MINIOS_FS_VERITY_KEYRING_CERT_LIMIT; ++i) {
+        if (g_verity_keyring_slots[i].used) {
+            out[index++] = g_verity_keyring_slots[i].serial;
+        }
+    }
+    return 0;
+}
+
+bool verity_signature_required() {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    return g_verity_require_signatures;
+}
+
+void verity_set_signature_required(bool required) {
+    sync::IrqLockGuard guard(g_verity_keyring_lock);
+    g_verity_require_signatures = required;
+}
+
+i64 verify_inode_verity_signature(const Inode& inode) {
+    if (!inode.verity_active) {
+        return 0;
+    }
+    if (!inode.verity_signature_size) {
+        return verity_signature_required() ? MINIOS_FS_VERITY_ERR_EPERM : 0;
+    }
+    if (!inode.verity_signature) {
+        return MINIOS_FS_VERITY_ERR_EBADMSG;
+    }
+    return verify_digest_signature(inode.verity_algorithm, inode.verity_digest, inode.verity_digest_size,
+                                   inode.verity_signature, inode.verity_signature_size);
 }
 
 }  // namespace fs

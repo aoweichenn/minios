@@ -91,6 +91,7 @@ CXX_SRCS := \
 	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/hash.cpp \
+	kernel/src/lib/pkcs7.cpp \
 	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \

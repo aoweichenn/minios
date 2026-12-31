@@ -1,6 +1,7 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <fs/page_cache.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -85,7 +86,10 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SECCOMP_ACTIONS_AVAIL_KIND = 57,
     MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND = 58,
     MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND = 59,
-    MINIOS_FS_PROCFS_TASK_DIR_KIND = 60
+    MINIOS_FS_PROCFS_TASK_DIR_KIND = 60,
+    MINIOS_FS_PROCFS_SYS_FS_DIR_KIND = 61,
+    MINIOS_FS_PROCFS_SYS_FS_VERITY_DIR_KIND = 62,
+    MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND = 63
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -793,6 +797,10 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
         return proc::seccomp::format_actions_logged(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND) {
+        const auto required = fs::verity_signature_required() ? 1U : 0U;
+        return lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, "%u\n", required);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
         const auto* const task = sched::current();
@@ -970,6 +978,9 @@ bool writable_proc_kind(ProcEntryKind kind) {
         return true;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
+        return true;
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND) {
         return true;
     }
     return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
@@ -1235,6 +1246,23 @@ isize proc_write(File* file, const void* buf, usize len) {
         result = kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND
                      ? proc::coredump::set_core_pattern(text, len)
                      : proc::coredump::set_core_uses_pid(text, len);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND) {
+        const auto allowed =
+            proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        auto count = len;
+        if (count && text[count - 1] == '\n') {
+            --count;
+        }
+        if (count != 1) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        if (text[0] != '0' && text[0] != '1') {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        fs::verity_set_signature_required(text[0] == '1');
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND) {
         const auto allowed =
             proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
@@ -1644,6 +1672,9 @@ Inode* g_proc_seccomp_audit = nullptr;
 Inode* g_proc_sys_seccomp_dir = nullptr;
 Inode* g_proc_seccomp_actions_avail = nullptr;
 Inode* g_proc_seccomp_actions_logged = nullptr;
+Inode* g_proc_sys_fs_dir = nullptr;
+Inode* g_proc_sys_fs_verity_dir = nullptr;
+Inode* g_proc_fs_verity_require_signatures = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1680,23 +1711,83 @@ LookupResult proc_sys_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "kernel") == 0) {
         return {g_proc_sys_kernel_dir};
     }
+    if (strcmp(name, "fs") == 0) {
+        return {g_proc_sys_fs_dir};
+    }
     return {};
 }
 
 isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    if (!max_entries || skip >= 1) {
+    const char* const names[] = {"kernel", "fs"};
+    constexpr usize MINIOS_FS_PROCFS_SYS_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_COUNT) {
         return 0;
     }
-    memset(&out[0], 0, sizeof(out[0]));
-    memcpy(out[0].name, "kernel", sizeof("kernel"));
-    out[0].ino = 520;
-    out[0].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
-    return 1;
+    const auto available = MINIOS_FS_PROCFS_SYS_COUNT - skip;
+    const auto n = max_entries < available ? max_entries : available;
+    for (usize i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto index = skip + i;
+        memcpy(out[i].name, names[index], strlen(names[index]) + 1);
+        out[i].ino = 520 + index;
+        out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    }
+    return static_cast<isize>(n);
 }
 
 const InodeOps MINIOS_FS_PROCFS_SYS_INODE_OPS = {
     .lookup = proc_sys_lookup,
     .readdir = proc_sys_readdir,
+};
+
+LookupResult proc_sys_fs_lookup(Inode*, const char* name, Inode*) {
+    if (strcmp(name, "verity") == 0) {
+        return {g_proc_sys_fs_verity_dir};
+    }
+    return {};
+}
+
+isize proc_sys_fs_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    const char* const names[] = {"verity"};
+    constexpr usize MINIOS_FS_PROCFS_SYS_FS_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_FS_COUNT) {
+        return 0;
+    }
+    memset(&out[0], 0, sizeof(out[0]));
+    memcpy(out[0].name, names[skip], strlen(names[skip]) + 1);
+    out[0].ino = 522;
+    out[0].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    return 1;
+}
+
+LookupResult proc_sys_fs_verity_lookup(Inode*, const char* name, Inode*) {
+    if (strcmp(name, "require_signatures") == 0) {
+        return {g_proc_fs_verity_require_signatures};
+    }
+    return {};
+}
+
+isize proc_sys_fs_verity_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    const char* const names[] = {"require_signatures"};
+    constexpr usize MINIOS_FS_PROCFS_SYS_FS_VERITY_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_FS_VERITY_COUNT) {
+        return 0;
+    }
+    memset(&out[0], 0, sizeof(out[0]));
+    memcpy(out[0].name, names[skip], strlen(names[skip]) + 1);
+    out[0].ino = 523;
+    out[0].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    return 1;
+}
+
+const InodeOps MINIOS_FS_PROCFS_SYS_FS_INODE_OPS = {
+    .lookup = proc_sys_fs_lookup,
+    .readdir = proc_sys_fs_readdir,
+};
+
+const InodeOps MINIOS_FS_PROCFS_SYS_FS_VERITY_INODE_OPS = {
+    .lookup = proc_sys_fs_verity_lookup,
+    .readdir = proc_sys_fs_verity_readdir,
 };
 
 LookupResult proc_sys_kernel_lookup(Inode*, const char* name, Inode*) {
@@ -2828,6 +2919,22 @@ Superblock* create_procfs() {
     if (!seccomp_actions_logged) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> sys_fs_dir(make_proc_dir(sb.get(), 119, ProcEntryKind::MINIOS_FS_PROCFS_SYS_FS_DIR_KIND,
+                                                     &MINIOS_FS_PROCFS_SYS_FS_INODE_OPS, 0));
+    if (!sys_fs_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> sys_fs_verity_dir(make_proc_dir(sb.get(), 120,
+                                                            ProcEntryKind::MINIOS_FS_PROCFS_SYS_FS_VERITY_DIR_KIND,
+                                                            &MINIOS_FS_PROCFS_SYS_FS_VERITY_INODE_OPS, 0));
+    if (!sys_fs_verity_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> fs_verity_require_signatures(
+        make_proc_file(sb.get(), 121, ProcEntryKind::MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND));
+    if (!fs_verity_require_signatures) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -2847,6 +2954,9 @@ Superblock* create_procfs() {
     g_proc_sys_seccomp_dir = sys_seccomp_dir.release();
     g_proc_seccomp_actions_avail = seccomp_actions_avail.release();
     g_proc_seccomp_actions_logged = seccomp_actions_logged.release();
+    g_proc_sys_fs_dir = sys_fs_dir.release();
+    g_proc_sys_fs_verity_dir = sys_fs_verity_dir.release();
+    g_proc_fs_verity_require_signatures = fs_verity_require_signatures.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

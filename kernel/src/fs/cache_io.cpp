@@ -276,6 +276,13 @@ u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {
     return MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_OUT_MASK;  // Regular files are always ready for read/write
 }
 
+i64 pc_file_open(File* file) {
+    if (!file || !file->inode) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    return verify_inode_verity_signature(*file->inode);
+}
+
 i64 pc_file_ioctl(File* file, u64 request, u64 argument) {
     return verity_ioctl(file, request, argument);
 }
@@ -288,6 +295,7 @@ const FileOps MINIOS_FS_CACHE_FILE_OPS = {
     .poll = pc_file_poll,
     .sync = pc_file_sync,
     .close = nullptr,
+    .open = pc_file_open,
     .ioctl = pc_file_ioctl,
 };
 }  // namespace fs

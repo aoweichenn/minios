@@ -71,6 +71,15 @@ constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP160R1[] = {0x2b, 0x24, 0x03, 0x03, 0
 constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP192R1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x03};
 constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP224R1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x05};
 constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP320R1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x09};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP160T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x02};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP192T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x04};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP224T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x06};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP256T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x08};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP320T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0a};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP384T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0c};
+constexpr u8 MINIOS_LIB_PKCS7_OID_BRAINPOOLP512T1[] = {0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x0e};
+constexpr u8 MINIOS_LIB_PKCS7_OID_PRIME192V1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x01};
+constexpr u8 MINIOS_LIB_PKCS7_OID_SECP192K1[] = {0x2b, 0x81, 0x04, 0x00, 0x1f};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04};
 constexpr u8 MINIOS_LIB_PKCS7_OID_RSASSA_PSS[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
@@ -120,6 +129,24 @@ constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP224R1_LIMBS = 7;
 constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP224R1_COORD_BYTES = 28;
 constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP320R1_LIMBS = 10;
 constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP320R1_COORD_BYTES = 40;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP160T1_LIMBS = 5;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP160T1_COORD_BYTES = 20;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP192T1_LIMBS = 6;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP192T1_COORD_BYTES = 24;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP224T1_LIMBS = 7;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP224T1_COORD_BYTES = 28;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP256T1_LIMBS = 8;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP256T1_COORD_BYTES = 32;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP320T1_LIMBS = 10;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP320T1_COORD_BYTES = 40;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP384T1_LIMBS = 12;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP384T1_COORD_BYTES = 48;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP512T1_LIMBS = 16;
+constexpr usize MINIOS_LIB_PKCS7_EC_BRAINPOOLP512T1_COORD_BYTES = 64;
+constexpr usize MINIOS_LIB_PKCS7_EC_PRIME192V1_LIMBS = 6;
+constexpr usize MINIOS_LIB_PKCS7_EC_PRIME192V1_COORD_BYTES = 24;
+constexpr usize MINIOS_LIB_PKCS7_EC_SECP192K1_LIMBS = 6;
+constexpr usize MINIOS_LIB_PKCS7_EC_SECP192K1_COORD_BYTES = 24;
 constexpr usize MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX = 0x04;
 constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_EVEN_PREFIX = 0x02;
 constexpr usize MINIOS_LIB_PKCS7_EC_COMPRESSED_ODD_PREFIX = 0x03;
@@ -337,6 +364,186 @@ constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320R1_GY[10] = {
     0x692e8ee1U, 0xd35245d1U, 0xaaac6ac7U, 0xa9c77877U, 0x117182eaU,
     0x0743ffedU, 0x7f77275eU, 0xab409324U, 0x45ec1cc8U, 0x14fdd055U,
 };
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_PRIME[5] = {
+    0x9515620fU, 0x95b3d813U, 0x60dfc7adU, 0x737059dcU, 0xe95e4a5fU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_A[5] = {
+    0x9515620cU, 0x95b3d813U, 0x60dfc7adU, 0x737059dcU, 0xe95e4a5fU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_B[5] = {
+    0x5c55f380U, 0x7daa7a0bU, 0x51ed2c4dU, 0xae535b7bU, 0x7a556b6dU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_ORDER[5] = {
+    0x9e60fc09U, 0xd4502940U, 0x60df5991U, 0x737059dcU, 0xe95e4a5fU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_GX[5] = {
+    0x65ff2378U, 0xeb05acc2U, 0x397e64baU, 0x9b34efc1U, 0xb199b13bU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP160T1_GY[5] = {
+    0x52c9e0adU, 0x24437721U, 0xf0991b84U, 0x7c7c1961U, 0xadd6718bU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_PRIME[6] = {
+    0xe1a86297U, 0x8fce476dU, 0x93d18db7U, 0xa7a34630U, 0x932a36cdU, 0xc302f41dU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_A[6] = {
+    0xe1a86294U, 0x8fce476dU, 0x93d18db7U, 0xa7a34630U, 0x932a36cdU, 0xc302f41dU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_B[6] = {
+    0x27897b79U, 0xfb68542eU, 0x3b35bec2U, 0x68f9deb4U, 0xec78681eU, 0x13d56ffaU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_ORDER[6] = {
+    0x9ac4acc1U, 0x5be8f102U, 0x9e9e916bU, 0xa7a3462fU, 0x932a36cdU, 0xc302f41dU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_GX[6] = {
+    0xf4618129U, 0x2c446af6U, 0xbbf43fa7U, 0x282e1fe7U, 0x82f63c30U, 0x3ae9e58cU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP192T1_GY[6] = {
+    0x7ccc01c9U, 0xb7e5b3deU, 0x449d0084U, 0x902ab5caU, 0x67c2223aU, 0x097e2c56U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_PRIME[7] = {
+    0x7ec8c0ffU, 0x97da89f5U, 0xb09f0757U, 0x75d1d787U, 0x2a183025U, 0x26436686U, 0xd7c134aaU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_A[7] = {
+    0x7ec8c0fcU, 0x97da89f5U, 0xb09f0757U, 0x75d1d787U, 0x2a183025U, 0x26436686U, 0xd7c134aaU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_B[7] = {
+    0x8a60888dU, 0xb3bb64f1U, 0x0da14c08U, 0x0ced1ed2U, 0xef271bf6U, 0x4104cd7bU, 0x4b337d93U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_ORDER[7] = {
+    0xa5a7939fU, 0x6ddebca3U, 0xd116bc4bU, 0x75d0fb98U, 0x2a183025U, 0x26436686U, 0xd7c134aaU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_GX[7] = {
+    0x29b4d580U, 0x8ac0c760U, 0xcb49f892U, 0xfe14762eU, 0x96424e7fU, 0xce25ff38U, 0x6ab1e344U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP224T1_GY[7] = {
+    0x1a46db4cU, 0x1c6abd5fU, 0x41c8cc0dU, 0x7c0d4b1eU, 0xd23f3f4dU, 0x143e568cU, 0x0374e9f5U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_PRIME[8] = {
+    0x1f6e5377U, 0x2013481dU, 0xd5262028U, 0x6e3bf623U, 0x9d838d72U, 0x3e660a90U, 0xa1eea9bcU, 0xa9fb57dbU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_A[8] = {
+    0x1f6e5374U, 0x2013481dU, 0xd5262028U, 0x6e3bf623U, 0x9d838d72U, 0x3e660a90U, 0xa1eea9bcU, 0xa9fb57dbU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_B[8] = {
+    0xfee92b04U, 0x6ae58101U, 0xaf2f4925U, 0xbf93ebc4U, 0x3d0b76b7U, 0xfe66a773U, 0x30d84ea4U, 0x662c61c4U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_ORDER[8] = {
+    0x974856a7U, 0x901e0e82U, 0xb561a6f7U, 0x8c397aa3U, 0x9d838d71U, 0x3e660a90U, 0xa1eea9bcU, 0xa9fb57dbU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_GX[8] = {
+    0x2e1305f4U, 0x79a19156U, 0x7aafbc2bU, 0xafa142c4U, 0x3a656149U, 0x732213b2U, 0xc1cfe7b7U, 0xa3e8eb3cU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP256T1_GY[8] = {
+    0x5b25c9beU, 0x1dabe8f3U, 0x39d02700U, 0x69bcb6deU, 0x4644417eU, 0x7f7b22e1U, 0x3439c56dU, 0x2d996c82U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_PRIME[10] = {
+    0xf1b32e27U, 0xfcd412b1U, 0x7893ec28U, 0x4f92b9ecU, 0xf6f40defU,
+    0xf98fcfa6U, 0xd201e065U, 0xe13c785eU, 0x36bc4fb7U, 0xd35e4720U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_A[10] = {
+    0xf1b32e24U, 0xfcd412b1U, 0x7893ec28U, 0x4f92b9ecU, 0xf6f40defU,
+    0xf98fcfa6U, 0xd201e065U, 0xe13c785eU, 0x36bc4fb7U, 0xd35e4720U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_B[10] = {
+    0x22340353U, 0xb5b4fef4U, 0xb8a547ceU, 0x80aaf77fU, 0x7ed27c67U,
+    0x064c19f2U, 0xdb782013U, 0x60b3d147U, 0x38eb1ed5U, 0xa7f561e0U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_ORDER[10] = {
+    0x44c59311U, 0x8691555bU, 0xee8658e9U, 0x2d482ec7U, 0xb68f12a3U,
+    0xf98fcfa5U, 0xd201e065U, 0xe13c785eU, 0x36bc4fb7U, 0xd35e4720U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_GX[10] = {
+    0xa21bed52U, 0x3357f624U, 0xcc136fffU, 0x7ee07868U, 0x6c4f09cbU,
+    0x3408ab10U, 0x90010f81U, 0x4d3e7d49U, 0x01afc6fbU, 0x925be9fbU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP320T1_GY[10] = {
+    0x5fb0d2c3U, 0x1b9bc045U, 0x9d1ee71bU, 0x42a5a098U, 0xa0b077adU,
+    0xee084e58U, 0x7abb30ebU, 0x6671dbefU, 0x27483ebfU, 0x63ba3a7aU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_PRIME[12] = {
+    0x3107ec53U, 0x87470013U, 0x901d1a71U, 0xacd3a729U, 0x7fb71123U, 0x12b1da19U,
+    0xed5456b4U, 0x152f7109U, 0x50e641dfU, 0x0f5d6f7eU, 0xa3386d28U, 0x8cb91e82U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_A[12] = {
+    0x3107ec50U, 0x87470013U, 0x901d1a71U, 0xacd3a729U, 0x7fb71123U, 0x12b1da19U,
+    0xed5456b4U, 0x152f7109U, 0x50e641dfU, 0x0f5d6f7eU, 0xa3386d28U, 0x8cb91e82U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_B[12] = {
+    0x33b471eeU, 0xed70355aU, 0x3b88805cU, 0x2074aa26U, 0x756dce1dU, 0x4b1abd11U,
+    0x8ccdc64eU, 0x4b9346edU, 0x47910f8cU, 0xd826dba6U, 0xa7bda81bU, 0x7f519eadU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_ORDER[12] = {
+    0xe9046565U, 0x3b883202U, 0x6b7fc310U, 0xcf3ab6afU, 0xac0425a7U, 0x1f166e6cU,
+    0xed5456b3U, 0x152f7109U, 0x50e641dfU, 0x0f5d6f7eU, 0xa3386d28U, 0x8cb91e82U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_GX[12] = {
+    0x418808ccU, 0xd8d0aa2fU, 0x946a5f54U, 0xc4ff191bU, 0x462aabffU, 0x2476fecdU,
+    0xebd65317U, 0x9b80ab12U, 0x35f72a81U, 0xf2afcd72U, 0x2db9a306U, 0x18de98b0U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP384T1_GY[12] = {
+    0x9e582928U, 0x2675bf5bU, 0x4dc2b291U, 0x46940858U, 0xa208ccfeU, 0x3b88f2b6U,
+    0x5b7a1fcaU, 0x747f9347U, 0x755ad336U, 0xa114afd2U, 0x62d30651U, 0x25ab0569U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_PRIME[16] = {
+    0x583a48f3U, 0x28aa6056U, 0x2d82c685U, 0x2881ff2fU, 0xe6a380e6U, 0xaecda12aU, 0x9bc66842U, 0x7d4d9b00U,
+    0x70330871U, 0xd6639ccaU, 0xb3c9d20eU, 0xcb308db3U, 0x33c9fc07U, 0x3fd4e6aeU, 0xdbe9c48bU, 0xaadd9db8U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_A[16] = {
+    0x583a48f0U, 0x28aa6056U, 0x2d82c685U, 0x2881ff2fU, 0xe6a380e6U, 0xaecda12aU, 0x9bc66842U, 0x7d4d9b00U,
+    0x70330871U, 0xd6639ccaU, 0xb3c9d20eU, 0xcb308db3U, 0x33c9fc07U, 0x3fd4e6aeU, 0xdbe9c48bU, 0xaadd9db8U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_B[16] = {
+    0x1867423eU, 0x180ea257U, 0x65763689U, 0xc22553b4U, 0xf2dae145U, 0xf6450085U, 0x04976540U, 0x2bcdfa23U,
+    0xec3e36a6U, 0x7897504bU, 0xcb498152U, 0x21f70c0bU, 0x6884eae3U, 0x6e1890e4U, 0x441cfab7U, 0x7cbbbcf9U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_ORDER[16] = {
+    0x9ca90069U, 0xb5879682U, 0x085ddaddU, 0x1db1d381U, 0x7fac1047U, 0x41866119U, 0x4ca92619U, 0x553e5c41U,
+    0x70330870U, 0xd6639ccaU, 0xb3c9d20eU, 0xcb308db3U, 0x33c9fc07U, 0x3fd4e6aeU, 0xdbe9c48bU, 0xaadd9db8U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_GX[16] = {
+    0xfa9035daU, 0x1baa2696U, 0xe26f06b5U, 0xf7a3f25fU, 0xd6943a64U, 0x99aa77a7U, 0x5cdb3ea4U, 0x82ba5173U,
+    0x39c0313dU, 0x9db1758dU, 0x58c56ddeU, 0xba858424U, 0xcbc2a6feU, 0xb9c1ba06U, 0x12788717U, 0x640ece5cU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_BRAINPOOLP512T1_GY[16] = {
+    0x00f8b332U, 0xe198b61eU, 0x6dbb8bacU, 0x306ecff9U, 0xdf86a627U, 0xd71df2daU, 0xbeef216bU, 0xd9932184U,
+    0xae03cee9U, 0x1131159cU, 0xb71634c0U, 0xbb4e3019U, 0x6c84ace1U, 0xa2c89237U, 0x95f5af0fU, 0x5b534bd5U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_PRIME[6] = {
+    0xffffffffU, 0xffffffffU, 0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_A[6] = {
+    0xfffffffcU, 0xffffffffU, 0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_B[6] = {
+    0xc146b9b1U, 0xfeb8deecU, 0x72243049U, 0x0fa7e9abU, 0xe59c80e7U, 0x64210519U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_ORDER[6] = {
+    0xb4d22831U, 0x146bc9b1U, 0x99def836U, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_GX[6] = {
+    0x82ff1012U, 0xf4ff0afdU, 0x43a18800U, 0x7cbf20ebU, 0xb03090f6U, 0x188da80eU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME192V1_GY[6] = {
+    0x1e794811U, 0x73f977a1U, 0x6b24cdd5U, 0x631011edU, 0xffc8da78U, 0x07192b95U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_PRIME[6] = {
+    0xffffee37U, 0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_A[6] = {
+    0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_B[6] = {
+    0x00000003U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_ORDER[6] = {
+    0x74defd8dU, 0x0f69466aU, 0x26f2fc17U, 0xfffffffeU, 0xffffffffU, 0xffffffffU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_GX[6] = {
+    0xeae06c7dU, 0x1da5d1b1U, 0x80b7f434U, 0x26b07d02U, 0xc057e9aeU, 0xdb4ff10eU,
+};
+constexpr u32 MINIOS_LIB_PKCS7_SECP192K1_GY[6] = {
+    0xd95e2f9dU, 0x4082aa88U, 0x15be8634U, 0x844163d0U, 0x9c5628a7U, 0x9b2f2f6dU,
+};
 constexpr u32 MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS] = {1};
 
 struct DerTlv {
@@ -386,6 +593,15 @@ enum class KeyKind : u8 {
     MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192R1 = 11,
     MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224R1 = 12,
     MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1 = 13,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1 = 14,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1 = 15,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1 = 16,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1 = 17,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1 = 18,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1 = 19,
+    MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1 = 20,
+    MINIOS_LIB_PKCS7_KEY_EC_P192 = 21,
+    MINIOS_LIB_PKCS7_KEY_EC_SECP192K1 = 22,
 };
 
 enum class SignatureScheme : u8 {
@@ -503,6 +719,60 @@ constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP320R1 = {
     MINIOS_LIB_PKCS7_BRAINPOOLP320R1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP320R1_A,
     MINIOS_LIB_PKCS7_BRAINPOOLP320R1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP320R1_ORDER,
     MINIOS_LIB_PKCS7_BRAINPOOLP320R1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP320R1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP160T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP160T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP160T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP160T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP160T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP160T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP160T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP160T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP160T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP192T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP192T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP192T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP192T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP192T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP192T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP192T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP192T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP192T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP224T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP224T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP224T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP224T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP224T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP224T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP224T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP224T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP224T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP256T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP256T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP256T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP256T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP256T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP256T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP256T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP256T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP256T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP320T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP320T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP320T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP320T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP320T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP320T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP320T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP320T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP320T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP384T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP384T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP384T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP384T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP384T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP384T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP384T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP384T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP384T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP512T1 = {
+    MINIOS_LIB_PKCS7_EC_BRAINPOOLP512T1_LIMBS, MINIOS_LIB_PKCS7_EC_BRAINPOOLP512T1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_BRAINPOOLP512T1_PRIME,    MINIOS_LIB_PKCS7_BRAINPOOLP512T1_A,
+    MINIOS_LIB_PKCS7_BRAINPOOLP512T1_B,        MINIOS_LIB_PKCS7_BRAINPOOLP512T1_ORDER,
+    MINIOS_LIB_PKCS7_BRAINPOOLP512T1_GX,       MINIOS_LIB_PKCS7_BRAINPOOLP512T1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_P192 = {
+    MINIOS_LIB_PKCS7_EC_PRIME192V1_LIMBS, MINIOS_LIB_PKCS7_EC_PRIME192V1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_PRIME192V1_PRIME,    MINIOS_LIB_PKCS7_PRIME192V1_A,
+    MINIOS_LIB_PKCS7_PRIME192V1_B,        MINIOS_LIB_PKCS7_PRIME192V1_ORDER,
+    MINIOS_LIB_PKCS7_PRIME192V1_GX,       MINIOS_LIB_PKCS7_PRIME192V1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_SECP192K1 = {
+    MINIOS_LIB_PKCS7_EC_SECP192K1_LIMBS, MINIOS_LIB_PKCS7_EC_SECP192K1_COORD_BYTES,
+    MINIOS_LIB_PKCS7_SECP192K1_PRIME,    MINIOS_LIB_PKCS7_SECP192K1_A,
+    MINIOS_LIB_PKCS7_SECP192K1_B,        MINIOS_LIB_PKCS7_SECP192K1_ORDER,
+    MINIOS_LIB_PKCS7_SECP192K1_GX,       MINIOS_LIB_PKCS7_SECP192K1_GY,
 };
 constexpr u32 MINIOS_LIB_PKCS7_EC_TWO[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {2};
 
@@ -945,6 +1215,49 @@ bool parse_public_key(const DerTlv& spki_tlv, X509Info& out) {
             return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1,
                                        MINIOS_LIB_PKCS7_EC_BRAINPOOLP320R1_COORD_BYTES, out);
         }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP160T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP160T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP160T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP192T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP192T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP192T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP224T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP224T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP224T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP256T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP256T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP256T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP320T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP320T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP320T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP384T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP384T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP384T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_BRAINPOOLP512T1,
+                        sizeof(MINIOS_LIB_PKCS7_OID_BRAINPOOLP512T1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1,
+                                       MINIOS_LIB_PKCS7_EC_BRAINPOOLP512T1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_PRIME192V1, sizeof(MINIOS_LIB_PKCS7_OID_PRIME192V1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P192,
+                                       MINIOS_LIB_PKCS7_EC_PRIME192V1_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_SECP192K1, sizeof(MINIOS_LIB_PKCS7_OID_SECP192K1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP192K1,
+                                       MINIOS_LIB_PKCS7_EC_SECP192K1_COORD_BYTES, out);
+        }
         return false;
     }
     if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_ED25519, sizeof(MINIOS_LIB_PKCS7_OID_ED25519))) {
@@ -1173,18 +1486,26 @@ bool parse_x509(const u8* der, usize size, X509Info& out) {
             return false;
         }
     } else {
-        const auto known_public_key = out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1 ||
-                                      out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519;
+        const auto known_public_key =
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P521 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP256K1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P192 ||
+            out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP192K1 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519;
         if (!known_public_key) {
             return false;
         }
@@ -2114,6 +2435,33 @@ const EcCurve* ec_curve_for_key(KeyKind kind) {
     if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1) {
         return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP320R1;
     }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP160T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP192T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP224T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP256T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP320T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP384T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1) {
+        return &MINIOS_LIB_PKCS7_CURVE_BRAINPOOLP512T1;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P192) {
+        return &MINIOS_LIB_PKCS7_CURVE_P192;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP192K1) {
+        return &MINIOS_LIB_PKCS7_CURVE_SECP192K1;
+    }
     return nullptr;
 }
 
@@ -2988,7 +3336,16 @@ CertificateSignatureResult verify_signature_block(const u8* signature_algorithm,
                                      issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160R1 ||
                                      issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192R1 ||
                                      issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224R1 ||
-                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1;
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P192 ||
+                                     issuer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP192K1;
         if (!issuer_is_ecdsa) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
         }
@@ -3563,7 +3920,16 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
                                  signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160R1 ||
                                  signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192R1 ||
                                  signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224R1 ||
-                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1;
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320R1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP160T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP192T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP224T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP256T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP320T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP384T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_BRAINPOOLP512T1 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P192 ||
+                                 signer.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_SECP192K1;
     if (!signer_is_ecdsa) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
     }

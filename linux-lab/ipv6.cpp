@@ -2058,6 +2058,11 @@ constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_ACQUIRE = 0x17;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_EXPIRE = 0x18;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_NEWAE = 0x1b;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_GETAE = 0x1e;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_MIGRATE = 0x20;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_NEWSADINFO = 0x21;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_GETSADINFO = 0x22;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_NEWSPDINFO = 0x23;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_GETSPDINFO = 0x24;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_FLUSHSA = 0x1c;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY = 0x1d;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_FLAG_REQUEST = 0x01;
@@ -2070,6 +2075,9 @@ constexpr uint16_t MINIOS_LAB_IPV6_NL_FLAG_CREATE = 0x400;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_FLAG_DUMP = MINIOS_LAB_IPV6_NL_FLAG_ROOT | MINIOS_LAB_IPV6_NL_FLAG_MATCH;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_CRYPT = 2;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_TMPL = 5;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_POLICY_TYPE = 16;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_MIGRATE = 17;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_KMADDRESS = 19;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_LTIME_VAL = 9;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_REPLAY_VAL = 10;
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_REPLAY_THRESH = 11;
@@ -2091,6 +2099,8 @@ constexpr uint16_t MINIOS_LAB_IPV6_NL_POLICY_BLOCK = 1;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AUTH_SPI = 0x11223344U;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_ESP_SPI = 0x22334455U;
 constexpr size_t MINIOS_LAB_IPV6_NL_MESSAGE_BYTES = 512;
+constexpr size_t MINIOS_LAB_IPV6_NL_USER_MIGRATE_BYTES = 76;
+constexpr size_t MINIOS_LAB_IPV6_NL_USER_KMADDRESS_BYTES = 40;
 constexpr int32_t MINIOS_LAB_IPV6_NL_WAIT_MS = 500;
 constexpr int32_t MINIOS_LAB_IPV6_NL_NS_PER_MS = 1000000;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL = 0xffffffffU;
@@ -2236,6 +2246,44 @@ struct LabXfrmAeventId {
 };
 static_assert(sizeof(LabXfrmAeventId) == 48);
 
+struct LabXfrmUserMigrate {
+    uint8_t old_daddr[16];
+    uint8_t old_saddr[16];
+    uint8_t new_daddr[16];
+    uint8_t new_saddr[16];
+    uint8_t proto;
+    uint8_t mode;
+    uint16_t reserved;
+    uint32_t reqid;
+    uint16_t old_family;
+    uint16_t new_family;
+};
+static_assert(sizeof(LabXfrmUserMigrate) == MINIOS_LAB_IPV6_NL_USER_MIGRATE_BYTES);
+
+struct LabXfrmUserKmaddress {
+    uint8_t local[16];
+    uint8_t remote[16];
+    uint32_t reserved;
+    uint16_t family;
+    uint16_t pad;
+};
+static_assert(sizeof(LabXfrmUserKmaddress) == MINIOS_LAB_IPV6_NL_USER_KMADDRESS_BYTES);
+
+struct LabXfrmuSadhinfo {
+    uint32_t fields[2];
+};
+static_assert(sizeof(LabXfrmuSadhinfo) == 8);
+
+struct LabXfrmuSpdinfo {
+    uint32_t fields[6];
+};
+static_assert(sizeof(LabXfrmuSpdinfo) == 24);
+
+struct LabXfrmuSpdhinfo {
+    uint32_t fields[2];
+};
+static_assert(sizeof(LabXfrmuSpdhinfo) == 8);
+
 struct LabXfrmReplayState {
     uint32_t oseq;
     uint32_t seq;
@@ -2303,6 +2351,16 @@ constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_ACQUIRE = 1;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_EXPIRE = 2;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_UNSUPPORTED = 4;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_AEVENTS = 1U << 4;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_MIGRATE = 1U << 6;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_MIGRATE_SPI = 0x77889955U;
+constexpr uint8_t MINIOS_LAB_IPV6_NL_IPV4_OUTER_SRC[4] = {127, 0, 0, 4};
+constexpr uint8_t MINIOS_LAB_IPV6_NL_IPV4_OUTER_DST[4] = {127, 0, 0, 3};
+constexpr uint8_t MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_SRC[4] = {127, 0, 0, 6};
+constexpr uint8_t MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_DST[4] = {127, 0, 0, 5};
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_SAD_CNT = 1;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_SAD_HINFO = 2;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_SPD_INFO = 1;
+constexpr uint16_t MINIOS_LAB_IPV6_NL_ATTR_SPD_HINFO = 2;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_RTHR = 1U << 0;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_RVAL = 1U << 1;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_ETHR = 1U << 3;
@@ -2846,6 +2904,8 @@ bool nl_check_aevent_message(const uint8_t* reply, size_t received, uint32_t exp
     memcpy(&replay, data, sizeof(replay));
     return replay.seq == expected_replay_seq && replay.bitmap == expected_replay_bitmap;
 }
+
+bool ipsec_runtime_stat(const char* name, uint64_t& value);
 
 int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
     LabNetlinkMessage message{};
@@ -3765,6 +3825,335 @@ int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
     nl_finish(message);
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 53, 0)) {
         return 69;
+    }
+    const auto migrate_subscriber = socket(AF_NETLINK, MINIOS_LAB_IPV6_NL_SOCK_RAW, MINIOS_LAB_IPV6_NL_PROTOCOL);
+    if (migrate_subscriber < 0) {
+        return 70;
+    }
+    LabNetlinkAddr migrate_bind{};
+    migrate_bind.family = MINIOS_LAB_IPV6_NL_FAMILY;
+    migrate_bind.groups = MINIOS_LAB_IPV6_NL_GROUP_MIGRATE;
+    if (bind(migrate_subscriber, reinterpret_cast<sockaddr*>(&migrate_bind), sizeof(migrate_bind)) != 0) {
+        close(migrate_subscriber);
+        return 70;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_NEWSA,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK | MINIOS_LAB_IPV6_NL_FLAG_CREATE |
+                      MINIOS_LAB_IPV6_NL_FLAG_EXCL,
+                  54)) {
+        close(migrate_subscriber);
+        return 71;
+    }
+    LabXfrmUsersaInfo migrate_info{};
+    memcpy(migrate_info.saddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_SRC, 4);
+    memcpy(migrate_info.id.daddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_DST, 4);
+    migrate_info.id.spi = htonl(MINIOS_LAB_IPV6_NL_MIGRATE_SPI);
+    migrate_info.id.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
+    migrate_info.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    migrate_info.mode = MINIOS_LAB_IPV6_NL_MODE_TUNNEL;
+    migrate_info.replay_window = 64;
+    for (auto& field : migrate_info.lft.fields) {
+        field = UINT64_MAX;
+    }
+    if (!nl_append(message, &migrate_info, sizeof(migrate_info)) || !nl_append_auth_trunc(message)) {
+        close(migrate_subscriber);
+        return 71;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 54, 0)) {
+        close(migrate_subscriber);
+        return 71;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_NEWPOLICY,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK | MINIOS_LAB_IPV6_NL_FLAG_CREATE |
+                      MINIOS_LAB_IPV6_NL_FLAG_EXCL,
+                  55)) {
+        close(migrate_subscriber);
+        return 72;
+    }
+    LabXfrmUserpolicyInfo migrate_policy{};
+    memcpy(migrate_policy.sel.saddr, MINIOS_LAB_IPV6_NL_LOCAL_ADDR_IPV4, 4);
+    memcpy(migrate_policy.sel.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
+    migrate_policy.sel.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    migrate_policy.sel.prefixlen_s = 32;
+    migrate_policy.sel.prefixlen_d = 32;
+    migrate_policy.sel.proto = 17;
+    migrate_policy.sel.dport = htons(MINIOS_LAB_IPV6_NL_ACQUIRE_PORT);
+    migrate_policy.sel.dport_mask = 0xffff;
+    for (auto& field : migrate_policy.lft.fields) {
+        field = UINT64_MAX;
+    }
+    migrate_policy.dir = MINIOS_LAB_IPV6_NL_POLICY_OUT;
+    migrate_policy.action = MINIOS_LAB_IPV6_NL_POLICY_ALLOW;
+    if (!nl_append(message, &migrate_policy, sizeof(migrate_policy))) {
+        close(migrate_subscriber);
+        return 72;
+    }
+    LabXfrmUserTmpl migrate_tmpl{};
+    memcpy(migrate_tmpl.id.daddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_DST, 4);
+    memcpy(migrate_tmpl.saddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_SRC, 4);
+    migrate_tmpl.id.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
+    migrate_tmpl.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    migrate_tmpl.mode = MINIOS_LAB_IPV6_NL_MODE_TUNNEL;
+    migrate_tmpl.aalgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
+    migrate_tmpl.ealgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
+    migrate_tmpl.calgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_TMPL, &migrate_tmpl, sizeof(migrate_tmpl))) {
+        close(migrate_subscriber);
+        return 72;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 55, 0)) {
+        close(migrate_subscriber);
+        return 72;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_MIGRATE,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 56)) {
+        close(migrate_subscriber);
+        return 73;
+    }
+    LabXfrmUserpolicyId migrate_id{};
+    memcpy(migrate_id.sel.saddr, migrate_policy.sel.saddr, 4);
+    memcpy(migrate_id.sel.daddr, migrate_policy.sel.daddr, 4);
+    migrate_id.sel.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    migrate_id.sel.prefixlen_s = 32;
+    migrate_id.sel.prefixlen_d = 32;
+    migrate_id.sel.proto = 17;
+    migrate_id.sel.dport = migrate_policy.sel.dport;
+    migrate_id.sel.dport_mask = 0xffff;
+    migrate_id.dir = MINIOS_LAB_IPV6_NL_POLICY_OUT;
+    if (!nl_append(message, &migrate_id, sizeof(migrate_id))) {
+        close(migrate_subscriber);
+        return 73;
+    }
+    LabXfrmUserMigrate migrate_entry{};
+    memcpy(migrate_entry.old_daddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_DST, 4);
+    memcpy(migrate_entry.old_saddr, MINIOS_LAB_IPV6_NL_IPV4_OUTER_SRC, 4);
+    memcpy(migrate_entry.new_daddr, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_DST, 4);
+    memcpy(migrate_entry.new_saddr, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_SRC, 4);
+    migrate_entry.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
+    migrate_entry.mode = MINIOS_LAB_IPV6_NL_MODE_TUNNEL;
+    migrate_entry.old_family = MINIOS_LAB_IPV6_NL_AF_INET;
+    migrate_entry.new_family = MINIOS_LAB_IPV6_NL_AF_INET;
+    LabXfrmUserKmaddress migrate_km{};
+    memcpy(migrate_km.local, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_SRC, 4);
+    memcpy(migrate_km.remote, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_DST, 4);
+    migrate_km.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    const uint8_t migrate_policy_type[6]{};
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_MIGRATE, &migrate_entry, sizeof(migrate_entry))) {
+        close(migrate_subscriber);
+        return 73;
+    }
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_KMADDRESS, &migrate_km, sizeof(migrate_km))) {
+        close(migrate_subscriber);
+        return 73;
+    }
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_POLICY_TYPE, migrate_policy_type,
+                        sizeof(migrate_policy_type))) {
+        close(migrate_subscriber);
+        return 73;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 56, 0)) {
+        close(migrate_subscriber);
+        return 74;
+    }
+    received = 0;
+    if (!nl_wait(migrate_subscriber, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(migrate_subscriber);
+        return 75;
+    }
+    memcpy(&header, reply, sizeof(header));
+    if (header.type != MINIOS_LAB_IPV6_NL_MSG_MIGRATE || header.sequence != 0) {
+        close(migrate_subscriber);
+        return 75;
+    }
+    if (header.pid != 0) {
+        close(migrate_subscriber);
+        return 75;
+    }
+    LabXfrmUserpolicyId migrated_id{};
+    memcpy(&migrated_id, reply + sizeof(LabNetlinkHeader), sizeof(migrated_id));
+    if (migrated_id.index != 0 || migrated_id.dir != MINIOS_LAB_IPV6_NL_POLICY_OUT) {
+        close(migrate_subscriber);
+        return 76;
+    }
+    const uint8_t* migrate_attrs = reply + sizeof(LabNetlinkHeader) + sizeof(LabXfrmUserpolicyId);
+    const auto migrate_attrs_length =
+        static_cast<size_t>(received) - sizeof(LabNetlinkHeader) - sizeof(LabXfrmUserpolicyId);
+    const uint8_t* migrate_data = nullptr;
+    size_t migrate_length = 0;
+    if (!nl_find_attr(migrate_attrs, migrate_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_MIGRATE, migrate_data,
+                      migrate_length) ||
+        migrate_length != sizeof(LabXfrmUserMigrate)) {
+        close(migrate_subscriber);
+        return 77;
+    }
+    LabXfrmUserMigrate migrated_entry{};
+    memcpy(&migrated_entry, migrate_data, sizeof(migrated_entry));
+    if (memcmp(migrated_entry.new_daddr, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_DST, 4) != 0 ||
+        memcmp(migrated_entry.new_saddr, MINIOS_LAB_IPV6_NL_IPV4_MIGRATE_SRC, 4) != 0) {
+        close(migrate_subscriber);
+        return 77;
+    }
+    if (!nl_find_attr(migrate_attrs, migrate_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_KMADDRESS, migrate_data,
+                      migrate_length) ||
+        migrate_length != sizeof(LabXfrmUserKmaddress)) {
+        close(migrate_subscriber);
+        return 78;
+    }
+    if (!ipsec_state_contains("sa ah ipv4 7f000005 77889955") || !ipsec_state_contains("tunnel 7f000006 7f000005")) {
+        close(migrate_subscriber);
+        return 79;
+    }
+    uint64_t ah_before = 0;
+    if (!ipsec_runtime_stat("ah_ok", ah_before)) {
+        close(migrate_subscriber);
+        return 80;
+    }
+    const auto migrate_client = socket(AF_INET, SOCK_DGRAM, 0);
+    if (migrate_client < 0) {
+        close(migrate_subscriber);
+        return 81;
+    }
+    sockaddr_in migrate_destination{};
+    migrate_destination.sin_family = AF_INET;
+    migrate_destination.sin_port = htons(MINIOS_LAB_IPV6_NL_ACQUIRE_PORT);
+    memcpy(&migrate_destination.sin_addr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
+    const auto migrate_payload = "xfrm-migrate";
+    if (sendto(migrate_client, migrate_payload, 12, 0, reinterpret_cast<const sockaddr*>(&migrate_destination),
+               sizeof(migrate_destination)) != 12) {
+        close(migrate_client);
+        close(migrate_subscriber);
+        return 82;
+    }
+    close(migrate_client);
+    uint64_t ah_after = 0;
+    if (!ipsec_runtime_stat("ah_ok", ah_after) || ah_after <= ah_before) {
+        close(migrate_subscriber);
+        return 82;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_GETSADINFO, MINIOS_LAB_IPV6_NL_FLAG_REQUEST, 57)) {
+        close(migrate_subscriber);
+        return 83;
+    }
+    const uint32_t info_flags = 0;
+    if (!nl_append(message, &info_flags, sizeof(info_flags))) {
+        close(migrate_subscriber);
+        return 83;
+    }
+    nl_finish(message);
+    received = 0;
+    if (!nl_send(fd, message.bytes, message.length) ||
+        !nl_wait(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(migrate_subscriber);
+        return 84;
+    }
+    memcpy(&header, reply, sizeof(header));
+    if (header.type != MINIOS_LAB_IPV6_NL_MSG_NEWSADINFO || header.sequence != 57) {
+        close(migrate_subscriber);
+        return 84;
+    }
+    const uint8_t* sad_attrs = reply + sizeof(LabNetlinkHeader) + sizeof(uint32_t);
+    const auto sad_attrs_length = static_cast<size_t>(received) - sizeof(LabNetlinkHeader) - sizeof(uint32_t);
+    const uint8_t* sad_data = nullptr;
+    size_t sad_length = 0;
+    if (!nl_find_attr(sad_attrs, sad_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_SAD_CNT, sad_data, sad_length) ||
+        sad_length != sizeof(uint32_t)) {
+        close(migrate_subscriber);
+        return 85;
+    }
+    uint32_t sad_count = 0;
+    memcpy(&sad_count, sad_data, sizeof(sad_count));
+    if (sad_count != 1) {
+        close(migrate_subscriber);
+        return 85;
+    }
+    if (!nl_find_attr(sad_attrs, sad_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_SAD_HINFO, sad_data, sad_length) ||
+        sad_length != sizeof(LabXfrmuSadhinfo)) {
+        close(migrate_subscriber);
+        return 86;
+    }
+    LabXfrmuSadhinfo sad_info{};
+    memcpy(&sad_info, sad_data, sizeof(sad_info));
+    if (sad_info.fields[0] == 0 || sad_info.fields[1] == 0) {
+        close(migrate_subscriber);
+        return 86;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_GETSPDINFO, MINIOS_LAB_IPV6_NL_FLAG_REQUEST, 58)) {
+        close(migrate_subscriber);
+        return 87;
+    }
+    if (!nl_append(message, &info_flags, sizeof(info_flags))) {
+        close(migrate_subscriber);
+        return 87;
+    }
+    nl_finish(message);
+    received = 0;
+    if (!nl_send(fd, message.bytes, message.length) ||
+        !nl_wait(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(migrate_subscriber);
+        return 88;
+    }
+    memcpy(&header, reply, sizeof(header));
+    if (header.type != MINIOS_LAB_IPV6_NL_MSG_NEWSPDINFO || header.sequence != 58) {
+        close(migrate_subscriber);
+        return 88;
+    }
+    const uint8_t* spd_attrs = reply + sizeof(LabNetlinkHeader) + sizeof(uint32_t);
+    const auto spd_attrs_length = static_cast<size_t>(received) - sizeof(LabNetlinkHeader) - sizeof(uint32_t);
+    const uint8_t* spd_data = nullptr;
+    size_t spd_length = 0;
+    if (!nl_find_attr(spd_attrs, spd_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_SPD_INFO, spd_data, spd_length) ||
+        spd_length != sizeof(LabXfrmuSpdinfo)) {
+        close(migrate_subscriber);
+        return 89;
+    }
+    LabXfrmuSpdinfo spd_info{};
+    memcpy(&spd_info, spd_data, sizeof(spd_info));
+    if (spd_info.fields[0] != 0 || spd_info.fields[1] != 1) {
+        close(migrate_subscriber);
+        return 90;
+    }
+    if (spd_info.fields[2] != 0 || spd_info.fields[3] != 0) {
+        close(migrate_subscriber);
+        return 90;
+    }
+    if (spd_info.fields[4] != 1 || spd_info.fields[5] != 0) {
+        close(migrate_subscriber);
+        return 90;
+    }
+    if (!nl_find_attr(spd_attrs, spd_attrs_length, MINIOS_LAB_IPV6_NL_ATTR_SPD_HINFO, spd_data, spd_length) ||
+        spd_length != sizeof(LabXfrmuSpdhinfo)) {
+        close(migrate_subscriber);
+        return 91;
+    }
+    LabXfrmuSpdhinfo spd_hinfo{};
+    memcpy(&spd_hinfo, spd_data, sizeof(spd_hinfo));
+    if (spd_hinfo.fields[0] == 0 || spd_hinfo.fields[1] == 0) {
+        close(migrate_subscriber);
+        return 91;
+    }
+    close(migrate_subscriber);
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 59)) {
+        return 92;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 59, 0)) {
+        return 92;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHSA,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 60)) {
+        return 93;
+    }
+    const uint8_t flush_migrate_proto = 0;
+    if (!nl_append(message, &flush_migrate_proto, 1)) {
+        return 93;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 60, 0)) {
+        return 93;
     }
     return 0;
 }

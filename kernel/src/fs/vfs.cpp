@@ -6674,7 +6674,8 @@ FileError create_link(const char* old_path, const char* new_path, bool follow) {
     if (!target) {
         return source_error;
     }
-    if (target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+    const auto symlink_target = target->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+    if (target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE && !symlink_target) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     DentryRef parent;

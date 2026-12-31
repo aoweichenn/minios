@@ -477,7 +477,8 @@ bool should_create_index_entry(const OverlayConfig& config, const Inode& lower) 
         return false;
     }
     return lower.type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE ||
-           lower.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+           lower.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ||
+           lower.type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
 }
 
 bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode& lower) {
@@ -1235,6 +1236,59 @@ bool directory_copy_up(Inode& inode) {
     return true;
 }
 
+bool symlink_copy_up(Inode& inode) {
+    auto& node = node_of(&inode);
+    if (!node.backing || !node.backing->inode) {
+        return false;
+    }
+    const auto target = copy_target(inode);
+    if (target != CopyTarget::MINIOS_FS_COPY_TARGET_UPPER) {
+        return false;
+    }
+    auto* const backing = node.backing->inode;
+    if (!backing->iops || !backing->iops->readlink) {
+        return false;
+    }
+    Path link_target(new char[abi::MINIOS_ABI_FILE_PATH_BYTES]{});
+    if (!link_target) {
+        return false;
+    }
+    const auto length =
+        backing->iops->readlink(node.backing->inode, link_target.get(), abi::MINIOS_ABI_FILE_PATH_BYTES - 1);
+    if (length <= 0 || static_cast<usize>(length) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
+        return false;
+    }
+    link_target.get()[length] = '\0';
+    if (!prepare_parent(node.upper.get())) {
+        return false;
+    }
+    const auto created = create_symlink(link_target.get(), node.upper.get());
+    if (created != FileError::MINIOS_FS_ERROR_NONE_CODE) {
+        return false;
+    }
+    FileError open_error{};
+    Handle upper(open_backing_entry(node.upper.get(), MINIOS_FS_OPEN_RDONLY_MODE, open_error));
+    if (!upper || !upper->inode) {
+        if (upper) {
+            close(upper.release());
+        }
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    if (!copy_backing_state(*backing, *upper->inode)) {
+        close(upper.release());
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    if (!create_upper_index_entry(node, *upper->inode, *backing)) {
+        close(upper.release());
+        (void)unlink(node.upper.get());
+        return false;
+    }
+    install_copy(inode, upper.release(), target);
+    return true;
+}
+
 // 调用者持有联合 inode 的 io_lock。已有句柄始终指向完整版本。
 bool copy_up(Inode* inode, bool metadata_only = false) {
     BackingPaths paths;
@@ -1253,6 +1307,9 @@ bool copy_up(Inode* inode, bool metadata_only = false) {
     }
     if (inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return directory_copy_up(*inode);
+    }
+    if (inode->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        return symlink_copy_up(*inode);
     }
     if (metadata_only) {
         if (node.config) {
@@ -1623,7 +1680,11 @@ const InodeOps MINIOS_FS_OVERLAY_FILE_INODE_OPS = {.truncate = ovl_truncate,
                                                    .set_times = ovl_set_times,
                                                    .store_xattrs = ovl_store_xattrs,
                                                    .destroy = destroy_overlay};
-const InodeOps MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS = {.readlink = ovl_readlink, .destroy = destroy_overlay};
+const InodeOps MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS = {.set_metadata = ovl_set_metadata,
+                                                      .set_times = ovl_set_times,
+                                                      .store_xattrs = ovl_store_xattrs,
+                                                      .readlink = ovl_readlink,
+                                                      .destroy = destroy_overlay};
 extern const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS;
 
 Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {

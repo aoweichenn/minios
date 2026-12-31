@@ -235,9 +235,7 @@ void fill_signal_info_from_record(SignalInfo& info, const SignalRecord& record) 
     info.number = static_cast<i32>(record.number);
     info.code = record.code;
     if (record.custom_payload) {
-        info.error = record.error;
-        info.payload[0] = record.payload0;
-        info.payload[1] = record.payload1;
+        info = record.info;
         return;
     }
     info.payload[0] = static_cast<u64>(record.sender_pid) | (static_cast<u64>(record.sender_uid) << 32);
@@ -2058,6 +2056,44 @@ i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64
     return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
 }
 
+i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info) {
+    if (!number) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    if (number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT || tid < 0) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    auto& caller = *current();
+    detail::Registry registry;
+    SignalRecord record{};
+    record.number = number;
+    record.code = info.code;
+    record.custom_payload = true;
+    record.info = info;
+    record.info.number = static_cast<i32>(number);
+    if (!pid && !tid) {
+        (void)post_job_locked(*caller.process, record);
+        return 0;
+    }
+    auto& head = registry.tasks();
+    bool found = false;
+    for (auto* link = head.next; link != &head; link = link->next) {
+        auto& task = *lib::container_of(link, &Task::all_link);
+        if (!signal_target(caller, task, pid, tid)) {
+            continue;
+        }
+        const auto posted = post_locked(task, record, tid != 0);
+        if (!posted) {
+            return MINIOS_SCHED_JOB_EAGAIN_CODE;
+        }
+        found = true;
+        if (pid > 0 || tid) {
+            break;
+        }
+    }
+    return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
+}
+
 i64 send_signal(i32 pid, u32 number, i32 tid) {
     const auto code = tid ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
     auto& caller = *current();
@@ -2081,7 +2117,12 @@ bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64
         return false;
     }
     detail::Registry registry;
-    const SignalRecord record{number, code, 0, 0, 0, error, payload0, payload1, true};
+    SignalRecord record{number, code, 0, 0, 0, error, payload0, payload1, true};
+    record.info.number = static_cast<i32>(number);
+    record.info.error = error;
+    record.info.code = code;
+    record.info.payload[0] = payload0;
+    record.info.payload[1] = payload1;
     auto& signals = *target.signals;
     if (!push_record(signals.thread_queue, record)) {
         return false;
@@ -2140,6 +2181,10 @@ static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     out.payload0 = record.payload0;
     out.payload1 = record.payload1;
     out.custom_payload = record.custom_payload;
+    out.has_info = record.custom_payload;
+    if (record.custom_payload) {
+        out.info = record.info;
+    }
     return true;
 }
 

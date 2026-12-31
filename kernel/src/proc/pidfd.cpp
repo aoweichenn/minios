@@ -1,6 +1,8 @@
+#include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
 #include <proc/container.hpp>
 #include <proc/pidfd.hpp>
+#include <proc/syscall.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 
@@ -13,46 +15,114 @@ constexpr i64 MINIOS_PROC_PIDFD_EBADF_CODE = -9;
 constexpr i64 MINIOS_PROC_PIDFD_EPERM_CODE = -1;
 constexpr i64 MINIOS_PROC_PIDFD_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_PIDFD_EMFILE_CODE = -24;
+constexpr i64 MINIOS_PROC_PIDFD_EFAULT_CODE = -14;
 constexpr u32 MINIOS_PROC_PIDFD_SIGNAL_LIMIT = 64;
 constexpr u64 MINIOS_PROC_PIDFD_CAP_SYS_PTRACE_BIT = 1ULL << 19;
+constexpr u64 MINIOS_PROC_PIDFD_NONBLOCK_FLAG = 0x800;
+constexpr u64 MINIOS_PROC_PIDFD_THREAD_FLAG = 0x80;
+constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG = 1ULL << 0;
+constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_THREAD_GROUP_FLAG = 1ULL << 1;
+constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG = 1ULL << 2;
+constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_FLAGS_MASK = MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG |
+                                                    MINIOS_PROC_PIDFD_SIGNAL_THREAD_GROUP_FLAG |
+                                                    MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG;
+constexpr i32 MINIOS_PROC_PIDFD_SI_TKILL_CODE = -6;
+constexpr i32 MINIOS_PROC_PIDFD_SI_USER_CODE = 0;
+
+enum class SignalScope : u8 {
+    MINIOS_PROC_PIDFD_SCOPE_THREAD,
+    MINIOS_PROC_PIDFD_SCOPE_THREAD_GROUP,
+    MINIOS_PROC_PIDFD_SCOPE_PROCESS_GROUP,
+};
+
+enum class PollState : u8 {
+    MINIOS_PROC_PIDFD_POLL_ALIVE,
+    MINIOS_PROC_PIDFD_POLL_EXITED,
+    MINIOS_PROC_PIDFD_POLL_GONE,
+};
 
 struct PidFdState {
     u32 pid = 0;
+    bool thread = false;
 };
 
-struct Search {
+struct OpenSearch {
     u32 pid = 0;
-    bool found = false;
+    bool found_any = false;
+    bool found_leader = false;
 };
 
-void find_task(sched::Task* task, void* raw) {
-    auto& search = *static_cast<Search*>(raw);
-    if (search.found || !task) {
-        return;
-    }
-    if (!task->process) {
+void scan_open(sched::Task* task, void* raw) {
+    auto& search = *static_cast<OpenSearch*>(raw);
+    if (!task || !task->process) {
         return;
     }
     if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task->reap_ready) {
         return;
     }
-    if (task->leader) {
+    const auto* const caller = sched::current();
+    if (!caller) {
         return;
     }
-    const auto* const caller = sched::current();
-    const auto visible = proc::container::pid_in_namespace(*task, caller ? caller->pid_ns : nullptr);
-    if (visible == search.pid) {
-        search.found = true;
+    const auto visible = proc::container::pid_in_namespace(*task, caller->pid_ns);
+    if (visible != search.pid) {
+        return;
+    }
+    search.found_any = true;
+    if (!task->leader) {
+        search.found_leader = true;
     }
 }
 
-bool task_exists(u32 pid) {
+bool task_exists(u32 pid, bool thread) {
     if (!pid) {
         return false;
     }
-    Search search{pid, false};
-    sched::for_each_task(find_task, &search);
-    return search.found;
+    OpenSearch search{pid, false, false};
+    sched::for_each_task(scan_open, &search);
+    return thread ? search.found_any : search.found_leader;
+}
+
+struct PollSearch {
+    u32 pid = 0;
+    bool thread = false;
+    PollState state = PollState::MINIOS_PROC_PIDFD_POLL_GONE;
+    sched::Process* process = nullptr;
+};
+
+void scan_poll(sched::Task* task, void* raw) {
+    auto& search = *static_cast<PollSearch*>(raw);
+    if (!task || !task->process) {
+        return;
+    }
+    if (search.state != PollState::MINIOS_PROC_PIDFD_POLL_GONE) {
+        return;
+    }
+    const auto* const caller = sched::current();
+    if (!caller) {
+        return;
+    }
+    if (proc::container::pid_in_namespace(*task, caller->pid_ns) != search.pid) {
+        return;
+    }
+    if (search.thread) {
+        search.process = task->process;
+        if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task->reap_ready) {
+            search.state = PollState::MINIOS_PROC_PIDFD_POLL_EXITED;
+            return;
+        }
+        search.state = PollState::MINIOS_PROC_PIDFD_POLL_ALIVE;
+        return;
+    }
+    if (task->leader) {
+        return;
+    }
+    search.process = task->process;
+    if (task->active_members.load() > 0) {
+        search.state = PollState::MINIOS_PROC_PIDFD_POLL_ALIVE;
+        return;
+    }
+    search.state = PollState::MINIOS_PROC_PIDFD_POLL_EXITED;
 }
 
 u32 poll(fs::File* file, sched::WaitQueueHead** out_wq) {
@@ -63,10 +133,18 @@ u32 poll(fs::File* file, sched::WaitQueueHead** out_wq) {
         return fs::MINIOS_FS_POLL_ERR_MASK;
     }
     const auto* const state = static_cast<PidFdState*>(file->priv);
-    if (!task_exists(state->pid)) {
-        return fs::MINIOS_FS_POLL_IN_MASK | fs::MINIOS_FS_POLL_HUP_MASK;
+    PollSearch search{state->pid, state->thread, PollState::MINIOS_PROC_PIDFD_POLL_GONE, nullptr};
+    sched::for_each_task(scan_poll, &search);
+    if (out_wq && search.process) {
+        *out_wq = &search.process->changes;
     }
-    return 0;
+    if (search.state == PollState::MINIOS_PROC_PIDFD_POLL_ALIVE) {
+        return 0;
+    }
+    if (search.state == PollState::MINIOS_PROC_PIDFD_POLL_EXITED) {
+        return fs::MINIOS_FS_POLL_IN_MASK;
+    }
+    return fs::MINIOS_FS_POLL_IN_MASK | fs::MINIOS_FS_POLL_HUP_MASK;
 }
 
 void close(fs::File* file) {
@@ -85,10 +163,62 @@ const fs::FileOps MINIOS_PROC_PIDFD_FILE_OPS = {
     .close = close,
 };
 
+struct TargetSearch {
+    u32 pid = 0;
+    bool found = false;
+    u32 tgid = 0;
+    u32 pgid = 0;
+};
+
+void scan_target(sched::Task* task, void* raw) {
+    auto& search = *static_cast<TargetSearch*>(raw);
+    if (!task || !task->process) {
+        return;
+    }
+    if (search.found) {
+        return;
+    }
+    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task->reap_ready) {
+        return;
+    }
+    const auto* const caller = sched::current();
+    if (!caller) {
+        return;
+    }
+    if (proc::container::pid_in_namespace(*task, caller->pid_ns) != search.pid) {
+        return;
+    }
+    search.found = true;
+    search.tgid = proc::container::pid_in_namespace(task->group_leader(), caller->pid_ns);
+    search.pgid = task->process->pgid;
+}
+
+SignalScope resolve_scope(const PidFdState& state, u64 flags) {
+    if (flags == MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG) {
+        return SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD;
+    }
+    if (flags == MINIOS_PROC_PIDFD_SIGNAL_THREAD_GROUP_FLAG) {
+        return SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD_GROUP;
+    }
+    if (flags == MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG) {
+        return SignalScope::MINIOS_PROC_PIDFD_SCOPE_PROCESS_GROUP;
+    }
+    return state.thread ? SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD
+                        : SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD_GROUP;
+}
+
+bool single_scope_flag(u64 flags) {
+    if (flags & ~MINIOS_PROC_PIDFD_SIGNAL_FLAGS_MASK) {
+        return false;
+    }
+    return flags == 0 || flags == MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG ||
+           flags == MINIOS_PROC_PIDFD_SIGNAL_THREAD_GROUP_FLAG || flags == MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG;
+}
+
 }  // namespace
 
-fs::File* create(u32 visible_pid) {
-    auto* const state = new PidFdState{visible_pid};
+fs::File* create(u32 visible_pid, bool thread, bool nonblocking) {
+    auto* const state = new PidFdState{visible_pid, thread};
     if (!state) {
         return nullptr;
     }
@@ -97,6 +227,12 @@ fs::File* create(u32 visible_pid) {
     if (!file) {
         delete state;
         return nullptr;
+    }
+    if (thread) {
+        file->flags |= fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
+    }
+    if (nonblocking) {
+        file->flags |= fs::MINIOS_FS_PIPE_NONBLOCK_MASK;
     }
     return file;
 }
@@ -114,14 +250,23 @@ bool is_pidfd(const fs::File& file) {
     return file.inode && file.inode->type == fs::InodeType::MINIOS_FS_INODE_PIDFD_TYPE;
 }
 
-i64 open_call(u32 pid, u64 flags) {
-    if (flags != 0 || pid == 0) {
+i64 open_call(i32 pid, u64 flags) {
+    if ((flags & ~(MINIOS_PROC_PIDFD_NONBLOCK_FLAG | MINIOS_PROC_PIDFD_THREAD_FLAG)) != 0) {
         return MINIOS_PROC_PIDFD_EINVAL_CODE;
     }
-    if (!task_exists(pid)) {
+    if (pid <= 0) {
+        return MINIOS_PROC_PIDFD_EINVAL_CODE;
+    }
+    const auto thread = (flags & MINIOS_PROC_PIDFD_THREAD_FLAG) != 0;
+    OpenSearch search{static_cast<u32>(pid), false, false};
+    sched::for_each_task(scan_open, &search);
+    if (!search.found_any) {
         return MINIOS_PROC_PIDFD_ESRCH_CODE;
     }
-    auto* const file = create(pid);
+    if (!thread && !search.found_leader) {
+        return MINIOS_PROC_PIDFD_EINVAL_CODE;
+    }
+    auto* const file = create(static_cast<u32>(pid), thread, (flags & MINIOS_PROC_PIDFD_NONBLOCK_FLAG) != 0);
     if (!file) {
         return MINIOS_PROC_PIDFD_ENOMEM_CODE;
     }
@@ -142,24 +287,62 @@ i64 send_signal_call(fs::File& file, i32 signal, vaddr_t info, u64 flags) {
     if (!is_pidfd(file) || !file.priv) {
         return MINIOS_PROC_PIDFD_EBADF_CODE;
     }
-    if (flags != 0 || info != 0) {
+    if (!single_scope_flag(flags)) {
         return MINIOS_PROC_PIDFD_EINVAL_CODE;
     }
-    if (signal < 0) {
+    if (signal < 0 || static_cast<u32>(signal) > MINIOS_PROC_PIDFD_SIGNAL_LIMIT) {
         return MINIOS_PROC_PIDFD_EINVAL_CODE;
     }
-    if (static_cast<u32>(signal) > MINIOS_PROC_PIDFD_SIGNAL_LIMIT) {
-        return MINIOS_PROC_PIDFD_EINVAL_CODE;
-    }
-    const auto* const state = static_cast<PidFdState*>(file.priv);
-    if (!task_exists(state->pid)) {
+    auto* const state = static_cast<PidFdState*>(file.priv);
+    TargetSearch target{state->pid, false, 0, 0};
+    sched::for_each_task(scan_target, &target);
+    if (!target.found) {
         return MINIOS_PROC_PIDFD_ESRCH_CODE;
+    }
+    sched::SignalInfo payload{};
+    const auto has_info = info != 0;
+    if (has_info) {
+        if (!syscall::copy_from_user(&payload, info, sizeof(payload))) {
+            return MINIOS_PROC_PIDFD_EFAULT_CODE;
+        }
+        if (payload.number != signal) {
+            return MINIOS_PROC_PIDFD_EINVAL_CODE;
+        }
+    }
+    const auto scope = resolve_scope(*state, flags);
+    auto* const caller = sched::current();
+    const auto caller_pid = caller ? caller->visible_pid() : 0;
+    const auto forbidden_code = payload.code >= 0 || payload.code == MINIOS_PROC_PIDFD_SI_TKILL_CODE;
+    if (has_info && forbidden_code) {
+        const auto self = caller_pid == state->pid;
+        if (!self) {
+            return MINIOS_PROC_PIDFD_EPERM_CODE;
+        }
+        if (scope == SignalScope::MINIOS_PROC_PIDFD_SCOPE_PROCESS_GROUP) {
+            return MINIOS_PROC_PIDFD_EPERM_CODE;
+        }
     }
     if (signal == 0) {
         return 0;
     }
-    const auto result = sched::send_signal(static_cast<i32>(state->pid), static_cast<u32>(signal));
-    return result < 0 ? MINIOS_PROC_PIDFD_ESRCH_CODE : 0;
+    if (!has_info) {
+        payload.number = signal;
+        payload.code = scope == SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD ? MINIOS_PROC_PIDFD_SI_TKILL_CODE
+                                                                            : MINIOS_PROC_PIDFD_SI_USER_CODE;
+        const auto tgid = caller ? proc::container::pid_in_namespace(caller->group_leader(), caller->pid_ns) : 0;
+        const auto uid = caller && caller->process ? caller->process->uid : 0;
+        payload.payload[0] = static_cast<u64>(tgid) | (static_cast<u64>(uid) << 32);
+    }
+    i64 result = 0;
+    if (scope == SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD) {
+        result = sched::send_signal_siginfo(static_cast<i32>(target.tgid), static_cast<u32>(signal),
+                                            static_cast<i32>(state->pid), payload);
+    } else if (scope == SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD_GROUP) {
+        result = sched::send_signal_siginfo(static_cast<i32>(target.tgid), static_cast<u32>(signal), 0, payload);
+    } else {
+        result = sched::send_signal_siginfo(-static_cast<i32>(target.pgid), static_cast<u32>(signal), 0, payload);
+    }
+    return result < 0 ? result : 0;
 }
 
 i64 getfd_call(fs::File& file, i32 target_fd, u64 flags) {
@@ -179,13 +362,15 @@ i64 getfd_call(fs::File& file, i32 target_fd, u64 flags) {
     if (!caller->process || !caller->fd_table) {
         return MINIOS_PROC_PIDFD_EBADF_CODE;
     }
+    const auto* const state = static_cast<PidFdState*>(file.priv);
     struct Search {
         const sched::Task* caller = nullptr;
         u32 pid = 0;
+        bool thread = false;
         i32 target_fd = 0;
         fs::File* file = nullptr;
         i64 error = MINIOS_PROC_PIDFD_ESRCH_CODE;
-    } search{caller, static_cast<PidFdState*>(file.priv)->pid, target_fd, nullptr, MINIOS_PROC_PIDFD_ESRCH_CODE};
+    } search{caller, state->pid, state->thread, target_fd, nullptr, MINIOS_PROC_PIDFD_ESRCH_CODE};
     sched::for_each_task(
         [](sched::Task* task, void* raw) {
             auto& state = *static_cast<Search*>(raw);
@@ -199,7 +384,10 @@ i64 getfd_call(fs::File& file, i32 target_fd, u64 flags) {
                 state.error = MINIOS_PROC_PIDFD_EBADF_CODE;
                 return;
             }
-            if (!task->process || task->leader) {
+            if (!task->process) {
+                return;
+            }
+            if (!state.thread && task->leader) {
                 return;
             }
             if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task->reap_ready) {

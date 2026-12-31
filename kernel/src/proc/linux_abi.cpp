@@ -4454,7 +4454,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return proc::pidfd::send_signal_call(*file, static_cast<i32>(b), c, d);
         }
         case MINIOS_PROC_LINUX_PIDFD_OPEN_NUMBER: {
-            return proc::pidfd::open_call(static_cast<u32>(a), b);
+            return proc::pidfd::open_call(static_cast<i32>(a), b);
         }
         case MINIOS_PROC_LINUX_PIDFD_GETFD_NUMBER: {
             const auto file = detail::lookup(a);

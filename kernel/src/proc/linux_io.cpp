@@ -316,15 +316,17 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     if (command == MINIOS_PROC_LINUX_GETFL_COMMAND) {
-        return file->flags &
-               (MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK | fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+        auto mask = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK | fs::MINIOS_FS_PIPE_NONBLOCK_MASK;
+        if (file->inode && file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIDFD_TYPE) {
+            mask |= fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
+        }
+        return file->flags & mask;
     }
     if (command == MINIOS_PROC_LINUX_SETFL_COMMAND) {
-        if (value & ~fs::MINIOS_FS_PIPE_NONBLOCK_MASK) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        file->flags = (file->flags & ~fs::MINIOS_FS_PIPE_NONBLOCK_MASK) |
-                      (static_cast<u32>(value) & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+        constexpr u32 MINIOS_PROC_LINUX_SETFL_SUPPORTED_MASK =
+            fs::MINIOS_FS_PIPE_NONBLOCK_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK;
+        file->flags = (file->flags & ~MINIOS_PROC_LINUX_SETFL_SUPPORTED_MASK) |
+                      (static_cast<u32>(value) & MINIOS_PROC_LINUX_SETFL_SUPPORTED_MASK);
         return 0;
     }
     if (command >= detail::MINIOS_PROC_LINUX_LOCK_GET_COMMAND &&

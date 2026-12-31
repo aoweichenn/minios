@@ -12,6 +12,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/epoll.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -11132,6 +11133,25 @@ constexpr char MINIOS_LAB_FS_PIDFD_GETFD_PATH[] = "/tmp/abi/pidfd-getfd";
 constexpr char MINIOS_LAB_FS_PIDFD_GETFD_TEXT[] = "pidfd-getfd-data";
 constexpr int32_t MINIOS_LAB_FS_PIDFD_GETFD_OFFSET = 6;
 constexpr int32_t MINIOS_LAB_FS_PIDFD_GETFD_INVALID_FD = 9999;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_NONBLOCK_FLAG = 0x800;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_THREAD_FLAG = 0x80;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_SIGNAL_THREAD_FLAG = 1ULL;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_SIGNAL_THREAD_GROUP_FLAG = 2ULL;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_SIGNAL_PROCESS_GROUP_FLAG = 4ULL;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_SIGNAL_TWO_FLAGS = 3ULL;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_SIGNAL_BAD_FLAG = 8ULL;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_OPEN_BAD_FLAG = 0x1000ULL;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_SI_USER = 0;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_SI_QUEUE = -1;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_SI_TKILL = -6;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_CUSTOM_ERRNO = 7;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_CUSTOM_PID = 123;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_CUSTOM_UID = 456;
+constexpr uint64_t MINIOS_LAB_FS_PIDFD_CUSTOM_VALUE = 0x1234ULL;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_BAD_SIGNAL = 65;
+constexpr int32_t MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS = 0;
+constexpr uint32_t MINIOS_LAB_FS_PIDFD_THREAD_WAIT_LIMIT = 1000000U;
+constexpr uint32_t MINIOS_LAB_FS_PIDFD_POLL_RETRY_LIMIT = 1000000U;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE = 0x123456789ABCDEF0ULL;
 constexpr size_t MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES = 65536;
 constexpr int32_t MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS = 1000000;
@@ -15810,6 +15830,511 @@ int32_t run_pidfd_getfd_checks() {
     return 0;
 }
 
+struct LabPidfdSignalRecord {
+    int32_t signo;
+    int32_t code;
+    int32_t error;
+    int32_t pid;
+    int32_t uid;
+    int64_t value;
+};
+
+volatile sig_atomic_t g_lab_pidfd_signal_fd = -1;
+
+void lab_pidfd_signal_handler(int32_t, siginfo_t* info, void*) {
+    LabPidfdSignalRecord record{};
+    if (info != nullptr) {
+        record.signo = info->si_signo;
+        record.code = info->si_code;
+        record.error = info->si_errno;
+        record.pid = info->si_pid;
+        record.uid = static_cast<int32_t>(info->si_uid);
+        record.value = static_cast<int64_t>(reinterpret_cast<intptr_t>(info->si_value.sival_ptr));
+    }
+    const auto fd = g_lab_pidfd_signal_fd;
+    if (fd >= 0) {
+        (void)write(static_cast<int32_t>(fd), &record, sizeof(record));
+    }
+}
+
+struct LabPidfdWorkerContext {
+    int32_t release_fd;
+    volatile int32_t tid;
+};
+
+void* lab_pidfd_worker(void* raw) {
+    auto* const context = static_cast<LabPidfdWorkerContext*>(raw);
+    context->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    char byte = 0;
+    ssize_t result = 0;
+    do {
+        result = read(context->release_fd, &byte, 1);
+    } while (result < 0 && errno == EINTR);
+    return nullptr;
+}
+
+bool procinfo_pidfd_read_signal(int32_t fd, LabPidfdSignalRecord& record) {
+    record = {};
+    size_t received = 0;
+    while (received < sizeof(record)) {
+        const auto count = read(fd, reinterpret_cast<char*>(&record) + received, sizeof(record) - received);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        received += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool procinfo_pidfd_expect_signal(int32_t fd, int32_t expected_code, int32_t expected_error, int32_t expected_pid,
+                                  int32_t expected_uid, int64_t expected_value) {
+    LabPidfdSignalRecord record{};
+    if (!procinfo_pidfd_read_signal(fd, record)) {
+        return false;
+    }
+    return record.signo == SIGUSR1 && record.code == expected_code && record.error == expected_error &&
+           record.pid == expected_pid && record.uid == expected_uid && record.value == expected_value;
+}
+
+int32_t run_pidfd_extended_checks() {
+    const auto self_fd = syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_fd < 0) {
+        return 1;
+    }
+    const auto self_flags = fcntl(static_cast<int32_t>(self_fd), F_GETFL);
+    if (self_flags < 0) {
+        return 2;
+    }
+    if ((self_flags & O_ACCMODE) != O_RDWR) {
+        return 2;
+    }
+    if ((self_flags & O_NONBLOCK) != 0) {
+        return 2;
+    }
+    const auto nonblock_fd = syscall(SYS_pidfd_open, getpid(), MINIOS_LAB_FS_PIDFD_NONBLOCK_FLAG);
+    if (nonblock_fd < 0) {
+        return 3;
+    }
+    const auto nonblock_flags = fcntl(static_cast<int32_t>(nonblock_fd), F_GETFL);
+    if ((nonblock_flags & (O_ACCMODE | O_NONBLOCK)) != (O_RDWR | O_NONBLOCK)) {
+        close(static_cast<int32_t>(nonblock_fd));
+        close(static_cast<int32_t>(self_fd));
+        return 4;
+    }
+    if (fcntl(static_cast<int32_t>(nonblock_fd), F_SETFL, 0) != 0) {
+        close(static_cast<int32_t>(nonblock_fd));
+        close(static_cast<int32_t>(self_fd));
+        return 5;
+    }
+    if ((fcntl(static_cast<int32_t>(nonblock_fd), F_GETFL) & O_NONBLOCK) != 0) {
+        close(static_cast<int32_t>(nonblock_fd));
+        close(static_cast<int32_t>(self_fd));
+        return 6;
+    }
+    close(static_cast<int32_t>(nonblock_fd));
+    errno = 0;
+    if (syscall(SYS_pidfd_open, -1, 0) != -1 || errno != EINVAL) {
+        close(static_cast<int32_t>(self_fd));
+        return 7;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_open, getpid(), MINIOS_LAB_FS_PIDFD_OPEN_BAD_FLAG) != -1 || errno != EINVAL) {
+        close(static_cast<int32_t>(self_fd));
+        return 8;
+    }
+    int32_t signal_pipe[2]{};
+    if (pipe(signal_pipe) != 0) {
+        close(static_cast<int32_t>(self_fd));
+        return 9;
+    }
+    struct sigaction old_action{};
+    struct sigaction action{};
+    action.sa_sigaction = lab_pidfd_signal_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, &old_action) != 0) {
+        close(signal_pipe[0]);
+        close(signal_pipe[1]);
+        close(static_cast<int32_t>(self_fd));
+        return 10;
+    }
+    sigset_t old_mask{};
+    sigset_t unblock{};
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGUSR1);
+    if (sigprocmask(SIG_UNBLOCK, &unblock, &old_mask) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        close(signal_pipe[0]);
+        close(signal_pipe[1]);
+        close(static_cast<int32_t>(self_fd));
+        return 11;
+    }
+    g_lab_pidfd_signal_fd = signal_pipe[1];
+    siginfo_t custom{};
+    custom.si_signo = SIGUSR1;
+    custom.si_errno = MINIOS_LAB_FS_PIDFD_CUSTOM_ERRNO;
+    custom.si_code = MINIOS_LAB_FS_PIDFD_SI_QUEUE;
+    custom.si_pid = MINIOS_LAB_FS_PIDFD_CUSTOM_PID;
+    custom.si_uid = MINIOS_LAB_FS_PIDFD_CUSTOM_UID;
+    custom.si_value.sival_ptr = reinterpret_cast<void*>(MINIOS_LAB_FS_PIDFD_CUSTOM_VALUE);
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, &custom, 0) != 0) {
+        g_lab_pidfd_signal_fd = -1;
+        (void)sigprocmask(SIG_SETMASK, &old_mask, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        close(signal_pipe[0]);
+        close(signal_pipe[1]);
+        close(static_cast<int32_t>(self_fd));
+        return 12;
+    }
+    if (!procinfo_pidfd_expect_signal(signal_pipe[0], MINIOS_LAB_FS_PIDFD_SI_QUEUE, MINIOS_LAB_FS_PIDFD_CUSTOM_ERRNO,
+                                      MINIOS_LAB_FS_PIDFD_CUSTOM_PID, MINIOS_LAB_FS_PIDFD_CUSTOM_UID,
+                                      static_cast<int64_t>(MINIOS_LAB_FS_PIDFD_CUSTOM_VALUE))) {
+        g_lab_pidfd_signal_fd = -1;
+        (void)sigprocmask(SIG_SETMASK, &old_mask, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        close(signal_pipe[0]);
+        close(signal_pipe[1]);
+        close(static_cast<int32_t>(self_fd));
+        return 13;
+    }
+    siginfo_t bad = custom;
+    bad.si_signo = SIGUSR2;
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, &bad, 0) != -1 || errno != EINVAL) {
+        return 14;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, reinterpret_cast<void*>(1), 0) != -1 ||
+        errno != EFAULT) {
+        return 15;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, nullptr,
+                MINIOS_LAB_FS_PIDFD_SIGNAL_BAD_FLAG) != -1 ||
+        errno != EINVAL) {
+        return 16;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, nullptr,
+                MINIOS_LAB_FS_PIDFD_SIGNAL_TWO_FLAGS) != -1 ||
+        errno != EINVAL) {
+        return 17;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), -1, nullptr, 0) != -1 || errno != EINVAL) {
+        return 18;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), MINIOS_LAB_FS_PIDFD_BAD_SIGNAL, nullptr, 0) !=
+            -1 ||
+        errno != EINVAL) {
+        return 19;
+    }
+    custom.si_code = MINIOS_LAB_FS_PIDFD_SI_USER;
+    custom.si_errno = 0;
+    custom.si_pid = 0;
+    custom.si_uid = 0;
+    custom.si_value.sival_ptr = nullptr;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(self_fd), SIGUSR1, &custom, 0) != 0) {
+        return 20;
+    }
+    if (!procinfo_pidfd_expect_signal(signal_pipe[0], MINIOS_LAB_FS_PIDFD_SI_USER, 0, 0, 0, 0)) {
+        return 21;
+    }
+    g_lab_pidfd_signal_fd = -1;
+    close(signal_pipe[0]);
+    close(signal_pipe[1]);
+    if (sigprocmask(SIG_SETMASK, &old_mask, nullptr) != 0) {
+        return 22;
+    }
+    if (sigaction(SIGUSR1, &old_action, nullptr) != 0) {
+        return 23;
+    }
+    close(static_cast<int32_t>(self_fd));
+
+    int32_t ready_pipe[2]{};
+    int32_t release_pipe[2]{};
+    int32_t joined_pipe[2]{};
+    int32_t hold_pipe[2]{};
+    int32_t notify_pipe[2]{};
+    if (pipe(ready_pipe) != 0 || pipe(release_pipe) != 0) {
+        return 24;
+    }
+    if (pipe(joined_pipe) != 0 || pipe(hold_pipe) != 0) {
+        return 24;
+    }
+    if (pipe(notify_pipe) != 0) {
+        return 24;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 25;
+    }
+    if (!child) {
+        close(ready_pipe[0]);
+        close(release_pipe[1]);
+        close(joined_pipe[0]);
+        close(hold_pipe[1]);
+        close(notify_pipe[0]);
+        if (setpgid(0, 0) != 0) {
+            _exit(1);
+        }
+        struct sigaction child_action{};
+        child_action.sa_sigaction = lab_pidfd_signal_handler;
+        child_action.sa_flags = SA_SIGINFO;
+        sigemptyset(&child_action.sa_mask);
+        if (sigaction(SIGUSR1, &child_action, nullptr) != 0) {
+            _exit(2);
+        }
+        g_lab_pidfd_signal_fd = notify_pipe[1];
+        LabPidfdWorkerContext context{release_pipe[0], 0};
+        pthread_t worker{};
+        if (pthread_create(&worker, nullptr, lab_pidfd_worker, &context) != 0) {
+            _exit(3);
+        }
+        for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PIDFD_THREAD_WAIT_LIMIT && context.tid == 0; ++attempt) {
+            sched_yield();
+        }
+        if (context.tid <= 0) {
+            _exit(4);
+        }
+        const int32_t tid = context.tid;
+        if (write(ready_pipe[1], &tid, sizeof(tid)) != static_cast<ssize_t>(sizeof(tid))) {
+            _exit(5);
+        }
+        if (pthread_join(worker, nullptr) != 0) {
+            _exit(6);
+        }
+        const char joined = 1;
+        if (write(joined_pipe[1], &joined, 1) != 1) {
+            _exit(7);
+        }
+        char byte = 0;
+        ssize_t result = 0;
+        do {
+            result = read(hold_pipe[0], &byte, 1);
+        } while (result < 0 && errno == EINTR);
+        _exit(0);
+    }
+    close(ready_pipe[1]);
+    close(release_pipe[0]);
+    close(joined_pipe[1]);
+    close(hold_pipe[0]);
+    close(notify_pipe[1]);
+    int32_t worker_tid = 0;
+    if (read(ready_pipe[0], &worker_tid, sizeof(worker_tid)) != static_cast<ssize_t>(sizeof(worker_tid)) ||
+        worker_tid <= 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 26;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_open, worker_tid, 0) != -1 || errno != EINVAL) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 27;
+    }
+    const auto thread_fd = syscall(SYS_pidfd_open, worker_tid, MINIOS_LAB_FS_PIDFD_THREAD_FLAG);
+    if (thread_fd < 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 28;
+    }
+    const auto thread_flags = fcntl(static_cast<int32_t>(thread_fd), F_GETFL);
+    if ((thread_flags & O_EXCL) == 0 || (thread_flags & O_ACCMODE) != O_RDWR) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 29;
+    }
+    if ((thread_flags & O_NONBLOCK) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 29;
+    }
+    const auto proc_fd = syscall(SYS_pidfd_open, child, 0);
+    if (proc_fd < 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 30;
+    }
+    const auto proc_flags = fcntl(static_cast<int32_t>(proc_fd), F_GETFL);
+    if ((proc_flags & O_EXCL) != 0 || (proc_flags & O_ACCMODE) != O_RDWR) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 31;
+    }
+    if ((proc_flags & O_NONBLOCK) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 31;
+    }
+    const auto ep = epoll_create1(0);
+    if (ep < 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 32;
+    }
+    struct epoll_event watch{};
+    watch.events = EPOLLIN;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, static_cast<int32_t>(thread_fd), &watch) != 0 ||
+        epoll_ctl(ep, EPOLL_CTL_ADD, static_cast<int32_t>(proc_fd), &watch) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 33;
+    }
+    struct epoll_event event{};
+    if (epoll_wait(ep, &event, 1, MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 34;
+    }
+    const int32_t sender_pid = static_cast<int32_t>(getpid());
+    const int32_t sender_uid = static_cast<int32_t>(getuid());
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, nullptr, 0) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_USER, 0, sender_pid, sender_uid, 0)) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 35;
+    }
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, nullptr,
+                MINIOS_LAB_FS_PIDFD_SIGNAL_THREAD_FLAG) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_TKILL, 0, sender_pid, sender_uid, 0)) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 36;
+    }
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, nullptr,
+                MINIOS_LAB_FS_PIDFD_SIGNAL_THREAD_GROUP_FLAG) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_USER, 0, sender_pid, sender_uid, 0)) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 37;
+    }
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, nullptr,
+                MINIOS_LAB_FS_PIDFD_SIGNAL_PROCESS_GROUP_FLAG) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_USER, 0, sender_pid, sender_uid, 0)) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 38;
+    }
+    siginfo_t custom_signal{};
+    custom_signal.si_signo = SIGUSR1;
+    custom_signal.si_errno = MINIOS_LAB_FS_PIDFD_CUSTOM_ERRNO;
+    custom_signal.si_code = MINIOS_LAB_FS_PIDFD_SI_QUEUE;
+    custom_signal.si_pid = MINIOS_LAB_FS_PIDFD_CUSTOM_PID;
+    custom_signal.si_uid = MINIOS_LAB_FS_PIDFD_CUSTOM_UID;
+    custom_signal.si_value.sival_ptr = reinterpret_cast<void*>(MINIOS_LAB_FS_PIDFD_CUSTOM_VALUE);
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, &custom_signal, 0) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_QUEUE, MINIOS_LAB_FS_PIDFD_CUSTOM_ERRNO,
+                                      MINIOS_LAB_FS_PIDFD_CUSTOM_PID, MINIOS_LAB_FS_PIDFD_CUSTOM_UID,
+                                      static_cast<int64_t>(MINIOS_LAB_FS_PIDFD_CUSTOM_VALUE))) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 39;
+    }
+    siginfo_t bad_code = custom_signal;
+    bad_code.si_code = MINIOS_LAB_FS_PIDFD_SI_USER;
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, &bad_code, 0) != -1 || errno != EPERM) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 40;
+    }
+    bad_code.si_code = MINIOS_LAB_FS_PIDFD_SI_TKILL;
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), SIGUSR1, &bad_code, 0) != -1 || errno != EPERM) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 41;
+    }
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(thread_fd), SIGUSR1, nullptr, 0) != 0 ||
+        !procinfo_pidfd_expect_signal(notify_pipe[0], MINIOS_LAB_FS_PIDFD_SI_TKILL, 0, sender_pid, sender_uid, 0)) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 42;
+    }
+    const char release = 1;
+    if (write(release_pipe[1], &release, 1) != 1) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 43;
+    }
+    char joined = 0;
+    if (read(joined_pipe[0], &joined, 1) != 1) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 44;
+    }
+    bool thread_ready = false;
+    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PIDFD_POLL_RETRY_LIMIT; ++attempt) {
+        event = {};
+        const auto ready = epoll_wait(ep, &event, 1, MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS);
+        if (ready < 0) {
+            break;
+        }
+        if (ready == 1) {
+            if ((event.events & EPOLLIN) != 0) {
+                thread_ready = true;
+            }
+            break;
+        }
+        sched_yield();
+    }
+    if (!thread_ready) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 45;
+    }
+    if (epoll_ctl(ep, EPOLL_CTL_DEL, static_cast<int32_t>(thread_fd), nullptr) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 46;
+    }
+    if (epoll_wait(ep, &event, 1, MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS) != 0) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 47;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(thread_fd), SIGUSR1, nullptr, 0) != -1 || errno != ESRCH) {
+        kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return 48;
+    }
+    if (kill(child, SIGKILL) != 0) {
+        return 49;
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 50;
+    }
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        return 51;
+    }
+    if (epoll_wait(ep, &event, 1, MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS) != 1) {
+        return 52;
+    }
+    if ((event.events & (EPOLLIN | EPOLLHUP)) != (EPOLLIN | EPOLLHUP)) {
+        return 53;
+    }
+    errno = 0;
+    if (syscall(SYS_pidfd_send_signal, static_cast<int32_t>(proc_fd), 0, nullptr, 0) != -1 || errno != ESRCH) {
+        return 54;
+    }
+    close(ep);
+    close(static_cast<int32_t>(proc_fd));
+    close(static_cast<int32_t>(thread_fd));
+    close(ready_pipe[0]);
+    close(release_pipe[1]);
+    close(joined_pipe[0]);
+    close(hold_pipe[1]);
+    close(notify_pipe[0]);
+    return 0;
+}
+
 int32_t run_clone3_multilevel_set_tid_checks() {
     LabCloneArgs args{};
     args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
@@ -16016,6 +16541,10 @@ int32_t run_clone3_time_namespace() {
     const auto multilevel_result = run_clone3_multilevel_set_tid_checks();
     if (multilevel_result != 0) {
         return 600 + multilevel_result;
+    }
+    const auto pidfd_extended_result = run_pidfd_extended_checks();
+    if (pidfd_extended_result != 0) {
+        return 700 + pidfd_extended_result;
     }
     return 0;
 }

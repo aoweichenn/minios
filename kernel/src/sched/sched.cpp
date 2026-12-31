@@ -409,6 +409,9 @@ void finish_exit(Task* prev, Task* leader) {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const owner = leader ? leader : prev;
         kernel_waiter = finalize_locked(*owner, leader != nullptr, retired);
+        if (owner->process) {
+            detail::notify_change_locked(*owner->process);
+        }
     }
     while (!retired.empty()) {
         auto* const child = lib::container_of(retired.pop_front(), &Task::all_link);

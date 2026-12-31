@@ -36,6 +36,19 @@ constexpr char MINIOS_LAB_IPV6_IPSEC_ESP_PAYLOAD[] = "ipsec-esp-echo";
 constexpr char MINIOS_LAB_IPV6_IPSEC_BAD_ESP_PAYLOAD[] = "ipsec-bad-esp";
 constexpr char MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD[] = "ipsec-replay-ah";
 constexpr char MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD[] = "ipsec-replay-esp";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_BLOCK_CONFIG[] =
+    "policy add out fd000000000000000000000000000001/128 fd000000000000000000000000001234/128 17 any 5353 block\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_ALLOW_CONFIG[] =
+    "policy add out fd000000000000000000000000000001/128 fd000000000000000000000000001234/128 17 any 5353 allow\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_DEL_ALLOW_CONFIG[] =
+    "policy del out fd000000000000000000000000000001/128 fd000000000000000000000000001234/128 17 any 5353 allow\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_OUT_AH_CONFIG[] =
+    "policy add out fd000000000000000000000000000001/128 fd000000000000000000000000001234/128 17 any 5353 ipsec ah\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_IN_AH_CONFIG[] =
+    "policy add in fd000000000000000000000000001234/128 fd000000000000000000000000000001/128 17 any any ipsec ah\n";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD[] = "policy-probe";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_PLAIN_RESPONSE[] = "policy-plain";
+constexpr char MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE[] = "policy-ipsec";
 constexpr size_t MINIOS_LAB_IPV6_IPSEC_STATE_BYTES = 1024;
 constexpr int32_t MINIOS_LAB_IPV6_REPLAY_DROP_MS = 200;
 
@@ -231,6 +244,17 @@ bool wait_receive_from(int32_t fd, void* buffer, size_t size, int32_t timeout_ms
         }
         sched_yield();
     }
+}
+
+bool send_ipsec_payload(int32_t fd, const sockaddr_in6& echo, const char* payload, void* reply, size_t reply_size,
+                        int32_t timeout_ms, ssize_t& received) {
+    const auto payload_length = strlen(payload);
+    if (sendto(fd, payload, payload_length, 0, reinterpret_cast<const sockaddr*>(&echo), sizeof(echo)) !=
+        static_cast<ssize_t>(payload_length)) {
+        return false;
+    }
+    received = 0;
+    return wait_receive(fd, reply, reply_size, timeout_ms, received);
 }
 
 bool dns_answer_is_echo_address(const uint8_t* data, size_t size, const uint8_t expected[16]) {
@@ -615,6 +639,170 @@ int32_t extensions() {
     if (!write_ipsec_state("flush\n")) {
         close(fd);
         return 15;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_BLOCK_CONFIG)) {
+        close(fd);
+        return 16;
+    }
+    if (!ipsec_state_contains("policy out fd000000000000000000000000000001/128 "
+                              "fd000000000000000000000000001234/128 17 any 5353 block")) {
+        close(fd);
+        return 16;
+    }
+    if (sendto(fd, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD), 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD))) {
+        close(fd);
+        return 16;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 17;
+    }
+    if (!ipsec_state_contains("policy_drop 1")) {
+        close(fd);
+        return 17;
+    }
+    if (!write_ipsec_state("flush\n")) {
+        close(fd);
+        return 18;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_AH_CONFIG)) {
+        close(fd);
+        return 18;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_ALLOW_CONFIG)) {
+        close(fd);
+        return 18;
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 19;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PLAIN_RESPONSE)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_POLICY_PLAIN_RESPONSE, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 19;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_DEL_ALLOW_CONFIG)) {
+        close(fd);
+        return 20;
+    }
+    if (ipsec_state_contains("policy out fd000000000000000000000000000001/128 "
+                             "fd000000000000000000000000001234/128 17 any 5353 allow")) {
+        close(fd);
+        return 20;
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 20;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 20;
+    }
+    if (!write_ipsec_state("flush\n")) {
+        close(fd);
+        return 21;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_AH_CONFIG)) {
+        close(fd);
+        return 21;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_OUT_AH_CONFIG)) {
+        close(fd);
+        return 21;
+    }
+    if (!ipsec_state_contains("policy out fd000000000000000000000000000001/128 "
+                              "fd000000000000000000000000001234/128 17 any 5353 ipsec ah")) {
+        close(fd);
+        return 21;
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 22;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_POLICY_IPSEC_RESPONSE, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 22;
+    }
+    if (!write_ipsec_state("flush\n")) {
+        close(fd);
+        return 23;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_OUT_AH_CONFIG)) {
+        close(fd);
+        return 23;
+    }
+    if (sendto(fd, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD), 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD))) {
+        close(fd);
+        return 23;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 24;
+    }
+    if (!ipsec_state_contains("policy_drop 2")) {
+        close(fd);
+        return 24;
+    }
+    if (!write_ipsec_state("flush\n")) {
+        close(fd);
+        return 25;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_AH_CONFIG)) {
+        close(fd);
+        return 25;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_ALLOW_CONFIG)) {
+        close(fd);
+        return 25;
+    }
+    if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_POLICY_IN_AH_CONFIG)) {
+        close(fd);
+        return 25;
+    }
+    if (sendto(fd, MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD, strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD), 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_POLICY_PROBE_PAYLOAD))) {
+        close(fd);
+        return 25;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 26;
+    }
+    if (!ipsec_state_contains("policy_drop 3")) {
+        close(fd);
+        return 26;
+    }
+    if (!send_ipsec_payload(fd, echo, MINIOS_LAB_IPV6_IPSEC_AH_PAYLOAD, reply, sizeof(reply),
+                            MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 27;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_AH_PAYLOAD)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_AH_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 27;
+    }
+    if (!ipsec_state_contains("policy_drop 3")) {
+        close(fd);
+        return 27;
+    }
+    if (!write_ipsec_state("flush\n")) {
+        close(fd);
+        return 28;
     }
     close(fd);
     return 0;

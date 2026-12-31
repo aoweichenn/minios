@@ -1018,6 +1018,8 @@ SkBuff* duplicate_skb(const SkBuff& origin) {
     memcpy(copy->src_mac, origin.src_mac, sizeof(copy->src_mac));
     memcpy(copy->src_ip6, origin.src_ip6, sizeof(copy->src_ip6));
     memcpy(copy->dst_ip6, origin.dst_ip6, sizeof(copy->dst_ip6));
+    copy->ipsec_decapsulated = origin.ipsec_decapsulated;
+    copy->ipsec_protocol = origin.ipsec_protocol;
     return copy;
 }
 

@@ -1218,6 +1218,8 @@ bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MI
             if (!ipsec_inbound_ah(skb, next_header, header_for_ah)) {
                 return false;
             }
+            skb->ipsec_decapsulated = 1;
+            skb->ipsec_protocol = MINIOS_NET_IPV6_EXT_AH;
             direct_after_ipv6 = false;
             continue;
         }
@@ -1225,6 +1227,8 @@ bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MI
             if (!ipsec_inbound_esp(skb, next_header)) {
                 return false;
             }
+            skb->ipsec_decapsulated = 1;
+            skb->ipsec_protocol = MINIOS_NET_IPV6_EXT_ESP;
             direct_after_ipv6 = false;
             continue;
         }
@@ -1259,6 +1263,11 @@ void ipv6_input(SkBuff* skb) {
     skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
     skb->pull(sizeof(Ipv6Hdr));
     if (!ipv6_parse_extension_headers(skb, next, source, destination, original_ip_header)) {
+        SkBuff::free(skb);
+        return;
+    }
+    if (!ipsec_inbound_policy_allows(source, destination, next, skb->data, skb->len(), skb->ipsec_decapsulated != 0,
+                                     skb->ipsec_protocol)) {
         SkBuff::free(skb);
         return;
     }
@@ -1943,9 +1952,14 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
         }
     }
     u8 wire_protocol = proto;
-    if (!ipsec_outbound_prepare(dst, proto, skb, wire_protocol)) {
+    bool drop = false;
+    if (!ipsec_outbound_prepare(source, dst, proto, skb, wire_protocol, drop)) {
         SkBuff::free(skb);
         return false;
+    }
+    if (drop) {
+        SkBuff::free(skb);
+        return true;
     }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
     if (!ip) {

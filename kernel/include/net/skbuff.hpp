@@ -95,6 +95,8 @@ struct SkBuff {
     u8 src_mac[6]{};
     u8 src_ip6[16]{};
     u8 dst_ip6[16]{};
+    u8 ipsec_decapsulated = 0;
+    u8 ipsec_protocol = 0;
 
     static SkBuff* alloc(usize reserve_headroom = MINIOS_NET_SKB_HEADROOM_BYTES) {
         auto* skb = new SkBuff();

@@ -59,6 +59,9 @@ MINIOS_IPV6_PEER_IPSEC_BAD_AH_PAYLOAD = b"ipsec-bad-ah"
 MINIOS_IPV6_PEER_IPSEC_BAD_ESP_PAYLOAD = b"ipsec-bad-esp"
 MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD = b"ipsec-replay-ah"
 MINIOS_IPV6_PEER_IPSEC_REPLAY_ESP_PAYLOAD = b"ipsec-replay-esp"
+MINIOS_IPV6_PEER_POLICY_PROBE_PAYLOAD = b"policy-probe"
+MINIOS_IPV6_PEER_POLICY_PLAIN_RESPONSE = b"policy-plain"
+MINIOS_IPV6_PEER_POLICY_IPSEC_RESPONSE = b"policy-ipsec"
 MINIOS_IPV6_PEER_IPSEC_AH_NEXT_HEADER = 51
 MINIOS_IPV6_PEER_IPSEC_ESP_NEXT_HEADER = 50
 MINIOS_IPV6_PEER_IPSEC_ESP_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
@@ -278,6 +281,7 @@ class Peer:
         self.mld_source_block_seen = False
         self.ipsec_ah_sequence = MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE
         self.ipsec_esp_sequence = MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE
+        self.inbound_ipsec = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -398,6 +402,7 @@ class Peer:
         return None, b""
 
     def _handle_ipv6(self, payload, addr, src_mac):
+        self.inbound_ipsec = False
         if len(payload) < 40:
             return
         if (payload[0] >> 4) != 6:
@@ -420,11 +425,13 @@ class Peer:
                 return
             next_header = body[0]
             body = body[ah_length:]
+            self.inbound_ipsec = True
         elif next_header == MINIOS_IPV6_PEER_IPSEC_ESP_NEXT_HEADER:
             result = self._decrypt_inbound_esp(body)
             if result is None:
                 return
             next_header, body = result
+            self.inbound_ipsec = True
         if next_header == 58:
             self._handle_icmpv6(src, dst, body, addr, src_mac)
         elif next_header == 17:
@@ -649,6 +656,18 @@ class Peer:
                 self._send_udp6(MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_MULTICAST_GROUP,
                                 MINIOS_IPV6_PEER_MULTICAST_PORT, MINIOS_IPV6_PEER_MULTICAST_PORT,
                                 MINIOS_IPV6_PEER_MULTICAST_RESPONSE, MINIOS_IPV6_PEER_MULTICAST_MAC, addr)
+            return
+        if (
+            payload == MINIOS_IPV6_PEER_POLICY_PROBE_PAYLOAD
+            and dst in (MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR)
+            and dport == MINIOS_IPV6_PEER_ECHO_PORT
+        ):
+            reply = (
+                MINIOS_IPV6_PEER_POLICY_IPSEC_RESPONSE
+                if self.inbound_ipsec
+                else MINIOS_IPV6_PEER_POLICY_PLAIN_RESPONSE
+            )
+            self._send_udp6(dst, src, dport, sport, reply, src_mac, addr)
             return
         if dst == MINIOS_IPV6_PEER_CONTROL_ADDR and dport == MINIOS_IPV6_PEER_CONTROL_PORT:
             if payload == b"ra-short":

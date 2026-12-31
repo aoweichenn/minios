@@ -18958,6 +18958,187 @@ int32_t run_clone_vm_checks() {
     return 0;
 }
 
+constexpr int32_t MINIOS_LAB_FS_CLONE_FILES_CHILD_FD = 60;
+
+int32_t run_clone_files_case(bool use_clone3) {
+    int32_t ack_pipe[2]{};
+    int32_t go_pipe[2]{};
+    if (pipe(ack_pipe) != 0 || pipe(go_pipe) != 0) {
+        return 1;
+    }
+    long child = -1;
+    if (use_clone3) {
+        LabCloneArgs args{};
+        args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES;
+        args.exit_signal = SIGCHLD;
+        child = syscall(SYS_clone3, &args, sizeof(args));
+    } else {
+        child = syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES), 0, 0, 0, 0);
+    }
+    if (child < 0) {
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 3;
+    }
+    if (!child) {
+        const char ack = 'A';
+        if (write(ack_pipe[1], &ack, sizeof(ack)) != static_cast<ssize_t>(sizeof(ack))) {
+            _exit(1);
+        }
+        char proceed = 0;
+        if (read(go_pipe[0], &proceed, sizeof(proceed)) != static_cast<ssize_t>(sizeof(proceed)) || proceed != 'G') {
+            _exit(2);
+        }
+        close(go_pipe[0]);
+        const auto opened = open("/dev/null", O_RDONLY);
+        if (opened < 0) {
+            _exit(3);
+        }
+        if (dup2(opened, MINIOS_LAB_FS_CLONE_FILES_CHILD_FD) != MINIOS_LAB_FS_CLONE_FILES_CHILD_FD) {
+            _exit(4);
+        }
+        if (opened != MINIOS_LAB_FS_CLONE_FILES_CHILD_FD) {
+            close(opened);
+        }
+        _exit(0);
+    }
+    char received = 0;
+    if (read(ack_pipe[0], &received, sizeof(received)) != static_cast<ssize_t>(sizeof(received)) || received != 'A') {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 4;
+    }
+    const char proceed = 'G';
+    if (write(go_pipe[1], &proceed, sizeof(proceed)) != static_cast<ssize_t>(sizeof(proceed))) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 5;
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    if (reaped != static_cast<pid_t>(child) || !WIFEXITED(status)) {
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 6;
+    }
+    if (WEXITSTATUS(status) != 0) {
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 6;
+    }
+    errno = 0;
+    if (fcntl(go_pipe[0], F_GETFD) != -1 || errno != EBADF) {
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        return 7;
+    }
+    const auto child_fd = fcntl(MINIOS_LAB_FS_CLONE_FILES_CHILD_FD, F_GETFD);
+    if (child_fd < 0) {
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
+        close(go_pipe[1]);
+        return 8;
+    }
+    close(MINIOS_LAB_FS_CLONE_FILES_CHILD_FD);
+    close(ack_pipe[0]);
+    close(ack_pipe[1]);
+    close(go_pipe[1]);
+    return 0;
+}
+
+int32_t run_clone_files_exec_case() {
+    int32_t pipe_fds[2]{};
+    if (pipe(pipe_fds) != 0) {
+        return 1;
+    }
+    if (fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC) != 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 2;
+    }
+    const auto child =
+        syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES), 0, 0, 0, 0);
+    if (child < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 3;
+    }
+    if (!child) {
+        char path[] = "/musl";
+        char argument[] = "ptraceexec";
+        char* args[] = {path, argument, nullptr};
+        char* env[] = {nullptr};
+        execve(path, args, env);
+        _exit(7);
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    if (reaped != static_cast<pid_t>(child)) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 4;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 4;
+    }
+    if (fcntl(pipe_fds[0], F_GETFD) < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 5;
+    }
+    const char token = 'X';
+    char received = 0;
+    if (write(pipe_fds[1], &token, 1) != 1) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 6;
+    }
+    if (read(pipe_fds[0], &received, 1) != 1 || received != token) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return 6;
+    }
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    return 0;
+}
+
+int32_t run_clone_files_checks() {
+    const auto legacy = run_clone_files_case(false);
+    if (legacy) {
+        return 100 + legacy;
+    }
+    const auto cloned = run_clone_files_case(true);
+    if (cloned) {
+        return 200 + cloned;
+    }
+    const auto executed = run_clone_files_exec_case();
+    if (executed) {
+        return 300 + executed;
+    }
+    return 0;
+}
+
 int32_t run_clone_parent_case(bool legacy) {
     int32_t pid_pipe[2]{};
     int32_t ppid_pipe[2]{};
@@ -19204,6 +19385,10 @@ int32_t run_clone3_time_namespace() {
     const auto clone_vm_result = run_clone_vm_checks();
     if (clone_vm_result != 0) {
         return 900 + clone_vm_result;
+    }
+    const auto clone_files_result = run_clone_files_checks();
+    if (clone_files_result != 0) {
+        return 1000 + clone_files_result;
     }
     return 0;
 }

@@ -7,6 +7,33 @@ FdTable::~FdTable() {
     delete[] this->files_;
 }
 
+void FdTable::retain() {
+    this->refs_.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void FdTable::release() {
+    const auto previous = this->refs_.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        delete this;
+    }
+}
+
+bool FdTable::shared() const {
+    return this->refs_.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1;
+}
+
+void fd_table_get(FdTable* table) {
+    if (table) {
+        table->retain();
+    }
+}
+
+void fd_table_put(FdTable* table) {
+    if (table) {
+        table->release();
+    }
+}
+
 usize FdTable::limit() {
     sync::IrqLockGuard guard(this->lock_);
     return this->limit_;

@@ -406,7 +406,13 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
 // 此对象在提交前独占新地址空间。任一步失败均释放候选页表，保留原进程的执行现场。
 class PendingImage {
 public:
-    i64 prepare(const char* path, ExecArgs& args, bool linux_abi) {
+    ~PendingImage() {
+        if (this->unshared_files_) {
+            fs::fd_table_put(this->unshared_files_);
+            this->unshared_files_ = nullptr;
+        }
+    }
+    i64 prepare(const char* path, ExecArgs& args, bool linux_abi, fs::FdTable* files = nullptr) {
         if (!this->space_) {
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
@@ -510,7 +516,16 @@ public:
             }
         }
         const auto charged = mm::bind_memory_group(this->space_.get(), sched::current()->cgroup);
-        return charged ? 0 : MINIOS_PROC_EXEC_MEMORY_ERROR;
+        if (!charged) {
+            return MINIOS_PROC_EXEC_MEMORY_ERROR;
+        }
+        if (files && files->shared()) {
+            this->unshared_files_ = files->clone();
+            if (!this->unshared_files_) {
+                return MINIOS_PROC_EXEC_MEMORY_ERROR;
+            }
+        }
+        return 0;
     }
 
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
@@ -538,6 +553,12 @@ public:
                 frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT] = 0;
                 task.clear_child_tid = 0;
             }
+        }
+        if (this->unshared_files_) {
+            auto* const replacement = this->unshared_files_;
+            this->unshared_files_ = nullptr;
+            fs::fd_table_put(task.fd_table);
+            task.fd_table = replacement;
         }
         if (task.mm->linux_abi) {
             if (task.process) {
@@ -568,6 +589,7 @@ public:
 
 private:
     lib::ScopedOwner<mm::MmStruct, mm::mm_put> space_{mm::mm_create()};
+    fs::FdTable* unshared_files_ = nullptr;
     elf::LoadResult image_{};
     fs::detail::FileCapabilities capabilities_{};
     ExecFileIdentity identity_{};
@@ -600,7 +622,7 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
         return environment;
     }
     PendingImage next;
-    const auto error = next.prepare(path.data(), *args, true);
+    const auto error = next.prepare(path.data(), *args, true, task.fd_table);
     if (error) {
         return error;
     }
@@ -632,7 +654,7 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
         return false;
     }
     PendingImage next;
-    const auto error = next.prepare(path.data(), *args, false);
+    const auto error = next.prepare(path.data(), *args, false, task.fd_table);
     if (error) {
         return false;
     }

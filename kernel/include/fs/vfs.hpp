@@ -476,6 +476,10 @@ public:
     ~FdTable();
     FdTable(const FdTable&) = delete;
     FdTable& operator=(const FdTable&) = delete;
+    // 非线程 CLONE_FILES 共享描述符表；exec 在表被共享时先克隆解除共享再关闭 CLOEXEC 项。
+    void retain();
+    void release();
+    [[nodiscard]] bool shared() const;
     // 软限制只约束新编号。降低限制不关闭现有描述符，越界请求失败并保留原值。
     bool set_limit(usize limit);
     usize limit();
@@ -527,9 +531,12 @@ private:
         bool reserved;  // open_checked 期间预留编号，避免持表锁进入 VFS 查询自身描述符表。
     };
     Slot* files_ = nullptr;
+    lib::Atomic<u32> refs_{1};
     i32 find_slot_locked(usize minimum);
     bool grow_locked(usize fd);
 };
+void fd_table_get(FdTable* table);
+void fd_table_put(FdTable* table);
 
 constexpr usize MINIOS_FS_DCACHE_NEGATIVE_LIMIT = 128;
 struct DcacheStats {

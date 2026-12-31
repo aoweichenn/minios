@@ -3314,7 +3314,8 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         return clone3_thread_call(frame, args);
     }
     const auto non_thread_allowed = MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK |
-                                    MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG;
+                                    MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
+                                    MINIOS_PROC_LINUX_CLONE_FILES_FLAG;
     if ((effective_flags & ~non_thread_allowed) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3428,6 +3429,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         auto options = clone_fork_options(fork_flags);
         options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+        options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
         options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
         const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
@@ -3451,6 +3453,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     }
     auto options = clone_fork_options(fork_flags);
     options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+    options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
     options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
     const auto child =
@@ -4819,8 +4822,10 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             const auto signal = a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
             const auto non_signal = a & ~MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
             const auto vm_share = (non_signal & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
+            const auto files_share = (non_signal & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
             const auto fork_allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
-                                      MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG;
+                                      MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
+                                      MINIOS_PROC_LINUX_CLONE_FILES_FLAG;
             if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
                 if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -4851,6 +4856,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 }
                 auto options = clone_fork_options(fork_flags);
                 options.share_vm = vm_share;
+                options.share_files = files_share;
                 options.user_stack = vm_share ? b : 0;
                 const auto event = fork_ptrace_event(options, signal);
                 if (namespace_flags == 0) {

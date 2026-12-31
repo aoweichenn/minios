@@ -2,6 +2,7 @@
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
 #include <fs/page_cache.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -133,7 +134,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
     return true;
 }
 
-bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write) {
+bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write, bool& bus_error) {
     auto* const inode = mapping.inode.get();
     sync::IrqLockGuard io(inode->io_lock);
     if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
@@ -141,6 +142,13 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
     }
     auto* const page = fs::page_cache::get_page(inode, mapping.page_index);
     if (!page) {
+        return false;
+    }
+    const auto verified =
+        fs::verify_inode_verity_page(*inode, mapping.page_index, arch::direct_ptr<const u8>(page->data_pa));
+    if (!verified) {
+        bus_error = true;
+        fs::page_cache::release_page(page);
         return false;
     }
     bool installed = false;
@@ -407,7 +415,10 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
 }
 }  // namespace
 
-bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
+bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal) {
+    if (fault_signal) {
+        *fault_signal = MINIOS_MM_PAGE_FAULT_SIGSEGV;
+    }
     if (!mm) {
         return false;
     }
@@ -452,7 +463,15 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause) {
         mapping = FileMapping::capture(*vma, page_va);
     }
     // 文件读取可阻塞，退出地址空间锁后再访问页缓存。
-    return resolve_file_fault(mm, page_va, mapping, write);
+    bool bus_error = false;
+    const auto resolved = resolve_file_fault(mm, page_va, mapping, write, bus_error);
+    if (resolved) {
+        return true;
+    }
+    if (bus_error && fault_signal) {
+        *fault_signal = MINIOS_MM_PAGE_FAULT_SIGBUS;
+    }
+    return false;
 }
 
 bool ptrace_read_memory(MmStruct* mm, vaddr_t addr, void* dst, usize len) {

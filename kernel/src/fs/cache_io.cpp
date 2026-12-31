@@ -114,7 +114,8 @@ isize pc_file_read(File* file, void* buf, usize len) {
 
     // Topic A4: O_DIRECT bypasses Page Cache and reads directly from backing
     // store!
-    const auto direct = (file->flags & MINIOS_FS_OPEN_DIRECT_MASK) != 0;
+    // fs-verity 要求数据经过缓存页校验，直接 I/O 回退到缓冲读路径。
+    const auto direct = (file->flags & MINIOS_FS_OPEN_DIRECT_MASK) != 0 && !ino->verity_active;
     const auto can_read_page = ino->iops && ino->iops->read_page;
     if (direct && can_read_page) {
         paddr_t tmp_pa = mm::buddy::alloc_kernel_pages();
@@ -162,6 +163,11 @@ isize pc_file_read(File* file, void* buf, usize len) {
         auto* const cp = page_cache::get_page(ino, page_idx, &failure);
         if (!cp) {
             return done ? static_cast<isize>(done) : static_cast<isize>(failure);
+        }
+        const auto verified = verify_inode_verity_page(*ino, page_idx, arch::direct_ptr<const u8>(cp->data_pa));
+        if (!verified) {
+            page_cache::release_page(cp);
+            return done ? static_cast<isize>(done) : static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE);
         }
         memcpy(dst + done, arch::direct_ptr<const u8>(cp->data_pa) + page_off, chunk);
         page_cache::release_page(cp);

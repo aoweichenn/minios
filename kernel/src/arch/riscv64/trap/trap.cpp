@@ -178,6 +178,7 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             case MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE: {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
+                u32 fault_signal = mm::MINIOS_MM_PAGE_FAULT_SIGSEGV;
                 if (cur && cur->mm) {
                     if (from_user) {
                         const auto available = mm::vmscan::prepare_user_page();
@@ -186,7 +187,7 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                             sched::exit_current(-9);
                         }
                     }
-                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause);
+                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal);
                     if (resolved) {
                         break;
                     }
@@ -195,7 +196,7 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     KPANIC("User page fault without a current task");
                 }
                 if (from_user && cur->process) {
-                    proc::linux_abi::fault(*tf, 11);
+                    proc::linux_abi::fault(*tf, fault_signal);
                     break;
                 }
                 if (from_user) {

@@ -1370,6 +1370,7 @@ bool change_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
 }
 
 Inode::~Inode() {
+    delete[] this->verity_tree;
     delete this->xattrs;
 }
 

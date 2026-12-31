@@ -8,6 +8,7 @@
 #include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
 #include <fs/page_cache.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
@@ -16,6 +17,7 @@
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <mm/slub.hpp>
+#include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
 #include <sched/sched.hpp>
@@ -1433,6 +1435,107 @@ void test_overlay_volatile_writeback() {
     lib::kprintf("[storage] overlay volatile writeback errseq: PASS\n");
 }
 
+void test_verity_page_validation() {
+    constexpr char MINIOS_FS_TEST_VERITY_PATH[] = "/tmp/verity-page-test";
+    constexpr u32 MINIOS_FS_TEST_VERITY_SHA256_ALGORITHM = 1;
+    constexpr u32 MINIOS_FS_TEST_VERITY_BLOCK_SIZE = 1024;
+    constexpr usize MINIOS_FS_TEST_VERITY_LENGTH = 34000;
+    constexpr usize MINIOS_FS_TEST_VERITY_CHUNK = 256;
+    constexpr usize MINIOS_FS_TEST_VERITY_PAGE = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    constexpr usize MINIOS_FS_TEST_VERITY_CHECK_OFFSET = 33000;
+    constexpr u8 MINIOS_FS_TEST_VERITY_SALT_BASE = 0x20;
+    constexpr usize MINIOS_FS_TEST_VERITY_SALT_SIZE = 16;
+    constexpr u32 MINIOS_FS_TEST_VERITY_PATTERN_MULTIPLIER = 13;
+    constexpr u8 MINIOS_FS_TEST_VERITY_PATTERN_ADDEND = 7;
+    constexpr i64 MINIOS_FS_TEST_VERITY_EEXIST = -17;
+    constexpr u8 MINIOS_FS_TEST_VERITY_SHA256_DIGEST[32] = {
+        0xc3, 0xa0, 0xa8, 0x4d, 0x24, 0xaf, 0x35, 0xd4, 0x6a, 0xb1, 0x19, 0xf8, 0xc6, 0xca, 0x87, 0x9b,
+        0x9c, 0x1d, 0x4a, 0x87, 0xd4, 0x0a, 0xcd, 0xee, 0xe1, 0x06, 0x53, 0x2b, 0xb7, 0x73, 0x14, 0x38,
+    };
+    auto pattern_byte = [](usize index) -> u8 {
+        return static_cast<u8>(index * MINIOS_FS_TEST_VERITY_PATTERN_MULTIPLIER + MINIOS_FS_TEST_VERITY_PATTERN_ADDEND);
+    };
+    TestFile writer(open(MINIOS_FS_TEST_VERITY_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(writer, "fs-verity page validation write fixture");
+    for (usize offset = 0; offset < MINIOS_FS_TEST_VERITY_LENGTH; offset += MINIOS_FS_TEST_VERITY_CHUNK) {
+        u8 chunk[MINIOS_FS_TEST_VERITY_CHUNK]{};
+        const auto remaining = MINIOS_FS_TEST_VERITY_LENGTH - offset;
+        const auto count = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+        for (usize i = 0; i < count; ++i) {
+            chunk[i] = pattern_byte(offset + i);
+        }
+        KASSERT(write(writer.get(), chunk, count) == static_cast<isize>(count), "fs-verity page validation seed");
+    }
+    KASSERT(fsync(writer.get()), "fs-verity page validation seed sync");
+    u8 salt[MINIOS_FS_TEST_VERITY_SALT_SIZE]{};
+    for (usize i = 0; i < sizeof(salt); ++i) {
+        salt[i] = static_cast<u8>(MINIOS_FS_TEST_VERITY_SALT_BASE + i);
+    }
+    const auto enabled = enable_inode_verity(*writer->inode, MINIOS_FS_TEST_VERITY_SHA256_ALGORITHM,
+                                             MINIOS_FS_TEST_VERITY_BLOCK_SIZE, salt, sizeof(salt));
+    KASSERT(enabled == 0, "enable fs-verity page validation fixture");
+    InodeVerityDigest measured{};
+    KASSERT(get_inode_verity_digest(*writer->inode, measured), "fs-verity digest fixture");
+    KASSERT(measured.algorithm == MINIOS_FS_TEST_VERITY_SHA256_ALGORITHM, "fs-verity digest algorithm");
+    KASSERT(measured.size == sizeof(MINIOS_FS_TEST_VERITY_SHA256_DIGEST), "fs-verity digest size");
+    KASSERT(memcmp(measured.bytes, MINIOS_FS_TEST_VERITY_SHA256_DIGEST, measured.size) == 0,
+            "fs-verity multi-level digest mismatch");
+    const auto repeated = enable_inode_verity(*writer->inode, MINIOS_FS_TEST_VERITY_SHA256_ALGORITHM,
+                                              MINIOS_FS_TEST_VERITY_BLOCK_SIZE, salt, sizeof(salt));
+    KASSERT(repeated == MINIOS_FS_TEST_VERITY_EEXIST, "fs-verity enable should reject duplicate");
+    writer.reset();
+    TestFile reader(open(MINIOS_FS_TEST_VERITY_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
+    KASSERT(reader, "fs-verity page validation read fixture");
+    u8 byte = 0;
+    KASSERT(read(reader.get(), &byte, 1) == 1 && byte == pattern_byte(0), "fs-verity page 0 read");
+    reader->offset = MINIOS_FS_TEST_VERITY_CHECK_OFFSET;
+    KASSERT(read(reader.get(), &byte, 1) == 1 && byte == pattern_byte(MINIOS_FS_TEST_VERITY_CHECK_OFFSET),
+            "fs-verity tail page read");
+    TestFile direct(open(MINIOS_FS_TEST_VERITY_PATH, MINIOS_FS_OPEN_RDONLY_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
+    KASSERT(direct, "fs-verity direct fallback fixture");
+    byte = 0;
+    KASSERT(read(direct.get(), &byte, 1) == 1 && byte == pattern_byte(0), "fs-verity direct read fallback");
+    direct.reset();
+    auto* const valid_mm = mm::mm_create();
+    KASSERT(valid_mm, "fs-verity valid mm fixture");
+    const auto valid_va =
+        mm::mm_mmap_file(valid_mm, reader.get(), 0, MINIOS_FS_TEST_VERITY_PAGE, mm::MINIOS_MM_VMA_READ_MASK, false);
+    KASSERT(valid_va != 0, "fs-verity valid mapping");
+    KASSERT(mm::do_page_fault(valid_mm, valid_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE),
+            "fs-verity valid mmap fault");
+    KASSERT(mm::mm_munmap(valid_mm, valid_va, MINIOS_FS_TEST_VERITY_PAGE), "fs-verity valid unmap");
+    mm::mm_destroy(valid_mm);
+    KASSERT(page_cache::invalidate_inode(reader->inode), "fs-verity page cache drop");
+    auto* const scratch = new u8[MINIOS_FS_TEST_VERITY_PAGE];
+    KASSERT(scratch, "fs-verity tamper buffer");
+    const auto raw = reader->inode->iops->read_page(reader->inode, 0, scratch);
+    KASSERT(raw, "fs-verity raw page read");
+    scratch[0] ^= 0xff;
+    const auto tampered = reader->inode->iops->write_page(reader->inode, 0, scratch);
+    delete[] scratch;
+    KASSERT(tampered, "fs-verity raw page tamper");
+    reader->offset = 0;
+    byte = 0x5a;
+    const auto failed = read(reader.get(), &byte, 1);
+    KASSERT(failed == static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE),
+            "corrupted verity read should return EIO");
+    KASSERT(byte == 0x5a, "corrupted verity read modified caller buffer");
+    auto* const bad_mm = mm::mm_create();
+    KASSERT(bad_mm, "fs-verity bad mm fixture");
+    const auto bad_va =
+        mm::mm_mmap_file(bad_mm, reader.get(), 0, MINIOS_FS_TEST_VERITY_PAGE, mm::MINIOS_MM_VMA_READ_MASK, false);
+    KASSERT(bad_va != 0, "fs-verity corrupted mapping");
+    u32 fault_signal = 0;
+    const auto resolved = mm::do_page_fault(bad_mm, bad_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE, &fault_signal);
+    KASSERT(!resolved, "corrupted verity page installed into mapping");
+    KASSERT(fault_signal == mm::MINIOS_MM_PAGE_FAULT_SIGBUS, "corrupted verity mapping should signal SIGBUS");
+    KASSERT(mm::mm_munmap(bad_mm, bad_va, MINIOS_FS_TEST_VERITY_PAGE), "fs-verity corrupted unmap");
+    mm::mm_destroy(bad_mm);
+    reader.reset();
+    KASSERT(unlink(MINIOS_FS_TEST_VERITY_PATH), "fs-verity validation fixture cleanup");
+    lib::kprintf("[storage] fs-verity page/mmap validation: PASS\n");
+}
+
 void test_direct_consistency(const char* path, bool disk) {
     TestFile buffered(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
     TestFile direct(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
@@ -1706,6 +1809,7 @@ void check_filesystems() {
     test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_overlay_volatile_writeback();
+    test_verity_page_validation();
     test_tmpfs_limits();
     test_vfs_limits();
     test_read_failure_not_cached();

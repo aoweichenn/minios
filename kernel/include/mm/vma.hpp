@@ -189,10 +189,13 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // 仅解除从 start 起始、标记为 SysV 共享内存的整段共享文件映射；成功由调用者释放返回的 inode 引用。
 [[nodiscard]] bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode);
 
+constexpr u32 MINIOS_MM_PAGE_FAULT_SIGBUS = 7;
+constexpr u32 MINIOS_MM_PAGE_FAULT_SIGSEGV = 11;
+
 // Core page fault handler (Swap-In + COW + File Page Cache + 2 MiB HugePage +
 // Anonymous Demand Paging) Returns true if fault was resolved and instruction
-// should be retried; false if SIGSEGV.
-bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause);
+// should be retried; false otherwise，并在 fault_signal 写入 SIGSEGV 或校验失败时的 SIGBUS。
+bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal = nullptr);
 
 // 调试器访问另一地址空间的用户内存。读取按需缺页并复制；写入遵循 FOLL_FORCE
 // 语义：私有只读映射会先打破 COW，共享只读映射拒绝写入。可睡眠，调用方不得持锁。

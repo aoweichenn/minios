@@ -341,6 +341,9 @@ struct Inode {
     u8 verity_salt_size = 0;
     u8 verity_salt[MINIOS_FS_INODE_VERITY_SALT_BYTES]{};
     u32 verity_block_size = 0;
+    // 启用 fs-verity 时缓存的 Merkle 树（自然层序）；inode 销毁时释放。
+    u8* verity_tree = nullptr;
+    u64 verity_tree_size = 0;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;

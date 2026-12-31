@@ -2,6 +2,7 @@
 #include <fs/vfs.hpp>
 #include <lib/hash.hpp>
 #include <lib/string.hpp>
+#include <mm/page.hpp>
 #include <proc/syscall.hpp>
 #include <sync/spinlock.hpp>
 
@@ -92,7 +93,16 @@ bool valid_block_size(u32 value) {
     return (value & (value - 1U)) == 0;
 }
 
-bool hash_with_salt(u8 algorithm, const u8* salt, usize salt_size, const u8* data, usize length, u8* out) {
+constexpr u8 MINIOS_FS_VERITY_ZERO_BLOCK[MINIOS_FS_VERITY_BLOCK_MAX_BYTES]{};
+
+bool hash_with_salt_padded(u8 algorithm, const u8* salt, usize salt_size, const u8* data, usize data_length,
+                           usize total_length, u8* out) {
+    if (data_length > total_length || total_length > MINIOS_FS_VERITY_BLOCK_MAX_BYTES) {
+        return false;
+    }
+    if (data_length && !data) {
+        return false;
+    }
     if (algorithm == MINIOS_FS_VERITY_HASH_SHA256) {
         lib::Sha256Context context{};
         lib::sha256_init(context);
@@ -104,7 +114,16 @@ bool hash_with_salt(u8 algorithm, const u8* salt, usize salt_size, const u8* dat
             memcpy(padded, salt, salt_size);
             lib::sha256_update(context, padded, sizeof(padded));
         }
-        lib::sha256_update(context, data, length);
+        if (data_length) {
+            lib::sha256_update(context, data, data_length);
+        }
+        usize remaining = total_length - data_length;
+        while (remaining) {
+            const auto chunk =
+                remaining < sizeof(MINIOS_FS_VERITY_ZERO_BLOCK) ? remaining : sizeof(MINIOS_FS_VERITY_ZERO_BLOCK);
+            lib::sha256_update(context, MINIOS_FS_VERITY_ZERO_BLOCK, chunk);
+            remaining -= chunk;
+        }
         lib::sha256_final(context, out);
         return true;
     }
@@ -119,11 +138,24 @@ bool hash_with_salt(u8 algorithm, const u8* salt, usize salt_size, const u8* dat
             memcpy(padded, salt, salt_size);
             lib::sha512_update(context, padded, sizeof(padded));
         }
-        lib::sha512_update(context, data, length);
+        if (data_length) {
+            lib::sha512_update(context, data, data_length);
+        }
+        usize remaining = total_length - data_length;
+        while (remaining) {
+            const auto chunk =
+                remaining < sizeof(MINIOS_FS_VERITY_ZERO_BLOCK) ? remaining : sizeof(MINIOS_FS_VERITY_ZERO_BLOCK);
+            lib::sha512_update(context, MINIOS_FS_VERITY_ZERO_BLOCK, chunk);
+            remaining -= chunk;
+        }
         lib::sha512_final(context, out);
         return true;
     }
     return false;
+}
+
+bool hash_with_salt(u8 algorithm, const u8* salt, usize salt_size, const u8* data, usize length, u8* out) {
+    return hash_with_salt_padded(algorithm, salt, salt_size, data, length, length, out);
 }
 
 u64 ceil_div(u64 value, u64 divisor) {
@@ -165,182 +197,6 @@ bool encode_descriptor(u8* descriptor, u32 hash_algorithm, u32 block_size, const
     return true;
 }
 
-struct MerkleBuilder {
-    u8 algorithm = 0;
-    u32 block_size = 0;
-    const u8* salt = nullptr;
-    usize salt_size = 0;
-    usize digest_size = 0;
-    usize levels = 0;
-    u8* data_block = nullptr;
-    u8* level_blocks[MINIOS_FS_VERITY_MAX_LEVELS]{};
-    usize filled[MINIOS_FS_VERITY_MAX_LEVELS]{};
-    u8 root_hash[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-    bool root_ready = false;
-
-    MerkleBuilder() = default;
-    ~MerkleBuilder() {
-        delete[] this->data_block;
-        for (usize i = 0; i < this->levels; ++i) {
-            delete[] this->level_blocks[i];
-        }
-    }
-    MerkleBuilder(const MerkleBuilder&) = delete;
-    MerkleBuilder& operator=(const MerkleBuilder&) = delete;
-
-    bool allocate(u32 size, u8 hash_algorithm, const u8* salt_ptr, usize salt_length, u64 data_size) {
-        if (!valid_algorithm(hash_algorithm, this->digest_size)) {
-            return false;
-        }
-        if (!valid_block_size(size) || size < this->digest_size * 2) {
-            return false;
-        }
-        this->algorithm = hash_algorithm;
-        this->block_size = size;
-        this->salt = salt_ptr;
-        this->salt_size = salt_length;
-        this->root_ready = false;
-        this->filled[0] = 0;
-        if (!data_size) {
-            memset(this->root_hash, 0, sizeof(this->root_hash));
-            this->root_ready = true;
-            return true;
-        }
-        const auto hashes_per_block = size / this->digest_size;
-        u64 blocks = ceil_div(data_size, size);
-        this->levels = 0;
-        while (blocks > 1) {
-            if (this->levels >= MINIOS_FS_VERITY_MAX_LEVELS) {
-                return false;
-            }
-            blocks = ceil_div(blocks, hashes_per_block);
-            ++this->levels;
-        }
-        this->data_block = new u8[size]();
-        if (!this->data_block) {
-            return false;
-        }
-        for (usize i = 0; i < this->levels; ++i) {
-            this->level_blocks[i] = new u8[size]();
-            if (!this->level_blocks[i]) {
-                return false;
-            }
-            this->filled[i] = 0;
-        }
-        return true;
-    }
-
-    bool hash_block(const u8* block, u8* out) {
-        return hash_with_salt(this->algorithm, this->salt, this->salt_size, block, this->block_size, out);
-    }
-
-    bool append_hash(const u8* hash) {
-        u8 current[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-        u8 next[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-        memcpy(current, hash, this->digest_size);
-        for (usize level = 0; level < this->levels; ++level) {
-            if (this->filled[level] + this->digest_size > this->block_size) {
-                return false;
-            }
-            memcpy(this->level_blocks[level] + this->filled[level], current, this->digest_size);
-            this->filled[level] += this->digest_size;
-            if (this->filled[level] + this->digest_size <= this->block_size) {
-                return true;
-            }
-            if (!this->hash_block(this->level_blocks[level], next)) {
-                return false;
-            }
-            memset(this->level_blocks[level], 0, this->block_size);
-            this->filled[level] = 0;
-            memcpy(current, next, this->digest_size);
-        }
-        memcpy(this->root_hash, current, this->digest_size);
-        this->root_ready = true;
-        return true;
-    }
-
-    bool finish_pending() {
-        if (this->root_ready) {
-            return true;
-        }
-        u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-        for (usize level = 0; level < this->levels; ++level) {
-            if (!this->filled[level]) {
-                continue;
-            }
-            if (!this->hash_block(this->level_blocks[level], digest)) {
-                return false;
-            }
-            memset(this->level_blocks[level], 0, this->block_size);
-            this->filled[level] = 0;
-            if (level + 1 == this->levels) {
-                memcpy(this->root_hash, digest, this->digest_size);
-                this->root_ready = true;
-            } else {
-                if (this->filled[level + 1] + this->digest_size > this->block_size) {
-                    return false;
-                }
-                memcpy(this->level_blocks[level + 1] + this->filled[level + 1], digest, this->digest_size);
-                this->filled[level + 1] += this->digest_size;
-            }
-        }
-        return this->root_ready;
-    }
-};
-
-bool compute_file_digest(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size, u8* out,
-                         u8* root_out) {
-    usize digest_size = 0;
-    if (!valid_algorithm(hash_algorithm, digest_size)) {
-        return false;
-    }
-    MerkleBuilder builder;
-    if (!builder.allocate(block_size, static_cast<u8>(hash_algorithm), const_cast<u8*>(salt), salt_size, inode.size)) {
-        return false;
-    }
-    if (inode.size) {
-        File reader{};
-        reader.inode = &inode;
-        reader.flags = MINIOS_FS_OPEN_RDONLY_MODE;
-        reader.fops = &MINIOS_FS_CACHE_FILE_OPS;
-        u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-        u64 offset = 0;
-        while (offset < inode.size) {
-            const auto remaining = inode.size - offset;
-            const auto chunk = remaining < block_size ? remaining : block_size;
-            memset(builder.data_block, 0, block_size);
-            const auto got = read(&reader, builder.data_block, static_cast<usize>(chunk));
-            if (got != static_cast<isize>(chunk)) {
-                return false;
-            }
-            if (!builder.hash_block(builder.data_block, digest)) {
-                return false;
-            }
-            if (!builder.levels) {
-                memcpy(builder.root_hash, digest, digest_size);
-                builder.root_ready = true;
-            } else if (!builder.append_hash(digest)) {
-                return false;
-            }
-            offset += chunk;
-        }
-        if (!builder.finish_pending()) {
-            return false;
-        }
-    }
-    if (!builder.root_ready) {
-        return false;
-    }
-    if (root_out) {
-        memcpy(root_out, builder.root_hash, digest_size);
-    }
-    u8 descriptor[MINIOS_FS_VERITY_DESCRIPTOR_BYTES]{};
-    if (!encode_descriptor(descriptor, hash_algorithm, block_size, salt, salt_size, inode.size, builder.root_hash)) {
-        return false;
-    }
-    return hash_with_salt(static_cast<u8>(hash_algorithm), nullptr, 0, descriptor, sizeof(descriptor), out);
-}
-
 struct MerkleLayout {
     u32 block_size = 0;
     usize digest_size = 0;
@@ -351,19 +207,21 @@ struct MerkleLayout {
     u64 tree_size = 0;
 };
 
-bool build_merkle_layout(const Inode& inode, MerkleLayout& layout) {
-    if (!valid_algorithm(inode.verity_algorithm, layout.digest_size)) {
+bool build_merkle_layout_for(u64 data_size, u32 hash_algorithm, u32 block_size, MerkleLayout& layout) {
+    usize digest_size = 0;
+    if (!valid_algorithm(hash_algorithm, digest_size)) {
         return false;
     }
-    if (!valid_block_size(inode.verity_block_size)) {
+    if (!valid_block_size(block_size)) {
         return false;
     }
-    if (inode.verity_block_size < layout.digest_size * 2) {
+    if (block_size < digest_size * 2) {
         return false;
     }
-    layout.block_size = inode.verity_block_size;
-    layout.hashes_per_block = layout.block_size / layout.digest_size;
-    layout.data_blocks = inode.size ? ceil_div(inode.size, layout.block_size) : 0;
+    layout.block_size = block_size;
+    layout.digest_size = digest_size;
+    layout.hashes_per_block = block_size / digest_size;
+    layout.data_blocks = data_size ? ceil_div(data_size, block_size) : 0;
     layout.levels = 0;
     layout.tree_size = 0;
     if (layout.data_blocks <= 1) {
@@ -394,60 +252,239 @@ bool build_merkle_layout(const Inode& inode, MerkleLayout& layout) {
     return true;
 }
 
-bool read_data_block(Inode& inode, u32 block_size, u64 index, u8* out) {
-    memset(out, 0, block_size);
-    const u64 offset = index * block_size;
-    if (offset >= inode.size) {
-        return true;
-    }
-    const u64 remaining = inode.size - offset;
-    const auto chunk = remaining < block_size ? static_cast<usize>(remaining) : static_cast<usize>(block_size);
-    File reader{};
-    reader.inode = &inode;
-    reader.flags = MINIOS_FS_OPEN_RDONLY_MODE;
-    reader.fops = &MINIOS_FS_CACHE_FILE_OPS;
-    reader.offset = offset;
-    return read(&reader, out, chunk) == static_cast<isize>(chunk);
+bool build_merkle_layout(const Inode& inode, MerkleLayout& layout) {
+    return build_merkle_layout_for(inode.size, inode.verity_algorithm, inode.verity_block_size, layout);
 }
 
-bool build_merkle_block(Inode& inode, const MerkleLayout& layout, usize level, u64 block_index, u8* out, u8* scratch) {
-    memset(out, 0, layout.block_size);
-    if (level >= layout.levels) {
-        return false;
+u64 merkle_level_offset(const MerkleLayout& layout, usize level) {
+    u64 offset = 0;
+    for (usize i = 0; i < level && i < layout.levels; ++i) {
+        offset += layout.level_blocks[i] * layout.block_size;
     }
-    if (block_index >= layout.level_blocks[level]) {
-        return false;
+    return offset;
+}
+
+struct MerkleBuilder {
+    u8 algorithm = 0;
+    u32 block_size = 0;
+    const u8* salt = nullptr;
+    usize salt_size = 0;
+    usize digest_size = 0;
+    usize levels = 0;
+    const MerkleLayout* layout = nullptr;
+    u8* tree = nullptr;
+    u64 stored_blocks[MINIOS_FS_VERITY_MAX_LEVELS]{};
+    u8* data_block = nullptr;
+    u8* level_blocks[MINIOS_FS_VERITY_MAX_LEVELS]{};
+    usize filled[MINIOS_FS_VERITY_MAX_LEVELS]{};
+    u8 root_hash[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    bool root_ready = false;
+    bool out_of_memory = false;
+
+    MerkleBuilder() = default;
+    ~MerkleBuilder() {
+        delete[] this->data_block;
+        for (usize i = 0; i < this->levels; ++i) {
+            delete[] this->level_blocks[i];
+        }
     }
-    const u64 child_blocks = level == 0 ? layout.data_blocks : layout.level_blocks[level - 1];
-    const u64 first_child = block_index * layout.hashes_per_block;
-    if (first_child >= child_blocks) {
-        return false;
-    }
-    u64 count = child_blocks - first_child;
-    if (count > layout.hashes_per_block) {
-        count = layout.hashes_per_block;
-    }
-    u8 hash[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-    for (u64 i = 0; i < count; ++i) {
-        if (level == 0) {
-            if (!read_data_block(inode, layout.block_size, first_child + i, scratch)) {
-                return false;
-            }
-            if (!hash_with_salt(inode.verity_algorithm, inode.verity_salt, inode.verity_salt_size, scratch,
-                                layout.block_size, hash)) {
-                return false;
-            }
-        } else {
-            if (!build_merkle_block(inode, layout, level - 1, first_child + i, scratch, scratch + layout.block_size)) {
-                return false;
-            }
-            if (!hash_with_salt(inode.verity_algorithm, inode.verity_salt, inode.verity_salt_size, scratch,
-                                layout.block_size, hash)) {
+    MerkleBuilder(const MerkleBuilder&) = delete;
+    MerkleBuilder& operator=(const MerkleBuilder&) = delete;
+
+    bool allocate(const MerkleLayout& merkle_layout, u8 hash_algorithm, const u8* salt_ptr, usize salt_length,
+                  u8* tree_buffer) {
+        if (!valid_algorithm(hash_algorithm, this->digest_size)) {
+            return false;
+        }
+        if (this->digest_size != merkle_layout.digest_size) {
+            return false;
+        }
+        if (!valid_block_size(merkle_layout.block_size) || merkle_layout.block_size < this->digest_size * 2) {
+            return false;
+        }
+        this->algorithm = hash_algorithm;
+        this->block_size = merkle_layout.block_size;
+        this->salt = salt_ptr;
+        this->salt_size = salt_length;
+        this->layout = &merkle_layout;
+        this->tree = tree_buffer;
+        this->root_ready = false;
+        this->out_of_memory = false;
+        this->filled[0] = 0;
+        if (!merkle_layout.data_blocks) {
+            memset(this->root_hash, 0, sizeof(this->root_hash));
+            this->root_ready = true;
+            return true;
+        }
+        this->levels = merkle_layout.levels;
+        this->data_block = new u8[this->block_size]();
+        if (!this->data_block) {
+            this->out_of_memory = true;
+            return false;
+        }
+        for (usize i = 0; i < this->levels; ++i) {
+            this->level_blocks[i] = new u8[this->block_size]();
+            if (!this->level_blocks[i]) {
+                this->out_of_memory = true;
                 return false;
             }
         }
-        memcpy(out + i * layout.digest_size, hash, layout.digest_size);
+        return true;
     }
+
+    bool hash_block(const u8* block, u8* out) {
+        return hash_with_salt(this->algorithm, this->salt, this->salt_size, block, this->block_size, out);
+    }
+
+    bool store_block(usize level, const u8* block) {
+        if (!this->tree || !this->layout) {
+            return false;
+        }
+        if (level >= this->levels || this->stored_blocks[level] >= this->layout->level_blocks[level]) {
+            return false;
+        }
+        const auto offset =
+            merkle_level_offset(*this->layout, level) + this->stored_blocks[level] * this->layout->block_size;
+        memcpy(this->tree + offset, block, this->layout->block_size);
+        ++this->stored_blocks[level];
+        return true;
+    }
+
+    bool append_hash(const u8* hash) {
+        u8 current[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+        u8 next[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+        memcpy(current, hash, this->digest_size);
+        for (usize level = 0; level < this->levels; ++level) {
+            if (this->filled[level] + this->digest_size > this->block_size) {
+                return false;
+            }
+            memcpy(this->level_blocks[level] + this->filled[level], current, this->digest_size);
+            this->filled[level] += this->digest_size;
+            if (this->filled[level] + this->digest_size <= this->block_size) {
+                return true;
+            }
+            if (!this->store_block(level, this->level_blocks[level])) {
+                return false;
+            }
+            if (!this->hash_block(this->level_blocks[level], next)) {
+                return false;
+            }
+            memset(this->level_blocks[level], 0, this->block_size);
+            this->filled[level] = 0;
+            memcpy(current, next, this->digest_size);
+        }
+        memcpy(this->root_hash, current, this->digest_size);
+        this->root_ready = true;
+        return true;
+    }
+
+    bool finish_pending() {
+        if (this->root_ready) {
+            return true;
+        }
+        u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+        for (usize level = 0; level < this->levels; ++level) {
+            if (!this->filled[level]) {
+                continue;
+            }
+            if (!this->store_block(level, this->level_blocks[level])) {
+                return false;
+            }
+            if (!this->hash_block(this->level_blocks[level], digest)) {
+                return false;
+            }
+            memset(this->level_blocks[level], 0, this->block_size);
+            this->filled[level] = 0;
+            if (level + 1 == this->levels) {
+                memcpy(this->root_hash, digest, this->digest_size);
+                this->root_ready = true;
+            } else {
+                if (this->filled[level + 1] + this->digest_size > this->block_size) {
+                    return false;
+                }
+                memcpy(this->level_blocks[level + 1] + this->filled[level + 1], digest, this->digest_size);
+                this->filled[level + 1] += this->digest_size;
+            }
+        }
+        return this->root_ready;
+    }
+};
+
+bool compute_file_digest(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size, u8* out,
+                         u8* root_out, u8*& tree_out, u64& tree_size_out, bool& allocation_failed) {
+    tree_out = nullptr;
+    tree_size_out = 0;
+    allocation_failed = false;
+    MerkleLayout layout{};
+    if (!build_merkle_layout_for(inode.size, hash_algorithm, block_size, layout)) {
+        return false;
+    }
+    u8* tree = nullptr;
+    if (layout.tree_size) {
+        tree = new u8[layout.tree_size]();
+        if (!tree) {
+            allocation_failed = true;
+            return false;
+        }
+    }
+    MerkleBuilder builder;
+    if (!builder.allocate(layout, static_cast<u8>(hash_algorithm), salt, salt_size, tree)) {
+        delete[] tree;
+        allocation_failed = builder.out_of_memory;
+        return false;
+    }
+    if (inode.size) {
+        File reader{};
+        reader.inode = &inode;
+        reader.flags = MINIOS_FS_OPEN_RDONLY_MODE;
+        reader.fops = &MINIOS_FS_CACHE_FILE_OPS;
+        u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+        u64 offset = 0;
+        while (offset < inode.size) {
+            const auto remaining = inode.size - offset;
+            const auto chunk = remaining < layout.block_size ? remaining : layout.block_size;
+            memset(builder.data_block, 0, layout.block_size);
+            const auto got = read(&reader, builder.data_block, static_cast<usize>(chunk));
+            if (got != static_cast<isize>(chunk)) {
+                delete[] tree;
+                return false;
+            }
+            if (!builder.hash_block(builder.data_block, digest)) {
+                delete[] tree;
+                return false;
+            }
+            if (!layout.levels) {
+                memcpy(builder.root_hash, digest, layout.digest_size);
+                builder.root_ready = true;
+            } else if (!builder.append_hash(digest)) {
+                delete[] tree;
+                return false;
+            }
+            offset += chunk;
+        }
+    }
+    if (!builder.finish_pending()) {
+        delete[] tree;
+        return false;
+    }
+    if (!builder.root_ready) {
+        delete[] tree;
+        return false;
+    }
+    if (root_out) {
+        memcpy(root_out, builder.root_hash, layout.digest_size);
+    }
+    u8 descriptor[MINIOS_FS_VERITY_DESCRIPTOR_BYTES]{};
+    if (!encode_descriptor(descriptor, hash_algorithm, block_size, salt, salt_size, inode.size, builder.root_hash)) {
+        delete[] tree;
+        return false;
+    }
+    if (!hash_with_salt(static_cast<u8>(hash_algorithm), nullptr, 0, descriptor, sizeof(descriptor), out)) {
+        delete[] tree;
+        return false;
+    }
+    tree_out = tree;
+    tree_size_out = layout.tree_size;
     return true;
 }
 
@@ -459,50 +496,34 @@ i64 read_merkle_metadata(Inode& inode, u64 offset, u64 length, u64 buf_ptr) {
     if (offset >= layout.tree_size || !length) {
         return 0;
     }
+    if (inode.verity_tree_size != layout.tree_size || !inode.verity_tree) {
+        return MINIOS_FS_VERITY_ERR_EIO;
+    }
     const auto available = layout.tree_size - offset;
     const auto requested = length < available ? length : available;
     if (!buf_ptr) {
         return MINIOS_FS_VERITY_ERR_EFAULT;
     }
-    auto* const block = new u8[layout.block_size];
-    if (!block) {
-        return MINIOS_FS_VERITY_ERR_ENOMEM;
-    }
-    auto* const scratch = new u8[static_cast<usize>(layout.block_size) * layout.levels];
-    if (!scratch) {
-        delete[] block;
-        return MINIOS_FS_VERITY_ERR_ENOMEM;
-    }
     u64 done = 0;
     u64 tree_pos = 0;
+    const auto request_end = offset + requested;
     for (usize order = 0; order < layout.levels && done < requested; ++order) {
         const auto level = layout.levels - 1 - order;
-        for (u64 block_index = 0; block_index < layout.level_blocks[level] && done < requested; ++block_index) {
-            const u64 block_start = tree_pos;
-            const u64 block_end = block_start + layout.block_size;
-            tree_pos = block_end;
-            const u64 read_start = offset > block_start ? offset : block_start;
-            const u64 read_end = (offset + requested) < block_end ? (offset + requested) : block_end;
-            if (read_start >= read_end) {
-                continue;
-            }
-            if (!build_merkle_block(inode, layout, level, block_index, block, scratch)) {
-                delete[] scratch;
-                delete[] block;
-                return MINIOS_FS_VERITY_ERR_EIO;
-            }
-            const auto in_block = static_cast<usize>(read_start - block_start);
-            const auto chunk = static_cast<usize>(read_end - read_start);
-            if (!proc::syscall::copy_to_user(buf_ptr + done, block + in_block, chunk)) {
-                delete[] scratch;
-                delete[] block;
+        const auto level_base = merkle_level_offset(layout, level);
+        const auto level_size = layout.level_blocks[level] * layout.block_size;
+        const auto level_end = tree_pos + level_size;
+        const auto read_start = offset > tree_pos ? offset : tree_pos;
+        const auto read_end = request_end < level_end ? request_end : level_end;
+        if (read_start < read_end) {
+            const auto count = static_cast<usize>(read_end - read_start);
+            const auto source_offset = level_base + (read_start - tree_pos);
+            if (!proc::syscall::copy_to_user(buf_ptr + done, inode.verity_tree + source_offset, count)) {
                 return MINIOS_FS_VERITY_ERR_EFAULT;
             }
-            done += chunk;
+            done += count;
         }
+        tree_pos = level_end;
     }
-    delete[] scratch;
-    delete[] block;
     return static_cast<i64>(done);
 }
 
@@ -643,28 +664,135 @@ i64 enable_verity(File& file, u64 argument) {
             return MINIOS_FS_VERITY_ERR_EFAULT;
         }
     }
-    u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-    u8 root_hash[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
-    sync::IrqLockGuard mutation(inode->mutation_lock);
-    if (inode->verity_active) {
-        return MINIOS_FS_VERITY_ERR_EEXIST;
-    }
-    if (!compute_file_digest(*inode, arg.hash_algorithm, arg.block_size, salt, arg.salt_size, digest, root_hash)) {
-        return MINIOS_FS_VERITY_ERR_EINVAL;
-    }
-    inode->verity_algorithm = static_cast<u8>(arg.hash_algorithm);
-    inode->verity_digest_size = static_cast<u8>(digest_size);
-    memcpy(inode->verity_digest, digest, digest_size);
-    memcpy(inode->verity_root_hash, root_hash, digest_size);
-    inode->verity_salt_size = static_cast<u8>(arg.salt_size);
-    if (arg.salt_size) {
-        memcpy(inode->verity_salt, salt, arg.salt_size);
-    }
-    inode->verity_block_size = arg.block_size;
-    inode->verity_active = true;
-    return 0;
+    return enable_inode_verity(*inode, arg.hash_algorithm, arg.block_size, salt, arg.salt_size);
 }
 }  // namespace
+
+i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size) {
+    if (!inode.verity_capable || inode.type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_FS_VERITY_ERR_ENOTTY;
+    }
+    usize digest_size = 0;
+    if (!valid_algorithm(hash_algorithm, digest_size)) {
+        return MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    if (!valid_block_size(block_size)) {
+        return MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    if (block_size < digest_size * 2) {
+        return MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    if (salt_size > MINIOS_FS_VERITY_SALT_MAX_BYTES) {
+        return MINIOS_FS_VERITY_ERR_EMSGSIZE;
+    }
+    if (salt_size && !salt) {
+        return MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    sync::IrqLockGuard mutation(inode.mutation_lock);
+    if (inode.verity_active) {
+        return MINIOS_FS_VERITY_ERR_EEXIST;
+    }
+    u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    u8 root_hash[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    u8* tree = nullptr;
+    u64 tree_size = 0;
+    bool allocation_failed = false;
+    const auto computed = compute_file_digest(inode, hash_algorithm, block_size, salt, salt_size, digest, root_hash,
+                                              tree, tree_size, allocation_failed);
+    if (!computed) {
+        return allocation_failed ? MINIOS_FS_VERITY_ERR_ENOMEM : MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    {
+        sync::IrqLockGuard io(inode.io_lock);
+        delete[] inode.verity_tree;
+        inode.verity_tree = tree;
+        inode.verity_tree_size = tree_size;
+        inode.verity_algorithm = static_cast<u8>(hash_algorithm);
+        inode.verity_digest_size = static_cast<u8>(digest_size);
+        memcpy(inode.verity_digest, digest, digest_size);
+        memcpy(inode.verity_root_hash, root_hash, digest_size);
+        inode.verity_salt_size = static_cast<u8>(salt_size);
+        memset(inode.verity_salt, 0, sizeof(inode.verity_salt));
+        if (salt_size) {
+            memcpy(inode.verity_salt, salt, salt_size);
+        }
+        inode.verity_block_size = block_size;
+        inode.verity_active = true;
+    }
+    return 0;
+}
+
+bool verify_inode_verity_page(const Inode& inode, u64 page_index, const u8* page_data) {
+    if (!inode.verity_active) {
+        return true;
+    }
+    if (!page_data) {
+        return false;
+    }
+    MerkleLayout layout{};
+    if (!build_merkle_layout(inode, layout)) {
+        return false;
+    }
+    if (layout.tree_size != inode.verity_tree_size) {
+        return false;
+    }
+    if (layout.tree_size && !inode.verity_tree) {
+        return false;
+    }
+    const u64 page_start = page_index * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    if (page_start >= inode.size) {
+        return true;
+    }
+    const auto page_limit = page_start + mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto page_end = page_limit < inode.size ? page_limit : inode.size;
+    if (layout.data_blocks == 0 || mm::MINIOS_MM_PAGE_SIZE_BYTES % layout.block_size != 0) {
+        return false;
+    }
+    const u64 first_block = page_start / layout.block_size;
+    const u64 last_block = (page_end - 1) / layout.block_size;
+    if (last_block >= layout.data_blocks) {
+        return false;
+    }
+    u8 computed[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    for (u64 block = first_block;; ++block) {
+        const u64 block_start = block * layout.block_size;
+        const auto block_offset = static_cast<usize>(block_start - page_start);
+        usize valid = static_cast<usize>(inode.size - block_start);
+        if (valid > layout.block_size) {
+            valid = layout.block_size;
+        }
+        if (!hash_with_salt_padded(inode.verity_algorithm, inode.verity_salt, inode.verity_salt_size,
+                                   page_data + block_offset, valid, layout.block_size, computed)) {
+            return false;
+        }
+        const u8* expected = nullptr;
+        if (!layout.levels) {
+            if (block != 0) {
+                return false;
+            }
+            expected = inode.verity_root_hash;
+        } else {
+            const u64 parent_block = block / layout.hashes_per_block;
+            const auto slot = static_cast<usize>(block % layout.hashes_per_block);
+            if (parent_block >= layout.level_blocks[0]) {
+                return false;
+            }
+            const u64 hash_offset =
+                merkle_level_offset(layout, 0) + parent_block * layout.block_size + slot * layout.digest_size;
+            if (hash_offset + layout.digest_size > layout.tree_size) {
+                return false;
+            }
+            expected = inode.verity_tree + hash_offset;
+        }
+        if (memcmp(computed, expected, layout.digest_size) != 0) {
+            return false;
+        }
+        if (block == last_block) {
+            break;
+        }
+    }
+    return true;
+}
 
 bool get_inode_verity_digest(const Inode& inode, InodeVerityDigest& out) {
     if (!inode.verity_active) {

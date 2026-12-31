@@ -2459,7 +2459,7 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     if (d && d->owner_sb) {
         const auto version = d->namespace_version.load();
         const auto present = d->inode.load() != nullptr;
-        if (version == d->owner_sb->lookup_version()) {
+        if (!d->owner_sb->lookup_revalidate && version == d->owner_sb->lookup_version()) {
             if (!allow_negative && !present) {
                 return nullptr;
             }
@@ -2475,7 +2475,14 @@ DentryRef lookup_child(Dentry* parent, const char* name, bool allow_negative, Fi
     // Recheck the bucket after taking the lock, even on a previous miss.
     d = dcache_lookup_ref(parent, name);
     const auto version = dir->sb ? dir->sb->lookup_version() : 0;
-    if (!d || d->namespace_version.load() != version) {
+    bool refresh = !d;
+    if (!refresh) {
+        refresh = d->namespace_version.load() != version;
+    }
+    if (!refresh && dir->sb) {
+        refresh = dir->sb->lookup_revalidate;
+    }
+    if (refresh) {
         if (!dir->iops || !dir->iops->lookup) {
             return nullptr;
         }

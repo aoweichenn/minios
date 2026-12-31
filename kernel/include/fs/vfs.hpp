@@ -249,8 +249,9 @@ struct Superblock {
     char fs_type[24]{};
     // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
     proc::userns::UserNamespace* user_ns = nullptr;
-    bool private_mount = false;  // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
-    bool mount_release = false;  // 最后一个挂载引用消失时回收独立挂载的文件树。
+    bool private_mount = false;      // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
+    bool mount_release = false;      // 最后一个挂载引用消失时回收独立挂载的文件树。
+    bool lookup_revalidate = false;  // 动态视图（如 procfs）每次路径解析都重新查询 inode。
     lib::Atomic<u32> mount_refs{0};
     u64 mount_flags = 0;
     lib::Atomic<u32> active_users{0};  // 打开文件、映射与路径查找持有的外部 inode 引用。

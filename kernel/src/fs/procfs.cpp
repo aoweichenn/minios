@@ -84,7 +84,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYS_SECCOMP_DIR_KIND = 56,
     MINIOS_FS_PROCFS_SECCOMP_ACTIONS_AVAIL_KIND = 57,
     MINIOS_FS_PROCFS_SECCOMP_ACTIONS_LOGGED_KIND = 58,
-    MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND = 59
+    MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND = 59,
+    MINIOS_FS_PROCFS_TASK_DIR_KIND = 60
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -1366,6 +1367,7 @@ extern const InodeOps MINIOS_FS_PROCFS_NS_TIME_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS;
+extern const InodeOps MINIOS_FS_PROCFS_TASK_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_PID_LINK_INODE_OPS;
 
@@ -1409,6 +1411,11 @@ Inode* make_proc_dir(Superblock* sb, u64 ino_num, ProcEntryKind kind, const Inod
 Inode* make_proc_pid_dir(Superblock* sb, u64 ino_num, u32 pid) {
     return make_proc_dir(sb, ino_num, ProcEntryKind::MINIOS_FS_PROCFS_PID_DIR_KIND, &MINIOS_FS_PROCFS_PID_DIR_INODE_OPS,
                          pid);
+}
+
+Inode* make_proc_task_dir(Superblock* sb, u64 ino_num, u32 pid) {
+    return make_proc_dir(sb, ino_num, ProcEntryKind::MINIOS_FS_PROCFS_TASK_DIR_KIND,
+                         &MINIOS_FS_PROCFS_TASK_DIR_INODE_OPS, pid);
 }
 
 Inode* make_proc_fd_dir(Superblock* sb, u64 ino_num, u32 pid) {
@@ -1844,6 +1851,9 @@ bool pid_subdirectory(const char* name) {
     if (strcmp(name, "fdinfo") == 0) {
         return true;
     }
+    if (strcmp(name, "task") == 0) {
+        return true;
+    }
     return strcmp(name, "ns") == 0;
 }
 
@@ -1912,6 +1922,12 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         }
         return {
             make_proc_pid_link(dir->sb, g_proc_next_ino.fetch_add(1), ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND, pid)};
+    } else if (strcmp(name, "task") == 0) {
+        const auto pid = proc_key_pid(dir);
+        if (pid != 0 && !status_task_exists(pid)) {
+            return {};
+        }
+        return {make_proc_task_dir(dir->sb, g_proc_next_ino.fetch_add(1), pid)};
     } else if (pid_subdirectory(name)) {
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
@@ -1962,7 +1978,8 @@ isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
                                  "timens_offsets",
                                  "cgroup",
                                  "mounts",
-                                 "mountinfo"};
+                                 "mountinfo",
+                                 "task"};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;
@@ -2191,6 +2208,96 @@ isize proc_fdinfo_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usiz
 const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS = {
     .lookup = proc_fdinfo_lookup,
     .readdir = proc_fdinfo_readdir,
+};
+
+LookupResult proc_task_lookup(Inode* dir, const char* name, Inode*) {
+    u32 tid = 0;
+    if (!parse_pid(name, tid) || !tid) {
+        return {};
+    }
+    auto* const owner = resolve_visible_task(proc_key_pid(dir));
+    if (!owner || !owner->process) {
+        return {};
+    }
+    auto* const target = resolve_visible_task(tid);
+    if (!target || !target->process) {
+        return {};
+    }
+    if (target->process != owner->process) {
+        return {};
+    }
+    return {make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), tid)};
+}
+
+struct ProcTaskList {
+    u32 tids[MINIOS_FS_PROCFS_FD_ENTRY_LIMIT]{};
+    usize count = 0;
+    const proc::PidNamespace* pid_ns = nullptr;
+    const sched::Process* process = nullptr;
+};
+
+void collect_proc_task(sched::Task* task, void* raw) {
+    auto& list = *static_cast<ProcTaskList*>(raw);
+    if (!task || !task->process) {
+        return;
+    }
+    if (task->process != list.process) {
+        return;
+    }
+    if (task->reap_ready) {
+        return;
+    }
+    const auto tid = proc::container::pid_in_namespace(*task, list.pid_ns);
+    if (!tid) {
+        return;
+    }
+    if (list.count >= MINIOS_FS_PROCFS_FD_ENTRY_LIMIT) {
+        return;
+    }
+    list.tids[list.count++] = tid;
+}
+
+isize proc_task_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+    if (!max_entries) {
+        return 0;
+    }
+    auto* const owner = resolve_visible_task(proc_key_pid(dir));
+    if (!owner || !owner->process) {
+        return 0;
+    }
+    const auto* const viewer = sched::current();
+    ProcTaskList tasks{};
+    tasks.pid_ns = viewer ? viewer->pid_ns : nullptr;
+    tasks.process = owner->process;
+    sched::for_each_task(collect_proc_task, &tasks);
+    for (usize i = 1; i < tasks.count; ++i) {
+        const auto value = tasks.tids[i];
+        usize j = i;
+        while (j > 0 && tasks.tids[j - 1] > value) {
+            tasks.tids[j] = tasks.tids[j - 1];
+            --j;
+        }
+        tasks.tids[j] = value;
+    }
+    if (skip >= tasks.count) {
+        return 0;
+    }
+    const auto available = tasks.count - skip;
+    const auto n = max_entries < available ? max_entries : available;
+    for (usize i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        const auto tid = tasks.tids[skip + i];
+        (void)format_pid_name(out[i].name, tid);
+        out[i].ino = 7000 + tid;
+        out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+        out[i].size = 0;
+    }
+    return static_cast<isize>(n);
+}
+
+const InodeOps MINIOS_FS_PROCFS_TASK_DIR_INODE_OPS = {
+    .lookup = proc_task_lookup,
+    .readdir = proc_task_readdir,
 };
 
 LookupResult proc_ns_lookup(Inode* dir, const char* name, Inode*) {
@@ -2601,6 +2708,7 @@ Superblock* create_procfs() {
         return nullptr;
     }
     memcpy(sb->fs_type, "procfs", sizeof("procfs"));
+    sb->lookup_revalidate = true;
     lib::ScopedOwner<Inode> meminfo(make_proc_file(sb.get(), 100, ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND));
     if (!meminfo) {
         return nullptr;

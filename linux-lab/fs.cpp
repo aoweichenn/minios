@@ -2415,6 +2415,21 @@ bool format_pid_fd_subpath(char* out, size_t capacity, uint32_t pid, const char*
     return true;
 }
 
+bool format_pid_task_subpath(char* out, size_t capacity, uint32_t pid, uint32_t tid, const char* suffix) {
+    char base[128]{};
+    if (!format_pid_fd_subpath(base, sizeof(base), pid, "/task/", tid)) {
+        return false;
+    }
+    const auto base_length = strlen(base);
+    const auto suffix_length = strlen(suffix);
+    if (base_length + suffix_length + 1 > capacity) {
+        return false;
+    }
+    memcpy(out, base, base_length);
+    memcpy(out + base_length, suffix, suffix_length + 1);
+    return true;
+}
+
 bool format_pid_status_path(char* out, size_t capacity, uint32_t pid) {
     return format_pid_subpath(out, capacity, pid, "/status");
 }
@@ -5141,6 +5156,207 @@ bool locks_text_has(const char* text, uint64_t expected_pid, uint64_t expected_i
     return false;
 }
 
+struct LabProcTaskContext {
+    int32_t release_fd;
+    volatile int32_t tid;
+};
+
+void* lab_proc_task_worker(void* raw) {
+    auto* const context = static_cast<LabProcTaskContext*>(raw);
+    context->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    char byte = 0;
+    ssize_t result = 0;
+    do {
+        result = read(context->release_fd, &byte, 1);
+    } while (result < 0 && errno == EINTR);
+    return nullptr;
+}
+
+int32_t procinfo_task_directory_checks() {
+    if (!directory_has_entry("/proc/self", "task")) {
+        return 1;
+    }
+    int32_t ready[2]{};
+    int32_t release[2]{};
+    if (pipe(ready) != 0 || pipe(release) != 0) {
+        return 2;
+    }
+    LabProcTaskContext context{release[0], 0};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_proc_task_worker, &context) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        close(release[1]);
+        return 3;
+    }
+    constexpr uint32_t MINIOS_LAB_FS_PROC_TASK_WAIT_LIMIT = 1000000U;
+    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PROC_TASK_WAIT_LIMIT && context.tid == 0; ++attempt) {
+        sched_yield();
+    }
+    const auto tid = static_cast<uint32_t>(context.tid);
+    if (!tid) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 4;
+    }
+    const auto pid = static_cast<uint32_t>(getpid());
+    char pid_name[16]{};
+    char tid_name[16]{};
+    if (!format_decimal(pid_name, sizeof(pid_name), pid) || !format_decimal(tid_name, sizeof(tid_name), tid)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 5;
+    }
+    if (!directory_has_entry("/proc/self/task", pid_name) || !directory_has_entry("/proc/self/task", tid_name)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 6;
+    }
+    char status_path[128]{};
+    char status_text[512]{};
+    size_t status_length = 0;
+    if (!format_pid_task_subpath(status_path, sizeof(status_path), pid, tid, "/status")) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 7;
+    }
+    if (!read_status_text(status_path, status_text, sizeof(status_text), status_length)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 8;
+    }
+    char pid_value[32]{};
+    char tgid_value[32]{};
+    uint64_t parsed_pid[1]{};
+    uint64_t parsed_tgid[1]{};
+    if (!status_line(status_text, "Pid:", pid_value, sizeof(pid_value)) ||
+        !status_line(status_text, "Tgid:", tgid_value, sizeof(tgid_value))) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 9;
+    }
+    if (!parse_leading_numbers(pid_value, parsed_pid, 1) || !parse_leading_numbers(tgid_value, parsed_tgid, 1)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 10;
+    }
+    if (parsed_pid[0] != tid || parsed_tgid[0] != pid) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 11;
+    }
+    if (!format_pid_task_subpath(status_path, sizeof(status_path), pid, pid, "/status")) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 12;
+    }
+    if (!read_status_text(status_path, status_text, sizeof(status_text), status_length)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 13;
+    }
+    if (!status_line(status_text, "Pid:", pid_value, sizeof(pid_value)) ||
+        !status_line(status_text, "Tgid:", tgid_value, sizeof(tgid_value))) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 14;
+    }
+    if (!parse_leading_numbers(pid_value, parsed_pid, 1) || !parse_leading_numbers(tgid_value, parsed_tgid, 1)) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 15;
+    }
+    if (parsed_pid[0] != pid || parsed_tgid[0] != pid) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 16;
+    }
+    if (!format_pid_task_subpath(status_path, sizeof(status_path), pid, 4294967295U, "/status")) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 17;
+    }
+    errno = 0;
+    if (open(status_path, O_RDONLY) != -1 || errno != ENOENT) {
+        close(release[1]);
+        (void)pthread_join(worker, nullptr);
+        close(ready[0]);
+        close(ready[1]);
+        close(release[0]);
+        return 18;
+    }
+    const char release_byte = 1;
+    (void)write(release[1], &release_byte, 1);
+    close(release[1]);
+    (void)pthread_join(worker, nullptr);
+    close(ready[0]);
+    close(ready[1]);
+    close(release[0]);
+    if (!format_pid_task_subpath(status_path, sizeof(status_path), pid, tid, "/status")) {
+        return 19;
+    }
+    bool removed = false;
+    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PROC_TASK_WAIT_LIMIT; ++attempt) {
+        const auto fd = open(status_path, O_RDONLY);
+        if (fd < 0) {
+            if (errno == ENOENT) {
+                removed = true;
+                break;
+            }
+            return 20;
+        }
+        close(fd);
+        sched_yield();
+    }
+    if (!removed) {
+        return 21;
+    }
+    return 0;
+}
+
 int32_t procinfo_extra_views() {
     if (!directory_has_entry("/proc/self", "auxv")) {
         return 1;
@@ -5318,6 +5534,10 @@ int32_t procinfo_extra_views() {
     }
     close(lock_fd);
     unlink(MINIOS_LAB_FS_PROC_LOCK_PATH);
+    const auto task_directory_result = procinfo_task_directory_checks();
+    if (task_directory_result) {
+        return 100 + task_directory_result;
+    }
     return 0;
 }
 

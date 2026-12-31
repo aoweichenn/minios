@@ -32,6 +32,9 @@ bool Cgroup::charge_kernel(u64 bytes) {
     }
     this->kernel_bytes = next;
     this->memory_current_pages += pages;
+    if (this->memory_current_pages > this->memory_peak_pages) {
+        this->memory_peak_pages = this->memory_current_pages;
+    }
     this->refs.fetch_add(1);
     return true;
 }
@@ -55,6 +58,9 @@ bool Cgroup::try_charge_memory(u64 pages) {
         return false;
     }
     this->memory_current_pages += pages;
+    if (this->memory_current_pages > this->memory_peak_pages) {
+        this->memory_peak_pages = this->memory_current_pages;
+    }
     return true;
 }
 
@@ -71,6 +77,8 @@ bool Cgroup::account_cpu(u64 ticks) {
     sync::IrqLockGuard g(this->lock);
     const auto remaining = UINT64_MAX - this->cpu_used_ticks;
     this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
+    const auto total_remaining = UINT64_MAX - this->cpu_total_ticks;
+    this->cpu_total_ticks += ticks < total_remaining ? ticks : total_remaining;
     if (this->cpu_quota_ticks > 0 && this->cpu_used_ticks >= this->cpu_quota_ticks) {
         ++this->cpu_throttles;
         return false;  // Throttled!
@@ -84,8 +92,12 @@ u64 Cgroup::charge_tick(u64 now) {
     if (elapsed >= this->cpu_period_ticks) {
         this->period_start = now;
         this->cpu_used_ticks = 0;
+        ++this->cpu_periods;
     }
     ++this->cpu_used_ticks;
+    if (this->cpu_total_ticks != UINT64_MAX) {
+        ++this->cpu_total_ticks;
+    }
     if (!this->cpu_quota_ticks || this->cpu_used_ticks < this->cpu_quota_ticks) {
         return 0;
     }
@@ -161,8 +173,11 @@ void init() {
     g_root_pid_ns.task_count.store(0);
     sync::IrqLockGuard root(g_root_cgroup.lock);
     g_root_cgroup.memory_current_pages = 0;
+    g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_oom_rejects = 0;
     g_root_cgroup.cpu_used_ticks = 0;
+    g_root_cgroup.cpu_total_ticks = 0;
+    g_root_cgroup.cpu_periods = 0;
     g_root_cgroup.cpu_throttles = 0;
     g_root_cgroup.period_start = 0;
     g_root_cgroup.nr_tasks = 0;
@@ -851,6 +866,66 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
 }
 }  // namespace
 
+u32 cgroup_available_controllers(const Cgroup* group) {
+    if (!group) {
+        return 0;
+    }
+    if (group == &g_root_cgroup || !group->parent) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+    }
+    sync::IrqLockGuard guard(group->parent->lock);
+    return group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+}
+
+i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EINVAL_CODE = -22;
+    if (!group) {
+        return MINIOS_PROC_CONTAINER_CGROUP_EINVAL_CODE;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    const bool root = group == &g_root_cgroup || !group->parent;
+    u32 current = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        current = group->subtree_controls;
+    }
+    const auto to_enable = enable & ~current;
+    const auto to_disable = disable & current;
+    if (!to_enable && !to_disable) {
+        return 0;
+    }
+    auto available = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+    if (!root) {
+        sync::IrqLockGuard parent_guard(group->parent->lock);
+        available = group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+    }
+    if ((to_enable & ~available) != 0) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE;
+    }
+    if ((to_enable & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) != 0 && !root) {
+        sync::IrqLockGuard guard(group->lock);
+        if (group->nr_tasks != 0) {
+            return MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE;
+        }
+    }
+    if (to_disable) {
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto* const child = lib::container_of(link, &Cgroup::child_link);
+            sync::IrqLockGuard guard(child->lock);
+            if ((child->subtree_controls & to_disable) != 0) {
+                return MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE;
+            }
+        }
+    }
+    {
+        sync::IrqLockGuard guard(group->lock);
+        group->subtree_controls = (current | to_enable) & ~to_disable;
+    }
+    return 0;
+}
+
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
     const auto* const resolved_name = name ? name : "cg";
     if (!valid_cgroup_name(resolved_name)) {
@@ -1517,18 +1592,27 @@ void assign_task_cgroup(sched::Task& task, Cgroup* target) {
     }
 }
 
-bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
+i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
     if (!pid || !is_valid_cgroup_move_target(target)) {
-        return false;
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
+    }
+    if (target != &g_root_cgroup) {
+        sync::IrqLockGuard guard(target->lock);
+        if ((target->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) != 0) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
+        }
     }
     CgroupMoveSearch search{&caller, pid, nullptr, nullptr};
     sched::for_each_task(find_cgroup_move_task, &search);
     if (!search.anchor) {
-        return false;
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
     }
     CgroupMoveApply apply{search.anchor, search.process, target, threads_only, false};
     sched::for_each_task(apply_cgroup_move, &apply);
-    return apply.moved;
+    return apply.moved ? 0 : MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
 }
 
 usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity) {

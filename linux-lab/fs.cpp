@@ -12791,6 +12791,21 @@ constexpr char MINIOS_LAB_FS_CGROUP_MOUNT[] = "/tmp/abi/cgroup-mount";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_MOUNT[] = "/tmp/abi/cgroup-ns-mount";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PROCS[] = "/tmp/abi/cgroup-mount/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_CONTROLLERS[] = "/tmp/abi/cgroup-mount/cgroup.controllers";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-mount/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_ROOT_CONTROLLERS[] = "/tmp/abi/cgroup-mount/parent/cgroup.controllers";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL[] =
+    "/tmp/abi/cgroup-mount/parent/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CONTROLLERS[] = "/tmp/abi/cgroup-mount/parent/child/cgroup.controllers";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/parent/child/memory.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount/parent/child/memory.events";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount/parent/child/memory.peak";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT[] = "/tmp/abi/cgroup-mount/parent/child/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_BUSY[] = "/tmp/abi/cgroup-mount/busy";
+constexpr char MINIOS_LAB_FS_CGROUP_BUSY_PROCS[] = "/tmp/abi/cgroup-mount/busy/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_BUSY_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-mount/busy/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_OUTSIDE_PROCS[] = "/tmp/abi/cgroup-mount/outside/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_OUTSIDE_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-mount/outside/cgroup.subtree_control";
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT[] = "/tmp/abi/cgroup-mount/parent";
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT_PROCS[] = "/tmp/abi/cgroup-mount/parent/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD[] = "/tmp/abi/cgroup-mount/parent/child";
@@ -18872,6 +18887,37 @@ bool cgroup_procs_has_pid(const char* path, uint32_t pid) {
     return false;
 }
 
+bool cgroup_file_contains(const char* path, const char* token) {
+    char text[512]{};
+    size_t length = 0;
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    return strstr(text, token) != nullptr;
+}
+
+bool write_pid_to_cgroup_file_errno(const char* path, uint32_t pid, int wanted_errno) {
+    char buffer[32]{};
+    char digits[16]{};
+    size_t count = 0;
+    uint32_t value = pid;
+    if (!value) {
+        digits[count++] = '0';
+    } else {
+        while (value && count < sizeof(digits)) {
+            digits[count++] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        }
+    }
+    size_t used = 0;
+    while (count > 0) {
+        buffer[used++] = digits[--count];
+    }
+    buffer[used++] = '\n';
+    buffer[used] = '\0';
+    return write_text_to_path_errno(path, buffer, wanted_errno);
+}
+
 bool write_pid_to_cgroup_file(const char* path, uint32_t pid) {
     char buffer[32]{};
     char digits[16]{};
@@ -18913,6 +18959,18 @@ int32_t cgroup_mount_child() {
     if (strstr(controllers, "cpu") == nullptr) {
         return 5;
     }
+    if (strstr(controllers, "memory") == nullptr) {
+        return 5;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "+cpu +memory\n")) {
+        return 60;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "cpu")) {
+        return 61;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "memory")) {
+        return 61;
+    }
     if (!cgroup_path_is_root()) {
         return 6;
     }
@@ -18928,8 +18986,79 @@ int32_t cgroup_mount_child() {
     if (mkdir(MINIOS_LAB_FS_CGROUP_OUTSIDE, 0755) != 0) {
         return 10;
     }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_BUSY, 0755) != 0) {
+        return 62;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_CONTROLLERS, "cpu")) {
+        return 63;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_CONTROLLERS, "memory")) {
+        return 63;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+cpu +memory\n")) {
+        return 64;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CONTROLLERS, "cpu")) {
+        return 65;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CONTROLLERS, "memory")) {
+        return 65;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "max")) {
+        return 66;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX, "max")) {
+        return 66;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS, "low 0")) {
+        return 67;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS, "oom_kill 0")) {
+        return 67;
+    }
+    char peak_text[64]{};
+    size_t peak_length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK, peak_text, sizeof(peak_text), peak_length)) {
+        return 68;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT, "usage_usec ")) {
+        return 69;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT, "nr_throttled ")) {
+        return 69;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "-cpu\n", EBUSY)) {
+        return 70;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+bogus\n", EINVAL)) {
+        return 71;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_BUSY_PROCS, static_cast<uint32_t>(getpid()))) {
+        return 72;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_BUSY_SUBTREE_CONTROL, "+memory\n", EBUSY)) {
+        return 75;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_BUSY_SUBTREE_CONTROL, "+cpu\n")) {
+        return 73;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_BUSY_SUBTREE_CONTROL, "-cpu\n")) {
+        return 76;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_OUTSIDE_SUBTREE_CONTROL, "+memory\n")) {
+        return 77;
+    }
+    if (!write_pid_to_cgroup_file_errno(MINIOS_LAB_FS_CGROUP_OUTSIDE_PROCS, static_cast<uint32_t>(getpid()), EBUSY)) {
+        return 78;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_OUTSIDE_SUBTREE_CONTROL, "-memory\n")) {
+        return 79;
+    }
     if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, static_cast<uint32_t>(getpid()))) {
         return 11;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_BUSY) != 0) {
+        return 74;
     }
     if (!cgroup_path_is_group("parent/child")) {
         return 12;

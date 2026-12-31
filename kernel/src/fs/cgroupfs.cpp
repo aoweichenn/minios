@@ -23,14 +23,14 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPU_MAX_KIND = 6,
     MINIOS_FS_CGROUPFS_TYPE_KIND = 7,
     MINIOS_FS_CGROUPFS_EVENTS_KIND = 8,
+    MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND = 9,
+    MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND = 10,
+    MINIOS_FS_CGROUPFS_CPU_STAT_KIND = 11,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
 constexpr usize MINIOS_FS_CGROUPFS_PID_LIMIT = 128;
 constexpr usize MINIOS_FS_CGROUPFS_CPU_TICK_US = 10000;
-constexpr u32 MINIOS_FS_CGROUPFS_SUBTREE_CPU_BIT = 1U << 0;
-constexpr u32 MINIOS_FS_CGROUPFS_SUBTREE_MEMORY_BIT = 1U << 1;
-constexpr i64 MINIOS_FS_CGROUPFS_ESRCH_CODE = -3;
 constexpr u64 MINIOS_FS_CGROUPFS_BYTES_PER_PAGE = 4096;
 
 lib::Atomic<u64> g_cgroupfs_next_ino{1};
@@ -128,7 +128,47 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND;
         return true;
     }
+    if (strcmp(name, "memory.events") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND;
+        return true;
+    }
+    if (strcmp(name, "memory.peak") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.stat") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND;
+        return true;
+    }
     return false;
+}
+
+bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
+    switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+            return true;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
+            return true;
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
+bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
+    u32 bit = 0;
+    if (!cgroup_kind_controller_bit(kind, bit)) {
+        return true;
+    }
+    return (proc::container::cgroup_available_controllers(group) & bit) != 0;
 }
 
 bool cgroup_file_is_writable(CgroupFileKind kind) {
@@ -196,11 +236,11 @@ void render_subtree_control(proc::Cgroup* group, CgroupOutput& out) {
         controls = group->subtree_controls;
     }
     bool any = false;
-    if (controls & MINIOS_FS_CGROUPFS_SUBTREE_CPU_BIT) {
+    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
         out.append_text("cpu");
         any = true;
     }
-    if (controls & MINIOS_FS_CGROUPFS_SUBTREE_MEMORY_BIT) {
+    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT) {
         if (any) {
             out.append_text(" ");
         }
@@ -208,6 +248,68 @@ void render_subtree_control(proc::Cgroup* group, CgroupOutput& out) {
         any = true;
     }
     (void)any;
+    out.append_text("\n");
+}
+
+void render_controllers(proc::Cgroup* group, CgroupOutput& out) {
+    const auto available = proc::container::cgroup_available_controllers(group);
+    bool any = false;
+    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
+        out.append_text("cpu");
+        any = true;
+    }
+    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT) {
+        if (any) {
+            out.append_text(" ");
+        }
+        out.append_text("memory");
+    }
+    out.append_text("\n");
+}
+
+void render_memory_events(proc::Cgroup* group, CgroupOutput& out) {
+    u64 max_events = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        max_events = group->memory_oom_rejects;
+    }
+    out.append_text("low 0\nhigh 0\nmax ");
+    out.append_u64(max_events);
+    out.append_text("\noom 0\noom_kill 0\noom_group_kill 0\n");
+}
+
+void render_memory_peak(proc::Cgroup* group, CgroupOutput& out) {
+    u64 pages = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        pages = group->memory_peak_pages;
+    }
+    out.append_u64(pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    out.append_text("\n");
+}
+
+void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
+    u64 total_ticks = 0;
+    u64 periods = 0;
+    u64 throttles = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        total_ticks = group->cpu_total_ticks;
+        periods = group->cpu_periods;
+        throttles = group->cpu_throttles;
+    }
+    const auto usage_usec = total_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US;
+    const auto throttled_usec = throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US;
+    out.append_text("usage_usec ");
+    out.append_u64(usage_usec);
+    out.append_text("\nuser_usec ");
+    out.append_u64(usage_usec);
+    out.append_text("\nsystem_usec 0\nnr_periods ");
+    out.append_u64(periods);
+    out.append_text("\nnr_throttled ");
+    out.append_u64(throttles);
+    out.append_text("\nthrottled_usec ");
+    out.append_u64(throttled_usec);
     out.append_text("\n");
 }
 
@@ -268,7 +370,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CONTROLLERS_KIND: {
-            out.append_text("cpu memory\n");
+            render_controllers(group, out);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND: {
@@ -300,6 +402,18 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             out.append_text("populated ");
             out.append_u64(tasks ? 1ULL : 0ULL);
             out.append_text("\nfrozen 0\n");
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND: {
+            render_memory_events(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND: {
+            render_memory_peak(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND: {
+            render_cpu_stat(group, out);
             break;
         }
         default: {
@@ -406,6 +520,9 @@ LookupResult cgroupfs_lookup(Inode* dir, const char* name, Inode* cached) {
     }
     CgroupFileKind kind{};
     if (cgroup_file_kind_from_name(name, kind)) {
+        if (!cgroup_kind_available(dir_data->group, kind)) {
+            return {};
+        }
         if (cached) {
             if (cached->sb == dir->sb) {
                 if (cached->iops == &MINIOS_FS_CGROUPFS_FILE_INODE_OPS) {
@@ -534,12 +651,16 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     if (!limit) {
         return 0;
     }
-    const char* const names[] = {
-        "cgroup.procs",   "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control", "memory.max",
-        "memory.current", "cpu.max",        "cgroup.type",        "cgroup.events"};
+    const char* const names[] = {"cgroup.procs", "cgroup.threads", "cgroup.controllers", "cgroup.subtree_control",
+                                 "memory.max",   "memory.current", "memory.events",      "memory.peak",
+                                 "cpu.max",      "cpu.stat",       "cgroup.type",        "cgroup.events"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
+        CgroupFileKind entry_kind{};
+        if (cgroup_file_kind_from_name(names[i], entry_kind) && !cgroup_kind_available(data->group, entry_kind)) {
+            continue;
+        }
         if (skip) {
             --skip;
             continue;
@@ -591,6 +712,9 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
     auto* const data = static_cast<CgroupFileData*>(file->inode->fs_priv);
     if (!data || !data->group) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!cgroup_kind_available(data->group, data->kind)) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
     }
     sync::IrqLockGuard guard(file->inode->io_lock);
     auto* snapshot = static_cast<CgroupSnapshot*>(file->priv);
@@ -685,9 +809,10 @@ bool parse_cgroup_pid(const char* text, usize length, u32& out) {
     return true;
 }
 
-bool parse_subtree_control(const char* text, usize length, u32& controls) {
+bool parse_subtree_control(const char* text, usize length, u32& enable, u32& disable) {
     usize position = 0;
-    u32 result = 0;
+    u32 enable_mask = 0;
+    u32 disable_mask = 0;
     for (;;) {
         if (!skip_cgroup_space(text, length, position)) {
             break;
@@ -707,19 +832,22 @@ bool parse_subtree_control(const char* text, usize length, u32& controls) {
         const auto token_length = position - start;
         u32 bit = 0;
         if (token_length == 3 && strncmp(text + start, "cpu", 3) == 0) {
-            bit = MINIOS_FS_CGROUPFS_SUBTREE_CPU_BIT;
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
         } else if (token_length == 6 && strncmp(text + start, "memory", 6) == 0) {
-            bit = MINIOS_FS_CGROUPFS_SUBTREE_MEMORY_BIT;
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
         } else {
             return false;
         }
         if (sign == '+') {
-            result |= bit;
+            enable_mask |= bit;
+            disable_mask &= ~bit;
         } else {
-            result &= ~bit;
+            disable_mask |= bit;
+            enable_mask &= ~bit;
         }
     }
-    controls = result;
+    enable = enable_mask;
+    disable = disable_mask;
     return true;
 }
 
@@ -814,6 +942,9 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!data || !data->group) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
+    if (!cgroup_kind_available(data->group, data->kind)) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
     if (!cgroup_file_is_writable(data->kind)) {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }
@@ -832,16 +963,20 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
             return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
         }
         const auto threads_only = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND;
-        if (!proc::container::cgroup_move_pid(*writer, data->group, pid, threads_only)) {
-            return static_cast<isize>(MINIOS_FS_CGROUPFS_ESRCH_CODE);
+        const auto moved = proc::container::cgroup_move_pid(*writer, data->group, pid, threads_only);
+        if (moved < 0) {
+            return static_cast<isize>(moved);
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND) {
-        u32 controls = 0;
-        if (!parse_subtree_control(text, length, controls)) {
+        u32 enable = 0;
+        u32 disable = 0;
+        if (!parse_subtree_control(text, length, enable, disable)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        sync::IrqLockGuard guard(data->group->lock);
-        data->group->subtree_controls = controls;
+        const auto changed = proc::container::cgroup_update_subtree_control(data->group, enable, disable);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         u64 pages = 0;
         if (!parse_memory_max(text, length, pages)) {

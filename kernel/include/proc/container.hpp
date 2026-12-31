@@ -49,6 +49,11 @@ constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_CHARS = 64;
 constexpr usize MINIOS_PROC_CONTAINER_UTS_NAME_BYTES = MINIOS_PROC_CONTAINER_UTS_NAME_CHARS + 1;
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_NAME_BYTES = 32;
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT = 16;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT = 1U << 0;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT = 1U << 1;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED =
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
@@ -112,12 +117,15 @@ struct Cgroup {
     sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
+    u64 memory_peak_pages = 0;
     u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
     u64 memory_oom_rejects = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
     u64 cpu_period_ticks = 100;
     u64 period_start = 0;
     u64 cpu_used_ticks = 0;
+    u64 cpu_total_ticks = 0;
+    u64 cpu_periods = 0;
     u64 cpu_throttles = 0;
     u32 nr_tasks = 0;
 
@@ -199,6 +207,8 @@ MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace
 void get_mnt_ns(MountNamespace* ns);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
 Cgroup* root_cgroup();
+u32 cgroup_available_controllers(const Cgroup* group);
+i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 // 各释放一个持有引用。最后一个引用撤销注册并释放对象。
 void destroy_cgroup(Cgroup* group);
@@ -259,7 +269,7 @@ usize visit_cgroup_children(const Cgroup* parent, usize skip, usize limit, Cgrou
 usize format_cgroup_relative_path(const Cgroup* root, const Cgroup* group, char* out, usize capacity);
 const lib::Atomic<u64>* cgroup_hierarchy_version();
 // 把当前任务 PID 命名空间内的 pid 移入 target；threads_only=false 移动整个进程。
-bool cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
+i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
 void assign_task_cgroup(sched::Task& task, Cgroup* target);
 
 }  // namespace container

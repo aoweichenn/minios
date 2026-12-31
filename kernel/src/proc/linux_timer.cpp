@@ -7,6 +7,7 @@
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_timer.hpp>
 #include <proc/syscall.hpp>
+#include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
@@ -29,6 +30,7 @@ constexpr i32 MINIOS_PROC_TIMER_NOTIFY_THREAD_ID = 4;
 constexpr i32 MINIOS_PROC_TIMER_SI_TIMER = -2;
 constexpr i32 MINIOS_PROC_TIMER_SIGNAL_ALARM = 14;
 constexpr u64 MINIOS_PROC_TIMER_ABSTIME_FLAG = 1;
+constexpr u64 MINIOS_PROC_TIMER_CANCEL_ON_SET_FLAG = 2;
 constexpr u64 MINIOS_PROC_TIMER_NONBLOCK_FLAG = 0x800;
 constexpr u64 MINIOS_PROC_TIMER_CLOEXEC_FLAG = 0x80000;
 constexpr u64 MINIOS_PROC_TIMER_NSEC_PER_SEC = 1'000'000'000ULL;
@@ -42,6 +44,8 @@ constexpr i64 MINIOS_PROC_TIMER_ERR_EAGAIN = -11;
 constexpr i64 MINIOS_PROC_TIMER_ERR_EFAULT = -14;
 constexpr i64 MINIOS_PROC_TIMER_ERR_EINVAL = -22;
 constexpr i64 MINIOS_PROC_TIMER_ERR_ENOMEM = -12;
+constexpr i64 MINIOS_PROC_TIMER_ERR_EPERM = -1;
+constexpr i64 MINIOS_PROC_TIMER_ERR_ECANCELED = -125;
 
 struct UserTimespec {
     i64 seconds;
@@ -79,6 +83,7 @@ struct PosixTimer {
     u64 cpu_deadline_ticks = 0;
     u64 cpu_interval_ticks = 0;
     u32 overrun = 0;
+    bool realtime_absolute = false;
 };
 
 struct TimerFd {
@@ -88,6 +93,10 @@ struct TimerFd {
     u64 deadline_base_ns = 0;
     u64 interval_ns = 0;
     u64 expirations = 0;
+    bool realtime_absolute = false;
+    bool cancel_on_set = false;
+    u64 cancel_generation = 0;
+    bool cancel_pending = false;
     sched::WaitQueueHead waiters{};
 
     TimerFd() { this->waiters.init("timerfd"); }
@@ -107,6 +116,17 @@ void ensure_timerfd_list() {
 
 bool clock_is_cpu(u32 clock_id) {
     return clock_id == MINIOS_PROC_TIMER_CLOCK_PROCESS_CPUTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_THREAD_CPUTIME;
+}
+
+bool clock_is_realtime(u32 clock_id) {
+    if (clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME_ALARM) {
+        return true;
+    }
+    return clock_id == MINIOS_PROC_TIMER_CLOCK_TAI;
+}
+
+bool clock_supports_cancel_on_set(u32 clock_id) {
+    return clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME_ALARM;
 }
 
 bool clock_valid_timer(u32 clock_id) {
@@ -158,7 +178,14 @@ i64 clock_offset_ns(sched::Task& task, u32 clock_id) {
     if (clock_is_boottime(clock_id)) {
         return proc::container::read_time_namespace_offsets(ns, true);
     }
+    if (clock_is_realtime(clock_id)) {
+        return proc::container::realtime_clock_offset_ns();
+    }
     return 0;
+}
+
+i64 negate_offset(i64 value) {
+    return value == INT64_MIN ? INT64_MAX : -value;
 }
 
 u64 add_saturating(u64 base, u64 add) {
@@ -334,6 +361,14 @@ void timerfd_read_complete(fs::File* file, void* buffer, usize count, isize& res
         u64 expirations = 0;
         {
             sync::IrqLockGuard guard(g_timer_lock);
+            if (tfd->cancel_pending) {
+                tfd->cancel_pending = false;
+                tfd->active = false;
+                tfd->deadline_base_ns = 0;
+                tfd->expirations = 0;
+                result = MINIOS_PROC_TIMER_ERR_ECANCELED;
+                return;
+            }
             advance_timerfd_locked(*tfd, now_base_ns());
             if (tfd->expirations) {
                 expirations = tfd->expirations;
@@ -358,6 +393,9 @@ void timerfd_read_complete(fs::File* file, void* buffer, usize count, isize& res
                 return true;
             }
             sync::IrqLockGuard guard(g_timer_lock);
+            if (tfd->cancel_pending) {
+                return true;
+            }
             (void)advance_timerfd_locked(*tfd, now_base_ns());
             return tfd->expirations != 0;
         });
@@ -379,6 +417,9 @@ u32 timerfd_poll(fs::File* file, sched::WaitQueueHead** out_wq) {
         *out_wq = &tfd->waiters;
     }
     sync::IrqLockGuard guard(g_timer_lock);
+    if (tfd->cancel_pending) {
+        return fs::MINIOS_FS_POLL_IN_MASK;
+    }
     const auto count = advance_timerfd_locked(*tfd, now_base_ns());
     if (count || tfd->expirations) {
         return fs::MINIOS_FS_POLL_IN_MASK;
@@ -481,7 +522,8 @@ bool resolve_timer_thread(sched::Task& caller, i32 tid, u32& global_pid) {
 }
 
 i64 timerfd_apply(sched::Task& task, TimerFd& tfd, u64 flags, const UserItimerspec& input, u64 old_address) {
-    if (flags & ~MINIOS_PROC_TIMER_ABSTIME_FLAG) {
+    const auto allowed_flags = MINIOS_PROC_TIMER_ABSTIME_FLAG | MINIOS_PROC_TIMER_CANCEL_ON_SET_FLAG;
+    if (flags & ~allowed_flags) {
         return MINIOS_PROC_TIMER_ERR_EINVAL;
     }
     u64 value_ns = 0;
@@ -502,15 +544,21 @@ i64 timerfd_apply(sched::Task& task, TimerFd& tfd, u64 flags, const UserItimersp
             ns_to_timespec(tfd.deadline_base_ns > now ? tfd.deadline_base_ns - now : 0, old_value);
             ns_to_timespec(tfd.interval_ns, old_interval);
         }
+        const auto absolute = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0;
+        tfd.realtime_absolute = absolute && clock_is_realtime(tfd.clock_id);
+        const auto cancel_requested = absolute && (flags & MINIOS_PROC_TIMER_CANCEL_ON_SET_FLAG) != 0 &&
+                                      clock_supports_cancel_on_set(tfd.clock_id);
+        tfd.cancel_on_set = cancel_requested && value_ns != 0;
+        tfd.cancel_generation = proc::container::realtime_clock_generation();
+        tfd.cancel_pending = false;
         if (!value_ns) {
             tfd.active = false;
             tfd.deadline_base_ns = 0;
             tfd.interval_ns = interval_ns;
             tfd.expirations = 0;
         } else {
-            tfd.deadline_base_ns = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0
-                                       ? user_to_base(task, tfd.clock_id, value_ns)
-                                       : add_saturating(now, value_ns);
+            tfd.deadline_base_ns =
+                absolute ? user_to_base(task, tfd.clock_id, value_ns) : add_saturating(now, value_ns);
             tfd.interval_ns = interval_ns;
             tfd.active = true;
             tfd.expirations = 0;
@@ -715,14 +763,15 @@ i64 timer_settime_call(sched::Task& task, u64 timer_id_arg, u64 flags, u64 new_v
                 ns_to_timespec(timer->deadline_base_ns > now ? timer->deadline_base_ns - now : 0, old_value_ts);
                 ns_to_timespec(timer->interval_ns, old_interval);
             }
+            const auto absolute = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0;
+            timer->realtime_absolute = absolute && clock_is_realtime(timer->clock_id);
             if (!value_ns) {
                 timer->active = false;
                 timer->deadline_base_ns = 0;
                 timer->interval_ns = interval_ns;
             } else {
-                timer->deadline_base_ns = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0
-                                              ? user_to_base(task, timer->clock_id, value_ns)
-                                              : add_saturating(now, value_ns);
+                timer->deadline_base_ns =
+                    absolute ? user_to_base(task, timer->clock_id, value_ns) : add_saturating(now, value_ns);
                 timer->interval_ns = interval_ns;
                 timer->active = true;
             }
@@ -874,6 +923,69 @@ i64 timerfd_gettime_call(sched::Task& task, u64 number, u64 current_value) {
     }
     if (!copy_itimerspec_to_user(current_value, interval, value)) {
         return MINIOS_PROC_TIMER_ERR_EFAULT;
+    }
+    return 0;
+}
+
+i64 clock_settime_call(sched::Task& task, u64 clock_id, u64 request) {
+    const auto clock = static_cast<u32>(clock_id);
+    if (clock != MINIOS_PROC_TIMER_CLOCK_REALTIME) {
+        return MINIOS_PROC_TIMER_ERR_EINVAL;
+    }
+    if (!task.process) {
+        return MINIOS_PROC_TIMER_ERR_EPERM;
+    }
+    const auto allowed = proc::userns::capable(*task.process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_TIME);
+    if (!allowed) {
+        return MINIOS_PROC_TIMER_ERR_EPERM;
+    }
+    if (!request) {
+        return MINIOS_PROC_TIMER_ERR_EFAULT;
+    }
+    UserTimespec input{};
+    if (!syscall::copy_from_user(&input, request, sizeof(input))) {
+        return MINIOS_PROC_TIMER_ERR_EFAULT;
+    }
+    u64 clock_ns = 0;
+    if (!timespec_to_ns(input, clock_ns)) {
+        return MINIOS_PROC_TIMER_ERR_EINVAL;
+    }
+    const auto old_offset = proc::container::realtime_clock_offset_ns();
+    proc::container::set_realtime_clock_ns(clock_ns);
+    const auto new_offset = proc::container::realtime_clock_offset_ns();
+    i64 delta = 0;
+    if (new_offset >= old_offset) {
+        const auto difference = static_cast<u64>(new_offset) - static_cast<u64>(old_offset);
+        delta = difference > static_cast<u64>(INT64_MAX) ? INT64_MAX : static_cast<i64>(difference);
+    } else {
+        const auto difference = static_cast<u64>(old_offset) - static_cast<u64>(new_offset);
+        delta = difference > static_cast<u64>(INT64_MAX) ? INT64_MIN : -static_cast<i64>(difference);
+    }
+    const auto deadline_shift = negate_offset(delta);
+    const auto generation = proc::container::realtime_clock_generation();
+    sync::IrqLockGuard guard(g_timer_lock);
+    if (g_timerfds_initialized) {
+        for (auto* link = g_timerfds.next; link != &g_timerfds; link = link->next) {
+            auto* const tfd = lib::container_of(link, &TimerFd::link);
+            if (tfd->active && tfd->realtime_absolute) {
+                tfd->deadline_base_ns =
+                    proc::container::time_namespace_apply_offset(tfd->deadline_base_ns, deadline_shift);
+            }
+            if (tfd->cancel_on_set && tfd->cancel_generation != generation) {
+                tfd->cancel_generation = generation;
+                tfd->cancel_pending = true;
+                tfd->waiters.wake_all(fs::MINIOS_FS_POLL_IN_MASK);
+            }
+        }
+    }
+    for (auto& timer : g_posix_timers) {
+        if (!timer.used || !timer.active) {
+            continue;
+        }
+        if (!timer.realtime_absolute || !clock_is_realtime(timer.clock_id)) {
+            continue;
+        }
+        timer.deadline_base_ns = proc::container::time_namespace_apply_offset(timer.deadline_base_ns, deadline_shift);
     }
     return 0;
 }

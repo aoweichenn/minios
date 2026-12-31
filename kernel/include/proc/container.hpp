@@ -219,6 +219,11 @@ void seal_time_namespace(TimeNamespace* ns);
 i64 read_time_namespace_offsets(TimeNamespace* ns, bool boottime);
 u64 time_namespace_base_ns();
 u64 time_namespace_apply_offset(u64 base_ns, i64 offset_ns);
+// 全局 realtime 时钟偏移（仅影响 realtime 系列与 TAI）及每次设置递增的代次。
+i64 realtime_clock_offset_ns();
+u64 realtime_clock_generation();
+u64 realtime_clock_ns();
+void set_realtime_clock_ns(u64 clock_ns);
 i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Process& writer, const char* text, usize length);
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。

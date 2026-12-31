@@ -8,8 +8,9 @@ struct Task;
 
 namespace proc::linux_abi::detail {
 
-// RV64 Linux nanosleep/clock_nanosleep，返回 0 或负 errno。
+// RV64 Linux nanosleep/clock_nanosleep/clock_settime，返回 0 或负 errno。
 [[nodiscard]] i64 nanosleep_call(sched::Task& task, u64 request, u64 remaining);
+[[nodiscard]] i64 clock_settime_call(sched::Task& task, u64 clock_id, u64 request);
 [[nodiscard]] i64 clock_nanosleep_call(sched::Task& task, u64 clock_id, u64 flags, u64 request, u64 remaining);
 
 // POSIX 每进程定时器；timer_id 返回用户空间 32 位整数，signal 定时器使用 SI_TIMER。

@@ -279,6 +279,7 @@ constexpr u64 MINIOS_PROC_LINUX_PREAD64_NUMBER = 67;
 constexpr u64 MINIOS_PROC_LINUX_PWRITE64_NUMBER = 68;
 constexpr u64 MINIOS_PROC_LINUX_FSYNC_NUMBER = 82;
 constexpr u64 MINIOS_PROC_LINUX_FDATASYNC_NUMBER = 83;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_SETTIME_NUMBER = 112;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
 constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
 constexpr u64 MINIOS_PROC_LINUX_GETRANDOM_NUMBER = 278;
@@ -297,6 +298,8 @@ constexpr u16 MINIOS_PROC_LINUX_SECCOMP_DATA_BYTES = 64;
 constexpr i64 MINIOS_PROC_LINUX_EOPNOTSUPP_CODE = -95;
 constexpr i64 MINIOS_PROC_LINUX_EBUSY_CODE = -16;
 constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_MICROS_PER_SECOND = 1000000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_REALTIME = 0;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC = 1;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_PROCESS_CPUTIME = 2;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_THREAD_CPUTIME = 3;
@@ -304,7 +307,9 @@ constexpr u64 MINIOS_PROC_LINUX_CPU_CLOCK_TICK_NS = 10'000'000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW = 4;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_COARSE = 6;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME = 7;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_REALTIME_ALARM = 8;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME_ALARM = 9;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_TAI = 11;
 constexpr i64 MINIOS_PROC_LINUX_EIO_CODE = -5;
 constexpr u64 MINIOS_PROC_LINUX_MSYNC_NUMBER = 227;
 constexpr u64 MINIOS_PROC_LINUX_MADVISE_NUMBER = 233;
@@ -3797,6 +3802,13 @@ bool clock_is_boottime(u64 clock) {
     return clock == MINIOS_PROC_LINUX_CLOCK_BOOTTIME_ALARM;
 }
 
+bool clock_is_realtime(u64 clock) {
+    if (clock == MINIOS_PROC_LINUX_CLOCK_REALTIME || clock == MINIOS_PROC_LINUX_CLOCK_REALTIME_ALARM) {
+        return true;
+    }
+    return clock == MINIOS_PROC_LINUX_CLOCK_TAI;
+}
+
 i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
     if (clock == MINIOS_PROC_LINUX_CLOCK_PROCESS_CPUTIME || clock == MINIOS_PROC_LINUX_CLOCK_THREAD_CPUTIME) {
         u64 ticks = 0;
@@ -3821,6 +3833,8 @@ i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
         offset = proc::container::read_time_namespace_offsets(ns, false);
     } else if (clock_is_boottime(clock)) {
         offset = proc::container::read_time_namespace_offsets(ns, true);
+    } else if (clock_is_realtime(clock)) {
+        offset = proc::container::realtime_clock_offset_ns();
     }
     const auto base = proc::container::time_namespace_base_ns();
     const auto adjusted = proc::container::time_namespace_apply_offset(base, offset);
@@ -3832,11 +3846,11 @@ i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
 
 i64 gettimeofday_call(vaddr_t tv, vaddr_t tz) {
     if (tv) {
-        const auto ticks = arch::read_time();
-        const auto hz = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+        const auto now = proc::container::realtime_clock_ns();
         Timeval value{};
-        value.seconds = static_cast<i64>(ticks / hz);
-        value.microseconds = static_cast<i64>((ticks % hz) * (MINIOS_PROC_LINUX_NANOS_PER_SECOND / hz / 1000));
+        value.seconds = static_cast<i64>(now / MINIOS_PROC_LINUX_NANOS_PER_SECOND);
+        value.microseconds =
+            static_cast<i64>((now % MINIOS_PROC_LINUX_NANOS_PER_SECOND) / MINIOS_PROC_LINUX_MICROS_PER_SECOND);
         if (!copy_to_user(tv, &value, sizeof(value))) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
@@ -4684,6 +4698,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_CLOCK_NANOSLEEP_NUMBER: {
             return detail::clock_nanosleep_call(*task, a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_CLOCK_SETTIME_NUMBER: {
+            return detail::clock_settime_call(*task, a, b);
         }
         case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
             return clock_gettime_call(*task, a, b);

@@ -12763,6 +12763,8 @@ constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_ARM_NS = 30'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_THREAD_MIN_NS = 25'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_WALL_TIMEOUT_NS = 2'000'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_WORKER_DELAY_NS = 5'000'000L;
+constexpr int64_t MINIOS_LAB_FS_TIMER_REALTIME_JUMP_SECONDS = 60;
+constexpr int64_t MINIOS_LAB_FS_TIMER_REALTIME_DEADLINE_SECONDS = 3600;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SIGNAL_VALUE = 0x1234;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SI_TIMER = -2;
 constexpr clockid_t MINIOS_LAB_FS_TIMER_BAD_CLOCK = static_cast<clockid_t>(12345);
@@ -20016,6 +20018,84 @@ int32_t lab_timerfd_absolute_check(clockid_t clock) {
     return 0;
 }
 
+int32_t lab_timerfd_cancel_check() {
+    int32_t result = 0;
+    int32_t cancel_fd = -1;
+    int32_t plain_fd = -1;
+    bool clock_changed = false;
+    struct timespec start{};
+    if (clock_gettime(CLOCK_REALTIME, &start) != 0) {
+        return 1;
+    }
+    cancel_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (cancel_fd < 0) {
+        return 2;
+    }
+    plain_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (plain_fd < 0) {
+        close(cancel_fd);
+        return 3;
+    }
+    do {
+        struct itimerspec value{};
+        value.it_value = start;
+        value.it_value.tv_sec += MINIOS_LAB_FS_TIMER_REALTIME_DEADLINE_SECONDS;
+        if (timerfd_settime(cancel_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &value, nullptr) != 0) {
+            result = 4;
+            break;
+        }
+        if (timerfd_settime(plain_fd, TFD_TIMER_ABSTIME, &value, nullptr) != 0) {
+            result = 5;
+            break;
+        }
+        uint64_t ticks = 0;
+        errno = 0;
+        if (read(cancel_fd, &ticks, sizeof(ticks)) != -1 || errno != EAGAIN) {
+            result = 6;
+            break;
+        }
+        errno = 0;
+        if (read(plain_fd, &ticks, sizeof(ticks)) != -1 || errno != EAGAIN) {
+            result = 7;
+            break;
+        }
+        struct timespec shifted = start;
+        shifted.tv_sec += MINIOS_LAB_FS_TIMER_REALTIME_JUMP_SECONDS;
+        if (clock_settime(CLOCK_REALTIME, &shifted) != 0) {
+            result = 8;
+            break;
+        }
+        clock_changed = true;
+        struct timespec observed{};
+        if (clock_gettime(CLOCK_REALTIME, &observed) != 0) {
+            result = 9;
+            break;
+        }
+        if (observed.tv_sec < shifted.tv_sec || observed.tv_sec > shifted.tv_sec + 2) {
+            result = 9;
+            break;
+        }
+        errno = 0;
+        if (read(cancel_fd, &ticks, sizeof(ticks)) != -1 || errno != ECANCELED) {
+            result = 10;
+            break;
+        }
+        errno = 0;
+        if (read(plain_fd, &ticks, sizeof(ticks)) != -1 || errno != EAGAIN) {
+            result = 11;
+            break;
+        }
+    } while (false);
+    if (clock_changed) {
+        if (clock_settime(CLOCK_REALTIME, &start) != 0 && result == 0) {
+            result = 12;
+        }
+    }
+    close(plain_fd);
+    close(cancel_fd);
+    return result;
+}
+
 int32_t run_timer_checks() {
     int64_t start_ns = 0;
     if (!read_clock_ns(CLOCK_MONOTONIC, start_ns)) {
@@ -20581,6 +20661,11 @@ int32_t run_timer_checks() {
     if (pthread_join(timer_worker, nullptr) != 0) {
         (void)sigaction(SIGUSR1, &old_action, nullptr);
         return 82;
+    }
+    const auto cancel_result = lab_timerfd_cancel_check();
+    if (cancel_result != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 83 + cancel_result;
     }
     if (sigaction(SIGUSR1, &old_action, nullptr) != 0) {
         return 50;

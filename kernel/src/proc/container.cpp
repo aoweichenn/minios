@@ -13,6 +13,11 @@
 
 namespace proc {
 
+namespace {
+lib::Atomic<i64> g_realtime_offset_ns{0};
+lib::Atomic<u64> g_realtime_generation{0};
+}  // namespace
+
 static u64 pages_for(u64 bytes) {
     return bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES + (bytes % mm::MINIOS_MM_PAGE_SIZE_BYTES != 0);
 }
@@ -256,6 +261,8 @@ void init() {
     g_root_time_ns.monotonic_offset_ns = 0;
     g_root_time_ns.boottime_offset_ns = 0;
     g_root_time_ns.sealed = false;
+    g_realtime_offset_ns.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_realtime_generation.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     strncpy(g_root_cgroup.name, "/", sizeof(g_root_cgroup.name) - 1);
     g_root_cgroup.parent = nullptr;
     g_root_cgroup.child_link.init();
@@ -491,6 +498,32 @@ u64 time_namespace_apply_offset(u64 base_ns, i64 offset_ns) {
     }
     const auto magnitude = static_cast<u64>(0) - static_cast<u64>(offset_ns);
     return magnitude >= base_ns ? 0 : base_ns - magnitude;
+}
+
+i64 realtime_clock_offset_ns() {
+    return g_realtime_offset_ns.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+u64 realtime_clock_generation() {
+    return g_realtime_generation.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+u64 realtime_clock_ns() {
+    return time_namespace_apply_offset(time_namespace_base_ns(), realtime_clock_offset_ns());
+}
+
+void set_realtime_clock_ns(u64 clock_ns) {
+    const auto base = time_namespace_base_ns();
+    i64 offset = 0;
+    if (clock_ns >= base) {
+        const auto delta = clock_ns - base;
+        offset = delta > static_cast<u64>(INT64_MAX) ? INT64_MAX : static_cast<i64>(delta);
+    } else {
+        const auto delta = base - clock_ns;
+        offset = delta > static_cast<u64>(INT64_MAX) ? INT64_MIN : -static_cast<i64>(delta);
+    }
+    g_realtime_offset_ns.store(offset, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_realtime_generation.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
 }
 
 namespace {

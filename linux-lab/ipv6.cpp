@@ -702,6 +702,46 @@ int32_t multicast() {
         close(mld_rx);
         return 44;
     }
+    constexpr uint8_t MINIOS_LAB_IPV6_MCAST_REPORT_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0,    0,
+                                                              0,    0,    0, 0, 0, 0, 0x89, 0xab};
+    struct LabSourceReportRequest {
+        uint32_t interface_index;
+        uint32_t reserved;
+        uint8_t group[128];
+        uint8_t source[128];
+    };
+    static_assert(sizeof(LabSourceReportRequest) == 264);
+    const auto report_socket = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (report_socket < 0) {
+        close(mld_rx);
+        return 45;
+    }
+    if (!ipv6_control_reply(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT, "mld-source-reset",
+                            "mld-source-reset-ok", 500)) {
+        close(report_socket);
+        close(mld_rx);
+        return 45;
+    }
+    LabSourceReportRequest report_request{};
+    report_request.interface_index = static_cast<uint32_t>(ifindex);
+    const uint16_t report_family = AF_INET6;
+    memcpy(report_request.group, &report_family, sizeof(report_family));
+    memcpy(report_request.group + 8, MINIOS_LAB_IPV6_MCAST_REPORT_GROUP, 16);
+    memcpy(report_request.source, &report_family, sizeof(report_family));
+    memcpy(report_request.source + 8, MINIOS_LAB_IPV6_MCAST_UNICAST, 16);
+    if (setsockopt(report_socket, IPPROTO_IPV6, 46, &report_request, sizeof(report_request)) != 0) {
+        close(report_socket);
+        close(mld_rx);
+        return 45;
+    }
+    if (!ipv6_mld_wait_state(MINIOS_LAB_IPV6_MCAST_CONTROL_ADDR, MINIOS_LAB_IPV6_MCAST_CONTROL_PORT,
+                             "mld-source-join-status", "mld-source-join-yes",
+                             MINIOS_LAB_IPV6_MCAST_MLD_JOIN_ATTEMPTS)) {
+        close(report_socket);
+        close(mld_rx);
+        return 45;
+    }
+    close(report_socket);
     constexpr uint8_t MINIOS_LAB_IPV6_MCAST_MLD_V1_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0,    0,
                                                               0,    0,    0, 0, 0, 0, 0x9a, 0xbc};
     if (setsockopt(mld_rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mld_join, sizeof(mld_join)) != 0) {

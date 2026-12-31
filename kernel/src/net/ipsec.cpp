@@ -148,6 +148,9 @@ struct IpsecSaEntry {
     u64 use_tick = 0;
     bool use_started = false;
     bool soft_expired = false;
+    u32 replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
+    u32 event_timer_threshold = MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS;
+    u32 extra_flags = 0;
 };
 
 struct IpsecPolicyEntry {
@@ -225,6 +228,14 @@ void fill_state_snapshot_locked(const IpsecSaEntry& entry, IpsecStateSnapshot& o
     out.current_packets = entry.current_packets;
     out.add_time_seconds = entry.add_tick / MINIOS_NET_IPSEC_TICKS_PER_SECOND;
     out.use_time_seconds = entry.use_started ? entry.use_tick / MINIOS_NET_IPSEC_TICKS_PER_SECOND : 0;
+    out.replay_oseq = entry.next_sequence <= MINIOS_NET_IPSEC_SEQUENCE_INITIAL
+                          ? 0
+                          : static_cast<u32>((entry.next_sequence - 1) & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK);
+    out.replay_seq = static_cast<u32>(entry.replay_max_sequence);
+    out.replay_bitmap = static_cast<u32>(entry.replay_bitmap);
+    out.replay_threshold = entry.replay_threshold;
+    out.event_timer_threshold = entry.event_timer_threshold;
+    out.extra_flags = entry.extra_flags;
 }
 
 void queue_expire_locked(const IpsecSaEntry& entry, bool hard) {
@@ -1849,6 +1860,9 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.hard_add_expires_seconds = state.hard_add_expires_seconds;
     entry.soft_use_expires_seconds = state.soft_use_expires_seconds;
     entry.hard_use_expires_seconds = state.hard_use_expires_seconds;
+    entry.replay_threshold = state.replay_threshold;
+    entry.event_timer_threshold = state.event_timer_threshold;
+    entry.extra_flags = state.extra_flags;
     entry.add_tick = arch::timer::ticks();
     entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
     sync::IrqLockGuard guard(g_ipsec_lock);
@@ -1870,6 +1884,50 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
         }
     }
     return MINIOS_NET_IPSEC_ERR_ENOSPC;
+}
+
+i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, const IpsecAeUpdate& update) {
+    if (!destination) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (family != MINIOS_NET_IPSEC_FAMILY_IPV4 && family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto index = find_matching_locked(family, protocol, destination, spi, 0);
+    if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return MINIOS_NET_IPSEC_ERR_ENOENT;
+    }
+    if (!ensure_state_lifetime_locked(index)) {
+        return MINIOS_NET_IPSEC_ERR_ENOENT;
+    }
+    auto& entry = g_ipsec_entries[index];
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_LTIME) != 0) {
+        entry.current_bytes = update.current_bytes;
+        entry.current_packets = update.current_packets;
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_REPLAY) != 0) {
+        entry.replay_max_sequence = update.replay_seq;
+        entry.replay_bitmap = update.replay_bitmap;
+        if (update.replay_oseq == UINT32_MAX) {
+            entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
+        } else {
+            entry.next_sequence = static_cast<u64>(update.replay_oseq) + MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
+        }
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_REPLAY_THRESHOLD) != 0) {
+        entry.replay_threshold = update.replay_threshold;
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_EVENT_TIMER_THRESHOLD) != 0) {
+        entry.event_timer_threshold = update.event_timer_threshold;
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_EXTRA_FLAGS) != 0) {
+        entry.extra_flags = update.extra_flags;
+    }
+    return 0;
 }
 
 i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi, IpsecStateSnapshot& out) {

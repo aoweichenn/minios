@@ -27,6 +27,13 @@ constexpr u8 MINIOS_NET_IPSEC_STATE_MATURE = 1;
 constexpr u8 MINIOS_NET_IPSEC_STATE_DYING = 2;
 constexpr u8 MINIOS_NET_IPSEC_STATE_DEAD = 3;
 constexpr u64 MINIOS_NET_IPSEC_LIFETIME_INFINITE = UINT64_MAX;
+constexpr u32 MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD = 2;
+constexpr u32 MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS = 10;
+constexpr u32 MINIOS_NET_IPSEC_AE_UPDATE_LTIME = 1U << 0;
+constexpr u32 MINIOS_NET_IPSEC_AE_UPDATE_REPLAY = 1U << 1;
+constexpr u32 MINIOS_NET_IPSEC_AE_UPDATE_REPLAY_THRESHOLD = 1U << 2;
+constexpr u32 MINIOS_NET_IPSEC_AE_UPDATE_EVENT_TIMER_THRESHOLD = 1U << 3;
+constexpr u32 MINIOS_NET_IPSEC_AE_UPDATE_EXTRA_FLAGS = 1U << 4;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
@@ -70,6 +77,24 @@ struct IpsecStateSnapshot {
     u64 current_packets = 0;
     u64 add_time_seconds = 0;
     u64 use_time_seconds = 0;
+    u32 replay_oseq = 0;
+    u32 replay_seq = 0;
+    u32 replay_bitmap = 0;
+    u32 replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
+    u32 event_timer_threshold = MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS;
+    u32 extra_flags = 0;
+};
+
+struct IpsecAeUpdate {
+    u32 mask = 0;
+    u64 current_bytes = 0;
+    u64 current_packets = 0;
+    u32 replay_oseq = 0;
+    u32 replay_seq = 0;
+    u32 replay_bitmap = 0;
+    u32 replay_threshold = 0;
+    u32 event_timer_threshold = 0;
+    u32 extra_flags = 0;
 };
 
 struct IpsecPolicySnapshot {
@@ -96,6 +121,8 @@ struct IpsecPolicySnapshot {
 [[nodiscard]] i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing);
 [[nodiscard]] i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi,
                                               IpsecStateSnapshot& out);
+[[nodiscard]] i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi,
+                                  const IpsecAeUpdate& update);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);

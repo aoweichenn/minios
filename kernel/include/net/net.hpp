@@ -119,6 +119,11 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb);
 bool ipv6_send_loopback(u8 proto, SkBuff* skb);
 // 外部 IPv6 使用静态本地地址 fd00::1/64、RA/SLAAC 动态前缀地址和 NDP 邻居解析。
 bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb, u8 hop_limit = 0);
+// IPsec NAT-T keepalive：构造单字节 0xff UDP 负载并直接走 IP 输出，绕过 XFRM 封装。
+bool ipv4_send_nat_keepalive(u32 source_ip, u32 destination_ip, u16 source_port, u16 destination_port, u32 mark);
+bool ipv6_send_nat_keepalive(const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                             const u8 destination[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u16 source_port,
+                             u16 destination_port, u32 mark);
 void ipv6_local_address(u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
 // 根据目的地址选择静态地址或 RA/SLAAC 学到的前缀地址；未知前缀回退静态地址。
 void ipv6_source_address(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 out[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);

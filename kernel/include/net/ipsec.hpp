@@ -10,6 +10,7 @@ struct SkBuff;
 i64 ipsec_apply_config_text(const char* text, usize length);
 usize ipsec_format_status(char* out, usize capacity);
 void ipsec_reset_all();
+void ipsec_nat_keepalive_tick();
 usize ipsec_sa_count();
 
 // 供 NETLINK_XFRM 最小子集读取与清理的只读快照/控制接口。

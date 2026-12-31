@@ -76,6 +76,7 @@ constexpr u64 MINIOS_NET_IPSEC_POLICY_SOFT_NOTIFY_SECONDS = 30;
 constexpr u32 MINIOS_NET_IPSEC_SPI_CURSOR_START = 0x00001000U;
 constexpr u64 MINIOS_NET_IPSEC_TICKS_PER_SECOND = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
 constexpr u64 MINIOS_NET_IPSEC_SEQUENCE_INITIAL = 1;
+constexpr usize MINIOS_NET_IPSEC_NAT_KEEPALIVE_BATCH_MAX = 8;
 constexpr u32 MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS = 64;
 constexpr u64 MINIOS_NET_IPSEC_REPLAY_ZERO_SEQUENCE = 0;
 constexpr u64 MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT = 0x1ULL;
@@ -166,6 +167,8 @@ struct IpsecSaEntry {
     u64 current_packets = 0;
     u64 add_tick = 0;
     u64 use_tick = 0;
+    u64 last_used_tick = 0;
+    u64 nat_keepalive_expiration_tick = 0;
     bool use_started = false;
     bool soft_expired = false;
     u32 replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
@@ -463,6 +466,19 @@ bool mark_valid(const IpsecMark& mark) {
     return (mark.value & mark.mask) == mark.value;
 }
 
+bool nat_keepalive_request_valid(u8 sa_dir, const IpsecEncapTemplate& encap, u32 interval) {
+    if (interval == 0) {
+        return true;
+    }
+    if (sa_dir != MINIOS_NET_IPSEC_SA_DIR_OUT) {
+        return false;
+    }
+    if (!encap.present) {
+        return false;
+    }
+    return encap.type == MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP;
+}
+
 bool mark_matches_flow(const IpsecMark& mark, u32 flow_mark) {
     return (flow_mark & mark.mask) == mark.value;
 }
@@ -645,6 +661,7 @@ void account_state_locked(usize index, u64 bytes, u64 now) {
         entry.use_started = true;
         entry.use_tick = now;
     }
+    entry.last_used_tick = now;
     bool hard = limit_reached(entry.current_packets, entry.hard_packet_limit);
     if (limit_reached(entry.current_bytes, entry.hard_byte_limit)) {
         hard = true;
@@ -2238,6 +2255,77 @@ void ipsec_reset_all() {
     g_ipsec_spd_threshold_rbits6 = MINIOS_NET_IPSEC_SPD_HTHRESH_IPV6_DEFAULT;
 }
 
+void ipsec_nat_keepalive_tick() {
+    struct PendingKeepalive {
+        u8 family = 0;
+        u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+        u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+        u16 source_port = 0;
+        u16 destination_port = 0;
+        u32 mark = 0;
+    };
+    PendingKeepalive packets[MINIOS_NET_IPSEC_NAT_KEEPALIVE_BATCH_MAX]{};
+    usize packet_count = 0;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        const auto now = arch::timer::ticks();
+        for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+            if (!g_ipsec_entries[i].used) {
+                continue;
+            }
+            if (g_ipsec_entries[i].state == MINIOS_NET_IPSEC_STATE_MATURE) {
+                (void)ensure_state_lifetime_locked(i);
+            }
+            auto& entry = g_ipsec_entries[i];
+            if (!entry.used || entry.state != MINIOS_NET_IPSEC_STATE_MATURE) {
+                continue;
+            }
+            if (entry.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP || entry.nat_keepalive_interval == 0) {
+                continue;
+            }
+            if (!entry.encap.present || entry.encap.type != MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP) {
+                continue;
+            }
+            const u64 interval_ticks =
+                static_cast<u64>(entry.nat_keepalive_interval) * MINIOS_NET_IPSEC_TICKS_PER_SECOND;
+            const u64 last_activity = entry.last_used_tick != 0 ? entry.last_used_tick : entry.add_tick;
+            const u64 delta = now >= last_activity ? now - last_activity : 0;
+            if (delta < interval_ticks) {
+                entry.nat_keepalive_expiration_tick = now + (interval_ticks - delta);
+                continue;
+            }
+            if (entry.nat_keepalive_expiration_tick > now) {
+                continue;
+            }
+            entry.nat_keepalive_expiration_tick = now + interval_ticks;
+            if (packet_count >= MINIOS_NET_IPSEC_NAT_KEEPALIVE_BATCH_MAX) {
+                continue;
+            }
+            auto& packet = packets[packet_count++];
+            packet.family = entry.family;
+            const u8* source = entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? entry.tunnel_source : entry.source;
+            const u8* destination =
+                entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? entry.tunnel_destination : entry.destination;
+            memcpy(packet.source, source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+            memcpy(packet.destination, destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+            packet.source_port = entry.encap.source_port;
+            packet.destination_port = entry.encap.destination_port;
+            packet.mark = entry.set_mark.value & entry.set_mark.mask;
+        }
+    }
+    drain_pending_notifications();
+    for (usize i = 0; i < packet_count; ++i) {
+        const auto& packet = packets[i];
+        if (packet.family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+            (void)ipv4_send_nat_keepalive(ipv4_from_bytes(packet.source), ipv4_from_bytes(packet.destination),
+                                          packet.source_port, packet.destination_port, packet.mark);
+        } else if (packet.family == MINIOS_NET_IPSEC_FAMILY_IPV6) {
+            (void)ipv6_send_nat_keepalive(packet.source, packet.destination, packet.source_port,
+                                          packet.destination_port, packet.mark);
+        }
+    }
+}
+
 void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out) {
     sync::IrqLockGuard guard(g_ipsec_lock);
     g_ipsec_default_block_in = block_in;
@@ -2350,6 +2438,9 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     if (state.encap.present && state.encap.type != MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    if (!nat_keepalive_request_valid(state.sa_dir, state.encap, state.nat_keepalive_interval)) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
     if (state.sec_ctx.present && state.sec_ctx.length > MINIOS_NET_IPSEC_SEC_CTX_MAX_BYTES) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
@@ -2398,6 +2489,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.event_timer_threshold = state.event_timer_threshold;
     entry.extra_flags = state.extra_flags;
     entry.add_tick = arch::timer::ticks();
+    entry.last_used_tick = entry.add_tick;
     entry.ae_last_timer_tick = entry.add_tick;
     entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
     sync::IrqLockGuard guard(g_ipsec_lock);
@@ -2802,9 +2894,12 @@ i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnaps
         entry.encap = request.encap;
         entry.mapping_last_second = 0;
         entry.mapping_last_sport = 0;
+        entry.nat_keepalive_expiration_tick = 0;
         if (!request.encap.present) {
             entry.mapping_maxage = 0;
             entry.nat_keepalive_interval = 0;
+        } else {
+            entry.last_used_tick = arch::timer::ticks();
         }
     }
     if (request.update_set_mark) {
@@ -2815,6 +2910,7 @@ i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnaps
     }
     if (request.update_nat_keepalive) {
         entry.nat_keepalive_interval = request.nat_keepalive_interval;
+        entry.nat_keepalive_expiration_tick = 0;
     }
     if (entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
         memcpy(entry.tunnel_source, request.new_source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
@@ -2832,6 +2928,9 @@ i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, 
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     if (request.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && request.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (!nat_keepalive_request_valid(request.sa_dir, request.encap, request.nat_keepalive_interval)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     if (!mark_valid(request.mark)) {

@@ -5,6 +5,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/detail/transport.hpp>
 #include <net/ipsec.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
@@ -21,7 +22,13 @@ constexpr u16 MINIOS_NET_ETH_IPV6_TYPE = 0x86DD;
 constexpr u8 MINIOS_NET_IP_ICMP_PROTOCOL = 1;
 constexpr u8 MINIOS_NET_IP_TCP_PROTOCOL = 6;
 constexpr u8 MINIOS_NET_IP_UDP_PROTOCOL = 17;
+constexpr usize MINIOS_NET_IPV4_DEFAULT_TTL = 64;
+constexpr u16 MINIOS_NET_IPV4_DF_FLAGS = 0x4000;
 constexpr u8 MINIOS_NET_IP_IPV4_PROTOCOL = 4;
+constexpr usize MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTES = 1;
+constexpr u8 MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTE = 0xFF;
+constexpr u32 MINIOS_NET_IPV6_VERSION_FLOW_VALUE = 0x60000000U;
+constexpr u16 MINIOS_NET_IPV6_UDP_CHECKSUM_ZERO_REPLACEMENT = 0xFFFFU;
 constexpr u8 MINIOS_NET_IP_ESP_PROTOCOL = 50;
 constexpr u8 MINIOS_NET_IP_AH_PROTOCOL = 51;
 constexpr usize MINIOS_NET_IPV4_HEADER_MIN_BYTES = 20;
@@ -1737,6 +1744,7 @@ void net_napi_thread(void*) {
         if (now - last_timer_tick >= 5ULL) {
             last_timer_tick = now;
             tcp_timer_tick();
+            ipsec_nat_keepalive_tick();
         }
 
         if (done >= MINIOS_NET_NAPI_POLL_BUDGET) {
@@ -2010,6 +2018,92 @@ bool ipv6_local_address_matches(const u8 addr[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]
     return false;
 }
 
+namespace {
+
+bool ipv4_transmit_built(SkBuff* skb, u32 destination_ip) {
+    auto* const domain = skb->network.get();
+    const bool is_loopback = ((destination_ip >> 24) == 127) || (destination_ip == MINIOS_NET_IPV4_LOCAL_ADDR);
+    if (domain) {
+        if (!is_loopback) {
+            SkBuff::free(skb);
+            return false;
+        }
+        domain->packets.fetch_add(1);
+        domain->bytes.fetch_add(skb->len());
+        ipv4_input(skb);
+        return true;
+    }
+    if (is_loopback) {
+        g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_rx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        g_rx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        ipv4_input(skb);
+        return true;
+    }
+    if (!drivers::virtio_net::is_available()) {
+        SkBuff::free(skb);
+        return false;
+    }
+    constexpr u32 MINIOS_NET_IPV4_SUBNET_MASK = 0xffffff00U;
+    u32 next_hop =
+        ((destination_ip & MINIOS_NET_IPV4_SUBNET_MASK) == (MINIOS_NET_IPV4_LOCAL_ADDR & MINIOS_NET_IPV4_SUBNET_MASK))
+            ? destination_ip
+            : MINIOS_NET_IPV4_GATEWAY_ADDR;
+    u8 dst_mac[6]{};
+    {
+        sync::IrqLockGuard guard(g_arp_lock);
+        const auto resolved = arp_lookup_locked(next_hop, dst_mac);
+        if (!resolved) {
+            const auto queued = queue_neighbor_locked(next_hop, skb);
+            if (!queued) {
+                SkBuff::free(skb);
+            }
+            return queued;
+        }
+    }
+    return emit_ipv4(skb, dst_mac);
+}
+
+bool ipv6_transmit_built(SkBuff* skb, const u8 destination[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]) {
+    const bool multicast = ipv6_addr_is_multicast(destination);
+    u8 next_hop[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]{};
+    if (!multicast) {
+        if (ipv6_prefix_on_link(destination)) {
+            memcpy(next_hop, destination, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+        } else {
+            if (!ipv6_default_router(next_hop)) {
+                memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+            }
+        }
+    }
+    if (multicast) {
+        const u8 multicast_mac[6] = {0x33, 0x33, destination[12], destination[13], destination[14], destination[15]};
+        return emit_ipv6(skb, multicast_mac);
+    }
+    u8 mac[6]{};
+    bool resolved = false;
+    bool queued = false;
+    {
+        sync::IrqLockGuard guard(g_ndp_lock);
+        resolved = ipv6_neighbor_lookup_locked(next_hop, mac);
+        if (!resolved) {
+            queued = queue_ipv6_neighbor_locked(next_hop, skb);
+        }
+    }
+    if (resolved) {
+        return emit_ipv6(skb, mac);
+    }
+    if (!queued) {
+        SkBuff::free(skb);
+        return false;
+    }
+    ipv6_send_neighbor_solicitation(next_hop);
+    return true;
+}
+
+}  // namespace
+
 bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff* skb, u8 hop_limit) {
     if (!skb) {
         return false;
@@ -2036,23 +2130,12 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
         SkBuff::free(skb);
         return true;
     }
-    const bool multicast = ipv6_addr_is_multicast(outer_destination);
-    u8 next_hop[MINIOS_NET_IPV6_ADDR_BYTES]{};
-    if (!multicast) {
-        if (ipv6_prefix_on_link(outer_destination)) {
-            memcpy(next_hop, outer_destination, MINIOS_NET_IPV6_ADDR_BYTES);
-        } else {
-            if (!ipv6_default_router(next_hop)) {
-                memcpy(next_hop, MINIOS_NET_IPV6_GATEWAY_ADDR_BYTES, MINIOS_NET_IPV6_ADDR_BYTES);
-            }
-        }
-    }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
     if (!ip) {
         SkBuff::free(skb);
         return false;
     }
-    ip->version_flow = htonl(0x60000000U);
+    ip->version_flow = htonl(MINIOS_NET_IPV6_VERSION_FLOW_VALUE);
     ip->payload_len = htons(static_cast<u16>(skb->len() - sizeof(Ipv6Hdr)));
     ip->next_header = wire_protocol;
     if (hop_limit) {
@@ -2069,30 +2152,7 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
             return false;
         }
     }
-    if (multicast) {
-        const u8 multicast_mac[6] = {
-            0x33, 0x33, outer_destination[12], outer_destination[13], outer_destination[14], outer_destination[15]};
-        return emit_ipv6(skb, multicast_mac);
-    }
-    u8 mac[6]{};
-    bool resolved = false;
-    bool queued = false;
-    {
-        sync::IrqLockGuard guard(g_ndp_lock);
-        resolved = ipv6_neighbor_lookup_locked(next_hop, mac);
-        if (!resolved) {
-            queued = queue_ipv6_neighbor_locked(next_hop, skb);
-        }
-    }
-    if (resolved) {
-        return emit_ipv6(skb, mac);
-    }
-    if (!queued) {
-        SkBuff::free(skb);
-        return false;
-    }
-    ipv6_send_neighbor_solicitation(next_hop);
-    return true;
+    return ipv6_transmit_built(skb, outer_destination);
 }
 
 bool ipv6_send_loopback(u8 proto, SkBuff* skb) {
@@ -2162,8 +2222,8 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     ip->tos = 0;
     ip->total_len = htons(static_cast<u16>(skb->len()));
     ip->id = htons(g_ip_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER));
-    ip->frag_off = htons(0x4000);  // DF
-    ip->ttl = 64;
+    ip->frag_off = htons(MINIOS_NET_IPV4_DF_FLAGS);
+    ip->ttl = static_cast<u8>(MINIOS_NET_IPV4_DEFAULT_TTL);
     ip->proto = wire_protocol;
     ip->checksum = 0;
     ip->src_ip = htonl(outer_src_ip);
@@ -2175,46 +2235,102 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
             return false;
         }
     }
+    return ipv4_transmit_built(skb, outer_dst_ip);
+}
 
-    if (domain) {
-        domain->packets.fetch_add(1);
-        domain->bytes.fetch_add(skb->len());
-        ipv4_input(skb);
-        return true;
+bool ipv4_send_nat_keepalive(u32 source_ip, u32 destination_ip, u16 source_port, u16 destination_port, u32 mark) {
+    auto* skb = SkBuff::alloc();
+    if (!skb) {
+        return false;
     }
-    if (is_loopback) {
+    skb->mark = mark;
+    auto* const payload = skb->put(MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTES);
+    if (!payload) {
+        SkBuff::free(skb);
+        return false;
+    }
+    *payload = MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTE;
+    auto* const udp = reinterpret_cast<transport::UdpHdr*>(skb->push(sizeof(transport::UdpHdr)));
+    if (!udp) {
+        SkBuff::free(skb);
+        return false;
+    }
+    udp->src_port = htons(source_port);
+    udp->dst_port = htons(destination_port);
+    udp->length = htons(static_cast<u16>(skb->len()));
+    udp->checksum = 0;
+    auto* const ip = reinterpret_cast<Ipv4Hdr*>(skb->push(sizeof(Ipv4Hdr)));
+    if (!ip) {
+        SkBuff::free(skb);
+        return false;
+    }
+    ip->ver_ihl = 0x45;
+    ip->tos = 0;
+    ip->total_len = htons(static_cast<u16>(skb->len()));
+    ip->id = htons(g_ip_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER));
+    ip->frag_off = htons(MINIOS_NET_IPV4_DF_FLAGS);
+    ip->ttl = static_cast<u8>(MINIOS_NET_IPV4_DEFAULT_TTL);
+    ip->proto = MINIOS_NET_IP_UDP_PROTOCOL;
+    ip->checksum = 0;
+    ip->src_ip = htonl(source_ip);
+    ip->dst_ip = htonl(destination_ip);
+    ip->checksum = htons(inet_checksum(ip, sizeof(Ipv4Hdr)));
+    return ipv4_transmit_built(skb, destination_ip);
+}
+
+bool ipv6_send_nat_keepalive(const u8 source[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES],
+                             const u8 destination[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u16 source_port,
+                             u16 destination_port, u32 mark) {
+    if (!source || !destination) {
+        return false;
+    }
+    auto* skb = SkBuff::alloc();
+    if (!skb) {
+        return false;
+    }
+    skb->mark = mark;
+    auto* const payload = skb->put(MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTES);
+    if (!payload) {
+        SkBuff::free(skb);
+        return false;
+    }
+    *payload = MINIOS_NET_NAT_KEEPALIVE_PAYLOAD_BYTE;
+    auto* const udp = reinterpret_cast<transport::UdpHdr*>(skb->push(sizeof(transport::UdpHdr)));
+    if (!udp) {
+        SkBuff::free(skb);
+        return false;
+    }
+    udp->src_port = htons(source_port);
+    udp->dst_port = htons(destination_port);
+    udp->length = htons(static_cast<u16>(skb->len()));
+    udp->checksum = 0;
+    const auto checksum =
+        ipv6_transport_checksum(MINIOS_NET_IP_UDP_PROTOCOL, source, destination, skb->data, skb->len());
+    udp->checksum = htons(checksum == 0 ? MINIOS_NET_IPV6_UDP_CHECKSUM_ZERO_REPLACEMENT : checksum);
+    auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
+    if (!ip) {
+        SkBuff::free(skb);
+        return false;
+    }
+    ip->version_flow = htonl(MINIOS_NET_IPV6_VERSION_FLOW_VALUE);
+    ip->payload_len = htons(static_cast<u16>(skb->len() - sizeof(Ipv6Hdr)));
+    ip->next_header = MINIOS_NET_IP_UDP_PROTOCOL;
+    ip->hop_limit = static_cast<u8>(MINIOS_NET_IPV4_DEFAULT_TTL);
+    memcpy(ip->src, source, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+    memcpy(ip->dst, destination, MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
+    if (is_ipv6_loopback(source) && is_ipv6_loopback(destination)) {
         g_tx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         g_tx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         g_rx_packets.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         g_rx_bytes.fetch_add(skb->len(), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        ipv4_input(skb);
+        ipv6_input(skb);
         return true;
     }
-
     if (!drivers::virtio_net::is_available()) {
         SkBuff::free(skb);
         return false;
     }
-
-    constexpr u32 MINIOS_NET_IPV4_SUBNET_MASK = 0xffffff00U;
-    // Route off-subnet destinations via default gateway 10.0.2.2
-    u32 next_hop =
-        ((outer_dst_ip & MINIOS_NET_IPV4_SUBNET_MASK) == (MINIOS_NET_IPV4_LOCAL_ADDR & MINIOS_NET_IPV4_SUBNET_MASK))
-            ? outer_dst_ip
-            : MINIOS_NET_IPV4_GATEWAY_ADDR;
-    u8 dst_mac[6]{};
-    {
-        sync::IrqLockGuard guard(g_arp_lock);
-        const auto resolved = arp_lookup_locked(next_hop, dst_mac);
-        if (!resolved) {
-            const auto queued = queue_neighbor_locked(next_hop, skb);
-            if (!queued) {
-                SkBuff::free(skb);
-            }
-            return queued;
-        }
-    }
-    return emit_ipv4(skb, dst_mac);
+    return ipv6_transmit_built(skb, destination);
 }
 
 i64 ping(u32 dst_ip, u16 seq, u64 timeout_ticks) {

@@ -21,6 +21,10 @@ constexpr u16 MINIOS_NET_ETH_IPV6_TYPE = 0x86DD;
 constexpr u8 MINIOS_NET_IP_ICMP_PROTOCOL = 1;
 constexpr u8 MINIOS_NET_IP_TCP_PROTOCOL = 6;
 constexpr u8 MINIOS_NET_IP_UDP_PROTOCOL = 17;
+constexpr u8 MINIOS_NET_IP_ESP_PROTOCOL = 50;
+constexpr u8 MINIOS_NET_IP_AH_PROTOCOL = 51;
+constexpr usize MINIOS_NET_IPV4_HEADER_MIN_BYTES = 20;
+constexpr usize MINIOS_NET_IPV4_AH_PROCESS_LIMIT = 4;
 constexpr u8 MINIOS_NET_IPV6_ICMP_PROTOCOL = 58;
 constexpr u8 MINIOS_NET_IPV6_EXT_HOP_BY_HOP = 0;
 constexpr u8 MINIOS_NET_IPV6_EXT_ROUTING = 43;
@@ -827,7 +831,7 @@ void ipv4_input(SkBuff* skb) {
     auto* ip = reinterpret_cast<const Ipv4Hdr*>(skb->data);
     usize ihl = static_cast<usize>(ip->ver_ihl & 0x0FU) * 4ULL;
     u16 total_len = ntohs(ip->total_len);
-    if (ihl < sizeof(Ipv4Hdr)) {
+    if (ihl < MINIOS_NET_IPV4_HEADER_MIN_BYTES) {
         SkBuff::free(skb);
         return;
     }
@@ -840,8 +844,34 @@ void ipv4_input(SkBuff* skb) {
     u32 src_ip = ntohl(ip->src_ip);
     u32 dst_ip = ntohl(ip->dst_ip);
     u8 proto = ip->proto;
+    const u8* const original_header = skb->data;
     skb->pull(ihl);
-
+    for (usize depth = 0; depth < MINIOS_NET_IPV4_AH_PROCESS_LIMIT; ++depth) {
+        if (proto == MINIOS_NET_IP_AH_PROTOCOL) {
+            if (!ipsec_inbound_ah_ipv4(skb, proto, original_header)) {
+                SkBuff::free(skb);
+                return;
+            }
+            skb->ipsec_decapsulated = 1;
+            skb->ipsec_protocol = MINIOS_NET_IP_AH_PROTOCOL;
+            continue;
+        }
+        if (proto == MINIOS_NET_IP_ESP_PROTOCOL) {
+            if (!ipsec_inbound_esp_ipv4(skb, proto, original_header)) {
+                SkBuff::free(skb);
+                return;
+            }
+            skb->ipsec_decapsulated = 1;
+            skb->ipsec_protocol = MINIOS_NET_IP_ESP_PROTOCOL;
+            continue;
+        }
+        break;
+    }
+    if (!ipsec_inbound_policy_allows_ipv4(src_ip, dst_ip, proto, skb->data, skb->len(), skb->ipsec_decapsulated != 0,
+                                          skb->ipsec_protocol)) {
+        SkBuff::free(skb);
+        return;
+    }
     if (proto == MINIOS_NET_IP_ICMP_PROTOCOL) {
         icmp_input(src_ip, skb);
     } else if (proto == MINIOS_NET_IP_UDP_PROTOCOL) {
@@ -2061,6 +2091,16 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     }
     bool is_loopback = ((dst_ip >> 24) == 127) || (dst_ip == MINIOS_NET_IPV4_LOCAL_ADDR);
     u32 src_ip = is_loopback ? MINIOS_NET_IPV4_LOOPBACK_ADDR : MINIOS_NET_IPV4_LOCAL_ADDR;
+    u8 wire_protocol = proto;
+    bool drop = false;
+    if (!ipsec_outbound_prepare_ipv4(src_ip, dst_ip, proto, skb, wire_protocol, drop)) {
+        SkBuff::free(skb);
+        return false;
+    }
+    if (drop) {
+        SkBuff::free(skb);
+        return true;
+    }
 
     auto* ip = reinterpret_cast<Ipv4Hdr*>(skb->push(sizeof(Ipv4Hdr)));
     if (!ip) {
@@ -2074,11 +2114,17 @@ bool ipv4_send(u32 dst_ip, u8 proto, SkBuff* skb) {
     ip->id = htons(g_ip_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER));
     ip->frag_off = htons(0x4000);  // DF
     ip->ttl = 64;
-    ip->proto = proto;
+    ip->proto = wire_protocol;
     ip->checksum = 0;
     ip->src_ip = htonl(src_ip);
     ip->dst_ip = htonl(dst_ip);
     ip->checksum = htons(inet_checksum(ip, sizeof(Ipv4Hdr)));
+    if (wire_protocol == MINIOS_NET_IP_AH_PROTOCOL) {
+        if (!ipsec_outbound_finish_ah_ipv4(ip, skb)) {
+            SkBuff::free(skb);
+            return false;
+        }
+    }
 
     if (domain) {
         domain->packets.fetch_add(1);

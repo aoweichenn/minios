@@ -31,11 +31,24 @@ constexpr usize MINIOS_NET_IPSEC_ESP_SPI_OFFSET = 0;
 constexpr usize MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET = 4;
 constexpr usize MINIOS_NET_IPSEC_MAX_TOKENS = 12;
 constexpr usize MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS = 32;
+constexpr usize MINIOS_NET_IPSEC_IPV4_ADDRESS_BYTES = 4;
+constexpr usize MINIOS_NET_IPSEC_IPV4_HEX_ADDRESS_DIGITS = 8;
 constexpr usize MINIOS_NET_IPSEC_HEX_SPI_DIGITS = 8;
 constexpr u32 MINIOS_NET_IPSEC_DECIMAL_RADIX = 10;
 constexpr u32 MINIOS_NET_IPSEC_NIBBLE_BITS = 4;
 constexpr u32 MINIOS_NET_IPSEC_BYTE_MASK = 0xff;
 constexpr usize MINIOS_NET_IPSEC_PREFIX_MAX_BITS = 128;
+constexpr usize MINIOS_NET_IPSEC_PREFIX_MAX_BITS_IPV4 = 32;
+constexpr usize MINIOS_NET_IPSEC_IPV4_HEADER_BYTES = 20;
+constexpr usize MINIOS_NET_IPSEC_IPV4_MAX_HEADER_BYTES = 60;
+constexpr usize MINIOS_NET_IPSEC_IPV4_IHL_MASK = 0x0f;
+constexpr usize MINIOS_NET_IPSEC_IPV4_HEADER_UNIT_BYTES = 4;
+constexpr usize MINIOS_NET_IPSEC_IPV4_TOS_OFFSET = 1;
+constexpr usize MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET = 6;
+constexpr usize MINIOS_NET_IPSEC_IPV4_TTL_OFFSET = 8;
+constexpr usize MINIOS_NET_IPSEC_IPV4_PROTOCOL_OFFSET = 9;
+constexpr usize MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET = 10;
+constexpr usize MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET = 16;
 constexpr usize MINIOS_NET_IPSEC_PROTOCOL_MAX = 255;
 constexpr usize MINIOS_NET_IPSEC_PORT_MAX = 65535;
 constexpr usize MINIOS_NET_IPSEC_PREFIX_BYTE_BITS = 8;
@@ -71,6 +84,7 @@ constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_A = 13;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_B = 7;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_C = 17;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_MULTIPLIER = 0x2545f4914f6cdd1dULL;
+constexpr char MINIOS_NET_IPSEC_FAMILY_IPV4_WORD[] = "ipv4 ";
 constexpr char MINIOS_NET_IPSEC_ALG_AH[] = "ah";
 constexpr char MINIOS_NET_IPSEC_ALG_ESP[] = "esp";
 constexpr char MINIOS_NET_IPSEC_ABSENT_CRYPT_KEY[] = "-";
@@ -91,6 +105,7 @@ constexpr char MINIOS_NET_IPSEC_ESN_WORD[] = "esn";
 
 struct IpsecSaEntry {
     bool used = false;
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 protocol = 0;
     u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
@@ -111,6 +126,7 @@ struct IpsecSaEntry {
 
 struct IpsecPolicyEntry {
     bool used = false;
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 direction = 0;
     u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
@@ -408,8 +424,11 @@ void extract_ports(const u8* header, usize length, u8 protocol, u16& source_port
     destination_port = static_cast<u16>((static_cast<u16>(header[2]) << MINIOS_NET_IPSEC_PREFIX_BYTE_BITS) | header[3]);
 }
 
-bool policy_matches(const IpsecPolicyEntry& entry, u8 direction, const u8* source, const u8* destination, u8 protocol,
-                    u16 source_port, u16 destination_port) {
+bool policy_matches(const IpsecPolicyEntry& entry, u8 family, u8 direction, const u8* source, const u8* destination,
+                    u8 protocol, u16 source_port, u16 destination_port) {
+    if (entry.family != family) {
+        return false;
+    }
     if (entry.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH && entry.direction != direction) {
         return false;
     }
@@ -429,9 +448,9 @@ bool policy_matches(const IpsecPolicyEntry& entry, u8 direction, const u8* sourc
     return true;
 }
 
-bool any_policy_locked() {
+bool any_policy_locked(u8 family) {
     for (const auto& entry : g_ipsec_policies) {
-        if (entry.used) {
+        if (entry.used && entry.family == family) {
             return true;
         }
     }
@@ -442,10 +461,13 @@ void record_policy_drop() {
     (void)g_ipsec_policy_drop.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
-usize find_matching_locked(u8 protocol, const u8* destination, u32 spi, usize polarity) {
+usize find_matching_locked(u8 family, u8 protocol, const u8* destination, u32 spi, usize polarity) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
         const auto& entry = g_ipsec_entries[i];
         if (!entry.used) {
+            continue;
+        }
+        if (entry.family != family) {
             continue;
         }
         if (entry.protocol != protocol) {
@@ -465,9 +487,12 @@ usize find_matching_locked(u8 protocol, const u8* destination, u32 spi, usize po
     return MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
 }
 
-bool lookup_outbound_ah_locked(const u8* destination, u32 spi, IpsecSaEntry& out) {
+bool lookup_outbound_ah_locked(u8 family, const u8* destination, u32 spi, IpsecSaEntry& out) {
     for (const auto& entry : g_ipsec_entries) {
         if (!entry.used) {
+            continue;
+        }
+        if (entry.family != family) {
             continue;
         }
         if (entry.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH || entry.spi != spi) {
@@ -484,15 +509,6 @@ bool lookup_outbound_ah_locked(const u8* destination, u32 spi, IpsecSaEntry& out
         }
     }
     return false;
-}
-
-bool lookup_locked(u8 protocol, const u8* destination, u32 spi, IpsecSaEntry& out) {
-    const auto index = find_matching_locked(protocol, destination, spi, 0);
-    if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
-        return false;
-    }
-    out = g_ipsec_entries[index];
-    return true;
 }
 
 bool deduce_sequence(bool esn, u64 replay_max_sequence, u32 low_sequence, u64& full_sequence) {
@@ -522,9 +538,9 @@ bool deduce_sequence(bool esn, u64 replay_max_sequence, u32 low_sequence, u64& f
     return true;
 }
 
-bool lookup_inbound_locked(u8 protocol, const u8* destination, u32 spi, u32 low_sequence, IpsecSaEntry& out,
+bool lookup_inbound_locked(u8 family, u8 protocol, const u8* destination, u32 spi, u32 low_sequence, IpsecSaEntry& out,
                            u64& full_sequence) {
-    const auto index = find_matching_locked(protocol, destination, spi, 0);
+    const auto index = find_matching_locked(family, protocol, destination, spi, 0);
     if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
         return false;
     }
@@ -532,14 +548,14 @@ bool lookup_inbound_locked(u8 protocol, const u8* destination, u32 spi, u32 low_
     return deduce_sequence(out.esn, out.replay_max_sequence, low_sequence, full_sequence);
 }
 
-bool lookup_index_locked(u8 protocol, const u8* destination, u32 spi, usize& index) {
-    index = find_matching_locked(protocol, destination, spi, 0);
+bool lookup_index_locked(u8 family, u8 protocol, const u8* destination, u32 spi, usize& index) {
+    index = find_matching_locked(family, protocol, destination, spi, 0);
     return index != MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
 }
 
-bool accept_replay_locked(u8 protocol, const u8* destination, u32 spi, u64 sequence) {
+bool accept_replay_locked(u8 family, u8 protocol, const u8* destination, u32 spi, u64 sequence) {
     usize index = 0;
-    if (!lookup_index_locked(protocol, destination, spi, index)) {
+    if (!lookup_index_locked(family, protocol, destination, spi, index)) {
         return false;
     }
     auto& entry = g_ipsec_entries[index];
@@ -573,10 +589,13 @@ bool accept_replay_locked(u8 protocol, const u8* destination, u32 spi, u64 seque
     return true;
 }
 
-bool lookup_outbound_locked(const u8* destination, u8 required_protocol, IpsecSaEntry& out, u64& sequence) {
+bool lookup_outbound_locked(u8 family, const u8* destination, u8 required_protocol, IpsecSaEntry& out, u64& sequence) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
         auto& entry = g_ipsec_entries[i];
         if (!entry.used) {
+            continue;
+        }
+        if (entry.family != family) {
             continue;
         }
         if (memcmp(entry.destination, destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
@@ -621,6 +640,7 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
         }
     }
     IpsecSaEntry entry{};
+    entry.family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     if (!parse_protocol(tokens[1], entry.protocol)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
@@ -674,7 +694,7 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
     entry.used = true;
     entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
     sync::IrqLockGuard guard(g_ipsec_lock);
-    const auto existing = find_matching_locked(entry.protocol, entry.destination, entry.spi, 0);
+    const auto existing = find_matching_locked(entry.family, entry.protocol, entry.destination, entry.spi, 0);
     if (existing != MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
         g_ipsec_entries[existing] = entry;
         return 0;
@@ -705,7 +725,7 @@ i64 apply_del_command(const ConfigToken* tokens, usize count) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     sync::IrqLockGuard guard(g_ipsec_lock);
-    const auto index = find_matching_locked(protocol, destination, spi, 0);
+    const auto index = find_matching_locked(MINIOS_NET_IPSEC_FAMILY_IPV6, protocol, destination, spi, 0);
     if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
         return MINIOS_NET_IPSEC_ERR_ENOENT;
     }
@@ -714,7 +734,10 @@ i64 apply_del_command(const ConfigToken* tokens, usize count) {
 }
 
 bool policy_entries_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry& right) {
-    if (left.direction != right.direction || left.source_prefix != right.source_prefix) {
+    if (left.family != right.family || left.direction != right.direction) {
+        return false;
+    }
+    if (left.source_prefix != right.source_prefix) {
         return false;
     }
     if (left.destination_prefix != right.destination_prefix || left.protocol != right.protocol) {
@@ -743,7 +766,10 @@ bool valid_policy_action(u8 action) {
 }
 
 bool policy_selectors_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry& right) {
-    if (left.direction != right.direction || left.source_prefix != right.source_prefix) {
+    if (left.family != right.family || left.direction != right.direction) {
+        return false;
+    }
+    if (left.source_prefix != right.source_prefix) {
         return false;
     }
     if (left.destination_prefix != right.destination_prefix || left.protocol != right.protocol) {
@@ -758,14 +784,14 @@ bool policy_selectors_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry
     return memcmp(left.destination, right.destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0;
 }
 
-const IpsecPolicyEntry* best_matching_policy_locked(u8 direction, const u8* source, const u8* destination, u8 protocol,
-                                                    u16 source_port, u16 destination_port) {
+const IpsecPolicyEntry* best_matching_policy_locked(u8 family, u8 direction, const u8* source, const u8* destination,
+                                                    u8 protocol, u16 source_port, u16 destination_port) {
     const IpsecPolicyEntry* best = nullptr;
     for (const auto& policy : g_ipsec_policies) {
         if (!policy.used) {
             continue;
         }
-        if (!policy_matches(policy, direction, source, destination, protocol, source_port, destination_port)) {
+        if (!policy_matches(policy, family, direction, source, destination, protocol, source_port, destination_port)) {
             continue;
         }
         if (!best || policy.priority < best->priority) {
@@ -798,6 +824,7 @@ i64 apply_policy_command(const ConfigToken* tokens, usize count) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     IpsecPolicyEntry entry{};
+    entry.family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     if (!parse_policy_direction(tokens[2], entry.direction)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
@@ -912,9 +939,9 @@ void record_replay(bool ah) {
     (void)g_ipsec_esp_replay.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
-bool replay_accept(u8 protocol, const u8* destination, u32 spi, u64 sequence) {
+bool replay_accept(u8 family, u8 protocol, const u8* destination, u32 spi, u64 sequence) {
     sync::IrqLockGuard guard(g_ipsec_lock);
-    return accept_replay_locked(protocol, destination, spi, sequence);
+    return accept_replay_locked(family, protocol, destination, spi, sequence);
 }
 
 void generate_iv(u8 iv[MINIOS_NET_IPSEC_ESP_IV_BYTES], u32 spi, u32 sequence) {
@@ -938,6 +965,357 @@ void format_hex_address(const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES], char* 
         out[i * 2 + 1] = MINIOS_NET_IPSEC_HEX_DIGITS_LOWER[address[i] & 0x0f];
     }
     out[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS] = '\0';
+}
+
+void format_address_for_family(u8 family, const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES], char* out) {
+    if (family != MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        format_hex_address(address, out);
+        return;
+    }
+    for (usize i = 0; i < MINIOS_NET_IPSEC_IPV4_ADDRESS_BYTES; ++i) {
+        out[i * 2] = MINIOS_NET_IPSEC_HEX_DIGITS_LOWER[address[i] >> MINIOS_NET_IPSEC_NIBBLE_BITS];
+        out[i * 2 + 1] = MINIOS_NET_IPSEC_HEX_DIGITS_LOWER[address[i] & 0x0f];
+    }
+    out[MINIOS_NET_IPSEC_IPV4_HEX_ADDRESS_DIGITS] = '\0';
+}
+
+void ipv4_address_bytes(u32 ip, u8 out[MINIOS_NET_IPSEC_ADDRESS_BYTES]) {
+    memset(out, 0, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+    out[0] = static_cast<u8>((ip >> 24) & MINIOS_NET_IPSEC_BYTE_MASK);
+    out[1] = static_cast<u8>((ip >> 16) & MINIOS_NET_IPSEC_BYTE_MASK);
+    out[2] = static_cast<u8>((ip >> 8) & MINIOS_NET_IPSEC_BYTE_MASK);
+    out[3] = static_cast<u8>(ip & MINIOS_NET_IPSEC_BYTE_MASK);
+}
+
+bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
+                            usize upper_length, IpsecSaEntry& sa, u64& sequence, bool& found, bool& drop) {
+    found = false;
+    drop = false;
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    extract_ports(upper_header, upper_length, upper_protocol, source_port, destination_port);
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    if (!any_policy_locked(family)) {
+        found = lookup_outbound_locked(family, dst, 0, sa, sequence);
+        return true;
+    }
+    const auto* const matched = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst,
+                                                            upper_protocol, source_port, destination_port);
+    if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
+        record_policy_drop();
+        drop = true;
+        return true;
+    }
+    if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+        found = lookup_outbound_locked(family, dst, matched->facade_protocol, sa, sequence);
+        if (!found) {
+            record_policy_drop();
+            drop = true;
+        }
+        return true;
+    }
+    return true;
+}
+
+bool encapsulate_transport(const IpsecSaEntry& sa, u64 sequence, u8 protected_protocol, usize outer_header_bytes,
+                           SkBuff* skb, u8& wire_protocol) {
+    if (sa.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
+        const auto header_bytes = MINIOS_NET_IPSEC_AH_FIXED_BYTES + static_cast<usize>(sa.auth_trunc_length);
+        if (skb->headroom() < header_bytes + outer_header_bytes) {
+            return false;
+        }
+        auto* const ah = skb->push(header_bytes);
+        if (!ah) {
+            return false;
+        }
+        memset(ah, 0, header_bytes);
+        ah[0] = protected_protocol;
+        ah[1] = static_cast<u8>(header_bytes / MINIOS_NET_IPSEC_AH_LENGTH_WORD - MINIOS_NET_IPSEC_AH_LENGTH_OFFSET);
+        write_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET, sa.spi);
+        write_be32(ah + MINIOS_NET_IPSEC_AH_SEQUENCE_OFFSET,
+                   static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
+        wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_AH;
+        return true;
+    }
+    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
+    const auto payload_length = skb->len();
+    const auto unpadded = payload_length + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
+    const auto padding = (MINIOS_NET_IPSEC_ESP_BLOCK_BYTES - (unpadded % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES)) %
+                         MINIOS_NET_IPSEC_ESP_BLOCK_BYTES;
+    const auto cipher_length = unpadded + padding;
+    if (skb->headroom() < MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + outer_header_bytes) {
+        return false;
+    }
+    if (skb->tailroom() < padding + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES + icv_length) {
+        return false;
+    }
+    auto* const padding_bytes = skb->put(padding);
+    if (padding && !padding_bytes) {
+        return false;
+    }
+    if (padding) {
+        memset(padding_bytes, 0, padding);
+    }
+    auto* const trailer = skb->put(MINIOS_NET_IPSEC_ESP_TRAILER_BYTES);
+    if (!trailer) {
+        return false;
+    }
+    trailer[0] = static_cast<u8>(padding);
+    trailer[1] = protected_protocol;
+    const auto prefix_length = MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES;
+    auto* const header = skb->push(prefix_length);
+    if (!header) {
+        return false;
+    }
+    write_be32(header + MINIOS_NET_IPSEC_ESP_SPI_OFFSET, sa.spi);
+    write_be32(header + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET,
+               static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
+    auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
+    generate_iv(iv, sa.spi, static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
+    if (!lib::aes128_cbc_encrypt(sa.crypt_key, iv, header + prefix_length, cipher_length)) {
+        return false;
+    }
+    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
+    lib::HmacSha256Context hmac{};
+    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
+    lib::hmac_sha256_update(hmac, header, prefix_length + cipher_length);
+    if (sa.esn) {
+        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
+        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+    }
+    lib::hmac_sha256_final(hmac, digest);
+    auto* const icv = skb->put(icv_length);
+    if (!icv) {
+        return false;
+    }
+    memcpy(icv, digest, icv_length);
+    wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_ESP;
+    return true;
+}
+
+bool finish_ah_common(SkBuff* skb, u8 family, const u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES],
+                      const u8* header_copy, usize header_length) {
+    if (!skb || !destination) {
+        return false;
+    }
+    if (!header_copy) {
+        return false;
+    }
+    if (skb->len() < header_length + MINIOS_NET_IPSEC_AH_FIXED_BYTES) {
+        return false;
+    }
+    const auto* const mutable_ah = skb->data + header_length;
+    const auto spi = read_be32(mutable_ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET);
+    IpsecSaEntry sa{};
+    bool found = false;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        found = lookup_outbound_ah_locked(family, destination, spi, sa);
+    }
+    if (!found) {
+        return false;
+    }
+    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
+    const auto ah_length = MINIOS_NET_IPSEC_AH_FIXED_BYTES + icv_length;
+    if (skb->len() < header_length + ah_length) {
+        return false;
+    }
+    auto* const icv = skb->data + header_length + MINIOS_NET_IPSEC_AH_ICV_OFFSET;
+    memset(icv, 0, icv_length);
+    lib::HmacSha256Context hmac{};
+    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
+    lib::hmac_sha256_update(hmac, header_copy, header_length);
+    lib::hmac_sha256_update(hmac, mutable_ah, skb->len() - header_length);
+    if (sa.esn) {
+        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+        write_be32(esn_high, skb->ipsec_esn_high);
+        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+    }
+    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
+    lib::hmac_sha256_final(hmac, digest);
+    memcpy(icv, digest, icv_length);
+    return true;
+}
+
+bool inbound_ah_common(SkBuff*& skb, u8& next_header, u8 family, const u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES],
+                       const u8* header_copy, usize header_length) {
+    if (!skb || !destination) {
+        record_result(true, false);
+        return false;
+    }
+    if (!header_copy) {
+        record_result(true, false);
+        return false;
+    }
+    if (skb->len() < MINIOS_NET_IPSEC_AH_FIXED_BYTES) {
+        record_result(true, false);
+        return false;
+    }
+    const auto* const ah = skb->data;
+    const auto following = ah[0];
+    const auto length_words = static_cast<usize>(ah[1]);
+    const auto ah_length = (length_words + MINIOS_NET_IPSEC_AH_LENGTH_OFFSET) * MINIOS_NET_IPSEC_AH_LENGTH_WORD;
+    if (!length_words || ah_length > skb->len()) {
+        record_result(true, false);
+        return false;
+    }
+    const auto spi = read_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET);
+    const auto sequence_low = read_be32(ah + MINIOS_NET_IPSEC_AH_SEQUENCE_OFFSET);
+    IpsecSaEntry sa{};
+    u64 sequence = 0;
+    bool found = false;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        found =
+            lookup_inbound_locked(family, MINIOS_NET_IPSEC_PROTOCOL_AH, destination, spi, sequence_low, sa, sequence);
+    }
+    if (!found) {
+        record_result(true, false);
+        return false;
+    }
+    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
+    if (ah_length != MINIOS_NET_IPSEC_AH_FIXED_BYTES + icv_length) {
+        record_result(true, false);
+        return false;
+    }
+    lib::HmacSha256Context hmac{};
+    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
+    lib::hmac_sha256_update(hmac, header_copy, header_length);
+    lib::hmac_sha256_update(hmac, ah, MINIOS_NET_IPSEC_AH_FIXED_BYTES);
+    const u8 zeros[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    lib::hmac_sha256_update(hmac, zeros, icv_length);
+    lib::hmac_sha256_update(hmac, ah + ah_length, skb->len() - ah_length);
+    if (sa.esn) {
+        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
+        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+    }
+    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
+    lib::hmac_sha256_final(hmac, digest);
+    if (!verify_icv(digest, ah + MINIOS_NET_IPSEC_AH_ICV_OFFSET, icv_length)) {
+        record_result(true, false);
+        return false;
+    }
+    if (!replay_accept(family, sa.protocol, destination, sa.spi, sequence)) {
+        record_replay(true);
+        return false;
+    }
+    skb->pull(ah_length);
+    next_header = following;
+    record_result(true, true);
+    return true;
+}
+
+bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
+                        const u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]) {
+    if (!skb || !destination) {
+        record_result(false, false);
+        return false;
+    }
+    const auto* const esp = skb->data;
+    if (skb->len() <
+        MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + MINIOS_NET_IPSEC_ESP_BLOCK_BYTES) {
+        record_result(false, false);
+        return false;
+    }
+    const auto spi = read_be32(esp + MINIOS_NET_IPSEC_ESP_SPI_OFFSET);
+    const auto sequence_low = read_be32(esp + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET);
+    IpsecSaEntry sa{};
+    u64 sequence = 0;
+    bool found = false;
+    {
+        sync::IrqLockGuard guard(g_ipsec_lock);
+        found =
+            lookup_inbound_locked(family, MINIOS_NET_IPSEC_PROTOCOL_ESP, destination, spi, sequence_low, sa, sequence);
+    }
+    if (!found) {
+        record_result(false, false);
+        return false;
+    }
+    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
+    const auto prefix_length = MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES;
+    if (skb->len() < prefix_length + icv_length) {
+        record_result(false, false);
+        return false;
+    }
+    const auto authenticated_length = skb->len() - icv_length;
+    const auto cipher_length = authenticated_length - prefix_length;
+    if (cipher_length < MINIOS_NET_IPSEC_ESP_BLOCK_BYTES || (cipher_length % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES) != 0) {
+        record_result(false, false);
+        return false;
+    }
+    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
+    lib::HmacSha256Context hmac{};
+    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
+    lib::hmac_sha256_update(hmac, esp, authenticated_length);
+    if (sa.esn) {
+        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
+        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+    }
+    lib::hmac_sha256_final(hmac, digest);
+    if (!verify_icv(digest, esp + authenticated_length, icv_length)) {
+        record_result(false, false);
+        return false;
+    }
+    auto* const ciphertext = skb->data + prefix_length;
+    const auto* const iv = esp + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
+    if (!lib::aes128_cbc_decrypt(sa.crypt_key, iv, ciphertext, cipher_length)) {
+        record_result(false, false);
+        return false;
+    }
+    const auto padding = static_cast<usize>(ciphertext[cipher_length - 2]);
+    const auto inner_protocol = ciphertext[cipher_length - 1];
+    if (padding > cipher_length - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES) {
+        record_result(false, false);
+        return false;
+    }
+    const auto payload_length = cipher_length - padding - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
+    if (!replay_accept(family, sa.protocol, destination, sa.spi, sequence)) {
+        record_replay(false);
+        return false;
+    }
+    memmove(skb->data, ciphertext, payload_length);
+    skb->tail = skb->data + payload_length;
+    next_header = inner_protocol;
+    record_result(false, true);
+    return true;
+}
+
+bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
+                          usize upper_length, bool decapsulated, u8 applied_protocol) {
+    if (!src || !dst) {
+        return false;
+    }
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    extract_ports(upper_header, upper_length, upper_protocol, source_port, destination_port);
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    if (!any_policy_locked(family)) {
+        return true;
+    }
+    const auto* const policy = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
+                                                           upper_protocol, source_port, destination_port);
+    if (!policy) {
+        return true;
+    }
+    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
+        return true;
+    }
+    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
+        record_policy_drop();
+        return false;
+    }
+    if (!decapsulated) {
+        record_policy_drop();
+        return false;
+    }
+    if (policy->facade_protocol != 0 && policy->facade_protocol != applied_protocol) {
+        record_policy_drop();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -993,6 +1371,7 @@ bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out) {
         return false;
     }
     out.used = true;
+    out.family = entry.family;
     out.protocol = entry.protocol;
     memcpy(out.source, entry.source, sizeof(out.source));
     memcpy(out.destination, entry.destination, sizeof(out.destination));
@@ -1020,6 +1399,7 @@ bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out) {
         return false;
     }
     out.used = true;
+    out.family = entry.family;
     out.direction = entry.direction;
     memcpy(out.source, entry.source, sizeof(out.source));
     memcpy(out.destination, entry.destination, sizeof(out.destination));
@@ -1038,6 +1418,9 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     if (!state.used) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    if (state.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && state.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
     if (state.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && state.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
@@ -1052,6 +1435,9 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     if (state.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && state.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    if (state.family == MINIOS_NET_IPSEC_FAMILY_IPV4 && state.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT) {
+        return MINIOS_NET_IPSEC_ERR_EOPNOTSUPP;
+    }
     if (state.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
         if (state.crypt_key_length != 0) {
             return MINIOS_NET_IPSEC_ERR_EINVAL;
@@ -1061,6 +1447,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     }
     IpsecSaEntry entry{};
     entry.used = true;
+    entry.family = state.family;
     entry.protocol = state.protocol;
     memcpy(entry.source, state.source, sizeof(entry.source));
     memcpy(entry.destination, state.destination, sizeof(entry.destination));
@@ -1076,7 +1463,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.esn = state.esn;
     entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
     sync::IrqLockGuard guard(g_ipsec_lock);
-    const auto existing = find_matching_locked(entry.protocol, entry.destination, entry.spi, 0);
+    const auto existing = find_matching_locked(entry.family, entry.protocol, entry.destination, entry.spi, 0);
     if (update_existing) {
         if (existing == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
             return MINIOS_NET_IPSEC_ERR_ENOENT;
@@ -1100,11 +1487,15 @@ i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, 
     if (!policy.used) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    if (policy.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && policy.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
     if (!valid_policy_direction(policy.direction)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    if (policy.source_prefix > MINIOS_NET_IPSEC_PREFIX_MAX_BITS ||
-        policy.destination_prefix > MINIOS_NET_IPSEC_PREFIX_MAX_BITS) {
+    const auto prefix_max = policy.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_IPSEC_PREFIX_MAX_BITS_IPV4
+                                                                          : MINIOS_NET_IPSEC_PREFIX_MAX_BITS;
+    if (policy.source_prefix > prefix_max || policy.destination_prefix > prefix_max) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     if (!valid_policy_action(policy.action)) {
@@ -1120,6 +1511,7 @@ i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, 
     }
     IpsecPolicyEntry entry{};
     entry.used = true;
+    entry.family = policy.family;
     entry.direction = policy.direction;
     memcpy(entry.source, policy.source, sizeof(entry.source));
     memcpy(entry.destination, policy.destination, sizeof(entry.destination));
@@ -1161,12 +1553,15 @@ i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, 
     return MINIOS_NET_IPSEC_ERR_ENOSPC;
 }
 
-bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi) {
+bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi) {
     if (!destination) {
         return false;
     }
+    if (family != MINIOS_NET_IPSEC_FAMILY_IPV4 && family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return false;
+    }
     sync::IrqLockGuard guard(g_ipsec_lock);
-    const auto index = find_matching_locked(protocol, destination, spi, 0);
+    const auto index = find_matching_locked(family, protocol, destination, spi, 0);
     if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
         return false;
     }
@@ -1219,13 +1614,15 @@ usize ipsec_format_status(char* out, usize capacity) {
             continue;
         }
         char address[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS + 1]{};
-        format_hex_address(entry.destination, address);
+        format_address_for_family(entry.family, entry.destination, address);
+        const auto* const family_word =
+            entry.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_IPSEC_FAMILY_IPV4_WORD : "";
         char suffix[MINIOS_NET_IPSEC_TUNNEL_TEXT_BYTES]{};
         if (entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
             char tunnel_source[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS + 1]{};
             char tunnel_destination[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS + 1]{};
-            format_hex_address(entry.tunnel_source, tunnel_source);
-            format_hex_address(entry.tunnel_destination, tunnel_destination);
+            format_address_for_family(entry.family, entry.tunnel_source, tunnel_source);
+            format_address_for_family(entry.family, entry.tunnel_destination, tunnel_destination);
             (void)lib::ksnprintf(suffix, sizeof(suffix), " tunnel %s %s", tunnel_source, tunnel_destination);
         }
         if (entry.esn) {
@@ -1235,8 +1632,8 @@ usize ipsec_format_status(char* out, usize capacity) {
         const auto* const protocol_name =
             entry.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH ? MINIOS_NET_IPSEC_ALG_AH : MINIOS_NET_IPSEC_ALG_ESP;
         const auto written =
-            lib::ksnprintf(out + used, capacity - used, "sa %s %s %08x auth_bits %u crypt_bits %u%s\n", protocol_name,
-                           address, entry.spi, static_cast<u32>(entry.auth_trunc_length) * 8U,
+            lib::ksnprintf(out + used, capacity - used, "sa %s %s%s %08x auth_bits %u crypt_bits %u%s\n", protocol_name,
+                           family_word, address, entry.spi, static_cast<u32>(entry.auth_trunc_length) * 8U,
                            static_cast<u32>(entry.crypt_key_length) * 8U, suffix);
         if (written <= 0 || static_cast<usize>(written) >= capacity - used) {
             return used;
@@ -1249,8 +1646,10 @@ usize ipsec_format_status(char* out, usize capacity) {
         }
         char source[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS + 1]{};
         char destination[MINIOS_NET_IPSEC_HEX_ADDRESS_DIGITS + 1]{};
-        format_hex_address(entry.source, source);
-        format_hex_address(entry.destination, destination);
+        format_address_for_family(entry.family, entry.source, source);
+        format_address_for_family(entry.family, entry.destination, destination);
+        const auto* const family_word =
+            entry.family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_IPSEC_FAMILY_IPV4_WORD : "";
         char protocol[MINIOS_NET_IPSEC_SELECTOR_TEXT_BYTES]{};
         char source_port[MINIOS_NET_IPSEC_SELECTOR_TEXT_BYTES]{};
         char destination_port[MINIOS_NET_IPSEC_SELECTOR_TEXT_BYTES]{};
@@ -1286,10 +1685,10 @@ usize ipsec_format_status(char* out, usize capacity) {
             entry.action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW   ? MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW_WORD
             : entry.action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK ? MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK_WORD
                                                                    : MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC_WORD;
-        const auto written = lib::ksnprintf(out + used, capacity - used, "policy %s %s/%u %s/%u %s %s %s %s%s\n",
-                                            direction_name, source, static_cast<u32>(entry.source_prefix), destination,
-                                            static_cast<u32>(entry.destination_prefix), protocol, source_port,
-                                            destination_port, action_name, facade);
+        const auto written = lib::ksnprintf(out + used, capacity - used, "policy %s %s%s/%u %s/%u %s %s %s %s%s\n",
+                                            direction_name, family_word, source, static_cast<u32>(entry.source_prefix),
+                                            destination, static_cast<u32>(entry.destination_prefix), protocol,
+                                            source_port, destination_port, action_name, facade);
         if (written <= 0 || static_cast<usize>(written) >= capacity - used) {
             return used;
         }
@@ -1313,37 +1712,18 @@ usize ipsec_format_status(char* out, usize capacity) {
 
 bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_protocol, const u8* upper_header,
                                  usize upper_length, bool decapsulated, u8 applied_protocol) {
-    if (!src || !dst) {
-        return false;
-    }
-    u16 source_port = 0;
-    u16 destination_port = 0;
-    extract_ports(upper_header, upper_length, upper_protocol, source_port, destination_port);
-    sync::IrqLockGuard guard(g_ipsec_lock);
-    if (!any_policy_locked()) {
-        return true;
-    }
-    const auto* const policy = best_matching_policy_locked(MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
-                                                           upper_protocol, source_port, destination_port);
-    if (!policy) {
-        return true;
-    }
-    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
-        return true;
-    }
-    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
-        record_policy_drop();
-        return false;
-    }
-    if (!decapsulated) {
-        record_policy_drop();
-        return false;
-    }
-    if (policy->facade_protocol != 0 && policy->facade_protocol != applied_protocol) {
-        record_policy_drop();
-        return false;
-    }
-    return true;
+    return policy_allows_common(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, upper_header, upper_length,
+                                decapsulated, applied_protocol);
+}
+
+bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, const u8* upper_header,
+                                      usize upper_length, bool decapsulated, u8 applied_protocol) {
+    u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    u8 dst[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    ipv4_address_bytes(src_ip, src);
+    ipv4_address_bytes(dst_ip, dst);
+    return policy_allows_common(MINIOS_NET_IPSEC_FAMILY_IPV4, src, dst, upper_protocol, upper_header, upper_length,
+                                decapsulated, applied_protocol);
 }
 
 bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protocol, SkBuff* skb, u8& wire_protocol,
@@ -1361,35 +1741,15 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
     }
     memcpy(outer_source, src, MINIOS_NET_IPSEC_ADDRESS_BYTES);
     memcpy(outer_destination, dst, MINIOS_NET_IPSEC_ADDRESS_BYTES);
-    u16 source_port = 0;
-    u16 destination_port = 0;
-    extract_ports(skb->data, skb->len(), upper_protocol, source_port, destination_port);
     IpsecSaEntry sa{};
     u64 sequence = 0;
     bool found = false;
-    {
-        sync::IrqLockGuard guard(g_ipsec_lock);
-        if (!any_policy_locked()) {
-            found = lookup_outbound_locked(dst, 0, sa, sequence);
-        } else {
-            const auto* const matched = best_matching_policy_locked(MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst,
-                                                                    upper_protocol, source_port, destination_port);
-            if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
-                record_policy_drop();
-                drop = true;
-                return true;
-            }
-            if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
-                found = lookup_outbound_locked(dst, matched->facade_protocol, sa, sequence);
-                if (!found) {
-                    record_policy_drop();
-                    drop = true;
-                    return true;
-                }
-            } else {
-                return true;
-            }
-        }
+    if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, skb->data, skb->len(), sa,
+                                sequence, found, drop)) {
+        return false;
+    }
+    if (drop) {
+        return true;
     }
     if (!found) {
         return true;
@@ -1419,80 +1779,39 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
         memcpy(outer_destination, sa.tunnel_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
         protected_protocol = MINIOS_NET_IPSEC_PROTOCOL_IPV6;
     }
-    if (sa.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
-        const auto header_bytes = MINIOS_NET_IPSEC_AH_FIXED_BYTES + static_cast<usize>(sa.auth_trunc_length);
-        if (skb->headroom() < header_bytes + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES) {
-            return false;
-        }
-        auto* const ah = skb->push(header_bytes);
-        if (!ah) {
-            return false;
-        }
-        memset(ah, 0, header_bytes);
-        ah[0] = protected_protocol;
-        ah[1] = static_cast<u8>(header_bytes / MINIOS_NET_IPSEC_AH_LENGTH_WORD - MINIOS_NET_IPSEC_AH_LENGTH_OFFSET);
-        write_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET, sa.spi);
-        write_be32(ah + MINIOS_NET_IPSEC_AH_SEQUENCE_OFFSET,
-                   static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
-        wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_AH;
+    return encapsulate_transport(sa, sequence, protected_protocol, MINIOS_NET_IPSEC_IPV6_HEADER_BYTES, skb,
+                                 wire_protocol);
+}
+
+bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb, u8& wire_protocol,
+                                 bool& drop) {
+    wire_protocol = upper_protocol;
+    drop = false;
+    if (!skb) {
+        return false;
+    }
+    u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    u8 dst[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    ipv4_address_bytes(src_ip, src);
+    ipv4_address_bytes(dst_ip, dst);
+    IpsecSaEntry sa{};
+    u64 sequence = 0;
+    bool found = false;
+    if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV4, src, dst, upper_protocol, skb->data, skb->len(), sa,
+                                sequence, found, drop)) {
+        return false;
+    }
+    if (drop) {
         return true;
     }
-    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
-    const auto payload_length = skb->len();
-    const auto unpadded = payload_length + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
-    const auto padding = (MINIOS_NET_IPSEC_ESP_BLOCK_BYTES - (unpadded % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES)) %
-                         MINIOS_NET_IPSEC_ESP_BLOCK_BYTES;
-    const auto cipher_length = unpadded + padding;
-    if (skb->headroom() <
-        MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES) {
+    if (!found) {
+        return true;
+    }
+    if (sa.family != MINIOS_NET_IPSEC_FAMILY_IPV4 || sa.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT) {
         return false;
     }
-    if (skb->tailroom() < padding + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES + icv_length) {
-        return false;
-    }
-    auto* const padding_bytes = skb->put(padding);
-    if (padding && !padding_bytes) {
-        return false;
-    }
-    if (padding) {
-        memset(padding_bytes, 0, padding);
-    }
-    auto* const trailer = skb->put(MINIOS_NET_IPSEC_ESP_TRAILER_BYTES);
-    if (!trailer) {
-        return false;
-    }
-    trailer[0] = static_cast<u8>(padding);
-    trailer[1] = protected_protocol;
-    const auto prefix_length = MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES;
-    auto* const header = skb->push(prefix_length);
-    if (!header) {
-        return false;
-    }
-    write_be32(header + MINIOS_NET_IPSEC_ESP_SPI_OFFSET, sa.spi);
-    write_be32(header + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET,
-               static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
-    auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
-    generate_iv(iv, sa.spi, static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
-    if (!lib::aes128_cbc_encrypt(sa.crypt_key, iv, header + prefix_length, cipher_length)) {
-        return false;
-    }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header, prefix_length + cipher_length);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
-    }
-    lib::hmac_sha256_final(hmac, digest);
-    auto* const icv = skb->put(icv_length);
-    if (!icv) {
-        return false;
-    }
-    memcpy(icv, digest, icv_length);
-    wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_ESP;
-    return true;
+    skb->ipsec_esn_high = sa.esn ? static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS) : 0;
+    return encapsulate_transport(sa, sequence, upper_protocol, MINIOS_NET_IPSEC_IPV4_HEADER_BYTES, skb, wire_protocol);
 }
 
 bool ipsec_outbound_finish_ah(const void* ipv6_header, SkBuff* skb) {
@@ -1503,23 +1822,7 @@ bool ipsec_outbound_finish_ah(const void* ipv6_header, SkBuff* skb) {
     if (skb->len() < MINIOS_NET_IPSEC_IPV6_HEADER_BYTES + MINIOS_NET_IPSEC_AH_FIXED_BYTES) {
         return false;
     }
-    const auto* const ah = header + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES;
-    if (header[6] != MINIOS_NET_IPSEC_PROTOCOL_AH) {
-        return false;
-    }
-    const auto spi = read_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET);
-    IpsecSaEntry sa{};
-    bool found = false;
-    {
-        sync::IrqLockGuard guard(g_ipsec_lock);
-        found = lookup_outbound_ah_locked(header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET, spi, sa);
-    }
-    if (!found) {
-        return false;
-    }
-    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
-    const auto ah_length = MINIOS_NET_IPSEC_AH_FIXED_BYTES + icv_length;
-    if (skb->len() < MINIOS_NET_IPSEC_IPV6_HEADER_BYTES + ah_length) {
+    if (header[MINIOS_NET_IPSEC_IPV6_NEXT_HEADER_OFFSET] != MINIOS_NET_IPSEC_PROTOCOL_AH) {
         return false;
     }
     u8 header_copy[MINIOS_NET_IPSEC_IPV6_HEADER_BYTES]{};
@@ -1528,58 +1831,42 @@ bool ipsec_outbound_finish_ah(const void* ipv6_header, SkBuff* skb) {
     header_copy[1] = 0;
     header_copy[2] = 0;
     header_copy[3] = 0;
-    header_copy[7] = 0;
-    const auto* const mutable_ah = skb->data + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES;
-    auto* const icv = skb->data + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES + MINIOS_NET_IPSEC_AH_ICV_OFFSET;
-    memset(icv, 0, icv_length);
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header_copy, sizeof(header_copy));
-    lib::hmac_sha256_update(hmac, mutable_ah, skb->len() - MINIOS_NET_IPSEC_IPV6_HEADER_BYTES);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, skb->ipsec_esn_high);
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+    header_copy[MINIOS_NET_IPSEC_IPV6_HOP_LIMIT_OFFSET] = 0;
+    return finish_ah_common(skb, MINIOS_NET_IPSEC_FAMILY_IPV6, header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET,
+                            header_copy, MINIOS_NET_IPSEC_IPV6_HEADER_BYTES);
+}
+
+bool ipsec_outbound_finish_ah_ipv4(const void* ipv4_header, SkBuff* skb) {
+    if (!ipv4_header || !skb) {
+        return false;
     }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::hmac_sha256_final(hmac, digest);
-    memcpy(icv, digest, icv_length);
-    return true;
+    const auto* const header = static_cast<const u8*>(ipv4_header);
+    const auto header_length =
+        static_cast<usize>(header[0] & MINIOS_NET_IPSEC_IPV4_IHL_MASK) * MINIOS_NET_IPSEC_IPV4_HEADER_UNIT_BYTES;
+    if (header_length < MINIOS_NET_IPSEC_IPV4_HEADER_BYTES || header_length > MINIOS_NET_IPSEC_IPV4_MAX_HEADER_BYTES) {
+        return false;
+    }
+    if (skb->len() < header_length + MINIOS_NET_IPSEC_AH_FIXED_BYTES) {
+        return false;
+    }
+    if (header[MINIOS_NET_IPSEC_IPV4_PROTOCOL_OFFSET] != MINIOS_NET_IPSEC_PROTOCOL_AH) {
+        return false;
+    }
+    u8 header_copy[MINIOS_NET_IPSEC_IPV4_MAX_HEADER_BYTES]{};
+    memcpy(header_copy, header, header_length);
+    header_copy[MINIOS_NET_IPSEC_IPV4_TOS_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET + 1] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_TTL_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET + 1] = 0;
+    u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    memcpy(destination, header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
+    return finish_ah_common(skb, MINIOS_NET_IPSEC_FAMILY_IPV4, destination, header_copy, header_length);
 }
 
 bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header) {
     if (!skb || !ipv6_header) {
-        record_result(true, false);
-        return false;
-    }
-    if (skb->len() < MINIOS_NET_IPSEC_AH_FIXED_BYTES) {
-        record_result(true, false);
-        return false;
-    }
-    const auto* const ah = skb->data;
-    const auto following = ah[0];
-    const auto length_words = static_cast<usize>(ah[1]);
-    const auto ah_length = (length_words + MINIOS_NET_IPSEC_AH_LENGTH_OFFSET) * MINIOS_NET_IPSEC_AH_LENGTH_WORD;
-    if (!length_words || ah_length > skb->len()) {
-        record_result(true, false);
-        return false;
-    }
-    const auto spi = read_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET);
-    const auto sequence_low = read_be32(ah + MINIOS_NET_IPSEC_AH_SEQUENCE_OFFSET);
-    IpsecSaEntry sa{};
-    u64 sequence = 0;
-    bool found = false;
-    {
-        sync::IrqLockGuard guard(g_ipsec_lock);
-        found = lookup_inbound_locked(MINIOS_NET_IPSEC_PROTOCOL_AH, ipv6_header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET,
-                                      spi, sequence_low, sa, sequence);
-    }
-    if (!found) {
-        record_result(true, false);
-        return false;
-    }
-    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
-    if (ah_length != MINIOS_NET_IPSEC_AH_FIXED_BYTES + icv_length) {
         record_result(true, false);
         return false;
     }
@@ -1589,33 +1876,35 @@ bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header) {
     header_copy[1] = 0;
     header_copy[2] = 0;
     header_copy[3] = 0;
-    header_copy[7] = 0;
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header_copy, sizeof(header_copy));
-    lib::hmac_sha256_update(hmac, ah, MINIOS_NET_IPSEC_AH_FIXED_BYTES);
-    const u8 zeros[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
-    lib::hmac_sha256_update(hmac, zeros, icv_length);
-    lib::hmac_sha256_update(hmac, ah + ah_length, skb->len() - ah_length);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
-    }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::hmac_sha256_final(hmac, digest);
-    if (!verify_icv(digest, ah + MINIOS_NET_IPSEC_AH_ICV_OFFSET, icv_length)) {
+    header_copy[MINIOS_NET_IPSEC_IPV6_HOP_LIMIT_OFFSET] = 0;
+    return inbound_ah_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6,
+                             ipv6_header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET, header_copy,
+                             MINIOS_NET_IPSEC_IPV6_HEADER_BYTES);
+}
+
+bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header) {
+    if (!skb || !ipv4_header) {
         record_result(true, false);
         return false;
     }
-    if (!replay_accept(sa.protocol, ipv6_header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET, sa.spi, sequence)) {
-        record_replay(true);
+    const auto* const header = static_cast<const u8*>(ipv4_header);
+    const auto header_length =
+        static_cast<usize>(header[0] & MINIOS_NET_IPSEC_IPV4_IHL_MASK) * MINIOS_NET_IPSEC_IPV4_HEADER_UNIT_BYTES;
+    if (header_length < MINIOS_NET_IPSEC_IPV4_HEADER_BYTES || header_length > MINIOS_NET_IPSEC_IPV4_MAX_HEADER_BYTES) {
+        record_result(true, false);
         return false;
     }
-    skb->pull(ah_length);
-    next_header = following;
-    record_result(true, true);
-    return true;
+    u8 header_copy[MINIOS_NET_IPSEC_IPV4_MAX_HEADER_BYTES]{};
+    memcpy(header_copy, header, header_length);
+    header_copy[MINIOS_NET_IPSEC_IPV4_TOS_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET + 1] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_TTL_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET] = 0;
+    header_copy[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET + 1] = 0;
+    u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    memcpy(destination, header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
+    return inbound_ah_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination, header_copy, header_length);
 }
 
 bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header) {
@@ -1623,73 +1912,17 @@ bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header) {
         record_result(false, false);
         return false;
     }
-    const auto* const esp = skb->data;
-    if (skb->len() <
-        MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + MINIOS_NET_IPSEC_ESP_BLOCK_BYTES) {
+    return inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6, skb->dst_ip6);
+}
+
+bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header) {
+    if (!skb || !ipv4_header) {
         record_result(false, false);
         return false;
     }
-    const auto spi = read_be32(esp + MINIOS_NET_IPSEC_ESP_SPI_OFFSET);
-    const auto sequence_low = read_be32(esp + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET);
-    IpsecSaEntry sa{};
-    u64 sequence = 0;
-    bool found = false;
-    {
-        sync::IrqLockGuard guard(g_ipsec_lock);
-        found = lookup_inbound_locked(MINIOS_NET_IPSEC_PROTOCOL_ESP, skb->dst_ip6, spi, sequence_low, sa, sequence);
-    }
-    if (!found) {
-        record_result(false, false);
-        return false;
-    }
-    const auto icv_length = static_cast<usize>(sa.auth_trunc_length);
-    const auto prefix_length = MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES;
-    if (skb->len() < prefix_length + icv_length) {
-        record_result(false, false);
-        return false;
-    }
-    const auto authenticated_length = skb->len() - icv_length;
-    const auto cipher_length = authenticated_length - prefix_length;
-    if (cipher_length < MINIOS_NET_IPSEC_ESP_BLOCK_BYTES || (cipher_length % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES) != 0) {
-        record_result(false, false);
-        return false;
-    }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, esp, authenticated_length);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
-    }
-    lib::hmac_sha256_final(hmac, digest);
-    if (!verify_icv(digest, esp + authenticated_length, icv_length)) {
-        record_result(false, false);
-        return false;
-    }
-    auto* const ciphertext = skb->data + prefix_length;
-    const auto* const iv = esp + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
-    if (!lib::aes128_cbc_decrypt(sa.crypt_key, iv, ciphertext, cipher_length)) {
-        record_result(false, false);
-        return false;
-    }
-    const auto padding = static_cast<usize>(ciphertext[cipher_length - 2]);
-    const auto inner_protocol = ciphertext[cipher_length - 1];
-    if (padding > cipher_length - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES) {
-        record_result(false, false);
-        return false;
-    }
-    const auto payload_length = cipher_length - padding - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
-    if (!replay_accept(sa.protocol, skb->dst_ip6, sa.spi, sequence)) {
-        record_replay(false);
-        return false;
-    }
-    memmove(skb->data, ciphertext, payload_length);
-    skb->tail = skb->data + payload_length;
-    next_header = inner_protocol;
-    record_result(false, true);
-    return true;
+    u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    memcpy(destination, ipv4_header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
+    return inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination);
 }
 
 }  // namespace net

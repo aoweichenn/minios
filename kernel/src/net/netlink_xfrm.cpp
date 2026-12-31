@@ -2,7 +2,6 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/endian.hpp>
-#include <lib/kprintf.hpp>
 #include <lib/list.hpp>
 #include <lib/string.hpp>
 #include <net/ipsec.hpp>
@@ -71,6 +70,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_TMPL = 5;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_AUTH_TRUNC = 20;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_REPLAY_ESN_VAL = 23;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR = 33;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET = 2;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET6 = 10;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN = 0;
@@ -84,6 +84,8 @@ constexpr u8 MINIOS_NET_NETLINK_XFRM_SHARE_ANY = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_PORT_MASK_ANY = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_PORT_MASK_EXACT = 0xffff;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_ALGO_MASK_ALL = 0xffffffffU;
+constexpr u8 MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4 = 32;
+constexpr u8 MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6 = 128;
 constexpr u8 MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE = 8;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AUTH_TRUNC_DEFAULT_BITS = 256;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AUTH_TRUNC_MIN_BITS = 96;
@@ -106,7 +108,6 @@ constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_ENOBUFS = -105;
 constexpr i64 MINIOS_NET_NETLINK_XFRM_ERR_ECONNREFUSED = -111;
 constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_NAME[] = "hmac(sha256)";
 constexpr char MINIOS_NET_NETLINK_XFRM_CRYPT_NAME[] = "cbc(aes)";
-constexpr char MINIOS_NET_NETLINK_XFRM_HEX_DIGITS[] = "0123456789abcdef";
 
 struct NetlinkHeader {
     u32 length;
@@ -133,6 +134,43 @@ struct XfrmAddress {
     u8 bytes[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES];
 };
 static_assert(sizeof(XfrmAddress) == MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+
+bool xfrm_family_to_ipsec(u16 family, u8& out) {
+    if (family == MINIOS_NET_NETLINK_XFRM_AF_INET) {
+        out = MINIOS_NET_IPSEC_FAMILY_IPV4;
+        return true;
+    }
+    if (family == MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+        out = MINIOS_NET_IPSEC_FAMILY_IPV6;
+        return true;
+    }
+    return false;
+}
+
+u16 ipsec_family_to_xfrm(u8 family) {
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        return MINIOS_NET_NETLINK_XFRM_AF_INET;
+    }
+    return MINIOS_NET_NETLINK_XFRM_AF_INET6;
+}
+
+void copy_xfrm_address(u8 family, const XfrmAddress& source, u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]) {
+    memset(destination, 0, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        memcpy(destination, source.bytes, 4);
+        return;
+    }
+    memcpy(destination, source.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+}
+
+void copy_to_xfrm_address(u8 family, const u8 source[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES], XfrmAddress& destination) {
+    memset(destination.bytes, 0, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        memcpy(destination.bytes, source, 4);
+        return;
+    }
+    memcpy(destination.bytes, source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+}
 
 struct XfrmId {
     XfrmAddress daddr;
@@ -345,14 +383,6 @@ bool append_raw_attr(u8* buffer, usize capacity, usize& used, u16 type, const vo
     return append_bytes(buffer, capacity, used, payload, length);
 }
 
-void format_hex(const u8* data, usize length, char* out) {
-    for (usize i = 0; i < length; ++i) {
-        out[i * 2] = MINIOS_NET_NETLINK_XFRM_HEX_DIGITS[data[i] >> 4U];
-        out[i * 2 + 1] = MINIOS_NET_NETLINK_XFRM_HEX_DIGITS[data[i] & 0x0fU];
-    }
-    out[length * 2] = '\0';
-}
-
 bool name_equals(const char* stored, usize stored_capacity, const char* expected) {
     usize length = 0;
     while (length < stored_capacity && stored[length] != '\0') {
@@ -455,10 +485,9 @@ void fill_user_sa_info(XfrmUsersaInfo& info, const IpsecStateSnapshot& state) {
     info = {};
     info.id.spi = lib::bswap32(state.spi);
     info.id.proto = state.protocol;
-    memcpy(info.id.daddr.bytes, state.destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
-    if (state.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
-        memcpy(info.saddr.bytes, state.tunnel_source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
-    }
+    copy_to_xfrm_address(state.family, state.destination, info.id.daddr);
+    const u8* const source = state.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? state.tunnel_source : state.source;
+    copy_to_xfrm_address(state.family, source, info.saddr);
     info.lft.soft_byte_limit = UINT64_MAX;
     info.lft.hard_byte_limit = UINT64_MAX;
     info.lft.soft_packet_limit = UINT64_MAX;
@@ -467,7 +496,7 @@ void fill_user_sa_info(XfrmUsersaInfo& info, const IpsecStateSnapshot& state) {
     info.lft.hard_add_expires_seconds = UINT64_MAX;
     info.lft.soft_use_expires_seconds = UINT64_MAX;
     info.lft.hard_use_expires_seconds = UINT64_MAX;
-    info.family = MINIOS_NET_NETLINK_XFRM_AF_INET6;
+    info.family = ipsec_family_to_xfrm(state.family);
     info.mode = state.mode;
     info.replay_window = static_cast<u8>(MINIOS_NET_NETLINK_XFRM_REPLAY_WINDOW_MAX);
     if (state.esn) {
@@ -535,8 +564,8 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
                           usize capacity, usize& length) {
     usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
     XfrmUserpolicyInfo info{};
-    memcpy(info.sel.daddr.bytes, policy.destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
-    memcpy(info.sel.saddr.bytes, policy.source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+    copy_to_xfrm_address(policy.family, policy.destination, info.sel.daddr);
+    copy_to_xfrm_address(policy.family, policy.source, info.sel.saddr);
     if (policy.destination_port) {
         info.sel.dport = swap16(policy.destination_port);
         info.sel.dport_mask = MINIOS_NET_NETLINK_XFRM_PORT_MASK_EXACT;
@@ -545,7 +574,7 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
         info.sel.sport = swap16(policy.source_port);
         info.sel.sport_mask = MINIOS_NET_NETLINK_XFRM_PORT_MASK_EXACT;
     }
-    info.sel.family = MINIOS_NET_NETLINK_XFRM_AF_INET6;
+    info.sel.family = ipsec_family_to_xfrm(policy.family);
     info.sel.prefixlen_d = policy.destination_prefix;
     info.sel.prefixlen_s = policy.source_prefix;
     info.sel.proto = policy.protocol;
@@ -575,10 +604,10 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
     }
     if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
         XfrmUserTmpl tmpl{};
-        memcpy(tmpl.id.daddr.bytes, policy.destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+        copy_to_xfrm_address(policy.family, policy.destination, tmpl.id.daddr);
         tmpl.id.proto = policy.facade_protocol;
-        tmpl.family = MINIOS_NET_NETLINK_XFRM_AF_INET6;
-        memcpy(tmpl.saddr.bytes, policy.source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
+        tmpl.family = ipsec_family_to_xfrm(policy.family);
+        copy_to_xfrm_address(policy.family, policy.source, tmpl.saddr);
         tmpl.mode = MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT;
         tmpl.share = MINIOS_NET_NETLINK_XFRM_SHARE_ANY;
         tmpl.aalgos = MINIOS_NET_NETLINK_XFRM_ALGO_MASK_ALL;
@@ -611,59 +640,25 @@ bool parse_port(const u16* port_value, u16 mask, u16& out) {
     return true;
 }
 
-bool selector_to_policy_text(const XfrmSelector& sel, const char* direction, const char* action, const char* facade,
-                             char* line, usize capacity) {
-    if (sel.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
-        return false;
-    }
-    u16 sport = 0;
-    u16 dport = 0;
-    if (!parse_port(&sel.sport, sel.sport_mask, sport)) {
-        return false;
-    }
-    if (!parse_port(&sel.dport, sel.dport_mask, dport)) {
-        return false;
-    }
-    char source[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES * 2 + 1]{};
-    char destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES * 2 + 1]{};
-    format_hex(sel.saddr.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES, source);
-    format_hex(sel.daddr.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES, destination);
-    char protocol[8]{};
-    char sport_text[8]{};
-    char dport_text[8]{};
-    if (sel.proto) {
-        (void)lib::ksnprintf(protocol, sizeof(protocol), "%u", static_cast<u32>(sel.proto));
-    } else {
-        memcpy(protocol, "any", 4);
-    }
-    if (sport) {
-        (void)lib::ksnprintf(sport_text, sizeof(sport_text), "%u", static_cast<u32>(sport));
-    } else {
-        memcpy(sport_text, "any", 4);
-    }
-    if (dport) {
-        (void)lib::ksnprintf(dport_text, sizeof(dport_text), "%u", static_cast<u32>(dport));
-    } else {
-        memcpy(dport_text, "any", 4);
-    }
-    const auto written =
-        lib::ksnprintf(line, capacity, "policy add %s %s/%u %s/%u %s %s %s %s%s\n", direction, source,
-                       static_cast<u32>(sel.prefixlen_s), destination, static_cast<u32>(sel.prefixlen_d), protocol,
-                       sport_text, dport_text, action, facade ? facade : "");
-    return written > 0 && static_cast<usize>(written) < capacity;
-}
-
 bool selector_matches_policy(const XfrmSelector& sel, const IpsecPolicySnapshot& policy) {
-    if (sel.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(sel.family, family)) {
+        return false;
+    }
+    if (policy.family != family) {
         return false;
     }
     if (sel.prefixlen_s != policy.source_prefix || sel.prefixlen_d != policy.destination_prefix) {
         return false;
     }
-    if (memcmp(sel.saddr.bytes, policy.source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
+    u8 source[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    copy_xfrm_address(family, sel.saddr, source);
+    copy_xfrm_address(family, sel.daddr, destination);
+    if (memcmp(source, policy.source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
         return false;
     }
-    if (memcmp(sel.daddr.bytes, policy.destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
+    if (memcmp(destination, policy.destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
         return false;
     }
     if (sel.proto != policy.protocol) {
@@ -680,16 +675,19 @@ bool selector_matches_policy(const XfrmSelector& sel, const IpsecPolicySnapshot&
     return sport == policy.source_port && dport == policy.destination_port;
 }
 
-bool state_exists(u8 protocol, const XfrmAddress& destination, u32 spi) {
+bool state_exists(u8 family, u8 protocol, const u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES], u32 spi) {
     for (usize slot = 0; slot < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++slot) {
         IpsecStateSnapshot snapshot{};
         if (!ipsec_state_snapshot(slot, snapshot)) {
             continue;
         }
+        if (snapshot.family != family) {
+            continue;
+        }
         if (snapshot.protocol != protocol || snapshot.spi != spi) {
             continue;
         }
-        if (memcmp(snapshot.destination, destination.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) == 0) {
+        if (memcmp(snapshot.destination, destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) == 0) {
             return true;
         }
     }
@@ -792,26 +790,6 @@ bool parse_crypt_attr(const u8* payload, usize length, u8 crypt_key[MINIOS_NET_I
     return true;
 }
 
-bool delete_matching_policies(const XfrmSelector& sel, u8 direction) {
-    bool removed = false;
-    for (usize slot = 0; slot < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++slot) {
-        IpsecPolicySnapshot policy{};
-        if (!ipsec_policy_snapshot(slot, policy)) {
-            continue;
-        }
-        if (policy.direction != direction) {
-            continue;
-        }
-        if (!selector_matches_policy(sel, policy)) {
-            continue;
-        }
-        if (ipsec_delete_policy_slot(slot)) {
-            removed = true;
-        }
-    }
-    return removed;
-}
-
 bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
     if (!current_has_admin()) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
@@ -821,7 +799,8 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     }
     XfrmUsersaInfo info{};
     memcpy(&info, payload, sizeof(info));
-    if (info.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(info.family, family)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
     }
     if (info.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT) {
@@ -936,36 +915,38 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
     const auto spi = lib::bswap32(info.id.spi);
-    const auto exists = state_exists(protocol, info.id.daddr, spi);
+    u8 source[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    copy_xfrm_address(family, info.saddr, source);
+    copy_xfrm_address(family, info.id.daddr, destination);
+    const auto exists = state_exists(family, protocol, destination, spi);
+    bool update_existing = false;
     if (header.type == MINIOS_NET_NETLINK_XFRM_MSG_UPDSA) {
         if (!exists) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_ENOENT));
         }
-    } else if (exists && (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_EXCL)) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EEXIST));
+        update_existing = true;
+    } else if (exists) {
+        if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_EXCL) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EEXIST));
+        }
+        update_existing = true;
     }
-    char address[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES * 2 + 1]{};
-    char auth_hex[MINIOS_NET_IPSEC_KEY_MAX_BYTES * 2 + 1]{};
-    char crypt_hex[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES * 2 + 1]{};
-    format_hex(info.id.daddr.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES, address);
-    format_hex(auth_key, auth_key_length, auth_hex);
-    format_hex(crypt_key, crypt_key_length, crypt_hex);
-    char line[512]{};
-    int written = 0;
-    const char* const esn_suffix = esn_requested ? " esn" : "";
-    if (protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
-        written = lib::ksnprintf(line, sizeof(line), "add ah %s %08x %s - %u%s\n", address, spi, auth_hex,
-                                 static_cast<u32>(auth_trunc_length) * MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE,
-                                 esn_suffix);
-    } else {
-        written = lib::ksnprintf(line, sizeof(line), "add esp %s %08x %s %s %u%s\n", address, spi, auth_hex, crypt_hex,
-                                 static_cast<u32>(auth_trunc_length) * MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE,
-                                 esn_suffix);
-    }
-    if (written <= 0 || static_cast<usize>(written) >= sizeof(line)) {
-        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
-    }
-    const auto applied = ipsec_apply_config_text(line, static_cast<usize>(written));
+    IpsecStateSnapshot state{};
+    state.used = true;
+    state.family = family;
+    state.protocol = protocol;
+    memcpy(state.source, source, sizeof(state.source));
+    memcpy(state.destination, destination, sizeof(state.destination));
+    state.spi = spi;
+    memcpy(state.auth_key, auth_key, sizeof(state.auth_key));
+    state.auth_key_length = auth_key_length;
+    state.auth_trunc_length = auth_trunc_length;
+    memcpy(state.crypt_key, crypt_key, sizeof(state.crypt_key));
+    state.crypt_key_length = crypt_key_length;
+    state.mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    state.esn = esn_requested;
+    const auto applied = ipsec_add_state(state, update_existing);
     if (applied < 0) {
         return emit_error(socket, header, static_cast<i32>(applied));
     }
@@ -984,13 +965,16 @@ bool process_del_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     }
     XfrmUsersaId id{};
     memcpy(&id, payload, sizeof(id));
-    if (id.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(id.family, family)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
     }
     if (id.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && id.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
     }
-    if (!ipsec_delete_state(id.proto, id.daddr.bytes, lib::bswap32(id.spi))) {
+    u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    copy_xfrm_address(family, id.daddr, destination);
+    if (!ipsec_delete_state(family, id.proto, destination, lib::bswap32(id.spi))) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_ENOENT));
     }
     if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_ACK) {
@@ -1023,22 +1007,28 @@ bool process_get_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     }
     XfrmUsersaId id{};
     memcpy(&id, payload, sizeof(id));
-    if (id.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(id.family, family)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
     }
     if (id.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && id.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
     }
     const auto spi = lib::bswap32(id.spi);
+    u8 destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    copy_xfrm_address(family, id.daddr, destination);
     for (usize slot = 0; slot < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++slot) {
         IpsecStateSnapshot state{};
         if (!ipsec_state_snapshot(slot, state)) {
             continue;
         }
+        if (state.family != family) {
+            continue;
+        }
         if (state.protocol != id.proto || state.spi != spi) {
             continue;
         }
-        if (memcmp(state.destination, id.daddr.bytes, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
+        if (memcmp(state.destination, destination, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES) != 0) {
             continue;
         }
         usize length = 0;
@@ -1076,7 +1066,8 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     }
     XfrmUserpolicyInfo info{};
     memcpy(&info, payload, sizeof(info));
-    if (info.sel.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+    u8 family = 0;
+    if (!xfrm_family_to_ipsec(info.sel.family, family)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
     }
     if (info.sel.ifindex != 0 || info.sel.user != 0) {
@@ -1085,14 +1076,16 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     if (info.flags != 0 || info.share != MINIOS_NET_NETLINK_XFRM_SHARE_ANY) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
+    const auto prefix_max = family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV4
+                                                                   : MINIOS_NET_NETLINK_XFRM_PREFIX_MAX_BITS_IPV6;
+    if (info.sel.prefixlen_s > prefix_max || info.sel.prefixlen_d > prefix_max) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+    }
     u8 direction = 0;
-    const char* direction_text = nullptr;
     if (info.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
         direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-        direction_text = "in";
     } else if (info.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
         direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-        direction_text = "out";
     } else {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
@@ -1126,8 +1119,12 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
         }
         XfrmUserTmpl tmpl{};
         memcpy(&tmpl, attribute_payload, sizeof(tmpl));
-        if (tmpl.family != MINIOS_NET_NETLINK_XFRM_AF_INET6) {
+        u8 template_family = 0;
+        if (!xfrm_family_to_ipsec(tmpl.family, template_family)) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
+        }
+        if (template_family != family) {
+            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
         }
         if (tmpl.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
@@ -1142,32 +1139,43 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     if (attribute_offset != attributes_length) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
-    const char* action_text = nullptr;
+    u8 action = 0;
     if (info.action == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_BLOCK) {
         if (template_present) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
         }
-        action_text = "block";
+        action = MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
     } else if (info.action == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_ALLOW) {
-        action_text = template_present ? "ipsec" : "allow";
+        action = template_present ? MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC : MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW;
     } else {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
-    const char* facade_suffix = "";
-    if (template_present) {
-        facade_suffix = facade_protocol == MINIOS_NET_IPSEC_PROTOCOL_AH ? " ah" : " esp";
-    }
-    char line[512]{};
-    if (!selector_to_policy_text(info.sel, direction_text, action_text, facade_suffix, line, sizeof(line))) {
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    if (!parse_port(&info.sel.sport, info.sel.sport_mask, source_port) ||
+        !parse_port(&info.sel.dport, info.sel.dport_mask, destination_port)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
-    if (policy_exists(info.sel, direction)) {
-        if (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_EXCL) {
-            return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EEXIST));
-        }
-        (void)delete_matching_policies(info.sel, direction);
+    IpsecPolicySnapshot policy{};
+    policy.used = true;
+    policy.family = family;
+    policy.direction = direction;
+    copy_xfrm_address(family, info.sel.saddr, policy.source);
+    copy_xfrm_address(family, info.sel.daddr, policy.destination);
+    policy.source_prefix = info.sel.prefixlen_s;
+    policy.destination_prefix = info.sel.prefixlen_d;
+    policy.protocol = info.sel.proto;
+    policy.source_port = source_port;
+    policy.destination_port = destination_port;
+    policy.action = action;
+    policy.facade_protocol = template_present ? facade_protocol : 0;
+    policy.priority = info.priority;
+    const bool exists = policy_exists(info.sel, direction);
+    if (exists && (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_EXCL)) {
+        return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EEXIST));
     }
-    const auto applied = ipsec_apply_config_text(line, strlen(line));
+    usize slot = 0;
+    const auto applied = ipsec_store_policy(policy, exists, slot);
     if (applied < 0) {
         return emit_error(socket, header, static_cast<i32>(applied));
     }

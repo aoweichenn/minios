@@ -17,6 +17,8 @@ constexpr usize MINIOS_NET_IPSEC_MAX_SA_ENTRIES = 8;
 constexpr usize MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES = 16;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_ESP = 50;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_AH = 51;
+constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV4 = 4;
+constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV6 = 6;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TRANSPORT = 0;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TUNNEL = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
@@ -29,11 +31,13 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_EINVAL = -22;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOSPC = -28;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENOENT = -2;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EEXIST = -17;
+constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
 
 struct IpsecStateSnapshot {
     bool used = false;
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 protocol = 0;
     u8 source[16]{};
     u8 destination[16]{};
@@ -51,6 +55,7 @@ struct IpsecStateSnapshot {
 
 struct IpsecPolicySnapshot {
     bool used = false;
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 direction = 0;
     u8 source[16]{};
     u8 destination[16]{};
@@ -68,7 +73,7 @@ struct IpsecPolicySnapshot {
 [[nodiscard]] bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out);
 [[nodiscard]] i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
-[[nodiscard]] bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi);
+[[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);
 void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_delete_policy_slot(usize slot);
@@ -82,5 +87,14 @@ void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_protocol,
                                                const u8* upper_header, usize upper_length, bool decapsulated,
                                                u8 applied_protocol);
+
+// IPv4 传输模式：IPv4 地址以主机字节序传入，IPv6 公共路径保持不变。
+[[nodiscard]] bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb,
+                                               u8& wire_protocol, bool& drop);
+[[nodiscard]] bool ipsec_outbound_finish_ah_ipv4(const void* ipv4_header, SkBuff* skb);
+[[nodiscard]] bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
+[[nodiscard]] bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
+[[nodiscard]] bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, const u8* upper_header,
+                                                    usize upper_length, bool decapsulated, u8 applied_protocol);
 
 }  // namespace net

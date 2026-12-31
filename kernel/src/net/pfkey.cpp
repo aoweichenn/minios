@@ -21,6 +21,8 @@ constexpr usize MINIOS_NET_PFKEY_QUEUE_LIMIT = 64;
 constexpr usize MINIOS_NET_PFKEY_ADDRESS_BYTES = 16;
 constexpr usize MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES = 40;
 constexpr usize MINIOS_NET_PFKEY_ADDRESS_EXT_WORDS = 5;
+constexpr usize MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES_IPV4 = 24;
+constexpr usize MINIOS_NET_PFKEY_ADDRESS_EXT_WORDS_IPV4 = 3;
 constexpr usize MINIOS_NET_PFKEY_SA_EXT_BYTES = 16;
 constexpr usize MINIOS_NET_PFKEY_SA_EXT_WORDS = 2;
 constexpr usize MINIOS_NET_PFKEY_LIFETIME_EXT_BYTES = 32;
@@ -34,7 +36,9 @@ constexpr usize MINIOS_NET_PFKEY_AUTH_KEY_MIN_BYTES = 12;
 constexpr usize MINIOS_NET_PFKEY_AUTH_TRUNC_BYTES = 16;
 constexpr usize MINIOS_NET_PFKEY_CRYPT_KEY_BYTES = 16;
 constexpr usize MINIOS_NET_PFKEY_PREFIX_MAX_BITS = 128;
+constexpr usize MINIOS_NET_PFKEY_PREFIX_MAX_BITS_IPV4 = 32;
 constexpr u8 MINIOS_NET_PFKEY_BITS_PER_BYTE = 8;
+constexpr u8 MINIOS_NET_PFKEY_AF_INET = 2;
 constexpr u8 MINIOS_NET_PFKEY_AF_INET6 = 10;
 constexpr u8 MINIOS_NET_PFKEY_REPLAY_WINDOW_MAX = 64;
 constexpr u8 MINIOS_NET_PFKEY_VERSION_V2 = 2;
@@ -181,6 +185,20 @@ struct __attribute__((packed)) SadbAddressWithSockaddr {
 };
 static_assert(sizeof(SadbAddressWithSockaddr) == MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES);
 
+struct __attribute__((packed)) SadbSockaddrIn {
+    u16 family;
+    u16 port;
+    u8 address[4];
+    u8 padding[8];
+};
+static_assert(sizeof(SadbSockaddrIn) == 16);
+
+struct __attribute__((packed)) SadbAddressWithSockaddrIn {
+    SadbAddress address;
+    SadbSockaddrIn socket;
+};
+static_assert(sizeof(SadbAddressWithSockaddrIn) == MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES_IPV4);
+
 struct __attribute__((packed)) SadbKey {
     u16 length;
     u16 ext_type;
@@ -250,6 +268,7 @@ struct ParsedExtensions {
 
 struct ParsedAddress {
     u8 address[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+    u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 protocol = 0;
     u8 prefix_len = 0;
     u16 port = 0;
@@ -462,25 +481,44 @@ i64 check_infinite_lifetimes(const ParsedExtensions& extensions) {
 
 bool parse_address_extension(const u8* data, usize length, ParsedAddress& out, i64& error) {
     error = 0;
-    if (length != MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES) {
+    out = {};
+    if (length == MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES) {
+        SadbAddressWithSockaddr extension{};
+        memcpy(&extension, data, sizeof(extension));
+        if (extension.socket.family != MINIOS_NET_PFKEY_AF_INET6) {
+            error = MINIOS_NET_PFKEY_ERR_EAFNOSUPPORT;
+            return false;
+        }
+        if (extension.address.prefix_len > MINIOS_NET_PFKEY_PREFIX_MAX_BITS) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        out.family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+        out.protocol = extension.address.protocol;
+        out.prefix_len = extension.address.prefix_len;
+        out.port = swap_bytes16(extension.socket.port);
+        memcpy(out.address, extension.socket.address, sizeof(out.address));
+        return true;
+    }
+    if (length != MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES_IPV4) {
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
-    SadbAddressWithSockaddr extension{};
+    SadbAddressWithSockaddrIn extension{};
     memcpy(&extension, data, sizeof(extension));
-    if (extension.socket.family != MINIOS_NET_PFKEY_AF_INET6) {
+    if (extension.socket.family != MINIOS_NET_PFKEY_AF_INET) {
         error = MINIOS_NET_PFKEY_ERR_EAFNOSUPPORT;
         return false;
     }
-    if (extension.address.prefix_len > MINIOS_NET_PFKEY_PREFIX_MAX_BITS) {
+    if (extension.address.prefix_len > MINIOS_NET_PFKEY_PREFIX_MAX_BITS_IPV4) {
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
-    out = {};
+    out.family = MINIOS_NET_IPSEC_FAMILY_IPV4;
     out.protocol = extension.address.protocol;
     out.prefix_len = extension.address.prefix_len;
     out.port = swap_bytes16(extension.socket.port);
-    memcpy(out.address, extension.socket.address, sizeof(out.address));
+    memcpy(out.address, extension.socket.address, 4);
     return true;
 }
 
@@ -600,7 +638,12 @@ bool parse_policy_selector(const ParsedExtensions& extensions, u8 direction, Ips
                                  extensions.length[MINIOS_NET_PFKEY_EXT_ADDRESS_DST], destination, error)) {
         return false;
     }
+    if (source.family != destination.family) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
     out.used = true;
+    out.family = source.family;
     out.direction = direction;
     memcpy(out.source, source.address, sizeof(out.source));
     memcpy(out.destination, destination.address, sizeof(out.destination));
@@ -801,6 +844,10 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
                                  extensions.length[MINIOS_NET_PFKEY_EXT_ADDRESS_DST], destination, error)) {
         return false;
     }
+    if (source.family != destination.family) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
     if (!parse_key_extension(extensions.data[MINIOS_NET_PFKEY_EXT_KEY_AUTH],
@@ -849,8 +896,13 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
             return false;
         }
     }
+    if (mode == MINIOS_NET_IPSEC_MODE_TUNNEL && source.family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
+        return false;
+    }
     out = {};
     out.used = true;
+    out.family = source.family;
     out.protocol = protocol;
     memcpy(out.source, source.address, sizeof(out.source));
     memcpy(out.destination, destination.address, sizeof(out.destination));
@@ -869,8 +921,20 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
     return true;
 }
 
-bool append_address(u8* buffer, usize capacity, usize& used, u16 type, u8 protocol, u8 prefix_len, u16 port,
+bool append_address(u8* buffer, usize capacity, usize& used, u16 type, u8 family, u8 protocol, u8 prefix_len, u16 port,
                     const u8 address[MINIOS_NET_PFKEY_ADDRESS_BYTES]) {
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        SadbAddressWithSockaddrIn extension{};
+        extension.address.length = static_cast<u16>(MINIOS_NET_PFKEY_ADDRESS_EXT_WORDS_IPV4);
+        extension.address.ext_type = type;
+        extension.address.protocol = protocol;
+        extension.address.prefix_len = prefix_len;
+        extension.address.reserved = 0;
+        extension.socket.family = MINIOS_NET_PFKEY_AF_INET;
+        extension.socket.port = swap_bytes16(port);
+        memcpy(extension.socket.address, address, 4);
+        return append_bytes(buffer, capacity, used, &extension, sizeof(extension));
+    }
     SadbAddressWithSockaddr extension{};
     extension.address.length = static_cast<u16>(MINIOS_NET_PFKEY_ADDRESS_EXT_WORDS);
     extension.address.ext_type = type;
@@ -945,12 +1009,15 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
     if (state.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
         source = state.tunnel_source;
     }
-    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, 0,
-                        static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS), 0, source)) {
+    const auto full_prefix = state.family == MINIOS_NET_IPSEC_FAMILY_IPV4
+                                 ? static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS_IPV4)
+                                 : static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS);
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, state.family, 0, full_prefix, 0,
+                        source)) {
         return false;
     }
-    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, 0,
-                        static_cast<u8>(MINIOS_NET_PFKEY_PREFIX_MAX_BITS), 0, state.destination)) {
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, state.family, 0, full_prefix, 0,
+                        state.destination)) {
         return false;
     }
     if (include_keys) {
@@ -1011,12 +1078,12 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
     }
     usize used = MINIOS_NET_PFKEY_HEADER_BYTES;
     const auto protocol = pfkey_policy_protocol(policy.protocol);
-    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, protocol, policy.source_prefix,
-                        policy.source_port, policy.source)) {
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_SRC, policy.family, protocol,
+                        policy.source_prefix, policy.source_port, policy.source)) {
         return false;
     }
-    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, protocol, policy.destination_prefix,
-                        policy.destination_port, policy.destination)) {
+    if (!append_address(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_ADDRESS_DST, policy.family, protocol,
+                        policy.destination_prefix, policy.destination_port, policy.destination)) {
         return false;
     }
     if (!append_lifetime(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_LIFETIME_HARD)) {
@@ -1036,10 +1103,14 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
     return true;
 }
 
-bool find_state(u8 protocol, const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES], u32 spi, IpsecStateSnapshot& out) {
+bool find_state(u8 family, u8 protocol, const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES], u32 spi,
+                IpsecStateSnapshot& out) {
     for (usize slot = 0; slot < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++slot) {
         IpsecStateSnapshot state{};
         if (!ipsec_state_snapshot(slot, state)) {
+            continue;
+        }
+        if (state.family != family) {
             continue;
         }
         if (state.protocol != protocol || state.spi != spi) {
@@ -1055,6 +1126,9 @@ bool find_state(u8 protocol, const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES
 }
 
 bool policy_selector_matches(const IpsecPolicySnapshot& policy, const IpsecPolicySnapshot& selector) {
+    if (policy.family != selector.family) {
+        return false;
+    }
     if (policy.direction != selector.direction || policy.source_prefix != selector.source_prefix) {
         return false;
     }
@@ -1086,8 +1160,8 @@ bool find_policy_by_selector(const IpsecPolicySnapshot& selector, usize& slot, I
     return false;
 }
 
-bool state_lookup_from_extensions(const SadbMessage& header, const ParsedExtensions& extensions, u8& protocol,
-                                  u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES], u32& spi, i64& error) {
+bool state_lookup_from_extensions(const SadbMessage& header, const ParsedExtensions& extensions, u8& family,
+                                  u8& protocol, u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES], u32& spi, i64& error) {
     error = check_allowed_extensions(extensions, MINIOS_NET_PFKEY_EXT_MASK_STATE_LOOKUP);
     if (error < 0) {
         return false;
@@ -1124,6 +1198,11 @@ bool state_lookup_from_extensions(const SadbMessage& header, const ParsedExtensi
                                  extensions.length[MINIOS_NET_PFKEY_EXT_ADDRESS_DST], destination_address, error)) {
         return false;
     }
+    if (source.family != destination_address.family) {
+        error = MINIOS_NET_PFKEY_ERR_EINVAL;
+        return false;
+    }
+    family = source.family;
     memcpy(destination, destination_address.address, MINIOS_NET_PFKEY_ADDRESS_BYTES);
     spi = lib::bswap32(association.spi);
     return true;
@@ -1158,15 +1237,16 @@ __attribute__((noinline)) i64 process_add_or_update_state(PfkeySocket& socket, c
 
 __attribute__((noinline)) i64 process_get_state(PfkeySocket& socket, const SadbMessage& header,
                                                 const ParsedExtensions& extensions) {
+    u8 family = 0;
     u8 protocol = 0;
     u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
     u32 spi = 0;
     i64 error = 0;
-    if (!state_lookup_from_extensions(header, extensions, protocol, destination, spi, error)) {
+    if (!state_lookup_from_extensions(header, extensions, family, protocol, destination, spi, error)) {
         return error;
     }
     IpsecStateSnapshot state{};
-    if (!find_state(protocol, destination, spi, state)) {
+    if (!find_state(family, protocol, destination, spi, state)) {
         return MINIOS_NET_PFKEY_ERR_ESRCH;
     }
     u8 buffer[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};
@@ -1183,18 +1263,19 @@ __attribute__((noinline)) i64 process_get_state(PfkeySocket& socket, const SadbM
 
 __attribute__((noinline)) i64 process_delete_state(PfkeySocket& socket, const SadbMessage& header,
                                                    const ParsedExtensions& extensions) {
+    u8 family = 0;
     u8 protocol = 0;
     u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
     u32 spi = 0;
     i64 error = 0;
-    if (!state_lookup_from_extensions(header, extensions, protocol, destination, spi, error)) {
+    if (!state_lookup_from_extensions(header, extensions, family, protocol, destination, spi, error)) {
         return error;
     }
     IpsecStateSnapshot state{};
-    if (!find_state(protocol, destination, spi, state)) {
+    if (!find_state(family, protocol, destination, spi, state)) {
         return MINIOS_NET_PFKEY_ERR_ESRCH;
     }
-    if (!ipsec_delete_state(protocol, destination, spi)) {
+    if (!ipsec_delete_state(family, protocol, destination, spi)) {
         return MINIOS_NET_PFKEY_ERR_ESRCH;
     }
     u8 buffer[MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES]{};

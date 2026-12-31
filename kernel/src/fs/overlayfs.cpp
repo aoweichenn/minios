@@ -756,6 +756,34 @@ File* wrap_upper_inode(Inode* inode) {
     return file;
 }
 
+// 接管 lookup_inode 返回的引用。
+File* wrap_owned_inode(Inode* inode) {
+    if (!inode) {
+        return nullptr;
+    }
+    auto* file = new File();
+    if (!file) {
+        inode_put_ref(inode);
+        return nullptr;
+    }
+    file->inode = inode;
+    file->flags = MINIOS_FS_OPEN_RDONLY_MODE;
+    file->fops = inode->fops ? inode->fops : &MINIOS_FS_CACHE_FILE_OPS;
+    file->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return file;
+}
+
+// 后备路径的符号链接本身是查找结果，不能按普通 open 跟随到目标。
+File* open_backing_entry(const char* path, u32 mode, FileError& error) {
+    error = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    auto* const entry = lookup_inode(path, nullptr, false);
+    if (entry && entry->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        return wrap_owned_inode(entry);
+    }
+    inode_put_ref(entry);
+    return open_checked(path, mode, error);
+}
+
 bool marker_fits(const char* parent, const char* name) {
     const auto length = strlen(MINIOS_FS_OVERLAY_WHITEOUT_PREFIX) + strlen(name);
     if (length > abi::MINIOS_ABI_FILE_NAME_LIMIT) {
@@ -806,7 +834,7 @@ File* create_upper(char* path, Inode* stage = nullptr) {
 // 后端查询失败时不允许回落到下层，也不能把失败缓存为名字不存在。
 bool probe(const char* path, bool& present) {
     FileError error{};
-    const auto found = path_lookup(path, false, &error);
+    const auto found = path_lookup(path, false, &error, false);
     present = found != nullptr;
     return present || error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
 }
@@ -830,7 +858,7 @@ Inode* lookup_effective_lower(const OverlayNode& node, FileError& error) {
     const auto count = visible_lower_count(node);
     for (usize i = 0; i < count; ++i) {
         FileError current{};
-        auto* const inode = lookup_inode(node.lowers[i], &current);
+        auto* const inode = lookup_inode(node.lowers[i], &current, false);
         if (inode) {
             error = FileError::MINIOS_FS_ERROR_NONE_CODE;
             return inode;
@@ -1563,6 +1591,22 @@ bool ovl_store_xattrs(Inode* inode, const u8* data, usize length) {
     return saved.restore(node, *backing->inode);
 }
 
+isize ovl_readlink(Inode* inode, char* out, usize capacity) {
+    if (!inode) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    sync::IrqLockGuard guard(inode->io_lock);
+    auto& node = node_of(inode);
+    if (!node.backing || !node.backing->inode) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_IO_CODE);
+    }
+    const auto* const backing = node.backing->inode;
+    if (!backing->iops || !backing->iops->readlink) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_UNSUPPORTED_CODE);
+    }
+    return backing->iops->readlink(node.backing->inode, out, capacity);
+}
+
 void destroy_overlay(Inode* inode) {
     delete static_cast<OverlayNode*>(inode->fs_priv);
     delete inode;
@@ -1579,6 +1623,7 @@ const InodeOps MINIOS_FS_OVERLAY_FILE_INODE_OPS = {.truncate = ovl_truncate,
                                                    .set_times = ovl_set_times,
                                                    .store_xattrs = ovl_store_xattrs,
                                                    .destroy = destroy_overlay};
+const InodeOps MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS = {.readlink = ovl_readlink, .destroy = destroy_overlay};
 extern const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS;
 
 Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
@@ -1592,6 +1637,8 @@ Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
     inode->init_lists();
     if (type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         inode->iops = &MINIOS_FS_OVERLAY_DIR_INODE_OPS;
+    } else if (type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        inode->iops = &MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS;
     } else {
         inode->iops = &MINIOS_FS_OVERLAY_FILE_INODE_OPS;
         inode->fops = &MINIOS_FS_OVERLAY_FILE_OPS;
@@ -1651,10 +1698,15 @@ Whiteout locate_whiteout(const char* parent, const char* name) {
     return {.name = name, .directory = lib::ScopedOwner<Inode, inode_put_ref>(dir), .error = error};
 }
 
-enum class Operation : u8 { MINIOS_FS_OVERLAY_LOOKUP_OP, MINIOS_FS_OVERLAY_CREATE_OP, MINIOS_FS_OVERLAY_MKDIR_OP };
+enum class Operation : u8 {
+    MINIOS_FS_OVERLAY_LOOKUP_OP,
+    MINIOS_FS_OVERLAY_CREATE_OP,
+    MINIOS_FS_OVERLAY_MKDIR_OP,
+    MINIOS_FS_OVERLAY_SYMLINK_OP,
+};
 
 LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* stage = nullptr, Inode* cached = nullptr,
-                           const InodeAttributes* attributes = nullptr) {
+                           const InodeAttributes* attributes = nullptr, const char* symlink_target = nullptr) {
     BackingPaths paths;
     if (is_marker(name)) {
         return {.failed = true};
@@ -1733,7 +1785,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             node->source_fsid = node->config->lower_fsids[matched_lower];
         }
         if (path) {
-            node->backing = open_checked(path, mode, error);
+            node->backing = open_backing_entry(path, mode, error);
             if (!node->backing) {
                 if (node->copied && error == FileError::MINIOS_FS_ERROR_ACCESS_CODE) {
                     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
@@ -1832,6 +1884,12 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         }
         type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
         node->copied = true;
+    } else if (op == Operation::MINIOS_FS_OVERLAY_SYMLINK_OP) {
+        if (!symlink_target) {
+            return {.failed = true, .error = FileError::MINIOS_FS_ERROR_INVALID_CODE};
+        }
+        type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+        node->copied = true;
     } else {
         node->copied = true;
     }
@@ -1858,6 +1916,21 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         node->backing = create_upper(node->upper.get(), stage);
         if (!node->backing) {
             return {.failed = true};
+        }
+    } else if (op == Operation::MINIOS_FS_OVERLAY_SYMLINK_OP) {
+        const auto prepared = prepare_parent(node->upper.get());
+        if (!prepared) {
+            return {.failed = true};
+        }
+        const auto created = create_symlink(symlink_target, node->upper.get());
+        if (created != FileError::MINIOS_FS_ERROR_NONE_CODE) {
+            return {.failed = true, .error = created};
+        }
+        FileError open_error{};
+        node->backing = open_backing_entry(node->upper.get(), MINIOS_FS_OPEN_RDONLY_MODE, open_error);
+        if (!node->backing) {
+            (void)unlink(node->upper.get());
+            return {.failed = true, .error = open_error};
         }
     }
     if (!node->backing) {
@@ -1900,6 +1973,13 @@ Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error, 
 
 Inode* ovl_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
     const auto result = resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_MKDIR_OP, nullptr, nullptr, &attributes);
+    error = result.error;
+    return result.inode;
+}
+
+Inode* ovl_symlink(Inode* dir, const char* name, const char* target, FileError& error) {
+    const auto result =
+        resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_SYMLINK_OP, nullptr, nullptr, nullptr, target);
     error = result.error;
     return result.inode;
 }
@@ -2389,6 +2469,7 @@ const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .set_metadata = ovl_set_metadata,
                                                   .set_times = ovl_set_times,
                                                   .store_xattrs = ovl_store_xattrs,
+                                                  .symlink = ovl_symlink,
                                                   .destroy = destroy_overlay};
 }  // namespace
 

@@ -53,6 +53,51 @@ struct TmpInodeData {
     TmpInodeData() { this->entries.init(); }
 };
 
+struct TmpfsSuperData {
+    lib::Atomic<u32> inodes_used{0};
+    u32 max_inodes = 0;
+};
+
+void destroy_tmpfs_super_data(Superblock* sb) {
+    if (!sb) {
+        return;
+    }
+    delete static_cast<TmpfsSuperData*>(sb->fs_priv);
+    sb->fs_priv = nullptr;
+}
+
+bool tmpfs_charge_inode(Superblock* sb) {
+    if (!sb || !sb->fs_priv) {
+        return true;
+    }
+    auto* const data = static_cast<TmpfsSuperData*>(sb->fs_priv);
+    const auto previous = data->inodes_used.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    if (data->max_inodes != 0 && previous >= data->max_inodes) {
+        data->inodes_used.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        return false;
+    }
+    return true;
+}
+
+void tmpfs_uncharge_inode(Superblock* sb) {
+    if (!sb || !sb->fs_priv) {
+        return;
+    }
+    auto* const data = static_cast<TmpfsSuperData*>(sb->fs_priv);
+    (void)data->inodes_used.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+bool tmpfs_inode_limit_reached(const Superblock* sb) {
+    if (!sb || !sb->fs_priv) {
+        return false;
+    }
+    const auto* const data = static_cast<const TmpfsSuperData*>(sb->fs_priv);
+    if (data->max_inodes == 0) {
+        return false;
+    }
+    return data->inodes_used.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) >= data->max_inodes;
+}
+
 lib::Atomic<u64> g_tmp_next_ino{1};
 
 extern const InodeOps MINIOS_FS_TMPFS_INODE_OPS;
@@ -87,6 +132,12 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
         delete ino;
         return nullptr;
     }
+    if (!tmpfs_charge_inode(sb)) {
+        delete static_cast<TmpInodeData*>(ino->fs_priv);
+        ino->fs_priv = nullptr;
+        delete ino;
+        return nullptr;
+    }
     ino->init_lists();
     return ino;
 }
@@ -108,18 +159,22 @@ LookupResult tmp_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, const InodeAttributes* attributes,
-                         Inode* stage = nullptr) {
+                         FileError& error, Inode* stage = nullptr) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     if (lookup_locked(d, name).inode) {
+        error = FileError::MINIOS_FS_ERROR_EXISTS_CODE;
         return nullptr;
     }
     lib::ScopedOwner<TmpDirEntry> ent(new TmpDirEntry());
     if (!ent) {
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     auto* const child = make_tmp_inode(dir->sb, type);
     if (!child) {
+        error = tmpfs_inode_limit_reached(dir->sb) ? FileError::MINIOS_FS_ERROR_FULL_CODE
+                                                   : FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     if (attributes) {
@@ -144,36 +199,40 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, const Ino
 }
 
 Inode* tmp_create(Inode* dir, const char* name, Inode* stage, FileError& error, const InodeAttributes& attributes) {
-    error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, &attributes, stage);
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, &attributes, error, stage);
 }
 
-Inode* tmp_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes) {
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, &attributes);
+Inode* tmp_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, &attributes, error);
 }
 
-Inode* tmp_create_socket(Inode* dir, const char* name, const InodeAttributes& attributes) {
-    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &attributes);
+Inode* tmp_create_socket(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
+    return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_SOCKET_TYPE, &attributes, error);
 }
 
-Inode* tmp_symlink(Inode* dir, const char* name, const char* target) {
+Inode* tmp_symlink(Inode* dir, const char* name, const char* target, FileError& error) {
     auto* const d = static_cast<TmpInodeData*>(dir->fs_priv);
     sync::IrqLockGuard guard(d->lock);
     if (lookup_locked(d, name).inode) {
+        error = FileError::MINIOS_FS_ERROR_EXISTS_CODE;
         return nullptr;
     }
     lib::ScopedOwner<TmpDirEntry> ent(new TmpDirEntry());
     if (!ent) {
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     auto* const child = make_tmp_inode(dir->sb, InodeType::MINIOS_FS_INODE_SYMLINK_TYPE);
     if (!child) {
+        error = tmpfs_inode_limit_reached(dir->sb) ? FileError::MINIOS_FS_ERROR_FULL_CODE
+                                                   : FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     const auto length = strlen(target);
     auto* const copy = new char[length + 1];
     if (!copy) {
         tmp_destroy_inode(child);
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     memcpy(copy, target, length + 1);
@@ -465,6 +524,7 @@ void tmp_destroy_inode(Inode* ino) {
     delete[] data->target;
     delete data;
     ino->fs_priv = nullptr;
+    tmpfs_uncharge_inode(ino->sb);
     delete ino;
 }
 
@@ -700,10 +760,20 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
     if (fs_type_bytes > sizeof(sb->fs_type)) {
         return nullptr;
     }
+    auto* const super_data = new TmpfsSuperData();
+    if (!super_data) {
+        return nullptr;
+    }
+    super_data->max_inodes = config ? config->max_inodes : 0;
     memcpy(sb->fs_type, fs_type, fs_type_bytes);
     sb->mount_release = true;
+    sb->fs_priv = super_data;
+    sb->destroy_fs_priv = destroy_tmpfs_super_data;
     auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     if (!root_ino) {
+        delete super_data;
+        sb->fs_priv = nullptr;
+        sb->destroy_fs_priv = nullptr;
         return nullptr;
     }
     if (config) {

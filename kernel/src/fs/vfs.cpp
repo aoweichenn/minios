@@ -4316,6 +4316,18 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             }
             config.gid = gid;
             config.has_gid = true;
+        } else if (tmpfs_option_key(cursor, key_length, "nr_inodes")) {
+            if (!allow_uid_gid) {
+                return false;
+            }
+            u32 inodes = 0;
+            if (!parse_unsigned_token(value, value_length, 10, UINT32_MAX, inodes)) {
+                return false;
+            }
+            if (!inodes) {
+                return false;
+            }
+            config.max_inodes = inodes;
         } else {
             return false;
         }
@@ -5432,9 +5444,10 @@ FileError make_directory(const char* path, u32 mode) {
     const auto requested_mode = mode & MINIOS_FS_PERMISSION_MODE_MASK;
     const auto permitted_mode = has_default_acl ? requested_mode : requested_mode & ~credentials.umask;
     const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.fsuid, .gid = credentials.fsgid};
-    auto* const created = dir->iops->mkdir(dir, name, attributes);
+    FileError create_error = MINIOS_FS_ERROR_MEMORY_CODE;
+    auto* const created = dir->iops->mkdir(dir, name, attributes, create_error);
     if (!created) {
-        return MINIOS_FS_ERROR_IO_CODE;
+        return create_error;
     }
     created->uid = attributes.uid;
     created->gid = attributes.gid;
@@ -5886,9 +5899,10 @@ FileError create_symlink(const char* target, const char* path) {
     if (entry->inode.load()) {
         return MINIOS_FS_ERROR_EXISTS_CODE;
     }
-    auto* const created = dir->iops->symlink(dir, name, target);
+    FileError symlink_error = MINIOS_FS_ERROR_MEMORY_CODE;
+    auto* const created = dir->iops->symlink(dir, name, target, symlink_error);
     if (!created) {
-        return MINIOS_FS_ERROR_MEMORY_CODE;
+        return symlink_error;
     }
     const auto credentials = current_credentials();
     created->type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
@@ -5945,9 +5959,10 @@ FileError create_socket_node(const char* path, Inode*& out) {
     const auto requested_mode = MINIOS_FS_MODE_SOCKET_DEFAULT & MINIOS_FS_PERMISSION_MODE_MASK;
     const auto permitted_mode = requested_mode & ~credentials.umask;
     const InodeAttributes attributes{.mode = permitted_mode, .uid = credentials.fsuid, .gid = credentials.fsgid};
-    auto* const created = dir->iops->create_socket(dir, name, attributes);
+    FileError socket_error = MINIOS_FS_ERROR_MEMORY_CODE;
+    auto* const created = dir->iops->create_socket(dir, name, attributes, socket_error);
     if (!created) {
-        return MINIOS_FS_ERROR_MEMORY_CODE;
+        return socket_error;
     }
     created->uid = attributes.uid;
     created->gid = attributes.gid;

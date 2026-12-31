@@ -178,9 +178,10 @@ struct InodeOps {
     // stage 为空时创建空文件，否则在同一次目录发布中接收独占 tmpfs 暂存内容。
     Inode* (*create)(Inode* dir, const char* name, Inode* stage, FileError& error,
                      const InodeAttributes& attributes) = nullptr;
-    Inode* (*mkdir)(Inode* dir, const char* name, const InodeAttributes& attributes) = nullptr;
+    Inode* (*mkdir)(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) = nullptr;
     // 创建 socket 类型节点；调用者负责后续绑定传输对象。
-    Inode* (*create_socket)(Inode* dir, const char* name, const InodeAttributes& attributes) = nullptr;
+    Inode* (*create_socket)(Inode* dir, const char* name, const InodeAttributes& attributes,
+                            FileError& error) = nullptr;
     // 仅删除仍指向 target 的名字。目录必须确认可读且为空，失败保留链接。
     bool (*unlink)(Inode* dir, const char* name, Inode* target) = nullptr;
     // 两端均由 VFS 固定。后端必须复核身份，一次性修改两端并减少被替换者的链接数。
@@ -206,7 +207,7 @@ struct InodeOps {
     // 后端持久化扩展属性编码块；data 为空表示删除全部扩展属性。失败保留原值。
     bool (*store_xattrs)(Inode* inode, const u8* data, usize length) = nullptr;
     // 创建符号链接并返回对应的 inode；后端分配失败返回空。
-    Inode* (*symlink)(Inode* dir, const char* name, const char* target) = nullptr;
+    Inode* (*symlink)(Inode* dir, const char* name, const char* target, FileError& error) = nullptr;
     // 读取符号链接目标，返回写入 out 的字节数（不含终止零），失败返回负值。
     isize (*readlink)(Inode* inode, char* out, usize capacity) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
@@ -674,6 +675,7 @@ struct TmpfsMountConfig {
     u32 gid = 0;
     bool has_uid = false;
     bool has_gid = false;
+    u32 max_inodes = 0;
 };
 Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr, const TmpfsMountConfig* config = nullptr);
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。

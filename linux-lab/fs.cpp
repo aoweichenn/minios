@@ -11930,6 +11930,11 @@ constexpr char MINIOS_LAB_FS_RAMFS_FILE[] = "/tmp/abi/fs-ramfs/file";
 constexpr char MINIOS_LAB_FS_RAMFS_TEXT[] = "ramfs-data";
 constexpr char MINIOS_LAB_FS_OPTIONS_POINT[] = "/tmp/abi/fs-options";
 constexpr char MINIOS_LAB_FS_OPTIONS_FILE[] = "/tmp/abi/fs-options/file";
+constexpr char MINIOS_LAB_FS_INODES_POINT[] = "/tmp/abi/fs-inodes";
+constexpr char MINIOS_LAB_FS_INODES_FILE_A[] = "/tmp/abi/fs-inodes/a";
+constexpr char MINIOS_LAB_FS_INODES_FILE_B[] = "/tmp/abi/fs-inodes/b";
+constexpr char MINIOS_LAB_FS_INODES_DIR[] = "/tmp/abi/fs-inodes/dir";
+constexpr char MINIOS_LAB_FS_INODES_LINK[] = "/tmp/abi/fs-inodes/link";
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_MODE = 0700;
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_UID = 1234;
 constexpr uint32_t MINIOS_LAB_FS_OPTIONS_GID = 5678;
@@ -15220,6 +15225,59 @@ int32_t mount_fstype_options_check() {
         return 17;
     }
     (void)rmdir(MINIOS_LAB_FS_OPTIONS_POINT);
+    (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+    if (mkdir(MINIOS_LAB_FS_INODES_POINT, 0755) != 0) {
+        return 18;
+    }
+    if (syscall(SYS_mount, "none", MINIOS_LAB_FS_INODES_POINT, "tmpfs", 0, "nr_inodes=2") != 0) {
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 19;
+    }
+    const auto inode_a = open(MINIOS_LAB_FS_INODES_FILE_A, O_CREAT | O_RDWR, 0600);
+    if (inode_a < 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 20;
+    }
+    close(inode_a);
+    errno = 0;
+    const auto inode_b_denied = open(MINIOS_LAB_FS_INODES_FILE_B, O_CREAT | O_RDWR, 0600);
+    if (inode_b_denied != -1 || errno != ENOSPC) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 21;
+    }
+    errno = 0;
+    const auto dir_denied = mkdir(MINIOS_LAB_FS_INODES_DIR, 0755);
+    if (dir_denied != -1 || errno != ENOSPC) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 22;
+    }
+    errno = 0;
+    const auto link_denied = symlink(MINIOS_LAB_FS_INODES_FILE_A, MINIOS_LAB_FS_INODES_LINK);
+    if (link_denied != -1 || errno != ENOSPC) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 23;
+    }
+    if (unlink(MINIOS_LAB_FS_INODES_FILE_A) != 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 24;
+    }
+    const auto inode_b = open(MINIOS_LAB_FS_INODES_FILE_B, O_CREAT | O_RDWR, 0600);
+    if (inode_b < 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0);
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 25;
+    }
+    close(inode_b);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_INODES_POINT, 0) != 0) {
+        (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
+        return 26;
+    }
+    (void)rmdir(MINIOS_LAB_FS_INODES_POINT);
     return 0;
 }
 

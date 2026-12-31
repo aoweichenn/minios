@@ -1312,8 +1312,10 @@ Inode* ovl_create(Inode* dir, const char* name, Inode* stage, FileError& error, 
     return result.inode;
 }
 
-Inode* ovl_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes) {
-    return resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_MKDIR_OP, nullptr, nullptr, &attributes).inode;
+Inode* ovl_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
+    const auto result = resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_MKDIR_OP, nullptr, nullptr, &attributes);
+    error = result.error;
+    return result.inode;
 }
 
 bool hide_lower(OverlayNode& node, const char* parent, const char* name) {

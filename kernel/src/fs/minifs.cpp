@@ -1503,8 +1503,7 @@ Inode* mini_create(Inode* dir, const char* name, Inode* stage, FileError& error,
     return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, error, stage, attributes);
 }
 
-Inode* mini_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes) {
-    FileError error{};
+Inode* mini_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
     return mini_create_entry(dir, name, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE, error, nullptr, attributes);
 }
 

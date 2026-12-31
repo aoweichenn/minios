@@ -451,19 +451,22 @@ LookupResult cgroupfs_lookup(Inode* dir, const char* name, Inode* cached) {
     return {inode};
 }
 
-Inode* cgroupfs_mkdir(Inode* dir, const char* name, const InodeAttributes&) {
+Inode* cgroupfs_mkdir(Inode* dir, const char* name, const InodeAttributes&, FileError& error) {
     auto* const dir_data = static_cast<CgroupDirData*>(dir->fs_priv);
     if (!dir_data || !dir_data->group) {
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     auto* const child = proc::container::cgroup_create_child(dir_data->group, name);
     if (!child) {
+        error = FileError::MINIOS_FS_ERROR_FULL_CODE;
         return nullptr;
     }
     auto* const inode = make_cgroup_dir(dir->sb, child);
     if (!inode) {
         proc::container::destroy_cgroup(child);
         (void)proc::container::cgroup_remove_child(dir_data->group, name);
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
     return inode;

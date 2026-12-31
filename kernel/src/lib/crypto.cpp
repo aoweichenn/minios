@@ -4,15 +4,16 @@
 namespace lib {
 namespace {
 
-constexpr usize MINIOS_LIB_CRYPTO_SHA256_BLOCK_INDEX_LIMIT = 43;
-constexpr usize MINIOS_LIB_CRYPTO_AES_WORDS = 4;
-constexpr usize MINIOS_LIB_CRYPTO_AES_ROUNDS = 10;
+constexpr usize MINIOS_LIB_CRYPTO_AES_BLOCK_WORDS = 4;
+constexpr usize MINIOS_LIB_CRYPTO_AES_WORD_BYTES = 4;
 constexpr usize MINIOS_LIB_CRYPTO_AES_ROW_BYTES = 4;
 constexpr usize MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES = 4;
-constexpr usize MINIOS_LIB_CRYPTO_AES_KEY_SCHEDULE_BYTES = 176;
-constexpr u8 MINIOS_LIB_CRYPTO_AES_RCON_SEED = 1;
+constexpr usize MINIOS_LIB_CRYPTO_AES_MAX_ROUNDS = 14;
+constexpr usize MINIOS_LIB_CRYPTO_AES_SCHEDULE_WORDS_MAX =
+    MINIOS_LIB_CRYPTO_AES_BLOCK_WORDS * (MINIOS_LIB_CRYPTO_AES_MAX_ROUNDS + 1);
 constexpr u8 MINIOS_LIB_CRYPTO_AES_GF_POLY = 0x1b;
 constexpr u8 MINIOS_LIB_CRYPTO_AES_GF_HIGH_BIT = 0x80;
+constexpr u8 MINIOS_LIB_CRYPTO_AES_RCON[10] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36};
 
 constexpr u8 MINIOS_LIB_CRYPTO_AES_FORWARD_SBOX[256] = {
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9,
@@ -57,64 +58,92 @@ u8 aes_xtime(u8 value) {
 }
 
 void aes_sub_word(const u8* input, u8* output) {
-    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORDS; ++i) {
+    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_WORDS; ++i) {
         output[i] = MINIOS_LIB_CRYPTO_AES_FORWARD_SBOX[input[i]];
     }
 }
 
 void aes_rot_sub_word(const u8* input, u8* output) {
-    const u8 rotated[MINIOS_LIB_CRYPTO_AES_WORDS] = {input[1], input[2], input[3], input[0]};
+    const u8 rotated[MINIOS_LIB_CRYPTO_AES_BLOCK_WORDS] = {input[1], input[2], input[3], input[0]};
     aes_sub_word(rotated, output);
 }
 
-void aes_expand_key(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                    u8 round_keys[MINIOS_LIB_CRYPTO_AES_KEY_SCHEDULE_BYTES]) {
-    memcpy(round_keys, key, MINIOS_LIB_CRYPTO_AES128_KEY_BYTES);
-    u8 rcon = MINIOS_LIB_CRYPTO_AES_RCON_SEED;
-    for (usize word = MINIOS_LIB_CRYPTO_AES_WORDS; word <= MINIOS_LIB_CRYPTO_SHA256_BLOCK_INDEX_LIMIT; ++word) {
-        const auto previous = (word - 1) * MINIOS_LIB_CRYPTO_AES_WORDS;
-        u8 temp[MINIOS_LIB_CRYPTO_AES_WORDS] = {};
-        memcpy(temp, round_keys + previous, MINIOS_LIB_CRYPTO_AES_WORDS);
-        if ((word % MINIOS_LIB_CRYPTO_AES_WORDS) == 0) {
-            u8 substituted[MINIOS_LIB_CRYPTO_AES_WORDS] = {};
+bool aes_key_schedule_parameters(usize key_length, usize& key_words, usize& rounds) {
+    if (key_length == MINIOS_LIB_CRYPTO_AES128_KEY_BYTES) {
+        key_words = 4;
+        rounds = 10;
+        return true;
+    }
+    if (key_length == MINIOS_LIB_CRYPTO_AES192_KEY_BYTES) {
+        key_words = 6;
+        rounds = 12;
+        return true;
+    }
+    if (key_length == MINIOS_LIB_CRYPTO_AES256_KEY_BYTES) {
+        key_words = 8;
+        rounds = 14;
+        return true;
+    }
+    return false;
+}
+
+void aes_expand_key(const u8* key, usize key_length, u8 round_keys[MINIOS_LIB_CRYPTO_AES_MAX_ROUND_KEY_BYTES],
+                    usize& rounds) {
+    usize key_words = 0;
+    if (!aes_key_schedule_parameters(key_length, key_words, rounds)) {
+        return;
+    }
+    memcpy(round_keys, key, key_length);
+    const auto total_words = MINIOS_LIB_CRYPTO_AES_BLOCK_WORDS * (rounds + 1);
+    for (usize word = key_words; word < total_words; ++word) {
+        const auto previous = (word - 1) * MINIOS_LIB_CRYPTO_AES_WORD_BYTES;
+        u8 temp[MINIOS_LIB_CRYPTO_AES_WORD_BYTES] = {};
+        memcpy(temp, round_keys + previous, MINIOS_LIB_CRYPTO_AES_WORD_BYTES);
+        if ((word % key_words) == 0) {
+            u8 substituted[MINIOS_LIB_CRYPTO_AES_WORD_BYTES] = {};
             aes_rot_sub_word(temp, substituted);
-            for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORDS; ++i) {
+            for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORD_BYTES; ++i) {
                 temp[i] = substituted[i];
             }
-            temp[0] ^= rcon;
-            rcon = aes_xtime(rcon);
+            temp[0] ^= MINIOS_LIB_CRYPTO_AES_RCON[word / key_words - 1];
+        } else if (key_words > 6 && (word % key_words) == 4) {
+            u8 substituted[MINIOS_LIB_CRYPTO_AES_WORD_BYTES] = {};
+            aes_sub_word(temp, substituted);
+            for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORD_BYTES; ++i) {
+                temp[i] = substituted[i];
+            }
         }
-        const auto offset = word * MINIOS_LIB_CRYPTO_AES_WORDS;
-        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORDS; ++i) {
-            round_keys[offset + i] =
-                static_cast<u8>(round_keys[offset - MINIOS_LIB_CRYPTO_AES128_KEY_BYTES + i] ^ temp[i]);
+        const auto offset = word * MINIOS_LIB_CRYPTO_AES_WORD_BYTES;
+        const auto source = (word - key_words) * MINIOS_LIB_CRYPTO_AES_WORD_BYTES;
+        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_WORD_BYTES; ++i) {
+            round_keys[offset + i] = static_cast<u8>(round_keys[source + i] ^ temp[i]);
         }
     }
 }
 
-void aes_add_round_key(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
-                       const u8 round_keys[MINIOS_LIB_CRYPTO_AES_KEY_SCHEDULE_BYTES], usize round) {
-    const auto offset = round * MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES;
-    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES; ++i) {
+void aes_add_round_key(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
+                       const u8 round_keys[MINIOS_LIB_CRYPTO_AES_MAX_ROUND_KEY_BYTES], usize round) {
+    const auto offset = round * MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
+    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES; ++i) {
         state[i] ^= round_keys[offset + i];
     }
 }
 
-void aes_sub_bytes(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES; ++i) {
+void aes_sub_bytes(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES; ++i) {
         state[i] = MINIOS_LIB_CRYPTO_AES_FORWARD_SBOX[state[i]];
     }
 }
 
-void aes_inv_sub_bytes(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES; ++i) {
+void aes_inv_sub_bytes(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES; ++i) {
         state[i] = MINIOS_LIB_CRYPTO_AES_INVERSE_SBOX[state[i]];
     }
 }
 
-void aes_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    u8 copy[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
-    memcpy(copy, state, MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES);
+void aes_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    u8 copy[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
+    memcpy(copy, state, MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
     for (usize row = 0; row < MINIOS_LIB_CRYPTO_AES_ROW_BYTES; ++row) {
         for (usize column = 0; column < MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES; ++column) {
             const auto source_column = (column + row) % MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES;
@@ -124,9 +153,9 @@ void aes_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
     }
 }
 
-void aes_inv_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    u8 copy[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
-    memcpy(copy, state, MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES);
+void aes_inv_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    u8 copy[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
+    memcpy(copy, state, MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
     for (usize row = 0; row < MINIOS_LIB_CRYPTO_AES_ROW_BYTES; ++row) {
         for (usize column = 0; column < MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES; ++column) {
             const auto source_column =
@@ -137,7 +166,7 @@ void aes_inv_shift_rows(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
     }
 }
 
-void aes_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
+void aes_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
     for (usize column = 0; column < MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES; ++column) {
         const auto offset = column * MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES;
         const u8 a = state[offset];
@@ -152,7 +181,7 @@ void aes_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
     }
 }
 
-void aes_inv_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
+void aes_inv_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
     for (usize column = 0; column < MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES; ++column) {
         const auto offset = column * MINIOS_LIB_CRYPTO_AES_COLUMN_BYTES;
         const u8 a = state[offset];
@@ -194,16 +223,26 @@ void aes_inv_mix_columns(u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
     }
 }
 
-void aes_crypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                     const u8 input[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
-                     u8 output[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES], bool decrypt) {
-    u8 round_keys[MINIOS_LIB_CRYPTO_AES_KEY_SCHEDULE_BYTES] = {};
-    aes_expand_key(key, round_keys);
-    u8 state[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
-    memcpy(state, input, MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES);
+bool aes_crypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
+                     u8 output[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES], bool decrypt) {
+    if (!key || !input) {
+        return false;
+    }
+    if (!output) {
+        return false;
+    }
+    u8 round_keys[MINIOS_LIB_CRYPTO_AES_MAX_ROUND_KEY_BYTES] = {};
+    usize key_words = 0;
+    usize rounds = 0;
+    if (!aes_key_schedule_parameters(key_length, key_words, rounds)) {
+        return false;
+    }
+    aes_expand_key(key, key_length, round_keys, rounds);
+    u8 state[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
+    memcpy(state, input, MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
     if (decrypt) {
-        aes_add_round_key(state, round_keys, MINIOS_LIB_CRYPTO_AES_ROUNDS);
-        for (usize round = MINIOS_LIB_CRYPTO_AES_ROUNDS - 1; round > 0; --round) {
+        aes_add_round_key(state, round_keys, rounds);
+        for (usize round = rounds - 1; round > 0; --round) {
             aes_inv_shift_rows(state);
             aes_inv_sub_bytes(state);
             aes_add_round_key(state, round_keys, round);
@@ -214,7 +253,7 @@ void aes_crypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
         aes_add_round_key(state, round_keys, 0);
     } else {
         aes_add_round_key(state, round_keys, 0);
-        for (usize round = 1; round < MINIOS_LIB_CRYPTO_AES_ROUNDS; ++round) {
+        for (usize round = 1; round < rounds; ++round) {
             aes_sub_bytes(state);
             aes_shift_rows(state);
             aes_mix_columns(state);
@@ -222,9 +261,10 @@ void aes_crypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
         }
         aes_sub_bytes(state);
         aes_shift_rows(state);
-        aes_add_round_key(state, round_keys, MINIOS_LIB_CRYPTO_AES_ROUNDS);
+        aes_add_round_key(state, round_keys, rounds);
     }
-    memcpy(output, state, MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES);
+    memcpy(output, state, MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
+    return true;
 }
 
 }  // namespace
@@ -272,55 +312,200 @@ void hmac_sha256(const u8* key, usize key_length, const u8* data, usize length,
     hmac_sha256_final(context, out);
 }
 
-void aes128_encrypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                          const u8 input[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
-                          u8 output[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    aes_crypt_block(key, input, output, false);
+namespace {
+
+void hmac_sha512_init_common(HmacSha512Context& context, const u8* key, usize key_length, bool sha384) {
+    u8 normalized[MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES] = {};
+    if (key_length > MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES) {
+        Sha512Context digest_context{};
+        if (sha384) {
+            sha384_init(digest_context);
+            sha384_update(digest_context, key, key_length);
+            sha384_final(digest_context, normalized);
+        } else {
+            sha512_init(digest_context);
+            sha512_update(digest_context, key, key_length);
+            sha512_final(digest_context, normalized);
+        }
+    } else if (key_length) {
+        memcpy(normalized, key, key_length);
+    }
+    u8 inner_pad[MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES] = {};
+    for (usize i = 0; i < MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES; ++i) {
+        inner_pad[i] = static_cast<u8>(normalized[i] ^ MINIOS_LIB_CRYPTO_HMAC_IPAD_BYTE);
+        context.opad[i] = static_cast<u8>(normalized[i] ^ MINIOS_LIB_CRYPTO_HMAC_OPAD_BYTE);
+    }
+    if (sha384) {
+        sha384_init(context.inner);
+    } else {
+        sha512_init(context.inner);
+    }
+    sha512_update(context.inner, inner_pad, MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES);
 }
 
-void aes128_decrypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                          const u8 input[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
-                          u8 output[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
-    aes_crypt_block(key, input, output, true);
+void hmac_sha512_final_common(HmacSha512Context& context, u8* out, usize digest_bytes, bool sha384) {
+    u8 inner_digest[MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES] = {};
+    if (sha384) {
+        sha384_final(context.inner, inner_digest);
+    } else {
+        sha512_final(context.inner, inner_digest);
+    }
+    Sha512Context outer{};
+    if (sha384) {
+        sha384_init(outer);
+    } else {
+        sha512_init(outer);
+    }
+    sha512_update(outer, context.opad, MINIOS_LIB_CRYPTO_HMAC_SHA512_BLOCK_BYTES);
+    sha512_update(outer, inner_digest, digest_bytes);
+    if (sha384) {
+        sha384_final(outer, out);
+    } else {
+        sha512_final(outer, out);
+    }
 }
 
-bool aes128_cbc_encrypt(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                        const u8 iv[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES], u8* data, usize length) {
-    if (!data || (length % MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES) != 0) {
+}  // namespace
+
+void hmac_sha512_init(HmacSha512Context& context, const u8* key, usize key_length) {
+    hmac_sha512_init_common(context, key, key_length, false);
+}
+
+void hmac_sha384_init(HmacSha512Context& context, const u8* key, usize key_length) {
+    hmac_sha512_init_common(context, key, key_length, true);
+}
+
+void hmac_sha512_update(HmacSha512Context& context, const u8* data, usize length) {
+    if (length) {
+        sha512_update(context.inner, data, length);
+    }
+}
+
+void hmac_sha384_update(HmacSha512Context& context, const u8* data, usize length) {
+    if (length) {
+        sha384_update(context.inner, data, length);
+    }
+}
+
+void hmac_sha512_final(HmacSha512Context& context, u8 out[MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES]) {
+    hmac_sha512_final_common(context, out, MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES, false);
+}
+
+void hmac_sha384_final(HmacSha512Context& context, u8 out[MINIOS_LIB_CRYPTO_HMAC_SHA384_BYTES]) {
+    hmac_sha512_final_common(context, out, MINIOS_LIB_CRYPTO_HMAC_SHA384_BYTES, true);
+}
+
+void hmac_sha512(const u8* key, usize key_length, const u8* data, usize length,
+                 u8 out[MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES]) {
+    HmacSha512Context context{};
+    hmac_sha512_init(context, key, key_length);
+    hmac_sha512_update(context, data, length);
+    hmac_sha512_final(context, out);
+}
+
+void hmac_sha384(const u8* key, usize key_length, const u8* data, usize length,
+                 u8 out[MINIOS_LIB_CRYPTO_HMAC_SHA384_BYTES]) {
+    HmacSha512Context context{};
+    hmac_sha384_init(context, key, key_length);
+    hmac_sha384_update(context, data, length);
+    hmac_sha384_final(context, out);
+}
+
+void aes_encrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
+                       u8 output[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    (void)aes_crypt_block(key, key_length, input, output, false);
+}
+
+void aes_decrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
+                       u8 output[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]) {
+    (void)aes_crypt_block(key, key_length, input, output, true);
+}
+
+bool aes_cbc_encrypt(const u8* key, usize key_length, const u8 iv[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES], u8* data,
+                     usize length) {
+    usize key_words = 0;
+    usize rounds = 0;
+    if (!key || !iv) {
         return false;
     }
-    u8 chain[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
+    if (!data) {
+        return false;
+    }
+    if (!aes_key_schedule_parameters(key_length, key_words, rounds)) {
+        return false;
+    }
+    if ((length % MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES) != 0) {
+        return false;
+    }
+    u8 chain[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
     memcpy(chain, iv, sizeof(chain));
-    for (usize offset = 0; offset < length; offset += MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES) {
-        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES; ++i) {
+    for (usize offset = 0; offset < length; offset += MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES) {
+        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES; ++i) {
             data[offset + i] ^= chain[i];
         }
-        u8 encrypted[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
-        aes128_encrypt_block(key, data + offset, encrypted);
+        u8 encrypted[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
+        if (!aes_crypt_block(key, key_length, data + offset, encrypted, false)) {
+            return false;
+        }
         memcpy(data + offset, encrypted, sizeof(encrypted));
         memcpy(chain, encrypted, sizeof(chain));
     }
     return true;
 }
 
-bool aes128_cbc_decrypt(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
-                        const u8 iv[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES], u8* data, usize length) {
-    if (!data || (length % MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES) != 0) {
+bool aes_cbc_decrypt(const u8* key, usize key_length, const u8 iv[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES], u8* data,
+                     usize length) {
+    usize key_words = 0;
+    usize rounds = 0;
+    if (!key || !iv) {
         return false;
     }
-    u8 chain[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
+    if (!data) {
+        return false;
+    }
+    if (!aes_key_schedule_parameters(key_length, key_words, rounds)) {
+        return false;
+    }
+    if ((length % MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES) != 0) {
+        return false;
+    }
+    u8 chain[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
     memcpy(chain, iv, sizeof(chain));
-    for (usize offset = 0; offset < length; offset += MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES) {
-        u8 ciphertext[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
+    for (usize offset = 0; offset < length; offset += MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES) {
+        u8 ciphertext[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
         memcpy(ciphertext, data + offset, sizeof(ciphertext));
-        u8 decrypted[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES] = {};
-        aes128_decrypt_block(key, ciphertext, decrypted);
-        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES; ++i) {
+        u8 decrypted[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES] = {};
+        if (!aes_crypt_block(key, key_length, ciphertext, decrypted, true)) {
+            return false;
+        }
+        for (usize i = 0; i < MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES; ++i) {
             data[offset + i] = static_cast<u8>(decrypted[i] ^ chain[i]);
         }
         memcpy(chain, ciphertext, sizeof(chain));
     }
     return true;
+}
+
+void aes128_encrypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
+                          const u8 input[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
+                          u8 output[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
+    aes_encrypt_block(key, MINIOS_LIB_CRYPTO_AES128_KEY_BYTES, input, output);
+}
+
+void aes128_decrypt_block(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
+                          const u8 input[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES],
+                          u8 output[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES]) {
+    aes_decrypt_block(key, MINIOS_LIB_CRYPTO_AES128_KEY_BYTES, input, output);
+}
+
+bool aes128_cbc_encrypt(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
+                        const u8 iv[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES], u8* data, usize length) {
+    return aes_cbc_encrypt(key, MINIOS_LIB_CRYPTO_AES128_KEY_BYTES, iv, data, length);
+}
+
+bool aes128_cbc_decrypt(const u8 key[MINIOS_LIB_CRYPTO_AES128_KEY_BYTES],
+                        const u8 iv[MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES], u8* data, usize length) {
+    return aes_cbc_decrypt(key, MINIOS_LIB_CRYPTO_AES128_KEY_BYTES, iv, data, length);
 }
 
 }  // namespace lib

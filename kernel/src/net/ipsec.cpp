@@ -15,9 +15,9 @@ namespace {
 constexpr usize MINIOS_NET_IPSEC_ADDRESS_BYTES = 16;
 constexpr usize MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES = 12;
-constexpr usize MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES = 32;
+constexpr usize MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_MIN = 96;
-constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_MAX = 256;
+constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_MAX = 512;
 constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_STEP = 32;
 constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_DEFAULT = 128;
 constexpr usize MINIOS_NET_IPSEC_AH_FIXED_BYTES = 12;
@@ -125,6 +125,8 @@ constexpr char MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK_WORD[] = "block";
 constexpr char MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC_WORD[] = "ipsec";
 constexpr char MINIOS_NET_IPSEC_TUNNEL_WORD[] = "tunnel";
 constexpr char MINIOS_NET_IPSEC_ESN_WORD[] = "esn";
+constexpr char MINIOS_NET_IPSEC_SHA384_WORD[] = "sha384";
+constexpr char MINIOS_NET_IPSEC_SHA512_WORD[] = "sha512";
 
 struct IpsecSaEntry {
     bool used = false;
@@ -142,6 +144,7 @@ struct IpsecSaEntry {
     u32 mapping_maxage = 0;
     u32 nat_keepalive_interval = 0;
     u32 spi = 0;
+    u8 auth_algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256;
     u8 auth_key[MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
     u8 auth_trunc_length = 0;
@@ -293,6 +296,7 @@ void fill_state_snapshot_locked(const IpsecSaEntry& entry, IpsecStateSnapshot& o
     out.set_mark = entry.set_mark;
     out.mapping_maxage = entry.mapping_maxage;
     out.nat_keepalive_interval = entry.nat_keepalive_interval;
+    out.auth_algorithm = entry.auth_algorithm;
     out.spi = entry.spi;
     memcpy(out.auth_key, entry.auth_key, sizeof(out.auth_key));
     out.auth_key_length = entry.auth_key_length;
@@ -477,6 +481,78 @@ bool nat_keepalive_request_valid(u8 sa_dir, const IpsecEncapTemplate& encap, u32
         return false;
     }
     return encap.type == MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP;
+}
+
+bool auth_algorithm_valid(u8 algorithm) {
+    return algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256 || algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384 ||
+           algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512;
+}
+
+usize auth_algorithm_digest_bytes(u8 algorithm) {
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384) {
+        return MINIOS_NET_IPSEC_AUTH_HMAC_SHA384_BYTES;
+    }
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512) {
+        return MINIOS_NET_IPSEC_AUTH_HMAC_SHA512_BYTES;
+    }
+    return MINIOS_NET_IPSEC_AUTH_HMAC_SHA256_BYTES;
+}
+
+bool crypt_key_length_valid(usize length) {
+    if (length == 16) {
+        return true;
+    }
+    if (length == 24) {
+        return true;
+    }
+    return length == MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES;
+}
+
+struct IpsecHmacContext {
+    u8 algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256;
+    lib::HmacSha256Context sha256{};
+    lib::HmacSha512Context sha512{};
+};
+
+bool ipsec_hmac_init(IpsecHmacContext& context, u8 algorithm, const u8* key, usize key_length) {
+    context.algorithm = algorithm;
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256) {
+        lib::hmac_sha256_init(context.sha256, key, key_length);
+        return true;
+    }
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384) {
+        lib::hmac_sha384_init(context.sha512, key, key_length);
+        return true;
+    }
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512) {
+        lib::hmac_sha512_init(context.sha512, key, key_length);
+        return true;
+    }
+    return false;
+}
+
+void ipsec_hmac_update(IpsecHmacContext& context, const u8* data, usize length) {
+    if (context.algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256) {
+        lib::hmac_sha256_update(context.sha256, data, length);
+        return;
+    }
+    if (context.algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384) {
+        lib::hmac_sha384_update(context.sha512, data, length);
+        return;
+    }
+    lib::hmac_sha512_update(context.sha512, data, length);
+}
+
+void ipsec_hmac_final(IpsecHmacContext& context, u8 out[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]) {
+    if (context.algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256) {
+        lib::hmac_sha256_final(context.sha256, out);
+        return;
+    }
+    if (context.algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384) {
+        lib::hmac_sha384_final(context.sha512, out);
+        return;
+    }
+    lib::hmac_sha512_final(context.sha512, out);
 }
 
 bool mark_matches_flow(const IpsecMark& mark, u32 flow_mark) {
@@ -935,7 +1011,7 @@ bool parse_address(const ConfigToken& token, u8 destination[MINIOS_NET_IPSEC_ADD
     return true;
 }
 
-bool parse_auth_truncation(const ConfigToken* token, usize& trunc_bytes) {
+bool parse_auth_truncation(const ConfigToken* token, u8 auth_algorithm, usize& trunc_bytes) {
     usize bits = MINIOS_NET_IPSEC_AUTH_BITS_DEFAULT;
     if (token) {
         if (!parse_unsigned(*token, MINIOS_NET_IPSEC_AUTH_BITS_MAX, bits)) {
@@ -952,7 +1028,7 @@ bool parse_auth_truncation(const ConfigToken* token, usize& trunc_bytes) {
     if (trunc_bytes < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES || trunc_bytes > MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES) {
         return false;
     }
-    return true;
+    return trunc_bytes <= auth_algorithm_digest_bytes(auth_algorithm);
 }
 
 bool prefix_bits_match(const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES],
@@ -1291,9 +1367,30 @@ bool lookup_outbound_tunnel_locked(u8 family, u8 required_protocol, u32 flow_mar
 
 i64 apply_add_command(const ConfigToken* tokens, usize count) {
     bool esn = false;
-    if (count && token_equals(tokens[count - 1], MINIOS_NET_IPSEC_ESN_WORD)) {
-        esn = true;
-        --count;
+    bool auth_algorithm_set = false;
+    u8 auth_algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256;
+    bool suffix_consumed = true;
+    while (count > 0 && suffix_consumed) {
+        suffix_consumed = false;
+        if (!esn && token_equals(tokens[count - 1], MINIOS_NET_IPSEC_ESN_WORD)) {
+            esn = true;
+            --count;
+            suffix_consumed = true;
+            continue;
+        }
+        if (!auth_algorithm_set && token_equals(tokens[count - 1], MINIOS_NET_IPSEC_SHA384_WORD)) {
+            auth_algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384;
+            auth_algorithm_set = true;
+            --count;
+            suffix_consumed = true;
+            continue;
+        }
+        if (!auth_algorithm_set && token_equals(tokens[count - 1], MINIOS_NET_IPSEC_SHA512_WORD)) {
+            auth_algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512;
+            auth_algorithm_set = true;
+            --count;
+            suffix_consumed = true;
+        }
     }
     const bool tunnel_without_bits = count == 9 && token_equals(tokens[6], MINIOS_NET_IPSEC_TUNNEL_WORD);
     const bool tunnel_with_bits = count == 10 && token_equals(tokens[7], MINIOS_NET_IPSEC_TUNNEL_WORD);
@@ -1332,7 +1429,7 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
         if (!parse_hex(tokens[5], entry.crypt_key, sizeof(entry.crypt_key), crypt_length)) {
             return MINIOS_NET_IPSEC_ERR_EINVAL;
         }
-        if (crypt_length != MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES) {
+        if (!crypt_key_length_valid(crypt_length)) {
             return MINIOS_NET_IPSEC_ERR_EINVAL;
         }
         entry.crypt_key_length = static_cast<u8>(crypt_length);
@@ -1351,9 +1448,10 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
         trunc_token = &tokens[6];
     }
     usize trunc_length = 0;
-    if (!parse_auth_truncation(trunc_token, trunc_length)) {
+    if (!parse_auth_truncation(trunc_token, auth_algorithm, trunc_length)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    entry.auth_algorithm = auth_algorithm;
     entry.auth_trunc_length = static_cast<u8>(trunc_length);
     entry.esn = esn;
     entry.used = true;
@@ -1917,19 +2015,21 @@ bool encapsulate_transport(const IpsecSaEntry& sa, u64 sequence, u8 protected_pr
                static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
     auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
     generate_iv(iv, sa.spi, static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
-    if (!lib::aes128_cbc_encrypt(sa.crypt_key, iv, header + prefix_length, cipher_length)) {
+    if (!lib::aes_cbc_encrypt(sa.crypt_key, sa.crypt_key_length, iv, header + prefix_length, cipher_length)) {
         return false;
     }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header, prefix_length + cipher_length);
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    IpsecHmacContext hmac{};
+    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
+        return false;
+    }
+    ipsec_hmac_update(hmac, header, prefix_length + cipher_length);
     if (sa.esn) {
         u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
         write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
     }
-    lib::hmac_sha256_final(hmac, digest);
+    ipsec_hmac_final(hmac, digest);
     auto* const icv = skb->put(icv_length);
     if (!icv) {
         return false;
@@ -1982,17 +2082,19 @@ bool finish_ah_common(SkBuff* skb, u8 family, const u8 destination[MINIOS_NET_IP
     }
     auto* const icv = skb->data + header_length + MINIOS_NET_IPSEC_AH_ICV_OFFSET;
     memset(icv, 0, icv_length);
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header_copy, header_length);
-    lib::hmac_sha256_update(hmac, mutable_ah, skb->len() - header_length);
+    IpsecHmacContext hmac{};
+    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
+        return false;
+    }
+    ipsec_hmac_update(hmac, header_copy, header_length);
+    ipsec_hmac_update(hmac, mutable_ah, skb->len() - header_length);
     if (sa.esn) {
         u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
         write_be32(esn_high, skb->ipsec_esn_high);
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
     }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::hmac_sha256_final(hmac, digest);
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    ipsec_hmac_final(hmac, digest);
     memcpy(icv, digest, icv_length);
     account_state(family, sa.protocol, destination, sa.spi, skb->len(), skb->mark);
     return true;
@@ -2039,20 +2141,23 @@ bool inbound_ah_common(SkBuff*& skb, u8& next_header, u8 family, const u8 destin
         record_result(true, false);
         return false;
     }
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, header_copy, header_length);
-    lib::hmac_sha256_update(hmac, ah, MINIOS_NET_IPSEC_AH_FIXED_BYTES);
+    IpsecHmacContext hmac{};
+    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
+        record_result(true, false);
+        return false;
+    }
+    ipsec_hmac_update(hmac, header_copy, header_length);
+    ipsec_hmac_update(hmac, ah, MINIOS_NET_IPSEC_AH_FIXED_BYTES);
     const u8 zeros[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
-    lib::hmac_sha256_update(hmac, zeros, icv_length);
-    lib::hmac_sha256_update(hmac, ah + ah_length, skb->len() - ah_length);
+    ipsec_hmac_update(hmac, zeros, icv_length);
+    ipsec_hmac_update(hmac, ah + ah_length, skb->len() - ah_length);
     if (sa.esn) {
         u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
         write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
     }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::hmac_sha256_final(hmac, digest);
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    ipsec_hmac_final(hmac, digest);
     if (!verify_icv(digest, ah + MINIOS_NET_IPSEC_AH_ICV_OFFSET, icv_length)) {
         record_result(true, false);
         return false;
@@ -2107,23 +2212,26 @@ bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
         record_result(false, false);
         return false;
     }
-    u8 digest[lib::MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
-    lib::HmacSha256Context hmac{};
-    lib::hmac_sha256_init(hmac, sa.auth_key, sa.auth_key_length);
-    lib::hmac_sha256_update(hmac, esp, authenticated_length);
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    IpsecHmacContext hmac{};
+    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
+        record_result(false, false);
+        return false;
+    }
+    ipsec_hmac_update(hmac, esp, authenticated_length);
     if (sa.esn) {
         u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
         write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        lib::hmac_sha256_update(hmac, esn_high, sizeof(esn_high));
+        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
     }
-    lib::hmac_sha256_final(hmac, digest);
+    ipsec_hmac_final(hmac, digest);
     if (!verify_icv(digest, esp + authenticated_length, icv_length)) {
         record_result(false, false);
         return false;
     }
     auto* const ciphertext = skb->data + prefix_length;
     const auto* const iv = esp + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
-    if (!lib::aes128_cbc_decrypt(sa.crypt_key, iv, ciphertext, cipher_length)) {
+    if (!lib::aes_cbc_decrypt(sa.crypt_key, sa.crypt_key_length, iv, ciphertext, cipher_length)) {
         record_result(false, false);
         return false;
     }
@@ -2425,8 +2533,11 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
         state.auth_key_length > MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
+    if (!auth_algorithm_valid(state.auth_algorithm)) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
     if (state.auth_trunc_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
-        state.auth_trunc_length > MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES) {
+        state.auth_trunc_length > auth_algorithm_digest_bytes(state.auth_algorithm)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     if (state.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && state.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
@@ -2448,7 +2559,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
         if (state.crypt_key_length != 0) {
             return MINIOS_NET_IPSEC_ERR_EINVAL;
         }
-    } else if (state.crypt_key_length != MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES) {
+    } else if (!crypt_key_length_valid(state.crypt_key_length)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     IpsecSaEntry entry{};
@@ -2467,6 +2578,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.mapping_maxage = state.mapping_maxage;
     entry.nat_keepalive_interval = state.nat_keepalive_interval;
     entry.spi = state.spi;
+    entry.auth_algorithm = state.auth_algorithm;
     memcpy(entry.auth_key, state.auth_key, sizeof(entry.auth_key));
     entry.auth_key_length = state.auth_key_length;
     entry.auth_trunc_length = state.auth_trunc_length;

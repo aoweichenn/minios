@@ -34,7 +34,9 @@ constexpr usize MINIOS_NET_PFKEY_SA2_EXT_BYTES = 16;
 constexpr usize MINIOS_NET_PFKEY_SA2_EXT_WORDS = 2;
 constexpr usize MINIOS_NET_PFKEY_AUTH_KEY_MIN_BYTES = 12;
 constexpr usize MINIOS_NET_PFKEY_AUTH_TRUNC_BYTES = 16;
-constexpr usize MINIOS_NET_PFKEY_CRYPT_KEY_BYTES = 16;
+constexpr usize MINIOS_NET_PFKEY_CRYPT_KEY_MIN_BYTES = 16;
+constexpr usize MINIOS_NET_PFKEY_CRYPT_KEY_MAX_BYTES = 32;
+constexpr usize MINIOS_NET_PFKEY_AUTH_ALGORITHM_COUNT = 3;
 constexpr usize MINIOS_NET_PFKEY_PREFIX_MAX_BITS = 128;
 constexpr usize MINIOS_NET_PFKEY_PREFIX_MAX_BITS_IPV4 = 32;
 constexpr u8 MINIOS_NET_PFKEY_BITS_PER_BYTE = 8;
@@ -94,12 +96,14 @@ constexpr u8 MINIOS_NET_PFKEY_SASTATE_MATURE = 1;
 constexpr u8 MINIOS_NET_PFKEY_SASTATE_DYING = 2;
 constexpr u8 MINIOS_NET_PFKEY_SASTATE_DEAD = 3;
 constexpr u8 MINIOS_NET_PFKEY_AALG_SHA2_256HMAC = 5;
+constexpr u8 MINIOS_NET_PFKEY_AALG_SHA2_384HMAC = 6;
+constexpr u8 MINIOS_NET_PFKEY_AALG_SHA2_512HMAC = 7;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCBC = 12;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCBC_IV_BYTES = 16;
 constexpr u16 MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS = 96;
 constexpr u16 MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS = 512;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS = 128;
-constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS = 128;
+constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS = 256;
 constexpr usize MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_WORDS = 1;
@@ -984,6 +988,42 @@ bool parse_policy_request(const ParsedExtensions& extensions, IpsecPolicySnapsho
     return true;
 }
 
+bool pfkey_auth_algorithm(u8 algorithm_id, u8& internal) {
+    if (algorithm_id == MINIOS_NET_PFKEY_AALG_SHA2_256HMAC) {
+        internal = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256;
+        return true;
+    }
+    if (algorithm_id == MINIOS_NET_PFKEY_AALG_SHA2_384HMAC) {
+        internal = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384;
+        return true;
+    }
+    if (algorithm_id == MINIOS_NET_PFKEY_AALG_SHA2_512HMAC) {
+        internal = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512;
+        return true;
+    }
+    return false;
+}
+
+u8 pfkey_auth_algorithm_id(u8 algorithm) {
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384) {
+        return MINIOS_NET_PFKEY_AALG_SHA2_384HMAC;
+    }
+    if (algorithm == MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512) {
+        return MINIOS_NET_PFKEY_AALG_SHA2_512HMAC;
+    }
+    return MINIOS_NET_PFKEY_AALG_SHA2_256HMAC;
+}
+
+bool pfkey_crypt_key_length_valid(usize length) {
+    if (length == MINIOS_NET_PFKEY_CRYPT_KEY_MIN_BYTES) {
+        return true;
+    }
+    if (length == 24) {
+        return true;
+    }
+    return length == MINIOS_NET_PFKEY_CRYPT_KEY_MAX_BYTES;
+}
+
 bool parse_state_request(const SadbMessage& header, const ParsedExtensions& extensions, IpsecStateSnapshot& out,
                          i64& error) {
     error = check_allowed_extensions(extensions, MINIOS_NET_PFKEY_EXT_MASK_STATE_WRITE);
@@ -1021,7 +1061,8 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
-    if (association.auth != MINIOS_NET_PFKEY_AALG_SHA2_256HMAC) {
+    u8 auth_algorithm = 0;
+    if (!pfkey_auth_algorithm(association.auth, auth_algorithm)) {
         error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
         return false;
     }
@@ -1081,7 +1122,7 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
                                  crypt_key_length, error)) {
             return false;
         }
-        if (crypt_key_length != MINIOS_NET_PFKEY_CRYPT_KEY_BYTES) {
+        if (!pfkey_crypt_key_length_valid(crypt_key_length)) {
             error = MINIOS_NET_PFKEY_ERR_EINVAL;
             return false;
         }
@@ -1181,6 +1222,7 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
     memcpy(out.destination, destination.address, sizeof(out.destination));
     out.encap = encap;
     out.spi = lib::bswap32(association.spi);
+    out.auth_algorithm = auth_algorithm;
     memcpy(out.auth_key, auth_key, sizeof(out.auth_key));
     out.auth_key_length = auth_key_length;
     out.auth_trunc_length = static_cast<u8>(MINIOS_NET_PFKEY_AUTH_TRUNC_BYTES);
@@ -1223,16 +1265,24 @@ bool append_address(u8* buffer, usize capacity, usize& used, u16 type, u8 family
     return append_bytes(buffer, capacity, used, &extension, sizeof(extension));
 }
 
-bool append_supported(u8* buffer, usize capacity, usize& used, u16 type, const SadbAlg& algorithm) {
+bool append_supported(u8* buffer, usize capacity, usize& used, u16 type, const SadbAlg* algorithms, usize count) {
+    if (!algorithms || count == 0) {
+        return false;
+    }
+    const auto total_bytes = MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES + count * MINIOS_NET_PFKEY_ALG_EXT_BYTES;
     SadbSupported supported{};
-    supported.length = static_cast<u16>((MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES + MINIOS_NET_PFKEY_ALG_EXT_BYTES) /
-                                        MINIOS_NET_PFKEY_ALIGN_BYTES);
+    supported.length = static_cast<u16>(total_bytes / MINIOS_NET_PFKEY_ALIGN_BYTES);
     supported.ext_type = type;
     supported.reserved = 0;
     if (!append_bytes(buffer, capacity, used, &supported, sizeof(supported))) {
         return false;
     }
-    return append_bytes(buffer, capacity, used, &algorithm, sizeof(algorithm));
+    for (usize i = 0; i < count; ++i) {
+        if (!append_bytes(buffer, capacity, used, &algorithms[i], sizeof(algorithms[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool build_register_message(const SadbMessage& request, u8* buffer, usize capacity, usize& length) {
@@ -1240,12 +1290,18 @@ bool build_register_message(const SadbMessage& request, u8* buffer, usize capaci
         return false;
     }
     usize used = MINIOS_NET_PFKEY_HEADER_BYTES;
-    SadbAlg auth{};
-    auth.id = MINIOS_NET_PFKEY_AALG_SHA2_256HMAC;
-    auth.ivlen = 0;
-    auth.minbits = MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS;
-    auth.maxbits = MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS;
-    if (!append_supported(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_SUPPORTED_AUTH, auth)) {
+    SadbAlg auth[MINIOS_NET_PFKEY_AUTH_ALGORITHM_COUNT]{};
+    auth[0].id = MINIOS_NET_PFKEY_AALG_SHA2_256HMAC;
+    auth[0].minbits = MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS;
+    auth[0].maxbits = MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS;
+    auth[1].id = MINIOS_NET_PFKEY_AALG_SHA2_384HMAC;
+    auth[1].minbits = MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS;
+    auth[1].maxbits = MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS;
+    auth[2].id = MINIOS_NET_PFKEY_AALG_SHA2_512HMAC;
+    auth[2].minbits = MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS;
+    auth[2].maxbits = MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS;
+    if (!append_supported(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_SUPPORTED_AUTH, auth,
+                          MINIOS_NET_PFKEY_AUTH_ALGORITHM_COUNT)) {
         return false;
     }
     if (request.satype == MINIOS_NET_PFKEY_SATYPE_ESP) {
@@ -1254,7 +1310,7 @@ bool build_register_message(const SadbMessage& request, u8* buffer, usize capaci
         crypt.ivlen = MINIOS_NET_PFKEY_EALG_AESCBC_IV_BYTES;
         crypt.minbits = MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS;
         crypt.maxbits = MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS;
-        if (!append_supported(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_SUPPORTED_ENCRYPT, crypt)) {
+        if (!append_supported(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_SUPPORTED_ENCRYPT, &crypt, 1)) {
             return false;
         }
     }
@@ -1343,7 +1399,7 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
     } else {
         association.state = MINIOS_NET_PFKEY_SASTATE_MATURE;
     }
-    association.auth = MINIOS_NET_PFKEY_AALG_SHA2_256HMAC;
+    association.auth = pfkey_auth_algorithm_id(state.auth_algorithm);
     association.encrypt = state.protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP ? MINIOS_NET_PFKEY_EALG_AESCBC : 0;
     association.flags = 0;
     if (!append_bytes(buffer, capacity, used, &association, sizeof(association))) {

@@ -49,12 +49,22 @@ MINIOS_IPV6_PEER_MLD_QUERY_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x00, 0x01))
 MINIOS_IPV6_PEER_MLD_MAX_RESPONSE_CODE = 5
 MINIOS_IPV6_PEER_IPSEC_AH_SPI = 0x11223344
 MINIOS_IPV6_PEER_IPSEC_ESP_SPI = 0x22334455
+MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_SPI = 0x22334456
+MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_SPI = 0x22334457
 MINIOS_IPV6_PEER_IPSEC_AH_KEY = bytes.fromhex("3031323334353637383961626364656630313233343536373839616263646566")
 MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY = bytes.fromhex("6162636465666768696a6b6c6d6e6f707172737475767778797a303132333435")
 MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY = b"minios-ipsec-key"
+MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_AUTH_KEY = bytes.fromhex("30313233343536373839616263646566303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566")
+MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_CRYPT_KEY = bytes.fromhex("6d696e696f732d69707365632d6165733235362d6b65792d3031323334353637")
+MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_AUTH_KEY = bytes.fromhex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f")
+MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_CRYPT_KEY = bytes.fromhex("202122232425262728292a2b2c2d2e2f3031323334353637")
 MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES = 16
+MINIOS_IPV6_PEER_IPSEC_STRONG_AUTH_BYTES = 32
+MINIOS_IPV6_PEER_IPSEC_MEDIUM_AUTH_BYTES = 24
 MINIOS_IPV6_PEER_IPSEC_AH_ECHO_PAYLOAD = b"ipsec-ah-echo"
 MINIOS_IPV6_PEER_IPSEC_ESP_ECHO_PAYLOAD = b"ipsec-esp-echo"
+MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_PAYLOAD = b"ipsec-strong-esp"
+MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_PAYLOAD = b"ipsec-medium-esp"
 MINIOS_IPV6_PEER_IPSEC_BAD_AH_PAYLOAD = b"ipsec-bad-ah"
 MINIOS_IPV6_PEER_IPSEC_BAD_ESP_PAYLOAD = b"ipsec-bad-esp"
 MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD = b"ipsec-replay-ah"
@@ -96,10 +106,14 @@ def ipv6_checksum(src, dst, next_header, payload):
     return checksum(pseudo + payload)
 
 
-def ipv6_hmac_sha256(key, data):
+def ipv6_hmac(key, data, hash_name):
     import hashlib
     import hmac
-    return hmac.new(key, data, hashlib.sha256).digest()
+    return hmac.new(key, data, getattr(hashlib, hash_name)).digest()
+
+
+def ipv6_hmac_sha256(key, data):
+    return ipv6_hmac(key, data, "sha256")
 
 
 def _aes_gf_mul(left, right):
@@ -149,17 +163,22 @@ def _aes_xtime(value):
 
 
 def _aes_expand_key(key):
+    key_words = len(key) // 4
+    if len(key) % 4 or key_words not in (4, 6, 8):
+        raise ValueError("unsupported AES key length")
+    rounds = key_words + 6
     words = [byte for byte in key]
-    rcon = 1
-    while len(words) < 176:
+    while len(words) < 16 * (rounds + 1):
         base = len(words) - 4
-        source = len(words) - 16
+        source = len(words) - 4 * key_words
         temp = words[base:base + 4]
-        if (len(words) // 4) % 4 == 0:
+        word_index = len(words) // 4
+        if word_index % key_words == 0:
             temp = [MINIOS_IPV6_PEER_AES_SBOX[temp[1]], MINIOS_IPV6_PEER_AES_SBOX[temp[2]],
                     MINIOS_IPV6_PEER_AES_SBOX[temp[3]], MINIOS_IPV6_PEER_AES_SBOX[temp[0]]]
-            temp[0] ^= rcon
-            rcon = _aes_xtime(rcon)
+            temp[0] ^= MINIOS_IPV6_PEER_AES_RCON[word_index // key_words - 1]
+        elif key_words > 6 and word_index % key_words == 4:
+            temp = [MINIOS_IPV6_PEER_AES_SBOX[value] for value in temp]
         for index in range(4):
             words.append(words[source + index] ^ temp[index])
     return bytes(words)
@@ -204,12 +223,13 @@ def _aes_inv_mix_columns(state):
 
 
 def _aes_crypt_block(key, block, decrypt=False):
+    rounds = len(key) // 4 + 6
     round_keys = _aes_expand_key(key)
     state = list(block)
     if decrypt:
         for index in range(16):
-            state[index] ^= round_keys[160 + index]
-        for round_index in range(9, 0, -1):
+            state[index] ^= round_keys[rounds * 16 + index]
+        for round_index in range(rounds - 1, 0, -1):
             _aes_inv_shift_rows(state)
             state = [MINIOS_IPV6_PEER_AES_INV_SBOX[value] for value in state]
             for index in range(16):
@@ -222,7 +242,7 @@ def _aes_crypt_block(key, block, decrypt=False):
     else:
         for index in range(16):
             state[index] ^= round_keys[index]
-        for round_index in range(1, 10):
+        for round_index in range(1, rounds):
             state = [MINIOS_IPV6_PEER_AES_SBOX[value] for value in state]
             _aes_shift_rows(state)
             _aes_mix_columns(state)
@@ -231,11 +251,11 @@ def _aes_crypt_block(key, block, decrypt=False):
         state = [MINIOS_IPV6_PEER_AES_SBOX[value] for value in state]
         _aes_shift_rows(state)
         for index in range(16):
-            state[index] ^= round_keys[160 + index]
+            state[index] ^= round_keys[rounds * 16 + index]
     return bytes(state)
 
 
-def aes128_cbc_encrypt(key, iv, data):
+def aes_cbc_encrypt(key, iv, data):
     result = bytearray()
     chain = iv
     for offset in range(0, len(data), 16):
@@ -246,7 +266,7 @@ def aes128_cbc_encrypt(key, iv, data):
     return bytes(result)
 
 
-def aes128_cbc_decrypt(key, iv, data):
+def aes_cbc_decrypt(key, iv, data):
     result = bytearray()
     chain = iv
     for offset in range(0, len(data), 16):
@@ -255,6 +275,14 @@ def aes128_cbc_decrypt(key, iv, data):
         result.extend(decrypted[index] ^ chain[index] for index in range(16))
         chain = ciphertext
     return bytes(result)
+
+
+def aes128_cbc_encrypt(key, iv, data):
+    return aes_cbc_encrypt(key, iv, data)
+
+
+def aes128_cbc_decrypt(key, iv, data):
+    return aes_cbc_decrypt(key, iv, data)
 
 
 def ipv6_ah_icv(header, ah_bytes, payload, key, esn_high=None):
@@ -270,6 +298,17 @@ def ipv6_ah_icv(header, ah_bytes, payload, key, esn_high=None):
     if esn_high is not None:
         data += struct.pack("!I", esn_high)
     return ipv6_hmac_sha256(key, data)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
+
+
+def ipv6_esp_config(spi):
+    if spi == MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_SPI:
+        return ("sha512", MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_AUTH_KEY, MINIOS_IPV6_PEER_IPSEC_STRONG_AUTH_BYTES,
+                MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_CRYPT_KEY)
+    if spi == MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_SPI:
+        return ("sha384", MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_AUTH_KEY, MINIOS_IPV6_PEER_IPSEC_MEDIUM_AUTH_BYTES,
+                MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_CRYPT_KEY)
+    return ("sha256", MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES,
+            MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY)
 
 
 class Peer:
@@ -483,25 +522,26 @@ class Peer:
         return False
 
     def _decrypt_inbound_esp(self, body):
-        icv_len = MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES
+        if len(body) < 8:
+            return None
+        spi = struct.unpack("!I", body[:4])[0]
+        hash_name, auth_key, icv_len, crypt_key = ipv6_esp_config(spi)
         prefix = 8 + 16
         if len(body) < prefix + 16 + icv_len:
             return None
-        if struct.unpack("!I", body[:4])[0] != MINIOS_IPV6_PEER_IPSEC_ESP_SPI:
-            return None
         authenticated = body[:-icv_len]
         received = body[-icv_len:]
-        expected = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, authenticated)[:icv_len]
+        expected = ipv6_hmac(auth_key, authenticated, hash_name)[:icv_len]
         if expected == received:
             self.inbound_esn = False
         else:
-            expected_esn = ipv6_hmac_sha256(
-                MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, authenticated + struct.pack("!I", 0))[:icv_len]
+            expected_esn = ipv6_hmac(
+                auth_key, authenticated + struct.pack("!I", 0), hash_name)[:icv_len]
             if expected_esn != received:
                 return None
             self.inbound_esn = True
         ciphertext = body[prefix:-icv_len]
-        plaintext = aes128_cbc_decrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, body[8:24], ciphertext)
+        plaintext = aes_cbc_decrypt(crypt_key, body[8:24], ciphertext)
         if len(plaintext) < 2:
             return None
         padding = plaintext[-2]
@@ -784,6 +824,10 @@ class Peer:
                 self._send_udp6_ipsec_ah(dst, src, dport, sport, payload, src_mac, addr, True)
             elif payload == MINIOS_IPV6_PEER_IPSEC_ESP_ECHO_PAYLOAD:
                 self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, False)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_PAYLOAD:
+                self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, False)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_PAYLOAD:
+                self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, False)
             elif payload == MINIOS_IPV6_PEER_IPSEC_BAD_ESP_PAYLOAD:
                 self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, True)
             elif payload == MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD:
@@ -898,16 +942,23 @@ class Peer:
             self._ipv6_send(src, dst, 51, bytes(ah) + udp, dst_mac, addr, 64)
 
     def _send_udp6_ipsec_esp(self, src, dst, sport, dport, payload, dst_mac, addr, corrupt, duplicate=False):
+        if payload == MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_PAYLOAD:
+            spi = MINIOS_IPV6_PEER_IPSEC_STRONG_ESP_SPI
+        elif payload == MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_PAYLOAD:
+            spi = MINIOS_IPV6_PEER_IPSEC_MEDIUM_ESP_SPI
+        else:
+            spi = MINIOS_IPV6_PEER_IPSEC_ESP_SPI
+        hash_name, auth_key, icv_len, crypt_key = ipv6_esp_config(spi)
         udp = self._udp6_datagram(src, dst, sport, dport, payload)
         unpadded = len(udp) + 2
         padding = (16 - (unpadded % 16)) % 16
         plaintext = udp + b"\0" * padding + bytes((padding, 17))
         iv = MINIOS_IPV6_PEER_IPSEC_ESP_IV
-        ciphertext = aes128_cbc_encrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, iv, plaintext)
+        ciphertext = aes_cbc_encrypt(crypt_key, iv, plaintext)
         sequence = self.ipsec_esp_sequence
         self.ipsec_esp_sequence = sequence + 1 if sequence < MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX else 1
-        esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, sequence) + iv + ciphertext
-        icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
+        esp = struct.pack("!II", spi, sequence) + iv + ciphertext
+        icv = ipv6_hmac(auth_key, esp, hash_name)[:icv_len]
         if corrupt:
             icv = icv[:-1] + bytes((icv[-1] ^ 0x5A,))
         self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)

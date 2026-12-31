@@ -1,0 +1,199 @@
+"""在宿主机上验证 SHA-384/512、HMAC 与 AES-128/192/256-CBC 已知答案。"""
+
+import unittest
+
+from host_cpp import run_cpp
+from ipv6_peer import aes_cbc_decrypt, aes_cbc_encrypt, ipv6_hmac
+
+
+MINIOS_TEST_CRYPTO_KNOWN_ANSWER_SOURCE = r"""
+#include <assert.h>
+#include <lib/crypto.hpp>
+#include <lib/hash.hpp>
+#include <lib/string.hpp>
+#include <lib/types.hpp>
+
+namespace {
+
+using u8 = ::u8;
+using usize = ::usize;
+
+constexpr usize MINIOS_TEST_CRYPTO_DIGEST_BYTES = 64;
+constexpr usize MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES = 16;
+constexpr usize MINIOS_TEST_CRYPTO_CBC_BLOCKS = 4;
+
+bool parse_hex_bytes(const char* text, u8* out, usize capacity, usize& out_length) {
+    const auto length = strlen(text);
+    if ((length % 2) != 0 || length / 2 > capacity) {
+        return false;
+    }
+    for (usize i = 0; i < length / 2; ++i) {
+        u8 value = 0;
+        for (usize nibble = 0; nibble < 2; ++nibble) {
+            const auto ch = text[i * 2 + nibble];
+            u8 digit = 0;
+            if (ch >= '0' && ch <= '9') {
+                digit = static_cast<u8>(ch - '0');
+            } else if (ch >= 'a' && ch <= 'f') {
+                digit = static_cast<u8>(ch - 'a' + 10);
+            } else {
+                return false;
+            }
+            value = static_cast<u8>((value << 4) | digit);
+        }
+        out[i] = value;
+    }
+    out_length = length / 2;
+    return true;
+}
+
+void check_hash(const char* input, const char* expected_sha384, const char* expected_sha512) {
+    const auto length = strlen(input);
+    u8 expected_384[lib::MINIOS_LIB_HASH_SHA384_BYTES] = {};
+    u8 expected_512[lib::MINIOS_LIB_HASH_SHA512_BYTES] = {};
+    usize parsed = 0;
+    assert(parse_hex_bytes(expected_sha384, expected_384, sizeof(expected_384), parsed));
+    assert(parsed == sizeof(expected_384));
+    assert(parse_hex_bytes(expected_sha512, expected_512, sizeof(expected_512), parsed));
+    assert(parsed == sizeof(expected_512));
+    lib::Sha512Context context{};
+    lib::sha384_init(context);
+    lib::sha384_update(context, reinterpret_cast<const u8*>(input), length);
+    u8 digest_384[lib::MINIOS_LIB_HASH_SHA384_BYTES] = {};
+    lib::sha384_final(context, digest_384);
+    assert(memcmp(digest_384, expected_384, sizeof(digest_384)) == 0);
+    lib::sha512_init(context);
+    lib::sha512_update(context, reinterpret_cast<const u8*>(input), length);
+    u8 digest_512[lib::MINIOS_LIB_HASH_SHA512_BYTES] = {};
+    lib::sha512_final(context, digest_512);
+    assert(memcmp(digest_512, expected_512, sizeof(digest_512)) == 0);
+}
+
+void check_hmac(const u8* key, usize key_length, const char* input, const char* expected_sha384,
+                const char* expected_sha512) {
+    u8 expected_384[lib::MINIOS_LIB_CRYPTO_HMAC_SHA384_BYTES] = {};
+    u8 expected_512[lib::MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES] = {};
+    usize parsed = 0;
+    assert(parse_hex_bytes(expected_sha384, expected_384, sizeof(expected_384), parsed));
+    assert(parsed == sizeof(expected_384));
+    assert(parse_hex_bytes(expected_sha512, expected_512, sizeof(expected_512), parsed));
+    assert(parsed == sizeof(expected_512));
+    u8 actual_384[lib::MINIOS_LIB_CRYPTO_HMAC_SHA384_BYTES] = {};
+    u8 actual_512[lib::MINIOS_LIB_CRYPTO_HMAC_SHA512_BYTES] = {};
+    lib::hmac_sha384(key, key_length, reinterpret_cast<const u8*>(input), strlen(input), actual_384);
+    lib::hmac_sha512(key, key_length, reinterpret_cast<const u8*>(input), strlen(input), actual_512);
+    assert(memcmp(actual_384, expected_384, sizeof(actual_384)) == 0);
+    assert(memcmp(actual_512, expected_512, sizeof(actual_512)) == 0);
+}
+
+void check_aes_cbc(const char* key_hex, const char* plaintext_hex, const char* ciphertext_hex) {
+    u8 key[lib::MINIOS_LIB_CRYPTO_AES_MAX_KEY_BYTES] = {};
+    u8 plaintext[MINIOS_TEST_CRYPTO_CBC_BLOCKS * MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES] = {};
+    u8 ciphertext[MINIOS_TEST_CRYPTO_CBC_BLOCKS * MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES] = {};
+    u8 iv[MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES] = {};
+    usize key_length = 0;
+    usize plaintext_length = 0;
+    usize ciphertext_length = 0;
+    assert(parse_hex_bytes(key_hex, key, sizeof(key), key_length));
+    assert(parse_hex_bytes(plaintext_hex, plaintext, sizeof(plaintext), plaintext_length));
+    assert(parse_hex_bytes(ciphertext_hex, ciphertext, sizeof(ciphertext), ciphertext_length));
+    assert(plaintext_length == sizeof(plaintext));
+    assert(ciphertext_length == sizeof(ciphertext));
+    const char iv_hex[] = "000102030405060708090a0b0c0d0e0f";
+    usize iv_length = 0;
+    assert(parse_hex_bytes(iv_hex, iv, sizeof(iv), iv_length));
+    assert(iv_length == sizeof(iv));
+    u8 buffer[MINIOS_TEST_CRYPTO_CBC_BLOCKS * MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES] = {};
+    memcpy(buffer, plaintext, sizeof(buffer));
+    assert(lib::aes_cbc_encrypt(key, key_length, iv, buffer, sizeof(buffer)));
+    assert(memcmp(buffer, ciphertext, sizeof(buffer)) == 0);
+    assert(lib::aes_cbc_decrypt(key, key_length, iv, buffer, sizeof(buffer)));
+    assert(memcmp(buffer, plaintext, sizeof(buffer)) == 0);
+    assert(!lib::aes_cbc_encrypt(key, key_length, iv, buffer, sizeof(buffer) - 1));
+}
+
+}  // namespace
+
+int main() {
+    u8 key[20] = {};
+    memset(key, 0x0b, sizeof(key));
+    check_hash("abc",
+               "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+               "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    check_hmac(key, sizeof(key), "Hi There",
+               "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+               "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854");
+    check_aes_cbc("2b7e151628aed2a6abf7158809cf4f3c",
+                  "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+                  "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7");
+    check_aes_cbc("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+                  "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+                  "4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a571b242012fb7ae07fa9baac3df102e008b0e27988598881d920a9e64f5615cd");
+    check_aes_cbc("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+                  "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+                  "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b");
+    return 0;
+}
+"""
+
+
+MINIOS_TEST_CRYPTO_AES_PLAINTEXT = bytes.fromhex(
+    "6bc1bee22e409f96e93d7e117393172a"
+    "ae2d8a571e03ac9c9eb76fac45af8e51"
+    "30c81c46a35ce411e5fbc1191a0a52ef"
+    "f69f2445df4f9b17ad2b417be66c3710"
+)
+MINIOS_TEST_CRYPTO_AES_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+MINIOS_TEST_CRYPTO_AES_VECTORS = (
+    (
+        bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c"),
+        "7649abac8119b246cee98e9b12e9197d"
+        "5086cb9b507219ee95db113a917678b2"
+        "73bed6b8e3c1743b7116e69e22229516"
+        "3ff1caa1681fac09120eca307586e1a7",
+    ),
+    (
+        bytes.fromhex("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b"),
+        "4f021db243bc633d7178183a9fa071e8"
+        "b4d9ada9ad7dedf4e5e738763f69145a"
+        "571b242012fb7ae07fa9baac3df102e0"
+        "08b0e27988598881d920a9e64f5615cd",
+    ),
+    (
+        bytes.fromhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"),
+        "f58c4c04d6e5f1ba779eabfb5f7bfbd6"
+        "9cfc4e967edb808d679f777bc6702c7d"
+        "39f23369a9d9bacfa530e26304231461"
+        "b2eb05e2c39be9fcda6c19078c6a9d1b",
+    ),
+)
+
+
+class CryptoTests(unittest.TestCase):
+    def test_known_answers(self):
+        run_cpp(MINIOS_TEST_CRYPTO_KNOWN_ANSWER_SOURCE, "kernel/src/lib/hash.cpp", "kernel/src/lib/crypto.cpp")
+
+    def test_peer_aes_and_hmac_vectors(self):
+        for key, expected in MINIOS_TEST_CRYPTO_AES_VECTORS:
+            with self.subTest(key_length=len(key)):
+                ciphertext = aes_cbc_encrypt(key, MINIOS_TEST_CRYPTO_AES_IV, MINIOS_TEST_CRYPTO_AES_PLAINTEXT)
+                self.assertEqual(ciphertext.hex(), expected)
+                self.assertEqual(
+                    aes_cbc_decrypt(key, MINIOS_TEST_CRYPTO_AES_IV, ciphertext), MINIOS_TEST_CRYPTO_AES_PLAINTEXT
+                )
+        key = bytes([0x0B]) * 20
+        data = b"Hi There"
+        self.assertEqual(
+            ipv6_hmac(key, data, "sha384").hex(),
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c"
+            "faea9ea9076ede7f4af152e8b2fa9cb6",
+        )
+        self.assertEqual(
+            ipv6_hmac(key, data, "sha512").hex(),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde"
+            "daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

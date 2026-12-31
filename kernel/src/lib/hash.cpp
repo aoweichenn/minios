@@ -249,7 +249,7 @@ void sha512_update(Sha512Context& context, const u8* data, usize length) {
     }
 }
 
-void sha512_final(Sha512Context& context, u8 out[MINIOS_LIB_HASH_SHA512_BYTES]) {
+void sha512_finalize(Sha512Context& context, u8* out, usize words) {
     const auto bits = context.total_bytes * 8ULL;
     context.buffer[context.buffered++] = 0x80;
     if (context.buffered > MINIOS_LIB_HASH_SHA512_BLOCK_BYTES - 16) {
@@ -265,9 +265,34 @@ void sha512_final(Sha512Context& context, u8 out[MINIOS_LIB_HASH_SHA512_BYTES]) 
     append_be64(context.buffer + context.buffered, 0);
     append_be64(context.buffer + context.buffered + 8, bits);
     sha512_transform(context, context.buffer);
-    for (usize i = 0; i < 8; ++i) {
+    for (usize i = 0; i < words; ++i) {
         append_be64(out + i * 8, context.state[i]);
     }
+}
+
+void sha512_final(Sha512Context& context, u8 out[MINIOS_LIB_HASH_SHA512_BYTES]) {
+    sha512_finalize(context, out, 8);
+}
+
+void sha384_init(Sha512Context& context) {
+    context.state[0] = 0xcbbb9d5dc1059ed8ULL;
+    context.state[1] = 0x629a292a367cd507ULL;
+    context.state[2] = 0x9159015a3070dd17ULL;
+    context.state[3] = 0x152fecd8f70e5939ULL;
+    context.state[4] = 0x67332667ffc00b31ULL;
+    context.state[5] = 0x8eb44a8768581511ULL;
+    context.state[6] = 0xdb0c2e0d64f98fa7ULL;
+    context.state[7] = 0x47b5481dbefa4fa4ULL;
+    context.total_bytes = 0;
+    context.buffered = 0;
+}
+
+void sha384_update(Sha512Context& context, const u8* data, usize length) {
+    sha512_update(context, data, length);
+}
+
+void sha384_final(Sha512Context& context, u8 out[MINIOS_LIB_HASH_SHA384_BYTES]) {
+    sha512_finalize(context, out, 6);
 }
 
 }  // namespace lib

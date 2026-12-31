@@ -52,7 +52,14 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_EEXIST = -17;
 constexpr i64 MINIOS_NET_IPSEC_ERR_ENODATA = -61;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
-constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
+constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MIN_BYTES = 16;
+constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 32;
+constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256 = 0;
+constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384 = 1;
+constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512 = 2;
+constexpr usize MINIOS_NET_IPSEC_AUTH_HMAC_SHA256_BYTES = 32;
+constexpr usize MINIOS_NET_IPSEC_AUTH_HMAC_SHA384_BYTES = 48;
+constexpr usize MINIOS_NET_IPSEC_AUTH_HMAC_SHA512_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_SEC_CTX_MAX_BYTES = 64;
 constexpr u16 MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP = 2;
 
@@ -108,6 +115,7 @@ struct IpsecStateSnapshot {
     u32 mapping_maxage = 0;
     u32 nat_keepalive_interval = 0;
     u32 spi = 0;
+    u8 auth_algorithm = MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256;
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
     u8 auth_trunc_length = 0;

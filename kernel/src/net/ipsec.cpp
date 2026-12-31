@@ -25,6 +25,16 @@ constexpr usize MINIOS_NET_IPSEC_ESP_HEADER_BYTES = 8;
 constexpr usize MINIOS_NET_IPSEC_ESP_IV_BYTES = 16;
 constexpr usize MINIOS_NET_IPSEC_ESP_TRAILER_BYTES = 2;
 constexpr usize MINIOS_NET_IPSEC_ESP_BLOCK_BYTES = 16;
+constexpr usize MINIOS_NET_IPSEC_UDP_HEADER_BYTES = 8;
+constexpr usize MINIOS_NET_IPSEC_UDP_SOURCE_PORT_OFFSET = 0;
+constexpr usize MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET = 2;
+constexpr usize MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET = 4;
+constexpr usize MINIOS_NET_IPSEC_UDP_CHECKSUM_OFFSET = 6;
+constexpr u8 MINIOS_NET_IPSEC_UDP_PROTOCOL = 17;
+constexpr usize MINIOS_NET_IPSEC_IPV4_PSEUDO_HEADER_BYTES = 12;
+constexpr usize MINIOS_NET_IPSEC_IPV4_PSEUDO_PROTOCOL_OFFSET = 9;
+constexpr usize MINIOS_NET_IPSEC_IPV4_PSEUDO_LENGTH_OFFSET = 10;
+constexpr u16 MINIOS_NET_IPSEC_UDP_CHECKSUM_ZERO_REPLACEMENT = 0xffffU;
 constexpr usize MINIOS_NET_IPSEC_IPV6_HEADER_BYTES = 40;
 constexpr usize MINIOS_NET_IPSEC_AH_ICV_OFFSET = 12;
 constexpr usize MINIOS_NET_IPSEC_AH_SPI_OFFSET = 4;
@@ -651,6 +661,15 @@ void account_state(u8 family, u8 protocol, const u8 destination[MINIOS_NET_IPSEC
 u32 read_be32(const u8* data) {
     return (static_cast<u32>(data[0]) << 24) | (static_cast<u32>(data[1]) << 16) | (static_cast<u32>(data[2]) << 8) |
            static_cast<u32>(data[3]);
+}
+
+u16 read_be16(const u8* data) {
+    return static_cast<u16>((static_cast<u16>(data[0]) << 8) | data[1]);
+}
+
+void write_be16(u8* data, u16 value) {
+    data[0] = static_cast<u8>(value >> 8);
+    data[1] = static_cast<u8>(value);
 }
 
 void write_be32(u8* data, u32 value) {
@@ -1619,6 +1638,26 @@ u32 ipv4_from_bytes(const u8* bytes) {
            static_cast<u32>(bytes[3]);
 }
 
+u16 udp_checksum_ipv4(u32 src_ip, u32 dst_ip, const u8* data, usize len) {
+    u8 pseudo[MINIOS_NET_IPSEC_IPV4_PSEUDO_HEADER_BYTES]{};
+    pseudo[0] = static_cast<u8>(src_ip >> 24);
+    pseudo[1] = static_cast<u8>(src_ip >> 16);
+    pseudo[2] = static_cast<u8>(src_ip >> 8);
+    pseudo[3] = static_cast<u8>(src_ip);
+    pseudo[4] = static_cast<u8>(dst_ip >> 24);
+    pseudo[5] = static_cast<u8>(dst_ip >> 16);
+    pseudo[6] = static_cast<u8>(dst_ip >> 8);
+    pseudo[7] = static_cast<u8>(dst_ip);
+    pseudo[MINIOS_NET_IPSEC_IPV4_PSEUDO_PROTOCOL_OFFSET] = MINIOS_NET_IPSEC_UDP_PROTOCOL;
+    pseudo[MINIOS_NET_IPSEC_IPV4_PSEUDO_LENGTH_OFFSET] = static_cast<u8>(len >> 8);
+    pseudo[MINIOS_NET_IPSEC_IPV4_PSEUDO_LENGTH_OFFSET + 1] = static_cast<u8>(len);
+    u32 sum = 0;
+    for (usize i = 0; i < sizeof(pseudo); i += 2) {
+        sum += static_cast<u16>((static_cast<u16>(pseudo[i]) << 8) | pseudo[i + 1]);
+    }
+    return inet_checksum(data, len, sum);
+}
+
 bool address_is_zero(const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES]) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_ADDRESS_BYTES; ++i) {
         if (address[i] != 0) {
@@ -1799,7 +1838,9 @@ bool encapsulate_transport(const IpsecSaEntry& sa, u64 sequence, u8 protected_pr
     const auto padding = (MINIOS_NET_IPSEC_ESP_BLOCK_BYTES - (unpadded % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES)) %
                          MINIOS_NET_IPSEC_ESP_BLOCK_BYTES;
     const auto cipher_length = unpadded + padding;
-    if (skb->headroom() < MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + outer_header_bytes) {
+    const auto encap_header_bytes = sa.encap.present ? MINIOS_NET_IPSEC_UDP_HEADER_BYTES : 0;
+    if (skb->headroom() <
+        MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES + outer_header_bytes + encap_header_bytes) {
         return false;
     }
     if (skb->tailroom() < padding + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES + icv_length) {
@@ -1847,6 +1888,20 @@ bool encapsulate_transport(const IpsecSaEntry& sa, u64 sequence, u8 protected_pr
     }
     memcpy(icv, digest, icv_length);
     wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_ESP;
+    if (sa.encap.present) {
+        if (skb->headroom() < MINIOS_NET_IPSEC_UDP_HEADER_BYTES) {
+            return false;
+        }
+        auto* const udp = skb->push(MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
+        if (!udp) {
+            return false;
+        }
+        write_be16(udp + MINIOS_NET_IPSEC_UDP_SOURCE_PORT_OFFSET, sa.encap.source_port);
+        write_be16(udp + MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET, sa.encap.destination_port);
+        write_be16(udp + MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET, static_cast<u16>(skb->len()));
+        write_be16(udp + MINIOS_NET_IPSEC_UDP_CHECKSUM_OFFSET, 0);
+        wire_protocol = MINIOS_NET_IPSEC_UDP_PROTOCOL;
+    }
     return true;
 }
 
@@ -3196,6 +3251,12 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
     }
     const auto encapsulated =
         encapsulate_transport(sa, sequence, protected_protocol, MINIOS_NET_IPSEC_IPV6_HEADER_BYTES, skb, wire_protocol);
+    if (encapsulated && wire_protocol == MINIOS_NET_IPSEC_UDP_PROTOCOL) {
+        const auto checksum = ipv6_transport_checksum(MINIOS_NET_IPSEC_UDP_PROTOCOL, outer_source, outer_destination,
+                                                      skb->data, skb->len());
+        write_be16(skb->data + MINIOS_NET_IPSEC_UDP_CHECKSUM_OFFSET,
+                   checksum == 0 ? MINIOS_NET_IPSEC_UDP_CHECKSUM_ZERO_REPLACEMENT : checksum);
+    }
     if (encapsulated && sa.protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         account_state(sa.family, sa.protocol, sa.destination, sa.spi, skb->len() + MINIOS_NET_IPSEC_IPV6_HEADER_BYTES,
                       flow_mark);
@@ -3391,6 +3452,88 @@ bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header
     const auto result = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination);
     drain_pending_notifications();
     return result;
+}
+
+IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header) {
+    if (!skb || !ipv4_header) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    if (skb->len() < MINIOS_NET_IPSEC_UDP_HEADER_BYTES) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto* const udp = skb->data;
+    const auto destination_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET);
+    const auto udp_length = read_be16(udp + MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET);
+    if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES || udp_length > skb->len()) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto src_ip = ipv4_from_bytes(ipv4_header + MINIOS_NET_IPSEC_IPV4_SOURCE_OFFSET);
+    const auto dst_ip = ipv4_from_bytes(ipv4_header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET);
+    const auto checksum = read_be16(udp + MINIOS_NET_IPSEC_UDP_CHECKSUM_OFFSET);
+    if (checksum != 0 && udp_checksum_ipv4(src_ip, dst_ip, udp, udp_length) != 0) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    SockAddr destination{};
+    destination.family = MINIOS_NET_SOCKET_FAMILY_IPV4;
+    destination.ip = dst_ip;
+    destination.port = destination_port;
+    u32 encap_type = 0;
+    if (!udp_encap_destination(skb->network, destination, encap_type)) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_NOT_APPLICABLE;
+    }
+    if (encap_type != MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    skb->tail = skb->data + udp_length;
+    skb->pull(MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
+    u8 destination_bytes[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
+    memcpy(destination_bytes, ipv4_header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
+    const auto ok = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination_bytes);
+    drain_pending_notifications();
+    if (!ok) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DECAPSULATED;
+}
+
+IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv6(SkBuff*& skb, u8& next_header, const u8 src[16], const u8 dst[16]) {
+    if (!skb) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    if (!src || !dst) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    if (skb->len() < MINIOS_NET_IPSEC_UDP_HEADER_BYTES) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto* const udp = skb->data;
+    const auto destination_port = read_be16(udp + MINIOS_NET_IPSEC_UDP_DESTINATION_PORT_OFFSET);
+    const auto udp_length = read_be16(udp + MINIOS_NET_IPSEC_UDP_LENGTH_OFFSET);
+    if (udp_length < MINIOS_NET_IPSEC_UDP_HEADER_BYTES || udp_length > skb->len()) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    const auto checksum = read_be16(udp + MINIOS_NET_IPSEC_UDP_CHECKSUM_OFFSET);
+    if (checksum != 0 && ipv6_transport_checksum(MINIOS_NET_IPSEC_UDP_PROTOCOL, src, dst, udp, udp_length) != 0) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    SockAddr destination{};
+    sockaddr_fill_ipv6(destination, dst);
+    destination.port = destination_port;
+    u32 encap_type = 0;
+    if (!udp_encap_destination(skb->network, destination, encap_type)) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_NOT_APPLICABLE;
+    }
+    if (encap_type != MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    skb->tail = skb->data + udp_length;
+    skb->pull(MINIOS_NET_IPSEC_UDP_HEADER_BYTES);
+    const auto ok = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6, dst);
+    drain_pending_notifications();
+    if (!ok) {
+        return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED;
+    }
+    return IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DECAPSULATED;
 }
 
 }  // namespace net

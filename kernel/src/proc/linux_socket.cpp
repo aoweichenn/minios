@@ -70,6 +70,8 @@ constexpr u64 MINIOS_PROC_SOCKET_OPTION_LEVEL = 1;
 constexpr u64 MINIOS_PROC_SOCKET_REUSE_OPTION = 2;
 constexpr u64 MINIOS_PROC_SOCKET_ERROR_OPTION = 4;
 constexpr u64 MINIOS_PROC_SOCKET_MARK_OPTION = 36;
+constexpr u64 MINIOS_PROC_SOCKET_UDP_OPTION_LEVEL = 17;
+constexpr u64 MINIOS_PROC_SOCKET_UDP_ENCAP_OPTION = 100;
 constexpr u64 MINIOS_PROC_SOCKET_CAP_NET_ADMIN = 1ULL << 12;
 constexpr u64 MINIOS_PROC_SOCKET_CONNECT_TICKS = 500;
 constexpr u64 MINIOS_PROC_SOCKET_TYPE_OPTION = 3;
@@ -938,6 +940,27 @@ i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
         net::set_socket_mark(file, static_cast<u32>(value));
         return 0;
     }
+    if (level == MINIOS_PROC_SOCKET_UDP_OPTION_LEVEL) {
+        if (option != MINIOS_PROC_SOCKET_UDP_ENCAP_OPTION) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        i32 value = 0;
+        if (len < sizeof(value)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!syscall::copy_from_user(&value, src, sizeof(value))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (value < 0) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        const auto requested = static_cast<u32>(value);
+        if (requested != net::MINIOS_NET_SOCKET_UDP_ENCAP_NONE &&
+            requested != net::MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        return net::set_udp_encap(file, requested) ? 0 : MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+    }
     if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
         return set_ipv6_option(file, option, src, len);
     }
@@ -1053,7 +1076,16 @@ i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) 
         }
         return 0;
     }
-    if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
+    if (level == MINIOS_PROC_SOCKET_UDP_OPTION_LEVEL) {
+        if (option != MINIOS_PROC_SOCKET_UDP_ENCAP_OPTION) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        u32 encap = 0;
+        if (!net::get_udp_encap(file, encap)) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        value = static_cast<i32>(encap);
+    } else if (level == MINIOS_PROC_SOCKET_IPV6_OPTION_LEVEL) {
         net::Ipv6MulticastOption mapped{};
         if (!ipv6_multicast_option(option, mapped)) {
             return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;

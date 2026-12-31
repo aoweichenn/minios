@@ -270,6 +270,14 @@ void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_outbound_finish_ah_ipv4(const void* ipv4_header, SkBuff* skb);
 [[nodiscard]] bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
 [[nodiscard]] bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
+enum class IpsecUdpEncapResult : u8 {
+    MINIOS_NET_IPSEC_UDP_ENCAP_NOT_APPLICABLE = 0,
+    MINIOS_NET_IPSEC_UDP_ENCAP_DECAPSULATED = 1,
+    MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED = 2,
+};
+[[nodiscard]] IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
+[[nodiscard]] IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv6(SkBuff*& skb, u8& next_header, const u8 src[16],
+                                                             const u8 dst[16]);
 [[nodiscard]] bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, const u8* upper_header,
                                                     usize upper_length, bool decapsulated, u8 applied_protocol,
                                                     bool tunneled);

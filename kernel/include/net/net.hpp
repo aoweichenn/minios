@@ -18,6 +18,8 @@ constexpr i32 MINIOS_NET_SOCKET_DGRAM_TYPE = 2;   // UDP
 constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV4 = 4;
 constexpr u8 MINIOS_NET_SOCKET_FAMILY_IPV6 = 6;
 constexpr u32 MINIOS_NET_SOCKET_IPV6_LOOPBACK_KEY = 1;
+constexpr u32 MINIOS_NET_SOCKET_UDP_ENCAP_NONE = 0;
+constexpr u32 MINIOS_NET_SOCKET_UDP_ENCAP_ESPINUDP = 2;
 
 constexpr usize MINIOS_NET_SOCKET_IPV6_ADDR_BYTES = 16;
 
@@ -173,6 +175,10 @@ void set_reuse_address(fs::File& file, bool enabled);
 // 出站套接字 mark（SO_MARK）：用于 IPsec 策略与状态匹配，未设置时为 0。
 void set_socket_mark(fs::File& file, u32 mark);
 [[nodiscard]] bool get_socket_mark(fs::File& file, u32& mark);
+// UDP_ENCAP（SOL_UDP=17, option=100）：当前仅保存并处理 UDP_ENCAP_ESPINUDP（2）。
+[[nodiscard]] bool set_udp_encap(fs::File& file, u32 type);
+[[nodiscard]] bool get_udp_encap(fs::File& file, u32& type);
+[[nodiscard]] bool udp_encap_destination(const NetworkRef& network, const SockAddr& dest, u32& type);
 constexpr usize MINIOS_NET_SOCKET_MULTICAST_GROUP_LIMIT = 8;
 constexpr usize MINIOS_NET_SOCKET_MULTICAST_SOURCE_LIMIT = 4;
 constexpr usize MINIOS_NET_IPV6_MLD_GROUP_LIMIT = 16;

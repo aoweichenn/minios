@@ -174,6 +174,7 @@ struct Socket {
     bool reuse = false;
     lib::Atomic<u32> mark{0};
     bool udp_connected = false;
+    u32 udp_encap = MINIOS_NET_SOCKET_UDP_ENCAP_NONE;
     u8 multicast_loop = 1;
     u8 multicast_hops = MINIOS_NET_IPV6_MULTICAST_DEFAULT_HOPS;
     u32 multicast_ifindex = 0;
@@ -1929,6 +1930,61 @@ bool get_socket_mark(fs::File& file, u32& mark) {
     }
     auto& s = *static_cast<Socket*>(file.priv);
     mark = s.mark.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    return true;
+}
+
+bool set_udp_encap(fs::File& file, u32 type) {
+    if (!file.priv) {
+        return false;
+    }
+    auto& s = *static_cast<Socket*>(file.priv);
+    if (s.type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
+        return false;
+    }
+    sync::IrqLockGuard guard(s.lock);
+    s.udp_encap = type;
+    return true;
+}
+
+bool get_udp_encap(fs::File& file, u32& type) {
+    if (!file.priv) {
+        return false;
+    }
+    auto& s = *static_cast<Socket*>(file.priv);
+    if (s.type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
+        return false;
+    }
+    sync::IrqLockGuard guard(s.lock);
+    type = s.udp_encap;
+    return true;
+}
+
+bool udp_encap_destination(const NetworkRef& network, const SockAddr& dest, u32& type) {
+    u32 found_type = MINIOS_NET_SOCKET_UDP_ENCAP_NONE;
+    {
+        sync::IrqLockGuard table(g_sock_table_lock);
+        (void)g_routes.find(
+            Routes::local(dest.port),
+            [&](Socket& s) {
+                if (s.network != network || s.type != MINIOS_NET_SOCKET_DGRAM_TYPE) {
+                    return false;
+                }
+                if (!matches_address_sock(s, dest)) {
+                    return false;
+                }
+                sync::IrqLockGuard guard(s.lock);
+                if (s.udp_encap == MINIOS_NET_SOCKET_UDP_ENCAP_NONE) {
+                    return false;
+                }
+                found_type = s.udp_encap;
+                return true;
+            },
+            [](Socket&) {});
+    }
+    if (found_type == MINIOS_NET_SOCKET_UDP_ENCAP_NONE) {
+        return false;
+    }
+    type = found_type;
     return true;
 }
 

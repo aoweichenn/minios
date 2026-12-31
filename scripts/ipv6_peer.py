@@ -68,6 +68,7 @@ MINIOS_IPV6_PEER_IPSEC_ESN_REPLAY_ESP_PAYLOAD = b"ipsec-esn-replay-esp"
 MINIOS_IPV6_PEER_POLICY_PROBE_PAYLOAD = b"policy-probe"
 MINIOS_IPV6_PEER_POLICY_PLAIN_RESPONSE = b"policy-plain"
 MINIOS_IPV6_PEER_POLICY_IPSEC_RESPONSE = b"policy-ipsec"
+MINIOS_IPV6_PEER_NAT_T_PORT = 4500
 MINIOS_IPV6_PEER_IPSEC_AH_NEXT_HEADER = 51
 MINIOS_IPV6_PEER_IPSEC_ESP_NEXT_HEADER = 50
 MINIOS_IPV6_PEER_IPSEC_ESP_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
@@ -687,6 +688,9 @@ class Peer:
         payload = body[8:ulen]
         if csum != 0 and ipv6_checksum(src, dst, 17, body[:ulen]) != 0:
             return
+        if dst == MINIOS_IPV6_PEER_ECHO_ADDR and dport == MINIOS_IPV6_PEER_NAT_T_PORT:
+            self._handle_nat_t_udp6(src, src_mac, addr, payload)
+            return
         if dst == MINIOS_IPV6_PEER_MULTICAST_GROUP and dport == MINIOS_IPV6_PEER_MULTICAST_PORT:
             if payload == MINIOS_IPV6_PEER_MULTICAST_REQUEST:
                 self._send_udp6(MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_MULTICAST_GROUP,
@@ -805,6 +809,40 @@ class Peer:
                                 extensions=payload == MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD)
         elif dst == MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR and dport == MINIOS_IPV6_PEER_ECHO_PORT and is_local_source:
             self._send_udp6(dst, src, dport, sport, payload, src_mac, addr)
+
+    def _handle_nat_t_udp6(self, src, src_mac, addr, payload):
+        result = self._decrypt_inbound_esp(payload)
+        if result is None:
+            return
+        next_header, inner = result
+        if next_header != 17 or len(inner) < 8:
+            return
+        client_port, echo_port, inner_len, inner_csum = struct.unpack("!HHHH", inner[:8])
+        if inner_len < 8 or inner_len > len(inner):
+            return
+        if inner_csum != 0 and ipv6_checksum(src, MINIOS_IPV6_PEER_ECHO_ADDR, 17, inner[:inner_len]) != 0:
+            return
+        self._send_udp6_nat_t_esp(src, src_mac, addr, echo_port, client_port, inner[8:inner_len])
+
+    def _send_udp6_nat_t_esp(self, guest_src, dst_mac, addr, sport, dport, payload):
+        inner = self._udp6_datagram(MINIOS_IPV6_PEER_ECHO_ADDR, guest_src, sport, dport, payload)
+        unpadded = len(inner) + 2
+        padding = (16 - (unpadded % 16)) % 16
+        plaintext = inner + b"\0" * padding + bytes((padding, 17))
+        iv = MINIOS_IPV6_PEER_IPSEC_ESP_IV
+        ciphertext = aes128_cbc_encrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, iv, plaintext)
+        sequence = self.ipsec_esp_sequence
+        self.ipsec_esp_sequence = sequence + 1 if sequence < MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX else 1
+        esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, sequence) + iv + ciphertext
+        icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
+        esp_payload = esp + icv
+        outer = struct.pack("!HHHH", MINIOS_IPV6_PEER_NAT_T_PORT, MINIOS_IPV6_PEER_NAT_T_PORT,
+                            len(esp_payload) + 8, 0) + esp_payload
+        csum = ipv6_checksum(MINIOS_IPV6_PEER_ECHO_ADDR, guest_src, 17, outer)
+        if csum == 0:
+            csum = 0xFFFF
+        outer = outer[:6] + struct.pack("!H", csum) + outer[8:]
+        self._ipv6_send(MINIOS_IPV6_PEER_ECHO_ADDR, guest_src, 17, outer, dst_mac, addr, 64)
 
     def _send_udp6(self, src, dst, sport, dport, payload, dst_mac, addr, extensions=False):
         udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload

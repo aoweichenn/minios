@@ -27,6 +27,7 @@ constexpr u8 MINIOS_NET_IP_AH_PROTOCOL = 51;
 constexpr usize MINIOS_NET_IPV4_HEADER_MIN_BYTES = 20;
 constexpr usize MINIOS_NET_IPV4_AH_PROCESS_LIMIT = 4;
 constexpr usize MINIOS_NET_IPV4_TUNNEL_DEPTH_MAX = 4;
+constexpr usize MINIOS_NET_IP_UDP_ENCAP_DEPTH_LIMIT = 4;
 constexpr u8 MINIOS_NET_IPV6_ICMP_PROTOCOL = 58;
 constexpr u8 MINIOS_NET_IPV6_EXT_HOP_BY_HOP = 0;
 constexpr u8 MINIOS_NET_IPV6_EXT_ROUTING = 43;
@@ -867,6 +868,20 @@ void ipv4_input(SkBuff* skb) {
             skb->ipsec_protocol = MINIOS_NET_IP_ESP_PROTOCOL;
             continue;
         }
+        if (proto == MINIOS_NET_IP_UDP_PROTOCOL) {
+            u8 inner_proto = proto;
+            const auto encap = ipsec_inbound_esp_udp_ipv4(skb, inner_proto, original_header);
+            if (encap == IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED) {
+                SkBuff::free(skb);
+                return;
+            }
+            if (encap == IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DECAPSULATED) {
+                proto = inner_proto;
+                skb->ipsec_decapsulated = 1;
+                skb->ipsec_protocol = MINIOS_NET_IP_ESP_PROTOCOL;
+                continue;
+            }
+        }
         break;
     }
     if (proto == MINIOS_NET_IP_IPV4_PROTOCOL) {
@@ -1308,6 +1323,23 @@ void ipv6_input(SkBuff* skb) {
     if (!ipv6_parse_extension_headers(skb, next, source, destination, original_ip_header)) {
         SkBuff::free(skb);
         return;
+    }
+    for (usize depth = 0; depth < MINIOS_NET_IP_UDP_ENCAP_DEPTH_LIMIT; ++depth) {
+        if (next != MINIOS_NET_IP_UDP_PROTOCOL) {
+            break;
+        }
+        u8 inner_proto = next;
+        const auto encap = ipsec_inbound_esp_udp_ipv6(skb, inner_proto, source, destination);
+        if (encap == IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DROPPED) {
+            SkBuff::free(skb);
+            return;
+        }
+        if (encap != IpsecUdpEncapResult::MINIOS_NET_IPSEC_UDP_ENCAP_DECAPSULATED) {
+            break;
+        }
+        next = inner_proto;
+        skb->ipsec_decapsulated = 1;
+        skb->ipsec_protocol = MINIOS_NET_IP_ESP_PROTOCOL;
     }
     if (next == MINIOS_NET_IPV6_EXT_TUNNEL) {
         if (!skb->ipsec_decapsulated || skb->ipsec_tunnel_depth >= MINIOS_NET_IPV6_TUNNEL_DEPTH_MAX) {

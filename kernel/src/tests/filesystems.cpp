@@ -7,6 +7,7 @@
 #include <fs/cowfs.hpp>
 #include <fs/detail/minifs_layout.hpp>
 #include <fs/journal.hpp>
+#include <fs/keyring.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
@@ -1757,8 +1758,8 @@ void test_minifs_verity_persistence() {
     auto pattern_byte = [](usize index) -> u8 {
         return static_cast<u8>(index * MINIOS_FS_TEST_MINIFS_VERITY_MULTIPLIER + MINIOS_FS_TEST_MINIFS_VERITY_ADDEND);
     };
-    const auto keyring_added = verity_keyring_add("minios-minifs-test", MINIOS_FS_TEST_MINIFS_VERITY_CERT,
-                                                  MINIOS_FS_TEST_MINIFS_VERITY_CERT_SIZE);
+    const auto keyring_added = keyring_verity_add_cert("minios-minifs-test", MINIOS_FS_TEST_MINIFS_VERITY_CERT,
+                                                       MINIOS_FS_TEST_MINIFS_VERITY_CERT_SIZE);
     KASSERT(keyring_added > 0, "minifs fsverity keyring certificate add");
     TestFile existing(open(MINIOS_FS_TEST_MINIFS_VERITY_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
     if (existing) {
@@ -1792,7 +1793,7 @@ void test_minifs_verity_persistence() {
                        MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE) == 0,
                 "minifs verity signature changed across reboot");
         KASSERT(list_xattrs(*existing->inode, nullptr, 0) == 0, "minifs internal verity xattr exposed to users");
-        KASSERT(verity_keyring_clear() == 0, "minifs fsverity keyring clear after reboot");
+        KASSERT(keyring_verity_clear() == 0, "minifs fsverity keyring clear after reboot");
         lib::kprintf("[phase6] minifs fsverity persistence across reboot: PASS\n");
         return;
     }
@@ -1843,7 +1844,7 @@ void test_minifs_verity_persistence() {
             "minifs verity digest mismatch");
     KASSERT(list_xattrs(*reader->inode, nullptr, 0) == 0, "minifs internal verity xattr exposed after enable");
     KASSERT(fsync(reader.get()), "minifs verity metadata sync");
-    KASSERT(verity_keyring_clear() == 0, "minifs fsverity keyring clear after enable");
+    KASSERT(keyring_verity_clear() == 0, "minifs fsverity keyring clear after enable");
     lib::kprintf("[phase6] minifs fsverity enabled: PASS\n");
 }
 

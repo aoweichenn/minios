@@ -5,6 +5,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
+#include <fs/keyring.hpp>
 #include <fs/output.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
@@ -136,6 +137,7 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
 
 // 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
 void release_thread_resources(Task* task) {
+    fs::keyring_release_thread(*task);
     delete task->signals;
     task->signals = nullptr;
     proc::seccomp::put(task->seccomp.filter);
@@ -1112,6 +1114,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
                 delete child;
                 return nullptr;
             }
+            fs::keyring_process_forked(*parent->process, *child->process);
         }
     }
     child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);

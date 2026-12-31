@@ -31,26 +31,6 @@ struct InodeVerityDigest {
 [[nodiscard]] bool verify_inode_verity_page(Inode& inode, u64 page_index, const u8* page_data);
 // 处理普通缓存文件的 FS_IOC_ENABLE_VERITY 与 FS_IOC_MEASURE_VERITY。
 i64 verity_ioctl(File* file, u64 request, u64 argument);
-// 返回 ".fs-verity" 密钥环的固定序列号。
-[[nodiscard]] i64 verity_keyring_id();
-// 把 DER X.509 证书加入 ".fs-verity" 密钥环；同描述更新返回原序列号。
-[[nodiscard]] i64 verity_keyring_add(const char* description, const u8* cert, usize cert_size);
-// 清空 ".fs-verity" 密钥环中的全部证书。
-i64 verity_keyring_clear();
-// 从 ".fs-verity" 密钥环移除指定证书序列号。
-i64 verity_keyring_remove(u32 serial);
-// 撤销或失效指定证书；撤销后不再参与验签，仍可通过 unlink 移除。
-i64 verity_keyring_revoke(u32 serial);
-i64 verity_keyring_invalidate(u32 serial);
-// 描述/读取指定证书；out 为空时返回长度，吊销返回 -EKEYREVOKED。
-i64 verity_keyring_describe_cert(u32 serial, char* out, usize capacity);
-i64 verity_keyring_read_cert(u32 serial, u8* out, usize capacity, usize& required);
-// 按描述查找 ".fs-verity" 密钥环中的证书序列号。
-[[nodiscard]] i64 verity_keyring_find(const char* description);
-// 将 ".fs-verity" 密钥环置为禁止继续添加证书。
-i64 verity_keyring_restrict();
-// 读取密钥环中的证书序列号列表；out 为空时只写入容量需求（字节）。
-i64 verity_keyring_read_serials(u32* out, usize capacity_bytes, usize& required_bytes);
 // 查询或设置 fs.verity.require_signatures。
 [[nodiscard]] bool verity_signature_required();
 void verity_set_signature_required(bool required);

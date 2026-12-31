@@ -2121,16 +2121,42 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_BRAINPOOLP256R1_FILE[] =
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_BRAINPOOLP384R1_FILE[] =
     "/tmp/abi/ovl-adv/lower/verity-ec-brainpoolp384r1-file";
 constexpr char MINIOS_LAB_FS_REQUIRE_SIGNATURES_PATH[] = "/proc/sys/fs/verity/require_signatures";
+constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_THREAD_KEYRING = -1;
+constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_PROCESS_KEYRING = -2;
+constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING = -3;
+constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_USER_KEYRING = -4;
+constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_USER_SESSION_KEYRING = -5;
 constexpr int64_t MINIOS_LAB_FS_KEY_SPEC_FS_VERITY_KEYRING = -11;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID = 0;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING = 1;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_UPDATE = 2;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_REVOKE = 3;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CHOWN = 4;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SETPERM = 5;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_DESCRIBE = 6;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CLEAR = 7;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_LINK = 8;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_UNLINK = 9;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SEARCH = 10;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_READ = 11;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT = 15;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INVALIDATE = 21;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_MOVE = 30;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CAPABILITIES = 31;
+constexpr uint32_t MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED = 0x61;
+constexpr size_t MINIOS_LAB_FS_KEY_CAPABILITY_BYTES = 2;
+constexpr uint32_t MINIOS_LAB_FS_KEY_MOVE_EXCL_FLAG = 1;
+constexpr uint32_t MINIOS_LAB_FS_KEY_PERMISSION_RING_OTHER_SEARCH_ONLY = 0x3f3f0008;
+constexpr uint32_t MINIOS_LAB_FS_KEY_PERMISSION_KEY_OTHER_VIEW_ONLY = 0x3f010001;
+constexpr uint32_t MINIOS_LAB_FS_KEY_PERMISSION_OWNER_ALL = 0x3f3f0000;
+constexpr int64_t MINIOS_LAB_FS_KEY_TIMEOUT_SECONDS = 1;
+constexpr int64_t MINIOS_LAB_FS_KEY_TIMEOUT_NS = 1000000000LL;
+constexpr int64_t MINIOS_LAB_FS_KEY_TIMEOUT_POLL_NS = 50000000LL;
+constexpr int64_t MINIOS_LAB_FS_KEY_TIMEOUT_LIMIT_NS = 3000000000LL;
+constexpr size_t MINIOS_LAB_FS_KEY_DESCRIBE_BYTES = 192;
+constexpr size_t MINIOS_LAB_FS_KEY_PAYLOAD_BYTES = 64;
+constexpr size_t MINIOS_LAB_FS_KEY_RING_MEMBERS = 4;
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_UPPER[] = "/tmp/abi/ovl-adv/storage/fsverity-upper";
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_WORK[] = "/tmp/abi/ovl-adv/storage/fsverity-work";
 constexpr char MINIOS_LAB_FS_OVL_ADV_FSVERITY_MERGED[] = "/tmp/abi/ovl-adv/fsverity-merged";
@@ -27628,6 +27654,547 @@ bool overlay_fsverity_signed_rejected(const char* file, const uint8_t* signature
     return !enabled && observed == expected_errno;
 }
 
+int32_t run_keyring_abi_checks() {
+    uint8_t capabilities[MINIOS_LAB_FS_KEY_CAPABILITY_BYTES]{0xaa, 0xaa};
+    auto result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CAPABILITIES, 0, 0, 0, 0);
+    if (result != static_cast<long>(MINIOS_LAB_FS_KEY_CAPABILITY_BYTES)) {
+        return 1;
+    }
+    result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CAPABILITIES, capabilities, sizeof(capabilities), 0, 0);
+    if (result != static_cast<long>(MINIOS_LAB_FS_KEY_CAPABILITY_BYTES)) {
+        return 1;
+    }
+    if (capabilities[0] != MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED || capabilities[1] != 0) {
+        return 1;
+    }
+    const auto session =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-keyring-session", 0, 0, 0);
+    if (session <= 0) {
+        return 2;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {
+        return 2;
+    }
+    char line[MINIOS_LAB_FS_KEY_DESCRIBE_BYTES]{};
+    auto described = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, session, line, sizeof(line), 0);
+    constexpr char MINIOS_LAB_FS_KEY_SESSION_DESCRIBE[] = "keyring;0;0;3f3f0000;minios-keyring-session\n";
+    if (described != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_SESSION_DESCRIBE))) {
+        return 2;
+    }
+    if (strcmp(line, MINIOS_LAB_FS_KEY_SESSION_DESCRIBE) != 0) {
+        return 2;
+    }
+    const auto process_ring = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                                      static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_PROCESS_KEYRING), 1, 0, 0);
+    const auto thread_ring = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                                     static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_THREAD_KEYRING), 1, 0, 0);
+    const auto user_ring = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                                   static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_USER_KEYRING), 1, 0, 0);
+    const auto user_session_ring = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                                           static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_USER_SESSION_KEYRING), 1, 0, 0);
+    if (process_ring <= 0 || thread_ring <= 0) {
+        return 3;
+    }
+    if (user_ring <= 0 || user_session_ring <= 0) {
+        return 3;
+    }
+    if (process_ring == session || thread_ring == session) {
+        return 3;
+    }
+    if (user_ring == session || user_session_ring == session) {
+        return 3;
+    }
+    if (process_ring == thread_ring || process_ring == user_ring) {
+        return 3;
+    }
+    if (process_ring == user_session_ring || thread_ring == user_ring) {
+        return 3;
+    }
+    if (thread_ring == user_session_ring || user_ring == user_session_ring) {
+        return 3;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, process_ring, line, sizeof(line), 0) <= 0) {
+        return 3;
+    }
+    if (strcmp(line, "keyring;0;0;3f3f0000;_pid\n") != 0) {
+        return 3;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, thread_ring, line, sizeof(line), 0) <= 0) {
+        return 3;
+    }
+    if (strcmp(line, "keyring;0;0;3f3f0000;_tid\n") != 0) {
+        return 3;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user_ring, line, sizeof(line), 0) <= 0) {
+        return 3;
+    }
+    if (strcmp(line, "keyring;0;0;3f3f0000;_uid.0\n") != 0) {
+        return 3;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user_session_ring, line, sizeof(line), 0) <= 0) {
+        return 3;
+    }
+    if (strcmp(line, "keyring;0;0;3f3f0000;_uid_ses.0\n") != 0) {
+        return 3;
+    }
+    const auto ring = syscall(SYS_add_key, "keyring", "custom-ring", nullptr, 0, session);
+    if (ring <= 0 || ring == session) {
+        return 4;
+    }
+    const auto ring_again = syscall(SYS_add_key, "keyring", "custom-ring", nullptr, 0, session);
+    if (ring_again != ring) {
+        return 4;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, ring, line, sizeof(line), 0) <= 0) {
+        return 4;
+    }
+    if (strcmp(line, "keyring;0;0;3f3f0000;custom-ring\n") != 0) {
+        return 4;
+    }
+    constexpr char MINIOS_LAB_FS_KEY_INITIAL_PAYLOAD[] = "keyring-secret";
+    constexpr char MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD[] = "updated-secret";
+    constexpr char MINIOS_LAB_FS_KEY_ADDED_PAYLOAD[] = "added-update";
+    constexpr char MINIOS_LAB_FS_KEY_CHILD_PAYLOAD[] = "child-update";
+    const auto user = syscall(SYS_add_key, "user", "user-key", MINIOS_LAB_FS_KEY_INITIAL_PAYLOAD,
+                              strlen(MINIOS_LAB_FS_KEY_INITIAL_PAYLOAD), ring);
+    if (user <= 0) {
+        return 5;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user, line, sizeof(line), 0) <= 0) {
+        return 5;
+    }
+    if (strcmp(line, "user;0;0;3f010000;user-key\n") != 0) {
+        return 5;
+    }
+    auto required = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, 0, 0, 0);
+    if (required != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_INITIAL_PAYLOAD))) {
+        return 5;
+    }
+    char payload[MINIOS_LAB_FS_KEY_PAYLOAD_BYTES]{};
+    auto read_result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, payload, sizeof(payload), 0);
+    if (read_result != required) {
+        return 5;
+    }
+    if (memcmp(payload, MINIOS_LAB_FS_KEY_INITIAL_PAYLOAD, static_cast<size_t>(required)) != 0) {
+        return 5;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, payload, 4, 0) != -1 || errno != ERANGE) {
+        return 5;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, user, MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD,
+                strlen(MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD), 0) != 0) {
+        return 6;
+    }
+    memset(payload, 0, sizeof(payload));
+    read_result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, payload, sizeof(payload), 0);
+    if (read_result != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD))) {
+        return 6;
+    }
+    if (memcmp(payload, MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD, static_cast<size_t>(read_result)) != 0) {
+        return 6;
+    }
+    const auto user_again = syscall(SYS_add_key, "user", "user-key", MINIOS_LAB_FS_KEY_ADDED_PAYLOAD,
+                                    strlen(MINIOS_LAB_FS_KEY_ADDED_PAYLOAD), ring);
+    if (user_again != user) {
+        return 6;
+    }
+    memset(payload, 0, sizeof(payload));
+    read_result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, payload, sizeof(payload), 0);
+    if (read_result != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_ADDED_PAYLOAD))) {
+        return 6;
+    }
+    if (memcmp(payload, MINIOS_LAB_FS_KEY_ADDED_PAYLOAD, static_cast<size_t>(read_result)) != 0) {
+        return 6;
+    }
+    const auto child_ring = syscall(SYS_add_key, "keyring", "child-ring", nullptr, 0, ring);
+    if (child_ring <= 0) {
+        return 7;
+    }
+    const auto child_key =
+        syscall(SYS_add_key, "user", "child-key", "child-secret", strlen("child-secret"), child_ring);
+    if (child_key <= 0) {
+        return 7;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "child-key", 0) != child_key) {
+        return 7;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "keyring", "child-ring", 0) != child_ring) {
+        return 7;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, session, "user", "child-key", 0) != child_key) {
+        return 7;
+    }
+    required = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, ring, 0, 0, 0);
+    if (required != static_cast<long>(2 * sizeof(uint32_t))) {
+        return 8;
+    }
+    uint32_t serials[MINIOS_LAB_FS_KEY_RING_MEMBERS]{};
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, ring, serials, sizeof(serials), 0) !=
+        static_cast<long>(2 * sizeof(uint32_t))) {
+        return 8;
+    }
+    if (serials[0] != static_cast<uint32_t>(user) || serials[1] != static_cast<uint32_t>(child_ring)) {
+        return 8;
+    }
+    const auto ring2 = syscall(SYS_add_key, "keyring", "custom-ring2", nullptr, 0, session);
+    if (ring2 <= 0) {
+        return 9;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_LINK, user, ring2, 0, 0) != 0) {
+        return 9;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring2, "user", "user-key", 0) != user) {
+        return 9;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_MOVE, user, ring, ring2, 0) != 0) {
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "user-key", 0) != -1 || errno != ENOKEY) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring2, "user", "user-key", 0) != user) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_LINK, user, ring, 0, 0) != 0) {
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_MOVE, user, ring, ring2, MINIOS_LAB_FS_KEY_MOVE_EXCL_FLAG) != -1 ||
+        errno != EEXIST) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_MOVE, user, ring2, ring, 0) != 0) {
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring2, "user", "user-key", 0) != -1 || errno != ENOKEY) {
+        return 10;
+    }
+    const auto displace_source = syscall(SYS_add_key, "user", "move-displace", "source", 6, ring);
+    const auto displace_victim = syscall(SYS_add_key, "user", "move-displace", "victim", 6, ring2);
+    if (displace_source <= 0 || displace_victim <= 0) {
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_MOVE, displace_source, ring, ring2,
+                MINIOS_LAB_FS_KEY_MOVE_EXCL_FLAG) != -1 ||
+        errno != EEXIST) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring2, "user", "move-displace", 0) != displace_victim) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_MOVE, displace_source, ring, ring2, 0) != 0) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring2, "user", "move-displace", 0) != displace_source) {
+        return 10;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, displace_victim, payload, sizeof(payload), 0) != -1 ||
+        errno != ENOKEY) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, displace_source, ring2, 0, 0) != 0) {
+        return 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, ring, MINIOS_LAB_FS_KEY_PERMISSION_RING_OTHER_SEARCH_ONLY, 0,
+                0) != 0) {
+        return 11;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, user, MINIOS_LAB_FS_KEY_PERMISSION_KEY_OTHER_VIEW_ONLY, 0,
+                0) != 0) {
+        return 11;
+    }
+    const auto permission_child = fork();
+    if (permission_child < 0) {
+        return 12;
+    }
+    if (!permission_child) {
+        if (setresgid(1000, 1000, 1000) != 0) {
+            _exit(1);
+        }
+        if (setresuid(1000, 1000, 1000) != 0) {
+            _exit(2);
+        }
+        char child_line[MINIOS_LAB_FS_KEY_DESCRIBE_BYTES]{};
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                    static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {
+            _exit(3);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "user-key", 0) != user) {
+            _exit(4);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user, child_line, sizeof(child_line), 0) <= 0) {
+            _exit(5);
+        }
+        if (strcmp(child_line, "user;0;0;3f010001;user-key\n") != 0) {
+            _exit(6);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, child_line, sizeof(child_line), 0) != -1 ||
+            errno != EPERM) {
+            _exit(7);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, user, MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD,
+                    strlen(MINIOS_LAB_FS_KEY_UPDATED_PAYLOAD), 0) != -1 ||
+            errno != EPERM) {
+            _exit(8);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, user, MINIOS_LAB_FS_KEY_PERMISSION_OWNER_ALL, 0, 0) !=
+                -1 ||
+            errno != EPERM) {
+            _exit(9);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_REVOKE, user, 0, 0, 0) != -1 || errno != EPERM) {
+            _exit(10);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CHOWN, user, 1000, 1000, 0) != -1 || errno != EPERM) {
+            _exit(11);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                    static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_PROCESS_KEYRING), 0, 0, 0) != -1 ||
+            errno != ENOKEY) {
+            _exit(12);
+        }
+        _exit(0);
+    }
+    int32_t child_status = 0;
+    if (waitpid(static_cast<pid_t>(permission_child), &child_status, 0) != static_cast<pid_t>(permission_child)) {
+        return 12;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 12;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CHOWN, user, 1000, 1000, 0) != 0) {
+        return 13;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user, line, sizeof(line), 0) <= 0) {
+        return 13;
+    }
+    if (strcmp(line, "user;1000;1000;3f010001;user-key\n") != 0) {
+        return 13;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, user, MINIOS_LAB_FS_KEY_PERMISSION_OWNER_ALL, 0, 0) != 0) {
+        return 13;
+    }
+    const auto owner_child = fork();
+    if (owner_child < 0) {
+        return 14;
+    }
+    if (!owner_child) {
+        if (setresgid(1000, 1000, 1000) != 0) {
+            _exit(1);
+        }
+        if (setresuid(1000, 1000, 1000) != 0) {
+            _exit(2);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "user-key", 0) != user) {
+            _exit(3);
+        }
+        char child_line[MINIOS_LAB_FS_KEY_DESCRIBE_BYTES]{};
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, user, child_line, sizeof(child_line), 0) <= 0) {
+            _exit(4);
+        }
+        if (strcmp(child_line, "user;1000;1000;3f3f0000;user-key\n") != 0) {
+            _exit(5);
+        }
+        char child_payload[MINIOS_LAB_FS_KEY_PAYLOAD_BYTES]{};
+        const auto dismiss =
+            syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, child_payload, sizeof(child_payload), 0);
+        const auto expected = static_cast<long>(strlen(MINIOS_LAB_FS_KEY_ADDED_PAYLOAD));
+        if (dismiss != expected) {
+            _exit(6);
+        }
+        if (memcmp(child_payload, MINIOS_LAB_FS_KEY_ADDED_PAYLOAD, static_cast<size_t>(expected)) != 0) {
+            _exit(7);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, user, MINIOS_LAB_FS_KEY_CHILD_PAYLOAD,
+                    strlen(MINIOS_LAB_FS_KEY_CHILD_PAYLOAD), 0) != 0) {
+            _exit(8);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, user, MINIOS_LAB_FS_KEY_PERMISSION_OWNER_ALL, 0, 0) !=
+            0) {
+            _exit(9);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CHOWN, user, 1000, 1000, 0) != 0) {
+            _exit(10);
+        }
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(owner_child), &child_status, 0) != static_cast<pid_t>(owner_child)) {
+        return 14;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 14;
+    }
+    memset(payload, 0, sizeof(payload));
+    read_result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, user, payload, sizeof(payload), 0);
+    if (read_result != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_CHILD_PAYLOAD))) {
+        return 14;
+    }
+    if (memcmp(payload, MINIOS_LAB_FS_KEY_CHILD_PAYLOAD, static_cast<size_t>(read_result)) != 0) {
+        return 14;
+    }
+    const auto invalidated = syscall(SYS_add_key, "user", "invalidate-key", "x", 1, ring);
+    if (invalidated <= 0) {
+        return 15;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_INVALIDATE, invalidated, 0, 0, 0) != 0) {
+        return 15;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_INVALIDATE, invalidated, 0, 0, 0) != -1 || errno != EKEYREVOKED) {
+        return 15;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, invalidated, line, sizeof(line), 0) != -1 ||
+        errno != EKEYREVOKED) {
+        return 15;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, invalidated, ring, 0, 0) != 0) {
+        return 15;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "invalidate-key", 0) != -1 || errno != ENOKEY) {
+        return 15;
+    }
+    const auto expiring = syscall(SYS_add_key, "user", "expiring-key", "soon", 4, ring);
+    if (expiring <= 0) {
+        return 16;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT, expiring,
+                static_cast<long>(MINIOS_LAB_FS_KEY_TIMEOUT_SECONDS), 0, 0) != 0) {
+        return 16;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, expiring, line, sizeof(line), 0) <= 0) {
+        return 16;
+    }
+    struct timespec start{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        return 16;
+    }
+    bool expired = false;
+    while (!expired) {
+        struct timespec now{};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            return 16;
+        }
+        const auto elapsed = static_cast<int64_t>(now.tv_sec - start.tv_sec) * MINIOS_LAB_FS_KEY_TIMEOUT_NS +
+                             static_cast<int64_t>(now.tv_nsec - start.tv_nsec);
+        if (elapsed > MINIOS_LAB_FS_KEY_TIMEOUT_LIMIT_NS) {
+            return 16;
+        }
+        const struct timespec delay{0, MINIOS_LAB_FS_KEY_TIMEOUT_POLL_NS};
+        (void)nanosleep(&delay, nullptr);
+        errno = 0;
+        const auto state = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, expiring, line, sizeof(line), 0);
+        if (state == -1 && errno == EKEYEXPIRED) {
+            expired = true;
+        } else if (state < 0) {
+            return 16;
+        }
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, expiring, payload, sizeof(payload), 0) != -1 ||
+        errno != EKEYEXPIRED) {
+        return 16;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "expiring-key", 0) != -1 ||
+        errno != EKEYEXPIRED) {
+        return 16;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, expiring, "late", 4, 0) != -1 || errno != EKEYEXPIRED) {
+        return 16;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, expiring, ring, 0, 0) != 0) {
+        return 16;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, ring, "user", "expiring-key", 0) != -1 || errno != ENOKEY) {
+        return 16;
+    }
+    const auto never_expire = syscall(SYS_add_key, "user", "never-expire", "stay", 4, ring);
+    if (never_expire <= 0) {
+        return 17;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT, never_expire,
+                static_cast<long>(MINIOS_LAB_FS_KEY_TIMEOUT_SECONDS), 0, 0) != 0) {
+        return 17;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT, never_expire, 0, 0, 0) != 0) {
+        return 17;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, never_expire, line, sizeof(line), 0) <= 0) {
+        return 17;
+    }
+    const auto restricted_ring = syscall(SYS_add_key, "keyring", "restricted-ring", nullptr, 0, session);
+    if (restricted_ring <= 0) {
+        return 18;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING, restricted_ring, 0, 0, 0) != 0) {
+        return 18;
+    }
+    errno = 0;
+    if (syscall(SYS_add_key, "user", "blocked", "x", 1, restricted_ring) != -1 || errno != EPERM) {
+        return 18;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_LINK, user, restricted_ring, 0, 0) != -1 || errno != EPERM) {
+        return 18;
+    }
+    const auto session_child = fork();
+    if (session_child < 0) {
+        return 19;
+    }
+    if (!session_child) {
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                    static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {
+            _exit(1);
+        }
+        const auto replacement =
+            syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-child-session", 0, 0, 0);
+        if (replacement <= 0 || replacement == session) {
+            _exit(2);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                    static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != replacement) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(session_child), &child_status, 0) != static_cast<pid_t>(session_child)) {
+        return 19;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 19;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
+                static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {
+        return 19;
+    }
+    return 0;
+}
+
 int32_t run_overlay_fsverity_checks() {
     if (!running_minios()) {
         return 0;
@@ -29155,7 +29722,7 @@ int32_t run_overlay_fsverity_checks() {
         errno != EPERM) {
         return 68;
     }
-    return 0;
+    return run_keyring_abi_checks();
 }
 
 bool overlay_name_to_handle(const char* path, LabFileHandle& handle, int32_t& mount_id) {

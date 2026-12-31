@@ -207,6 +207,8 @@ struct Process {
     lib::Atomic<u64> pending{0};
     u32 senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
     SignalQueue queue;
+    u32 session_keyring_serial = 0;
+    u32 process_keyring_serial = 0;
     u32 uid = 0;
     u32 euid = 0;
     u32 suid = 0;

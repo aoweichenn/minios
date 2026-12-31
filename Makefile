@@ -142,6 +142,7 @@ CXX_SRCS := \
 	kernel/src/fs/journal.cpp \
 	kernel/src/fs/cache_io.cpp \
 	kernel/src/fs/verity.cpp \
+	kernel/src/fs/keyring.cpp \
 	kernel/src/fs/fd_table.cpp \
 	kernel/src/fs/vfs.cpp \
 	kernel/src/fs/output.cpp \

@@ -1,5 +1,6 @@
 #include <arch/ecall.hpp>
 #include <arch/trap.hpp>
+#include <fs/keyring.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
@@ -16,6 +17,7 @@ Process::Process()
 }
 
 Process::~Process() {
+    fs::keyring_release_process(*this);
     put_sem_undo_context(this->sem_undo);
     this->sem_undo = nullptr;
     put_io_context(this->io);

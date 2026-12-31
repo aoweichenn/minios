@@ -83,8 +83,10 @@ constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_AUTH = 14;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SUPPORTED_ENCRYPT = 15;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SPIRANGE = 16;
 constexpr u16 MINIOS_NET_PFKEY_EXT_POLICY = 18;
+constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_TYPE = 20;
 constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_SPORT = 21;
 constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_DPORT = 22;
+constexpr u16 MINIOS_NET_PFKEY_EXT_NAT_T_OA = 23;
 constexpr u16 MINIOS_NET_PFKEY_EXT_KMADDRESS = 25;
 constexpr u16 MINIOS_NET_PFKEY_EXT_SA2 = 19;
 constexpr u8 MINIOS_NET_PFKEY_SASTATE_LARVAL = 0;
@@ -99,6 +101,8 @@ constexpr u16 MINIOS_NET_PFKEY_ALG_AUTH_MAX_BITS = 512;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS = 128;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS = 128;
 constexpr usize MINIOS_NET_PFKEY_SUPPORTED_EXT_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_BYTES = 8;
+constexpr usize MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_WORDS = 1;
 constexpr usize MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_NAT_T_PORT_EXT_WORDS = 1;
 constexpr usize MINIOS_NET_PFKEY_ALG_EXT_BYTES = 8;
@@ -139,7 +143,9 @@ constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_STATE_WRITE =
     (1U << MINIOS_NET_PFKEY_EXT_SA) | (1U << MINIOS_NET_PFKEY_EXT_LIFETIME_HARD) |
     (1U << MINIOS_NET_PFKEY_EXT_LIFETIME_SOFT) | (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_SRC) |
     (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_DST) | (1U << MINIOS_NET_PFKEY_EXT_KEY_AUTH) |
-    (1U << MINIOS_NET_PFKEY_EXT_KEY_ENCRYPT) | (1U << MINIOS_NET_PFKEY_EXT_SA2);
+    (1U << MINIOS_NET_PFKEY_EXT_KEY_ENCRYPT) | (1U << MINIOS_NET_PFKEY_EXT_SA2) |
+    (1U << MINIOS_NET_PFKEY_EXT_NAT_T_TYPE) | (1U << MINIOS_NET_PFKEY_EXT_NAT_T_SPORT) |
+    (1U << MINIOS_NET_PFKEY_EXT_NAT_T_DPORT) | (1U << MINIOS_NET_PFKEY_EXT_NAT_T_OA);
 constexpr u32 MINIOS_NET_PFKEY_EXT_MASK_STATE_LOOKUP = (1U << MINIOS_NET_PFKEY_EXT_SA) |
                                                        (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_SRC) |
                                                        (1U << MINIOS_NET_PFKEY_EXT_ADDRESS_DST);
@@ -288,6 +294,14 @@ struct __attribute__((packed)) SadbXNatTPort {
     u16 reserved;
 };
 static_assert(sizeof(SadbXNatTPort) == MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES);
+
+struct __attribute__((packed)) SadbXNatTType {
+    u16 length;
+    u16 ext_type;
+    u8 type;
+    u8 reserved[3];
+};
+static_assert(sizeof(SadbXNatTType) == MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_BYTES);
 
 struct __attribute__((packed)) SadbAlg {
     u8 id;
@@ -1096,6 +1110,66 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
             return false;
         }
     }
+    IpsecEncapTemplate encap{};
+    const bool has_nat_type = extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_TYPE];
+    if (!has_nat_type) {
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_SPORT]) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_DPORT]) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_OA]) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+    }
+    if (has_nat_type) {
+        if (extensions.length[MINIOS_NET_PFKEY_EXT_NAT_T_TYPE] < MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_BYTES) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        SadbXNatTType nat_type{};
+        memcpy(&nat_type, extensions.data[MINIOS_NET_PFKEY_EXT_NAT_T_TYPE], sizeof(nat_type));
+        if (nat_type.type != MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+        encap.present = true;
+        encap.type = nat_type.type;
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_SPORT]) {
+            if (extensions.length[MINIOS_NET_PFKEY_EXT_NAT_T_SPORT] < MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            SadbXNatTPort port{};
+            memcpy(&port, extensions.data[MINIOS_NET_PFKEY_EXT_NAT_T_SPORT], sizeof(port));
+            encap.source_port = swap_bytes16(port.port);
+        }
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_DPORT]) {
+            if (extensions.length[MINIOS_NET_PFKEY_EXT_NAT_T_DPORT] < MINIOS_NET_PFKEY_NAT_T_PORT_EXT_BYTES) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            SadbXNatTPort port{};
+            memcpy(&port, extensions.data[MINIOS_NET_PFKEY_EXT_NAT_T_DPORT], sizeof(port));
+            encap.destination_port = swap_bytes16(port.port);
+        }
+        if (extensions.present[MINIOS_NET_PFKEY_EXT_NAT_T_OA]) {
+            ParsedAddress original{};
+            if (!parse_address_extension(extensions.data[MINIOS_NET_PFKEY_EXT_NAT_T_OA],
+                                         extensions.length[MINIOS_NET_PFKEY_EXT_NAT_T_OA], original, error)) {
+                return false;
+            }
+            if (original.family != source.family) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            memcpy(encap.original_address, original.address, sizeof(encap.original_address));
+        }
+    }
     out = {};
     if (!parse_state_lifetimes(extensions, out, error)) {
         return false;
@@ -1105,6 +1179,7 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
     out.protocol = protocol;
     memcpy(out.source, source.address, sizeof(out.source));
     memcpy(out.destination, destination.address, sizeof(out.destination));
+    out.encap = encap;
     out.spi = lib::bswap32(association.spi);
     memcpy(out.auth_key, auth_key, sizeof(out.auth_key));
     out.auth_key_length = auth_key_length;
@@ -1312,6 +1387,22 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
     }
     if (!append_sa2(buffer, capacity, used, state.mode)) {
         return false;
+    }
+    if (state.encap.present) {
+        SadbXNatTType nat_type{};
+        nat_type.length = static_cast<u16>(MINIOS_NET_PFKEY_NAT_T_TYPE_EXT_WORDS);
+        nat_type.ext_type = MINIOS_NET_PFKEY_EXT_NAT_T_TYPE;
+        nat_type.type = state.encap.type;
+        if (!append_bytes(buffer, capacity, used, &nat_type, sizeof(nat_type))) {
+            return false;
+        }
+        if (!append_nat_t_port(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_NAT_T_SPORT, state.encap.source_port)) {
+            return false;
+        }
+        if (!append_nat_t_port(buffer, capacity, used, MINIOS_NET_PFKEY_EXT_NAT_T_DPORT,
+                               state.encap.destination_port)) {
+            return false;
+        }
     }
     fill_header(buffer, type, satype, sequence, pid, used);
     length = used;

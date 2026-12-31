@@ -1619,6 +1619,83 @@ void test_overlay_xino_overflow() {
     lib::kprintf("[storage] overlay xino overflow directory inode range: PASS\n");
 }
 
+void test_minifs_verity_persistence() {
+    constexpr char MINIOS_FS_TEST_MINIFS_VERITY_PATH[] = "/mnt/verity-reboot";
+    constexpr u32 MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM = 1;
+    constexpr u32 MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES = 1024;
+    constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_LENGTH = 5000;
+    constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_CHUNK = 256;
+    constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_SALT_SIZE = 16;
+    constexpr u32 MINIOS_FS_TEST_MINIFS_VERITY_MULTIPLIER = 13;
+    constexpr u8 MINIOS_FS_TEST_MINIFS_VERITY_ADDEND = 7;
+    constexpr u8 MINIOS_FS_TEST_MINIFS_VERITY_DIGEST[32] = {
+        0x66, 0x40, 0xff, 0x73, 0x0d, 0x00, 0x7d, 0x67, 0x1c, 0x67, 0x2f, 0xcc, 0xce, 0x29, 0xce, 0x3b,
+        0x67, 0x00, 0xb7, 0xb9, 0xef, 0x44, 0xc9, 0x57, 0xff, 0x41, 0x49, 0x35, 0x3e, 0x2b, 0x90, 0xb8,
+    };
+    auto pattern_byte = [](usize index) -> u8 {
+        return static_cast<u8>(index * MINIOS_FS_TEST_MINIFS_VERITY_MULTIPLIER + MINIOS_FS_TEST_MINIFS_VERITY_ADDEND);
+    };
+    TestFile existing(open(MINIOS_FS_TEST_MINIFS_VERITY_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
+    if (existing) {
+        KASSERT(existing->inode->verity_capable, "minifs verity capable lost across reboot");
+        KASSERT(existing->inode->verity_active, "minifs verity state lost across reboot");
+        InodeVerityDigest measured{};
+        KASSERT(get_inode_verity_digest(*existing->inode, measured), "minifs verity digest unavailable after reboot");
+        KASSERT(measured.algorithm == MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM, "minifs verity algorithm changed");
+        KASSERT(measured.size == sizeof(MINIOS_FS_TEST_MINIFS_VERITY_DIGEST), "minifs verity digest size changed");
+        KASSERT(memcmp(measured.bytes, MINIOS_FS_TEST_MINIFS_VERITY_DIGEST, measured.size) == 0,
+                "minifs verity digest changed across reboot");
+        auto* const content = new u8[MINIOS_FS_TEST_MINIFS_VERITY_LENGTH];
+        KASSERT(content, "minifs verity read buffer");
+        const auto got = read(existing.get(), content, MINIOS_FS_TEST_MINIFS_VERITY_LENGTH);
+        if (got != static_cast<isize>(MINIOS_FS_TEST_MINIFS_VERITY_LENGTH)) {
+            delete[] content;
+            KPANIC("minifs verity read length changed across reboot");
+        }
+        for (usize i = 0; i < MINIOS_FS_TEST_MINIFS_VERITY_LENGTH; ++i) {
+            if (content[i] != pattern_byte(i)) {
+                delete[] content;
+                KPANIC("minifs verity content changed across reboot");
+            }
+        }
+        delete[] content;
+        KASSERT(!existing->inode->verity_tree_invalid, "minifs verity tree failed to rebuild after reboot");
+        KASSERT(list_xattrs(*existing->inode, nullptr, 0) == 0, "minifs internal verity xattr exposed to users");
+        lib::kprintf("[phase6] minifs fsverity persistence across reboot: PASS\n");
+        return;
+    }
+    TestFile writer(open(MINIOS_FS_TEST_MINIFS_VERITY_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(writer, "minifs verity write fixture");
+    for (usize offset = 0; offset < MINIOS_FS_TEST_MINIFS_VERITY_LENGTH; offset += MINIOS_FS_TEST_MINIFS_VERITY_CHUNK) {
+        u8 chunk[MINIOS_FS_TEST_MINIFS_VERITY_CHUNK]{};
+        const auto remaining = MINIOS_FS_TEST_MINIFS_VERITY_LENGTH - offset;
+        const auto count = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+        for (usize i = 0; i < count; ++i) {
+            chunk[i] = pattern_byte(offset + i);
+        }
+        KASSERT(write(writer.get(), chunk, count) == static_cast<isize>(count), "minifs verity seed write");
+    }
+    KASSERT(fsync(writer.get()), "minifs verity seed sync");
+    writer.reset();
+    TestFile reader(open(MINIOS_FS_TEST_MINIFS_VERITY_PATH, MINIOS_FS_OPEN_RDONLY_MODE));
+    KASSERT(reader, "minifs verity enable fixture");
+    u8 salt[MINIOS_FS_TEST_MINIFS_VERITY_SALT_SIZE]{};
+    for (usize i = 0; i < sizeof(salt); ++i) {
+        salt[i] = static_cast<u8>(i);
+    }
+    const auto enabled = enable_inode_verity(*reader->inode, MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM,
+                                             MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES, salt, sizeof(salt));
+    KASSERT(enabled == 0, "enable minifs fs-verity failed");
+    InodeVerityDigest measured{};
+    KASSERT(get_inode_verity_digest(*reader->inode, measured), "minifs verity digest unavailable after enable");
+    KASSERT(measured.size == sizeof(MINIOS_FS_TEST_MINIFS_VERITY_DIGEST), "minifs verity digest size mismatch");
+    KASSERT(memcmp(measured.bytes, MINIOS_FS_TEST_MINIFS_VERITY_DIGEST, measured.size) == 0,
+            "minifs verity digest mismatch");
+    KASSERT(list_xattrs(*reader->inode, nullptr, 0) == 0, "minifs internal verity xattr exposed after enable");
+    KASSERT(fsync(reader.get()), "minifs verity metadata sync");
+    lib::kprintf("[phase6] minifs fsverity enabled: PASS\n");
+}
+
 void test_direct_consistency(const char* path, bool disk) {
     TestFile buffered(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
     TestFile direct(open(path, MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_DIRECT_MASK));
@@ -1894,6 +1971,7 @@ void check_filesystems() {
     test_overlay_volatile_writeback();
     test_overlay_xino_overflow();
     test_verity_page_validation();
+    test_minifs_verity_persistence();
     test_tmpfs_limits();
     test_vfs_limits();
     test_read_failure_not_cached();

@@ -136,6 +136,7 @@ MINIOS_TEST_PHASE_REBOOT_CHECKS = (
     ("[minifs] Mounted existing disk", "Boot #2 mounts existing minifs"),
     ("[phase6] minifs persistence across reboot: PASS (read 'minifs-persisted-ok'", "Across-reboot persistence on VirtIO-Blk"),
     ("[phase6] minifs xattr and times across reboot: PASS", "MiniFS xattr and atime persistence across reboot"),
+    ("[phase6] minifs fsverity persistence across reboot: PASS", "MiniFS fs-verity persistence across reboot"),
 )
 
 

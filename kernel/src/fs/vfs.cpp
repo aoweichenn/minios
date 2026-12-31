@@ -1271,6 +1271,13 @@ bool xattr_namespace_allows_set(const Inode& inode, const char* name, const Cred
     return false;
 }
 
+bool xattr_is_internal(const char* name) {
+    if (!name) {
+        return false;
+    }
+    return strcmp(name, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY) == 0;
+}
+
 bool xattr_name_supported(const char* name) {
     using namespace detail;
     if (xattr_is_acl_access(name) || xattr_is_acl_default(name)) {
@@ -1508,6 +1515,7 @@ bool copy_inode_xattrs(Inode& source, Inode& target) {
         return false;
     }
     lib::ScopedOwner<detail::XattrSet> snapshot_owner(snapshot);
+    (void)xattr_set_remove(*snapshot, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY);
     if (!convert_xattr_set_namespace(*snapshot, inode_user_namespace(source), inode_user_namespace(target), true)) {
         return false;
     }
@@ -1535,6 +1543,7 @@ bool replace_inode_xattrs(Inode& target, const u8* data, usize length, const pro
             return false;
         }
     }
+    (void)xattr_set_remove(*replacement, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY);
     if (!convert_xattr_set_namespace(*replacement, source_ns, inode_user_namespace(target), false)) {
         delete replacement;
         return false;
@@ -1546,6 +1555,63 @@ bool replace_inode_xattrs(Inode& target, const u8* data, usize length, const pro
         delete replacement;
     }
     return true;
+}
+
+bool set_internal_xattr(Inode* inode, const char* name, const void* value, usize size) {
+    using enum FileError;
+    using namespace detail;
+    if (!inode || !name) {
+        return false;
+    }
+    if (!name[0]) {
+        return false;
+    }
+    if (size > MINIOS_FS_XATTR_VALUE_LIMIT) {
+        return false;
+    }
+    if (size && !value) {
+        return false;
+    }
+    sync::IrqLockGuard guard(inode->xattr_lock);
+    auto* candidate = clone_xattr_set(inode->xattrs);
+    if (!candidate) {
+        return false;
+    }
+    const auto put = xattr_set_put(*candidate, name, static_cast<const u8*>(value), size);
+    if (put != MINIOS_FS_ERROR_NONE_CODE) {
+        delete candidate;
+        return false;
+    }
+    if (!commit_xattr_set_locked(inode, candidate)) {
+        return false;
+    }
+    inode_touch_change(inode);
+    return true;
+}
+
+i64 get_internal_xattr(const Inode& inode, const char* name, void* out, usize capacity) {
+    using enum FileError;
+    if (!name || !name[0]) {
+        return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    sync::IrqLockGuard guard(inode.xattr_lock);
+    const auto* const entry = find_xattr_entry(inode.xattrs, name);
+    if (!entry) {
+        return static_cast<i64>(MINIOS_FS_ERROR_NO_DATA_CODE);
+    }
+    if (!capacity) {
+        return static_cast<i64>(entry->value_len);
+    }
+    if (capacity < entry->value_len) {
+        return static_cast<i64>(MINIOS_FS_ERROR_RANGE_CODE);
+    }
+    if (entry->value_len && !out) {
+        return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (entry->value_len) {
+        memcpy(out, entry->value, entry->value_len);
+    }
+    return static_cast<i64>(entry->value_len);
 }
 
 bool read_file_capabilities(Inode& inode, detail::FileCapabilities& out) {
@@ -1656,7 +1722,11 @@ i64 list_xattrs(Inode& inode, char* out, usize capacity) {
     usize total = 0;
     if (inode.xattrs) {
         for (usize i = 0; i < inode.xattrs->count; ++i) {
-            total += inode.xattrs->entries[i].name_len + 1;
+            const auto& entry = inode.xattrs->entries[i];
+            if (xattr_is_internal(entry.name)) {
+                continue;
+            }
+            total += entry.name_len + 1;
         }
     }
     if (!capacity) {
@@ -1674,6 +1744,9 @@ i64 list_xattrs(Inode& inode, char* out, usize capacity) {
     usize offset = 0;
     for (usize i = 0; i < inode.xattrs->count; ++i) {
         const auto& entry = inode.xattrs->entries[i];
+        if (xattr_is_internal(entry.name)) {
+            continue;
+        }
         memcpy(out + offset, entry.name, entry.name_len);
         offset += entry.name_len;
         out[offset++] = '\0';

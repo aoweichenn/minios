@@ -334,6 +334,9 @@ struct Inode {
     bool shm_segment = false;
     bool verity_capable = false;
     bool verity_active = false;
+    // 支持通过内部 xattr 跨重启保存 verity 元数据，并在首次访问时重建 Merkle 树。
+    bool verity_persist = false;
+    bool verity_tree_invalid = false;
     u8 verity_algorithm = 0;
     u8 verity_digest_size = 0;
     u8 verity_digest[MINIOS_FS_INODE_VERITY_DIGEST_BYTES]{};
@@ -647,6 +650,9 @@ bool unlink(const char* path);
 [[nodiscard]] i64 list_xattrs(Inode& inode, char* out, usize capacity);
 // 从后端读取的 4 KiB 编码块恢复扩展属性，仅供挂载和 inode 缓存装载调用。
 [[nodiscard]] bool load_xattr_block(Inode* inode, const u8* data, usize length);
+// 文件系统内部隐藏 xattr：绕开用户权限与命名空间转换，不在用户 list/get 中出现。
+[[nodiscard]] bool set_internal_xattr(Inode* inode, const char* name, const void* value, usize size);
+[[nodiscard]] i64 get_internal_xattr(const Inode& inode, const char* name, void* out, usize capacity);
 // 在分层文件系统与后备 inode 之间复制扩展属性，按双方 superblock 用户命名空间转换 capability rootid。
 [[nodiscard]] bool copy_inode_xattrs(Inode& source, Inode& target);
 // 将按 source_ns 编码的扩展属性块替换到 target；无法映射的 capability 返回 false。

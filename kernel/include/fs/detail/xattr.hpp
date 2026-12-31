@@ -28,6 +28,8 @@ constexpr usize MINIOS_FS_XATTR_CHAIN_BLOCK_LIMIT = 64;
 constexpr char MINIOS_FS_XATTR_NAME_ACL_ACCESS[] = "system.posix_acl_access";
 constexpr char MINIOS_FS_XATTR_NAME_ACL_DEFAULT[] = "system.posix_acl_default";
 constexpr char MINIOS_FS_XATTR_NAME_SECURITY_CAPABILITY[] = "security.capability";
+// 文件系统内部持久化元数据（如 fs-verity 描述），不通过用户 xattr 接口暴露。
+constexpr char MINIOS_FS_XATTR_NAME_INTERNAL_VERITY[] = "system.minios.fsverity";
 constexpr char MINIOS_FS_XATTR_PREFIX_USER[] = "user.";
 constexpr char MINIOS_FS_XATTR_PREFIX_TRUSTED[] = "trusted.";
 constexpr char MINIOS_FS_XATTR_PREFIX_SECURITY[] = "security.";

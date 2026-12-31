@@ -1,7 +1,10 @@
+#include <arch/address.hpp>
+#include <fs/detail/xattr.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/hash.hpp>
 #include <lib/string.hpp>
+#include <mm/buddy.hpp>
 #include <mm/page.hpp>
 #include <proc/syscall.hpp>
 #include <sync/spinlock.hpp>
@@ -32,6 +35,20 @@ constexpr usize MINIOS_FS_VERITY_MAX_LEVELS = 16;
 constexpr usize MINIOS_FS_VERITY_SHA256_SIZE = 32;
 constexpr usize MINIOS_FS_VERITY_SHA512_SIZE = 64;
 constexpr usize MINIOS_FS_VERITY_STATE_BYTES = 8;
+constexpr usize MINIOS_FS_VERITY_STATE_WORDS = 4;
+constexpr usize MINIOS_FS_VERITY_PERSIST_MAGIC_OFFSET = 0;
+constexpr usize MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET = 4;
+constexpr usize MINIOS_FS_VERITY_PERSIST_ALGORITHM_OFFSET = 5;
+constexpr usize MINIOS_FS_VERITY_PERSIST_DIGEST_SIZE_OFFSET = 6;
+constexpr usize MINIOS_FS_VERITY_PERSIST_SALT_SIZE_OFFSET = 7;
+constexpr usize MINIOS_FS_VERITY_PERSIST_BLOCK_SIZE_OFFSET = 8;
+constexpr usize MINIOS_FS_VERITY_PERSIST_DATA_SIZE_OFFSET = 12;
+constexpr usize MINIOS_FS_VERITY_PERSIST_DIGEST_OFFSET = 20;
+constexpr usize MINIOS_FS_VERITY_PERSIST_ROOT_OFFSET = 84;
+constexpr usize MINIOS_FS_VERITY_PERSIST_SALT_OFFSET = 148;
+constexpr usize MINIOS_FS_VERITY_PERSIST_BYTES = 180;
+constexpr u32 MINIOS_FS_VERITY_PERSIST_MAGIC = 0x56524631U;
+constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION = 1;
 constexpr i64 MINIOS_FS_VERITY_ERR_EIO = -5;
 constexpr i64 MINIOS_FS_VERITY_ERR_EBADF = -9;
 constexpr i64 MINIOS_FS_VERITY_ERR_ENOMEM = -12;
@@ -162,9 +179,45 @@ u64 ceil_div(u64 value, u64 divisor) {
     return (value + divisor - 1) / divisor;
 }
 
+void store_le32(u8* out, u32 value) {
+    for (usize i = 0; i < MINIOS_FS_VERITY_STATE_WORDS; ++i) {
+        out[i] = static_cast<u8>(value >> (i * 8));
+    }
+}
+
+u32 load_le32(const u8* data) {
+    return static_cast<u32>(data[0]) | (static_cast<u32>(data[1]) << 8) | (static_cast<u32>(data[2]) << 16) |
+           (static_cast<u32>(data[3]) << 24);
+}
+
 void store_le64(u8* out, u64 value) {
     for (usize i = 0; i < MINIOS_FS_VERITY_STATE_BYTES; ++i) {
         out[i] = static_cast<u8>(value >> (i * 8));
+    }
+}
+
+u64 load_le64(const u8* data) {
+    u64 value = 0;
+    for (usize i = 0; i < MINIOS_FS_VERITY_STATE_BYTES; ++i) {
+        value |= static_cast<u64>(data[i]) << (i * 8);
+    }
+    return value;
+}
+
+void encode_verity_record(u8* out, u8 algorithm, u32 block_size, u64 data_size, u8 digest_size, const u8* digest,
+                          const u8* root, u8 salt_size, const u8* salt) {
+    memset(out, 0, MINIOS_FS_VERITY_PERSIST_BYTES);
+    store_le32(out + MINIOS_FS_VERITY_PERSIST_MAGIC_OFFSET, MINIOS_FS_VERITY_PERSIST_MAGIC);
+    out[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET] = MINIOS_FS_VERITY_PERSIST_VERSION;
+    out[MINIOS_FS_VERITY_PERSIST_ALGORITHM_OFFSET] = algorithm;
+    out[MINIOS_FS_VERITY_PERSIST_DIGEST_SIZE_OFFSET] = digest_size;
+    out[MINIOS_FS_VERITY_PERSIST_SALT_SIZE_OFFSET] = salt_size;
+    store_le32(out + MINIOS_FS_VERITY_PERSIST_BLOCK_SIZE_OFFSET, block_size);
+    store_le64(out + MINIOS_FS_VERITY_PERSIST_DATA_SIZE_OFFSET, data_size);
+    memcpy(out + MINIOS_FS_VERITY_PERSIST_DIGEST_OFFSET, digest, digest_size);
+    memcpy(out + MINIOS_FS_VERITY_PERSIST_ROOT_OFFSET, root, digest_size);
+    if (salt_size) {
+        memcpy(out + MINIOS_FS_VERITY_PERSIST_SALT_OFFSET, salt, salt_size);
     }
 }
 
@@ -410,8 +463,20 @@ struct MerkleBuilder {
     }
 };
 
+struct PhysicalPageGuard {
+    paddr_t page = 0;
+    ~PhysicalPageGuard() {
+        if (this->page) {
+            mm::buddy::free_page(this->page);
+        }
+    }
+    PhysicalPageGuard() = default;
+    PhysicalPageGuard(const PhysicalPageGuard&) = delete;
+    PhysicalPageGuard& operator=(const PhysicalPageGuard&) = delete;
+};
+
 bool compute_file_digest(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size, u8* out,
-                         u8* root_out, u8*& tree_out, u64& tree_size_out, bool& allocation_failed) {
+                         u8* root_out, u8*& tree_out, u64& tree_size_out, bool& allocation_failed, bool raw_backing) {
     tree_out = nullptr;
     tree_size_out = 0;
     allocation_failed = false;
@@ -435,19 +500,51 @@ bool compute_file_digest(Inode& inode, u32 hash_algorithm, u32 block_size, const
     }
     if (inode.size) {
         File reader{};
-        reader.inode = &inode;
-        reader.flags = MINIOS_FS_OPEN_RDONLY_MODE;
-        reader.fops = &MINIOS_FS_CACHE_FILE_OPS;
+        const auto backing_reader = raw_backing && inode.iops && inode.iops->read_page;
+        if (raw_backing && !backing_reader) {
+            delete[] tree;
+            return false;
+        }
+        if (!raw_backing) {
+            reader.inode = &inode;
+            reader.flags = MINIOS_FS_OPEN_RDONLY_MODE;
+            reader.fops = &MINIOS_FS_CACHE_FILE_OPS;
+        }
+        PhysicalPageGuard raw_page;
+        if (raw_backing) {
+            raw_page.page = mm::buddy::alloc_kernel_pages();
+            if (!raw_page.page) {
+                delete[] tree;
+                allocation_failed = true;
+                return false;
+            }
+        }
         u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
         u64 offset = 0;
         while (offset < inode.size) {
             const auto remaining = inode.size - offset;
             const auto chunk = remaining < layout.block_size ? remaining : layout.block_size;
             memset(builder.data_block, 0, layout.block_size);
-            const auto got = read(&reader, builder.data_block, static_cast<usize>(chunk));
-            if (got != static_cast<isize>(chunk)) {
-                delete[] tree;
-                return false;
+            if (raw_backing) {
+                const auto page_index = offset / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+                const auto page_offset = static_cast<usize>(offset % mm::MINIOS_MM_PAGE_SIZE_BYTES);
+                if (page_offset + chunk > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+                    delete[] tree;
+                    return false;
+                }
+                const auto loaded = inode.iops->read_page(&inode, page_index, arch::direct_ptr<void>(raw_page.page));
+                if (!loaded) {
+                    delete[] tree;
+                    return false;
+                }
+                memcpy(builder.data_block, arch::direct_ptr<const u8>(raw_page.page) + page_offset,
+                       static_cast<usize>(chunk));
+            } else {
+                const auto got = read(&reader, builder.data_block, static_cast<usize>(chunk));
+                if (got != static_cast<isize>(chunk)) {
+                    delete[] tree;
+                    return false;
+                }
             }
             if (!builder.hash_block(builder.data_block, digest)) {
                 delete[] tree;
@@ -488,6 +585,46 @@ bool compute_file_digest(Inode& inode, u32 hash_algorithm, u32 block_size, const
     return true;
 }
 
+bool ensure_verity_tree_locked(Inode& inode, const MerkleLayout& layout) {
+    if (!layout.tree_size) {
+        return true;
+    }
+    if (inode.verity_tree && inode.verity_tree_size == layout.tree_size) {
+        return true;
+    }
+    if (!inode.verity_persist || inode.verity_tree_invalid) {
+        return false;
+    }
+    u8 digest[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    u8 root[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    u8* tree = nullptr;
+    u64 tree_size = 0;
+    bool allocation_failed = false;
+    const auto computed =
+        compute_file_digest(inode, inode.verity_algorithm, inode.verity_block_size, inode.verity_salt,
+                            inode.verity_salt_size, digest, root, tree, tree_size, allocation_failed, true);
+    if (!computed) {
+        inode.verity_tree_invalid = true;
+        return false;
+    }
+    const auto root_matches = memcmp(root, inode.verity_root_hash, layout.digest_size) == 0;
+    const auto digest_matches = memcmp(digest, inode.verity_digest, inode.verity_digest_size) == 0;
+    if (tree_size != layout.tree_size) {
+        delete[] tree;
+        inode.verity_tree_invalid = true;
+        return false;
+    }
+    if (!root_matches || !digest_matches) {
+        delete[] tree;
+        inode.verity_tree_invalid = true;
+        return false;
+    }
+    delete[] inode.verity_tree;
+    inode.verity_tree = tree;
+    inode.verity_tree_size = tree_size;
+    return true;
+}
+
 i64 read_merkle_metadata(Inode& inode, u64 offset, u64 length, u64 buf_ptr) {
     MerkleLayout layout{};
     if (!build_merkle_layout(inode, layout)) {
@@ -496,8 +633,11 @@ i64 read_merkle_metadata(Inode& inode, u64 offset, u64 length, u64 buf_ptr) {
     if (offset >= layout.tree_size || !length) {
         return 0;
     }
-    if (inode.verity_tree_size != layout.tree_size || !inode.verity_tree) {
-        return MINIOS_FS_VERITY_ERR_EIO;
+    if (layout.tree_size != inode.verity_tree_size || !inode.verity_tree) {
+        sync::IrqLockGuard io(inode.io_lock);
+        if (!ensure_verity_tree_locked(inode, layout)) {
+            return MINIOS_FS_VERITY_ERR_EIO;
+        }
     }
     const auto available = layout.tree_size - offset;
     const auto requested = length < available ? length : available;
@@ -698,15 +838,27 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
     u64 tree_size = 0;
     bool allocation_failed = false;
     const auto computed = compute_file_digest(inode, hash_algorithm, block_size, salt, salt_size, digest, root_hash,
-                                              tree, tree_size, allocation_failed);
+                                              tree, tree_size, allocation_failed, false);
     if (!computed) {
         return allocation_failed ? MINIOS_FS_VERITY_ERR_ENOMEM : MINIOS_FS_VERITY_ERR_EINVAL;
+    }
+    if (inode.verity_persist) {
+        u8 record[MINIOS_FS_VERITY_PERSIST_BYTES]{};
+        encode_verity_record(record, static_cast<u8>(hash_algorithm), block_size, inode.size,
+                             static_cast<u8>(digest_size), digest, root_hash, static_cast<u8>(salt_size), salt);
+        const auto persisted =
+            set_internal_xattr(&inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record, sizeof(record));
+        if (!persisted) {
+            delete[] tree;
+            return MINIOS_FS_VERITY_ERR_EIO;
+        }
     }
     {
         sync::IrqLockGuard io(inode.io_lock);
         delete[] inode.verity_tree;
         inode.verity_tree = tree;
         inode.verity_tree_size = tree_size;
+        inode.verity_tree_invalid = false;
         inode.verity_algorithm = static_cast<u8>(hash_algorithm);
         inode.verity_digest_size = static_cast<u8>(digest_size);
         memcpy(inode.verity_digest, digest, digest_size);
@@ -722,16 +874,84 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
     return 0;
 }
 
-bool verify_inode_verity_page(const Inode& inode, u64 page_index, const u8* page_data) {
+bool load_inode_verity_metadata(Inode& inode) {
+    u8 record[MINIOS_FS_VERITY_PERSIST_BYTES]{};
+    const auto got = get_internal_xattr(inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record, sizeof(record));
+    if (got == static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_DATA_CODE)) {
+        return true;
+    }
+    if (got != static_cast<i64>(sizeof(record))) {
+        return false;
+    }
+    if (load_le32(record + MINIOS_FS_VERITY_PERSIST_MAGIC_OFFSET) != MINIOS_FS_VERITY_PERSIST_MAGIC) {
+        return false;
+    }
+    if (record[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET] != MINIOS_FS_VERITY_PERSIST_VERSION) {
+        return false;
+    }
+    const auto algorithm = record[MINIOS_FS_VERITY_PERSIST_ALGORITHM_OFFSET];
+    const auto digest_size = record[MINIOS_FS_VERITY_PERSIST_DIGEST_SIZE_OFFSET];
+    const auto salt_size = record[MINIOS_FS_VERITY_PERSIST_SALT_SIZE_OFFSET];
+    const auto block_size = load_le32(record + MINIOS_FS_VERITY_PERSIST_BLOCK_SIZE_OFFSET);
+    const auto data_size = load_le64(record + MINIOS_FS_VERITY_PERSIST_DATA_SIZE_OFFSET);
+    usize expected_digest = 0;
+    if (!valid_algorithm(algorithm, expected_digest)) {
+        return false;
+    }
+    if (digest_size != expected_digest || !valid_block_size(block_size)) {
+        return false;
+    }
+    if (block_size < expected_digest * 2 || salt_size > MINIOS_FS_VERITY_SALT_MAX_BYTES) {
+        return false;
+    }
+    if (data_size != inode.size) {
+        return false;
+    }
+    const u8* const digest = record + MINIOS_FS_VERITY_PERSIST_DIGEST_OFFSET;
+    const u8* const root = record + MINIOS_FS_VERITY_PERSIST_ROOT_OFFSET;
+    const u8* const salt = record + MINIOS_FS_VERITY_PERSIST_SALT_OFFSET;
+    u8 descriptor[MINIOS_FS_VERITY_DESCRIPTOR_BYTES]{};
+    if (!encode_descriptor(descriptor, algorithm, block_size, salt, salt_size, data_size, root)) {
+        return false;
+    }
+    u8 check[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
+    if (!hash_with_salt(algorithm, nullptr, 0, descriptor, sizeof(descriptor), check)) {
+        return false;
+    }
+    if (memcmp(check, digest, digest_size) != 0) {
+        return false;
+    }
+    inode.verity_algorithm = algorithm;
+    inode.verity_digest_size = digest_size;
+    memcpy(inode.verity_digest, digest, digest_size);
+    memcpy(inode.verity_root_hash, root, digest_size);
+    inode.verity_salt_size = salt_size;
+    memset(inode.verity_salt, 0, sizeof(inode.verity_salt));
+    if (salt_size) {
+        memcpy(inode.verity_salt, salt, salt_size);
+    }
+    inode.verity_block_size = block_size;
+    inode.verity_tree_invalid = false;
+    inode.verity_tree_size = 0;
+    inode.verity_active = true;
+    return true;
+}
+
+bool verify_inode_verity_page(Inode& inode, u64 page_index, const u8* page_data) {
     if (!inode.verity_active) {
         return true;
     }
-    if (!page_data) {
+    if (!page_data || inode.verity_tree_invalid) {
         return false;
     }
     MerkleLayout layout{};
     if (!build_merkle_layout(inode, layout)) {
         return false;
+    }
+    if (layout.tree_size != inode.verity_tree_size) {
+        if (!ensure_verity_tree_locked(inode, layout)) {
+            return false;
+        }
     }
     if (layout.tree_size != inode.verity_tree_size) {
         return false;

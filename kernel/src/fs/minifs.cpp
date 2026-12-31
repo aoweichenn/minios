@@ -2,6 +2,7 @@
 #include <drivers/virtio_blk.hpp>
 #include <fs/detail/extents.hpp>
 #include <fs/journal.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
@@ -877,6 +878,14 @@ Inode* cache_inode_locked(const DiskInode& di) {
     if (xattr_block && !load_minifs_xattrs(v, xattr_block)) {
         delete v;
         return nullptr;
+    }
+    if (v->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        v->verity_capable = true;
+        v->verity_persist = true;
+        if (!load_inode_verity_metadata(*v)) {
+            delete v;
+            return nullptr;
+        }
     }
     const auto inserted = inode_ht_insert_locked(v);
     if (!inserted) {
@@ -2070,6 +2079,9 @@ bool shrink_disk_locked(MetadataTransaction& tx, DiskInode& di, u64 size) {
 }
 
 bool mini_truncate(Inode* ino, u64 new_size) {
+    if (ino->verity_active) {
+        return false;
+    }
     if (new_size > ino->max_bytes) {
         return false;
     }
@@ -2143,6 +2155,9 @@ bool stage_blocks_locked(MetadataTransaction& tx, DiskInode& next, Inode* stage)
 }
 
 abi::PublishResult mini_replace(Inode* target, Inode* stage) {
+    if (target->verity_active) {
+        return MINIOS_ABI_FILE_NOT_PUBLISHED;
+    }
     sync::IrqLockGuard io(target->io_lock);
     mm::unmap_cached_pages(target);
     sync::IrqLockGuard writer(target->writeback_lock);

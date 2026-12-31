@@ -52,6 +52,29 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_ENODATA = -61;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
+constexpr usize MINIOS_NET_IPSEC_SEC_CTX_MAX_BYTES = 64;
+constexpr u16 MINIOS_NET_IPSEC_ENCAP_TYPE_UDP_ESPINUDP = 2;
+
+struct IpsecMark {
+    u32 value = 0;
+    u32 mask = 0;
+};
+
+struct IpsecEncapTemplate {
+    bool present = false;
+    u16 type = 0;
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    u8 original_address[16]{};
+};
+
+struct IpsecSecCtx {
+    bool present = false;
+    u8 algorithm = 0;
+    u8 doi = 0;
+    u8 length = 0;
+    u8 data[MINIOS_NET_IPSEC_SEC_CTX_MAX_BYTES]{};
+};
 
 struct IpsecSelector {
     u8 family = 0;
@@ -77,6 +100,12 @@ struct IpsecStateSnapshot {
     IpsecSelector selector{};
     u32 reqid = 0;
     u8 sa_dir = MINIOS_NET_IPSEC_SA_DIR_UNSPEC;
+    IpsecMark mark{};
+    IpsecEncapTemplate encap{};
+    IpsecSecCtx sec_ctx{};
+    IpsecMark set_mark{};
+    u32 mapping_maxage = 0;
+    u32 nat_keepalive_interval = 0;
     u32 spi = 0;
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
@@ -137,6 +166,8 @@ struct IpsecPolicySnapshot {
     u8 template_source[16]{};
     u8 template_destination[16]{};
     u32 priority = 0;
+    IpsecMark mark{};
+    IpsecSecCtx sec_ctx{};
     u64 soft_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
     u64 hard_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
     u64 soft_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
@@ -156,7 +187,7 @@ struct IpsecPolicySnapshot {
 [[nodiscard]] i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing);
 [[nodiscard]] i64 ipsec_allocate_larval_state(const IpsecStateSnapshot& request, u32 min_spi, u32 max_spi,
                                               IpsecStateSnapshot& out);
-[[nodiscard]] i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi,
+[[nodiscard]] i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, const IpsecMark& mark,
                                   const IpsecAeUpdate& update);
 
 constexpr usize MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES = 6;
@@ -197,6 +228,17 @@ struct IpsecMigrateStateRequest {
     u32 new_reqid = 0;
     bool update_h2h_selector = false;
     IpsecSelector selector{};
+    IpsecMark old_mark{};
+    bool update_mark = false;
+    IpsecMark new_mark{};
+    bool update_encap = false;
+    IpsecEncapTemplate encap{};
+    bool update_set_mark = false;
+    IpsecMark set_mark{};
+    bool update_mapping_maxage = false;
+    u32 mapping_maxage = 0;
+    bool update_nat_keepalive = false;
+    u32 nat_keepalive_interval = 0;
 };
 [[nodiscard]] i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnapshot& out);
 void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out);
@@ -205,6 +247,8 @@ void ipsec_set_spd_thresholds(bool update_v4, u8 lbits4, u8 rbits4, bool update_
 void ipsec_get_spd_thresholds(u8& lbits4, u8& rbits4, u8& lbits6, u8& rbits6);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
+[[nodiscard]] bool ipsec_delete_state_exact(u8 family, u8 protocol, const u8 destination[16], u32 spi,
+                                            const IpsecMark& mark);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);
 void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_delete_policy_slot(usize slot);

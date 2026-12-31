@@ -12,7 +12,8 @@ struct WaitQueueHead;
 
 namespace net {
 struct IpsecPolicySnapshot;
-}
+struct IpsecStateSnapshot;
+}  // namespace net
 
 namespace net::pfkey {
 
@@ -31,5 +32,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize length, ReceiveCopy copy, bool nonblocking);
 [[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
 [[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
+[[nodiscard]] bool notify_expire(const IpsecStateSnapshot& state, bool hard);
 
 }  // namespace net::pfkey

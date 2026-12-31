@@ -42,6 +42,7 @@ constexpr u32 MINIOS_NET_NETLINK_XFRM_REPLAY_ESN_BMP_MAX = 64;
 constexpr usize MINIOS_NET_NETLINK_XFRM_REPLAY_ESN_BYTES =
     MINIOS_NET_NETLINK_XFRM_REPLAY_ESN_HEADER_BYTES + MINIOS_NET_NETLINK_XFRM_REPLAY_ESN_BMP_LEN * sizeof(u32);
 constexpr usize MINIOS_NET_NETLINK_XFRM_USER_ACQUIRE_BYTES = 280;
+constexpr usize MINIOS_NET_NETLINK_XFRM_USER_EXPIRE_BYTES = 232;
 constexpr usize MINIOS_NET_NETLINK_XFRM_FLUSH_BYTES = 1;
 constexpr usize MINIOS_NET_NETLINK_XFRM_ATTR_TYPE_MASK = 0x3fff;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_NEWSA = 0x10;
@@ -50,6 +51,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_GETSA = 0x12;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_NEWPOLICY = 0x13;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_ALLOCSPI = 0x16;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_ACQUIRE = 0x17;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_EXPIRE = 0x18;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_DELPOLICY = 0x14;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_GETPOLICY = 0x15;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_MSG_POLEXPIRE = 0x19;
@@ -323,6 +325,13 @@ struct XfrmUserAcquire {
 };
 static_assert(sizeof(XfrmUserAcquire) == MINIOS_NET_NETLINK_XFRM_USER_ACQUIRE_BYTES);
 
+struct XfrmUserExpire {
+    XfrmUsersaInfo state;
+    u8 hard;
+    u8 reserved[7];
+};
+static_assert(sizeof(XfrmUserExpire) == MINIOS_NET_NETLINK_XFRM_USER_EXPIRE_BYTES);
+
 struct XfrmAlgoHeader {
     char name[MINIOS_NET_NETLINK_XFRM_ALG_NAME_BYTES];
     u32 key_length_bits;
@@ -528,14 +537,18 @@ void fill_user_sa_info(XfrmUsersaInfo& info, const IpsecStateSnapshot& state) {
     copy_to_xfrm_address(state.family, state.destination, info.id.daddr);
     const u8* const source = state.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? state.tunnel_source : state.source;
     copy_to_xfrm_address(state.family, source, info.saddr);
-    info.lft.soft_byte_limit = UINT64_MAX;
-    info.lft.hard_byte_limit = UINT64_MAX;
-    info.lft.soft_packet_limit = UINT64_MAX;
-    info.lft.hard_packet_limit = UINT64_MAX;
-    info.lft.soft_add_expires_seconds = UINT64_MAX;
-    info.lft.hard_add_expires_seconds = UINT64_MAX;
-    info.lft.soft_use_expires_seconds = UINT64_MAX;
-    info.lft.hard_use_expires_seconds = UINT64_MAX;
+    info.lft.soft_byte_limit = state.soft_byte_limit;
+    info.lft.hard_byte_limit = state.hard_byte_limit;
+    info.lft.soft_packet_limit = state.soft_packet_limit;
+    info.lft.hard_packet_limit = state.hard_packet_limit;
+    info.lft.soft_add_expires_seconds = state.soft_add_expires_seconds;
+    info.lft.hard_add_expires_seconds = state.hard_add_expires_seconds;
+    info.lft.soft_use_expires_seconds = state.soft_use_expires_seconds;
+    info.lft.hard_use_expires_seconds = state.hard_use_expires_seconds;
+    info.curlft.bytes = state.current_bytes;
+    info.curlft.packets = state.current_packets;
+    info.curlft.add_time = state.add_time_seconds;
+    info.curlft.use_time = state.use_time_seconds;
     info.family = ipsec_family_to_xfrm(state.family);
     info.mode = state.mode;
     info.replay_window = static_cast<u8>(MINIOS_NET_NETLINK_XFRM_REPLAY_WINDOW_MAX);
@@ -700,6 +713,25 @@ bool build_acquire_message(const IpsecPolicySnapshot& policy, u8* buffer, usize 
     NetlinkHeader header{};
     header.length = static_cast<u32>(used);
     header.type = MINIOS_NET_NETLINK_XFRM_MSG_ACQUIRE;
+    header.flags = 0;
+    header.sequence = 0;
+    header.pid = 0;
+    memcpy(buffer, &header, sizeof(header));
+    length = used;
+    return true;
+}
+
+bool build_expire_message(const IpsecStateSnapshot& state, bool hard, u8* buffer, usize capacity, usize& length) {
+    usize used = MINIOS_NET_NETLINK_XFRM_HEADER_BYTES;
+    XfrmUserExpire expire{};
+    fill_user_sa_info(expire.state, state);
+    expire.hard = hard ? 1 : 0;
+    if (!append_bytes(buffer, capacity, used, &expire, sizeof(expire))) {
+        return false;
+    }
+    NetlinkHeader header{};
+    header.length = static_cast<u32>(used);
+    header.type = MINIOS_NET_NETLINK_XFRM_MSG_EXPIRE;
     header.flags = 0;
     header.sequence = 0;
     header.pid = 0;
@@ -1032,6 +1064,14 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
         memcpy(state.tunnel_destination, state.destination, sizeof(state.tunnel_destination));
     }
     state.esn = esn_requested;
+    state.soft_byte_limit = info.lft.soft_byte_limit;
+    state.hard_byte_limit = info.lft.hard_byte_limit;
+    state.soft_packet_limit = info.lft.soft_packet_limit;
+    state.hard_packet_limit = info.lft.hard_packet_limit;
+    state.soft_add_expires_seconds = info.lft.soft_add_expires_seconds;
+    state.hard_add_expires_seconds = info.lft.hard_add_expires_seconds;
+    state.soft_use_expires_seconds = info.lft.soft_use_expires_seconds;
+    state.hard_use_expires_seconds = info.lft.hard_use_expires_seconds;
     const auto applied = ipsec_add_state(state, update_existing);
     if (applied < 0) {
         return emit_error(socket, header, static_cast<i32>(applied));
@@ -1592,6 +1632,29 @@ bool notify_acquire(const IpsecPolicySnapshot& policy) {
     return delivered;
 }
 
+bool notify_expire(const IpsecStateSnapshot& state, bool hard) {
+    if (state.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && state.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    u8 buffer[MINIOS_NET_NETLINK_XFRM_MESSAGE_BYTES]{};
+    usize length = 0;
+    if (!build_expire_message(state, hard, buffer, sizeof(buffer), length)) {
+        return false;
+    }
+    bool delivered = false;
+    sync::IrqLockGuard guard(g_netlink_xfrm_registry_lock);
+    for (auto* node = g_netlink_xfrm_sockets.next; node != &g_netlink_xfrm_sockets; node = node->next) {
+        auto* const socket = lib::container_of(node, &NetlinkSocket::registry_link);
+        if ((socket->groups & MINIOS_NET_NETLINK_XFRM_GROUP_EXPIRE) == 0) {
+            continue;
+        }
+        if (enqueue_message(*socket, buffer, length)) {
+            delivered = true;
+        }
+    }
+    return delivered;
+}
+
 fs::File* create(usize protocol) {
     if (protocol != MINIOS_NET_NETLINK_XFRM_PROTOCOL) {
         return nullptr;
@@ -1621,7 +1684,7 @@ i64 bind(fs::File& file, u32 pid, u32 groups) {
     if (!is(file) || !file.priv) {
         return MINIOS_NET_NETLINK_XFRM_ERR_EINVAL;
     }
-    if ((groups & ~MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE) != 0) {
+    if ((groups & ~(MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE | MINIOS_NET_NETLINK_XFRM_GROUP_EXPIRE)) != 0) {
         return MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP;
     }
     auto* const socket = static_cast<NetlinkSocket*>(file.priv);

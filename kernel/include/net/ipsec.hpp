@@ -26,6 +26,7 @@ constexpr u8 MINIOS_NET_IPSEC_STATE_LARVAL = 0;
 constexpr u8 MINIOS_NET_IPSEC_STATE_MATURE = 1;
 constexpr u8 MINIOS_NET_IPSEC_STATE_DYING = 2;
 constexpr u8 MINIOS_NET_IPSEC_STATE_DEAD = 3;
+constexpr u64 MINIOS_NET_IPSEC_LIFETIME_INFINITE = UINT64_MAX;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
@@ -57,6 +58,18 @@ struct IpsecStateSnapshot {
     u8 tunnel_destination[16]{};
     bool esn = false;
     u8 state = MINIOS_NET_IPSEC_STATE_MATURE;
+    u64 soft_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_byte_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_packet_limit = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_add_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 soft_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 hard_use_expires_seconds = MINIOS_NET_IPSEC_LIFETIME_INFINITE;
+    u64 current_bytes = 0;
+    u64 current_packets = 0;
+    u64 add_time_seconds = 0;
+    u64 use_time_seconds = 0;
 };
 
 struct IpsecPolicySnapshot {

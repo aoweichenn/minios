@@ -2125,6 +2125,7 @@ constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_GID = 1235;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_SYMLINK_BYTES = 64;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_HANDLE_MAX_BYTES = 128;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_HANDLE_SMALL_BYTES = 4;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_HANDLE_AT_EMPTY_PATH = 0x1000;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_MAX_ENTRIES = 8;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_NAME_MIN_BYTES = 32;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_PATH_BYTES = 256;
@@ -21621,6 +21622,59 @@ int32_t run_overlay_export_handle_checks() {
         close(lower_fd);
         return 7;
     }
+    const auto empty_path_fd = open(MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE, O_RDONLY);
+    if (empty_path_fd < 0) {
+        close(lower_fd);
+        return 14;
+    }
+    LabFileHandle empty_handle{};
+    empty_handle.bytes = sizeof(empty_handle.data);
+    int32_t empty_mount_id = 0;
+    if (syscall(SYS_name_to_handle_at, empty_path_fd, "", &empty_handle, &empty_mount_id,
+                MINIOS_LAB_FS_OVL_ADV_HANDLE_AT_EMPTY_PATH) != 0) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    if (empty_handle.bytes != tmpfs_handle.bytes || empty_handle.type != tmpfs_handle.type) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    if (empty_mount_id != tmpfs_mount_id) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    if (memcmp(empty_handle.data, tmpfs_handle.data, tmpfs_handle.bytes) != 0) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    errno = 0;
+    if (syscall(SYS_name_to_handle_at, empty_path_fd, "", &empty_handle, &empty_mount_id, 0) != -1) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    if (errno != ENOENT) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    errno = 0;
+    if (syscall(SYS_name_to_handle_at, -1, "", &empty_handle, &empty_mount_id,
+                MINIOS_LAB_FS_OVL_ADV_HANDLE_AT_EMPTY_PATH) != -1) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    if (errno != EBADF) {
+        close(empty_path_fd);
+        close(lower_fd);
+        return 14;
+    }
+    close(empty_path_fd);
     if (!overlay_open_handle(lower_fd, second_handle, O_RDONLY, opened_fd)) {
         close(lower_fd);
         return 8;

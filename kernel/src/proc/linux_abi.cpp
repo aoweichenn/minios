@@ -1383,7 +1383,7 @@ i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
 }
 
 i64 name_to_handle_at_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 handle, u64 mount_id, u64 flags) {
-    if ((flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG) != 0) {
+    if ((flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG)) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     syscall::detail::UserPath raw;
@@ -1394,7 +1394,17 @@ i64 name_to_handle_at_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 han
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (!raw.data()[0]) {
-        return MINIOS_PROC_LINUX_ENOENT_CODE;
+        if ((flags & MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG) == 0) {
+            return MINIOS_PROC_LINUX_ENOENT_CODE;
+        }
+        if (dirfd < 0) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        const auto file = detail::lookup(static_cast<u64>(dirfd));
+        if (!file || !file->inode) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        return fs::name_to_handle_at_file(*file, handle, mount_id);
     }
     FullPath path;
     const auto resolved = resolve_path(task, dirfd, source, path);

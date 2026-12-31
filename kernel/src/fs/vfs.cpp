@@ -5739,37 +5739,19 @@ static_assert(sizeof(FileHandleHeader) == MINIOS_FS_EXPORT_HEADER_BYTES);
 
 }  // namespace
 
-i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user) {
-    if (!path || !valid_path(path)) {
-        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
-    }
+i64 encode_handle_to_user(Inode& inode, i32 mount_id, u64 handle_user, u64 mount_id_user) {
     if (!handle_user || !mount_id_user) {
         return MINIOS_FS_EXPORT_ERR_EFAULT;
     }
-    FileError lookup_error = FileError::MINIOS_FS_ERROR_NONE_CODE;
-    lib::ScopedOwner<Inode, inode_put_ref> inode(lookup_inode(path, &lookup_error, follow));
-    if (!inode) {
-        return static_cast<i64>(lookup_error);
-    }
-    const auto* const ops = inode->sb ? inode->sb->export_ops : nullptr;
+    const auto* const ops = inode.sb ? inode.sb->export_ops : nullptr;
     if (!ops || !ops->encode) {
         return MINIOS_FS_EXPORT_ERR_ENOTSUP;
     }
     u8 data[MINIOS_FS_EXPORT_HANDLE_MAX_BYTES]{};
     usize length = 0;
     i32 type = 0;
-    if (!ops->encode(*inode, data, sizeof(data), length, type) || length > sizeof(data)) {
+    if (!ops->encode(inode, data, sizeof(data), length, type) || length > sizeof(data)) {
         return MINIOS_FS_EXPORT_ERR_ENOTSUP;
-    }
-    i32 mount_id = 0;
-    auto* const table = current_mount_table();
-    {
-        sync::IrqLockGuard guard(table->lock);
-        auto* const entry = find_containing_mount_locked(*table, path);
-        if (!entry) {
-            return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
-        }
-        mount_id = static_cast<i32>(entry - table->entries) + 1;
     }
     FileHandleHeader header{};
     if (!proc::syscall::copy_from_user(&header, handle_user, sizeof(header))) {
@@ -5796,6 +5778,69 @@ i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 m
         return MINIOS_FS_EXPORT_ERR_EFAULT;
     }
     return 0;
+}
+
+i32 mount_id_for_entry(const MountTable& table, const MountPoint* entry) {
+    if (!entry) {
+        return 0;
+    }
+    return static_cast<i32>(entry - table.entries) + 1;
+}
+
+i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user) {
+    if (!path || !valid_path(path)) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!handle_user || !mount_id_user) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    FileError lookup_error = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    lib::ScopedOwner<Inode, inode_put_ref> inode(lookup_inode(path, &lookup_error, follow));
+    if (!inode) {
+        return static_cast<i64>(lookup_error);
+    }
+    i32 mount_id = 0;
+    auto* const table = current_mount_table();
+    {
+        sync::IrqLockGuard guard(table->lock);
+        auto* const entry = find_containing_mount_locked(*table, path);
+        if (!entry) {
+            return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+        }
+        mount_id = mount_id_for_entry(*table, entry);
+    }
+    return encode_handle_to_user(*inode, mount_id, handle_user, mount_id_user);
+}
+
+i64 name_to_handle_at_file(File& file, u64 handle_user, u64 mount_id_user) {
+    if (!file.inode) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!handle_user || !mount_id_user) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    PathText path;
+    const auto have_path = file.dentry && path.from_dentry(file.dentry.get());
+    i32 mount_id = 0;
+    auto* const table = current_mount_table();
+    {
+        sync::IrqLockGuard guard(table->lock);
+        if (have_path) {
+            mount_id = mount_id_for_entry(*table, find_containing_mount_locked(*table, path.data()));
+        }
+        if (!mount_id) {
+            for (usize i = table->count; i > 0; --i) {
+                if (table->entries[i - 1].sb == file.inode->sb) {
+                    mount_id = static_cast<i32>(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (!mount_id) {
+        return MINIOS_FS_EXPORT_ERR_ENOTSUP;
+    }
+    return encode_handle_to_user(*file.inode, mount_id, handle_user, mount_id_user);
 }
 
 i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& close_exec, File*& out) {

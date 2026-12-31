@@ -667,6 +667,7 @@ bool link(const char* old_path, const char* new_path, bool follow = true);
 [[nodiscard]] FileError create_link(const char* old_path, const char* new_path, bool follow = true);
 // Linux name_to_handle_at/open_by_handle_at 的文件系统层实现。
 [[nodiscard]] i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user);
+[[nodiscard]] i64 name_to_handle_at_file(File& file, u64 handle_user, u64 mount_id_user);
 [[nodiscard]] i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& close_exec, File*& out);
 // 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
 // 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。

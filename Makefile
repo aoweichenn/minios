@@ -90,6 +90,7 @@ CXX_SRCS := \
 	kernel/src/drivers/virtio_blk.cpp \
 	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
+	kernel/src/lib/hash.cpp \
 	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
 	kernel/src/lib/panic.cpp \
@@ -138,6 +139,7 @@ CXX_SRCS := \
 	kernel/src/fs/page_cache.cpp \
 	kernel/src/fs/journal.cpp \
 	kernel/src/fs/cache_io.cpp \
+	kernel/src/fs/verity.cpp \
 	kernel/src/fs/fd_table.cpp \
 	kernel/src/fs/vfs.cpp \
 	kernel/src/fs/output.cpp \

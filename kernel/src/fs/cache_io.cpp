@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <fs/page_cache.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -187,6 +188,9 @@ isize pc_file_write(File* file, const void* buf, usize len) {
         return -1;
     }
     auto* const ino = file->inode;
+    if (ino->verity_active) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+    }
     sync::IrqLockGuard io(ino->io_lock);
     auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : file->offset;
     if (position > ino->max_bytes || len > ino->max_bytes - position) {
@@ -259,6 +263,10 @@ u32 pc_file_poll(File*, sched::WaitQueueHead** out_wq) {
     return MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_OUT_MASK;  // Regular files are always ready for read/write
 }
 
+i64 pc_file_ioctl(File* file, u64 request, u64 argument) {
+    return verity_ioctl(file, request, argument);
+}
+
 }  // namespace
 
 const FileOps MINIOS_FS_CACHE_FILE_OPS = {
@@ -267,5 +275,6 @@ const FileOps MINIOS_FS_CACHE_FILE_OPS = {
     .poll = pc_file_poll,
     .sync = pc_file_sync,
     .close = nullptr,
+    .ioctl = pc_file_ioctl,
 };
 }  // namespace fs

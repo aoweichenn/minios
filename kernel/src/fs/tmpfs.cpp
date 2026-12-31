@@ -249,6 +249,9 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
         ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     }
     ino->fops = &MINIOS_FS_CACHE_FILE_OPS;
+    if (type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        ino->verity_capable = true;
+    }
     ino->fs_priv = new TmpInodeData();
     if (!ino->fs_priv) {
         delete ino;
@@ -640,6 +643,9 @@ u32 trim_index(PageIndex* index, u64 size) {
 }
 
 bool tmp_truncate(Inode* ino, u64 new_size) {
+    if (ino->verity_active) {
+        return false;
+    }
     if (new_size > ino->max_bytes) {
         return false;
     }

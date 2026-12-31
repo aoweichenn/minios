@@ -1,4 +1,5 @@
 #include <fs/detail/whiteout.hpp>
+#include <fs/verity.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -41,6 +42,11 @@ constexpr u8 MINIOS_FS_OVERLAY_METACOPY_VERSION = 0;
 constexpr u8 MINIOS_FS_OVERLAY_METACOPY_DIGEST_NONE = 0;
 constexpr usize MINIOS_FS_OVERLAY_METACOPY_HEADER_BYTES = 4;
 constexpr usize MINIOS_FS_OVERLAY_METACOPY_MAX_BYTES = 68;
+constexpr usize MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET = 4;
+constexpr u8 MINIOS_FS_OVERLAY_METACOPY_DIGEST_SHA256 = 1;
+constexpr u8 MINIOS_FS_OVERLAY_METACOPY_DIGEST_SHA512 = 2;
+constexpr usize MINIOS_FS_OVERLAY_METACOPY_SHA256_BYTES = 32;
+constexpr usize MINIOS_FS_OVERLAY_METACOPY_SHA512_BYTES = 64;
 constexpr char MINIOS_FS_OVERLAY_OPAQUE_ENABLED_VALUE = 'y';
 constexpr usize MINIOS_FS_OVERLAY_OPAQUE_VALUE_BYTES = 2;
 constexpr char MINIOS_FS_OVERLAY_XATTR_PREFIX_USER[] = "user.overlay.";
@@ -782,6 +788,30 @@ void install_copy(Inode& inode, File* copy, CopyTarget target) {
     }
 }
 
+bool metacopy_digest_size(u8 algorithm, usize& size) {
+    if (algorithm == MINIOS_FS_OVERLAY_METACOPY_DIGEST_SHA256) {
+        size = MINIOS_FS_OVERLAY_METACOPY_SHA256_BYTES;
+        return true;
+    }
+    if (algorithm == MINIOS_FS_OVERLAY_METACOPY_DIGEST_SHA512) {
+        size = MINIOS_FS_OVERLAY_METACOPY_SHA512_BYTES;
+        return true;
+    }
+    return false;
+}
+
+const Inode* metacopy_data_inode(const OverlayNode& node) {
+    if (node.metacopy && node.data_backing) {
+        if (node.data_backing->inode) {
+            return node.data_backing->inode;
+        }
+    }
+    if (node.backing && node.backing->inode) {
+        return node.backing->inode;
+    }
+    return nullptr;
+}
+
 bool validate_metacopy_verity(const OverlayNode& node) {
     if (!node.metacopy || !node.config) {
         return true;
@@ -799,8 +829,11 @@ bool validate_metacopy_verity(const OverlayNode& node) {
     if (length < 0) {
         return false;
     }
-    if (length <= static_cast<i64>(MINIOS_FS_OVERLAY_METACOPY_HEADER_BYTES)) {
+    if (length == 0) {
         return verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE;
+    }
+    if (length < static_cast<i64>(MINIOS_FS_OVERLAY_METACOPY_HEADER_BYTES)) {
+        return false;
     }
     if (value[0] != MINIOS_FS_OVERLAY_METACOPY_VERSION) {
         return false;
@@ -811,8 +844,58 @@ bool validate_metacopy_verity(const OverlayNode& node) {
     if (value[3] == MINIOS_FS_OVERLAY_METACOPY_DIGEST_NONE) {
         return verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE;
     }
-    // MiniOS 暂不实现 fs-verity，无法校验 lower 数据文件的 verity 摘要。
-    return false;
+    usize expected_size = 0;
+    if (!metacopy_digest_size(value[3], expected_size)) {
+        return false;
+    }
+    if (length != static_cast<i64>(MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET + expected_size)) {
+        return false;
+    }
+    const auto* const data_inode = metacopy_data_inode(node);
+    if (!data_inode) {
+        return false;
+    }
+    InodeVerityDigest actual{};
+    if (!get_inode_verity_digest(*data_inode, actual)) {
+        return false;
+    }
+    if (actual.algorithm != value[3]) {
+        return false;
+    }
+    if (actual.size != expected_size) {
+        return false;
+    }
+    return memcmp(value + MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET, actual.bytes, actual.size) == 0;
+}
+
+bool write_metacopy_xattr(const OverlayNode& node, Inode& upper) {
+    const u8 empty = 0;
+    if (!node.config || node.config->options.verity == OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF) {
+        return set_overlay_xattr(node, upper, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                                 MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, &empty, 0);
+    }
+    InodeVerityDigest digest{};
+    const auto* const data_inode = metacopy_data_inode(node);
+    if (!data_inode || !get_inode_verity_digest(*data_inode, digest)) {
+        if (node.config->options.verity == OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE) {
+            return false;
+        }
+        return set_overlay_xattr(node, upper, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                                 MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, &empty, 0);
+    }
+    usize expected_size = 0;
+    if (!metacopy_digest_size(digest.algorithm, expected_size) || digest.size != expected_size) {
+        return false;
+    }
+    u8 value[MINIOS_FS_OVERLAY_METACOPY_MAX_BYTES]{};
+    value[0] = MINIOS_FS_OVERLAY_METACOPY_VERSION;
+    value[1] = static_cast<u8>(MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET + digest.size);
+    value[2] = 0;
+    value[3] = digest.algorithm;
+    memcpy(value + MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET, digest.bytes, digest.size);
+    return set_overlay_xattr(node, upper, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
+                             MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, value,
+                             MINIOS_FS_OVERLAY_METACOPY_DIGEST_OFFSET + digest.size);
 }
 
 bool open_metacopy_data(OverlayNode& node, FileError& error) {
@@ -920,9 +1003,7 @@ bool metadata_copy_up(Inode& inode) {
         (void)unlink(node.upper.get());
         return false;
     }
-    const u8 empty = 0;
-    if (!set_overlay_xattr(node, *upper->inode, MINIOS_FS_OVERLAY_METACOPY_USER_XATTR,
-                           MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, &empty, 0)) {
+    if (!write_metacopy_xattr(node, *upper->inode)) {
         close(upper.release());
         (void)unlink(node.upper.get());
         return false;
@@ -1058,9 +1139,17 @@ bool copy_up(Inode* inode, bool metadata_only = false) {
                     if (target == CopyTarget::MINIOS_FS_COPY_TARGET_ERROR) {
                         return false;
                     }
-                    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_UPPER &&
-                        node.config->options.verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE) {
-                        return metadata_copy_up(*inode);
+                    if (target == CopyTarget::MINIOS_FS_COPY_TARGET_UPPER) {
+                        auto metadata_only_allowed =
+                            node.config->options.verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE;
+                        if (!metadata_only_allowed) {
+                            InodeVerityDigest digest{};
+                            const auto* const data_inode = metacopy_data_inode(node);
+                            metadata_only_allowed = data_inode && get_inode_verity_digest(*data_inode, digest);
+                        }
+                        if (metadata_only_allowed) {
+                            return metadata_copy_up(*inode);
+                        }
                     }
                 }
             }

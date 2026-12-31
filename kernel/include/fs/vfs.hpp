@@ -234,6 +234,7 @@ struct FileOps {
 };
 
 constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
+constexpr usize MINIOS_FS_INODE_VERITY_DIGEST_BYTES = 64;
 enum class OverlayRedirectMode : u8 {
     MINIOS_FS_OVERLAY_REDIRECT_OFF,
     MINIOS_FS_OVERLAY_REDIRECT_FOLLOW,
@@ -319,6 +320,11 @@ struct Inode {
     bool anonymous = false;
     // 仅由 System V 共享内存段持有并映射的无名 tmpfs inode，用于 shmdt 识别。
     bool shm_segment = false;
+    bool verity_capable = false;
+    bool verity_active = false;
+    u8 verity_algorithm = 0;
+    u8 verity_digest_size = 0;
+    u8 verity_digest[MINIOS_FS_INODE_VERITY_DIGEST_BYTES]{};
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;

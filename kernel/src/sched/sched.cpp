@@ -209,6 +209,11 @@ void adopt_locked(Process& parent, lib::ListHead& retired) {
     auto* const reaper = nearest_subreaper_locked(&parent);
     while (!parent.children.empty()) {
         auto* const child = lib::container_of(parent.children.pop_front(), &Process::sibling);
+        if (child->owner && child->owner->ptrace_tracer) {
+            child->parent = nullptr;
+            child->adopted = true;
+            continue;
+        }
         if (child->owner && child->owner->pdeath_signal) {
             queue_signal_locked(*child, child->owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid,
                                 parent.uid);
@@ -342,11 +347,18 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
         }
     }
     task.reap_ready = true;
+    bool automatic = false;
     if (p->parent) {
         detail::notify_parent_locked(*p, true);
         const auto& action = p->parent->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
-        const auto automatic = action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER ||
-                               (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG);
+        automatic = action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER ||
+                    (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG) != 0;
+    }
+    if (task.ptrace_tracer) {
+        detail::notify_change_locked(*task.ptrace_tracer);
+        return false;
+    }
+    if (p->parent) {
         if (!automatic) {
             return false;
         }
@@ -1099,10 +1111,11 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
 }
 
 static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr,
-                          bool new_pid_namespace = false) {
+                          bool new_pid_namespace = false, u32 ptrace_event = 0) {
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
-        auto* const parent = current()->process;
+        auto* const parent_task = current();
+        auto* const parent = parent_task ? parent_task->process : nullptr;
         if (parent) {
             if (parent->executing || parent->owner->group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
                 return false;
@@ -1172,6 +1185,14 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                     child->ns_ppid = parent->owner->ns_pid;
                 }
             }
+            if (ptrace_event != 0 && parent_task->ptrace_tracer) {
+                if ((parent_task->ptrace_options & (1U << ptrace_event)) != 0) {
+                    child->ptrace_tracer = parent_task->ptrace_tracer;
+                    child->ptrace_options = parent_task->ptrace_options;
+                    child->ptrace_seized = parent_task->ptrace_seized;
+                    child->ptrace_initial_stop = true;
+                }
+            }
         }
         g_all_tasks.push_back(&child->all_link);
     }
@@ -1221,9 +1242,19 @@ void apply_requested_pids(Task& child, const PidRequest* request) {
     child.ns_pid = child.pid_by_level[target_level];
 }
 
-u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
-                      const PidRequest* requested_pids) {
-    const auto* const parent_task = current();
+static u64 ptrace_child_message(const Task* parent, const Task& child, u32 fallback_pid) {
+    if (!parent) {
+        return fallback_pid;
+    }
+    if (parent->ptrace_tracer && parent->ptrace_tracer->owner) {
+        return proc::container::pid_in_namespace(child, parent->ptrace_tracer->owner->pid_ns);
+    }
+    return fallback_pid;
+}
+
+u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
+                      const PidRequest* requested_pids, u32 ptrace_event) {
+    auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
@@ -1248,7 +1279,8 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns, 
         }
     }
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
-    const auto published = publish_child(child, namespace_created);
+    const auto message = ptrace_child_message(parent_task, *child, pid);
+    const auto published = publish_child(child, namespace_created, false, ptrace_event);
     if (!published) {
         if (namespace_created) {
             proc::userns::put(namespace_created);
@@ -1256,13 +1288,17 @@ u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns, 
         detail::reap_child(child);
         return 0;
     }
+    if (parent_task && parent_task->process) {
+        if (parent_tf) {
+            (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
+        }
+    }
     return pid;
 }
 
-u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
-                                      proc::container::CloneNamespaces& namespaces, proc::Cgroup* cgroup,
-                                      const PidRequest* requested_pids) {
-    const auto* const parent_task = current();
+u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::container::CloneNamespaces& namespaces,
+                                      proc::Cgroup* cgroup, const PidRequest* requested_pids, u32 ptrace_event) {
+    auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
         return 0;
@@ -1274,7 +1310,8 @@ u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
     proc::container::attach_child_namespaces(*child, namespaces);
     apply_requested_pids(*child, requested_pids);
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
-    const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace);
+    const auto message = ptrace_child_message(parent_task, *child, pid);
+    const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event);
     if (!published) {
         if (namespaces.user_ns) {
             proc::userns::put(namespaces.user_ns);
@@ -1284,12 +1321,18 @@ u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
         return 0;
     }
     namespaces.user_ns = nullptr;
+    if (parent_task && parent_task->process) {
+        if (parent_tf) {
+            (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
+        }
+    }
     return pid;
 }
 
-i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start) {
+i64 spawn_user_thread(arch::trap::TrapFrame& frame, const ThreadStart& start) {
     constexpr i64 MINIOS_SCHED_THREAD_RETRY_ERROR = -11;
     constexpr i64 MINIOS_SCHED_THREAD_FAULT_ERROR = -14;
+    auto* const parent_task = current();
     auto* const child = prepare_user_child(&frame, true);
     if (!child) {
         return MINIOS_SCHED_THREAD_RETRY_ERROR;
@@ -1311,11 +1354,15 @@ i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& sta
             return MINIOS_SCHED_THREAD_FAULT_ERROR;
         }
     }
+    const auto message = ptrace_child_message(parent_task, *child, id);
     // 发布后子线程可以立即退出，不再解引用 child。
-    const auto published = publish_child(child);
+    const auto published = publish_child(child, nullptr, false, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE);
     if (!published) {
         release_thread(child);
         return MINIOS_SCHED_THREAD_RETRY_ERROR;
+    }
+    if (parent_task && parent_task->process) {
+        (void)ptrace_event_stop(*parent_task, frame, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE, message);
     }
     return id;
 }
@@ -1744,6 +1791,7 @@ namespace {
         if (terminate_process && exit_code < 0) {
             terminate_group(exit_code);
         }
+        ptrace_exit_event(*self, exit_code);
         if (self->clear_child_tid) {
             proc::linux_abi::clear_tid(self->clear_child_tid);
         }

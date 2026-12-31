@@ -110,6 +110,12 @@ void init() {
 extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     using namespace arch;
 
+    auto* const dispatch_task = sched::current();
+    arch::trap::TrapFrame* const previous_frame = dispatch_task ? dispatch_task->active_frame : nullptr;
+    if (dispatch_task) {
+        dispatch_task->active_frame = tf;
+    }
+
     bool is_irq = (tf->scause & MINIOS_ARCH_SCAUSE_INTERRUPT_MASK) != 0;
     u64 code = tf->scause & MINIOS_ARCH_SCAUSE_CODE_MASK;
 
@@ -282,5 +288,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     const auto leaving_interrupt = is_irq && cpu.irq_depth == 0;
     if (leaving_interrupt && cpu.need_resched) {
         sched::preempt_schedule();
+    }
+    if (dispatch_task) {
+        dispatch_task->active_frame = previous_frame;
     }
 }

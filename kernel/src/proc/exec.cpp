@@ -577,6 +577,7 @@ private:
 }  // namespace
 
 i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, vaddr_t argv, vaddr_t envp) {
+    const auto old_tid = static_cast<u64>(task.visible_pid());
     UserPath path;
     lib::ScopedOwner<ExecArgs> args(new ExecArgs());
     if (!path.data() || !args) {
@@ -609,6 +610,7 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
     }
     next.commit(task, frame, path.data(), 0, *args);
     sched::finish_exec();
+    sched::ptrace_exec_event(task, frame, old_tid);
     return 0;
 }
 

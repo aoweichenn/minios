@@ -170,6 +170,7 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK =
     MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG |
     MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT = 64;
+constexpr u64 MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER = 17;
 constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
@@ -2942,7 +2943,7 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
     return 0;
 }
 
-i64 clone3_thread_call(const arch::trap::TrapFrame& frame, const Clone3Arguments& args) {
+i64 clone3_thread_call(arch::trap::TrapFrame& frame, const Clone3Arguments& args) {
     const auto flags = args.flags;
     if ((flags & ~MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3187,7 +3188,10 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         if (validation) {
             return finish_pidfd(validation);
         }
-        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request);
+        const auto event = args.exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
+                               ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
+                               : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
+        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event);
         return finish_pidfd(child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE);
     }
     auto& process = *task.process;
@@ -3206,7 +3210,10 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         proc::container::release_clone_namespaces(namespaces);
         return finish_pidfd(tid_validation);
     }
-    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request);
+    const auto event = args.exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
+                           ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
+                           : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
+    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event);
     if (!child) {
         proc::container::release_clone_namespaces(namespaces);
         return finish_pidfd(MINIOS_PROC_LINUX_EAGAIN_CODE);
@@ -3706,25 +3713,37 @@ struct PtraceSeccompMetadata {
 static_assert(sizeof(PtraceSeccompMetadata) == 16);
 
 i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
-    if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
+    const auto fpregset = note == proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRFPREG;
+    if (!fpregset && note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     PtraceIovec iovec{};
     if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (iovec.length == 0 || iovec.length % sizeof(u64) != 0) {
+    if (iovec.length % sizeof(u64) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
-    const auto result = sched::ptrace_get_regs(task, pid, regs);
+    proc::ptrace::Fpregset fp{};
+    i64 result = 0;
+    const void* source = regs;
+    usize total = sizeof(regs);
+    if (fpregset) {
+        result = sched::ptrace_get_fpregs(task, pid, fp);
+        source = &fp;
+        total = sizeof(fp);
+    } else {
+        result = sched::ptrace_get_regs(task, pid, regs);
+    }
     if (result < 0) {
         return result;
     }
-    const auto total = sizeof(regs);
     const auto copied = iovec.length < total ? static_cast<usize>(iovec.length) : total;
-    if (!copy_to_user(iovec.base, regs, copied)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    if (copied != 0) {
+        if (!copy_to_user(iovec.base, source, copied)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
     }
     iovec.length = copied;
     if (!copy_to_user(iovec_address, &iovec, sizeof(iovec))) {
@@ -3734,27 +3753,39 @@ i64 ptrace_regset_get(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_ad
 }
 
 i64 ptrace_regset_set(sched::Task& task, i32 pid, vaddr_t note, vaddr_t iovec_address) {
-    if (note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
+    const auto fpregset = note == proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRFPREG;
+    if (!fpregset && note != proc::ptrace::MINIOS_PROC_PTRACE_NOTE_PRSTATUS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     PtraceIovec iovec{};
     if (!copy_from_user(&iovec, iovec_address, sizeof(iovec))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (iovec.length == 0 || iovec.length % sizeof(u64) != 0) {
+    if (iovec.length % sizeof(u64) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     u64 regs[proc::ptrace::MINIOS_PROC_PTRACE_REGISTER_COUNT]{};
-    const auto result = sched::ptrace_get_regs(task, pid, regs);
+    proc::ptrace::Fpregset fp{};
+    i64 result = 0;
+    void* destination = regs;
+    usize total = sizeof(regs);
+    if (fpregset) {
+        result = sched::ptrace_get_fpregs(task, pid, fp);
+        destination = &fp;
+        total = sizeof(fp);
+    } else {
+        result = sched::ptrace_get_regs(task, pid, regs);
+    }
     if (result < 0) {
         return result;
     }
-    const auto total = sizeof(regs);
     const auto copied = iovec.length < total ? static_cast<usize>(iovec.length) : total;
-    if (!copy_from_user(regs, iovec.base, copied)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    if (copied != 0) {
+        if (!copy_from_user(destination, iovec.base, copied)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
     }
-    const auto updated = sched::ptrace_set_regs(task, pid, regs);
+    const auto updated = fpregset ? sched::ptrace_set_fpregs(task, pid, fp) : sched::ptrace_set_regs(task, pid, regs);
     if (updated < 0) {
         return updated;
     }
@@ -4463,7 +4494,11 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 if (created) {
                     return created;
                 }
-                const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces);
+                const auto event = signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
+                                       ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
+                                       : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
+                const auto child =
+                    sched::fork_current_task_with_namespaces(&frame, namespaces, nullptr, nullptr, event);
                 if (!child) {
                     proc::container::release_clone_namespaces(namespaces);
                     return MINIOS_PROC_LINUX_EAGAIN_CODE;

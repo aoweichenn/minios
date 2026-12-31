@@ -142,7 +142,7 @@ i64 relative_deadline(vaddr_t timeout, u64& deadline) {
     return 0;
 }
 
-i64 clone_thread(const arch::trap::TrapFrame& frame) {
+i64 clone_thread(arch::trap::TrapFrame& frame) {
     const auto flags = frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
     if ((flags & MINIOS_PROC_CLONE_REQUIRED_FLAGS) != MINIOS_PROC_CLONE_REQUIRED_FLAGS) {
         return MINIOS_PROC_THREAD_EINVAL_CODE;

@@ -210,4 +210,6 @@ ret_from_trap:
 .global ret_from_fork_trampoline
 ret_from_fork_trampoline:
     call finish_task_switch_c
+    mv   a0, sp
+    call ptrace_fork_return
     j    ret_from_trap

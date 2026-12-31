@@ -222,6 +222,8 @@ struct WaitOptions {
 [[nodiscard]] i64 ptrace_set_sigmask(Task& caller, i32 pid, u64 mask);
 [[nodiscard]] i64 ptrace_get_regs(Task& caller, i32 pid, u64* regs);
 [[nodiscard]] i64 ptrace_set_regs(Task& caller, i32 pid, const u64* regs);
+[[nodiscard]] i64 ptrace_get_fpregs(Task& caller, i32 pid, proc::ptrace::Fpregset& state);
+[[nodiscard]] i64 ptrace_set_fpregs(Task& caller, i32 pid, const proc::ptrace::Fpregset& state);
 [[nodiscard]] i64 ptrace_peek(Task& caller, i32 pid, vaddr_t address, u64& value);
 [[nodiscard]] i64 ptrace_poke(Task& caller, i32 pid, vaddr_t address, u64 value);
 [[nodiscard]] i64 ptrace_continue(Task& caller, i32 pid, u32 signal);
@@ -240,6 +242,14 @@ struct PtraceSyscallEntry {
 [[nodiscard]] PtraceSyscallEntry ptrace_syscall_entry(Task& task, arch::trap::TrapFrame& frame);
 void ptrace_syscall_exit(Task& task, arch::trap::TrapFrame& frame);
 [[nodiscard]] bool ptrace_seccomp_trace(Task& task, u32 data, arch::trap::TrapFrame& frame);
+// 按任务选项在 fork/clone 事件点停止并报告事件消息；未启用选项时立即返回。
+[[nodiscard]] bool ptrace_event_stop(Task& task, arch::trap::TrapFrame& frame, u32 event, u64 message);
+// exec 成功后的 TRACEEXEC 事件停止；旧式非 SEIZE 跟踪未启用选项时投递 SIGTRAP。
+void ptrace_exec_event(Task& task, arch::trap::TrapFrame& frame, u64 old_tid);
+// 退出前 TRACEEXIT 事件停止，忽略正在退出的 io_canceled 标志。
+void ptrace_exit_event(Task& task, i32 exit_code);
+// 自动跟踪子任务首次返回用户态前完成初始 SIGSTOP/STOP 停止。
+void ptrace_fork_enter(Task& task, arch::trap::TrapFrame& frame);
 [[nodiscard]] bool ptrace_handle_breakpoint(Task& task, arch::trap::TrapFrame& frame);
 [[nodiscard]] u32 ptrace_fault_stop(Task& task, arch::trap::TrapFrame& frame, u32 signal, Delivery& delivery);
 void ptrace_cancel_orphan_step(Task& task, arch::trap::TrapFrame& frame);
@@ -264,3 +274,6 @@ void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, 
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous);
 u32 parent_id();
 }  // namespace sched
+
+// 由 ret_from_fork_trampoline 在子任务首次返回用户态前调用，处理自动跟踪初始停止。
+extern "C" void ptrace_fork_return(arch::trap::TrapFrame* frame);

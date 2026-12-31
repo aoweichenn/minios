@@ -2,6 +2,7 @@
 
 #include <arch/trap.hpp>
 #include <lib/types.hpp>
+#include <proc/ptrace.hpp>
 #include <sched/task.hpp>
 
 namespace proc {
@@ -49,13 +50,15 @@ struct PidRequest {
 };
 // 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
-[[nodiscard]] u32 fork_current_task(const arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
-                                    proc::Cgroup* cgroup = nullptr, const PidRequest* requested_pids = nullptr);
+[[nodiscard]] u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
+                                    proc::Cgroup* cgroup = nullptr, const PidRequest* requested_pids = nullptr,
+                                    u32 ptrace_event = proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK);
 // 将已创建的命名空间集合应用到未发布子进程；成功接管集合引用，失败保留集合供调用方释放。
-[[nodiscard]] u32 fork_current_task_with_namespaces(const arch::trap::TrapFrame* parent_tf,
+[[nodiscard]] u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf,
                                                     proc::container::CloneNamespaces& namespaces,
                                                     proc::Cgroup* cgroup = nullptr,
-                                                    const PidRequest* requested_pids = nullptr);
+                                                    const PidRequest* requested_pids = nullptr,
+                                                    u32 ptrace_event = proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK);
 
 struct ThreadStart {
     vaddr_t stack;
@@ -67,7 +70,7 @@ struct ThreadStart {
 
 // 复制当前用户寄存器并共享组长资源。发布前分配任务和内核栈，失败返回负 errno。
 // 成功后调用者只持有可见 TID，线程切出后自动回收，父任务通过组长等待整组。
-[[nodiscard]] i64 spawn_user_thread(const arch::trap::TrapFrame& frame, const ThreadStart& start);
+[[nodiscard]] i64 spawn_user_thread(arch::trap::TrapFrame& frame, const ThreadStart& start);
 // 首次请求决定全组退出状态。遍历任务并唤醒组内等待者，不分配。
 void terminate_group(i32 status);
 // 核心转储前终止同进程其他线程并等待其切出（有界等待）；不取消当前线程。

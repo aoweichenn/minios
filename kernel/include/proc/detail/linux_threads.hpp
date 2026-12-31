@@ -10,7 +10,7 @@ constexpr u64 MINIOS_PROC_LINUX_SIGRETURN_NUMBER = 139;
 constexpr u64 MINIOS_PROC_LINUX_TGSIGQUEUEINFO_NUMBER = 240;
 [[nodiscard]] i64 signal_call(arch::trap::TrapFrame& frame);
 void broken_pipe();
-[[nodiscard]] i64 clone_thread(const arch::trap::TrapFrame& frame);
+[[nodiscard]] i64 clone_thread(arch::trap::TrapFrame& frame);
 [[nodiscard]] i64 relative_deadline(vaddr_t timeout, u64& deadline);
 [[nodiscard]] i64 futex(vaddr_t address, u64 operation, u32 value, vaddr_t timeout);
 [[nodiscard]] i64 signal_mask(u64 how, vaddr_t input, vaddr_t output, usize size);

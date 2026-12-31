@@ -181,12 +181,14 @@ struct Task {
     Process* ptrace_tracer = nullptr;
     u32 ptrace_options = 0;
     bool ptrace_seized = false;
+    bool ptrace_initial_stop = false;
     bool ptrace_stopped = false;
     bool ptrace_stop_reported = false;
     u32 ptrace_event = 0;
     u32 ptrace_stop_signal = 5;
     u64 ptrace_message = 0;
     arch::trap::TrapFrame* ptrace_frame = nullptr;
+    arch::trap::TrapFrame* active_frame = nullptr;
     bool ptrace_syscall_trace = false;
     bool ptrace_syscall_active = false;
     bool ptrace_at_syscall_entry = false;

@@ -769,6 +769,12 @@ struct TmpfsMountConfig {
     TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
 };
 Superblock* create_tmpfs(proc::userns::UserNamespace* owner = nullptr, const TmpfsMountConfig* config = nullptr);
+struct TmpfsHugeStats {
+    u64 active_blocks = 0;
+    u64 total_allocations = 0;
+    u64 fallback_allocations = 0;
+};
+TmpfsHugeStats get_tmpfs_huge_stats();
 // 私有 OverlayFS 上层的逻辑路径。只有后端访问时才相对于当前容器的 tmpfs 解析。
 constexpr char MINIOS_FS_PRIVATE_UPPER_PATH[] = "/upper";
 // 最后一个挂载命名空间持有者关闭文件后调用。回收全部私有名字、缓存和文件数据。

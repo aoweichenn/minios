@@ -854,6 +854,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         mm::kasan::KasanStats ks = mm::kasan::stats();
         arch::smp::TlbStats ts = arch::smp::tlb_stats();
         PageCacheStats ps = page_cache::stats();
+        const auto tmpfs_huge = get_tmpfs_huge_stats();
         total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
                                "nr_free_pages       %lu\n"
                                "nr_managed_pages    %lu\n"
@@ -871,6 +872,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                "oom_kills           %lu\n"
                                "hugepages_2m_alloc  %lu\n"
                                "hugepages_2m_split  %lu\n"
+                               "tmpfs_huge_active   %lu\n"
+                               "tmpfs_huge_alloc    %lu\n"
+                               "tmpfs_huge_fallback %lu\n"
                                "file_mmap_faults    %lu\n"
                                "mprotect_calls      %lu\n"
                                "tlb_shootdowns      %lu (targeted=%lu, ipi_sent=%lu, saved=%lu)\n"
@@ -881,10 +885,11 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                ps.cached_pages, ps.dirty_pages, vs.pte_a_refreshes, vs.lru_demotions, vs.lru_promotions,
                                vs.swap_ins, vs.swap_outs, vs.swap_used_slots, vs.swap_total_slots,
                                vs.zswap_compressed_pages, vs.zswap_total_compressed, vs.zswap_stored_bytes,
-                               vs.oom_kills, vs.huge_allocs, vs.huge_splits, vs.file_mmap_faults, vs.mprotect_calls,
-                               ts.total_shootdowns, ts.targeted_shootdowns, ts.remote_ipis_sent, ts.remote_ipis_saved,
-                               vs.wmark_min, vs.wmark_low, vs.wmark_high, ks.checks_passed, ks.oob_caught,
-                               ks.uaf_caught, ks.double_free_caught, ks.quarantined, bs.free_blocks[0],
+                               vs.oom_kills, vs.huge_allocs, vs.huge_splits, tmpfs_huge.active_blocks,
+                               tmpfs_huge.total_allocations, tmpfs_huge.fallback_allocations, vs.file_mmap_faults,
+                               vs.mprotect_calls, ts.total_shootdowns, ts.targeted_shootdowns, ts.remote_ipis_sent,
+                               ts.remote_ipis_saved, vs.wmark_min, vs.wmark_low, vs.wmark_high, ks.checks_passed,
+                               ks.oob_caught, ks.uaf_caught, ks.double_free_caught, ks.quarantined, bs.free_blocks[0],
                                bs.free_blocks[1], bs.free_blocks[2], bs.free_blocks[3], bs.free_blocks[4],
                                bs.free_blocks[5], bs.free_blocks[6], bs.free_blocks[7], bs.free_blocks[8],
                                bs.free_blocks[9], bs.free_blocks[10]);

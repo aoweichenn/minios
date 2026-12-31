@@ -21,8 +21,11 @@ namespace {
 // 两级稀疏页索引。每级恰好一页，数据页和索引页都在首次写回时分配。
 constexpr usize MINIOS_FS_TMPFS_TABLE_ENTRIES = mm::MINIOS_MM_PAGE_SIZE_BYTES / sizeof(paddr_t);
 constexpr usize MINIOS_FS_TMPFS_PAGE_LIMIT = MINIOS_FS_TMPFS_TABLE_ENTRIES * MINIOS_FS_TMPFS_TABLE_ENTRIES;
+constexpr usize MINIOS_FS_TMPFS_HUGE_ORDER = 9;
+constexpr usize MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES = 1ULL << MINIOS_FS_TMPFS_HUGE_ORDER;
 struct PageTable {
     paddr_t pages[MINIOS_FS_TMPFS_TABLE_ENTRIES]{};
+    paddr_t huge_base = 0;
 };
 struct PageIndex {
     PageTable* tables[MINIOS_FS_TMPFS_TABLE_ENTRIES]{};
@@ -70,6 +73,57 @@ struct TmpfsSuperData {
     TmpfsHugePolicy huge_policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_NEVER;
     TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
 };
+
+lib::Atomic<u64> g_tmpfs_huge_active_blocks{0};
+lib::Atomic<u64> g_tmpfs_huge_total_allocations{0};
+lib::Atomic<u64> g_tmpfs_huge_fallback_allocations{0};
+
+void record_tmpfs_huge_allocated() {
+    (void)g_tmpfs_huge_active_blocks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    (void)g_tmpfs_huge_total_allocations.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void record_tmpfs_huge_freed() {
+    (void)g_tmpfs_huge_active_blocks.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void record_tmpfs_huge_fallback() {
+    (void)g_tmpfs_huge_fallback_allocations.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+bool tmpfs_huge_policy_allows(const Inode* ino, u64 page_idx) {
+    if (!ino) {
+        return false;
+    }
+    if (!ino->sb || !ino->sb->fs_priv) {
+        return false;
+    }
+    const auto* const data = static_cast<const TmpfsSuperData*>(ino->sb->fs_priv);
+    if (data->huge_policy == TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_ALWAYS) {
+        return true;
+    }
+    if (data->huge_policy != TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_WITHIN_SIZE) {
+        return false;
+    }
+    const auto table_index = page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES;
+    const auto block_end_pages = (table_index + 1) * MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES;
+    const auto block_end_bytes = block_end_pages * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    return ino->size >= block_end_bytes;
+}
+
+bool tmp_page_covered_locked(const TmpInodeData* data, u64 page_idx) {
+    if (!data->index || page_idx >= MINIOS_FS_TMPFS_PAGE_LIMIT) {
+        return false;
+    }
+    const auto* const table = data->index->tables[page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES];
+    if (!table) {
+        return false;
+    }
+    if (table->huge_base != 0) {
+        return true;
+    }
+    return table->pages[page_idx % MINIOS_FS_TMPFS_TABLE_ENTRIES] != 0;
+}
 
 bool tmpfs_page_limit_enabled(const Superblock* sb) {
     if (!sb || !sb->fs_priv) {
@@ -181,6 +235,30 @@ u32 drop_reservations_beyond_locked(TmpInodeData* data, u64 keep_pages) {
     return dropped;
 }
 
+u32 drop_table_reservations_locked(TmpInodeData* data, u64 table_index) {
+    u32 dropped = 0;
+    auto** slot = &data->reservations;
+    while (*slot) {
+        if ((*slot)->page_index / MINIOS_FS_TMPFS_TABLE_ENTRIES == table_index) {
+            drop_reservation_locked(data, slot);
+            ++dropped;
+        } else {
+            slot = &(*slot)->next;
+        }
+    }
+    return dropped;
+}
+
+u32 count_table_reservations_locked(const TmpInodeData* data, u64 table_index) {
+    u32 count = 0;
+    for (const auto* node = data->reservations; node; node = node->next) {
+        if (node->page_index / MINIOS_FS_TMPFS_TABLE_ENTRIES == table_index) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 FileError tmp_reserve_page(Inode* ino, u64 page_idx) {
     using enum FileError;
     if (!ino || page_idx >= MINIOS_FS_TMPFS_PAGE_LIMIT) {
@@ -191,7 +269,7 @@ FileError tmp_reserve_page(Inode* ino, u64 page_idx) {
     }
     auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
     sync::IrqLockGuard guard(data->lock);
-    if (tmp_page_exists_locked(data, page_idx) || find_reservation_slot(data, page_idx)) {
+    if (tmp_page_covered_locked(data, page_idx) || find_reservation_slot(data, page_idx)) {
         return MINIOS_FS_ERROR_NONE_CODE;
     }
     auto* const node = new TmpReservation();
@@ -545,17 +623,13 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
     auto* const d = static_cast<TmpInodeData*>(ino->fs_priv);
     sync::IrqLockGuard guard(d->lock);
-    const auto existing = tmp_page_exists_locked(d, page_idx);
-    TmpReservation** reserved = nullptr;
-    auto charged = false;
-    if (!existing) {
-        reserved = find_reservation_slot(d, page_idx);
-        if (!reserved && tmpfs_page_limit_enabled(ino->sb)) {
-            if (!tmpfs_charge_pages(ino->sb, 1)) {
-                return false;
-            }
-            charged = true;
-        }
+    const auto table_index = page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES;
+    const auto table_offset = page_idx % MINIOS_FS_TMPFS_TABLE_ENTRIES;
+    if (tmp_page_exists_locked(d, page_idx)) {
+        const auto* const existing_table = d->index->tables[table_index];
+        const auto existing_page = existing_table->pages[table_offset];
+        memcpy(arch::direct_ptr<void>(existing_page), buf, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        return true;
     }
     // 第一次写入前把两级索引和数据页一起备好，分配失败不留下空表。
     PageIndex* pending_index = nullptr;
@@ -565,46 +639,88 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     lib::ScopedOwner<PageIndex> fresh(pending_index);
     auto* const index = d->index ? d->index : fresh.get();
     if (!index) {
-        if (charged) {
-            tmpfs_uncharge_pages(ino->sb, 1);
-        }
         return false;
     }
-    auto*& slot = index->tables[page_idx / MINIOS_FS_TMPFS_TABLE_ENTRIES];
+    auto*& slot = index->tables[table_index];
+    const auto new_table = slot == nullptr;
     PageTable* pending_leaf = nullptr;
-    if (!slot) {
+    if (new_table) {
         pending_leaf = new PageTable();
     }
     lib::ScopedOwner<PageTable> leaf(pending_leaf);
-    auto* const table = slot ? slot : leaf.get();
+    auto* const table = new_table ? leaf.get() : slot;
     if (!table) {
+        return false;
+    }
+    if (table->huge_base != 0) {
+        if (new_table) {
+            slot = leaf.release();
+        }
+        if (fresh) {
+            d->index = fresh.release();
+        }
+        auto& page = table->pages[table_offset];
+        page = table->huge_base + static_cast<u64>(table_offset) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        memcpy(arch::direct_ptr<void>(page), buf, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        return true;
+    }
+    if (new_table && tmpfs_huge_policy_allows(ino, page_idx)) {
+        const auto reserved_in_table = count_table_reservations_locked(d, table_index);
+        const auto huge_base = mm::buddy::alloc_kernel_pages(MINIOS_FS_TMPFS_HUGE_ORDER, false);
+        if (huge_base == 0) {
+            record_tmpfs_huge_fallback();
+        } else {
+            const auto remaining_charge = reserved_in_table < MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES
+                                              ? MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES - reserved_in_table
+                                              : 0;
+            auto charged = true;
+            if (tmpfs_page_limit_enabled(ino->sb) && remaining_charge != 0) {
+                charged = tmpfs_charge_pages(ino->sb, remaining_charge);
+            }
+            if (!charged) {
+                mm::buddy::free_pages(huge_base, MINIOS_FS_TMPFS_HUGE_ORDER);
+                record_tmpfs_huge_fallback();
+            } else {
+                (void)drop_table_reservations_locked(d, table_index);
+                table->huge_base = huge_base;
+                table->pages[table_offset] = huge_base + static_cast<u64>(table_offset) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+                slot = leaf.release();
+                if (fresh) {
+                    d->index = fresh.release();
+                }
+                d->allocated_pages += MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES;
+                record_tmpfs_huge_allocated();
+                memcpy(arch::direct_ptr<void>(table->pages[table_offset]), buf, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+                return true;
+            }
+        }
+    }
+    auto** reserved = find_reservation_slot(d, page_idx);
+    auto charged = false;
+    if (!reserved && tmpfs_page_limit_enabled(ino->sb)) {
+        if (!tmpfs_charge_pages(ino->sb, 1)) {
+            return false;
+        }
+        charged = true;
+    }
+    const auto page = mm::buddy::alloc_kernel_pages(0, false);
+    if (!page) {
         if (charged) {
             tmpfs_uncharge_pages(ino->sb, 1);
         }
         return false;
     }
-    auto& page = table->pages[page_idx % MINIOS_FS_TMPFS_TABLE_ENTRIES];
-    if (!page) {
-        page = mm::buddy::alloc_kernel_pages(0, false);
-        if (!page) {
-            if (charged) {
-                tmpfs_uncharge_pages(ino->sb, 1);
-            }
-            return false;
-        }
-    }
-    if (leaf) {
+    if (new_table) {
         slot = leaf.release();
     }
     if (fresh) {
         d->index = fresh.release();
     }
-    if (!existing) {
-        if (reserved) {
-            drop_reservation_locked(d, reserved);
-        }
-        ++d->allocated_pages;
+    if (reserved) {
+        drop_reservation_locked(d, reserved);
     }
+    ++d->allocated_pages;
+    table->pages[table_offset] = page;
     memcpy(arch::direct_ptr<void>(page), buf, mm::MINIOS_MM_PAGE_SIZE_BYTES);
     return true;
 }
@@ -630,14 +746,21 @@ u32 trim_index(PageIndex* index, u64 size) {
                 memset(arch::direct_ptr<u8>(pa) + tail, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES - tail);
                 used = true;
             } else if (page >= first) {
-                mm::buddy::free_page(pa);
+                if (table->huge_base == 0) {
+                    mm::buddy::free_page(pa);
+                    ++freed;
+                }
                 pa = 0;
-                ++freed;
             } else {
                 used = true;
             }
         }
         if (!used) {
+            if (table->huge_base != 0) {
+                mm::buddy::free_pages(table->huge_base, MINIOS_FS_TMPFS_HUGE_ORDER);
+                record_tmpfs_huge_freed();
+                freed += MINIOS_FS_TMPFS_HUGE_BLOCK_PAGES;
+            }
             delete table;
             table = nullptr;
         }
@@ -1115,6 +1238,15 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
 
     sb->root = root_d.release();
     return sb.release();
+}
+
+TmpfsHugeStats get_tmpfs_huge_stats() {
+    TmpfsHugeStats stats{};
+    stats.active_blocks = g_tmpfs_huge_active_blocks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    stats.total_allocations = g_tmpfs_huge_total_allocations.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    stats.fallback_allocations =
+        g_tmpfs_huge_fallback_allocations.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    return stats;
 }
 
 }  // namespace fs

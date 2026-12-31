@@ -11,6 +11,7 @@
 #include <mm/slub.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <net/ipsec.hpp>
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
 #include <proc/detail/linux_lock.hpp>
@@ -89,13 +90,15 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_TASK_DIR_KIND = 60,
     MINIOS_FS_PROCFS_SYS_FS_DIR_KIND = 61,
     MINIOS_FS_PROCFS_SYS_FS_VERITY_DIR_KIND = 62,
-    MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND = 63
+    MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND = 63,
+    MINIOS_FS_PROCFS_NET_DIR_KIND = 64,
+    MINIOS_FS_PROCFS_XFRM_STATE_KIND = 65
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
 constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
-constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 12;
+constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
 constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
@@ -705,6 +708,9 @@ usize render_locks(char* tmp, usize capacity) {
 }
 
 usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
+        return net::ipsec_format_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
         return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
@@ -988,6 +994,9 @@ bool writable_proc_kind(ProcEntryKind kind) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND) {
         return true;
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
+        return true;
+    }
     return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
 }
 
@@ -1171,8 +1180,15 @@ isize proc_write(File* file, const void* buf, usize len) {
     }
     const auto* const text = static_cast<const char*>(buf);
     i64 result = 0;
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
-        kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
+        const auto allowed =
+            proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        if (!allowed) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        result = net::ipsec_apply_config_text(text, len);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
+               kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
         auto* const ns = writer_task->uts_ns ? writer_task->uts_ns : proc::container::root_uts_namespace();
         const auto allowed =
             proc::userns::capable(*writer_task->process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
@@ -1680,6 +1696,8 @@ Inode* g_proc_seccomp_actions_logged = nullptr;
 Inode* g_proc_sys_fs_dir = nullptr;
 Inode* g_proc_sys_fs_verity_dir = nullptr;
 Inode* g_proc_fs_verity_require_signatures = nullptr;
+Inode* g_proc_net_dir = nullptr;
+Inode* g_proc_xfrm_state = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1795,6 +1813,31 @@ const InodeOps MINIOS_FS_PROCFS_SYS_FS_VERITY_INODE_OPS = {
     .readdir = proc_sys_fs_verity_readdir,
 };
 
+LookupResult proc_net_lookup(Inode*, const char* name, Inode*) {
+    if (strcmp(name, "xfrm_state") == 0) {
+        return {g_proc_xfrm_state};
+    }
+    return {};
+}
+
+isize proc_net_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    const char* const names[] = {"xfrm_state"};
+    constexpr usize MINIOS_FS_PROCFS_NET_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_NET_ENTRY_COUNT) {
+        return 0;
+    }
+    memset(&out[0], 0, sizeof(out[0]));
+    memcpy(out[0].name, names[skip], strlen(names[skip]) + 1);
+    out[0].ino = 124;
+    out[0].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    return 1;
+}
+
+const InodeOps MINIOS_FS_PROCFS_NET_INODE_OPS = {
+    .lookup = proc_net_lookup,
+    .readdir = proc_net_readdir,
+};
+
 LookupResult proc_sys_kernel_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "hostname") == 0) {
         return {g_proc_hostname};
@@ -1907,6 +1950,9 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     }
     if (strcmp(name, "sys") == 0) {
         return {g_proc_sys_dir};
+    }
+    if (strcmp(name, "net") == 0) {
+        return {g_proc_net_dir};
     }
     if (strcmp(name, "self") == 0) {
         auto* const inode = make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), 0);
@@ -2605,10 +2651,9 @@ const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS = {
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {"meminfo",       "stat",        "mounts",
-                                                                    "vmstat",        "cgroups",     "uptime",
-                                                                    "version",       "filesystems", "locks",
-                                                                    "seccomp_audit", "sys",         "self"};
+    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
+        "meminfo",     "stat",  "mounts",        "vmstat", "cgroups", "uptime", "version",
+        "filesystems", "locks", "seccomp_audit", "sys",    "net",     "self"};
     ProcPidList pids{};
     const auto* const viewer = sched::current();
     pids.pid_ns = viewer ? viewer->pid_ns : nullptr;
@@ -2626,7 +2671,8 @@ isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
             const auto* const name = names[index];
             memcpy(out[i].name, name, strlen(name) + 1);
             out[i].ino = 100 + index;
-            if (strcmp(name, "self") == 0 || strcmp(name, "sys") == 0) {
+            const bool directory = strcmp(name, "self") == 0 || strcmp(name, "sys") == 0 || strcmp(name, "net") == 0;
+            if (directory) {
                 out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
             } else {
                 out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
@@ -2940,6 +2986,15 @@ Superblock* create_procfs() {
     if (!fs_verity_require_signatures) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> net_dir(
+        make_proc_dir(sb.get(), 122, ProcEntryKind::MINIOS_FS_PROCFS_NET_DIR_KIND, &MINIOS_FS_PROCFS_NET_INODE_OPS, 0));
+    if (!net_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> xfrm_state(make_proc_file(sb.get(), 123, ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND));
+    if (!xfrm_state) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -2962,6 +3017,8 @@ Superblock* create_procfs() {
     g_proc_sys_fs_dir = sys_fs_dir.release();
     g_proc_sys_fs_verity_dir = sys_fs_verity_dir.release();
     g_proc_fs_verity_require_signatures = fs_verity_require_signatures.release();
+    g_proc_net_dir = net_dir.release();
+    g_proc_xfrm_state = xfrm_state.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

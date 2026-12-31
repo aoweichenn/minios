@@ -91,6 +91,7 @@ CXX_SRCS := \
 	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/hash.cpp \
+	kernel/src/lib/crypto.cpp \
 	kernel/src/lib/pkcs7.cpp \
 	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
@@ -156,6 +157,7 @@ CXX_SRCS := \
 	kernel/src/fs/pipe.cpp \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
+	kernel/src/net/ipsec.cpp \
 	kernel/src/net/tcp_socket.cpp \
 	kernel/src/net/unix_socket.cpp \
 	kernel/src/net/dns.cpp \

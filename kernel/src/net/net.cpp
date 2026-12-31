@@ -5,6 +5,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/ipsec.hpp>
 #include <net/net.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
@@ -1160,68 +1161,75 @@ SkBuff* ipv6_reassemble_fragment(const u8 src[MINIOS_NET_IPV6_ADDR_BYTES], const
 }
 
 bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MINIOS_NET_IPV6_ADDR_BYTES],
-                                  const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES]) {
+                                  const u8 dst[MINIOS_NET_IPV6_ADDR_BYTES], const u8* original_ip_header) {
     u8 count = 0;
-    while (ipv6_extension_header(next_header)) {
-        if (count == MINIOS_NET_IPV6_EXT_HEADER_LIMIT) {
-            return false;
-        }
-        ++count;
-        if (skb->len() < MINIOS_NET_IPV6_EXT_HEADER_BYTES) {
-            return false;
-        }
-        const auto* const header = skb->data;
-        const auto following = header[0];
-        if (next_header == MINIOS_NET_IPV6_EXT_FRAGMENT) {
-            if (skb->len() < MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES) {
+    bool direct_after_ipv6 = true;
+    const u8* header_for_ah = original_ip_header;
+    for (;;) {
+        if (ipv6_extension_header(next_header)) {
+            if (count == MINIOS_NET_IPV6_EXT_HEADER_LIMIT) {
                 return false;
             }
-            const auto field = ipv6_fragment_field(header);
-            const auto offset = static_cast<usize>(field >> MINIOS_NET_IPV6_FRAGMENT_OFFSET_SHIFT) *
-                                MINIOS_NET_IPV6_FRAGMENT_ALIGN_BYTES;
-            const bool more = (field & MINIOS_NET_IPV6_FRAGMENT_MORE_MASK) != 0;
-            if (!offset && !more) {
-                skb->pull(MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES);
+            ++count;
+            direct_after_ipv6 = false;
+            if (skb->len() < MINIOS_NET_IPV6_EXT_HEADER_BYTES) {
+                return false;
+            }
+            const auto* const header = skb->data;
+            const auto following = header[0];
+            if (next_header == MINIOS_NET_IPV6_EXT_FRAGMENT) {
+                if (skb->len() < MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES) {
+                    return false;
+                }
+                const auto field = ipv6_fragment_field(header);
+                const auto offset = static_cast<usize>(field >> MINIOS_NET_IPV6_FRAGMENT_OFFSET_SHIFT) *
+                                    MINIOS_NET_IPV6_FRAGMENT_ALIGN_BYTES;
+                const bool more = (field & MINIOS_NET_IPV6_FRAGMENT_MORE_MASK) != 0;
+                if (!offset && !more) {
+                    skb->pull(MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES);
+                    next_header = following;
+                    continue;
+                }
+                const auto payload_length = skb->len() - MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES;
+                auto* const reassembled =
+                    ipv6_reassemble_fragment(src, dst, ipv6_fragment_id(header), following, offset, more,
+                                             header + MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES, payload_length, *skb);
+                SkBuff::free(skb);
+                skb = reassembled;
+                header_for_ah = nullptr;
+                if (!skb) {
+                    return false;
+                }
                 next_header = following;
                 continue;
             }
-            const auto payload_length = skb->len() - MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES;
-            auto* const reassembled =
-                ipv6_reassemble_fragment(src, dst, ipv6_fragment_id(header), following, offset, more,
-                                         header + MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES, payload_length, *skb);
-            SkBuff::free(skb);
-            skb = reassembled;
-            if (!skb) {
+            const auto header_bytes = (static_cast<usize>(header[1]) + 1) * MINIOS_NET_IPV6_EXT_HEADER_BYTES;
+            if (header_bytes > skb->len()) {
                 return false;
             }
+            skb->pull(header_bytes);
             next_header = following;
             continue;
         }
-        const auto header_bytes = (static_cast<usize>(header[1]) + 1) * MINIOS_NET_IPV6_EXT_HEADER_BYTES;
-        if (header_bytes > skb->len()) {
-            return false;
+        if (next_header == MINIOS_NET_IPV6_EXT_AH) {
+            if (!direct_after_ipv6 || !header_for_ah) {
+                return false;
+            }
+            if (!ipsec_inbound_ah(skb, next_header, header_for_ah)) {
+                return false;
+            }
+            direct_after_ipv6 = false;
+            continue;
         }
-        skb->pull(header_bytes);
-        next_header = following;
+        if (next_header == MINIOS_NET_IPV6_EXT_ESP) {
+            if (!ipsec_inbound_esp(skb, next_header)) {
+                return false;
+            }
+            direct_after_ipv6 = false;
+            continue;
+        }
+        return true;
     }
-    if (next_header == MINIOS_NET_IPV6_EXT_AH) {
-        if (skb->len() < MINIOS_NET_IPV6_AH_MIN_BYTES) {
-            return false;
-        }
-        const auto payload_length = static_cast<usize>(skb->data[1]);
-        const auto header_bytes = (payload_length + MINIOS_NET_IPV6_AH_LENGTH_OFFSET) * MINIOS_NET_IPV6_AH_LENGTH_UNIT;
-        if (payload_length == 0 || header_bytes > skb->len()) {
-            return false;
-        }
-        return false;
-    }
-    if (next_header == MINIOS_NET_IPV6_EXT_ESP) {
-        if (skb->len() < MINIOS_NET_IPV6_ESP_HEADER_BYTES) {
-            return false;
-        }
-        return false;
-    }
-    return true;
 }
 
 void ipv6_input(SkBuff* skb) {
@@ -1245,9 +1253,12 @@ void ipv6_input(SkBuff* skb) {
     u8 destination[MINIOS_NET_IPV6_ADDR_BYTES];
     memcpy(source, ip->src, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(destination, ip->dst, MINIOS_NET_IPV6_ADDR_BYTES);
+    const u8* const original_ip_header = skb->data;
+    memcpy(skb->src_ip6, source, MINIOS_NET_IPV6_ADDR_BYTES);
+    memcpy(skb->dst_ip6, destination, MINIOS_NET_IPV6_ADDR_BYTES);
     skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
     skb->pull(sizeof(Ipv6Hdr));
-    if (!ipv6_parse_extension_headers(skb, next, source, destination)) {
+    if (!ipv6_parse_extension_headers(skb, next, source, destination, original_ip_header)) {
         SkBuff::free(skb);
         return;
     }
@@ -1931,6 +1942,11 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
             }
         }
     }
+    u8 wire_protocol = proto;
+    if (!ipsec_outbound_prepare(dst, proto, skb, wire_protocol)) {
+        SkBuff::free(skb);
+        return false;
+    }
     auto* const ip = reinterpret_cast<Ipv6Hdr*>(skb->push(sizeof(Ipv6Hdr)));
     if (!ip) {
         SkBuff::free(skb);
@@ -1938,7 +1954,7 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
     }
     ip->version_flow = htonl(0x60000000U);
     ip->payload_len = htons(static_cast<u16>(skb->len() - sizeof(Ipv6Hdr)));
-    ip->next_header = proto;
+    ip->next_header = wire_protocol;
     if (hop_limit) {
         ip->hop_limit = hop_limit;
     } else {
@@ -1947,6 +1963,12 @@ bool ipv6_send(const u8 dst[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u8 proto, SkBuff
     }
     memcpy(ip->src, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(ip->dst, dst, MINIOS_NET_IPV6_ADDR_BYTES);
+    if (wire_protocol == MINIOS_NET_IPV6_EXT_AH) {
+        if (!ipsec_outbound_finish_ah(ip, skb)) {
+            SkBuff::free(skb);
+            return false;
+        }
+    }
     if (multicast) {
         const u8 multicast_mac[6] = {0x33, 0x33, dst[12], dst[13], dst[14], dst[15]};
         return emit_ipv6(skb, multicast_mac);

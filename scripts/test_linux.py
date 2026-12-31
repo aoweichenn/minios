@@ -228,8 +228,9 @@ def main():
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
     sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6", "tail", "compile", "sysvipc")
     for source in sources:
+        optimization = "-Os" if source == "ipv6" else "-O2"
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
-                        "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", root,
+                        "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", optimization, "--sysroot", root,
                         "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I.", "-c", f"linux-lab/{source}.cpp",
                         "-o", build / f"{source}.o"], check=True)
     subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",

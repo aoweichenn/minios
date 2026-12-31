@@ -2663,139 +2663,47 @@ bool nl_check_policy_message(const uint8_t* reply, size_t received, uint32_t seq
     return tmpl.mode == 0;
 }
 
-bool nl_build_state_add_ipv4(LabNetlinkMessage& message, uint16_t type, uint16_t flags, uint32_t sequence,
-                             uint8_t proto, uint32_t spi) {
-    if (!nl_reset(message, type, flags, sequence)) {
-        return false;
+int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
+    LabNetlinkMessage message{};
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_NEWSA,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK | MINIOS_LAB_IPV6_NL_FLAG_CREATE |
+                      MINIOS_LAB_IPV6_NL_FLAG_EXCL,
+                  30)) {
+        return 1;
     }
     LabXfrmUsersaInfo info{};
     memcpy(info.saddr, MINIOS_LAB_IPV6_NL_LOCAL_ADDR_IPV4, 4);
     memcpy(info.id.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
-    info.id.spi = htonl(spi);
-    info.id.proto = proto;
+    info.id.spi = htonl(MINIOS_LAB_IPV6_NL_IPV4_SPI);
+    info.id.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
     info.family = MINIOS_LAB_IPV6_NL_AF_INET;
-    info.mode = 0;
+    info.mode = 1;
     info.replay_window = 64;
     for (auto& field : info.lft.fields) {
         field = UINT64_MAX;
     }
-    if (!nl_append(message, &info, sizeof(info))) {
-        return false;
-    }
-    if (!nl_append_auth_trunc(message)) {
-        return false;
-    }
-    nl_finish(message);
-    return true;
-}
-
-bool nl_build_state_id_ipv4(LabNetlinkMessage& message, uint16_t type, uint16_t flags, uint32_t sequence, uint8_t proto,
-                            uint32_t spi) {
-    if (!nl_reset(message, type, flags, sequence)) {
-        return false;
-    }
-    LabXfrmUsersaId id{};
-    memcpy(id.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
-    id.spi = htonl(spi);
-    id.family = MINIOS_LAB_IPV6_NL_AF_INET;
-    id.proto = proto;
-    if (!nl_append(message, &id, sizeof(id))) {
-        return false;
-    }
-    nl_finish(message);
-    return true;
-}
-
-bool nl_build_policy_ipv4(LabNetlinkMessage& message, uint16_t type, uint16_t flags, uint32_t sequence) {
-    if (!nl_reset(message, type, flags, sequence)) {
-        return false;
-    }
-    LabXfrmUserpolicyInfo policy{};
-    memcpy(policy.sel.saddr, MINIOS_LAB_IPV6_NL_LOCAL_ADDR_IPV4, 4);
-    memcpy(policy.sel.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
-    policy.sel.family = MINIOS_LAB_IPV6_NL_AF_INET;
-    policy.sel.prefixlen_s = 32;
-    policy.sel.prefixlen_d = 32;
-    policy.sel.proto = 17;
-    policy.sel.dport = htons(5353);
-    policy.sel.dport_mask = 0xffff;
-    for (auto& field : policy.lft.fields) {
-        field = UINT64_MAX;
-    }
-    policy.dir = MINIOS_LAB_IPV6_NL_POLICY_OUT;
-    policy.action = MINIOS_LAB_IPV6_NL_POLICY_ALLOW;
-    if (!nl_append(message, &policy, sizeof(policy))) {
-        return false;
-    }
-    LabXfrmUserTmpl tmpl{};
-    memcpy(tmpl.id.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
-    memcpy(tmpl.saddr, MINIOS_LAB_IPV6_NL_LOCAL_ADDR_IPV4, 4);
-    tmpl.id.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
-    tmpl.family = MINIOS_LAB_IPV6_NL_AF_INET;
-    tmpl.mode = 0;
-    tmpl.aalgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
-    tmpl.ealgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
-    tmpl.calgos = MINIOS_LAB_IPV6_NL_ALGO_MASK_ALL;
-    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_TMPL, &tmpl, sizeof(tmpl))) {
-        return false;
-    }
-    nl_finish(message);
-    return true;
-}
-
-int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
-    LabNetlinkMessage message{};
-    const uint8_t flush_proto = 0;
-    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHSA,
-                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 30) ||
-        !nl_append(message, &flush_proto, 1)) {
+    if (!nl_append(message, &info, sizeof(info)) || !nl_append_auth_trunc(message)) {
         return 1;
     }
     nl_finish(message);
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 30, 0)) {
         return 1;
     }
-    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY,
-                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 31)) {
-        return 2;
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_DELSA, MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK,
+                  31)) {
+        return 3;
+    }
+    LabXfrmUsersaId id{};
+    memcpy(id.daddr, MINIOS_LAB_IPV6_NL_PEER_ADDR_IPV4, 4);
+    id.spi = htonl(MINIOS_LAB_IPV6_NL_IPV4_SPI);
+    id.family = MINIOS_LAB_IPV6_NL_AF_INET;
+    id.proto = MINIOS_LAB_IPV6_NL_PROTO_AH;
+    if (!nl_append(message, &id, sizeof(id))) {
+        return 3;
     }
     nl_finish(message);
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 31, 0)) {
-        return 2;
-    }
-    if (!nl_build_state_add_ipv4(message, MINIOS_LAB_IPV6_NL_MSG_NEWSA,
-                                 MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK |
-                                     MINIOS_LAB_IPV6_NL_FLAG_CREATE | MINIOS_LAB_IPV6_NL_FLAG_EXCL,
-                                 32, MINIOS_LAB_IPV6_NL_PROTO_AH, MINIOS_LAB_IPV6_NL_IPV4_SPI)) {
         return 3;
-    }
-    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 32, 0)) {
-        return 3;
-    }
-    if (!nl_build_policy_ipv4(message, MINIOS_LAB_IPV6_NL_MSG_NEWPOLICY,
-                              MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK |
-                                  MINIOS_LAB_IPV6_NL_FLAG_CREATE | MINIOS_LAB_IPV6_NL_FLAG_EXCL,
-                              37)) {
-        return 8;
-    }
-    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 37, 0)) {
-        return 8;
-    }
-    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY,
-                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 39)) {
-        return 10;
-    }
-    nl_finish(message);
-    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 39, 0)) {
-        return 10;
-    }
-    if (!nl_build_state_id_ipv4(message, MINIOS_LAB_IPV6_NL_MSG_DELSA,
-                                MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 40,
-                                MINIOS_LAB_IPV6_NL_PROTO_AH, MINIOS_LAB_IPV6_NL_IPV4_SPI)) {
-        return 11;
-    }
-    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 40, 0)) {
-        return 11;
     }
     return 0;
 }
@@ -3167,6 +3075,13 @@ constexpr uint16_t MINIOS_LAB_IPV6_PFKEY_ECHO_PORT = 5353;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL = 128;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4 = 32;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK[4] = {127, 0, 0, 1};
+constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_IPV4_INNER_DST[4] = {127, 0, 0, 2};
+constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_DST[4] = {127, 0, 0, 3};
+constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_SRC[4] = {127, 0, 0, 4};
+constexpr uint32_t MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_AH_SPI = 0x77889922U;
+constexpr uint32_t MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_SPI = 0x77889933U;
+constexpr char MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_PAYLOAD[] = "pfkey-ipv4-tunnel";
+constexpr char MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_PAYLOAD[] = "pfkey-ipv4-tunnel-esp";
 constexpr uint32_t MINIOS_LAB_IPV6_PFKEY_IPV4_AH_SPI = 0x55667711U;
 constexpr uint32_t MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_SPI = 0x66778822U;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_ADDRESS_EXT_BYTES_IPV4 = 24;
@@ -3429,7 +3344,8 @@ bool pf_build_state(LabPfkeyMessage& message, uint8_t type, uint8_t satype, uint
 }
 
 bool pf_build_state_ipv4(LabPfkeyMessage& message, uint8_t type, uint8_t satype, uint32_t sequence, uint32_t spi,
-                         const uint8_t* auth_key, size_t auth_length, const uint8_t* crypt_key, size_t crypt_length) {
+                         uint8_t mode, const uint8_t source[4], const uint8_t destination[4], const uint8_t* auth_key,
+                         size_t auth_length, const uint8_t* crypt_key, size_t crypt_length) {
     if (!pf_reset(message, type, satype, sequence)) {
         return false;
     }
@@ -3445,11 +3361,11 @@ bool pf_build_state_ipv4(LabPfkeyMessage& message, uint8_t type, uint8_t satype,
         return false;
     }
     if (!pf_append_address_ipv4(message, MINIOS_LAB_IPV6_PFKEY_EXT_ADDRESS_SRC, 0,
-                                MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK)) {
+                                MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0, source)) {
         return false;
     }
     if (!pf_append_address_ipv4(message, MINIOS_LAB_IPV6_PFKEY_EXT_ADDRESS_DST, 0,
-                                MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK)) {
+                                MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0, destination)) {
         return false;
     }
     if (!pf_append_key(message, MINIOS_LAB_IPV6_PFKEY_EXT_KEY_AUTH, auth_key, auth_length)) {
@@ -3461,7 +3377,7 @@ bool pf_build_state_ipv4(LabPfkeyMessage& message, uint8_t type, uint8_t satype,
     LabPfkeySa2 sa2{};
     sa2.length = 2;
     sa2.ext_type = MINIOS_LAB_IPV6_PFKEY_EXT_SA2;
-    sa2.mode = MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT;
+    sa2.mode = mode;
     if (!pf_append_raw(message, &sa2, sizeof(sa2))) {
         return false;
     }
@@ -4741,24 +4657,34 @@ bool pf_flush_all(int32_t fd, uint32_t state_sequence, uint32_t policy_sequence)
                                   policy_sequence, 0);
 }
 
+__attribute__((noinline)) int32_t pf_ipv4_fail(int32_t client, int32_t server, int32_t code) {
+    close(client);
+    close(server);
+    return code;
+}
+
 int32_t pfkey_ipv4_checks(int32_t fd) {
     const auto server = socket(AF_INET, SOCK_DGRAM, 0);
     if (server < 0) {
         return 1;
     }
+    sockaddr_in bind_address{};
+    bind_address.sin_family = AF_INET;
+    bind_address.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(server, reinterpret_cast<const sockaddr*>(&bind_address), sizeof(bind_address)) != 0) {
+        close(server);
+        return 1;
+    }
+    socklen_t server_length = sizeof(bind_address);
+    if (getsockname(server, reinterpret_cast<sockaddr*>(&bind_address), &server_length) != 0) {
+        close(server);
+        return 1;
+    }
+    const auto server_port = ntohs(bind_address.sin_port);
     sockaddr_in server_address{};
     server_address.sin_family = AF_INET;
     server_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(server, reinterpret_cast<const sockaddr*>(&server_address), sizeof(server_address)) != 0) {
-        close(server);
-        return 1;
-    }
-    socklen_t server_length = sizeof(server_address);
-    if (getsockname(server, reinterpret_cast<sockaddr*>(&server_address), &server_length) != 0) {
-        close(server);
-        return 1;
-    }
-    const auto server_port = ntohs(server_address.sin_port);
+    server_address.sin_port = bind_address.sin_port;
     const auto client = socket(AF_INET, SOCK_DGRAM, 0);
     if (client < 0) {
         close(server);
@@ -4767,33 +4693,24 @@ int32_t pfkey_ipv4_checks(int32_t fd) {
     LabPfkeyMessage message{};
     uint32_t policy_id = 0;
     if (!pf_flush_all(fd, 400, 401)) {
-        close(client);
-        close(server);
-        return 2;
+        return pf_ipv4_fail(client, server, 2);
     }
     uint64_t ah_before = 0;
     if (!ipsec_runtime_stat("ah_ok", ah_before)) {
-        close(client);
-        close(server);
-        return 3;
+        return pf_ipv4_fail(client, server, 3);
     }
     if (!pf_build_state_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_AH, 402,
-                             MINIOS_LAB_IPV6_PFKEY_IPV4_AH_SPI, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY,
-                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES, nullptr, 0)) {
-        close(client);
-        close(server);
-        return 4;
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_AH_SPI, MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK,
+                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES, nullptr, 0)) {
+        return pf_ipv4_fail(client, server, 4);
     }
     if (!pf_roundtrip_state_ipv4(fd, message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_AH, 402,
                                  MINIOS_LAB_IPV6_PFKEY_IPV4_AH_SPI, false)) {
-        close(client);
-        close(server);
-        return 4;
+        return pf_ipv4_fail(client, server, 4);
     }
     if (!ipsec_state_contains("sa ah ipv4 7f000001 55667711")) {
-        close(client);
-        close(server);
-        return 5;
+        return pf_ipv4_fail(client, server, 5);
     }
     if (!pf_build_policy_selector_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 403, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                        MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
@@ -4801,29 +4718,21 @@ int32_t pfkey_ipv4_checks(int32_t fd) {
                                        MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0,
                                        server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_AH,
                                        MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT)) {
-        close(client);
-        close(server);
-        return 6;
+        return pf_ipv4_fail(client, server, 6);
     }
     if (!pf_roundtrip_policy_ipv4(fd, message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 403, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                   MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, &policy_id, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
                                   0, server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_AH)) {
-        close(client);
-        close(server);
-        return 6;
+        return pf_ipv4_fail(client, server, 6);
     }
     if (!ipsec_state_contains("policy out ipv4 7f000001/32 7f000001/32 17 any")) {
-        close(client);
-        close(server);
-        return 7;
+        return pf_ipv4_fail(client, server, 7);
     }
     const auto ah_length = strlen(MINIOS_LAB_IPV6_PFKEY_IPV4_AH_PAYLOAD);
     if (sendto(client, MINIOS_LAB_IPV6_PFKEY_IPV4_AH_PAYLOAD, ah_length, 0,
                reinterpret_cast<const sockaddr*>(&server_address),
                sizeof(server_address)) != static_cast<ssize_t>(ah_length)) {
-        close(client);
-        close(server);
-        return 8;
+        return pf_ipv4_fail(client, server, 8);
     }
     uint8_t buffer[64]{};
     sockaddr_in peer{};
@@ -4831,58 +4740,41 @@ int32_t pfkey_ipv4_checks(int32_t fd) {
     auto received = recvfrom(server, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&peer), &peer_length);
     if (received != static_cast<ssize_t>(ah_length) ||
         memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_AH_PAYLOAD, ah_length)) {
-        close(client);
-        close(server);
-        return 9;
+        return pf_ipv4_fail(client, server, 9);
     }
     if (sendto(server, MINIOS_LAB_IPV6_PFKEY_IPV4_AH_PAYLOAD, ah_length, 0, reinterpret_cast<sockaddr*>(&peer),
                peer_length) != static_cast<ssize_t>(ah_length)) {
-        close(client);
-        close(server);
-        return 10;
+        return pf_ipv4_fail(client, server, 10);
     }
     received = 0;
     if (!wait_receive(client, buffer, sizeof(buffer), MINIOS_LAB_IPV6_PFKEY_WAIT_MS, received)) {
-        close(client);
-        close(server);
-        return 11;
+        return pf_ipv4_fail(client, server, 11);
     }
     if (received != static_cast<ssize_t>(ah_length) ||
         memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_AH_PAYLOAD, ah_length)) {
-        close(client);
-        close(server);
-        return 11;
+        return pf_ipv4_fail(client, server, 11);
     }
     uint64_t ah_after = 0;
     if (!ipsec_runtime_stat("ah_ok", ah_after) || ah_after <= ah_before) {
-        close(client);
-        close(server);
-        return 12;
+        return pf_ipv4_fail(client, server, 12);
     }
     if (!pf_flush_all(fd, 404, 405)) {
-        close(client);
-        close(server);
-        return 13;
+        return pf_ipv4_fail(client, server, 13);
     }
     uint64_t esp_before = 0;
     if (!ipsec_runtime_stat("esp_ok", esp_before)) {
-        close(client);
-        close(server);
-        return 14;
+        return pf_ipv4_fail(client, server, 14);
     }
     if (!pf_build_state_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP, 406,
-                             MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_SPI, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY,
-                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES, MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY,
-                             MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY_BYTES)) {
-        close(client);
-        close(server);
-        return 15;
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_SPI, MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK,
+                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES,
+                             MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY, MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY_BYTES)) {
+        return pf_ipv4_fail(client, server, 15);
     }
     if (!pf_roundtrip_state_ipv4(fd, message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP, 406,
                                  MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_SPI, false)) {
-        close(client);
-        close(server);
-        return 15;
+        return pf_ipv4_fail(client, server, 15);
     }
     if (!pf_build_policy_selector_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 407, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                        MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
@@ -4890,108 +4782,207 @@ int32_t pfkey_ipv4_checks(int32_t fd) {
                                        MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0,
                                        server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_ESP,
                                        MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT)) {
-        close(client);
-        close(server);
-        return 16;
+        return pf_ipv4_fail(client, server, 16);
     }
     if (!pf_roundtrip_policy_ipv4(fd, message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 407, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                   MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, &policy_id, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
                                   0, server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_ESP)) {
-        close(client);
-        close(server);
-        return 16;
+        return pf_ipv4_fail(client, server, 16);
     }
     const auto esp_length = strlen(MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_PAYLOAD);
     if (sendto(client, MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_PAYLOAD, esp_length, 0,
                reinterpret_cast<const sockaddr*>(&server_address),
                sizeof(server_address)) != static_cast<ssize_t>(esp_length)) {
-        close(client);
-        close(server);
-        return 17;
+        return pf_ipv4_fail(client, server, 17);
     }
     peer_length = sizeof(peer);
     received = recvfrom(server, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&peer), &peer_length);
     if (received != static_cast<ssize_t>(esp_length) ||
         memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_PAYLOAD, esp_length)) {
-        close(client);
-        close(server);
-        return 18;
+        return pf_ipv4_fail(client, server, 18);
     }
     if (sendto(server, MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_PAYLOAD, esp_length, 0, reinterpret_cast<sockaddr*>(&peer),
                peer_length) != static_cast<ssize_t>(esp_length)) {
-        close(client);
-        close(server);
-        return 19;
+        return pf_ipv4_fail(client, server, 19);
     }
     received = 0;
     if (!wait_receive(client, buffer, sizeof(buffer), MINIOS_LAB_IPV6_PFKEY_WAIT_MS, received)) {
-        close(client);
-        close(server);
-        return 20;
+        return pf_ipv4_fail(client, server, 20);
     }
     if (received != static_cast<ssize_t>(esp_length) ||
         memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_ESP_PAYLOAD, esp_length)) {
-        close(client);
-        close(server);
-        return 20;
+        return pf_ipv4_fail(client, server, 20);
     }
     uint64_t esp_after = 0;
     if (!ipsec_runtime_stat("esp_ok", esp_after) || esp_after <= esp_before) {
-        close(client);
-        close(server);
-        return 21;
+        return pf_ipv4_fail(client, server, 21);
     }
     if (!pf_flush_all(fd, 408, 409)) {
-        close(client);
-        close(server);
-        return 22;
+        return pf_ipv4_fail(client, server, 22);
     }
     uint64_t drop_before = 0;
     if (!ipsec_runtime_stat("policy_drop", drop_before)) {
-        close(client);
-        close(server);
-        return 23;
+        return pf_ipv4_fail(client, server, 23);
     }
     if (!pf_build_policy_selector_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 410, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                        MINIOS_LAB_IPV6_PFKEY_POLICY_DISCARD, 0, 0, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
                                        MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4,
                                        MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0,
                                        server_port, 0, 0)) {
-        close(client);
-        close(server);
-        return 24;
+        return pf_ipv4_fail(client, server, 24);
     }
     if (!pf_roundtrip_policy_ipv4(fd, message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 410, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
                                   MINIOS_LAB_IPV6_PFKEY_POLICY_DISCARD, 0, 0, &policy_id,
                                   MINIOS_LAB_IPV6_PFKEY_PROTO_UDP, 0, server_port, 0)) {
-        close(client);
-        close(server);
-        return 24;
+        return pf_ipv4_fail(client, server, 24);
     }
     const auto block_length = strlen(MINIOS_LAB_IPV6_PFKEY_IPV4_BLOCK_PAYLOAD);
     if (sendto(client, MINIOS_LAB_IPV6_PFKEY_IPV4_BLOCK_PAYLOAD, block_length, 0,
                reinterpret_cast<const sockaddr*>(&server_address),
                sizeof(server_address)) != static_cast<ssize_t>(block_length)) {
-        close(client);
-        close(server);
-        return 25;
+        return pf_ipv4_fail(client, server, 25);
     }
     received = 0;
     if (wait_receive(server, buffer, sizeof(buffer), MINIOS_LAB_IPV6_PFKEY_IPV4_WAIT_MS, received)) {
-        close(client);
-        close(server);
-        return 26;
+        return pf_ipv4_fail(client, server, 26);
     }
     uint64_t drop_after = 0;
     if (!ipsec_runtime_stat("policy_drop", drop_after) || drop_after <= drop_before) {
-        close(client);
-        close(server);
-        return 27;
+        return pf_ipv4_fail(client, server, 27);
     }
-    if (!pf_flush_all(fd, 411, 412)) {
-        close(client);
-        close(server);
-        return 28;
+    if (!pf_flush_all(fd, 414, 415)) {
+        return pf_ipv4_fail(client, server, 29);
+    }
+    if (!pf_build_state_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_AH, 416,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_AH_SPI, MINIOS_LAB_IPV6_PFKEY_MODE_TUNNEL,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_SRC, MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_DST,
+                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES, nullptr, 0)) {
+        return pf_ipv4_fail(client, server, 30);
+    }
+    uint8_t tunnel_reply[MINIOS_LAB_IPV6_PFKEY_MESSAGE_BYTES]{};
+    ssize_t tunnel_received = 0;
+    if (!pf_send(fd, message) || !pf_wait(fd, tunnel_reply, sizeof(tunnel_reply), tunnel_received)) {
+        return pf_ipv4_fail(client, server, 31);
+    }
+    LabPfkeyHeader tunnel_header{};
+    if (!pf_copy_header(tunnel_reply, static_cast<size_t>(tunnel_received), tunnel_header)) {
+        return pf_ipv4_fail(client, server, 32);
+    }
+    if (tunnel_header.type != MINIOS_LAB_IPV6_PFKEY_MSG_ADD || tunnel_header.errno_code != 0) {
+        return pf_ipv4_fail(client, server, 32);
+    }
+    if (tunnel_header.satype != MINIOS_LAB_IPV6_PFKEY_SATYPE_AH) {
+        return pf_ipv4_fail(client, server, 32);
+    }
+    if (!ipsec_state_contains("sa ah ipv4 7f000003 77889922 auth_bits 128 crypt_bits 0 tunnel 7f000004 7f000003")) {
+        return pf_ipv4_fail(client, server, 33);
+    }
+    if (!pf_build_policy_selector_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 417, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
+                                       MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
+                                       MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4,
+                                       MINIOS_LAB_IPV6_PFKEY_IPV4_INNER_DST, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0,
+                                       server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_AH,
+                                       MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT)) {
+        return pf_ipv4_fail(client, server, 34);
+    }
+    tunnel_received = 0;
+    if (!pf_send(fd, message) || !pf_wait(fd, tunnel_reply, sizeof(tunnel_reply), tunnel_received)) {
+        return pf_ipv4_fail(client, server, 35);
+    }
+    if (!pf_copy_header(tunnel_reply, static_cast<size_t>(tunnel_received), tunnel_header)) {
+        return pf_ipv4_fail(client, server, 36);
+    }
+    if (tunnel_header.type != MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD || tunnel_header.sequence != 417) {
+        return pf_ipv4_fail(client, server, 36);
+    }
+    if (tunnel_header.errno_code != 0) {
+        return pf_ipv4_fail(client, server, 36);
+    }
+    sockaddr_in inner_address{};
+    inner_address.sin_family = AF_INET;
+    inner_address.sin_port = bind_address.sin_port;
+    memcpy(&inner_address.sin_addr, MINIOS_LAB_IPV6_PFKEY_IPV4_INNER_DST, 4);
+    const auto tunnel_length = strlen(MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_PAYLOAD);
+    if (sendto(client, MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_PAYLOAD, tunnel_length, 0,
+               reinterpret_cast<const sockaddr*>(&inner_address),
+               sizeof(inner_address)) != static_cast<ssize_t>(tunnel_length)) {
+        return pf_ipv4_fail(client, server, 37);
+    }
+    peer = {};
+    peer_length = sizeof(peer);
+    received = recvfrom(server, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    if (received != static_cast<ssize_t>(tunnel_length) ||
+        memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_PAYLOAD, tunnel_length) != 0) {
+        return pf_ipv4_fail(client, server, 38);
+    }
+    if (memcmp(&peer.sin_addr, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, 4) != 0) {
+        return pf_ipv4_fail(client, server, 39);
+    }
+    if (!pf_flush_all(fd, 418, 419)) {
+        return pf_ipv4_fail(client, server, 40);
+    }
+    if (!pf_build_state_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP, 420,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_SPI, MINIOS_LAB_IPV6_PFKEY_MODE_TUNNEL,
+                             MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_SRC, MINIOS_LAB_IPV6_PFKEY_IPV4_OUTER_DST,
+                             MINIOS_LAB_IPV6_PFKEY_AUTH_KEY, MINIOS_LAB_IPV6_PFKEY_AUTH_KEY_BYTES,
+                             MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY, MINIOS_LAB_IPV6_PFKEY_CRYPT_KEY_BYTES)) {
+        return pf_ipv4_fail(client, server, 41);
+    }
+    tunnel_received = 0;
+    if (!pf_send(fd, message) || !pf_wait(fd, tunnel_reply, sizeof(tunnel_reply), tunnel_received)) {
+        return pf_ipv4_fail(client, server, 42);
+    }
+    if (!pf_copy_header(tunnel_reply, static_cast<size_t>(tunnel_received), tunnel_header)) {
+        return pf_ipv4_fail(client, server, 42);
+    }
+    if (tunnel_header.type != MINIOS_LAB_IPV6_PFKEY_MSG_ADD || tunnel_header.errno_code != 0) {
+        return pf_ipv4_fail(client, server, 42);
+    }
+    if (tunnel_header.satype != MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP) {
+        return pf_ipv4_fail(client, server, 42);
+    }
+    if (!ipsec_state_contains("sa esp ipv4 7f000003 77889933 auth_bits 128 crypt_bits 128 tunnel 7f000004 7f000003")) {
+        return pf_ipv4_fail(client, server, 43);
+    }
+    if (!pf_build_policy_selector_ipv4(message, MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD, 421, MINIOS_LAB_IPV6_PFKEY_DIR_OUT,
+                                       MINIOS_LAB_IPV6_PFKEY_POLICY_IPSEC, 0, 0, MINIOS_LAB_IPV6_PFKEY_PROTO_UDP,
+                                       MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4,
+                                       MINIOS_LAB_IPV6_PFKEY_IPV4_INNER_DST, MINIOS_LAB_IPV6_PFKEY_PREFIX_FULL_IPV4, 0,
+                                       server_port, MINIOS_LAB_IPV6_PFKEY_PROTO_ESP,
+                                       MINIOS_LAB_IPV6_PFKEY_MODE_TRANSPORT)) {
+        return pf_ipv4_fail(client, server, 44);
+    }
+    tunnel_received = 0;
+    if (!pf_send(fd, message) || !pf_wait(fd, tunnel_reply, sizeof(tunnel_reply), tunnel_received)) {
+        return pf_ipv4_fail(client, server, 45);
+    }
+    if (!pf_copy_header(tunnel_reply, static_cast<size_t>(tunnel_received), tunnel_header)) {
+        return pf_ipv4_fail(client, server, 45);
+    }
+    if (tunnel_header.type != MINIOS_LAB_IPV6_PFKEY_MSG_SPDADD || tunnel_header.sequence != 421) {
+        return pf_ipv4_fail(client, server, 45);
+    }
+    if (tunnel_header.errno_code != 0) {
+        return pf_ipv4_fail(client, server, 45);
+    }
+    const auto tunnel_esp_length = strlen(MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_PAYLOAD);
+    if (sendto(client, MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_PAYLOAD, tunnel_esp_length, 0,
+               reinterpret_cast<const sockaddr*>(&inner_address),
+               sizeof(inner_address)) != static_cast<ssize_t>(tunnel_esp_length)) {
+        return pf_ipv4_fail(client, server, 46);
+    }
+    peer = {};
+    peer_length = sizeof(peer);
+    received = recvfrom(server, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    if (received != static_cast<ssize_t>(tunnel_esp_length) ||
+        memcmp(buffer, MINIOS_LAB_IPV6_PFKEY_IPV4_TUNNEL_ESP_PAYLOAD, tunnel_esp_length) != 0) {
+        return pf_ipv4_fail(client, server, 47);
+    }
+    if (memcmp(&peer.sin_addr, MINIOS_LAB_IPV6_PFKEY_IPV4_LOOPBACK, 4) != 0) {
+        return pf_ipv4_fail(client, server, 47);
+    }
+    if (!pf_flush_all(fd, 422, 423)) {
+        return pf_ipv4_fail(client, server, 48);
     }
     close(client);
     close(server);

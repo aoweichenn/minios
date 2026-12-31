@@ -73,6 +73,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR = 33;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET = 2;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET6 = 10;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT = 0;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_ALLOW = 0;
@@ -803,7 +804,8 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     if (!xfrm_family_to_ipsec(info.family, family)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EAFNOSUPPORT));
     }
-    if (info.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT) {
+    if (info.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT &&
+        info.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     if (info.flags != 0 && info.flags != MINIOS_NET_NETLINK_XFRM_STATE_ESN) {
@@ -944,7 +946,12 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     state.auth_trunc_length = auth_trunc_length;
     memcpy(state.crypt_key, crypt_key, sizeof(state.crypt_key));
     state.crypt_key_length = crypt_key_length;
-    state.mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    state.mode = info.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
+                                                                       : MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    if (state.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        memcpy(state.tunnel_source, state.source, sizeof(state.tunnel_source));
+        memcpy(state.tunnel_destination, state.destination, sizeof(state.tunnel_destination));
+    }
     state.esn = esn_requested;
     const auto applied = ipsec_add_state(state, update_existing);
     if (applied < 0) {

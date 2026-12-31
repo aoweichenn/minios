@@ -896,10 +896,6 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
             return false;
         }
     }
-    if (mode == MINIOS_NET_IPSEC_MODE_TUNNEL && source.family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
-        error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-        return false;
-    }
     out = {};
     out.used = true;
     out.family = source.family;

@@ -90,7 +90,8 @@ void ipsec_flush_policies();
 
 // IPv4 传输模式：IPv4 地址以主机字节序传入，IPv6 公共路径保持不变。
 [[nodiscard]] bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb,
-                                               u8& wire_protocol, bool& drop);
+                                               u8& wire_protocol, bool& drop, u32& outer_source_ip,
+                                               u32& outer_destination_ip);
 [[nodiscard]] bool ipsec_outbound_finish_ah_ipv4(const void* ipv4_header, SkBuff* skb);
 [[nodiscard]] bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
 [[nodiscard]] bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);

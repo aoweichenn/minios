@@ -37,6 +37,9 @@ constexpr u32 MINIOS_MM_VMA_HUGEPAGE_MASK = 1U << 5;         // 2 MiB Sv39 megap
 constexpr u32 MINIOS_MM_VMA_READONLY_SHARED_MASK = 1U << 7;  // File access ceiling preserved by mprotect.
 constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;             // File-backed Page Cache zero-copy mmap
 constexpr u32 MINIOS_MM_VMA_GROWSDOWN_MASK = 1U << 8;        // Linux MAP_GROWSDOWN 自动向下扩张
+constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;          // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
+constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
+constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
 
 // 复制或拆分文件映射时各持一个 inode 引用。最后一个引用释放时可能回收磁盘块。
 // 复制不分配内存。修改已发布映射时由地址空间锁保护。
@@ -75,6 +78,8 @@ struct VmArea {
 #endif
     MappedInode vm_inode{};  // Backing VFS inode (when VM_FILE is set)
     u64 vm_pgoff = 0;        // Page offset within file (4 KiB units)
+    char anon_name[MINIOS_MM_VMA_ANON_NAME_BYTES]{};
+    bool anon_name_set = false;
     lib::ListHead link{};
 };
 
@@ -148,6 +153,9 @@ VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
 // 缺页路径专用：查找包含 page_va 的 VMA；若落在 MAP_GROWSDOWN 映射上方空隙且满足 guard gap，
 // 向下扩张该 VMA 的 start 并返回借用指针。调用方持有地址空间锁。
 VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va);
+// 为 [start, start + length) 的匿名映射设置/清除 Linux PR_SET_VMA_ANON_NAME 名称。
+// start 与 length 须页对齐；返回 0 或负 errno（EBADF 文件映射、ENOMEM 未映射/内存不足）。
+[[nodiscard]] i64 mm_set_vma_anon_name(MmStruct* mm, vaddr_t start, usize length, const char* name);
 
 // Anonymous mmap (lazy demand paging — only records VMA, allocates physical
 // pages on fault!)

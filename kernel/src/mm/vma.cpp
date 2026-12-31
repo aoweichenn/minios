@@ -197,6 +197,8 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             dvma->flags = svma->flags;
             dvma->vm_inode = svma->vm_inode;
             dvma->vm_pgoff = svma->vm_pgoff;
+            dvma->anon_name_set = svma->anon_name_set;
+            memcpy(dvma->anon_name, svma->anon_name, sizeof(dvma->anon_name));
             dvma->link.init();
             dst->vmas.push_back(&dvma->link);
         }
@@ -248,8 +250,21 @@ VmArea* area_of(lib::ListHead* link) {
     return lib::container_of(link, &VmArea::link);
 }
 
+bool same_anon_name(const VmArea& left, const VmArea& right) {
+    if (left.anon_name_set != right.anon_name_set) {
+        return false;
+    }
+    if (!left.anon_name_set) {
+        return true;
+    }
+    return strcmp(left.anon_name, right.anon_name) == 0;
+}
+
 bool mergeable(const VmArea& left, const VmArea& right) {
     if (left.end != right.start || left.flags != right.flags) {
+        return false;
+    }
+    if (!same_anon_name(left, right)) {
         return false;
     }
     if (left.flags & MINIOS_MM_VMA_FILE_MASK) {
@@ -647,6 +662,8 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     right->end = left->end;
     right->flags = left->flags;
     right->vm_inode = left->vm_inode;
+    right->anon_name_set = left->anon_name_set;
+    memcpy(right->anon_name, left->anon_name, sizeof(right->anon_name));
     if (left->flags & MINIOS_MM_VMA_FILE_MASK) {
         right->vm_pgoff = left->vm_pgoff + ((boundary - left->start) >> MINIOS_MM_PAGE_OFFSET_BITS);
     }
@@ -867,6 +884,60 @@ VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va) {
         return candidate;
     }
     return nullptr;
+}
+
+i64 mm_set_vma_anon_name(MmStruct* mm, vaddr_t start, usize length, const char* name) {
+    if (!mm) {
+        return MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE;
+    }
+    if (!length) {
+        return 0;
+    }
+    const auto end = start + length;
+    if (end <= start) {
+        return MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE;
+    }
+    sync::IrqLockGuard guard(mm->lock);
+    auto covered = start;
+    for (auto* it = mm->vmas.next; it != &mm->vmas && covered < end; it = it->next) {
+        const auto* const area = area_of(it);
+        if (area->end <= covered) {
+            continue;
+        }
+        if (area->start > covered) {
+            return MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE;
+        }
+        if (area->flags & MINIOS_MM_VMA_FILE_MASK) {
+            return MINIOS_MM_VMA_ANON_NAME_EBADF_CODE;
+        }
+        if (!(area->flags & MINIOS_MM_VMA_ANON_MASK)) {
+            return MINIOS_MM_VMA_ANON_NAME_EBADF_CODE;
+        }
+        covered = area->end > covered ? area->end : covered;
+    }
+    if (covered < end) {
+        return MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE;
+    }
+    if (!isolate_locked(mm, start, end)) {
+        return MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE;
+    }
+    for (auto* it = mm->vmas.next; it != &mm->vmas; it = it->next) {
+        auto* const area = area_of(it);
+        if (area->start < start || area->end > end) {
+            continue;
+        }
+        area->anon_name_set = name != nullptr;
+        if (!name) {
+            area->anon_name[0] = '\0';
+            continue;
+        }
+        const auto bytes = strlen(name);
+        if (bytes >= MINIOS_MM_VMA_ANON_NAME_BYTES) {
+            return MINIOS_MM_VMA_ANON_NAME_EBADF_CODE;
+        }
+        memcpy(area->anon_name, name, bytes + 1);
+    }
+    return 0;
 }
 
 vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed, bool no_replace,

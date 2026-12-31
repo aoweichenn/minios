@@ -362,8 +362,13 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
         const auto* const inode = area->vm_inode.get();
         const auto inode_number = inode ? inode->ino : 0;
         const auto offset = area->vm_pgoff * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        append("%lx-%lx %s %08lx 00:00 %lu\n", static_cast<u64>(area->start), static_cast<u64>(area->end), permissions,
-               offset, inode_number);
+        if (area->anon_name_set) {
+            append("%lx-%lx %s %08lx 00:00 %lu [anon:%s]\n", static_cast<u64>(area->start), static_cast<u64>(area->end),
+                   permissions, offset, inode_number, area->anon_name);
+        } else {
+            append("%lx-%lx %s %08lx 00:00 %lu\n", static_cast<u64>(area->start), static_cast<u64>(area->end),
+                   permissions, offset, inode_number);
+        }
     }
     return used;
 }

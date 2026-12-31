@@ -72,6 +72,11 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE = 41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE = 42;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME = 0;
+constexpr usize MINIOS_PROC_LINUX_PRCTL_VMA_NAME_BYTES = 80;
+constexpr usize MINIOS_PROC_LINUX_PRCTL_VMA_NAME_MAX_CHARS = 79;
+constexpr char MINIOS_PROC_LINUX_PRCTL_VMA_INVALID_CHARS[] = "\\`$[]";
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER = 57;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_IO_FLUSHER = 58;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NO_NEW_PRIVS = 38;
@@ -1011,9 +1016,77 @@ i64 seccomp_call(sched::Task& task, u64 operation, u64 flags, vaddr_t args) {
     return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
+bool valid_vma_name_char(char ch) {
+    if (ch <= 0x1f || ch >= 0x7f) {
+        return false;
+    }
+    for (const char* p = MINIOS_PROC_LINUX_PRCTL_VMA_INVALID_CHARS; *p; ++p) {
+        if (*p == ch) {
+            return false;
+        }
+    }
+    return true;
+}
+
+i64 prctl_set_vma_call(sched::Task& task, u64 option, u64 address, u64 length_in, u64 name_address) {
+    if (option != MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!task.mm) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (address % mm::MINIOS_MM_PAGE_SIZE_BYTES != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto page = static_cast<u64>(mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    if (length_in > UINT64_MAX - (page - 1)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto length = (length_in + page - 1) & ~(page - 1);
+    if (length_in && !length) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (address > UINT64_MAX - length) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    char name[MINIOS_PROC_LINUX_PRCTL_VMA_NAME_BYTES]{};
+    const char* name_ptr = nullptr;
+    if (name_address) {
+        bool terminated = false;
+        for (usize i = 0; i <= MINIOS_PROC_LINUX_PRCTL_VMA_NAME_MAX_CHARS; ++i) {
+            char byte = 0;
+            if (!copy_from_user(&byte, name_address + i, 1)) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            if (!byte) {
+                terminated = true;
+                break;
+            }
+            if (i == MINIOS_PROC_LINUX_PRCTL_VMA_NAME_MAX_CHARS) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (!valid_vma_name_char(byte)) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            name[i] = byte;
+        }
+        if (!terminated) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        name_ptr = name;
+    }
+    if (!length) {
+        return 0;
+    }
+    return mm::mm_set_vma_anon_name(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length), name_ptr);
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_VMA) {
+        return prctl_set_vma_call(task, arg2, arg3, arg4, arg5);
     }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

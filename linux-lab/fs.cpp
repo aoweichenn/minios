@@ -91,6 +91,14 @@ lab_riscv_ptrace_branch_target:
 namespace fs_tests {
 namespace {
 constexpr int32_t MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST = 0x41555856;
+constexpr int32_t MINIOS_LAB_FS_PROC_SET_VMA_REQUEST = 0x53564D41;
+constexpr uint64_t MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME = 0;
+constexpr char MINIOS_LAB_FS_PROC_VMA_NAME[] = "minios-map";
+constexpr char MINIOS_LAB_FS_PROC_VMA_TAG[] = "[anon:minios-map]";
+constexpr char MINIOS_LAB_FS_PROC_VMA_BAD_NAME[] = "bad[name]";
+bool running_minios();
+constexpr size_t MINIOS_LAB_FS_PROC_VMA_MAX_NAME = 80;
+constexpr size_t MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES = 4096;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_LD_IMM = 0x00;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_LDX_IMM = 0x01;
 constexpr uint16_t MINIOS_LAB_FS_SECCOMP_ST = 0x02;
@@ -2704,6 +2712,17 @@ bool directory_has_entry(const char* path, const char* wanted) {
     return false;
 }
 
+bool maps_line_contains(const char* maps, const char* prefix, const char* needle) {
+    const auto* const line = strstr(maps, prefix);
+    if (!line) {
+        return false;
+    }
+    const auto* const end = strchr(line, '\n');
+    const auto length = end ? static_cast<size_t>(end - line) : strlen(line);
+    const auto* const found = strstr(line, needle);
+    return found && found < line + length;
+}
+
 int32_t procinfo_dynamic_files(uint32_t own_pid) {
     constexpr char MINIOS_LAB_FS_PROC_TARGET[] = "/tmp/abi/procinfo-fd-target";
     constexpr uintptr_t MINIOS_LAB_FS_PROC_MAP_ADDRESS = 0x30000000ULL;
@@ -2856,6 +2875,77 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     if (!strstr(maps, "30000000-30002000 r--p")) {
         munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
         return 64;
+    }
+    auto vma_name_supported = true;
+    if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+              reinterpret_cast<unsigned long>(mapped), MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES,
+              MINIOS_LAB_FS_PROC_VMA_NAME) != 0) {
+        if (!running_minios() && errno == EINVAL) {
+            vma_name_supported = false;
+        } else {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 130;
+        }
+    }
+    if (vma_name_supported) {
+        if (!read_status_text(maps_path, maps, sizeof(maps), maps_length)) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 131;
+        }
+        if (!maps_line_contains(maps, "30000000-30001000", MINIOS_LAB_FS_PROC_VMA_TAG)) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 132;
+        }
+        if (maps_line_contains(maps, "30001000-30002000", MINIOS_LAB_FS_PROC_VMA_TAG)) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 133;
+        }
+        errno = 0;
+        if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+                  reinterpret_cast<unsigned long>(mapped) + 1, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES,
+                  MINIOS_LAB_FS_PROC_VMA_NAME) != -1 ||
+            errno != EINVAL) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 134;
+        }
+        errno = 0;
+        if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+                  reinterpret_cast<unsigned long>(mapped), MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES,
+                  MINIOS_LAB_FS_PROC_VMA_BAD_NAME) != -1 ||
+            errno != EINVAL) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 135;
+        }
+        char long_name[MINIOS_LAB_FS_PROC_VMA_MAX_NAME + 1]{};
+        memset(long_name, 'x', MINIOS_LAB_FS_PROC_VMA_MAX_NAME);
+        errno = 0;
+        if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+                  reinterpret_cast<unsigned long>(mapped), MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, long_name) != -1 ||
+            errno != EINVAL) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 136;
+        }
+        errno = 0;
+        if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+                  reinterpret_cast<unsigned long>(mapped), MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES,
+                  reinterpret_cast<const char*>(1)) != -1 ||
+            errno != EFAULT) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 137;
+        }
+        if (prctl(MINIOS_LAB_FS_PROC_SET_VMA_REQUEST, MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME,
+                  reinterpret_cast<unsigned long>(mapped), MINIOS_LAB_FS_PROC_MAP_BYTES, nullptr) != 0) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 138;
+        }
+        if (!read_status_text(maps_path, maps, sizeof(maps), maps_length)) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 139;
+        }
+        if (strstr(maps, MINIOS_LAB_FS_PROC_VMA_TAG) != nullptr) {
+            munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
+            return 140;
+        }
     }
     munmap(mapped, MINIOS_LAB_FS_PROC_MAP_BYTES);
     struct rlimit nofile{};

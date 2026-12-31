@@ -191,6 +191,9 @@ lib::Atomic<u64> g_ipsec_ah_replay{0};
 lib::Atomic<u64> g_ipsec_esp_replay{0};
 lib::Atomic<u64> g_ipsec_policy_drop{0};
 lib::Atomic<u32> g_ipsec_spi_cursor{MINIOS_NET_IPSEC_SPI_CURSOR_START};
+bool g_ipsec_default_block_in = false;
+bool g_ipsec_default_block_fwd = false;
+bool g_ipsec_default_block_out = false;
 
 struct PendingExpire {
     bool valid = false;
@@ -1432,11 +1435,20 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
     {
         sync::IrqLockGuard guard(g_ipsec_lock);
         if (!any_policy_locked(family)) {
-            found = lookup_outbound_locked(family, dst, 0, sa, sequence);
+            if (g_ipsec_default_block_out) {
+                record_policy_drop();
+                drop = true;
+            } else {
+                found = lookup_outbound_locked(family, dst, 0, sa, sequence);
+            }
         } else {
             auto* const matched = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst,
                                                               upper_protocol, source_port, destination_port);
-            if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
+            bool blocked = matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
+            if (!matched && g_ipsec_default_block_out) {
+                blocked = true;
+            }
+            if (blocked) {
                 record_policy_drop();
                 drop = true;
             } else if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
@@ -1743,11 +1755,19 @@ bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_prot
     extract_ports(upper_header, upper_length, upper_protocol, source_port, destination_port);
     sync::IrqLockGuard guard(g_ipsec_lock);
     if (!any_policy_locked(family)) {
+        if (g_ipsec_default_block_in) {
+            record_policy_drop();
+            return false;
+        }
         return true;
     }
     const auto* const policy = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
                                                            upper_protocol, source_port, destination_port);
     if (!policy) {
+        if (g_ipsec_default_block_in) {
+            record_policy_drop();
+            return false;
+        }
         return true;
     }
     if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
@@ -1811,6 +1831,23 @@ void ipsec_reset_all() {
     for (auto& pending : g_pending_aevents) {
         pending = {};
     }
+    g_ipsec_default_block_in = false;
+    g_ipsec_default_block_fwd = false;
+    g_ipsec_default_block_out = false;
+}
+
+void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    g_ipsec_default_block_in = block_in;
+    g_ipsec_default_block_fwd = block_fwd;
+    g_ipsec_default_block_out = block_out;
+}
+
+void ipsec_get_default_policy(bool& block_in, bool& block_fwd, bool& block_out) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    block_in = g_ipsec_default_block_in;
+    block_fwd = g_ipsec_default_block_fwd;
+    block_out = g_ipsec_default_block_out;
 }
 
 usize ipsec_sa_count() {

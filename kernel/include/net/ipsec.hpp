@@ -142,6 +142,8 @@ struct IpsecMigrateRequest {
     u8 new_destination[16]{};
 };
 [[nodiscard]] i64 ipsec_migrate(const IpsecMigrateRequest& request);
+void ipsec_set_default_policy(bool block_in, bool block_fwd, bool block_out);
+void ipsec_get_default_policy(bool& block_in, bool& block_fwd, bool& block_out);
 [[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 family, u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);

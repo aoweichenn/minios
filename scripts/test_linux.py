@@ -235,6 +235,7 @@ def main():
                         "-o", build / f"{source}.o"], check=True)
     subprocess.run([compiler / "ld.lld", "-static", "-o", build / "linux_musl.elf", lib / "crt1.o",
                     lib / "crti.o", *(build / f"{source}.o" for source in sources), lib / "libc.a", lib / "crtn.o"], check=True)
+    subprocess.run([compiler / "llvm-strip", "--strip-all", build / "linux_musl.elf"], check=True)
     engine_flags = [compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                     "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", "-O2", "--sysroot", str(root),
                     "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I."]

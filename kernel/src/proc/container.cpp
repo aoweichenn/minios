@@ -2115,7 +2115,7 @@ i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool thr
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
-    if (!pid || !is_valid_cgroup_move_target(target)) {
+    if (!is_valid_cgroup_move_target(target)) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
     }
     {
@@ -2131,7 +2131,13 @@ i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool thr
         }
     }
     CgroupMoveSearch search{&caller, pid, nullptr, nullptr};
-    sched::for_each_task(find_cgroup_move_task, &search);
+    if (pid == 0) {
+        auto* const caller_task = const_cast<sched::Task*>(&caller);
+        search.anchor = threads_only ? caller_task : &caller_task->group_leader();
+        search.process = search.anchor->process;
+    } else {
+        sched::for_each_task(find_cgroup_move_task, &search);
+    }
     if (!search.anchor) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
     }

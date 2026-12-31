@@ -12973,6 +12973,12 @@ constexpr char MINIOS_LAB_FS_CGROUP_NS_INNER[] = "/tmp/abi/cgroup-ns-mount/inner
 constexpr char MINIOS_LAB_FS_CGROUP_NS_INNER_PROCS[] = "/tmp/abi/cgroup-ns-mount/inner/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_OUTSIDE[] = "/tmp/abi/cgroup-ns-mount/outside";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_GROUP_A[] = "/tmp/abi/cgroup-ns-mount/groupA";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_A[] = "/tmp/abi/cgroup-mount/ns-migrate-a";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_A_PROCS[] = "/tmp/abi/cgroup-mount/ns-migrate-a/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_B[] = "/tmp/abi/cgroup-mount/ns-migrate-b";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_B_PROCS[] = "/tmp/abi/cgroup-mount/ns-migrate-b/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_C[] = "/tmp/abi/cgroup-mount/ns-migrate-c";
+constexpr char MINIOS_LAB_FS_CGROUP_NS_MIGRATE_C_PROCS[] = "/tmp/abi/cgroup-mount/ns-migrate-c/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT[] = "/tmp/abi/cgroup-mount/thread-root";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_TYPE[] = "/tmp/abi/cgroup-mount/thread-root/cgroup.type";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS[] = "/tmp/abi/cgroup-mount/thread-root/cgroup.procs";
@@ -20541,6 +20547,166 @@ void* lab_cgroup_thread_worker(void*) {
     return nullptr;
 }
 
+volatile int32_t g_lab_cgroup_ns_worker_go = 0;
+volatile int32_t g_lab_cgroup_ns_worker_done = 0;
+volatile int32_t g_lab_cgroup_ns_worker_ok = 0;
+
+void* lab_cgroup_ns_migration_worker(void*) {
+    while (!__atomic_load_n(&g_lab_cgroup_ns_worker_go, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    __atomic_store_n(&g_lab_cgroup_ns_worker_ok, cgroup_path_is_group("ns-migrate-b") ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lab_cgroup_ns_worker_done, 1, __ATOMIC_RELEASE);
+    return nullptr;
+}
+
+int32_t lab_cgroup_ns_migration_child(int ready_fd, int go_fd) {
+    if (getpid() != 1) {
+        return 1;
+    }
+    const char ready = 'R';
+    if (write(ready_fd, &ready, 1) != 1) {
+        return 2;
+    }
+    char command = 0;
+    if (read(go_fd, &command, 1) != 1 || command != 'A') {
+        return 3;
+    }
+    if (!cgroup_path_is_group("ns-migrate-a")) {
+        return 4;
+    }
+    __atomic_store_n(&g_lab_cgroup_ns_worker_go, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lab_cgroup_ns_worker_done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lab_cgroup_ns_worker_ok, 0, __ATOMIC_RELEASE);
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_cgroup_ns_migration_worker, nullptr) != 0) {
+        return 5;
+    }
+    const char first_ready = 'A';
+    if (write(ready_fd, &first_ready, 1) != 1) {
+        (void)pthread_join(worker, nullptr);
+        return 6;
+    }
+    if (read(go_fd, &command, 1) != 1 || command != 'B') {
+        (void)pthread_join(worker, nullptr);
+        return 7;
+    }
+    if (!cgroup_path_is_group("ns-migrate-b")) {
+        (void)pthread_join(worker, nullptr);
+        return 8;
+    }
+    __atomic_store_n(&g_lab_cgroup_ns_worker_go, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_lab_cgroup_ns_worker_done, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    const auto worker_ok = __atomic_load_n(&g_lab_cgroup_ns_worker_ok, __ATOMIC_ACQUIRE);
+    if (pthread_join(worker, nullptr) != 0) {
+        return 9;
+    }
+    if (!worker_ok) {
+        return 10;
+    }
+    char zero_buffer[] = "0\n";
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_C_PROCS, zero_buffer)) {
+        return 11;
+    }
+    if (!cgroup_path_is_group("ns-migrate-c")) {
+        return 12;
+    }
+    const char done = 'C';
+    if (write(ready_fd, &done, 1) != 1) {
+        return 13;
+    }
+    return 0;
+}
+
+int32_t run_cgroup_pid_namespace_migration() {
+    if (mkdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_A, 0755) != 0) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_B, 0755) != 0) {
+        return 2;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_C, 0755) != 0) {
+        return 2;
+    }
+    int ready[2]{};
+    int go[2]{};
+    if (pipe(ready) != 0 || pipe(go) != 0) {
+        return 3;
+    }
+    const auto cloned = syscall(
+        SYS_clone, static_cast<long>(MINIOS_LAB_FS_USERNS_NEWPID_FLAG | MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG), 0, 0, 0, 0);
+    if (cloned < 0) {
+        close(ready[0]);
+        close(ready[1]);
+        close(go[0]);
+        close(go[1]);
+        return 4;
+    }
+    if (!cloned) {
+        close(ready[0]);
+        close(go[1]);
+        _exit(lab_cgroup_ns_migration_child(ready[1], go[0]));
+    }
+    close(ready[1]);
+    close(go[0]);
+    char byte = 0;
+    int32_t result = 0;
+    if (read(ready[0], &byte, 1) != 1 || byte != 'R') {
+        result = 5;
+    }
+    if (!result && !write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_A_PROCS, static_cast<uint32_t>(cloned))) {
+        result = 6;
+    }
+    if (!result) {
+        const char command = 'A';
+        if (write(go[1], &command, 1) != 1) {
+            result = 7;
+        }
+    }
+    if (!result && read(ready[0], &byte, 1) != 1) {
+        result = 8;
+    }
+    if (!result && byte != 'A') {
+        result = 8;
+    }
+    if (!result) {
+        if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_B_PROCS, static_cast<uint32_t>(cloned))) {
+            result = 9;
+        }
+    }
+    if (!result) {
+        const char command = 'B';
+        if (write(go[1], &command, 1) != 1) {
+            result = 10;
+        }
+    }
+    if (!result && read(ready[0], &byte, 1) != 1) {
+        result = 11;
+    }
+    if (!result && byte != 'C') {
+        result = 12;
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(cloned), &status, 0);
+    close(ready[0]);
+    close(go[1]);
+    if (!result && reaped != static_cast<pid_t>(cloned)) {
+        result = 13;
+    }
+    if (!result && !WIFEXITED(status)) {
+        result = 14;
+    }
+    if (!result && WEXITSTATUS(status) != 0) {
+        result = 14;
+    }
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_A);
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_B);
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_NS_MIGRATE_C);
+    return result;
+}
+
 int32_t run_cgroup_threaded_mode() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_TYPE)) {
         return 1;
@@ -20708,7 +20874,27 @@ int32_t run_cgroup_threaded_mode() {
         (void)pthread_join(worker, nullptr);
         return 24;
     }
-    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, static_cast<uint32_t>(getpid()))) {
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, "0\n")) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, "0\n")) {
         __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
         (void)pthread_join(worker, nullptr);
         return 25;
@@ -21572,6 +21758,11 @@ int32_t cgroup_mount_child() {
     if (rmdir(MINIOS_LAB_FS_CGROUP_GROUP_A) != 0) {
         close(root_ns_fd);
         return 44;
+    }
+    const auto ns_migration_result = run_cgroup_pid_namespace_migration();
+    if (ns_migration_result != 0) {
+        close(root_ns_fd);
+        return 145 + ns_migration_result;
     }
     const auto threaded_result = run_cgroup_threaded_mode();
     if (threaded_result != 0) {

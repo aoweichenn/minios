@@ -1266,7 +1266,7 @@ bool parse_cgroup_pid(const char* text, usize length, u32& out) {
     if (!parse_cgroup_u64(text, length, position, value)) {
         return false;
     }
-    if (value == 0 || value > UINT32_MAX) {
+    if (value > UINT32_MAX) {
         return false;
     }
     skip_cgroup_space(text, length, position);

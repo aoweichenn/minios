@@ -16,7 +16,9 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
+#include <sched/task.hpp>
 #include <tests/memory.hpp>
 
 namespace tests {
@@ -177,6 +179,76 @@ void check_swap_io() {
         vs_after.swap_outs - vs_before.swap_outs, vs_after.swap_ins - vs_before.swap_ins, vs_mid.zswap_stored_bytes);
 }
 
+__attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& space) {
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_BELOW_LIMIT = 0;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_SMALL = 2;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_BATCH = 177;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_OVERAGE = 100;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_CLAMP = 200;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_ARMED = 177;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_USAGE_PAGES = 7;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_LIMIT_PAGES = 6;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_BATCH_PAGES = 64;
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_HIGH_CLAMP_CHARGED = 128;
+    KASSERT(proc::container::swap_high_delay_ticks(6, 6, 1) == MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_BELOW_LIMIT,
+            "swap: equal high produced throttle delay");
+    KASSERT(proc::container::swap_high_delay_ticks(7, 6, 1) == MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_SMALL,
+            "swap: small overage delay mismatch");
+    KASSERT(proc::container::swap_high_delay_ticks(7, 6, MINIOS_TESTS_RECLAIM_SWAP_HIGH_BATCH_PAGES) ==
+                MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_BATCH,
+            "swap: batch overage delay mismatch");
+    KASSERT(proc::container::swap_high_delay_ticks(2, 1, 1) == MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_OVERAGE,
+            "swap: overage delay mismatch");
+    KASSERT(proc::container::swap_high_delay_ticks(2, 1, MINIOS_TESTS_RECLAIM_SWAP_HIGH_CLAMP_CHARGED) ==
+                MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_CLAMP,
+            "swap: throttle delay not clamped");
+    auto* const task = new sched::Task();
+    auto* const process = new sched::Process();
+    KASSERT(task && process, "swap: throttle fixture");
+    task->process = process;
+    auto* const high_group = new proc::Cgroup();
+    KASSERT(high_group, "swap: throttle group fixture");
+    high_group->memory_swap_high_set = true;
+    high_group->memory_swap_high_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_LIMIT_PAGES;
+    high_group->memory_swap_current_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_USAGE_PAGES;
+    task->cgroup = high_group;
+    task->swap_high_over_pages = 1;
+    KASSERT(proc::container::take_swap_high_delay_ticks(*task) == MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_SMALL,
+            "swap: pending overage delay mismatch");
+    KASSERT(task->swap_high_over_pages == 0, "swap: pending overage not consumed");
+    auto* const current_task = sched::current();
+    auto* const saved_process = current_task->process;
+    auto* const saved_cgroup = current_task->cgroup;
+    auto* const saved_mm = current_task->mm;
+    high_group->memory_swap_high_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_LIMIT_PAGES;
+    high_group->memory_swap_current_pages = 0;
+    high_group->memory_swap_peak_pages = 0;
+    high_group->memory_swap_peak_local_pages = 0;
+    high_group->memory_swap_high_events = 0;
+    high_group->memory_swap_max_set = false;
+    {
+        arch::IrqGuard guard;
+        current_task->process = process;
+        current_task->cgroup = high_group;
+        current_task->mm = &space;
+        current_task->swap_high_over_pages = 0;
+        const auto charged = high_group->try_charge_swap(MINIOS_TESTS_RECLAIM_SWAP_HIGH_USAGE_PAGES);
+        KASSERT(charged, "swap: high throttle charge failed");
+        KASSERT(current_task->swap_high_over_pages == MINIOS_TESTS_RECLAIM_SWAP_HIGH_BATCH_PAGES,
+                "swap: high throttle pending batch not armed");
+        KASSERT(proc::container::take_swap_high_delay_ticks(*current_task) ==
+                    MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_ARMED,
+                "swap: armed overage delay mismatch");
+        current_task->process = saved_process;
+        current_task->cgroup = saved_cgroup;
+        current_task->mm = saved_mm;
+        current_task->swap_high_over_pages = 0;
+    }
+    delete process;
+    delete task;
+    delete high_group;
+}
+
 void check_cgroup_swap_limit() {
     constexpr char MINIOS_TESTS_RECLAIM_SWAP_GROUP_NAME[] = "swap-limit";
     constexpr u8 MINIOS_TESTS_RECLAIM_SWAP_PATTERN = 0xA5;
@@ -227,6 +299,7 @@ void check_cgroup_swap_limit() {
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak lost after swap-in");
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
+    check_cgroup_swap_high_throttle(*space);
     const auto* const restored_ptr = reinterpret_cast<const u8*>(still_resident);
     (void)restored_ptr;
     paddr_t restored_pa = 0;

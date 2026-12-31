@@ -310,5 +310,12 @@ const lib::Atomic<u64>* cgroup_hierarchy_version();
 i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
 void assign_task_cgroup(sched::Task& task, Cgroup* target);
 
+// 计算 swap 用量超过 memory.swap.high 时的限流 tick 数（HZ=100，单次最多 2 秒）。
+[[nodiscard]] u64 swap_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);
+// 供返回用户态路径消费当前任务累计的超限计费页数并返回应睡眠 tick 数。
+[[nodiscard]] u64 take_swap_high_delay_ticks(sched::Task& task);
+// 在返回用户态路径按 memory.swap.high 限流可被终止信号打断地睡眠。
+void throttle_swap_high(sched::Task& task);
+
 }  // namespace container
 }  // namespace proc

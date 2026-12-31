@@ -2397,6 +2397,10 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
                 return false;
             }
         }
+        proc::container::throttle_swap_high(task);
+        if (task.io_canceled.load()) {
+            return false;
+        }
         bool have_delivery = false;
         const bool traced_with_frame = task.ptrace_tracer && frame;
         if (traced_with_frame && task.ptrace_pending_stop) {

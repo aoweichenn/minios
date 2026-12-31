@@ -3863,6 +3863,9 @@ constexpr char MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY[] = "userxattr";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_VERITY_KEY[] = "verity";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_INDEX_KEY[] = "index";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_NFS_EXPORT_KEY[] = "nfs_export";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_UUID_KEY[] = "uuid";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_XINO_KEY[] = "xino";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY[] = "volatile";
 
 FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     using enum FileError;
@@ -4003,11 +4006,18 @@ struct OverlayMountOptions {
     bool index_explicit = false;
     bool nfs_export = false;
     bool nfs_export_explicit = false;
+    bool mount_volatile = false;
     bool redirect_explicit = false;
     bool verity_explicit = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
     OverlayVerityMode verity = OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF;
+    OverlayUuidMode uuid = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_AUTO;
+    OverlayXinoMode xino = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_AUTO;
 };
+
+bool overlay_workdir_entry_allowed(const OverlayMountOptions& options, const char* name) {
+    return options.index && strcmp(name, "index") == 0;
+}
 
 bool overlay_bool_value(const char* value, usize length, bool& enabled) {
     if (length == 2 && strncmp(value, "on", length) == 0) {
@@ -4078,6 +4088,42 @@ bool overlay_verity_value(const char* value, usize length, OverlayVerityMode& mo
     }
     if (length == 7 && strncmp(value, "require", length) == 0) {
         mode = OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_REQUIRE;
+        return true;
+    }
+    return false;
+}
+
+bool overlay_uuid_value(const char* value, usize length, OverlayUuidMode& mode) {
+    if (length == 3 && strncmp(value, "off", length) == 0) {
+        mode = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_OFF;
+        return true;
+    }
+    if (length == 4 && strncmp(value, "null", length) == 0) {
+        mode = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_NULL;
+        return true;
+    }
+    if (length == 4 && strncmp(value, "auto", length) == 0) {
+        mode = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_AUTO;
+        return true;
+    }
+    if (length == 2 && strncmp(value, "on", length) == 0) {
+        mode = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_ON;
+        return true;
+    }
+    return false;
+}
+
+bool overlay_xino_value(const char* value, usize length, OverlayXinoMode& mode) {
+    if (length == 3 && strncmp(value, "off", length) == 0) {
+        mode = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_OFF;
+        return true;
+    }
+    if (length == 4 && strncmp(value, "auto", length) == 0) {
+        mode = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_AUTO;
+        return true;
+    }
+    if (length == 2 && strncmp(value, "on", length) == 0) {
+        mode = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_ON;
         return true;
     }
     return false;
@@ -4165,6 +4211,9 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     bool have_metacopy = false;
     bool have_index = false;
     bool have_nfs_export = false;
+    bool have_mount_volatile = false;
+    bool have_uuid = false;
+    bool have_xino = false;
     bool have_redirect = false;
     bool have_verity = false;
     const char* cursor = data;
@@ -4229,6 +4278,28 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.verity_explicit = true;
             have_verity = true;
+        } else if (equals == end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY)) {
+            if (have_mount_volatile) {
+                return false;
+            }
+            options.mount_volatile = true;
+            have_mount_volatile = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_UUID_KEY)) {
+            if (have_uuid) {
+                return false;
+            }
+            if (!overlay_uuid_value(equals + 1, static_cast<usize>(end - equals - 1), options.uuid)) {
+                return false;
+            }
+            have_uuid = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_XINO_KEY)) {
+            if (have_xino) {
+                return false;
+            }
+            if (!overlay_xino_value(equals + 1, static_cast<usize>(end - equals - 1), options.xino)) {
+                return false;
+            }
+            have_xino = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY)) {
             if (have_lower) {
                 return false;
@@ -4707,7 +4778,10 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
         if (!count) {
             break;
         }
-        if (!options->index || strcmp(work_entry.name, "index") != 0) {
+        if (strcmp(work_entry.name, "work") == 0) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (!overlay_workdir_entry_allowed(*options, work_entry.name)) {
             workdir_available = false;
             break;
         }
@@ -4725,6 +4799,9 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     create_options.nfs_export = options->nfs_export;
     create_options.redirect = options->redirect;
     create_options.verity = options->verity;
+    create_options.uuid = options->uuid;
+    create_options.xino = options->xino;
+    create_options.mount_volatile = options->mount_volatile;
     create_options.data_lower_start = options->data_lower_start;
     auto* const sb =
         create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options, work.data());

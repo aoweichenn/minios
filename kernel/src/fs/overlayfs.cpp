@@ -22,11 +22,20 @@ constexpr char MINIOS_FS_OVERLAY_ORIGIN_TRUSTED_XATTR[] = "trusted.overlay.origi
 constexpr char MINIOS_FS_OVERLAY_UPPER_USER_XATTR[] = "user.overlay.upper";
 constexpr char MINIOS_FS_OVERLAY_UPPER_TRUSTED_XATTR[] = "trusted.overlay.upper";
 constexpr char MINIOS_FS_OVERLAY_INDEX_DIR_NAME[] = "index";
+constexpr char MINIOS_FS_OVERLAY_UUID_USER_XATTR[] = "user.overlay.uuid";
+constexpr char MINIOS_FS_OVERLAY_UUID_TRUSTED_XATTR[] = "trusted.overlay.uuid";
+constexpr char MINIOS_FS_OVERLAY_VOLATILE_MARKER_REL[] = "work/incompat/volatile/dirty";
 constexpr char MINIOS_FS_OVERLAY_HEX_DIGITS[] = "0123456789abcdef";
 constexpr u8 MINIOS_FS_OVERLAY_HANDLE_VERSION = 0;
 constexpr u8 MINIOS_FS_OVERLAY_HANDLE_MAGIC = 0xfb;
 constexpr u8 MINIOS_FS_OVERLAY_HANDLE_UPPER_FLAG = 1U << 2;
-constexpr usize MINIOS_FS_OVERLAY_HANDLE_BYTES = 16;
+constexpr usize MINIOS_FS_OVERLAY_UUID_BYTES = 16;
+constexpr usize MINIOS_FS_OVERLAY_UUID_HALF_BYTES = 8;
+constexpr usize MINIOS_FS_OVERLAY_HANDLE_BYTES = 32;
+constexpr usize MINIOS_FS_OVERLAY_HANDLE_UUID_OFFSET = 8;
+constexpr usize MINIOS_FS_OVERLAY_HANDLE_INODE_OFFSET = 24;
+constexpr usize MINIOS_FS_OVERLAY_XINO_TOTAL_BITS = 64;
+constexpr usize MINIOS_FS_OVERLAY_XINO_EXTRA_BITS = 2;
 constexpr usize MINIOS_FS_OVERLAY_INDEX_NAME_BYTES = MINIOS_FS_OVERLAY_HANDLE_BYTES * 2;
 constexpr u8 MINIOS_FS_OVERLAY_METACOPY_VERSION = 0;
 constexpr u8 MINIOS_FS_OVERLAY_METACOPY_DIGEST_NONE = 0;
@@ -194,6 +203,11 @@ struct OverlayConfig {
     usize normal_lower_count = 0;
     char* lower_roots[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     char* index_root = nullptr;
+    u8 uuid_value[MINIOS_FS_OVERLAY_UUID_BYTES]{};
+    usize lower_fsids[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+    usize fs_count = 1;
+    usize xino_bits = 0;
+    usize xino_shift = 0;
 
     OverlayConfig() = default;
     ~OverlayConfig() {
@@ -215,6 +229,7 @@ struct OverlayNode {
     OverlayConfig* config = nullptr;
     File* backing = nullptr;
     File* data_backing = nullptr;
+    usize source_fsid = 0;
     bool copied = false;
     bool metacopy = false;
     OverlayNode(char* up, char* relative, char* data_relative, char* const* low_paths, usize count,
@@ -303,8 +318,10 @@ void strip_internal_overlay_xattrs(Inode& inode) {
 }
 
 bool probe(const char* path, bool& present);
+bool prepare_parent(char* path);
 
-void encode_overlay_handle(const Inode& inode, bool upper, u8 (&out)[MINIOS_FS_OVERLAY_HANDLE_BYTES]) {
+void encode_overlay_handle(const OverlayConfig& config, const Inode& inode, bool upper,
+                           u8 (&out)[MINIOS_FS_OVERLAY_HANDLE_BYTES]) {
     out[0] = MINIOS_FS_OVERLAY_HANDLE_VERSION;
     out[1] = MINIOS_FS_OVERLAY_HANDLE_MAGIC;
     out[2] = upper ? MINIOS_FS_OVERLAY_HANDLE_UPPER_FLAG : 0;
@@ -313,8 +330,9 @@ void encode_overlay_handle(const Inode& inode, bool upper, u8 (&out)[MINIOS_FS_O
     out[5] = 0;
     out[6] = 0;
     out[7] = 0;
-    for (usize i = 0; i < 8; ++i) {
-        out[8 + i] = static_cast<u8>(inode.ino >> (i * 8));
+    memcpy(out + MINIOS_FS_OVERLAY_HANDLE_UUID_OFFSET, config.uuid_value, MINIOS_FS_OVERLAY_UUID_BYTES);
+    for (usize i = 0; i < MINIOS_FS_OVERLAY_UUID_HALF_BYTES; ++i) {
+        out[MINIOS_FS_OVERLAY_HANDLE_INODE_OFFSET + i] = static_cast<u8>(inode.ino >> (i * 8));
     }
 }
 
@@ -365,7 +383,7 @@ bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode
         return true;
     }
     u8 lower_handle[MINIOS_FS_OVERLAY_HANDLE_BYTES]{};
-    encode_overlay_handle(lower, false, lower_handle);
+    encode_overlay_handle(*node.config, lower, false, lower_handle);
     if (!match_or_set_handle_xattr(*node.config, upper, MINIOS_FS_OVERLAY_ORIGIN_USER_XATTR,
                                    MINIOS_FS_OVERLAY_ORIGIN_TRUSTED_XATTR, lower_handle)) {
         return false;
@@ -394,7 +412,7 @@ bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode
             return false;
         }
         u8 upper_handle[MINIOS_FS_OVERLAY_HANDLE_BYTES]{};
-        encode_overlay_handle(upper, true, upper_handle);
+        encode_overlay_handle(*node.config, upper, true, upper_handle);
         if (!set_config_xattr(*node.config, *index_dir, MINIOS_FS_OVERLAY_UPPER_USER_XATTR,
                               MINIOS_FS_OVERLAY_UPPER_TRUSTED_XATTR, upper_handle, sizeof(upper_handle))) {
             (void)unlink(index_path.get());
@@ -403,6 +421,71 @@ bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode
         return true;
     }
     return create_link(node.upper.get(), index_path.get(), false) == FileError::MINIOS_FS_ERROR_NONE_CODE;
+}
+
+bool setup_overlay_uuid_mount(OverlayConfig& config, Inode& upper_root) {
+    if (config.options.uuid == OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_OFF ||
+        config.options.uuid == OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_NULL) {
+        return true;
+    }
+    u8 existing[MINIOS_FS_OVERLAY_UUID_BYTES]{};
+    const auto length = get_config_xattr(config, upper_root, MINIOS_FS_OVERLAY_UUID_USER_XATTR,
+                                         MINIOS_FS_OVERLAY_UUID_TRUSTED_XATTR, existing, sizeof(existing));
+    if (length == static_cast<i64>(MINIOS_FS_OVERLAY_UUID_BYTES)) {
+        memcpy(config.uuid_value, existing, sizeof(config.uuid_value));
+        return true;
+    }
+    if (length >= 0 || length != static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_DATA_CODE)) {
+        config.options.uuid = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_NULL;
+        return true;
+    }
+    u64 stamp = current_time_ns();
+    u64 identity = upper_root.ino;
+    for (usize i = 0; i < MINIOS_FS_OVERLAY_UUID_HALF_BYTES; ++i) {
+        config.uuid_value[i] = static_cast<u8>(stamp >> (i * 8));
+        config.uuid_value[MINIOS_FS_OVERLAY_UUID_HALF_BYTES + i] = static_cast<u8>(identity >> (i * 8));
+    }
+    if (!set_config_xattr(config, upper_root, MINIOS_FS_OVERLAY_UUID_USER_XATTR, MINIOS_FS_OVERLAY_UUID_TRUSTED_XATTR,
+                          config.uuid_value, sizeof(config.uuid_value))) {
+        memset(config.uuid_value, 0, sizeof(config.uuid_value));
+        config.options.uuid = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_NULL;
+    }
+    return true;
+}
+
+bool setup_overlay_volatile_mount(const OverlayConfig& config, const char* work_path) {
+    if (!config.options.mount_volatile) {
+        return true;
+    }
+    if (!work_path) {
+        return false;
+    }
+    Path marker_path(append_path(work_path, MINIOS_FS_OVERLAY_VOLATILE_MARKER_REL));
+    if (!marker_path) {
+        return false;
+    }
+    bool exists = false;
+    if (!probe(marker_path.get(), exists)) {
+        return false;
+    }
+    if (exists) {
+        return true;
+    }
+    if (!prepare_parent(marker_path.get())) {
+        return false;
+    }
+    Handle marker(open(marker_path.get(), MINIOS_FS_OVERLAY_CREATE_FLAGS));
+    return marker.get() != nullptr;
+}
+
+u64 map_overlay_inode(const OverlayConfig* config, u64 ino, usize fsid) {
+    if (!config || !config->xino_bits) {
+        return ino;
+    }
+    if ((ino >> config->xino_shift) != 0) {
+        return ino;
+    }
+    return ino | (static_cast<u64>(fsid) << (config->xino_shift + 1));
 }
 
 bool setup_overlay_index_mount(OverlayConfig& config, Inode& upper_root, const char* lower_path,
@@ -439,7 +522,7 @@ bool setup_overlay_index_mount(OverlayConfig& config, Inode& upper_root, const c
     memcpy(root_copy, index_root.get(), bytes);
     config.index_root = root_copy;
     u8 upper_handle[MINIOS_FS_OVERLAY_HANDLE_BYTES]{};
-    encode_overlay_handle(upper_root, true, upper_handle);
+    encode_overlay_handle(config, upper_root, true, upper_handle);
     if (!match_or_set_handle_xattr(config, *index_dir, MINIOS_FS_OVERLAY_UPPER_USER_XATTR,
                                    MINIOS_FS_OVERLAY_UPPER_TRUSTED_XATTR, upper_handle)) {
         return false;
@@ -449,7 +532,7 @@ bool setup_overlay_index_mount(OverlayConfig& config, Inode& upper_root, const c
         return false;
     }
     u8 lower_handle[MINIOS_FS_OVERLAY_HANDLE_BYTES]{};
-    encode_overlay_handle(*lower_root, false, lower_handle);
+    encode_overlay_handle(config, *lower_root, false, lower_handle);
     return match_or_set_handle_xattr(config, upper_root, MINIOS_FS_OVERLAY_ORIGIN_USER_XATTR,
                                      MINIOS_FS_OVERLAY_ORIGIN_TRUSTED_XATTR, lower_handle);
 }
@@ -1084,7 +1167,11 @@ isize ovl_file_write(File* file, const void* buf, usize bytes) {
 
 bool ovl_sync(Inode* inode, u64& cursor) {
     sync::IrqLockGuard guard(inode->io_lock);
-    const auto* const backing = node_of(inode).backing;
+    auto& node = node_of(inode);
+    if (node.config && node.config->options.mount_volatile) {
+        return true;
+    }
+    const auto* const backing = node.backing;
     if (!backing || !backing->fops) {
         return false;
     }
@@ -1435,6 +1522,8 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         const bool parent_opaque = directory_opaque(parent);
         FileError error = FileError::MINIOS_FS_ERROR_MISSING_CODE;
         const char* path = nullptr;
+        usize matched_lower = 0;
+        bool has_matched_lower = false;
         auto mode = MINIOS_FS_OPEN_RDONLY_MODE;
         if (node->copied) {
             path = node->upper.get();
@@ -1450,8 +1539,13 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
                     continue;
                 }
                 path = node->lowers[i];
+                matched_lower = i;
+                has_matched_lower = true;
                 break;
             }
+        }
+        if (has_matched_lower && node->config) {
+            node->source_fsid = node->config->lower_fsids[matched_lower];
         }
         if (path) {
             node->backing = open_checked(path, mode, error);
@@ -1596,7 +1690,7 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
             return {.failed = true};
         }
     }
-    inode->ino = node->backing->inode->ino;
+    inode->ino = map_overlay_inode(node->config, node->backing->inode->ino, node->source_fsid);
     inode->size = node->metacopy && node->data_backing ? node->data_backing->inode->size : node->backing->inode->size;
     adopt_backing_metadata(*inode, *node->backing->inode);
     if (!copy_inode_xattrs(*node->backing->inode, *inode)) {
@@ -2062,6 +2156,37 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         return nullptr;
     }
     config->options = options;
+    usize next_fsid = 1;
+    bool same_fs = true;
+    for (usize i = 0; i < lower_count; ++i) {
+        bool found = false;
+        if (sb->lower_layers[i] == sb->upper) {
+            config->lower_fsids[i] = 0;
+            found = true;
+        }
+        for (usize j = 0; j < i && !found; ++j) {
+            if (sb->lower_layers[i] == sb->lower_layers[j]) {
+                config->lower_fsids[i] = config->lower_fsids[j];
+                found = true;
+            }
+        }
+        if (!found) {
+            config->lower_fsids[i] = next_fsid;
+            ++next_fsid;
+            same_fs = false;
+        }
+    }
+    config->fs_count = next_fsid;
+    if (!same_fs && options.xino != OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_OFF) {
+        usize span = config->fs_count - 1;
+        usize bits = 0;
+        while (span > 1) {
+            span >>= 1;
+            ++bits;
+        }
+        config->xino_bits = bits + MINIOS_FS_OVERLAY_XINO_EXTRA_BITS;
+        config->xino_shift = MINIOS_FS_OVERLAY_XINO_TOTAL_BITS - config->xino_bits;
+    }
     const auto normal_lower_count = options.data_lower_start < lower_count ? options.data_lower_start : lower_count;
     if (!normal_lower_count) {
         free_lower_paths(lower_copies, lower_count);
@@ -2110,6 +2235,14 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         return nullptr;
     }
     strip_internal_overlay_xattrs(*inode);
+    if (!setup_overlay_uuid_mount(*config, *upper)) {
+        destroy_overlay(inode);
+        return nullptr;
+    }
+    if (!setup_overlay_volatile_mount(*config, work_path)) {
+        destroy_overlay(inode);
+        return nullptr;
+    }
     if (!setup_overlay_index_mount(*config, *upper, lower_paths[0], work_path)) {
         destroy_overlay(inode);
         return nullptr;

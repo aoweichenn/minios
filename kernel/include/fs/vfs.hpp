@@ -246,13 +246,27 @@ enum class OverlayVerityMode : u8 {
     MINIOS_FS_OVERLAY_VERITY_ON,
     MINIOS_FS_OVERLAY_VERITY_REQUIRE,
 };
+enum class OverlayUuidMode : u8 {
+    MINIOS_FS_OVERLAY_UUID_OFF,
+    MINIOS_FS_OVERLAY_UUID_NULL,
+    MINIOS_FS_OVERLAY_UUID_AUTO,
+    MINIOS_FS_OVERLAY_UUID_ON,
+};
+enum class OverlayXinoMode : u8 {
+    MINIOS_FS_OVERLAY_XINO_OFF,
+    MINIOS_FS_OVERLAY_XINO_AUTO,
+    MINIOS_FS_OVERLAY_XINO_ON,
+};
 struct OverlayCreateOptions {
     bool userxattr = false;
     bool metacopy = false;
     bool index = false;
     bool nfs_export = false;
+    bool mount_volatile = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
     OverlayVerityMode verity = OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF;
+    OverlayUuidMode uuid = OverlayUuidMode::MINIOS_FS_OVERLAY_UUID_AUTO;
+    OverlayXinoMode xino = OverlayXinoMode::MINIOS_FS_OVERLAY_XINO_AUTO;
     // 第一个 data-only lower 的下标；未启用时为 lower 总数或上限。
     usize data_lower_start = MINIOS_FS_OVERLAY_LOWER_LIMIT;
 };

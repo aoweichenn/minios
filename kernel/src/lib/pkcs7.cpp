@@ -14,6 +14,8 @@ constexpr u8 MINIOS_LIB_PKCS7_TAG_SEQUENCE = 0x30;
 constexpr u8 MINIOS_LIB_PKCS7_TAG_SET = 0x31;
 constexpr u8 MINIOS_LIB_PKCS7_TAG_CONTEXT_0 = 0xa0;
 constexpr u8 MINIOS_LIB_PKCS7_TAG_CONTEXT_1 = 0xa1;
+constexpr u8 MINIOS_LIB_PKCS7_TAG_CONTEXT_2 = 0xa2;
+constexpr u8 MINIOS_LIB_PKCS7_TAG_CONTEXT_3 = 0xa3;
 constexpr u8 MINIOS_LIB_PKCS7_TAG_SET_REPLACEMENT = 0x31;
 constexpr u8 MINIOS_LIB_PKCS7_HIGH_TAG_MASK = 0x1f;
 constexpr u8 MINIOS_LIB_PKCS7_LENGTH_LONG_FLAG = 0x80;
@@ -55,6 +57,11 @@ constexpr u8 MINIOS_LIB_PKCS7_OID_PRIME256V1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 
 constexpr u8 MINIOS_LIB_PKCS7_OID_SECP384R1[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
 constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04};
+constexpr u8 MINIOS_LIB_PKCS7_OID_RSASSA_PSS[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
+constexpr u8 MINIOS_LIB_PKCS7_OID_MGF1[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08};
+constexpr u32 MINIOS_LIB_PKCS7_PSS_DEFAULT_SALT_LENGTH = 20;
+constexpr u32 MINIOS_LIB_PKCS7_PSS_TRAILER_FIELD = 1;
+constexpr u8 MINIOS_LIB_PKCS7_PSS_TRAILER_BYTE = 0xbc;
 constexpr usize MINIOS_LIB_PKCS7_EC_MAX_LIMBS = 12;
 constexpr usize MINIOS_LIB_PKCS7_EC_P256_LIMBS = 8;
 constexpr usize MINIOS_LIB_PKCS7_EC_P384_LIMBS = 12;
@@ -137,6 +144,13 @@ enum class SignatureScheme : u8 {
     MINIOS_LIB_PKCS7_SIGNATURE_NONE = 0,
     MINIOS_LIB_PKCS7_SIGNATURE_RSA = 1,
     MINIOS_LIB_PKCS7_SIGNATURE_ECDSA = 2,
+    MINIOS_LIB_PKCS7_SIGNATURE_RSA_PSS = 3,
+};
+
+enum class PssParamsResult : u8 {
+    MINIOS_LIB_PKCS7_PSS_OK,
+    MINIOS_LIB_PKCS7_PSS_MALFORMED,
+    MINIOS_LIB_PKCS7_PSS_UNSUPPORTED,
 };
 
 struct EcElement {
@@ -889,6 +903,165 @@ RsaVerifyResult rsa_verify_pkcs1_v15(const X509Info& key, const u8* signature, u
     return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK;
 }
 
+u8 rsa_recovered_byte(const u32* limbs, usize limb_count, usize total_bytes, usize index) {
+    if (index >= total_bytes) {
+        return 0;
+    }
+    const auto limb_index = limb_count - 1 - index / sizeof(u32);
+    const auto shift = (sizeof(u32) - 1 - index % sizeof(u32)) * 8;
+    return static_cast<u8>(limbs[limb_index] >> shift);
+}
+
+bool mgf1_chunk(const u8* seed, usize seed_length, HashAlgorithm algorithm, u32 counter, u8* out, usize& out_length) {
+    Sha256Context sha256{};
+    Sha512Context sha512{};
+    hash_init(algorithm, sha256, sha512);
+    hash_update(algorithm, sha256, sha512, seed, seed_length);
+    u8 counter_bytes[4]{};
+    counter_bytes[0] = static_cast<u8>(counter >> 24);
+    counter_bytes[1] = static_cast<u8>(counter >> 16);
+    counter_bytes[2] = static_cast<u8>(counter >> 8);
+    counter_bytes[3] = static_cast<u8>(counter);
+    hash_update(algorithm, sha256, sha512, counter_bytes, sizeof(counter_bytes));
+    HashValue value{};
+    hash_final(algorithm, sha256, sha512, value);
+    if (value.size > MINIOS_LIB_PKCS7_MAX_HASH_BYTES) {
+        return false;
+    }
+    memcpy(out, value.bytes, value.size);
+    out_length = value.size;
+    return true;
+}
+
+__attribute__((noinline)) RsaVerifyResult pss_check_em(const u32* recovered, usize limbs, usize modulus_bits,
+                                                       const HashValue& digest, HashAlgorithm hash_algorithm,
+                                                       u32 salt_length) {
+    const auto hash_length = hash_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256
+                                 ? MINIOS_LIB_PKCS7_HASH_SHA256_BYTES
+                                 : MINIOS_LIB_PKCS7_HASH_SHA512_BYTES;
+    const auto total_bytes = limbs * sizeof(u32);
+    const auto em_length = (modulus_bits + 6) / 8;
+    if (em_length < hash_length + salt_length + 2) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    const auto em_offset = total_bytes - em_length;
+    for (usize i = 0; i < em_offset; ++i) {
+        if (rsa_recovered_byte(recovered, limbs, total_bytes, i) != 0) {
+            return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+        }
+    }
+    if (rsa_recovered_byte(recovered, limbs, total_bytes, total_bytes - 1) != MINIOS_LIB_PKCS7_PSS_TRAILER_BYTE) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+    }
+    const auto db_length = em_length - hash_length - 1;
+    const auto h_offset = em_offset + db_length;
+    u8 h_value[MINIOS_LIB_PKCS7_MAX_HASH_BYTES]{};
+    for (usize i = 0; i < hash_length; ++i) {
+        h_value[i] = rsa_recovered_byte(recovered, limbs, total_bytes, h_offset + i);
+    }
+    const auto unused_bits = 8 * em_length - (modulus_bits - 1);
+    const u8 top_mask = unused_bits == 0 ? static_cast<u8>(0) : static_cast<u8>(0xffU << (8 - unused_bits));
+    const u8 top_clear_mask = static_cast<u8>(~top_mask);
+    const auto first_masked = rsa_recovered_byte(recovered, limbs, total_bytes, em_offset);
+    if ((first_masked & top_mask) != 0) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+    }
+    const auto separator_index = db_length - salt_length - 1;
+    Sha256Context sha256{};
+    Sha512Context sha512{};
+    hash_init(hash_algorithm, sha256, sha512);
+    u8 zeroes[8]{};
+    hash_update(hash_algorithm, sha256, sha512, zeroes, sizeof(zeroes));
+    hash_update(hash_algorithm, sha256, sha512, digest.bytes, digest.size);
+    usize db_index = 0;
+    u32 counter = 0;
+    while (db_index < db_length) {
+        u8 mask[MINIOS_LIB_PKCS7_MAX_HASH_BYTES]{};
+        usize mask_length = 0;
+        if (!mgf1_chunk(h_value, hash_length, hash_algorithm, counter, mask, mask_length) || !mask_length) {
+            return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+        }
+        ++counter;
+        for (usize i = 0; i < mask_length && db_index < db_length; ++i, ++db_index) {
+            auto db =
+                static_cast<u8>(rsa_recovered_byte(recovered, limbs, total_bytes, em_offset + db_index) ^ mask[i]);
+            if (db_index == 0) {
+                db &= top_clear_mask;
+            }
+            if (db_index < separator_index) {
+                if (db != 0) {
+                    return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+                }
+            } else if (db_index == separator_index) {
+                if (db != 1) {
+                    return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+                }
+            } else {
+                hash_update(hash_algorithm, sha256, sha512, &db, 1);
+            }
+        }
+    }
+    HashValue computed{};
+    hash_final(hash_algorithm, sha256, sha512, computed);
+    if (computed.size != hash_length || memcmp(computed.bytes, h_value, hash_length) != 0) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+    }
+    return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK;
+}
+
+RsaVerifyResult rsa_verify_pss(const X509Info& key, const u8* signature, usize signature_length,
+                               const HashValue& digest, HashAlgorithm hash_algorithm, u32 salt_length) {
+    if (!signature || !signature_length) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    if (!digest.size) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    const auto hash_length = hash_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256
+                                 ? MINIOS_LIB_PKCS7_HASH_SHA256_BYTES
+                                 : MINIOS_LIB_PKCS7_HASH_SHA512_BYTES;
+    if (digest.size != hash_length) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    u32 modulus[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    usize limbs = 0;
+    usize modulus_bytes = 0;
+    if (!load_limbs(key.modulus, key.modulus_length, modulus, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, limbs, modulus_bytes)) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    const auto top_limb_bits =
+        static_cast<usize>(MINIOS_LIB_PKCS7_RSA_LIMB_BITS) - static_cast<usize>(__builtin_clz(modulus[limbs - 1]));
+    const auto modulus_bits = (limbs - 1) * MINIOS_LIB_PKCS7_RSA_LIMB_BITS + top_limb_bits;
+    if (modulus_bits < MINIOS_LIB_PKCS7_RSA_MIN_BITS || modulus_bits > MINIOS_LIB_PKCS7_RSA_MAX_BITS) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    if ((modulus[0] & 1U) == 0) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    u64 exponent = 0;
+    if (!load_exponent(key.exponent, key.exponent_length, exponent)) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    if (signature_length > modulus_bytes) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    u32 base[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    usize base_limbs = 0;
+    usize base_bytes = 0;
+    if (!load_limbs(signature, signature_length, base, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, base_limbs, base_bytes)) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH;
+    }
+    if (base_limbs > limbs || limbs_greater_or_equal(base, modulus, limbs)) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    const auto n0inv = compute_n0inv(modulus[0]);
+    u32 recovered[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    if (!montgomery_power(modulus, limbs, n0inv, base, exponent, recovered)) {
+        return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED;
+    }
+    return pss_check_em(recovered, limbs, modulus_bits, digest, hash_algorithm, salt_length);
+}
+
 bool ec_limbs_zero(const u32* value, usize limbs) {
     for (usize i = 0; i < limbs; ++i) {
         if (value[i] != 0) {
@@ -1536,7 +1709,8 @@ Pkcs7Result parse_signed_attributes(HashAlgorithm algorithm, const DerTlv& attrs
                                : Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
 }
 
-bool parse_algorithm_identifier_oid(const DerTlv& alg_tlv, const u8*& oid, usize& oid_length) {
+bool parse_algorithm_identifier_with_params(const DerTlv& alg_tlv, const u8*& oid, usize& oid_length, DerTlv& parameter,
+                                            bool& has_parameter) {
     if (alg_tlv.tag != MINIOS_LIB_PKCS7_TAG_SEQUENCE) {
         return false;
     }
@@ -1545,19 +1719,137 @@ bool parse_algorithm_identifier_oid(const DerTlv& alg_tlv, const u8*& oid, usize
     if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, oid_tlv)) {
         return false;
     }
-    if (!alg.empty()) {
-        if (!cursor_skip_optional_null(alg)) {
-            return false;
-        }
-    }
-    if (!alg.empty()) {
-        return false;
-    }
     oid = oid_tlv.value;
     oid_length = oid_tlv.length;
+    has_parameter = false;
+    if (!alg.empty()) {
+        if (!cursor_read(alg, parameter)) {
+            return false;
+        }
+        has_parameter = true;
+    }
+    return alg.empty();
+}
+
+bool parse_pss_integer(const DerTlv& wrapper, u32& value) {
+    if (wrapper.tag != MINIOS_LIB_PKCS7_TAG_CONTEXT_2 && wrapper.tag != MINIOS_LIB_PKCS7_TAG_CONTEXT_3) {
+        return false;
+    }
+    DerCursor cursor{wrapper.value, wrapper.length, 0};
+    DerTlv integer{};
+    if (!cursor_expect(cursor, MINIOS_LIB_PKCS7_TAG_INTEGER, integer) || !cursor.empty()) {
+        return false;
+    }
+    if (!integer.length || integer.length > sizeof(u32)) {
+        return false;
+    }
+    if ((integer.value[0] & 0x80U) != 0) {
+        return false;
+    }
+    u64 parsed = 0;
+    for (usize i = 0; i < integer.length; ++i) {
+        parsed = (parsed << 8) | integer.value[i];
+    }
+    if (parsed > UINT32_MAX) {
+        return false;
+    }
+    value = static_cast<u32>(parsed);
     return true;
 }
 
+PssParamsResult parse_pss_params(const DerTlv& parameter, HashAlgorithm digest_algorithm, u32& salt_length) {
+    if (parameter.tag != MINIOS_LIB_PKCS7_TAG_SEQUENCE) {
+        return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+    }
+    DerCursor params{parameter.value, parameter.length, 0};
+    HashAlgorithm hash_algorithm = HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE;
+    HashAlgorithm mgf_hash_algorithm = HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE;
+    salt_length = MINIOS_LIB_PKCS7_PSS_DEFAULT_SALT_LENGTH;
+    u32 trailer_field = MINIOS_LIB_PKCS7_PSS_TRAILER_FIELD;
+    u8 last_tag = 0;
+    while (!params.empty()) {
+        DerTlv field{};
+        if (!cursor_read(params, field)) {
+            return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+        }
+        const auto valid_tag =
+            field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_0 || field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_1 ||
+            field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_2 || field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_3;
+        if (!valid_tag) {
+            return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+        }
+        if (field.tag <= last_tag) {
+            return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+        }
+        last_tag = field.tag;
+        if (field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_0) {
+            DerCursor inner{field.value, field.length, 0};
+            const u8* oid = nullptr;
+            usize oid_length = 0;
+            HashAlgorithm parsed = HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE;
+            if (!parse_hash_algorithm(inner, parsed, oid, oid_length) || !inner.empty()) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+            if (parsed == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+            }
+            hash_algorithm = parsed;
+        } else if (field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_1) {
+            DerCursor inner{field.value, field.length, 0};
+            DerTlv mgf_algorithm{};
+            if (!cursor_expect(inner, MINIOS_LIB_PKCS7_TAG_SEQUENCE, mgf_algorithm) || !inner.empty()) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+            const u8* oid = nullptr;
+            usize oid_length = 0;
+            DerTlv mgf_parameter{};
+            bool has_mgf_parameter = false;
+            if (!parse_algorithm_identifier_with_params(mgf_algorithm, oid, oid_length, mgf_parameter,
+                                                        has_mgf_parameter)) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+            if (oid_length != sizeof(MINIOS_LIB_PKCS7_OID_MGF1) ||
+                memcmp(oid, MINIOS_LIB_PKCS7_OID_MGF1, oid_length) != 0) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+            }
+            if (!has_mgf_parameter) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+            }
+            DerCursor hash_cursor{mgf_parameter.raw, mgf_parameter.raw_length, 0};
+            const u8* hash_oid = nullptr;
+            usize hash_oid_length = 0;
+            HashAlgorithm parsed = HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE;
+            if (!parse_hash_algorithm(hash_cursor, parsed, hash_oid, hash_oid_length) || !hash_cursor.empty()) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+            if (parsed == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+            }
+            mgf_hash_algorithm = parsed;
+        } else if (field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_2) {
+            if (!parse_pss_integer(field, salt_length)) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+        } else {
+            if (!parse_pss_integer(field, trailer_field)) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED;
+            }
+            if (trailer_field != MINIOS_LIB_PKCS7_PSS_TRAILER_FIELD) {
+                return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+            }
+        }
+    }
+    if (hash_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE) {
+        return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+    }
+    if (mgf_hash_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_NONE) {
+        return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+    }
+    if (hash_algorithm != digest_algorithm || mgf_hash_algorithm != hash_algorithm) {
+        return PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED;
+    }
+    return PssParamsResult::MINIOS_LIB_PKCS7_PSS_OK;
+}
 }  // namespace
 
 bool pkcs7_validate_certificate(const u8* der, usize size) {
@@ -1724,30 +2016,53 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     }
     const u8* sig_alg_oid = nullptr;
     usize sig_alg_oid_length = 0;
-    if (!parse_algorithm_identifier_oid(next, sig_alg_oid, sig_alg_oid_length)) {
+    DerTlv sig_alg_parameter{};
+    bool has_sig_alg_parameter = false;
+    if (!parse_algorithm_identifier_with_params(next, sig_alg_oid, sig_alg_oid_length, sig_alg_parameter,
+                                                has_sig_alg_parameter)) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
     }
     SignatureScheme signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_NONE;
+    u32 pss_salt_length = MINIOS_LIB_PKCS7_PSS_DEFAULT_SALT_LENGTH;
     const auto oid_is = [&](const u8* oid, usize length) {
         return sig_alg_oid_length == length && memcmp(sig_alg_oid, oid, length) == 0;
     };
+    const auto plain_parameter =
+        !has_sig_alg_parameter || (sig_alg_parameter.tag == MINIOS_LIB_PKCS7_TAG_NULL && sig_alg_parameter.length == 0);
     if (oid_is(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION, sizeof(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION))) {
-        signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA;
-    } else if (digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256) {
-        if (oid_is(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA)) ||
-            oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256))) {
-            signature_scheme =
-                oid_is(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA))
-                    ? SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA
-                    : SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_ECDSA;
+        if (!plain_parameter) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }
-    } else if (digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512) {
-        if (oid_is(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA)) ||
-            oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512))) {
-            signature_scheme =
-                oid_is(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA))
-                    ? SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA
-                    : SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_ECDSA;
+        signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA;
+    } else if (oid_is(MINIOS_LIB_PKCS7_OID_RSASSA_PSS, sizeof(MINIOS_LIB_PKCS7_OID_RSASSA_PSS))) {
+        if (!has_sig_alg_parameter) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+        }
+        const auto parsed = parse_pss_params(sig_alg_parameter, digest_algorithm, pss_salt_length);
+        if (parsed == PssParamsResult::MINIOS_LIB_PKCS7_PSS_MALFORMED) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
+        }
+        if (parsed == PssParamsResult::MINIOS_LIB_PKCS7_PSS_UNSUPPORTED) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+        }
+        signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA_PSS;
+    } else if (!plain_parameter) {
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
+    } else {
+        const auto sha256 = digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256;
+        const auto sha512 = digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
+        const auto rsa_with_hash =
+            (sha256 && oid_is(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA))) ||
+            (sha512 && oid_is(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA)));
+        const auto ecdsa_with_hash =
+            (sha256 &&
+             oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256))) ||
+            (sha512 && oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512)));
+        if (rsa_with_hash) {
+            signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA;
+        }
+        if (ecdsa_with_hash) {
+            signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_ECDSA;
         }
     }
     if (signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_NONE) {
@@ -1792,12 +2107,16 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY;
         }
     }
-    if (signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA) {
+    if (signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA ||
+        signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA_PSS) {
         if (signer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
         }
-        const auto rsa_result = rsa_verify_pkcs1_v15(signer, signature_value.value, signature_value.length,
-                                                     signed_digest, digest_algorithm);
+        const auto rsa_result = signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA
+                                    ? rsa_verify_pkcs1_v15(signer, signature_value.value, signature_value.length,
+                                                           signed_digest, digest_algorithm)
+                                    : rsa_verify_pss(signer, signature_value.value, signature_value.length,
+                                                     signed_digest, digest_algorithm, pss_salt_length);
         if (rsa_result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED) {
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }

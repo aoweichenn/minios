@@ -164,8 +164,8 @@ bool absolute_path(const char* path, usize length, char* out, usize capacity) {
     const auto* const task = sched::current();
     const char* cwd = "/";
     if (task && task->process) {
-        if (task->process->cwd[0]) {
-            cwd = task->process->cwd;
+        if (task->process->fs->cwd[0]) {
+            cwd = task->process->fs->cwd;
         }
     }
     const auto cwd_length = strlen(cwd);

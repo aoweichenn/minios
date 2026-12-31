@@ -951,7 +951,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->fd_table = proc::linux_abi::standard_files();
         task->process = new Process();
         task->signals = new ThreadSignals();
-        const auto context = task->signals && task->process;
+        const auto context = task->signals && task->process && task->process->fs;
         if (!task->fd_table || !context) {
             delete task->signals;
             delete task->process;
@@ -1087,7 +1087,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
             child->signals->alt_stack = parent->signals->alt_stack;
             child->signals->alt_size = parent->signals->alt_size;
             child->process = new Process();
-            if (!child->process) {
+            if (!child->process || !child->process->fs) {
                 fs::fd_table_put(child->fd_table);
                 mm::mm_put(child->mm);
                 delete child;
@@ -1184,7 +1184,14 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.egid = parent->egid;
                 process.sgid = parent->sgid;
                 process.fsgid = parent->fsgid;
-                process.umask = parent->umask;
+                if (options.share_fs) {
+                    get_fs_context(parent->fs);
+                    put_fs_context(process.fs);
+                    process.fs = parent->fs;
+                } else {
+                    process.fs->umask = parent->fs->umask;
+                    memcpy(process.fs->cwd, parent->fs->cwd, sizeof(process.fs->cwd));
+                }
                 process.group_count = parent->group_count;
                 memcpy(process.groups, parent->groups, sizeof(process.groups));
                 process.cap_inheritable = parent->cap_inheritable;
@@ -1217,7 +1224,6 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 }
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
-                memcpy(process.cwd, parent->cwd, sizeof(process.cwd));
                 memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));
                 process.cmdline_len = parent->cmdline_len;
                 memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));

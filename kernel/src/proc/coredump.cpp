@@ -544,10 +544,13 @@ bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
     const bool absolute = pattern[0] == '/';
     if (!absolute) {
         auto* const process = task.process;
-        if (!process || !process->cwd[0]) {
+        if (!process || !process->fs) {
             return false;
         }
-        if (!append_text(out, capacity, used, process->cwd)) {
+        if (!process->fs->cwd[0]) {
+            return false;
+        }
+        if (!append_text(out, capacity, used, process->fs->cwd)) {
             return false;
         }
         if (out[used - 1] != '/' && !append_text(out, capacity, used, "/")) {

@@ -19139,6 +19139,170 @@ int32_t run_clone_files_checks() {
     return 0;
 }
 
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_PERMISSION_MASK = 0777;
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_PARENT_UMASK = 0027;
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_CHILD_UMASK = 0077;
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_CREATE_MODE = 0666;
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_CHILD_EXPECTED_MODE = 0640;
+constexpr mode_t MINIOS_LAB_FS_CLONE_FS_PARENT_EXPECTED_MODE = 0600;
+constexpr char MINIOS_LAB_FS_CLONE_FS_LEGACY_BASE[] = "/tmp/abi/clone-fs-legacy";
+constexpr char MINIOS_LAB_FS_CLONE_FS_LEGACY_SUB[] = "/tmp/abi/clone-fs-legacy/sub";
+constexpr char MINIOS_LAB_FS_CLONE_FS_LEGACY_CHILD[] = "/tmp/abi/clone-fs-legacy/child-file";
+constexpr char MINIOS_LAB_FS_CLONE_FS_LEGACY_PARENT[] = "/tmp/abi/clone-fs-legacy/parent-file";
+constexpr char MINIOS_LAB_FS_CLONE_FS_CLONE3_BASE[] = "/tmp/abi/clone-fs-clone3";
+constexpr char MINIOS_LAB_FS_CLONE_FS_CLONE3_SUB[] = "/tmp/abi/clone-fs-clone3/sub";
+constexpr char MINIOS_LAB_FS_CLONE_FS_CLONE3_CHILD[] = "/tmp/abi/clone-fs-clone3/child-file";
+constexpr char MINIOS_LAB_FS_CLONE_FS_CLONE3_PARENT[] = "/tmp/abi/clone-fs-clone3/parent-file";
+constexpr char MINIOS_LAB_FS_CLONE_FS_CHILD_NAME[] = "child-file";
+constexpr char MINIOS_LAB_FS_CLONE_FS_SUB_NAME[] = "sub";
+
+int32_t run_clone_fs_case(bool use_clone3, const char* base, const char* sub_path, const char* child_path,
+                          const char* parent_path) {
+    char original_cwd[256]{};
+    if (!getcwd(original_cwd, sizeof(original_cwd))) {
+        return 1;
+    }
+    const auto old_umask = umask(0);
+    umask(MINIOS_LAB_FS_CLONE_FS_PARENT_UMASK);
+    (void)unlink(child_path);
+    (void)unlink(parent_path);
+    (void)rmdir(sub_path);
+    (void)rmdir(base);
+    if (mkdir(base, 0755) != 0) {
+        umask(old_umask);
+        return 2;
+    }
+    if (mkdir(sub_path, 0755) != 0) {
+        umask(old_umask);
+        (void)rmdir(base);
+        return 3;
+    }
+    if (chdir(base) != 0) {
+        umask(old_umask);
+        (void)rmdir(sub_path);
+        (void)rmdir(base);
+        return 4;
+    }
+    long child = -1;
+    if (use_clone3) {
+        LabCloneArgs args{};
+        args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS;
+        args.exit_signal = SIGCHLD;
+        child = syscall(SYS_clone3, &args, sizeof(args));
+    } else {
+        child = syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS), 0, 0, 0, 0);
+    }
+    if (child < 0) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        (void)rmdir(sub_path);
+        (void)rmdir(base);
+        return 5;
+    }
+    if (!child) {
+        const auto fd =
+            open(MINIOS_LAB_FS_CLONE_FS_CHILD_NAME, O_CREAT | O_WRONLY | O_TRUNC, MINIOS_LAB_FS_CLONE_FS_CREATE_MODE);
+        if (fd < 0) {
+            _exit(1);
+        }
+        close(fd);
+        if (chdir(MINIOS_LAB_FS_CLONE_FS_SUB_NAME) != 0) {
+            _exit(2);
+        }
+        if (umask(MINIOS_LAB_FS_CLONE_FS_CHILD_UMASK) != MINIOS_LAB_FS_CLONE_FS_PARENT_UMASK) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    if (reaped != static_cast<pid_t>(child)) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 6;
+    }
+    char cwd[256]{};
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, sub_path) != 0) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 7;
+    }
+    struct stat child_info{};
+    if (stat(child_path, &child_info) != 0) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 8;
+    }
+    if ((child_info.st_mode & MINIOS_LAB_FS_CLONE_FS_PERMISSION_MASK) != MINIOS_LAB_FS_CLONE_FS_CHILD_EXPECTED_MODE) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 8;
+    }
+    if (umask(MINIOS_LAB_FS_CLONE_FS_CHILD_UMASK) != MINIOS_LAB_FS_CLONE_FS_CHILD_UMASK) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 9;
+    }
+    const auto parent_fd = open(parent_path, O_CREAT | O_WRONLY | O_TRUNC, MINIOS_LAB_FS_CLONE_FS_CREATE_MODE);
+    if (parent_fd < 0) {
+        umask(old_umask);
+        (void)chdir(original_cwd);
+        return 10;
+    }
+    close(parent_fd);
+    umask(old_umask);
+    if (chdir(original_cwd) != 0) {
+        return 11;
+    }
+    struct stat parent_info{};
+    if (stat(parent_path, &parent_info) != 0) {
+        return 12;
+    }
+    if ((parent_info.st_mode & MINIOS_LAB_FS_CLONE_FS_PERMISSION_MASK) != MINIOS_LAB_FS_CLONE_FS_PARENT_EXPECTED_MODE) {
+        return 12;
+    }
+    (void)unlink(child_path);
+    (void)unlink(parent_path);
+    (void)rmdir(sub_path);
+    (void)rmdir(base);
+    return 0;
+}
+
+int32_t run_clone_fs_checks() {
+    const auto legacy = run_clone_fs_case(false, MINIOS_LAB_FS_CLONE_FS_LEGACY_BASE, MINIOS_LAB_FS_CLONE_FS_LEGACY_SUB,
+                                          MINIOS_LAB_FS_CLONE_FS_LEGACY_CHILD, MINIOS_LAB_FS_CLONE_FS_LEGACY_PARENT);
+    if (legacy) {
+        return 100 + legacy;
+    }
+    const auto cloned = run_clone_fs_case(true, MINIOS_LAB_FS_CLONE_FS_CLONE3_BASE, MINIOS_LAB_FS_CLONE_FS_CLONE3_SUB,
+                                          MINIOS_LAB_FS_CLONE_FS_CLONE3_CHILD, MINIOS_LAB_FS_CLONE_FS_CLONE3_PARENT);
+    if (cloned) {
+        return 200 + cloned;
+    }
+    errno = 0;
+    const auto legacy_conflict =
+        syscall(SYS_clone,
+                static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS | MINIOS_LAB_FS_USERNS_NEWNS_FLAG), 0,
+                0, 0, 0);
+    if (legacy_conflict != -1 || errno != EINVAL) {
+        return 301;
+    }
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS | MINIOS_LAB_FS_USERNS_NEWUSER_FLAG;
+    args.exit_signal = SIGCHLD;
+    errno = 0;
+    const auto clone3_conflict = syscall(SYS_clone3, &args, sizeof(args));
+    if (clone3_conflict != -1 || errno != EINVAL) {
+        return 302;
+    }
+    return 0;
+}
+
 int32_t run_clone_parent_case(bool legacy) {
     int32_t pid_pipe[2]{};
     int32_t ppid_pipe[2]{};
@@ -19389,6 +19553,10 @@ int32_t run_clone3_time_namespace() {
     const auto clone_files_result = run_clone_files_checks();
     if (clone_files_result != 0) {
         return 1000 + clone_files_result;
+    }
+    const auto clone_fs_result = run_clone_fs_checks();
+    if (clone_fs_result != 0) {
+        return 1100 + clone_fs_result;
     }
     return 0;
 }

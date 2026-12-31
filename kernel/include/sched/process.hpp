@@ -117,6 +117,14 @@ struct ThreadSignals {
     usize alt_size = 0;
 };
 
+struct FsContext {
+    lib::Atomic<u32> refs{1};
+    char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
+    u32 umask = MINIOS_PROC_CRED_UMASK_DEFAULT;
+};
+void get_fs_context(FsContext* fs);
+void put_fs_context(FsContext* fs);
+
 struct SignalAction {
     vaddr_t handler = 0;
     u64 flags = 0;
@@ -141,8 +149,12 @@ struct Delivery {
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
-    Process() { this->changes.init("process"); }
+    Process();
+    ~Process();
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
 
+    FsContext* fs = nullptr;
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
     lib::ListHead job_link;
@@ -178,7 +190,6 @@ struct Process {
     u32 egid = 0;
     u32 sgid = 0;
     u32 fsgid = 0;
-    u32 umask = MINIOS_PROC_CRED_UMASK_DEFAULT;
     u32 groups[MINIOS_PROC_CRED_GROUP_LIMIT]{};
     u32 group_count = 0;
     u64 cap_inheritable = 0;
@@ -191,7 +202,6 @@ struct Process {
     proc::PidNamespace* child_pid_ns = nullptr;      // 下一次 fork 使用的 PID 命名空间（含根命名空间哨兵）。
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
-    char cwd[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
     char exe_path[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
     char cmdline[MINIOS_PROC_EXEC_CMDLINE_BYTES]{};
     u32 cmdline_len = 0;

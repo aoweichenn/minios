@@ -127,7 +127,8 @@ Credentials current_credentials() {
         return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT, nullptr};
     }
     const auto& process = *task->process;
-    return {process.fsuid, process.fsgid, process.umask, &process};
+    return {process.fsuid, process.fsgid, process.fs ? process.fs->umask : MINIOS_FS_PERMISSION_UMASK_DEFAULT,
+            &process};
 }
 
 bool group_matches(const Credentials& credentials, u32 gid) {
@@ -5064,7 +5065,7 @@ void find_cwd_mount_user(sched::Task* task, void* raw) {
     if (table != search.table) {
         return;
     }
-    if (mount_path_in_subtree(process->cwd, search.target)) {
+    if (mount_path_in_subtree(process->fs->cwd, search.target)) {
         search.busy = true;
     }
 }

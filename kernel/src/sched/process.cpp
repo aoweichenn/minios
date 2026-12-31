@@ -10,6 +10,31 @@
 #include <sched/sched.hpp>
 
 namespace sched {
+Process::Process() : fs(new FsContext()) {
+    this->changes.init("process");
+}
+
+Process::~Process() {
+    put_fs_context(this->fs);
+    this->fs = nullptr;
+}
+
+void get_fs_context(FsContext* fs) {
+    if (fs) {
+        fs->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+void put_fs_context(FsContext* fs) {
+    if (!fs) {
+        return;
+    }
+    const auto previous = fs->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        delete fs;
+    }
+}
+
 Delivery default_delivery(Process& process, u32 number);
 namespace {
 constexpr i64 MINIOS_SCHED_JOB_EPERM_CODE = -1;

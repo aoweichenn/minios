@@ -193,7 +193,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     info.egid = process->egid;
     info.sgid = process->sgid;
     info.fsgid = process->fsgid;
-    info.umask = process->umask;
+    info.umask = process->fs->umask;
     info.group_count = process->group_count;
     memcpy(info.groups, process->groups, sizeof(info.groups));
     info.cap_inheritable = process->cap_inheritable;
@@ -2119,7 +2119,7 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     const char* target = "/";
     const auto kind = proc_key_kind(inode);
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CWD_KIND) {
-        target = task->process->cwd;
+        target = task->process->fs->cwd;
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
         target = task->process->exe_path;
     }

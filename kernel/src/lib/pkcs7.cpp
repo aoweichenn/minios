@@ -21,6 +21,8 @@ constexpr u8 MINIOS_LIB_PKCS7_HIGH_TAG_MASK = 0x1f;
 constexpr u8 MINIOS_LIB_PKCS7_LENGTH_LONG_FLAG = 0x80;
 constexpr u8 MINIOS_LIB_PKCS7_LENGTH_LOW_MASK = 0x7f;
 constexpr u8 MINIOS_LIB_PKCS7_TAG_BOOLEAN = 0x01;
+constexpr u8 MINIOS_LIB_PKCS7_TAG_UTC_TIME = 0x17;
+constexpr u8 MINIOS_LIB_PKCS7_TAG_GENERALIZED_TIME = 0x18;
 constexpr u8 MINIOS_LIB_PKCS7_OID_BASIC_CONSTRAINTS[] = {0x55, 0x1d, 0x13};
 constexpr i32 MINIOS_LIB_PKCS7_CERT_PATH_LEN_UNLIMITED = -1;
 constexpr usize MINIOS_LIB_PKCS7_MAX_CHAIN_DEPTH = 16;
@@ -29,6 +31,7 @@ constexpr usize MINIOS_LIB_PKCS7_HASH_SHA256_BYTES = 32;
 constexpr usize MINIOS_LIB_PKCS7_HASH_SHA512_BYTES = 64;
 constexpr usize MINIOS_LIB_PKCS7_MAX_HASH_BYTES = MINIOS_LIB_PKCS7_HASH_SHA512_BYTES;
 constexpr usize MINIOS_LIB_PKCS7_MAX_INCLUDED_CERTS = 8;
+constexpr usize MINIOS_LIB_PKCS7_MAX_INCLUDED_CRLS = 8;
 constexpr usize MINIOS_LIB_PKCS7_MAX_TRUSTED_CERTS = 16;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MAX_BITS = 4096;
 constexpr usize MINIOS_LIB_PKCS7_RSA_MIN_BITS = 1024;
@@ -292,6 +295,20 @@ struct X509Info {
     bool has_basic_constraints = false;
 };
 
+struct CrlInfo {
+    const u8* issuer = nullptr;
+    usize issuer_length = 0;
+    const u8* tbs = nullptr;
+    usize tbs_length = 0;
+    const u8* signature_algorithm = nullptr;
+    usize signature_algorithm_length = 0;
+    const u8* signature_value = nullptr;
+    usize signature_value_length = 0;
+    const u8* revoked_entries = nullptr;
+    usize revoked_entries_length = 0;
+    bool has_revoked_entries = false;
+};
+
 struct SignerIdentifier {
     const u8* issuer = nullptr;
     usize issuer_length = 0;
@@ -334,6 +351,19 @@ enum class CertificateIssuerResult : u8 {
     MINIOS_LIB_PKCS7_CERT_ISSUER_CA_INVALID,
     MINIOS_LIB_PKCS7_CERT_ISSUER_BAD_SIGNATURE,
     MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED,
+};
+
+enum class RevocationCheckResult : u8 {
+    MINIOS_LIB_PKCS7_REVOCATION_OK,
+    MINIOS_LIB_PKCS7_REVOCATION_REVOKED,
+    MINIOS_LIB_PKCS7_REVOCATION_INVALID,
+    MINIOS_LIB_PKCS7_REVOCATION_UNSUPPORTED,
+};
+
+enum class CrlSerialResult : u8 {
+    MINIOS_LIB_PKCS7_CRL_SERIAL_NOT_FOUND,
+    MINIOS_LIB_PKCS7_CRL_SERIAL_FOUND,
+    MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED,
 };
 
 bool oid_matches(const DerTlv& tlv, const u8* oid, usize oid_length) {
@@ -2458,17 +2488,140 @@ PssParamsResult parse_pss_params(const DerTlv& parameter, HashAlgorithm digest_a
     }
     return PssParamsResult::MINIOS_LIB_PKCS7_PSS_OK;
 }
-CertificateSignatureResult verify_certificate_signature(const X509Info& child, const X509Info& issuer) {
-    if (!child.tbs || !child.tbs_length) {
+bool crl_time_tag(u8 tag) {
+    return tag == MINIOS_LIB_PKCS7_TAG_UTC_TIME || tag == MINIOS_LIB_PKCS7_TAG_GENERALIZED_TIME;
+}
+
+bool parse_crl(const u8* der, usize size, CrlInfo& out) {
+    if (!der || !size) {
+        return false;
+    }
+    DerCursor root{der, size, 0};
+    DerTlv certificate_list{};
+    if (!cursor_expect(root, MINIOS_LIB_PKCS7_TAG_SEQUENCE, certificate_list) || !root.empty()) {
+        return false;
+    }
+    DerCursor body{certificate_list.value, certificate_list.length, 0};
+    DerTlv tbs{};
+    DerTlv signature_algorithm{};
+    DerTlv signature_value{};
+    if (!cursor_expect(body, MINIOS_LIB_PKCS7_TAG_SEQUENCE, tbs)) {
+        return false;
+    }
+    if (!cursor_expect(body, MINIOS_LIB_PKCS7_TAG_SEQUENCE, signature_algorithm)) {
+        return false;
+    }
+    if (!cursor_expect(body, MINIOS_LIB_PKCS7_TAG_BIT_STRING, signature_value) || !body.empty()) {
+        return false;
+    }
+    out.tbs = tbs.raw;
+    out.tbs_length = tbs.raw_length;
+    out.signature_algorithm = signature_algorithm.value;
+    out.signature_algorithm_length = signature_algorithm.length;
+    out.signature_value = signature_value.value;
+    out.signature_value_length = signature_value.length;
+    DerCursor fields{tbs.value, tbs.length, 0};
+    DerTlv field{};
+    if (!cursor_read(fields, field)) {
+        return false;
+    }
+    if (field.tag == MINIOS_LIB_PKCS7_TAG_INTEGER) {
+        if (!cursor_read(fields, field)) {
+            return false;
+        }
+    }
+    if (field.tag != MINIOS_LIB_PKCS7_TAG_SEQUENCE) {
+        return false;
+    }
+    if (!cursor_expect(fields, MINIOS_LIB_PKCS7_TAG_SEQUENCE, field)) {
+        return false;
+    }
+    out.issuer = field.raw;
+    out.issuer_length = field.raw_length;
+    if (!cursor_read(fields, field)) {
+        return false;
+    }
+    if (!crl_time_tag(field.tag)) {
+        return false;
+    }
+    if (!fields.empty()) {
+        const auto saved = fields.offset;
+        if (!cursor_read(fields, field)) {
+            return false;
+        }
+        if (!crl_time_tag(field.tag)) {
+            fields.offset = saved;
+        }
+    }
+    if (!fields.empty()) {
+        const auto saved = fields.offset;
+        if (!cursor_read(fields, field)) {
+            return false;
+        }
+        if (field.tag == MINIOS_LIB_PKCS7_TAG_SEQUENCE) {
+            out.revoked_entries = field.value;
+            out.revoked_entries_length = field.length;
+            out.has_revoked_entries = true;
+        } else if (field.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_0) {
+            fields.offset = saved;
+        } else {
+            return false;
+        }
+    }
+    while (!fields.empty()) {
+        DerTlv extension{};
+        if (!cursor_read(fields, extension) || extension.tag != MINIOS_LIB_PKCS7_TAG_CONTEXT_0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CrlSerialResult crl_contains_serial(const CrlInfo& crl, const X509Info& certificate) {
+    if (!crl.has_revoked_entries) {
+        return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_NOT_FOUND;
+    }
+    DerCursor entries{crl.revoked_entries, crl.revoked_entries_length, 0};
+    while (!entries.empty()) {
+        DerTlv entry{};
+        if (!cursor_expect(entries, MINIOS_LIB_PKCS7_TAG_SEQUENCE, entry)) {
+            return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED;
+        }
+        DerCursor fields{entry.value, entry.length, 0};
+        DerTlv serial{};
+        if (!cursor_expect(fields, MINIOS_LIB_PKCS7_TAG_INTEGER, serial)) {
+            return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED;
+        }
+        DerTlv revocation_date{};
+        if (!cursor_read(fields, revocation_date) || !crl_time_tag(revocation_date.tag)) {
+            return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED;
+        }
+        while (!fields.empty()) {
+            DerTlv extra{};
+            if (!cursor_read(fields, extra)) {
+                return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED;
+            }
+        }
+        if (integers_equal(certificate.serial, certificate.serial_length, serial.value, serial.length)) {
+            return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_FOUND;
+        }
+    }
+    return CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_NOT_FOUND;
+}
+
+CertificateSignatureResult verify_signature_block(const u8* signature_algorithm, usize algorithm_length,
+                                                  const u8* signature_value, usize signature_value_length,
+                                                  const u8* tbs, usize tbs_length, const X509Info& issuer) {
+    if (!tbs || !tbs_length) {
         return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
     }
-    if (!child.signature_algorithm || !child.signature_value) {
+    if (!signature_algorithm || !signature_value) {
         return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
     }
-    if (child.signature_value_length < 2 || child.signature_value[0] != 0) {
+    if (signature_value_length < 2 || signature_value[0] != 0) {
         return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
     }
-    DerCursor alg{child.signature_algorithm, child.signature_algorithm_length, 0};
+    DerCursor alg{signature_algorithm, algorithm_length, 0};
     DerTlv oid{};
     if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
         return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MALFORMED;
@@ -2486,8 +2639,8 @@ CertificateSignatureResult verify_certificate_signature(const X509Info& child, c
     }
     const auto plain_parameter =
         !has_parameter || (parameter.tag == MINIOS_LIB_PKCS7_TAG_NULL && parameter.length == 0);
-    const auto* const signature = child.signature_value + 1;
-    const auto signature_length = child.signature_value_length - 1;
+    const auto* const signature = signature_value + 1;
+    const auto signature_length = signature_value_length - 1;
     if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA)) ||
         oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA))) {
         if (!plain_parameter) {
@@ -2500,7 +2653,7 @@ CertificateSignatureResult verify_certificate_signature(const X509Info& child, c
             oid_matches(oid, MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA));
         const auto algorithm =
             sha256 ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256 : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
-        const auto digest = hash_data(algorithm, child.tbs, child.tbs_length);
+        const auto digest = hash_data(algorithm, tbs, tbs_length);
         const auto result = rsa_verify_pkcs1_v15(issuer, signature, signature_length, digest, algorithm);
         if (result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
@@ -2525,7 +2678,7 @@ CertificateSignatureResult verify_certificate_signature(const X509Info& child, c
             oid_matches(oid, MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256));
         const auto algorithm =
             sha256 ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256 : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
-        const auto digest = hash_data(algorithm, child.tbs, child.tbs_length);
+        const auto digest = hash_data(algorithm, tbs, tbs_length);
         const auto result = ecdsa_verify(issuer, signature, signature_length, digest);
         if (result == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_OK) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
@@ -2542,7 +2695,7 @@ CertificateSignatureResult verify_certificate_signature(const X509Info& child, c
         if (issuer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
         }
-        const auto result = ed25519_verify(issuer, child.tbs, child.tbs_length, signature, signature_length);
+        const auto result = ed25519_verify(issuer, tbs, tbs_length, signature, signature_length);
         if (result == Ed25519VerifyResult::MINIOS_LIB_PKCS7_ED25519_OK) {
             return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK;
         }
@@ -2552,6 +2705,70 @@ CertificateSignatureResult verify_certificate_signature(const X509Info& child, c
         return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_MISMATCH;
     }
     return CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED;
+}
+
+CertificateSignatureResult verify_certificate_signature(const X509Info& child, const X509Info& issuer) {
+    return verify_signature_block(child.signature_algorithm, child.signature_algorithm_length, child.signature_value,
+                                  child.signature_value_length, child.tbs, child.tbs_length, issuer);
+}
+
+CertificateSignatureResult verify_crl_signature(const CrlInfo& crl, const X509Info& issuer) {
+    return verify_signature_block(crl.signature_algorithm, crl.signature_algorithm_length, crl.signature_value,
+                                  crl.signature_value_length, crl.tbs, crl.tbs_length, issuer);
+}
+
+RevocationCheckResult check_certificate_revocation(const Pkcs7Certificate* crls, usize crl_count, const X509Info& child,
+                                                   const X509Info& issuer) {
+    if (!crls || !crl_count) {
+        return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_OK;
+    }
+    bool matching_crl = false;
+    bool valid_crl = false;
+    bool saw_invalid = false;
+    bool saw_unsupported = false;
+    for (usize i = 0; i < crl_count; ++i) {
+        CrlInfo info{};
+        if (!parse_crl(crls[i].der, crls[i].size, info)) {
+            return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_INVALID;
+        }
+        if (info.issuer_length != child.issuer_length) {
+            continue;
+        }
+        if (memcmp(info.issuer, child.issuer, info.issuer_length) != 0) {
+            continue;
+        }
+        matching_crl = true;
+        const auto signature = verify_crl_signature(info, issuer);
+        if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED) {
+            saw_unsupported = true;
+            continue;
+        }
+        if (signature != CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK) {
+            saw_invalid = true;
+            continue;
+        }
+        valid_crl = true;
+        const auto serial = crl_contains_serial(info, child);
+        if (serial == CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_FOUND) {
+            return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_REVOKED;
+        }
+        if (serial == CrlSerialResult::MINIOS_LIB_PKCS7_CRL_SERIAL_MALFORMED) {
+            saw_invalid = true;
+        }
+    }
+    if (!matching_crl) {
+        return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_OK;
+    }
+    if (saw_invalid) {
+        return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_INVALID;
+    }
+    if (valid_crl) {
+        return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_OK;
+    }
+    if (saw_unsupported) {
+        return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_UNSUPPORTED;
+    }
+    return RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_INVALID;
 }
 
 bool certificate_names_match(const X509Info& child, const X509Info& issuer) {
@@ -2574,7 +2791,8 @@ bool certificate_is_same(const X509Info& lhs, const X509Info& rhs) {
     return integers_equal(lhs.serial, lhs.serial_length, rhs.serial, rhs.serial_length);
 }
 
-CertificateIssuerResult validate_certificate_issuer(const X509Info& child, const X509Info& issuer, usize ca_below) {
+CertificateIssuerResult validate_certificate_issuer(const Pkcs7Certificate* crls, usize crl_count,
+                                                    const X509Info& child, const X509Info& issuer, usize ca_below) {
     if (!certificate_names_match(child, issuer)) {
         return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER;
     }
@@ -2585,10 +2803,17 @@ CertificateIssuerResult validate_certificate_issuer(const X509Info& child, const
         return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_CA_INVALID;
     }
     const auto signature = verify_certificate_signature(child, issuer);
-    if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK) {
+    if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED;
+    }
+    if (signature != CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_OK) {
+        return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_BAD_SIGNATURE;
+    }
+    const auto revocation = check_certificate_revocation(crls, crl_count, child, issuer);
+    if (revocation == RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_OK) {
         return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_OK;
     }
-    if (signature == CertificateSignatureResult::MINIOS_LIB_PKCS7_CERT_SIGNATURE_UNSUPPORTED) {
+    if (revocation == RevocationCheckResult::MINIOS_LIB_PKCS7_REVOCATION_UNSUPPORTED) {
         return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_UNSUPPORTED;
     }
     return CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_BAD_SIGNATURE;
@@ -2596,6 +2821,7 @@ CertificateIssuerResult validate_certificate_issuer(const X509Info& child, const
 
 __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certificate* included, usize included_count,
                                                                const Pkcs7Certificate* trusted, usize trusted_count,
+                                                               const Pkcs7Certificate* crls, usize crl_count,
                                                                const X509Info& current, usize ca_below, usize depth,
                                                                u32 used_included_mask) {
     bool saw_unsupported = false;
@@ -2612,7 +2838,7 @@ __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certif
         if (certificate_is_same(candidate, current)) {
             continue;
         }
-        const auto validation = validate_certificate_issuer(current, candidate, ca_below);
+        const auto validation = validate_certificate_issuer(crls, crl_count, current, candidate, ca_below);
         if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER) {
             continue;
         }
@@ -2631,8 +2857,9 @@ __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certif
             saw_invalid = true;
             continue;
         }
-        const auto nested = verify_certificate_chain(included, included_count, trusted, trusted_count, candidate,
-                                                     ca_below + 1, depth + 1, used_included_mask | (1U << i));
+        const auto nested =
+            verify_certificate_chain(included, included_count, trusted, trusted_count, crls, crl_count, candidate,
+                                     ca_below + 1, depth + 1, used_included_mask | (1U << i));
         if (nested == Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;
         }
@@ -2649,7 +2876,7 @@ __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certif
         if (!parse_x509(trusted[i].der, trusted[i].size, candidate)) {
             continue;
         }
-        const auto validation = validate_certificate_issuer(current, candidate, ca_below);
+        const auto validation = validate_certificate_issuer(crls, crl_count, current, candidate, ca_below);
         if (validation == CertificateIssuerResult::MINIOS_LIB_PKCS7_CERT_ISSUER_NOT_ISSUER) {
             continue;
         }
@@ -2760,6 +2987,8 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
 
     Pkcs7Certificate included[MINIOS_LIB_PKCS7_MAX_INCLUDED_CERTS]{};
     usize included_count = 0;
+    Pkcs7Certificate crls[MINIOS_LIB_PKCS7_MAX_INCLUDED_CRLS]{};
+    usize crl_count = 0;
     DerTlv signer_infos{};
     bool have_signer_infos = false;
     while (!sd.empty()) {
@@ -2782,7 +3011,19 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
                 ++included_count;
             }
         } else if (next.tag == MINIOS_LIB_PKCS7_TAG_CONTEXT_1) {
-            // CRL 集合未参与内置签名验证。
+            DerCursor crl_cursor{next.value, next.length, 0};
+            while (!crl_cursor.empty()) {
+                DerTlv crl_tlv{};
+                if (!cursor_expect(crl_cursor, MINIOS_LIB_PKCS7_TAG_SEQUENCE, crl_tlv)) {
+                    return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
+                }
+                if (crl_count >= MINIOS_LIB_PKCS7_MAX_INCLUDED_CRLS) {
+                    return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+                }
+                crls[crl_count].der = crl_tlv.raw;
+                crls[crl_count].size = crl_tlv.raw_length;
+                ++crl_count;
+            }
         } else if (next.tag == MINIOS_LIB_PKCS7_TAG_SET) {
             signer_infos = next;
             have_signer_infos = true;
@@ -2930,8 +3171,8 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     if (included_count) {
         if (find_included_signer(included, included_count, sid, signer)) {
             if (!trusted_matches_spki(trusted, trusted_count, signer)) {
-                const auto chain =
-                    verify_certificate_chain(included, included_count, trusted, trusted_count, signer, 0, 0, 0);
+                const auto chain = verify_certificate_chain(included, included_count, trusted, trusted_count, crls,
+                                                            crl_count, signer, 0, 0, 0);
                 if (chain != Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
                     return chain;
                 }

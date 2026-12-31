@@ -209,6 +209,10 @@ MulticastOptionResult filter_ipv6_multicast_sources(fs::File& file, const u8 gro
 // 首个/最后一个外部接口组成员触发 MLDv2 Join/Leave 报告；只跟踪 eth0（ifindex=2）。
 void ipv6_multicast_membership_join(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex);
 void ipv6_multicast_membership_leave(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex);
+void ipv6_multicast_membership_join_sources(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex,
+                                            const u8* sources, usize source_count);
+void ipv6_multicast_source_filter_report(const u8 group[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES], u32 ifindex, u8 record_type,
+                                         const u8* sources, usize source_count);
 bool set_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32 value);
 bool get_ipv6_multicast_option(fs::File& file, Ipv6MulticastOption option, u32& value);
 

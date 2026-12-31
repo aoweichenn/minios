@@ -34,6 +34,9 @@ MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES = 24
 MINIOS_IPV6_PEER_MULTICAST_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::1234")
 MINIOS_IPV6_PEER_MLD_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::5678")
 MINIOS_IPV6_PEER_MLD_V1_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::9abc")
+MINIOS_IPV6_PEER_SSM_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::89ab")
+MINIOS_IPV6_PEER_BLOCK_GROUP = socket.inet_pton(socket.AF_INET6, "ff02::89ac")
+MINIOS_IPV6_PEER_SSM_SOURCE = socket.inet_pton(socket.AF_INET6, "fd00::1")
 MINIOS_IPV6_PEER_MULTICAST_MAC = bytes((0x33, 0x33, 0x00, 0x00, 0x12, 0x34))
 MINIOS_IPV6_PEER_MULTICAST_PORT = 54545
 MINIOS_IPV6_PEER_MULTICAST_REQUEST = b"mcast-req"
@@ -78,6 +81,8 @@ class Peer:
         self.mld_v1_join_seen = False
         self.mld_v1_done_seen = False
         self.mld_v2_after_v1 = False
+        self.mld_source_join_seen = False
+        self.mld_source_block_seen = False
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -261,6 +266,14 @@ class Peer:
             next_offset = offset + 20 + aux_bytes + sources * 16
             if next_offset > len(body):
                 return
+            source_list = body[offset + 20:offset + 20 + sources * 16]
+            record_sources = [source_list[i * 16:(i + 1) * 16] for i in range(sources)]
+            if group == MINIOS_IPV6_PEER_SSM_GROUP and record_type in (1, 3, 5):
+                if MINIOS_IPV6_PEER_SSM_SOURCE in record_sources:
+                    self.mld_source_join_seen = True
+            if group == MINIOS_IPV6_PEER_BLOCK_GROUP and record_type == 6:
+                if MINIOS_IPV6_PEER_SSM_SOURCE in record_sources:
+                    self.mld_source_block_seen = True
             if group == MINIOS_IPV6_PEER_MLD_GROUP:
                 if record_type == 2:
                     self._mld_query_response_seen()
@@ -430,6 +443,14 @@ class Peer:
                 reply = b"mld-v1-done-yes" if self.mld_v1_done_seen else b"mld-v1-done-no"
             elif payload == b"mld-v2-after-v1-status":
                 reply = b"mld-v2-after-v1-yes" if self.mld_v2_after_v1 else b"mld-v2-after-v1-no"
+            elif payload == b"mld-source-reset":
+                self.mld_source_join_seen = False
+                self.mld_source_block_seen = False
+                reply = b"mld-source-reset-ok"
+            elif payload == b"mld-source-join-status":
+                reply = b"mld-source-join-yes" if self.mld_source_join_seen else b"mld-source-join-no"
+            elif payload == b"mld-source-block-status":
+                reply = b"mld-source-block-yes" if self.mld_source_block_seen else b"mld-source-block-no"
             else:
                 return
             self._send_udp6(MINIOS_IPV6_PEER_CONTROL_ADDR, src, MINIOS_IPV6_PEER_CONTROL_PORT, sport,

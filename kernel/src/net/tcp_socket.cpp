@@ -2043,7 +2043,9 @@ MulticastOptionResult join_ipv6_multicast_source(fs::File& file, const u8 group[
         }
     }
     if (new_group) {
-        ipv6_multicast_membership_join(group, stored_ifindex);
+        ipv6_multicast_membership_join_sources(group, stored_ifindex, source, 1);
+    } else {
+        ipv6_multicast_source_filter_report(group, stored_ifindex, 5, source, 1);
     }
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
 }
@@ -2142,8 +2144,7 @@ MulticastOptionResult block_ipv6_multicast_source(fs::File& file, const u8 group
         memcpy(s.multicast_group_sources[index][s.multicast_group_source_count[index]++], source,
                MINIOS_NET_SOCKET_IPV6_ADDR_BYTES);
     }
-    ipv6_multicast_membership_leave(group, stored_ifindex);
-    ipv6_multicast_membership_join(group, stored_ifindex);
+    ipv6_multicast_source_filter_report(group, stored_ifindex, 6, source, 1);
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
 }
 
@@ -2183,6 +2184,7 @@ MulticastOptionResult unblock_ipv6_multicast_source(fs::File& file, const u8 gro
         }
         --s.multicast_group_source_count[index];
     }
+    ipv6_multicast_source_filter_report(group, stored_ifindex, 5, source, 1);
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
 }
 
@@ -2244,6 +2246,9 @@ MulticastOptionResult filter_ipv6_multicast_sources(fs::File& file, const u8 gro
     }
     if (removed) {
         ipv6_multicast_membership_leave(group, stored_ifindex);
+    } else {
+        const u8 record_type = include ? 3 : 4;
+        ipv6_multicast_source_filter_report(group, stored_ifindex, record_type, sources, source_count);
     }
     return MulticastOptionResult::MINIOS_NET_MULTICAST_RESULT_OK;
 }

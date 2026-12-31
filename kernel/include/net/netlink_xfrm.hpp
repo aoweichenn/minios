@@ -22,6 +22,13 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_PROTOCOL = 6;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_ACQUIRE = 1;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_EXPIRE = 2;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_GROUP_AEVENTS = 1U << 4;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_RTHR = 1U << 0;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_RVAL = 1U << 1;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_LVAL = 1U << 2;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_ETHR = 1U << 3;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_CR = 1U << 4;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_CE = 1U << 5;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_CU = 1U << 6;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_RAW = 3;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_DGRAM = 2;
 constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_RETRY = -2;
@@ -39,5 +46,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
 [[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
 [[nodiscard]] bool notify_expire(const IpsecStateSnapshot& state, bool hard);
+[[nodiscard]] bool notify_aevent(const IpsecStateSnapshot& state, u32 flags);
 
 }  // namespace net::netlink_xfrm

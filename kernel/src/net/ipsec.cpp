@@ -151,6 +151,8 @@ struct IpsecSaEntry {
     u32 replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
     u32 event_timer_threshold = MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS;
     u32 extra_flags = 0;
+    u32 ae_last_replay_seq = 0;
+    u64 ae_last_timer_tick = 0;
 };
 
 struct IpsecPolicyEntry {
@@ -197,6 +199,14 @@ struct PendingExpire {
 };
 
 PendingExpire g_pending_expires[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
+
+struct PendingAevent {
+    bool valid = false;
+    u32 flags = 0;
+    IpsecStateSnapshot state{};
+};
+
+PendingAevent g_pending_aevents[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
 
 void fill_state_snapshot_locked(const IpsecSaEntry& entry, IpsecStateSnapshot& out) {
     out = {};
@@ -251,27 +261,56 @@ void queue_expire_locked(const IpsecSaEntry& entry, bool hard) {
     }
 }
 
-void drain_pending_expires() {
+void queue_aevent_locked(const IpsecSaEntry& entry, u32 flags) {
+    for (auto& pending : g_pending_aevents) {
+        if (pending.valid) {
+            continue;
+        }
+        pending.valid = true;
+        pending.flags = flags;
+        fill_state_snapshot_locked(entry, pending.state);
+        return;
+    }
+}
+
+void drain_pending_notifications() {
     for (;;) {
-        PendingExpire pending{};
-        bool found = false;
+        PendingExpire expire{};
+        PendingAevent aevent{};
+        bool has_expire = false;
+        bool has_aevent = false;
         {
             sync::IrqLockGuard guard(g_ipsec_lock);
             for (auto& slot : g_pending_expires) {
                 if (!slot.valid) {
                     continue;
                 }
-                pending = slot;
+                expire = slot;
                 slot = {};
-                found = true;
+                has_expire = true;
                 break;
             }
+            if (!has_expire) {
+                for (auto& slot : g_pending_aevents) {
+                    if (!slot.valid) {
+                        continue;
+                    }
+                    aevent = slot;
+                    slot = {};
+                    has_aevent = true;
+                    break;
+                }
+            }
         }
-        if (!found) {
+        if (has_expire) {
+            (void)pfkey::notify_expire(expire.state, expire.hard);
+            (void)netlink_xfrm::notify_expire(expire.state, expire.hard);
+            continue;
+        }
+        if (!has_aevent) {
             return;
         }
-        (void)pfkey::notify_expire(pending.state, pending.hard);
-        (void)netlink_xfrm::notify_expire(pending.state, pending.hard);
+        (void)netlink_xfrm::notify_aevent(aevent.state, aevent.flags);
     }
 }
 
@@ -290,6 +329,28 @@ bool elapsed_reached(u64 now, u64 start, u64 seconds) {
         return true;
     }
     return now - start >= seconds * MINIOS_NET_IPSEC_TICKS_PER_SECOND;
+}
+
+void check_aevent_locked(usize index, u64 now) {
+    auto& entry = g_ipsec_entries[index];
+    if (!entry.used || entry.state != MINIOS_NET_IPSEC_STATE_MATURE) {
+        return;
+    }
+    if (entry.replay_threshold != 0 && entry.replay_max_sequence > 0) {
+        const auto max_sequence = static_cast<u32>(entry.replay_max_sequence);
+        const auto last_sequence = entry.ae_last_replay_seq;
+        if (max_sequence < last_sequence || max_sequence - last_sequence >= entry.replay_threshold) {
+            entry.ae_last_replay_seq = max_sequence;
+            queue_aevent_locked(entry, netlink_xfrm::MINIOS_NET_NETLINK_XFRM_AE_RVAL |
+                                           netlink_xfrm::MINIOS_NET_NETLINK_XFRM_AE_CR);
+        }
+    }
+    if (entry.event_timer_threshold != 0 &&
+        elapsed_reached(now, entry.ae_last_timer_tick, entry.event_timer_threshold)) {
+        entry.ae_last_timer_tick = now;
+        queue_aevent_locked(entry, netlink_xfrm::MINIOS_NET_NETLINK_XFRM_AE_LVAL |
+                                       netlink_xfrm::MINIOS_NET_NETLINK_XFRM_AE_CE);
+    }
 }
 
 void hard_expire_locked(usize index) {
@@ -328,6 +389,7 @@ bool evaluate_state_time_locked(usize index, u64 now) {
     if (soft) {
         (void)queue_soft_expire_locked(index);
     }
+    check_aevent_locked(index, now);
     return true;
 }
 
@@ -377,6 +439,7 @@ void account_state_locked(usize index, u64 bytes, u64 now) {
     if (soft) {
         (void)queue_soft_expire_locked(index);
     }
+    check_aevent_locked(index, now);
 }
 
 usize find_matching_locked(u8 family, u8 protocol, const u8* destination, u32 spi, usize polarity);
@@ -389,7 +452,7 @@ void account_state(u8 family, u8 protocol, const u8 destination[MINIOS_NET_IPSEC
             account_state_locked(index, bytes, arch::timer::ticks());
         }
     }
-    drain_pending_expires();
+    drain_pending_notifications();
 }
 
 u32 read_be32(const u8* data) {
@@ -1392,7 +1455,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
             }
         }
     }
-    drain_pending_expires();
+    drain_pending_notifications();
     if (notify_acquire) {
         (void)pfkey::notify_acquire(acquire);
         (void)netlink_xfrm::notify_acquire(acquire);
@@ -1745,6 +1808,9 @@ void ipsec_reset_all() {
     for (auto& pending : g_pending_expires) {
         pending = {};
     }
+    for (auto& pending : g_pending_aevents) {
+        pending = {};
+    }
 }
 
 usize ipsec_sa_count() {
@@ -1774,7 +1840,7 @@ bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out) {
             available = true;
         }
     }
-    drain_pending_expires();
+    drain_pending_notifications();
     return available;
 }
 
@@ -1864,6 +1930,7 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     entry.event_timer_threshold = state.event_timer_threshold;
     entry.extra_flags = state.extra_flags;
     entry.add_tick = arch::timer::ticks();
+    entry.ae_last_timer_tick = entry.add_tick;
     entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
     sync::IrqLockGuard guard(g_ipsec_lock);
     const auto existing = find_matching_locked(entry.family, entry.protocol, entry.destination, entry.spi, 0);
@@ -1926,6 +1993,13 @@ i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, c
     }
     if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_EXTRA_FLAGS) != 0) {
         entry.extra_flags = update.extra_flags;
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_REPLAY) != 0 ||
+        (update.mask & MINIOS_NET_IPSEC_AE_UPDATE_REPLAY_THRESHOLD) != 0) {
+        entry.ae_last_replay_seq = static_cast<u32>(entry.replay_max_sequence);
+    }
+    if ((update.mask & MINIOS_NET_IPSEC_AE_UPDATE_EVENT_TIMER_THRESHOLD) != 0) {
+        entry.ae_last_timer_tick = arch::timer::ticks();
     }
     return 0;
 }
@@ -2112,6 +2186,11 @@ bool ipsec_flush_states(u8 protocol) {
         }
     }
     for (auto& pending : g_pending_expires) {
+        if (protocol == 0 || pending.state.protocol == protocol) {
+            pending = {};
+        }
+    }
+    for (auto& pending : g_pending_aevents) {
         if (protocol == 0 || pending.state.protocol == protocol) {
             pending = {};
         }
@@ -2464,7 +2543,7 @@ bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header) {
     const auto result = inbound_ah_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6,
                                           ipv6_header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET, header_copy,
                                           MINIOS_NET_IPSEC_IPV6_HEADER_BYTES);
-    drain_pending_expires();
+    drain_pending_notifications();
     return result;
 }
 
@@ -2492,7 +2571,7 @@ bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header)
     memcpy(destination, header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
     const auto result =
         inbound_ah_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination, header_copy, header_length);
-    drain_pending_expires();
+    drain_pending_notifications();
     return result;
 }
 
@@ -2502,7 +2581,7 @@ bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header) {
         return false;
     }
     const auto result = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV6, skb->dst_ip6);
-    drain_pending_expires();
+    drain_pending_notifications();
     return result;
 }
 
@@ -2514,7 +2593,7 @@ bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header
     u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     memcpy(destination, ipv4_header + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, 4);
     const auto result = inbound_esp_common(skb, next_header, MINIOS_NET_IPSEC_FAMILY_IPV4, destination);
-    drain_pending_expires();
+    drain_pending_notifications();
     return result;
 }
 

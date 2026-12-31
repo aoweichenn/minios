@@ -85,9 +85,6 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_AUTH_TRUNC = 20;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_REPLAY_ESN_VAL = 23;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_EXTRA_FLAGS = 24;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR = 33;
-constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_RTHR = 1U << 0;
-constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_ETHR = 1U << 3;
-constexpr u32 MINIOS_NET_NETLINK_XFRM_AE_CU = 1U << 6;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET = 2;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AF_INET6 = 10;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT = 0;
@@ -1972,6 +1969,13 @@ bool notify_expire(const IpsecStateSnapshot& state, bool hard) {
         }
     }
     return delivered;
+}
+
+bool notify_aevent(const IpsecStateSnapshot& state, u32 flags) {
+    if (state.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && state.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return false;
+    }
+    return broadcast_aevent(state, flags);
 }
 
 fs::File* create(usize protocol) {

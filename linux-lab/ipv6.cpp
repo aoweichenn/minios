@@ -2304,12 +2304,17 @@ constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_EXPIRE = 2;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_UNSUPPORTED = 4;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_GROUP_AEVENTS = 1U << 4;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_RTHR = 1U << 0;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_RVAL = 1U << 1;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_ETHR = 1U << 3;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_CU = 1U << 6;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_BYTES = 1234;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_PACKETS = 7;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_REPLAY_THRESHOLD = 12;
 constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_EVENT_TIMER_THRESHOLD = 7;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_REPLAY_THRESHOLD_LOW = 2;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_EVENT_TIMER_THRESHOLD_LOW = 1;
+constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_CAUSE_REPLAY = MINIOS_LAB_IPV6_NL_AE_RVAL | (1U << 4);
+constexpr uint32_t MINIOS_LAB_IPV6_NL_AE_CAUSE_TIMER = (1U << 2) | (1U << 5);
 constexpr uint16_t MINIOS_LAB_IPV6_NL_ACQUIRE_PORT = 54321;
 constexpr size_t MINIOS_LAB_IPV6_NL_USER_ACQUIRE_BYTES = 280;
 constexpr int32_t MINIOS_LAB_IPV6_NL_ERRNO_EOPNOTSUPP = 95;
@@ -2794,6 +2799,52 @@ bool nl_check_state_lifetime(const uint8_t* reply, size_t received, uint32_t exp
         return false;
     }
     return info.curlft.fields[0] > 0;
+}
+
+bool nl_check_aevent_message(const uint8_t* reply, size_t received, uint32_t expected_flags, uint32_t expected_spi,
+                             uint32_t expected_replay_seq, uint32_t expected_replay_bitmap, uint64_t expected_packets) {
+    if (received < sizeof(LabNetlinkHeader) + sizeof(LabXfrmAeventId)) {
+        return false;
+    }
+    LabNetlinkHeader header{};
+    memcpy(&header, reply, sizeof(header));
+    if (header.type != MINIOS_LAB_IPV6_NL_MSG_NEWAE || header.sequence != 0) {
+        return false;
+    }
+    if (header.pid != 0) {
+        return false;
+    }
+    if (header.length != static_cast<uint32_t>(received)) {
+        return false;
+    }
+    LabXfrmAeventId aevent{};
+    memcpy(&aevent, reply + sizeof(LabNetlinkHeader), sizeof(aevent));
+    if (aevent.flags != expected_flags) {
+        return false;
+    }
+    if (aevent.sa_id.proto != MINIOS_LAB_IPV6_NL_PROTO_AH || ntohl(aevent.sa_id.spi) != expected_spi) {
+        return false;
+    }
+    const uint8_t* attrs = reply + sizeof(LabNetlinkHeader) + sizeof(LabXfrmAeventId);
+    const auto attrs_length = static_cast<size_t>(received) - sizeof(LabNetlinkHeader) - sizeof(LabXfrmAeventId);
+    const uint8_t* data = nullptr;
+    size_t length = 0;
+    if (!nl_find_attr(attrs, attrs_length, MINIOS_LAB_IPV6_NL_ATTR_LTIME_VAL, data, length) ||
+        length != sizeof(LabXfrmLifetimeCur)) {
+        return false;
+    }
+    LabXfrmLifetimeCur ltime{};
+    memcpy(&ltime, data, sizeof(ltime));
+    if (ltime.fields[1] != expected_packets) {
+        return false;
+    }
+    if (!nl_find_attr(attrs, attrs_length, MINIOS_LAB_IPV6_NL_ATTR_REPLAY_VAL, data, length) ||
+        length != sizeof(LabXfrmReplayState)) {
+        return false;
+    }
+    LabXfrmReplayState replay{};
+    memcpy(&replay, data, sizeof(replay));
+    return replay.seq == expected_replay_seq && replay.bitmap == expected_replay_bitmap;
 }
 
 int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
@@ -3549,27 +3600,171 @@ int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
         close(expire_subscriber);
         return 51;
     }
-    close(expire_client);
-    close(expire_subscriber);
-    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY,
-                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 49)) {
+    const uint32_t low_replay_threshold = MINIOS_LAB_IPV6_NL_AE_REPLAY_THRESHOLD_LOW;
+    LabXfrmReplayState zero_replay{};
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_NEWAE, MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK,
+                  49)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 52;
+    }
+    aevent.flags = 0;
+    aevent.reqid = 0;
+    aevent.sa_id.spi = htonl(MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI);
+    if (!nl_append(message, &aevent, sizeof(aevent))) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 52;
+    }
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_REPLAY_VAL, &zero_replay, sizeof(zero_replay))) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 52;
+    }
+    if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_REPLAY_THRESH, &low_replay_threshold,
+                        sizeof(low_replay_threshold))) {
+        close(expire_client);
+        close(expire_subscriber);
         return 52;
     }
     nl_finish(message);
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 49, 0)) {
-        return 52;
-    }
-    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHSA,
-                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 50)) {
+        close(expire_client);
+        close(expire_subscriber);
         return 53;
     }
-    const uint8_t flush_lifetime_proto = 0;
-    if (!nl_append(message, &flush_lifetime_proto, 1)) {
-        return 53;
+    received = 0;
+    if (!nl_wait(expire_subscriber, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 54;
+    }
+    if (!nl_check_aevent_message(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_NL_AE_CU,
+                                 MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI, 0, 0, MINIOS_LAB_IPV6_NL_AE_PACKETS)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 55;
+    }
+    for (int32_t packet = 0; packet < 2; ++packet) {
+        if (sendto(expire_client, "ae-replay", 9, 0, reinterpret_cast<const sockaddr*>(&expire_destination),
+                   sizeof(expire_destination)) != 9) {
+            close(expire_client);
+            close(expire_subscriber);
+            return 56;
+        }
+    }
+    received = 0;
+    if (!nl_wait(expire_subscriber, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 57;
+    }
+    if (!nl_check_aevent_message(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_NL_AE_CAUSE_REPLAY,
+                                 MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI, 2, 3, 11)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 58;
+    }
+    const uint32_t low_timer_threshold = MINIOS_LAB_IPV6_NL_AE_EVENT_TIMER_THRESHOLD_LOW;
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_NEWAE, MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK,
+                  50)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 59;
+    }
+    if (!nl_append(message, &aevent, sizeof(aevent)) ||
+        !nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_ETIMER_THRESH, &low_timer_threshold,
+                        sizeof(low_timer_threshold))) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 59;
     }
     nl_finish(message);
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 50, 0)) {
-        return 53;
+        close(expire_client);
+        close(expire_subscriber);
+        return 60;
+    }
+    received = 0;
+    if (!nl_wait(expire_subscriber, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 61;
+    }
+    if (!nl_check_aevent_message(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_NL_AE_CU,
+                                 MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI, 2, 3, 11)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 62;
+    }
+    timespec ae_timer_delay{1, 150000000L};
+    if (nanosleep(&ae_timer_delay, nullptr) != 0) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 63;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_GETSA, MINIOS_LAB_IPV6_NL_FLAG_REQUEST, 51)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 64;
+    }
+    expired_id.spi = htonl(MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI);
+    if (!nl_append(message, &expired_id, sizeof(expired_id))) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 64;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 64;
+    }
+    received = 0;
+    if (!nl_wait(expire_subscriber, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 65;
+    }
+    if (!nl_check_aevent_message(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_NL_AE_CAUSE_TIMER,
+                                 MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI, 2, 3, 11)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 66;
+    }
+    received = 0;
+    if (!nl_wait(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_NL_WAIT_MS, received)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 67;
+    }
+    if (!nl_check_state_lifetime(reply, static_cast<size_t>(received), 51, MINIOS_LAB_IPV6_NL_SOFT_EXPIRE_SPI, 1,
+                                 UINT64_MAX, 11)) {
+        close(expire_client);
+        close(expire_subscriber);
+        return 67;
+    }
+    close(expire_client);
+    close(expire_subscriber);
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHPOLICY,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 52)) {
+        return 68;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 52, 0)) {
+        return 68;
+    }
+    if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHSA,
+                  MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK, 53)) {
+        return 69;
+    }
+    const uint8_t flush_lifetime_proto = 0;
+    if (!nl_append(message, &flush_lifetime_proto, 1)) {
+        return 69;
+    }
+    nl_finish(message);
+    if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 53, 0)) {
+        return 69;
     }
     return 0;
 }

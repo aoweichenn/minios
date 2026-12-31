@@ -10,6 +10,10 @@ namespace sched {
 struct WaitQueueHead;
 }
 
+namespace net {
+struct IpsecPolicySnapshot;
+}
+
 namespace net::pfkey {
 
 constexpr u16 MINIOS_NET_PFKEY_SOCKET_FAMILY = 15;
@@ -26,5 +30,6 @@ using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
 [[nodiscard]] i64 send(fs::File& file, const void* data, usize length);
 [[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize length, ReceiveCopy copy, bool nonblocking);
 [[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
+[[nodiscard]] bool notify_acquire(const IpsecPolicySnapshot& policy);
 
 }  // namespace net::pfkey

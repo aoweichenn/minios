@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/ usr / bin / env python3
 """用同一份静态 ELF 分别启动 Linux 和第 20 课，逐个比较标准输出和退出状态。"""
 
 import argparse
@@ -81,7 +81,7 @@ MINIOS_TEST_LINUX_TCC_FILE_MAP = (
 
 
 def initramfs(programs, dynamic_files, tool_files):
-    # newc 的每个头部含 13 个定长十六进制字段。文件名和载荷分别对齐至 4 字节。
+#newc 的每个头部含 13 个定长十六进制字段。文件名和载荷分别对齐至 4 字节。
     archive = bytearray()
 
     def entry(name, mode, data=b"", major=0, minor=0):
@@ -148,7 +148,7 @@ def check_pipe_samples(text, log):
             raise RuntimeError(f"{name} 暂存分配或全部管道提交次数异常 {sample}，见 {log}")
         if not 1 <= sample["pages"] <= min(allocations, 2):
             raise RuntimeError(f"{name} 在用暂存页峰值异常 {sample}，见 {log}")
-    # records 每种尺寸有 2 × 48 条，最大的是 4097 字节，恰好需要两次后端提交。
+#records 每种尺寸有 2 × 48 条，最大的是 4097 字节，恰好需要两次后端提交。
     for name, size, writes in (("short", 1024, 1), ("bulk", 8 << 20, 2048),
                                ("records", 2 * 48 * 4097, 2 * 48 * 2), ("pipeline", 13, 1)):
         sample = samples.get(name, {})
@@ -228,7 +228,7 @@ def main():
     subprocess.run(["make", "--no-print-directory", f"BUILD_DIR={build}", str(build / "linux_raw.elf")], check=True)
     sources = ("hello", "pipe", "http", "process", "fs", "mmap", "tty", "ipv6", "tail", "compile", "sysvipc")
     for source in sources:
-        optimization = "-Os" if source == "ipv6" else "-O2"
+        optimization = "-Os" if source in {"ipv6", "fs"} else "-O2"
         subprocess.run([compiler / "clang++", "--target=riscv64-linux-musl", "-march=rv64gc", "-mabi=lp64d",
                         "-std=c++20", "-nostdinc++", "-fno-exceptions", "-fno-rtti", optimization, "--sysroot", root,
                         "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-I.", "-c", f"linux-lab/{source}.cpp",

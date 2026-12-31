@@ -21,6 +21,7 @@ constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV4 = 4;
 constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV6 = 6;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TRANSPORT = 0;
 constexpr u8 MINIOS_NET_IPSEC_MODE_TUNNEL = 1;
+constexpr u8 MINIOS_NET_IPSEC_MODE_ANY = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
@@ -66,6 +67,9 @@ struct IpsecPolicySnapshot {
     u16 destination_port = 0;
     u8 action = 0;
     u8 facade_protocol = 0;
+    u8 template_mode = MINIOS_NET_IPSEC_MODE_ANY;
+    u8 template_source[16]{};
+    u8 template_destination[16]{};
     u32 priority = 0;
 };
 
@@ -86,7 +90,7 @@ void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header);
 [[nodiscard]] bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_protocol,
                                                const u8* upper_header, usize upper_length, bool decapsulated,
-                                               u8 applied_protocol);
+                                               u8 applied_protocol, bool tunneled);
 
 // IPv4 传输模式：IPv4 地址以主机字节序传入，IPv6 公共路径保持不变。
 [[nodiscard]] bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb,
@@ -96,6 +100,7 @@ void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
 [[nodiscard]] bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
 [[nodiscard]] bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, const u8* upper_header,
-                                                    usize upper_length, bool decapsulated, u8 applied_protocol);
+                                                    usize upper_length, bool decapsulated, u8 applied_protocol,
+                                                    bool tunneled);
 
 }  // namespace net

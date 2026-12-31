@@ -173,6 +173,15 @@ void copy_to_xfrm_address(u8 family, const u8 source[MINIOS_NET_NETLINK_XFRM_ADD
     memcpy(destination.bytes, source, MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES);
 }
 
+bool template_addresses_are_zero(const u8* address) {
+    for (usize i = 0; i < MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES; ++i) {
+        if (address[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct XfrmId {
     XfrmAddress daddr;
     u32 spi;
@@ -605,11 +614,16 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
     }
     if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
         XfrmUserTmpl tmpl{};
-        copy_to_xfrm_address(policy.family, policy.destination, tmpl.id.daddr);
+        const bool missing_source = template_addresses_are_zero(policy.template_source);
+        const bool missing_destination = template_addresses_are_zero(policy.template_destination);
+        const u8* const source = missing_source ? policy.source : policy.template_source;
+        const u8* const destination = missing_destination ? policy.destination : policy.template_destination;
+        copy_to_xfrm_address(policy.family, destination, tmpl.id.daddr);
         tmpl.id.proto = policy.facade_protocol;
         tmpl.family = ipsec_family_to_xfrm(policy.family);
-        copy_to_xfrm_address(policy.family, policy.source, tmpl.saddr);
-        tmpl.mode = MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT;
+        copy_to_xfrm_address(policy.family, source, tmpl.saddr);
+        tmpl.mode = policy.template_mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL
+                                                                         : MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT;
         tmpl.share = MINIOS_NET_NETLINK_XFRM_SHARE_ANY;
         tmpl.aalgos = MINIOS_NET_NETLINK_XFRM_ALGO_MASK_ALL;
         tmpl.ealgos = MINIOS_NET_NETLINK_XFRM_ALGO_MASK_ALL;
@@ -1098,6 +1112,9 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     }
     bool template_present = false;
     u8 facade_protocol = 0;
+    u8 template_mode = MINIOS_NET_IPSEC_MODE_ANY;
+    u8 template_source[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
+    u8 template_destination[MINIOS_NET_NETLINK_XFRM_ADDRESS_BYTES]{};
     const auto* const attributes = payload + sizeof(XfrmUserpolicyInfo);
     const auto attributes_length = payload_length - sizeof(XfrmUserpolicyInfo);
     usize attribute_offset = 0;
@@ -1133,7 +1150,8 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
         if (template_family != family) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
         }
-        if (tmpl.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT) {
+        if (tmpl.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT &&
+            tmpl.mode != MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL) {
             return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
         }
         if (tmpl.id.proto != MINIOS_NET_IPSEC_PROTOCOL_AH && tmpl.id.proto != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
@@ -1141,6 +1159,10 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
         }
         template_present = true;
         facade_protocol = tmpl.id.proto;
+        template_mode = tmpl.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
+                                                                              : MINIOS_NET_IPSEC_MODE_TRANSPORT;
+        copy_xfrm_address(family, tmpl.saddr, template_source);
+        copy_xfrm_address(family, tmpl.id.daddr, template_destination);
         attribute_offset += align_up(attribute_length);
     }
     if (attribute_offset != attributes_length) {
@@ -1176,6 +1198,9 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
     policy.destination_port = destination_port;
     policy.action = action;
     policy.facade_protocol = template_present ? facade_protocol : 0;
+    policy.template_mode = template_present ? template_mode : MINIOS_NET_IPSEC_MODE_ANY;
+    memcpy(policy.template_source, template_source, sizeof(policy.template_source));
+    memcpy(policy.template_destination, template_destination, sizeof(policy.template_destination));
     policy.priority = info.priority;
     const bool exists = policy_exists(info.sel, direction);
     if (exists && (header.flags & MINIOS_NET_NETLINK_XFRM_NLM_F_EXCL)) {

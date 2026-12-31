@@ -2046,6 +2046,10 @@ constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DESCRIPTOR_SALT_OFFSET = 80;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_TREE_BYTES = 4096;
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA256 = 9000;
 constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_DATA_SIZE_SHA512 = 5000;
+constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_GETFLAGS = 0x80086601U;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_FLAG = 0x00100000ULL;
+constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_STATX_BASIC_MASK = 0x7ff;
+constexpr uint64_t MINIOS_LAB_FS_OVL_ADV_STATX_ATTR_VERITY = 0x00200000ULL;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_ALG = 1;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_ALG = 2;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_BLOCK_BYTES = 4096;
@@ -21182,6 +21186,25 @@ int32_t run_overlay_fsverity_checks() {
         close(sha256_fd);
         return 3;
     }
+    uint64_t verity_flags = 1;
+    if (syscall(SYS_ioctl, sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_GETFLAGS, &verity_flags) != 0) {
+        close(sha256_fd);
+        return 3;
+    }
+    if (verity_flags != 0) {
+        close(sha256_fd);
+        return 3;
+    }
+    LabStatx verity_statx{};
+    if (syscall(SYS_statx, AT_FDCWD, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_FILE, 0,
+                MINIOS_LAB_FS_OVL_ADV_STATX_BASIC_MASK, &verity_statx) != 0) {
+        close(sha256_fd);
+        return 3;
+    }
+    if ((verity_statx.attributes & MINIOS_LAB_FS_OVL_ADV_STATX_ATTR_VERITY) != 0) {
+        close(sha256_fd);
+        return 3;
+    }
     uint8_t salt[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SALT_BYTES]{};
     for (size_t i = 0; i < sizeof(salt); ++i) {
         salt[i] = static_cast<uint8_t>(i);
@@ -21205,6 +21228,29 @@ int32_t run_overlay_fsverity_checks() {
     }
     if (memcmp(measured.digest, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_DIGEST,
                MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES) != 0) {
+        close(sha256_fd);
+        return 5;
+    }
+    verity_flags = 0;
+    if (syscall(SYS_ioctl, sha256_fd, MINIOS_LAB_FS_OVL_ADV_FSVERITY_IOCTL_GETFLAGS, &verity_flags) != 0) {
+        close(sha256_fd);
+        return 5;
+    }
+    if (verity_flags != MINIOS_LAB_FS_OVL_ADV_FSVERITY_FLAG) {
+        close(sha256_fd);
+        return 5;
+    }
+    verity_statx = {};
+    if (syscall(SYS_statx, AT_FDCWD, MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_FILE, 0,
+                MINIOS_LAB_FS_OVL_ADV_STATX_BASIC_MASK, &verity_statx) != 0) {
+        close(sha256_fd);
+        return 5;
+    }
+    if ((verity_statx.attributes & MINIOS_LAB_FS_OVL_ADV_STATX_ATTR_VERITY) == 0) {
+        close(sha256_fd);
+        return 5;
+    }
+    if ((verity_statx.attributes_mask & MINIOS_LAB_FS_OVL_ADV_STATX_ATTR_VERITY) == 0) {
         close(sha256_fd);
         return 5;
     }

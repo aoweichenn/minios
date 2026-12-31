@@ -10,6 +10,8 @@ namespace {
 constexpr u64 MINIOS_FS_VERITY_IOC_ENABLE = 0x40806685ULL;
 constexpr u64 MINIOS_FS_VERITY_IOC_MEASURE = 0xc0046686ULL;
 constexpr u64 MINIOS_FS_VERITY_IOC_READ_METADATA = 0xc0286687ULL;
+constexpr u64 MINIOS_FS_VERITY_IOC_GETFLAGS = 0x80086601ULL;
+constexpr u64 MINIOS_FS_VERITY_GETFLAGS_VERITY_MASK = 0x00100000ULL;
 constexpr u32 MINIOS_FS_VERITY_ENABLE_VERSION = 1;
 constexpr u32 MINIOS_FS_VERITY_HASH_SHA256 = 1;
 constexpr u32 MINIOS_FS_VERITY_HASH_SHA512 = 2;
@@ -695,6 +697,19 @@ i64 verity_ioctl(File* file, u64 request, u64 argument) {
     }
     if (request == MINIOS_FS_VERITY_IOC_READ_METADATA) {
         return read_metadata(*file, argument);
+    }
+    if (request == MINIOS_FS_VERITY_IOC_GETFLAGS) {
+        if (!file->inode->verity_capable) {
+            return MINIOS_FS_VERITY_ERR_ENOTTY;
+        }
+        if (!argument) {
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+        const u64 flags = file->inode->verity_active ? MINIOS_FS_VERITY_GETFLAGS_VERITY_MASK : 0;
+        if (!proc::syscall::copy_to_user(argument, &flags, sizeof(flags))) {
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+        return 0;
     }
     return MINIOS_FS_VERITY_ERR_ENOTTY;
 }

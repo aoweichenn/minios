@@ -360,6 +360,7 @@ constexpr i64 MINIOS_PROC_LINUX_EPERM_CODE = -1;
 constexpr i64 MINIOS_PROC_LINUX_EEXIST_CODE = -17;
 constexpr i64 MINIOS_PROC_LINUX_E2BIG_CODE = -7;
 constexpr u32 MINIOS_PROC_LINUX_STATX_BASIC_MASK = 0x7ff;
+constexpr u64 MINIOS_PROC_LINUX_STATX_ATTR_VERITY = 0x00200000ULL;
 constexpr u64 MINIOS_PROC_LINUX_STATX_SYNC_TYPE_MASK = 0x6000;
 constexpr u64 MINIOS_PROC_LINUX_STATX_BLOCK_BYTES = 512;
 struct Limit {
@@ -1506,6 +1507,14 @@ void fill_statx_times(Statx& data, const fs::Inode& inode) {
     data.mtime = {seconds, static_cast<u32>(nanoseconds), 0};
 }
 
+void fill_statx_attributes(Statx& data, const fs::Inode& inode) {
+    if (!inode.verity_active) {
+        return;
+    }
+    data.attributes |= MINIOS_PROC_LINUX_STATX_ATTR_VERITY;
+    data.attributes_mask |= MINIOS_PROC_LINUX_STATX_ATTR_VERITY;
+}
+
 i64 stat_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t stat_address, u64 flags) {
     if (flags & ~(MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG | MINIOS_PROC_LINUX_AT_EMPTY_PATH_FLAG)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -1587,6 +1596,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
                 size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
             data.device_minor = 1;
             fill_statx_times(data, *file->inode);
+            fill_statx_attributes(data, *file->inode);
             return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
@@ -1618,6 +1628,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
         size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
     data.device_minor = 1;
     fill_statx_times(data, *inode);
+    fill_statx_attributes(data, *inode);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 

@@ -2185,6 +2185,7 @@ constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SEARCH = 10;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_READ = 11;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT = 15;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INVALIDATE = 21;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT = 22;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_MOVE = 30;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CAPABILITIES = 31;
@@ -30825,6 +30826,93 @@ int32_t run_keyring_abi_checks() {
     if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
                 static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {
         return 19;
+    }
+    if (running_minios()) {
+        constexpr char MINIOS_LAB_FS_KEY_PERSISTENT_PAYLOAD[] = "persistent-secret";
+        constexpr char MINIOS_LAB_FS_KEY_PERSISTENT_DESCRIBE[] = "keyring;0;0;3f3f0000;_persistent.0\n";
+        errno = 0;
+        const auto persistent =
+            syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1), session, 0, 0);
+        if (persistent <= 0) {
+            return 20;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1), session, 0, 0) !=
+            persistent) {
+            return 20;
+        }
+        memset(line, 0, sizeof(line));
+        described = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, persistent, line, sizeof(line), 0);
+        if (described != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_PERSISTENT_DESCRIBE))) {
+            return 21;
+        }
+        if (strcmp(line, MINIOS_LAB_FS_KEY_PERSISTENT_DESCRIBE) != 0) {
+            return 21;
+        }
+        const auto persistent_key = syscall(SYS_add_key, "user", "persistent-key", MINIOS_LAB_FS_KEY_PERSISTENT_PAYLOAD,
+                                            strlen(MINIOS_LAB_FS_KEY_PERSISTENT_PAYLOAD), persistent);
+        if (persistent_key <= 0) {
+            return 22;
+        }
+        char persistent_payload[MINIOS_LAB_FS_KEY_PAYLOAD_BYTES]{};
+        const auto persistent_required = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, persistent_key, 0, 0, 0);
+        if (persistent_required != static_cast<long>(strlen(MINIOS_LAB_FS_KEY_PERSISTENT_PAYLOAD))) {
+            return 22;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, persistent_key, persistent_payload,
+                    sizeof(persistent_payload), 0) != persistent_required) {
+            return 22;
+        }
+        if (memcmp(persistent_payload, MINIOS_LAB_FS_KEY_PERSISTENT_PAYLOAD,
+                   static_cast<size_t>(persistent_required)) != 0) {
+            return 22;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, session, "user", "persistent-key", 0) != persistent_key) {
+            return 23;
+        }
+        const auto replacement_session =
+            syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-keyring-session-2", 0, 0, 0);
+        if (replacement_session <= 0 || replacement_session == session) {
+            return 24;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1),
+                    replacement_session, 0, 0) != persistent) {
+            return 24;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, replacement_session, "user", "persistent-key", 0) !=
+            persistent_key) {
+            return 25;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, persistent, replacement_session, 0, 0) != 0) {
+            return 26;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1),
+                    replacement_session, 0, 0) != persistent) {
+            return 27;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, replacement_session, "user", "persistent-key", 0) !=
+            persistent_key) {
+            return 27;
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1), persistent_key, 0,
+                    0) != -1 ||
+            errno != ENOTDIR) {
+            return 29;
+        }
+        const auto persistent_restricted =
+            syscall(SYS_add_key, "keyring", "persistent-restricted", nullptr, 0, replacement_session);
+        if (persistent_restricted <= 0) {
+            return 29;
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING, persistent_restricted, 0, 0, 0) != 0) {
+            return 29;
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT, static_cast<unsigned long>(-1),
+                    persistent_restricted, 0, 0) != -1 ||
+            errno != EPERM) {
+            return 30;
+        }
     }
     return 0;
 }

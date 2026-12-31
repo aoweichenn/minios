@@ -65,6 +65,8 @@ constexpr char MINIOS_FS_KEYRING_DESC_PROCESS[] = "_pid";
 constexpr char MINIOS_FS_KEYRING_DESC_THREAD[] = "_tid";
 constexpr char MINIOS_FS_KEYRING_DESC_USER_PREFIX[] = "_uid.";
 constexpr char MINIOS_FS_KEYRING_DESC_USER_SESSION_PREFIX[] = "_uid_ses.";
+constexpr char MINIOS_FS_KEYRING_DESC_PERSISTENT_PREFIX[] = "_persistent.";
+constexpr u64 MINIOS_FS_KEYRING_PERSISTENT_EXPIRY_SECONDS = 3ULL * 24ULL * 3600ULL;
 constexpr char MINIOS_FS_KEYRING_HEX_DIGITS_LOWER[] = "0123456789abcdef";
 
 enum class KeyKind : u8 {
@@ -97,6 +99,7 @@ struct UserKeyringRecord {
     u32 uid = 0;
     u32 user_serial = 0;
     u32 session_serial = 0;
+    u32 persistent_serial = 0;
 };
 
 sync::IrqSpinLock g_keyring_lock;
@@ -379,6 +382,28 @@ void append_uid_desc(char* out, const char* prefix, u32 id) {
     }
 }
 
+UserKeyringRecord* find_or_create_user_record_locked(u32 uid, bool create) {
+    for (usize i = 0; i < MINIOS_FS_KEYRING_USER_KEYRING_LIMIT; ++i) {
+        if (g_user_keyrings[i].used && g_user_keyrings[i].uid == uid) {
+            return &g_user_keyrings[i];
+        }
+    }
+    if (!create) {
+        return nullptr;
+    }
+    for (usize i = 0; i < MINIOS_FS_KEYRING_USER_KEYRING_LIMIT; ++i) {
+        if (g_user_keyrings[i].used) {
+            continue;
+        }
+        auto& record = g_user_keyrings[i];
+        record = {};
+        record.used = true;
+        record.uid = uid;
+        return &record;
+    }
+    return nullptr;
+}
+
 i64 link_object_locked(usize key_index, usize ring_index) {
     auto& key = g_keyring_objects[key_index];
     auto& ring = g_keyring_objects[ring_index];
@@ -499,28 +524,12 @@ i64 create_special_ring_locked(sched::Task* task, i64 id, bool create, char* des
     }
     if (id == MINIOS_FS_KEYRING_SPEC_USER || id == MINIOS_FS_KEYRING_SPEC_USER_SESSION) {
         const auto uid = process.fsuid;
-        UserKeyringRecord* record = nullptr;
-        for (usize i = 0; i < MINIOS_FS_KEYRING_USER_KEYRING_LIMIT; ++i) {
-            if (g_user_keyrings[i].used && g_user_keyrings[i].uid == uid) {
-                record = &g_user_keyrings[i];
-                break;
-            }
-        }
+        UserKeyringRecord* record = find_or_create_user_record_locked(uid, create);
         if (!record) {
             if (!create) {
                 return MINIOS_FS_KEYRING_ERR_ENOKEY;
             }
-            for (usize i = 0; i < MINIOS_FS_KEYRING_USER_KEYRING_LIMIT; ++i) {
-                if (!g_user_keyrings[i].used) {
-                    record = &g_user_keyrings[i];
-                    record->used = true;
-                    record->uid = uid;
-                    break;
-                }
-            }
-            if (!record) {
-                return MINIOS_FS_KEYRING_ERR_ENOSPC;
-            }
+            return MINIOS_FS_KEYRING_ERR_ENOSPC;
         }
         char local_desc[MINIOS_FS_KEYRING_USER_DESC_BYTES]{};
         auto& serial_slot = id == MINIOS_FS_KEYRING_SPEC_USER ? record->user_serial : record->session_serial;
@@ -1344,6 +1353,103 @@ i64 keyring_capabilities(u8* out, usize capacity, usize& required) {
         out[1] = static_cast<u8>(MINIOS_FS_KEYRING_CAPABILITY_FLAGS1_VALUE);
     }
     return 0;
+}
+
+void reset_persistent_expiry_locked(KeyObject& object) {
+    const auto now = now_ticks();
+    const auto max_seconds = (UINT64_MAX - now) / MINIOS_FS_KEYRING_TICKS_PER_SECOND;
+    if (MINIOS_FS_KEYRING_PERSISTENT_EXPIRY_SECONDS > max_seconds) {
+        object.expiry_tick = UINT64_MAX;
+        return;
+    }
+    object.expiry_tick = now + MINIOS_FS_KEYRING_PERSISTENT_EXPIRY_SECONDS * MINIOS_FS_KEYRING_TICKS_PER_SECOND;
+}
+
+i64 keyring_get_persistent(sched::Task& task, u32 uid, i64 destination_ring) {
+    if (!task.process) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    const auto& process = *task.process;
+    auto target_uid = uid;
+    if (uid == UINT32_MAX) {
+        target_uid = process.uid;
+    } else if (uid != process.uid && uid != process.euid) {
+        if (!proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SETUID)) {
+            return MINIOS_FS_KEYRING_ERR_EPERM;
+        }
+    }
+    sync::IrqLockGuard guard(g_keyring_lock);
+    ensure_initialized_locked();
+    const auto destination_serial = resolve_serial_locked(&task, destination_ring, true, true);
+    if (destination_serial < 0) {
+        return destination_serial;
+    }
+    usize destination_index = 0;
+    if (!find_slot_locked(static_cast<u32>(destination_serial), destination_index)) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    auto& destination = g_keyring_objects[destination_index];
+    const auto destination_state = state_error_locked(destination);
+    if (destination_state < 0) {
+        return destination_state;
+    }
+    if (!has_permission_locked(destination, &task, MINIOS_FS_KEYRING_PERMISSION_WRITE)) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (destination.restricted) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    auto* const record = find_or_create_user_record_locked(target_uid, true);
+    if (!record) {
+        return MINIOS_FS_KEYRING_ERR_ENOSPC;
+    }
+    usize persistent_index = 0;
+    i64 serial = MINIOS_FS_KEYRING_ERR_ENOKEY;
+    bool existing = false;
+    if (record->persistent_serial) {
+        if (find_slot_locked(record->persistent_serial, persistent_index)) {
+            auto& object = g_keyring_objects[persistent_index];
+            if (object.state != MINIOS_FS_KEYRING_STATE_VALID) {
+                return MINIOS_FS_KEYRING_ERR_EKEYREVOKED;
+            }
+            if (is_expired_locked(object)) {
+                drop_reference_locked(persistent_index);
+                record->persistent_serial = 0;
+            } else {
+                existing = true;
+                serial = static_cast<i64>(object.serial);
+            }
+        } else {
+            record->persistent_serial = 0;
+        }
+    }
+    if (!existing) {
+        char description[MINIOS_FS_KEYRING_USER_DESC_BYTES]{};
+        append_uid_desc(description, MINIOS_FS_KEYRING_DESC_PERSISTENT_PREFIX, target_uid);
+        serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, description, nullptr, 0, target_uid,
+                                      process.fsgid, persistent_index);
+        if (serial < 0) {
+            return serial;
+        }
+        ++g_keyring_objects[persistent_index].refs;
+        record->persistent_serial = static_cast<u32>(serial);
+    }
+    auto& persistent = g_keyring_objects[persistent_index];
+    if (!has_permission_locked(persistent, &task, MINIOS_FS_KEYRING_PERMISSION_LINK)) {
+        if (!existing) {
+            reset_persistent_expiry_locked(persistent);
+        }
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    const auto linked = link_object_locked(persistent_index, destination_index);
+    if (linked < 0) {
+        if (!existing) {
+            reset_persistent_expiry_locked(persistent);
+        }
+        return linked;
+    }
+    reset_persistent_expiry_locked(persistent);
+    return serial;
 }
 
 i64 keyring_verity_add_cert(const char* description, const u8* cert, usize cert_size) {

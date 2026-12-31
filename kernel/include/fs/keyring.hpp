@@ -32,6 +32,8 @@ i64 keyring_add_key(sched::Task& task, const char* type, const char* description
                     i64 ring_id);
 // 解析负值特殊密钥环或已有序列号；create 为真时按需建立特殊密钥环。
 i64 keyring_get_keyring_id(sched::Task& task, i64 id, bool create);
+// 获取/创建指定 UID 的持久密钥环并链接到 destination_ring，每次成功访问重置过期时间。
+i64 keyring_get_persistent(sched::Task& task, u32 uid, i64 destination_ring);
 // 加入指定名称（空指针或空串为匿名）的会话密钥环。
 i64 keyring_join_session(sched::Task& task, const char* name);
 i64 keyring_describe(sched::Task& task, i64 key_id, char* out, usize capacity);

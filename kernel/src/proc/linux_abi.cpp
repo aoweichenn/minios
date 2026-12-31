@@ -287,6 +287,7 @@ constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SEARCH = 10;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_READ = 11;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SET_TIMEOUT = 15;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INVALIDATE = 21;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_PERSISTENT = 22;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_MOVE = 30;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_CAPABILITIES = 31;
@@ -4703,6 +4704,9 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_INVALIDATE) {
         return fs::keyring_invalidate(task, static_cast<i64>(arg2));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_GET_PERSISTENT) {
+        return fs::keyring_get_persistent(task, static_cast<u32>(arg2), static_cast<i64>(arg3));
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING) {
         if (arg3) {

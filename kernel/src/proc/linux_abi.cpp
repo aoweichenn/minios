@@ -3316,9 +3316,15 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     }
     const auto non_thread_allowed = MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK |
                                     MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
-                                    MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG;
+                                    MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
+                                    MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG;
     if ((effective_flags & ~non_thread_allowed) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if ((effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0) {
+        if ((effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) == 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
     }
     if ((effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0) {
         const auto namespace_with_fs = MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG;
@@ -3438,6 +3444,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
         options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
         options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
+        options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
         options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
         const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
@@ -3463,6 +3470,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
     options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
     options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
+    options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
     options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
     const auto child =
@@ -4833,11 +4841,16 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             const auto vm_share = (non_signal & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
             const auto files_share = (non_signal & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
             const auto fs_share = (non_signal & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
+            const auto sighand_share = (non_signal & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
             const auto fork_allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
                                       MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
-                                      MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG;
+                                      MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
+                                      MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG;
             if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
                 if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
+                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                }
+                if (sighand_share && !vm_share) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
                 if (non_signal == 0) {
@@ -4875,6 +4888,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 options.share_vm = vm_share;
                 options.share_files = files_share;
                 options.share_fs = fs_share;
+                options.share_sighand = sighand_share;
                 options.user_stack = vm_share ? b : 0;
                 const auto event = fork_ptrace_event(options, signal);
                 if (namespace_flags == 0) {

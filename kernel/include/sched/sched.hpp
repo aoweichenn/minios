@@ -56,6 +56,7 @@ struct ForkOptions {
     bool share_vm = false;
     bool share_files = false;
     bool share_fs = false;
+    bool share_sighand = false;
     vaddr_t user_stack = 0;
 };
 // 子任务 exec 成功或退出时结束父任务的 CLONE_VFORK 等待；无等待者时无操作。

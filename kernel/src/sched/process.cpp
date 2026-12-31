@@ -10,13 +10,43 @@
 #include <sched/sched.hpp>
 
 namespace sched {
-Process::Process() : fs(new FsContext()) {
+Process::Process() : fs(new FsContext()), handlers(new SignalHandlers()) {
     this->changes.init("process");
 }
 
 Process::~Process() {
+    put_signal_handlers(this->handlers);
+    this->handlers = nullptr;
     put_fs_context(this->fs);
     this->fs = nullptr;
+}
+
+void get_signal_handlers(SignalHandlers* handlers) {
+    if (handlers) {
+        handlers->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+void put_signal_handlers(SignalHandlers* handlers) {
+    if (!handlers) {
+        return;
+    }
+    const auto previous = handlers->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        delete handlers;
+    }
+}
+
+SignalHandlers* clone_signal_handlers(const SignalHandlers* handlers) {
+    if (!handlers) {
+        return nullptr;
+    }
+    auto* const copy = new SignalHandlers();
+    if (!copy) {
+        return nullptr;
+    }
+    memcpy(copy->actions, handlers->actions, sizeof(copy->actions));
+    return copy;
 }
 
 void get_fs_context(FsContext* fs) {
@@ -664,7 +694,7 @@ void drop_records(SignalQueue& queue, u32 number) {
 
 bool queue_process_locked(Process& process, const SignalRecord& record) {
     const auto number = record.number;
-    const auto& action = process.actions[number - 1];
+    const auto& action = process.handlers->actions[number - 1];
     if (!process_has_tracer_locked(process) && ignored(number, action)) {
         return true;
     }
@@ -702,7 +732,7 @@ bool queue_process_locked(Process& process, const SignalRecord& record) {
 bool queue_thread_locked(Task& target, const SignalRecord& record) {
     const auto number = record.number;
     auto& p = *target.process;
-    if (!target.ptrace_tracer && ignored(number, p.actions[number - 1])) {
+    if (!target.ptrace_tracer && ignored(number, p.handlers->actions[number - 1])) {
         return true;
     }
     const auto bit = signal_bit(number);
@@ -1197,7 +1227,7 @@ void detail::notify_change_locked(Process& process) {
 void detail::notify_parent_locked(Process& child, bool exiting) {
     auto& parent = *child.parent;
     detail::notify_change_locked(parent);
-    const auto flags = parent.actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1].flags;
+    const auto flags = parent.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1].flags;
     if (!exiting && (flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
         return;
     }
@@ -2334,7 +2364,7 @@ bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64
 void change_action(u32 number, const SignalAction* replacement, SignalAction& previous) {
     auto& p = *current()->process;
     detail::Registry registry;
-    auto& action = p.actions[number - 1];
+    auto& action = p.handlers->actions[number - 1];
     previous = action;
     if (!replacement) {
         return;
@@ -2368,7 +2398,7 @@ static bool dequeue_locked(Task& task, u64 wanted, Delivery& out) {
     if (!has_record(queue, number)) {
         queue_mask.store(queue_mask.load() & ~bit);
     }
-    out.action = p.actions[index];
+    out.action = p.handlers->actions[index];
     out.number = number;
     out.sender = record.sender_pid;
     out.sender_uid = record.sender_uid;
@@ -2394,7 +2424,7 @@ bool take_signal(u64 wanted, Delivery& out) {
 Delivery default_delivery(Process& process, u32 number) {
     Delivery delivery{};
     delivery.number = number;
-    delivery.action = process.actions[number - 1];
+    delivery.action = process.handlers->actions[number - 1];
     delivery.code = MINIOS_SCHED_SIGNAL_USER_CODE;
     return delivery;
 }
@@ -2512,7 +2542,7 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
                 } else {
                     out = ptrace_injected_delivery(task, p, injected);
                 }
-                out.action = p.actions[out.number - 1];
+                out.action = p.handlers->actions[out.number - 1];
                 task.ptrace_pending_signal_valid = false;
                 have_delivery = true;
             }
@@ -2521,7 +2551,7 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             continue;
         }
         const auto number = out.number;
-        auto& action = p.actions[number - 1];
+        auto& action = p.handlers->actions[number - 1];
         if (ignored(number, action)) {
             continue;
         }

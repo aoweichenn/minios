@@ -407,12 +407,17 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
 class PendingImage {
 public:
     ~PendingImage() {
+        if (this->unshared_handlers_) {
+            sched::put_signal_handlers(this->unshared_handlers_);
+            this->unshared_handlers_ = nullptr;
+        }
         if (this->unshared_files_) {
             fs::fd_table_put(this->unshared_files_);
             this->unshared_files_ = nullptr;
         }
     }
-    i64 prepare(const char* path, ExecArgs& args, bool linux_abi, fs::FdTable* files = nullptr) {
+    i64 prepare(const char* path, ExecArgs& args, bool linux_abi, fs::FdTable* files = nullptr,
+                sched::SignalHandlers* handlers = nullptr) {
         if (!this->space_) {
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }
@@ -525,6 +530,12 @@ public:
                 return MINIOS_PROC_EXEC_MEMORY_ERROR;
             }
         }
+        if (handlers && handlers->refs.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1) {
+            this->unshared_handlers_ = sched::clone_signal_handlers(handlers);
+            if (!this->unshared_handlers_) {
+                return MINIOS_PROC_EXEC_MEMORY_ERROR;
+            }
+        }
         return 0;
     }
 
@@ -560,6 +571,12 @@ public:
             fs::fd_table_put(task.fd_table);
             task.fd_table = replacement;
         }
+        if (this->unshared_handlers_) {
+            auto* const replacement = this->unshared_handlers_;
+            this->unshared_handlers_ = nullptr;
+            sched::put_signal_handlers(task.process->handlers);
+            task.process->handlers = replacement;
+        }
         if (task.mm->linux_abi) {
             if (task.process) {
                 const auto secureexec =
@@ -590,6 +607,7 @@ public:
 private:
     lib::ScopedOwner<mm::MmStruct, mm::mm_put> space_{mm::mm_create()};
     fs::FdTable* unshared_files_ = nullptr;
+    sched::SignalHandlers* unshared_handlers_ = nullptr;
     elf::LoadResult image_{};
     fs::detail::FileCapabilities capabilities_{};
     ExecFileIdentity identity_{};
@@ -622,7 +640,8 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
         return environment;
     }
     PendingImage next;
-    const auto error = next.prepare(path.data(), *args, true, task.fd_table);
+    auto* const handlers = task.process ? task.process->handlers : nullptr;
+    const auto error = next.prepare(path.data(), *args, true, task.fd_table, handlers);
     if (error) {
         return error;
     }

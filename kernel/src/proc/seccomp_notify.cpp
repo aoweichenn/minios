@@ -125,7 +125,7 @@ bool fatal_signal_pending(const sched::Task& task) {
         if ((pending & sched::signal_bit(number)) == 0) {
             continue;
         }
-        const auto& action = task.process->actions[number - 1];
+        const auto& action = task.process->handlers->actions[number - 1];
         if (action.handler == sched::MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
             continue;
         }

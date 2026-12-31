@@ -183,7 +183,7 @@ bool child_exit_ready(const Process& child) {
 }
 
 bool reaper_reaps_automatically(const Process& reaper) {
-    const auto& action = reaper.actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+    const auto& action = reaper.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
     if (action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
         return true;
     }
@@ -357,7 +357,7 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     bool automatic = false;
     if (p->parent) {
         detail::notify_parent_locked(*p, true);
-        const auto& action = p->parent->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+        const auto& action = p->parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
         automatic = action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER ||
                     (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG) != 0;
     }
@@ -951,7 +951,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->fd_table = proc::linux_abi::standard_files();
         task->process = new Process();
         task->signals = new ThreadSignals();
-        const auto context = task->signals && task->process && task->process->fs;
+        const auto context = task->signals && task->process && task->process->fs && task->process->handlers;
         if (!task->fd_table || !context) {
             delete task->signals;
             delete task->process;
@@ -1087,7 +1087,13 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
             child->signals->alt_stack = parent->signals->alt_stack;
             child->signals->alt_size = parent->signals->alt_size;
             child->process = new Process();
-            if (!child->process || !child->process->fs) {
+            if (!child->process) {
+                fs::fd_table_put(child->fd_table);
+                mm::mm_put(child->mm);
+                delete child;
+                return nullptr;
+            }
+            if (!child->process->fs || !child->process->handlers) {
                 fs::fd_table_put(child->fd_table);
                 mm::mm_put(child->mm);
                 delete child;
@@ -1230,7 +1236,13 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 child->oom_score_adj = current()->oom_score_adj;
                 process.environ_len = parent->environ_len;
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
-                memcpy(process.actions, parent->actions, sizeof(process.actions));
+                if (options.share_sighand) {
+                    get_signal_handlers(parent->handlers);
+                    put_signal_handlers(process.handlers);
+                    process.handlers = parent->handlers;
+                } else {
+                    memcpy(process.handlers->actions, parent->handlers->actions, sizeof(process.handlers->actions));
+                }
                 actual_parent->children.push_back(&process.sibling);
                 if (actual_parent->owner) {
                     child->ppid = actual_parent->owner->pid;
@@ -1541,7 +1553,7 @@ bool begin_exec() {
 void finish_exec() {
     auto& p = *current()->process;
     sync::IrqLockGuard registry(g_all_tasks_lock);
-    for (auto& action : p.actions) {
+    for (auto& action : p.handlers->actions) {
         if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
             action = {};
         }

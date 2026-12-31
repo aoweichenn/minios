@@ -130,6 +130,13 @@ struct SignalAction {
     u64 flags = 0;
     u64 mask = 0;
 };
+struct SignalHandlers {
+    lib::Atomic<u32> refs{1};
+    SignalAction actions[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
+};
+void get_signal_handlers(SignalHandlers* handlers);
+void put_signal_handlers(SignalHandlers* handlers);
+[[nodiscard]] SignalHandlers* clone_signal_handlers(const SignalHandlers* handlers);
 struct Delivery {
     SignalAction action{};
     u32 number = 0;
@@ -155,6 +162,7 @@ struct Process {
     Process& operator=(const Process&) = delete;
 
     FsContext* fs = nullptr;
+    SignalHandlers* handlers = nullptr;
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
     lib::ListHead job_link;
@@ -178,7 +186,6 @@ struct Process {
     lib::Atomic<u64> cpu_ticks{0};
     u32 stop_event = 0;
     bool continued = false;
-    SignalAction actions[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
     lib::Atomic<u64> pending{0};
     u32 senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
     SignalQueue queue;

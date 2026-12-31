@@ -3347,7 +3347,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
                                     MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG |
-                                    MINIOS_PROC_LINUX_CLONE_IO_FLAG;
+                                    MINIOS_PROC_LINUX_CLONE_IO_FLAG | MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
     if ((effective_flags & ~non_thread_allowed) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3476,6 +3476,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
         options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
         options.share_io = (effective_flags & MINIOS_PROC_LINUX_CLONE_IO_FLAG) != 0;
+        options.share_sysvsem = (effective_flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0;
         options.clear_sighand = clear_sighand_requested;
         options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
@@ -3504,6 +3505,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
     options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
     options.share_io = (effective_flags & MINIOS_PROC_LINUX_CLONE_IO_FLAG) != 0;
+    options.share_sysvsem = (effective_flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0;
     options.clear_sighand = clear_sighand_requested;
     options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
@@ -3517,8 +3519,9 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
 }
 
 i64 unshare_call(sched::Task& task, u64 flags) {
-    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS =
-        MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
+    constexpr u64 MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
+                                                          MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
+                                                          MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
     if (!flags || (flags & ~MINIOS_PROC_LINUX_UNSHARE_KNOWN_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3537,6 +3540,13 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     const auto created = create_clone_namespaces(task, flags, namespaces);
     if (created) {
         return created;
+    }
+    if ((flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0) {
+        const auto reset = detail::unshare_process_sysvipc(&process);
+        if (reset) {
+            proc::container::release_clone_namespaces(namespaces);
+            return reset;
+        }
     }
     if (namespaces.user_ns) {
         userns::put(process.user_ns);
@@ -5073,10 +5083,12 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             const auto fs_share = (non_signal & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
             const auto sighand_share = (non_signal & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
             const auto io_share = (non_signal & MINIOS_PROC_LINUX_CLONE_IO_FLAG) != 0;
+            const auto sysvsem_share = (non_signal & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0;
             const auto fork_allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK |
                                       MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
                                       MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
-                                      MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_IO_FLAG;
+                                      MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_IO_FLAG |
+                                      MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
             if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
                 if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -5121,6 +5133,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 options.share_fs = fs_share;
                 options.share_sighand = sighand_share;
                 options.share_io = io_share;
+                options.share_sysvsem = sysvsem_share;
                 options.user_stack = vm_share ? b : 0;
                 const auto event = fork_ptrace_event(options, signal);
                 if (namespace_flags == 0) {

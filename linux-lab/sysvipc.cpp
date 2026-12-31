@@ -26,6 +26,9 @@ constexpr key_t MINIOS_LAB_SYSVIPC_MISSING_KEY = 0x51000003;
 constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_MSG_KEY = 0x51000004;
 constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_SEM_KEY = 0x51000005;
 constexpr key_t MINIOS_LAB_SYSVIPC_STATUS_SHM_KEY = 0x51000006;
+constexpr unsigned long MINIOS_LAB_SYSVIPC_CLONE_SYSVSEM_FLAG = 0x00040000UL;
+constexpr uint32_t MINIOS_LAB_SYSVIPC_CLONE3_ARGS_BYTES = 88;
+constexpr int32_t MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE = 20;
 constexpr int32_t MINIOS_LAB_SYSVIPC_STATUS_SCAN_LIMIT = 64;
 constexpr int32_t MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES = 4096;
 constexpr int32_t MINIOS_LAB_SYSVIPC_TIMEOUT_NANOSECONDS = 10000000;
@@ -288,6 +291,100 @@ int32_t semaphore_undo_child(int32_t semid) {
     }
     return 0;
 }
+struct LabSysvipcClone3Args {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
+static_assert(sizeof(LabSysvipcClone3Args) == MINIOS_LAB_SYSVIPC_CLONE3_ARGS_BYTES);
+
+bool adjust_sem_undo(int32_t semid, int16_t delta) {
+    sembuf operation{};
+    operation.sem_num = 0;
+    operation.sem_op = delta;
+    operation.sem_flg = SEM_UNDO;
+    return semop(semid, &operation, 1) == 0;
+}
+
+int32_t semaphore_clone_shared_worker(int32_t semid) {
+    if (!adjust_sem_undo(semid, -4)) {
+        return 1;
+    }
+    const auto legacy =
+        syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_SYSVIPC_CLONE_SYSVSEM_FLAG), 0, 0, 0, 0);
+    if (legacy < 0) {
+        return 2;
+    }
+    if (!legacy) {
+        _exit(adjust_sem_undo(semid, -3) ? 0 : 10);
+    }
+    LabSysvipcClone3Args args{};
+    args.flags = MINIOS_LAB_SYSVIPC_CLONE_SYSVSEM_FLAG;
+    args.exit_signal = SIGCHLD;
+    const auto shared = syscall(SYS_clone3, &args, sizeof(args));
+    if (shared < 0) {
+        return 3;
+    }
+    if (!shared) {
+        _exit(adjust_sem_undo(semid, -2) ? 0 : 11);
+    }
+    int32_t status = 0;
+    if (waitpid(static_cast<pid_t>(legacy), &status, 0) != static_cast<pid_t>(legacy)) {
+        return 4;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 5;
+    }
+    status = 0;
+    if (waitpid(static_cast<pid_t>(shared), &status, 0) != static_cast<pid_t>(shared)) {
+        return 6;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 7;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE - 9) {
+        return 8;
+    }
+    return 0;
+}
+
+int32_t semaphore_fork_copy_worker(int32_t semid) {
+    if (!adjust_sem_undo(semid, -2)) {
+        return 1;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return 2;
+    }
+    if (!child) {
+        _exit(0);
+    }
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return 3;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 4;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE - 2) {
+        return 5;
+    }
+    if (unshare(MINIOS_LAB_SYSVIPC_CLONE_SYSVSEM_FLAG) != 0) {
+        return 6;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE) {
+        return 7;
+    }
+    return 0;
+}
 
 int32_t semaphore() {
     const auto semid = semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 2, IPC_CREAT | IPC_EXCL | 0600);
@@ -493,6 +590,43 @@ int32_t semaphore() {
     }
     if (semctl(semid, 0, GETVAL) != 1) {
         return 56;
+    }
+    if (!set_sem_values(semid, MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE, 0)) {
+        return 63;
+    }
+    const auto shared_worker = fork();
+    if (shared_worker < 0) {
+        return 64;
+    }
+    if (!shared_worker) {
+        _exit(semaphore_clone_shared_worker(semid));
+    }
+    int32_t shared_status = 0;
+    if (waitpid(shared_worker, &shared_status, 0) != shared_worker) {
+        return 65;
+    }
+    if (!WIFEXITED(shared_status) || WEXITSTATUS(shared_status) != 0) {
+        return 66;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE) {
+        return 67;
+    }
+    const auto copy_worker = fork();
+    if (copy_worker < 0) {
+        return 68;
+    }
+    if (!copy_worker) {
+        _exit(semaphore_fork_copy_worker(semid));
+    }
+    int32_t copy_status = 0;
+    if (waitpid(copy_worker, &copy_status, 0) != copy_worker) {
+        return 69;
+    }
+    if (!WIFEXITED(copy_status) || WEXITSTATUS(copy_status) != 0) {
+        return 70;
+    }
+    if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE) {
+        return 71;
     }
     if (!set_sem_values(semid, 0, 0)) {
         return 57;

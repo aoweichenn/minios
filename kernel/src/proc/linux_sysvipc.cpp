@@ -172,7 +172,7 @@ struct SemEvaluation {
 
 struct SemUndoRecord {
     bool used = false;
-    sched::Process* owner = nullptr;
+    sched::SemUndoContext* owner = nullptr;
     IpcNamespace* ns = nullptr;
     u32 semid = 0;
     u16 index = 0;
@@ -500,7 +500,7 @@ SemEvaluation evaluate_sem_operations(const IpcSemSet& set, const LinuxSembuf* o
     return evaluation;
 }
 
-SemUndoRecord* find_sem_undo_locked(sched::Process* owner, IpcNamespace* ns, u32 semid, u16 index) {
+SemUndoRecord* find_sem_undo_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, u16 index) {
     for (auto& record : g_sem_undo) {
         if (!record.used) {
             continue;
@@ -518,7 +518,8 @@ SemUndoRecord* find_sem_undo_locked(sched::Process* owner, IpcNamespace* ns, u32
     return nullptr;
 }
 
-bool sem_undo_capacity_locked(sched::Process* owner, IpcNamespace* ns, u32 semid, const i32* changes, usize nsems) {
+bool sem_undo_capacity_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, const i32* changes,
+                              usize nsems) {
     sync::IrqLockGuard guard(g_sem_undo_lock);
     usize missing = 0;
     for (usize i = 0; i < nsems; ++i) {
@@ -541,7 +542,8 @@ bool sem_undo_capacity_locked(sched::Process* owner, IpcNamespace* ns, u32 semid
     return free_slots >= missing;
 }
 
-void commit_sem_undo_locked(sched::Process* owner, IpcNamespace* ns, u32 semid, const i32* changes, usize nsems) {
+void commit_sem_undo_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, const i32* changes,
+                            usize nsems) {
     sync::IrqLockGuard guard(g_sem_undo_lock);
     for (usize i = 0; i < nsems; ++i) {
         if (!changes[i]) {
@@ -758,7 +760,7 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
                         undo_changes[operations[i].sem_num] -= static_cast<i32>(operations[i].sem_op);
                     }
                 }
-                if (!sem_undo_capacity_locked(&process, ns, set->id, undo_changes, set->nsems)) {
+                if (!sem_undo_capacity_locked(process.sem_undo, ns, set->id, undo_changes, set->nsems)) {
                     return MINIOS_PROC_LINUX_SYSVIPC_ENOSPC_CODE;
                 }
                 for (usize i = 0; i < set->nsems; ++i) {
@@ -766,7 +768,7 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
                 }
                 set->otime = ipc_seconds();
                 set->last_pid = task.group_leader().visible_pid();
-                commit_sem_undo_locked(&process, ns, set->id, undo_changes, set->nsems);
+                commit_sem_undo_locked(process.sem_undo, ns, set->id, undo_changes, set->nsems);
                 ns->waiters.wake_all();
                 return 0;
             }
@@ -1451,16 +1453,13 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
     return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
 }
 
-void release_process_sysvipc(sched::Process* owner) {
-    if (!owner) {
-        return;
-    }
+void apply_and_clear_sem_undo(sched::SemUndoContext* context) {
     PendingSemUndo pending[MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT]{};
     usize count = 0;
     {
         sync::IrqLockGuard guard(g_sem_undo_lock);
         for (auto& record : g_sem_undo) {
-            if (!record.used || record.owner != owner) {
+            if (!record.used || record.owner != context) {
                 continue;
             }
             pending[count++] = {.ns = record.ns,
@@ -1474,6 +1473,33 @@ void release_process_sysvipc(sched::Process* owner) {
         apply_sem_undo(*pending[i].ns, pending[i].semid, pending[i].index, pending[i].adjustment);
         proc::ipc::put(pending[i].ns);
     }
+}
+
+void release_process_sysvipc(sched::Process* owner) {
+    if (!owner || !owner->sem_undo) {
+        return;
+    }
+    auto* const context = owner->sem_undo;
+    if (sched::detach_sem_undo_context(context)) {
+        apply_and_clear_sem_undo(context);
+    }
+}
+
+i64 unshare_process_sysvipc(sched::Process* owner) {
+    if (!owner || !owner->sem_undo) {
+        return 0;
+    }
+    auto* const fresh = new sched::SemUndoContext();
+    if (!fresh) {
+        return MINIOS_PROC_LINUX_SYSVIPC_ENOMEM_CODE;
+    }
+    auto* const old = owner->sem_undo;
+    owner->sem_undo = fresh;
+    if (sched::detach_sem_undo_context(old)) {
+        apply_and_clear_sem_undo(old);
+    }
+    sched::put_sem_undo_context(old);
+    return 0;
 }
 
 }  // namespace proc::linux_abi::detail

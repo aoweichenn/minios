@@ -130,6 +130,15 @@ struct IoContext {
 };
 void get_io_context(IoContext* io);
 void put_io_context(IoContext* io);
+// CLONE_SYSVSEM 共享的 System V 信号量 SEM_UNDO 状态；live_refs 统计仍存活并持有该 undo 列表的进程。
+struct SemUndoContext {
+    lib::Atomic<u32> object_refs{1};
+    lib::Atomic<u32> live_refs{1};
+};
+void get_sem_undo_context(SemUndoContext* context);
+void put_sem_undo_context(SemUndoContext* context);
+void share_sem_undo_context(SemUndoContext* context);
+[[nodiscard]] bool detach_sem_undo_context(SemUndoContext* context);
 
 struct SignalAction {
     vaddr_t handler = 0;
@@ -170,6 +179,7 @@ struct Process {
     FsContext* fs = nullptr;
     SignalHandlers* handlers = nullptr;
     IoContext* io = nullptr;
+    SemUndoContext* sem_undo = nullptr;
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
     lib::ListHead job_link;

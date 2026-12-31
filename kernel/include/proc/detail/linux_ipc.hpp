@@ -22,5 +22,7 @@ namespace proc::linux_abi::detail {
 [[nodiscard]] i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer);
 // 在进程最后一个线程退出时应用 System V 信号量的 SEM_UNDO 调整。
 void release_process_sysvipc(sched::Process* owner);
+// unshare(CLONE_SYSVSEM)：分离当前进程的 undo 列表（若为最后持有者则应用调整）并换成空列表。
+[[nodiscard]] i64 unshare_process_sysvipc(sched::Process* owner);
 
 }  // namespace proc::linux_abi::detail

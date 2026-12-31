@@ -10,17 +10,50 @@
 #include <sched/sched.hpp>
 
 namespace sched {
-Process::Process() : fs(new FsContext()), handlers(new SignalHandlers()), io(new IoContext()) {
+Process::Process()
+        : fs(new FsContext()), handlers(new SignalHandlers()), io(new IoContext()), sem_undo(new SemUndoContext()) {
     this->changes.init("process");
 }
 
 Process::~Process() {
+    put_sem_undo_context(this->sem_undo);
+    this->sem_undo = nullptr;
     put_io_context(this->io);
     this->io = nullptr;
     put_signal_handlers(this->handlers);
     this->handlers = nullptr;
     put_fs_context(this->fs);
     this->fs = nullptr;
+}
+
+void get_sem_undo_context(SemUndoContext* context) {
+    if (context) {
+        context->object_refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+void put_sem_undo_context(SemUndoContext* context) {
+    if (!context) {
+        return;
+    }
+    const auto previous = context->object_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        delete context;
+    }
+}
+
+void share_sem_undo_context(SemUndoContext* context) {
+    if (context) {
+        context->live_refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+bool detach_sem_undo_context(SemUndoContext* context) {
+    if (!context) {
+        return false;
+    }
+    const auto previous = context->live_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    return previous == 1;
 }
 
 void get_io_context(IoContext* io) {

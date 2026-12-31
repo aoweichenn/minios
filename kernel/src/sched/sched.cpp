@@ -1106,6 +1106,12 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
                 delete child;
                 return nullptr;
             }
+            if (!child->process->sem_undo) {
+                fs::fd_table_put(child->fd_table);
+                mm::mm_put(child->mm);
+                delete child;
+                return nullptr;
+            }
         }
     }
     child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
@@ -1247,6 +1253,12 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                     get_io_context(parent->io);
                     put_io_context(process.io);
                     process.io = parent->io;
+                }
+                if (options.share_sysvsem && parent->sem_undo) {
+                    get_sem_undo_context(parent->sem_undo);
+                    share_sem_undo_context(parent->sem_undo);
+                    put_sem_undo_context(process.sem_undo);
+                    process.sem_undo = parent->sem_undo;
                 }
                 if (options.share_sighand) {
                     get_signal_handlers(parent->handlers);

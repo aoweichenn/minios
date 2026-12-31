@@ -58,6 +58,7 @@ struct ForkOptions {
     bool share_fs = false;
     bool share_sighand = false;
     bool share_io = false;
+    bool share_sysvsem = false;
     bool clear_sighand = false;
     vaddr_t user_stack = 0;
 };

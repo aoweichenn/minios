@@ -231,6 +231,7 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK =
     MINIOS_PROC_LINUX_CLONE_PTRACE_FLAG | MINIOS_PROC_LINUX_CLONE_VFORK_FLAG | MINIOS_PROC_LINUX_CLONE_PARENT_FLAG |
     MINIOS_PROC_LINUX_CLONE_UNTRACED_FLAG;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG = 1ULL << 33;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG = 1ULL << 32;
 constexpr usize MINIOS_PROC_LINUX_SET_TID_MAX_COUNT = sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG = 0x01000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_THREAD_REQUIRED_MASK =
@@ -3299,8 +3300,14 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto thread_mode = (effective_flags & MINIOS_PROC_LINUX_CLONE_THREAD_FLAG) != 0;
     if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK |
                         MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK | MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG |
-                        MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG)) != 0) {
+                        MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG | MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG)) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto clear_sighand_requested = (effective_flags & MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG) != 0;
+    if (clear_sighand_requested) {
+        if ((effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
     }
     if (thread_mode) {
         if (namespace_flags != 0 || pidfd_requested) {
@@ -3317,7 +3324,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto non_thread_allowed = MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK |
                                     MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
-                                    MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG;
+                                    MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG;
     if ((effective_flags & ~non_thread_allowed) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3445,6 +3452,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
         options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
         options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
+        options.clear_sighand = clear_sighand_requested;
         options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
         const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
@@ -3471,6 +3479,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
     options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
     options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
+    options.clear_sighand = clear_sighand_requested;
     options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
     const auto child =

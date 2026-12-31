@@ -12827,6 +12827,7 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM = 0x00000100UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS = 0x00000200UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES = 0x00000400UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND = 0x00000800UL;
+constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CLEAR_SIGHAND = 1ULL << 32;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_THREAD = 0x00010000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SYSVSEM = 0x00040000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SETTLS = 0x00080000UL;
@@ -19248,6 +19249,96 @@ int32_t run_clone_sighand_exec_case() {
     return 0;
 }
 
+int32_t lab_clone_clear_sighand_child_entry(void* raw) {
+    auto& shared = *static_cast<LabCloneSighandShared*>(raw);
+    if (getpid() == shared.parent_pid) {
+        _exit(1);
+    }
+    struct sigaction caught{};
+    struct sigaction ignored{};
+    if (sigaction(SIGUSR1, nullptr, &caught) != 0) {
+        _exit(2);
+    }
+    if (sigaction(SIGUSR2, nullptr, &ignored) != 0) {
+        _exit(3);
+    }
+    if (caught.sa_handler != SIG_DFL) {
+        _exit(4);
+    }
+    if (ignored.sa_handler != SIG_IGN) {
+        _exit(5);
+    }
+    _exit(0);
+}
+
+int32_t run_clone_clear_sighand_case() {
+    auto* const stack_map =
+        mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack_map == MAP_FAILED) {
+        return 1;
+    }
+    struct sigaction saved_usr1{};
+    struct sigaction saved_usr2{};
+    if (sigaction(SIGUSR1, nullptr, &saved_usr1) != 0) {
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 2;
+    }
+    if (sigaction(SIGUSR2, nullptr, &saved_usr2) != 0) {
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 2;
+    }
+    struct sigaction caught{};
+    caught.sa_handler = lab_clone_sighand_handler;
+    sigemptyset(&caught.sa_mask);
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGUSR1, &caught, nullptr) != 0) {
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 3;
+    }
+    if (sigaction(SIGUSR2, &ignore, nullptr) != 0) {
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 3;
+    }
+    LabCloneSighandShared shared{};
+    shared.parent_pid = static_cast<int32_t>(getpid());
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CLEAR_SIGHAND;
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    args.stack = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stack_map));
+    args.stack_size = MINIOS_LAB_FS_CLONE_VM_STACK_BYTES;
+    const auto child = lab_riscv_clone_vm_clone3(&args, sizeof(args), lab_clone_clear_sighand_child_entry, &shared);
+    if (child < 0) {
+        (void)sigaction(SIGUSR1, &saved_usr1, nullptr);
+        (void)sigaction(SIGUSR2, &saved_usr2, nullptr);
+        munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+        return 4;
+    }
+    int32_t status = 0;
+    const auto reaped = waitpid(static_cast<pid_t>(child), &status, 0);
+    struct sigaction observed_usr1{};
+    struct sigaction observed_usr2{};
+    const auto read_usr1 = sigaction(SIGUSR1, nullptr, &observed_usr1);
+    const auto read_usr2 = sigaction(SIGUSR2, nullptr, &observed_usr2);
+    (void)sigaction(SIGUSR1, &saved_usr1, nullptr);
+    (void)sigaction(SIGUSR2, &saved_usr2, nullptr);
+    munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
+    if (reaped != static_cast<pid_t>(child)) {
+        return 5;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 5;
+    }
+    if (read_usr1 != 0 || observed_usr1.sa_handler != lab_clone_sighand_handler) {
+        return 6;
+    }
+    if (read_usr2 != 0 || observed_usr2.sa_handler != SIG_IGN) {
+        return 6;
+    }
+    return 0;
+}
+
 int32_t run_clone_sighand_checks() {
     LabCloneArgs invalid{};
     invalid.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND;
@@ -19266,6 +19357,17 @@ int32_t run_clone_sighand_checks() {
     const auto executed = run_clone_sighand_exec_case();
     if (executed) {
         return 300 + executed;
+    }
+    LabCloneArgs clear_conflict{};
+    clear_conflict.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_VM | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND |
+                           MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CLEAR_SIGHAND;
+    clear_conflict.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    if (syscall(SYS_clone3, &clear_conflict, sizeof(clear_conflict)) != -1 || errno != EINVAL) {
+        return 401;
+    }
+    const auto cleared = run_clone_clear_sighand_case();
+    if (cleared) {
+        return 500 + cleared;
     }
     return 0;
 }

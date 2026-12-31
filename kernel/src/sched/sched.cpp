@@ -1240,6 +1240,13 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                     get_signal_handlers(parent->handlers);
                     put_signal_handlers(process.handlers);
                     process.handlers = parent->handlers;
+                } else if (options.clear_sighand) {
+                    memcpy(process.handlers->actions, parent->handlers->actions, sizeof(process.handlers->actions));
+                    for (auto& action : process.handlers->actions) {
+                        if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+                            action = {};
+                        }
+                    }
                 } else {
                     memcpy(process.handlers->actions, parent->handlers->actions, sizeof(process.handlers->actions));
                 }

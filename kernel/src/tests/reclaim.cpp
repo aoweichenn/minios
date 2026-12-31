@@ -212,6 +212,7 @@ __attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& spa
     high_group->memory_swap_high_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_LIMIT_PAGES;
     high_group->memory_swap_current_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_USAGE_PAGES;
     task->cgroup = high_group;
+    task->allocation_group = high_group;
     task->swap_high_over_pages = 1;
     KASSERT(proc::container::take_swap_high_delay_ticks(*task) == MINIOS_TESTS_RECLAIM_SWAP_HIGH_DELAY_SMALL,
             "swap: pending overage delay mismatch");
@@ -219,6 +220,7 @@ __attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& spa
     auto* const current_task = sched::current();
     auto* const saved_process = current_task->process;
     auto* const saved_cgroup = current_task->cgroup;
+    auto* const saved_allocation_group = current_task->allocation_group;
     auto* const saved_mm = current_task->mm;
     high_group->memory_swap_high_pages = MINIOS_TESTS_RECLAIM_SWAP_HIGH_LIMIT_PAGES;
     high_group->memory_swap_current_pages = 0;
@@ -230,6 +232,7 @@ __attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& spa
         arch::IrqGuard guard;
         current_task->process = process;
         current_task->cgroup = high_group;
+        current_task->allocation_group = high_group;
         current_task->mm = &space;
         current_task->swap_high_over_pages = 0;
         const auto charged = high_group->try_charge_swap(MINIOS_TESTS_RECLAIM_SWAP_HIGH_USAGE_PAGES);
@@ -241,6 +244,7 @@ __attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& spa
                 "swap: armed overage delay mismatch");
         current_task->process = saved_process;
         current_task->cgroup = saved_cgroup;
+        current_task->allocation_group = saved_allocation_group;
         current_task->mm = saved_mm;
         current_task->swap_high_over_pages = 0;
     }

@@ -274,7 +274,8 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND: {
             return true;
         }
         default: {
@@ -328,6 +329,9 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND) {
         return true;
     }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND) {
+        return true;
+    }
     return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND;
 }
 
@@ -344,9 +348,16 @@ void collect_cgroup_pid(sched::Task* task, void* raw) {
     if (!task || task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
         return;
     }
-    const auto* const group = task->cgroup ? task->cgroup : proc::container::root_cgroup();
-    if (group != list.group) {
-        return;
+    auto* const group = task->cgroup ? task->cgroup : proc::container::root_cgroup();
+    if (list.threads) {
+        if (group != list.group) {
+            return;
+        }
+    } else {
+        auto* const domain = proc::container::cgroup_thread_domain(group);
+        if (domain != list.group) {
+            return;
+        }
     }
     const auto* const selected = list.threads ? task : &task->group_leader();
     const auto pid = proc::container::pid_in_namespace(*selected, list.viewer ? list.viewer->pid_ns : nullptr);
@@ -724,7 +735,8 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND: {
-            out.append_text("domain\n");
+            out.append_text(proc::container::cgroup_type_name(group));
+            out.append_char('\n');
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND: {
@@ -1135,6 +1147,10 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
     if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND) {
         return static_cast<isize>(MINIOS_FS_ERROR_ACCESS_CODE);
     }
+    if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND &&
+        proc::container::cgroup_is_threaded(data->group)) {
+        return static_cast<isize>(MINIOS_FS_ERROR_UNSUPPORTED_CODE);
+    }
     sync::IrqLockGuard guard(file->inode->io_lock);
     auto* state = static_cast<CgroupFileState*>(file->priv);
     if (!state) {
@@ -1222,6 +1238,26 @@ bool parse_cgroup_u64(const char* text, usize length, usize& position, u64& out)
     }
     out = value;
     return true;
+}
+
+bool parse_cgroup_type_threaded(const char* text, usize length) {
+    usize position = 0;
+    if (!skip_cgroup_space(text, length, position)) {
+        return false;
+    }
+    constexpr char MINIOS_FS_CGROUPFS_THREADED_TYPE[] = "threaded";
+    constexpr usize MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES = 8;
+    if (length - position < MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES) {
+        return false;
+    }
+    if (memcmp(text + position, MINIOS_FS_CGROUPFS_THREADED_TYPE, MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES) != 0) {
+        return false;
+    }
+    position += MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES;
+    if (skip_cgroup_space(text, length, position)) {
+        return false;
+    }
+    return position == length;
 }
 
 bool parse_cgroup_pid(const char* text, usize length, u32& out) {
@@ -1631,6 +1667,14 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
             return static_cast<isize>(MINIOS_FS_ERROR_RANGE_CODE);
         }
         proc::container::cgroup_set_freeze(data->group, value == 1);
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND) {
+        if (!parse_cgroup_type_threaded(text, length)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto changed = proc::container::cgroup_set_threaded(data->group);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND) {
         i64 value = 0;
         if (!parse_cgroup_control_int(text, length, value)) {
@@ -1638,6 +1682,9 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
         if (value != 1) {
             return static_cast<isize>(MINIOS_FS_ERROR_RANGE_CODE);
+        }
+        if (proc::container::cgroup_is_threaded(data->group)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_UNSUPPORTED_CODE);
         }
         proc::container::cgroup_kill_all(data->group);
     } else {

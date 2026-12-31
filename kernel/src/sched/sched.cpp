@@ -933,7 +933,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         return nullptr;
     }
     auto* const parent = current();
-    const auto charged = mm::bind_memory_group(mm, parent ? parent->cgroup : nullptr);
+    const auto charged = mm::bind_memory_group(mm, parent ? parent->allocation_group : nullptr);
     if (!charged) {
         mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
         delete task;

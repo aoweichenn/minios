@@ -520,7 +520,7 @@ public:
                 return MINIOS_PROC_EXEC_TOO_BIG_ERROR;
             }
         }
-        const auto charged = mm::bind_memory_group(this->space_.get(), sched::current()->cgroup);
+        const auto charged = mm::bind_memory_group(this->space_.get(), sched::current()->allocation_group);
         if (!charged) {
             return MINIOS_PROC_EXEC_MEMORY_ERROR;
         }

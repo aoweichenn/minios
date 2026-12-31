@@ -115,8 +115,9 @@ struct Cgroup {
     lib::ListHead children{};
     u64 id = 0;
     bool hierarchy_ref = false;
+    lib::Atomic<bool> threaded{false};
     u32 subtree_controls = 0;
-    sync::IrqSpinLock lock{};
+    mutable sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
     u64 memory_peak_pages = 0;
@@ -309,6 +310,11 @@ const lib::Atomic<u64>* cgroup_hierarchy_version();
 // 把当前任务 PID 命名空间内的 pid 移入 target；threads_only=false 移动整个进程。
 i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
 void assign_task_cgroup(sched::Task& task, Cgroup* target);
+// cgroup v2 线程模式类型（domain/domain threaded/domain invalid/threaded）与单向 threaded 切换。
+[[nodiscard]] const char* cgroup_type_name(const Cgroup* group);
+[[nodiscard]] bool cgroup_is_threaded(const Cgroup* group);
+[[nodiscard]] Cgroup* cgroup_thread_domain(Cgroup* group);
+i64 cgroup_set_threaded(Cgroup* group);
 
 // 计算 swap 用量超过 memory.swap.high 时的限流 tick 数（HZ=100，单次最多 2 秒）。
 [[nodiscard]] u64 swap_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);

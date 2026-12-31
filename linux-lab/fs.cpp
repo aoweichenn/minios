@@ -12967,6 +12967,45 @@ constexpr char MINIOS_LAB_FS_CGROUP_NS_INNER[] = "/tmp/abi/cgroup-ns-mount/inner
 constexpr char MINIOS_LAB_FS_CGROUP_NS_INNER_PROCS[] = "/tmp/abi/cgroup-ns-mount/inner/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_OUTSIDE[] = "/tmp/abi/cgroup-ns-mount/outside";
 constexpr char MINIOS_LAB_FS_CGROUP_NS_GROUP_A[] = "/tmp/abi/cgroup-ns-mount/groupA";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT[] = "/tmp/abi/cgroup-mount/thread-root";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_TYPE[] = "/tmp/abi/cgroup-mount/thread-root/cgroup.type";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS[] = "/tmp/abi/cgroup-mount/thread-root/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS[] = "/tmp/abi/cgroup-mount/thread-root/cgroup.threads";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_ROOT_SUBTREE_CONTROL[] =
+    "/tmp/abi/cgroup-mount/thread-root/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD[] = "/tmp/abi/cgroup-mount/thread-root/threaded";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_TYPE[] = "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.type";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS[] = "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.threads";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CONTROLLERS[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.controllers";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_SUBTREE_CONTROL[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_KILL[] = "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.kill";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/thread-root/threaded/memory.max";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_GRAND[] = "/tmp/abi/cgroup-mount/thread-root/threaded/grand";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/grand/cgroup.type";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/grand/cgroup.threads";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_INVALID[] = "/tmp/abi/cgroup-mount/thread-root/invalid-domain";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_INVALID_TYPE[] =
+    "/tmp/abi/cgroup-mount/thread-root/invalid-domain/cgroup.type";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_INVALID_SUBTREE_CONTROL[] =
+    "/tmp/abi/cgroup-mount/thread-root/invalid-domain/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_INVALID_PROCS[] =
+    "/tmp/abi/cgroup-mount/thread-root/invalid-domain/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_OTHER[] = "/tmp/abi/cgroup-mount/other-domain";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_OTHER_TYPE[] = "/tmp/abi/cgroup-mount/other-domain/cgroup.type";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_OTHER_PROCS[] = "/tmp/abi/cgroup-mount/other-domain/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_OTHER_THREADS[] = "/tmp/abi/cgroup-mount/other-domain/cgroup.threads";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_TYPE[] = "/tmp/abi/cgroup-mount/cgroup.type";
+constexpr uint32_t MINIOS_LAB_FS_CGROUP_THREAD_START_ATTEMPTS = 1000000U;
+constexpr char MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN[] = "domain\n";
+constexpr char MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN_THREADED[] = "domain threaded\n";
+constexpr char MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN_INVALID[] = "domain invalid\n";
+constexpr char MINIOS_LAB_FS_CGROUP_TYPE_THREADED[] = "threaded\n";
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
@@ -20471,6 +20510,296 @@ int32_t cgroup_memory_peak_fd_checks() {
     return result;
 }
 
+bool cgroup_read_error(const char* path, int wanted_errno) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return errno == wanted_errno;
+    }
+    char byte = 0;
+    errno = 0;
+    const auto result = read(fd, &byte, 1);
+    const auto observed = errno;
+    close(fd);
+    return result == -1 && observed == wanted_errno;
+}
+
+volatile int32_t g_lab_cgroup_thread_tid = 0;
+volatile int32_t g_lab_cgroup_thread_stop = 0;
+
+void* lab_cgroup_thread_worker(void*) {
+    const auto tid = static_cast<int32_t>(syscall(SYS_gettid));
+    __atomic_store_n(&g_lab_cgroup_thread_tid, tid, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_lab_cgroup_thread_stop, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    return nullptr;
+}
+
+int32_t run_cgroup_threaded_mode() {
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_TYPE)) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_THREAD_ROOT, 0755) != 0) {
+        return 2;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_THREAD_CHILD, 0755) != 0) {
+        return 3;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_THREAD_OTHER, 0755) != 0) {
+        return 3;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN)) {
+        return 4;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN)) {
+        return 4;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        return 5;
+    }
+    if (!cgroup_path_is_group("thread-root")) {
+        return 5;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_TYPE, "bogus\n", EINVAL)) {
+        return 6;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_TYPE, "threaded\n")) {
+        return 70;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_THREADED)) {
+        return 71;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN_THREADED)) {
+        return 8;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_THREAD_GRAND, 0755) != 0) {
+        return 9;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_THREAD_INVALID, 0755) != 0) {
+        return 9;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN_INVALID)) {
+        return 10;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_INVALID_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_DOMAIN_INVALID)) {
+        return 10;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_SUBTREE_CONTROL, "+cpu +pids\n")) {
+        return 11;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CONTROLLERS, "cpu")) {
+        return 11;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CONTROLLERS, "pids")) {
+        return 11;
+    }
+    if (cgroup_file_contains(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CONTROLLERS, "memory")) {
+        return 11;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX)) {
+        return 11;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_SUBTREE_CONTROL, "+memory\n", EOPNOTSUPP)) {
+        return 12;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_INVALID_SUBTREE_CONTROL, "+cpu\n", EOPNOTSUPP)) {
+        return 13;
+    }
+    if (!write_pid_to_cgroup_file_errno(MINIOS_LAB_FS_CGROUP_THREAD_INVALID_PROCS, static_cast<uint32_t>(getpid()),
+                                        EOPNOTSUPP)) {
+        return 14;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE, "threaded\n")) {
+        return 15;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_THREADED)) {
+        return 15;
+    }
+    __atomic_store_n(&g_lab_cgroup_thread_tid, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lab_cgroup_thread_stop, 0, __ATOMIC_RELEASE);
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, lab_cgroup_thread_worker, nullptr) != 0) {
+        return 16;
+    }
+    uint32_t attempts = 0;
+    int32_t worker_tid = 0;
+    while (attempts < MINIOS_LAB_FS_CGROUP_THREAD_START_ATTEMPTS) {
+        worker_tid = __atomic_load_n(&g_lab_cgroup_thread_tid, __ATOMIC_ACQUIRE);
+        if (worker_tid) {
+            break;
+        }
+        ++attempts;
+        sched_yield();
+    }
+    if (!worker_tid) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 16;
+    }
+    const auto worker_pid = static_cast<uint32_t>(worker_tid);
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 17;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 18;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 18;
+    }
+    if (cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 18;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 19;
+    }
+    if (!cgroup_read_error(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, EOPNOTSUPP)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 19;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 20;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 20;
+    }
+    if (cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 20;
+    }
+    if (!write_pid_to_cgroup_file_errno(MINIOS_LAB_FS_CGROUP_THREAD_INVALID_PROCS, worker_pid, EOPNOTSUPP)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 21;
+    }
+    if (!write_pid_to_cgroup_file_errno(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_THREADS, worker_pid, EOPNOTSUPP)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 22;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_SUBTREE_CONTROL, "+cpu\n")) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 23;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_KILL, "1\n", EOPNOTSUPP)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 24;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 25;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 26;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 27;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 27;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 27;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 28;
+    }
+    if (!cgroup_path_is_group("other-domain")) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 28;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_THREADS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 28;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_THREADS, worker_pid)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 28;
+    }
+    if (cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 29;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_OTHER_TYPE, "threaded\n", EOPNOTSUPP)) {
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return 30;
+    }
+    __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(worker, nullptr) != 0) {
+        return 31;
+    }
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+        return 32;
+    }
+    if (!cgroup_path_is_root()) {
+        return 32;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_THREAD_GRAND) != 0) {
+        return 33;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_THREAD_CHILD) != 0) {
+        return 33;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_THREAD_INVALID) != 0) {
+        return 33;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_THREAD_OTHER) != 0) {
+        return 33;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_THREAD_ROOT) != 0) {
+        return 33;
+    }
+    return 0;
+}
+
 int32_t cgroup_mount_child() {
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
         return 1;
@@ -21237,6 +21566,11 @@ int32_t cgroup_mount_child() {
     if (rmdir(MINIOS_LAB_FS_CGROUP_GROUP_A) != 0) {
         close(root_ns_fd);
         return 44;
+    }
+    const auto threaded_result = run_cgroup_threaded_mode();
+    if (threaded_result != 0) {
+        close(root_ns_fd);
+        return 140 + threaded_result;
     }
     if (syscall(SYS_umount2, MINIOS_LAB_FS_CGROUP_MOUNT, 0) != 0) {
         close(root_ns_fd);

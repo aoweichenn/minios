@@ -37,7 +37,7 @@ void note_swap_high_charge_locked(Cgroup& group, u64 pages) {
     if (!task->process || !task->mm) {
         return;
     }
-    if (task->cgroup != &group || arch::current_cpu().irq_depth != 0) {
+    if (task->allocation_group != &group || arch::current_cpu().irq_depth != 0) {
         return;
     }
     const auto batch = pages > MINIOS_PROC_CONTAINER_SWAP_HIGH_CHARGE_BATCH_PAGES
@@ -1103,8 +1103,15 @@ u32 cgroup_available_controllers(const Cgroup* group) {
     if (group == &g_root_cgroup || !group->parent) {
         return MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
     }
-    sync::IrqLockGuard guard(group->parent->lock);
-    return group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+    u32 available = 0;
+    {
+        sync::IrqLockGuard guard(group->parent->lock);
+        available = group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+    }
+    if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        available &= MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED & ~MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL;
+    }
+    return available;
 }
 
 bool cgroup_is_frozen(const Cgroup* group) {
@@ -1164,6 +1171,170 @@ void cgroup_kill_all(Cgroup* group) {
     group->kill_active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
+namespace {
+u32 cgroup_threaded_control_mask() {
+    return MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED & ~MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL;
+}
+
+u32 cgroup_subtree_controls_locked(const Cgroup* group) {
+    if (!group) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    return group->subtree_controls;
+}
+
+bool cgroup_has_direct_tasks_locked(const Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return false;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    return group->nr_tasks != 0;
+}
+
+bool cgroup_subtree_populated_locked(const Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return false;
+    }
+    if (cgroup_has_direct_tasks_locked(group)) {
+        return true;
+    }
+    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        if (cgroup_subtree_populated_locked(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cgroup_is_thread_root_locked(const Cgroup* group) {
+    if (!group || group == &g_root_cgroup) {
+        return false;
+    }
+    if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return false;
+    }
+    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        if (child->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return true;
+        }
+    }
+    if (!cgroup_has_direct_tasks_locked(group)) {
+        return false;
+    }
+    return (cgroup_subtree_controls_locked(group) & cgroup_threaded_control_mask()) != 0;
+}
+
+bool cgroup_is_valid_domain_locked(const Cgroup* group) {
+    if (!group || group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return false;
+    }
+    const Cgroup* ancestor = group->parent;
+    while (ancestor) {
+        const bool mixable = ancestor == &g_root_cgroup;
+        if (!mixable && cgroup_is_thread_root_locked(ancestor)) {
+            return false;
+        }
+        if (ancestor->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return false;
+        }
+        ancestor = ancestor->parent;
+    }
+    return true;
+}
+
+Cgroup* cgroup_domain_locked(Cgroup* group) {
+    if (!group) {
+        return &g_root_cgroup;
+    }
+    auto* cursor = group;
+    while (cursor) {
+        if (cursor == &g_root_cgroup) {
+            return cursor;
+        }
+        if (!cursor->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return cursor;
+        }
+        cursor = cursor->parent;
+    }
+    return &g_root_cgroup;
+}
+
+bool cgroup_can_be_thread_root_locked(const Cgroup* group) {
+    if (!group) {
+        return false;
+    }
+    if (group == &g_root_cgroup) {
+        return true;
+    }
+    if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return false;
+    }
+    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+        auto* const child = lib::container_of(link, &Cgroup::child_link);
+        if (!child->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) &&
+            cgroup_subtree_populated_locked(child)) {
+            return false;
+        }
+    }
+    return (cgroup_subtree_controls_locked(group) & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) == 0;
+}
+}  // namespace
+
+const char* cgroup_type_name(const Cgroup* group) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (!group || group == &g_root_cgroup) {
+        return "domain";
+    }
+    if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return "threaded";
+    }
+    if (!cgroup_is_valid_domain_locked(group)) {
+        return "domain invalid";
+    }
+    if (cgroup_is_thread_root_locked(group)) {
+        return "domain threaded";
+    }
+    return "domain";
+}
+
+bool cgroup_is_threaded(const Cgroup* group) {
+    return group && group != &g_root_cgroup && group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+Cgroup* cgroup_thread_domain(Cgroup* group) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    return cgroup_domain_locked(group);
+}
+
+i64 cgroup_set_threaded(Cgroup* group) {
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE = -95;
+    if (!group || group == &g_root_cgroup) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+    }
+    if (!group->parent) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return 0;
+    }
+    if (cgroup_subtree_populated_locked(group)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+    }
+    if ((cgroup_subtree_controls_locked(group) & ~cgroup_threaded_control_mask()) != 0) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+    }
+    auto* const dom = cgroup_domain_locked(group->parent);
+    if (!cgroup_is_valid_domain_locked(dom) || !cgroup_can_be_thread_root_locked(dom)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+    }
+    group->threaded.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return 0;
+}
+
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
@@ -1187,14 +1358,33 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     if (!root) {
         sync::IrqLockGuard parent_guard(group->parent->lock);
         available = group->parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED;
+        if (group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            available &= cgroup_threaded_control_mask();
+        }
     }
     if ((to_enable & ~available) != 0) {
         return MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE;
     }
-    if ((to_enable & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) != 0 && !root) {
-        sync::IrqLockGuard guard(group->lock);
-        if (group->nr_tasks != 0) {
-            return MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE;
+    if (to_enable) {
+        constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE = -95;
+        if (!cgroup_is_valid_domain_locked(cgroup_domain_locked(group))) {
+            return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+        }
+        if (!root) {
+            if ((to_enable & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) != 0) {
+                if (cgroup_is_thread_root_locked(group) ||
+                    group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+                    return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
+                }
+                if (cgroup_has_direct_tasks_locked(group)) {
+                    return MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE;
+                }
+            } else if (!group->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) &&
+                       !cgroup_can_be_thread_root_locked(group)) {
+                if (cgroup_has_direct_tasks_locked(group)) {
+                    return MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE;
+                }
+            }
         }
     }
     if (to_disable) {
@@ -1448,7 +1638,8 @@ void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group, bool
     if (group) {
         group->refs.fetch_add(1);
         task.cgroup = group;
-        task.allocation_group = group;
+        auto* const domain = cgroup_thread_domain(group);
+        task.allocation_group = domain == &g_root_cgroup ? nullptr : domain;
         {
             sync::IrqLockGuard guard(group->lock);
             ++group->nr_tasks;
@@ -1825,9 +2016,10 @@ void find_cgroup_move_task(sched::Task* task, void* raw) {
     }
 }
 
-void move_one_task_to_cgroup(sched::Task& task, Cgroup* target) {
+void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocation) {
     auto* const old = task.cgroup ? task.cgroup : &g_root_cgroup;
     if (old == target) {
+        task.allocation_group = allocation;
         return;
     }
     if (target != &g_root_cgroup) {
@@ -1844,14 +2036,14 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target) {
             }
         }
         task.cgroup = target == &g_root_cgroup ? nullptr : target;
-        task.allocation_group = task.cgroup;
+        task.allocation_group = allocation;
         pids_transfer(previous, target);
         destroy_cgroup(previous);
         sched::wake_cgroup_freeze_waiters();
         return;
     }
     task.cgroup = target == &g_root_cgroup ? nullptr : target;
-    task.allocation_group = task.cgroup;
+    task.allocation_group = allocation;
     pids_transfer(&g_root_cgroup, target);
     sched::wake_cgroup_freeze_waiters();
 }
@@ -1860,6 +2052,7 @@ struct CgroupMoveApply {
     sched::Task* anchor = nullptr;
     sched::Process* process = nullptr;
     Cgroup* target = nullptr;
+    Cgroup* allocation = nullptr;
     bool threads_only = false;
     bool moved = false;
 };
@@ -1880,7 +2073,7 @@ void apply_cgroup_move(sched::Task* task, void* raw) {
     } else if (task != apply.anchor) {
         return;
     }
-    move_one_task_to_cgroup(*task, apply.target);
+    move_one_task_to_cgroup(*task, apply.target, apply.allocation);
     apply.moved = true;
 }
 
@@ -1905,22 +2098,36 @@ bool is_valid_cgroup_move_target(Cgroup* target) {
 }  // namespace
 
 void assign_task_cgroup(sched::Task& task, Cgroup* target) {
-    if (is_valid_cgroup_move_target(target)) {
-        move_one_task_to_cgroup(task, target);
+    if (!is_valid_cgroup_move_target(target)) {
+        return;
     }
+    Cgroup* allocation = nullptr;
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        auto* const domain = cgroup_domain_locked(target);
+        allocation = domain == &g_root_cgroup ? nullptr : domain;
+    }
+    move_one_task_to_cgroup(task, target, allocation);
 }
 
 i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
+    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
     if (!pid || !is_valid_cgroup_move_target(target)) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
     }
-    if (target != &g_root_cgroup) {
-        sync::IrqLockGuard guard(target->lock);
-        if ((target->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL) != 0) {
-            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        if (!cgroup_is_valid_domain_locked(cgroup_domain_locked(target))) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+        }
+        if (!target->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) &&
+            !cgroup_can_be_thread_root_locked(target)) {
+            if (cgroup_subtree_controls_locked(target) != 0) {
+                return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
+            }
         }
     }
     CgroupMoveSearch search{&caller, pid, nullptr, nullptr};
@@ -1928,7 +2135,20 @@ i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool thr
     if (!search.anchor) {
         return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
     }
-    CgroupMoveApply apply{search.anchor, search.process, target, threads_only, false};
+    if (threads_only) {
+        sync::IrqLockGuard registry(g_ct_lock);
+        auto* const source = search.anchor->cgroup ? search.anchor->cgroup : &g_root_cgroup;
+        if (cgroup_domain_locked(source) != cgroup_domain_locked(target)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+        }
+    }
+    Cgroup* allocation = nullptr;
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        auto* const domain = cgroup_domain_locked(target);
+        allocation = domain == &g_root_cgroup ? nullptr : domain;
+    }
+    CgroupMoveApply apply{search.anchor, search.process, target, allocation, threads_only, false};
     sched::for_each_task(apply_cgroup_move, &apply);
     return apply.moved ? 0 : MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
 }

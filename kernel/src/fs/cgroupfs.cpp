@@ -38,6 +38,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND = 21,
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND = 22,
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND = 23,
+    MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND = 24,
+    MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND = 25,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -201,6 +203,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND;
         return true;
     }
+    if (strcmp(name, "memory.swap.high") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND;
+        return true;
+    }
+    if (strcmp(name, "memory.swap.peak") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND;
+        return true;
+    }
     return false;
 }
 
@@ -213,7 +223,9 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
             return true;
         }
@@ -277,7 +289,16 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         return true;
     }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
+        return true;
+    }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
@@ -522,17 +543,47 @@ void render_memory_swap_max(proc::Cgroup* group, CgroupOutput& out) {
 }
 
 void render_memory_swap_events(proc::Cgroup* group, CgroupOutput& out) {
+    u64 high_events = 0;
     u64 max_events = 0;
     u64 fail_events = 0;
     {
         sync::IrqLockGuard guard(group->lock);
+        high_events = group->memory_swap_high_events;
         max_events = group->memory_swap_max_events;
         fail_events = group->memory_swap_fail_events;
     }
-    out.append_text("high 0\nmax ");
+    out.append_text("high ");
+    out.append_u64(high_events);
+    out.append_text("\nmax ");
     out.append_u64(max_events);
     out.append_text("\nfail ");
     out.append_u64(fail_events);
+    out.append_char('\n');
+}
+
+void render_memory_swap_high(proc::Cgroup* group, CgroupOutput& out) {
+    bool limited = false;
+    u64 pages = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        limited = group->memory_swap_high_set;
+        pages = group->memory_swap_high_pages;
+    }
+    if (!limited) {
+        out.append_text("max\n");
+        return;
+    }
+    out.append_u64(pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    out.append_char('\n');
+}
+
+void render_memory_swap_peak(proc::Cgroup* group, CgroupOutput& out) {
+    u64 pages = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        pages = group->memory_swap_peak_pages;
+    }
+    out.append_u64(pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_char('\n');
 }
 
@@ -700,6 +751,14 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND: {
             render_memory_swap_events(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND: {
+            render_memory_swap_high(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND: {
+            render_memory_swap_peak(group, out);
             break;
         }
         default: {
@@ -960,7 +1019,9 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cgroup.stat",
                                  "memory.swap.current",
                                  "memory.swap.max",
-                                 "memory.swap.events"};
+                                 "memory.swap.events",
+                                 "memory.swap.high",
+                                 "memory.swap.peak"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
@@ -1428,6 +1489,27 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->memory_swap_max_set = limited;
         data->group->memory_swap_max_pages = pages;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND) {
+        bool limited = false;
+        u64 pages = 0;
+        if (!parse_memory_swap_max(text, length, limited, pages)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->memory_swap_high_set = limited;
+        data->group->memory_swap_high_pages = pages;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
+        if (!length) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->memory_peak_pages = data->group->memory_current_pages;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
+        if (!length) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->memory_swap_peak_pages = data->group->memory_swap_current_pages;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND) {
         i64 value = 0;
         if (!parse_cgroup_control_int(text, length, value)) {

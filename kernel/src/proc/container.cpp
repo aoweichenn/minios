@@ -81,7 +81,16 @@ bool Cgroup::try_charge_swap(u64 pages) {
         ++this->memory_swap_fail_events;
         return false;
     }
+    if (this->memory_swap_high_set) {
+        const auto high = this->memory_swap_high_pages;
+        if (this->memory_swap_current_pages > high || pages > high - this->memory_swap_current_pages) {
+            ++this->memory_swap_high_events;
+        }
+    }
     this->memory_swap_current_pages += pages;
+    if (this->memory_swap_current_pages > this->memory_swap_peak_pages) {
+        this->memory_swap_peak_pages = this->memory_swap_current_pages;
+    }
     return true;
 }
 
@@ -204,6 +213,10 @@ void init() {
     g_root_cgroup.memory_swap_max_set = false;
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
+    g_root_cgroup.memory_swap_peak_pages = 0;
+    g_root_cgroup.memory_swap_high_set = false;
+    g_root_cgroup.memory_swap_high_pages = 0;
+    g_root_cgroup.memory_swap_high_events = 0;
     g_root_cgroup.memory_swap_max_events = 0;
     g_root_cgroup.memory_swap_fail_events = 0;
     g_root_cgroup.cpu_used_ticks = 0;

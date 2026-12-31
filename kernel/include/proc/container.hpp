@@ -125,6 +125,10 @@ struct Cgroup {
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
+    u64 memory_swap_peak_pages = 0;
+    bool memory_swap_high_set = false;
+    u64 memory_swap_high_pages = 0;
+    u64 memory_swap_high_events = 0;
     u64 memory_swap_max_events = 0;
     u64 memory_swap_fail_events = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited

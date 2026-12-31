@@ -208,9 +208,13 @@ void check_cgroup_swap_limit() {
     paddr_t still_resident = 0;
     KASSERT(sv39::translate(space->page_table, base, still_resident), "swap: rejected page left mapping");
     group->memory_swap_max_pages = 1;
+    group->memory_swap_high_set = true;
+    group->memory_swap_high_pages = 0;
     const auto swapped = vmscan::shrink_inactive_list(1);
     KASSERT(swapped == 1, "swap: allowed page not swapped out");
     KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
+    KASSERT(group->memory_swap_peak_pages == 1, "swap: peak not recorded");
+    KASSERT(group->memory_swap_high_events == 1, "swap: high event not counted");
     i32 level = -1;
     u64* const pte = sv39::lookup_pte_raw(space->page_table, base, &level);
     KASSERT(pte != nullptr, "swap: missing PTE after swap-out");
@@ -219,6 +223,7 @@ void check_cgroup_swap_limit() {
     const auto restored = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(restored, "swap: cgroup swap-in failed");
     KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
+    KASSERT(group->memory_swap_peak_pages == 1, "swap: peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
     const auto* const restored_ptr = reinterpret_cast<const u8*>(still_resident);
     (void)restored_ptr;

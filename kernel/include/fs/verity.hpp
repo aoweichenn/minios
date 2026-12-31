@@ -18,8 +18,8 @@ struct InodeVerityDigest {
 // 查询支持 fs-verity 的普通文件（tmpfs/MiniFS）摘要；未启用或不支持时返回 false。
 [[nodiscard]] bool get_inode_verity_digest(const Inode& inode, InodeVerityDigest& out);
 // 为可验证文件计算摘要、根哈希、安装内存 Merkle 树并持久化元数据（如后端支持），返回 0 或负 errno。
-[[nodiscard]] i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt,
-                                      usize salt_size);
+[[nodiscard]] i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size,
+                                      const u8* signature = nullptr, usize signature_size = 0);
 // 从内部持久化 xattr 恢复 verity 元数据并检查摘要字段；无记录返回 true，损坏返回 false。
 [[nodiscard]] bool load_inode_verity_metadata(Inode& inode);
 // 校验文件页包含的全部 fs-verity 数据块；未启用时返回 true，必要时按需重建持久化 Merkle 树。

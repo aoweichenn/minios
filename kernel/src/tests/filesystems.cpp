@@ -1628,6 +1628,12 @@ void test_minifs_verity_persistence() {
     constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_SALT_SIZE = 16;
     constexpr u32 MINIOS_FS_TEST_MINIFS_VERITY_MULTIPLIER = 13;
     constexpr u8 MINIOS_FS_TEST_MINIFS_VERITY_ADDEND = 7;
+    constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE = 16;
+    constexpr u8 MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE[MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE] = {
+        0x30, 0x82, 0x03, 0x12, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+    };
+    constexpr i64 MINIOS_FS_TEST_MINIFS_VERITY_EINVAL = -22;
+    constexpr i64 MINIOS_FS_TEST_MINIFS_VERITY_EMSGSIZE = -90;
     constexpr u8 MINIOS_FS_TEST_MINIFS_VERITY_DIGEST[32] = {
         0x66, 0x40, 0xff, 0x73, 0x0d, 0x00, 0x7d, 0x67, 0x1c, 0x67, 0x2f, 0xcc, 0xce, 0x29, 0xce, 0x3b,
         0x67, 0x00, 0xb7, 0xb9, 0xef, 0x44, 0xc9, 0x57, 0xff, 0x41, 0x49, 0x35, 0x3e, 0x2b, 0x90, 0xb8,
@@ -1660,6 +1666,12 @@ void test_minifs_verity_persistence() {
         }
         delete[] content;
         KASSERT(!existing->inode->verity_tree_invalid, "minifs verity tree failed to rebuild after reboot");
+        KASSERT(existing->inode->verity_signature_size == MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE,
+                "minifs verity signature size lost across reboot");
+        KASSERT(existing->inode->verity_signature != nullptr, "minifs verity signature missing across reboot");
+        KASSERT(memcmp(existing->inode->verity_signature, MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE,
+                       MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE) == 0,
+                "minifs verity signature changed across reboot");
         KASSERT(list_xattrs(*existing->inode, nullptr, 0) == 0, "minifs internal verity xattr exposed to users");
         lib::kprintf("[phase6] minifs fsverity persistence across reboot: PASS\n");
         return;
@@ -1683,9 +1695,27 @@ void test_minifs_verity_persistence() {
     for (usize i = 0; i < sizeof(salt); ++i) {
         salt[i] = static_cast<u8>(i);
     }
-    const auto enabled = enable_inode_verity(*reader->inode, MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM,
-                                             MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES, salt, sizeof(salt));
+    const auto missing_signature =
+        enable_inode_verity(*reader->inode, MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM,
+                            MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES, salt, sizeof(salt), nullptr, 1);
+    KASSERT(missing_signature == MINIOS_FS_TEST_MINIFS_VERITY_EINVAL, "minifs verity null signature pointer accepted");
+    constexpr usize MINIOS_FS_TEST_MINIFS_VERITY_TOO_LONG = 16129;
+    const auto oversized_signature =
+        enable_inode_verity(*reader->inode, MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM,
+                            MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES, salt, sizeof(salt),
+                            MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE, MINIOS_FS_TEST_MINIFS_VERITY_TOO_LONG);
+    KASSERT(oversized_signature == MINIOS_FS_TEST_MINIFS_VERITY_EMSGSIZE, "minifs verity oversized signature accepted");
+    const auto enabled =
+        enable_inode_verity(*reader->inode, MINIOS_FS_TEST_MINIFS_VERITY_ALGORITHM,
+                            MINIOS_FS_TEST_MINIFS_VERITY_BLOCK_BYTES, salt, sizeof(salt),
+                            MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE, MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE);
     KASSERT(enabled == 0, "enable minifs fs-verity failed");
+    KASSERT(reader->inode->verity_signature_size == MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE,
+            "minifs verity signature size mismatch");
+    KASSERT(reader->inode->verity_signature != nullptr, "minifs verity signature missing");
+    KASSERT(memcmp(reader->inode->verity_signature, MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE,
+                   MINIOS_FS_TEST_MINIFS_VERITY_SIGNATURE_SIZE) == 0,
+            "minifs verity signature bytes mismatch");
     InodeVerityDigest measured{};
     KASSERT(get_inode_verity_digest(*reader->inode, measured), "minifs verity digest unavailable after enable");
     KASSERT(measured.size == sizeof(MINIOS_FS_TEST_MINIFS_VERITY_DIGEST), "minifs verity digest size mismatch");

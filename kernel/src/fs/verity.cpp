@@ -22,6 +22,7 @@ constexpr u32 MINIOS_FS_VERITY_HASH_SHA512 = 2;
 constexpr u32 MINIOS_FS_VERITY_BLOCK_MIN_BYTES = 1024;
 constexpr u32 MINIOS_FS_VERITY_BLOCK_MAX_BYTES = 4096;
 constexpr u32 MINIOS_FS_VERITY_SALT_MAX_BYTES = 32;
+constexpr u32 MINIOS_FS_VERITY_SIGNATURE_MAX_BYTES = 16128;
 constexpr u32 MINIOS_FS_VERITY_SHA256_COMPRESS_BYTES = 64;
 constexpr u32 MINIOS_FS_VERITY_SHA512_COMPRESS_BYTES = 128;
 constexpr u64 MINIOS_FS_VERITY_METADATA_TYPE_MERKLE_TREE = 1;
@@ -46,9 +47,13 @@ constexpr usize MINIOS_FS_VERITY_PERSIST_DATA_SIZE_OFFSET = 12;
 constexpr usize MINIOS_FS_VERITY_PERSIST_DIGEST_OFFSET = 20;
 constexpr usize MINIOS_FS_VERITY_PERSIST_ROOT_OFFSET = 84;
 constexpr usize MINIOS_FS_VERITY_PERSIST_SALT_OFFSET = 148;
-constexpr usize MINIOS_FS_VERITY_PERSIST_BYTES = 180;
+constexpr usize MINIOS_FS_VERITY_PERSIST_V1_BYTES = 180;
+constexpr usize MINIOS_FS_VERITY_PERSIST_SIGNATURE_SIZE_OFFSET = 180;
+constexpr usize MINIOS_FS_VERITY_PERSIST_SIGNATURE_OFFSET = 184;
+constexpr usize MINIOS_FS_VERITY_PERSIST_HEADER_BYTES = 184;
 constexpr u32 MINIOS_FS_VERITY_PERSIST_MAGIC = 0x56524631U;
-constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION = 1;
+constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION_V1 = 1;
+constexpr u8 MINIOS_FS_VERITY_PERSIST_VERSION_V2 = 2;
 constexpr i64 MINIOS_FS_VERITY_ERR_EIO = -5;
 constexpr i64 MINIOS_FS_VERITY_ERR_EBADF = -9;
 constexpr i64 MINIOS_FS_VERITY_ERR_ENOMEM = -12;
@@ -205,10 +210,10 @@ u64 load_le64(const u8* data) {
 }
 
 void encode_verity_record(u8* out, u8 algorithm, u32 block_size, u64 data_size, u8 digest_size, const u8* digest,
-                          const u8* root, u8 salt_size, const u8* salt) {
-    memset(out, 0, MINIOS_FS_VERITY_PERSIST_BYTES);
+                          const u8* root, u8 salt_size, const u8* salt, const u8* signature, usize signature_size) {
+    memset(out, 0, MINIOS_FS_VERITY_PERSIST_HEADER_BYTES + signature_size);
     store_le32(out + MINIOS_FS_VERITY_PERSIST_MAGIC_OFFSET, MINIOS_FS_VERITY_PERSIST_MAGIC);
-    out[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET] = MINIOS_FS_VERITY_PERSIST_VERSION;
+    out[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET] = MINIOS_FS_VERITY_PERSIST_VERSION_V2;
     out[MINIOS_FS_VERITY_PERSIST_ALGORITHM_OFFSET] = algorithm;
     out[MINIOS_FS_VERITY_PERSIST_DIGEST_SIZE_OFFSET] = digest_size;
     out[MINIOS_FS_VERITY_PERSIST_SALT_SIZE_OFFSET] = salt_size;
@@ -218,6 +223,10 @@ void encode_verity_record(u8* out, u8 algorithm, u32 block_size, u64 data_size, 
     memcpy(out + MINIOS_FS_VERITY_PERSIST_ROOT_OFFSET, root, digest_size);
     if (salt_size) {
         memcpy(out + MINIOS_FS_VERITY_PERSIST_SALT_OFFSET, salt, salt_size);
+    }
+    store_le32(out + MINIOS_FS_VERITY_PERSIST_SIGNATURE_SIZE_OFFSET, static_cast<u32>(signature_size));
+    if (signature_size) {
+        memcpy(out + MINIOS_FS_VERITY_PERSIST_SIGNATURE_OFFSET, signature, signature_size);
     }
 }
 
@@ -692,7 +701,25 @@ i64 read_metadata(File& file, u64 argument) {
         return MINIOS_FS_VERITY_ERR_ENODATA;
     }
     if (arg.metadata_type == MINIOS_FS_VERITY_METADATA_TYPE_SIGNATURE) {
-        return MINIOS_FS_VERITY_ERR_ENODATA;
+        if (!inode->verity_signature_size || !inode->verity_signature) {
+            return MINIOS_FS_VERITY_ERR_ENODATA;
+        }
+        if (arg.offset >= inode->verity_signature_size) {
+            return 0;
+        }
+        const auto available = inode->verity_signature_size - arg.offset;
+        const auto count = arg.length < available ? arg.length : available;
+        if (!count) {
+            return 0;
+        }
+        if (!arg.buf_ptr) {
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+        if (!proc::syscall::copy_to_user(arg.buf_ptr, inode->verity_signature + arg.offset,
+                                         static_cast<usize>(count))) {
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+        return static_cast<i64>(count);
     }
     if (arg.metadata_type == MINIOS_FS_VERITY_METADATA_TYPE_DESCRIPTOR) {
         if (arg.offset >= MINIOS_FS_VERITY_DESCRIPTOR_BYTES) {
@@ -792,8 +819,8 @@ i64 enable_verity(File& file, u64 argument) {
     if (arg.salt_size > MINIOS_FS_VERITY_SALT_MAX_BYTES) {
         return MINIOS_FS_VERITY_ERR_EMSGSIZE;
     }
-    if (arg.sig_size != 0) {
-        return MINIOS_FS_VERITY_ERR_EOPNOTSUPP;
+    if (arg.sig_size > MINIOS_FS_VERITY_SIGNATURE_MAX_BYTES) {
+        return MINIOS_FS_VERITY_ERR_EMSGSIZE;
     }
     u8 salt[MINIOS_FS_VERITY_SALT_MAX_BYTES]{};
     if (arg.salt_size) {
@@ -804,11 +831,29 @@ i64 enable_verity(File& file, u64 argument) {
             return MINIOS_FS_VERITY_ERR_EFAULT;
         }
     }
-    return enable_inode_verity(*inode, arg.hash_algorithm, arg.block_size, salt, arg.salt_size);
+    u8* signature = nullptr;
+    if (arg.sig_size) {
+        if (!arg.sig_ptr) {
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+        signature = new u8[arg.sig_size]();
+        if (!signature) {
+            return MINIOS_FS_VERITY_ERR_ENOMEM;
+        }
+        if (!proc::syscall::copy_from_user(signature, arg.sig_ptr, arg.sig_size)) {
+            delete[] signature;
+            return MINIOS_FS_VERITY_ERR_EFAULT;
+        }
+    }
+    const auto enabled =
+        enable_inode_verity(*inode, arg.hash_algorithm, arg.block_size, salt, arg.salt_size, signature, arg.sig_size);
+    delete[] signature;
+    return enabled;
 }
 }  // namespace
 
-i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size) {
+i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const u8* salt, usize salt_size,
+                        const u8* signature, usize signature_size) {
     if (!inode.verity_capable || inode.type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return MINIOS_FS_VERITY_ERR_ENOTTY;
     }
@@ -828,6 +873,12 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
     if (salt_size && !salt) {
         return MINIOS_FS_VERITY_ERR_EINVAL;
     }
+    if (signature_size > MINIOS_FS_VERITY_SIGNATURE_MAX_BYTES) {
+        return MINIOS_FS_VERITY_ERR_EMSGSIZE;
+    }
+    if (signature_size && !signature) {
+        return MINIOS_FS_VERITY_ERR_EINVAL;
+    }
     sync::IrqLockGuard mutation(inode.mutation_lock);
     if (inode.verity_active) {
         return MINIOS_FS_VERITY_ERR_EEXIST;
@@ -842,13 +893,31 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
     if (!computed) {
         return allocation_failed ? MINIOS_FS_VERITY_ERR_ENOMEM : MINIOS_FS_VERITY_ERR_EINVAL;
     }
+    u8* signature_copy = nullptr;
+    if (signature_size) {
+        signature_copy = new u8[signature_size]();
+        if (!signature_copy) {
+            delete[] tree;
+            return MINIOS_FS_VERITY_ERR_ENOMEM;
+        }
+        memcpy(signature_copy, signature, signature_size);
+    }
     if (inode.verity_persist) {
-        u8 record[MINIOS_FS_VERITY_PERSIST_BYTES]{};
+        const auto record_bytes = MINIOS_FS_VERITY_PERSIST_HEADER_BYTES + signature_size;
+        u8* const record = new u8[record_bytes]();
+        if (!record) {
+            delete[] signature_copy;
+            delete[] tree;
+            return MINIOS_FS_VERITY_ERR_ENOMEM;
+        }
         encode_verity_record(record, static_cast<u8>(hash_algorithm), block_size, inode.size,
-                             static_cast<u8>(digest_size), digest, root_hash, static_cast<u8>(salt_size), salt);
+                             static_cast<u8>(digest_size), digest, root_hash, static_cast<u8>(salt_size), salt,
+                             signature, signature_size);
         const auto persisted =
-            set_internal_xattr(&inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record, sizeof(record));
+            set_internal_xattr(&inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record, record_bytes);
+        delete[] record;
         if (!persisted) {
+            delete[] signature_copy;
             delete[] tree;
             return MINIOS_FS_VERITY_ERR_EIO;
         }
@@ -859,6 +928,9 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
         inode.verity_tree = tree;
         inode.verity_tree_size = tree_size;
         inode.verity_tree_invalid = false;
+        delete[] inode.verity_signature;
+        inode.verity_signature = signature_copy;
+        inode.verity_signature_size = static_cast<u32>(signature_size);
         inode.verity_algorithm = static_cast<u8>(hash_algorithm);
         inode.verity_digest_size = static_cast<u8>(digest_size);
         memcpy(inode.verity_digest, digest, digest_size);
@@ -875,18 +947,50 @@ i64 enable_inode_verity(Inode& inode, u32 hash_algorithm, u32 block_size, const 
 }
 
 bool load_inode_verity_metadata(Inode& inode) {
-    u8 record[MINIOS_FS_VERITY_PERSIST_BYTES]{};
-    const auto got = get_internal_xattr(inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record, sizeof(record));
-    if (got == static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_DATA_CODE)) {
+    const auto record_bytes = get_internal_xattr(inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, nullptr, 0);
+    if (record_bytes == static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_DATA_CODE)) {
         return true;
     }
-    if (got != static_cast<i64>(sizeof(record))) {
+    if (record_bytes < static_cast<i64>(MINIOS_FS_VERITY_PERSIST_V1_BYTES)) {
+        return false;
+    }
+    if (record_bytes > static_cast<i64>(MINIOS_FS_VERITY_PERSIST_HEADER_BYTES + MINIOS_FS_VERITY_SIGNATURE_MAX_BYTES)) {
+        return false;
+    }
+    u8* const record = new u8[static_cast<usize>(record_bytes)]();
+    if (!record) {
+        return false;
+    }
+    const auto got = get_internal_xattr(inode, detail::MINIOS_FS_XATTR_NAME_INTERNAL_VERITY, record,
+                                        static_cast<usize>(record_bytes));
+    if (got != record_bytes) {
+        delete[] record;
+        return false;
+    }
+    const auto version = record[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET];
+    usize signature_size = 0;
+    if (version == MINIOS_FS_VERITY_PERSIST_VERSION_V1) {
+        if (record_bytes != static_cast<i64>(MINIOS_FS_VERITY_PERSIST_V1_BYTES)) {
+            delete[] record;
+            return false;
+        }
+    } else if (version == MINIOS_FS_VERITY_PERSIST_VERSION_V2) {
+        if (record_bytes < static_cast<i64>(MINIOS_FS_VERITY_PERSIST_HEADER_BYTES)) {
+            delete[] record;
+            return false;
+        }
+        signature_size = load_le32(record + MINIOS_FS_VERITY_PERSIST_SIGNATURE_SIZE_OFFSET);
+        if (signature_size > MINIOS_FS_VERITY_SIGNATURE_MAX_BYTES ||
+            record_bytes != static_cast<i64>(MINIOS_FS_VERITY_PERSIST_HEADER_BYTES + signature_size)) {
+            delete[] record;
+            return false;
+        }
+    } else {
+        delete[] record;
         return false;
     }
     if (load_le32(record + MINIOS_FS_VERITY_PERSIST_MAGIC_OFFSET) != MINIOS_FS_VERITY_PERSIST_MAGIC) {
-        return false;
-    }
-    if (record[MINIOS_FS_VERITY_PERSIST_VERSION_OFFSET] != MINIOS_FS_VERITY_PERSIST_VERSION) {
+        delete[] record;
         return false;
     }
     const auto algorithm = record[MINIOS_FS_VERITY_PERSIST_ALGORITHM_OFFSET];
@@ -896,15 +1000,19 @@ bool load_inode_verity_metadata(Inode& inode) {
     const auto data_size = load_le64(record + MINIOS_FS_VERITY_PERSIST_DATA_SIZE_OFFSET);
     usize expected_digest = 0;
     if (!valid_algorithm(algorithm, expected_digest)) {
+        delete[] record;
         return false;
     }
     if (digest_size != expected_digest || !valid_block_size(block_size)) {
+        delete[] record;
         return false;
     }
     if (block_size < expected_digest * 2 || salt_size > MINIOS_FS_VERITY_SALT_MAX_BYTES) {
+        delete[] record;
         return false;
     }
     if (data_size != inode.size) {
+        delete[] record;
         return false;
     }
     const u8* const digest = record + MINIOS_FS_VERITY_PERSIST_DIGEST_OFFSET;
@@ -912,14 +1020,26 @@ bool load_inode_verity_metadata(Inode& inode) {
     const u8* const salt = record + MINIOS_FS_VERITY_PERSIST_SALT_OFFSET;
     u8 descriptor[MINIOS_FS_VERITY_DESCRIPTOR_BYTES]{};
     if (!encode_descriptor(descriptor, algorithm, block_size, salt, salt_size, data_size, root)) {
+        delete[] record;
         return false;
     }
     u8 check[MINIOS_FS_VERITY_MAX_DIGEST_BYTES]{};
     if (!hash_with_salt(algorithm, nullptr, 0, descriptor, sizeof(descriptor), check)) {
+        delete[] record;
         return false;
     }
     if (memcmp(check, digest, digest_size) != 0) {
+        delete[] record;
         return false;
+    }
+    u8* signature_copy = nullptr;
+    if (signature_size) {
+        signature_copy = new u8[signature_size]();
+        if (!signature_copy) {
+            delete[] record;
+            return false;
+        }
+        memcpy(signature_copy, record + MINIOS_FS_VERITY_PERSIST_SIGNATURE_OFFSET, signature_size);
     }
     inode.verity_algorithm = algorithm;
     inode.verity_digest_size = digest_size;
@@ -930,9 +1050,13 @@ bool load_inode_verity_metadata(Inode& inode) {
     if (salt_size) {
         memcpy(inode.verity_salt, salt, salt_size);
     }
+    delete[] record;
     inode.verity_block_size = block_size;
     inode.verity_tree_invalid = false;
     inode.verity_tree_size = 0;
+    delete[] inode.verity_signature;
+    inode.verity_signature = signature_copy;
+    inode.verity_signature_size = static_cast<u32>(signature_size);
     inode.verity_active = true;
     return true;
 }

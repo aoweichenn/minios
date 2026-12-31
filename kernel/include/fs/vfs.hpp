@@ -347,6 +347,9 @@ struct Inode {
     // 启用 fs-verity 时缓存的 Merkle 树（自然层序）；inode 销毁时释放。
     u8* verity_tree = nullptr;
     u64 verity_tree_size = 0;
+    // 可选 fs-verity 内置签名（不参与文件摘要计算，按原样持久化与读取）。
+    u8* verity_signature = nullptr;
+    u32 verity_signature_size = 0;
     lib::Atomic<u32> refcount{1};
     Superblock* sb = nullptr;
     const InodeOps* iops = nullptr;

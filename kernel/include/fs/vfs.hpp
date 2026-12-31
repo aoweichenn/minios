@@ -249,6 +249,8 @@ enum class OverlayVerityMode : u8 {
 struct OverlayCreateOptions {
     bool userxattr = false;
     bool metacopy = false;
+    bool index = false;
+    bool nfs_export = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
     OverlayVerityMode verity = OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF;
     // 第一个 data-only lower 的下标；未启用时为 lower 总数或上限。
@@ -703,7 +705,7 @@ Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Sup
 // 多下层联合视图：lower_paths[0] 优先级最高，层数不超过 MINIOS_FS_OVERLAY_LOWER_LIMIT。
 Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
                              Superblock* private_upper = nullptr, proc::userns::UserNamespace* owner = nullptr,
-                             const OverlayCreateOptions& options = {});
+                             const OverlayCreateOptions& options = {}, const char* work_path = nullptr);
 // 创建以 root 为视图根的 cgroup2 挂载 superblock；调用者持有挂载表引用。
 Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner = nullptr);
 

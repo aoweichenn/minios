@@ -3861,6 +3861,8 @@ constexpr char MINIOS_FS_MOUNT_OVERLAY_UPPER_KEY[] = "upperdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_WORK_KEY[] = "workdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_USERXATTR_KEY[] = "userxattr";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_VERITY_KEY[] = "verity";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_INDEX_KEY[] = "index";
+constexpr char MINIOS_FS_MOUNT_OVERLAY_NFS_EXPORT_KEY[] = "nfs_export";
 
 FileError remount_mount(const char* target, const char* fs_type, u64 flags) {
     using enum FileError;
@@ -3997,6 +3999,10 @@ struct OverlayMountOptions {
     bool userxattr = false;
     bool metacopy = false;
     bool metacopy_explicit = false;
+    bool index = false;
+    bool index_explicit = false;
+    bool nfs_export = false;
+    bool nfs_export_explicit = false;
     bool redirect_explicit = false;
     bool verity_explicit = false;
     OverlayRedirectMode redirect = OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_OFF;
@@ -4157,6 +4163,8 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     bool have_work = false;
     bool have_userxattr = false;
     bool have_metacopy = false;
+    bool have_index = false;
+    bool have_nfs_export = false;
     bool have_redirect = false;
     bool have_verity = false;
     const char* cursor = data;
@@ -4185,6 +4193,24 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
             }
             options.metacopy_explicit = true;
             have_metacopy = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_INDEX_KEY)) {
+            if (have_index) {
+                return false;
+            }
+            if (!overlay_bool_value(equals + 1, static_cast<usize>(end - equals - 1), options.index)) {
+                return false;
+            }
+            options.index_explicit = true;
+            have_index = true;
+        } else if (equals < end && overlay_option_key(cursor, key_length, MINIOS_FS_MOUNT_OVERLAY_NFS_EXPORT_KEY)) {
+            if (have_nfs_export) {
+                return false;
+            }
+            if (!overlay_bool_value(equals + 1, static_cast<usize>(end - equals - 1), options.nfs_export)) {
+                return false;
+            }
+            options.nfs_export_explicit = true;
+            have_nfs_export = true;
         } else if (equals < end && overlay_option_key(cursor, key_length, "redirect_dir")) {
             if (have_redirect) {
                 return false;
@@ -4276,6 +4302,26 @@ bool parse_overlay_options(const char* data, OverlayMountOptions& options) {
     if (options.verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF && options.redirect_explicit) {
         if (options.redirect != OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_ON) {
             return false;
+        }
+    }
+    if (options.nfs_export && !options.index) {
+        if (options.nfs_export_explicit && options.index_explicit) {
+            return false;
+        }
+        if (options.index_explicit) {
+            options.nfs_export = false;
+        } else {
+            options.index = true;
+        }
+    }
+    if (options.nfs_export && options.metacopy) {
+        if (options.nfs_export_explicit && options.metacopy_explicit) {
+            return false;
+        }
+        if (options.metacopy_explicit || options.verity != OverlayVerityMode::MINIOS_FS_OVERLAY_VERITY_OFF) {
+            options.nfs_export = false;
+        } else {
+            options.metacopy = false;
         }
     }
     if (options.redirect == OverlayRedirectMode::MINIOS_FS_OVERLAY_REDIRECT_FOLLOW_DATA && !has_data_only) {
@@ -4650,8 +4696,24 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     if (!work_inode->iops || !work_inode->iops->readdir) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
+    bool workdir_available = true;
+    usize work_skip = 0;
     DirEntryInfo work_entry{};
-    if (work_inode->iops->readdir(work_inode, &work_entry, 1, 0) != 0) {
+    for (;;) {
+        const auto count = work_inode->iops->readdir(work_inode, &work_entry, 1, work_skip);
+        if (count < 0) {
+            return MINIOS_FS_ERROR_BUSY_CODE;
+        }
+        if (!count) {
+            break;
+        }
+        if (!options->index || strcmp(work_entry.name, "index") != 0) {
+            workdir_available = false;
+            break;
+        }
+        ++work_skip;
+    }
+    if (!workdir_available) {
         return MINIOS_FS_ERROR_BUSY_CODE;
     }
     auto* const current_task = sched::current();
@@ -4659,10 +4721,13 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     OverlayCreateOptions create_options{};
     create_options.userxattr = options->userxattr;
     create_options.metacopy = options->metacopy;
+    create_options.index = options->index;
+    create_options.nfs_export = options->nfs_export;
     create_options.redirect = options->redirect;
     create_options.verity = options->verity;
     create_options.data_lower_start = options->data_lower_start;
-    auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options);
+    auto* const sb =
+        create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options, work.data());
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }

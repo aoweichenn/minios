@@ -1,0 +1,33 @@
+#pragma once
+
+#include <lib/types.hpp>
+
+namespace fs {
+struct File;
+}
+
+namespace sched {
+struct WaitQueueHead;
+}
+
+namespace net::netlink_xfrm {
+
+constexpr u16 MINIOS_NET_NETLINK_XFRM_FAMILY = 16;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_PROTOCOL = 6;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_RAW = 3;
+constexpr u32 MINIOS_NET_NETLINK_XFRM_SOCK_DGRAM = 2;
+constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_RETRY = -2;
+constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_FAULT = -3;
+constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_INTERRUPTED = -4;
+
+using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
+
+[[nodiscard]] fs::File* create(usize protocol);
+[[nodiscard]] bool is(const fs::File& file);
+[[nodiscard]] i64 bind(fs::File& file, u32 pid, u32 groups);
+[[nodiscard]] bool local_address(fs::File& file, u32& pid, u32& groups);
+[[nodiscard]] i64 send(fs::File& file, const void* data, usize length, u32 destination_pid, u32 destination_groups);
+[[nodiscard]] isize receive_into(fs::File& file, vaddr_t dst, usize length, ReceiveCopy copy, bool nonblocking);
+[[nodiscard]] u32 poll(fs::File& file, sched::WaitQueueHead** out_wq);
+
+}  // namespace net::netlink_xfrm

@@ -10,8 +10,6 @@
 namespace net {
 namespace {
 
-constexpr usize MINIOS_NET_IPSEC_MAX_SA_ENTRIES = 8;
-constexpr usize MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES = 16;
 constexpr usize MINIOS_NET_IPSEC_ADDRESS_BYTES = 16;
 constexpr usize MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
@@ -46,16 +44,8 @@ constexpr usize MINIOS_NET_IPSEC_PORT_HEADER_BYTES = 4;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_PROTOCOL_TCP = 6;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_PROTOCOL_UDP = 17;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_PROTOCOL_ANY = 0;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW = 1;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK = 2;
-constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC = 3;
 constexpr usize MINIOS_NET_IPSEC_SELECTOR_TEXT_BYTES = 8;
 constexpr usize MINIOS_NET_IPSEC_FACADE_TEXT_BYTES = 8;
-constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_AH = 51;
-constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_ESP = 50;
 constexpr u64 MINIOS_NET_IPSEC_SEQUENCE_INITIAL = 1;
 constexpr u32 MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS = 64;
 constexpr u64 MINIOS_NET_IPSEC_REPLAY_ZERO_SEQUENCE = 0;
@@ -68,8 +58,6 @@ constexpr usize MINIOS_NET_IPSEC_ESN_HIGH_BYTES = 4;
 constexpr u8 MINIOS_NET_IPSEC_AH_LENGTH_OFFSET = 2;
 constexpr u8 MINIOS_NET_IPSEC_AH_LENGTH_WORD = 4;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_IPV6 = 41;
-constexpr u8 MINIOS_NET_IPSEC_MODE_TRANSPORT = 0;
-constexpr u8 MINIOS_NET_IPSEC_MODE_TUNNEL = 1;
 constexpr u8 MINIOS_NET_IPSEC_INNER_HOP_LIMIT = 64;
 constexpr u32 MINIOS_NET_IPSEC_IPV6_VERSION_FLOW = 0x60000000U;
 constexpr usize MINIOS_NET_IPSEC_IPV6_PAYLOAD_LENGTH_OFFSET = 4;
@@ -951,6 +939,103 @@ usize ipsec_sa_count() {
         }
     }
     return count;
+}
+
+bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out) {
+    if (slot >= MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto& entry = g_ipsec_entries[slot];
+    out = {};
+    if (!entry.used) {
+        return false;
+    }
+    out.used = true;
+    out.protocol = entry.protocol;
+    memcpy(out.destination, entry.destination, sizeof(out.destination));
+    out.spi = entry.spi;
+    memcpy(out.auth_key, entry.auth_key, sizeof(out.auth_key));
+    out.auth_key_length = entry.auth_key_length;
+    out.auth_trunc_length = entry.auth_trunc_length;
+    memcpy(out.crypt_key, entry.crypt_key, sizeof(out.crypt_key));
+    out.crypt_key_length = entry.crypt_key_length;
+    out.mode = entry.mode;
+    memcpy(out.tunnel_source, entry.tunnel_source, sizeof(out.tunnel_source));
+    memcpy(out.tunnel_destination, entry.tunnel_destination, sizeof(out.tunnel_destination));
+    out.esn = entry.esn;
+    return true;
+}
+
+bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out) {
+    if (slot >= MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto& entry = g_ipsec_policies[slot];
+    out = {};
+    if (!entry.used) {
+        return false;
+    }
+    out.used = true;
+    out.direction = entry.direction;
+    memcpy(out.source, entry.source, sizeof(out.source));
+    memcpy(out.destination, entry.destination, sizeof(out.destination));
+    out.source_prefix = entry.source_prefix;
+    out.destination_prefix = entry.destination_prefix;
+    out.protocol = entry.protocol;
+    out.source_port = entry.source_port;
+    out.destination_port = entry.destination_port;
+    out.action = entry.action;
+    out.facade_protocol = entry.facade_protocol;
+    return true;
+}
+
+bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi) {
+    if (!destination) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto index = find_matching_locked(protocol, destination, spi, 0);
+    if (index == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return false;
+    }
+    g_ipsec_entries[index] = {};
+    return true;
+}
+
+bool ipsec_flush_states(u8 protocol) {
+    if (protocol != 0) {
+        if (protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+            return false;
+        }
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    for (auto& entry : g_ipsec_entries) {
+        if (protocol == 0 || entry.protocol == protocol) {
+            entry = {};
+        }
+    }
+    return true;
+}
+
+void ipsec_flush_policies() {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    for (auto& entry : g_ipsec_policies) {
+        entry = {};
+    }
+}
+
+bool ipsec_delete_policy_slot(usize slot) {
+    if (slot >= MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    if (!g_ipsec_policies[slot].used) {
+        return false;
+    }
+    g_ipsec_policies[slot] = {};
+    return true;
 }
 
 usize ipsec_format_status(char* out, usize capacity) {

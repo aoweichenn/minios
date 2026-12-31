@@ -12,6 +12,59 @@ usize ipsec_format_status(char* out, usize capacity);
 void ipsec_reset_all();
 usize ipsec_sa_count();
 
+// 供 NETLINK_XFRM 最小子集读取与清理的只读快照/控制接口。
+constexpr usize MINIOS_NET_IPSEC_MAX_SA_ENTRIES = 8;
+constexpr usize MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES = 16;
+constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_ESP = 50;
+constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_AH = 51;
+constexpr u8 MINIOS_NET_IPSEC_MODE_TRANSPORT = 0;
+constexpr u8 MINIOS_NET_IPSEC_MODE_TUNNEL = 1;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_IN = 1;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT = 2;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW = 1;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK = 2;
+constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC = 3;
+constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
+constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
+
+struct IpsecStateSnapshot {
+    bool used = false;
+    u8 protocol = 0;
+    u8 destination[16]{};
+    u32 spi = 0;
+    u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
+    u8 auth_key_length = 0;
+    u8 auth_trunc_length = 0;
+    u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
+    u8 crypt_key_length = 0;
+    u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+    u8 tunnel_source[16]{};
+    u8 tunnel_destination[16]{};
+    bool esn = false;
+};
+
+struct IpsecPolicySnapshot {
+    bool used = false;
+    u8 direction = 0;
+    u8 source[16]{};
+    u8 destination[16]{};
+    u8 source_prefix = 0;
+    u8 destination_prefix = 0;
+    u8 protocol = 0;
+    u16 source_port = 0;
+    u16 destination_port = 0;
+    u8 action = 0;
+    u8 facade_protocol = 0;
+};
+
+[[nodiscard]] bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out);
+[[nodiscard]] bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out);
+[[nodiscard]] bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi);
+[[nodiscard]] bool ipsec_flush_states(u8 protocol);
+void ipsec_flush_policies();
+[[nodiscard]] bool ipsec_delete_policy_slot(usize slot);
+
 // IPv6 传输/隧道模式：无策略时出站按目的地址匹配首个 SA，有策略时按首个匹配的 SPD 动作处理。
 [[nodiscard]] bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protocol, SkBuff* skb,
                                           u8& wire_protocol, bool& drop, u8 outer_source[16], u8 outer_destination[16]);

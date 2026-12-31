@@ -12,7 +12,6 @@ namespace {
 
 constexpr usize MINIOS_NET_IPSEC_ADDRESS_BYTES = 16;
 constexpr usize MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES = 64;
-constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
 constexpr usize MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES = 12;
 constexpr usize MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES = 32;
 constexpr usize MINIOS_NET_IPSEC_AUTH_BITS_MIN = 96;
@@ -72,9 +71,6 @@ constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_A = 13;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_B = 7;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_C = 17;
 constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_MULTIPLIER = 0x2545f4914f6cdd1dULL;
-constexpr i64 MINIOS_NET_IPSEC_ERR_EINVAL = -22;
-constexpr i64 MINIOS_NET_IPSEC_ERR_ENOSPC = -28;
-constexpr i64 MINIOS_NET_IPSEC_ERR_ENOENT = -2;
 constexpr char MINIOS_NET_IPSEC_ALG_AH[] = "ah";
 constexpr char MINIOS_NET_IPSEC_ALG_ESP[] = "esp";
 constexpr char MINIOS_NET_IPSEC_ABSENT_CRYPT_KEY[] = "-";
@@ -96,6 +92,7 @@ constexpr char MINIOS_NET_IPSEC_ESN_WORD[] = "esn";
 struct IpsecSaEntry {
     bool used = false;
     u8 protocol = 0;
+    u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u8 destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u32 spi = 0;
     u8 auth_key[MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES]{};
@@ -124,6 +121,7 @@ struct IpsecPolicyEntry {
     u16 destination_port = 0;
     u8 action = 0;
     u8 facade_protocol = 0;
+    u32 priority = 0;
 };
 
 struct ConfigToken {
@@ -734,6 +732,49 @@ bool policy_entries_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry& 
     return memcmp(left.destination, right.destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0;
 }
 
+bool valid_policy_direction(u8 direction) {
+    return direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN || direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT ||
+           direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH;
+}
+
+bool valid_policy_action(u8 action) {
+    return action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW || action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK ||
+           action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC;
+}
+
+bool policy_selectors_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry& right) {
+    if (left.direction != right.direction || left.source_prefix != right.source_prefix) {
+        return false;
+    }
+    if (left.destination_prefix != right.destination_prefix || left.protocol != right.protocol) {
+        return false;
+    }
+    if (left.source_port != right.source_port || left.destination_port != right.destination_port) {
+        return false;
+    }
+    if (memcmp(left.source, right.source, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
+        return false;
+    }
+    return memcmp(left.destination, right.destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) == 0;
+}
+
+const IpsecPolicyEntry* best_matching_policy_locked(u8 direction, const u8* source, const u8* destination, u8 protocol,
+                                                    u16 source_port, u16 destination_port) {
+    const IpsecPolicyEntry* best = nullptr;
+    for (const auto& policy : g_ipsec_policies) {
+        if (!policy.used) {
+            continue;
+        }
+        if (!policy_matches(policy, direction, source, destination, protocol, source_port, destination_port)) {
+            continue;
+        }
+        if (!best || policy.priority < best->priority) {
+            best = &policy;
+        }
+    }
+    return best;
+}
+
 i64 apply_policy_command(const ConfigToken* tokens, usize count) {
     if (count < 2) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
@@ -953,6 +994,7 @@ bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out) {
     }
     out.used = true;
     out.protocol = entry.protocol;
+    memcpy(out.source, entry.source, sizeof(out.source));
     memcpy(out.destination, entry.destination, sizeof(out.destination));
     out.spi = entry.spi;
     memcpy(out.auth_key, entry.auth_key, sizeof(out.auth_key));
@@ -988,7 +1030,135 @@ bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out) {
     out.destination_port = entry.destination_port;
     out.action = entry.action;
     out.facade_protocol = entry.facade_protocol;
+    out.priority = entry.priority;
     return true;
+}
+
+i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
+    if (!state.used) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (state.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && state.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (state.auth_key_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
+        state.auth_key_length > MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (state.auth_trunc_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
+        state.auth_trunc_length > MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (state.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && state.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (state.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
+        if (state.crypt_key_length != 0) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+    } else if (state.crypt_key_length != MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    IpsecSaEntry entry{};
+    entry.used = true;
+    entry.protocol = state.protocol;
+    memcpy(entry.source, state.source, sizeof(entry.source));
+    memcpy(entry.destination, state.destination, sizeof(entry.destination));
+    entry.spi = state.spi;
+    memcpy(entry.auth_key, state.auth_key, sizeof(entry.auth_key));
+    entry.auth_key_length = state.auth_key_length;
+    entry.auth_trunc_length = state.auth_trunc_length;
+    memcpy(entry.crypt_key, state.crypt_key, sizeof(entry.crypt_key));
+    entry.crypt_key_length = state.crypt_key_length;
+    entry.mode = state.mode;
+    memcpy(entry.tunnel_source, state.tunnel_source, sizeof(entry.tunnel_source));
+    memcpy(entry.tunnel_destination, state.tunnel_destination, sizeof(entry.tunnel_destination));
+    entry.esn = state.esn;
+    entry.next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    const auto existing = find_matching_locked(entry.protocol, entry.destination, entry.spi, 0);
+    if (update_existing) {
+        if (existing == MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+            return MINIOS_NET_IPSEC_ERR_ENOENT;
+        }
+        g_ipsec_entries[existing] = entry;
+        return 0;
+    }
+    if (existing != MINIOS_NET_IPSEC_MAX_SA_ENTRIES) {
+        return MINIOS_NET_IPSEC_ERR_EEXIST;
+    }
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
+        if (!g_ipsec_entries[i].used) {
+            g_ipsec_entries[i] = entry;
+            return 0;
+        }
+    }
+    return MINIOS_NET_IPSEC_ERR_ENOSPC;
+}
+
+i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot) {
+    if (!policy.used) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (!valid_policy_direction(policy.direction)) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (policy.source_prefix > MINIOS_NET_IPSEC_PREFIX_MAX_BITS ||
+        policy.destination_prefix > MINIOS_NET_IPSEC_PREFIX_MAX_BITS) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (!valid_policy_action(policy.action)) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+        if (policy.facade_protocol != MINIOS_NET_IPSEC_PROTOCOL_AH &&
+            policy.facade_protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+    } else if (policy.facade_protocol != 0) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    IpsecPolicyEntry entry{};
+    entry.used = true;
+    entry.direction = policy.direction;
+    memcpy(entry.source, policy.source, sizeof(entry.source));
+    memcpy(entry.destination, policy.destination, sizeof(entry.destination));
+    entry.source_prefix = policy.source_prefix;
+    entry.destination_prefix = policy.destination_prefix;
+    entry.protocol = policy.protocol;
+    entry.source_port = policy.source_port;
+    entry.destination_port = policy.destination_port;
+    entry.action = policy.action;
+    entry.facade_protocol = policy.facade_protocol;
+    entry.priority = policy.priority;
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    usize existing = MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES;
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+        if (!g_ipsec_policies[i].used) {
+            continue;
+        }
+        if (policy_selectors_equal(g_ipsec_policies[i], entry)) {
+            existing = i;
+            break;
+        }
+    }
+    if (update_existing) {
+        if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+            g_ipsec_policies[existing] = entry;
+            slot = existing;
+            return 0;
+        }
+    } else if (existing != MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES) {
+        return MINIOS_NET_IPSEC_ERR_EEXIST;
+    }
+    for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES; ++i) {
+        if (!g_ipsec_policies[i].used) {
+            g_ipsec_policies[i] = entry;
+            slot = i;
+            return 0;
+        }
+    }
+    return MINIOS_NET_IPSEC_ERR_ENOSPC;
 }
 
 bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi) {
@@ -1153,30 +1323,25 @@ bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_pr
     if (!any_policy_locked()) {
         return true;
     }
-    for (const auto& policy : g_ipsec_policies) {
-        if (!policy.used) {
-            continue;
-        }
-        if (!policy_matches(policy, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst, upper_protocol, source_port,
-                            destination_port)) {
-            continue;
-        }
-        if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
-            return true;
-        }
-        if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
-            record_policy_drop();
-            return false;
-        }
-        if (!decapsulated) {
-            record_policy_drop();
-            return false;
-        }
-        if (policy.facade_protocol != 0 && policy.facade_protocol != applied_protocol) {
-            record_policy_drop();
-            return false;
-        }
+    const auto* const policy = best_matching_policy_locked(MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
+                                                           upper_protocol, source_port, destination_port);
+    if (!policy) {
         return true;
+    }
+    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW) {
+        return true;
+    }
+    if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
+        record_policy_drop();
+        return false;
+    }
+    if (!decapsulated) {
+        record_policy_drop();
+        return false;
+    }
+    if (policy->facade_protocol != 0 && policy->facade_protocol != applied_protocol) {
+        record_policy_drop();
+        return false;
     }
     return true;
 }
@@ -1207,18 +1372,8 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
         if (!any_policy_locked()) {
             found = lookup_outbound_locked(dst, 0, sa, sequence);
         } else {
-            const IpsecPolicyEntry* matched = nullptr;
-            for (const auto& policy : g_ipsec_policies) {
-                if (!policy.used) {
-                    continue;
-                }
-                if (!policy_matches(policy, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst, upper_protocol,
-                                    source_port, destination_port)) {
-                    continue;
-                }
-                matched = &policy;
-                break;
-            }
+            const auto* const matched = best_matching_policy_locked(MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst,
+                                                                    upper_protocol, source_port, destination_port);
             if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
                 record_policy_drop();
                 drop = true;

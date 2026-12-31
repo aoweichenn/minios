@@ -4,6 +4,7 @@
 #include <net/detail/transport.hpp>
 #include <net/net.hpp>
 #include <net/netlink_xfrm.hpp>
+#include <net/pfkey.hpp>
 #include <net/unix_socket.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_socket.hpp>
@@ -32,6 +33,7 @@ constexpr i64 MINIOS_PROC_SOCKET_EDESTADDRREQ_CODE = -89;
 constexpr i64 MINIOS_PROC_SOCKET_EMSGSIZE_CODE = -90;
 constexpr i64 MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE = -92;
 constexpr i64 MINIOS_PROC_SOCKET_EPROTONOSUPPORT_CODE = -93;
+constexpr i64 MINIOS_PROC_SOCKET_ESOCKTNOSUPPORT_CODE = -94;
 constexpr i64 MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE = -95;
 constexpr i64 MINIOS_PROC_SOCKET_EAFNOSUPPORT_CODE = -97;
 constexpr i64 MINIOS_PROC_SOCKET_EADDRINUSE_CODE = -98;
@@ -472,6 +474,21 @@ i64 create_socket(u64 family, u64 flags, u64 protocol) {
         }
         return install(file, flags);
     }
+    if (family == static_cast<u64>(net::pfkey::MINIOS_NET_PFKEY_SOCKET_FAMILY)) {
+        const auto type = flags & ~MINIOS_PROC_SOCKET_OPEN_FLAGS;
+        if (type != static_cast<u64>(net::pfkey::MINIOS_NET_PFKEY_SOCKET_RAW_TYPE)) {
+            return MINIOS_PROC_SOCKET_ESOCKTNOSUPPORT_CODE;
+        }
+        if (protocol != net::pfkey::MINIOS_NET_PFKEY_SOCKET_PROTOCOL) {
+            return MINIOS_PROC_SOCKET_EPROTONOSUPPORT_CODE;
+        }
+        i64 error = 0;
+        FileRef file(net::pfkey::create(static_cast<usize>(protocol), error));
+        if (!file) {
+            return error ? error : MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        return install(file, flags);
+    }
     if (family == MINIOS_PROC_SOCKET_UNIX_FAMILY) {
         const auto type = flags & ~MINIOS_PROC_SOCKET_OPEN_FLAGS;
         if (type != net::MINIOS_NET_SOCKET_STREAM_TYPE) {
@@ -509,7 +526,7 @@ i64 accept_socket(fs::File& file, vaddr_t dst, vaddr_t len, u64 flags) {
     if (flags & ~MINIOS_PROC_SOCKET_OPEN_FLAGS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (net::netlink_xfrm::is(file)) {
+    if (net::netlink_xfrm::is(file) || net::pfkey::is(file)) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
     if (net::unix_socket::is_unix(file)) {
@@ -606,6 +623,9 @@ i64 socket_error(net::SocketError error) {
 }
 
 i64 endpoint(fs::File& file, u64 op, vaddr_t src, u64 length) {
+    if (net::pfkey::is(file)) {
+        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
     if (net::netlink_xfrm::is(file)) {
         if (op != MINIOS_PROC_LINUX_BIND_NUMBER) {
             return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
@@ -699,6 +719,9 @@ i64 endpoint(fs::File& file, u64 op, vaddr_t src, u64 length) {
 }
 
 i64 get_name(fs::File& file, vaddr_t dst, vaddr_t len, bool peer) {
+    if (net::pfkey::is(file)) {
+        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
     if (net::netlink_xfrm::is(file)) {
         if (peer) {
             return MINIOS_PROC_SOCKET_ENOTCONN_CODE;
@@ -855,6 +878,9 @@ i64 set_ipv6_option(fs::File& file, u64 option, vaddr_t src, u64 len) {
 }
 
 i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
+    if (net::pfkey::is(file)) {
+        return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+    }
     if (net::netlink_xfrm::is(file)) {
         if (level != MINIOS_PROC_SOCKET_NETLINK_OPTION_LEVEL) {
             return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
@@ -902,6 +928,29 @@ i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {
 
 i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) {
     i32 value = 0;
+    if (net::pfkey::is(file)) {
+        if (level != MINIOS_PROC_SOCKET_OPTION_LEVEL || option != MINIOS_PROC_SOCKET_TYPE_OPTION) {
+            return MINIOS_PROC_SOCKET_ENOPROTOOPT_CODE;
+        }
+        value = static_cast<i32>(MINIOS_PROC_SOCKET_RAW_DGRAM_TYPE);
+        i32 size = 0;
+        if (!syscall::copy_from_user(&size, len, sizeof(size))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (size < 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (static_cast<usize>(size) > sizeof(value)) {
+            size = sizeof(value);
+        }
+        if (!syscall::copy_to_user(dst, &value, size)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!syscall::copy_to_user(len, &size, sizeof(size))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return 0;
+    }
     if (net::netlink_xfrm::is(file)) {
         if (level == MINIOS_PROC_SOCKET_OPTION_LEVEL && option == MINIOS_PROC_SOCKET_TYPE_OPTION) {
             value = static_cast<i32>(MINIOS_PROC_SOCKET_RAW_DGRAM_TYPE);
@@ -1139,9 +1188,71 @@ i64 receive_netlink(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t
     return received;
 }
 
+i64 transmit_pfkey(fs::File& file, vaddr_t src, usize count, u64 flags, bool vectored) {
+    if (flags & ~(MINIOS_PROC_SOCKET_DONTWAIT_FLAG | MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
+        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
+    auto* const buffer = io_buffer();
+    if (!buffer) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    const auto size = gather(buffer, src, count, vectored, false);
+    if (size < 0) {
+        return size;
+    }
+    return net::pfkey::send(file, buffer, static_cast<usize>(size));
+}
+
+i64 receive_pfkey(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, vaddr_t length) {
+    if (flags & ~MINIOS_PROC_SOCKET_DONTWAIT_FLAG) {
+        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
+    const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto bytes = count < limit ? count : limit;
+    if (bytes && !syscall::prepare_user_write(dst, bytes)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (name || length) {
+        if (!name || !length) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        i32 size = 0;
+        if (!syscall::copy_from_user(&size, length, sizeof(size))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (size < 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+    }
+    const auto received =
+        net::pfkey::receive_into(file, dst, bytes, syscall::copy_to_present_user, nonblocking(file, flags));
+    if (received == net::pfkey::MINIOS_NET_PFKEY_RECEIVE_RETRY_RESULT) {
+        return MINIOS_PROC_SOCKET_EAGAIN_CODE;
+    }
+    if (received == net::pfkey::MINIOS_NET_PFKEY_RECEIVE_FAULT_RESULT) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (received == net::pfkey::MINIOS_NET_PFKEY_RECEIVE_INTERRUPTED_RESULT) {
+        return MINIOS_PROC_SOCKET_EINTR_CODE;
+    }
+    if (received < 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (name || length) {
+        const u32 empty_length = 0;
+        if (!syscall::copy_to_present_user(length, &empty_length, sizeof(empty_length))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return received;
+}
+
 i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr target, bool vectored) {
     if (flags & ~(MINIOS_PROC_SOCKET_DONTWAIT_FLAG | MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
+    if (net::pfkey::is(file)) {
+        return transmit_pfkey(file, src, count, flags, vectored);
     }
     if (net::netlink_xfrm::is(file)) {
         return transmit_netlink(file, src, count, flags, 0, 0, vectored);
@@ -1233,6 +1344,9 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
 i64 receive(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, vaddr_t length) {
     if (flags & ~MINIOS_PROC_SOCKET_DONTWAIT_FLAG) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
+    }
+    if (net::pfkey::is(file)) {
+        return receive_pfkey(file, dst, count, flags, name, length);
     }
     if (net::netlink_xfrm::is(file)) {
         return receive_netlink(file, dst, count, flags, name, length);
@@ -1341,7 +1455,7 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
             return endpoint(*file, nr, b, c);
         }
         case MINIOS_PROC_LINUX_LISTEN_NUMBER: {
-            if (net::netlink_xfrm::is(*file)) {
+            if (net::netlink_xfrm::is(*file) || net::pfkey::is(*file)) {
                 return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
             }
             if (net::unix_socket::is_unix(*file)) {
@@ -1379,6 +1493,9 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
             return set_option(*file, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_SENDTO_NUMBER: {
+            if (net::pfkey::is(*file)) {
+                return transmit_pfkey(*file, b, c, d, false);
+            }
             if (net::netlink_xfrm::is(*file)) {
                 return transmit_netlink(*file, b, c, d, e, f, false);
             }
@@ -1397,6 +1514,9 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
         case MINIOS_PROC_LINUX_SHUTDOWN_NUMBER: {
             if (b > MINIOS_PROC_SOCKET_SHUT_BOTH) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (net::pfkey::is(*file)) {
+                return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
             }
             if (net::netlink_xfrm::is(*file)) {
                 return MINIOS_PROC_SOCKET_ENOTCONN_CODE;

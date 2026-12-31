@@ -25,12 +25,17 @@ constexpr u8 MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH = 3;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW = 1;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK = 2;
 constexpr u8 MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC = 3;
+constexpr i64 MINIOS_NET_IPSEC_ERR_EINVAL = -22;
+constexpr i64 MINIOS_NET_IPSEC_ERR_ENOSPC = -28;
+constexpr i64 MINIOS_NET_IPSEC_ERR_ENOENT = -2;
+constexpr i64 MINIOS_NET_IPSEC_ERR_EEXIST = -17;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 16;
 
 struct IpsecStateSnapshot {
     bool used = false;
     u8 protocol = 0;
+    u8 source[16]{};
     u8 destination[16]{};
     u32 spi = 0;
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
@@ -56,10 +61,13 @@ struct IpsecPolicySnapshot {
     u16 destination_port = 0;
     u8 action = 0;
     u8 facade_protocol = 0;
+    u32 priority = 0;
 };
 
 [[nodiscard]] bool ipsec_state_snapshot(usize slot, IpsecStateSnapshot& out);
 [[nodiscard]] bool ipsec_policy_snapshot(usize slot, IpsecPolicySnapshot& out);
+[[nodiscard]] i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing);
+[[nodiscard]] i64 ipsec_store_policy(const IpsecPolicySnapshot& policy, bool update_existing, usize& slot);
 [[nodiscard]] bool ipsec_delete_state(u8 protocol, const u8 destination[16], u32 spi);
 [[nodiscard]] bool ipsec_flush_states(u8 protocol);
 void ipsec_flush_policies();

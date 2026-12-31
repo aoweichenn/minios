@@ -557,6 +557,7 @@ bool build_policy_message(const IpsecPolicySnapshot& policy, usize slot, u16 typ
     info.lft.hard_add_expires_seconds = UINT64_MAX;
     info.lft.soft_use_expires_seconds = UINT64_MAX;
     info.lft.hard_use_expires_seconds = UINT64_MAX;
+    info.priority = policy.priority;
     info.index = static_cast<u32>(slot + 1);
     if (policy.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN) {
         info.dir = MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN;

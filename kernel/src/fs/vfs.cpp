@@ -18,6 +18,7 @@
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <proc/container.hpp>
+#include <proc/syscall.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
@@ -4868,8 +4869,8 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     create_options.mount_volatile = options->mount_volatile;
     create_options.default_permissions = options->default_permissions;
     create_options.data_lower_start = options->data_lower_start;
-    auto* const sb =
-        create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options, work.data());
+    auto* const sb = create_overlayfs(lower_paths, options->lower_count, upper.data(), nullptr, owner, create_options,
+                                      work.data(), target_path.data());
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }
@@ -5712,6 +5713,179 @@ File* open_checked(const char* path, u32 flags, FileError& error, OpenPolicy pol
 File* open(const char* path, u32 flags) {
     FileError error{};
     return open_checked(path, flags, error);
+}
+
+namespace {
+constexpr usize MINIOS_FS_EXPORT_HANDLE_MAX_BYTES = 128;
+constexpr usize MINIOS_FS_EXPORT_HEADER_BYTES = 8;
+constexpr i32 MINIOS_FS_EXPORT_FILEID_INVALID = 255;
+constexpr u32 MINIOS_FS_EXPORT_O_CLOEXEC = 0x80000U;
+constexpr u32 MINIOS_FS_EXPORT_O_DIRECTORY = 0x10000U;
+constexpr u32 MINIOS_FS_EXPORT_O_NOFOLLOW = 0x20000U;
+constexpr u32 MINIOS_FS_EXPORT_ACCESS_MASK = 3U;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EFAULT = -14;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EINVAL = -22;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EOVERFLOW = -75;
+constexpr i64 MINIOS_FS_EXPORT_ERR_ENOTSUP = -95;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EISDIR = -21;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EACCES = -13;
+constexpr i64 MINIOS_FS_EXPORT_ERR_EROFS = -30;
+constexpr i64 MINIOS_FS_EXPORT_ERR_ENOMEM = -12;
+struct FileHandleHeader {
+    u32 bytes;
+    i32 type;
+};
+static_assert(sizeof(FileHandleHeader) == MINIOS_FS_EXPORT_HEADER_BYTES);
+
+}  // namespace
+
+i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user) {
+    if (!path || !valid_path(path)) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!handle_user || !mount_id_user) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    FileError lookup_error = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    lib::ScopedOwner<Inode, inode_put_ref> inode(lookup_inode(path, &lookup_error, follow));
+    if (!inode) {
+        return static_cast<i64>(lookup_error);
+    }
+    const auto* const ops = inode->sb ? inode->sb->export_ops : nullptr;
+    if (!ops || !ops->encode) {
+        return MINIOS_FS_EXPORT_ERR_ENOTSUP;
+    }
+    u8 data[MINIOS_FS_EXPORT_HANDLE_MAX_BYTES]{};
+    usize length = 0;
+    i32 type = 0;
+    if (!ops->encode(*inode, data, sizeof(data), length, type) || length > sizeof(data)) {
+        return MINIOS_FS_EXPORT_ERR_ENOTSUP;
+    }
+    i32 mount_id = 0;
+    auto* const table = current_mount_table();
+    {
+        sync::IrqLockGuard guard(table->lock);
+        auto* const entry = find_containing_mount_locked(*table, path);
+        if (!entry) {
+            return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+        }
+        mount_id = static_cast<i32>(entry - table->entries) + 1;
+    }
+    FileHandleHeader header{};
+    if (!proc::syscall::copy_from_user(&header, handle_user, sizeof(header))) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    if (header.bytes < length) {
+        const FileHandleHeader overflow{static_cast<u32>(length), MINIOS_FS_EXPORT_FILEID_INVALID};
+        if (!proc::syscall::copy_to_user(handle_user, &overflow, sizeof(overflow))) {
+            return MINIOS_FS_EXPORT_ERR_EFAULT;
+        }
+        if (!proc::syscall::copy_to_user(mount_id_user, &mount_id, sizeof(mount_id))) {
+            return MINIOS_FS_EXPORT_ERR_EFAULT;
+        }
+        return MINIOS_FS_EXPORT_ERR_EOVERFLOW;
+    }
+    const FileHandleHeader result{static_cast<u32>(length), type};
+    if (!proc::syscall::copy_to_user(handle_user, &result, sizeof(result))) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    if (!proc::syscall::copy_to_user(handle_user + sizeof(result), data, length)) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    if (!proc::syscall::copy_to_user(mount_id_user, &mount_id, sizeof(mount_id))) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    return 0;
+}
+
+i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& close_exec, File*& out) {
+    out = nullptr;
+    close_exec = false;
+    if (!mount_file || !mount_file->inode) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (!handle_user) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    FileHandleHeader header{};
+    if (!proc::syscall::copy_from_user(&header, handle_user, sizeof(header))) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    if (!header.bytes || header.bytes > MINIOS_FS_EXPORT_HANDLE_MAX_BYTES) {
+        return MINIOS_FS_EXPORT_ERR_EINVAL;
+    }
+    u8 data[MINIOS_FS_EXPORT_HANDLE_MAX_BYTES]{};
+    if (!proc::syscall::copy_from_user(data, handle_user + sizeof(header), header.bytes)) {
+        return MINIOS_FS_EXPORT_ERR_EFAULT;
+    }
+    const auto access = flags & MINIOS_FS_EXPORT_ACCESS_MASK;
+    if (access == MINIOS_FS_EXPORT_ACCESS_MASK) {
+        return MINIOS_FS_EXPORT_ERR_EINVAL;
+    }
+    const auto allowed = MINIOS_FS_EXPORT_ACCESS_MASK | MINIOS_FS_EXPORT_O_CLOEXEC | MINIOS_FS_EXPORT_O_DIRECTORY |
+                         MINIOS_FS_EXPORT_O_NOFOLLOW;
+    if ((flags & ~allowed) != 0) {
+        return MINIOS_FS_EXPORT_ERR_EINVAL;
+    }
+    close_exec = (flags & MINIOS_FS_EXPORT_O_CLOEXEC) != 0;
+    auto* const sb = mount_file->inode->sb;
+    const auto* const ops = sb ? sb->export_ops : nullptr;
+    if (!ops || !ops->decode) {
+        return MINIOS_FS_EXPORT_ERR_ENOTSUP;
+    }
+    Inode* opened_inode = nullptr;
+    const auto decoded = ops->decode(*sb, header.type, data, header.bytes, opened_inode);
+    if (decoded < 0) {
+        return decoded;
+    }
+    if (!opened_inode) {
+        return MINIOS_FS_EXPORT_ERR_EINVAL;
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> inode(opened_inode);
+    if (inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        if (access != MINIOS_FS_OPEN_RDONLY_MODE) {
+            return MINIOS_FS_EXPORT_ERR_EISDIR;
+        }
+    }
+    if (inode->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_LOOP_CODE);
+    }
+    if (mount_readonly(*inode) && access != MINIOS_FS_OPEN_RDONLY_MODE) {
+        return MINIOS_FS_EXPORT_ERR_EROFS;
+    }
+    u32 required = 0;
+    if (access != MINIOS_FS_OPEN_WRONLY_MODE) {
+        required |= MINIOS_FS_PERMISSION_READ_MASK;
+    }
+    if (access != MINIOS_FS_OPEN_RDONLY_MODE) {
+        required |= MINIOS_FS_PERMISSION_WRITE_MASK;
+    }
+    if (required && !permission_allowed(*inode, required)) {
+        return MINIOS_FS_EXPORT_ERR_EACCES;
+    }
+    lib::ScopedOwner<File> file(new File());
+    if (!file) {
+        return MINIOS_FS_EXPORT_ERR_ENOMEM;
+    }
+    auto* const target_inode = inode.release();
+    file->writeback_cursor = page_cache::writeback_cursor();
+    file->inode = target_inode;
+    file->flags = access;
+    if (flags & MINIOS_FS_EXPORT_O_DIRECTORY) {
+        file->flags |= MINIOS_FS_OPEN_DIRECTORY_MASK;
+    }
+    file->fops = target_inode->fops ? target_inode->fops : &MINIOS_FS_CACHE_FILE_OPS;
+    file->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (file->fops->open) {
+        const auto opened = file->fops->open(file.get());
+        if (opened) {
+            inode_put_ref(file->inode);
+            file->inode = nullptr;
+            return opened;
+        }
+    }
+    out = file.release();
+    return 0;
 }
 
 File* create_from_stage(const char* path, Inode* stage) {

@@ -150,6 +150,9 @@ constexpr i64 MINIOS_PROC_LINUX_EROFS_CODE = -30;
 constexpr u64 MINIOS_PROC_LINUX_FCNTL_NUMBER = 25;
 constexpr u64 MINIOS_PROC_LINUX_IOCTL_NUMBER = 29;
 constexpr u64 MINIOS_PROC_LINUX_OPENAT_NUMBER = 56;
+constexpr u64 MINIOS_PROC_LINUX_NAME_TO_HANDLE_AT_NUMBER = 264;
+constexpr u64 MINIOS_PROC_LINUX_OPEN_BY_HANDLE_AT_NUMBER = 265;
+constexpr u64 MINIOS_PROC_LINUX_CAP_DAC_READ_SEARCH = 1ULL << 2;
 constexpr u64 MINIOS_PROC_LINUX_CLOSE_NUMBER = 57;
 constexpr u64 MINIOS_PROC_LINUX_GETDENTS64_NUMBER = 61;
 constexpr u64 MINIOS_PROC_LINUX_READ_NUMBER = 63;
@@ -1377,6 +1380,58 @@ i64 open_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mode) {
         }
     }
     return opened;
+}
+
+i64 name_to_handle_at_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 handle, u64 mount_id, u64 flags) {
+    if ((flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    syscall::detail::UserPath raw;
+    if (!raw.data()) {
+        return MINIOS_PROC_LINUX_ENOMEM_CODE;
+    }
+    if (!raw.load(source)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!raw.data()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
+    }
+    FullPath path;
+    const auto resolved = resolve_path(task, dirfd, source, path);
+    if (resolved) {
+        return resolved;
+    }
+    const bool follow = (flags & MINIOS_PROC_LINUX_AT_SYMLINK_FOLLOW_FLAG) != 0;
+    return fs::name_to_handle_at_path(path.get(), follow, handle, mount_id);
+}
+
+i64 open_by_handle_at_call(sched::Task& task, i32 mount_fd, u64 handle, u64 flags) {
+    if (!task.fd_table) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto mount_file = detail::lookup(static_cast<u64>(mount_fd));
+    if (!mount_file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (!task.process) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (!proc::userns::capable(*task.process, nullptr, MINIOS_PROC_LINUX_CAP_DAC_READ_SEARCH)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    fs::File* opened = nullptr;
+    bool close_exec = false;
+    const auto result =
+        fs::open_by_handle_at_file(mount_file.get(), handle, static_cast<u32>(flags), close_exec, opened);
+    if (result < 0) {
+        return result;
+    }
+    const auto fd = task.fd_table->alloc_fd_from(opened, 0, close_exec);
+    if (fd < 0) {
+        fs::close(opened);
+        return fd;
+    }
+    return fd;
 }
 
 i64 rename_paths(sched::Task& task, i32 olddirfd, vaddr_t first, i32 newdirfd, vaddr_t second, u64 flags) {
@@ -4510,6 +4565,12 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_OPENAT_NUMBER: {
             return open_at(*task, static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_NAME_TO_HANDLE_AT_NUMBER: {
+            return name_to_handle_at_call(*task, static_cast<i32>(a), b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_OPEN_BY_HANDLE_AT_NUMBER: {
+            return open_by_handle_at_call(*task, static_cast<i32>(a), b, c);
         }
         case MINIOS_PROC_LINUX_CLOSE_NUMBER: {
             if (!task->fd_table) {

@@ -26,6 +26,16 @@ constexpr char MINIOS_FS_OVERLAY_INDEX_DIR_NAME[] = "index";
 constexpr char MINIOS_FS_OVERLAY_UUID_USER_XATTR[] = "user.overlay.uuid";
 constexpr char MINIOS_FS_OVERLAY_UUID_TRUSTED_XATTR[] = "trusted.overlay.uuid";
 constexpr char MINIOS_FS_OVERLAY_VOLATILE_MARKER_REL[] = "work/incompat/volatile/dirty";
+constexpr u8 MINIOS_FS_OVERLAY_EXPORT_HANDLE_VERSION = 0;
+constexpr u8 MINIOS_FS_OVERLAY_EXPORT_HANDLE_MAGIC = 0xfb;
+constexpr i32 MINIOS_FS_OVERLAY_EXPORT_HANDLE_TYPE = 248;
+constexpr usize MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES = 36;
+constexpr usize MINIOS_FS_OVERLAY_EXPORT_SERIAL_OFFSET = 4;
+constexpr usize MINIOS_FS_OVERLAY_EXPORT_UUID_OFFSET = 8;
+constexpr usize MINIOS_FS_OVERLAY_EXPORT_HANDLE_LIMIT = 64;
+constexpr i64 MINIOS_FS_OVERLAY_EXPORT_ESTALE = -116;
+constexpr i64 MINIOS_FS_OVERLAY_EXPORT_ENOTSUP = -95;
+constexpr i64 MINIOS_FS_OVERLAY_EXPORT_ENOMEM = -12;
 constexpr char MINIOS_FS_OVERLAY_HEX_DIGITS[] = "0123456789abcdef";
 constexpr u8 MINIOS_FS_OVERLAY_HANDLE_VERSION = 0;
 constexpr u8 MINIOS_FS_OVERLAY_HANDLE_MAGIC = 0xfb;
@@ -203,12 +213,21 @@ char* join(const char* base, const char* name, const char* prefix = "") {
     return path;
 }
 
+struct OverlayHandleRecord {
+    bool valid = false;
+    u32 serial = 0;
+    char* rel_path = nullptr;
+};
+
 struct OverlayConfig {
     OverlayCreateOptions options{};
     usize lower_count = 0;
     usize normal_lower_count = 0;
     char* lower_roots[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     char* index_root = nullptr;
+    char* mount_path = nullptr;
+    OverlayHandleRecord handles[MINIOS_FS_OVERLAY_EXPORT_HANDLE_LIMIT]{};
+    u32 next_handle_serial = 1;
     u8 uuid_value[MINIOS_FS_OVERLAY_UUID_BYTES]{};
     usize lower_fsids[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     usize fs_count = 1;
@@ -221,6 +240,10 @@ struct OverlayConfig {
             delete[] this->lower_roots[i];
         }
         delete[] this->index_root;
+        delete[] this->mount_path;
+        for (auto& record : this->handles) {
+            delete[] record.rel_path;
+        }
     }
     OverlayConfig(const OverlayConfig&) = delete;
     OverlayConfig& operator=(const OverlayConfig&) = delete;
@@ -258,6 +281,79 @@ struct OverlayNode {
 
 OverlayNode& node_of(Inode* inode) {
     return *static_cast<OverlayNode*>(inode->fs_priv);
+}
+
+void store_handle_u32(u8* out, u32 value) {
+    out[0] = static_cast<u8>(value);
+    out[1] = static_cast<u8>(value >> 8);
+    out[2] = static_cast<u8>(value >> 16);
+    out[3] = static_cast<u8>(value >> 24);
+}
+
+u32 load_handle_u32(const u8* data) {
+    return static_cast<u32>(data[0]) | (static_cast<u32>(data[1]) << 8) | (static_cast<u32>(data[2]) << 16) |
+           (static_cast<u32>(data[3]) << 24);
+}
+
+bool set_handle_path(OverlayHandleRecord& record, const char* path) {
+    if (!path) {
+        return false;
+    }
+    const auto bytes = strlen(path) + 1;
+    auto* const copy = new char[bytes];
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, path, bytes);
+    delete[] record.rel_path;
+    record.rel_path = copy;
+    return true;
+}
+
+void invalidate_overlay_handles(OverlayConfig& config, const char* rel_path) {
+    if (!rel_path) {
+        return;
+    }
+    for (auto& record : config.handles) {
+        if (!record.valid || !record.rel_path) {
+            continue;
+        }
+        if (strcmp(record.rel_path, rel_path) == 0) {
+            record.valid = false;
+            delete[] record.rel_path;
+            record.rel_path = nullptr;
+        }
+    }
+}
+
+void rename_overlay_handles(OverlayConfig& config, const char* old_rel, const char* new_rel) {
+    if (!old_rel || !new_rel) {
+        return;
+    }
+    const auto old_length = strlen(old_rel);
+    for (auto& record : config.handles) {
+        if (!record.valid || !record.rel_path) {
+            continue;
+        }
+        bool matches = strcmp(record.rel_path, old_rel) == 0;
+        if (!matches && strncmp(record.rel_path, old_rel, old_length) == 0) {
+            matches = record.rel_path[old_length] == '/';
+        }
+        if (!matches) {
+            continue;
+        }
+        const char* suffix = record.rel_path + old_length;
+        const auto new_length = strlen(new_rel);
+        const auto suffix_length = strlen(suffix);
+        auto* const updated = new char[new_length + suffix_length + 1];
+        if (!updated) {
+            continue;
+        }
+        memcpy(updated, new_rel, new_length);
+        memcpy(updated + new_length, suffix, suffix_length + 1);
+        delete[] record.rel_path;
+        record.rel_path = updated;
+    }
 }
 
 usize visible_lower_count(const OverlayNode& node) {
@@ -1865,6 +1961,9 @@ bool ovl_unlink(Inode* dir, const char* name, Inode* target) {
         }
     }
     target->nlink = 0;
+    if (node.config) {
+        invalidate_overlay_handles(*node.config, node.rel.get());
+    }
     return true;
 }
 
@@ -2126,6 +2225,7 @@ FileError ovl_rename(const RenameEntry& from, const RenameEntry& to) {
             return MINIOS_FS_ERROR_IO_CODE;
         }
     }
+    rename_overlay_handles(*node.config, node.rel.get(), new_rel.get());
     node.upper.reset(new_upper.release());
     node.rel.reset(new_rel.release());
     close(node.data_backing);
@@ -2153,6 +2253,127 @@ bool separate_upper_name(Inode* dir, const char* name, const Dentry& other) {
     return candidate.get() != &other;
 }
 
+bool overlay_export_encode(Inode& inode, u8* out, usize capacity, usize& length, i32& type) {
+    auto& node = node_of(&inode);
+    auto* const config = node.config;
+    if (!config) {
+        return false;
+    }
+    if (!config->options.nfs_export) {
+        return false;
+    }
+    if (!config->mount_path) {
+        return false;
+    }
+    if (!out || capacity < MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES) {
+        return false;
+    }
+    const auto* const rel = node.rel.get() ? node.rel.get() : "";
+    OverlayHandleRecord* record = nullptr;
+    for (auto& candidate : config->handles) {
+        if (!candidate.valid || !candidate.rel_path) {
+            continue;
+        }
+        if (strcmp(candidate.rel_path, rel) == 0) {
+            record = &candidate;
+            break;
+        }
+    }
+    if (!record) {
+        for (auto& candidate : config->handles) {
+            if (candidate.valid) {
+                continue;
+            }
+            record = &candidate;
+            break;
+        }
+        if (!record) {
+            return false;
+        }
+        if (!set_handle_path(*record, rel)) {
+            return false;
+        }
+        record->valid = true;
+        record->serial = config->next_handle_serial++;
+        if (!record->serial) {
+            record->serial = config->next_handle_serial++;
+        }
+    }
+    memset(out, 0, MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES);
+    out[0] = MINIOS_FS_OVERLAY_EXPORT_HANDLE_VERSION;
+    out[1] = MINIOS_FS_OVERLAY_EXPORT_HANDLE_MAGIC;
+    out[2] = 0;
+    out[3] = static_cast<u8>(MINIOS_FS_OVERLAY_EXPORT_HANDLE_TYPE);
+    store_handle_u32(out + MINIOS_FS_OVERLAY_EXPORT_SERIAL_OFFSET, record->serial);
+    memcpy(out + MINIOS_FS_OVERLAY_EXPORT_UUID_OFFSET, config->uuid_value, MINIOS_FS_OVERLAY_UUID_BYTES);
+    length = MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES;
+    type = MINIOS_FS_OVERLAY_EXPORT_HANDLE_TYPE;
+    return true;
+}
+
+i64 overlay_export_decode(Superblock& sb, i32 type, const u8* data, usize length, Inode*& out) {
+    out = nullptr;
+    auto* const config = static_cast<OverlayConfig*>(sb.fs_priv);
+    if (!config || !config->options.nfs_export) {
+        return MINIOS_FS_OVERLAY_EXPORT_ENOTSUP;
+    }
+    if (type != MINIOS_FS_OVERLAY_EXPORT_HANDLE_TYPE) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (length != MINIOS_FS_OVERLAY_EXPORT_HANDLE_BYTES) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (!data) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (data[0] != MINIOS_FS_OVERLAY_EXPORT_HANDLE_VERSION) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (data[1] != MINIOS_FS_OVERLAY_EXPORT_HANDLE_MAGIC) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (memcmp(data + MINIOS_FS_OVERLAY_EXPORT_UUID_OFFSET, config->uuid_value, MINIOS_FS_OVERLAY_UUID_BYTES) != 0) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    const auto serial = load_handle_u32(data + MINIOS_FS_OVERLAY_EXPORT_SERIAL_OFFSET);
+    const OverlayHandleRecord* record = nullptr;
+    for (const auto& candidate : config->handles) {
+        if (!candidate.valid || !candidate.rel_path) {
+            continue;
+        }
+        if (candidate.serial == serial) {
+            record = &candidate;
+            break;
+        }
+    }
+    if (!record) {
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    if (!config->mount_path) {
+        return MINIOS_FS_OVERLAY_EXPORT_ENOTSUP;
+    }
+    Path full_path(append_path(config->mount_path, record->rel_path));
+    if (!full_path) {
+        return MINIOS_FS_OVERLAY_EXPORT_ENOMEM;
+    }
+    FileError error = FileError::MINIOS_FS_ERROR_NONE_CODE;
+    auto* const found = lookup_inode(full_path.get(), &error, false);
+    if (!found) {
+        if (error == FileError::MINIOS_FS_ERROR_MISSING_CODE) {
+            return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+        }
+        return static_cast<i64>(error);
+    }
+    if (found->sb != &sb) {
+        inode_put_ref(found);
+        return MINIOS_FS_OVERLAY_EXPORT_ESTALE;
+    }
+    out = found;
+    return 0;
+}
+
+const ExportOps MINIOS_FS_OVERLAY_EXPORT_OPS = {.encode = overlay_export_encode, .decode = overlay_export_decode};
+
 void destroy_overlay_config(Superblock* sb) {
     delete static_cast<OverlayConfig*>(sb->fs_priv);
     sb->fs_priv = nullptr;
@@ -2173,7 +2394,7 @@ const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
 
 Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
                              Superblock* private_upper, proc::userns::UserNamespace* owner,
-                             const OverlayCreateOptions& options, const char* work_path) {
+                             const OverlayCreateOptions& options, const char* work_path, const char* mount_path) {
     if (!lower_paths) {
         return nullptr;
     }
@@ -2245,6 +2466,13 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
         return nullptr;
     }
     config->options = options;
+    if (mount_path) {
+        config->mount_path = copy(mount_path);
+        if (!config->mount_path) {
+            free_lower_paths(lower_copies, lower_count);
+            return nullptr;
+        }
+    }
     usize next_fsid = 1;
     bool same_fs = true;
     for (usize i = 0; i < lower_count; ++i) {
@@ -2345,6 +2573,7 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
     sb->mount_release = true;
     sb->fs_priv = config.release();
     sb->destroy_fs_priv = destroy_overlay_config;
+    sb->export_ops = &MINIOS_FS_OVERLAY_EXPORT_OPS;
     if (owner) {
         proc::userns::get(owner);
         sb->user_ns = owner;

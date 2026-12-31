@@ -2056,6 +2056,21 @@ constexpr uint8_t MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_DIGEST[MINIOS_LAB_FS_OVL
     0x08, 0xed, 0xb7, 0x60, 0xb4, 0x47, 0x17, 0x2c, 0x28, 0x68, 0x70, 0x40, 0x69, 0x88, 0x26, 0xb3,
     0x12, 0x2b, 0x7c, 0x38, 0x98, 0xb1, 0xc2, 0xde, 0x2f, 0x2b, 0x88, 0xa1, 0xbe, 0xcc, 0x08, 0x4b,
     0xaf, 0xfe, 0x94, 0x87, 0xc6, 0x20, 0x87, 0x3a, 0x31, 0xe1, 0xe9, 0x8a, 0x11, 0x63, 0x90, 0x44};
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE[] = "/tmp/abi/ovl-adv/lower/handle-export-file";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_DIR[] = "/tmp/abi/ovl-adv/lower/handle-export-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT[] = "handle-export-content";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_UPDATED_TEXT[] = "handle-updated-content";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_UPPER[] = "/tmp/abi/ovl-adv/storage/handle-upper";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_WORK[] = "/tmp/abi/ovl-adv/storage/handle-work";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED[] = "/tmp/abi/ovl-adv/handle-merged";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_FILE[] = "/tmp/abi/ovl-adv/handle-merged/handle-export-file";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_DIR[] = "/tmp/abi/ovl-adv/handle-merged/handle-export-dir";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_UPPER[] = "/tmp/abi/ovl-adv/storage/handle-off-upper";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_WORK[] = "/tmp/abi/ovl-adv/storage/handle-off-work";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED[] = "/tmp/abi/ovl-adv/handle-off-merged";
+constexpr char MINIOS_LAB_FS_OVL_ADV_HANDLE_STALE_FILE[] = "/tmp/abi/ovl-adv/lower/handle-stale-file";
+constexpr size_t MINIOS_LAB_FS_OVL_ADV_HANDLE_MAX_BYTES = 128;
+constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_HANDLE_SMALL_BYTES = 4;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_MAX_ENTRIES = 8;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_NAME_MIN_BYTES = 32;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_INDEX_PATH_BYTES = 256;
@@ -2081,6 +2096,12 @@ struct LabFsverityDigest {
     uint16_t algorithm;
     uint16_t size;
     uint8_t digest[MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA512_BYTES]{};
+};
+
+struct LabFileHandle {
+    uint32_t bytes;
+    int32_t type;
+    uint8_t data[MINIOS_LAB_FS_OVL_ADV_HANDLE_MAX_BYTES]{};
 };
 
 struct LabFileCapData {
@@ -21259,6 +21280,273 @@ int32_t run_overlay_fsverity_checks() {
     return 0;
 }
 
+bool overlay_name_to_handle(const char* path, LabFileHandle& handle, int32_t& mount_id) {
+    handle = {};
+    handle.bytes = sizeof(handle.data);
+    mount_id = 0;
+    return syscall(SYS_name_to_handle_at, AT_FDCWD, path, &handle, &mount_id, 0) == 0;
+}
+
+bool overlay_open_handle(int mount_fd, const LabFileHandle& handle, int flags, int& out_fd) {
+    errno = 0;
+    const auto fd = syscall(SYS_open_by_handle_at, mount_fd, &handle, flags);
+    if (fd < 0) {
+        out_fd = -1;
+        return false;
+    }
+    out_fd = static_cast<int>(fd);
+    return true;
+}
+
+int32_t run_overlay_export_handle_checks() {
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE, 0644, MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT)) {
+        return 1;
+    }
+    if (mkdir(MINIOS_LAB_FS_OVL_ADV_HANDLE_DIR, 0755) != 0) {
+        return 1;
+    }
+    const auto lower_fd = open(MINIOS_LAB_FS_OVL_ADV_LOWER, O_RDONLY | O_DIRECTORY);
+    if (lower_fd < 0) {
+        return 2;
+    }
+    LabFileHandle tmpfs_handle{};
+    int32_t tmpfs_mount_id = 0;
+    if (!overlay_name_to_handle(MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE, tmpfs_handle, tmpfs_mount_id)) {
+        close(lower_fd);
+        return 3;
+    }
+    if (tmpfs_handle.bytes != 12 || tmpfs_handle.type != 1) {
+        close(lower_fd);
+        return 4;
+    }
+    if (tmpfs_mount_id <= 0) {
+        close(lower_fd);
+        return 4;
+    }
+    int32_t second_mount_id = 0;
+    LabFileHandle second_handle{};
+    if (!overlay_name_to_handle(MINIOS_LAB_FS_OVL_ADV_HANDLE_DIR, second_handle, second_mount_id) ||
+        second_mount_id != tmpfs_mount_id) {
+        close(lower_fd);
+        return 5;
+    }
+    int opened_fd = -1;
+    if (!overlay_open_handle(lower_fd, tmpfs_handle, O_RDONLY, opened_fd)) {
+        close(lower_fd);
+        return 6;
+    }
+    char read_buffer[64]{};
+    const auto read_count = read(opened_fd, read_buffer, sizeof(read_buffer));
+    close(opened_fd);
+    if (read_count != static_cast<ssize_t>(strlen(MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT)) ||
+        strcmp(read_buffer, MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT) != 0) {
+        close(lower_fd);
+        return 7;
+    }
+    if (!overlay_open_handle(lower_fd, second_handle, O_RDONLY, opened_fd)) {
+        close(lower_fd);
+        return 8;
+    }
+    struct stat info{};
+    if (fstat(opened_fd, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        close(opened_fd);
+        close(lower_fd);
+        return 8;
+    }
+    close(opened_fd);
+    LabFileHandle small_handle{};
+    small_handle.bytes = MINIOS_LAB_FS_OVL_ADV_HANDLE_SMALL_BYTES;
+    int32_t small_mount_id = 0;
+    errno = 0;
+    if (syscall(SYS_name_to_handle_at, AT_FDCWD, MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE, &small_handle, &small_mount_id,
+                0) != -1) {
+        close(lower_fd);
+        return 9;
+    }
+    if (errno != EOVERFLOW) {
+        close(lower_fd);
+        return 9;
+    }
+    if (small_handle.bytes != tmpfs_handle.bytes) {
+        close(lower_fd);
+        return 9;
+    }
+    if (small_handle.type != 255) {
+        close(lower_fd);
+        return 9;
+    }
+    if (small_mount_id != tmpfs_mount_id) {
+        close(lower_fd);
+        return 9;
+    }
+    if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_HANDLE_STALE_FILE, 0644,
+                                MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT)) {
+        close(lower_fd);
+        return 10;
+    }
+    LabFileHandle stale_handle{};
+    int32_t stale_mount_id = 0;
+    if (!overlay_name_to_handle(MINIOS_LAB_FS_OVL_ADV_HANDLE_STALE_FILE, stale_handle, stale_mount_id)) {
+        close(lower_fd);
+        return 11;
+    }
+    if (unlink(MINIOS_LAB_FS_OVL_ADV_HANDLE_STALE_FILE) != 0) {
+        close(lower_fd);
+        return 11;
+    }
+    errno = 0;
+    if (overlay_open_handle(lower_fd, stale_handle, O_RDONLY, opened_fd)) {
+        close(lower_fd);
+        return 12;
+    }
+    if (errno != ESTALE) {
+        close(lower_fd);
+        return 12;
+    }
+    LabFileHandle corrupt_handle = tmpfs_handle;
+    corrupt_handle.data[0] ^= 0x80;
+    errno = 0;
+    if (overlay_open_handle(lower_fd, corrupt_handle, O_RDONLY, opened_fd)) {
+        close(lower_fd);
+        return 13;
+    }
+    if (errno != ESTALE) {
+        close(lower_fd);
+        return 13;
+    }
+    close(lower_fd);
+    if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_HANDLE_UPPER, MINIOS_LAB_FS_OVL_ADV_HANDLE_WORK,
+                           MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED)) {
+        return 14;
+    }
+    if (!overlay_mount_options(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED, MINIOS_LAB_FS_OVL_ADV_LOWER,
+                               MINIOS_LAB_FS_OVL_ADV_HANDLE_UPPER, MINIOS_LAB_FS_OVL_ADV_HANDLE_WORK,
+                               "nfs_export=on,redirect_dir=on")) {
+        return 15;
+    }
+    const auto merged_fd = open(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED, O_RDONLY | O_DIRECTORY);
+    if (merged_fd < 0) {
+        return 16;
+    }
+    LabFileHandle file_handle{};
+    int32_t file_mount_id = 0;
+    if (!overlay_name_to_handle(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_FILE, file_handle, file_mount_id)) {
+        close(merged_fd);
+        return 17;
+    }
+    if (file_handle.bytes != 36 || file_handle.type != 248) {
+        close(merged_fd);
+        return 18;
+    }
+    if (file_mount_id <= 0) {
+        close(merged_fd);
+        return 18;
+    }
+    int32_t dir_mount_id = 0;
+    LabFileHandle dir_handle{};
+    if (!overlay_name_to_handle(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_DIR, dir_handle, dir_mount_id) ||
+        dir_mount_id != file_mount_id) {
+        close(merged_fd);
+        return 19;
+    }
+    if (!overlay_open_handle(merged_fd, file_handle, O_RDONLY, opened_fd)) {
+        close(merged_fd);
+        return 20;
+    }
+    memset(read_buffer, 0, sizeof(read_buffer));
+    const auto lower_read = read(opened_fd, read_buffer, sizeof(read_buffer));
+    close(opened_fd);
+    if (lower_read != static_cast<ssize_t>(strlen(MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT)) ||
+        strcmp(read_buffer, MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE_TEXT) != 0) {
+        close(merged_fd);
+        return 21;
+    }
+    const auto write_fd = open(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_FILE, O_WRONLY | O_TRUNC);
+    if (write_fd < 0 || !write_text(write_fd, MINIOS_LAB_FS_OVL_ADV_HANDLE_UPDATED_TEXT)) {
+        if (write_fd >= 0) {
+            close(write_fd);
+        }
+        close(merged_fd);
+        return 22;
+    }
+    close(write_fd);
+    if (!overlay_open_handle(merged_fd, file_handle, O_RDONLY, opened_fd)) {
+        close(merged_fd);
+        return 23;
+    }
+    memset(read_buffer, 0, sizeof(read_buffer));
+    const auto updated_read = read(opened_fd, read_buffer, sizeof(read_buffer));
+    close(opened_fd);
+    if (updated_read != static_cast<ssize_t>(strlen(MINIOS_LAB_FS_OVL_ADV_HANDLE_UPDATED_TEXT)) ||
+        strcmp(read_buffer, MINIOS_LAB_FS_OVL_ADV_HANDLE_UPDATED_TEXT) != 0) {
+        close(merged_fd);
+        return 24;
+    }
+    if (!overlay_open_handle(merged_fd, dir_handle, O_RDONLY, opened_fd)) {
+        close(merged_fd);
+        return 25;
+    }
+    if (fstat(opened_fd, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        close(opened_fd);
+        close(merged_fd);
+        return 25;
+    }
+    close(opened_fd);
+    if (rename(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_DIR, "/tmp/abi/ovl-adv/handle-merged/handle-renamed-dir") != 0) {
+        close(merged_fd);
+        return 26;
+    }
+    if (!overlay_open_handle(merged_fd, dir_handle, O_RDONLY, opened_fd)) {
+        close(merged_fd);
+        return 27;
+    }
+    if (fstat(opened_fd, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        close(opened_fd);
+        close(merged_fd);
+        return 27;
+    }
+    close(opened_fd);
+    if (unlink(MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED_FILE) != 0) {
+        close(merged_fd);
+        return 28;
+    }
+    errno = 0;
+    if (overlay_open_handle(merged_fd, file_handle, O_RDONLY, opened_fd)) {
+        close(merged_fd);
+        return 29;
+    }
+    if (errno != ESTALE) {
+        close(merged_fd);
+        return 29;
+    }
+    close(merged_fd);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_HANDLE_MERGED, 0) != 0) {
+        return 30;
+    }
+    if (!overlay_make_dirs(MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_UPPER, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_WORK,
+                           MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED)) {
+        return 31;
+    }
+    if (!overlay_mount_options(MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED, MINIOS_LAB_FS_OVL_ADV_LOWER,
+                               MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_UPPER, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_WORK, "")) {
+        return 32;
+    }
+    errno = 0;
+    if (syscall(SYS_name_to_handle_at, AT_FDCWD, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED, &file_handle, &file_mount_id,
+                0) != -1) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED, 0);
+        return 33;
+    }
+    if (errno != EOPNOTSUPP) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED, 0);
+        return 33;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_HANDLE_OFF_MERGED, 0) != 0) {
+        return 34;
+    }
+    return 0;
+}
+
 int32_t run_overlay_advanced_features() {
     (void)mkdir(MINIOS_LAB_FS_OVL_ADV_BASE, 0755);
     (void)mkdir(MINIOS_LAB_FS_OVL_ADV_LOWER, 0755);
@@ -21669,6 +21957,10 @@ int32_t run_overlay_advanced_features() {
     const auto fsverity_result = run_overlay_fsverity_checks();
     if (fsverity_result) {
         return 230 + fsverity_result;
+    }
+    const auto handle_result = run_overlay_export_handle_checks();
+    if (handle_result) {
+        return 260 + handle_result;
     }
     (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_STORAGE, 0);
     (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_LOWER, 0);

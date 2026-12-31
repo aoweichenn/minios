@@ -828,6 +828,110 @@ TmpWhiteout* find_whiteout_locked(TmpInodeData& dir, const char* name) {
     }
     return nullptr;
 }
+
+constexpr usize MINIOS_FS_TMPFS_HANDLE_BYTES = 12;
+constexpr usize MINIOS_FS_TMPFS_HANDLE_ENTRY_BYTES = 4;
+constexpr i32 MINIOS_FS_TMPFS_HANDLE_TYPE = 1;
+constexpr u32 MINIOS_FS_TMPFS_HANDLE_MAGIC = 0x544d5046U;
+constexpr usize MINIOS_FS_TMPFS_HANDLE_SEARCH_DEPTH = 64;
+constexpr i64 MINIOS_FS_TMPFS_EXPORT_ESTALE = -116;
+constexpr i64 MINIOS_FS_TMPFS_EXPORT_EINVAL = -22;
+
+void store_u32_le(u8* out, u32 value) {
+    out[0] = static_cast<u8>(value);
+    out[1] = static_cast<u8>(value >> 8);
+    out[2] = static_cast<u8>(value >> 16);
+    out[3] = static_cast<u8>(value >> 24);
+}
+
+u32 load_u32_le(const u8* data) {
+    return static_cast<u32>(data[0]) | (static_cast<u32>(data[1]) << 8) | (static_cast<u32>(data[2]) << 16) |
+           (static_cast<u32>(data[3]) << 24);
+}
+
+u32 tmpfs_handle_generation(u64 ino) {
+    const auto low = static_cast<u32>(ino);
+    const auto high = static_cast<u32>(ino >> 32);
+    return MINIOS_FS_TMPFS_HANDLE_MAGIC ^ low ^ (high * 33U);
+}
+
+Inode* tmpfs_find_by_ino(Inode* dir, u64 ino, usize depth) {
+    if (!dir || depth > MINIOS_FS_TMPFS_HANDLE_SEARCH_DEPTH) {
+        return nullptr;
+    }
+    if (dir->ino == ino) {
+        inode_get_ref(dir);
+        return dir;
+    }
+    if (dir->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return nullptr;
+    }
+    auto* const data = tmp_directory(*dir);
+    if (!data) {
+        return nullptr;
+    }
+    sync::IrqLockGuard guard(data->lock);
+    for (auto* it = data->entries.next; it != &data->entries; it = it->next) {
+        auto* const entry = lib::container_of(it, &TmpDirEntry::link);
+        if (entry->inode && entry->inode->ino == ino) {
+            inode_get_ref(entry->inode);
+            return entry->inode;
+        }
+    }
+    for (auto* it = data->entries.next; it != &data->entries; it = it->next) {
+        auto* const entry = lib::container_of(it, &TmpDirEntry::link);
+        if (entry->inode && entry->inode->type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            auto* const found = tmpfs_find_by_ino(entry->inode, ino, depth + 1);
+            if (found) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool tmpfs_export_encode(Inode& inode, u8* out, usize capacity, usize& length, i32& type) {
+    if (!out || capacity < MINIOS_FS_TMPFS_HANDLE_BYTES) {
+        return false;
+    }
+    const auto low = static_cast<u32>(inode.ino);
+    const auto high = static_cast<u32>(inode.ino >> 32);
+    store_u32_le(out, tmpfs_handle_generation(inode.ino));
+    store_u32_le(out + MINIOS_FS_TMPFS_HANDLE_ENTRY_BYTES, low);
+    store_u32_le(out + MINIOS_FS_TMPFS_HANDLE_ENTRY_BYTES * 2, high);
+    length = MINIOS_FS_TMPFS_HANDLE_BYTES;
+    type = MINIOS_FS_TMPFS_HANDLE_TYPE;
+    return true;
+}
+
+i64 tmpfs_export_decode(Superblock& sb, i32 type, const u8* data, usize length, Inode*& out) {
+    out = nullptr;
+    if (type != MINIOS_FS_TMPFS_HANDLE_TYPE || length != MINIOS_FS_TMPFS_HANDLE_BYTES) {
+        return MINIOS_FS_TMPFS_EXPORT_ESTALE;
+    }
+    if (!data) {
+        return MINIOS_FS_TMPFS_EXPORT_EINVAL;
+    }
+    const auto low = load_u32_le(data + MINIOS_FS_TMPFS_HANDLE_ENTRY_BYTES);
+    const auto high = load_u32_le(data + MINIOS_FS_TMPFS_HANDLE_ENTRY_BYTES * 2);
+    const auto ino = (static_cast<u64>(high) << 32) | low;
+    const auto generation = load_u32_le(data);
+    if (generation != tmpfs_handle_generation(ino)) {
+        return MINIOS_FS_TMPFS_EXPORT_ESTALE;
+    }
+    if (!sb.root) {
+        return MINIOS_FS_TMPFS_EXPORT_ESTALE;
+    }
+    auto* const root = sb.root->inode.load();
+    auto* const found = tmpfs_find_by_ino(root, ino, 0);
+    if (!found) {
+        return MINIOS_FS_TMPFS_EXPORT_ESTALE;
+    }
+    out = found;
+    return 0;
+}
+
+const ExportOps MINIOS_FS_TMPFS_EXPORT_OPS = {.encode = tmpfs_export_encode, .decode = tmpfs_export_decode};
 }  // namespace
 
 namespace tmpfs {
@@ -965,6 +1069,7 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
     sb->mount_release = true;
     sb->fs_priv = super_data;
     sb->destroy_fs_priv = destroy_tmpfs_super_data;
+    sb->export_ops = &MINIOS_FS_TMPFS_EXPORT_OPS;
     auto* const root_ino = make_tmp_inode(sb.get(), InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     if (!root_ino) {
         delete super_data;

@@ -233,6 +233,13 @@ struct FileOps {
     bool write_returns_errno = false;
 };
 
+struct ExportOps {
+    // 将 inode 编码为不透明句柄；不支持时返回 false。
+    bool (*encode)(Inode& inode, u8* out, usize capacity, usize& length, i32& type) = nullptr;
+    // 解码成功时返回带引用的 inode；失败返回负 errno。
+    i64 (*decode)(Superblock& sb, i32 type, const u8* data, usize length, Inode*& out) = nullptr;
+};
+
 constexpr usize MINIOS_FS_OVERLAY_LOWER_LIMIT = 8;
 constexpr usize MINIOS_FS_INODE_VERITY_DIGEST_BYTES = 64;
 enum class OverlayRedirectMode : u8 {
@@ -297,6 +304,7 @@ struct Superblock {
     const Superblock* lower_layers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     usize lower_layer_count = 0;
     const lib::Atomic<u64>* external_version = nullptr;
+    const ExportOps* export_ops = nullptr;
     [[nodiscard]] u64 lookup_version() const;
     bool (*sync_fs)(Superblock* sb) = nullptr;
     void (*destroy_fs_priv)(Superblock* sb) = nullptr;
@@ -652,6 +660,9 @@ void inode_touch_change(Inode* inode);
 [[nodiscard]] bool distinct_targets(const char* first, const char* second);
 bool link(const char* old_path, const char* new_path, bool follow = true);
 [[nodiscard]] FileError create_link(const char* old_path, const char* new_path, bool follow = true);
+// Linux name_to_handle_at/open_by_handle_at 的文件系统层实现。
+[[nodiscard]] i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user);
+[[nodiscard]] i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& close_exec, File*& out);
 // 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
 // 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。
 [[nodiscard]] FileError snapshot_directory(File& file);
@@ -726,7 +737,8 @@ Superblock* create_overlayfs(const char* lower_path, const char* upper_path, Sup
 // 多下层联合视图：lower_paths[0] 优先级最高，层数不超过 MINIOS_FS_OVERLAY_LOWER_LIMIT。
 Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, const char* upper_path,
                              Superblock* private_upper = nullptr, proc::userns::UserNamespace* owner = nullptr,
-                             const OverlayCreateOptions& options = {}, const char* work_path = nullptr);
+                             const OverlayCreateOptions& options = {}, const char* work_path = nullptr,
+                             const char* mount_path = nullptr);
 // 创建以 root 为视图根的 cgroup2 挂载 superblock；调用者持有挂载表引用。
 Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* owner = nullptr);
 

@@ -50,6 +50,48 @@ constexpr u8 MINIOS_LIB_PKCS7_OID_SIGNED_DATA[] = {0x2a, 0x86, 0x48, 0x86, 0xf7,
 constexpr u8 MINIOS_LIB_PKCS7_OID_DATA[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01};
 constexpr u8 MINIOS_LIB_PKCS7_OID_MESSAGE_DIGEST[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04};
 constexpr u8 MINIOS_LIB_PKCS7_OID_CONTENT_TYPE[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03};
+constexpr u8 MINIOS_LIB_PKCS7_OID_EC_PUBLIC_KEY[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
+constexpr u8 MINIOS_LIB_PKCS7_OID_PRIME256V1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
+constexpr u8 MINIOS_LIB_PKCS7_OID_SECP384R1[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
+constexpr u8 MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04};
+constexpr usize MINIOS_LIB_PKCS7_EC_MAX_LIMBS = 12;
+constexpr usize MINIOS_LIB_PKCS7_EC_P256_LIMBS = 8;
+constexpr usize MINIOS_LIB_PKCS7_EC_P384_LIMBS = 12;
+constexpr usize MINIOS_LIB_PKCS7_EC_P256_COORD_BYTES = 32;
+constexpr usize MINIOS_LIB_PKCS7_EC_P384_COORD_BYTES = 48;
+constexpr usize MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX = 0x04;
+constexpr u32 MINIOS_LIB_PKCS7_EC_ONE[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {1};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_PRIME[8] = {0xffffffffU, 0xffffffffU, 0xffffffffU, 0x00000000U,
+                                                      0x00000000U, 0x00000000U, 0x00000001U, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_A[8] = {0xfffffffcU, 0xffffffffU, 0xffffffffU, 0x00000000U,
+                                                  0x00000000U, 0x00000000U, 0x00000001U, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_B[8] = {0x27d2604bU, 0x3bce3c3eU, 0xcc53b0f6U, 0x651d06b0U,
+                                                  0x769886bcU, 0xb3ebbd55U, 0xaa3a93e7U, 0x5ac635d8U};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_ORDER[8] = {0xfc632551U, 0xf3b9cac2U, 0xa7179e84U, 0xbce6faadU,
+                                                      0xffffffffU, 0xffffffffU, 0x00000000U, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_GX[8] = {0xd898c296U, 0xf4a13945U, 0x2deb33a0U, 0x77037d81U,
+                                                   0x63a440f2U, 0xf8bce6e5U, 0xe12c4247U, 0x6b17d1f2U};
+constexpr u32 MINIOS_LIB_PKCS7_PRIME256V1_GY[8] = {0x37bf51f5U, 0xcbb64068U, 0x6b315eceU, 0x2bce3357U,
+                                                   0x7c0f9e16U, 0x8ee7eb4aU, 0xfe1a7f9bU, 0x4fe342e2U};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_PRIME[12] = {0xffffffffU, 0x00000000U, 0x00000000U, 0xffffffffU,
+                                                      0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+                                                      0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_A[12] = {0xfffffffcU, 0x00000000U, 0x00000000U, 0xffffffffU,
+                                                  0xfffffffeU, 0xffffffffU, 0xffffffffU, 0xffffffffU,
+                                                  0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_B[12] = {0xd3ec2aefU, 0x2a85c8edU, 0x8a2ed19dU, 0xc656398dU,
+                                                  0x5013875aU, 0x0314088fU, 0xfe814112U, 0x181d9c6eU,
+                                                  0xe3f82d19U, 0x988e056bU, 0xe23ee7e4U, 0xb3312fa7U};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_ORDER[12] = {0xccc52973U, 0xecec196aU, 0x48b0a77aU, 0x581a0db2U,
+                                                      0xf4372ddfU, 0xc7634d81U, 0xffffffffU, 0xffffffffU,
+                                                      0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_GX[12] = {0x72760ab7U, 0x3a545e38U, 0xbf55296cU, 0x5502f25dU,
+                                                   0x82542a38U, 0x59f741e0U, 0x8ba79b98U, 0x6e1d3b62U,
+                                                   0xf320ad74U, 0x8eb1c71eU, 0xbe8b0537U, 0xaa87ca22U};
+constexpr u32 MINIOS_LIB_PKCS7_SECP384R1_GY[12] = {0x90ea0e5fU, 0x7a431d7cU, 0x1d7e819dU, 0x0a60b1ceU,
+                                                   0xb5f0b8c0U, 0xe9da3113U, 0x289a147cU, 0xf8f41dbdU,
+                                                   0x9292dc29U, 0x5d9e98bfU, 0x96262c6fU, 0x3617de4aU};
 constexpr u32 MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS] = {1};
 
 struct DerTlv {
@@ -84,6 +126,64 @@ struct HashValue {
     usize size = 0;
 };
 
+enum class KeyKind : u8 {
+    MINIOS_LIB_PKCS7_KEY_NONE = 0,
+    MINIOS_LIB_PKCS7_KEY_RSA = 1,
+    MINIOS_LIB_PKCS7_KEY_EC_P256 = 2,
+    MINIOS_LIB_PKCS7_KEY_EC_P384 = 3,
+};
+
+enum class SignatureScheme : u8 {
+    MINIOS_LIB_PKCS7_SIGNATURE_NONE = 0,
+    MINIOS_LIB_PKCS7_SIGNATURE_RSA = 1,
+    MINIOS_LIB_PKCS7_SIGNATURE_ECDSA = 2,
+};
+
+struct EcElement {
+    u32 values[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+};
+
+struct EcAffinePoint {
+    EcElement x;
+    EcElement y;
+};
+
+struct EcJacobianPoint {
+    EcElement x;
+    EcElement y;
+    EcElement z;
+    bool infinity = true;
+};
+
+struct EcModContext {
+    const u32* modulus = nullptr;
+    usize limbs = 0;
+    u32 n0inv = 0;
+    u32 r2[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+};
+
+struct EcCurve {
+    usize limbs = 0;
+    usize coordinate_bytes = 0;
+    const u32* prime = nullptr;
+    const u32* a = nullptr;
+    const u32* b = nullptr;
+    const u32* order = nullptr;
+    const u32* gx = nullptr;
+    const u32* gy = nullptr;
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_P256 = {
+    MINIOS_LIB_PKCS7_EC_P256_LIMBS, MINIOS_LIB_PKCS7_EC_P256_COORD_BYTES, MINIOS_LIB_PKCS7_PRIME256V1_PRIME,
+    MINIOS_LIB_PKCS7_PRIME256V1_A,  MINIOS_LIB_PKCS7_PRIME256V1_B,        MINIOS_LIB_PKCS7_PRIME256V1_ORDER,
+    MINIOS_LIB_PKCS7_PRIME256V1_GX, MINIOS_LIB_PKCS7_PRIME256V1_GY,
+};
+constexpr EcCurve MINIOS_LIB_PKCS7_CURVE_P384 = {
+    MINIOS_LIB_PKCS7_EC_P384_LIMBS, MINIOS_LIB_PKCS7_EC_P384_COORD_BYTES, MINIOS_LIB_PKCS7_SECP384R1_PRIME,
+    MINIOS_LIB_PKCS7_SECP384R1_A,   MINIOS_LIB_PKCS7_SECP384R1_B,         MINIOS_LIB_PKCS7_SECP384R1_ORDER,
+    MINIOS_LIB_PKCS7_SECP384R1_GX,  MINIOS_LIB_PKCS7_SECP384R1_GY,
+};
+constexpr u32 MINIOS_LIB_PKCS7_EC_TWO[MINIOS_LIB_PKCS7_EC_MAX_LIMBS] = {2};
+
 struct X509Info {
     const u8* issuer = nullptr;
     usize issuer_length = 0;
@@ -91,10 +191,13 @@ struct X509Info {
     usize serial_length = 0;
     const u8* spki = nullptr;
     usize spki_length = 0;
+    KeyKind kind = KeyKind::MINIOS_LIB_PKCS7_KEY_NONE;
     const u8* modulus = nullptr;
     usize modulus_length = 0;
     const u8* exponent = nullptr;
     usize exponent_length = 0;
+    const u8* ec_point = nullptr;
+    usize ec_point_length = 0;
 };
 
 struct SignerIdentifier {
@@ -113,6 +216,11 @@ enum class RsaVerifyResult : u8 {
     MINIOS_LIB_PKCS7_RSA_OK,
     MINIOS_LIB_PKCS7_RSA_MALFORMED,
     MINIOS_LIB_PKCS7_RSA_MISMATCH,
+};
+enum class EcdsaVerifyResult : u8 {
+    MINIOS_LIB_PKCS7_ECDSA_OK,
+    MINIOS_LIB_PKCS7_ECDSA_MALFORMED,
+    MINIOS_LIB_PKCS7_ECDSA_MISMATCH,
 };
 
 bool oid_matches(const DerTlv& tlv, const u8* oid, usize oid_length) {
@@ -287,28 +395,7 @@ bool hash_signed_attrs(HashAlgorithm algorithm, const DerTlv& attrs, HashValue& 
     return true;
 }
 
-bool parse_rsa_public_key(const DerTlv& spki_tlv, X509Info& out) {
-    DerCursor spki{spki_tlv.value, spki_tlv.length, 0};
-    DerTlv alg_tlv{};
-    if (!cursor_expect(spki, MINIOS_LIB_PKCS7_TAG_SEQUENCE, alg_tlv)) {
-        return false;
-    }
-    DerCursor alg{alg_tlv.value, alg_tlv.length, 0};
-    DerTlv oid{};
-    if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
-        return false;
-    }
-    if (!oid_matches(oid, MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION, sizeof(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION))) {
-        return false;
-    }
-    if (!alg.empty()) {
-        if (!cursor_skip_optional_null(alg)) {
-            return false;
-        }
-    }
-    if (!alg.empty()) {
-        return false;
-    }
+bool parse_rsa_public_key(DerCursor& spki, X509Info& out) {
     DerTlv bit_string{};
     if (!cursor_expect(spki, MINIOS_LIB_PKCS7_TAG_BIT_STRING, bit_string)) {
         return false;
@@ -355,7 +442,79 @@ bool parse_rsa_public_key(const DerTlv& spki_tlv, X509Info& out) {
     out.modulus_length = modulus.length;
     out.exponent = exponent.value;
     out.exponent_length = exponent.length;
+    out.kind = KeyKind::MINIOS_LIB_PKCS7_KEY_RSA;
     return true;
+}
+
+bool parse_ec_public_key(DerCursor& spki, KeyKind kind, usize coordinate_bytes, X509Info& out) {
+    DerTlv bit_string{};
+    if (!cursor_expect(spki, MINIOS_LIB_PKCS7_TAG_BIT_STRING, bit_string)) {
+        return false;
+    }
+    if (!spki.empty()) {
+        return false;
+    }
+    if (bit_string.length < 2) {
+        return false;
+    }
+    if (bit_string.value[0] != 0) {
+        return false;
+    }
+    const auto* const point = bit_string.value + 1;
+    const auto point_length = bit_string.length - 1;
+    if (point_length != 1 + 2 * coordinate_bytes) {
+        return false;
+    }
+    if (point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+        return false;
+    }
+    out.ec_point = point;
+    out.ec_point_length = point_length;
+    out.kind = kind;
+    return true;
+}
+
+bool parse_public_key(const DerTlv& spki_tlv, X509Info& out) {
+    DerCursor spki{spki_tlv.value, spki_tlv.length, 0};
+    DerTlv alg_tlv{};
+    if (!cursor_expect(spki, MINIOS_LIB_PKCS7_TAG_SEQUENCE, alg_tlv)) {
+        return false;
+    }
+    DerCursor alg{alg_tlv.value, alg_tlv.length, 0};
+    DerTlv oid{};
+    if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
+        return false;
+    }
+    if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION, sizeof(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION))) {
+        if (!alg.empty()) {
+            if (!cursor_skip_optional_null(alg)) {
+                return false;
+            }
+        }
+        if (!alg.empty()) {
+            return false;
+        }
+        return parse_rsa_public_key(spki, out);
+    }
+    if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_EC_PUBLIC_KEY, sizeof(MINIOS_LIB_PKCS7_OID_EC_PUBLIC_KEY))) {
+        DerTlv curve_oid{};
+        if (!cursor_expect(alg, MINIOS_LIB_PKCS7_TAG_OID, curve_oid)) {
+            return false;
+        }
+        if (!alg.empty()) {
+            return false;
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_PRIME256V1, sizeof(MINIOS_LIB_PKCS7_OID_PRIME256V1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256,
+                                       MINIOS_LIB_PKCS7_EC_P256_COORD_BYTES, out);
+        }
+        if (oid_matches(curve_oid, MINIOS_LIB_PKCS7_OID_SECP384R1, sizeof(MINIOS_LIB_PKCS7_OID_SECP384R1))) {
+            return parse_ec_public_key(spki, KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384,
+                                       MINIOS_LIB_PKCS7_EC_P384_COORD_BYTES, out);
+        }
+        return false;
+    }
+    return false;
 }
 
 bool parse_x509(const u8* der, usize size, X509Info& out) {
@@ -429,10 +588,18 @@ bool parse_x509(const u8* der, usize size, X509Info& out) {
     out.serial_length = serial.length;
     out.spki = spki.raw;
     out.spki_length = spki.raw_length;
-    if (!parse_rsa_public_key(spki, out)) {
+    if (!parse_public_key(spki, out)) {
         return false;
     }
-    if (!out.modulus_length || !out.exponent_length) {
+    if (out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
+        if (!out.modulus_length || !out.exponent_length) {
+            return false;
+        }
+    } else if (out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 || out.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384) {
+        if (!out.ec_point_length) {
+            return false;
+        }
+    } else {
         return false;
     }
     return true;
@@ -722,6 +889,482 @@ RsaVerifyResult rsa_verify_pkcs1_v15(const X509Info& key, const u8* signature, u
     return RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK;
 }
 
+bool ec_limbs_zero(const u32* value, usize limbs) {
+    for (usize i = 0; i < limbs; ++i) {
+        if (value[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ec_limbs_less(const u32* lhs, const u32* rhs, usize limbs) {
+    for (usize i = limbs; i > 0; --i) {
+        const auto index = i - 1;
+        if (lhs[index] < rhs[index]) {
+            return true;
+        }
+        if (lhs[index] > rhs[index]) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ec_limbs_equal(const u32* lhs, const u32* rhs, usize limbs) {
+    for (usize i = 0; i < limbs; ++i) {
+        if (lhs[i] != rhs[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ec_copy_limbs(u32* out, const u32* in, usize limbs) {
+    memset(out, 0, MINIOS_LIB_PKCS7_EC_MAX_LIMBS * sizeof(u32));
+    memcpy(out, in, limbs * sizeof(u32));
+}
+
+bool load_unsigned_limbs(const u8* data, usize length, u32* out, usize max_limbs) {
+    if (!data && length) {
+        return false;
+    }
+    if (length > max_limbs * sizeof(u32)) {
+        return false;
+    }
+    memset(out, 0, max_limbs * sizeof(u32));
+    for (usize i = 0; i < length; ++i) {
+        const auto value = data[length - 1 - i];
+        out[i / sizeof(u32)] |= static_cast<u32>(value) << ((i % sizeof(u32)) * 8);
+    }
+    return true;
+}
+
+void ec_add_mod(u32* out, const u32* lhs, const u32* rhs, const u32* modulus, usize limbs) {
+    u64 carry = 0;
+    for (usize i = 0; i < limbs; ++i) {
+        const auto sum = static_cast<u64>(lhs[i]) + rhs[i] + carry;
+        out[i] = static_cast<u32>(sum);
+        carry = sum >> 32;
+    }
+    if (carry || !ec_limbs_less(out, modulus, limbs)) {
+        limbs_subtract(out, modulus, limbs);
+    }
+}
+
+void ec_sub_mod(u32* out, const u32* lhs, const u32* rhs, const u32* modulus, usize limbs) {
+    u64 borrow = 0;
+    for (usize i = 0; i < limbs; ++i) {
+        const auto sub = static_cast<u64>(rhs[i]) + borrow;
+        const auto value = static_cast<u64>(lhs[i]);
+        borrow = value < sub ? 1 : 0;
+        out[i] = static_cast<u32>(value - sub);
+    }
+    if (borrow) {
+        u64 carry = 0;
+        for (usize i = 0; i < limbs; ++i) {
+            const auto sum = static_cast<u64>(out[i]) + modulus[i] + carry;
+            out[i] = static_cast<u32>(sum);
+            carry = sum >> 32;
+        }
+    }
+}
+
+void ec_mod_context_init(EcModContext& context, const u32* modulus, usize limbs) {
+    context.modulus = modulus;
+    context.limbs = limbs;
+    context.n0inv = compute_n0inv(modulus[0]);
+    calculate_r2(context.r2, modulus, limbs);
+}
+
+void ec_mod_mul(u32* out, const u32* lhs, const u32* rhs, const EcModContext& context) {
+    u32 lhs_mont[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 rhs_mont[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 product[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    montgomery_multiply(lhs_mont, lhs, context.r2, context.modulus, context.limbs, context.n0inv);
+    montgomery_multiply(rhs_mont, rhs, context.r2, context.modulus, context.limbs, context.n0inv);
+    montgomery_multiply(product, lhs_mont, rhs_mont, context.modulus, context.limbs, context.n0inv);
+    montgomery_multiply(out, product, MINIOS_LIB_PKCS7_EC_ONE, context.modulus, context.limbs, context.n0inv);
+}
+
+void ec_mod_pow(u32* out, const u32* base, const u32* exponent, const EcModContext& context) {
+    u32 base_mont[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 accumulator[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 temporary[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    montgomery_multiply(base_mont, base, context.r2, context.modulus, context.limbs, context.n0inv);
+    montgomery_multiply(accumulator, MINIOS_LIB_PKCS7_EC_ONE, context.r2, context.modulus, context.limbs,
+                        context.n0inv);
+    int top_limb = -1;
+    for (usize i = context.limbs; i > 0; --i) {
+        if (exponent[i - 1] != 0) {
+            top_limb = static_cast<int>(i - 1);
+            break;
+        }
+    }
+    if (top_limb < 0) {
+        montgomery_multiply(out, accumulator, MINIOS_LIB_PKCS7_EC_ONE, context.modulus, context.limbs, context.n0inv);
+        return;
+    }
+    for (int limb_index = top_limb; limb_index >= 0; --limb_index) {
+        const auto value = exponent[limb_index];
+        int top_bit = 31;
+        if (limb_index == top_limb) {
+            top_bit = 31 - __builtin_clz(value);
+        }
+        for (int bit = top_bit; bit >= 0; --bit) {
+            montgomery_multiply(temporary, accumulator, accumulator, context.modulus, context.limbs, context.n0inv);
+            memcpy(accumulator, temporary, MINIOS_LIB_PKCS7_EC_MAX_LIMBS * sizeof(u32));
+            if ((value >> bit) & 1U) {
+                montgomery_multiply(temporary, accumulator, base_mont, context.modulus, context.limbs, context.n0inv);
+                memcpy(accumulator, temporary, MINIOS_LIB_PKCS7_EC_MAX_LIMBS * sizeof(u32));
+            }
+        }
+    }
+    montgomery_multiply(out, accumulator, MINIOS_LIB_PKCS7_EC_ONE, context.modulus, context.limbs, context.n0inv);
+}
+
+void ec_mod_inverse(u32* out, const u32* value, const EcModContext& context) {
+    u32 exponent[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_copy_limbs(exponent, context.modulus, context.limbs);
+    limbs_subtract(exponent, MINIOS_LIB_PKCS7_EC_TWO, context.limbs);
+    ec_mod_pow(out, value, exponent, context);
+}
+
+void ec_element_from_limbs(EcElement& out, const u32* limbs, usize count) {
+    memset(out.values, 0, sizeof(out.values));
+    memcpy(out.values, limbs, count * sizeof(u32));
+}
+
+void ec_field_mul(EcElement& out, const EcElement& lhs, const EcElement& rhs, const EcModContext& field) {
+    u32 result[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_mod_mul(result, lhs.values, rhs.values, field);
+    memcpy(out.values, result, sizeof(out.values));
+}
+
+void ec_field_add(EcElement& out, const EcElement& lhs, const EcElement& rhs, const EcModContext& field) {
+    u32 result[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_add_mod(result, lhs.values, rhs.values, field.modulus, field.limbs);
+    memcpy(out.values, result, sizeof(out.values));
+}
+
+void ec_field_sub(EcElement& out, const EcElement& lhs, const EcElement& rhs, const EcModContext& field) {
+    u32 result[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_sub_mod(result, lhs.values, rhs.values, field.modulus, field.limbs);
+    memcpy(out.values, result, sizeof(out.values));
+}
+
+void ec_field_double(EcElement& out, const EcElement& value, const EcModContext& field) {
+    ec_field_add(out, value, value, field);
+}
+
+EcJacobianPoint ec_point_double(const EcJacobianPoint& point, const EcCurve& curve, const EcModContext& field) {
+    if (point.infinity || ec_limbs_zero(point.y.values, field.limbs)) {
+        return {};
+    }
+    EcElement y2{};
+    EcElement y4{};
+    EcElement s{};
+    EcElement m{};
+    EcElement x2{};
+    EcElement z2{};
+    EcElement z4{};
+    EcElement t{};
+    EcElement x3{};
+    EcElement y3{};
+    EcElement z3{};
+    EcElement curve_a{};
+    ec_element_from_limbs(curve_a, curve.a, field.limbs);
+    ec_field_mul(y2, point.y, point.y, field);
+    ec_field_mul(s, point.x, y2, field);
+    ec_field_double(s, s, field);
+    ec_field_double(s, s, field);
+    ec_field_mul(x2, point.x, point.x, field);
+    ec_field_add(m, x2, x2, field);
+    ec_field_add(m, m, x2, field);
+    ec_field_mul(z2, point.z, point.z, field);
+    ec_field_mul(z4, z2, z2, field);
+    ec_field_mul(t, z4, curve_a, field);
+    ec_field_add(m, m, t, field);
+    ec_field_mul(t, m, m, field);
+    ec_field_sub(x3, t, s, field);
+    ec_field_sub(x3, x3, s, field);
+    ec_field_sub(t, s, x3, field);
+    ec_field_mul(t, m, t, field);
+    ec_field_mul(y4, y2, y2, field);
+    ec_field_double(y4, y4, field);
+    ec_field_double(y4, y4, field);
+    ec_field_double(y4, y4, field);
+    ec_field_sub(y3, t, y4, field);
+    ec_field_double(z3, point.y, field);
+    ec_field_mul(z3, z3, point.z, field);
+    EcJacobianPoint result{};
+    result.x = x3;
+    result.y = y3;
+    result.z = z3;
+    result.infinity = false;
+    return result;
+}
+
+EcJacobianPoint ec_point_add_mixed(const EcJacobianPoint& point, const EcAffinePoint& affine, const EcCurve& curve,
+                                   const EcModContext& field) {
+    if (point.infinity) {
+        EcJacobianPoint result{};
+        result.x = affine.x;
+        result.y = affine.y;
+        result.z = {};
+        result.z.values[0] = 1;
+        result.infinity = false;
+        return result;
+    }
+    EcElement z1z1{};
+    EcElement u2{};
+    EcElement s2{};
+    EcElement h{};
+    EcElement r{};
+    EcElement hh{};
+    EcElement hhh{};
+    EcElement v{};
+    EcElement t{};
+    EcElement x3{};
+    EcElement y3{};
+    EcElement z3{};
+    ec_field_mul(z1z1, point.z, point.z, field);
+    ec_field_mul(u2, affine.x, z1z1, field);
+    ec_field_mul(s2, affine.y, point.z, field);
+    ec_field_mul(s2, s2, z1z1, field);
+    ec_field_sub(h, u2, point.x, field);
+    ec_field_sub(r, s2, point.y, field);
+    if (ec_limbs_zero(h.values, field.limbs)) {
+        if (ec_limbs_zero(r.values, field.limbs)) {
+            return ec_point_double(point, curve, field);
+        }
+        return {};
+    }
+    ec_field_mul(hh, h, h, field);
+    ec_field_mul(hhh, h, hh, field);
+    ec_field_mul(v, point.x, hh, field);
+    ec_field_mul(x3, r, r, field);
+    ec_field_sub(x3, x3, hhh, field);
+    ec_field_double(t, v, field);
+    ec_field_sub(x3, x3, t, field);
+    ec_field_sub(t, v, x3, field);
+    ec_field_mul(y3, r, t, field);
+    ec_field_mul(t, point.y, hhh, field);
+    ec_field_sub(y3, y3, t, field);
+    ec_field_mul(z3, point.z, h, field);
+    EcJacobianPoint result{};
+    result.x = x3;
+    result.y = y3;
+    result.z = z3;
+    result.infinity = false;
+    return result;
+}
+
+bool ec_jacobian_to_affine(EcAffinePoint& out, const EcJacobianPoint& point, const EcModContext& field) {
+    if (point.infinity || ec_limbs_zero(point.z.values, field.limbs)) {
+        return false;
+    }
+    EcElement z_inverse{};
+    EcElement z_inverse2{};
+    EcElement z_inverse3{};
+    ec_mod_inverse(z_inverse.values, point.z.values, field);
+    ec_field_mul(z_inverse2, z_inverse, z_inverse, field);
+    ec_field_mul(z_inverse3, z_inverse2, z_inverse, field);
+    ec_field_mul(out.x, point.x, z_inverse2, field);
+    ec_field_mul(out.y, point.y, z_inverse3, field);
+    return true;
+}
+
+bool ec_scalar_multiply(EcAffinePoint& out, const u32* scalar, const EcAffinePoint& base, const EcCurve& curve,
+                        const EcModContext& field) {
+    int top_limb = -1;
+    for (usize i = field.limbs; i > 0; --i) {
+        if (scalar[i - 1] != 0) {
+            top_limb = static_cast<int>(i - 1);
+            break;
+        }
+    }
+    if (top_limb < 0) {
+        return false;
+    }
+    EcJacobianPoint result{};
+    result.infinity = true;
+    for (int limb_index = top_limb; limb_index >= 0; --limb_index) {
+        const auto value = scalar[limb_index];
+        int top_bit = 31;
+        if (limb_index == top_limb) {
+            top_bit = 31 - __builtin_clz(value);
+        }
+        for (int bit = top_bit; bit >= 0; --bit) {
+            result = ec_point_double(result, curve, field);
+            if ((value >> bit) & 1U) {
+                result = ec_point_add_mixed(result, base, curve, field);
+            }
+        }
+    }
+    return ec_jacobian_to_affine(out, result, field);
+}
+
+bool ec_point_on_curve(const EcAffinePoint& point, const EcCurve& curve, const EcModContext& field) {
+    if (!ec_limbs_less(point.x.values, curve.prime, field.limbs) ||
+        !ec_limbs_less(point.y.values, curve.prime, field.limbs)) {
+        return false;
+    }
+    EcElement lhs{};
+    EcElement x2{};
+    EcElement x3{};
+    EcElement ax{};
+    EcElement rhs{};
+    EcElement curve_a{};
+    EcElement curve_b{};
+    ec_element_from_limbs(curve_a, curve.a, field.limbs);
+    ec_element_from_limbs(curve_b, curve.b, field.limbs);
+    ec_field_mul(lhs, point.y, point.y, field);
+    ec_field_mul(x2, point.x, point.x, field);
+    ec_field_mul(x3, x2, point.x, field);
+    ec_field_mul(ax, curve_a, point.x, field);
+    ec_field_add(rhs, x3, ax, field);
+    ec_field_add(rhs, rhs, curve_b, field);
+    return ec_limbs_equal(lhs.values, rhs.values, field.limbs);
+}
+
+bool ec_parse_public_point(const X509Info& key, EcAffinePoint& out, const EcCurve& curve) {
+    if (!key.ec_point || key.ec_point_length != 1 + 2 * curve.coordinate_bytes) {
+        return false;
+    }
+    if (key.ec_point[0] != MINIOS_LIB_PKCS7_EC_UNCOMPRESSED_PREFIX) {
+        return false;
+    }
+    if (!load_unsigned_limbs(key.ec_point + 1, curve.coordinate_bytes, out.x.values, MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+        return false;
+    }
+    return load_unsigned_limbs(key.ec_point + 1 + curve.coordinate_bytes, curve.coordinate_bytes, out.y.values,
+                               MINIOS_LIB_PKCS7_EC_MAX_LIMBS);
+}
+
+const EcCurve* ec_curve_for_key(KeyKind kind) {
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256) {
+        return &MINIOS_LIB_PKCS7_CURVE_P256;
+    }
+    if (kind == KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384) {
+        return &MINIOS_LIB_PKCS7_CURVE_P384;
+    }
+    return nullptr;
+}
+
+bool ec_reduce_mod_order(u32* out, const u32* value, const EcCurve& curve, usize limbs) {
+    ec_copy_limbs(out, value, limbs);
+    if (!ec_limbs_less(out, curve.order, limbs)) {
+        limbs_subtract(out, curve.order, limbs);
+    }
+    return ec_limbs_less(out, curve.order, limbs);
+}
+
+bool ec_parse_signature_integer(const DerTlv& tlv, u32* out, const EcCurve& curve, usize limbs) {
+    if (tlv.tag != MINIOS_LIB_PKCS7_TAG_INTEGER || !tlv.length) {
+        return false;
+    }
+    if (tlv.value[0] & 0x80U) {
+        return false;
+    }
+    usize offset = 0;
+    while (offset + 1 < tlv.length && tlv.value[offset] == 0) {
+        ++offset;
+    }
+    if (!load_unsigned_limbs(tlv.value + offset, tlv.length - offset, out, MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+        return false;
+    }
+    return !ec_limbs_zero(out, limbs) && ec_limbs_less(out, curve.order, limbs);
+}
+
+EcdsaVerifyResult ecdsa_verify(const X509Info& key, const u8* signature, usize signature_length,
+                               const HashValue& digest) {
+    const auto* const curve = ec_curve_for_key(key.kind);
+    if (!curve) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    EcModContext field{};
+    EcModContext order{};
+    ec_mod_context_init(field, curve->prime, curve->limbs);
+    ec_mod_context_init(order, curve->order, curve->limbs);
+    EcAffinePoint public_key{};
+    if (!ec_parse_public_point(key, public_key, *curve) || !ec_point_on_curve(public_key, *curve, field)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    DerCursor root_cursor{signature, signature_length, 0};
+    DerTlv signature_sequence{};
+    if (!cursor_expect(root_cursor, MINIOS_LIB_PKCS7_TAG_SEQUENCE, signature_sequence) || !root_cursor.empty()) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    DerCursor signature_cursor{signature_sequence.value, signature_sequence.length, 0};
+    DerTlv r_tlv{};
+    DerTlv s_tlv{};
+    if (!cursor_expect(signature_cursor, MINIOS_LIB_PKCS7_TAG_INTEGER, r_tlv)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    if (!cursor_expect(signature_cursor, MINIOS_LIB_PKCS7_TAG_INTEGER, s_tlv)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    if (!signature_cursor.empty()) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    u32 r[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 s[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    if (!ec_parse_signature_integer(r_tlv, r, *curve, curve->limbs) ||
+        !ec_parse_signature_integer(s_tlv, s, *curve, curve->limbs)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    const auto digest_bytes = curve->coordinate_bytes < digest.size ? curve->coordinate_bytes : digest.size;
+    u32 z_value[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    if (!load_unsigned_limbs(digest.bytes, digest_bytes, z_value, MINIOS_LIB_PKCS7_EC_MAX_LIMBS)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED;
+    }
+    u32 z[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    if (!ec_reduce_mod_order(z, z_value, *curve, curve->limbs)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    u32 s_inverse[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_mod_inverse(s_inverse, s, order);
+    u32 u1[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    u32 u2[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    ec_mod_mul(u1, z, s_inverse, order);
+    ec_mod_mul(u2, r, s_inverse, order);
+    EcAffinePoint generator{};
+    ec_element_from_limbs(generator.x, curve->gx, curve->limbs);
+    ec_element_from_limbs(generator.y, curve->gy, curve->limbs);
+    EcAffinePoint point1{};
+    EcAffinePoint point2{};
+    if (!ec_scalar_multiply(point1, u1, generator, *curve, field) ||
+        !ec_scalar_multiply(point2, u2, public_key, *curve, field)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    if (ec_limbs_equal(point1.x.values, point2.x.values, field.limbs) &&
+        ec_limbs_equal(point1.y.values, point2.y.values, field.limbs)) {
+        const auto same = ec_limbs_zero(point1.y.values, field.limbs);
+        if (same) {
+            return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+        }
+    }
+    EcJacobianPoint sum_jacobian{};
+    sum_jacobian.x = point1.x;
+    sum_jacobian.y = point1.y;
+    sum_jacobian.z.values[0] = 1;
+    sum_jacobian.infinity = false;
+    EcJacobianPoint accumulated = ec_point_add_mixed(sum_jacobian, point2, *curve, field);
+    EcAffinePoint sum{};
+    if (!ec_jacobian_to_affine(sum, accumulated, field)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    u32 v[MINIOS_LIB_PKCS7_EC_MAX_LIMBS]{};
+    if (!ec_reduce_mod_order(v, sum.x.values, *curve, curve->limbs)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    if (!ec_limbs_equal(v, r, curve->limbs)) {
+        return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH;
+    }
+    return EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_OK;
+}
+
 bool parse_signer_identifier(const DerTlv& sid, SignerIdentifier& out) {
     if (sid.tag != MINIOS_LIB_PKCS7_TAG_SEQUENCE) {
         return false;
@@ -835,61 +1478,62 @@ bool parse_digest_algorithm_set(const DerTlv& set_tlv, const u8* oid, usize oid_
     return found;
 }
 
-bool parse_signed_attributes(HashAlgorithm algorithm, const DerTlv& attrs, const HashValue& content_digest) {
+Pkcs7Result parse_signed_attributes(HashAlgorithm algorithm, const DerTlv& attrs, const HashValue& content_digest) {
     if (attrs.tag != MINIOS_LIB_PKCS7_TAG_CONTEXT_0) {
-        return false;
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
     }
     DerCursor cursor{attrs.value, attrs.length, 0};
     bool message_digest_seen = false;
     while (!cursor.empty()) {
         DerTlv attribute{};
         if (!cursor_expect(cursor, MINIOS_LIB_PKCS7_TAG_SEQUENCE, attribute)) {
-            return false;
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }
         DerCursor attr_cursor{attribute.value, attribute.length, 0};
         DerTlv oid{};
         if (!cursor_expect(attr_cursor, MINIOS_LIB_PKCS7_TAG_OID, oid)) {
-            return false;
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }
         DerTlv values{};
         if (!cursor_expect(attr_cursor, MINIOS_LIB_PKCS7_TAG_SET, values)) {
-            return false;
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }
         if (!attr_cursor.empty()) {
-            return false;
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
         }
         if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_MESSAGE_DIGEST, sizeof(MINIOS_LIB_PKCS7_OID_MESSAGE_DIGEST))) {
             DerCursor vc{values.value, values.length, 0};
             DerTlv digest{};
             if (!cursor_expect(vc, MINIOS_LIB_PKCS7_TAG_OCTET_STRING, digest)) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
             }
             if (!vc.empty()) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
             }
             if (digest.length != content_digest.size) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE;
             }
             if (memcmp(digest.value, content_digest.bytes, digest.length) != 0) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE;
             }
             message_digest_seen = true;
         } else if (oid_matches(oid, MINIOS_LIB_PKCS7_OID_CONTENT_TYPE, sizeof(MINIOS_LIB_PKCS7_OID_CONTENT_TYPE))) {
             DerCursor vc{values.value, values.length, 0};
             DerTlv content_oid{};
             if (!cursor_expect(vc, MINIOS_LIB_PKCS7_TAG_OID, content_oid)) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
             }
             if (!vc.empty()) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
             }
             if (!oid_matches(content_oid, MINIOS_LIB_PKCS7_OID_DATA, sizeof(MINIOS_LIB_PKCS7_OID_DATA))) {
-                return false;
+                return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
             }
         }
         (void)algorithm;
     }
-    return message_digest_seen;
+    return message_digest_seen ? Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK
+                               : Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
 }
 
 bool parse_algorithm_identifier_oid(const DerTlv& alg_tlv, const u8*& oid, usize& oid_length) {
@@ -1083,18 +1727,30 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     if (!parse_algorithm_identifier_oid(next, sig_alg_oid, sig_alg_oid_length)) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
     }
-    bool signature_hash_matches = false;
-    const auto rsa_plain = sig_alg_oid_length == sizeof(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION);
-    if (rsa_plain) {
-        signature_hash_matches = memcmp(sig_alg_oid, MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION, sig_alg_oid_length) == 0;
+    SignatureScheme signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_NONE;
+    const auto oid_is = [&](const u8* oid, usize length) {
+        return sig_alg_oid_length == length && memcmp(sig_alg_oid, oid, length) == 0;
+    };
+    if (oid_is(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION, sizeof(MINIOS_LIB_PKCS7_OID_RSA_ENCRYPTION))) {
+        signature_scheme = SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA;
     } else if (digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256) {
-        signature_hash_matches = sig_alg_oid_length == sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA) &&
-                                 memcmp(sig_alg_oid, MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sig_alg_oid_length) == 0;
+        if (oid_is(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA)) ||
+            oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA256))) {
+            signature_scheme =
+                oid_is(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA256_WITH_RSA))
+                    ? SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA
+                    : SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_ECDSA;
+        }
     } else if (digest_algorithm == HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512) {
-        signature_hash_matches = sig_alg_oid_length == sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA) &&
-                                 memcmp(sig_alg_oid, MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sig_alg_oid_length) == 0;
+        if (oid_is(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA)) ||
+            oid_is(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512, sizeof(MINIOS_LIB_PKCS7_OID_ECDSA_WITH_SHA512))) {
+            signature_scheme =
+                oid_is(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA, sizeof(MINIOS_LIB_PKCS7_OID_SHA512_WITH_RSA))
+                    ? SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA
+                    : SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_ECDSA;
+        }
     }
-    if (!signature_hash_matches) {
+    if (signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_NONE) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
     }
     DerTlv signature_value{};
@@ -1113,8 +1769,9 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
     const auto content_digest = hash_data(digest_algorithm, content, content_size);
     HashValue signed_digest = content_digest;
     if (signed_attrs.present) {
-        if (!parse_signed_attributes(digest_algorithm, signed_attrs.tlv, content_digest)) {
-            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
+        const auto attrs_result = parse_signed_attributes(digest_algorithm, signed_attrs.tlv, content_digest);
+        if (attrs_result != Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK) {
+            return attrs_result;
         }
         if (!hash_signed_attrs(digest_algorithm, signed_attrs.tlv, signed_digest)) {
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
@@ -1135,12 +1792,28 @@ Pkcs7Result pkcs7_verify_detached(const u8* content, usize content_size, const u
             return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNKNOWN_KEY;
         }
     }
-    const auto rsa_result =
-        rsa_verify_pkcs1_v15(signer, signature_value.value, signature_value.length, signed_digest, digest_algorithm);
-    if (rsa_result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED) {
+    if (signature_scheme == SignatureScheme::MINIOS_LIB_PKCS7_SIGNATURE_RSA) {
+        if (signer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+        }
+        const auto rsa_result = rsa_verify_pkcs1_v15(signer, signature_value.value, signature_value.length,
+                                                     signed_digest, digest_algorithm);
+        if (rsa_result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MALFORMED) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
+        }
+        if (rsa_result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH) {
+            return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE;
+        }
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;
+    }
+    if (signer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P256 && signer.kind != KeyKind::MINIOS_LIB_PKCS7_KEY_EC_P384) {
+        return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_UNSUPPORTED;
+    }
+    const auto ecdsa_result = ecdsa_verify(signer, signature_value.value, signature_value.length, signed_digest);
+    if (ecdsa_result == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MALFORMED) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_MALFORMED;
     }
-    if (rsa_result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_MISMATCH) {
+    if (ecdsa_result == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_MISMATCH) {
         return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_BAD_SIGNATURE;
     }
     return Pkcs7Result::MINIOS_LIB_PKCS7_RESULT_OK;

@@ -1119,7 +1119,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
 }
 
 static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr,
-                          bool new_pid_namespace = false, u32 ptrace_event = 0) {
+                          bool new_pid_namespace = false, u32 ptrace_event = 0, ForkOptions options = {}) {
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const parent_task = current();
@@ -1128,6 +1128,13 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
             if (parent->executing || parent->owner->group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
                 return false;
             }
+            auto* actual_parent = parent;
+            if (options.same_parent) {
+                actual_parent = parent->parent;
+                if (!actual_parent) {
+                    return false;
+                }
+            }
             if (child->leader) {
                 child->leader->active_members.fetch_add(1);
                 child->leader->workers.fetch_add(1);
@@ -1135,7 +1142,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
             } else {
                 auto& process = *child->process;
                 process.owner = child;
-                process.parent = parent;
+                process.parent = actual_parent;
                 parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
@@ -1188,13 +1195,23 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.environ_len = parent->environ_len;
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
                 memcpy(process.actions, parent->actions, sizeof(process.actions));
-                parent->children.push_back(&process.sibling);
-                if (child->pid_ns == parent->owner->pid_ns) {
-                    child->ns_ppid = parent->owner->ns_pid;
+                actual_parent->children.push_back(&process.sibling);
+                if (actual_parent->owner) {
+                    child->ppid = actual_parent->owner->pid;
+                    if (child->pid_ns == actual_parent->owner->pid_ns) {
+                        child->ns_ppid = actual_parent->owner->ns_pid;
+                    }
                 }
             }
+            bool event_trace = false;
             if (ptrace_event != 0 && parent_task->ptrace_tracer) {
-                if ((parent_task->ptrace_options & (1U << ptrace_event)) != 0) {
+                event_trace = !options.untraced;
+            }
+            if (event_trace && (parent_task->ptrace_options & (1U << ptrace_event)) == 0) {
+                event_trace = false;
+            }
+            if (options.inherit_ptrace || event_trace) {
+                if (parent_task->ptrace_tracer) {
                     child->ptrace_tracer = parent_task->ptrace_tracer;
                     child->ptrace_options = parent_task->ptrace_options;
                     child->ptrace_seized = parent_task->ptrace_seized;
@@ -1261,7 +1278,7 @@ static u64 ptrace_child_message(const Task* parent, const Task& child, u32 fallb
 }
 
 u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::Cgroup* cgroup,
-                      const PidRequest* requested_pids, u32 ptrace_event) {
+                      const PidRequest* requested_pids, u32 ptrace_event, ForkOptions options) {
     auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
@@ -1288,7 +1305,7 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
     }
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto message = ptrace_child_message(parent_task, *child, pid);
-    const auto published = publish_child(child, namespace_created, false, ptrace_event);
+    const auto published = publish_child(child, namespace_created, false, ptrace_event, options);
     if (!published) {
         if (namespace_created) {
             proc::userns::put(namespace_created);
@@ -1297,7 +1314,7 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
         return 0;
     }
     if (parent_task && parent_task->process) {
-        if (parent_tf) {
+        if (parent_tf && !options.untraced) {
             (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
         }
     }
@@ -1305,7 +1322,8 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
 }
 
 u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::container::CloneNamespaces& namespaces,
-                                      proc::Cgroup* cgroup, const PidRequest* requested_pids, u32 ptrace_event) {
+                                      proc::Cgroup* cgroup, const PidRequest* requested_pids, u32 ptrace_event,
+                                      ForkOptions options) {
     auto* const parent_task = current();
     auto* const child = prepare_user_child(parent_tf, false);
     if (!child) {
@@ -1319,7 +1337,7 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     apply_requested_pids(*child, requested_pids);
     const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
     const auto message = ptrace_child_message(parent_task, *child, pid);
-    const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event);
+    const auto published = publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event, options);
     if (!published) {
         if (namespaces.user_ns) {
             proc::userns::put(namespaces.user_ns);
@@ -1330,7 +1348,7 @@ u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     }
     namespaces.user_ns = nullptr;
     if (parent_task && parent_task->process) {
-        if (parent_tf) {
+        if (parent_tf && !options.untraced) {
             (void)ptrace_event_stop(*parent_task, *parent_tf, ptrace_event, message);
         }
     }

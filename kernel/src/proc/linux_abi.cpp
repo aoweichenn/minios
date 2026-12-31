@@ -177,7 +177,6 @@ constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
 constexpr u64 MINIOS_PROC_LINUX_EXECVE_NUMBER = 221;
 constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
-constexpr u64 MINIOS_PROC_LINUX_FORK_FLAGS = 17;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK = 0xFFULL;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_NOHANG = 1;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
@@ -205,6 +204,11 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG = 0x00100000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_CLEARTID_FLAG = 0x00200000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_DETACHED_FLAG = 0x00400000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG = 0x00001000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_PTRACE_FLAG = 0x00002000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_PARENT_FLAG = 0x00008000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_UNTRACED_FLAG = 0x00800000ULL;
+constexpr u64 MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK =
+    MINIOS_PROC_LINUX_CLONE_PTRACE_FLAG | MINIOS_PROC_LINUX_CLONE_PARENT_FLAG | MINIOS_PROC_LINUX_CLONE_UNTRACED_FLAG;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG = 1ULL << 33;
 constexpr usize MINIOS_PROC_LINUX_SET_TID_MAX_COUNT = sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG = 0x01000000ULL;
@@ -3061,6 +3065,24 @@ i64 validate_set_tid_request(sched::Task& task, const SetTidArray& request, cons
     return 0;
 }
 
+bool validate_clone_parent(const sched::Task& task, u64 flags) {
+    if ((flags & MINIOS_PROC_LINUX_CLONE_PARENT_FLAG) == 0) {
+        return true;
+    }
+    if (!task.process) {
+        return false;
+    }
+    return task.process->parent != nullptr;
+}
+
+sched::ForkOptions clone_fork_options(u64 flags) {
+    sched::ForkOptions options{};
+    options.same_parent = (flags & MINIOS_PROC_LINUX_CLONE_PARENT_FLAG) != 0;
+    options.inherit_ptrace = (flags & MINIOS_PROC_LINUX_CLONE_PTRACE_FLAG) != 0;
+    options.untraced = (flags & MINIOS_PROC_LINUX_CLONE_UNTRACED_FLAG) != 0;
+    return options;
+}
+
 i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address, u64 size) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -3084,14 +3106,20 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto effective_flags =
         args.flags & ~(MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG | MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG);
     const auto namespace_flags = effective_flags & MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
-    const auto allowed_thread = effective_flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
+    const auto fork_flags = effective_flags & MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
+    const auto allowed_thread =
+        effective_flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK);
     const auto has_thread = allowed_thread != 0;
-    if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK |
-                        MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG | MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG)) != 0) {
+    if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK |
+                        MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK | MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG |
+                        MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG)) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (has_thread) {
         if (namespace_flags != 0 || pidfd_requested) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (fork_flags != 0) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
         if (cgroup_requested) {
@@ -3099,8 +3127,17 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         return clone3_thread_call(frame, args);
     }
-    if ((effective_flags & ~MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK) != 0) {
+    if ((effective_flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK)) !=
+        0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!validate_clone_parent(task, fork_flags)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if ((fork_flags & MINIOS_PROC_LINUX_CLONE_PARENT_FLAG) != 0) {
+        if (args.exit_signal != 0) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
     }
     const auto* const active_pid_ns = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
     const auto new_pid_namespace_requested = (namespace_flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0;
@@ -3191,7 +3228,8 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         const auto event = args.exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
                                ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
                                : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
-        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event);
+        const auto options = clone_fork_options(fork_flags);
+        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
         return finish_pidfd(child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE);
     }
     auto& process = *task.process;
@@ -3213,7 +3251,9 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto event = args.exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
                            ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
                            : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
-    const auto child = sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event);
+    const auto options = clone_fork_options(fork_flags);
+    const auto child =
+        sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event, options);
     if (!child) {
         proc::container::release_clone_namespaces(namespaces);
         return finish_pidfd(MINIOS_PROC_LINUX_EAGAIN_CODE);
@@ -4466,25 +4506,38 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return proc::pidfd::getfd_call(*file, static_cast<i32>(b), c);
         }
         case MINIOS_PROC_LINUX_CLONE_NUMBER: {
-            if (a == MINIOS_PROC_LINUX_FORK_FLAGS && !b) {
-                const auto child = sched::fork_current_task(&frame);
-                return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
-            }
-            const auto namespace_flags = a & MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK;
-            if (namespace_flags != 0) {
-                const auto allowed = MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
-                if ((a & ~allowed) != 0) {
+            const auto signal = a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
+            const auto non_signal = a & ~MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
+            const auto fork_allowed =
+                MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
+            if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
+                if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                const auto signal = a & MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK;
-                if (!signal || signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
+                if (non_signal == 0) {
+                    if (b) {
+                        return MINIOS_PROC_LINUX_EINVAL_CODE;
+                    }
+                } else {
+                    if (b || c) {
+                        return MINIOS_PROC_LINUX_EINVAL_CODE;
+                    }
+                    if (d || e) {
+                        return MINIOS_PROC_LINUX_EINVAL_CODE;
+                    }
+                }
+                const auto namespace_flags = non_signal & MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK;
+                const auto fork_flags = non_signal & MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
+                if (!validate_clone_parent(*task, fork_flags)) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                if (b || c) {
-                    return MINIOS_PROC_LINUX_EINVAL_CODE;
-                }
-                if (d || e) {
-                    return MINIOS_PROC_LINUX_EINVAL_CODE;
+                const auto options = clone_fork_options(fork_flags);
+                const auto event = signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
+                                       ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
+                                       : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
+                if (namespace_flags == 0) {
+                    const auto child = sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);
+                    return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
                 }
                 auto& process = *task->process;
                 const auto validation = validate_namespace_creation(process, namespace_flags);
@@ -4496,11 +4549,8 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 if (created) {
                     return created;
                 }
-                const auto event = signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER
-                                       ? proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK
-                                       : proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
                 const auto child =
-                    sched::fork_current_task_with_namespaces(&frame, namespaces, nullptr, nullptr, event);
+                    sched::fork_current_task_with_namespaces(&frame, namespaces, nullptr, nullptr, event, options);
                 if (!child) {
                     proc::container::release_clone_namespaces(namespaces);
                     return MINIOS_PROC_LINUX_EAGAIN_CODE;

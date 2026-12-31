@@ -379,13 +379,39 @@ int32_t extensions() {
         close(fd);
         return 3;
     }
-    close(fd);
     if (received != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_EXT_PAYLOAD) - 1)) {
+        close(fd);
         return 4;
     }
     if (memcmp(reply, MINIOS_LAB_IPV6_EXT_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
         return 4;
     }
+    constexpr char MINIOS_LAB_IPV6_AH_ECHO_PAYLOAD[] = "ah-echo";
+    if (sendto(fd, MINIOS_LAB_IPV6_AH_ECHO_PAYLOAD, sizeof(MINIOS_LAB_IPV6_AH_ECHO_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_AH_ECHO_PAYLOAD) - 1)) {
+        close(fd);
+        return 5;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 6;
+    }
+    constexpr char MINIOS_LAB_IPV6_ESP_ECHO_PAYLOAD[] = "esp-echo";
+    if (sendto(fd, MINIOS_LAB_IPV6_ESP_ECHO_PAYLOAD, sizeof(MINIOS_LAB_IPV6_ESP_ECHO_PAYLOAD) - 1, 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_ESP_ECHO_PAYLOAD) - 1)) {
+        close(fd);
+        return 7;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 8;
+    }
+    close(fd);
     return 0;
 }
 

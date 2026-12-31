@@ -25,6 +25,12 @@ constexpr u8 MINIOS_NET_IPV6_EXT_HOP_BY_HOP = 0;
 constexpr u8 MINIOS_NET_IPV6_EXT_ROUTING = 43;
 constexpr u8 MINIOS_NET_IPV6_EXT_FRAGMENT = 44;
 constexpr u8 MINIOS_NET_IPV6_EXT_DESTINATION = 60;
+constexpr u8 MINIOS_NET_IPV6_EXT_AH = 51;
+constexpr u8 MINIOS_NET_IPV6_EXT_ESP = 50;
+constexpr usize MINIOS_NET_IPV6_AH_MIN_BYTES = 12;
+constexpr usize MINIOS_NET_IPV6_AH_LENGTH_UNIT = 4;
+constexpr usize MINIOS_NET_IPV6_AH_LENGTH_OFFSET = 2;
+constexpr usize MINIOS_NET_IPV6_ESP_HEADER_BYTES = 8;
 constexpr u8 MINIOS_NET_IPV6_EXT_HEADER_LIMIT = 8;
 constexpr usize MINIOS_NET_IPV6_EXT_HEADER_BYTES = 8;
 constexpr usize MINIOS_NET_IPV6_FRAGMENT_HEADER_BYTES = 8;
@@ -1197,6 +1203,23 @@ bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MI
         }
         skb->pull(header_bytes);
         next_header = following;
+    }
+    if (next_header == MINIOS_NET_IPV6_EXT_AH) {
+        if (skb->len() < MINIOS_NET_IPV6_AH_MIN_BYTES) {
+            return false;
+        }
+        const auto payload_length = static_cast<usize>(skb->data[1]);
+        const auto header_bytes = (payload_length + MINIOS_NET_IPV6_AH_LENGTH_OFFSET) * MINIOS_NET_IPV6_AH_LENGTH_UNIT;
+        if (payload_length == 0 || header_bytes > skb->len()) {
+            return false;
+        }
+        return false;
+    }
+    if (next_header == MINIOS_NET_IPV6_EXT_ESP) {
+        if (skb->len() < MINIOS_NET_IPV6_ESP_HEADER_BYTES) {
+            return false;
+        }
+        return false;
     }
     return true;
 }

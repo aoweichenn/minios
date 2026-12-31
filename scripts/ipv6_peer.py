@@ -28,6 +28,8 @@ MINIOS_IPV6_PEER_ETH_IPV4 = 0x0800
 MINIOS_IPV6_PEER_ETH_ARP = 0x0806
 MINIOS_IPV6_PEER_ETH_IPV6 = 0x86DD
 MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD = b"ext-echo"
+MINIOS_IPV6_PEER_AH_ECHO_PAYLOAD = b"ah-echo"
+MINIOS_IPV6_PEER_ESP_ECHO_PAYLOAD = b"esp-echo"
 MINIOS_IPV6_PEER_FRAGMENT_ECHO_PAYLOAD = b"fragmented-echo"
 MINIOS_IPV6_PEER_FRAGMENT_ID = 0x12345678
 MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES = 24
@@ -233,7 +235,7 @@ class Peer:
         self._send(frame, addr)
 
     def _ipv6_extension_chain(self, upper_next_header):
-        # Hop-by-Hop -> Routing(segments_left=0) -> atomic Fragment -> Destination Options -> upper layer。
+#Hop - by - Hop->Routing(segments_left = 0)->atomic Fragment->Destination Options->upper layer。
         hop_by_hop = bytes((43, 0, 1, 4, 0, 0, 0, 0))
         routing = bytes((44, 0, 0, 0, 0, 0, 0, 0))
         fragment = bytes((60, 0, 0, 0, 0, 0, 0, 1))
@@ -339,7 +341,7 @@ class Peer:
                 self._send_ra(addr, src_mac)
         elif msg_type == 135 and len(body) >= 32:
             target = body[8:24]
-            # 静态回退网关 fd00::2 不在离线 peer 上提供邻居应答；默认路由是否可用只由 RA 生命周期决定。
+#静态回退网关 fd00::2 不在离线 peer 上提供邻居应答；默认路由是否可用只由 RA 生命周期决定。
             if target not in (MINIOS_IPV6_PEER_DNS_ADDR, MINIOS_IPV6_PEER_ECHO_ADDR,
                               MINIOS_IPV6_PEER_SLAAC_DNS_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR,
                               MINIOS_IPV6_PEER_ROUTED_ECHO_ADDR, MINIOS_IPV6_PEER_LL_ADDR,
@@ -473,6 +475,10 @@ class Peer:
         elif dst in (MINIOS_IPV6_PEER_ECHO_ADDR, MINIOS_IPV6_PEER_SLAAC_ECHO_ADDR) and dport == MINIOS_IPV6_PEER_ECHO_PORT:
             if payload == MINIOS_IPV6_PEER_FRAGMENT_ECHO_PAYLOAD:
                 self._send_udp6_fragmented(dst, src, dport, sport, payload, src_mac, addr)
+            elif payload == MINIOS_IPV6_PEER_AH_ECHO_PAYLOAD:
+                self._send_udp6_ah(dst, src, dport, sport, payload, src_mac, addr)
+            elif payload == MINIOS_IPV6_PEER_ESP_ECHO_PAYLOAD:
+                self._send_udp6_esp(dst, src, dport, sport, payload, src_mac, addr)
             else:
                 self._send_udp6(dst, src, dport, sport, payload, src_mac, addr,
                                 extensions=payload == MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD)
@@ -491,19 +497,37 @@ class Peer:
         else:
             self._ipv6_send(src, dst, 17, udp, dst_mac, addr, 64)
 
+    def _udp6_datagram(self, src, dst, sport, dport, payload):
+        udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload
+        csum = ipv6_checksum(src, dst, 17, udp)
+        if csum == 0:
+            csum = 0xFFFF
+        return udp[:6] + struct.pack("!H", csum) + udp[8:]
+
+    def _send_udp6_ah(self, src, dst, sport, dport, payload, dst_mac, addr):
+        udp = self._udp6_datagram(src, dst, sport, dport, payload)
+#AH : next header, payload len = 1(12 bytes), reserved, SPI, sequence number.
+        ah = bytes((17, 1, 0, 0, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 1))
+        self._ipv6_send(src, dst, 51, ah + udp, dst_mac, addr, 64)
+
+    def _send_udp6_esp(self, src, dst, sport, dport, payload, dst_mac, addr):
+#ESP without a matching SA : SPI / sequence plus opaque encrypted payload.
+        esp = struct.pack("!II", 0x11223344, 1) + payload
+        self._ipv6_send(src, dst, 50, esp, dst_mac, addr, 64)
+
     def _send_udp6_fragmented(self, src, dst, sport, dport, payload, dst_mac, addr):
         udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload
         csum = ipv6_checksum(src, dst, 17, udp)
         if csum == 0:
             csum = 0xFFFF
         udp = udp[:6] + struct.pack("!H", csum) + udp[8:]
-        # Hop-by-Hop 在分片首部之前，Destination Options 属于可分片部分。
+#Hop - by - Hop 在分片首部之前，Destination Options 属于可分片部分。
         hop_by_hop = bytes((44, 0, 1, 4, 0, 0, 0, 0))
         destination = bytes((17, 0, 1, 4, 0, 0, 0, 0))
         fragmentable = destination + udp
         split = MINIOS_IPV6_PEER_FRAGMENT_SPLIT_BYTES
         fragments = ((fragmentable[:split], 1), (fragmentable[split:], (split // 8) << 3))
-        # 乱序发送：先发送非零偏移的尾分片，再发送首分片。
+#乱序发送：先发送非零偏移的尾分片，再发送首分片。
         for chunk, field in reversed(fragments):
             fragment = bytes((60, 0)) + struct.pack("!H", field) + struct.pack("!I", MINIOS_IPV6_PEER_FRAGMENT_ID)
             self._ipv6_send(src, dst, 17, fragment + chunk, dst_mac, addr, 64, hop_by_hop, 0)

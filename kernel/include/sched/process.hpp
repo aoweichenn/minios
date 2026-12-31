@@ -163,6 +163,7 @@ struct Process {
     bool thp_disable = false;
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};
+    lib::Atomic<u64> cpu_ticks{0};
     u32 stop_event = 0;
     bool continued = false;
     SignalAction actions[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
@@ -267,6 +268,10 @@ void finish_exec();
 // 以完整 128 字节 siginfo_t 载荷投递信号，供 pidfd_send_signal 等接口使用。
 [[nodiscard]] i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info);
 [[nodiscard]] bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info);
+// 向同进程指定 TID（全局任务 pid）投递带 siginfo 的线程定向信号。
+[[nodiscard]] bool post_thread_signal_siginfo(Process& process, u32 global_pid, u32 number, const SignalInfo& info);
+// 读取同进程指定线程当前累计 CPU 节拍；线程不存在返回 false。
+[[nodiscard]] bool process_thread_runtime_ticks(Process& process, u32 global_pid, u64& ticks);
 // 向当前线程投递带自定义 siginfo 载荷的同步信号（如 seccomp SIGSYS），不覆盖调用者动作。
 [[nodiscard]] bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64 payload0, u64 payload1);
 // 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。

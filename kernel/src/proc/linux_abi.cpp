@@ -298,6 +298,9 @@ constexpr i64 MINIOS_PROC_LINUX_EOPNOTSUPP_CODE = -95;
 constexpr i64 MINIOS_PROC_LINUX_EBUSY_CODE = -16;
 constexpr u64 MINIOS_PROC_LINUX_NANOS_PER_SECOND = 1000000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC = 1;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_PROCESS_CPUTIME = 2;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_THREAD_CPUTIME = 3;
+constexpr u64 MINIOS_PROC_LINUX_CPU_CLOCK_TICK_NS = 10'000'000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW = 4;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_MONOTONIC_COARSE = 6;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_BOOTTIME = 7;
@@ -3795,6 +3798,23 @@ bool clock_is_boottime(u64 clock) {
 }
 
 i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
+    if (clock == MINIOS_PROC_LINUX_CLOCK_PROCESS_CPUTIME || clock == MINIOS_PROC_LINUX_CLOCK_THREAD_CPUTIME) {
+        u64 ticks = 0;
+        if (clock == MINIOS_PROC_LINUX_CLOCK_PROCESS_CPUTIME) {
+            if (task.process) {
+                ticks = task.process->cpu_ticks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+            }
+        } else {
+            ticks = task.runtime_ticks;
+        }
+        const auto ns_value = ticks > UINT64_MAX / MINIOS_PROC_LINUX_CPU_CLOCK_TICK_NS
+                                  ? UINT64_MAX
+                                  : ticks * MINIOS_PROC_LINUX_CPU_CLOCK_TICK_NS;
+        Timespec value{};
+        value.seconds = static_cast<i64>(ns_value / MINIOS_PROC_LINUX_NANOS_PER_SECOND);
+        value.nanoseconds = static_cast<i64>(ns_value % MINIOS_PROC_LINUX_NANOS_PER_SECOND);
+        return copy_to_user(dst, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
     auto* const ns = proc::container::task_time_namespace(&task);
     i64 offset = 0;
     if (clock_is_monotonic(clock)) {

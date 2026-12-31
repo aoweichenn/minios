@@ -2112,6 +2112,9 @@ void on_timer_tick() {
             }
         }
         ++cur->runtime_ticks;
+        if (cur->process) {
+            cur->process->cpu_ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        }
         cur->vruntime += detail::virtual_delta(1, cur->weight.load());
         if (cur->slice_remaining > 0) {
             --cur->slice_remaining;

@@ -2221,6 +2221,52 @@ bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info) {
     return post_locked(*process.owner, record, false);
 }
 
+namespace {
+Task* find_process_thread_locked(Process& process, u32 global_pid) {
+    if (process.owner && process.owner->pid == global_pid) {
+        return process.owner;
+    }
+    for (auto* link = process.members.next; link != &process.members; link = link->next) {
+        auto* const task = lib::container_of(link, &Task::member_link);
+        if (task->pid == global_pid && task->process == &process) {
+            return task;
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+bool post_thread_signal_siginfo(Process& process, u32 global_pid, u32 number, const SignalInfo& info) {
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return false;
+    }
+    if (!process.owner) {
+        return false;
+    }
+    detail::Registry registry;
+    Task* const target = find_process_thread_locked(process, global_pid);
+    if (!target || target->reap_ready) {
+        return false;
+    }
+    SignalRecord record{};
+    record.number = number;
+    record.code = info.code;
+    record.custom_payload = true;
+    record.info = info;
+    record.info.number = static_cast<i32>(number);
+    return post_locked(*target, record, true);
+}
+
+bool process_thread_runtime_ticks(Process& process, u32 global_pid, u64& ticks) {
+    detail::Registry registry;
+    Task* const target = find_process_thread_locked(process, global_pid);
+    if (!target) {
+        return false;
+    }
+    ticks = target->runtime_ticks;
+    return true;
+}
+
 i64 send_signal(i32 pid, u32 number, i32 tid) {
     const auto code = tid ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
     auto& caller = *current();

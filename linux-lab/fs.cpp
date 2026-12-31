@@ -12730,6 +12730,11 @@ constexpr int64_t MINIOS_LAB_FS_TIMER_PERIOD_NS = 20'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_WAIT_NS = 75'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_MIN_ELAPSED_NS = 10'000'000LL;
 constexpr int64_t MINIOS_LAB_FS_TIMER_MAX_ELAPSED_NS = 3'000'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_ADVANCE_NS = 50'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_ARM_NS = 30'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_THREAD_MIN_NS = 25'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_CPU_WALL_TIMEOUT_NS = 2'000'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_WORKER_DELAY_NS = 5'000'000L;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SIGNAL_VALUE = 0x1234;
 constexpr int32_t MINIOS_LAB_FS_TIMER_SI_TIMER = -2;
 constexpr clockid_t MINIOS_LAB_FS_TIMER_BAD_CLOCK = static_cast<clockid_t>(12345);
@@ -19817,9 +19822,12 @@ volatile sig_atomic_t g_lab_timer_signal_code = 0;
 volatile sig_atomic_t g_lab_timer_signal_timer = 0;
 volatile sig_atomic_t g_lab_timer_signal_value = 0;
 volatile sig_atomic_t g_lab_timer_signal_overrun = 0;
+volatile sig_atomic_t g_lab_timer_signal_tid = 0;
+volatile sig_atomic_t g_lab_timer_worker_stop = 0;
 
 void lab_timer_signal_handler(int, siginfo_t* info, void*) {
     g_lab_timer_signal_count = g_lab_timer_signal_count + 1;
+    g_lab_timer_signal_tid = static_cast<sig_atomic_t>(syscall(SYS_gettid));
     if (!info) {
         return;
     }
@@ -19827,6 +19835,57 @@ void lab_timer_signal_handler(int, siginfo_t* info, void*) {
     g_lab_timer_signal_timer = info->si_timerid;
     g_lab_timer_signal_value = info->si_value.sival_int;
     g_lab_timer_signal_overrun = info->si_overrun;
+}
+
+void* lab_timer_worker(void* raw) {
+    auto* const tid_out = static_cast<int32_t*>(raw);
+    *tid_out = static_cast<int32_t>(syscall(SYS_gettid));
+    while (!g_lab_timer_worker_stop) {
+        struct timespec delay{};
+        delay.tv_nsec = MINIOS_LAB_FS_TIMER_WORKER_DELAY_NS;
+        (void)nanosleep(&delay, nullptr);
+    }
+    return nullptr;
+}
+
+bool lab_cpu_clock_reaches(clockid_t clock, int64_t start_ns, int64_t delta_ns) {
+    int64_t wall_start = 0;
+    if (!read_clock_ns(CLOCK_MONOTONIC, wall_start)) {
+        return false;
+    }
+    for (;;) {
+        int64_t current = 0;
+        if (!read_clock_ns(clock, current)) {
+            return false;
+        }
+        if (current - start_ns >= delta_ns) {
+            return true;
+        }
+        int64_t wall = 0;
+        if (!read_clock_ns(CLOCK_MONOTONIC, wall)) {
+            return false;
+        }
+        if (wall - wall_start >= MINIOS_LAB_FS_TIMER_CPU_WALL_TIMEOUT_NS) {
+            return false;
+        }
+    }
+}
+
+bool lab_wait_timer_signal_spin() {
+    int64_t wall_start = 0;
+    if (!read_clock_ns(CLOCK_MONOTONIC, wall_start)) {
+        return false;
+    }
+    while (!g_lab_timer_signal_count) {
+        int64_t wall = 0;
+        if (!read_clock_ns(CLOCK_MONOTONIC, wall)) {
+            return false;
+        }
+        if (wall - wall_start >= MINIOS_LAB_FS_TIMER_CPU_WALL_TIMEOUT_NS) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool lab_timer_elapsed_ok(clockid_t clock, int64_t start_ns) {
@@ -20166,6 +20225,290 @@ int32_t run_timer_checks() {
     if (timer_delete(timer) != 0) {
         sigaction(SIGUSR1, &old_action, nullptr);
         return 49;
+    }
+    int64_t cpu_process_start = 0;
+    int64_t cpu_thread_start = 0;
+    if (!read_clock_ns(CLOCK_PROCESS_CPUTIME_ID, cpu_process_start) ||
+        !read_clock_ns(CLOCK_THREAD_CPUTIME_ID, cpu_thread_start)) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 51;
+    }
+    if (!lab_cpu_clock_reaches(CLOCK_PROCESS_CPUTIME_ID, cpu_process_start, MINIOS_LAB_FS_TIMER_CPU_ADVANCE_NS)) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 52;
+    }
+    int64_t cpu_thread_after = 0;
+    if (!read_clock_ns(CLOCK_THREAD_CPUTIME_ID, cpu_thread_after) ||
+        cpu_thread_after - cpu_thread_start < MINIOS_LAB_FS_TIMER_CPU_THREAD_MIN_NS) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 53;
+    }
+    struct sigevent cpu_event{};
+    cpu_event.sigev_notify = SIGEV_SIGNAL;
+    cpu_event.sigev_signo = SIGUSR1;
+    cpu_event.sigev_value.sival_int = MINIOS_LAB_FS_TIMER_SIGNAL_VALUE;
+    timer_t cpu_timer{};
+    if (timer_create(CLOCK_PROCESS_CPUTIME_ID, &cpu_event, &cpu_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 54;
+    }
+    const auto cpu_timer_id = static_cast<int>(reinterpret_cast<intptr_t>(cpu_timer));
+    g_lab_timer_signal_count = 0;
+    g_lab_timer_signal_code = 0;
+    g_lab_timer_signal_timer = 0;
+    g_lab_timer_signal_value = 0;
+    g_lab_timer_signal_overrun = -1;
+    g_lab_timer_signal_tid = 0;
+    struct itimerspec cpu_spec{};
+    cpu_spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_CPU_ARM_NS;
+    if (timer_settime(cpu_timer, 0, &cpu_spec, nullptr) != 0) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 55;
+    }
+    struct itimerspec cpu_current{};
+    if (timer_gettime(cpu_timer, &cpu_current) != 0) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 56;
+    }
+    if (cpu_current.it_value.tv_sec != 0 || cpu_current.it_value.tv_nsec <= 0) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 56;
+    }
+    if (!lab_wait_timer_signal_spin()) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 57;
+    }
+    if (g_lab_timer_signal_code != MINIOS_LAB_FS_TIMER_SI_TIMER || g_lab_timer_signal_timer != cpu_timer_id) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 58;
+    }
+    if (g_lab_timer_signal_value != MINIOS_LAB_FS_TIMER_SIGNAL_VALUE || g_lab_timer_signal_overrun != 0) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 58;
+    }
+    if (timer_delete(cpu_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 59;
+    }
+    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &cpu_event, &cpu_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 60;
+    }
+    g_lab_timer_signal_count = 0;
+    g_lab_timer_signal_code = 0;
+    g_lab_timer_signal_timer = 0;
+    g_lab_timer_signal_value = 0;
+    g_lab_timer_signal_overrun = -1;
+    if (timer_settime(cpu_timer, 0, &cpu_spec, nullptr) != 0) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 61;
+    }
+    if (!lab_wait_timer_signal_spin()) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 62;
+    }
+    if (g_lab_timer_signal_code != MINIOS_LAB_FS_TIMER_SI_TIMER ||
+        g_lab_timer_signal_value != MINIOS_LAB_FS_TIMER_SIGNAL_VALUE) {
+        (void)timer_delete(cpu_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 63;
+    }
+    if (timer_delete(cpu_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 64;
+    }
+    errno = 0;
+    const auto bad_cpu_tfd = timerfd_create(CLOCK_PROCESS_CPUTIME_ID, TFD_CLOEXEC);
+    if (bad_cpu_tfd != -1 || errno != EINVAL) {
+        if (bad_cpu_tfd >= 0) {
+            close(bad_cpu_tfd);
+        }
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 65;
+    }
+    struct sigevent thread_event{};
+    thread_event.sigev_notify = SIGEV_THREAD_ID;
+    thread_event.sigev_signo = SIGUSR1;
+    thread_event.sigev_value.sival_int = MINIOS_LAB_FS_TIMER_SIGNAL_VALUE;
+    timer_t thread_timer{};
+    thread_event.sigev_notify_thread_id = 0;
+    errno = 0;
+    if (timer_create(CLOCK_MONOTONIC, &thread_event, &thread_timer) != -1 || errno != EINVAL) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 66;
+    }
+    thread_event.sigev_notify_thread_id = 0x7fffffff;
+    errno = 0;
+    if (timer_create(CLOCK_MONOTONIC, &thread_event, &thread_timer) != -1 || errno != EINVAL) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 67;
+    }
+    int32_t tid_pipe[2]{};
+    if (pipe(tid_pipe) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 68;
+    }
+    const auto tid_child = fork();
+    if (tid_child < 0) {
+        close(tid_pipe[0]);
+        close(tid_pipe[1]);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 69;
+    }
+    if (!tid_child) {
+        close(tid_pipe[1]);
+        char byte = 0;
+        (void)read(tid_pipe[0], &byte, 1);
+        _exit(0);
+    }
+    close(tid_pipe[0]);
+    thread_event.sigev_notify_thread_id = static_cast<pid_t>(tid_child);
+    errno = 0;
+    if (timer_create(CLOCK_MONOTONIC, &thread_event, &thread_timer) != -1 || errno != EINVAL) {
+        kill(tid_child, SIGKILL);
+        int32_t child_status = 0;
+        (void)waitpid(tid_child, &child_status, 0);
+        close(tid_pipe[1]);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 70;
+    }
+    kill(tid_child, SIGKILL);
+    int32_t tid_status = 0;
+    if (waitpid(tid_child, &tid_status, 0) != tid_child) {
+        close(tid_pipe[1]);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 71;
+    }
+    close(tid_pipe[1]);
+    thread_event.sigev_notify_thread_id = static_cast<pid_t>(syscall(SYS_gettid));
+    if (timer_create(CLOCK_MONOTONIC, &thread_event, &thread_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 72;
+    }
+    const auto thread_timer_id = static_cast<int>(reinterpret_cast<intptr_t>(thread_timer));
+    g_lab_timer_signal_count = 0;
+    g_lab_timer_signal_code = 0;
+    g_lab_timer_signal_timer = 0;
+    g_lab_timer_signal_value = 0;
+    g_lab_timer_signal_overrun = -1;
+    g_lab_timer_signal_tid = 0;
+    cpu_spec = {};
+    cpu_spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_SHORT_NS;
+    if (timer_settime(thread_timer, 0, &cpu_spec, nullptr) != 0) {
+        (void)timer_delete(thread_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 73;
+    }
+    for (int32_t attempt = 0; attempt < 200 && !g_lab_timer_signal_count; ++attempt) {
+        (void)nanosleep(&poll_delay, nullptr);
+    }
+    if (!g_lab_timer_signal_count) {
+        (void)timer_delete(thread_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 74;
+    }
+    if (g_lab_timer_signal_code != MINIOS_LAB_FS_TIMER_SI_TIMER || g_lab_timer_signal_timer != thread_timer_id) {
+        (void)timer_delete(thread_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 74;
+    }
+    if (g_lab_timer_signal_value != MINIOS_LAB_FS_TIMER_SIGNAL_VALUE) {
+        (void)timer_delete(thread_timer);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 74;
+    }
+    if (timer_delete(thread_timer) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 75;
+    }
+    int32_t worker_tid = 0;
+    g_lab_timer_worker_stop = 0;
+    pthread_t timer_worker{};
+    if (pthread_create(&timer_worker, nullptr, lab_timer_worker, &worker_tid) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 76;
+    }
+    for (int32_t attempt = 0; attempt < 200 && !worker_tid; ++attempt) {
+        (void)nanosleep(&poll_delay, nullptr);
+    }
+    if (!worker_tid) {
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 77;
+    }
+    thread_event.sigev_notify_thread_id = static_cast<pid_t>(worker_tid);
+    if (timer_create(CLOCK_MONOTONIC, &thread_event, &thread_timer) != 0) {
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 78;
+    }
+    const auto worker_timer_id = static_cast<int>(reinterpret_cast<intptr_t>(thread_timer));
+    g_lab_timer_signal_count = 0;
+    g_lab_timer_signal_code = 0;
+    g_lab_timer_signal_timer = 0;
+    g_lab_timer_signal_value = 0;
+    g_lab_timer_signal_overrun = -1;
+    g_lab_timer_signal_tid = 0;
+    cpu_spec = {};
+    cpu_spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_SHORT_NS;
+    if (timer_settime(thread_timer, 0, &cpu_spec, nullptr) != 0) {
+        (void)timer_delete(thread_timer);
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 79;
+    }
+    for (int32_t attempt = 0; attempt < 200 && !g_lab_timer_signal_count; ++attempt) {
+        (void)nanosleep(&poll_delay, nullptr);
+    }
+    if (!g_lab_timer_signal_count) {
+        (void)timer_delete(thread_timer);
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 80;
+    }
+    if (g_lab_timer_signal_code != MINIOS_LAB_FS_TIMER_SI_TIMER || g_lab_timer_signal_timer != worker_timer_id) {
+        (void)timer_delete(thread_timer);
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 80;
+    }
+    if (g_lab_timer_signal_value != MINIOS_LAB_FS_TIMER_SIGNAL_VALUE) {
+        (void)timer_delete(thread_timer);
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 80;
+    }
+    if (g_lab_timer_signal_tid != static_cast<sig_atomic_t>(worker_tid)) {
+        (void)timer_delete(thread_timer);
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 80;
+    }
+    if (timer_delete(thread_timer) != 0) {
+        g_lab_timer_worker_stop = 1;
+        (void)pthread_join(timer_worker, nullptr);
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 81;
+    }
+    g_lab_timer_worker_stop = 1;
+    if (pthread_join(timer_worker, nullptr) != 0) {
+        (void)sigaction(SIGUSR1, &old_action, nullptr);
+        return 82;
     }
     if (sigaction(SIGUSR1, &old_action, nullptr) != 0) {
         return 50;

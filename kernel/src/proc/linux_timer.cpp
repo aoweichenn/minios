@@ -15,6 +15,8 @@ namespace proc::linux_abi::detail {
 namespace {
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_REALTIME = 0;
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_MONOTONIC = 1;
+constexpr u32 MINIOS_PROC_TIMER_CLOCK_PROCESS_CPUTIME = 2;
+constexpr u32 MINIOS_PROC_TIMER_CLOCK_THREAD_CPUTIME = 3;
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_MONOTONIC_RAW = 4;
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_MONOTONIC_COARSE = 6;
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_BOOTTIME = 7;
@@ -23,12 +25,14 @@ constexpr u32 MINIOS_PROC_TIMER_CLOCK_BOOTTIME_ALARM = 9;
 constexpr u32 MINIOS_PROC_TIMER_CLOCK_TAI = 11;
 constexpr i32 MINIOS_PROC_TIMER_NOTIFY_SIGNAL = 0;
 constexpr i32 MINIOS_PROC_TIMER_NOTIFY_NONE = 1;
+constexpr i32 MINIOS_PROC_TIMER_NOTIFY_THREAD_ID = 4;
 constexpr i32 MINIOS_PROC_TIMER_SI_TIMER = -2;
 constexpr i32 MINIOS_PROC_TIMER_SIGNAL_ALARM = 14;
 constexpr u64 MINIOS_PROC_TIMER_ABSTIME_FLAG = 1;
 constexpr u64 MINIOS_PROC_TIMER_NONBLOCK_FLAG = 0x800;
 constexpr u64 MINIOS_PROC_TIMER_CLOEXEC_FLAG = 0x80000;
 constexpr u64 MINIOS_PROC_TIMER_NSEC_PER_SEC = 1'000'000'000ULL;
+constexpr u64 MINIOS_PROC_TIMER_TICK_NS = 10'000'000ULL;
 constexpr u64 MINIOS_PROC_TIMER_MAX_NS = 1ULL << 62;
 constexpr usize MINIOS_PROC_TIMER_POSIX_LIMIT = 64;
 constexpr usize MINIOS_PROC_TIMER_SIGNAL_LIMIT = 64;
@@ -66,10 +70,14 @@ struct PosixTimer {
     u32 clock_id = MINIOS_PROC_TIMER_CLOCK_MONOTONIC;
     u32 notify = MINIOS_PROC_TIMER_NOTIFY_SIGNAL;
     i32 signal_number = 0;
+    u32 target_tid = 0;
+    u32 cpu_thread_pid = 0;
     u64 value = 0;
     bool active = false;
     u64 deadline_base_ns = 0;
     u64 interval_ns = 0;
+    u64 cpu_deadline_ticks = 0;
+    u64 cpu_interval_ticks = 0;
     u32 overrun = 0;
 };
 
@@ -95,6 +103,20 @@ void ensure_timerfd_list() {
         g_timerfds.init();
         g_timerfds_initialized = true;
     }
+}
+
+bool clock_is_cpu(u32 clock_id) {
+    return clock_id == MINIOS_PROC_TIMER_CLOCK_PROCESS_CPUTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_THREAD_CPUTIME;
+}
+
+bool clock_valid_timer(u32 clock_id) {
+    if (clock_is_cpu(clock_id)) {
+        return true;
+    }
+    return clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_MONOTONIC ||
+           clock_id == MINIOS_PROC_TIMER_CLOCK_MONOTONIC_RAW || clock_id == MINIOS_PROC_TIMER_CLOCK_MONOTONIC_COARSE ||
+           clock_id == MINIOS_PROC_TIMER_CLOCK_BOOTTIME || clock_id == MINIOS_PROC_TIMER_CLOCK_REALTIME_ALARM ||
+           clock_id == MINIOS_PROC_TIMER_CLOCK_BOOTTIME_ALARM || clock_id == MINIOS_PROC_TIMER_CLOCK_TAI;
 }
 
 bool clock_valid(u32 clock_id) {
@@ -177,11 +199,43 @@ void ns_to_timespec(u64 ns, UserTimespec& out) {
 }
 
 u64 ns_to_ticks_ceil(u64 delta_ns) {
-    constexpr u64 MINIOS_PROC_TIMER_NS_PER_TICK = 10'000'000ULL;
     if (!delta_ns) {
         return 1;
     }
-    return (delta_ns + MINIOS_PROC_TIMER_NS_PER_TICK - 1) / MINIOS_PROC_TIMER_NS_PER_TICK;
+    return (delta_ns + MINIOS_PROC_TIMER_TICK_NS - 1) / MINIOS_PROC_TIMER_TICK_NS;
+}
+
+u64 ns_to_cpu_ticks(u64 ns) {
+    if (!ns) {
+        return 0;
+    }
+    return (ns - 1) / MINIOS_PROC_TIMER_TICK_NS + 1;
+}
+
+u64 cpu_ticks_to_ns(u64 ticks) {
+    if (ticks > UINT64_MAX / MINIOS_PROC_TIMER_TICK_NS) {
+        return UINT64_MAX;
+    }
+    return ticks * MINIOS_PROC_TIMER_TICK_NS;
+}
+
+u64 proc_cpu_ticks(const PosixTimer& timer) {
+    if (!timer.owner) {
+        return 0;
+    }
+    return timer.owner->cpu_ticks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+u64 timer_cpu_ticks(const PosixTimer& timer) {
+    if (timer.clock_id == MINIOS_PROC_TIMER_CLOCK_PROCESS_CPUTIME) {
+        return proc_cpu_ticks(timer);
+    }
+    if (!timer.owner) {
+        return 0;
+    }
+    u64 ticks = 0;
+    (void)sched::process_thread_runtime_ticks(*timer.owner, timer.cpu_thread_pid, ticks);
+    return ticks;
 }
 
 i64 sleep_until_base(sched::Task& task, u64 deadline_base_ns) {
@@ -380,7 +434,50 @@ void clear_timer(PosixTimer& timer) {
 }
 
 bool valid_notify(i32 notify) {
-    return notify == MINIOS_PROC_TIMER_NOTIFY_SIGNAL || notify == MINIOS_PROC_TIMER_NOTIFY_NONE;
+    if (notify == MINIOS_PROC_TIMER_NOTIFY_SIGNAL || notify == MINIOS_PROC_TIMER_NOTIFY_NONE) {
+        return true;
+    }
+    return notify == MINIOS_PROC_TIMER_NOTIFY_THREAD_ID;
+}
+
+i32 sigevent_thread_id(const UserSigevent& event) {
+    i32 tid = 0;
+    memcpy(&tid, event.reserved, sizeof(tid));
+    return tid;
+}
+
+struct TimerThreadSearch {
+    const sched::Process* process = nullptr;
+    const proc::PidNamespace* pid_ns = nullptr;
+    u32 tid = 0;
+    u32 global_pid = 0;
+};
+
+void find_timer_thread(sched::Task* candidate, void* raw) {
+    auto& search = *static_cast<TimerThreadSearch*>(raw);
+    if (search.global_pid) {
+        return;
+    }
+    if (!candidate || !candidate->process) {
+        return;
+    }
+    if (candidate->process != search.process) {
+        return;
+    }
+    if (proc::container::pid_in_namespace(*candidate, search.pid_ns) == search.tid) {
+        search.global_pid = candidate->pid;
+    }
+}
+
+bool resolve_timer_thread(sched::Task& caller, i32 tid, u32& global_pid) {
+    global_pid = 0;
+    if (tid <= 0 || !caller.process) {
+        return false;
+    }
+    TimerThreadSearch search{caller.process, caller.pid_ns, static_cast<u32>(tid), 0};
+    sched::for_each_task(find_timer_thread, &search);
+    global_pid = search.global_pid;
+    return global_pid != 0;
 }
 
 i64 timerfd_apply(sched::Task& task, TimerFd& tfd, u64 flags, const UserItimerspec& input, u64 old_address) {
@@ -492,7 +589,10 @@ i64 clock_nanosleep_call(sched::Task& task, u64 clock_id, u64 flags, u64 request
 
 i64 timer_create_call(sched::Task& task, u64 clock_id, u64 event_address, u64 timer_id_address) {
     const auto clock = static_cast<u32>(clock_id);
-    if (!clock_valid(clock)) {
+    if (!clock_valid_timer(clock)) {
+        return MINIOS_PROC_TIMER_ERR_EINVAL;
+    }
+    if (!task.process) {
         return MINIOS_PROC_TIMER_ERR_EINVAL;
     }
     if (!timer_id_address) {
@@ -510,10 +610,20 @@ i64 timer_create_call(sched::Task& task, u64 clock_id, u64 event_address, u64 ti
     if (!valid_notify(event.notify)) {
         return MINIOS_PROC_TIMER_ERR_EINVAL;
     }
-    if (event.notify == MINIOS_PROC_TIMER_NOTIFY_SIGNAL) {
+    if (event.notify == MINIOS_PROC_TIMER_NOTIFY_SIGNAL || event.notify == MINIOS_PROC_TIMER_NOTIFY_THREAD_ID) {
         if (event.signal <= 0 || event.signal > static_cast<i32>(MINIOS_PROC_TIMER_SIGNAL_LIMIT)) {
             return MINIOS_PROC_TIMER_ERR_EINVAL;
         }
+    }
+    u32 target_tid = 0;
+    if (event.notify == MINIOS_PROC_TIMER_NOTIFY_THREAD_ID) {
+        if (!resolve_timer_thread(task, sigevent_thread_id(event), target_tid)) {
+            return MINIOS_PROC_TIMER_ERR_EINVAL;
+        }
+    }
+    u32 cpu_thread_pid = 0;
+    if (clock == MINIOS_PROC_TIMER_CLOCK_THREAD_CPUTIME) {
+        cpu_thread_pid = task.pid;
     }
     i32 id = 0;
     {
@@ -530,6 +640,8 @@ i64 timer_create_call(sched::Task& task, u64 clock_id, u64 event_address, u64 ti
             timer.clock_id = clock;
             timer.notify = static_cast<u32>(event.notify);
             timer.signal_number = event.signal;
+            timer.target_tid = target_tid;
+            timer.cpu_thread_pid = cpu_thread_pid;
             timer.value = event.value;
             id = static_cast<i32>(timer.id);
             break;
@@ -570,22 +682,50 @@ i64 timer_settime_call(sched::Task& task, u64 timer_id_arg, u64 flags, u64 new_v
         if (!timer_id_lookup(task, static_cast<i32>(timer_id_arg), timer)) {
             return MINIOS_PROC_TIMER_ERR_EINVAL;
         }
-        const auto now = now_base_ns();
-        if (timer->active) {
-            ns_to_timespec(timer->deadline_base_ns > now ? timer->deadline_base_ns - now : 0, old_value_ts);
-            ns_to_timespec(timer->interval_ns, old_interval);
-        }
         timer->overrun = 0;
-        if (!value_ns) {
-            timer->active = false;
-            timer->deadline_base_ns = 0;
-            timer->interval_ns = interval_ns;
+        if (clock_is_cpu(timer->clock_id)) {
+            const auto current_ticks = timer_cpu_ticks(*timer);
+            if (timer->active) {
+                const auto remaining_ticks =
+                    timer->cpu_deadline_ticks > current_ticks ? timer->cpu_deadline_ticks - current_ticks : 0;
+                ns_to_timespec(cpu_ticks_to_ns(remaining_ticks), old_value_ts);
+                ns_to_timespec(cpu_ticks_to_ns(timer->cpu_interval_ticks), old_interval);
+            }
+            auto value_ticks = ns_to_cpu_ticks(value_ns);
+            auto interval_ticks = ns_to_cpu_ticks(interval_ns);
+            if (value_ns && !value_ticks) {
+                value_ticks = 1;
+            }
+            if (interval_ns && !interval_ticks) {
+                interval_ticks = 1;
+            }
+            timer->cpu_interval_ticks = interval_ticks;
+            if (!value_ns) {
+                timer->active = false;
+                timer->cpu_deadline_ticks = 0;
+            } else {
+                timer->cpu_deadline_ticks = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0
+                                                ? value_ticks
+                                                : add_saturating(current_ticks, value_ticks);
+                timer->active = true;
+            }
         } else {
-            timer->deadline_base_ns = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0
-                                          ? user_to_base(task, timer->clock_id, value_ns)
-                                          : add_saturating(now, value_ns);
-            timer->interval_ns = interval_ns;
-            timer->active = true;
+            const auto now = now_base_ns();
+            if (timer->active) {
+                ns_to_timespec(timer->deadline_base_ns > now ? timer->deadline_base_ns - now : 0, old_value_ts);
+                ns_to_timespec(timer->interval_ns, old_interval);
+            }
+            if (!value_ns) {
+                timer->active = false;
+                timer->deadline_base_ns = 0;
+                timer->interval_ns = interval_ns;
+            } else {
+                timer->deadline_base_ns = (flags & MINIOS_PROC_TIMER_ABSTIME_FLAG) != 0
+                                              ? user_to_base(task, timer->clock_id, value_ns)
+                                              : add_saturating(now, value_ns);
+                timer->interval_ns = interval_ns;
+                timer->active = true;
+            }
         }
     }
     if (!copy_itimerspec_to_user(old_value, old_interval, old_value_ts)) {
@@ -607,9 +747,17 @@ i64 timer_gettime_call(sched::Task& task, u64 timer_id_arg, u64 current_value) {
             return MINIOS_PROC_TIMER_ERR_EINVAL;
         }
         if (timer->active) {
-            const auto now = now_base_ns();
-            ns_to_timespec(timer->deadline_base_ns > now ? timer->deadline_base_ns - now : 0, value);
-            ns_to_timespec(timer->interval_ns, interval);
+            if (clock_is_cpu(timer->clock_id)) {
+                const auto current_ticks = timer_cpu_ticks(*timer);
+                const auto remaining_ticks =
+                    timer->cpu_deadline_ticks > current_ticks ? timer->cpu_deadline_ticks - current_ticks : 0;
+                ns_to_timespec(cpu_ticks_to_ns(remaining_ticks), value);
+                ns_to_timespec(cpu_ticks_to_ns(timer->cpu_interval_ticks), interval);
+            } else {
+                const auto now = now_base_ns();
+                ns_to_timespec(timer->deadline_base_ns > now ? timer->deadline_base_ns - now : 0, value);
+                ns_to_timespec(timer->interval_ns, interval);
+            }
         }
     }
     if (!copy_itimerspec_to_user(current_value, interval, value)) {
@@ -746,15 +894,31 @@ void timer_tick() {
             continue;
         }
         u64 count = 0;
-        advance_timer(now, timer.deadline_base_ns, timer.interval_ns, timer.active, count);
+        if (clock_is_cpu(timer.clock_id)) {
+            u64 ticks = 0;
+            if (timer.clock_id == MINIOS_PROC_TIMER_CLOCK_PROCESS_CPUTIME) {
+                ticks = proc_cpu_ticks(timer);
+            } else if (!timer.owner ||
+                       !sched::process_thread_runtime_ticks(*timer.owner, timer.cpu_thread_pid, ticks)) {
+                continue;
+            }
+            advance_timer(ticks, timer.cpu_deadline_ticks, timer.cpu_interval_ticks, timer.active, count);
+        } else {
+            advance_timer(now, timer.deadline_base_ns, timer.interval_ns, timer.active, count);
+        }
         if (!count) {
             continue;
         }
         timer.overrun = count > 1 ? static_cast<u32>(count - 1 > UINT32_MAX ? UINT32_MAX : count - 1) : 0;
-        if (timer.notify == static_cast<u32>(MINIOS_PROC_TIMER_NOTIFY_SIGNAL) && timer.owner) {
+        if (timer.owner && timer.notify == static_cast<u32>(MINIOS_PROC_TIMER_NOTIFY_SIGNAL)) {
             sched::SignalInfo info{};
             timer_signal_info(info, static_cast<u32>(timer.signal_number), timer.id, timer.overrun, timer.value);
             (void)sched::post_signal_siginfo(*timer.owner, static_cast<u32>(timer.signal_number), info);
+        } else if (timer.owner && timer.notify == static_cast<u32>(MINIOS_PROC_TIMER_NOTIFY_THREAD_ID)) {
+            sched::SignalInfo info{};
+            timer_signal_info(info, static_cast<u32>(timer.signal_number), timer.id, timer.overrun, timer.value);
+            (void)sched::post_thread_signal_siginfo(*timer.owner, timer.target_tid,
+                                                    static_cast<u32>(timer.signal_number), info);
         }
     }
 }

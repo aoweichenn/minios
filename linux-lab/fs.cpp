@@ -2125,6 +2125,9 @@ constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_LOWER[] = "/tmp/abi/ovl-adv/lo
 constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_MERGED[] = "/tmp/abi/ovl-adv/symlink-merged/symlink-copy-lower";
 constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_UPPER[] = "/tmp/abi/ovl-adv/storage/symlink-upper/symlink-copy-lower";
 constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_WORK_INDEX[] = "/tmp/abi/ovl-adv/storage/symlink-work/index";
+constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED[] = "/tmp/abi/ovl-adv/symlink-merged/overlay-socket";
+constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_UPPER[] = "/tmp/abi/ovl-adv/storage/symlink-upper/overlay-socket";
+constexpr char MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_BYTE = 'S';
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_UID = 1234;
 constexpr uint32_t MINIOS_LAB_FS_OVL_ADV_SYMLINK_COPY_GID = 1235;
 constexpr size_t MINIOS_LAB_FS_OVL_ADV_SYMLINK_BYTES = 64;
@@ -22575,8 +22578,107 @@ int32_t run_overlay_symlink_checks() {
         (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
         return 27;
     }
-    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0) != 0) {
+    const auto listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
         return 28;
+    }
+    struct sockaddr_un socket_address{};
+    socket_address.sun_family = AF_UNIX;
+    strcpy(socket_address.sun_path, MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED);
+    if (bind(listener, reinterpret_cast<const struct sockaddr*>(&socket_address), sizeof(socket_address)) != 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 29;
+    }
+    if (listen(listener, 1) != 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 30;
+    }
+    if (lstat(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED, &info) != 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 31;
+    }
+    if (!S_ISSOCK(info.st_mode)) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 31;
+    }
+    if (lstat(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_UPPER, &info) != 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 31;
+    }
+    if (!S_ISSOCK(info.st_mode)) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 31;
+    }
+    const auto client = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (client < 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 32;
+    }
+    if (connect(client, reinterpret_cast<const struct sockaddr*>(&socket_address), sizeof(socket_address)) != 0) {
+        close(client);
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 33;
+    }
+    struct sockaddr_un peer_address{};
+    socklen_t peer_length = sizeof(peer_address);
+    const auto peer = accept(listener, reinterpret_cast<struct sockaddr*>(&peer_address), &peer_length);
+    if (peer < 0) {
+        close(client);
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 34;
+    }
+    const char socket_byte = MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_BYTE;
+    char received_byte = 0;
+    if (write(client, &socket_byte, 1) != 1) {
+        close(peer);
+        close(client);
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 35;
+    }
+    if (read(peer, &received_byte, 1) != 1) {
+        close(peer);
+        close(client);
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 35;
+    }
+    if (received_byte != MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_BYTE) {
+        close(peer);
+        close(client);
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 35;
+    }
+    close(peer);
+    close(client);
+    close(listener);
+    if (unlink(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED) != 0) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 36;
+    }
+    errno = 0;
+    if (lstat(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED, &info) == 0 || errno != ENOENT) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 37;
+    }
+    errno = 0;
+    if (lstat(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_UPPER, &info) == 0 || errno != ENOENT) {
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return 37;
+    }
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0) != 0) {
+        return 38;
     }
     return 0;
 }

@@ -1685,6 +1685,7 @@ const InodeOps MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS = {.set_metadata = ovl_set_me
                                                       .store_xattrs = ovl_store_xattrs,
                                                       .readlink = ovl_readlink,
                                                       .destroy = destroy_overlay};
+const InodeOps MINIOS_FS_OVERLAY_SOCKET_INODE_OPS = {.destroy = destroy_overlay};
 extern const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS;
 
 Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
@@ -1700,6 +1701,8 @@ Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
         inode->iops = &MINIOS_FS_OVERLAY_DIR_INODE_OPS;
     } else if (type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
         inode->iops = &MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS;
+    } else if (type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        inode->iops = &MINIOS_FS_OVERLAY_SOCKET_INODE_OPS;
     } else {
         inode->iops = &MINIOS_FS_OVERLAY_FILE_INODE_OPS;
         inode->fops = &MINIOS_FS_OVERLAY_FILE_OPS;
@@ -1764,6 +1767,7 @@ enum class Operation : u8 {
     MINIOS_FS_OVERLAY_CREATE_OP,
     MINIOS_FS_OVERLAY_MKDIR_OP,
     MINIOS_FS_OVERLAY_SYMLINK_OP,
+    MINIOS_FS_OVERLAY_SOCKET_OP,
 };
 
 LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* stage = nullptr, Inode* cached = nullptr,
@@ -1951,6 +1955,9 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         }
         type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
         node->copied = true;
+    } else if (op == Operation::MINIOS_FS_OVERLAY_SOCKET_OP) {
+        type = InodeType::MINIOS_FS_INODE_SOCKET_TYPE;
+        node->copied = true;
     } else {
         node->copied = true;
     }
@@ -1992,6 +1999,21 @@ LookupResult resolve_child(Inode* dir, const char* name, Operation op, Inode* st
         if (!node->backing) {
             (void)unlink(node->upper.get());
             return {.failed = true, .error = open_error};
+        }
+    } else if (op == Operation::MINIOS_FS_OVERLAY_SOCKET_OP) {
+        const auto prepared = prepare_parent(node->upper.get());
+        if (!prepared) {
+            return {.failed = true};
+        }
+        Inode* created_inode = nullptr;
+        const auto created = create_socket_node(node->upper.get(), created_inode);
+        if (created != FileError::MINIOS_FS_ERROR_NONE_CODE) {
+            return {.failed = true, .error = created};
+        }
+        node->backing = wrap_owned_inode(created_inode);
+        if (!node->backing) {
+            (void)unlink(node->upper.get());
+            return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
         }
     }
     if (!node->backing) {
@@ -2041,6 +2063,12 @@ Inode* ovl_mkdir(Inode* dir, const char* name, const InodeAttributes& attributes
 Inode* ovl_symlink(Inode* dir, const char* name, const char* target, FileError& error) {
     const auto result =
         resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_SYMLINK_OP, nullptr, nullptr, nullptr, target);
+    error = result.error;
+    return result.inode;
+}
+
+Inode* ovl_create_socket(Inode* dir, const char* name, const InodeAttributes& attributes, FileError& error) {
+    const auto result = resolve_child(dir, name, Operation::MINIOS_FS_OVERLAY_SOCKET_OP, nullptr, nullptr, &attributes);
     error = result.error;
     return result.inode;
 }
@@ -2523,6 +2551,7 @@ void destroy_overlay_config(Superblock* sb) {
 const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS = {.lookup = ovl_lookup,
                                                   .create = ovl_create,
                                                   .mkdir = ovl_mkdir,
+                                                  .create_socket = ovl_create_socket,
                                                   .unlink = ovl_unlink,
                                                   .rename = ovl_rename,
                                                   .readdir = ovl_readdir,

@@ -16,6 +16,7 @@
 #include <proc/detail/linux_lock.hpp>
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
+#include <proc/detail/linux_timer.hpp>
 #include <proc/detail/user_path.hpp>
 #include <proc/ipc.hpp>
 #include <proc/linux_abi.hpp>
@@ -89,6 +90,16 @@ constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_IS_SET = 1;
 constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE = 2;
 constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_LOWER = 3;
 constexpr u64 MINIOS_PROC_LINUX_CAP_AMBIENT_CLEAR_ALL = 4;
+constexpr u64 MINIOS_PROC_LINUX_TIMERFD_CREATE_NUMBER = 85;
+constexpr u64 MINIOS_PROC_LINUX_TIMERFD_SETTIME_NUMBER = 86;
+constexpr u64 MINIOS_PROC_LINUX_TIMERFD_GETTIME_NUMBER = 87;
+constexpr u64 MINIOS_PROC_LINUX_NANOSLEEP_NUMBER = 101;
+constexpr u64 MINIOS_PROC_LINUX_TIMER_CREATE_NUMBER = 107;
+constexpr u64 MINIOS_PROC_LINUX_TIMER_GETTIME_NUMBER = 108;
+constexpr u64 MINIOS_PROC_LINUX_TIMER_GETOVERRUN_NUMBER = 109;
+constexpr u64 MINIOS_PROC_LINUX_TIMER_SETTIME_NUMBER = 110;
+constexpr u64 MINIOS_PROC_LINUX_TIMER_DELETE_NUMBER = 111;
+constexpr u64 MINIOS_PROC_LINUX_CLOCK_NANOSLEEP_NUMBER = 115;
 constexpr u64 MINIOS_PROC_LINUX_GETCWD_NUMBER = 17;
 constexpr u64 MINIOS_PROC_LINUX_MKDIRAT_NUMBER = 34;
 constexpr u64 MINIOS_PROC_LINUX_UNLINKAT_NUMBER = 35;
@@ -4623,6 +4634,36 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         case MINIOS_PROC_LINUX_PWRITE64_NUMBER: {
             const auto file = detail::lookup(a);
             return detail::file_write_at(file.get(), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_TIMERFD_CREATE_NUMBER: {
+            return detail::timerfd_create_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_TIMERFD_SETTIME_NUMBER: {
+            return detail::timerfd_settime_call(*task, a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_TIMERFD_GETTIME_NUMBER: {
+            return detail::timerfd_gettime_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_NANOSLEEP_NUMBER: {
+            return detail::nanosleep_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_TIMER_CREATE_NUMBER: {
+            return detail::timer_create_call(*task, a, b, c);
+        }
+        case MINIOS_PROC_LINUX_TIMER_GETTIME_NUMBER: {
+            return detail::timer_gettime_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_TIMER_GETOVERRUN_NUMBER: {
+            return detail::timer_getoverrun_call(*task, a);
+        }
+        case MINIOS_PROC_LINUX_TIMER_SETTIME_NUMBER: {
+            return detail::timer_settime_call(*task, a, b, c, d);
+        }
+        case MINIOS_PROC_LINUX_TIMER_DELETE_NUMBER: {
+            return detail::timer_delete_call(*task, a);
+        }
+        case MINIOS_PROC_LINUX_CLOCK_NANOSLEEP_NUMBER: {
+            return detail::clock_nanosleep_call(*task, a, b, c, d);
         }
         case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
             return clock_gettime_call(*task, a, b);

@@ -2204,6 +2204,23 @@ i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info) {
     return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
 }
 
+bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info) {
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return false;
+    }
+    if (!process.owner) {
+        return false;
+    }
+    detail::Registry registry;
+    SignalRecord record{};
+    record.number = number;
+    record.code = info.code;
+    record.custom_payload = true;
+    record.info = info;
+    record.info.number = static_cast<i32>(number);
+    return post_locked(*process.owner, record, false);
+}
+
 i64 send_signal(i32 pid, u32 number, i32 tid) {
     const auto code = tid ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
     auto& caller = *current();

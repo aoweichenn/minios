@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -12711,6 +12712,14 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWPID_FLAG = 0x20000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWTIME_FLAG = 0x00000080UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG = 0x02000000UL;
 constexpr int64_t MINIOS_LAB_FS_TIME_NS_PER_SECOND = 1000000000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_SHORT_NS = 25'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_PERIOD_NS = 20'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_WAIT_NS = 75'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_MIN_ELAPSED_NS = 10'000'000LL;
+constexpr int64_t MINIOS_LAB_FS_TIMER_MAX_ELAPSED_NS = 3'000'000'000LL;
+constexpr int32_t MINIOS_LAB_FS_TIMER_SIGNAL_VALUE = 0x1234;
+constexpr int32_t MINIOS_LAB_FS_TIMER_SI_TIMER = -2;
+constexpr clockid_t MINIOS_LAB_FS_TIMER_BAD_CLOCK = static_cast<clockid_t>(12345);
 constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_SECONDS = 1000000;
 constexpr int64_t MINIOS_LAB_FS_TIME_MONO_OFFSET_NANOSECONDS = 500000000;
 constexpr int64_t MINIOS_LAB_FS_TIME_BOOT_OFFSET_SECONDS = 2000000;
@@ -19128,6 +19137,367 @@ int32_t run_cgroup_mount_view() {
     return 0;
 }
 
+volatile sig_atomic_t g_lab_timer_signal_count = 0;
+volatile sig_atomic_t g_lab_timer_signal_code = 0;
+volatile sig_atomic_t g_lab_timer_signal_timer = 0;
+volatile sig_atomic_t g_lab_timer_signal_value = 0;
+volatile sig_atomic_t g_lab_timer_signal_overrun = 0;
+
+void lab_timer_signal_handler(int, siginfo_t* info, void*) {
+    g_lab_timer_signal_count = g_lab_timer_signal_count + 1;
+    if (!info) {
+        return;
+    }
+    g_lab_timer_signal_code = info->si_code;
+    g_lab_timer_signal_timer = info->si_timerid;
+    g_lab_timer_signal_value = info->si_value.sival_int;
+    g_lab_timer_signal_overrun = info->si_overrun;
+}
+
+bool lab_timer_elapsed_ok(clockid_t clock, int64_t start_ns) {
+    int64_t end_ns = 0;
+    if (!read_clock_ns(clock, end_ns)) {
+        return false;
+    }
+    const auto elapsed = end_ns - start_ns;
+    return elapsed >= MINIOS_LAB_FS_TIMER_MIN_ELAPSED_NS && elapsed <= MINIOS_LAB_FS_TIMER_MAX_ELAPSED_NS;
+}
+
+int32_t lab_timerfd_absolute_check(clockid_t clock) {
+    const auto fd = timerfd_create(clock, TFD_CLOEXEC);
+    if (fd < 0) {
+        return 1;
+    }
+    struct itimerspec value{};
+    if (timerfd_gettime(fd, &value) != 0) {
+        close(fd);
+        return 2;
+    }
+    if (value.it_value.tv_sec != 0 || value.it_value.tv_nsec != 0) {
+        close(fd);
+        return 2;
+    }
+    int64_t start_ns = 0;
+    if (!read_clock_ns(clock, start_ns)) {
+        close(fd);
+        return 3;
+    }
+    value.it_value.tv_sec = start_ns / MINIOS_LAB_FS_TIME_NS_PER_SECOND;
+    value.it_value.tv_nsec =
+        static_cast<long>((start_ns % MINIOS_LAB_FS_TIME_NS_PER_SECOND) + MINIOS_LAB_FS_TIMER_SHORT_NS);
+    if (value.it_value.tv_nsec >= 1000000000L) {
+        value.it_value.tv_sec += 1;
+        value.it_value.tv_nsec -= 1000000000L;
+    }
+    if (timerfd_settime(fd, TFD_TIMER_ABSTIME, &value, nullptr) != 0) {
+        close(fd);
+        return 4;
+    }
+    uint64_t expirations = 0;
+    if (read(fd, &expirations, sizeof(expirations)) != static_cast<ssize_t>(sizeof(expirations))) {
+        close(fd);
+        return 5;
+    }
+    if (expirations != 1) {
+        close(fd);
+        return 6;
+    }
+    if (!lab_timer_elapsed_ok(clock, start_ns)) {
+        close(fd);
+        return 7;
+    }
+    close(fd);
+    return 0;
+}
+
+int32_t run_timer_checks() {
+    int64_t start_ns = 0;
+    if (!read_clock_ns(CLOCK_MONOTONIC, start_ns)) {
+        return 1;
+    }
+    struct timespec duration{};
+    duration.tv_nsec = MINIOS_LAB_FS_TIMER_SHORT_NS;
+    if (nanosleep(&duration, nullptr) != 0) {
+        return 2;
+    }
+    if (!lab_timer_elapsed_ok(CLOCK_MONOTONIC, start_ns)) {
+        return 3;
+    }
+    if (!read_clock_ns(CLOCK_MONOTONIC, start_ns)) {
+        return 4;
+    }
+    if (clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr) != 0) {
+        return 5;
+    }
+    if (!lab_timer_elapsed_ok(CLOCK_MONOTONIC, start_ns)) {
+        return 6;
+    }
+    struct timespec absolute{};
+    if (!read_clock_ns(CLOCK_MONOTONIC, start_ns)) {
+        return 7;
+    }
+    absolute.tv_sec = start_ns / MINIOS_LAB_FS_TIME_NS_PER_SECOND;
+    absolute.tv_nsec = static_cast<long>((start_ns % MINIOS_LAB_FS_TIME_NS_PER_SECOND) + MINIOS_LAB_FS_TIMER_SHORT_NS);
+    if (absolute.tv_nsec >= 1000000000L) {
+        absolute.tv_sec += 1;
+        absolute.tv_nsec -= 1000000000L;
+    }
+    if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &absolute, nullptr) != 0) {
+        return 8;
+    }
+    if (!lab_timer_elapsed_ok(CLOCK_MONOTONIC, start_ns)) {
+        return 9;
+    }
+    struct timespec invalid{};
+    invalid.tv_nsec = 1000000000L;
+    errno = 0;
+    if (nanosleep(&invalid, nullptr) != -1 || errno != EINVAL) {
+        return 10;
+    }
+    if (clock_nanosleep(MINIOS_LAB_FS_TIMER_BAD_CLOCK, 0, &duration, nullptr) != EINVAL) {
+        return 11;
+    }
+    const auto tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (tfd < 0) {
+        return 13;
+    }
+    if ((fcntl(tfd, F_GETFD) & FD_CLOEXEC) == 0) {
+        close(tfd);
+        return 14;
+    }
+    if ((fcntl(tfd, F_GETFL) & O_NONBLOCK) == 0) {
+        close(tfd);
+        return 15;
+    }
+    struct itimerspec spec{};
+    if (timerfd_gettime(tfd, &spec) != 0) {
+        close(tfd);
+        return 16;
+    }
+    if (spec.it_value.tv_sec != 0 || spec.it_value.tv_nsec != 0) {
+        close(tfd);
+        return 16;
+    }
+    uint64_t expirations = 0;
+    errno = 0;
+    if (read(tfd, &expirations, sizeof(expirations)) != -1 || errno != EAGAIN) {
+        close(tfd);
+        return 17;
+    }
+    spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_SHORT_NS;
+    if (timerfd_settime(tfd, 0, &spec, nullptr) != 0) {
+        close(tfd);
+        return 18;
+    }
+    if (timerfd_gettime(tfd, &spec) != 0) {
+        close(tfd);
+        return 19;
+    }
+    if (spec.it_value.tv_sec != 0) {
+        close(tfd);
+        return 19;
+    }
+    if (spec.it_value.tv_nsec <= 0) {
+        close(tfd);
+        return 19;
+    }
+    const auto epfd = epoll_create1(0);
+    if (epfd < 0) {
+        close(tfd);
+        return 20;
+    }
+    struct epoll_event watch{};
+    watch.events = EPOLLIN;
+    watch.data.fd = tfd;
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, tfd, &watch) != 0) {
+        close(epfd);
+        close(tfd);
+        return 21;
+    }
+    struct epoll_event ready{};
+    if (epoll_wait(epfd, &ready, 1, 1000) != 1) {
+        close(epfd);
+        close(tfd);
+        return 22;
+    }
+    if ((ready.events & EPOLLIN) == 0) {
+        close(epfd);
+        close(tfd);
+        return 22;
+    }
+    if (read(tfd, &expirations, sizeof(expirations)) != static_cast<ssize_t>(sizeof(expirations))) {
+        close(epfd);
+        close(tfd);
+        return 23;
+    }
+    if (expirations < 1) {
+        close(epfd);
+        close(tfd);
+        return 24;
+    }
+    uint32_t small = 0;
+    errno = 0;
+    if (read(tfd, &small, sizeof(small)) != -1 || errno != EINVAL) {
+        close(epfd);
+        close(tfd);
+        return 25;
+    }
+    spec = {};
+    spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_PERIOD_NS;
+    spec.it_interval.tv_nsec = MINIOS_LAB_FS_TIMER_PERIOD_NS;
+    if (timerfd_settime(tfd, 0, &spec, nullptr) != 0) {
+        close(epfd);
+        close(tfd);
+        return 26;
+    }
+    struct timespec wait{};
+    wait.tv_nsec = MINIOS_LAB_FS_TIMER_WAIT_NS;
+    if (nanosleep(&wait, nullptr) != 0) {
+        close(epfd);
+        close(tfd);
+        return 27;
+    }
+    if (read(tfd, &expirations, sizeof(expirations)) != static_cast<ssize_t>(sizeof(expirations))) {
+        close(epfd);
+        close(tfd);
+        return 28;
+    }
+    if (expirations < 2) {
+        close(epfd);
+        close(tfd);
+        return 29;
+    }
+    spec = {};
+    if (timerfd_settime(tfd, 0, &spec, nullptr) != 0) {
+        close(epfd);
+        close(tfd);
+        return 30;
+    }
+    errno = 0;
+    if (read(tfd, &expirations, sizeof(expirations)) != -1 || errno != EAGAIN) {
+        close(epfd);
+        close(tfd);
+        return 31;
+    }
+    close(epfd);
+    close(tfd);
+    if (lab_timerfd_absolute_check(CLOCK_MONOTONIC) != 0) {
+        return 32;
+    }
+    struct sigaction action{};
+    struct sigaction old_action{};
+    action.sa_sigaction = lab_timer_signal_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, &old_action) != 0) {
+        return 33;
+    }
+    struct sigevent event{};
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR1;
+    event.sigev_value.sival_int = MINIOS_LAB_FS_TIMER_SIGNAL_VALUE;
+    timer_t timer{};
+    errno = 0;
+    if (timer_create(MINIOS_LAB_FS_TIMER_BAD_CLOCK, &event, &timer) != -1 || errno != EINVAL) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 34;
+    }
+    if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 35;
+    }
+    const auto timer_id = static_cast<int>(reinterpret_cast<intptr_t>(timer));
+    g_lab_timer_signal_count = 0;
+    g_lab_timer_signal_code = 0;
+    g_lab_timer_signal_timer = 0;
+    g_lab_timer_signal_value = 0;
+    g_lab_timer_signal_overrun = -1;
+    struct itimerspec timer_spec{};
+    timer_spec.it_value.tv_nsec = MINIOS_LAB_FS_TIMER_SHORT_NS;
+    if (timer_settime(timer, 0, &timer_spec, nullptr) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 36;
+    }
+    struct itimerspec current{};
+    if (timer_gettime(timer, &current) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 37;
+    }
+    if (current.it_value.tv_sec != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 37;
+    }
+    if (current.it_value.tv_nsec <= 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 37;
+    }
+    struct timespec poll_delay{};
+    poll_delay.tv_nsec = 5000000L;
+    for (int32_t attempt = 0; attempt < 200 && !g_lab_timer_signal_count; ++attempt) {
+        (void)nanosleep(&poll_delay, nullptr);
+    }
+    if (!g_lab_timer_signal_count) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 38;
+    }
+    if (g_lab_timer_signal_code != MINIOS_LAB_FS_TIMER_SI_TIMER) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 39;
+    }
+    if (g_lab_timer_signal_timer != timer_id) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 40;
+    }
+    if (g_lab_timer_signal_value != MINIOS_LAB_FS_TIMER_SIGNAL_VALUE) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 41;
+    }
+    if (g_lab_timer_signal_overrun != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 42;
+    }
+    if (timer_gettime(timer, &current) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 43;
+    }
+    if (current.it_value.tv_sec != 0 || current.it_value.tv_nsec != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 43;
+    }
+    if (timer_getoverrun(timer) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 44;
+    }
+    if (timer_delete(timer) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 45;
+    }
+    if (timer_delete(timer) >= 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 46;
+    }
+    timer_spec = {};
+    timer_spec.it_value.tv_nsec = -1;
+    if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 47;
+    }
+    errno = 0;
+    if (timer_settime(timer, 0, &timer_spec, nullptr) != -1 || errno != EINVAL) {
+        (void)timer_delete(timer);
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 48;
+    }
+    if (timer_delete(timer) != 0) {
+        sigaction(SIGUSR1, &old_action, nullptr);
+        return 49;
+    }
+    if (sigaction(SIGUSR1, &old_action, nullptr) != 0) {
+        return 50;
+    }
+    return 0;
+}
+
 int32_t time_namespace_grandchild(const char* expected_time, int64_t base_real, int64_t base_mono, int64_t base_boot) {
     char current[64]{};
     char children[64]{};
@@ -19317,6 +19687,28 @@ int32_t time_namespace_child() {
         return 29;
     }
     close(child_fd);
+    int64_t nanosleep_start = 0;
+    if (!read_clock_ns(CLOCK_MONOTONIC, nanosleep_start)) {
+        return 30;
+    }
+    struct timespec absolute_sleep{};
+    absolute_sleep.tv_sec = nanosleep_start / MINIOS_LAB_FS_TIME_NS_PER_SECOND;
+    absolute_sleep.tv_nsec =
+        static_cast<long>((nanosleep_start % MINIOS_LAB_FS_TIME_NS_PER_SECOND) + MINIOS_LAB_FS_TIMER_SHORT_NS);
+    if (absolute_sleep.tv_nsec >= 1000000000L) {
+        absolute_sleep.tv_sec += 1;
+        absolute_sleep.tv_nsec -= 1000000000L;
+    }
+    if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &absolute_sleep, nullptr) != 0) {
+        return 31;
+    }
+    if (!lab_timer_elapsed_ok(CLOCK_MONOTONIC, nanosleep_start)) {
+        return 32;
+    }
+    const auto timerfd_result = lab_timerfd_absolute_check(CLOCK_MONOTONIC);
+    if (timerfd_result) {
+        return 40 + timerfd_result;
+    }
     return 0;
 }
 
@@ -23322,6 +23714,12 @@ int32_t userns() {
         const auto net_ns_result = run_net_namespace_setns();
         if (net_ns_result) {
             result = 1400 + net_ns_result;
+        }
+    }
+    if (!result) {
+        const auto timer_result = run_timer_checks();
+        if (timer_result) {
+            result = 2300 + timer_result;
         }
     }
     if (!result) {

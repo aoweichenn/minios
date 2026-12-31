@@ -125,6 +125,7 @@ CXX_SRCS := \
 	kernel/src/proc/linux_lock.cpp \
 	kernel/src/proc/linux_signal.cpp \
 	kernel/src/proc/linux_threads.cpp \
+	kernel/src/proc/linux_timer.cpp \
 	kernel/src/proc/elf.cpp \
 	kernel/src/proc/container_demo.cpp \
 	kernel/src/proc/container.cpp \

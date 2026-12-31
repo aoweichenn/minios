@@ -266,6 +266,7 @@ void finish_exec();
 [[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
 // 以完整 128 字节 siginfo_t 载荷投递信号，供 pidfd_send_signal 等接口使用。
 [[nodiscard]] i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info);
+[[nodiscard]] bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info);
 // 向当前线程投递带自定义 siginfo 载荷的同步信号（如 seccomp SIGSYS），不覆盖调用者动作。
 [[nodiscard]] bool queue_synchronous_signal(Task& target, u32 number, i32 code, i32 error, u64 payload0, u64 payload1);
 // 同步等待只消费选中信号，不改变处理器或屏蔽字。未命中时不修改 out。

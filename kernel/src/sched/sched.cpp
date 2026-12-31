@@ -19,6 +19,7 @@
 #include <proc/container.hpp>
 #include <proc/detail/linux_ipc.hpp>
 #include <proc/detail/linux_lock.hpp>
+#include <proc/detail/linux_timer.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/seccomp.hpp>
 #include <proc/syscall.hpp>
@@ -1889,6 +1890,7 @@ namespace {
         if (members == 1) {
             proc::linux_abi::detail::release_process_locks(self->process);
             proc::linux_abi::detail::release_process_sysvipc(self->process);
+            proc::linux_abi::detail::release_process_timers(self->process);
             delete leader.fd_table;
             leader.fd_table = nullptr;
         }
@@ -2089,6 +2091,8 @@ void on_timer_tick() {
             cur = next;
         }
     }
+
+    proc::linux_abi::detail::timer_tick();
 
     // 2. Account vruntime & trigger preemption if slice expired
     arch::PerCpu& pcpu = arch::current_cpu();

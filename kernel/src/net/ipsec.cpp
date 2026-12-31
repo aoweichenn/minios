@@ -40,6 +40,9 @@ constexpr u32 MINIOS_NET_IPSEC_BYTE_MASK = 0xff;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_AH = 51;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_ESP = 50;
 constexpr u8 MINIOS_NET_IPSEC_SEQUENCE_INITIAL = 1;
+constexpr u8 MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS = 64;
+constexpr u32 MINIOS_NET_IPSEC_REPLAY_ZERO_SEQUENCE = 0;
+constexpr u64 MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT = 0x1ULL;
 constexpr u8 MINIOS_NET_IPSEC_AH_LENGTH_OFFSET = 2;
 constexpr u8 MINIOS_NET_IPSEC_AH_LENGTH_WORD = 4;
 constexpr u32 MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET = 24;
@@ -67,6 +70,8 @@ struct IpsecSaEntry {
     u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
     u8 crypt_key_length = 0;
     u32 next_sequence = MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
+    u32 replay_max_sequence = 0;
+    u64 replay_bitmap = 0;
 };
 
 struct ConfigToken {
@@ -80,6 +85,8 @@ lib::Atomic<u64> g_ipsec_ah_ok{0};
 lib::Atomic<u64> g_ipsec_ah_bad{0};
 lib::Atomic<u64> g_ipsec_esp_ok{0};
 lib::Atomic<u64> g_ipsec_esp_bad{0};
+lib::Atomic<u64> g_ipsec_ah_replay{0};
+lib::Atomic<u64> g_ipsec_esp_replay{0};
 
 u32 read_be32(const u8* data) {
     return (static_cast<u32>(data[0]) << 24) | (static_cast<u32>(data[1]) << 16) | (static_cast<u32>(data[2]) << 8) |
@@ -270,6 +277,47 @@ bool lookup_locked(u8 protocol, const u8* destination, u32 spi, IpsecSaEntry& ou
     return true;
 }
 
+bool lookup_index_locked(u8 protocol, const u8* destination, u32 spi, usize& index) {
+    index = find_matching_locked(protocol, destination, spi, 0);
+    return index != MINIOS_NET_IPSEC_MAX_SA_ENTRIES;
+}
+
+bool accept_replay_locked(u8 protocol, const u8* destination, u32 spi, u32 sequence) {
+    usize index = 0;
+    if (!lookup_index_locked(protocol, destination, spi, index)) {
+        return false;
+    }
+    auto& entry = g_ipsec_entries[index];
+    if (sequence == MINIOS_NET_IPSEC_REPLAY_ZERO_SEQUENCE) {
+        return false;
+    }
+    if (entry.replay_max_sequence == 0) {
+        entry.replay_max_sequence = sequence;
+        entry.replay_bitmap = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
+        return true;
+    }
+    if (sequence > entry.replay_max_sequence) {
+        const auto shift = sequence - entry.replay_max_sequence;
+        if (shift >= MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS) {
+            entry.replay_bitmap = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
+        } else {
+            entry.replay_bitmap = (entry.replay_bitmap << shift) | MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
+        }
+        entry.replay_max_sequence = sequence;
+        return true;
+    }
+    const auto age = entry.replay_max_sequence - sequence;
+    if (age >= MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS) {
+        return false;
+    }
+    const auto mask = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT << age;
+    if ((entry.replay_bitmap & mask) != 0) {
+        return false;
+    }
+    entry.replay_bitmap |= mask;
+    return true;
+}
+
 bool lookup_outbound_locked(const u8* destination, IpsecSaEntry& out, u32& sequence) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
         auto& entry = g_ipsec_entries[i];
@@ -422,6 +470,19 @@ void record_result(bool ah, bool ok) {
     }
 }
 
+void record_replay(bool ah) {
+    if (ah) {
+        (void)g_ipsec_ah_replay.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        return;
+    }
+    (void)g_ipsec_esp_replay.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+bool replay_accept(u8 protocol, const u8* destination, u32 spi, u32 sequence) {
+    sync::IrqLockGuard guard(g_ipsec_lock);
+    return accept_replay_locked(protocol, destination, spi, sequence);
+}
+
 void generate_iv(u8 iv[MINIOS_NET_IPSEC_ESP_IV_BYTES], u32 spi, u32 sequence) {
     u64 seed =
         arch::timer::ticks() ^ static_cast<u64>(spi) ^ (static_cast<u64>(sequence) << 32) ^ reinterpret_cast<u64>(iv);
@@ -508,11 +569,14 @@ usize ipsec_format_status(char* out, usize capacity) {
         used += static_cast<usize>(written);
     }
     const auto written =
-        lib::ksnprintf(out + used, capacity - used, "stats ah_ok %lu ah_bad %lu esp_ok %lu esp_bad %lu\n",
+        lib::ksnprintf(out + used, capacity - used,
+                       "stats ah_ok %lu ah_bad %lu esp_ok %lu esp_bad %lu ah_replay %lu esp_replay %lu\n",
                        g_ipsec_ah_ok.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER),
                        g_ipsec_ah_bad.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER),
                        g_ipsec_esp_ok.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER),
-                       g_ipsec_esp_bad.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
+                       g_ipsec_esp_bad.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER),
+                       g_ipsec_ah_replay.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER),
+                       g_ipsec_esp_replay.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER));
     if (written > 0 && static_cast<usize>(written) < capacity - used) {
         used += static_cast<usize>(written);
     }
@@ -665,6 +729,7 @@ bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header) {
         return false;
     }
     const auto spi = read_be32(ah + MINIOS_NET_IPSEC_AH_SPI_OFFSET);
+    const auto sequence = read_be32(ah + MINIOS_NET_IPSEC_AH_SEQUENCE_OFFSET);
     IpsecSaEntry sa{};
     bool found = false;
     {
@@ -700,6 +765,10 @@ bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header) {
         record_result(true, false);
         return false;
     }
+    if (!replay_accept(sa.protocol, ipv6_header + MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET, sa.spi, sequence)) {
+        record_replay(true);
+        return false;
+    }
     skb->pull(ah_length);
     next_header = following;
     record_result(true, true);
@@ -718,6 +787,7 @@ bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header) {
         return false;
     }
     const auto spi = read_be32(esp + MINIOS_NET_IPSEC_ESP_SPI_OFFSET);
+    const auto sequence = read_be32(esp + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET);
     IpsecSaEntry sa{};
     bool found = false;
     {
@@ -759,6 +829,10 @@ bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header) {
         return false;
     }
     const auto payload_length = cipher_length - padding - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
+    if (!replay_accept(sa.protocol, skb->dst_ip6, sa.spi, sequence)) {
+        record_replay(false);
+        return false;
+    }
     memmove(skb->data, ciphertext, payload_length);
     skb->tail = skb->data + payload_length;
     next_header = inner_protocol;

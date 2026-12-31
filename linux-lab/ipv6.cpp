@@ -34,7 +34,10 @@ constexpr char MINIOS_LAB_IPV6_IPSEC_AH_PAYLOAD[] = "ipsec-ah-echo";
 constexpr char MINIOS_LAB_IPV6_IPSEC_BAD_AH_PAYLOAD[] = "ipsec-bad-ah";
 constexpr char MINIOS_LAB_IPV6_IPSEC_ESP_PAYLOAD[] = "ipsec-esp-echo";
 constexpr char MINIOS_LAB_IPV6_IPSEC_BAD_ESP_PAYLOAD[] = "ipsec-bad-esp";
+constexpr char MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD[] = "ipsec-replay-ah";
+constexpr char MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD[] = "ipsec-replay-esp";
 constexpr size_t MINIOS_LAB_IPV6_IPSEC_STATE_BYTES = 1024;
+constexpr int32_t MINIOS_LAB_IPV6_REPLAY_DROP_MS = 200;
 
 bool running_minios() {
     const auto fd = open("/proc/version", O_RDONLY);
@@ -517,6 +520,31 @@ int32_t extensions() {
         close(fd);
         return 11;
     }
+    if (sendto(fd, MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD, strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD), 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD))) {
+        close(fd);
+        return 11;
+    }
+    received = 0;
+    if (!wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 11;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_REPLAY_AH_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 11;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 11;
+    }
+    if (!ipsec_state_contains("ah_replay 1")) {
+        close(fd);
+        return 11;
+    }
     if (!write_ipsec_state(MINIOS_LAB_IPV6_IPSEC_ESP_CONFIG)) {
         close(fd);
         return 12;
@@ -556,6 +584,31 @@ int32_t extensions() {
         return 14;
     }
     if (!ipsec_state_contains("esp_bad 2")) {
+        close(fd);
+        return 14;
+    }
+    if (sendto(fd, MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD, strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD), 0,
+               reinterpret_cast<sockaddr*>(&echo),
+               sizeof(echo)) != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD))) {
+        close(fd);
+        return 14;
+    }
+    received = 0;
+    if (!wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_EXT_WAIT_MS, received)) {
+        close(fd);
+        return 14;
+    }
+    if (received != static_cast<ssize_t>(strlen(MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD)) ||
+        memcmp(reply, MINIOS_LAB_IPV6_IPSEC_REPLAY_ESP_PAYLOAD, static_cast<size_t>(received)) != 0) {
+        close(fd);
+        return 14;
+    }
+    received = 0;
+    if (wait_receive(fd, reply, sizeof(reply), MINIOS_LAB_IPV6_REPLAY_DROP_MS, received)) {
+        close(fd);
+        return 14;
+    }
+    if (!ipsec_state_contains("esp_replay 1")) {
         close(fd);
         return 14;
     }

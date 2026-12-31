@@ -57,11 +57,14 @@ MINIOS_IPV6_PEER_IPSEC_AH_ECHO_PAYLOAD = b"ipsec-ah-echo"
 MINIOS_IPV6_PEER_IPSEC_ESP_ECHO_PAYLOAD = b"ipsec-esp-echo"
 MINIOS_IPV6_PEER_IPSEC_BAD_AH_PAYLOAD = b"ipsec-bad-ah"
 MINIOS_IPV6_PEER_IPSEC_BAD_ESP_PAYLOAD = b"ipsec-bad-esp"
+MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD = b"ipsec-replay-ah"
+MINIOS_IPV6_PEER_IPSEC_REPLAY_ESP_PAYLOAD = b"ipsec-replay-esp"
 MINIOS_IPV6_PEER_IPSEC_AH_NEXT_HEADER = 51
 MINIOS_IPV6_PEER_IPSEC_ESP_NEXT_HEADER = 50
 MINIOS_IPV6_PEER_IPSEC_ESP_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
 MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE = 1
 MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE = 1
+MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX = 0xFFFFFFFF
 
 
 def checksum(data):
@@ -273,6 +276,8 @@ class Peer:
         self.mld_v2_after_v1 = False
         self.mld_source_join_seen = False
         self.mld_source_block_seen = False
+        self.ipsec_ah_sequence = MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE
+        self.ipsec_esp_sequence = MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -720,6 +725,10 @@ class Peer:
                 self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, False)
             elif payload == MINIOS_IPV6_PEER_IPSEC_BAD_ESP_PAYLOAD:
                 self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, True)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_REPLAY_AH_PAYLOAD:
+                self._send_udp6_ipsec_ah(dst, src, dport, sport, payload, src_mac, addr, False, True)
+            elif payload == MINIOS_IPV6_PEER_IPSEC_REPLAY_ESP_PAYLOAD:
+                self._send_udp6_ipsec_esp(dst, src, dport, sport, payload, src_mac, addr, False, True)
             else:
                 self._send_udp6(dst, src, dport, sport, payload, src_mac, addr,
                                 extensions=payload == MINIOS_IPV6_PEER_EXT_ECHO_PAYLOAD)
@@ -756,12 +765,13 @@ class Peer:
         esp = struct.pack("!II", 0x11223344, 1) + payload
         self._ipv6_send(src, dst, 50, esp, dst_mac, addr, 64)
 
-    def _send_udp6_ipsec_ah(self, src, dst, sport, dport, payload, dst_mac, addr, corrupt):
+    def _send_udp6_ipsec_ah(self, src, dst, sport, dport, payload, dst_mac, addr, corrupt, duplicate=False):
         udp = self._udp6_datagram(src, dst, sport, dport, payload)
         icv_len = MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES
         ah_length = 12 + icv_len
-        ah = bytearray(struct.pack("!BBHII", 17, ah_length // 4 - 2, 0, MINIOS_IPV6_PEER_IPSEC_AH_SPI,
-                                   MINIOS_IPV6_PEER_IPSEC_AH_SEQUENCE))
+        sequence = self.ipsec_ah_sequence
+        self.ipsec_ah_sequence = sequence + 1 if sequence < MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX else 1
+        ah = bytearray(struct.pack("!BBHII", 17, ah_length // 4 - 2, 0, MINIOS_IPV6_PEER_IPSEC_AH_SPI, sequence))
         ah.extend(b"\0" * icv_len)
         header = struct.pack("!IHBB", 0x60000000, ah_length + len(udp), 51, 64) + src + dst
         icv = ipv6_ah_icv(header, bytes(ah), udp, MINIOS_IPV6_PEER_IPSEC_AH_KEY)
@@ -769,19 +779,25 @@ class Peer:
         if corrupt:
             ah[-1] ^= 0x5A
         self._ipv6_send(src, dst, 51, bytes(ah) + udp, dst_mac, addr, 64)
+        if duplicate:
+            self._ipv6_send(src, dst, 51, bytes(ah) + udp, dst_mac, addr, 64)
 
-    def _send_udp6_ipsec_esp(self, src, dst, sport, dport, payload, dst_mac, addr, corrupt):
+    def _send_udp6_ipsec_esp(self, src, dst, sport, dport, payload, dst_mac, addr, corrupt, duplicate=False):
         udp = self._udp6_datagram(src, dst, sport, dport, payload)
         unpadded = len(udp) + 2
         padding = (16 - (unpadded % 16)) % 16
         plaintext = udp + b"\0" * padding + bytes((padding, 17))
         iv = MINIOS_IPV6_PEER_IPSEC_ESP_IV
         ciphertext = aes128_cbc_encrypt(MINIOS_IPV6_PEER_IPSEC_ESP_CRYPT_KEY, iv, plaintext)
-        esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, MINIOS_IPV6_PEER_IPSEC_ESP_SEQUENCE) + iv + ciphertext
+        sequence = self.ipsec_esp_sequence
+        self.ipsec_esp_sequence = sequence + 1 if sequence < MINIOS_IPV6_PEER_IPSEC_SEQUENCE_MAX else 1
+        esp = struct.pack("!II", MINIOS_IPV6_PEER_IPSEC_ESP_SPI, sequence) + iv + ciphertext
         icv = ipv6_hmac_sha256(MINIOS_IPV6_PEER_IPSEC_ESP_AUTH_KEY, esp)[:MINIOS_IPV6_PEER_IPSEC_AUTH_BYTES]
         if corrupt:
             icv = icv[:-1] + bytes((icv[-1] ^ 0x5A,))
         self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)
+        if duplicate:
+            self._ipv6_send(src, dst, 50, esp + icv, dst_mac, addr, 64)
 
     def _send_udp6_fragmented(self, src, dst, sport, dport, payload, dst_mac, addr):
         udp = struct.pack("!HHHH", sport, dport, len(payload) + 8, 0) + payload

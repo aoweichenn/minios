@@ -951,7 +951,8 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->fd_table = proc::linux_abi::standard_files();
         task->process = new Process();
         task->signals = new ThreadSignals();
-        const auto context = task->signals && task->process && task->process->fs && task->process->handlers;
+        const auto context =
+            task->signals && task->process && task->process->fs && task->process->handlers && task->process->io;
         if (!task->fd_table || !context) {
             delete task->signals;
             delete task->process;
@@ -1099,6 +1100,12 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
                 delete child;
                 return nullptr;
             }
+            if (!child->process->io) {
+                fs::fd_table_put(child->fd_table);
+                mm::mm_put(child->mm);
+                delete child;
+                return nullptr;
+            }
         }
     }
     child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
@@ -1236,6 +1243,11 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 child->oom_score_adj = current()->oom_score_adj;
                 process.environ_len = parent->environ_len;
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
+                if (options.share_io) {
+                    get_io_context(parent->io);
+                    put_io_context(process.io);
+                    process.io = parent->io;
+                }
                 if (options.share_sighand) {
                     get_signal_handlers(parent->handlers);
                     put_signal_handlers(process.handlers);

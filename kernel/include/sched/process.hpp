@@ -125,6 +125,12 @@ struct FsContext {
 void get_fs_context(FsContext* fs);
 void put_fs_context(FsContext* fs);
 
+struct IoContext {
+    lib::Atomic<u32> refs{1};
+};
+void get_io_context(IoContext* io);
+void put_io_context(IoContext* io);
+
 struct SignalAction {
     vaddr_t handler = 0;
     u64 flags = 0;
@@ -163,6 +169,7 @@ struct Process {
 
     FsContext* fs = nullptr;
     SignalHandlers* handlers = nullptr;
+    IoContext* io = nullptr;
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。
     lib::ListHead job_link;

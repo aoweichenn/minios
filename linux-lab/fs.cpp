@@ -12834,6 +12834,7 @@ constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FS = 0x00000200UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_FILES = 0x00000400UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SIGHAND = 0x00000800UL;
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CLONE3_CLONE_CLEAR_SIGHAND = 1ULL << 32;
+constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE_IO = 0x80000000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_THREAD = 0x00010000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SYSVSEM = 0x00040000UL;
 constexpr unsigned long MINIOS_LAB_FS_USERNS_CLONE3_CLONE_SETTLS = 0x00080000UL;
@@ -19419,6 +19420,36 @@ int32_t run_clone_sighand_checks() {
     const auto cleared = run_clone_clear_sighand_case();
     if (cleared) {
         return 500 + cleared;
+    }
+    const long legacy_io = syscall(SYS_clone, static_cast<long>(SIGCHLD | MINIOS_LAB_FS_USERNS_CLONE_IO), 0, 0, 0, 0);
+    if (legacy_io < 0) {
+        return 601;
+    }
+    if (!legacy_io) {
+        _exit(0);
+    }
+    int32_t io_status = 0;
+    if (waitpid(static_cast<pid_t>(legacy_io), &io_status, 0) != static_cast<pid_t>(legacy_io)) {
+        return 602;
+    }
+    if (!WIFEXITED(io_status) || WEXITSTATUS(io_status) != 0) {
+        return 603;
+    }
+    LabCloneArgs io_args{};
+    io_args.flags = MINIOS_LAB_FS_USERNS_CLONE_IO;
+    io_args.exit_signal = SIGCHLD;
+    const long cloned_io = syscall(SYS_clone3, &io_args, sizeof(io_args));
+    if (cloned_io < 0) {
+        return 604;
+    }
+    if (!cloned_io) {
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(cloned_io), &io_status, 0) != static_cast<pid_t>(cloned_io)) {
+        return 605;
+    }
+    if (!WIFEXITED(io_status) || WEXITSTATUS(io_status) != 0) {
+        return 606;
     }
     return 0;
 }

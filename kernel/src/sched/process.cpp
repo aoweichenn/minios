@@ -10,15 +10,33 @@
 #include <sched/sched.hpp>
 
 namespace sched {
-Process::Process() : fs(new FsContext()), handlers(new SignalHandlers()) {
+Process::Process() : fs(new FsContext()), handlers(new SignalHandlers()), io(new IoContext()) {
     this->changes.init("process");
 }
 
 Process::~Process() {
+    put_io_context(this->io);
+    this->io = nullptr;
     put_signal_handlers(this->handlers);
     this->handlers = nullptr;
     put_fs_context(this->fs);
     this->fs = nullptr;
+}
+
+void get_io_context(IoContext* io) {
+    if (io) {
+        io->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
+void put_io_context(IoContext* io) {
+    if (!io) {
+        return;
+    }
+    const auto previous = io->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (previous == 1) {
+        delete io;
+    }
 }
 
 void get_signal_handlers(SignalHandlers* handlers) {

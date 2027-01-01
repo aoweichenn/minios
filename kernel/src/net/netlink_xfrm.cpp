@@ -152,7 +152,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_AUTH_TRUNC_MIN_BITS = 96;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AUTH_TRUNC_MAX_BITS = 512;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_AUTH_TRUNC_STEP_BITS = 32;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_CRYPT_KEY_MIN_BITS = 128;
-constexpr u16 MINIOS_NET_NETLINK_XFRM_CRYPT_KEY_MAX_BITS = 256;
+constexpr usize MINIOS_NET_NETLINK_XFRM_CRYPT_KEY_MAX_BITS = MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES * __CHAR_BIT__;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_REPLAY_WINDOW_MAX = 64;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_PORT_ID_BASE = 0x100000;
 constexpr u32 MINIOS_NET_NETLINK_XFRM_SPI_DEFAULT_MIN = 0x00000100U;
@@ -170,6 +170,7 @@ constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_SHA256_NAME[] = "hmac(sha256)";
 constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_SHA384_NAME[] = "hmac(sha384)";
 constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_SHA512_NAME[] = "hmac(sha512)";
 constexpr char MINIOS_NET_NETLINK_XFRM_CRYPT_NAME[] = "cbc(aes)";
+constexpr char MINIOS_NET_NETLINK_XFRM_CTR_NAME[] = "rfc3686(ctr(aes))";
 
 const char* auth_algorithm_name(u8 algorithm);
 
@@ -971,7 +972,10 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u16 flags, u
     }
     if (state.crypt_key_length) {
         XfrmAlgoHeader crypt{};
-        memcpy(crypt.name, MINIOS_NET_NETLINK_XFRM_CRYPT_NAME, strlen(MINIOS_NET_NETLINK_XFRM_CRYPT_NAME));
+        const auto* const name = state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
+                                     ? MINIOS_NET_NETLINK_XFRM_CTR_NAME
+                                     : MINIOS_NET_NETLINK_XFRM_CRYPT_NAME;
+        memcpy(crypt.name, name, strlen(name));
         crypt.key_length_bits = static_cast<u32>(state.crypt_key_length) * MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE;
         u8 payload[MINIOS_NET_NETLINK_XFRM_ALGO_HEADER_BYTES + MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
         memcpy(payload, &crypt, sizeof(crypt));
@@ -1923,13 +1927,15 @@ bool parse_auth_attr(const u8* payload, usize length, bool truncated, u8 auth_ke
 }
 
 bool parse_crypt_attr(const u8* payload, usize length, u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES],
-                      u8& crypt_key_length) {
+                      u8& crypt_key_length, IpsecCipher& cipher) {
     if (length < sizeof(XfrmAlgoHeader)) {
         return false;
     }
     XfrmAlgoHeader header{};
     memcpy(&header, payload, sizeof(header));
-    if (!name_equals(header.name, sizeof(header.name), MINIOS_NET_NETLINK_XFRM_CRYPT_NAME)) {
+    if (name_equals(header.name, sizeof(header.name), MINIOS_NET_NETLINK_XFRM_CTR_NAME)) {
+        cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR;
+    } else if (!name_equals(header.name, sizeof(header.name), MINIOS_NET_NETLINK_XFRM_CRYPT_NAME)) {
         return false;
     }
     if (header.key_length_bits < MINIOS_NET_NETLINK_XFRM_CRYPT_KEY_MIN_BITS ||
@@ -1994,6 +2000,7 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     u8 auth_trunc_length = 0;
     u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
     u8 crypt_key_length = 0;
+    auto cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC;
     auto replay_threshold = MINIOS_NET_IPSEC_DEFAULT_REPLAY_THRESHOLD;
     auto event_timer_threshold = MINIOS_NET_IPSEC_DEFAULT_EVENT_TIMER_THRESHOLD_SECONDS;
     u32 extra_flags = 0;
@@ -2050,8 +2057,11 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
             if (crypt_present) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
-            if (!parse_crypt_attr(attribute_payload, attribute_payload_length, crypt_key, crypt_key_length)) {
+            if (!parse_crypt_attr(attribute_payload, attribute_payload_length, crypt_key, crypt_key_length, cipher)) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPROTONOSUPPORT));
+            }
+            if (!ipsec_valid_crypt_key(cipher, crypt_key_length)) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
             crypt_present = true;
         } else if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_REPLAY_ESN_VAL) {
@@ -2207,6 +2217,7 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
     state.auth_trunc_length = auth_trunc_length;
     memcpy(state.crypt_key, crypt_key, sizeof(state.crypt_key));
     state.crypt_key_length = crypt_key_length;
+    state.cipher = cipher;
     state.auth_algorithm = auth_algorithm;
     state.mode = info.mode == MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL ? MINIOS_NET_IPSEC_MODE_TUNNEL
                                                                        : MINIOS_NET_IPSEC_MODE_TRANSPORT;

@@ -1,3 +1,4 @@
+#include <drivers/random.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
@@ -266,6 +267,86 @@ void check_forward_tunnel() {
     ipsec_set_default_policy(false, false, false);
     KASSERT(ipsec_delete_state(state.family, state.protocol, state.destination, state.spi), "remove transit AH state");
 }
+void check_ctr_esp() {
+    constexpr char MINIOS_TEST_FORWARD_CTR_COMMAND[] =
+        "add esp 20010db8000200000000000000000001 00123456 00112233445566778899aabbccddeeff "
+        "7691be035e5020a8ac6e618529f9a0dc00e0017b 128 ctr";
+    constexpr u32 MINIOS_TEST_FORWARD_CTR_SPI = 0x123456;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_IV_BYTES = 8;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_HEADER_BYTES = 8;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_ICV_BYTES = 16;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_TRAILER_BYTES = 2;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_OVERHEAD =
+        MINIOS_TEST_FORWARD_CTR_HEADER_BYTES + MINIOS_TEST_FORWARD_CTR_IV_BYTES + MINIOS_TEST_FORWARD_CTR_ICV_BYTES +
+        MINIOS_TEST_FORWARD_CTR_TRAILER_BYTES;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_PAYLOAD_BYTES = 19;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_PADDING_BYTES = 3;
+    constexpr usize MINIOS_TEST_FORWARD_CTR_WIRE_BYTES = MINIOS_TEST_FORWARD_CTR_OVERHEAD +
+                                                         MINIOS_TEST_FORWARD_CTR_PAYLOAD_BYTES +
+                                                         MINIOS_TEST_FORWARD_CTR_PADDING_BYTES;
+    const auto install = [&] {
+        return !ipsec_apply_config_text(MINIOS_TEST_FORWARD_CTR_COMMAND, sizeof(MINIOS_TEST_FORWARD_CTR_COMMAND) - 1);
+    };
+    const auto remove = [&] {
+        return ipsec_delete_state(MINIOS_NET_IPSEC_FAMILY_IPV6, MINIOS_NET_IPSEC_PROTOCOL_ESP,
+                                  MINIOS_TEST_FORWARD_IPV6_DESTINATION, MINIOS_TEST_FORWARD_CTR_SPI);
+    };
+    KASSERT(install(), "install RFC 3686 SA");
+    Packet packet(SkBuff::alloc(0));
+    KASSERT(packet, "allocate AES-CTR packet");
+    u16 mtu = 0;
+    make_datagram(*packet, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_NET_FORWARD_MTU_BYTES - sizeof(Ipv6Hdr));
+    KASSERT(forward_ipv6(*packet, true, mtu) == MINIOS_NET_FORWARD_ACTION_TOO_BIG, "CTR MTU rejection");
+    KASSERT(mtu + MINIOS_TEST_FORWARD_CTR_OVERHEAD == MINIOS_NET_FORWARD_MTU_BYTES, "CTR effective MTU");
+    // Repeat the first sequence number on each installation, so an IV
+    // derived solely from the SA sequence would fail the comparison.
+    KASSERT(remove() && install(), "restart CTR state after MTU probe");
+    make_datagram(*packet, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_TEST_FORWARD_CTR_PAYLOAD_BYTES);
+    u8 probe = 0;
+    if (!drivers::random::fill(&probe, 1)) {
+        KASSERT(forward_ipv6(*packet, true, mtu) == MINIOS_NET_FORWARD_ACTION_DROP, "unseeded CTR egress");
+        KASSERT(remove(), "remove unseeded CTR state");
+        return;
+    }
+    u8 original[MINIOS_TEST_FORWARD_CTR_PAYLOAD_BYTES]{};
+    memcpy(original, packet->data + sizeof(Ipv6Hdr), sizeof(original));
+    KASSERT(forward_ipv6(*packet, true, mtu) == MINIOS_NET_FORWARD_ACTION_SEND, "CTR egress");
+    packet->pull(sizeof(Ipv6Hdr));
+    KASSERT(packet->len() == MINIOS_TEST_FORWARD_CTR_WIRE_BYTES, "CTR wire length");
+    memcpy(packet->dst_ip6, MINIOS_TEST_FORWARD_IPV6_DESTINATION, sizeof(packet->dst_ip6));
+    u8 wire[MINIOS_TEST_FORWARD_CTR_WIRE_BYTES]{};
+    memcpy(wire, packet->data, sizeof(wire));
+    auto* borrowed = packet.get();
+    auto next = MINIOS_NET_IPSEC_PROTOCOL_ESP;
+    packet->data[MINIOS_TEST_FORWARD_CTR_HEADER_BYTES] ^= 1;
+    KASSERT(!ipsec_inbound_esp(borrowed, next), "CTR accepted a modified IV");
+    packet->data[MINIOS_TEST_FORWARD_CTR_HEADER_BYTES] ^= 1;
+    KASSERT(!memcmp(packet->data, wire, sizeof(wire)), "CTR decrypted before authentication");
+    KASSERT(ipsec_inbound_esp(borrowed, next), "CTR authentication and decryption");
+    KASSERT(next == MINIOS_TEST_FORWARD_UDP_PROTOCOL && packet->len() == sizeof(original), "CTR trailer");
+    KASSERT(!memcmp(packet->data, original, sizeof(original)), "CTR payload changed");
+    memcpy(packet->data, wire, sizeof(wire));
+    packet->tail = packet->data + sizeof(wire);
+    next = MINIOS_NET_IPSEC_PROTOCOL_ESP;
+    KASSERT(!ipsec_inbound_esp(borrowed, next), "CTR accepted a replay");
+    KASSERT(remove() && install(), "replace CTR state");
+    packet->ipsec_layer_count = 0;
+    make_datagram(*packet, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_TEST_FORWARD_CTR_PAYLOAD_BYTES);
+    KASSERT(forward_ipv6(*packet, true, mtu) == MINIOS_NET_FORWARD_ACTION_SEND, "CTR egress after replacement");
+    const auto* const iv = packet->data + sizeof(Ipv6Hdr) + MINIOS_TEST_FORWARD_CTR_HEADER_BYTES;
+    KASSERT(memcmp(iv, wire + MINIOS_TEST_FORWARD_CTR_HEADER_BYTES, MINIOS_TEST_FORWARD_CTR_IV_BYTES),
+            "CTR IV repeated after replacement");
+    IpsecAeUpdate update{};
+    update.mask = MINIOS_NET_IPSEC_AE_UPDATE_REPLAY;
+    update.replay_oseq = UINT32_MAX;
+    KASSERT(!ipsec_update_ae(MINIOS_NET_IPSEC_FAMILY_IPV6, MINIOS_NET_IPSEC_PROTOCOL_ESP,
+                             MINIOS_TEST_FORWARD_IPV6_DESTINATION, MINIOS_TEST_FORWARD_CTR_SPI, {}, update),
+            "set CTR sequence limit");
+    make_datagram(*packet, true);
+    KASSERT(forward_ipv6(*packet, true, mtu) == MINIOS_NET_FORWARD_ACTION_DROP, "CTR sequence wrapped");
+    KASSERT(remove(), "remove CTR state");
+}
+
 void group_policy(const IpsecStateSnapshot& sa, u8 direction, bool tunnel, bool replace, usize& slot) {
     constexpr u8 MINIOS_TEST_FORWARD_GROUP_HOST_BITS = 128;
     IpsecPolicySnapshot policy{};
@@ -377,6 +458,7 @@ void check_forwarding() {
     check_ipv6_router();
     check_forward_policy();
     check_forward_tunnel();
+    check_ctr_esp();
     lib::kprintf("[phase7] IPv4 and IPv6 forwarding with IPsec: PASS\n");
     check_group_router();
     lib::kprintf("[phase7] IPv6 multicast across an authenticated tunnel: PASS\n");

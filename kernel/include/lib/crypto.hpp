@@ -15,6 +15,8 @@ constexpr usize MINIOS_LIB_CRYPTO_AES128_KEY_BYTES = 16;
 constexpr usize MINIOS_LIB_CRYPTO_AES192_KEY_BYTES = 24;
 constexpr usize MINIOS_LIB_CRYPTO_AES256_KEY_BYTES = 32;
 constexpr usize MINIOS_LIB_CRYPTO_AES_MAX_KEY_BYTES = 32;
+constexpr usize MINIOS_LIB_CRYPTO_CTR_SALT_BYTES = 4;
+constexpr usize MINIOS_LIB_CRYPTO_CTR_IV_BYTES = 8;
 constexpr usize MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES = MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
 constexpr usize MINIOS_LIB_CRYPTO_AES128_ROUND_KEY_BYTES = 176;
 constexpr usize MINIOS_LIB_CRYPTO_AES_MAX_ROUND_KEY_BYTES = 240;
@@ -52,6 +54,12 @@ void aes_encrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LI
                        u8 output[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]);
 void aes_decrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
                        u8 output[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]);
+// RFC 3686 in-place transform, AES key followed by a 4-byte salt. Callers
+// must assign unique IVs under each key/salt and authenticate the packet.
+// Borrow distinct key, IV and data buffers; invalid lengths and counter
+// overflow leave data unchanged. Reentrant, O(length), no heap allocation.
+[[nodiscard]] bool aes_ctr_rfc3686(const u8* material, usize material_bytes,
+                                   const u8 iv[MINIOS_LIB_CRYPTO_CTR_IV_BYTES], u8* data, usize length);
 // 原地 CBC 变换，key_length 支持 16/24/32 字节，输入长度必须为 16 字节倍数；调用者保留原始 IV。
 [[nodiscard]] bool aes_cbc_encrypt(const u8* key, usize key_length, const u8 iv[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
                                    u8* data, usize length);

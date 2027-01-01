@@ -425,6 +425,49 @@ void aes_decrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LI
     (void)aes_crypt_block(key, key_length, input, output, true);
 }
 
+bool aes_ctr_rfc3686(const u8* material, usize material_bytes, const u8 iv[MINIOS_LIB_CRYPTO_CTR_IV_BYTES], u8* data,
+                     usize length) {
+    constexpr usize MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES = sizeof(u32);
+    constexpr u64 MINIOS_LIB_CRYPTO_CTR_MAX_BYTES = static_cast<u64>(UINT32_MAX) * MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
+    static_assert(MINIOS_LIB_CRYPTO_CTR_SALT_BYTES + MINIOS_LIB_CRYPTO_CTR_IV_BYTES +
+                      MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES ==
+                  MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
+    if (!material || !iv) {
+        return false;
+    }
+    if (!data || length > MINIOS_LIB_CRYPTO_CTR_MAX_BYTES) {
+        return false;
+    }
+    if (material_bytes < MINIOS_LIB_CRYPTO_CTR_SALT_BYTES) {
+        return false;
+    }
+    const auto key_bytes = material_bytes - MINIOS_LIB_CRYPTO_CTR_SALT_BYTES;
+    usize words = 0;
+    usize rounds = 0;
+    if (!aes_key_schedule_parameters(key_bytes, words, rounds)) {
+        return false;
+    }
+    u8 counter[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    memcpy(counter, material + key_bytes, MINIOS_LIB_CRYPTO_CTR_SALT_BYTES);
+    memcpy(counter + MINIOS_LIB_CRYPTO_CTR_SALT_BYTES, iv, MINIOS_LIB_CRYPTO_CTR_IV_BYTES);
+    u32 block = 0;
+    while (length) {
+        ++block;
+        for (usize byte = 0; byte < MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES; ++byte) {
+            counter[sizeof(counter) - 1 - byte] = static_cast<u8>(block >> (byte * __CHAR_BIT__));
+        }
+        u8 stream[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+        aes_encrypt_block(material, key_bytes, counter, stream);
+        const auto take = length < sizeof(stream) ? length : sizeof(stream);
+        for (usize i = 0; i < take; ++i) {
+            data[i] ^= stream[i];
+        }
+        data += take;
+        length -= take;
+    }
+    return true;
+}
+
 bool aes_cbc_encrypt(const u8* key, usize key_length, const u8 iv[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES], u8* data,
                      usize length) {
     usize key_words = 0;

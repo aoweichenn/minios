@@ -55,7 +55,14 @@ constexpr i64 MINIOS_NET_IPSEC_ERR_ENODATA = -61;
 constexpr i64 MINIOS_NET_IPSEC_ERR_EOPNOTSUPP = -95;
 constexpr usize MINIOS_NET_IPSEC_KEY_MAX_BYTES = 64;
 constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MIN_BYTES = 16;
-constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 32;
+constexpr usize MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES = 36;
+enum class IpsecCipher : u8 {
+    MINIOS_NET_IPSEC_CIPHER_AES_CBC,
+    MINIOS_NET_IPSEC_CIPHER_AES_CTR,
+};
+// Validate the entire encryption attribute, including RFC 3686's four-byte
+// salt. Shared by all control paths. Pure, constant time, no allocation.
+[[nodiscard]] bool ipsec_valid_crypt_key(IpsecCipher cipher, usize material_bytes);
 constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA256 = 0;
 constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA384 = 1;
 constexpr u8 MINIOS_NET_IPSEC_AUTH_ALG_HMAC_SHA512 = 2;
@@ -123,6 +130,7 @@ struct IpsecStateSnapshot {
     u8 auth_trunc_length = 0;
     u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
     u8 crypt_key_length = 0;
+    IpsecCipher cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC;
     u8 mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
     u8 tunnel_source[16]{};
     u8 tunnel_destination[16]{};

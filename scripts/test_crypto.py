@@ -1,4 +1,4 @@
-"""在宿主机上验证 SHA-384/512、HMAC 与 AES-128/192/256-CBC 已知答案。"""
+"""Host known-answer tests for SHA-384/512, HMAC, AES-CBC and RFC 3686 AES-CTR."""
 
 import hmac
 import unittest
@@ -87,6 +87,34 @@ void check_hmac(const u8* key, usize key_length, const char* input, const char* 
     assert(memcmp(actual_512, expected_512, sizeof(actual_512)) == 0);
 }
 
+void check_rfc3686(const char* material_hex, const char* iv_hex, const char* ciphertext_hex) {
+    constexpr usize MINIOS_TEST_CRYPTO_CTR_MESSAGE_BYTES = 36;
+    constexpr usize MINIOS_TEST_CRYPTO_CTR_MATERIAL_BYTES =
+        lib::MINIOS_LIB_CRYPTO_AES_MAX_KEY_BYTES + lib::MINIOS_LIB_CRYPTO_CTR_SALT_BYTES;
+    constexpr u64 MINIOS_TEST_CRYPTO_CTR_OVERFLOW_BYTES =
+        static_cast<u64>(UINT32_MAX) * lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES + 1;
+    u8 material[MINIOS_TEST_CRYPTO_CTR_MATERIAL_BYTES]{};
+    u8 iv[lib::MINIOS_LIB_CRYPTO_CTR_IV_BYTES]{};
+    u8 expected[MINIOS_TEST_CRYPTO_CTR_MESSAGE_BYTES]{};
+    u8 data[MINIOS_TEST_CRYPTO_CTR_MESSAGE_BYTES]{};
+    usize material_bytes = 0;
+    usize parsed = 0;
+    assert(parse_hex_bytes(material_hex, material, sizeof(material), material_bytes));
+    assert(parse_hex_bytes(iv_hex, iv, sizeof(iv), parsed) && parsed == sizeof(iv));
+    assert(parse_hex_bytes(ciphertext_hex, expected, sizeof(expected), parsed) && parsed == sizeof(data));
+    for (usize i = 0; i < sizeof(data); ++i) {
+        data[i] = static_cast<u8>(i);
+    }
+    assert(!lib::aes_ctr_rfc3686(material, material_bytes - 1, iv, data, sizeof(data)));
+    assert(!lib::aes_ctr_rfc3686(material, material_bytes, iv, data, MINIOS_TEST_CRYPTO_CTR_OVERFLOW_BYTES));
+    assert(lib::aes_ctr_rfc3686(material, material_bytes, iv, data, sizeof(data)));
+    assert(!memcmp(data, expected, sizeof(data)));
+    assert(lib::aes_ctr_rfc3686(material, material_bytes, iv, data, sizeof(data)));
+    for (usize i = 0; i < sizeof(data); ++i) {
+        assert(data[i] == i);
+    }
+}
+
 void check_aes_cbc(const char* key_hex, const char* plaintext_hex, const char* ciphertext_hex) {
     u8 key[lib::MINIOS_LIB_CRYPTO_AES_MAX_KEY_BYTES] = {};
     u8 plaintext[MINIOS_TEST_CRYPTO_CBC_BLOCKS * MINIOS_TEST_CRYPTO_AES_BLOCK_BYTES] = {};
@@ -116,6 +144,13 @@ void check_aes_cbc(const char* key_hex, const char* plaintext_hex, const char* c
 }  // namespace
 
 int main() {
+    // RFC 3686 section 6, test vectors 3, 6 and 9, including partial tails.
+    check_rfc3686("7691be035e5020a8ac6e618529f9a0dc00e0017b", "27777f3f4a1786f0",
+                  "c1cf48a89f2ffdd9cf4652e9efdb72d74540a42bde6d7836d59a5ceaaef3105325b2072f");
+    check_rfc3686("02bf391ee8ecb159b959617b0965279bf59b60a786d3e0fe0007bdfd", "5cbd60278dcc0912",
+                  "96893fc55e5c722f540b7dd1ddf7e758d288bc95c69165884536c811662f2188abee0935");
+    check_rfc3686("ff7a617ce69148e4f1726e2f43581de2aa62d9f805532edff1eed687fb54153d001cc5b7",
+                  "51a51d70a1c11148", "eb6c52821d0bbbf7ce7594462aca4faab407df866569fd07f48cc0b583d6071f1ec0e6b8");
     u8 key[20] = {};
     memset(key, 0x0b, sizeof(key));
     check_hash("abc",

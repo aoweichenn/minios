@@ -595,7 +595,32 @@ int32_t external() {
     return 0;
 }
 
+bool ipsec_runtime_stat(const char* name, decltype(UINT64_C(0))& value);
+
 int32_t extensions() {
+    // Boot-time forwarding self-tests also use the global SAD. Compare
+    // increments from this case's starting point on each MiniOS boot.
+    constexpr char MINIOS_LAB_IPV6_STATS_ESP_BAD[] = "esp_bad";
+    constexpr char MINIOS_LAB_IPV6_STATS_ESP_REPLAY[] = "esp_replay";
+    constexpr char MINIOS_LAB_IPV6_STATS_DROPS[] = "policy_drop";
+    constexpr auto MINIOS_LAB_IPV6_STATS_SECOND_EVENT = 2;
+    constexpr auto MINIOS_LAB_IPV6_STATS_THIRD_EVENT = 3;
+    auto esp_bad = UINT64_C(0);
+    auto esp_replay = UINT64_C(0);
+    auto drops = UINT64_C(0);
+    if (running_minios()) {
+        if (!ipsec_runtime_stat(MINIOS_LAB_IPV6_STATS_ESP_BAD, esp_bad) ||
+            !ipsec_runtime_stat(MINIOS_LAB_IPV6_STATS_ESP_REPLAY, esp_replay)) {
+            return 1;
+        }
+        if (!ipsec_runtime_stat(MINIOS_LAB_IPV6_STATS_DROPS, drops)) {
+            return 1;
+        }
+    }
+    const auto counter_is = [](const char* name, decltype(UINT64_C(0)) expected) {
+        auto value = UINT64_C(0);
+        return ipsec_runtime_stat(name, value) && value == expected;
+    };
     constexpr uint8_t MINIOS_LAB_IPV6_EXT_ECHO_ADDR[] = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34};
     constexpr uint16_t MINIOS_LAB_IPV6_EXT_ECHO_PORT = 5353;
     constexpr int32_t MINIOS_LAB_IPV6_EXT_WAIT_MS = 500;
@@ -761,7 +786,7 @@ int32_t extensions() {
         close(fd);
         return 14;
     }
-    if (!ipsec_state_contains("esp_bad 2")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_ESP_BAD, esp_bad + MINIOS_LAB_IPV6_STATS_SECOND_EVENT)) {
         close(fd);
         return 14;
     }
@@ -786,7 +811,7 @@ int32_t extensions() {
         close(fd);
         return 14;
     }
-    if (!ipsec_state_contains("esp_replay 1")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_ESP_REPLAY, esp_replay + 1)) {
         close(fd);
         return 14;
     }
@@ -814,7 +839,7 @@ int32_t extensions() {
         close(fd);
         return 17;
     }
-    if (!ipsec_state_contains("policy_drop 1")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_DROPS, drops + 1)) {
         close(fd);
         return 17;
     }
@@ -905,7 +930,7 @@ int32_t extensions() {
         close(fd);
         return 24;
     }
-    if (!ipsec_state_contains("policy_drop 2")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_DROPS, drops + MINIOS_LAB_IPV6_STATS_SECOND_EVENT)) {
         close(fd);
         return 24;
     }
@@ -936,7 +961,7 @@ int32_t extensions() {
         close(fd);
         return 26;
     }
-    if (!ipsec_state_contains("policy_drop 3")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_DROPS, drops + MINIOS_LAB_IPV6_STATS_THIRD_EVENT)) {
         close(fd);
         return 26;
     }
@@ -950,7 +975,7 @@ int32_t extensions() {
         close(fd);
         return 27;
     }
-    if (!ipsec_state_contains("policy_drop 3")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_DROPS, drops + MINIOS_LAB_IPV6_STATS_THIRD_EVENT)) {
         close(fd);
         return 27;
     }
@@ -1068,7 +1093,7 @@ int32_t extensions() {
         close(fd);
         return 39;
     }
-    if (!ipsec_state_contains("esp_replay 2")) {
+    if (!counter_is(MINIOS_LAB_IPV6_STATS_ESP_REPLAY, esp_replay + MINIOS_LAB_IPV6_STATS_SECOND_EVENT)) {
         close(fd);
         return 39;
     }
@@ -3623,8 +3648,6 @@ bool nl_check_aevent_message(const uint8_t* reply, size_t received, uint32_t exp
     return replay.seq == expected_replay_seq && replay.bitmap == expected_replay_bitmap;
 }
 
-bool ipsec_runtime_stat(const char* name, uint64_t& value);
-
 bool nl_build_ipv4_ah_tunnel_state(LabNetlinkMessage& message, uint16_t type, uint16_t flags, uint32_t sequence,
                                    uint32_t spi, const uint8_t* source, const uint8_t* destination, uint32_t reqid,
                                    bool full_selector, uint16_t sport, uint16_t dport, uint8_t sa_dir) {
@@ -4281,7 +4304,6 @@ int32_t netlink_xfrm_policy_lifetime_checks(int32_t fd) {
     return 0;
 }
 
-bool ipsec_runtime_stat(const char* name, uint64_t& value);
 int32_t netlink_xfrm_migrate_state_checks(int32_t fd) {
     const auto subscriber = socket(AF_NETLINK, MINIOS_LAB_IPV6_NL_SOCK_RAW, MINIOS_LAB_IPV6_NL_PROTOCOL);
     if (subscriber < 0) {
@@ -6381,7 +6403,12 @@ int32_t netlink_xfrm_attribute_checks(int32_t fd) {
     return 0;
 }
 
-int32_t netlink_algorithm_checks(int32_t fd) {
+constexpr uint_least8_t MINIOS_LAB_IPV6_ESP_CTR_MATERIAL[] = {
+    0xff, 0x7a, 0x61, 0x7c, 0xe6, 0x91, 0x48, 0xe4, 0xf1, 0x72, 0x6e, 0x2f, 0x43, 0x58, 0x1d, 0xe2, 0xaa, 0x62,
+    0xd9, 0xf8, 0x05, 0x53, 0x2e, 0xdf, 0xf1, 0xee, 0xd6, 0x87, 0xfb, 0x54, 0x15, 0x3d, 0x00, 0x1c, 0xc5, 0xb7,
+};
+
+int32_t netlink_algorithm_case(int32_t fd, bool ctr) {
     LabNetlinkMessage message{};
     const uint32_t state_flags = MINIOS_LAB_IPV6_NL_FLAG_REQUEST | MINIOS_LAB_IPV6_NL_FLAG_ACK |
                                  MINIOS_LAB_IPV6_NL_FLAG_CREATE | MINIOS_LAB_IPV6_NL_FLAG_EXCL;
@@ -6418,7 +6445,10 @@ int32_t netlink_algorithm_checks(int32_t fd) {
         LabXfrmAlgoHeader crypt{};
         strncpy(crypt.name, crypt_name, sizeof(crypt.name) - 1);
         crypt.key_length_bits = crypt_bits;
-        uint8_t crypt_payload[sizeof(crypt) + sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY)]{};
+        uint_least8_t crypt_payload[sizeof(crypt) + sizeof(MINIOS_LAB_IPV6_ESP_CTR_MATERIAL)]{};
+        if (crypt_length > sizeof(crypt_payload) - sizeof(crypt)) {
+            return false;
+        }
         memcpy(crypt_payload, &crypt, sizeof(crypt));
         memcpy(crypt_payload + sizeof(crypt), crypt_key, crypt_length);
         if (!nl_append_attr(message, MINIOS_LAB_IPV6_NL_ATTR_CRYPT, crypt_payload, sizeof(crypt) + crypt_length)) {
@@ -6428,10 +6458,15 @@ int32_t netlink_algorithm_checks(int32_t fd) {
         return true;
     };
     const char auth_name[] = "hmac(sha512)";
-    const char crypt_name[] = "cbc(aes)";
+    constexpr char MINIOS_LAB_IPV6_NL_ALG_CBC_NAME[] = "cbc(aes)";
+    constexpr char MINIOS_LAB_IPV6_NL_ALG_CTR_NAME[] = "rfc3686(ctr(aes))";
+    const auto* const crypt_name = ctr ? MINIOS_LAB_IPV6_NL_ALG_CTR_NAME : MINIOS_LAB_IPV6_NL_ALG_CBC_NAME;
+    const auto* const material = ctr ? MINIOS_LAB_IPV6_ESP_CTR_MATERIAL : MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY;
+    const auto bytes = ctr ? sizeof(MINIOS_LAB_IPV6_ESP_CTR_MATERIAL) : sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY);
+    const auto bits = static_cast<decltype(UINT32_C(0))>(bytes * __CHAR_BIT__);
     if (!build_state(400, MINIOS_LAB_IPV6_NL_ALG_SPI, auth_name, MINIOS_LAB_IPV6_NL_ALG_AUTH_KEY,
-                     sizeof(MINIOS_LAB_IPV6_NL_ALG_AUTH_KEY), MINIOS_LAB_IPV6_NL_ALG_TRUNC_BITS, crypt_name,
-                     MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY, sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY), 256)) {
+                     sizeof(MINIOS_LAB_IPV6_NL_ALG_AUTH_KEY), MINIOS_LAB_IPV6_NL_ALG_TRUNC_BITS, crypt_name, material,
+                     bytes, bits)) {
         return 1;
     }
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 400, 0)) {
@@ -6447,8 +6482,10 @@ int32_t netlink_algorithm_checks(int32_t fd) {
     }
     if (!build_state(402, MINIOS_LAB_IPV6_NL_ALG_INVALID_SPI, auth_name, MINIOS_LAB_IPV6_NL_ALG_AUTH_KEY,
                      sizeof(MINIOS_LAB_IPV6_NL_ALG_AUTH_KEY), MINIOS_LAB_IPV6_NL_ALG_TRUNC_BITS, crypt_name,
-                     MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_KEY, sizeof(MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_KEY),
-                     MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_BITS)) {
+                     ctr ? MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY : MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_KEY,
+                     ctr ? sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY) : sizeof(MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_KEY),
+                     ctr ? sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY) * __CHAR_BIT__
+                         : MINIOS_LAB_IPV6_NL_ALG_INVALID_CRYPT_BITS)) {
         return 5;
     }
     if (!nl_send(fd, message.bytes, message.length) || !nl_expect_ack(fd, 402, -22)) {
@@ -6492,15 +6529,15 @@ int32_t netlink_algorithm_checks(int32_t fd) {
         return 11;
     }
     if (!nl_find_attr(attrs, attrs_length, MINIOS_LAB_IPV6_NL_ATTR_CRYPT, data, length) ||
-        length != sizeof(LabXfrmAlgoHeader) + sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY)) {
+        length != sizeof(LabXfrmAlgoHeader) + bytes) {
         return 12;
     }
     LabXfrmAlgoHeader crypt{};
     memcpy(&crypt, data, sizeof(crypt));
-    if (strcmp(crypt.name, crypt_name) != 0 || crypt.key_length_bits != 256) {
+    if (strcmp(crypt.name, crypt_name) != 0 || crypt.key_length_bits != bits) {
         return 13;
     }
-    if (memcmp(data + sizeof(crypt), MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY, sizeof(MINIOS_LAB_IPV6_NL_ALG_CRYPT_KEY)) != 0) {
+    if (memcmp(data + sizeof(crypt), material, bytes) != 0) {
         return 13;
     }
     if (!nl_reset(message, MINIOS_LAB_IPV6_NL_MSG_FLUSHSA,
@@ -6516,6 +6553,11 @@ int32_t netlink_algorithm_checks(int32_t fd) {
         return 15;
     }
     return 0;
+}
+
+auto netlink_algorithm_checks(decltype(STDIN_FILENO) fd) {
+    const auto cbc = netlink_algorithm_case(fd, false);
+    return cbc ? cbc : netlink_algorithm_case(fd, true);
 }
 
 int32_t netlink_xfrm_ipv4_checks(int32_t fd) {
@@ -9346,6 +9388,10 @@ constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_SHA384 = 6;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_SHA512 = 7;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_ALG_INVALID_AUTH = 8;
 constexpr uint8_t MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT = 12;
+constexpr auto MINIOS_LAB_IPV6_PFKEY_ALG_CTR = 13;
+constexpr auto MINIOS_LAB_IPV6_PFKEY_CTR_IV_BYTES = 8;
+constexpr auto MINIOS_LAB_IPV6_PFKEY_CTR_MIN_BITS = 160;
+constexpr auto MINIOS_LAB_IPV6_PFKEY_CTR_MAX_BITS = 288;
 constexpr uint16_t MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_MIN_BITS = 96;
 constexpr uint16_t MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_MAX_BITS = 512;
 constexpr uint16_t MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT_MIN_BITS = 128;
@@ -9355,7 +9401,7 @@ constexpr size_t MINIOS_LAB_IPV6_PFKEY_SUPPORTED_EXT_BYTES = 16;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_SUPPORTED_HEADER_BYTES = 8;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_SUPPORTED_ENTRY_BYTES = 8;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_SUPPORTED_AUTH_COUNT = 3;
-constexpr size_t MINIOS_LAB_IPV6_PFKEY_SUPPORTED_CRYPT_COUNT = 1;
+constexpr auto MINIOS_LAB_IPV6_PFKEY_SUPPORTED_CRYPT_COUNT = 2;
 constexpr uint32_t MINIOS_LAB_IPV6_PFKEY_ALG_SPI = 0x22334456U;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY_BYTES = 64;
 constexpr size_t MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES = 32;
@@ -13336,6 +13382,13 @@ int32_t pfkey_register_checks(int32_t fd) {
                                     MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT_MAX_BITS)) {
             return 6;
         }
+        if (!pf_check_supported_alg(reply, static_cast<decltype(sizeof(reply))>(received),
+                                    MINIOS_LAB_IPV6_PFKEY_EXT_SUPPORTED_ENCRYPT, MINIOS_LAB_IPV6_PFKEY_ALG_CTR,
+                                    MINIOS_LAB_IPV6_PFKEY_CTR_IV_BYTES, MINIOS_LAB_IPV6_PFKEY_CTR_MIN_BITS,
+                                    MINIOS_LAB_IPV6_PFKEY_CTR_MAX_BITS)) {
+            constexpr auto MINIOS_LAB_IPV6_PFKEY_CTR_REGISTER_ERROR = 7;
+            return MINIOS_LAB_IPV6_PFKEY_CTR_REGISTER_ERROR;
+        }
     }
     return 0;
 }
@@ -13567,7 +13620,7 @@ int32_t pfkey_nat_t_checks(int32_t fd) {
 }
 
 bool pf_check_algorithm_state_response(const uint8_t* reply, size_t received, uint8_t expected_type,
-                                       uint32_t expected_sequence, uint32_t expected_spi, bool expect_keys) {
+                                       uint32_t expected_sequence, uint32_t expected_spi, bool expect_keys, bool ctr) {
     LabPfkeyHeader header{};
     if (!pf_copy_header(reply, received, header)) {
         return false;
@@ -13588,7 +13641,7 @@ bool pf_check_algorithm_state_response(const uint8_t* reply, size_t received, ui
     if (ntohl(sa.spi) != expected_spi || sa.auth != MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_SHA512) {
         return false;
     }
-    if (sa.encrypt != MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT) {
+    if (sa.encrypt != (ctr ? MINIOS_LAB_IPV6_PFKEY_ALG_CTR : MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT)) {
         return false;
     }
     const bool has_auth = pf_find_extension(reply, received, MINIOS_LAB_IPV6_PFKEY_EXT_KEY_AUTH, data, length);
@@ -13606,19 +13659,22 @@ bool pf_check_algorithm_state_response(const uint8_t* reply, size_t received, ui
     if (memcmp(data + 8, MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY, MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY_BYTES) != 0) {
         return false;
     }
+    const auto* const material = ctr ? MINIOS_LAB_IPV6_ESP_CTR_MATERIAL : MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY;
+    const auto bytes = ctr ? sizeof(MINIOS_LAB_IPV6_ESP_CTR_MATERIAL) : MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES;
+    const auto padded = (bytes + MINIOS_LAB_IPV6_PFKEY_EXT_ALIGN - 1) & ~(MINIOS_LAB_IPV6_PFKEY_EXT_ALIGN - 1);
     if (!pf_find_extension(reply, received, MINIOS_LAB_IPV6_PFKEY_EXT_KEY_ENCRYPT, data, length) ||
-        length != 8 + MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES) {
+        length != sizeof(LabPfkeyKey) + padded) {
         return false;
     }
     LabPfkeyKey crypt_key{};
     memcpy(&crypt_key, data, sizeof(crypt_key));
-    if (crypt_key.bits != MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES * MINIOS_LAB_IPV6_PFKEY_BYTES_PER_KEY_BIT) {
+    if (crypt_key.bits != bytes * MINIOS_LAB_IPV6_PFKEY_BYTES_PER_KEY_BIT) {
         return false;
     }
-    return memcmp(data + 8, MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY, MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES) == 0;
+    return !memcmp(data + sizeof(crypt_key), material, bytes);
 }
 
-int32_t pfkey_algorithm_checks(int32_t fd) {
+int32_t pfkey_algorithm_case(int32_t fd, bool ctr) {
     if (!pf_flush_all(fd, 600, 601)) {
         return 1;
     }
@@ -13648,12 +13704,14 @@ int32_t pfkey_algorithm_checks(int32_t fd) {
                          MINIOS_LAB_IPV6_PFKEY_ERRNO_EINVAL)) {
         return 5;
     }
+    const auto* const material = ctr ? MINIOS_LAB_IPV6_ESP_CTR_MATERIAL : MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY;
+    const auto bytes = ctr ? sizeof(MINIOS_LAB_IPV6_ESP_CTR_MATERIAL) : MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES;
     if (!pf_build_state(message, MINIOS_LAB_IPV6_PFKEY_MSG_ADD, MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP, 604,
                         MINIOS_LAB_IPV6_PFKEY_ALG_SPI, MINIOS_LAB_IPV6_PFKEY_LOCAL_ADDR,
                         MINIOS_LAB_IPV6_PFKEY_PEER_ADDR, 0, MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY,
-                        MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY_BYTES, MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY,
-                        MINIOS_LAB_IPV6_PFKEY_STRONG_CRYPT_KEY_BYTES, MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_SHA512,
-                        MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT)) {
+                        MINIOS_LAB_IPV6_PFKEY_STRONG_AUTH_KEY_BYTES, material, bytes,
+                        MINIOS_LAB_IPV6_PFKEY_ALG_AUTH_SHA512,
+                        ctr ? MINIOS_LAB_IPV6_PFKEY_ALG_CTR : MINIOS_LAB_IPV6_PFKEY_ALG_CRYPT)) {
         return 6;
     }
     if (!pf_send(fd, message)) {
@@ -13664,7 +13722,7 @@ int32_t pfkey_algorithm_checks(int32_t fd) {
         return 7;
     }
     if (!pf_check_algorithm_state_response(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_PFKEY_MSG_ADD, 604,
-                                           MINIOS_LAB_IPV6_PFKEY_ALG_SPI, false)) {
+                                           MINIOS_LAB_IPV6_PFKEY_ALG_SPI, false, ctr)) {
         return 8;
     }
     if (!pf_build_state(message, MINIOS_LAB_IPV6_PFKEY_MSG_GET, MINIOS_LAB_IPV6_PFKEY_SATYPE_ESP, 605,
@@ -13680,13 +13738,18 @@ int32_t pfkey_algorithm_checks(int32_t fd) {
         return 10;
     }
     if (!pf_check_algorithm_state_response(reply, static_cast<size_t>(received), MINIOS_LAB_IPV6_PFKEY_MSG_GET, 605,
-                                           MINIOS_LAB_IPV6_PFKEY_ALG_SPI, true)) {
+                                           MINIOS_LAB_IPV6_PFKEY_ALG_SPI, true, ctr)) {
         return 11;
     }
     if (!pf_flush_all(fd, 606, 607)) {
         return 12;
     }
     return 0;
+}
+
+auto pfkey_algorithm_checks(decltype(STDIN_FILENO) fd) {
+    const auto cbc = pfkey_algorithm_case(fd, false);
+    return cbc ? cbc : pfkey_algorithm_case(fd, true);
 }
 
 bool pf_check_policy_templates_response(const uint8_t* reply, size_t received, uint8_t expected_type,

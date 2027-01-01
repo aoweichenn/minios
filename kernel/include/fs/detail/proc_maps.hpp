@@ -13,6 +13,12 @@ enum class MapReport : u8 {
     MINIOS_FS_MAPS_DETAILS,
     MINIOS_FS_MAPS_ROLLUP,
 };
+constexpr u64 MINIOS_FS_MAPS_QUERY_IOCTL = 0xc0686611;
+// Linux PROCMAP_QUERY on an authorized, pinned address space. Bounded
+// request and path storage, linear VMA search. May fault, allocate a path
+// buffer and read ELF notes. No user access or file I/O under mm lock.
+// Returns zero or negative errno; independent of the text read cursor.
+[[nodiscard]] i64 query_map(mm::MmStruct& space, vaddr_t argument);
 // One maps listing per open description. The caller serializes refresh
 // and reads with the proc inode I/O lock, and supplies an authorized mm
 // reference. No task or mm is retained between reads.

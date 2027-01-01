@@ -295,6 +295,8 @@ MiniOS 允许以 `CAP_NET_ADMIN` 写 `/proc/sys/net/ipv6/conf/all/mc_forwarding`
 
 ### 进程内存视图（待验证）
 
+`ioctl(maps_fd, PROCMAP_QUERY, &query)` 接受 RV64 的 104 字节 `procmap_query`。最小长度为 24，允许零扩展到 4096 字节。支持按读、写、执行、共享权限及文件后备过滤，设置 `COVERING_OR_NEXT_VMA` 时也可匹配后续区间。没有匹配返回 `ENOENT`。名称长度含末尾 NUL，构建标识按二进制字节计数，缺失时对应长度为零。地址与长度必须成对提供，缓冲区不足按 Linux 6.12 实现返回 `ENAMETOOLONG`。
+
 `smaps` 和 `smaps_rollup` 沿用 `maps` 的访问检查和快照规则。前者按映射显示大小、内核及 MMU 页长、RSS、PSS、共享及私有干净页和脏页、引用、匿名、透明大页、显式大页、交换和比例交换用量；后者在 `[rollup]` 行下汇总并单列 `Pss_Anon`、`Pss_File`、`Pss_Shmem`。显式大页单列，不计入 RSS 或 PSS。`VmFlags` 输出已跟踪的 `rd`、`wr`、`ex`、`sh`、`gd`、`ht`、`hg`。
 
 `/proc/<pid>/maps` 与相应的线程文件在打开及刷新时按 `PTRACE_MODE_READ_FSCREDS` 检查权限，拒绝返回 `EACCES`。每行列出半开地址区间、读写执行权限、共享或私有标志、字节偏移、设备号和 inode。可显示文件路径、` (deleted)` 后缀、`[stack]`、`[heap]` 及 `[anon:<name>]`，路径中的换行编码为 `\012`。支持短读和从零偏移重新取样。

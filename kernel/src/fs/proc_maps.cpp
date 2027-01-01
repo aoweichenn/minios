@@ -1,4 +1,5 @@
 #include <abi/limits.hpp>
+#include <fs/detail/build_id.hpp>
 #include <fs/detail/proc_maps.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
@@ -7,6 +8,7 @@
 #include <mm/buddy.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/syscall.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs::detail {
@@ -28,7 +30,7 @@ constexpr char MINIOS_FS_MAPS_METRIC_FORMAT[] = "%-17s %7lu kB\n";
 // allocate the measured size without retaining a pointer into any VMA.
 class Output {
 public:
-    Output(char* text, usize capacity) : text_(text), capacity_(capacity) {}
+    Output(char* text, usize capacity, bool raw_name = false) : text_(text), capacity_(capacity), raw_name_(raw_name) {}
     void append(const char* text, usize bytes) {
         if (this->size_ > MINIOS_FS_MAPS_LIMIT_BYTES) {
             return;
@@ -39,6 +41,12 @@ public:
         this->size_ += bytes;
     }
     void append(const char* text) { this->append(text, strlen(text)); }
+    void label(const char* name) {
+        if (!this->raw_name_) {
+            this->append(MINIOS_FS_MAPS_NAME_SEPARATOR);
+        }
+        this->append(name);
+    }
     void metric(const char* label, u64 bytes) {
         char row[MINIOS_FS_MAPS_METRIC_BYTES]{};
         const auto length =
@@ -46,6 +54,10 @@ public:
         this->append(row, length);
     }
     void path(const char* name) {
+        if (this->raw_name_) {
+            this->append(name);
+            return;
+        }
         this->append(MINIOS_FS_MAPS_NAME_SEPARATOR);
         const auto* part = name;
         for (const auto* p = name; *p; ++p) {
@@ -63,6 +75,7 @@ private:
     char* text_;
     usize capacity_;
     usize size_ = 0;
+    bool raw_name_;
 };
 
 struct ImagePath {
@@ -265,9 +278,9 @@ void emit_rollup(Output& output, const mm::MmStruct& space) {
 
 void emit_name(Output& output, const mm::VmArea& area, const mm::ImageLayout& layout, const Inode* inode,
                const char* path) {
-    constexpr char MINIOS_FS_MAPS_STACK_NAME[] = " [stack]";
-    constexpr char MINIOS_FS_MAPS_HEAP_NAME[] = " [heap]";
-    constexpr char MINIOS_FS_MAPS_ANON_PREFIX[] = " [anon:";
+    constexpr char MINIOS_FS_MAPS_STACK_NAME[] = "[stack]";
+    constexpr char MINIOS_FS_MAPS_HEAP_NAME[] = "[heap]";
+    constexpr char MINIOS_FS_MAPS_ANON_PREFIX[] = "[anon:";
     constexpr char MINIOS_FS_MAPS_ANON_SUFFIX[] = "]";
     if (inode) {
         if (path && *path) {
@@ -277,14 +290,14 @@ void emit_name(Output& output, const mm::VmArea& area, const mm::ImageLayout& la
             }
         }
     } else if (area.flags & mm::MINIOS_MM_VMA_STACK_MASK) {
-        output.append(MINIOS_FS_MAPS_STACK_NAME);
+        output.label(MINIOS_FS_MAPS_STACK_NAME);
     } else if (area.anon_name_set) {
-        output.append(MINIOS_FS_MAPS_ANON_PREFIX);
+        output.label(MINIOS_FS_MAPS_ANON_PREFIX);
         output.append(area.anon_name);
         output.append(MINIOS_FS_MAPS_ANON_SUFFIX);
     } else if (layout.brk > layout.start_brk) {
         if (area.start < layout.brk && area.end > layout.start_brk) {
-            output.append(MINIOS_FS_MAPS_HEAP_NAME);
+            output.label(MINIOS_FS_MAPS_HEAP_NAME);
         }
     }
 }
@@ -314,7 +327,208 @@ void emit_area(Output& output, const mm::VmArea& area, const mm::MmStruct& space
     emit_name(output, area, space.layout, inode, primary ? image->text : area.vm_inode.path());
     output.append(&MINIOS_FS_MAPS_LINE_END, 1);
 }
+constexpr u64 MINIOS_FS_MAPS_QUERY_PERMISSIONS = 0x0f;
+constexpr u64 MINIOS_FS_MAPS_QUERY_NEXT = 0x10;
+constexpr u64 MINIOS_FS_MAPS_QUERY_FILE = 0x20;
+constexpr u64 MINIOS_FS_MAPS_QUERY_FLAGS =
+    MINIOS_FS_MAPS_QUERY_PERMISSIONS | MINIOS_FS_MAPS_QUERY_NEXT | MINIOS_FS_MAPS_QUERY_FILE;
+constexpr usize MINIOS_FS_MAPS_QUERY_BYTES = 104;
+constexpr usize MINIOS_FS_MAPS_QUERY_MIN_BYTES = 24;
+constexpr i64 MINIOS_FS_MAPS_QUERY_FAULT = -14;
+constexpr i64 MINIOS_FS_MAPS_QUERY_INVALID = -22;
+constexpr i64 MINIOS_FS_MAPS_QUERY_BIG = -7;
+constexpr i64 MINIOS_FS_MAPS_QUERY_NAME_LONG = -36;
+
+struct MapQuery {
+    u64 size;
+    u64 filter;
+    u64 address;
+    u64 start;
+    u64 end;
+    u64 flags;
+    u64 page_size;
+    u64 offset;
+    u64 inode;
+    u32 major;
+    u32 minor;
+    u32 name_size;
+    u32 id_size;
+    vaddr_t name;
+    vaddr_t id;
+};
+static_assert(sizeof(MapQuery) == MINIOS_FS_MAPS_QUERY_BYTES);
+static_assert(offsetof(MapQuery, start) == MINIOS_FS_MAPS_QUERY_MIN_BYTES);
+
+i64 load_query(vaddr_t argument, MapQuery& query) {
+    u64 size = 0;
+    if (!proc::syscall::copy_from_user(&size, argument, sizeof(size))) {
+        return MINIOS_FS_MAPS_QUERY_FAULT;
+    }
+    if (size < MINIOS_FS_MAPS_QUERY_MIN_BYTES) {
+        return MINIOS_FS_MAPS_QUERY_INVALID;
+    }
+    if (size > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_FS_MAPS_QUERY_BIG;
+    }
+    const auto used = size < sizeof(query) ? size : sizeof(query);
+    if (!proc::syscall::copy_from_user(&query, argument, used)) {
+        return MINIOS_FS_MAPS_QUERY_FAULT;
+    }
+    query.size = size;
+    constexpr usize MINIOS_FS_MAPS_QUERY_CHUNK_BYTES = 64;
+    u8 extra[MINIOS_FS_MAPS_QUERY_CHUNK_BYTES]{};
+    for (auto offset = used; offset < size;) {
+        const auto bytes = size - offset < sizeof(extra) ? size - offset : sizeof(extra);
+        if (!proc::syscall::copy_from_user(extra, argument + offset, bytes)) {
+            return MINIOS_FS_MAPS_QUERY_FAULT;
+        }
+        for (usize i = 0; i < bytes; ++i) {
+            if (extra[i]) {
+                return MINIOS_FS_MAPS_QUERY_BIG;
+            }
+        }
+        offset += bytes;
+    }
+    const auto valid_name = (query.name_size != 0) == (query.name != 0);
+    const auto valid_id = (query.id_size != 0) == (query.id != 0);
+    if (!valid_name || !valid_id) {
+        return MINIOS_FS_MAPS_QUERY_INVALID;
+    }
+    return query.filter & ~MINIOS_FS_MAPS_QUERY_FLAGS ? MINIOS_FS_MAPS_QUERY_INVALID : 0;
+}
+
+u64 query_permissions(u32 flags) {
+    constexpr u64 MINIOS_FS_MAPS_QUERY_SHARED = 0x08;
+    constexpr u32 MINIOS_FS_MAPS_QUERY_ACCESS =
+        mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK | mm::MINIOS_MM_VMA_EXEC_MASK;
+    const auto share = flags & mm::MINIOS_MM_VMA_SHARED_MASK ? MINIOS_FS_MAPS_QUERY_SHARED : 0;
+    return (flags & MINIOS_FS_MAPS_QUERY_ACCESS) | share;
+}
+
+struct QueryResult {
+    lib::ScopedOwner<Inode, inode_put_ref> backing{nullptr};
+    lib::ScopedOwner<File, file_put> image{nullptr};
+    lib::ScopedOwner<ImagePath> name{nullptr};
+    usize length = 0;
+};
+
+i64 select_mapping(mm::MmStruct& space, MapQuery& query, QueryResult& result) {
+    const auto required = query.filter & MINIOS_FS_MAPS_QUERY_PERMISSIONS;
+    const auto next = query.filter & MINIOS_FS_MAPS_QUERY_NEXT;
+    sync::IrqLockGuard guard(space.lock);
+    for (auto* node = space.vmas.next; node != &space.vmas; node = node->next) {
+        const auto& area = *lib::container_of(node, &mm::VmArea::link);
+        if (area.end <= query.address) {
+            continue;
+        }
+        if (!next && area.start > query.address) {
+            break;
+        }
+        const auto permissions = query_permissions(area.flags);
+        if ((permissions & required) != required) {
+            continue;
+        }
+        const auto image = space.executable && (area.flags & mm::MINIOS_MM_VMA_IMAGE_MASK);
+        auto* const inode = image ? space.executable->inode : area.vm_inode.get();
+        if (!inode && (query.filter & MINIOS_FS_MAPS_QUERY_FILE)) {
+            continue;
+        }
+        query.start = area.start;
+        query.end = area.end;
+        query.flags = permissions;
+        const auto huge = area.flags & mm::MINIOS_MM_VMA_HUGETLB_MASK;
+        query.page_size = huge ? mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES : mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        query.offset = inode ? area.vm_pgoff * mm::MINIOS_MM_PAGE_SIZE_BYTES : 0;
+        query.inode = inode ? inode->ino : 0;
+        query.major = 0;
+        query.minor = inode && inode->sb ? inode->sb->device_minor : 0;
+        if (query.id_size && inode) {
+            inode_get_ref(inode);
+            result.backing.reset(inode);
+        }
+        if (result.name) {
+            if (image) {
+                file_get(space.executable.get());
+                result.image.reset(space.executable.get());
+            } else {
+                Output name(result.name->text, sizeof(result.name->text), true);
+                emit_name(name, area, space.layout, inode, area.vm_inode.path());
+                result.length = name.size();
+            }
+        }
+        return 0;
+    }
+    return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+}
+
+i64 finish_name(MapQuery& query, QueryResult& result) {
+    if (!result.name) {
+        return 0;
+    }
+    auto& text = result.name->text;
+    if (result.image) {
+        const auto& file = *result.image;
+        if (!get_dentry_path(file.dentry.get(), text, sizeof(text), file.mount.id)) {
+            return MINIOS_FS_MAPS_QUERY_NAME_LONG;
+        }
+        result.length = strlen(text);
+        if (!file.inode->nlink) {
+            constexpr auto MINIOS_FS_MAPS_QUERY_SUFFIX_BYTES = sizeof(MINIOS_FS_MAPS_DELETED_SUFFIX) - 1;
+            if (result.length + MINIOS_FS_MAPS_QUERY_SUFFIX_BYTES >= sizeof(text)) {
+                return MINIOS_FS_MAPS_QUERY_NAME_LONG;
+            }
+            memcpy(text + result.length, MINIOS_FS_MAPS_DELETED_SUFFIX, MINIOS_FS_MAPS_QUERY_SUFFIX_BYTES);
+            result.length += MINIOS_FS_MAPS_QUERY_SUFFIX_BYTES;
+        }
+    }
+    if (!result.length) {
+        query.name_size = 0;
+        return 0;
+    }
+    if (result.length >= sizeof(text) || result.length >= query.name_size) {
+        return MINIOS_FS_MAPS_QUERY_NAME_LONG;
+    }
+    text[result.length] = 0;
+    query.name_size = static_cast<u32>(result.length + 1);
+    return 0;
+}
 }  // namespace
+
+i64 query_map(mm::MmStruct& space, vaddr_t argument) {
+    MapQuery query{};
+    const auto loaded = load_query(argument, query);
+    if (loaded) {
+        return loaded;
+    }
+    QueryResult result{};
+    if (query.name_size) {
+        result.name.reset(new ImagePath{});
+        if (!result.name) {
+            return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+        }
+    }
+    const auto selected = select_mapping(space, query, result);
+    if (selected) {
+        return selected;
+    }
+    const auto id = result.backing ? mapped_build_id(*result.backing) : BuildId{};
+    if (id.size > query.id_size) {
+        return MINIOS_FS_MAPS_QUERY_NAME_LONG;
+    }
+    query.id_size = id.size;
+    const auto named = finish_name(query, result);
+    if (named) {
+        return named;
+    }
+    if (query.name_size && !proc::syscall::copy_to_user(query.name, result.name->text, query.name_size)) {
+        return MINIOS_FS_MAPS_QUERY_FAULT;
+    }
+    if (id.size && !proc::syscall::copy_to_user(query.id, id.bytes, id.size)) {
+        return MINIOS_FS_MAPS_QUERY_FAULT;
+    }
+    const auto bytes = query.size < sizeof(query) ? query.size : sizeof(query);
+    return proc::syscall::copy_to_user(argument, &query, bytes) ? 0 : MINIOS_FS_MAPS_QUERY_FAULT;
+}
 
 i64 MapSnapshot::refresh(mm::MmStruct& space, MapReport report) {
     using enum FileError;

@@ -1466,10 +1466,26 @@ isize read_maps(File* file, void* buf, usize len) {
     return read_snapshot_locked(*file, Text{view.snapshot.bytes(), view.snapshot.size()}, buf, len);
 }
 
+i64 maps_ioctl(File* file, u64 command, u64 argument) {
+    constexpr i64 MINIOS_FS_PROCFS_MAPS_ENOTTY_CODE = -25;
+    if (command != detail::MINIOS_FS_MAPS_QUERY_IOCTL ||
+        proc_key_kind(file->inode) != ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
+        return MINIOS_FS_PROCFS_MAPS_ENOTTY_CODE;
+    }
+    const auto& view = *static_cast<const MapsView*>(file->priv);
+    ProcTarget query{0, view.target.get()};
+    const auto space = pin_image(query, true);
+    if (query.error) {
+        return query.error;
+    }
+    return space ? detail::query_map(*space, argument) : MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+}
+
 const FileOps MINIOS_FS_PROCFS_MAPS_FILE_OPS = {
     .read = read_maps,
     .close = [](File* file) { delete static_cast<MapsView*>(file->priv); },
     .open = proc_open<MapsView>,
+    .ioctl = maps_ioctl,
 };
 
 isize proc_read(File* file, void* buf, usize len) {

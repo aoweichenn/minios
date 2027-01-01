@@ -70,6 +70,8 @@
 
 [分段和汇总内存用量](next-progress.md#分段和汇总内存用量)已支持 `smaps` 和 `smaps_rollup` 的驻留、共享比例、脏页、交换与大页统计，待统一验证。
 
+[按地址查询映射](next-progress.md#按地址查询映射)已支持 `PROCMAP_QUERY` 的权限过滤、向后枚举、映射名和 ELF 构建标识，待统一验证。
+
 [单项调整进程地址边界](next-progress.md#单项调整进程地址边界)已支持 `PR_SET_MM` 的 11 个地址子操作，待统一验证。
 
 [可执行文件身份与替换](next-progress.md#可执行文件身份与替换)已接入 `PR_SET_MM_EXE_FILE`、文件映射检查和 `exe` 链接重新打开，待统一验证。

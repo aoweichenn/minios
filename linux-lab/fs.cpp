@@ -13257,10 +13257,229 @@ bool smaps_checks() {
     return smaps_file_page();
 }
 
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_COMMAND = 0xc0686611U;
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_BYTES = 104U;
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_READ = UINT64_C(1);
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_WRITE = UINT64_C(2);
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_NEXT = UINT64_C(0x10);
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_FILE = UINT64_C(0x20);
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_BASE = UINT64_C(0x35000000);
+constexpr auto MINIOS_LAB_FS_MAP_QUERY_ID = 0x539fbac6U;
+constexpr char MINIOS_LAB_FS_MAP_QUERY_PATH[] = "/tmp/abi/query-image";
+struct LabMapQuery {
+    LabImageAddress size = sizeof(LabMapQuery);
+    LabImageAddress filter = 0;
+    LabImageAddress address = MINIOS_LAB_FS_MAP_QUERY_BASE;
+    LabImageAddress start = 0;
+    LabImageAddress end = 0;
+    LabImageAddress permissions = 0;
+    LabImageAddress page_size = 0;
+    LabImageAddress offset = 0;
+    LabImageAddress inode = 0;
+    LabImageField major = 0;
+    LabImageField minor = 0;
+    LabImageField name_size = 0;
+    LabImageField id_size = 0;
+    LabImageAddress name = 0;
+    LabImageAddress id = 0;
+};
+static_assert(sizeof(LabMapQuery) == MINIOS_LAB_FS_MAP_QUERY_BYTES);
+
+bool map_query_errors(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_MIN_BYTES = 24U;
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_BAD_FLAGS = UINT64_C(0x40);
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_GUARD = UINT64_C(0x13579);
+    struct Extended {
+        LabMapQuery request{};
+        LabImageAddress tail = 0;
+    } extended;
+    auto& request = extended.request;
+    const auto rejected = [&](decltype(STDIN_FILENO) code) {
+        return syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &extended) == -1 && errno == code;
+    };
+    request.size = MINIOS_LAB_FS_MAP_QUERY_MIN_BYTES - 1;
+    if (!rejected(EINVAL)) {
+        return false;
+    }
+    request.size = MINIOS_LAB_FS_MAP_QUERY_MIN_BYTES;
+    request.start = MINIOS_LAB_FS_MAP_QUERY_GUARD;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &extended) ||
+        request.start != MINIOS_LAB_FS_MAP_QUERY_GUARD) {
+        return false;
+    }
+    request.size = MINIOS_LAB_FS_MAPS_PAGE_BYTES + 1;
+    if (!rejected(E2BIG)) {
+        return false;
+    }
+    request.size = sizeof(extended);
+    extended.tail = 1;
+    if (!rejected(E2BIG)) {
+        return false;
+    }
+    extended.tail = 0;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &extended) ||
+        request.start != MINIOS_LAB_FS_MAP_QUERY_BASE) {
+        return false;
+    }
+    request.filter = MINIOS_LAB_FS_MAP_QUERY_BAD_FLAGS;
+    if (!rejected(EINVAL)) {
+        return false;
+    }
+    request.filter = MINIOS_LAB_FS_MAP_QUERY_WRITE;
+    if (!rejected(ENOENT)) {
+        return false;
+    }
+    request.filter = 0;
+    request.name_size = 1;
+    if (!rejected(EINVAL)) {
+        return false;
+    }
+    request.name = 1;
+    if (!rejected(ENAMETOOLONG)) {
+        return false;
+    }
+    request.name_size = MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+    if (!rejected(EFAULT)) {
+        return false;
+    }
+    request.name_size = 0;
+    request.name = 0;
+    request.id = 1;
+    if (!rejected(EINVAL)) {
+        return false;
+    }
+    request.id_size = 1;
+    return rejected(ENAMETOOLONG);
+}
+
+bool write_map_query_image(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NOTE_OFFSET = MINIOS_LAB_FS_MAPS_PAGE_BYTES - sizeof(LabImageAddress);
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_ELF_TYPE = 3U;
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NOTE_TYPE = 3U;
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NOTE_ALIGN = 4U;
+    constexpr char MINIOS_LAB_FS_MAP_QUERY_GNU[] = "GNU";
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES = sizeof(MINIOS_LAB_FS_MAP_QUERY_GNU);
+    constexpr LabCoreElfHeader MINIOS_LAB_FS_MAP_QUERY_ELF_HEADER{.ident = {0x7f, 'E', 'L', 'F', 2, 1, 1},
+                                                                  .type = MINIOS_LAB_FS_MAP_QUERY_ELF_TYPE,
+                                                                  .machine = MINIOS_LAB_FS_ELF_MACHINE_RISCV,
+                                                                  .version = 1,
+                                                                  .phoff = sizeof(LabCoreElfHeader),
+                                                                  .ehsize = sizeof(LabCoreElfHeader),
+                                                                  .phentsize = sizeof(LabCorePhdr),
+                                                                  .phnum = 1};
+    constexpr LabCoreNoteHeader MINIOS_LAB_FS_MAP_QUERY_NOTE{
+        MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES, sizeof(MINIOS_LAB_FS_MAP_QUERY_ID), MINIOS_LAB_FS_MAP_QUERY_NOTE_TYPE};
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NOTE_BYTES =
+        sizeof(MINIOS_LAB_FS_MAP_QUERY_NOTE) + MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES + sizeof(MINIOS_LAB_FS_MAP_QUERY_ID);
+    constexpr LabCorePhdr MINIOS_LAB_FS_MAP_QUERY_PROGRAM{.type = MINIOS_LAB_FS_ELF_PT_NOTE,
+                                                          .offset = MINIOS_LAB_FS_MAP_QUERY_NOTE_OFFSET,
+                                                          .filesz = MINIOS_LAB_FS_MAP_QUERY_NOTE_BYTES,
+                                                          .memsz = MINIOS_LAB_FS_MAP_QUERY_NOTE_BYTES,
+                                                          .align = MINIOS_LAB_FS_MAP_QUERY_NOTE_ALIGN};
+    const auto put = [&](const auto& field, LabImageAddress offset) {
+        const auto stored = pwrite(fd, &field, sizeof(field), offset);
+        return stored > 0 && static_cast<decltype(sizeof(field))>(stored) == sizeof(field);
+    };
+    if (!put(MINIOS_LAB_FS_MAP_QUERY_ELF_HEADER, 0) ||
+        !put(MINIOS_LAB_FS_MAP_QUERY_PROGRAM, sizeof(LabCoreElfHeader))) {
+        return false;
+    }
+    if (!put(MINIOS_LAB_FS_MAP_QUERY_NOTE, MINIOS_LAB_FS_MAP_QUERY_NOTE_OFFSET)) {
+        return false;
+    }
+    const auto name = MINIOS_LAB_FS_MAP_QUERY_NOTE_OFFSET + sizeof(MINIOS_LAB_FS_MAP_QUERY_NOTE);
+    return put(MINIOS_LAB_FS_MAP_QUERY_GNU, name) &&
+           put(MINIOS_LAB_FS_MAP_QUERY_ID, name + MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES);
+}
+
+bool map_query_file(decltype(STDIN_FILENO) fd, const struct stat& expected) {
+    char name[sizeof(MINIOS_LAB_FS_MAP_QUERY_PATH)]{};
+    LabImageField build_id = 0;
+    LabMapQuery query{};
+    --query.address;
+    query.filter = MINIOS_LAB_FS_MAP_QUERY_FILE | MINIOS_LAB_FS_MAP_QUERY_READ;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &query) != -1 || errno != ENOENT) {
+        return false;
+    }
+    query.filter |= MINIOS_LAB_FS_MAP_QUERY_NEXT;
+    query.name = reinterpret_cast<LabImageAddress>(name);
+    query.name_size = sizeof(name);
+    query.id = reinterpret_cast<LabImageAddress>(&build_id);
+    query.id_size = sizeof(build_id);
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &query)) {
+        return false;
+    }
+    if (query.start != MINIOS_LAB_FS_MAP_QUERY_BASE || query.end != query.start + MINIOS_LAB_FS_MAPS_PAGE_BYTES) {
+        return false;
+    }
+    if (query.page_size != MINIOS_LAB_FS_MAPS_PAGE_BYTES || query.offset != query.page_size) {
+        return false;
+    }
+    if (query.permissions != MINIOS_LAB_FS_MAP_QUERY_READ || query.inode != expected.st_ino) {
+        return false;
+    }
+    if (query.name_size != sizeof(name) || memcmp(name, MINIOS_LAB_FS_MAP_QUERY_PATH, sizeof(name))) {
+        return false;
+    }
+    return query.id_size == sizeof(build_id) && build_id == MINIOS_LAB_FS_MAP_QUERY_ID;
+}
+
+bool map_query_anonymous(decltype(STDIN_FILENO) fd) {
+    constexpr char MINIOS_LAB_FS_MAP_QUERY_STACK[] = "[stack]";
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES = 64U;
+    char name[MINIOS_LAB_FS_MAP_QUERY_NAME_BYTES]{};
+    LabMapQuery query{};
+    query.address = reinterpret_cast<LabImageAddress>(&query);
+    query.name = reinterpret_cast<LabImageAddress>(name);
+    query.name_size = sizeof(name);
+    query.filter = MINIOS_LAB_FS_MAP_QUERY_READ | MINIOS_LAB_FS_MAP_QUERY_WRITE;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &query)) {
+        return false;
+    }
+    if (query.start > query.address || query.address >= query.end) {
+        return false;
+    }
+    if ((query.inode || query.offset) || (query.major || query.minor)) {
+        return false;
+    }
+    if (query.name_size != sizeof(MINIOS_LAB_FS_MAP_QUERY_STACK) ||
+        memcmp(name, MINIOS_LAB_FS_MAP_QUERY_STACK, sizeof(MINIOS_LAB_FS_MAP_QUERY_STACK))) {
+        return false;
+    }
+    query.filter = MINIOS_LAB_FS_MAP_QUERY_FILE;
+    return syscall(SYS_ioctl, fd, MINIOS_LAB_FS_MAP_QUERY_COMMAND, &query) == -1 && errno == ENOENT;
+}
+
+bool map_query_checks() {
+    constexpr auto MINIOS_LAB_FS_MAP_QUERY_MODE = 0600U;
+    const auto file = open(MINIOS_LAB_FS_MAP_QUERY_PATH, O_CREAT | O_TRUNC | O_RDWR, MINIOS_LAB_FS_MAP_QUERY_MODE);
+    if (file < 0 || !write_map_query_image(file)) {
+        return false;
+    }
+    const auto page = MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+    auto* const mapped = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_MAP_QUERY_BASE), page, PROT_READ,
+                              MAP_PRIVATE | MAP_FIXED_NOREPLACE, file, page);
+    struct stat info{};
+    if (mapped == MAP_FAILED || fstat(file, &info)) {
+        return false;
+    }
+    (void)close(file);
+    const auto fd = open(MINIOS_LAB_FS_MAPS_PATH, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto typed = map_query_anonymous(fd) && map_query_file(fd, info);
+    const auto passed = typed && map_query_errors(fd);
+    (void)close(fd);
+    (void)unlink(MINIOS_LAB_FS_MAP_QUERY_PATH);
+    return !munmap(mapped, page) && passed;
+}
+
 bool maps_listing_checks() {
     const auto child = fork();
     if (!child) {
-        const auto listing = maps_large_listing() && maps_file_listing();
+        const auto files = maps_file_listing() && map_query_checks();
+        const auto listing = files && maps_large_listing();
         _exit(listing && (smaps_checks() && maps_read_policy()) ? 0 : 1);
     }
     return child > 0 && waited_child_ok(child);

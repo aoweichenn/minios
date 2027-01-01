@@ -159,6 +159,7 @@ CXX_SRCS := \
 	kernel/src/fs/tmpfs.cpp \
 	kernel/src/fs/procfs.cpp \
 	kernel/src/fs/proc_maps.cpp \
+	kernel/src/fs/build_id.cpp \
 	kernel/src/fs/nsfs.cpp \
 	kernel/src/fs/cgroupfs.cpp \
 	kernel/src/fs/devfs.cpp \

@@ -1124,7 +1124,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FILESYSTEMS_KIND) {
         total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
                                "nodev\ttmpfs\nnodev\tramfs\nnodev\tproc\nnodev\tdevfs\nnodev\toverlayfs\nnodev\tcowfs\n"
-                               "nodev\tcgroup2\n\text4\n");
+                               "nodev\tcgroup2\nnodev\thugetlbfs\n\text4\n");
     }
 
     // ksnprintf 的容量包含末尾零，read 只返回正文。

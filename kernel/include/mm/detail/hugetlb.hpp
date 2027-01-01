@@ -3,14 +3,18 @@
 #include <lib/list.hpp>
 #include <lib/types.hpp>
 
+namespace fs {
+struct Inode;
+}
+
 namespace mm {
 struct MmStruct;
 struct VmArea;
 
 namespace detail {
 struct SharedHugeObject;
-// One reference per VMA, copied on fork and range splits. The anonymous
-// object retains reservations and contents until its last mapping is gone.
+// One reference per VMA, copied on fork and range splits. A named object
+// also has an inode reference. The last reference releases all blocks.
 // Only create() allocates. Copying requires a live source VMA. Its address
 // space lock protects the reference; the object serializes cross-mm faults.
 class SharedHugeRef {
@@ -19,8 +23,13 @@ public:
     SharedHugeRef(const SharedHugeRef& other);
     SharedHugeRef& operator=(const SharedHugeRef& other);
     ~SharedHugeRef();
-    [[nodiscard]] bool create();
+    [[nodiscard]] bool create(u64 size_bytes = UINT64_MAX);
     [[nodiscard]] SharedHugeObject* get() const { return this->object_; }
+    // Named objects only. Reads copy at most length bytes into kernel
+    // storage. Resize requires an aligned size and the inode mutation lock.
+    // Both serialize with first touch and scan at most one pool of blocks.
+    [[nodiscard]] usize read(u64 offset, void* out, usize length) const;
+    void resize(u64 size_bytes);
 
 private:
     SharedHugeObject* object_ = nullptr;
@@ -35,7 +44,7 @@ public:
     HugeReservations(const HugeReservations&) = delete;
     HugeReservations& operator=(const HugeReservations&) = delete;
     ~HugeReservations();
-    [[nodiscard]] bool prepare(MmStruct& space, vaddr_t start, vaddr_t end);
+    [[nodiscard]] bool prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* shared);
     void commit(MmStruct& space, SharedHugeObject* shared);
 
 private:
@@ -44,7 +53,10 @@ private:
 void discard_hugetlb_locked(MmStruct& space, vaddr_t start, vaddr_t end);
 // On success the level-1 leaf owns the block. On failure existing mappings
 // and reservations are intact. A fault may allocate a page table and a block.
-[[nodiscard]] bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address);
+[[nodiscard]] bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address, bool write);
 [[nodiscard]] bool copy_hugetlb_locked(MmStruct& space, vaddr_t address, u64& pte, bool writable);
+// After lowering the backing size, revoke affected translations in every
+// address space. Caller pins the inode and holds its mutation lock only.
+void truncate_huge_mappings(fs::Inode& inode, u64 size_bytes);
 }  // namespace detail
 }  // namespace mm

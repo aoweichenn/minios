@@ -41,6 +41,7 @@ constexpr u32 MINIOS_MM_VMA_GROWSDOWN_MASK = 1U << 8;        // Linux MAP_GROWSD
 constexpr u32 MINIOS_MM_VMA_HUGETLB_MASK = 1U << 9;          // Explicit pages never fall back to base pages.
 constexpr u32 MINIOS_MM_VMA_SHMEM_MASK = 1U << 10;           // tmpfs page-cache mappings, including SysV shmem.
 constexpr u32 MINIOS_MM_VMA_STACK_MASK = 1U << 11;           // Initial ELF stack, preserved across splits.
+constexpr u32 MINIOS_MM_VMA_NOEXEC_MASK = 1U << 12;          // Mount permission ceiling.
 constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;          // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
@@ -225,8 +226,11 @@ struct HugeMapRequest {
     vaddr_t address = 0;
     HugePlacement placement = HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_HINT;
     bool shared = false;
+    fs::File* file = nullptr;
+    u64 offset = 0;
 };
-// Anonymous HugeTLB. Serialized by the space lock. Scans the VMA
+// Anonymous or hugetlbfs HugeTLB. Caller pins file and holds its inode's
+// mutation lock for named mappings. Serialized by the space lock. Scans the VMA
 // list and optionally reserves an order-9 block per rounded 2 MiB. Fixed
 // addresses must be aligned. Returns an address or negative errno. Failure
 // leaves old mappings and reservations intact, including on replacement.

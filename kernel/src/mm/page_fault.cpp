@@ -484,7 +484,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
             }
         }
         if (hugetlb) {
-            return detail::install_hugetlb_locked(*mm, *vma, page_va);
+            return detail::install_hugetlb_locked(*mm, *vma, page_va, write);
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
             return map_anonymous_locked(mm, page_va, vma);

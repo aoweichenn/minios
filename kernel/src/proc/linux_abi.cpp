@@ -5,6 +5,7 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <drivers/random.hpp>
+#include <fs/detail/hugetlbfs.hpp>
 #include <fs/keyring.hpp>
 #include <fs/pipe.hpp>
 #include <fs/tty.hpp>
@@ -3782,12 +3783,13 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     return 0;
 }
 
-i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, u64 offset) {
+i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, u64 offset,
+                 fs::File* file = nullptr) {
     const auto size = flags & MINIOS_PROC_LINUX_MAP_HUGE_MASK;
     if (size && size != MINIOS_PROC_LINUX_MAP_HUGE_2MB) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (offset || !(flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG)) {
+    if (!file && offset) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     constexpr u64 MINIOS_PROC_LINUX_HUGETLB_ALLOWED_FLAGS =
@@ -3797,7 +3799,7 @@ i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags
     if (flags & ~MINIOS_PROC_LINUX_HUGETLB_ALLOWED_FLAGS) {
         return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
     }
-    if (!userns::capable(*task.process, nullptr, userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK)) {
+    if (!file && !userns::capable(*task.process, nullptr, userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto reserve = !(flags & MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG);
@@ -3808,6 +3810,20 @@ i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags
     } else if (flags & MINIOS_PROC_LINUX_MAP_FIXED_FLAG) {
         request.placement = mm::HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE;
     }
+    if (!file) {
+        return mm::mm_mmap_hugetlb(*task.mm, request);
+    }
+    if ((prot & mm::MINIOS_MM_VMA_EXEC_MASK) && fs::mount_noexec(*file->inode)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (request.shared && (prot & mm::MINIOS_MM_VMA_WRITE_MASK)) {
+        if (fs::mount_readonly(*file->inode)) {
+            return MINIOS_PROC_LINUX_EROFS_CODE;
+        }
+    }
+    request.file = file;
+    request.offset = offset;
+    sync::IrqLockGuard mutation(file->inode->mutation_lock);
     return mm::mm_mmap_hugetlb(*task.mm, request);
 }
 
@@ -3822,14 +3838,15 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     if (type != MINIOS_PROC_LINUX_MAP_SHARED_FLAG && type != MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (flags & MINIOS_PROC_LINUX_MAP_HUGETLB_FLAG) {
+    const auto explicit_huge = (flags & MINIOS_PROC_LINUX_MAP_HUGETLB_FLAG) != 0;
+    const auto anonymous = (flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG) != 0;
+    if (explicit_huge && anonymous) {
         return mmap_hugetlb(task, address, length, prot, flags, offset);
     }
-    if (flags & ~MINIOS_PROC_LINUX_MAP_ALLOWED_FLAGS) {
+    if (!explicit_huge && (flags & ~MINIOS_PROC_LINUX_MAP_ALLOWED_FLAGS)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto shared = type == MINIOS_PROC_LINUX_MAP_SHARED_FLAG;
-    const auto anonymous = (flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG) != 0;
     const auto fixed = (flags & MINIOS_PROC_LINUX_MAP_FIXED_FLAG) != 0;
     const auto no_replace = (flags & MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG) != 0;
     const auto growsdown = (flags & MINIOS_PROC_LINUX_MAP_GROWSDOWN_FLAG) != 0;
@@ -3887,6 +3904,12 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
                 return MINIOS_PROC_LINUX_EACCES_CODE;
             }
         }
+    }
+    if (fs::detail::hugetlb_storage(*file->inode)) {
+        return mmap_hugetlb(task, address, length, prot, flags, offset, file.get());
+    }
+    if (explicit_huge) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto mapped = mm::mm_mmap_file(task.mm, file.get(), offset, static_cast<usize>(length), prot_flags, shared, hint,
                                    fixed, no_replace);
@@ -4037,6 +4060,9 @@ i64 truncate_path(sched::Task& task, vaddr_t source, u64 length) {
     if (!inode->iops || !inode->iops->truncate) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    if (fs::detail::hugetlb_storage(*inode) && length % mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     sync::IrqLockGuard mutation(inode->mutation_lock);
     if (!inode->iops->truncate(inode.get(), length)) {
         return MINIOS_PROC_LINUX_EIO_CODE;
@@ -4063,6 +4089,9 @@ i64 ftruncate_call(u64 number, u64 length) {
         return MINIOS_PROC_LINUX_EROFS_CODE;
     }
     if (!file->inode->iops || !file->inode->iops->truncate) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (fs::detail::hugetlb_storage(*file->inode) && length % mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     sync::IrqLockGuard mutation(file->inode->mutation_lock);

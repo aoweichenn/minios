@@ -1,4 +1,5 @@
 #include <arch/address.hpp>
+#include <fs/detail/hugetlbfs.hpp>
 #include <fs/detail/whiteout.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
@@ -55,6 +56,7 @@ struct TmpInodeData {
     lib::ListHead whiteouts;  // 不占用可见目录项或文件名长度，与上层目录一起回收。
     // For regular files:
     PageIndex* index = nullptr;
+    mm::detail::SharedHugeRef huge_file{};
     TmpReservation* reservations = nullptr;
     u32 allocated_pages = 0;
     u32 reserved_pages = 0;
@@ -307,7 +309,41 @@ void tmp_cancel_reserved_page(Inode* ino, u64 page_idx) {
 lib::Atomic<u64> g_tmp_next_ino{1};
 
 extern const InodeOps MINIOS_FS_TMPFS_INODE_OPS;
+extern const InodeOps MINIOS_FS_HUGETLB_INODE_OPS;
 void tmp_destroy_inode(Inode* ino);
+
+isize huge_read(File* file, void* buffer, usize length) {
+    const auto* const data = static_cast<const TmpInodeData*>(file->inode->fs_priv);
+    const auto bytes = data->huge_file.read(file->offset, buffer, length);
+    file->offset += bytes;
+    return static_cast<isize>(bytes);
+}
+
+isize huge_write(File*, const void*, usize) {
+    return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+}
+
+const FileOps MINIOS_FS_HUGETLB_FILE_OPS = {
+    .read = huge_read,
+    .write = huge_write,
+    .write_returns_errno = true,
+};
+
+bool huge_truncate(Inode* inode, u64 bytes) {
+    if (bytes > inode->max_bytes || bytes % mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+        return false;
+    }
+    auto* const data = static_cast<TmpInodeData*>(inode->fs_priv);
+    const auto shrinking = bytes < inode->size;
+    // Publish the smaller fault boundary first. Never hold the backing
+    // object lock while acquiring an address space lock.
+    data->huge_file.resize(bytes);
+    inode->size = bytes;
+    if (shrinking) {
+        mm::detail::truncate_huge_mappings(*inode, bytes);
+    }
+    return true;
+}
 
 Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     auto* ino = new Inode();
@@ -340,6 +376,18 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     if (!ino->fs_priv) {
         delete ino;
         return nullptr;
+    }
+    const auto huge = sb && !strcmp(sb->fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE);
+    if (huge && type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
+        if (!data->huge_file.create(0)) {
+            delete data;
+            delete ino;
+            return nullptr;
+        }
+        ino->iops = &MINIOS_FS_HUGETLB_INODE_OPS;
+        ino->fops = &MINIOS_FS_HUGETLB_FILE_OPS;
+        ino->verity_capable = false;
     }
     if (!tmpfs_charge_inode(sb)) {
         delete static_cast<TmpInodeData*>(ino->fs_priv);
@@ -416,6 +464,10 @@ Inode* tmp_create_common(Inode* dir, const char* name, InodeType type, const Ino
 }
 
 Inode* tmp_create(Inode* dir, const char* name, Inode* stage, FileError& error, const InodeAttributes& attributes) {
+    if (stage && !strcmp(dir->sb->fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
+        error = FileError::MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+        return nullptr;
+    }
     return tmp_create_common(dir, name, InodeType::MINIOS_FS_INODE_REGULAR_TYPE, &attributes, error, stage);
 }
 
@@ -820,7 +872,9 @@ void tmp_destroy_inode(Inode* ino) {
         return;
     }
     // 销毁必须释放只读 verity 文件的缓存页和数据，不能因只读保护遗留悬空页。
-    (void)tmp_truncate_impl(ino, 0, true);
+    if (ino->iops != &MINIOS_FS_HUGETLB_INODE_OPS) {
+        (void)tmp_truncate_impl(ino, 0, true);
+    }
     auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
     // 私有挂载整体释放时，子 inode 由各自的 VFS 名字清理，只需释放目录记录。
     while (!data->entries.empty()) {
@@ -924,6 +978,14 @@ bool is_regular_file(const File* file) {
     }
     return file->inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
 }
+
+// Only the directory machinery is shared with tmpfs. A huge file never
+// acquires a base-page cache, a staging index or a generic write path.
+const InodeOps MINIOS_FS_HUGETLB_INODE_OPS = {
+    .truncate = huge_truncate,
+    .set_metadata = tmp_set_metadata,
+    .destroy = tmp_destroy_inode,
+};
 
 const InodeOps MINIOS_FS_TMPFS_INODE_OPS = {
     .lookup = tmp_lookup,
@@ -1067,6 +1129,13 @@ i64 tmpfs_export_decode(Superblock& sb, i32 type, const u8* data, usize length, 
 
 const ExportOps MINIOS_FS_TMPFS_EXPORT_OPS = {.encode = tmpfs_export_encode, .decode = tmpfs_export_decode};
 }  // namespace
+
+const mm::detail::SharedHugeRef* detail::hugetlb_storage(const Inode& inode) {
+    if (inode.iops != &MINIOS_FS_HUGETLB_INODE_OPS) {
+        return nullptr;
+    }
+    return &static_cast<const TmpInodeData*>(inode.fs_priv)->huge_file;
+}
 
 namespace tmpfs {
 bool probe_whiteout(Inode& directory, const char* name, bool& hidden) {

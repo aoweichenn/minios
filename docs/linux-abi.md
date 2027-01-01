@@ -137,6 +137,8 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 ### 显式大页
 
+开发版 `hugetlbfs`（待验证）：初始用户命名空间的 `CAP_SYS_ADMIN` 可挂载，接受 `pagesize=2M`、`mode`、`uid`、`gid`、`nr_inodes`。`truncate`、`ftruncate` 和映射偏移要求 2 MiB 对齐。文件先扩展后映射，支持 `MAP_SHARED`、`MAP_PRIVATE`，可省略 `MAP_HUGETLB`。`read` 和 `pread` 可读取已映射内容；普通 `write` 返回 `EINVAL`，通过共享可写映射更新文件。文件缩短后访问原映射越过新末尾的部分会触发 `SIGBUS`。
+
 开发版持久池（待验证）：`/proc/sys/vm/nr_hugepages` 和 `nr_overcommit_hugepages` 分别读写持久页数及临时页上限，要求初始用户命名空间的 `CAP_SYS_ADMIN` 才能修改。两项都接受 0～16 的十进制页数，非法输入返回 `EINVAL`，合计最多实际分配 16 张。增大持久池后应读回实际页数，缩小不会撤销已有映射。
 
 `mmap` 支持 `MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB`，可加 `MAP_HUGE_2MB`、`MAP_NORESERVE`。长度向上取整到 2 MiB。要求初始用户命名空间的 `CAP_IPC_LOCK`。其他页大小返回 `EINVAL`。预留失败返回 `ENOMEM`；合法访问因物理块或缺页限额不足而失败时发送 `SIGBUS`。`munmap` 和 `mprotect` 不能切开显式大页。

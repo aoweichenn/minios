@@ -6,6 +6,7 @@
 #include <bpf/minibpf.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <fs/cowfs.hpp>
+#include <fs/detail/hugetlbfs.hpp>
 #include <fs/detail/posix_acl.hpp>
 #include <fs/detail/xattr.hpp>
 #include <fs/epoll.hpp>
@@ -17,6 +18,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/sv39.hpp>
 #include <proc/container.hpp>
 #include <proc/syscall.hpp>
 #include <proc/userns.hpp>
@@ -3961,7 +3963,7 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags, cons
     if ((flags & ~allowed) != 0) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    if (fs_type && fs_type[0]) {
+    if (fs_type && fs_type[0] && strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
         if (strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) != 0) {
             if (strcmp(fs_type, MINIOS_FS_MOUNT_RAMFS_TYPE) != 0) {
                 if (strcmp(fs_type, MINIOS_FS_MOUNT_OVERLAY_TYPE) != 0) {
@@ -4935,6 +4937,8 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
     if (!data || !data[0]) {
         return true;
     }
+    const auto hugetlb = !strcmp(config.fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE);
+    constexpr char MINIOS_FS_HUGETLB_PAGE_SIZE_KEY[] = "pagesize";
     const char* cursor = data;
     while (*cursor) {
         const char* end = cursor;
@@ -4947,6 +4951,9 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
         }
         const auto token_length = static_cast<usize>(end - cursor);
         if (equals == end) {
+            if (hugetlb) {
+                return false;
+            }
             if (tmpfs_option_key(cursor, token_length, "noswap")) {
                 if (!allow_uid_gid) {
                     return false;
@@ -5008,6 +5015,18 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
                 return false;
             }
             config.max_inodes = static_cast<u32>(inodes);
+        } else if (hugetlb) {
+            if (!tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_HUGETLB_PAGE_SIZE_KEY)) {
+                return false;
+            }
+            u64 bytes = 0;
+            bool percent = false;
+            if (!parse_tmpfs_number(value, value_length, bytes, percent) || percent) {
+                return false;
+            }
+            if (bytes != mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+                return false;
+            }
         } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "nr_blocks")) {
             if (!allow_uid_gid) {
                 return false;
@@ -5059,11 +5078,21 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
     TmpfsMountConfig config{};
     const auto is_tmpfs = fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_TMPFS_TYPE) == 0;
     const auto is_ramfs = fs_type && strcmp(fs_type, MINIOS_FS_MOUNT_RAMFS_TYPE) == 0;
-    if (!is_tmpfs && !is_ramfs) {
+    const auto is_hugetlb = fs_type && !strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE);
+    if (!is_tmpfs && !is_ramfs && !is_hugetlb) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    config.fs_type = is_ramfs ? MINIOS_FS_MOUNT_RAMFS_TYPE : MINIOS_FS_MOUNT_TMPFS_TYPE;
-    if (!parse_tmpfs_mount_options(data, config, is_tmpfs)) {
+    if (is_hugetlb) {
+        const auto* const task = sched::current();
+        if (!task || !task->process) {
+            return MINIOS_FS_ERROR_PERMISSION_CODE;
+        }
+        if (!proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+            return MINIOS_FS_ERROR_PERMISSION_CODE;
+        }
+    }
+    config.fs_type = fs_type;
+    if (!parse_tmpfs_mount_options(data, config, !is_ramfs)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     PathWrite paths;

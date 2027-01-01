@@ -16,9 +16,9 @@
 #include <sync/spinlock.hpp>
 
 namespace mm::detail {
-// A shared anonymous mapping inherits its addresses across fork and
-// splits. Only allocated blocks need a slot, even for sparse NORESERVE
-// mappings. The global reservation budget bounds this table.
+// Anonymous objects use inherited virtual addresses; named objects use
+// file offsets. Only allocated blocks need a slot, even for sparse
+// NORESERVE mappings. The global reservation budget bounds this table.
 struct SharedHugeObject {
     struct Slot {
         vaddr_t base = 0;
@@ -26,6 +26,7 @@ struct SharedHugeObject {
     };
     lib::Atomic<u32> refs{1};
     sync::IrqSpinLock lock;
+    u64 size_bytes = UINT64_MAX;
     Slot slots[MINIOS_MM_HUGETLB_POOL_LIMIT]{};
     usize count = 0;
 };
@@ -109,18 +110,20 @@ void add_slot(SharedHugeObject& object, vaddr_t base, Page* page) {
     ++object.count;
 }
 
-// Lock order: address space, anonymous object, charge owner. Only the
-// first successful fault charges and zeroes a block. The object owns one
-// reference independently of any installed PTE, including after DONTNEED.
-Page* map_shared(MmStruct& space, SharedHugeObject& object, vaddr_t base) {
-    sync::IrqLockGuard guard(object.lock);
-    Page* page = nullptr;
+Page* find_slot(const SharedHugeObject& object, u64 base) {
     for (usize index = 0; index < object.count; ++index) {
         if (object.slots[index].base == base) {
-            page = object.slots[index].page;
-            break;
+            return object.slots[index].page;
         }
     }
+    return nullptr;
+}
+
+// Lock order: address space, backing object, charge owner. Only the
+// first successful fault charges and zeroes a block. The object owns one
+// reference independently of any installed PTE, including after DONTNEED.
+Page* map_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
+    auto* page = find_slot(object, base);
     if (!page || !page->hugetlb.resident) {
         const auto fresh = !page;
         page = activate(space, base, page);
@@ -134,6 +137,47 @@ Page* map_shared(MmStruct& space, SharedHugeObject& object, vaddr_t base) {
     }
     buddy::get_page(buddy::page_to_pa(page));
     return page;
+}
+
+Page* private_block(MmStruct& space, vaddr_t base, Page* source) {
+    auto* const page = materialize(space, base);
+    if (!page) {
+        return nullptr;
+    }
+    auto* const data = arch::direct_ptr<u8>(buddy::page_to_pa(page));
+    if (source) {
+        memcpy(data, arch::direct_ptr<const u8>(buddy::page_to_pa(source)), MINIOS_MM_HUGETLB_BLOCK_BYTES);
+    } else {
+        memset(data, 0, MINIOS_MM_HUGETLB_BLOCK_BYTES);
+    }
+    return page;
+}
+
+Page* fault_block(MmStruct& space, const VmArea& area, vaddr_t base, bool write, u64& flags) {
+    auto* const object = area.shared_huge.get();
+    if (!object) {
+        return private_block(space, base, nullptr);
+    }
+    const auto file = (area.flags & MINIOS_MM_VMA_FILE_MASK) != 0;
+    const auto offset = file ? area.vm_pgoff * MINIOS_MM_PAGE_SIZE_BYTES + (base - area.start) : base;
+    sync::IrqLockGuard guard(object->lock);
+    if (offset >= object->size_bytes) {
+        return nullptr;
+    }
+    if (area.flags & MINIOS_MM_VMA_SHARED_MASK) {
+        flags |= sv39::MINIOS_MM_PTE_SHARED_HUGE_MASK;
+        return map_shared_locked(space, *object, offset);
+    }
+    // A private read can borrow a resident file block. A write must
+    // consume this mapping's own reservation, never the file's.
+    auto* const slot = find_slot(*object, offset);
+    auto* const source = slot && slot->hugetlb.resident ? slot : nullptr;
+    if (source && !write) {
+        flags = (flags & ~sv39::MINIOS_MM_PTE_WRITE_MASK) | sv39::MINIOS_MM_PTE_COW_MASK;
+        buddy::get_page(buddy::page_to_pa(source));
+        return source;
+    }
+    return private_block(space, base, source);
 }
 }  // namespace
 
@@ -158,12 +202,58 @@ SharedHugeRef::~SharedHugeRef() {
     put_shared(this->object_);
 }
 
-bool SharedHugeRef::create() {
+bool SharedHugeRef::create(u64 size_bytes) {
     if (this->object_) {
         return false;
     }
     this->object_ = new SharedHugeObject{};
-    return this->object_ != nullptr;
+    if (!this->object_) {
+        return false;
+    }
+    this->object_->size_bytes = size_bytes;
+    return true;
+}
+
+usize SharedHugeRef::read(u64 offset, void* out, usize length) const {
+    auto& object = *this->object_;
+    sync::IrqLockGuard guard(object.lock);
+    if (offset >= object.size_bytes) {
+        return 0;
+    }
+    const auto available = object.size_bytes - offset;
+    const auto bytes = length < available ? length : available;
+    usize copied = 0;
+    while (copied < bytes) {
+        const auto within = offset % MINIOS_MM_HUGETLB_BLOCK_BYTES;
+        const auto remaining = MINIOS_MM_HUGETLB_BLOCK_BYTES - within;
+        const auto chunk = bytes - copied < remaining ? bytes - copied : remaining;
+        auto* const slot = find_slot(object, offset - within);
+        auto* const dst = static_cast<u8*>(out) + copied;
+        if (slot && slot->hugetlb.resident) {
+            memcpy(dst, arch::direct_ptr<const u8>(buddy::page_to_pa(slot)) + within, chunk);
+        } else {
+            memset(dst, 0, chunk);
+        }
+        copied += chunk;
+        offset += chunk;
+    }
+    return copied;
+}
+
+void SharedHugeRef::resize(u64 size_bytes) {
+    auto& object = *this->object_;
+    sync::IrqLockGuard guard(object.lock);
+    object.size_bytes = size_bytes;
+    for (usize index = 0; index < object.count;) {
+        if (object.slots[index].base < size_bytes) {
+            ++index;
+            continue;
+        }
+        release_block(object.slots[index].page);
+        --object.count;
+        object.slots[index] = object.slots[object.count];
+        object.slots[object.count] = {};
+    }
 }
 
 HugeReservations::~HugeReservations() {
@@ -172,8 +262,14 @@ HugeReservations::~HugeReservations() {
     }
 }
 
-bool HugeReservations::prepare(MmStruct& space, vaddr_t start, vaddr_t end) {
+bool HugeReservations::prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* shared) {
     for (auto va = start; va < end; va += MINIOS_MM_HUGETLB_BLOCK_BYTES) {
+        if (shared) {
+            sync::IrqLockGuard guard(shared->lock);
+            if (find_slot(*shared, va)) {
+                continue;
+            }
+        }
         auto* const page = reserve_block(space, va);
         if (!page) {
             return false;
@@ -187,7 +283,13 @@ void HugeReservations::commit(MmStruct& space, SharedHugeObject* shared) {
     while (auto* link = this->pending_.pop_front()) {
         if (shared) {
             auto* const page = lib::container_of(link, &Page::link);
-            add_slot(*shared, page->hugetlb.address, page);
+            sync::IrqLockGuard guard(shared->lock);
+            // A NORESERVE alias may have faulted while preparing the VMA.
+            if (find_slot(*shared, page->hugetlb.address)) {
+                release_block(page);
+            } else {
+                add_slot(*shared, page->hugetlb.address, page);
+            }
         } else {
             space.hugetlb_reservations.push_back(link);
         }
@@ -206,7 +308,7 @@ void discard_hugetlb_locked(MmStruct& space, vaddr_t start, vaddr_t end) {
     }
 }
 
-bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address) {
+bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address, bool write) {
     const auto base = address & ~(MINIOS_MM_HUGETLB_BLOCK_BYTES - 1);
     paddr_t retired = 0;
     auto* const slot = sv39::prepare_megapage(space.page_table, base, retired);
@@ -217,18 +319,12 @@ bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address
         arch::smp::tlb_shootdown_mask(space.cpu_mask);
         buddy::free_page(retired);
     }
-    auto* const shared = area.shared_huge.get();
-    auto* const page = shared ? map_shared(space, *shared, base) : materialize(space, base);
+    auto flags = vma_to_pte_flags(area.flags) | MINIOS_MM_HUGETLB_PRESENT_FLAGS;
+    auto* const page = fault_block(space, area, base, write, flags);
     if (!page) {
         return false;
     }
     const auto pa = buddy::page_to_pa(page);
-    auto flags = vma_to_pte_flags(area.flags) | MINIOS_MM_HUGETLB_PRESENT_FLAGS;
-    if (shared) {
-        flags |= sv39::MINIOS_MM_PTE_SHARED_HUGE_MASK;
-    } else {
-        memset(arch::direct_ptr<u8>(pa), 0, MINIOS_MM_HUGETLB_BLOCK_BYTES);
-    }
     *slot = sv39::pa_to_pte(pa, flags);
     arch::sfence_vma();
     space.hugetlb_pages.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);

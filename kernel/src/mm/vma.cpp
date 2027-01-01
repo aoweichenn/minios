@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
+#include <fs/detail/hugetlbfs.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -869,6 +870,28 @@ void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa) {
     }
 }
 
+void detail::truncate_huge_mappings(fs::Inode& inode, u64 size_bytes) {
+    sync::IrqLockGuard registry(g_spaces_lock);
+    for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
+        auto* const space = lib::container_of(link, &MmStruct::registry_link);
+        sync::IrqLockGuard guard(space->lock);
+        for (auto* it = space->vmas.next; it != &space->vmas; it = it->next) {
+            const auto* const area = area_of(it);
+            if (area->vm_inode.get() != &inode) {
+                continue;
+            }
+            const auto offset = area->vm_pgoff * MINIOS_MM_PAGE_SIZE_BYTES;
+            const auto kept = size_bytes > offset ? size_bytes - offset : 0;
+            if (kept >= area->end - area->start) {
+                continue;
+            }
+            const auto start = area->start + kept;
+            discard_hugetlb_locked(*space, start, area->end);
+            unmap_range_locked(space, start, area->end);
+        }
+    }
+}
+
 void unmap_cached_pages(fs::Inode* inode) {
     // 最后一次 inode_put 可在释放 VMA 时触发，此时没有映射，不能重入地址空间锁。
     if (!inode->refcount.load()) {
@@ -1339,14 +1362,36 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     }
     area->flags =
         (request.prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
-    if (request.shared) {
-        if (!area->shared_huge.create()) {
-            return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+    if (request.file) {
+        auto* const inode = request.file->inode;
+        const auto* const backing = inode ? fs::detail::hugetlb_storage(*inode) : nullptr;
+        if (!backing || request.offset != align_down_mega(request.offset)) {
+            return MINIOS_MM_HUGETLB_MAP_INVALID;
         }
+        if (request.offset > inode->size || bytes > inode->size - request.offset) {
+            return MINIOS_MM_HUGETLB_MAP_INVALID;
+        }
+        area->vm_inode = MappedInode(inode);
+        area->vm_pgoff = request.offset >> MINIOS_MM_PAGE_OFFSET_BITS;
+        area->flags = (area->flags & ~MINIOS_MM_VMA_ANON_MASK) | MINIOS_MM_VMA_FILE_MASK;
+        area->shared_huge = *backing;
+        const auto readonly = !(request.file->flags & fs::MINIOS_FS_OPEN_RDWR_MODE) || fs::mount_readonly(*inode);
+        if (request.shared && readonly) {
+            area->flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
+        }
+        if (fs::mount_noexec(*inode)) {
+            area->flags |= MINIOS_MM_VMA_NOEXEC_MASK;
+        }
+    } else if (request.shared && !area->shared_huge.create()) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+    }
+    if (request.shared) {
         area->flags |= MINIOS_MM_VMA_SHARED_MASK;
     }
     detail::HugeReservations reservations;
-    if (request.reserve && !reservations.prepare(space, start, start + bytes)) {
+    auto* const shared = request.shared ? area->shared_huge.get() : nullptr;
+    const auto base = request.file && shared ? request.offset : start;
+    if (request.reserve && !reservations.prepare(space, base, base + bytes, shared)) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     if (request.placement == HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE &&
@@ -1354,7 +1399,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     auto* const pos = insertion_position(&space, start);
-    reservations.commit(space, area->shared_huge.get());
+    reservations.commit(space, shared);
     return static_cast<i64>(link_area_locked(&space, pos, area.release(), start, bytes));
 }
 
@@ -1379,6 +1424,9 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
             return false;
         }
         if (area->end > covered) {
+            if ((prot & MINIOS_MM_VMA_EXEC_MASK) && (area->flags & MINIOS_MM_VMA_NOEXEC_MASK)) {
+                return false;
+            }
             if ((prot & MINIOS_MM_VMA_WRITE_MASK) && (area->flags & MINIOS_MM_VMA_READONLY_SHARED_MASK)) {
                 return false;
             }

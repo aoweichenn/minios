@@ -8,7 +8,12 @@ namespace fs {
 // 成功后调用方分别 close 两端。两个输出必须不同，任一分配失败时返回 false 并保留两者原值。
 constexpr usize MINIOS_FS_PIPE_ATOMIC_BYTES = 4096;
 constexpr u32 MINIOS_FS_PIPE_NONBLOCK_MASK = 0x800;
-bool create_pipe(File*& out_read, File*& out_write, bool nonblocking = false);
+bool create_pipe(File*& out_read, File*& out_write, bool nonblocking = false, bool notifications = false);
+
+struct WatchQueue;
+// A file reference pins the queue. Returns null for ordinary pipes and
+// non-pipe files. O(1), no allocation or sleep.
+[[nodiscard]] WatchQueue* pipe_watch_queue(const File& file);
 
 // 调用者持有读端引用。等待时不持锁。锁内向回调借出连续前缀，回调不得阻塞、缺页或保留指针。
 // 回调失败不消费数据。返回实际字节数或负 errno，O(len)，不分配。

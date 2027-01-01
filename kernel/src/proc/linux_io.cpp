@@ -280,7 +280,10 @@ FileRef lookup(u64 number) {
 }
 
 i64 create_pipe(fs::FdTable& table, vaddr_t dst, u64 flags) {
-    if (flags & ~(MINIOS_PROC_LINUX_CLOEXEC_FLAG | fs::MINIOS_FS_PIPE_NONBLOCK_MASK)) {
+    constexpr u64 MINIOS_PROC_LINUX_NOTIFICATION_PIPE_FLAG = fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
+    constexpr u64 MINIOS_PROC_LINUX_PIPE_ALLOWED_FLAGS =
+        MINIOS_PROC_LINUX_CLOEXEC_FLAG | fs::MINIOS_FS_PIPE_NONBLOCK_MASK | MINIOS_PROC_LINUX_NOTIFICATION_PIPE_FLAG;
+    if (flags & ~MINIOS_PROC_LINUX_PIPE_ALLOWED_FLAGS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto prepared = syscall::prepare_user_write(dst, 2 * sizeof(i32));
@@ -289,7 +292,8 @@ i64 create_pipe(fs::FdTable& table, vaddr_t dst, u64 flags) {
     }
     fs::File* reader = nullptr;
     fs::File* writer = nullptr;
-    const auto created = fs::create_pipe(reader, writer, flags & fs::MINIOS_FS_PIPE_NONBLOCK_MASK);
+    const auto created = fs::create_pipe(reader, writer, flags & fs::MINIOS_FS_PIPE_NONBLOCK_MASK,
+                                         flags & MINIOS_PROC_LINUX_NOTIFICATION_PIPE_FLAG);
     if (!created) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }

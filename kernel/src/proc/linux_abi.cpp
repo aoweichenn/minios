@@ -307,6 +307,7 @@ constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_PERSISTENT = 22;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_MOVE = 30;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_CAPABILITIES = 31;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_WATCH_KEY = 32;
 constexpr usize MINIOS_PROC_LINUX_KEY_TYPE_BYTES = 32;
 constexpr usize MINIOS_PROC_LINUX_KEY_DESC_BYTES = 64;
 constexpr usize MINIOS_PROC_LINUX_KEY_DESCRIBE_LINE_BYTES = 192;
@@ -5008,6 +5009,17 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
     if (option == MINIOS_PROC_LINUX_KEYCTL_MOVE) {
         return fs::keyring_move(task, static_cast<i64>(arg2), static_cast<i64>(arg3), static_cast<i64>(arg4),
                                 static_cast<u32>(arg5));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_WATCH_KEY) {
+        const auto file = detail::lookup(arg3);
+        if (!file) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        auto* const queue = fs::pipe_watch_queue(*file);
+        if (!queue) {
+            return MINIOS_PROC_LINUX_ENODEV_CODE;
+        }
+        return fs::keyring_watch(task, static_cast<i32>(arg2), *queue, static_cast<i32>(arg4));
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_CAPABILITIES) {
         u8 caps[MINIOS_PROC_LINUX_KEY_CAPABILITIES_BYTES]{};

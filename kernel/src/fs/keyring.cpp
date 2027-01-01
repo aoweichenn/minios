@@ -1,4 +1,5 @@
 #include <arch/timer.hpp>
+#include <fs/detail/watch_queue.hpp>
 #include <fs/keyring.hpp>
 #include <lib/pkcs7.hpp>
 #include <lib/string.hpp>
@@ -134,6 +135,21 @@ KeyObject g_keyring_objects[MINIOS_FS_KEYRING_OBJECT_LIMIT]{};
 UserKeyringRecord g_user_keyrings[MINIOS_FS_KEYRING_USER_KEYRING_LIMIT]{};
 u32 g_next_keyring_serial = MINIOS_FS_KEYRING_FIRST_SERIAL;
 bool g_keyring_initialized = false;
+
+enum class KeyEvent : u8 {
+    MINIOS_FS_KEYRING_NOTIFY_INSTANTIATED = 0,
+    MINIOS_FS_KEYRING_NOTIFY_UPDATED = 1,
+    MINIOS_FS_KEYRING_NOTIFY_LINKED = 2,
+    MINIOS_FS_KEYRING_NOTIFY_UNLINKED = 3,
+    MINIOS_FS_KEYRING_NOTIFY_CLEARED = 4,
+    MINIOS_FS_KEYRING_NOTIFY_REVOKED = 5,
+    MINIOS_FS_KEYRING_NOTIFY_INVALIDATED = 6,
+    MINIOS_FS_KEYRING_NOTIFY_SETATTR = 7,
+};
+
+void notify_locked(const KeyObject& key, KeyEvent event, u32 auxiliary = 0) {
+    detail::publish_key(key.serial, static_cast<u8>(event), auxiliary);
+}
 
 u64 now_ticks() {
     return arch::timer::ticks();
@@ -297,6 +313,7 @@ void release_object_locked(usize index) {
     if (!object.used || object.permanent) {
         return;
     }
+    detail::retire_key(object.serial);
     if (object.kind == KeyKind::MINIOS_FS_KEYRING_KIND_RING) {
         while (object.member_count > 0) {
             --object.member_count;
@@ -497,6 +514,7 @@ i64 link_object_locked(usize key_index, usize ring_index) {
     }
     ring.members[ring.member_count++] = key.serial;
     ++key.refs;
+    notify_locked(ring, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_LINKED, key.serial);
     return 0;
 }
 
@@ -511,6 +529,7 @@ i64 unlink_object_locked(usize key_index, usize ring_index) {
             ring.members[j - 1] = ring.members[j];
         }
         --ring.member_count;
+        notify_locked(ring, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_UNLINKED, serial);
         drop_reference_locked(key_index);
         return 0;
     }
@@ -519,6 +538,7 @@ i64 unlink_object_locked(usize key_index, usize ring_index) {
 
 void clear_ring_members_locked(usize ring_index) {
     auto& ring = g_keyring_objects[ring_index];
+    notify_locked(ring, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_CLEARED);
     while (ring.member_count > 0) {
         --ring.member_count;
         const auto member_serial = ring.members[ring.member_count];
@@ -1123,6 +1143,7 @@ i64 keyring_add_key(sched::Task& task, const char* type, const char* description
             if (payload_size) {
                 memcpy(member.payload, payload, payload_size);
             }
+            notify_locked(member, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_UPDATED);
         }
         return existing;
     }
@@ -1697,8 +1718,10 @@ i64 keyring_instantiate(sched::Task& task, i64 key_id, const u8* payload, usize 
     }
     target.request_key_reject_error = 0;
     target.state = MINIOS_FS_KEYRING_STATE_VALID;
+    notify_locked(target, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_INSTANTIATED);
     auto& auth = g_keyring_objects[auth_index];
     auth.state = MINIOS_FS_KEYRING_STATE_INVALIDATED;
+    notify_locked(auth, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_INVALIDATED);
     task.request_key_auth_serial = 0;
     drop_reference_locked(auth_index);
     return 0;
@@ -1755,8 +1778,10 @@ i64 keyring_reject(sched::Task& task, i64 key_id, u32 timeout, u32 error, i64 ri
     } else {
         target.expiry_tick = MINIOS_FS_KEYRING_NEVER_EXPIRES;
     }
+    notify_locked(target, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_INSTANTIATED, 0U - error);
     auto& auth = g_keyring_objects[auth_index];
     auth.state = MINIOS_FS_KEYRING_STATE_INVALIDATED;
+    notify_locked(auth, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_INVALIDATED);
     task.request_key_auth_serial = 0;
     drop_reference_locked(auth_index);
     return 0;
@@ -1823,6 +1848,7 @@ i64 keyring_update(sched::Task& task, i64 key_id, const u8* payload, usize paylo
     if (payload_size) {
         memcpy(object.payload, payload, payload_size);
     }
+    notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_UPDATED);
     return 0;
 }
 
@@ -1847,7 +1873,10 @@ i64 keyring_revoke(sched::Task& task, i64 key_id) {
     if (is_expired_locked(object)) {
         return MINIOS_FS_KEYRING_ERR_EKEYEXPIRED;
     }
-    object.state = MINIOS_FS_KEYRING_STATE_REVOKED;
+    if (object.state != MINIOS_FS_KEYRING_STATE_REVOKED) {
+        object.state = MINIOS_FS_KEYRING_STATE_REVOKED;
+        notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_REVOKED);
+    }
     return 0;
 }
 
@@ -1873,6 +1902,7 @@ i64 keyring_invalidate(sched::Task& task, i64 key_id) {
         return MINIOS_FS_KEYRING_ERR_EKEYEXPIRED;
     }
     object.state = MINIOS_FS_KEYRING_STATE_INVALIDATED;
+    notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_INVALIDATED);
     return 0;
 }
 
@@ -1990,6 +2020,7 @@ i64 keyring_restrict(sched::Task& task, i64 ring_id) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
     ring.restricted = true;
+    notify_locked(ring, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_SETATTR);
     return 0;
 }
 
@@ -2016,6 +2047,7 @@ i64 keyring_setperm(sched::Task& task, i64 key_id, u32 perm) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
     object.perm = perm;
+    notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_SETATTR);
     return 0;
 }
 
@@ -2062,6 +2094,7 @@ i64 keyring_chown(sched::Task& task, i64 key_id, i64 uid, i64 gid) {
     if (gid != -1) {
         object.gid = static_cast<u32>(gid);
     }
+    notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_SETATTR);
     return 0;
 }
 
@@ -2086,16 +2119,14 @@ i64 keyring_set_timeout(sched::Task& task, i64 key_id, i64 seconds) {
     }
     if (seconds <= 0) {
         object.expiry_tick = MINIOS_FS_KEYRING_NEVER_EXPIRES;
-        return 0;
+    } else {
+        const auto now = now_ticks();
+        const auto seconds_u64 = static_cast<u64>(seconds);
+        const auto max_seconds = (UINT64_MAX - now) / MINIOS_FS_KEYRING_TICKS_PER_SECOND;
+        object.expiry_tick =
+            seconds_u64 > max_seconds ? UINT64_MAX : now + seconds_u64 * MINIOS_FS_KEYRING_TICKS_PER_SECOND;
     }
-    const auto now = now_ticks();
-    const auto seconds_u64 = static_cast<u64>(seconds);
-    const auto max_seconds = (UINT64_MAX - now) / MINIOS_FS_KEYRING_TICKS_PER_SECOND;
-    if (seconds_u64 > max_seconds) {
-        object.expiry_tick = UINT64_MAX;
-        return 0;
-    }
-    object.expiry_tick = now + seconds_u64 * MINIOS_FS_KEYRING_TICKS_PER_SECOND;
+    notify_locked(object, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_SETATTR);
     return 0;
 }
 
@@ -2187,6 +2218,31 @@ i64 keyring_move(sched::Task& task, i64 key_id, i64 from_ring, i64 to_ring, u32 
         return linked;
     }
     return unlink_object_locked(key_index, from_index);
+}
+
+i64 keyring_watch(sched::Task& task, i64 key_id, WatchQueue& queue, i32 tag) {
+    if (tag < -1 || tag > UINT8_MAX) {
+        return MINIOS_FS_KEYRING_ERR_EINVAL;
+    }
+    sync::IrqLockGuard guard(g_keyring_lock);
+    ensure_initialized_locked();
+    const auto serial = resolve_serial_locked(&task, key_id, true, false);
+    if (serial < 0) {
+        return serial;
+    }
+    usize index = 0;
+    if (!find_slot_locked(static_cast<u32>(serial), index)) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    const auto& object = g_keyring_objects[index];
+    if (!has_permission_locked(object, &task, MINIOS_FS_KEYRING_PERMISSION_VIEW)) {
+        return MINIOS_FS_KEYRING_ERR_EACCES;
+    }
+    const auto state = state_error_locked(object);
+    if (tag >= 0 && state < 0) {
+        return state;
+    }
+    return detail::subscribe_key(queue, object.serial, tag);
 }
 
 i64 keyring_capabilities(u8* out, usize capacity, usize& required) {
@@ -2336,6 +2392,7 @@ i64 keyring_verity_add_cert(const char* description, const u8* cert, usize cert_
         }
         member.size = static_cast<u32>(cert_size);
         memcpy(member.payload, cert, cert_size);
+        notify_locked(member, KeyEvent::MINIOS_FS_KEYRING_NOTIFY_UPDATED);
         return existing;
     }
     if (count_kind_locked(KeyKind::MINIOS_FS_KEYRING_KIND_ASYMMETRIC) >= MINIOS_FS_KEYRING_CERT_LIMIT) {

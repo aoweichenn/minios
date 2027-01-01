@@ -2213,7 +2213,23 @@ constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT = 22;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_MOVE = 30;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_CAPABILITIES = 31;
-constexpr uint32_t MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED = 0x61;
+constexpr uint32_t MINIOS_LAB_FS_KEYCTL_WATCH_KEY = 32;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_SIZE_REQUEST = 0x5760;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_FILTER_REQUEST = 0x5761;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_RING_TAG = 19;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_KEY_TAG = 27;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_UPDATE_SUBTYPE = 1;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_LINK_SUBTYPE = 2;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_UNLINK_SUBTYPE = 3;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_REVOKE_SUBTYPE = 5;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_ATTRIBUTE_SUBTYPE = 7;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_TAG_SHIFT = 8;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_SUBTYPE_SHIFT = 24;
+constexpr uint32_t MINIOS_LAB_FS_WATCH_TAG_MASK = 0xff00;
+constexpr size_t MINIOS_LAB_FS_WATCH_HEADER_BYTES = 8;
+constexpr size_t MINIOS_LAB_FS_WATCH_SUBTYPE_WORDS = 8;
+constexpr uint8_t MINIOS_LAB_FS_KEY_CAPABILITY_NOTIFY_BIT = 0x04;
+constexpr uint32_t MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED = 0xe3;
 constexpr size_t MINIOS_LAB_FS_KEY_CAPABILITY_BYTES = 2;
 constexpr uint32_t MINIOS_LAB_FS_KEY_MOVE_EXCL_FLAG = 1;
 constexpr uint32_t MINIOS_LAB_FS_KEY_PERMISSION_RING_OTHER_SEARCH_ONLY = 0x3f3f0008;
@@ -33962,6 +33978,180 @@ bool overlay_fsverity_signed_rejected(const char* file, const uint8_t* signature
     return !enabled && observed == expected_errno;
 }
 
+struct LabKeyNotification {
+    uint32_t kind;
+    uint32_t info;
+    uint32_t serial;
+    uint32_t auxiliary;
+};
+
+bool key_event(int32_t fd, uint32_t subtype, uint32_t tag, uint32_t serial, uint32_t auxiliary) {
+    LabKeyNotification note{};
+    if (read(fd, &note, sizeof(note)) != static_cast<ssize_t>(sizeof(note))) {
+        return false;
+    }
+    if (note.kind != (1U | (subtype << MINIOS_LAB_FS_WATCH_SUBTYPE_SHIFT)) ||
+        note.info != (sizeof(note) | (tag << MINIOS_LAB_FS_WATCH_TAG_SHIFT))) {
+        return false;
+    }
+    return note.serial == serial && note.auxiliary == auxiliary;
+}
+
+bool key_watch_remove_event(int32_t fd, uint32_t tag) {
+    LabKeyNotification note{};
+    if (read(fd, &note, sizeof(note)) != static_cast<ssize_t>(MINIOS_LAB_FS_WATCH_HEADER_BYTES)) {
+        return false;
+    }
+    return note.kind == 0 && note.info == (MINIOS_LAB_FS_WATCH_HEADER_BYTES | (tag << MINIOS_LAB_FS_WATCH_TAG_SHIFT));
+}
+
+bool key_watch_filter(int32_t fd, uint32_t key) {
+    struct Filter {
+        uint32_t count = 1;
+        uint32_t reserved = 0;
+        uint32_t type = 1;
+        uint32_t value = MINIOS_LAB_FS_WATCH_KEY_TAG << MINIOS_LAB_FS_WATCH_TAG_SHIFT;
+        uint32_t mask = MINIOS_LAB_FS_WATCH_TAG_MASK;
+        uint32_t subtypes[MINIOS_LAB_FS_WATCH_SUBTYPE_WORDS]{};
+    } filter;
+    filter.subtypes[0] = 1U << MINIOS_LAB_FS_WATCH_UPDATE_SUBTYPE;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_WATCH_FILTER_REQUEST, &filter)) {
+        return false;
+    }
+    filter.mask |= 1;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_WATCH_FILTER_REQUEST, &filter) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT, key, 0, 0, 0) ||
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, key, "y", 1, 0)) {
+        return false;
+    }
+    if (!key_event(fd, MINIOS_LAB_FS_WATCH_UPDATE_SUBTYPE, MINIOS_LAB_FS_WATCH_KEY_TAG, key, 0)) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_WATCH_FILTER_REQUEST, 0) ||
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SETPERM, key, MINIOS_LAB_FS_KEY_PERMISSION_OWNER_ALL, 0, 0)) {
+        return false;
+    }
+    return key_event(fd, MINIOS_LAB_FS_WATCH_ATTRIBUTE_SUBTYPE, MINIOS_LAB_FS_WATCH_KEY_TAG, key, 0);
+}
+
+bool key_watch_overflow(int32_t fd, uint32_t key) {
+    constexpr size_t MINIOS_LAB_FS_WATCH_PAGE_RECORDS = 32;
+    constexpr uint32_t MINIOS_LAB_FS_WATCH_LOSS_KIND = 1U << MINIOS_LAB_FS_WATCH_SUBTYPE_SHIFT;
+    for (size_t i = 0; i <= MINIOS_LAB_FS_WATCH_PAGE_RECORDS; ++i) {
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UPDATE, key, "z", 1, 0)) {
+            return false;
+        }
+    }
+    LabKeyNotification records[MINIOS_LAB_FS_WATCH_PAGE_RECORDS]{};
+    if (read(fd, records, sizeof(records)) != static_cast<ssize_t>(sizeof(records))) {
+        return false;
+    }
+    for (const auto& record : records) {
+        if (record.serial != key || record.auxiliary != 0) {
+            return false;
+        }
+    }
+    LabKeyNotification loss{};
+    if (read(fd, &loss, sizeof(loss)) != static_cast<ssize_t>(MINIOS_LAB_FS_WATCH_HEADER_BYTES)) {
+        return false;
+    }
+    return loss.kind == MINIOS_LAB_FS_WATCH_LOSS_KIND && loss.info == MINIOS_LAB_FS_WATCH_HEADER_BYTES;
+}
+
+bool key_watch_delivery(int32_t fd, int32_t writer, int32_t ep, uint32_t ring) {
+    constexpr int32_t MINIOS_LAB_FS_WATCH_INVALID_TAG = 256;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_WATCH_SIZE_REQUEST, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, writer, MINIOS_LAB_FS_WATCH_SIZE_REQUEST, 1) != 0) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_WATCH_SIZE_REQUEST, 1) != -1 || errno != EBUSY) {
+        return false;
+    }
+    if (write(writer, "x", 1) != -1 || errno != EXDEV) {
+        return false;
+    }
+    const auto watch = [&](uint32_t id, int32_t target, int32_t tag) {
+        return syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_WATCH_KEY, id, target, tag, 0);
+    };
+    if (watch(ring, fd, MINIOS_LAB_FS_WATCH_INVALID_TAG) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (watch(ring, fd, MINIOS_LAB_FS_WATCH_RING_TAG) != 0) {
+        return false;
+    }
+    if (watch(ring, writer, 1) != -1 || errno != EBUSY) {
+        return false;
+    }
+    epoll_event event{};
+    event.events = EPOLLIN;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event) || epoll_wait(ep, &event, 1, 0) != 0) {
+        return false;
+    }
+    const auto added = syscall(SYS_add_key, "user", "notify-item", "x", 1, ring);
+    if (added <= 0 || epoll_wait(ep, &event, 1, 0) != 1) {
+        return false;
+    }
+    const auto key = static_cast<uint32_t>(added);
+    LabKeyNotification note{};
+    if (read(fd, &note, sizeof(note) - 1) != -1 || errno != ENOBUFS) {
+        return false;
+    }
+    if (syscall(SYS_read, fd, nullptr, sizeof(note)) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (!key_event(fd, MINIOS_LAB_FS_WATCH_LINK_SUBTYPE, MINIOS_LAB_FS_WATCH_RING_TAG, ring, key) ||
+        epoll_wait(ep, &event, 1, 0) != 0) {
+        return false;
+    }
+    if (watch(key, writer, MINIOS_LAB_FS_WATCH_KEY_TAG) || !key_watch_filter(fd, key)) {
+        return false;
+    }
+    if (!key_watch_overflow(fd, key)) {
+        return false;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_REVOKE, key, 0, 0, 0) ||
+        !key_event(fd, MINIOS_LAB_FS_WATCH_REVOKE_SUBTYPE, MINIOS_LAB_FS_WATCH_KEY_TAG, key, 0)) {
+        return false;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, key, ring, 0, 0) ||
+        !key_event(fd, MINIOS_LAB_FS_WATCH_UNLINK_SUBTYPE, MINIOS_LAB_FS_WATCH_RING_TAG, ring, key)) {
+        return false;
+    }
+    if (!key_watch_remove_event(fd, MINIOS_LAB_FS_WATCH_KEY_TAG) || watch(ring, writer, -1)) {
+        return false;
+    }
+    if (!key_watch_remove_event(fd, MINIOS_LAB_FS_WATCH_RING_TAG) || read(fd, &note, sizeof(note)) != -1) {
+        return false;
+    }
+    return errno == EAGAIN && watch(ring, fd, MINIOS_LAB_FS_WATCH_RING_TAG) == 0;
+}
+
+bool key_watch_checks(uint32_t session) {
+    constexpr size_t MINIOS_LAB_FS_WATCH_PIPE_ENDPOINTS = 2;
+    int32_t endpoints[MINIOS_LAB_FS_WATCH_PIPE_ENDPOINTS]{};
+    if (syscall(SYS_pipe2, endpoints, O_EXCL | O_NONBLOCK | O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto shared = dup(endpoints[0]);
+    close(endpoints[0]);
+    const auto ep = epoll_create1(0);
+    const auto ring = syscall(SYS_add_key, "keyring", "notify-ring", nullptr, 0, session);
+    const auto descriptors = shared >= 0 && ep >= 0;
+    const auto ready = descriptors && ring > 0;
+    const auto passed = ready && key_watch_delivery(shared, endpoints[1], ep, static_cast<uint32_t>(ring));
+    close(ep);
+    close(shared);
+    close(endpoints[1]);
+    // The final subscription was still armed at close. Dropping the watched
+    // keyring must no longer touch either endpoint.
+    const auto removed = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, ring, session, 0, 0);
+    return passed && !removed;
+}
+
 int32_t run_keyring_abi_checks() {
     uint8_t capabilities[MINIOS_LAB_FS_KEY_CAPABILITY_BYTES]{0xaa, 0xaa};
     auto result = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_CAPABILITIES, 0, 0, 0, 0);
@@ -33972,13 +34162,18 @@ int32_t run_keyring_abi_checks() {
     if (result != static_cast<long>(MINIOS_LAB_FS_KEY_CAPABILITY_BYTES)) {
         return 1;
     }
-    if (capabilities[0] != MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED || capabilities[1] != 0) {
+    if (capabilities[0] != MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED ||
+        capabilities[1] != MINIOS_LAB_FS_KEY_CAPABILITY_NOTIFY_BIT) {
         return 1;
     }
     const auto session =
         syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-keyring-session", 0, 0, 0);
     if (session <= 0) {
         return 2;
+    }
+    if (!key_watch_checks(static_cast<uint32_t>(session))) {
+        constexpr int32_t MINIOS_LAB_FS_KEY_WATCH_ERROR = 159;
+        return MINIOS_LAB_FS_KEY_WATCH_ERROR;
     }
     if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID,
                 static_cast<long>(MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING), 0, 0, 0) != session) {

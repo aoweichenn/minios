@@ -1,10 +1,12 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <fs/detail/watch_queue.hpp>
 #include <fs/pipe.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <proc/syscall.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
@@ -17,6 +19,13 @@ constexpr usize MINIOS_FS_PIPE_PAGE_ORDER = 4;
 constexpr usize MINIOS_FS_PIPE_BUFFER_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_FS_PIPE_PAGE_ORDER;
 constexpr isize MINIOS_FS_PIPE_RETRY_ERROR = -11;
 constexpr isize MINIOS_FS_PIPE_FAULT_ERROR = -14;
+constexpr isize MINIOS_FS_PIPE_WATCH_SHORT_ERROR = -105;
+constexpr isize MINIOS_FS_PIPE_WATCH_WRITE_ERROR = -18;
+constexpr i64 MINIOS_FS_PIPE_WATCH_IOCTL_ERROR = -25;
+constexpr i64 MINIOS_FS_PIPE_WATCH_INVALID_ERROR = -22;
+constexpr i64 MINIOS_FS_PIPE_WATCH_BUSY_ERROR = -16;
+constexpr u64 MINIOS_FS_PIPE_WATCH_SIZE_REQUEST = 0x5760;
+constexpr u64 MINIOS_FS_PIPE_WATCH_FILTER_REQUEST = 0x5761;
 static_assert(MINIOS_FS_PIPE_ATOMIC_BYTES <= MINIOS_FS_PIPE_BUFFER_BYTES);
 
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
@@ -30,6 +39,7 @@ struct PipeBuf {
 #endif
     sync::IrqSpinLock lock;
     u8* data = nullptr;
+    WatchQueue* watch = nullptr;
     usize head = 0;
     usize tail = 0;
     usize count = 0;
@@ -41,7 +51,12 @@ struct PipeBuf {
     PipeBuf() = default;
     PipeBuf(const PipeBuf&) = delete;
     PipeBuf& operator=(const PipeBuf&) = delete;
+    [[nodiscard]] bool readable() const { return this->watch ? this->watch->buffer.readable() : this->count != 0; }
     ~PipeBuf() {
+        if (this->watch) {
+            detail::detach_watches(*this->watch);
+            delete this->watch;
+        }
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
         {
             sync::IrqLockGuard guard(g_sample_lock);
@@ -96,6 +111,27 @@ PipeSample take_pipe_sample() {
 #endif
 
 namespace {
+isize read_notifications(detail::WatchBuffer& queue, void* buffer, usize length, vaddr_t address, PipeSink publish) {
+    usize copied = 0;
+    while (queue.readable()) {
+        const auto record = queue.front();
+        const auto bytes = record.size();
+        if (bytes > length - copied) {
+            return copied ? static_cast<isize>(copied) : MINIOS_FS_PIPE_WATCH_SHORT_ERROR;
+        }
+        if (publish) {
+            if (!publish(address + copied, &record, bytes)) {
+                return copied ? static_cast<isize>(copied) : MINIOS_FS_PIPE_FAULT_ERROR;
+            }
+        } else {
+            memcpy(static_cast<u8*>(buffer) + copied, &record, bytes);
+        }
+        copied += bytes;
+        queue.consume();
+    }
+    return static_cast<isize>(copied);
+}
+
 isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) {
     auto* end = static_cast<PipeEnd*>(f->priv);
     if (!end || end->is_write) {
@@ -110,18 +146,21 @@ isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) 
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
     for (;;) {
-        const auto ready = wait_for_pipe(*p, nonblocking, [&]() { return p->count > 0 || p->writers == 0; });
+        const auto ready = wait_for_pipe(*p, nonblocking, [&]() { return p->readable() || p->writers == 0; });
         if (!ready) {
             return sched::MINIOS_SCHED_IO_CANCELED_ERROR;
         }
 
         sync::IrqLockGuard g(p->lock);
         // 另一个读者可能已取走数据，只有写者全部退出才是真正的 EOF。
-        if (!p->count && p->writers) {
+        if (!p->readable() && p->writers) {
             if (nonblocking) {
                 return MINIOS_FS_PIPE_RETRY_ERROR;
             }
             continue;
+        }
+        if (p->watch) {
+            return read_notifications(p->watch->buffer, buf, len, address, publish);
         }
         got = len < p->count ? len : p->count;
         const auto tail_bytes = MINIOS_FS_PIPE_BUFFER_BYTES - p->head;
@@ -165,6 +204,9 @@ isize pipe_write(File* f, const void* buf, usize len) {
         return -1;
     }
     PipeBuf* p = end->pipe;
+    if (p->watch) {
+        return MINIOS_FS_PIPE_WATCH_WRITE_ERROR;
+    }
 
     const auto* src = static_cast<const u8*>(buf);
     const auto nonblocking = (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
@@ -232,14 +274,14 @@ u32 pipe_poll(File* f, sched::WaitQueueHead** out_wq) {
     u32 revents = 0;
     sync::IrqLockGuard g(p->lock);
     if (!end->is_write) {
-        if (p->count > 0) {
+        if (p->readable()) {
             revents |= MINIOS_FS_POLL_IN_MASK;
         }
         if (p->writers == 0) {
             revents |= (MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_HUP_MASK);
         }
     } else {
-        if (p->count < MINIOS_FS_PIPE_BUFFER_BYTES) {
+        if (!p->watch && p->count < MINIOS_FS_PIPE_BUFFER_BYTES) {
             revents |= MINIOS_FS_POLL_OUT_MASK;
         }
         if (p->readers == 0) {
@@ -280,12 +322,46 @@ void pipe_close(File* f) {
     }
 }
 
+i64 pipe_ioctl(File* file, u64 request, u64 argument) {
+    auto* const queue = pipe_watch_queue(*file);
+    if (!queue) {
+        return MINIOS_FS_PIPE_WATCH_IOCTL_ERROR;
+    }
+    if (request == MINIOS_FS_PIPE_WATCH_SIZE_REQUEST) {
+        sync::IrqLockGuard guard(queue->lock);
+        if (queue->buffer.capacity()) {
+            return MINIOS_FS_PIPE_WATCH_BUSY_ERROR;
+        }
+        return queue->buffer.resize(argument) ? 0 : MINIOS_FS_PIPE_WATCH_INVALID_ERROR;
+    }
+    if (request != MINIOS_FS_PIPE_WATCH_FILTER_REQUEST) {
+        return MINIOS_FS_PIPE_WATCH_IOCTL_ERROR;
+    }
+    detail::WatchFilter filter{};
+    if (argument) {
+        constexpr usize MINIOS_FS_PIPE_WATCH_FILTER_HEADER_BYTES = __builtin_offsetof(detail::WatchFilter, rules);
+        if (!proc::syscall::copy_from_user(&filter, argument, MINIOS_FS_PIPE_WATCH_FILTER_HEADER_BYTES)) {
+            return MINIOS_FS_PIPE_FAULT_ERROR;
+        }
+        if (!filter.count || filter.count > detail::MINIOS_FS_WATCH_FILTER_LIMIT) {
+            return MINIOS_FS_PIPE_WATCH_INVALID_ERROR;
+        }
+        const auto bytes = filter.count * sizeof(detail::WatchRule);
+        if (!proc::syscall::copy_from_user(filter.rules, argument + MINIOS_FS_PIPE_WATCH_FILTER_HEADER_BYTES, bytes)) {
+            return MINIOS_FS_PIPE_FAULT_ERROR;
+        }
+    }
+    sync::IrqLockGuard guard(queue->lock);
+    return queue->buffer.set_filter(filter) ? 0 : MINIOS_FS_PIPE_WATCH_INVALID_ERROR;
+}
+
 const FileOps MINIOS_FS_PIPE_FILE_OPS = {
     .read = pipe_read,
     .write = pipe_write,
     .poll = pipe_poll,
     .sync = nullptr,
     .close = pipe_close,
+    .ioctl = pipe_ioctl,
 };
 
 File* attach_end(PipeBuf* pipe, bool is_write) {
@@ -308,7 +384,14 @@ isize read_pipe(File& file, usize len, vaddr_t address, PipeSink publish) {
     return receive(&file, nullptr, len, address, publish);
 }
 
-bool create_pipe(File*& out_read, File*& out_write, bool nonblocking) {
+WatchQueue* pipe_watch_queue(const File& file) {
+    if (file.fops != &MINIOS_FS_PIPE_FILE_OPS || !file.priv) {
+        return nullptr;
+    }
+    return static_cast<const PipeEnd*>(file.priv)->pipe->watch;
+}
+
+bool create_pipe(File*& out_read, File*& out_write, bool nonblocking, bool notifications) {
     if (&out_read == &out_write) {
         return false;
     }
@@ -316,12 +399,19 @@ bool create_pipe(File*& out_read, File*& out_write, bool nonblocking) {
     if (!buffer) {
         return false;
     }
-    const auto pa = mm::buddy::alloc_kernel_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
-    if (!pa) {
-        return false;
-    }
-    buffer->data = arch::direct_ptr<u8>(pa);
     buffer->poll_wq.init("pipe");
+    if (notifications) {
+        buffer->watch = new WatchQueue{buffer->lock, buffer->poll_wq};
+        if (!buffer->watch) {
+            return false;
+        }
+    } else {
+        const auto pa = mm::buddy::alloc_kernel_pages(MINIOS_FS_PIPE_PAGE_ORDER, true);
+        if (!pa) {
+            return false;
+        }
+        buffer->data = arch::direct_ptr<u8>(pa);
+    }
     auto* reader = attach_end(buffer.get(), false);
     if (!reader) {
         return false;

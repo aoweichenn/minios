@@ -162,6 +162,7 @@ CXX_SRCS := \
 	kernel/src/fs/overlayfs.cpp \
 	kernel/src/fs/cowfs.cpp \
 	kernel/src/fs/pipe.cpp \
+	kernel/src/fs/watch_queue.cpp \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
 	kernel/src/net/ipsec.cpp \

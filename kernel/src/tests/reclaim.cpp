@@ -6,6 +6,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -379,6 +380,97 @@ void check_cgroup_swap_limit() {
     lib::kprintf("[reclaim] cgroup memory.swap limit: PASS\n");
 }
 
+__attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruct& space) {
+    constexpr char MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME[] = "cache";
+    auto* const cache = proc::container::cgroup_create_child(&parent, MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME);
+    KASSERT(cache, "protect: cache group");
+    fs::Inode inode{};
+    inode.init_lists();
+    {
+        proc::container::AllocationScope scope(cache);
+        auto* const page = fs::page_cache::get_page(&inode, 0);
+        KASSERT(page, "protect: private cache fixture");
+        fs::page_cache::release_page(page);
+    }
+    cache->memory_low_pages = cache->memory_current_pages;
+    KASSERT(cache->memory_low_pages, "protect: cache page has no owner");
+    KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: unprotected page unavailable");
+    KASSERT(space.swap_pages == 1 && !inode.cached_pages.empty(), "protect: low cache evicted before unprotected RSS");
+    KASSERT(cache->memory_low_events == 0, "protect: premature low event");
+    cache->memory_min_pages = cache->memory_low_pages;
+    KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1), "protect: minimum cache evicted");
+    cache->memory_min_pages = 0;
+    auto* const pinned = fs::page_cache::get_page(&inode, 0);
+    KASSERT(pinned, "protect: pin cache page");
+    KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1), "protect: pinned page evicted");
+    fs::page_cache::release_page(pinned);
+    KASSERT(cache->memory_low_events == 0, "protect: failed eviction counted");
+    KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: cache fallback failed");
+    KASSERT(inode.cached_pages.empty() && cache->memory_low_events_local == 1, "protect: cache low event missing");
+    KASSERT(proc::container::cgroup_remove_child(&parent, MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME),
+            "protect: cache group removal");
+    proc::container::destroy_cgroup(cache);
+}
+
+__attribute__((noinline)) void check_cgroup_reclaim_protection() {
+    constexpr char MINIOS_TESTS_RECLAIM_PROTECTION_PARENT[] = "protect-reclaim";
+    constexpr char MINIOS_TESTS_RECLAIM_PROTECTION_LEAF[] = "leaf";
+    constexpr u8 MINIOS_TESTS_RECLAIM_PROTECTION_PATTERN = 0x5C;
+    const auto groups_before = proc::container::group_count();
+    auto* const parent = proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_PROTECTION_PARENT, 0, 0);
+    KASSERT(parent != nullptr, "protect: parent fixture");
+    auto* const group = proc::container::cgroup_create_child(parent, MINIOS_TESTS_RECLAIM_PROTECTION_LEAF);
+    KASSERT(group != nullptr, "protect: leaf fixture");
+    auto* const space = mm_create();
+    KASSERT(space != nullptr, "protect: mm fixture");
+    const auto bound = mm::bind_memory_group(space, group);
+    KASSERT(bound, "protect: bind memory group");
+    space->cpu_mask.add(arch::current_cpu().cpu_index);
+    const auto base =
+        mm_mmap_anon(space, 0, mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(base != 0, "protect: mmap fixture");
+    KASSERT(do_page_fault(space, base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE), "protect: demand fault fixture");
+    paddr_t resident = 0;
+    KASSERT(sv39::translate(space->page_table, base, resident), "protect: translation fixture");
+    memset(arch::direct_ptr<void>(resident), MINIOS_TESTS_RECLAIM_PROTECTION_PATTERN, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    group->memory_min_pages = 1;
+    KASSERT(vmscan::reclaim_cgroup_pages(parent, 1) == 0, "protect: memory.min page reclaimed");
+    paddr_t still_resident = 0;
+    KASSERT(sv39::translate(space->page_table, base, still_resident), "protect: memory.min page lost mapping");
+    KASSERT(arch::direct_ptr<const u8>(still_resident)[0] == MINIOS_TESTS_RECLAIM_PROTECTION_PATTERN,
+            "protect: memory.min page contents changed");
+    group->memory_min_pages = 0;
+    group->memory_low_pages = 1;
+    KASSERT(group->memory_low_events == 0, "protect: minimum triggered low event");
+    KASSERT(vmscan::reclaim_cgroup_pages(parent, 1) == 1, "protect: memory.low fallback did not reclaim");
+    KASSERT(group->memory_low_events == 1 && group->memory_low_events_local == 1,
+            "protect: memory.low local event not counted");
+    KASSERT(parent->memory_low_events == 1 && parent->memory_low_events_local == 0,
+            "protect: memory.low event not propagated");
+    KASSERT(do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE),
+            "protect: memory.low swap-in failed");
+    paddr_t restored = 0;
+    KASSERT(sv39::translate(space->page_table, base, restored), "protect: restored translation missing");
+    KASSERT(arch::direct_ptr<const u8>(restored)[0] == MINIOS_TESTS_RECLAIM_PROTECTION_PATTERN,
+            "protect: memory.low swap-in data mismatch");
+    group->memory_low_pages = 0;
+    group->memory_min_pages = 1;
+    const auto low_before = group->memory_low_events;
+    KASSERT(vmscan::reclaim_cgroup_pages(group, 1) == 1, "protect: explicit target reclaim not bypassing own min");
+    KASSERT(group->memory_low_events == low_before, "protect: explicit target reclaim changed low events");
+    KASSERT(do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE),
+            "protect: explicit target swap-in failed");
+    group->memory_min_pages = 0;
+    check_mixed_reclaim(*parent, *space);
+    mm_destroy(space);
+    KASSERT(proc::container::cgroup_remove_child(parent, MINIOS_TESTS_RECLAIM_PROTECTION_LEAF),
+            "protect: leaf removal failed");
+    proc::container::destroy_cgroup(group);
+    proc::container::destroy_cgroup(parent);
+    KASSERT(proc::container::group_count() == groups_before, "protect: cgroup fixture leaked");
+    lib::kprintf("[reclaim] cgroup memory.low/min protection: PASS\n");
+}
+
 void check_oom_selection() {
     sched::Task* self = sched::current();
     KASSERT(vmscan::oom_badness(self) == 0, "deep-mm: PID 1 / kernel task must be OOM-immune!");
@@ -389,12 +481,15 @@ void check_oom_selection() {
     small_mm->rss_pages = 8;
     big_mm->rss_pages = 256;
 
-    sched::Task small_t{};
+    lib::ScopedOwner<sched::Task> small(new sched::Task());
+    lib::ScopedOwner<sched::Task> big(new sched::Task());
+    KASSERT(small && big, "OOM scoring tasks");
+    auto& small_t = *small;
     small_t.pid = 9001;
     small_t.mm = small_mm;
     small_t.state = sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
 
-    sched::Task big_t{};
+    auto& big_t = *big;
     big_t.pid = 9002;
     big_t.mm = big_mm;
     big_t.state = sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
@@ -814,6 +909,7 @@ void check_reclaim() {
     check_slot_lifetime();
     check_swap_io();
     check_cgroup_swap_limit();
+    check_cgroup_reclaim_protection();
     check_oom_selection();
     check_file_mappings();
     check_huge_pages();

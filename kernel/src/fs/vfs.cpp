@@ -3934,6 +3934,8 @@ constexpr char MINIOS_FS_MOUNT_RAMFS_TYPE[] = "ramfs";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_TYPE[] = "overlay";
 constexpr char MINIOS_FS_MOUNT_CGROUP2_TYPE[] = "cgroup2";
 constexpr char MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY[] = "nsdelegate";
+constexpr char MINIOS_FS_MOUNT_CGROUP2_LOCAL_EVENTS_KEY[] = "memory_localevents";
+constexpr char MINIOS_FS_MOUNT_CGROUP2_RECURSIVE_PROTECTION_KEY[] = "memory_recursiveprot";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_KEY[] = "lowerdir";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_LOWER_ADD_KEY[] = "lowerdir+";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_DATA_ADD_KEY[] = "datadir+";
@@ -3948,7 +3950,7 @@ constexpr char MINIOS_FS_MOUNT_OVERLAY_UUID_KEY[] = "uuid";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_XINO_KEY[] = "xino";
 constexpr char MINIOS_FS_MOUNT_OVERLAY_VOLATILE_KEY[] = "volatile";
 
-FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate);
+FileError parse_cgroup2_mount_options(const char* data, u32& options);
 
 FileError remount_mount(const char* target, const char* fs_type, u64 flags, const char* data) {
     using enum FileError;
@@ -3984,13 +3986,13 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags, cons
     const auto is_cgroup2 = (!fs_type || !fs_type[0] || strcmp(fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) && sb &&
                             strcmp(sb->fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0;
     if (is_cgroup2) {
-        bool nsdelegate = false;
-        if (parse_cgroup2_mount_options(data, nsdelegate) != MINIOS_FS_ERROR_NONE_CODE) {
+        u32 options = 0;
+        if (parse_cgroup2_mount_options(data, options) != MINIOS_FS_ERROR_NONE_CODE) {
             return MINIOS_FS_ERROR_INVALID_CODE;
         }
         auto* const task = sched::current();
         if (proc::container::task_cgroup_namespace(task) == proc::container::root_cgroup_namespace()) {
-            proc::container::set_cgroup_nsdelegate(nsdelegate);
+            proc::container::set_cgroup_mount_flags(options);
         }
     }
     if (sb) {
@@ -5205,9 +5207,19 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
     return mount_attach_superblock(target_path, mp, sb, stored_flags);
 }
 
-FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate) {
+struct CgroupMountOption {
+    const char* key;
+    u32 flag;
+};
+constexpr CgroupMountOption MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE[] = {
+    {MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY, proc::MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG},
+    {MINIOS_FS_MOUNT_CGROUP2_LOCAL_EVENTS_KEY, proc::MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG},
+    {MINIOS_FS_MOUNT_CGROUP2_RECURSIVE_PROTECTION_KEY, proc::MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG},
+};
+
+FileError parse_cgroup2_mount_options(const char* data, u32& options) {
     using enum FileError;
-    nsdelegate = false;
+    options = 0;
     if (!data || !data[0]) {
         return MINIOS_FS_ERROR_NONE_CODE;
     }
@@ -5218,14 +5230,17 @@ FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate) {
             ++cursor;
         }
         const auto length = static_cast<usize>(cursor - start);
-        constexpr usize MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH = sizeof(MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY) - 1;
-        if (length != MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH) {
+        u32 flag = 0;
+        for (const auto& option : MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE) {
+            if (length == strlen(option.key) && memcmp(start, option.key, length) == 0) {
+                flag = option.flag;
+                break;
+            }
+        }
+        if (!flag) {
             return MINIOS_FS_ERROR_INVALID_CODE;
         }
-        if (memcmp(start, MINIOS_FS_MOUNT_CGROUP2_NSDELEGATE_KEY, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH) != 0) {
-            return MINIOS_FS_ERROR_INVALID_CODE;
-        }
-        nsdelegate = true;
+        options |= flag;
         if (*cursor == ',') {
             ++cursor;
         }
@@ -5235,8 +5250,8 @@ FileError parse_cgroup2_mount_options(const char* data, bool& nsdelegate) {
 
 FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
     using enum FileError;
-    bool nsdelegate = false;
-    if (parse_cgroup2_mount_options(data, nsdelegate) != MINIOS_FS_ERROR_NONE_CODE) {
+    u32 options = 0;
+    if (parse_cgroup2_mount_options(data, options) != MINIOS_FS_ERROR_NONE_CODE) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     const auto stored_flags = flags & MINIOS_FS_MOUNT_STORED_MASK;
@@ -5262,16 +5277,17 @@ FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
     if (!allowed_mount) {
         return MINIOS_FS_ERROR_PERMISSION_CODE;
     }
-    if (proc::container::task_cgroup_namespace(task) == proc::container::root_cgroup_namespace()) {
-        proc::container::set_cgroup_nsdelegate(nsdelegate);
-    }
     auto* const view_root = cgroup_ns && cgroup_ns->root ? cgroup_ns->root : proc::container::root_cgroup();
     auto* const owner = task->process->user_ns;
     auto* const sb = create_cgroupfs(view_root, owner);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
     }
-    return mount_attach_superblock(target_path, mp, sb, stored_flags);
+    const auto result = mount_attach_superblock(target_path, mp, sb, stored_flags);
+    if (result == MINIOS_FS_ERROR_NONE_CODE && cgroup_ns == proc::container::root_cgroup_namespace()) {
+        proc::container::set_cgroup_mount_flags(options);
+    }
+    return result;
 }
 
 struct CwdMountSearch {
@@ -5561,9 +5577,22 @@ usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detai
         }
         const auto readonly = (entry.sb->mount_flags & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
         const auto* const options = readonly ? "ro" : "rw";
-        const auto written = lib::ksnprintf(buf + pos, cap - pos, "%lu %lu 0:1 %s %s %s - %s none %s\n", i + 1,
-                                            parent_id, entry.fs_root, entry.path, options, entry.sb->fs_type, options);
+        const auto written = lib::ksnprintf(buf + pos, cap - pos, "%lu %lu 0:1 %s %s %s - %s none %s", i + 1, parent_id,
+                                            entry.fs_root, entry.path, options, entry.sb->fs_type, options);
         pos += written < cap - pos ? written : cap - pos - 1;
+        if (strcmp(entry.sb->fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) {
+            const auto flags = proc::container::cgroup_mount_flags();
+            for (const auto& option : MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE) {
+                if (flags & option.flag) {
+                    const auto added = lib::ksnprintf(buf + pos, cap - pos, ",%s", option.key);
+                    pos += added < cap - pos ? added : cap - pos - 1;
+                }
+            }
+        }
+        if (pos + 1 < cap) {
+            buf[pos++] = '\n';
+            buf[pos] = '\0';
+        }
     }
     return pos;
 }

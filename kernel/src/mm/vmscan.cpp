@@ -98,6 +98,7 @@ lib::Atomic<u64> g_file_mmap_faults{0};
 lib::Atomic<u64> g_mprotect_calls{0};
 
 constexpr usize MINIOS_MM_RECLAIM_BATCH_PAGES = 32;
+constexpr usize MINIOS_MM_RECLAIM_AGING_PASSES = 2;
 constexpr usize MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES = ~static_cast<usize>(0);
 sched::WaitQueueHead g_reclaim_wait;
 lib::Atomic<bool> g_reclaim_requested{false};
@@ -513,7 +514,7 @@ bool page_in_cgroup_subtree_locked(TrackedPage* tp, const proc::Cgroup* group) {
     return any;
 }
 
-static usize age_pages(usize max_scan, bool revisit, proc::Cgroup* group = nullptr) {
+static usize age_pages(usize max_scan, bool revisit, const proc::Cgroup* group = nullptr) {
     if (!g_initialized) {
         return 0;
     }
@@ -611,20 +612,26 @@ static bool split_cold_mapping(RmapEntry& entry, paddr_t pa, u64*& pte, i32& lev
     return maps_frame(pte, level, pa);
 }
 
-static proc::Cgroup* swap_owner_group(TrackedPage* tp, MmStruct* owner) {
-    if (owner && owner->group) {
-        return owner->group;
+// One swap slot has one owner. Do not charge an arbitrary group for a
+// shared frame or uncharge multiple mappings past the protected boundary.
+static bool reclaimable_frame(TrackedPage* tp, MmStruct* owner, proc::container::MemoryReclaim& scan) {
+    if (!tp->rmap_count) {
+        return false;
     }
+    if (owner && !exclusive_owner(tp, owner)) {
+        return false;
+    }
+    const auto* const first = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link);
     for (auto* rcur = tp->rmap_list.next; rcur != &tp->rmap_list; rcur = rcur->next) {
-        auto* const ent = lib::container_of(rcur, &RmapEntry::page_link);
-        if (ent->mm && ent->mm->group) {
-            return ent->mm->group;
+        const auto* const ent = lib::container_of(rcur, &RmapEntry::page_link);
+        if (ent->mm->group != first->mm->group) {
+            return false;
         }
     }
-    return nullptr;
+    return scan.allows(first->mm->group, tp->rmap_count);
 }
 
-static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* group = nullptr) {
+static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container::MemoryReclaim& scan) {
     if (!g_initialized || target_reclaim == 0) {
         return 0;
     }
@@ -632,7 +639,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* gr
     usize reclaimed = 0;
     sync::IrqLockGuard g(g_vmscan_lock);
 
-    usize max_iters = static_cast<usize>(g_inactive_pages) + 1;
+    const auto max_iters = static_cast<usize>(g_inactive_pages);
     usize iters = 0;
     while (reclaimed < target_reclaim && iters < max_iters) {
         if (g_inactive_lru.empty()) {
@@ -641,14 +648,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* gr
         ++iters;
         lib::ListHead* tail = g_inactive_lru.prev;
         TrackedPage* tp = lib::container_of(tail, &TrackedPage::lru_link);
-        if (group && !page_in_cgroup_subtree_locked(tp, group)) {
-            tp->lru_link.unlink();
-            g_inactive_lru.push_front(&tp->lru_link);
-            continue;
-        }
-
-        // 自动换出仅限本次缺页线程独占的匿名页，不复制别的 CPU 正在写的内容。
-        if (owner && !exclusive_owner(tp, owner)) {
+        if (!reclaimable_frame(tp, owner, scan)) {
             tp->lru_link.unlink();
             g_inactive_lru.push_front(&tp->lru_link);
             continue;
@@ -718,10 +718,16 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* gr
         }
 
         // Pass 2: Cold page! Allocate swap slot & persist 4 KiB page contents
-        auto* const swap_owner = swap_owner_group(tp, owner);
-        i64 slot = swap_alloc_slot(swap_owner);
+        auto* const swap_owner = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link)->mm->group;
+        const auto slot = swap_alloc_slot(swap_owner);
         if (slot < 0) {
-            break;  // Swap space full or cgroup swap.max rejected
+            if (!scan.root()) {
+                break;
+            }
+            // A sibling may still have swap capacity.
+            tp->lru_link.unlink();
+            g_inactive_lru.push_front(&tp->lru_link);
+            continue;
         }
         if (!swap_write(static_cast<u64>(slot), tp->pa)) {
             swap_free_slot(static_cast<u64>(slot));
@@ -781,6 +787,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* gr
             continue;
         }
         if (unmapped != 0) {
+            scan.note_eviction(swap_owner);
             ++reclaimed;
         }
         unlink_tracked_locked(tp);
@@ -791,7 +798,12 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* gr
 }
 
 usize shrink_inactive_list(usize target_reclaim) {
-    return shrink_cold(target_reclaim, nullptr);
+    proc::container::MemoryReclaim scan;
+    auto reclaimed = shrink_cold(target_reclaim, nullptr, scan);
+    if (reclaimed < target_reclaim && scan.retry_low()) {
+        reclaimed += shrink_cold(target_reclaim - reclaimed, nullptr, scan);
+    }
+    return reclaimed;
 }
 
 static usize reclaim_files(usize budget) {
@@ -799,43 +811,35 @@ static usize reclaim_files(usize budget) {
     return fs::page_cache::shrink_lru(count > budget ? count - budget : 0);
 }
 
-usize reclaim_pages(usize target_pages) {
+static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages) {
     if (!g_initialized || !target_pages) {
         return 0;
     }
-    auto reclaimed = reclaim_files(target_pages);
-    const auto* task = sched::current();
-    if (!task || !task->mm) {
-        return reclaimed;
-    }
-    // 最多两轮，第一次清除访问位，第二次才允许换出。
-    for (usize pass = 0; pass < 2 && reclaimed < target_pages; ++pass) {
-        // 首轮清访问位的页移到了表头，第二轮从表头复查同一批页。
-        age_pages(target_pages * 2, pass != 0);
-        reclaimed += shrink_cold(target_pages - reclaimed, task->mm);
-    }
+    proc::container::MemoryReclaim scan(group);
+    const auto full_scan = group || target_pages > MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES / MINIOS_MM_RECLAIM_AGING_PASSES;
+    const auto limit = full_scan ? MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES : target_pages * MINIOS_MM_RECLAIM_AGING_PASSES;
+    usize reclaimed = 0;
+    // Exhaust both ordinary LRUs before allowing low-protected pages of either type.
+    do {
+        reclaimed += fs::page_cache::reclaim_pages(scan, target_pages - reclaimed);
+        if (!group && !owner) {
+            continue;
+        }
+        for (usize pass = 0; pass < MINIOS_MM_RECLAIM_AGING_PASSES && reclaimed < target_pages; ++pass) {
+            age_pages(limit, pass != 0, group);
+            reclaimed += shrink_cold(target_pages - reclaimed, owner, scan);
+        }
+    } while (reclaimed < target_pages && scan.retry_low());
     return reclaimed;
 }
 
+usize reclaim_pages(usize target_pages) {
+    const auto* const task = sched::current();
+    return reclaim_batch(nullptr, task ? task->mm : nullptr, target_pages);
+}
+
 usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages) {
-    if (!g_initialized) {
-        return 0;
-    }
-    if (!group) {
-        return 0;
-    }
-    if (!target_pages) {
-        return 0;
-    }
-    auto reclaimed = fs::page_cache::shrink_lru_for_group(group, target_pages);
-    if (reclaimed >= target_pages) {
-        return reclaimed;
-    }
-    for (usize pass = 0; pass < 2 && reclaimed < target_pages; ++pass) {
-        age_pages(MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES, pass != 0, group);
-        reclaimed += shrink_cold(target_pages - reclaimed, nullptr, group);
-    }
-    return reclaimed;
+    return group ? reclaim_batch(group, nullptr, target_pages) : 0;
 }
 
 static void reclaim_worker(void*) {

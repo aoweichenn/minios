@@ -132,33 +132,36 @@ bool pin_cached_inode(Inode* inode) {
     return false;
 }
 
-// 锁内固定候选页，锁外写回。失败、重新变脏或重新被引用时保留缓存。
-bool evict_one(usize target) {
-    CachedPage* page = nullptr;
-    {
-        sync::IrqLockGuard guard(g_pc_lock);
-        if (g_cached_pages <= target) {
-            return false;
-        }
-        for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
-            auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
-            if (mm::buddy::pa_to_page(candidate->data_pa)->refcount.load() > 1) {
-                continue;
-            }
-            if (candidate->refcount == 0) {
-                const auto pinned = pin_cached_inode(candidate->inode);
-                if (!pinned) {
-                    continue;
-                }
-                page = candidate;
-                ++page->refcount;
-                break;
-            }
-        }
+proc::Cgroup* cached_page_owner(const CachedPage& page) {
+    const auto* const descriptor = mm::buddy::pa_to_page(page.data_pa);
+    return descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK ? descriptor->slab.owner : nullptr;
+}
+
+CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    if (g_cached_pages <= retain_pages) {
+        return nullptr;
     }
-    if (!page) {
-        return false;
+    for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
+        auto* const page = lib::container_of(link, &CachedPage::lru_link);
+        if (page->refcount || mm::buddy::pa_to_page(page->data_pa)->refcount.load() != 1) {
+            continue;
+        }
+        if (!scan.allows(cached_page_owner(*page))) {
+            continue;
+        }
+        if (!pin_cached_inode(page->inode)) {
+            continue;
+        }
+        ++page->refcount;
+        return page;
     }
+    return nullptr;
+}
+
+// The page pin keeps the charging group alive through writeback and accounting.
+bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
+    auto* const owner = cached_page_owner(*page);
     const auto ok = writeback_page_unlocked(page);
     bool evicted = false;
     {
@@ -167,7 +170,8 @@ bool evict_one(usize target) {
         const auto exclusive = unmapped && page->refcount == 1;
         const auto clean = !page->invalidated && !page->dirty;
         const auto ready = ok && clean;
-        if (exclusive && ready) {
+        const auto eligible = exclusive && ready;
+        if (eligible && scan.allows(owner)) {
             erase_page_locked(*page->inode, *page);
             page->lru_link.unlink();
             page->inode_link.unlink();
@@ -175,11 +179,35 @@ bool evict_one(usize target) {
             --g_cached_pages;
             ++g_evictions;
             evicted = true;
+        } else if (!page->invalidated && scan.root()) {
+            page->lru_link.unlink();
+            g_lru_list.push_front(&page->lru_link);
         }
+    }
+    if (evicted) {
+        scan.note_eviction(owner);
     }
     auto* const inode = page->inode;
     release_page(page);
     inode_put_ref(inode);
+    return evicted;
+}
+
+usize scan_cache(proc::container::MemoryReclaim& scan, usize budget_pages, usize retain_pages) {
+    usize evicted = 0;
+    const auto attempts = stats().cached_pages;
+    for (usize index = 0; index < attempts && evicted < budget_pages; ++index) {
+        auto* const page = pin_candidate(scan, retain_pages);
+        if (!page) {
+            break;
+        }
+        if (evict_pinned(page, scan)) {
+            ++evicted;
+        } else if (!scan.root()) {
+            // Preserve a global writeback failure for the caller's next retry.
+            break;
+        }
+    }
     return evicted;
 }
 
@@ -469,110 +497,21 @@ void discard_inode(Inode* inode) {
 }
 
 usize shrink_lru(usize target_pages) {
-    usize evicted = 0;
     const auto count = stats().cached_pages;
-    const auto budget = count > target_pages ? count - target_pages : 0;
-    while (evicted < budget) {
-        if (!evict_one(target_pages)) {
-            break;
-        }
-        ++evicted;
-    }
-    return evicted;
-}
-
-namespace {
-bool cached_page_in_cgroup(const CachedPage* page, const proc::Cgroup* group) {
-    if (!page || !group) {
-        return false;
-    }
-    const auto* const descriptor = mm::buddy::pa_to_page(page->data_pa);
-    if (!descriptor) {
-        return false;
-    }
-    if (!(descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK)) {
-        return false;
-    }
-    const auto* const owner = descriptor->slab.owner;
-    if (!owner) {
-        return false;
-    }
-    return proc::container::cgroup_is_descendant(owner, group);
-}
-}  // namespace
-
-usize shrink_lru_for_group(proc::Cgroup* group, usize target_pages) {
-    if (!group || !target_pages) {
+    if (count <= target_pages) {
         return 0;
     }
-    usize evicted = 0;
-    usize attempts = 0;
-    usize max_attempts = 0;
-    {
-        sync::IrqLockGuard guard(g_pc_lock);
-        max_attempts = g_cached_pages * 2 + 1;
-    }
-    while (evicted < target_pages && attempts < max_attempts) {
-        ++attempts;
-        CachedPage* page = nullptr;
-        {
-            sync::IrqLockGuard guard(g_pc_lock);
-            for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
-                auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
-                if (!cached_page_in_cgroup(candidate, group)) {
-                    continue;
-                }
-                if (mm::buddy::pa_to_page(candidate->data_pa)->refcount.load() > 1) {
-                    continue;
-                }
-                if (candidate->refcount != 0) {
-                    continue;
-                }
-                if (!pin_cached_inode(candidate->inode)) {
-                    continue;
-                }
-                page = candidate;
-                ++page->refcount;
-                break;
-            }
-        }
-        if (!page) {
-            break;
-        }
-        const auto ok = writeback_page_unlocked(page);
-        bool page_evicted = false;
-        {
-            sync::IrqLockGuard guard(g_pc_lock);
-            const auto unmapped = mm::buddy::pa_to_page(page->data_pa)->refcount.load() == 1;
-            const auto exclusive = unmapped && page->refcount == 1;
-            const auto clean = !page->invalidated && !page->dirty;
-            if (exclusive) {
-                if (ok && clean) {
-                    erase_page_locked(*page->inode, *page);
-                    page->lru_link.unlink();
-                    page->inode_link.unlink();
-                    page->invalidated = true;
-                    --g_cached_pages;
-                    ++g_evictions;
-                    page_evicted = true;
-                } else if (!page->lru_link.empty()) {
-                    // 本轮无法回收的页移到表头，继续尝试其他候选。
-                    page->lru_link.unlink();
-                    g_lru_list.push_front(&page->lru_link);
-                }
-            } else if (!page->invalidated && !page->lru_link.empty()) {
-                page->lru_link.unlink();
-                g_lru_list.push_front(&page->lru_link);
-            }
-        }
-        auto* const inode = page->inode;
-        release_page(page);
-        inode_put_ref(inode);
-        if (page_evicted) {
-            ++evicted;
-        }
+    const auto budget = count - target_pages;
+    proc::container::MemoryReclaim scan;
+    auto evicted = scan_cache(scan, budget, target_pages);
+    if (evicted < budget && scan.retry_low()) {
+        evicted += scan_cache(scan, budget - evicted, target_pages);
     }
     return evicted;
+}
+
+usize reclaim_pages(proc::container::MemoryReclaim& scan, usize budget_pages) {
+    return scan_cache(scan, budget_pages, 0);
 }
 
 usize readahead(Inode* inode, u64 start_page, usize nr_pages) {

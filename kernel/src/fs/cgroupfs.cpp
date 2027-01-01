@@ -55,6 +55,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND = 36,
     MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND = 37,
     MINIOS_FS_CGROUPFS_MEMORY_EVENTS_LOCAL_KIND = 38,
+    MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND = 39,
+    MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND = 40,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -194,6 +196,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND;
         return true;
     }
+    if (strcmp(name, "memory.low") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND;
+        return true;
+    }
+    if (strcmp(name, "memory.min") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND;
+        return true;
+    }
     if (strcmp(name, "memory.reclaim") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND;
         return true;
@@ -312,6 +322,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND:
@@ -360,6 +372,8 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND:
@@ -403,6 +417,12 @@ bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
     return (proc::container::cgroup_available_controllers(group) & bit) != 0;
 }
 
+bool is_memory_threshold(CgroupFileKind kind) {
+    const auto protection = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND ||
+                            kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND;
+    return protection || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND;
+}
+
 bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND) {
         return true;
@@ -416,7 +436,7 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         return true;
     }
-    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND) {
+    if (is_memory_threshold(kind)) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND) {
@@ -574,6 +594,7 @@ void render_controllers(proc::Cgroup* group, CgroupOutput& out) {
 }
 
 void render_memory_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
+    u64 low_events = 0;
     u64 high_events = 0;
     u64 max_events = 0;
     u64 oom_events = 0;
@@ -582,12 +603,14 @@ void render_memory_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
     {
         sync::IrqLockGuard guard(group->lock);
         if (local) {
+            low_events = group->memory_low_events_local;
             high_events = group->memory_high_events_local;
             max_events = group->memory_oom_rejects;
             oom_events = group->memory_oom_events_local;
             oom_kills = group->memory_oom_kills_local;
             oom_group_kills = group->memory_oom_group_kills_local;
         } else {
+            low_events = group->memory_low_events;
             high_events = group->memory_high_events;
             max_events = group->memory_max_events;
             oom_events = group->memory_oom_events;
@@ -595,7 +618,9 @@ void render_memory_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
             oom_group_kills = group->memory_oom_group_kills;
         }
     }
-    out.append_text("low 0\nhigh ");
+    out.append_text("low ");
+    out.append_u64(low_events);
+    out.append_text("\nhigh ");
     out.append_u64(high_events);
     out.append_text("\nmax ");
     out.append_u64(max_events);
@@ -608,15 +633,19 @@ void render_memory_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
     out.append_char('\n');
 }
 
-void render_memory_high(proc::Cgroup* group, CgroupOutput& out) {
-    bool limited = false;
+void render_memory_threshold(proc::Cgroup* group, CgroupOutput& out, CgroupFileKind kind) {
     u64 pages = 0;
     {
         sync::IrqLockGuard guard(group->lock);
-        limited = group->memory_high_set;
-        pages = group->memory_high_pages;
+        if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND) {
+            pages = group->memory_high_set ? group->memory_high_pages : UINT64_MAX;
+        } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND) {
+            pages = group->memory_min_pages;
+        } else {
+            pages = group->memory_low_pages;
+        }
     }
-    if (!limited) {
+    if (pages == UINT64_MAX) {
         out.append_text("max\n");
         return;
     }
@@ -1031,8 +1060,10 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_memory_events(group, out, true);
             break;
         }
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND: {
-            render_memory_high(group, out);
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND: {
+            render_memory_threshold(group, out, kind);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND: {
@@ -1379,6 +1410,8 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "memory.events",
                                  "memory.events.local",
                                  "memory.high",
+                                 "memory.low",
+                                 "memory.min",
                                  "memory.reclaim",
                                  "memory.oom.group",
                                  "cpu.pressure",
@@ -1877,7 +1910,7 @@ bool parse_memory_size_bytes(const char* text, usize length, u64& bytes) {
     return true;
 }
 
-bool parse_memory_high(const char* text, usize length, bool& limited, u64& pages) {
+bool parse_memory_limit(const char* text, usize length, u64& pages) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
         return false;
@@ -1888,8 +1921,7 @@ bool parse_memory_high(const char* text, usize length, bool& limited, u64& pages
         if (position != length) {
             return false;
         }
-        limited = false;
-        pages = 0;
+        pages = UINT64_MAX;
         return true;
     }
     u64 bytes = 0;
@@ -1897,7 +1929,6 @@ bool parse_memory_high(const char* text, usize length, bool& limited, u64& pages
         return false;
     }
     pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
-    limited = true;
     return true;
 }
 
@@ -2166,15 +2197,20 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
         sync::IrqLockGuard guard(data->group->lock);
         data->group->memory_max_pages = pages;
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND) {
-        bool limited = false;
+    } else if (is_memory_threshold(data->kind)) {
         u64 pages = 0;
-        if (!parse_memory_high(text, length, limited, pages)) {
+        if (!parse_memory_limit(text, length, pages)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         sync::IrqLockGuard guard(data->group->lock);
-        data->group->memory_high_set = limited;
-        data->group->memory_high_pages = pages;
+        if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND) {
+            data->group->memory_low_pages = pages;
+        } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND) {
+            data->group->memory_min_pages = pages;
+        } else {
+            data->group->memory_high_set = pages != UINT64_MAX;
+            data->group->memory_high_pages = pages == UINT64_MAX ? 0 : pages;
+        }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND) {
         u64 pages = 0;
         if (!parse_memory_reclaim_pages(text, length, pages)) {

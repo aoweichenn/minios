@@ -56,6 +56,9 @@ constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED = MINIOS_PROC_CONTA
                                                                MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
                                                                MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG = 1U << 0;
+constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG = 1U << 1;
+constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG = 1U << 2;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN = 1;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT = 100;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX = 10000;
@@ -174,6 +177,11 @@ struct Cgroup {
     u64 memory_high_pages = 0;
     u64 memory_high_events = 0;
     u64 memory_high_events_local = 0;
+    // Protected page counts under lock. UINT64_MAX represents the "max" token.
+    u64 memory_low_pages = 0;
+    u64 memory_min_pages = 0;
+    u64 memory_low_events = 0;
+    u64 memory_low_events_local = 0;
     u64 memory_max_events = 0;
     // memory_oom_rejects 是 memory.events.local 的 max 计数，其他组级事件保留本地与祖先累计值。
     u64 memory_oom_rejects = 0;
@@ -316,6 +324,26 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
 bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor);
+/// One synchronous scan across file and anonymous pages. Borrow the target
+/// (null for global reclaim) and each owner for the duration of its use.
+/// Single caller; checks take the registry and one group lock at a time,
+/// visit at most the target subtree and allocate no memory.
+class MemoryReclaim {
+public:
+    explicit MemoryReclaim(const Cgroup* root = nullptr) : root_(root) {}
+    [[nodiscard]] const Cgroup* root() const { return this->root_; }
+    /// Reject outside groups and any eviction that would breach memory.min.
+    [[nodiscard]] bool allows(const Cgroup* owner, u64 charges = 1);
+    /// After ordinary candidates run out, allow one pass over memory.low pages.
+    [[nodiscard]] bool retry_low();
+    /// Call once per successful eviction, before dropping the owner's last reference.
+    void note_eviction(Cgroup* owner) const;
+
+private:
+    const Cgroup* root_;
+    bool skipped_low_ = false;
+    bool reclaim_low_ = false;
+};
 usize cgroup_descendant_count(Cgroup* group);
 // 汇总 group 及其全部后代的 CPU 累计 ticks、周期数、限流与 burst 统计；任意组件溢出时饱和到 UINT64_MAX。
 void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks);
@@ -407,9 +435,11 @@ void assign_task_cgroup(sched::Task& task, Cgroup* target);
 [[nodiscard]] bool cgroup_is_threaded(const Cgroup* group);
 [[nodiscard]] Cgroup* cgroup_thread_domain(Cgroup* group);
 i64 cgroup_set_threaded(Cgroup* group);
-// cgroup v2 nsdelegate 系统级挂载标志（仅初始 cgroup 命名空间可设置）。
+/// Global cgroup2 flags; publish after a successful mount/remount in the
+/// initial cgroup namespace. Atomic snapshots, O(1), no allocation.
+[[nodiscard]] u32 cgroup_mount_flags();
 [[nodiscard]] bool cgroup_nsdelegate_enabled();
-void set_cgroup_nsdelegate(bool enabled);
+void set_cgroup_mount_flags(u32 flags);
 
 // 计算 swap 用量超过 memory.swap.high 时的限流 tick 数（HZ=100，单次最多 2 秒）。
 [[nodiscard]] u64 swap_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);

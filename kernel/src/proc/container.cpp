@@ -187,7 +187,14 @@ void note_memory_high_charge_locked(Cgroup& group, u64 pages) {
     task->memory_high_over_pages += batch;
 }
 
+bool local_memory_events() {
+    return (container::cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG) != 0;
+}
+
 void propagate_memory_event_ancestors(Cgroup* group, bool high, bool max) {
+    if (local_memory_events()) {
+        return;
+    }
     for (auto* cursor = group ? group->parent : nullptr; cursor; cursor = cursor->parent) {
         sync::IrqLockGuard guard(cursor->lock);
         if (high) {
@@ -481,7 +488,7 @@ Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
 lib::Atomic<u64> g_cgroup_hierarchy_version{1};
 lib::Atomic<u64> g_next_cgroup_id{2};
-lib::Atomic<bool> g_cgroup_nsdelegate{false};
+lib::Atomic<u32> g_cgroup_mount_flags{0};
 
 }  // namespace
 
@@ -501,6 +508,10 @@ void init() {
     g_root_cgroup.memory_high_pages = 0;
     g_root_cgroup.memory_high_events = 0;
     g_root_cgroup.memory_high_events_local = 0;
+    g_root_cgroup.memory_low_pages = 0;
+    g_root_cgroup.memory_min_pages = 0;
+    g_root_cgroup.memory_low_events = 0;
+    g_root_cgroup.memory_low_events_local = 0;
     g_root_cgroup.memory_max_events = 0;
     g_root_cgroup.memory_oom_rejects = 0;
     g_root_cgroup.memory_oom_group = false;
@@ -666,7 +677,7 @@ void note_oom_events(Cgroup* group, bool group_kill, u64 kills) {
             }
         }
         local = false;
-        if (cursor == &g_root_cgroup) {
+        if (cursor == &g_root_cgroup || local_memory_events()) {
             break;
         }
         cursor = cursor->parent;
@@ -1522,6 +1533,205 @@ bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor) {
 }
 
 namespace {
+struct MemoryBudget {
+    u64 min_pages = 0;
+    u64 low_pages = 0;
+};
+
+struct MemoryDemand {
+    u64 usage_pages = 0;
+    MemoryBudget claim{};
+};
+
+struct MemoryLevel {
+    MemoryDemand child{};
+    MemoryBudget total{};
+    u64 parent_pages = 0;
+};
+
+// The registry lock stabilizes links. Walk sibling subtrees without growing
+// the kernel stack, sampling each group's local charges under its own lock.
+u64 subtree_usage_locked(const Cgroup& root) {
+    u64 pages = 0;
+    auto* cursor = &root;
+    for (;;) {
+        {
+            sync::IrqLockGuard guard(cursor->lock);
+            pages = pressure_add_saturating(pages, cursor->memory_current_pages);
+        }
+        if (!cursor->children.empty()) {
+            cursor = lib::container_of(cursor->children.next, &Cgroup::child_link);
+            continue;
+        }
+        while (cursor != &root && cursor->child_link.next == &cursor->parent->children) {
+            cursor = cursor->parent;
+        }
+        if (cursor == &root) {
+            return pages;
+        }
+        cursor = lib::container_of(cursor->child_link.next, &Cgroup::child_link);
+    }
+}
+
+MemoryDemand memory_demand(const Cgroup& group, u64 pages) {
+    sync::IrqLockGuard guard(group.lock);
+    return {pages,
+            {pages < group.memory_min_pages ? pages : group.memory_min_pages,
+             pages < group.memory_low_pages ? pages : group.memory_low_pages}};
+}
+
+u64 protected_share(u64 claim, u64 total, u64 budget) {
+    if (total <= budget || !claim) {
+        return claim;
+    }
+    if (budget <= UINT64_MAX / claim) {
+        return claim * budget / total;
+    }
+    // Exact floor(claim * budget / total) without a 128-bit division runtime.
+    constexpr usize MINIOS_PROC_CONTAINER_PROTECTION_SHARE_BITS = sizeof(u64) * __CHAR_BIT__;
+    u64 quotient = 0;
+    u64 remainder = 0;
+    for (auto bit = MINIOS_PROC_CONTAINER_PROTECTION_SHARE_BITS; bit; --bit) {
+        quotient <<= 1;
+        if (remainder >= total - remainder) {
+            remainder -= total - remainder;
+            ++quotient;
+        } else {
+            remainder += remainder;
+        }
+        if ((claim >> (bit - 1)) & 1) {
+            if (remainder >= total - budget) {
+                remainder -= total - budget;
+                ++quotient;
+            } else {
+                remainder += budget;
+            }
+        }
+    }
+    return quotient;
+}
+
+u64 distribute_budget(const MemoryLevel& level, u64 MemoryBudget::* field, u64 budget, bool recursive) {
+    const auto claim = level.child.claim.*field;
+    const auto total = level.total.*field;
+    if (budget <= total || !recursive) {
+        return protected_share(claim, total, budget);
+    }
+    // Only the part of each subtree above its own guarantee competes for
+    // unused protection. Crediting the whole usage would count claims twice.
+    const auto unprotected = level.child.usage_pages - claim;
+    return claim + protected_share(unprotected, level.parent_pages - total, budget - total);
+}
+
+// Walk up once to collect utilized claims, then distribute from the first
+// level below the reclaim root. Concurrent scans never share effective limits.
+MemoryBudget effective_budget_locked(const Cgroup& group, const Cgroup* root, MemoryDemand demand, bool recursive) {
+    MemoryLevel levels[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
+    usize depth = 0;
+    for (auto* child = &group; child->parent && child->parent != root; child = child->parent) {
+        if (depth == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+            return demand.claim;
+        }
+        auto& level = levels[depth++];
+        level.child = demand;
+        level.total = demand.claim;
+        const auto& parent = *child->parent;
+        for (auto* link = parent.children.next; link != &parent.children; link = link->next) {
+            const auto* const sibling = lib::container_of(link, &Cgroup::child_link);
+            if (sibling == child) {
+                continue;
+            }
+            const auto peer = memory_demand(*sibling, subtree_usage_locked(*sibling));
+            demand.usage_pages = pressure_add_saturating(demand.usage_pages, peer.usage_pages);
+            level.total.min_pages = pressure_add_saturating(level.total.min_pages, peer.claim.min_pages);
+            level.total.low_pages = pressure_add_saturating(level.total.low_pages, peer.claim.low_pages);
+        }
+        {
+            sync::IrqLockGuard guard(parent.lock);
+            demand.usage_pages = pressure_add_saturating(demand.usage_pages, parent.memory_current_pages);
+        }
+        level.parent_pages = demand.usage_pages;
+        demand = memory_demand(parent, level.parent_pages);
+    }
+    auto budget = demand.claim;
+    while (depth) {
+        const auto& level = levels[--depth];
+        budget.min_pages = distribute_budget(level, &MemoryBudget::min_pages, budget.min_pages, recursive);
+        budget.low_pages = distribute_budget(level, &MemoryBudget::low_pages, budget.low_pages, recursive);
+    }
+    return budget;
+}
+}  // namespace
+
+bool MemoryReclaim::allows(const Cgroup* owner, u64 charges) {
+    if (!owner || owner == &g_root_cgroup) {
+        return !this->root_ && !this->reclaim_low_;
+    }
+    if (owner == this->root_) {
+        return !this->reclaim_low_;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (!cgroup_is_descendant(owner, this->root_)) {
+        return false;
+    }
+    const auto recursive = (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG) != 0;
+    if (!recursive) {
+        sync::IrqLockGuard guard(owner->lock);
+        if (!owner->memory_min_pages && !owner->memory_low_pages) {
+            return !this->reclaim_low_;
+        }
+    }
+    const auto demand = memory_demand(*owner, subtree_usage_locked(*owner));
+    const auto remaining = demand.usage_pages > charges ? demand.usage_pages - charges : 0;
+    const auto above_claims = remaining >= demand.claim.min_pages && remaining >= demand.claim.low_pages;
+    if (!recursive && above_claims) {
+        return !this->reclaim_low_;
+    }
+    const auto budget = effective_budget_locked(*owner, this->root_ ? this->root_ : &g_root_cgroup, demand, recursive);
+    if (remaining < budget.min_pages) {
+        return false;
+    }
+    const auto low = remaining < budget.low_pages;
+    if (low) {
+        this->skipped_low_ = true;
+    }
+    return low == this->reclaim_low_;
+}
+
+bool MemoryReclaim::retry_low() {
+    if (this->reclaim_low_ || !this->skipped_low_) {
+        return false;
+    }
+    this->reclaim_low_ = true;
+    return true;
+}
+
+void MemoryReclaim::note_eviction(Cgroup* group) const {
+    if (!this->reclaim_low_ || !group) {
+        return;
+    }
+    sync::IrqLockGuard registry(g_ct_lock);
+    auto* cursor = group;
+    usize depth = 0;
+    bool local = true;
+    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        {
+            sync::IrqLockGuard guard(cursor->lock);
+            ++cursor->memory_low_events;
+            if (local) {
+                ++cursor->memory_low_events_local;
+            }
+        }
+        local = false;
+        if (cursor == &g_root_cgroup || local_memory_events()) {
+            break;
+        }
+        cursor = cursor->parent;
+        ++depth;
+    }
+}
+
+namespace {
 usize count_cgroup_descendants_locked(Cgroup* group) {
     usize total = 0;
     for (auto* link = group->children.next; link != &group->children; link = link->next) {
@@ -1980,6 +2190,7 @@ i64 cgroup_set_threaded(Cgroup* group) {
         return MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE;
     }
     group->threaded.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return 0;
 }
 
@@ -2048,6 +2259,8 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
         sync::IrqLockGuard guard(group->lock);
         group->subtree_controls = (current | to_enable) & ~to_disable;
     }
+    // Both positive and negative lookups on every mount depend on delegation.
+    g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return 0;
 }
 
@@ -2850,12 +3063,16 @@ usize format_proc_cgroups(char* buf, usize cap) {
     return pos;
 }
 
-bool cgroup_nsdelegate_enabled() {
-    return g_cgroup_nsdelegate.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+u32 cgroup_mount_flags() {
+    return g_cgroup_mount_flags.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
 }
 
-void set_cgroup_nsdelegate(bool enabled) {
-    g_cgroup_nsdelegate.store(enabled, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+bool cgroup_nsdelegate_enabled() {
+    return (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG) != 0;
+}
+
+void set_cgroup_mount_flags(u32 flags) {
+    g_cgroup_mount_flags.store(flags, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
 usize group_count() {

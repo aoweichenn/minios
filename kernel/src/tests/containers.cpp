@@ -233,6 +233,74 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     delete pressure;
 }
 
+__attribute__((noinline)) void check_cgroup_memory_protection() {
+    constexpr char MINIOS_TESTS_CONTAINERS_BUDGET_PARENT_NAME[] = "budget";
+    constexpr char MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_NAME[] = "small";
+    constexpr char MINIOS_TESTS_CONTAINERS_BUDGET_PEER_NAME[] = "large";
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_PAGES = 2;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_PEER_PAGES = 6;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_PARENT_PAGES = 4;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_PEER_SHARE = 3;
+    auto* const parent = create_cgroup(MINIOS_TESTS_CONTAINERS_BUDGET_PARENT_NAME, 0, 0);
+    KASSERT(parent, "protect: parent");
+    auto* const child = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_NAME);
+    auto* const peer = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_BUDGET_PEER_NAME);
+    KASSERT(child && peer, "protect: siblings");
+    MemoryReclaim global;
+    MemoryReclaim targeted(parent);
+    KASSERT(global.allows(nullptr), "protect: uncharged page");
+    KASSERT(!targeted.allows(nullptr), "protect: uncharged page in scoped scan");
+    KASSERT(child->try_charge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_PAGES), "protect: child charge");
+    KASSERT(peer->try_charge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_PEER_PAGES), "protect: peer charge");
+    KASSERT(global.allows(child), "protect: unexpected default protection");
+    child->memory_min_pages = UINT64_MAX;
+    peer->memory_min_pages = UINT64_MAX;
+    KASSERT(global.allows(child), "protect: zero parent budget ignored");
+    KASSERT(!targeted.allows(child), "protect: immediate child minimum ignored");
+    parent->memory_min_pages = MINIOS_TESTS_CONTAINERS_BUDGET_PARENT_PAGES;
+    KASSERT(global.allows(child), "protect: small overage");
+    KASSERT(!global.allows(child, MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_PAGES), "protect: small share lost");
+    KASSERT(global.allows(peer, MINIOS_TESTS_CONTAINERS_BUDGET_PEER_SHARE), "protect: large overage");
+    KASSERT(!global.allows(peer, MINIOS_TESTS_CONTAINERS_BUDGET_PEER_SHARE + 1), "protect: large share lost");
+    peer->uncharge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_PEER_PAGES);
+    KASSERT(!global.allows(child), "protect: unused sibling claim still reserved");
+    child->memory_min_pages = 0;
+    KASSERT(global.allows(child), "protect: protection inherited without recursive option");
+    const auto saved_flags = cgroup_mount_flags();
+    set_cgroup_mount_flags(saved_flags | MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG);
+    KASSERT(!global.allows(child), "protect: unused parent minimum not inherited");
+    KASSERT(targeted.allows(child), "protect: inherited protection leaked into local reclaim");
+    set_cgroup_mount_flags(saved_flags);
+    child->memory_low_pages = UINT64_MAX;
+    parent->memory_low_pages = UINT64_MAX;
+    KASSERT(!global.retry_low(), "protect: minimum triggered fallback");
+    child->memory_min_pages = 1;
+    KASSERT(!global.allows(child), "protect: low not skipped");
+    KASSERT(global.retry_low(), "protect: missing low fallback");
+    KASSERT(global.allows(child), "protect: low fallback denied");
+    KASSERT(!global.allows(child, MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_PAGES), "protect: COW breached minimum");
+    KASSERT(!global.retry_low(), "protect: repeated low fallback");
+    child->uncharge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_PAGES);
+    // The proportional calculation must still work when its product exceeds 64 bits.
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM = 1ULL << 40;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_BUDGET_HALF_CLAIM = MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM >> 1;
+    KASSERT(child->try_charge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM), "protect: large child charge");
+    KASSERT(peer->try_charge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM), "protect: large peer charge");
+    parent->memory_min_pages = MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM;
+    child->memory_min_pages = UINT64_MAX;
+    child->memory_low_pages = 0;
+    MemoryReclaim wide;
+    KASSERT(wide.allows(child, MINIOS_TESTS_CONTAINERS_BUDGET_HALF_CLAIM), "protect: excess large share");
+    KASSERT(!wide.allows(child, MINIOS_TESTS_CONTAINERS_BUDGET_HALF_CLAIM + 1), "protect: share product overflow");
+    child->uncharge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM);
+    peer->uncharge_memory(MINIOS_TESTS_CONTAINERS_BUDGET_LARGE_CLAIM);
+    KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_BUDGET_PEER_NAME), "protect: peer removal");
+    KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_NAME), "protect: child removal");
+    destroy_cgroup(peer);
+    destroy_cgroup(child);
+    destroy_cgroup(parent);
+}
+
 __attribute__((noinline)) void check_cgroup_controls() {
     auto* const clock = new Cgroup();
     KASSERT(clock, "cgroup clock fixture");
@@ -328,6 +396,7 @@ void check_containers() {
     check_private_mounts();
     check_memory_limit();
     check_cgroup_pressure_and_oom();
+    check_cgroup_memory_protection();
     auto* const family = sched::kthread_create("family", check_family);
     KASSERT(family, "namespace init");
     const auto result = sched::wait_pid(family->pid);

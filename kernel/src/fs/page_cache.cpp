@@ -209,6 +209,9 @@ CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pag
     }
     for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
         auto* const page = lib::container_of(link, &CachedPage::lru_link);
+        if (page->inode->shm_locked) {
+            continue;
+        }
         if (page->refcount || mm::buddy::pa_to_page(page->data_pa)->refcount.load() != 1) {
             continue;
         }
@@ -249,8 +252,10 @@ bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
         const auto exclusive = unmapped && page->refcount == 1;
         const auto clean = !page->invalidated && !page->dirty;
         const auto ready = ok && clean;
+        // The owner can lock the segment while writeback drops g_pc_lock.
         const auto eligible = exclusive && ready;
-        if (eligible && scan.allows(owner)) {
+        const auto reclaimable = eligible && !page->inode->shm_locked;
+        if (reclaimable && scan.allows(owner)) {
             detach_clean_locked(*page);
             evicted = true;
         } else if (!page->invalidated && scan.root()) {
@@ -631,6 +636,9 @@ bool invalidate_inode(Inode* inode) {
         return false;
     }
     sync::IrqLockGuard guard(g_pc_lock);
+    if (inode->shm_locked) {
+        return false;
+    }
     // 检查和摘链在同一临界区，拒绝时连干净的前缀也保留，避免部分失效。
     const auto& pages = inode->cached_pages;
     for (auto* it = pages.next; it != &pages; it = it->next) {
@@ -652,6 +660,12 @@ void discard_inode(Inode* inode) {
     }
     sync::IrqLockGuard guard(g_pc_lock);
     discard_locked(inode);
+}
+
+void set_shm_locked(Inode& inode, bool locked) {
+    KASSERT(inode.shm_segment, "expected a System V segment");
+    sync::IrqLockGuard guard(g_pc_lock);
+    inode.shm_locked = locked;
 }
 
 u64 cached_offset_mask(const Inode& inode) {

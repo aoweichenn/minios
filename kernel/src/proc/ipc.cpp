@@ -5,6 +5,14 @@
 #include <proc/userns.hpp>
 
 namespace proc {
+u32 IpcShmSegment::status_mode() const {
+    constexpr u32 MINIOS_PROC_IPC_SHM_DEST_MODE = 01000;
+    constexpr u32 MINIOS_PROC_IPC_SHM_LOCKED_MODE = 02000;
+    const auto locked = this->file && this->file->inode->shm_locked;
+    return this->mode | (this->removed ? MINIOS_PROC_IPC_SHM_DEST_MODE : 0) |
+           (locked ? MINIOS_PROC_IPC_SHM_LOCKED_MODE : 0);
+}
+
 usize IpcShmSegment::attachment_count() const {
     return this->file && this->file->inode ? mm::mm_count_shared_mappings(this->file->inode) : 0;
 }

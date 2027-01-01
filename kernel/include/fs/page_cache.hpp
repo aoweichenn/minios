@@ -95,6 +95,11 @@ bool sync_inode(Inode* inode);
 // 调用方须已阻止并发修改并撤销旧映射。非零截断先同步保留范围。时间与缓存页数成正比。
 void discard_inode(Inode* inode);
 
+// Borrow a pinned System V inode under its IPC namespace lock. Serialize
+// changes with LRU selection and final eviction. O(1), no I/O or allocation;
+// locking a sparse segment does not populate absent pages.
+void set_shm_locked(Inode& inode, bool locked);
+
 // Snapshot the first 64 page offsets of a pinned inode under the cache
 // lock. One bit per offset, O(cached pages), no allocation or I/O.
 [[nodiscard]] u64 cached_offset_mask(const Inode& inode);

@@ -151,6 +151,57 @@ static void test_shm_resident_pages() {
     KASSERT(shm_resident_pages(inode) == 1, "lost backing-only page");
 }
 
+static void test_shm_reclaim_lock() {
+    constexpr u64 MINIOS_FS_TEST_SHM_CACHE_PAIR = 3;
+    lib::ScopedOwner<File, close> file(open_temporary());
+    KASSERT(file, "locked shared memory backing file");
+    auto& inode = *file->inode;
+    inode.shm_segment = true;
+    inode.size = mm::MINIOS_MM_PAGE_SIZE_BYTES + mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    auto* const dirty = page_cache::get_page(&inode, 0);
+    KASSERT(dirty, "missing shared page before lock");
+    page_cache::mark_dirty(dirty);
+    page_cache::set_shm_locked(inode, true);
+    page_cache::release_page(dirty);
+    auto* const clean = page_cache::get_page(&inode, 1);
+    KASSERT(clean, "missing shared page after lock");
+    page_cache::release_page(clean);
+    page_cache::shrink_lru(0);
+    KASSERT(page_cache::cached_offset_mask(inode) == MINIOS_FS_TEST_SHM_CACHE_PAIR, "locked shared page reclaimed");
+    KASSERT(page_cache::sync_inode(&inode), "locked shared memory writeback");
+    KASSERT(!page_cache::invalidate_inode(&inode), "locked shared memory invalidated");
+    auto& flusher = sched::current()->io_flusher;
+    const auto saved = flusher;
+    flusher = true;
+    page_cache::shrink_lru(0);
+    flusher = saved;
+    KASSERT(page_cache::cached_offset_mask(inode) == MINIOS_FS_TEST_SHM_CACHE_PAIR, "flusher reclaimed locked pages");
+    page_cache::set_shm_locked(inode, false);
+    page_cache::shrink_lru(0);
+    KASSERT(!page_cache::cached_offset_mask(inode), "unlocked shared pages still pinned");
+}
+
+static void test_shm_lock_during_writeback() {
+    Inode node{};
+    node.init_lists();
+    node.shm_segment = true;
+    node.size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    InodeOps ops{};
+    ops.write_page = [](Inode* inode, u64, const void*) {
+        page_cache::set_shm_locked(*inode, true);
+        return true;
+    };
+    node.iops = &ops;
+    auto* const page = page_cache::get_page(&node, 0);
+    KASSERT(page, "missing shared page for writeback");
+    page_cache::mark_dirty(page);
+    page_cache::release_page(page);
+    page_cache::shrink_lru(0);
+    KASSERT(node.shm_locked && page_cache::cached_offset_mask(node) == 1, "eviction raced shared memory lock");
+    page_cache::set_shm_locked(node, false);
+    KASSERT(page_cache::invalidate_inode(&node), "completed writeback did not leave a clean page");
+}
+
 static void test_page_cache_sparse_index() {
     page_cache::shrink_lru(0);
     Inode node{};
@@ -2374,6 +2425,8 @@ void check_filesystems() {
     test_minifs_verity_persistence();
     test_tmpfs_limits();
     test_shm_resident_pages();
+    test_shm_reclaim_lock();
+    test_shm_lock_during_writeback();
     test_vfs_limits();
     test_read_failure_not_cached();
     test_unlink_directory_rules();

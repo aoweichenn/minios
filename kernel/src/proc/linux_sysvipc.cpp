@@ -1,4 +1,5 @@
 #include <arch/timer.hpp>
+#include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/new.hpp>
 #include <lib/string.hpp>
@@ -1384,7 +1385,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
         if (!allowed) {
             return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
         }
-        segment->locked = normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND;
+        fs::page_cache::set_shm_locked(*segment->file->inode, normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND);
         return 0;
     }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_STAT_COMMAND) {

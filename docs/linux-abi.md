@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `SHM_LOCK` 与 `SHM_UNLOCK`（待验证）
+
+`SHM_LOCKED` 表示段已受回收保护。现有缓存页和后续缺页均受保护，尚未访问的偏移仍可保持空洞。`SHM_UNLOCK` 恢复正常回收，不主动丢弃数据。
+
 ### `shmdt` 与部分解除（待验证）
 
 `mprotect`、局部 `munmap` 或 `MAP_FIXED` 分割附加范围后，`shmdt` 仍接受最初的 `shmat` 返回值，即使首张页已经解除。只移除该次附加的残留片段。把片段的内部地址用作起点、未对齐地址或重复解除返回 `EINVAL`。

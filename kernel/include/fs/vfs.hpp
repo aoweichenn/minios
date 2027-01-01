@@ -342,6 +342,9 @@ struct Inode {
     bool anonymous = false;
     // 仅由 System V 共享内存段持有并映射的无名 tmpfs inode，用于 shmdt 识别。
     bool shm_segment = false;
+    // Writers hold the IPC namespace and page cache locks in that order.
+    // Status and reclaim readers hold the corresponding one of those locks.
+    bool shm_locked = false;
     bool verity_capable = false;
     bool verity_active = false;
     // tmpfs MADV_HUGEPAGE/MADV_NOHUGEPAGE 文件映射提示（inode 级，供 huge=advise 使用）。

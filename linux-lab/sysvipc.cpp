@@ -852,6 +852,54 @@ struct IpcIdentifiers {
     IpcIdentifiers& operator=(const IpcIdentifiers&) = delete;
 };
 
+bool shm_detach_fragments() {
+    constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES = MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES;
+    constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_PAGES = 5;
+    constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_BYTES =
+        MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES * MINIOS_LAB_SYSVIPC_FRAGMENT_PAGES;
+    constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_MODE = IPC_CREAT | 0600;
+    constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_REPLACE = MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED;
+    IpcIdentifiers ids;
+    ids.segment = shmget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_FRAGMENT_BYTES, MINIOS_LAB_SYSVIPC_FRAGMENT_MODE);
+    if (ids.segment < 0) {
+        return false;
+    }
+    auto* const base = static_cast<uint_least8_t*>(shmat(ids.segment, nullptr, 0));
+    auto* const alias = static_cast<uint_least8_t*>(shmat(ids.segment, nullptr, 0));
+    if (base == MAP_FAILED || alias == MAP_FAILED) {
+        return false;
+    }
+    auto* const second = base + MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES;
+    auto* const middle = second + MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES;
+    auto* const fourth = middle + MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES;
+    *second = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    *fourth = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    if (munmap(base, MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES) ||
+        mprotect(fourth, MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES, PROT_READ)) {
+        return false;
+    }
+    if (mmap(middle, MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES, PROT_READ | PROT_WRITE,
+             MINIOS_LAB_SYSVIPC_FRAGMENT_REPLACE, -1, 0) != middle) {
+        return false;
+    }
+    *middle = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    if (!is_error(shmdt(second), EINVAL) || shmdt(base)) {
+        return false;
+    }
+    shmid_ds status{};
+    if (shmctl(ids.segment, IPC_STAT, &status) || status.shm_nattch != 1) {
+        return false;
+    }
+    if (*middle != MINIOS_LAB_SYSVIPC_MARKER_BYTE ||
+        alias[MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES] != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return false;
+    }
+    if (!is_error(shmdt(base), EINVAL) || munmap(middle, MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES)) {
+        return false;
+    }
+    return !shmdt(alias);
+}
+
 bool shm_attach_flags() {
     constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_MODE = IPC_CREAT | 0700;
     constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES = MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES;
@@ -1390,6 +1438,10 @@ int32_t run_tests() {
     if (!shm_attach_flags()) {
         constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_ERROR = 654;
         return MINIOS_LAB_SYSVIPC_ATTACH_ERROR;
+    }
+    if (!shm_detach_fragments()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_ERROR = 655;
+        return MINIOS_LAB_SYSVIPC_FRAGMENT_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

@@ -259,7 +259,7 @@ struct HugeMapRequest {
 
 // Change memory protection on [start, start + length) with W^X enforcement,
 // automatic VMA splitting, HugePage splitting, and mm_cpumask TLB shootdown
-// If supplied, policy_denied distinguishes MDWE rejection from invalid
+// If supplied, policy_denied distinguishes MDWE or access ceilings from invalid
 // input. The whole interval is checked before changing any VMA or leaf.
 bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied = nullptr);
 
@@ -277,7 +277,10 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 [[nodiscard]] bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length);
 // 统计指定 inode 在所有地址空间中的共享文件映射数量，用于 SysV shm_nattch。
 [[nodiscard]] usize mm_count_shared_mappings(const fs::Inode* inode);
-// 仅解除从 start 起始、标记为 SysV 共享内存的整段共享文件映射；成功由调用者释放返回的 inode 引用。
+// Detach all surviving System V fragments with the original base start.
+// Under the address space lock, scan VMAs once and unmap matching leaves
+// without allocation. On success the caller owns an inode reference; on
+// failure the output is null and all mappings are intact.
 [[nodiscard]] bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode);
 
 constexpr u32 MINIOS_MM_PAGE_FAULT_SIGBUS = 7;

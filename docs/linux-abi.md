@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `shmdt` 与部分解除（待验证）
+
+`mprotect`、局部 `munmap` 或 `MAP_FIXED` 分割附加范围后，`shmdt` 仍接受最初的 `shmat` 返回值，即使首张页已经解除。只移除该次附加的残留片段。把片段的内部地址用作起点、未对齐地址或重复解除返回 `EINVAL`。
+
 ### `shmat` 指定地址和执行权限（待验证）
 
 指定地址冲突返回 `EINVAL`。`SHM_REMAP` 要求非零地址，可以与 `SHM_RND` 合用，向下对齐到 4 KiB 后为零也返回 `EINVAL`。`SHM_RDONLY | SHM_EXEC` 请求可读可执行的共享映射。MiniOS 禁止同时写和执行，单独请求 `SHM_EXEC` 返回 `EACCES`；未请求执行的附加不能通过 `mprotect` 增加执行，`SHM_RDONLY` 不能增加写权限。

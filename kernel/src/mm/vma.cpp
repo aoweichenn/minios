@@ -712,7 +712,7 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
     return insert_locked(mm, area, align_down_page(hint), bytes, alignment, MINIOS_MM_VMA_MAP_END);
 }
 
-void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
+void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end, const VmArea* whole_area = nullptr) {
     // 在旧翻译从相关 CPU 失效之前不能把物理页交还分配器。
     for (auto va = start; (va = sv39::next_populated(mm->page_table, va, end)) < end;) {
         i32 level = 0;
@@ -743,7 +743,7 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
                 buddy::put_huge_page(pa);
             } else {
                 if (buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK) {
-                    const auto* const area = mm_find_vma(mm, va);
+                    const auto* const area = whole_area ? whole_area : mm_find_vma(mm, va);
                     KASSERT(area, "cache page without a mapping");
                     mm->change_cache_mapping_locked(area->flags, false);
                 }
@@ -846,6 +846,12 @@ bool isolate_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     return true;
 }
 
+void remove_area_locked(MmStruct& mm, VmArea* area) {
+    mm.mappings.change_range(area->flags, area->end - area->start, false);
+    area->link.unlink();
+    delete area;
+}
+
 bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     if (!isolate_locked(mm, start, end)) {
         return false;
@@ -859,9 +865,7 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
         auto* const vma = area_of(cur);
         cur = cur->next;
         if (vma->start >= start && vma->end <= end) {
-            mm->mappings.change_range(vma->flags, vma->end - vma->start, false);
-            vma->link.unlink();
-            delete vma;
+            remove_area_locked(*mm, vma);
         }
     }
     return true;
@@ -1242,38 +1246,38 @@ usize mm_count_shared_mappings(const fs::Inode* inode) {
 
 bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode) {
     detached_inode = nullptr;
-    if (!mm || !start) {
+    if (!mm || !valid_range(start, MINIOS_MM_PAGE_SIZE_BYTES)) {
         return false;
     }
-    if (start % MINIOS_MM_PAGE_SIZE_BYTES) {
-        return false;
-    }
+    constexpr u32 MINIOS_MM_VMA_SHM_FILE_FLAGS = MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK;
     sync::IrqLockGuard guard(mm->lock);
-    if (start < MINIOS_MM_USER_SPACE_START) {
-        return false;
+    // A surviving fragment can identify its original base even if the first
+    // page has been unmapped. Never span holes, aliases or a replacement VMA.
+    auto* cur = mm->vmas.next;
+    while (cur != &mm->vmas) {
+        auto* const area = area_of(cur);
+        cur = cur->next;
+        if (area->start < start || (area->flags & MINIOS_MM_VMA_SHM_FILE_FLAGS) != MINIOS_MM_VMA_SHM_FILE_FLAGS) {
+            continue;
+        }
+        if (area->vm_pgoff != ((area->start - start) >> MINIOS_MM_PAGE_OFFSET_BITS)) {
+            continue;
+        }
+        auto* const inode = area->vm_inode.get();
+        if (!inode || !inode->shm_segment) {
+            continue;
+        }
+        if (!detached_inode) {
+            fs::inode_get_ref(inode);
+            detached_inode = inode;
+            clear_index(*mm);
+        }
+        if (inode == detached_inode) {
+            unmap_range_locked(mm, area->start, area->end, area);
+            remove_area_locked(*mm, area);
+        }
     }
-    auto* const area = mm_find_vma(mm, start);
-    if (!area || area->start != start) {
-        return false;
-    }
-    if (!(area->flags & MINIOS_MM_VMA_FILE_MASK)) {
-        return false;
-    }
-    if (!(area->flags & MINIOS_MM_VMA_SHARED_MASK)) {
-        return false;
-    }
-    auto* const inode = area->vm_inode.get();
-    if (!inode || !inode->shm_segment) {
-        return false;
-    }
-    fs::inode_get_ref(inode);
-    const auto end = area->end;
-    if (!erase_locked(mm, start, end)) {
-        fs::inode_put_ref(inode);
-        return false;
-    }
-    detached_inode = inode;
-    return true;
+    return detached_inode != nullptr;
 }
 
 bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length) {

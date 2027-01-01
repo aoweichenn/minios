@@ -95,6 +95,8 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 ### 任务身份和信号（待验证）
 
+`NSpgid` 和 `NSsid` 与 `NSpid` 使用相同的列顺序。子命名空间继承外部进程组和会话时，不可见的局部编号读为 0。创建本地会话后，内外观察者分别看到会话创建者在各自命名空间内的编号。`/proc/<pid>/stat` 第 5、6 字段以及 `getpgid`、`getsid` 也按调用者视图输出。
+
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
 ### 线程调度统计（待验证）

@@ -394,7 +394,11 @@ void finish_exit(Task* prev, Task* leader) {
                 prev->ptrace_zombie_pid = tracer->owner
                                               ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
                                               : prev->visible_pid();
-                prev->ptrace_zombie_pgid = prev->process ? prev->process->pgid : 0;
+                if (prev->process) {
+                    prev->ptrace_zombie_global_pgid = prev->process->pgid.global();
+                    prev->ptrace_zombie_pgid =
+                        prev->process->pgid.visible(tracer->owner ? tracer->owner->pid_ns : nullptr);
+                }
                 prev->reap_ready = true;
                 prev->ptrace_stopped = false;
                 prev->ptrace_stop_reported = false;
@@ -972,6 +976,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     }
 
     task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    task->pid_by_level[0] = task->pid;
     task->ppid = current() ? current()->pid : 0;
     task->start_tick = arch::timer::ticks();
     copy_name(task->name, name);
@@ -1017,8 +1022,6 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
             return nullptr;
         }
         task->process->owner = task;
-        task->process->pgid = task->pid;
-        task->process->sid = task->pid;
         if (stdin_file) {
             (void)task->fd_table->close(0);
             fs::file_get(stdin_file);
@@ -1063,6 +1066,10 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->all_link.init();
     task->sleep_link.init();
     (void)proc::container::inherit(*task, current());
+    if (task->process) {
+        task->process->pgid.assign(*task);
+        task->process->sid = task->process->pgid;
+    }
 
     {
         sync::IrqLockGuard g(g_all_tasks_lock);

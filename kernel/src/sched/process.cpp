@@ -11,6 +11,25 @@
 #include <sched/sched.hpp>
 
 namespace sched {
+void JobId::assign(const Task& leader) {
+    *this = {};
+    this->numbers_[0] = leader.pid;
+    for (auto* ns = leader.pid_ns; ns && ns->level; ns = ns->parent) {
+        this->numbers_[ns->level] = leader.pid_by_level[ns->level];
+        this->namespaces_[ns->level] = ns->id;
+    }
+}
+
+u32 JobId::visible(const proc::PidNamespace* viewer) const {
+    if (!viewer || !viewer->level) {
+        return this->global();
+    }
+    if (viewer->level > MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT) {
+        return 0;
+    }
+    return this->namespaces_[viewer->level] == viewer->id ? this->numbers_[viewer->level] : 0;
+}
+
 Process::Process()
         : fs(new FsContext()), handlers(new SignalHandlers()), io(new IoContext()), sem_undo(new SemUndoContext()) {
     this->changes.init("process");
@@ -191,7 +210,8 @@ bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
         return candidate.pgid == parent.pgid;
     }
     if (pid < 0) {
-        return candidate.pgid == static_cast<u32>(-static_cast<i64>(pid));
+        const auto* const ns = parent.owner ? parent.owner->pid_ns : nullptr;
+        return candidate.pgid.visible(ns) == static_cast<u32>(-static_cast<i64>(pid));
     }
     return pid_in_parent_namespace(parent, *candidate.owner) == static_cast<u32>(pid);
 }
@@ -221,11 +241,15 @@ bool matches_ptrace_wait(const Process& parent, const Task& task, i32 pid) {
     if (pid == -1) {
         return true;
     }
-    const auto pgid = task.ptrace_worker_zombie ? task.ptrace_zombie_pgid : (task.process ? task.process->pgid : 0);
     if (!pid) {
-        return pgid == parent.pgid;
+        const auto global = task.ptrace_worker_zombie ? task.ptrace_zombie_global_pgid
+                                                      : (task.process ? task.process->pgid.global() : 0);
+        return global == parent.pgid.global();
     }
     if (pid < 0) {
+        const auto* const ns = parent.owner ? parent.owner->pid_ns : nullptr;
+        const auto pgid =
+            task.ptrace_worker_zombie ? task.ptrace_zombie_pgid : (task.process ? task.process->pgid.visible(ns) : 0);
         return pgid == static_cast<u32>(-static_cast<i64>(pid));
     }
     const auto visible = task.ptrace_worker_zombie ? task.ptrace_zombie_pid : pid_in_parent_namespace(parent, task);
@@ -1019,7 +1043,7 @@ Process* session_group(lib::ListHead& tasks, Task& caller, u32 pgid) {
         if (task->leader || task->reap_ready) {
             continue;
         }
-        if (task->process->sid == caller.process->sid && task->process->pgid == pgid) {
+        if (task->process->sid == caller.process->sid && task->process->pgid.visible(caller.pid_ns) == pgid) {
             return task->process;
         }
     }
@@ -2185,6 +2209,57 @@ bool ptrace_seccomp_trace(Task& task, u32 data, arch::trap::TrapFrame& frame) {
     return true;
 }
 
+bool session_job(u32 pgid, JobId& out) {
+    auto* const caller = current();
+    if (!caller || !caller->process) {
+        return false;
+    }
+    detail::Registry registry;
+    const auto* const member = session_group(registry.tasks(), *caller, pgid);
+    if (!member) {
+        return false;
+    }
+    out = member->pgid;
+    return true;
+}
+
+i64 send_job_signal(u32 global_pgid, u32 number, const SignalInfo* info) {
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    if (!global_pgid) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    SignalRecord record{};
+    record.number = number;
+    record.code = info ? info->code : MINIOS_SCHED_SIGNAL_KERNEL_CODE;
+    if (info) {
+        record.custom_payload = true;
+        record.info = *info;
+        record.info.number = static_cast<i32>(number);
+    }
+    detail::Registry registry;
+    auto& tasks = registry.tasks();
+    bool delivered = false;
+    for (auto* node = tasks.next; node != &tasks; node = node->next) {
+        auto& task = *lib::container_of(node, &Task::all_link);
+        if (task.leader || !task.process) {
+            continue;
+        }
+        if (task.reap_ready || task.process->pgid.global() != global_pgid) {
+            continue;
+        }
+        if (info && !proc::container::pid_in_namespace(task, current()->pid_ns)) {
+            continue;
+        }
+        if (!post_locked(task, record, false)) {
+            return MINIOS_SCHED_JOB_EAGAIN_CODE;
+        }
+        delivered = true;
+    }
+    return delivered ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
+}
+
 i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     auto& caller = *current();
     detail::Registry registry;
@@ -2192,17 +2267,20 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     auto& own = *caller.process;
     if (operation == MINIOS_SCHED_JOB_SETSID_NUMBER) {
         const auto id = own.owner->visible_pid();
-        if (own.pgid == id) {
+        if (own.pgid.global() == own.owner->pid) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
         if (session_group(tasks, caller, id)) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
         detail::leave_session_locked(own);
-        own.sid = id;
-        own.pgid = id;
-        own.tty_index = MINIOS_PROC_TTY_NONE_INDEX;
-        own.tty_generation = 0;
+        {
+            sync::IrqLockGuard guard(own.job_lock);
+            own.sid.assign(*own.owner);
+            own.pgid = own.sid;
+            own.tty_index = MINIOS_PROC_TTY_NONE_INDEX;
+            own.tty_generation = 0;
+        }
         return id;
     }
     auto* const target = find_process(tasks, caller, pid);
@@ -2210,10 +2288,10 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
         return MINIOS_SCHED_JOB_ESRCH_CODE;
     }
     if (operation == MINIOS_SCHED_JOB_GETPGID_NUMBER) {
-        return target->pgid;
+        return target->pgid.visible(caller.pid_ns);
     }
     if (operation == MINIOS_SCHED_JOB_GETSID_NUMBER) {
-        return target->sid;
+        return target->sid.visible(caller.pid_ns);
     }
     if (pgid < 0) {
         return MINIOS_SCHED_JOB_EINVAL_CODE;
@@ -2224,15 +2302,15 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     if (target != &own && target->executed) {
         return MINIOS_SCHED_JOB_EACCES_CODE;
     }
-    const auto id = target->owner->visible_pid();
-    if (target->sid != own.sid || target->sid == id) {
+    const auto id = proc::container::pid_in_namespace(*target->owner, caller.pid_ns);
+    if (target->sid != own.sid || target->sid.global() == target->owner->pid) {
         return MINIOS_SCHED_JOB_EPERM_CODE;
     }
     const auto group = pgid ? static_cast<u32>(pgid) : id;
     if (target->owner->reap_ready) {
         return MINIOS_SCHED_JOB_ESRCH_CODE;
     }
-    if (target->pgid == group) {
+    if (target->pgid.visible(caller.pid_ns) == group) {
         return 0;
     }
     auto* const member = session_group(tasks, caller, group);
@@ -2240,14 +2318,21 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
         return MINIOS_SCHED_JOB_EPERM_CODE;
     }
     leave_job_locked(*target);
-    target->pgid = group;
+    {
+        sync::IrqLockGuard guard(target->job_lock);
+        if (member) {
+            target->pgid = member->pgid;
+        } else {
+            target->pgid.assign(*target->owner);
+        }
+    }
     if (member) {
         member->job_link.push_back(&target->job_link);
         // 父进程加入子进程所在组时，也可能失去最后一条跨组关系。
         auto& children = target->children;
         for (auto* node = children.next; node != &children; node = node->next) {
             const auto* const child = lib::container_of(node, &Process::sibling);
-            if (child->pgid == group && !child->owner->reap_ready) {
+            if (child->pgid == target->pgid && !child->owner->reap_ready) {
                 resume_if_orphaned(*target, nullptr);
                 break;
             }
@@ -2269,7 +2354,8 @@ i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64
     auto& caller = *current();
     detail::Registry registry;
     const SignalRecord record{number, code, caller.group_leader().visible_pid(), sender_uid, value};
-    if (!pid && !tid) {
+    const auto own_group = !pid && !tid;
+    if (own_group && !caller.pid_ns) {
         (void)post_job_locked(*caller.process, record);
         return 0;
     }
@@ -2307,7 +2393,8 @@ i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info) {
     record.custom_payload = true;
     record.info = info;
     record.info.number = static_cast<i32>(number);
-    if (!pid && !tid) {
+    const auto own_group = !pid && !tid;
+    if (own_group && !caller.pid_ns) {
         (void)post_job_locked(*caller.process, record);
         return 0;
     }

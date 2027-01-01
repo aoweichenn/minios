@@ -141,8 +141,8 @@ struct TerminalSlot {
     bool active = false;
     u32 generation = 1;
     u32 index = 0;
-    u32 session_sid = 0;
-    u32 foreground_pgid = 0;
+    sched::JobId session_sid{};
+    sched::JobId foreground_pgid{};
     u32 master_refs = 0;
     u32 slave_refs = 0;
     Inode* slave_inode = nullptr;
@@ -228,8 +228,8 @@ void tty_mark_inactive_locked(TerminalSlot& slot) {
     slot.canonical_ready = 0;
     slot.eof_pending = false;
     slot.output_len = 0;
-    slot.session_sid = 0;
-    slot.foreground_pgid = 0;
+    slot.session_sid = {};
+    slot.foreground_pgid = {};
     slot.slave_inode = nullptr;
 }
 
@@ -303,8 +303,8 @@ i64 tty_master_open(File* file) {
             }
             selected->master_refs = 1;
             selected->slave_refs = 0;
-            selected->session_sid = 0;
-            selected->foreground_pgid = 0;
+            selected->session_sid = {};
+            selected->foreground_pgid = {};
             selected->input_len = 0;
             selected->canonical_ready = 0;
             selected->eof_pending = false;
@@ -366,13 +366,14 @@ bool tty_current_background(const TerminalSlot& slot, u32& group_out) {
         return false;
     }
     const auto& process = *task->process;
-    if (!slot.session_sid || process.sid != slot.session_sid) {
+    sync::IrqLockGuard job(process.job_lock);
+    if (!slot.session_sid.global() || process.sid != slot.session_sid) {
         return false;
     }
-    if (!slot.foreground_pgid || process.pgid == slot.foreground_pgid) {
+    if (!slot.foreground_pgid.global() || process.pgid == slot.foreground_pgid) {
         return false;
     }
-    group_out = process.pgid;
+    group_out = process.pgid.global();
     return true;
 }
 
@@ -380,10 +381,7 @@ void tty_send_group_signal(u32 pgid, u32 number) {
     if (!pgid || !number) {
         return;
     }
-    if (pgid > static_cast<u32>(INT32_MAX)) {
-        return;
-    }
-    (void)sched::send_signal(-static_cast<i32>(pgid), number);
+    (void)sched::send_job_signal(pgid, number, nullptr);
 }
 
 void tty_echo_locked(TerminalSlot& slot, const u8* data, usize bytes) {
@@ -674,9 +672,9 @@ isize tty_master_write(File* file, const void* buffer, usize bytes) {
                 } else {
                     ++written;
                     wake_readers = true;
-                    if (signal && slot->foreground_pgid) {
+                    if (signal && slot->foreground_pgid.global()) {
                         has_group = true;
-                        group = slot->foreground_pgid;
+                        group = slot->foreground_pgid.global();
                     }
                 }
             }
@@ -812,16 +810,17 @@ u32 tty_slave_poll(File* file, sched::WaitQueueHead** out_wq) {
 }
 
 bool tty_acquire_controlling_locked(TerminalSlot& slot, sched::Process& process) {
+    sync::IrqLockGuard job(process.job_lock);
     if (process.tty_index != sched::MINIOS_PROC_TTY_NONE_INDEX) {
         if (process.tty_index == slot.index && process.tty_generation == slot.generation) {
             return true;
         }
         return false;
     }
-    if (process.sid != process.owner->visible_pid()) {
+    if (process.sid.global() != process.owner->pid) {
         return false;
     }
-    if (slot.session_sid && slot.session_sid != process.sid) {
+    if (slot.session_sid.global() && slot.session_sid != process.sid) {
         return false;
     }
     slot.session_sid = process.sid;
@@ -914,7 +913,7 @@ i64 tty_ioctl(File* file, u64 request, u64 argument) {
             i32 group = 0;
             {
                 sync::IrqLockGuard guard(slot->lock);
-                group = static_cast<i32>(slot->foreground_pgid);
+                group = static_cast<i32>(slot->foreground_pgid.visible(sched::current()->pid_ns));
             }
             if (!proc::syscall::copy_to_user(static_cast<vaddr_t>(argument), &group, sizeof(group))) {
                 return MINIOS_FS_TTY_ERROR_FAULT;
@@ -930,6 +929,10 @@ i64 tty_ioctl(File* file, u64 request, u64 argument) {
                 return MINIOS_FS_TTY_ERROR_NOMEM;
             }
             auto* const task = sched::current();
+            sched::JobId foreground{};
+            if (!sched::session_job(static_cast<u32>(group), foreground)) {
+                return MINIOS_FS_TTY_ERROR_PERM;
+            }
             sync::IrqLockGuard guard(slot->lock);
             if (!slot->active) {
                 return MINIOS_FS_TTY_ERROR_IO;
@@ -937,17 +940,18 @@ i64 tty_ioctl(File* file, u64 request, u64 argument) {
             if (!task || !task->process) {
                 return MINIOS_FS_TTY_ERROR_PERM;
             }
+            sync::IrqLockGuard job(task->process->job_lock);
             if (slot->session_sid != task->process->sid) {
                 return MINIOS_FS_TTY_ERROR_PERM;
             }
-            slot->foreground_pgid = static_cast<u32>(group);
+            slot->foreground_pgid = foreground;
             return 0;
         }
         case MINIOS_FS_TTY_IOCTL_GSID_VALUE: {
             i32 sid = 0;
             {
                 sync::IrqLockGuard guard(slot->lock);
-                sid = static_cast<i32>(slot->session_sid);
+                sid = static_cast<i32>(slot->session_sid.visible(sched::current()->pid_ns));
             }
             if (!proc::syscall::copy_to_user(static_cast<vaddr_t>(argument), &sid, sizeof(sid))) {
                 return MINIOS_FS_TTY_ERROR_FAULT;
@@ -1030,7 +1034,7 @@ i64 tty_ioctl(File* file, u64 request, u64 argument) {
                     return MINIOS_FS_TTY_ERROR_AGAIN;
                 }
                 (void)tty_input_char_locked(*slot, ch, signal);
-                group = slot->foreground_pgid;
+                group = slot->foreground_pgid.global();
             }
             if (signal) {
                 tty_send_group_signal(group, signal);

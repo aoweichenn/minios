@@ -787,8 +787,11 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     }
     status.pid = static_cast<i32>(task.visible_pid());
     status.ppid = static_cast<i32>(task.visible_ppid());
-    status.pgrp = static_cast<i32>(process->pgid);
-    status.sid = static_cast<i32>(process->sid);
+    {
+        sync::IrqLockGuard guard(process->job_lock);
+        status.pgrp = static_cast<i32>(process->pgid.visible(task.pid_ns));
+        status.sid = static_cast<i32>(process->sid.visible(task.pid_ns));
+    }
     capture_registers(status.regs, frame);
     CorePrpsinfo info{};
     const auto state_char = [](sched::TaskState state) -> char {

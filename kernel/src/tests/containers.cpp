@@ -10,6 +10,7 @@
 #include <proc/container.hpp>
 #include <proc/detail/cpuset.hpp>
 #include <proc/elf.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
 
@@ -175,6 +176,27 @@ void check_hierarchy_depth() {
         destroy_cgroup(child);
     }
     KASSERT(group_count() == before, "cgroup: depth fixture leaked");
+}
+
+void check_job_namespaces() {
+    constexpr u32 MINIOS_TESTS_CONTAINERS_JOB_GLOBAL_ID = 41;
+    constexpr char MINIOS_TESTS_CONTAINERS_JOB_FIRST_NAME[] = "job-first";
+    constexpr char MINIOS_TESTS_CONTAINERS_JOB_OTHER_NAME[] = "job-peer";
+    lib::ScopedOwner<PidNamespace, put_pid_ns> first(create_pid_ns(MINIOS_TESTS_CONTAINERS_JOB_FIRST_NAME));
+    lib::ScopedOwner<PidNamespace, put_pid_ns> peer(create_pid_ns(MINIOS_TESTS_CONTAINERS_JOB_OTHER_NAME));
+    KASSERT(first && peer, "job: fixture namespaces");
+    sched::JobId job{};
+    {
+        lib::ScopedOwner<sched::Task> leader(new sched::Task());
+        KASSERT(leader, "job: fixture leader");
+        leader->pid = MINIOS_TESTS_CONTAINERS_JOB_GLOBAL_ID;
+        leader->pid_ns = first.get();
+        leader->pid_by_level[1] = 1;
+        job.assign(*leader);
+    }
+    KASSERT(job.visible(nullptr) == MINIOS_TESTS_CONTAINERS_JOB_GLOBAL_ID, "job: leader identity lost");
+    KASSERT(job.visible(first.get()) == 1, "job: missing namespace ID");
+    KASSERT(!job.visible(peer.get()), "job: equal-depth namespace ID leak");
 }
 
 void check_dying_descendants() {
@@ -708,6 +730,7 @@ void check_containers() {
     check_hugetlb_limits();
     check_hierarchy_depth();
     check_dying_descendants();
+    check_job_namespaces();
     check_io_limits();
     check_pressure_switch();
     check_cgroup_pressure_and_oom();

@@ -17130,6 +17130,11 @@ int32_t procinfo() {
         umask(saved_mask);
         return 9;
     }
+    if (!status_number_equals(buffer, "NSpgid:", static_cast<uint32_t>(getpgrp())) ||
+        !status_number_equals(buffer, "NSsid:", static_cast<uint32_t>(getsid(0)))) {
+        umask(saved_mask);
+        return 9;
+    }
     if (!status_number_equals(buffer, "TracerPid:", 0)) {
         umask(saved_mask);
         return 9;
@@ -19735,6 +19740,21 @@ int32_t pid_namespace_child() {
     return 0;
 }
 
+bool nested_new_session() {
+    // The inherited group and session were created outside this namespace.
+    // The new local init may create a new session with visible ID 1.
+    if (getpgid(0) != 0 || getsid(0) != 0) {
+        return false;
+    }
+    if (setsid() != 1 || getpgid(0) != 1) {
+        return false;
+    }
+    if (getsid(0) != 1) {
+        return false;
+    }
+    return setsid() == -1 && errno == EPERM;
+}
+
 int32_t nested_pid_level2() {
     if (getpid() != 1) {
         return 1;
@@ -19742,24 +19762,51 @@ int32_t nested_pid_level2() {
     if (getppid() != 0) {
         return 2;
     }
+    if (!nested_new_session()) {
+        return 2;
+    }
+    constexpr size_t MINIOS_LAB_FS_NESTED_JOB_PIPE_ENDS = 2;
+    int32_t gate[MINIOS_LAB_FS_NESTED_JOB_PIPE_ENDS]{};
+    if (pipe(gate) != 0) {
+        return 3;
+    }
     const auto child = fork();
     if (child < 0) {
+        close(gate[0]);
+        close(gate[1]);
         return 3;
     }
     if (!child) {
+        close(gate[1]);
+        char token = 0;
+        if (!read_exact_fd(gate[0], &token, 1)) {
+            _exit(4);
+        }
+        close(gate[0]);
         if (getpid() != 2) {
             _exit(4);
         }
         if (getppid() != 1) {
             _exit(5);
         }
+        if (getpgid(0) != getpid() || getsid(0) != 1) {
+            _exit(5);
+        }
         _exit(33);
     }
-    if (child != 2) {
+    close(gate[0]);
+    const auto inherited = getpgid(child) == 1 && getsid(child) == 1;
+    const auto moved = setpgid(child, 0) == 0 && getpgid(child) == child;
+    const char token = 1;
+    const auto released = write_all_fd(gate[1], &token, 1);
+    close(gate[1]);
+    const auto valid = child == 2 && inherited;
+    if (!valid || !(moved && released)) {
+        (void)waitpid(child, nullptr, 0);
         return 6;
     }
     int32_t status = 0;
-    if (waitpid(child, &status, 0) != child) {
+    if (waitpid(-child, &status, 0) != child) {
         return 7;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 33) {
@@ -19779,16 +19826,19 @@ bool nested_pid_status(uint32_t child) {
     if (!format_pid_status_path(path, sizeof(path), child) || !read_status_text(path, text, sizeof(text), length)) {
         return false;
     }
-    const auto matches = [&](const char* key) {
+    const auto matches = [&](const char* key, uint32_t outer, uint32_t inner) {
         char value[MINIOS_LAB_FS_NESTED_PID_VALUE_BYTES]{};
         uint64_t fields[MINIOS_LAB_FS_NESTED_PID_LEVELS]{};
         if (!status_line(text, key, value, sizeof(value)) ||
             !parse_status_numbers(value, fields, MINIOS_LAB_FS_NESTED_PID_LEVELS)) {
             return false;
         }
-        return fields[0] == child && fields[1] == 1;
+        return fields[0] == outer && fields[1] == inner;
     };
-    return matches("NSpid:") && matches("NStgid:");
+    if (!matches("NSpid:", child, 1) || !matches("NStgid:", child, 1)) {
+        return false;
+    }
+    return matches("NSpgid:", 1, 0) && matches("NSsid:", 1, 0);
 }
 
 int32_t nested_pid_level1() {
@@ -19796,6 +19846,9 @@ int32_t nested_pid_level1() {
         return 1;
     }
     if (getppid() != 0) {
+        return 2;
+    }
+    if (!nested_new_session()) {
         return 2;
     }
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
@@ -19825,11 +19878,13 @@ int32_t nested_pid_level1() {
     close(gate[0]);
     // MiniOS resolves procfs from the viewer's namespace. The reference
     // guest retains its initial procfs mount across unshare.
+    const auto identity = getpgid(child) == 1 && getsid(child) == 1;
     const auto visible = !running_minios() || nested_pid_status(static_cast<uint32_t>(child));
     const char token = 1;
     const auto released = write_all_fd(gate[1], &token, 1);
     close(gate[1]);
-    if (child != 2 || !visible || !released) {
+    const auto valid = child == 2 && identity;
+    if (!valid || !(visible && released)) {
         (void)waitpid(child, nullptr, 0);
         return 5;
     }

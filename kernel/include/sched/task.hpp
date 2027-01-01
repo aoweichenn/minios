@@ -269,6 +269,7 @@ struct Task {
     bool ptrace_worker_zombie = false;
     u32 ptrace_zombie_pid = 0;
     u32 ptrace_zombie_pgid = 0;
+    u32 ptrace_zombie_global_pgid = 0;
     lib::ListHead ptrace_zombie_link{};
     bool io_flusher = false;                                   // PR_SET_IO_FLUSHER; 仅保存状态
     u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口

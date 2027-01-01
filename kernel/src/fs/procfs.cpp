@@ -150,6 +150,8 @@ struct StatusInfo {
     u32 levels = 0;
     u32 namespace_pids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
     u32 namespace_tgids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+    u32 namespace_pgids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+    u32 namespace_sids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
     u64 pending = 0;
     u64 shared_pending = 0;
     u64 blocked = 0;
@@ -256,6 +258,12 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     const auto* const process = task->process;
     if (!process) {
         return;
+    }
+    auto* ns = task->pid_ns;
+    for (auto index = info.levels; index; --index) {
+        info.namespace_pgids[index - 1] = process->pgid.visible(ns);
+        info.namespace_sids[index - 1] = process->sid.visible(ns);
+        ns = ns ? ns->parent : nullptr;
     }
     capture_signals(*task, info, viewer_ns);
     info.uid = process->uid;
@@ -406,6 +414,8 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     };
     append_ids("NStgid", info.namespace_tgids);
     append_ids("NSpid", info.namespace_pids);
+    append_ids("NSpgid", info.namespace_pgids);
+    append_ids("NSsid", info.namespace_sids);
     append("\nSigPnd:\t%016lx\n", info.pending);
     append("ShdPnd:\t%016lx\n", info.shared_pending);
     append("SigBlk:\t%016lx\n", info.blocked);
@@ -641,8 +651,15 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
         return 0;
     }
     const auto* const process = task->process;
-    const auto pgid = process ? process->pgid : 0;
-    const auto sid = process ? process->sid : 0;
+    const auto* const viewer = sched::current();
+    const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
+    u32 pgid = 0;
+    u32 sid = 0;
+    if (process) {
+        sync::IrqLockGuard guard(process->job_lock);
+        pgid = process->pgid.visible(viewer_ns);
+        sid = process->sid.visible(viewer_ns);
+    }
     auto threads = 1U;
     if (process && process->owner) {
         threads = process->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) + 1;
@@ -669,8 +686,6 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
         rss_pages = task->mm->rss_pages;
     }
     const auto blocked = task->signals ? task->signals->signal_mask.load() : 0;
-    const auto* const viewer = sched::current();
-    const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
     const auto pid_in_view = proc::container::pid_in_namespace(*task, viewer_ns);
     const auto ppid_in_view = task_parent_pid(task, viewer_ns);
     append("%u (%s) %c %u %u %u ", pid_in_view, task->name, task_state_char(task->state), ppid_in_view, pgid, sid);

@@ -169,6 +169,21 @@ struct Delivery {
     SignalInfo info{};
 };
 
+// A session or process group can outlive its leader. Keep the leader's PID
+// projections by value; the namespace ID disambiguates equal-depth siblings.
+// Mutation requires the task registry or an unpublished process. No allocation.
+class JobId {
+public:
+    void assign(const Task& leader);
+    [[nodiscard]] u32 global() const { return this->numbers_[0]; }
+    [[nodiscard]] u32 visible(const proc::PidNamespace* viewer) const;
+    [[nodiscard]] bool operator==(const JobId& other) const { return this->global() == other.global(); }
+
+private:
+    u32 numbers_[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+    u64 namespaces_[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+};
+
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
@@ -190,8 +205,11 @@ struct Process {
     lib::ListHead children;
     WaitQueueHead changes;
     lib::Atomic<u64> version{0};
-    u32 pgid = 0;
-    u32 sid = 0;
+    // Writers hold both the registry and this lock. Terminal and core
+    // readers can take this lock alone without nesting the task registry.
+    mutable sync::IrqSpinLock job_lock{};
+    JobId pgid{};
+    JobId sid{};
     bool adopted = false;
     bool executed = false;
     bool leader_done = false;
@@ -303,6 +321,13 @@ void fill_signal_info(SignalInfo& info, const Delivery& delivery);
 void finish_exec();
 // 进程组和信号只在同一 PID 命名空间生效。查找至多线性扫描任务表，返回负 errno 表示失败。
 [[nodiscard]] i64 group_operation(u64 operation, i32 pid, i32 pgid);
+// Resolve a visible foreground group in the caller's session. Copies its
+// identity on success; no allocation. O(tasks), takes the task registry.
+[[nodiscard]] bool session_job(u32 pgid, JobId& out);
+// Signal an exact global group, including one whose local ID is 1. A
+// supplied pidfd payload limits delivery to visible members; null denotes
+// a terminal signal. O(tasks), no allocation, returns negative Linux errno.
+[[nodiscard]] i64 send_job_signal(u32 global_pgid, u32 number, const SignalInfo* info);
 [[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
 [[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
 // 以完整 128 字节 siginfo_t 载荷投递信号，供 pidfd_send_signal 等接口使用。

@@ -3344,6 +3344,12 @@ void scan_set_tid_task(sched::Task* candidate, void* raw) {
     if (visible == check.pid) {
         check.exists = true;
     }
+    if (candidate->process) {
+        const auto& process = *candidate->process;
+        if (process.pgid.visible(check.ns) == check.pid || process.sid.visible(check.ns) == check.pid) {
+            check.exists = true;
+        }
+    }
 }
 
 i64 validate_set_tid_request(sched::Task& task, const SetTidArray& request, const proc::PidNamespace* target_ns) {

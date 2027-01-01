@@ -187,7 +187,7 @@ void scan_target(sched::Task* task, void* raw) {
     }
     search.found = true;
     search.tgid = proc::container::pid_in_namespace(task->group_leader(), caller->pid_ns);
-    search.pgid = task->process->pgid;
+    search.pgid = task->process->pgid.global();
     search.task = task;
 }
 
@@ -441,7 +441,7 @@ i64 send_signal_call(fs::File& file, i32 signal, vaddr_t info, u64 flags) {
     } else if (scope == SignalScope::MINIOS_PROC_PIDFD_SCOPE_THREAD_GROUP) {
         result = sched::send_signal_siginfo(static_cast<i32>(target.tgid), static_cast<u32>(signal), 0, payload);
     } else {
-        result = sched::send_signal_siginfo(-static_cast<i32>(target.pgid), static_cast<u32>(signal), 0, payload);
+        result = sched::send_job_signal(target.pgid, static_cast<u32>(signal), &payload);
     }
     return result < 0 ? result : 0;
 }

@@ -63,6 +63,7 @@ constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE = 4U;
 constexpr u64 MINIOS_DRIVERS_VIRTIO_BLK_FEATURES_OFFSET = 0x010;
 constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE = 0U;   // Read from device
 constexpr u32 MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE = 1U;  // Write to device
+constexpr u8 MINIOS_DRIVERS_VIRTIO_BLK_IO_ERROR_STATUS = 1;
 
 constexpr usize MINIOS_DRIVERS_VIRTIO_BLK_QUEUE_SIZE = 8;
 
@@ -724,6 +725,16 @@ bool read_block(u64 block_no, void* buf) {
         }
     }
     if (g_real_virtio) {
+        // Only a completed read with VIRTIO_BLK_S_IOERR is safe to resubmit.
+        // A stalled queue still owns its DMA buffers until reset. Never retry
+        // a write or barrier whose persistence is uncertain.
+        const auto ok = do_virtio_io(wait, block_no, MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE, {.destination = buf});
+        if (ok || g_queue_stalled) {
+            return ok;
+        }
+        if (*g_req_status != MINIOS_DRIVERS_VIRTIO_BLK_IO_ERROR_STATUS) {
+            return false;
+        }
         return do_virtio_io(wait, block_no, MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE, {.destination = buf});
     }
     memcpy(buf, g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);

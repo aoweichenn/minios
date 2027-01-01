@@ -448,6 +448,7 @@ help:
 	@echo "make prepare-linux / prepare-sqlite / prepare-tcc - fetch pinned test materials once"
 	@echo "make test-linux - compare Linux and MiniOS outputs; make test-cold-cache - reordered/torn write recovery; make test-sqlite-fault - SQLite WAL power-loss faults"
 	@echo "make test-sqlite-stress - measure SQLite WAL write-lock contention on MiniFS"
+	@echo "make test-blkdebug - check VirtIO errors from QEMU's block backend"
 	@echo "make build / run / debug / dump / readelf / clean"
 	@echo "make test       - Python 3 + QEMU, Phase 9"
 	@echo "make test-pressure - 3 rounds of 80 MiB on a 128 MiB guest"
@@ -519,7 +520,11 @@ test-sqlite-fault:
 test-sqlite-stress:
 	@QEMU="$(QEMU)" LLVM_BIN="$(LLVM_BIN)" SQLITE_ROOT="$(SQLITE_ROOT)" $(PYTHON) scripts/test_sqlite_stress.py "$(LINUX_ROOT)" --build "$(BUILD_DIR)/sqlite-stress"
 
-.PHONY: test-cold test-cold-cache
+.PHONY: test-cold test-cold-cache test-blkdebug
+test-blkdebug:
+	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/blkdebug" COLD_TEST=1 COLD_SRC=kernel/src/tests/blkdebug.cpp build
+	@QEMU="$(QEMU)" $(PYTHON) scripts/test_blkdebug.py "$(BUILD_DIR)/blkdebug/kernel.elf"
+
 test-cold:
 	@$(MAKE) --no-print-directory BUILD_DIR="$(BUILD_DIR)/cold" COLD_TEST=1 build
 	@QEMU="$(QEMU)" $(PYTHON) scripts/test_cold.py "$(BUILD_DIR)/cold/kernel.elf"

@@ -97,6 +97,8 @@ make -s -j6 test-linux
 3. `kernel/src/proc/syscall.cpp` 先区分课程 ABI 和 Linux ABI。`linux_abi::dispatch` 使用 [RV64 对应的通用系统调用号](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)，失败返回负的 errno。`stat` 结构长 128 字节，`st_size` 在偏移 48，参见 [asm-generic/stat.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h)。
 4. 在 `proc::linux_abi::dispatch` 打断点，查看 `frame.regs[17]` 和 `frame.regs[10]`。在 `execute` 中看 `wait_pid` 取回的状态。程序输出位于 `[abi] begin` 与 `[abi] exit` 之间。
 
+`make test-blkdebug` 单独验证 VirtIO 设备完成时的读写错误，包含一次读重试、持续读错时保持缓冲区不变和写失败时保留旧内容。这组测试在 MiniFS 预留块上运行，独立于 43 项用户态 ABI 对照；[设备故障验收记录](next-progress.md#virtio-块设备错误对照)列出了实际注入次数与结果。
+
 ## 接口边界
 
 | 接口 | 当前行为与缺口 |

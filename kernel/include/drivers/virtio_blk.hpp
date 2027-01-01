@@ -20,8 +20,9 @@ void drop_next_completion();
 bool is_real_virtio();
 u64 total_blocks();
 
-// Synchronous 4 KiB block read/write (returns false on I/O error or injected
-// crash fault)
+// Synchronous 4 KiB I/O; caller owns a full block until return. A completed
+// device read reporting IOERR is retried once. False leaves the read buffer
+// unchanged. Writes, lost completions and guest fault injections never retry.
 bool read_block(u64 block_no, void* buf);
 bool write_block(u64 block_no, const void* buf);
 // 同步等待已有写请求落盘。无写回缓存或内存盘无需提交请求。失败时不可宣告持久化。

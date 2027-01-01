@@ -224,6 +224,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         sync::IrqLockGuard g(src->lock);
         dst->linux_abi = src->linux_abi;
         dst->mdwe_flags = src->inherited_mdwe_locked();
+        dst->thp_disable_flags = src->thp_disable_flags;
         dst->brk_start = src->brk_start;
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;

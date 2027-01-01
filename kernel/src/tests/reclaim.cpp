@@ -713,6 +713,59 @@ void check_heap_shrink(MmStruct* hmm) {
     KASSERT(!still_mapped, "deep-mm: brk shrink did not unmap page!");
 }
 
+void check_thp_policy() {
+    constexpr usize MINIOS_TEST_THP_POLICY_REGION_COUNT = 2;
+    constexpr usize MINIOS_TEST_THP_POLICY_REGION_BYTES = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    constexpr usize MINIOS_TEST_THP_POLICY_MAPPING_BYTES =
+        MINIOS_TEST_THP_POLICY_REGION_COUNT * MINIOS_TEST_THP_POLICY_REGION_BYTES;
+    constexpr auto MINIOS_TEST_THP_POLICY_ADVISED_FLAGS =
+        MINIOS_MM_THP_POLICY_DISABLE | MINIOS_MM_THP_POLICY_EXCEPT_ADVISED;
+    constexpr auto MINIOS_TEST_THP_POLICY_FAULT_CAUSE = arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE;
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(space, "create THP policy fixture");
+    const auto start = mm_mmap_huge(space.get(), MINIOS_TEST_THP_POLICY_MAPPING_BYTES, MINIOS_MM_VMA_READ_MASK);
+    KASSERT(start, "map THP policy fixture");
+    space->thp_disable_flags = MINIOS_MM_THP_POLICY_DISABLE;
+    KASSERT(mm_madvise_hugepage(space.get(), start, MINIOS_TEST_THP_POLICY_MAPPING_BYTES, true), "advise THP mapping");
+    lib::ScopedOwner<MmStruct, mm_destroy> child(mm_clone_cow(space.get()));
+    KASSERT(child, "clone disabled THP address space");
+    KASSERT(!child->thp_enabled_locked(), "fork lost THP disable");
+    KASSERT(do_page_fault(space.get(), start, MINIOS_TEST_THP_POLICY_FAULT_CAUSE), "fault disabled THP");
+    KASSERT(space->rss_pages == 1 && !space->huge_faults, "disabled THP consumed more than one base page");
+    space->thp_disable_flags = MINIOS_TEST_THP_POLICY_ADVISED_FLAGS;
+    KASSERT(!child->thp_enabled_locked(), "parent changed child THP policy");
+    const auto next = start + MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(do_page_fault(space.get(), next, MINIOS_TEST_THP_POLICY_FAULT_CAUSE), "fault after THP policy change");
+    KASSERT(!space->huge_faults, "existing base page replaced by THP");
+    const auto second = start + MINIOS_TEST_THP_POLICY_REGION_BYTES;
+    KASSERT(do_page_fault(space.get(), second, MINIOS_TEST_THP_POLICY_FAULT_CAUSE), "fault advised THP");
+    KASSERT(space->huge_faults == 1, "advised THP not installed");
+    space->thp_disable_flags = MINIOS_MM_THP_POLICY_DISABLE;
+    i32 level = -1;
+    const auto* const leaf = sv39::lookup_pte_raw(space->page_table, second, &level);
+    KASSERT(leaf && level == 1, "disabling THP split a resident megapage");
+    child->thp_disable_flags = 0;
+    KASSERT(mm_madvise_hugepage(child.get(), start, MINIOS_TEST_THP_POLICY_MAPPING_BYTES, false), "remove THP hint");
+    KASSERT(do_page_fault(child.get(), start, MINIOS_TEST_THP_POLICY_FAULT_CAUSE), "fault after removing hint");
+    KASSERT(child->rss_pages == 1 && !child->huge_faults, "MADV_NOHUGEPAGE ignored");
+}
+
+void check_thp_charge_fallback() {
+    constexpr char MINIOS_TEST_THP_FALLBACK_NAME[] = "thp-fallback";
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> group(
+        proc::container::create_cgroup(MINIOS_TEST_THP_FALLBACK_NAME, 1, 0));
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(space && group, "create THP charge fixture");
+    KASSERT(bind_memory_group(space.get(), group.get()), "bind THP charge fixture");
+    const auto start = mm_mmap_huge(space.get(), sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES, MINIOS_MM_VMA_READ_MASK);
+    KASSERT(start, "map limited THP range");
+    KASSERT(do_page_fault(space.get(), start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "THP fallback failed");
+    KASSERT(space->rss_pages == 1 && group->memory_current_pages == 1, "THP fallback accounting");
+    KASSERT(!group->memory_oom_rejects && !group->memory_max_events, "optional THP caused an OOM rejection");
+    space.reset();
+    KASSERT(!group->memory_current_pages, "THP fallback charge retained");
+}
+
 void check_huge_pages() {
     u64 free_before = buddy::stats().free_pages;
     arch::smp::TlbStats tlb_before = arch::smp::tlb_stats();
@@ -929,6 +982,8 @@ void check_reclaim() {
     check_cgroup_reclaim_protection();
     check_oom_selection();
     check_file_mappings();
+    check_thp_policy();
+    check_thp_charge_fallback();
     check_huge_pages();
 #ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
     check_huge_reclaim();

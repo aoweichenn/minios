@@ -8526,6 +8526,11 @@ int32_t procmarker() {
     if (!read_status_text("/proc/self/status", status, sizeof(status), status_length)) {
         return 25;
     }
+    constexpr char MINIOS_LAB_FS_THP_STATUS_FIELD[] = "THP_enabled:";
+    if (running_minios() && !status_number_equals(status, MINIOS_LAB_FS_THP_STATUS_FIELD, 0)) {
+        constexpr auto MINIOS_LAB_FS_THP_EXEC_ERROR = 30;
+        return MINIOS_LAB_FS_THP_EXEC_ERROR;
+    }
     if (!status_number_equals(status, "Threads:", 1)) {
         return 26;
     }
@@ -8800,6 +8805,36 @@ bool procinfo_mdwe() {
     return prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) == 0;
 }
 
+bool thp_advised_policy_checks() {
+    constexpr auto MINIOS_LAB_FS_THP_EXCEPT_ADVISED = 1U << 1;
+    constexpr auto MINIOS_LAB_FS_THP_ADVISED_RESULT = 1U | MINIOS_LAB_FS_THP_EXCEPT_ADVISED;
+    constexpr auto MINIOS_LAB_FS_THP_UNKNOWN_FLAG = 1U << 2;
+    constexpr auto MINIOS_LAB_FS_THP_STATUS_BYTES = 4096;
+    constexpr char MINIOS_LAB_FS_THP_STATUS_PATH[] = "/proc/self/status";
+    constexpr char MINIOS_LAB_FS_THP_STATUS_NAME[] = "THP_enabled:";
+    if (prctl(PR_SET_THP_DISABLE, 0, MINIOS_LAB_FS_THP_EXCEPT_ADVISED, 0, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (prctl(PR_SET_THP_DISABLE, 1, MINIOS_LAB_FS_THP_UNKNOWN_FLAG, 0, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
+        return false;
+    }
+    if (prctl(PR_SET_THP_DISABLE, 1, MINIOS_LAB_FS_THP_EXCEPT_ADVISED, 0, 0) != 0) {
+        return false;
+    }
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != MINIOS_LAB_FS_THP_ADVISED_RESULT) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_THP_STATUS_BYTES]{};
+    auto length = sizeof(text);
+    if (!read_status_text(MINIOS_LAB_FS_THP_STATUS_PATH, text, sizeof(text), length)) {
+        return false;
+    }
+    return status_number_equals(text, MINIOS_LAB_FS_THP_STATUS_NAME, 1);
+}
+
 int32_t procinfo_misc_prctls() {
     if (!procinfo_mdwe()) {
         constexpr int32_t MINIOS_LAB_FS_MDWE_CHECK_ERROR = 30;
@@ -8834,7 +8869,10 @@ int32_t procinfo_misc_prctls() {
         return 9;
     }
     if (!child) {
-        _exit(prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1 ? 0 : 10);
+        const auto disabled = prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
+        const auto reset = prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+        constexpr auto MINIOS_LAB_FS_THP_FORK_ERROR = 10;
+        _exit(disabled == 1 && !reset ? 0 : MINIOS_LAB_FS_THP_FORK_ERROR);
     }
     int32_t status = 0;
     if (waitpid(child, &status, 0) != child) {
@@ -8842,6 +8880,13 @@ int32_t procinfo_misc_prctls() {
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return 12;
+    }
+    constexpr auto MINIOS_LAB_FS_THP_POLICY_ERROR = 31;
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
+        return MINIOS_LAB_FS_THP_POLICY_ERROR;
+    }
+    if (running_minios() && !thp_advised_policy_checks()) {
+        return MINIOS_LAB_FS_THP_POLICY_ERROR;
     }
     if (prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0) {
         return 13;
@@ -25229,9 +25274,10 @@ int32_t lab_clone_vm_child_entry(void* raw) {
     if (shared.parent_value != MINIOS_LAB_FS_CLONE_VM_PARENT_VALUE) {
         _exit(4);
     }
+    const auto disabled = prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     shared.child_value = MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE;
     __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE, __ATOMIC_RELEASE);
-    _exit(0);
+    _exit(disabled == 0 ? 0 : 1);
 }
 
 int32_t lab_clone_vm_vfork_child_entry(void* raw) {
@@ -25338,6 +25384,12 @@ int32_t run_clone_vm_case(bool use_clone3) {
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         return 8;
+    }
+    const auto disabled = prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
+    const auto reset = prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+    if (disabled != 1 || reset != 0) {
+        constexpr auto MINIOS_LAB_FS_THP_CLONE_VM_ERROR = 9;
+        return MINIOS_LAB_FS_THP_CLONE_VM_ERROR;
     }
     return 0;
 }
@@ -28690,8 +28742,14 @@ bool cgroup_hugetlb_private_mapping() {
         !cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "0\n")) {
         return false;
     }
+    const auto old_thp = prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
+    if (old_thp != 0 || prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+        return false;
+    }
     auto* const bytes = static_cast<volatile uint8_t*>(mapping);
-    if (bytes[0] != 0 || bytes[MINIOS_LAB_FS_HUGETLB_LAST_BYTE] != 0) {
+    const auto zeroed = bytes[0] == 0 && bytes[MINIOS_LAB_FS_HUGETLB_LAST_BYTE] == 0;
+    const auto restored = prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+    if (!zeroed || restored != 0) {
         return false;
     }
     bytes[MINIOS_LAB_FS_HUGETLB_LAST_BYTE] = MINIOS_LAB_FS_HUGETLB_INITIAL_BYTE;

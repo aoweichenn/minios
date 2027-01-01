@@ -206,6 +206,7 @@ struct StatusInfo {
     u64 rss_pages = 0;
     u64 swap_pages = 0;
     u64 hugetlb_kib = 0;
+    bool thp_enabled = false;
     u64 runtime_ticks = 0;
     u64 start_tick = 0;
     u32 last_cpu = 0;
@@ -388,6 +389,7 @@ void read_task_status(u32 pid, StatusInfo& info) {
     info.rss_pages = space->rss_pages;
     info.swap_pages = space->swap_pages;
     info.hugetlb_kib = space->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
+    info.thp_enabled = space->thp_enabled_locked();
 }
 
 usize render_schedstat(char* tmp, usize capacity, u32 pid) {
@@ -511,6 +513,7 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("VmExe:\t%lu kB\n", memory.text_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmSwap:\t%lu kB\n", info.swap_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("HugetlbPages:\t%lu kB\n", info.hugetlb_kib);
+    append("THP_enabled:\t%u\n", info.thp_enabled ? 1U : 0U);
     constexpr usize MINIOS_FS_PROCFS_CPU_HEX_BITS = 4;
     constexpr usize MINIOS_FS_PROCFS_CPU_GROUP_BITS = 32;
     constexpr u64 MINIOS_FS_PROCFS_CPU_NIBBLE_MASK = 0xf;

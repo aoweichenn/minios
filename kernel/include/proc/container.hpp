@@ -333,6 +333,9 @@ struct Cgroup {
     [[nodiscard]] bool charge_kernel(u64 bytes);
     void release_kernel(u64 bytes);
     bool try_charge_memory(u64 pages, bool hugetlb = false);
+    // Optional anonymous THP charge. Same locking and release as ordinary
+    // memory. On refusal the caller retries one base page; no OOM event.
+    [[nodiscard]] bool try_charge_transparent_huge(u64 pages);
     void uncharge_memory(u64 pages, bool hugetlb = false);
     bool try_charge_swap(u64 pages);
     void uncharge_swap(u64 pages);

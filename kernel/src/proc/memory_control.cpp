@@ -90,12 +90,17 @@ void update_peak(u64 usage, u64& lifetime, u64& since_reset) {
     }
 }
 
-enum class ResidentKind : u8 { kUser, kKernel, kHuge };
+enum class ResidentKind : u8 {
+    MINIOS_PROC_MEMORY_CHARGE_USER,
+    MINIOS_PROC_MEMORY_CHARGE_KERNEL,
+    MINIOS_PROC_MEMORY_CHARGE_HUGETLB,
+    MINIOS_PROC_MEMORY_CHARGE_THP,
+};
 
 bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
     const MemoryPath path(owner);
     auto pages = amount;
-    const auto kernel = kind == ResidentKind::kKernel;
+    const auto kernel = kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL;
     if (kernel) {
         if (amount > UINT64_MAX - owner.kernel_bytes) {
             reject_memory(owner);
@@ -107,7 +112,9 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
         const auto used = cursor->memory_current_pages;
         const auto limit = cursor->memory_max_pages;
         if (used > limit || pages > limit - used) {
-            reject_memory(*cursor);
+            if (kind != ResidentKind::MINIOS_PROC_MEMORY_CHARGE_THP) {
+                reject_memory(*cursor);
+            }
             return false;
         }
         if (kernel && amount > UINT64_MAX - cursor->memory_slab_bytes) {
@@ -127,7 +134,7 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
         if (kernel) {
             cursor->memory_slab_bytes += amount;
             cursor->memory_kernel_pages += pages;
-        } else if (kind == ResidentKind::kHuge) {
+        } else if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB) {
             cursor->memory_hugetlb_pages += pages;
         }
         const auto current = cursor->memory_current_pages;
@@ -150,7 +157,7 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
 void release_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
     const MemoryPath path(owner);
     auto pages = amount;
-    if (kind == ResidentKind::kKernel) {
+    if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL) {
         KASSERT(amount <= owner.kernel_bytes, "unbalanced kernel charge");
         pages = pages_for(owner.kernel_bytes) - pages_for(owner.kernel_bytes - amount);
         owner.kernel_bytes -= amount;
@@ -158,12 +165,12 @@ void release_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
     for (auto* cursor = &owner; cursor; cursor = cursor->memory_parent) {
         KASSERT(pages <= cursor->memory_current_pages, "unbalanced resident charge");
         cursor->memory_current_pages -= pages;
-        if (kind == ResidentKind::kKernel) {
+        if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL) {
             KASSERT(amount <= cursor->memory_slab_bytes, "unbalanced slab charge");
             KASSERT(pages <= cursor->memory_kernel_pages, "unbalanced kernel pages");
             cursor->memory_slab_bytes -= amount;
             cursor->memory_kernel_pages -= pages;
-        } else if (kind == ResidentKind::kHuge) {
+        } else if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB) {
             KASSERT(pages <= cursor->memory_hugetlb_pages, "unbalanced hugetlb memory charge");
             cursor->memory_hugetlb_pages -= pages;
         }
@@ -186,20 +193,28 @@ void swap_failure(Cgroup& owner, const Cgroup* limiting) {
 }  // namespace
 
 bool Cgroup::charge_kernel(u64 bytes) {
-    return charge_resident(*this, bytes, ResidentKind::kKernel);
+    return charge_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL);
 }
 
 void Cgroup::release_kernel(u64 bytes) {
-    release_resident(*this, bytes, ResidentKind::kKernel);
+    release_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL);
     container::destroy_cgroup(this);
 }
 
 bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
-    return charge_resident(*this, pages, hugetlb ? ResidentKind::kHuge : ResidentKind::kUser);
+    return charge_resident(*this, pages,
+                           hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB
+                                   : ResidentKind::MINIOS_PROC_MEMORY_CHARGE_USER);
+}
+
+bool Cgroup::try_charge_transparent_huge(u64 pages) {
+    return charge_resident(*this, pages, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_THP);
 }
 
 void Cgroup::uncharge_memory(u64 pages, bool hugetlb) {
-    release_resident(*this, pages, hugetlb ? ResidentKind::kHuge : ResidentKind::kUser);
+    release_resident(*this, pages,
+                     hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB
+                             : ResidentKind::MINIOS_PROC_MEMORY_CHARGE_USER);
 }
 
 bool Cgroup::try_charge_swap(u64 pages) {

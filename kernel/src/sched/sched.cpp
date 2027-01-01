@@ -1297,7 +1297,6 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
-                process.thp_disable = parent->thp_disable;
                 if (!new_pid_namespace) {
                     process.child_pid_ns = parent->child_pid_ns;
                     proc::container::get_pid_ns(process.child_pid_ns);

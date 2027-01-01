@@ -35,15 +35,21 @@ namespace {
 // 先保留配额，再分配并安装翻译。提交前的所有错误路径自动撤销记账。
 class ResidentCharge {
 public:
-    explicit ResidentCharge(MmStruct& space, u64 pages = 1) : space_(space), pages_(pages) {
+    explicit ResidentCharge(MmStruct& space) : space_(space), pages_(1) {
         if (this->space_.group) {
-            this->reserved_ = this->space_.group->try_charge_memory(pages);
+            this->reserved_ = this->space_.group->try_charge_memory(this->pages_);
             if (!this->reserved_) {
                 auto* const task = sched::current();
                 if (task && task->mm == &this->space_) {
                     task->cgroup_oom_pending.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
                 }
             }
+        }
+    }
+    struct TransparentHuge {};
+    ResidentCharge(MmStruct& space, TransparentHuge) : space_(space), pages_(sv39::MINIOS_MM_SV39_TABLE_ENTRIES) {
+        if (this->space_.group) {
+            this->reserved_ = this->space_.group->try_charge_transparent_huge(this->pages_);
         }
     }
     ResidentCharge(const ResidentCharge&) = delete;
@@ -181,7 +187,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
         return false;
     }
     // 单个一级叶项覆盖整张零级页表，伙伴分配阶等于一级索引的位数。
-    ResidentCharge charge(*mm, sv39::MINIOS_MM_SV39_TABLE_ENTRIES);
+    ResidentCharge charge(*mm, ResidentCharge::TransparentHuge{});
     if (!charge) {
         return false;
     }
@@ -411,8 +417,13 @@ bool write_ptrace_page(MmStruct* mm, vaddr_t page_va, vaddr_t addr, const void* 
     return true;
 }
 
-bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma) {
-    if (vma->flags & MINIOS_MM_VMA_HUGEPAGE_MASK) {
+bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool has_base_table) {
+    // A pre-existing level-zero table prevents installing a megapage,
+    // including after the policy has just been re-enabled. The mapping
+    // hint remains intact for subsequent, untouched aligned ranges.
+    const auto advised = (vma->flags & MINIOS_MM_VMA_HUGEPAGE_MASK) != 0;
+    const auto try_huge = advised && mm->thp_enabled_locked();
+    if (try_huge && !has_base_table) {
         if (try_huge_page_locked(mm, *vma, page_va)) {
             return true;
         }
@@ -487,7 +498,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
             return detail::install_hugetlb_locked(*mm, *vma, page_va, write);
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
-            return map_anonymous_locked(mm, page_va, vma);
+            return map_anonymous_locked(mm, page_va, vma, pte != nullptr);
         }
         mapping = FileMapping::capture(*vma, page_va);
     }

@@ -1276,6 +1276,27 @@ static i64 mdwe_control(mm::MmStruct& space, u64 option, u64 flags) {
     return 0;
 }
 
+static i64 thp_control(mm::MmStruct* space, u64 option, u64 disable, u64 flags) {
+    if (!space) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    sync::IrqLockGuard guard(space->lock);
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE) {
+        if (disable || flags) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return static_cast<i64>(space->thp_disable_flags);
+    }
+    if (flags & ~mm::MINIOS_MM_THP_POLICY_EXCEPT_ADVISED) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!disable && flags) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    space->thp_disable_flags = disable ? mm::MINIOS_MM_THP_POLICY_DISABLE | flags : 0;
+    return 0;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1342,18 +1363,8 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         }
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (option == MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE) {
-        if (arg2 || arg3) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        return process.thp_disable ? 1 : 0;
-    }
-    if (option == MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE) {
-        if (arg3) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        process.thp_disable = arg2 != 0;
-        return 0;
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE || option == MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE) {
+        return thp_control(task.mm, option, arg2, arg3);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER) {
         const auto allowed = proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);

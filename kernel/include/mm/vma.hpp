@@ -44,6 +44,8 @@ constexpr u32 MINIOS_MM_VMA_STACK_MASK = 1U << 11;           // Initial ELF stac
 constexpr u32 MINIOS_MM_VMA_NOEXEC_MASK = 1U << 12;          // Mount permission ceiling.
 constexpr u64 MINIOS_MM_MDWE_REFUSE_EXEC_GAIN = 1;
 constexpr u64 MINIOS_MM_MDWE_NO_INHERIT_MASK = 1U << 1;
+constexpr u64 MINIOS_MM_THP_POLICY_DISABLE = 1;
+constexpr u64 MINIOS_MM_THP_POLICY_EXCEPT_ADVISED = 1U << 1;
 constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;  // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
@@ -143,6 +145,10 @@ struct MmStruct {
 #endif
     // 加载器在发布用户任务前选定系统调用接口。
     bool linux_abi = false;
+    // PR_SET_THP_DISABLE applies to future anonymous faults in this
+    // address space. It does not split existing leaves or affect HugeTLB.
+    u64 thp_disable_flags = 0;
+    [[nodiscard]] bool thp_enabled_locked() const { return this->thp_disable_flags != MINIOS_MM_THP_POLICY_DISABLE; }
     // Shared by all CLONE_VM users. Write-once under lock, including the
     // decision whether to propagate it when creating a new address space.
     u64 mdwe_flags = 0;

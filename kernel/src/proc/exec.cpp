@@ -563,6 +563,7 @@ public:
         if (previous) {
             sync::IrqLockGuard policy(previous->lock);
             this->space_->mdwe_flags = previous->inherited_mdwe_locked();
+            this->space_->thp_disable_flags = previous->thp_disable_flags;
         }
         {
             // Procfs pins the published address space under the same lock.

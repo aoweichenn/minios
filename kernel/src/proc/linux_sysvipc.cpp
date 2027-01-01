@@ -63,19 +63,6 @@ constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK =
     MINIOS_PROC_LINUX_SYSVIPC_NS_PER_SECOND / MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ;
 constexpr usize MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT = 64;
 
-struct LinuxIpcPerm {
-    i32 key = 0;
-    u32 uid = 0;
-    u32 gid = 0;
-    u32 cuid = 0;
-    u32 cgid = 0;
-    u32 mode = 0;
-    i32 seq = 0;
-    i64 pad1 = 0;
-    i64 pad2 = 0;
-};
-static_assert(sizeof(LinuxIpcPerm) == 48);
-
 struct LinuxSemIdDs {
     LinuxIpcPerm sem_perm{};
     i64 sem_otime = 0;
@@ -402,32 +389,24 @@ void reap_removed_shm(IpcNamespace& ns) {
     }
 }
 
-void fill_sem_status(const IpcSemSet& set, LinuxSemIdDs& status) {
-    status.sem_perm.key = set.key;
-    status.sem_perm.uid = set.uid;
-    status.sem_perm.gid = set.gid;
-    status.sem_perm.cuid = set.cuid;
-    status.sem_perm.cgid = set.cgid;
-    status.sem_perm.mode = set.mode;
+void fill_sem_status(const IpcSemSet& set, const sched::Process& viewer, LinuxSemIdDs& status) {
+    const IpcAccess access{set.uid, set.cuid, set.gid, set.cgid, set.mode};
+    status.sem_perm = ipc_status_permissions(viewer, set.key, access);
     status.sem_otime = static_cast<i64>(set.otime);
     status.sem_ctime = static_cast<i64>(set.ctime);
     status.sem_nsems = static_cast<u16>(set.nsems);
 }
 
-void fill_shm_status(const IpcShmSegment& segment, usize attach_count, const PidNamespace* viewer,
+void fill_shm_status(const IpcShmSegment& segment, usize attach_count, const sched::Task& viewer,
                      LinuxShmIdDs& status) {
-    status.shm_perm.key = segment.key;
-    status.shm_perm.uid = segment.uid;
-    status.shm_perm.gid = segment.gid;
-    status.shm_perm.cuid = segment.cuid;
-    status.shm_perm.cgid = segment.cgid;
-    status.shm_perm.mode = segment.status_mode();
+    const IpcAccess access{segment.uid, segment.cuid, segment.gid, segment.cgid, segment.status_mode()};
+    status.shm_perm = ipc_status_permissions(*viewer.process, segment.key, access);
     status.shm_segsz = segment.size;
     status.shm_atime = static_cast<i64>(segment.atime);
     status.shm_dtime = static_cast<i64>(segment.dtime);
     status.shm_ctime = static_cast<i64>(segment.ctime);
-    status.shm_cpid = static_cast<i32>(segment.cpid.visible(viewer));
-    status.shm_lpid = static_cast<i32>(segment.lpid.visible(viewer));
+    status.shm_cpid = static_cast<i32>(segment.cpid.visible(viewer.pid_ns));
+    status.shm_lpid = static_cast<i32>(segment.lpid.visible(viewer.pid_ns));
     status.shm_nattch = attach_count;
 }
 
@@ -922,7 +901,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
             if (!any && !ipc_allowed_set(*ns, *set, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            fill_sem_status(*set, status);
+            fill_sem_status(*set, process, status);
             result = static_cast<i64>(set->id);
         }
         if (!argument) {
@@ -944,7 +923,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
             if (!ipc_allowed_set(*ns, *set, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            fill_sem_status(*set, status);
+            fill_sem_status(*set, process, status);
         }
         if (!argument) {
             return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
@@ -967,8 +946,9 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         if (!ipc_is_owner_or_admin(*ns, set->uid, set->cuid, process)) {
             return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
         }
-        set->uid = requested.sem_perm.uid;
-        set->gid = requested.sem_perm.gid;
+        if (!requested.sem_perm.map_owner(process, set->uid, set->gid)) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+        }
         set->mode = requested.sem_perm.mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
         set->ctime = ipc_seconds();
         ns->waiters.wake_all();
@@ -1377,7 +1357,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (!any && !ipc_allowed_segment(*ns, *segment, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            fill_shm_status(*segment, segment->attachment_count(), task.pid_ns, status);
+            fill_shm_status(*segment, segment->attachment_count(), task, status);
             result = static_cast<i64>(segment->id);
         }
         if (!buffer) {
@@ -1417,7 +1397,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (segment->removed && attach_count == 0) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
             }
-            fill_shm_status(*segment, attach_count, task.pid_ns, status);
+            fill_shm_status(*segment, attach_count, task, status);
         }
         if (!buffer) {
             return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;
@@ -1440,8 +1420,9 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
         if (!ipc_is_owner_or_admin(*ns, segment->uid, segment->cuid, process)) {
             return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
         }
-        segment->uid = requested.shm_perm.uid;
-        segment->gid = requested.shm_perm.gid;
+        if (!requested.shm_perm.map_owner(process, segment->uid, segment->gid)) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+        }
         segment->mode = requested.shm_perm.mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
         segment->ctime = ipc_seconds();
         return 0;

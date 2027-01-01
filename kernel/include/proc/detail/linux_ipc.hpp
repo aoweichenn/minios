@@ -21,6 +21,29 @@ struct IpcAccess {
     u32 mode;
 };
 
+// RV64 ipc64_perm. The three object kinds use the same credential mapping.
+struct LinuxIpcPerm {
+    i32 key = 0;
+    u32 uid = 0;
+    u32 gid = 0;
+    u32 cuid = 0;
+    u32 cgid = 0;
+    u32 mode = 0;
+    i32 seq = 0;
+    i64 pad1 = 0;
+    i64 pad2 = 0;
+
+    // Caller holds the namespace lock and has authorized IPC_SET. Map both
+    // IDs or leave both kernel IDs untouched. No allocation or blocking.
+    [[nodiscard]] bool map_owner(const sched::Process& caller, u32& owner_uid, u32& owner_gid) const;
+};
+constexpr usize MINIOS_PROC_IPC_PERM_ABI_BYTES = 48;
+static_assert(sizeof(LinuxIpcPerm) == MINIOS_PROC_IPC_PERM_ABI_BYTES);
+
+// Project all four kernel IDs into the reader's user namespace. Unmapped
+// values use the overflow ID. Borrowed inputs, bounded by the map extent limit.
+[[nodiscard]] LinuxIpcPerm ipc_status_permissions(const sched::Process& caller, i32 key, IpcAccess access);
+
 // The caller holds the IPC namespace lock and borrows the credentials
 // and namespace for this call. Fold requested mode classes into one
 // access mask. No allocation or blocking, bounded by the group list.

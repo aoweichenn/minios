@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdint.h>
 #include <string.h>
@@ -850,6 +851,120 @@ struct IpcIdentifiers {
     IpcIdentifiers& operator=(const IpcIdentifiers&) = delete;
 };
 
+struct IpcStatus {
+    msqid_ds queue{};
+    semid_ds set{};
+    shmid_ds segment{};
+
+    bool query(const IpcIdentifiers& ids) {
+        if (msgctl(ids.queue, IPC_STAT, &this->queue) || semctl(ids.set, 0, IPC_STAT, &this->set)) {
+            return false;
+        }
+        return shmctl(ids.segment, IPC_STAT, &this->segment) == 0;
+    }
+
+    bool check_ids(uid_t expected) const {
+        const auto matches = [expected](const ipc_perm& permission) {
+            const auto owner = permission.uid == expected && permission.gid == expected;
+            const auto creator = permission.cuid == expected && permission.cgid == expected;
+            return owner && creator;
+        };
+        const auto pair = matches(this->queue.msg_perm) && matches(this->set.sem_perm);
+        return pair && matches(this->segment.shm_perm);
+    }
+
+    bool set_owner(const IpcIdentifiers& ids, uid_t uid, gid_t gid, bool valid) {
+        const auto prepare = [&](ipc_perm& permission) {
+            permission.uid = uid;
+            permission.gid = gid;
+            if (!valid) {
+                permission.mode = 0;
+            }
+        };
+        prepare(this->queue.msg_perm);
+        prepare(this->set.sem_perm);
+        prepare(this->segment.shm_perm);
+        const auto expected = [valid](auto rc) { return valid ? rc == 0 : is_error(rc, EINVAL); };
+        if (!expected(msgctl(ids.queue, IPC_SET, &this->queue))) {
+            return false;
+        }
+        if (!expected(semctl(ids.set, 0, IPC_SET, &this->set))) {
+            return false;
+        }
+        return expected(shmctl(ids.segment, IPC_SET, &this->segment));
+    }
+};
+
+bool configure_ipc_user_map(const char* path, const char* text) {
+    const auto fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto length = strlen(text);
+    const auto count = write(fd, text, length);
+    close(fd);
+    return count >= 0 && static_cast<decltype(sizeof(text))>(count) == length;
+}
+
+bool ipc_user_child(const IpcIdentifiers& ids) {
+    constexpr auto MINIOS_LAB_SYSVIPC_USER_NEW_FLAG = UINT64_C(0x10000000);
+    constexpr auto MINIOS_LAB_SYSVIPC_USER_OVERFLOW_ID = 65534;
+    constexpr auto MINIOS_LAB_SYSVIPC_USER_MAPPED_ID = 1000;
+    constexpr char MINIOS_LAB_SYSVIPC_USER_UID_MAP[] = "/proc/self/uid_map";
+    constexpr char MINIOS_LAB_SYSVIPC_USER_GID_MAP[] = "/proc/self/gid_map";
+    constexpr char MINIOS_LAB_SYSVIPC_USER_SETGROUPS[] = "/proc/self/setgroups";
+    constexpr char MINIOS_LAB_SYSVIPC_USER_MAP_ENTRY[] = "1000 0 1\n";
+    constexpr char MINIOS_LAB_SYSVIPC_USER_DENY_GROUPS[] = "deny\n";
+    if (syscall(SYS_unshare, MINIOS_LAB_SYSVIPC_USER_NEW_FLAG)) {
+        return false;
+    }
+    IpcStatus status{};
+    if (!status.query(ids) || !status.check_ids(MINIOS_LAB_SYSVIPC_USER_OVERFLOW_ID)) {
+        return false;
+    }
+    if (!configure_ipc_user_map(MINIOS_LAB_SYSVIPC_USER_UID_MAP, MINIOS_LAB_SYSVIPC_USER_MAP_ENTRY) ||
+        !configure_ipc_user_map(MINIOS_LAB_SYSVIPC_USER_SETGROUPS, MINIOS_LAB_SYSVIPC_USER_DENY_GROUPS)) {
+        return false;
+    }
+    if (!configure_ipc_user_map(MINIOS_LAB_SYSVIPC_USER_GID_MAP, MINIOS_LAB_SYSVIPC_USER_MAP_ENTRY)) {
+        return false;
+    }
+    if (!status.query(ids) || !status.check_ids(MINIOS_LAB_SYSVIPC_USER_MAPPED_ID)) {
+        return false;
+    }
+    if (!status.set_owner(ids, MINIOS_LAB_SYSVIPC_USER_MAPPED_ID, 0, false) ||
+        !status.set_owner(ids, 0, MINIOS_LAB_SYSVIPC_USER_MAPPED_ID, false)) {
+        return false;
+    }
+    if (!status.query(ids) || !status.check_ids(MINIOS_LAB_SYSVIPC_USER_MAPPED_ID)) {
+        return false;
+    }
+    return status.set_owner(ids, MINIOS_LAB_SYSVIPC_USER_MAPPED_ID, MINIOS_LAB_SYSVIPC_USER_MAPPED_ID, true);
+}
+
+bool ipc_user_projections() {
+    constexpr auto MINIOS_LAB_SYSVIPC_USER_CREATE_MODE = IPC_CREAT | 0600;
+    IpcIdentifiers ids;
+    ids.queue = msgget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_USER_CREATE_MODE);
+    ids.set = semget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_USER_CREATE_MODE);
+    ids.segment = shmget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_USER_CREATE_MODE);
+    IpcStatus status{};
+    if (!status.query(ids) || !status.check_ids(0)) {
+        return false;
+    }
+    if (!status.set_owner(ids, UINT32_MAX, 0, false) || !status.set_owner(ids, 0, UINT32_MAX, false)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(ipc_user_child(ids) ? 0 : 1);
+    }
+    if (!wait_ipc_worker(child)) {
+        return false;
+    }
+    return status.query(ids) && status.check_ids(0);
+}
+
 bool ipc_pid_child(const IpcIdentifiers& ids) {
     msqid_ds queue{};
     shmid_ds segment{};
@@ -1199,6 +1314,10 @@ int32_t run_tests() {
     if (!ipc_pid_projections()) {
         constexpr auto MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR = 651;
         return MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR;
+    }
+    if (!ipc_user_projections()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_USER_PROJECTION_ERROR = 653;
+        return MINIOS_LAB_SYSVIPC_USER_PROJECTION_ERROR;
     }
     if (!ipc_usage_statistics()) {
         constexpr auto MINIOS_LAB_SYSVIPC_USAGE_ERROR = 652;

@@ -50,6 +50,8 @@
 
 [`/proc/sysvipc` 三类对象视图](next-progress.md#system-v-ipc-目录)已按打开文件时的命名空间生成，待统一验证。
 
+[IPC 属主和创建者映射](next-progress.md#ipc-属主和创建者映射)已接入三类对象的状态读取与 `IPC_SET`，待统一验证。
+
 `capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。

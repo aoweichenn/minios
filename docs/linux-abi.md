@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### System V IPC 的用户命名空间（待验证）
+
+`IPC_STAT` 和各类 `*_STAT`、`*_STAT_ANY` 通过调用者的用户命名空间返回 `uid`、`gid`、`cuid`、`cgid`，无法映射时返回 65534。`IPC_SET` 按调用者映射解析新属主，任一编号无效返回 `EINVAL`，创建者保持不变。
+
 ### `/proc/sysvipc`（待验证）
 
 `msg`、`sem` 和 `shm` 为只读文本表，依次列出消息队列、信号量集和共享内存段，使用 Linux RV64 的列顺序及八进制权限。`shm` 的 `size` 保留申请字节数，`rss`、`swap` 使用字节；`SHM_INFO` 以页为单位。打开后再调用 `setns` 不会改变该描述符的视图，重新打开则使用当前命名空间。

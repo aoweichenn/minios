@@ -46,19 +46,6 @@ constexpr u32 MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION = 2;
 constexpr u64 MINIOS_PROC_LINUX_IPC_TIMER_HZ = 100;
 constexpr usize MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES = sizeof(i64);
 
-struct LinuxIpcPerm {
-    i32 key = 0;
-    u32 uid = 0;
-    u32 gid = 0;
-    u32 cuid = 0;
-    u32 cgid = 0;
-    u32 mode = 0;
-    i32 seq = 0;
-    i64 pad1 = 0;
-    i64 pad2 = 0;
-};
-static_assert(sizeof(LinuxIpcPerm) == 48);
-
 struct LinuxMsgQueueDs {
     LinuxIpcPerm msg_perm{};
     i64 msg_stime = 0;
@@ -295,24 +282,47 @@ bool has_matching_message_locked(IpcNamespace& ns, i32 msqid, i64 type, i32 flag
     return false;
 }
 
-void fill_status(const IpcMessageQueue& queue, const PidNamespace* viewer, LinuxMsgQueueDs& status) {
-    status.msg_perm.key = queue.key;
-    status.msg_perm.uid = queue.uid;
-    status.msg_perm.gid = queue.gid;
-    status.msg_perm.cuid = queue.cuid;
-    status.msg_perm.cgid = queue.cgid;
-    status.msg_perm.mode = queue.mode;
+void fill_status(const IpcMessageQueue& queue, const sched::Task& viewer, LinuxMsgQueueDs& status) {
+    const IpcAccess access{queue.uid, queue.cuid, queue.gid, queue.cgid, queue.mode};
+    status.msg_perm = ipc_status_permissions(*viewer.process, queue.key, access);
     status.msg_stime = static_cast<i64>(queue.stime);
     status.msg_rtime = static_cast<i64>(queue.rtime);
     status.msg_ctime = static_cast<i64>(queue.ctime);
     status.msg_cbytes = queue.cbytes;
     status.msg_qnum = queue.count;
     status.msg_qbytes = queue.qbytes;
-    status.msg_lspid = static_cast<i32>(queue.lspid.visible(viewer));
-    status.msg_lrpid = static_cast<i32>(queue.lrpid.visible(viewer));
+    status.msg_lspid = static_cast<i32>(queue.lspid.visible(viewer.pid_ns));
+    status.msg_lrpid = static_cast<i32>(queue.lrpid.visible(viewer.pid_ns));
 }
 
 }  // namespace
+
+bool LinuxIpcPerm::map_owner(const sched::Process& caller, u32& owner_uid, u32& owner_gid) const {
+    using enum userns::MapKind;
+    u32 mapped_uid = 0;
+    u32 mapped_gid = 0;
+    if (!userns::to_kernel(caller.user_ns, this->uid, MINIOS_PROC_USERNS_UID_MAP_KIND, mapped_uid) ||
+        !userns::to_kernel(caller.user_ns, this->gid, MINIOS_PROC_USERNS_GID_MAP_KIND, mapped_gid)) {
+        return false;
+    }
+    if (mapped_uid == UINT32_MAX || mapped_gid == UINT32_MAX) {
+        return false;
+    }
+    owner_uid = mapped_uid;
+    owner_gid = mapped_gid;
+    return true;
+}
+
+LinuxIpcPerm ipc_status_permissions(const sched::Process& caller, i32 key, IpcAccess access) {
+    using enum userns::MapKind;
+    const auto* const ns = caller.user_ns;
+    return {.key = key,
+            .uid = userns::from_kernel_or_overflow(ns, access.uid, MINIOS_PROC_USERNS_UID_MAP_KIND),
+            .gid = userns::from_kernel_or_overflow(ns, access.gid, MINIOS_PROC_USERNS_GID_MAP_KIND),
+            .cuid = userns::from_kernel_or_overflow(ns, access.cuid, MINIOS_PROC_USERNS_UID_MAP_KIND),
+            .cgid = userns::from_kernel_or_overflow(ns, access.cgid, MINIOS_PROC_USERNS_GID_MAP_KIND),
+            .mode = access.mode};
+}
 
 bool ipc_access_allowed(const sched::Process& process, const userns::UserNamespace* owner, IpcAccess access,
                         u32 requested) {
@@ -553,7 +563,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!any && !ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
-            fill_status(*queue, task.pid_ns, status);
+            fill_status(*queue, task, status);
             result = static_cast<i64>(queue->id);
         }
         if (!buffer) {
@@ -575,7 +585,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
-            fill_status(*queue, task.pid_ns, status);
+            fill_status(*queue, task, status);
         }
         if (!buffer) {
             return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
@@ -603,8 +613,9 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         if (!owner && !admin) {
             return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
         }
-        queue->uid = requested.msg_perm.uid;
-        queue->gid = requested.msg_perm.gid;
+        if (!requested.msg_perm.map_owner(process, queue->uid, queue->gid)) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
         queue->mode = requested.msg_perm.mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
         queue->qbytes = requested.msg_qbytes;
         queue->ctime = static_cast<i64>(ipc_seconds());

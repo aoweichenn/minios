@@ -4,6 +4,12 @@
 
 ## 已开发，待统一验证
 
+### IPC 属主和创建者映射
+
+按 Linux 6.12 `ipc/util.c` 的 `kernel_to_ipc64_perm` 和 `ipc_update_perm` 统一三类 IPC 对象的 RV64 权限结构。查询映射属主和创建者，写入时先转换两个新编号，再更新对象。
+
+`sysvipc` 回归让子进程只切换用户命名空间，保留原 IPC 对象，检查空映射显示 65534、建立映射后显示 1000、非法 UID 或 GID 整体拒绝，以及合法写回后外层仍显示 0。ABI 保持 43 项，待统一验证。
+
 ### System V IPC 目录
 
 新增 `/proc/sysvipc/msg`、`sem`、`shm` 只读表。对照 Linux 6.12 的 `ipc/util.c`，打开文件时固定 IPC、PID 和用户命名空间，按打开者的视图列出编号和属主。共享内存表与 `shmctl` 共用附加数、状态位和驻留页算法。

@@ -65,6 +65,17 @@ void install_user_namespace(proc::userns::UserNamespace* target) {
     proc::userns::put(previous);
 }
 
+void install_child_pid_namespace(proc::PidNamespace* target) {
+    auto& process = *current()->process;
+    proc::PidNamespace* previous = nullptr;
+    {
+        detail::Registry registry;
+        previous = process.child_pid_ns;
+        process.child_pid_ns = target;
+    }
+    proc::container::put_pid_ns(previous);
+}
+
 ResourceUsage Process::resource_usage_locked() const {
     auto usage = this->retired_usage;
     if (this->owner) {

@@ -335,6 +335,10 @@ struct ProcessTimes {
 // reference and reset capability sets under registry and credential locks.
 // No allocation. Releasing the old reference can walk its ancestor chain.
 void install_user_namespace(proc::userns::UserNamespace* target);
+// Single-threaded caller transfers one owned PID namespace reference.
+// Serialize replacement with procfs and pidfd readers. No allocation;
+// releasing the previous namespace after unlocking can walk its ancestors.
+void install_child_pid_namespace(proc::PidNamespace* target);
 
 // Active Linux caller. Scan under the registry and optionally sleep until
 // an event or signal. O(tasks) per scan, no allocation. Only a positive PID

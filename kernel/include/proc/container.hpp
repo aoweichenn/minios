@@ -99,6 +99,7 @@ struct PidNamespace {
     lib::Atomic<u32> refs{1};
     char name[32]{};
     PidNamespace* parent = nullptr;
+    userns::UserNamespace* user_ns = nullptr;  // Immutable owner, retained until the last PID namespace reference.
     u64 id = 0;
     u32 level = 0;
     // The task registry protects the cursor and lifetime after publication.
@@ -494,7 +495,9 @@ private:
 void init();
 
 PidNamespace* root_pid_namespace();
-PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr);
+// Borrow parent and owner, retaining each on success. Returns one owned
+// reference or null on allocation failure or nesting overflow. O(1).
+PidNamespace* create_pid_ns(const char* name, PidNamespace* parent = nullptr, userns::UserNamespace* owner = nullptr);
 void get_pid_ns(PidNamespace* ns);
 NetworkNamespace* root_net_namespace();
 NetworkNamespace* create_net_ns(const char* name, userns::UserNamespace* owner = nullptr);

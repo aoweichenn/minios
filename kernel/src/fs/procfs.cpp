@@ -1931,8 +1931,11 @@ i64 pin_task_namespace(File* file, const sched::Task* task) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_PID_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND) {
         auto* ns = task->pid_ns ? task->pid_ns : proc::container::root_pid_namespace();
-        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND) {
-            ns = task->process->child_pid_ns ? task->process->child_pid_ns : proc::container::root_pid_namespace();
+        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_NS_PID_FOR_CHILDREN_KIND && task->process->child_pid_ns) {
+            ns = task->process->child_pid_ns;
+            if (ns->next_pid == sched::MINIOS_SCHED_JOB_INIT_PID || ns->closed) {
+                return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+            }
         }
         proc::container::get_pid_ns(ns);
         file->priv = ns;

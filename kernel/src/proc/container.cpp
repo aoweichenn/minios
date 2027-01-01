@@ -701,7 +701,7 @@ PidNamespace* root_pid_namespace() {
     return &g_root_pid_ns;
 }
 
-PidNamespace* create_pid_ns(const char* name, PidNamespace* parent) {
+PidNamespace* create_pid_ns(const char* name, PidNamespace* parent, userns::UserNamespace* owner) {
     auto* ns = new PidNamespace();
     if (!ns) {
         return nullptr;
@@ -713,6 +713,8 @@ PidNamespace* create_pid_ns(const char* name, PidNamespace* parent) {
     }
     ns->parent = effective_parent;
     get_pid_ns(effective_parent);
+    ns->user_ns = owner;
+    userns::get(owner);
     ns->level = effective_parent->level + 1;
     ns->id = g_next_pid_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
@@ -2815,6 +2817,7 @@ void put_pid_ns(PidNamespace* ns) {
     if (refs == 1) {
         auto* const parent = ns->parent;
         ns->parent = nullptr;
+        userns::put(ns->user_ns);
         delete ns;
         put_pid_ns(parent);
     }

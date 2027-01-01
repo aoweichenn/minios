@@ -3143,7 +3143,6 @@ i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3158,13 +3157,13 @@ i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
     if (cursor != active) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!proc::userns::capable(task.credentials, task.credentials.user_ns,
-                               proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+    constexpr auto MINIOS_PROC_LINUX_PID_SETNS_ADMIN = userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN;
+    if (!userns::capable(task.credentials, task.credentials.user_ns, MINIOS_PROC_LINUX_PID_SETNS_ADMIN) ||
+        !userns::capable(task.credentials, target->user_ns, MINIOS_PROC_LINUX_PID_SETNS_ADMIN)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     proc::container::get_pid_ns(target);
-    proc::container::put_pid_ns(process.child_pid_ns);
-    process.child_pid_ns = target;
+    sched::install_child_pid_namespace(target);
     return 0;
 }
 
@@ -3327,7 +3326,7 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
             proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        namespaces.pid_ns = proc::container::create_pid_ns("pid", active);
+        namespaces.pid_ns = proc::container::create_pid_ns("pid", active, owner);
         if (!namespaces.pid_ns) {
             proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
@@ -3631,9 +3630,6 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         requested_tids.count = static_cast<usize>(args.set_tid_size);
-        if (!userns::capable(task.credentials, task.credentials.user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
-            return MINIOS_PROC_LINUX_EPERM_CODE;
-        }
         for (usize i = 0; i < requested_tids.count; ++i) {
             const auto value = requested_tids.values[i];
             if (!value || value >= sched::MINIOS_SCHED_PID_NUMBER_LIMIT) {
@@ -3796,8 +3792,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         namespaces.user_ns = nullptr;
     }
     if (namespaces.pid_ns) {
-        proc::container::put_pid_ns(process.child_pid_ns);
-        process.child_pid_ns = namespaces.pid_ns;
+        sched::install_child_pid_namespace(namespaces.pid_ns);
         namespaces.pid_ns = nullptr;
     }
     if (namespaces.mnt_ns) {

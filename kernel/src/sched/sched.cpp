@@ -1128,7 +1128,24 @@ proc::PidNamespace* task_pid_namespace(const Task& task) {
     return task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
 }
 
+bool may_restore_pid(const Credentials& caller, const proc::PidNamespace& ns) {
+    constexpr u64 MINIOS_SCHED_PID_RESTORE_CAPABILITIES =
+        proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN | proc::userns::MINIOS_PROC_USERNS_CAP_CHECKPOINT_RESTORE;
+    if (proc::userns::capable(caller, ns.user_ns, MINIOS_SCHED_PID_RESTORE_CAPABILITIES)) {
+        return true;
+    }
+    // A namespace's owner in its immediate parent also has authority in
+    // that namespace and its descendants, including a newly cloned owner.
+    for (auto* owner = ns.user_ns; owner; owner = owner->parent) {
+        if (owner->parent == caller.user_ns) {
+            return owner->owner_uid == caller.euid;
+        }
+    }
+    return false;
+}
+
 i64 select_pids_locked(Task& child, const PidRequest* request) {
+    constexpr i64 MINIOS_SCHED_PID_PERMISSION_ERROR = -1;
     const auto* const target = task_pid_namespace(child);
     const auto count = request ? request->count : 0;
     if (count > target->level + 1 || (count && !request->values)) {
@@ -1139,6 +1156,9 @@ i64 select_pids_locked(Task& child, const PidRequest* request) {
         const auto value = index < count ? request->values[index] : 0;
         if (index < count && !value) {
             return MINIOS_SCHED_PID_INVALID_ERROR;
+        }
+        if (value && !may_restore_pid(current()->credentials, *ns)) {
+            return MINIOS_SCHED_PID_PERMISSION_ERROR;
         }
         const auto error = select_pid_locked(*ns, value, child.pid_by_level[ns->level]);
         if (error) {

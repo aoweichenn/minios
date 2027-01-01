@@ -27250,6 +27250,96 @@ bool pending_namespace_pid_claims() {
     return after_exit == -1 && errno == ENOMEM;
 }
 
+bool pid_restore_capabilities() {
+    constexpr auto MINIOS_LAB_FS_PID_RESTORE_ADMIN = 1U << 21;
+    constexpr auto MINIOS_LAB_FS_PID_RESTORE_HIGH_BIT = 1U << 8;
+    constexpr pid_t MINIOS_LAB_FS_PID_RESTORE_NUMBER = 6300;
+    LabCapData data[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (!get_capabilities(data)) {
+        return false;
+    }
+    const auto can_restore = (data[1].permitted & MINIOS_LAB_FS_PID_RESTORE_HIGH_BIT) != 0;
+    if (!can_restore) {
+        return false;
+    }
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
+    data[0].effective &= ~MINIOS_LAB_FS_PID_RESTORE_ADMIN;
+    data[1].effective &= ~MINIOS_LAB_FS_PID_RESTORE_HIGH_BIT;
+    if (syscall(SYS_capset, &header, data)) {
+        return false;
+    }
+    PidClaim denied{MINIOS_LAB_FS_PID_RESTORE_NUMBER};
+    claim_pid(denied);
+    if (denied.result != -1 || denied.error != EPERM) {
+        return false;
+    }
+    data[1].effective |= MINIOS_LAB_FS_PID_RESTORE_HIGH_BIT;
+    if (syscall(SYS_capset, &header, data)) {
+        return false;
+    }
+    PidClaim restored{denied.wanted};
+    claim_pid(restored);
+    return restored.result == restored.wanted && waited_child_ok(restored.result);
+}
+
+bool pid_owner_namespace_checks() {
+    constexpr char MINIOS_LAB_FS_PID_OWNER_ACTIVE[] = "/proc/self/ns/pid";
+    constexpr char MINIOS_LAB_FS_PID_OWNER_CHILDREN[] = "/proc/self/ns/pid_for_children";
+    constexpr pid_t MINIOS_LAB_FS_PID_OWNER_ANCESTOR = 6400;
+    constexpr auto MINIOS_LAB_FS_PID_OWNER_LINK_BYTES = 64;
+    const auto root = open(MINIOS_LAB_FS_PID_OWNER_ACTIVE, O_RDONLY);
+    if (root < 0 || syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWUSER_FLAG)) {
+        return false;
+    }
+    const auto joined = syscall(SYS_setns, root, MINIOS_LAB_FS_USERNS_NEWPID_FLAG);
+    const auto denied = joined == -1 && errno == EPERM;
+    close(root);
+    if (!denied) {
+        return false;
+    }
+    // The new user namespace owns only the innermost PID namespace.
+    pid_t requested[]{1, MINIOS_LAB_FS_PID_OWNER_ANCESTOR};
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+    args.exit_signal = SIGCHLD;
+    args.set_tid = reinterpret_cast<decltype(args.set_tid)>(requested);
+    args.set_tid_size = sizeof(requested) / sizeof(requested[0]);
+    const auto both = syscall(SYS_clone3, &args, sizeof(args));
+    if (!both) {
+        _exit(1);
+    }
+    if (both != -1 || errno != EPERM) {
+        return false;
+    }
+    args.set_tid_size = 1;
+    const auto child = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!child) {
+        char active[MINIOS_LAB_FS_PID_OWNER_LINK_BYTES]{};
+        char children[MINIOS_LAB_FS_PID_OWNER_LINK_BYTES]{};
+        if (!readlink_text(MINIOS_LAB_FS_PID_OWNER_ACTIVE, active, sizeof(active)) ||
+            !readlink_text(MINIOS_LAB_FS_PID_OWNER_CHILDREN, children, sizeof(children))) {
+            _exit(1);
+        }
+        _exit(getpid() == 1 && !strcmp(active, children) ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
+bool pid_authority_checks() {
+    const auto restore = fork();
+    if (!restore) {
+        _exit(pid_restore_capabilities() ? 0 : 1);
+    }
+    if (restore < 0 || !waited_child_ok(restore)) {
+        return false;
+    }
+    const auto owner = fork();
+    if (!owner) {
+        _exit(pid_owner_namespace_checks() ? 0 : 1);
+    }
+    return owner > 0 && waited_child_ok(owner);
+}
+
 bool pid_publication_checks() {
     const auto helper = fork();
     if (!helper) {
@@ -28980,6 +29070,10 @@ int32_t run_clone3_time_namespace() {
     if (!pid_publication_checks()) {
         constexpr auto MINIOS_LAB_FS_PID_CLAIM_FAILURE = 650;
         return MINIOS_LAB_FS_PID_CLAIM_FAILURE;
+    }
+    if (!pid_authority_checks()) {
+        constexpr auto MINIOS_LAB_FS_PID_AUTHORITY_FAILURE = 651;
+        return MINIOS_LAB_FS_PID_AUTHORITY_FAILURE;
     }
     const auto pidfd_extended_result = run_pidfd_extended_checks();
     if (pidfd_extended_result != 0) {

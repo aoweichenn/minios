@@ -1,6 +1,7 @@
 #include <arch/ecall.hpp>
 #include <arch/trap.hpp>
 #include <fs/keyring.hpp>
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
@@ -12,6 +13,10 @@
 #include <sched/sched.hpp>
 
 namespace sched {
+i32 Task::oom_adjustment() const {
+    return this->process ? this->process->oom_score_adj.load() : 0;
+}
+
 ResourceUsage Task::resource_usage() const {
     constexpr u64 MINIOS_SCHED_USAGE_BLOCK_BYTES = 512;
     ResourceUsage usage{};
@@ -2799,6 +2804,70 @@ i64 send_signal(i32 pid, u32 number, i32 tid, const SignalInfo* info) {
         }
     }
     return MINIOS_SCHED_JOB_ESRCH_CODE;
+}
+
+i64 set_oom_adjustment(const PidIdentity& identity, i32 score, bool legacy) {
+    if (score < -MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT || score > MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT) {
+        return MINIOS_SCHED_JOB_EINVAL_CODE;
+    }
+    const auto privileged =
+        proc::userns::capable(current()->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+    const auto apply = [&](Process& process) {
+        process.oom_score_adj.store(score);
+        if (privileged && !legacy) {
+            process.oom_score_adj_min = score;
+        }
+    };
+    lib::ScopedOwner<mm::MmStruct, mm::mm_put> space(nullptr);
+    detail::Registry registry;
+    auto& head = registry.tasks();
+    Task* leader = nullptr;
+    for (auto* node = head.next; node != &head; node = node->next) {
+        auto& task = *lib::container_of(node, &Task::all_link);
+        if (task.pid_identity == &identity && task.process) {
+            leader = &task.group_leader();
+            break;
+        }
+    }
+    if (!leader) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    auto& process = *leader->process;
+    const auto minimum = legacy ? process.oom_score_adj.load() : process.oom_score_adj_min;
+    if (score < minimum && !privileged) {
+        return MINIOS_SCHED_JOB_EACCES_CODE;
+    }
+    apply(process);
+    if (leader->vfork_parent || leader->reap_ready) {
+        return 0;
+    }
+    {
+        sync::IrqLockGuard state(leader->state_lock);
+        mm::mm_get(leader->mm);
+        space.reset(leader->mm);
+    }
+    if (!space) {
+        return 0;
+    }
+    // Each non-thread CLONE_VM process has its own policy after exec.
+    // Compare its current address space under the exec publication lock.
+    for (auto* node = head.next; node != &head; node = node->next) {
+        auto& peer = *lib::container_of(node, &Task::all_link);
+        if (peer.leader || !peer.process) {
+            continue;
+        }
+        if (peer.pid <= MINIOS_SCHED_JOB_INIT_PID || &peer == leader) {
+            continue;
+        }
+        if (peer.vfork_parent || peer.reap_ready) {
+            continue;
+        }
+        sync::IrqLockGuard state(peer.state_lock);
+        if (peer.mm == space.get()) {
+            apply(*peer.process);
+        }
+    }
+    return 0;
 }
 
 i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, u32 number, const SignalInfo* info) {

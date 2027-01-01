@@ -1070,7 +1070,8 @@ u64 oom_badness(const sched::Task* task) {
     if (task->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         return 0;
     }
-    if (task->oom_score_adj <= MINIOS_MM_OOM_IMMUNE_SCORE) {
+    const auto adjustment = task->oom_adjustment();
+    if (adjustment <= MINIOS_MM_OOM_IMMUNE_SCORE) {
         return 0;
     }
 
@@ -1078,7 +1079,7 @@ u64 oom_badness(const sched::Task* task) {
     if (points == 0) {
         points = 1;  // Minimum score for any live user task
     }
-    i64 adj = static_cast<i64>(points) + static_cast<i64>(task->oom_score_adj);
+    const auto adj = static_cast<i64>(points) + static_cast<i64>(adjustment);
     return adj > 1 ? static_cast<u64>(adj) : 1ULL;
 }
 

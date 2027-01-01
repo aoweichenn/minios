@@ -11835,7 +11835,118 @@ bool descriptor_table_views() {
     return parse_status_numbers(field, &slots, 1) && slots > MINIOS_LAB_FS_FDTABLE_HIGH_FD;
 }
 
+constexpr char MINIOS_LAB_FS_OOM_SCORE_CONTROL[] = "/proc/self/oom_score_adj";
+constexpr char MINIOS_LAB_FS_OOM_THREAD_CONTROL[] = "/proc/thread-self/oom_score_adj";
+constexpr char MINIOS_LAB_FS_OOM_LEGACY_CONTROL[] = "/proc/self/oom_adj";
+constexpr char MINIOS_LAB_FS_OOM_RESET[] = "0\n";
+constexpr char MINIOS_LAB_FS_OOM_FLOOR[] = "250\n";
+constexpr char MINIOS_LAB_FS_OOM_HIGH[] = "500\n";
+
+bool oom_value(const char* path, const char* expected) {
+    constexpr auto MINIOS_LAB_FS_OOM_TEXT_BYTES = 32;
+    char text[MINIOS_LAB_FS_OOM_TEXT_BYTES]{};
+    decltype(sizeof(text)) size = 0;
+    return read_status_text(path, text, sizeof(text), size) && !strcmp(text, expected);
+}
+
+bool oom_legacy_values() {
+    struct Setting {
+        const char* input;
+        const char* score;
+        const char* legacy;
+    };
+    constexpr Setting MINIOS_LAB_FS_OOM_LEGACY_CASES[] = {{"-17\n", "-1000\n", "-17\n"}, {"-16\n", "-941\n", "-15\n"},
+                                                          {" +0xe\n", "823\n", "13\n"},  {"010", "470\n", "7\n"},
+                                                          {"15\n", "1000\n", "15\n"},    {"0", "0\n", "0\n"}};
+    for (const auto& check : MINIOS_LAB_FS_OOM_LEGACY_CASES) {
+        if (!write_text_to_path(MINIOS_LAB_FS_OOM_LEGACY_CONTROL, check.input)) {
+            return false;
+        }
+        if (!oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, check.score) ||
+            !oom_value(MINIOS_LAB_FS_OOM_LEGACY_CONTROL, check.legacy)) {
+            return false;
+        }
+    }
+    constexpr const char* MINIOS_LAB_FS_OOM_INVALID_VALUES[] = {"-18", "16", "08", "0x", "1 2"};
+    for (const auto* invalid : MINIOS_LAB_FS_OOM_INVALID_VALUES) {
+        if (!write_text_to_path_errno(MINIOS_LAB_FS_OOM_LEGACY_CONTROL, invalid, EINVAL)) {
+            return false;
+        }
+    }
+    constexpr char MINIOS_LAB_FS_OOM_OVERFLOW[] = "2147483648";
+    return write_text_to_path_errno(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_OVERFLOW, ERANGE);
+}
+
+bool oom_repeated_writes() {
+    constexpr char MINIOS_LAB_FS_OOM_LONG_INPUT[] = "000000000010x";
+    constexpr auto MINIOS_LAB_FS_OOM_WRITE_LIMIT = 12;
+    constexpr char MINIOS_LAB_FS_OOM_OCTAL_RESULT[] = "8\n";
+    const auto fd = open(MINIOS_LAB_FS_OOM_SCORE_CONTROL, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto bytes = write(fd, MINIOS_LAB_FS_OOM_LONG_INPUT, sizeof(MINIOS_LAB_FS_OOM_LONG_INPUT) - 1);
+    const auto parsed = bytes == MINIOS_LAB_FS_OOM_WRITE_LIMIT &&
+                        oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_OCTAL_RESULT);
+    const auto reset = write(fd, MINIOS_LAB_FS_OOM_RESET, strlen(MINIOS_LAB_FS_OOM_RESET));
+    close(fd);
+    return parsed && reset == static_cast<ssize_t>(strlen(MINIOS_LAB_FS_OOM_RESET));
+}
+
+void* oom_worker(void* raw) {
+    auto& success = *static_cast<bool*>(raw);
+    success = oom_value(MINIOS_LAB_FS_OOM_THREAD_CONTROL, MINIOS_LAB_FS_OOM_RESET) &&
+              write_text_to_path(MINIOS_LAB_FS_OOM_THREAD_CONTROL, MINIOS_LAB_FS_OOM_FLOOR);
+    return nullptr;
+}
+
+bool oom_unprivileged() {
+    constexpr char MINIOS_LAB_FS_OOM_BELOW_FLOOR[] = "249";
+    constexpr char MINIOS_LAB_FS_OOM_LEGACY_LOWER[] = "8";
+    if (!set_effective_capabilities(0) || !oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_FLOOR)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_OOM_LEGACY_CONTROL, MINIOS_LAB_FS_OOM_LEGACY_LOWER, EACCES)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_BELOW_FLOOR, EACCES)) {
+        return false;
+    }
+    return oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH) &&
+           write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_FLOOR);
+}
+
+bool oom_adjustment_checks() {
+    const auto helper = fork();
+    if (helper) {
+        return helper > 0 && waited_child_ok(helper);
+    }
+    if (!oom_legacy_values() || !oom_repeated_writes()) {
+        _exit(1);
+    }
+    bool updated = false;
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, oom_worker, &updated) || pthread_join(worker, nullptr)) {
+        _exit(1);
+    }
+    if (!updated || !oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_FLOOR)) {
+        _exit(1);
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(oom_unprivileged() ? 0 : 1);
+    }
+    _exit(child > 0 && waited_child_ok(child) ? 0 : 1);
+}
+
 int32_t procinfo_memory_views() {
+    if (!oom_adjustment_checks()) {
+        constexpr auto MINIOS_LAB_FS_OOM_ADJUSTMENT_FAILURE = 19;
+        return MINIOS_LAB_FS_OOM_ADJUSTMENT_FAILURE;
+    }
     constexpr int32_t MINIOS_LAB_FS_MEMORY_STATUS_ERROR = 31;
     constexpr int32_t MINIOS_LAB_FS_MEMORY_PEAK_ERROR = 32;
     const auto minios = running_minios();
@@ -28409,13 +28520,17 @@ int32_t lab_clone_vm_child_entry(void* raw) {
         _exit(4);
     }
     const auto disabled = prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    const auto adjusted = write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH);
     shared.child_value = MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE;
     __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE, __ATOMIC_RELEASE);
-    _exit(disabled == 0 ? 0 : 1);
+    _exit(disabled == 0 && adjusted ? 0 : 1);
 }
 
 int32_t lab_clone_vm_vfork_child_entry(void* raw) {
     auto& shared = *static_cast<LabCloneVmShared*>(raw);
+    if (!write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH)) {
+        _exit(1);
+    }
     shared.vfork_value = MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE;
     char path[] = "/musl";
     char argument[] = "ptraceexec";
@@ -28525,6 +28640,11 @@ int32_t run_clone_vm_case(bool use_clone3) {
         constexpr auto MINIOS_LAB_FS_THP_CLONE_VM_ERROR = 9;
         return MINIOS_LAB_FS_THP_CLONE_VM_ERROR;
     }
+    if (!oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH) ||
+        !write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_RESET)) {
+        constexpr auto MINIOS_LAB_FS_OOM_CLONE_VM_ERROR = 10;
+        return MINIOS_LAB_FS_OOM_CLONE_VM_ERROR;
+    }
     return 0;
 }
 
@@ -28555,7 +28675,8 @@ int32_t run_clone_vm_vfork_case() {
         munmap(stack_map, MINIOS_LAB_FS_CLONE_VM_STACK_BYTES);
         return 2;
     }
-    if (shared.vfork_value != MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE) {
+    if (shared.vfork_value != MINIOS_LAB_FS_CLONE_VM_VFORK_VALUE ||
+        !oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_RESET)) {
         kill(static_cast<pid_t>(child), SIGKILL);
         int32_t status = 0;
         (void)waitpid(static_cast<pid_t>(child), &status, 0);

@@ -109,7 +109,18 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SELF_LINK_KIND = 86,
     MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND = 87,
     MINIOS_FS_PROCFS_CHILDREN_KIND = 88,
+    MINIOS_FS_PROCFS_OOM_ADJ_KIND = 89,
 };
+
+constexpr char MINIOS_FS_PROCFS_OOM_LEGACY_NAME[] = "oom_adj";
+constexpr i32 MINIOS_FS_PROCFS_OOM_LEGACY_MAX = 15;
+constexpr i32 MINIOS_FS_PROCFS_OOM_LEGACY_DISABLE = -17;
+constexpr usize MINIOS_FS_PROCFS_OOM_WRITE_BYTES = 12;
+
+bool oom_setting(ProcEntryKind kind) {
+    return kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_ADJ_KIND ||
+           kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
+}
 
 constexpr char MINIOS_FS_PROCFS_PID_IO_NAME[] = "io";
 constexpr char MINIOS_FS_PROCFS_CHILDREN_NAME[] = "children";
@@ -777,8 +788,15 @@ usize render_task_setting(ProcEntryKind kind, char* tmp, usize capacity, ProcTar
     constexpr char MINIOS_FS_PROCFS_SETTING_SLACK[] = "%lu\n";
     usize count = 0;
     query.visit([&](const sched::Task& task) {
-        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
-            count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_SIGNED, task.oom_score_adj);
+        if (oom_setting(kind)) {
+            auto value = task.oom_adjustment();
+            if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_ADJ_KIND) {
+                value = value * -MINIOS_FS_PROCFS_OOM_LEGACY_DISABLE / sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT;
+                if (value > MINIOS_FS_PROCFS_OOM_LEGACY_MAX) {
+                    value = MINIOS_FS_PROCFS_OOM_LEGACY_MAX;
+                }
+            }
+            count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_SIGNED, value);
         } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
             count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_SLACK, task.timer_slack_ns.load());
         } else if (task.process) {
@@ -830,7 +848,7 @@ usize render_oom_score(char* tmp, usize capacity, ProcTarget& query) {
         if (task.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task.oom_killed.load()) {
             return;
         }
-        adjustment = task.oom_score_adj;
+        adjustment = task.oom_adjustment();
         pinned = task.mm;
         mm::mm_get(pinned);
     });
@@ -1086,8 +1104,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux)
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND) {
         return render_schedstat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
-    const auto setting = kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND ||
-                         kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
+    const auto setting = oom_setting(kind) || kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
     if (setting || kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
         return render_task_setting(kind, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
@@ -1370,7 +1387,7 @@ bool writable_proc_kind(ProcEntryKind kind) {
     if (writable_map_kind(kind) || huge_pool_setting(kind)) {
         return true;
     }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
+    if (oom_setting(kind)) {
         return true;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
@@ -1474,13 +1491,16 @@ u32 coredump_digit_value(char value) {
     return UINT32_MAX;
 }
 
-bool parse_coredump_filter(const char* text, usize length, u64& out, bool& range_error) {
+bool parse_setting_magnitude(const char* text, usize length, u64& out, bool& range_error, bool* negative = nullptr) {
     range_error = false;
     usize position = 0;
     while (position < length && coredump_space(text[position])) {
         ++position;
     }
     if (position < length && text[position] == '+') {
+        ++position;
+    } else if (negative && (position < length && text[position] == '-')) {
+        *negative = true;
         ++position;
     }
     u32 base = 10;
@@ -1555,43 +1575,49 @@ bool parse_decimal_setting(const char* text, usize length, u64& out) {
     return true;
 }
 
-bool parse_oom_score_adj(const char* text, usize length, i32& out) {
-    usize position = 0;
-    while (position < length && oom_space(text[position])) {
-        ++position;
+isize write_oom_setting(File* file, const void* buffer, usize length) {
+    auto& view = *static_cast<ProcView*>(file->priv);
+    const auto* const text = static_cast<const char*>(buffer);
+    const auto count = length < MINIOS_FS_PROCFS_OOM_WRITE_BYTES ? length : MINIOS_FS_PROCFS_OOM_WRITE_BYTES;
+    if (!count) {
+        return 0;
     }
+    usize bytes = 0;
+    while (bytes < count && text[bytes]) {
+        ++bytes;
+    }
+    u64 magnitude = 0;
+    bool overflow = false;
     bool negative = false;
-    if (position < length) {
-        if (text[position] == '-' || text[position] == '+') {
-            negative = text[position] == '-';
-            ++position;
+    if (!parse_setting_magnitude(text, bytes, magnitude, overflow, &negative)) {
+        return static_cast<isize>(overflow ? FileError::MINIOS_FS_ERROR_RANGE_CODE
+                                           : FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    if (magnitude > static_cast<u64>(INT32_MAX) + static_cast<u64>(negative)) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_RANGE_CODE);
+    }
+    const auto value = negative ? -static_cast<i64>(magnitude) : static_cast<i64>(magnitude);
+    const auto legacy = proc_key_kind(file->inode) == ProcEntryKind::MINIOS_FS_PROCFS_OOM_ADJ_KIND;
+    auto score = static_cast<i32>(value);
+    if (legacy) {
+        if (score < MINIOS_FS_PROCFS_OOM_LEGACY_DISABLE || score > MINIOS_FS_PROCFS_OOM_LEGACY_MAX) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
+        score = score == MINIOS_FS_PROCFS_OOM_LEGACY_MAX
+                    ? sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT
+                    : score * sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT / -MINIOS_FS_PROCFS_OOM_LEGACY_DISABLE;
     }
-    if (position >= length) {
-        return false;
+    if (!view.target) {
+        return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
     }
-    if (!oom_digit(text[position])) {
-        return false;
+    const auto result = sched::set_oom_adjustment(*view.target, score, legacy);
+    if (result) {
+        return result;
     }
-    u32 value = 0;
-    while (position < length && oom_digit(text[position])) {
-        value = value * 10 + static_cast<u32>(text[position] - '0');
-        if (value > 1000) {
-            return false;
-        }
-        ++position;
-    }
-    while (position < length && oom_trailing_space(text[position])) {
-        ++position;
-    }
-    if (position < length && text[position] != '\n') {
-        return false;
-    }
-    if (position + 1 < length) {
-        return false;
-    }
-    out = negative ? -static_cast<i32>(value) : static_cast<i32>(value);
-    return true;
+    sync::IrqLockGuard guard(file->inode->io_lock);
+    view.snapshot.reset();
+    // Both Linux controls ignore the supplied write offset and leave it unchanged.
+    return static_cast<isize>(count);
 }
 
 i64 update_process_setting(sched::Task& target, const sched::Task& writer, ProcEntryKind kind, const char* text,
@@ -1604,17 +1630,6 @@ i64 update_process_setting(sched::Task& target, const sched::Task& writer, ProcE
     constexpr auto MINIOS_FS_PROCFS_SETTING_PERMISSION_ERROR =
         static_cast<i64>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
     constexpr auto MINIOS_FS_PROCFS_SETTING_INVALID_ERROR = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
-    if (kind == MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
-        if (!allowed(proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
-            return MINIOS_FS_PROCFS_SETTING_PERMISSION_ERROR;
-        }
-        i32 value = 0;
-        if (!parse_oom_score_adj(text, len, value)) {
-            return MINIOS_FS_PROCFS_SETTING_INVALID_ERROR;
-        }
-        target.oom_score_adj = value;
-        return 0;
-    }
     if (kind == MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
         if (!allowed(proc::userns::MINIOS_PROC_USERNS_CAP_SYS_NICE)) {
             return MINIOS_FS_PROCFS_SETTING_PERMISSION_ERROR;
@@ -1632,7 +1647,7 @@ i64 update_process_setting(sched::Task& target, const sched::Task& writer, ProcE
         }
         u64 value = 0;
         bool range_error = false;
-        if (!parse_coredump_filter(text, len, value, range_error)) {
+        if (!parse_setting_magnitude(text, len, value, range_error)) {
             return range_error ? static_cast<i64>(FileError::MINIOS_FS_ERROR_RANGE_CODE)
                                : MINIOS_FS_PROCFS_SETTING_INVALID_ERROR;
         }
@@ -1993,6 +2008,16 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .open = proc_open<ProcView>,
 };
 
+const FileOps MINIOS_FS_PROCFS_OOM_FILE_OPS = {
+    .read = proc_read,
+    .write = write_oom_setting,
+    .close = proc_close,
+    .open = proc_open<ProcView>,
+    .write_returns_errno = true,
+    .write_prefix_bytes = MINIOS_FS_PROCFS_OOM_WRITE_BYTES,
+    .write_reports_prefix = true,
+};
+
 const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
     .read = proc_read,
     .write = proc_write,
@@ -2026,6 +2051,8 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     if (comm) {
         ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
         ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;
+    } else if (oom_setting(kind)) {
+        ino->fops = &MINIOS_FS_PROCFS_OOM_FILE_OPS;
     }
     if (comm || writable_proc_kind(kind)) {
         visit_visible_process(pid, [&](const sched::Task& task) {
@@ -2908,6 +2935,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND;
     } else if (strcmp(name, "oom_score_adj") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
+    } else if (strcmp(name, MINIOS_FS_PROCFS_OOM_LEGACY_NAME) == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_ADJ_KIND;
     } else if (strcmp(name, "timerslack_ns") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
     } else if (strcmp(name, "statm") == 0) {
@@ -3012,6 +3041,7 @@ isize proc_pid_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize s
                                  "setgroups",
                                  "ns",
                                  "oom_score_adj",
+                                 MINIOS_FS_PROCFS_OOM_LEGACY_NAME,
                                  "timerslack_ns",
                                  "statm",
                                  "oom_score",

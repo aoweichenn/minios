@@ -293,6 +293,9 @@ i64 write_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset, u
     return transfer_segments(buffers, [&](const IoVec& vec) {
         if (prefix && vec.length > prefix) {
             const auto amount = output_buffer(writer, vec.base, prefix, returns_errno);
+            if (file.fops->write_reports_prefix) {
+                return amount;
+            }
             const auto bytes = vec.length < MINIOS_PROC_LINUX_IO_BYTES ? vec.length : MINIOS_PROC_LINUX_IO_BYTES;
             return amount == static_cast<i64>(prefix) ? static_cast<i64>(bytes) : amount;
         }

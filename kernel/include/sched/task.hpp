@@ -337,7 +337,9 @@ struct Task {
     AllocationFault heap_fault;
     AllocationFault page_fault;
 #endif
-    i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
+    // Borrow a live task with a stable process pointer. O(1), atomic read;
+    // tasks outside a process have the neutral adjustment.
+    [[nodiscard]] i32 oom_adjustment() const;
     lib::Atomic<u32> pdeath_signal{0};     // Cleared on credential changes; sampled on parent-thread exit.
     bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
     proc::seccomp::ThreadState seccomp{};  // 每线程独立的 seccomp 模式与过滤链头引用

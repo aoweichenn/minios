@@ -254,6 +254,9 @@ struct FileOps {
     // its prefix. A successful full prefix write accounts for the original
     // segment. Zero selects normal streaming writes.
     usize write_prefix_bytes = 0;
+    // True for controls that return the consumed prefix as a short write.
+    // False accounts for the entire segment after validating the prefix.
+    bool write_reports_prefix = false;
 };
 
 struct ExportOps {

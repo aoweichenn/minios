@@ -1641,7 +1641,8 @@ i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, boo
                 memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));
                 process.cmdline_len = parent->cmdline_len;
                 memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
-                child->oom_score_adj = current()->oom_score_adj;
+                process.oom_score_adj.store(parent->oom_score_adj.load());
+                process.oom_score_adj_min = parent->oom_score_adj_min;
                 process.environ_len = parent->environ_len;
                 memcpy(process.environ, parent->environ, sizeof(process.environ));
                 if (options.share_io) {

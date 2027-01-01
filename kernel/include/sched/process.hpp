@@ -241,6 +241,10 @@ struct Process {
     bool executed = false;
     bool leader_done = false;
     lib::Atomic<bool> dumpable{true};
+    // Registry serializes policy changes, fork inheritance and propagation
+    // among CLONE_VM peers. The reclaim path can read the score independently.
+    lib::Atomic<i32> oom_score_adj{0};
+    i32 oom_score_adj_min = 0;
     lib::Atomic<u32> dumped_signal{0};  // Published after a complete kernel core stream.
     bool child_subreaper = false;
     lib::Atomic<u64> coredump_filter{MINIOS_PROC_COREDUMP_FILTER_DEFAULT};
@@ -330,6 +334,12 @@ struct ProcessTimes {
 // Active Linux caller. Snapshot thread-group and reaped-child times during
 // one registry traversal. O(group size), no allocation or blocking.
 [[nodiscard]] ProcessTimes current_times();
+
+constexpr i32 MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT = 1000;
+// For an open procfs file with a pinned target identity. Score is already
+// converted to the modern scale. Returns zero or negative errno. O(tasks)
+// under the registry, no allocation; drops any temporary mm pin outside it.
+[[nodiscard]] i64 set_oom_adjustment(const PidIdentity& identity, i32 score, bool legacy);
 
 enum class NamespaceChange : u8 { kJoin, kUnshare };
 // Active single-threaded caller, after validation. Consume every supplied

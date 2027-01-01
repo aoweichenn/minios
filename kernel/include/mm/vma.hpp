@@ -42,7 +42,9 @@ constexpr u32 MINIOS_MM_VMA_HUGETLB_MASK = 1U << 9;          // Explicit pages n
 constexpr u32 MINIOS_MM_VMA_SHMEM_MASK = 1U << 10;           // tmpfs page-cache mappings, including SysV shmem.
 constexpr u32 MINIOS_MM_VMA_STACK_MASK = 1U << 11;           // Initial ELF stack, preserved across splits.
 constexpr u32 MINIOS_MM_VMA_NOEXEC_MASK = 1U << 12;          // Mount permission ceiling.
-constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;          // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
+constexpr u64 MINIOS_MM_MDWE_REFUSE_EXEC_GAIN = 1;
+constexpr u64 MINIOS_MM_MDWE_NO_INHERIT_MASK = 1U << 1;
+constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;  // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
 
@@ -141,6 +143,12 @@ struct MmStruct {
 #endif
     // 加载器在发布用户任务前选定系统调用接口。
     bool linux_abi = false;
+    // Shared by all CLONE_VM users. Write-once under lock, including the
+    // decision whether to propagate it when creating a new address space.
+    u64 mdwe_flags = 0;
+    [[nodiscard]] u64 inherited_mdwe_locked() const {
+        return (this->mdwe_flags & MINIOS_MM_MDWE_NO_INHERIT_MASK) ? 0 : this->mdwe_flags;
+    }
     vaddr_t brk_start = 0;
     vaddr_t brk = 0;
 
@@ -239,7 +247,9 @@ struct HugeMapRequest {
 
 // Change memory protection on [start, start + length) with W^X enforcement,
 // automatic VMA splitting, HugePage splitting, and mm_cpumask TLB shootdown
-bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot);
+// If supplied, policy_denied distinguishes MDWE rejection from invalid
+// input. The whole interval is checked before changing any VMA or leaf.
+bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied = nullptr);
 
 // Linux-style brk() heap grow/shrink (returns current/new brk address)
 vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk);

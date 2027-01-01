@@ -137,6 +137,10 @@ lab_riscv_ptrace_branch_target:
 namespace fs_tests {
 namespace {
 constexpr int32_t MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST = 0x41555856;
+constexpr int32_t MINIOS_LAB_FS_PROC_MDWE_SET = 65;
+constexpr int32_t MINIOS_LAB_FS_PROC_MDWE_GET = 66;
+constexpr int32_t MINIOS_LAB_FS_PROC_MDWE_REFUSE = 1;
+constexpr int32_t MINIOS_LAB_FS_PROC_MDWE_LOCAL = 2;
 constexpr int32_t MINIOS_LAB_FS_PROC_SET_VMA_REQUEST = 0x53564D41;
 constexpr uint64_t MINIOS_LAB_FS_PROC_SET_VMA_ANON_NAME = 0;
 constexpr char MINIOS_LAB_FS_PROC_VMA_NAME[] = "minios-map";
@@ -8410,6 +8414,10 @@ int32_t procmarker() {
     if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1) {
         return 23;
     }
+    if (running_minios() && prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) != MINIOS_LAB_FS_PROC_MDWE_REFUSE) {
+        constexpr int32_t MINIOS_LAB_FS_MDWE_EXEC_ERROR = 29;
+        return MINIOS_LAB_FS_MDWE_EXEC_ERROR;
+    }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return 24;
     }
@@ -8447,6 +8455,10 @@ int32_t procinfo_exec_marker() {
         }
         if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
             _exit(4);
+        }
+        if (running_minios() && prctl(MINIOS_LAB_FS_PROC_MDWE_SET, MINIOS_LAB_FS_PROC_MDWE_REFUSE, 0, 0, 0)) {
+            constexpr int32_t MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR = 5;
+            _exit(MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR);
         }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
@@ -8609,7 +8621,90 @@ bool parse_decimal_fields(const char* text, uint64_t* values, size_t count) {
     return *p == '\0';
 }
 
+bool mdwe_map_checks() {
+    constexpr size_t MINIOS_LAB_FS_MDWE_PAGE_BYTES = 4096;
+    constexpr int32_t MINIOS_LAB_FS_MDWE_MAP_FLAGS = MAP_PRIVATE | MAP_ANONYMOUS;
+    constexpr int32_t MINIOS_LAB_FS_MDWE_RX_PROT = PROT_READ | PROT_EXEC;
+    constexpr int32_t MINIOS_LAB_FS_MDWE_RWX_PROT = MINIOS_LAB_FS_MDWE_RX_PROT | PROT_WRITE;
+    const auto bytes = MINIOS_LAB_FS_MDWE_PAGE_BYTES;
+    if (mmap(nullptr, bytes, MINIOS_LAB_FS_MDWE_RWX_PROT, MINIOS_LAB_FS_MDWE_MAP_FLAGS, -1, 0) != MAP_FAILED ||
+        errno != EACCES) {
+        return false;
+    }
+    auto* const region = mmap(nullptr, bytes + bytes, MINIOS_LAB_FS_MDWE_RX_PROT, MINIOS_LAB_FS_MDWE_MAP_FLAGS, -1, 0);
+    if (region == MAP_FAILED) {
+        return false;
+    }
+    auto* const tail = static_cast<uint8_t*>(region) + bytes;
+    if (mprotect(region, bytes, MINIOS_LAB_FS_MDWE_RX_PROT) || mprotect(tail, bytes, PROT_READ)) {
+        return false;
+    }
+    if (mprotect(region, bytes + bytes, MINIOS_LAB_FS_MDWE_RX_PROT) != -1 || errno != EACCES) {
+        return false;
+    }
+    if (mprotect(tail, bytes, PROT_READ | PROT_WRITE)) {
+        return false;
+    }
+    if (mprotect(tail, bytes, MINIOS_LAB_FS_MDWE_RX_PROT) != -1 || errno != EACCES) {
+        return false;
+    }
+    return munmap(region, bytes + bytes) == 0;
+}
+
+bool mdwe_child(bool local) {
+    const auto flags = MINIOS_LAB_FS_PROC_MDWE_REFUSE | (local ? MINIOS_LAB_FS_PROC_MDWE_LOCAL : 0);
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_SET, flags, 0, 0, 0) || prctl(MINIOS_LAB_FS_PROC_MDWE_SET, flags, 0, 0, 0)) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_SET, 0, 0, 0, 0) != -1 || errno != EPERM) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) != flags || !mdwe_map_checks()) {
+        return false;
+    }
+    const auto nested = fork();
+    if (nested < 0) {
+        return false;
+    }
+    if (!nested) {
+        const auto wanted = local ? 0 : MINIOS_LAB_FS_PROC_MDWE_REFUSE;
+        _exit(prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) == wanted ? 0 : 1);
+    }
+    return waited_child_ok(nested);
+}
+
+bool procinfo_mdwe() {
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) != 0) {
+        const auto unsupported = errno == EINVAL;
+        return unsupported && !running_minios();
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 1, 0, 0, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_PROC_MDWE_SET, MINIOS_LAB_FS_PROC_MDWE_LOCAL, 0, 0, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    constexpr bool MINIOS_LAB_FS_MDWE_INHERITANCE_CASES[] = {false, true};
+    for (const auto local : MINIOS_LAB_FS_MDWE_INHERITANCE_CASES) {
+        const auto child = fork();
+        if (child < 0) {
+            return false;
+        }
+        if (!child) {
+            _exit(mdwe_child(local) ? 0 : 1);
+        }
+        if (!waited_child_ok(child)) {
+            return false;
+        }
+    }
+    return prctl(MINIOS_LAB_FS_PROC_MDWE_GET, 0, 0, 0, 0) == 0;
+}
+
 int32_t procinfo_misc_prctls() {
+    if (!procinfo_mdwe()) {
+        constexpr int32_t MINIOS_LAB_FS_MDWE_CHECK_ERROR = 30;
+        return MINIOS_LAB_FS_MDWE_CHECK_ERROR;
+    }
     if (prctl(PR_GET_TIMING, 0, 0, 0, 0) != 0) {
         return 1;
     }

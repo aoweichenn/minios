@@ -79,6 +79,8 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER = 36;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE = 41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE = 42;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_MDWE = 65;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_MDWE = 66;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PTRACER = 0x59616D61;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
@@ -1255,6 +1257,23 @@ i64 prctl_set_vma_call(sched::Task& task, u64 option, u64 address, u64 length_in
     return mm::mm_set_vma_anon_name(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length), name_ptr);
 }
 
+static i64 mdwe_control(mm::MmStruct& space, u64 option, u64 flags) {
+    sync::IrqLockGuard guard(space.lock);
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_MDWE) {
+        return flags ? MINIOS_PROC_LINUX_EINVAL_CODE : static_cast<i64>(space.mdwe_flags);
+    }
+    constexpr u64 MINIOS_PROC_LINUX_MDWE_FLAGS_MASK =
+        mm::MINIOS_MM_MDWE_REFUSE_EXEC_GAIN | mm::MINIOS_MM_MDWE_NO_INHERIT_MASK;
+    if ((flags & ~MINIOS_PROC_LINUX_MDWE_FLAGS_MASK) || flags == mm::MINIOS_MM_MDWE_NO_INHERIT_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (space.mdwe_flags && space.mdwe_flags != flags) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    space.mdwe_flags = flags;
+    return 0;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1269,6 +1288,12 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     auto& process = *task.process;
+    if (option == MINIOS_PROC_LINUX_PRCTL_GET_MDWE || option == MINIOS_PROC_LINUX_PRCTL_SET_MDWE) {
+        if (!task.mm || arg3) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return mdwe_control(*task.mm, option, arg2);
+    }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_DUMPABLE) {
         return process.dumpable ? 1 : 0;
     }
@@ -3834,6 +3859,13 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     if (prot & ~MINIOS_PROC_LINUX_PROTECTION_MASK) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
+    constexpr u64 MINIOS_PROC_LINUX_MMAP_WX_MASK = mm::MINIOS_MM_VMA_WRITE_MASK | mm::MINIOS_MM_VMA_EXEC_MASK;
+    if ((prot & MINIOS_PROC_LINUX_MMAP_WX_MASK) == MINIOS_PROC_LINUX_MMAP_WX_MASK) {
+        sync::IrqLockGuard guard(task.mm->lock);
+        if (task.mm->mdwe_flags & mm::MINIOS_MM_MDWE_REFUSE_EXEC_GAIN) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+    }
     const auto type = flags & MINIOS_PROC_LINUX_MAP_TYPE_MASK;
     if (type != MINIOS_PROC_LINUX_MAP_SHARED_FLAG && type != MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3985,8 +4017,12 @@ i64 mprotect_call(sched::Task& task, u64 address, u64 length, u64 prot) {
     if (address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto changed =
-        mm::mm_mprotect(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length), static_cast<u32>(prot));
+    bool denied = false;
+    const auto changed = mm::mm_mprotect(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length),
+                                         static_cast<u32>(prot), &denied);
+    if (denied) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
     return changed ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 

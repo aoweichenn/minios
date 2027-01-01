@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### 禁止新增执行权限（待验证）
+
+`prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0)` 启用后，`mmap` 请求可写且可执行的保护，或 `mprotect` 尝试给不可执行区域新增执行权限，均返回 `EACCES`。新建只读可执行映射仍然允许。重复设置相同策略成功，清除或改变已启用的策略返回 `EPERM`。`PR_MDWE_NO_INHERIT` 仅可与拒绝新增执行权限标志组合。`PR_GET_MDWE` 返回当前位图，多余参数须为零。
+
 ### 进程内存视图（待验证）
 
 `/proc/<pid>/status` 和线程目录的 `status` 以 kB 报告 `VmPeak`、`VmSize`、`VmHWM`、`VmRSS`、`RssAnon`、`RssFile`、`RssShmem`、`VmData`、`VmStk`、`VmExe` 和 `VmSwap`。`VmRSS` 等于三项 RSS 之和。`statm` 按页报告虚拟总量、RSS、文件与共享内存驻留量之和、可执行段、0、私有可写数据与栈之和、0。`stat` 第 23 字段按字节报告虚拟总量，第 24 字段按页报告 RSS。

@@ -559,6 +559,10 @@ public:
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
     void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count, const ExecArgs& args) {
         auto* const previous = task.mm;
+        if (previous) {
+            sync::IrqLockGuard policy(previous->lock);
+            this->space_->mdwe_flags = previous->inherited_mdwe_locked();
+        }
         {
             // Procfs pins the published address space under the same lock.
             sync::IrqLockGuard guard(task.state_lock);

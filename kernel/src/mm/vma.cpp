@@ -223,6 +223,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         sync::IrqLockGuard registry(g_spaces_lock);
         sync::IrqLockGuard g(src->lock);
         dst->linux_abi = src->linux_abi;
+        dst->mdwe_flags = src->inherited_mdwe_locked();
         dst->brk_start = src->brk_start;
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
@@ -1403,19 +1404,26 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     return static_cast<i64>(link_area_locked(&space, pos, area.release(), start, bytes));
 }
 
-bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
+bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied) {
+    if (policy_denied) {
+        *policy_denied = false;
+    }
     if (!mm) {
         return false;
     }
     if (!valid_range(start, length)) {
         return false;
     }
-    if (!valid_permissions(new_prot)) {
-        return false;
-    }
     const auto end = align_up_page(start + length);
     const auto prot = new_prot & MINIOS_MM_VMA_PERMISSION_MASK;
     sync::IrqLockGuard guard(mm->lock);
+    const auto check_exec = (mm->mdwe_flags & MINIOS_MM_MDWE_REFUSE_EXEC_GAIN) && (prot & MINIOS_MM_VMA_EXEC_MASK);
+    if (!valid_permissions(new_prot)) {
+        if (check_exec && policy_denied) {
+            *policy_denied = true;
+        }
+        return false;
+    }
     // 整段必须已映射，跨空洞时保留原权限。
     auto covered = start;
     for (auto* cur = mm->vmas.next; cur != &mm->vmas && covered < end; cur = cur->next) {
@@ -1424,6 +1432,12 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
             return false;
         }
         if (area->end > covered) {
+            if (check_exec && !(area->flags & MINIOS_MM_VMA_EXEC_MASK)) {
+                if (policy_denied) {
+                    *policy_denied = true;
+                }
+                return false;
+            }
             if ((prot & MINIOS_MM_VMA_EXEC_MASK) && (area->flags & MINIOS_MM_VMA_NOEXEC_MASK)) {
                 return false;
             }

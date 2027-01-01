@@ -341,8 +341,8 @@ static i64 suspend(vaddr_t set, u64 size) {
     auto& task = *sched::current();
     task.signals->signal_return.saved_mask = task.signals->signal_mask.exchange(mask);
     task.signals->signal_return.suspended = true;
-    sched::sleep_until(task.process->changes,
-                       [&] { return (sched::pending_signals() & ~mask) || task.io_canceled.load(); });
+    sched::sleep_freezable_until(task.process->changes,
+                                 [&] { return (sched::pending_signals() & ~mask) || task.io_canceled.load(); });
     return MINIOS_PROC_SIGNAL_INTERRUPTED_ERROR;
 }
 
@@ -360,6 +360,7 @@ static i64 await_signal(u64 wanted, u64 deadline, sched::Delivery& delivery) {
         if (arch::timer::ticks() >= deadline) {
             return MINIOS_PROC_SIGNAL_AGAIN_ERROR;
         }
+        sched::FreezableWait wait;
         sched::WaitEntry entry{};
         sched::prepare_to_wait(queue, &entry);
         if (!(sched::pending_signals() & wanted) && !task.canceled()) {

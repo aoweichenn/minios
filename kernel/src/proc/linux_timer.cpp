@@ -276,6 +276,7 @@ i64 sleep_until_base(sched::Task& task, u64 deadline_base_ns) {
             return 0;
         }
         const auto delta = deadline_base_ns - now;
+        sched::FreezableWait wait;
         sched::WaitEntry entry{};
         sched::prepare_to_wait(process.changes, &entry);
         if (!task.canceled()) {
@@ -388,7 +389,7 @@ void timerfd_read_complete(fs::File* file, void* buffer, usize count, isize& res
             result = static_cast<isize>(MINIOS_PROC_TIMER_ERR_EINTR);
             return;
         }
-        sched::sleep_until(tfd->waiters, [&] {
+        sched::sleep_freezable_until(tfd->waiters, [&] {
             if (task.canceled()) {
                 return true;
             }

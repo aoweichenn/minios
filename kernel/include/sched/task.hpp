@@ -222,6 +222,9 @@ struct Task {
     proc::CgroupNamespace* cgroup_ns = nullptr;
     // Also guards read-only affinity snapshots during fork and procfs reads.
     mutable sync::IrqSpinLock cgroup_membership_lock{};
+    // Guarded by cgroup_membership_lock. A true value promises to check
+    // the current hierarchy before leaving this wait or returning to user mode.
+    bool at_freeze_point = false;
     arch::CpuMask requested_cpus{};  // Empty until the first sched_setaffinity.
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;

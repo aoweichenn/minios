@@ -76,6 +76,8 @@ i64 wait_word(vaddr_t address, u32 expected, vaddr_t timeout) {
         sched::prepare_to_wait(queue, &entry);
         g_waiters.push_back(&waiter.link);
     }
+    // The waiter must be unlinked before the thaw check can block.
+    sched::FreezableWait wait;
     if (!waiter.task->canceled()) {
         if (timeout) {
             sched::schedule_sleep_until(deadline);

@@ -1672,15 +1672,11 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND: {
-            u32 tasks = 0;
-            {
-                sync::IrqLockGuard guard(group->lock);
-                tasks = group->nr_tasks;
-            }
+            const auto events = sched::cgroup_events(*group);
             out.append_text("populated ");
-            out.append_u64(tasks ? 1ULL : 0ULL);
+            out.append_u64(events.populated);
             out.append_text("\nfrozen ");
-            out.append_u64(proc::container::cgroup_is_frozen(group) ? 1ULL : 0ULL);
+            out.append_u64(events.frozen);
             out.append_char('\n');
             break;
         }
@@ -3512,7 +3508,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (value < 0 || value > 1) {
             return static_cast<isize>(MINIOS_FS_ERROR_RANGE_CODE);
         }
-        proc::container::cgroup_set_freeze(data->group, value == 1);
+        sched::set_cgroup_freeze(*data->group, value == 1);
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND) {
         if (!cgroup_word_matches(text, length, "threaded")) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);

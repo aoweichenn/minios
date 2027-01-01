@@ -290,6 +290,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     // check)
     if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0 && cpu.irq_depth == 0) {
         sched::Task* cur = sched::current();
+        if (cur) {
+            sched::wait_for_cgroup_thaw();
+        }
         if (cur && cur->process) {
             if (cur->exec_canceled.load()) {
                 sched::exit_current(0);

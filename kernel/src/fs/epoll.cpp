@@ -438,6 +438,7 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             return 0;
         }
 
+        sched::FreezableWait wait;
         sched::WaitEntry entry{};
         sched::prepare_to_wait(ep->wq, &entry);
         bool pending = false;

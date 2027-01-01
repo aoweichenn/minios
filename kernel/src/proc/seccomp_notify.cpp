@@ -258,7 +258,7 @@ i64 listener_recv(Notify& notify, vaddr_t address, sched::Task& task) {
         if (has_unblocked_signal(task)) {
             return MINIOS_PROC_SECCOMP_NOTIFY_EINTR_CODE;
         }
-        sched::sleep_until(notify.wait_queue, [&]() {
+        sched::sleep_freezable_until(notify.wait_queue, [&]() {
             if (task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
                 return true;
             }
@@ -606,7 +606,7 @@ NotificationOutcome handle_notification(sched::Task& task, Filter* filter, const
                 return outcome;
             }
         }
-        sched::sleep_until(notify->wait_queue, [&]() {
+        sched::sleep_freezable_until(notify->wait_queue, [&]() {
             sync::IrqLockGuard guard(notify->lock);
             if (pending->state == MINIOS_PROC_SECCOMP_NOTIFY_STATE_REPLIED) {
                 return true;

@@ -423,7 +423,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
             return MINIOS_PROC_LINUX_IPC_EINTR_CODE;
         }
         waited = true;
-        sched::sleep_until(ns->waiters, [&] {
+        sched::sleep_freezable_until(ns->waiters, [&] {
             if (task.canceled()) {
                 return true;
             }
@@ -503,7 +503,7 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
         }
         waited = true;
         i64 return_code = 0;
-        sched::sleep_until(ns->waiters, [&] {
+        sched::sleep_freezable_until(ns->waiters, [&] {
             if (task.canceled()) {
                 return true;
             }

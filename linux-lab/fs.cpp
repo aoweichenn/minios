@@ -27717,6 +27717,106 @@ bool write_pid_to_cgroup_file(const char* path, uint32_t pid) {
     return write_text_to_path(path, buffer);
 }
 
+bool cgroup_freeze_completion() {
+    constexpr char MINIOS_LAB_FS_FREEZE_SUB_PROCS[] = "/tmp/abi/cgroup-mount/freezer/sub/cgroup.procs";
+    constexpr char MINIOS_LAB_FS_FREEZE_ENABLE[] = "1\n";
+    constexpr char MINIOS_LAB_FS_FREEZE_DISABLE[] = "0\n";
+    constexpr char MINIOS_LAB_FS_FREEZE_ALL_STOPPED[] = "populated 1\nfrozen 1\n";
+    constexpr char MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED[] = "populated 0\nfrozen 1\n";
+    constexpr char MINIOS_LAB_FS_FREEZE_RUNNING_PARENT[] = "populated 1\nfrozen 0\n";
+    constexpr char MINIOS_LAB_FS_FREEZE_EMPTY_PARENT[] = "populated 0\nfrozen 0\n";
+    constexpr auto MINIOS_LAB_FS_FREEZE_PIPE_ENDS = 2;
+    const auto* const parent = MINIOS_LAB_FS_CGROUP_FREEZE_FILE;
+    const auto* const leaf = MINIOS_LAB_FS_CGROUP_FREEZE_SUB_FILE;
+    const auto* const parent_events = MINIOS_LAB_FS_CGROUP_FREEZE_EVENTS;
+    const auto* const leaf_events = MINIOS_LAB_FS_CGROUP_FREEZE_SUB_EVENTS;
+    if (!write_text_to_path(parent, MINIOS_LAB_FS_FREEZE_ENABLE) ||
+        !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED)) {
+        return false;
+    }
+    const auto dir = open(MINIOS_LAB_FS_CGROUP_FREEZE_SUB, O_RDONLY | O_DIRECTORY);
+    decltype(STDIN_FILENO) ready[MINIOS_LAB_FS_FREEZE_PIPE_ENDS]{};
+    if (dir < 0) {
+        return false;
+    }
+    if (pipe2(ready, O_NONBLOCK)) {
+        close(dir);
+        return false;
+    }
+    decltype(STDIN_FILENO) commands[MINIOS_LAB_FS_FREEZE_PIPE_ENDS]{};
+    if (pipe(commands)) {
+        close(dir);
+        close(ready[0]);
+        close(ready[1]);
+        return false;
+    }
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_INTO_CGROUP;
+    args.exit_signal = MINIOS_LAB_FS_USERNS_SIGCHLD_FLAG;
+    args.cgroup = static_cast<decltype(args.cgroup)>(dir);
+    const auto child = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!child) {
+        // This must be the first syscall: even one early write is observable.
+        if (!pipe_write_byte(ready[1]) || !pipe_read_byte(commands[0])) {
+            _exit(1);
+        }
+        _exit(pipe_write_byte(ready[1]) ? 0 : 1);
+    }
+    close(dir);
+    close(ready[1]);
+    close(commands[0]);
+    const auto observe = [&] {
+        if (!cgroup_wait_contains(parent_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED) ||
+            !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED)) {
+            return false;
+        }
+        char byte = 0;
+        if (read(ready[0], &byte, 1) != -1 || errno != EAGAIN) {
+            return false;
+        }
+        if (!write_text_to_path(leaf, MINIOS_LAB_FS_FREEZE_ENABLE) ||
+            !write_text_to_path(parent, MINIOS_LAB_FS_FREEZE_DISABLE)) {
+            return false;
+        }
+        if (!cgroup_file_matches(parent_events, MINIOS_LAB_FS_FREEZE_RUNNING_PARENT) ||
+            !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED)) {
+            return false;
+        }
+        if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_ROOT_PROCS, child) || !cgroup_wait_pipe_byte(ready[0])) {
+            return false;
+        }
+        if (!cgroup_file_matches(parent_events, MINIOS_LAB_FS_FREEZE_EMPTY_PARENT) ||
+            !write_pid_to_cgroup_file(MINIOS_LAB_FS_FREEZE_SUB_PROCS, child)) {
+            return false;
+        }
+        if (!cgroup_wait_contains(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED) || !pipe_write_byte(commands[1])) {
+            return false;
+        }
+        return read(ready[0], &byte, 1) == -1 && errno == EAGAIN;
+    };
+    const auto observed = child > 0 && observe();
+    const auto sent = child > 0 && !kill(child, SIGKILL);
+    // Observe exit while the group is still frozen and the child is a
+    // zombie. Thaw before waitpid even on failure to avoid hanging cleanup.
+    const auto empty = sent && cgroup_wait_contains(leaf_events, MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED);
+    const auto reset = write_text_to_path(leaf, MINIOS_LAB_FS_FREEZE_DISABLE);
+    const auto thawed = write_text_to_path(parent, MINIOS_LAB_FS_FREEZE_DISABLE);
+    decltype(STDIN_FILENO) status = 0;
+    const auto reaped = child > 0 && waitpid(child, &status, 0) == child;
+    close(commands[1]);
+    char extra = 0;
+    const auto silent = read(ready[0], &extra, 1) == 0;
+    close(ready[0]);
+    if (!observed || !reaped || !empty) {
+        return false;
+    }
+    if (!reset || !thawed || !silent) {
+        return false;
+    }
+    const auto killed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+    return killed && cgroup_file_matches(parent_events, MINIOS_LAB_FS_FREEZE_EMPTY_PARENT);
+}
+
 bool cgroup_read_u64_path(const char* path, uint64_t& value) {
     char text[64]{};
     size_t length = 0;
@@ -32187,6 +32287,10 @@ int32_t cgroup_mount_child() {
     }
     if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_FREEZE_FILE, "bogus\n", EINVAL)) {
         return 98;
+    }
+    if (running_minios() && !cgroup_freeze_completion()) {
+        constexpr auto MINIOS_LAB_FS_FREEZE_COMPLETION_ERROR = 125;
+        return MINIOS_LAB_FS_FREEZE_COMPLETION_ERROR;
     }
     int32_t freeze_start[2]{};
     int32_t freeze_heartbeat[2]{};

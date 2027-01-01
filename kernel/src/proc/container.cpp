@@ -1508,15 +1508,6 @@ u32 cgroup_available_controllers(const Cgroup* group) {
     return available;
 }
 
-bool cgroup_is_frozen(const Cgroup* group) {
-    for (const auto* cursor = group; cursor; cursor = cursor->parent) {
-        if (cursor->freeze_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool cgroup_is_kill_active(const Cgroup* group) {
     for (const auto* cursor = group; cursor; cursor = cursor->parent) {
         if (cursor->kill_active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
@@ -1925,16 +1916,6 @@ void cgroup_refresh_task_weight(sched::Task& task) {
 
 void cgroup_refresh_all_task_weights() {
     sched::for_each_task(refresh_all_task_weights_callback, nullptr);
-}
-
-void cgroup_set_freeze(Cgroup* group, bool frozen) {
-    if (!group || group == &g_root_cgroup) {
-        return;
-    }
-    group->freeze_request.store(frozen, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    if (!frozen) {
-        sched::wake_cgroup_freeze_waiters();
-    }
 }
 
 void cgroup_kill_all(Cgroup* group) {

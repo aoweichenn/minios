@@ -550,6 +550,7 @@ void release_sem_waiter(IpcNamespace& ns, u32 semid, SemBlockKind kind, usize in
 template<typename Pred>
 void sleep_sem_until(IpcNamespace& ns, u64 deadline, Pred pred) {
     while (!pred()) {
+        sched::FreezableWait wait;
         sched::WaitEntry entry{};
         sched::prepare_to_wait(ns.waiters, &entry);
         if (!pred()) {

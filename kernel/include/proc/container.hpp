@@ -524,7 +524,6 @@ void get_mnt_ns(MountNamespace* ns);
 Cgroup* root_cgroup();
 u32 cgroup_available_controllers(const Cgroup* group);
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
-bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
 bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor);
 enum class PageFaultKind : u8 {
@@ -623,7 +622,6 @@ void refresh_task_cpus(sched::Task& task);
 [[nodiscard]] bool set_task_cpus(sched::Task& task, const arch::CpuMask& request);
 // Snapshot the effective online set. O(online CPUs), no allocation.
 [[nodiscard]] arch::CpuMask task_cpus(const sched::Task& task);
-void cgroup_set_freeze(Cgroup* group, bool frozen);
 void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 // 各释放一个持有引用。最后一个引用撤销注册并释放对象。

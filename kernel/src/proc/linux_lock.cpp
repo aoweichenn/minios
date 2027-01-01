@@ -340,7 +340,7 @@ i64 file_lock_control(fs::File* file, sched::Process* owner, i32 owner_pid, u64 
         if (task->canceled() || sched::pending_signals() != 0) {
             return MINIOS_PROC_LINUX_LOCK_EINTR_CODE;
         }
-        sched::sleep_until(g_lock_wait, [&] {
+        sched::sleep_freezable_until(g_lock_wait, [&] {
             if (task->canceled() || sched::pending_signals() != 0) {
                 return true;
             }

@@ -490,7 +490,7 @@ bool ptrace_stop_task(Task& task, arch::trap::TrapFrame& frame, u32 stop_signal,
         notify_ptrace_tracer_locked(task);
     }
     for (;;) {
-        sleep_until(process->changes, [&] {
+        sleep_freezable_until(process->changes, [&] {
             if (task.ptrace_busy != 0) {
                 return false;
             }
@@ -914,7 +914,7 @@ bool ptrace_wait_while_listening(Task& task, Process& process) {
         if (task.io_canceled.load()) {
             return false;
         }
-        sleep_until(process.changes, [&]() {
+        sleep_freezable_until(process.changes, [&]() {
             if (!task.ptrace_listening) {
                 return true;
             }
@@ -1346,7 +1346,7 @@ i64 wait_process(WaitOptions options, i32& status) {
         if (self.canceled()) {
             return MINIOS_SCHED_JOB_EINTR_CODE;
         }
-        sleep_until(process.changes, [&] { return process.version.load() != seen || self.canceled(); });
+        sleep_freezable_until(process.changes, [&] { return process.version.load() != seen || self.canceled(); });
     }
 }
 
@@ -2603,13 +2603,6 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
         if (task.io_canceled.load()) {
             return false;
         }
-        if (proc::container::cgroup_is_frozen(task.cgroup)) {
-            sleep_until(cgroup_freeze_wait_queue(),
-                        [&] { return !proc::container::cgroup_is_frozen(task.cgroup) || task.io_canceled.load(); });
-            if (task.io_canceled.load()) {
-                return false;
-            }
-        }
         proc::container::throttle_io(task);
         proc::container::throttle_swap_high(task);
         if (task.io_canceled.load()) {
@@ -2659,7 +2652,7 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             have_delivery = true;
         } else {
             if (p.stopped.load()) {
-                sleep_until(p.changes, [&] { return !p.stopped.load() || task.io_canceled.load(); });
+                sleep_freezable_until(p.changes, [&] { return !p.stopped.load() || task.io_canceled.load(); });
             }
             if (task.io_canceled.load()) {
                 return false;
@@ -2794,6 +2787,19 @@ extern "C" void ptrace_fork_return(arch::trap::TrapFrame* frame) {
         return;
     }
     sched::ptrace_fork_enter(*task, *frame);
+    // A child placed directly in a frozen group must not execute even its
+    // first user instruction. This trampoline bypasses normal trap return.
+    sched::wait_for_cgroup_thaw();
+    if (task->exec_canceled.load()) {
+        sched::exit_current(0);
+    }
+    const auto status = task->group_leader().group_exit.load();
+    if (status != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+        sched::exit_current(status);
+    }
+    if (task->oom_killed.load()) {
+        sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+    }
 }
 
 namespace proc::ptrace {

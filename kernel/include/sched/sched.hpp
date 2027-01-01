@@ -127,7 +127,20 @@ void schedule_sleep_until(u64 deadline);
 bool wake_up_task(Task* task);
 // 同步唤醒提示：就绪任务优先排入当前 CPU，减少同步交接的跨核迁移。
 bool wake_up_task_on_current_cpu(Task* task);
-WaitQueueHead& cgroup_freeze_wait_queue();
+struct CgroupEvents {
+    bool populated = false;
+    bool frozen = false;
+};
+
+// Caller pins the group. Snapshot live user threads in its entire subtree
+// under the task registry. O(tasks * depth), no allocation or sleeping.
+[[nodiscard]] CgroupEvents cgroup_events(const proc::Cgroup& group);
+// Serialize request changes with snapshots. A thaw also wakes parked tasks.
+// Caller holds a group reference and no scheduler locks.
+void set_cgroup_freeze(proc::Cgroup& group, bool frozen);
+// Current task only, outside locks. Wait for thaw, migration or fatal
+// cancellation, rechecking ownership after every wake. No heap allocation.
+void wait_for_cgroup_thaw();
 void wake_cgroup_freeze_waiters();
 u64 kill_cgroup_tasks(const proc::Cgroup* group);
 [[noreturn]] void exit_current(i32 exit_code = 0);
@@ -152,11 +165,30 @@ inline void sleep_until(WaitQueueHead& wq, Pred pred) {
 constexpr isize MINIOS_SCHED_IO_CANCELED_ERROR = -125;
 constexpr u64 MINIOS_SCHED_COREDUMP_STOP_TIMEOUT_TICKS = 100;
 
+// Use only around interruptible waits that can be suspended indefinitely.
+// Drop all locks and remove wait entries before destruction: it can sleep.
+// The task stays at the freeze point across migration and spurious wakeups.
+class [[nodiscard]] FreezableWait {
+public:
+    FreezableWait();
+    ~FreezableWait();
+    FreezableWait(const FreezableWait&) = delete;
+    FreezableWait& operator=(const FreezableWait&) = delete;
+};
+
+template<typename Pred>
+inline void sleep_freezable_until(WaitQueueHead& queue, Pred ready) {
+    if (!ready()) {
+        FreezableWait wait;
+        sleep_until(queue, ready);
+    }
+}
+
 // 请求发起者先置位，再唤醒执行任务。入队后的第二次检查覆盖取消和阻塞的竞争窗口。
 template<typename Pred>
 [[nodiscard]] bool wait_for_io(WaitQueueHead& queue, Pred ready) {
     auto* const task = current();
-    sleep_until(queue, [&] { return task->canceled() || ready(); });
+    sleep_freezable_until(queue, [&] { return task->canceled() || ready(); });
     return !task->canceled();
 }
 

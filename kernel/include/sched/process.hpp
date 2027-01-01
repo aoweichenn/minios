@@ -368,5 +368,6 @@ void change_action(u32 number, const SignalAction* replacement, SignalAction& pr
 u32 parent_id();
 }  // namespace sched
 
-// 由 ret_from_fork_trampoline 在子任务首次返回用户态前调用，处理自动跟踪初始停止。
+// Before first user entry, handle inherited ptrace stops, cgroup freezing
+// and termination. May sleep with the child's active frame installed.
 extern "C" void ptrace_fork_return(arch::trap::TrapFrame* frame);

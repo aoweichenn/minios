@@ -170,7 +170,12 @@ bool Cgroup::account_cpu(u64 ticks) {
     this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
     const auto total_remaining = UINT64_MAX - this->cpu_total_ticks;
     this->cpu_total_ticks += ticks < total_remaining ? ticks : total_remaining;
-    if (this->cpu_quota_ticks > 0 && this->cpu_used_ticks >= this->cpu_quota_ticks) {
+    if (!this->cpu_quota_ticks) {
+        return true;
+    }
+    const auto credits = this->cpu_burst_ticks ? this->cpu_burst_credits_ticks : 0;
+    const auto allowance = this->cpu_quota_ticks > UINT64_MAX - credits ? UINT64_MAX : this->cpu_quota_ticks + credits;
+    if (this->cpu_used_ticks >= allowance) {
         ++this->cpu_throttles;
         return false;  // Throttled!
     }
@@ -181,6 +186,22 @@ u64 Cgroup::charge_tick(u64 now) {
     sync::IrqLockGuard guard(this->lock);
     const auto elapsed = now - this->period_start;
     if (elapsed >= this->cpu_period_ticks) {
+        if (this->cpu_quota_ticks) {
+            if (this->cpu_used_ticks > this->cpu_quota_ticks) {
+                const auto extra = this->cpu_used_ticks - this->cpu_quota_ticks;
+                this->cpu_burst_credits_ticks =
+                    extra >= this->cpu_burst_credits_ticks ? 0 : this->cpu_burst_credits_ticks - extra;
+            } else if (this->cpu_burst_ticks) {
+                const auto unused = this->cpu_quota_ticks - this->cpu_used_ticks;
+                const auto room = this->cpu_burst_credits_ticks >= this->cpu_burst_ticks
+                                      ? 0
+                                      : this->cpu_burst_ticks - this->cpu_burst_credits_ticks;
+                const auto added = unused < room ? unused : room;
+                this->cpu_burst_credits_ticks += added;
+            }
+        } else {
+            this->cpu_burst_credits_ticks = 0;
+        }
         this->period_start = now;
         this->cpu_used_ticks = 0;
         ++this->cpu_periods;
@@ -189,7 +210,22 @@ u64 Cgroup::charge_tick(u64 now) {
     if (this->cpu_total_ticks != UINT64_MAX) {
         ++this->cpu_total_ticks;
     }
-    if (!this->cpu_quota_ticks || this->cpu_used_ticks < this->cpu_quota_ticks) {
+    if (!this->cpu_quota_ticks) {
+        return 0;
+    }
+    const auto credits = this->cpu_burst_ticks ? this->cpu_burst_credits_ticks : 0;
+    const auto allowance = this->cpu_quota_ticks > UINT64_MAX - credits ? UINT64_MAX : this->cpu_quota_ticks + credits;
+    if (this->cpu_burst_ticks && credits) {
+        if (this->cpu_used_ticks > this->cpu_quota_ticks) {
+            if (this->cpu_used_ticks == this->cpu_quota_ticks + 1) {
+                ++this->cpu_nr_bursts;
+            }
+            if (this->cpu_burst_ticks_used != UINT64_MAX) {
+                ++this->cpu_burst_ticks_used;
+            }
+        }
+    }
+    if (this->cpu_used_ticks < allowance) {
         return 0;
     }
     ++this->cpu_throttles;
@@ -284,6 +320,18 @@ void init() {
     g_root_cgroup.cpu_total_ticks = 0;
     g_root_cgroup.cpu_periods = 0;
     g_root_cgroup.cpu_throttles = 0;
+    g_root_cgroup.cpu_nr_bursts = 0;
+    g_root_cgroup.cpu_burst_ticks_used = 0;
+    g_root_cgroup.cpu_quota_us = 0;
+    g_root_cgroup.cpu_period_us = MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US;
+    g_root_cgroup.cpu_burst_us = 0;
+    g_root_cgroup.cpu_burst_ticks = 0;
+    g_root_cgroup.cpu_burst_credits_ticks = 0;
+    g_root_cgroup.cpu_shares.store(MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT,
+                                   lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_root_cgroup.cpu_idle_request.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    g_root_cgroup.cpu_uclamp_min_percent = 0;
+    g_root_cgroup.cpu_uclamp_max_percent = MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE;
     g_root_cgroup.period_start = 0;
     g_root_cgroup.pids_max_set = false;
     g_root_cgroup.pids_max = 0;
@@ -1003,6 +1051,12 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     cg->hierarchy_ref = hierarchy_ref;
     cg->memory_max_pages = mem_max_pages;
     cg->cpu_quota_ticks = cpu_quota_ticks;
+    if (cpu_quota_ticks) {
+        const auto quota_us = cpu_quota_ticks > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US
+                                  ? UINT64_MAX
+                                  : cpu_quota_ticks * MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US;
+        cg->cpu_quota_us = quota_us;
+    }
     return cg;
 }
 
@@ -1161,29 +1215,239 @@ u64 saturating_add_u64(u64 left, u64 right) {
     return left + right;
 }
 
-void accumulate_cgroup_cpu_locked(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles) {
+void accumulate_cgroup_cpu_locked(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts,
+                                  u64& burst_ticks) {
     {
         sync::IrqLockGuard guard(group->lock);
         total_ticks = saturating_add_u64(total_ticks, group->cpu_total_ticks);
         periods = saturating_add_u64(periods, group->cpu_periods);
         throttles = saturating_add_u64(throttles, group->cpu_throttles);
+        nr_bursts = saturating_add_u64(nr_bursts, group->cpu_nr_bursts);
+        burst_ticks = saturating_add_u64(burst_ticks, group->cpu_burst_ticks_used);
     }
     for (auto* link = group->children.next; link != &group->children; link = link->next) {
         auto* const child = lib::container_of(link, &Cgroup::child_link);
-        accumulate_cgroup_cpu_locked(child, total_ticks, periods, throttles);
+        accumulate_cgroup_cpu_locked(child, total_ticks, periods, throttles, nr_bursts, burst_ticks);
     }
 }
 }  // namespace
 
-void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles) {
+void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks) {
     total_ticks = 0;
     periods = 0;
     throttles = 0;
+    nr_bursts = 0;
+    burst_ticks = 0;
     if (!group) {
         return;
     }
     sync::IrqLockGuard registry(g_ct_lock);
-    accumulate_cgroup_cpu_locked(group, total_ticks, periods, throttles);
+    accumulate_cgroup_cpu_locked(group, total_ticks, periods, throttles, nr_bursts, burst_ticks);
+}
+
+namespace {
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL = -22;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE = -34;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_LEVELS] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
+    3906,  3121,  2501,  1991,  1586,  1277,  1024,  820,   655,   526,   423,  335,  272,  215,
+    172,   137,   110,   87,    70,    56,    45,    36,    29,    23,    18,   15,
+};
+
+u64 cgroup_cpu_shares_from_weight(u64 weight) {
+    return (weight * MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT +
+            MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT / 2) /
+           MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT;
+}
+
+void refresh_task_weight_locked(sched::Task& task) {
+    u64 effective = task.base_weight ? task.base_weight : sched::MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    bool idle = false;
+    for (const auto* cursor = task.cgroup; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        if (cursor->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            idle = true;
+        }
+        const auto shares = cursor->cpu_shares.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (shares == MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT) {
+            continue;
+        }
+        const auto scaled = (effective * shares + MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT / 2) /
+                            MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT;
+        effective = scaled > sched::MINIOS_SCHED_TASK_MAX_WEIGHT ? sched::MINIOS_SCHED_TASK_MAX_WEIGHT : scaled;
+        if (!effective) {
+            effective = 1;
+        }
+    }
+    task.cgroup_idle.store(idle, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    task.weight.store(effective, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
+void refresh_all_task_weights_callback(sched::Task* task, void*) {
+    if (!task) {
+        return;
+    }
+    refresh_task_weight_locked(*task);
+}
+
+u64 us_to_cpu_ticks(u64 microseconds) {
+    if (microseconds > UINT64_MAX - MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US + 1) {
+        return UINT64_MAX;
+    }
+    return (microseconds + MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US - 1) / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US;
+}
+}  // namespace
+
+u64 cgroup_cpu_weight_value(const Cgroup* group) {
+    if (!group) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT;
+    }
+    const auto shares = group->cpu_shares.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    const auto weight = (shares * MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT +
+                         MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT / 2) /
+                        MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT;
+    if (weight < MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN;
+    }
+    if (weight > MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX;
+    }
+    return weight;
+}
+
+i64 cgroup_cpu_weight_nice_value(const Cgroup* group) {
+    if (!group) {
+        return 0;
+    }
+    const auto shares = group->cpu_shares.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    usize best = 0;
+    u64 best_delta = UINT64_MAX;
+    for (usize i = 0; i < MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_LEVELS; ++i) {
+        const auto value = MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[i];
+        const auto delta = value > shares ? value - shares : shares - value;
+        if (delta >= best_delta) {
+            break;
+        }
+        best_delta = delta;
+        best = i;
+    }
+    return static_cast<i64>(best) - (-MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN);
+}
+
+i64 cgroup_set_cpu_weight(Cgroup* group, u64 weight) {
+    if (weight < MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN || weight > MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE;
+    }
+    if (!group || group == &g_root_cgroup) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    group->cpu_shares.store(cgroup_cpu_shares_from_weight(weight), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    cgroup_refresh_all_task_weights();
+    return 0;
+}
+
+i64 cgroup_set_cpu_weight_nice(Cgroup* group, i64 nice) {
+    if (nice < MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN || nice > MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MAX) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE;
+    }
+    if (!group || group == &g_root_cgroup) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    const auto index = static_cast<usize>(nice - MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN);
+    group->cpu_shares.store(MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[index],
+                            lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    cgroup_refresh_all_task_weights();
+    return 0;
+}
+
+i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle) {
+    if (!group || group == &g_root_cgroup) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (idle < 0 || idle > 1) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    const auto requested = idle == 1;
+    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == requested) {
+        return 0;
+    }
+    group->cpu_idle_request.store(requested, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    group->cpu_shares.store(requested ? MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_IDLE
+                                      : MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT,
+                            lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    cgroup_refresh_all_task_weights();
+    return 0;
+}
+
+void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us) {
+    if (!group) {
+        return;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    group->cpu_quota_us = quota_limited ? quota_us : 0;
+    group->cpu_period_us = period_us;
+    group->cpu_burst_us = burst_us;
+    group->cpu_quota_ticks = quota_limited ? us_to_cpu_ticks(quota_us) : 0;
+    group->cpu_period_ticks = us_to_cpu_ticks(period_us);
+    if (!group->cpu_period_ticks) {
+        group->cpu_period_ticks = 1;
+    }
+    group->cpu_burst_ticks = burst_us ? us_to_cpu_ticks(burst_us) : 0;
+    group->cpu_burst_credits_ticks = 0;
+}
+
+i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us) {
+    if (!group || group == &g_root_cgroup) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    if (burst_us > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_NSEC_PER_USEC) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group->cpu_quota_us && burst_us > group->cpu_quota_us) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group->cpu_quota_us && burst_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group->cpu_quota_us && group->cpu_quota_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US - burst_us) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    group->cpu_burst_us = burst_us;
+    group->cpu_burst_ticks = burst_us ? us_to_cpu_ticks(burst_us) : 0;
+    if (group->cpu_quota_ticks) {
+        if (group->cpu_burst_credits_ticks > group->cpu_burst_ticks) {
+            group->cpu_burst_credits_ticks = group->cpu_burst_ticks;
+        }
+    } else {
+        group->cpu_burst_credits_ticks = 0;
+    }
+    return 0;
+}
+
+void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent) {
+    if (!group) {
+        return;
+    }
+    sync::IrqLockGuard guard(group->lock);
+    if (minimum) {
+        group->cpu_uclamp_min_percent = percent;
+    } else {
+        group->cpu_uclamp_max_percent = percent;
+    }
+}
+
+void cgroup_refresh_task_weight(sched::Task& task) {
+    refresh_task_weight_locked(task);
+}
+
+void cgroup_refresh_all_task_weights() {
+    sched::for_each_task(refresh_all_task_weights_callback, nullptr);
 }
 
 void cgroup_set_freeze(Cgroup* group, bool frozen) {
@@ -1698,6 +1962,7 @@ void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group, bool
             pids_charge_hierarchy(group);
         }
     }
+    refresh_task_weight_locked(task);
 }
 
 void attach_pid_namespace(sched::Task& task, PidNamespace& pid) {
@@ -2087,6 +2352,7 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         }
         task.cgroup = target == &g_root_cgroup ? nullptr : target;
         task.allocation_group = allocation;
+        refresh_task_weight_locked(task);
         pids_transfer(previous, target);
         destroy_cgroup(previous);
         sched::wake_cgroup_freeze_waiters();
@@ -2094,6 +2360,7 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
     }
     task.cgroup = target == &g_root_cgroup ? nullptr : target;
     task.allocation_group = allocation;
+    refresh_task_weight_locked(task);
     pids_transfer(&g_root_cgroup, target);
     sched::wake_cgroup_freeze_waiters();
 }

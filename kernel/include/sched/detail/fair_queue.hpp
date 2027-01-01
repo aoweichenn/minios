@@ -22,8 +22,8 @@ public:
     [[nodiscard]] u64 load_hint() const;
 
 private:
-    [[nodiscard]] u64 minimum_runtime() const;
-    [[nodiscard]] u64 eligibility_limit(u64 minimum) const;
+    [[nodiscard]] u64 minimum_runtime(bool skip_idle) const;
+    [[nodiscard]] u64 eligibility_limit(u64 minimum, bool skip_idle) const;
     Task* detach(Task* task);
 
     lib::ListHead runnable_;

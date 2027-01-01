@@ -42,6 +42,12 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND = 24,
     MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND = 25,
     MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND = 26,
+    MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND = 27,
+    MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND = 28,
+    MINIOS_FS_CGROUPFS_CPU_IDLE_KIND = 29,
+    MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND = 30,
+    MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND = 31,
+    MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND = 32,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -49,6 +55,9 @@ constexpr usize MINIOS_FS_CGROUPFS_PID_LIMIT = 128;
 constexpr usize MINIOS_FS_CGROUPFS_CPU_TICK_US = 10000;
 constexpr u64 MINIOS_FS_CGROUPFS_BYTES_PER_PAGE = 4096;
 constexpr u64 MINIOS_FS_CGROUPFS_PIDS_MAX_LIMIT = 4'194'305ULL;
+constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR = 100;
+constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_TWO_DIGIT_LIMIT = 10;
+constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT = 10000;
 
 lib::Atomic<u64> g_cgroupfs_next_ino{1};
 
@@ -76,6 +85,8 @@ struct CgroupFileState {
     u64 peak_pages = 0;
     lib::ListHead peak_link{};
 };
+
+constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_CAPACITY_ROUNDING = 5000;
 
 struct CgroupOutput {
     char* data = nullptr;
@@ -172,6 +183,30 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND;
         return true;
     }
+    if (strcmp(name, "cpu.weight") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.weight.nice") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.idle") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.max.burst") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.uclamp.min") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.uclamp.max") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND;
+        return true;
+    }
     if (strcmp(name, "pids.max") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND;
         return true;
@@ -248,7 +283,13 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
             return true;
         }
@@ -268,6 +309,11 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
 
 bool cgroup_kind_root_hidden(CgroupFileKind kind) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND:
@@ -275,7 +321,18 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND: {
             return true;
         }
         default: {
@@ -321,6 +378,24 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND) {
@@ -470,7 +545,9 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 total_ticks = 0;
     u64 periods = 0;
     u64 throttles = 0;
-    proc::container::cgroup_cpu_stats(group, total_ticks, periods, throttles);
+    u64 nr_bursts = 0;
+    u64 burst_ticks = 0;
+    proc::container::cgroup_cpu_stats(group, total_ticks, periods, throttles, nr_bursts, burst_ticks);
     const auto usage_usec = total_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US;
     const auto throttled_usec = throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US;
     out.append_text("usage_usec ");
@@ -483,6 +560,10 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(throttles);
     out.append_text("\nthrottled_usec ");
     out.append_u64(throttled_usec);
+    out.append_text("\nnr_bursts ");
+    out.append_u64(nr_bursts);
+    out.append_text("\nburst_usec ");
+    out.append_u64(burst_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US);
     out.append_text("\n");
 }
 
@@ -638,23 +719,78 @@ void render_memory_swap_peak(proc::Cgroup* group, CgroupOutput& out, const Cgrou
 
 void render_cpu_max(proc::Cgroup* group, CgroupOutput& out) {
     u64 quota = 0;
-    u64 period = 100;
+    u64 period = proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US;
     {
         sync::IrqLockGuard guard(group->lock);
-        quota = group->cpu_quota_ticks;
-        period = group->cpu_period_ticks;
+        quota = group->cpu_quota_us;
+        period = group->cpu_period_us;
     }
     if (!quota) {
-        out.append_text("max 100000\n");
+        out.append_text("max ");
+    } else {
+        out.append_u64(quota);
+        out.append_text(" ");
+    }
+    out.append_u64(period);
+    out.append_text("\n");
+}
+
+void render_cpu_max_burst(proc::Cgroup* group, CgroupOutput& out) {
+    u64 burst = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        burst = group->cpu_burst_us;
+    }
+    out.append_u64(burst);
+    out.append_text("\n");
+}
+
+void render_cpu_weight(proc::Cgroup* group, CgroupOutput& out) {
+    out.append_u64(proc::container::cgroup_cpu_weight_value(group));
+    out.append_text("\n");
+}
+
+void render_cpu_weight_nice(proc::Cgroup* group, CgroupOutput& out) {
+    const auto nice = proc::container::cgroup_cpu_weight_nice_value(group);
+    if (nice < 0) {
+        out.append_char('-');
+        out.append_u64(static_cast<u64>(-nice));
+    } else {
+        out.append_u64(static_cast<u64>(nice));
+    }
+    out.append_text("\n");
+}
+
+void render_cpu_idle(proc::Cgroup* group, CgroupOutput& out) {
+    const auto idle = group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    out.append_text(idle ? "1\n" : "0\n");
+}
+
+void append_cpu_uclamp_percent(CgroupOutput& out, u64 percent) {
+    const auto capacity = (percent * proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_CAPACITY_SCALE +
+                           MINIOS_FS_CGROUPFS_CPU_UCLAMP_CAPACITY_ROUNDING) /
+                          proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE;
+    if (capacity >= proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_CAPACITY_SCALE) {
+        out.append_text("max\n");
         return;
     }
-    if (!period) {
-        period = 100;
+    out.append_u64(percent / MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR);
+    out.append_char('.');
+    const auto remainder = percent % MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR;
+    if (remainder < MINIOS_FS_CGROUPFS_CPU_UCLAMP_TWO_DIGIT_LIMIT) {
+        out.append_char('0');
     }
-    out.append_u64(quota * MINIOS_FS_CGROUPFS_CPU_TICK_US);
-    out.append_text(" ");
-    out.append_u64(period * MINIOS_FS_CGROUPFS_CPU_TICK_US);
+    out.append_u64(remainder);
     out.append_text("\n");
+}
+
+void render_cpu_uclamp(proc::Cgroup* group, CgroupOutput& out, bool minimum) {
+    u64 percent = 0;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        percent = minimum ? group->cpu_uclamp_min_percent : group->cpu_uclamp_max_percent;
+    }
+    append_cpu_uclamp_percent(out, percent);
 }
 
 void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
@@ -761,6 +897,30 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND: {
             render_cpu_stat_local(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND: {
+            render_cpu_weight(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND: {
+            render_cpu_weight_nice(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND: {
+            render_cpu_idle(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND: {
+            render_cpu_max_burst(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND: {
+            render_cpu_uclamp(group, out, true);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND: {
+            render_cpu_uclamp(group, out, false);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND: {
@@ -1061,6 +1221,12 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cpu.max",
                                  "cpu.stat",
                                  "cpu.stat.local",
+                                 "cpu.weight",
+                                 "cpu.weight.nice",
+                                 "cpu.idle",
+                                 "cpu.max.burst",
+                                 "cpu.uclamp.min",
+                                 "cpu.uclamp.max",
                                  "cgroup.type",
                                  "cgroup.events",
                                  "pids.max",
@@ -1451,48 +1617,137 @@ bool parse_cgroup_control_int(const char* text, usize length, i64& value) {
     return true;
 }
 
-bool parse_cpu_max(const char* text, usize length, u64& quota_ticks, u64& period_ticks) {
+bool is_cpu_digit(char value) {
+    return value >= '0' && value <= '9';
+}
+
+bool parse_cpu_u64_full(const char* text, usize length, u64& value) {
+    usize position = 0;
+    if (!parse_cgroup_u64(text, length, position, value)) {
+        return false;
+    }
+    skip_cgroup_space(text, length, position);
+    return position == length;
+}
+
+bool parse_cpu_max_update(const char* text, usize length, u64& quota_us, u64& period_us, bool& quota_limited) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
         return false;
     }
     if (length - position >= 3 && strncmp(text + position, "max", 3) == 0) {
         position += 3;
-        u64 period = 100000;
-        if (skip_cgroup_space(text, length, position)) {
-            if (!parse_cgroup_u64(text, length, position, period) || !period) {
-                return false;
-            }
+        if (position < length && !is_cgroup_space(text[position])) {
+            return false;
         }
+        quota_limited = false;
+        quota_us = 0;
+    } else {
+        u64 quota = 0;
+        if (!parse_cgroup_u64(text, length, position, quota)) {
+            return false;
+        }
+        if (quota < proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_QUOTA_MIN_US ||
+            quota > proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US) {
+            return false;
+        }
+        quota_limited = true;
+        quota_us = quota;
+    }
+    if (skip_cgroup_space(text, length, position) && is_cpu_digit(text[position])) {
+        u64 period = 0;
+        if (!parse_cgroup_u64(text, length, position, period)) {
+            return false;
+        }
+        if (period < proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MIN_US ||
+            period > proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MAX_US) {
+            return false;
+        }
+        period_us = period;
+    }
+    return true;
+}
+
+bool parse_cpu_uclamp(const char* text, usize length, u64& percent, bool& range_error) {
+    range_error = false;
+    usize position = 0;
+    if (!skip_cgroup_space(text, length, position)) {
+        return false;
+    }
+    if (length - position >= 3 && strncmp(text + position, "max", 3) == 0) {
+        position += 3;
         skip_cgroup_space(text, length, position);
         if (position != length) {
             return false;
         }
-        quota_ticks = 0;
-        period_ticks = (period + MINIOS_FS_CGROUPFS_CPU_TICK_US - 1) / MINIOS_FS_CGROUPFS_CPU_TICK_US;
-        return period_ticks != 0;
+        percent = MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT;
+        return true;
     }
-    u64 quota = 0;
-    u64 period = 0;
-    if (!parse_cgroup_u64(text, length, position, quota)) {
+    if (text[position] == '-') {
+        ++position;
+        if (position >= length) {
+            return false;
+        }
+        if (!is_cpu_digit(text[position])) {
+            return false;
+        }
+        range_error = true;
         return false;
     }
-    if (!parse_cgroup_u64(text, length, position, period)) {
+    if (!is_cpu_digit(text[position])) {
         return false;
     }
-    if (!quota) {
-        return false;
+    u64 whole = 0;
+    u64 divisor = 10;
+    while (position < length && is_cpu_digit(text[position])) {
+        const auto digit = static_cast<u64>(text[position] - '0');
+        if (whole > (UINT64_MAX - digit) / divisor) {
+            range_error = true;
+            return false;
+        }
+        whole = whole * divisor + digit;
+        ++position;
     }
-    if (!period) {
-        return false;
+    u64 fraction = 0;
+    u64 fraction_digits = 0;
+    bool round_up = false;
+    if (position < length && text[position] == '.') {
+        ++position;
+        while (position < length && is_cpu_digit(text[position])) {
+            const auto digit = static_cast<u64>(text[position] - '0');
+            if (fraction_digits < 2) {
+                fraction = fraction * 10 + digit;
+            } else if (fraction_digits == 2) {
+                round_up = digit >= 5;
+            }
+            ++fraction_digits;
+            ++position;
+        }
+        if (!fraction_digits) {
+            return false;
+        }
+        if (fraction_digits == 1) {
+            fraction *= 10;
+        }
+        if (round_up) {
+            ++fraction;
+        }
     }
     skip_cgroup_space(text, length, position);
     if (position != length) {
         return false;
     }
-    quota_ticks = (quota + MINIOS_FS_CGROUPFS_CPU_TICK_US - 1) / MINIOS_FS_CGROUPFS_CPU_TICK_US;
-    period_ticks = (period + MINIOS_FS_CGROUPFS_CPU_TICK_US - 1) / MINIOS_FS_CGROUPFS_CPU_TICK_US;
-    return quota_ticks != 0 && period_ticks != 0;
+    if (whole > MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT / MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR) {
+        range_error = true;
+        return false;
+    }
+    const auto scaled = whole * MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR + fraction;
+    if (scaled > MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT) {
+        range_error = true;
+        return false;
+    }
+    percent = scaled;
+    return true;
 }
 
 bool reset_peak_file(proc::Cgroup* group, CgroupFileKind kind, CgroupFileState* state) {
@@ -1615,14 +1870,73 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->memory_max_pages = pages;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
-        u64 quota_ticks = 0;
-        u64 period_ticks = 0;
-        if (!parse_cpu_max(text, length, quota_ticks, period_ticks)) {
+        u64 quota_us = 0;
+        u64 period_us = 0;
+        u64 burst_us = 0;
+        {
+            sync::IrqLockGuard guard(data->group->lock);
+            quota_us = data->group->cpu_quota_us;
+            period_us = data->group->cpu_period_us;
+            burst_us = data->group->cpu_burst_us;
+        }
+        bool quota_limited = quota_us != 0;
+        if (!parse_cpu_max_update(text, length, quota_us, period_us, quota_limited)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        sync::IrqLockGuard guard(data->group->lock);
-        data->group->cpu_quota_ticks = quota_ticks;
-        data->group->cpu_period_ticks = period_ticks;
+        if (quota_limited) {
+            if (burst_us > quota_us) {
+                return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+            }
+            if (quota_us > proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US - burst_us) {
+                return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+            }
+        }
+        proc::container::cgroup_set_cpu_limits(data->group, quota_limited, quota_us, period_us, burst_us);
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND) {
+        u64 weight = 0;
+        if (!parse_cpu_u64_full(text, length, weight)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto changed = proc::container::cgroup_set_cpu_weight(data->group, weight);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND) {
+        i64 nice = 0;
+        if (!parse_cgroup_control_int(text, length, nice)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto changed = proc::container::cgroup_set_cpu_weight_nice(data->group, nice);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND) {
+        i64 idle = 0;
+        if (!parse_cgroup_control_int(text, length, idle)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto changed = proc::container::cgroup_set_cpu_idle(data->group, idle);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND) {
+        u64 burst_us = 0;
+        if (!parse_cpu_u64_full(text, length, burst_us)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto changed = proc::container::cgroup_set_cpu_burst(data->group, burst_us);
+        if (changed < 0) {
+            return static_cast<isize>(changed);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND ||
+               data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND) {
+        u64 percent = 0;
+        bool range_error = false;
+        if (!parse_cpu_uclamp(text, length, percent, range_error)) {
+            return static_cast<isize>(range_error ? MINIOS_FS_ERROR_RANGE_CODE : MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto minimum = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND;
+        proc::container::cgroup_set_cpu_uclamp(data->group, minimum, percent);
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND) {
         bool limited = false;
         u64 limit = 0;

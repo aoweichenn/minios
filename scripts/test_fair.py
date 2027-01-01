@@ -43,5 +43,20 @@ int main() {
     queue.enqueue(&future);
     assert(future.vdeadline == UINT64_MAX);
     assert(queue.pick_next() == &future);
+
+    detail::FairQueue idle_queue;
+    idle_queue.init();
+    Task idle{};
+    Task normal{};
+    normal.vruntime = 200;
+    idle.vruntime = 0;
+    idle.cgroup_idle.store(true);
+    idle_queue.enqueue(&idle);
+    idle_queue.enqueue(&normal);
+    assert(idle_queue.pick_next() == &normal);
+    idle_queue.enqueue(&normal);
+    assert(idle_queue.pick_next() == &normal);
+    assert(idle_queue.pick_next() == &idle);
+    assert(idle_queue.load_hint() == 0);
 }
 """, "kernel/src/sched/fair_queue.cpp")

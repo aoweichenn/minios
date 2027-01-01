@@ -35,6 +35,7 @@ namespace sched {
 
 constexpr i32 MINIOS_SCHED_GROUP_RUNNING_STATUS = INT32_MIN;
 constexpr u64 MINIOS_SCHED_TASK_NICE0_WEIGHT = 1024ULL;
+constexpr u64 MINIOS_SCHED_TASK_MAX_WEIGHT = 1ULL << 32;
 constexpr u64 MINIOS_SCHED_TASK_SLICE_TICKS = 2ULL;  // 2 ticks = 20 ms
 constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB kernel stack per task
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
@@ -99,6 +100,7 @@ struct Task {
     // EEVDF / CFS scheduling attributes
     u64 base_weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
     lib::Atomic<u64> weight{MINIOS_SCHED_TASK_NICE0_WEIGHT};
+    lib::Atomic<bool> cgroup_idle{false};
     // Protected by PiMutex's donation lock. A task can wait on just one mutex.
     sync::PiMutex* held_pi = nullptr;
     sync::PiMutex* waiting_pi = nullptr;

@@ -39,10 +39,13 @@ Task* FairQueue::steal_tail() {
     return this->detach(lib::container_of(this->runnable_.prev, &Task::rq_link));
 }
 
-u64 FairQueue::minimum_runtime() const {
+u64 FairQueue::minimum_runtime(bool skip_idle) const {
     auto minimum = u64{UINT64_MAX};
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         const auto* task = lib::container_of(node, &Task::rq_link);
+        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            continue;
+        }
         if (task->vruntime < minimum) {
             minimum = task->vruntime;
         }
@@ -50,12 +53,15 @@ u64 FairQueue::minimum_runtime() const {
     return minimum;
 }
 
-u64 FairQueue::eligibility_limit(u64 minimum) const {
+u64 FairQueue::eligibility_limit(u64 minimum, bool skip_idle) const {
     // 先减去最小值再加权，避免直接累加长时间运行后的绝对虚拟时间。
     u64 sum = 0;
     u64 weights = 0;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         const auto* task = lib::container_of(node, &Task::rq_link);
+        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            continue;
+        }
         const auto effective = task->weight.load();
         const auto weight = effective ? effective : MINIOS_SCHED_TASK_NICE0_WEIGHT;
         // 数据超出累加器时只调度最小 vruntime，避免回绕改变候选集合。
@@ -84,14 +90,26 @@ Task* FairQueue::pick_next() {
         this->min_vruntime_ = only->vruntime;
         return this->detach(only);
     }
-    const auto minimum = this->minimum_runtime();
+    bool has_normal = false;
+    for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
+        const auto* task = lib::container_of(node, &Task::rq_link);
+        if (!task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            has_normal = true;
+            break;
+        }
+    }
+    const auto skip_idle = has_normal;
+    const auto minimum = this->minimum_runtime(skip_idle);
     if (minimum > this->min_vruntime_) {
         this->min_vruntime_ = minimum;
     }
-    const auto limit = this->eligibility_limit(minimum);
+    const auto limit = this->eligibility_limit(minimum, skip_idle);
     Task* best = nullptr;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         auto* task = lib::container_of(node, &Task::rq_link);
+        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            continue;
+        }
         if (task->vruntime > limit) {
             continue;
         }

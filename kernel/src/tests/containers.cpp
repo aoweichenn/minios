@@ -205,6 +205,41 @@ void check_containers() {
     const auto throttled = !group.account_cpu(UINT64_MAX);
     KASSERT(allowed && throttled, "CPU 用量回绕");
 
+    Cgroup burst{};
+    burst.cpu_quota_ticks = 4;
+    burst.cpu_period_ticks = 10;
+    burst.cpu_burst_ticks = 2;
+    KASSERT(!burst.charge_tick(1), "burst 首周期未计费");
+    KASSERT(!burst.charge_tick(10), "burst 周期重置未累计额度");
+    KASSERT(!burst.charge_tick(11), "burst 基础额度提前限流");
+    KASSERT(!burst.charge_tick(12), "burst 基础额度提前限流");
+    KASSERT(!burst.charge_tick(13), "burst 基础额度提前限流");
+    KASSERT(!burst.charge_tick(14), "burst 额外额度未生效");
+    const auto burst_delay = burst.charge_tick(15);
+    KASSERT(burst_delay == 5, "burst 限流延迟错误");
+    KASSERT(burst.cpu_nr_bursts == 1, "burst 周期计数错误");
+    KASSERT(burst.cpu_burst_ticks_used == 2, "burst 用量统计错误");
+
+    Cgroup cpu_ctl{};
+    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 0) == -34, "cpu.weight 下界未拒绝");
+    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 500) == 0, "cpu.weight 写入失败");
+    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 500, "cpu.weight 回读错误");
+    KASSERT(cgroup_cpu_weight_nice_value(&cpu_ctl) == -7, "cpu.weight nice 映射错误");
+    KASSERT(cgroup_set_cpu_weight_nice(&cpu_ctl, -20) == 0, "cpu.weight.nice 写入失败");
+    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 8668, "cpu.weight.nice 映射错误");
+    KASSERT(cgroup_set_cpu_idle(&cpu_ctl, 1) == 0, "cpu.idle 写入失败");
+    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 1, "cpu.idle 权重显示错误");
+    KASSERT(cgroup_cpu_weight_nice_value(&cpu_ctl) == 19, "cpu.idle nice 显示错误");
+    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 50) == -22, "idle 组仍接受权重写入");
+    KASSERT(cgroup_set_cpu_idle(&cpu_ctl, 0) == 0, "退出 idle 失败");
+    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 100, "退出 idle 未恢复默认权重");
+    cgroup_set_cpu_limits(&cpu_ctl, true, 50000, 100000, 0);
+    KASSERT(cgroup_set_cpu_burst(&cpu_ctl, 50001) == -22, "burst 超过配额未拒绝");
+    KASSERT(cgroup_set_cpu_burst(&cpu_ctl, 50000) == 0, "burst 写入失败");
+    KASSERT(cpu_ctl.cpu_burst_us == 50000, "burst 回读错误");
+    cgroup_set_cpu_uclamp(&cpu_ctl, true, 1234);
+    KASSERT(cpu_ctl.cpu_uclamp_min_percent == 1234, "uclamp 写入失败");
+
     bool ok = run_container_demo("ct-init", /*mem_limit_pages=*/16,
                                  /*cpu_quota_ticks=*/20, /*verbose=*/true);
     KASSERT(group_count() == 1, "容器退出后应仅保留根组");

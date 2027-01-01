@@ -56,6 +56,23 @@ constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED = MINIOS_PROC_CONTA
                                                                MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
                                                                MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN = 1;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT = 100;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX = 10000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT = 1024;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_IDLE = 3;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US = 100000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MIN_US = 1000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MAX_US = 1000000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_QUOTA_MIN_US = 1000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US = (1ULL << 44) - 1;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US = 10000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_NSEC_PER_USEC = 1000;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN = -20;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MAX = 19;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_LEVELS = 40;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE = 10000;
+constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_CAPACITY_SCALE = 1024;
 
 // PID Namespace (analogous to Linux kernel/pid_namespace.c)
 struct PidNamespace {
@@ -140,11 +157,22 @@ struct Cgroup {
     u64 memory_swap_fail_events = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
     u64 cpu_period_ticks = 100;
+    u64 cpu_quota_us = 0;  // 0 = max
+    u64 cpu_period_us = MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US;
+    u64 cpu_burst_us = 0;
+    u64 cpu_burst_ticks = 0;
+    u64 cpu_burst_credits_ticks = 0;
     u64 period_start = 0;
     u64 cpu_used_ticks = 0;
     u64 cpu_total_ticks = 0;
     u64 cpu_periods = 0;
     u64 cpu_throttles = 0;
+    u64 cpu_nr_bursts = 0;
+    u64 cpu_burst_ticks_used = 0;
+    lib::Atomic<u64> cpu_shares{MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT};
+    lib::Atomic<bool> cpu_idle_request{false};
+    u64 cpu_uclamp_min_percent = 0;
+    u64 cpu_uclamp_max_percent = MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE;
     bool pids_max_set = false;
     u64 pids_max = 0;
     u64 pids_current = 0;
@@ -246,8 +274,20 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
 usize cgroup_descendant_count(Cgroup* group);
-// 汇总 group 及其全部后代的 CPU 累计 ticks、周期数与限流次数；任意组件溢出时饱和到 UINT64_MAX。
-void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles);
+// 汇总 group 及其全部后代的 CPU 累计 ticks、周期数、限流与 burst 统计；任意组件溢出时饱和到 UINT64_MAX。
+void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks);
+// 设置组调度控制项；weight 对应 cpu.weight，shares 直接保持 Linux nice 表权重。
+[[nodiscard]] u64 cgroup_cpu_weight_value(const Cgroup* group);
+[[nodiscard]] i64 cgroup_cpu_weight_nice_value(const Cgroup* group);
+[[nodiscard]] i64 cgroup_set_cpu_weight(Cgroup* group, u64 weight);
+[[nodiscard]] i64 cgroup_set_cpu_weight_nice(Cgroup* group, i64 nice);
+[[nodiscard]] i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle);
+void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us);
+[[nodiscard]] i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us);
+void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent);
+// 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
+void cgroup_refresh_task_weight(sched::Task& task);
+void cgroup_refresh_all_task_weights();
 void cgroup_set_freeze(Cgroup* group, bool frozen);
 void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);

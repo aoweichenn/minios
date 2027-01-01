@@ -142,6 +142,9 @@ static_assert(sizeof(IpcNamespace) <= MINIOS_PROC_IPC_NAMESPACE_MAX_BYTES);
 
 namespace ipc {
 
+// Whole CLOCK_REALTIME seconds for System V metadata; IRQ safe, O(1),
+// no allocation. Relative waits use monotonic deadlines instead.
+[[nodiscard]] u64 realtime_seconds();
 void init();
 IpcNamespace* root();
 IpcNamespace* clone(IpcNamespace* source, userns::UserNamespace* owner);

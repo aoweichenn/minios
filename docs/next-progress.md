@@ -10,6 +10,10 @@
 
 `scripts/test_crypto.py` 增加 RFC 第 3、6、9 组已知答案以及非法长度和计数器上界。内核 IPv6 转发自检覆盖 MTU、非整块负载、IV 认证、重放、按相同 SPI 和序号重新装入后的 IV 唯一性及序号耗尽。`ipv6` 的 MiniOS 分支覆盖两种管理套接字的配置和读回，以及 PF_KEY 能力表。ABI 保持 43 项，待统一验证。
 
+### IPC 状态时间与相对等待
+
+三类 System V 对象的创建、修改、消息收发、信号量操作和共享内存附加或解除均记录 `CLOCK_REALTIME` 的整秒值。`userns` 利用已有的 timerfd 校时场景，在时钟前移 60 秒后核对三类对象的初始零值和八个时间字段，然后沿原路径恢复时间。`semtimedop` 的相对等待使用单调节拍，增加不足一节拍及极大秒数的编译期边界用例。ABI 保持 43 项，待统一验证。
+
 ### 共享内存锁定额度
 
 对照 Linux 6.12 的 `shmctl_do_lock`、`user_shm_lock` 和 `do_prlimit`，`SHM_LOCK` 允许属主或创建者按 `RLIMIT_MEMLOCK` 锁定整段，按调用者实际 UID 及用户命名空间祖先累计。解锁和最终销毁归还原账户额度。`prlimit64` 和 `/proc/<pid>/limits` 显示进程的软硬限制。

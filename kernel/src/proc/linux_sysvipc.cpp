@@ -60,7 +60,7 @@ constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK = 0777;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION = 4;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION = 2;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_EXEC_PERMISSION = 1;
-constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ = 100;
+constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
 constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_NS_PER_SECOND = 1000000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK =
     MINIOS_PROC_LINUX_SYSVIPC_NS_PER_SECOND / MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ;
@@ -177,10 +177,6 @@ struct SemPlan {
 
 SemUndoRecord g_sem_undo[MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT]{};
 sync::IrqSpinLock g_sem_undo_lock;
-
-u64 ipc_seconds() {
-    return arch::timer::ticks() / MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ;
-}
 
 bool ipc_allowed_set(const IpcNamespace& ns, const IpcSemSet& set, const sched::Process& process, u32 need) {
     return ipc_access_allowed(process, ns.user_ns, {set.uid, set.cuid, set.gid, set.cgid, set.mode}, need);
@@ -328,7 +324,7 @@ IpcSemSet* create_sem_set_locked(IpcNamespace& ns, i32 key, u32 count, u32 mode,
     set->cuid = process.euid;
     set->cgid = process.egid;
     set->mode = mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
-    set->ctime = ipc_seconds();
+    set->ctime = ipc::realtime_seconds();
     set->nsems = count;
     return set;
 }
@@ -570,6 +566,23 @@ void sleep_sem_until(IpcNamespace& ns, u64 deadline, Pred pred) {
     }
 }
 
+constexpr u64 semop_deadline_ticks(u64 now, u64 seconds, u64 nanoseconds) {
+    constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_LAST_DEADLINE = UINT64_MAX - 1;
+    const auto fraction =
+        (nanoseconds + MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK - 1) / MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK;
+    if (now >= MINIOS_PROC_LINUX_SYSVIPC_LAST_DEADLINE - fraction) {
+        return MINIOS_PROC_LINUX_SYSVIPC_LAST_DEADLINE;
+    }
+    const auto remaining = MINIOS_PROC_LINUX_SYSVIPC_LAST_DEADLINE - now - fraction;
+    if (seconds > remaining / MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ) {
+        return MINIOS_PROC_LINUX_SYSVIPC_LAST_DEADLINE;
+    }
+    return now + seconds * MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ + fraction;
+}
+static_assert(semop_deadline_ticks(0, 0, 1) == 1);
+static_assert(semop_deadline_ticks(1, INT64_MAX, 1) == UINT64_MAX - 1);
+static_assert(semop_deadline_ticks(UINT64_MAX - 1, 0, 1) == UINT64_MAX - 1);
+
 i64 semop_timeout_deadline(vaddr_t timeout_address, u64& deadline) {
     deadline = UINT64_MAX;
     if (!timeout_address) {
@@ -585,15 +598,8 @@ i64 semop_timeout_deadline(vaddr_t timeout_address, u64& deadline) {
     if (static_cast<u64>(timeout.nanoseconds) >= MINIOS_PROC_LINUX_SYSVIPC_NS_PER_SECOND) {
         return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
     }
-    const auto seconds_ticks = static_cast<u64>(timeout.seconds) * MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ;
-    const auto nanos_ticks = (static_cast<u64>(timeout.nanoseconds) + MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK - 1) /
-                             MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK;
-    const auto delay = seconds_ticks + nanos_ticks;
-    const auto now = arch::timer::ticks();
-    deadline = delay > UINT64_MAX - now ? UINT64_MAX : now + delay;
-    if (deadline == UINT64_MAX) {
-        deadline = UINT64_MAX - 1;
-    }
+    deadline = semop_deadline_ticks(arch::timer::ticks(), static_cast<u64>(timeout.seconds),
+                                    static_cast<u64>(timeout.nanoseconds));
     return 0;
 }
 
@@ -647,7 +653,7 @@ bool apply_next_undo_set(sched::SemUndoContext& owner) {
             }
         }
         if (set && removed) {
-            set->otime = ipc_seconds();
+            set->otime = ipc::realtime_seconds();
             ns->waiters.wake_all();
         }
     }
@@ -758,7 +764,7 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
                         set->last_pid[member].assign(task.group_leader());
                     }
                 }
-                set->otime = ipc_seconds();
+                set->otime = ipc::realtime_seconds();
                 ns->waiters.wake_all();
                 return 0;
             }
@@ -927,7 +933,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
             return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
         }
         set->mode = requested.sem_perm.mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
-        set->ctime = ipc_seconds();
+        set->ctime = ipc::realtime_seconds();
         ns->waiters.wake_all();
         return 0;
     }
@@ -1052,7 +1058,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         drop_sem_undo_for_set(ns, set->id, member);
         set->values[member] = static_cast<i32>(argument);
         set->last_pid[member].assign(task.group_leader());
-        set->ctime = ipc_seconds();
+        set->ctime = ipc::realtime_seconds();
         ns->waiters.wake_all();
         return 0;
     }
@@ -1094,7 +1100,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
             set->values[i] = static_cast<i32>(requested[i]);
             set->last_pid[i].assign(task.group_leader());
         }
-        set->ctime = ipc_seconds();
+        set->ctime = ipc::realtime_seconds();
         ns->waiters.wake_all();
         return 0;
     }
@@ -1162,7 +1168,7 @@ i64 ipc_shmget(sched::Task& task, i32 key, usize size, i32 flags) {
                 slot->mode = mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
                 slot->size = size;
                 slot->mapping_bytes = aligned;
-                slot->ctime = ipc_seconds();
+                slot->ctime = ipc::realtime_seconds();
                 slot->cpid.assign(task.group_leader());
                 slot->file = file;
                 slot->owner = ns;
@@ -1382,7 +1388,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
         }
         segment->mode = requested.shm_perm.mode & MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK;
-        segment->ctime = ipc_seconds();
+        segment->ctime = ipc::realtime_seconds();
         return 0;
     }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_RMID_COMMAND) {

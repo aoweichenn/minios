@@ -1,8 +1,8 @@
-#include <arch/timer.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <proc/container.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/sched.hpp>
@@ -138,7 +138,7 @@ void IpcShmSegment::open_mapping() {
     ipc::get(ns);
     sync::IrqLockGuard guard(ns->lock);
     ++this->attachments;
-    this->atime = arch::timer::ticks() / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    this->atime = ipc::realtime_seconds();
     this->lpid.assign(sched::current()->group_leader());
 }
 
@@ -150,7 +150,7 @@ void IpcShmSegment::close_mapping(bool record_detach) {
         KASSERT(this->attachments, "shared memory attachment underflow");
         --this->attachments;
         if (record_detach) {
-            this->dtime = arch::timer::ticks() / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+            this->dtime = ipc::realtime_seconds();
             this->lpid.assign(sched::current()->group_leader());
         }
         retired = this->retire_locked();
@@ -169,6 +169,10 @@ namespace {
 lib::Atomic<u64> g_next_ipc_namespace_id{MINIOS_PROC_IPC_NAMESPACE_FIRST_ID};
 IpcNamespace g_root_ipc_ns{};
 }  // namespace
+
+u64 realtime_seconds() {
+    return container::realtime_clock_ns() / MINIOS_PROC_CONTAINER_TIME_NSEC_PER_SECOND;
+}
 
 void init() {
     strncpy(g_root_ipc_ns.name, "root", sizeof(g_root_ipc_ns.name) - 1);

@@ -75,6 +75,10 @@ make -s -j6 test-linux
 
 `XFRMA_ALG_CRYPT` 使用 `rfc3686(ctr(aes))`；PF_KEY 使用 `SADB_X_EALG_AESCTR`（13），`SADB_REGISTER` 报告 8 字节 IV。两种接口的密钥长度含 32 位盐，只接受 160、224、288 位。MiniOS 的 `/proc/net/xfrm_state` 在 `add esp` 行末加 `ctr`，加密密钥字段末尾附盐，可与 `esn`、`sha384`、`sha512` 组合。未指定时沿用 CBC。两种模式均须配置 HMAC。
 
+### System V IPC 时间字段（待验证）
+
+`msgctl`、`semctl`、`shmctl` 和 `/proc/sysvipc` 使用相同的实时时钟秒数。尚未收发、操作或附加时，相应字段保持零。`clock_settime` 影响之后记录的时间，不改变 `semtimedop` 的相对等待期限。
+
 ### `RLIMIT_MEMLOCK` 与段锁定权限（待验证）
 
 `prlimit64` 支持当前进程的 `RLIMIT_MEMLOCK`。软限制大于硬限制返回 `EINVAL`，提高硬限制需要初始用户命名空间中的 `CAP_SYS_RESOURCE`。`/proc/<pid>/limits` 的 `Max locked memory` 按字节显示，未设限时显示 `unlimited`。

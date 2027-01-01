@@ -31,6 +31,7 @@
 #include <sys/xattr.h>
 
 #include <linux-lab/fs.hpp>
+#include <linux-lab/sysvipc.hpp>
 
 extern "C" long lab_riscv_clone3(const void* args, uint64_t size);
 asm(R"(
@@ -32820,6 +32821,11 @@ int32_t lab_timerfd_cancel_check() {
         errno = 0;
         if (read(plain_fd, &ticks, sizeof(ticks)) != -1 || errno != EAGAIN) {
             result = 11;
+            break;
+        }
+        if (!sysvipc_tests::realtime_status(shifted.tv_sec)) {
+            constexpr auto MINIOS_LAB_FS_TIMER_IPC_CLOCK_ERROR = 13;
+            result = MINIOS_LAB_FS_TIMER_IPC_CLOCK_ERROR;
             break;
         }
     } while (false);

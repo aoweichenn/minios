@@ -1,4 +1,3 @@
-#include <arch/timer.hpp>
 #include <lib/new.hpp>
 #include <lib/string.hpp>
 #include <proc/detail/linux_ipc.hpp>
@@ -43,7 +42,6 @@ constexpr u16 MINIOS_PROC_LINUX_IPC_MSG_SEG = 0xFFFF;
 constexpr u32 MINIOS_PROC_LINUX_IPC_MODE_MASK = 0777;
 constexpr u32 MINIOS_PROC_LINUX_IPC_READ_PERMISSION = 4;
 constexpr u32 MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION = 2;
-constexpr u64 MINIOS_PROC_LINUX_IPC_TIMER_HZ = 100;
 constexpr usize MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES = sizeof(i64);
 
 struct LinuxMsgQueueDs {
@@ -72,10 +70,6 @@ struct LinuxMsgInfo {
     u16 msgseg_pad = 0;
 };
 static_assert(sizeof(LinuxMsgInfo) == 32);
-
-u64 ipc_seconds() {
-    return arch::timer::ticks() / MINIOS_PROC_LINUX_IPC_TIMER_HZ;
-}
 
 IpcMessageQueue* queue_at_locked(IpcNamespace& ns, usize index) {
     if (index >= MINIOS_PROC_IPC_MSG_QUEUE_LIMIT) {
@@ -186,7 +180,7 @@ IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const 
         queue.cuid = process.euid;
         queue.cgid = process.egid;
         queue.mode = mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
-        queue.ctime = static_cast<i64>(ipc_seconds());
+        queue.ctime = ipc::realtime_seconds();
         queue.qbytes = MINIOS_PROC_IPC_MSG_QUEUE_BYTES;
         return &queue;
     }
@@ -240,7 +234,7 @@ void consume_message_locked(IpcMessageQueue& queue, usize index, const sched::Ta
     }
     --queue.count;
     queue.messages[queue.count] = {};
-    queue.rtime = ipc_seconds();
+    queue.rtime = ipc::realtime_seconds();
     queue.lrpid.assign(receiver);
 }
 
@@ -415,7 +409,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
             if (queue_has_space(*queue, size)) {
                 queue->messages[queue->count++] = pending;
                 queue->cbytes += size;
-                queue->stime = ipc_seconds();
+                queue->stime = ipc::realtime_seconds();
                 queue->lspid.assign(task.group_leader());
                 ns->waiters.wake_all();
                 return 0;
@@ -618,7 +612,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         }
         queue->mode = requested.msg_perm.mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
         queue->qbytes = requested.msg_qbytes;
-        queue->ctime = static_cast<i64>(ipc_seconds());
+        queue->ctime = ipc::realtime_seconds();
         ns->waiters.wake_all();
         return 0;
     }

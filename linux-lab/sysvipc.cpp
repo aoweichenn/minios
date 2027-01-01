@@ -865,18 +865,24 @@ bool shm_mapping_lifetime() {
         return false;
     }
     *base = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
-    enum class Action { kDetach, kUnmap, kExit };
-    constexpr Action MINIOS_LAB_SYSVIPC_LIFETIME_ACTIONS[] = {Action::kDetach, Action::kUnmap, Action::kExit};
+    enum class Action {
+        MINIOS_LAB_SYSVIPC_LIFETIME_DETACH,
+        MINIOS_LAB_SYSVIPC_LIFETIME_UNMAP,
+        MINIOS_LAB_SYSVIPC_LIFETIME_EXIT,
+    };
+    using enum Action;
+    constexpr Action MINIOS_LAB_SYSVIPC_LIFETIME_ACTIONS[] = {
+        MINIOS_LAB_SYSVIPC_LIFETIME_DETACH, MINIOS_LAB_SYSVIPC_LIFETIME_UNMAP, MINIOS_LAB_SYSVIPC_LIFETIME_EXIT};
     for (const auto action : MINIOS_LAB_SYSVIPC_LIFETIME_ACTIONS) {
         const auto child = fork();
         if (!child) {
             if (syscall(SYS_unshare, MINIOS_LAB_SYSVIPC_CLONE_NEWIPC_FLAG) || *base != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
                 _exit(1);
             }
-            if (action == Action::kDetach && shmdt(base)) {
+            if (action == MINIOS_LAB_SYSVIPC_LIFETIME_DETACH && shmdt(base)) {
                 _exit(1);
             }
-            if (action == Action::kUnmap && munmap(base, MINIOS_LAB_SYSVIPC_LIFETIME_PAGE_BYTES)) {
+            if (action == MINIOS_LAB_SYSVIPC_LIFETIME_UNMAP && munmap(base, MINIOS_LAB_SYSVIPC_LIFETIME_PAGE_BYTES)) {
                 _exit(1);
             }
             _exit(0);
@@ -1504,6 +1510,50 @@ int32_t run_tests() {
 }
 
 }  // namespace
+
+bool realtime_status(time_t earliest) {
+    constexpr auto MINIOS_LAB_SYSVIPC_CLOCK_CREATE_MODE = IPC_CREAT | 0600;
+    IpcIdentifiers ids;
+    ids.queue = msgget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_CLOCK_CREATE_MODE);
+    ids.set = semget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_CLOCK_CREATE_MODE);
+    ids.segment = shmget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_CLOCK_CREATE_MODE);
+    IpcStatus status{};
+    if (!status.query(ids)) {
+        return false;
+    }
+    if (status.queue.msg_stime || status.queue.msg_rtime) {
+        return false;
+    }
+    const auto attached = status.segment.shm_atime || status.segment.shm_dtime;
+    if (status.set.sem_otime || attached) {
+        return false;
+    }
+    auto type = INT64_C(1);
+    if (msgsnd(ids.queue, &type, 0, IPC_NOWAIT) || msgrcv(ids.queue, &type, 0, 0, IPC_NOWAIT)) {
+        return false;
+    }
+    sembuf change{0, 1, IPC_NOWAIT};
+    if (semop(ids.set, &change, 1)) {
+        return false;
+    }
+    auto* const address = shmat(ids.segment, nullptr, 0);
+    if (address == MAP_FAILED || shmdt(address)) {
+        return false;
+    }
+    timespec latest{};
+    if (!status.query(ids) || clock_gettime(CLOCK_REALTIME, &latest)) {
+        return false;
+    }
+    const time_t recorded[] = {status.queue.msg_ctime,   status.queue.msg_stime,  status.queue.msg_rtime,
+                               status.set.sem_ctime,     status.set.sem_otime,    status.segment.shm_ctime,
+                               status.segment.shm_atime, status.segment.shm_dtime};
+    for (const auto seconds : recorded) {
+        if (seconds < earliest || seconds > latest.tv_sec) {
+            return false;
+        }
+    }
+    return true;
+}
 
 int32_t run(int32_t argc, char** argv) {
     if (argc != 2) {

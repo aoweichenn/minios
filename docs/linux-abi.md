@@ -287,6 +287,10 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
+### `SIGCHLD` 载荷（待验证）
+
+`SA_SIGINFO` 处理器和 `sigtimedwait` 可读取 `si_code`、`si_pid`、`si_uid`、`si_status`、`si_utime`、`si_stime`。`SA_NOCLDSTOP` 抑制停止和继续通知，不清除可等待事件。显式设置 `SIG_IGN` 时不发送子进程通知。屏蔽默认处置的 `SIGCHLD` 后仍可同步接收；读取信号和消费等待事件相互独立。
+
 ### `waitid`（待验证）
 
 RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进程组）和 `P_PIDFD`。至少选择 `WEXITED`、`WSTOPPED`、`WCONTINUED` 之一，可组合 `WNOWAIT` 和 `WNOHANG`。成功返回 0，`siginfo_t` 提供 `SIGCHLD`、`CLD_*` 原因、可见 PID、调用者用户命名空间中的实际 UID 和未编码状态。第五个参数可接收 `rusage`。`WNOHANG` 无事件时清零事件字段，不写用量；只设置 pidfd 的 `O_NONBLOCK` 时无事件返回 `EAGAIN`。收割后再等返回 `ECHILD`。

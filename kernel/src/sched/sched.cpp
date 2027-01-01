@@ -308,8 +308,8 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         task->ptrace_siginfo_valid = false;
         if (task->reap_ready && task->process) {
             auto& child = *task->process;
-            if (child.parent) {
-                detail::notify_change_locked(*child.parent);
+            if (child.parent && child.parent != &tracer) {
+                detail::notify_parent_locked(child, true);
             }
             const auto automatic = child.parent ? reaper_reaps_automatically(*child.parent) : child.adopted;
             if (automatic) {
@@ -372,19 +372,13 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
         }
     }
     task.reap_ready = true;
-    bool automatic = false;
-    if (p->parent) {
-        detail::notify_parent_locked(*p, true);
-        const auto& action = p->parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
-        automatic = action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER ||
-                    (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG) != 0;
-    }
     if (task.ptrace_tracer) {
-        detail::notify_change_locked(*task.ptrace_tracer);
+        detail::notify_tracer_exit_locked(task);
         return false;
     }
     if (p->parent) {
-        if (!automatic) {
+        detail::notify_parent_locked(*p, true);
+        if (!reaper_reaps_automatically(*p->parent)) {
             return false;
         }
     } else if (!p->adopted) {
@@ -441,7 +435,7 @@ void finish_exit(Task* prev, Task* leader) {
                 prev->ptrace_stop_reported = false;
                 prev->ptrace_zombie_link.init();
                 g_ptrace_zombies.push_back(&prev->ptrace_zombie_link);
-                detail::notify_change_locked(*tracer);
+                detail::notify_tracer_exit_locked(*prev);
             }
         }
         if (traced_zombie) {

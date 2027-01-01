@@ -103,6 +103,9 @@ struct SignalQueue {
 
 struct ThreadSignals {
     lib::Atomic<u64> signal_mask{0};
+    // rt_sigtimedwait can accept blocked signals without changing the
+    // caller's mask or exposing a transient unblocked state to procfs.
+    lib::Atomic<u64> wait_mask{0};
     lib::Atomic<u64> thread_pending{0};
     u32 thread_senders[MINIOS_SCHED_SIGNAL_NUMBER_LIMIT]{};
     SignalQueue thread_queue;

@@ -10994,10 +10994,29 @@ bool waitid_event(const siginfo_t& info, pid_t child, decltype(SIGSTOP) code, de
     return info.si_code == code && info.si_status == status;
 }
 
+bool child_notification(pid_t child, decltype(SIGSTOP) cause, decltype(SIGSTOP) status) {
+    // A Linux continued notification can follow the waitable transition.
+    // The child cannot proceed past the pipe until this notification arrives.
+    constexpr auto MINIOS_LAB_FS_CHILD_SIGNAL_TIMEOUT_SECONDS = 5;
+    const timespec timeout{MINIOS_LAB_FS_CHILD_SIGNAL_TIMEOUT_SECONDS, 0};
+    sigset_t signals{};
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    siginfo_t info{};
+    if (sigtimedwait(&signals, &info, &timeout) != SIGCHLD || !waitid_event(info, child, cause, status)) {
+        return false;
+    }
+    const timespec immediate{};
+    return sigtimedwait(&signals, &info, &immediate) == -1 && errno == EAGAIN;
+}
+
 bool waitid_stops(pid_t child, decltype(STDIN_FILENO) fd) {
     siginfo_t info{};
     if (syscall(SYS_waitid, P_PID, child, &info, WSTOPPED | WNOWAIT, nullptr) ||
         !waitid_event(info, child, CLD_STOPPED, SIGSTOP)) {
+        return false;
+    }
+    if (!child_notification(child, CLD_STOPPED, SIGSTOP)) {
         return false;
     }
     if (syscall(SYS_waitid, P_PID, child, 1, WSTOPPED | WNOWAIT, nullptr) != -1 || errno != EFAULT) {
@@ -11024,6 +11043,9 @@ bool waitid_stops(pid_t child, decltype(STDIN_FILENO) fd) {
     if (!waitid_event(info, child, CLD_CONTINUED, SIGCONT)) {
         return false;
     }
+    if (!child_notification(child, CLD_CONTINUED, SIGCONT)) {
+        return false;
+    }
     return !syscall(SYS_waitid, P_PID, child, &info, WCONTINUED | WNOHANG, nullptr) &&
            waitid_event(info, child, CLD_CONTINUED, SIGCONT);
 }
@@ -11037,6 +11059,9 @@ bool waitid_exit(pid_t child, decltype(STDIN_FILENO) fd, bool& reaped) {
     rusage peek{};
     if (syscall(SYS_waitid, P_PGID, getpgrp(), &info, WEXITED | WNOWAIT, &peek) ||
         !waitid_event(info, child, CLD_EXITED, MINIOS_LAB_FS_WAITID_CHILD_STATUS)) {
+        return false;
+    }
+    if (!child_notification(child, CLD_EXITED, MINIOS_LAB_FS_WAITID_CHILD_STATUS)) {
         return false;
     }
     rusage interim{};
@@ -11066,7 +11091,7 @@ bool waitid_exit(pid_t child, decltype(STDIN_FILENO) fd, bool& reaped) {
            errno == ECHILD;
 }
 
-bool procinfo_waitid() {
+bool waitid_scenario() {
     if (syscall(SYS_waitid, P_PID, 0, nullptr, WEXITED, nullptr) != -1 || errno != EINVAL) {
         return false;
     }
@@ -11105,6 +11130,56 @@ bool procinfo_waitid() {
         (void)waitpid(child, nullptr, 0);
     }
     return ok;
+}
+
+bool child_no_stop_notification(const sigset_t& signals) {
+    const auto child = fork();
+    if (!child) {
+        _exit(kill(getpid(), SIGSTOP) ? 1 : 0);
+    }
+    if (child < 0) {
+        return false;
+    }
+    siginfo_t info{};
+    const auto stopped = !syscall(SYS_waitid, P_PID, child, &info, WSTOPPED | WNOWAIT, nullptr) &&
+                         waitid_event(info, child, CLD_STOPPED, SIGSTOP);
+    const timespec immediate{};
+    const auto silent = sigtimedwait(&signals, &info, &immediate) == -1 && errno == EAGAIN;
+    const auto killed = kill(child, SIGKILL) == 0;
+    decltype(STDIN_FILENO) status = 0;
+    const auto waited = waitpid(child, &status, 0);
+    if (!stopped || !silent) {
+        return false;
+    }
+    if (!killed || waited != child) {
+        return false;
+    }
+    return child_notification(child, CLD_KILLED, SIGKILL);
+}
+
+bool procinfo_waitid() {
+    sigset_t signals{};
+    sigset_t saved_mask{};
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &signals, &saved_mask)) {
+        return false;
+    }
+    struct sigaction action{};
+    struct sigaction saved{};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, &saved)) {
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, nullptr);
+        return false;
+    }
+    const auto events = waitid_scenario();
+    action.sa_flags = SA_NOCLDSTOP;
+    const auto installed = sigaction(SIGCHLD, &action, nullptr) == 0;
+    const auto suppressed = installed && child_no_stop_notification(signals);
+    const auto restored = sigaction(SIGCHLD, &saved, nullptr) == 0;
+    const auto unblocked = sigprocmask(SIG_SETMASK, &saved_mask, nullptr) == 0;
+    return (events && suppressed) && (restored && unblocked);
 }
 
 bool procinfo_schedule_views(uint32_t pid) {

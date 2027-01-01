@@ -311,13 +311,24 @@ WaitEvent exit_event(i32 code, u32 dumped_signal) {
     return {cause, static_cast<i32>(signal)};
 }
 
+WaitEvent process_exit_event(const Task& task) {
+    const auto group = task.group_exit.load();
+    const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task.exit_code : group;
+    return exit_event(code, task.process->dumped_signal.load());
+}
+
+WaitEvent trace_event(const Task& task) {
+    const auto stop = (task.ptrace_event << MINIOS_SCHED_WAIT_TRACE_EVENT_SHIFT) | task.ptrace_stop_signal;
+    return {WaitCause::MINIOS_SCHED_WAIT_CAUSE_TRAPPED, static_cast<i32>(stop)};
+}
+
 // A separate tracer observes the exit first. Leave the zombie linked for
 // the actual parent unless that parent requested automatic reaping.
 void consume_exit(Process& waiter, Task& task, Task*& retired) {
     auto& child = *task.process;
     if (child.parent && child.parent != &waiter) {
         task.ptrace_tracer = nullptr;
-        detail::notify_change_locked(*child.parent);
+        detail::notify_parent_locked(child, true);
         const auto& action = child.parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
         if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER &&
             !(action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG)) {
@@ -335,17 +346,14 @@ bool select_event(Process& waiter, Task& task, const WaitOptions& options, WaitE
     const auto traced = task.ptrace_tracer == &waiter;
     const auto pending_trap = task.ptrace_stopped && !task.ptrace_stop_reported;
     if (traced && pending_trap) {
-        const auto stop = (task.ptrace_event << MINIOS_SCHED_WAIT_TRACE_EVENT_SHIFT) | task.ptrace_stop_signal;
-        event = {MINIOS_SCHED_WAIT_CAUSE_TRAPPED, static_cast<i32>(stop)};
+        event = trace_event(task);
         if (!options.keep) {
             task.ptrace_stop_reported = true;
         }
         return true;
     }
     if (options.exited && task.reap_ready) {
-        const auto group = task.group_exit.load();
-        const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task.exit_code : group;
-        event = exit_event(code, child.dumped_signal.load());
+        event = process_exit_event(task);
         if (!options.keep) {
             consume_exit(waiter, task, retired);
         }
@@ -466,11 +474,7 @@ Task* find_ptrace_target_locked(lib::ListHead& tasks, Task& caller, i32 pid) {
     return nullptr;
 }
 
-void notify_ptrace_tracer_locked(Task& task) {
-    if (task.ptrace_tracer) {
-        detail::notify_change_locked(*task.ptrace_tracer);
-    }
-}
+void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting);
 
 void fill_signal_info_from_record(SignalInfo& info, const SignalRecord& record) {
     info = {};
@@ -582,7 +586,7 @@ bool ptrace_stop_task(Task& task, arch::trap::TrapFrame& frame, u32 stop_signal,
         task.ptrace_stop_signal = stop_signal;
         task.ptrace_message = message;
         task.ptrace_frame = &frame;
-        notify_ptrace_tracer_locked(task);
+        notify_child_event_locked(*task.ptrace_tracer, task, trace_event(task), false);
     }
     for (;;) {
         sleep_freezable_until(process->changes, [&] {
@@ -876,13 +880,37 @@ void drop_records(SignalQueue& queue, u32 number) {
     queue.count = out;
 }
 
+bool accepts_signal(const Task& task, u64 bit) {
+    const auto& signals = *task.signals;
+    return !(signals.signal_mask.load() & bit) || (signals.wait_mask.load() & bit);
+}
+
+Task* signal_recipient_locked(Process& process, u64 bit) {
+    if (!process.leader_done && accepts_signal(*process.owner, bit)) {
+        return process.owner;
+    }
+    auto& list = process.members;
+    for (auto* link = list.next; link != &list; link = link->next) {
+        auto* const member = lib::container_of(link, &Task::member_link);
+        if (accepts_signal(*member, bit)) {
+            return member;
+        }
+    }
+    return nullptr;
+}
+
 bool queue_process_locked(Process& process, const SignalRecord& record) {
     const auto number = record.number;
+    const auto bit = signal_bit(number);
+    auto* const target = signal_recipient_locked(process, bit);
     const auto& action = process.handlers->actions[number - 1];
-    if (!process_has_tracer_locked(process) && ignored(number, action)) {
+    // A default-ignored signal blocked by all members must remain pending
+    // for sigwaitinfo. An active synchronous waiter also accepts it.
+    const auto discard = target && !(target->signals->wait_mask.load() & bit);
+    const auto skip_ignored = discard && ignored(number, action);
+    if (skip_ignored && !process_has_tracer_locked(process)) {
         return true;
     }
-    const auto bit = signal_bit(number);
     const auto pending = process.pending.load();
     const auto realtime = number >= MINIOS_SCHED_SIGNAL_REALTIME_FIRST;
     if (realtime || !(pending & bit)) {
@@ -894,21 +922,8 @@ bool queue_process_locked(Process& process, const SignalRecord& record) {
         process.senders[number - 1] = record.sender_pid;
         process.pending.store(pending | bit);
     }
-    auto& owner = *process.owner;
-    if (!process.leader_done && !(owner.signals->signal_mask.load() & bit)) {
-        interrupt(owner);
-        return true;
-    }
-    // 组长屏蔽时寻找同组未屏蔽线程。若无人可接收，保持组级 pending，解屏蔽时再投递。
-    if (owner.workers.load()) {
-        auto& list = process.members;
-        for (auto* link = list.next; link != &list; link = link->next) {
-            auto& candidate = *lib::container_of(link, &Task::member_link);
-            if (!(candidate.signals->signal_mask.load() & bit)) {
-                interrupt(candidate);
-                return true;
-            }
-        }
+    if (target) {
+        interrupt(*target);
     }
     return true;
 }
@@ -916,10 +931,12 @@ bool queue_process_locked(Process& process, const SignalRecord& record) {
 bool queue_thread_locked(Task& target, const SignalRecord& record) {
     const auto number = record.number;
     auto& p = *target.process;
-    if (!target.ptrace_tracer && ignored(number, p.handlers->actions[number - 1])) {
+    const auto bit = signal_bit(number);
+    const auto discard = !(target.signals->signal_mask.load() & bit) && !(target.signals->wait_mask.load() & bit);
+    const auto skip_ignored = discard && ignored(number, p.handlers->actions[number - 1]);
+    if (skip_ignored && !target.ptrace_tracer) {
         return true;
     }
-    const auto bit = signal_bit(number);
     const auto pending = target.signals->thread_pending.load();
     const auto realtime = number >= MINIOS_SCHED_SIGNAL_REALTIME_FIRST;
     if (realtime || !(pending & bit)) {
@@ -931,10 +948,41 @@ bool queue_thread_locked(Task& target, const SignalRecord& record) {
         target.signals->thread_senders[number - 1] = record.sender_pid;
         target.signals->thread_pending.store(pending | bit);
     }
-    if (!(target.signals->signal_mask.load() & bit)) {
+    if (accepts_signal(target, bit)) {
         interrupt(target);
     }
     return true;
+}
+
+void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting) {
+    constexpr u32 MINIOS_SCHED_CHILD_UID_SHIFT = 32;
+    constexpr usize MINIOS_SCHED_CHILD_USER_TICKS_INDEX = 2;
+    constexpr usize MINIOS_SCHED_CHILD_SYSTEM_TICKS_INDEX = 3;
+    detail::notify_change_locked(receiver);
+    const auto& action = receiver.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+    if (action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+        return;
+    }
+    if (!exiting && (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
+        return;
+    }
+    const auto& child = *task.process;
+    const auto pid = pid_in_parent_namespace(receiver, task);
+    const auto uid = proc::userns::from_kernel_or_overflow(receiver.user_ns, child.uid,
+                                                           proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+    SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, static_cast<i32>(event.cause), pid, uid};
+    record.custom_payload = true;
+    auto& info = record.info;
+    info.number = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+    info.code = record.code;
+    info.payload[0] = pid | (static_cast<u64>(uid) << MINIOS_SCHED_CHILD_UID_SHIFT);
+    info.payload[1] = static_cast<u32>(event.status);
+    const auto group_exit = exiting && child.owner == &task;
+    info.payload[MINIOS_SCHED_CHILD_USER_TICKS_INDEX] =
+        task.user_ticks.load() + (group_exit ? child.retired_usage.user_ticks : 0);
+    info.payload[MINIOS_SCHED_CHILD_SYSTEM_TICKS_INDEX] =
+        task.system_ticks.load() + (group_exit ? child.retired_usage.system_ticks : 0);
+    (void)queue_process_locked(receiver, record);
 }
 
 void transition_locked(Process& p, u32 number) {
@@ -1409,16 +1457,21 @@ void detail::notify_change_locked(Process& process) {
 }
 
 void detail::notify_parent_locked(Process& child, bool exiting) {
-    auto& parent = *child.parent;
-    detail::notify_change_locked(parent);
-    const auto flags = parent.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1].flags;
-    if (!exiting && (flags & MINIOS_SCHED_SIGNAL_NOCHLDSTOP_FLAG)) {
-        return;
+    using enum WaitCause;
+    WaitEvent event{};
+    if (exiting) {
+        event = process_exit_event(*child.owner);
+    } else if (child.continued) {
+        event = {MINIOS_SCHED_WAIT_CAUSE_CONTINUED, MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER};
+    } else {
+        event = {MINIOS_SCHED_WAIT_CAUSE_STOPPED, static_cast<i32>(child.stop_event)};
     }
-    const auto sender_pid =
-        proc::container::pid_in_namespace(*child.owner, parent.owner ? parent.owner->pid_ns : nullptr);
-    const SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid, 0, 0};
-    (void)queue_process_locked(parent, record);
+    notify_child_event_locked(*child.parent, *child.owner, event, exiting);
+}
+
+void detail::notify_tracer_exit_locked(Task& task) {
+    const auto event = task.ptrace_worker_zombie ? exit_event(task.exit_code, 0) : process_exit_event(task);
+    notify_child_event_locked(*task.ptrace_tracer, task, event, true);
 }
 
 i64 wait_process(const WaitOptions& options, WaitEvent& event) {
@@ -2827,14 +2880,18 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
             continue;
         }
         if (default_stop(number) && !action.handler) {
-            const auto was_stopped = p.stopped.load();
-            transition_locked(p, number);
-            if (task.ptrace_seized) {
-                if (!was_stopped) {
-                    if (ptrace_notify_seized_locked(p, &task)) {
-                        detail::notify_change_locked(p);
-                    }
+            bool seized = false;
+            {
+                detail::Registry registry;
+                const auto was_stopped = p.stopped.load();
+                transition_locked(p, number);
+                seized = task.ptrace_seized;
+                const auto notify = seized && !was_stopped;
+                if (notify && ptrace_notify_seized_locked(p, &task)) {
+                    detail::notify_change_locked(p);
                 }
+            }
+            if (seized) {
                 auto trap_signal = number;
                 if (!p.stopped.load()) {
                     trap_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;

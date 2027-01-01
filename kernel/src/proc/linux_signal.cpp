@@ -355,6 +355,9 @@ static i64 await_signal(u64 wanted, u64 deadline, sched::Delivery& delivery) {
             return delivery.number;
         }
         if (task.canceled()) {
+            if (!task.io_canceled.load() && (sched::pending_signals() & wanted)) {
+                continue;
+            }
             return MINIOS_PROC_SIGNAL_INTERRUPTED_ERROR;
         }
         if (arch::timer::ticks() >= deadline) {
@@ -397,12 +400,11 @@ static i64 timed_wait(vaddr_t set, vaddr_t dst, vaddr_t timeout, u64 size) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
-    auto& mask = sched::current()->signals->signal_mask;
-    const auto old = mask.load();
-    mask.store(old & ~wanted);
+    auto& waiting = sched::current()->signals->wait_mask;
+    waiting.store(wanted);
     sched::Delivery delivery;
     const auto result = await_signal(wanted, deadline, delivery);
-    mask.store(old);
+    waiting.store(0);
     if (result < 0 || !dst) {
         return result;
     }

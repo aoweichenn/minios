@@ -1643,6 +1643,28 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
     return true;
 }
 
+bool ImageLayout::valid() const {
+    const auto in_range = [](vaddr_t value) {
+        return value >= MINIOS_MM_USER_SPACE_START && value < MINIOS_MM_USER_SPACE_END;
+    };
+    const auto interval = [&](vaddr_t start, vaddr_t end) {
+        const auto bounded = in_range(start) && in_range(end);
+        return bounded && start <= end;
+    };
+    if (!interval(this->start_code, this->end_code) || this->start_code == this->end_code) {
+        return false;
+    }
+    if (!interval(this->start_data, this->end_data) || !in_range(this->start_stack)) {
+        return false;
+    }
+    // brk() can erase mappings when shrinking. Keep its entire range below
+    // the fixed stack guard even when a checkpoint supplies the endpoints.
+    if (!interval(this->start_brk, this->brk) || this->brk >= MINIOS_MM_VMA_MAP_END) {
+        return false;
+    }
+    return interval(this->arg_start, this->arg_end) && interval(this->env_start, this->env_end);
+}
+
 vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
     if (!mm) {
         return 0;

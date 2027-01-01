@@ -11144,6 +11144,135 @@ bool aux_vector_restore() {
     return !set_aux_vector(prefix, sizeof(prefix)) && errno == EPERM;
 }
 
+constexpr auto MINIOS_LAB_FS_MM_START_CODE = 1;
+constexpr auto MINIOS_LAB_FS_MM_END_CODE = 2;
+constexpr auto MINIOS_LAB_FS_MM_START_DATA = 3;
+constexpr auto MINIOS_LAB_FS_MM_END_DATA = 4;
+constexpr auto MINIOS_LAB_FS_MM_START_STACK = 5;
+constexpr auto MINIOS_LAB_FS_MM_START_BRK = 6;
+constexpr auto MINIOS_LAB_FS_MM_BRK_VALUE = 7;
+constexpr auto MINIOS_LAB_FS_MM_ARG_START = 8;
+constexpr auto MINIOS_LAB_FS_MM_ARG_END = 9;
+constexpr auto MINIOS_LAB_FS_MM_ENV_START = 10;
+constexpr auto MINIOS_LAB_FS_MM_ENV_END = 11;
+
+bool change_image_address(decltype(STDIN_FILENO) field, LabImageAddress address) {
+    return !prctl(MINIOS_LAB_FS_AUXV_SET_MM, field, address, 0, 0);
+}
+
+bool image_address_errors(const LabImageLayout& original, LabImageAddress current_brk) {
+    if (change_image_address(MINIOS_LAB_FS_MM_START_CODE, original.code_end) || errno != EINVAL) {
+        return false;
+    }
+    if (change_image_address(MINIOS_LAB_FS_MM_END_DATA, original.data_start - 1) || errno != EINVAL) {
+        return false;
+    }
+    if (change_image_address(MINIOS_LAB_FS_MM_START_BRK, current_brk + 1) || errno != EINVAL) {
+        return false;
+    }
+    if (change_image_address(MINIOS_LAB_FS_MM_ARG_START, original.args_end + 1) || errno != EINVAL) {
+        return false;
+    }
+    if (change_image_address(MINIOS_LAB_FS_MM_ENV_END, original.env_start - 1) || errno != EINVAL) {
+        return false;
+    }
+    if (change_image_address(MINIOS_LAB_FS_MM_START_STACK, UINT64_MAX) || errno != EINVAL) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_END_CODE, original.code_end, 1, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (running_minios()) {
+        constexpr auto MINIOS_LAB_FS_MM_STACK_ABOVE = (UINT64_C(1) << 38) - 1;
+        if (change_image_address(MINIOS_LAB_FS_MM_START_STACK, MINIOS_LAB_FS_MM_STACK_ABOVE) || errno != EFAULT) {
+            return false;
+        }
+    }
+    LabImageLayout actual{};
+    return read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, actual) && !memcmp(&original, &actual, sizeof(actual));
+}
+
+bool change_image_strings(LabImageLayout& expected, char* args, char* env) {
+    expected.args_start = reinterpret_cast<LabImageAddress>(args);
+    expected.args_end = expected.args_start + strlen(args) + 1;
+    expected.env_start = reinterpret_cast<LabImageAddress>(env);
+    expected.env_end = expected.env_start + strlen(env) + 1;
+    // Both buffers are in this frame below the initial argv and envp.
+    if (!change_image_address(MINIOS_LAB_FS_MM_ARG_START, expected.args_start) ||
+        !change_image_address(MINIOS_LAB_FS_MM_ARG_END, expected.args_end)) {
+        return false;
+    }
+    return change_image_address(MINIOS_LAB_FS_MM_ENV_START, expected.env_start) &&
+           change_image_address(MINIOS_LAB_FS_MM_ENV_END, expected.env_end);
+}
+
+bool image_address_worker(LabImageLayout expected) {
+    constexpr char MINIOS_LAB_FS_MM_ARGS_TEXT[] = "layout-child\0";
+    constexpr char MINIOS_LAB_FS_MM_ENV_TEXT[] = "IMAGE=child\0";
+    char args[sizeof(MINIOS_LAB_FS_MM_ARGS_TEXT)]{};
+    char env[sizeof(MINIOS_LAB_FS_MM_ENV_TEXT)]{};
+    memcpy(args, MINIOS_LAB_FS_MM_ARGS_TEXT, sizeof(args));
+    memcpy(env, MINIOS_LAB_FS_MM_ENV_TEXT, sizeof(env));
+    const auto current_brk = static_cast<LabImageAddress>(syscall(SYS_brk, 0));
+    if (!current_brk || !image_address_errors(expected, current_brk)) {
+        return false;
+    }
+    ++expected.code_start;
+    --expected.code_end;
+    expected.data_start = expected.code_start;
+    expected.data_end = expected.code_end;
+    expected.stack = reinterpret_cast<LabImageAddress>(args);
+    expected.heap_start = current_brk + 1;
+    if (!change_image_address(MINIOS_LAB_FS_MM_START_CODE, expected.code_start) ||
+        !change_image_address(MINIOS_LAB_FS_MM_END_CODE, expected.code_end)) {
+        return false;
+    }
+    if (!change_image_address(MINIOS_LAB_FS_MM_START_DATA, expected.data_start) ||
+        !change_image_address(MINIOS_LAB_FS_MM_END_DATA, expected.data_end)) {
+        return false;
+    }
+    if (!change_image_address(MINIOS_LAB_FS_MM_BRK_VALUE, expected.heap_start) ||
+        !change_image_address(MINIOS_LAB_FS_MM_START_BRK, expected.heap_start)) {
+        return false;
+    }
+    if (static_cast<LabImageAddress>(syscall(SYS_brk, 0)) != expected.heap_start) {
+        return false;
+    }
+    if (!change_image_address(MINIOS_LAB_FS_MM_START_STACK, expected.stack) ||
+        !change_image_strings(expected, args, env)) {
+        return false;
+    }
+    if (!image_text_matches(MINIOS_LAB_FS_IMAGE_ARGUMENTS, MINIOS_LAB_FS_MM_ARGS_TEXT) ||
+        !image_text_matches(MINIOS_LAB_FS_IMAGE_ENVIRONMENT, MINIOS_LAB_FS_MM_ENV_TEXT)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_MM_THREAD_STAT[] = "/proc/thread-self/stat";
+    LabImageLayout actual{};
+    if (!read_image_layout(MINIOS_LAB_FS_MM_THREAD_STAT, actual) || memcmp(&actual, &expected, sizeof(actual))) {
+        return false;
+    }
+    if (!set_effective_capabilities(0)) {
+        return false;
+    }
+    return !change_image_address(MINIOS_LAB_FS_MM_START_CODE, expected.code_start) && errno == EPERM;
+}
+
+bool image_address_checks() {
+    LabImageLayout before{};
+    if (!read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, before)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(image_address_worker(before) ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    LabImageLayout after{};
+    return read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, after) && !memcmp(&before, &after, sizeof(after));
+}
+
 bool aux_vector_checks() {
     LabAuxVector before{};
     LabAuxVector after{};
@@ -11161,6 +11290,10 @@ bool aux_vector_checks() {
 }
 
 int32_t procinfo_auxv() {
+    if (!image_address_checks()) {
+        constexpr auto MINIOS_LAB_FS_MM_ADDRESS_ERROR = 10;
+        return MINIOS_LAB_FS_MM_ADDRESS_ERROR;
+    }
     if (!aux_vector_checks()) {
         constexpr auto MINIOS_LAB_FS_AUXV_RESTORE_ERROR = 9;
         return MINIOS_LAB_FS_AUXV_RESTORE_ERROR;
@@ -29883,9 +30016,12 @@ int32_t lab_clone_vm_child_entry(void* raw) {
     const auto disabled = prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     const auto adjusted = write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH);
     const auto updated = set_aux_vector(&MINIOS_LAB_FS_AUXV_TEST_VALUE, sizeof(MINIOS_LAB_FS_AUXV_TEST_VALUE));
+    LabImageLayout image{};
+    const auto moved = read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, image) &&
+                       change_image_address(MINIOS_LAB_FS_MM_START_STACK, image.args_start);
     shared.child_value = MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE;
     __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE, __ATOMIC_RELEASE);
-    _exit(disabled == 0 && (adjusted && updated) ? 0 : 1);
+    _exit((disabled == 0 && adjusted) && (updated && moved) ? 0 : 1);
 }
 
 int32_t lab_clone_vm_vfork_child_entry(void* raw) {
@@ -29904,7 +30040,8 @@ int32_t lab_clone_vm_vfork_child_entry(void* raw) {
 
 int32_t run_clone_vm_case(bool use_clone3) {
     LabAuxVector original{};
-    if (!get_aux_vector(original)) {
+    LabImageLayout initial_layout{};
+    if (!get_aux_vector(original) || !read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, initial_layout)) {
         return 1;
     }
     auto* const shared_map =
@@ -30016,6 +30153,13 @@ int32_t run_clone_vm_case(bool use_clone3) {
     if (!set_aux_vector(original, sizeof(original)) || !shared_auxv) {
         constexpr auto MINIOS_LAB_FS_AUXV_CLONE_VM_ERROR = 11;
         return MINIOS_LAB_FS_AUXV_CLONE_VM_ERROR;
+    }
+    LabImageLayout changed{};
+    const auto visible =
+        read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, changed) && changed.stack == initial_layout.args_start;
+    if (!change_image_address(MINIOS_LAB_FS_MM_START_STACK, initial_layout.stack) || !visible) {
+        constexpr auto MINIOS_LAB_FS_MM_CLONE_VM_ERROR = 12;
+        return MINIOS_LAB_FS_MM_CLONE_VM_ERROR;
     }
     return 0;
 }

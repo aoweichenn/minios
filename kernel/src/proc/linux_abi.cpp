@@ -1378,6 +1378,54 @@ __attribute__((noinline)) i64 auxv_control(sched::Task& task, bool replace, vadd
     return vector.replace(words, length) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
+i64 set_image_address(sched::Task& task, u64 field, vaddr_t address) {
+    struct LayoutField {
+        vaddr_t mm::ImageLayout::* member;
+        bool needs_vma;
+    };
+    // Linux PR_SET_MM fields 1 through 11. Their order differs from the
+    // structure used by PR_SET_MM_MAP, notably for stack and heap.
+    using Layout = mm::ImageLayout;
+    constexpr LayoutField MINIOS_PROC_LINUX_MM_FIELDS[] = {
+        {nullptr, false},
+        {&Layout::start_code, false},
+        {&Layout::end_code, false},
+        {&Layout::start_data, false},
+        {&Layout::end_data, false},
+        {&Layout::start_stack, true},
+        {&Layout::start_brk, false},
+        {&Layout::brk, false},
+        {&Layout::arg_start, true},
+        {&Layout::arg_end, true},
+        {&Layout::env_start, true},
+        {&Layout::env_end, true},
+    };
+    static_assert(sizeof(MINIOS_PROC_LINUX_MM_FIELDS) / sizeof(LayoutField) == MINIOS_PROC_LINUX_PRCTL_MM_AUXV);
+    if (!userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (!task.mm || (!field || field >= MINIOS_PROC_LINUX_PRCTL_MM_AUXV)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto& entry = MINIOS_PROC_LINUX_MM_FIELDS[field];
+    auto& space = *task.mm;
+    sync::IrqLockGuard guard(space.lock);
+    auto proposed = space.layout;
+    proposed.*entry.member = address;
+    if (!proposed.valid()) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (entry.needs_vma) {
+        // Linux find_vma accepts the next VMA after a gap. The last end
+        // in the sorted list is sufficient to answer this existence query.
+        if (space.vmas.empty() || address >= lib::container_of(space.vmas.prev, &mm::VmArea::link)->end) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    space.layout = proposed;
+    return 0;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1389,10 +1437,13 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return proc::ptrace::yama_set_ptracer(task, arg2);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_MM) {
-        if (arg5 || arg2 != MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
+        if (arg5 || (arg4 && arg2 != MINIOS_PROC_LINUX_PRCTL_MM_AUXV)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        return auxv_control(task, true, arg3, arg4);
+        if (arg2 == MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
+            return auxv_control(task, true, arg3, arg4);
+        }
+        return set_image_address(task, arg2, arg3);
     }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

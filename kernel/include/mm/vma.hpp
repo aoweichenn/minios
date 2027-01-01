@@ -159,6 +159,9 @@ struct ImageLayout {
     vaddr_t arg_end = 0;
     vaddr_t env_start = 0;
     vaddr_t env_end = 0;
+    // Validate user bounds, pair ordering and heap safety without walking
+    // VMAs. Caller supplies a stable copy. O(1), no locks or allocation.
+    [[nodiscard]] bool valid() const;
 };
 
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)

@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `memory.stat` 驻留映射（待验证）
+
+`file_mapped` 以字节报告本组及后代的驻留文件映射，包含 tmpfs。私有写时复制后原翻译从 `file_mapped` 和 `file` 转到 `anon`，总 RSS 不变。`anon_thp` 报告仍保持 2 MiB 翻译的匿名透明大页字节数。MiniOS 按映射计费，多个别名可以对应同一物理页。
+
 ### `memory.zswap.*`（待验证）
 
 启用 memory 控制器后，非根组提供只读的 `memory.zswap.current` 和读写的 `memory.zswap.max`。后者默认为 `max`，支持字节数及二进制单位后缀，向下取整到页。`memory.zswap.writeback` 在根组也可读写，默认 `1`，只接受整数 0 或 1。读出的是本组设置，任一祖先写入 `0` 都会禁止后代回退到未压缩存储。撤销委派时重置策略，保留未释放槽的用量。

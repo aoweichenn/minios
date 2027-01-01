@@ -138,8 +138,9 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
 
 // Clone all user mappings (MINIOS_MM_PTE_USER_MASK) from `src` to `dst` using Copy-on-Write
 // (COW): Writable pages lose MINIOS_MM_PTE_WRITE_MASK and gain MINIOS_MM_PTE_COW_MASK in BOTH src and dst, and
-// page refcounts increment.
-bool clone_user_cow(PageTable* dst, PageTable* src);
+// page refcounts increment. Both spaces must be locked. On failure dst is
+// partial; splits always reports the number of completed parent THP splits.
+bool clone_user_cow(PageTable* dst, PageTable* src, usize& splits);
 
 // Initialize and enable the kernel Sv39 page table on the boot hart.
 void init_kernel_mapping(const MemoryMap& usable);

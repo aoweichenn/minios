@@ -648,7 +648,10 @@ void check_inherited_mappings(MmStruct* fmm, vaddr_t shared_va, paddr_t shared_p
     KASSERT(child, "file mapping fork");
     KASSERT(child->mappings.peak_rss_pages == child->rss_pages, "fork RSS peak");
     KASSERT(child->mappings.peak_virtual_pages == child->mappings.virtual_pages, "fork virtual peak");
-    KASSERT(child->mappings.shmem_pages == fmm->mappings.shmem_pages, "fork cached pages");
+    const auto shared = fmm->mappings.mapped.shmem_pages;
+    KASSERT(child->mappings.mapped.shmem_pages == shared, "fork cached pages");
+    KASSERT(child->group == fmm->group && child->group->mapped.shmem_pages == shared + shared,
+            "fork lost file mapping charges");
     KASSERT(!child->mappings.data_pages, "read-only and shared mappings counted as writable private data");
     paddr_t child_pa = 0;
     u64 child_flags = 0;
@@ -665,6 +668,7 @@ void check_inherited_mappings(MmStruct* fmm, vaddr_t shared_va, paddr_t shared_p
     KASSERT(mapped, "child private mapping: mapped");
     KASSERT(child_pa != priv_rw_pa, "mprotect bypassed COW");
     mm_destroy(child);
+    KASSERT(fmm->group->mapped.shmem_pages == shared, "child retained file mapping charges");
 }
 
 void check_file_split(MmStruct* fmm, fs::File* rf) {
@@ -704,6 +708,10 @@ void check_file_mappings() {
 
     MmStruct* fmm = mm_create();
     KASSERT(fmm != nullptr, "create file mapping fixture");
+    constexpr char MINIOS_TESTS_MAPPED_GROUP_NAME[] = "mapped-rss";
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> group(
+        proc::container::create_cgroup(MINIOS_TESTS_MAPPED_GROUP_NAME, 0, 0));
+    KASSERT(group && bind_memory_group(fmm, group.get()), "bind file accounting group");
     auto* const reader = fs::open(fpath, fs::MINIOS_FS_OPEN_RDONLY_MODE);
     KASSERT(reader, "open read-only mapping fixture");
     const auto readonly = mm_mmap_file(fmm, reader, 0, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK, true);
@@ -751,11 +759,19 @@ void check_file_mappings() {
     KASSERT(private_mapped, "deep-mm: private read translate failed");
     KASSERT(priv_ro_pa == shared_pa, "deep-mm: MAP_PRIVATE read should share Page Cache zero-copy!");
     constexpr u64 MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT = 2;
-    KASSERT(fmm->mappings.shmem_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT, "tmpfs aliases counted per mapping");
+    KASSERT(fmm->mappings.mapped.shmem_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT,
+            "tmpfs aliases counted per mapping");
+    KASSERT(group->mapped.shmem_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT, "group lost a tmpfs alias");
+    KASSERT(!group->mapped.file_pages && group->memory_current_pages == fmm->rss_pages, "file alias charged twice");
+    group->memory_max_pages = fmm->rss_pages;
+    KASSERT(!mm_clone_cow(fmm), "clone ignored mapping limit");
+    KASSERT(group->mapped.shmem_pages == fmm->rss_pages, "failed fork changed mapped usage");
+    group->memory_max_pages = UINT64_MAX;
 
     const auto private_copied = do_page_fault(fmm, priv_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(private_copied, "deep-mm: private file COW write fault failed");
-    KASSERT(fmm->mappings.shmem_pages == 1 && fmm->rss_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT,
+    KASSERT(group->mapped.shmem_pages == 1 && group->memory_current_pages == fmm->rss_pages, "COW classification");
+    KASSERT(fmm->mappings.mapped.shmem_pages == 1 && fmm->rss_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT,
             "private COW must move one cached page to anonymous RSS");
     paddr_t priv_rw_pa = 0;
     const auto copy_mapped = sv39::translate(fmm->page_table, priv_va, priv_rw_pa);
@@ -810,12 +826,14 @@ void check_file_mappings() {
     KASSERT(trimmed, "truncate mapped file");
     const auto stale = sv39::translate(fmm->page_table, shared_va, shared_pa);
     KASSERT(!stale, "truncate retained stale shared PTE");
-    KASSERT(!fmm->mappings.shmem_pages && fmm->rss_pages == 1, "truncate must retain only private RSS");
+    KASSERT(!fmm->mappings.mapped.shmem_pages && fmm->rss_pages == 1, "truncate must retain only private RSS");
+    KASSERT(!group->mapped.shmem_pages && group->memory_current_pages == 1, "truncate left mapped file charges");
     const auto beyond = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(!beyond, "mapped fault beyond EOF");
     const auto removed = fs::unlink(fpath);
     KASSERT(removed, "unlink mapped file");
     mm_destroy(fmm);
+    KASSERT(!group->memory_current_pages, "file mapping group leak");
     KASSERT(rf->inode->refcount.load() == 1, "split and cloned mappings must release inode");
     fs::close(rf);
     lib::kprintf(
@@ -886,9 +904,51 @@ void check_thp_charge_fallback() {
     KASSERT(start, "map limited THP range");
     KASSERT(do_page_fault(space.get(), start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "THP fallback failed");
     KASSERT(space->rss_pages == 1 && group->memory_current_pages == 1, "THP fallback accounting");
+    KASSERT(!group->mapped.thp_pages, "base page counted as THP");
     KASSERT(!group->memory_oom_rejects && !group->memory_max_events, "optional THP caused an OOM rejection");
     space.reset();
     KASSERT(!group->memory_current_pages, "THP fallback charge retained");
+}
+
+void check_thp_statistics() {
+    constexpr char MINIOS_TESTS_THP_STATS_NAME[] = "thp-rss";
+    constexpr auto MINIOS_TESTS_THP_STATS_BYTES = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    constexpr auto MINIOS_TESTS_THP_STATS_PAGES = sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> group(
+        proc::container::create_cgroup(MINIOS_TESTS_THP_STATS_NAME, 0, 0));
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(group && space, "THP statistics fixture");
+    const auto fault = [&]() {
+        const auto base = mm_mmap_huge(space.get(), MINIOS_TESTS_THP_STATS_BYTES, MINIOS_MM_VMA_READ_MASK);
+        KASSERT(base && do_page_fault(space.get(), base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "THP allocation");
+        return base;
+    };
+    const auto base = fault();
+    KASSERT(bind_memory_group(space.get(), group.get()), "bind populated THP address space");
+    KASSERT(group->mapped.thp_pages == MINIOS_TESTS_THP_STATS_PAGES, "missing initial THP charge");
+    KASSERT(mm_munmap(space.get(), base, MINIOS_TESTS_THP_STATS_BYTES), "unmap intact THP");
+    KASSERT(!group->mapped.thp_pages && !group->memory_current_pages, "unmapped THP charge");
+    const auto split = fault();
+    KASSERT(group->mapped.thp_pages == MINIOS_TESTS_THP_STATS_PAGES, "missing THP fault charge");
+    KASSERT(mm_munmap(space.get(), split, MINIOS_MM_PAGE_SIZE_BYTES), "partial THP unmap");
+    KASSERT(!group->mapped.thp_pages && group->memory_current_pages == MINIOS_TESTS_THP_STATS_PAGES - 1,
+            "split THP retained compound charge");
+    (void)fault();
+    KASSERT(group->mapped.thp_pages == MINIOS_TESTS_THP_STATS_PAGES, "missing pre-fork THP");
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    vmscan::fail_next_rmap_allocation();
+    KASSERT(!mm_clone_cow(space.get()), "clone succeeded with missing rmap");
+    KASSERT(!group->mapped.thp_pages && group->memory_current_pages == space->rss_pages,
+            "failed clone did not account for parent split");
+    (void)fault();
+#endif
+    lib::ScopedOwner<MmStruct, mm_destroy> child(mm_clone_cow(space.get()));
+    KASSERT(child && !group->mapped.thp_pages, "fork retained split THP charge");
+    KASSERT(group->memory_current_pages == space->rss_pages + child->rss_pages, "fork lost base pages");
+    child.reset();
+    (void)fault();
+    space.reset();
+    KASSERT(!group->mapped.thp_pages && !group->memory_current_pages, "destroy retained THP charge");
 }
 
 void check_huge_pages() {
@@ -1026,6 +1086,7 @@ void check_huge_reclaim() {
         vmscan::shrink_inactive_list(1);
     }
     KASSERT(space->huge_splits == 1 && space->swap_pages == 1, "cold huge page was not reclaimed");
+    KASSERT(!space->mappings.mapped.thp_pages, "reclaim split retained THP usage");
     KASSERT(space->rss_pages + space->swap_pages == sv39::MINIOS_MM_SV39_TABLE_ENTRIES, "split RSS");
     for (usize index = 0; index < sv39::MINIOS_MM_SV39_TABLE_ENTRIES; ++index) {
         const auto va = base + index * MINIOS_MM_PAGE_SIZE_BYTES;
@@ -1115,6 +1176,7 @@ void check_reclaim() {
     check_file_mappings();
     check_thp_policy();
     check_thp_charge_fallback();
+    check_thp_statistics();
     check_huge_pages();
 #ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
     check_huge_reclaim();

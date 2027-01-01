@@ -157,7 +157,7 @@ bool oom_kill_victim(OomCandidate* out_victim = nullptr);
 
 // Global Deep-MM telemetry hooks for /proc/vmstat
 void note_huge_alloc();
-void note_huge_split();
+void note_huge_split(usize leaves = 1);
 void note_file_fault();
 void note_mprotect();
 

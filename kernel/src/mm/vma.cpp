@@ -101,6 +101,43 @@ inline u64 align_down_mega(u64 v) {
 
 }  // namespace
 
+void MmStruct::change_cache_mapping_locked(u32 flags, bool added) {
+    const auto shmem = (flags & MINIOS_MM_VMA_SHMEM_MASK) != 0;
+    auto& mapped = this->mappings.mapped;
+    auto& count = shmem ? mapped.shmem_pages : mapped.file_pages;
+    if (added) {
+        ++count;
+    } else {
+        KASSERT(count, "cache mapping count underflow");
+        --count;
+    }
+    if (this->group) {
+        this->group->change_mapped_pages({.file_pages = !shmem, .shmem_pages = shmem}, added);
+    }
+}
+
+void MmStruct::change_thp_locked(usize leaves, bool added) {
+    const auto pages = leaves * sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+    auto& count = this->mappings.mapped.thp_pages;
+    if (added) {
+        count += pages;
+    } else {
+        KASSERT(count >= pages, "THP mapping count underflow");
+        count -= pages;
+    }
+    if (this->group) {
+        this->group->change_mapped_pages({.thp_pages = pages}, added);
+    }
+}
+
+void MmStruct::note_thp_splits_locked(usize leaves) {
+    if (leaves) {
+        this->change_thp_locked(leaves, false);
+        this->huge_splits += leaves;
+        vmscan::note_huge_split(leaves);
+    }
+}
+
 bool bind_memory_group(MmStruct* space, proc::Cgroup* group) {
     if (space->group == group) {
         return true;
@@ -114,6 +151,7 @@ bool bind_memory_group(MmStruct* space, proc::Cgroup* group) {
     }
     group->refs.fetch_add(1);
     space->group = group;
+    group->change_mapped_pages(space->mappings.mapped, true);
     return true;
 }
 
@@ -178,6 +216,7 @@ void mm_destroy(MmStruct* mm) {
         mm->page_table = nullptr;
     }
     if (mm->group) {
+        mm->group->change_mapped_pages(mm->mappings.mapped, false);
         mm->group->uncharge_memory(mm->rss_pages);
         proc::container::destroy_cgroup(mm->group);
     }
@@ -229,6 +268,9 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
         dst->mappings = src->mappings;
+        // clone_user_cow splits every THP it visits, including on partial
+        // failure. Only the parent can retain unsplit leaves.
+        dst->mappings.mapped.thp_pages = 0;
         dst->mappings.peak_virtual_pages = dst->mappings.virtual_pages;
         dst->mappings.peak_rss_pages = dst->rss_pages;
         dst->hugetlb_pages.store(src->hugetlb_pages.load());
@@ -258,7 +300,9 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         }
 
         sync::IrqLockGuard child_guard(dst->lock);
-        const auto cloned = sv39::clone_user_cow(dst->page_table, src->page_table);
+        usize splits = 0;
+        const auto cloned = sv39::clone_user_cow(dst->page_table, src->page_table, splits);
+        src->note_thp_splits_locked(splits);
         // 失败前也可能已写保护父页或拆分大页。返回父进程前不能留下可写的旧翻译。
         arch::smp::tlb_shootdown_mask(src->cpu_mask);
         if (!cloned) {
@@ -686,6 +730,7 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
                     va += bytes;
                     continue;
                 }
+                mm->change_thp_locked(1, false);
                 for (usize offset = 0; offset < bytes; offset += MINIOS_MM_PAGE_SIZE_BYTES) {
                     vmscan::rmap_remove(pa + offset, mm, va + offset);
                 }
@@ -694,9 +739,7 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
                 if (buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK) {
                     const auto* const area = mm_find_vma(mm, va);
                     KASSERT(area, "cache page without a mapping");
-                    auto& cached = mm->mappings.cache_pages(area->flags);
-                    KASSERT(cached, "cache mapping count underflow");
-                    --cached;
+                    mm->change_cache_mapping_locked(area->flags, false);
                 }
                 vmscan::rmap_remove(pa, mm, va);
                 buddy::put_page(pa);
@@ -733,8 +776,7 @@ bool prepare_boundary(MmStruct* mm, vaddr_t va) {
     if (!sv39::split_huge_page(mm->page_table, va)) {
         return false;
     }
-    ++mm->huge_splits;
-    vmscan::note_huge_split();
+    mm->note_thp_splits_locked();
     arch::smp::tlb_shootdown_mask(mm->cpu_mask, align_down_mega(va), sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
     return true;
 }

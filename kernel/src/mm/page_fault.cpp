@@ -142,7 +142,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
         return false;
     }
     charge.commit();
-    ++mm->mappings.cache_pages(mapping.flags);
+    mm->change_cache_mapping_locked(mapping.flags, true);
     if (write) {
         fs::page_cache::mark_dirty(page);
     }
@@ -218,6 +218,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
     arch::sfence_vma();
     ++mm->huge_faults;
     charge.commit();
+    mm->change_thp_locked(1, true);
     vmscan::note_huge_alloc();
     return true;
 }
@@ -290,8 +291,7 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
         if (!sv39::split_huge_page(mm->page_table, page_va)) {
             return false;
         }
-        ++mm->huge_splits;
-        vmscan::note_huge_split();
+        mm->note_thp_splits_locked();
         pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
         if (!pte || level != 0) {
             return false;
@@ -330,9 +330,7 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
         if (old_page->flags & MINIOS_MM_PAGE_CACHE_MASK) {
             const auto* const area = mm_find_vma(mm, page_va);
             KASSERT(area, "private cache page without a mapping");
-            auto& cached = mm->mappings.cache_pages(area->flags);
-            KASSERT(cached, "private cache mapping count underflow");
-            --cached;
+            mm->change_cache_mapping_locked(area->flags, false);
         }
         vmscan::rmap_remove(old_pa, mm, page_va);
         arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);

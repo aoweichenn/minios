@@ -621,8 +621,7 @@ static bool split_cold_mapping(RmapEntry& entry, paddr_t pa, u64*& pte, i32& lev
     if (!split) {
         return false;
     }
-    ++entry.mm->huge_splits;
-    note_huge_split();
+    entry.mm->note_thp_splits_locked();
     arch::smp::tlb_shootdown_mask(entry.mm->cpu_mask, base, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
     pte = sv39::lookup_pte_raw(entry.mm->page_table, entry.va, &level);
     return maps_frame(pte, level, pa);
@@ -1061,8 +1060,8 @@ bool oom_kill_victim(OomCandidate* out_victim) {
 void note_huge_alloc() {
     g_huge_allocs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
-void note_huge_split() {
-    g_huge_splits.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+void note_huge_split(usize leaves) {
+    g_huge_splits.fetch_add(leaves, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 void note_file_fault() {
     g_file_mmap_faults.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);

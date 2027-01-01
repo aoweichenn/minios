@@ -19160,6 +19160,8 @@ constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD[] = "/tmp/abi/cgroup-mount/memctl/leaf";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_PROCS[] = "/tmp/abi/cgroup-mount/memctl/leaf/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.current";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_STAT[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_ZSWAP_MAX[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.zswap.max";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CURRENT[] = "/tmp/abi/cgroup-mount/memctl/memory.current";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_PEAK[] = "/tmp/abi/cgroup-mount/memctl/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_HIGH[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.high";
@@ -29878,6 +29880,41 @@ int32_t run_cgroup_cpu_pressure_checks() {
     return result;
 }
 
+bool cgroup_mapped_file_statistics() {
+    constexpr char MINIOS_LAB_FS_MAPPED_STATS_FILE[] = "/tmp/abi/mapped-stats";
+    constexpr char MINIOS_LAB_FS_MAPPED_STATS_KEY[] = "file_mapped";
+    constexpr auto MINIOS_LAB_FS_MAPPED_STATS_MODE = 0600;
+    constexpr auto MINIOS_LAB_FS_MAPPED_STATS_FLAGS = O_CREAT | O_EXCL | O_RDWR;
+    const auto bytes = MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES;
+    const auto fd =
+        open(MINIOS_LAB_FS_MAPPED_STATS_FILE, MINIOS_LAB_FS_MAPPED_STATS_FLAGS, MINIOS_LAB_FS_MAPPED_STATS_MODE);
+    if (fd < 0) {
+        return false;
+    }
+    if (unlink(MINIOS_LAB_FS_MAPPED_STATS_FILE) || ftruncate(fd, bytes)) {
+        close(fd);
+        return false;
+    }
+    auto* const page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (page == MAP_FAILED) {
+        return false;
+    }
+    const auto read_mapped = [&](auto& value) {
+        return cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_STAT, MINIOS_LAB_FS_MAPPED_STATS_KEY, value);
+    };
+    auto before = UINT64_C(0);
+    auto loaded = UINT64_C(0);
+    auto copied = UINT64_C(0);
+    auto* const data = static_cast<volatile uint_least8_t*>(page);
+    const auto empty = read_mapped(before) && !data[0];
+    const auto cached = read_mapped(loaded) && loaded == before + bytes;
+    data[0] = 1;
+    const auto private_copy = read_mapped(copied) && copied == before;
+    const auto released = munmap(page, bytes) == 0;
+    return (empty && cached) && (private_copy && released);
+}
+
 int32_t cgroup_reclaim_helper_process(int32_t argc, char** argv) {
     if (argc != 4) {
         return 1;
@@ -29887,6 +29924,10 @@ int32_t cgroup_reclaim_helper_process(int32_t argc, char** argv) {
     if (!parse_u64_token(argv[2], strlen(argv[2]), ready_fd) ||
         !parse_u64_token(argv[3], strlen(argv[3]), command_fd)) {
         return 2;
+    }
+    if (!cgroup_mapped_file_statistics()) {
+        constexpr auto MINIOS_LAB_FS_MAPPED_STATS_ERROR = 8;
+        return MINIOS_LAB_FS_MAPPED_STATS_ERROR;
     }
     auto* const mapping = mmap(nullptr, MINIOS_LAB_FS_CGROUP_RECLAIM_MAP_BYTES, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -30071,6 +30112,14 @@ int32_t run_cgroup_high_reclaim_checks() {
             result = 16;
             break;
         }
+        // The exact memory.current delta below assumes raw swap. A compressed
+        // object can consume an additional charged page while freeing RSS.
+        constexpr char MINIOS_LAB_FS_RECLAIM_RAW_ONLY[] = "0\n";
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_MEMCTL_ZSWAP_MAX, MINIOS_LAB_FS_RECLAIM_RAW_ONLY)) {
+            constexpr auto MINIOS_LAB_FS_RECLAIM_RAW_ERROR = 47;
+            result = MINIOS_LAB_FS_RECLAIM_RAW_ERROR;
+            break;
+        }
         uint64_t before_reclaim = 0;
         if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT, before_reclaim)) {
             result = 17;
@@ -30194,6 +30243,12 @@ int32_t run_cgroup_high_reclaim_checks() {
         if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS, "low", parent_low_events) ||
             parent_low_events != leaf_local_low_events) {
             result = 43;
+            break;
+        }
+        constexpr char MINIOS_LAB_FS_RECLAIM_COMPRESS[] = "max\n";
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_MEMCTL_ZSWAP_MAX, MINIOS_LAB_FS_RECLAIM_COMPRESS)) {
+            constexpr auto MINIOS_LAB_FS_RECLAIM_COMPRESS_ERROR = 48;
+            result = MINIOS_LAB_FS_RECLAIM_COMPRESS_ERROR;
             break;
         }
         if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_RECLAIM, "16M\n", EAGAIN)) {

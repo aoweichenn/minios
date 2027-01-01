@@ -285,6 +285,7 @@ struct Cgroup {
     u64 memory_kernel_pages = 0;
     u64 memory_slab_bytes = 0;
     KernelMemoryClasses memory_classes{};
+    mm::MappedPages mapped{};
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
     u64 memory_peak_local_pages = 0;
@@ -373,6 +374,9 @@ struct Cgroup {
     // One already charged page, serialized by the cache lock. No allocation;
     // takes hierarchy locks root-to-leaf, O(depth). Does not affect limits.
     void change_cache_state(CacheState from, CacheState to);
+    // Only reclassifies existing RSS. Caller pins the group and serializes
+    // mapping changes. Takes the immutable ancestor path, O(depth), no allocation.
+    void change_mapped_pages(const mm::MappedPages& pages, bool added);
     bool try_charge_memory(u64 pages, bool hugetlb = false);
     // Optional anonymous THP charge. Same locking and release as ordinary
     // memory. On refusal the caller retries one base page; no OOM event.

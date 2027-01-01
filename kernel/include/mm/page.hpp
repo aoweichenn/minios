@@ -14,6 +14,16 @@ enum class KernelPageKind : u8 {
     MINIOS_MM_KERNEL_PAGE_SHMEM_HUGE,
 };
 
+// Subsets of an address space's RSS in base pages. File aliases are counted
+// per translation, like the RSS charge. Explicit HugeTLB lives outside RSS.
+struct MappedPages {
+    u64 file_pages = 0;
+    u64 shmem_pages = 0;
+    u64 thp_pages = 0;
+
+    [[nodiscard]] u64 cached() const { return this->file_pages + this->shmem_pages; }
+};
+
 constexpr usize MINIOS_MM_PAGE_OFFSET_BITS = 12;
 constexpr usize MINIOS_MM_PAGE_SIZE_BYTES = 1ULL << MINIOS_MM_PAGE_OFFSET_BITS;  // 4 KiB
 constexpr u64 MINIOS_MM_HUGETLB_POOL_LIMIT = 16;

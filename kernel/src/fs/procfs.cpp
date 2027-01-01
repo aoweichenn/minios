@@ -535,15 +535,15 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("Seccomp_filters:\t%u\n", info.seccomp_filters);
     append("Threads:\t%u\n", info.threads);
     const auto& memory = info.memory;
-    const auto cached = memory.file_pages + memory.shmem_pages;
+    const auto cached = memory.mapped.cached();
     const auto anonymous = info.rss_pages >= cached ? info.rss_pages - cached : 0;
     append("VmPeak:\t%lu kB\n", memory.peak_virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmSize:\t%lu kB\n", memory.virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmHWM:\t%lu kB\n", memory.peak_rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmRSS:\t%lu kB\n", info.rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("RssAnon:\t%lu kB\n", anonymous * MINIOS_FS_PROCFS_PAGE_KIB);
-    append("RssFile:\t%lu kB\n", memory.file_pages * MINIOS_FS_PROCFS_PAGE_KIB);
-    append("RssShmem:\t%lu kB\n", memory.shmem_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("RssFile:\t%lu kB\n", memory.mapped.file_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("RssShmem:\t%lu kB\n", memory.mapped.shmem_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmData:\t%lu kB\n", memory.data_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmStk:\t%lu kB\n", memory.stack_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmExe:\t%lu kB\n", memory.text_pages * MINIOS_FS_PROCFS_PAGE_KIB);
@@ -748,8 +748,7 @@ usize render_statm(char* tmp, usize capacity, u32 pid) {
         resident = space->rss_pages;
     }
     return lib::ksnprintf(tmp, capacity, "%lu %lu %lu %lu 0 %lu 0\n", memory.virtual_pages, resident,
-                          memory.file_pages + memory.shmem_pages, memory.text_pages,
-                          memory.data_pages + memory.stack_pages);
+                          memory.mapped.cached(), memory.text_pages, memory.data_pages + memory.stack_pages);
 }
 
 usize render_oom_score(char* tmp, usize capacity, u32 pid) {

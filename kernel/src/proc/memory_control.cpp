@@ -269,6 +269,26 @@ void Cgroup::change_cache_state(CacheState from, CacheState to) {
     }
 }
 
+void Cgroup::change_mapped_pages(const mm::MappedPages& pages, bool added) {
+    if (!pages.cached() && !pages.thp_pages) {
+        return;
+    }
+    const auto update = [added](u64& total, u64 delta) {
+        if (added) {
+            total += delta;
+        } else {
+            KASSERT(total >= delta, "unbalanced RSS classification");
+            total -= delta;
+        }
+    };
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        update(cursor->mapped.file_pages, pages.file_pages);
+        update(cursor->mapped.shmem_pages, pages.shmem_pages);
+        update(cursor->mapped.thp_pages, pages.thp_pages);
+    }
+}
+
 bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
     return charge_resident(*this, pages,
                            hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB

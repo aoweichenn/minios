@@ -349,7 +349,8 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
     return false;
 }
 
-bool clone_user_cow(PageTable* dst, PageTable* src) {
+bool clone_user_cow(PageTable* dst, PageTable* src, usize& splits) {
+    splits = 0;
     for (usize i2 = 0; i2 < MINIOS_MM_SV39_USER_ENTRIES; ++i2) {
         u64 pte2 = src->entries[i2];
         if ((pte2 & MINIOS_MM_PTE_VALID_MASK) == 0) {
@@ -386,6 +387,7 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                 if (!split_huge_page(src, base)) {
                     return false;
                 }
+                ++splits;
             }
 
             auto* src_l0 = arch::direct_ptr<PageTable>(pte_to_pa(pte1));

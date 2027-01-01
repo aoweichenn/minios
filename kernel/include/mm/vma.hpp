@@ -7,6 +7,7 @@
 #include <lib/rb_tree.hpp>
 #include <lib/types.hpp>
 #include <mm/detail/hugetlb.hpp>
+#include <mm/page.hpp>
 #include <mm/sv39.hpp>
 #include <sync/spinlock.hpp>
 
@@ -113,15 +114,11 @@ struct MappingStats {
     u64 data_pages = 0;
     u64 stack_pages = 0;
     u64 text_pages = 0;
-    u64 file_pages = 0;
-    u64 shmem_pages = 0;
+    MappedPages mapped{};
 
     // Constant time, no allocation. Removes require a previously accounted
     // range with matching flags. Call once per change of address coverage.
     void change_range(u32 flags, usize bytes, bool added);
-    [[nodiscard]] u64& cache_pages(u32 flags) {
-        return (flags & MINIOS_MM_VMA_SHMEM_MASK) ? this->shmem_pages : this->file_pages;
-    }
 };
 
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
@@ -165,6 +162,11 @@ struct MmStruct {
     proc::Cgroup* group = nullptr;  // 持有引用，按驻留映射计费，换出后归还。
     u64 rss_pages = 0;
     MappingStats mappings{};
+    // Update only committed translations under lock. Adds follow charge;
+    // removals precede uncharge. Does not allocate or change total RSS.
+    void change_cache_mapping_locked(u32 flags, bool added);
+    void change_thp_locked(usize leaves, bool added);
+    void note_thp_splits_locked(usize leaves = 1);
     // Called with the address space locked or before its initial publication.
     void add_resident_pages(u64 pages) {
         this->rss_pages += pages;

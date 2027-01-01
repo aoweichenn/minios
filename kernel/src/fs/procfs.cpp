@@ -108,9 +108,12 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_TID_DIR_KIND = 85,
     MINIOS_FS_PROCFS_SELF_LINK_KIND = 86,
     MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND = 87,
+    MINIOS_FS_PROCFS_CHILDREN_KIND = 88,
 };
 
 constexpr char MINIOS_FS_PROCFS_PID_IO_NAME[] = "io";
+constexpr char MINIOS_FS_PROCFS_CHILDREN_NAME[] = "children";
+constexpr char MINIOS_FS_PROCFS_TASK_NAME[] = "task";
 constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
 constexpr u64 MINIOS_FS_PROCFS_NR_HUGEPAGES_INO = 127;
 constexpr u64 MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_INO = 128;
@@ -2001,6 +2004,7 @@ const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
 };
 
 extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
+extern const FileOps MINIOS_FS_PROCFS_CHILDREN_FILE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_NS_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FD_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS;
@@ -2854,7 +2858,7 @@ bool pid_subdirectory(const char* name) {
     if (strcmp(name, "fdinfo") == 0) {
         return true;
     }
-    if (strcmp(name, "task") == 0) {
+    if (strcmp(name, MINIOS_FS_PROCFS_TASK_NAME) == 0) {
         return true;
     }
     return strcmp(name, "ns") == 0;
@@ -2945,7 +2949,15 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         }
         return {
             make_proc_pid_link(dir->sb, g_proc_next_ino.fetch_add(1), ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND, pid)};
-    } else if (strcmp(name, "task") == 0) {
+    } else if (strcmp(name, MINIOS_FS_PROCFS_CHILDREN_NAME) == 0) {
+        if (proc_key_kind(dir) != ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND) {
+            return {};
+        }
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_CHILDREN_KIND;
+    } else if (strcmp(name, MINIOS_FS_PROCFS_TASK_NAME) == 0) {
+        if (proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND) {
+            return {};
+        }
         const auto pid = proc_key_pid(dir);
         if (pid != 0 && !status_task_exists(pid)) {
             return {};
@@ -2974,10 +2986,16 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID || kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
     const auto thread_path = per_thread && proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
     auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid, thread_path);
+    if (inode && kind == ProcEntryKind::MINIOS_FS_PROCFS_CHILDREN_KIND) {
+        constexpr u32 MINIOS_FS_PROCFS_CHILDREN_MODE = 0444;
+        inode->mode = MINIOS_FS_PROCFS_CHILDREN_MODE;
+        inode->fops = &MINIOS_FS_PROCFS_CHILDREN_FILE_OPS;
+    }
     return {inode};
 }
 
-isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+isize proc_pid_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+    const auto thread = proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
     const char* const names[] = {"status",
                                  "stat",
                                  "schedstat",
@@ -3007,7 +3025,7 @@ isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
                                  "cgroup",
                                  "mounts",
                                  "mountinfo",
-                                 "task"};
+                                 thread ? MINIOS_FS_PROCFS_CHILDREN_NAME : MINIOS_FS_PROCFS_TASK_NAME};
     constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     if (skip >= MINIOS_FS_PROCFS_PID_ENTRY_COUNT || !max_entries) {
         return 0;
@@ -3366,6 +3384,102 @@ void sort_visible_ids(u32* ids, usize count) {
 void free_visible_ids(u32* ids) {
     delete[] ids;
 }
+
+void free_children_text(char* text) {
+    delete[] text;
+}
+
+struct ChildrenView {
+    PidOwner target{nullptr};
+    lib::ScopedOwner<char, free_children_text> text{nullptr};
+    usize size = 0;
+};
+
+// Match the actual parent thread, including after reparenting. A tracer
+// waiting on another process's child does not acquire a child list entry.
+usize collect_children(const sched::PidIdentity* identity, u32* ids, usize capacity) {
+    const auto* const viewer = sched::current();
+    const auto* const ns = viewer ? viewer->pid_ns : nullptr;
+    usize count = 0;
+    ProcTarget query{0, identity};
+    query.visit_process([&](const sched::Task& parent) {
+        const auto& list = parent.process->children;
+        for (auto* node = list.next; node != &list; node = node->next) {
+            const auto& child = *lib::container_of(node, &sched::Process::sibling);
+            if (child.parent_tid != parent.pid || !child.owner) {
+                continue;
+            }
+            const auto pid = proc::container::pid_in_namespace(*child.owner, ns);
+            if (!pid) {
+                continue;
+            }
+            if (count < capacity) {
+                ids[count] = pid;
+            }
+            ++count;
+        }
+    });
+    return count;
+}
+
+isize snapshot_children(ChildrenView& view) {
+    constexpr usize MINIOS_FS_PROCFS_CHILDREN_GROW_FACTOR = 2;
+    constexpr usize MINIOS_FS_PROCFS_CHILDREN_ID_BYTES = 11;  // Decimal u32 and a space.
+    constexpr char MINIOS_FS_PROCFS_CHILDREN_SEPARATOR = ' ';
+    u32 local[MINIOS_FS_PROCFS_PID_INLINE_COUNT]{};
+    auto* ids = local;
+    lib::ScopedOwner<u32, free_visible_ids> heap(nullptr);
+    auto count = collect_children(view.target.get(), ids, MINIOS_FS_PROCFS_PID_INLINE_COUNT);
+    if (count > MINIOS_FS_PROCFS_PID_INLINE_COUNT) {
+        const auto capacity = count * MINIOS_FS_PROCFS_CHILDREN_GROW_FACTOR;
+        heap.reset(new u32[capacity]);
+        if (!heap) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+        }
+        ids = heap.get();
+        count = collect_children(view.target.get(), ids, capacity);
+        if (count > capacity) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_AGAIN_CODE);
+        }
+    }
+    // The task registry protects only numeric collection. Format in sibling
+    // order after unlocking, retaining one snapshot across short reads.
+    view.size = 0;
+    view.text.reset(count ? new char[count * MINIOS_FS_PROCFS_CHILDREN_ID_BYTES] : nullptr);
+    if (count && !view.text) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    for (usize i = 0; i < count; ++i) {
+        view.size += format_pid_name(view.text.get() + view.size, ids[i]);
+        view.text.get()[view.size++] = MINIOS_FS_PROCFS_CHILDREN_SEPARATOR;
+    }
+    return 0;
+}
+
+isize read_children(File* file, void* buf, usize len) {
+    if (!len) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(file->inode->io_lock);
+    auto& view = *static_cast<ChildrenView*>(file->priv);
+    if (!file->offset || !view.text) {
+        const auto error = snapshot_children(view);
+        if (error) {
+            return error;
+        }
+    }
+    struct Text {
+        const char* bytes;
+        usize size;
+    };
+    return read_snapshot_locked(*file, Text{view.text.get(), view.size}, buf, len);
+}
+
+const FileOps MINIOS_FS_PROCFS_CHILDREN_FILE_OPS{
+    .read = read_children,
+    .close = [](File* file) { delete static_cast<ChildrenView*>(file->priv); },
+    .open = proc_open<ChildrenView>,
+};
 
 isize visible_id_entries(u32 group_member, DirEntryInfo* out, usize max_entries, usize skip) {
     constexpr u64 MINIOS_FS_PROCFS_PID_INO_BASE = 1000;

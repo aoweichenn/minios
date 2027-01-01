@@ -11479,6 +11479,138 @@ bool wait_thread_selection() {
     return (joined && visible) && collected;
 }
 
+constexpr char MINIOS_LAB_FS_CHILDREN_SELF_PATH[] = "/proc/thread-self/children";
+constexpr char MINIOS_LAB_FS_CHILDREN_LEAF[] = "/children";
+constexpr auto MINIOS_LAB_FS_CHILDREN_TEXT_BYTES = 64;
+
+bool children_match(const char* path, pid_t first = 0, pid_t second = 0) {
+    constexpr char MINIOS_LAB_FS_CHILDREN_SEPARATOR = ' ';
+    char expected[MINIOS_LAB_FS_CHILDREN_TEXT_BYTES]{};
+    decltype(sizeof(expected)) used = 0;
+    const pid_t ids[] = {first, second};
+    for (const auto pid : ids) {
+        if (!pid) {
+            break;
+        }
+        if (!append_decimal(expected, sizeof(expected), used, pid)) {
+            return false;
+        }
+        expected[used++] = MINIOS_LAB_FS_CHILDREN_SEPARATOR;
+    }
+    char text[MINIOS_LAB_FS_CHILDREN_TEXT_BYTES]{};
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto count = read(fd, text, sizeof(text));
+    close(fd);
+    return count == static_cast<ssize_t>(used) && !memcmp(text, expected, used);
+}
+
+struct ChildOwner {
+    pid_t child = -1;
+    bool matched = false;
+};
+
+void* create_owned_child(void* raw) {
+    auto& owner = *static_cast<ChildOwner*>(raw);
+    owner.child = fork();
+    if (!owner.child) {
+        _exit(0);
+    }
+    if (owner.child < 0) {
+        return nullptr;
+    }
+    constexpr auto MINIOS_LAB_FS_CHILDREN_LEADER_PATH_BYTES = 96;
+    char leader[MINIOS_LAB_FS_CHILDREN_LEADER_PATH_BYTES]{};
+    if (!format_pid_task_subpath(leader, sizeof(leader), getpid(), getpid(), MINIOS_LAB_FS_CHILDREN_LEAF)) {
+        return nullptr;
+    }
+    siginfo_t info{};
+    if (syscall(SYS_waitid, P_PID, owner.child, &info, WEXITED | WNOWAIT, nullptr)) {
+        return nullptr;
+    }
+    owner.matched = children_match(MINIOS_LAB_FS_CHILDREN_SELF_PATH, owner.child) && children_match(leader);
+    return nullptr;
+}
+
+bool children_after_reap(pid_t child) {
+    constexpr char MINIOS_LAB_FS_CHILDREN_SPACE = ' ';
+    char text[MINIOS_LAB_FS_CHILDREN_TEXT_BYTES]{};
+    char expected[MINIOS_LAB_FS_CHILDREN_TEXT_BYTES]{};
+    decltype(sizeof(expected)) used = 0;
+    if (!append_decimal(expected, sizeof(expected), used, child)) {
+        return false;
+    }
+    expected[used++] = MINIOS_LAB_FS_CHILDREN_SPACE;
+    const auto fd = open(MINIOS_LAB_FS_CHILDREN_SELF_PATH, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto started = read(fd, text, 1) == 1;
+    const auto reaped = waited_child_ok(child);
+    const auto rest = read_exact_fd(fd, text + 1, used - 1) && !memcmp(text, expected, used);
+    const auto refreshed = !lseek(fd, 0, SEEK_SET) && read(fd, text, sizeof(text)) == 0;
+    close(fd);
+    return (started && reaped) && (rest && refreshed);
+}
+
+bool child_transferred(pid_t pid) {
+    // clear_child_tid can wake pthread_join before the worker transfers
+    // its children. Wait for the parent's own-thread wait to see the zombie.
+    constexpr auto MINIOS_LAB_FS_CHILDREN_TRANSFER_ATTEMPTS = 1024;
+    constexpr auto MINIOS_LAB_FS_CHILDREN_PEEK = WEXITED | WNOWAIT | WNOHANG | MINIOS_LAB_FS_WAIT_OWN_FLAG;
+    for (auto attempt = 0; attempt < MINIOS_LAB_FS_CHILDREN_TRANSFER_ATTEMPTS; ++attempt) {
+        siginfo_t info{};
+        if (!syscall(SYS_waitid, P_PID, pid, &info, MINIOS_LAB_FS_CHILDREN_PEEK, nullptr)) {
+            return info.si_pid == pid;
+        }
+        if (errno != ECHILD) {
+            return false;
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+bool procinfo_children() {
+    constexpr char MINIOS_LAB_FS_CHILDREN_THREAD_DIR[] = "/proc/thread-self";
+    constexpr char MINIOS_LAB_FS_CHILDREN_NAME[] = "children";
+    constexpr char MINIOS_LAB_FS_CHILDREN_PROCESS_PATH[] = "/proc/self/children";
+    if (!directory_has_entry(MINIOS_LAB_FS_CHILDREN_THREAD_DIR, MINIOS_LAB_FS_CHILDREN_NAME, DT_REG)) {
+        // CONFIG_PROC_CHILDREN is optional on the reference kernel.
+        if (running_minios()) {
+            return false;
+        }
+        return access(MINIOS_LAB_FS_CHILDREN_SELF_PATH, F_OK) == -1 && errno == ENOENT;
+    }
+    if (open(MINIOS_LAB_FS_CHILDREN_PROCESS_PATH, O_RDONLY) != -1 || errno != ENOENT) {
+        return false;
+    }
+    ChildOwner owner{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, create_owned_child, &owner) || pthread_join(worker, nullptr)) {
+        return false;
+    }
+    if (!owner.matched || !child_transferred(owner.child)) {
+        return false;
+    }
+    if (!children_match(MINIOS_LAB_FS_CHILDREN_SELF_PATH, owner.child)) {
+        return false;
+    }
+    const auto other = fork();
+    if (!other) {
+        _exit(0);
+    }
+    if (other < 0) {
+        return false;
+    }
+    const auto ordered = children_match(MINIOS_LAB_FS_CHILDREN_SELF_PATH, owner.child, other);
+    const auto collected = waited_child_ok(other);
+    const auto refreshed = children_after_reap(owner.child);
+    return ordered && (collected && refreshed);
+}
+
 bool procinfo_wait_selection() {
     const auto helper = fork();
     if (helper) {
@@ -11498,7 +11630,8 @@ bool procinfo_wait_selection() {
         _exit(1);
     }
     const auto classes = wait_clone_exit(0) && wait_clone_exit(SIGUSR1);
-    _exit(classes && wait_thread_selection() ? 0 : 1);
+    const auto thread = classes && wait_thread_selection();
+    _exit(thread && procinfo_children() ? 0 : 1);
 }
 
 bool procinfo_schedule_views(uint32_t pid) {
@@ -21758,9 +21891,15 @@ int32_t pid_namespace_child() {
         }
         _exit(42);
     }
+    // The reference procfs mount remains bound to the outer PID namespace.
+    const auto projected = !running_minios() || children_match(MINIOS_LAB_FS_CHILDREN_SELF_PATH, grandchild);
     int32_t status = 0;
     if (waitpid(grandchild, &status, 0) != grandchild) {
         return 8;
+    }
+    if (!projected) {
+        constexpr auto MINIOS_LAB_FS_CHILDREN_NESTED_FAILURE = 11;
+        return MINIOS_LAB_FS_CHILDREN_NESTED_FAILURE;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) {
         return 9;

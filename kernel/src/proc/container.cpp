@@ -11,6 +11,7 @@
 #include <mm/sv39.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/cpuset.hpp>
+#include <proc/detail/io_dispatch.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -523,6 +524,7 @@ void init() {
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
     drivers::virtio_blk::set_completion_observer(note_block_completion);
+    init_io_dispatch();
 }
 
 namespace {
@@ -2373,6 +2375,9 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             sync::IrqLockGuard guard(child->lock);
             child->io_limiter.configure({});
             child->io_usage = {};
+            child->io_default_weight = MINIOS_PROC_IO_DEFAULT_WEIGHT;
+            child->io_device_weight = 0;
+            child->io_share.weight.store(MINIOS_PROC_IO_DEFAULT_WEIGHT);
         }
     }
     if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT) {

@@ -275,6 +275,9 @@ struct Cgroup {
     CgroupPressure irq_pressure{};
     IoUsage io_usage{};
     IoLimiter io_limiter{};
+    u32 io_default_weight = MINIOS_PROC_IO_DEFAULT_WEIGHT;
+    u32 io_device_weight = 0;  // Zero inherits the default.
+    IoShare io_share{};
     HugeTlbState hugetlb{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;

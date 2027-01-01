@@ -83,6 +83,7 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND = 60,
     MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND = 61,
     MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND = 62,
+    MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND = 63,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -343,6 +344,10 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND;
         return true;
     }
+    if (strcmp(name, "io.weight") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND;
+        return true;
+    }
     if (strcmp(name, "cgroup.pressure") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND;
         return true;
@@ -473,6 +478,7 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
             return true;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
             return true;
@@ -529,6 +535,7 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
@@ -654,7 +661,8 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (is_hierarchy_limit(kind)) {
         return true;
     }
-    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND ||
+        kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {
@@ -864,6 +872,25 @@ void render_io_stat(proc::Cgroup& group, CgroupOutput& out) {
     out.append_text(" wios=");
     out.append_u64(usage.writes);
     out.append_text(" dbytes=0 dios=0\n");
+}
+
+void render_io_weight(const proc::Cgroup& group, CgroupOutput& out) {
+    u32 base = 0;
+    u32 device = 0;
+    {
+        sync::IrqLockGuard guard(group.lock);
+        base = group.io_default_weight;
+        device = group.io_device_weight;
+    }
+    out.append_text("default ");
+    out.append_u64(base);
+    out.append_char('\n');
+    if (device) {
+        out.append_text(MINIOS_FS_CGROUPFS_IO_DEVICE_TEXT);
+        out.append_char(' ');
+        out.append_u64(device);
+        out.append_char('\n');
+    }
 }
 
 struct IoField {
@@ -1407,6 +1434,10 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_io_stat(*group, out);
             break;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND: {
+            render_io_weight(*group, out);
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
             render_io_max(*group, out);
             break;
@@ -1841,6 +1872,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "irq.pressure",
                                  "io.stat",
                                  "io.max",
+                                 "io.weight",
                                  "cgroup.pressure",
                                  "memory.peak",
                                  "cpu.max",
@@ -2197,8 +2229,7 @@ FileError parse_cpuset_mask(const char* text, usize length, arch::CpuMask& mask)
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
-FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
-    usize pos = 0;
+FileError parse_io_device(const char* text, usize length, usize& pos) {
     u64 major = 0;
     u64 minor = 0;
     if (!parse_cgroup_u64(text, length, pos, major) || pos >= length) {
@@ -2219,6 +2250,64 @@ FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
     }
     if (!drivers::virtio_blk::is_real_virtio()) {
         return MINIOS_FS_ERROR_NO_DEVICE_CODE;
+    }
+    if (!skip_cgroup_space(text, length, pos)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError update_io_weight(proc::Cgroup& group, const char* text, usize length) {
+    constexpr char MINIOS_FS_CGROUPFS_IO_DEFAULT_WORD[] = "default";
+    constexpr usize MINIOS_FS_CGROUPFS_IO_DEFAULT_BYTES = sizeof(MINIOS_FS_CGROUPFS_IO_DEFAULT_WORD) - 1;
+    usize pos = 0;
+    if (!skip_cgroup_space(text, length, pos)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    auto end = pos;
+    while (end < length && !is_cgroup_space(text[end])) {
+        ++end;
+    }
+    const auto first = pos;
+    auto value_pos = end;
+    const auto pair = skip_cgroup_space(text, length, value_pos);
+    const auto is_default = [&](usize begin, usize stop) {
+        return stop - begin == MINIOS_FS_CGROUPFS_IO_DEFAULT_BYTES &&
+               !memcmp(text + begin, MINIOS_FS_CGROUPFS_IO_DEFAULT_WORD, MINIOS_FS_CGROUPFS_IO_DEFAULT_BYTES);
+    };
+    const auto device = pair && !is_default(first, end);
+    if (device) {
+        const auto parsed = parse_io_device(text, length, pos);
+        if (parsed != MINIOS_FS_ERROR_NONE_CODE) {
+            return parsed;
+        }
+    }
+    pos = pair ? value_pos : first;
+    auto stop = length;
+    while (stop > pos && is_cgroup_space(text[stop - 1])) {
+        --stop;
+    }
+    u64 value = 0;
+    if (!(device && is_default(pos, stop))) {
+        if (!parse_cgroup_u64(text, stop, pos, value) || pos != stop) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (!value || value > proc::MINIOS_PROC_IO_MAX_WEIGHT) {
+            return MINIOS_FS_ERROR_RANGE_CODE;
+        }
+    }
+    sync::IrqLockGuard guard(group.lock);
+    auto& weight = device ? group.io_device_weight : group.io_default_weight;
+    weight = static_cast<u32>(value);
+    group.io_share.weight.store(group.io_device_weight ? group.io_device_weight : group.io_default_weight);
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
+    usize pos = 0;
+    const auto parsed = parse_io_device(text, length, pos);
+    if (parsed != MINIOS_FS_ERROR_NONE_CODE) {
+        return parsed;
     }
     // Zero is invalid input, so it can represent an omitted field. Merge
     // under the group lock only after validating the complete update.
@@ -2914,8 +3003,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (result < 0) {
             return static_cast<isize>(result);
         }
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
-        const auto result = update_io_max(*data->group, text, length);
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND ||
+               data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND) {
+        const auto weight = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND;
+        const auto result =
+            weight ? update_io_weight(*data->group, text, length) : update_io_max(*data->group, text, length);
         if (result != MINIOS_FS_ERROR_NONE_CODE) {
             return static_cast<isize>(result);
         }

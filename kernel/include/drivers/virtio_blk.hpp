@@ -22,6 +22,15 @@ struct Completion {
 // Must not sleep, allocate or issue I/O. Passing nullptr disables observation.
 using CompletionObserver = void (*)(const Completion& sample);
 void set_completion_observer(CompletionObserver observer);
+// Optional synchronous request arbitration. Installed once at boot; hooks
+// and their context outlive the device. enter runs with IRQs off before the
+// device lock, leave after unlock on every path. Neither hook may sleep,
+// allocate, or submit I/O. The admission cookie is owned by the hook pair.
+struct DispatchHooks {
+    void* (*enter)(u64 block, bool flush);
+    void (*leave)(void* cookie);
+};
+void set_dispatch_hooks(const DispatchHooks& hooks);
 // 串行设备自测用，丢弃下一次请求的完成通知。注入和实际提交由同一队列锁保护。
 void drop_next_completion();
 bool is_real_virtio();

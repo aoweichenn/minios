@@ -18300,6 +18300,7 @@ constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PRESSURE[] = "/tmp/abi/cgroup-mount/cgroup.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT[] = "/tmp/abi/cgroup-mount/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX[] = "/tmp/abi/cgroup-mount/io.max";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_WEIGHT[] = "/tmp/abi/cgroup-mount/io.weight";
 constexpr char MINIOS_LAB_FS_CPUSET_ROOT_CPUS[] = "/tmp/abi/cgroup-mount/cpuset.cpus";
 constexpr char MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE[] = "/tmp/abi/cgroup-mount/cpuset.cpus.effective";
 constexpr char MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED[] = "/tmp/abi/cgroup-mount/cpuset.cpus.isolated";
@@ -18327,6 +18328,7 @@ constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_STAT[] = "/tmp/abi/cgroup-mount/pa
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_MAX[] = "/tmp/abi/cgroup-mount/parent/io.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT[] = "/tmp/abi/cgroup-mount/parent/child/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX[] = "/tmp/abi/cgroup-mount/parent/child/io.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_WEIGHT[] = "/tmp/abi/cgroup-mount/parent/child/io.weight";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_IO_STAT[] = "/tmp/abi/cgroup-mount/thread-root/threaded/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH[] = "/tmp/abi/cgroup-mount/parent/child/memory.high";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_LOW[] = "/tmp/abi/cgroup-mount/parent/child/memory.low";
@@ -28061,6 +28063,30 @@ bool cgroup_io_empty(const char* path) {
     return length == 0;
 }
 
+bool cgroup_io_weight_checks() {
+    const auto* const path = MINIOS_LAB_FS_CGROUP_CHILD_IO_WEIGHT;
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_IO_WEIGHT) || !cgroup_file_matches(path, "default 100\n")) {
+        return false;
+    }
+    if (!write_text_to_path(path, "1\n") || !cgroup_file_matches(path, "default 1\n")) {
+        return false;
+    }
+    if (!write_text_to_path(path, "0:1 300\n") || !write_text_to_path(path, " default 10000\n")) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "0\n", ERANGE) || !write_text_to_path_errno(path, "0:1 10001\n", ERANGE)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "9:1 100\n", ENODEV) ||
+        !write_text_to_path_errno(path, "default 200 extra\n", EINVAL)) {
+        return false;
+    }
+    if (!cgroup_file_matches(path, "default 10000\n0:1 300\n") || !write_text_to_path(path, "0:1 default\n")) {
+        return false;
+    }
+    return cgroup_file_matches(path, "default 10000\n");
+}
+
 bool cgroup_io_delegation_checks() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX) ||
         cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT)) {
@@ -28082,7 +28108,13 @@ bool cgroup_io_delegation_checks() {
     if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX, "999:999 wbps=4096\n", ENODEV)) {
         return false;
     }
+    if (running_minios() && !cgroup_io_weight_checks()) {
+        return false;
+    }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "-io\n")) {
+        return false;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_WEIGHT)) {
         return false;
     }
     return cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT) &&
@@ -28114,6 +28146,9 @@ bool cgroup_io_limit_checks() {
         return false;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+io\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_IO_WEIGHT, "default 100\n")) {
         return false;
     }
     if (!write_text_to_path(path, "0:1 wiops=512\n")) {

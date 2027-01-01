@@ -99,6 +99,29 @@ struct VirtioBlkReq {
 
 sync::IrqSpinLock g_blk_lock;
 lib::Atomic<CompletionObserver> g_completion_observer{nullptr};
+lib::Atomic<const DispatchHooks*> g_dispatch_hooks{nullptr};
+
+class DispatchGuard {
+public:
+    DispatchGuard(u64 block, bool flush)
+            : hooks_(g_dispatch_hooks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        if (this->hooks_) {
+            this->cookie_ = this->hooks_->enter(block, flush);
+        }
+    }
+    ~DispatchGuard() {
+        if (this->hooks_) {
+            this->hooks_->leave(this->cookie_);
+        }
+    }
+    DispatchGuard(const DispatchGuard&) = delete;
+    DispatchGuard& operator=(const DispatchGuard&) = delete;
+
+private:
+    arch::IrqGuard irq_{};
+    const DispatchHooks* hooks_;
+    void* cookie_ = nullptr;
+};
 
 // A flush may submit several requests. Accumulate only time spent waiting
 // for the device, including failed completions, and publish outside g_blk_lock.
@@ -715,11 +738,16 @@ void set_completion_observer(CompletionObserver observer) {
     g_completion_observer.store(observer, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
+void set_dispatch_hooks(const DispatchHooks& hooks) {
+    g_dispatch_hooks.store(&hooks, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
 bool read_block(u64 block_no, void* buf) {
     if (block_no >= g_total_blocks) {
         return false;
     }
     DeviceWait wait;
+    const DispatchGuard admission(block_no, false);
     sync::IrqLockGuard g(g_blk_lock);
     if (g_reorder_cache && cache_find_locked(block_no, buf)) {
         return true;
@@ -752,6 +780,7 @@ bool write_block(u64 block_no, const void* buf) {
         return false;
     }
     DeviceWait wait;
+    const DispatchGuard admission(block_no, false);
     sync::IrqLockGuard g(g_blk_lock);
 
     if (g_crashed) {
@@ -777,6 +806,7 @@ bool write_block(u64 block_no, const void* buf) {
 
 bool flush() {
     DeviceWait wait;
+    const DispatchGuard admission(0, true);
     sync::IrqLockGuard guard(g_blk_lock);
     if (g_crashed) {
         return false;

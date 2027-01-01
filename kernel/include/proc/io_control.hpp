@@ -1,8 +1,20 @@
 #pragma once
 
+#include <lib/atomic.hpp>
 #include <lib/types.hpp>
 
 namespace proc {
+
+constexpr u32 MINIOS_PROC_IO_DEFAULT_WEIGHT = 100;
+constexpr u32 MINIOS_PROC_IO_MAX_WEIGHT = 10000;
+
+// Sibling shares for 4 KiB data requests. Configuration is published
+// atomically; the device arbiter exclusively owns the virtual clocks.
+struct IoShare {
+    lib::Atomic<u32> weight{MINIOS_PROC_IO_DEFAULT_WEIGHT};
+    u64 pass = 0;
+    u64 child_clock = 0;
+};
 
 // One device, four independent limits. Zero means unlimited in kernel state.
 struct IoUsage {

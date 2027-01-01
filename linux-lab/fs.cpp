@@ -18243,6 +18243,10 @@ constexpr char MINIOS_LAB_FS_CGROUP_STAT_GROUP[] = "/tmp/abi/cgroup-mount/statgr
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_A[] = "/tmp/abi/cgroup-mount/statgroup/a";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_B[] = "/tmp/abi/cgroup-mount/statgroup/a/b";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_FILE[] = "/tmp/abi/cgroup-mount/statgroup/cgroup.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_DEPTH[] = "/tmp/abi/cgroup-mount/statgroup/cgroup.max.depth";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_DESCENDANTS[] = "/tmp/abi/cgroup-mount/statgroup/cgroup.max.descendants";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_PEER[] = "/tmp/abi/cgroup-mount/statgroup/peer";
+constexpr char MINIOS_LAB_FS_CGROUP_STAT_NESTED[] = "/tmp/abi/cgroup-mount/statgroup/a/b/nested";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_PIDS_CONTROLLERS[] = "/tmp/abi/cgroup-mount/parent/child/cgroup.controllers";
 constexpr char MINIOS_LAB_FS_CGROUP_PIDS_GROUP[] = "/tmp/abi/cgroup-mount/parent/pidsgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_PIDS_GROUP_PROCS[] = "/tmp/abi/cgroup-mount/parent/pidsgroup/cgroup.procs";
@@ -26683,6 +26687,95 @@ bool cgroup_mount_options_match(bool memory_options, bool local_pids = false) {
     return memory_matches && pids == local_pids;
 }
 
+bool cgroup_limit_input_checks(const char* path) {
+    if (!cgroup_file_matches(path, "max\n")) {
+        return false;
+    }
+    if (!write_text_to_path(path, " +0x10\n") || !cgroup_file_matches(path, "16\n")) {
+        return false;
+    }
+    if (!write_text_to_path(path, "010\n") || !cgroup_file_matches(path, "8\n")) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "2147483648\n", ERANGE) || !write_text_to_path_errno(path, "-1\n", ERANGE)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "08", EINVAL) || !write_text_to_path_errno(path, "maxx", EINVAL)) {
+        return false;
+    }
+    if (!cgroup_file_matches(path, "8\n") || !write_text_to_path(path, "2147483647\n")) {
+        return false;
+    }
+    return cgroup_file_matches(path, "max\n");
+}
+
+bool cgroup_creation_rejected(const char* path) {
+    if (mkdir(path, 0755) == 0) {
+        (void)rmdir(path);
+        return false;
+    }
+    return errno == EAGAIN && cgroup_path_missing(path);
+}
+
+bool cgroup_hierarchy_limit_checks() {
+    const auto* const depth = MINIOS_LAB_FS_CGROUP_STAT_DEPTH;
+    const auto* const descendants = MINIOS_LAB_FS_CGROUP_STAT_DESCENDANTS;
+    if (!cgroup_limit_input_checks(depth) || !cgroup_limit_input_checks(descendants)) {
+        return false;
+    }
+    if (!write_text_to_path(depth, "0\n") || !cgroup_creation_rejected(MINIOS_LAB_FS_CGROUP_STAT_A)) {
+        return false;
+    }
+    if (!write_text_to_path(depth, "1\n")) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_A, 0755) != 0) {
+        return false;
+    }
+    if (!cgroup_creation_rejected(MINIOS_LAB_FS_CGROUP_STAT_B) || !write_text_to_path(depth, "max\n")) {
+        return false;
+    }
+    if (!write_text_to_path(descendants, "2\n")) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_B, 0755) != 0) {
+        return false;
+    }
+    if (!cgroup_creation_rejected(MINIOS_LAB_FS_CGROUP_STAT_PEER) ||
+        !cgroup_creation_rejected(MINIOS_LAB_FS_CGROUP_STAT_NESTED)) {
+        return false;
+    }
+    // Lowering a limit leaves existing descendants intact. Removing a
+    // descendant frees exactly one slot once the configured limit permits it.
+    if (!write_text_to_path(descendants, "0\n") || !cgroup_creation_rejected(MINIOS_LAB_FS_CGROUP_STAT_PEER)) {
+        return false;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_descendants 2\n")) {
+        return false;
+    }
+    // Linux may retain dying cgroups after rmdir. Check the initial state
+    // while both descendants are still linked.
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 0\n")) {
+        return false;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_B) != 0) {
+        return false;
+    }
+    if (!write_text_to_path(descendants, "2\n")) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_PEER, 0755) != 0) {
+        return false;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_PEER) != 0) {
+        return false;
+    }
+    if (!write_text_to_path(descendants, "max\n")) {
+        return false;
+    }
+    return mkdir(MINIOS_LAB_FS_CGROUP_STAT_B, 0755) == 0;
+}
+
 bool cgroup_fork_rejected() {
     const auto child = fork();
     if (child < 0) {
@@ -28978,16 +29071,10 @@ int32_t cgroup_mount_child() {
     if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_GROUP, 0755) != 0) {
         return 124;
     }
-    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_A, 0755) != 0) {
-        return 124;
-    }
-    if (mkdir(MINIOS_LAB_FS_CGROUP_STAT_B, 0755) != 0) {
+    if (!cgroup_hierarchy_limit_checks()) {
         return 124;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_descendants 2")) {
-        return 125;
-    }
-    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 0")) {
         return 125;
     }
     if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_B) != 0) {

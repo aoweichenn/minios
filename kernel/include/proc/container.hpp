@@ -174,6 +174,8 @@ struct Cgroup {
     bool hierarchy_ref = false;
     lib::Atomic<bool> threaded{false};
     u32 subtree_controls = 0;
+    u32 max_depth = INT32_MAX;
+    u32 max_descendants = INT32_MAX;
     mutable sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
@@ -437,8 +439,11 @@ usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity)
 void get_cgroup(Cgroup* group);
 // 返回子组并持有一个调用者引用（释放用 destroy_cgroup）；未找到返回空。
 Cgroup* cgroup_lookup_child(Cgroup* parent, const char* name);
-// 创建层级子组；成功后层级持有基础引用，同时返回一个调用者引用。
-Cgroup* cgroup_create_child(Cgroup* parent, const char* name);
+// 修改创建上限与检查祖先额度、挂接新组在注册表锁下串行执行；不删除已有组。
+void cgroup_set_hierarchy_limit(Cgroup& group, bool depth, u32 limit);
+// 创建层级子组；成功后层级持有基础引用，同时返回一个调用者引用。失败返回空，
+// limited 非空时指示是否因祖先额度或内部深度上限被拒绝。最多扫描每层的子树一次。
+Cgroup* cgroup_create_child(Cgroup* parent, const char* name, bool* limited = nullptr);
 // 删除空且无任务的子组并释放层级基础引用。
 bool cgroup_remove_child(Cgroup* parent, const char* name);
 using CgroupChildVisitor = void (*)(void* context, const char* name, u64 id);

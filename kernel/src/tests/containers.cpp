@@ -151,6 +151,30 @@ void check_kernel_charges(void*) {
     KASSERT(!group->memory_current_pages, "failed allocation left a charge");
 }
 
+void check_hierarchy_depth() {
+    constexpr char MINIOS_TESTS_CONTAINERS_DEPTH_CHILD_NAME[] = "depth";
+    const auto before = group_count();
+    auto* const root = root_cgroup();
+    auto* parent = root;
+    for (usize depth = 0; depth < MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT; ++depth) {
+        parent = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_DEPTH_CHILD_NAME);
+        KASSERT(parent, "cgroup: rejected supported depth");
+    }
+    bool limited = false;
+    const auto version = cgroup_hierarchy_version()->load();
+    auto* const overflow = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_DEPTH_CHILD_NAME, &limited);
+    KASSERT(!overflow && limited, "cgroup: accepted unreachable depth");
+    KASSERT(cgroup_hierarchy_version()->load() == version, "cgroup: rejected creation published a hierarchy change");
+    while (parent != root) {
+        auto* const child = parent;
+        parent = child->parent;
+        const auto removed = cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_DEPTH_CHILD_NAME);
+        KASSERT(removed, "cgroup: depth fixture cleanup");
+        destroy_cgroup(child);
+    }
+    KASSERT(group_count() == before, "cgroup: depth fixture leaked");
+}
+
 __attribute__((noinline)) void check_io_limits() {
     constexpr u64 MINIOS_TESTS_CONTAINERS_IO_BYTES = 4096;
     constexpr u64 MINIOS_TESTS_CONTAINERS_IO_READ_BPS = 8192;
@@ -496,6 +520,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_hierarchy_depth();
     check_io_limits();
     check_pressure_switch();
     check_cgroup_pressure_and_oom();

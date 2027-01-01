@@ -62,6 +62,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_PRESSURE_KIND = 42,
     MINIOS_FS_CGROUPFS_IO_STAT_KIND = 43,
     MINIOS_FS_CGROUPFS_IO_MAX_KIND = 44,
+    MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND = 45,
+    MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND = 46,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -316,6 +318,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND;
         return true;
     }
+    if (strcmp(name, "cgroup.max.depth") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND;
+        return true;
+    }
+    if (strcmp(name, "cgroup.max.descendants") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND;
+        return true;
+    }
     if (strcmp(name, "memory.swap.current") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND;
         return true;
@@ -460,7 +470,15 @@ bool is_memory_threshold(CgroupFileKind kind) {
     return protection || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND;
 }
 
+bool is_hierarchy_limit(CgroupFileKind kind) {
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND;
+}
+
 bool cgroup_file_is_writable(CgroupFileKind kind) {
+    if (is_hierarchy_limit(kind)) {
+        return true;
+    }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
         return true;
     }
@@ -1238,6 +1256,19 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_cgroup_stat(group, out);
             break;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND: {
+            const auto depth = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND;
+            sync::IrqLockGuard guard(group->lock);
+            const auto limit = depth ? group->max_depth : group->max_descendants;
+            if (limit == INT32_MAX) {
+                out.append_text("max\n");
+            } else {
+                out.append_u64(limit);
+                out.append_char('\n');
+            }
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND: {
             render_memory_swap_current(group, out);
             break;
@@ -1416,9 +1447,10 @@ Inode* cgroupfs_mkdir(Inode* dir, const char* name, const InodeAttributes&, File
         error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         return nullptr;
     }
-    auto* const child = proc::container::cgroup_create_child(dir_data->group, name);
+    bool limited = false;
+    auto* const child = proc::container::cgroup_create_child(dir_data->group, name, &limited);
     if (!child) {
-        error = FileError::MINIOS_FS_ERROR_FULL_CODE;
+        error = limited ? FileError::MINIOS_FS_ERROR_AGAIN_CODE : FileError::MINIOS_FS_ERROR_FULL_CODE;
         return nullptr;
     }
     auto* const inode = make_cgroup_dir(dir->sb, child);
@@ -1533,6 +1565,8 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cgroup.kill",
                                  "memory.stat",
                                  "cgroup.stat",
+                                 "cgroup.max.depth",
+                                 "cgroup.max.descendants",
                                  "memory.swap.current",
                                  "memory.swap.max",
                                  "memory.swap.events",
@@ -1988,13 +2022,26 @@ bool parse_cgroup_control_int(const char* text, usize length, i64& value) {
     return true;
 }
 
-// Linux uses kstrtoint(..., 0) followed by a [0, 1] range check. Track
-// only zero, one and overflow, but still validate all remaining digits.
-FileError parse_pressure_switch(const char* text, usize length, bool& enabled) {
+// Non-negative subset of kstrtoint(..., 0), with optional "max" for tree limits.
+FileError parse_cgroup_bound(const char* text, usize length, bool allow_max, u32& value) {
     using enum FileError;
+    constexpr u32 MINIOS_FS_CGROUPFS_BOUND_DECIMAL_BASE = 10;
+    constexpr u32 MINIOS_FS_CGROUPFS_BOUND_OCTAL_BASE = 8;
+    constexpr u32 MINIOS_FS_CGROUPFS_BOUND_HEX_BASE = 16;
+    constexpr usize MINIOS_FS_CGROUPFS_BOUND_MAX_LENGTH = sizeof("max") - 1;
     usize pos = 0;
     if (!skip_cgroup_space(text, length, pos)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (allow_max && length - pos >= MINIOS_FS_CGROUPFS_BOUND_MAX_LENGTH) {
+        if (!memcmp(text + pos, "max", MINIOS_FS_CGROUPFS_BOUND_MAX_LENGTH)) {
+            pos += MINIOS_FS_CGROUPFS_BOUND_MAX_LENGTH;
+            if (skip_cgroup_space(text, length, pos)) {
+                return MINIOS_FS_ERROR_INVALID_CODE;
+            }
+            value = INT32_MAX;
+            return MINIOS_FS_ERROR_NONE_CODE;
+        }
     }
     const auto negative = text[pos] == '-';
     if (negative || text[pos] == '+') {
@@ -2007,31 +2054,39 @@ FileError parse_pressure_switch(const char* text, usize length, bool& enabled) {
     const auto prefix = leading_zero && pos + 1 < length;
     const auto hex = prefix && (text[pos + 1] == 'x' || text[pos + 1] == 'X');
     if (hex) {
-        constexpr usize MINIOS_FS_CGROUPFS_PRESSURE_HEX_PREFIX_BYTES = 2;
-        pos += MINIOS_FS_CGROUPFS_PRESSURE_HEX_PREFIX_BYTES;
+        constexpr usize MINIOS_FS_CGROUPFS_BOUND_HEX_PREFIX_BYTES = 2;
+        pos += MINIOS_FS_CGROUPFS_BOUND_HEX_PREFIX_BYTES;
     }
-    const auto last_digit = leading_zero && !hex ? '7' : '9';
+    const auto non_hex_base =
+        leading_zero ? MINIOS_FS_CGROUPFS_BOUND_OCTAL_BASE : MINIOS_FS_CGROUPFS_BOUND_DECIMAL_BASE;
+    const auto base = hex ? MINIOS_FS_CGROUPFS_BOUND_HEX_BASE : non_hex_base;
     const auto start = pos;
-    bool outside = false;
-    enabled = false;
+    value = 0;
     while (pos < length && !is_cgroup_space(text[pos])) {
         const auto ch = text[pos++];
-        const auto digit = ch >= '0' && ch <= last_digit;
-        const auto lower = ch >= 'a' && ch <= 'f';
-        const auto upper = ch >= 'A' && ch <= 'F';
-        const auto letter = hex && (lower || upper);
-        if (!digit && !letter) {
+        auto digit = base;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<u32>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<u32>(ch - 'a') + MINIOS_FS_CGROUPFS_BOUND_DECIMAL_BASE;
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<u32>(ch - 'A') + MINIOS_FS_CGROUPFS_BOUND_DECIMAL_BASE;
+        }
+        if (digit >= base) {
             return MINIOS_FS_ERROR_INVALID_CODE;
         }
-        if (enabled || ch > '1') {
-            outside = true;
+        if (value > (INT32_MAX - digit) / base) {
+            return MINIOS_FS_ERROR_RANGE_CODE;
         }
-        enabled = ch != '0';
+        value = value * base + digit;
     }
     if (start == pos || skip_cgroup_space(text, length, pos)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
-    return outside || (negative && enabled) ? MINIOS_FS_ERROR_RANGE_CODE : MINIOS_FS_ERROR_NONE_CODE;
+    if (negative && value) {
+        return MINIOS_FS_ERROR_RANGE_CODE;
+    }
+    return !allow_max && value > 1 ? MINIOS_FS_ERROR_RANGE_CODE : MINIOS_FS_ERROR_NONE_CODE;
 }
 
 bool parse_memory_oom_group(const char* text, usize length, bool& enabled) {
@@ -2439,13 +2494,19 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (pages != 0 && mm::vmscan::reclaim_cgroup_pages(data->group, static_cast<usize>(pages)) < pages) {
             return static_cast<isize>(MINIOS_FS_ERROR_AGAIN_CODE);
         }
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {
-        bool enabled = false;
-        const auto error = parse_pressure_switch(text, length, enabled);
+    } else if (is_hierarchy_limit(data->kind) || data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {
+        u32 value = 0;
+        const auto hierarchy = is_hierarchy_limit(data->kind);
+        const auto error = parse_cgroup_bound(text, length, hierarchy, value);
         if (error != MINIOS_FS_ERROR_NONE_CODE) {
             return static_cast<isize>(error);
         }
-        proc::container::cgroup_set_pressure(*data->group, enabled);
+        if (hierarchy) {
+            const auto depth = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND;
+            proc::container::cgroup_set_hierarchy_limit(*data->group, depth, value);
+        } else {
+            proc::container::cgroup_set_pressure(*data->group, value != 0);
+        }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND) {
         bool enabled = false;
         if (!parse_memory_oom_group(text, length, enabled)) {

@@ -3,6 +3,7 @@
 #include <drivers/virtio_blk.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/page.hpp>
@@ -702,6 +703,8 @@ void init() {
     g_root_cgroup.children.init();
     g_root_cgroup.id = 1;
     g_root_cgroup.hierarchy_ref = false;
+    g_root_cgroup.max_depth = INT32_MAX;
+    g_root_cgroup.max_descendants = INT32_MAX;
     g_root_cgroup.memory_max_pages = 0;
     g_root_cgroup.cpu_quota_ticks = 0;
     strncpy(g_root_cgroup_namespace.name, "root", sizeof(g_root_cgroup_namespace.name) - 1);
@@ -2389,30 +2392,58 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     return 0;
 }
 
+void cgroup_set_hierarchy_limit(Cgroup& group, bool depth, u32 limit) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    sync::IrqLockGuard guard(group.lock);
+    if (depth) {
+        group.max_depth = limit;
+    } else {
+        group.max_descendants = limit;
+    }
+}
+
+namespace {
+bool hierarchy_allows_child_locked(Cgroup* parent) {
+    usize level = 0;
+    for (auto* group = parent; group; group = group->parent) {
+        if (level >= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT || level >= group->max_depth) {
+            return false;
+        }
+        if (group->max_descendants < MINIOS_PROC_CONTAINER_CGROUP_LIMIT &&
+            count_cgroup_descendants_locked(group) >= group->max_descendants) {
+            return false;
+        }
+        if (group == &g_root_cgroup) {
+            return true;
+        }
+        ++level;
+    }
+    return false;
+}
+}  // namespace
+
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) {
     const auto* const resolved_name = name ? name : "cg";
     if (!valid_cgroup_name(resolved_name)) {
         return nullptr;
     }
-    auto* const cg = allocate_cgroup(resolved_name, mem_max_pages, cpu_quota_ticks, &g_root_cgroup, false);
+    lib::ScopedOwner<Cgroup> cg(allocate_cgroup(resolved_name, mem_max_pages, cpu_quota_ticks, &g_root_cgroup, false));
     if (!cg) {
         return nullptr;
     }
     {
         sync::IrqLockGuard guard(g_ct_lock);
-        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
-            delete cg;
+        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT || !hierarchy_allows_child_locked(&g_root_cgroup)) {
             return nullptr;
         }
         if (find_cgroup_child_locked(&g_root_cgroup, resolved_name)) {
-            delete cg;
             return nullptr;
         }
         g_root_cgroup.children.push_back(&cg->child_link);
-        g_cgroups[g_num_cgroups++] = cg;
+        g_cgroups[g_num_cgroups++] = cg.get();
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
-    return cg;
+    return cg.release();
 }
 
 Cgroup* cgroup_lookup_child(Cgroup* parent, const char* name) {
@@ -2428,30 +2459,34 @@ Cgroup* cgroup_lookup_child(Cgroup* parent, const char* name) {
     return child;
 }
 
-Cgroup* cgroup_create_child(Cgroup* parent, const char* name) {
+Cgroup* cgroup_create_child(Cgroup* parent, const char* name, bool* limited) {
+    if (limited) {
+        *limited = false;
+    }
     if (!parent || !valid_cgroup_name(name)) {
         return nullptr;
     }
-    auto* const cg = allocate_cgroup(name, 0, 0, parent, true);
+    lib::ScopedOwner<Cgroup> cg(allocate_cgroup(name, 0, 0, parent, true));
     if (!cg) {
         return nullptr;
     }
     {
         sync::IrqLockGuard guard(g_ct_lock);
-        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT) {
-            delete cg;
+        if (!hierarchy_allows_child_locked(parent)) {
+            if (limited) {
+                *limited = true;
+            }
             return nullptr;
         }
-        if (find_cgroup_child_locked(parent, name)) {
-            delete cg;
+        if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT || find_cgroup_child_locked(parent, name)) {
             return nullptr;
         }
         parent->children.push_back(&cg->child_link);
-        g_cgroups[g_num_cgroups++] = cg;
-        get_cgroup(cg);
+        g_cgroups[g_num_cgroups++] = cg.get();
+        get_cgroup(cg.get());
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
-    return cg;
+    return cg.release();
 }
 
 bool cgroup_remove_child(Cgroup* parent, const char* name) {

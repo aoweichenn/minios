@@ -149,6 +149,8 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 ### `cpu.stat` 运行时间（待验证）
 
+未委派 `cpu` 的组仍能读取 `cpu.stat` 的三项基本时间，`cpu.stat.local` 为空。父组写 `+cpu` 后出现带宽字段和控制文件。撤销后原控制文件描述符读写返回 `ENODEV`，再次委派会创建新的控制文件；两份统计文件均为只读，生命周期跟随组。
+
 `cpu.max` 的单值写入保留原周期，与 `cpu.max.burst` 在组锁内交叉校验。后代也消耗父组额度。`nr_periods`、`nr_throttled`、`throttled_usec`、`nr_bursts` 和 `burst_usec` 反映本级带宽控制器，祖先和子组的周期不会相加。`cpu.stat.local` 的 `throttled_usec` 反映直接成员因任一级配额耗尽而等待的时间，即使本组自身不限额也可以增长。
 
 `usage_usec` 是 `user_usec` 与 `system_usec` 的饱和总和，三者均包含后代。线程迁出、退出和删除子组均保留已有用量。Linux 对照按纳秒分别换算三项，允许两项相加比总量少 1 微秒；MiniOS 对未饱和计数要求精确相等。

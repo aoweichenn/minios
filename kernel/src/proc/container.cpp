@@ -616,8 +616,13 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
     sync::IrqLockGuard membership(task.cgroup_membership_lock);
     auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
     if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE && full_us) {
-        sync::IrqLockGuard guard(cursor->lock);
-        cursor->cpu_local_throttled_us = pressure_add_saturating(cursor->cpu_local_throttled_us, full_us);
+        for (auto* owner = cursor; owner; owner = owner->memory_parent) {
+            sync::IrqLockGuard guard(owner->lock);
+            if (owner->cpu_delegated()) {
+                owner->cpu_local_throttled_us = pressure_add_saturating(owner->cpu_local_throttled_us, full_us);
+                break;
+            }
+        }
     }
     if (transfer && transfer->operations) {
         account_transfer(task, cursor, *transfer, some_us);
@@ -1829,6 +1834,7 @@ CgroupCpuStats cgroup_cpu_stats(Cgroup& group, u64 now) {
     sync::IrqLockGuard guard(group.lock);
     return {.user_ticks = group.cpu_user_ticks,
             .system_ticks = group.cpu_system_ticks,
+            .delegated = group.cpu_delegated(),
             .periods = group.cpu_periods,
             .throttles = group.cpu_throttles,
             .throttled_ticks = throttled_ticks_locked(group, now),
@@ -1840,6 +1846,7 @@ CgroupCpuStats cgroup_cpu_stats(Cgroup& group, u64 now) {
 namespace {
 constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL = -22;
 constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE = -34;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV = -19;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_LEVELS] = {
     88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904,
     3906,  3121,  2501,  1991,  1586,  1277,  1024,  820,   655,   526,   423,  335,  272,  215,
@@ -1925,53 +1932,60 @@ i64 cgroup_cpu_weight_nice_value(const Cgroup* group) {
     return static_cast<i64>(best) - (-MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN);
 }
 
-i64 cgroup_set_cpu_weight(Cgroup* group, u64 weight) {
+namespace {
+i64 set_cpu_shares(CpuControl control, u64 shares) {
+    auto& group = control.group;
+    {
+        sync::IrqLockGuard guard(group.lock);
+        if (!control.current_locked()) {
+            return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV;
+        }
+        if (&group == &g_root_cgroup || group.cpu_idle_request.load()) {
+            return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+        }
+        group.cpu_shares.store(shares, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    }
+    cgroup_refresh_all_task_weights();
+    return 0;
+}
+}  // namespace
+
+i64 cgroup_set_cpu_weight(CpuControl control, u64 weight) {
     if (weight < MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN || weight > MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE;
     }
-    if (!group || group == &g_root_cgroup) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    group->cpu_shares.store(cgroup_cpu_shares_from_weight(weight), lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    cgroup_refresh_all_task_weights();
-    return 0;
+    return set_cpu_shares(control, cgroup_cpu_shares_from_weight(weight));
 }
 
-i64 cgroup_set_cpu_weight_nice(Cgroup* group, i64 nice) {
+i64 cgroup_set_cpu_weight_nice(CpuControl control, i64 nice) {
     if (nice < MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN || nice > MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MAX) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ERANGE;
     }
-    if (!group || group == &g_root_cgroup) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
     const auto index = static_cast<usize>(nice - MINIOS_PROC_CONTAINER_CGROUP_CPU_NICE_MIN);
-    group->cpu_shares.store(MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[index],
-                            lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    cgroup_refresh_all_task_weights();
-    return 0;
+    return set_cpu_shares(control, MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_NICE_WEIGHTS[index]);
 }
 
-i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle) {
-    if (!group || group == &g_root_cgroup) {
+i64 cgroup_set_cpu_idle(CpuControl control, i64 idle) {
+    auto& group = control.group;
+    if (&group == &g_root_cgroup) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
     if (idle < 0 || idle > 1) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
     const auto requested = idle == 1;
-    if (group->cpu_idle_request.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) == requested) {
-        return 0;
+    {
+        sync::IrqLockGuard guard(group.lock);
+        if (!control.current_locked()) {
+            return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV;
+        }
+        if (group.cpu_idle_request.load() == requested) {
+            return 0;
+        }
+        group.cpu_idle_request.store(requested);
+        group.cpu_shares.store(requested ? MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_IDLE
+                                         : MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT);
     }
-    group->cpu_idle_request.store(requested, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    group->cpu_shares.store(requested ? MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_IDLE
-                                      : MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT,
-                            lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     cgroup_refresh_all_task_weights();
     return 0;
 }
@@ -1992,8 +2006,12 @@ bool valid_cpu_bandwidth(u64 quota_us, u64 burst_us) {
 }
 }  // namespace
 
-i64 cgroup_set_cpu_limits(Cgroup& group, u64 quota_us, u64 period_us) {
+i64 cgroup_set_cpu_limits(CpuControl control, u64 quota_us, u64 period_us) {
+    auto& group = control.group;
     sync::IrqLockGuard guard(group.lock);
+    if (!control.current_locked()) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV;
+    }
     if (&group == &g_root_cgroup || !valid_cpu_bandwidth(quota_us, group.cpu_burst_us)) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
@@ -2019,11 +2037,15 @@ i64 cgroup_set_cpu_limits(Cgroup& group, u64 quota_us, u64 period_us) {
     return 0;
 }
 
-i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us) {
-    if (!group || group == &g_root_cgroup) {
+i64 cgroup_set_cpu_burst(CpuControl control, u64 burst_us) {
+    auto* const group = &control.group;
+    if (group == &g_root_cgroup) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
     sync::IrqLockGuard guard(group->lock);
+    if (!control.current_locked()) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV;
+    }
     if (!valid_cpu_bandwidth(group->cpu_quota_us, burst_us)) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
@@ -2039,16 +2061,21 @@ i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us) {
     return 0;
 }
 
-void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent) {
-    if (!group) {
-        return;
+i64 cgroup_set_cpu_uclamp(CpuControl control, bool minimum, u64 percent) {
+    auto& group = control.group;
+    if (&group == &g_root_cgroup || percent > MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
-    sync::IrqLockGuard guard(group->lock);
+    sync::IrqLockGuard guard(group.lock);
+    if (!control.current_locked()) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_ENODEV;
+    }
     if (minimum) {
-        group->cpu_uclamp_min_percent = percent;
+        group.cpu_uclamp_min_percent = percent;
     } else {
-        group->cpu_uclamp_max_percent = percent;
+        group.cpu_uclamp_max_percent = percent;
     }
+    return 0;
 }
 
 void cgroup_refresh_task_weight(sched::Task& task) {
@@ -2437,6 +2464,36 @@ void refresh_cpuset_member(sched::Task* task, void*) {
     }
 }
 
+// Registry and child lock held. CPU time belongs to the core hierarchy;
+// policy, bandwidth and local waits belong to this controller incarnation.
+void change_cpu_delegation_locked(Cgroup& child, bool enabled) {
+    if (child.cpu_delegated() == enabled) {
+        return;
+    }
+    child.cpu_quota_ticks = 0;
+    child.cpu_period_ticks = us_to_cpu_ticks(MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US);
+    child.cpu_quota_us = 0;
+    child.cpu_period_us = MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US;
+    child.cpu_burst_us = 0;
+    child.cpu_burst_ticks = 0;
+    child.cpu_burst_credits_ticks = 0;
+    child.period_start = 0;
+    child.cpu_used_ticks = 0;
+    child.cpu_periods = 0;
+    child.cpu_throttles = 0;
+    child.cpu_blocked_until.store(0);
+    child.cpu_blocked_since = 0;
+    child.cpu_throttled_ticks = 0;
+    child.cpu_local_throttled_us = 0;
+    child.cpu_nr_bursts = 0;
+    child.cpu_burst_ticks_used = 0;
+    child.cpu_idle_request.store(false);
+    child.cpu_shares.store(MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT);
+    child.cpu_uclamp_min_percent = 0;
+    child.cpu_uclamp_max_percent = MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE;
+    child.cpu_epoch.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
 i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
@@ -2502,6 +2559,14 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
         sync::IrqLockGuard guard(group->lock);
         group->subtree_controls = (current | to_enable) & ~to_disable;
     }
+    if ((to_enable | to_disable) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
+        const auto enabled = (to_enable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) != 0;
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto& child = *lib::container_of(link, &Cgroup::child_link);
+            sync::IrqLockGuard guard(child.lock);
+            change_cpu_delegation_locked(child, enabled);
+        }
+    }
     if ((to_enable | to_disable) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT) {
         for (auto* link = group->children.next; link != &group->children; link = link->next) {
             auto* const child = lib::container_of(link, &Cgroup::child_link);
@@ -2554,6 +2619,9 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
 
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     const auto result = update_subtree_control(group, enable, disable);
+    if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT)) {
+        cgroup_refresh_all_task_weights();
+    }
     if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT)) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
         notify_partition_changes();
@@ -2771,6 +2839,8 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
             return nullptr;
         }
         cg->memory_parent = &g_root_cgroup;
+        const auto controls = cgroup_subtree_controls_locked(&g_root_cgroup);
+        cg->cpu_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) ? 1 : 0);
         g_root_cgroup.children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -2815,6 +2885,8 @@ Cgroup* cgroup_create_child(Cgroup* parent, const char* name, bool* limited) {
         }
         get_cgroup(parent);
         cg->memory_parent = parent;
+        const auto controls = cgroup_subtree_controls_locked(parent);
+        cg->cpu_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) ? 1 : 0);
         parent->children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         get_cgroup(cg.get());
@@ -2848,6 +2920,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
             // No writer can reset a removed group's limit. Ancestor limits
             // still apply to every outstanding dirty page.
             child->io_limiter.configure({});
+            change_cpu_delegation_locked(*child, false);
         }
         had_hierarchy_ref = child->hierarchy_ref;
         refresh = !child->cpuset_cpus.empty() || !child->cpuset.exclusive.empty();

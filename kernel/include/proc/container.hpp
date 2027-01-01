@@ -292,6 +292,7 @@ struct VirtualMemoryEvents {
 struct CgroupCpuStats {
     u64 user_ticks = 0;
     u64 system_ticks = 0;
+    bool delegated = false;
     u64 periods = 0;
     u64 throttles = 0;
     u64 throttled_ticks = 0;
@@ -398,6 +399,10 @@ struct Cgroup {
     u64 memory_swap_high_events = 0;
     u64 memory_swap_max_events = 0;
     u64 memory_swap_fail_events = 0;
+    // Odd generations have a CPU controller. The registry and group
+    // locks serialize changes; cached inodes pin one generation by value.
+    lib::Atomic<u64> cpu_epoch{1};
+    [[nodiscard]] bool cpu_delegated() const { return (this->cpu_epoch.load() & 1) != 0; }
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
     u64 cpu_period_ticks =
         MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US;
@@ -640,15 +645,27 @@ struct DescendantCounts {
 // 设置组调度控制项；weight 对应 cpu.weight，shares 直接保持 Linux nice 表权重。
 [[nodiscard]] u64 cgroup_cpu_weight_value(const Cgroup* group);
 [[nodiscard]] i64 cgroup_cpu_weight_nice_value(const Cgroup* group);
-[[nodiscard]] i64 cgroup_set_cpu_weight(Cgroup* group, u64 weight);
-[[nodiscard]] i64 cgroup_set_cpu_weight_nice(Cgroup* group, i64 nice);
-[[nodiscard]] i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle);
+// Borrow one CPU controller incarnation. Callers pin the group. Each
+// setter checks the generation under the group lock before modifying it.
+// Stale handles return -ENODEV; invalid input leaves the controller intact.
+// Weight and idle updates refresh task weights after unlocking, O(tasks *
+// depth); bandwidth and clamp updates are O(1). No heap allocation.
+struct CpuControl {
+    Cgroup& group;
+    u64 epoch;
+    [[nodiscard]] bool current_locked() const {
+        return (this->epoch & 1) && this->epoch == this->group.cpu_epoch.load();
+    }
+};
+[[nodiscard]] i64 cgroup_set_cpu_weight(CpuControl control, u64 weight);
+[[nodiscard]] i64 cgroup_set_cpu_weight_nice(CpuControl control, i64 nice);
+[[nodiscard]] i64 cgroup_set_cpu_idle(CpuControl control, i64 idle);
 // Zero quota disables the limit. Zero period preserves the existing value.
 // Validate against the current burst and commit under one group lock.
 // Returns -EINVAL without mutation on failure. O(1), caller pins group.
-[[nodiscard]] i64 cgroup_set_cpu_limits(Cgroup& group, u64 quota_us, u64 period_us);
-[[nodiscard]] i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us);
-void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent);
+[[nodiscard]] i64 cgroup_set_cpu_limits(CpuControl control, u64 quota_us, u64 period_us);
+[[nodiscard]] i64 cgroup_set_cpu_burst(CpuControl control, u64 burst_us);
+[[nodiscard]] i64 cgroup_set_cpu_uclamp(CpuControl control, bool minimum, u64 percent);
 // 以采样结束时任务所在组为起点，逐级累计到启用 PSI 的祖先。耗时 O(层数)，不分配。
 // full 计入 some；同步块 I/O 仅在子树只有一个任务时计 full。调用者不得持有组锁。
 void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us);

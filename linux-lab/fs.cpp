@@ -33402,6 +33402,66 @@ int32_t cgroup_memory_peak_fd_checks() {
     return result;
 }
 
+bool cgroup_cpu_base_stats() {
+    constexpr char MINIOS_LAB_FS_CPU_BASE_USAGE[] = "usage_usec ";
+    constexpr char MINIOS_LAB_FS_CPU_BASE_SYSTEM[] = "system_usec ";
+    constexpr char MINIOS_LAB_FS_CPU_BASE_PERIODS[] = "nr_periods ";
+    const auto* const path = MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT;
+    if (!cgroup_file_contains(path, MINIOS_LAB_FS_CPU_BASE_USAGE) ||
+        !cgroup_file_contains(path, MINIOS_LAB_FS_CPU_BASE_SYSTEM)) {
+        return false;
+    }
+    if (cgroup_file_contains(path, MINIOS_LAB_FS_CPU_BASE_PERIODS)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_CGROUP_CHILD_CPU_STAT_LOCAL, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char byte = 0;
+    const auto empty = !read(fd, &byte, 1);
+    (void)close(fd);
+    return empty && cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX);
+}
+
+bool cgroup_cpu_redelegate() {
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_ENABLE[] = "+cpu\n";
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_DISABLE[] = "-cpu\n";
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_QUOTA[] = "20000 80000\n";
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_BURST[] = "10000\n";
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_IDLE[] = "1\n";
+    constexpr char MINIOS_LAB_FS_CPU_DELEGATE_MIN[] = "25\n";
+    const auto* const control = MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL;
+    if (!cgroup_cpu_base_stats() || !write_text_to_path(control, MINIOS_LAB_FS_CPU_DELEGATE_ENABLE)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX, MINIOS_LAB_FS_CPU_DELEGATE_QUOTA) ||
+        !write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX_BURST, MINIOS_LAB_FS_CPU_DELEGATE_BURST)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_CPU_IDLE, MINIOS_LAB_FS_CPU_DELEGATE_IDLE)) {
+        return false;
+    }
+    if (running_minios() &&
+        !write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_CPU_UCLAMP_MIN, MINIOS_LAB_FS_CPU_DELEGATE_MIN)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX, O_RDWR);
+    if (fd < 0) {
+        return false;
+    }
+    const auto revoked = write_text_to_path(control, MINIOS_LAB_FS_CPU_DELEGATE_DISABLE) && cgroup_cpu_base_stats();
+    const auto enabled = revoked && write_text_to_path(control, MINIOS_LAB_FS_CPU_DELEGATE_ENABLE);
+    char byte = 0;
+    const auto stale_read = read(fd, &byte, 1) == -1 && errno == ENODEV;
+    const auto stale_write =
+        write(fd, MINIOS_LAB_FS_CPU_DELEGATE_QUOTA, sizeof(MINIOS_LAB_FS_CPU_DELEGATE_QUOTA) - 1) == -1 &&
+        errno == ENODEV;
+    (void)close(fd);
+    // The ordinary control checks below verify every default after re-creation.
+    return enabled && (stale_read && stale_write);
+}
+
 bool cgroup_cpu_write_matches(const char* write_path, const char* value, const char* read_path, const char* expected) {
     if (!write_text_to_path(write_path, value)) {
         return false;
@@ -37029,6 +37089,9 @@ int32_t cgroup_mount_child() {
         return 63;
     }
     if (!cgroup_hugetlb_controls()) {
+        return 63;
+    }
+    if (!cgroup_cpu_redelegate()) {
         return 63;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids\n")) {

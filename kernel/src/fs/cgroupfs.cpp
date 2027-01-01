@@ -123,6 +123,18 @@ struct CgroupDirData {
 struct CgroupFileData {
     proc::Cgroup* group = nullptr;
     CgroupFileKind kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND;
+    u64 cpu_epoch = 0;
+    [[nodiscard]] bool cpu_stats() const {
+        return this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND ||
+               this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND;
+    }
+    [[nodiscard]] bool revoked() const {
+        if (this->cpu_stats()) {
+            return this->group->events_revoked.load();
+        }
+        return this->cpu_epoch && this->cpu_epoch != this->group->cpu_epoch.load();
+    }
+    [[nodiscard]] proc::container::CpuControl cpu_control() const { return {*this->group, this->cpu_epoch}; }
 };
 
 struct CgroupSnapshot {
@@ -537,8 +549,6 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
             return true;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_NICE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND:
@@ -655,6 +665,9 @@ bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
     u32 bit = 0;
     if (!cgroup_kind_controller_bit(kind, bit)) {
         return true;
+    }
+    if (bit == proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
+        return group->cpu_delegated();
     }
     if (bit == proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT && group == proc::container::root_cgroup()) {
         return false;
@@ -1125,6 +1138,11 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(proc::CgroupCpuStats::microseconds(stats.user_ticks));
     out.append_text(MINIOS_FS_CGROUPFS_CPU_SYSTEM_KEY);
     out.append_u64(proc::CgroupCpuStats::microseconds(stats.system_ticks));
+    if (!stats.delegated) {
+        constexpr char MINIOS_FS_CGROUPFS_CPU_STAT_END[] = "\n";
+        out.append_text(MINIOS_FS_CGROUPFS_CPU_STAT_END);
+        return;
+    }
     out.append_text(MINIOS_FS_CGROUPFS_CPU_PERIODS_KEY);
     out.append_u64(stats.periods);
     out.append_text("\nnr_throttled ");
@@ -1140,6 +1158,9 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
 
 void render_cpu_stat_local(proc::Cgroup* group, CgroupOutput& out) {
     const auto stats = proc::container::cgroup_cpu_stats(*group, arch::timer::ticks());
+    if (!stats.delegated) {
+        return;
+    }
     out.append_text("throttled_usec ");
     out.append_u64(stats.local_throttled_us);
     out.append_text("\n");
@@ -1866,7 +1887,7 @@ Inode* make_cgroup_dir(Superblock* sb, proc::Cgroup* group) {
     return inode;
 }
 
-Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind) {
+Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind, u64 cpu_epoch) {
     if (!sb || !group) {
         return nullptr;
     }
@@ -1876,6 +1897,7 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     }
     data->group = group;
     data->kind = kind;
+    data->cpu_epoch = cpu_epoch;
     proc::container::get_cgroup(group);
     auto* const inode = new Inode();
     if (!inode) {
@@ -1888,7 +1910,8 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     inode->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     const auto memory_stats = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND ||
                               kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND;
-    if (memory_stats || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND) {
+    const auto stats = memory_stats || data->cpu_stats();
+    if (stats || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND) {
         constexpr u32 MINIOS_FS_CGROUPFS_STATS_READ_MODE = 0444;
         inode->mode = MINIOS_FS_CGROUPFS_STATS_READ_MODE;
     }
@@ -1946,21 +1969,23 @@ LookupResult cgroupfs_lookup(Inode* dir, const char* name, Inode* cached) {
         if (!cgroup_kind_available(dir_data->group, kind)) {
             return {};
         }
-        if (cached) {
-            if (cached->sb == dir->sb) {
-                if (cached->iops == &MINIOS_FS_CGROUPFS_FILE_INODE_OPS) {
-                    auto* const old = static_cast<CgroupFileData*>(cached->fs_priv);
-                    if (old) {
-                        if (old->group == dir_data->group) {
-                            if (old->kind == kind) {
-                                return {cached};
-                            }
-                        }
-                    }
-                }
+        u32 bit = 0;
+        u64 cpu_epoch = 0;
+        if (cgroup_kind_controller_bit(kind, bit) && bit == proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
+            cpu_epoch = dir_data->group->cpu_epoch.load();
+            if (!(cpu_epoch & 1)) {
+                return {};
             }
         }
-        auto* const inode = make_cgroup_file(dir->sb, dir_data->group, kind);
+        const auto same_mount = cached && cached->sb == dir->sb;
+        if (same_mount && cached->iops == &MINIOS_FS_CGROUPFS_FILE_INODE_OPS) {
+            const auto* const old = static_cast<CgroupFileData*>(cached->fs_priv);
+            const auto same_group = old && old->group == dir_data->group;
+            if (same_group && (old->kind == kind && old->cpu_epoch == cpu_epoch)) {
+                return {cached};
+            }
+        }
+        auto* const inode = make_cgroup_file(dir->sb, dir_data->group, kind, cpu_epoch);
         if (!inode) {
             return {.failed = true, .error = MINIOS_FS_ERROR_MEMORY_CODE};
         }
@@ -2260,6 +2285,9 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
     if (!data || !data->group) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
+    if (data->revoked()) {
+        return static_cast<isize>(MINIOS_FS_ERROR_NO_DEVICE_CODE);
+    }
     if (!cgroup_kind_available(data->group, data->kind)) {
         return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
     }
@@ -2289,6 +2317,9 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
         state->has_snapshot = true;
     }
     auto* const snapshot = &state->snapshot;
+    if (data->revoked()) {
+        return static_cast<isize>(MINIOS_FS_ERROR_NO_DEVICE_CODE);
+    }
     const auto partition = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND;
     if (partition && state->partition_epoch != data->group->partition_epoch.load()) {
         return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
@@ -3261,6 +3292,9 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!data || !data->group) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
+    if (data->revoked()) {
+        return static_cast<isize>(MINIOS_FS_ERROR_NO_DEVICE_CODE);
+    }
     const auto pressure = is_pressure_resource(data->kind);
     if (file->offset != 0 && !pressure) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
@@ -3416,7 +3450,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (!parse_cpu_max_update(text, length, quota_us, period_us)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        const auto error = proc::container::cgroup_set_cpu_limits(*data->group, quota_us, period_us);
+        const auto error = proc::container::cgroup_set_cpu_limits(data->cpu_control(), quota_us, period_us);
         if (error) {
             return error;
         }
@@ -3425,7 +3459,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (!parse_cpu_u64_full(text, length, weight)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        const auto changed = proc::container::cgroup_set_cpu_weight(data->group, weight);
+        const auto changed = proc::container::cgroup_set_cpu_weight(data->cpu_control(), weight);
         if (changed < 0) {
             return static_cast<isize>(changed);
         }
@@ -3434,7 +3468,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (!parse_cgroup_control_int(text, length, nice)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        const auto changed = proc::container::cgroup_set_cpu_weight_nice(data->group, nice);
+        const auto changed = proc::container::cgroup_set_cpu_weight_nice(data->cpu_control(), nice);
         if (changed < 0) {
             return static_cast<isize>(changed);
         }
@@ -3443,7 +3477,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (!parse_cgroup_control_int(text, length, idle)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        const auto changed = proc::container::cgroup_set_cpu_idle(data->group, idle);
+        const auto changed = proc::container::cgroup_set_cpu_idle(data->cpu_control(), idle);
         if (changed < 0) {
             return static_cast<isize>(changed);
         }
@@ -3452,7 +3486,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (!parse_cpu_u64_full(text, length, burst_us)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        const auto changed = proc::container::cgroup_set_cpu_burst(data->group, burst_us);
+        const auto changed = proc::container::cgroup_set_cpu_burst(data->cpu_control(), burst_us);
         if (changed < 0) {
             return static_cast<isize>(changed);
         }
@@ -3464,7 +3498,10 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
             return static_cast<isize>(range_error ? MINIOS_FS_ERROR_RANGE_CODE : MINIOS_FS_ERROR_INVALID_CODE);
         }
         const auto minimum = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND;
-        proc::container::cgroup_set_cpu_uclamp(data->group, minimum, percent);
+        const auto changed = proc::container::cgroup_set_cpu_uclamp(data->cpu_control(), minimum, percent);
+        if (changed < 0) {
+            return changed;
+        }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND) {
         bool limited = false;
         u64 limit = 0;

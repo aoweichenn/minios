@@ -673,7 +673,7 @@ void check_cpu_bandwidth_tree() {
     const auto after = cgroup_cpu_stats(*parent, period);
     KASSERT(after.throttled_ticks == period - exhausted && after.periods == 1, "throttle duration");
     KASSERT(right->charge_tick(period) == period, "same-tick sibling charge lost");
-    KASSERT(cgroup_set_cpu_limits(*parent, 0, 0) == 0, "lifting parent quota");
+    KASSERT(cgroup_set_cpu_limits({*parent, parent->cpu_epoch.load()}, 0, 0) == 0, "lifting parent quota");
     KASSERT(!right->cpu_throttled(period), "stale throttle after unlimited update");
 }
 
@@ -725,31 +725,37 @@ __attribute__((noinline)) void check_cgroup_controls() {
 
     auto* const cpu_ctl = new Cgroup();
     KASSERT(cpu_ctl, "cgroup cpu control fixture");
-    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 0) == -34, "cpu.weight 下界未拒绝");
-    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 500) == 0, "cpu.weight 写入失败");
+    const CpuControl control{*cpu_ctl, cpu_ctl->cpu_epoch.load()};
+    KASSERT(cgroup_set_cpu_weight(control, 0) == -34, "cpu.weight 下界未拒绝");
+    KASSERT(cgroup_set_cpu_weight(control, 500) == 0, "cpu.weight 写入失败");
     KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 500, "cpu.weight 回读错误");
     KASSERT(cgroup_cpu_weight_nice_value(cpu_ctl) == -7, "cpu.weight nice 映射错误");
-    KASSERT(cgroup_set_cpu_weight_nice(cpu_ctl, -20) == 0, "cpu.weight.nice 写入失败");
+    KASSERT(cgroup_set_cpu_weight_nice(control, -20) == 0, "cpu.weight.nice 写入失败");
     KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 8668, "cpu.weight.nice 映射错误");
-    KASSERT(cgroup_set_cpu_idle(cpu_ctl, 1) == 0, "cpu.idle 写入失败");
+    KASSERT(cgroup_set_cpu_idle(control, 1) == 0, "cpu.idle 写入失败");
     KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 1, "cpu.idle 权重显示错误");
     KASSERT(cgroup_cpu_weight_nice_value(cpu_ctl) == 19, "cpu.idle nice 显示错误");
-    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 50) == -22, "idle 组仍接受权重写入");
-    KASSERT(cgroup_set_cpu_idle(cpu_ctl, 0) == 0, "退出 idle 失败");
+    KASSERT(cgroup_set_cpu_weight(control, 50) == -22, "idle 组仍接受权重写入");
+    KASSERT(cgroup_set_cpu_idle(control, 0) == 0, "退出 idle 失败");
     KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 100, "退出 idle 未恢复默认权重");
     constexpr u64 MINIOS_TESTS_CPU_LIMIT_QUOTA_US = 50000;
     constexpr u64 MINIOS_TESTS_CPU_LIMIT_PERIOD_US = 100000;
-    KASSERT(!cgroup_set_cpu_limits(*cpu_ctl, MINIOS_TESTS_CPU_LIMIT_QUOTA_US, MINIOS_TESTS_CPU_LIMIT_PERIOD_US),
+    KASSERT(!cgroup_set_cpu_limits(control, MINIOS_TESTS_CPU_LIMIT_QUOTA_US, MINIOS_TESTS_CPU_LIMIT_PERIOD_US),
             "CPU limit update");
-    KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50001) == -22, "burst 超过配额未拒绝");
-    KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50000) == 0, "burst 写入失败");
+    KASSERT(cgroup_set_cpu_burst(control, 50001) == -22, "burst 超过配额未拒绝");
+    KASSERT(cgroup_set_cpu_burst(control, 50000) == 0, "burst 写入失败");
     KASSERT(cpu_ctl->cpu_burst_us == 50000, "burst 回读错误");
-    KASSERT(cgroup_set_cpu_limits(*cpu_ctl, MINIOS_TESTS_CPU_LIMIT_QUOTA_US - 1, 0) < 0, "quota below burst");
+    KASSERT(cgroup_set_cpu_limits(control, MINIOS_TESTS_CPU_LIMIT_QUOTA_US - 1, 0) < 0, "quota below burst");
     KASSERT(cpu_ctl->cpu_quota_us == MINIOS_TESTS_CPU_LIMIT_QUOTA_US, "failed quota update changed budget");
-    KASSERT(!cgroup_set_cpu_limits(*cpu_ctl, 0, 0), "unlimited single field");
+    KASSERT(!cgroup_set_cpu_limits(control, 0, 0), "unlimited single field");
     KASSERT(cpu_ctl->cpu_period_us == MINIOS_TESTS_CPU_LIMIT_PERIOD_US, "single field changed period");
-    cgroup_set_cpu_uclamp(cpu_ctl, true, 1234);
+    KASSERT(!cgroup_set_cpu_uclamp(control, true, 1234), "CPU clamp update");
     KASSERT(cpu_ctl->cpu_uclamp_min_percent == 1234, "uclamp 写入失败");
+    cpu_ctl->cpu_epoch.fetch_add(1);
+    cpu_ctl->cpu_epoch.fetch_add(1);
+    KASSERT(cgroup_set_cpu_idle(control, 1) < 0 && !cpu_ctl->cpu_idle_request.load(), "stale CPU control");
+    KASSERT(cgroup_set_cpu_limits(control, MINIOS_TESTS_CPU_LIMIT_QUOTA_US, 0) < 0, "stale CPU quota");
+    KASSERT(!cpu_ctl->cpu_quota_ticks, "revoked write changed quota");
     delete cpu_ctl;
 }
 

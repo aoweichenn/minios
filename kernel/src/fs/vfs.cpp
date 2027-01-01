@@ -6773,6 +6773,35 @@ isize read(File* file, void* buf, usize len) {
     return r;
 }
 
+FileError allocate_range(Inode& inode, RangeOperation operation, u64 start, u64 end) {
+    using enum FileError;
+    if (start >= end) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (end > INT64_MAX || end > inode.max_bytes) {
+        return MINIOS_FS_ERROR_TOO_LARGE_CODE;
+    }
+    if (!inode.iops || !inode.iops->allocate_range) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    sync::IrqLockGuard mutation(inode.mutation_lock);
+    if (mount_readonly(inode)) {
+        return MINIOS_FS_ERROR_READ_ONLY_CODE;
+    }
+    if (inode.verity_active) {
+        return MINIOS_FS_ERROR_PERMISSION_CODE;
+    }
+    const auto size = inode.size;
+    const auto result = inode.iops->allocate_range(inode, operation, start, end);
+    if (result == MINIOS_FS_ERROR_NONE_CODE) {
+        if (operation == RangeOperation::MINIOS_FS_RANGE_PUNCH_HOLE || inode.size != size) {
+            remove_privileged_mode_bits(&inode);
+        }
+        inode_touch_change(&inode);
+    }
+    return result;
+}
+
 static isize write_chunk(File* file, const void* buf, usize len) {
     if (!has_file_ops(file) || !file->fops->write) {
         return -1;

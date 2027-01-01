@@ -1015,7 +1015,7 @@ void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa) {
     }
 }
 
-void detail::truncate_huge_mappings(fs::Inode& inode, u64 size_bytes) {
+void detail::invalidate_huge_mappings(fs::Inode& inode, u64 first, u64 end) {
     sync::IrqLockGuard registry(g_spaces_lock);
     for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
         auto* const space = lib::container_of(link, &MmStruct::registry_link);
@@ -1026,13 +1026,16 @@ void detail::truncate_huge_mappings(fs::Inode& inode, u64 size_bytes) {
                 continue;
             }
             const auto offset = area->vm_pgoff * MINIOS_MM_PAGE_SIZE_BYTES;
-            const auto kept = size_bytes > offset ? size_bytes - offset : 0;
-            if (kept >= area->end - area->start) {
+            const auto limit = offset + (area->end - area->start);
+            if (first >= limit || end <= offset) {
                 continue;
             }
-            const auto start = area->start + kept;
-            discard_hugetlb_locked(*space, start, area->end);
-            unmap_range_locked(space, start, area->end);
+            const auto from = first > offset ? area->start + (first - offset) : area->start;
+            const auto to = end < limit ? area->start + (end - offset) : area->end;
+            if (end == UINT64_MAX) {
+                discard_hugetlb_locked(*space, from, to);
+            }
+            unmap_range_locked(space, from, to);
         }
     }
 }

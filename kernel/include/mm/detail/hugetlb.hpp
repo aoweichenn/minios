@@ -14,6 +14,10 @@ struct VmArea;
 
 namespace detail {
 struct SharedHugeObject;
+struct HugeFileUsage {
+    u64 size_bytes;
+    u64 allocated_bytes;
+};
 // One reference per VMA, copied on fork and range splits. A named object
 // also has an inode reference. The last reference releases all blocks.
 // Only create() allocates. Copying requires a live source VMA. Its address
@@ -31,7 +35,18 @@ public:
     // storage. Resize requires an aligned size and the inode mutation lock.
     // Both serialize with first touch and scan at most one pool of blocks.
     [[nodiscard]] usize read(u64 offset, void* out, usize length) const;
+    // Snapshot logical EOF and resident backing, including KEEP_SIZE
+    // allocations. Holds the object lock, scans one pool, no allocation.
+    [[nodiscard]] HugeFileUsage usage() const;
     void resize(u64 size_bytes);
+    // Caller pins a named object and holds the inode mutation lock. Ranges
+    // are nonempty byte intervals within the file system's size limit.
+    // Allocate consumes reservations or obtains and zeroes huge blocks,
+    // retaining completed blocks on failure. Growth is published only on
+    // success. Punch removes whole blocks and zeroes partial edges in place.
+    // Both are bounded by the global page pool; neither allocates heap memory.
+    [[nodiscard]] bool allocate(MmStruct& space, u64 start, u64 end, bool keep_size);
+    void punch(fs::Inode& inode, u64 start, u64 end);
 
 private:
     SharedHugeObject* object_ = nullptr;
@@ -59,8 +74,9 @@ void discard_hugetlb_locked(MmStruct& space, vaddr_t start, vaddr_t end);
 // and reservations are intact. A fault may allocate a page table and a block.
 [[nodiscard]] bool install_hugetlb_locked(MmStruct& space, const VmArea& area, vaddr_t address, bool write);
 [[nodiscard]] bool copy_hugetlb_locked(MmStruct& space, vaddr_t address, u64& pte, bool writable);
-// After lowering the backing size, revoke affected translations in every
-// address space. Caller pins the inode and holds its mutation lock only.
-void truncate_huge_mappings(fs::Inode& inode, u64 size_bytes);
+// Revoke the huge-page-aligned file interval in every address space.
+// UINT64_MAX as end denotes truncation, which also drops unused private
+// reservations. Caller pins the inode and holds its mutation lock only.
+void invalidate_huge_mappings(fs::Inode& inode, u64 first, u64 end);
 }  // namespace detail
 }  // namespace mm

@@ -184,6 +184,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [hugetlbfs 挂载额度](next-progress.md#hugetlbfs-挂载额度)已接入 `size`、`min_size`、百分比和挂载容量查询，待统一验证。
 
+[hugetlbfs 预分配和打洞](next-progress.md#hugetlbfs-预分配和打洞)已支持 `fallocate`，并按驻留文件块报告磁盘块数，待统一验证。
+
 ### 从哪里出发
 
 | 已有的基础 | 下一步要跨过的边界 |

@@ -123,7 +123,7 @@ Page* find_slot(const SharedHugeObject& object, u64 base) {
 // Lock order: address space, backing object, charge owner. Only the
 // first successful fault charges and zeroes a block. The object owns one
 // reference independently of any installed PTE, including after DONTNEED.
-Page* map_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
+Page* ensure_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
     auto* page = find_slot(object, base);
     if (!page || !page->hugetlb.resident) {
         const auto fresh = !page;
@@ -136,8 +136,14 @@ Page* map_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
         }
         memset(arch::direct_ptr<u8>(buddy::page_to_pa(page)), 0, MINIOS_MM_HUGETLB_BLOCK_BYTES);
     }
-    buddy::get_page(buddy::page_to_pa(page));
     return page;
+}
+
+void remove_slot(SharedHugeObject& object, usize index) {
+    release_block(object.slots[index].page);
+    --object.count;
+    object.slots[index] = object.slots[object.count];
+    object.slots[object.count] = {};
 }
 
 Page* private_block(MmStruct& space, vaddr_t base, Page* source, HugeSubpool* pool) {
@@ -167,7 +173,11 @@ Page* fault_block(MmStruct& space, const VmArea& area, vaddr_t base, bool write,
     }
     if (area.flags & MINIOS_MM_VMA_SHARED_MASK) {
         flags |= sv39::MINIOS_MM_PTE_SHARED_HUGE_MASK;
-        return map_shared_locked(space, *object, offset);
+        auto* const page = ensure_shared_locked(space, *object, offset);
+        if (page) {
+            buddy::get_page(buddy::page_to_pa(page));
+        }
+        return page;
     }
     // A private read can borrow a resident file block. A write must
     // consume this mapping's own reservation, never the file's.
@@ -242,6 +252,18 @@ usize SharedHugeRef::read(u64 offset, void* out, usize length) const {
     return copied;
 }
 
+HugeFileUsage SharedHugeRef::usage() const {
+    auto& object = *this->object_;
+    sync::IrqLockGuard guard(object.lock);
+    HugeFileUsage result{object.size_bytes, 0};
+    for (usize index = 0; index < object.count; ++index) {
+        if (object.slots[index].page->hugetlb.resident) {
+            result.allocated_bytes += MINIOS_MM_HUGETLB_BLOCK_BYTES;
+        }
+    }
+    return result;
+}
+
 void SharedHugeRef::resize(u64 size_bytes) {
     auto& object = *this->object_;
     sync::IrqLockGuard guard(object.lock);
@@ -251,10 +273,56 @@ void SharedHugeRef::resize(u64 size_bytes) {
             ++index;
             continue;
         }
-        release_block(object.slots[index].page);
-        --object.count;
-        object.slots[index] = object.slots[object.count];
-        object.slots[object.count] = {};
+        remove_slot(object, index);
+    }
+}
+
+bool SharedHugeRef::allocate(MmStruct& space, u64 start, u64 end, bool keep_size) {
+    auto& object = *this->object_;
+    const auto first = start - start % MINIOS_MM_HUGETLB_BLOCK_BYTES;
+    for (auto base = first; base < end; base += MINIOS_MM_HUGETLB_BLOCK_BYTES) {
+        sync::IrqLockGuard guard(object.lock);
+        if (!ensure_shared_locked(space, object, base)) {
+            return false;
+        }
+    }
+    if (!keep_size) {
+        sync::IrqLockGuard guard(object.lock);
+        if (end > object.size_bytes) {
+            object.size_bytes = end;
+        }
+    }
+    return true;
+}
+
+void SharedHugeRef::punch(fs::Inode& inode, u64 start, u64 end) {
+    auto& object = *this->object_;
+    {
+        sync::IrqLockGuard guard(object.lock);
+        for (usize index = 0; index < object.count;) {
+            const auto& slot = object.slots[index];
+            const auto next = slot.base + MINIOS_MM_HUGETLB_BLOCK_BYTES;
+            if (start <= slot.base && next <= end) {
+                remove_slot(object, index);
+                continue;
+            }
+            const auto overlap = start < next && end > slot.base;
+            if (overlap && slot.page->hugetlb.resident) {
+                const auto from = start > slot.base ? start - slot.base : 0;
+                const auto to = end < next ? end - slot.base : MINIOS_MM_HUGETLB_BLOCK_BYTES;
+                auto* const bytes = arch::direct_ptr<u8>(buddy::page_to_pa(slot.page));
+                memset(bytes + from, 0, to - from);
+            }
+            ++index;
+        }
+    }
+    // Faults take the address space lock before the backing lock. Drop the
+    // latter before walking aliases; the old PTEs pin each removed page.
+    constexpr auto MINIOS_MM_HUGETLB_BLOCK_MASK = MINIOS_MM_HUGETLB_BLOCK_BYTES - 1;
+    const auto first = (start + MINIOS_MM_HUGETLB_BLOCK_MASK) & ~MINIOS_MM_HUGETLB_BLOCK_MASK;
+    const auto last = end - end % MINIOS_MM_HUGETLB_BLOCK_BYTES;
+    if (first < last) {
+        invalidate_huge_mappings(inode, first, last);
     }
 }
 

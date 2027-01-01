@@ -421,9 +421,30 @@ bool huge_truncate(Inode* inode, u64 bytes) {
     data->huge_file.resize(bytes);
     inode->size = bytes;
     if (shrinking) {
-        mm::detail::truncate_huge_mappings(*inode, bytes);
+        mm::detail::invalidate_huge_mappings(*inode, bytes, UINT64_MAX);
     }
     return true;
+}
+
+FileError huge_allocate_range(Inode& inode, RangeOperation operation, u64 start, u64 end) {
+    using enum FileError;
+    auto& storage = static_cast<TmpInodeData*>(inode.fs_priv)->huge_file;
+    if (operation == RangeOperation::MINIOS_FS_RANGE_PUNCH_HOLE) {
+        storage.punch(inode, start, end);
+        return MINIOS_FS_ERROR_NONE_CODE;
+    }
+    auto* const task = sched::current();
+    if (!task || !task->mm) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto keep = operation == RangeOperation::MINIOS_FS_RANGE_KEEP_SIZE;
+    if (!storage.allocate(*task->mm, start, end, keep)) {
+        return MINIOS_FS_ERROR_FULL_CODE;
+    }
+    if (!keep && end > inode.size) {
+        inode.size = end;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
 }
 
 Inode* make_tmp_inode(Superblock* sb, InodeType type) {
@@ -1066,6 +1087,7 @@ bool is_regular_file(const File* file) {
 // acquires a base-page cache, a staging index or a generic write path.
 const InodeOps MINIOS_FS_HUGETLB_INODE_OPS = {
     .truncate = huge_truncate,
+    .allocate_range = huge_allocate_range,
     .set_metadata = tmp_set_metadata,
     .destroy = tmp_destroy_inode,
 };

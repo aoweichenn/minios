@@ -13,6 +13,7 @@
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
+#include <mm/detail/hugetlb.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
@@ -353,6 +354,7 @@ constexpr i64 MINIOS_PROC_LINUX_ENOENT_CODE = -2;
 constexpr u64 MINIOS_PROC_LINUX_LSEEK_NUMBER = 62;
 constexpr u64 MINIOS_PROC_LINUX_TRUNCATE_NUMBER = 45;
 constexpr u64 MINIOS_PROC_LINUX_FTRUNCATE_NUMBER = 46;
+constexpr u64 MINIOS_PROC_LINUX_FALLOCATE_NUMBER = 47;
 constexpr u64 MINIOS_PROC_LINUX_PREAD64_NUMBER = 67;
 constexpr u64 MINIOS_PROC_LINUX_PWRITE64_NUMBER = 68;
 constexpr u64 MINIOS_PROC_LINUX_FSYNC_NUMBER = 82;
@@ -474,7 +476,6 @@ constexpr u32 MINIOS_PROC_LINUX_STATX_RESERVED_MASK = 0x80000000;
 constexpr u64 MINIOS_PROC_LINUX_STATX_ATTR_MOUNT_ROOT = 0x2000;
 constexpr u64 MINIOS_PROC_LINUX_STATX_ATTR_VERITY = 0x00200000ULL;
 constexpr u64 MINIOS_PROC_LINUX_STATX_SYNC_TYPE_MASK = 0x6000;
-constexpr u64 MINIOS_PROC_LINUX_STATX_BLOCK_BYTES = 512;
 struct Limit {
     u64 soft;
     u64 hard;
@@ -702,6 +703,23 @@ u32 stat_device_minor(const fs::Inode& inode) {
     return inode.sb ? inode.sb->device_minor : 1;
 }
 
+struct FileGeometry {
+    u64 size;
+    u64 blocks;
+    u32 block_bytes;
+};
+
+FileGeometry file_geometry(fs::Inode& inode) {
+    if (const auto* const backing = fs::detail::hugetlb_storage(inode)) {
+        const auto usage = backing->usage();
+        return {usage.size_bytes, usage.allocated_bytes / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES,
+                mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES};
+    }
+    const auto size = inode.type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode.size : fs::file_size(inode);
+    const auto blocks = size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
+    return {size, blocks, mm::MINIOS_MM_PAGE_SIZE_BYTES};
+}
+
 i64 describe(fs::Inode* inode, vaddr_t dst) {
     if (!inode) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
@@ -713,11 +731,10 @@ i64 describe(fs::Inode* inode, vaddr_t dst) {
     data.mode = inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK);
     data.uid = stat_uid(*inode);
     data.gid = stat_gid(*inode);
-    data.size = static_cast<i64>(inode->type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode->size
-                                                                                            : fs::file_size(*inode));
-    data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    data.blocks =
-        data.size / MINIOS_PROC_LINUX_STAT_BLOCK_BYTES + (data.size % MINIOS_PROC_LINUX_STAT_BLOCK_BYTES != 0);
+    const auto geometry = file_geometry(*inode);
+    data.size = static_cast<i64>(geometry.size);
+    data.block_size = static_cast<i32>(geometry.block_bytes);
+    data.blocks = static_cast<i64>(geometry.blocks);
     fill_stat_times(data, *inode);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
@@ -1905,16 +1922,15 @@ i64 stat_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t stat_address, 
 i64 describe_statx(fs::Inode& inode, const fs::MountIdentity& mount, u64 mask, vaddr_t dst) {
     Statx data{};
     data.mask = MINIOS_PROC_LINUX_STATX_BASIC_MASK;
-    data.block_size = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto geometry = file_geometry(inode);
+    data.block_size = geometry.block_bytes;
     data.links = inode.nlink;
     data.uid = stat_uid(inode);
     data.gid = stat_gid(inode);
     data.mode = static_cast<u16>(inode_mode(inode.type) | (inode.mode & fs::MINIOS_FS_PERMISSION_MODE_MASK));
     data.ino = inode.ino;
-    const auto size = inode.type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ? inode.size : fs::file_size(inode);
-    data.size = size;
-    data.blocks =
-        size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
+    data.size = geometry.size;
+    data.blocks = geometry.blocks;
     data.device_minor = stat_device_minor(inode);
     fill_statx_times(data, inode);
     fill_statx_attributes(data, inode);
@@ -4102,6 +4118,43 @@ i64 ftruncate_call(u64 number, u64 length) {
     return 0;
 }
 
+i64 fallocate_call(u64 number, u32 mode, u64 offset, u64 length) {
+    constexpr u32 MINIOS_PROC_LINUX_FALLOCATE_KEEP_SIZE = 1;
+    constexpr u32 MINIOS_PROC_LINUX_FALLOCATE_PUNCH_HOLE = 2;
+    constexpr u32 MINIOS_PROC_LINUX_FALLOCATE_PUNCH_FLAGS =
+        MINIOS_PROC_LINUX_FALLOCATE_PUNCH_HOLE | MINIOS_PROC_LINUX_FALLOCATE_KEEP_SIZE;
+    const auto file = detail::lookup(number);
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    if (!length || (offset | length) > INT64_MAX) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto operation = fs::RangeOperation::MINIOS_FS_RANGE_ALLOCATE;
+    if (mode == MINIOS_PROC_LINUX_FALLOCATE_KEEP_SIZE) {
+        operation = fs::RangeOperation::MINIOS_FS_RANGE_KEEP_SIZE;
+    } else if (mode == MINIOS_PROC_LINUX_FALLOCATE_PUNCH_FLAGS) {
+        operation = fs::RangeOperation::MINIOS_FS_RANGE_PUNCH_HOLE;
+    } else if (mode) {
+        return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
+    }
+    if (!(file->flags & (fs::MINIOS_FS_OPEN_WRONLY_MODE | fs::MINIOS_FS_OPEN_RDWR_MODE))) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    auto& inode = *file->inode;
+    if (inode.type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+        return MINIOS_PROC_LINUX_ESPIPE_CODE;
+    }
+    if (inode.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    }
+    if (inode.type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_ENODEV_CODE;
+    }
+    // Both arguments fit signed 64 bits. Their unsigned sum cannot wrap.
+    return static_cast<i64>(fs::allocate_range(inode, operation, offset, offset + length));
+}
+
 bool clock_is_monotonic(u64 clock) {
     if (clock == MINIOS_PROC_LINUX_CLOCK_MONOTONIC || clock == MINIOS_PROC_LINUX_CLOCK_MONOTONIC_RAW) {
         return true;
@@ -5667,6 +5720,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_FTRUNCATE_NUMBER: {
             return ftruncate_call(a, b);
+        }
+        case MINIOS_PROC_LINUX_FALLOCATE_NUMBER: {
+            return fallocate_call(a, static_cast<u32>(b), c, d);
         }
         case MINIOS_PROC_LINUX_FSYNC_NUMBER: {
             [[fallthrough]];

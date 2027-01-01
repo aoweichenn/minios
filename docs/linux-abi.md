@@ -431,6 +431,8 @@ RV64 `readv`（65）、`writev`（66）、`preadv`（69）、`pwritev`（70）�
 
 ### 显式大页
 
+`fallocate(47)`（待验证）支持可写 hugetlbfs 文件，模式为 0、`FALLOC_FL_KEEP_SIZE` 或 `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`。分配覆盖给定范围的整张大页，模式 0 仅将文件扩展到请求末尾，保留文件位置。负偏移或非正长度返回 `EINVAL`，超过文件长度上限返回 `EFBIG`，额度或物理块不足返回 `ENOSPC`。其余模式或缺少该操作的后端返回 `EOPNOTSUPP`。`fstat` 和 `statx` 对大页文件返回 2 MiB 块长，按 512 字节单位报告已驻留的文件块，包括文件末尾以外的预分配块，排除稀疏空洞、未使用的预留及映射私有副本。
+
 `hugetlbfs` 挂载额度（待验证）：`size` 和 `min_size` 接受字节数、二进制大小后缀或持久大页池的百分比，均向下取整到 2 MiB。两项使用同一份挂载时的池大小。显式 `size=0` 禁止分配，省略 `size` 则只受全机和分组额度限制。最小值超过最大值返回 `EINVAL`，无法满足最小值返回 `ENOMEM`。`statmount` 和 `mountinfo` 以字节列出有效值，`statfs` 以大页为单位报告上限和余量。
 
 开发版 `hugetlbfs`（待验证）：初始用户命名空间的 `CAP_SYS_ADMIN` 可挂载，接受 `pagesize=2M`、`mode`、`uid`、`gid`、`nr_inodes`。`truncate`、`ftruncate` 和映射偏移要求 2 MiB 对齐。文件先扩展后映射，支持 `MAP_SHARED`、`MAP_PRIVATE`，可省略 `MAP_HUGETLB`。`read` 和 `pread` 可读取已映射内容；普通 `write` 返回 `EINVAL`，通过共享可写映射更新文件。文件缩短后访问原映射越过新末尾的部分会触发 `SIGBUS`。

@@ -178,6 +178,11 @@ struct InodeAttributes {
     u32 uid;
     u32 gid;
 };
+enum class RangeOperation : u8 {
+    MINIOS_FS_RANGE_ALLOCATE,
+    MINIOS_FS_RANGE_KEEP_SIZE,
+    MINIOS_FS_RANGE_PUNCH_HOLE,
+};
 struct InodeOps {
     // 父目录锁保证旧名字在查询期间有效。重新校验时若仍是同一对象，直接返回 cached，
     // 保留已有句柄、锁和链接状态。未命中或首次查询时 cached 为空。
@@ -204,6 +209,8 @@ struct InodeOps {
     // 撤销尚未写入数据的页预留；已分配后备页或不存在预留时忽略。
     void (*cancel_reserved_page)(Inode* inode, u64 page_idx) = nullptr;
     bool (*truncate)(Inode* inode, u64 new_size) = nullptr;
+    // Under mutation_lock. The byte interval is nonempty and within max_bytes.
+    FileError (*allocate_range)(Inode& inode, RangeOperation operation, u64 start, u64 end) = nullptr;
     // stage 是调用者独占的、已写完的临时 tmpfs 文件。返回值区分未发布、已发布待同步和已同步。
     abi::PublishResult (*replace)(Inode* target, Inode* stage) = nullptr;
     // 分层文件系统必须返回当前后备对象的非空独立引用，调用者通过 inode_put_ref 释放。
@@ -737,6 +744,11 @@ void file_put(File* f);
 
 isize read(File* file, void* buf, usize len);
 isize write(File* file, const void* buf, usize len);
+// Pinned regular inode from a writable file. Serializes changes with
+// truncate and write. Returns a FileError; allocation failures can retain
+// completed blocks. Cost scales with allocated blocks and mapped aliases.
+// Storage comes from the backend, no file offset is read or changed.
+[[nodiscard]] FileError allocate_range(Inode& inode, RangeOperation operation, u64 start, u64 end);
 // 尝试写回并报告自打开或上次同步以来本文件的写回失败。多个历史失败合并报告一次。
 // 重试已成功仍可能返回 false。再次同步成功表明没有新的失败。调用者须持有文件引用。
 bool fsync(File* file);

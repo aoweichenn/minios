@@ -95,9 +95,13 @@ struct SkBuff {
     u8 src_mac[6]{};
     u8 src_ip6[16]{};
     u8 dst_ip6[16]{};
+    static constexpr usize MINIOS_NET_SKB_IPSEC_LAYERS_MAX = 6;
     u8 ipsec_decapsulated = 0;
     u8 ipsec_protocol = 0;
     u8 ipsec_tunnel_depth = 0;
+    u8 ipsec_layer_count = 0;
+    u8 ipsec_layer_protocol[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
+    u8 ipsec_layer_mode[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
     u32 ipsec_esn_high = 0;
     u32 mark = 0;
 

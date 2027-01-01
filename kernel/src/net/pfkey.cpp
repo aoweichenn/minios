@@ -15,7 +15,7 @@ namespace {
 
 constexpr usize MINIOS_NET_PFKEY_ALIGN_BYTES = 8;
 constexpr usize MINIOS_NET_PFKEY_HEADER_BYTES = 16;
-constexpr usize MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES = 512;
+constexpr usize MINIOS_NET_PFKEY_OUTPUT_MESSAGE_BYTES = 768;
 constexpr usize MINIOS_NET_PFKEY_INPUT_MESSAGE_BYTES = 4096;
 constexpr usize MINIOS_NET_PFKEY_QUEUE_LIMIT = 64;
 constexpr usize MINIOS_NET_PFKEY_ADDRESS_BYTES = 16;
@@ -339,6 +339,8 @@ constexpr usize MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES =
     sizeof(SadbSockaddrIn6) * MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES;
 constexpr usize MINIOS_NET_PFKEY_MIGRATE_REQUEST_BYTES =
     MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+constexpr usize MINIOS_NET_PFKEY_POLICY_EXT_MAX_BYTES =
+    MINIOS_NET_PFKEY_POLICY_EXT_BYTES + MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES * MINIOS_NET_PFKEY_MIGRATE_REQUEST_BYTES;
 constexpr usize MINIOS_NET_PFKEY_MIGRATE_MESSAGE_BYTES =
     MINIOS_NET_PFKEY_HEADER_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_ENTRIES * MINIOS_NET_PFKEY_ADDRESS_EXT_BYTES +
     (MINIOS_NET_PFKEY_KMADDRESS_HEADER_BYTES + MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES) +
@@ -928,10 +930,8 @@ bool parse_policy_request(const ParsedExtensions& extensions, IpsecPolicySnapsho
     out.priority = policy.priority;
     if (policy.policy_type == MINIOS_NET_PFKEY_IPSEC_POLICY_DISCARD) {
         out.action = MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
-        out.facade_protocol = 0;
     } else if (policy.policy_type == MINIOS_NET_PFKEY_IPSEC_POLICY_NONE) {
         out.action = MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW;
-        out.facade_protocol = 0;
     } else {
         out.action = MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC;
         const auto policy_bytes = extensions.length[MINIOS_NET_PFKEY_EXT_POLICY];
@@ -945,48 +945,81 @@ bool parse_policy_request(const ParsedExtensions& extensions, IpsecPolicySnapsho
             error = MINIOS_NET_PFKEY_ERR_EINVAL;
             return false;
         }
-        SadbXIpsecRequest request{};
-        memcpy(&request, extensions.data[MINIOS_NET_PFKEY_EXT_POLICY] + MINIOS_NET_PFKEY_POLICY_EXT_BYTES,
-               sizeof(request));
-        if (request.length < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
+        const auto* const requests = extensions.data[MINIOS_NET_PFKEY_EXT_POLICY] + MINIOS_NET_PFKEY_POLICY_EXT_BYTES;
+        usize offset = 0;
+        usize count = 0;
+        while (offset < requests_bytes) {
+            if (count >= MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            if (requests_bytes - offset < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            SadbXIpsecRequest request{};
+            memcpy(&request, requests + offset, sizeof(request));
+            if (request.length < MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            const auto request_bytes = static_cast<usize>(request.length);
+            if (request_bytes > requests_bytes - offset || (request_bytes % MINIOS_NET_PFKEY_ALIGN_BYTES) != 0) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            if (request.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && request.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+                error = MINIOS_NET_PFKEY_ERR_EPROTONOSUPPORT;
+                return false;
+            }
+            u8 mode = 0;
+            if (request.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL) {
+                mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
+            } else if (request.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT) {
+                mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
+            } else {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            if (request.level == MINIOS_NET_PFKEY_IPSEC_LEVEL_USE ||
+                request.level == MINIOS_NET_PFKEY_IPSEC_LEVEL_UNIQUE) {
+                error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
+                return false;
+            }
+            if (request.level != MINIOS_NET_PFKEY_IPSEC_LEVEL_DEFAULT &&
+                request.level != MINIOS_NET_PFKEY_IPSEC_LEVEL_REQUIRE) {
+                error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                return false;
+            }
+            auto& entry = out.templates[count];
+            entry = {};
+            entry.protocol = static_cast<u8>(request.protocol);
+            entry.mode = mode;
+            entry.reqid = request.reqid;
+            if (request_bytes > MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
+                u8 template_family = 0;
+                u8 template_source[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+                u8 template_destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]{};
+                if (!parse_sockaddr_pair(requests + offset + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES,
+                                         request_bytes - MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES, template_family,
+                                         template_source, template_destination, error)) {
+                    return false;
+                }
+                if (template_family != out.family) {
+                    error = MINIOS_NET_PFKEY_ERR_EINVAL;
+                    return false;
+                }
+                memcpy(entry.source, template_source, sizeof(entry.source));
+                memcpy(entry.destination, template_destination, sizeof(entry.destination));
+            }
+            ++count;
+            offset += request_bytes;
+        }
+        if (offset != requests_bytes || count == 0) {
             error = MINIOS_NET_PFKEY_ERR_EINVAL;
             return false;
         }
-        if (request.length > requests_bytes) {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-        if (request.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && request.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
-            error = MINIOS_NET_PFKEY_ERR_EPROTONOSUPPORT;
-            return false;
-        }
-        if (request.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL) {
-            out.template_mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
-        } else if (request.mode == MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT) {
-            out.template_mode = MINIOS_NET_IPSEC_MODE_TRANSPORT;
-        } else {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-        if (request.level == MINIOS_NET_PFKEY_IPSEC_LEVEL_USE || request.level == MINIOS_NET_PFKEY_IPSEC_LEVEL_UNIQUE) {
-            error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-            return false;
-        }
-        if (request.level != MINIOS_NET_PFKEY_IPSEC_LEVEL_DEFAULT &&
-            request.level != MINIOS_NET_PFKEY_IPSEC_LEVEL_REQUIRE) {
-            error = MINIOS_NET_PFKEY_ERR_EINVAL;
-            return false;
-        }
-        if (request.reqid != 0) {
-            error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-            return false;
-        }
-        if (request.length != MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES ||
-            requests_bytes != MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) {
-            error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-            return false;
-        }
-        out.facade_protocol = static_cast<u8>(request.protocol);
+        out.template_count = count;
     }
     return true;
 }
@@ -1505,9 +1538,21 @@ bool build_mapping_message(const IpsecMappingEvent& event, u8* buffer, usize cap
     return true;
 }
 
+bool pfkey_address_is_zero(const u8 address[MINIOS_NET_PFKEY_ADDRESS_BYTES]) {
+    for (usize i = 0; i < MINIOS_NET_PFKEY_ADDRESS_BYTES; ++i) {
+        if (address[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+usize write_sockaddr_pair(u8* out, u8 family, const u8 source[MINIOS_NET_PFKEY_ADDRESS_BYTES],
+                          const u8 destination[MINIOS_NET_PFKEY_ADDRESS_BYTES]);
+
 bool append_policy_extension(u8* buffer, usize capacity, usize& used, const IpsecPolicySnapshot& policy,
                              u32 policy_id) {
-    u8 bytes[MINIOS_NET_PFKEY_POLICY_EXT_BYTES + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES]{};
+    u8 bytes[MINIOS_NET_PFKEY_POLICY_EXT_MAX_BYTES]{};
     SadbXPolicy extension{};
     extension.ext_type = MINIOS_NET_PFKEY_EXT_POLICY;
     if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
@@ -1523,17 +1568,36 @@ bool append_policy_extension(u8* buffer, usize capacity, usize& used, const Ipse
     extension.priority = policy.priority;
     usize ext_bytes = MINIOS_NET_PFKEY_POLICY_EXT_BYTES;
     if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
-        extension.length = static_cast<u16>((MINIOS_NET_PFKEY_POLICY_EXT_BYTES + MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES) /
-                                            MINIOS_NET_PFKEY_ALIGN_BYTES);
-        SadbXIpsecRequest request{};
-        request.length = static_cast<u16>(MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES);
-        request.protocol = policy.facade_protocol;
-        request.mode = policy.template_mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL
-                                                                            : MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT;
-        request.level = MINIOS_NET_PFKEY_IPSEC_LEVEL_REQUIRE;
-        request.reqid = 0;
-        memcpy(bytes + MINIOS_NET_PFKEY_POLICY_EXT_BYTES, &request, sizeof(request));
-        ext_bytes += MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES;
+        if (policy.template_count == 0 || policy.template_count > MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES) {
+            return false;
+        }
+        for (usize i = 0; i < policy.template_count; ++i) {
+            const auto& entry = policy.templates[i];
+            const bool with_addresses =
+                !pfkey_address_is_zero(entry.source) || !pfkey_address_is_zero(entry.destination);
+            const auto pair_bytes = policy.family == MINIOS_NET_IPSEC_FAMILY_IPV4
+                                        ? MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV4_BYTES
+                                        : MINIOS_NET_PFKEY_SOCKADDR_PAIR_IPV6_BYTES;
+            const auto request_bytes = with_addresses ? MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES + pair_bytes
+                                                      : MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES;
+            SadbXIpsecRequest request{};
+            request.length = static_cast<u16>(request_bytes);
+            request.protocol = entry.protocol;
+            request.mode = entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL ? MINIOS_NET_PFKEY_IPSEC_MODE_TUNNEL
+                                                                      : MINIOS_NET_PFKEY_IPSEC_MODE_TRANSPORT;
+            request.level = MINIOS_NET_PFKEY_IPSEC_LEVEL_REQUIRE;
+            request.reqid = entry.reqid;
+            memcpy(bytes + ext_bytes, &request, sizeof(request));
+            ext_bytes += MINIOS_NET_PFKEY_IPSEC_REQUEST_BYTES;
+            if (with_addresses) {
+                if (write_sockaddr_pair(bytes + ext_bytes, policy.family, entry.source, entry.destination) !=
+                    pair_bytes) {
+                    return false;
+                }
+                ext_bytes += pair_bytes;
+            }
+        }
+        extension.length = static_cast<u16>(ext_bytes / MINIOS_NET_PFKEY_ALIGN_BYTES);
     } else {
         extension.length = static_cast<u16>(MINIOS_NET_PFKEY_POLICY_EXT_BYTES / MINIOS_NET_PFKEY_ALIGN_BYTES);
     }
@@ -1590,7 +1654,8 @@ bool build_acquire_message(const IpsecPolicySnapshot& policy, u8* buffer, usize 
     if (!append_policy_extension(buffer, capacity, used, policy, 0)) {
         return false;
     }
-    fill_header(buffer, MINIOS_NET_PFKEY_SADB_ACQUIRE, satype_from_protocol(policy.facade_protocol), 0, 0, used);
+    const auto acquire_protocol = policy.template_count != 0 ? policy.templates[0].protocol : 0;
+    fill_header(buffer, MINIOS_NET_PFKEY_SADB_ACQUIRE, satype_from_protocol(acquire_protocol), 0, 0, used);
     length = used;
     return true;
 }
@@ -2703,7 +2768,10 @@ bool notify_acquire(const IpsecPolicySnapshot& policy) {
     if (policy.action != MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
         return false;
     }
-    const auto satype = satype_from_protocol(policy.facade_protocol);
+    if (policy.template_count == 0) {
+        return false;
+    }
+    const auto satype = satype_from_protocol(policy.templates[0].protocol);
     const auto bit = satype_bit(satype);
     if (!bit) {
         return false;

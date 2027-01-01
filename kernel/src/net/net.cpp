@@ -900,8 +900,7 @@ void ipv4_input(SkBuff* skb) {
         ipv4_input(skb);
         return;
     }
-    if (!ipsec_inbound_policy_allows_ipv4(src_ip, dst_ip, proto, skb->data, skb->len(), skb->ipsec_decapsulated != 0,
-                                          skb->ipsec_protocol, skb->ipsec_tunnel_depth != 0)) {
+    if (!ipsec_inbound_policy_allows_ipv4(src_ip, dst_ip, proto, skb->data, skb->len(), skb)) {
         SkBuff::free(skb);
         return;
     }
@@ -1357,8 +1356,7 @@ void ipv6_input(SkBuff* skb) {
         ipv6_input(skb);
         return;
     }
-    if (!ipsec_inbound_policy_allows(source, destination, next, skb->data, skb->len(), skb->ipsec_decapsulated != 0,
-                                     skb->ipsec_protocol, skb->ipsec_tunnel_depth != 0)) {
+    if (!ipsec_inbound_policy_allows(source, destination, next, skb->data, skb->len(), skb)) {
         SkBuff::free(skb);
         return;
     }

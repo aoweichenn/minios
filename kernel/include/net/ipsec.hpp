@@ -16,6 +16,7 @@ usize ipsec_sa_count();
 // 供 NETLINK_XFRM 最小子集读取与清理的只读快照/控制接口。
 constexpr usize MINIOS_NET_IPSEC_MAX_SA_ENTRIES = 8;
 constexpr usize MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES = 16;
+constexpr usize MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES = 6;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_ESP = 50;
 constexpr u8 MINIOS_NET_IPSEC_PROTOCOL_AH = 51;
 constexpr u8 MINIOS_NET_IPSEC_FAMILY_IPV4 = 4;
@@ -171,6 +172,15 @@ struct IpsecAeUpdate {
     u32 extra_flags = 0;
 };
 
+struct IpsecPolicyTemplate {
+    u8 protocol = 0;
+    u8 mode = MINIOS_NET_IPSEC_MODE_ANY;
+    u8 source[16]{};
+    u8 destination[16]{};
+    u32 reqid = 0;
+    u32 spi = 0;
+};
+
 struct IpsecPolicySnapshot {
     bool used = false;
     u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
@@ -183,10 +193,8 @@ struct IpsecPolicySnapshot {
     u16 source_port = 0;
     u16 destination_port = 0;
     u8 action = 0;
-    u8 facade_protocol = 0;
-    u8 template_mode = MINIOS_NET_IPSEC_MODE_ANY;
-    u8 template_source[16]{};
-    u8 template_destination[16]{};
+    usize template_count = 0;
+    IpsecPolicyTemplate templates[MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES]{};
     u32 priority = 0;
     IpsecMark mark{};
     IpsecSecCtx sec_ctx{};
@@ -282,8 +290,7 @@ void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header);
 [[nodiscard]] bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header);
 [[nodiscard]] bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_protocol,
-                                               const u8* upper_header, usize upper_length, bool decapsulated,
-                                               u8 applied_protocol, bool tunneled);
+                                               const u8* upper_header, usize upper_length, const SkBuff* skb);
 
 // IPv4 传输模式：IPv4 地址以主机字节序传入，IPv6 公共路径保持不变。
 [[nodiscard]] bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb,
@@ -301,7 +308,6 @@ enum class IpsecUdpEncapResult : u8 {
 [[nodiscard]] IpsecUdpEncapResult ipsec_inbound_esp_udp_ipv6(SkBuff*& skb, u8& next_header, const u8 src[16],
                                                              const u8 dst[16]);
 [[nodiscard]] bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, const u8* upper_header,
-                                                    usize upper_length, bool decapsulated, u8 applied_protocol,
-                                                    bool tunneled);
+                                                    usize upper_length, const SkBuff* skb);
 
 }  // namespace net

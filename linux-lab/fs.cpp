@@ -28377,6 +28377,65 @@ bool cgroup_hugetlb_fixed_mapping() {
     return cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "0\n");
 }
 
+bool cgroup_hugetlb_shared_mapping() {
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_SHARED_FLAGS = MAP_SHARED | MAP_ANONYMOUS | MINIOS_LAB_FS_HUGETLB_MAP_FLAG;
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_SHARED_PROT = PROT_READ | PROT_WRITE;
+    constexpr uint8_t MINIOS_LAB_FS_HUGETLB_SHARED_FIRST = 43;
+    constexpr uint8_t MINIOS_LAB_FS_HUGETLB_SHARED_SECOND = 91;
+    const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGETLB_RESERVED_MAX, "2M\n")) {
+        return false;
+    }
+    auto* const page =
+        mmap(nullptr, length, MINIOS_LAB_FS_HUGETLB_SHARED_PROT, MINIOS_LAB_FS_HUGETLB_SHARED_FLAGS, -1, 0);
+    if (page == MAP_FAILED || !cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_RESERVED_CURRENT, "2097152\n")) {
+        return false;
+    }
+    auto* const memory = static_cast<volatile uint8_t*>(page);
+    // Only the child faults before it exits. The original mapping still
+    // owns the contents even though neither process has a present leaf.
+    const auto first = fork();
+    if (first < 0) {
+        return false;
+    }
+    if (!first) {
+        memory[length - 1] = MINIOS_LAB_FS_HUGETLB_SHARED_FIRST;
+        _exit(0);
+    }
+    if (!waited_child_ok(first) || memory[length - 1] != MINIOS_LAB_FS_HUGETLB_SHARED_FIRST) {
+        return false;
+    }
+    if (mprotect(page, length, PROT_READ)) {
+        return false;
+    }
+    const auto second = fork();
+    if (second < 0) {
+        return false;
+    }
+    if (!second) {
+        if (mprotect(page, length, MINIOS_LAB_FS_HUGETLB_SHARED_PROT)) {
+            _exit(1);
+        }
+        memory[0] = MINIOS_LAB_FS_HUGETLB_SHARED_SECOND;
+        _exit(cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "2097152\n") ? 0 : 1);
+    }
+    if (!waited_child_ok(second) || memory[0] != MINIOS_LAB_FS_HUGETLB_SHARED_SECOND) {
+        return false;
+    }
+    if (syscall(SYS_madvise, page, length, MADV_DONTNEED) ||
+        !cgroup_file_contains("/proc/self/status", "HugetlbPages:\t0 kB\n")) {
+        return false;
+    }
+    if (memory[0] != MINIOS_LAB_FS_HUGETLB_SHARED_SECOND || memory[length - 1] != MINIOS_LAB_FS_HUGETLB_SHARED_FIRST) {
+        return false;
+    }
+    if (munmap(page, length) || !write_text_to_path(MINIOS_LAB_FS_HUGETLB_RESERVED_MAX, "max\n")) {
+        return false;
+    }
+    return cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_RESERVED_CURRENT, "0\n") &&
+           cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "0\n");
+}
+
 bool cgroup_hugetlb_worker() {
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, "0\n")) {
         return false;
@@ -28385,6 +28444,9 @@ bool cgroup_hugetlb_worker() {
         return false;
     }
     if (running_minios() && !cgroup_hugetlb_fixed_mapping()) {
+        return false;
+    }
+    if (running_minios() && !cgroup_hugetlb_shared_mapping()) {
         return false;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_HUGETLB_MAX, "0\n")) {

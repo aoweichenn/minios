@@ -6,6 +6,7 @@
 #include <lib/list.hpp>
 #include <lib/rb_tree.hpp>
 #include <lib/types.hpp>
+#include <mm/detail/hugetlb.hpp>
 #include <mm/sv39.hpp>
 #include <sync/spinlock.hpp>
 
@@ -80,7 +81,8 @@ struct VmArea {
     u8 height = 1;  // 使用原有对齐空隙。
 #endif
     MappedInode vm_inode{};  // Backing VFS inode (when VM_FILE is set)
-    u64 vm_pgoff = 0;        // Page offset within file (4 KiB units)
+    detail::SharedHugeRef shared_huge{};
+    u64 vm_pgoff = 0;  // Page offset within file (4 KiB units)
     char anon_name[MINIOS_MM_VMA_ANON_NAME_BYTES]{};
     bool anon_name_set = false;
     lib::ListHead link{};
@@ -222,11 +224,13 @@ struct HugeMapRequest {
     bool reserve;
     vaddr_t address = 0;
     HugePlacement placement = HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_HINT;
+    bool shared = false;
 };
-// Private anonymous HugeTLB. Serialized by the space lock. Scans the VMA
+// Anonymous HugeTLB. Serialized by the space lock. Scans the VMA
 // list and optionally reserves an order-9 block per rounded 2 MiB. Fixed
 // addresses must be aligned. Returns an address or negative errno. Failure
 // leaves old mappings and reservations intact, including on replacement.
+// Shared mappings retain one anonymous object across splits and fork.
 [[nodiscard]] i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request);
 
 // Change memory protection on [start, start + length) with W^X enforcement,

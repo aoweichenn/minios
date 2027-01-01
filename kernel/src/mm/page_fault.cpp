@@ -276,6 +276,9 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
     }
     if (level == 1 && sv39::pte_is_leaf(*pte)) {
         if (buddy::pa_to_page(sv39::pte_to_pa(*pte))->is_hugetlb()) {
+            if (*pte & sv39::MINIOS_MM_PTE_SHARED_HUGE_MASK) {
+                return false;
+            }
             return detail::copy_hugetlb_locked(*mm, page_va, *pte, writable);
         }
         if (!sv39::split_huge_page(mm->page_table, page_va)) {
@@ -551,7 +554,6 @@ bool ptrace_write_memory(MmStruct* mm, vaddr_t addr, const void* src, usize len)
     while (remaining) {
         const auto page_va = addr & ~(MINIOS_MM_PAGE_SIZE_BYTES - 1);
         bool vma_writable = false;
-        bool vma_shared_file = false;
         {
             sync::IrqLockGuard guard(mm->lock);
             const auto* vma = mm_find_vma(mm, page_va);
@@ -559,9 +561,9 @@ bool ptrace_write_memory(MmStruct* mm, vaddr_t addr, const void* src, usize len)
                 return false;
             }
             vma_writable = (vma->flags & MINIOS_MM_VMA_WRITE_MASK) != 0;
-            vma_shared_file = (vma->flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK)) ==
-                              (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK);
-            if (vma_shared_file && !vma_writable) {
+            const auto backed = vma->flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_HUGETLB_MASK);
+            const auto shared = backed && (vma->flags & MINIOS_MM_VMA_SHARED_MASK);
+            if (shared && !vma_writable) {
                 return false;
             }
         }

@@ -354,7 +354,9 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                 const auto base = (static_cast<u64>(i2) << 30) | (static_cast<u64>(i1) << 21);
                 const auto pa = pte_to_pa(pte1);
                 if (buddy::pa_to_page(pa)->is_hugetlb()) {
-                    pte1 = (pte1 & ~MINIOS_MM_PTE_WRITE_MASK) | MINIOS_MM_PTE_COW_MASK;
+                    if (!(pte1 & MINIOS_MM_PTE_SHARED_HUGE_MASK)) {
+                        pte1 = (pte1 & ~MINIOS_MM_PTE_WRITE_MASK) | MINIOS_MM_PTE_COW_MASK;
+                    }
                     buddy::get_page(pa);
                     if (!map_megapage(dst, base, pa, pte1 & MINIOS_MM_PTE_FLAGS_MASK)) {
                         buddy::put_huge_page(pa);

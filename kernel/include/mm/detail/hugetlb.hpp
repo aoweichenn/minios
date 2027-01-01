@@ -8,6 +8,24 @@ struct MmStruct;
 struct VmArea;
 
 namespace detail {
+struct SharedHugeObject;
+// One reference per VMA, copied on fork and range splits. The anonymous
+// object retains reservations and contents until its last mapping is gone.
+// Only create() allocates. Copying requires a live source VMA. Its address
+// space lock protects the reference; the object serializes cross-mm faults.
+class SharedHugeRef {
+public:
+    SharedHugeRef() = default;
+    SharedHugeRef(const SharedHugeRef& other);
+    SharedHugeRef& operator=(const SharedHugeRef& other);
+    ~SharedHugeRef();
+    [[nodiscard]] bool create();
+    [[nodiscard]] SharedHugeObject* get() const { return this->object_; }
+
+private:
+    SharedHugeObject* object_ = nullptr;
+};
+
 // Caller owns the address space or holds its lock. All ranges are 2 MiB
 // aligned. Stage order-9 blocks separately from any reservations at the
 // same address. Destruction rolls back a failed or abandoned request.
@@ -18,7 +36,7 @@ public:
     HugeReservations& operator=(const HugeReservations&) = delete;
     ~HugeReservations();
     [[nodiscard]] bool prepare(MmStruct& space, vaddr_t start, vaddr_t end);
-    void commit(MmStruct& space);
+    void commit(MmStruct& space, SharedHugeObject* shared);
 
 private:
     lib::ListHead pending_{};

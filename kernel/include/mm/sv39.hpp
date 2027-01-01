@@ -28,6 +28,9 @@ constexpr u64 MINIOS_MM_PTE_DIRTY_MASK = 1ULL << 7;     // Dirty
 constexpr u64 MINIOS_MM_PTE_COW_MASK = 1ULL << 8;       // RSW bit 8: Copy-on-Write software marker
 // bit 9 仅在 V=1 时表示共享文件页，在 V=0 时表示交换项。
 constexpr u64 MINIOS_MM_PTE_SHARED_FILE_MASK = 1ULL << 9;
+// A valid level-1 HugeTLB leaf uses the same software bit for shared
+// inheritance. Unlike a level-0 file page it needs no dirty tracking trap.
+constexpr u64 MINIOS_MM_PTE_SHARED_HUGE_MASK = MINIOS_MM_PTE_SHARED_FILE_MASK;
 constexpr u64 MINIOS_MM_PTE_SWAP_MASK = 1ULL << 9;  // RSW bit 9: Swapped-out PTE (MINIOS_MM_PTE_VALID_MASK == 0)
 
 constexpr u64 MINIOS_MM_SATP_SV39_MODE = 8ULL << 60;

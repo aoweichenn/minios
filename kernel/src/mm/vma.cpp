@@ -246,6 +246,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             dvma->end = svma->end;
             dvma->flags = svma->flags;
             dvma->vm_inode = svma->vm_inode;
+            dvma->shared_huge = svma->shared_huge;
             dvma->vm_pgoff = svma->vm_pgoff;
             dvma->anon_name_set = svma->anon_name_set;
             memcpy(dvma->anon_name, svma->anon_name, sizeof(dvma->anon_name));
@@ -741,6 +742,7 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     right->end = left->end;
     right->flags = left->flags;
     right->vm_inode = left->vm_inode;
+    right->shared_huge = left->shared_huge;
     right->anon_name_set = left->anon_name_set;
     memcpy(right->anon_name, left->anon_name, sizeof(right->anon_name));
     if (left->flags & MINIOS_MM_VMA_FILE_MASK) {
@@ -1337,6 +1339,12 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     }
     area->flags =
         (request.prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
+    if (request.shared) {
+        if (!area->shared_huge.create()) {
+            return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+        }
+        area->flags |= MINIOS_MM_VMA_SHARED_MASK;
+    }
     detail::HugeReservations reservations;
     if (request.reserve && !reservations.prepare(space, start, start + bytes)) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
@@ -1346,7 +1354,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     auto* const pos = insertion_position(&space, start);
-    reservations.commit(space);
+    reservations.commit(space, area->shared_huge.get());
     return static_cast<i64>(link_area_locked(&space, pos, area.release(), start, bytes));
 }
 
@@ -1398,7 +1406,8 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
         if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
             auto flags = detail::vma_to_pte_flags(prot);
             // 共享缓存页首次写入须经缺页处理，私有页则由 COW 处理。
-            if (*pte & (sv39::MINIOS_MM_PTE_COW_MASK | sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
+            const auto file_trap = level == 0 && (*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK);
+            if (file_trap || (*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
                 flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
             }
             *pte = (*pte &

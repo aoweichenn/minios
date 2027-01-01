@@ -644,6 +644,36 @@ void check_cpuset_partitions() {
     branch->child_link.unlink();
 }
 
+void check_shared_hugetlb(Cgroup& group) {
+    constexpr usize MINIOS_TESTS_HUGE_SHARED_BYTES = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    constexpr u32 MINIOS_TESTS_HUGE_SHARED_PROT = mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK;
+    auto* const space = mm::mm_create();
+    KASSERT(space && mm::bind_memory_group(space, &group), "shared huge fixture");
+    mm::HugeMapRequest request{MINIOS_TESTS_HUGE_SHARED_BYTES + 1, MINIOS_TESTS_HUGE_SHARED_PROT, false};
+    request.shared = true;
+    const auto result = mm::mm_mmap_hugetlb(*space, request);
+    KASSERT(result > 0 && !hugetlb_snapshot(group).reserved, "shared noreserve allocation");
+    const auto start = static_cast<vaddr_t>(result);
+    const auto second = start + MINIOS_TESTS_HUGE_SHARED_BYTES;
+    auto* const child = mm::mm_clone_cow(space);
+    KASSERT(child, "shared huge fork before fault");
+    KASSERT(mm::do_page_fault(child, second, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE), "shared huge child fault");
+    KASSERT(mm::mm_mprotect(space, second, MINIOS_TESTS_HUGE_SHARED_BYTES, mm::MINIOS_MM_VMA_READ_MASK),
+            "shared huge split");
+    KASSERT(mm::mm_munmap(space, start, MINIOS_TESTS_HUGE_SHARED_BYTES), "shared huge prefix release");
+    KASSERT(mm::do_page_fault(space, second, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "shared huge parent fault");
+    paddr_t parent_pa = 0;
+    paddr_t child_pa = 0;
+    KASSERT(mm::sv39::translate(space->page_table, second, parent_pa), "shared huge parent translation");
+    KASSERT(mm::sv39::translate(child->page_table, second, child_pa), "shared huge child translation");
+    KASSERT(parent_pa == child_pa && hugetlb_snapshot(group).current == 1, "shared huge charged twice");
+    mm::mm_destroy(child);
+    KASSERT(mm::mm_madvise_dontneed(space, second, MINIOS_TESTS_HUGE_SHARED_BYTES), "shared huge discard");
+    KASSERT(!space->hugetlb_pages.load() && hugetlb_snapshot(group).current == 1, "discard lost shared backing");
+    mm::mm_destroy(space);
+    KASSERT(!hugetlb_snapshot(group).reserved && !hugetlb_snapshot(group).current, "shared huge cleanup");
+}
+
 void check_hugetlb_limits() {
     constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_BYTES = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
     constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_PAGES = mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
@@ -692,6 +722,7 @@ void check_hugetlb_limits() {
     KASSERT(restored && !child->memory_current_pages, "hugetlb unexpectedly charged to memory");
     KASSERT(hugetlb_snapshot(*child).current == 1, "hugetlb discard refault");
     mm::mm_destroy(space);
+    check_shared_hugetlb(*child);
     set_cgroup_mount_flags(flags);
     const auto state = hugetlb_snapshot(*parent);
     KASSERT(!state.reserved && !state.current, "hugetlb teardown leak");

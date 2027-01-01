@@ -77,7 +77,7 @@ bool push_string(const mm::MmStruct& space, vaddr_t& sp, const char* text) {
 }  // namespace
 
 vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* path, const char* const* values,
-                    usize argc, usize total, u64* saved_auxv, usize saved_auxv_words) {
+                    usize argc, usize total) {
     if (!image.phdr || !argc) {
         return 0;
     }
@@ -145,16 +145,9 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
     if (!stored) {
         return 0;
     }
-    if (saved_auxv && saved_auxv_words) {
-        memset(saved_auxv, 0, saved_auxv_words * sizeof(u64));
-        usize used = 0;
-        for (const auto& entry : aux) {
-            if (used + 2 > saved_auxv_words) {
-                break;
-            }
-            saved_auxv[used++] = entry.key;
-            saved_auxv[used++] = entry.value;
-        }
+    space.auxv.reset(new mm::AuxiliaryVector());
+    if (!space.auxv || !space.auxv->replace(aux, sizeof(aux))) {
+        return 0;
     }
     return sp;
 }
@@ -528,8 +521,8 @@ public:
         }
         this->space_->linux_abi = linux_abi;
         if (linux_abi) {
-            this->image_.user_sp = elf::linux_stack(*this->space_, this->image_, path, args.values, args.argc,
-                                                    args.count, this->auxv_, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
+            this->image_.user_sp =
+                elf::linux_stack(*this->space_, this->image_, path, args.values, args.argc, args.count);
             if (!this->image_.user_sp) {
                 return MINIOS_PROC_EXEC_TOO_BIG_ERROR;
             }
@@ -618,7 +611,6 @@ public:
                 strncpy(task.process->exe_path, path, sizeof(task.process->exe_path) - 1);
                 const auto env_count = args.count - args.argc;
                 sched::set_environ(*task.process, args.values + args.argc, env_count);
-                memcpy(task.process->saved_auxv, this->auxv_, sizeof(task.process->saved_auxv));
             }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(
@@ -641,7 +633,6 @@ private:
     elf::LoadResult image_{};
     fs::detail::FileCapabilities capabilities_{};
     ExecFileIdentity identity_{};
-    u64 auxv_[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
 };
 
 }  // namespace

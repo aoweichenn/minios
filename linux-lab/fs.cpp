@@ -8551,6 +8551,37 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     return 0;
 }
 
+constexpr auto MINIOS_LAB_FS_PROC_AUXV_WORDS = 66U;
+constexpr auto MINIOS_LAB_FS_AUXV_SET_MM = 35;
+constexpr auto MINIOS_LAB_FS_AUXV_SET_OPTION = 12;
+constexpr auto MINIOS_LAB_FS_AUXV_PAIR_WORDS = 2U;
+constexpr auto MINIOS_LAB_FS_AUXV_PAGE_KEY = UINT64_C(6);
+constexpr auto MINIOS_LAB_FS_AUXV_TEST_VALUE = UINT64_C(32123);
+constexpr char MINIOS_LAB_FS_AUXV_SELF[] = "/proc/self/auxv";
+using LabAuxWord = decltype(LabCloneArgs::flags);
+using LabAuxVector = LabAuxWord[MINIOS_LAB_FS_PROC_AUXV_WORDS];
+constexpr LabAuxWord MINIOS_LAB_FS_AUXV_PREFIX[] = {MINIOS_LAB_FS_AUXV_PAGE_KEY, MINIOS_LAB_FS_AUXV_TEST_VALUE, 0, 0};
+
+bool set_aux_vector(const void* data, decltype(sizeof(LabAuxVector)) bytes) {
+    return prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_AUXV_SET_OPTION, data, bytes, 0) == 0;
+}
+
+bool pass_aux_vector_to_marker() {
+    if (!set_aux_vector(MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX))) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_AUXV_SELF, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    if (fd == STDIN_FILENO) {
+        return true;
+    }
+    const auto installed = dup2(fd, STDIN_FILENO);
+    close(fd);
+    return installed == STDIN_FILENO;
+}
+
 int32_t procmarker() {
     char buffer[256]{};
     size_t length = 0;
@@ -8625,7 +8656,13 @@ int32_t procmarker() {
     if (prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) != 67890) {
         return 20;
     }
-    uint64_t auxv[66]{};
+    LabAuxVector auxv{};
+    const auto inherited = read(STDIN_FILENO, auxv, sizeof(auxv));
+    if (inherited != static_cast<ssize_t>(sizeof(MINIOS_LAB_FS_AUXV_PREFIX)) ||
+        memcmp(auxv, MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX))) {
+        constexpr auto MINIOS_LAB_FS_AUXV_OLD_IMAGE_ERROR = 31;
+        return MINIOS_LAB_FS_AUXV_OLD_IMAGE_ERROR;
+    }
     if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, auxv, sizeof(auxv), 0, 0) != static_cast<int32_t>(sizeof(auxv))) {
         return 21;
     }
@@ -8694,6 +8731,10 @@ int32_t procinfo_exec_marker() {
         if (running_minios() && prctl(MINIOS_LAB_FS_PROC_MDWE_SET, MINIOS_LAB_FS_PROC_MDWE_REFUSE, 0, 0, 0)) {
             constexpr int32_t MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR = 5;
             _exit(MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR);
+        }
+        if (!pass_aux_vector_to_marker()) {
+            constexpr auto MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR = 6;
+            _exit(MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR);
         }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
@@ -9324,8 +9365,31 @@ bool verify_core_file_mapping_data(const char* path, uint64_t mapping_address) {
     return false;
 }
 
+bool core_aux_vector(decltype(STDIN_FILENO) fd, decltype(LabCorePhdr::offset) offset,
+                     decltype(LabCoreNoteHeader::descsz) bytes, bool replaced) {
+    LabAuxVector words{};
+    constexpr auto MINIOS_LAB_FS_AUXV_PAIR_BYTES = MINIOS_LAB_FS_AUXV_PAIR_WORDS * sizeof(LabAuxWord);
+    if (!bytes || bytes > sizeof(words)) {
+        return false;
+    }
+    if (bytes % MINIOS_LAB_FS_AUXV_PAIR_BYTES || !read_file_at(fd, offset, words, bytes)) {
+        return false;
+    }
+    if (replaced) {
+        return bytes == sizeof(MINIOS_LAB_FS_AUXV_PREFIX) &&
+               !memcmp(words, MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX));
+    }
+    const auto count = bytes / sizeof(LabAuxWord);
+    for (auto i = 0U; i < count; i += MINIOS_LAB_FS_AUXV_PAIR_WORDS) {
+        if (!words[i]) {
+            return i + MINIOS_LAB_FS_AUXV_PAIR_WORDS == count;
+        }
+    }
+    return false;
+}
+
 int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_marker, int32_t expected_signal,
-                         bool expect_fp_marker) {
+                         bool expect_fp_marker, bool replaced_auxv = false) {
     const auto fd = open(path, O_RDONLY);
     if (fd < 0) {
         return 1;
@@ -9404,6 +9468,12 @@ int32_t verify_core_file(const char* path, uint64_t marker_address, bool expect_
                 } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_PRPSINFO) {
                     note_types |= 1U << MINIOS_LAB_FS_ELF_NOTE_PRPSINFO;
                 } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_AUXV) {
+                    const auto offset = phdr.offset + position + sizeof(note) + name_bytes;
+                    if (!core_aux_vector(fd, offset, note.descsz, replaced_auxv)) {
+                        constexpr auto MINIOS_LAB_FS_CORE_AUXV_ERROR = 19;
+                        close(fd);
+                        return MINIOS_LAB_FS_CORE_AUXV_ERROR;
+                    }
                     note_types |= 1U << MINIOS_LAB_FS_ELF_NOTE_AUXV;
                 } else if (note.type == MINIOS_LAB_FS_ELF_NOTE_FPREGSET) {
                     if (note.descsz != MINIOS_LAB_FS_ELF_FPREGSET_BYTES) {
@@ -10017,6 +10087,9 @@ int32_t procinfo_coredump() {
         }
         if (!child) {
             close(pipe_fds[0]);
+            if (filter_zero && !set_aux_vector(MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX))) {
+                _exit(1);
+            }
             procinfo_coredump_child(pipe_fds[1], filter_zero, not_dumpable, 0, multithread);
         }
         close(pipe_fds[1]);
@@ -10072,7 +10145,7 @@ int32_t procinfo_coredump() {
                 break;
             }
         } else {
-            const auto verified = verify_core_file(core_path, address, filter_zero == 0, SIGSEGV, true);
+            const auto verified = verify_core_file(core_path, address, filter_zero == 0, SIGSEGV, true, filter_zero);
             if (verified) {
                 unlink(core_path);
                 result = 100 + verified;
@@ -10569,8 +10642,107 @@ bool procinfo_random_sources() {
     return bytes[MINIOS_LAB_FS_RANDOM_REQUEST_BYTES] == MINIOS_LAB_FS_RANDOM_CANARY_BYTE;
 }
 
+bool get_aux_vector(LabAuxVector& data) {
+    return prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, data, sizeof(data), 0, 0) ==
+           static_cast<decltype(STDIN_FILENO)>(sizeof(data));
+}
+
+bool aux_vector_errors(const LabAuxVector& original) {
+    if (!set_aux_vector(nullptr, 0)) {
+        return false;
+    }
+    if (set_aux_vector(nullptr, 1) || errno != EFAULT) {
+        return false;
+    }
+    if (set_aux_vector(original, sizeof(original) + 1) || errno != EINVAL) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_AUXV_SET_OPTION, original, sizeof(original), 1) != -1 ||
+        errno != EINVAL) {
+        return false;
+    }
+    LabAuxVector unchanged{};
+    return get_aux_vector(unchanged) && !memcmp(original, unchanged, sizeof(unchanged));
+}
+
+bool aux_vector_restore() {
+    LabAuxVector original{};
+    if (!get_aux_vector(original) || !aux_vector_errors(original)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_AUXV_SELF, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto& prefix = MINIOS_LAB_FS_AUXV_PREFIX;
+    LabAuxVector current{};
+    const auto changed = set_aux_vector(prefix, sizeof(prefix));
+    const auto first = read(fd, current, sizeof(current[0]));
+    const auto count = read(fd, current + 1, sizeof(current) - sizeof(current[0]));
+    const auto eof = read(fd, current, 1);
+    close(fd);
+    if (!changed || first != static_cast<ssize_t>(sizeof(current[0]))) {
+        return false;
+    }
+    if (eof || count != static_cast<ssize_t>(sizeof(prefix) - sizeof(current[0]))) {
+        return false;
+    }
+    if (memcmp(current, prefix, sizeof(prefix)) || !get_aux_vector(current)) {
+        return false;
+    }
+    memcpy(original, prefix, sizeof(prefix));
+    if (memcmp(current, original, sizeof(original))) {
+        return false;
+    }
+    const auto nested = fork();
+    if (!nested) {
+        LabAuxVector inherited{};
+        const auto same = get_aux_vector(inherited) && !memcmp(inherited, original, sizeof(original));
+        const LabAuxWord cleared = 0;
+        const auto updated = set_aux_vector(&cleared, 1) && get_aux_vector(inherited);
+        _exit(same && (updated && !inherited[0]) ? 0 : 1);
+    }
+    if (nested < 0 || !waited_child_ok(nested)) {
+        return false;
+    }
+    if (!get_aux_vector(current) || memcmp(current, original, sizeof(original))) {
+        return false;
+    }
+    for (auto& word : current) {
+        word = 1;
+    }
+    if (!set_aux_vector(current, sizeof(current)) || !get_aux_vector(original)) {
+        return false;
+    }
+    current[MINIOS_LAB_FS_PROC_AUXV_WORDS - 1] = 0;
+    current[MINIOS_LAB_FS_PROC_AUXV_WORDS - MINIOS_LAB_FS_AUXV_PAIR_WORDS] = 0;
+    if (memcmp(current, original, sizeof(original)) || !set_effective_capabilities(0)) {
+        return false;
+    }
+    return !set_aux_vector(prefix, sizeof(prefix)) && errno == EPERM;
+}
+
+bool aux_vector_checks() {
+    LabAuxVector before{};
+    LabAuxVector after{};
+    if (!get_aux_vector(before)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(aux_vector_restore() ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    return get_aux_vector(after) && !memcmp(before, after, sizeof(before));
+}
+
 int32_t procinfo_auxv() {
-    constexpr size_t MINIOS_LAB_FS_PROC_AUXV_WORDS = 66;
+    if (!aux_vector_checks()) {
+        constexpr auto MINIOS_LAB_FS_AUXV_RESTORE_ERROR = 9;
+        return MINIOS_LAB_FS_AUXV_RESTORE_ERROR;
+    }
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_NULL = 0;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PHDR = 3;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_PHENT = 4;
@@ -28531,9 +28703,10 @@ int32_t lab_clone_vm_child_entry(void* raw) {
     }
     const auto disabled = prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     const auto adjusted = write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_HIGH);
+    const auto updated = set_aux_vector(&MINIOS_LAB_FS_AUXV_TEST_VALUE, sizeof(MINIOS_LAB_FS_AUXV_TEST_VALUE));
     shared.child_value = MINIOS_LAB_FS_CLONE_VM_CHILD_VALUE;
     __atomic_store_n(&shared.stage, MINIOS_LAB_FS_CLONE_VM_STAGE_CHILD_DONE, __ATOMIC_RELEASE);
-    _exit(disabled == 0 && adjusted ? 0 : 1);
+    _exit(disabled == 0 && (adjusted && updated) ? 0 : 1);
 }
 
 int32_t lab_clone_vm_vfork_child_entry(void* raw) {
@@ -28551,6 +28724,10 @@ int32_t lab_clone_vm_vfork_child_entry(void* raw) {
 }
 
 int32_t run_clone_vm_case(bool use_clone3) {
+    LabAuxVector original{};
+    if (!get_aux_vector(original)) {
+        return 1;
+    }
     auto* const shared_map =
         mmap(nullptr, MINIOS_LAB_FS_CLONE_VM_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     auto* const stack_map =
@@ -28654,6 +28831,12 @@ int32_t run_clone_vm_case(bool use_clone3) {
         !write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_OOM_RESET)) {
         constexpr auto MINIOS_LAB_FS_OOM_CLONE_VM_ERROR = 10;
         return MINIOS_LAB_FS_OOM_CLONE_VM_ERROR;
+    }
+    LabAuxVector modified{};
+    const auto shared_auxv = get_aux_vector(modified) && modified[0] == MINIOS_LAB_FS_AUXV_TEST_VALUE;
+    if (!set_aux_vector(original, sizeof(original)) || !shared_auxv) {
+        constexpr auto MINIOS_LAB_FS_AUXV_CLONE_VM_ERROR = 11;
+        return MINIOS_LAB_FS_AUXV_CLONE_VM_ERROR;
     }
     return 0;
 }

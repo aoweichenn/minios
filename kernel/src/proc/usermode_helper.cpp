@@ -169,14 +169,12 @@ bool spawn(const char* const* argv, usize argc, fs::File* stdin_file, u32 sessio
         return false;
     }
     space->linux_abi = true;
-    u64 auxv[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
-    const auto sp =
-        proc::elf::linux_stack(*space, loaded, argv[0], argv, argc, argc, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
+    const auto sp = proc::elf::linux_stack(*space, loaded, argv[0], argv, argc, argc);
     if (!sp) {
         return false;
     }
-    auto* const task = sched::spawn_user_task("usermode-helper", space.get(), loaded.entry_pc, sp, argv, argc, auxv,
-                                              abi::MINIOS_ABI_EXEC_AUXV_WORDS, stdin_file, session_keyring_serial);
+    auto* const task = sched::spawn_user_task("usermode-helper", space.get(), loaded.entry_pc, sp, argv, argc,
+                                              stdin_file, session_keyring_serial);
     if (!task) {
         return false;
     }

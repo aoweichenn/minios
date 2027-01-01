@@ -839,20 +839,22 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_SIGINFO, &signote, sizeof(signote))) {
         return false;
     }
-    if (task.mm) {
-        HeapBytes file_note(MINIOS_PROC_COREDUMP_FILE_NOTE_LIMIT_BYTES);
-        if (!file_note) {
-            return false;
-        }
-        usize file_note_len = 0;
-        const auto has_file_note = build_file_note(*task.mm, file_note.data, file_note.size, file_note_len);
-        if (has_file_note &&
-            !append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_NT_FILE, file_note.data, file_note_len)) {
-            return false;
-        }
+    if (!task.mm || !task.mm->auxv) {
+        return false;
     }
-    return append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_AUXV, process->saved_auxv,
-                       MINIOS_PROC_COREDUMP_AUXV_BYTES);
+    static_assert(MINIOS_PROC_COREDUMP_FILE_NOTE_LIMIT_BYTES >= MINIOS_PROC_COREDUMP_AUXV_BYTES);
+    HeapBytes scratch(MINIOS_PROC_COREDUMP_FILE_NOTE_LIMIT_BYTES);
+    if (!scratch) {
+        return false;
+    }
+    usize file_note_len = 0;
+    const auto has_file_note = build_file_note(*task.mm, scratch.data, scratch.size, file_note_len);
+    if (has_file_note &&
+        !append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_NT_FILE, scratch.data, file_note_len)) {
+        return false;
+    }
+    const auto auxv_size = task.mm->auxv->read(scratch.data, scratch.size);
+    return append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_AUXV, scratch.data, auxv_size);
 }
 
 bool vma_matches_filter(const mm::MmStruct& mm, const mm::VmArea& area, u64 filter) {

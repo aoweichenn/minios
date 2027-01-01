@@ -767,15 +767,9 @@ usize render_image(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& qu
     query.visit_process([&](sched::Task& task) {
         const auto& process = *task.process;
         sync::IrqLockGuard metadata(task.group_leader().state_lock);
-        const void* data = process.saved_auxv;
-        auto size = sizeof(process.saved_auxv);
-        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND) {
-            data = process.cmdline;
-            size = process.cmdline_len;
-        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
-            data = process.environ;
-            size = process.environ_len;
-        }
+        const auto command = kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND;
+        const auto* const data = command ? process.cmdline : process.environ;
+        const auto size = command ? process.cmdline_len : process.environ_len;
         count = size < capacity ? size : capacity;
         memcpy(tmp, data, count);
     });
@@ -1095,7 +1089,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux)
     }
     const auto arguments =
         kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND || kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
-    if (arguments || kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND) {
+    if (arguments) {
         return render_image(kind, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
@@ -1999,6 +1993,46 @@ const FileOps MINIOS_FS_PROCFS_IO_FILE_OPS = {
     .open = proc_io_open,
 };
 
+i64 open_auxv(File* file) {
+    const auto* const caller = sched::current();
+    auto error = MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+    visit_visible_process(proc_key_pid(file->inode), [&](sched::Task& task) {
+        // Do not authorize using the previous image's credentials while
+        // exec publishes a new address space and its security attributes.
+        if (task.process->executing) {
+            error = static_cast<i64>(FileError::MINIOS_FS_ERROR_AGAIN_CODE);
+            return;
+        }
+        if (!caller || !proc::ptrace::ptrace_may_access(*caller, task, false, true)) {
+            error = static_cast<i64>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
+            return;
+        }
+        sync::IrqLockGuard state(task.state_lock);
+        if (task.mm && task.mm->auxv) {
+            file->priv = task.mm->auxv->retain();
+        }
+        error = 0;
+    });
+    return error;
+}
+
+isize read_auxv(File* file, void* buffer, usize length) {
+    const auto* const vector = static_cast<const mm::AuxiliaryVector*>(file->priv);
+    if (!vector) {
+        return 0;
+    }
+    sync::IrqLockGuard io(file->inode->io_lock);
+    const auto bytes = vector->read(buffer, length, file->offset);
+    file->offset += bytes;
+    return static_cast<isize>(bytes);
+}
+
+const FileOps MINIOS_FS_PROCFS_AUXV_FILE_OPS{
+    .read = read_auxv,
+    .close = [](File* file) { mm::AuxiliaryVector::put(static_cast<mm::AuxiliaryVector*>(file->priv)); },
+    .open = open_auxv,
+};
+
 const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .read = proc_read,
     .write = nullptr,
@@ -2048,13 +2082,19 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->sb = sb;
     ino->fops = writable_proc_kind(kind) ? &MINIOS_FS_PROCFS_WRITABLE_FILE_OPS : &MINIOS_FS_PROCFS_FILE_OPS;
     const auto comm = kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
+    const auto auxv = kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
     if (comm) {
         ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
         ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;
     } else if (oom_setting(kind)) {
         ino->fops = &MINIOS_FS_PROCFS_OOM_FILE_OPS;
+    } else if (auxv) {
+        constexpr u32 MINIOS_FS_PROCFS_AUXV_OWNER_MODE = 0400;
+        ino->mode = MINIOS_FS_PROCFS_AUXV_OWNER_MODE;
+        ino->fops = &MINIOS_FS_PROCFS_AUXV_FILE_OPS;
     }
-    if (comm || writable_proc_kind(kind)) {
+    const auto owned = comm || auxv;
+    if (owned || writable_proc_kind(kind)) {
         visit_visible_process(pid, [&](const sched::Task& task) {
             sync::IrqLockGuard guard(task.credential_lock);
             ino->uid = task.credentials.euid;

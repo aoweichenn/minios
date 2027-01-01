@@ -79,13 +79,10 @@ i32 run_sqlite_task(const char* const* args, usize count) {
     const auto image = proc::elf::load(space, _binary_linux_sqlite_start,
                                        static_cast<usize>(_binary_linux_sqlite_end - _binary_linux_sqlite_start));
     KASSERT(image.ok, "sqlite-fault ELF load");
-    u64 auxv[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
-    const auto sp =
-        proc::elf::linux_stack(*space, image, args[0], args, count, count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
+    const auto sp = proc::elf::linux_stack(*space, image, args[0], args, count, count);
     KASSERT(sp, "sqlite-fault initial stack");
     space->linux_abi = true;
-    auto* const child =
-        sched::spawn_user_task("sqlite", space, image.entry_pc, sp, args, count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
+    auto* const child = sched::spawn_user_task("sqlite", space, image.entry_pc, sp, args, count);
     KASSERT(child, "sqlite-fault user task");
     return sched::wait_pid(child->pid);
 }

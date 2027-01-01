@@ -4,6 +4,7 @@
 #include <arch/cpu_set.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
+#include <lib/owner.hpp>
 #include <lib/rb_tree.hpp>
 #include <lib/types.hpp>
 #include <mm/detail/hugetlb.hpp>
@@ -120,6 +121,30 @@ struct MappingStats {
     void change_range(u32 flags, usize bytes, bool added);
 };
 
+// One saved vector per Linux image. An open procfs file pins only this
+// object, so an old image can release its page table and all mapped pages.
+class AuxiliaryVector {
+public:
+    // Caller holds a reference. O(1), no allocation. Final put frees it.
+    [[nodiscard]] AuxiliaryVector* retain();
+    static void put(AuxiliaryVector* vector);
+    // Copy one consistent snapshot into an independent fork image, or
+    // return null on allocation failure. Bounded by the ABI vector size.
+    [[nodiscard]] AuxiliaryVector* clone() const;
+    // Kernel buffers only. Operations take only the vector lock and never
+    // allocate. Replace at most the supplied prefix, keeping the final
+    // AT_NULL pair zero. Oversize writes return false without modification.
+    [[nodiscard]] bool replace(const void* data, usize bytes);
+    // Returns bytes copied. By default include entries through the first
+    // AT_NULL; full requests the entire fixed-size PR_GET_AUXV representation.
+    [[nodiscard]] usize read(void* out, usize capacity, u64 offset = 0, bool full = false) const;
+
+private:
+    lib::Atomic<u32> refs_{1};
+    mutable sync::IrqSpinLock lock_{};  // Serializes readers with prefix replacement.
+    u64 words_[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
+};
+
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
 struct MmStruct {
     // 多个非线程进程可通过 CLONE_VM 共享地址空间，最后一个引用释放页表。
@@ -144,6 +169,7 @@ struct MmStruct {
 #endif
     // 加载器在发布用户任务前选定系统调用接口。
     bool linux_abi = false;
+    lib::ScopedOwner<AuxiliaryVector, AuxiliaryVector::put> auxv{nullptr};
     // PR_SET_THP_DISABLE applies to future anonymous faults in this
     // address space. It does not split existing leaves or affect HugeTLB.
     u64 thp_disable_flags = 0;

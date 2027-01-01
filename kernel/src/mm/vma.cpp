@@ -177,6 +177,65 @@ void MmStruct::note_thp_splits_locked(usize leaves) {
     }
 }
 
+namespace {
+constexpr usize MINIOS_MM_AUXV_ENTRY_WORDS = 2;
+static_assert(abi::MINIOS_ABI_EXEC_AUXV_WORDS % MINIOS_MM_AUXV_ENTRY_WORDS == 0);
+}  // namespace
+
+AuxiliaryVector* AuxiliaryVector::retain() {
+    this->refs_.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    return this;
+}
+
+void AuxiliaryVector::put(AuxiliaryVector* vector) {
+    if (vector && vector->refs_.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) == 1) {
+        delete vector;
+    }
+}
+
+AuxiliaryVector* AuxiliaryVector::clone() const {
+    auto* const copy = new AuxiliaryVector();
+    if (copy) {
+        sync::IrqLockGuard guard(this->lock_);
+        memcpy(copy->words_, this->words_, sizeof(this->words_));
+    }
+    return copy;
+}
+
+bool AuxiliaryVector::replace(const void* data, usize bytes) {
+    if (bytes > sizeof(this->words_) || (!data && bytes)) {
+        return false;
+    }
+    constexpr usize MINIOS_MM_AUXV_PAYLOAD_BYTES =
+        (abi::MINIOS_ABI_EXEC_AUXV_WORDS - MINIOS_MM_AUXV_ENTRY_WORDS) * sizeof(u64);
+    const auto prefix = bytes < MINIOS_MM_AUXV_PAYLOAD_BYTES ? bytes : MINIOS_MM_AUXV_PAYLOAD_BYTES;
+    if (prefix) {
+        sync::IrqLockGuard guard(this->lock_);
+        memcpy(this->words_, data, prefix);
+    }
+    return true;
+}
+
+usize AuxiliaryVector::read(void* out, usize capacity, u64 offset, bool full) const {
+    sync::IrqLockGuard guard(this->lock_);
+    auto size = sizeof(this->words_);
+    if (!full) {
+        for (usize i = 0; i < abi::MINIOS_ABI_EXEC_AUXV_WORDS; i += MINIOS_MM_AUXV_ENTRY_WORDS) {
+            if (!this->words_[i]) {
+                size = (i + MINIOS_MM_AUXV_ENTRY_WORDS) * sizeof(u64);
+                break;
+            }
+        }
+    }
+    if (!capacity || offset >= size) {
+        return 0;
+    }
+    const auto remaining = size - offset;
+    const auto bytes = capacity < remaining ? capacity : remaining;
+    memcpy(out, reinterpret_cast<const u8*>(this->words_) + offset, bytes);
+    return bytes;
+}
+
 MmStruct* mm_create() {
     lib::ScopedOwner<MmStruct> mm(new MmStruct());
     if (!mm) {
@@ -280,6 +339,12 @@ MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement) {
     lib::ScopedOwner<MmStruct, mm_destroy> dst(mm_create());
     if (!dst) {
         return nullptr;
+    }
+    if (src->auxv) {
+        dst->auxv.reset(src->auxv->clone());
+        if (!dst->auxv) {
+            return nullptr;
+        }
     }
     {
         // 克隆期间不允许失效扫描越过尚未填充的新地址空间。

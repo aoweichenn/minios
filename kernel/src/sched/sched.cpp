@@ -1270,8 +1270,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
 }
 
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp, const char* const* cmdline,
-                      usize cmdline_count, const u64* saved_auxv, usize saved_auxv_words, fs::File* stdin_file,
-                      u32 session_keyring_serial) {
+                      usize cmdline_count, fs::File* stdin_file, u32 session_keyring_serial) {
     auto* task = new Task();
     if (!task) {
         return nullptr;
@@ -1343,12 +1342,6 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
             if (cmdline[0]) {
                 strncpy(task->process->exe_path, cmdline[0], sizeof(task->process->exe_path) - 1);
             }
-        }
-        if (saved_auxv && saved_auxv_words) {
-            const auto words = saved_auxv_words < abi::MINIOS_ABI_EXEC_AUXV_WORDS
-                                   ? saved_auxv_words
-                                   : static_cast<usize>(abi::MINIOS_ABI_EXEC_AUXV_WORDS);
-            memcpy(task->process->saved_auxv, saved_auxv, words * sizeof(u64));
         }
         if (session_keyring_serial && !fs::keyring_attach_initial_session(*task->process, session_keyring_serial)) {
             delete task->signals;
@@ -1635,7 +1628,6 @@ i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, boo
                     process.child_pid_ns = parent->child_pid_ns;
                     proc::container::get_pid_ns(process.child_pid_ns);
                 }
-                memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));

@@ -83,6 +83,8 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE = 42;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_MDWE = 65;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_MDWE = 66;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_MM = 35;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_AUXV = 12;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PTRACER = 0x59616D61;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME = 0;
@@ -1310,6 +1312,33 @@ static i64 thp_control(mm::MmStruct* space, u64 option, u64 disable, u64 flags) 
     return 0;
 }
 
+// Snapshot before user access in either direction. User memory may fault
+// and a partial copy must not publish a partially updated vector.
+__attribute__((noinline)) i64 auxv_control(sched::Task& task, bool replace, vaddr_t address, usize length) {
+    if (!task.mm || !task.mm->auxv) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    auto& vector = *task.mm->auxv;
+    u64 words[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
+    if (!replace) {
+        const auto bytes = vector.read(words, length, 0, true);
+        if (bytes && !copy_to_user(address, words, bytes)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return sizeof(words);
+    }
+    if (!userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    if (length > sizeof(words)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (length && !copy_from_user(words, address, length)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return vector.replace(words, length) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1319,6 +1348,12 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_PTRACER) {
         return proc::ptrace::yama_set_ptracer(task, arg2);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_MM) {
+        if (arg5 || arg2 != MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        return auxv_control(task, true, arg3, arg4);
     }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -1403,15 +1438,7 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return task.io_flusher ? 1 : 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_AUXV) {
-        const auto bytes = static_cast<usize>(sizeof(process.saved_auxv));
-        const auto requested = static_cast<usize>(arg3);
-        const auto copy_bytes = requested < bytes ? requested : bytes;
-        if (copy_bytes) {
-            if (!copy_to_user(arg2, process.saved_auxv, copy_bytes)) {
-                return MINIOS_PROC_LINUX_EFAULT_CODE;
-            }
-        }
-        return static_cast<i64>(bytes);
+        return auxv_control(task, false, arg2, arg3);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_TID_ADDRESS) {
         if (arg3) {

@@ -4,6 +4,12 @@
 
 ## 已开发，待统一验证
 
+### 主动回收偏好
+
+对照 Linux 6.12 的 `mm/memcontrol.c` 和 6.18 的 `mm/vmscan.c`，补齐 `memory.reclaim` 的根组可见性、`nsdelegate` 允许写入的范围和单次 `swappiness` 选项。回收仍按未保护、仅受 `memory.low` 保护的顺序分轮，后代 `memory.min` 始终生效。
+
+内核用例覆盖文件与匿名页等额回收、两种单类限制、数值 200 的回退、硬保护和选项不跨请求保留。`cgroup` 用例覆盖根组、命名空间根、错误参数和空组回收不足；`swappiness=max` 仅在 MiniOS 分支执行。ABI 保持 43 项，待统一验证。
+
 ### 文件映射与透明大页统计
 
 `memory.stat` 新增实际的 `file_mapped` 和 `anon_thp` 用量。文件映射按页表中仍指向缓存的翻译计数，私有写时复制转入 `anon`。透明大页拆分时同步更新地址空间、组和全机统计，fork 中途失败也保留父地址空间已经完成的拆分。

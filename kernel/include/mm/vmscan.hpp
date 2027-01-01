@@ -123,8 +123,16 @@ usize shrink_inactive_list(usize target_reclaim = 16);
 
 // Combined reclaim entry point (shrinks Page Cache + Active/Inactive LRU)
 usize reclaim_pages(usize target_pages);
-// 仅回收计费归属为 group 或其子树页面的缓存与匿名页，最多 target_pages 页。
-usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages);
+constexpr u32 MINIOS_MM_RECLAIM_SWAPPINESS_MAX = 200;
+constexpr u32 MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY = MINIOS_MM_RECLAIM_SWAPPINESS_MAX + 1;
+constexpr u32 MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT = MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY + 1;
+// Synchronously reclaim up to target_pages from the pinned group subtree.
+// May write dirty pages and allocate swap storage. No mm or cache lock held
+// by caller. Zero selects only file pages, 1..200 is a relative preference,
+// ANON_ONLY excludes files, DEFAULT keeps the file-first order. Returns the
+// actual number reclaimed; null group or invalid preference yields zero.
+usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages,
+                           u32 swappiness = MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT);
 
 // Watermark check: returns true if free pages < wmark_low
 bool below_low_watermark();

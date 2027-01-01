@@ -456,6 +456,45 @@ void check_cgroup_swap_limit() {
     lib::kprintf("[reclaim] cgroup memory.swap limit: PASS\n");
 }
 
+__attribute__((noinline)) void check_reclaim_swappiness() {
+    constexpr char MINIOS_TESTS_RECLAIM_PREFERENCE_GROUP[] = "reclaim-balance";
+    constexpr usize MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES = 2;
+    constexpr u32 MINIOS_TESTS_RECLAIM_PREFERENCE_EQUAL = 100;
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> group(
+        proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_PREFERENCE_GROUP, 0, 0));
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(group && space, "reclaim balance fixture");
+    KASSERT(bind_memory_group(space.get(), group.get()), "bind reclaim balance group");
+    const auto base = mm_mmap_anon(space.get(), 0, MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES * MINIOS_MM_PAGE_SIZE_BYTES,
+                                   MINIOS_MM_VMA_READ_MASK);
+    KASSERT(base, "map reclaim balance pages");
+    fs::Inode inode{};
+    inode.init_lists();
+    for (usize index = 0; index < MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES; ++index) {
+        const auto address = base + index * MINIOS_MM_PAGE_SIZE_BYTES;
+        KASSERT(do_page_fault(space.get(), address, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "balance fault");
+        proc::container::AllocationScope scope(group.get());
+        auto* const page = fs::page_cache::get_page(&inode, index);
+        KASSERT(page, "balance cache page");
+        fs::page_cache::release_page(page);
+    }
+    const auto mixed = vmscan::reclaim_cgroup_pages(group.get(), MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES,
+                                                    MINIOS_TESTS_RECLAIM_PREFERENCE_EQUAL);
+    KASSERT(mixed == MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES && space->swap_pages == 1, "balanced reclaim mix");
+    KASSERT(group->memory_classes.cache_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "balanced reclaim file share");
+    const auto anon_only = vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY;
+    KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1, anon_only) == 1, "anonymous-only reclaim");
+    KASSERT(!vmscan::reclaim_cgroup_pages(group.get(), 1, anon_only), "anon-only reclaim used file cache");
+    KASSERT(!space->rss_pages && !inode.cached_pages.empty(), "anonymous-only reclaim evicted a file");
+    KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1, vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_MAX) == 1,
+            "numeric maximum must permit fallback to files");
+    KASSERT(inode.cached_pages.empty(), "file fallback retained page");
+    KASSERT(do_page_fault(space.get(), base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "restore balance page");
+    KASSERT(!vmscan::reclaim_cgroup_pages(group.get(), 1, 0), "zero swappiness swapped an anonymous page");
+    KASSERT(space->rss_pages == 1 && space->swap_pages == 1, "file-only reclaim changed anonymous mappings");
+    KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1) == 1, "swappiness persisted beyond request");
+}
+
 __attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruct& space) {
     constexpr char MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME[] = "cache";
     auto* const cache = proc::container::cgroup_create_child(&parent, MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME);
@@ -470,6 +509,9 @@ __attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruc
     }
     cache->memory_low_pages = cache->memory_current_pages;
     KASSERT(cache->memory_low_pages, "protect: cache page has no owner");
+    cache->memory_min_pages = cache->memory_low_pages;
+    KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1, 0), "file preference bypassed hard protection");
+    cache->memory_min_pages = 0;
     KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: unprotected page unavailable");
     KASSERT(space.swap_pages == 1 && !inode.cached_pages.empty(), "protect: low cache evicted before unprotected RSS");
     KASSERT(space.mappings.peak_rss_pages > space.rss_pages, "swap must preserve the RSS high water mark");
@@ -1170,6 +1212,7 @@ void check_reclaim() {
     check_zswap_limits();
     check_swap_io();
     check_cgroup_swap_limit();
+    check_reclaim_swappiness();
     check_cgroup_reclaim_protection();
     check_flusher_reclaim();
     check_oom_selection();

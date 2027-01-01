@@ -29880,6 +29880,30 @@ int32_t run_cgroup_cpu_pressure_checks() {
     return result;
 }
 
+bool cgroup_reclaim_options() {
+    constexpr char MINIOS_LAB_FS_RECLAIM_ROOT_PATH[] = "/tmp/abi/cgroup-mount/memory.reclaim";
+    constexpr char MINIOS_LAB_FS_RECLAIM_ROOT_ZERO[] = "0 swappiness=0\n";
+    constexpr char MINIOS_LAB_FS_RECLAIM_NUMERIC_MAX[] = "1k swappiness=200\n";
+    constexpr char MINIOS_LAB_FS_RECLAIM_ANON_ONLY[] = "0 swappiness=max\n";
+    constexpr char MINIOS_LAB_FS_RECLAIM_MIXED[] = "4K swappiness=100\n";
+    constexpr const char* MINIOS_LAB_FS_RECLAIM_BAD_OPTIONS[] = {"0 swappiness=", "0 swappiness=-1", "0 swappiness=201",
+                                                                 "0 swappiness=10 extra", "0 swappiness=2x"};
+    const auto* const path = MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM;
+    if (!write_text_to_path(MINIOS_LAB_FS_RECLAIM_ROOT_PATH, MINIOS_LAB_FS_RECLAIM_ROOT_ZERO) ||
+        !write_text_to_path(path, MINIOS_LAB_FS_RECLAIM_NUMERIC_MAX)) {
+        return false;
+    }
+    if (running_minios() && !write_text_to_path(path, MINIOS_LAB_FS_RECLAIM_ANON_ONLY)) {
+        return false;
+    }
+    for (const auto* const invalid : MINIOS_LAB_FS_RECLAIM_BAD_OPTIONS) {
+        if (!write_text_to_path_errno(path, invalid, EINVAL)) {
+            return false;
+        }
+    }
+    return write_text_to_path_errno(path, MINIOS_LAB_FS_RECLAIM_MIXED, EAGAIN);
+}
+
 bool cgroup_mapped_file_statistics() {
     constexpr char MINIOS_LAB_FS_MAPPED_STATS_FILE[] = "/tmp/abi/mapped-stats";
     constexpr char MINIOS_LAB_FS_MAPPED_STATS_KEY[] = "file_mapped";
@@ -31252,6 +31276,10 @@ int32_t cgroup_mount_child() {
     if (!check_memory_protection_file(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MIN)) {
         return 238;
     }
+    if (!cgroup_reclaim_options()) {
+        constexpr auto MINIOS_LAB_FS_RECLAIM_OPTION_ERROR = 349;
+        return MINIOS_LAB_FS_RECLAIM_OPTION_ERROR;
+    }
     if (!cgroup_read_error(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, EINVAL)) {
         return 233;
     }
@@ -32046,6 +32074,13 @@ int32_t cgroup_mount_child() {
     if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_NS_ROOT_MEMORY_MAX, "4096\n", EPERM)) {
         close(root_ns_fd);
         return 56;
+    }
+    constexpr char MINIOS_LAB_FS_RECLAIM_NS_ROOT[] = "/tmp/abi/cgroup-ns-mount/memory.reclaim";
+    constexpr char MINIOS_LAB_FS_RECLAIM_NS_REQUEST[] = "0 swappiness=0\n";
+    if (!write_text_to_path(MINIOS_LAB_FS_RECLAIM_NS_ROOT, MINIOS_LAB_FS_RECLAIM_NS_REQUEST)) {
+        constexpr auto MINIOS_LAB_FS_RECLAIM_NS_ERROR = 350;
+        close(root_ns_fd);
+        return MINIOS_LAB_FS_RECLAIM_NS_ERROR;
     }
     struct stat info{};
     if (stat(MINIOS_LAB_FS_CGROUP_NS_OUTSIDE, &info) != -1) {

@@ -573,7 +573,6 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_HIGH_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_LOW_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
@@ -2888,16 +2887,54 @@ bool parse_memory_limit(const char* text, usize length, u64& pages) {
     return true;
 }
 
-bool parse_memory_reclaim_pages(const char* text, usize length, u64& pages) {
+struct ReclaimRequest {
+    u64 pages = 0;
+    u32 swappiness = mm::vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT;
+};
+
+bool parse_memory_reclaim(const char* text, usize length, ReclaimRequest& request) {
     if (!length) {
-        pages = 0;
         return true;
     }
-    u64 bytes = 0;
-    if (!parse_memory_size_bytes(text, length, bytes)) {
+    usize pos = 0;
+    if (!skip_cgroup_space(text, length, pos)) {
         return false;
     }
-    pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
+    while (pos < length && !is_cgroup_space(text[pos])) {
+        ++pos;
+    }
+    u64 bytes = 0;
+    if (!parse_memory_size_bytes(text, pos, bytes)) {
+        return false;
+    }
+    request.pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
+    constexpr char MINIOS_FS_CGROUPFS_RECLAIM_SWAP_KEY[] = "swappiness=";
+    constexpr char MINIOS_FS_CGROUPFS_RECLAIM_SWAP_MAX[] = "max";
+    constexpr usize MINIOS_FS_CGROUPFS_RECLAIM_KEY_LEN = sizeof(MINIOS_FS_CGROUPFS_RECLAIM_SWAP_KEY) - 1;
+    constexpr usize MINIOS_FS_CGROUPFS_RECLAIM_MAX_LEN = sizeof(MINIOS_FS_CGROUPFS_RECLAIM_SWAP_MAX) - 1;
+    while (skip_cgroup_space(text, length, pos)) {
+        if (length - pos <= MINIOS_FS_CGROUPFS_RECLAIM_KEY_LEN ||
+            memcmp(text + pos, MINIOS_FS_CGROUPFS_RECLAIM_SWAP_KEY, MINIOS_FS_CGROUPFS_RECLAIM_KEY_LEN)) {
+            return false;
+        }
+        pos += MINIOS_FS_CGROUPFS_RECLAIM_KEY_LEN;
+        const auto start = pos;
+        while (pos < length && !is_cgroup_space(text[pos])) {
+            ++pos;
+        }
+        const auto size = pos - start;
+        if (size == MINIOS_FS_CGROUPFS_RECLAIM_MAX_LEN &&
+            !memcmp(text + start, MINIOS_FS_CGROUPFS_RECLAIM_SWAP_MAX, size)) {
+            request.swappiness = mm::vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY;
+            continue;
+        }
+        u32 value = 0;
+        const auto error = parse_cgroup_bound(text + start, size, true, value);
+        if (error != MINIOS_FS_ERROR_NONE_CODE || value > mm::vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_MAX) {
+            return false;
+        }
+        request.swappiness = value;
+    }
     return true;
 }
 
@@ -3113,9 +3150,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         auto* const ns = proc::container::task_cgroup_namespace(task);
         const auto ns_root = ns && ns->root ? ns->root : proc::container::root_cgroup();
         if (ns_root != proc::container::root_cgroup() && data->group == ns_root) {
-            const auto delegatable = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
-                                     data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND ||
-                                     data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND;
+            const auto migration = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
+                                   data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND;
+            const auto control = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND ||
+                                 data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND;
+            const auto delegatable = migration || control;
             if (!delegatable) {
                 return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
             }
@@ -3214,11 +3253,12 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
             data->group->memory_high_pages = pages == UINT64_MAX ? 0 : pages;
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_RECLAIM_KIND) {
-        u64 pages = 0;
-        if (!parse_memory_reclaim_pages(text, length, pages)) {
+        ReclaimRequest request{};
+        if (!parse_memory_reclaim(text, length, request)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        if (pages != 0 && mm::vmscan::reclaim_cgroup_pages(data->group, static_cast<usize>(pages)) < pages) {
+        const auto reclaimed = mm::vmscan::reclaim_cgroup_pages(data->group, request.pages, request.swappiness);
+        if (reclaimed < request.pages) {
             return static_cast<isize>(MINIOS_FS_ERROR_AGAIN_CODE);
         }
     } else if (is_hierarchy_limit(data->kind) || data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {

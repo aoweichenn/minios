@@ -1616,7 +1616,8 @@ MemoryBudget effective_budget_locked(const Cgroup& group, const Cgroup* root, Me
 
 bool MemoryReclaim::allows(const Cgroup* owner, u64 charges) {
     if (!owner || owner == &g_root_cgroup) {
-        return !this->root_ && !this->reclaim_low_;
+        const auto global = !this->root_ || this->root_ == &g_root_cgroup;
+        return global && !this->reclaim_low_;
     }
     if (owner == this->root_) {
         return !this->reclaim_low_;

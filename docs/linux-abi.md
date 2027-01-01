@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `memory.reclaim` 选项（待验证）
+
+根组及委派 memory 控制器的组均提供 `memory.reclaim`，`nsdelegate` 允许在命名空间根写入该文件。示例：`1M swappiness=100`。选项仅对本次写入生效，重复指定以最后一个合法值为准。数值范围 0～200，0 只回收文件页，200 优先匿名页并允许文件页补足；Linux 6.18 的 `swappiness=max` 只回收匿名页。未知键、非法值或越界值返回 `EINVAL`，回收不足返回 `EAGAIN`。
+
 ### `memory.stat` 驻留映射（待验证）
 
 `file_mapped` 以字节报告本组及后代的驻留文件映射，包含 tmpfs。私有写时复制后原翻译从 `file_mapped` 和 `file` 转到 `anon`，总 RSS 不变。`anon_thp` 报告仍保持 2 MiB 翻译的匿名透明大页字节数。MiniOS 按映射计费，多个别名可以对应同一物理页。

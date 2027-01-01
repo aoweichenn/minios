@@ -509,7 +509,7 @@ void note_swap_in() {
 }
 
 bool page_in_cgroup_subtree_locked(TrackedPage* tp, const proc::Cgroup* group) {
-    if (!group) {
+    if (!group || group == proc::container::root_cgroup()) {
         return true;
     }
     bool any = false;
@@ -518,11 +518,12 @@ bool page_in_cgroup_subtree_locked(TrackedPage* tp, const proc::Cgroup* group) {
         if (!entry->mm) {
             return false;
         }
-        const auto* const mm_group = entry->mm->group;
-        if (!mm_group) {
-            return false;
+        // The mm pins this chain even after the group has been unlinked.
+        const auto* cursor = entry->mm->group;
+        while (cursor && cursor != group) {
+            cursor = cursor->memory_parent;
         }
-        if (!proc::container::cgroup_is_descendant(mm_group, group)) {
+        if (!cursor) {
             return false;
         }
         any = true;
@@ -830,7 +831,24 @@ static usize reclaim_files(usize budget, u64& retry_us) {
     return fs::page_cache::shrink_lru(count > budget ? count - budget : 0, &retry_us);
 }
 
-static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages) {
+static usize file_budget(usize target, u32 swappiness) {
+    if (swappiness == MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT) {
+        return target;
+    }
+    if (swappiness >= MINIOS_MM_RECLAIM_SWAPPINESS_MAX) {
+        return 0;
+    }
+    // Round the anonymous share to the nearest page. Divide first so a
+    // request near the addressable limit cannot wrap the product.
+    constexpr usize MINIOS_MM_RECLAIM_WEIGHT_SCALE = MINIOS_MM_RECLAIM_SWAPPINESS_MAX;
+    constexpr usize MINIOS_MM_RECLAIM_WEIGHT_HALF = MINIOS_MM_RECLAIM_WEIGHT_SCALE / 2;
+    const auto whole = target / MINIOS_MM_RECLAIM_WEIGHT_SCALE * swappiness;
+    const auto fraction = target % MINIOS_MM_RECLAIM_WEIGHT_SCALE * swappiness;
+    const auto anonymous = whole + (fraction + MINIOS_MM_RECLAIM_WEIGHT_HALF) / MINIOS_MM_RECLAIM_WEIGHT_SCALE;
+    return target - anonymous;
+}
+
+static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages, u32 swappiness) {
     if (!g_initialized || !target_pages) {
         return 0;
     }
@@ -840,13 +858,21 @@ static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pa
     usize reclaimed = 0;
     // Exhaust both ordinary LRUs before allowing low-protected pages of either type.
     do {
-        reclaimed += fs::page_cache::reclaim_pages(scan, target_pages - reclaimed);
-        if (!group && !owner) {
+        const auto budget = file_budget(target_pages - reclaimed, swappiness);
+        const auto files = budget ? fs::page_cache::reclaim_pages(scan, budget) : 0;
+        reclaimed += files;
+        if (!swappiness || (!group && !owner)) {
             continue;
         }
         for (usize pass = 0; pass < MINIOS_MM_RECLAIM_AGING_PASSES && reclaimed < target_pages; ++pass) {
             age_pages(limit, pass != 0, group);
             reclaimed += shrink_cold(target_pages - reclaimed, owner, scan);
+        }
+        // Only a satisfied file share has more candidates to offer. Complete
+        // this protection tier before considering any low-protected page.
+        const auto fallback = files == budget && swappiness != MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY;
+        if (fallback && reclaimed < target_pages) {
+            reclaimed += fs::page_cache::reclaim_pages(scan, target_pages - reclaimed);
         }
     } while (reclaimed < target_pages && scan.retry_low());
     return reclaimed;
@@ -854,11 +880,14 @@ static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pa
 
 usize reclaim_pages(usize target_pages) {
     const auto* const task = sched::current();
-    return reclaim_batch(nullptr, task ? task->mm : nullptr, target_pages);
+    return reclaim_batch(nullptr, task ? task->mm : nullptr, target_pages, MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT);
 }
 
-usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages) {
-    return group ? reclaim_batch(group, nullptr, target_pages) : 0;
+usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages, u32 swappiness) {
+    if (!group || swappiness > MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT) {
+        return 0;
+    }
+    return reclaim_batch(group, nullptr, target_pages, swappiness);
 }
 
 static void retry_writeback(u64 deadline_us) {

@@ -306,7 +306,12 @@ struct Task {
     u32 ns_ppid = 0;
     u32 pid_by_level[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};  // 0 为全局 PID，1.. 为本级祖先命名空间 PID。
     u32 backing_path_depth = 0;
-    u64 throttle_until = 0;
+    // Owned by the run queue until detach, then by the dispatching CPU.
+    // One eligibility sample per selection; charge quota wait at dispatch.
+    bool rq_budget_available = true;
+    bool rq_idle = false;
+    u64 cpu_blocked_since_us = 0;
+    u64 cpu_blocked_wait_us = 0;
     // 触发 memory.high/memory.swap.high 后累计的待限流计费页数，在返回用户态路径消费。
     u64 memory_high_over_pages = 0;
     u64 swap_high_over_pages = 0;

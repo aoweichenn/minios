@@ -630,19 +630,56 @@ void check_cgroup_cpu_time() {
     KASSERT(!child->charge_tick(0, true), "unlimited user tick");
     KASSERT(!child->charge_tick(1, false), "unlimited kernel tick");
     KASSERT(!group->charge_tick(1, true), "unlimited parent tick");
-    const auto own = cgroup_cpu_stats(*child);
+    const auto own = cgroup_cpu_stats(*child, 1);
     KASSERT(own.user_ticks == 1 && own.system_ticks == 1, "CPU tick mode");
-    const auto total = cgroup_cpu_stats(*group);
+    const auto total = cgroup_cpu_stats(*group, 1);
     KASSERT(total.user_ticks == MINIOS_TESTS_CGROUP_CPU_TIME_USER_TICKS && total.system_ticks == 1, "CPU subtree time");
     KASSERT(cgroup_remove_child(group, MINIOS_TESTS_CGROUP_CPU_TIME_CHILD), "CPU time child removal");
     destroy_cgroup(child);
-    const auto retained = cgroup_cpu_stats(*group);
+    const auto retained = cgroup_cpu_stats(*group, 1);
     KASSERT(retained.user_ticks == total.user_ticks && retained.system_ticks == total.system_ticks, "lost CPU history");
     destroy_cgroup(group);
 }
 
+void check_cpu_bandwidth_tree() {
+    constexpr u64 MINIOS_TESTS_CPU_BUDGET_PERIOD_TICKS = 10;
+    constexpr u64 MINIOS_TESTS_CPU_BUDGET_PARENT_TICKS = 2;
+    constexpr u64 MINIOS_TESTS_CPU_BUDGET_CHILD_TICKS = 4;
+    constexpr u64 MINIOS_TESTS_CPU_BUDGET_SAMPLE_TICK = 3;
+    lib::ScopedOwner<Cgroup> parent(new Cgroup());
+    lib::ScopedOwner<Cgroup> left(new Cgroup());
+    lib::ScopedOwner<Cgroup> right(new Cgroup());
+    KASSERT(parent && left, "CPU budget fixture");
+    KASSERT(right, "CPU budget sibling");
+    left->memory_parent = parent.get();
+    right->memory_parent = parent.get();
+    parent->cpu_quota_ticks = MINIOS_TESTS_CPU_BUDGET_PARENT_TICKS;
+    parent->cpu_quota_us = CgroupCpuStats::microseconds(parent->cpu_quota_ticks);
+    parent->cpu_period_ticks = MINIOS_TESTS_CPU_BUDGET_PERIOD_TICKS;
+    left->cpu_quota_ticks = 1;
+    left->cpu_period_ticks = MINIOS_TESTS_CPU_BUDGET_CHILD_TICKS;
+    const auto period = parent->cpu_period_ticks;
+    KASSERT(left->charge_tick(1) == left->cpu_period_ticks - 1, "child budget did not expire");
+    KASSERT(!right->cpu_throttled(1), "child throttled its sibling");
+    const auto exhausted = MINIOS_TESTS_CPU_BUDGET_PARENT_TICKS;
+    KASSERT(right->charge_tick(exhausted) == period - exhausted, "parent quota bypass");
+    KASSERT(left->cpu_throttled(left->cpu_period_ticks), "child refill bypassed parent");
+    KASSERT(left->charge_tick(exhausted) == period - exhausted, "concurrent budget expiration");
+    KASSERT(parent->cpu_throttles == 1 && left->cpu_throttles == 1, "duplicate throttle in one period");
+    const auto partial = cgroup_cpu_stats(*parent, MINIOS_TESTS_CPU_BUDGET_SAMPLE_TICK);
+    KASSERT(partial.throttled_ticks == 1 && partial.throttles == 1, "bandwidth snapshot double counted child");
+    KASSERT(!left->cpu_throttled(period) && !right->cpu_throttled(period), "expired ancestor quota");
+    KASSERT(!right->charge_tick(period), "parent failed to replenish");
+    const auto after = cgroup_cpu_stats(*parent, period);
+    KASSERT(after.throttled_ticks == period - exhausted && after.periods == 1, "throttle duration");
+    KASSERT(right->charge_tick(period) == period, "same-tick sibling charge lost");
+    KASSERT(cgroup_set_cpu_limits(*parent, 0, 0) == 0, "lifting parent quota");
+    KASSERT(!right->cpu_throttled(period), "stale throttle after unlimited update");
+}
+
 __attribute__((noinline)) void check_cgroup_controls() {
     check_cgroup_cpu_time();
+    check_cpu_bandwidth_tree();
     auto* const clock = new Cgroup();
     KASSERT(clock, "cgroup clock fixture");
     clock->cpu_quota_ticks = 2;
@@ -664,7 +701,7 @@ __attribute__((noinline)) void check_cgroup_controls() {
     const auto allowed = group->account_cpu(1);
     const auto throttled = !group->account_cpu(UINT64_MAX);
     KASSERT(allowed && throttled, "CPU 用量回绕");
-    const auto saturated = cgroup_cpu_stats(*group);
+    const auto saturated = cgroup_cpu_stats(*group, 1);
     KASSERT(saturated.user_ticks == UINT64_MAX && saturated.total_ticks() == UINT64_MAX, "CPU time overflow");
     KASSERT(CgroupCpuStats::microseconds(saturated.total_ticks()) == UINT64_MAX, "CPU time conversion overflow");
     delete group;
@@ -700,10 +737,17 @@ __attribute__((noinline)) void check_cgroup_controls() {
     KASSERT(cgroup_set_cpu_weight(cpu_ctl, 50) == -22, "idle 组仍接受权重写入");
     KASSERT(cgroup_set_cpu_idle(cpu_ctl, 0) == 0, "退出 idle 失败");
     KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 100, "退出 idle 未恢复默认权重");
-    cgroup_set_cpu_limits(cpu_ctl, true, 50000, 100000, 0);
+    constexpr u64 MINIOS_TESTS_CPU_LIMIT_QUOTA_US = 50000;
+    constexpr u64 MINIOS_TESTS_CPU_LIMIT_PERIOD_US = 100000;
+    KASSERT(!cgroup_set_cpu_limits(*cpu_ctl, MINIOS_TESTS_CPU_LIMIT_QUOTA_US, MINIOS_TESTS_CPU_LIMIT_PERIOD_US),
+            "CPU limit update");
     KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50001) == -22, "burst 超过配额未拒绝");
     KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50000) == 0, "burst 写入失败");
     KASSERT(cpu_ctl->cpu_burst_us == 50000, "burst 回读错误");
+    KASSERT(cgroup_set_cpu_limits(*cpu_ctl, MINIOS_TESTS_CPU_LIMIT_QUOTA_US - 1, 0) < 0, "quota below burst");
+    KASSERT(cpu_ctl->cpu_quota_us == MINIOS_TESTS_CPU_LIMIT_QUOTA_US, "failed quota update changed budget");
+    KASSERT(!cgroup_set_cpu_limits(*cpu_ctl, 0, 0), "unlimited single field");
+    KASSERT(cpu_ctl->cpu_period_us == MINIOS_TESTS_CPU_LIMIT_PERIOD_US, "single field changed period");
     cgroup_set_cpu_uclamp(cpu_ctl, true, 1234);
     KASSERT(cpu_ctl->cpu_uclamp_min_percent == 1234, "uclamp 写入失败");
     delete cpu_ctl;

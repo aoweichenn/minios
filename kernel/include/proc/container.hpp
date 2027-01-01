@@ -294,6 +294,8 @@ struct CgroupCpuStats {
     u64 system_ticks = 0;
     u64 periods = 0;
     u64 throttles = 0;
+    u64 throttled_ticks = 0;
+    u64 local_throttled_us = 0;
     u64 bursts = 0;
     u64 burst_ticks = 0;
 
@@ -397,7 +399,8 @@ struct Cgroup {
     u64 memory_swap_max_events = 0;
     u64 memory_swap_fail_events = 0;
     u64 cpu_quota_ticks = 0;  // 0 = unlimited
-    u64 cpu_period_ticks = 100;
+    u64 cpu_period_ticks =
+        MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US;
     u64 cpu_quota_us = 0;  // 0 = max
     u64 cpu_period_us = MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_DEFAULT_US;
     u64 cpu_burst_us = 0;
@@ -410,6 +413,12 @@ struct Cgroup {
     u64 cpu_system_ticks = 0;
     u64 cpu_periods = 0;
     u64 cpu_throttles = 0;
+    // Publish the end of the current exhausted period to run queues.
+    // Only writers holding lock may change it or settle the elapsed time.
+    lib::Atomic<u64> cpu_blocked_until{0};
+    u64 cpu_blocked_since = 0;
+    u64 cpu_throttled_ticks = 0;
+    u64 cpu_local_throttled_us = 0;
     u64 cpu_nr_bursts = 0;
     u64 cpu_burst_ticks_used = 0;
     lib::Atomic<u64> cpu_shares{MINIOS_PROC_CONTAINER_CGROUP_CPU_SHARES_DEFAULT};
@@ -489,6 +498,9 @@ struct Cgroup {
     // One non-idle timer sample. Returns the delay to the next period in
     // ticks. IRQ-safe, O(depth), one group lock at a time, no allocation.
     [[nodiscard]] u64 charge_tick(u64 now, bool user = true);
+    // Caller pins the group and its immutable ancestors. Sample quota
+    // deadlines only, O(depth), lock-free and allocation-free.
+    [[nodiscard]] bool cpu_throttled(u64 now) const;
 };
 
 // Cgroup Namespace (analogous to Linux kernel/cgroup/namespace.c)
@@ -622,16 +634,19 @@ struct DescendantCounts {
 // Consistent snapshot under the registry lock. Caller pins the group.
 // Visits only the live subtree, uses no heap storage.
 [[nodiscard]] DescendantCounts cgroup_descendants(const Cgroup& group);
-// Caller pins the group. Sample both modes under one group lock, and
-// aggregate bandwidth counters over the live subtree. No heap allocation.
-[[nodiscard]] CgroupCpuStats cgroup_cpu_stats(Cgroup& group);
+// Caller pins the group. Sample subtree runtime and the group's own
+// bandwidth counters under one lock. O(1), no allocation. now is in ticks.
+[[nodiscard]] CgroupCpuStats cgroup_cpu_stats(Cgroup& group, u64 now);
 // 设置组调度控制项；weight 对应 cpu.weight，shares 直接保持 Linux nice 表权重。
 [[nodiscard]] u64 cgroup_cpu_weight_value(const Cgroup* group);
 [[nodiscard]] i64 cgroup_cpu_weight_nice_value(const Cgroup* group);
 [[nodiscard]] i64 cgroup_set_cpu_weight(Cgroup* group, u64 weight);
 [[nodiscard]] i64 cgroup_set_cpu_weight_nice(Cgroup* group, i64 nice);
 [[nodiscard]] i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle);
-void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us);
+// Zero quota disables the limit. Zero period preserves the existing value.
+// Validate against the current burst and commit under one group lock.
+// Returns -EINVAL without mutation on failure. O(1), caller pins group.
+[[nodiscard]] i64 cgroup_set_cpu_limits(Cgroup& group, u64 quota_us, u64 period_us);
 [[nodiscard]] i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us);
 void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent);
 // 以采样结束时任务所在组为起点，逐级累计到启用 PSI 的祖先。耗时 O(层数)，不分配。

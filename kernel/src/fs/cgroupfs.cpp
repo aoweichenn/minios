@@ -1118,7 +1118,7 @@ void render_memory_peak(proc::Cgroup* group, CgroupOutput& out, const CgroupFile
 void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     constexpr char MINIOS_FS_CGROUPFS_CPU_SYSTEM_KEY[] = "\nsystem_usec ";
     constexpr char MINIOS_FS_CGROUPFS_CPU_PERIODS_KEY[] = "\nnr_periods ";
-    const auto stats = proc::container::cgroup_cpu_stats(*group);
+    const auto stats = proc::container::cgroup_cpu_stats(*group, arch::timer::ticks());
     out.append_text("usage_usec ");
     out.append_u64(proc::CgroupCpuStats::microseconds(stats.total_ticks()));
     out.append_text("\nuser_usec ");
@@ -1130,7 +1130,7 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text("\nnr_throttled ");
     out.append_u64(stats.throttles);
     out.append_text("\nthrottled_usec ");
-    out.append_u64(proc::CgroupCpuStats::microseconds(stats.throttles));
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.throttled_ticks));
     out.append_text("\nnr_bursts ");
     out.append_u64(stats.bursts);
     out.append_text("\nburst_usec ");
@@ -1139,13 +1139,9 @@ void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
 }
 
 void render_cpu_stat_local(proc::Cgroup* group, CgroupOutput& out) {
-    u64 throttles = 0;
-    {
-        sync::IrqLockGuard guard(group->lock);
-        throttles = group->cpu_throttles;
-    }
+    const auto stats = proc::container::cgroup_cpu_stats(*group, arch::timer::ticks());
     out.append_text("throttled_usec ");
-    out.append_u64(proc::CgroupCpuStats::microseconds(throttles));
+    out.append_u64(stats.local_throttled_us);
     out.append_text("\n");
 }
 
@@ -3086,7 +3082,7 @@ bool parse_cpu_u64_full(const char* text, usize length, u64& value) {
     return position == length;
 }
 
-bool parse_cpu_max_update(const char* text, usize length, u64& quota_us, u64& period_us, bool& quota_limited) {
+bool parse_cpu_max_update(const char* text, usize length, u64& quota_us, u64& period_us) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
         return false;
@@ -3096,7 +3092,6 @@ bool parse_cpu_max_update(const char* text, usize length, u64& quota_us, u64& pe
         if (position < length && !is_cgroup_space(text[position])) {
             return false;
         }
-        quota_limited = false;
         quota_us = 0;
     } else {
         u64 quota = 0;
@@ -3107,7 +3102,6 @@ bool parse_cpu_max_update(const char* text, usize length, u64& quota_us, u64& pe
             quota > proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US) {
             return false;
         }
-        quota_limited = true;
         quota_us = quota;
     }
     if (skip_cgroup_space(text, length, position) && is_cpu_digit(text[position])) {
@@ -3419,26 +3413,13 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
         u64 quota_us = 0;
         u64 period_us = 0;
-        u64 burst_us = 0;
-        {
-            sync::IrqLockGuard guard(data->group->lock);
-            quota_us = data->group->cpu_quota_us;
-            period_us = data->group->cpu_period_us;
-            burst_us = data->group->cpu_burst_us;
-        }
-        bool quota_limited = quota_us != 0;
-        if (!parse_cpu_max_update(text, length, quota_us, period_us, quota_limited)) {
+        if (!parse_cpu_max_update(text, length, quota_us, period_us)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
-        if (quota_limited) {
-            if (burst_us > quota_us) {
-                return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
-            }
-            if (quota_us > proc::MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US - burst_us) {
-                return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
-            }
+        const auto error = proc::container::cgroup_set_cpu_limits(*data->group, quota_us, period_us);
+        if (error) {
+            return error;
         }
-        proc::container::cgroup_set_cpu_limits(data->group, quota_limited, quota_us, period_us, burst_us);
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_WEIGHT_KIND) {
         u64 weight = 0;
         if (!parse_cpu_u64_full(text, length, weight)) {

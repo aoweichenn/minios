@@ -4,6 +4,35 @@ from host_cpp import run_cpp
 
 
 class QueueTests(unittest.TestCase):
+    def test_throttling_filters_local_and_stolen_work(self):
+        run_cpp(r"""
+#include <assert.h>
+#include <sched/detail/fair_queue.hpp>
+
+int main() {
+    using namespace sched;
+    constexpr u32 MINIOS_TEST_FAIR_BLOCKED_PID = 7;
+    detail::FairQueue queue;
+    queue.init([](Task& task) { return task.pid != MINIOS_TEST_FAIR_BLOCKED_PID; });
+    Task blocked{};
+    Task idle{};
+    blocked.pid = MINIOS_TEST_FAIR_BLOCKED_PID;
+    idle.cgroup_idle.store(true);
+    queue.enqueue(&blocked);
+    queue.enqueue(&idle);
+    assert(queue.pick_next() == &idle);
+    assert(!queue.has_ready() && !queue.steal_tail(0));
+    assert(!queue.pick_next() && queue.load_hint() == 1);
+    Task normal{};
+    normal.vruntime = MINIOS_SCHED_TASK_NICE0_WEIGHT;
+    queue.enqueue(&normal);
+    assert(queue.has_ready() && queue.pick_next() == &normal);
+    blocked.pid = 1;
+    assert(queue.has_ready() && queue.steal_tail(0) == &blocked);
+    assert(!queue.load_hint());
+}
+""", "kernel/src/sched/fair_queue.cpp")
+
     def test_per_thread_dispatch_and_sleep_accounting(self):
         run_cpp(r"""
 #include <assert.h>

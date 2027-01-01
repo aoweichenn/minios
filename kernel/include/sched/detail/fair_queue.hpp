@@ -16,8 +16,15 @@ constexpr u64 MINIOS_SCHED_VIRTUAL_TICK_UNITS = 1024;
 // 负载只是选核提示，不能代替加锁检查。
 class FairQueue {
 public:
-    void init();
+    // Optional nonblocking quota predicate. Called with the queue lock
+    // held, once per candidate in a scheduling pass. It may record wait
+    // time on the queued task, but must not alter queue membership.
+    using BudgetCheck = bool (*)(Task&);
+    void init(BudgetCheck check = nullptr);
     void enqueue(Task* task);
+    // O(n) with the queue lock held. A throttled queue can idle until
+    // the next timer interrupt or wakeup, even with a nonzero load hint.
+    [[nodiscard]] bool has_ready() const;
     [[nodiscard]] Task* pick_next();
     [[nodiscard]] Task* steal_tail(u32 cpu);
     [[nodiscard]] u64 load_hint() const;
@@ -26,7 +33,9 @@ private:
     [[nodiscard]] u64 minimum_runtime(bool skip_idle) const;
     [[nodiscard]] u64 eligibility_limit(u64 minimum, bool skip_idle) const;
     Task* detach(Task* task);
+    [[nodiscard]] bool available(Task& task) const { return !this->check_ || this->check_(task); }
 
+    BudgetCheck check_ = nullptr;
     lib::ListHead runnable_;
     lib::Atomic<u64> count_{0};
     u64 min_vruntime_ = 0;

@@ -5,7 +5,8 @@ namespace {
 constexpr auto MINIOS_SCHED_LOAD_HINT_ORDER = lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER;
 }
 
-void FairQueue::init() {
+void FairQueue::init(BudgetCheck check) {
+    this->check_ = check;
     this->runnable_.init();
     this->count_.store(0, MINIOS_SCHED_LOAD_HINT_ORDER);
     this->min_vruntime_ = 0;
@@ -16,6 +17,7 @@ u64 FairQueue::load_hint() const {
 }
 
 void FairQueue::enqueue(Task* task) {
+    task->rq_budget_available = this->available(*task);
     if (task->vruntime < this->min_vruntime_) {
         task->vruntime = this->min_vruntime_;
     }
@@ -24,6 +26,15 @@ void FairQueue::enqueue(Task* task) {
     task->vdeadline = delta > available ? UINT64_MAX : task->vruntime + delta;
     this->runnable_.push_back(&task->rq_link);
     this->count_.fetch_add(1, MINIOS_SCHED_LOAD_HINT_ORDER);
+}
+
+bool FairQueue::has_ready() const {
+    for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
+        if (this->available(*lib::container_of(node, &Task::rq_link))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Task* FairQueue::detach(Task* task) {
@@ -35,7 +46,8 @@ Task* FairQueue::detach(Task* task) {
 Task* FairQueue::steal_tail(u32 cpu) {
     for (auto* link = this->runnable_.prev; link != &this->runnable_; link = link->prev) {
         auto* const task = lib::container_of(link, &Task::rq_link);
-        if (!task->cpuset_isolated.load() && task->cpu_allowed(cpu)) {
+        const auto movable = !task->cpuset_isolated.load() && task->cpu_allowed(cpu);
+        if (movable && this->available(*task)) {
             return this->detach(task);
         }
     }
@@ -46,7 +58,10 @@ u64 FairQueue::minimum_runtime(bool skip_idle) const {
     auto minimum = u64{UINT64_MAX};
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         const auto* task = lib::container_of(node, &Task::rq_link);
-        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        if (!task->rq_budget_available) {
+            continue;
+        }
+        if (skip_idle && task->rq_idle) {
             continue;
         }
         if (task->vruntime < minimum) {
@@ -62,7 +77,10 @@ u64 FairQueue::eligibility_limit(u64 minimum, bool skip_idle) const {
     u64 weights = 0;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         const auto* task = lib::container_of(node, &Task::rq_link);
-        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        if (!task->rq_budget_available) {
+            continue;
+        }
+        if (skip_idle && task->rq_idle) {
             continue;
         }
         const auto effective = task->weight.load();
@@ -90,16 +108,30 @@ Task* FairQueue::pick_next() {
     }
     if (this->runnable_.next == this->runnable_.prev) {
         auto* const only = lib::container_of(this->runnable_.next, &Task::rq_link);
-        this->min_vruntime_ = only->vruntime;
+        if (!this->available(*only)) {
+            return nullptr;
+        }
+        if (only->vruntime > this->min_vruntime_) {
+            this->min_vruntime_ = only->vruntime;
+        }
         return this->detach(only);
     }
     bool has_normal = false;
+    bool has_candidate = false;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
-        const auto* task = lib::container_of(node, &Task::rq_link);
-        if (!task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            has_normal = true;
-            break;
+        auto* const task = lib::container_of(node, &Task::rq_link);
+        task->rq_budget_available = this->available(*task);
+        if (!task->rq_budget_available) {
+            continue;
         }
+        has_candidate = true;
+        task->rq_idle = task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (!task->rq_idle) {
+            has_normal = true;
+        }
+    }
+    if (!has_candidate) {
+        return nullptr;
     }
     const auto skip_idle = has_normal;
     const auto minimum = this->minimum_runtime(skip_idle);
@@ -110,7 +142,10 @@ Task* FairQueue::pick_next() {
     Task* best = nullptr;
     for (auto* node = this->runnable_.next; node != &this->runnable_; node = node->next) {
         auto* task = lib::container_of(node, &Task::rq_link);
-        if (skip_idle && task->cgroup_idle.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        if (!task->rq_budget_available) {
+            continue;
+        }
+        if (skip_idle && task->rq_idle) {
             continue;
         }
         if (task->vruntime > limit) {

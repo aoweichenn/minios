@@ -566,6 +566,38 @@ void finish_exit(Task* prev, Task* leader) {
 
 u32 select_cpu(const Task& task, i32 preferred_cpu);
 
+// Queue selection reads only atomic deadlines under the membership lock.
+// No cgroup lock, registry walk or retained group pointer while queued.
+bool cpu_budget_available(const Task& task) {
+    if (task.io_canceled.load() || task.oom_killed.load()) {
+        return true;
+    }
+    sync::IrqLockGuard membership(task.cgroup_membership_lock);
+    return !task.cgroup || !task.cgroup->cpu_throttled(arch::timer::ticks());
+}
+
+bool sample_cpu_budget(Task& task) {
+    const auto allowed = cpu_budget_available(task);
+    if (!allowed && !task.cpu_blocked_since_us) {
+        task.cpu_blocked_since_us = arch::timer::microseconds();
+    } else if (allowed && task.cpu_blocked_since_us) {
+        const auto now = arch::timer::microseconds();
+        if (now > task.cpu_blocked_since_us) {
+            task.cpu_blocked_wait_us += now - task.cpu_blocked_since_us;
+        }
+        task.cpu_blocked_since_us = 0;
+    }
+    return allowed;
+}
+
+bool can_idle(RunQueue& rq) {
+    if (!rq.ready.load_hint()) {
+        return true;
+    }
+    sync::SpinLockGuard guard(rq.lock);
+    return !rq.ready.has_ready();
+}
+
 // Caller owns the detached runnable entry and has interrupts disabled.
 // Never acquire a second run queue lock while redirecting a restricted task.
 void queue_on_cpu(Task* task, u32 target) {
@@ -651,13 +683,13 @@ void schedule_irqoff(bool prev_stays_runnable) {
     }
 
     if (!next) {
-        next = try_steal_task(cpu, prev_stays_runnable && !prev->is_idle);
-    }
-    if (!next) {
+        const auto local = !prev->is_idle && prev->cpu_allowed(cpu);
+        const auto eligible = local && cpu_budget_available(*prev);
+        next = try_steal_task(cpu, prev_stays_runnable && eligible);
         // Stay on prev if it's still runnable (or was just woken up!) and not
         // idle
         bool keep_prev = false;
-        if (!prev->is_idle && prev->cpu_allowed(cpu)) {
+        if (!next && eligible) {
             sync::IrqLockGuard g(prev->state_lock);
             if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) {
                 prev->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
@@ -668,7 +700,9 @@ void schedule_irqoff(bool prev_stays_runnable) {
             prev->slice_remaining = prev->slice_ticks;
             return;
         }
-        next = rq.idle_task;
+        if (!next) {
+            next = rq.idle_task;
+        }
     }
 
     if (next == prev) {
@@ -704,9 +738,12 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next->schedule_stats.enter(switched_us, ready_since_us);
     }
     next->slice_remaining = next->slice_ticks;
+    const auto throttled_us = next->cpu_blocked_wait_us;
+    next->cpu_blocked_wait_us = 0;
     if (ready_since_us && switched_us > ready_since_us) {
+        const auto waited_us = switched_us - ready_since_us;
         proc::container::cgroup_note_pressure(*next, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
-                                              switched_us - ready_since_us, 0);
+                                              waited_us, throttled_us < waited_us ? throttled_us : waited_us);
     }
 
     if (prev->is_idle != next->is_idle) {
@@ -767,7 +804,7 @@ void secondary_sched_loop(u64 cpu_index) {
         schedule_irqoff(/*prev_stays_runnable=*/false);
         // 全局中断关闭时 WFI 仍会被本地使能的挂起中断唤醒。
         // 检查空队列和休眠之间不能先服务 IPI，否则会等到下一次定时器中断。
-        if (!rq.ready.load_hint()) {
+        if (can_idle(rq)) {
             arch::wfi();
         }
         arch::enable_irq();
@@ -898,7 +935,7 @@ void init() {
     g_sleep_list.init();
 
     for (usize c = 0; c < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++c) {
-        g_rqs[c].ready.init();
+        g_rqs[c].ready.init(sample_cpu_budget);
         g_rqs[c].idle_task = nullptr;
         g_rqs[c].prev_to_finish = nullptr;
         g_rqs[c].switches.store(0);
@@ -939,7 +976,7 @@ void init() {
         for (;;) {
             arch::disable_irq();
             auto& rq = g_rqs[arch::current_cpu().cpu_index];
-            if (!rq.ready.load_hint()) {
+            if (can_idle(rq)) {
                 arch::wfi();
             }
             arch::enable_irq();
@@ -2549,7 +2586,6 @@ void on_timer_tick() {
             auto* const owner = cur->cgroup ? cur->cgroup : proc::container::root_cgroup();
             const auto delay = owner->charge_tick(now_ticks, user);
             if (delay) {
-                cur->throttle_until = now_ticks + delay;
                 pcpu.need_resched = true;
             }
         }
@@ -2576,18 +2612,6 @@ void preempt_schedule() {
     }
     arch::PerCpu& pcpu = arch::current_cpu();
     if (!pcpu.need_resched) {
-        return;
-    }
-    auto* const task = current();
-    const auto now = arch::timer::ticks();
-    if (task->throttle_until > now) {
-        const auto started_us = arch::timer::microseconds();
-        sleep_ticks(task->throttle_until - now);
-        const auto finished_us = arch::timer::microseconds();
-        if (finished_us > started_us) {
-            proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
-                                                  finished_us - started_us, finished_us - started_us);
-        }
         return;
     }
     arch::IrqGuard irq;

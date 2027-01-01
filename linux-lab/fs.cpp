@@ -22481,7 +22481,12 @@ constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/oomgroup/memory.oom.group";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_PRESSURE[] = "/tmp/abi/cgroup-mount/oomgroup/memory.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_DIR[] = "/tmp/abi/cgroup-mount/cpupressure";
-constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_PROCS[] = "/tmp/abi/cgroup-mount/cpupressure/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_SUBTREE[] = "/tmp/abi/cgroup-mount/cpupressure/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_WORKERS[] = "/tmp/abi/cgroup-mount/cpupressure/workers";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_PROCS[] = "/tmp/abi/cgroup-mount/cpupressure/workers/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_STAT[] = "/tmp/abi/cgroup-mount/cpupressure/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_WORKERS_STAT[] = "/tmp/abi/cgroup-mount/cpupressure/workers/cpu.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_WORKERS_LOCAL[] = "/tmp/abi/cgroup-mount/cpupressure/workers/cpu.stat.local";
 constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MAX[] = "/tmp/abi/cgroup-mount/cpupressure/cpu.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_FILE[] = "/tmp/abi/cgroup-mount/cpupressure/cpu.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_IRQ_PRESSURE_FILE[] = "/tmp/abi/cgroup-mount/cpupressure/irq.pressure";
@@ -35565,7 +35570,35 @@ int32_t run_cgroup_resource_checks(int32_t (*check)()) {
     return result;
 }
 
+bool cgroup_parent_throttled() {
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_THROTTLES_KEY[] = "nr_throttled";
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_THROTTLED_KEY[] = "throttled_usec";
+    LabImageAddress count = 0;
+    LabImageAddress duration = 0;
+    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_STAT, MINIOS_LAB_FS_CGROUP_CPU_THROTTLES_KEY,
+                                count) ||
+        !count) {
+        return false;
+    }
+    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_STAT, MINIOS_LAB_FS_CGROUP_CPU_THROTTLED_KEY,
+                                duration) ||
+        !duration) {
+        return false;
+    }
+    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_WORKERS_STAT, MINIOS_LAB_FS_CGROUP_CPU_THROTTLES_KEY, count) ||
+        count) {
+        return false;
+    }
+    return cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_WORKERS_LOCAL, MINIOS_LAB_FS_CGROUP_CPU_THROTTLED_KEY,
+                                  duration) &&
+           duration;
+}
+
 int32_t run_cgroup_cpu_pressure_checks() {
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_ENABLE[] = "+cpu\n";
+    constexpr auto MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MODE = 0755U;
+    constexpr auto MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_SETUP_FAILURE = 13;
+    constexpr auto MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_STATS_FAILURE = 14;
     if (!running_minios()) {
         return 0;
     }
@@ -35579,6 +35612,11 @@ int32_t run_cgroup_cpu_pressure_checks() {
         }
         if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MAX, "10000 100000\n")) {
             result = 2;
+            break;
+        }
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_SUBTREE, MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_ENABLE) ||
+            mkdir(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_WORKERS, MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MODE)) {
+            result = MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_SETUP_FAILURE;
             break;
         }
         if (pipe(gate) != 0) {
@@ -35652,6 +35690,10 @@ int32_t run_cgroup_cpu_pressure_checks() {
             result = 10;
             break;
         }
+        if (!cgroup_parent_throttled()) {
+            result = MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_STATS_FAILURE;
+            break;
+        }
         uint64_t root_full = 0;
         if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_IRQ_PRESSURE_FILE, some, full, true) || !full) {
             result = 11;
@@ -35673,6 +35715,7 @@ int32_t run_cgroup_cpu_pressure_checks() {
         int32_t status = 0;
         (void)waitpid(static_cast<pid_t>(child), &status, 0);
     }
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_WORKERS);
     (void)rmdir(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_DIR);
     return result;
 }

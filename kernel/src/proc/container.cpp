@@ -271,80 +271,107 @@ u64 IoLimiter::reserve(const IoUsage& usage, u64 now_us) {
 }
 
 namespace {
-void charge_cpu_time(Cgroup& owner, u64 ticks, bool user) {
-    // The task reference pins the immutable chain across migration and
-    // removal. Never reconstruct historical CPU time from live children.
-    for (auto* group = &owner; group; group = group->memory_parent) {
-        sync::IrqLockGuard guard(group->lock);
-        auto& counter = user ? group->cpu_user_ticks : group->cpu_system_ticks;
-        counter = pressure_add_saturating(counter, ticks);
+u64 throttled_ticks_locked(const Cgroup& group, u64 now) {
+    const auto until = group.cpu_blocked_until.load();
+    const auto end = now < until ? now : until;
+    const auto elapsed = end > group.cpu_blocked_since ? end - group.cpu_blocked_since : 0;
+    return pressure_add_saturating(group.cpu_throttled_ticks, elapsed);
+}
+
+void end_throttle_locked(Cgroup& group, u64 now) {
+    group.cpu_throttled_ticks = throttled_ticks_locked(group, now);
+    group.cpu_blocked_until.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
+void refill_cpu_locked(Cgroup& group, u64 now) {
+    const auto periods = (now - group.period_start) / group.cpu_period_ticks;
+    if (!periods) {
+        return;
     }
+    end_throttle_locked(group, now);
+    if (periods > 1) {
+        // At least one completely idle period; burst never exceeds quota.
+        group.cpu_burst_credits_ticks = group.cpu_burst_ticks;
+    } else if (group.cpu_used_ticks > group.cpu_quota_ticks) {
+        const auto extra = group.cpu_used_ticks - group.cpu_quota_ticks;
+        const auto credits = group.cpu_burst_credits_ticks;
+        group.cpu_burst_credits_ticks = extra >= credits ? 0 : credits - extra;
+    } else {
+        const auto unused = group.cpu_quota_ticks - group.cpu_used_ticks;
+        const auto room = group.cpu_burst_ticks - group.cpu_burst_credits_ticks;
+        group.cpu_burst_credits_ticks += unused < room ? unused : room;
+    }
+    group.period_start += periods * group.cpu_period_ticks;
+    group.cpu_used_ticks = 0;
+    group.cpu_periods = pressure_add_saturating(group.cpu_periods, periods);
+}
+
+u64 charge_bandwidth_locked(Cgroup& group, u64 now) {
+    if (!group.cpu_quota_ticks) {
+        return 0;
+    }
+    // Another hart can advance the period after this timer sample.
+    if (now < group.period_start) {
+        now = group.period_start;
+    }
+    refill_cpu_locked(group, now);
+    group.cpu_used_ticks = pressure_add_saturating(group.cpu_used_ticks, 1);
+    const auto allowed = pressure_add_saturating(group.cpu_quota_ticks, group.cpu_burst_credits_ticks);
+    if (group.cpu_used_ticks > group.cpu_quota_ticks && group.cpu_used_ticks <= allowed) {
+        if (group.cpu_used_ticks - group.cpu_quota_ticks == 1) {
+            group.cpu_nr_bursts = pressure_add_saturating(group.cpu_nr_bursts, 1);
+        }
+        group.cpu_burst_ticks_used = pressure_add_saturating(group.cpu_burst_ticks_used, 1);
+    }
+    if (group.cpu_used_ticks < allowed) {
+        return 0;
+    }
+    const auto deadline = pressure_add_saturating(group.period_start, group.cpu_period_ticks);
+    if (!group.cpu_blocked_until.load()) {
+        group.cpu_throttles = pressure_add_saturating(group.cpu_throttles, 1);
+        group.cpu_blocked_since = now;
+        group.cpu_blocked_until.store(deadline, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    }
+    return deadline - now;
 }
 }  // namespace
 
 bool Cgroup::account_cpu(u64 ticks) {
-    charge_cpu_time(*this, ticks, true);
-    sync::IrqLockGuard g(this->lock);
-    const auto remaining = UINT64_MAX - this->cpu_used_ticks;
-    this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
-    if (!this->cpu_quota_ticks) {
-        return true;
+    auto allowed = true;
+    for (auto* group = this; group; group = group->memory_parent) {
+        sync::IrqLockGuard guard(group->lock);
+        group->cpu_user_ticks = pressure_add_saturating(group->cpu_user_ticks, ticks);
+        group->cpu_used_ticks = pressure_add_saturating(group->cpu_used_ticks, ticks);
+        const auto limit = pressure_add_saturating(group->cpu_quota_ticks, group->cpu_burst_credits_ticks);
+        if (group->cpu_quota_ticks && group->cpu_used_ticks >= limit) {
+            group->cpu_throttles = pressure_add_saturating(group->cpu_throttles, 1);
+            allowed = false;
+        }
     }
-    const auto credits = this->cpu_burst_ticks ? this->cpu_burst_credits_ticks : 0;
-    const auto allowance = this->cpu_quota_ticks > UINT64_MAX - credits ? UINT64_MAX : this->cpu_quota_ticks + credits;
-    if (this->cpu_used_ticks >= allowance) {
-        ++this->cpu_throttles;
-        return false;  // Throttled!
-    }
-    return true;
+    return allowed;
 }
 
 u64 Cgroup::charge_tick(u64 now, bool user) {
-    charge_cpu_time(*this, 1, user);
-    sync::IrqLockGuard guard(this->lock);
-    const auto elapsed = now - this->period_start;
-    if (elapsed >= this->cpu_period_ticks) {
-        if (this->cpu_quota_ticks) {
-            if (this->cpu_used_ticks > this->cpu_quota_ticks) {
-                const auto extra = this->cpu_used_ticks - this->cpu_quota_ticks;
-                this->cpu_burst_credits_ticks =
-                    extra >= this->cpu_burst_credits_ticks ? 0 : this->cpu_burst_credits_ticks - extra;
-            } else if (this->cpu_burst_ticks) {
-                const auto unused = this->cpu_quota_ticks - this->cpu_used_ticks;
-                const auto room = this->cpu_burst_credits_ticks >= this->cpu_burst_ticks
-                                      ? 0
-                                      : this->cpu_burst_ticks - this->cpu_burst_credits_ticks;
-                const auto added = unused < room ? unused : room;
-                this->cpu_burst_credits_ticks += added;
-            }
-        } else {
-            this->cpu_burst_credits_ticks = 0;
-        }
-        this->period_start = now;
-        this->cpu_used_ticks = 0;
-        ++this->cpu_periods;
-    }
-    ++this->cpu_used_ticks;
-    if (!this->cpu_quota_ticks) {
-        return 0;
-    }
-    const auto credits = this->cpu_burst_ticks ? this->cpu_burst_credits_ticks : 0;
-    const auto allowance = this->cpu_quota_ticks > UINT64_MAX - credits ? UINT64_MAX : this->cpu_quota_ticks + credits;
-    if (this->cpu_burst_ticks && credits) {
-        if (this->cpu_used_ticks > this->cpu_quota_ticks) {
-            if (this->cpu_used_ticks == this->cpu_quota_ticks + 1) {
-                ++this->cpu_nr_bursts;
-            }
-            if (this->cpu_burst_ticks_used != UINT64_MAX) {
-                ++this->cpu_burst_ticks_used;
-            }
+    u64 delay = 0;
+    for (auto* group = this; group; group = group->memory_parent) {
+        sync::IrqLockGuard guard(group->lock);
+        auto& counter = user ? group->cpu_user_ticks : group->cpu_system_ticks;
+        counter = pressure_add_saturating(counter, 1);
+        const auto wait = charge_bandwidth_locked(*group, now);
+        if (wait > delay) {
+            delay = wait;
         }
     }
-    if (this->cpu_used_ticks < allowance) {
-        return 0;
+    return delay;
+}
+
+bool Cgroup::cpu_throttled(u64 now) const {
+    for (auto* group = this; group; group = group->memory_parent) {
+        if (group->cpu_blocked_until.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > now) {
+            return true;
+        }
     }
-    ++this->cpu_throttles;
-    return this->cpu_period_ticks - (now - this->period_start);
+    return false;
 }
 
 // 挂载命名空间共享同一棵视图树；只有创建私有 OverlayFS 时 owned 才在最后一个持有者退出时释放。
@@ -475,6 +502,10 @@ void init() {
     g_root_cgroup.cpu_system_ticks = 0;
     g_root_cgroup.cpu_periods = 0;
     g_root_cgroup.cpu_throttles = 0;
+    g_root_cgroup.cpu_blocked_until.store(0);
+    g_root_cgroup.cpu_blocked_since = 0;
+    g_root_cgroup.cpu_throttled_ticks = 0;
+    g_root_cgroup.cpu_local_throttled_us = 0;
     g_root_cgroup.cpu_nr_bursts = 0;
     g_root_cgroup.cpu_burst_ticks_used = 0;
     g_root_cgroup.cpu_quota_us = 0;
@@ -584,6 +615,10 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
     // Take one group lock at a time and never take the registry or device lock here.
     sync::IrqLockGuard membership(task.cgroup_membership_lock);
     auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
+    if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE && full_us) {
+        sync::IrqLockGuard guard(cursor->lock);
+        cursor->cpu_local_throttled_us = pressure_add_saturating(cursor->cpu_local_throttled_us, full_us);
+    }
     if (transfer && transfer->operations) {
         account_transfer(task, cursor, *transfer, some_us);
     }
@@ -1484,6 +1519,7 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     // represents the literal "max" separately from a numeric zero.
     cg->memory_max_pages = mem_max_pages ? mem_max_pages : UINT64_MAX;
     cg->cpu_quota_ticks = cpu_quota_ticks;
+    cg->period_start = arch::timer::ticks();
     const auto pressure_now = arch::timer::microseconds();
     reset_pressure_locked(cg->cpu_pressure, pressure_now);
     reset_pressure_locked(cg->memory_pressure, pressure_now);
@@ -1789,39 +1825,16 @@ DescendantCounts cgroup_descendants(const Cgroup& group) {
     return {count_cgroup_descendants_locked(&group), group.dying_descendants};
 }
 
-namespace {
-u64 saturating_add_u64(u64 left, u64 right) {
-    if (right > UINT64_MAX - left) {
-        return UINT64_MAX;
-    }
-    return left + right;
-}
-
-void accumulate_bandwidth_locked(Cgroup& group, CgroupCpuStats& stats) {
-    {
-        sync::IrqLockGuard guard(group.lock);
-        stats.periods = saturating_add_u64(stats.periods, group.cpu_periods);
-        stats.throttles = saturating_add_u64(stats.throttles, group.cpu_throttles);
-        stats.bursts = saturating_add_u64(stats.bursts, group.cpu_nr_bursts);
-        stats.burst_ticks = saturating_add_u64(stats.burst_ticks, group.cpu_burst_ticks_used);
-    }
-    for (auto* link = group.children.next; link != &group.children; link = link->next) {
-        auto* const child = lib::container_of(link, &Cgroup::child_link);
-        accumulate_bandwidth_locked(*child, stats);
-    }
-}
-}  // namespace
-
-CgroupCpuStats cgroup_cpu_stats(Cgroup& group) {
-    CgroupCpuStats stats{};
-    {
-        sync::IrqLockGuard guard(group.lock);
-        stats.user_ticks = group.cpu_user_ticks;
-        stats.system_ticks = group.cpu_system_ticks;
-    }
-    sync::IrqLockGuard registry(g_ct_lock);
-    accumulate_bandwidth_locked(group, stats);
-    return stats;
+CgroupCpuStats cgroup_cpu_stats(Cgroup& group, u64 now) {
+    sync::IrqLockGuard guard(group.lock);
+    return {.user_ticks = group.cpu_user_ticks,
+            .system_ticks = group.cpu_system_ticks,
+            .periods = group.cpu_periods,
+            .throttles = group.cpu_throttles,
+            .throttled_ticks = throttled_ticks_locked(group, now),
+            .local_throttled_us = group.cpu_local_throttled_us,
+            .bursts = group.cpu_nr_bursts,
+            .burst_ticks = group.cpu_burst_ticks_used};
 }
 
 namespace {
@@ -1963,21 +1976,47 @@ i64 cgroup_set_cpu_idle(Cgroup* group, i64 idle) {
     return 0;
 }
 
-void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us) {
-    if (!group) {
-        return;
+namespace {
+bool valid_cpu_bandwidth(u64 quota_us, u64 burst_us) {
+    if (burst_us > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_NSEC_PER_USEC) {
+        return false;
     }
-    sync::IrqLockGuard guard(group->lock);
-    group->cpu_quota_us = quota_limited ? quota_us : 0;
-    group->cpu_period_us = period_us;
-    group->cpu_burst_us = burst_us;
-    group->cpu_quota_ticks = quota_limited ? us_to_cpu_ticks(quota_us) : 0;
-    group->cpu_period_ticks = us_to_cpu_ticks(period_us);
-    if (!group->cpu_period_ticks) {
-        group->cpu_period_ticks = 1;
+    if (!quota_us) {
+        return true;
     }
-    group->cpu_burst_ticks = burst_us ? us_to_cpu_ticks(burst_us) : 0;
-    group->cpu_burst_credits_ticks = 0;
+    if (quota_us < MINIOS_PROC_CONTAINER_CGROUP_CPU_QUOTA_MIN_US ||
+        quota_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US) {
+        return false;
+    }
+    return burst_us <= quota_us && burst_us <= MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US - quota_us;
+}
+}  // namespace
+
+i64 cgroup_set_cpu_limits(Cgroup& group, u64 quota_us, u64 period_us) {
+    sync::IrqLockGuard guard(group.lock);
+    if (&group == &g_root_cgroup || !valid_cpu_bandwidth(quota_us, group.cpu_burst_us)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (!period_us) {
+        period_us = group.cpu_period_us;
+    }
+    if (period_us < MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MIN_US ||
+        period_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_PERIOD_MAX_US) {
+        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
+    }
+    if (group.cpu_quota_us == quota_us && group.cpu_period_us == period_us) {
+        return 0;
+    }
+    const auto now = arch::timer::ticks();
+    end_throttle_locked(group, now);
+    group.cpu_quota_us = quota_us;
+    group.cpu_period_us = period_us;
+    group.cpu_quota_ticks = us_to_cpu_ticks(quota_us);
+    group.cpu_period_ticks = us_to_cpu_ticks(period_us);
+    group.period_start = now;
+    group.cpu_used_ticks = 0;
+    group.cpu_burst_credits_ticks = 0;
+    return 0;
 }
 
 i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us) {
@@ -1985,16 +2024,7 @@ i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
     sync::IrqLockGuard guard(group->lock);
-    if (burst_us > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_NSEC_PER_USEC) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    if (group->cpu_quota_us && burst_us > group->cpu_quota_us) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    if (group->cpu_quota_us && burst_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US) {
-        return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
-    }
-    if (group->cpu_quota_us && group->cpu_quota_us > MINIOS_PROC_CONTAINER_CGROUP_CPU_BANDWIDTH_MAX_US - burst_us) {
+    if (!valid_cpu_bandwidth(group->cpu_quota_us, burst_us)) {
         return MINIOS_PROC_CONTAINER_CGROUP_CPU_ERROR_EINVAL;
     }
     group->cpu_burst_us = burst_us;

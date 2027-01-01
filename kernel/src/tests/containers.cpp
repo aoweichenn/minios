@@ -359,7 +359,8 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
             "cgroup memory pressure full total mismatch");
     victim->allocation_group = pressure;
     pressure->memory_oom_group = true;
-    KASSERT(proc::container::cgroup_handle_oom(*victim), "cgroup OOM group policy not selected");
+    KASSERT(proc::container::cgroup_handle_oom(*victim) == OomAction::kExitGroup,
+            "cgroup OOM group policy not selected");
     KASSERT(pressure->memory_oom_group_kills == 1, "cgroup OOM group kill count mismatch");
     KASSERT(pressure->memory_oom_group_kills_local == 1, "cgroup OOM local group kill count mismatch");
     KASSERT(pressure->memory_oom_events == 1, "cgroup OOM group event count mismatch");
@@ -368,7 +369,7 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     KASSERT(victim->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER), "cgroup OOM victim not marked");
     pressure->memory_oom_group = false;
     single->allocation_group = pressure;
-    KASSERT(!proc::container::cgroup_handle_oom(*single), "cgroup OOM group policy leaked");
+    KASSERT(proc::container::cgroup_handle_oom(*single) == OomAction::kExit, "cgroup OOM group policy leaked");
     KASSERT(pressure->memory_oom_group_kills == 1, "cgroup single OOM group kill changed");
     KASSERT(pressure->memory_oom_group_kills_local == 1, "cgroup single OOM local group kill changed");
     KASSERT(pressure->memory_oom_events == 2, "cgroup single OOM event count mismatch");
@@ -435,7 +436,7 @@ void check_fault_limit(Cgroup& parent, Cgroup& leaf) {
     leaf.memory_oom_group = true;
     KASSERT(!mm::do_page_fault(space.get(), address, fault, nullptr, &refused) && refused == &parent,
             "memory: missing ancestor refusal");
-    KASSERT(cgroup_handle_oom(*faulting, refused), "memory: missing ancestor group kill");
+    KASSERT(cgroup_handle_oom(*faulting, refused) == OomAction::kExitGroup, "memory: missing ancestor group kill");
     KASSERT(parent.memory_oom_events_local == 1 && parent.memory_oom_group_kills_local == 1,
             "memory: ancestor event source");
     KASSERT(!leaf.memory_oom_events_local && !leaf.memory_oom_group_kills_local, "memory: spurious leaf event");
@@ -446,7 +447,8 @@ void check_fault_limit(Cgroup& parent, Cgroup& leaf) {
     faulting->oom_killed.store(false);
     KASSERT(!mm::do_page_fault(space.get(), address, fault, nullptr, &refused) && refused == &leaf,
             "memory: missing local refusal");
-    KASSERT(!cgroup_handle_oom(*faulting, refused), "memory: group kill escaped the limiting subtree");
+    KASSERT(cgroup_handle_oom(*faulting, refused) == OomAction::kExit,
+            "memory: group kill escaped the limiting subtree");
     KASSERT(leaf.memory_oom_events_local == 1 && parent.memory_oom_group_kills == 1, "memory: local event source");
     KASSERT(!mm::do_page_fault(space.get(), 0, fault, nullptr, &refused) && !refused,
             "memory: stale OOM on invalid VA");

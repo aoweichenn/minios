@@ -616,10 +616,11 @@ void cgroup_set_pressure(Cgroup& group, bool enabled);
 // Sample the selected cumulative counter and enabled bit under one group
 // lock, without advancing averages. O(1), no allocation, safe from an IRQ.
 [[nodiscard]] u64 cgroup_pressure_total(Cgroup& group, PressureResource resource, bool full, bool& enabled);
+enum class OomAction : u8 { kExit, kExitGroup, kRetry };
 // Current faulting task, no locks. Its mm pins the refusing ancestor, or
 // null denotes global pressure. Group kills may not exceed that subtree.
-// Returns true for a group kill. O(tasks * depth), no allocation.
-bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting = nullptr);
+// kRetry leaves the protected caller alive. O(tasks * depth), no allocation.
+[[nodiscard]] OomAction cgroup_handle_oom(sched::Task& task, Cgroup* limiting = nullptr);
 // 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
 void cgroup_refresh_task_weight(sched::Task& task);
 void cgroup_refresh_all_task_weights();

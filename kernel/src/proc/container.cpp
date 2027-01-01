@@ -9,6 +9,8 @@
 #include <lib/string.hpp>
 #include <mm/page.hpp>
 #include <mm/sv39.hpp>
+#include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/cpuset.hpp>
 #include <proc/detail/io_dispatch.hpp>
@@ -690,17 +692,26 @@ void kill_oom_peer(sched::Task* task, void* raw) {
     if (!cgroup_is_descendant(task->cgroup, root) || task->oom_killed.exchange(true)) {
         return;
     }
+    mm::vmscan::note_oom_kill();
     note_oom_events(cgroup_thread_domain(task->cgroup), {.kills = 1});
     sched::queue_signal_locked(*task->process, sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER,
                                sched::MINIOS_SCHED_SIGNAL_KERNEL_CODE, 0, 0);
 }
 }  // namespace
 
-bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
+OomAction cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
     // An mm keeps the original charge owner across task migration. A local
     // refusal must not select a group above the actual memory.max boundary.
     auto* const domain = task.mm ? task.mm->group : (task.allocation_group ? task.allocation_group : task.cgroup);
     note_oom_events(limiting ? limiting : domain, {.failures = 1});
+    auto& leader = task.group_leader();
+    if (leader.oom_killed.load()) {
+        return OomAction::kExit;
+    }
+    if (leader.pid == sched::MINIOS_SCHED_JOB_INIT_PID ||
+        task.oom_adjustment() <= -sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT) {
+        return OomAction::kRetry;
+    }
     Cgroup* oom_group = nullptr;
     for (auto* cursor = domain; cursor && cursor != &g_root_cgroup; cursor = cursor->memory_parent) {
         bool enabled = false;
@@ -715,16 +726,19 @@ bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
             break;
         }
     }
-    if (task.group_leader().oom_killed.exchange(true)) {
-        return false;
+    if (leader.oom_killed.exchange(true)) {
+        return OomAction::kExit;
+    }
+    if (leader.is_user) {
+        mm::vmscan::note_oom_kill();
     }
     note_oom_events(domain, {.kills = 1});
     if (oom_group) {
         note_oom_events(oom_group, {.groups = 1});
         sched::for_each_task(kill_oom_peer, oom_group);
-        return true;
+        return OomAction::kExitGroup;
     }
-    return false;
+    return OomAction::kExit;
 }
 
 PidNamespace* root_pid_namespace() {

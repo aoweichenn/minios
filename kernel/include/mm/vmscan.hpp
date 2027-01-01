@@ -175,6 +175,9 @@ OomCandidate select_oom_victim();
 bool oom_kill_victim(OomCandidate* out_victim = nullptr);
 
 // Global Deep-MM telemetry hooks for /proc/vmstat
+// Count one newly selected process, never a failed reservation or retry.
+// IRQ-safe, O(1), no allocation.
+void note_oom_kill();
 void note_huge_alloc();
 void note_huge_split(usize leaves = 1);
 void note_file_fault();

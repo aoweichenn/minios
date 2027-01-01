@@ -1089,9 +1089,11 @@ bool prepare_user_page() {
     if (buddy::stats().free_pages > fault_floor_pages(0)) {
         return true;
     }
-    // 保留必要的内核页。当前缺页者自行退出，避免异步持有其他进程的裸指针。
-    g_oom_kills.fetch_add(1);
     return false;
+}
+
+void note_oom_kill() {
+    g_oom_kills.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
 bool below_low_watermark() {
@@ -1168,7 +1170,7 @@ bool oom_kill_victim(OomCandidate* out_victim) {
     }
     victim.task->oom_killed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     sched::wake_up_task(victim.task);
-    g_oom_kills.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    note_oom_kill();
     if (out_victim) {
         *out_victim = victim;
     }

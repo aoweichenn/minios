@@ -108,6 +108,20 @@ void init() {
 
 }  // namespace arch::trap
 
+namespace {
+void handle_fault_oom(sched::Task& task, proc::Cgroup* limiting) {
+    const auto action = proc::container::cgroup_handle_oom(task, limiting);
+    if (action != proc::container::OomAction::kRetry) {
+        sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+    }
+    // No page-table or cgroup locks are held. Leave sepc unchanged, and
+    // pass through normal signal delivery before retrying the instruction.
+    if (!task.canceled()) {
+        sched::sleep_ticks(1);
+    }
+}
+}  // namespace
+
 extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     using namespace arch;
 
@@ -192,9 +206,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     if (from_user) {
                         const auto available = mm::vmscan::prepare_user_page();
                         if (!available) {
-                            (void)proc::container::cgroup_handle_oom(*cur);
-                            lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
-                            sched::exit_current(-9);
+                            handle_fault_oom(*cur, nullptr);
+                            break;
                         }
                     }
                     proc::Cgroup* refused = nullptr;
@@ -205,8 +218,8 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                         break;
                     }
                     if (from_user && refused) {
-                        (void)proc::container::cgroup_handle_oom(*cur, refused);
-                        sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
+                        handle_fault_oom(*cur, refused);
+                        break;
                     }
                 }
                 if (from_user && !cur) {

@@ -59,6 +59,7 @@ constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINE
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG = 1U << 2;
+constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG = 1U << 3;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN = 1;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT = 100;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX = 10000;
@@ -237,6 +238,8 @@ struct Cgroup {
     u64 pids_peak = 0;
     u64 pids_events = 0;
     u64 pids_events_local = 0;
+    // Failed forks attributed to the requesting pids controller, regardless of which limit was hit.
+    u64 pids_fork_failures = 0;
     lib::Atomic<bool> freeze_request{false};
     lib::Atomic<bool> kill_active{false};
     u32 nr_tasks = 0;

@@ -575,6 +575,7 @@ void init() {
     g_root_cgroup.pids_peak = 0;
     g_root_cgroup.pids_events = 0;
     g_root_cgroup.pids_events_local = 0;
+    g_root_cgroup.pids_fork_failures = 0;
     g_root_cgroup.freeze_request.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_root_cgroup.kill_active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_root_cgroup.nr_tasks = 0;
@@ -1445,15 +1446,36 @@ bool pids_try_charge_hierarchy(Cgroup* group) {
         return true;
     }
     sync::IrqLockGuard registry(g_ct_lock);
+    // A subtree with no pids delegation uses the closest controller above it.
+    auto* requester = group;
+    while (requester && requester != &g_root_cgroup) {
+        if (cgroup_available_controllers(requester) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
+            break;
+        }
+        requester = requester->parent;
+    }
     Cgroup* over_limit = nullptr;
-    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+    for (auto* cursor = requester; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
         sync::IrqLockGuard guard(cursor->lock);
         if (cursor->pids_max_set && cursor->pids_current >= cursor->pids_max) {
             over_limit = cursor;
             break;
         }
+        // Linux retains the watermark of each successful lower charge even
+        // when an ancestor rejects the fork. Do not publish a transient current.
+        const auto projected = cursor->pids_current + 1;
+        if (projected > cursor->pids_peak) {
+            cursor->pids_peak = projected;
+        }
     }
     if (over_limit) {
+        {
+            sync::IrqLockGuard guard(requester->lock);
+            ++requester->pids_fork_failures;
+        }
+        if (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG) {
+            return false;
+        }
         for (auto* cursor = over_limit; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
             sync::IrqLockGuard guard(cursor->lock);
             ++cursor->pids_events;

@@ -797,7 +797,11 @@ void render_pids_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
     u64 events = 0;
     {
         sync::IrqLockGuard guard(group->lock);
-        events = local ? group->pids_events_local : group->pids_events;
+        if (proc::container::cgroup_mount_flags() & proc::MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG) {
+            events = group->pids_fork_failures;
+        } else {
+            events = local ? group->pids_events_local : group->pids_events;
+        }
     }
     out.append_text("max ");
     out.append_u64(events);

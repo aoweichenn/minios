@@ -155,7 +155,8 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
     if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
         return false;
     }
-    auto* const page = fs::page_cache::get_page(inode, mapping.page_index);
+    bool block_read = false;
+    auto* const page = fs::page_cache::get_page(inode, mapping.page_index, nullptr, &block_read);
     if (!page) {
         return false;
     }
@@ -172,6 +173,9 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
         sync::IrqLockGuard guard(mm->lock);
         installed = install_file_page_locked(mm, va, mapping, page, write);
         if (installed) {
+            using enum proc::container::PageFaultKind;
+            proc::container::note_page_fault(mm->group, block_read ? MINIOS_PROC_MEMORY_FAULT_FILE_READ
+                                                                   : MINIOS_PROC_MEMORY_FAULT_MINOR);
             arch::sfence_vma_addr(va);
             ++mm->file_faults;
             vmscan::note_file_fault();
@@ -219,6 +223,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
     ++mm->huge_faults;
     charge.commit();
     mm->change_thp_locked(1, true);
+    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_THP);
     vmscan::note_huge_alloc();
     return true;
 }
@@ -272,6 +277,7 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
         --mm->swap_pages;
     }
     vmscan::note_swap_in();
+    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_SWAP_IN);
     return true;
 }
 
@@ -442,6 +448,7 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool
     arch::sfence_vma_addr(page_va);
     ++mm->demand_faults;
     charge.commit();
+    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
     return true;
 }
 }  // namespace
@@ -489,11 +496,21 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
                 return false;
             }
             if (!(*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
-                return resolve_cow_locked(mm, page_va, pte, level);
+                const auto resolved = resolve_cow_locked(mm, page_va, pte, level);
+                if (resolved) {
+                    proc::container::note_page_fault(mm->group,
+                                                     proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
+                }
+                return resolved;
             }
         }
         if (hugetlb) {
-            return detail::install_hugetlb_locked(*mm, *vma, page_va, write);
+            const auto installed = detail::install_hugetlb_locked(*mm, *vma, page_va, write);
+            if (installed) {
+                proc::container::note_page_fault(mm->group,
+                                                 proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
+            }
+            return installed;
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
             return map_anonymous_locked(mm, page_va, vma, pte != nullptr);

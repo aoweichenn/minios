@@ -421,6 +421,7 @@ void init() {
     g_root_cgroup.memory_slab_bytes = 0;
     g_root_cgroup.memory_classes = {};
     g_root_cgroup.mapped = {};
+    g_root_cgroup.vm_events = {};
     g_root_cgroup.kernel_bytes = 0;
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_peak_local_pages = 0;
@@ -1662,31 +1663,6 @@ bool MemoryReclaim::retry_low() {
     }
     this->reclaim_low_ = true;
     return true;
-}
-
-void MemoryReclaim::note_eviction(Cgroup* group) const {
-    if (!this->reclaim_low_ || !group) {
-        return;
-    }
-    sync::IrqLockGuard registry(g_ct_lock);
-    auto* cursor = group;
-    usize depth = 0;
-    bool local = true;
-    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
-        {
-            sync::IrqLockGuard guard(cursor->lock);
-            ++cursor->memory_low_events;
-            if (local) {
-                ++cursor->memory_low_events_local;
-            }
-        }
-        local = false;
-        if (cursor == &g_root_cgroup || local_memory_events()) {
-            break;
-        }
-        cursor = cursor->memory_parent;
-        ++depth;
-    }
 }
 
 namespace {

@@ -1392,6 +1392,46 @@ void render_hugetlb(const proc::Cgroup& group, CgroupFileKind kind, CgroupOutput
     out.append_char('\n');
 }
 
+void render_vm_events(CgroupOutput& out, const proc::VirtualMemoryEvents& events, const proc::ZswapState& zswap) {
+    const auto field = [&](const char* name, u64 count) {
+        out.append_text(name);
+        out.append_char(' ');
+        out.append_u64(count);
+        out.append_char('\n');
+    };
+    constexpr char MINIOS_FS_CGROUPFS_VM_SCAN_TOTAL[] = "pgscan";
+    constexpr char MINIOS_FS_CGROUPFS_VM_STEAL_TOTAL[] = "pgsteal";
+    constexpr char MINIOS_FS_CGROUPFS_VM_SCAN_DIRECT[] = "pgscan_direct";
+    constexpr char MINIOS_FS_CGROUPFS_VM_STEAL_DIRECT[] = "pgsteal_direct";
+    constexpr char MINIOS_FS_CGROUPFS_VM_SCAN_WORKER[] = "pgscan_kswapd";
+    constexpr char MINIOS_FS_CGROUPFS_VM_STEAL_WORKER[] = "pgsteal_kswapd";
+    constexpr char MINIOS_FS_CGROUPFS_VM_SCAN_PROACTIVE[] = "pgscan_proactive";
+    constexpr char MINIOS_FS_CGROUPFS_VM_STEAL_PROACTIVE[] = "pgsteal_proactive";
+    constexpr char MINIOS_FS_CGROUPFS_VM_FAULT_TOTAL[] = "pgfault";
+    constexpr char MINIOS_FS_CGROUPFS_VM_FAULT_MAJOR[] = "pgmajfault";
+    constexpr char MINIOS_FS_CGROUPFS_VM_FAULT_THP[] = "thp_fault_alloc";
+    constexpr char MINIOS_FS_CGROUPFS_VM_SWAP_IN[] = "pswpin";
+    constexpr char MINIOS_FS_CGROUPFS_VM_SWAP_OUT[] = "pswpout";
+    constexpr char MINIOS_FS_CGROUPFS_VM_ZSWAP_IN[] = "zswpin";
+    constexpr char MINIOS_FS_CGROUPFS_VM_ZSWAP_OUT[] = "zswpout";
+    field(MINIOS_FS_CGROUPFS_VM_SCAN_TOTAL,
+          events.direct.scanned + events.background.scanned + events.proactive.scanned);
+    field(MINIOS_FS_CGROUPFS_VM_STEAL_TOTAL, events.direct.stolen + events.background.stolen + events.proactive.stolen);
+    field(MINIOS_FS_CGROUPFS_VM_SCAN_DIRECT, events.direct.scanned);
+    field(MINIOS_FS_CGROUPFS_VM_STEAL_DIRECT, events.direct.stolen);
+    field(MINIOS_FS_CGROUPFS_VM_SCAN_WORKER, events.background.scanned);
+    field(MINIOS_FS_CGROUPFS_VM_STEAL_WORKER, events.background.stolen);
+    field(MINIOS_FS_CGROUPFS_VM_SCAN_PROACTIVE, events.proactive.scanned);
+    field(MINIOS_FS_CGROUPFS_VM_STEAL_PROACTIVE, events.proactive.stolen);
+    field(MINIOS_FS_CGROUPFS_VM_FAULT_TOTAL, events.faults);
+    field(MINIOS_FS_CGROUPFS_VM_FAULT_MAJOR, events.major_faults);
+    field(MINIOS_FS_CGROUPFS_VM_FAULT_THP, events.thp_faults);
+    field(MINIOS_FS_CGROUPFS_VM_SWAP_IN, events.swap_ins);
+    field(MINIOS_FS_CGROUPFS_VM_SWAP_OUT, events.swap_outs);
+    field(MINIOS_FS_CGROUPFS_VM_ZSWAP_IN, zswap.loads);
+    field(MINIOS_FS_CGROUPFS_VM_ZSWAP_OUT, zswap.stores);
+}
+
 void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 pages = 0;
     u64 slab = 0;
@@ -1399,6 +1439,7 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     proc::KernelMemoryClasses classes{};
     proc::ZswapState zswap{};
     mm::MappedPages mapped{};
+    proc::VirtualMemoryEvents events{};
     {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_current_pages;
@@ -1406,6 +1447,7 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
         classes = group->memory_classes;
         zswap = group->zswap;
         mapped = group->mapped;
+        events = group->vm_events;
         hugetlb = group->memory_hugetlb_pages;
         pages -= hugetlb + group->memory_kernel_pages + mapped.cached();
     }
@@ -1467,15 +1509,8 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text(
         "\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\n"
         "workingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\n"
-        "workingset_nodereclaim 0\npgscan 0\npgsteal 0\npgscan_direct 0\npgsteal_direct 0\n"
-        "pgscan_kswapd 0\npgsteal_kswapd 0\n");
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWPIN_KEY[] = "zswpin ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWPOUT_KEY[] = "\nzswpout ";
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWPIN_KEY);
-    out.append_u64(zswap.loads);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWPOUT_KEY);
-    out.append_u64(zswap.stores);
-    out.append_char('\n');
+        "workingset_nodereclaim 0\n");
+    render_vm_events(out, events, zswap);
 }
 
 void render_cgroup_stat(proc::Cgroup* group, CgroupOutput& out) {

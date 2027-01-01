@@ -4,6 +4,12 @@
 
 ## 已开发，待统一验证
 
+### 回收与缺页事件
+
+`memory.stat` 的 `pgscan` 和 `pgsteal` 已接入文件缓存及匿名帧的实际回收，分别列出 `direct`、`kswapd`、`proactive`。同步增加成功缺页、主缺页、透明大页缺页及换入换出事件。事件沿计费链累计，`memory_localevents` 只影响原有的事件文件。
+
+内核回归检查交换限额拒绝时只有扫描、实际换出和换入、tmpfs 读写及写时复制、2 MiB 缺页、混合回收、祖先统计和后台回收。MiniOS 的 `cgroup` 用例检查回收 32 页后的分项、总数、换出数和缺页数。仍为 43 项 ABI，待统一验证。
+
 ### 主动回收偏好
 
 对照 Linux 6.12 的 `mm/memcontrol.c` 和 6.18 的 `mm/vmscan.c`，补齐 `memory.reclaim` 的根组可见性、`nsdelegate` 允许写入的范围和单次 `swappiness` 选项。回收仍按未保护、仅受 `memory.low` 保护的顺序分轮，后代 `memory.min` 始终生效。

@@ -221,6 +221,7 @@ CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pag
         if (writeback_delayed(*page, retry_us)) {
             continue;
         }
+        scan.note_scan(cached_page_owner(*page));
         if (clean_only) {
             // No unlocked writeback, inode final put or race with redirty.
             // Only the page and its charge survive dropping g_pc_lock.
@@ -305,7 +306,10 @@ void init(usize max_pages) {
     g_readahead_pages = 0;
 }
 
-CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
+CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* block_read) {
+    if (block_read) {
+        *block_read = false;
+    }
     if (!inode) {
         return nullptr;
     }
@@ -348,6 +352,9 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
         if (!loaded) {
             mm::buddy::free_page(pa);
             return nullptr;
+        }
+        if (block_read) {
+            *block_read = inode->iops->block_writeback;
         }
     }
 
@@ -646,7 +653,7 @@ void discard_inode(Inode* inode) {
     discard_locked(inode);
 }
 
-usize shrink_lru(usize target_pages, u64* retry_us) {
+usize shrink_lru(usize target_pages, u64* retry_us, mm::ReclaimMode mode) {
     if (retry_us) {
         *retry_us = 0;
     }
@@ -655,7 +662,7 @@ usize shrink_lru(usize target_pages, u64* retry_us) {
         return 0;
     }
     const auto budget = count - target_pages;
-    proc::container::MemoryReclaim scan;
+    proc::container::MemoryReclaim scan(nullptr, mode);
     auto evicted = scan_cache(scan, budget, target_pages, retry_us);
     if (evicted < budget && scan.retry_low()) {
         evicted += scan_cache(scan, budget - evicted, target_pages, retry_us);

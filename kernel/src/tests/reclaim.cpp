@@ -412,6 +412,8 @@ void check_cgroup_swap_limit() {
     KASSERT(group->memory_swap_current_pages == 0, "swap: rejected page charged");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event not counted");
     KASSERT(group->memory_swap_fail_events == 1, "swap: fail event not counted");
+    KASSERT(group->vm_events.direct.scanned == 1 && !group->vm_events.direct.stolen,
+            "swap rejection counted as a successful reclaim");
     paddr_t still_resident = 0;
     KASSERT(sv39::translate(space->page_table, base, still_resident), "swap: rejected page left mapping");
     group->memory_swap_max_pages = 1;
@@ -427,6 +429,8 @@ void check_cgroup_swap_limit() {
     KASSERT(swapped == 1, "swap: allowed page not swapped out");
     KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
     KASSERT(group->zswap.pages == 1 && group->zswap.current_bytes, "swap: missing compressed charge");
+    KASSERT(group->vm_events.direct.stolen == 1 && group->vm_events.swap_outs == 1, "direct reclaim event");
+    KASSERT(!group->vm_events.proactive.scanned && !group->vm_events.background.scanned, "wrong reclaim source");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak not recorded");
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak not recorded");
     KASSERT(group->memory_swap_high_events == 1, "swap: high event not counted");
@@ -439,6 +443,9 @@ void check_cgroup_swap_limit() {
     KASSERT(restored, "swap: cgroup swap-in failed");
     KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
     KASSERT(!group->zswap.pages && !group->zswap.current_bytes, "swap: stale compressed charge after fault");
+    constexpr u64 MINIOS_TESTS_SWAP_DEMAND_AND_RESTORE_FAULTS = 2;
+    KASSERT(group->vm_events.faults == MINIOS_TESTS_SWAP_DEMAND_AND_RESTORE_FAULTS, "missing swap-in fault");
+    KASSERT(group->vm_events.major_faults == 1 && group->vm_events.swap_ins == 1, "major fault accounting");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak lost after swap-in");
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
@@ -482,6 +489,9 @@ __attribute__((noinline)) void check_reclaim_swappiness() {
                                                     MINIOS_TESTS_RECLAIM_PREFERENCE_EQUAL);
     KASSERT(mixed == MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES && space->swap_pages == 1, "balanced reclaim mix");
     KASSERT(group->memory_classes.cache_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "balanced reclaim file share");
+    const auto& proactive = group->vm_events.proactive;
+    KASSERT(proactive.stolen == mixed && proactive.scanned >= mixed, "mixed proactive counters");
+    KASSERT(!group->vm_events.direct.scanned && !group->vm_events.background.scanned, "proactive counters leaked");
     const auto anon_only = vmscan::MINIOS_MM_RECLAIM_SWAPPINESS_ANON_ONLY;
     KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1, anon_only) == 1, "anonymous-only reclaim");
     KASSERT(!vmscan::reclaim_cgroup_pages(group.get(), 1, anon_only), "anon-only reclaim used file cache");
@@ -524,7 +534,10 @@ __attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruc
     KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1), "protect: pinned page evicted");
     fs::page_cache::release_page(pinned);
     KASSERT(cache->memory_low_events == 0, "protect: failed eviction counted");
+    const auto before = parent.vm_events.proactive.stolen;
     KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: cache fallback failed");
+    KASSERT(cache->vm_events.proactive.stolen == 1 && parent.vm_events.proactive.stolen == before + 1,
+            "proactive cache eviction not charged to ancestors");
     KASSERT(inode.cached_pages.empty() && cache->memory_low_events_local == 1, "protect: cache low event missing");
     KASSERT(proc::container::cgroup_remove_child(&parent, MINIOS_TESTS_RECLAIM_CACHE_SIBLING_NAME),
             "protect: cache group removal");
@@ -813,6 +826,9 @@ void check_file_mappings() {
     const auto private_copied = do_page_fault(fmm, priv_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(private_copied, "deep-mm: private file COW write fault failed");
     KASSERT(group->mapped.shmem_pages == 1 && group->memory_current_pages == fmm->rss_pages, "COW classification");
+    constexpr u64 MINIOS_TESTS_MAPPED_RESOLVED_FAULTS = 4;
+    KASSERT(group->vm_events.faults == MINIOS_TESTS_MAPPED_RESOLVED_FAULTS && !group->vm_events.major_faults,
+            "tmpfs read, shared write or COW fault misclassified");
     KASSERT(fmm->mappings.mapped.shmem_pages == 1 && fmm->rss_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT,
             "private COW must move one cached page to anonymous RSS");
     paddr_t priv_rw_pa = 0;
@@ -947,6 +963,7 @@ void check_thp_charge_fallback() {
     KASSERT(do_page_fault(space.get(), start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "THP fallback failed");
     KASSERT(space->rss_pages == 1 && group->memory_current_pages == 1, "THP fallback accounting");
     KASSERT(!group->mapped.thp_pages, "base page counted as THP");
+    KASSERT(group->vm_events.faults == 1 && !group->vm_events.thp_faults, "fallback counted as a THP fault");
     KASSERT(!group->memory_oom_rejects && !group->memory_max_events, "optional THP caused an OOM rejection");
     space.reset();
     KASSERT(!group->memory_current_pages, "THP fallback charge retained");
@@ -972,6 +989,7 @@ void check_thp_statistics() {
     KASSERT(!group->mapped.thp_pages && !group->memory_current_pages, "unmapped THP charge");
     const auto split = fault();
     KASSERT(group->mapped.thp_pages == MINIOS_TESTS_THP_STATS_PAGES, "missing THP fault charge");
+    KASSERT(group->vm_events.thp_faults == 1 && group->vm_events.faults == 1, "THP fault counted per base page");
     KASSERT(mm_munmap(space.get(), split, MINIOS_MM_PAGE_SIZE_BYTES), "partial THP unmap");
     KASSERT(!group->mapped.thp_pages && group->memory_current_pages == MINIOS_TESTS_THP_STATS_PAGES - 1,
             "split THP retained compound charge");
@@ -1278,6 +1296,12 @@ void check_pressure() {
             "seed page");
     proc::container::assign_task_cgroup(*sched::current(), proc::container::root_cgroup());
     const auto initial_writes = owner->io_usage.writes;
+    auto* const root = proc::container::root_cgroup();
+    u64 initial_evictions = 0;
+    {
+        sync::IrqLockGuard guard(root->lock);
+        initial_evictions = root->vm_events.background.stolen;
+    }
     const auto before = vmscan::stats().reclaimed.background;
     paddr_t head = 0;
     while (!vmscan::below_low_watermark()) {
@@ -1295,6 +1319,12 @@ void check_pressure() {
     }
     KASSERT(vmscan::stats().reclaimed.background > before && fs::page_cache::stats().dirty_pages == 0,
             "worker did not write back page");
+    {
+        sync::IrqLockGuard guard(root->lock);
+        const auto& background = root->vm_events.background;
+        KASSERT(background.stolen > initial_evictions && background.scanned >= background.stolen,
+                "missing kswapd events on root");
+    }
     if (drivers::virtio_blk::is_real_virtio()) {
         sync::IrqLockGuard guard(owner->lock);
         KASSERT(owner->io_usage.writes > initial_writes, "kswapd lost dirty group");

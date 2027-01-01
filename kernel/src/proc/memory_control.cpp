@@ -377,4 +377,63 @@ void Cgroup::note_swap_fail() {
     const MemoryPath path(*this);
     swap_failure(*this, nullptr);
 }
+
+namespace container {
+void note_page_fault(Cgroup* owner, PageFaultKind kind) {
+    using enum PageFaultKind;
+    auto* const group = owner ? owner : root_cgroup();
+    const MemoryPath path(*group);
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        auto& events = cursor->vm_events;
+        ++events.faults;
+        if (kind == MINIOS_PROC_MEMORY_FAULT_SWAP_IN) {
+            ++events.swap_ins;
+            ++events.major_faults;
+        } else if (kind == MINIOS_PROC_MEMORY_FAULT_FILE_READ) {
+            ++events.major_faults;
+        } else if (kind == MINIOS_PROC_MEMORY_FAULT_THP) {
+            ++events.thp_faults;
+        }
+    }
+}
+
+void note_swap_out(Cgroup* owner) {
+    auto* const group = owner ? owner : root_cgroup();
+    const MemoryPath path(*group);
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        ++cursor->vm_events.swap_outs;
+    }
+}
+
+ReclaimEvents& MemoryReclaim::counters(Cgroup& group) const {
+    auto& events = group.vm_events;
+    if (this->root_) {
+        return events.proactive;
+    }
+    return this->mode_ == mm::ReclaimMode::MINIOS_MM_RECLAIM_BACKGROUND_MODE ? events.background : events.direct;
+}
+
+void MemoryReclaim::note_scan(Cgroup* owner) const {
+    auto* const group = owner ? owner : root_cgroup();
+    const MemoryPath path(*group);
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        ++this->counters(*cursor).scanned;
+    }
+}
+
+void MemoryReclaim::note_eviction(Cgroup* owner) const {
+    auto* const group = owner ? owner : root_cgroup();
+    const MemoryPath path(*group);
+    const auto local = this->reclaim_low_ && local_events();
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        ++this->counters(*cursor).stolen;
+        if (this->reclaim_low_ && (!local || cursor == group)) {
+            ++cursor->memory_low_events;
+        }
+    }
+    if (this->reclaim_low_) {
+        ++group->memory_low_events_local;
+    }
+}
+}  // namespace container
 }  // namespace proc

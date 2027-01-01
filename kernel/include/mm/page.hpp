@@ -3,6 +3,13 @@
 #include <lib/types.hpp>
 
 namespace mm {
+// Global cache pressure may be handled inline or by the reclaim worker.
+// Explicit cgroup reclaim has its own counters regardless of the caller.
+enum class ReclaimMode : u8 {
+    MINIOS_MM_RECLAIM_DIRECT_MODE,
+    MINIOS_MM_RECLAIM_BACKGROUND_MODE,
+};
+
 // Fixed at allocation. The block head carries the category until final put.
 enum class KernelPageKind : u8 {
     MINIOS_MM_KERNEL_PAGE_SLAB,

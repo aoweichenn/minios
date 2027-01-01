@@ -4,6 +4,7 @@
 #include <lib/list.hpp>
 #include <lib/owner.hpp>
 #include <lib/types.hpp>
+#include <mm/page.hpp>
 #include <sync/spinlock.hpp>
 
 namespace proc {
@@ -54,7 +55,9 @@ void init(usize max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES);
 // 缓存未命中时调用 read_page。后端只为稀疏空洞补零，读取失败返回空指针。
 // 成功后调用者持有一个引用，必须用 release_page 归还。
 // 内存不足时通过 failure 报告 ENOMEM，其他失败由调用方按后端 I/O 错误处理。
-CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr);
+// On success block_read reports a cache miss requiring a block-backed
+// read by this invocation. Cache hits and memory-backed reads leave it false.
+CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr, bool* block_read = nullptr);
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
 
@@ -96,7 +99,8 @@ void discard_inode(Inode* inode);
 // I/O flusher may only detach clean, unpinned pages in either reclaim API.
 // If supplied, retry_us receives the earliest monotonic deadline among
 // rate-limited dirty candidates, or zero. Never sleep under the cache lock.
-usize shrink_lru(usize target_pages, u64* retry_us = nullptr);
+usize shrink_lru(usize target_pages, u64* retry_us = nullptr,
+                 mm::ReclaimMode mode = mm::ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE);
 /// Run the current reclaim pass over at most one LRU of candidates. Borrow
 /// the scan; writeback may block. Return the number evicted, up to budget_pages.
 usize reclaim_pages(proc::container::MemoryReclaim& scan, usize budget_pages);

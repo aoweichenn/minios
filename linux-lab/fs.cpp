@@ -27343,7 +27343,8 @@ bool cgroup_read_u64_path(const char* path, uint64_t& value) {
 }
 
 bool cgroup_read_stat_field(const char* path, const char* key, uint64_t& value) {
-    char text[512]{};
+    constexpr auto MINIOS_LAB_FS_CGROUP_STAT_SNAPSHOT_BYTES = 2048;
+    char text[MINIOS_LAB_FS_CGROUP_STAT_SNAPSHOT_BYTES]{};
     size_t length = 0;
     if (!read_file_text(path, text, sizeof(text), length) || !length) {
         return false;
@@ -29880,6 +29881,34 @@ int32_t run_cgroup_cpu_pressure_checks() {
     return result;
 }
 
+bool cgroup_reclaim_counters() {
+    constexpr char MINIOS_LAB_FS_RECLAIM_SCANNED[] = "pgscan_proactive";
+    constexpr char MINIOS_LAB_FS_RECLAIM_STOLEN[] = "pgsteal_proactive";
+    constexpr char MINIOS_LAB_FS_RECLAIM_TOTAL[] = "pgsteal";
+    constexpr char MINIOS_LAB_FS_RECLAIM_SWAP_OUT[] = "pswpout";
+    constexpr char MINIOS_LAB_FS_RECLAIM_FAULTS[] = "pgfault";
+    const auto* const path = MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_STAT;
+    auto scanned = UINT64_C(0);
+    auto stolen = UINT64_C(0);
+    auto total = UINT64_C(0);
+    auto swapped = UINT64_C(0);
+    auto faults = UINT64_C(0);
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_RECLAIM_SCANNED, scanned) ||
+        !cgroup_read_stat_field(path, MINIOS_LAB_FS_RECLAIM_STOLEN, stolen)) {
+        return false;
+    }
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_RECLAIM_TOTAL, total) ||
+        !cgroup_read_stat_field(path, MINIOS_LAB_FS_RECLAIM_SWAP_OUT, swapped)) {
+        return false;
+    }
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_RECLAIM_FAULTS, faults) || !swapped) {
+        return false;
+    }
+    const auto reclaimed = stolen == MINIOS_LAB_FS_CGROUP_RECLAIM_TARGET_PAGES && total >= stolen;
+    const auto accounted = scanned >= stolen && faults >= MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES;
+    return reclaimed && accounted;
+}
+
 bool cgroup_reclaim_options() {
     constexpr char MINIOS_LAB_FS_RECLAIM_ROOT_PATH[] = "/tmp/abi/cgroup-mount/memory.reclaim";
     constexpr char MINIOS_LAB_FS_RECLAIM_ROOT_ZERO[] = "0 swappiness=0\n";
@@ -30161,6 +30190,11 @@ int32_t run_cgroup_high_reclaim_checks() {
         }
         if (before_reclaim <= after_reclaim || before_reclaim - after_reclaim < target_bytes) {
             result = 20;
+            break;
+        }
+        if (!cgroup_reclaim_counters()) {
+            constexpr auto MINIOS_LAB_FS_RECLAIM_COUNTER_ERROR = 49;
+            result = MINIOS_LAB_FS_RECLAIM_COUNTER_ERROR;
             break;
         }
         uint64_t protected_current = 0;

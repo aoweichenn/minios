@@ -66,6 +66,8 @@
 
 [`memory.reclaim` 回收偏好](next-progress.md#主动回收偏好)已支持逐次指定 `swappiness`，并开放根组及委派后的命名空间根，待统一验证。
 
+[`memory.stat` 回收与缺页事件](next-progress.md#回收与缺页事件)已区分直接回收、后台回收和显式回收，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

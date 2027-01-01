@@ -669,6 +669,8 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
             g_inactive_lru.push_front(&tp->lru_link);
             continue;
         }
+        auto* const swap_owner = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link)->mm->group;
+        scan.note_scan(swap_owner);
         // Pass 1: Verify all rmap mm locks are available & check MINIOS_MM_PTE_ACCESSED_MASK
         bool accessed = false;
         bool busy = false;
@@ -734,7 +736,6 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
         }
 
         // Pass 2: Cold page! Allocate swap slot & persist 4 KiB page contents
-        auto* const swap_owner = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link)->mm->group;
         const auto slot = swap_alloc_slot(swap_owner);
         if (slot < 0) {
             if (!scan.root()) {
@@ -800,6 +801,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
             swap_free_slot(static_cast<u64>(slot));
         } else {
             ++g_swap_outs;
+            proc::container::note_swap_out(swap_owner);
         }
         if (!tp->rmap_list.empty()) {
             tp->lru_link.unlink();
@@ -828,7 +830,8 @@ usize shrink_inactive_list(usize target_reclaim) {
 
 static usize reclaim_files(usize budget, u64& retry_us) {
     const auto count = fs::page_cache::stats().cached_pages;
-    return fs::page_cache::shrink_lru(count > budget ? count - budget : 0, &retry_us);
+    return fs::page_cache::shrink_lru(count > budget ? count - budget : 0, &retry_us,
+                                      ReclaimMode::MINIOS_MM_RECLAIM_BACKGROUND_MODE);
 }
 
 static usize file_budget(usize target, u32 swappiness) {

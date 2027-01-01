@@ -248,6 +248,24 @@ struct ZswapState {
     bool writeback = true;
 };
 
+struct ReclaimEvents {
+    u64 scanned = 0;
+    u64 stolen = 0;
+};
+
+// Cumulative subtree events, guarded by Cgroup::lock. Reclaim counts
+// eligible frames, while faults count completed resolutions.
+struct VirtualMemoryEvents {
+    ReclaimEvents direct{};
+    ReclaimEvents background{};
+    ReclaimEvents proactive{};
+    u64 faults = 0;
+    u64 major_faults = 0;
+    u64 thp_faults = 0;
+    u64 swap_ins = 0;
+    u64 swap_outs = 0;
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -286,6 +304,7 @@ struct Cgroup {
     u64 memory_slab_bytes = 0;
     KernelMemoryClasses memory_classes{};
     mm::MappedPages mapped{};
+    VirtualMemoryEvents vm_events{};
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
     u64 memory_peak_local_pages = 0;
@@ -474,23 +493,40 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
 bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor);
+enum class PageFaultKind : u8 {
+    MINIOS_PROC_MEMORY_FAULT_MINOR,
+    MINIOS_PROC_MEMORY_FAULT_FILE_READ,
+    MINIOS_PROC_MEMORY_FAULT_SWAP_IN,
+    MINIOS_PROC_MEMORY_FAULT_THP,
+};
+// Owner is pinned by the address space or swap slot. Null denotes root.
+// IRQ-safe, O(depth), no allocation. Call after publishing the translation.
+void note_page_fault(Cgroup* owner, PageFaultKind kind);
+void note_swap_out(Cgroup* owner);
+
 /// One synchronous scan across file and anonymous pages. Borrow the target
 /// (null for global reclaim) and each owner for the duration of its use.
 /// Single caller; checks take the registry and one group lock at a time,
 /// visit at most the target subtree and allocate no memory.
 class MemoryReclaim {
 public:
-    explicit MemoryReclaim(const Cgroup* root = nullptr) : root_(root) {}
+    explicit MemoryReclaim(const Cgroup* root = nullptr,
+                           mm::ReclaimMode mode = mm::ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE)
+            : root_(root), mode_(mode) {}
     [[nodiscard]] const Cgroup* root() const { return this->root_; }
     /// Reject outside groups and any eviction that would breach memory.min.
     [[nodiscard]] bool allows(const Cgroup* owner, u64 charges = 1);
     /// After ordinary candidates run out, allow one pass over memory.low pages.
     [[nodiscard]] bool retry_low();
-    /// Call once per successful eviction, before dropping the owner's last reference.
+    /// Count eligible attempts and successes before dropping the owner's
+    /// last reference. IRQ-safe, O(depth), never takes the registry lock.
+    void note_scan(Cgroup* owner) const;
     void note_eviction(Cgroup* owner) const;
 
 private:
     const Cgroup* root_;
+    mm::ReclaimMode mode_;
+    [[nodiscard]] ReclaimEvents& counters(Cgroup& group) const;
     bool skipped_low_ = false;
     bool reclaim_low_ = false;
 };

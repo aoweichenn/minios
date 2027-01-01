@@ -6025,6 +6025,10 @@ Inode* acquire_open_inode(Dentry* d, u32 flags, u32 mode, bool& truncate, Inode*
         error = FileError::MINIOS_FS_ERROR_DIRECTORY_CODE;
         return nullptr;
     }
+    if (ino->type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        error = FileError::MINIOS_FS_ERROR_NO_ADDRESS_CODE;
+        return nullptr;
+    }
     if (!can_open(*ino, mode, truncate)) {
         error = directory ? FileError::MINIOS_FS_ERROR_DIRECTORY_CODE : FileError::MINIOS_FS_ERROR_READ_ONLY_CODE;
         return nullptr;
@@ -6334,6 +6338,9 @@ i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& c
     }
     if (inode->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
         return static_cast<i64>(FileError::MINIOS_FS_ERROR_LOOP_CODE);
+    }
+    if (inode->type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_NO_ADDRESS_CODE);
     }
     if (mount_readonly(*inode) && access != MINIOS_FS_OPEN_RDONLY_MODE) {
         return MINIOS_FS_EXPORT_ERR_EROFS;
@@ -7196,8 +7203,9 @@ FileError create_link(const char* old_path, const char* new_path, bool follow) {
     if (!target) {
         return source_error;
     }
-    const auto symlink_target = target->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
-    if (target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE && !symlink_target) {
+    const auto special = target->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE ||
+                         target->type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE;
+    if (target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE && !special) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     DentryRef parent;

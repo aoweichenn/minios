@@ -4344,11 +4344,14 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
         constexpr u8 MINIOS_PROC_LINUX_DIRENT_DIRECTORY_TYPE = 4;
         constexpr u8 MINIOS_PROC_LINUX_DIRENT_FILE_TYPE = 8;
         constexpr u8 MINIOS_PROC_LINUX_DIRENT_LINK_TYPE = 10;
+        constexpr u8 MINIOS_PROC_LINUX_DIRENT_SOCKET_TYPE = 12;
         auto type = MINIOS_PROC_LINUX_DIRENT_FILE_TYPE;
         if (entry.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
             type = MINIOS_PROC_LINUX_DIRENT_DIRECTORY_TYPE;
         } else if (entry.type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
             type = MINIOS_PROC_LINUX_DIRENT_LINK_TYPE;
+        } else if (entry.type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+            type = MINIOS_PROC_LINUX_DIRENT_SOCKET_TYPE;
         }
         record[MINIOS_PROC_LINUX_DIRENT_TYPE_OFFSET] = type;
         memcpy(record + 19, entry.name, name_bytes);

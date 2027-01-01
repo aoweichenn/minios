@@ -39641,7 +39641,111 @@ bool overlay_rename_entries() {
     return mount_marker_matches(MINIOS_LAB_FS_RENAME_FILE_LOWER, MINIOS_LAB_FS_RENAME_FILE_TEXT);
 }
 
+constexpr char MINIOS_LAB_FS_SOCKET_COPY_LOWER[] = "/tmp/abi/ovl-adv/lower/socket-copy";
+constexpr char MINIOS_LAB_FS_SOCKET_COPY_MERGED[] = "/tmp/abi/ovl-adv/symlink-merged/socket-copy";
+constexpr char MINIOS_LAB_FS_SOCKET_COPY_UPPER[] = "/tmp/abi/ovl-adv/storage/symlink-upper/socket-copy";
+constexpr char MINIOS_LAB_FS_SOCKET_RENAME_PATH[] = "/tmp/abi/ovl-adv/symlink-merged/socket-moved";
+
+bool overlay_socket_fixture() {
+    const auto fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    static_assert(sizeof(MINIOS_LAB_FS_SOCKET_COPY_LOWER) <= sizeof(address.sun_path));
+    strcpy(address.sun_path, MINIOS_LAB_FS_SOCKET_COPY_LOWER);
+    const auto result = bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    close(fd);
+    return !result;
+}
+
+bool overlay_socket_index(const struct stat& upper) {
+    const auto* const index = MINIOS_LAB_FS_OVL_ADV_SYMLINK_WORK_INDEX;
+    LabOverlayDirEntry entries[MINIOS_LAB_FS_OVL_ADV_INDEX_MAX_ENTRIES]{};
+    decltype(sizeof(entries)) count = 0;
+    if (!overlay_directory_entries(index, entries, MINIOS_LAB_FS_OVL_ADV_INDEX_MAX_ENTRIES, count)) {
+        return false;
+    }
+    for (decltype(count) i = 0; i < count; ++i) {
+        char path[MINIOS_LAB_FS_OVL_ADV_INDEX_PATH_BYTES]{};
+        if (!overlay_join_entry_path(path, sizeof(path), index, entries[i].name)) {
+            return false;
+        }
+        struct stat info{};
+        if (lstat(path, &info) != 0) {
+            return false;
+        }
+        if (info.st_dev == upper.st_dev && info.st_ino == upper.st_ino) {
+            return S_ISSOCK(info.st_mode) && overlay_index_name_valid(entries[i].name);
+        }
+    }
+    return false;
+}
+
+bool overlay_socket_inactive() {
+    const auto fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    static_assert(sizeof(MINIOS_LAB_FS_SOCKET_COPY_MERGED) <= sizeof(address.sun_path));
+    strcpy(address.sun_path, MINIOS_LAB_FS_SOCKET_COPY_MERGED);
+    const auto result = connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    const auto refused = result < 0 && errno == ECONNREFUSED;
+    close(fd);
+    return refused;
+}
+
+bool overlay_socket_copy() {
+    constexpr mode_t MINIOS_LAB_FS_SOCKET_COPY_MODE = 0600;
+    constexpr mode_t MINIOS_LAB_FS_SOCKET_COPY_MASK = 0777;
+    constexpr char MINIOS_LAB_FS_SOCKET_COPY_NAME[] = "socket-copy";
+    const auto* const merged = MINIOS_LAB_FS_SOCKET_COPY_MERGED;
+    struct stat lower{};
+    if (lstat(MINIOS_LAB_FS_SOCKET_COPY_LOWER, &lower) || !S_ISSOCK(lower.st_mode)) {
+        return false;
+    }
+    if (chmod(merged, MINIOS_LAB_FS_SOCKET_COPY_MODE)) {
+        return false;
+    }
+    struct stat upper{};
+    if (lstat(MINIOS_LAB_FS_SOCKET_COPY_UPPER, &upper) || !S_ISSOCK(upper.st_mode)) {
+        return false;
+    }
+    if ((upper.st_mode & MINIOS_LAB_FS_SOCKET_COPY_MASK) != MINIOS_LAB_FS_SOCKET_COPY_MODE) {
+        return false;
+    }
+    struct stat unchanged{};
+    if (lstat(MINIOS_LAB_FS_SOCKET_COPY_LOWER, &unchanged) || lower.st_mode != unchanged.st_mode) {
+        return false;
+    }
+    if (!overlay_socket_index(upper) ||
+        !directory_has_entry(MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, MINIOS_LAB_FS_SOCKET_COPY_NAME, DT_SOCK)) {
+        return false;
+    }
+    const auto fd = open(merged, O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    if (errno != ENXIO || !overlay_socket_inactive()) {
+        return false;
+    }
+    if (rename(merged, MINIOS_LAB_FS_SOCKET_RENAME_PATH)) {
+        return false;
+    }
+    if (!overlay_rename_missing(merged) || unlink(MINIOS_LAB_FS_SOCKET_RENAME_PATH)) {
+        return false;
+    }
+    return lstat(MINIOS_LAB_FS_SOCKET_COPY_LOWER, &unchanged) == 0 && unchanged.st_ino == lower.st_ino;
+}
+
 int32_t run_overlay_symlink_checks() {
+    if (!overlay_socket_fixture()) {
+        return 1;
+    }
     if (symlink(MINIOS_LAB_FS_OVL_ADV_SYMLINK_TARGET_REL, MINIOS_LAB_FS_RENAME_LINK_LOWER) != 0) {
         return 1;
     }
@@ -39896,6 +40000,11 @@ int32_t run_overlay_symlink_checks() {
         (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
         return 27;
     }
+    if (!overlay_socket_copy()) {
+        constexpr auto MINIOS_LAB_FS_SOCKET_COPY_ERROR = 43;
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        return MINIOS_LAB_FS_SOCKET_COPY_ERROR;
+    }
     const auto listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0) {
         (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
@@ -39934,6 +40043,14 @@ int32_t run_overlay_symlink_checks() {
         (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
         return 31;
     }
+    if (rename(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED, MINIOS_LAB_FS_SOCKET_RENAME_PATH) != 0) {
+        close(listener);
+        (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
+        constexpr auto MINIOS_LAB_FS_SOCKET_RENAME_ERROR = 44;
+        return MINIOS_LAB_FS_SOCKET_RENAME_ERROR;
+    }
+    static_assert(sizeof(MINIOS_LAB_FS_SOCKET_RENAME_PATH) <= sizeof(socket_address.sun_path));
+    strcpy(socket_address.sun_path, MINIOS_LAB_FS_SOCKET_RENAME_PATH);
     const auto client = socket(AF_UNIX, SOCK_STREAM, 0);
     if (client < 0) {
         close(listener);
@@ -39981,7 +40098,7 @@ int32_t run_overlay_symlink_checks() {
     close(peer);
     close(client);
     close(listener);
-    if (unlink(MINIOS_LAB_FS_OVL_ADV_SYMLINK_SOCKET_MERGED) != 0) {
+    if (unlink(MINIOS_LAB_FS_SOCKET_RENAME_PATH) != 0) {
         (void)syscall(SYS_umount2, MINIOS_LAB_FS_OVL_ADV_SYMLINK_MERGED, 0);
         return 36;
     }

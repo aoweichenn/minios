@@ -54,6 +54,8 @@
 
 [overlayfs 符号链接和普通文件改名](next-progress.md#overlayfs-符号链接和普通文件改名)已补充跨目录移动、覆盖目标、旧名遮挡及失败回滚，待统一验证。
 
+[overlayfs Unix 套接字节点](next-progress.md#overlayfs-套接字节点)已接入属性复制、硬链接索引及改名，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

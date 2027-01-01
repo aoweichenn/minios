@@ -409,13 +409,17 @@ bool match_or_set_handle_xattr(const OverlayConfig& config, Inode& inode, const 
     return memcmp(current, handle, sizeof(handle)) == 0;
 }
 
+bool special_entry(InodeType type) {
+    return type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE || type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE;
+}
+
 bool should_create_index_entry(const OverlayConfig& config, const Inode& lower) {
     if (!config.options.index || !config.options.nfs_export) {
         return false;
     }
-    return lower.type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE ||
-           lower.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ||
-           lower.type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+    const auto ordinary = lower.type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE ||
+                          lower.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
+    return ordinary || special_entry(lower.type);
 }
 
 bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode& lower) {
@@ -440,6 +444,10 @@ bool create_upper_index_entry(const OverlayNode& node, Inode& upper, const Inode
         return false;
     }
     if (exists) {
+        if (lower.type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+            lib::ScopedOwner<Inode, inode_put_ref> entry(lookup_inode(index_path.get(), nullptr, false));
+            return entry.get() == &upper;
+        }
         return true;
     }
     if (lower.type == InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
@@ -757,12 +765,16 @@ File* wrap_owned_inode(Inode* inode) {
     return file;
 }
 
-// 后备路径的符号链接本身是查找结果，不能按普通 open 跟随到目标。
+// Pin the node itself without following symlinks or opening a socket as data.
 File* open_backing_entry(const char* path, u32 mode, FileError& error) {
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
     auto* const entry = lookup_inode(path, nullptr, false);
-    if (entry && entry->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
-        return wrap_owned_inode(entry);
+    if (entry && special_entry(entry->type)) {
+        auto* const file = wrap_owned_inode(entry);
+        if (!file) {
+            error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        }
+        return file;
     }
     inode_put_ref(entry);
     return open_checked(path, mode, error);
@@ -1219,6 +1231,31 @@ bool directory_copy_up(Inode& inode) {
     return true;
 }
 
+bool socket_copy_up(Inode& inode) {
+    auto& node = node_of(&inode);
+    const auto target = copy_target(inode);
+    if (target != CopyTarget::MINIOS_FS_COPY_TARGET_UPPER || !prepare_parent(node.upper.get())) {
+        return false;
+    }
+    // Publish a filesystem node only. A live listener stays on the inode
+    // where it was bound; copying its pointer would alias socket lifetime.
+    Inode* created = nullptr;
+    const auto result = create_socket_node(node.upper.get(), created);
+    if (result != FileError::MINIOS_FS_ERROR_NONE_CODE || !created) {
+        return false;
+    }
+    lib::ScopedOwner<Inode, inode_put_ref> upper(created);
+    Handle backing(wrap_upper_inode(created));
+    auto& lower = *node.backing->inode;
+    const auto prepared = backing && copy_backing_state(lower, *created);
+    if (!prepared || !create_upper_index_entry(node, *created, lower)) {
+        (void)unlink_matching(node.upper.get(), *created);
+        return false;
+    }
+    install_copy(inode, backing.release(), target);
+    return true;
+}
+
 bool symlink_copy_up(Inode& inode) {
     auto& node = node_of(&inode);
     if (!node.backing || !node.backing->inode) {
@@ -1292,6 +1329,9 @@ bool copy_up_backing(Inode* inode, bool metadata_only) {
     }
     if (inode->type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
         return symlink_copy_up(*inode);
+    }
+    if (inode->type == InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return socket_copy_up(*inode);
     }
     if (metadata_only) {
         if (node.config) {
@@ -1569,7 +1609,9 @@ struct SavedOverlayXattrs {
         usize size = 0;
         bool present = false;
     };
-    Entry entries[3]{
+    static constexpr usize MINIOS_FS_OVERLAY_SAVED_XATTR_COUNT = 4;
+    Entry entries[MINIOS_FS_OVERLAY_SAVED_XATTR_COUNT]{
+        {MINIOS_FS_OVERLAY_ORIGIN_USER_XATTR, MINIOS_FS_OVERLAY_ORIGIN_TRUSTED_XATTR, nullptr, 0, false},
         {MINIOS_FS_OVERLAY_REDIRECT_USER_XATTR, MINIOS_FS_OVERLAY_REDIRECT_TRUSTED_XATTR, nullptr, 0, false},
         {MINIOS_FS_OVERLAY_METACOPY_USER_XATTR, MINIOS_FS_OVERLAY_METACOPY_TRUSTED_XATTR, nullptr, 0, false},
         {MINIOS_FS_OVERLAY_OPAQUE_USER_XATTR, MINIOS_FS_OVERLAY_OPAQUE_TRUSTED_XATTR, nullptr, 0, false}};
@@ -1682,7 +1724,10 @@ const InodeOps MINIOS_FS_OVERLAY_SYMLINK_INODE_OPS = {.set_metadata = ovl_set_me
                                                       .store_xattrs = ovl_store_xattrs,
                                                       .readlink = ovl_readlink,
                                                       .destroy = destroy_overlay};
-const InodeOps MINIOS_FS_OVERLAY_SOCKET_INODE_OPS = {.destroy = destroy_overlay};
+const InodeOps MINIOS_FS_OVERLAY_SOCKET_INODE_OPS = {.set_metadata = ovl_set_metadata,
+                                                     .set_times = ovl_set_times,
+                                                     .store_xattrs = ovl_store_xattrs,
+                                                     .destroy = destroy_overlay};
 extern const InodeOps MINIOS_FS_OVERLAY_DIR_INODE_OPS;
 
 Inode* make_overlay(Superblock* sb, OverlayNode* node, InodeType type) {
@@ -2438,7 +2483,7 @@ FileError ovl_rename(const RenameEntry& from, const RenameEntry& to) {
         return MINIOS_FS_ERROR_MISSING_CODE;
     }
     const auto type = from.inode->type;
-    if (type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE || type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+    if (special_entry(type) || type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return rename_file_entry(from, to);
     }
     if (type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {

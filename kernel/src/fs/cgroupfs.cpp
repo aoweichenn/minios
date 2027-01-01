@@ -88,8 +88,10 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND = 65,
     MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND = 66,
     MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND = 67,
+    MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND = 68,
 };
 
+constexpr char MINIOS_FS_CGROUPFS_MEMORY_NUMA_NAME[] = "memory.numa_stat";
 constexpr char MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_NAME[] = "memory.zswap.current";
 constexpr char MINIOS_FS_CGROUPFS_ZSWAP_MAX_NAME[] = "memory.zswap.max";
 constexpr char MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_NAME[] = "memory.zswap.writeback";
@@ -431,6 +433,10 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND;
         return true;
     }
+    if (strcmp(name, MINIOS_FS_CGROUPFS_MEMORY_NUMA_NAME) == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND;
+        return true;
+    }
     if (strcmp(name, "cgroup.stat") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND;
         return true;
@@ -518,6 +524,7 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND:
@@ -1432,7 +1439,45 @@ void render_vm_events(CgroupOutput& out, const proc::VirtualMemoryEvents& events
     field(MINIOS_FS_CGROUPFS_VM_ZSWAP_OUT, zswap.stores);
 }
 
-void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
+struct MemoryStatOutput {
+    CgroupOutput& out;
+    bool numa;
+
+    void field(const char* key, u64 value) const {
+        constexpr char MINIOS_FS_CGROUPFS_STAT_NODE_ZERO[] = " N0=";
+        constexpr char MINIOS_FS_CGROUPFS_STAT_SEPARATOR[] = " ";
+        this->out.append_text(key);
+        this->out.append_text(this->numa ? MINIOS_FS_CGROUPFS_STAT_NODE_ZERO : MINIOS_FS_CGROUPFS_STAT_SEPARATOR);
+        this->out.append_u64(value);
+        this->out.append_char('\n');
+    }
+};
+
+void render_node_events(const MemoryStatOutput& stat) {
+    constexpr char MINIOS_FS_CGROUPFS_STAT_REFAULT_ANON[] = "workingset_refault_anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_REFAULT_FILE[] = "workingset_refault_file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ACTIVATE_ANON[] = "workingset_activate_anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ACTIVATE_FILE[] = "workingset_activate_file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_RESTORE_ANON[] = "workingset_restore_anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_RESTORE_FILE[] = "workingset_restore_file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_NODE_RECLAIM[] = "workingset_nodereclaim";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_WORKER[] = "pgdemote_kswapd";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_DIRECT[] = "pgdemote_direct";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_HUGE[] = "pgdemote_khugepaged";
+    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_ANON, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_FILE, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_ANON, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_FILE, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_ANON, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_FILE, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_NODE_RECLAIM, 0);
+    // Linux pgdemote counts migration to another memory tier, not LRU aging.
+    stat.field(MINIOS_FS_CGROUPFS_STAT_DEMOTE_WORKER, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_DEMOTE_DIRECT, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_DEMOTE_HUGE, 0);
+}
+
+void render_memory_stat(proc::Cgroup* group, CgroupOutput& out, bool numa) {
     u64 pages = 0;
     u64 inactive = 0;
     u64 slab = 0;
@@ -1453,69 +1498,77 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
         pages -= hugetlb + group->memory_kernel_pages + mapped.cached();
         inactive = group->inactive_anon_pages;
     }
-    const auto kernel = slab + classes.table_bytes + classes.stack_bytes;
-    const auto anon = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_KEY[] = "anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_KEY[] = "file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY[] = "kernel";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_HUGETLB_KEY[] = "hugetlb";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_STACK_KEY[] = "kernel_stack";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_TABLES_KEY[] = "pagetables";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SECONDARY_KEY[] = "sec_pagetables";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_PERCPU_KEY[] = "percpu";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SOCK_KEY[] = "sock";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_VMALLOC_KEY[] = "vmalloc";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SHMEM_KEY[] = "shmem";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY[] = "zswap";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY[] = "zswapped";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_MAPPED_KEY[] = "file_mapped";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DIRTY_KEY[] = "file_dirty";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY[] = "file_writeback";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SWAPCACHE_KEY[] = "swapcached";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_THP[] = "anon_thp";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_THP[] = "file_thp";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SHMEM_THP[] = "shmem_thp";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE[] = "inactive_anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE[] = "active_anon";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_INACTIVE[] = "inactive_file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_ACTIVE[] = "active_file";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_UNEVICTABLE_KEY[] = "unevictable";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_RECLAIMABLE[] = "slab_reclaimable";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_UNRECLAIMABLE[] = "slab_unreclaimable";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_KEY[] = "slab";
+    const MemoryStatOutput stat{out, numa};
     const auto file_mapped = mapped.cached() * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
-    out.append_text("anon ");
-    out.append_u64(anon);
-    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_KEY[] = "\nfile ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY[] = "\nkernel ";
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_FILE_KEY);
-    out.append_u64(classes.file_bytes() + file_mapped);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY);
-    out.append_u64(kernel);
-    out.append_text("\nhugetlb ");
-    out.append_u64(hugetlb * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    constexpr char MINIOS_FS_CGROUPFS_STAT_STACK_KEY[] = "\nkernel_stack ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_TABLES_KEY[] = "\npagetables ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS[] = "\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY[] = "\nzswap ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY[] = "\nzswapped ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_MAPPED_KEY[] = "\nfile_mapped ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS[] = "\nfile_dirty ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY[] = "\nfile_writeback ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_THP_FIELDS[] = "\nswapcached 0\nanon_thp ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS[] = "\nfile_thp 0\nshmem_thp ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE[] = "\ninactive_anon ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE[] = "\nactive_anon ";
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_STACK_KEY);
-    out.append_u64(classes.stack_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_TABLES_KEY);
-    out.append_u64(classes.table_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS);
-    out.append_u64(classes.shmem_bytes() + mapped.shmem_pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY);
-    out.append_u64(zswap.current_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY);
-    out.append_u64(zswap.pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_MAPPED_KEY);
-    out.append_u64(file_mapped);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS);
-    out.append_u64(classes.dirty_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY);
-    out.append_u64(classes.writeback_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_THP_FIELDS);
-    out.append_u64(mapped.thp_pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS);
-    out.append_u64(classes.shmem_huge_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE);
-    out.append_u64(inactive * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE);
-    out.append_u64((pages - inactive) * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    constexpr char MINIOS_FS_CGROUPFS_STAT_INACTIVE_KEY[] = "\ninactive_file ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_FIELDS[] =
-        "\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable ";
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_INACTIVE_KEY);
-    out.append_u64(classes.cache_bytes + classes.shmem_cache_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_SLAB_FIELDS);
-    out.append_u64(slab);
-    out.append_text("\nslab ");
-    out.append_u64(slab);
-    out.append_text(
-        "\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\n"
-        "workingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\n"
-        "workingset_nodereclaim 0\n");
-    render_vm_events(out, events, zswap);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_KEY, pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_KEY, classes.file_bytes() + file_mapped);
+    if (!numa) {
+        stat.field(MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY, slab + classes.table_bytes + classes.stack_bytes);
+        stat.field(MINIOS_FS_CGROUPFS_STAT_HUGETLB_KEY, hugetlb * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    }
+    stat.field(MINIOS_FS_CGROUPFS_STAT_STACK_KEY, classes.stack_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_TABLES_KEY, classes.table_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SECONDARY_KEY, 0);
+    if (!numa) {
+        stat.field(MINIOS_FS_CGROUPFS_STAT_PERCPU_KEY, 0);
+        stat.field(MINIOS_FS_CGROUPFS_STAT_SOCK_KEY, 0);
+        stat.field(MINIOS_FS_CGROUPFS_STAT_VMALLOC_KEY, 0);
+    }
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SHMEM_KEY,
+               classes.shmem_bytes() + mapped.shmem_pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    if (!numa) {
+        stat.field(MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY, zswap.current_bytes);
+        stat.field(MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY, zswap.pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    }
+    stat.field(MINIOS_FS_CGROUPFS_STAT_MAPPED_KEY, file_mapped);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_DIRTY_KEY, classes.dirty_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY, classes.writeback_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SWAPCACHE_KEY, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_THP, mapped.thp_pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_THP, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SHMEM_THP, classes.shmem_huge_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE, inactive * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE, (pages - inactive) * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_INACTIVE, classes.cache_bytes + classes.shmem_cache_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_ACTIVE, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_UNEVICTABLE_KEY, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_RECLAIMABLE, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_UNRECLAIMABLE, slab);
+    if (!numa) {
+        stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_KEY, slab);
+    }
+    render_node_events(stat);
+    if (!numa) {
+        render_vm_events(out, events, zswap);
+    }
 }
 
 void render_cgroup_stat(proc::Cgroup* group, CgroupOutput& out) {
@@ -1720,8 +1773,9 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_freeze(group, out);
             break;
         }
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND: {
-            render_memory_stat(group, out);
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND: {
+            render_memory_stat(group, out, kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CGROUP_STAT_KIND: {
@@ -1841,6 +1895,11 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     inode->ino = g_cgroupfs_next_ino.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     inode->type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
     inode->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_NUMA_KIND ||
+        kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND) {
+        constexpr u32 MINIOS_FS_CGROUPFS_MEMORY_STAT_MODE = 0444;
+        inode->mode = MINIOS_FS_CGROUPFS_MEMORY_STAT_MODE;
+    }
     inode->sb = sb;
     inode->iops = &MINIOS_FS_CGROUPFS_FILE_INODE_OPS;
     inode->fops = cgroup_file_is_writable(kind) ? &MINIOS_FS_CGROUPFS_RW_FILE_OPS : &MINIOS_FS_CGROUPFS_RO_FILE_OPS;
@@ -2072,6 +2131,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cgroup.freeze",
                                  "cgroup.kill",
                                  "memory.stat",
+                                 MINIOS_FS_CGROUPFS_MEMORY_NUMA_NAME,
                                  "cgroup.stat",
                                  "cgroup.max.depth",
                                  "cgroup.max.descendants",

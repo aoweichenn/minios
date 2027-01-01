@@ -30011,6 +30011,41 @@ int32_t check_cgroup_io_pressure() {
     return 0;
 }
 
+auto check_memory_numa_stat() {
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_ROOT[] = "/tmp/abi/cgroup-mount/memory.numa_stat";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_CHILD[] = "/tmp/abi/cgroup-mount/parent/child/memory.numa_stat";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_NAME[] = "memory.numa_stat";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_ANON[] = "anon N0=";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_EMPTY[] = "anon N0=0\nfile N0=0\n";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_ENABLE[] = "+memory\n";
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_DISABLE[] = "-memory\n";
+    constexpr auto MINIOS_LAB_FS_NUMA_STAT_ERROR = 29;
+    constexpr auto MINIOS_LAB_FS_NUMA_STAT_WRITE_BITS = 0222;
+    const auto* const path = MINIOS_LAB_FS_NUMA_STAT_CHILD;
+    const auto* const control = MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL;
+    const auto visible = [&](bool expected) {
+        return directory_entry_matches(MINIOS_LAB_FS_CGROUP_CHILD, MINIOS_LAB_FS_NUMA_STAT_NAME, DT_REG, expected);
+    };
+    if (!cgroup_file_contains(MINIOS_LAB_FS_NUMA_STAT_ROOT, MINIOS_LAB_FS_NUMA_STAT_ANON)) {
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR;
+    }
+    if (!cgroup_path_missing(path) || !visible(false)) {
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR;
+    }
+    if (!write_text_to_path(control, MINIOS_LAB_FS_NUMA_STAT_ENABLE) || !visible(true)) {
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR;
+    }
+    struct stat info{};
+    if (stat(path, &info) || (info.st_mode & MINIOS_LAB_FS_NUMA_STAT_WRITE_BITS)) {
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR;
+    }
+    if (!cgroup_file_contains(path, MINIOS_LAB_FS_NUMA_STAT_EMPTY) ||
+        !write_text_to_path(control, MINIOS_LAB_FS_NUMA_STAT_DISABLE)) {
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR;
+    }
+    return cgroup_path_missing(path) && visible(false) ? 0 : MINIOS_LAB_FS_NUMA_STAT_ERROR;
+}
+
 auto check_zswap_controls() {
     constexpr char MINIOS_LAB_FS_ZSWAP_ROOT_CURRENT[] = "/tmp/abi/cgroup-mount/memory.zswap.current";
     constexpr char MINIOS_LAB_FS_ZSWAP_ROOT_MAX[] = "/tmp/abi/cgroup-mount/memory.zswap.max";
@@ -30320,6 +30355,57 @@ bool cgroup_reclaim_options() {
     return write_text_to_path_errno(path, MINIOS_LAB_FS_RECLAIM_MIXED, EAGAIN);
 }
 
+bool numa_snapshot_matches(const char* text, uint_least64_t mapped) {
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_ANON[] = "anon N0=";
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_ACTIVE[] = "active_anon N0=";
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_INACTIVE[] = "inactive_anon N0=";
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_MAPPED[] = "file_mapped N0=";
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_TOTAL[] = "\nkernel ";
+    constexpr char MINIOS_LAB_FS_NUMA_SNAPSHOT_NEXT_NODE[] = " N1=";
+    const auto field = [text](const char* prefix, auto& value) {
+        constexpr auto MINIOS_LAB_FS_NUMA_SNAPSHOT_DIGITS = 32;
+        char number[MINIOS_LAB_FS_NUMA_SNAPSHOT_DIGITS]{};
+        return status_line(text, prefix, number, sizeof(number)) && parse_u64_token(number, strlen(number), value);
+    };
+    auto anon = UINT64_C(0);
+    auto active = UINT64_C(0);
+    auto inactive = UINT64_C(0);
+    auto cached = UINT64_C(0);
+    if (strstr(text, MINIOS_LAB_FS_NUMA_SNAPSHOT_TOTAL) || strstr(text, MINIOS_LAB_FS_NUMA_SNAPSHOT_NEXT_NODE)) {
+        return false;
+    }
+    if (!field(MINIOS_LAB_FS_NUMA_SNAPSHOT_ANON, anon) || !field(MINIOS_LAB_FS_NUMA_SNAPSHOT_ACTIVE, active)) {
+        return false;
+    }
+    if (!field(MINIOS_LAB_FS_NUMA_SNAPSHOT_INACTIVE, inactive) || !field(MINIOS_LAB_FS_NUMA_SNAPSHOT_MAPPED, cached)) {
+        return false;
+    }
+    return active + inactive == anon && cached == mapped;
+}
+
+bool numa_snapshot_across_cow(volatile uint_least8_t* data, uint_least64_t loaded, uint_least64_t copied) {
+    constexpr char MINIOS_LAB_FS_NUMA_STAT_LEAF[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.numa_stat";
+    constexpr auto MINIOS_LAB_FS_NUMA_STAT_BYTES = 2048;
+    char text[MINIOS_LAB_FS_NUMA_STAT_BYTES]{};
+    const auto fd = open(MINIOS_LAB_FS_NUMA_STAT_LEAF, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto first = read(fd, text, 1);
+    data[0] = 1;
+    const auto remaining = read(fd, text + 1, sizeof(text) - 1);
+    close(fd);
+    if (first != 1 || remaining <= 0) {
+        return false;
+    }
+    if (static_cast<decltype(sizeof(text))>(remaining) >= sizeof(text) - 1 || !numa_snapshot_matches(text, loaded)) {
+        return false;
+    }
+    decltype(sizeof(text)) length = 0;
+    return read_status_text(MINIOS_LAB_FS_NUMA_STAT_LEAF, text, sizeof(text), length) &&
+           numa_snapshot_matches(text, copied);
+}
+
 bool cgroup_mapped_file_statistics() {
     constexpr char MINIOS_LAB_FS_MAPPED_STATS_FILE[] = "/tmp/abi/mapped-stats";
     constexpr char MINIOS_LAB_FS_MAPPED_STATS_KEY[] = "file_mapped";
@@ -30349,10 +30435,12 @@ bool cgroup_mapped_file_statistics() {
     auto* const data = static_cast<volatile uint_least8_t*>(page);
     const auto empty = read_mapped(before) && !data[0];
     const auto cached = read_mapped(loaded) && loaded == before + bytes;
-    data[0] = 1;
+    const auto snapshot = numa_snapshot_across_cow(data, loaded, before);
     const auto private_copy = read_mapped(copied) && copied == before;
     const auto released = munmap(page, bytes) == 0;
-    return (empty && cached) && (private_copy && released);
+    const auto mapped = empty && cached;
+    const auto unmapped = private_copy && released;
+    return snapshot && (mapped && unmapped);
 }
 
 int32_t cgroup_reclaim_helper_process(int32_t argc, char** argv) {
@@ -32371,6 +32459,11 @@ int32_t cgroup_mount_child() {
         run_cgroup_resource_checks([]() -> int32_t { return cgroup_io_limit_checks() ? 0 : 21; });
     if (io_limit_result != 0) {
         return 300 + io_limit_result;
+    }
+    const auto numa_result = run_cgroup_resource_checks(check_memory_numa_stat);
+    if (numa_result) {
+        constexpr auto MINIOS_LAB_FS_NUMA_STAT_ERROR_BASE = 300;
+        return MINIOS_LAB_FS_NUMA_STAT_ERROR_BASE + numa_result;
     }
     const auto zswap_result = run_cgroup_resource_checks(check_zswap_controls);
     if (zswap_result) {

@@ -135,6 +135,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。
 
+### 线程组迁移（待验证）
+
+向 `cgroup.procs` 写入存活工作线程的 TID 时，组长及其余存活线程一并迁移。`cgroup.threads` 仅迁移对应线程，仍要求源和目标在同一资源域。指定已退出的 TID 返回 `ESRCH`。启用 `nsdelegate` 后，整组迁移中任一存活成员位于写者的 cgroup 命名空间根之外时返回 `ENOENT`，所有成员保留原归属。
+
 ### `cgroup.events`（待验证）
 
 订阅 `EPOLLPRI` 时，`populated` 或 `frozen` 变化报告 `EPOLLPRI | EPOLLERR`。独立打开分别确认，`dup` 与 fork 共享确认位置。偏移 0 成功读取非空数据确认该次快照版本，后续短读不清除读取过程中出现的新变化。删组后原描述符持续报告变化，读取返回 `ENOENT`，同名重建不会复用原观察对象。

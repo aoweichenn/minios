@@ -122,6 +122,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [`cgroup.events` 变化通知](next-progress.md#cgroupevents-变化通知)已接入 epoll，区分独立打开和共享描述符，并覆盖删组撤销，待统一验证。
 
+[线程组迁移与委派](next-progress.md#线程组迁移与委派)已按完整成员列表检查迁移来源并固定目标组，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

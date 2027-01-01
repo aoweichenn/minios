@@ -697,8 +697,11 @@ usize visit_cgroup_children(const Cgroup* parent, usize skip, usize limit, Cgrou
 // 返回从 root 到 group 的相对路径（以 '/' 开头）；group 不在 root 子树返回 0。
 usize format_cgroup_relative_path(const Cgroup* root, const Cgroup* group, char* out, usize capacity);
 const lib::Atomic<u64>* cgroup_hierarchy_version();
-// 把当前任务 PID 命名空间内的 pid 移入 target；threads_only=false 移动整个进程。
-i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
+// Caller pins target. Select a visible live user TID (0 means caller), then
+// move that thread or all live members under the task registry. Validate all
+// sources before committing. No allocation, negative errno on rejection.
+[[nodiscard]] i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only);
+// Internal fixtures only. The caller owns the task exclusively.
 void assign_task_cgroup(sched::Task& task, Cgroup* target);
 // cgroup v2 线程模式类型（domain/domain threaded/domain invalid/threaded）与单向 threaded 切换。
 [[nodiscard]] const char* cgroup_type_name(const Cgroup* group);

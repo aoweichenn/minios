@@ -88,6 +88,10 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### 线程组迁移与委派
+
+`cgroup.procs` 和 `cgroup.threads` 在一次任务表锁定期间完成可见 TID 查找和成员迁移。整组写入先检查每个成员的来源，再预留目标成员位置。`run_cgroup_threaded_mode` 增加工作线程 TID 触发整组迁移、已退出 TID 被拒，以及 MiniOS `nsdelegate` 下只允许访问部分成员时拒绝整组迁移并保持原位置。待统一验证。
+
 ### `cgroup.events` 变化通知
 
 按子树维护存活用户线程和已到达冻结点的线程数。观察者可通过 `EPOLLPRI` 接收人口或冻结完成变化。`cgroup_event_notifications` 和 `cgroup_freeze_completion` 覆盖继承冻结、重复写入、两次变化恢复原值、短读期间的变化、独立打开和 `dup`、删组重建、子进程发布、迁移及收割前退出。MiniOS 分支待统一验证。

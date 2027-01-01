@@ -32092,6 +32092,39 @@ int32_t run_cgroup_pid_namespace_migration() {
     return result;
 }
 
+bool delegated_group_move(pid_t worker) {
+    // The leader is outside the delegated subtree, but the specified TID
+    // and destination are both inside it. Reject the whole move.
+    constexpr auto MINIOS_LAB_FS_CGROUP_MIGRATION_PID_BYTES = 16;
+    char text[MINIOS_LAB_FS_CGROUP_MIGRATION_PID_BYTES]{};
+    if (!format_decimal(text, sizeof(text), worker)) {
+        return false;
+    }
+    const auto observer = fork();
+    if (!observer) {
+        if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, 0)) {
+            _exit(1);
+        }
+        const auto fd = open(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, O_WRONLY);
+        if (fd < 0 || syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG)) {
+            _exit(1);
+        }
+        _exit(write(fd, text, strlen(text)) == -1 && errno == ENOENT ? 0 : 1);
+    }
+    if (observer < 0 || !waited_child_ok(observer)) {
+        return false;
+    }
+    // waitpid has removed the observer from the registry. pthread_join
+    // alone could return before the final switch off a worker's stack.
+    if (!write_pid_to_cgroup_file_errno(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, observer, ESRCH)) {
+        return false;
+    }
+    if (!cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_THREADS, getpid())) {
+        return false;
+    }
+    return cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker);
+}
+
 int32_t run_cgroup_threaded_mode() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_TYPE)) {
         return 1;
@@ -32273,6 +32306,12 @@ int32_t run_cgroup_threaded_mode() {
         (void)pthread_join(worker, nullptr);
         return 22;
     }
+    if (running_minios() && !delegated_group_move(worker_tid)) {
+        constexpr auto MINIOS_LAB_FS_CGROUP_DELEGATED_MOVE_ERROR = 72;
+        __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
+        (void)pthread_join(worker, nullptr);
+        return MINIOS_LAB_FS_CGROUP_DELEGATED_MOVE_ERROR;
+    }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_SUBTREE_CONTROL, "+cpu\n")) {
         __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
         (void)pthread_join(worker, nullptr);
@@ -32328,7 +32367,8 @@ int32_t run_cgroup_threaded_mode() {
         (void)pthread_join(worker, nullptr);
         return 26;
     }
-    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {
+    // A worker TID in cgroup.procs selects the complete thread group.
+    if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_PROCS, worker_pid)) {
         __atomic_store_n(&g_lab_cgroup_thread_stop, 1, __ATOMIC_RELEASE);
         (void)pthread_join(worker, nullptr);
         return 27;

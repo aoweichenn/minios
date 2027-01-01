@@ -3244,40 +3244,28 @@ CgroupNamespace* task_cgroup_namespace(const sched::Task* task) {
 }
 
 namespace {
-struct CgroupMoveSearch {
-    const sched::Task* caller = nullptr;
-    u32 pid = 0;
-    sched::Task* anchor = nullptr;
-    sched::Process* process = nullptr;
-};
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT = -2;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
 
-void find_cgroup_move_task(sched::Task* task, void* raw) {
-    auto& search = *static_cast<CgroupMoveSearch*>(raw);
-    if (search.anchor) {
-        return;
-    }
-    if (!task) {
-        return;
-    }
-    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
-        return;
-    }
-    if (pid_in_namespace(*task, search.caller ? search.caller->pid_ns : nullptr) == search.pid) {
-        search.anchor = task;
-        search.process = task->process;
-    }
-}
-
-void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocation) {
-    auto* const old = task.cgroup ? task.cgroup : &g_root_cgroup;
-    if (old == target) {
-        task.allocation_group = allocation;
-        return;
-    }
-    if (target != &g_root_cgroup) {
+// Reserve the first new membership with the hierarchy locked. The target
+// cannot then disappear or switch domain before the remaining members move.
+void reserve_membership(const sched::Task& task, Cgroup* target) {
+    if (target != &g_root_cgroup && task.cgroup != target) {
         get_cgroup(target);
         sync::IrqLockGuard guard(target->lock);
         ++target->nr_tasks;
+    }
+}
+
+void commit_membership(sched::Task& task, Cgroup* target, Cgroup* allocation) {
+    auto* const old = task.cgroup ? task.cgroup : &g_root_cgroup;
+    if (old == target) {
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        task.allocation_group = allocation;
+        return;
     }
     sched::move_cgroup_membership(task, target == &g_root_cgroup ? nullptr : target, allocation);
     refresh_task_weight_locked(task);
@@ -3291,39 +3279,22 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         }
     }
     destroy_cgroup(old);
-    sched::wake_cgroup_freeze_waiters();
 }
 
-struct CgroupMoveApply {
-    sched::Task* anchor = nullptr;
-    sched::Process* process = nullptr;
-    Cgroup* target = nullptr;
-    Cgroup* allocation = nullptr;
-    bool threads_only = false;
-    bool moved = false;
+struct CgroupMove {
+    const sched::Task& caller;
+    Cgroup* target;
+    u32 pid;
+    bool threads_only;
+    i64 result = MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
 };
 
-void apply_cgroup_move(sched::Task* task, void* raw) {
-    auto& apply = *static_cast<CgroupMoveApply*>(raw);
-    if (!task || task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
-        return;
-    }
-    if (apply.threads_only) {
-        if (task != apply.anchor) {
-            return;
-        }
-    } else if (apply.process) {
-        if (task->process != apply.process) {
-            return;
-        }
-    } else if (task != apply.anchor) {
-        return;
-    }
-    move_one_task_to_cgroup(*task, apply.target, apply.allocation);
-    apply.moved = true;
+bool live_user(const sched::Task& task) {
+    sync::IrqLockGuard state(task.state_lock);
+    return task.is_user && task.state != sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE;
 }
 
-bool is_valid_cgroup_move_target(Cgroup* target) {
+bool valid_cgroup_move_target_locked(const Cgroup* target) {
     if (!target) {
         return false;
     }
@@ -3341,81 +3312,113 @@ bool is_valid_cgroup_move_target(Cgroup* target) {
     }
     return cursor == &g_root_cgroup;
 }
-}  // namespace
 
-void assign_task_cgroup(sched::Task& task, Cgroup* target) {
-    if (!is_valid_cgroup_move_target(target)) {
+// The caller holds the task registry for both passes. No borrowed task or
+// process pointer is used after the callback returns.
+template<typename Visit>
+void visit_move_peers(sched::Task& anchor, bool threads_only, Visit visit) {
+    if (threads_only || !anchor.process) {
+        return;
+    }
+    auto& leader = anchor.group_leader();
+    if (&leader != &anchor) {
+        visit(leader);
+    }
+    auto& members = anchor.process->members;
+    for (auto* node = members.next; node != &members; node = node->next) {
+        auto* const worker = lib::container_of(node, &sched::Task::member_link);
+        if (worker != &anchor) {
+            visit(*worker);
+        }
+    }
+}
+
+i64 prepare_migration_locked(const CgroupMove& move, sched::Task& anchor, Cgroup*& allocation) {
+    auto* const target = move.target;
+    if (!valid_cgroup_move_target_locked(target)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
+    }
+    if (cgroup_nsdelegate_enabled()) {
+        const auto* const root = task_cgroup_namespace(&move.caller)->root;
+        if (!cgroup_is_descendant_locked(target, root) || !cgroup_is_descendant_locked(anchor.cgroup, root)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
+        }
+        auto permitted = true;
+        visit_move_peers(anchor, move.threads_only, [&](const sched::Task& peer) {
+            sync::IrqLockGuard membership(peer.cgroup_membership_lock);
+            if (peer.counted_in_subtree && !cgroup_is_descendant_locked(peer.cgroup, root)) {
+                permitted = false;
+            }
+        });
+        if (!permitted) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
+        }
+    }
+    auto* const domain = cgroup_domain_locked(target);
+    if (!cgroup_is_valid_domain_locked(domain)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+    }
+    if (move.threads_only && cgroup_domain_locked(anchor.cgroup) != domain) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+    }
+    const auto domain_only = !target->threaded.load() && !cgroup_can_be_thread_root_locked(target);
+    if (domain_only && cgroup_subtree_controls_locked(target)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
+    }
+    allocation = domain == &g_root_cgroup ? nullptr : domain;
+    reserve_membership(anchor, target);
+    return 0;
+}
+
+void migrate_visible_task(sched::Task* task, void* raw) {
+    auto& move = *static_cast<CgroupMove*>(raw);
+    if (move.result != MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH) {
+        return;
+    }
+    const auto matches = move.pid ? pid_in_namespace(*task, move.caller.pid_ns) == move.pid : task == &move.caller;
+    if (!matches || !live_user(*task)) {
         return;
     }
     Cgroup* allocation = nullptr;
     {
         sync::IrqLockGuard registry(g_ct_lock);
-        auto* const domain = cgroup_domain_locked(target);
-        allocation = domain == &g_root_cgroup ? nullptr : domain;
+        move.result = prepare_migration_locked(move, *task, allocation);
     }
-    move_one_task_to_cgroup(task, target, allocation);
+    if (move.result) {
+        return;
+    }
+    commit_membership(*task, move.target, allocation);
+    visit_move_peers(*task, move.threads_only, [&](sched::Task& peer) {
+        if (live_user(peer)) {
+            reserve_membership(peer, move.target);
+            commit_membership(peer, move.target, allocation);
+        }
+    });
 }
+}  // namespace
 
-i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
-    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
-    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT = -2;
-    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
-    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
-    constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
-    if (!is_valid_cgroup_move_target(target)) {
-        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL;
-    }
-    auto* const ns = task_cgroup_namespace(&caller);
-    auto* const ns_root = ns && ns->root ? ns->root : &g_root_cgroup;
-    {
-        sync::IrqLockGuard registry(g_ct_lock);
-        if (cgroup_nsdelegate_enabled() && !cgroup_is_descendant_locked(target, ns_root)) {
-            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
-        }
-        if (!cgroup_is_valid_domain_locked(cgroup_domain_locked(target))) {
-            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
-        }
-        if (!target->threaded.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) &&
-            !cgroup_can_be_thread_root_locked(target)) {
-            if (cgroup_subtree_controls_locked(target) != 0) {
-                return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
-            }
-        }
-    }
-    CgroupMoveSearch search{&caller, pid, nullptr, nullptr};
-    if (pid == 0) {
-        auto* const caller_task = const_cast<sched::Task*>(&caller);
-        search.anchor = threads_only ? caller_task : &caller_task->group_leader();
-        search.process = search.anchor->process;
-    } else {
-        sched::for_each_task(find_cgroup_move_task, &search);
-    }
-    if (!search.anchor) {
-        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
-    }
-    if (cgroup_nsdelegate_enabled()) {
-        sync::IrqLockGuard registry(g_ct_lock);
-        auto* const source = search.anchor->cgroup ? search.anchor->cgroup : &g_root_cgroup;
-        if (!cgroup_is_descendant_locked(source, ns_root)) {
-            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
-        }
-    }
-    if (threads_only) {
-        sync::IrqLockGuard registry(g_ct_lock);
-        auto* const source = search.anchor->cgroup ? search.anchor->cgroup : &g_root_cgroup;
-        if (cgroup_domain_locked(source) != cgroup_domain_locked(target)) {
-            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
-        }
-    }
+void assign_task_cgroup(sched::Task& task, Cgroup* target) {
     Cgroup* allocation = nullptr;
     {
         sync::IrqLockGuard registry(g_ct_lock);
+        if (!valid_cgroup_move_target_locked(target)) {
+            return;
+        }
         auto* const domain = cgroup_domain_locked(target);
         allocation = domain == &g_root_cgroup ? nullptr : domain;
+        reserve_membership(task, target);
     }
-    CgroupMoveApply apply{search.anchor, search.process, target, allocation, threads_only, false};
-    sched::for_each_task(apply_cgroup_move, &apply);
-    return apply.moved ? 0 : MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH;
+    commit_membership(task, target, allocation);
+    sched::wake_cgroup_freeze_waiters();
+}
+
+i64 cgroup_move_pid(const sched::Task& caller, Cgroup* target, u32 pid, bool threads_only) {
+    CgroupMove move{caller, target, pid, threads_only};
+    sched::for_each_task(migrate_visible_task, &move);
+    if (!move.result) {
+        sched::wake_cgroup_freeze_waiters();
+    }
+    return move.result;
 }
 
 usize format_proc_pid_cgroup(const sched::Task* task, char* out, usize capacity) {

@@ -1352,10 +1352,10 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return copy_to_user(arg2, &value, sizeof(value)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_TIMERSLACK) {
-        return static_cast<i64>(task.timer_slack_ns);
+        return static_cast<i64>(task.timer_slack_ns.load());
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK) {
-        task.timer_slack_ns = arg2 ? arg2 : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
+        task.timer_slack_ns.store(arg2 ? arg2 : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS);
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_TIMING) {
@@ -3626,19 +3626,12 @@ i64 unshare_call(sched::Task& task, u64 flags) {
             return reset;
         }
     }
-    if (unshared_fs) {
-        auto* const replacement = unshared_fs.release();
-        sched::put_fs_context(process.fs);
-        process.fs = replacement;
+    if (unshared_fs || unshared_handlers) {
+        sched::install_process_contexts(unshared_fs.release(), unshared_handlers.release());
     }
     if (unshared_files) {
         auto* const replacement = unshared_files.release();
         fs::fd_table_put(task.exchange_fd_table(replacement));
-    }
-    if (unshared_handlers) {
-        auto* const replacement = unshared_handlers.release();
-        sched::put_signal_handlers(process.handlers);
-        process.handlers = replacement;
     }
     sched::install_namespaces(namespaces, sched::NamespaceChange::kUnshare);
     return 0;

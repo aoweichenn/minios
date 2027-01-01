@@ -825,8 +825,10 @@ void cgroup_pressure_tick();
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);
-// 列出指定任务的挂载表（空任务回退初始挂载表）；detailed 输出 mountinfo 格式。
-usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed);
+// Caller pins the namespace (null selects the root). Format under the
+// mount table lock without allocation. O(mounts squared) for mountinfo,
+// O(mounts) otherwise. Return bytes written, bounded by the buffer.
+usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed);
 
 // Built-in filesystem factories
 enum class TmpfsHugePolicy : u8 {

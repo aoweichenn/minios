@@ -366,85 +366,121 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     proc::seccomp::snapshot_status(task->seccomp, info.seccomp, info.seccomp_filters);
 }
 
-struct StatusSearch {
-    u32 pid = 0;
-    const proc::PidNamespace* pid_ns = nullptr;
-    sched::Task* task = nullptr;
-    StatusInfo* info = nullptr;
-    mm::MmStruct** space = nullptr;
-    FdTable** files = nullptr;
-    sched::MemoryLockLimits* memlock = nullptr;
+// Run a nonblocking operation without exposing a borrowed task or user
+// namespace outside the registry. Namespace replacement uses the same lock.
+template<typename Predicate, typename Action>
+bool visit_task(Predicate matches, Action action) {
+    struct Query {
+        Predicate& matches;
+        Action& visit;
+        bool found = false;
+    } query{matches, action};
+    sched::for_each_task(
+        [](sched::Task* task, void* raw) {
+            auto& request = *static_cast<Query*>(raw);
+            if (request.found || !request.matches(*task)) {
+                return;
+            }
+            request.found = true;
+            request.visit(*task);
+        },
+        &query);
+    return query.found;
+}
+
+// Numeric lookup is only for path resolution and open. A bound file
+// matches the retained PID identity, even when read by another process.
+struct ProcTarget {
+    u32 number;
+    const sched::PidIdentity* identity = nullptr;
+    bool found = false;
+
+    template<typename Action>
+    bool visit(Action action) {
+        const auto* const viewer = sched::current();
+        const auto* const ns = viewer ? viewer->pid_ns : nullptr;
+        this->found = visit_task(
+            [&](const sched::Task& task) {
+                if (this->identity) {
+                    return task.pid_identity == this->identity;
+                }
+                return this->number ? proc::container::pid_in_namespace(task, ns) == this->number : &task == viewer;
+            },
+            action);
+        return this->found;
+    }
+
+    template<typename Action>
+    bool visit_process(Action action) {
+        bool present = false;
+        this->visit([&](sched::Task& task) {
+            if (task.process) {
+                action(task);
+                present = true;
+            }
+        });
+        return present;
+    }
 };
 
-void find_status_task(sched::Task* task, void* raw) {
-    auto& search = *static_cast<StatusSearch*>(raw);
-    if (search.task || !task) {
-        return;
-    }
-    if (proc::container::pid_in_namespace(*task, search.pid_ns) != search.pid) {
-        return;
-    }
-    search.task = task;
-    if (search.memlock && task->process) {
-        *search.memlock = task->process->memory_lock_limits();
-    }
-    if (search.files) {
-        // Threads borrow their leader's table. Pin the owning pointer
-        // before exit, unshare or exec can detach and drop its reference.
-        auto& leader = task->group_leader();
-        sync::IrqLockGuard guard(leader.state_lock);
-        *search.files = leader.fd_table;
-        fd_table_get(*search.files);
-    }
-    if (search.info) {
-        capture_status(task, *search.info, search.pid_ns, search.space);
-    } else if (search.space) {
-        sync::IrqLockGuard guard(task->state_lock);
-        *search.space = task->mm;
-        mm::mm_get(*search.space);
-    }
+template<typename Action>
+bool visit_visible_process(u32 pid, Action action) {
+    return ProcTarget{pid}.visit_process(action);
 }
 
 bool status_task_exists(u32 pid) {
-    if (!pid) {
-        return true;
-    }
-    const auto* const viewer = sched::current();
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
-    sched::for_each_task(find_status_task, &search);
-    return search.task != nullptr;
+    return ProcTarget{pid}.visit([](const sched::Task&) {});
 }
 
-// Take the reference under the task registry and publication locks, but
-// acquire the address space lock only after both have been released.
+// Pin under registry and publication locks; take table and mm locks only
+// after dropping both. Threads borrow their leader's file table.
 using AddressSpace = lib::ScopedOwner<mm::MmStruct, mm::mm_put>;
 using FileTable = lib::ScopedOwner<FdTable, fd_table_put>;
 
-FileTable pin_file_table(u32 pid, sched::MemoryLockLimits* memlock = nullptr) {
-    const auto* const viewer = sched::current();
-    if (!pid && viewer) {
-        pid = viewer->visible_pid();
-    }
+FdTable* retain_files(sched::Task& task) {
+    auto& leader = task.group_leader();
+    sync::IrqLockGuard guard(leader.state_lock);
+    fd_table_get(leader.fd_table);
+    return leader.fd_table;
+}
+
+FileTable pin_file_table(ProcTarget& query, sched::MemoryLockLimits* memlock = nullptr) {
     FdTable* files = nullptr;
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, nullptr, nullptr, &files, memlock};
-    sched::for_each_task(find_status_task, &search);
+    query.visit([&](sched::Task& task) {
+        if (memlock && task.process) {
+            *memlock = task.process->memory_lock_limits();
+        }
+        files = retain_files(task);
+    });
     return FileTable(files);
 }
 
-AddressSpace pin_address_space(u32 pid, StatusInfo* info = nullptr, FdTable** files = nullptr) {
-    const auto* const viewer = sched::current();
-    if (!pid && viewer) {
-        pid = viewer->visible_pid();
-    }
+FileTable pin_file_table(u32 pid) {
+    ProcTarget query{pid};
+    return pin_file_table(query);
+}
+
+AddressSpace pin_address_space(ProcTarget& query) {
     mm::MmStruct* space = nullptr;
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, info, &space, files};
-    sched::for_each_task(find_status_task, &search);
+    query.visit([&](const sched::Task& task) {
+        sync::IrqLockGuard guard(task.state_lock);
+        space = task.mm;
+        mm::mm_get(space);
+    });
     return AddressSpace(space);
 }
 
-void read_task_status(u32 pid, StatusInfo& info, bool include_tables = false) {
+void read_task_status(ProcTarget& query, StatusInfo& info, bool include_tables = false) {
+    const auto* const viewer = sched::current();
     FdTable* pinned = nullptr;
-    const auto space = pin_address_space(pid, &info, include_tables ? &pinned : nullptr);
+    mm::MmStruct* mapping = nullptr;
+    query.visit([&](sched::Task& task) {
+        if (include_tables) {
+            pinned = retain_files(task);
+        }
+        capture_status(&task, info, viewer ? viewer->pid_ns : nullptr, &mapping);
+    });
+    const AddressSpace space(mapping);
     const FileTable files(pinned);
     if (files) {
         info.fd_capacity = files->capacity();
@@ -464,15 +500,11 @@ void read_task_status(u32 pid, StatusInfo& info, bool include_tables = false) {
     info.thp_enabled = space->thp_enabled_locked();
 }
 
-usize render_schedstat(char* tmp, usize capacity, u32 pid) {
+usize render_schedstat(char* tmp, usize capacity, ProcTarget& query) {
     constexpr u64 MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US = 1000;
     StatusInfo info{};
     const auto* const viewer = sched::current();
-    if (!pid && viewer) {
-        pid = viewer->visible_pid();
-    }
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, &info};
-    sched::for_each_task(find_status_task, &search);
+    query.visit([&](sched::Task& task) { capture_status(&task, info, viewer ? viewer->pid_ns : nullptr, nullptr); });
     if (!info.present) {
         return 0;
     }
@@ -481,12 +513,9 @@ usize render_schedstat(char* tmp, usize capacity, u32 pid) {
                           info.schedule.waiting_us * MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US, info.schedule.dispatches);
 }
 
-usize render_status(char* tmp, usize capacity, u32 pid) {
+usize render_status(char* tmp, usize capacity, ProcTarget& query) {
     StatusInfo info{};
-    if (!pid && sched::current()) {
-        pid = sched::current()->group_leader().visible_pid();
-    }
-    read_task_status(pid, info, true);
+    read_task_status(query, info, true);
     if (!info.present) {
         return lib::ksnprintf(tmp, capacity, "Name:\t-\n");
     }
@@ -640,53 +669,7 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     return used;
 }
 
-// Run a nonblocking operation without exposing a borrowed task or user
-// namespace outside the registry. Namespace replacement uses the same lock.
-template<typename Predicate, typename Action>
-bool visit_task(Predicate matches, Action action) {
-    struct Query {
-        Predicate& matches;
-        Action& visit;
-        bool found = false;
-    } query{matches, action};
-    sched::for_each_task(
-        [](sched::Task* task, void* raw) {
-            auto& request = *static_cast<Query*>(raw);
-            if (request.found || !request.matches(*task)) {
-                return;
-            }
-            request.found = true;
-            request.visit(*task);
-        },
-        &query);
-    return query.found;
-}
-
-template<typename Action>
-bool visit_visible_process(u32 pid, Action action) {
-    const auto* const viewer = sched::current();
-    if (!viewer) {
-        return false;
-    }
-    return visit_task(
-        [&](const sched::Task& task) {
-            const auto visible = pid ? proc::container::pid_in_namespace(task, viewer->pid_ns) == pid : &task == viewer;
-            return task.process && visible;
-        },
-        action);
-}
-
-sched::Task* resolve_visible_task(u32 pid) {
-    if (!pid) {
-        return sched::current();
-    }
-    const auto* const viewer = sched::current();
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
-    sched::for_each_task(find_status_task, &search);
-    return search.task;
-}
-
-usize render_maps(char* tmp, usize capacity, u32 pid) {
+usize render_maps(char* tmp, usize capacity, ProcTarget& query) {
     usize used = 0;
     auto append = [&](const char* format, const auto&... values) {
         if (used >= capacity) {
@@ -698,7 +681,7 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
-    const auto space = pin_address_space(pid);
+    const auto space = pin_address_space(query);
     if (!space) {
         return 0;
     }
@@ -734,11 +717,11 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
     return used;
 }
 
-usize render_limits(char* tmp, usize capacity, u32 pid) {
+usize render_limits(char* tmp, usize capacity, ProcTarget& query) {
     u64 soft = 0;
     u64 hard = 0;
     sched::MemoryLockLimits memlock{0, 0};
-    const auto files = pin_file_table(pid, &memlock);
+    const auto files = pin_file_table(query, &memlock);
     if (files) {
         soft = files->limit();
         hard = FdTable::MINIOS_FS_FD_HARD_LIMIT;
@@ -773,64 +756,59 @@ char task_state_char(sched::TaskState state) {
     }
 }
 
-usize render_cmdline(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->process) {
-        return 0;
-    }
-    const auto length = task->process->cmdline_len;
-    const auto copied = length < capacity ? static_cast<usize>(length) : capacity;
-    memcpy(tmp, task->process->cmdline, copied);
-    return copied;
-}
-
-usize render_environ(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->process) {
-        return 0;
-    }
-    const auto length = task->process->environ_len;
-    const auto copied = length < capacity ? static_cast<usize>(length) : capacity;
-    memcpy(tmp, task->process->environ, copied);
-    return copied;
-}
-
-usize render_oom_score_adj(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
-        return 0;
-    }
-    return lib::ksnprintf(tmp, capacity, "%d\n", task->oom_score_adj);
-}
-
-usize render_coredump_filter(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->process) {
-        return 0;
-    }
-    return lib::ksnprintf(tmp, capacity, "%08x\n", static_cast<u32>(task->process->coredump_filter));
-}
-
-usize render_wchan(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
-        return 0;
-    }
-    const char* channel = nullptr;
-    {
-        sync::IrqLockGuard guard(task->state_lock);
-        if (task->state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
-            channel = task->wait_channel;
+usize render_image(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
+    usize count = 0;
+    query.visit_process([&](sched::Task& task) {
+        const auto& process = *task.process;
+        sync::IrqLockGuard metadata(task.group_leader().state_lock);
+        const void* data = process.saved_auxv;
+        auto size = sizeof(process.saved_auxv);
+        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND) {
+            data = process.cmdline;
+            size = process.cmdline_len;
+        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
+            data = process.environ;
+            size = process.environ_len;
         }
-    }
-    if (!channel) {
-        return lib::ksnprintf(tmp, capacity, "0");
-    }
-    return lib::ksnprintf(tmp, capacity, "%s", channel);
+        count = size < capacity ? size : capacity;
+        memcpy(tmp, data, count);
+    });
+    return count;
 }
 
-usize render_statm(char* tmp, usize capacity, u32 pid) {
-    const auto space = pin_address_space(pid);
+usize render_task_setting(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
+    constexpr char MINIOS_FS_PROCFS_SETTING_SIGNED[] = "%d\n";
+    constexpr char MINIOS_FS_PROCFS_SETTING_FILTER[] = "%08x\n";
+    constexpr char MINIOS_FS_PROCFS_SETTING_SLACK[] = "%lu\n";
+    usize count = 0;
+    query.visit([&](const sched::Task& task) {
+        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
+            count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_SIGNED, task.oom_score_adj);
+        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
+            count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_SLACK, task.timer_slack_ns.load());
+        } else if (task.process) {
+            const auto filter = static_cast<u32>(task.process->coredump_filter.load());
+            count = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SETTING_FILTER, filter);
+        }
+    });
+    return count;
+}
+
+usize render_wchan(char* tmp, usize capacity, ProcTarget& query) {
+    constexpr char MINIOS_FS_PROCFS_WCHAN_NONE[] = "0";
+    constexpr char MINIOS_FS_PROCFS_WCHAN_FORMAT[] = "%s";
+    usize length = 0;
+    query.visit([&](const sched::Task& task) {
+        sync::IrqLockGuard guard(task.state_lock);
+        const auto sleeping = task.state == sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE;
+        const auto* const channel = sleeping && task.wait_channel ? task.wait_channel : MINIOS_FS_PROCFS_WCHAN_NONE;
+        length = lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_WCHAN_FORMAT, channel);
+    });
+    return length;
+}
+
+usize render_statm(char* tmp, usize capacity, ProcTarget& query) {
+    const auto space = pin_address_space(query);
     if (!space) {
         return 0;
     }
@@ -845,33 +823,40 @@ usize render_statm(char* tmp, usize capacity, u32 pid) {
                           memory.mapped.cached(), memory.text_pages, memory.data_pages + memory.stack_pages);
 }
 
-usize render_oom_score(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
-        return 0;
+usize render_oom_score(char* tmp, usize capacity, ProcTarget& query) {
+    constexpr char MINIOS_FS_PROCFS_OOM_SCORE_FORMAT[] = "%lu\n";
+    mm::MmStruct* pinned = nullptr;
+    i32 adjustment = 0;
+    query.visit([&](const sched::Task& task) {
+        if (task.is_idle || task.pid <= 1) {
+            return;
+        }
+        sync::IrqLockGuard guard(task.state_lock);
+        if (task.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE || task.oom_killed.load()) {
+            return;
+        }
+        adjustment = task.oom_score_adj;
+        pinned = task.mm;
+        mm::mm_get(pinned);
+    });
+    const AddressSpace space(pinned);
+    u64 usage_pages = 0;
+    if (space) {
+        sync::IrqLockGuard guard(space->lock);
+        usage_pages = space->rss_pages + space->swap_pages;
     }
-    return lib::ksnprintf(tmp, capacity, "%lu\n", mm::vmscan::oom_score(task));
+    const auto score = space ? mm::vmscan::oom_score(usage_pages, adjustment) : 0;
+    return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_OOM_SCORE_FORMAT, score);
 }
 
-usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
-        return 0;
-    }
-    return lib::ksnprintf(tmp, capacity, "%lu\n", task->timer_slack_ns);
-}
-
-usize render_pid_stat(char* tmp, usize capacity, u32 pid, bool thread) {
+usize render_pid_stat(char* tmp, usize capacity, ProcTarget& query, bool thread) {
     constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_FIRST = 10;
     constexpr u32 MINIOS_FS_PROCFS_STAT_EXIT_SIGNAL_FIELD = 38;
     constexpr char MINIOS_FS_PROCFS_STAT_SIGNED_FORMAT[] = "%d";
     StatUsage usage{thread};
     StatusInfo info{};
     info.usage = &usage;
-    if (!pid && sched::current()) {
-        pid = sched::current()->group_leader().visible_pid();
-    }
-    read_task_status(pid, info);
+    read_task_status(query, info);
     if (!info.present) {
         return 0;
     }
@@ -925,8 +910,8 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid, bool thread) {
     return used;
 }
 
-usize render_fdinfo(char* tmp, usize capacity, u32 pid, u32 fd) {
-    const auto files = pin_file_table(pid);
+usize render_fdinfo(char* tmp, usize capacity, ProcTarget& query, u32 fd) {
+    const auto files = pin_file_table(query);
     if (!files) {
         return 0;
     }
@@ -1008,14 +993,14 @@ void split_time_offset(i64 offset_ns, i64& seconds, u64& nanoseconds) {
     nanoseconds = static_cast<u64>(offset_ns - seconds * nsec);
 }
 
-usize render_timens_offsets(char* tmp, usize capacity, u32 pid) {
-    const auto* const task = resolve_visible_task(pid);
-    if (!task || !task->process) {
-        return 0;
-    }
-    auto* const ns = proc::container::task_time_for_children_namespace(task);
-    const auto monotonic = proc::container::read_time_namespace_offsets(ns, false);
-    const auto boottime = proc::container::read_time_namespace_offsets(ns, true);
+usize render_timens_offsets(char* tmp, usize capacity, ProcTarget& query) {
+    i64 monotonic = 0;
+    i64 boottime = 0;
+    query.visit_process([&](const sched::Task& task) {
+        auto* const ns = proc::container::task_time_for_children_namespace(&task);
+        monotonic = proc::container::read_time_namespace_offsets(ns, false);
+        boottime = proc::container::read_time_namespace_offsets(ns, true);
+    });
     i64 mono_sec = 0;
     u64 mono_nsec = 0;
     i64 boot_sec = 0;
@@ -1065,18 +1050,18 @@ usize render_locks(char* tmp, usize capacity) {
     return used;
 }
 
-usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
+usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
         return net::ipsec_format_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND) {
-        return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     const auto id_map =
         kind == ProcEntryKind::MINIOS_FS_PROCFS_UID_MAP_KIND || kind == ProcEntryKind::MINIOS_FS_PROCFS_GID_MAP_KIND;
     if (id_map || kind == ProcEntryKind::MINIOS_FS_PROCFS_SETGROUPS_KIND) {
         usize length = 0;
-        visit_visible_process(pid, [&](const sched::Task& task) {
+        query.visit_process([&](const sched::Task& task) {
             const auto* const ns = task.credentials.user_ns;
             if (!id_map) {
                 length = proc::userns::format_setgroups(ns, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
@@ -1090,58 +1075,48 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         return length;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
-        return render_maps(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_maps(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND) {
-        return render_limits(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_limits(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND) {
-        return render_cmdline(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
-    }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
-        return render_environ(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    const auto arguments =
+        kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND || kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+    if (arguments || kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND) {
+        return render_image(kind, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
-        return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux != 0);
+        return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query, aux != 0);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND) {
-        return render_schedstat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_schedstat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
-        return render_oom_score_adj(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
-    }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND) {
-        return render_timer_slack_ns(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    const auto setting = kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND ||
+                         kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMER_SLACK_NS_KIND;
+    if (setting || kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
+        return render_task_setting(kind, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STATM_KIND) {
-        return render_statm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_statm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_KIND) {
-        return render_oom_score(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
-    }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
-        return render_coredump_filter(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_oom_score(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_WCHAN_KIND) {
-        return render_wchan(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_wchan(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_FILE_KIND) {
-        return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux);
+        return render_fdinfo(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query, aux);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND) {
-        return render_timens_offsets(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_timens_offsets(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CGROUP_PID_KIND) {
-        return proc::container::format_proc_pid_cgroup(resolve_visible_task(pid), tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
-    }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND) {
-        const auto* const task = resolve_visible_task(pid);
-        if (!task || !task->process) {
-            return 0;
-        }
-        const auto bytes = sizeof(task->process->saved_auxv);
-        memcpy(tmp, task->process->saved_auxv, bytes);
-        return bytes;
+        usize length = 0;
+        query.visit([&](const sched::Task& task) {
+            length = proc::container::format_proc_pid_cgroup(&task, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
+        });
+        return length;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CORE_PATTERN_KIND) {
         return proc::coredump::format_core_pattern(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
@@ -1225,9 +1200,17 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         total = list_mounts(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND ||
                kind == ProcEntryKind::MINIOS_FS_PROCFS_PID_MOUNTS_KIND) {
-        const auto* const task = resolve_visible_task(pid);
-        total = list_task_mounts(task, tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
-                                 kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND);
+        proc::MountNamespace* ns = nullptr;
+        query.visit([&](const sched::Task& task) {
+            ns = task.mnt_ns ? task.mnt_ns : proc::container::root_mnt_namespace();
+            proc::container::get_mnt_ns(ns);
+        });
+        if (!ns) {
+            return 0;
+        }
+        const lib::ScopedOwner<proc::MountNamespace, proc::container::put_mnt_ns> pinned(ns);
+        total = list_namespace_mounts(pinned.get(), tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
+                                      kind == ProcEntryKind::MINIOS_FS_PROCFS_MOUNTINFO_KIND);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_VM_STAT_KIND) {
         mm::BuddyStats bs = mm::buddy::stats();
         mm::VmScanStats vs = mm::vmscan::stats();
@@ -1309,28 +1292,73 @@ isize read_snapshot_locked(File& file, const Text& snapshot, void* buf, usize le
     return static_cast<isize>(count);
 }
 
+using PidOwner = lib::ScopedOwner<sched::PidIdentity, sched::PidIdentity::put>;
+constexpr i64 MINIOS_FS_PROCFS_TARGET_ESRCH_CODE = -3;
+
+struct ProcView {
+    PidOwner target{nullptr};
+    lib::ScopedOwner<Snapshot> snapshot{nullptr};
+};
+
+struct CommView {
+    PidOwner target{nullptr};
+    char bytes[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
+    usize size = 0;
+};
+
+template<typename View>
+i64 proc_open(File* file) {
+    lib::ScopedOwner<View> view(new View());
+    if (!view) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    const auto pid = proc_key_pid(file->inode);
+    if (pid) {
+        PidOwner fresh(new sched::PidIdentity());
+        if (!fresh) {
+            return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+        }
+        ProcTarget query{pid};
+        const auto found = query.visit([&](sched::Task& task) {
+            if (!task.pid_identity) {
+                task.pid_identity = fresh.release();
+            }
+            view->target.reset(task.pid_identity->retain());
+        });
+        if (!found) {
+            return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+        }
+    }
+    file->priv = view.release();
+    return 0;
+}
+
 isize proc_read(File* file, void* buf, usize len) {
-    if (!file || !file->inode) {
-        return -1;
+    if (!file || !file->priv) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
     sync::IrqLockGuard io(file->inode->io_lock);
-    auto* snapshot = static_cast<Snapshot*>(file->priv);
-    if (!snapshot) {
-        snapshot = new Snapshot();
-        if (!snapshot) {
-            return -1;
+    auto& view = *static_cast<ProcView*>(file->priv);
+    if (!view.snapshot) {
+        view.snapshot.reset(new Snapshot());
+        if (!view.snapshot) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
-        file->priv = snapshot;
     }
-    if (!file->offset || !snapshot->size) {
-        const auto kind = proc_key_kind(file->inode);
-        snapshot->size = render_snapshot(kind, snapshot->bytes, proc_key_pid(file->inode), proc_key_aux(file->inode));
+    auto& snapshot = *view.snapshot;
+    if (!file->offset || !snapshot.size) {
+        ProcTarget query{0, view.target.get()};
+        snapshot.size = render_snapshot(proc_key_kind(file->inode), snapshot.bytes, query, proc_key_aux(file->inode));
+        if (query.identity && !query.found) {
+            snapshot.size = 0;
+            return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+        }
     }
-    return read_snapshot_locked(*file, *snapshot, buf, len);
+    return read_snapshot_locked(*file, snapshot, buf, len);
 }
 
 void proc_close(File* file) {
-    delete static_cast<Snapshot*>(file->priv);
+    delete static_cast<ProcView*>(file->priv);
 }
 
 bool writable_map_kind(ProcEntryKind kind) {
@@ -1600,7 +1628,7 @@ i64 update_process_setting(sched::Task& target, const sched::Task& writer, ProcE
         if (!parse_decimal_setting(text, len, value)) {
             return MINIOS_FS_PROCFS_SETTING_INVALID_ERROR;
         }
-        target.timer_slack_ns = value ? value : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
+        target.timer_slack_ns.store(value ? value : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS);
         return 0;
     }
     if (kind == MINIOS_FS_PROCFS_COREDUMP_FILTER_KIND) {
@@ -1613,7 +1641,7 @@ i64 update_process_setting(sched::Task& target, const sched::Task& writer, ProcE
             return range_error ? static_cast<i64>(FileError::MINIOS_FS_ERROR_RANGE_CODE)
                                : MINIOS_FS_PROCFS_SETTING_INVALID_ERROR;
         }
-        target.process->coredump_filter = value & sched::MINIOS_PROC_COREDUMP_FILTER_MASK;
+        target.process->coredump_filter.store(value & sched::MINIOS_PROC_COREDUMP_FILTER_MASK);
         return 0;
     }
     if (kind == MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND) {
@@ -1636,9 +1664,10 @@ isize proc_write(File* file, const void* buf, usize len) {
     if (!file || !file->inode) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
-    if (!buf) {
+    if (!buf || !file->priv) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
+    auto& view = *static_cast<ProcView*>(file->priv);
     const auto kind = proc_key_kind(file->inode);
     if (!writable_proc_kind(kind)) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
@@ -1745,61 +1774,26 @@ isize proc_write(File* file, const void* buf, usize len) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
     } else {
-        const auto found = visit_visible_process(proc_key_pid(file->inode), [&](sched::Task& target) {
-            result = update_process_setting(target, *writer_task, kind, text, len);
-        });
+        ProcTarget query{0, view.target.get()};
+        const auto found = query.visit_process(
+            [&](sched::Task& target) { result = update_process_setting(target, *writer_task, kind, text, len); });
         if (!found) {
-            return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+            return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
         }
     }
     if (result < 0) {
         return static_cast<isize>(result);
     }
     sync::IrqLockGuard io(file->inode->io_lock);
-    delete static_cast<Snapshot*>(file->priv);
-    file->priv = nullptr;
+    view.snapshot.reset();
     file->offset += len;
     return static_cast<isize>(len);
-}
-
-struct CommView {
-    lib::ScopedOwner<sched::PidIdentity, sched::PidIdentity::put> target{nullptr};
-    char bytes[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
-    usize size = 0;
-};
-
-constexpr i64 MINIOS_FS_PROCFS_COMM_ESRCH_CODE = -3;
-
-i64 comm_open(File* file) {
-    const auto* const viewer = sched::current();
-    if (!viewer) {
-        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
-    }
-    lib::ScopedOwner<CommView> view(new CommView());
-    lib::ScopedOwner<sched::PidIdentity, sched::PidIdentity::put> fresh(new sched::PidIdentity());
-    if (!view || !fresh) {
-        return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
-    }
-    const auto pid = proc_key_pid(file->inode);
-    const auto found = visit_task(
-        [&](const sched::Task& task) { return proc::container::pid_in_namespace(task, viewer->pid_ns) == pid; },
-        [&](sched::Task& task) {
-            if (!task.pid_identity) {
-                task.pid_identity = fresh.release();
-            }
-            view->target.reset(task.pid_identity->retain());
-        });
-    if (!found) {
-        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
-    }
-    file->priv = view.release();
-    return 0;
 }
 
 isize comm_read(File* file, void* buf, usize len) {
     constexpr char MINIOS_FS_PROCFS_COMM_NEWLINE = '\n';
     if (!file->priv) {
-        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+        return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
     }
     sync::IrqLockGuard io(file->inode->io_lock);
     auto& view = *static_cast<CommView*>(file->priv);
@@ -1811,7 +1805,7 @@ isize comm_read(File* file, void* buf, usize len) {
                                       });
         if (!found) {
             view.size = 0;
-            return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+            return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
         }
     }
     return read_snapshot_locked(*file, view, buf, len);
@@ -1819,11 +1813,11 @@ isize comm_read(File* file, void* buf, usize len) {
 
 isize comm_write(File* file, const void* buf, usize len) {
     if (!file->priv) {
-        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+        return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
     }
     const auto* const writer = sched::current();
     const auto& view = *static_cast<const CommView*>(file->priv);
-    auto result = static_cast<isize>(MINIOS_FS_PROCFS_COMM_ESRCH_CODE);
+    auto result = static_cast<isize>(MINIOS_FS_PROCFS_TARGET_ESRCH_CODE);
     visit_task([&](const sched::Task& task) { return task.pid_identity == view.target.get(); },
                [&](sched::Task& task) {
                    result = static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
@@ -1860,7 +1854,7 @@ const FileOps MINIOS_FS_PROCFS_COMM_FILE_OPS = {
     .read = comm_read,
     .write = comm_write,
     .close = [](File* file) { delete static_cast<CommView*>(file->priv); },
-    .open = comm_open,
+    .open = proc_open<CommView>,
     .write_returns_errno = true,
     .write_prefix_bytes = sched::MINIOS_SCHED_TASK_COMM_BYTES - 1,
 };
@@ -2001,6 +1995,7 @@ const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .poll = nullptr,
     .sync = nullptr,
     .close = proc_close,
+    .open = proc_open<ProcView>,
 };
 
 const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
@@ -2009,6 +2004,7 @@ const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
     .poll = nullptr,
     .sync = nullptr,
     .close = proc_close,
+    .open = proc_open<ProcView>,
     .write_returns_errno = true,
 };
 
@@ -3442,8 +3438,9 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
         return proc_self_link(thread, out, capacity);
     }
     auto result = static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
-    visit_visible_process(proc_key_pid(inode), [&](const sched::Task& task) {
+    visit_visible_process(proc_key_pid(inode), [&](sched::Task& task) {
         constexpr char MINIOS_FS_PROCFS_PID_ROOT_PATH[] = "/";
+        sync::IrqLockGuard metadata(task.group_leader().state_lock);
         const char* target = MINIOS_FS_PROCFS_PID_ROOT_PATH;
         if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CWD_KIND) {
             target = task.process->fs->cwd;

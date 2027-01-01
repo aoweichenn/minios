@@ -97,6 +97,25 @@ void install_namespaces(proc::container::CloneNamespaces& prepared, NamespaceCha
     proc::container::release_clone_namespaces(prepared);
 }
 
+void install_process_contexts(FsContext* fs, SignalHandlers* handlers) {
+    auto& process = *current()->process;
+    FsContext* old_fs = nullptr;
+    SignalHandlers* old_handlers = nullptr;
+    {
+        detail::Registry registry;
+        if (fs) {
+            old_fs = process.fs;
+            process.fs = fs;
+        }
+        if (handlers) {
+            old_handlers = process.handlers;
+            process.handlers = handlers;
+        }
+    }
+    put_fs_context(old_fs);
+    put_signal_handlers(old_handlers);
+}
+
 ResourceUsage Process::resource_usage_locked() const {
     auto usage = this->retired_usage;
     if (this->owner) {

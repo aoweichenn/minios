@@ -243,7 +243,7 @@ struct Process {
     lib::Atomic<bool> dumpable{true};
     lib::Atomic<u32> dumped_signal{0};  // Published after a complete kernel core stream.
     bool child_subreaper = false;
-    u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
+    lib::Atomic<u64> coredump_filter{MINIOS_PROC_COREDUMP_FILTER_DEFAULT};
     lib::Atomic<u32> active_core_dumps{0};
     // Readers snapshot the pair together, including fork and procfs. Never
     // hold this lock while copying to user memory or entering IPC.
@@ -337,6 +337,10 @@ enum class NamespaceChange : u8 { kJoin, kUnshare };
 // and reserved for children on unshare. No allocation or failure during
 // publication; release old references (possibly entire trees) after unlock.
 void install_namespaces(proc::container::CloneNamespaces& prepared, NamespaceChange change);
+// Exclusive exec or single-threaded unshare. Consume the non-null replacement
+// references under the registry (O(1)), then put the old references outside
+// it. No allocation. Null arguments leave the corresponding fields intact.
+void install_process_contexts(FsContext* fs, SignalHandlers* handlers);
 
 // Active Linux caller. Scan under the registry and optionally sleep until
 // an event or signal. O(tasks) per scan, no allocation. Only a positive PID

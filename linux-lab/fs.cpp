@@ -10775,8 +10775,62 @@ void* proc_io_worker(void* raw) {
     return nullptr;
 }
 
-bool proc_io_retired_target(decltype(STDIN_FILENO) fd, pid_t original, const char* path) {
+struct ProcBindings {
+    decltype(STDIN_FILENO) status = -1;
+    decltype(STDIN_FILENO) adj = -1;
+    decltype(STDIN_FILENO) comm = -1;
+
+    ProcBindings() = default;
+    ProcBindings(const ProcBindings&) = delete;
+    ProcBindings& operator=(const ProcBindings&) = delete;
+    ~ProcBindings() {
+        const decltype(STDIN_FILENO) files[]{this->status, this->adj, this->comm};
+        for (const auto fd : files) {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    }
+
+    bool bind(pid_t pid) {
+        constexpr char MINIOS_LAB_FS_PROC_BIND_STATUS[] = "/status";
+        constexpr char MINIOS_LAB_FS_PROC_BIND_ADJ[] = "/oom_score_adj";
+        constexpr char MINIOS_LAB_FS_PROC_BIND_COMM[] = "/comm";
+        char path[MINIOS_LAB_FS_PROC_IO_PATH_BYTES]{};
+        const auto open_view = [&](const char* suffix, decltype(STDIN_FILENO) mode) {
+            return format_pid_subpath(path, sizeof(path), pid, suffix) ? open(path, mode) : -1;
+        };
+        this->status = open_view(MINIOS_LAB_FS_PROC_BIND_STATUS, O_RDONLY);
+        this->adj = open_view(MINIOS_LAB_FS_PROC_BIND_ADJ, O_WRONLY);
+        this->comm = open_view(MINIOS_LAB_FS_PROC_BIND_COMM, O_RDONLY);
+        if (this->adj < 0 || this->comm < 0) {
+            return false;
+        }
+        char first = 0;
+        return read(this->status, &first, 1) == 1;
+    }
+
+    bool retired() const {
+        constexpr char MINIOS_LAB_FS_PROC_BIND_CHANGE[] = "1";
+        char byte = 0;
+        if (read(this->status, &byte, 1) != -1 || errno != ESRCH) {
+            return false;
+        }
+        if (read(this->comm, &byte, 1) != -1 || errno != ESRCH) {
+            return false;
+        }
+        return write(this->adj, MINIOS_LAB_FS_PROC_BIND_CHANGE, 1) == -1 && errno == ESRCH;
+    }
+};
+
+bool proc_io_retired_target(decltype(STDIN_FILENO) fd, pid_t original, const char* path, const ProcBindings& bindings) {
     char byte = 0;
+    if (read(bindings.status, &byte, 1) != 1 || lseek(bindings.status, 0, SEEK_SET)) {
+        return false;
+    }
+    if (!bindings.retired()) {
+        return false;
+    }
     if (read(fd, &byte, 1) != -1 || errno != ESRCH) {
         return false;
     }
@@ -10797,8 +10851,9 @@ bool proc_io_retired_target(decltype(STDIN_FILENO) fd, pid_t original, const cha
     ProcIoCounters fresh{};
     const auto visible = replacement == original && read_proc_io(path, fresh);
     const auto gone = read(fd, &byte, 1) == -1 && errno == ESRCH;
+    const auto stable = bindings.retired();
     const auto reaped = waited_child_ok(replacement);
-    return visible && gone && reaped;
+    return (visible && gone) && (stable && reaped);
 }
 
 bool proc_io_waited_child(decltype(STDIN_FILENO) output, uint_least64_t previous) {
@@ -10823,6 +10878,8 @@ bool proc_io_waited_child(decltype(STDIN_FILENO) output, uint_least64_t previous
     char path[MINIOS_LAB_FS_PROC_IO_PATH_BYTES]{};
     const auto named = format_pid_subpath(path, sizeof(path), child, MINIOS_LAB_FS_PROC_IO_SUFFIX);
     const auto target = named ? open(path, O_RDONLY) : -1;
+    ProcBindings bindings;
+    const auto bound = bindings.bind(child);
     const char value = 1;
     const auto released = write(permit[1], &value, 1) == 1;
     close(permit[1]);
@@ -10830,7 +10887,7 @@ bool proc_io_waited_child(decltype(STDIN_FILENO) output, uint_least64_t previous
     if (target < 0) {
         return false;
     }
-    const auto gone = waited && proc_io_retired_target(target, child, path);
+    const auto gone = (waited && bound) && proc_io_retired_target(target, child, path, bindings);
     close(target);
     if (!released || !gone) {
         return false;

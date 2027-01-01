@@ -157,8 +157,10 @@ bool prepare_user_page();
 // Score a task for OOM selection (0 = immune: idle, PID 1, kernel thread,
 // Zombie)
 u64 oom_badness(const sched::Task* task);
-// Linux /proc/<pid>/oom_score 导出的归一化分值（0..2000）。
-u64 oom_score(const sched::Task* task);
+// Normalize an eligible task's RSS + swap snapshot to the procfs range
+// 0..2000. O(1), no allocation; reads buddy statistics after the caller
+// releases the task registry and mm lock.
+u64 oom_score(u64 usage_pages, i32 adjustment);
 
 // Select highest-badness user process across all live tasks
 OomCandidate select_oom_victim();

@@ -1312,7 +1312,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
         return;
     }
     lib::ScopedOwner<fs::File, fs::close> socket_owner(nullptr);
-    u64 effective_filter = task.process->coredump_filter;
+    auto effective_filter = task.process->coredump_filter.load();
     bool socket_wait = false;
     if (socket_mode) {
         auto* const socket_file = net::unix_socket::create_stream();

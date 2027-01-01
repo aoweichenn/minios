@@ -1459,7 +1459,7 @@ Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread, pr
     child->is_user = true;
     child->no_new_privs = parent->no_new_privs;
     child->io_flusher = parent->io_flusher;
-    child->timer_slack_ns = parent->timer_slack_ns;
+    child->timer_slack_ns.store(parent->timer_slack_ns.load());
 
     child->base_weight = parent->base_weight;
     child->weight.store(child->base_weight);
@@ -1629,7 +1629,7 @@ i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, boo
                 }
                 process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable.store(parent->dumpable.load());
-                process.coredump_filter = parent->coredump_filter;
+                process.coredump_filter.store(parent->coredump_filter.load());
                 process.memlock = parent->memory_lock_limits();
                 if (!new_pid_namespace) {
                     process.child_pid_ns = parent->child_pid_ns;

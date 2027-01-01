@@ -603,8 +603,7 @@ public:
         if (this->unshared_handlers_) {
             auto* const replacement = this->unshared_handlers_;
             this->unshared_handlers_ = nullptr;
-            sched::put_signal_handlers(task.process->handlers);
-            task.process->handlers = replacement;
+            sched::install_process_contexts(nullptr, replacement);
         }
         if (task.mm->linux_abi) {
             if (task.process) {
@@ -613,6 +612,7 @@ public:
                 if (secureexec) {
                     task.pdeath_signal.store(0);
                 }
+                sync::IrqLockGuard metadata(task.state_lock);
                 sched::set_cmdline(*task.process, args.values, args.argc);
                 memset(task.process->exe_path, 0, sizeof(task.process->exe_path));
                 strncpy(task.process->exe_path, path, sizeof(task.process->exe_path) - 1);

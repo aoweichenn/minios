@@ -102,6 +102,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [线程名称读写](next-progress.md#线程名称读写)已支持同组线程通过 `comm` 改名、按打开时的 PID 身份查找及 `status` 名称转义，待统一验证。
 
+[已打开的进程文件](next-progress.md#已打开的进程文件)已接入稳定 PID 身份，补齐写入、短读、收割与编号复用边界，待统一验证。
+
 [`PR_SET_IO_FLUSHER` 的回收与分配策略](next-progress.md#写回线程的缺页与回收)已接入页缓存和用户缺页，待统一验证。
 
 [MiniFS 后台写回归属](next-progress.md#minifs-后台写回归属)已接入脏页、块调度、组统计与限速，覆盖迁组、退出、删组和写回失败重试，待统一验证。

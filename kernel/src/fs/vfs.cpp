@@ -5575,12 +5575,11 @@ void destroy_mount_table(MountTable* table) {
     }
 }
 
-usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detailed) {
+usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed) {
     if (!buf || !cap) {
         return 0;
     }
-    auto* const table =
-        task && task->mnt_ns && task->mnt_ns->mount_table ? task->mnt_ns->mount_table : &g_root_mount_table;
+    auto* const table = ns && ns->mount_table ? ns->mount_table : &g_root_mount_table;
     usize pos = 0;
     sync::IrqLockGuard guard(table->lock);
     for (usize i = 0; i < table->count && pos < cap; ++i) {
@@ -5638,7 +5637,8 @@ usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detai
 }
 
 usize list_mounts(char* buf, usize cap) {
-    return list_task_mounts(sched::current(), buf, cap, false);
+    const auto* const task = sched::current();
+    return list_namespace_mounts(task ? task->mnt_ns : nullptr, buf, cap, false);
 }
 
 bool mount(const char* mountpoint, Superblock* sb) {

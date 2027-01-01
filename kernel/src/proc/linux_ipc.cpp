@@ -161,16 +161,7 @@ bool group_contains(const sched::Process& process, u32 gid) {
 }
 
 bool ipc_allowed(const IpcNamespace& ns, const IpcMessageQueue& queue, const sched::Process& process, u32 need) {
-    if (proc::userns::capable(process, ns.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_IPC_OWNER)) {
-        return true;
-    }
-    u32 granted = queue.mode & 7;
-    if (process.euid == queue.uid) {
-        granted = (queue.mode >> 6) & 7;
-    } else if (group_contains(process, queue.gid)) {
-        granted = (queue.mode >> 3) & 7;
-    }
-    return (granted & need) == need;
+    return ipc_access_allowed(process, ns.user_ns, {queue.uid, queue.cuid, queue.gid, queue.cgid, queue.mode}, need);
 }
 
 bool queue_has_space(const IpcMessageQueue& queue, usize length) {
@@ -269,6 +260,26 @@ void fill_status(const IpcMessageQueue& queue, LinuxMsgQueueDs& status) {
 
 }  // namespace
 
+bool ipc_access_allowed(const sched::Process& process, const userns::UserNamespace* owner, IpcAccess access,
+                        u32 requested) {
+    constexpr u32 MINIOS_PROC_IPC_ACCESS_OWNER_SHIFT = 6;
+    constexpr u32 MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT = 3;
+    constexpr u32 MINIOS_PROC_IPC_ACCESS_CLASS_MASK = 7;
+    const auto need = (requested | (requested >> MINIOS_PROC_IPC_ACCESS_OWNER_SHIFT) |
+                       (requested >> MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT)) &
+                      MINIOS_PROC_IPC_ACCESS_CLASS_MASK;
+    auto granted = access.mode;
+    if (process.euid == access.uid || process.euid == access.cuid) {
+        granted >>= MINIOS_PROC_IPC_ACCESS_OWNER_SHIFT;
+    } else if (group_contains(process, access.gid) || group_contains(process, access.cgid)) {
+        granted >>= MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT;
+    }
+    if ((granted & need) == need) {
+        return true;
+    }
+    return userns::capable(process, owner, userns::MINIOS_PROC_USERNS_CAP_IPC_OWNER);
+}
+
 i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
@@ -281,11 +292,11 @@ i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
     sync::IrqLockGuard guard(ns->lock);
     if (key != 0) {
         if (auto* const existing = find_key_locked(*ns, key)) {
+            if (create && exclusive) {
+                return MINIOS_PROC_LINUX_IPC_EEXIST_CODE;
+            }
             if (!ipc_allowed(*ns, *existing, process, mode)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
-            }
-            if (exclusive) {
-                return MINIOS_PROC_LINUX_IPC_EEXIST_CODE;
             }
             return static_cast<i64>(existing->id);
         }

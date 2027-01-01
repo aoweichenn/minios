@@ -2,12 +2,30 @@
 
 #include <lib/types.hpp>
 
+namespace proc::userns {
+struct UserNamespace;
+}
+
 namespace sched {
 struct Task;
 struct Process;
 }  // namespace sched
 
 namespace proc::linux_abi::detail {
+
+struct IpcAccess {
+    u32 uid;
+    u32 cuid;
+    u32 gid;
+    u32 cgid;
+    u32 mode;
+};
+
+// The caller holds the IPC namespace lock and borrows the credentials
+// and namespace for this call. Fold requested mode classes into one
+// access mask. No allocation or blocking, bounded by the group list.
+[[nodiscard]] bool ipc_access_allowed(const sched::Process& process, const proc::userns::UserNamespace* owner,
+                                      IpcAccess access, u32 requested);
 
 [[nodiscard]] i64 ipc_msgget(sched::Task& task, i32 key, i32 flags);
 [[nodiscard]] i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 flags);

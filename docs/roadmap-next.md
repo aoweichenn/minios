@@ -36,7 +36,7 @@
 
 网络已接入 [IPv4 和 IPv6 单播转发](next-progress.md#ipv4-和-ipv6-单播转发)，默认关闭。转发包先查 FWD，再查 OUT，沿用现有下一跳和邻居队列。[IPv6 组播经隧道转发](next-progress.md#ipv6-组播经隧道转发)使用单独的开关和显式源组策略。两项均待统一验证。多网卡复制和动态组播路由仍待开发。
 
-进程权限已接入 [MDWE](next-progress.md#禁止映射新增执行权限)，待统一验证。
+进程权限已接入 [MDWE](next-progress.md#禁止映射新增执行权限)，并按 Linux 能力编号区分 [System V IPC 与网络管理权限](next-progress.md#system-v-ipc-权限与网络管理权限)，待统一验证。
 
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 

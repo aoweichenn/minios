@@ -72,7 +72,6 @@ constexpr u64 MINIOS_PROC_SOCKET_ERROR_OPTION = 4;
 constexpr u64 MINIOS_PROC_SOCKET_MARK_OPTION = 36;
 constexpr u64 MINIOS_PROC_SOCKET_UDP_OPTION_LEVEL = 17;
 constexpr u64 MINIOS_PROC_SOCKET_UDP_ENCAP_OPTION = 100;
-constexpr u64 MINIOS_PROC_SOCKET_CAP_NET_ADMIN = 1ULL << 12;
 constexpr u64 MINIOS_PROC_SOCKET_CONNECT_TICKS = 500;
 constexpr u64 MINIOS_PROC_SOCKET_TYPE_OPTION = 3;
 constexpr u64 MINIOS_PROC_SOCKET_LISTEN_OPTION = 30;
@@ -892,7 +891,7 @@ bool current_has_net_admin() {
     if (!task->process) {
         return false;
     }
-    return proc::userns::capable(*task->process, nullptr, MINIOS_PROC_SOCKET_CAP_NET_ADMIN);
+    return proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
 }
 
 i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {

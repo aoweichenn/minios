@@ -71,6 +71,12 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### System V IPC 查找与权限（待验证）
+
+`msgget`、`semget`、`shmget` 查找已有对象时合并请求模式中所有者、组和其他用户三组权限位。`IPC_CREAT | IPC_EXCL` 命中已有键返回 `EEXIST`；查找已有信号量集和共享内存段可分别传入零个信号量和零字节，新建仍要求非零。对象访问权限不足返回 `EACCES`，所属用户命名空间的 `CAP_IPC_OWNER`（15）可满足访问检查，`CAP_NET_ADMIN`（12）不授予此权限。
+
+`semop` 全部操作为等待零时检查读权限，包含修改操作时检查写权限，空数组返回 `EINVAL`。`IPC_SET` 和 `IPC_RMID` 保持所有者、创建者或 `CAP_SYS_ADMIN` 检查。
+
 ### IPv6 组播经隧道转发（待验证）
 
 MiniOS 允许以 `CAP_NET_ADMIN` 写 `/proc/sys/net/ipv6/conf/all/mc_forwarding`，默认 `0`。它与 `forwarding` 都为 `1` 时才转发组播。Linux 上的 `mc_forwarding` 通常由组播路由守护进程经内核接口控制，这里的直接写入是 MiniOS 扩展。`IPV6_MULTICAST_HOPS=0` 保留已开启的套接字本地回环，不发往网卡。

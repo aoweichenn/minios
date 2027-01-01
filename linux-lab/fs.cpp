@@ -19,6 +19,8 @@
 #include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -932,6 +934,8 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETGID = 1U << 6;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETUID = 1U << 7;
 constexpr uint32_t MINIOS_LAB_FS_CAP_NET_ADMIN = 1U << 12;
+constexpr uint32_t MINIOS_LAB_FS_CAP_IPC_OWNER = 1U << 15;
+constexpr auto MINIOS_LAB_FS_CAP_DATA_WORDS = 2;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SYS_PTRACE = 1U << 19;
 
 bool get_capabilities(LabCapData data[2]) {
@@ -23118,6 +23122,101 @@ int32_t ipc_namespace_grandchild(const char* expected_link, int32_t queue_id) {
     return 0;
 }
 
+constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_FAILURE = 52;
+constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_OWNER_READ = 0400;
+constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_OWNER_WRITE = 0200;
+constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_GROUP_READ = 0040;
+constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_OTHER_READ = 0004;
+constexpr key_t MINIOS_LAB_FS_IPC_PERMISSION_KEY = 0x49504332;
+
+// Only used in a fresh IPC namespace. Mode zero requires CAP_IPC_OWNER
+// even for IPC_STAT by the creator. IPC_RMID checks ownership separately.
+bool ipc_permission_checks() {
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (!get_capabilities(caps)) {
+        return false;
+    }
+    const auto msg = msgget(IPC_PRIVATE, IPC_CREAT);
+    const auto sem = semget(IPC_PRIVATE, 1, IPC_CREAT);
+    const auto shm = shmget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 1, IPC_CREAT | IPC_EXCL);
+    const auto read_only = IPC_CREAT | IPC_EXCL | MINIOS_LAB_FS_IPC_PERMISSION_OWNER_READ;
+    const auto queue = msgget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, read_only);
+    const auto set = semget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 1, read_only);
+    if (msg < 0 || sem < 0) {
+        return false;
+    }
+    if (shm < 0 || queue < 0) {
+        return false;
+    }
+    if (set < 0) {
+        return false;
+    }
+    msqid_ds queue_status{};
+    semid_ds sem_status{};
+    shmid_ds shm_status{};
+    if (!set_effective_capabilities(MINIOS_LAB_FS_CAP_NET_ADMIN)) {
+        return false;
+    }
+    if (msgctl(msg, IPC_STAT, &queue_status) != -1 || errno != EACCES) {
+        return false;
+    }
+    if (semctl(sem, 0, IPC_STAT, &sem_status) != -1 || errno != EACCES) {
+        return false;
+    }
+    if (shmctl(shm, IPC_STAT, &shm_status) != -1 || errno != EACCES) {
+        return false;
+    }
+    const auto read_modes = MINIOS_LAB_FS_IPC_PERMISSION_OWNER_READ | MINIOS_LAB_FS_IPC_PERMISSION_GROUP_READ |
+                            MINIOS_LAB_FS_IPC_PERMISSION_OTHER_READ;
+    if (msgget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, read_modes) != queue) {
+        return false;
+    }
+    if (semget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 0, read_modes) != set) {
+        return false;
+    }
+    if (shmget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 0, read_modes) != -1 || errno != EACCES) {
+        return false;
+    }
+    if (shmget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 1, read_only) != -1 || errno != EEXIST) {
+        return false;
+    }
+    if (msgget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, MINIOS_LAB_FS_IPC_PERMISSION_OWNER_WRITE) != -1 || errno != EACCES) {
+        return false;
+    }
+    sembuf wait_zero{0, 0, IPC_NOWAIT};
+    if (semop(set, &wait_zero, 1) != 0) {
+        return false;
+    }
+    if (semop(set, &wait_zero, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    sembuf increment{0, 1, IPC_NOWAIT};
+    if (semop(set, &increment, 1) != -1 || errno != EACCES) {
+        return false;
+    }
+    if (!set_effective_capabilities(MINIOS_LAB_FS_CAP_IPC_OWNER)) {
+        return false;
+    }
+    if (msgctl(msg, IPC_STAT, &queue_status) != 0 || semctl(sem, 0, IPC_STAT, &sem_status) != 0) {
+        return false;
+    }
+    if (shmctl(shm, IPC_STAT, &shm_status) != 0) {
+        return false;
+    }
+    if (shmget(MINIOS_LAB_FS_IPC_PERMISSION_KEY, 0, read_modes) != shm) {
+        return false;
+    }
+    if (!set_effective_capabilities(caps[0].effective)) {
+        return false;
+    }
+    const auto removed_msg = msgctl(msg, IPC_RMID, nullptr);
+    const auto removed_sem = semctl(sem, 0, IPC_RMID);
+    const auto removed_shm = shmctl(shm, IPC_RMID, nullptr);
+    const auto removed_queue = msgctl(queue, IPC_RMID, nullptr);
+    const auto removed_set = semctl(set, 0, IPC_RMID);
+    return !(removed_msg | removed_sem | removed_shm | removed_queue | removed_set);
+}
+
 int32_t ipc_namespace_child() {
     if (!directory_has_entry("/proc/self/ns", "ipc")) {
         return 1;
@@ -23151,6 +23250,9 @@ int32_t ipc_namespace_child() {
     }
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
         return 10;
+    }
+    if (!ipc_permission_checks()) {
+        return MINIOS_LAB_FS_IPC_PERMISSION_FAILURE;
     }
     char unshared_ns[64]{};
     if (!readlink_text("/proc/self/ns/ipc", unshared_ns, sizeof(unshared_ns))) {
@@ -23395,7 +23497,6 @@ constexpr char MINIOS_LAB_FS_FORWARD_MULTICAST_PATH[] = "/proc/sys/net/ipv6/conf
 constexpr char MINIOS_LAB_FS_FORWARD_DISABLED_TEXT[] = "0\n";
 constexpr char MINIOS_LAB_FS_FORWARD_ENABLED_TEXT[] = "1\n";
 constexpr char MINIOS_LAB_FS_FORWARD_INVALID_TEXT[] = "2\n";
-constexpr auto MINIOS_LAB_FS_FORWARD_CAP_WORDS = 2;
 constexpr auto MINIOS_LAB_FS_FORWARD_CREATE_ERROR = 32;
 constexpr auto MINIOS_LAB_FS_FORWARD_SWITCH_ERROR = 33;
 constexpr auto MINIOS_LAB_FS_FORWARD_RESTORE_ERROR = 34;
@@ -23417,7 +23518,7 @@ bool forwarding_matches(const char* path, const char* expected) {
 }
 
 bool forwarding_checks_writer() {
-    LabCapData caps[MINIOS_LAB_FS_FORWARD_CAP_WORDS]{};
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
     if (!get_capabilities(caps)) {
         return false;
     }

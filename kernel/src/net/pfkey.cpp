@@ -132,7 +132,6 @@ constexpr u8 MINIOS_NET_PFKEY_PROTOCOL_TCP = 6;
 constexpr u8 MINIOS_NET_PFKEY_PROTOCOL_UDP = 17;
 constexpr u8 MINIOS_NET_PFKEY_PROTOCOL_ANY = 255;
 constexpr u16 MINIOS_NET_PFKEY_PORT_ANY = 0;
-constexpr u64 MINIOS_NET_PFKEY_CAP_NET_ADMIN = 1ULL << 12;
 constexpr i64 MINIOS_NET_PFKEY_ERR_EPERM = -1;
 constexpr i64 MINIOS_NET_PFKEY_ERR_ENOENT = -2;
 constexpr i64 MINIOS_NET_PFKEY_ERR_ESRCH = -3;
@@ -445,7 +444,7 @@ bool current_has_net_admin() {
     if (!task->process) {
         return false;
     }
-    return proc::userns::capable(*task->process, nullptr, MINIOS_NET_PFKEY_CAP_NET_ADMIN);
+    return proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
 }
 
 bool enqueue_message(PfkeySocket& socket, const u8* data, usize length) {

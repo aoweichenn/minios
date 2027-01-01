@@ -12970,7 +12970,138 @@ bool oom_adjustment_checks() {
     _exit(child > 0 && waited_child_ok(child) ? 0 : 1);
 }
 
+constexpr char MINIOS_LAB_FS_MAPS_PATH[] = "/proc/self/maps";
+constexpr char MINIOS_LAB_FS_MAPS_THREAD_PATH[] = "/proc/thread-self/maps";
+constexpr auto MINIOS_LAB_FS_MAPS_WINDOW_BYTES = 16384U;
+constexpr auto MINIOS_LAB_FS_MAPS_PAGE_BYTES = 4096U;
+
+bool maps_large_listing() {
+    constexpr auto MINIOS_LAB_FS_MAPS_WINDOW_PAGES = 128U;
+    constexpr auto MINIOS_LAB_FS_MAPS_WINDOW_BASE = UINT64_C(0x31000000);
+    constexpr auto MINIOS_LAB_FS_MAPS_WINDOW_STRIDE = 2U;
+    constexpr auto MINIOS_LAB_FS_MAPS_FRAGMENT_BYTES = 113U;
+    constexpr auto MINIOS_LAB_FS_MAPS_WINDOW_LENGTH = MINIOS_LAB_FS_MAPS_PAGE_BYTES * MINIOS_LAB_FS_MAPS_WINDOW_PAGES;
+    constexpr char MINIOS_LAB_FS_MAPS_LAST_ROW[] = "3107f000-31080000 rw-p";
+    constexpr char MINIOS_LAB_FS_MAPS_STACK_LABEL[] = "[stack]";
+    auto* const area = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_MAPS_WINDOW_BASE), MINIOS_LAB_FS_MAPS_WINDOW_LENGTH,
+                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (area == MAP_FAILED) {
+        return false;
+    }
+    for (auto index = 0U; index < MINIOS_LAB_FS_MAPS_WINDOW_PAGES; index += MINIOS_LAB_FS_MAPS_WINDOW_STRIDE) {
+        auto* const page = static_cast<char*>(area) + index * MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+        if (mprotect(page, MINIOS_LAB_FS_MAPS_PAGE_BYTES, PROT_READ)) {
+            return false;
+        }
+    }
+    const auto fd = open(MINIOS_LAB_FS_MAPS_PATH, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    static char listing[MINIOS_LAB_FS_MAPS_WINDOW_BYTES];
+    const auto minios = running_minios();
+    decltype(sizeof(listing)) used = 0;
+    for (;;) {
+        if (sizeof(listing) - used <= MINIOS_LAB_FS_MAPS_FRAGMENT_BYTES) {
+            return false;
+        }
+        const auto got = read(fd, listing + used, MINIOS_LAB_FS_MAPS_FRAGMENT_BYTES);
+        if (got < 0) {
+            return false;
+        }
+        if (!got) {
+            break;
+        }
+        if (minios && !used) {
+            // Once a read has started, later reads drain that snapshot.
+            if (munmap(area, MINIOS_LAB_FS_MAPS_WINDOW_LENGTH)) {
+                return false;
+            }
+        }
+        used += static_cast<decltype(used)>(got);
+    }
+    listing[used] = 0;
+    if (used <= MINIOS_LAB_FS_MAPS_PAGE_BYTES || !strstr(listing, MINIOS_LAB_FS_MAPS_LAST_ROW)) {
+        return false;
+    }
+    if (!strstr(listing, MINIOS_LAB_FS_MAPS_STACK_LABEL) || lseek(fd, 0, SEEK_SET)) {
+        return false;
+    }
+    if (!minios && munmap(area, MINIOS_LAB_FS_MAPS_WINDOW_LENGTH)) {
+        return false;
+    }
+    const auto refreshed = read(fd, listing, sizeof(listing) - 1);
+    if (close(fd) || refreshed <= 0) {
+        return false;
+    }
+    listing[refreshed] = 0;
+    return !strstr(listing, MINIOS_LAB_FS_MAPS_LAST_ROW);
+}
+
+bool maps_file_listing() {
+    constexpr char MINIOS_LAB_FS_MAPS_FILE_PATH[] = "/tmp/abi/maps-file";
+    constexpr char MINIOS_LAB_FS_MAPS_FILE_PREFIX[] = "32000000-32001000 r--p 00001000 ";
+    constexpr char MINIOS_LAB_FS_MAPS_FILE_UNLINKED[] = "/tmp/abi/maps-file (deleted)";
+    constexpr auto MINIOS_LAB_FS_MAPS_FILE_BASE = UINT64_C(0x32000000);
+    constexpr auto MINIOS_LAB_FS_MAPS_FILE_MODE = 0600U;
+    const auto fd = open(MINIOS_LAB_FS_MAPS_FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, MINIOS_LAB_FS_MAPS_FILE_MODE);
+    const auto bytes = MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+    if (fd < 0 || ftruncate(fd, bytes + bytes)) {
+        return false;
+    }
+    auto* const mapped = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_MAPS_FILE_BASE), bytes, PROT_READ,
+                              MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, bytes);
+    if (close(fd) || mapped == MAP_FAILED) {
+        return false;
+    }
+    static char listing[MINIOS_LAB_FS_MAPS_WINDOW_BYTES];
+    decltype(sizeof(listing)) length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_MAPS_THREAD_PATH, listing, sizeof(listing), length) ||
+        !maps_line_contains(listing, MINIOS_LAB_FS_MAPS_FILE_PREFIX, MINIOS_LAB_FS_MAPS_FILE_PATH)) {
+        return false;
+    }
+    if (unlink(MINIOS_LAB_FS_MAPS_FILE_PATH) ||
+        !read_status_text(MINIOS_LAB_FS_MAPS_PATH, listing, sizeof(listing), length)) {
+        return false;
+    }
+    return !munmap(mapped, bytes) &&
+           maps_line_contains(listing, MINIOS_LAB_FS_MAPS_FILE_PREFIX, MINIOS_LAB_FS_MAPS_FILE_UNLINKED);
+}
+
+bool maps_read_policy() {
+    constexpr char MINIOS_LAB_FS_MAPS_PID_SUFFIX[] = "/maps";
+    constexpr auto MINIOS_LAB_FS_MAPS_PID_PATH_BYTES = 64U;
+    char path[MINIOS_LAB_FS_MAPS_PID_PATH_BYTES]{};
+    if (!format_pid_subpath(path, sizeof(path), static_cast<LabImageField>(getpid()), MINIOS_LAB_FS_MAPS_PID_SUFFIX)) {
+        return false;
+    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        if (!set_effective_capabilities(0)) {
+            _exit(1);
+        }
+        _exit(open(path, O_RDONLY) == -1 && errno == EACCES ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
+bool maps_listing_checks() {
+    const auto child = fork();
+    if (!child) {
+        const auto listing = maps_large_listing() && maps_file_listing();
+        _exit(listing && maps_read_policy() ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
 int32_t procinfo_memory_views() {
+    if (!maps_listing_checks()) {
+        constexpr auto MINIOS_LAB_FS_MAPS_LISTING_ERROR = 34;
+        return MINIOS_LAB_FS_MAPS_LISTING_ERROR;
+    }
     if (!oom_adjustment_checks()) {
         constexpr auto MINIOS_LAB_FS_OOM_ADJUSTMENT_FAILURE = 19;
         return MINIOS_LAB_FS_OOM_ADJUSTMENT_FAILURE;

@@ -3972,6 +3972,11 @@ i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags
     }
     request.file = file;
     request.offset = offset;
+    FullPath path;
+    if (path.data() &&
+        fs::get_dentry_path(file->dentry.get(), path.data(), abi::MINIOS_ABI_FILE_PATH_BYTES, file->mount.id)) {
+        request.path = path.get();
+    }
     sync::IrqLockGuard mutation(file->inode->mutation_lock);
     return mm::mm_mmap_hugetlb(*task.mm, request);
 }

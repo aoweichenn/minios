@@ -893,7 +893,7 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     right->shared_huge = left->shared_huge;
     right->anon_name_set = left->anon_name_set;
     memcpy(right->anon_name, left->anon_name, sizeof(right->anon_name));
-    if (left->flags & MINIOS_MM_VMA_FILE_MASK) {
+    if (left->flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_IMAGE_MASK)) {
         right->vm_pgoff = left->vm_pgoff + ((boundary - left->start) >> MINIOS_MM_PAGE_OFFSET_BITS);
     }
     left->end = boundary;
@@ -1059,7 +1059,7 @@ void unmap_cached_pages(fs::Inode* inode) {
     }
 }
 
-bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
+bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags, u64 image_page) {
     if (!mm) {
         return false;
     }
@@ -1074,6 +1074,7 @@ bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags) {
     }
     VmArea area{};
     area.flags = flags;
+    area.vm_pgoff = image_page;
     start = align_down_page(start);
     if (start < MINIOS_MM_USER_SPACE_START) {
         return false;
@@ -1436,7 +1437,8 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     area.vm_inode = MappedInode(file->inode);
     auto* const file_path = new char[abi::MINIOS_ABI_FILE_PATH_BYTES]();
     if (file_path) {
-        if (file->dentry && fs::get_dentry_path(file->dentry.get(), file_path, abi::MINIOS_ABI_FILE_PATH_BYTES)) {
+        if (file->dentry &&
+            fs::get_dentry_path(file->dentry.get(), file_path, abi::MINIOS_ABI_FILE_PATH_BYTES, file->mount.id)) {
             area.vm_inode.set_path(file_path);
         }
         delete[] file_path;
@@ -1519,6 +1521,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
             return MINIOS_MM_HUGETLB_MAP_INVALID;
         }
         area->vm_inode = MappedInode(inode);
+        area->vm_inode.set_path(request.path);
         area->vm_pgoff = request.offset >> MINIOS_MM_PAGE_OFFSET_BITS;
         area->flags = (area->flags & ~MINIOS_MM_VMA_ANON_MASK) | MINIOS_MM_VMA_FILE_MASK;
         area->shared_huge = *backing;

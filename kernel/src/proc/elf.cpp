@@ -235,7 +235,8 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
         layout.start_data = begin > layout.start_data ? begin : layout.start_data;
         layout.end_data = file_end > layout.end_data ? file_end : layout.end_data;
 
-        if (!mm::mm_add_vma(mm, seg_start, seg_end, vm_flags)) {
+        const auto image_page = source ? segment.p_offset / mm::MINIOS_MM_PAGE_SIZE_BYTES : 0;
+        if (!mm::mm_add_vma(mm, seg_start, seg_end, vm_flags, image_page)) {
             return res;
         }
 

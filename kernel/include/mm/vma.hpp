@@ -271,7 +271,9 @@ void mm_put(MmStruct* mm);
 // 分配反向映射和所需的页表，驻留页计数由调用方在成功后提交。
 [[nodiscard]] bool map_fresh_page_locked(MmStruct& space, vaddr_t va, paddr_t pa, u64 flags);
 
-bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags);
+// For copied ELF segments image_page is the file offset in base pages.
+// Insertion holds the mm lock, allocates a VMA and fails on overlap.
+bool mm_add_vma(MmStruct* mm, vaddr_t start, vaddr_t end, u32 flags, u64 image_page = 0);
 // 返回借用指针，解锁后不得使用。
 // 持有地址空间锁或独占地址空间。未建索引或删除、拆分后首次 O(n)，其余 O(log n)，不分配堆内存。
 VmArea* mm_find_vma(MmStruct* mm, vaddr_t va);
@@ -313,6 +315,7 @@ struct HugeMapRequest {
     bool shared = false;
     fs::File* file = nullptr;
     u64 offset = 0;
+    const char* path = nullptr;  // Borrowed only during mapping.
 };
 // Anonymous or hugetlbfs HugeTLB. Caller pins file and holds its inode's
 // mutation lock for named mappings. Serialized by the space lock. Scans the VMA

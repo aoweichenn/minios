@@ -1,6 +1,7 @@
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <fs/detail/nsfs.hpp>
+#include <fs/detail/proc_maps.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
@@ -714,54 +715,6 @@ usize render_status(char* tmp, usize capacity, ProcTarget& query) {
     return used;
 }
 
-usize render_maps(char* tmp, usize capacity, ProcTarget& query) {
-    usize used = 0;
-    auto append = [&](const char* format, const auto&... values) {
-        if (used >= capacity) {
-            return;
-        }
-        const auto written = lib::ksnprintf(tmp + used, capacity - used, format, values...);
-        used += written;
-        if (used >= capacity) {
-            used = capacity - 1;
-        }
-    };
-    const auto space = pin_address_space(query);
-    if (!space) {
-        return 0;
-    }
-    sync::IrqLockGuard guard(space->lock);
-    for (auto* node = space->vmas.next; node != &space->vmas; node = node->next) {
-        auto* const area = lib::container_of(node, &mm::VmArea::link);
-        char permissions[5] = {'-', '-', '-', '-', '\0'};
-        if (area->flags & mm::MINIOS_MM_VMA_READ_MASK) {
-            permissions[0] = 'r';
-        }
-        if (area->flags & mm::MINIOS_MM_VMA_WRITE_MASK) {
-            permissions[1] = 'w';
-        }
-        if (area->flags & mm::MINIOS_MM_VMA_EXEC_MASK) {
-            permissions[2] = 'x';
-        }
-        if (area->flags & mm::MINIOS_MM_VMA_SHARED_MASK) {
-            permissions[3] = 's';
-        } else {
-            permissions[3] = 'p';
-        }
-        const auto* const inode = area->vm_inode.get();
-        const auto inode_number = inode ? inode->ino : 0;
-        const auto offset = area->vm_pgoff * mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        if (area->anon_name_set) {
-            append("%lx-%lx %s %08lx 00:00 %lu [anon:%s]\n", static_cast<u64>(area->start), static_cast<u64>(area->end),
-                   permissions, offset, inode_number, area->anon_name);
-        } else {
-            append("%lx-%lx %s %08lx 00:00 %lu\n", static_cast<u64>(area->start), static_cast<u64>(area->end),
-                   permissions, offset, inode_number);
-        }
-    }
-    return used;
-}
-
 usize render_limits(char* tmp, usize capacity, ProcTarget& query) {
     u64 soft = 0;
     u64 hard = 0;
@@ -810,12 +763,12 @@ char task_state_char(sched::TaskState state) {
     }
 }
 
-FileError image_access(const sched::Task& task, bool environment) {
+FileError image_access(const sched::Task& task, bool check_credentials) {
     using enum FileError;
     if (!task.process || task.process->executing) {
         return MINIOS_FS_ERROR_AGAIN_CODE;
     }
-    if (environment) {
+    if (check_credentials) {
         const auto* const viewer = sched::current();
         if (!viewer || !proc::ptrace::ptrace_may_access(*viewer, task, false, true)) {
             return MINIOS_FS_ERROR_ACCESS_CODE;
@@ -824,18 +777,22 @@ FileError image_access(const sched::Task& task, bool environment) {
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
-usize render_image(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
-    const auto environment = kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+AddressSpace pin_image(ProcTarget& query, bool check_credentials) {
     mm::MmStruct* pinned = nullptr;
     query.visit_process([&](const sched::Task& task) {
-        query.error = static_cast<i64>(image_access(task, environment));
+        query.error = static_cast<i64>(image_access(task, check_credentials));
         if (!query.error) {
             sync::IrqLockGuard guard(task.state_lock);
             pinned = task.mm;
             mm::mm_get(pinned);
         }
     });
-    const AddressSpace space(pinned);
+    return AddressSpace(pinned);
+}
+
+usize render_image(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
+    const auto environment = kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+    const auto space = pin_image(query, environment);
     const auto source =
         environment ? mm::ImageText::MINIOS_MM_IMAGE_ENVIRONMENT : mm::ImageText::MINIOS_MM_IMAGE_COMMAND_LINE;
     return space ? mm::read_image_text(*space, source, tmp, capacity) : 0;
@@ -1193,9 +1150,6 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux)
         });
         return length;
     }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
-        return render_maps(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
-    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND) {
         return render_limits(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
     }
@@ -1418,6 +1372,11 @@ struct ProcView {
     lib::ScopedOwner<Snapshot> snapshot{nullptr};
 };
 
+struct MapsView {
+    PidOwner target{nullptr};
+    detail::MapSnapshot snapshot{};
+};
+
 struct CommView {
     PidOwner target{nullptr};
     char bytes[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
@@ -1438,7 +1397,9 @@ i64 proc_open(File* file) {
         }
         ProcTarget query{pid};
         const auto found = query.visit([&](sched::Task& task) {
-            if (proc_key_kind(file->inode) == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
+            const auto kind = proc_key_kind(file->inode);
+            if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND ||
+                kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
                 query.error = static_cast<i64>(image_access(task, true));
                 if (query.error) {
                     return;
@@ -1459,6 +1420,40 @@ i64 proc_open(File* file) {
     file->priv = view.release();
     return 0;
 }
+
+isize read_maps(File* file, void* buf, usize len) {
+    if (!len) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(file->inode->io_lock);
+    auto& view = *static_cast<MapsView*>(file->priv);
+    if (!file->offset || !view.snapshot.size()) {
+        view.snapshot.invalidate();
+        ProcTarget query{0, view.target.get()};
+        const auto space = pin_image(query, true);
+        if (query.error) {
+            return query.error;
+        }
+        if (!space) {
+            return query.found ? 0 : MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+        }
+        const auto error = view.snapshot.refresh(*space);
+        if (error) {
+            return error;
+        }
+    }
+    struct Text {
+        const char* bytes;
+        usize size;
+    };
+    return read_snapshot_locked(*file, Text{view.snapshot.bytes(), view.snapshot.size()}, buf, len);
+}
+
+const FileOps MINIOS_FS_PROCFS_MAPS_FILE_OPS = {
+    .read = read_maps,
+    .close = [](File* file) { delete static_cast<MapsView*>(file->priv); },
+    .open = proc_open<MapsView>,
+};
 
 isize proc_read(File* file, void* buf, usize len) {
     if (!file || !file->priv) {
@@ -2219,6 +2214,10 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
         ino->fops = &MINIOS_FS_PROCFS_OOM_FILE_OPS;
     } else if (auxv) {
         ino->fops = &MINIOS_FS_PROCFS_AUXV_FILE_OPS;
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
+        constexpr u32 MINIOS_FS_PROCFS_MAPS_MODE = 0444;
+        ino->mode = MINIOS_FS_PROCFS_MAPS_MODE;
+        ino->fops = &MINIOS_FS_PROCFS_MAPS_FILE_OPS;
     }
     if (restricted) {
         ino->mode = MINIOS_FS_PROCFS_OWNER_READ_MODE;

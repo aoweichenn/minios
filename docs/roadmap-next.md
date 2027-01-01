@@ -66,6 +66,8 @@
 
 [ELF 地址与实时参数](next-progress.md#elf-地址与实时参数)已接入 `stat` 的地址字段、`cmdline`、`environ` 和 `NT_PRPSINFO`，待统一验证。
 
+[完整映射列表](next-progress.md#完整映射列表)已支持 `maps` 按需扩容、文件身份、堆栈标记和按文件系统凭证授权，待统一验证。
+
 [单项调整进程地址边界](next-progress.md#单项调整进程地址边界)已支持 `PR_SET_MM` 的 11 个地址子操作，待统一验证。
 
 [可执行文件身份与替换](next-progress.md#可执行文件身份与替换)已接入 `PR_SET_MM_EXE_FILE`、文件映射检查和 `exe` 链接重新打开，待统一验证。

@@ -295,6 +295,8 @@ MiniOS 允许以 `CAP_NET_ADMIN` 写 `/proc/sys/net/ipv6/conf/all/mc_forwarding`
 
 ### 进程内存视图（待验证）
 
+`/proc/<pid>/maps` 与相应的线程文件在打开及刷新时按 `PTRACE_MODE_READ_FSCREDS` 检查权限，拒绝返回 `EACCES`。每行列出半开地址区间、读写执行权限、共享或私有标志、字节偏移、设备号和 inode。可显示文件路径、` (deleted)` 后缀、`[stack]`、`[heap]` 及 `[anon:<name>]`，路径中的换行编码为 `\012`。支持短读和从零偏移重新取样。
+
 `PR_SET_MM_MAP_SIZE` 将 32 位值 104 写入第三个参数指向的位置。`PR_SET_MM_MAP` 要求第四个参数恰为 104，按 RV64 `prctl_mm_map` 接收 11 个地址、辅助向量指针、32 位向量字节数和 32 位 `exe_fd`。向量长度为零时保留旧向量；非零时必须提供非空地址，最多 528 字节，未提供的尾部清零，最后一项固定为 `AT_NULL`。`exe_fd=UINT32_MAX` 保留原文件，其他值要求当前用户命名空间中的 `CAP_CHECKPOINT_RESTORE` 或 `CAP_SYS_ADMIN`。仅批量修改地址及向量无需 `CAP_SYS_RESOURCE`。
 
 `prctl(PR_SET_MM, PR_SET_MM_EXE_FILE, fd, 0, 0)` 需要初始用户命名空间的 `CAP_SYS_RESOURCE`。无效描述符返回 `EBADF`，非普通文件、禁止执行的挂载或缺少执行权限返回 `EACCES`，原程序仍有映射返回 `EBUSY`。`/proc/<pid>/exe` 按 `PTRACE_MODE_READ_FSCREDS` 授权。跟随文件支持的链接直接取得原 inode 与挂载身份，名字被删除后 `readlink` 附加 ` (deleted)`。

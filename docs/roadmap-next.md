@@ -68,6 +68,8 @@
 
 [单项调整进程地址边界](next-progress.md#单项调整进程地址边界)已支持 `PR_SET_MM` 的 11 个地址子操作，待统一验证。
 
+[可执行文件身份与替换](next-progress.md#可执行文件身份与替换)已接入 `PR_SET_MM_EXE_FILE`、文件映射检查和 `exe` 链接重新打开，待统一验证。
+
 [转储文件大小上限](next-progress.md#转储文件大小上限)已接入 `RLIMIT_CORE`、`%c` 占位符、按页裁剪和管道递归保护，待统一验证。
 
 [线程执行域与兼容标志](next-progress.md#线程执行域与兼容标志)已接入 `personality(2)`、procfs、`uname`、映射和权限变更，待统一验证。

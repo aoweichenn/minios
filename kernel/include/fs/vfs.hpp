@@ -153,6 +153,7 @@ struct Inode;
 struct Dentry;
 struct File;
 struct MountTable;
+struct LinkTarget;
 
 struct DirEntryInfo {
     char name[abi::MINIOS_ABI_FILE_NAME_BYTES];
@@ -231,8 +232,8 @@ struct InodeOps {
     isize (*readlink)(Inode* inode, char* out, usize capacity) = nullptr;
     // Optional magic link. Under the path read guard, return a text length
     // as for readlink, a negative errno, or zero with one owned regular
-    // inode in target. May allocate, must not sleep or access user memory.
-    isize (*resolve_link)(Inode& link, char* out, usize capacity, Inode*& target) = nullptr;
+    // inode and its mount in target. May allocate, must not sleep or access user memory.
+    isize (*resolve_link)(Inode& link, char* out, usize capacity, LinkTarget& target) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
     // Optional additional permission for a caller with a backend-specific
@@ -514,6 +515,11 @@ struct MountIdentity {
     u32 id = 0;
     u64 root_ino = UINT64_MAX;
     [[nodiscard]] constexpr u64 unique_id() const { return this->id ? MINIOS_FS_MOUNT_UNIQUE_BASE + this->id : 0; }
+};
+struct LinkTarget {
+    Inode* inode = nullptr;
+    MountIdentity mount{};
+    DentryRef path{};  // Optional original name for subsequent readlink.
 };
 
 // Layer 1: File (represents an open file description with independent offset &

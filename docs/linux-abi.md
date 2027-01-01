@@ -295,6 +295,8 @@ MiniOS 允许以 `CAP_NET_ADMIN` 写 `/proc/sys/net/ipv6/conf/all/mc_forwarding`
 
 ### 进程内存视图（待验证）
 
+`prctl(PR_SET_MM, PR_SET_MM_EXE_FILE, fd, 0, 0)` 需要初始用户命名空间的 `CAP_SYS_RESOURCE`。无效描述符返回 `EBADF`，非普通文件、禁止执行的挂载或缺少执行权限返回 `EACCES`，原程序仍有映射返回 `EBUSY`。`/proc/<pid>/exe` 按 `PTRACE_MODE_READ_FSCREDS` 授权。跟随文件支持的链接直接取得原 inode 与挂载身份，名字被删除后 `readlink` 附加 ` (deleted)`。
+
 `prctl(PR_SET_MM, field, address, 0, 0)` 的 `field` 取 1～11，依次为 `START_CODE`、`END_CODE`、`START_DATA`、`END_DATA`、`START_STACK`、`START_BRK`、`BRK`、`ARG_START`、`ARG_END`、`ENV_START`、`ENV_END`。要求初始用户命名空间的 `CAP_SYS_RESOURCE`，否则返回 `EPERM`。地址越界、区间反向、代码区间为空或保留参数非零返回 `EINVAL`。栈和参数环境地址处及其后均无 VMA 时返回 `EFAULT`。修改 `BRK` 直接改变 `brk(0)` 的返回值，不在本次调用中增删映射。
 
 `/proc/<pid>/stat` 第 26～28 字段为主程序代码起止地址及初始栈指针，第 45～51 字段为数据起止地址、初始堆地址、参数与环境起止地址。按 `PTRACE_MODE_READ_FSCREDS` 判断地址可见性；有地址空间但无权查看时，代码起止地址显示 1，其余地址显示 0。`environ` 模式为 `0400`，打开及重新生成快照时检查相同权限。`cmdline` 读取当前参数区；末字节被改为非零时按进程标题读到首个 NUL，最多延伸到紧邻的环境区末尾。

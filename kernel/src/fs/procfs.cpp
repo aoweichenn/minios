@@ -3261,7 +3261,7 @@ const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS = {
     .readdir = proc_pid_readdir,
 };
 
-isize proc_fd_link(Inode* inode, char* out, usize capacity, Inode** target) {
+isize proc_fd_link(Inode* inode, char* out, usize capacity, LinkTarget* target) {
     if (!inode || !out) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
@@ -3290,7 +3290,7 @@ isize proc_fd_link(Inode* inode, char* out, usize capacity, Inode** target) {
     if (namespace_from_file(*file)) {
         if (target) {
             inode_get_ref(file->inode);
-            *target = file->inode;
+            *target = {.inode = file->inode, .mount = {.id = MINIOS_FS_MOUNT_NSFS_ID}};
             return 0;
         }
         return static_cast<isize>(nsfs::readlink(*file->inode, out, capacity));
@@ -3331,7 +3331,7 @@ isize proc_fd_readlink(Inode* inode, char* out, usize capacity) {
     return proc_fd_link(inode, out, capacity, nullptr);
 }
 
-isize proc_fd_resolve(Inode& inode, char* out, usize capacity, Inode*& target) {
+isize proc_fd_resolve(Inode& inode, char* out, usize capacity, LinkTarget& target) {
     return proc_fd_link(&inode, out, capacity, &target);
 }
 
@@ -3365,6 +3365,73 @@ isize proc_self_link(bool thread, char* out, usize capacity) {
     return static_cast<isize>(copied);
 }
 
+isize proc_exe_link(Inode& inode, char* out, usize capacity, LinkTarget* target) {
+    using enum FileError;
+    const auto* const viewer = sched::current();
+    auto result = static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    mm::MmStruct* pinned = nullptr;
+    visit_visible_process(proc_key_pid(&inode), [&](sched::Task& task) {
+        if (task.process->executing) {
+            result = static_cast<isize>(MINIOS_FS_ERROR_AGAIN_CODE);
+            return;
+        }
+        if (!viewer || !proc::ptrace::ptrace_may_access(*viewer, task, false, true)) {
+            result = static_cast<isize>(MINIOS_FS_ERROR_ACCESS_CODE);
+            return;
+        }
+        {
+            sync::IrqLockGuard guard(task.state_lock);
+            pinned = task.mm;
+            mm::mm_get(pinned);
+        }
+        if (pinned) {
+            // Embedded lab images do not originate from an open file.
+            sync::IrqLockGuard metadata(task.group_leader().state_lock);
+            const auto length = strlen(task.process->exe_path);
+            const auto bytes = length < capacity ? length : capacity;
+            memcpy(out, task.process->exe_path, bytes);
+            result = static_cast<isize>(bytes);
+        }
+    });
+    const AddressSpace space(pinned);
+    if (!space) {
+        return result;
+    }
+    lib::ScopedOwner<File, file_put> file(nullptr);
+    {
+        sync::IrqLockGuard guard(space->lock);
+        file_get(space->executable.get());
+        file.reset(space->executable.get());
+    }
+    if (!file) {
+        return result;
+    }
+    if (target) {
+        inode_get_ref(file->inode);
+        *target = {.inode = file->inode, .mount = file->mount, .path = file->dentry};
+        return 0;
+    }
+    lib::ScopedOwner<Snapshot> path(new Snapshot());
+    if (!path) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    if (!file->dentry || !get_dentry_path(file->dentry.get(), path->bytes, sizeof(path->bytes), file->mount.id)) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    const auto length = strlen(path->bytes);
+    auto bytes = length < capacity ? length : capacity;
+    memcpy(out, path->bytes, bytes);
+    if (bytes < capacity && file->dentry->inode.load() != file->inode) {
+        constexpr char MINIOS_FS_PROCFS_EXE_DELETED_SUFFIX[] = " (deleted)";
+        constexpr auto MINIOS_FS_PROCFS_EXE_SUFFIX_BYTES = sizeof(MINIOS_FS_PROCFS_EXE_DELETED_SUFFIX) - 1;
+        const auto room = capacity - bytes;
+        const auto suffix = room < MINIOS_FS_PROCFS_EXE_SUFFIX_BYTES ? room : MINIOS_FS_PROCFS_EXE_SUFFIX_BYTES;
+        memcpy(out + bytes, MINIOS_FS_PROCFS_EXE_DELETED_SUFFIX, suffix);
+        bytes += suffix;
+    }
+    return static_cast<isize>(bytes);
+}
+
 isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     if (!inode || !out) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
@@ -3377,6 +3444,9 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     if (thread || kind == ProcEntryKind::MINIOS_FS_PROCFS_SELF_LINK_KIND) {
         return proc_self_link(thread, out, capacity);
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
+        return proc_exe_link(*inode, out, capacity, nullptr);
+    }
     auto result = static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
     visit_visible_process(proc_key_pid(inode), [&](sched::Task& task) {
         constexpr char MINIOS_FS_PROCFS_PID_ROOT_PATH[] = "/";
@@ -3384,8 +3454,6 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
         const char* target = MINIOS_FS_PROCFS_PID_ROOT_PATH;
         if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CWD_KIND) {
             target = task.process->fs->cwd;
-        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
-            target = task.process->exe_path;
         }
         if (!target[0]) {
             target = MINIOS_FS_PROCFS_PID_ROOT_PATH;
@@ -3398,8 +3466,16 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     return result;
 }
 
+isize proc_pid_link_resolve(Inode& inode, char* out, usize capacity, LinkTarget& target) {
+    if (proc_key_kind(&inode) == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
+        return proc_exe_link(inode, out, capacity, &target);
+    }
+    return proc_pid_link_readlink(&inode, out, capacity);
+}
+
 const InodeOps MINIOS_FS_PROCFS_PID_LINK_INODE_OPS = {
     .readlink = proc_pid_link_readlink,
+    .resolve_link = proc_pid_link_resolve,
 };
 
 LookupResult proc_fd_lookup(Inode* dir, const char* name, Inode* cached) {
@@ -3757,20 +3833,21 @@ constexpr NamespaceEntry MINIOS_FS_PROCFS_NAMESPACE_ENTRIES[] = {
 constexpr usize MINIOS_FS_PROCFS_NS_ENTRY_COUNT = sizeof(MINIOS_FS_PROCFS_NAMESPACE_ENTRIES) / sizeof(NamespaceEntry);
 constexpr u64 MINIOS_FS_PROCFS_NS_LINK_INO_BASE = 700;
 
-isize proc_ns_resolve(Inode& link, char*, usize, Inode*& target) {
+isize proc_ns_resolve(Inode& link, char*, usize, LinkTarget& target) {
     const auto kind = static_cast<NamespaceFileKind>(proc_key_aux(&link));
     i64 error = 0;
-    target = nsfs::resolve(proc_key_pid(&link), kind, error);
+    target.inode = nsfs::resolve(proc_key_pid(&link), kind, error);
+    target.mount.id = MINIOS_FS_MOUNT_NSFS_ID;
     return error;
 }
 
 isize proc_ns_readlink(Inode* link, char* out, usize capacity) {
-    Inode* resolved = nullptr;
+    LinkTarget resolved{};
     const auto error = proc_ns_resolve(*link, out, capacity, resolved);
     if (error) {
         return error;
     }
-    lib::ScopedOwner<Inode, inode_put_ref> target(resolved);
+    lib::ScopedOwner<Inode, inode_put_ref> target(resolved.inode);
     return static_cast<isize>(nsfs::readlink(*target, out, capacity));
 }
 

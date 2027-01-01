@@ -1,4 +1,5 @@
 #include <arch/address.hpp>
+#include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -172,7 +173,8 @@ bool install_sigreturn(mm::MmStruct& space) {
     return true;
 }
 
-LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vaddr_t load_bias, bool map_stack) {
+LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vaddr_t load_bias, bool map_stack,
+                       fs::File* source) {
     LoadResult res{};
     if (!mm || !elf_data) {
         return res;
@@ -209,7 +211,7 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
         }
         vaddr_t seg_start = align_down_page(load_bias + segment.p_vaddr);
         vaddr_t seg_end = align_up_page(load_bias + segment.p_vaddr + segment.p_memsz);
-        u32 vm_flags = 0;
+        u32 vm_flags = source ? mm::MINIOS_MM_VMA_IMAGE_MASK : 0;
         u64 pte_flags = mm::sv39::MINIOS_MM_PTE_USER_MASK;
         if (segment.p_flags & MINIOS_PROC_ELF_READ_MASK) {
             vm_flags |= mm::MINIOS_MM_VMA_READ_MASK;
@@ -255,6 +257,10 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
     layout.start_brk = max_end;
     layout.brk = max_end;
     mm->layout = layout;
+    if (source) {
+        fs::file_get(source);
+        mm->executable.reset(source);
+    }
     res.ok = true;
     res.entry_pc = load_bias + header.e_entry;
     res.aux_entry = res.entry_pc;

@@ -90,6 +90,7 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_MDWE = 66;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_MM = 35;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_AUXV = 12;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_EXE_FILE = 13;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PTRACER = 0x59616D61;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME = 0;
@@ -1426,6 +1427,37 @@ i64 set_image_address(sched::Task& task, u64 field, vaddr_t address) {
     return 0;
 }
 
+i64 check_image_file(const fs::File* file) {
+    if (!file || !file->inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto& inode = *file->inode;
+    if (inode.type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE || fs::mount_noexec(inode)) {
+        return MINIOS_PROC_LINUX_EACCES_CODE;
+    }
+    return fs::permission_allowed(inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK) ? 0 : MINIOS_PROC_LINUX_EACCES_CODE;
+}
+
+i64 set_image_file(sched::Task& task, u32 fd) {
+    if (!userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
+        return MINIOS_PROC_LINUX_EPERM_CODE;
+    }
+    auto file = detail::lookup(fd);
+    const auto error = check_image_file(file.get());
+    if (error) {
+        return error;
+    }
+    detail::FileRef old(nullptr);
+    auto& space = *task.mm;
+    sync::IrqLockGuard guard(space.lock);
+    if (space.executable_mapped_locked()) {
+        return MINIOS_PROC_LINUX_EBUSY_CODE;
+    }
+    old.reset(space.executable.release());
+    space.executable.reset(file.release());
+    return 0;
+}
+
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -1442,6 +1474,9 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         }
         if (arg2 == MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
             return auxv_control(task, true, arg3, arg4);
+        }
+        if (arg2 == MINIOS_PROC_LINUX_PRCTL_MM_EXE_FILE && task.mm) {
+            return set_image_file(task, static_cast<u32>(arg3));
         }
         return set_image_address(task, arg2, arg3);
     }

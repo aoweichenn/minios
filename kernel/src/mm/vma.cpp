@@ -352,6 +352,8 @@ MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement) {
         dst->mdwe_flags = src->inherited_mdwe_locked();
         dst->thp_disable_flags = src->thp_disable_flags;
         dst->layout = src->layout;
+        fs::file_get(src->executable.get());
+        dst->executable.reset(src->executable.get());
         dst->rss_pages = src->rss_pages;
         dst->mappings = src->mappings;
         // clone_user_cow splits every THP it visits, including on partial
@@ -1641,6 +1643,19 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
     vmscan::note_mprotect();
     arch::smp::tlb_shootdown_mask(mm->cpu_mask, start, end - start);
     return true;
+}
+
+bool MmStruct::executable_mapped_locked() const {
+    if (!this->executable) {
+        return false;
+    }
+    for (auto* link = this->vmas.next; link != &this->vmas; link = link->next) {
+        const auto* const area = area_of(link);
+        if ((area->flags & MINIOS_MM_VMA_IMAGE_MASK) || area->vm_inode.get() == this->executable->inode) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ImageLayout::valid() const {

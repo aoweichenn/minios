@@ -25,8 +25,10 @@ struct LoadResult {
 // 两遍扫描程序头，额外空间固定。映射成本随段占用的页数增长，不能在中断上下文调用。
 [[nodiscard]] LoadResult load(mm::MmStruct* mm, const u8* elf_data, usize elf_size);
 // 按给定 load_bias 装载 ET_EXEC/ET_DYN。map_stack 为假时由同一地址空间的另一个模块负责。
+// Pass a borrowed source only for the file-backed main image. On success
+// the new address space pins it and tracks the corresponding load segments.
 [[nodiscard]] LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vaddr_t load_bias,
-                                     bool map_stack);
+                                     bool map_stack, fs::File* source = nullptr);
 
 // Linux 静态程序使用一页只读可执行的信号返回代码，和用户栈之间仍保留保护页。
 constexpr vaddr_t MINIOS_PROC_ELF_SIGRETURN_PAGE =

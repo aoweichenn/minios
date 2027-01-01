@@ -260,6 +260,7 @@ bool prepare_stack(const mm::MmStruct& space, ExecArgs& args, vaddr_t& sp) {
 }
 
 struct FileBytes {
+    lib::ScopedOwner<fs::File, fs::file_put> source{nullptr};
     u8* data = nullptr;
     usize size = 0;
     ~FileBytes() { delete[] this->data; }
@@ -342,6 +343,7 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     }
     out.data = bytes;
     out.size = size;
+    out.source.reset(file.release());
     return 0;
 }
 
@@ -520,8 +522,8 @@ public:
                 if (!loader_image.ok) {
                     return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
                 }
-                const auto main_image =
-                    elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias, false);
+                const auto main_image = elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias,
+                                                         false, main_file.source.get());
                 if (!main_image.ok) {
                     return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
                 }
@@ -530,7 +532,8 @@ public:
                 this->image_.aux_entry = main_image.aux_entry;
                 this->image_.interp_base = loader_bias;
             } else {
-                this->image_ = elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias, true);
+                this->image_ = elf::load_binary(this->space_.get(), main_file.data, main_file.size, main_bias, true,
+                                                main_file.source.get());
                 if (!this->image_.ok) {
                     return MINIOS_PROC_EXEC_INVALID_IMAGE_ERROR;
                 }

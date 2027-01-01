@@ -27,6 +27,7 @@ struct HelperPath {
 };
 
 struct HelperImage {
+    lib::ScopedOwner<fs::File, fs::file_put> source{nullptr};
     u8* data = nullptr;
     usize size = 0;
 
@@ -68,6 +69,7 @@ struct HelperImage {
         }
         this->data = data;
         this->size = bytes;
+        this->source.reset(file.release());
         return true;
     }
 };
@@ -110,7 +112,7 @@ __attribute__((noinline)) bool load_helper(mm::MmStruct& space, const HelperImag
     }
     const auto main_bias = header.e_type == MINIOS_PROC_ELF_SHARED_TYPE ? elf::MINIOS_PROC_ELF_PIE_LOAD_BASE : 0;
     if (!dynamic) {
-        loaded = proc::elf::load_binary(&space, main.data, main.size, main_bias, true);
+        loaded = proc::elf::load_binary(&space, main.data, main.size, main_bias, true, main.source.get());
         return loaded.ok;
     }
     HelperImage loader;
@@ -128,7 +130,7 @@ __attribute__((noinline)) bool load_helper(mm::MmStruct& space, const HelperImag
     if (!loader_image.ok) {
         return false;
     }
-    const auto main_image = proc::elf::load_binary(&space, main.data, main.size, main_bias, false);
+    const auto main_image = proc::elf::load_binary(&space, main.data, main.size, main_bias, false, main.source.get());
     if (!main_image.ok) {
         return false;
     }

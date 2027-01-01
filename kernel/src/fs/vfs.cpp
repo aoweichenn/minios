@@ -2172,9 +2172,9 @@ struct MountPropagationPaths {
 };
 
 DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_negative, FileError& error,
-                            PathText& logical_path, MountIdentity* location = nullptr);
+                            PathText& logical_path, MountIdentity* location = nullptr, DentryRef* source = nullptr);
 DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error,
-                    MountIdentity* location = nullptr);
+                    MountIdentity* location = nullptr, DentryRef* source = nullptr);
 
 namespace {
 
@@ -6003,7 +6003,7 @@ DentryRef terminal_link(Inode* target, bool terminal, FileError& error) {
 }  // namespace
 
 DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_negative, FileError& error,
-                            PathText& logical_path, MountIdentity* location) {
+                            PathText& logical_path, MountIdentity* location, DentryRef* source) {
     using enum FileError;
     error = MINIOS_FS_ERROR_MISSING_CODE;
     if (!valid_path(path) || !g_root_dentry) {
@@ -6144,18 +6144,21 @@ DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_nega
                 delete[] owned;
                 return nullptr;
             }
-            Inode* direct = nullptr;
+            LinkTarget direct{};
             constexpr usize MINIOS_FS_VFS_LINK_TARGET_LIMIT = abi::MINIOS_ABI_FILE_PATH_BYTES - 1;
             const auto target_len =
                 node->iops->resolve_link
                     ? node->iops->resolve_link(*node, target, MINIOS_FS_VFS_LINK_TARGET_LIMIT, direct)
                     : node->iops->readlink(node, target, MINIOS_FS_VFS_LINK_TARGET_LIMIT);
-            if (direct) {
+            if (direct.inode) {
                 delete[] owned;
                 if (location) {
-                    *location = {.id = MINIOS_FS_MOUNT_NSFS_ID};
+                    *location = direct.mount;
                 }
-                return terminal_link(direct, last && !trailing, error);
+                if (source) {
+                    *source = direct.path;
+                }
+                return terminal_link(direct.inode, last && !trailing, error);
             }
             if (target_len <= 0 || static_cast<usize>(target_len) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
                 error = target_len < 0 ? static_cast<FileError>(target_len) : MINIOS_FS_ERROR_MISSING_CODE;
@@ -6222,10 +6225,10 @@ DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_nega
     }
 }
 
-DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error,
-                    MountIdentity* location) {
+DentryRef walk_path(const char* path, bool follow_final, bool allow_negative, FileError& error, MountIdentity* location,
+                    DentryRef* source) {
     PathText ignored;
-    return walk_path_tracked(path, follow_final, allow_negative, error, ignored, location);
+    return walk_path_tracked(path, follow_final, allow_negative, error, ignored, location, source);
 }
 
 DentryRef path_lookup(const char* path, bool allow_negative, FileError* failure, bool follow_final) {
@@ -6477,7 +6480,8 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         return nullptr;
     }
     MountIdentity mount{};
-    const auto d = walk_path(path, true, create, error, &mount);
+    DentryRef source;
+    const auto d = walk_path(path, true, create, error, &mount, &source);
     if (!d) {
         return nullptr;
     }
@@ -6514,7 +6518,9 @@ static File* open_file(const char* path, u32 flags, Inode* stage, FileError& err
         inode_touch_write(ino);
     }
     error = FileError::MINIOS_FS_ERROR_NONE_CODE;
-    f->dentry = d;
+    // The transient dentry fixed the inode even if the original name was
+    // unlinked or replaced. Keep that name for future path rendering only.
+    f->dentry = source ? source : d;
     f->mount = mount;
     f->inode = ino;
     sample_syncfs_error(*f);

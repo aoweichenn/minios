@@ -18,6 +18,7 @@ struct Cgroup;
 namespace fs {
 struct File;
 struct Inode;
+void file_put(File* file);
 }  // namespace fs
 
 namespace mm {
@@ -44,6 +45,7 @@ constexpr u32 MINIOS_MM_VMA_HUGETLB_MASK = 1U << 9;          // Explicit pages n
 constexpr u32 MINIOS_MM_VMA_SHMEM_MASK = 1U << 10;           // tmpfs page-cache mappings, including SysV shmem.
 constexpr u32 MINIOS_MM_VMA_STACK_MASK = 1U << 11;           // Initial ELF stack, preserved across splits.
 constexpr u32 MINIOS_MM_VMA_NOEXEC_MASK = 1U << 12;          // Mount permission ceiling.
+constexpr u32 MINIOS_MM_VMA_IMAGE_MASK = 1U << 13;           // Main ELF PT_LOAD copied from the executable file.
 constexpr u64 MINIOS_MM_MDWE_REFUSE_EXEC_GAIN = 1;
 constexpr u64 MINIOS_MM_MDWE_NO_INHERIT_MASK = 1U << 1;
 constexpr u64 MINIOS_MM_THP_POLICY_DISABLE = 1;
@@ -201,6 +203,12 @@ struct MmStruct {
     }
     // Guarded by lock after publication.
     ImageLayout layout{.start_brk = MINIOS_MM_USER_HEAP_BASE, .brk = MINIOS_MM_USER_HEAP_BASE};
+    // The executable identity is shared by CLONE_VM. Hold lock to pin or
+    // replace it; release the previous file outside the address space lock.
+    lib::ScopedOwner<fs::File, fs::file_put> executable{nullptr};
+    // Caller holds lock. O(VMAs), no allocation. A copied main ELF segment
+    // or any mapping of the current executable inode blocks replacement.
+    [[nodiscard]] bool executable_mapped_locked() const;
 
     // Bitmask of CPUs that have loaded this MmStruct's satp (Linux mm_cpumask)
     arch::CpuSet<> cpu_mask;

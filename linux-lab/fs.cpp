@@ -33979,6 +33979,8 @@ bool overlay_fsverity_signed_rejected(const char* file, const uint8_t* signature
 }
 
 constexpr uint32_t MINIOS_LAB_FS_PKEY_QUERY_COMMAND = 24;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_ENCRYPT_COMMAND = 25;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_ENCRYPT_MASK = 0x01;
 constexpr uint32_t MINIOS_LAB_FS_PKEY_VERIFY_COMMAND = 28;
 constexpr uint32_t MINIOS_LAB_FS_PKEY_VERIFY_MASK = 0x08;
 constexpr uint32_t MINIOS_LAB_FS_PKEY_QUERY_SPARES = 10;
@@ -34064,6 +34066,59 @@ bool pkey_bad_options(int32_t serial) {
     return syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, serial, 0, MINIOS_LAB_FS_PKEY_RSA_INFO, nullptr) ==
                -1 &&
            errno == EFAULT;
+}
+
+bool pkey_encrypt_case(int32_t rsa, const char* info, uint16_t plaintext_limit) {
+    const LabPkeyQuery expected{MINIOS_LAB_FS_PKEY_ENCRYPT_MASK,
+                                MINIOS_LAB_FS_PKEY_RSA_BITS,
+                                0,
+                                0,
+                                MINIOS_LAB_FS_PKEY_RSA_BYTES,
+                                plaintext_limit,
+                                {}};
+    LabPkeyQuery query{};
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, rsa, 0, info, &query) ||
+        memcmp(&query, &expected, sizeof(query))) {
+        return false;
+    }
+    uint8_t message[MINIOS_LAB_FS_PKEY_RSA_BYTES]{};
+    uint8_t first[MINIOS_LAB_FS_PKEY_RSA_BYTES]{};
+    uint8_t second[MINIOS_LAB_FS_PKEY_RSA_BYTES]{};
+    LabPkeyParams params{rsa, plaintext_limit, sizeof(first), {}};
+    const auto encrypt = [&](uint8_t* result) {
+        return syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_ENCRYPT_COMMAND, &params, info, message, result);
+    };
+    if (encrypt(first) != query.encrypted_bytes || encrypt(second) != query.encrypted_bytes) {
+        return false;
+    }
+    if (!memcmp(first, second, sizeof(first))) {
+        return false;
+    }
+    if (encrypt(nullptr) != -1 || errno != EFAULT) {
+        return false;
+    }
+    ++params.data_bytes;
+    if (encrypt(second) != -1 || errno != EINVAL) {
+        return false;
+    }
+    params.data_bytes = 0;
+    --params.second_bytes;
+    if (encrypt(second) != -1 || errno != EINVAL) {
+        return false;
+    }
+    ++params.second_bytes;
+    return encrypt(second) == query.encrypted_bytes;
+}
+
+bool pkey_encrypt_checks(int32_t rsa) {
+    constexpr char MINIOS_LAB_FS_PKEY_ENCRYPT_PKCS1_INFO[] = "enc=pkcs1";
+    constexpr char MINIOS_LAB_FS_PKEY_ENCRYPT_OAEP_INFO[] = "enc=oaep hash=sha256";
+    constexpr uint16_t MINIOS_LAB_FS_PKEY_PKCS1_DATA_LIMIT = 245;
+    constexpr uint16_t MINIOS_LAB_FS_PKEY_OAEP_DATA_LIMIT = 190;
+    if (!pkey_encrypt_case(rsa, MINIOS_LAB_FS_PKEY_ENCRYPT_PKCS1_INFO, MINIOS_LAB_FS_PKEY_PKCS1_DATA_LIMIT)) {
+        return false;
+    }
+    return pkey_encrypt_case(rsa, MINIOS_LAB_FS_PKEY_ENCRYPT_OAEP_INFO, MINIOS_LAB_FS_PKEY_OAEP_DATA_LIMIT);
 }
 
 bool pkey_abi_checks(int32_t rsa, int32_t ec, int32_t ed) {
@@ -36401,6 +36456,11 @@ int32_t run_overlay_fsverity_checks() {
         constexpr int32_t MINIOS_LAB_FS_PKEY_ABI_ERROR = 160;
         close(signed_fd);
         return MINIOS_LAB_FS_PKEY_ABI_ERROR;
+    }
+    if (!pkey_encrypt_checks(static_cast<int32_t>(cert_serial))) {
+        constexpr int32_t MINIOS_LAB_FS_PKEY_ENCRYPT_ERROR = 161;
+        close(signed_fd);
+        return MINIOS_LAB_FS_PKEY_ENCRYPT_ERROR;
     }
     const auto ec_p256_compressed_serial = syscall(SYS_add_key, "asymmetric", "minios-fsverity-ecdsa-p256-compressed",
                                                    MINIOS_LAB_FS_OVL_ADV_FSVERITY_EC_P256_COMPRESSED_CERT,

@@ -12,6 +12,7 @@ namespace proc::linux_abi {
 
 namespace detail {
 constexpr u64 MINIOS_PROC_KEYCTL_PKEY_QUERY = 24;
+constexpr u64 MINIOS_PROC_KEYCTL_PKEY_ENCRYPT = 25;
 constexpr u64 MINIOS_PROC_KEYCTL_PKEY_VERIFY = 28;
 
 // RV64 keyctl public key operations. Caller is the current task. Uses a

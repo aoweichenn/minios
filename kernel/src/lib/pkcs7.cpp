@@ -2274,6 +2274,8 @@ bool montgomery_power(const u32* modulus, usize limbs, u32 n0inv, const u32* bas
         }
     }
     montgomery_multiply(out, acc, MINIOS_LIB_PKCS7_RSA_MONTGOMERY_ONE, modulus, limbs, n0inv);
+    erase_bytes(base_mont, sizeof(base_mont));
+    erase_bytes(acc, sizeof(acc));
     return true;
 }
 
@@ -2384,11 +2386,15 @@ bool mgf1_chunk(const u8* seed, usize seed_length, HashAlgorithm algorithm, u32 
     hash_update(algorithm, sha256, sha512, counter_bytes, sizeof(counter_bytes));
     HashValue value{};
     hash_final(algorithm, sha256, sha512, value);
+    erase_bytes(&sha256, sizeof(sha256));
+    erase_bytes(&sha512, sizeof(sha512));
     if (value.size > MINIOS_LIB_PKCS7_MAX_HASH_BYTES) {
+        erase_bytes(&value, sizeof(value));
         return false;
     }
     memcpy(out, value.bytes, value.size);
     out_length = value.size;
+    erase_bytes(&value, sizeof(value));
     return true;
 }
 
@@ -4340,14 +4346,16 @@ __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certif
 }  // namespace
 
 namespace {
-bool rsa_signature_limits(const X509Info& key, SignatureProfile profile, SignatureLimits& out) {
-    using enum SignatureEncoding;
-    if (profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PKCS1 && profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PSS) {
-        return false;
-    }
-    if (profile.digest_bytes != MINIOS_LIB_HASH_SHA256_BYTES && profile.digest_bytes != MINIOS_LIB_HASH_SHA512_BYTES) {
-        return false;
-    }
+constexpr usize MINIOS_LIB_PKCS7_RSA_ENCRYPT_MIN_BITS = 2048;
+constexpr usize MINIOS_LIB_PKCS7_RSA_PKCS1_HEADER_BYTES = 2;
+constexpr usize MINIOS_LIB_PKCS7_RSA_PKCS1_OVERHEAD_BYTES =
+    MINIOS_LIB_PKCS7_RSA_PKCS1_HEADER_BYTES + MINIOS_LIB_PKCS7_RSA_EM_MIN_PADDING + 1;
+constexpr usize MINIOS_LIB_PKCS7_RSA_OAEP_OVERHEAD_BYTES =
+    1 + MINIOS_LIB_HASH_SHA256_BYTES + MINIOS_LIB_HASH_SHA256_BYTES + 1;
+static_assert(MINIOS_LIB_PKCS7_RSA_MAX_BITS == MINIOS_LIB_PKCS7_SIGNATURE_LIMIT * __CHAR_BIT__);
+
+bool rsa_limits(const X509Info& key, PublicKeyProfile profile, PublicKeyLimits& out) {
+    using enum PublicKeyEncoding;
     u32 modulus[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
     usize limbs = 0;
     usize bytes = 0;
@@ -4362,6 +4370,24 @@ bool rsa_signature_limits(const X509Info& key, SignatureProfile profile, Signatu
     if (bits < MINIOS_LIB_PKCS7_RSA_MIN_BITS || !(modulus[0] & 1)) {
         return false;
     }
+    const auto pkcs1_encrypt = profile.encoding == MINIOS_LIB_PKCS7_ENCODING_PKCS1 && !profile.digest_bytes;
+    const auto oaep_encrypt =
+        profile.encoding == MINIOS_LIB_PKCS7_ENCODING_OAEP && profile.digest_bytes == MINIOS_LIB_HASH_SHA256_BYTES;
+    if (pkcs1_encrypt || oaep_encrypt) {
+        if (bits < MINIOS_LIB_PKCS7_RSA_ENCRYPT_MIN_BITS) {
+            return false;
+        }
+        const auto overhead =
+            oaep_encrypt ? MINIOS_LIB_PKCS7_RSA_OAEP_OVERHEAD_BYTES : MINIOS_LIB_PKCS7_RSA_PKCS1_OVERHEAD_BYTES;
+        out = {static_cast<u32>(bits), 0, 0, static_cast<u16>(bytes), static_cast<u16>(bytes - overhead)};
+        return true;
+    }
+    if (profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PKCS1 && profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PSS) {
+        return false;
+    }
+    if (profile.digest_bytes != MINIOS_LIB_HASH_SHA256_BYTES && profile.digest_bytes != MINIOS_LIB_HASH_SHA512_BYTES) {
+        return false;
+    }
     if (profile.encoding == MINIOS_LIB_PKCS7_ENCODING_PSS) {
         constexpr usize MINIOS_LIB_PKCS7_PSS_FIXED_BYTES = 2;
         const auto encoded = (bits - 1 + __CHAR_BIT__ - 1) / __CHAR_BIT__;
@@ -4373,7 +4399,7 @@ bool rsa_signature_limits(const X509Info& key, SignatureProfile profile, Signatu
     return true;
 }
 
-bool certificate_limits(Pkcs7Certificate certificate, SignatureProfile profile, X509Info& key, SignatureLimits& out) {
+bool certificate_limits(Pkcs7Certificate certificate, PublicKeyProfile profile, X509Info& key, PublicKeyLimits& out) {
     if (!certificate.der || !certificate.size) {
         return false;
     }
@@ -4381,10 +4407,10 @@ bool certificate_limits(Pkcs7Certificate certificate, SignatureProfile profile, 
         return false;
     }
     if (key.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
-        return rsa_signature_limits(key, profile, out);
+        return rsa_limits(key, profile, out);
     }
     if (key.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519) {
-        if (profile.encoding != SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW || profile.digest_bytes) {
+        if (profile.encoding != PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW || profile.digest_bytes) {
             return false;
         }
         out = {MINIOS_LIB_PKCS7_ED25519_KEY_BYTES * __CHAR_BIT__, MINIOS_LIB_PKCS7_MESSAGE_LIMIT,
@@ -4392,7 +4418,7 @@ bool certificate_limits(Pkcs7Certificate certificate, SignatureProfile profile, 
         return true;
     }
     const auto* const curve = ec_curve_for_key(key.kind);
-    if (!curve || profile.encoding != SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
+    if (!curve || profile.encoding != PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
         return false;
     }
     const auto sha2 =
@@ -4414,25 +4440,25 @@ bool certificate_limits(Pkcs7Certificate certificate, SignatureProfile profile, 
 }
 }  // namespace
 
-bool signature_limits(Pkcs7Certificate certificate, SignatureProfile profile, SignatureLimits& out) {
+bool public_key_limits(Pkcs7Certificate certificate, PublicKeyProfile profile, PublicKeyLimits& out) {
     X509Info key{};
     return certificate_limits(certificate, profile, key, out);
 }
 
-bool verify_signature(Pkcs7Certificate certificate, SignatureProfile profile, const u8* data, usize length,
+bool verify_signature(Pkcs7Certificate certificate, PublicKeyProfile profile, const u8* data, usize length,
                       const u8* signature, usize signature_bytes) {
     if (!data || !signature) {
         return false;
     }
     X509Info key{};
-    SignatureLimits limits{};
-    if (!certificate_limits(certificate, profile, key, limits)) {
+    PublicKeyLimits limits{};
+    if (!certificate_limits(certificate, profile, key, limits) || !limits.signature_bytes) {
         return false;
     }
     if (length > limits.data_bytes || signature_bytes > limits.signature_bytes) {
         return false;
     }
-    if (profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW) {
+    if (profile.encoding == PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW) {
         return ed25519_verify(key, data, length, signature, signature_bytes) ==
                Ed25519VerifyResult::MINIOS_LIB_PKCS7_ED25519_OK;
     }
@@ -4442,7 +4468,7 @@ bool verify_signature(Pkcs7Certificate certificate, SignatureProfile profile, co
     }
     memcpy(digest.bytes, data, length);
     digest.size = length;
-    if (profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
+    if (profile.encoding == PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
         return ecdsa_verify(key, signature, signature_bytes, digest) == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_OK;
     }
     if (signature_bytes != limits.signature_bytes) {
@@ -4451,10 +4477,139 @@ bool verify_signature(Pkcs7Certificate certificate, SignatureProfile profile, co
     const auto algorithm = length == MINIOS_LIB_HASH_SHA256_BYTES ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256
                                                                   : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
     const auto result =
-        profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_PKCS1
+        profile.encoding == PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_PKCS1
             ? rsa_verify_pkcs1_v15(key, signature, signature_bytes, digest, algorithm)
             : rsa_verify_pss(key, signature, signature_bytes, digest, algorithm, static_cast<u32>(length));
     return result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK;
+}
+
+namespace {
+// RFC 8017 §7.1.1. The two MGF1 applications use disjoint source and
+// destination ranges in the encoded message.
+bool oaep_mask(u8* target, usize bytes, const u8* seed, usize seed_bytes) {
+    u32 counter = 0;
+    while (bytes) {
+        u8 mask[MINIOS_LIB_PKCS7_MAX_HASH_BYTES]{};
+        usize count = 0;
+        if (!mgf1_chunk(seed, seed_bytes, HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256, counter, mask, count) ||
+            !count) {
+            return false;
+        }
+        const auto chunk = count < bytes ? count : bytes;
+        for (usize i = 0; i < chunk; ++i) {
+            target[i] ^= mask[i];
+        }
+        erase_bytes(mask, sizeof(mask));
+        target += chunk;
+        bytes -= chunk;
+        ++counter;
+    }
+    return true;
+}
+
+bool pad_oaep(u8* block, usize bytes, const u8* data, usize length, EncryptionRandom random) {
+    auto* const seed = block + 1;
+    auto* const db = seed + MINIOS_LIB_HASH_SHA256_BYTES;
+    const auto db_bytes = bytes - 1 - MINIOS_LIB_HASH_SHA256_BYTES;
+    if (!random(seed, MINIOS_LIB_HASH_SHA256_BYTES)) {
+        return false;
+    }
+    const auto label = hash_data(HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256, nullptr, 0);
+    memcpy(db, label.bytes, label.size);
+    db[db_bytes - length - 1] = 1;
+    if (length) {
+        memcpy(db + db_bytes - length, data, length);
+    }
+    if (!oaep_mask(db, db_bytes, seed, MINIOS_LIB_HASH_SHA256_BYTES)) {
+        return false;
+    }
+    return oaep_mask(seed, MINIOS_LIB_HASH_SHA256_BYTES, db, db_bytes);
+}
+
+// RFC 8017 §7.2.1. Reject zero octets instead of biasing the padding.
+// Bound the number of draws even if the random provider is defective.
+bool pad_pkcs1(u8* block, usize bytes, const u8* data, usize length, EncryptionRandom random) {
+    constexpr u8 MINIOS_LIB_PKCS7_RSA_ENCRYPT_BLOCK_TYPE = 2;
+    constexpr usize MINIOS_LIB_PKCS7_RSA_PADDING_BATCH_BYTES = 64;
+    constexpr usize MINIOS_LIB_PKCS7_RSA_PADDING_BATCH_LIMIT = 16;
+    block[1] = MINIOS_LIB_PKCS7_RSA_ENCRYPT_BLOCK_TYPE;
+    const auto end = bytes - length - 1;
+    auto offset = MINIOS_LIB_PKCS7_RSA_PKCS1_HEADER_BYTES;
+    for (usize batch = 0; batch < MINIOS_LIB_PKCS7_RSA_PADDING_BATCH_LIMIT && offset < end; ++batch) {
+        u8 sample[MINIOS_LIB_PKCS7_RSA_PADDING_BATCH_BYTES]{};
+        if (!random(sample, sizeof(sample))) {
+            erase_bytes(sample, sizeof(sample));
+            return false;
+        }
+        for (const auto byte : sample) {
+            if (byte && offset < end) {
+                block[offset] = byte;
+                ++offset;
+            }
+        }
+        erase_bytes(sample, sizeof(sample));
+    }
+    if (offset != end) {
+        return false;
+    }
+    if (length) {
+        memcpy(block + end + 1, data, length);
+    }
+    return true;
+}
+
+bool encrypt_block(const X509Info& key, const u8* block, usize bytes, u8* ciphertext) {
+    u32 modulus[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    usize limbs = 0;
+    usize significant = 0;
+    u64 exponent = 0;
+    if (!load_limbs(key.modulus, key.modulus_length, modulus, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, limbs, significant) ||
+        !load_exponent(key.exponent, key.exponent_length, exponent)) {
+        return false;
+    }
+    // Both encodings start with zero, so the representative is smaller
+    // than a modulus with this many significant octets.
+    if (bytes != significant || block[0]) {
+        return false;
+    }
+    u32 value[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    usize used = 0;
+    const auto loaded = load_limbs(block, bytes, value, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, used, significant);
+    const auto ok = loaded && montgomery_power(modulus, limbs, compute_n0inv(modulus[0]), value, exponent, value);
+    if (ok) {
+        const auto total = limbs * sizeof(u32);
+        for (usize i = 0; i < bytes; ++i) {
+            ciphertext[i] = rsa_recovered_byte(value, limbs, total, total - bytes + i);
+        }
+    }
+    erase_bytes(value, sizeof(value));
+    return ok;
+}
+}  // namespace
+
+bool rsa_encrypt(Pkcs7Certificate certificate, PublicKeyProfile profile, const u8* data, usize length, u8* ciphertext,
+                 usize capacity, EncryptionRandom random) {
+    if (!random || !ciphertext) {
+        return false;
+    }
+    if (length && !data) {
+        return false;
+    }
+    X509Info key{};
+    PublicKeyLimits limits{};
+    if (!certificate_limits(certificate, profile, key, limits) || !limits.encrypted_bytes) {
+        return false;
+    }
+    if (length > limits.plaintext_bytes || capacity < limits.encrypted_bytes) {
+        return false;
+    }
+    u8 block[MINIOS_LIB_PKCS7_SIGNATURE_LIMIT]{};
+    const auto padded = profile.encoding == PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_OAEP
+                            ? pad_oaep(block, limits.encrypted_bytes, data, length, random)
+                            : pad_pkcs1(block, limits.encrypted_bytes, data, length, random);
+    const auto ok = padded && encrypt_block(key, block, limits.encrypted_bytes, ciphertext);
+    erase_bytes(block, sizeof(block));
+    return ok;
 }
 
 bool pkcs7_validate_certificate(const u8* der, usize size) {

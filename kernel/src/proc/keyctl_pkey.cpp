@@ -1,3 +1,4 @@
+#include <drivers/random.hpp>
 #include <fs/keyring.hpp>
 #include <lib/hash.hpp>
 #include <lib/owner.hpp>
@@ -15,6 +16,8 @@ constexpr usize MINIOS_PROC_PKEY_QUERY_RESERVED_WORDS = 10;
 constexpr usize MINIOS_PROC_PKEY_PARAMS_BYTES = 40;
 constexpr usize MINIOS_PROC_PKEY_QUERY_BYTES = 56;
 constexpr u32 MINIOS_PROC_PKEY_VERIFY_MASK = 0x08;
+constexpr u32 MINIOS_PROC_PKEY_ENCRYPT_MASK = 0x01;
+constexpr i64 MINIOS_PROC_PKEY_IO_ERROR = -5;
 constexpr i64 MINIOS_PROC_PKEY_UNSUPPORTED_ERROR = -95;
 constexpr i64 MINIOS_PROC_PKEY_REJECTED_ERROR = -129;
 constexpr char MINIOS_PROC_PKEY_OPTION_SEPARATOR = ' ';
@@ -43,18 +46,20 @@ static_assert(sizeof(Query) == MINIOS_PROC_PKEY_QUERY_BYTES);
 struct Workspace {
     u8 certificate[fs::MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES];
     u8 data[lib::MINIOS_LIB_PKCS7_MESSAGE_LIMIT];
-    u8 signature[lib::MINIOS_LIB_PKCS7_SIGNATURE_LIMIT];
+    u8 second[lib::MINIOS_LIB_PKCS7_SIGNATURE_LIMIT];
+    ~Workspace() { lib::erase_bytes(this->data, sizeof(this->data)); }
 };
 
 struct EncodingName {
     const char* option;
-    lib::SignatureEncoding value;
+    lib::PublicKeyEncoding value;
 };
 constexpr EncodingName MINIOS_PROC_PKEY_ENCODING_NAMES[] = {
-    {"enc=pkcs1", lib::SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_PKCS1},
-    {"enc=pss", lib::SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_PSS},
-    {"enc=x962", lib::SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_X962},
-    {"enc=raw", lib::SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW},
+    {"enc=pkcs1", lib::PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_PKCS1},
+    {"enc=oaep", lib::PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_OAEP},
+    {"enc=pss", lib::PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_PSS},
+    {"enc=x962", lib::PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_X962},
+    {"enc=raw", lib::PublicKeyEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW},
 };
 struct DigestName {
     const char* option;
@@ -70,7 +75,7 @@ bool separator(char value) {
     return value == MINIOS_PROC_PKEY_OPTION_SEPARATOR || value == MINIOS_PROC_PKEY_OPTION_TAB;
 }
 
-bool parse_encoding(const char* token, lib::SignatureProfile& profile) {
+bool parse_encoding(const char* token, lib::PublicKeyProfile& profile) {
     for (const auto& entry : MINIOS_PROC_PKEY_ENCODING_NAMES) {
         if (!strcmp(token, entry.option)) {
             profile.encoding = entry.value;
@@ -80,7 +85,7 @@ bool parse_encoding(const char* token, lib::SignatureProfile& profile) {
     return false;
 }
 
-bool parse_hash(const char* token, lib::SignatureProfile& profile) {
+bool parse_hash(const char* token, lib::PublicKeyProfile& profile) {
     for (const auto& entry : MINIOS_PROC_PKEY_DIGEST_NAMES) {
         if (!strcmp(token, entry.option)) {
             profile.digest_bytes = entry.bytes;
@@ -90,7 +95,7 @@ bool parse_hash(const char* token, lib::SignatureProfile& profile) {
     return false;
 }
 
-i64 parse_profile(vaddr_t address, lib::SignatureProfile& profile) {
+i64 parse_profile(vaddr_t address, lib::PublicKeyProfile& profile) {
     char text[MINIOS_PROC_PKEY_INFO_BYTES]{};
     const auto error = copy_key_cstring(address, text, sizeof(text));
     if (error) {
@@ -135,8 +140,32 @@ i64 parse_profile(vaddr_t address, lib::SignatureProfile& profile) {
     return 0;
 }
 
-i64 verify(Workspace& work, lib::Pkcs7Certificate certificate, lib::SignatureProfile profile,
-           const lib::SignatureLimits& limits, const Parameters& params, vaddr_t data, vaddr_t signature) {
+i64 encrypt(Workspace& work, lib::Pkcs7Certificate certificate, lib::PublicKeyProfile profile,
+            const lib::PublicKeyLimits& limits, const Parameters& params, vaddr_t data, vaddr_t output) {
+    if (!limits.encrypted_bytes) {
+        return MINIOS_PROC_PKEY_UNSUPPORTED_ERROR;
+    }
+    if (params.data_bytes > limits.plaintext_bytes || params.second_bytes < limits.encrypted_bytes) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (params.data_bytes && !syscall::copy_from_user(work.data, data, params.data_bytes)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!lib::rsa_encrypt(certificate, profile, work.data, params.data_bytes, work.second, sizeof(work.second),
+                          drivers::random::fill)) {
+        return MINIOS_PROC_PKEY_IO_ERROR;
+    }
+    if (!syscall::copy_to_user(output, work.second, limits.encrypted_bytes)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    return limits.encrypted_bytes;
+}
+
+i64 verify(Workspace& work, lib::Pkcs7Certificate certificate, lib::PublicKeyProfile profile,
+           const lib::PublicKeyLimits& limits, const Parameters& params, vaddr_t data, vaddr_t signature) {
+    if (!limits.signature_bytes) {
+        return MINIOS_PROC_PKEY_UNSUPPORTED_ERROR;
+    }
     if (params.data_bytes > limits.data_bytes || params.second_bytes > limits.signature_bytes) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -149,11 +178,11 @@ i64 verify(Workspace& work, lib::Pkcs7Certificate certificate, lib::SignaturePro
     if (params.data_bytes && !syscall::copy_from_user(work.data, data, params.data_bytes)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (!syscall::copy_from_user(work.signature, signature, params.second_bytes)) {
+    if (!syscall::copy_from_user(work.second, signature, params.second_bytes)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     const auto valid =
-        lib::verify_signature(certificate, profile, work.data, params.data_bytes, work.signature, params.second_bytes);
+        lib::verify_signature(certificate, profile, work.data, params.data_bytes, work.second, params.second_bytes);
     return valid ? 0 : MINIOS_PROC_PKEY_REJECTED_ERROR;
 }
 }  // namespace
@@ -167,14 +196,14 @@ i64 pkey_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 a
         }
         params.serial = static_cast<i32>(arg2);
     } else {
-        if (option != MINIOS_PROC_KEYCTL_PKEY_VERIFY) {
+        if (option != MINIOS_PROC_KEYCTL_PKEY_VERIFY && option != MINIOS_PROC_KEYCTL_PKEY_ENCRYPT) {
             return MINIOS_PROC_PKEY_UNSUPPORTED_ERROR;
         }
         if (!syscall::copy_from_user(&params, arg2, sizeof(params))) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
-    lib::SignatureProfile profile{};
+    lib::PublicKeyProfile profile{};
     const auto error = parse_profile(query ? arg4 : arg3, profile);
     if (error) {
         return error;
@@ -188,15 +217,24 @@ i64 pkey_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 a
         return bytes;
     }
     const lib::Pkcs7Certificate certificate{work->certificate, static_cast<usize>(bytes)};
-    lib::SignatureLimits limits{};
-    if (!lib::signature_limits(certificate, profile, limits)) {
+    lib::PublicKeyLimits limits{};
+    if (!lib::public_key_limits(certificate, profile, limits)) {
         return MINIOS_PROC_PKEY_UNSUPPORTED_ERROR;
+    }
+    if (option == MINIOS_PROC_KEYCTL_PKEY_ENCRYPT) {
+        return encrypt(*work, certificate, profile, limits, params, arg4, arg5);
     }
     if (!query) {
         return verify(*work, certificate, profile, limits, params, arg4, arg5);
     }
-    const Query result{
-        MINIOS_PROC_PKEY_VERIFY_MASK, limits.key_bits, limits.data_bytes, limits.signature_bytes, 0, 0, {}};
+    const auto mask = limits.encrypted_bytes ? MINIOS_PROC_PKEY_ENCRYPT_MASK : MINIOS_PROC_PKEY_VERIFY_MASK;
+    const Query result{mask,
+                       limits.key_bits,
+                       limits.data_bytes,
+                       limits.signature_bytes,
+                       limits.encrypted_bytes,
+                       limits.plaintext_bytes,
+                       {}};
     return syscall::copy_to_user(arg5, &result, sizeof(result)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 }  // namespace proc::linux_abi::detail

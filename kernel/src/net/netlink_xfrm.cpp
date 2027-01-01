@@ -1,6 +1,7 @@
 #include <fs/pipe.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
+#include <lib/crypto.hpp>
 #include <lib/endian.hpp>
 #include <lib/list.hpp>
 #include <lib/string.hpp>
@@ -110,6 +111,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_TMPL = 5;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SEC_CTX = 8;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_POLICY_TYPE = 16;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_MIGRATE = 17;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_AEAD = 18;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_KMADDRESS = 19;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_LTIME_VAL = 9;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_REPLAY_VAL = 10;
@@ -171,6 +173,7 @@ constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_SHA384_NAME[] = "hmac(sha384)";
 constexpr char MINIOS_NET_NETLINK_XFRM_AUTH_SHA512_NAME[] = "hmac(sha512)";
 constexpr char MINIOS_NET_NETLINK_XFRM_CRYPT_NAME[] = "cbc(aes)";
 constexpr char MINIOS_NET_NETLINK_XFRM_CTR_NAME[] = "rfc3686(ctr(aes))";
+constexpr char MINIOS_NET_NETLINK_XFRM_GCM_NAME[] = "rfc4106(gcm(aes))";
 
 const char* auth_algorithm_name(u8 algorithm);
 
@@ -545,6 +548,13 @@ struct XfrmAlgoAuthHeader {
     u32 trunc_length_bits;
 };
 static_assert(sizeof(XfrmAlgoAuthHeader) == MINIOS_NET_NETLINK_XFRM_ALGO_AUTH_HEADER_BYTES);
+
+struct XfrmAlgoAeadHeader {
+    char name[MINIOS_NET_NETLINK_XFRM_ALG_NAME_BYTES];
+    u32 key_length_bits;
+    u32 icv_length_bits;
+};
+static_assert(sizeof(XfrmAlgoAeadHeader) == sizeof(XfrmAlgoAuthHeader));
 
 struct XfrmReplayStateEsnHeader {
     u32 bmp_len;
@@ -970,7 +980,19 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u16 flags, u
             return false;
         }
     }
-    if (state.crypt_key_length) {
+    if (state.crypt_key_length && state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
+        XfrmAlgoAeadHeader aead{};
+        memcpy(aead.name, MINIOS_NET_NETLINK_XFRM_GCM_NAME, sizeof(MINIOS_NET_NETLINK_XFRM_GCM_NAME));
+        aead.key_length_bits = state.crypt_key_length * MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE;
+        aead.icv_length_bits = state.auth_trunc_length * MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE;
+        u8 payload[sizeof(aead) + MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
+        memcpy(payload, &aead, sizeof(aead));
+        memcpy(payload + sizeof(aead), state.crypt_key, state.crypt_key_length);
+        if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_AEAD, payload,
+                             sizeof(aead) + state.crypt_key_length)) {
+            return false;
+        }
+    } else if (state.crypt_key_length) {
         XfrmAlgoHeader crypt{};
         const auto* const name = state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
                                      ? MINIOS_NET_NETLINK_XFRM_CTR_NAME
@@ -1954,6 +1976,32 @@ bool parse_crypt_attr(const u8* payload, usize length, u8 crypt_key[MINIOS_NET_I
     return true;
 }
 
+bool parse_aead_attr(const u8* payload, usize length, u8* key, u8& key_bytes, u8& tag_bytes) {
+    XfrmAlgoAeadHeader aead{};
+    if (length < sizeof(aead)) {
+        return false;
+    }
+    memcpy(&aead, payload, sizeof(aead));
+    if (!name_equals(aead.name, sizeof(aead.name), MINIOS_NET_NETLINK_XFRM_GCM_NAME)) {
+        return false;
+    }
+    if ((aead.icv_length_bits | aead.key_length_bits) % MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE) {
+        return false;
+    }
+    const auto bytes = aead.key_length_bits / MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE;
+    const auto tag = aead.icv_length_bits / MINIOS_NET_NETLINK_XFRM_ALGO_BITS_PER_BYTE;
+    if (length != sizeof(aead) + bytes || !ipsec_valid_crypt_key(IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM, bytes)) {
+        return false;
+    }
+    if (!lib::EspGcmPacket::valid_tag_size(tag)) {
+        return false;
+    }
+    memcpy(key, payload + sizeof(aead), bytes);
+    key_bytes = static_cast<u8>(bytes);
+    tag_bytes = static_cast<u8>(tag);
+    return true;
+}
+
 bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const u8* payload, usize payload_length) {
     if (!current_has_admin()) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EPERM));
@@ -2053,6 +2101,17 @@ bool process_new_state(NetlinkSocket& socket, const NetlinkHeader& header, const
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
             }
             auth_present = true;
+        } else if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_AEAD) {
+            if (auth_present || crypt_present) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            if (!parse_aead_attr(attribute_payload, attribute_payload_length, crypt_key, crypt_key_length,
+                                 auth_trunc_length)) {
+                return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
+            }
+            cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM;
+            auth_present = true;
+            crypt_present = true;
         } else if (attribute_type == MINIOS_NET_NETLINK_XFRM_XFRMA_ALG_CRYPT) {
             if (crypt_present) {
                 return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));

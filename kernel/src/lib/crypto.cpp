@@ -425,32 +425,31 @@ void aes_decrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LI
     (void)aes_crypt_block(key, key_length, input, output, true);
 }
 
-bool aes_ctr_rfc3686(const u8* material, usize material_bytes, const u8 iv[MINIOS_LIB_CRYPTO_CTR_IV_BYTES], u8* data,
-                     usize length) {
-    constexpr usize MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES = sizeof(u32);
-    constexpr u64 MINIOS_LIB_CRYPTO_CTR_MAX_BYTES = static_cast<u64>(UINT32_MAX) * MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
-    static_assert(MINIOS_LIB_CRYPTO_CTR_SALT_BYTES + MINIOS_LIB_CRYPTO_CTR_IV_BYTES +
-                      MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES ==
-                  MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
-    if (!material || !iv) {
-        return false;
-    }
-    if (!data || length > MINIOS_LIB_CRYPTO_CTR_MAX_BYTES) {
-        return false;
-    }
+namespace {
+constexpr usize MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES = sizeof(u32);
+constexpr u64 MINIOS_LIB_CRYPTO_CTR_MAX_BYTES = static_cast<u64>(UINT32_MAX) * MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
+static_assert(MINIOS_LIB_CRYPTO_CTR_SALT_BYTES + MINIOS_LIB_CRYPTO_CTR_IV_BYTES + MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES ==
+              MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
+
+bool valid_ctr_material(usize material_bytes) {
     if (material_bytes < MINIOS_LIB_CRYPTO_CTR_SALT_BYTES) {
         return false;
     }
     const auto key_bytes = material_bytes - MINIOS_LIB_CRYPTO_CTR_SALT_BYTES;
     usize words = 0;
     usize rounds = 0;
-    if (!aes_key_schedule_parameters(key_bytes, words, rounds)) {
-        return false;
-    }
-    u8 counter[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    return aes_key_schedule_parameters(key_bytes, words, rounds);
+}
+
+void init_counter(u8* counter, const u8* material, usize key_bytes, const u8* iv) {
     memcpy(counter, material + key_bytes, MINIOS_LIB_CRYPTO_CTR_SALT_BYTES);
     memcpy(counter + MINIOS_LIB_CRYPTO_CTR_SALT_BYTES, iv, MINIOS_LIB_CRYPTO_CTR_IV_BYTES);
-    u32 block = 0;
+}
+
+void transform_ctr(const u8* material, usize material_bytes, const u8* iv, u8* data, usize length, u32 block) {
+    const auto key_bytes = material_bytes - MINIOS_LIB_CRYPTO_CTR_SALT_BYTES;
+    u8 counter[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    init_counter(counter, material, key_bytes, iv);
     while (length) {
         ++block;
         for (usize byte = 0; byte < MINIOS_LIB_CRYPTO_CTR_COUNTER_BYTES; ++byte) {
@@ -465,6 +464,139 @@ bool aes_ctr_rfc3686(const u8* material, usize material_bytes, const u8 iv[MINIO
         data += take;
         length -= take;
     }
+}
+
+struct GhashBlock {
+    u64 high = 0;
+    u64 low = 0;
+};
+
+// NIST SP 800-38D, algorithm 1. Consume the most significant bit first;
+// the reduction and accumulation use masks, with a fixed number of steps.
+GhashBlock ghash_multiply(GhashBlock input, GhashBlock factor) {
+    constexpr u64 MINIOS_LIB_CRYPTO_GHASH_REDUCTION = 0xe100000000000000ULL;
+    constexpr usize MINIOS_LIB_CRYPTO_GHASH_BLOCK_BITS = MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES * __CHAR_BIT__;
+    constexpr usize MINIOS_LIB_CRYPTO_GHASH_TOP_BIT = sizeof(u64) * __CHAR_BIT__ - 1;
+    GhashBlock result{};
+    for (usize bit = 0; bit < MINIOS_LIB_CRYPTO_GHASH_BLOCK_BITS; ++bit) {
+        const auto mask = u64{0} - (input.high >> MINIOS_LIB_CRYPTO_GHASH_TOP_BIT);
+        result.high ^= factor.high & mask;
+        result.low ^= factor.low & mask;
+        input.high = (input.high << 1) | (input.low >> MINIOS_LIB_CRYPTO_GHASH_TOP_BIT);
+        input.low <<= 1;
+        const auto reduce = u64{0} - (factor.low & 1);
+        factor.low = (factor.low >> 1) | (factor.high << MINIOS_LIB_CRYPTO_GHASH_TOP_BIT);
+        factor.high = (factor.high >> 1) ^ (reduce & MINIOS_LIB_CRYPTO_GHASH_REDUCTION);
+    }
+    return result;
+}
+
+u64 ghash_word(const u8* bytes) {
+    u64 value = 0;
+    for (usize index = 0; index < sizeof(value); ++index) {
+        value = (value << __CHAR_BIT__) | bytes[index];
+    }
+    return value;
+}
+
+void ghash_update(GhashBlock& state, GhashBlock factor, const u8* data, usize length) {
+    while (length) {
+        u8 block[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+        const auto take = length < sizeof(block) ? length : sizeof(block);
+        memcpy(block, data, take);
+        state.high ^= ghash_word(block);
+        state.low ^= ghash_word(block + sizeof(u64));
+        state = ghash_multiply(state, factor);
+        data += take;
+        length -= take;
+    }
+}
+
+bool valid_gcm_packet(const EspGcmPacket& packet, usize tag_bytes) {
+    constexpr usize MINIOS_LIB_CRYPTO_GCM_SPI_BYTES = sizeof(u32);
+    constexpr usize MINIOS_LIB_CRYPTO_GCM_AAD_BYTES = MINIOS_LIB_CRYPTO_GCM_SPI_BYTES + sizeof(u32);
+    constexpr usize MINIOS_LIB_CRYPTO_GCM_ESN_AAD_BYTES = MINIOS_LIB_CRYPTO_GCM_SPI_BYTES + sizeof(u64);
+    if (!packet.material || !packet.iv) {
+        return false;
+    }
+    if (!packet.aad || !packet.data) {
+        return false;
+    }
+    if (packet.aad_bytes != MINIOS_LIB_CRYPTO_GCM_AAD_BYTES &&
+        packet.aad_bytes != MINIOS_LIB_CRYPTO_GCM_ESN_AAD_BYTES) {
+        return false;
+    }
+    if (!EspGcmPacket::valid_tag_size(tag_bytes)) {
+        return false;
+    }
+    return valid_ctr_material(packet.material_bytes) &&
+           packet.data_bytes <= MINIOS_LIB_CRYPTO_CTR_MAX_BYTES - MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
+}
+
+void gcm_tag(const EspGcmPacket& packet, u8* tag) {
+    const auto key_bytes = packet.material_bytes - MINIOS_LIB_CRYPTO_CTR_SALT_BYTES;
+    u8 block[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    aes_encrypt_block(packet.material, key_bytes, block, block);
+    const GhashBlock factor{ghash_word(block), ghash_word(block + sizeof(u64))};
+    GhashBlock state{};
+    ghash_update(state, factor, packet.aad, packet.aad_bytes);
+    ghash_update(state, factor, packet.data, packet.data_bytes);
+    state.high ^= packet.aad_bytes * __CHAR_BIT__;
+    state.low ^= packet.data_bytes * __CHAR_BIT__;
+    state = ghash_multiply(state, factor);
+
+    u8 initial[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    init_counter(initial, packet.material, key_bytes, packet.iv);
+    initial[sizeof(initial) - 1] = 1;
+    aes_encrypt_block(packet.material, key_bytes, initial, tag);
+    for (usize index = 0; index < sizeof(u64); ++index) {
+        const auto shift = (sizeof(u64) - index - 1) * __CHAR_BIT__;
+        tag[index] ^= static_cast<u8>(state.high >> shift);
+        tag[index + sizeof(u64)] ^= static_cast<u8>(state.low >> shift);
+    }
+}
+}  // namespace
+
+bool aes_ctr_rfc3686(const u8* material, usize material_bytes, const u8 iv[MINIOS_LIB_CRYPTO_CTR_IV_BYTES], u8* data,
+                     usize length) {
+    if (!material || !iv) {
+        return false;
+    }
+    if (!data || length > MINIOS_LIB_CRYPTO_CTR_MAX_BYTES) {
+        return false;
+    }
+    if (!valid_ctr_material(material_bytes)) {
+        return false;
+    }
+    transform_ctr(material, material_bytes, iv, data, length, 0);
+    return true;
+}
+
+bool EspGcmPacket::seal(u8* tag, usize tag_bytes) const {
+    if (!tag || !valid_gcm_packet(*this, tag_bytes)) {
+        return false;
+    }
+    transform_ctr(this->material, this->material_bytes, this->iv, this->data, this->data_bytes, 1);
+    u8 digest[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    gcm_tag(*this, digest);
+    memcpy(tag, digest, tag_bytes);
+    return true;
+}
+
+bool EspGcmPacket::open(const u8* tag, usize tag_bytes) const {
+    if (!tag || !valid_gcm_packet(*this, tag_bytes)) {
+        return false;
+    }
+    u8 digest[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    gcm_tag(*this, digest);
+    u8 difference = 0;
+    for (usize index = 0; index < tag_bytes; ++index) {
+        difference |= digest[index] ^ tag[index];
+    }
+    if (difference) {
+        return false;
+    }
+    transform_ctr(this->material, this->material_bytes, this->iv, this->data, this->data_bytes, 1);
     return true;
 }
 

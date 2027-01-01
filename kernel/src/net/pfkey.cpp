@@ -100,6 +100,11 @@ constexpr u8 MINIOS_NET_PFKEY_EALG_AESCBC = 12;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCBC_IV_BYTES = 16;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCTR = 13;
 constexpr u8 MINIOS_NET_PFKEY_EALG_AESCTR_IV_BYTES = 8;
+constexpr u8 MINIOS_NET_PFKEY_EALG_GCM_ICV8 = 18;
+constexpr u8 MINIOS_NET_PFKEY_EALG_GCM_ICV12 = 19;
+constexpr u8 MINIOS_NET_PFKEY_EALG_GCM_ICV16 = 20;
+constexpr u8 MINIOS_NET_PFKEY_GCM_TAG_BASE_BYTES = 8;
+constexpr u8 MINIOS_NET_PFKEY_GCM_TAG_STEP_BYTES = 4;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CTR_MIN_BITS = 160;
 constexpr u16 MINIOS_NET_PFKEY_ALG_CTR_MAX_BITS = 288;
 constexpr u16 MINIOS_NET_PFKEY_ALG_AUTH_MIN_BITS = 96;
@@ -1088,8 +1093,15 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
+    const auto gcm =
+        association.encrypt >= MINIOS_NET_PFKEY_EALG_GCM_ICV8 && association.encrypt <= MINIOS_NET_PFKEY_EALG_GCM_ICV16;
     u8 auth_algorithm = 0;
-    if (!pfkey_auth_algorithm(association.auth, auth_algorithm)) {
+    if (gcm) {
+        if (association.auth || extensions.present[MINIOS_NET_PFKEY_EXT_KEY_AUTH]) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
+    } else if (!pfkey_auth_algorithm(association.auth, auth_algorithm)) {
         error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
         return false;
     }
@@ -1103,8 +1115,9 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
             return false;
         }
     } else {
-        if (association.encrypt != MINIOS_NET_PFKEY_EALG_AESCBC &&
-            association.encrypt != MINIOS_NET_PFKEY_EALG_AESCTR) {
+        const auto separate_auth =
+            association.encrypt == MINIOS_NET_PFKEY_EALG_AESCBC || association.encrypt == MINIOS_NET_PFKEY_EALG_AESCTR;
+        if (!separate_auth && !gcm) {
             error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
             return false;
         }
@@ -1113,7 +1126,7 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
             return false;
         }
     }
-    if (!extensions.present[MINIOS_NET_PFKEY_EXT_KEY_AUTH]) {
+    if (!gcm && !extensions.present[MINIOS_NET_PFKEY_EXT_KEY_AUTH]) {
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
         return false;
     }
@@ -1133,20 +1146,25 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
     }
     u8 auth_key[MINIOS_NET_IPSEC_KEY_MAX_BYTES]{};
     u8 auth_key_length = 0;
-    if (!parse_key_extension(extensions.data[MINIOS_NET_PFKEY_EXT_KEY_AUTH],
-                             extensions.length[MINIOS_NET_PFKEY_EXT_KEY_AUTH], auth_key, sizeof(auth_key),
-                             auth_key_length, error)) {
-        return false;
-    }
-    if (auth_key_length < MINIOS_NET_PFKEY_AUTH_KEY_MIN_BYTES) {
-        error = MINIOS_NET_PFKEY_ERR_EINVAL;
-        return false;
+    if (!gcm) {
+        if (!parse_key_extension(extensions.data[MINIOS_NET_PFKEY_EXT_KEY_AUTH],
+                                 extensions.length[MINIOS_NET_PFKEY_EXT_KEY_AUTH], auth_key, sizeof(auth_key),
+                                 auth_key_length, error)) {
+            return false;
+        }
+        if (auth_key_length < MINIOS_NET_PFKEY_AUTH_KEY_MIN_BYTES) {
+            error = MINIOS_NET_PFKEY_ERR_EINVAL;
+            return false;
+        }
     }
     u8 crypt_key[MINIOS_NET_IPSEC_CRYPT_KEY_MAX_BYTES]{};
     u8 crypt_key_length = 0;
-    const auto cipher = association.encrypt == MINIOS_NET_PFKEY_EALG_AESCTR
-                            ? IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
-                            : IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC;
+    auto cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC;
+    if (gcm) {
+        cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM;
+    } else if (association.encrypt == MINIOS_NET_PFKEY_EALG_AESCTR) {
+        cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR;
+    }
     if (protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         if (!parse_key_extension(extensions.data[MINIOS_NET_PFKEY_EXT_KEY_ENCRYPT],
                                  extensions.length[MINIOS_NET_PFKEY_EXT_KEY_ENCRYPT], crypt_key, sizeof(crypt_key),
@@ -1257,6 +1275,11 @@ bool parse_state_request(const SadbMessage& header, const ParsedExtensions& exte
     memcpy(out.auth_key, auth_key, sizeof(out.auth_key));
     out.auth_key_length = auth_key_length;
     out.auth_trunc_length = static_cast<u8>(MINIOS_NET_PFKEY_AUTH_TRUNC_BYTES);
+    if (gcm) {
+        out.auth_trunc_length = static_cast<u8>(MINIOS_NET_PFKEY_GCM_TAG_BASE_BYTES +
+                                                (association.encrypt - MINIOS_NET_PFKEY_EALG_GCM_ICV8) *
+                                                    MINIOS_NET_PFKEY_GCM_TAG_STEP_BYTES);
+    }
     memcpy(out.crypt_key, crypt_key, sizeof(out.crypt_key));
     out.crypt_key_length = crypt_key_length;
     out.cipher = cipher;
@@ -1342,6 +1365,12 @@ bool build_register_message(const SadbMessage& request, u8* buffer, usize capaci
              MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS, 0},
             {MINIOS_NET_PFKEY_EALG_AESCTR, MINIOS_NET_PFKEY_EALG_AESCTR_IV_BYTES, MINIOS_NET_PFKEY_ALG_CTR_MIN_BITS,
              MINIOS_NET_PFKEY_ALG_CTR_MAX_BITS, 0},
+            {MINIOS_NET_PFKEY_EALG_GCM_ICV8, MINIOS_NET_PFKEY_EALG_AESCTR_IV_BYTES, MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS,
+             MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS, 0},
+            {MINIOS_NET_PFKEY_EALG_GCM_ICV12, MINIOS_NET_PFKEY_EALG_AESCTR_IV_BYTES,
+             MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS, MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS, 0},
+            {MINIOS_NET_PFKEY_EALG_GCM_ICV16, MINIOS_NET_PFKEY_EALG_AESCTR_IV_BYTES,
+             MINIOS_NET_PFKEY_ALG_CRYPT_MIN_BITS, MINIOS_NET_PFKEY_ALG_CRYPT_MAX_BITS, 0},
         };
         constexpr usize MINIOS_NET_PFKEY_REGISTER_CIPHER_COUNT =
             sizeof(MINIOS_NET_PFKEY_REGISTER_CIPHERS) / sizeof(SadbAlg);
@@ -1436,7 +1465,12 @@ bool build_state_message(const IpsecStateSnapshot& state, u16 type, u8 satype, u
         association.state = MINIOS_NET_PFKEY_SASTATE_MATURE;
     }
     association.auth = pfkey_auth_algorithm_id(state.auth_algorithm);
-    if (state.protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP) {
+    if (state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
+        association.auth = 0;
+        association.encrypt = static_cast<u8>(MINIOS_NET_PFKEY_EALG_GCM_ICV8 +
+                                              (state.auth_trunc_length - MINIOS_NET_PFKEY_GCM_TAG_BASE_BYTES) /
+                                                  MINIOS_NET_PFKEY_GCM_TAG_STEP_BYTES);
+    } else if (state.protocol == MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         association.encrypt = state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
                                   ? MINIOS_NET_PFKEY_EALG_AESCTR
                                   : MINIOS_NET_PFKEY_EALG_AESCBC;

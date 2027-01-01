@@ -17,6 +17,9 @@ constexpr usize MINIOS_LIB_CRYPTO_AES256_KEY_BYTES = 32;
 constexpr usize MINIOS_LIB_CRYPTO_AES_MAX_KEY_BYTES = 32;
 constexpr usize MINIOS_LIB_CRYPTO_CTR_SALT_BYTES = 4;
 constexpr usize MINIOS_LIB_CRYPTO_CTR_IV_BYTES = 8;
+constexpr usize MINIOS_LIB_CRYPTO_GCM_TAG_SHORT_BYTES = 8;
+constexpr usize MINIOS_LIB_CRYPTO_GCM_TAG_MEDIUM_BYTES = 12;
+constexpr usize MINIOS_LIB_CRYPTO_GCM_TAG_FULL_BYTES = 16;
 constexpr usize MINIOS_LIB_CRYPTO_AES128_BLOCK_BYTES = MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
 constexpr usize MINIOS_LIB_CRYPTO_AES128_ROUND_KEY_BYTES = 176;
 constexpr usize MINIOS_LIB_CRYPTO_AES_MAX_ROUND_KEY_BYTES = 240;
@@ -60,6 +63,30 @@ void aes_decrypt_block(const u8* key, usize key_length, const u8 input[MINIOS_LI
 // overflow leave data unchanged. Reentrant, O(length), no heap allocation.
 [[nodiscard]] bool aes_ctr_rfc3686(const u8* material, usize material_bytes,
                                    const u8 iv[MINIOS_LIB_CRYPTO_CTR_IV_BYTES], u8* data, usize length);
+// RFC 4106. Borrow non-overlapping buffers for one packet. Material is an
+// AES key followed by a four-byte salt. Use a unique eight-byte explicit IV
+// per key/salt. AAD is SPI plus the 32- or 64-bit sequence, in wire order.
+// Seal writes ciphertext in place and an 8/12/16-byte tag; open verifies
+// before changing data. Failure preserves both buffers. Reentrant, linear
+// time in data_bytes, bounded stack, no heap allocation.
+struct EspGcmPacket {
+    const u8* material;
+    usize material_bytes;
+    const u8* iv;
+    const u8* aad;
+    usize aad_bytes;
+    u8* data;
+    usize data_bytes;
+
+    [[nodiscard]] static constexpr bool valid_tag_size(usize bytes) {
+        const auto truncated =
+            bytes == MINIOS_LIB_CRYPTO_GCM_TAG_SHORT_BYTES || bytes == MINIOS_LIB_CRYPTO_GCM_TAG_MEDIUM_BYTES;
+        return truncated || bytes == MINIOS_LIB_CRYPTO_GCM_TAG_FULL_BYTES;
+    }
+    [[nodiscard]] bool seal(u8* tag, usize tag_bytes) const;
+    [[nodiscard]] bool open(const u8* tag, usize tag_bytes) const;
+};
+
 // 原地 CBC 变换，key_length 支持 16/24/32 字节，输入长度必须为 16 字节倍数；调用者保留原始 IV。
 [[nodiscard]] bool aes_cbc_encrypt(const u8* key, usize key_length, const u8 iv[MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES],
                                    u8* data, usize length);

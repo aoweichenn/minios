@@ -12,7 +12,8 @@
 
 namespace net {
 bool ipsec_valid_crypt_key(IpsecCipher cipher, usize material_bytes) {
-    if (cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR) {
+    if (cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR ||
+        cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
         if (material_bytes < lib::MINIOS_LIB_CRYPTO_CTR_SALT_BYTES) {
             return false;
         }
@@ -140,6 +141,7 @@ constexpr char MINIOS_NET_IPSEC_TEMPLATE_MODE_SEPARATOR[] = ":";
 constexpr char MINIOS_NET_IPSEC_TEMPLATE_LIST_SEPARATOR[] = ",";
 constexpr char MINIOS_NET_IPSEC_ESN_WORD[] = "esn";
 constexpr char MINIOS_NET_IPSEC_CTR_WORD[] = "ctr";
+constexpr char MINIOS_NET_IPSEC_GCM_WORD[] = "gcm";
 constexpr char MINIOS_NET_IPSEC_SHA384_WORD[] = "sha384";
 constexpr char MINIOS_NET_IPSEC_SHA512_WORD[] = "sha512";
 
@@ -571,12 +573,12 @@ usize auth_algorithm_digest_bytes(u8 algorithm) {
 }
 
 usize esp_iv_bytes(IpsecCipher cipher) {
-    return cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR ? lib::MINIOS_LIB_CRYPTO_CTR_IV_BYTES
+    return cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC ? lib::MINIOS_LIB_CRYPTO_CTR_IV_BYTES
                                                                   : lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
 }
 
 usize esp_alignment(IpsecCipher cipher) {
-    return cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR ? MINIOS_NET_IPSEC_ESP_CTR_ALIGNMENT
+    return cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC ? MINIOS_NET_IPSEC_ESP_CTR_ALIGNMENT
                                                                   : lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES;
 }
 
@@ -1469,7 +1471,7 @@ bool accept_replay_locked(const IpsecSaEntry& sa, u64 sequence, usize bytes) {
 
 void take_outbound_sequence_locked(IpsecSaEntry& entry, u64& sequence) {
     sequence = entry.next_sequence;
-    if (entry.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR) {
+    if (entry.cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC) {
         const auto maximum = entry.esn ? MINIOS_NET_IPSEC_EXTENDED_SEQUENCE_MAX : MINIOS_NET_IPSEC_SEQUENCE_MAX;
         // Keep exhausted states selectable, so traffic cannot fall back to
         // plaintext when no explicit policy was installed.
@@ -1529,6 +1531,13 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
     while (count > 0 && suffix_consumed) {
         suffix_consumed = false;
         if (cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC &&
+            token_equals(tokens[count - 1], MINIOS_NET_IPSEC_GCM_WORD)) {
+            cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM;
+            --count;
+            suffix_consumed = true;
+            continue;
+        }
+        if (cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC &&
             token_equals(tokens[count - 1], MINIOS_NET_IPSEC_CTR_WORD)) {
             cipher = IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR;
             --count;
@@ -1575,14 +1584,19 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
     if (!parse_hex_number(tokens[3], entry.spi)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    usize auth_length = 0;
-    if (!parse_hex(tokens[4], entry.auth_key, sizeof(entry.auth_key), auth_length)) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    const auto gcm = cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM;
+    if (gcm) {
+        if (auth_algorithm_set || !token_equals(tokens[4], MINIOS_NET_IPSEC_ABSENT_CRYPT_KEY)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+    } else {
+        usize auth_length = 0;
+        if (!parse_hex(tokens[4], entry.auth_key, sizeof(entry.auth_key), auth_length) ||
+            auth_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        entry.auth_key_length = static_cast<u8>(auth_length);
     }
-    if (auth_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
-    }
-    entry.auth_key_length = static_cast<u8>(auth_length);
     if (entry.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
         if (cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC ||
             !token_equals(tokens[5], MINIOS_NET_IPSEC_ABSENT_CRYPT_KEY)) {
@@ -1613,7 +1627,16 @@ i64 apply_add_command(const ConfigToken* tokens, usize count) {
         trunc_token = &tokens[6];
     }
     usize trunc_length = 0;
-    if (!parse_auth_truncation(trunc_token, auth_algorithm, trunc_length)) {
+    if (gcm) {
+        auto bits = MINIOS_NET_IPSEC_AUTH_BITS_DEFAULT;
+        if (trunc_token && !parse_unsigned(*trunc_token, MINIOS_NET_IPSEC_AUTH_BITS_DEFAULT, bits)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        trunc_length = bits / __CHAR_BIT__;
+        if (bits % __CHAR_BIT__ || !lib::EspGcmPacket::valid_tag_size(trunc_length)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+    } else if (!parse_auth_truncation(trunc_token, auth_algorithm, trunc_length)) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     entry.auth_algorithm = auth_algorithm;
@@ -2272,6 +2295,75 @@ bool prepare_esp_iv(IpsecCipher cipher, u8* iv) {
     return true;
 }
 
+// RFC 4106 authenticates SPI || sequence (including the ESN high word
+// before the low word). HMAC ESP instead appends the high word after data.
+struct EspAssociatedData {
+    u8 bytes[MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+    usize length = MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
+
+    EspAssociatedData(u32 spi, u64 sequence, bool esn) {
+        write_be32(this->bytes, spi);
+        if (esn) {
+            write_be32(this->bytes + sizeof(spi), static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
+            this->length += MINIOS_NET_IPSEC_ESN_HIGH_BYTES;
+        }
+        write_be32(this->bytes + this->length - sizeof(u32), static_cast<u32>(sequence));
+    }
+};
+
+template<typename Association>
+bool esp_hmac(const Association& sa, u64 sequence, const u8* header, usize length, u8* digest) {
+    IpsecHmacContext hmac{};
+    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
+        return false;
+    }
+    ipsec_hmac_update(hmac, header, length);
+    if (sa.esn) {
+        u8 high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
+        write_be32(high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
+        ipsec_hmac_update(hmac, high, sizeof(high));
+    }
+    ipsec_hmac_final(hmac, digest);
+    return true;
+}
+
+bool seal_esp(const IpsecOutboundSa& sa, u64 sequence, u8* header, usize prefix, usize length, u8* icv) {
+    const auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
+    auto* const text = header + prefix;
+    if (sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
+        const EspAssociatedData aad(sa.spi, sequence, sa.esn);
+        const lib::EspGcmPacket packet{sa.crypt_key, sa.crypt_key_length, iv, aad.bytes, aad.length, text, length};
+        return packet.seal(icv, sa.auth_trunc_length);
+    }
+    const auto encrypted = sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
+                               ? lib::aes_ctr_rfc3686(sa.crypt_key, sa.crypt_key_length, iv, text, length)
+                               : lib::aes_cbc_encrypt(sa.crypt_key, sa.crypt_key_length, iv, text, length);
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    if (!encrypted || !esp_hmac(sa, sequence, header, prefix + length, digest)) {
+        return false;
+    }
+    memcpy(icv, digest, sa.auth_trunc_length);
+    return true;
+}
+
+bool open_esp(const IpsecSaEntry& sa, u64 sequence, u8* header, usize prefix, usize length) {
+    const auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
+    auto* const text = header + prefix;
+    const auto* const icv = text + length;
+    if (sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
+        const EspAssociatedData aad(sa.spi, sequence, sa.esn);
+        const lib::EspGcmPacket packet{sa.crypt_key, sa.crypt_key_length, iv, aad.bytes, aad.length, text, length};
+        return packet.open(icv, sa.auth_trunc_length);
+    }
+    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
+    if (!esp_hmac(sa, sequence, header, prefix + length, digest) || !verify_icv(digest, icv, sa.auth_trunc_length)) {
+        return false;
+    }
+    return sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
+               ? lib::aes_ctr_rfc3686(sa.crypt_key, sa.crypt_key_length, iv, text, length)
+               : lib::aes_cbc_decrypt(sa.crypt_key, sa.crypt_key_length, iv, text, length);
+}
+
 bool encapsulate_transport(const IpsecOutboundSa& sa, u64 sequence, u8 protected_protocol, usize outer_header_bytes,
                            SkBuff* skb, u8& wire_protocol) {
     if (!sequence) {
@@ -2320,7 +2412,7 @@ bool encapsulate_transport(const IpsecOutboundSa& sa, u64 sequence, u8 protected
     }
     for (usize index = 0; index < padding; ++index) {
         padding_bytes[index] =
-            sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR ? static_cast<u8>(index + 1) : 0;
+            sa.cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC ? static_cast<u8>(index + 1) : 0;
     }
     auto* const trailer = skb->put(MINIOS_NET_IPSEC_ESP_TRAILER_BYTES);
     if (!trailer) {
@@ -2337,30 +2429,10 @@ bool encapsulate_transport(const IpsecOutboundSa& sa, u64 sequence, u8 protected
                static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
     auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
     memcpy(iv, fresh_iv, iv_bytes);
-    auto* const plaintext = header + prefix_length;
-    const auto encrypted = sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
-                               ? lib::aes_ctr_rfc3686(sa.crypt_key, sa.crypt_key_length, iv, plaintext, cipher_length)
-                               : lib::aes_cbc_encrypt(sa.crypt_key, sa.crypt_key_length, iv, plaintext, cipher_length);
-    if (!encrypted) {
-        return false;
-    }
-    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
-    IpsecHmacContext hmac{};
-    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
-        return false;
-    }
-    ipsec_hmac_update(hmac, header, prefix_length + cipher_length);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
-    }
-    ipsec_hmac_final(hmac, digest);
     auto* const icv = skb->put(icv_length);
-    if (!icv) {
+    if (!icv || !seal_esp(sa, sequence, header, prefix_length, cipher_length, icv)) {
         return false;
     }
-    memcpy(icv, digest, icv_length);
     wire_protocol = MINIOS_NET_IPSEC_PROTOCOL_ESP;
     if (sa.encap_present) {
         if (skb->headroom() < MINIOS_NET_IPSEC_UDP_HEADER_BYTES) {
@@ -2561,32 +2633,11 @@ bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
         record_result(false, false);
         return false;
     }
-    u8 digest[MINIOS_NET_IPSEC_AUTH_TRUNC_MAX_BYTES]{};
-    IpsecHmacContext hmac{};
-    if (!ipsec_hmac_init(hmac, sa.auth_algorithm, sa.auth_key, sa.auth_key_length)) {
-        record_result(false, false);
-        return false;
-    }
-    ipsec_hmac_update(hmac, esp, authenticated_length);
-    if (sa.esn) {
-        u8 esn_high[MINIOS_NET_IPSEC_ESN_HIGH_BYTES]{};
-        write_be32(esn_high, static_cast<u32>(sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS));
-        ipsec_hmac_update(hmac, esn_high, sizeof(esn_high));
-    }
-    ipsec_hmac_final(hmac, digest);
-    if (!verify_icv(digest, esp + authenticated_length, icv_length)) {
+    if (!open_esp(sa, sequence, skb->data, prefix_length, cipher_length)) {
         record_result(false, false);
         return false;
     }
     auto* const ciphertext = skb->data + prefix_length;
-    const auto* const iv = esp + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
-    const auto decrypted = sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR
-                               ? lib::aes_ctr_rfc3686(sa.crypt_key, sa.crypt_key_length, iv, ciphertext, cipher_length)
-                               : lib::aes_cbc_decrypt(sa.crypt_key, sa.crypt_key_length, iv, ciphertext, cipher_length);
-    if (!decrypted) {
-        record_result(false, false);
-        return false;
-    }
     const auto padding = static_cast<usize>(ciphertext[cipher_length - 2]);
     const auto inner_protocol = ciphertext[cipher_length - 1];
     if (padding > cipher_length - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES) {
@@ -2594,7 +2645,7 @@ bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
         return false;
     }
     const auto payload_length = cipher_length - padding - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
-    if (sa.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR) {
+    if (sa.cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC) {
         for (usize index = 0; index < padding; ++index) {
             if (ciphertext[payload_length + index] != index + 1) {
                 record_result(false, false);
@@ -3215,16 +3266,22 @@ i64 ipsec_add_state(const IpsecStateSnapshot& state, bool update_existing) {
     if (state.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && state.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    if (state.auth_key_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
-        state.auth_key_length > MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
-    }
-    if (!auth_algorithm_valid(state.auth_algorithm)) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
-    }
-    if (state.auth_trunc_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
-        state.auth_trunc_length > auth_algorithm_digest_bytes(state.auth_algorithm)) {
-        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    if (state.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM) {
+        if (state.auth_key_length || !lib::EspGcmPacket::valid_tag_size(state.auth_trunc_length)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+    } else {
+        if (state.auth_key_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
+            state.auth_key_length > MINIOS_NET_IPSEC_AUTH_KEY_MAX_BYTES) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        if (!auth_algorithm_valid(state.auth_algorithm)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
+        if (state.auth_trunc_length < MINIOS_NET_IPSEC_AUTH_TRUNC_MIN_BYTES ||
+            state.auth_trunc_length > auth_algorithm_digest_bytes(state.auth_algorithm)) {
+            return MINIOS_NET_IPSEC_ERR_EINVAL;
+        }
     }
     if (state.mode != MINIOS_NET_IPSEC_MODE_TRANSPORT && state.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
@@ -3356,7 +3413,7 @@ i64 ipsec_update_ae(u8 family, u8 protocol, const u8 destination[16], u32 spi, c
         entry.replay_bitmap = update.replay_bitmap;
         if (update.replay_oseq == UINT32_MAX && !entry.esn) {
             entry.next_sequence =
-                entry.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR ? 0 : MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
+                entry.cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC ? 0 : MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
         } else {
             entry.next_sequence = static_cast<u64>(update.replay_oseq) + MINIOS_NET_IPSEC_SEQUENCE_INITIAL;
         }
@@ -4050,10 +4107,14 @@ usize ipsec_format_status(char* out, usize capacity) {
             format_address_for_family(entry.family, entry.tunnel_destination, tunnel_destination);
             (void)lib::ksnprintf(suffix, sizeof(suffix), " tunnel %s %s", tunnel_source, tunnel_destination);
         }
-        if (entry.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CTR) {
-            constexpr char MINIOS_NET_IPSEC_CTR_SUFFIX[] = " ctr";
+        if (entry.cipher != IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_CBC) {
+            constexpr char MINIOS_NET_IPSEC_CIPHER_SUFFIX[] = " %s";
+            const auto* const word = entry.cipher == IpsecCipher::MINIOS_NET_IPSEC_CIPHER_AES_GCM
+                                         ? MINIOS_NET_IPSEC_GCM_WORD
+                                         : MINIOS_NET_IPSEC_CTR_WORD;
             const auto suffix_length = strlen(suffix);
-            (void)lib::ksnprintf(suffix + suffix_length, sizeof(suffix) - suffix_length, MINIOS_NET_IPSEC_CTR_SUFFIX);
+            (void)lib::ksnprintf(suffix + suffix_length, sizeof(suffix) - suffix_length, MINIOS_NET_IPSEC_CIPHER_SUFFIX,
+                                 word);
         }
         if (entry.esn) {
             const auto suffix_length = strlen(suffix);

@@ -1,4 +1,4 @@
-"""Host known-answer tests for SHA-384/512, HMAC, AES-CBC and RFC 3686 AES-CTR."""
+"""Host known-answer tests for SHA-384/512, HMAC, AES-CBC and ESP counter modes."""
 
 import hmac
 import unittest
@@ -87,6 +87,46 @@ void check_hmac(const u8* key, usize key_length, const char* input, const char* 
     assert(memcmp(actual_512, expected_512, sizeof(actual_512)) == 0);
 }
 
+void check_rfc4106(const char* material_hex, const char* iv_hex, const char* aad_hex,
+                   const char* plaintext_hex, const char* wire_hex) {
+    constexpr usize MINIOS_TEST_CRYPTO_GCM_TEXT_BYTES = 28;
+    constexpr usize MINIOS_TEST_CRYPTO_GCM_MATERIAL_BYTES = 20;
+    constexpr usize MINIOS_TEST_CRYPTO_GCM_AAD_BYTES = 12;
+    constexpr usize MINIOS_TEST_CRYPTO_GCM_TAGS[] = {8, 12, 16};
+    u8 material[MINIOS_TEST_CRYPTO_GCM_MATERIAL_BYTES]{};
+    u8 iv[lib::MINIOS_LIB_CRYPTO_CTR_IV_BYTES]{};
+    u8 aad[MINIOS_TEST_CRYPTO_GCM_AAD_BYTES]{};
+    u8 original[MINIOS_TEST_CRYPTO_GCM_TEXT_BYTES]{};
+    u8 expected[sizeof(original) + lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    u8 data[sizeof(original)]{};
+    usize parsed = 0;
+    usize aad_bytes = 0;
+    usize length = 0;
+    assert(parse_hex_bytes(material_hex, material, sizeof(material), parsed) && parsed == sizeof(material));
+    assert(parse_hex_bytes(iv_hex, iv, sizeof(iv), parsed) && parsed == sizeof(iv));
+    assert(parse_hex_bytes(aad_hex, aad, sizeof(aad), aad_bytes));
+    assert(parse_hex_bytes(plaintext_hex, original, sizeof(original), length));
+    assert(parse_hex_bytes(wire_hex, expected, sizeof(expected), parsed));
+    assert(parsed == length + lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES);
+    lib::EspGcmPacket packet{material, sizeof(material), iv, aad, aad_bytes, data, length};
+    u8 tag[lib::MINIOS_LIB_CRYPTO_AES_BLOCK_BYTES]{};
+    assert(!packet.seal(tag, sizeof(tag) - 1));
+    for (const auto bytes : MINIOS_TEST_CRYPTO_GCM_TAGS) {
+        memcpy(data, original, length);
+        memset(tag, 0, sizeof(tag));
+        assert(packet.seal(tag, bytes));
+        assert(!memcmp(data, expected, length));
+        assert(!memcmp(tag, expected + length, bytes));
+        tag[bytes - 1] ^= 1;
+        assert(!packet.open(tag, bytes) && !memcmp(data, expected, length));
+        tag[bytes - 1] ^= 1;
+        aad[0] ^= 1;
+        assert(!packet.open(tag, bytes) && !memcmp(data, expected, length));
+        aad[0] ^= 1;
+        assert(packet.open(tag, bytes) && !memcmp(data, original, length));
+    }
+}
+
 void check_rfc3686(const char* material_hex, const char* iv_hex, const char* ciphertext_hex) {
     constexpr usize MINIOS_TEST_CRYPTO_CTR_MESSAGE_BYTES = 36;
     constexpr usize MINIOS_TEST_CRYPTO_CTR_MATERIAL_BYTES =
@@ -144,6 +184,14 @@ void check_aes_cbc(const char* key_hex, const char* plaintext_hex, const char* c
 }  // namespace
 
 int main() {
+    // Linux v6.12 crypto/testmgr.h, RFC 4106 vectors. The explicit IV is
+    // passed separately from the authenticated SPI and sequence number.
+    check_rfc4106("0000000000000000000000000000000000000000", "0000000000000000", "0000000000000000",
+                  "00000000000000000000000000000000",
+                  "0388dace60b6a392f328c2b971b2fe7897fe4c23374201e0819f8dc5d741a01b");
+    check_rfc4106("3de09874b388e6491988d0c3607eae1f57690e43", "4e280000a2fca1a3", "42f67e3f1010101010101010",
+                  "4500001c42a200008001441f406793b6e00000020a00f5ff01020201",
+                  "fba2ca845e5df9f0f22c3e6e86dd831e1fc65792cd1af9130e1379ed369f071f35e034be95f112e4e7d05d35");
     // RFC 3686 section 6, test vectors 3, 6 and 9, including partial tails.
     check_rfc3686("7691be035e5020a8ac6e618529f9a0dc00e0017b", "27777f3f4a1786f0",
                   "c1cf48a89f2ffdd9cf4652e9efdb72d74540a42bde6d7836d59a5ceaaef3105325b2072f");

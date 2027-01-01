@@ -347,6 +347,62 @@ void check_ctr_esp() {
     KASSERT(remove(), "remove CTR state");
 }
 
+void check_gcm_esp() {
+    constexpr char MINIOS_TEST_FORWARD_GCM_COMMAND[] =
+        "add esp 20010db8000200000000000000000001 00123457 - "
+        "02bf391ee8ecb159b959617b0965279bf59b60a786d3e0fe0007bdfd 96 gcm esn";
+    constexpr char MINIOS_TEST_FORWARD_GCM_MIXED[] =
+        "add esp 20010db8000200000000000000000001 00123457 00112233445566778899aabbccddeeff "
+        "02bf391ee8ecb159b959617b0965279bf59b60a786d3e0fe0007bdfd 96 gcm";
+    constexpr u32 MINIOS_TEST_FORWARD_GCM_SPI = 0x123457;
+    constexpr usize MINIOS_TEST_FORWARD_GCM_SEQUENCE_OFFSET = 4;
+    constexpr usize MINIOS_TEST_FORWARD_GCM_WIRE_BYTES = 8 + 8 + 32 + 12;
+    KASSERT(ipsec_apply_config_text(MINIOS_TEST_FORWARD_GCM_MIXED, sizeof(MINIOS_TEST_FORWARD_GCM_MIXED) - 1) ==
+                MINIOS_NET_IPSEC_ERR_EINVAL,
+            "GCM accepted an extra authentication key");
+    KASSERT(!ipsec_apply_config_text(MINIOS_TEST_FORWARD_GCM_COMMAND, sizeof(MINIOS_TEST_FORWARD_GCM_COMMAND) - 1),
+            "install GCM with ESN");
+    IpsecAeUpdate update{};
+    update.mask = MINIOS_NET_IPSEC_AE_UPDATE_REPLAY;
+    update.replay_oseq = UINT32_MAX;
+    update.replay_seq = UINT32_MAX;
+    update.replay_bitmap = 1;
+    KASSERT(!ipsec_update_ae(MINIOS_NET_IPSEC_FAMILY_IPV6, MINIOS_NET_IPSEC_PROTOCOL_ESP,
+                             MINIOS_TEST_FORWARD_IPV6_DESTINATION, MINIOS_TEST_FORWARD_GCM_SPI, {}, update),
+            "set GCM ESN rollover");
+    Packet packet(SkBuff::alloc(0));
+    KASSERT(packet, "allocate GCM test packet");
+    make_datagram(*packet, true);
+    u8 original[MINIOS_TEST_FORWARD_DATA_BYTES]{};
+    memcpy(original, packet->data + sizeof(Ipv6Hdr), sizeof(original));
+    u16 mtu = 0;
+    u8 probe = 0;
+    const auto seeded = drivers::random::fill(&probe, 1);
+    const auto result = forward_ipv6(*packet, true, mtu);
+    if (seeded) {
+        KASSERT(result == MINIOS_NET_FORWARD_ACTION_SEND, "GCM ESN egress");
+        packet->pull(sizeof(Ipv6Hdr));
+        KASSERT(packet->len() == MINIOS_TEST_FORWARD_GCM_WIRE_BYTES, "GCM tag length");
+        u32 low = 1;
+        memcpy(&low, packet->data + MINIOS_TEST_FORWARD_GCM_SEQUENCE_OFFSET, sizeof(low));
+        KASSERT(!low, "missing ESN rollover");
+        memcpy(packet->dst_ip6, MINIOS_TEST_FORWARD_IPV6_DESTINATION, sizeof(packet->dst_ip6));
+        auto* borrowed = packet.get();
+        auto next = MINIOS_NET_IPSEC_PROTOCOL_ESP;
+        packet->tail[-1] ^= 1;
+        KASSERT(!ipsec_inbound_esp(borrowed, next), "GCM accepted a modified tag");
+        packet->tail[-1] ^= 1;
+        KASSERT(ipsec_inbound_esp(borrowed, next), "GCM ESN authentication");
+        KASSERT(next == MINIOS_TEST_FORWARD_UDP_PROTOCOL && packet->len() == sizeof(original), "GCM trailer");
+        KASSERT(!memcmp(original, packet->data, sizeof(original)), "GCM payload changed");
+    } else {
+        KASSERT(result == MINIOS_NET_FORWARD_ACTION_DROP, "unseeded GCM egress");
+    }
+    KASSERT(ipsec_delete_state(MINIOS_NET_IPSEC_FAMILY_IPV6, MINIOS_NET_IPSEC_PROTOCOL_ESP,
+                               MINIOS_TEST_FORWARD_IPV6_DESTINATION, MINIOS_TEST_FORWARD_GCM_SPI),
+            "remove GCM SA");
+}
+
 void group_policy(const IpsecStateSnapshot& sa, u8 direction, bool tunnel, bool replace, usize& slot) {
     constexpr u8 MINIOS_TEST_FORWARD_GROUP_HOST_BITS = 128;
     IpsecPolicySnapshot policy{};
@@ -459,6 +515,7 @@ void check_forwarding() {
     check_forward_policy();
     check_forward_tunnel();
     check_ctr_esp();
+    check_gcm_esp();
     lib::kprintf("[phase7] IPv4 and IPv6 forwarding with IPsec: PASS\n");
     check_group_router();
     lib::kprintf("[phase7] IPv6 multicast across an authenticated tunnel: PASS\n");

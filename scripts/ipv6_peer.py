@@ -19,6 +19,7 @@ MINIOS_IPV6_PEER_AGING_ECHO_ADDR = socket.inet_pton(socket.AF_INET6, "fd00:4::12
 MINIOS_IPV6_PEER_CONTROL_ADDR = socket.inet_pton(socket.AF_INET6, "fd00::c0de")
 MINIOS_IPV6_PEER_LL_ADDR = socket.inet_pton(socket.AF_INET6, "fe80::ff:fe00:2")
 MINIOS_IPV6_PEER_NA_FLAGS = 0x60000000
+MINIOS_IPV6_PEER_NA_ROUTER_FLAG = 0x80000000
 MINIOS_IPV6_PEER_DNS_PORT = 53
 MINIOS_IPV6_PEER_ECHO_PORT = 5353
 MINIOS_IPV6_PEER_TCP_PORT = 5354
@@ -678,7 +679,12 @@ class Peer:
             na = bytearray(32)
             na[0] = 136
             na[1] = 0
-            na[4:8] = struct.pack("!I", MINIOS_IPV6_PEER_NA_FLAGS)
+            # Losing the R bit during neighbor refresh withdraws the default
+            # router even while the lifetime advertised in the RA is valid.
+            flags = MINIOS_IPV6_PEER_NA_FLAGS
+            if target == MINIOS_IPV6_PEER_LL_ADDR:
+                flags |= MINIOS_IPV6_PEER_NA_ROUTER_FLAG
+            na[4:8] = struct.pack("!I", flags)
             na[8:24] = target
             na[24] = 2
             na[25] = 1

@@ -1459,12 +1459,12 @@ i64 receive(fs::File& file, const lib::IoBuffers& buffers, u64 flags, vaddr_t na
 }
 }  // namespace
 
-i64 socket_write(fs::File& file, const lib::IoBuffers& buffers) {
-    return transmit(file, buffers, 0, {});
+i64 socket_write(fs::File& file, const lib::IoBuffers& buffers, bool nowait) {
+    return transmit(file, buffers, nowait ? MINIOS_PROC_SOCKET_DONTWAIT_FLAG : 0, {});
 }
 
-i64 socket_read(fs::File& file, const lib::IoBuffers& buffers) {
-    return receive(file, buffers, 0, 0, 0);
+i64 socket_read(fs::File& file, const lib::IoBuffers& buffers, bool nowait) {
+    return receive(file, buffers, nowait ? MINIOS_PROC_SOCKET_DONTWAIT_FLAG : 0, 0, 0);
 }
 
 i64 socket_call(const arch::trap::TrapFrame& frame) {

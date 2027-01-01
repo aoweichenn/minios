@@ -186,6 +186,8 @@ constexpr u64 MINIOS_PROC_LINUX_READV_NUMBER = 65;
 constexpr u64 MINIOS_PROC_LINUX_WRITEV_NUMBER = 66;
 constexpr u64 MINIOS_PROC_LINUX_PREADV_NUMBER = 69;
 constexpr u64 MINIOS_PROC_LINUX_PWRITEV_NUMBER = 70;
+constexpr u64 MINIOS_PROC_LINUX_PREADV2_NUMBER = 286;
+constexpr u64 MINIOS_PROC_LINUX_PWRITEV2_NUMBER = 287;
 constexpr u64 MINIOS_PROC_LINUX_SENDFILE_NUMBER = 71;
 constexpr u64 MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER = 79;
 constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
@@ -5093,6 +5095,12 @@ bool can_restart(u64 nr) {
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
             [[fallthrough]];
         }
+        case MINIOS_PROC_LINUX_PREADV2_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_PWRITEV2_NUMBER: {
+            [[fallthrough]];
+        }
         case MINIOS_PROC_LINUX_WAITID_NUMBER: {
             [[fallthrough]];
         }
@@ -5812,6 +5820,16 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         case MINIOS_PROC_LINUX_PWRITEV_NUMBER: {
             const auto file = detail::lookup(a);
             return account_write(*task, detail::vector_io(file.get(), b, c, true, &d));
+        }
+        case MINIOS_PROC_LINUX_PREADV2_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_PWRITEV2_NUMBER: {
+            const auto file = detail::lookup(a);
+            const auto write = nr == MINIOS_PROC_LINUX_PWRITEV2_NUMBER;
+            const auto* const offset = d == UINT64_MAX ? nullptr : &d;
+            const auto result = detail::vector_io(file.get(), b, c, write, offset, static_cast<u32>(f));
+            return write ? account_write(*task, result) : account_read(*task, result);
         }
         case MINIOS_PROC_LINUX_TIMERFD_CREATE_NUMBER: {
             return detail::timerfd_create_call(*task, a, b);

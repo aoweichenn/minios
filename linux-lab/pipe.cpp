@@ -37,6 +37,17 @@ int32_t check_pipes() {
     if (marked != FD_CLOEXEC || unmarked) {
         return 32;
     }
+    constexpr auto MINIOS_LAB_PIPE_VECTOR_NOWAIT_FLAG = 0x08;
+    constexpr auto MINIOS_LAB_PIPE_VECTOR_NOWAIT_FAILURE = 42;
+    char empty{};
+    const iovec part{&empty, 1};
+    const auto ready = syscall(SYS_preadv2, ends[0], &part, 1, -1, 0, MINIOS_LAB_PIPE_VECTOR_NOWAIT_FLAG);
+    if (ready != -1 || errno != EAGAIN) {
+        return MINIOS_LAB_PIPE_VECTOR_NOWAIT_FAILURE;
+    }
+    if (fcntl(ends[0], F_GETFL) & O_NONBLOCK) {
+        return MINIOS_LAB_PIPE_VECTOR_NOWAIT_FAILURE;
+    }
     const auto child = fork();
     if (child < 0) {
         return 33;

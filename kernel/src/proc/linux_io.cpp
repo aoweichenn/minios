@@ -38,6 +38,19 @@ using lib::IoVec;
 constexpr usize MINIOS_PROC_LINUX_IOV_INLINE_COUNT = 8;
 constexpr usize MINIOS_PROC_LINUX_IOV_ABI_BYTES = 16;
 constexpr usize MINIOS_PROC_LINUX_IO_CHUNK_BYTES = 512;
+constexpr u32 MINIOS_PROC_LINUX_RWF_HIPRI_FLAG = 0x01;
+constexpr u32 MINIOS_PROC_LINUX_RWF_DSYNC_FLAG = 0x02;
+constexpr u32 MINIOS_PROC_LINUX_RWF_SYNC_FLAG = 0x04;
+constexpr u32 MINIOS_PROC_LINUX_RWF_NOWAIT_FLAG = 0x08;
+constexpr u32 MINIOS_PROC_LINUX_RWF_APPEND_FLAG = 0x10;
+constexpr u32 MINIOS_PROC_LINUX_RWF_NOAPPEND_FLAG = 0x20;
+constexpr u32 MINIOS_PROC_LINUX_RWF_FLUSH_MASK = MINIOS_PROC_LINUX_RWF_DSYNC_FLAG | MINIOS_PROC_LINUX_RWF_SYNC_FLAG;
+constexpr u32 MINIOS_PROC_LINUX_RWF_PLACEMENT_MASK =
+    MINIOS_PROC_LINUX_RWF_APPEND_FLAG | MINIOS_PROC_LINUX_RWF_NOAPPEND_FLAG;
+constexpr u32 MINIOS_PROC_LINUX_RWF_ALLOWED_MASK = MINIOS_PROC_LINUX_RWF_HIPRI_FLAG | MINIOS_PROC_LINUX_RWF_FLUSH_MASK |
+                                                   MINIOS_PROC_LINUX_RWF_NOWAIT_FLAG |
+                                                   MINIOS_PROC_LINUX_RWF_PLACEMENT_MASK;
+constexpr i64 MINIOS_PROC_LINUX_RWF_UNSUPPORTED_ERROR = -95;
 static_assert(sizeof(IoVec) == MINIOS_PROC_LINUX_IOV_ABI_BYTES);
 
 void release_vectors(IoVec* vectors) {
@@ -157,7 +170,7 @@ PipePageUsage g_usage;
 // 跨 iovec 累积到一页后统一提交。不能在 16 KiB 内核栈中放置整页数组。
 class PipeWrite {
 public:
-    PipeWrite(fs::File& file, u8* data) : file_(file), data_(data) {}
+    PipeWrite(fs::File& file, u8* data, bool nowait) : file_(file), data_(data), nowait_(nowait) {}
     bool append(IoVec part) {
         const auto room = MINIOS_PROC_LINUX_IO_BYTES - static_cast<usize>(this->done_) - this->used_;
         auto left = part.length < room ? part.length : room;
@@ -185,7 +198,8 @@ public:
         if (!this->used_) {
             return true;
         }
-        const auto n = fs::write(&this->file_, this->data_, this->used_);
+        const auto n = this->nowait_ ? fs::write_pipe_nowait(this->file_, this->data_, this->used_)
+                                     : fs::write(&this->file_, this->data_, this->used_);
         if (n < 0) {
             if (n == -1) {
                 detail::broken_pipe();
@@ -206,9 +220,10 @@ private:
     i64 done_ = 0;
     i64 error_ = 0;
     u8* data_;
+    bool nowait_;
 };
 
-i64 pipe_output(fs::File& file, const IoBuffers& buffers) {
+i64 pipe_output(fs::File& file, const IoBuffers& buffers, bool nowait) {
     if (!buffers.bytes) {
         return 0;
     }
@@ -216,7 +231,7 @@ i64 pipe_output(fs::File& file, const IoBuffers& buffers) {
     if (!buffer) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    PipeWrite batch(file, buffer);
+    PipeWrite batch(file, buffer, nowait);
     for (usize i = 0; i < buffers.count; ++i) {
         const auto appended = batch.append(buffers.data[i]);
         if (!appended) {
@@ -252,14 +267,26 @@ i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes, bool wri
     return static_cast<i64>(written);
 }
 
-i64 write_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset) {
+fs::WritePlacement write_placement(u32 flags) {
+    using enum fs::WritePlacement;
+    if (flags & MINIOS_PROC_LINUX_RWF_APPEND_FLAG) {
+        return MINIOS_FS_WRITE_PLACEMENT_APPEND;
+    }
+    if (flags & MINIOS_PROC_LINUX_RWF_NOAPPEND_FLAG) {
+        return MINIOS_FS_WRITE_PLACEMENT_OFFSET;
+    }
+    return MINIOS_FS_WRITE_PLACEMENT_DEFAULT;
+}
+
+i64 write_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset, u32 flags = 0) {
+    const auto nowait = (flags & MINIOS_PROC_LINUX_RWF_NOWAIT_FLAG) != 0;
     if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
-        return pipe_output(file, buffers);
+        return pipe_output(file, buffers, nowait);
     }
     if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
-        return detail::socket_write(file, buffers);
+        return detail::socket_write(file, buffers, nowait);
     }
-    fs::FileWriter writer(file);
+    fs::FileWriter writer(file, write_placement(flags));
     FilePosition position(file, offset);
     const auto returns_errno = file.fops && file.fops->write_returns_errno;
     return transfer_segments(buffers, [&](const IoVec& vec) {
@@ -267,7 +294,7 @@ i64 write_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset) {
     });
 }
 
-i64 pipe_input(fs::File& file, const IoBuffers& buffers) {
+i64 pipe_input(fs::File& file, const IoBuffers& buffers, bool nowait) {
     if (!buffers.bytes) {
         return 0;
     }
@@ -275,7 +302,7 @@ i64 pipe_input(fs::File& file, const IoBuffers& buffers) {
     if (!detail::prepare_input(buffers, size)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    return fs::read_pipe(file, size, 0, {syscall::copy_to_present_user, buffers});
+    return fs::read_pipe(file, size, 0, {syscall::copy_to_present_user, buffers}, nowait);
 }
 
 }  // namespace
@@ -398,6 +425,7 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     if (command == MINIOS_PROC_LINUX_GETFL_COMMAND) {
+        sync::IrqLockGuard guard(file->position_lock);
         auto mask = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK | fs::MINIOS_FS_PIPE_NONBLOCK_MASK;
         if (file->inode && file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIDFD_TYPE) {
             mask |= fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
@@ -405,6 +433,7 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
         return file->flags & mask;
     }
     if (command == MINIOS_PROC_LINUX_SETFL_COMMAND) {
+        sync::IrqLockGuard guard(file->position_lock);
         constexpr u32 MINIOS_PROC_LINUX_SETFL_SUPPORTED_MASK =
             fs::MINIOS_FS_PIPE_NONBLOCK_MASK | fs::MINIOS_FS_OPEN_APPEND_MASK;
         file->flags = (file->flags & ~MINIOS_PROC_LINUX_SETFL_SUPPORTED_MASK) |
@@ -507,12 +536,13 @@ i64 read_segment(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     return static_cast<i64>(received);
 }
 
-i64 read_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset, fs::File* console = nullptr) {
+i64 read_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset, fs::File* console = nullptr,
+                 bool nowait = false) {
     if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
-        return socket_read(file, buffers);
+        return socket_read(file, buffers, nowait);
     }
     if (!console && file.inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
-        return pipe_input(file, buffers);
+        return pipe_input(file, buffers, nowait);
     }
     if (!console && file.fops == &MINIOS_PROC_LINUX_STDIN_OPS) {
         return 0;
@@ -581,7 +611,7 @@ i64 file_write_at(fs::File* file, vaddr_t src, usize count, u64 offset) {
     return error ? error : write_buffers(*file, {&part, 1, count}, &offset);
 }
 
-i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* offset) {
+i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* offset, u32 flags) {
     const auto error = check_access(file, write, offset);
     if (error || !count) {
         return error;
@@ -591,10 +621,33 @@ i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* 
     if (loaded || !vectors.buffers().bytes) {
         return loaded;
     }
-    if (write) {
-        return write_buffers(*file, vectors.buffers(), offset);
+    if (flags & ~MINIOS_PROC_LINUX_RWF_ALLOWED_MASK) {
+        return MINIOS_PROC_LINUX_RWF_UNSUPPORTED_ERROR;
     }
-    return read_buffers(*file, vectors.buffers(), offset);
+    if ((flags & MINIOS_PROC_LINUX_RWF_PLACEMENT_MASK) == MINIOS_PROC_LINUX_RWF_PLACEMENT_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto nowait = (flags & MINIOS_PROC_LINUX_RWF_NOWAIT_FLAG) != 0;
+    const auto type = file->inode->type;
+    const auto stream =
+        type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE || type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE;
+    if (nowait && !stream) {
+        return MINIOS_PROC_LINUX_RWF_UNSUPPORTED_ERROR;
+    }
+    if (!write) {
+        return read_buffers(*file, vectors.buffers(), offset, nullptr, nowait);
+    }
+    const auto written = write_buffers(*file, vectors.buffers(), offset, flags);
+    // Writeback may block. Both the offset and inode mutation locks have
+    // been released, and the caller still pins the original open file.
+    const auto flush =
+        type == fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE && (flags & MINIOS_PROC_LINUX_RWF_FLUSH_MASK);
+    if (written > 0 && flush) {
+        if (!fs::fsync(file)) {
+            return MINIOS_PROC_LINUX_EIO_CODE;
+        }
+    }
+    return written;
 }
 
 }  // namespace detail

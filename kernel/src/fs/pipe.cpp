@@ -132,7 +132,7 @@ isize read_notifications(detail::WatchBuffer& queue, void* buffer, usize length,
     return static_cast<isize>(copied);
 }
 
-isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) {
+isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish, bool nowait = false) {
     auto* end = static_cast<PipeEnd*>(f->priv);
     if (!end || end->is_write) {
         return -1;
@@ -142,7 +142,7 @@ isize receive(File* f, void* buf, usize len, vaddr_t address, PipeSink publish) 
     if (len == 0) {
         return 0;
     }
-    const auto nonblocking = (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
+    const auto nonblocking = nowait || (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
     auto* dst = static_cast<u8*>(buf);
     usize got = 0;
     for (;;) {
@@ -198,7 +198,7 @@ isize pipe_read(File* file, void* buf, usize len) {
     return receive(file, buf, len, 0, nullptr);
 }
 
-isize pipe_write(File* f, const void* buf, usize len) {
+isize send_pipe(File* f, const void* buf, usize len, bool nowait) {
     auto* end = static_cast<PipeEnd*>(f->priv);
     if (!end || !end->is_write) {
         return -1;
@@ -209,7 +209,7 @@ isize pipe_write(File* f, const void* buf, usize len) {
     }
 
     const auto* src = static_cast<const u8*>(buf);
-    const auto nonblocking = (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
+    const auto nonblocking = nowait || (f->flags & MINIOS_FS_PIPE_NONBLOCK_MASK) != 0;
     const auto required = len <= MINIOS_FS_PIPE_ATOMIC_BYTES ? len : 1;
     usize written = 0;
     while (written < len) {
@@ -259,6 +259,10 @@ isize pipe_write(File* f, const void* buf, usize len) {
         }
     }
     return static_cast<isize>(written);
+}
+
+isize pipe_write(File* f, const void* buf, usize len) {
+    return send_pipe(f, buf, len, false);
 }
 
 u32 pipe_poll(File* f, sched::WaitQueueHead** out_wq) {
@@ -377,11 +381,18 @@ File* attach_end(PipeBuf* pipe, bool is_write) {
 }
 }  // namespace
 
-isize read_pipe(File& file, usize len, vaddr_t address, PipeSink publish) {
+isize read_pipe(File& file, usize len, vaddr_t address, PipeSink publish, bool nowait) {
     if (file.fops != &MINIOS_FS_PIPE_FILE_OPS || !publish) {
         return -1;
     }
-    return receive(&file, nullptr, len, address, publish);
+    return receive(&file, nullptr, len, address, publish, nowait);
+}
+
+isize write_pipe_nowait(File& file, const void* data, usize len) {
+    if (file.fops != &MINIOS_FS_PIPE_FILE_OPS) {
+        return -1;
+    }
+    return send_pipe(&file, data, len, true);
 }
 
 WatchQueue* pipe_watch_queue(const File& file) {

@@ -204,7 +204,7 @@ isize pc_file_write(File* file, const void* buf, usize len) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
     }
     sync::IrqLockGuard io(ino->io_lock);
-    auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? ino->size : file->offset;
+    auto position = file->append_requested() ? ino->size : file->offset;
     if (position > ino->max_bytes || len > ino->max_bytes - position) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_TOO_LARGE_CODE);
     }

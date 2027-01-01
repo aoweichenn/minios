@@ -155,13 +155,63 @@ bool vector_snapshot(decltype(STDIN_FILENO) fd) {
     return syscall(SYS_readv, fd, 1, 0) == 0 && lseek(fd, 0, SEEK_CUR) == MINIOS_LAB_VECTOR_FINAL_OFFSET;
 }
 
+bool vector_v2(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_VECTOR_DSYNC_FLAG = 0x02;
+    constexpr auto MINIOS_LAB_VECTOR_SYNC_FLAG = 0x04;
+    constexpr auto MINIOS_LAB_VECTOR_APPEND_FLAG = 0x10;
+    constexpr auto MINIOS_LAB_VECTOR_NOAPPEND_FLAG = 0x20;
+    constexpr auto MINIOS_LAB_VECTOR_INVALID_FLAG = 0x10000;
+    constexpr auto MINIOS_LAB_VECTOR_BOTH_FLAGS = MINIOS_LAB_VECTOR_APPEND_FLAG | MINIOS_LAB_VECTOR_NOAPPEND_FLAG;
+    constexpr char MINIOS_LAB_VECTOR_UPDATED_TEXT[] = "YbcdefX";
+    constexpr auto MINIOS_LAB_VECTOR_UPDATED_BYTES = sizeof(MINIOS_LAB_VECTOR_UPDATED_TEXT) - 1;
+    auto marker = MINIOS_LAB_VECTOR_UPDATED_TEXT[MINIOS_LAB_VECTOR_UPDATED_BYTES - 1];
+    const iovec part{&marker, 1};
+    if (lseek(fd, 1, SEEK_SET) != 1) {
+        return false;
+    }
+    const auto append = MINIOS_LAB_VECTOR_APPEND_FLAG | MINIOS_LAB_VECTOR_DSYNC_FLAG;
+    if (syscall(SYS_pwritev2, fd, &part, 1, 0, 0, append) != 1 || lseek(fd, 0, SEEK_CUR) != 1) {
+        return false;
+    }
+    if ((fcntl(fd, F_GETFL) & O_APPEND) || fcntl(fd, F_SETFL, O_APPEND)) {
+        return false;
+    }
+    marker = MINIOS_LAB_VECTOR_UPDATED_TEXT[0];
+    const auto overwrite = MINIOS_LAB_VECTOR_NOAPPEND_FLAG | MINIOS_LAB_VECTOR_SYNC_FLAG;
+    if (syscall(SYS_pwritev2, fd, &part, 1, 0, 0, overwrite) != 1 || !(fcntl(fd, F_GETFL) & O_APPEND)) {
+        return false;
+    }
+    if (syscall(SYS_pwritev2, fd, &part, 1, 0, 0, MINIOS_LAB_VECTOR_BOTH_FLAGS) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_preadv2, fd, &part, 1, 0, 0, MINIOS_LAB_VECTOR_INVALID_FLAG) != -1 || errno != EOPNOTSUPP) {
+        return false;
+    }
+    char data[sizeof(MINIOS_LAB_VECTOR_UPDATED_TEXT)]{};
+    const iovec all{data, sizeof(data)};
+    if (syscall(SYS_preadv2, fd, &all, 1, 0, 0, 0) != MINIOS_LAB_VECTOR_UPDATED_BYTES) {
+        return false;
+    }
+    if (memcmp(data, MINIOS_LAB_VECTOR_UPDATED_TEXT, sizeof(data)) || lseek(fd, 0, SEEK_CUR) != 1) {
+        return false;
+    }
+    if (syscall(SYS_preadv2, fd, &part, 1, -1, 0, 0) != 1 || marker != MINIOS_LAB_VECTOR_UPDATED_TEXT[1]) {
+        return false;
+    }
+    if (syscall(SYS_pwritev2, fd, &part, 1, -1, 0, 0) != 1) {
+        return false;
+    }
+    return lseek(fd, 0, SEEK_CUR) == MINIOS_LAB_VECTOR_UPDATED_BYTES + 1;
+}
+
 bool check_vector_io() {
     constexpr char MINIOS_LAB_VECTOR_TEST_PATH[] = "/tmp/vector-io";
     const auto fd = open(MINIOS_LAB_VECTOR_TEST_PATH, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         return false;
     }
-    const auto passed = vector_positions(fd) && vector_snapshot(fd);
+    const auto positions = vector_positions(fd) && vector_snapshot(fd);
+    const auto passed = positions && vector_v2(fd);
     const auto closed = close(fd);
     const auto removed = unlink(MINIOS_LAB_VECTOR_TEST_PATH);
     return passed && !(closed || removed);

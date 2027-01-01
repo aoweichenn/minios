@@ -50,7 +50,10 @@ using FileRef = lib::ScopedOwner<fs::File, fs::file_put>;
 // Active Linux task, borrowed file. Capture up to IOV_MAX entries before
 // transferring data. O(entries + bytes), allocates above the inline limit.
 // A supplied offset is private to the call. Returns bytes or negative errno.
-[[nodiscard]] i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* offset = nullptr);
+// The optional RV64 RWF flags apply only to this call. Unsupported nonblocking
+// backends and atomic-write requests fail before any data is transferred.
+[[nodiscard]] i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* offset = nullptr,
+                            u32 flags = 0);
 // 按显式文件偏移读写普通文件；偏移限制在函数内，不改变共享打开描述符的位置。
 [[nodiscard]] i64 file_read_at(fs::File* file, vaddr_t dst, usize count, u64 offset);
 [[nodiscard]] i64 file_write_at(fs::File* file, vaddr_t src, usize count, u64 offset);

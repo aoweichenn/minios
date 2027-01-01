@@ -378,7 +378,7 @@ isize cow_file_write(File* file, const void* buf, usize len) {
     }
     auto error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
     u64 splits = 0;
-    auto position = (file->flags & MINIOS_FS_OPEN_APPEND_MASK) ? new_fn->size : file->offset;
+    auto position = file->append_requested() ? new_fn->size : file->offset;
 
     usize done = 0;
     const auto* src = static_cast<const u8*>(buf);

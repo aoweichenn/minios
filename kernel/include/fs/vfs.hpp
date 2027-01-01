@@ -450,6 +450,12 @@ struct DirectorySnapshot {
     usize count = 0;
 };
 
+enum class WritePlacement : u8 {
+    MINIOS_FS_WRITE_PLACEMENT_DEFAULT,
+    MINIOS_FS_WRITE_PLACEMENT_APPEND,
+    MINIOS_FS_WRITE_PLACEMENT_OFFSET,
+};
+
 // Layer 1: File (represents an open file description with independent offset &
 // FileOps)
 struct File {
@@ -462,6 +468,15 @@ struct File {
     sync::IrqSpinLock position_lock;
     u64 offset = 0;
     u32 flags = 0;
+    // Regular-file writes only. The inode mutation lock protects this
+    // per-request override; shared descriptor flags never include it.
+    WritePlacement placement = WritePlacement::MINIOS_FS_WRITE_PLACEMENT_DEFAULT;
+    [[nodiscard]] bool append_requested() const {
+        if (this->placement == WritePlacement::MINIOS_FS_WRITE_PLACEMENT_DEFAULT) {
+            return (this->flags & MINIOS_FS_OPEN_APPEND_MASK) != 0;
+        }
+        return this->placement == WritePlacement::MINIOS_FS_WRITE_PLACEMENT_APPEND;
+    }
     lib::Atomic<u32> refcount{1};
     const FileOps* fops = nullptr;
     void* priv = nullptr;
@@ -478,7 +493,7 @@ struct File {
 // 构造和析构本身不分配。每次 write 返回实际字节数或负错误码，后端可能分配内存。
 class FileWriter {
 public:
-    explicit FileWriter(File& file);
+    explicit FileWriter(File& file, WritePlacement placement = WritePlacement::MINIOS_FS_WRITE_PLACEMENT_DEFAULT);
     ~FileWriter();
     FileWriter(const FileWriter&) = delete;
     FileWriter& operator=(const FileWriter&) = delete;

@@ -337,6 +337,10 @@ RV64 系统调用 `getrusage`（165）接受 `RUSAGE_SELF`、`RUSAGE_THREAD` 和
 
 依次为 `minflt`、`cminflt`、`majflt`、`cmajflt`、`utime`、`stime`、`cutime` 和 `cstime`。以 `c` 开头的字段累计已收割的子进程及其已收割后代，等待停止和继续事件不重复累计。`utime` 和 `stime` 分别按 100 Hz 报告用户态和内核态时间。
 
+### `preadv2` 和 `pwritev2`（待验证）
+
+RV64 `preadv2`（286）、`pwritev2`（287）从第六个参数取得标志。偏移 `-1` 使用并推进共享位置，也可用于管道和套接字。`RWF_APPEND` 和 `RWF_NOAPPEND` 仅覆盖本次写入的追加行为，同时传入返回 `EINVAL`。普通文件支持 `RWF_SYNC` 和 `RWF_DSYNC`；`RWF_HIPRI` 作为提示接受，当前仍使用常规完成通知。管道和套接字接受 `RWF_NOWAIT`，其他后端的 `RWF_NOWAIT`、`RWF_ATOMIC` 和未知标志返回 `EOPNOTSUPP`。
+
 ### 向量读写（待验证）
 
 RV64 `readv`（65）、`writev`（66）、`preadv`（69）、`pwritev`（70）按顺序处理向量，一次调用只计一次 `syscr` 或 `syscw`。零段返回 0，超过 1,024 段或单段长度超出有符号范围返回 `EINVAL`。定位调用以第四个参数作为完整 64 位偏移，负值返回 `EINVAL`，管道和套接字返回 `ESPIPE`，成功和短传输均保留原位置。普通文件遇到 EOF 或后续数据复制错误时返回已有进度。

@@ -6452,16 +6452,18 @@ isize write(File* file, const void* buf, usize len) {
     return write_chunk(file, buf, len);
 }
 
-FileWriter::FileWriter(File& file) : file_(file) {
+FileWriter::FileWriter(File& file, WritePlacement placement) : file_(file) {
     if (file.inode && file.inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         this->position_irq_ = file.position_lock.lock_irqsave();
         this->mutation_irq_ = file.inode->mutation_lock.lock_irqsave();
+        file.placement = placement;
         this->locked_ = true;
     }
 }
 
 FileWriter::~FileWriter() {
     if (this->locked_) {
+        this->file_.placement = WritePlacement::MINIOS_FS_WRITE_PLACEMENT_DEFAULT;
         this->file_.inode->mutation_lock.unlock_irqrestore(this->mutation_irq_);
         this->file_.position_lock.unlock_irqrestore(this->position_irq_);
     }

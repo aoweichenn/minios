@@ -19,7 +19,11 @@ struct WatchQueue;
 // 调用者持有读端引用。等待时不持锁。锁内向回调借出连续前缀，回调不得阻塞、缺页或保留指针。
 // 回调失败不消费数据。返回实际字节数或负 errno，O(len)，不分配。
 using PipeSink = lib::ReceiveCopy;
-[[nodiscard]] isize read_pipe(File& file, usize len, vaddr_t dst, PipeSink publish);
+[[nodiscard]] isize read_pipe(File& file, usize len, vaddr_t dst, PipeSink publish, bool nowait = false);
+// Borrow a write end and kernel data. Preserves PIPE_BUF atomicity, never
+// waits for space or changes status flags. O(len), no allocation; returns
+// progress, -1 for a broken pipe or negative errno.
+[[nodiscard]] isize write_pipe_nowait(File& file, const void* data, usize len);
 
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
 // 单次实验结束并回收子进程后调用，返回已完成管道中传输量最大的一根并清空样本。

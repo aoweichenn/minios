@@ -12,6 +12,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 
@@ -231,7 +232,13 @@ bool udp_vectors(decltype(STDIN_FILENO) client, decltype(STDIN_FILENO) server) {
     if (writev(client, parts, MINIOS_LAB_IPV6_VECTOR_PAIR_COUNT) != MINIOS_LAB_IPV6_VECTOR_FULL_BYTES) {
         return false;
     }
-    if (!send_text(client, MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT)) {
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_NOWAIT_FLAG = 0x08;
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES = sizeof(MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT) - 1;
+    char next[sizeof(MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT)]{};
+    memcpy(next, MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT, sizeof(next));
+    const iovec message{next, MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES};
+    if (syscall(SYS_pwritev2, client, &message, 1, -1, 0, MINIOS_LAB_IPV6_VECTOR_NOWAIT_FLAG) !=
+        MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES) {
         return false;
     }
     char text[sizeof(MINIOS_LAB_IPV6_VECTOR_FULL_TEXT)]{};
@@ -242,10 +249,16 @@ bool udp_vectors(decltype(STDIN_FILENO) client, decltype(STDIN_FILENO) server) {
     if (memcmp(text, MINIOS_LAB_IPV6_VECTOR_FULL_TEXT, sizeof(text))) {
         return false;
     }
-    constexpr auto MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES = sizeof(MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT) - 1;
     const auto remaining = recv(server, text, sizeof(text), MSG_DONTWAIT);
-    return remaining == MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES &&
-           !memcmp(text, MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT, MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES);
+    if (remaining != MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES || memcmp(text, next, MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES)) {
+        return false;
+    }
+    const auto empty = syscall(SYS_preadv2, server, target, MINIOS_LAB_IPV6_VECTOR_PAIR_COUNT, -1, 0,
+                               MINIOS_LAB_IPV6_VECTOR_NOWAIT_FLAG);
+    if (empty != -1 || errno != EAGAIN) {
+        return false;
+    }
+    return !(fcntl(server, F_GETFL) & O_NONBLOCK);
 }
 
 int32_t udp() {

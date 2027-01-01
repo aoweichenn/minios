@@ -137,6 +137,8 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 ### 显式大页
 
+开发版持久池（待验证）：`/proc/sys/vm/nr_hugepages` 和 `nr_overcommit_hugepages` 分别读写持久页数及临时页上限，要求初始用户命名空间的 `CAP_SYS_ADMIN` 才能修改。两项都接受 0～16 的十进制页数，非法输入返回 `EINVAL`，合计最多实际分配 16 张。增大持久池后应读回实际页数，缩小不会撤销已有映射。
+
 `mmap` 支持 `MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB`，可加 `MAP_HUGE_2MB`、`MAP_NORESERVE`。长度向上取整到 2 MiB。要求初始用户命名空间的 `CAP_IPC_LOCK`。其他页大小返回 `EINVAL`。预留失败返回 `ENOMEM`；合法访问因物理块或缺页限额不足而失败时发送 `SIGBUS`。`munmap` 和 `mprotect` 不能切开显式大页。
 
 开发版共享映射（待验证）：以 `MAP_SHARED` 代替 `MAP_PRIVATE` 时，父子进程共享匿名大页，支持 fork 前后首次访问。`mprotect` 只改变调用者所在地址空间的权限。整页 `MADV_DONTNEED` 解除本地翻译，再次访问可读到原共享内容。

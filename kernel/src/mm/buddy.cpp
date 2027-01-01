@@ -23,6 +23,10 @@ struct FreeArea {
 
 constinit detail::PageIndex g_index;
 constinit FreeArea g_areas[MINIOS_MM_BUDDY_MAX_ORDER + 1];
+// All fields and the idle list are protected by g_lock. A retained block
+// is outside the buddy free lists and carries no cgroup charge.
+constinit HugePoolStats g_huge{.overcommit = MINIOS_MM_HUGETLB_POOL_LIMIT};
+constinit lib::ListHead g_huge_idle{};
 u64 g_total_pages = 0;
 u64 g_managed_pages = 0;
 u64 g_free_pages = 0;
@@ -254,6 +258,91 @@ u32 put_page(paddr_t pa) {
     return prev - 1;
 }
 
+HugePoolStats hugetlb_pool() {
+    sync::IrqLockGuard guard(g_lock);
+    return g_huge;
+}
+
+bool set_hugetlb_overcommit(u64 pages) {
+    if (pages > MINIOS_MM_HUGETLB_POOL_LIMIT) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_lock);
+    g_huge.overcommit = pages;
+    return true;
+}
+
+bool set_hugetlb_persistent(u64 pages) {
+    if (pages > MINIOS_MM_HUGETLB_POOL_LIMIT) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_lock);
+    while (g_huge.total < pages) {
+        const auto pa = take_block(MINIOS_MM_BUDDY_HUGE_ORDER);
+        if (!pa) {
+            break;
+        }
+        auto* const page = g_index.find(pa);
+        g_huge_idle.push_back(&page->link);
+        ++g_huge.idle;
+        ++g_huge.total;
+    }
+    while (g_huge.total > pages && g_huge.idle) {
+        auto* const page = lib::container_of(g_huge_idle.pop_front(), &Page::link);
+        --g_huge.idle;
+        --g_huge.total;
+        page->refcount.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        coalesce(page, g_index.address(*page), MINIOS_MM_BUDDY_HUGE_ORDER);
+    }
+    g_huge.persistent = pages < g_huge.total ? pages : g_huge.total;
+    return true;
+}
+
+Page* take_hugetlb() {
+    sync::IrqLockGuard guard(g_lock);
+    if (auto* const link = g_huge_idle.pop_front()) {
+        --g_huge.idle;
+        return lib::container_of(link, &Page::link);
+    }
+    if (g_huge.total >= MINIOS_MM_HUGETLB_POOL_LIMIT || g_huge.total >= g_huge.persistent + g_huge.overcommit) {
+        return nullptr;
+    }
+    const auto pa = take_block(MINIOS_MM_BUDDY_HUGE_ORDER);
+    if (!pa) {
+        return nullptr;
+    }
+    ++g_huge.total;
+    return g_index.find(pa);
+}
+
+void mark_hugetlb_resident() {
+    sync::IrqLockGuard guard(g_lock);
+    KASSERT(g_huge.resident < g_huge.total - g_huge.idle, "hugetlb charge without reservation");
+    ++g_huge.resident;
+}
+
+static void recycle_hugetlb(Page& page, paddr_t pa) {
+    const auto& charge = page.hugetlb;
+    const auto resident = charge.resident != nullptr;
+    proc::container::release_hugetlb(charge.reservation, charge.resident, resident && charge.accounted);
+    // Releasing the charge can destroy a cgroup. Do it before g_lock.
+    sync::IrqLockGuard guard(g_lock);
+    if (resident) {
+        KASSERT(g_huge.resident, "hugetlb resident underflow");
+        --g_huge.resident;
+    }
+    page.flags = 0;
+    new (&page.slab) SlabMetadata{};
+    if (g_huge.total > g_huge.persistent) {
+        --g_huge.total;
+        coalesce(&page, pa, MINIOS_MM_BUDDY_HUGE_ORDER);
+        return;
+    }
+    page.refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    g_huge_idle.push_back(&page.link);
+    ++g_huge.idle;
+}
+
 u32 put_huge_page(paddr_t pa) {
     auto* const page = pa_to_page(pa);
     KASSERT(page != nullptr, "put_huge_page invalid physical address");
@@ -261,8 +350,8 @@ u32 put_huge_page(paddr_t pa) {
     KASSERT(prev > 0, "put_huge_page refcount underflow");
     if (prev == 1) {
         if (page->is_hugetlb()) {
-            const auto& charge = page->hugetlb;
-            proc::container::release_hugetlb(charge.reservation, charge.resident, charge.resident && charge.accounted);
+            recycle_hugetlb(*page, pa);
+            return 0;
         }
         page->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
         free_pages(pa, MINIOS_MM_BUDDY_HUGE_ORDER);

@@ -28436,6 +28436,63 @@ bool cgroup_hugetlb_shared_mapping() {
            cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "0\n");
 }
 
+constexpr char MINIOS_LAB_FS_HUGE_POOL_TARGET[] = "/proc/sys/vm/nr_hugepages";
+constexpr char MINIOS_LAB_FS_HUGE_POOL_SURPLUS[] = "/proc/sys/vm/nr_overcommit_hugepages";
+constexpr char MINIOS_LAB_FS_HUGE_POOL_DEFAULT[] = "16\n";
+constexpr char MINIOS_LAB_FS_HUGE_POOL_EMPTY[] = "0\n";
+
+bool cgroup_hugetlb_pool_checks() {
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_SINGLE[] = "1\n";
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_EXCESS[] = "17\n";
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_NEGATIVE[] = "-1\n";
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_INFO[] = "/proc/meminfo";
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_AVAILABLE[] =
+        "HugePages_Total: 1\nHugePages_Free: 1\nHugePages_Rsvd: 0\nHugePages_Surp: 0\n";
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_IN_USE[] =
+        "HugePages_Total: 1\nHugePages_Free: 0\nHugePages_Rsvd: 0\nHugePages_Surp: 1\n";
+    if (!cgroup_file_matches(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_EMPTY) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_DEFAULT)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_EXCESS, EINVAL) ||
+        !write_text_to_path_errno(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_NEGATIVE, EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_EMPTY)) {
+        return false;
+    }
+    const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
+    if (mmap(nullptr, length, PROT_READ, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS, -1, 0) != MAP_FAILED || errno != ENOMEM) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_SINGLE) ||
+        !cgroup_file_contains(MINIOS_LAB_FS_HUGE_POOL_INFO, MINIOS_LAB_FS_HUGE_POOL_AVAILABLE)) {
+        return false;
+    }
+    auto* const page = mmap(nullptr, length, PROT_READ | PROT_WRITE, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS, -1, 0);
+    if (page == MAP_FAILED) {
+        return false;
+    }
+    *static_cast<volatile uint8_t*>(page) = 1;
+    if (munmap(page, length) ||
+        !cgroup_file_contains(MINIOS_LAB_FS_HUGE_POOL_INFO, MINIOS_LAB_FS_HUGE_POOL_AVAILABLE)) {
+        return false;
+    }
+    auto* const reused = mmap(nullptr, length, PROT_READ, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS, -1, 0);
+    if (reused == MAP_FAILED || *static_cast<volatile uint8_t*>(reused) != 0) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_EMPTY) ||
+        !cgroup_file_contains(MINIOS_LAB_FS_HUGE_POOL_INFO, MINIOS_LAB_FS_HUGE_POOL_IN_USE)) {
+        return false;
+    }
+    if (*static_cast<volatile uint8_t*>(reused) || munmap(reused, length)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_HUGE_POOL_RELEASED[] = "HugePages_Total: 0\n";
+    return cgroup_file_contains(MINIOS_LAB_FS_HUGE_POOL_INFO, MINIOS_LAB_FS_HUGE_POOL_RELEASED);
+}
+
 bool cgroup_hugetlb_worker() {
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, "0\n")) {
         return false;
@@ -28448,6 +28505,17 @@ bool cgroup_hugetlb_worker() {
     }
     if (running_minios() && !cgroup_hugetlb_shared_mapping()) {
         return false;
+    }
+    if (running_minios()) {
+        const auto passed = cgroup_hugetlb_pool_checks();
+        const auto reset = write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_EMPTY);
+        const auto restored = write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_DEFAULT);
+        if (!reset || !restored) {
+            return false;
+        }
+        if (!passed) {
+            return false;
+        }
     }
     if (!write_text_to_path(MINIOS_LAB_FS_HUGETLB_MAX, "0\n")) {
         return false;

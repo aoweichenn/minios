@@ -26,7 +26,7 @@ struct SharedHugeObject {
     };
     lib::Atomic<u32> refs{1};
     sync::IrqSpinLock lock;
-    Slot slots[proc::MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES]{};
+    Slot slots[MINIOS_MM_HUGETLB_POOL_LIMIT]{};
     usize count = 0;
 };
 
@@ -45,12 +45,11 @@ Page* reserve_block(MmStruct& space, vaddr_t address) {
     if (!owner) {
         return nullptr;
     }
-    const auto pa = buddy::alloc_pages(sv39::MINIOS_MM_SV39_INDEX_BITS);
-    if (!pa) {
+    auto* const page = buddy::take_hugetlb();
+    if (!page) {
         proc::container::release_hugetlb(owner, nullptr, false);
         return nullptr;
     }
-    auto* const page = buddy::pa_to_page(pa);
     page->flags = MINIOS_MM_PAGE_HUGE_MASK | MINIOS_MM_PAGE_PINNED_MASK;
     new (&page->hugetlb) HugeTlbMetadata{owner, nullptr, {address}};
     return page;
@@ -83,6 +82,7 @@ Page* activate(MmStruct& space, vaddr_t base, Page* reserved) {
     auto* const page = reserved ? reserved : fresh.release();
     page->hugetlb.resident = resident;
     page->hugetlb.accounted = accounted;
+    buddy::mark_hugetlb_resident();
     return page;
 }
 
@@ -104,7 +104,7 @@ Page* materialize(MmStruct& space, vaddr_t base) {
 }
 
 void add_slot(SharedHugeObject& object, vaddr_t base, Page* page) {
-    KASSERT(object.count < proc::MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES, "shared huge page budget");
+    KASSERT(object.count < MINIOS_MM_HUGETLB_POOL_LIMIT, "shared huge page budget");
     object.slots[object.count] = {base, page};
     ++object.count;
 }

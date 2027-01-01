@@ -16,6 +16,14 @@ struct BuddyStats {
     u64 free_blocks[MINIOS_MM_BUDDY_MAX_ORDER + 1];
 };
 
+struct HugePoolStats {
+    u64 persistent = 0;
+    u64 overcommit = 0;
+    u64 total = 0;
+    u64 idle = 0;
+    u64 resident = 0;
+};
+
 namespace buddy {
 
 // 仅由启动核调用。预留内核与页描述符，跳过固件、DTB 和内存空洞。
@@ -48,6 +56,18 @@ paddr_t page_to_pa(const Page* page);
 u32 get_page(paddr_t pa);
 u32 put_page(paddr_t pa);
 u32 put_huge_page(paddr_t pa);
+// Explicit 2 MiB blocks only. Under the buddy lock, borrow an idle block
+// or grow within the surplus budget. Null on exhaustion. Caller installs
+// charge metadata before publication and zeroes before mapping. Mark each
+// newly resident block once; the last put_huge_page returns it to the pool.
+[[nodiscard]] Page* take_hugetlb();
+void mark_hugetlb_resident();
+// Resize at most MINIOS_MM_HUGETLB_POOL_LIMIT blocks. Invalid counts leave
+// the pool unchanged. Growth stops at physical exhaustion; read back the
+// achieved size. Outstanding blocks are never revoked. No heap allocation.
+[[nodiscard]] bool set_hugetlb_persistent(u64 pages);
+[[nodiscard]] bool set_hugetlb_overcommit(u64 pages);
+[[nodiscard]] HugePoolStats hugetlb_pool();
 // 拆分为单独的基础页，继承首页引用计数。
 void split_compound_huge_page(paddr_t pa);
 

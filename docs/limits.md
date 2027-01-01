@@ -187,7 +187,9 @@ HMAC_DRBG 使用 SHA-256，每次最多生成 256 字节并更新状态。两次
 
 固定地址替换（待验证）在撤销旧映射之前先分配新描述符和预留块。旧、新预留短时同时占用全机和分组额度；额度不足时返回 `ENOMEM` 并保留旧地址内容。`MAP_NORESERVE` 跳过新预留，缺页时仍受额度限制。
 
-`MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES` 限制全机最多同时持有 16 张 2 MiB 显式大页（32 MiB）。每张取自伙伴分配器的一个连续 9 阶块；受可用连续物理内存约束，启动时不预分配。`/proc/meminfo` 的 `HugePages_Total` 是已取出的块数，`HugePages_Free` 和 `HugePages_Rsvd` 是已预留、尚未缺页的块数。进程 `HugetlbPages` 只统计已映射的显式大页。普通透明大页仍走原有 RSS 与可拆分页路径。
+`MINIOS_MM_HUGETLB_POOL_LIMIT` 限制全机最多同时持有 16 张 2 MiB 显式大页（32 MiB）。每张取自伙伴分配器的一个连续 9 阶块。启动时持久池为空，允许临时分配 16 张。持久池调整（待验证）优先接纳已有临时页，再分配空闲块，连续内存不足时只保留实际获得的数量。缩小时先归还空闲块，在用的超额块在最后释放时归还。池中空闲块没有 cgroup 费用，复用时在首次映射前清零。
+
+`/proc/meminfo` 的 `HugePages_Total` 包括持久和临时块，`HugePages_Free` 包括池中空闲块与已预留、尚未缺页的块，`HugePages_Rsvd` 只计后者，`HugePages_Surp` 等于总量减去持久池大小。进程 `HugetlbPages` 只统计已映射的显式大页。普通透明大页仍走原有 RSS 与可拆分页路径。
 
 预留和驻留分别沿发起任务的资源域向祖先检查限额，迁组后两项可能归属不同组。预留在首次访问后继续计数，最后一次物理引用释放时归还。占用尚未清零的组不能删除。未使用的私有预留不随 fork 复制；子进程首次访问和写时复制会另取块。`memory_hugetlb_accounting` 使新驻留页同时计入本组和祖先的 `memory.current`、`memory.stat` 的 `hugetlb` 和 `memory.max`，重新挂载不追溯既有页。整页 `MADV_DONTNEED` 解除现有翻译，再次访问可能重新申请物理块。
 

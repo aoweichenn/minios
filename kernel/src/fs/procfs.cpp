@@ -97,7 +97,22 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYS_YAMA_DIR_KIND = 66,
     MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND = 67,
     MINIOS_FS_PROCFS_SCHEDSTAT_KIND = 68,
+    MINIOS_FS_PROCFS_SYS_VM_DIR_KIND = 69,
+    MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND = 70,
+    MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_KIND = 71,
 };
+
+constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
+constexpr u64 MINIOS_FS_PROCFS_NR_HUGEPAGES_INO = 127;
+constexpr u64 MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_INO = 128;
+constexpr char MINIOS_FS_PROCFS_SYS_VM_NAME[] = "vm";
+constexpr char MINIOS_FS_PROCFS_NR_HUGEPAGES_NAME[] = "nr_hugepages";
+constexpr char MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_NAME[] = "nr_overcommit_hugepages";
+
+bool huge_pool_setting(ProcEntryKind kind) {
+    return kind == ProcEntryKind::MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND ||
+           kind == ProcEntryKind::MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_KIND;
+}
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
@@ -1006,9 +1021,17 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     usize total = 0;
 
+    if (huge_pool_setting(kind)) {
+        const auto huge = mm::buddy::hugetlb_pool();
+        const auto value =
+            kind == ProcEntryKind::MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND ? huge.persistent : huge.overcommit;
+        return lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, "%lu\n", value);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND) {
-        const auto huge = proc::container::hugetlb_snapshot(*proc::container::root_cgroup());
-        const auto pending = huge.reserved - huge.current;
+        const auto huge = mm::buddy::hugetlb_pool();
+        const auto free = huge.total - huge.resident;
+        const auto pending = free - huge.idle;
+        const auto surplus = huge.total - huge.persistent;
         mm::BuddyStats bs = mm::buddy::stats();
         mm::slub::SlubStats ss = mm::slub::stats();
         PageCacheStats ps = page_cache::stats();
@@ -1019,10 +1042,10 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                "SlubLive:   %lu objects\n"
                                "PageCache:  %lu pages (dirty=%lu, hits=%lu, misses=%lu)\n"
                                "HugePages_Total: %lu\nHugePages_Free: %lu\nHugePages_Rsvd: %lu\n"
-                               "HugePages_Surp: 0\nHugepagesize: %lu kB\nHugetlb: %lu kB\n",
+                               "HugePages_Surp: %lu\nHugepagesize: %lu kB\nHugetlb: %lu kB\n",
                                bs.total_pages * 4UL, bs.free_pages * 4UL, ss.active_slabs, ss.live_objects,
-                               ps.cached_pages, ps.dirty_pages, ps.hits, ps.misses, huge.reserved, pending, pending,
-                               MINIOS_FS_PROCFS_HUGETLB_KIB, huge.reserved * MINIOS_FS_PROCFS_HUGETLB_KIB);
+                               ps.cached_pages, ps.dirty_pages, ps.hits, ps.misses, huge.total, free, pending, surplus,
+                               MINIOS_FS_PROCFS_HUGETLB_KIB, huge.total * MINIOS_FS_PROCFS_HUGETLB_KIB);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND) {
         DcacheStats ds = dcache_stats();
         total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,
@@ -1150,7 +1173,7 @@ bool writable_map_kind(ProcEntryKind kind) {
 }
 
 bool writable_proc_kind(ProcEntryKind kind) {
-    if (writable_map_kind(kind)) {
+    if (writable_map_kind(kind) || huge_pool_setting(kind)) {
         return true;
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
@@ -1308,7 +1331,7 @@ bool parse_coredump_filter(const char* text, usize length, u64& out, bool& range
     return true;
 }
 
-bool parse_timer_slack_ns(const char* text, usize length, u64& out) {
+bool parse_decimal_setting(const char* text, usize length, u64& out) {
     usize position = 0;
     while (position < length && oom_space(text[position])) {
         ++position;
@@ -1401,7 +1424,21 @@ isize proc_write(File* file, const void* buf, usize len) {
     }
     const auto* const text = static_cast<const char*>(buf);
     i64 result = 0;
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
+    if (huge_pool_setting(kind)) {
+        if (!proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        u64 pages = 0;
+        if (!parse_decimal_setting(text, len, pages)) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto applied = kind == ProcEntryKind::MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND
+                                 ? mm::buddy::set_hugetlb_persistent(pages)
+                                 : mm::buddy::set_hugetlb_overcommit(pages);
+        if (!applied) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
         const auto allowed =
             proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
@@ -1457,7 +1494,7 @@ isize proc_write(File* file, const void* buf, usize len) {
             }
         }
         u64 value = 0;
-        if (!parse_timer_slack_ns(text, len, value)) {
+        if (!parse_decimal_setting(text, len, value)) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
         }
         target->timer_slack_ns = value ? value : sched::MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;
@@ -1915,6 +1952,9 @@ Inode* g_proc_version = nullptr;
 Inode* g_proc_filesystems = nullptr;
 Inode* g_proc_sys_dir = nullptr;
 Inode* g_proc_sys_kernel_dir = nullptr;
+Inode* g_proc_sys_vm_dir = nullptr;
+Inode* g_proc_nr_hugepages = nullptr;
+Inode* g_proc_nr_overcommit_hugepages = nullptr;
 Inode* g_proc_hostname = nullptr;
 Inode* g_proc_domainname = nullptr;
 Inode* g_proc_core_pattern = nullptr;
@@ -1964,6 +2004,9 @@ bool parse_fd(const char* text, u32& out) {
 }
 
 LookupResult proc_sys_lookup(Inode*, const char* name, Inode*) {
+    if (!strcmp(name, MINIOS_FS_PROCFS_SYS_VM_NAME)) {
+        return {g_proc_sys_vm_dir};
+    }
     if (strcmp(name, "kernel") == 0) {
         return {g_proc_sys_kernel_dir};
     }
@@ -1974,7 +2017,7 @@ LookupResult proc_sys_lookup(Inode*, const char* name, Inode*) {
 }
 
 isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"kernel", "fs"};
+    const char* const names[] = {"kernel", "fs", MINIOS_FS_PROCFS_SYS_VM_NAME};
     constexpr usize MINIOS_FS_PROCFS_SYS_COUNT = sizeof(names) / sizeof(names[0]);
     if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_COUNT) {
         return 0;
@@ -1985,7 +2028,7 @@ isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
         memset(&out[i], 0, sizeof(out[i]));
         const auto index = skip + i;
         memcpy(out[i].name, names[index], strlen(names[index]) + 1);
-        out[i].ino = 520 + index;
+        out[i].ino = index == MINIOS_FS_PROCFS_SYS_COUNT - 1 ? MINIOS_FS_PROCFS_SYS_VM_INO : 520 + index;
         out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     }
     return static_cast<isize>(n);
@@ -1994,6 +2037,42 @@ isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
 const InodeOps MINIOS_FS_PROCFS_SYS_INODE_OPS = {
     .lookup = proc_sys_lookup,
     .readdir = proc_sys_readdir,
+};
+
+LookupResult proc_sys_vm_lookup(Inode*, const char* name, Inode*) {
+    if (!strcmp(name, MINIOS_FS_PROCFS_NR_HUGEPAGES_NAME)) {
+        return {g_proc_nr_hugepages};
+    }
+    if (!strcmp(name, MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_NAME)) {
+        return {g_proc_nr_overcommit_hugepages};
+    }
+    return {};
+}
+
+isize proc_sys_vm_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    constexpr const char* MINIOS_FS_PROCFS_SYS_VM_NAMES[] = {MINIOS_FS_PROCFS_NR_HUGEPAGES_NAME,
+                                                             MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_NAME};
+    constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INODES[] = {MINIOS_FS_PROCFS_NR_HUGEPAGES_INO,
+                                                      MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_INO};
+    constexpr usize MINIOS_FS_PROCFS_SYS_VM_COUNT =
+        sizeof(MINIOS_FS_PROCFS_SYS_VM_NAMES) / sizeof(MINIOS_FS_PROCFS_SYS_VM_NAMES[0]);
+    usize count = 0;
+    while (skip < MINIOS_FS_PROCFS_SYS_VM_COUNT && count < max_entries) {
+        auto& entry = out[count];
+        memset(&entry, 0, sizeof(entry));
+        const auto* const name = MINIOS_FS_PROCFS_SYS_VM_NAMES[skip];
+        memcpy(entry.name, name, strlen(name) + 1);
+        entry.ino = MINIOS_FS_PROCFS_SYS_VM_INODES[skip];
+        entry.type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        ++skip;
+        ++count;
+    }
+    return static_cast<isize>(count);
+}
+
+const InodeOps MINIOS_FS_PROCFS_SYS_VM_INODE_OPS = {
+    .lookup = proc_sys_vm_lookup,
+    .readdir = proc_sys_vm_readdir,
 };
 
 LookupResult proc_sys_fs_lookup(Inode*, const char* name, Inode*) {
@@ -3269,6 +3348,23 @@ Superblock* create_procfs() {
     if (!yama_ptrace_scope) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> sys_vm_dir(make_proc_dir(sb.get(), MINIOS_FS_PROCFS_SYS_VM_INO,
+                                                     ProcEntryKind::MINIOS_FS_PROCFS_SYS_VM_DIR_KIND,
+                                                     &MINIOS_FS_PROCFS_SYS_VM_INODE_OPS, 0));
+    if (!sys_vm_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> nr_hugepages(
+        make_proc_file(sb.get(), MINIOS_FS_PROCFS_NR_HUGEPAGES_INO, ProcEntryKind::MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND));
+    lib::ScopedOwner<Inode> nr_overcommit_hugepages(
+        make_proc_file(sb.get(), MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_INO,
+                       ProcEntryKind::MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_KIND));
+    if (!nr_hugepages || !nr_overcommit_hugepages) {
+        return nullptr;
+    }
+    g_proc_sys_vm_dir = sys_vm_dir.release();
+    g_proc_nr_hugepages = nr_hugepages.release();
+    g_proc_nr_overcommit_hugepages = nr_overcommit_hugepages.release();
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();

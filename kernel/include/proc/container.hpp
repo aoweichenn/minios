@@ -4,6 +4,7 @@
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
+#include <mm/page.hpp>
 #include <proc/io_control.hpp>
 #include <sched/task.hpp>
 #include <sync/spinlock.hpp>
@@ -70,7 +71,7 @@ constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG = 1U << 2;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG = 1U << 3;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG = 1U << 4;
-constexpr u64 MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES = 16;
+constexpr u64 MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES = mm::MINIOS_MM_HUGETLB_POOL_LIMIT;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN = 1;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT = 100;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX = 10000;

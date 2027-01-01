@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
+#include <mm/buddy.hpp>
 #include <mm/slub.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
@@ -722,7 +723,17 @@ void check_hugetlb_limits() {
     KASSERT(restored && !child->memory_current_pages, "hugetlb unexpectedly charged to memory");
     KASSERT(hugetlb_snapshot(*child).current == 1, "hugetlb discard refault");
     mm::mm_destroy(space);
+    const auto original_pool = mm::buddy::hugetlb_pool();
+    KASSERT(!original_pool.total && !original_pool.persistent, "unexpected initial huge pool");
+    KASSERT(mm::buddy::set_hugetlb_persistent(1), "grow huge pool");
+    KASSERT(mm::buddy::set_hugetlb_overcommit(0), "disable huge surplus");
+    KASSERT(mm::buddy::hugetlb_pool().idle == 1, "persistent block missing");
     check_shared_hugetlb(*child);
+    const auto recycled = mm::buddy::hugetlb_pool();
+    KASSERT(recycled.idle == 1 && !recycled.resident, "huge page not recycled");
+    KASSERT(mm::buddy::set_hugetlb_persistent(0), "shrink huge pool");
+    KASSERT(mm::buddy::set_hugetlb_overcommit(original_pool.overcommit), "restore huge surplus");
+    KASSERT(!mm::buddy::hugetlb_pool().total, "huge pool retained unused block");
     set_cgroup_mount_flags(flags);
     const auto state = hugetlb_snapshot(*parent);
     KASSERT(!state.reserved && !state.current, "hugetlb teardown leak");

@@ -42,6 +42,8 @@ def qemu_command(kernel, disk):
         ])
     if MINIOS_TEST_COURSE_LESSON_ID >= 7:
         command.extend(["-netdev", "user,id=net0", "-device", "virtio-net-device,netdev=net0"])
+    if MINIOS_TEST_COURSE_LESSON_ID >= 20:
+        command.extend(["-device", "virtio-rng-device"])
     return command
 
 

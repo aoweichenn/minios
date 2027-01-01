@@ -6,6 +6,7 @@
 #include <arch/timer.hpp>
 #include <arch/trap.hpp>
 #include <drivers/plic.hpp>
+#include <drivers/random.hpp>
 #include <fs/vfs.hpp>
 #include <init/boot.hpp>
 #include <lib/kprintf.hpp>
@@ -74,6 +75,9 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
 
     const auto hardware = discover_hardware(dtb_pa);
     mm::init(hardware.memory);
+    if (!drivers::random::init()) {
+        lib::kprintf("[rng] no trusted seed; random service disabled\n");
+    }
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     tests::check_memory();
 #endif

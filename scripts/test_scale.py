@@ -33,7 +33,7 @@ def boot(root, backend, cpus, run):
                    "-netdev", "hubport,id=hub0,hubid=0",
                    "-netdev", "hubport,id=hub1,hubid=0,netdev=net0",
                    "-netdev", "hubport,id=hub2,hubid=0,netdev=net1",
-                   "-device", "virtio-net-device,netdev=hub0"]
+                   "-device", "virtio-net-device,netdev=hub0", "-device", "virtio-rng-device"]
         with log.open("wb") as output:
             subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=60, check=True)
     text = log.read_text(errors="replace")

@@ -88,10 +88,12 @@ CXX_SRCS := \
 	kernel/src/drivers/uart.cpp \
 	kernel/src/drivers/plic.cpp \
 	kernel/src/drivers/virtio_blk.cpp \
+	kernel/src/drivers/random.cpp \
 	kernel/src/drivers/virtio_net.cpp \
 	kernel/src/lib/string.cpp \
 	kernel/src/lib/hash.cpp \
 	kernel/src/lib/crypto.cpp \
+	kernel/src/lib/hmac_drbg.cpp \
 	kernel/src/lib/pkcs7.cpp \
 	kernel/src/lib/format.cpp \
 	kernel/src/lib/kprintf.cpp \
@@ -280,6 +282,7 @@ $(RUN_IMG):
 
 QEMU_FLAGS += -drive file=$(RUN_IMG),if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
 QEMU_FLAGS += -netdev user,id=net0 -device virtio-net-device,netdev=net0
+QEMU_FLAGS += -device virtio-rng-device
 
 run: build $(RUN_IMG)
 	$(QEMU) $(QEMU_FLAGS)
@@ -303,6 +306,7 @@ shell:
 		-drive file=$(SHELL_IMG),if=none,format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+		-device virtio-rng-device \
 		-kernel $(BUILD_DIR)/interactive/kernel.elf
 
 .PHONY: utm

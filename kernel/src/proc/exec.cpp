@@ -2,6 +2,7 @@
 #include <arch/csr.hpp>
 #include <arch/ecall.hpp>
 #include <arch/percpu.hpp>
+#include <drivers/random.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -29,6 +30,8 @@ constexpr u64 MINIOS_PROC_AUXV_UID_KEY = 11;
 constexpr u64 MINIOS_PROC_AUXV_EUID_KEY = 12;
 constexpr u64 MINIOS_PROC_AUXV_GID_KEY = 13;
 constexpr u64 MINIOS_PROC_AUXV_EGID_KEY = 14;
+constexpr u64 MINIOS_PROC_AUXV_RANDOM_KEY = 25;
+constexpr usize MINIOS_PROC_AUXV_RANDOM_BYTES = 16;
 constexpr u64 MINIOS_PROC_AUXV_EXECFN_KEY = 31;
 
 struct AuxEntry {
@@ -90,6 +93,18 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
         return 0;
     }
     const auto filename = sp;
+    u8 random[MINIOS_PROC_AUXV_RANDOM_BYTES]{};
+    const auto seeded = drivers::random::fill(random, sizeof(random));
+    if (seeded) {
+        sp -= sizeof(random);
+        const auto copied = write_stack(space, sp, random, sizeof(random));
+        lib::erase_bytes(random, sizeof(random));
+        if (!copied) {
+            return 0;
+        }
+    }
+    // Without a trusted source terminate the vector before AT_RANDOM, as
+    // before. A null AT_RANDOM pointer is not a usable stack canary source.
     const AuxEntry aux[] = {{MINIOS_PROC_AUXV_PHDR_KEY, image.phdr},
                             {MINIOS_PROC_AUXV_PHENT_KEY, image.phent},
                             {MINIOS_PROC_AUXV_PHNUM_KEY, image.phnum},
@@ -101,6 +116,7 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
                             {MINIOS_PROC_AUXV_GID_KEY, 0},
                             {MINIOS_PROC_AUXV_EGID_KEY, 0},
                             {MINIOS_PROC_AUXV_EXECFN_KEY, filename},
+                            {seeded ? MINIOS_PROC_AUXV_RANDOM_KEY : MINIOS_PROC_AUXV_END_KEY, seeded ? sp : 0},
                             {MINIOS_PROC_AUXV_END_KEY, 0}};
 
     // argc、两个向量的空指针、各字符串的地址和 AT_NULL 结尾的辅助向量。

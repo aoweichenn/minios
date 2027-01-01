@@ -14,3 +14,14 @@ i32 strncmp(const char* a, const char* b, usize n);
 char* strncpy(char* dst, const char* src, usize n);
 
 }  // extern "C"
+
+namespace lib {
+// Explicit stores for secret buffers. Caller exclusively owns the byte
+// range. Linear in bytes, no allocation, no synchronization.
+inline void erase_bytes(void* memory, usize bytes) {
+    auto* const data = static_cast<volatile u8*>(memory);
+    for (usize i = 0; i < bytes; ++i) {
+        data[i] = 0;
+    }
+}
+}  // namespace lib

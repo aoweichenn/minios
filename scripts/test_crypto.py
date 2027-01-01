@@ -1,5 +1,6 @@
 """在宿主机上验证 SHA-384/512、HMAC 与 AES-128/192/256-CBC 已知答案。"""
 
+import hmac
 import unittest
 
 from host_cpp import run_cpp
@@ -170,6 +171,57 @@ MINIOS_TEST_CRYPTO_AES_VECTORS = (
 
 
 class CryptoTests(unittest.TestCase):
+    def test_hmac_drbg_requests_and_state_refresh(self):
+        # Separate reference using Python's HMAC. Fixed input is a fixture,
+        # never a seed for the guest's runtime random source.
+        seed = bytes(range(48))
+        key, value = bytes(32), bytes([1]) * 32
+        for prefix in (b"\x00", b"\x01"):
+            key = hmac.digest(key, value + prefix + seed, "sha256")
+            value = hmac.digest(key, value, "sha256")
+        expected = bytearray()
+        for count in (1, 32, 65, 256):
+            output = bytearray()
+            while len(output) < count:
+                value = hmac.digest(key, value, "sha256")
+                output.extend(value)
+            expected.extend(output[:count])
+            key = hmac.digest(key, value + b"\x00", "sha256")
+            value = hmac.digest(key, value, "sha256")
+        source = r"""
+#include <assert.h>
+#include <lib/hmac_drbg.hpp>
+#include <lib/string.hpp>
+
+int main() {
+    constexpr usize MINIOS_TEST_DRBG_REQUESTS[] = {1, 32, 65, 256};
+    constexpr u8 MINIOS_TEST_DRBG_EXPECTED[] = {EXPECTED_BYTES};
+    u8 seed[lib::HmacDrbg::MINIOS_LIB_DRBG_SEED_BYTES]{};
+    for (usize i = 0; i < sizeof(seed); ++i) {
+        seed[i] = static_cast<u8>(i);
+    }
+    lib::HmacDrbg generator{};
+    u8 result[lib::HmacDrbg::MINIOS_LIB_DRBG_OUTPUT_LIMIT + 1]{};
+    assert(!generator.generate(result, 1) && result[0] == 0);
+    generator.instantiate(seed);
+    assert(!generator.generate(nullptr, 1));
+    assert(!generator.generate(result, sizeof(result)));
+    assert(generator.generate(nullptr, 0));
+    usize offset = 0;
+    for (const auto count : MINIOS_TEST_DRBG_REQUESTS) {
+        assert(generator.generate(result, count));
+        assert(memcmp(result, MINIOS_TEST_DRBG_EXPECTED + offset, count) == 0);
+        offset += count;
+    }
+    generator.clear();
+    assert(!generator.generate(result, 1));
+    generator.instantiate(seed);
+    assert(generator.generate(result, 1) && result[0] == MINIOS_TEST_DRBG_EXPECTED[0]);
+}
+"""
+        run_cpp(source.replace("EXPECTED_BYTES", ",".join(map(str, expected))),
+                "kernel/src/lib/hash.cpp", "kernel/src/lib/crypto.cpp", "kernel/src/lib/hmac_drbg.cpp")
+
     def test_known_answers(self):
         run_cpp(MINIOS_TEST_CRYPTO_KNOWN_ANSWER_SOURCE, "kernel/src/lib/hash.cpp", "kernel/src/lib/crypto.cpp")
 

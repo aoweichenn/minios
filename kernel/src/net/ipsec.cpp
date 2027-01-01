@@ -1,4 +1,5 @@
 #include <arch/timer.hpp>
+#include <drivers/random.hpp>
 #include <lib/atomic.hpp>
 #include <lib/crypto.hpp>
 #include <lib/kprintf.hpp>
@@ -103,10 +104,6 @@ constexpr usize MINIOS_NET_IPSEC_IPV6_SOURCE_OFFSET = 8;
 constexpr usize MINIOS_NET_IPSEC_TUNNEL_TEXT_BYTES = 96;
 constexpr u32 MINIOS_NET_IPSEC_ADDRESS_DST_OFFSET = 24;
 constexpr u8 MINIOS_NET_IPSEC_IPV6_VERSION_PREFIX = 0x60;
-constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_A = 13;
-constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_B = 7;
-constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_C = 17;
-constexpr u64 MINIOS_NET_IPSEC_XORSHIFT_MULTIPLIER = 0x2545f4914f6cdd1dULL;
 constexpr char MINIOS_NET_IPSEC_FAMILY_IPV4_WORD[] = "ipv4 ";
 constexpr char MINIOS_NET_IPSEC_ALG_AH[] = "ah";
 constexpr char MINIOS_NET_IPSEC_ALG_ESP[] = "esp";
@@ -1903,21 +1900,6 @@ bool replay_accept(u8 family, u8 protocol, const u8* destination, u32 spi, u64 s
     return accept_replay_locked(family, protocol, destination, spi, sequence);
 }
 
-void generate_iv(u8 iv[MINIOS_NET_IPSEC_ESP_IV_BYTES], u32 spi, u32 sequence) {
-    u64 seed =
-        arch::timer::ticks() ^ static_cast<u64>(spi) ^ (static_cast<u64>(sequence) << 32) ^ reinterpret_cast<u64>(iv);
-    if (!seed) {
-        seed = 1;
-    }
-    for (usize i = 0; i < MINIOS_NET_IPSEC_ESP_IV_BYTES; ++i) {
-        seed ^= seed >> MINIOS_NET_IPSEC_XORSHIFT_A;
-        seed ^= seed << MINIOS_NET_IPSEC_XORSHIFT_B;
-        seed ^= seed >> MINIOS_NET_IPSEC_XORSHIFT_C;
-        seed *= MINIOS_NET_IPSEC_XORSHIFT_MULTIPLIER;
-        iv[i] = static_cast<u8>(seed & MINIOS_NET_IPSEC_BYTE_MASK);
-    }
-}
-
 void format_hex_address(const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES], char* out) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_ADDRESS_BYTES; ++i) {
         out[i * 2] = MINIOS_NET_IPSEC_HEX_DIGITS_LOWER[address[i] >> MINIOS_NET_IPSEC_NIBBLE_BITS];
@@ -2207,6 +2189,10 @@ bool encapsulate_transport(const IpsecOutboundSa& sa, u64 sequence, u8 protected
     if (skb->tailroom() < padding + MINIOS_NET_IPSEC_ESP_TRAILER_BYTES + icv_length) {
         return false;
     }
+    u8 fresh_iv[MINIOS_NET_IPSEC_ESP_IV_BYTES]{};
+    if (!drivers::random::fill(fresh_iv, sizeof(fresh_iv))) {
+        return false;
+    }
     auto* const padding_bytes = skb->put(padding);
     if (padding && !padding_bytes) {
         return false;
@@ -2229,7 +2215,7 @@ bool encapsulate_transport(const IpsecOutboundSa& sa, u64 sequence, u8 protected
     write_be32(header + MINIOS_NET_IPSEC_ESP_SEQUENCE_OFFSET,
                static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
     auto* const iv = header + MINIOS_NET_IPSEC_ESP_HEADER_BYTES;
-    generate_iv(iv, sa.spi, static_cast<u32>(sequence & MINIOS_NET_IPSEC_SEQUENCE_LOW_MASK));
+    memcpy(iv, fresh_iv, sizeof(fresh_iv));
     if (!lib::aes_cbc_encrypt(sa.crypt_key, sa.crypt_key_length, iv, header + prefix_length, cipher_length)) {
         return false;
     }

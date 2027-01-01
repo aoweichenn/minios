@@ -286,6 +286,8 @@ void hmac_sha256_init(HmacSha256Context& context, const u8* key, usize key_lengt
     }
     sha256_init(context.inner);
     sha256_update(context.inner, inner_pad, MINIOS_LIB_CRYPTO_HMAC_BLOCK_BYTES);
+    erase_bytes(normalized, sizeof(normalized));
+    erase_bytes(inner_pad, sizeof(inner_pad));
 }
 
 void hmac_sha256_update(HmacSha256Context& context, const u8* data, usize length) {
@@ -302,6 +304,8 @@ void hmac_sha256_final(HmacSha256Context& context, u8 out[MINIOS_LIB_CRYPTO_HMAC
     sha256_update(outer, context.opad, MINIOS_LIB_CRYPTO_HMAC_BLOCK_BYTES);
     sha256_update(outer, inner_digest, sizeof(inner_digest));
     sha256_final(outer, out);
+    erase_bytes(inner_digest, sizeof(inner_digest));
+    erase_bytes(&outer, sizeof(outer));
 }
 
 void hmac_sha256(const u8* key, usize key_length, const u8* data, usize length,

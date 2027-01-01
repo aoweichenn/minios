@@ -4,6 +4,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
+#include <drivers/random.hpp>
 #include <fs/keyring.hpp>
 #include <fs/pipe.hpp>
 #include <fs/tty.hpp>
@@ -3986,26 +3987,6 @@ struct Flock {
     u8 bytes[32];
 };
 
-sync::IrqSpinLock g_linux_random_lock;
-u64 g_linux_random_state = 0;
-
-u8 next_random_byte() {
-    sync::IrqLockGuard guard(g_linux_random_lock);
-    if (!g_linux_random_state) {
-        g_linux_random_state =
-            arch::timer::ticks() ^ reinterpret_cast<u64>(&g_linux_random_state) ^ 0x9E3779B97F4A7C15ULL;
-        if (!g_linux_random_state) {
-            g_linux_random_state = 1;
-        }
-    }
-    auto x = g_linux_random_state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    g_linux_random_state = x;
-    return static_cast<u8>(x >> 56);
-}
-
 i64 fsync_fd(u64 number) {
     const auto file = detail::lookup(number);
     if (!file) {
@@ -4154,19 +4135,34 @@ i64 gettimeofday_call(vaddr_t tv, vaddr_t tz) {
 }
 
 i64 getrandom_call(vaddr_t dst, u64 length, u64 flags) {
-    (void)flags;
-    if (length > 1024) {
-        length = 1024;
+    constexpr u64 MINIOS_PROC_LINUX_GRND_NONBLOCK_FLAG = 1;
+    constexpr u64 MINIOS_PROC_LINUX_GRND_RANDOM_FLAG = 2;
+    constexpr u64 MINIOS_PROC_LINUX_GRND_INSECURE_FLAG = 4;
+    constexpr u64 MINIOS_PROC_LINUX_GRND_CONFLICT_MASK =
+        MINIOS_PROC_LINUX_GRND_RANDOM_FLAG | MINIOS_PROC_LINUX_GRND_INSECURE_FLAG;
+    constexpr u64 MINIOS_PROC_LINUX_GRND_ALLOWED_MASK =
+        MINIOS_PROC_LINUX_GRND_NONBLOCK_FLAG | MINIOS_PROC_LINUX_GRND_CONFLICT_MASK;
+    constexpr usize MINIOS_PROC_LINUX_GRND_CHUNK_BYTES = 256;
+    constexpr usize MINIOS_PROC_LINUX_GRND_CALL_BYTES = 1024;
+    if ((flags & ~MINIOS_PROC_LINUX_GRND_ALLOWED_MASK) ||
+        (flags & MINIOS_PROC_LINUX_GRND_CONFLICT_MASK) == MINIOS_PROC_LINUX_GRND_CONFLICT_MASK) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    char buffer[256];
+    if (length > MINIOS_PROC_LINUX_GRND_CALL_BYTES) {
+        length = MINIOS_PROC_LINUX_GRND_CALL_BYTES;
+    }
+    u8 buffer[MINIOS_PROC_LINUX_GRND_CHUNK_BYTES]{};
     usize done = 0;
     while (done < length) {
-        const auto count =
-            static_cast<usize>(length - done) < sizeof(buffer) ? static_cast<usize>(length - done) : sizeof(buffer);
-        for (usize i = 0; i < count; ++i) {
-            buffer[i] = static_cast<char>(next_random_byte());
+        const auto count = length - done < sizeof(buffer) ? length - done : sizeof(buffer);
+        if (!drivers::random::fill(buffer, count)) {
+            const auto error = flags & MINIOS_PROC_LINUX_GRND_NONBLOCK_FLAG ? MINIOS_PROC_LINUX_EAGAIN_CODE
+                                                                            : MINIOS_PROC_LINUX_EIO_CODE;
+            return done ? static_cast<i64>(done) : error;
         }
-        if (!copy_to_user(dst + done, buffer, count)) {
+        const auto copied = copy_to_user(dst + done, buffer, count);
+        lib::erase_bytes(buffer, count);
+        if (!copied) {
             return done ? static_cast<i64>(done) : MINIOS_PROC_LINUX_EFAULT_CODE;
         }
         done += count;

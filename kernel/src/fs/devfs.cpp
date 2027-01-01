@@ -1,4 +1,4 @@
-#include <arch/timer.hpp>
+#include <drivers/random.hpp>
 #include <fs/output.hpp>
 #include <fs/pipe.hpp>
 #include <fs/tty.hpp>
@@ -161,8 +161,6 @@ Inode* g_dev_console = nullptr;
 Inode* g_dev_ptmx = nullptr;
 Inode* g_dev_urandom = nullptr;
 Inode* g_dev_random = nullptr;
-sync::IrqSpinLock g_random_lock;
-u64 g_random_state = 0;
 lib::Atomic<u64> g_tty_namespace_version{0};
 
 extern const InodeOps MINIOS_FS_TTY_SLAVE_INODE_OPS;
@@ -1097,28 +1095,20 @@ isize tty_console_write(File*, const void* buffer, usize bytes) {
     return static_cast<isize>(bytes);
 }
 
-u8 random_byte_locked() {
-    if (!g_random_state) {
-        g_random_state = arch::timer::ticks() ^ reinterpret_cast<u64>(&g_random_state) ^ 0x9E3779B97F4A7C15ULL;
-        if (!g_random_state) {
-            g_random_state = 1;
-        }
-    }
-    auto x = g_random_state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    g_random_state = x;
-    return static_cast<u8>(x >> 56);
-}
-
 isize tty_random_read(File*, void* buffer, usize bytes) {
+    constexpr usize MINIOS_FS_RANDOM_READ_CHUNK_BYTES = 256;
     auto* const dst = static_cast<u8*>(buffer);
-    sync::IrqLockGuard guard(g_random_lock);
-    for (usize i = 0; i < bytes; ++i) {
-        dst[i] = random_byte_locked();
+    usize done = 0;
+    while (done < bytes) {
+        const auto remaining = bytes - done;
+        const auto chunk =
+            remaining < MINIOS_FS_RANDOM_READ_CHUNK_BYTES ? remaining : MINIOS_FS_RANDOM_READ_CHUNK_BYTES;
+        if (!drivers::random::fill(dst + done, chunk)) {
+            return done ? static_cast<isize>(done) : MINIOS_FS_TTY_ERROR_IO;
+        }
+        done += chunk;
     }
-    return static_cast<isize>(bytes);
+    return static_cast<isize>(done);
 }
 
 const FileOps MINIOS_FS_TTY_RANDOM_OPS = {

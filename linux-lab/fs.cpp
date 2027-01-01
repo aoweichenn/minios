@@ -10068,6 +10068,46 @@ int32_t procinfo_coredump_filter() {
     return 0;
 }
 
+bool procinfo_random_sources() {
+    constexpr size_t MINIOS_LAB_FS_RANDOM_REQUEST_BYTES = 257;
+    constexpr uint32_t MINIOS_LAB_FS_RANDOM_NONBLOCK_FLAG = 1;
+    constexpr uint32_t MINIOS_LAB_FS_RANDOM_CONFLICT_FLAGS = 6;
+    constexpr uint32_t MINIOS_LAB_FS_RANDOM_UNKNOWN_FLAG = 8;
+    constexpr uint8_t MINIOS_LAB_FS_RANDOM_CANARY_BYTE = 0xa5;
+    uint8_t bytes[MINIOS_LAB_FS_RANDOM_REQUEST_BYTES + 1]{};
+    bytes[MINIOS_LAB_FS_RANDOM_REQUEST_BYTES] = MINIOS_LAB_FS_RANDOM_CANARY_BYTE;
+    if (syscall(SYS_getrandom, nullptr, 0, 0) != 0) {
+        return false;
+    }
+    if (syscall(SYS_getrandom, bytes, 1, MINIOS_LAB_FS_RANDOM_UNKNOWN_FLAG) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_getrandom, bytes, 1, MINIOS_LAB_FS_RANDOM_CONFLICT_FLAGS) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_getrandom, nullptr, 1, 0) != -1 || errno != EFAULT) {
+        return false;
+    }
+    const auto count =
+        syscall(SYS_getrandom, bytes, MINIOS_LAB_FS_RANDOM_REQUEST_BYTES, MINIOS_LAB_FS_RANDOM_NONBLOCK_FLAG);
+    if (count != static_cast<ssize_t>(MINIOS_LAB_FS_RANDOM_REQUEST_BYTES)) {
+        return false;
+    }
+    constexpr const char* MINIOS_LAB_FS_RANDOM_DEVICE_PATHS[] = {"/dev/random", "/dev/urandom"};
+    for (const auto* path : MINIOS_LAB_FS_RANDOM_DEVICE_PATHS) {
+        const auto fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        const auto got = read(fd, bytes, MINIOS_LAB_FS_RANDOM_REQUEST_BYTES);
+        close(fd);
+        if (got != static_cast<ssize_t>(MINIOS_LAB_FS_RANDOM_REQUEST_BYTES)) {
+            return false;
+        }
+    }
+    return bytes[MINIOS_LAB_FS_RANDOM_REQUEST_BYTES] == MINIOS_LAB_FS_RANDOM_CANARY_BYTE;
+}
+
 int32_t procinfo_auxv() {
     constexpr size_t MINIOS_LAB_FS_PROC_AUXV_WORDS = 66;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_NULL = 0;
@@ -10080,6 +10120,7 @@ int32_t procinfo_auxv() {
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EUID = 12;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_GID = 13;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EGID = 14;
+    constexpr uint64_t MINIOS_LAB_FS_PROC_AT_RANDOM = 25;
     constexpr uint64_t MINIOS_LAB_FS_PROC_AT_EXECFN = 31;
     uint64_t auxv[MINIOS_LAB_FS_PROC_AUXV_WORDS]{};
     const auto size = prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, auxv, sizeof(auxv), 0, 0);
@@ -10095,6 +10136,7 @@ int32_t procinfo_auxv() {
     bool seen_euid = false;
     bool seen_gid = false;
     bool seen_egid = false;
+    bool seen_random = false;
     bool seen_execfn = false;
     bool seen_null = false;
     for (size_t i = 0; i + 1 < MINIOS_LAB_FS_PROC_AUXV_WORDS; i += 2) {
@@ -10122,12 +10164,14 @@ int32_t procinfo_auxv() {
             seen_gid = value == 0;
         } else if (key == MINIOS_LAB_FS_PROC_AT_EGID) {
             seen_egid = value == 0;
+        } else if (key == MINIOS_LAB_FS_PROC_AT_RANDOM) {
+            seen_random = value != 0;
         } else if (key == MINIOS_LAB_FS_PROC_AT_EXECFN) {
             seen_execfn = value != 0;
         }
     }
     const auto complete = seen_phdr && seen_phent && seen_phnum && seen_pagesz && seen_entry && seen_uid && seen_euid &&
-                          seen_gid && seen_egid && seen_execfn && seen_null;
+                          seen_gid && seen_egid && seen_execfn && seen_random && seen_null;
     if (!complete) {
         return 2;
     }
@@ -10146,6 +10190,10 @@ int32_t procinfo_auxv() {
     }
     if (prctl(MINIOS_LAB_FS_PROC_GET_AUXV_REQUEST, nullptr, 8, 0, 0) != -1 || errno != EFAULT) {
         return 7;
+    }
+    if (!procinfo_random_sources()) {
+        constexpr int32_t MINIOS_LAB_FS_RANDOM_SOURCE_ERROR = 8;
+        return MINIOS_LAB_FS_RANDOM_SOURCE_ERROR;
     }
     return 0;
 }

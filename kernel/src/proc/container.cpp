@@ -8,6 +8,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/page.hpp>
+#include <mm/sv39.hpp>
 #include <proc/container.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
@@ -371,7 +372,7 @@ void Cgroup::release_kernel(u64 bytes) {
     container::destroy_cgroup(this);
 }
 
-bool Cgroup::try_charge_memory(u64 pages) {
+bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
     bool rejected = false;
     bool high_exceeded = false;
     {
@@ -383,6 +384,9 @@ bool Cgroup::try_charge_memory(u64 pages) {
             rejected = true;
         } else {
             this->memory_current_pages += pages;
+            if (hugetlb) {
+                this->memory_hugetlb_pages += pages;
+            }
             if (this->memory_current_pages > this->memory_peak_pages) {
                 this->memory_peak_pages = this->memory_current_pages;
             }
@@ -412,8 +416,12 @@ bool Cgroup::try_charge_memory(u64 pages) {
     return true;
 }
 
-void Cgroup::uncharge_memory(u64 pages) {
+void Cgroup::uncharge_memory(u64 pages, bool hugetlb) {
     sync::IrqLockGuard g(this->lock);
+    if (hugetlb) {
+        KASSERT(this->memory_hugetlb_pages >= pages, "unbalanced hugetlb memory charge");
+        this->memory_hugetlb_pages -= pages;
+    }
     if (this->memory_current_pages >= pages) {
         this->memory_current_pages -= pages;
     } else {
@@ -609,6 +617,7 @@ void init() {
     g_root_pid_ns.task_count.store(0);
     sync::IrqLockGuard root(g_root_cgroup.lock);
     g_root_cgroup.memory_current_pages = 0;
+    g_root_cgroup.memory_hugetlb_pages = 0;
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_peak_local_pages = 0;
     g_root_cgroup.memory_peak_watchers.init();
@@ -632,6 +641,7 @@ void init() {
     const auto pressure_now = arch::timer::microseconds();
     g_root_cgroup.pressure_enabled = true;
     g_root_cgroup.io_usage = {};
+    g_root_cgroup.hugetlb = {};
     reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.io_pressure, pressure_now);
@@ -2288,6 +2298,97 @@ Cgroup* cgroup_thread_domain(Cgroup* group) {
     return cgroup_domain_locked(group);
 }
 
+static Cgroup& hugetlb_owner_locked(sched::Task* task, Cgroup* fallback) {
+    if (!task) {
+        return fallback ? *fallback : g_root_cgroup;
+    }
+    sync::IrqLockGuard membership(task->cgroup_membership_lock);
+    return *cgroup_domain_locked(task->cgroup);
+}
+
+Cgroup* reserve_hugetlb(sched::Task* task, Cgroup* fallback) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    auto* const owner = &hugetlb_owner_locked(task, fallback);
+    if (g_root_cgroup.hugetlb.reserved >= MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES) {
+        return nullptr;
+    }
+    for (auto* cursor = owner; cursor; cursor = cursor->parent) {
+        if (cursor != &g_root_cgroup && !cursor->parent) {
+            return nullptr;
+        }
+        if (cursor->hugetlb.reserved >= cursor->hugetlb.reserved_max) {
+            return nullptr;
+        }
+    }
+    for (auto* cursor = owner; cursor; cursor = cursor->parent) {
+        ++cursor->hugetlb.reserved;
+    }
+    get_cgroup(owner);
+    return owner;
+}
+
+Cgroup* fault_hugetlb(sched::Task* task, Cgroup* fallback, bool& accounted) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    auto* const owner = &hugetlb_owner_locked(task, fallback);
+    for (auto* cursor = owner; cursor; cursor = cursor->parent) {
+        if (cursor != &g_root_cgroup && !cursor->parent) {
+            return nullptr;
+        }
+        if (cursor->hugetlb.current >= cursor->hugetlb.maximum) {
+            ++cursor->hugetlb.events_local;
+            for (auto* ancestor = cursor; ancestor; ancestor = ancestor->parent) {
+                ++ancestor->hugetlb.events;
+            }
+            return nullptr;
+        }
+    }
+    accounted = (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG) != 0;
+    if (accounted) {
+        const auto charged = owner->try_charge_memory(mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES, true);
+        if (!charged) {
+            return nullptr;
+        }
+    }
+    for (auto* cursor = owner; cursor; cursor = cursor->parent) {
+        ++cursor->hugetlb.current;
+    }
+    get_cgroup(owner);
+    return owner;
+}
+
+void release_hugetlb(Cgroup* reservation, Cgroup* resident, bool accounted) {
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        for (auto* cursor = reservation; cursor; cursor = cursor->parent) {
+            KASSERT(cursor->hugetlb.reserved, "unbalanced hugetlb reservation");
+            --cursor->hugetlb.reserved;
+        }
+        for (auto* cursor = resident; cursor; cursor = cursor->parent) {
+            KASSERT(cursor->hugetlb.current, "unbalanced hugetlb charge");
+            --cursor->hugetlb.current;
+        }
+        if (resident && accounted) {
+            resident->uncharge_memory(mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES, true);
+        }
+    }
+    destroy_cgroup(resident);
+    destroy_cgroup(reservation);
+}
+
+HugeTlbState hugetlb_snapshot(const Cgroup& group) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    return group.hugetlb;
+}
+
+void set_hugetlb_limit(Cgroup& group, bool reservation, u64 pages) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (reservation) {
+        group.hugetlb.reserved_max = pages;
+    } else {
+        group.hugetlb.maximum = pages;
+    }
+}
+
 i64 cgroup_set_threaded(Cgroup* group) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ESUPPORT_CODE = -95;
     if (!group || group == &g_root_cgroup) {
@@ -2435,6 +2536,13 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             auto* const child = lib::container_of(link, &Cgroup::child_link);
             child->cpuset_cpus = {};
             child->cpuset_mems = {};
+        }
+    }
+    if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT) {
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto* const child = lib::container_of(link, &Cgroup::child_link);
+            child->hugetlb.maximum = UINT64_MAX;
+            child->hugetlb.reserved_max = UINT64_MAX;
         }
     }
     // Both positive and negative lookups on every mount depend on delegation.
@@ -2652,7 +2760,8 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
         if (!child) {
             return false;
         }
-        if (!child->children.empty()) {
+        const auto charged = child->hugetlb.reserved || child->hugetlb.current;
+        if (!child->children.empty() || charged) {
             return false;
         }
         {

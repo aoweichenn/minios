@@ -56,16 +56,20 @@ constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT = 1U << 2;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT = 1U << 3;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT = 1U << 4;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT = 1U << 5;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED =
     MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT |
     MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
-    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
-constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL =
-    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
+                                                            MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT |
+                                                            MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG = 1U << 2;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG = 1U << 3;
+constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG = 1U << 4;
+constexpr u64 MINIOS_PROC_CONTAINER_HUGETLB_POOL_PAGES = 16;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MIN = 1;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_DEFAULT = 100;
 constexpr u64 MINIOS_PROC_CONTAINER_CGROUP_CPU_WEIGHT_MAX = 10000;
@@ -166,6 +170,17 @@ struct CgroupPressureSnapshot {
     u32 full_avg300_hundredths = 0;
 };
 
+// Counts explicit 2 MiB pages, never transparent huge pages. Registry lock
+// serializes the full hierarchy; a reservation stays live until the last put.
+struct HugeTlbState {
+    u64 reserved = 0;
+    u64 reserved_max = UINT64_MAX;
+    u64 current = 0;
+    u64 maximum = UINT64_MAX;
+    u64 events = 0;
+    u64 events_local = 0;
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -186,6 +201,7 @@ struct Cgroup {
     mutable sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
+    u64 memory_hugetlb_pages = 0;
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
     u64 memory_peak_local_pages = 0;
@@ -217,6 +233,7 @@ struct Cgroup {
     CgroupPressure io_pressure{};
     IoUsage io_usage{};
     IoLimiter io_limiter{};
+    HugeTlbState hugetlb{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
@@ -262,8 +279,8 @@ struct Cgroup {
     // 归还同样字节数时释放该引用。可跨任务释放，锁内 O(1)，无内存分配。
     [[nodiscard]] bool charge_kernel(u64 bytes);
     void release_kernel(u64 bytes);
-    bool try_charge_memory(u64 pages);
-    void uncharge_memory(u64 pages);
+    bool try_charge_memory(u64 pages, bool hugetlb = false);
+    void uncharge_memory(u64 pages, bool hugetlb = false);
     bool try_charge_swap(u64 pages);
     void uncharge_swap(u64 pages);
     void note_swap_fail();
@@ -498,6 +515,15 @@ void throttle_memory_high(sched::Task& task);
 // Current task only, at the return-to-user boundary with no device or filesystem
 // locks held. Reserve once per ancestor; stop on exit, migration or limit change.
 void throttle_io(sched::Task& task);
+// All operations run under the hierarchy lock, O(depth) without allocation.
+// Each success returns a separate owned charge for the current domain
+// (fallback for unpublished spaces); failures return null. A task can
+// migrate between mmap and fault. Release consumes both references.
+[[nodiscard]] Cgroup* reserve_hugetlb(sched::Task* task, Cgroup* fallback);
+[[nodiscard]] Cgroup* fault_hugetlb(sched::Task* task, Cgroup* fallback, bool& accounted);
+void release_hugetlb(Cgroup* reservation, Cgroup* resident, bool accounted);
+[[nodiscard]] HugeTlbState hugetlb_snapshot(const Cgroup& group);
+void set_hugetlb_limit(Cgroup& group, bool reservation, u64 pages);
 
 }  // namespace container
 }  // namespace proc

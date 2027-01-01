@@ -37,6 +37,7 @@ constexpr u32 MINIOS_MM_VMA_HUGEPAGE_MASK = 1U << 5;         // 2 MiB Sv39 megap
 constexpr u32 MINIOS_MM_VMA_READONLY_SHARED_MASK = 1U << 7;  // File access ceiling preserved by mprotect.
 constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;             // File-backed Page Cache zero-copy mmap
 constexpr u32 MINIOS_MM_VMA_GROWSDOWN_MASK = 1U << 8;        // Linux MAP_GROWSDOWN 自动向下扩张
+constexpr u32 MINIOS_MM_VMA_HUGETLB_MASK = 1U << 9;          // Explicit pages never fall back to base pages.
 constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;          // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
@@ -101,6 +102,7 @@ struct MmStruct {
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
     lib::ListHead registry_link{};
+    lib::ListHead hugetlb_reservations{};
 #ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
     detail::VmaIndex vma_index{};
 #else
@@ -122,6 +124,8 @@ struct MmStruct {
     // Per-process RSS & Deep-MM telemetry counters
     proc::Cgroup* group = nullptr;  // 持有引用，按驻留映射计费，换出后归还。
     u64 rss_pages = 0;
+    // Mapped explicit 2 MiB leaves; procfs reads this without taking the VMA lock.
+    lib::Atomic<u64> hugetlb_pages{0};
     u64 swap_pages = 0;
     u64 demand_faults = 0;
     u64 cow_faults = 0;
@@ -176,6 +180,10 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
 
 // 2 MiB User-Space HugePage mmap (Sv39 Level-1 megapage on demand fault!)
 vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags);
+// Private anonymous HugeTLB. Holds the space lock, scans the VMA list,
+// optionally reserves one order-9 block per rounded 2 MiB. Zero on failure,
+// with no new mappings or charges. Unmap must respect huge page boundaries.
+[[nodiscard]] vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool reserve);
 
 // Change memory protection on [start, start + length) with W^X enforcement,
 // automatic VMA splitting, HugePage splitting, and mm_cpumask TLB shootdown

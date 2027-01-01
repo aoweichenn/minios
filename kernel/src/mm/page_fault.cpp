@@ -8,6 +8,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/detail/hugetlb.hpp>
 #include <mm/detail/vma_flags.hpp>
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
@@ -273,6 +274,9 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
         return false;
     }
     if (level == 1 && sv39::pte_is_leaf(*pte)) {
+        if (buddy::pa_to_page(sv39::pte_to_pa(*pte))->is_hugetlb()) {
+            return detail::copy_hugetlb_locked(*mm, page_va, *pte, writable);
+        }
         if (!sv39::split_huge_page(mm->page_table, page_va)) {
             return false;
         }
@@ -442,6 +446,10 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
         if (!vma || !(vma->flags & required)) {
             return false;
         }
+        const auto hugetlb = (vma->flags & MINIOS_MM_VMA_HUGETLB_MASK) != 0;
+        if (hugetlb && fault_signal) {
+            *fault_signal = MINIOS_MM_PAGE_FAULT_SIGBUS;
+        }
         i32 level = 0;
         auto* const pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
         if (pte && level == 0) {
@@ -463,6 +471,9 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
             if (!(*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
                 return resolve_cow_locked(mm, page_va, pte, level);
             }
+        }
+        if (hugetlb) {
+            return detail::install_hugetlb_locked(*mm, *vma, page_va);
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
             return map_anonymous_locked(mm, page_va, vma);

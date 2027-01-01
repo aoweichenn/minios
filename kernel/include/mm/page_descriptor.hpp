@@ -28,6 +28,17 @@ struct SlabMetadata {
     };
 };
 
+// Explicit 2 MiB pages reuse the slab storage. Only an unconsumed reservation
+// has a virtual address. After first touch the charge follows the physical page.
+struct HugeTlbMetadata {
+    proc::Cgroup* reservation;
+    proc::Cgroup* resident;
+    union {
+        vaddr_t address;
+        bool accounted;
+    };
+};
+
 // bank 由启动核一次写入。其余字段分别由 Buddy、引用计数和缓存锁管理。
 struct Page {
     lib::ListHead link{};
@@ -35,8 +46,15 @@ struct Page {
     u8 order = 0;
     u8 flags = 0;
     u16 bank = 0;  // 稀疏索引号占用原有填充，Page 总大小不变。
-    SlabMetadata slab{};
+    union {
+        SlabMetadata slab{};
+        HugeTlbMetadata hugetlb;
+    };
 
+    bool is_hugetlb() const {
+        constexpr u8 MINIOS_MM_PAGE_HUGETLB_FLAGS = MINIOS_MM_PAGE_HUGE_MASK | MINIOS_MM_PAGE_PINNED_MASK;
+        return (this->flags & MINIOS_MM_PAGE_HUGETLB_FLAGS) == MINIOS_MM_PAGE_HUGETLB_FLAGS;
+    }
     bool is_free() const { return (this->flags & MINIOS_MM_PAGE_FREE_MASK) != 0; }
     bool is_reserved() const { return (this->flags & MINIOS_MM_PAGE_RESERVED_MASK) != 0; }
     bool is_slab() const { return (this->flags & MINIOS_MM_PAGE_SLAB_MASK) != 0; }

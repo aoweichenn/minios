@@ -188,6 +188,26 @@ bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     return true;
 }
 
+u64* prepare_megapage(PageTable* root, vaddr_t va, paddr_t& retired) {
+    retired = 0;
+    auto* const slot = walk(root, va, 1, true);
+    if (!slot || !*slot) {
+        return slot;
+    }
+    if (pte_is_leaf(*slot) || !(*slot & MINIOS_MM_PTE_VALID_MASK)) {
+        return nullptr;
+    }
+    const auto table_pa = pte_to_pa(*slot);
+    for (const auto entry : arch::direct_ptr<const PageTable>(table_pa)->entries) {
+        if (entry) {
+            return nullptr;
+        }
+    }
+    *slot = 0;
+    retired = table_pa;
+    return slot;
+}
+
 bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags) {
     KASSERT((va & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0, "gigapage VA must be 1 GiB aligned");
     KASSERT((pa & (MINIOS_MM_SV39_GIGAPAGE_BYTES - 1ULL)) == 0, "gigapage PA must be 1 GiB aligned");
@@ -258,6 +278,9 @@ bool split_huge_page(PageTable* root, vaddr_t va) {
     if ((*pte1 & MINIOS_MM_PTE_VALID_MASK) == 0 || !pte_is_leaf(*pte1)) {
         return false;
     }
+    if (buddy::pa_to_page(pte_to_pa(*pte1))->is_hugetlb()) {
+        return false;
+    }
 
     paddr_t l0_pa = buddy::alloc_kernel_pages();
     if (l0_pa == 0) {
@@ -293,6 +316,9 @@ bool translate(const PageTable* root, vaddr_t va, paddr_t& out_pa, u64* out_flag
             return false;
         }
         if (pte_is_leaf(pte)) {
+            if (!(pte & (MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK | MINIOS_MM_PTE_EXEC_MASK))) {
+                return false;
+            }
             u64 offset_mask = (1ULL << (MINIOS_MM_PAGE_OFFSET_BITS + MINIOS_MM_SV39_INDEX_BITS * level)) - 1ULL;
             out_pa = (pte_to_pa(pte) & ~offset_mask) | (va & offset_mask);
             if (out_flags) {
@@ -325,8 +351,18 @@ bool clone_user_cow(PageTable* dst, PageTable* src) {
                 if ((pte1 & MINIOS_MM_PTE_USER_MASK) == 0) {
                     continue;
                 }
-                // fork 前拆分。这样父子可独立解绑单页，避免复合页与普通页共享计数。
                 const auto base = (static_cast<u64>(i2) << 30) | (static_cast<u64>(i1) << 21);
+                const auto pa = pte_to_pa(pte1);
+                if (buddy::pa_to_page(pa)->is_hugetlb()) {
+                    pte1 = (pte1 & ~MINIOS_MM_PTE_WRITE_MASK) | MINIOS_MM_PTE_COW_MASK;
+                    buddy::get_page(pa);
+                    if (!map_megapage(dst, base, pa, pte1 & MINIOS_MM_PTE_FLAGS_MASK)) {
+                        buddy::put_huge_page(pa);
+                        return false;
+                    }
+                    continue;
+                }
+                // Transparent huge pages can still be split for base-page COW.
                 if (!split_huge_page(src, base)) {
                     return false;
                 }

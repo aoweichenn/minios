@@ -99,6 +99,7 @@ enum class ProcEntryKind : u8 {
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
+constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / 1024;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
 constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
 constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
@@ -163,6 +164,7 @@ struct StatusInfo {
     u32 seccomp = 0;
     u32 seccomp_filters = 0;
     arch::CpuMask cpus{};
+    u64 hugetlb_kib = 0;
 };
 
 u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns) {
@@ -188,6 +190,9 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     }
     info.present = true;
     info.cpus = proc::container::task_cpus(*task);
+    if (task->mm) {
+        info.hugetlb_kib = task->mm->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
+    }
     memcpy(info.name, task->name, sizeof(info.name));
     info.state = task->state;
     info.pid = proc::container::pid_in_namespace(*task, viewer_ns);
@@ -325,6 +330,7 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("Seccomp:\t%u\n", info.seccomp);
     append("Seccomp_filters:\t%u\n", info.seccomp_filters);
     append("Threads:\t%u\n", info.threads);
+    append("HugetlbPages:\t%lu kB\n", info.hugetlb_kib);
     constexpr usize MINIOS_FS_PROCFS_CPU_HEX_BITS = 4;
     constexpr usize MINIOS_FS_PROCFS_CPU_GROUP_BITS = 32;
     constexpr u64 MINIOS_FS_PROCFS_CPU_NIBBLE_MASK = 0xf;
@@ -861,6 +867,8 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     usize total = 0;
 
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND) {
+        const auto huge = proc::container::hugetlb_snapshot(*proc::container::root_cgroup());
+        const auto pending = huge.reserved - huge.current;
         mm::BuddyStats bs = mm::buddy::stats();
         mm::slub::SlubStats ss = mm::slub::stats();
         PageCacheStats ps = page_cache::stats();
@@ -869,9 +877,12 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                "MemFree:    %lu kB\n"
                                "SlubSlabs:  %lu\n"
                                "SlubLive:   %lu objects\n"
-                               "PageCache:  %lu pages (dirty=%lu, hits=%lu, misses=%lu)\n",
+                               "PageCache:  %lu pages (dirty=%lu, hits=%lu, misses=%lu)\n"
+                               "HugePages_Total: %lu\nHugePages_Free: %lu\nHugePages_Rsvd: %lu\n"
+                               "HugePages_Surp: 0\nHugepagesize: %lu kB\nHugetlb: %lu kB\n",
                                bs.total_pages * 4UL, bs.free_pages * 4UL, ss.active_slabs, ss.live_objects,
-                               ps.cached_pages, ps.dirty_pages, ps.hits, ps.misses);
+                               ps.cached_pages, ps.dirty_pages, ps.hits, ps.misses, huge.reserved, pending, pending,
+                               MINIOS_FS_PROCFS_HUGETLB_KIB, huge.reserved * MINIOS_FS_PROCFS_HUGETLB_KIB);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND) {
         DcacheStats ds = dcache_stats();
         total = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES,

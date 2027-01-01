@@ -4,6 +4,7 @@
 #include <lib/list.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
+#include <mm/sv39.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
 #include <proc/userns.hpp>
@@ -69,6 +70,13 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND = 49,
     MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND = 50,
     MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND = 51,
+    MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND = 52,
+    MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND = 53,
+    MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_CURRENT_KIND = 54,
+    MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND = 55,
+    MINIOS_FS_CGROUPFS_HUGETLB_EVENTS_KIND = 56,
+    MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND = 57,
+    MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND = 58,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -162,7 +170,27 @@ struct CgroupOutput {
     }
 };
 
+struct HugeTlbFile {
+    const char* name;
+    CgroupFileKind kind;
+};
+constexpr HugeTlbFile MINIOS_FS_CGROUPFS_HUGETLB_FILES[] = {
+    {"hugetlb.2MB.current", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND},
+    {"hugetlb.2MB.max", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND},
+    {"hugetlb.2MB.rsvd.current", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_CURRENT_KIND},
+    {"hugetlb.2MB.rsvd.max", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND},
+    {"hugetlb.2MB.events", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_EVENTS_KIND},
+    {"hugetlb.2MB.events.local", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND},
+    {"hugetlb.2MB.numa_stat", CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND},
+};
+
 bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
+    for (const auto& entry : MINIOS_FS_CGROUPFS_HUGETLB_FILES) {
+        if (strcmp(name, entry.name) == 0) {
+            kind = entry.kind;
+            return true;
+        }
+    }
     if (strcmp(name, "cpuset.cpus") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND;
         return true;
@@ -376,6 +404,16 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
 
 bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT;
+            return true;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND:
@@ -498,6 +536,9 @@ bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
     if (!cgroup_kind_controller_bit(kind, bit)) {
         return true;
     }
+    if (bit == proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT && group == proc::container::root_cgroup()) {
+        return false;
+    }
     return (proc::container::cgroup_available_controllers(group) & bit) != 0;
 }
 
@@ -517,7 +558,15 @@ bool is_cpuset_request(CgroupFileKind kind) {
            kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
 }
 
+bool is_hugetlb_limit(CgroupFileKind kind) {
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND;
+}
+
 bool cgroup_file_is_writable(CgroupFileKind kind) {
+    if (is_hugetlb_limit(kind)) {
+        return true;
+    }
     if (is_cpuset_request(kind)) {
         return true;
     }
@@ -654,6 +703,7 @@ constexpr Controller MINIOS_FS_CGROUPFS_CONTROLLER_TABLE[] = {
     {"cpu", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT},
     {"io", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT},
     {"memory", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT},
+    {"hugetlb", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT},
     {"pids", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT},
 };
 
@@ -1117,13 +1167,44 @@ void render_cpu_uclamp(proc::Cgroup* group, CgroupOutput& out, bool minimum) {
     append_cpu_uclamp_percent(out, percent);
 }
 
+void render_hugetlb(const proc::Cgroup& group, CgroupFileKind kind, CgroupOutput& out) {
+    const auto state = proc::container::hugetlb_snapshot(group);
+    const auto current_bytes = state.current * mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    if (is_hugetlb_limit(kind)) {
+        const auto pages =
+            kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND ? state.maximum : state.reserved_max;
+        if (pages == UINT64_MAX) {
+            out.append_text("max");
+        } else {
+            out.append_u64(pages * mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
+        }
+    } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_CURRENT_KIND) {
+        out.append_u64(state.reserved * mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
+    } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND) {
+        out.append_u64(current_bytes);
+    } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND) {
+        out.append_text("total=");
+        out.append_u64(current_bytes);
+        out.append_text(" N0=");
+        out.append_u64(current_bytes);
+    } else {
+        out.append_text("max ");
+        out.append_u64(kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND ? state.events_local
+                                                                                     : state.events);
+    }
+    out.append_char('\n');
+}
+
 void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 pages = 0;
     u64 kernel = 0;
+    u64 hugetlb = 0;
     {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_current_pages;
         kernel = group->kernel_bytes;
+        hugetlb = group->memory_hugetlb_pages;
+        pages -= hugetlb;
     }
     const auto total = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
     const auto anon = total > kernel ? total - kernel : 0;
@@ -1131,6 +1212,8 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(anon);
     out.append_text("\nfile 0\nkernel ");
     out.append_u64(kernel);
+    out.append_text("\nhugetlb ");
+    out.append_u64(hugetlb * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_text(
         "\nkernel_stack 0\npagetables 0\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem 0\n"
         "zswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\n"
@@ -1161,6 +1244,16 @@ void render_freeze(proc::Cgroup* group, CgroupOutput& out) {
 void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
     const CgroupFileData data{group, kind};
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND: {
+            render_hugetlb(*group, kind, out);
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND: {
             render_pid_list(data, out, false);
             break;
@@ -1652,11 +1745,16 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "memory.swap.events",
                                  "memory.swap.high",
                                  "memory.swap.peak"};
-    constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
+    constexpr usize MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
+    constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT =
+        MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT + sizeof(MINIOS_FS_CGROUPFS_HUGETLB_FILES) / sizeof(HugeTlbFile);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
         CgroupFileKind entry_kind{};
-        if (cgroup_file_kind_from_name(names[i], entry_kind) && !cgroup_kind_available(data->group, entry_kind)) {
+        const auto* name = i < MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT
+                               ? names[i]
+                               : MINIOS_FS_CGROUPFS_HUGETLB_FILES[i - MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT].name;
+        if (cgroup_file_kind_from_name(name, entry_kind) && !cgroup_kind_available(data->group, entry_kind)) {
             continue;
         }
         if (skip) {
@@ -1665,7 +1763,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
         }
         auto& entry = out[count];
         memset(&entry, 0, sizeof(entry));
-        strncpy(entry.name, names[i], sizeof(entry.name) - 1);
+        strncpy(entry.name, name, sizeof(entry.name) - 1);
         entry.ino = static_cast<u64>(i + 1);
         entry.type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
         entry.size = 0;
@@ -2571,6 +2669,14 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         if (changed < 0) {
             return static_cast<isize>(changed);
         }
+    } else if (is_hugetlb_limit(data->kind)) {
+        u64 pages = 0;
+        if (!parse_memory_limit(text, length, pages)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        const auto reservation = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND;
+        const auto limit = pages == UINT64_MAX ? pages : pages / mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+        proc::container::set_hugetlb_limit(*data->group, reservation, limit);
     } else if (is_cpuset_request(data->kind)) {
         arch::CpuMask mask{};
         const auto parsed = parse_cpuset_mask(text, length, mask);

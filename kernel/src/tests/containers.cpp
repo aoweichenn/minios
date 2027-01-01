@@ -490,6 +490,58 @@ __attribute__((noinline)) void check_cgroup_controls() {
     delete cpu_ctl;
 }
 
+void check_hugetlb_limits() {
+    constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_BYTES = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_PAGES = mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
+    constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_PROT = mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK;
+    auto* const parent = create_cgroup("huge-parent", 0, 0);
+    auto* const child = cgroup_create_child(parent, "huge-child");
+    auto* const space = mm::mm_create();
+    KASSERT(parent && child, "hugetlb group fixture");
+    KASSERT(space, "hugetlb address space fixture");
+    const auto bound = mm::bind_memory_group(space, child);
+    KASSERT(bound, "hugetlb memory group");
+    const auto flags = cgroup_mount_flags();
+    set_cgroup_mount_flags(flags | MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG);
+    set_hugetlb_limit(*parent, true, 1);
+    const auto excess = mm::mm_mmap_hugetlb(*space, MINIOS_TESTS_CONTAINER_HUGETLB_BYTES + 1,
+                                            MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true);
+    KASSERT(!excess && !hugetlb_snapshot(*parent).reserved, "ancestor reservation rollback");
+    const auto start = mm::mm_mmap_hugetlb(*space, 1, MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true);
+    KASSERT(start && hugetlb_snapshot(*child).reserved == 1, "hugetlb reservation");
+    const auto partial = mm::mm_munmap(space, start, mm::MINIOS_MM_PAGE_SIZE_BYTES);
+    KASSERT(!partial && !hugetlb_snapshot(*child).current, "split untouched hugetlb reservation");
+    set_hugetlb_limit(*parent, false, 0);
+    u32 signal = 0;
+    const auto denied = mm::do_page_fault(space, start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE, &signal);
+    KASSERT(!denied && signal == mm::MINIOS_MM_PAGE_FAULT_SIGBUS, "ancestor hugetlb limit");
+    KASSERT(hugetlb_snapshot(*parent).events_local == 1 && !hugetlb_snapshot(*child).events, "hugetlb event owner");
+    KASSERT(hugetlb_snapshot(*parent).reserved == 1 && !child->memory_current_pages, "fault lost reservation");
+    set_hugetlb_limit(*parent, false, 1);
+    child->memory_max_pages = 1;
+    const auto over_memory = mm::do_page_fault(space, start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE, &signal);
+    KASSERT(!over_memory && signal == mm::MINIOS_MM_PAGE_FAULT_SIGBUS, "hugetlb bypassed memory.max");
+    KASSERT(!hugetlb_snapshot(*child).current && !child->memory_current_pages, "failed fault charge");
+    child->memory_max_pages = MINIOS_TESTS_CONTAINER_HUGETLB_PAGES;
+    const auto mapped = mm::do_page_fault(space, start, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
+    KASSERT(mapped && hugetlb_snapshot(*parent).current == 1, "hugetlb retry failed");
+    KASSERT(child->memory_current_pages == MINIOS_TESTS_CONTAINER_HUGETLB_PAGES, "missing hugetlb memory charge");
+    set_cgroup_mount_flags(flags & ~MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG);
+    const auto dropped = mm::mm_madvise_dontneed(space, start, MINIOS_TESTS_CONTAINER_HUGETLB_BYTES);
+    KASSERT(dropped && !child->memory_current_pages, "hugetlb memory charge survived remount and discard");
+    const auto restored = mm::do_page_fault(space, start, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    KASSERT(restored && !child->memory_current_pages, "hugetlb unexpectedly charged to memory");
+    KASSERT(hugetlb_snapshot(*child).current == 1, "hugetlb discard refault");
+    mm::mm_destroy(space);
+    set_cgroup_mount_flags(flags);
+    const auto state = hugetlb_snapshot(*parent);
+    KASSERT(!state.reserved && !state.current, "hugetlb teardown leak");
+    const auto removed = cgroup_remove_child(parent, "huge-child");
+    KASSERT(removed, "hugetlb group still busy");
+    destroy_cgroup(child);
+    destroy_cgroup(parent);
+}
+
 void check_memory_limit() {
     auto* const group = create_cgroup("one-page", 1, 0);
     auto* const space = mm::mm_create();
@@ -520,6 +572,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_hugetlb_limits();
     check_hierarchy_depth();
     check_io_limits();
     check_pressure_switch();

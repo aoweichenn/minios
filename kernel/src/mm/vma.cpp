@@ -8,6 +8,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
+#include <mm/detail/hugetlb.hpp>
 #include <mm/detail/vma_flags.hpp>
 #include <mm/page.hpp>
 #include <mm/vma.hpp>
@@ -134,6 +135,7 @@ void mm_destroy(MmStruct* mm) {
     }
     // Remove all rmap references to `mm` BEFORE freeing page tables & MmStruct
     vmscan::rmap_remove_all_mm(mm);
+    detail::discard_hugetlb_locked(*mm, 0, MINIOS_MM_USER_SPACE_END);
 #ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
     mm->vma_index.clear();
 #else
@@ -160,6 +162,9 @@ static bool track_cloned_pages_locked(MmStruct& dst) {
     // 私有文件映射写时复制后也由匿名页回收器管理。
     for (lib::ListHead* cur = dst.vmas.next; cur != &dst.vmas; cur = cur->next) {
         VmArea* dvma = lib::container_of(cur, &VmArea::link);
+        if (dvma->flags & MINIOS_MM_VMA_HUGETLB_MASK) {
+            continue;
+        }
         for (auto va = dvma->start; va < dvma->end; va += MINIOS_MM_PAGE_SIZE_BYTES) {
             va = sv39::next_populated(dst.page_table, va, dvma->end);
             if (va >= dvma->end) {
@@ -195,6 +200,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         dst->brk_start = src->brk_start;
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
+        dst->hugetlb_pages.store(src->hugetlb_pages.load());
         dst->swap_pages = src->swap_pages;
         const auto charged = bind_memory_group(dst.get(), src->group);
         if (!charged) {
@@ -277,6 +283,9 @@ bool same_anon_name(const VmArea& left, const VmArea& right) {
 }
 
 bool mergeable(const VmArea& left, const VmArea& right) {
+    if (left.flags & MINIOS_MM_VMA_HUGETLB_MASK) {
+        return false;
+    }
     if (left.end != right.start || left.flags != right.flags) {
         return false;
     }
@@ -630,6 +639,12 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
             arch::smp::tlb_shootdown_mask(mm->cpu_mask, va, bytes);
             const auto pa = sv39::pte_to_pa(old);
             if (level == 1) {
+                if (buddy::pa_to_page(pa)->is_hugetlb()) {
+                    mm->hugetlb_pages.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+                    buddy::put_huge_page(pa);
+                    va += bytes;
+                    continue;
+                }
                 for (usize offset = 0; offset < bytes; offset += MINIOS_MM_PAGE_SIZE_BYTES) {
                     vmscan::rmap_remove(pa + offset, mm, va + offset);
                 }
@@ -651,6 +666,10 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
 bool prepare_boundary(MmStruct* mm, vaddr_t va) {
     if (align_down_mega(va) == va) {
         return true;
+    }
+    const auto* const area = mm_find_vma(mm, va);
+    if (area && (area->flags & MINIOS_MM_VMA_HUGETLB_MASK)) {
+        return false;
     }
     i32 level = 0;
     auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
@@ -734,6 +753,7 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     if (!isolate_locked(mm, start, end)) {
         return false;
     }
+    detail::discard_hugetlb_locked(*mm, start, end);
     unmap_range_locked(mm, start, end);
     auto* cur = mm->vmas.next;
     while (cur != &mm->vmas) {
@@ -1000,7 +1020,7 @@ bool mm_madvise_dontneed(MmStruct* mm, vaddr_t start, usize length) {
         }
         covered = area->end > covered ? area->end : covered;
     }
-    if (covered < end) {
+    if (covered < end || !prepare_boundaries(mm, start, end)) {
         return false;
     }
     unmap_range_locked(mm, start, end);
@@ -1028,7 +1048,7 @@ bool mm_madvise_hugepage(MmStruct* mm, vaddr_t start, usize length, bool enabled
         if (area->end <= covered) {
             continue;
         }
-        if (area->start > covered) {
+        if (area->start > covered || (area->flags & MINIOS_MM_VMA_HUGETLB_MASK)) {
             return false;
         }
         covered = area->end > covered ? area->end : covered;
@@ -1206,6 +1226,33 @@ vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags) {
     VmArea area{};
     area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGEPAGE_MASK;
     return map_area(mm, area, 0, length, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
+}
+
+vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool reserve) {
+    constexpr auto MINIOS_MM_VMA_HUGETLB_BYTES = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    if (!length || length > MINIOS_MM_VMA_MAP_END) {
+        return 0;
+    }
+    if (!valid_permissions(prot_flags)) {
+        return 0;
+    }
+    VmArea area{};
+    area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
+    const auto bytes = align_down_mega(length + MINIOS_MM_VMA_HUGETLB_BYTES - 1);
+    sync::IrqLockGuard guard(space.lock);
+    const auto start = insert_locked(&space, area, 0, bytes, MINIOS_MM_VMA_HUGETLB_BYTES, MINIOS_MM_VMA_MAP_END);
+    if (!start || !reserve) {
+        return start;
+    }
+    const auto reserved = detail::reserve_hugetlb_locked(space, start, start + bytes);
+    if (!reserved) {
+        // This VMA never merges. Both ends are aligned, so rollback cannot
+        // allocate split descriptors or encounter a partially mapped leaf.
+        const auto removed = erase_locked(&space, start, start + bytes);
+        KASSERT(removed, "hugetlb reservation rollback failed");
+        return 0;
+    }
+    return start;
 }
 
 bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {

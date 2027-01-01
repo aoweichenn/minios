@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
+#include <lib/new.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -214,7 +215,7 @@ void free_pages(paddr_t pa, usize order) {
     KASSERT(page->order == order, "wrong Buddy order");
 
     page->flags = 0;
-    page->slab = {};
+    new (&page->slab) SlabMetadata{};
     page->refcount.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     coalesce(page, pa, order);
 }
@@ -259,6 +260,10 @@ u32 put_huge_page(paddr_t pa) {
     const auto prev = page->refcount.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     KASSERT(prev > 0, "put_huge_page refcount underflow");
     if (prev == 1) {
+        if (page->is_hugetlb()) {
+            const auto& charge = page->hugetlb;
+            proc::container::release_hugetlb(charge.reservation, charge.resident, charge.resident && charge.accounted);
+        }
         page->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;
         free_pages(pa, MINIOS_MM_BUDDY_HUGE_ORDER);
         return 0;

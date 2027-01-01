@@ -50,7 +50,10 @@ constexpr vaddr_t MINIOS_MM_PCI_MMIO_VA = arch::direct_address(MINIOS_MM_PCI_MMI
 }
 
 [[nodiscard]] constexpr bool pte_is_leaf(u64 pte) {
-    return (pte & (MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK | MINIOS_MM_PTE_EXEC_MASK)) != 0;
+    // User PROT_NONE leaves retain U/A/D. Hardware faults on that reserved
+    // non-leaf encoding; software must never walk into the user's data.
+    return (pte & (MINIOS_MM_PTE_READ_MASK | MINIOS_MM_PTE_WRITE_MASK | MINIOS_MM_PTE_EXEC_MASK |
+                   MINIOS_MM_PTE_USER_MASK)) != 0;
 }
 
 [[nodiscard]] constexpr u64 make_swap_pte(u64 swap_slot) {
@@ -98,6 +101,10 @@ bool map_page(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
 
 // Map a 2 MiB Sv39 megapage (Level-1 leaf PTE): va and pa must be 2 MiB aligned
 bool map_megapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);
+// Caller holds the space lock and supplies a 2 MiB aligned user address.
+// Allocates at most one intermediate table; refuses populated subtrees.
+// On success the caller must flush stale translations before freeing retired.
+[[nodiscard]] u64* prepare_megapage(PageTable* root, vaddr_t va, paddr_t& retired);
 
 // Map a 1 GiB Sv39 gigapage (Level-2 leaf PTE): va and pa must be 1 GiB aligned
 bool map_gigapage(PageTable* root, vaddr_t va, paddr_t pa, u64 flags);

@@ -102,6 +102,7 @@ CXX_SRCS := \
 	kernel/src/mm/page_plan.cpp \
 	kernel/src/mm/page_index.cpp \
 	kernel/src/mm/buddy.cpp \
+	kernel/src/mm/hugetlb.cpp \
 	kernel/src/mm/sv39.cpp \
 	kernel/src/mm/slub.cpp \
 	kernel/src/mm/vmscan.cpp \

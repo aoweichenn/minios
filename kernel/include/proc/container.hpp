@@ -445,7 +445,10 @@ struct Cgroup {
     // still counts, but cannot use the original owner's activation window.
     [[nodiscard]] u64 record_eviction(bool reclaimed_shadow_node);
     [[nodiscard]] bool record_refault(RefaultKind kind, u64 owner_id, u64 age, bool was_active);
-    bool try_charge_memory(u64 pages, bool hugetlb = false);
+    // Reserve all pages or none along the pinned owner chain. If supplied,
+    // refused receives the first limiting group (borrowed while this group
+    // lives), or null on success. O(depth), no allocation, IRQ-safe.
+    [[nodiscard]] bool try_charge_memory(u64 pages, bool hugetlb = false, Cgroup** refused = nullptr);
     // Optional anonymous THP charge. Same locking and release as ordinary
     // memory. On refusal the caller retries one base page; no OOM event.
     [[nodiscard]] bool try_charge_transparent_huge(u64 pages);
@@ -612,9 +615,10 @@ void cgroup_set_pressure(Cgroup& group, bool enabled);
 // Sample the selected cumulative counter and enabled bit under one group
 // lock, without advancing averages. O(1), no allocation, safe from an IRQ.
 [[nodiscard]] u64 cgroup_pressure_total(Cgroup& group, PressureResource resource, bool full, bool& enabled);
-// 在用户缺页或全局 OOM 路径执行 OOM 策略；若组启用 memory.oom.group，则杀死整个子树。
-// 返回 true 表示执行了组级杀死。
-bool cgroup_handle_oom(sched::Task& task);
+// Current faulting task, no locks. Its mm pins the refusing ancestor, or
+// null denotes global pressure. Group kills may not exceed that subtree.
+// Returns true for a group kill. O(tasks * depth), no allocation.
+bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting = nullptr);
 // 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
 void cgroup_refresh_task_weight(sched::Task& task);
 void cgroup_refresh_all_task_weights();

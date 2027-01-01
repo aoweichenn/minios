@@ -49,15 +49,9 @@ void account_fault(const MmStruct& space, proc::container::PageFaultKind kind) {
 // 先保留配额，再分配并安装翻译。提交前的所有错误路径自动撤销记账。
 class ResidentCharge {
 public:
-    explicit ResidentCharge(MmStruct& space) : space_(space), pages_(1) {
+    ResidentCharge(MmStruct& space, proc::Cgroup** refused) : space_(space), pages_(1) {
         if (this->space_.group) {
-            this->reserved_ = this->space_.group->try_charge_memory(this->pages_);
-            if (!this->reserved_) {
-                auto* const task = sched::current();
-                if (task && task->mm == &this->space_) {
-                    task->cgroup_oom_pending.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-                }
-            }
+            this->reserved_ = this->space_.group->try_charge_memory(this->pages_, false, refused);
         }
     }
     struct TransparentHuge {};
@@ -113,7 +107,8 @@ bool map_private_copy(MmStruct* mm, vaddr_t va, paddr_t source, u64 flags) {
     return true;
 }
 
-bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mapping, fs::CachedPage* page, bool write) {
+bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mapping, fs::CachedPage* page, bool write,
+                              proc::Cgroup** refused) {
     const auto* area = mm_find_vma(mm, va);
     if (!area || FileMapping::capture(*area, va) != mapping) {
         return false;
@@ -132,7 +127,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
         }
         return !write || (*pte & sv39::MINIOS_MM_PTE_WRITE_MASK);
     }
-    ResidentCharge charge(*mm);
+    ResidentCharge charge(*mm, refused);
     if (!charge) {
         return false;
     }
@@ -163,7 +158,8 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
     return true;
 }
 
-bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write, bool& bus_error) {
+bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bool write, bool& bus_error,
+                        proc::Cgroup** refused) {
     auto* const inode = mapping.inode.get();
     sync::IrqLockGuard io(inode->io_lock);
     if ((mapping.page_index << MINIOS_MM_PAGE_OFFSET_BITS) >= inode->size) {
@@ -185,7 +181,7 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
     {
         sync::IrqLockGuard writer(inode->writeback_lock);
         sync::IrqLockGuard guard(mm->lock);
-        installed = install_file_page_locked(mm, va, mapping, page, write);
+        installed = install_file_page_locked(mm, va, mapping, page, write, refused);
         if (installed) {
             using enum proc::container::PageFaultKind;
             account_fault(*mm, block_read ? MINIOS_PROC_MEMORY_FAULT_FILE_READ : MINIOS_PROC_MEMORY_FAULT_MINOR);
@@ -258,8 +254,8 @@ constexpr u32 required_permission(u64 scause) {
     }
 }
 
-bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) {
-    ResidentCharge charge(*mm);
+bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte, proc::Cgroup** refused) {
+    ResidentCharge charge(*mm, refused);
     if (!charge) {
         return false;
     }
@@ -434,7 +430,8 @@ bool write_ptrace_page(MmStruct* mm, vaddr_t page_va, vaddr_t addr, const void* 
     return true;
 }
 
-bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool has_base_table) {
+bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool has_base_table,
+                          proc::Cgroup** refused) {
     // A pre-existing level-zero table prevents installing a megapage,
     // including after the policy has just been re-enabled. The mapping
     // hint remains intact for subsequent, untouched aligned ranges.
@@ -445,7 +442,7 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool
             return true;
         }
     }
-    ResidentCharge charge(*mm);
+    ResidentCharge charge(*mm, refused);
     if (!charge) {
         return false;
     }
@@ -466,7 +463,10 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool
 }
 }  // namespace
 
-bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal) {
+bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal, proc::Cgroup** refused) {
+    if (refused) {
+        *refused = nullptr;
+    }
     if (fault_signal) {
         *fault_signal = MINIOS_MM_PAGE_FAULT_SIGSEGV;
     }
@@ -494,7 +494,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
         auto* const pte = sv39::lookup_pte_raw(mm->page_table, page_va, &level);
         if (pte && level == 0) {
             if (sv39::is_swap_pte(*pte)) {
-                return swap_in_locked(mm, page_va, vma, pte);
+                return swap_in_locked(mm, page_va, vma, pte, refused);
             }
         }
 
@@ -524,13 +524,13 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
             return installed;
         }
         if (!(vma->flags & MINIOS_MM_VMA_FILE_MASK) || !vma->vm_inode.get()) {
-            return map_anonymous_locked(mm, page_va, vma, pte != nullptr);
+            return map_anonymous_locked(mm, page_va, vma, pte != nullptr, refused);
         }
         mapping = FileMapping::capture(*vma, page_va);
     }
     // 文件读取可阻塞，退出地址空间锁后再访问页缓存。
     bool bus_error = false;
-    const auto resolved = resolve_file_fault(mm, page_va, mapping, write, bus_error);
+    const auto resolved = resolve_file_fault(mm, page_va, mapping, write, bus_error, refused);
     if (resolved) {
         return true;
     }

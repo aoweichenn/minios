@@ -128,7 +128,8 @@ u64& category_bytes(Cgroup& group, mm::KernelPageKind kind) {
 }
 
 bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
-                     mm::KernelPageKind category = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB) {
+                     mm::KernelPageKind category = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB,
+                     Cgroup** refused = nullptr) {
     const MemoryPath path(owner);
     auto pages = amount;
     const auto compressed = kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_ZSWAP;
@@ -149,6 +150,9 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
         const auto used = cursor->memory_current_pages;
         const auto limit = cursor->memory_max_pages;
         if (used > limit || pages > limit - used) {
+            if (refused) {
+                *refused = cursor;
+            }
             if (!compressed && kind != ResidentKind::MINIOS_PROC_MEMORY_CHARGE_THP) {
                 reject_memory(*cursor);
             }
@@ -358,10 +362,13 @@ bool Cgroup::record_refault(RefaultKind kind, u64 owner_id, u64 age, bool was_ac
     return recent;
 }
 
-bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
-    return charge_resident(*this, pages,
-                           hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB
-                                   : ResidentKind::MINIOS_PROC_MEMORY_CHARGE_USER);
+bool Cgroup::try_charge_memory(u64 pages, bool hugetlb, Cgroup** refused) {
+    if (refused) {
+        *refused = nullptr;
+    }
+    const auto kind =
+        hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB : ResidentKind::MINIOS_PROC_MEMORY_CHARGE_USER;
+    return charge_resident(*this, pages, kind, mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB, refused);
 }
 
 bool Cgroup::try_charge_transparent_huge(u64 pages) {

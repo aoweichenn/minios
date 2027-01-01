@@ -64,6 +64,8 @@
 
 [OOM 调整值与权限](next-progress.md#oom-调整值与权限)已接入两种文件接口、线程组共享、非线程共享地址空间传播和非特权写入下限，待统一验证。
 
+[缺页超限组与 OOM 范围](next-progress.md#缺页超限组与-oom-范围)已按实际拒绝计费的组限制 `memory.oom.group` 作用范围，并区分超限事件和组级终止事件的来源，待统一验证。
+
 密钥环已接入[通知管道与密钥变更事件](next-progress.md#通知管道与密钥变更事件)、[公钥查询与验签](next-progress.md#公钥查询与验签)和 [RSA 公钥加密](next-progress.md#rsa-公钥加密)。待统一验证。
 
 [进程内存统计](next-progress.md#进程内存统计)已增加虚拟内存与 RSS 峰值、驻留页分类及交换用量，待统一验证。

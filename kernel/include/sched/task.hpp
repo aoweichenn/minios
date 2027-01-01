@@ -388,7 +388,6 @@ struct Task {
     lib::Atomic<u64> timer_slack_ns{MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS};  // prctl and remote procfs writes.
     lib::Atomic<bool> io_canceled{false};                                  // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};
-    lib::Atomic<bool> cgroup_oom_pending{false};  // 缺页计费触及 memory.max，等待陷入路径执行 OOM
 
     // Intrusive list links
     lib::ListHead member_link{};

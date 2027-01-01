@@ -638,40 +638,46 @@ CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup& group, PressureResource 
 }
 
 namespace {
-void note_oom_events(Cgroup* group, bool group_kill, u64 kills) {
+struct OomEvents {
+    u64 failures = 0;
+    u64 groups = 0;
+    u64 kills = 0;
+};
+
+void note_oom_events(Cgroup* group, OomEvents events) {
     auto* cursor = group ? group : &g_root_cgroup;
-    usize depth = 0;
+    const auto local_only = local_memory_events();
     bool local = true;
-    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+    while (cursor) {
         {
             sync::IrqLockGuard guard(cursor->lock);
-            ++cursor->memory_oom_events;
-            if (group_kill) {
-                ++cursor->memory_oom_group_kills;
-            }
-            cursor->memory_oom_kills = pressure_add_saturating(cursor->memory_oom_kills, kills);
+            cursor->memory_oom_events = pressure_add_saturating(cursor->memory_oom_events, events.failures);
+            cursor->memory_oom_group_kills = pressure_add_saturating(cursor->memory_oom_group_kills, events.groups);
+            cursor->memory_oom_kills = pressure_add_saturating(cursor->memory_oom_kills, events.kills);
             if (local) {
-                ++cursor->memory_oom_events_local;
-                if (group_kill) {
-                    ++cursor->memory_oom_group_kills_local;
-                }
-                cursor->memory_oom_kills_local = pressure_add_saturating(cursor->memory_oom_kills_local, kills);
+                cursor->memory_oom_events_local =
+                    pressure_add_saturating(cursor->memory_oom_events_local, events.failures);
+                cursor->memory_oom_group_kills_local =
+                    pressure_add_saturating(cursor->memory_oom_group_kills_local, events.groups);
+                cursor->memory_oom_kills_local = pressure_add_saturating(cursor->memory_oom_kills_local, events.kills);
             }
         }
         local = false;
-        if (cursor == &g_root_cgroup || local_memory_events()) {
+        if (local_only) {
             break;
         }
-        cursor = cursor->parent;
-        ++depth;
+        cursor = cursor->memory_parent;
     }
 }
 }  // namespace
 
-bool cgroup_handle_oom(sched::Task& task) {
-    auto* const domain = task.allocation_group ? task.allocation_group : task.cgroup;
+bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
+    // An mm keeps the original charge owner across task migration. A local
+    // refusal must not select a group above the actual memory.max boundary.
+    auto* const domain = task.mm ? task.mm->group : (task.allocation_group ? task.allocation_group : task.cgroup);
+    note_oom_events(limiting ? limiting : domain, {.failures = 1});
     Cgroup* oom_group = nullptr;
-    for (auto* cursor = domain; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+    for (auto* cursor = domain; cursor && cursor != &g_root_cgroup; cursor = cursor->memory_parent) {
         bool enabled = false;
         {
             sync::IrqLockGuard guard(cursor->lock);
@@ -679,16 +685,18 @@ bool cgroup_handle_oom(sched::Task& task) {
         }
         if (enabled) {
             oom_group = cursor;
+        }
+        if (cursor == limiting) {
             break;
         }
     }
     task.oom_killed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     if (oom_group) {
         const auto killed = sched::kill_cgroup_tasks(oom_group);
-        note_oom_events(oom_group, true, killed ? killed : 1ULL);
+        note_oom_events(oom_group, {.groups = 1, .kills = killed ? killed : 1ULL});
         return true;
     }
-    note_oom_events(domain, false, 1);
+    note_oom_events(domain, {.kills = 1});
     return false;
 }
 

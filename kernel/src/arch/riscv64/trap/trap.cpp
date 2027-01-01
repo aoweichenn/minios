@@ -198,24 +198,21 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                             sched::exit_current(-9);
                         }
                     }
-                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal);
+                    proc::Cgroup* refused = nullptr;
+                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal, &refused);
                     if (resolved) {
                         break;
                     }
-                    if (from_user) {
-                        const auto oom_pending =
-                            cur->cgroup_oom_pending.exchange(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
-                        if (oom_pending) {
-                            const auto finished_us = arch::timer::microseconds();
-                            if (finished_us > fault_started_us) {
-                                const auto elapsed_us = finished_us - fault_started_us;
-                                proc::container::cgroup_note_pressure(
-                                    *cur, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, elapsed_us,
-                                    elapsed_us);
-                            }
-                            (void)proc::container::cgroup_handle_oom(*cur);
-                            sched::exit_current(-9);
+                    if (from_user && refused) {
+                        const auto finished_us = arch::timer::microseconds();
+                        if (finished_us > fault_started_us) {
+                            const auto elapsed_us = finished_us - fault_started_us;
+                            proc::container::cgroup_note_pressure(
+                                *cur, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, elapsed_us,
+                                elapsed_us);
                         }
+                        (void)proc::container::cgroup_handle_oom(*cur, refused);
+                        sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
                     }
                 }
                 if (from_user && !cur) {

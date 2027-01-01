@@ -417,6 +417,46 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     delete pressure;
 }
 
+void check_fault_limit(Cgroup& parent, Cgroup& leaf) {
+    lib::ScopedOwner<mm::MmStruct, mm::mm_put> space(mm::mm_create());
+    lib::ScopedOwner<sched::Task> faulting(new sched::Task());
+    KASSERT(space && faulting, "memory: fault limit fixture");
+    KASSERT(mm::bind_memory_group(space.get(), &leaf), "memory: bind fault charge");
+    const auto address = mm::mm_mmap_anon(space.get(), 0, mm::MINIOS_MM_PAGE_SIZE_BYTES,
+                                          mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(address, "memory: map fault charge");
+    const auto fault = arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE;
+    Cgroup* refused = nullptr;
+    faulting->mm = space.get();
+    faulting->allocation_group = &parent;
+    leaf.memory_max_pages = UINT64_MAX;
+    parent.memory_max_pages = 0;
+    parent.memory_oom_group = true;
+    leaf.memory_oom_group = true;
+    KASSERT(!mm::do_page_fault(space.get(), address, fault, nullptr, &refused) && refused == &parent,
+            "memory: missing ancestor refusal");
+    KASSERT(cgroup_handle_oom(*faulting, refused), "memory: missing ancestor group kill");
+    KASSERT(parent.memory_oom_events_local == 1 && parent.memory_oom_group_kills_local == 1,
+            "memory: ancestor event source");
+    KASSERT(!leaf.memory_oom_events_local && !leaf.memory_oom_group_kills_local, "memory: spurious leaf event");
+    leaf.memory_oom_group = false;
+    leaf.memory_max_pages = 0;
+    faulting->oom_killed.store(false);
+    KASSERT(!mm::do_page_fault(space.get(), address, fault, nullptr, &refused) && refused == &leaf,
+            "memory: missing local refusal");
+    KASSERT(!cgroup_handle_oom(*faulting, refused), "memory: group kill escaped the limiting subtree");
+    KASSERT(leaf.memory_oom_events_local == 1 && parent.memory_oom_group_kills == 1, "memory: local event source");
+    KASSERT(!mm::do_page_fault(space.get(), 0, fault, nullptr, &refused) && !refused,
+            "memory: stale OOM on invalid VA");
+    leaf.memory_max_pages = UINT64_MAX;
+    parent.memory_max_pages = UINT64_MAX;
+    parent.memory_oom_group = false;
+    refused = &leaf;
+    KASSERT(mm::do_page_fault(space.get(), address, fault, nullptr, &refused) && !refused,
+            "memory: stale OOM on retry");
+    faulting->mm = nullptr;
+}
+
 __attribute__((noinline)) void check_cgroup_memory_hierarchy() {
     constexpr u64 MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_PAGES = 3;
     constexpr u64 MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES = 2;
@@ -457,6 +497,7 @@ __attribute__((noinline)) void check_cgroup_memory_hierarchy() {
     KASSERT(!second->memory_swap_peak_pages && second->memory_swap_fail_events == 1, "memory: swap rollback");
     KASSERT(parent->memory_swap_high_events == 1 && parent->memory_swap_max_events == 1, "memory: swap events");
     KASSERT(parent->memory_swap_peak_pages == 1 && parent->memory_swap_current_pages == 1, "memory: swap usage");
+    check_fault_limit(*parent, *first);
     KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_FIRST_NAME), "memory: swap owner removal");
     KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_SECOND_NAME), "memory: kernel owner removal");
     destroy_cgroup(first);

@@ -810,8 +810,8 @@ bool map_policy_direction(u8 direction, u8& engine_direction, i64& error) {
         return true;
     }
     if (direction == MINIOS_NET_PFKEY_IPSEC_DIR_FWD) {
-        error = MINIOS_NET_PFKEY_ERR_EOPNOTSUPP;
-        return false;
+        engine_direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
+        return true;
     }
     if (direction == 0) {
         error = MINIOS_NET_PFKEY_ERR_EINVAL;
@@ -842,6 +842,9 @@ u8 pfkey_policy_protocol(u8 protocol) {
 u8 pfkey_policy_direction(u8 direction) {
     if (direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN) {
         return MINIOS_NET_PFKEY_IPSEC_DIR_INBOUND;
+    }
+    if (direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD) {
+        return MINIOS_NET_PFKEY_IPSEC_DIR_FWD;
     }
     return MINIOS_NET_PFKEY_IPSEC_DIR_OUTBOUND;
 }

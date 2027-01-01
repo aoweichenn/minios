@@ -131,6 +131,7 @@ constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TRANSPORT = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_MODE_TUNNEL = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT = 1;
+constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_FWD = 2;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_ALLOW = 0;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_BLOCK = 1;
 constexpr u16 MINIOS_NET_NETLINK_XFRM_XFRMA_SA_DIR_OUT = 2;
@@ -1053,6 +1054,32 @@ void fill_selector(const IpsecPolicySnapshot& policy, XfrmSelector& sel) {
     sel.proto = policy.protocol;
 }
 
+bool policy_direction_from_xfrm(u8 direction, u8& out) {
+    if (direction == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
+        out = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
+        return true;
+    }
+    if (direction == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
+        out = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
+        return true;
+    }
+    if (direction == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_FWD) {
+        out = MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
+        return true;
+    }
+    return false;
+}
+
+u8 policy_direction_to_xfrm(u8 direction) {
+    if (direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN) {
+        return MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN;
+    }
+    if (direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD) {
+        return MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_FWD;
+    }
+    return MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT;
+}
+
 void fill_policy_info(const IpsecPolicySnapshot& policy, u32 index, XfrmUserpolicyInfo& info) {
     info = {};
     fill_selector(policy, info.sel);
@@ -1070,11 +1097,7 @@ void fill_policy_info(const IpsecPolicySnapshot& policy, u32 index, XfrmUserpoli
     info.curlft.use_time = policy.use_time_seconds;
     info.priority = policy.priority;
     info.index = index;
-    if (policy.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN) {
-        info.dir = MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN;
-    } else {
-        info.dir = MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT;
-    }
+    info.dir = policy_direction_to_xfrm(policy.direction);
     if (policy.action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK) {
         info.action = MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_BLOCK;
     } else {
@@ -2458,11 +2481,7 @@ bool process_new_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
     u8 direction = 0;
-    if (info.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-    } else if (info.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-    } else {
+    if (!policy_direction_from_xfrm(info.dir, direction)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     bool template_present = false;
@@ -2618,11 +2637,7 @@ bool process_policy_expire(NetlinkSocket& socket, const NetlinkHeader& header, c
         return emit_error(socket, header, static_cast<i32>(attr_error));
     }
     u8 direction = 0;
-    if (request.pol.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-    } else if (request.pol.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-    } else {
+    if (!policy_direction_from_xfrm(request.pol.dir, direction)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     usize slot = MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES;
@@ -2711,11 +2726,7 @@ bool process_del_policy(NetlinkSocket& socket, const NetlinkHeader& header, cons
         return emit_error(socket, header, static_cast<i32>(attr_error));
     }
     u8 direction = 0;
-    if (id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-    } else if (id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-    } else {
+    if (!policy_direction_from_xfrm(id.dir, direction)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     bool removed = false;
@@ -2792,11 +2803,7 @@ __attribute__((noinline)) bool process_get_policy(NetlinkSocket& socket, const N
         return emit_error(socket, header, static_cast<i32>(attr_error));
     }
     u8 direction = 0;
-    if (id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-    } else if (id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-    } else {
+    if (!policy_direction_from_xfrm(id.dir, direction)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     if (id.index != 0) {
@@ -3098,11 +3105,7 @@ bool process_migrate(NetlinkSocket& socket, const NetlinkHeader& header, const u
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EINVAL));
     }
     u8 direction = 0;
-    if (policy_id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_IN) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN;
-    } else if (policy_id.dir == MINIOS_NET_NETLINK_XFRM_XFRM_POLICY_OUT) {
-        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT;
-    } else {
+    if (!policy_direction_from_xfrm(policy_id.dir, direction)) {
         return emit_error(socket, header, static_cast<i32>(MINIOS_NET_NETLINK_XFRM_ERR_EOPNOTSUPP));
     }
     u16 source_port = 0;
@@ -3404,6 +3407,10 @@ bool build_spdinfo_message(u32 flags, u32 sequence, u8* buffer, usize capacity, 
             policy.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH) {
             ++info.outcnt;
             ++info.outscnt;
+        }
+        if (policy.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD) {
+            ++info.fwdcnt;
+            ++info.fwdscnt;
         }
     }
     if (!append_raw_attr(buffer, capacity, used, MINIOS_NET_NETLINK_XFRM_XFRMA_SPD_INFO, &info, sizeof(info))) {

@@ -120,6 +120,7 @@ constexpr char MINIOS_NET_IPSEC_POLICY_ANY_WORD[] = "any";
 constexpr char MINIOS_NET_IPSEC_POLICY_DIRECTION_IN_WORD[] = "in";
 constexpr char MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT_WORD[] = "out";
 constexpr char MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH_WORD[] = "both";
+constexpr char MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD_WORD[] = "fwd";
 constexpr char MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW_WORD[] = "allow";
 constexpr char MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK_WORD[] = "block";
 constexpr char MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC_WORD[] = "ipsec";
@@ -967,6 +968,10 @@ bool parse_policy_direction(const ConfigToken& token, u8& direction) {
         direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH;
         return true;
     }
+    if (token_equals(token, MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD_WORD)) {
+        direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
+        return true;
+    }
     return false;
 }
 
@@ -1070,6 +1075,10 @@ bool policy_matches(const IpsecPolicyEntry& entry, u8 family, u8 direction, cons
     if (entry.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH && entry.direction != direction) {
         return false;
     }
+    if (entry.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH &&
+        direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD) {
+        return false;
+    }
     if (!prefix_bits_match(source, entry.source, entry.source_prefix) ||
         !prefix_bits_match(destination, entry.destination, entry.destination_prefix)) {
         return false;
@@ -1086,12 +1095,15 @@ bool policy_matches(const IpsecPolicyEntry& entry, u8 family, u8 direction, cons
     return true;
 }
 
-bool any_policy_locked(u8 family) {
+bool any_policy_locked(u8 family, u8 direction) {
     for (const auto& entry : g_ipsec_policies) {
         if (!entry.used) {
             continue;
         }
-        if (entry.family == family) {
+        if (entry.family != family) {
+            continue;
+        }
+        if (entry.direction == direction || entry.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH) {
             return true;
         }
     }
@@ -1535,7 +1547,7 @@ bool policy_entries_equal(const IpsecPolicyEntry& left, const IpsecPolicyEntry& 
 
 bool valid_policy_direction(u8 direction) {
     return direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN || direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT ||
-           direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH;
+           direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH || direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
 }
 
 bool valid_policy_action(u8 action) {
@@ -1914,7 +1926,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
         sync::IrqLockGuard guard(g_ipsec_lock);
         const auto now = arch::timer::ticks();
         evaluate_all_policies_locked(now);
-        if (!any_policy_locked(family)) {
+        if (!any_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT)) {
             if (g_ipsec_default_block_out) {
                 record_policy_drop();
                 drop = true;
@@ -2284,7 +2296,7 @@ bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_prot
         sync::IrqLockGuard guard(g_ipsec_lock);
         const auto now = arch::timer::ticks();
         evaluate_all_policies_locked(now);
-        if (!any_policy_locked(family)) {
+        if (!any_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN)) {
             if (g_ipsec_default_block_in) {
                 record_policy_drop();
                 allowed = false;
@@ -2722,8 +2734,10 @@ i64 validate_migrate_request(const IpsecMigrateRequest& request) {
     if (request.family != MINIOS_NET_IPSEC_FAMILY_IPV4 && request.family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
-    if (request.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_IN &&
-        request.direction != MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT) {
+    if (!valid_policy_direction(request.direction)) {
+        return MINIOS_NET_IPSEC_ERR_EINVAL;
+    }
+    if (request.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH) {
         return MINIOS_NET_IPSEC_ERR_EINVAL;
     }
     if (request.bundle_count == 0 || request.bundle_count > MINIOS_NET_IPSEC_MIGRATE_MAX_BUNDLES) {
@@ -3393,6 +3407,7 @@ usize ipsec_format_status(char* out, usize capacity) {
         const auto* const direction_name =
             entry.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_IN    ? MINIOS_NET_IPSEC_POLICY_DIRECTION_IN_WORD
             : entry.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT ? MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT_WORD
+            : entry.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD ? MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD_WORD
                                                                        : MINIOS_NET_IPSEC_POLICY_DIRECTION_BOTH_WORD;
         const auto* const action_name =
             entry.action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW   ? MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW_WORD

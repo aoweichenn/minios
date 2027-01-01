@@ -26656,12 +26656,83 @@ constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_MASK = MINIOS_LAB_FS_USERNS_NEWNS_FLAG 
 constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK =
     MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_NEWUTS_FLAG;
 
+constexpr auto MINIOS_LAB_FS_NSFS_GET_USERNS = 0xb701;
+constexpr auto MINIOS_LAB_FS_NSFS_GET_PARENT = 0xb702;
+constexpr auto MINIOS_LAB_FS_NSFS_GET_TYPE = 0xb703;
+constexpr auto MINIOS_LAB_FS_NSFS_GET_OWNER = 0xb704;
+constexpr auto MINIOS_LAB_FS_NSFS_UNKNOWN = 0xb7ff;
+
+bool nsfs_link_matches(decltype(STDIN_FILENO) fd, const char* expected) {
+    constexpr auto MINIOS_LAB_FS_NSFS_PATH_BYTES = 96;
+    constexpr char MINIOS_LAB_FS_NSFS_FD_COMPONENT[] = "/fd/";
+    char path[MINIOS_LAB_FS_NSFS_PATH_BYTES]{};
+    char link[MINIOS_LAB_FS_NSFS_PATH_BYTES]{};
+    if (!format_pid_fd_subpath(path, sizeof(path), getpid(), MINIOS_LAB_FS_NSFS_FD_COMPONENT, fd)) {
+        return false;
+    }
+    return readlink_text(path, link, sizeof(link)) && !strcmp(link, expected);
+}
+
+bool nsfs_related(decltype(STDIN_FILENO) source, decltype(STDIN_FILENO) request, const char* expected,
+                  decltype(LabCloneArgs::flags) type) {
+    const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, source, request, 0));
+    if (fd < 0) {
+        return false;
+    }
+    const auto flags = fcntl(fd, F_GETFD);
+    const auto actual = syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_GET_TYPE, 0);
+    const auto matches = static_cast<decltype(LabCloneArgs::flags)>(actual) == type && nsfs_link_matches(fd, expected);
+    close(fd);
+    return matches && (flags >= 0 && (flags & FD_CLOEXEC));
+}
+
+bool nsfs_owner_checks(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& original, const LabNamespaceLinks& target) {
+    const auto user = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, fd, MINIOS_LAB_FS_PIDFD_IOCTL_USER_NS, 0));
+    const auto uts = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, fd, MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, 0));
+    if (user < 0 || uts < 0) {
+        return false;
+    }
+    uid_t owner = UINT32_MAX;
+    if (syscall(SYS_ioctl, user, MINIOS_LAB_FS_NSFS_GET_OWNER, &owner) || owner != geteuid()) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, user, MINIOS_LAB_FS_NSFS_GET_OWNER, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, uts, MINIOS_LAB_FS_NSFS_GET_PARENT, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, uts, MINIOS_LAB_FS_NSFS_GET_OWNER, &owner) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, user, MINIOS_LAB_FS_NSFS_UNKNOWN, 0) != -1 || errno != ENOTTY) {
+        return false;
+    }
+    const auto type = MINIOS_LAB_FS_USERNS_NEWUSER_FLAG;
+    const auto parent = nsfs_related(user, MINIOS_LAB_FS_NSFS_GET_PARENT, original.user, type);
+    const auto own = nsfs_related(user, MINIOS_LAB_FS_NSFS_GET_USERNS, original.user, type);
+    const auto member = nsfs_related(uts, MINIOS_LAB_FS_NSFS_GET_USERNS, target.user, type);
+    close(user);
+    close(uts);
+    return member && (parent && own);
+}
+
 bool pidfd_join_user(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& target) {
     LabNamespaceLinks before{};
     if (!read_namespace_links(before) || !strcmp(before.user, target.user)) {
         return false;
     }
-    if (syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK)) {
+    if (!nsfs_owner_checks(fd, before, target) || syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_NSFS_USER_PATH[] = "/proc/self/ns/user";
+    const auto own = open(MINIOS_LAB_FS_NSFS_USER_PATH, O_RDONLY);
+    if (own < 0) {
+        return false;
+    }
+    const auto hidden = syscall(SYS_ioctl, own, MINIOS_LAB_FS_NSFS_GET_PARENT, 0) == -1 && errno == EPERM;
+    close(own);
+    if (!hidden) {
         return false;
     }
     LabNamespaceLinks after{};
@@ -26683,6 +26754,15 @@ bool pidfd_join_namespaces(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& t
     constexpr char MINIOS_LAB_FS_PIDFD_CHILD_PID_PATH[] = "/proc/self/ns/pid_for_children";
     LabNamespaceLinks before{};
     if (!read_namespace_links(before) || !strcmp(before.uts, target.uts)) {
+        return false;
+    }
+    const auto pid = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, fd, MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, 0));
+    if (pid < 0) {
+        return false;
+    }
+    const auto parent = nsfs_related(pid, MINIOS_LAB_FS_NSFS_GET_PARENT, before.pid, MINIOS_LAB_FS_USERNS_NEWPID_FLAG);
+    close(pid);
+    if (!parent) {
         return false;
     }
     if (syscall(SYS_setns, fd, 0) != -1 || errno != EINVAL) {
@@ -27242,18 +27322,21 @@ int32_t run_pidfd_extended_checks() {
     struct LabPidfdNamespaceCase {
         unsigned long request;
         const char* proc_path;
+        decltype(LabCloneArgs::flags) type;
     };
     const LabPidfdNamespaceCase namespace_cases[] = {
-        {MINIOS_LAB_FS_PIDFD_IOCTL_CGROUP_NS, "/proc/self/ns/cgroup"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_IPC_NS, "/proc/self/ns/ipc"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_MNT_NS, "/proc/self/ns/mnt"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_NET_NS, "/proc/self/ns/net"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, "/proc/self/ns/pid"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_FOR_CHILDREN_NS, "/proc/self/ns/pid_for_children"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_NS, "/proc/self/ns/time"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_FOR_CHILDREN_NS, "/proc/self/ns/time_for_children"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_USER_NS, "/proc/self/ns/user"},
-        {MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, "/proc/self/ns/uts"},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_CGROUP_NS, "/proc/self/ns/cgroup", MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_IPC_NS, "/proc/self/ns/ipc", MINIOS_LAB_FS_USERNS_NEWIPC_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_MNT_NS, "/proc/self/ns/mnt", MINIOS_LAB_FS_USERNS_NEWNS_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_NET_NS, "/proc/self/ns/net", MINIOS_LAB_FS_USERNS_NEWNET_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, "/proc/self/ns/pid", MINIOS_LAB_FS_USERNS_NEWPID_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_PID_FOR_CHILDREN_NS, "/proc/self/ns/pid_for_children",
+         MINIOS_LAB_FS_USERNS_NEWPID_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_NS, "/proc/self/ns/time", MINIOS_LAB_FS_USERNS_NEWTIME_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_TIME_FOR_CHILDREN_NS, "/proc/self/ns/time_for_children",
+         MINIOS_LAB_FS_USERNS_NEWTIME_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_USER_NS, "/proc/self/ns/user", MINIOS_LAB_FS_USERNS_NEWUSER_FLAG},
+        {MINIOS_LAB_FS_PIDFD_IOCTL_UTS_NS, "/proc/self/ns/uts", MINIOS_LAB_FS_USERNS_NEWUTS_FLAG},
     };
     for (const auto& entry : namespace_cases) {
         const auto nsfd = syscall(SYS_ioctl, static_cast<int32_t>(ns_self_fd), entry.request, 0);
@@ -27265,6 +27348,13 @@ int32_t run_pidfd_extended_checks() {
             close(static_cast<int32_t>(nsfd));
             close(static_cast<int32_t>(ns_self_fd));
             return 57;
+        }
+        const auto ns_type = syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_GET_TYPE, 0);
+        if (static_cast<decltype(LabCloneArgs::flags)>(ns_type) != entry.type) {
+            close(static_cast<decltype(STDIN_FILENO)>(nsfd));
+            close(static_cast<decltype(STDIN_FILENO)>(ns_self_fd));
+            constexpr auto MINIOS_LAB_FS_NSFS_TYPE_FAILURE = 91;
+            return MINIOS_LAB_FS_NSFS_TYPE_FAILURE;
         }
         char expected[128]{};
         char actual[128]{};

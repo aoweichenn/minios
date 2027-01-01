@@ -15,6 +15,7 @@
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
 #include <proc/detail/linux_lock.hpp>
+#include <proc/detail/linux_namespace.hpp>
 #include <proc/ipc.hpp>
 #include <proc/pidfd.hpp>
 #include <proc/ptrace.hpp>
@@ -2166,6 +2167,7 @@ const FileOps MINIOS_FS_PROCFS_NS_FILE_OPS = {
     .sync = nullptr,
     .close = proc_ns_close,
     .open = proc_ns_open,
+    .ioctl = proc::linux_abi::detail::namespace_ioctl,
 };
 
 extern const InodeOps MINIOS_FS_PROCFS_PID_DIR_INODE_OPS;
@@ -3363,14 +3365,11 @@ isize proc_fd_readlink(Inode* inode, char* out, usize capacity) {
     }
     auto length = 0UL;
     const auto usable = capacity < abi::MINIOS_ABI_FILE_PATH_BYTES ? capacity : abi::MINIOS_ABI_FILE_PATH_BYTES;
-    if (file->dentry) {
+    if (file->fops == &MINIOS_FS_PROCFS_NS_FILE_OPS && file->inode) {
+        length = format_namespace_link(proc_key_kind(file->inode), file->priv, out, capacity);
+    } else if (file->dentry) {
         if (get_dentry_path(file->dentry.get(), out, usable)) {
             length = strlen(out);
-        }
-    }
-    if (!length && file->inode) {
-        if (file->fops == &MINIOS_FS_PROCFS_NS_FILE_OPS) {
-            length = format_namespace_link(proc_key_kind(file->inode), file->priv, out, capacity);
         }
     }
     if (!length) {
@@ -3981,15 +3980,12 @@ bool proc_time_namespace_from_file(File& file, proc::TimeNamespace*& ns) {
     return true;
 }
 
-File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error) {
-    const auto* const identity = proc::pidfd::identity(pidfd);
+static File* allocate_namespace_file(NamespaceFileKind kind) {
     auto* const sb = g_proc_meminfo ? g_proc_meminfo->sb : nullptr;
-    error = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
-    if (!identity || !sb) {
+    if (!sb) {
         return nullptr;
     }
-    error = static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
-    const auto pid = u32{0};  // Filled by open_namespace under the registry.
+    const auto pid = u32{0};
     Inode* ino = nullptr;
     switch (kind) {
         case NamespaceFileKind::MINIOS_FS_NAMESPACE_USER_KIND: {
@@ -4051,10 +4047,41 @@ File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64
     file->flags = MINIOS_FS_OPEN_RDONLY_MODE;
     file->fops = ino->fops;
     file->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return file;
+}
+
+File* create_user_namespace_file(proc::userns::UserNamespace* ns) {
+    auto* const file = allocate_namespace_file(NamespaceFileKind::MINIOS_FS_NAMESPACE_USER_KIND);
+    if (file) {
+        proc::userns::get(ns);
+        file->priv = ns;
+    }
+    return file;
+}
+
+File* create_pid_namespace_file(proc::PidNamespace* ns) {
+    auto* const file = allocate_namespace_file(NamespaceFileKind::MINIOS_FS_NAMESPACE_PID_KIND);
+    if (file) {
+        proc::container::get_pid_ns(ns);
+        file->priv = ns;
+    }
+    return file;
+}
+
+File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error) {
+    const auto* const identity = proc::pidfd::identity(pidfd);
+    if (!identity) {
+        error = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        return nullptr;
+    }
+    auto* const file = allocate_namespace_file(kind);
+    if (!file) {
+        error = static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+        return nullptr;
+    }
     error = open_namespace(*file, identity);
     if (error) {
-        inode_put_ref(ino);
-        delete file;
+        file_put(file);
         return nullptr;
     }
     return file;

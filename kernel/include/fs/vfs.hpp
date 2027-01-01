@@ -801,6 +801,11 @@ enum class NamespaceFileKind : u8 {
 // then authorize and pin a namespace under it. O(tasks), returns one file
 // reference or null with a negative Linux error.
 [[nodiscard]] File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error);
+// Caller pins the namespace. Allocate an independent read-only file and
+// retain the namespace until close. O(1), null on allocation failure.
+// The initial user namespace is represented by null; PID requires a pointer.
+[[nodiscard]] File* create_user_namespace_file(proc::userns::UserNamespace* ns);
+[[nodiscard]] File* create_pid_namespace_file(proc::PidNamespace* ns);
 // 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
 [[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
 // 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。

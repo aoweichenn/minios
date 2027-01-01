@@ -327,6 +327,10 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 `clone` 和 `clone3` 的退出信号为 0 时只唤醒等待者。自定义信号随退出事件发送，`waitid` 成功报告的 `si_signo` 仍是 `SIGCHLD`。`/proc/<pid>/stat` 第 38 项报告退出信号，非组长线程为 -1。待统一验证。
 
+### 命名空间文件的 `ioctl`（待验证）
+
+`NS_GET_NSTYPE` 返回对应 `CLONE_NEW*` 位。`NS_GET_USERNS` 打开所属用户命名空间，用户命名空间自身的所有者是父用户命名空间。`NS_GET_PARENT` 只接受 PID 和用户命名空间，两种关系查询都返回带 `FD_CLOEXEC` 的新描述符，无可见父节点返回 `EPERM`。`NS_GET_OWNER_UID` 仅接受用户命名空间，按调用者映射写出 32 位 UID，无映射时写出 65534。类型错误返回 `EINVAL`，写出失败返回 `EFAULT`，未知请求返回 `ENOTTY`。
+
 ### `setns` 的 pidfd 选择（待验证）
 
 `setns(pidfd, flags)` 可组合 `CLONE_NEWUSER`、`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWCGROUP`、`CLONE_NEWNET` 和 `CLONE_NEWTIME`。空掩码和未知位返回 `EINVAL`，已退出目标返回 `ESRCH`，真实凭证的 ptrace 读取检查失败返回 `EPERM`。使用目标当前的 PID 和时间命名空间。PID 选择只影响之后的子进程，时间选择同时影响调用者。普通命名空间 fd 继续接受零或与文件类型匹配的单个标志。

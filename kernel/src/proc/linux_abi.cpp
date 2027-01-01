@@ -21,6 +21,7 @@
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_ipc.hpp>
 #include <proc/detail/linux_lock.hpp>
+#include <proc/detail/linux_namespace.hpp>
 #include <proc/detail/linux_socket.hpp>
 #include <proc/detail/linux_threads.hpp>
 #include <proc/detail/linux_timer.hpp>
@@ -196,14 +197,6 @@ constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
 constexpr u64 MINIOS_PROC_LINUX_WAITID_NUMBER = 95;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG = 0x00000080ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG = 0x00020000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG = 0x04000000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG = 0x08000000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG = 0x40000000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG = 0x10000000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG = 0x20000000ULL;
-constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG = 0x02000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NAMESPACE_MASK =
     MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG | MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG |
     MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG | MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG |
@@ -2995,24 +2988,8 @@ struct NamespaceJoin {
     }
 
     [[nodiscard]] bool from_file(fs::File& file, u64 requested) {
-        auto& ns = this->targets;
-        if (fs::proc_user_namespace_from_file(file, ns.user_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG;
-        } else if (fs::proc_pid_namespace_from_file(file, ns.pid_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
-        } else if (fs::proc_mnt_namespace_from_file(file, ns.mnt_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG;
-        } else if (fs::proc_uts_namespace_from_file(file, ns.uts_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG;
-        } else if (fs::proc_ipc_namespace_from_file(file, ns.ipc_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG;
-        } else if (fs::proc_net_namespace_from_file(file, ns.net_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG;
-        } else if (fs::proc_time_namespace_from_file(file, ns.time_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
-        } else if (fs::proc_cgroup_namespace_from_file(file, ns.cgroup_ns)) {
-            this->flags = MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
-        } else {
+        this->flags = detail::borrow_namespace(file, this->targets);
+        if (!this->flags) {
             return false;
         }
         this->retain();

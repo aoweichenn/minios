@@ -22,6 +22,8 @@
 
 [`stat` 缺页和处理器时间](next-progress.md#stat-缺页和处理器时间)已区分线程、线程组和已收割子进程，待统一验证。
 
+[`getrusage` 与 `wait4` 资源用量](next-progress.md#资源用量查询和等待)已共用任务计数，并接入 RSS 峰值、块 I/O 和上下文切换，待统一验证。
+
 安全随机源已接入 [VirtIO RNG 和 HMAC_DRBG](next-progress.md#安全随机源)，包括周期性重新播种、`getrandom`、随机设备、`AT_RANDOM` 与 ESP-CBC 初始化向量。待统一验证。
 
 [内存与交换分层计费](next-progress.md#内存与交换分层计费)已接入子树用量、峰值、硬上限和软限流。待统一验证。

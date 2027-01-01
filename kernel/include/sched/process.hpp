@@ -295,7 +295,17 @@ struct WaitOptions {
     bool nonblocking;
     bool stopped;
     bool continued;
+    ResourceUsage* usage = nullptr;  // Optional kernel destination. Written only when reporting an event.
 };
+
+enum class UsageScope : u8 {
+    MINIOS_SCHED_USAGE_SCOPE_SELF,
+    MINIOS_SCHED_USAGE_SCOPE_THREAD,
+    MINIOS_SCHED_USAGE_SCOPE_CHILDREN,
+};
+// Linux caller only. Snapshot the calling thread, group, or reaped children.
+// O(group size) for self, O(1) otherwise. Takes the registry; no allocation.
+[[nodiscard]] ResourceUsage current_usage(UsageScope scope);
 
 // 只从活跃的 Linux 线程调用。按本进程的子链扫描，退出状态已经编码，失败返回负 errno。
 [[nodiscard]] i64 wait_process(WaitOptions options, i32& status);

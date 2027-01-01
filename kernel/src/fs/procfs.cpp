@@ -222,6 +222,7 @@ struct StatusInfo {
     arch::CpuMask cpus{};
     mm::MappingStats memory{};
     u64 rss_pages = 0;
+    u64 peak_rss_pages = 0;
     u64 swap_pages = 0;
     u64 hugetlb_kib = 0;
     bool thp_enabled = false;
@@ -448,6 +449,7 @@ void read_task_status(u32 pid, StatusInfo& info, bool include_tables = false) {
     }
     info.memory = space->mappings;
     info.rss_pages = space->rss_pages;
+    info.peak_rss_pages = space->peak_rss_pages.load();
     info.swap_pages = space->swap_pages;
     info.hugetlb_kib = space->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
     info.thp_enabled = space->thp_enabled_locked();
@@ -565,7 +567,7 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     const auto anonymous = info.rss_pages >= cached ? info.rss_pages - cached : 0;
     append("VmPeak:\t%lu kB\n", memory.peak_virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmSize:\t%lu kB\n", memory.virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
-    append("VmHWM:\t%lu kB\n", memory.peak_rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmHWM:\t%lu kB\n", info.peak_rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmRSS:\t%lu kB\n", info.rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("RssAnon:\t%lu kB\n", anonymous * MINIOS_FS_PROCFS_PAGE_KIB);
     append("RssFile:\t%lu kB\n", memory.mapped.file_pages * MINIOS_FS_PROCFS_PAGE_KIB);

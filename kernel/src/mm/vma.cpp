@@ -296,7 +296,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         // failure. Only the parent can retain unsplit leaves.
         dst->mappings.mapped.thp_pages = 0;
         dst->mappings.peak_virtual_pages = dst->mappings.virtual_pages;
-        dst->mappings.peak_rss_pages = dst->rss_pages;
+        dst->peak_rss_pages.store(dst->rss_pages);
         dst->hugetlb_pages.store(src->hugetlb_pages.load());
         dst->swap_pages = src->swap_pages;
         const auto charged = bind_memory_group(dst.get(), src->group);

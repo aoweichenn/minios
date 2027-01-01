@@ -381,6 +381,14 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     return false;
 }
 
+void put_traced_worker(Task* worker) {
+    const auto previous = worker->ptrace_zombie_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    KASSERT(previous, "unbalanced traced worker release");
+    if (previous == 1) {
+        delete worker;
+    }
+}
+
 void finish_exit(Task* prev, Task* leader) {
     if (leader) {
         bool traced_zombie = false;
@@ -388,13 +396,17 @@ void finish_exit(Task* prev, Task* leader) {
             sync::IrqLockGuard registry(g_all_tasks_lock);
             auto* const tracer = prev->ptrace_tracer;
             traced_zombie = tracer != nullptr;
+            const auto usage = prev->resource_usage();
             if (prev->process) {
                 prev->process->collected_io.add(prev->io_snapshot());
-                prev->process->retired_usage.add(prev->resource_usage());
+                prev->process->retired_usage.add(usage);
             }
             prev->member_link.unlink();
             prev->all_link.unlink();
             if (traced_zombie) {
+                constexpr u32 MINIOS_SCHED_PTRACE_ZOMBIE_INITIAL_REFS = 2;
+                prev->ptrace_zombie_refs.store(MINIOS_SCHED_PTRACE_ZOMBIE_INITIAL_REFS);
+                prev->previous_peak_rss_pages = usage.max_rss_pages;
                 prev->ptrace_worker_zombie = true;
                 prev->ptrace_zombie_pid = tracer->owner
                                               ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
@@ -417,6 +429,7 @@ void finish_exit(Task* prev, Task* leader) {
             prev->process = nullptr;
             prev->mm = nullptr;
             prev->fd_table = nullptr;
+            put_traced_worker(prev);
         } else {
             release_thread(prev);
         }
@@ -2092,7 +2105,7 @@ static bool matches_child(const Task& parent, const Task& task, u32 requested) {
 
 void detail::reap_child(Task* target) {
     if (target->ptrace_worker_zombie) {
-        delete target;
+        put_traced_worker(target);
         return;
     }
     delete target->signals;

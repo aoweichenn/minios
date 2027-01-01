@@ -131,12 +131,24 @@ struct ResourceUsage {
     u64 major_faults = 0;
     u64 user_ticks = 0;
     u64 system_ticks = 0;
+    u64 max_rss_pages = 0;
+    u64 voluntary = 0;
+    u64 involuntary = 0;
+    u64 input_blocks = 0;
+    u64 output_blocks = 0;
 
     void add(const ResourceUsage& other) {
         this->minor_faults += other.minor_faults;
         this->major_faults += other.major_faults;
         this->user_ticks += other.user_ticks;
         this->system_ticks += other.system_ticks;
+        if (other.max_rss_pages > this->max_rss_pages) {
+            this->max_rss_pages = other.max_rss_pages;
+        }
+        this->voluntary += other.voluntary;
+        this->involuntary += other.involuntary;
+        this->input_blocks += other.input_blocks;
+        this->output_blocks += other.output_blocks;
     }
 };
 
@@ -198,12 +210,10 @@ struct Task {
     lib::Atomic<u64> minor_faults{0};
     lib::Atomic<u64> major_faults{0};
     [[nodiscard]] u64 runtime_ticks() const { return this->user_ticks.load() + this->system_ticks.load(); }
-    [[nodiscard]] ResourceUsage resource_usage() const {
-        return {.minor_faults = this->minor_faults.load(),
-                .major_faults = this->major_faults.load(),
-                .user_ticks = this->user_ticks.load(),
-                .system_ticks = this->system_ticks.load()};
-    }
+    u64 previous_peak_rss_pages = 0;  // Prior exec images, protected by state_lock.
+    // Borrow a live or unreaped task. O(1), takes state and I/O locks
+    // separately; never locks an address space or allocates memory.
+    [[nodiscard]] ResourceUsage resource_usage() const;
     u64 start_tick = 0;
     u64 wake_tick = 0;
     u64 psi_ready_since_us = 0;  // 进入运行队列时的单调时间，用于 CPU PSI some 统计。
@@ -343,6 +353,8 @@ struct Task {
     SignalInfo ptrace_signal_info{};
     u32 ptrace_busy = 0;
     bool ptrace_worker_zombie = false;
+    // Separate references for finish_exit cleanup and tracer wait/detach.
+    lib::Atomic<u32> ptrace_zombie_refs{0};
     u32 ptrace_zombie_pid = 0;
     u32 ptrace_zombie_pgid = 0;
     u32 ptrace_zombie_global_pgid = 0;
@@ -362,7 +374,7 @@ struct Task {
     // Leaf lock protecting `state`, `on_cpu`, and `on_rq` (analogous to Linux
     // `task->pi_lock`) Eliminates SMP lost-wakeup and double-enqueue races
     // between wake_up_task & finish_task_switch!
-    sync::IrqSpinLock state_lock{};
+    mutable sync::IrqSpinLock state_lock{};  // Also serializes const resource snapshots.
     bool on_rq = false;
     lib::Atomic<bool> on_cpu{false};
 };

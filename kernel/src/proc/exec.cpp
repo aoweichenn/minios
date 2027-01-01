@@ -568,6 +568,10 @@ public:
         {
             // Procfs pins the published address space under the same lock.
             sync::IrqLockGuard guard(task.state_lock);
+            const auto peak = previous ? previous->peak_rss_pages.load() : 0;
+            if (peak > task.previous_peak_rss_pages) {
+                task.previous_peak_rss_pages = peak;
+            }
             this->space_->cpu_mask.add(arch::current_cpu().cpu_index);
             task.mm = this->space_.release();
             arch::write_satp(mm::sv39::make_satp(task.mm->page_table));

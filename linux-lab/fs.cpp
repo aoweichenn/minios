@@ -10863,6 +10863,113 @@ bool procinfo_stat_usage() {
     return waited.child_user_ticks >= after.child_user_ticks && waited.child_system_ticks >= after.child_system_ticks;
 }
 
+bool valid_usage_time(const timeval& time) {
+    constexpr auto MINIOS_LAB_FS_RUSAGE_SECOND_US = 1000000;
+    const auto normalized = time.tv_usec >= 0 && time.tv_usec < MINIOS_LAB_FS_RUSAGE_SECOND_US;
+    return time.tv_sec >= 0 && normalized;
+}
+
+bool check_wait_usage(pid_t child, const rusage& initial, bool& reaped) {
+    constexpr auto MINIOS_LAB_FS_RUSAGE_MIN_PEAK_KIB =
+        MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT * MINIOS_LAB_FS_STAT_FAULT_PAGE_BYTES / 1024;
+    decltype(STDIN_FILENO) status = 0;
+    rusage stopped{};
+    const auto event = syscall(SYS_wait4, child, &status, WUNTRACED, &stopped);
+    if (event != child) {
+        return false;
+    }
+    if (!WIFSTOPPED(status)) {
+        reaped = WIFEXITED(status) || WIFSIGNALED(status);
+        return false;
+    }
+    if (WSTOPSIG(status) != SIGSTOP || stopped.ru_minflt < MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT) {
+        return false;
+    }
+    rusage interim{};
+    if (getrusage(RUSAGE_CHILDREN, &interim) || interim.ru_minflt != initial.ru_minflt) {
+        return false;
+    }
+    // A second nonblocking wait has no event. Linux does not touch rusage.
+    if (syscall(SYS_wait4, child, nullptr, WNOHANG, 1) != 0 || kill(child, SIGCONT)) {
+        return false;
+    }
+    rusage exited{};
+    reaped = syscall(SYS_wait4, child, &status, 0, &exited) == child;
+    if (!reaped || !WIFEXITED(status)) {
+        return false;
+    }
+    if (WEXITSTATUS(status) || exited.ru_minflt < stopped.ru_minflt) {
+        return false;
+    }
+    if (exited.ru_maxrss < MINIOS_LAB_FS_RUSAGE_MIN_PEAK_KIB || exited.ru_nvcsw < stopped.ru_nvcsw) {
+        return false;
+    }
+    rusage total{};
+    if (getrusage(RUSAGE_CHILDREN, &total) || total.ru_minflt != initial.ru_minflt + exited.ru_minflt) {
+        return false;
+    }
+    const auto peak = initial.ru_maxrss > exited.ru_maxrss ? initial.ru_maxrss : exited.ru_maxrss;
+    return total.ru_maxrss == peak && total.ru_majflt == initial.ru_majflt + exited.ru_majflt;
+}
+
+bool procinfo_resource_usage() {
+    constexpr auto MINIOS_LAB_FS_RUSAGE_THREAD_ID = 1;
+    constexpr auto MINIOS_LAB_FS_RUSAGE_INVALID_ID = 2;
+    rusage thread{};
+    rusage process{};
+    if (getrusage(MINIOS_LAB_FS_RUSAGE_THREAD_ID, &thread) || getrusage(RUSAGE_SELF, &process)) {
+        return false;
+    }
+    if (!valid_usage_time(process.ru_utime) || !valid_usage_time(process.ru_stime)) {
+        return false;
+    }
+    if (process.ru_minflt < thread.ru_minflt || process.ru_majflt < thread.ru_majflt) {
+        return false;
+    }
+    if (process.ru_nvcsw < thread.ru_nvcsw || process.ru_nivcsw < thread.ru_nivcsw) {
+        return false;
+    }
+    if (syscall(SYS_getrusage, MINIOS_LAB_FS_RUSAGE_INVALID_ID, &process) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_getrusage, RUSAGE_SELF, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    rusage initial{};
+    if (getrusage(RUSAGE_CHILDREN, &initial)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        if (!fault_stat_pages()) {
+            _exit(1);
+        }
+        _exit(kill(getpid(), SIGSTOP) ? 1 : 0);
+    }
+    if (child < 0) {
+        return false;
+    }
+    bool reaped = false;
+    if (!check_wait_usage(child, initial, reaped)) {
+        if (!reaped) {
+            (void)kill(child, SIGKILL);
+            (void)waitpid(child, nullptr, 0);
+        }
+        return false;
+    }
+    const auto invalid = fork();
+    if (!invalid) {
+        _exit(0);
+    }
+    if (invalid < 0) {
+        return false;
+    }
+    if (syscall(SYS_wait4, invalid, nullptr, 0, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    return waitpid(invalid, nullptr, WNOHANG) == -1 && errno == ECHILD;
+}
+
 bool procinfo_schedule_views(uint32_t pid) {
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT = 3;
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_BUFFER_BYTES = 4096;
@@ -18242,6 +18349,11 @@ int32_t procinfo() {
         constexpr auto MINIOS_LAB_FS_PROCINFO_STAT_USAGE_FAILURE = 149;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_STAT_USAGE_FAILURE;
+    }
+    if (!procinfo_resource_usage()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_RUSAGE_FAILURE = 150;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_RUSAGE_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);

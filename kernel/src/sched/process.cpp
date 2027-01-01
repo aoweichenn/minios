@@ -11,6 +11,40 @@
 #include <sched/sched.hpp>
 
 namespace sched {
+ResourceUsage Task::resource_usage() const {
+    constexpr u64 MINIOS_SCHED_USAGE_BLOCK_BYTES = 512;
+    ResourceUsage usage{};
+    usage.minor_faults = this->minor_faults.load();
+    usage.major_faults = this->major_faults.load();
+    usage.user_ticks = this->user_ticks.load();
+    usage.system_ticks = this->system_ticks.load();
+    {
+        sync::IrqLockGuard guard(this->state_lock);
+        // A traced worker can be waited for while its borrowed pointers are
+        // being cleared. Its final peak was saved before publication.
+        const auto peak = !this->ptrace_worker_zombie && this->mm ? this->mm->peak_rss_pages.load() : 0;
+        usage.max_rss_pages = peak > this->previous_peak_rss_pages ? peak : this->previous_peak_rss_pages;
+        usage.voluntary = this->schedule_stats.voluntary;
+        usage.involuntary = this->schedule_stats.involuntary;
+    }
+    const auto io = this->io_snapshot();
+    usage.input_blocks = io.read_bytes / MINIOS_SCHED_USAGE_BLOCK_BYTES;
+    usage.output_blocks = io.write_bytes / MINIOS_SCHED_USAGE_BLOCK_BYTES;
+    return usage;
+}
+
+ResourceUsage current_usage(UsageScope scope) {
+    const auto& task = *current();
+    if (scope == UsageScope::MINIOS_SCHED_USAGE_SCOPE_THREAD) {
+        return task.resource_usage();
+    }
+    detail::Registry registry;
+    if (scope == UsageScope::MINIOS_SCHED_USAGE_SCOPE_CHILDREN) {
+        return task.process->children_usage;
+    }
+    return task.process->resource_usage_locked();
+}
+
 ResourceUsage Process::resource_usage_locked() const {
     auto usage = this->retired_usage;
     if (this->owner) {
@@ -294,6 +328,18 @@ bool consume_status(Process& child, WaitOptions options, i32& status, Task*& ret
     return false;
 }
 
+void snapshot_wait_usage(const Task& task, ResourceUsage* usage) {
+    if (!usage) {
+        return;
+    }
+    if (task.ptrace_worker_zombie || !task.process) {
+        *usage = task.resource_usage();
+        return;
+    }
+    *usage = task.process->resource_usage_locked();
+    usage->add(task.process->children_usage);
+}
+
 i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies, WaitOptions options, i32& status,
                    Task*& retired) {
     bool found = false;
@@ -316,6 +362,7 @@ i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies
             const auto event = static_cast<i32>((task->ptrace_event << 8) | task->ptrace_stop_signal);
             status = (event << 8) | MINIOS_SCHED_JOB_STOP_STATUS;
             task->ptrace_stop_reported = true;
+            snapshot_wait_usage(*task, options.usage);
             return static_cast<i64>(pid_in_parent_namespace(parent, *task));
         }
         if (task->reap_ready && task->process->owner == task) {
@@ -328,6 +375,7 @@ i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies
             }
             task->all_link.unlink();
             retired = task;
+            snapshot_wait_usage(*task, options.usage);
             return static_cast<i64>(pid_in_parent_namespace(parent, *task));
         }
     }
@@ -341,6 +389,7 @@ i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies
             zombie_node->unlink();
             task->all_link.init();
             retired = task;
+            snapshot_wait_usage(*task, options.usage);
             return static_cast<i64>(task->ptrace_zombie_pid);
         }
         zombie_node = next;
@@ -357,6 +406,7 @@ i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies
         found = true;
         const auto consumed = consume_status(child, options, status, retired);
         if (consumed) {
+            snapshot_wait_usage(*child.owner, options.usage);
             return pid_in_parent_namespace(parent, *child.owner);
         }
     }
@@ -1347,13 +1397,19 @@ i64 wait_process(WaitOptions options, i32& status) {
         {
             detail::Registry registry;
             result = collect_locked(process, registry.tasks(), registry.ptrace_zombies(), options, status, retired);
-            // Only a final wait by the actual parent transfers I/O. Ptrace
+            // Only a final wait by the actual parent transfers usage. Ptrace
             // stops, continuations and worker zombies do not own a process.
-            if (retired && retired->process && retired->process->parent == &process) {
+            const auto reaped_leader = retired && !retired->ptrace_worker_zombie;
+            const auto* const child = reaped_leader ? retired->process : nullptr;
+            if (child && child->parent == &process) {
                 process.collected_io.add(retired->process->collected_io);
                 process.collected_io.add(retired->io_snapshot());
-                process.children_usage.add(retired->process->resource_usage_locked());
-                process.children_usage.add(retired->process->children_usage);
+                if (options.usage) {
+                    process.children_usage.add(*options.usage);
+                } else {
+                    process.children_usage.add(retired->process->resource_usage_locked());
+                    process.children_usage.add(retired->process->children_usage);
+                }
             }
         }
         if (retired) {

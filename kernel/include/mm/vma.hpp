@@ -110,7 +110,6 @@ using VmaIndex = lib::RbTree<VmArea, &VmArea::rb_node, VmaIndexKey>;
 struct MappingStats {
     u64 virtual_pages = 0;
     u64 peak_virtual_pages = 0;
-    u64 peak_rss_pages = 0;
     u64 data_pages = 0;
     u64 stack_pages = 0;
     u64 text_pages = 0;
@@ -166,6 +165,9 @@ struct MmStruct {
     // Guarded by the rmap lock, including before the initial cgroup bind.
     u64 inactive_anon_pages = 0;
     u64 rss_pages = 0;
+    // Writers hold the address space lock. The task registry may only
+    // sample this high water mark without acquiring the address space lock.
+    lib::Atomic<u64> peak_rss_pages{0};
     MappingStats mappings{};
     // Update only committed translations under lock. Adds follow charge;
     // removals precede uncharge. Does not allocate or change total RSS.
@@ -175,8 +177,8 @@ struct MmStruct {
     // Called with the address space locked or before its initial publication.
     void add_resident_pages(u64 pages) {
         this->rss_pages += pages;
-        if (this->rss_pages > this->mappings.peak_rss_pages) {
-            this->mappings.peak_rss_pages = this->rss_pages;
+        if (this->rss_pages > this->peak_rss_pages.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER)) {
+            this->peak_rss_pages.store(this->rss_pages, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         }
     }
     // Mapped explicit 2 MiB leaves; procfs reads this without taking the VMA lock.

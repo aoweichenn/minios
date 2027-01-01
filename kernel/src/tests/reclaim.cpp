@@ -754,7 +754,7 @@ __attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruc
     cache->memory_min_pages = 0;
     KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: unprotected page unavailable");
     KASSERT(space.swap_pages == 1 && !inode.cached_pages.empty(), "protect: low cache evicted before unprotected RSS");
-    KASSERT(space.mappings.peak_rss_pages > space.rss_pages, "swap must preserve the RSS high water mark");
+    KASSERT(space.peak_rss_pages.load() > space.rss_pages, "swap must preserve the RSS high water mark");
     KASSERT(cache->memory_low_events == 0, "protect: premature low event");
     cache->memory_min_pages = cache->memory_low_pages;
     KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1), "protect: minimum cache evicted");
@@ -931,7 +931,7 @@ void check_inherited_mappings(MmStruct* fmm, vaddr_t shared_va, paddr_t shared_p
     KASSERT(read_only, "read-only private mapping");
     auto* const child = mm_clone_cow(fmm);
     KASSERT(child, "file mapping fork");
-    KASSERT(child->mappings.peak_rss_pages == child->rss_pages, "fork RSS peak");
+    KASSERT(child->peak_rss_pages.load() == child->rss_pages, "fork RSS peak");
     KASSERT(child->mappings.peak_virtual_pages == child->mappings.virtual_pages, "fork virtual peak");
     const auto shared = fmm->mappings.mapped.shmem_pages;
     KASSERT(child->mappings.mapped.shmem_pages == shared, "fork cached pages");

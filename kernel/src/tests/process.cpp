@@ -218,7 +218,7 @@ void test_sparse_8mib() {
     KASSERT(space->rss_pages == 0, "sparse 8 MiB data pages after unmap");
     KASSERT(!space->mappings.virtual_pages && !space->mappings.data_pages, "sparse mapping counters after unmap");
     KASSERT(space->mappings.peak_virtual_pages == MINIOS_PROC_TEST_SPARSE8_PAGES, "sparse virtual peak");
-    KASSERT(space->mappings.peak_rss_pages == sizeof(probes) / sizeof(probes[0]), "sparse RSS peak");
+    KASSERT(space->peak_rss_pages.load() == sizeof(probes) / sizeof(probes[0]), "sparse RSS peak");
     KASSERT(mm::sv39::next_populated(space->page_table, base, base + MINIOS_PROC_TEST_SPARSE8_BYTES) ==
                 base + MINIOS_PROC_TEST_SPARSE8_BYTES,
             "sparse 8 MiB translation after unmap");

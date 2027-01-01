@@ -138,6 +138,7 @@ constexpr u64 MINIOS_PROC_LINUX_GETRESGID_NUMBER = 150;
 constexpr u64 MINIOS_PROC_LINUX_GETGROUPS_NUMBER = 158;
 constexpr u64 MINIOS_PROC_LINUX_SETGROUPS_NUMBER = 159;
 constexpr u64 MINIOS_PROC_LINUX_UNAME_NUMBER = 160;
+constexpr u64 MINIOS_PROC_LINUX_GETRUSAGE_NUMBER = 165;
 constexpr u64 MINIOS_PROC_LINUX_MSG_GET_NUMBER = 186;
 constexpr u64 MINIOS_PROC_LINUX_MSG_CTL_NUMBER = 187;
 constexpr u64 MINIOS_PROC_LINUX_MSG_RCV_NUMBER = 188;
@@ -4368,10 +4369,72 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
     return used ? static_cast<i64>(used) : error;
 }
 
+// Linux RV64 struct rusage: two __kernel_old_timeval values and fourteen
+// signed machine words. Unmaintained compatibility fields are always zero.
+struct LinuxRusage {
+    Timeval user{};
+    Timeval system{};
+    i64 max_rss_kib = 0;
+    i64 shared_integral = 0;
+    i64 data_integral = 0;
+    i64 stack_integral = 0;
+    i64 minor_faults = 0;
+    i64 major_faults = 0;
+    i64 swaps = 0;
+    i64 input_blocks = 0;
+    i64 output_blocks = 0;
+    i64 messages_sent = 0;
+    i64 messages_received = 0;
+    i64 signals = 0;
+    i64 voluntary = 0;
+    i64 involuntary = 0;
+};
+constexpr usize MINIOS_PROC_LINUX_RUSAGE_ABI_BYTES = 144;
+static_assert(sizeof(LinuxRusage) == MINIOS_PROC_LINUX_RUSAGE_ABI_BYTES);
+
+Timeval usage_time(u64 ticks) {
+    constexpr auto MINIOS_PROC_LINUX_RUSAGE_HZ = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    constexpr auto MINIOS_PROC_LINUX_RUSAGE_TICK_US = MINIOS_PROC_LINUX_MICROS_PER_SECOND / MINIOS_PROC_LINUX_RUSAGE_HZ;
+    return {static_cast<i64>(ticks / MINIOS_PROC_LINUX_RUSAGE_HZ),
+            static_cast<i64>((ticks % MINIOS_PROC_LINUX_RUSAGE_HZ) * MINIOS_PROC_LINUX_RUSAGE_TICK_US)};
+}
+
+bool store_usage(vaddr_t address, const sched::ResourceUsage& usage) {
+    constexpr u64 MINIOS_PROC_LINUX_RUSAGE_KIB_BYTES = 1024;
+    constexpr u64 MINIOS_PROC_LINUX_RUSAGE_PAGE_KIB =
+        mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_PROC_LINUX_RUSAGE_KIB_BYTES;
+    LinuxRusage result{};
+    result.user = usage_time(usage.user_ticks);
+    result.system = usage_time(usage.system_ticks);
+    result.max_rss_kib = static_cast<i64>(usage.max_rss_pages * MINIOS_PROC_LINUX_RUSAGE_PAGE_KIB);
+    result.minor_faults = static_cast<i64>(usage.minor_faults);
+    result.major_faults = static_cast<i64>(usage.major_faults);
+    result.input_blocks = static_cast<i64>(usage.input_blocks);
+    result.output_blocks = static_cast<i64>(usage.output_blocks);
+    result.voluntary = static_cast<i64>(usage.voluntary);
+    result.involuntary = static_cast<i64>(usage.involuntary);
+    return copy_to_user(address, &result, sizeof(result));
+}
+
+i64 getrusage_call(i32 who, vaddr_t address) {
+    constexpr i32 MINIOS_PROC_LINUX_RUSAGE_CHILDREN_ID = -1;
+    constexpr i32 MINIOS_PROC_LINUX_RUSAGE_THREAD_ID = 1;
+    using enum sched::UsageScope;
+    auto scope = MINIOS_SCHED_USAGE_SCOPE_SELF;
+    if (who == MINIOS_PROC_LINUX_RUSAGE_CHILDREN_ID) {
+        scope = MINIOS_SCHED_USAGE_SCOPE_CHILDREN;
+    } else if (who == MINIOS_PROC_LINUX_RUSAGE_THREAD_ID) {
+        scope = MINIOS_SCHED_USAGE_SCOPE_THREAD;
+    } else if (who) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    return store_usage(address, sched::current_usage(scope)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
 i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
     constexpr u64 MINIOS_PROC_LINUX_WAIT_FLAGS =
         MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
-    if (usage || (options & ~MINIOS_PROC_LINUX_WAIT_FLAGS)) {
+    if (options & ~MINIOS_PROC_LINUX_WAIT_FLAGS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (dst) {
@@ -4380,10 +4443,11 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
     }
+    sched::ResourceUsage reported{};
     i32 status = 0;
     const sched::WaitOptions selection{pid, (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0,
                                        (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0,
-                                       (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0};
+                                       (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0, usage ? &reported : nullptr};
     const auto result = sched::wait_process(selection, status);
     if (result <= 0) {
         return result;
@@ -4393,6 +4457,11 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
         if (!stored) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
+    }
+    // Linux copies rusage after consuming the event. WNOHANG with no
+    // report above leaves even an invalid rusage pointer untouched.
+    if (usage && !store_usage(usage, reported)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     return result;
 }
@@ -5581,6 +5650,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
             return clock_gettime_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_GETRUSAGE_NUMBER: {
+            return getrusage_call(static_cast<i32>(a), b);
         }
         case MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER: {
             return gettimeofday_call(a, b);

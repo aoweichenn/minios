@@ -360,6 +360,7 @@ struct Task {
     // Separate references for finish_exit cleanup and tracer wait/detach.
     lib::Atomic<u32> ptrace_zombie_refs{0};
     u32 ptrace_zombie_pid = 0;
+    u32 ptrace_zombie_uid = 0;  // Global UID; process may be gone before the tracer waits.
     u32 ptrace_zombie_pgid = 0;
     u32 ptrace_zombie_global_pgid = 0;
     lib::ListHead ptrace_zombie_link{};

@@ -282,8 +282,9 @@ void terminate_pid_namespace_locked(Task& pid1_task) {
 // 跟踪者进程最后一个线程退出时解除全部跟踪关系；已停止的跟踪对象恢复执行，
 // 已退出的被跟踪线程僵尸随 retired 一并释放。
 void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
-    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+    for (auto* link = g_all_tasks.next; link != &g_all_tasks;) {
         auto* const task = lib::container_of(link, &Task::all_link);
+        link = link->next;
         if (task->ptrace_tracer != &tracer) {
             continue;
         }
@@ -305,6 +306,19 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         task->ptrace_stop_signal = MINIOS_SCHED_SIGNAL_TRAP_NUMBER;
         task->ptrace_frame = nullptr;
         task->ptrace_siginfo_valid = false;
+        if (task->reap_ready && task->process) {
+            auto& child = *task->process;
+            if (child.parent) {
+                detail::notify_change_locked(*child.parent);
+            }
+            const auto automatic = child.parent ? reaper_reaps_automatically(*child.parent) : child.adopted;
+            if (automatic) {
+                child.sibling.unlink();
+                task->all_link.unlink();
+                retired.push_back(&task->all_link);
+            }
+            continue;
+        }
         if (exitkill) {
             task->io_canceled.store(true);
             task->group_leader().group_exit.store(-static_cast<i32>(MINIOS_SCHED_SIGNAL_KILL_NUMBER));
@@ -417,6 +431,7 @@ void finish_exit(Task* prev, Task* leader) {
                                               ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
                                               : prev->visible_pid();
                 if (prev->process) {
+                    prev->ptrace_zombie_uid = prev->process->uid;
                     prev->ptrace_zombie_global_pgid = prev->process->pgid.global();
                     prev->ptrace_zombie_pgid =
                         prev->process->pgid.visible(tracer->owner ? tracer->owner->pid_ns : nullptr);

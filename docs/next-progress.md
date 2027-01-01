@@ -305,6 +305,12 @@ MiniFS 在页面第一次从干净变脏时固定写入者所在组。页回收�
 新增 `scripts/test_crypto.py` 固定输入用例，通过独立 HMAC 实现生成多次请求的预期值，并覆盖未播种、越界请求、清除与重新初始化。`procinfo` 加入 `AT_RANDOM`、随机设备读取、系统调用标志与缓冲区边界用例。上述代码和 VirtIO 队列路径尚未运行，不能据此作安全认证或随机性保证。
 
 
+### `waitid` 子进程事件
+
+`waitid` 与 `wait4` 共用事件选择和资源统计，区分正常退出、信号终止、内核完成转储、跟踪停止、作业停止和继续。外部跟踪者读取退出事件后向实际父进程交还收割权。`WNOWAIT` 允许重复读取，保留事件及子进程用量。
+
+`procinfo_waitid` 用管道控制子进程退出，覆盖四种选择器、停止及继续、非阻塞 pidfd、无事件时的输出、重复查看、用量和最终收割。另在跟踪停止、转储和 PID 复用场景核对 `CLD_TRAPPED`、`CLD_DUMPED`、`CLD_KILLED` 与旧 pidfd 的 `ECHILD`。待统一验证。
+
 ### pidfd 与 PID 复用
 
 `pidfd_open` 与 `clone3(CLONE_PIDFD)` 绑定到同一代 PID 对象。信号、文件复制、命名空间查询、`fdinfo` 和 epoll 沿用该绑定。非组长 exec 时保留组长 PID 的绑定，唤醒旧 TID 的观察者。`run_clone3_pidfd_checks` 检查未共享文件表的子进程看不到新 pidfd；MiniOS 分支在收割后用 `set_tid` 复用原编号，阻塞新进程并同时检查新旧描述符。待统一验证。

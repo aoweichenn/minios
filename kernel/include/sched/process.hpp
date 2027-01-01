@@ -230,6 +230,7 @@ struct Process {
     bool executed = false;
     bool leader_done = false;
     bool dumpable = true;
+    lib::Atomic<u32> dumped_signal{0};  // Published after a complete kernel core stream.
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
     lib::Atomic<u32> active_core_dumps{0};
@@ -291,11 +292,31 @@ void set_cmdline(Process& process, const char* const* values, usize count);
 void set_environ(Process& process, const char* const* values, usize count);
 
 struct WaitOptions {
-    i32 pid;
-    bool nonblocking;
-    bool stopped;
-    bool continued;
+    i32 pid = -1;  // wait4 convention unless identity or explicit_pgid selects the target.
+    bool nonblocking = false;
+    bool stopped = false;
+    bool continued = false;
     ResourceUsage* usage = nullptr;  // Optional kernel destination. Written only when reporting an event.
+    bool exited = true;
+    bool keep = false;
+    u32 explicit_pgid = 0;                  // Positive P_PGID, including group 1.
+    const PidIdentity* identity = nullptr;  // Caller pins the pidfd for the entire wait.
+};
+
+// Linux SIGCHLD si_code values. The status is the exit byte, signal, or
+// ptrace stop event before wait4 encoding. UID is in the waiter's user namespace.
+enum class WaitCause : i32 {
+    MINIOS_SCHED_WAIT_CAUSE_EXITED = 1,
+    MINIOS_SCHED_WAIT_CAUSE_KILLED = 2,
+    MINIOS_SCHED_WAIT_CAUSE_DUMPED = 3,
+    MINIOS_SCHED_WAIT_CAUSE_TRAPPED = 4,
+    MINIOS_SCHED_WAIT_CAUSE_STOPPED = 5,
+    MINIOS_SCHED_WAIT_CAUSE_CONTINUED = 6,
+};
+struct WaitEvent {
+    WaitCause cause{};
+    i32 status = 0;
+    u32 uid = 0;
 };
 
 enum class UsageScope : u8 {
@@ -307,8 +328,10 @@ enum class UsageScope : u8 {
 // O(group size) for self, O(1) otherwise. Takes the registry; no allocation.
 [[nodiscard]] ResourceUsage current_usage(UsageScope scope);
 
-// 只从活跃的 Linux 线程调用。按本进程的子链扫描，退出状态已经编码，失败返回负 errno。
-[[nodiscard]] i64 wait_process(WaitOptions options, i32& status);
+// Active Linux caller. Scan under the registry and optionally sleep until
+// an event or signal. O(tasks) per scan, no allocation. Only a positive PID
+// writes event/usage; zero indicates no event, negative values are errno.
+[[nodiscard]] i64 wait_process(const WaitOptions& options, WaitEvent& event);
 // ptrace 核心：按线程保存跟踪关系、停止状态与恢复模式。目标停止时允许检查/改写。
 [[nodiscard]] i64 ptrace_traceme(Task& caller);
 [[nodiscard]] i64 ptrace_set_options(Task& caller, i32 pid, u64 options);

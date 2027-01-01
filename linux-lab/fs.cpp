@@ -9921,8 +9921,19 @@ int32_t procinfo_coredump() {
         }
         close(pipe_fds[0]);
         int32_t status = 0;
+        siginfo_t core_event{};
+        const auto observed = syscall(SYS_waitid, P_PID, child, &core_event, WEXITED | WNOWAIT, nullptr);
         if (waitpid(child, &status, 0) != child) {
             result = 9;
+            break;
+        }
+        constexpr auto MINIOS_LAB_FS_WAIT_CORE_FLAG = 0x80;
+        const auto dumped = (status & MINIOS_LAB_FS_WAIT_CORE_FLAG) != 0;
+        const auto cause = not_dumpable ? CLD_KILLED : CLD_DUMPED;
+        const auto core_matches = core_event.si_code == cause && dumped == !not_dumpable;
+        if (observed || !core_matches) {
+            constexpr auto MINIOS_LAB_FS_WAIT_CORE_FAILURE = 152;
+            result = MINIOS_LAB_FS_WAIT_CORE_FAILURE;
             break;
         }
         if (got != sizeof(address)) {
@@ -10968,6 +10979,132 @@ bool procinfo_resource_usage() {
         return false;
     }
     return waitpid(invalid, nullptr, WNOHANG) == -1 && errno == ECHILD;
+}
+
+constexpr auto MINIOS_LAB_FS_WAITID_PIDFD_TYPE = 3;
+constexpr auto MINIOS_LAB_FS_WAITID_CHILD_STATUS = 37;
+
+bool waitid_event(const siginfo_t& info, pid_t child, decltype(SIGSTOP) code, decltype(SIGSTOP) status) {
+    if (info.si_signo != SIGCHLD || info.si_errno) {
+        return false;
+    }
+    if (info.si_pid != child || info.si_uid != getuid()) {
+        return false;
+    }
+    return info.si_code == code && info.si_status == status;
+}
+
+bool waitid_stops(pid_t child, decltype(STDIN_FILENO) fd) {
+    siginfo_t info{};
+    if (syscall(SYS_waitid, P_PID, child, &info, WSTOPPED | WNOWAIT, nullptr) ||
+        !waitid_event(info, child, CLD_STOPPED, SIGSTOP)) {
+        return false;
+    }
+    if (syscall(SYS_waitid, P_PID, child, 1, WSTOPPED | WNOWAIT, nullptr) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (syscall(SYS_waitid, P_PGID, 0, &info, WSTOPPED | WNOHANG, nullptr) ||
+        !waitid_event(info, child, CLD_STOPPED, SIGSTOP)) {
+        return false;
+    }
+    if (syscall(SYS_waitid, MINIOS_LAB_FS_WAITID_PIDFD_TYPE, fd, &info, WEXITED, nullptr) != -1 || errno != EAGAIN) {
+        return false;
+    }
+    info.si_pid = child;
+    info.si_signo = SIGCHLD;
+    if (syscall(SYS_waitid, MINIOS_LAB_FS_WAITID_PIDFD_TYPE, fd, &info, WSTOPPED | WNOHANG, 1)) {
+        return false;
+    }
+    if (info.si_pid || info.si_signo) {
+        return false;
+    }
+    if (kill(child, SIGCONT) || syscall(SYS_waitid, P_ALL, 0, &info, WCONTINUED | WNOWAIT, nullptr)) {
+        return false;
+    }
+    if (!waitid_event(info, child, CLD_CONTINUED, SIGCONT)) {
+        return false;
+    }
+    return !syscall(SYS_waitid, P_PID, child, &info, WCONTINUED | WNOHANG, nullptr) &&
+           waitid_event(info, child, CLD_CONTINUED, SIGCONT);
+}
+
+bool waitid_exit(pid_t child, decltype(STDIN_FILENO) fd, bool& reaped) {
+    rusage before{};
+    if (getrusage(RUSAGE_CHILDREN, &before)) {
+        return false;
+    }
+    siginfo_t info{};
+    rusage peek{};
+    if (syscall(SYS_waitid, P_PGID, getpgrp(), &info, WEXITED | WNOWAIT, &peek) ||
+        !waitid_event(info, child, CLD_EXITED, MINIOS_LAB_FS_WAITID_CHILD_STATUS)) {
+        return false;
+    }
+    rusage interim{};
+    if (getrusage(RUSAGE_CHILDREN, &interim) || interim.ru_minflt != before.ru_minflt) {
+        return false;
+    }
+    if (peek.ru_minflt < MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT) {
+        return false;
+    }
+    if (syscall(SYS_waitid, P_PID, child, nullptr, WEXITED | WNOWAIT, nullptr)) {
+        return false;
+    }
+    rusage final_usage{};
+    const auto result = syscall(SYS_waitid, MINIOS_LAB_FS_WAITID_PIDFD_TYPE, fd, &info, WEXITED, &final_usage);
+    reaped = result == 0;
+    if (!reaped || !waitid_event(info, child, CLD_EXITED, MINIOS_LAB_FS_WAITID_CHILD_STATUS)) {
+        return false;
+    }
+    if (final_usage.ru_minflt != peek.ru_minflt || final_usage.ru_maxrss != peek.ru_maxrss) {
+        return false;
+    }
+    rusage after{};
+    if (getrusage(RUSAGE_CHILDREN, &after) || after.ru_minflt != before.ru_minflt + peek.ru_minflt) {
+        return false;
+    }
+    return syscall(SYS_waitid, MINIOS_LAB_FS_WAITID_PIDFD_TYPE, fd, &info, WEXITED | WNOHANG, nullptr) == -1 &&
+           errno == ECHILD;
+}
+
+bool procinfo_waitid() {
+    if (syscall(SYS_waitid, P_PID, 0, nullptr, WEXITED, nullptr) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_waitid, P_ALL, 0, nullptr, WNOWAIT, nullptr) != -1 || errno != EINVAL) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_FS_WAITID_GATE_ENDS = 2;
+    decltype(STDIN_FILENO) gate[MINIOS_LAB_FS_WAITID_GATE_ENDS]{};
+    if (pipe(gate)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        close(gate[1]);
+        if (kill(getpid(), SIGSTOP)) {
+            _exit(1);
+        }
+        char value = 0;
+        _exit(!read(gate[0], &value, 1) && fault_stat_pages() ? MINIOS_LAB_FS_WAITID_CHILD_STATUS : 1);
+    }
+    close(gate[0]);
+    if (child < 0) {
+        close(gate[1]);
+        return false;
+    }
+    const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_pidfd_open, child, O_NONBLOCK));
+    const auto stopped = fd >= 0 && waitid_stops(child, fd);
+    close(gate[1]);
+    bool reaped = false;
+    const auto ok = stopped && waitid_exit(child, fd, reaped);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (!reaped) {
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+    }
+    return ok;
 }
 
 bool procinfo_schedule_views(uint32_t pid) {
@@ -12734,6 +12871,14 @@ int32_t procinfo_ptrace_peek_scenario() {
             _exit(2);
         }
         _exit(g_lab_ptrace_shared_value == MINIOS_LAB_FS_PTRACE_SHARED_POKED ? MINIOS_LAB_FS_PTRACE_PEEK_EXIT_CODE : 3);
+    }
+    siginfo_t trap{};
+    if (syscall(SYS_waitid, P_PID, child, &trap, WSTOPPED | WNOWAIT, nullptr) ||
+        !waitid_event(trap, child, CLD_TRAPPED, SIGSTOP)) {
+        constexpr auto MINIOS_LAB_FS_WAITID_TRAP_FAILURE = 153;
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return MINIOS_LAB_FS_WAITID_TRAP_FAILURE;
     }
     int32_t status = 0;
     if (!procinfo_wait_stopped(child, SIGSTOP, status)) {
@@ -18354,6 +18499,11 @@ int32_t procinfo() {
         constexpr auto MINIOS_LAB_FS_PROCINFO_RUSAGE_FAILURE = 150;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_RUSAGE_FAILURE;
+    }
+    if (!procinfo_waitid()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE = 151;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);
@@ -25271,6 +25421,10 @@ bool retired_pidfd_view(decltype(STDIN_FILENO) fd) {
 }
 
 bool retired_pidfd_operations(decltype(STDIN_FILENO) fd, decltype(STDIN_FILENO) target, decltype(STDIN_FILENO) ep) {
+    if (syscall(SYS_waitid, MINIOS_LAB_FS_WAITID_PIDFD_TYPE, fd, nullptr, WEXITED | WNOHANG, nullptr) != -1 ||
+        errno != ECHILD) {
+        return false;
+    }
     if (syscall(SYS_pidfd_send_signal, fd, 0, nullptr, 0) != -1 || errno != ESRCH) {
         return false;
     }

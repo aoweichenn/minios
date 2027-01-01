@@ -287,6 +287,12 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
+### `waitid`（待验证）
+
+RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进程组）和 `P_PIDFD`。至少选择 `WEXITED`、`WSTOPPED`、`WCONTINUED` 之一，可组合 `WNOWAIT` 和 `WNOHANG`。成功返回 0，`siginfo_t` 提供 `SIGCHLD`、`CLD_*` 原因、可见 PID、调用者用户命名空间中的实际 UID 和未编码状态。第五个参数可接收 `rusage`。`WNOHANG` 无事件时清零事件字段，不写用量；只设置 pidfd 的 `O_NONBLOCK` 时无事件返回 `EAGAIN`。收割后再等返回 `ECHILD`。
+
+`wait4` 的编码状态同步提供内核完成转储标志。`__WALL`、`__WCLONE` 和 `__WNOTHREAD` 等内部选择标志尚未支持。
+
 ### pidfd 生命周期（待验证）
 
 `clone3(CLONE_PIDFD)` 预留一个不可查找的槽位，子进程发布前取得 PID 对象，成功后向父进程安装带 `FD_CLOEXEC` 的 pidfd。独立复制的子文件表不继承这个槽位。`pidfd_open` 可打开仍未收割的僵尸进程。收割后，旧 pidfd 的 `Pid:` 和 `NSpid:` 为 `-1`，epoll 返回 `EPOLLIN | EPOLLHUP`，发送信号、复制文件和查询命名空间返回 `ESRCH`，即使编号已被其他任务使用。

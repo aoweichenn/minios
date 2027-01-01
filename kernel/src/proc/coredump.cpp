@@ -1384,6 +1384,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
         if (!ok) {
             return;
         }
+        task.process->dumped_signal.store(signal);
         (void)net::unix_socket::shutdown(*socket_owner, false, true);
         if (socket_wait) {
             (void)net::unix_socket::wait_peer_close(*socket_owner, MINIOS_PROC_COREDUMP_SOCKET_WAIT_TICKS);
@@ -1403,7 +1404,9 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
                                    segments.get(), segment_count, *task.mm, zero_page.data, page_buffer.data);
         }
         finish_core_helper(helper_pid);
-        (void)ok;
+        if (ok) {
+            task.process->dumped_signal.store(signal);
+        }
         return;
     }
     fs::FileError lookup_error{};
@@ -1430,6 +1433,8 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     }
     if (!ok) {
         (void)fs::unlink(path_text);
+    } else {
+        task.process->dumped_signal.store(signal);
     }
 }
 i64 set_core_pattern(const char* text, usize length) {

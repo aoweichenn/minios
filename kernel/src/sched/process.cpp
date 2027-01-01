@@ -220,8 +220,9 @@ constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN_MASK = 3;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN32 = 3;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN16 = 2;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN64 = 4;
-constexpr i32 MINIOS_SCHED_JOB_STOP_STATUS = 0x7f;
-constexpr i32 MINIOS_SCHED_JOB_CONTINUED_STATUS = 0xffff;
+constexpr u32 MINIOS_SCHED_WAIT_EXIT_BYTE_MASK = 0xff;
+constexpr u32 MINIOS_SCHED_WAIT_SIGNAL_MASK = 0x7f;
+constexpr u32 MINIOS_SCHED_WAIT_TRACE_EVENT_SHIFT = 8;
 
 bool default_stop(u32 sig) {
     if (sig == MINIOS_SCHED_SIGNAL_STOP_NUMBER) {
@@ -261,13 +262,6 @@ bool matches_pid(const Process& parent, const Process& candidate, i32 pid) {
     return pid_in_parent_namespace(parent, *candidate.owner) == static_cast<u32>(pid);
 }
 
-i32 encode_exit_status(i32 code) {
-    if (code < 0) {
-        return static_cast<i32>(-static_cast<i64>(code) & 127);
-    }
-    return (code & 255) << 8;
-}
-
 bool process_has_tracer_locked(const Process& process) {
     if (process.owner && process.owner->ptrace_tracer) {
         return true;
@@ -282,8 +276,12 @@ bool process_has_tracer_locked(const Process& process) {
     return false;
 }
 
-bool matches_ptrace_wait(const Process& parent, const Task& task, i32 pid) {
-    if (pid == -1) {
+bool matches_wait(const Process& parent, const Task& task, const WaitOptions& options) {
+    if (options.identity) {
+        return options.identity == task.pid_identity;
+    }
+    const auto pid = options.pid;
+    if (pid == -1 && !options.explicit_pgid) {
         return true;
     }
     if (!pid) {
@@ -295,34 +293,77 @@ bool matches_ptrace_wait(const Process& parent, const Task& task, i32 pid) {
         const auto* const ns = parent.owner ? parent.owner->pid_ns : nullptr;
         const auto pgid =
             task.ptrace_worker_zombie ? task.ptrace_zombie_pgid : (task.process ? task.process->pgid.visible(ns) : 0);
-        return pgid == static_cast<u32>(-static_cast<i64>(pid));
+        const auto requested = options.explicit_pgid ? options.explicit_pgid : static_cast<u32>(-static_cast<i64>(pid));
+        return pgid == requested;
     }
     const auto visible = task.ptrace_worker_zombie ? task.ptrace_zombie_pid : pid_in_parent_namespace(parent, task);
     return visible == static_cast<u32>(pid);
 }
 
-bool consume_status(Process& child, WaitOptions options, i32& status, Task*& retired) {
-    auto& task = *child.owner;
-    if (task.ptrace_tracer != nullptr) {
-        return false;
+WaitEvent exit_event(i32 code, u32 dumped_signal) {
+    using enum WaitCause;
+    if (code >= 0) {
+        return {MINIOS_SCHED_WAIT_CAUSE_EXITED,
+                static_cast<i32>(static_cast<u32>(code) & MINIOS_SCHED_WAIT_EXIT_BYTE_MASK)};
     }
-    if (task.reap_ready) {
-        const auto group = task.group_exit.load();
-        const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task.exit_code : group;
-        status = encode_exit_status(code);
-        task.all_link.unlink();
-        child.sibling.unlink();
-        retired = &task;
+    const auto signal = static_cast<u32>(-static_cast<i64>(code)) & MINIOS_SCHED_WAIT_SIGNAL_MASK;
+    const auto cause = signal == dumped_signal ? MINIOS_SCHED_WAIT_CAUSE_DUMPED : MINIOS_SCHED_WAIT_CAUSE_KILLED;
+    return {cause, static_cast<i32>(signal)};
+}
+
+// A separate tracer observes the exit first. Leave the zombie linked for
+// the actual parent unless that parent requested automatic reaping.
+void consume_exit(Process& waiter, Task& task, Task*& retired) {
+    auto& child = *task.process;
+    if (child.parent && child.parent != &waiter) {
+        task.ptrace_tracer = nullptr;
+        detail::notify_change_locked(*child.parent);
+        const auto& action = child.parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+        if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER &&
+            !(action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG)) {
+            return;
+        }
+    }
+    task.all_link.unlink();
+    child.sibling.unlink();
+    retired = &task;
+}
+
+bool select_event(Process& waiter, Task& task, const WaitOptions& options, WaitEvent& event, Task*& retired) {
+    using enum WaitCause;
+    auto& child = *task.process;
+    const auto traced = task.ptrace_tracer == &waiter;
+    const auto pending_trap = task.ptrace_stopped && !task.ptrace_stop_reported;
+    if (traced && pending_trap) {
+        const auto stop = (task.ptrace_event << MINIOS_SCHED_WAIT_TRACE_EVENT_SHIFT) | task.ptrace_stop_signal;
+        event = {MINIOS_SCHED_WAIT_CAUSE_TRAPPED, static_cast<i32>(stop)};
+        if (!options.keep) {
+            task.ptrace_stop_reported = true;
+        }
         return true;
     }
-    if (options.stopped && child.stop_event) {
-        status = static_cast<i32>(child.stop_event << 8) | MINIOS_SCHED_JOB_STOP_STATUS;
-        child.stop_event = 0;
+    if (options.exited && task.reap_ready) {
+        const auto group = task.group_exit.load();
+        const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task.exit_code : group;
+        event = exit_event(code, child.dumped_signal.load());
+        if (!options.keep) {
+            consume_exit(waiter, task, retired);
+        }
+        return true;
+    }
+    const auto group_stop = options.stopped && child.stop_event;
+    if (!traced && group_stop) {
+        event = {MINIOS_SCHED_WAIT_CAUSE_STOPPED, static_cast<i32>(child.stop_event)};
+        if (!options.keep) {
+            child.stop_event = 0;
+        }
         return true;
     }
     if (options.continued && child.continued) {
-        status = MINIOS_SCHED_JOB_CONTINUED_STATUS;
-        child.continued = false;
+        event = {MINIOS_SCHED_WAIT_CAUSE_CONTINUED, MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER};
+        if (!options.keep) {
+            child.continued = false;
+        }
         return true;
     }
     return false;
@@ -340,8 +381,16 @@ void snapshot_wait_usage(const Task& task, ResourceUsage* usage) {
     usage->add(task.process->children_usage);
 }
 
-i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies, WaitOptions options, i32& status,
-                   Task*& retired) {
+i64 report_wait(const Process& parent, const Task& task, const WaitOptions& options, WaitEvent& event) {
+    const auto uid = task.ptrace_worker_zombie ? task.ptrace_zombie_uid : task.process->uid;
+    event.uid = proc::userns::from_kernel_or_overflow(parent.user_ns, uid,
+                                                      proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+    snapshot_wait_usage(task, options.usage);
+    return task.ptrace_worker_zombie ? task.ptrace_zombie_pid : pid_in_parent_namespace(parent, task);
+}
+
+i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies, const WaitOptions& options,
+                   WaitEvent& event, Task*& retired) {
     bool found = false;
     for (auto* node = tasks.next; node != &tasks; node = node->next) {
         auto* const task = lib::container_of(node, &Task::all_link);
@@ -354,61 +403,46 @@ i64 collect_locked(Process& parent, lib::ListHead& tasks, lib::ListHead& zombies
         if (task->ptrace_worker_zombie) {
             continue;
         }
-        if (!matches_ptrace_wait(parent, *task, options.pid)) {
+        if (!matches_wait(parent, *task, options)) {
             continue;
         }
-        found = true;
-        if (task->ptrace_stopped && !task->ptrace_stop_reported) {
-            const auto event = static_cast<i32>((task->ptrace_event << 8) | task->ptrace_stop_signal);
-            status = (event << 8) | MINIOS_SCHED_JOB_STOP_STATUS;
-            task->ptrace_stop_reported = true;
-            snapshot_wait_usage(*task, options.usage);
-            return static_cast<i64>(pid_in_parent_namespace(parent, *task));
+        if (select_event(parent, *task, options, event, retired)) {
+            return report_wait(parent, *task, options, event);
         }
-        if (task->reap_ready && task->process->owner == task) {
-            const auto group = task->group_exit.load();
-            const auto code = group == MINIOS_SCHED_GROUP_RUNNING_STATUS ? task->exit_code : group;
-            status = encode_exit_status(code);
-            auto* const process = task->process;
-            if (process->parent && !process->sibling.empty()) {
-                process->sibling.unlink();
-            }
-            task->all_link.unlink();
-            retired = task;
-            snapshot_wait_usage(*task, options.usage);
-            return static_cast<i64>(pid_in_parent_namespace(parent, *task));
-        }
+        found = found || !task->reap_ready;
     }
     auto* zombie_node = zombies.next;
     while (zombie_node != &zombies) {
         auto* const next = zombie_node->next;
         auto* const task = lib::container_of(zombie_node, &Task::ptrace_zombie_link);
-        if (task->ptrace_tracer == &parent && matches_ptrace_wait(parent, *task, options.pid)) {
-            found = true;
-            status = encode_exit_status(task->exit_code);
-            zombie_node->unlink();
-            task->all_link.init();
-            retired = task;
-            snapshot_wait_usage(*task, options.usage);
-            return static_cast<i64>(task->ptrace_zombie_pid);
+        const auto trace_exit = options.exited && task->ptrace_tracer == &parent;
+        if (trace_exit && matches_wait(parent, *task, options)) {
+            event = exit_event(task->exit_code, 0);
+            if (!options.keep) {
+                zombie_node->unlink();
+                task->all_link.init();
+                retired = task;
+            }
+            return report_wait(parent, *task, options, event);
         }
         zombie_node = next;
     }
     auto& head = parent.children;
     for (auto* node = head.next; node != &head; node = node->next) {
         auto& child = *lib::container_of(node, &Process::sibling);
-        if (child.owner->ptrace_tracer != nullptr) {
+        if (!matches_wait(parent, *child.owner, options)) {
             continue;
         }
-        if (!matches_pid(parent, child, options.pid)) {
+        if (child.owner->ptrace_tracer) {
+            if (child.owner->ptrace_tracer != &parent) {
+                found = true;
+            }
             continue;
         }
-        found = true;
-        const auto consumed = consume_status(child, options, status, retired);
-        if (consumed) {
-            snapshot_wait_usage(*child.owner, options.usage);
-            return pid_in_parent_namespace(parent, *child.owner);
+        if (select_event(parent, *child.owner, options, event, retired)) {
+            return report_wait(parent, *child.owner, options, event);
         }
+        found = found || !child.owner->reap_ready;
     }
     return found ? 0 : MINIOS_SCHED_JOB_ECHILD_CODE;
 }
@@ -1387,7 +1421,7 @@ void detail::notify_parent_locked(Process& child, bool exiting) {
     (void)queue_process_locked(parent, record);
 }
 
-i64 wait_process(WaitOptions options, i32& status) {
+i64 wait_process(const WaitOptions& options, WaitEvent& event) {
     auto& self = *current();
     auto& process = *self.process;
     for (;;) {
@@ -1396,7 +1430,10 @@ i64 wait_process(WaitOptions options, i32& status) {
         i64 result = 0;
         {
             detail::Registry registry;
-            result = collect_locked(process, registry.tasks(), registry.ptrace_zombies(), options, status, retired);
+            result = collect_locked(process, registry.tasks(), registry.ptrace_zombies(), options, event, retired);
+            if (result > 0 && !options.keep) {
+                detail::notify_change_locked(process);
+            }
             // Only a final wait by the actual parent transfers usage. Ptrace
             // stops, continuations and worker zombies do not own a process.
             const auto reaped_leader = retired && !retired->ptrace_worker_zombie;

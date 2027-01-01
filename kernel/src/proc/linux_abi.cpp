@@ -187,6 +187,7 @@ constexpr u64 MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER = 79;
 constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_NUMBER = 93;
 constexpr u64 MINIOS_PROC_LINUX_EXIT_GROUP_NUMBER = 94;
+constexpr u64 MINIOS_PROC_LINUX_WAITID_NUMBER = 95;
 constexpr u64 MINIOS_PROC_LINUX_SET_TID_ADDRESS_NUMBER = 96;
 constexpr u64 MINIOS_PROC_LINUX_UNSHARE_NUMBER = 97;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG = 0x00000080ULL;
@@ -215,7 +216,9 @@ constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_MASK = 0xFFULL;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_NOHANG = 1;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_EXITED = 4;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_NOWAIT = 0x01000000;
 constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_CLONE3_NUMBER = 435;
@@ -4433,6 +4436,33 @@ i64 getrusage_call(i32 who, vaddr_t address) {
     return store_usage(address, sched::current_usage(scope)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
+i32 wait4_status(const sched::WaitEvent& event) {
+    constexpr i32 MINIOS_PROC_LINUX_WAIT_STATUS_SHIFT = 8;
+    constexpr i32 MINIOS_PROC_LINUX_WAIT_STOP_BYTE = 0x7f;
+    constexpr i32 MINIOS_PROC_LINUX_WAIT_CORE_FLAG = 0x80;
+    constexpr i32 MINIOS_PROC_LINUX_WAIT_CONTINUED_STATUS = 0xffff;
+    using enum sched::WaitCause;
+    switch (event.cause) {
+        case MINIOS_SCHED_WAIT_CAUSE_EXITED: {
+            return event.status << MINIOS_PROC_LINUX_WAIT_STATUS_SHIFT;
+        }
+        case MINIOS_SCHED_WAIT_CAUSE_KILLED: {
+            return event.status;
+        }
+        case MINIOS_SCHED_WAIT_CAUSE_DUMPED: {
+            return event.status | MINIOS_PROC_LINUX_WAIT_CORE_FLAG;
+        }
+        case MINIOS_SCHED_WAIT_CAUSE_TRAPPED:
+        case MINIOS_SCHED_WAIT_CAUSE_STOPPED: {
+            return (event.status << MINIOS_PROC_LINUX_WAIT_STATUS_SHIFT) | MINIOS_PROC_LINUX_WAIT_STOP_BYTE;
+        }
+        case MINIOS_SCHED_WAIT_CAUSE_CONTINUED: {
+            return MINIOS_PROC_LINUX_WAIT_CONTINUED_STATUS;
+        }
+    }
+    return 0;
+}
+
 i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
     constexpr u64 MINIOS_PROC_LINUX_WAIT_FLAGS =
         MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
@@ -4446,15 +4476,16 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
         }
     }
     sched::ResourceUsage reported{};
-    i32 status = 0;
+    sched::WaitEvent event{};
     const sched::WaitOptions selection{pid, (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0,
                                        (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0,
                                        (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0, usage ? &reported : nullptr};
-    const auto result = sched::wait_process(selection, status);
+    const auto result = sched::wait_process(selection, event);
     if (result <= 0) {
         return result;
     }
     if (dst) {
+        const auto status = wait4_status(event);
         const auto stored = copy_to_user(dst, &status, sizeof(status));
         if (!stored) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -4466,6 +4497,104 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     return result;
+}
+
+// Only write the SIGCHLD fields touched by Linux, leaving the rest of the
+// siginfo union (including si_utime/si_stime) alone.
+struct WaitIdInfo {
+    i32 number = 0;
+    i32 error = 0;
+    i32 cause = 0;
+    u32 padding = 0;
+    i32 pid = 0;
+    u32 uid = 0;
+    i32 status = 0;
+};
+constexpr usize MINIOS_PROC_LINUX_WAITID_PREFIX_BYTES = 28;
+static_assert(sizeof(WaitIdInfo) == MINIOS_PROC_LINUX_WAITID_PREFIX_BYTES);
+
+i64 select_wait_id(i32 which, i32 id, sched::WaitOptions& selection, detail::FileRef& file) {
+    constexpr i32 MINIOS_PROC_LINUX_WAITID_ALL_ID = 0;
+    constexpr i32 MINIOS_PROC_LINUX_WAITID_PID_ID = 1;
+    constexpr i32 MINIOS_PROC_LINUX_WAITID_PGID_ID = 2;
+    constexpr i32 MINIOS_PROC_LINUX_WAITID_PIDFD_ID = 3;
+    if (which == MINIOS_PROC_LINUX_WAITID_ALL_ID) {
+        return 0;
+    }
+    if (id < 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (which == MINIOS_PROC_LINUX_WAITID_PID_ID) {
+        selection.pid = id;
+        return id ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (which == MINIOS_PROC_LINUX_WAITID_PGID_ID) {
+        if (id) {
+            selection.explicit_pgid = static_cast<u32>(id);
+        } else {
+            selection.pid = 0;
+        }
+        return 0;
+    }
+    if (which != MINIOS_PROC_LINUX_WAITID_PIDFD_ID) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    file.reset(detail::lookup(static_cast<u32>(id)).release());
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    selection.identity = proc::pidfd::identity(*file);
+    if (!selection.identity) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    sync::IrqLockGuard guard(file->position_lock);
+    if (file->flags & fs::MINIOS_FS_PIPE_NONBLOCK_MASK) {
+        selection.nonblocking = true;
+    }
+    return 0;
+}
+
+i64 waitid_call(i32 which, i32 id, vaddr_t dst, u64 options, vaddr_t usage) {
+    constexpr u64 MINIOS_PROC_LINUX_WAITID_EVENTS =
+        MINIOS_PROC_LINUX_WAIT_EXITED | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
+    constexpr u64 MINIOS_PROC_LINUX_WAITID_FLAGS =
+        MINIOS_PROC_LINUX_WAITID_EVENTS | MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_NOWAIT;
+    if (!(options & MINIOS_PROC_LINUX_WAITID_EVENTS) || (options & ~MINIOS_PROC_LINUX_WAITID_FLAGS)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    sched::ResourceUsage reported{};
+    sched::WaitOptions selection{};
+    selection.nonblocking = (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0;
+    selection.exited = (options & MINIOS_PROC_LINUX_WAIT_EXITED) != 0;
+    selection.stopped = (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0;
+    selection.continued = (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0;
+    selection.keep = (options & MINIOS_PROC_LINUX_WAIT_NOWAIT) != 0;
+    selection.usage = usage ? &reported : nullptr;
+    detail::FileRef file(nullptr);
+    const auto error = select_wait_id(which, id, selection, file);
+    if (error) {
+        return error;
+    }
+    sched::WaitEvent event{};
+    const auto pid = sched::wait_process(selection, event);
+    WaitIdInfo info{};
+    if (pid > 0) {
+        if (usage && !store_usage(usage, reported)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        info.number = sched::MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+        info.cause = static_cast<i32>(event.cause);
+        info.pid = static_cast<i32>(pid);
+        info.uid = event.uid;
+        info.status = event.status;
+    }
+    if (dst && !copy_to_user(dst, &info, sizeof(info))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (!pid && !(options & MINIOS_PROC_LINUX_WAIT_NOHANG)) {
+        return MINIOS_PROC_LINUX_EAGAIN_CODE;
+    }
+    return pid < 0 ? pid : 0;
 }
 
 // Linux commits a valid change before reporting a fault in the old-limit
@@ -4908,6 +5037,9 @@ bool can_restart(u64 nr) {
             [[fallthrough]];
         }
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
+            [[fallthrough]];
+        }
+        case MINIOS_PROC_LINUX_WAITID_NUMBER: {
             [[fallthrough]];
         }
         case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
@@ -5844,6 +5976,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
             return wait_process(static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_WAITID_NUMBER: {
+            return waitid_call(static_cast<i32>(a), static_cast<i32>(b), c, static_cast<u32>(d), e);
         }
         case MINIOS_PROC_LINUX_SETAFFINITY_NUMBER: {
             return affinity_call(*task, static_cast<i32>(a), b, c, true);

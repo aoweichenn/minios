@@ -343,6 +343,10 @@ MiniFS 在页面第一次从干净变脏时固定写入者所在组。页回收�
 
 `pidfd_open` 与 `clone3(CLONE_PIDFD)` 绑定到同一代 PID 对象。信号、文件复制、命名空间查询、`fdinfo` 和 epoll 沿用该绑定。非组长 exec 时保留组长 PID 的绑定，唤醒旧 TID 的观察者。`run_clone3_pidfd_checks` 检查未共享文件表的子进程看不到新 pidfd；MiniOS 分支在收割后用 `set_tid` 复用原编号，阻塞新进程并同时检查新旧描述符。待统一验证。
 
+### `times` 进程计时
+
+`procinfo_times` 核对 RV64 结构大小、空指针、无效地址和返回节拍单调性，用两次 `/proc/self/stat` 读取限定本进程的计时范围，核对已收割子进程的两个计数。`waitid_exit` 在 `WNOWAIT` 前后检查累计值不变。沿用 `procinfo` 对照，待统一验证。
+
 ### 资源用量查询和等待
 
 `getrusage` 实现线程、线程组和已收割子进程三种查询。`wait4` 支持返回事件对应的 `rusage`。线程组历史合并计数并保留最大的 RSS 峰值；跟踪线程退出时，清理路径与跟踪者分别持有引用，允许跟踪者在清理结束前取得最后一次用量。

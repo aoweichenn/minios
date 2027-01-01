@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/times.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -11156,9 +11157,45 @@ bool waitid_stops(pid_t child, decltype(STDIN_FILENO) fd) {
            waitid_event(info, child, CLD_CONTINUED, SIGCONT);
 }
 
+bool procinfo_times() {
+    constexpr auto MINIOS_LAB_FS_TIMES_ABI_BYTES = 32;
+    static_assert(sizeof(tms) == MINIOS_LAB_FS_TIMES_ABI_BYTES);
+    const auto first = syscall(SYS_times, nullptr);
+    if (first < 0 || syscall(SYS_times, 1) != -1) {
+        return false;
+    }
+    if (errno != EFAULT) {
+        return false;
+    }
+    StatUsage before{};
+    StatUsage after{};
+    if (!read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, before)) {
+        return false;
+    }
+    tms sample{};
+    const auto elapsed = syscall(SYS_times, &sample);
+    if (elapsed < first || syscall(SYS_times, nullptr) < elapsed) {
+        return false;
+    }
+    if (!read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, after)) {
+        return false;
+    }
+    const auto user = static_cast<decltype(before.user_ticks)>(sample.tms_utime);
+    const auto system = static_cast<decltype(before.system_ticks)>(sample.tms_stime);
+    if (user < before.user_ticks || user > after.user_ticks) {
+        return false;
+    }
+    if (system < before.system_ticks || system > after.system_ticks) {
+        return false;
+    }
+    return static_cast<decltype(after.child_user_ticks)>(sample.tms_cutime) == after.child_user_ticks &&
+           static_cast<decltype(after.child_system_ticks)>(sample.tms_cstime) == after.child_system_ticks;
+}
+
 bool waitid_exit(pid_t child, decltype(STDIN_FILENO) fd, bool& reaped) {
     rusage before{};
-    if (getrusage(RUSAGE_CHILDREN, &before)) {
+    tms initial{};
+    if (getrusage(RUSAGE_CHILDREN, &before) || syscall(SYS_times, &initial) < 0) {
         return false;
     }
     siginfo_t info{};
@@ -11172,6 +11209,13 @@ bool waitid_exit(pid_t child, decltype(STDIN_FILENO) fd, bool& reaped) {
     }
     rusage interim{};
     if (getrusage(RUSAGE_CHILDREN, &interim) || interim.ru_minflt != before.ru_minflt) {
+        return false;
+    }
+    tms observed{};
+    if (syscall(SYS_times, &observed) < 0) {
+        return false;
+    }
+    if (observed.tms_cutime != initial.tms_cutime || observed.tms_cstime != initial.tms_cstime) {
         return false;
     }
     if (peek.ru_minflt < MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT) {
@@ -18791,6 +18835,11 @@ int32_t procinfo() {
         constexpr auto MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE = 151;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE;
+    }
+    if (!procinfo_times()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_TIMES_FAILURE = 153;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_TIMES_FAILURE;
     }
     if (!procinfo_wait_selection()) {
         constexpr auto MINIOS_LAB_FS_PROCINFO_WAIT_SELECTION_FAILURE = 152;

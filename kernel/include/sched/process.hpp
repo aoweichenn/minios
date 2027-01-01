@@ -344,6 +344,16 @@ enum class UsageScope : u8 {
 // O(group size) for self, O(1) otherwise. Takes the registry; no allocation.
 [[nodiscard]] ResourceUsage current_usage(UsageScope scope);
 
+struct ProcessTimes {
+    u64 user_ticks;
+    u64 system_ticks;
+    u64 child_user_ticks;
+    u64 child_system_ticks;
+};
+// Active Linux caller. Snapshot thread-group and reaped-child times during
+// one registry traversal. O(group size), no allocation or blocking.
+[[nodiscard]] ProcessTimes current_times();
+
 // Active Linux caller. Scan under the registry and optionally sleep until
 // an event or signal. O(tasks) per scan, no allocation. Only a positive PID
 // writes event/usage; zero indicates no event, negative values are errno.

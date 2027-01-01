@@ -132,6 +132,7 @@ constexpr u64 MINIOS_PROC_LINUX_SETUID_NUMBER = 146;
 constexpr u64 MINIOS_PROC_LINUX_SETRESUID_NUMBER = 147;
 constexpr u64 MINIOS_PROC_LINUX_SETFSUID_NUMBER = 151;
 constexpr u64 MINIOS_PROC_LINUX_SETFSGID_NUMBER = 152;
+constexpr u64 MINIOS_PROC_LINUX_TIMES_NUMBER = 153;
 constexpr u64 MINIOS_PROC_LINUX_GETRESUID_NUMBER = 148;
 constexpr u64 MINIOS_PROC_LINUX_SETRESGID_NUMBER = 149;
 constexpr u64 MINIOS_PROC_LINUX_GETRESGID_NUMBER = 150;
@@ -4442,6 +4443,20 @@ bool store_usage(vaddr_t address, const sched::ResourceUsage& usage) {
     return copy_to_user(address, &result, sizeof(result));
 }
 
+i64 times_call(vaddr_t address) {
+    constexpr usize MINIOS_PROC_LINUX_TIMES_ABI_BYTES = 32;
+    constexpr u64 MINIOS_PROC_LINUX_TIMES_USER_HZ = 100;
+    static_assert(sizeof(sched::ProcessTimes) == MINIOS_PROC_LINUX_TIMES_ABI_BYTES);
+    static_assert(arch::timer::MINIOS_ARCH_TIMER_TICK_HZ == MINIOS_PROC_LINUX_TIMES_USER_HZ);
+    if (address) {
+        const auto sample = sched::current_times();
+        if (!copy_to_user(address, &sample, sizeof(sample))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return static_cast<i64>(arch::timer::ticks());
+}
+
 i64 getrusage_call(i32 who, vaddr_t address) {
     constexpr i32 MINIOS_PROC_LINUX_RUSAGE_CHILDREN_ID = -1;
     constexpr i32 MINIOS_PROC_LINUX_RUSAGE_THREAD_ID = 1;
@@ -5817,6 +5832,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER: {
             return clock_gettime_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_TIMES_NUMBER: {
+            return times_call(a);
         }
         case MINIOS_PROC_LINUX_GETRUSAGE_NUMBER: {
             return getrusage_call(static_cast<i32>(a), b);

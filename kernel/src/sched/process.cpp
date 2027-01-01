@@ -45,6 +45,14 @@ ResourceUsage current_usage(UsageScope scope) {
     return task.process->resource_usage_locked();
 }
 
+ProcessTimes current_times() {
+    detail::Registry registry;
+    const auto& process = *current()->process;
+    const auto group = process.resource_usage_locked();
+    const auto& children = process.children_usage;
+    return {group.user_ticks, group.system_ticks, children.user_ticks, children.system_ticks};
+}
+
 ResourceUsage Process::resource_usage_locked() const {
     auto usage = this->retired_usage;
     if (this->owner) {
